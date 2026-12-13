@@ -1,6 +1,42 @@
 use super::*;
 use alloc::{vec, vec::Vec};
 
+struct Pkt { h: Header, o: wire::Options, p: Vec<u8>, raw: Vec<u8>, raw_opts: Vec<u8> }
+impl Pkt {
+    fn from(m: IpMetadata, raw: Vec<u8>) -> Self {
+        let s = wire::parse(m, &raw).unwrap();
+        let (h, o, p, raw_opts) = (s.header, s.options, s.payload.to_vec(), s.raw_options.to_vec());
+        Self { h, o, p, raw, raw_opts }
+    }
+    fn seq(&self) -> u32 { self.h.sequence }
+    fn ack(&self) -> u32 { self.h.acknowledgment }
+    fn flags(&self) -> u8 { self.h.flags }
+    fn len(&self) -> usize { self.p.len() }
+}
+fn tx(c: &mut Connection, now: Instant) -> Pkt { Pkt::from(ip(c.tuple()), packet(c, now)) }
+fn send_w(c: &mut Connection, now: Instant, data: &[u8]) -> Pkt { c.write(data).unwrap(); tx(c, now) }
+fn send_n(c: &mut Connection, now: Instant, b: u8, len: usize, n: usize) { c.write(&vec![b; len]).unwrap(); tx_n(c, now, n); }
+fn fire_rto(c: &mut Connection) -> u64 { let d = c.rto_deadline.unwrap(); c.timeout(d).unwrap(); d }
+fn fire_loss(c: &mut Connection) -> u64 { let d = c.loss_timer.unwrap().1; c.timeout(d).unwrap(); d }
+fn fire_pto(c: &mut Connection) -> u64 { let d = c.tlp_deadline.unwrap(); c.timeout(d).unwrap(); d }
+fn fire_dl(c: &mut Connection) -> u64 { let d = c.next_deadline().unwrap(); c.timeout(d).unwrap(); d }
+fn ack_off(c: &mut Connection, now: Instant, base: Seq, off: u32, w: u16) { ack_a(c, now, base.wrapping_add(off), w); }
+fn ack_nxt(c: &mut Connection, now: Instant, w: u16) { let n = c.snd_nxt; ack_a(c, now, n, w); }
+fn ack_una(c: &mut Connection, now: Instant, w: u16) { let u = c.snd_una; ack_a(c, now, u, w); }
+fn ack_u_off(c: &mut Connection, now: Instant, off: u32, w: u16) { let u = c.snd_una; ack_a(c, now, s_add(u, off), w); }
+fn ack_b_off(c: &mut Connection, now: Instant, off: u32, w: u16) { let u = c.send_base; ack_a(c, now, s_add(u, off), w); }
+fn del_p(from: &mut Connection, to: &mut Connection, now: Instant) -> Pkt { let p = tx(from, now); in_pkt(to, now, &p); p }
+fn in_pkt(to: &mut Connection, now: Instant, p: &Pkt) { to.input(now, &wire::parse(ip(reverse(to.tuple())), &p.raw).unwrap()).unwrap(); }
+fn in_ce(to: &mut Connection, now: Instant, p: &Pkt) { to.input_with_traffic_class(now, 3, &wire::parse(ip(reverse(to.tuple())), &p.raw).unwrap()).unwrap(); }
+fn deliver_ce(from: &mut Connection, to: &mut Connection, now: Instant) -> Pkt { let p = tx(from, now); in_ce(to, now, &p); p }
+fn small_noop<T: PartialEq + core::fmt::Debug>(c: &mut Connection, now: Instant, sz: usize, f: impl Fn(&Connection) -> T) { let b = f(c); small_tx(c, now, sz); assert_eq!(f(c), b); }
+fn drain_to(from: &mut Connection, to: &mut Connection, now: Instant) -> usize { let (mut out, mut n) = (vec![0; 65535], 0); while let Some(l) = from.transmit(now, &mut out).unwrap() { to.input(now, &wire::parse(ip(from.tuple()), &out[..l]).unwrap()).unwrap(); n += 1; } n }
+fn drain_pkts(c: &mut Connection, now: Instant) -> Vec<Pkt> { let (mut out, mut v) = (vec![0; 65535], Vec::new()); while let Some(l) = c.transmit(now, &mut out).unwrap() { v.push(Pkt::from(ip(c.tuple()), out[..l].to_vec())); } v }
+fn s_add(s: Seq, n: u32) -> Seq { s.wrapping_add(n) }
+fn s_u(s: Seq, n: u32) -> u32 { s.wrapping_add(n).0 }
+fn cfg_with(cap: usize, mss: u16, f: impl FnOnce(&mut ConnectionConfig)) -> ConnectionConfig { let mut c = config(cap, mss); f(&mut c); c }
+fn sack_o(c: &mut Connection, now: Instant, b: Seq, a: u32, r: &[(u32, u32)]) { let v: Vec<_> = r.iter().map(|&(l, h)| (s_u(b, l), s_u(b, h))).collect(); sack_ack(c, now, s_add(b, a), &v); }
+
 #[test]
 //= https://www.rfc-editor.org/rfc/rfc8985#section-8
 //= type=test
@@ -14,49 +50,28 @@ use alloc::{vec, vec::Vec};
 fn selected_loss_timer_transition_matrix_and_independent_ack() {
     let (mut a, _) = tlp_baseline_pair(0);
     assert_eq!(a.loss_timer, None);
-    a.write(&[1; 4000]).unwrap();
-    tx_n(&mut a, 100_000, 4);
+    send_n(&mut a, 100_000, 1, 4000, 4);
     assert_eq!((a.loss_timer, a.rto_deadline), (Some((LossTimer::Pto, 300_000)), Some(400_000)));
-    a.ack_deadline = Some(150_000);
-    assert_eq!(a.next_deadline(), Some(150_000));
-    a.timeout(150_000).unwrap();
-    assert!(a.ack_pending && a.loss_timer == Some((LossTimer::Pto, 300_000)));
-    packet(&mut a, 150_000);
-    rack_sack(&mut a, 200_000, 0, &[(3000, 4000)]);
+    a.ack_deadline = Some(150_000); assert_eq!(a.next_deadline(), Some(150_000));
+    a.timeout(150_000).unwrap(); assert!(a.ack_pending && a.loss_timer == Some((LossTimer::Pto, 300_000)));
+    packet(&mut a, 150_000); rack_sack(&mut a, 200_000, 0, &[(3000, 4000)]);
     assert_eq!((a.loss_timer, a.tlp_deadline), (Some((LossTimer::Rack, 225_000)), None));
-    a.timeout(225_000).unwrap();
-    assert_eq!(a.loss_timer, Some((LossTimer::Rto, 400_000)));
-    small_tx(&mut a, 225_000, 19);
-    assert_eq!(a.loss_timer, Some((LossTimer::Rto, 400_000)));
+    a.timeout(225_000).unwrap(); assert_eq!(a.loss_timer, Some((LossTimer::Rto, 400_000)));
+    small_tx(&mut a, 225_000, 19); assert_eq!(a.loss_timer, Some((LossTimer::Rto, 400_000)));
     packet(&mut a, 225_000);
-    let (rto, rto_expiry, una) = (a.rto(), 225_000 + a.rto(), a.snd_una);
-    ack_a(&mut a, 226_000, una, 0);
-    assert_eq!((a.loss_timer, a.persist_deadline), (Some((LossTimer::Rto, rto_expiry)), None));
+    let (rto, rto_expiry) = (a.rto(), 225_000 + a.rto());
+    ack_una(&mut a, 226_000, 0); assert_eq!((a.loss_timer, a.persist_deadline), (Some((LossTimer::Rto, rto_expiry)), None));
     let cwnd = a.congestion.cwnd();
-    a.timeout(rto_expiry).unwrap();
-    assert!(a.probe_pending && a.loss_timer.is_none());
-    packet(&mut a, rto_expiry);
-    assert_eq!((a.congestion.cwnd(), a.loss_timer), (cwnd, Some((LossTimer::Rto, rto_expiry + 2 * rto))));
-    let high = a.snd_nxt;
-    ack_a(&mut a, rto_expiry + 1, high, 0);
-    assert_eq!(a.loss_timer, None);
-    a.write(b"x").unwrap();
-    let (kind, expiry) = a.loss_timer.unwrap();
-    assert_eq!(kind, LossTimer::Zwp);
-    a.timeout(expiry).unwrap();
-    small_tx(&mut a, expiry, 19);
-    assert_eq!(a.loss_timer, None);
-    packet(&mut a, expiry);
-    assert_eq!(a.loss_timer.unwrap().0, LossTimer::Zwp);
-    let high = a.snd_nxt;
-    ack_a(&mut a, expiry + 1, high, 64);
-    assert_eq!(a.loss_timer, None);
-    a.shutdown().unwrap();
-    packet(&mut a, expiry + 2);
-    assert_eq!((a.state, a.loss_timer), (State::FinWait1, a.tlp_deadline.map(|d| (LossTimer::Pto, d))));
-    assert!(a.tlp_deadline.is_some());
-    a.time_wait();
-    assert_eq!((a.loss_timer, a.next_deadline()), (None, a.time_wait_deadline));
+    a.timeout(rto_expiry).unwrap(); assert!(a.probe_pending && a.loss_timer.is_none());
+    packet(&mut a, rto_expiry); assert_eq!((a.congestion.cwnd(), a.loss_timer), (cwnd, Some((LossTimer::Rto, rto_expiry + 2 * rto))));
+    ack_nxt(&mut a, rto_expiry + 1, 0); assert_eq!(a.loss_timer, None);
+    a.write(b"x").unwrap(); let (kind, expiry) = a.loss_timer.unwrap(); assert_eq!(kind, LossTimer::Zwp);
+    a.timeout(expiry).unwrap(); small_tx(&mut a, expiry, 19); assert_eq!(a.loss_timer, None);
+    packet(&mut a, expiry); assert_eq!(a.loss_timer.unwrap().0, LossTimer::Zwp);
+    ack_nxt(&mut a, expiry + 1, 64); assert_eq!(a.loss_timer, None);
+    a.shutdown().unwrap(); packet(&mut a, expiry + 2);
+    assert!(a.tlp_deadline.is_some() && (a.state, a.loss_timer) == (State::FinWait1, a.tlp_deadline.map(|d| (LossTimer::Pto, d))));
+    a.time_wait(); assert_eq!((a.loss_timer, a.next_deadline()), (None, a.time_wait_deadline));
 }
 
 #[test]
@@ -78,28 +93,22 @@ fn pto_arming_is_independent_of_expiry_gates_and_restores_rto() {
     for gate in 0..4 {
         let (mut a, _) = tlp_baseline_pair(0);
         if gate == 0 { a.rtt = RttEstimator::new(1_000_000); a.tlp_fresh_rtt = false; }
-        a.write(&[1; 1000]).unwrap();
-        packet(&mut a, 100_000);
+        send_n(&mut a, 100_000, 1, 1000, 1);
         if gate == 1 { a.tlp_fresh_rtt = false; }
         if gate == 2 { a.tlp_end = Some((a.snd_una, a.snd_nxt, true)); }
-        let expiry = a.tlp_deadline.unwrap();
-        assert_eq!(expiry, if gate == 0 { 1_100_000 } else { 300_000 });
+        let expiry = a.tlp_deadline.unwrap(); assert_eq!(expiry, if gate == 0 { 1_100_000 } else { 300_000 });
         if gate == 3 { a.snd_wnd = 0; }
         let (now, rto) = (expiry + 1_000_000, a.rto());
         a.timeout(now).unwrap();
-        assert!(!a.tlp_pending && !a.retx_pending);
-        assert_eq!((a.rto(), a.loss_timer), (rto, Some((LossTimer::Rto, now + rto))));
+        assert!(!a.tlp_pending && !a.retx_pending && (a.rto(), a.loss_timer) == (rto, Some((LossTimer::Rto, now + rto))));
         no_tx(&mut a, now);
     }
     let (mut a, _) = tlp_baseline_pair(0);
-    a.tlp_end = Some((a.snd_una, a.snd_una.wrapping_add(1), true));
-    a.write(&[1; 1000]).unwrap();
-    packet(&mut a, 100_000);
-    a.rto_deadline = Some(150_000);
-    a.schedule_tlp();
+    a.tlp_end = Some((a.snd_una, s_add(a.snd_una, 1), true));
+    send_n(&mut a, 100_000, 1, 1000, 1);
+    a.rto_deadline = Some(150_000); a.schedule_tlp();
     assert_eq!(a.loss_timer, Some((LossTimer::Pto, 150_000)));
-    a.timeout(150_000).unwrap();
-    assert!(!a.tlp_pending && a.loss_timer == Some((LossTimer::Rto, 450_000)));
+    a.timeout(150_000).unwrap(); assert!(!a.tlp_pending && a.loss_timer == Some((LossTimer::Rto, 450_000)));
 }
 
 #[test]
@@ -112,54 +121,12 @@ fn pto_arming_is_independent_of_expiry_gates_and_restores_rto() {
 fn pto_peer_ack_budget_covers_delayed_and_stretched_short_packets() {
     for stretched in [false, true] {
         let (mut a, _) = tlp_pair_with_peer_delay(0, 499_999);
-        a.config.rto_min_us = 1_000_000;
-        a.rtt = RttEstimator::new(1_000_000);
-        a.rtt.sample(100_000);
-        a.set_nagle(false);
-        a.write(&[1; 300]).unwrap();
-        packet(&mut a, 100_000);
-        if stretched { a.write(&[2; 300]).unwrap(); packet(&mut a, 100_001); }
+        a.config.rto_min_us = 1_000_000; a.rtt = RttEstimator::new(1_000_000); a.rtt.sample(100_000); a.set_nagle(false);
+        send_n(&mut a, 100_000, 1, 300, 1);
+        if stretched { send_n(&mut a, 100_001, 2, 300, 1); }
         assert!(a.loss_timer.unwrap().1 >= 600_000);
-        a.timeout(599_999).unwrap();
-        assert!(!a.tlp_pending);
-        let ack = a.snd_nxt;
-        ack_a(&mut a, 600_000, ack, 16_000);
-        assert_eq!((a.loss_timer, a.tlp_end), (None, None));
-    }
-}
-
-#[test]
-fn full_mss_flight_partial_sack_preserves_two_srtt_pto_and_rto_fallback() {
-    for iss in [0, u32::MAX - 1999] {
-        for acknowledged in [0, 1] {
-            let (mut a, _) = tlp_pair_with_peer_delay(iss, 499_999);
-            let base = a.snd_una;
-            a.write(&[0x55; 4000]).unwrap();
-            tx_n(&mut a, 100_000, 4);
-            assert_eq!(a.loss_timer, Some((LossTimer::Pto, 300_000)));
-            let next = a.receive.next();
-            inject_sack(&mut a, 200_000, next, base.wrapping_add(acknowledged), ACK, 65_535, b"", &[(base.wrapping_add(3999).0, base.wrapping_add(4000).0)]);
-            assert_eq!((a.rack.counts().sacked, a.rack.ack_sample, a.rack.deadline), (0, None, None));
-            assert!(a.sack_recovery.is_none() && !a.rack.has_short_transmission(a.mss as u32));
-            let (pto, rto) = (if acknowledged == 0 { 300_000 } else { 400_000 }, a.rto());
-            assert_eq!(a.loss_timer, Some((LossTimer::Pto, pto)));
-            a.timeout(pto - 1).unwrap();
-            assert!(!a.tlp_pending);
-            a.timeout(pto).unwrap();
-            assert!(a.tlp_pending && !a.retx_pending && a.loss_timer == Some((LossTimer::Rto, pto + rto)));
-            small_tx(&mut a, pto, 22);
-            assert!(a.tlp_pending);
-            let b1 = packet(&mut a, pto);
-            let s1 = seg_a(&b1);
-            assert_eq!((s1.header.sequence, s1.payload), (base.wrapping_add(3000).0, &[0x55; 1000][..]));
-            assert_eq!(a.rack.head_transmission(base.wrapping_add(3000)), Some((base.wrapping_add(4000), pto)));
-            assert_eq!(a.loss_timer, Some((LossTimer::Rto, pto + rto)));
-            a.timeout(pto + rto).unwrap();
-            let b2 = packet(&mut a, pto + rto);
-            let s2 = seg_a(&b2);
-            assert_eq!((s2.header.sequence, s2.payload), (base.wrapping_add(acknowledged).0, &[0x55; 1000][acknowledged as usize..]));
-            assert!(a.rack.valid());
-        }
+        a.timeout(599_999).unwrap(); assert!(!a.tlp_pending);
+        ack_nxt(&mut a, 600_000, 16_000); assert_eq!((a.loss_timer, a.tlp_end), (None, None));
     }
 }
 
@@ -186,170 +153,102 @@ fn rto_variable_packets_partial_ack_fresh_tail_and_failed_output() {
     for iss in [100, u32::MAX - 3] {
         for floor in [100_000, 1_000_000] {
             for mode in 0..3 {
-                let mut cfg = config(64, 8);
-                cfg.rto_min_us = floor;
-                cfg.sack = mode != 0;
-                cfg.rack = mode == 2;
-                let (mut a, _) = pair(cfg, iss);
-                a.set_nagle(false);
-                a.write(b"abcde").unwrap();
-                packet(&mut a, 40);
-                let partial = a.snd_una.wrapping_add(2);
-                ack_a(&mut a, 50, partial, 64);
-                let expiry = a.rto_deadline.unwrap();
-                a.write(b"fgh").unwrap();
-                packet(&mut a, expiry - 1);
+                let (mut a, _) = pair(cfg_with(64, 8, |c| { c.rto_min_us = floor; c.sack = mode != 0; c.rack = mode == 2; }), iss);
+                a.set_nagle(false); send_w(&mut a, 40, b"abcde");
+                let partial = s_add(a.snd_una, 2); ack_a(&mut a, 50, partial, 64);
+                let expiry = a.rto_deadline.unwrap(); send_w(&mut a, expiry - 1, b"fgh");
                 assert_eq!(a.loss_timer, Some((LossTimer::Rto, expiry)));
-                a.timeout(expiry - 1).unwrap();
-                assert!(!a.retx_pending);
-                let old_rto = a.rto();
-                a.timeout(expiry).unwrap();
-                let before = (a.loss_timer, a.now, a.rack.head_transmission(partial), a.sample);
-                small_tx(&mut a, expiry + 1, 22);
-                assert_eq!((a.loss_timer, a.now, a.rack.head_transmission(partial), a.sample), before);
-                let b1 = packet(&mut a, expiry + 1);
-                let s1 = seg_a(&b1);
-                assert_eq!((s1.payload, s1.header.sequence), (&b"cde"[..], partial.0));
-                assert!(expiry + 1 - 40 >= old_rto);
-                let tail = partial.wrapping_add(3);
-                assert_eq!(a.rack.head_transmission(tail).unwrap().1, expiry - 1);
+                a.timeout(expiry - 1).unwrap(); assert!(!a.retx_pending);
+                let old_rto = a.rto(); a.timeout(expiry).unwrap();
+                small_noop(&mut a, expiry + 1, 22, |a| (a.loss_timer, a.now, a.rack.head_transmission(partial), a.sample));
+                let s1 = tx(&mut a, expiry + 1);
+                assert!(expiry + 1 - 40 >= old_rto && (&s1.p[..], s1.seq()) == (b"cde", partial.0));
+                let tail = s_add(partial, 3); assert_eq!(a.rack.head_transmission(tail).unwrap().1, expiry - 1);
                 ack_a(&mut a, expiry + 2, tail, 64);
-                let (expiry2, interval) = (a.loss_timer.unwrap().1, a.rto());
-                a.timeout(expiry2 - 1).unwrap();
-                assert!(!a.retx_pending);
-                a.timeout(expiry2).unwrap();
-                let b2 = packet(&mut a, expiry2);
-                assert_eq!(seg_a(&b2).payload, b"fgh");
-                assert!(expiry2 - (expiry - 1) >= interval);
+                let (e2, iv) = (a.loss_timer.unwrap().1, a.rto());
+                a.timeout(e2 - 1).unwrap(); assert!(!a.retx_pending);
+                a.timeout(e2).unwrap(); assert!(tx(&mut a, e2).p == b"fgh" && e2 - (expiry - 1) >= iv);
             }
         }
     }
 }
 
 #[test]
-fn sack_fallback_partial_ack_refill_preserves_fresh_tail_timer_ledger() {
+fn pto_rto_sack_fallback_closing_and_tiny_rtt_timers() {
+    for iss in [0, u32::MAX - 1999] {
+        for acked in [0, 1] {
+            let (mut a, _) = tlp_pair_with_peer_delay(iss, 499_999);
+            let base = a.snd_una; send_n(&mut a, 100_000, 0x55, 4000, 4);
+            assert_eq!(a.loss_timer, Some((LossTimer::Pto, 300_000)));
+            let next = a.receive.next();
+            inject_sack(&mut a, 200_000, next, s_add(base, acked), ACK, 65_535, b"", &[(s_u(base, 3999), s_u(base, 4000))]);
+            assert!(a.sack_recovery.is_none() && !a.rack.has_short_transmission(a.mss as u32) && (a.rack.counts().sacked, a.rack.ack_sample, a.rack.deadline) == (0, None, None));
+            let (pto, rto) = (if acked == 0 { 300_000 } else { 400_000 }, a.rto());
+            assert_eq!(a.loss_timer, Some((LossTimer::Pto, pto)));
+            a.timeout(pto - 1).unwrap(); assert!(!a.tlp_pending);
+            a.timeout(pto).unwrap(); assert!(a.tlp_pending && !a.retx_pending && a.loss_timer == Some((LossTimer::Rto, pto + rto)));
+            small_tx(&mut a, pto, 22); assert!(a.tlp_pending);
+            let s1 = tx(&mut a, pto);
+            assert_eq!((s1.seq(), &s1.p[..], a.rack.head_transmission(s_add(base, 3000)), a.loss_timer), (s_u(base, 3000), &[0x55; 1000][..], Some((s_add(base, 4000), pto)), Some((LossTimer::Rto, pto + rto))));
+            a.timeout(pto + rto).unwrap(); let s2 = tx(&mut a, pto + rto);
+            assert!(a.rack.valid() && (s2.seq(), &s2.p[..]) == (s_u(base, acked), &[0x55; 1000][acked as usize..]));
+        }
+    }
     for iss in [100, u32::MAX - 255] {
-        for exercise_overflow in [false, true] {
-            let cfg = ConnectionConfig { sack: true, rack: true, prr: true, initial_window: InitialWindow::Iw10, ..config(512, 128) };
-            let (mut a, _) = pair(cfg, iss);
-            let bytes: usize = 512;
-            let usage = bytes + crate::rack::ENTRY_BYTES * (bytes - bytes.div_ceil(128));
-            a.set_send_buffer(usage);
-            a.set_nagle(false);
-            let base = a.snd_una;
-            a.write(b"abcd").unwrap();
-            packet(&mut a, 100);
-            for _ in 4..bytes { a.write(b"x").unwrap(); packet(&mut a, 100); }
-            let (end, congestion) = (a.data_high(), a.congestion.clone());
-            if exercise_overflow {
-                for offset in (5..bytes as u32).step_by(2) {
-                    sack_ack(&mut a, 200, base, &[(base.wrapping_add(offset).0, base.wrapping_add(offset + 1).0)]);
-                    if a.sack_fallback.is_some() { break; }
-                }
-            }
-            if a.sack_fallback.is_none() {
-                a.scoreboard.clear();
-                (a.sack_fallback, a.sack_guard, a.sack_recovery, a.sack_post_rto, a.prr, a.rack.deadline) = (Some(end), Some(end), None, None, None, None);
-                a.congestion.cancel_sack_recovery();
-            }
-            a.congestion = congestion;
-            assert!(a.rack.valid());
-            let partial = base.wrapping_add(2);
-            sack_ack(&mut a, 300, partial, &[(partial.0, end.0)]);
-            assert_eq!(a.rack.head_transmission(partial), Some((base.wrapping_add(4), 100)));
-            assert_eq!(crate::rack::tests::original_packet(&a.rack, partial), Some((base, base.wrapping_add(4), 100, false)));
-            let head = base.wrapping_add(257);
-            sack_ack(&mut a, 301, head, &[(head.0, end.0)]);
-            assert_eq!((a.send.len(), a.sack_fallback), (255, Some(end)));
-            assert!(a.scoreboard.ranges().is_empty() && a.prr.is_none() && a.sack_recovery.is_none() && !a.rack_enabled());
+        for overflow in [false, true] {
+            let (mut a, _) = pair(ConnectionConfig { sack: true, rack: true, prr: true, initial_window: InitialWindow::Iw10, ..config(512, 128) }, iss);
+            let (bytes, usage) = (512usize, 512 + crate::rack::ENTRY_BYTES * (512 - 512usize.div_ceil(128)));
+            a.set_send_buffer(usage); a.set_nagle(false); let base = a.snd_una;
+            send_w(&mut a, 100, b"abcd"); for _ in 4..bytes { send_w(&mut a, 100, b"x"); }
+            let (end, cc) = (a.data_high(), a.congestion.clone());
+            if overflow { for o in (5..bytes as u32).step_by(2) { sack_ack(&mut a, 200, base, &[(s_u(base, o), s_u(base, o + 1))]); if a.sack_fallback.is_some() { break; } } }
+            if a.sack_fallback.is_none() { a.scoreboard.clear(); (a.sack_fallback, a.sack_guard, a.sack_recovery, a.sack_post_rto, a.prr, a.rack.deadline) = (Some(end), Some(end), None, None, None, None); a.congestion.cancel_sack_recovery(); }
+            a.congestion = cc; assert!(a.rack.valid());
+            let partial = s_add(base, 2); sack_ack(&mut a, 300, partial, &[(partial.0, end.0)]);
+            assert_eq!((a.rack.head_transmission(partial), crate::rack::tests::original_packet(&a.rack, partial)), (Some((s_add(base, 4), 100)), Some((base, s_add(base, 4), 100, false))));
+            let head = s_add(base, 257); sack_ack(&mut a, 301, head, &[(head.0, end.0)]);
+            assert!((a.send.len(), a.sack_fallback) == (255, Some(end)) && a.scoreboard.ranges().is_empty() && a.prr.is_none() && a.sack_recovery.is_none() && !a.rack_enabled());
             let expiry = a.rto_deadline.unwrap();
-            for i in 0..257 {
-                let sent = expiry - 257 + i;
-                a.write(b"y").unwrap();
-                let wire = packet(&mut a, sent);
-                let seg = seg_a(&wire);
-                let start = end.wrapping_add(i as u32);
-                assert_eq!((seg.header.sequence, seg.payload), (start.0, &b"y"[..]));
-                assert!(a.rack.valid() && a.rack.head_transmission(start) == Some((start.wrapping_add(1), sent)));
+            for i in 0..257u64 {
+                let (sent, start) = (expiry - 257 + i, s_add(end, i as u32));
+                let s = send_w(&mut a, sent, b"y");
+                assert!(a.rack.valid() && (s.seq(), &s.p[..], a.rack.head_transmission(start)) == (start.0, b"y", Some((s_add(start, 1), sent))));
             }
-            assert_eq!((a.send.len(), a.transport_info().send_used, a.rto_deadline), (bytes, usage, Some(expiry)));
-            assert_eq!(a.write(b"z"), Err(Error::WouldBlock));
-            let tail = a.data_high().wrapping_add(u32::MAX);
-            a.timeout(expiry).unwrap();
-            let b1 = packet(&mut a, expiry);
-            let s1 = seg_a(&b1);
-            assert_eq!((s1.header.sequence, s1.payload), (head.0, &b"x"[..]));
-            assert_eq!(a.rack.head_transmission(head), Some((head.wrapping_add(1), expiry)));
-            assert_eq!(a.rack.head_transmission(tail), Some((tail.wrapping_add(1), expiry - 1)));
-            assert!(a.rack.valid() && a.prr.is_none());
+            assert_eq!((a.send.len(), a.transport_info().send_used, a.rto_deadline, a.write(b"z")), (bytes, usage, Some(expiry), Err(Error::WouldBlock)));
+            let tail = s_add(a.data_high(), u32::MAX);
+            a.timeout(expiry).unwrap(); let s1 = tx(&mut a, expiry);
+            assert!(a.rack.valid() && a.prr.is_none() && (s1.seq(), &s1.p[..], a.rack.head_transmission(head), a.rack.head_transmission(tail)) == (head.0, b"x", Some((s_add(head, 1), expiry)), Some((s_add(tail, 1), expiry - 1))));
             sack_ack(&mut a, expiry + 1, end, &[]);
-            assert!(a.sack_fallback.is_none() && a.rack_enabled() && a.prr.is_none());
-            assert_eq!(a.rack.head_transmission(end), Some((end.wrapping_add(1), expiry - 257)));
-            let (next_expiry, interval) = (a.rto_deadline.unwrap(), a.rto());
-            a.timeout(next_expiry - 1).unwrap();
-            assert!(!a.retx_pending);
-            a.timeout(next_expiry).unwrap();
-            let b2 = packet(&mut a, next_expiry);
-            let s2 = seg_a(&b2);
-            assert_eq!((s2.header.sequence, s2.payload), (end.0, &b"y"[..]));
-            assert!(next_expiry - (expiry - 257) >= interval && a.rack.valid());
-            assert_eq!(a.rack.head_transmission(tail), Some((tail.wrapping_add(1), expiry - 1)));
+            assert!(a.sack_fallback.is_none() && a.rack_enabled() && a.prr.is_none() && a.rack.head_transmission(end) == Some((s_add(end, 1), expiry - 257)));
+            let (e2, iv) = (a.rto_deadline.unwrap(), a.rto());
+            a.timeout(e2 - 1).unwrap(); assert!(!a.retx_pending);
+            a.timeout(e2).unwrap(); let s2 = tx(&mut a, e2);
+            assert!(e2 - (expiry - 257) >= iv && a.rack.valid() && (s2.seq(), &s2.p[..], a.rack.head_transmission(tail)) == (end.0, b"y", Some((s_add(tail, 1), expiry - 1))));
         }
     }
-}
-
-#[test]
-fn pto_new_data_fin_and_closing_ack_keep_loss_timer() {
-    for close_wait in [false, true] {
-        let (mut a, _) = tlp_baseline_pair(0);
-        if close_wait { a.state = State::CloseWait; }
-        a.write(b"closing").unwrap();
-        a.shutdown().unwrap();
-        packet(&mut a, 100_000);
-        assert_eq!(a.state, if close_wait { State::LastAck } else { State::FinWait1 });
+    for cw in [false, true] {
+        let (mut a, _) = tlp_baseline_pair(0); if cw { a.state = State::CloseWait; }
+        a.write(b"closing").unwrap(); a.shutdown().unwrap(); packet(&mut a, 100_000);
+        assert_eq!((a.state, a.loss_timer.unwrap().0), (if cw { State::LastAck } else { State::FinWait1 }, LossTimer::Pto));
+        if !cw { a.state = State::Closing; }
+        ack_u_off(&mut a, 110_000, 1, 16_000);
         assert_eq!(a.loss_timer.unwrap().0, LossTimer::Pto);
-        if !close_wait { a.state = State::Closing; }
-        let ack = a.snd_una.wrapping_add(1);
-        ack_a(&mut a, 110_000, ack, 16_000);
-        let (kind, expiry) = a.loss_timer.unwrap();
-        assert_eq!(kind, LossTimer::Pto);
-        a.timeout(expiry).unwrap();
-        let b1 = packet(&mut a, expiry);
-        assert_eq!((seg_a(&b1).payload, a.loss_timer.unwrap().0), (&b"losing"[..], LossTimer::Rto));
+        let d = fire_loss(&mut a); assert_eq!((&tx(&mut a, d).p[..], a.loss_timer.unwrap().0), (&b"losing"[..], LossTimer::Rto));
     }
-}
-
-#[test]
-fn rto_reference_cannot_retransmit_fresh_data_or_fin_or_starve_ack_timer() {
     for fin in [false, true] {
         let (mut a, _) = pair(config(64, 8), 100);
         if fin { a.shutdown().unwrap(); } else { a.write(b"abc").unwrap(); }
-        packet(&mut a, 40);
-        let rto = a.rto();
-        (a.rto_deadline, a.ack_deadline) = (Some(50), Some(50));
-        a.select_loss_timer();
-        a.timeout(50).unwrap();
-        assert!(a.ack_pending && !a.retx_pending);
-        assert_eq!((a.rto(), a.loss_timer), (rto, Some((LossTimer::Rto, 40 + rto))));
-        packet(&mut a, 50);
-        a.timeout(40 + rto - 1).unwrap();
-        assert!(!a.retx_pending);
-        a.timeout(40 + rto).unwrap();
-        assert!(a.retx_pending);
-        let b1 = packet(&mut a, 40 + rto);
-        let s1 = seg_a(&b1);
-        if fin { assert_ne!(s1.header.flags & FIN, 0); } else { assert_eq!(s1.payload, b"abc"); }
+        packet(&mut a, 40); let rto = a.rto();
+        (a.rto_deadline, a.ack_deadline) = (Some(50), Some(50)); a.select_loss_timer();
+        a.timeout(50).unwrap(); assert!(a.ack_pending && !a.retx_pending && (a.rto(), a.loss_timer) == (rto, Some((LossTimer::Rto, 40 + rto))));
+        packet(&mut a, 50); a.timeout(40 + rto - 1).unwrap(); assert!(!a.retx_pending);
+        a.timeout(40 + rto).unwrap(); assert!(a.retx_pending);
+        let s1 = tx(&mut a, 40 + rto);
+        if fin { assert_ne!(s1.flags() & FIN, 0); } else { assert_eq!(s1.p, b"abc"); }
     }
-}
-
-#[test]
-fn tiny_rtt_keeps_rack_and_tlp_active() {
     for minimum in 0..=5 {
-        let cfg = ConnectionConfig { sack: true, rack: true, tlp: true, peer_max_ack_delay_us: 0, initial_window: InitialWindow::Iw10, ..config(16_000, 1000) };
-        let (mut a, _) = pair(cfg, 0);
-        a.write(&[1; 8000]).unwrap();
-        tx_n(&mut a, 100_000, 8);
-        rack_sack(&mut a, 100_000 + minimum, 1000, &[]);
+        let (mut a, _) = pair(ConnectionConfig { sack: true, rack: true, tlp: true, peer_max_ack_delay_us: 0, initial_window: InitialWindow::Iw10, ..config(16_000, 1000) }, 0);
+        send_n(&mut a, 100_000, 1, 8000, 8); rack_sack(&mut a, 100_000 + minimum, 1000, &[]);
         assert!(a.rack_enabled() && a.rack.valid() && a.loss_timer.unwrap().0 == LossTimer::Pto);
     }
 }
@@ -364,44 +263,27 @@ fn tiny_rtt_keeps_rack_and_tlp_active() {
 //# as the original segment was in window when it was sent.
 fn scaled_retry_wire_commit_partial_ack_and_persist_are_independent() {
     for iss in [100, u32::MAX - 4] {
-        for beyond_window in [false, true] {
+        for beyond in [false, true] {
             let (mut a, _) = pair(config(65_536, 8), iss);
-            a.config.retransmit_beyond_window = beyond_window;
-            assert!(a.scaling && a.peer_scale == 1);
-            a.write(b"abcdefghijklmnop").unwrap();
-            tx_n(&mut a, 40, 2);
-            let una = a.snd_una;
-            let original = a.rack.original_retry_span(una, a.snd_nxt).unwrap();
-            assert!(original.originally_in_window && original.original_end == una.wrapping_add(8) && original.successful_retries == 0);
-            ack_a(&mut a, 50, una, 0);
-            let persist = a.loss_timer.unwrap().1;
-            a.timeout(persist).unwrap();
-            let b1 = packet(&mut a, persist);
-            assert_eq!((seg_a(&b1).payload, a.rack.original_retry_span(una, a.snd_nxt).unwrap()), (&b"a"[..], original));
-            ack_a(&mut a, persist + 1, una, 1);
-            a.retx_pending = true;
-            a.send_ip_payload_limit = 24;
-            small_tx(&mut a, persist + 2, 23);
-            assert_eq!(a.rack.original_retry_span(una, a.snd_nxt).unwrap(), original);
+            a.config.retransmit_beyond_window = beyond; assert!(a.scaling && a.peer_scale == 1);
+            a.write(b"abcdefghijklmnop").unwrap(); tx_n(&mut a, 40, 2);
+            let una = a.snd_una; let orig = a.rack.original_retry_span(una, a.snd_nxt).unwrap();
+            assert!(orig.originally_in_window && orig.original_end == s_add(una, 8) && orig.successful_retries == 0);
+            ack_a(&mut a, 50, una, 0); let p = fire_loss(&mut a);
+            assert_eq!((&tx(&mut a, p).p[..], a.rack.original_retry_span(una, a.snd_nxt).unwrap()), (&b"a"[..], orig));
+            ack_a(&mut a, p + 1, una, 1); (a.retx_pending, a.send_ip_payload_limit) = (true, 24);
+            small_noop(&mut a, p + 2, 23, |a| a.rack.original_retry_span(una, a.snd_nxt).unwrap());
             a.challenge_ack_pending = true;
-            let b2 = packet(&mut a, persist + 2);
-            assert!(seg_a(&b2).payload.is_empty() && a.rack.original_retry_span(una, a.snd_nxt).unwrap() == original);
-            let b3 = packet(&mut a, persist + 3);
-            let s3 = seg_a(&b3);
-            assert_eq!((s3.header.sequence, s3.payload), (una.0, &b"abcd"[..]));
-            let prefix = a.rack.original_retry_span(una, a.snd_nxt).unwrap();
-            assert_eq!((prefix.successful_retries, prefix.retry_end), (1, una.wrapping_add(4)));
-            let suffix = a.rack.original_retry_span(una.wrapping_add(4), a.snd_nxt).unwrap();
-            assert_eq!((suffix.successful_retries, suffix.original_start, suffix.original_end), (0, una, una.wrapping_add(8)));
+            assert!(tx(&mut a, p + 2).p.is_empty() && a.rack.original_retry_span(una, a.snd_nxt).unwrap() == orig);
+            let s3 = tx(&mut a, p + 3); assert_eq!((s3.seq(), &s3.p[..]), (una.0, &b"abcd"[..]));
+            let (pre, suf) = (a.rack.original_retry_span(una, a.snd_nxt).unwrap(), a.rack.original_retry_span(s_add(una, 4), a.snd_nxt).unwrap());
+            assert_eq!((pre.successful_retries, pre.retry_end, suf.successful_retries, suf.original_start, suf.original_end), (1, s_add(una, 4), 0, una, s_add(una, 8)));
             a.send_ip_payload_limit = 65_535;
-            ack_a(&mut a, persist + 4, una.wrapping_add(2), 1);
-            a.retx_pending = true;
-            let b4 = packet(&mut a, persist + 5);
-            assert_eq!((seg_a(&b4).payload, retries_at(&a, a.snd_una)), (&b"cd"[..], 2));
-            ack_a(&mut a, persist + 6, una.wrapping_add(4), 1);
-            a.retx_pending = true;
-            let b5 = packet(&mut a, persist + 7);
-            assert_eq!((seg_a(&b5).payload, retries_at(&a, a.snd_una), retries_at(&a, una.wrapping_add(8))), (&b"efgh"[..], 1, 0));
+            for (off, t, exp, r) in [(2, p + 4, &b"cd"[..], 2), (4, p + 6, &b"efgh"[..], 1)] {
+                ack_off(&mut a, t, una, off, 1); a.retx_pending = true;
+                assert_eq!((&tx(&mut a, t + 1).p[..], retries_at(&a, a.snd_una)), (exp, r));
+            }
+            assert_eq!(retries_at(&a, s_add(una, 8)), 0);
         }
     }
 }
@@ -414,227 +296,99 @@ fn scaled_retry_wire_commit_partial_ack_and_persist_are_independent() {
 //# the window announced by the most recent <ACK>.
 fn scaled_retry_strict_sequence_distance_and_conservative_fallbacks() {
     for iss in [100, u32::MAX - 20000] {
-        for beyond_window in [false, true] {
+        for beyond in [false, true] {
             for scale in [0, 1, 14] {
                 let (mut a, _) = pair(config(131_072, 32_768), iss);
-                (a.peer_scale, a.snd_wnd) = (scale, 65_536);
-                a.write(&[0x55; 32_768]).unwrap();
-                packet(&mut a, 40);
-                let (una, high) = (a.snd_una, a.snd_nxt);
-                (a.config.retransmit_beyond_window, a.snd_wnd) = (beyond_window, 1);
-                a.rack.commit_original_window(una, high, false);
-                assert_eq!((a.retry_limit(una, 32_768), a.retry_limit(una.wrapping_add(20_000), 16)), (1, 0));
-                a.rack.commit_original_window(una, high, true);
-                assert_eq!((a.retry_limit(una, 32_768), a.retry_limit(una.wrapping_add(20_000), 16)), (32_768, 16));
+                (a.peer_scale, a.snd_wnd) = (scale, 65_536); send_n(&mut a, 40, 0x55, 32_768, 1);
+                let (una, high) = (a.snd_una, a.snd_nxt); (a.config.retransmit_beyond_window, a.snd_wnd) = (beyond, 1);
+                a.rack.commit_original_window(una, high, false); assert_eq!((a.retry_limit(una, 32_768), a.retry_limit(s_add(una, 20_000), 16)), (1, 0));
+                a.rack.commit_original_window(una, high, true); assert_eq!((a.retry_limit(una, 32_768), a.retry_limit(s_add(una, 20_000), 16)), (32_768, 16));
                 a.rack.commit_retry_span(una, high);
-                let (edge, unit) = (una.wrapping_add(1), 1u32 << scale);
-                for distance in [unit - 1, unit, unit + 1] {
-                    assert_eq!(a.retry_limit(edge.wrapping_add(distance), 16), if distance < unit { 16 } else { 0 });
-                }
+                let (edge, unit) = (s_add(una, 1), 1u32 << scale);
+                for d in [unit - 1, unit, unit + 1] { assert_eq!(a.retry_limit(s_add(edge, d), 16), if d < unit { 16 } else { 0 }); }
                 assert_eq!(a.retry_limit(una, 32_768), 32_768);
-                a.scaling = false;
-                assert_eq!(a.retry_limit(una, 32_768), if beyond_window { 32_768 } else { 1 });
-                a.scaling = true;
-                a.rack.commit_original_window(una, high, false);
-                assert_eq!((a.retry_limit(una, 32_768), a.retry_limit(una.wrapping_add(20_000), 16)), (1, 0));
-                a.rack.abandon(high);
-                assert!(a.rack.original_retry_span(una, high).is_none() && a.retry_limit(una, 32_768) == 1);
-                a.config.retransmit_beyond_window = true;
-                assert_eq!((a.retry_limit(una, 32_768), a.retry_limit(una.wrapping_add(20_000), 16)), (1, 0));
-                a.scaling = false;
-                assert_eq!(a.retry_limit(una, 32_768), 32_768);
-                a.snd_wnd = 0;
-                assert_eq!(a.retry_limit(una, 32_768), 0);
+                a.scaling = false; assert_eq!(a.retry_limit(una, 32_768), if beyond { 32_768 } else { 1 });
+                a.scaling = true; a.rack.commit_original_window(una, high, false);
+                assert_eq!((a.retry_limit(una, 32_768), a.retry_limit(s_add(una, 20_000), 16)), (1, 0));
+                a.rack.abandon(high); assert!(a.rack.original_retry_span(una, high).is_none() && a.retry_limit(una, 32_768) == 1);
+                a.config.retransmit_beyond_window = true; assert_eq!((a.retry_limit(una, 32_768), a.retry_limit(s_add(una, 20_000), 16)), (1, 0));
+                a.scaling = false; assert_eq!(a.retry_limit(una, 32_768), 32_768);
+                a.snd_wnd = 0; assert_eq!(a.retry_limit(una, 32_768), 0);
             }
         }
     }
 }
 
 #[test]
-fn rack_retransmission_echo_normalizes_secret_timestamp_offset() {
-    for granularity in [TimestampGranularity::Milliseconds, TimestampGranularity::Microseconds] {
+fn rack_ts_offset_and_scaled_recovery_retry_commits() {
+    for g in [TimestampGranularity::Milliseconds, TimestampGranularity::Microseconds] {
         for sack in [false, true] {
             for offset in [42, u32::MAX - 250] {
-                for echo_tick in [granularity.tick(200_000) as u32, granularity.tick(300_000) as u32, granularity.tick(300_000) as u32 + 1] {
-                    let cfg = ConnectionConfig { timestamps: true, timestamp_granularity: granularity, sack, rack: sack, ..config(64, 20) };
-                    let (mut a, _) = pair(cfg, 100);
-                    a.set_timestamp_offset(offset);
-                    a.set_nagle(false);
-                    a.rack = Rack::with_capacity(a.config.send_capacity + 2).unwrap();
-                    a.rack.sample(100_000, 30);
-                    let base = a.snd_una;
-                    a.write(b"a").unwrap();
-                    packet(&mut a, 200_000);
-                    a.write(b"b").unwrap();
-                    packet(&mut a, 210_000);
+                let (t2, t3) = (g.tick(200_000) as u32, g.tick(300_000) as u32);
+                for echo in [t2, t3, t3 + 1] {
+                    let (mut a, _) = pair(ConnectionConfig { timestamps: true, timestamp_granularity: g, sack, rack: sack, ..config(64, 20) }, 100);
+                    a.set_timestamp_offset(offset); a.set_nagle(false);
+                    a.rack = Rack::with_capacity(a.config.send_capacity + 2).unwrap(); a.rack.sample(100_000, 30);
+                    let base = a.snd_una; send_w(&mut a, 200_000, b"a"); send_w(&mut a, 210_000, b"b");
                     (a.snd_wnd, a.retx_pending) = (1, true);
-                    let b1 = packet(&mut a, 300_000);
-                    let s1 = seg_a(&b1);
-                    assert_eq!((s1.payload, s1.options.timestamps.unwrap().0), (&b"a"[..], (granularity.tick(300_000) as u32).wrapping_add(offset)));
-                    let next = a.receive.next();
-                    timestamp_input(&mut a, 400_000, next, base.wrapping_add(1), ACK, Some((400, echo_tick.wrapping_add(offset))), b"");
-                    assert_eq!((a.snd_una, a.rack.ack_sample), (base.wrapping_add(1), None));
+                    let s1 = tx(&mut a, 300_000); assert_eq!((&s1.p[..], s1.o.timestamps.unwrap().0), (&b"a"[..], t3.wrapping_add(offset)));
+                    let next = a.receive.next(); timestamp_input(&mut a, 400_000, next, s_add(base, 1), ACK, Some((400, echo.wrapping_add(offset))), b"");
+                    assert_eq!((a.snd_una, a.rack.ack_sample), (s_add(base, 1), None));
                     a.rack.detect(400_000, true, Some(100_000));
-                    assert_eq!(a.rack.lowest_lost(a.mss as u32), (echo_tick == granularity.tick(300_000) as u32).then_some((base.wrapping_add(1), base.wrapping_add(2))));
+                    assert_eq!(a.rack.lowest_lost(a.mss as u32), (echo == t3).then_some((s_add(base, 1), s_add(base, 2))));
                 }
             }
         }
     }
-}
-
-#[test]
-fn scaled_reno_and_newreno_entry_use_original_valid_window() {
-    for algorithm in [RecoveryAlgorithm::Reno, RecoveryAlgorithm::NewReno] {
+    for alg in [RecoveryAlgorithm::Reno, RecoveryAlgorithm::NewReno] {
         for iss in [100, u32::MAX - 20] {
-            let cfg = ConnectionConfig { recovery_algorithm: algorithm, initial_window: InitialWindow::Iw10, ..config(65_536, 8) };
-            let (mut a, _) = primed_pair(cfg, iss);
-            a.write(b"abcdefghijklmnopqrstuvwx").unwrap();
-            for now in 40..43 { packet(&mut a, now); }
-            let una = a.snd_una;
-            for now in 50..54 { ack_a(&mut a, now, una, 1); }
-            assert!(a.retx_pending);
-            let before = a.rack.original_retry_span(una, a.snd_nxt).unwrap();
-            small_tx(&mut a, 54, 27);
-            assert_eq!(a.rack.original_retry_span(una, a.snd_nxt).unwrap(), before);
-            let b1 = packet(&mut a, 54);
-            let s1 = seg_a(&b1);
-            assert_eq!((s1.header.sequence, s1.payload, retries_at(&a, una)), (una.0, &b"abcdefgh"[..], 1));
-            if algorithm == RecoveryAlgorithm::NewReno {
-                ack_a(&mut a, 55, una.wrapping_add(8), 1);
-                let b2 = packet(&mut a, 56);
-                assert_eq!((seg_a(&b2).payload, retries_at(&a, a.snd_una)), (&b"ijklmnop"[..], 1));
-            }
+            let (mut a, _) = primed_pair(ConnectionConfig { recovery_algorithm: alg, initial_window: InitialWindow::Iw10, ..config(65_536, 8) }, iss);
+            a.write(b"abcdefghijklmnopqrstuvwx").unwrap(); for t in 40..43 { packet(&mut a, t); }
+            let una = a.snd_una; for t in 50..54 { ack_a(&mut a, t, una, 1); }
+            assert!(a.retx_pending); small_noop(&mut a, 54, 27, |a| a.rack.original_retry_span(una, a.snd_nxt).unwrap());
+            let s1 = tx(&mut a, 54); assert_eq!((s1.seq(), &s1.p[..], retries_at(&a, una)), (una.0, &b"abcdefgh"[..], 1));
+            if alg == RecoveryAlgorithm::NewReno { ack_off(&mut a, 55, una, 8, 1); assert_eq!((&tx(&mut a, 56).p[..], retries_at(&a, a.snd_una)), (&b"ijklmnop"[..], 1)); }
         }
     }
-}
-
-#[test]
-fn scaled_sack_entry_nextseg_rescue_and_post_rto_commit_exact_coverage() {
     for iss in [100, u32::MAX - 500] {
-        let mut a = sack_flight(128, iss, 8);
-        a.peer_scale = 1;
-        let una = a.snd_una;
-        sack_ack(&mut a, 200, una, &[(una.wrapping_add(128).0, una.wrapping_add(256).0), (una.wrapping_add(384).0, una.wrapping_add(768).0)]);
-        for (now, offset) in [(201, 0), (202, 256)] {
-            a.snd_wnd = 2;
-            let seq = una.wrapping_add(offset);
-            let before = a.rack.original_retry_span(seq, a.snd_nxt).unwrap();
-            assert_eq!(before.successful_retries, 0);
-            small_tx(&mut a, now, 147);
-            assert_eq!(a.rack.original_retry_span(seq, a.snd_nxt).unwrap(), before);
-            let b1 = packet(&mut a, now);
-            let s1 = seg_a(&b1);
-            assert_eq!((s1.header.sequence, s1.payload, retries_at(&a, seq)), (seq.0, &[0x77; 128][..], 1));
+        let mut a = sack_flight(128, iss, 8); a.peer_scale = 1; let una = a.snd_una;
+        sack_ack(&mut a, 200, una, &[(s_u(una, 128), s_u(una, 256)), (s_u(una, 384), s_u(una, 768))]);
+        for (now, off) in [(201, 0), (202, 256)] {
+            a.snd_wnd = 2; let seq = s_add(una, off); assert_eq!(retries_at(&a, seq), 0);
+            small_noop(&mut a, now, 147, |a| a.rack.original_retry_span(seq, a.snd_nxt).unwrap());
+            let s = tx(&mut a, now); assert_eq!((s.seq(), &s.p[..], retries_at(&a, seq)), (seq.0, &[0x77; 128][..], 1));
         }
-        let next = a.receive.next();
-        inject_sack(&mut a, 210, next, una.wrapping_add(384), ACK, 1, &[], &[]);
-        let b2 = packet(&mut a, 211);
-        let s2 = seg_a(&b2);
-        assert_eq!((s2.header.sequence, s2.payload, a.sack_recovery.unwrap().rescue_rxt, retries_at(&a, una.wrapping_add(896))), (una.wrapping_add(896).0, &[0x77; 128][..], Some(a.snd_nxt), 1));
-
-        let mut a = sack_flight(128, iss, 8);
-        a.peer_scale = 1;
-        let (una, deadline) = (a.snd_una, a.rto_deadline.unwrap());
-        a.timeout(deadline).unwrap();
-        a.snd_wnd = 2;
-        let b3 = packet(&mut a, deadline);
-        assert_eq!(seg_a(&b3).payload, &[0x77; 128]);
-        let ranges = [(384, 512), (640, 768), (896, 1024)].map(|(l, r)| (una.wrapping_add(l).0, una.wrapping_add(r).0));
-        sack_ack(&mut a, deadline + 1, una.wrapping_add(256), &ranges);
-        for (time, offset) in [(2, 256), (3, 512)] {
-            a.snd_wnd = 2;
-            let b4 = packet(&mut a, deadline + time);
-            let (s4, seq) = (seg_a(&b4), una.wrapping_add(offset));
-            assert_eq!((s4.header.sequence, s4.payload, retries_at(&a, seq)), (seq.0, &[0x77; 128][..], 1));
-        }
+        let next = a.receive.next(); inject_sack(&mut a, 210, next, s_add(una, 384), ACK, 1, &[], &[]);
+        let s2 = tx(&mut a, 211);
+        assert_eq!((s2.seq(), &s2.p[..], a.sack_recovery.unwrap().rescue_rxt, retries_at(&a, s_add(una, 896))), (s_u(una, 896), &[0x77; 128][..], Some(a.snd_nxt), 1));
+        let mut a = sack_flight(128, iss, 8); a.peer_scale = 1; let (una, dl) = (a.snd_una, fire_rto(&mut a));
+        a.snd_wnd = 2; assert_eq!(tx(&mut a, dl).p, &[0x77; 128]);
+        sack_ack(&mut a, dl + 1, s_add(una, 256), &[(384, 512), (640, 768), (896, 1024)].map(|(l, r)| (s_u(una, l), s_u(una, r))));
+        for (dt, off) in [(2, 256), (3, 512)] { a.snd_wnd = 2; let (s, seq) = (tx(&mut a, dl + dt), s_add(una, off)); assert_eq!((s.seq(), &s.p[..], retries_at(&a, seq)), (seq.0, &[0x77; 128][..], 1)); }
     }
-}
-
-#[test]
-fn scaled_tlp_tail_retry_commits_but_zero_window_persist_does_not() {
     for iss in [100, u32::MAX - 1999] {
-        let (mut a, _) = tlp_baseline_pair(iss);
-        a.write(&[0x55; 4000]).unwrap();
-        tx_n(&mut a, 100_000, 4);
-        let (base, tail, pto) = (a.send_base, a.send_base.wrapping_add(3000), a.tlp_deadline.unwrap());
-        a.timeout(pto).unwrap();
-        a.snd_wnd = 2;
-        let before = a.rack.original_retry_span(tail, a.snd_nxt).unwrap();
-        small_tx(&mut a, pto, 1019);
-        assert_eq!(a.rack.original_retry_span(tail, a.snd_nxt).unwrap(), before);
-        let b1 = packet(&mut a, pto);
-        let s1 = seg_a(&b1);
-        assert_eq!((s1.header.sequence, s1.payload, retries_at(&a, tail), a.retry_limit(tail, 1000)), (tail.0, &[0x55; 1000][..], 1, 0));
-        ack_a(&mut a, pto + 1, base, 0);
-        let (before, deadline) = (a.rack.original_retry_span(base, a.snd_nxt).unwrap(), a.loss_timer.unwrap().1);
-        a.timeout(deadline).unwrap();
-        let b2 = packet(&mut a, deadline);
-        assert_eq!((seg_a(&b2).payload, a.rack.original_retry_span(base, a.snd_nxt).unwrap()), (&[0x55; 1][..], before));
+        let (mut a, _) = tlp_baseline_pair(iss); send_n(&mut a, 100_000, 0x55, 4000, 4);
+        let (base, tail, pto) = (a.send_base, s_add(a.send_base, 3000), fire_pto(&mut a));
+        a.snd_wnd = 2; small_noop(&mut a, pto, 1019, |a| a.rack.original_retry_span(tail, a.snd_nxt).unwrap());
+        let s1 = tx(&mut a, pto); assert_eq!((s1.seq(), &s1.p[..], retries_at(&a, tail), a.retry_limit(tail, 1000)), (tail.0, &[0x55; 1000][..], 1, 0));
+        ack_a(&mut a, pto + 1, base, 0); let (before, dl) = (a.rack.original_retry_span(base, a.snd_nxt).unwrap(), fire_loss(&mut a));
+        assert_eq!((&tx(&mut a, dl).p[..], a.rack.original_retry_span(base, a.snd_nxt).unwrap()), (&[0x55; 1][..], before));
     }
 }
-fn config(capacity: usize, mss: u16) -> ConnectionConfig {
-    ConnectionConfig {
-        // Fixed-time equation/admission oracles intentionally bypass pacing.
-        prr_pacing: false,
-        send_capacity: capacity,
-        receive_capacity: capacity,
-        mss,
-        ..ConnectionConfig::default()
-    }
-}
-
-fn tuple() -> Tuple {
-    Tuple {
-        local: "192.0.2.1:1000".parse().unwrap(),
-        remote: "192.0.2.2:2000".parse().unwrap(),
-    }
-}
-
-fn reverse(tuple: Tuple) -> Tuple {
-    Tuple {
-        local: tuple.remote,
-        remote: tuple.local,
-    }
-}
-
-fn ip(tuple: Tuple) -> IpMetadata {
-    IpMetadata {
-        source: tuple.local.ip(),
-        destination: tuple.remote.ip(),
-    }
-}
-
-fn packet(connection: &mut Connection, now: Instant) -> Vec<u8> {
-    let mut out = vec![0; 65535];
-    let length = connection
-        .transmit(now, &mut out)
-        .unwrap()
-        .expect("packet ready");
-    out.truncate(length);
-    out
-}
-
-fn deliver(from: &mut Connection, to: &mut Connection, now: Instant) -> Vec<u8> {
-    let bytes = packet(from, now);
-    let segment = wire::parse(ip(from.tuple()), &bytes).unwrap();
-    to.input(now, &segment).unwrap();
-    bytes
-}
-
+fn config(capacity: usize, mss: u16) -> ConnectionConfig { ConnectionConfig { prr_pacing: false, send_capacity: capacity, receive_capacity: capacity, mss, ..ConnectionConfig::default() } }
+fn tuple() -> Tuple { Tuple { local: "192.0.2.1:1000".parse().unwrap(), remote: "192.0.2.2:2000".parse().unwrap() } }
+fn reverse(tuple: Tuple) -> Tuple { Tuple { local: tuple.remote, remote: tuple.local } }
+fn ip(tuple: Tuple) -> IpMetadata { IpMetadata { source: tuple.local.ip(), destination: tuple.remote.ip() } }
+fn packet(connection: &mut Connection, now: Instant) -> Vec<u8> { let mut out = vec![0; 65535]; let len = connection.transmit(now, &mut out).unwrap().expect("packet ready"); out.truncate(len); out }
+fn deliver(from: &mut Connection, to: &mut Connection, now: Instant) -> Vec<u8> { let bytes = packet(from, now); to.input(now, &wire::parse(ip(from.tuple()), &bytes).unwrap()).unwrap(); bytes }
 fn pair(cfg: ConnectionConfig, iss: u32) -> (Connection, Connection) {
     let mut a = Connection::active(tuple(), cfg.clone(), iss, 0).unwrap();
     let bytes = packet(&mut a, 0);
-    let syn = wire::parse(ip(tuple()), &bytes).unwrap();
-    let mut b = Connection::passive(reverse(tuple()), cfg, 900, 10, &syn).unwrap();
-    deliver(&mut b, &mut a, 20);
-    deliver(&mut a, &mut b, 30);
-    assert_eq!(a.state(), State::Established);
-    assert_eq!(b.state(), State::Established);
-    assert!(a.take_events().connected);
-    assert!(b.take_events().connected);
+    let mut b = Connection::passive(reverse(tuple()), cfg, 900, 10, &wire::parse(ip(tuple()), &bytes).unwrap()).unwrap();
+    deliver(&mut b, &mut a, 20); deliver(&mut a, &mut b, 30);
+    assert!(a.state() == State::Established && b.state() == State::Established && a.take_events().connected && b.take_events().connected);
     (a, b)
 }
-
 fn seg_a(bytes: &[u8]) -> wire::Segment<'_> { wire::parse(ip(tuple()), bytes).unwrap() }
 fn seg_b(bytes: &[u8]) -> wire::Segment<'_> { wire::parse(ip(reverse(tuple())), bytes).unwrap() }
 fn seg_of<'a>(c: &Connection, bytes: &'a [u8]) -> wire::Segment<'a> { wire::parse(ip(c.tuple()), bytes).unwrap() }
@@ -645,65 +399,32 @@ fn no_tx(c: &mut Connection, now: Instant) { assert_eq!(c.transmit(now, &mut [0;
 fn small_tx(c: &mut Connection, now: Instant, n: usize) { assert_eq!(c.transmit(now, &mut vec![0; n]), Err(Error::OutputTooSmall)); }
 fn retries_at(c: &Connection, seq: Seq) -> u32 { c.rack.original_retry_span(seq, c.snd_nxt).unwrap().successful_retries }
 fn read_eq(c: &mut Connection, expected: &[u8]) { let mut out = vec![0; expected.len().max(1)]; assert_eq!(c.read(&mut out), Ok(expected.len())); assert_eq!(&out[..expected.len()], expected); }
-fn hdr_b(seq: u32, ack: u32, flags: u8, window: u16) -> Header {
-    Header { source_port: 2000, destination_port: 1000, sequence: seq, acknowledgment: ack, flags, window, urgent_pointer: 0 }
-}
-fn raw_in(to: &mut Connection, now: Instant, h: Header, opts: &[u8], data: &[u8]) {
-    let m = ip(reverse(to.tuple()));
-    let mut buf = vec![0; 64 + data.len()];
-    let n = wire::encode(m, h, opts, data, &mut buf).unwrap();
-    to.input(now, &wire::parse(m, &buf[..n]).unwrap()).unwrap();
-}
+fn hdr_b(seq: u32, ack: u32, flags: u8, window: u16) -> Header { Header { source_port: 2000, destination_port: 1000, sequence: seq, acknowledgment: ack, flags, window, urgent_pointer: 0 } }
+fn raw_in(to: &mut Connection, now: Instant, h: Header, opts: &[u8], data: &[u8]) { let (m, mut buf) = (ip(reverse(to.tuple())), vec![0; 64 + data.len()]); let n = wire::encode(m, h, opts, data, &mut buf).unwrap(); to.input(now, &wire::parse(m, &buf[..n]).unwrap()).unwrap(); }
 fn pair_cfg(a_cfg: ConnectionConfig, b_cfg: ConnectionConfig, iss: u32, t1: u64, t2: u64) -> (Connection, Connection) {
-    let mut a = Connection::active(tuple(), a_cfg, iss, 0).unwrap();
-    let syn = packet(&mut a, 0);
+    let mut a = Connection::active(tuple(), a_cfg, iss, 0).unwrap(); let syn = packet(&mut a, 0);
     let mut b = Connection::passive(reverse(tuple()), b_cfg, 900, t1, &seg_a(&syn)).unwrap();
-    deliver(&mut b, &mut a, t2);
-    deliver(&mut a, &mut b, t2);
-    (a, b)
+    deliver(&mut b, &mut a, t2); deliver(&mut a, &mut b, t2); (a, b)
 }
 
 #[test]
-fn settled_receive_growth_uses_its_credit_even_on_close() {
-    let (_, mut receiver) = pair(ConnectionConfig::default(), 0);
-    let seq = receiver.receive.next();
-    let ack = receiver.snd_una;
-    inject(&mut receiver, 40, seq, ack, ACK, 65535, &[1; 1000]);
-    let charged = receiver.receive.storage();
-    assert_eq!(receiver.settle_receive_charge(), Some((0, charged)));
-    assert_eq!(receiver.read(&mut [0; 1000]), Ok(1000));
-    assert_eq!(receiver.settle_receive_charge(), None);
-    let prepaid = receiver.receive_forward();
+fn receive_charge_settlement_across_growth_close_and_partial_reads() {
+    let (_, mut r) = pair(ConnectionConfig::default(), 0);
+    let (seq, ack) = (r.receive.next(), r.snd_una); inject(&mut r, 40, seq, ack, ACK, 65535, &[1; 1000]);
+    let charged = r.receive.storage();
+    assert_eq!((r.settle_receive_charge(), r.read(&mut [0; 1000]), r.settle_receive_charge()), (Some((0, charged)), Ok(1000), None));
+    let prepaid = r.receive_forward(); let seq = r.receive.next();
+    inject(&mut r, 50, seq, ack, ACK, 65535, &[2; 100]); let st = r.receive.storage();
+    assert!(st < charged && r.receive_forward() == prepaid);
+    r.state = State::Closed;
+    assert_eq!((r.settle_receive_charge(), r.receive_forward(), r.settle_receive_charge(), r.receive_forward(), r.settle_receive_charge()), (None, charged - st, Some((charged, st)), 0, None));
 
-    let seq = receiver.receive.next();
-    inject(&mut receiver, 50, seq, ack, ACK, 65535, &[2; 100]);
-    let storage = receiver.receive.storage();
-    assert!(storage < charged);
-    assert_eq!(receiver.receive_forward(), prepaid);
-    receiver.state = State::Closed;
-    assert_eq!(receiver.settle_receive_charge(), None);
-    assert_eq!(receiver.receive_forward(), charged - storage);
-    assert_eq!(receiver.settle_receive_charge(), Some((charged, storage)));
-    assert_eq!(receiver.receive_forward(), 0);
-    assert_eq!(receiver.settle_receive_charge(), None);
-}
-
-#[test]
-fn read_settles_previously_uncharged_receive_storage() {
-    let (_, mut receiver) = pair(ConnectionConfig::default(), 0);
-    let seq = receiver.receive.next();
-    let ack = receiver.snd_una;
-    inject(&mut receiver, 40, seq, ack, ACK, 65535, &[1; 5000]);
-    let allocated = receiver.receive.storage();
-    // A partial read keeps the whole frame. The connection has not yet
-    // settled its insertion, so reading can increase the endpoint charge.
-    let (count, _, storage) = receiver.consume_stream(&mut [0; 1]);
-    assert_eq!((count, storage), (1, allocated));
-    assert_eq!(receiver.settle_receive_storage(storage), Some((0, allocated)));
-    let (count, _, spare) = receiver.consume_stream(&mut [0; 4999]);
-    assert_eq!((count, spare), (4999, allocated - 5000));
-    assert_eq!(receiver.settle_receive_storage(spare), Some((allocated, spare + RECEIVE_FORWARD)));
-    assert_eq!(receiver.settle_receive_charge(), None);
+    let (_, mut r) = pair(ConnectionConfig::default(), 0);
+    let (seq, ack) = (r.receive.next(), r.snd_una); inject(&mut r, 40, seq, ack, ACK, 65535, &[1; 5000]);
+    let alloc = r.receive.storage();
+    let (c1, _, st1) = r.consume_stream(&mut [0; 1]); assert_eq!((c1, st1, r.settle_receive_storage(st1)), (1, alloc, Some((0, alloc))));
+    let (c2, _, spare) = r.consume_stream(&mut [0; 4999]);
+    assert_eq!((c2, spare, r.settle_receive_storage(spare), r.settle_receive_charge()), (4999, alloc - 5000, Some((alloc, spare + RECEIVE_FORWARD)), None));
 }
 
 #[path = "connection_persist_idle_restart_tests.rs"]
@@ -746,591 +467,286 @@ mod syn_deferral;
 mod ecn_prr;
 
 #[test]
-fn transport_info_cubic_ecn_epoch_lifecycle() {
+fn transport_info_ecn_epochs_and_fin_completion() {
     for (enabled, timeout) in [(false, false), (true, false), (true, true)] {
-        let cfg = ConnectionConfig { ecn: enabled, initial_window: InitialWindow::Iw10, congestion_algorithm: CongestionAlgorithm::Cubic, sack: true, rack: true, prr: true, ..config(8192, 1000) };
-        let (_, mut a) = pair(cfg, 0);
-        assert!(!a.transport_info().ecn_response);
-        a.write(&[1; 4000]).unwrap();
-        tx_n(&mut a, 40, 4);
+        let (_, mut a) = pair(ConnectionConfig { ecn: enabled, initial_window: InitialWindow::Iw10, congestion_algorithm: CongestionAlgorithm::Cubic, sack: true, rack: true, prr: true, ..config(8192, 1000) }, 0);
+        assert!(!a.transport_info().ecn_response); send_n(&mut a, 40, 1, 4000, 4);
         assert_eq!((a.transport_info().cwnd, a.transport_info().ecn_response), (10000, false));
-        let base = a.snd_una;
-        ack_f(&mut a, 50, base.wrapping_add(1000), ACK | ECE, 8192);
+        let base = a.snd_una; ack_f(&mut a, 50, s_add(base, 1000), ACK | ECE, 8192);
         assert_eq!((a.transport_info().ecn_response, a.prr.is_some()), (enabled, enabled));
         if !enabled { continue; }
-        let ti = a.transport_info();
-        assert_eq!((ti.cwnd, ti.ssthresh, a.data_flight(), a.ecn_cwr_pending), (5000, 7000, 3000, true));
-        if timeout {
-            a.timeout(a.rto_deadline.unwrap()).unwrap();
-            assert!(a.transport_info().loss && !a.transport_info().ecn_response);
-            continue;
-        }
-        ack_a(&mut a, 60, base.wrapping_add(4000), 8192);
-        assert!(a.transport_info().ecn_response);
-        a.write(&[2; 1000]).unwrap();
-        let b1 = packet(&mut a, 61);
-        assert_ne!(seg_of(&a, &b1).header.flags & CWR, 0);
-        assert!(!a.ecn_cwr_pending && a.transport_info().ecn_response);
-        ack_a(&mut a, 70, base.wrapping_add(5000), 8192);
-        assert!(!a.transport_info().ecn_response);
+        let ti = a.transport_info(); assert_eq!((ti.cwnd, ti.ssthresh, a.data_flight(), a.ecn_cwr_pending), (5000, 7000, 3000, true));
+        if timeout { fire_rto(&mut a); assert!(a.transport_info().loss && !a.transport_info().ecn_response); continue; }
+        ack_off(&mut a, 60, base, 4000, 8192); assert!(a.transport_info().ecn_response);
+        assert!(send_w(&mut a, 61, &[2; 1000]).flags() & CWR != 0 && !a.ecn_cwr_pending && a.transport_info().ecn_response);
+        ack_off(&mut a, 70, base, 5000, 8192); assert!(!a.transport_info().ecn_response);
     }
-}
-
-#[test]
-fn transport_info_ecn_epoch_ends_on_recovery_exit() {
-    for (recovery, sack) in [(RecoveryAlgorithm::Reno, false), (RecoveryAlgorithm::NewReno, false), (RecoveryAlgorithm::NewReno, true)] {
+    for (rec, sack) in [(RecoveryAlgorithm::Reno, false), (RecoveryAlgorithm::NewReno, false), (RecoveryAlgorithm::NewReno, true)] {
         for iss in [100, u32::MAX - 5999] {
-            let cfg = ConnectionConfig { ecn: true, initial_window: InitialWindow::Iw10, congestion_algorithm: CongestionAlgorithm::Cubic, recovery_algorithm: recovery, sack, ..config(32_000, 1000) };
-            let (mut a, _) = pair(cfg, iss);
-            let (base, next) = (a.snd_una, a.receive.next());
-            a.write(&[1; 6000]).unwrap();
-            tx_n(&mut a, 40, 6);
-            let ack = base.wrapping_add(3000);
-            ack_f(&mut a, 50, ack, ACK | ECE, 32_000);
-            assert!(a.transport_info().ecn_response);
-            a.write(&[2; 1000]).unwrap();
-            packet(&mut a, 60);
-            let end = base.wrapping_add(7000);
-            assert_eq!(a.snd_nxt, end);
-            if sack { inject_sack(&mut a, 70, next, ack, ACK, 32_000, &[], &[(base.wrapping_add(4000).0, end.0)]); }
-            else { for _ in 0..3 { ack_a(&mut a, 70, ack, 32_000); } }
-            let info = a.transport_info();
-            assert!(info.recovery && info.ecn_response);
-            ack_a(&mut a, 80, end, 32_000);
-            let info = a.transport_info();
-            assert!(!info.recovery && !info.loss && !info.ecn_response, "{recovery:?}, sack={sack}, iss={iss}");
-            assert_eq!(a.transport_info(), info);
+            let (mut a, _) = pair(ConnectionConfig { ecn: true, initial_window: InitialWindow::Iw10, congestion_algorithm: CongestionAlgorithm::Cubic, recovery_algorithm: rec, sack, ..config(32_000, 1000) }, iss);
+            let (base, next) = (a.snd_una, a.receive.next()); send_n(&mut a, 40, 1, 6000, 6);
+            let ack = s_add(base, 3000); ack_f(&mut a, 50, ack, ACK | ECE, 32_000); assert!(a.transport_info().ecn_response);
+            send_n(&mut a, 60, 2, 1000, 1); let end = s_add(base, 7000); assert_eq!(a.snd_nxt, end);
+            if sack { inject_sack(&mut a, 70, next, ack, ACK, 32_000, &[], &[(s_u(base, 4000), end.0)]); } else { for _ in 0..3 { ack_a(&mut a, 70, ack, 32_000); } }
+            assert!(a.transport_info().recovery && a.transport_info().ecn_response);
+            ack_a(&mut a, 80, end, 32_000); let info = a.transport_info();
+            assert!(!info.recovery && !info.loss && !info.ecn_response && a.transport_info() == info);
         }
     }
-}
-
-#[test]
-fn transport_info_ecn_epoch_ends_on_fin_only_ack() {
     for iss in [100, u32::MAX - 4000] {
-        let cfg = ConnectionConfig { ecn: true, initial_window: InitialWindow::Iw10, congestion_algorithm: CongestionAlgorithm::Cubic, ..config(8192, 1000) };
-        let (mut a, _) = pair(cfg, iss);
-        let base = a.snd_una;
-        a.write(&[1; 4000]).unwrap();
-        tx_n(&mut a, 40, 4);
-        ack_f(&mut a, 50, base.wrapping_add(1000), ACK | ECE, 8192);
-        let end = base.wrapping_add(4000);
-        ack_a(&mut a, 60, end, 8192);
-        assert!(a.transport_info().ecn_response && a.send_base == end);
-        a.shutdown().unwrap();
-        let b1 = packet(&mut a, 70);
-        let fin = seg_of(&a, &b1);
-        assert!(fin.header.flags & FIN != 0 && fin.payload.is_empty());
-        ack_a(&mut a, 80, end.wrapping_add(1), 8192);
-        assert_eq!((a.state(), a.send_base, a.snd_una, a.transport_info().ecn_response), (State::FinWait2, end, end.wrapping_add(1), false));
+        let (mut a, _) = pair(ConnectionConfig { ecn: true, initial_window: InitialWindow::Iw10, congestion_algorithm: CongestionAlgorithm::Cubic, ..config(8192, 1000) }, iss);
+        let base = a.snd_una; send_n(&mut a, 40, 1, 4000, 4);
+        ack_f(&mut a, 50, s_add(base, 1000), ACK | ECE, 8192);
+        let end = s_add(base, 4000); ack_a(&mut a, 60, end, 8192); assert!(a.transport_info().ecn_response && a.send_base == end);
+        a.shutdown().unwrap(); let fin = tx(&mut a, 70); assert!(fin.flags() & FIN != 0 && fin.p.is_empty());
+        ack_a(&mut a, 80, s_add(end, 1), 8192);
+        assert_eq!((a.state(), a.send_base, a.snd_una, a.transport_info().ecn_response), (State::FinWait2, end, s_add(end, 1), false));
     }
 }
 
 #[test]
-fn transport_info_notsent_tracks_original_payload_across_wrap_ack_retry_and_fin() {
+fn transport_info_notsent_idle_rwnd_sndbuf_and_fin_limits() {
     for iss in [100, u32::MAX - 3] {
         let (mut a, _) = pair(ConnectionConfig { nagle: false, ..config(64, 8) }, iss);
-        a.write(&[7; 16]).unwrap();
-        assert_eq!(a.transport_info().notsent_bytes, 16);
-        let before = a.transport_info();
-        small_tx(&mut a, 40, 20);
-        assert_eq!(a.transport_info(), before);
-        packet(&mut a, 40);
-        assert_eq!(a.transport_info().notsent_bytes, 8);
-        let ack = a.send_base.wrapping_add(3);
-        ack_a(&mut a, 50, ack, 64);
+        a.write(&[7; 16]).unwrap(); assert_eq!(a.transport_info().notsent_bytes, 16);
+        small_noop(&mut a, 40, 20, |a| a.transport_info());
+        packet(&mut a, 40); assert_eq!(a.transport_info().notsent_bytes, 8);
+        let ack = s_add(a.send_base, 3); ack_a(&mut a, 50, ack, 64);
         assert_eq!((a.transport_info().send_used, a.transport_info().notsent_bytes), (13, 8));
-        a.retx_pending = true;
-        let retry = packet(&mut a, 60);
-        assert_eq!((seg_a(&retry).header.sequence, a.transport_info().notsent_bytes), (ack.0, 8));
-        packet(&mut a, 70);
-        assert_eq!(a.transport_info().notsent_bytes, 0);
-        a.shutdown().unwrap();
-        packet(&mut a, 80);
-        assert_eq!(a.transport_info().notsent_bytes, 0);
-        let end = a.snd_nxt;
-        ack_a(&mut a, 90, end, 64);
-        assert_eq!(a.transport_info().send_used, 0);
-        let done = a.transport_info().busy_time_us;
-        a.update_time(100_000).unwrap();
-        assert_eq!(a.transport_info().busy_time_us, done);
+        a.retx_pending = true; assert_eq!((tx(&mut a, 60).seq(), a.transport_info().notsent_bytes), (ack.0, 8));
+        packet(&mut a, 70); assert_eq!(a.transport_info().notsent_bytes, 0);
+        a.shutdown().unwrap(); packet(&mut a, 80); assert_eq!(a.transport_info().notsent_bytes, 0);
+        ack_nxt(&mut a, 90, 64); assert_eq!(a.transport_info().send_used, 0);
+        let done = a.transport_info().busy_time_us; a.update_time(100_000).unwrap(); assert_eq!(a.transport_info().busy_time_us, done);
     }
-}
-
-#[test]
-fn transport_info_receive_idle_clock_only_new_accepted_payload_resets() {
     let (mut a, _) = pair(config(64, 8), 100);
-    a.update_time(1_000_020).unwrap();
-    assert_eq!(a.transport_info().last_data_recv_ms, 1000);
+    a.update_time(1_000_020).unwrap(); assert_eq!(a.transport_info().last_data_recv_ms, 1000);
     let (next, ack) = (a.receive.next(), a.snd_una);
-    inject(&mut a, 1_010_020, next, ack, ACK, 64, &[]);
-    assert_eq!(a.transport_info().last_data_recv_ms, 1010);
-    inject(&mut a, 1_020_020, next, ack, ACK, 64, b"abc");
-    assert_eq!(a.transport_info().last_data_recv_ms, 0);
-    inject(&mut a, 1_030_020, next, ack, ACK, 64, b"abc");
-    inject(&mut a, 1_040_020, next.wrapping_add(1000), ack, ACK, 64, b"bad");
+    inject(&mut a, 1_010_020, next, ack, ACK, 64, &[]); assert_eq!(a.transport_info().last_data_recv_ms, 1010);
+    inject(&mut a, 1_020_020, next, ack, ACK, 64, b"abc"); assert_eq!(a.transport_info().last_data_recv_ms, 0);
+    inject(&mut a, 1_030_020, next, ack, ACK, 64, b"abc"); inject(&mut a, 1_040_020, s_add(next, 1000), ack, ACK, 64, b"bad");
     assert_eq!(a.transport_info().last_data_recv_ms, 20);
-    inject(&mut a, 1_050_020, next.wrapping_add(8), ack, ACK, 64, b"ooo");
-    assert_eq!((a.transport_info().last_data_recv_ms, a.readable_bytes()), (0, 3));
-    assert_eq!(a.read(&mut [0; 3]), Ok(3));
-    assert_eq!(a.transport_info_at(1_060_020).last_data_recv_ms, 10);
-    inject(&mut a, 1_060_020, next.wrapping_add(3), ack, ACK, 64, b"defgh");
-    assert_eq!(a.read(&mut [0; 8]), Ok(8));
-    inject(&mut a, 1_070_020, next.wrapping_add(11), ack, ACK | FIN, 64, &[]);
+    inject(&mut a, 1_050_020, s_add(next, 8), ack, ACK, 64, b"ooo");
+    assert_eq!((a.transport_info().last_data_recv_ms, a.readable_bytes(), a.read(&mut [0; 3]), a.transport_info_at(1_060_020).last_data_recv_ms), (0, 3, Ok(3), 10));
+    inject(&mut a, 1_060_020, s_add(next, 3), ack, ACK, 64, b"defgh"); assert_eq!(a.read(&mut [0; 8]), Ok(8));
+    inject(&mut a, 1_070_020, s_add(next, 11), ack, ACK | FIN, 64, &[]);
     assert_eq!((a.transport_info().last_data_recv_ms, a.readable_bytes(), a.read(&mut [0; 3]), a.transport_info().busy_time_us), (10, 0, Ok(0), 0));
-}
 
-#[test]
-fn transport_info_rwnd_and_busy_accrue_real_intervals_in_both_caller_units() {
     for scale in [1, 1000] {
-        let mut cfg = ConnectionConfig { nagle: false, ..config(4096, 1000) };
-        cfg.timebase.units_per_second = 1_000_000 * scale;
-        let (mut a, _) = pair(cfg, 100);
+        let (mut a, _) = pair(cfg_with(4096, 1000, |c| { c.nagle = false; c.timebase.units_per_second = 1_000_000 * scale; }), 100);
         let (start, ack) = (100 * scale, a.snd_una);
-        ack_a(&mut a, start, ack, 0);
-        assert_eq!(a.transport_info_at(start + 50_000 * scale).rwnd_limited_us, 0);
-        a.write(&[1; 1000]).unwrap();
-        assert_eq!(a.transport_info_at(start + 100_000 * scale).rwnd_limited_us, 100_000);
-        ack_a(&mut a, start + 200_000 * scale, ack, 2000);
-        assert_eq!(a.transport_info().rwnd_limited_us, 200_000);
-        packet(&mut a, start + 200_000 * scale);
-        let ack = a.snd_nxt;
-        ack_a(&mut a, start + 230_000 * scale, ack, 10);
-        a.write(&[2; 1000]).unwrap();
+        ack_a(&mut a, start, ack, 0); assert_eq!(a.transport_info_at(start + 50_000 * scale).rwnd_limited_us, 0);
+        a.write(&[1; 1000]).unwrap(); assert_eq!(a.transport_info_at(start + 100_000 * scale).rwnd_limited_us, 100_000);
+        ack_a(&mut a, start + 200_000 * scale, ack, 2000); assert_eq!(a.transport_info().rwnd_limited_us, 200_000);
+        packet(&mut a, start + 200_000 * scale); let ack = a.snd_nxt;
+        ack_a(&mut a, start + 230_000 * scale, ack, 10); a.write(&[2; 1000]).unwrap();
         ack_a(&mut a, start + 330_000 * scale, ack, 2000);
-        let info = a.transport_info();
-        assert_eq!((info.rwnd_limited_us, info.busy_time_us, info.sndbuf_limited_us), (300_000, 330_000, 0));
-        packet(&mut a, start + 330_000 * scale);
-        let ack = a.snd_nxt;
-        ack_a(&mut a, start + 350_000 * scale, ack, 2000);
+        let i = a.transport_info(); assert_eq!((i.rwnd_limited_us, i.busy_time_us, i.sndbuf_limited_us), (300_000, 330_000, 0));
+        packet(&mut a, start + 330_000 * scale); ack_nxt(&mut a, start + 350_000 * scale, 2000);
         assert_eq!(a.transport_info().busy_time_us, 350_000);
-        a.update_time(start + 450_000 * scale).unwrap();
-        assert_eq!(a.transport_info().busy_time_us, 350_000);
+        a.update_time(start + 450_000 * scale).unwrap(); assert_eq!(a.transport_info().busy_time_us, 350_000);
     }
-}
-
-#[test]
-fn upstream_rwnd_limited_reopen_event_orders() {
     for probe_first in [false, true] {
-        let cfg = ConnectionConfig {
-            timestamps: true, sack: true, rack: true, prr: true, tlp: true,
-            initial_window: InitialWindow::Iw10, rto_min_us: 200_000, peer_max_ack_delay_us: 200_000,
-            delayed_ack_us: 0, recovery_algorithm: RecoveryAlgorithm::Reno, ..config(65_536, 1460)
-        };
-        let mut a = Connection::active(tuple(), cfg, 100, 0).unwrap();
-        packet(&mut a, 0);
-        raw_in(&mut a, 10_000, hdr_b(900, 101, SYN | ACK, 0), &[2, 4, 3, 232, 1, 1, 4, 2], &[]);
-        packet(&mut a, 10_000);
+        let cfg = ConnectionConfig { timestamps: true, sack: true, rack: true, prr: true, tlp: true, initial_window: InitialWindow::Iw10, rto_min_us: 200_000, peer_max_ack_delay_us: 200_000, delayed_ack_us: 0, recovery_algorithm: RecoveryAlgorithm::Reno, ..config(65_536, 1460) };
+        let mut a = Connection::active(tuple(), cfg, 100, 0).unwrap(); packet(&mut a, 0);
+        raw_in(&mut a, 10_000, hdr_b(900, 101, SYN | ACK, 0), &[2, 4, 3, 232, 1, 1, 4, 2], &[]); packet(&mut a, 10_000);
         assert!(!a.timestamps && !a.scaling && a.transport_info().rwnd_limited_us == 0);
         a.write(&[1; 1000]).unwrap();
         assert_eq!((a.transport_info_at(110_000).rwnd_limited_us, a.loss_timer), (100_000, Some((LossTimer::Zwp, 210_000))));
-        if probe_first {
-            a.timeout(210_000).unwrap();
-            let b1 = packet(&mut a, 210_000);
-            let p = seg_a(&b1);
-            assert_eq!((p.header.sequence, p.payload.len(), a.snd_nxt, a.congestion.cwnd()), (100, 0, Seq(101), 10_000));
-        }
+        if probe_first { a.timeout(210_000).unwrap(); let p = tx(&mut a, 210_000); assert_eq!((p.seq(), p.len(), a.snd_nxt, a.congestion.cwnd()), (100, 0, Seq(101), 10_000)); }
         inject(&mut a, 210_000, Seq(901), Seq(101), ACK, 2000, &[]);
         assert_eq!((a.snd_wnd, a.probe_pending, a.transport_info().rwnd_limited_us), (2000, false, 200_000));
-        let b2 = packet(&mut a, 210_000);
-        let d1 = seg_a(&b2);
-        assert_eq!((d1.header.sequence, d1.payload.len(), d1.header.flags), (101, 1000, PSH | ACK));
-        let first_ack_at = 240_000;
-        inject(&mut a, first_ack_at, Seq(901), Seq(1101), ACK, 10, &[]);
-        a.write(&[2; 1000]).unwrap();
-        no_tx(&mut a, first_ack_at);
-        inject(&mut a, first_ack_at + 100_000, Seq(901), Seq(1101), ACK, 2000, &[]);
-        let info = a.transport_info();
-        assert_eq!((info.rwnd_limited_us, info.busy_time_us), (300_000, first_ack_at + 90_000));
-        let b3 = packet(&mut a, first_ack_at + 100_000);
-        let d2 = seg_a(&b3);
-        assert_eq!((d2.header.sequence, d2.payload.len(), d2.header.flags), (1101, 1000, PSH | ACK));
-        inject(&mut a, first_ack_at + 120_000, Seq(901), Seq(2101), ACK, 2000, &[]);
-        assert_eq!(a.transport_info().busy_time_us, first_ack_at + 110_000);
+        let d1 = tx(&mut a, 210_000); assert_eq!((d1.seq(), d1.len(), d1.flags()), (101, 1000, PSH | ACK));
+        inject(&mut a, 240_000, Seq(901), Seq(1101), ACK, 10, &[]); a.write(&[2; 1000]).unwrap(); no_tx(&mut a, 240_000);
+        inject(&mut a, 340_000, Seq(901), Seq(1101), ACK, 2000, &[]);
+        assert_eq!((a.transport_info().rwnd_limited_us, a.transport_info().busy_time_us), (300_000, 330_000));
+        let d2 = tx(&mut a, 340_000); assert_eq!((d2.seq(), d2.len(), d2.flags()), (1101, 1000, PSH | ACK));
+        inject(&mut a, 360_000, Seq(901), Seq(2101), ACK, 2000, &[]); assert_eq!(a.transport_info().busy_time_us, 350_000);
     }
-}
-
-#[test]
-fn transport_info_zero_window_standalone_fin_accrues_until_window_opens() {
     for iss in [100, u32::MAX] {
         for scale in [1, 1000] {
-            let mut cfg = config(64, 8);
-            cfg.timebase.units_per_second = 1_000_000 * scale;
-            let (mut a, _) = pair(cfg, iss);
-            let (start, ack) = (100 * scale, a.snd_una);
-            ack_a(&mut a, start, ack, 0);
-            a.shutdown().unwrap();
-            assert_eq!(a.send.len(), 0);
-            let (now, ticks, events, open) = (a.now, a.transport_ticks, a.events.clone(), start + 100_000 * scale);
+            let (mut a, _) = pair(cfg_with(64, 8, |c| c.timebase.units_per_second = 1_000_000 * scale), iss);
+            let (start, ack) = (100 * scale, a.snd_una); ack_a(&mut a, start, ack, 0); a.shutdown().unwrap();
+            let (now, ticks, ev, open) = (a.now, a.transport_ticks, a.events.clone(), start + 100_000 * scale);
             let info = a.transport_info_at(open);
-            assert_eq!((info.busy_time_us, info.rwnd_limited_us, info.notsent_bytes, info.sndbuf_limited_us), (100_000, 100_000, 0, 0));
-            assert_eq!(a.transport_info_at(open), info);
-            assert_eq!((a.now, a.transport_ticks, &a.events), (now, ticks, &events));
-            a.update_time(open).unwrap();
-            assert_eq!(a.transport_info(), info);
-            ack_a(&mut a, open, ack, 1);
-            let b1 = packet(&mut a, open);
-            let fin = seg_a(&b1);
-            assert!(fin.header.flags == ACK | FIN && fin.payload.is_empty());
-            let end = a.snd_nxt;
-            assert_eq!(end, ack.wrapping_add(1));
+            assert_eq!((a.send.len(), info.busy_time_us, info.rwnd_limited_us, info.notsent_bytes, info.sndbuf_limited_us), (0, 100_000, 100_000, 0, 0));
+            assert_eq!((a.transport_info_at(open), a.now, a.transport_ticks, &a.events), (info, now, ticks, &ev));
+            a.update_time(open).unwrap(); assert_eq!(a.transport_info(), info);
+            ack_a(&mut a, open, ack, 1); let fin = tx(&mut a, open);
+            assert!(fin.flags() == ACK | FIN && fin.p.is_empty() && a.snd_nxt == s_add(ack, 1));
             assert_eq!(a.transport_info_at(open + 10_000 * scale).rwnd_limited_us, 100_000);
-            ack_a(&mut a, open + 10_000 * scale, end, 1);
-            let done = a.transport_info();
+            ack_nxt(&mut a, open + 10_000 * scale, 1); let done = a.transport_info();
             assert_eq!((done.busy_time_us, done.rwnd_limited_us, done.notsent_bytes), (110_000, 100_000, 0));
             a.update_time(open + 110_000 * scale).unwrap();
             assert_eq!((a.transport_info().busy_time_us, a.transport_info().rwnd_limited_us), (done.busy_time_us, done.rwnd_limited_us));
         }
     }
-}
-
-#[test]
-fn transport_info_standalone_fin_window_limitation_matches_recovery_gates() {
     for iss in [100, u32::MAX - 5_000] {
         let (mut a, _) = pair(ConnectionConfig { initial_window: InitialWindow::Iw10, nagle: false, ..config(32_768, 1_000) }, iss);
-        a.write(&[1; 10_000]).unwrap();
-        tx_n(&mut a, 40, 10);
-        assert_eq!(a.flight(), a.congestion.cwnd());
-        a.shutdown().unwrap();
-        a.snd_wnd = a.flight();
-        let info = a.transport_info_at(100_040);
-        assert_eq!((info.busy_time_us, info.rwnd_limited_us, info.notsent_bytes), (100_010, 100_000, 0));
-        a.prr = Some(Prr::new(a.rack.diagnostic_packet_counts().unacked));
-        assert_eq!(a.transport_info_at(100_040).rwnd_limited_us, 0);
-        a.snd_wnd += 1;
-        no_tx(&mut a, 40);
-        a.snd_wnd -= 1;
-        a.prr.as_mut().unwrap().acknowledge(1, 0, 5, false);
-        assert_eq!((a.prr.unwrap().credit(), a.transport_info_at(100_040).rwnd_limited_us), (1, 100_000));
+        send_n(&mut a, 40, 1, 10_000, 10); assert_eq!(a.flight(), a.congestion.cwnd());
+        a.shutdown().unwrap(); a.snd_wnd = a.flight();
+        let i = a.transport_info_at(100_040); assert_eq!((i.busy_time_us, i.rwnd_limited_us, i.notsent_bytes), (100_010, 100_000, 0));
+        a.prr = Some(Prr::new(a.rack.diagnostic_packet_counts().unacked)); assert_eq!(a.transport_info_at(100_040).rwnd_limited_us, 0);
+        a.snd_wnd += 1; no_tx(&mut a, 40); a.snd_wnd -= 1;
+        a.prr.as_mut().unwrap().acknowledge(1, 0, 5, false); assert_eq!((a.prr.unwrap().credit(), a.transport_info_at(100_040).rwnd_limited_us), (1, 100_000));
         a.sack_recovery = Some(SackRecovery { recovery_point: a.snd_nxt, high_rxt: a.snd_una, rescue_rxt: None, entry_pending: false, pipe: a.flight() });
         assert_eq!(a.transport_info_at(100_040).rwnd_limited_us, 100_000);
-        a.sack_recovery.as_mut().unwrap().entry_pending = true;
-        assert_eq!(a.transport_info_at(100_040).rwnd_limited_us, 0);
-        a.prr = None;
-        assert_eq!(a.transport_info_at(100_040).rwnd_limited_us, 100_000);
-        a.sack_recovery = None;
-        a.snd_wnd += 1;
-        let b1 = packet(&mut a, 40);
-        let fin = seg_a(&b1);
-        assert!(fin.header.flags == ACK | FIN && fin.payload.is_empty());
-        assert_eq!(a.transport_info_at(100_040).rwnd_limited_us, 0);
+        a.sack_recovery.as_mut().unwrap().entry_pending = true; assert_eq!(a.transport_info_at(100_040).rwnd_limited_us, 0);
+        a.prr = None; assert_eq!(a.transport_info_at(100_040).rwnd_limited_us, 100_000);
+        a.sack_recovery = None; a.snd_wnd += 1;
+        let fin = tx(&mut a, 40); assert!(fin.flags() == ACK | FIN && fin.p.is_empty() && a.transport_info_at(100_040).rwnd_limited_us == 0);
     }
-}
-
-#[test]
-fn transport_info_sndbuf_requires_application_backpressure_and_send_starvation() {
     let (mut a, _) = pair(ConnectionConfig { nagle: false, ..config(16, 8) }, 100);
-    a.update_time(100).unwrap();
-    assert_eq!(a.write(&[1; 24]), Ok(16));
-    assert_eq!(a.transport_info_at(200).sndbuf_limited_us, 0);
-    tx_n(&mut a, 200, 2);
-    assert_eq!(a.write(&[2]), Err(Error::WouldBlock));
-    let info = a.transport_info_at(20_200);
-    assert_eq!((info.busy_time_us, info.sndbuf_limited_us, info.rwnd_limited_us), (20_100, 20_000, 0));
-    let partial = a.send_base.wrapping_add(3);
-    ack_a(&mut a, 20_200, partial, 64);
-    assert_eq!(a.transport_info_at(40_200).sndbuf_limited_us, 20_000);
-    assert_eq!(a.write(&[2; 3]), Ok(3));
-    packet(&mut a, 20_200);
-    assert_eq!(a.transport_info_at(40_200).sndbuf_limited_us, 40_000);
-    let end = a.snd_nxt;
-    ack_a(&mut a, 40_200, end, 64);
-    assert_eq!(a.transport_info_at(100_000).busy_time_us, 40_100);
-}
+    a.update_time(100).unwrap(); assert_eq!((a.write(&[1; 24]), a.transport_info_at(200).sndbuf_limited_us), (Ok(16), 0));
+    tx_n(&mut a, 200, 2); assert_eq!(a.write(&[2]), Err(Error::WouldBlock));
+    let i = a.transport_info_at(20_200); assert_eq!((i.busy_time_us, i.sndbuf_limited_us, i.rwnd_limited_us), (20_100, 20_000, 0));
+    ack_b_off(&mut a, 20_200, 3, 64); assert_eq!((a.transport_info_at(40_200).sndbuf_limited_us, a.write(&[2; 3])), (20_000, Ok(3)));
+    packet(&mut a, 20_200); assert_eq!(a.transport_info_at(40_200).sndbuf_limited_us, 40_000);
+    ack_nxt(&mut a, 40_200, 64); assert_eq!(a.transport_info_at(100_000).busy_time_us, 40_100);
 
-#[test]
-fn transport_info_congestion_exhaustion_is_not_rwnd_or_sndbuf_limitation() {
     let (mut a, _) = pair(ConnectionConfig { nagle: false, ..config(128, 8) }, 100);
-    a.update_time(100).unwrap();
-    assert_eq!(a.write(&[1; 129]), Ok(128));
-    let cwnd = a.congestion.cwnd();
-    while a.flight() < cwnd { packet(&mut a, 100); }
-    let ack = a.snd_una;
-    ack_a(&mut a, 100, ack, 0);
-    let info = a.transport_info_at(100_100);
-    assert_eq!((info.busy_time_us, info.rwnd_limited_us, info.sndbuf_limited_us), (100_000, 0, 0));
-    assert!(info.notsent_bytes > 0);
-}
+    a.update_time(100).unwrap(); assert_eq!(a.write(&[1; 129]), Ok(128));
+    let cwnd = a.congestion.cwnd(); while a.flight() < cwnd { packet(&mut a, 100); }
+    ack_una(&mut a, 100, 0); let i = a.transport_info_at(100_100);
+    assert!(i.notsent_bytes > 0 && (i.busy_time_us, i.rwnd_limited_us, i.sndbuf_limited_us) == (100_000, 0, 0));
 
-#[test]
-fn transport_info_busy_through_last_caller_tick() {
     for scale in [1, 1000] {
-        let mut cfg = config(64, 8);
-        cfg.timebase.units_per_second = 1_000_000 * scale;
-        let mut a = Connection::active(tuple(), cfg, 100, 0).unwrap();
-        packet(&mut a, 0);
-        inject(&mut a, 0, Seq(900), Seq(101), SYN | ACK, 64, &[]);
-        a.write(b"busy").unwrap();
-        a.update_time(u64::MAX - 2).unwrap();
-        a.update_time(u64::MAX - 1).unwrap();
-        assert_eq!(a.transport_ticks[0], u64::MAX - 1);
-        assert_eq!((a.transport_info_at(0).busy_time_us, a.transport_info_at(u64::MAX).busy_time_us), ((u64::MAX - 1) / scale, u64::MAX / scale));
-        assert_eq!(a.update_time(0), Err(Error::TimeWentBackwards));
-        a.update_time(u64::MAX).unwrap();
-        a.update_time(u64::MAX).unwrap();
-        assert_eq!(a.transport_ticks[0], u64::MAX);
+        let mut a = Connection::active(tuple(), cfg_with(64, 8, |c| c.timebase.units_per_second = 1_000_000 * scale), 100, 0).unwrap();
+        packet(&mut a, 0); inject(&mut a, 0, Seq(900), Seq(101), SYN | ACK, 64, &[]); a.write(b"busy").unwrap();
+        a.update_time(u64::MAX - 2).unwrap(); a.update_time(u64::MAX - 1).unwrap();
+        assert_eq!((a.transport_ticks[0], a.transport_info_at(0).busy_time_us, a.transport_info_at(u64::MAX).busy_time_us, a.update_time(0)), (u64::MAX - 1, (u64::MAX - 1) / scale, u64::MAX / scale, Err(Error::TimeWentBackwards)));
+        a.update_time(u64::MAX).unwrap(); a.update_time(u64::MAX).unwrap(); assert_eq!(a.transport_ticks[0], u64::MAX);
     }
-}
-
-#[test]
-fn transport_info_sampling_is_read_only_and_preserves_fractional_caller_ticks() {
-    let mut cfg = config(64, 8);
-    cfg.timebase.units_per_second = 1_000_000_000;
-    let (mut a, _) = pair(cfg, 100);
-    a.write(&[1; 8]).unwrap();
-    let (now, ticks, events) = (a.now, a.transport_ticks, a.events.clone());
+    let (mut a, _) = pair(cfg_with(64, 8, |c| c.timebase.units_per_second = 1_000_000_000), 100);
+    a.write(&[1; 8]).unwrap(); let (now, ticks, ev) = (a.now, a.transport_ticks, a.events.clone());
     let info = crate::allocation_tests::fail_after(0, || a.transport_info_at(now + 2500));
-    assert_eq!((info.busy_time_us, a.transport_info_at(now + 2500)), (2, info));
-    assert_eq!((a.now, a.transport_ticks, &a.events), (now, ticks, &events));
-    for delta in 1..=2500 { a.update_time(now + delta).unwrap(); }
+    assert_eq!((info.busy_time_us, a.transport_info_at(now + 2500), a.now, a.transport_ticks, &a.events), (2, info, now, ticks, &ev));
+    for d in 1..=2500 { a.update_time(now + d).unwrap(); }
     assert_eq!((a.transport_info().busy_time_us, a.transport_ticks[0]), (2, 2500));
-    a.abort();
-    a.update_time(now + 1_000_000).unwrap();
+    a.abort(); a.update_time(now + 1_000_000).unwrap();
     assert_eq!((a.transport_info().busy_time_us, a.transport_info_at(u64::MAX).last_data_recv_ms), (2, u32::MAX));
 }
 
 #[test]
-fn receive_resize_allocates_nothing_and_sets_the_syn_offer() {
+fn buffer_resize_pre_syn_live_and_scaled_credit() {
     let mut c = Connection::active(tuple(), ConnectionConfig { send_capacity: 1024, receive_capacity: 1, mss: 64, ..ConnectionConfig::default() }, 100, 0).unwrap();
     let charge = c.buffer_charge();
-    let (result, failed) = crate::allocation_tests::fail_after(0, || (c.set_buffer_capacities(1024, 262144, 0), SendBuffer::new(1).is_err()));
-    assert_eq!((result, failed, c.buffer_charge(), c.buffer_capacities(), c.syn_window, c.local_scale), (Ok(()), true, charge, (1024, 262144), 65535, 3));
-}
+    let (res, failed) = crate::allocation_tests::fail_after(0, || (c.set_buffer_capacities(1024, 262144, 0), SendBuffer::new(1).is_err()));
+    assert_eq!((res, failed, c.buffer_charge(), c.buffer_capacities(), c.syn_window, c.local_scale), (Ok(()), true, charge, (1024, 262144), 65535, 3));
 
-#[test]
-fn resize_before_first_syn_updates_offer_but_successful_output_freezes_it() {
     for passive in [false, true] {
-        for failed_output in [false, true] {
-            for (receive, window, scale) in [(32, 32, 0), (262144, 65535, 3)] {
+        for failed_out in [false, true] {
+            for (rcv, wnd, sc) in [(32, 32, 0), (262144, 65535, 3)] {
                 let cfg = ConnectionConfig { send_capacity: 1024, receive_capacity: 1024, mss: 64, ..ConnectionConfig::default() };
-                let mut peer = Connection::active(reverse(tuple()), cfg.clone(), 900, 0).unwrap();
-                let syn_b = packet(&mut peer, 0);
+                let mut peer = Connection::active(reverse(tuple()), cfg.clone(), 900, 0).unwrap(); let syn_b = packet(&mut peer, 0);
                 let mut c = if passive { Connection::passive(tuple(), cfg, 100, 0, &seg_b(&syn_b)).unwrap() } else { Connection::active(tuple(), cfg, 100, 0).unwrap() };
-                if failed_output {
-                    c.set_buffer_capacities(1024, 131072, usize::MAX).unwrap();
-                    assert_eq!((c.transmit(0, &mut []), c.snd_nxt), (Err(Error::OutputTooSmall), c.iss));
-                }
-                c.set_buffer_capacities(1024, receive, usize::MAX).unwrap();
-                let b1 = packet(&mut c, 0);
-                let offer = seg_of(&c, &b1);
-                assert_eq!((offer.header.window, offer.options.window_scale), (window, Some(scale)));
+                if failed_out { c.set_buffer_capacities(1024, 131072, usize::MAX).unwrap(); assert_eq!((c.transmit(0, &mut []), c.snd_nxt), (Err(Error::OutputTooSmall), c.iss)); }
+                c.set_buffer_capacities(1024, rcv, usize::MAX).unwrap();
+                let offer = tx(&mut c, 0); assert_eq!((offer.h.window, offer.o.window_scale), (wnd, Some(sc)));
                 let edge = c.advertised_edge;
-                c.set_buffer_capacities(1024, 16, usize::MAX).unwrap();
-                c.set_buffer_capacities(1024, 524288, usize::MAX).unwrap();
-                assert_eq!((c.advertised_edge, c.local_scale), (edge, scale));
-                c.timeout(c.rto_deadline.unwrap()).unwrap();
-                let now = c.now;
-                let b2 = packet(&mut c, now);
-                let retry = seg_of(&c, &b2);
-                assert_eq!((retry.header.window, retry.options.window_scale), (window, Some(scale)));
+                c.set_buffer_capacities(1024, 16, usize::MAX).unwrap(); c.set_buffer_capacities(1024, 524288, usize::MAX).unwrap();
+                assert_eq!((c.advertised_edge, c.local_scale), (edge, sc));
+                let dl = fire_rto(&mut c); let retry = tx(&mut c, dl); assert_eq!((retry.h.window, retry.o.window_scale), (wnd, Some(sc)));
             }
         }
     }
-}
-
-#[test]
-fn pre_syn_resize_preserves_accepted_handshake_payload() {
     for fin in [false, true] {
         let cfg = ConnectionConfig { send_capacity: 1024, receive_capacity: 1024, mss: 64, ..ConnectionConfig::default() };
-        let mut peer = Connection::active(reverse(tuple()), cfg.clone(), 900, 0).unwrap();
-        let syn_b = packet(&mut peer, 0);
-        let mut syn = seg_b(&syn_b);
-        syn.payload = b"accepted handshake payload";
-        if fin { syn.header.flags |= FIN; }
-        let mut c = Connection::passive(tuple(), cfg, 100, 0, &syn).unwrap();
-        let next = c.receive.next();
-        for receive in [8, 32, 262144] {
-            c.set_buffer_capacities(1024, receive, usize::MAX).unwrap();
-            assert_eq!((c.receive.next(), c.receive_used, c.syn_window as usize), (next, syn.payload.len(), receive.min(65535)));
-        }
-        let b1 = packet(&mut c, 0);
-        let offer = seg_of(&c, &b1);
-        assert_eq!((offer.header.window, offer.options.window_scale), (65535, Some(3)));
-        inject(&mut c, 10, next, Seq(101), ACK, 1024, b"");
-        read_eq(&mut c, syn.payload);
+        let mut peer = Connection::active(reverse(tuple()), cfg.clone(), 900, 0).unwrap(); let syn_b = packet(&mut peer, 0);
+        let mut syn = seg_b(&syn_b); syn.payload = b"accepted handshake payload"; if fin { syn.header.flags |= FIN; }
+        let mut c = Connection::passive(tuple(), cfg, 100, 0, &syn).unwrap(); let next = c.receive.next();
+        for rcv in [8, 32, 262144] { c.set_buffer_capacities(1024, rcv, usize::MAX).unwrap(); assert_eq!((c.receive.next(), c.receive_used, c.syn_window as usize), (next, syn.payload.len(), rcv.min(65535))); }
+        let offer = tx(&mut c, 0); assert_eq!((offer.h.window, offer.o.window_scale), (65535, Some(3)));
+        inject(&mut c, 10, next, Seq(101), ACK, 1024, b""); read_eq(&mut c, syn.payload);
     }
-}
-
-#[test]
-fn live_buffer_resize_is_atomic_and_preserves_recovery_and_window_promises() {
-    let cfg = ConnectionConfig { send_capacity: 128, receive_capacity: 128, mss: 32, nagle: false, rack: true, sack: true, ..ConnectionConfig::default() };
-    let (mut a, mut b) = pair(cfg, u32::MAX - 40);
-    a.write(b"abcdefghijklmnopqrstuvwxyz").unwrap();
-    deliver(&mut a, &mut b, 40);
-    let (scale, promised, next) = (b.local_scale, b.advertised_edge, b.receive.next());
-    let before_rack = alloc::format!("{:?}", a.rack);
+    let (mut a, mut b) = pair(ConnectionConfig { send_capacity: 128, receive_capacity: 128, mss: 32, nagle: false, rack: true, sack: true, ..ConnectionConfig::default() }, u32::MAX - 40);
+    a.write(b"abcdefghijklmnopqrstuvwxyz").unwrap(); deliver(&mut a, &mut b, 40);
+    let (scale, promised, next, before_rack) = (b.local_scale, b.advertised_edge, b.receive.next(), alloc::format!("{:?}", a.rack));
     let (snd_una, data_high, base) = (a.snd_una, a.data_high(), a.send_base.0);
     a.scoreboard.update(snd_una, data_high, &[Some((base + 2, base + 4)), None, None, None]);
     let before_sack = a.scoreboard.ranges().to_vec();
     crate::allocation_tests::fail_after(0, || a.set_buffer_capacities(256, 256, usize::MAX)).unwrap();
-    assert_eq!((a.buffer_capacities(), a.send.len(), a.scoreboard.ranges()), ((256, 256), 26, before_sack.as_slice()));
-    assert_eq!(alloc::format!("{:?}", a.rack), before_rack);
-    a.set_buffer_capacities(4, 4, usize::MAX).unwrap();
-    assert_eq!(a.write(b"!"), Err(Error::WouldBlock));
-    assert!(!a.take_events().writable);
-    for (adv, len, writable) in [(10, 16, false), (13, 3, true)] {
-        a.with_local_tx(|a, pool| a.accept_ack(pool, a.send_base.wrapping_add(adv), false, None, a.snd_wnd, false, 0));
-        assert_eq!((a.send.len(), a.take_events().writable), (len, writable));
+    assert_eq!((a.buffer_capacities(), a.send.len(), a.scoreboard.ranges(), alloc::format!("{:?}", a.rack)), ((256, 256), 26, before_sack.as_slice(), before_rack));
+    a.set_buffer_capacities(4, 4, usize::MAX).unwrap(); assert_eq!((a.write(b"!"), a.take_events().writable), (Err(Error::WouldBlock), false));
+    for (adv, len, w) in [(10, 16, false), (13, 3, true)] {
+        a.with_local_tx(|a, pool| a.accept_ack(pool, s_add(a.send_base, adv), false, None, a.snd_wnd, false, 0));
+        assert_eq!((a.send.len(), a.take_events().writable), (len, w));
     }
-    b.set_buffer_capacities(4, 4, usize::MAX).unwrap();
-    assert_eq!((b.advertised_edge, b.receive.next(), b.receive_window()), (promised, next, promised.distance_from(next)));
-    b.set_buffer_capacities(256, 262144, usize::MAX).unwrap();
-    assert_eq!(b.local_scale, scale);
-    read_eq(&mut b, b"abcdefghijklmnopqrstuvwxyz");
+    b.set_buffer_capacities(4, 4, usize::MAX).unwrap(); assert_eq!((b.advertised_edge, b.receive.next(), b.receive_window()), (promised, next, promised.distance_from(next)));
+    b.set_buffer_capacities(256, 262144, usize::MAX).unwrap(); read_eq(&mut b, b"abcdefghijklmnopqrstuvwxyz");
     assert_eq!((b.local_scale, b.advertised_window(false)), (scale, u16::MAX));
-}
 
-#[test]
-fn resizing_scaled_receive_credit_keeps_negotiated_scale_and_old_edge() {
-    let cfg = ConnectionConfig { send_capacity: 1024, receive_capacity: 131072, mss: 32, nagle: false, ..ConnectionConfig::default() };
-    let (mut a, mut b) = pair(cfg, u32::MAX - 12);
-    assert_eq!(b.local_scale, 2);
-    a.write(b"abcdefghijklmnopqrstuvwxyz").unwrap();
-    deliver(&mut a, &mut b, 40);
+    let (mut a, mut b) = pair(ConnectionConfig { send_capacity: 1024, receive_capacity: 131072, mss: 32, nagle: false, ..ConnectionConfig::default() }, u32::MAX - 12);
+    assert_eq!(b.local_scale, 2); a.write(b"abcdefghijklmnopqrstuvwxyz").unwrap(); deliver(&mut a, &mut b, 40);
     let (edge, clamp) = (b.advertised_edge, b.receive_capacity);
-    b.set_buffer_capacities(1024, 4, usize::MAX).unwrap();
-    b.immediate_ack();
-    let b1 = packet(&mut b, 50);
-    assert_eq!((b.advertised_edge, b.local_scale), (edge, 2));
-    assert!(window_bound(&b, clamp).at_or_after(b.advertised_edge) && (u32::from(seg_of(&b, &b1).header.window) << 2) <= b.receive_window());
-    read_eq(&mut b, b"abcdefghijklmnopqrstuvwxyz");
-    b.set_buffer_capacities(1024, 262144, usize::MAX).unwrap();
-    let b2 = packet(&mut b, 60);
-    assert_eq!((b.local_scale, seg_of(&b, &b2).header.window), (2, u16::MAX));
-    assert!(b.advertised_edge.after(edge) && window_bound(&b, b.receive_capacity).at_or_after(b.advertised_edge));
+    b.set_buffer_capacities(1024, 4, usize::MAX).unwrap(); b.immediate_ack(); let p1 = tx(&mut b, 50);
+    assert!((b.advertised_edge, b.local_scale) == (edge, 2) && window_bound(&b, clamp).at_or_after(b.advertised_edge) && (u32::from(p1.h.window) << 2) <= b.receive_window());
+    read_eq(&mut b, b"abcdefghijklmnopqrstuvwxyz"); b.set_buffer_capacities(1024, 262144, usize::MAX).unwrap();
+    let p2 = tx(&mut b, 60); assert!((b.local_scale, p2.h.window) == (2, u16::MAX) && b.advertised_edge.after(edge) && window_bound(&b, b.receive_capacity).at_or_after(b.advertised_edge));
 }
 
 #[test]
-fn caller_units_wire_rtt_and_timer_equivalence() {
-    for granularity in [TimestampGranularity::Milliseconds, TimestampGranularity::Microseconds] {
+fn caller_units_equivalence_nanoseconds_guards_and_wrap() {
+    for g in [TimestampGranularity::Milliseconds, TimestampGranularity::Microseconds] {
         for rack in [false, true] {
             let trace = |scale: u64| {
-                let cfg = ConnectionConfig {
-                    timestamps: true, timestamp_granularity: granularity,
-                    timebase: CallerTimebase { units_per_second: 1_000_000 * scale, ..CallerTimebase::default() },
-                    sack: true, rack, tlp: rack, nagle: false, peer_max_ack_delay_us: 0, rto_min_us: 200_000,
-                    keepalive: Some(KeepaliveConfig { idle_us: 7_200_000_000, interval_us: 75_000_000, probes: 9, send_garbage: false }),
-                    ..config(16_000, 1000)
-                };
-                let start = (u64::from(u32::MAX) - 100) * granularity.tick_us();
-                let at = |us| (start + us) * scale;
-                let mut a = Connection::active(tuple(), cfg.clone(), 100, at(0)).unwrap();
-                let syn_b = packet(&mut a, at(0));
+                let cfg = ConnectionConfig { timestamps: true, timestamp_granularity: g, timebase: CallerTimebase { units_per_second: 1_000_000 * scale, ..Default::default() }, sack: true, rack, tlp: rack, nagle: false, peer_max_ack_delay_us: 0, rto_min_us: 200_000, keepalive: Some(KeepaliveConfig { idle_us: 7_200_000_000, interval_us: 75_000_000, probes: 9, send_garbage: false }), ..config(16_000, 1000) };
+                let start = (u64::from(u32::MAX) - 100) * g.tick_us(); let at = |us| (start + us) * scale;
+                let mut a = Connection::active(tuple(), cfg.clone(), 100, at(0)).unwrap(); let syn_b = packet(&mut a, at(0));
                 let mut b = Connection::passive(reverse(tuple()), cfg, 900, at(50_000), &seg_a(&syn_b)).unwrap();
                 let (synack, ack) = (deliver(&mut b, &mut a, at(100_000)), deliver(&mut a, &mut b, at(100_000)));
                 assert_eq!((a.rtt.srtt(), a.transport_info().rtt_us, a.rto()), (Some(100_000 * scale), Some(100_000), 300_000 * scale));
-                a.write(&[1; 1976]).unwrap();
-                let first = deliver(&mut a, &mut b, at(100_001));
-                assert_eq!(b.ack_deadline, Some(at(300_001)));
+                a.write(&[1; 1976]).unwrap(); let first = deliver(&mut a, &mut b, at(100_001)); assert_eq!(b.ack_deadline, Some(at(300_001)));
                 let (data_rto, pto) = (a.rto_deadline.unwrap() / scale, a.tlp_deadline.map(|t| t / scale));
                 let (second, data_ack) = (deliver(&mut a, &mut b, at(100_001)), deliver(&mut b, &mut a, at(200_001)));
-                let info = a.transport_info();
-                assert_eq!((info.rtt_us, info.rttvar_us, info.rto_us), (Some(100_000), 37_500, 250_000));
+                let info = a.transport_info(); assert_eq!((info.rtt_us, info.rttvar_us, info.rto_us), (Some(100_000), 37_500, 250_000));
                 a.set_keepalive(Some(KeepaliveConfig { idle_us: 100, interval_us: 50, probes: 2, send_garbage: false })).unwrap();
-                assert_eq!(a.keepalive_deadline, Some(at(200_101)));
-                a.timeout(at(200_101)).unwrap();
-                let keepalive = packet(&mut a, at(200_101));
-                assert_eq!(a.keepalive_deadline, Some(at(200_151)));
-                a.set_keepalive(None).unwrap();
-                a.write(b"timeout").unwrap();
-                assert_eq!(a.sws_deadline, Some(at(700_101)));
-                a.set_user_timeout(123).unwrap();
-                a.set_application_timeout(Some(321)).unwrap();
+                assert_eq!(a.keepalive_deadline, Some(at(200_101))); a.timeout(at(200_101)).unwrap();
+                let ka = packet(&mut a, at(200_101)); assert_eq!(a.keepalive_deadline, Some(at(200_151)));
+                a.set_keepalive(None).unwrap(); a.write(b"timeout").unwrap(); assert_eq!(a.sws_deadline, Some(at(700_101)));
+                a.set_user_timeout(123).unwrap(); a.set_application_timeout(Some(321)).unwrap();
                 assert_eq!((a.user_deadline(), a.application_deadline(), a.next_deadline()), (Some(at(200_224)), Some(at(200_422)), Some(at(200_224))));
                 (a.challenge_ack_start, a.challenge_ack_sent) = (Some(at(200_101)), a.config.challenge_ack_limit);
-                a.refresh_challenge_budget(at(1_200_100));
-                assert_eq!(a.challenge_ack_sent, a.config.challenge_ack_limit);
-                a.refresh_challenge_budget(at(1_200_101));
-                assert_eq!(a.challenge_ack_sent, 0);
-                a.update_time(at(200_102)).unwrap();
-                assert_eq!(a.update_time(at(200_101)), Err(Error::TimeWentBackwards));
-                a.time_wait();
-                assert_eq!(a.time_wait_deadline, Some(at(120_200_102)));
-                (vec![syn_b, synack, ack, first, second, data_ack, keepalive], info, data_rto, pto)
+                a.refresh_challenge_budget(at(1_200_100)); assert_eq!(a.challenge_ack_sent, a.config.challenge_ack_limit);
+                a.refresh_challenge_budget(at(1_200_101)); assert_eq!(a.challenge_ack_sent, 0);
+                a.update_time(at(200_102)).unwrap(); assert_eq!(a.update_time(at(200_101)), Err(Error::TimeWentBackwards));
+                a.time_wait(); assert_eq!(a.time_wait_deadline, Some(at(120_200_102)));
+                (vec![syn_b, synack, ack, first, second, data_ack, ka], info, data_rto, pto)
             };
             assert_eq!(trace(1), trace(1000));
         }
     }
-}
-
-#[test]
-fn nanoseconds_preserve_sub_microsecond_rtt_and_rack_window() {
     for rack in [false, true] {
-        let cfg = ConnectionConfig {
-            sack: true, rack, tlp: rack, peer_max_ack_delay_us: 0,
-            timebase: CallerTimebase { units_per_second: 1_000_000_000, ..CallerTimebase::default() },
-            ..config(16_000, 1000)
-        };
+        let cfg = ConnectionConfig { sack: true, rack, tlp: rack, peer_max_ack_delay_us: 0, timebase: CallerTimebase { units_per_second: 1_000_000_000, ..Default::default() }, ..config(16_000, 1000) };
         let (mut a, _) = pair_cfg(cfg.clone(), cfg, 100, 0, 500);
         assert_eq!((a.rtt.srtt(), a.rtt.variance(), a.transport_info().rtt_us, a.rack_enabled()), (Some(500), 250, Some(0), rack));
-        a.write(&[1; 2000]).unwrap();
-        tx_n(&mut a, 1000, 2);
-        rack_sack(&mut a, 1500, 0, &[(1000, 2000)]);
+        send_n(&mut a, 1000, 1, 2000, 2); rack_sack(&mut a, 1500, 0, &[(1000, 2000)]);
         assert_eq!((a.rack.ack_sample, a.rack_enabled(), a.rack.deadline), (Some(500), rack, rack.then_some(1625)));
     }
-}
-
-#[test]
-fn caller_units_syn_timeout_guard_and_persist_cap() {
     for scale in [1, 1000] {
-        let cfg = ConnectionConfig {
-            timebase: CallerTimebase { units_per_second: 1_000_000 * scale, ..CallerTimebase::default() },
-            rto_min_us: 200_000, user_timeout_us: 1, ..config(64, 8)
-        };
-        let mut a = Connection::active(tuple(), cfg.clone(), 100, 0).unwrap();
-        assert_eq!(a.user_deadline(), Some(180_000_000 * scale));
-        packet(&mut a, 0);
-        a.timeout(1_000_000 * scale).unwrap();
-        let syn_b = packet(&mut a, 1_000_000 * scale);
+        let cfg = ConnectionConfig { timebase: CallerTimebase { units_per_second: 1_000_000 * scale, ..Default::default() }, rto_min_us: 200_000, user_timeout_us: 1, ..config(64, 8) };
+        let mut a = Connection::active(tuple(), cfg.clone(), 100, 0).unwrap(); assert_eq!(a.user_deadline(), Some(180_000_000 * scale));
+        packet(&mut a, 0); a.timeout(1_000_000 * scale).unwrap(); let syn_b = packet(&mut a, 1_000_000 * scale);
         let mut b = Connection::passive(reverse(tuple()), cfg, 900, 1_000_000 * scale, &seg_a(&syn_b)).unwrap();
-        deliver(&mut b, &mut a, 1_100_000 * scale);
-        deliver(&mut a, &mut b, 1_100_000 * scale);
-        assert_eq!(a.rto(), 3_000_000 * scale);
-        a.set_user_timeout(u64::MAX).unwrap();
-        a.write(b"a").unwrap();
-        deliver(&mut a, &mut b, 1_100_000 * scale);
-        b.timeout(1_300_000 * scale).unwrap();
-        deliver(&mut b, &mut a, 1_300_000 * scale);
-        assert_eq!(a.rto(), 600_000 * scale);
-        a.write(b"b").unwrap();
-        let ack = a.snd_una;
-        ack_a(&mut a, 1_300_000 * scale, ack, 0);
-        (a.persist_interval, a.probe_pending) = (40_000_000 * scale, true);
-        packet(&mut a, 1_300_000 * scale);
-        assert_eq!(a.persist_interval, 60_000_000 * scale);
-    }
-}
-
-#[test]
-fn caller_ticks_timestamp_wakeup_wrap_paws_and_overflow() {
-    for scale in [1, 1000] {
-        for granularity in [TimestampGranularity::Milliseconds, TimestampGranularity::Microseconds] {
-            let cfg = ConnectionConfig {
-                timestamps: true, timestamp_granularity: granularity, timestamp_bytes_per_tick: 1,
-                timebase: CallerTimebase { units_per_second: 1_000_000 * scale, ..CallerTimebase::default() },
-                ..config(64, 8)
-            };
-            let period = granularity.tick_us() * scale;
-            let wrap = (1u64 << 32) * period;
-            let mut a = Connection::active(tuple(), cfg.clone(), 100, wrap - period).unwrap();
-            packet(&mut a, wrap - period);
-            a.syn_pending = true;
+        deliver(&mut b, &mut a, 1_100_000 * scale); deliver(&mut a, &mut b, 1_100_000 * scale); assert_eq!(a.rto(), 3_000_000 * scale);
+        a.set_user_timeout(u64::MAX).unwrap(); a.write(b"a").unwrap(); deliver(&mut a, &mut b, 1_100_000 * scale);
+        b.timeout(1_300_000 * scale).unwrap(); deliver(&mut b, &mut a, 1_300_000 * scale); assert_eq!(a.rto(), 600_000 * scale);
+        a.write(b"b").unwrap(); ack_una(&mut a, 1_300_000 * scale, 0);
+        (a.persist_interval, a.probe_pending) = (40_000_000 * scale, true); packet(&mut a, 1_300_000 * scale); assert_eq!(a.persist_interval, 60_000_000 * scale);
+        for g in [TimestampGranularity::Milliseconds, TimestampGranularity::Microseconds] {
+            let cfg = ConnectionConfig { timestamps: true, timestamp_granularity: g, timestamp_bytes_per_tick: 1, timebase: CallerTimebase { units_per_second: 1_000_000 * scale, ..Default::default() }, ..config(64, 8) };
+            let (period, wrap) = (g.tick_us() * scale, (1u64 << 32) * g.tick_us() * scale);
+            let mut a = Connection::active(tuple(), cfg.clone(), 100, wrap - period).unwrap(); packet(&mut a, wrap - period); a.syn_pending = true;
             assert_eq!((a.next_deadline(), a.timestamp_value(wrap - period), a.timestamp_value(wrap)), (Some(wrap), u32::MAX, 0));
-            a.update_time(wrap).unwrap();
-            assert_eq!(a.update_time(wrap - 1), Err(Error::TimeWentBackwards));
+            a.update_time(wrap).unwrap(); assert_eq!(a.update_time(wrap - 1), Err(Error::TimeWentBackwards));
             (a.timestamps, a.state, a.snd_una, a.ts_recent, a.ts_recent_at) = (true, State::Established, a.snd_nxt, 100, wrap);
             let (next, ack) = (a.receive.next(), a.snd_una);
-            timestamp_input(&mut a, wrap + PAWS_RECENT_EXPIRY_US * scale - 1, next, ack, ACK, Some((99, 0)), b"");
-            assert_eq!(a.ts_recent, 100);
-            timestamp_input(&mut a, wrap + PAWS_RECENT_EXPIRY_US * scale, next, ack, ACK, Some((99, 0)), b"");
-            assert_eq!(a.ts_recent, 99);
-            let mut end = Connection::active(tuple(), cfg, 100, u64::MAX - 1).unwrap();
-            packet(&mut end, u64::MAX - 1);
-            end.syn_pending = true;
-            end.set_user_timeout(u64::MAX).unwrap();
-            end.set_application_timeout(Some(u64::MAX)).unwrap();
+            timestamp_input(&mut a, wrap + PAWS_RECENT_EXPIRY_US * scale - 1, next, ack, ACK, Some((99, 0)), b""); assert_eq!(a.ts_recent, 100);
+            timestamp_input(&mut a, wrap + PAWS_RECENT_EXPIRY_US * scale, next, ack, ACK, Some((99, 0)), b""); assert_eq!(a.ts_recent, 99);
+            let mut end = Connection::active(tuple(), cfg, 100, u64::MAX - 1).unwrap(); packet(&mut end, u64::MAX - 1); end.syn_pending = true;
+            end.set_user_timeout(u64::MAX).unwrap(); end.set_application_timeout(Some(u64::MAX)).unwrap();
             assert_eq!((end.rto_deadline, end.next_deadline(), end.user_deadline(), end.application_deadline()), (Some(u64::MAX), Some(u64::MAX), Some(u64::MAX), Some(u64::MAX)));
-            end.time_wait();
-            assert_eq!(end.time_wait_deadline, Some(u64::MAX));
+            end.time_wait(); assert_eq!(end.time_wait_deadline, Some(u64::MAX));
         }
     }
 }
@@ -1338,27 +754,14 @@ fn caller_ticks_timestamp_wakeup_wrap_paws_and_overflow() {
 // Establish actual cumulative progress beyond ISS, retaining the original
 // congestion window so each recovery scenario still starts at its chosen IW.
 fn prime_newreno(sender: &mut Connection) {
-    let congestion = sender.congestion.clone();
-    sender.write(b"x").unwrap();
-    packet(sender, sender.now + 1);
-    let next = sender.receive.next();
-    let end = sender.snd_nxt;
-    let window = (sender.snd_wnd >> sender.peer_scale) as u16;
-    inject(sender, sender.now + 1, next, end, ACK, window, b"");
-    sender.congestion = congestion;
-    sender.congestion.observe_ack(end);
+    let cc = sender.congestion.clone(); send_w(sender, sender.now + 1, b"x");
+    let (next, end, w) = (sender.receive.next(), sender.snd_nxt, (sender.snd_wnd >> sender.peer_scale) as u16);
+    inject(sender, sender.now + 1, next, end, ACK, w, b""); sender.congestion = cc; sender.congestion.observe_ack(end);
 }
-
 fn primed_pair(cfg: ConnectionConfig, iss: u32) -> (Connection, Connection) {
-    let (mut a, mut b) = pair(cfg, iss);
-    let congestion = a.congestion.clone();
-    a.write(b"x").unwrap();
-    deliver(&mut a, &mut b, 31);
-    b.immediate_ack();
-    deliver(&mut b, &mut a, 32);
-    a.congestion = congestion;
-    a.congestion.observe_ack(a.snd_una);
-    (a, b)
+    let (mut a, mut b) = pair(cfg, iss); let cc = a.congestion.clone();
+    a.write(b"x").unwrap(); deliver(&mut a, &mut b, 31); b.immediate_ack(); deliver(&mut b, &mut a, 32);
+    a.congestion = cc; a.congestion.observe_ack(a.snd_una); (a, b)
 }
 
 #[test]
@@ -1394,34 +797,23 @@ fn primed_pair(cfg: ConnectionConfig, iss: u32) -> (Connection, Connection) {
 //# than the state variable recover.
 fn newreno_initial_boundary_and_loss_epoch_are_distinct() {
     for iss in [100, u32::MAX - 1, u32::MAX] {
-        for algorithm in [RecoveryAlgorithm::Reno, RecoveryAlgorithm::NewReno] {
-            let (mut a, _) = pair(ConnectionConfig { recovery_algorithm: algorithm, ..config(128, 4) }, iss);
-            a.congestion = Congestion::new(4, algorithm, a.config.initial_window, Seq(iss));
-            assert_eq!(a.congestion.ssthresh(), 0x7fff_ffff);
-            a.write(&[1; 32]).unwrap();
-            tx_n(&mut a, 40, 4);
-            let base = a.snd_una;
-            for _ in 0..3 { ack_a(&mut a, 50, base, 128); }
-            assert_eq!(a.retx_pending, algorithm == RecoveryAlgorithm::Reno);
-            if algorithm == RecoveryAlgorithm::Reno { continue; }
-            assert_eq!(a.congestion.ssthresh(), 0x7fff_ffff);
-            ack_a(&mut a, 60, base.wrapping_add(1), 128);
-            for _ in 0..3 { ack_a(&mut a, 70, base.wrapping_add(1), 128); }
+        for alg in [RecoveryAlgorithm::Reno, RecoveryAlgorithm::NewReno] {
+            let (mut a, _) = pair(ConnectionConfig { recovery_algorithm: alg, ..config(128, 4) }, iss);
+            a.congestion = Congestion::new(4, alg, a.config.initial_window, Seq(iss));
+            assert_eq!(a.congestion.ssthresh(), 0x7fff_ffff); send_n(&mut a, 40, 1, 32, 4);
+            let base = a.snd_una; for _ in 0..3 { ack_a(&mut a, 50, base, 128); }
+            assert_eq!(a.retx_pending, alg == RecoveryAlgorithm::Reno);
+            if alg == RecoveryAlgorithm::Reno { continue; }
+            assert_eq!(a.congestion.ssthresh(), 0x7fff_ffff); ack_off(&mut a, 60, base, 1, 128);
+            for _ in 0..3 { ack_off(&mut a, 70, base, 1, 128); }
             assert!(a.retx_pending && a.congestion.ssthresh() == 8);
-            let end = a.snd_nxt;
-            packet(&mut a, 80);
-            ack_a(&mut a, 90, end, 128);
-            assert_eq!(a.congestion.cwnd(), 8);
-            tx_n(&mut a, 100, 2);
-            let threshold = a.congestion.ssthresh();
-            for _ in 0..3 { ack_a(&mut a, 110, end, 128); }
-            assert!(!a.retx_pending && a.congestion.ssthresh() == threshold);
-            let deadline = a.rto_deadline.unwrap();
-            a.timeout(deadline).unwrap();
-            packet(&mut a, deadline);
-            let threshold = a.congestion.ssthresh();
-            for _ in 0..3 { ack_a(&mut a, deadline + 1, end, 128); }
-            assert!(!a.retx_pending && a.congestion.ssthresh() == threshold);
+            let end = a.snd_nxt; packet(&mut a, 80); ack_a(&mut a, 90, end, 128);
+            assert_eq!(a.congestion.cwnd(), 8); tx_n(&mut a, 100, 2);
+            let t = a.congestion.ssthresh(); for _ in 0..3 { ack_a(&mut a, 110, end, 128); }
+            assert!(!a.retx_pending && a.congestion.ssthresh() == t);
+            let dl = fire_rto(&mut a); packet(&mut a, dl);
+            let t = a.congestion.ssthresh(); for _ in 0..3 { ack_a(&mut a, dl + 1, end, 128); }
+            assert!(!a.retx_pending && a.congestion.ssthresh() == t);
         }
     }
 }
@@ -1439,29 +831,19 @@ fn unavailable_sack_feedback_uses_newreno_without_bilateral_permission() {
             let cfg = ConnectionConfig { sack: true, rack, prr, initial_window: InitialWindow::Iw10, ..config(128, 4) };
             let (mut a, mut b) = pair_cfg(cfg.clone(), ConnectionConfig { sack: false, ..cfg }, iss, 10, 20);
             assert!(a.sack_receive && !a.sack_send);
-            a.write(b"x").unwrap();
-            deliver(&mut a, &mut b, 31);
-            b.immediate_ack();
-            deliver(&mut b, &mut a, 32);
-            a.write(&[0x55; 40]).unwrap();
-            let flight = tx_n(&mut a, 40, 10);
+            a.write(b"x").unwrap(); deliver(&mut a, &mut b, 31); b.immediate_ack(); deliver(&mut b, &mut a, 32);
+            a.write(&[0x55; 40]).unwrap(); let flight = tx_n(&mut a, 40, 10);
             let (base, cwnd) = (a.snd_una, a.congestion.cwnd());
-            for (i, bytes) in flight.iter().enumerate().skip(1) {
-                if i == 2 { continue; }
-                b.input(50, &seg_a(bytes)).unwrap();
-                let ack = deliver(&mut b, &mut a, 50);
+            for (_, bytes) in flight.iter().enumerate().skip(1).filter(|&(i, _)| i != 2) {
+                b.input(50, &seg_a(bytes)).unwrap(); let ack = deliver(&mut b, &mut a, 50);
                 assert!(seg_b(&ack).options.sack_blocks.iter().all(Option::is_none));
                 if a.duplicate_acks <= 2 { assert!(!a.limited_pending && a.congestion.cwnd() == cwnd); }
             }
             assert!(a.congestion.in_fast_recovery() && a.sack_recovery.is_none() && a.prr.is_some() == prr);
-            let r1 = deliver(&mut a, &mut b, 60);
-            assert_eq!(seg_a(&r1).header.sequence, base.0);
-            deliver(&mut b, &mut a, 61);
-            assert!(a.congestion.in_fast_recovery() && a.retx_pending);
-            let r2 = deliver(&mut a, &mut b, 62);
-            assert_eq!(seg_a(&r2).header.sequence, base.wrapping_add(8).0);
-            deliver(&mut b, &mut a, 63);
-            assert!(!a.congestion.in_recovery() && a.flight() == 0);
+            assert_eq!(seg_a(&deliver(&mut a, &mut b, 60)).header.sequence, base.0);
+            deliver(&mut b, &mut a, 61); assert!(a.congestion.in_fast_recovery() && a.retx_pending);
+            assert_eq!(seg_a(&deliver(&mut a, &mut b, 62)).header.sequence, s_u(base, 8));
+            deliver(&mut b, &mut a, 63); assert!(!a.congestion.in_recovery() && a.flight() == 0);
         }
     }
 }
@@ -1481,37 +863,22 @@ fn unavailable_sack_feedback_uses_newreno_without_bilateral_permission() {
 fn enhanced_exit_uses_avoidance_below_threshold_until_rto() {
     for mode in 0..3 {
         for iss in [100, u32::MAX - 20] {
-            let cfg = ConnectionConfig { sack: mode != 0, rack: mode >= 2, prr: mode == 3, initial_window: InitialWindow::Iw10, ..config(8192, 1000) };
-            let (mut a, _) = pair(cfg, iss);
-            prime_newreno(&mut a);
-            a.write(&[1; 8000]).unwrap();
-            tx_n(&mut a, 100_000, 8);
+            let (mut a, _) = pair(ConnectionConfig { sack: mode != 0, rack: mode >= 2, prr: mode == 3, initial_window: InitialWindow::Iw10, ..config(8192, 1000) }, iss);
+            prime_newreno(&mut a); send_n(&mut a, 100_000, 1, 8000, 8);
             let (base, end, seq) = (a.snd_una, a.snd_nxt, a.receive.next());
-            if mode == 0 {
-                for _ in 0..3 { ack_a(&mut a, 200_000, base, 8192); }
-            } else {
-                inject_sack(&mut a, 200_000, seq, base, ACK, 8192, b"", &[(base.wrapping_add(1000).0, end.0)]);
+            if mode == 0 { for _ in 0..3 { ack_a(&mut a, 200_000, base, 8192); } }
+            else {
+                inject_sack(&mut a, 200_000, seq, base, ACK, 8192, b"", &[(s_u(base, 1000), end.0)]);
                 if a.sack_recovery.is_none() { a.timeout(a.rack.deadline.unwrap()).unwrap(); }
                 assert!(a.sack_recovery.is_some() && a.prr.is_some() == (mode == 3));
             }
-            let now = a.now + 1;
-            packet(&mut a, now);
-            ack_a(&mut a, now + 1, end, 8192);
+            let now = a.now + 1; packet(&mut a, now); ack_a(&mut a, now + 1, end, 8192);
             assert!(!a.congestion.in_recovery() && (a.congestion.cwnd(), a.congestion.ssthresh()) == (2000, 4000));
-            a.write(&[2; 4000]).unwrap();
-            tx_n(&mut a, now + 2, 2);
-            ack_a(&mut a, now + 100_002, end.wrapping_add(1000), 8192);
-            assert_eq!(a.congestion.cwnd(), 2000);
-            ack_a(&mut a, now + 100_003, end.wrapping_add(2000), 8192);
-            assert_eq!(a.congestion.cwnd(), 3000);
-            tx_n(&mut a, now + 100_004, 2);
-            let deadline = a.rto_deadline.unwrap();
-            a.timeout(deadline).unwrap();
-            assert_eq!(a.congestion.cwnd(), 1000);
-            packet(&mut a, deadline);
-            let una = a.snd_una;
-            ack_a(&mut a, deadline + 1, una.wrapping_add(1000), 8192);
-            assert_eq!(a.congestion.cwnd(), 2000);
+            send_n(&mut a, now + 2, 2, 4000, 2);
+            ack_off(&mut a, now + 100_002, end, 1000, 8192); assert_eq!(a.congestion.cwnd(), 2000);
+            ack_off(&mut a, now + 100_003, end, 2000, 8192); assert_eq!(a.congestion.cwnd(), 3000);
+            tx_n(&mut a, now + 100_004, 2); let dl = fire_rto(&mut a); assert_eq!(a.congestion.cwnd(), 1000);
+            packet(&mut a, dl); ack_u_off(&mut a, dl + 1, 1000, 8192); assert_eq!(a.congestion.cwnd(), 2000);
         }
     }
 }
@@ -1546,31 +913,19 @@ fn enhanced_exit_uses_avoidance_below_threshold_until_rto() {
 fn congestion_avoidance_rtt_flights_resist_delayed_and_divided_acks() {
     for divided in [false, true] {
         let (mut a, _) = pair(config(32768, 1000), u32::MAX - 2000);
-        prime_newreno(&mut a);
-        a.write(&[1; 4000]).unwrap();
-        tx_n(&mut a, 100_000, 4);
-        let d = a.rto_deadline.unwrap();
-        a.timeout(d).unwrap();
-        packet(&mut a, d);
-        let base = a.snd_una;
-        ack_a(&mut a, d + 100_000, base.wrapping_add(1000), 32768);
-        assert_eq!((a.congestion.cwnd(), a.congestion.ssthresh()), (2000, 2000));
-        ack_a(&mut a, d + 100_001, base.wrapping_add(4000), 32768);
-        let mut now = d + 100_002;
+        prime_newreno(&mut a); send_n(&mut a, 100_000, 1, 4000, 4);
+        let d = fire_rto(&mut a); packet(&mut a, d); let base = a.snd_una;
+        ack_off(&mut a, d + 100_000, base, 1000, 32768); assert_eq!((a.congestion.cwnd(), a.congestion.ssthresh()), (2000, 2000));
+        ack_off(&mut a, d + 100_001, base, 4000, 32768); let mut now = d + 100_002;
         for _ in 0..3 {
-            let (cwnd, before) = (a.congestion.cwnd(), a.acknowledged());
+            let (cwnd, before, base) = (a.congestion.cwnd(), a.acknowledged(), a.snd_una);
             a.write(&vec![2; cwnd as usize]).unwrap();
-            let base = a.snd_una;
-            let mut outputs = 0;
-            while let Some(n) = a.transmit(now, &mut [0; 2048]).unwrap() { assert!(n > 20); outputs += 1; }
-            assert_eq!((outputs, a.data_flight()), (cwnd / 1000, cwnd));
-            no_tx(&mut a, now + 99_999);
-            now += 100_000;
-            let (step, mut covered) = (if divided { 1 } else { 2000 }, 0);
-            while covered < cwnd {
-                covered = (covered + step).min(cwnd);
-                ack_a(&mut a, now, base.wrapping_add(covered), 32768);
-                assert_eq!((a.acknowledged() - before, a.data_flight(), a.congestion.cwnd()), (u64::from(covered), cwnd - covered, cwnd + if covered == cwnd { 1000 } else { 0 }));
+            let pkts = drain_pkts(&mut a, now); assert!(pkts.iter().all(|p| p.raw.len() > 20) && (pkts.len() as u32, a.data_flight()) == (cwnd / 1000, cwnd));
+            no_tx(&mut a, now + 99_999); now += 100_000;
+            let (step, mut cov) = (if divided { 1 } else { 2000 }, 0);
+            while cov < cwnd {
+                cov = (cov + step).min(cwnd); ack_off(&mut a, now, base, cov, 32768);
+                assert_eq!((a.acknowledged() - before, a.data_flight(), a.congestion.cwnd()), (u64::from(cov), cwnd - cov, cwnd + if cov == cwnd { 1000 } else { 0 }));
             }
             now += 1;
         }
@@ -1595,38 +950,25 @@ fn congestion_avoidance_rtt_flights_resist_delayed_and_divided_acks() {
 //# After receiving 3 duplicate ACKs, TCP performs a retransmission of what appears to be the
 //# missing segment, without waiting for the retransmission timer to expire.
 fn duplicate_ack_eligibility_and_intervening_advancement_reset() {
-    for variant in 0..8 {
-        let (mut a, _) = pair(config(128, 4), 100);
-        prime_newreno(&mut a);
-        if variant == 7 { a.shutdown().unwrap(); packet(&mut a, 40); assert_eq!((a.flight(), a.data_flight()), (1, 0)); }
-        else if variant != 0 { a.write(&[1; 16]).unwrap(); tx_n(&mut a, 40, 4); }
+    for v in 0..8 {
+        let (mut a, _) = pair(config(128, 4), 100); prime_newreno(&mut a);
+        if v == 7 { a.shutdown().unwrap(); packet(&mut a, 40); assert_eq!((a.flight(), a.data_flight()), (1, 0)); }
+        else if v != 0 { send_n(&mut a, 40, 1, 16, 4); }
         let (seq, una) = (a.receive.next(), a.snd_una);
-        let (ack, flags, window, payload): (_, _, _, &[u8]) = match variant {
+        let (ack, fl, w, pay): (_, _, _, &[u8]) = match v {
             1 => (una, ACK, 128, b"data"), 2 => (una, ACK | SYN, 128, b""), 3 => (una, ACK | FIN, 128, b""),
-            4 => (una.wrapping_add(u32::MAX), ACK, 128, b""), 5 => (una, ACK, 127, b""), 6 => (una, ACK, 0, b""),
-            _ => (una, ACK, 128, b""),
+            4 => (s_add(una, u32::MAX), ACK, 128, b""), 5 => (una, ACK, 127, b""), 6 => (una, ACK, 0, b""), _ => (una, ACK, 128, b""),
         };
-        inject(&mut a, 50, seq, ack, flags, window, payload);
-        assert!(!a.retx_pending && a.duplicate_acks == 0);
+        inject(&mut a, 50, seq, ack, fl, w, pay); assert!(!a.retx_pending && a.duplicate_acks == 0);
     }
-    let (mut a, _) = pair(config(128, 4), u32::MAX - 7);
-    prime_newreno(&mut a);
-    a.write(&[1; 16]).unwrap();
-    tx_n(&mut a, 40, 4);
+    let (mut a, _) = pair(config(128, 4), u32::MAX - 7); prime_newreno(&mut a); send_n(&mut a, 40, 1, 16, 4);
     let (seq, una) = (a.receive.next(), a.snd_una);
     for _ in 0..2 { ack_a(&mut a, 50, una, 128); }
-    ack_a(&mut a, 60, una.wrapping_add(1), 128);
-    assert_eq!(a.duplicate_acks, 0);
-    for _ in 0..2 { ack_a(&mut a, 70, una.wrapping_add(1), 128); }
-    assert!(!a.retx_pending);
-    inject(&mut a, 71, seq, una.wrapping_add(1), ACK, 128, b"x");
-    assert_eq!(a.duplicate_acks, 0);
-    for count in 1..=3 {
-        ack_a(&mut a, 80, una.wrapping_add(1), 128);
-        assert_eq!(a.retx_pending, count == 3);
-    }
-    let retry = packet(&mut a, 81);
-    assert_eq!(seg_a(&retry).header.sequence, una.wrapping_add(1).0);
+    ack_off(&mut a, 60, una, 1, 128); assert_eq!(a.duplicate_acks, 0);
+    for _ in 0..2 { ack_off(&mut a, 70, una, 1, 128); }
+    assert!(!a.retx_pending); inject(&mut a, 71, seq, s_add(una, 1), ACK, 128, b"x"); assert_eq!(a.duplicate_acks, 0);
+    for c in 1..=3 { ack_off(&mut a, 80, una, 1, 128); assert_eq!(a.retx_pending, c == 3); }
+    assert_eq!(tx(&mut a, 81).seq(), s_u(una, 1));
 }
 
 #[test]
@@ -1644,16 +986,11 @@ fn partial_gap_ack_is_immediate_and_output_is_coalesced() {
     for sack in [false, true] {
         let (mut a, _) = pair(ConnectionConfig { sack, ..config(128, 8) }, 100);
         let (base, ack) = (a.receive.next(), a.snd_nxt);
-        for (off, data, immediate) in [(8, &b"ijkl"[..], true), (0, &b"ab"[..], true), (2, &b"cd"[..], true), (4, &b"efgh"[..], true), (12, &b"mn"[..], false)] {
-            inject(&mut a, 40, base.wrapping_add(off), ack, ACK, 128, data);
-            assert_eq!(a.ack_pending, immediate);
-            if !immediate { a.timeout(200_040).unwrap(); }
-            let now = a.now;
-            let b1 = packet(&mut a, now);
-            assert_eq!(seg_a(&b1).header.acknowledgment, a.receive.next().0);
-            no_tx(&mut a, now);
-            a.timeout(now).unwrap();
-            no_tx(&mut a, now);
+        for (off, data, imm) in [(8, &b"ijkl"[..], true), (0, &b"ab"[..], true), (2, &b"cd"[..], true), (4, &b"efgh"[..], true), (12, &b"mn"[..], false)] {
+            inject(&mut a, 40, s_add(base, off), ack, ACK, 128, data); assert_eq!(a.ack_pending, imm);
+            if !imm { a.timeout(200_040).unwrap(); }
+            let now = a.now; assert_eq!(tx(&mut a, now).ack(), a.receive.next().0);
+            no_tx(&mut a, now); a.timeout(now).unwrap(); no_tx(&mut a, now);
         }
     }
 }
@@ -1664,23 +1001,16 @@ fn partial_gap_ack_is_immediate_and_output_is_coalesced() {
 //= reason=Separate payload FlightSize from transport sequence-space flight: SYN0/FIN0 payload accounting, SACK-only preservation, divided cumulative release and unchanged cwnd on FIN-only ACK are directly asserted through wrap. RFC9937 PRR snapshots unsacked payload and includes the triggering ACK delivery.
 //# FLIGHT SIZE: The amount of data that has been sent but not yet cumulatively acknowledged.
 fn data_flight_excludes_control_and_retains_sacked_payload() {
-    let mut a = Connection::active(tuple(), sack_config(128), u32::MAX, 0).unwrap();
-    packet(&mut a, 0);
+    let mut a = Connection::active(tuple(), sack_config(128), u32::MAX, 0).unwrap(); packet(&mut a, 0);
     assert_eq!((a.flight(), a.data_flight()), (1, 0));
     let (mut a, _) = pair(ConnectionConfig { initial_window: InitialWindow::Iw10, ..sack_config(128) }, u32::MAX - 100);
-    a.write(&[1; 512]).unwrap();
-    a.shutdown().unwrap();
-    tx_n(&mut a, 40, 4);
-    let (base, end) = (a.snd_una, a.data_high());
-    assert_eq!((a.flight(), a.data_flight()), (513, 512));
-    sack_ack(&mut a, 50, base, &[(base.wrapping_add(128).0, end.0)]);
+    a.write(&[1; 512]).unwrap(); a.shutdown().unwrap(); tx_n(&mut a, 40, 4);
+    let (base, end) = (a.snd_una, a.data_high()); assert_eq!((a.flight(), a.data_flight()), (513, 512));
+    sack_ack(&mut a, 50, base, &[(s_u(base, 128), end.0)]);
     assert_eq!((a.flight(), a.data_flight(), a.send.len(), a.congestion.ssthresh()), (513, 512, 512, 256));
-    sack_ack(&mut a, 60, base.wrapping_add(1), &[]);
-    assert_eq!((a.flight(), a.data_flight(), a.send.len()), (512, 511, 511));
-    sack_ack(&mut a, 70, end, &[]);
-    assert_eq!((a.flight(), a.data_flight()), (1, 0));
-    let cwnd = a.congestion.cwnd();
-    sack_ack(&mut a, 80, end.wrapping_add(1), &[]);
+    sack_ack(&mut a, 60, s_add(base, 1), &[]); assert_eq!((a.flight(), a.data_flight(), a.send.len()), (512, 511, 511));
+    sack_ack(&mut a, 70, end, &[]); assert_eq!((a.flight(), a.data_flight()), (1, 0));
+    let cwnd = a.congestion.cwnd(); sack_ack(&mut a, 80, s_add(end, 1), &[]);
     assert_eq!((a.flight(), a.data_flight(), a.congestion.cwnd()), (0, 0, cwnd));
 }
 
@@ -1691,26 +1021,13 @@ fn data_flight_excludes_control_and_retains_sacked_payload() {
 //# When previously unsent data is available and the new value of cwnd and the receiver's
 //# advertised window allow, a TCP SHOULD send 1*SMSS bytes of previously unsent data.
 fn fourth_duplicate_grants_fresh_mss_only_with_both_windows() {
-    for window in [20, 24, 128] {
-        let (mut a, _) = primed_pair(config(128, 4), 100);
-        a.write(&[1; 32]).unwrap();
-        tx_n(&mut a, 40, 4);
-        let (una, end) = (a.snd_una, a.snd_nxt);
-        ack_a(&mut a, 49, una, window);
-        for _ in 0..3 { ack_a(&mut a, 50, una, window); }
-        packet(&mut a, 51);
-        let fresh = packet(&mut a, 51);
-        assert_eq!((seg_a(&fresh).header.sequence, a.flight()), (end.0, 20));
-        no_tx(&mut a, 51);
-        ack_a(&mut a, 52, una, window);
-        assert_eq!(a.congestion.cwnd(), 24);
-        if window == 20 { no_tx(&mut a, 53); }
-        else {
-            let f2 = packet(&mut a, 53);
-            let s2 = seg_a(&f2);
-            assert_eq!((s2.header.sequence, s2.payload.len()), (end.wrapping_add(4).0, 4));
-            no_tx(&mut a, 53);
-        }
+    for w in [20, 24, 128] {
+        let (mut a, _) = primed_pair(config(128, 4), 100); send_n(&mut a, 40, 1, 32, 4);
+        let (una, end) = (a.snd_una, a.snd_nxt); ack_a(&mut a, 49, una, w);
+        for _ in 0..3 { ack_a(&mut a, 50, una, w); }
+        packet(&mut a, 51); assert_eq!((tx(&mut a, 51).seq(), a.flight()), (end.0, 20)); no_tx(&mut a, 51);
+        ack_a(&mut a, 52, una, w); assert_eq!(a.congestion.cwnd(), 24);
+        if w == 20 { no_tx(&mut a, 53); } else { let s = tx(&mut a, 53); assert_eq!((s.seq(), s.len()), (s_u(end, 4), 4)); no_tx(&mut a, 53); }
     }
 }
 
@@ -1722,34 +1039,22 @@ fn fourth_duplicate_grants_fresh_mss_only_with_both_windows() {
 //# indications of congestion and, therefore, cwnd (and ssthresh) MUST be lowered twice in this
 //# case.
 fn successive_loss_windows_and_lost_fast_retransmission_reduce_twice() {
-    for algorithm in [RecoveryAlgorithm::Reno, RecoveryAlgorithm::NewReno] {
-        for lost_retransmission in [false, true] {
+    for alg in [RecoveryAlgorithm::Reno, RecoveryAlgorithm::NewReno] {
+        for lost_retx in [false, true] {
             for iss in [100, u32::MAX - 20] {
-                let (mut a, _) = pair(ConnectionConfig { recovery_algorithm: algorithm, initial_window: InitialWindow::Iw10, ..config(128, 4) }, iss);
-                prime_newreno(&mut a);
-                a.write(&[1; 40]).unwrap();
-                tx_n(&mut a, 40, 10);
-                let (una, end) = (a.snd_una, a.snd_nxt);
-                for _ in 0..3 { ack_a(&mut a, 50, una, 128); }
-                assert_eq!((a.congestion.cwnd(), a.congestion.ssthresh()), (32, 20));
-                packet(&mut a, 51);
-                if lost_retransmission {
-                    let d = a.rto_deadline.unwrap();
-                    a.timeout(d).unwrap();
-                    assert_eq!((a.congestion.cwnd(), a.congestion.ssthresh()), (4, 10));
-                    packet(&mut a, d);
-                    a.timeout(a.rto_deadline.unwrap()).unwrap();
-                    assert_eq!(a.congestion.ssthresh(), 10);
+                let (mut a, _) = pair(ConnectionConfig { recovery_algorithm: alg, initial_window: InitialWindow::Iw10, ..config(128, 4) }, iss);
+                prime_newreno(&mut a); send_n(&mut a, 40, 1, 40, 10);
+                let (una, end) = (a.snd_una, a.snd_nxt); for _ in 0..3 { ack_a(&mut a, 50, una, 128); }
+                assert_eq!((a.congestion.cwnd(), a.congestion.ssthresh()), (32, 20)); packet(&mut a, 51);
+                if lost_retx {
+                    let d = fire_rto(&mut a); assert_eq!((a.congestion.cwnd(), a.congestion.ssthresh()), (4, 10));
+                    packet(&mut a, d); fire_rto(&mut a); assert_eq!(a.congestion.ssthresh(), 10);
                 } else {
-                    ack_a(&mut a, 60, end, 128);
-                    let cwnd = a.congestion.cwnd();
-                    assert_eq!(cwnd, if algorithm == RecoveryAlgorithm::Reno { 20 } else { 8 });
-                    a.write(&[2; 40]).unwrap();
-                    tx_n(&mut a, 70, cwnd as usize / 4);
-                    ack_a(&mut a, 80, end.wrapping_add(1), 128);
-                    for _ in 0..3 { ack_a(&mut a, 90, end.wrapping_add(1), 128); }
-                    assert!(a.retx_pending && a.congestion.ssthresh() < 20 && a.congestion.cwnd() < 32);
-                    assert_eq!(a.congestion.ssthresh(), ((cwnd - 1) / 2).max(8));
+                    ack_a(&mut a, 60, end, 128); let cwnd = a.congestion.cwnd();
+                    assert_eq!(cwnd, if alg == RecoveryAlgorithm::Reno { 20 } else { 8 });
+                    send_n(&mut a, 70, 2, 40, cwnd as usize / 4); ack_off(&mut a, 80, end, 1, 128);
+                    for _ in 0..3 { ack_off(&mut a, 90, end, 1, 128); }
+                    assert!(a.retx_pending && a.congestion.ssthresh() < 20 && a.congestion.cwnd() < 32 && a.congestion.ssthresh() == ((cwnd - 1) / 2).max(8));
                 }
             }
         }
@@ -1764,24 +1069,15 @@ fn successive_loss_windows_and_lost_fast_retransmission_reduce_twice() {
 //# update the offered window as the receiving application consumes new data (see [RFC813] and page
 //# 42 of [RFC793]).
 fn ack_output_coalesces_duplex_piggyback_and_timer_races() {
-    for piggyback in [false, true] {
-        let (mut a, _) = pair(config(128, 8), 100);
+    for pig in [false, true] {
+        let (mut a, _) = pair(config(128, 8), 100); let (next, ack) = (a.receive.next(), a.snd_nxt);
+        inject(&mut a, 40, next, ack, ACK, 128, b"ab"); assert_eq!(a.ack_deadline, Some(200_040));
+        if pig { a.write(b"reply").unwrap(); } else { a.timeout(200_040).unwrap(); }
+        let now = a.now; assert_eq!(tx(&mut a, now).ack(), s_u(next, 2));
+        no_tx(&mut a, now); a.timeout(200_040).unwrap(); no_tx(&mut a, 200_040);
         let (next, ack) = (a.receive.next(), a.snd_nxt);
-        inject(&mut a, 40, next, ack, ACK, 128, b"ab");
-        assert_eq!(a.ack_deadline, Some(200_040));
-        if piggyback { a.write(b"reply").unwrap(); } else { a.timeout(200_040).unwrap(); }
-        let now = a.now;
-        let b1 = packet(&mut a, now);
-        assert_eq!(seg_a(&b1).header.acknowledgment, next.wrapping_add(2).0);
-        no_tx(&mut a, now);
-        a.timeout(200_040).unwrap();
-        no_tx(&mut a, 200_040);
-        let (next, ack) = (a.receive.next(), a.snd_nxt);
-        inject(&mut a, 200_050, next, ack, ACK, 128, b"cd");
-        inject(&mut a, 400_050, next.wrapping_add(2), ack, ACK, 128, b"ef");
-        a.timeout(400_050).unwrap();
-        packet(&mut a, 400_050);
-        no_tx(&mut a, 400_050);
+        inject(&mut a, 200_050, next, ack, ACK, 128, b"cd"); inject(&mut a, 400_050, s_add(next, 2), ack, ACK, 128, b"ef");
+        a.timeout(400_050).unwrap(); packet(&mut a, 400_050); no_tx(&mut a, 400_050);
     }
 }
 
@@ -1794,54 +1090,33 @@ fn newreno_partial_zero_full_ece_restarts_after_ecn_pause() {
     for iss in [100, u32::MAX - 20] {
         for ece in [false, true] {
             let (mut a, mut b) = primed_pair(ConnectionConfig { initial_window: InitialWindow::Iw10, ..config(128, 4) }, iss);
-            a.write(&[0x55; 40]).unwrap();
-            let flight = tx_n(&mut a, 40, 10);
-            for (count, bytes) in flight[1..9].iter().enumerate() {
-                b.input(50, &seg_a(bytes)).unwrap();
-                let ack = packet(&mut b, 50);
-                if count < 3 { a.input(50, &seg_b(&ack)).unwrap(); }
+            a.write(&[0x55; 40]).unwrap(); let flight = tx_n(&mut a, 40, 10);
+            for (c, bytes) in flight[1..9].iter().enumerate() {
+                b.input(50, &seg_a(bytes)).unwrap(); let ack = packet(&mut b, 50);
+                if c < 3 { a.input(50, &seg_b(&ack)).unwrap(); }
             }
-            deliver(&mut a, &mut b, 60);
-            deliver(&mut b, &mut a, 61);
-            assert_eq!((a.congestion.cwnd(), a.data_flight()), (0, 4));
-            deliver(&mut a, &mut b, 62);
-            b.timeout(200_062).unwrap();
-            let ack_b = packet(&mut b, 200_062);
-            let ack = seg_b(&ack_b);
-            let end = Seq(ack.header.acknowledgment);
-            assert_eq!(end, a.snd_nxt);
-            inject(&mut a, 200_062, Seq(ack.header.sequence), end, ACK | if ece { ECE } else { 0 }, ack.header.window, b"");
+            deliver(&mut a, &mut b, 60); deliver(&mut b, &mut a, 61); assert_eq!((a.congestion.cwnd(), a.data_flight()), (0, 4));
+            deliver(&mut a, &mut b, 62); b.timeout(200_062).unwrap();
+            let ack = tx(&mut b, 200_062); let end = Seq(ack.ack()); assert_eq!(end, a.snd_nxt);
+            inject(&mut a, 200_062, Seq(ack.seq()), end, ACK | if ece { ECE } else { 0 }, ack.h.window, b"");
             assert!(!a.congestion.in_recovery() && (a.congestion.cwnd(), a.congestion.ssthresh(), a.flight(), a.rto_deadline) == (8, 20, 0, None));
             a.write(b"live").unwrap();
             let now = if ece {
-                let pause = a.ecn_pause.unwrap();
-                assert!(a.rare_timers.get() && a.next_deadline() <= Some(pause));
-                no_tx(&mut a, pause - 1);
-                assert_eq!(a.congestion.cwnd(), 8);
-                a.timeout(pause).unwrap();
-                pause
+                let p = a.ecn_pause.unwrap(); assert!(a.rare_timers.get() && a.next_deadline() <= Some(p));
+                no_tx(&mut a, p - 1); assert_eq!(a.congestion.cwnd(), 8); a.timeout(p).unwrap(); p
             } else { 200_063 };
-            let f1 = deliver(&mut a, &mut b, now);
-            let s1 = seg_a(&f1);
-            assert_eq!((s1.header.sequence, s1.payload), (end.0, &b"live"[..]));
-            assert_ne!(s1.header.flags & CWR, 0);
+            let s1 = del_p(&mut a, &mut b, now);
+            assert!(s1.flags() & CWR != 0 && (s1.seq(), &s1.p[..]) == (end.0, &b"live"[..]));
         }
     }
 }
 
 fn opening_for_close(cfg: ConnectionConfig, iss: u32, simultaneous: bool) -> (Connection, Vec<u8>) {
     let mut peer = Connection::active(reverse(tuple()), cfg.clone(), 900, 0).unwrap();
-    let bytes = packet(&mut peer, 0);
-    let syn = wire::parse(ip(reverse(tuple())), &bytes).unwrap();
-    let connection = if simultaneous {
-        let mut connection = Connection::active(tuple(), cfg, iss, 0).unwrap();
-        packet(&mut connection, 0);
-        connection.input(10, &syn).unwrap();
-        connection
-    } else {
-        Connection::passive(tuple(), cfg, iss, 10, &syn).unwrap()
-    };
-    (connection, bytes)
+    let bytes = packet(&mut peer, 0); let syn = seg_b(&bytes);
+    let c = if simultaneous { let mut c = Connection::active(tuple(), cfg, iss, 0).unwrap(); packet(&mut c, 0); c.input(10, &syn).unwrap(); c }
+    else { Connection::passive(tuple(), cfg, iss, 10, &syn).unwrap() };
+    (c, bytes)
 }
 
 #[test]
@@ -1891,94 +1166,53 @@ fn opening_for_close(cfg: ConnectionConfig, iss: u32, simultaneous: bool) -> (Co
 //# listed below.
 fn newreno_partial_ack_wire_timer_and_exit_boundaries() {
     for iss in [100, u32::MAX - 20] {
-        for (send_credit, limit_window, timeout_exit) in [(false, false, false), (true, false, false), (true, true, false), (false, false, true)] {
-            let fresh_bytes = if send_credit { 4 } else { 0 };
+        for (credit, lim_w, to_exit) in [(false, false, false), (true, false, false), (true, true, false), (false, false, true)] {
+            let fresh = if credit { 4 } else { 0 };
             let (mut a, mut b) = primed_pair(ConnectionConfig { initial_window: InitialWindow::Iw10, ..config(128, 4) }, iss);
-            a.set_nagle(false);
-            let data: Vec<u8> = (0..80).collect();
-            a.write(&data).unwrap();
-            let base = a.snd_una;
-            let flight = tx_n(&mut a, 40, 10);
-            let original_end = a.snd_nxt;
+            a.set_nagle(false); let data: Vec<u8> = (0..80).collect(); a.write(&data).unwrap();
+            let base = a.snd_una; let flight = tx_n(&mut a, 40, 10); let orig_end = a.snd_nxt;
             for i in [1, 3, 5, 7, 8, 9] {
-                b.input(50, &seg_a(&flight[i])).unwrap();
-                assert!(b.ack_pending && b.ack_deadline.is_none());
-                let ack = packet(&mut b, 50);
-                if i <= 5 { a.input(50, &seg_b(&ack)).unwrap(); }
+                b.input(50, &seg_a(&flight[i])).unwrap(); assert!(b.ack_pending && b.ack_deadline.is_none());
+                let ack = packet(&mut b, 50); if i <= 5 { a.input(50, &seg_b(&ack)).unwrap(); }
             }
             assert!(a.congestion.in_recovery() && (a.flight(), a.congestion.cwnd()) == (40, 32));
-            if timeout_exit {
-                let b1 = packet(&mut a, 60);
-                assert_eq!(seg_a(&b1).payload, &data[..4]);
-                let (deadline, una) = (a.rto_deadline.unwrap(), a.snd_una);
-                ack_a(&mut a, 61, una, 128);
-                assert_eq!(a.rto_deadline, Some(deadline));
-                a.timeout(deadline - 1).unwrap();
-                assert!(a.congestion.in_recovery());
-                no_tx(&mut a, deadline - 1);
-                a.timeout(deadline).unwrap();
-                assert!(!a.congestion.in_recovery() && a.congestion.cwnd() == 4);
-                small_tx(&mut a, deadline, 19);
-                assert!(a.retx_pending);
-                let b2 = packet(&mut a, deadline);
-                let s2 = seg_a(&b2);
-                assert_eq!((s2.header.sequence, s2.payload, a.snd_nxt, a.rto_deadline), (base.0, &data[..4], original_end, Some(deadline + a.rto())));
+            if to_exit {
+                assert_eq!(tx(&mut a, 60).p, &data[..4]); let dl = a.rto_deadline.unwrap();
+                ack_una(&mut a, 61, 128); assert_eq!(a.rto_deadline, Some(dl));
+                a.timeout(dl - 1).unwrap(); assert!(a.congestion.in_recovery()); no_tx(&mut a, dl - 1);
+                a.timeout(dl).unwrap(); assert!(!a.congestion.in_recovery() && a.congestion.cwnd() == 4);
+                small_tx(&mut a, dl, 19); assert!(a.retx_pending); let s2 = tx(&mut a, dl);
+                assert_eq!((s2.seq(), &s2.p[..], a.snd_nxt, a.rto_deadline), (base.0, &data[..4], orig_end, Some(dl + a.rto())));
                 continue;
             }
-            for (index, now) in [(0, 60), (2, 80), (4, 100), (6, 120)] {
-                let before = (a.snd_nxt, a.rto_deadline, a.retx_pending, a.now);
-                small_tx(&mut a, now, 19);
-                assert_eq!((a.snd_nxt, a.rto_deadline, a.retx_pending, a.now), before);
-                let b1 = deliver(&mut a, &mut b, now);
-                let s1 = seg_a(&b1);
-                assert_eq!((s1.header.sequence, s1.payload, a.rto_deadline), (base.wrapping_add(index * 4).0, &data[index as usize * 4..index as usize * 4 + 4], Some(now + a.rto())));
-                if index == 2 || index == 4 { assert!(a.flight() >= a.congestion.cwnd()); no_tx(&mut a, now); }
-                if index == 6 && fresh_bytes != 0 {
-                    if limit_window {
-                        let una = a.snd_una;
-                        ack_a(&mut a, now, una, 18);
-                        assert_eq!(a.snd_wnd, 18);
-                        no_tx(&mut a, now);
-                        ack_a(&mut a, now, una, 20);
-                        assert_eq!(a.snd_wnd, 20);
-                    }
-                    let (deadline, high) = (a.rto_deadline, a.snd_nxt);
-                    small_tx(&mut a, now, 19);
-                    assert_eq!((a.snd_nxt, a.rto_deadline), (high, deadline));
-                    let f1 = packet(&mut a, now);
-                    let sf = seg_a(&f1);
-                    assert_eq!((sf.header.sequence, sf.payload, a.rto_deadline), (original_end.0, &data[40..40 + fresh_bytes], deadline));
+            for (idx, now) in [(0u32, 60u64), (2, 80), (4, 100), (6, 120)] {
+                small_noop(&mut a, now, 19, |a| (a.snd_nxt, a.rto_deadline, a.retx_pending, a.now));
+                let s1 = del_p(&mut a, &mut b, now);
+                assert_eq!((s1.seq(), &s1.p[..], a.rto_deadline), (s_u(base, idx * 4), &data[idx as usize * 4..idx as usize * 4 + 4], Some(now + a.rto())));
+                if idx == 2 || idx == 4 { assert!(a.flight() >= a.congestion.cwnd()); no_tx(&mut a, now); }
+                if idx == 6 && fresh != 0 {
+                    if lim_w { ack_una(&mut a, now, 18); assert_eq!(a.snd_wnd, 18); no_tx(&mut a, now); ack_una(&mut a, now, 20); assert_eq!(a.snd_wnd, 20); }
+                    let dl = a.rto_deadline; small_noop(&mut a, now, 19, |a| (a.snd_nxt, a.rto_deadline));
+                    let sf = tx(&mut a, now); assert_eq!((sf.seq(), &sf.p[..], a.rto_deadline), (orig_end.0, &data[40..40 + fresh], dl));
                 }
                 assert!(b.ack_pending && b.ack_deadline.is_none());
-                let ack_b = deliver(&mut b, &mut a, now + 1);
-                let covered = if index == 6 { 40 } else { index * 4 + 8 };
-                assert_eq!((seg_b(&ack_b).header.acknowledgment, a.acknowledged()), (base.wrapping_add(covered).0, 1 + covered as u64));
-                if index != 6 {
-                    assert_eq!((a.flight(), a.congestion.cwnd(), a.congestion.in_recovery(), a.rto_deadline), (40 - covered, 32 - covered + (index / 2 + 1) * 4, true, Some(now + 1 + a.rto())));
-                    let (deadline, una) = (a.rto_deadline, a.snd_una);
-                    ack_a(&mut a, now + 2, una.wrapping_add(u32::MAX), 128);
-                    assert_eq!(a.rto_deadline, deadline);
+                let ack_b = deliver(&mut b, &mut a, now + 1); let cov = if idx == 6 { 40 } else { idx * 4 + 8 };
+                assert_eq!((seg_b(&ack_b).header.acknowledgment, a.acknowledged()), (s_u(base, cov), 1 + cov as u64));
+                if idx != 6 {
+                    assert_eq!((a.flight(), a.congestion.cwnd(), a.congestion.in_recovery(), a.rto_deadline), (40 - cov, 32 - cov + (idx / 2 + 1) * 4, true, Some(now + 1 + a.rto())));
+                    let dl = a.rto_deadline; ack_u_off(&mut a, now + 2, u32::MAX, 128); assert_eq!(a.rto_deadline, dl);
                 }
             }
-            assert!(!a.congestion.in_recovery() && (a.flight(), a.congestion.cwnd()) == (fresh_bytes as u32, 8));
-            let (deadline, una) = (a.rto_deadline, a.snd_una);
-            ack_a(&mut a, 125, una, 128);
-            assert_eq!(a.rto_deadline, deadline);
-            let (mut sent, mut out, mut next_data) = (0, [0; 128], 40 + fresh_bytes);
-            while let Some(n) = a.transmit(130, &mut out).unwrap() {
-                let s = seg_a(&out[..n]);
-                assert_eq!((s.header.sequence, s.payload), (base.wrapping_add(next_data as u32).0, &data[next_data..next_data + 4]));
-                next_data += 4;
-                sent += 1;
-            }
-            assert_eq!((sent, a.flight()), (if fresh_bytes == 4 { 1 } else { 2 }, 8));
+            assert!(!a.congestion.in_recovery() && (a.flight(), a.congestion.cwnd()) == (fresh as u32, 8));
+            let dl = a.rto_deadline; ack_una(&mut a, 125, 128); assert_eq!(a.rto_deadline, dl);
+            let pkts = drain_pkts(&mut a, 130);
+            for (k, p) in pkts.iter().enumerate() { let off = 40 + fresh + k * 4; assert_eq!((p.seq(), &p.p[..]), (s_u(base, off as u32), &data[off..off + 4])); }
+            assert_eq!((pkts.len(), a.flight()), (if fresh == 4 { 1 } else { 2 }, 8));
         }
     }
 }
 
 #[test]
-// Lost ACKs can validly deflate cwnd to zero; hole retransmission must
-// still progress independently of fresh-data credit.
 //= https://www.rfc-editor.org/rfc/rfc6582#section-3.2
 //= type=test
 //= reason=Actual ten-segment loss trace with lost duplicate ACKs yields literal32-36+4=0, not an MSS floor. Partial hole repair ignores fresh-data credit; lost repair RTO restores one-MSS progress. Controller signed-expression vectors cover positive remainder and negative saturation. newreno_partial_zero_full_ece_restarts_after_ecn_pause covers zero/full-ECE liveness with an explicitly scoped RFC3168 SHOULD departure.
@@ -1987,39 +1221,24 @@ fn newreno_partial_ack_wire_timer_and_exit_boundaries() {
 //# back SMSS bytes to the congestion window.
 fn newreno_nearly_full_partial_ack_zero_window_progress() {
     for iss in [100, u32::MAX - 20] {
-        for delivered_duplicates in [3, 8] {
+        for dups in [3, 8] {
             let (mut a, mut b) = primed_pair(ConnectionConfig { initial_window: InitialWindow::Iw10, ..config(128, 4) }, iss);
-            a.write(&[0x55; 40]).unwrap();
-            let flight = tx_n(&mut a, 40, 10);
-            for (count, bytes) in flight[1..9].iter().enumerate() {
-                b.input(50, &seg_a(bytes)).unwrap();
-                let ack = packet(&mut b, 50);
-                if count < delivered_duplicates { a.input(50, &seg_b(&ack)).unwrap(); }
+            a.write(&[0x55; 40]).unwrap(); let flight = tx_n(&mut a, 40, 10);
+            for (c, bytes) in flight[1..9].iter().enumerate() {
+                b.input(50, &seg_a(bytes)).unwrap(); let ack = packet(&mut b, 50);
+                if c < dups { a.input(50, &seg_b(&ack)).unwrap(); }
             }
-            let cwnd = a.congestion.cwnd();
-            assert_eq!((a.flight(), cwnd), (40, if delivered_duplicates == 3 { 32 } else { 52 }));
-            deliver(&mut a, &mut b, 60);
-            deliver(&mut b, &mut a, 61);
-            assert_eq!((a.acknowledged(), a.flight(), a.congestion.in_recovery(), a.congestion.cwnd()), (37, 4, true, if delivered_duplicates == 3 { 0 } else { 20 }));
-            if delivered_duplicates == 3 {
-                assert_eq!(cwnd as i64 - 36 + 4, 0);
-                let b1 = packet(&mut a, 62);
-                assert_eq!((seg_a(&b1).payload, a.congestion.cwnd()), (&[0x55; 4][..], 0));
-                no_tx(&mut a, 63);
-                let d = a.rto_deadline.unwrap();
-                a.timeout(d).unwrap();
-                assert!(!a.congestion.in_recovery() && a.congestion.cwnd() == 4);
-                deliver(&mut a, &mut b, d);
-                b.timeout(d + 200_000).unwrap();
-                deliver(&mut b, &mut a, d + 200_000);
-                assert_eq!(a.flight(), 0);
-                continue;
+            let cwnd = a.congestion.cwnd(); assert_eq!((a.flight(), cwnd), (40, if dups == 3 { 32 } else { 52 }));
+            deliver(&mut a, &mut b, 60); deliver(&mut b, &mut a, 61);
+            assert_eq!((a.acknowledged(), a.flight(), a.congestion.in_recovery(), a.congestion.cwnd()), (37, 4, true, if dups == 3 { 0 } else { 20 }));
+            if dups == 3 {
+                assert_eq!((cwnd as i64 - 36 + 4, &tx(&mut a, 62).p[..], a.congestion.cwnd()), (0, &[0x55; 4][..], 0));
+                no_tx(&mut a, 63); let d = fire_rto(&mut a); assert!(!a.congestion.in_recovery() && a.congestion.cwnd() == 4);
+                deliver(&mut a, &mut b, d); b.timeout(d + 200_000).unwrap(); deliver(&mut b, &mut a, d + 200_000); assert_eq!(a.flight(), 0);
+            } else {
+                assert_eq!(seg_a(&deliver(&mut a, &mut b, 62)).payload, &[0x55; 4]);
+                b.timeout(200_062).unwrap(); deliver(&mut b, &mut a, 200_062); assert!(!a.congestion.in_recovery());
             }
-            let b1 = deliver(&mut a, &mut b, 62);
-            assert_eq!(seg_a(&b1).payload, &[0x55; 4]);
-            b.timeout(200_062).unwrap();
-            deliver(&mut b, &mut a, 200_062);
-            assert!(!a.congestion.in_recovery());
         }
     }
 }
@@ -2033,32 +1252,18 @@ fn newreno_nearly_full_partial_ack_zero_window_progress() {
 //# re-initialized to 3 seconds when data transmission begins (i.e., after the
 //# three-way handshake completes).
 fn synack_timeout_roles_first_data_and_fresh_sample_guard() {
-    for simultaneous in [false, true] {
+    for sim in [false, true] {
         for iss in [100, u32::MAX] {
-            let (mut a, _) = opening_for_close(config(64, 8), iss, simultaneous);
-            let lost = packet(&mut a, 20);
-            assert_eq!(seg_a(&lost).header.flags & (SYN | ACK), SYN | ACK);
-            let deadline = 1_000_020;
-            assert_eq!(a.rto_deadline, Some(deadline));
-            a.timeout(deadline - 1).unwrap();
-            no_tx(&mut a, deadline - 1);
-            a.timeout(deadline).unwrap();
-            let before = (a.snd_nxt, a.rto_deadline, a.syn_pending, a.now);
-            small_tx(&mut a, deadline, 19);
-            assert_eq!((a.snd_nxt, a.rto_deadline, a.syn_pending, a.now), before);
-            packet(&mut a, deadline);
-            assert!(!a.syn_delivered && (a.rto(), a.rto_deadline) == (2_000_000, Some(3_000_020)));
-            ack_a(&mut a, deadline + 10, Seq(iss).wrapping_add(1), 64);
-            assert_eq!((a.state(), a.syn_timed_out, a.rto()), (State::Established, true, 3_000_000));
-            a.write(b"abcdefgh").unwrap();
-            let b1 = packet(&mut a, deadline + 20);
-            assert_eq!((seg_a(&b1).payload, a.rto_deadline), (&b"abcdefgh"[..], Some(deadline + 20 + 3_000_000)));
-            let end = a.snd_nxt;
-            ack_a(&mut a, deadline + 100_020, end, 64);
-            assert_eq!((a.syn_timed_out, a.rto(), a.rto_deadline), (false, 1_000_000, None));
-            a.write(b"fresh").unwrap();
-            packet(&mut a, deadline + 100_030);
-            assert_eq!(a.rto_deadline, Some(deadline + 1_100_030));
+            let (mut a, _) = opening_for_close(config(64, 8), iss, sim);
+            assert_eq!(tx(&mut a, 20).flags() & (SYN | ACK), SYN | ACK);
+            let dl = 1_000_020; assert_eq!(a.rto_deadline, Some(dl));
+            a.timeout(dl - 1).unwrap(); no_tx(&mut a, dl - 1); a.timeout(dl).unwrap();
+            small_noop(&mut a, dl, 19, |a| (a.snd_nxt, a.rto_deadline, a.syn_pending, a.now));
+            packet(&mut a, dl); assert!(!a.syn_delivered && (a.rto(), a.rto_deadline) == (2_000_000, Some(3_000_020)));
+            ack_a(&mut a, dl + 10, s_add(Seq(iss), 1), 64); assert_eq!((a.state(), a.syn_timed_out, a.rto()), (State::Established, true, 3_000_000));
+            assert_eq!((&send_w(&mut a, dl + 20, b"abcdefgh").p[..], a.rto_deadline), (&b"abcdefgh"[..], Some(dl + 3_000_020)));
+            ack_nxt(&mut a, dl + 100_020, 64); assert_eq!((a.syn_timed_out, a.rto(), a.rto_deadline), (false, 1_000_000, None));
+            send_w(&mut a, dl + 100_030, b"fresh"); assert_eq!(a.rto_deadline, Some(dl + 1_100_030));
         }
     }
 }
@@ -2071,53 +1276,27 @@ fn synack_timeout_roles_first_data_and_fresh_sample_guard() {
 //# FIN segment and send it, and enter FIN-WAIT-1 state; otherwise, queue for
 //# processing after entering ESTABLISHED state.
 fn syn_received_close_commits_early_fin_without_completing_handshake() {
-    for simultaneous in [false, true] {
+    for sim in [false, true] {
         for synack_sent in [false, true] {
             for iss in [100, u32::MAX - 1, u32::MAX] {
                 for both in [false, true] {
-                    let (mut a, _) = opening_for_close(config(64, 8), iss, simultaneous);
+                    let (mut a, _) = opening_for_close(config(64, 8), iss, sim);
                     if synack_sent { packet(&mut a, 20); }
-                    a.shutdown().unwrap();
-                    assert!(!a.handshake_complete() && a.state() == State::SynReceived);
+                    a.shutdown().unwrap(); assert!(!a.handshake_complete() && a.state() == State::SynReceived);
                     if !synack_sent {
-                        let before = (a.now, a.snd_nxt, a.syn_pending, a.rto_deadline);
-                        small_tx(&mut a, 20, 19);
-                        assert_eq!((a.now, a.snd_nxt, a.syn_pending, a.rto_deadline), before);
-                        let b1 = packet(&mut a, 20);
-                        let synack = seg_a(&b1);
-                        assert_eq!((synack.header.flags & (SYN | ACK | FIN), synack.header.sequence), (SYN | ACK, iss));
-                        assert!(synack.payload.is_empty());
+                        small_noop(&mut a, 20, 19, |a| (a.now, a.snd_nxt, a.syn_pending, a.rto_deadline));
+                        let sa = tx(&mut a, 20); assert!(sa.p.is_empty() && (sa.flags() & (SYN | ACK | FIN), sa.seq()) == (SYN | ACK, iss));
                     }
-                    let before = (a.now, a.snd_nxt, a.state, a.fin_sequence, a.rto_deadline, a.sample);
-                    small_tx(&mut a, 30, 19);
-                    assert_eq!((a.now, a.snd_nxt, a.state, a.fin_sequence, a.rto_deadline, a.sample), before);
-                    let b2 = packet(&mut a, 30);
-                    let fin = seg_a(&b2);
-                    assert_eq!((fin.header.flags & (SYN | ACK | FIN), fin.header.sequence), (ACK | FIN, iss.wrapping_add(1)));
-                    assert!(fin.payload.is_empty() && !a.handshake_complete() && !a.synchronized() && !a.events_pending());
-                    assert_eq!((a.state(), a.snd_nxt, a.read(&mut [0; 1])), (State::FinWait1, Seq(iss.wrapping_add(2)), Err(Error::WouldBlock)));
+                    small_noop(&mut a, 30, 19, |a| (a.now, a.snd_nxt, a.state, a.fin_sequence, a.rto_deadline, a.sample));
+                    let fin = tx(&mut a, 30);
+                    assert!(fin.p.is_empty() && !a.handshake_complete() && !a.synchronized() && !a.events_pending() && (fin.flags() & (SYN | ACK | FIN), fin.seq(), a.state(), a.snd_nxt, a.read(&mut [0; 1])) == (ACK | FIN, iss.wrapping_add(1), State::FinWait1, Seq(iss.wrapping_add(2)), Err(Error::WouldBlock)));
                     no_tx(&mut a, 31);
-                    inject(&mut a, 32, Seq(901), Seq(iss), ACK, 64, b"bad");
-                    assert!(!a.handshake_complete());
-                    packet(&mut a, 32);
-                    inject(&mut a, 33, Seq(901), Seq(iss.wrapping_add(3)), ACK, 64, b"bad");
-                    assert!(!a.handshake_complete());
-                    packet(&mut a, 33);
+                    for (t, bad) in [(32, iss), (33, iss.wrapping_add(3))] { inject(&mut a, t, Seq(901), Seq(bad), ACK, 64, b"bad"); assert!(!a.handshake_complete()); packet(&mut a, t); }
                     inject(&mut a, 40, Seq(901), Seq(iss.wrapping_add(if both { 2 } else { 1 })), ACK, 64, b"");
-                    assert!(a.handshake_complete() && a.synchronized());
-                    assert_eq!((a.state(), a.acknowledged()), (if both { State::FinWait2 } else { State::FinWait1 }, 0));
                     let ev = a.take_events();
-                    assert!(ev.connected && !ev.writable && ev.acknowledged.is_none());
-                    if !both {
-                        inject(&mut a, 50, Seq(901), Seq(iss.wrapping_add(2)), ACK, 64, b"");
-                        assert_eq!(a.state(), State::FinWait2);
-                        assert!(!a.take_events().connected);
-                    }
-                    assert!(a.handshake_complete());
-                    a.abort();
-                    assert!(a.reset_pending() && a.handshake_complete());
-                    packet(&mut a, 60);
-                    assert!(!a.reset_pending());
+                    assert!(a.handshake_complete() && a.synchronized() && ev.connected && !ev.writable && ev.acknowledged.is_none() && (a.state(), a.acknowledged()) == (if both { State::FinWait2 } else { State::FinWait1 }, 0));
+                    if !both { inject(&mut a, 50, Seq(901), Seq(iss.wrapping_add(2)), ACK, 64, b""); assert!(a.state() == State::FinWait2 && !a.take_events().connected); }
+                    a.abort(); assert!(a.reset_pending() && a.handshake_complete()); packet(&mut a, 60); assert!(!a.reset_pending());
                 }
             }
         }
@@ -2125,248 +1304,110 @@ fn syn_received_close_commits_early_fin_without_completing_handshake() {
 }
 
 #[test]
-fn syn_received_close_peer_fin_completes_handshake_and_read_half() {
+fn early_fin_handshake_lifecycle_matrix() {
     for iss in [100, u32::MAX] {
-        for simultaneous in [false, true] {
-            for acknowledges_fin in [false, true] {
-                let (mut a, _) = opening_for_close(config(64, 8), iss, simultaneous);
-                a.shutdown().unwrap();
-                packet(&mut a, 20);
-                packet(&mut a, 30);
-                assert!(!a.handshake_complete());
-                inject(&mut a, 40, Seq(901), Seq(iss.wrapping_add(if acknowledges_fin { 2 } else { 1 })), ACK | FIN, 64, b"reply");
-                assert!(a.handshake_complete() && a.acknowledged() == 0);
-                assert_eq!(a.state(), if acknowledges_fin { State::TimeWait } else { State::Closing });
+        for sim in [false, true] {
+            for ack_fin in [false, true] {
+                let (mut a, _) = opening_for_close(config(64, 8), iss, sim);
+                a.shutdown().unwrap(); packet(&mut a, 20); packet(&mut a, 30); assert!(!a.handshake_complete());
+                inject(&mut a, 40, Seq(901), Seq(iss.wrapping_add(if ack_fin { 2 } else { 1 })), ACK | FIN, 64, b"reply");
                 let ev = a.take_events();
-                assert!(ev.connected && ev.half_closed);
-                read_eq(&mut a, b"reply");
-                assert_eq!(a.read(&mut [0; 8]), Ok(0));
-                let b1 = packet(&mut a, 41);
-                let ack = seg_a(&b1);
-                assert_eq!((ack.header.flags & (ACK | SYN | FIN), ack.header.sequence, ack.header.acknowledgment), (ACK, iss.wrapping_add(2), 907));
-                if !acknowledges_fin {
-                    inject(&mut a, 50, Seq(907), Seq(iss.wrapping_add(2)), ACK, 64, b"");
-                    assert_eq!(a.state(), State::TimeWait);
-                    assert!(!a.take_events().connected);
-                }
+                assert!(a.handshake_complete() && ev.connected && ev.half_closed && (a.acknowledged(), a.state()) == (0, if ack_fin { State::TimeWait } else { State::Closing }));
+                read_eq(&mut a, b"reply"); assert_eq!(a.read(&mut [0; 8]), Ok(0));
+                let ack = tx(&mut a, 41); assert_eq!((ack.flags() & (ACK | SYN | FIN), ack.seq(), ack.ack()), (ACK, iss.wrapping_add(2), 907));
+                if !ack_fin { inject(&mut a, 50, Seq(907), Seq(iss.wrapping_add(2)), ACK, 64, b""); assert!(a.state() == State::TimeWait && !a.take_events().connected); }
                 assert!(a.time_wait_valid(50));
             }
         }
     }
-}
-
-#[test]
-fn syn_received_close_send_history_survives_flush_and_empty_send() {
-    for simultaneous in [false, true] {
+    for sim in [false, true] {
         for mode in 0..3 {
-            let (mut a, _) = opening_for_close(config(64, 8), 100, simultaneous);
+            let (mut a, _) = opening_for_close(config(64, 8), 100, sim);
             match mode {
                 0 => assert_eq!(a.write(b"queued"), Ok(6)),
                 1 => { assert_eq!(a.write(b"discard"), Ok(7)); a.snd_wnd = 0; assert_eq!(a.flush(), Ok(7)); }
                 _ => assert_eq!(a.write(b""), Ok(0)),
             }
-            assert!(a.send_issued);
-            a.shutdown().unwrap();
-            let b1 = packet(&mut a, 20);
-            assert!(seg_a(&b1).payload.is_empty());
-            no_tx(&mut a, 30);
-            assert_eq!(a.state(), State::SynReceived);
-            inject(&mut a, 40, Seq(901), Seq(101), ACK, 64, b"");
-            let b2 = packet(&mut a, 50);
-            let fin = seg_a(&b2);
-            assert_eq!((fin.payload, fin.header.flags & FIN, fin.header.sequence, a.fin_sequence), (if mode == 0 { &b"queued"[..] } else { &b""[..] }, FIN, 101, Some(Seq(if mode == 0 { 107 } else { 101 }))));
+            assert!(a.send_issued); a.shutdown().unwrap(); assert!(tx(&mut a, 20).p.is_empty()); no_tx(&mut a, 30); assert_eq!(a.state(), State::SynReceived);
+            inject(&mut a, 40, Seq(901), Seq(101), ACK, 64, b""); let fin = tx(&mut a, 50);
+            assert_eq!((&fin.p[..], fin.flags() & FIN, fin.seq(), a.fin_sequence), (if mode == 0 { &b"queued"[..] } else { &b""[..] }, FIN, 101, Some(Seq(if mode == 0 { 107 } else { 101 }))));
         }
-    }
-    let (_, syn_bytes) = opening_for_close(config(64, 8), 100, false);
-    let mut a = Connection::active(tuple(), config(64, 8), 100, 0).unwrap();
-    a.write(b"prior").unwrap();
-    packet(&mut a, 0);
-    a.input(10, &seg_b(&syn_bytes)).unwrap();
-    a.snd_wnd = 0;
-    assert_eq!(a.flush(), Ok(5));
-    a.snd_wnd = 64;
-    a.shutdown().unwrap();
-    packet(&mut a, 20);
-    no_tx(&mut a, 30);
-    assert_eq!(a.state(), State::SynReceived);
-    inject(&mut a, 40, Seq(901), Seq(101), ACK, 64, b"");
-    packet(&mut a, 50);
-    assert_eq!(a.state(), State::FinWait1);
-
-    let (mut a, _) = opening_for_close(config(64, 8), 100, false);
-    a.with_local_tx(|a, pool| a.send.write(pool, &[0; 64]));
-    assert_eq!(a.write(b"failed"), Err(Error::WouldBlock));
-    assert!(!a.send_issued);
-    a.snd_wnd = 0;
-    a.flush().unwrap();
-    a.snd_wnd = 64;
-    a.shutdown().unwrap();
-    assert_eq!(a.write(b"late"), Err(Error::InvalidState));
-    assert!(!a.send_issued);
-    packet(&mut a, 20);
-    packet(&mut a, 30);
-    assert_eq!(a.state(), State::FinWait1);
-}
-
-#[test]
-fn early_fin_retransmits_syn_until_ack_then_retransmits_fin() {
-    for simultaneous in [false, true] {
-        let mut cfg = config(64, 8);
-        cfg.user_timeout_us = 1_000_000;
-        let (mut a, syn_bytes) = opening_for_close(cfg, u32::MAX, simultaneous);
-        a.set_application_timeout(Some(200_000_000)).unwrap();
-        a.shutdown().unwrap();
-        packet(&mut a, 20);
-        packet(&mut a, 30);
+        let mut cfg = config(64, 8); cfg.user_timeout_us = 1_000_000;
+        let (mut a, syn_b) = opening_for_close(cfg, u32::MAX, sim);
+        a.set_application_timeout(Some(200_000_000)).unwrap(); a.shutdown().unwrap(); packet(&mut a, 20); packet(&mut a, 30);
         assert_eq!((a.user_deadline(), a.application_deadline()), (Some(a.progress_at + 180_000_000), Some(a.application_progress_at + 200_000_000)));
-        for duplicate in [true, false] {
-            let now = if duplicate { a.input(40, &seg_b(&syn_bytes)).unwrap(); 40 }
-            else { let end = a.rto_deadline.unwrap(); a.timeout(end).unwrap(); end };
-            assert!(a.syn_pending && !a.handshake_complete());
-            let before = (a.now, a.snd_nxt, a.syn_pending, a.rto_deadline);
-            small_tx(&mut a, now, 19);
-            assert_eq!((a.now, a.snd_nxt, a.syn_pending, a.rto_deadline), before);
-            let b1 = packet(&mut a, now);
-            let synack = seg_a(&b1);
-            assert_eq!((synack.header.flags & (SYN | ACK | FIN), synack.header.sequence, a.snd_nxt, a.state()), (SYN | ACK, u32::MAX, Seq(1), State::FinWait1));
-            assert!(synack.payload.is_empty() && a.rto_deadline.is_some());
+        for dup in [true, false] {
+            let now = if dup { a.input(40, &seg_b(&syn_b)).unwrap(); 40 } else { fire_rto(&mut a) };
+            assert!(a.syn_pending && !a.handshake_complete()); small_noop(&mut a, now, 19, |a| (a.now, a.snd_nxt, a.syn_pending, a.rto_deadline));
+            let sa = tx(&mut a, now); assert!(sa.p.is_empty() && a.rto_deadline.is_some() && (sa.flags() & (SYN | ACK | FIN), sa.seq(), a.snd_nxt, a.state()) == (SYN | ACK, u32::MAX, Seq(1), State::FinWait1));
         }
-        let now = a.now + 10;
-        inject(&mut a, now, Seq(901), Seq(0), ACK, 64, b"");
-        assert!(a.handshake_complete() && a.syn_delivered && a.syn_timed_out);
-        assert_eq!((a.state(), a.acknowledged(), a.rto(), a.rto_deadline, a.user_deadline()), (State::FinWait1, 0, 3_000_000, Some(now + 3_000_000), Some(now + 1_000_000)));
-        a.user_timeout_us = 300_000_000;
-        let end = a.rto_deadline.unwrap();
-        a.timeout(end).unwrap();
-        assert!(!a.syn_pending);
-        let b2 = packet(&mut a, end);
-        let fin = seg_a(&b2);
-        assert_eq!((fin.header.flags & (SYN | ACK | FIN), fin.header.sequence), (ACK | FIN, 0));
-        assert!(fin.payload.is_empty());
-        inject(&mut a, end + 10, Seq(901), Seq(1), ACK, 64, b"");
-        assert_eq!(a.state(), State::FinWait2);
+        let now = a.now + 10; inject(&mut a, now, Seq(901), Seq(0), ACK, 64, b"");
+        assert!(a.handshake_complete() && a.syn_delivered && a.syn_timed_out && (a.state(), a.acknowledged(), a.rto(), a.rto_deadline, a.user_deadline()) == (State::FinWait1, 0, 3_000_000, Some(now + 3_000_000), Some(now + 1_000_000)));
+        a.user_timeout_us = 300_000_000; let end = fire_rto(&mut a); assert!(!a.syn_pending);
+        let fin = tx(&mut a, end); assert!(fin.p.is_empty() && (fin.flags() & (SYN | ACK | FIN), fin.seq()) == (ACK | FIN, 0));
+        inject(&mut a, end + 10, Seq(901), Seq(1), ACK, 64, b""); assert_eq!(a.state(), State::FinWait2);
+
+        let cfg = ConnectionConfig { timestamps: true, sack: true, ..config(131072, 1460) };
+        let mut peer = Connection::active(reverse(tuple()), cfg.clone(), 900, 0).unwrap(); let syn_b = packet(&mut peer, 0); let syn = seg_b(&syn_b);
+        let mut a = if sim { let mut a = Connection::active(tuple(), cfg, 100, 0).unwrap(); deliver(&mut a, &mut peer, 0); a.input(10, &syn).unwrap(); a } else { Connection::passive(tuple(), cfg, 100, 10, &syn).unwrap() };
+        a.shutdown().unwrap(); let (sa, fin) = (tx(&mut a, 20), tx(&mut a, 30));
+        assert!(fin.o.timestamps.is_some() && fin.o.window_scale.is_none() && !fin.o.sack_permitted && a.scaling && a.timestamps && a.sack_receive && a.sack_send && (a.snd_wnd, a.peer_scale) == (65535, 2));
+        a.input(40, &syn).unwrap(); let r = tx(&mut a, 40);
+        assert_eq!((r.flags() & (SYN | ACK | FIN), r.o.window_scale, r.o.timestamps, r.o.sack_permitted, r.h.window), (SYN | ACK, sa.o.window_scale, sa.o.timestamps, true, sa.h.window));
+        inject(&mut a, 50, Seq(901), Seq(101), ACK, 1, b"bad"); assert!(!a.handshake_complete());
+        raw_in(&mut a, 60, hdr_b(901, 101, ACK, 1), &[1, 1, 8, 10, 255, 255, 255, 255, 0, 0, 0, 0], b"bad");
+        assert!(!a.handshake_complete() && (a.snd_wnd, a.readable_bytes()) == (65535, 0)); packet(&mut a, 60);
+        if !sim { in_pkt(&mut peer, 10_000, &sa); }
+        let comp = deliver(&mut peer, &mut a, 10_010);
+        assert!(a.take_events().connected && (seg_b(&comp).header.flags & SYN != 0, a.handshake_complete(), a.state(), a.snd_una, a.acknowledged(), a.snd_wnd, a.peer_scale) == (sim, true, State::FinWait1, Seq(101), 0, if sim { 65535 } else { 131072 }, 2));
+        raw_in(&mut a, 11_000, hdr_b(901, 102, ACK, 10), &[1, 1, 8, 10, 0, 0, 0, 11, 0, 0, 0, 0], b"x");
+        assert!(!a.take_events().connected && (a.state(), a.snd_wnd, a.read(&mut [0; 1])) == (State::FinWait2, 40, Ok(1)));
+
+        let (m, mut buf) = (ip(reverse(tuple())), [0; 64]);
+        let sz = wire::encode(m, Header { urgent_pointer: 4, ..hdr_b(900, 0, SYN | PSH | URG, 64) }, &[], b"abc", &mut buf).unwrap();
+        let syn = wire::parse(m, &buf[..sz]).unwrap();
+        let mut a = if sim { let mut a = Connection::active(tuple(), config(64, 8), 100, 0).unwrap(); packet(&mut a, 0); a.input(10, &syn).unwrap(); a } else { Connection::passive(tuple(), config(64, 8), 100, 10, &syn).unwrap() };
+        a.shutdown().unwrap(); packet(&mut a, 20); packet(&mut a, 30);
+        assert_eq!((a.state(), a.readable_bytes(), a.urgent_remaining(), a.read(&mut [0; 3]), a.events_pending()), (State::FinWait1, 0, 0, Err(Error::WouldBlock), false));
+        inject(&mut a, 40, Seq(904), Seq(101), ACK, 64, b""); let ev = a.take_events();
+        assert!(a.handshake_complete() && a.state() == State::FinWait1 && ev.connected && ev.readable && ev.pushed && (ev.urgent, a.urgent_remaining(), a.read(&mut [0; 3])) == (Some(3), 3, Ok(3)));
+
+        let (mut a, _) = opening_for_close(config(64, 8), 100, sim); a.shutdown().unwrap(); packet(&mut a, 20); packet(&mut a, 30);
+        inject(&mut a, 40, Seq(902), Seq(102), RST | ACK, 64, b"bad");
+        assert_eq!((a.state(), a.handshake_complete(), tx(&mut a, 40).flags() & (RST | SYN | FIN | ACK)), (State::FinWait1, false, ACK));
+        inject(&mut a, 50, Seq(901), Seq(102), RST | ACK, 64, b"bad");
+        assert_eq!((a.close_reason(), a.handshake_complete(), a.reset_pending(), a.next_deadline(), a.take_events().closed), (Some(CloseReason::Reset), false, false, None, if sim { Some(CloseReason::Reset) } else { None }));
+
+        let (mut a, _) = opening_for_close(config(64, 8), 100, sim); a.snd_wnd = 0; a.shutdown().unwrap();
+        assert_eq!(tx(&mut a, 20).flags() & (SYN | ACK | FIN), SYN | ACK); no_tx(&mut a, 30); assert_eq!(a.state(), State::SynReceived);
+        inject(&mut a, 40, Seq(901), Seq(101), ACK, 0, b""); assert!(a.handshake_complete() && a.state() == State::Established && a.persist_deadline.is_some()); no_tx(&mut a, 50);
+        inject(&mut a, 60, Seq(901), Seq(101), ACK, 64, b""); let fin = tx(&mut a, 70);
+        assert_eq!((fin.flags() & (SYN | ACK | FIN), fin.seq(), a.state()), (ACK | FIN, 101, State::FinWait1));
     }
+    let (_, syn_b) = opening_for_close(config(64, 8), 100, false);
+    let mut a = Connection::active(tuple(), config(64, 8), 100, 0).unwrap(); a.write(b"prior").unwrap(); packet(&mut a, 0);
+    a.input(10, &seg_b(&syn_b)).unwrap(); a.snd_wnd = 0; assert_eq!(a.flush(), Ok(5)); a.snd_wnd = 64; a.shutdown().unwrap();
+    packet(&mut a, 20); no_tx(&mut a, 30); assert_eq!(a.state(), State::SynReceived);
+    inject(&mut a, 40, Seq(901), Seq(101), ACK, 64, b""); packet(&mut a, 50); assert_eq!(a.state(), State::FinWait1);
     let (mut a, _) = opening_for_close(config(64, 8), 100, false);
-    a.shutdown().unwrap();
-    packet(&mut a, 20);
-    packet(&mut a, 30);
+    a.with_local_tx(|a, pool| a.send.write(pool, &[0; 64])); assert!((a.write(b"failed"), a.send_issued) == (Err(Error::WouldBlock), false));
+    a.snd_wnd = 0; a.flush().unwrap(); a.snd_wnd = 64; a.shutdown().unwrap();
+    assert!((a.write(b"late"), a.send_issued) == (Err(Error::InvalidState), false));
+    packet(&mut a, 20); packet(&mut a, 30); assert_eq!(a.state(), State::FinWait1);
+    let (mut a, _) = opening_for_close(config(64, 8), 100, false); a.shutdown().unwrap(); packet(&mut a, 20); packet(&mut a, 30);
     a.timeout(a.user_deadline().unwrap()).unwrap();
     assert_eq!((a.close_reason(), a.handshake_complete(), a.next_deadline(), a.reset_pending()), (Some(CloseReason::TimedOut), false, None, false));
 }
 
 #[test]
-fn early_fin_timestamp_validation_and_simultaneous_synack_preserve_negotiation() {
-    for simultaneous in [false, true] {
-        let cfg = ConnectionConfig { timestamps: true, sack: true, ..config(131072, 1460) };
-        let mut peer = Connection::active(reverse(tuple()), cfg.clone(), 900, 0).unwrap();
-        let syn_b = packet(&mut peer, 0);
-        let syn = seg_b(&syn_b);
-        let mut a = if simultaneous {
-            let mut a = Connection::active(tuple(), cfg, 100, 0).unwrap();
-            deliver(&mut a, &mut peer, 0);
-            a.input(10, &syn).unwrap();
-            a
-        } else { Connection::passive(tuple(), cfg, 100, 10, &syn).unwrap() };
-        a.shutdown().unwrap();
-        let synack_b = packet(&mut a, 20);
-        let synack = seg_a(&synack_b);
-        let fin_b = packet(&mut a, 30);
-        let fin = seg_a(&fin_b);
-        assert!(fin.options.timestamps.is_some() && fin.options.window_scale.is_none() && !fin.options.sack_permitted);
-        assert_eq!((a.snd_wnd, a.peer_scale), (65535, 2));
-        assert!(a.scaling && a.timestamps && a.sack_receive && a.sack_send);
-        a.input(40, &syn).unwrap();
-        let retry_b = packet(&mut a, 40);
-        let retry = seg_a(&retry_b);
-        assert_eq!((retry.header.flags & (SYN | ACK | FIN), retry.options.window_scale, retry.options.timestamps, retry.options.sack_permitted, retry.header.window), (SYN | ACK, synack.options.window_scale, synack.options.timestamps, true, synack.header.window));
-        inject(&mut a, 50, Seq(901), Seq(101), ACK, 1, b"bad");
-        assert!(!a.handshake_complete());
-        raw_in(&mut a, 60, hdr_b(901, 101, ACK, 1), &[1, 1, 8, 10, 255, 255, 255, 255, 0, 0, 0, 0], b"bad");
-        assert!(!a.handshake_complete() && (a.snd_wnd, a.readable_bytes()) == (65535, 0));
-        packet(&mut a, 60);
-        if !simultaneous { peer.input(10_000, &synack).unwrap(); }
-        let comp_b = deliver(&mut peer, &mut a, 10_010);
-        assert_eq!((seg_b(&comp_b).header.flags & SYN != 0, a.handshake_complete(), a.state(), a.snd_una, a.acknowledged()), (simultaneous, true, State::FinWait1, Seq(101), 0));
-        assert!(a.take_events().connected && (a.snd_wnd, a.peer_scale) == (if simultaneous { 65535 } else { 131072 }, 2));
-        raw_in(&mut a, 11_000, hdr_b(901, 102, ACK, 10), &[1, 1, 8, 10, 0, 0, 0, 11, 0, 0, 0, 0], b"x");
-        assert_eq!((a.state(), a.snd_wnd, a.read(&mut [0; 1])), (State::FinWait2, 10 << 2, Ok(1)));
-        assert!(!a.take_events().connected);
-    }
-}
-
-#[test]
-fn early_fin_retains_handshake_receive_and_reset_rules() {
-    for simultaneous in [false, true] {
-        let cfg = config(64, 8);
-        let metadata = ip(reverse(tuple()));
-        let mut buf = [0; 64];
-        let h = Header { urgent_pointer: 4, ..hdr_b(900, 0, SYN | PSH | URG, 64) };
-        let sz = wire::encode(metadata, h, &[], b"abc", &mut buf).unwrap();
-        let syn = wire::parse(metadata, &buf[..sz]).unwrap();
-        let mut a = if simultaneous {
-            let mut a = Connection::active(tuple(), cfg, 100, 0).unwrap();
-            packet(&mut a, 0);
-            a.input(10, &syn).unwrap();
-            a
-        } else { Connection::passive(tuple(), cfg, 100, 10, &syn).unwrap() };
-        a.shutdown().unwrap();
-        packet(&mut a, 20);
-        packet(&mut a, 30);
-        assert_eq!((a.state(), a.readable_bytes(), a.urgent_remaining(), a.read(&mut [0; 3]), a.events_pending()), (State::FinWait1, 0, 0, Err(Error::WouldBlock), false));
-        inject(&mut a, 40, Seq(904), Seq(101), ACK, 64, b"");
-        assert!(a.handshake_complete() && a.state() == State::FinWait1);
-        let ev = a.take_events();
-        assert!(ev.connected && ev.readable && ev.pushed && (ev.urgent, a.urgent_remaining(), a.read(&mut [0; 3])) == (Some(3), 3, Ok(3)));
-
-        let (mut a, _) = opening_for_close(config(64, 8), 100, simultaneous);
-        a.shutdown().unwrap();
-        packet(&mut a, 20);
-        packet(&mut a, 30);
-        inject(&mut a, 40, Seq(902), Seq(102), RST | ACK, 64, b"bad");
-        assert_eq!((a.state(), a.handshake_complete()), (State::FinWait1, false));
-        let b1 = packet(&mut a, 40);
-        assert_eq!(seg_a(&b1).header.flags & (RST | SYN | FIN | ACK), ACK);
-        inject(&mut a, 50, Seq(901), Seq(102), RST | ACK, 64, b"bad");
-        assert_eq!((a.close_reason(), a.handshake_complete(), a.reset_pending(), a.next_deadline(), a.take_events().closed), (Some(CloseReason::Reset), false, false, None, if simultaneous { Some(CloseReason::Reset) } else { None }));
-    }
-}
-
-#[test]
-fn syn_received_close_zero_window_defers_fin_but_not_synack() {
-    for simultaneous in [false, true] {
-        let (mut a, _) = opening_for_close(config(64, 8), 100, simultaneous);
-        a.snd_wnd = 0;
-        a.shutdown().unwrap();
-        let b1 = packet(&mut a, 20);
-        assert_eq!(seg_a(&b1).header.flags & (SYN | ACK | FIN), SYN | ACK);
-        no_tx(&mut a, 30);
-        assert_eq!(a.state(), State::SynReceived);
-        inject(&mut a, 40, Seq(901), Seq(101), ACK, 0, b"");
-        assert!(a.handshake_complete() && a.state() == State::Established && a.persist_deadline.is_some());
-        no_tx(&mut a, 50);
-        inject(&mut a, 60, Seq(901), Seq(101), ACK, 64, b"");
-        let b2 = packet(&mut a, 70);
-        let fin = seg_a(&b2);
-        assert_eq!((fin.header.flags & (SYN | ACK | FIN), fin.header.sequence, a.state()), (ACK | FIN, 101, State::FinWait1));
-    }
-}
-
-#[test]
 fn send_state_matrix_preserves_queue_on_rejection() {
     for state in [State::Closed, State::SynSent, State::SynReceived, State::Established, State::FinWait1, State::FinWait2, State::CloseWait, State::Closing, State::LastAck, State::TimeWait] {
-        let (mut a, _) = pair(config(4, 4), 100);
-        a.state = state;
-        let allowed = matches!(state, State::SynSent | State::SynReceived | State::Established | State::CloseWait);
+        let (mut a, _) = pair(config(4, 4), 100); a.state = state;
         let before = (a.send.len(), a.snd_una, a.snd_nxt, a.acknowledged());
-        if allowed {
+        if matches!(state, State::SynSent | State::SynReceived | State::Established | State::CloseWait) {
             assert_eq!((a.write(b"abc"), a.write(b"de"), a.write(b"f")), (Ok(3), Ok(1), Err(Error::WouldBlock)));
-            let mut queued = [0; 4];
-            assert_eq!(a.send.copy(a.local_tx.as_ref().unwrap().arena(), 0, &mut queued), 4);
-            assert_eq!((&queued, a.snd_una, a.snd_nxt, a.acknowledged()), (b"abcd", before.1, before.2, before.3));
-        } else {
-            assert_eq!(a.write(b"late"), Err(Error::InvalidState));
-            assert_eq!((a.send.len(), a.snd_una, a.snd_nxt, a.acknowledged()), before);
-        }
+            let mut q = [0; 4]; assert_eq!((a.send.copy(a.local_tx.as_ref().unwrap().arena(), 0, &mut q), &q, a.snd_una, a.snd_nxt, a.acknowledged()), (4, b"abcd", before.1, before.2, before.3));
+        } else { assert_eq!((a.write(b"late"), a.send.len(), a.snd_una, a.snd_nxt, a.acknowledged()), (Err(Error::InvalidState), before.0, before.1, before.2, before.3)); }
         assert_eq!(a.state(), state);
     }
 }
@@ -2384,22 +1425,13 @@ fn send_state_matrix_preserves_queue_on_rejection() {
 //# will get an "error: connection closing" response. Otherwise, any remaining data can be
 //# used to satisfy the RECEIVE.
 fn shutdown_pushes_unpushed_fifo_and_close_wait_drains_before_eof() {
-    let (mut a, mut b) = pair(config(64, 4), u32::MAX - 2);
-    a.set_nagle(false);
-    a.write_with_push(b"abc", false).unwrap();
-    a.write_with_push(b"def", false).unwrap();
-    a.shutdown().unwrap();
-    let f1 = deliver(&mut a, &mut b, 40);
-    let s1 = seg_a(&f1);
-    assert_eq!((s1.payload, s1.header.flags & FIN), (&b"abcd"[..], 0));
-    let f2 = deliver(&mut a, &mut b, 50);
-    let s2 = seg_a(&f2);
-    assert_eq!((s2.payload, s2.header.flags & FIN != 0, b.state()), (&b"ef"[..], true, State::CloseWait));
-    assert!(b.take_events().half_closed);
-    for expected in [b"ab", b"cd", b"ef"] { read_eq(&mut b, expected); }
+    let (mut a, mut b) = pair(config(64, 4), u32::MAX - 2); a.set_nagle(false);
+    a.write_with_push(b"abc", false).unwrap(); a.write_with_push(b"def", false).unwrap(); a.shutdown().unwrap();
+    let s1 = del_p(&mut a, &mut b, 40); assert_eq!((&s1.p[..], s1.flags() & FIN), (&b"abcd"[..], 0));
+    let s2 = del_p(&mut a, &mut b, 50); assert!(b.take_events().half_closed && (&s2.p[..], s2.flags() & FIN != 0, b.state()) == (&b"ef"[..], true, State::CloseWait));
+    for exp in [b"ab", b"cd", b"ef"] { read_eq(&mut b, exp); }
     assert_eq!((b.read(&mut [0; 2]), b.write(b"reply")), (Ok(0), Ok(5)));
-    deliver(&mut b, &mut a, 60);
-    read_eq(&mut a, b"repl");
+    deliver(&mut b, &mut a, 60); read_eq(&mut a, b"repl");
 }
 
 #[test]
@@ -2428,32 +1460,17 @@ fn shutdown_pushes_unpushed_fifo_and_close_wait_drains_before_eof() {
 //# processing).
 fn receive_acceptability_edges_trim_duplicates_and_wrap() {
     for next in [Seq(901), Seq(u32::MAX - 1)] {
-        for (offset, payload, flags, used, readable, reply) in [
-            (u32::MAX - 1, &b"xxAB"[..], ACK, 2, 2, true), (30, &b"WXYZ"[..], ACK, 2, 0, true),
-            (32, &b"bad"[..], ACK, 0, 0, true), (u32::MAX - 3, &b"old"[..], ACK, 0, 0, true),
-            (32, &b"bad"[..], RST | ACK, 0, 0, false),
-        ] {
-            let (mut a, _) = pair(config(32, 8), 100);
-            a.receive.reset_start(next).unwrap();
-            a.advertised_edge = next.wrapping_add(32);
-            let ack = a.snd_una;
-            inject(&mut a, 40, next.wrapping_add(offset), ack, flags, 32, payload);
-            assert_eq!((a.state(), a.receive_used, a.readable_bytes(), a.receive.next()), (State::Established, used, readable, next.wrapping_add(readable as u32)));
-            let mut out = [0; 64];
-            let pkt = a.transmit(40, &mut out).unwrap();
-            assert_eq!(pkt.is_some(), reply);
-            if let Some(len) = pkt {
-                let s = seg_a(&out[..len]);
-                assert_eq!((s.header.flags, s.header.sequence, s.header.acknowledgment, s.payload.is_empty()), (ACK, a.snd_nxt.0, a.receive.next().0, true));
-            }
-            if readable != 0 { read_eq(&mut a, b"AB"); }
+        for (off, pay, fl, used, rdb, reply) in [(u32::MAX - 1, &b"xxAB"[..], ACK, 2, 2, true), (30, &b"WXYZ"[..], ACK, 2, 0, true), (32, &b"bad"[..], ACK, 0, 0, true), (u32::MAX - 3, &b"old"[..], ACK, 0, 0, true), (32, &b"bad"[..], RST | ACK, 0, 0, false)] {
+            let (mut a, _) = pair(config(32, 8), 100); a.receive.reset_start(next).unwrap(); a.advertised_edge = s_add(next, 32);
+            let ack = a.snd_una; inject(&mut a, 40, s_add(next, off), ack, fl, 32, pay);
+            assert_eq!((a.state(), a.receive_used, a.readable_bytes(), a.receive.next()), (State::Established, used, rdb, s_add(next, rdb as u32)));
+            let pkts = drain_pkts(&mut a, 40); assert_eq!(pkts.len(), usize::from(reply));
+            if let Some(s) = pkts.first() { assert_eq!((s.flags(), s.seq(), s.ack(), s.p.is_empty()), (ACK, a.snd_nxt.0, a.receive.next().0, true)); }
+            if rdb != 0 { read_eq(&mut a, b"AB"); }
         }
-        for (offset, payload, reply) in [(0, &b""[..], false), (1, &b""[..], true), (0, &b"bad"[..], true)] {
-            let (mut a, _) = pair(config(32, 8), 100);
-            a.receive.reset_start(next).unwrap();
-            a.advertised_edge = next;
-            let ack = a.snd_una;
-            inject(&mut a, 40, next.wrapping_add(offset), ack, ACK, 32, payload);
+        for (off, pay, reply) in [(0, &b""[..], false), (1, &b""[..], true), (0, &b"bad"[..], true)] {
+            let (mut a, _) = pair(config(32, 8), 100); a.receive.reset_start(next).unwrap(); a.advertised_edge = next;
+            let ack = a.snd_una; inject(&mut a, 40, s_add(next, off), ack, ACK, 32, pay);
             assert_eq!((a.receive.next(), a.receive_used, a.ack_pending, a.state()), (next, 0, reply, State::Established));
         }
     }
@@ -2507,7 +1524,7 @@ fn receive_acceptability_edges_trim_duplicates_and_wrap() {
 fn initial_window_uses_negotiated_effective_mss() {
     assert_eq!(ConnectionConfig::default().initial_window, InitialWindow::Rfc5681);
     for policy in [InitialWindow::Rfc5681, InitialWindow::Iw10] {
-        for (configured, peer, timestamps, path_limit, effective, default_iw, iw10) in [
+        for (cfg_m, peer_m, ts, plim, eff, def_iw, iw10) in [
             (1_000, 1_000, false, 65_515, 1_000, 4_000, 10_000), (1_460, 1_460, false, 65_515, 1_460, 4_380, 14_600),
             (3_000, 3_000, false, 65_515, 3_000, 6_000, 14_600), (8_000, 8_000, false, 65_515, 8_000, 16_000, 16_000),
             (3_000, 1_000, false, 65_515, 1_000, 4_000, 10_000), (3_000, 1_460, false, 65_515, 1_460, 4_380, 14_600),
@@ -2516,29 +1533,16 @@ fn initial_window_uses_negotiated_effective_mss() {
             (2_191, 2_191, false, 65_515, 2_191, 4_382, 14_600), (3_000, 1_460, true, 65_515, 1_448, 4_344, 14_480),
             (3_000, 3_000, true, 1_032, 1_000, 4_000, 10_000),
         ] {
-            let cfg = ConnectionConfig { initial_window: policy, nagle: false, timestamps, send_ip_payload_limit: path_limit, ..config(65_536, configured) };
-            let peer_cfg = ConnectionConfig { initial_window: policy, timestamps, ..config(65_536, peer) };
-            let mut a = Connection::active(tuple(), cfg, 100, 0).unwrap();
+            let mut a = Connection::active(tuple(), ConnectionConfig { initial_window: policy, nagle: false, timestamps: ts, send_ip_payload_limit: plim, ..config(65_536, cfg_m) }, 100, 0).unwrap();
             let syn_b = packet(&mut a, 0);
-            let mut b = Connection::passive(reverse(tuple()), peer_cfg, 900, 10, &seg_a(&syn_b)).unwrap();
-            let passive_iw = b.congestion.cwnd();
-            deliver(&mut b, &mut a, 20);
-            deliver(&mut a, &mut b, 30);
-            assert_eq!((a.mss, a.congestion.cwnd(), b.congestion.cwnd()), (effective, if policy == InitialWindow::Iw10 { iw10 } else { default_iw }, passive_iw));
-            assert_eq!(a.congestion.cwnd(), a.initial_window());
-            a.write(&vec![7; 2 * a.initial_window() as usize]).unwrap();
-            small_tx(&mut a, 40, 19);
-            let (mut sent, mut out) = (0, vec![0; 65_535]);
-            while let Some(sz) = a.transmit(40, &mut out).unwrap() {
-                let s = seg_a(&out[..sz]);
-                assert!(s.payload.len() <= effective);
-                sent += s.payload.len();
-            }
-            assert!(sent <= a.initial_window() as usize && sent / effective == a.initial_window() as usize / effective);
-            if policy == InitialWindow::Rfc5681 { assert_eq!(sent, a.initial_window() as usize); }
-            let (before, lowered) = (a.congestion.cwnd(), effective / 2);
-            a.lower_mss(lowered as u16 + if timestamps { 12 } else { 0 }).unwrap();
-            assert_eq!((a.mss, a.congestion.cwnd()), (lowered, (before as u64 * lowered as u64 / effective as u64) as u32));
+            let mut b = Connection::passive(reverse(tuple()), ConnectionConfig { initial_window: policy, timestamps: ts, ..config(65_536, peer_m) }, 900, 10, &seg_a(&syn_b)).unwrap();
+            let p_iw = b.congestion.cwnd(); deliver(&mut b, &mut a, 20); deliver(&mut a, &mut b, 30);
+            assert_eq!((a.mss, a.congestion.cwnd(), b.congestion.cwnd(), a.initial_window()), (eff, if policy == InitialWindow::Iw10 { iw10 } else { def_iw }, p_iw, a.congestion.cwnd()));
+            a.write(&vec![7; 2 * a.initial_window() as usize]).unwrap(); small_tx(&mut a, 40, 19);
+            let pkts = drain_pkts(&mut a, 40); let sent: usize = pkts.iter().map(|p| { assert!(p.len() <= eff); p.len() }).sum();
+            assert!(sent <= a.initial_window() as usize && sent / eff == a.initial_window() as usize / eff && (policy != InitialWindow::Rfc5681 || sent == a.initial_window() as usize));
+            let (before, low) = (a.congestion.cwnd(), eff / 2); a.lower_mss(low as u16 + if ts { 12 } else { 0 }).unwrap();
+            assert_eq!((a.mss, a.congestion.cwnd()), (low, (before as u64 * low as u64 / eff as u64) as u32));
         }
     }
 }
@@ -2555,33 +1559,23 @@ fn initial_window_uses_negotiated_effective_mss() {
 //# For this reason, it is RECOMMENDED that implementations refrain from resetting the initial window to 1 segment, unless there have been more than one SYN or SYN/ACK retransmissions or true loss detection has been made.
 fn initial_window_syn_loss_and_output_retries_remain_conservative() {
     for policy in [InitialWindow::Rfc5681, InitialWindow::Iw10] {
-        for lose_synack in [false, true] {
+        for lose_sa in [false, true] {
             for retries in [1, 2] {
                 let cfg = ConnectionConfig { initial_window: policy, ..config(65_536, 3_000) };
-                let peer_cfg = ConnectionConfig { mss: 1_000, ..cfg.clone() };
-                let mut a = Connection::active(tuple(), cfg, 100, 0).unwrap();
-                let initial = a.congestion.cwnd();
-                small_tx(&mut a, 0, 19);
-                assert_eq!((a.congestion.cwnd(), a.rto_deadline), (initial, None));
+                let mut a = Connection::active(tuple(), cfg.clone(), 100, 0).unwrap();
+                small_noop(&mut a, 0, 19, |a| (a.congestion.cwnd(), a.rto_deadline));
                 let syn_b = packet(&mut a, 0);
-                let mut b = Connection::passive(reverse(tuple()), peer_cfg, 900, 10, &seg_a(&syn_b)).unwrap();
-                if lose_synack { packet(&mut b, 10); }
-                let sender = if lose_synack { &mut b } else { &mut a };
-                let (mut now, mut retry_bytes) = (0, Vec::new());
-                for retry in 1..=retries {
-                    now = sender.rto_deadline.unwrap();
-                    sender.timeout(now).unwrap();
-                    let before = sender.syn_retransmissions;
-                    small_tx(sender, now, 19);
-                    assert_eq!(sender.syn_retransmissions, before);
-                    retry_bytes = packet(sender, now);
-                    assert_eq!((sender.syn_retransmissions, sender.congestion.cwnd()), (retry, if policy == InitialWindow::Iw10 && retry == 1 { sender.initial_window() } else { sender.mss as u32 }));
+                let mut b = Connection::passive(reverse(tuple()), ConnectionConfig { mss: 1_000, ..cfg }, 900, 10, &seg_a(&syn_b)).unwrap();
+                if lose_sa { packet(&mut b, 10); }
+                let s = if lose_sa { &mut b } else { &mut a }; let (mut now, mut rb) = (0, Vec::new());
+                for r in 1..=retries {
+                    now = fire_rto(s); small_noop(s, now, 19, |s| s.syn_retransmissions); rb = packet(s, now);
+                    assert_eq!((s.syn_retransmissions, s.congestion.cwnd()), (r, if policy == InitialWindow::Iw10 && r == 1 { s.initial_window() } else { s.mss as u32 }));
                 }
-                if lose_synack { a.input(now + 10, &seg_b(&retry_bytes)).unwrap(); } else { deliver(&mut b, &mut a, now + 10); }
+                if lose_sa { a.input(now + 10, &seg_b(&rb)).unwrap(); } else { deliver(&mut b, &mut a, now + 10); }
                 deliver(&mut a, &mut b, now + 20);
-                let (selected, reduced) = (if policy == InitialWindow::Iw10 { 10_000 } else { 4_000 }, policy == InitialWindow::Rfc5681 || retries > 1);
-                assert_eq!(a.congestion.cwnd(), if !lose_synack && reduced { 1_000 } else { selected });
-                assert_eq!(b.congestion.cwnd(), if lose_synack && reduced { 1_000 } else { selected });
+                let (sel, red) = (if policy == InitialWindow::Iw10 { 10_000 } else { 4_000 }, policy == InitialWindow::Rfc5681 || retries > 1);
+                assert_eq!((a.congestion.cwnd(), b.congestion.cwnd()), (if !lose_sa && red { 1_000 } else { sel }, if lose_sa && red { 1_000 } else { sel }));
             }
         }
     }
@@ -2618,306 +1612,119 @@ fn initial_window_syn_loss_and_output_retries_remain_conservative() {
 fn iw10_transmit_idle_restart_and_data_rto() {
     for (policy, mss) in [(InitialWindow::Rfc5681, 1_000), (InitialWindow::Rfc5681, 1_460), (InitialWindow::Iw10, 1_000), (InitialWindow::Iw10, 1_460)] {
         let (mut a, mut b) = pair(ConnectionConfig { initial_window: policy, nagle: false, ..config(65_536, mss) }, 100);
-        let iw = a.initial_window();
-        a.write(&vec![1; mss as usize]).unwrap();
-        deliver(&mut a, &mut b, 40);
-        b.immediate_ack();
-        deliver(&mut b, &mut a, 50);
-        assert!(a.congestion.cwnd() > iw);
+        let iw = a.initial_window(); a.write(&vec![1; mss as usize]).unwrap();
+        deliver(&mut a, &mut b, 40); b.immediate_ack(); deliver(&mut b, &mut a, 50); assert!(a.congestion.cwnd() > iw);
         let (now, grown) = (50 + a.rto(), a.congestion.cwnd());
-        b.write(&[9]).unwrap();
-        deliver(&mut b, &mut a, now);
-        a.immediate_ack();
-        let ack = packet(&mut a, now);
-        assert!(seg_a(&ack).payload.is_empty() && (a.last_sent, a.congestion.cwnd()) == (40, grown));
-        a.write(&vec![2; 2 * iw as usize]).unwrap();
-        small_tx(&mut a, now, 19);
-        assert_eq!(a.congestion.cwnd(), grown);
-        let (mut sent, mut out) = (0, vec![0; 65_535]);
-        while let Some(sz) = a.transmit(now, &mut out).unwrap() { sent += seg_a(&out[..sz]).payload.len(); }
-        assert_eq!((sent, a.congestion.cwnd()), (iw as usize, iw));
-        a.timeout(a.rto_deadline.unwrap()).unwrap();
-        assert_eq!(a.congestion.cwnd(), mss as u32);
-        let now = a.now;
-        let retry = packet(&mut a, now);
-        assert_eq!((seg_a(&retry).payload.len(), a.congestion.cwnd()), (mss as usize, mss as u32));
-        assert_eq!(a.transmit(now, &mut out).unwrap(), None);
+        b.write(&[9]).unwrap(); deliver(&mut b, &mut a, now); a.immediate_ack();
+        assert!(tx(&mut a, now).p.is_empty() && (a.last_sent, a.congestion.cwnd()) == (40, grown));
+        a.write(&vec![2; 2 * iw as usize]).unwrap(); small_noop(&mut a, now, 19, |a| a.congestion.cwnd());
+        let sent: usize = drain_pkts(&mut a, now).iter().map(Pkt::len).sum(); assert_eq!((sent, a.congestion.cwnd()), (iw as usize, iw));
+        let dl = fire_rto(&mut a); assert_eq!((a.congestion.cwnd(), tx(&mut a, dl).len(), a.congestion.cwnd()), (mss as u32, mss as usize, mss as u32));
+        no_tx(&mut a, dl);
     }
 }
 
-fn inject(
-    to: &mut Connection,
-    now: Instant,
-    seq: Seq,
-    ack: Seq,
-    flags: u8,
-    window: u16,
-    payload: &[u8],
-) {
-    let mut bytes = vec![0; 20 + payload.len()];
-    let metadata = ip(reverse(to.tuple()));
-    let header = Header {
-        source_port: to.tuple.remote.port(),
-        destination_port: to.tuple.local.port(),
-        sequence: seq.0,
-        acknowledgment: ack.0,
-        flags,
-        window,
-        urgent_pointer: 0,
-    };
-    let size = wire::encode(metadata, header, &[], payload, &mut bytes).unwrap();
-    let segment = wire::parse(metadata, &bytes[..size]).unwrap();
-    to.input(now, &segment).unwrap();
+fn inject(to: &mut Connection, now: Instant, seq: Seq, ack: Seq, flags: u8, window: u16, payload: &[u8]) {
+    let (m, mut b) = (ip(reverse(to.tuple())), vec![0; 20 + payload.len()]);
+    let n = wire::encode(m, Header { source_port: to.tuple.remote.port(), destination_port: to.tuple.local.port(), sequence: seq.0, acknowledgment: ack.0, flags, window, urgent_pointer: 0 }, &[], payload, &mut b).unwrap();
+    to.input(now, &wire::parse(m, &b[..n]).unwrap()).unwrap();
 }
 
 #[allow(clippy::too_many_arguments)]
-fn inject_sack(
-    to: &mut Connection,
-    now: Instant,
-    seq: Seq,
-    ack: Seq,
-    flags: u8,
-    window: u16,
-    payload: &[u8],
-    blocks: &[(u32, u32)],
-) {
-    let mut options = vec![];
-    if to.timestamps {
-        options.extend_from_slice(&[1, 1, 8, 10]);
-        options.extend_from_slice(&((now / 1_000) as u32).to_be_bytes());
-        options.extend_from_slice(&to.ts_recent.to_be_bytes());
-    }
-    if !blocks.is_empty() {
-        options.extend_from_slice(&[1, 1, 5, (2 + 8 * blocks.len()) as u8]);
-        for &(left, right) in blocks {
-            options.extend_from_slice(&left.to_be_bytes());
-            options.extend_from_slice(&right.to_be_bytes());
-        }
-    }
-    let metadata = ip(reverse(to.tuple()));
-    let mut bytes = vec![0; 60 + payload.len()];
-    let size = wire::encode(
-        metadata,
-        Header {
-            source_port: to.tuple.remote.port(),
-            destination_port: to.tuple.local.port(),
-            sequence: seq.0,
-            acknowledgment: ack.0,
-            flags,
-            window,
-            urgent_pointer: 0,
-        },
-        &options,
-        payload,
-        &mut bytes,
-    )
-    .unwrap();
-    to.input(now, &wire::parse(metadata, &bytes[..size]).unwrap())
-        .unwrap();
+fn inject_sack(to: &mut Connection, now: Instant, seq: Seq, ack: Seq, flags: u8, window: u16, payload: &[u8], blocks: &[(u32, u32)]) {
+    let mut opts = vec![];
+    if to.timestamps { opts.extend_from_slice(&[1, 1, 8, 10]); opts.extend_from_slice(&((now / 1_000) as u32).to_be_bytes()); opts.extend_from_slice(&to.ts_recent.to_be_bytes()); }
+    if !blocks.is_empty() { opts.extend_from_slice(&[1, 1, 5, (2 + 8 * blocks.len()) as u8]); for &(l, r) in blocks { opts.extend_from_slice(&l.to_be_bytes()); opts.extend_from_slice(&r.to_be_bytes()); } }
+    raw_in(to, now, Header { source_port: to.tuple.remote.port(), destination_port: to.tuple.local.port(), sequence: seq.0, acknowledgment: ack.0, flags, window, urgent_pointer: 0 }, &opts, payload);
 }
 
 fn rack_flight(iss: u32) -> Connection {
-    let cfg = ConnectionConfig {
-        sack: true,
-        rack: true,
-        prr: true,
-        initial_window: InitialWindow::Iw10,
-        ..config(65_536, 1000)
-    };
-    let mut a = Connection::active(tuple(), cfg.clone(), iss, 0).unwrap();
-    let bytes = packet(&mut a, 0);
-    let syn = wire::parse(ip(tuple()), &bytes).unwrap();
-    let mut b = Connection::passive(reverse(tuple()), cfg, 900, 0, &syn).unwrap();
-    deliver(&mut b, &mut a, 100_000);
-    deliver(&mut a, &mut b, 100_000);
-    a.write(&[0x55; 10_000]).unwrap();
-    for _ in 0..10 {
-        packet(&mut a, 100_000);
-    }
-    assert_eq!(a.transport_info().unacked, 10);
-    a
+    let cfg = ConnectionConfig { sack: true, rack: true, prr: true, initial_window: InitialWindow::Iw10, ..config(65_536, 1000) };
+    let (mut a, _) = pair_cfg(cfg.clone(), cfg, iss, 0, 100_000);
+    send_n(&mut a, 100_000, 0x55, 10_000, 10); assert_eq!(a.transport_info().unacked, 10); a
 }
 
 #[test]
-fn reordered_ack_delivers_fresh_sack_once_and_commits_only_successful_output() {
+fn reordered_ack_sack_dsack_security_overflow_and_default() {
     for iss in [0, u32::MAX - 4999] {
         for rack in [false, true] {
-            let mut a = rack_flight(iss);
-            a.config.rack = rack;
-            rack_sack(&mut a, 200_000, 4000, &[(7000, 8000)]);
-            assert!(a.prr.is_none());
+            let mut a = rack_flight(iss); a.config.rack = rack;
+            rack_sack(&mut a, 200_000, 4000, &[(7000, 8000)]); assert!(a.prr.is_none());
             if rack { a.timeout(225_000).unwrap(); assert!(a.prr.is_some()); }
-            let (delivered_before, base) = (a.prr.map_or(0, |p| p.counters().1), a.iss.wrapping_add(1));
-            let (storage, window, timer) = ((a.snd_una, a.send_base, a.send.len(), a.snd_nxt), (a.snd_wnd, a.wl1, a.wl2, a.max_snd_wnd), a.rto_deadline);
-            inject_sack(&mut a, 226_000, Seq(901), base.wrapping_add(3000), ACK | ECE, 1, &[], &[(base.wrapping_add(5000).0, base.wrapping_add(7000).0)]);
-            assert!(a.ecn_feedback());
-            assert_eq!(((a.snd_una, a.send_base, a.send.len(), a.snd_nxt), (a.snd_wnd, a.wl1, a.wl2, a.max_snd_wnd), a.rto_deadline, a.congestion.ssthresh()), (storage, window, timer, 3000));
-            assert_eq!(a.scoreboard.ranges(), &[(base.wrapping_add(5000), base.wrapping_add(8000))]);
-            let (prr, recovery) = (a.prr.unwrap(), a.sack_recovery.unwrap());
-            assert!(prr.counters().1 == delivered_before + 2 && prr.credit() > 0 && recovery.pipe == a.recovery_pipe(recovery.high_rxt));
-            small_tx(&mut a, 226_000, 20);
-            assert_eq!((a.prr.unwrap().counters(), a.prr.unwrap().credit(), a.sack_recovery.unwrap().high_rxt), (prr.counters(), prr.credit(), recovery.high_rxt));
+            let (del_b, base) = (a.prr.map_or(0, |p| p.counters().1), s_add(a.iss, 1));
+            let snap = |a: &Connection| ((a.snd_una, a.send_base, a.send.len(), a.snd_nxt), (a.snd_wnd, a.wl1, a.wl2, a.max_snd_wnd), a.rto_deadline);
+            let before = snap(&a);
+            inject_sack(&mut a, 226_000, Seq(901), s_add(base, 3000), ACK | ECE, 1, &[], &[(s_u(base, 5000), s_u(base, 7000))]);
+            assert!(a.ecn_feedback() && (snap(&a), a.congestion.ssthresh()) == (before, 3000) && a.scoreboard.ranges() == [(s_add(base, 5000), s_add(base, 8000))]);
+            let (prr, rec) = (a.prr.unwrap(), a.sack_recovery.unwrap());
+            assert!(prr.counters().1 == del_b + 2 && prr.credit() > 0 && rec.pipe == a.recovery_pipe(rec.high_rxt));
+            small_noop(&mut a, 226_000, 20, |a| (a.prr.unwrap().counters(), a.prr.unwrap().credit(), a.sack_recovery.unwrap().high_rxt));
             rack_sack(&mut a, 227_000, 3000, &[(5000, 7000)]);
             assert_eq!((a.prr.unwrap().counters(), a.prr.unwrap().credit(), a.rack.ack_sample), (prr.counters(), prr.credit(), None));
-            let (_, bytes) = prr_packet(&mut a, 227_000);
-            assert!(bytes > 0 && bytes <= a.mss && a.prr.unwrap().counters().2 == 1);
-            let committed = a.prr.unwrap();
-            rack_sack(&mut a, 228_000, 3000, &[(5000, 7000)]);
-            assert_eq!((a.prr.unwrap().counters(), a.prr.unwrap().credit()), (committed.counters(), committed.credit()));
+            let (_, bytes) = prr_packet(&mut a, 227_000); assert!(bytes > 0 && bytes <= a.mss && a.prr.unwrap().counters().2 == 1);
+            let comm = a.prr.unwrap(); rack_sack(&mut a, 228_000, 3000, &[(5000, 7000)]);
+            assert_eq!((a.prr.unwrap().counters(), a.prr.unwrap().credit()), (comm.counters(), comm.credit()));
             rack_sack(&mut a, 229_000, 8000, &[]);
-            assert_eq!((a.prr.unwrap().counters().1, a.scoreboard.ranges().is_empty(), a.send.len()), (delivered_before + 3, true, 2000));
+            assert_eq!((a.prr.unwrap().counters().1, a.scoreboard.ranges().is_empty(), a.send.len()), (del_b + 3, true, 2000));
         }
-    }
-}
+        let mut a = rack_flight(iss); a.config.rack = false; rack_sack(&mut a, 200_000, 4000, &[]);
+        let (st, ad, base) = ((a.snd_una, a.send_base, a.send.len()), a.rack.adaptation(), s_add(a.iss, 1));
+        rack_sack(&mut a, 201_000, 3000, &[(3100, 3900)]); assert_eq!((a.rack.adaptation(), a.scoreboard.ranges().is_empty(), a.rack.ack_sample), (ad, true, None));
+        rack_sack(&mut a, 202_000, 3000, &[(3500, 4500)]); assert_eq!((a.scoreboard.ranges(), a.rack.adaptation()), (&[(s_add(base, 4000), s_add(base, 4500))][..], ad));
+        rack_sack(&mut a, 203_000, 3000, &[(3200, 3300), (3100, 3900)]); assert_eq!((a.rack.adaptation().0, a.rack.ack_sample, (a.snd_una, a.send_base, a.send.len())), (ad.0 + 1, None, st));
+        let mut b = rack_flight(iss); b.config.rack = false; rack_sack(&mut b, 200_000, 4000, &[]);
+        let ad = b.rack.adaptation(); rack_sack(&mut b, 201_000, 3000, &[(2000, 2500)]);
+        assert_eq!((b.rack.adaptation().0, b.scoreboard.ranges().is_empty(), b.rack.ack_sample, (b.snd_una, b.send_base, b.send.len())), (ad.0 + 1, true, None, st));
 
-#[test]
-fn reordered_ack_wire_dsack_classification_and_live_trim_are_independent() {
-    for iss in [0, u32::MAX - 4999] {
-        let mut a = rack_flight(iss);
-        a.config.rack = false;
-        rack_sack(&mut a, 200_000, 4000, &[]);
-        let (state, adaptation, base) = ((a.snd_una, a.send_base, a.send.len()), a.rack.adaptation(), a.iss.wrapping_add(1));
-        rack_sack(&mut a, 201_000, 3000, &[(3100, 3900)]);
-        assert_eq!((a.rack.adaptation(), a.scoreboard.ranges().is_empty(), a.rack.ack_sample), (adaptation, true, None));
-        rack_sack(&mut a, 202_000, 3000, &[(3500, 4500)]);
-        assert_eq!((a.scoreboard.ranges(), a.rack.adaptation()), (&[(base.wrapping_add(4000), base.wrapping_add(4500))][..], adaptation));
-        rack_sack(&mut a, 203_000, 3000, &[(3200, 3300), (3100, 3900)]);
-        assert_eq!((a.rack.adaptation().0, a.rack.ack_sample, (a.snd_una, a.send_base, a.send.len())), (adaptation.0 + 1, None, state));
-        let mut b = rack_flight(iss);
-        b.config.rack = false;
-        rack_sack(&mut b, 200_000, 4000, &[]);
-        let adaptation = b.rack.adaptation();
-        rack_sack(&mut b, 201_000, 3000, &[(2000, 2500)]);
-        assert_eq!((b.rack.adaptation().0, b.scoreboard.ranges().is_empty(), b.rack.ack_sample, (b.snd_una, b.send_base, b.send.len())), (adaptation.0 + 1, true, None, state));
-    }
-}
-
-#[test]
-fn reordered_ack_sack_security_bounds_and_fallback_remain_gated() {
-    for iss in [0, u32::MAX - 4999] {
-        let mut a = rack_flight(iss);
-        a.config.rack = false;
-        rack_sack(&mut a, 200_000, 4000, &[]);
-        let (base, state) = (a.iss.wrapping_add(1), (a.snd_una, a.send_base, a.send.len(), a.snd_wnd));
-        for (i, block) in [(5000, 5000), (7000, 5000), (5000, 10_001), (5000 + (1 << 31), 7000), (2000, 5000)].into_iter().enumerate() {
-            rack_sack(&mut a, 201_000 + i as u64, 3000, &[block]);
-            assert!(a.scoreboard.ranges().is_empty() && a.prr.is_none() && a.rack.ack_sample.is_none());
+        let mut a = rack_flight(iss); a.config.rack = false; rack_sack(&mut a, 200_000, 4000, &[]);
+        let (base, st) = (s_add(a.iss, 1), (a.snd_una, a.send_base, a.send.len(), a.snd_wnd));
+        for (i, blk) in [(5000, 5000), (7000, 5000), (5000, 10_001), (5000 + (1 << 31), 7000), (2000, 5000)].into_iter().enumerate() {
+            rack_sack(&mut a, 201_000 + i as u64, 3000, &[blk]); assert!(a.scoreboard.ranges().is_empty() && a.prr.is_none() && a.rack.ack_sample.is_none());
         }
         let seq = a.receive.next();
-        for (i, ack) in [a.snd_nxt.wrapping_add(1), a.snd_una.wrapping_add(0u32.wrapping_sub(a.max_snd_wnd + 1))].into_iter().enumerate() {
-            inject_sack(&mut a, 202_000 + i as u64, seq, ack, ACK | ECE, 1, &[], &[(base.wrapping_add(5000).0, base.wrapping_add(7000).0)]);
+        for (i, ack) in [s_add(a.snd_nxt, 1), s_add(a.snd_una, 0u32.wrapping_sub(a.max_snd_wnd + 1))].into_iter().enumerate() {
+            inject_sack(&mut a, 202_000 + i as u64, seq, ack, ACK | ECE, 1, &[], &[(s_u(base, 5000), s_u(base, 7000))]);
             assert!(a.scoreboard.ranges().is_empty() && a.prr.is_none());
         }
-        assert_eq!((a.snd_una, a.send_base, a.send.len(), a.snd_wnd), state);
-        a.sack_fallback = Some(a.data_high());
-        rack_sack(&mut a, 203_000, 3000, &[(5000, 7000)]);
+        assert_eq!((a.snd_una, a.send_base, a.send.len(), a.snd_wnd), st);
+        a.sack_fallback = Some(a.data_high()); rack_sack(&mut a, 203_000, 3000, &[(5000, 7000)]);
         assert!(a.scoreboard.ranges().is_empty() && a.prr.is_none() && a.sack_fallback == Some(a.data_high()));
-    }
-}
 
-#[test]
-fn reordered_ack_scoreboard_overflow_cancels_recovery_without_delivery() {
-    for iss in [0, u32::MAX - 4999] {
-        let mut a = rack_flight(iss);
-        a.config.rack = false;
-        rack_sack(&mut a, 200_000, 4000, &[(7000, 8000)]);
-        rack_sack(&mut a, 201_000, 3000, &[(5000, 7000)]);
-        assert!(a.prr.is_some());
-        let state = (a.snd_una, a.send_base, a.send.len(), a.snd_nxt);
-        a.scoreboard = Scoreboard::with_capacity(2).unwrap();
-        rack_sack(&mut a, 202_000, 3000, &[(5000, 5001), (7000, 7001)]);
-        assert!(a.scoreboard.ranges().is_empty() && a.prr.is_none() && a.sack_recovery.is_none());
-        assert_eq!((a.sack_fallback, (a.snd_una, a.send_base, a.send.len(), a.snd_nxt)), (Some(a.data_high()), state));
-        rack_sack(&mut a, 203_000, 3000, &[(5000, 7000)]);
-        assert!(a.scoreboard.ranges().is_empty() && a.prr.is_none());
-    }
-}
+        let mut a = rack_flight(iss); a.config.rack = false;
+        rack_sack(&mut a, 200_000, 4000, &[(7000, 8000)]); rack_sack(&mut a, 201_000, 3000, &[(5000, 7000)]); assert!(a.prr.is_some());
+        let st = (a.snd_una, a.send_base, a.send.len(), a.snd_nxt);
+        a.scoreboard = Scoreboard::with_capacity(2).unwrap(); rack_sack(&mut a, 202_000, 3000, &[(5000, 5001), (7000, 7001)]);
+        assert!(a.scoreboard.ranges().is_empty() && a.prr.is_none() && a.sack_recovery.is_none() && (a.sack_fallback, (a.snd_una, a.send_base, a.send.len(), a.snd_nxt)) == (Some(a.data_high()), st));
+        rack_sack(&mut a, 203_000, 3000, &[(5000, 7000)]); assert!(a.scoreboard.ranges().is_empty() && a.prr.is_none());
 
-#[test]
-fn reordered_ack_does_not_enable_sack_on_default_connection() {
-    for iss in [0, u32::MAX - 4999] {
-        let (mut a, _) = pair(config(16_384, 1000), iss);
-        assert!(!a.sack_receive && !a.config.sack);
-        a.write(&[0x55; 4000]).unwrap();
-        tx_n(&mut a, 100_000, 4);
-        rack_sack(&mut a, 200_000, 1000, &[]);
-        let state = (a.snd_una, a.send_base, a.send.len(), a.snd_wnd, a.congestion.cwnd());
+        let (mut a, _) = pair(config(16_384, 1000), iss); assert!(!a.sack_receive && !a.config.sack);
+        send_n(&mut a, 100_000, 0x55, 4000, 4); rack_sack(&mut a, 200_000, 1000, &[]);
+        let st = (a.snd_una, a.send_base, a.send.len(), a.snd_wnd, a.congestion.cwnd());
         rack_sack(&mut a, 201_000, 0, &[(2000, 4000)]);
-        assert_eq!((a.snd_una, a.send_base, a.send.len(), a.snd_wnd, a.congestion.cwnd()), state);
-        assert!(a.scoreboard.ranges().is_empty() && a.sack_recovery.is_none() && a.prr.is_none() && a.duplicate_acks == 0);
+        assert!((a.snd_una, a.send_base, a.send.len(), a.snd_wnd, a.congestion.cwnd()) == st && a.scoreboard.ranges().is_empty() && a.sack_recovery.is_none() && a.prr.is_none() && a.duplicate_acks == 0);
     }
 }
 
-// Independent RFC9937 equation oracle, in packets as Linux's
-// tcp_cwnd_reduction, for every ACK and successful packet in the strict
-// traces. The boundary ACK exits the epoch; it cannot grant PRR output
-// afterward. RTO/overflow/persist cancellation is separate.
 fn strict_ack(a: &mut Connection, now: u64, ack: u32, blocks: &[(u32, u32)]) {
-    let una = a.snd_una;
-    let unsacked = oracle_unsacked_packets(a);
-    let before = a.prr;
-    let old_pipe = a.rack.pipe();
-    let sackd = a.flight() - a.scoreboard.unsacked_bytes(una, a.data_high());
-    let old_threshold = a.congestion.ssthresh();
+    let (una, unsacked, before, old_pipe, sackd, old_th) = (a.snd_una, oracle_unsacked_packets(a), a.prr, a.rack.pipe(), a.flight() - a.scoreboard.unsacked_bytes(a.snd_una, a.data_high()), a.congestion.ssthresh());
     rack_sack(a, now, ack, blocks);
     if let Some(p) = a.prr {
-        let (fs, delivered, out) = p.counters();
+        let (fs, del, out) = p.counters();
         let new_sackd = a.flight() - a.scoreboard.unsacked_bytes(a.snd_una, a.data_high());
-        let bytes =
-            i64::from(a.snd_una.distance_from(una)) + i64::from(new_sackd) - i64::from(sackd);
-        assert!(bytes >= 0);
-        let delta = unsacked - oracle_unsacked_packets(a);
-        let new_episode = before.is_none() || a.congestion.ssthresh() != old_threshold;
-        let (before_delivered, before_out) = if new_episode {
-            (0, 0)
-        } else {
-            let (_, d, o) = before.unwrap().counters();
-            (d, o)
-        };
-        assert_eq!(delivered, before_delivered + u64::from(delta));
-        assert_eq!(out, before_out);
-        if new_episode {
-            assert_eq!(fs, unsacked);
-        } else {
-            assert_eq!(fs, before.unwrap().counters().0);
-        }
-        let byte_pipe = a.sack_recovery.unwrap().pipe;
-        let pipe = a.prr_in_flight();
-        let target = a.congestion.ssthresh().div_ceil(a.mss as u32);
-        if delta == 0 {
-            assert_eq!(p.credit(), before.map_or(0, |p| p.credit()));
-        } else {
-            let safe = a.snd_una != una
-                && !a.retx_pending
-                && byte_pipe >= old_pipe.saturating_sub(bytes as u32);
-            let mut expected = if pipe > target {
-                (delivered * u64::from(target))
-                    .div_ceil(u64::from(fs))
-                    .saturating_sub(out)
-            } else {
-                delivered
-                    .saturating_sub(out)
-                    .max(u64::from(delta))
-                    .saturating_add(u64::from(safe))
-                    .min(u64::from(target - pipe))
-            };
-            if out == 0 && expected == 0 {
-                expected = 1;
-            }
-            assert_eq!(u64::from(p.credit()), expected);
-            assert_eq!(a.congestion.cwnd(), (pipe + p.credit()) * a.mss as u32);
+        let bytes = i64::from(a.snd_una.distance_from(una)) + i64::from(new_sackd) - i64::from(sackd); assert!(bytes >= 0);
+        let (delta, new_ep) = (unsacked - oracle_unsacked_packets(a), before.is_none() || a.congestion.ssthresh() != old_th);
+        let (bd, bo) = if new_ep { (0, 0) } else { let (_, d, o) = before.unwrap().counters(); (d, o) };
+        assert_eq!((del, out, fs), (bd + u64::from(delta), bo, if new_ep { unsacked } else { before.unwrap().counters().0 }));
+        let (bp, pipe, tgt) = (a.sack_recovery.unwrap().pipe, a.prr_in_flight(), a.congestion.ssthresh().div_ceil(a.mss as u32));
+        if delta == 0 { assert_eq!(p.credit(), before.map_or(0, |p| p.credit())); } else {
+            let safe = a.snd_una != una && !a.retx_pending && bp >= old_pipe.saturating_sub(bytes as u32);
+            let mut exp = if pipe > tgt { (del * u64::from(tgt)).div_ceil(u64::from(fs)).saturating_sub(out) } else { del.saturating_sub(out).max(u64::from(delta)).saturating_add(u64::from(safe)).min(u64::from(tgt - pipe)) };
+            if out == 0 && exp == 0 { exp = 1; }
+            assert_eq!((u64::from(p.credit()), a.congestion.cwnd()), (exp, (pipe + p.credit()) * a.mss as u32));
         }
     }
 }
-
-// Transmission units with a byte neither cumulatively acknowledged nor
-// SACKed, from the RACK ledger's per-unit tally (rack_equivalence_tests
-// checks it against the reference ledger); prr_active_delivery_matches_
-// signed_scoreboard_delta asserts explicit packet counts.
-fn oracle_unsacked_packets(a: &Connection) -> u32 {
-    let c = a.rack.diagnostic_packet_counts();
-    c.unacked - c.sacked
-}
+fn oracle_unsacked_packets(a: &Connection) -> u32 { let c = a.rack.diagnostic_packet_counts(); c.unacked - c.sacked }
 
 #[test]
 //= https://www.rfc-editor.org/rfc/rfc9937#section-5
@@ -2937,19 +1744,11 @@ fn oracle_unsacked_packets(a: &Connection) -> u32 {
 //# during a given fast recovery episode.
 fn rfc9937_entry_excludes_prior_sack_and_includes_current_cumulative_and_sack() {
     for iss in [0, u32::MAX - 4999] {
-        let mut a = rack_flight(iss);
-        a.config.rack = false;
-        strict_ack(&mut a, 200_000, 0, &[(8000, 9000)]);
-        assert!(a.prr.is_none());
-        strict_ack(&mut a, 201_000, 1000, &[(4000, 10_000)]);
-        assert_eq!(a.prr.unwrap().counters(), (9, 6, 0));
-        let fs = a.prr.unwrap().counters().0;
-        strict_ack(&mut a, 202_000, 2000, &[(4000, 10_000)]);
-        assert_eq!(a.prr.unwrap().counters().0, fs);
-        assert_eq!(a.prr.unwrap().counters(), (9, 7, 0));
-        strict_ack(&mut a, 203_000, 10_000, &[]);
-        assert!(a.prr.is_none());
-        assert_eq!(a.congestion.cwnd(), a.congestion.ssthresh());
+        let mut a = rack_flight(iss); a.config.rack = false;
+        strict_ack(&mut a, 200_000, 0, &[(8000, 9000)]); assert!(a.prr.is_none());
+        strict_ack(&mut a, 201_000, 1000, &[(4000, 10_000)]); assert_eq!(a.prr.unwrap().counters(), (9, 6, 0));
+        strict_ack(&mut a, 202_000, 2000, &[(4000, 10_000)]); assert_eq!(a.prr.unwrap().counters(), (9, 7, 0));
+        strict_ack(&mut a, 203_000, 10_000, &[]); assert!(a.prr.is_none() && a.congestion.cwnd() == a.congestion.ssthresh());
     }
 }
 
@@ -2978,24 +1777,13 @@ fn rfc9937_entry_excludes_prior_sack_and_includes_current_cumulative_and_sack() 
 //#    cwnd = ssthresh
 fn rfc9937_safe_ack_short_output_window_stall_and_ending_ack() {
     for iss in [0, u32::MAX - 4999] {
-        let mut a = rack_flight(iss);
-        a.write(&[0x66; 10_000]).unwrap();
-        strict_ack(&mut a, 200_000, 0, &[(7000, 10_000)]);
-        assert_eq!(a.prr.unwrap().credit(), 3);
-        prr_packet(&mut a, 200_000);
-        strict_ack(&mut a, 201_000, 1000, &[(7000, 10_000)]);
-        assert_eq!((a.prr.unwrap().credit(), a.congestion.cwnd()), (4, 4000));
-        let una = a.snd_una;
-        ack_a(&mut a, 202_000, una, 250);
-        let before = a.prr.unwrap();
-        small_tx(&mut a, 202_000, 20);
-        assert_eq!(a.prr.unwrap().counters(), before.counters());
-        a.send_ip_payload_limit = 270;
-        let mut small = [0; 270];
-        let size = a.transmit(202_000, &mut small).unwrap().unwrap();
-        assert_eq!((seg_a(&small[..size]).payload.len(), a.prr.unwrap().counters(), a.prr.unwrap().credit()), (250, (10, 4, 2), before.credit() - 1));
-        strict_ack(&mut a, 203_000, 10_000, &[]);
-        assert!(a.prr.is_none() && a.congestion.cwnd() == 5000);
+        let mut a = rack_flight(iss); a.write(&[0x66; 10_000]).unwrap();
+        strict_ack(&mut a, 200_000, 0, &[(7000, 10_000)]); assert_eq!(a.prr.unwrap().credit(), 3); prr_packet(&mut a, 200_000);
+        strict_ack(&mut a, 201_000, 1000, &[(7000, 10_000)]); assert_eq!((a.prr.unwrap().credit(), a.congestion.cwnd()), (4, 4000));
+        ack_una(&mut a, 202_000, 250); let before = a.prr.unwrap(); small_noop(&mut a, 202_000, 20, |a| a.prr.unwrap().counters());
+        a.send_ip_payload_limit = 270; let mut sm = [0; 270]; let sz = a.transmit(202_000, &mut sm).unwrap().unwrap();
+        assert_eq!((seg_a(&sm[..sz]).payload.len(), a.prr.unwrap().counters(), a.prr.unwrap().credit()), (250, (10, 4, 2), before.credit() - 1));
+        strict_ack(&mut a, 203_000, 10_000, &[]); assert!(a.prr.is_none() && a.congestion.cwnd() == 5000);
     }
 }
 
@@ -3008,39 +1796,13 @@ fn rfc9937_safe_ack_short_output_window_stall_and_ending_ack() {
 //#    SndCnt = SMSS
 //# }
 fn rfc9937_forced_credit_failed_and_short_output_does_not_force_again() {
-    let mut a = rack_flight(0);
-    strict_ack(&mut a, 200_000, 0, &[(7000, 8000)]);
-    a.timeout(225_000).unwrap();
-    a.prr.as_mut().unwrap().acknowledge(1, 5, 5, false);
-    let before = a.prr.unwrap();
-    assert_eq!(before.credit(), 1);
-    small_tx(&mut a, 225_000, 20);
-    strict_ack(&mut a, 226_000, 0, &[(7000, 8000)]);
-    assert_eq!((a.prr.unwrap().counters(), a.prr.unwrap().credit()), (before.counters(), 1));
-    a.send_ip_payload_limit = 270;
-    let mut small = [0; 270];
-    let size = a.transmit(226_000, &mut small).unwrap().unwrap();
-    assert_eq!((seg_a(&small[..size]).payload.len(), a.prr.unwrap().credit(), a.prr.unwrap().counters().2), (250, 0, 1));
-    a.prr.as_mut().unwrap().acknowledge(1, 6, 2, false);
-    assert_eq!(a.prr.unwrap().credit(), 0);
-}
-
-#[test]
-fn rfc9937_negotiated_sack_bare_duplicates_do_not_estimate_delivery() {
-    for iss in [0, u32::MAX - 4999] {
-        let mut a = rack_flight(iss);
-        a.config.rack = false;
-        rack_sack(&mut a, 200_000, 1000, &[]);
-        for _ in 0..3 { rack_sack(&mut a, 201_000, 1000, &[]); }
-        assert!(a.prr.is_some() && a.sack_recovery.is_none() && (a.prr.unwrap().counters(), a.prr.unwrap().credit()) == ((9, 0, 0), 0));
-        no_tx(&mut a, 201_000);
-        rack_sack(&mut a, 202_000, 1000, &[(7000, 8000)]);
-        assert_eq!((a.prr.unwrap().counters(), a.prr.unwrap().credit(), a.congestion.cwnd()), ((9, 1, 0), 1, 8000));
-        assert_eq!(prr_packet(&mut a, 202_000), (a.iss.wrapping_add(1001).0, 1000));
-        assert_eq!(a.prr.unwrap().counters(), (9, 1, 1));
-        rack_sack(&mut a, 203_000, 10_000, &[]);
-        assert!(a.prr.is_none() && a.congestion.cwnd() == 4500);
-    }
+    let mut a = rack_flight(0); strict_ack(&mut a, 200_000, 0, &[(7000, 8000)]);
+    a.timeout(225_000).unwrap(); a.prr.as_mut().unwrap().acknowledge(1, 5, 5, false);
+    let before = a.prr.unwrap(); assert_eq!(before.credit(), 1); small_tx(&mut a, 225_000, 20);
+    strict_ack(&mut a, 226_000, 0, &[(7000, 8000)]); assert_eq!((a.prr.unwrap().counters(), a.prr.unwrap().credit()), (before.counters(), 1));
+    a.send_ip_payload_limit = 270; let mut sm = [0; 270]; let sz = a.transmit(226_000, &mut sm).unwrap().unwrap();
+    assert_eq!((seg_a(&sm[..sz]).payload.len(), a.prr.unwrap().credit(), a.prr.unwrap().counters().2), (250, 0, 1));
+    a.prr.as_mut().unwrap().acknowledge(1, 6, 2, false); assert_eq!(a.prr.unwrap().credit(), 0);
 }
 
 #[test]
@@ -3053,56 +1815,29 @@ fn rfc9937_negotiated_sack_bare_duplicates_do_not_estimate_delivery() {
 //# entering recovery (RecoverFS).
 fn rfc9937_no_sack_wire_delivery_cap_zero_ack_and_completion() {
     for iss in [0, u32::MAX - 4999] {
-        for zero_window in [false, true] {
+        for zw in [false, true] {
             let cfg = ConnectionConfig { prr: true, initial_window: InitialWindow::Iw10, ..config(65_536, 1000) };
             let (mut a, mut b) = pair_cfg(cfg.clone(), cfg, iss, 0, 100_000);
-            a.write(&[0x55; 1000]).unwrap();
-            deliver(&mut a, &mut b, 100_001);
-            b.immediate_ack();
-            deliver(&mut b, &mut a, 100_002);
-            assert!(!a.sack_receive && !a.sack_send);
-            a.write(&[0x55; 10_000]).unwrap();
-            tx_n(&mut a, 100_003, 10);
-            let (base, window) = (a.snd_una, (a.snd_wnd >> a.peer_scale) as u16);
-            for _ in 0..3 { ack_a(&mut a, 200_000, base, window); }
-            assert!(a.sack_recovery.is_none() && a.prr.is_some());
-            assert_eq!((a.prr.unwrap().counters(), a.congestion.cwnd()), ((10, 1, 0), (6 + a.prr.unwrap().credit()) * 1000));
-            let before = a.prr.unwrap();
-            small_tx(&mut a, 200_000, 20);
-            assert_eq!(a.prr.unwrap().counters(), before.counters());
-            a.send_ip_payload_limit = 270;
-            let mut small = [0; 270];
-            let sz = a.transmit(200_000, &mut small).unwrap().unwrap();
-            let retry = seg_a(&small[..sz]);
-            assert_eq!((retry.header.sequence, retry.payload.len(), a.prr.unwrap().counters().2, a.rack.pipe(), a.prr.unwrap().credit()), (base.0, 250, 1, 9250, 0));
-            a.send_ip_payload_limit = 1500;
-            no_tx(&mut a, 200_000);
-            let prior_cwnd = a.congestion.cwnd();
-            ack_a(&mut a, 200_001, base.wrapping_add(1000), window);
-            assert_eq!((a.prr.unwrap().counters().1, a.prr.unwrap().credit(), a.congestion.cwnd()), (2, 0, 6000));
-            assert!(prior_cwnd > 6000);
-            for _ in 0..20 { ack_a(&mut a, 200_002, base.wrapping_add(1000), window); }
-            assert_eq!(a.prr.unwrap().counters().1, 10);
-            let (before, cwnd) = (a.prr.unwrap(), a.congestion.cwnd());
-            ack_a(&mut a, 200_003, base.wrapping_add(1000), window);
-            assert_eq!((a.prr.unwrap().counters(), a.prr.unwrap().credit(), a.congestion.cwnd()), (before.counters(), before.credit(), cwnd));
+            a.write(&[0x55; 1000]).unwrap(); deliver(&mut a, &mut b, 100_001); b.immediate_ack(); deliver(&mut b, &mut a, 100_002);
+            assert!(!a.sack_receive && !a.sack_send); send_n(&mut a, 100_003, 0x55, 10_000, 10);
+            let (base, w) = (a.snd_una, (a.snd_wnd >> a.peer_scale) as u16);
+            for _ in 0..3 { ack_a(&mut a, 200_000, base, w); }
+            assert!(a.sack_recovery.is_none() && a.prr.is_some() && (a.prr.unwrap().counters(), a.congestion.cwnd()) == ((10, 1, 0), (6 + a.prr.unwrap().credit()) * 1000));
+            small_noop(&mut a, 200_000, 20, |a| a.prr.unwrap().counters());
+            a.send_ip_payload_limit = 270; let mut sm = [0; 270]; let sz = a.transmit(200_000, &mut sm).unwrap().unwrap();
+            let r = seg_a(&sm[..sz]); assert_eq!((r.header.sequence, r.payload.len(), a.prr.unwrap().counters().2, a.rack.pipe(), a.prr.unwrap().credit()), (base.0, 250, 1, 9250, 0));
+            a.send_ip_payload_limit = 1500; no_tx(&mut a, 200_000); let prior = a.congestion.cwnd();
+            ack_off(&mut a, 200_001, base, 1000, w); assert!(prior > 6000 && (a.prr.unwrap().counters().1, a.prr.unwrap().credit(), a.congestion.cwnd()) == (2, 0, 6000));
+            for _ in 0..20 { ack_off(&mut a, 200_002, base, 1000, w); }
+            assert_eq!(a.prr.unwrap().counters().1, 10); let (bef, cwnd) = (a.prr.unwrap(), a.congestion.cwnd());
+            ack_off(&mut a, 200_003, base, 1000, w); assert_eq!((a.prr.unwrap().counters(), a.prr.unwrap().credit(), a.congestion.cwnd()), (bef.counters(), bef.credit(), cwnd));
             assert_eq!(a.prr.unwrap().counters(), (10, 10, 1));
-            if zero_window {
-                ack_a(&mut a, 200_004, base.wrapping_add(1000), 0);
-                assert!(a.prr.is_none() && !a.congestion.in_recovery() && a.congestion.cwnd() == a.congestion.ssthresh());
-                let deadline = a.rto_deadline.unwrap();
-                a.timeout(deadline).unwrap();
-                assert!(a.probe_pending);
-                small_tx(&mut a, deadline, 20);
-                let b1 = packet(&mut a, deadline);
-                assert_eq!(seg_a(&b1).payload.len(), 1);
-                ack_a(&mut a, deadline + 1, base.wrapping_add(1000), window);
-                for _ in 0..3 { ack_a(&mut a, deadline + 2, base.wrapping_add(1000), window); }
+            if zw {
+                ack_off(&mut a, 200_004, base, 1000, 0); assert!(a.prr.is_none() && !a.congestion.in_recovery() && a.congestion.cwnd() == a.congestion.ssthresh());
+                let dl = fire_rto(&mut a); assert!(a.probe_pending); small_tx(&mut a, dl, 20); assert_eq!(tx(&mut a, dl).len(), 1);
+                ack_off(&mut a, dl + 1, base, 1000, w); for _ in 0..3 { ack_off(&mut a, dl + 2, base, 1000, w); }
                 assert!(a.prr.is_none() && !a.congestion.in_recovery());
-                continue;
-            }
-            ack_a(&mut a, 200_004, base.wrapping_add(10_000), window);
-            assert!(a.prr.is_none() && a.congestion.cwnd() == a.congestion.ssthresh());
+            } else { ack_off(&mut a, 200_004, base, 10_000, w); assert!(a.prr.is_none() && a.congestion.cwnd() == a.congestion.ssthresh()); }
         }
     }
 }
@@ -3129,196 +1864,124 @@ fn rfc9937_no_sack_wire_delivery_cap_zero_ack_and_completion() {
 //# episode.
 fn rfc9937_lost_retransmission_ack_and_timer_preserve_episode() {
     for iss in [0, u32::MAX - 4999] {
-        let mut a = rack_flight(iss);
-        strict_ack(&mut a, 200_000, 0, &[(7000, 10_000)]);
+        let mut a = rack_flight(iss); strict_ack(&mut a, 200_000, 0, &[(7000, 10_000)]);
         for _ in 0..3 { prr_packet(&mut a, 200_000); }
         strict_ack(&mut a, 300_000, 0, &[(1000, 2000), (7000, 10_000)]);
         assert_eq!((a.prr.unwrap().counters(), a.congestion.ssthresh()), ((10, 4, 3), 5000));
-        let before = a.prr.unwrap();
-        strict_ack(&mut a, 300_001, 0, &[(1000, 2000), (7000, 10_000)]);
-        assert_eq!((a.prr.unwrap().counters(), a.congestion.ssthresh()), (before.counters(), 5000));
-        prr_packet(&mut a, 300_001);
-        strict_ack(&mut a, 301_000, 0, &[(1000, 2000), (6000, 10_000)]);
-        assert_eq!(prr_packet(&mut a, 301_000).0, a.iss.wrapping_add(3001).0);
+        let bef = a.prr.unwrap(); strict_ack(&mut a, 300_001, 0, &[(1000, 2000), (7000, 10_000)]);
+        assert_eq!((a.prr.unwrap().counters(), a.congestion.ssthresh()), (bef.counters(), 5000));
+        prr_packet(&mut a, 300_001); strict_ack(&mut a, 301_000, 0, &[(1000, 2000), (6000, 10_000)]);
+        assert_eq!(prr_packet(&mut a, 301_000).0, s_u(a.iss, 3001));
         strict_ack(&mut a, 450_000, 0, &[(1000, 2000), (3000, 4000), (6000, 10_000)]);
-        let (deadline, before_timer) = (a.rack.deadline.unwrap(), a.prr.unwrap());
-        assert_eq!((a.congestion.ssthresh(), a.rack.pipe()), (5000, 1000));
-        assert!(a.rack.counts().retransmitted > 0);
-        a.timeout(deadline).unwrap();
-        assert_eq!((a.congestion.ssthresh(), a.prr.unwrap().counters(), a.prr.unwrap().credit(), a.rack.pipe()), (5000, before_timer.counters(), before_timer.credit(), 0));
-    }
-}
-
-#[test]
-fn rfc9937_ecn_echo_does_not_repeat_loss_response_or_mint_credit() {
-    let mut a = rack_flight(0);
-    (a.ecn_sent_setup, a.ecn_peer_setup, a.ecn_peer_plain) = (true, true, false);
-    assert!(a.ecn_feedback());
-    strict_ack(&mut a, 200_000, 0, &[(7000, 10_000)]);
-    let (before, target, cwnd, una) = (a.prr.unwrap(), a.congestion.ssthresh(), a.congestion.cwnd(), a.snd_una);
-    for now in 201_000..201_004 {
-        ack_f(&mut a, now, una, ACK | ECE, 65_535);
-        assert_eq!((a.prr.unwrap().counters(), a.prr.unwrap().credit(), a.congestion.ssthresh(), a.congestion.cwnd()), (before.counters(), before.credit(), target, cwnd));
-    }
-    prr_packet(&mut a, 201_004);
-    strict_ack(&mut a, 201_005, 1000, &[(7000, 10_000)]);
-    assert_eq!(a.prr.unwrap().credit(), 4);
-}
-
-#[test]
-fn strict_prr_default_timer_entry_and_current_ack_epoch() {
-    assert!(!ConnectionConfig::default().prr);
-    for iss in [0, u32::MAX - 4999] {
-        let mut a = rack_flight(iss);
-        strict_ack(&mut a, 200_000, 0, &[(7000, 8000)]);
-        assert!(a.prr.is_none());
-        a.timeout(225_000).unwrap();
-        assert_eq!((a.prr.unwrap().counters(), a.prr.unwrap().credit(), a.congestion.cwnd()), ((9, 0, 0), 1, a.rack.pipe() + 1000));
-        assert!(a.congestion.recovery_target() > a.congestion.cwnd());
-        assert_eq!(prr_packet(&mut a, 225_000), (iss.wrapping_add(1), 1000));
-        assert_eq!(a.prr.unwrap().counters(), (9, 0, 1));
-        no_tx(&mut a, 225_000);
-        strict_ack(&mut a, 226_000, 0, &[(7000, 8000)]);
-        assert_eq!(a.prr.unwrap().credit(), 0);
-        strict_ack(&mut a, 227_000, 0, &[(7000, 9000)]);
-        assert_eq!(a.prr.unwrap().counters().1, 1);
-        prr_packet(&mut a, 227_000);
-        assert_eq!(a.prr.unwrap().counters().2, 2);
-        strict_ack(&mut a, 228_000, 8000, &[(8000, 9000)]);
-        assert_eq!(a.prr.unwrap().counters().1, 8);
-        a.timeout(a.rto_deadline.unwrap()).unwrap();
-        assert!(a.prr.is_none());
-
-        let mut a = rack_flight(iss);
-        a.config.rack = false;
-        strict_ack(&mut a, 200_000, 1000, &[(4000, 10_000)]);
-        assert_eq!(a.prr.unwrap().counters(), (10, 7, 0));
-        prr_packet(&mut a, 200_000);
-        strict_ack(&mut a, 200_001, 1000, &[(4000, 10_000)]);
+        let (dl, bt) = (a.rack.deadline.unwrap(), a.prr.unwrap());
+        assert!(a.rack.counts().retransmitted > 0 && (a.congestion.ssthresh(), a.rack.pipe()) == (5000, 1000));
+        a.timeout(dl).unwrap();
+        assert_eq!((a.congestion.ssthresh(), a.prr.unwrap().counters(), a.prr.unwrap().credit(), a.rack.pipe()), (5000, bt.counters(), bt.credit(), 0));
     }
 }
 
 #[test]
 fn strict_prr_zero_window_cancels_epoch_before_persist_and_rearms_rto() {
     for iss in [0, u32::MAX - 4999] {
-        let mut a = rack_flight(iss);
-        strict_ack(&mut a, 200_000, 0, &[(7000, 10_000)]);
+        let mut a = rack_flight(iss); strict_ack(&mut a, 200_000, 0, &[(7000, 10_000)]);
         while a.prr.unwrap().credit() != 0 { prr_packet(&mut a, 200_000); }
-        let (point, target, una) = (a.sack_recovery.unwrap().recovery_point, a.congestion.ssthresh(), a.snd_una);
+        let (pt, tgt, una) = (a.sack_recovery.unwrap().recovery_point, a.congestion.ssthresh(), a.snd_una);
         ack_a(&mut a, 201_000, una, 0);
-        assert!(a.prr.is_none() && a.sack_recovery.is_none());
-        assert_eq!((a.sack_guard, a.congestion.cwnd(), a.rack.deadline, a.persist_deadline), (Some(point), target, None, None));
-        let persist = a.rto_deadline.unwrap();
-        a.timeout(persist).unwrap();
-        small_tx(&mut a, persist, 20);
-        assert!(a.probe_pending);
-        let b1 = packet(&mut a, persist);
-        assert!(seg_a(&b1).payload.len() == 1 && a.rto_deadline.is_some() && a.persist_deadline.is_none());
-        ack_a(&mut a, persist + 1, una, 0);
-        assert!(a.user_deadline().is_none());
-        ack_a(&mut a, persist + 2, una, 65_535);
-        assert!(a.persist_deadline.is_none() && a.rto_deadline.is_some() && a.prr.is_none() && !a.start_sack_recovery());
-        let rto = a.rto_deadline.unwrap();
-        a.timeout(rto).unwrap();
-        let b2 = packet(&mut a, rto);
-        assert_eq!(seg_a(&b2).payload.len(), 1);
+        assert!(a.prr.is_none() && a.sack_recovery.is_none() && (a.sack_guard, a.congestion.cwnd(), a.rack.deadline, a.persist_deadline) == (Some(pt), tgt, None, None));
+        let p = fire_rto(&mut a); small_tx(&mut a, p, 20); assert!(a.probe_pending && tx(&mut a, p).len() == 1 && a.rto_deadline.is_some() && a.persist_deadline.is_none());
+        ack_a(&mut a, p + 1, una, 0); assert!(a.user_deadline().is_none());
+        ack_a(&mut a, p + 2, una, 65_535); assert!(a.persist_deadline.is_none() && a.rto_deadline.is_some() && a.prr.is_none() && !a.start_sack_recovery());
+        let r = fire_rto(&mut a); assert_eq!(tx(&mut a, r).len(), 1);
     }
 }
 
 #[test]
-fn strict_prr_full_minimal_isolated_and_burst_loss_traces() {
+fn strict_prr_bare_dups_ecn_timer_zwp_capacity_and_traces() {
+    assert!(!ConnectionConfig::default().prr);
+    let mut a = rack_flight(0); (a.ecn_sent_setup, a.ecn_peer_setup, a.ecn_peer_plain) = (true, true, false); assert!(a.ecn_feedback());
+    strict_ack(&mut a, 200_000, 0, &[(7000, 10_000)]);
+    let (bef, tgt, cwnd, una) = (a.prr.unwrap(), a.congestion.ssthresh(), a.congestion.cwnd(), a.snd_una);
+    for now in 201_000..201_004 { ack_f(&mut a, now, una, ACK | ECE, 65_535); assert_eq!((a.prr.unwrap().counters(), a.prr.unwrap().credit(), a.congestion.ssthresh(), a.congestion.cwnd()), (bef.counters(), bef.credit(), tgt, cwnd)); }
+    prr_packet(&mut a, 201_004); strict_ack(&mut a, 201_005, 1000, &[(7000, 10_000)]); assert_eq!(a.prr.unwrap().credit(), 4);
+
     for iss in [0, u32::MAX - 4999] {
+        let mut a = rack_flight(iss); a.config.rack = false; rack_sack(&mut a, 200_000, 1000, &[]);
+        for _ in 0..3 { rack_sack(&mut a, 201_000, 1000, &[]); }
+        assert!(a.prr.is_some() && a.sack_recovery.is_none() && (a.prr.unwrap().counters(), a.prr.unwrap().credit()) == ((9, 0, 0), 0));
+        no_tx(&mut a, 201_000); rack_sack(&mut a, 202_000, 1000, &[(7000, 8000)]);
+        assert_eq!((a.prr.unwrap().counters(), a.prr.unwrap().credit(), a.congestion.cwnd(), prr_packet(&mut a, 202_000), a.prr.unwrap().counters()), ((9, 1, 0), 1, 8000, (s_u(a.iss, 1001), 1000), (9, 1, 1)));
+        rack_sack(&mut a, 203_000, 10_000, &[]); assert!(a.prr.is_none() && a.congestion.cwnd() == 4500);
+
+        let mut a = rack_flight(iss); strict_ack(&mut a, 200_000, 0, &[(7000, 8000)]); assert!(a.prr.is_none());
+        a.timeout(225_000).unwrap();
+        let pipe = a.rack.pipe();
+        assert!(a.congestion.recovery_target() > a.congestion.cwnd() && (a.prr.unwrap().counters(), a.prr.unwrap().credit(), a.congestion.cwnd(), prr_packet(&mut a, 225_000), a.prr.unwrap().counters()) == ((9, 0, 0), 1, pipe + 1000, (iss.wrapping_add(1), 1000), (9, 0, 1)));
+        no_tx(&mut a, 225_000); strict_ack(&mut a, 226_000, 0, &[(7000, 8000)]); assert_eq!(a.prr.unwrap().credit(), 0);
+        strict_ack(&mut a, 227_000, 0, &[(7000, 9000)]); assert_eq!(a.prr.unwrap().counters().1, 1);
+        prr_packet(&mut a, 227_000); assert_eq!(a.prr.unwrap().counters().2, 2);
+        strict_ack(&mut a, 228_000, 8000, &[(8000, 9000)]); assert_eq!(a.prr.unwrap().counters().1, 8);
+        fire_rto(&mut a); assert!(a.prr.is_none());
+        let mut a = rack_flight(iss); a.config.rack = false; strict_ack(&mut a, 200_000, 1000, &[(4000, 10_000)]);
+        assert_eq!(a.prr.unwrap().counters(), (10, 7, 0)); prr_packet(&mut a, 200_000); strict_ack(&mut a, 200_001, 1000, &[(4000, 10_000)]);
+
         for losses in [&[0][..], &[0, 3][..], &[0, 1][..], &[0, 1, 2][..], &[0, 1, 2, 3, 4][..]] {
-            let mut final_windows = Vec::new();
-            for reordered in [false, true] {
-                let mut a = rack_flight(iss);
-                a.write(&[0x66; 20_000]).unwrap();
-                let (base, mut received, mut pending, mut now) = (a.send_base, [false; 30_000], Vec::new(), 200_000u64);
-                let (mut active_outputs, mut voluntary, mut undone, mut below_target, mut target) = (0, 0u64, 0u64, false, 0u32);
-                for i in 0..10 { if !losses.contains(&i) { pending.push((i * 1000, (i + 1) * 1000, 0u64)); } }
-                if reordered { let orig = pending.remove(0); pending.insert(3, orig); }
-                for (i, ev) in pending.iter_mut().enumerate() { ev.2 = 200_000 + i as u64 * 1000; }
-                let mut index = 0;
-                while index < pending.len() {
-                    let (left, right, arrival) = pending[index];
-                    index += 1;
-                    now = now.max(arrival);
-                    a.timeout(now).unwrap();
-                    received[left..right].fill(true);
-                    let ack = received.iter().take_while(|&&r| r).count();
-                    let (mut blocks, mut j) = (Vec::new(), ack);
-                    while j < received.len() {
-                        if !received[j] { j += 1; continue; }
-                        let l = j;
-                        while j < received.len() && received[j] { j += 1; }
-                        blocks.push((l as u32, j as u32));
+            let mut finals = Vec::new();
+            for reord in [false, true] {
+                let mut a = rack_flight(iss); a.write(&[0x66; 20_000]).unwrap();
+                let (base, mut rcv, mut pend, mut now) = (a.send_base, [false; 30_000], Vec::new(), 200_000u64);
+                let (mut acts, mut vol, mut und, mut below, mut tgt) = (0, 0u64, 0u64, false, 0u32);
+                for i in 0..10 { if !losses.contains(&i) { pend.push((i * 1000, (i + 1) * 1000, 0u64)); } }
+                if reord { let o = pend.remove(0); pend.insert(3, o); }
+                for (i, ev) in pend.iter_mut().enumerate() { ev.2 = 200_000 + i as u64 * 1000; }
+                let mut idx = 0;
+                while idx < pend.len() {
+                    let (l, r, arr) = pend[idx]; idx += 1; now = now.max(arr); a.timeout(now).unwrap(); rcv[l..r].fill(true);
+                    let ack = rcv.iter().take_while(|&&x| x).count();
+                    let (mut blks, mut j) = (Vec::new(), ack);
+                    while j < rcv.len() { if !rcv[j] { j += 1; continue; } let s = j; while j < rcv.len() && rcv[j] { j += 1; } blks.push((s as u32, j as u32)); }
+                    assert!(blks.len() <= 4);
+                    let bnd = a.sack_recovery.map_or(usize::MAX, |r| r.recovery_point.distance_from(base) as usize);
+                    if ack >= bnd {
+                        let del = a.scoreboard.unsacked_bytes(a.snd_una, s_add(base, bnd as u32));
+                        let (fp, (_, ed, eo)) = (a.rack.pipe() - del, a.prr.unwrap().counters());
+                        let rem = u64::from(tgt.saturating_sub(fp));
+                        strict_ack(&mut a, now, ack as u32, &blks); assert!(a.prr.is_none() && (a.congestion.cwnd(), a.rack.pipe()) == (tgt, fp));
+                        let pkts = drain_pkts(&mut a, now); let (ho, hp) = (pkts.iter().map(|p| p.len() as u64).sum::<u64>(), pkts.len() as u64);
+                        assert!(ho <= rem); let d = u64::from(del) / 1000;
+                        vol += d.saturating_sub(hp); und += hp.saturating_sub(d);
+                        assert_eq!((vol - und, a.rack.pipe(), a.flight(), a.congestion.cwnd()), (ed + d - eo - hp, tgt, tgt, tgt));
+                        finals.push((a.rack.pipe(), tgt)); break;
                     }
-                    assert!(blocks.len() <= 4);
-                    let boundary = a.sack_recovery.map_or(usize::MAX, |r| r.recovery_point.distance_from(base) as usize);
-                    if ack >= boundary {
-                        let before_pipe = a.rack.pipe();
-                        let delivered = a.scoreboard.unsacked_bytes(a.snd_una, base.wrapping_add(boundary as u32));
-                        let (final_pipe, (_, epoch_delivery, epoch_out)) = (before_pipe - delivered, a.prr.unwrap().counters());
-                        let remaining = u64::from(target.saturating_sub(final_pipe));
-                        strict_ack(&mut a, now, ack as u32, &blocks);
-                        assert!(a.prr.is_none() && (a.congestion.cwnd(), a.rack.pipe()) == (target, final_pipe));
-                        let (mut handoff_output, mut handoff_packets, mut output) = (0u64, 0u64, [0; 1500]);
-                        while let Some(sz) = a.transmit(now, &mut output).unwrap() {
-                            handoff_output += seg_a(&output[..sz]).payload.len() as u64;
-                            handoff_packets += 1;
-                        }
-                        assert!(handoff_output <= remaining);
-                        let delivered = u64::from(delivered) / 1000;
-                        voluntary += delivered.saturating_sub(handoff_packets);
-                        undone += handoff_packets.saturating_sub(delivered);
-                        assert_eq!(voluntary - undone, epoch_delivery + delivered - epoch_out - handoff_packets);
-                        final_windows.push((a.rack.pipe(), target));
-                        assert_eq!((a.rack.pipe(), a.flight(), a.congestion.cwnd()), (target, target, target), "losses={losses:?}");
-                        break;
-                    }
-                    let before_delivery = a.prr.map_or(0, |p| p.counters().1);
-                    strict_ack(&mut a, now, ack as u32, &blocks);
+                    let bd = a.prr.map_or(0, |p| p.counters().1); strict_ack(&mut a, now, ack as u32, &blks);
                     if a.prr.is_some() {
-                        let ack_delivery = a.prr.unwrap().counters().1 - before_delivery;
-                        target = a.congestion.ssthresh();
-                        below_target |= a.rack.pipe() < target;
-                        let before_out = a.prr.unwrap().counters().2;
+                        let (ad, bo) = (a.prr.unwrap().counters().1 - bd, a.prr.unwrap().counters().2);
+                        tgt = a.congestion.ssthresh(); below |= a.rack.pipe() < tgt;
                         loop {
-                            let before = a.prr.unwrap();
-                            let attempt = a.transmit(now, &mut [0; 20]);
-                            assert_eq!((a.prr.unwrap().counters(), a.prr.unwrap().credit()), (before.counters(), before.credit()));
-                            if attempt == Ok(None) { break; }
-                            assert_eq!(attempt, Err(Error::OutputTooSmall));
-                            let wire = packet(&mut a, now);
-                            let s = seg_a(&wire);
-                            let bytes = s.payload.len();
-                            assert!(bytes > 0 && bytes <= a.mss && before.credit() != 0 && a.prr.unwrap().counters().2 == before.counters().2 + 1);
-                            let sent = Seq(s.header.sequence).distance_from(base) as usize;
-                            pending.push((sent, sent + bytes, now + 100_000));
-                            active_outputs += 1;
-                            assert!(a.prr.unwrap().counters().2 <= a.prr.unwrap().counters().1);
+                            let bef = a.prr.unwrap(); let att = a.transmit(now, &mut [0; 20]);
+                            assert_eq!((a.prr.unwrap().counters(), a.prr.unwrap().credit()), (bef.counters(), bef.credit()));
+                            if att == Ok(None) { break; }
+                            assert_eq!(att, Err(Error::OutputTooSmall)); let s = tx(&mut a, now);
+                            assert!(s.len() > 0 && s.len() <= a.mss && bef.credit() != 0 && a.prr.unwrap().counters().2 == bef.counters().2 + 1 && a.prr.unwrap().counters().2 <= a.prr.unwrap().counters().1);
+                            let sent = Seq(s.seq()).distance_from(base) as usize; pend.push((sent, sent + s.len(), now + 100_000)); acts += 1;
                         }
-                        let actual = a.prr.unwrap().counters().2 - before_out;
-                        voluntary += ack_delivery.saturating_sub(actual);
-                        undone += actual.saturating_sub(ack_delivery);
+                        let act = a.prr.unwrap().counters().2 - bo; vol += ad.saturating_sub(act); und += act.saturating_sub(ad);
                     } else {
-                        let mut output = [0; 1500];
-                        while let Some(sz) = a.transmit(now, &mut output).unwrap() {
-                            let s = seg_a(&output[..sz]);
-                            if !s.payload.is_empty() {
-                                let sent = Seq(s.header.sequence).distance_from(base) as usize;
-                                pending.push((sent, sent + s.payload.len(), now + 100_000));
-                            }
-                        }
+                        for s in drain_pkts(&mut a, now) { if !s.p.is_empty() { let sent = Seq(s.seq()).distance_from(base) as usize; pend.push((sent, sent + s.len(), now + 100_000)); } }
                     }
                     assert!(now < 1_000_000);
                 }
-                assert!(a.prr.is_none() && active_outputs > 0 && below_target, "losses={losses:?}");
-                if losses.len() < 5 { assert!(voluntary > undone, "losses={losses:?}, reordered={reordered}"); } else { assert_eq!(voluntary, undone); }
+                assert!(a.prr.is_none() && acts > 0 && below && if losses.len() < 5 { vol > und } else { vol == und });
             }
-            assert_eq!((final_windows.len(), final_windows[0]), (2, final_windows[1]));
+            assert_eq!((finals.len(), finals[0]), (2, finals[1]));
         }
     }
+    let mut a = rack_flight(0); strict_ack(&mut a, 200_000, 0, &[(3000, 10_000)]);
+    for _ in 0..3 { prr_packet(&mut a, 200_000); }
+    for _ in 0..256 {
+        if a.prr.unwrap().credit() == 0 { a.prr.as_mut().unwrap().acknowledge(1, 0, 5, false); }
+        let bef = a.prr.unwrap(); assert!(send_w(&mut a, 200_000, &[0x66]).len() == 1 && bef.credit() != 0 && bef.counters().2 < bef.counters().1 && a.rack.valid() && a.prr.unwrap().counters().2 == bef.counters().2 + 1);
+    }
+    assert!(a.prr.is_some());
 }
 
 #[test]
@@ -3334,44 +1997,25 @@ fn strict_prr_full_minimal_isolated_and_burst_loss_traces() {
 //# inflight = (estimated volume of in-flight data)
 fn strict_prr_rack_pipe_reordered_originals_and_lost_retransmissions() {
     for iss in [0, u32::MAX - 4999] {
-        let mut a = rack_flight(iss);
-        strict_ack(&mut a, 200_000, 0, &[(7000, 8000)]);
-        assert_eq!(a.rack.pipe(), 9000);
-        a.timeout(225_000).unwrap();
-        assert_eq!((a.rack.pipe(), a.prr_in_flight(), a.prr.unwrap().credit()), (2000, 2, 1));
-        strict_ack(&mut a, 226_000, 0, &[(3000, 4000), (7000, 8000)]);
-        assert!(a.transport_info().reordering > 3 && a.rack.pipe() == 2000);
-        prr_packet(&mut a, 226_000);
-        assert_eq!(a.rack.pipe(), 3000);
-        strict_ack(&mut a, 227_000, 0, &[(3000, 5000), (7000, 8000)]);
-        assert_eq!(a.rack.pipe(), 3000);
-        prr_packet(&mut a, 227_000);
-        assert_eq!(a.rack.pipe(), 4000);
+        let mut a = rack_flight(iss); strict_ack(&mut a, 200_000, 0, &[(7000, 8000)]); assert_eq!(a.rack.pipe(), 9000);
+        a.timeout(225_000).unwrap(); assert_eq!((a.rack.pipe(), a.prr_in_flight(), a.prr.unwrap().credit()), (2000, 2, 1));
+        strict_ack(&mut a, 226_000, 0, &[(3000, 4000), (7000, 8000)]); assert!(a.transport_info().reordering > 3 && a.rack.pipe() == 2000);
+        prr_packet(&mut a, 226_000); assert_eq!(a.rack.pipe(), 3000);
+        strict_ack(&mut a, 227_000, 0, &[(3000, 5000), (7000, 8000)]); assert_eq!(a.rack.pipe(), 3000);
+        prr_packet(&mut a, 227_000); assert_eq!(a.rack.pipe(), 4000);
 
-        let mut a = rack_flight(iss);
-        strict_ack(&mut a, 200_000, 0, &[(7000, 10_000)]);
-        assert_eq!(a.rack.pipe(), 0);
-        for _ in 0..3 { prr_packet(&mut a, 200_000); }
-        assert_eq!(a.rack.pipe(), 3000);
+        let mut a = rack_flight(iss); strict_ack(&mut a, 200_000, 0, &[(7000, 10_000)]); assert_eq!(a.rack.pipe(), 0);
+        for _ in 0..3 { prr_packet(&mut a, 200_000); } assert_eq!(a.rack.pipe(), 3000);
         strict_ack(&mut a, 300_000, 0, &[(1000, 2000), (7000, 10_000)]);
-        assert_eq!((a.congestion.ssthresh(), a.rack.pipe(), a.prr_in_flight()), (5000, 1000, 1));
-        assert_eq!(prr_packet(&mut a, 300_000).0, a.iss.wrapping_add(1).0);
-        assert_eq!(a.rack.pipe(), 2000);
+        assert_eq!((a.congestion.ssthresh(), a.rack.pipe(), a.prr_in_flight(), prr_packet(&mut a, 300_000).0, a.rack.pipe()), (5000, 1000, 1, s_u(a.iss, 1), 2000));
         strict_ack(&mut a, 400_000, 2000, &[(7000, 10_000)]);
-        assert_eq!((a.congestion.ssthresh(), a.rack.pipe()), (5000, 0));
-        assert_eq!(prr_packet(&mut a, 400_000).0, a.iss.wrapping_add(2001).0);
-        assert_eq!(a.rack.pipe(), 1000);
+        assert_eq!((a.congestion.ssthresh(), a.rack.pipe(), prr_packet(&mut a, 400_000).0, a.rack.pipe()), (5000, 0, s_u(a.iss, 2001), 1000));
 
-        let mut a = rack_flight(iss);
-        a.write(&[0x66; 10_000]).unwrap();
-        strict_ack(&mut a, 200_000, 0, &[(3000, 10_000)]);
-        while a.prr.unwrap().credit() != 0 { prr_packet(&mut a, 200_000); }
-        assert_eq!(a.rack.pipe(), 5000);
+        let mut a = rack_flight(iss); a.write(&[0x66; 10_000]).unwrap(); strict_ack(&mut a, 200_000, 0, &[(3000, 10_000)]);
+        while a.prr.unwrap().credit() != 0 { prr_packet(&mut a, 200_000); } assert_eq!(a.rack.pipe(), 5000);
         strict_ack(&mut a, 300_000, 0, &[(1000, 2000), (3000, 10_000)]);
-        assert_eq!((a.congestion.ssthresh(), a.rack.pipe(), a.prr.unwrap().counters(), a.prr.unwrap().credit()), (5000, 3000, (10, 8, 5), 2));
-        assert_eq!(prr_packet(&mut a, 300_000).1, 1000);
-        a.timeout(a.rto_deadline.unwrap()).unwrap();
-        assert!(a.prr.is_none());
+        assert_eq!((a.congestion.ssthresh(), a.rack.pipe(), a.prr.unwrap().counters(), a.prr.unwrap().credit(), prr_packet(&mut a, 300_000).1), (5000, 3000, (10, 8, 5), 2, 1000));
+        fire_rto(&mut a); assert!(a.prr.is_none());
     }
 }
 
@@ -3393,171 +2037,74 @@ fn strict_prr_rack_pipe_reordered_originals_and_lost_retransmissions() {
 //# [RFC6675].
 fn strict_prr_nonrack_ack_driven_entry_and_scoreboard_pipe() {
     for iss in [0, u32::MAX - 4999] {
-        for (acks, delivered, pipe, recover_fs, whole) in [
+        for (acks, del, pipe, rfs, whole) in [
             (vec![vec![(9000, 9001)], vec![(9000, 9002)], vec![(9000, 9003)]], 0, 9997, 10, Some(vec![(8000, 9003)])),
             (vec![vec![(3000, 3001), (6000, 6001), (9000, 9001)]], 0, 6997, 10, Some(vec![(2000, 3001), (6000, 6001), (9000, 9001)])),
             (vec![vec![(7000, 8000)], vec![(7000, 9000)], vec![(7000, 10_000)]], 1, 0, 8, None),
         ] {
-            let mut a = rack_flight(iss);
-            a.config.rack = false;
-            let (base, point) = (a.snd_una, a.data_high());
-            for (index, blocks) in acks.iter().enumerate() {
-                assert!(a.sack_recovery.is_none());
-                strict_ack(&mut a, 200_000 + index as u64, 0, blocks);
-                if index + 1 < acks.len() { assert!(a.prr.is_none() && a.sack_recovery.is_none()); }
+            let mut a = rack_flight(iss); a.config.rack = false; let (base, pt) = (a.snd_una, a.data_high());
+            for (i, blks) in acks.iter().enumerate() {
+                assert!(a.sack_recovery.is_none()); strict_ack(&mut a, 200_000 + i as u64, 0, blks);
+                if i + 1 < acks.len() { assert!(a.prr.is_none() && a.sack_recovery.is_none()); }
             }
             let (mut now, rec) = (200_000 + acks.len() as u64, a.sack_recovery.unwrap());
-            assert!(rec.entry_pending && (rec.recovery_point, rec.high_rxt, rec.rescue_rxt, rec.pipe, a.recovery_pipe(base), a.congestion.ssthresh(), a.prr.unwrap().counters()) == (point, base, None, pipe, pipe, 5000, (recover_fs, delivered, 0)));
-            let (mut delivered, mut last) = (delivered, acks.last().unwrap().clone());
-            if let Some(blocks) = whole {
-                assert_eq!(a.prr.unwrap().credit(), 0);
-                no_tx(&mut a, now);
-                assert!(a.sack_recovery.unwrap().entry_pending);
-                strict_ack(&mut a, now, 0, &blocks);
-                (delivered, last, now) = (1, blocks, now + 1);
-            }
-            let pipe = a.sack_recovery.unwrap().pipe;
-            assert_eq!((a.prr.unwrap().counters(), a.prr.unwrap().credit()), ((recover_fs, delivered, 0), 1));
-            small_tx(&mut a, now, 20);
-            let retry = a.sack_recovery.unwrap();
-            assert!(retry.entry_pending && (retry.high_rxt, retry.rescue_rxt, retry.pipe, a.prr.unwrap().counters(), a.prr.unwrap().credit()) == (base, None, pipe, (recover_fs, delivered, 0), 1));
+            assert!(rec.entry_pending && (rec.recovery_point, rec.high_rxt, rec.rescue_rxt, rec.pipe, a.recovery_pipe(base), a.congestion.ssthresh(), a.prr.unwrap().counters()) == (pt, base, None, pipe, pipe, 5000, (rfs, del, 0)));
+            let (mut del, mut last) = (del, acks.last().unwrap().clone());
+            if let Some(blks) = whole { assert_eq!(a.prr.unwrap().credit(), 0); no_tx(&mut a, now); assert!(a.sack_recovery.unwrap().entry_pending); strict_ack(&mut a, now, 0, &blks); (del, last, now) = (1, blks, now + 1); }
+            let pipe = a.sack_recovery.unwrap().pipe; assert_eq!((a.prr.unwrap().counters(), a.prr.unwrap().credit()), ((rfs, del, 0), 1));
+            small_noop(&mut a, now, 20, |a| { let r = a.sack_recovery.unwrap(); (r.entry_pending, r.high_rxt, r.rescue_rxt, r.pipe, a.prr.unwrap().counters(), a.prr.unwrap().credit()) });
             assert_eq!(prr_packet(&mut a, now), (base.0, 1000));
-            let (committed, end) = (a.sack_recovery.unwrap(), base.wrapping_add(1000));
-            assert!(!committed.entry_pending && (committed.high_rxt, committed.rescue_rxt, committed.recovery_point, committed.pipe, a.recovery_pipe(end), a.prr.unwrap().counters(), a.prr.unwrap().credit()) == (end, Some(end), point, pipe + 1000, pipe + 1000, (recover_fs, delivered, 1), 0));
-            no_tx(&mut a, now);
-            strict_ack(&mut a, now + 1, 0, &last);
-            assert_eq!((a.prr.unwrap().counters(), a.prr.unwrap().credit(), a.sack_recovery.unwrap().pipe), ((recover_fs, delivered, 1), 0, pipe + 1000));
-            no_tx(&mut a, now + 1);
-            assert_eq!((a.prr.unwrap().counters(), a.prr.unwrap().credit()), ((recover_fs, delivered, 1), 0));
-            strict_ack(&mut a, now + 2, 10_000, &[]);
-            assert!(a.sack_recovery.is_none() && a.prr.is_none() && (a.snd_una, a.congestion.cwnd(), a.recovery_pipe(end)) == (point, 5000, 0));
-            no_tx(&mut a, now + 2);
-        }
-    }
-}
-
-#[test]
-fn strict_prr_capacity_backed_ledger_preserves_credit_past_old_limit() {
-    let mut a = rack_flight(0);
-    strict_ack(&mut a, 200_000, 0, &[(3000, 10_000)]);
-    for _ in 0..3 { prr_packet(&mut a, 200_000); }
-    for _ in 0..256 {
-        if a.prr.unwrap().credit() == 0 { a.prr.as_mut().unwrap().acknowledge(1, 0, 5, false); }
-        a.write(&[0x66]).unwrap();
-        let before = a.prr.unwrap();
-        let bytes = packet(&mut a, 200_000);
-        assert_eq!(seg_a(&bytes).payload.len(), 1);
-        assert!(before.credit() != 0 && before.counters().2 < before.counters().1 && a.rack.valid() && a.prr.unwrap().counters().2 == before.counters().2 + 1);
-    }
-    assert!(a.prr.is_some());
-}
-
-#[test]
-fn rack_single_sacked_segment_uses_same_rtt_window_for_four_and_ten_packets() {
-    for iss in [100, u32::MAX - 4999] {
-        for (segments, sacked_index) in [(4, 3), (10, 7)] {
-            let cfg = ConnectionConfig { sack: true, rack: true, prr: true, initial_window: InitialWindow::Iw10, ..config(65_536, 1000) };
-            let (mut a, _) = pair_cfg(cfg.clone(), cfg, iss, 0, 100_000);
-            a.write(&vec![0x55; segments * 1000]).unwrap();
-            tx_n(&mut a, 100_000, segments);
-            rack_sack(&mut a, 200_000, 0, &[(sacked_index * 1000, (sacked_index + 1) * 1000)]);
-            assert_eq!((a.rtt.srtt(), a.rack.deadline, a.next_deadline()), (Some(100_000), Some(225_000), Some(225_000)));
-            a.timeout(224_999).unwrap();
-            assert!(!a.transport_info().recovery);
-            no_tx(&mut a, 224_999);
-            a.timeout(225_000).unwrap();
-            assert!(a.transport_info().recovery);
-            let b1 = packet(&mut a, 225_000);
-            let r = seg_a(&b1);
-            assert_eq!((r.header.sequence, r.payload.len()), (iss.wrapping_add(1), 1000));
+            let (comm, end) = (a.sack_recovery.unwrap(), s_add(base, 1000));
+            assert!(!comm.entry_pending && (comm.high_rxt, comm.rescue_rxt, comm.recovery_point, comm.pipe, a.recovery_pipe(end), a.prr.unwrap().counters(), a.prr.unwrap().credit()) == (end, Some(end), pt, pipe + 1000, pipe + 1000, (rfs, del, 1), 0));
+            no_tx(&mut a, now); strict_ack(&mut a, now + 1, 0, &last);
+            assert_eq!((a.prr.unwrap().counters(), a.prr.unwrap().credit(), a.sack_recovery.unwrap().pipe), ((rfs, del, 1), 0, pipe + 1000));
+            no_tx(&mut a, now + 1); strict_ack(&mut a, now + 2, 10_000, &[]);
+            assert!(a.sack_recovery.is_none() && a.prr.is_none() && (a.snd_una, a.congestion.cwnd(), a.recovery_pipe(end)) == (pt, 5000, 0)); no_tx(&mut a, now + 2);
         }
     }
 }
 
 fn rack_sack(a: &mut Connection, now: u64, ack_offset: u32, blocks: &[(u32, u32)]) {
-    let base = a.iss.wrapping_add(1);
-    let blocks: Vec<_> = blocks
-        .iter()
-        .map(|&(l, r)| (base.wrapping_add(l).0, base.wrapping_add(r).0))
-        .collect();
-    inject_sack(
-        a,
-        now,
-        a.receive.next(),
-        base.wrapping_add(ack_offset),
-        ACK,
-        65_535,
-        &[],
-        &blocks,
-    );
+    let base = s_add(a.iss, 1);
+    let b: Vec<_> = blocks.iter().map(|&(l, r)| (s_u(base, l), s_u(base, r))).collect();
+    inject_sack(a, now, a.receive.next(), s_add(base, ack_offset), ACK, 65_535, &[], &b);
 }
 
 #[test]
-fn cubic_two_rtt_samples_cap_pto_before_rto() {
-    for peer_delay in [0, 200_000, 499_999] {
-        let cfg = ConnectionConfig {
-            sack: true, rack: true, prr: true, tlp: true, timestamps: true,
-            initial_window: InitialWindow::Iw10, congestion_algorithm: CongestionAlgorithm::Cubic,
-            peer_max_ack_delay_us: peer_delay, rto_min_us: 200_000, ..config(65_536, 1000)
-        };
+fn rack_single_sack_window_and_cubic_two_rtt_pto_cap() {
+    for iss in [100, u32::MAX - 4999] {
+        for (segs, idx) in [(4, 3), (10, 7)] {
+            let cfg = ConnectionConfig { sack: true, rack: true, prr: true, initial_window: InitialWindow::Iw10, ..config(65_536, 1000) };
+            let (mut a, _) = pair_cfg(cfg.clone(), cfg, iss, 0, 100_000);
+            send_n(&mut a, 100_000, 0x55, segs * 1000, segs); rack_sack(&mut a, 200_000, 0, &[(idx * 1000, (idx + 1) * 1000)]);
+            assert_eq!((a.rtt.srtt(), a.rack.deadline, a.next_deadline()), (Some(100_000), Some(225_000), Some(225_000)));
+            a.timeout(224_999).unwrap(); assert!(!a.transport_info().recovery); no_tx(&mut a, 224_999);
+            a.timeout(225_000).unwrap(); assert!(a.transport_info().recovery);
+            let r = tx(&mut a, 225_000); assert_eq!((r.seq(), r.len()), (iss.wrapping_add(1), 1000));
+        }
+    }
+    for pd in [0, 200_000, 499_999] {
+        let cfg = ConnectionConfig { sack: true, rack: true, prr: true, tlp: true, timestamps: true, initial_window: InitialWindow::Iw10, congestion_algorithm: CongestionAlgorithm::Cubic, peer_max_ack_delay_us: pd, rto_min_us: 200_000, ..config(65_536, 1000) };
         let mut peer = Connection::active(tuple(), ConnectionConfig { timestamps: false, ..cfg.clone() }, 0, 0).unwrap();
-        let syn_b = packet(&mut peer, 0);
-        let mut sender = Connection::passive(reverse(tuple()), cfg, 0, 0, &seg_a(&syn_b)).unwrap();
-        let synack_b = packet(&mut sender, 0);
-        peer.input(100_000, &seg_of(&sender, &synack_b)).unwrap();
-        deliver(&mut peer, &mut sender, 100_000);
-        assert!(!sender.timestamps);
-        assert_eq!((sender.rtt.srtt(), sender.rtt.variance(), sender.rto()), (Some(100_000), 50_000, 300_000));
-        sender.write(&[0x55; 1000]).unwrap();
-        packet(&mut sender, 100_000);
-        rack_sack(&mut sender, 200_000, 1000, &[]);
-        assert_eq!((sender.rtt.srtt(), sender.rtt.variance(), sender.rto(), sender.congestion.cwnd()), (Some(100_000), 37_500, 250_000, 10_000));
-        sender.write(&[0x66; 1000]).unwrap();
-        packet(&mut sender, 200_000);
-        let pto = 200_000 + (200_000 + peer_delay).min(250_000);
-        assert_eq!((sender.rto_deadline, sender.loss_timer), (Some(450_000), Some((LossTimer::Pto, pto))));
-        sender.timeout(pto - 1).unwrap();
-        assert!(!sender.tlp_pending);
-        sender.timeout(pto).unwrap();
-        assert!(sender.tlp_pending && !sender.retx_pending);
-        let probe_b = packet(&mut sender, pto);
-        let probe = seg_of(&sender, &probe_b);
-        assert_eq!((probe.header.sequence, probe.payload.len(), sender.congestion.cwnd(), sender.rto(), sender.loss_timer), (1001, 1000, 10_000, 250_000, Some((LossTimer::Rto, pto + 250_000))));
-        sender.timeout(pto + 250_000).unwrap();
-        assert!(sender.retx_pending && (sender.congestion.cwnd(), sender.rto()) == (1000, 500_000));
-        let retry_b = packet(&mut sender, pto + 250_000);
-        let retry = seg_of(&sender, &retry_b);
-        assert_eq!((retry.header.sequence, retry.payload.len(), sender.rtt.srtt(), sender.rtt.variance()), (1001, 1000, Some(100_000), 37_500));
+        let syn_b = packet(&mut peer, 0); let mut s = Connection::passive(reverse(tuple()), cfg, 0, 0, &seg_a(&syn_b)).unwrap();
+        let sa = packet(&mut s, 0); peer.input(100_000, &seg_of(&s, &sa)).unwrap(); deliver(&mut peer, &mut s, 100_000);
+        assert!(!s.timestamps && (s.rtt.srtt(), s.rtt.variance(), s.rto()) == (Some(100_000), 50_000, 300_000));
+        send_n(&mut s, 100_000, 0x55, 1000, 1); rack_sack(&mut s, 200_000, 1000, &[]);
+        assert_eq!((s.rtt.srtt(), s.rtt.variance(), s.rto(), s.congestion.cwnd()), (Some(100_000), 37_500, 250_000, 10_000));
+        send_n(&mut s, 200_000, 0x66, 1000, 1); let pto = 200_000 + (200_000 + pd).min(250_000);
+        assert_eq!((s.rto_deadline, s.loss_timer), (Some(450_000), Some((LossTimer::Pto, pto))));
+        s.timeout(pto - 1).unwrap(); assert!(!s.tlp_pending); s.timeout(pto).unwrap(); assert!(s.tlp_pending && !s.retx_pending);
+        let p = tx(&mut s, pto); assert_eq!((p.seq(), p.len(), s.congestion.cwnd(), s.rto(), s.loss_timer), (1001, 1000, 10_000, 250_000, Some((LossTimer::Rto, pto + 250_000))));
+        s.timeout(pto + 250_000).unwrap(); assert!(s.retx_pending && (s.congestion.cwnd(), s.rto()) == (1000, 500_000));
+        let r = tx(&mut s, pto + 250_000); assert_eq!((r.seq(), r.len(), s.rtt.srtt(), s.rtt.variance()), (1001, 1000, Some(100_000), 37_500));
     }
 }
 
-fn tlp_baseline_pair(iss: u32) -> (Connection, Connection) {
-    tlp_pair_with_peer_delay(iss, 0)
-}
-
+fn tlp_baseline_pair(iss: u32) -> (Connection, Connection) { tlp_pair_with_peer_delay(iss, 0) }
 fn tlp_pair_with_peer_delay(iss: u32, peer_max_ack_delay_us: u64) -> (Connection, Connection) {
-    let cfg = ConnectionConfig {
-        sack: true,
-        rack: true,
-        prr: true,
-        tlp: true,
-        // This helper fixes the RFC8985 baseline for recovery/ECT/PRR
-        // equation traces. Default-margin behavior has independent real
-        // wire tests in pto_margin, plus socket/packetdrill regressions.
-        tlp_timer_margin_us: 0,
-        peer_max_ack_delay_us,
-        rto_min_us: 200_000,
-        ..config(65_536, 1000)
-    };
-    let mut a = Connection::active(tuple(), cfg.clone(), iss, 0).unwrap();
-    let bytes = packet(&mut a, 0);
-    let syn = wire::parse(ip(tuple()), &bytes).unwrap();
-    let mut b = Connection::passive(reverse(tuple()), cfg, 900, 0, &syn).unwrap();
-    deliver(&mut b, &mut a, 100_000);
-    deliver(&mut a, &mut b, 100_000);
-    assert_eq!(a.rto(), 300_000);
-    assert!(a.tlp_fresh_rtt);
-    (a, b)
+    let cfg = ConnectionConfig { sack: true, rack: true, prr: true, tlp: true, tlp_timer_margin_us: 0, peer_max_ack_delay_us, rto_min_us: 200_000, ..config(65_536, 1000) };
+    let (a, b) = pair_cfg(cfg.clone(), cfg, iss, 0, 100_000);
+    assert!(a.rto() == 300_000 && a.tlp_fresh_rtt); (a, b)
 }
 
 #[test]
@@ -3569,27 +2116,13 @@ fn tlp_pair_with_peer_delay(iss: u32, peer_max_ack_delay_us: u64) -> (Connection
 //# control deems this appropriate.
 fn tlp_partial_sack_then_full_tail_delivery_cannot_inflate_prr_credit() {
     for iss in [0, u32::MAX - 1999] {
-        let (mut a, _) = tlp_baseline_pair(iss);
-        let base = a.send_base;
-        a.write(&[0x55; 4000]).unwrap();
-        tx_n(&mut a, 100_000, 4);
-        rack_sack(&mut a, 200_000, 0, &[(3500, 4000)]);
-        assert!(a.prr.is_none());
-        a.timeout(300_000).unwrap();
-        let b1 = packet(&mut a, 300_000);
-        let p = seg_a(&b1);
-        assert_eq!((p.header.sequence, p.payload.len()), (base.wrapping_add(3000).0, 1000));
-        rack_sack(&mut a, 400_000, 0, &[(3000, 4000)]);
-        assert!(a.sack_recovery.is_some() && (a.prr.unwrap().counters().1, a.prr.unwrap().credit()) == (1, 1));
-        let b2 = packet(&mut a, 400_000);
-        let r = seg_a(&b2);
-        assert_eq!((r.header.sequence, r.payload.len(), a.prr.unwrap().credit()), (base.0, 1000, 0));
-        rack_sack(&mut a, 400_001, 0, &[(0, 500), (3000, 4000)]);
-        assert_eq!((a.prr.unwrap().counters().1, a.prr.unwrap().counters().2, a.prr.unwrap().credit()), (1, 1, 0));
-        no_tx(&mut a, 400_001);
-        rack_sack(&mut a, 400_002, 0, &[(0, 500), (3000, 4000)]);
-        assert_eq!(a.prr.unwrap().counters(), (4, 1, 1));
-        no_tx(&mut a, 400_002);
+        let (mut a, _) = tlp_baseline_pair(iss); let base = a.send_base; send_n(&mut a, 100_000, 0x55, 4000, 4);
+        rack_sack(&mut a, 200_000, 0, &[(3500, 4000)]); assert!(a.prr.is_none());
+        a.timeout(300_000).unwrap(); let p = tx(&mut a, 300_000); assert_eq!((p.seq(), p.len()), (s_u(base, 3000), 1000));
+        rack_sack(&mut a, 400_000, 0, &[(3000, 4000)]); assert!(a.sack_recovery.is_some() && (a.prr.unwrap().counters().1, a.prr.unwrap().credit()) == (1, 1));
+        let r = tx(&mut a, 400_000); assert_eq!((r.seq(), r.len(), a.prr.unwrap().credit()), (base.0, 1000, 0));
+        rack_sack(&mut a, 400_001, 0, &[(0, 500), (3000, 4000)]); assert_eq!((a.prr.unwrap().counters().1, a.prr.unwrap().counters().2, a.prr.unwrap().credit()), (1, 1, 0)); no_tx(&mut a, 400_001);
+        rack_sack(&mut a, 400_002, 0, &[(0, 500), (3000, 4000)]); assert_eq!(a.prr.unwrap().counters(), (4, 1, 1)); no_tx(&mut a, 400_002);
     }
 }
 
@@ -3609,25 +2142,14 @@ fn tlp_partial_sack_then_full_tail_delivery_cannot_inflate_prr_credit() {
 fn tlp_repaired_loss_epoch_never_bars_recovery_of_later_original_loss() {
     for iss in [0, u32::MAX - 4999] {
         let cfg = ConnectionConfig { sack: true, rack: true, prr: true, tlp: true, peer_max_ack_delay_us: 0, rto_min_us: 200_000, initial_window: InitialWindow::Iw10, ..config(65_536, 1000) };
-        let (mut a, _) = pair_cfg(cfg.clone(), cfg, iss, 0, 100_000);
-        let base = a.send_base;
-        a.write(&[0x55; 4000]).unwrap();
-        tx_n(&mut a, 100_000, 4);
-        let pto = a.tlp_deadline.unwrap();
-        assert_eq!(pto, 302_000);
-        a.timeout(pto).unwrap();
-        packet(&mut a, pto);
-        a.write(&[0x66; 6000]).unwrap();
-        tx_n(&mut a, pto + 1, 6);
-        assert_eq!(a.snd_nxt, base.wrapping_add(10_000));
+        let (mut a, _) = pair_cfg(cfg.clone(), cfg, iss, 0, 100_000); let base = a.send_base; send_n(&mut a, 100_000, 0x55, 4000, 4);
+        let pto = fire_pto(&mut a); assert_eq!(pto, 302_000); packet(&mut a, pto);
+        send_n(&mut a, pto + 1, 0x66, 6000, 6); assert_eq!(a.snd_nxt, s_add(base, 10_000));
         rack_sack(&mut a, pto + 100_001, 5000, &[]);
-        assert!(a.tlp_end.is_none() && !a.congestion.in_recovery() && a.sack_recovery.is_none());
-        assert_eq!((a.congestion.cwnd(), a.congestion.ssthresh()), (5000, 5000));
+        assert!(a.tlp_end.is_none() && !a.congestion.in_recovery() && a.sack_recovery.is_none() && (a.congestion.cwnd(), a.congestion.ssthresh()) == (5000, 5000));
         rack_sack(&mut a, pto + 200_001, 5000, &[(6000, 10_000)]);
         assert!(a.sack_recovery.is_some() && (a.rack.counts().lost, a.congestion.ssthresh()) == (1, 5000));
-        let b1 = packet(&mut a, pto + 200_001);
-        let p = seg_a(&b1);
-        assert_eq!((p.header.sequence, p.payload), (base.wrapping_add(5000).0, &[0x66; 1000][..]));
+        let p = tx(&mut a, pto + 200_001); assert_eq!((p.seq(), &p.p[..]), (s_u(base, 5000), &[0x66; 1000][..]));
     }
 }
 
@@ -3640,21 +2162,13 @@ fn tlp_repaired_loss_epoch_never_bars_recovery_of_later_original_loss() {
 //# was later.
 fn tlp_options_clipped_suffix_full_sack_cannot_grant_fresh_rtt() {
     for iss in [0, u32::MAX - 1999] {
-        let (mut a, _) = tlp_baseline_pair(iss);
-        a.send_ip_payload_limit = 1020;
-        let base = a.send_base;
-        a.write(&[0x55; 4000]).unwrap();
-        tx_n(&mut a, 100_000, 4);
-        let next = a.receive.next();
-        inject_sack(&mut a, 200_000, next.wrapping_add(1000), base, ACK, 65_535, &[0x66; 100], &[]);
-        assert_eq!(a.tlp_deadline, Some(300_000));
-        a.timeout(300_000).unwrap();
-        let b1 = packet(&mut a, 300_000);
-        let p = seg_a(&b1);
-        assert_eq!((p.header.sequence, p.payload.len(), p.options.sack_blocks[0].is_some(), a.tlp_fresh_rtt, a.sample.is_none()), (base.wrapping_add(3012).0, 988, true, false, true));
+        let (mut a, _) = tlp_baseline_pair(iss); a.send_ip_payload_limit = 1020; let base = a.send_base;
+        send_n(&mut a, 100_000, 0x55, 4000, 4); let next = a.receive.next();
+        inject_sack(&mut a, 200_000, s_add(next, 1000), base, ACK, 65_535, &[0x66; 100], &[]); assert_eq!(a.tlp_deadline, Some(300_000));
+        a.timeout(300_000).unwrap(); let p = tx(&mut a, 300_000);
+        assert_eq!((p.seq(), p.len(), p.o.sack_blocks[0].is_some(), a.tlp_fresh_rtt, a.sample.is_none()), (s_u(base, 3012), 988, true, false, true));
         rack_sack(&mut a, 300_001, 0, &[(3000, 4000)]);
-        assert!(a.rack.ack_sample.is_none() && !a.tlp_fresh_rtt && a.sack_recovery.is_none());
-        assert_eq!((a.rtt.srtt(), a.rack.deadline, a.tlp_deadline), (Some(100_000), None, None));
+        assert!(a.rack.ack_sample.is_none() && !a.tlp_fresh_rtt && a.sack_recovery.is_none() && (a.rtt.srtt(), a.rack.deadline, a.tlp_deadline) == (Some(100_000), None, None));
     }
 }
 
@@ -3678,44 +2192,23 @@ fn tlp_options_clipped_suffix_full_sack_cannot_grant_fresh_rtt() {
 //# fast recovery, or RTO recovery.
 fn tlp_four_packets_partial_byte_sack_output_retry_and_rto_sequence() {
     for iss in [0, u32::MAX - 1999] {
-        let (mut a, _) = tlp_baseline_pair(iss);
-        let base = a.send_base;
-        a.write(&[0x55; 4000]).unwrap();
-        for i in 0..4 {
-            let b1 = packet(&mut a, 100_000);
-            let p = seg_a(&b1);
-            assert_eq!((p.header.sequence, p.payload), (base.wrapping_add(i * 1000).0, &[0x55; 1000][..]));
-        }
-        assert_eq!(a.tlp_deadline, Some(300_000));
-        rack_sack(&mut a, 200_000, 0, &[(3999, 4000)]);
+        let (mut a, _) = tlp_baseline_pair(iss); let base = a.send_base; a.write(&[0x55; 4000]).unwrap();
+        for i in 0..4u32 { let p = tx(&mut a, 100_000); assert_eq!((p.seq(), &p.p[..]), (s_u(base, i * 1000), &[0x55; 1000][..])); }
+        assert_eq!(a.tlp_deadline, Some(300_000)); rack_sack(&mut a, 200_000, 0, &[(3999, 4000)]);
         assert!(a.sack_recovery.is_none() && (a.rack.counts().sacked, a.rack.deadline, a.tlp_deadline) == (0, None, Some(300_000)));
         a.timeout(300_000).unwrap();
-        let before = (a.snd_nxt, a.sample, a.tlp_end, a.tlp_flight, a.tlp_fresh_rtt, a.rto_deadline, a.congestion.cwnd(), a.rack.counts().retransmitted);
-        small_tx(&mut a, 300_000, 19);
-        assert!(a.tlp_pending && before == (a.snd_nxt, a.sample, a.tlp_end, a.tlp_flight, a.tlp_fresh_rtt, a.rto_deadline, a.congestion.cwnd(), a.rack.counts().retransmitted));
-        let b1 = packet(&mut a, 300_000);
-        let p = seg_a(&b1);
-        assert_eq!((p.header.sequence, p.payload), (base.wrapping_add(3000).0, &[0x55; 1000][..]));
-        assert_eq!((a.rto_deadline, a.congestion.cwnd(), a.tlp_deadline, a.tlp_fresh_rtt, a.rack.counts().retransmitted, a.limited_sent, a.limited_pending), (Some(600_000), 4000, None, false, 1, 0, false));
-        no_tx(&mut a, 300_001);
-        rack_sack(&mut a, 400_000, 0, &[(3999, 4000)]);
-        assert_eq!(a.tlp_deadline, None);
-        a.timeout(599_999).unwrap();
-        no_tx(&mut a, 599_999);
-        a.timeout(600_000).unwrap();
+        small_noop(&mut a, 300_000, 19, |a| (a.tlp_pending, a.snd_nxt, a.sample, a.tlp_end, a.tlp_flight, a.tlp_fresh_rtt, a.rto_deadline, a.congestion.cwnd(), a.rack.counts().retransmitted));
+        assert!(a.tlp_pending); let p = tx(&mut a, 300_000);
+        assert_eq!((p.seq(), &p.p[..], a.rto_deadline, a.congestion.cwnd(), a.tlp_deadline, a.tlp_fresh_rtt, a.rack.counts().retransmitted, a.limited_sent, a.limited_pending), (s_u(base, 3000), &[0x55; 1000][..], Some(600_000), 4000, None, false, 1, 0, false));
+        no_tx(&mut a, 300_001); rack_sack(&mut a, 400_000, 0, &[(3999, 4000)]); assert_eq!(a.tlp_deadline, None);
+        a.timeout(599_999).unwrap(); no_tx(&mut a, 599_999); a.timeout(600_000).unwrap();
         assert_eq!((a.tlp_end, a.congestion.cwnd(), a.rto()), (None, 1000, 600_000));
-        let b2 = packet(&mut a, 600_000);
-        assert_eq!((seg_a(&b2).header.sequence, seg_a(&b2).payload.len()), (base.0, 1000));
+        let p2 = tx(&mut a, 600_000); assert_eq!((p2.seq(), p2.len()), (base.0, 1000));
         rack_sack(&mut a, 1_100_000, 1000, &[(3999, 4000)]);
-        for offset in [1000, 2000] {
-            let b3 = packet(&mut a, 1_100_000);
-            assert_eq!((seg_a(&b3).header.sequence, seg_a(&b3).payload.len()), (base.wrapping_add(offset).0, 1000));
-        }
+        for off in [1000, 2000] { let p3 = tx(&mut a, 1_100_000); assert_eq!((p3.seq(), p3.len()), (s_u(base, off), 1000)); }
         rack_sack(&mut a, 1_200_000, 3000, &[(3999, 4000)]);
-        let b4 = packet(&mut a, 1_200_000);
-        assert_eq!((seg_a(&b4).header.sequence, seg_a(&b4).payload), (base.wrapping_add(3000).0, &[0x55; 1000][..]));
-        rack_sack(&mut a, 1_300_000, 4000, &[]);
-        assert_eq!((a.flight(), a.rto_deadline, a.tlp_deadline), (0, None, None));
+        let p4 = tx(&mut a, 1_200_000); assert_eq!((p4.seq(), &p4.p[..]), (s_u(base, 3000), &[0x55; 1000][..]));
+        rack_sack(&mut a, 1_300_000, 4000, &[]); assert_eq!((a.flight(), a.rto_deadline, a.tlp_deadline), (0, None, None));
     }
 }
 
@@ -3761,20 +2254,11 @@ fn tlp_four_packets_partial_byte_sack_output_retry_and_rto_sequence() {
 //# control will erase the overcommit upon the next ACK.
 fn tlp_prefers_new_data_beyond_cwnd_and_ack_is_not_loss() {
     for iss in [0, u32::MAX - 1999] {
-        let (mut a, _) = tlp_baseline_pair(iss);
-        let base = a.send_base;
-        a.write(&[0x55; 6000]).unwrap();
-        tx_n(&mut a, 100_000, 4);
-        no_tx(&mut a, 100_000);
-        a.timeout(300_000).unwrap();
-        let b1 = packet(&mut a, 300_000);
-        let p = seg_a(&b1);
-        assert_eq!((a.last_output_ecn(), p.header.sequence, p.payload.len(), p.header.flags & CWR, a.flight()), (2, base.wrapping_add(4000).0, 1000, 0, 5000));
-        assert_eq!((a.tlp_end, a.rto_deadline), (Some((base.wrapping_add(4000), base.wrapping_add(5000), false)), Some(600_000)));
-        no_tx(&mut a, 300_001);
-        let threshold = a.congestion.ssthresh();
-        rack_sack(&mut a, 400_000, 5000, &[]);
-        assert!(a.tlp_end.is_none() && a.congestion.ssthresh() == threshold && !a.congestion.in_recovery());
+        let (mut a, _) = tlp_baseline_pair(iss); let base = a.send_base; send_n(&mut a, 100_000, 0x55, 6000, 4); no_tx(&mut a, 100_000);
+        a.timeout(300_000).unwrap(); let p = tx(&mut a, 300_000);
+        assert_eq!((a.last_output_ecn(), p.seq(), p.len(), p.flags() & CWR, a.flight(), a.tlp_end, a.rto_deadline), (2, s_u(base, 4000), 1000, 0, 5000, Some((s_add(base, 4000), s_add(base, 5000), false)), Some(600_000)));
+        no_tx(&mut a, 300_001); let th = a.congestion.ssthresh(); rack_sack(&mut a, 400_000, 5000, &[]);
+        assert!(a.tlp_end.is_none() && a.congestion.ssthresh() == th && !a.congestion.in_recovery());
     }
 }
 
@@ -3819,24 +2303,17 @@ fn tlp_prefers_new_data_beyond_cwnd_and_ack_is_not_loss() {
 fn tlp_retransmit_ack_equality_dsack_dupack_and_single_loss_response() {
     for iss in [0, u32::MAX - 1999] {
         for case in 0..4 {
-            let (mut a, _) = tlp_baseline_pair(iss);
-            a.write(&[0x55; 4000]).unwrap();
-            tx_n(&mut a, 100_000, 4);
-            a.timeout(300_000).unwrap();
-            let probe = packet(&mut a, 300_000);
-            assert_eq!((a.last_output_ecn(), seg_a(&probe).header.flags & CWR), (0, 0));
-            let threshold = a.congestion.ssthresh();
+            let (mut a, _) = tlp_baseline_pair(iss); send_n(&mut a, 100_000, 0x55, 4000, 4);
+            a.timeout(300_000).unwrap(); let p = tx(&mut a, 300_000); assert_eq!((a.last_output_ecn(), p.flags() & CWR), (0, 0));
+            let th = a.congestion.ssthresh();
             rack_sack(&mut a, 400_000, 4000, match case { 1 => &[(3000, 4000)][..], 3 => &[(2000, 3000)][..], _ => &[] });
-            assert_eq!((a.congestion.ssthresh(), a.tlp_end.is_none(), a.tlp_fresh_rtt), (threshold, case == 1, false));
+            assert_eq!((a.congestion.ssthresh(), a.tlp_end.is_none(), a.tlp_fresh_rtt), (th, case == 1, false));
             if case == 2 { rack_sack(&mut a, 400_001, 4000, &[]); assert_eq!(a.tlp_end, None); }
-            a.write(&[0x66; 1000]).unwrap();
-            packet(&mut a, 400_002);
-            assert_eq!(a.loss_timer.unwrap().0, LossTimer::Pto);
+            send_n(&mut a, 400_002, 0x66, 1000, 1); assert_eq!(a.loss_timer.unwrap().0, LossTimer::Pto);
             rack_sack(&mut a, 500_002, 5000, &[]);
-            assert_eq!((a.tlp_end, a.congestion.ssthresh(), a.congestion.in_recovery(), a.tlp_fresh_rtt, a.tlp_deadline), (None, if case == 0 || case == 3 { 2000 } else { threshold }, false, true, None));
-            a.write(&[0x77; 1000]).unwrap();
-            let fresh = packet(&mut a, 500_003);
-            assert_eq!((a.last_output_ecn(), seg_a(&fresh).header.flags & CWR != 0, a.ecn_cwr_pending, a.tlp_deadline.is_some()), (2, case == 0 || case == 3, false, true));
+            assert_eq!((a.tlp_end, a.congestion.ssthresh(), a.congestion.in_recovery(), a.tlp_fresh_rtt, a.tlp_deadline), (None, if case == 0 || case == 3 { 2000 } else { th }, false, true, None));
+            let f = send_w(&mut a, 500_003, &[0x77; 1000]);
+            assert_eq!((a.last_output_ecn(), f.flags() & CWR != 0, a.ecn_cwr_pending, a.tlp_deadline.is_some()), (2, case == 0 || case == 3, false, true));
         }
     }
 }
@@ -3862,20 +2339,11 @@ fn tlp_retransmit_ack_equality_dsack_dupack_and_single_loss_response() {
 //# recovery to recover those losses.
 fn tlp_packet_feedback_detects_earlier_losses_and_enters_rack_recovery() {
     for iss in [0, u32::MAX - 1999] {
-        let (mut a, mut b) = tlp_baseline_pair(iss);
-        let base = a.send_base;
-        a.write(&[0x55; 4000]).unwrap();
-        tx_n(&mut a, 100_000, 4);
-        a.timeout(300_000).unwrap();
-        let probe = deliver(&mut a, &mut b, 300_000);
-        assert_eq!(seg_a(&probe).header.sequence, base.wrapping_add(3000).0);
-        let ack = deliver(&mut b, &mut a, 400_000);
-        let fb = seg_b(&ack);
-        assert_eq!((fb.header.acknowledgment, fb.options.sack_blocks[0]), (base.0, Some((base.wrapping_add(3000).0, base.wrapping_add(4000).0))));
-        assert!(a.sack_recovery.is_some() && (a.tlp_end, a.tlp_deadline, a.congestion.ssthresh(), a.rack.counts().lost) == (None, None, 2000, 3));
-        let b1 = packet(&mut a, 400_000);
-        let p = seg_a(&b1);
-        assert_eq!((p.header.sequence, p.payload), (base.0, &[0x55; 1000][..]));
+        let (mut a, mut b) = tlp_baseline_pair(iss); let base = a.send_base; send_n(&mut a, 100_000, 0x55, 4000, 4);
+        a.timeout(300_000).unwrap(); assert_eq!(del_p(&mut a, &mut b, 300_000).seq(), s_u(base, 3000));
+        let fb = del_p(&mut b, &mut a, 400_000);
+        assert!(a.sack_recovery.is_some() && (fb.ack(), fb.o.sack_blocks[0], a.tlp_end, a.tlp_deadline, a.congestion.ssthresh(), a.rack.counts().lost) == (base.0, Some((s_u(base, 3000), s_u(base, 4000))), None, None, 2000, 3));
+        let p = tx(&mut a, 400_000); assert_eq!((p.seq(), &p.p[..]), (base.0, &[0x55; 1000][..]));
     }
 }
 
@@ -3891,19 +2359,15 @@ fn tlp_packet_feedback_detects_earlier_losses_and_enters_rack_recovery() {
 //# zero).
 fn tlp_zero_window_complete_sack_and_recovery_cancel_probe() {
     for mode in 0..4 {
-        let (mut a, _) = tlp_baseline_pair(0);
-        a.write(&[0x55; 4000]).unwrap();
-        tx_n(&mut a, 100_000, 4);
-        a.timeout(300_000).unwrap();
-        assert!(a.tlp_pending);
+        let (mut a, _) = tlp_baseline_pair(0); send_n(&mut a, 100_000, 0x55, 4000, 4);
+        a.timeout(300_000).unwrap(); assert!(a.tlp_pending);
         match mode {
             0 => { inject_sack(&mut a, 300_001, Seq(901), Seq(1), ACK, 0, &[], &[]); assert!(a.persist_deadline.is_none() && a.loss_timer.unwrap().0 == LossTimer::Rto); }
             1 => { rack_sack(&mut a, 300_001, 0, &[(3000, 4000)]); assert_eq!((a.rack.counts().sacked, a.rack.deadline), (1, Some(325_001))); }
             2 => { rack_sack(&mut a, 300_001, 1000, &[]); assert_eq!(a.tlp_deadline, Some(525_001)); }
             _ => { a.rack.abandon(a.data_high()); a.arm_work(); }
         }
-        assert!(!a.tlp_pending && a.tlp_end.is_none());
-        if mode != 2 { assert_eq!(a.tlp_deadline, None); }
+        assert!(!a.tlp_pending && a.tlp_end.is_none() && (mode == 2 || a.tlp_deadline.is_none()));
     }
 }
 
@@ -3937,21 +2401,15 @@ fn tlp_zero_window_complete_sack_and_recovery_cancel_probe() {
 //# 5.5).
 fn tlp_small_rto_floor_preserves_initial_and_syn_timeout_guard() {
     let cfg = ConnectionConfig { sack: true, rack: true, tlp: true, peer_max_ack_delay_us: 0, rto_min_us: 200_000, ..config(65_536, 1000) };
-    let mut a = Connection::active(tuple(), cfg.clone(), 0, 0).unwrap();
-    assert_eq!(a.rto(), 1_000_000);
-    packet(&mut a, 0);
-    a.timeout(1_000_000).unwrap();
-    let syn_b = packet(&mut a, 1_000_000);
+    let mut a = Connection::active(tuple(), cfg.clone(), 0, 0).unwrap(); assert_eq!(a.rto(), 1_000_000);
+    packet(&mut a, 0); a.timeout(1_000_000).unwrap(); let syn_b = packet(&mut a, 1_000_000);
     assert!(!a.syn_delivered && (a.rto(), a.rto_deadline) == (2_000_000, Some(3_000_000)));
     let mut b = Connection::passive(reverse(tuple()), cfg, 900, 1_000_000, &seg_a(&syn_b)).unwrap();
-    deliver(&mut b, &mut a, 1_100_000);
-    deliver(&mut a, &mut b, 1_100_000);
+    deliver(&mut b, &mut a, 1_100_000); deliver(&mut a, &mut b, 1_100_000);
     assert_eq!((a.state(), a.rto(), a.tlp_fresh_rtt), (State::Established, 3_000_000, false));
-    a.write(&[0x55; 1000]).unwrap();
-    deliver(&mut a, &mut b, 1_100_000);
+    a.write(&[0x55; 1000]).unwrap(); deliver(&mut a, &mut b, 1_100_000);
     assert_eq!((a.rto_deadline, a.tlp_deadline), (Some(4_100_000), Some(2_100_000)));
-    b.timeout(1_300_000).unwrap();
-    deliver(&mut b, &mut a, 1_300_000);
+    b.timeout(1_300_000).unwrap(); deliver(&mut b, &mut a, 1_300_000);
     assert_eq!((a.syn_timed_out, a.tlp_fresh_rtt, a.rto()), (false, true, 600_000));
 }
 
@@ -3963,124 +2421,64 @@ fn tlp_small_rto_floor_preserves_initial_and_syn_timeout_guard() {
 //# probe was sent, the sender MUST re-arm the RTO timer, not the PTO
 //# timer, if the FlightSize is not zero.
 fn tlp_failed_output_falls_back_to_rto_without_consuming_a_probe() {
-    let (mut a, _) = tlp_baseline_pair(0);
-    a.write(&[0x55; 5000]).unwrap();
-    tx_n(&mut a, 100_000, 4);
-    a.timeout(300_000).unwrap();
-    small_tx(&mut a, 300_000, 19);
+    let (mut a, _) = tlp_baseline_pair(0); send_n(&mut a, 100_000, 0x55, 5000, 4);
+    a.timeout(300_000).unwrap(); small_tx(&mut a, 300_000, 19);
     assert_eq!((a.snd_nxt, a.flight(), a.tlp_end, a.tlp_flight, a.tlp_pending, a.tlp_fresh_rtt), (Seq(4001), 4000, None, None, true, true));
-    a.timeout(600_000).unwrap();
-    assert_eq!((a.tlp_pending, a.tlp_end, a.rack.counts().retransmitted, a.rto()), (false, None, 0, 600_000));
-    let b1 = packet(&mut a, 600_000);
-    let p = seg_a(&b1);
-    assert_eq!((p.header.sequence, p.payload, a.tlp_deadline), (1, &[0x55; 1000][..], None));
+    a.timeout(600_000).unwrap(); assert_eq!((a.tlp_pending, a.tlp_end, a.rack.counts().retransmitted, a.rto()), (false, None, 0, 600_000));
+    let p = tx(&mut a, 600_000); assert_eq!((p.seq(), &p.p[..], a.tlp_deadline), (1, &[0x55; 1000][..], None));
 }
 
 #[test]
-fn tlp_fin_tail_wire_retry_ack_and_backoff() {
+fn tlp_fin_tail_ts_gates_and_app_timeout() {
     for iss in [0, u32::MAX - 500] {
         for mode in 0..4 {
-            for acknowledge in [false, true] {
-                let (mut a, _) = tlp_baseline_pair(iss);
-                let (base, payload) = (a.send_base, match mode { 0 => 0, 2 => 4000, _ => 500 });
-                if payload != 0 { a.write(&vec![0x55; payload]).unwrap(); }
+            for ack in [false, true] {
+                let (mut a, _) = tlp_baseline_pair(iss); let (base, pay) = (a.send_base, match mode { 0 => 0, 2 => 4000, _ => 500 });
+                if pay != 0 { a.write(&vec![0x55; pay]).unwrap(); }
                 if mode == 2 { tx_n(&mut a, 100_000, 4); }
-                a.shutdown().unwrap();
-                let b0 = packet(&mut a, 100_000);
-                let orig = seg_a(&b0);
-                assert!(orig.header.flags & FIN != 0 && orig.payload.len() == if mode == 1 || mode == 3 { 500 } else { 0 });
-                let fin = base.wrapping_add(payload as u32);
-                if mode == 3 { rack_sack(&mut a, 110_000, 500, &[]); }
+                a.shutdown().unwrap(); let orig = tx(&mut a, 100_000);
+                assert!(orig.flags() & FIN != 0 && orig.len() == if mode == 1 || mode == 3 { 500 } else { 0 });
+                let fin = s_add(base, pay as u32); if mode == 3 { rack_sack(&mut a, 110_000, 500, &[]); }
                 let (pto, rto, cwnd, nxt, acked) = (a.tlp_deadline.unwrap(), a.rto(), a.congestion.cwnd(), a.snd_nxt, a.acknowledged);
-                assert_eq!(a.loss_timer, Some((LossTimer::Pto, pto)));
-                a.timeout(pto - 1).unwrap();
-                no_tx(&mut a, pto - 1);
+                assert_eq!(a.loss_timer, Some((LossTimer::Pto, pto))); a.timeout(pto - 1).unwrap(); no_tx(&mut a, pto - 1);
                 a.timeout(pto).unwrap();
-                let before = (a.now, a.sample, a.tlp_end, a.tlp_flight, a.tlp_fresh_rtt, a.rto_deadline, a.fin_sent_at, a.rack.counts().retransmitted);
-                small_tx(&mut a, pto, 19);
-                assert!(a.tlp_pending && before == (a.now, a.sample, a.tlp_end, a.tlp_flight, a.tlp_fresh_rtt, a.rto_deadline, a.fin_sent_at, a.rack.counts().retransmitted));
-                let b1 = packet(&mut a, pto);
-                let probe = seg_a(&b1);
-                assert_eq!((probe.header.sequence, probe.payload.len(), probe.header.flags & FIN != 0), (if mode == 1 { base.0 } else { fin.0 }, if mode == 1 { 500 } else { 0 }, true));
-                assert_eq!((a.snd_nxt, a.acknowledged, a.rack.counts().retransmitted, a.tlp_end, a.tlp_fresh_rtt, a.sample.is_none(), a.congestion.cwnd(), a.rto(), a.loss_timer), (nxt, acked, u32::from(mode == 1), Some((Seq(probe.header.sequence), nxt, true)), false, true, cwnd, rto, Some((LossTimer::Rto, pto + rto))));
+                small_noop(&mut a, pto, 19, |a| (a.tlp_pending, a.now, a.sample, a.tlp_end, a.tlp_flight, a.tlp_fresh_rtt, a.rto_deadline, a.fin_sent_at, a.rack.counts().retransmitted));
+                assert!(a.tlp_pending); let p = tx(&mut a, pto);
+                assert_eq!((p.seq(), p.len(), p.flags() & FIN != 0, a.snd_nxt, a.acknowledged, a.rack.counts().retransmitted, a.tlp_end, a.tlp_fresh_rtt, a.sample.is_none(), a.congestion.cwnd(), a.rto(), a.loss_timer), (if mode == 1 { base.0 } else { fin.0 }, if mode == 1 { 500 } else { 0 }, true, nxt, acked, u32::from(mode == 1), Some((Seq(p.seq()), nxt, true)), false, true, cwnd, rto, Some((LossTimer::Rto, pto + rto))));
                 no_tx(&mut a, pto + 1);
-                if acknowledge {
-                    rack_sack(&mut a, pto + 10_000, payload as u32 + 1, &[]);
-                    assert_eq!((a.state, a.acknowledged, a.flight(), a.loss_timer, a.tlp_fresh_rtt), (State::FinWait2, payload as u64, 0, None, mode == 2));
+                if ack {
+                    rack_sack(&mut a, pto + 10_000, pay as u32 + 1, &[]);
+                    assert_eq!((a.state, a.acknowledged, a.flight(), a.loss_timer, a.tlp_fresh_rtt), (State::FinWait2, pay as u64, 0, None, mode == 2));
                     if mode == 0 || mode == 3 { assert_eq!(a.congestion.cwnd(), cwnd); }
-                    assert!(!a.tlp_ack(nxt, false, true, &[Some((probe.header.sequence, nxt.0)), None, None, None], true));
-                    assert_eq!((a.tlp_end, a.acknowledged), (None, payload as u64));
+                    assert!(!a.tlp_ack(nxt, false, true, &[Some((p.seq(), nxt.0)), None, None, None], true) && (a.tlp_end, a.acknowledged) == (None, pay as u64));
                 } else {
-                    a.timeout(pto + rto - 1).unwrap();
-                    assert!(!a.retx_pending);
-                    a.timeout(pto + rto).unwrap();
+                    a.timeout(pto + rto - 1).unwrap(); assert!(!a.retx_pending); a.timeout(pto + rto).unwrap();
                     assert!(a.retx_pending && (a.rto(), a.tlp_end) == (rto * 2, None));
-                    let b2 = packet(&mut a, pto + rto);
-                    let retry = seg_a(&b2);
-                    assert_eq!((retry.header.sequence, a.rto_deadline), (a.snd_una.0, Some(pto + rto * 3)));
-                    if mode != 2 { assert_ne!(retry.header.flags & FIN, 0); }
+                    let r = tx(&mut a, pto + rto); assert_eq!((r.seq(), a.rto_deadline), (a.snd_una.0, Some(pto + rto * 3)));
+                    if mode != 2 { assert_ne!(r.flags() & FIN, 0); }
                 }
             }
         }
     }
-}
-
-#[test]
-fn tlp_fin_failed_probe_restores_rto_and_charges_timestamp_sequence_space() {
-    let (mut a, _) = tlp_baseline_pair(u32::MAX);
-    (a.timestamps, a.config.timestamp_bytes_per_tick) = (true, 1);
-    a.shutdown().unwrap();
-    packet(&mut a, 100_000);
-    assert_eq!(a.timestamp_bytes, 1);
-    let pto = a.tlp_deadline.unwrap();
-    a.timeout(pto).unwrap();
-    a.timestamp_tick = a.config.timestamp_granularity.tick_in(pto, a.config.timebase);
-    a.timestamp_bytes = 1;
-    let before = (a.now, a.fin_sent_at, a.tlp_fresh_rtt, a.snd_nxt, a.rto_deadline);
+    let (mut a, _) = tlp_baseline_pair(u32::MAX); (a.timestamps, a.config.timestamp_bytes_per_tick) = (true, 1);
+    a.shutdown().unwrap(); packet(&mut a, 100_000); assert_eq!(a.timestamp_bytes, 1);
+    let pto = fire_pto(&mut a); a.timestamp_tick = a.config.timestamp_granularity.tick_in(pto, a.config.timebase); a.timestamp_bytes = 1;
+    let bef = (a.now, a.fin_sent_at, a.tlp_fresh_rtt, a.snd_nxt, a.rto_deadline);
     assert_eq!(a.transmit(pto, &mut [0; 1500]), Err(Error::TimestampBudgetExceeded));
-    assert_eq!((a.now, a.fin_sent_at, a.tlp_fresh_rtt, a.snd_nxt, a.rto_deadline), before);
-    assert!(a.tlp_pending && a.tlp_end.is_none());
-    let rto = a.rto_deadline.unwrap();
-    a.timeout(rto).unwrap();
-    assert!(a.retx_pending && !a.tlp_pending && a.rto() == 600_000);
-    let b1 = packet(&mut a, rto);
-    let s = seg_a(&b1);
-    assert!(s.header.sequence == 0 && s.header.flags & FIN != 0 && s.payload.is_empty());
-    assert_eq!((a.timestamp_bytes, a.rack.counts().retransmitted), (1, 0));
-}
+    assert!(a.tlp_pending && a.tlp_end.is_none() && (a.now, a.fin_sent_at, a.tlp_fresh_rtt, a.snd_nxt, a.rto_deadline) == bef);
+    let rto = fire_rto(&mut a); assert!(a.retx_pending && !a.tlp_pending && a.rto() == 600_000);
+    let s = tx(&mut a, rto); assert!(s.seq() == 0 && s.flags() & FIN != 0 && s.p.is_empty() && (a.timestamp_bytes, a.rack.counts().retransmitted) == (1, 0));
 
-#[test]
-fn tlp_fin_gates_and_application_timeout_origin() {
-    for gate in ["freshness", "zero-window", "fin-outside-window"] {
-        let (mut a, _) = tlp_baseline_pair(0);
-        if gate == "fin-outside-window" { a.write(&[0x55; 4000]).unwrap(); tx_n(&mut a, 100_000, 4); }
-        a.shutdown().unwrap();
-        packet(&mut a, 100_000);
-        let pto = a.tlp_deadline.unwrap();
-        match gate {
-            "freshness" => a.tlp_fresh_rtt = false,
-            "zero-window" => { let una = a.snd_una; ack_a(&mut a, 100_001, una, 0); assert_eq!(a.tlp_deadline, None); }
-            _ => a.snd_wnd = 4000,
-        }
-        a.timeout(pto).unwrap();
-        no_tx(&mut a, pto);
-        assert!(a.tlp_end.is_none() && (a.tlp_fresh_rtt || gate == "freshness"));
+    for gate in 0..3 {
+        let (mut a, _) = tlp_baseline_pair(0); if gate == 2 { send_n(&mut a, 100_000, 0x55, 4000, 4); }
+        a.shutdown().unwrap(); packet(&mut a, 100_000); let pto = a.tlp_deadline.unwrap();
+        match gate { 0 => a.tlp_fresh_rtt = false, 1 => { ack_una(&mut a, 100_001, 0); assert_eq!(a.tlp_deadline, None); } _ => a.snd_wnd = 4000 }
+        a.timeout(pto).unwrap(); no_tx(&mut a, pto); assert!(a.tlp_end.is_none() && (a.tlp_fresh_rtt || gate == 0));
     }
-    let (mut a, _) = tlp_pair_with_peer_delay(0, 200_000);
-    a.timeout(2_100_000).unwrap();
-    a.set_application_timeout(Some(3_000_000)).unwrap();
-    a.shutdown().unwrap();
-    packet(&mut a, 2_100_000);
-    assert_eq!(a.application_deadline(), Some(5_100_000));
-    for retry in [2_400_000, 2_700_000, 3_300_000] {
-        a.timeout(retry).unwrap();
-        let b1 = packet(&mut a, retry);
-        assert!(seg_a(&b1).header.flags & FIN != 0 && a.application_deadline() == Some(5_100_000));
-    }
-    a.timeout(5_099_999).unwrap();
-    assert_ne!(a.state, State::Closed);
-    a.timeout(5_100_000).unwrap();
-    assert_eq!(a.reason, Some(CloseReason::TimedOut));
+    let (mut a, _) = tlp_pair_with_peer_delay(0, 200_000); a.timeout(2_100_000).unwrap(); a.set_application_timeout(Some(3_000_000)).unwrap();
+    a.shutdown().unwrap(); packet(&mut a, 2_100_000); assert_eq!(a.application_deadline(), Some(5_100_000));
+    for r in [2_400_000, 2_700_000, 3_300_000] { a.timeout(r).unwrap(); assert!(tx(&mut a, r).flags() & FIN != 0 && a.application_deadline() == Some(5_100_000)); }
+    a.timeout(5_099_999).unwrap(); assert_ne!(a.state, State::Closed); a.timeout(5_100_000).unwrap(); assert_eq!(a.reason, Some(CloseReason::TimedOut));
 }
 
 #[test]
@@ -4108,177 +2506,88 @@ fn tlp_fin_gates_and_application_timeout_origin() {
 //# PTO = TCP_RTO_expiration() - Now()
 fn tlp_opt_in_rto_floor_validation_fresh_rtt_and_capped_pto() {
     assert!(!ConnectionConfig::default().tlp && ConnectionConfig::default().rto_min_us == 1_000_000);
-    for (sack, rack) in [(false, false), (true, false), (false, true)] {
-        assert!(matches!(Connection::active(tuple(), ConnectionConfig { tlp: true, peer_max_ack_delay_us: 0, sack, rack, ..config(4096, 1000) }, 0, 0), Err(Error::InvalidArgument)));
-    }
-    for floor in [0, 60_000_001, u64::MAX] {
-        assert!(matches!(Connection::active(tuple(), ConnectionConfig { rto_min_us: floor, ..config(4096, 1000) }, 0, 0), Err(Error::InvalidArgument)));
-    }
-    let (mut a, _) = tlp_baseline_pair(0);
-    a.tlp_fresh_rtt = false;
-    a.write(&[0x55; 1000]).unwrap();
-    packet(&mut a, 100_000);
-    assert_eq!(a.tlp_deadline, Some(300_000));
-    (a.tlp_fresh_rtt, a.rto_deadline) = (true, Some(150_000));
-    a.schedule_tlp();
-    assert_eq!(a.tlp_deadline, Some(150_000));
-    a.timeout(150_000).unwrap();
-    assert!(a.tlp_pending && !a.retx_pending && a.rto() == 300_000);
-    packet(&mut a, 150_000);
-    assert_eq!((a.rto_deadline, a.congestion.cwnd()), (Some(450_000), 4000));
+    for (sack, rack) in [(false, false), (true, false), (false, true)] { assert!(matches!(Connection::active(tuple(), ConnectionConfig { tlp: true, peer_max_ack_delay_us: 0, sack, rack, ..config(4096, 1000) }, 0, 0), Err(Error::InvalidArgument))); }
+    for floor in [0, 60_000_001, u64::MAX] { assert!(matches!(Connection::active(tuple(), ConnectionConfig { rto_min_us: floor, ..config(4096, 1000) }, 0, 0), Err(Error::InvalidArgument))); }
+    let (mut a, _) = tlp_baseline_pair(0); a.tlp_fresh_rtt = false; send_n(&mut a, 100_000, 0x55, 1000, 1);
+    assert_eq!(a.tlp_deadline, Some(300_000)); (a.tlp_fresh_rtt, a.rto_deadline) = (true, Some(150_000)); a.schedule_tlp();
+    assert_eq!(a.tlp_deadline, Some(150_000)); a.timeout(150_000).unwrap(); assert!(a.tlp_pending && !a.retx_pending && a.rto() == 300_000);
+    packet(&mut a, 150_000); assert_eq!((a.rto_deadline, a.congestion.cwnd()), (Some(450_000), 4000));
+}
+
+fn prr_packet(a: &mut Connection, now: u64) -> (u32, usize) {
+    let bef = a.prr.unwrap(); small_noop(a, now, 20, |a| (a.prr.unwrap().counters(), a.prr.unwrap().credit()));
+    let s = tx(a, now); let n = s.len();
+    assert!(n > 0 && bef.credit() != 0 && n <= a.mss && Seq(s.seq()).distance_from(a.snd_una) + n as u32 <= a.snd_wnd && (a.prr.unwrap().counters().2, a.prr.unwrap().credit()) == (bef.counters().2 + 1, bef.credit() - 1));
+    (s.seq(), n)
 }
 
 #[test]
-fn prr_active_delivery_matches_signed_scoreboard_delta() {
+fn prr_delivery_snapshot_short_tail_target_and_stall() {
+    let mut a = rack_flight(0); strict_ack(&mut a, 200_000, 0, &[(7000, 10_000)]);
+    assert_eq!((a.congestion.recovery_target(), a.prr_target()), (5000, 5));
+    a.mss = 1500; assert_eq!(a.prr_target(), 4); a.mss = 6000; assert_eq!(a.prr_target(), 1);
     for iss in [0, u32::MAX - 4999] {
-        let mut a = rack_flight(iss);
-        rack_sack(&mut a, 200_000, 0, &[(7000, 8000)]);
-        a.timeout(225_000).unwrap();
-        assert!(a.prr.is_some());
-        for (ack, blocks, expected, packets) in [
-            (0, vec![(7500, 8500), (8000, 9000)], 1000, 1), (0, vec![], 0, 0), (0, vec![(7000, 9000)], 0, 0),
-            (1000, vec![(7000, 9000)], 1000, 1), (8000, vec![(8000, 9000)], 6000, 6), (9000, vec![], 0, 0), (9000, vec![(9500, 9750)], 250, 0),
-        ] {
-            let una = a.snd_una;
-            let (sackd, delivered) = (a.flight() - a.scoreboard.unsacked_bytes(una, a.data_high()), a.prr.unwrap().counters().1);
-            rack_sack(&mut a, 226_000, ack, &blocks);
-            let new_sackd = a.flight() - a.scoreboard.unsacked_bytes(a.snd_una, a.data_high());
-            let signed = i64::from(a.snd_una.distance_from(una)) + i64::from(new_sackd) - i64::from(sackd);
-            assert_eq!((signed, a.prr.unwrap().counters().1 - delivered), (expected, packets));
-            assert!(a.rack.valid() && a.sack_recovery.is_some());
+        let mut a = rack_flight(iss); rack_sack(&mut a, 200_000, 0, &[(7000, 8000)]); a.timeout(225_000).unwrap(); assert!(a.prr.is_some());
+        for (ack, blks, exp, pkts) in [(0, vec![(7500, 8500), (8000, 9000)], 1000, 1), (0, vec![], 0, 0), (0, vec![(7000, 9000)], 0, 0), (1000, vec![(7000, 9000)], 1000, 1), (8000, vec![(8000, 9000)], 6000, 6), (9000, vec![], 0, 0), (9000, vec![(9500, 9750)], 250, 0)] {
+            let (una, sackd, del) = (a.snd_una, a.flight() - a.scoreboard.unsacked_bytes(a.snd_una, a.data_high()), a.prr.unwrap().counters().1);
+            rack_sack(&mut a, 226_000, ack, &blks);
+            let ns = a.flight() - a.scoreboard.unsacked_bytes(a.snd_una, a.data_high());
+            assert!(a.rack.valid() && a.sack_recovery.is_some() && (i64::from(a.snd_una.distance_from(una)) + i64::from(ns) - i64::from(sackd), a.prr.unwrap().counters().1 - del) == (exp, pkts));
         }
-        a.timeout(a.rto_deadline.unwrap()).unwrap();
-        assert!(a.prr.is_none() && a.sack_recovery.is_none());
+        fire_rto(&mut a); assert!(a.prr.is_none() && a.sack_recovery.is_none());
 
-        let mut a = rack_flight(iss);
-        rack_sack(&mut a, 200_000, 0, &[(7000, 8000)]);
-        a.timeout(225_000).unwrap();
-        assert!(a.prr.is_some());
+        let mut a = rack_flight(iss); rack_sack(&mut a, 200_000, 0, &[(7000, 8000)]); a.timeout(225_000).unwrap();
         for i in 0..=(a.scoreboard.admitted_entries() / 2) as u32 { rack_sack(&mut a, 226_000, 0, &[(i * 2, i * 2 + 1)]); }
         assert!(a.rack.valid() && a.prr.is_none() && a.sack_recovery.is_none() && a.sack_fallback.is_some() && a.scoreboard.ranges().is_empty());
-    }
-}
 
-#[test]
-fn prr_entry_snapshots_flight_after_advancing_ack() {
-    for iss in [0, u32::MAX - 4999] {
-        let mut a = rack_flight(iss);
-        a.config.rack = false;
-        let nxt = a.snd_nxt;
+        let mut a = rack_flight(iss); a.config.rack = false; let nxt = a.snd_nxt;
         rack_sack(&mut a, 200_000, 1000, &[(4000, 10_000)]);
-        assert!(a.sack_recovery.unwrap().entry_pending && (a.snd_nxt, a.snd_una, a.prr.unwrap().counters().0) == (nxt, a.iss.wrapping_add(1001), 10));
-        rack_sack(&mut a, 300_000, 10_000, &[]);
-        assert!(a.prr.is_none() && !a.start_sack_recovery());
-    }
-}
+        assert!(a.sack_recovery.unwrap().entry_pending && (a.snd_nxt, a.snd_una, a.prr.unwrap().counters().0) == (nxt, s_add(a.iss, 1001), 10));
+        rack_sack(&mut a, 300_000, 10_000, &[]); assert!(a.prr.is_none() && !a.start_sack_recovery());
 
-// Every ordinary output poll checks cumulative actual packets and pre-poll
-// allowance: one packet of up to SMSS per credit.
-fn prr_packet(a: &mut Connection, now: u64) -> (u32, usize) {
-    let before = a.prr.unwrap();
-    assert_eq!(a.transmit(now, &mut [0; 20]), Err(Error::OutputTooSmall));
-    assert_eq!(a.prr.unwrap().counters(), before.counters());
-    assert_eq!(a.prr.unwrap().credit(), before.credit());
-    let bytes = packet(a, now);
-    let segment = wire::parse(ip(tuple()), &bytes).unwrap();
-    let count = segment.payload.len();
-    assert!(count > 0);
-    assert!(before.credit() != 0 && count <= a.mss);
-    assert!(Seq(segment.header.sequence).distance_from(a.snd_una) + count as u32 <= a.snd_wnd);
-    assert_eq!(a.prr.unwrap().counters().2, before.counters().2 + 1);
-    assert_eq!(a.prr.unwrap().credit(), before.credit() - 1);
-    (segment.header.sequence, count)
-}
-
-#[test]
-fn prr_short_output_takes_a_whole_packet_of_credit() {
-    for iss in [0, u32::MAX - 4999] {
-        let mut a = rack_flight(iss);
-        a.rack.commit_original_window(a.snd_una, a.snd_una.wrapping_add(1000), false);
-        rack_sack(&mut a, 200_000, 0, &[(1000, 7000)]);
-        a.timeout(225_000).unwrap();
-        assert_eq!(a.prr.unwrap().credit(), 2);
-        let una = a.snd_una;
-        let w = (250 >> a.peer_scale) as u16; ack_a(&mut a, 225_000, una, w);
-        assert_eq!(a.snd_wnd, 250);
+        let mut a = rack_flight(iss); a.rack.commit_original_window(a.snd_una, s_add(a.snd_una, 1000), false);
+        rack_sack(&mut a, 200_000, 0, &[(1000, 7000)]); a.timeout(225_000).unwrap(); assert_eq!(a.prr.unwrap().credit(), 2);
+        let (una, w) = (a.snd_una, (250 >> a.peer_scale) as u16); ack_a(&mut a, 225_000, una, w); assert_eq!(a.snd_wnd, 250);
         assert_eq!((prr_packet(&mut a, 225_000), a.prr.unwrap().counters().2), ((una.0, 250), 1));
-        ack_a(&mut a, 225_000, una, 65_535);
-        assert_eq!((prr_packet(&mut a, 225_000), a.prr.unwrap().credit()), ((una.wrapping_add(250).0, 750), 0));
-        a.write(&[0x66; 1250]).unwrap();
-        rack_sack(&mut a, 226_000, 0, &[(1000, 7500)]);
-        assert_eq!(a.prr.unwrap().credit(), 0);
-        no_tx(&mut a, 226_000);
-        rack_sack(&mut a, 226_000, 0, &[(1000, 8000)]);
-        assert_eq!((a.prr_in_flight(), a.prr.unwrap().credit()), (4, 1));
-        let nxt = a.snd_nxt;
-        assert_eq!((prr_packet(&mut a, 226_000), a.prr.unwrap().credit()), ((nxt.0, 1000), 0));
-        rack_sack(&mut a, 226_000, 0, &[(1000, 9000)]);
-        assert_eq!(a.prr.unwrap().credit(), 1);
+        ack_a(&mut a, 225_000, una, 65_535); assert_eq!((prr_packet(&mut a, 225_000), a.prr.unwrap().credit()), ((s_u(una, 250), 750), 0));
+        a.write(&[0x66; 1250]).unwrap(); rack_sack(&mut a, 226_000, 0, &[(1000, 7500)]); assert_eq!(a.prr.unwrap().credit(), 0); no_tx(&mut a, 226_000);
+        rack_sack(&mut a, 226_000, 0, &[(1000, 8000)]); let nxt = a.snd_nxt;
+        assert_eq!((a.prr_in_flight(), a.prr.unwrap().credit(), prr_packet(&mut a, 226_000), a.prr.unwrap().credit()), (4, 1, (nxt.0, 1000), 0));
+        rack_sack(&mut a, 226_000, 0, &[(1000, 9000)]); assert_eq!(a.prr.unwrap().credit(), 1);
         let w = ((a.flight() + 126) >> a.peer_scale) as u16; ack_a(&mut a, 226_000, una, w);
-        assert_eq!(a.snd_wnd - a.flight(), 126);
-        assert_eq!((prr_packet(&mut a, 226_000), a.prr.unwrap().credit()), ((nxt.wrapping_add(1000).0, 126), 0));
-        let before = a.prr.unwrap().counters();
-        no_tx(&mut a, 226_000);
-        assert_eq!(a.prr.unwrap().counters(), before);
-        rack_sack(&mut a, 226_000, 0, &[(1000, 10_000)]);
-        assert_eq!((a.prr.unwrap().credit(), prr_packet(&mut a, 226_000)), (1, (nxt.wrapping_add(1126).0, 124)));
-    }
-}
+        assert_eq!((a.snd_wnd - a.flight(), prr_packet(&mut a, 226_000), a.prr.unwrap().credit()), (126, (s_u(nxt, 1000), 126), 0));
+        let bef = a.prr.unwrap().counters(); no_tx(&mut a, 226_000); assert_eq!(a.prr.unwrap().counters(), bef);
+        rack_sack(&mut a, 226_000, 0, &[(1000, 10_000)]); assert_eq!((a.prr.unwrap().credit(), prr_packet(&mut a, 226_000)), (1, (s_u(nxt, 1126), 124)));
 
-#[test]
-fn prr_short_tail_delivery_repairs_lost_full_segments_whole() {
-    for iss in [0, u32::MAX - 4999] {
         let cfg = ConnectionConfig { sack: true, rack: true, prr: true, nagle: false, initial_window: InitialWindow::Iw10, ..config(65_536, 1000) };
-        let (mut a, _) = pair_cfg(cfg.clone(), cfg, iss, 0, 100_000);
-        a.write(&[0x55; 9400]).unwrap();
-        let base = a.snd_una;
-        tx_n(&mut a, 100_000, 10);
-        assert_eq!(a.data_flight(), 9400);
-        strict_ack(&mut a, 200_000, 0, &[(7000, 9400)]);
-        assert_eq!((a.prr.unwrap().counters(), a.prr.unwrap().credit()), ((10, 3, 0), 3));
-        let repairs: Vec<_> = crate::connection::test_support::drain_wire(&mut a, 200_000, 1500, 2000).into_iter().filter(|&(_, l, _)| l != 0).map(|(s, l, _)| (Seq(s).distance_from(base), l)).collect();
-        assert_eq!((repairs, a.prr.unwrap().counters(), a.rack.lowest_lost(1000)), (vec![(0, 1000), (1000, 1000), (2000, 1000)], (10, 3, 3), Some((base.wrapping_add(3000), base.wrapping_add(4000)))));
-    }
-}
+        let (mut a, _) = pair_cfg(cfg.clone(), cfg, iss, 0, 100_000); let base = a.snd_una;
+        send_n(&mut a, 100_000, 0x55, 9400, 10); assert_eq!(a.data_flight(), 9400);
+        strict_ack(&mut a, 200_000, 0, &[(7000, 9400)]); assert_eq!((a.prr.unwrap().counters(), a.prr.unwrap().credit()), ((10, 3, 0), 3));
+        let rep: Vec<_> = crate::connection::test_support::drain_wire(&mut a, 200_000, 1500, 2000).into_iter().filter(|&(_, l, _)| l != 0).map(|(s, l, _)| (Seq(s).distance_from(base), l)).collect();
+        assert_eq!((rep, a.prr.unwrap().counters(), a.rack.lowest_lost(1000)), (vec![(0, 1000), (1000, 1000), (2000, 1000)], (10, 3, 3), Some((s_add(base, 3000), s_add(base, 4000)))));
 
-#[test]
-fn prr_target_rounds_byte_target_up_to_whole_packets() {
-    let mut a = rack_flight(0);
-    strict_ack(&mut a, 200_000, 0, &[(7000, 10_000)]);
-    assert_eq!((a.congestion.recovery_target(), a.prr_target()), (5000, 5));
-    a.mss = 1500; assert_eq!(a.prr_target(), 4);
-    a.mss = 6000; assert_eq!(a.prr_target(), 1);
-}
-
-#[test]
-fn prr_stall_resume_catches_unstalled_active_epoch() {
-    for iss in [0, u32::MAX - 4999] {
         for rwnd_stall in [false, true] {
-            let mut results = vec![];
+            let mut res = vec![];
             for stalled in [false, true] {
-                let mut a = rack_flight(iss);
-                rack_sack(&mut a, 200_000, 0, &[(1000, 7000)]);
-                a.timeout(225_000).unwrap();
-                prr_packet(&mut a, 225_000);
-                let (stalled_window, boundary) = ((a.flight() >> a.peer_scale) as u16, a.sack_recovery.unwrap().recovery_point);
+                let mut a = rack_flight(iss); rack_sack(&mut a, 200_000, 0, &[(1000, 7000)]); a.timeout(225_000).unwrap(); prr_packet(&mut a, 225_000);
+                let (sw, bnd) = ((a.flight() >> a.peer_scale) as u16, a.sack_recovery.unwrap().recovery_point);
                 if !stalled || rwnd_stall { a.write(&[0x66; 3000]).unwrap(); }
-                if stalled && rwnd_stall { let una = a.snd_una; ack_a(&mut a, 225_000, una, stalled_window); }
-                for right in [8000, 9000] {
-                    let (base, seq, una) = (a.iss.wrapping_add(1), a.receive.next(), a.snd_una);
-                    inject_sack(&mut a, 226_000, seq, una, ACK, if stalled && rwnd_stall { stalled_window } else { 65_535 }, &[], &[(base.wrapping_add(1000).0, base.wrapping_add(right).0)]);
+                if stalled && rwnd_stall { ack_una(&mut a, 225_000, sw); }
+                for r in [8000, 9000] {
+                    let (base, seq, una) = (s_add(a.iss, 1), a.receive.next(), a.snd_una);
+                    inject_sack(&mut a, 226_000, seq, una, ACK, if stalled && rwnd_stall { sw } else { 65_535 }, &[], &[(s_u(base, 1000), s_u(base, r))]);
                     if stalled { no_tx(&mut a, 226_000); assert_eq!(a.prr.unwrap().counters().2, 1); }
-                    else { for _ in 0..if right == 8000 { 2 } else { 1 } { assert_eq!(prr_packet(&mut a, 226_000).1, 1000); } }
+                    else { for _ in 0..if r == 8000 { 2 } else { 1 } { assert_eq!(prr_packet(&mut a, 226_000).1, 1000); } }
                 }
                 if stalled {
                     assert_eq!((a.prr.unwrap().credit(), a.prr.unwrap().counters().1 - a.prr.unwrap().counters().2), (3, 7));
-                    if rwnd_stall { let una = a.snd_una; ack_a(&mut a, 226_000, una, 65_535); } else { a.write(&[0x66; 3000]).unwrap(); }
+                    if rwnd_stall { ack_una(&mut a, 226_000, 65_535); } else { a.write(&[0x66; 3000]).unwrap(); }
                     for _ in 0..3 { assert_eq!(prr_packet(&mut a, 226_000).1, 1000); }
                 }
-                assert_eq!((a.sack_recovery.unwrap().recovery_point, a.sack_recovery.unwrap().entry_pending, a.prr.unwrap().credit()), (boundary, false, 0));
-                no_tx(&mut a, 226_000);
-                results.push((a.prr.unwrap().counters(), a.snd_nxt, a.rack.pipe()));
+                assert_eq!((a.sack_recovery.unwrap().recovery_point, a.sack_recovery.unwrap().entry_pending, a.prr.unwrap().credit()), (bnd, false, 0));
+                no_tx(&mut a, 226_000); res.push((a.prr.unwrap().counters(), a.snd_nxt, a.rack.pipe()));
             }
-            assert_eq!(results[0], results[1]);
+            assert_eq!(res[0], res[1]);
         }
     }
 }
@@ -4305,28 +2614,19 @@ fn prr_stall_resume_catches_unstalled_active_epoch() {
 fn rack_shift_timer_loss_and_reordered_sack_counts() {
     for iss in [0, u32::MAX - 4999] {
         for low in [3000, 5000] {
-            let mut a = rack_flight(iss);
-            rack_sack(&mut a, 200_000, 0, &[(7000, 8000)]);
+            let mut a = rack_flight(iss); rack_sack(&mut a, 200_000, 0, &[(7000, 8000)]);
             assert_eq!((a.rack.deadline, a.next_deadline(), a.transport_info().recovery), (Some(225_000), Some(225_000), false));
-            a.timeout(227_000).unwrap();
-            let before = a.transport_info();
-            assert_eq!((before.recovery, before.lost, before.reordering), (true, 7, 3));
-            small_tx(&mut a, 227_000, 20);
-            assert_eq!(a.transport_info(), before);
-            let b1 = packet(&mut a, 227_000);
-            assert_eq!((seg_a(&b1).header.sequence, a.transport_info().lost, a.transport_info().retransmitted), (iss.wrapping_add(1), 7, 1));
+            a.timeout(227_000).unwrap(); let bef = a.transport_info();
+            assert_eq!((bef.recovery, bef.lost, bef.reordering), (true, 7, 3));
+            small_noop(&mut a, 227_000, 20, |a| a.transport_info());
+            assert_eq!((tx(&mut a, 227_000).seq(), a.transport_info().lost, a.transport_info().retransmitted), (iss.wrapping_add(1), 7, 1));
             rack_sack(&mut a, 229_000, 0, &[(low, low + 1000), (7000, 8000)]);
-            assert_eq!((a.transport_info().lost, a.transport_info().reordering), (6, if low == 3000 { 5 } else { 3 }));
-            let b2 = packet(&mut a, 229_000);
-            assert_eq!((seg_a(&b2).header.sequence, a.transport_info().retransmitted), (iss.wrapping_add(1001), 2));
-            rack_sack(&mut a, 229_000, 0, &[(low, low + 1000), (7000, 8000)]);
-            assert_eq!(a.prr.unwrap().credit(), 0);
-            rack_sack(&mut a, 231_000, 0, &[(low, low + 2000), (7000, 8000)]);
-            assert_eq!(a.transport_info().lost, 5);
+            assert_eq!((a.transport_info().lost, a.transport_info().reordering, tx(&mut a, 229_000).seq(), a.transport_info().retransmitted), (6, if low == 3000 { 5 } else { 3 }, iss.wrapping_add(1001), 2));
+            rack_sack(&mut a, 229_000, 0, &[(low, low + 1000), (7000, 8000)]); assert_eq!(a.prr.unwrap().credit(), 0);
+            rack_sack(&mut a, 231_000, 0, &[(low, low + 2000), (7000, 8000)]); assert_eq!(a.transport_info().lost, 5);
             rack_sack(&mut a, 233_000, 0, &[(low, low + 2000), (7000, 9000)]);
             rack_sack(&mut a, 235_000, 0, &[(low, low + 2000), (7000, 10_000)]);
-            rack_sack(&mut a, 335_000, 10_000, &[]);
-            let i = a.transport_info();
+            rack_sack(&mut a, 335_000, 10_000, &[]); let i = a.transport_info();
             assert_eq!((i.recovery, i.unacked, i.sacked, i.lost, i.retransmitted), (false, 0, 0, 0, 0));
         }
     }
@@ -4343,33 +2643,15 @@ fn rack_shift_timer_loss_and_reordered_sack_counts() {
 fn rack_dsack_exit_precedence_and_sixteen_rto_exits() {
     for iss in [0, u32::MAX - 4999] {
         for rto_exit in [false, true] {
-            let mut a = rack_flight(iss);
-            rack_sack(&mut a, 200_000, 0, &[(7000, 8000)]);
-            a.timeout(225_000).unwrap();
-            packet(&mut a, 225_000);
-            let mut now = 325_000;
-            if rto_exit {
-                now = a.rto_deadline.unwrap();
-                a.timeout(now).unwrap();
-                packet(&mut a, now);
-                assert!(a.sack_post_rto.is_some());
-            }
+            let mut a = rack_flight(iss); rack_sack(&mut a, 200_000, 0, &[(7000, 8000)]); a.timeout(225_000).unwrap(); packet(&mut a, 225_000);
+            let mut now = if rto_exit { let d = fire_rto(&mut a); packet(&mut a, d); assert!(a.sack_post_rto.is_some()); d } else { 325_000 };
             rack_sack(&mut a, now + 100_000, 10_000, &[(0, 1000)]);
             assert!(a.sack_recovery.is_none() && a.sack_post_rto.is_none() && a.rack.adaptation() == (2, 16));
             now += 100_001;
-            for round in 1..=16 {
-                a.write(&[0x55; 1000]).unwrap();
-                packet(&mut a, now);
-                now = a.rto_deadline.unwrap();
-                a.timeout(now).unwrap();
-                assert!(a.sack_post_rto.is_some());
-                packet(&mut a, now);
-                now += 100_000;
-                rack_sack(&mut a, now, 10_000 + round * 1000, &[]);
-                assert!(a.sack_post_rto.is_none() && a.rack.adaptation() == (if round == 16 { 1 } else { 2 }, 16 - round as u8));
-                rack_sack(&mut a, now + 1, 10_000 + round * 1000, &[]);
-                assert_eq!(a.rack.adaptation().1, 16 - round as u8);
-                now += 2;
+            for r in 1..=16 {
+                send_n(&mut a, now, 0x55, 1000, 1); now = fire_rto(&mut a); assert!(a.sack_post_rto.is_some()); packet(&mut a, now); now += 100_000;
+                rack_sack(&mut a, now, 10_000 + r * 1000, &[]); assert!(a.sack_post_rto.is_none() && a.rack.adaptation() == (if r == 16 { 1 } else { 2 }, 16 - r as u8));
+                rack_sack(&mut a, now + 1, 10_000 + r * 1000, &[]); assert_eq!(a.rack.adaptation().1, 16 - r as u8); now += 2;
             }
         }
     }
@@ -4383,18 +2665,12 @@ fn rack_dsack_exit_precedence_and_sixteen_rto_exits() {
 //# trigger fast recovery based on DupThresh.
 fn rack_observed_reordering_three_sacks_wait_for_window() {
     for iss in [0, u32::MAX - 4999] {
-        let mut a = rack_flight(iss);
-        rack_sack(&mut a, 200_000, 0, &[(7000, 8000)]);
-        rack_sack(&mut a, 201_000, 0, &[(4000, 5000), (7000, 8000)]);
-        assert!(a.transport_info().reordering > 3 && a.transport_info().sacked == 2);
+        let mut a = rack_flight(iss); rack_sack(&mut a, 200_000, 0, &[(7000, 8000)]);
+        rack_sack(&mut a, 201_000, 0, &[(4000, 5000), (7000, 8000)]); assert!(a.transport_info().reordering > 3 && a.transport_info().sacked == 2);
         rack_sack(&mut a, 202_000, 0, &[(4000, 5000), (6000, 10_000)]);
         assert_eq!((a.transport_info().sacked, a.transport_info().lost, a.transport_info().recovery, a.rack.deadline), (5, 0, false, Some(227_000)));
-        a.timeout(226_999).unwrap();
-        assert!(!a.transport_info().recovery);
-        a.timeout(227_000).unwrap();
-        assert_eq!((a.transport_info().recovery, a.transport_info().lost), (true, 5));
-        let b1 = packet(&mut a, 227_000);
-        assert_eq!(seg_a(&b1).header.sequence, iss.wrapping_add(1));
+        a.timeout(226_999).unwrap(); assert!(!a.transport_info().recovery); a.timeout(227_000).unwrap();
+        assert_eq!((a.transport_info().recovery, a.transport_info().lost, tx(&mut a, 227_000).seq()), (true, 5, iss.wrapping_add(1)));
     }
 }
 
@@ -4418,34 +2694,21 @@ fn rack_observed_reordering_three_sacks_wait_for_window() {
 //# once per window.
 fn rack_lost_retransmissions_select_again_and_reduce_once_per_window() {
     for iss in [0, u32::MAX - 4999] {
-        for (configured, prr) in [(false, false), (true, false), (true, true)] {
-            let mut a = rack_flight(iss);
-            a.config.prr = prr;
-            rack_sack(&mut a, 200_000, 0, &[(7000, 8000)]);
-            a.timeout(225_000).unwrap();
-            for (now, offset) in [(225_000, 0), (226_000, 1000), (227_000, 2000)] {
-                if offset != 0 { rack_sack(&mut a, now, 0, &[(7000, 8000 + offset)]); }
-                let b1 = packet(&mut a, now);
-                assert_eq!(seg_a(&b1).header.sequence, iss.wrapping_add(1 + offset));
+        for (cfg_prr, prr) in [(false, false), (true, false), (true, true)] {
+            let mut a = rack_flight(iss); a.config.prr = prr; rack_sack(&mut a, 200_000, 0, &[(7000, 8000)]); a.timeout(225_000).unwrap();
+            for (now, off) in [(225_000, 0), (226_000, 1000), (227_000, 2000)] {
+                if off != 0 { rack_sack(&mut a, now, 0, &[(7000, 8000 + off)]); }
+                assert_eq!(tx(&mut a, now).seq(), iss.wrapping_add(1 + off));
             }
-            assert_eq!((a.congestion.ssthresh(), a.prr.is_some()), (5000, prr));
-            a.config.prr = configured;
+            assert_eq!((a.congestion.ssthresh(), a.prr.is_some()), (5000, prr)); a.config.prr = cfg_prr;
             rack_sack(&mut a, 326_000, 0, &[(1000, 2000), (7000, 10_000)]);
-            assert_eq!((a.congestion.cwnd(), a.congestion.ssthresh()), if prr { ((a.prr_in_flight() + a.prr.unwrap().credit()) * 1000, 5000) } else { (2500, 2500) });
-            let send_credit = a.recovery_credit(a.sack_recovery.unwrap());
-            assert_eq!(send_credit, if prr { 1000 } else { 1500 });
-            let (before, credit) = (a.transport_info(), a.prr.map(|p| p.credit()));
-            small_tx(&mut a, 326_000, 20);
-            assert_eq!((a.transport_info(), a.prr.map(|p| p.credit())), (before, credit));
-            let b2 = packet(&mut a, 326_000);
-            let s2 = seg_a(&b2);
-            assert!(s2.payload.len() as u32 <= send_credit && s2.header.sequence == iss.wrapping_add(1));
+            let credit = a.recovery_credit(a.sack_recovery.unwrap());
+            assert_eq!((a.congestion.cwnd(), a.congestion.ssthresh(), credit), if prr { ((a.prr_in_flight() + a.prr.unwrap().credit()) * 1000, 5000, 1000) } else { (2500, 2500, 1500) });
+            small_noop(&mut a, 326_000, 20, |a| (a.transport_info(), a.prr.map(|p| p.credit())));
+            let s2 = tx(&mut a, 326_000); assert!(s2.len() as u32 <= credit && s2.seq() == iss.wrapping_add(1));
             rack_sack(&mut a, 426_000, 2000, &[(7000, 10_000)]);
-            assert_eq!(a.congestion.ssthresh(), if prr { 5000 } else { 2500 });
-            let b3 = packet(&mut a, 426_000);
-            assert_eq!(seg_a(&b3).header.sequence, iss.wrapping_add(2001));
-            rack_sack(&mut a, 427_000, 2000, &[(7000, 10_000)]);
-            assert_eq!(a.congestion.ssthresh(), if prr { 5000 } else { 2500 });
+            assert_eq!((a.congestion.ssthresh(), tx(&mut a, 426_000).seq()), (if prr { 5000 } else { 2500 }, iss.wrapping_add(2001)));
+            rack_sack(&mut a, 427_000, 2000, &[(7000, 10_000)]); assert_eq!(a.congestion.ssthresh(), if prr { 5000 } else { 2500 });
         }
     }
 }
@@ -4459,118 +2722,25 @@ fn rack_lost_retransmissions_select_again_and_reduce_once_per_window() {
 //# congestion response per the aforementioned principle in [RFC5681].
 fn rack_replacement_loss_renews_response_without_cumulative_progress() {
     for iss in [0, u32::MAX - 4999] {
-        for (configured, prr) in [(false, false), (true, false), (true, true)] {
-            for same_timestamp in [false, true] {
-                let mut a = rack_flight(iss);
-                a.config.prr = prr;
-                rack_sack(&mut a, 200_000, 0, &[(7000, 8000)]);
-                a.timeout(225_000).unwrap();
-                for (now, offset) in [(225_000, 0), (226_000, 1000), (227_000, 2000)] {
-                    if offset != 0 { rack_sack(&mut a, now, 0, &[(7000, 8000 + offset)]); }
-                    a.snd_wnd = 2;
-                    let b1 = packet(&mut a, now);
-                    assert_eq!((retries_at(&a, a.iss.wrapping_add(1 + offset)), seg_a(&b1).header.sequence), (1, iss.wrapping_add(1 + offset)));
+        for (cfg_prr, prr) in [(false, false), (true, false), (true, true)] {
+            for same_ts in [false, true] {
+                let mut a = rack_flight(iss); a.config.prr = prr; rack_sack(&mut a, 200_000, 0, &[(7000, 8000)]); a.timeout(225_000).unwrap();
+                for (now, off) in [(225_000, 0), (226_000, 1000), (227_000, 2000)] {
+                    if off != 0 { rack_sack(&mut a, now, 0, &[(7000, 8000 + off)]); }
+                    a.snd_wnd = 2; assert_eq!((tx(&mut a, now).seq(), retries_at(&a, s_add(a.iss, 1 + off))), (iss.wrapping_add(1 + off), 1));
                 }
-                assert_eq!(a.prr.is_some(), prr);
-                a.config.prr = configured;
-                let flight = (a.snd_una, a.snd_nxt);
-                rack_sack(&mut a, 326_000, 0, &[(1000, 2000), (7000, 10_000)]);
-                assert_eq!(a.congestion.ssthresh(), if prr { 5000 } else { 2500 });
-                let (copies, credit) = (alloc::format!("{:?}", a.rack), a.prr.map(|p| p.credit()));
-                small_tx(&mut a, 326_000, 20);
-                assert_eq!((alloc::format!("{:?}", a.rack), a.prr.map(|p| p.credit())), (copies, credit));
-                rack_sack(&mut a, 326_000, 0, &[(1000, 2000), (7000, 10_000)]);
-                assert_eq!(a.congestion.ssthresh(), if prr { 5000 } else { 2500 });
-                a.snd_wnd = 2;
-                let b2 = packet(&mut a, 326_000);
-                assert_eq!((retries_at(&a, a.snd_una), seg_a(&b2).header.sequence), (2, iss.wrapping_add(1)));
-                let sent = if same_timestamp { 326_000 } else { 327_000 };
-                rack_sack(&mut a, sent, 0, &[(1000, 3000), (7000, 10_000)]);
-                let b3 = packet(&mut a, sent);
-                assert_eq!(seg_a(&b3).header.sequence, iss.wrapping_add(3001));
+                assert_eq!(a.prr.is_some(), prr); a.config.prr = cfg_prr; let fl = (a.snd_una, a.snd_nxt);
+                rack_sack(&mut a, 326_000, 0, &[(1000, 2000), (7000, 10_000)]); assert_eq!(a.congestion.ssthresh(), if prr { 5000 } else { 2500 });
+                small_noop(&mut a, 326_000, 20, |a| (alloc::format!("{:?}", a.rack), a.prr.map(|p| p.credit())));
+                rack_sack(&mut a, 326_000, 0, &[(1000, 2000), (7000, 10_000)]); assert_eq!(a.congestion.ssthresh(), if prr { 5000 } else { 2500 });
+                a.snd_wnd = 2; assert_eq!((tx(&mut a, 326_000).seq(), retries_at(&a, a.snd_una)), (iss.wrapping_add(1), 2));
+                let sent = if same_ts { 326_000 } else { 327_000 };
+                rack_sack(&mut a, sent, 0, &[(1000, 3000), (7000, 10_000)]); assert_eq!(tx(&mut a, sent).seq(), iss.wrapping_add(3001));
                 rack_sack(&mut a, sent + 100_000, 0, &[(1000, 4000), (7000, 10_000)]);
-                assert_eq!(((a.snd_una, a.snd_nxt), (a.congestion.cwnd(), a.congestion.ssthresh())), (flight, if prr { ((a.prr_in_flight() + a.prr.unwrap().credit()) * 1000, 5000) } else { (2000, 2000) }));
-                a.snd_wnd = 2;
-                let b4 = packet(&mut a, sent + 100_000);
-                assert_eq!((retries_at(&a, a.snd_una), seg_a(&b4).header.sequence), (3, iss.wrapping_add(1)));
+                assert_eq!(((a.snd_una, a.snd_nxt), (a.congestion.cwnd(), a.congestion.ssthresh())), (fl, if prr { ((a.prr_in_flight() + a.prr.unwrap().credit()) * 1000, 5000) } else { (2000, 2000) }));
+                a.snd_wnd = 2; assert_eq!((tx(&mut a, sent + 100_000).seq(), retries_at(&a, a.snd_una)), (iss.wrapping_add(1), 3));
             }
         }
-    }
-}
-
-#[test]
-fn fresh_burst_push_uses_normal_window_not_limited_credit() {
-    for push in [false, true] {
-        let mut a = rack_flight(0);
-        rack_sack(&mut a, 200_000, 10_000, &[]);
-        a.congestion = Congestion::new(1000, RecoveryAlgorithm::NewReno, InitialWindow::Iw10, Seq(u32::MAX));
-        a.write_with_push(&[0x55; 15_000], push).unwrap();
-        for i in 0..10 {
-            if i == 9 { small_tx(&mut a, 200_000, 20); }
-            let b1 = packet(&mut a, 200_000);
-            assert_eq!(seg_a(&b1).header.flags & PSH != 0, push && i == 9);
-        }
-        for (now, right) in [(201_000, 12_000), (202_000, 13_000)] {
-            rack_sack(&mut a, now, 10_000, &[(11_000, right)]);
-            let b1 = packet(&mut a, now);
-            assert_eq!(seg_a(&b1).header.flags & PSH, 0);
-        }
-        rack_sack(&mut a, 203_000, 13_000, &[]);
-        for i in 0..2 {
-            let b1 = packet(&mut a, 203_000);
-            assert_eq!(seg_a(&b1).header.flags & PSH != 0, push && i == 1);
-        }
-    }
-}
-
-#[test]
-fn recovery_burst_push_preserves_explicit_control_and_unsent_suffix() {
-    for (iss, holes) in [(0, 1), (0, 2), (u32::MAX - 12_000, 1), (u32::MAX - 12_000, 2)] {
-        for push in [false, true] {
-            for unsent in [false, true] {
-                let mut a = rack_flight(iss);
-                rack_sack(&mut a, 200_000, 10_000, &[]);
-                a.write_with_push(&[0x55; 6000], push).unwrap();
-                tx_n(&mut a, 200_000, 6);
-                if unsent { a.write_with_push(&[0x66; 1000], push).unwrap(); }
-                rack_sack(&mut a, 300_000, 10_000, &[(10_000 + holes * 1000, 16_000)]);
-                for i in 0..holes {
-                    small_tx(&mut a, 300_000, 20);
-                    let b1 = packet(&mut a, 300_000);
-                    let s = seg_a(&b1);
-                    assert_eq!((s.header.sequence, s.payload.len(), s.header.flags & PSH != 0), (a.iss.wrapping_add(10_001 + i * 1000).0, 1000, push && !unsent && holes > 1 && i + 1 == holes));
-                }
-                assert_eq!(a.send.pushed(5999, 1), push);
-            }
-        }
-    }
-}
-
-#[test]
-fn rack_shift_three_sacks_nofack_and_cumulative_delivery() {
-    for iss in [0, u32::MAX - 4999] {
-        let mut a = rack_flight(iss);
-        rack_sack(&mut a, 200_000, 0, &[(2000, 3000)]);
-        rack_sack(&mut a, 201_000, 0, &[(2000, 3000), (6000, 7000)]);
-        rack_sack(&mut a, 202_000, 0, &[(2000, 3000), (6000, 7000), (8000, 9000)]);
-        assert_eq!(a.transport_info().lost, 6);
-        packet(&mut a, 202_000);
-        rack_sack(&mut a, 209_000, 0, &[(2000, 4000), (6000, 7000), (8000, 9000)]);
-        assert_eq!((a.transport_info().lost, a.transport_info().reordering), (5, 6));
-        packet(&mut a, 209_000);
-        assert_eq!(a.prr.unwrap().credit(), 0);
-        rack_sack(&mut a, 209_000, 0, &[(2000, 4000), (6000, 7000), (8000, 9000)]);
-        assert_eq!(a.prr.unwrap().credit(), 0);
-        rack_sack(&mut a, 219_000, 0, &[(2000, 4000), (6000, 7000), (8000, 10_000)]);
-        assert_eq!(a.transport_info().lost, 5);
-        rack_sack(&mut a, 302_000, 1000, &[(2000, 4000), (6000, 7000), (8000, 10_000)]);
-        assert_eq!(a.transport_info().lost, 4);
-        rack_sack(&mut a, 319_000, 4000, &[(6000, 7000), (8000, 10_000)]);
-        assert_eq!(a.transport_info().lost, 3);
-        rack_sack(&mut a, 329_000, 7000, &[(8000, 10_000)]);
-        rack_sack(&mut a, 429_000, 10_000, &[]);
-        let i = a.transport_info();
-        assert_eq!((i.unacked, i.sacked, i.lost, i.retransmitted, i.recovery), (0, 0, 0, 0, false));
     }
 }
 
@@ -4583,71 +2753,67 @@ fn rack_shift_three_sacks_nofack_and_cumulative_delivery() {
 //# control deems this appropriate.
 fn rack_mixed_immediate_deferred_loss_timer_cannot_mint_prr_entry_credit() {
     for iss in [0, u32::MAX - 1999] {
-        let (mut a, _) = tlp_baseline_pair(iss);
-        a.config.tlp = false;
-        a.write(&[0x55; 4000]).unwrap();
+        let (mut a, _) = tlp_baseline_pair(iss); a.config.tlp = false; a.write(&[0x55; 4000]).unwrap();
         for now in [100_000, 200_000, 300_000, 300_000] { packet(&mut a, now); }
         rack_sack(&mut a, 400_000, 0, &[(3000, 4000)]);
         assert_eq!((a.rack.counts().lost, a.rack.deadline, a.sack_recovery.unwrap().entry_pending, a.prr.unwrap().credit()), (2, Some(425_000), true, 1));
-        packet(&mut a, 400_000);
-        assert_eq!((a.sack_recovery.unwrap().entry_pending, a.prr.unwrap().credit()), (false, 0));
-        let window = a.congestion.cwnd();
-        a.timeout(425_000).unwrap();
-        assert_eq!((a.congestion.cwnd(), a.rack.counts().lost, a.prr.unwrap().credit()), (window, 3, 0));
-        no_tx(&mut a, 425_000);
+        packet(&mut a, 400_000); assert_eq!((a.sack_recovery.unwrap().entry_pending, a.prr.unwrap().credit()), (false, 0));
+        let w = a.congestion.cwnd(); a.timeout(425_000).unwrap();
+        assert_eq!((a.congestion.cwnd(), a.rack.counts().lost, a.prr.unwrap().credit()), (w, 3, 0)); no_tx(&mut a, 425_000);
     }
 }
 
 #[test]
-fn rack_ack_splits_preserve_active_prr_beyond_old_ledger_limit() {
+fn rack_burst_push_splits_nofack_and_fallback_matrix() {
+    for push in [false, true] {
+        let mut a = rack_flight(0); rack_sack(&mut a, 200_000, 10_000, &[]);
+        a.congestion = Congestion::new(1000, RecoveryAlgorithm::NewReno, InitialWindow::Iw10, Seq(u32::MAX));
+        a.write_with_push(&[0x55; 15_000], push).unwrap();
+        for i in 0..10 { if i == 9 { small_tx(&mut a, 200_000, 20); } assert_eq!(tx(&mut a, 200_000).flags() & PSH != 0, push && i == 9); }
+        for (now, r) in [(201_000, 12_000), (202_000, 13_000)] { rack_sack(&mut a, now, 10_000, &[(11_000, r)]); assert_eq!(tx(&mut a, now).flags() & PSH, 0); }
+        rack_sack(&mut a, 203_000, 13_000, &[]); for i in 0..2 { assert_eq!(tx(&mut a, 203_000).flags() & PSH != 0, push && i == 1); }
+    }
+    for (iss, holes) in [(0, 1), (0, 2), (u32::MAX - 12_000, 1), (u32::MAX - 12_000, 2)] {
+        for push in [false, true] {
+            for unsent in [false, true] {
+                let mut a = rack_flight(iss); rack_sack(&mut a, 200_000, 10_000, &[]);
+                a.write_with_push(&[0x55; 6000], push).unwrap(); tx_n(&mut a, 200_000, 6);
+                if unsent { a.write_with_push(&[0x66; 1000], push).unwrap(); }
+                rack_sack(&mut a, 300_000, 10_000, &[(10_000 + holes * 1000, 16_000)]);
+                for i in 0..holes { small_tx(&mut a, 300_000, 20); let s = tx(&mut a, 300_000); assert_eq!((s.seq(), s.len(), s.flags() & PSH != 0), (s_u(a.iss, 10_001 + i * 1000), 1000, push && !unsent && holes > 1 && i + 1 == holes)); }
+                assert_eq!(a.send.pushed(5999, 1), push);
+            }
+        }
+    }
+    for iss in [0, u32::MAX - 4999] {
+        let mut a = rack_flight(iss);
+        rack_sack(&mut a, 200_000, 0, &[(2000, 3000)]); rack_sack(&mut a, 201_000, 0, &[(2000, 3000), (6000, 7000)]);
+        rack_sack(&mut a, 202_000, 0, &[(2000, 3000), (6000, 7000), (8000, 9000)]); assert_eq!(a.transport_info().lost, 6); packet(&mut a, 202_000);
+        rack_sack(&mut a, 209_000, 0, &[(2000, 4000), (6000, 7000), (8000, 9000)]); assert_eq!((a.transport_info().lost, a.transport_info().reordering), (5, 6));
+        packet(&mut a, 209_000); assert_eq!(a.prr.unwrap().credit(), 0);
+        rack_sack(&mut a, 209_000, 0, &[(2000, 4000), (6000, 7000), (8000, 9000)]); assert_eq!(a.prr.unwrap().credit(), 0);
+        for (now, cum, blks, lost) in [(219_000, 0, &[(2000, 4000), (6000, 7000), (8000, 10_000)][..], 5), (302_000, 1000, &[(2000, 4000), (6000, 7000), (8000, 10_000)], 4), (319_000, 4000, &[(6000, 7000), (8000, 10_000)], 3)] {
+            rack_sack(&mut a, now, cum, blks); assert_eq!(a.transport_info().lost, lost);
+        }
+        rack_sack(&mut a, 329_000, 7000, &[(8000, 10_000)]); rack_sack(&mut a, 429_000, 10_000, &[]);
+        let i = a.transport_info(); assert_eq!((i.unacked, i.sacked, i.lost, i.retransmitted, i.recovery), (0, 0, 0, 0, false));
+    }
     for iss in [0, u32::MAX - 99] {
-        let (mut a, _) = tlp_baseline_pair(iss);
-        a.set_nagle(false);
-        let base = a.send_base;
-        a.write(&[0x55; 2]).unwrap();
-        packet(&mut a, 100_000);
-        for _ in 0..255 { a.write(&[0x55; 1]).unwrap(); packet(&mut a, 100_000); }
-        assert_eq!(a.rack.counts().unacked, 256);
-        assert!(a.start_sack_recovery());
-        rack_sack(&mut a, 200_000, 1, &[(256, 257)]);
-        assert!(a.rack.valid() && a.prr.is_some());
-        assert_eq!((a.snd_una, a.flight(), a.scoreboard.unsacked_bytes(a.snd_una, a.data_high()), a.rack.head_transmission(a.snd_una).unwrap().1), (base.wrapping_add(1), 256, 255, 100_000));
+        let (mut a, _) = tlp_baseline_pair(iss); a.set_nagle(false); let base = a.send_base;
+        send_w(&mut a, 100_000, &[0x55; 2]); for _ in 0..255 { send_w(&mut a, 100_000, &[0x55; 1]); }
+        assert!(a.rack.counts().unacked == 256 && a.start_sack_recovery()); rack_sack(&mut a, 200_000, 1, &[(256, 257)]);
+        assert!(a.rack.valid() && a.prr.is_some() && (a.snd_una, a.flight(), a.scoreboard.unsacked_bytes(a.snd_una, a.data_high()), a.rack.head_transmission(a.snd_una).unwrap().1) == (s_add(base, 1), 256, 255, 100_000));
     }
-}
-
-#[test]
-fn rack_partial_sack_credit_rto_ecn_and_peer_fallback() {
-    let mut a = rack_flight(0);
-    rack_sack(&mut a, 200_000, 0, &[(7501, 7999)]);
-    assert_eq!((a.transport_info().sacked, a.rack.deadline), (0, None));
-    a.timeout(225_000).unwrap();
-    assert!(!a.transport_info().recovery);
-    rack_sack(&mut a, 300_000, 0, &[(7000, 8000)]);
-    a.timeout(a.rack.deadline.unwrap()).unwrap();
-    packet(&mut a, 350_000);
-    assert_eq!(a.transport_info().sacked, 1);
-    rack_sack(&mut a, 400_000, 7999, &[]);
-    assert_eq!(a.prr.unwrap().credit(), 3);
-
-    let mut a = rack_flight(0);
-    assert!(a.congestion.on_ecn(a.snd_una, a.flight(), a.data_high()));
-    let threshold = a.congestion.ssthresh();
-    rack_sack(&mut a, 200_000, 0, &[(7000, 8000)]);
-    a.timeout(225_000).unwrap();
-    assert_eq!(a.congestion.ssthresh(), threshold);
-    packet(&mut a, 225_000);
-    let rto = a.rto_deadline.unwrap();
-    a.timeout(rto).unwrap();
-    assert!(a.prr.is_none() && (a.transport_info().sacked, a.congestion.cwnd()) == (0, 1000));
-    packet(&mut a, rto);
-    assert!(a.transport_info().lost > 0);
-
-    let (mut a, mut b) = pair(ConnectionConfig { sack: false, rack: true, prr: true, ..config(4096, 1000) }, 0);
-    assert!(!a.rack_enabled());
-    a.write(&[1; 1000]).unwrap();
-    deliver(&mut a, &mut b, 100);
-    b.immediate_ack();
-    deliver(&mut b, &mut a, 200);
+    let mut a = rack_flight(0); rack_sack(&mut a, 200_000, 0, &[(7501, 7999)]);
+    assert_eq!((a.transport_info().sacked, a.rack.deadline), (0, None)); a.timeout(225_000).unwrap(); assert!(!a.transport_info().recovery);
+    rack_sack(&mut a, 300_000, 0, &[(7000, 8000)]); a.timeout(a.rack.deadline.unwrap()).unwrap(); packet(&mut a, 350_000);
+    assert_eq!(a.transport_info().sacked, 1); rack_sack(&mut a, 400_000, 7999, &[]); assert_eq!(a.prr.unwrap().credit(), 3);
+    let mut a = rack_flight(0); assert!(a.congestion.on_ecn(a.snd_una, a.flight(), a.data_high())); let th = a.congestion.ssthresh();
+    rack_sack(&mut a, 200_000, 0, &[(7000, 8000)]); a.timeout(225_000).unwrap(); assert_eq!(a.congestion.ssthresh(), th); packet(&mut a, 225_000);
+    let rto = fire_rto(&mut a); assert!(a.prr.is_none() && (a.transport_info().sacked, a.congestion.cwnd()) == (0, 1000));
+    packet(&mut a, rto); assert!(a.transport_info().lost > 0);
+    let (mut a, mut b) = pair(ConnectionConfig { sack: false, rack: true, prr: true, ..config(4096, 1000) }, 0); assert!(!a.rack_enabled());
+    a.write(&[1; 1000]).unwrap(); deliver(&mut a, &mut b, 100); b.immediate_ack(); deliver(&mut b, &mut a, 200);
     assert!(a.transport_info().unacked == 0 && a.prr.is_none());
 }
 
@@ -4668,17 +2834,11 @@ fn rack_partial_sack_credit_rto_ecn_and_peer_fallback() {
 fn rack_peer_without_sack_uses_newreno_selection_with_packet_prr() {
     let cfg = ConnectionConfig { sack: true, rack: true, prr: true, ..config(65_536, 1000) };
     let (mut a, b) = pair_cfg(cfg.clone(), ConnectionConfig { sack: false, ..cfg }, 0, 0, 100_000);
-    assert!(a.sack_receive && !a.sack_send);
-    prime_newreno(&mut a);
-    a.write(&[1; 4000]).unwrap();
-    tx_n(&mut a, 100_010, 4);
-    let ack = a.snd_una;
-    inject_sack(&mut a, 199_999, b.snd_nxt, ack, ACK, 32_768, &[], &[]);
-    let window = (a.snd_wnd >> a.peer_scale) as u16;
-    for now in 200_000..200_003 { inject_sack(&mut a, now, b.snd_nxt, ack, ACK, window, &[], &[]); }
-    assert!(a.retx_pending && a.prr.is_some() && !a.rack_enabled() && a.prr.unwrap().counters().1 == 1);
-    let b1 = packet(&mut a, 200_003);
-    assert_eq!(seg_a(&b1).header.sequence, ack.0);
+    assert!(a.sack_receive && !a.sack_send); prime_newreno(&mut a); send_n(&mut a, 100_010, 1, 4000, 4);
+    let ack = a.snd_una; inject_sack(&mut a, 199_999, b.snd_nxt, ack, ACK, 32_768, &[], &[]);
+    let w = (a.snd_wnd >> a.peer_scale) as u16;
+    for now in 200_000..200_003 { inject_sack(&mut a, now, b.snd_nxt, ack, ACK, w, &[], &[]); }
+    assert!(a.retx_pending && a.prr.is_some() && !a.rack_enabled() && (a.prr.unwrap().counters().1, tx(&mut a, 200_003).seq()) == (1, ack.0));
 }
 
 #[test]
@@ -4694,49 +2854,29 @@ fn sack_negotiation_directional_and_disabled_layout() {
     assert!(!ConnectionConfig::default().sack);
     for active in [false, true] {
         for passive in [false, true] {
-            for timestamps in [false, true] {
-                let cfg = ConnectionConfig { sack: active, timestamps, ..config(1024, 128) };
-                let mut a = Connection::active(tuple(), cfg.clone(), 100, 0).unwrap();
-                small_tx(&mut a, 0, 8);
-                assert!(!a.sack_receive);
+            for ts in [false, true] {
+                let cfg = ConnectionConfig { sack: active, timestamps: ts, ..config(1024, 128) };
+                let mut a = Connection::active(tuple(), cfg.clone(), 100, 0).unwrap(); small_tx(&mut a, 0, 8); assert!(!a.sack_receive);
                 let syn_b = packet(&mut a, 0);
                 assert_eq!((&syn_b[20..24], &syn_b[syn_b.len() - 4..]), (&[2, 4, 0, 128][..], &[1, 3, 3, 0][..]));
-                if active { assert_eq!(&syn_b[24..28], if timestamps { &[4, 2, 8, 10][..] } else { &[1, 1, 4, 2][..] }); }
-                let syn = seg_a(&syn_b);
-                assert_eq!((syn.options.sack_permitted, syn_b.len()), (active, 28 + if timestamps { 12 } else { 4 * usize::from(active) }));
+                if active { assert_eq!(&syn_b[24..28], if ts { &[4, 2, 8, 10][..] } else { &[1, 1, 4, 2][..] }); }
+                let syn = seg_a(&syn_b); assert_eq!((syn.options.sack_permitted, syn_b.len()), (active, 28 + if ts { 12 } else { 4 * usize::from(active) }));
                 let mut b = Connection::passive(reverse(tuple()), ConnectionConfig { sack: passive, ..cfg }, 900, 10, &syn).unwrap();
-                let r1 = deliver(&mut b, &mut a, 20);
-                assert_eq!(seg_b(&r1).options.sack_permitted, active && passive);
-                let ack_b = deliver(&mut a, &mut b, 30);
-                let ack = seg_a(&ack_b);
-                assert!(ack.header.flags & SYN == 0 && !ack.options.sack_permitted);
-                a.write(b"data").unwrap();
-                let d_b = packet(&mut a, 31);
-                let data = seg_a(&d_b);
-                assert!(data.payload == b"data" && !data.options.sack_permitted);
+                assert_eq!(del_p(&mut b, &mut a, 20).o.sack_permitted, active && passive);
+                let ack = del_p(&mut a, &mut b, 30); assert!(ack.flags() & SYN == 0 && !ack.o.sack_permitted);
+                let data = send_w(&mut a, 31, b"data"); assert!(data.p == b"data" && !data.o.sack_permitted);
                 assert_eq!(((a.sack_receive, a.sack_send), (b.sack_receive, b.sack_send)), ((active, active && passive), (active && passive, active && passive)));
-                for receiver in [&mut a, &mut b] {
-                    let (permission, next, metadata) = (receiver.sack_send, receiver.receive.next(), ip(reverse(receiver.tuple())));
-                    let mut options = vec![1; 4];
-                    if timestamps {
-                        options.extend_from_slice(&[1, 1, 8, 10, 0, 0, 0, 0]);
-                        options.extend_from_slice(&receiver.ts_recent.to_be_bytes());
-                    }
+                for r in [&mut a, &mut b] {
+                    let (perm, next, m) = (r.sack_send, r.receive.next(), ip(reverse(r.tuple())));
+                    let mut opts = vec![1; 4]; if ts { opts.extend_from_slice(&[1, 1, 8, 10, 0, 0, 0, 0]); opts.extend_from_slice(&r.ts_recent.to_be_bytes()); }
                     let mut buf = [0; 128];
-                    let len = wire::encode(metadata, Header { source_port: receiver.tuple.remote.port(), destination_port: receiver.tuple.local.port(), sequence: next.wrapping_add(10).0, acknowledgment: receiver.snd_una.0, flags: ACK, window: 1024, urgent_pointer: 0 }, &options, b"ooo", &mut buf).unwrap();
-                    buf[20..24].copy_from_slice(&[4, 2, 1, 1]);
-                    buf[16..18].fill(0);
-                    let csum = wire::checksum(metadata, &buf[..len]).unwrap();
-                    buf[16..18].copy_from_slice(&csum.to_be_bytes());
-                    let injected = wire::parse(metadata, &buf[..len]).unwrap();
-                    assert!(injected.options.sack_permitted && injected.header.flags & SYN == 0);
-                    receiver.input(40, &injected).unwrap();
-                    let expected_blk = Some((next.wrapping_add(10).0, next.wrapping_add(13).0));
-                    assert!(receiver.accepted_metadata && receiver.sack_send == permission && receiver.receive.sack_blocks(4)[0] == expected_blk);
-                    let b1 = packet(receiver, 41);
-                    let ack = seg_of(receiver, &b1);
-                    assert_eq!((ack.header.acknowledgment, ack.options.sack_blocks[0]), (next.0, permission.then_some((next.wrapping_add(10).0, next.wrapping_add(13).0))));
-                    assert!(ack.options.sack_blocks[1..].iter().all(Option::is_none));
+                    let len = wire::encode(m, Header { source_port: r.tuple.remote.port(), destination_port: r.tuple.local.port(), sequence: s_u(next, 10), acknowledgment: r.snd_una.0, flags: ACK, window: 1024, urgent_pointer: 0 }, &opts, b"ooo", &mut buf).unwrap();
+                    buf[20..24].copy_from_slice(&[4, 2, 1, 1]); buf[16..18].fill(0);
+                    let c = wire::checksum(m, &buf[..len]).unwrap(); buf[16..18].copy_from_slice(&c.to_be_bytes());
+                    let inj = wire::parse(m, &buf[..len]).unwrap(); assert!(inj.options.sack_permitted && inj.header.flags & SYN == 0);
+                    r.input(40, &inj).unwrap(); let blk = Some((s_u(next, 10), s_u(next, 13)));
+                    assert!(r.accepted_metadata && r.sack_send == perm && r.receive.sack_blocks(4)[0] == blk);
+                    let ack = tx(r, 41); assert!((ack.ack(), ack.o.sack_blocks[0]) == (next.0, perm.then_some((s_u(next, 10), s_u(next, 13)))) && ack.o.sack_blocks[1..].iter().all(Option::is_none));
                 }
             }
         }
@@ -4744,88 +2884,50 @@ fn sack_negotiation_directional_and_disabled_layout() {
 }
 
 #[test]
-fn sack_passive_without_scale_and_repeated_syn() {
-    let metadata = ip(tuple());
-    let mut buf = [0; 64];
-    let len = wire::encode(metadata, Header { source_port: 1000, destination_port: 2000, sequence: 100, acknowledgment: 0, flags: SYN, window: 1024, urgent_pointer: 0 }, &[2, 4, 0, 128, 1, 1, 4, 2], &[], &mut buf).unwrap();
-    let syn = wire::parse(metadata, &buf[..len]).unwrap();
+fn sack_passive_budget_disabled_and_simultaneous_open() {
+    let (m, mut buf) = (ip(tuple()), [0; 64]);
+    let len = wire::encode(m, Header { source_port: 1000, destination_port: 2000, sequence: 100, acknowledgment: 0, flags: SYN, window: 1024, urgent_pointer: 0 }, &[2, 4, 0, 128, 1, 1, 4, 2], &[], &mut buf).unwrap();
+    let syn = wire::parse(m, &buf[..len]).unwrap();
     let mut b = Connection::passive(reverse(tuple()), ConnectionConfig { sack: true, ..config(1024, 128) }, 900, 10, &syn).unwrap();
-    let reply = packet(&mut b, 20);
-    assert_eq!(&reply[20..], &[2, 4, 0, 128, 1, 1, 4, 2]);
-    b.input(30, &syn).unwrap();
-    assert!(packet(&mut b, 40) == reply && b.sack_receive && b.sack_send);
-}
+    let reply = packet(&mut b, 20); assert_eq!(&reply[20..], &[2, 4, 0, 128, 1, 1, 4, 2]);
+    b.input(30, &syn).unwrap(); assert!(packet(&mut b, 40) == reply && b.sack_receive && b.sack_send);
 
-#[test]
-fn sack_syn_path_budget_validated() {
     for sack in [false, true] {
-        for timestamps in [false, true] {
-            let bound = match (timestamps, sack) { (true, true) => 44, (true, false) => 40, (false, true) => 32, (false, false) => 28 };
-            let mut cfg = ConnectionConfig { sack, timestamps, nagle: false, send_ip_payload_limit: bound - 1, ..config(1024, 128) };
+        for ts in [false, true] {
+            let bnd = match (ts, sack) { (true, true) => 44, (true, false) => 40, (false, true) => 32, (false, false) => 28 };
+            let mut cfg = ConnectionConfig { sack, timestamps: ts, nagle: false, send_ip_payload_limit: bnd - 1, ..config(1024, 128) };
             assert!(matches!(Connection::active(tuple(), cfg.clone(), 100, 0), Err(Error::InvalidArgument)));
-            cfg.send_ip_payload_limit = bound;
-            let mut a = Connection::active(tuple(), cfg.clone(), 100, 0).unwrap();
-            let syn_b = packet(&mut a, 0);
-            let exp_len = if timestamps && sack { 40 } else { bound as usize };
-            assert_eq!(syn_b.len(), exp_len);
+            cfg.send_ip_payload_limit = bnd; let mut a = Connection::active(tuple(), cfg.clone(), 100, 0).unwrap();
+            let syn_b = packet(&mut a, 0); let exp_len = if ts && sack { 40 } else { bnd as usize }; assert_eq!(syn_b.len(), exp_len);
             let mut b = Connection::passive(reverse(tuple()), cfg, 900, 10, &seg_a(&syn_b)).unwrap();
-            assert_eq!(deliver(&mut b, &mut a, 20).len(), exp_len);
-            deliver(&mut a, &mut b, 30);
-            let payload = usize::from(bound) - 20 - if timestamps { 12 } else { 0 };
-            assert_eq!(a.mss, payload);
-            a.write(&[7; 32]).unwrap();
-            let d_b = deliver(&mut a, &mut b, 40);
-            let data = seg_a(&d_b);
-            assert_eq!((d_b.len(), data.payload, data.raw_options.len()), (bound as usize, vec![7; payload].as_slice(), if timestamps { 12 } else { 0 }));
-            a.lower_mss(if timestamps { 16 } else { 4 }).unwrap();
-            assert_eq!((a.mss, packet(&mut a, 50).len()), (4, 24 + if timestamps { 12 } else { 0 }));
+            assert_eq!(deliver(&mut b, &mut a, 20).len(), exp_len); deliver(&mut a, &mut b, 30);
+            let pay = usize::from(bnd) - 20 - if ts { 12 } else { 0 }; assert_eq!(a.mss, pay);
+            a.write(&[7; 32]).unwrap(); let d = del_p(&mut a, &mut b, 40);
+            assert_eq!((d.raw.len(), &d.p[..], d.raw_opts.len()), (bnd as usize, vec![7; pay].as_slice(), if ts { 12 } else { 0 }));
+            a.lower_mss(if ts { 16 } else { 4 }).unwrap(); assert_eq!((a.mss, packet(&mut a, 50).len()), (4, 24 + if ts { 12 } else { 0 }));
         }
     }
-}
+    let (mut a, _) = pair(config(1024, 128), 100); prime_newreno(&mut a); a.write(&[1; 512]).unwrap(); for t in 40..44 { packet(&mut a, t); }
+    let (una, next, tmr) = (a.snd_una, a.receive.next(), a.rto_deadline);
+    for t in 50..53 { inject_sack(&mut a, t, next, una, ACK, 1024, &[], &[(s_u(una, 128), s_u(una, 512))]); }
+    assert!(a.retx_pending && (a.rto_deadline, a.send.len()) == (tmr, 512));
+    let s = tx(&mut a, 60); assert!(s.seq() == una.0 && s.o.sack_blocks.iter().all(Option::is_none));
 
-#[test]
-fn sack_disabled_ignores_peer_kind5() {
-    let (mut a, _) = pair(config(1024, 128), 100);
-    prime_newreno(&mut a);
-    a.write(&[1; 512]).unwrap();
-    for now in 40..44 { packet(&mut a, now); }
-    let (una, next, timer) = (a.snd_una, a.receive.next(), a.rto_deadline);
-    for now in 50..53 { inject_sack(&mut a, now, next, una, ACK, 1024, &[], &[(una.wrapping_add(128).0, una.wrapping_add(512).0)]); }
-    assert!(a.retx_pending && (a.rto_deadline, a.send.len()) == (timer, 512));
-    let b1 = packet(&mut a, 60);
-    let s = seg_a(&b1);
-    assert!(s.header.sequence == una.0 && s.options.sack_blocks.iter().all(Option::is_none));
-}
-
-#[test]
-fn sack_simultaneous_open_and_syn_retransmit() {
-    for timestamps in [false, true] {
-        let cfg = ConnectionConfig { sack: true, timestamps, ..config(1024, 128) };
-        let mut a = Connection::active(tuple(), cfg.clone(), 100, 0).unwrap();
-        let mut b = Connection::active(reverse(tuple()), cfg, 900, 0).unwrap();
+    for ts in [false, true] {
+        let cfg = ConnectionConfig { sack: true, timestamps: ts, ..config(1024, 128) };
+        let (mut a, mut b) = (Connection::active(tuple(), cfg.clone(), 100, 0).unwrap(), Connection::active(reverse(tuple()), cfg, 900, 0).unwrap());
         let (a_syn, b_syn) = (packet(&mut a, 0), packet(&mut b, 0));
-        let mut expected = vec![2, 4, 0, 128];
-        if timestamps { expected.extend_from_slice(&[4, 2, 8, 10, 0, 0, 0, 0, 0, 0, 0, 0]); } else { expected.extend_from_slice(&[1, 1, 4, 2]); }
-        expected.extend_from_slice(&[1, 3, 3, 0]);
-        assert_eq!((&a_syn[20..], &b_syn[20..]), (expected.as_slice(), expected.as_slice()));
-        let deadline = a.rto_deadline.unwrap();
-        a.timeout(deadline).unwrap();
-        let retry = packet(&mut a, deadline);
-        let mut retry_options = expected.clone();
-        if timestamps { retry_options[8..12].copy_from_slice(&((deadline / 1_000) as u32).to_be_bytes()); }
-        assert_eq!(&retry[20..], retry_options);
-        a.input(deadline + 10, &seg_b(&b_syn)).unwrap();
-        b.input(deadline + 10, &seg_a(&a_syn)).unwrap();
-        let (a_reply, b_reply) = (packet(&mut a, deadline + 20), packet(&mut b, deadline + 20));
-        if timestamps { expected[8..12].copy_from_slice(&(((deadline + 20) / 1_000) as u32).to_be_bytes()); }
-        assert_eq!((&a_reply[20..], &b_reply[20..]), (expected.as_slice(), expected.as_slice()));
-        assert!(seg_a(&a_reply).options.sack_permitted);
-        a.input(deadline + 30, &seg_b(&b_reply)).unwrap();
-        b.input(deadline + 30, &seg_a(&a_reply)).unwrap();
-        assert_eq!((a.state, b.state), (State::Established, State::Established));
-        assert!(a.sack_send && a.sack_receive && b.sack_send && b.sack_receive);
-        let b1 = deliver(&mut a, &mut b, deadline + 40);
-        assert!(!seg_a(&b1).options.sack_permitted);
+        let mut exp = vec![2, 4, 0, 128]; exp.extend_from_slice(if ts { &[4, 2, 8, 10, 0, 0, 0, 0, 0, 0, 0, 0][..] } else { &[1, 1, 4, 2][..] }); exp.extend_from_slice(&[1, 3, 3, 0]);
+        assert_eq!((&a_syn[20..], &b_syn[20..]), (exp.as_slice(), exp.as_slice()));
+        let dl = fire_rto(&mut a); let retry = packet(&mut a, dl); let mut ro = exp.clone();
+        if ts { ro[8..12].copy_from_slice(&((dl / 1_000) as u32).to_be_bytes()); }
+        assert_eq!(&retry[20..], ro);
+        a.input(dl + 10, &seg_b(&b_syn)).unwrap(); b.input(dl + 10, &seg_a(&a_syn)).unwrap();
+        let (ar, br) = (packet(&mut a, dl + 20), packet(&mut b, dl + 20));
+        if ts { exp[8..12].copy_from_slice(&(((dl + 20) / 1_000) as u32).to_be_bytes()); }
+        assert!(seg_a(&ar).options.sack_permitted && (&ar[20..], &br[20..]) == (exp.as_slice(), exp.as_slice()));
+        a.input(dl + 30, &seg_b(&br)).unwrap(); b.input(dl + 30, &seg_a(&ar)).unwrap();
+        assert!((a.state, b.state) == (State::Established, State::Established) && a.sack_send && a.sack_receive && b.sack_send && b.sack_receive && !del_p(&mut a, &mut b, dl + 40).o.sack_permitted);
     }
 }
 
@@ -4835,26 +2937,17 @@ fn sack_simultaneous_open_and_syn_retransmit() {
 //= reason=SMSS 128 remains the loss threshold with a piggybacked-SACK budget of 116; 240 and 256 SACKed bytes do not outrank fresh data, but 257 do. Failed encoding does not advance recovery markers.
 //# (1.c) IsLost (S2) returns true.
 fn sack_nextseg_piggyback_budget_does_not_change_loss_threshold() {
-    for covered in [240, 256, 257] {
-        let mut a = sack_flight(128, 100, 12);
-        let (una, point) = (a.snd_una, a.data_high());
-        let tail = (una.wrapping_add(1024).0, una.wrapping_add(1024 + covered).0);
-        sack_ack(&mut a, 200, una, &[(una.wrapping_add(128).0, una.wrapping_add(896).0), tail]);
-        packet(&mut a, 201);
-        a.write(&[9; 128]).unwrap();
-        let next = a.receive.next();
-        inject_sack(&mut a, 210, next.wrapping_add(1), una.wrapping_add(896), ACK, 8192, &[1], &[tail]);
-        assert_eq!(a.scoreboard.is_lost(a.snd_una, 128), covered > 256);
-        let (rec, nxt, deadline) = (a.sack_recovery.unwrap(), a.snd_nxt, a.rto_deadline);
-        small_tx(&mut a, 211, 8);
-        let u = a.sack_recovery.unwrap();
-        assert_eq!((a.snd_nxt, a.rto_deadline, u.high_rxt, u.rescue_rxt, u.pipe), (nxt, deadline, rec.high_rxt, rec.rescue_rxt, rec.pipe));
-        let b1 = packet(&mut a, 211);
-        let s = seg_a(&b1);
-        assert!(s.payload.len() == 116 && s.options.sack_blocks[0].is_some());
-        assert_eq!((s.header.sequence, a.sack_recovery.unwrap().recovery_point), (if covered > 256 { a.snd_una.0 } else { point.0 }, point));
-        if covered <= 256 { assert_eq!((s.payload, a.snd_nxt, a.sack_recovery.unwrap().high_rxt), (&[9; 116][..], point.wrapping_add(116), rec.high_rxt)); }
-        else { assert_eq!((a.snd_nxt, a.sack_recovery.unwrap().high_rxt), (point, a.snd_una.wrapping_add(116))); }
+    for cov in [240, 256, 257] {
+        let mut a = sack_flight(128, 100, 12); let (una, pt) = (a.snd_una, a.data_high());
+        let tail = (s_u(una, 1024), s_u(una, 1024 + cov));
+        sack_ack(&mut a, 200, una, &[(s_u(una, 128), s_u(una, 896)), tail]); packet(&mut a, 201); a.write(&[9; 128]).unwrap();
+        let next = a.receive.next(); inject_sack(&mut a, 210, s_add(next, 1), s_add(una, 896), ACK, 8192, &[1], &[tail]);
+        assert_eq!(a.scoreboard.is_lost(a.snd_una, 128), cov > 256); let rec = a.sack_recovery.unwrap();
+        small_noop(&mut a, 211, 8, |a| { let u = a.sack_recovery.unwrap(); (a.snd_nxt, a.rto_deadline, u.high_rxt, u.rescue_rxt, u.pipe) });
+        let s = tx(&mut a, 211);
+        assert!(s.len() == 116 && s.o.sack_blocks[0].is_some() && (s.seq(), a.sack_recovery.unwrap().recovery_point) == (if cov > 256 { a.snd_una.0 } else { pt.0 }, pt));
+        if cov <= 256 { assert_eq!((&s.p[..], a.snd_nxt, a.sack_recovery.unwrap().high_rxt), (&[9; 116][..], s_add(pt, 116), rec.high_rxt)); }
+        else { assert_eq!((a.snd_nxt, a.sack_recovery.unwrap().high_rxt), (pt, s_add(a.snd_una, 116))); }
     }
 }
 
@@ -4877,56 +2970,27 @@ fn sack_nextseg_piggyback_budget_does_not_change_loss_threshold() {
 //= reason=Peer window with one-MSS headroom limits repeated SetPipe admission to one packet; every matrix case checks total flight <= peer window.
 //# The receiver's advertised window allows the transmission of the segment.
 fn sack_limited_transmit_repeats_setpipe_on_same_ack() {
-    for (piggyback, window, queued, packets) in [(false, 8192, 1024, 2), (true, 8192, 1024, 2), (false, 640, 1024, 1), (false, 8192, 640, 1)] {
-        let (mut a, _) = pair(sack_config(128), 100);
-        a.write(&vec![1; queued]).unwrap();
-        for now in 40..44 { packet(&mut a, now); }
-        let (una, end, next) = (a.snd_una, a.snd_nxt, a.receive.next());
-        assert_eq!((a.flight(), a.congestion.cwnd()), (512, 512));
-        inject_sack(&mut a, 50, if piggyback { next.wrapping_add(1) } else { next }, una, ACK, window, if piggyback { &[1] } else { &[] }, &[(una.wrapping_add(128).0, una.wrapping_add(384).0)]);
+    for (pig, w, q, pkts) in [(false, 8192, 1024, 2), (true, 8192, 1024, 2), (false, 640, 1024, 1), (false, 8192, 640, 1)] {
+        let (mut a, _) = pair(sack_config(128), 100); a.write(&vec![1; q]).unwrap(); for t in 40..44 { packet(&mut a, t); }
+        let (una, end, next) = (a.snd_una, a.snd_nxt, a.receive.next()); assert_eq!((a.flight(), a.congestion.cwnd()), (512, 512));
+        inject_sack(&mut a, 50, if pig { s_add(next, 1) } else { next }, una, ACK, w, if pig { &[1] } else { &[] }, &[(s_u(una, 128), s_u(una, 384))]);
         assert_eq!((a.recovery_pipe(una), a.duplicate_acks, a.limited_pending), (256, 1, true));
-        let budget = if piggyback { 116 } else { 128 };
-        for i in 0..packets {
-            let before = (a.snd_nxt, a.limited_sent, a.limited_end, a.rto_deadline);
-            small_tx(&mut a, 51, 8);
-            assert!(a.limited_pending && (a.snd_nxt, a.limited_sent, a.limited_end, a.rto_deadline) == before);
-            let b1 = packet(&mut a, 51);
-            let s = seg_a(&b1);
-            assert_eq!((s.header.sequence, s.payload.len(), a.limited_sent, a.limited_end), (end.wrapping_add(i * budget).0, budget as usize, (i + 1) * budget, Some(a.snd_nxt)));
+        let b = if pig { 116 } else { 128 };
+        for i in 0..pkts {
+            small_noop(&mut a, 51, 8, |a| (a.limited_pending, a.snd_nxt, a.limited_sent, a.limited_end, a.rto_deadline));
+            let s = tx(&mut a, 51); assert_eq!((s.seq(), s.len(), a.limited_sent, a.limited_end), (s_u(end, i * b), b as usize, (i + 1) * b, Some(a.snd_nxt)));
         }
-        assert!(!a.limited_pending);
-        no_tx(&mut a, 52);
+        assert!(!a.limited_pending); no_tx(&mut a, 52);
         assert!(a.duplicate_acks == 1 && a.recovery_pipe(una) <= a.congestion.cwnd() && a.flight() <= a.snd_wnd && a.flight() <= a.congestion.cwnd() + 2 * a.mss as u32);
     }
 }
 
-fn sack_config(mss: u16) -> ConnectionConfig {
-    ConnectionConfig {
-        sack: true,
-        nagle: false,
-        delayed_ack_us: 0,
-        ..config(8192, mss)
-    }
-}
-
-fn sack_ack(a: &mut Connection, now: Instant, ack: Seq, blocks: &[(u32, u32)]) {
-    inject_sack(a, now, a.receive.next(), ack, ACK, 8192, &[], blocks);
-}
-
+fn sack_config(mss: u16) -> ConnectionConfig { ConnectionConfig { sack: true, nagle: false, delayed_ack_us: 0, ..config(8192, mss) } }
+fn sack_ack(a: &mut Connection, now: Instant, ack: Seq, blocks: &[(u32, u32)]) { inject_sack(a, now, a.receive.next(), ack, ACK, 8192, &[], blocks); }
 fn sack_flight(mss: u16, iss: u32, segments: usize) -> Connection {
     let (mut a, mut b) = pair(sack_config(mss), iss);
-    // Grow cwnd through real cumulative acknowledgments, not test-only setters.
-    for round in 0..segments {
-        a.write(&vec![0x55; mss as usize]).unwrap();
-        deliver(&mut a, &mut b, 40 + round as u64 * 2);
-        deliver(&mut b, &mut a, 41 + round as u64 * 2);
-        b.read(&mut vec![0; mss as usize]).unwrap();
-    }
-    a.write(&vec![0x77; mss as usize * segments]).unwrap();
-    for i in 0..segments {
-        packet(&mut a, 100 + i as u64);
-    }
-    a
+    for r in 0..segments { a.write(&vec![0x55; mss as usize]).unwrap(); deliver(&mut a, &mut b, 40 + r as u64 * 2); deliver(&mut b, &mut a, 41 + r as u64 * 2); b.read(&mut vec![0; mss as usize]).unwrap(); }
+    a.write(&vec![0x77; mss as usize * segments]).unwrap(); for i in 0..segments { packet(&mut a, 100 + i as u64); } a
 }
 
 #[test]
@@ -5003,30 +3067,20 @@ fn sack_receiver_reorder_gap_fill_and_dsack_transaction() {
     for iss in [100, u32::MAX - 20] {
         let (mut a, mut b) = pair(sack_config(128), iss);
         a.write(&[1; 384]).unwrap();
-        let (first, second, third) = (packet(&mut a, 40), packet(&mut a, 41), packet(&mut a, 42));
-        let start = seg_a(&first).header.sequence;
-        b.input(50, &seg_a(&second)).unwrap();
-        let a1 = packet(&mut b, 51);
-        let s1 = seg_b(&a1);
-        assert_eq!((s1.header.acknowledgment, s1.options.sack_blocks[0]), (start, Some((start.wrapping_add(128), start.wrapping_add(256)))));
-        b.input(52, &seg_a(&third)).unwrap();
-        packet(&mut b, 53);
-        b.input(54, &seg_a(&third)).unwrap();
-        small_tx(&mut b, 55, 20);
-        let a2 = packet(&mut b, 55);
-        assert_eq!(seg_b(&a2).options.sack_blocks[..2], [Some((start.wrapping_add(256), start.wrapping_add(384))), Some((start.wrapping_add(128), start.wrapping_add(384)))]);
+        let (p1, p2, p3) = (tx(&mut a, 40), tx(&mut a, 41), tx(&mut a, 42));
+        let st = p1.seq();
+        in_pkt(&mut b, 50, &p2);
+        let s1 = tx(&mut b, 51);
+        assert_eq!((s1.ack(), s1.o.sack_blocks[0]), (st, Some((st.wrapping_add(128), st.wrapping_add(256)))));
+        in_pkt(&mut b, 52, &p3); packet(&mut b, 53); in_pkt(&mut b, 54, &p3); small_tx(&mut b, 55, 20);
+        assert_eq!(tx(&mut b, 55).o.sack_blocks[..2], [Some((st.wrapping_add(256), st.wrapping_add(384))), Some((st.wrapping_add(128), st.wrapping_add(384)))]);
         b.immediate_ack();
-        let a3 = packet(&mut b, 56);
-        assert_eq!(seg_b(&a3).options.sack_blocks[0], Some((start.wrapping_add(128), start.wrapping_add(384))));
-        b.input(57, &seg_a(&first)).unwrap();
-        let a4 = packet(&mut b, 58);
-        let s4 = seg_b(&a4);
-        assert!(s4.header.acknowledgment == start.wrapping_add(384) && s4.options.sack_blocks.iter().all(Option::is_none));
-        b.read(&mut [0; 384]).unwrap();
-        b.input(59, &seg_a(&first)).unwrap();
-        assert!(!b.accepted_metadata);
-        let a5 = packet(&mut b, 60);
-        assert_eq!(seg_b(&a5).options.sack_blocks[0], Some((start, start.wrapping_add(128))));
+        assert_eq!(tx(&mut b, 56).o.sack_blocks[0], Some((st.wrapping_add(128), st.wrapping_add(384))));
+        in_pkt(&mut b, 57, &p1);
+        let s4 = tx(&mut b, 58);
+        assert!(s4.ack() == st.wrapping_add(384) && s4.o.sack_blocks.iter().all(Option::is_none));
+        b.read(&mut [0; 384]).unwrap(); in_pkt(&mut b, 59, &p1); assert!(!b.accepted_metadata);
+        assert_eq!(tx(&mut b, 60).o.sack_blocks[0], Some((st, st.wrapping_add(128))));
     }
 }
 
@@ -5040,22 +3094,14 @@ fn sack_options_budget_ts_payload_fin_and_failed_output() {
     for timestamps in [false, true] {
         let (mut a, _) = pair(ConnectionConfig { timestamps, send_ip_payload_limit: 160, ..sack_config(128) }, 100);
         let (next, una) = (a.receive.next(), a.snd_una);
-        for (i, offset) in [10, 30, 50, 70].into_iter().enumerate() {
-            inject_sack(&mut a, 1000 + i as u64, next.wrapping_add(offset), una, ACK, 8192, &[1; 5], &[]);
-            packet(&mut a, 1000 + i as u64);
-        }
-        inject_sack(&mut a, 2000, next.wrapping_add(70), una, ACK, 8192, &[1; 5], &[]);
-        a.write(&[2; 128]).unwrap();
-        a.shutdown().unwrap();
-        let before = (a.snd_nxt, a.fin_sequence, a.now, a.rto_deadline, a.last_ack_sent);
-        small_tx(&mut a, 3000, 20);
-        assert_eq!((a.snd_nxt, a.fin_sequence, a.now, a.rto_deadline, a.last_ack_sent), before);
-        let b1 = packet(&mut a, 3000);
-        let s1 = seg_a(&b1);
-        assert!(b1.len() <= 160 && (s1.options.sack_blocks.iter().flatten().count(), s1.payload.len(), s1.header.flags & (FIN | PSH)) == (if timestamps { 3 } else { 4 }, a.mss - if timestamps { 28 } else { 36 }, 0));
-        let b2 = packet(&mut a, 4000);
-        let s2 = seg_a(&b2);
-        assert_eq!((s2.header.flags & (FIN | PSH), a.fin_sequence), (FIN | PSH, Some(Seq(s2.header.sequence).wrapping_add(s2.payload.len() as u32))));
+        for (i, off) in [10, 30, 50, 70].into_iter().enumerate() { inject_sack(&mut a, 1000 + i as u64, s_add(next, off), una, ACK, 8192, &[1; 5], &[]); packet(&mut a, 1000 + i as u64); }
+        inject_sack(&mut a, 2000, s_add(next, 70), una, ACK, 8192, &[1; 5], &[]);
+        a.write(&[2; 128]).unwrap(); a.shutdown().unwrap();
+        small_noop(&mut a, 3000, 20, |a| (a.snd_nxt, a.fin_sequence, a.now, a.rto_deadline, a.last_ack_sent));
+        let s1 = tx(&mut a, 3000);
+        assert!(s1.raw.len() <= 160 && (s1.o.sack_blocks.iter().flatten().count(), s1.len(), s1.flags() & (FIN | PSH)) == (if timestamps { 3 } else { 4 }, a.mss - if timestamps { 28 } else { 36 }, 0));
+        let s2 = tx(&mut a, 4000);
+        assert_eq!((s2.flags() & (FIN | PSH), a.fin_sequence), (FIN | PSH, Some(Seq(s2.seq()).wrapping_add(s2.len() as u32))));
     }
 }
 
@@ -5074,21 +3120,17 @@ fn sack_options_budget_ts_payload_fin_and_failed_output() {
 fn sack_invalid_future_out_of_bounds_ack_and_dsack_are_not_delivery() {
     let mut a = sack_flight(128, 100, 6);
     let (una, end, next, timer) = (a.snd_una, a.data_high(), a.receive.next(), a.rto_deadline);
-    for (i, (ack, block)) in [
-        (end.wrapping_add(1), (una.wrapping_add(128).0, end.0)),
-        (una.wrapping_add(0u32.wrapping_sub(a.max_snd_wnd + 1)), (una.wrapping_add(128).0, end.0)),
-        (una, (una.wrapping_add(128).0, end.wrapping_add(1).0)), (una, (end.0, una.0)),
-        (una, (una.0, una.0)), (una, (una.wrapping_add(1 << 31).0, end.0)), (una, (una.wrapping_add(u32::MAX - 9).0, una.0)),
+    for (i, (ack, blk)) in [
+        (s_add(end, 1), (s_u(una, 128), end.0)), (s_add(una, 0u32.wrapping_sub(a.max_snd_wnd + 1)), (s_u(una, 128), end.0)),
+        (una, (s_u(una, 128), s_u(end, 1))), (una, (end.0, una.0)), (una, (una.0, una.0)),
+        (una, (s_u(una, 1 << 31), end.0)), (una, (s_u(una, u32::MAX - 9), una.0)),
     ].into_iter().enumerate() {
-        inject_sack(&mut a, 200 + i as u64, next, ack, ACK, 8192, &[], &[block]);
+        inject_sack(&mut a, 200 + i as u64, next, ack, ACK, 8192, &[], &[blk]);
         assert!(a.duplicate_acks == 0 && a.sack_recovery.is_none() && a.scoreboard.pipe(una, end, una, 128) == end.distance_from(una));
     }
     assert_eq!((a.rto_deadline, a.send.len()), (timer, 768));
-    let blks = [(una.wrapping_add(140).0, una.wrapping_add(150).0), (una.wrapping_add(128).0, una.wrapping_add(256).0)];
-    sack_ack(&mut a, 220, una, &blks);
-    assert_eq!(a.duplicate_acks, 1);
-    sack_ack(&mut a, 221, una, &blks);
-    assert_eq!((a.duplicate_acks, a.send.len()), (1, 768));
+    sack_o(&mut a, 220, una, 0, &[(140, 150), (128, 256)]); assert_eq!(a.duplicate_acks, 1);
+    sack_o(&mut a, 221, una, 0, &[(140, 150), (128, 256)]); assert_eq!((a.duplicate_acks, a.send.len()), (1, 768));
 }
 
 #[test]
@@ -5205,28 +3247,21 @@ fn sack_multiloss_selective_recovery_and_transactional_entry() {
     for iss in [100, u32::MAX - 1000] {
         let mut a = sack_flight(128, iss, 8);
         let (una, point) = (a.snd_una, a.data_high());
-        let blks = [(una.wrapping_add(128).0, una.wrapping_add(256).0), (una.wrapping_add(384).0, point.0)];
+        let blks = [(s_u(una, 128), s_u(una, 256)), (s_u(una, 384), point.0)];
         sack_ack(&mut a, 200, una, &blks);
         let (rec, orig_dl) = (a.sack_recovery.unwrap(), a.rto_deadline);
         assert!(rec.entry_pending && rec.high_rxt == una);
         small_tx(&mut a, 201, 8);
         assert!(a.rto_deadline == orig_dl && a.sack_recovery.unwrap().entry_pending && a.sack_recovery.unwrap().rescue_rxt.is_none());
-        let b1 = packet(&mut a, 201);
-        let f1 = seg_a(&b1);
-        assert_eq!((f1.header.sequence, f1.payload.len(), a.rto_deadline, a.sack_recovery.unwrap().high_rxt), (una.0, 128, Some(201 + a.rto()), una.wrapping_add(128)));
-        let first_dl = a.rto_deadline;
-        small_tx(&mut a, 202, 8);
-        assert_eq!(a.rto_deadline, first_dl);
-        let b2 = packet(&mut a, 202);
-        let f2 = seg_a(&b2);
-        assert_eq!((f2.header.sequence, f2.payload.len(), a.rto_deadline), (una.wrapping_add(256).0, 128, Some(202 + a.rto())));
-        let second_dl = a.rto_deadline;
-        sack_ack(&mut a, 203, una, &blks);
-        assert_eq!((a.snd_una, a.rto_deadline), (una, second_dl));
-        no_tx(&mut a, 203);
-        assert_eq!((a.send.len(), a.acknowledged), (1024, 1024));
-        sack_ack(&mut a, 210, point, &[]);
-        assert!(a.sack_recovery.is_none() && (a.send.len(), a.congestion.cwnd()) == (0, 256));
+        let f1 = tx(&mut a, 201);
+        assert_eq!((f1.seq(), f1.len(), a.rto_deadline, a.sack_recovery.unwrap().high_rxt), (una.0, 128, Some(201 + a.rto()), s_add(una, 128)));
+        let dl1 = a.rto_deadline; small_tx(&mut a, 202, 8); assert_eq!(a.rto_deadline, dl1);
+        let f2 = tx(&mut a, 202);
+        assert_eq!((f2.seq(), f2.len(), a.rto_deadline), (s_u(una, 256), 128, Some(202 + a.rto())));
+        let dl2 = a.rto_deadline; sack_ack(&mut a, 203, una, &blks);
+        assert_eq!((a.snd_una, a.rto_deadline), (una, dl2));
+        no_tx(&mut a, 203); assert_eq!((a.send.len(), a.acknowledged), (1024, 1024));
+        sack_ack(&mut a, 210, point, &[]); assert!(a.sack_recovery.is_none() && (a.send.len(), a.congestion.cwnd()) == (0, 256));
     }
 }
 
@@ -5241,27 +3276,20 @@ fn sack_multiloss_selective_recovery_and_transactional_entry() {
 //# retransmitted segment.
 fn sack_entry_retransmits_sacked_head_transactionally() {
     for iss in [100, u32::MAX - 1000] {
-        for (tail, window, ooo, expected) in [(1024, 8192, false, 128), (1024, 63, false, 63), (1024, 8192, true, 116), (31, 8192, false, 31)] {
-            let mut a = sack_flight(128, iss, 8);
-            a.scaling = false;
-            let una = a.data_high().wrapping_add(0u32.wrapping_sub(tail));
+        for (tail, w, ooo, exp) in [(1024, 8192, false, 128), (1024, 63, false, 63), (1024, 8192, true, 116), (31, 8192, false, 31)] {
+            let mut a = sack_flight(128, iss, 8); a.scaling = false;
+            let una = s_add(a.data_high(), 0u32.wrapping_sub(tail));
             sack_ack(&mut a, 190, una, &[]);
-            if ooo { let seq = a.receive.next().wrapping_add(10); inject_sack(&mut a, 191, seq, una, ACK, window, b"ooo", &[]); }
+            if ooo { let s = s_add(a.receive.next(), 10); inject_sack(&mut a, 191, s, una, ACK, w, b"ooo", &[]); }
             let seq = a.receive.next();
-            for (i, size) in [8, 16, 24].into_iter().enumerate() {
-                inject_sack(&mut a, 200 + i as u64, seq, una, ACK, window, &[], &[(una.0, una.wrapping_add(size).0)]);
-            }
-            assert_eq!(a.scoreboard.ranges(), &[(una, una.wrapping_add(24))]);
-            let (before, deadline) = (a.sack_recovery.unwrap(), a.rto_deadline);
-            assert!(before.entry_pending);
-            small_tx(&mut a, 203, 8);
-            let r = a.sack_recovery.unwrap();
-            assert_eq!((r.high_rxt, r.rescue_rxt, r.pipe, r.entry_pending, a.rto_deadline), (before.high_rxt, before.rescue_rxt, before.pipe, before.entry_pending, deadline));
-            let b1 = packet(&mut a, 204);
-            let s = seg_a(&b1);
-            let (rec, end) = (a.sack_recovery.unwrap(), una.wrapping_add(expected as u32));
-            assert_eq!((s.header.sequence, s.payload), (una.0, &[0x77; 128][..expected]));
-            assert!(!rec.entry_pending && (rec.high_rxt, rec.rescue_rxt, rec.pipe, a.scoreboard.ranges()) == (end, Some(end), a.recovery_pipe(end), &[(una, una.wrapping_add(24))][..]));
+            for (i, sz) in [8, 16, 24].into_iter().enumerate() { inject_sack(&mut a, 200 + i as u64, seq, una, ACK, w, &[], &[(una.0, s_u(una, sz))]); }
+            assert_eq!(a.scoreboard.ranges(), &[(una, s_add(una, 24))]);
+            assert!(a.sack_recovery.unwrap().entry_pending);
+            small_noop(&mut a, 203, 8, |a| { let r = a.sack_recovery.unwrap(); (r.high_rxt, r.rescue_rxt, r.pipe, r.entry_pending, a.rto_deadline) });
+            let s = tx(&mut a, 204);
+            let (rec, end) = (a.sack_recovery.unwrap(), s_add(una, exp as u32));
+            assert_eq!((s.seq(), &s.p[..]), (una.0, &[0x77; 128][..exp]));
+            assert!(!rec.entry_pending && (rec.high_rxt, rec.rescue_rxt, rec.pipe, a.scoreboard.ranges()) == (end, Some(end), a.recovery_pipe(end), &[(una, s_add(una, 24))][..]));
         }
     }
 }
@@ -5276,30 +3304,20 @@ fn sack_entry_retransmits_sacked_head_transactionally() {
 fn sack_recovery_exit_retains_new_data_advice_for_later_recovery() {
     for iss in [100, u32::MAX - 1800] {
         let mut a = sack_flight(128, iss, 12);
-        let (una, point) = (a.snd_una, a.data_high());
+        let (una, pt) = (a.snd_una, a.data_high());
         a.write(&[9; 512]).unwrap();
-        sack_ack(&mut a, 200, una, &[(una.wrapping_add(128).0, point.0)]);
-        packet(&mut a, 201);
-        for i in 0..4 {
-            let b1 = packet(&mut a, 202 + i);
-            let s = seg_a(&b1);
-            assert_eq!((s.header.sequence, s.payload, a.sack_recovery.unwrap().recovery_point), (point.wrapping_add(i as u32 * 128).0, &[9; 128][..], point));
-        }
-        let retained = (point.wrapping_add(128), point.wrapping_add(512));
-        sack_ack(&mut a, 210, una, &[(retained.0.0, retained.1.0)]);
+        sack_ack(&mut a, 200, una, &[(s_u(una, 128), pt.0)]); packet(&mut a, 201);
+        for i in 0..4 { let s = tx(&mut a, 202 + i); assert_eq!((s.seq(), &s.p[..], a.sack_recovery.unwrap().recovery_point), (s_u(pt, i as u32 * 128), &[9; 128][..], pt)); }
+        let ret = (s_add(pt, 128), s_add(pt, 512));
+        sack_ack(&mut a, 210, una, &[(ret.0.0, ret.1.0)]);
+        assert_eq!(a.sack_recovery.unwrap().pipe, a.recovery_pipe(a.sack_recovery.unwrap().high_rxt));
+        sack_ack(&mut a, 211, pt, &[]);
+        assert!(a.sack_recovery.is_none() && !a.congestion.in_recovery() && (a.scoreboard.ranges(), a.send.len(), a.recovery_pipe(pt)) == (&[ret][..], 512, 0));
+        assert_eq!(send_w(&mut a, 212, &[8; 128]).seq(), ret.1.0);
+        let high = a.snd_nxt; sack_ack(&mut a, 213, pt, &[(ret.1.0, high.0)]);
         let rec = a.sack_recovery.unwrap();
-        assert_eq!(rec.pipe, a.recovery_pipe(rec.high_rxt));
-        sack_ack(&mut a, 211, point, &[]);
-        assert!(a.sack_recovery.is_none() && !a.congestion.in_recovery() && (a.scoreboard.ranges(), a.send.len(), a.recovery_pipe(point)) == (&[retained][..], 512, 0));
-        a.write(&[8; 128]).unwrap();
-        let b2 = packet(&mut a, 212);
-        assert_eq!(seg_a(&b2).header.sequence, retained.1.0);
-        let high = a.snd_nxt;
-        sack_ack(&mut a, 213, point, &[(retained.1.0, high.0)]);
-        let rec = a.sack_recovery.unwrap();
-        assert!(rec.entry_pending && (rec.recovery_point, rec.pipe, a.scoreboard.ranges()) == (point.wrapping_add(640), 0, &[(retained.0, point.wrapping_add(640))][..]));
-        let b3 = packet(&mut a, 214);
-        assert_eq!((seg_a(&b3).header.sequence, seg_a(&b3).payload), (point.0, &[9; 128][..]));
+        assert!(rec.entry_pending && (rec.recovery_point, rec.pipe, a.scoreboard.ranges()) == (s_add(pt, 640), 0, &[(ret.0, s_add(pt, 640))][..]));
+        let s3 = tx(&mut a, 214); assert_eq!((s3.seq(), &s3.p[..]), (pt.0, &[9; 128][..]));
     }
 }
 
@@ -5311,14 +3329,11 @@ fn sack_recovery_exit_retains_new_data_advice_for_later_recovery() {
 //# indicating at least three segments have arrived above the current cumulative
 //# acknowledgment point, which is taken to indicate loss -- go to step (4).
 fn sack_discontiguous_evidence_and_unaligned_retransmit() {
-    let mut a = sack_flight(128, 100, 8);
-    let una = a.snd_una;
-    sack_ack(&mut a, 200, una, &[(una.wrapping_add(17).0, una.wrapping_add(18).0), (una.wrapping_add(91).0, una.wrapping_add(92).0), (una.wrapping_add(201).0, una.wrapping_add(202).0)]);
-    assert!(a.sack_recovery.is_some());
-    let b1 = packet(&mut a, 201);
-    assert_eq!((seg_a(&b1).header.sequence, seg_a(&b1).payload.len()), (una.0, 128));
-    sack_ack(&mut a, 202, una.wrapping_add(7), &[]);
-    assert_eq!((a.snd_una, a.send.len(), a.sack_recovery.unwrap().recovery_point), (una.wrapping_add(7), 1017, una.wrapping_add(1024)));
+    let mut a = sack_flight(128, 100, 8); let una = a.snd_una;
+    sack_o(&mut a, 200, una, 0, &[(17, 18), (91, 92), (201, 202)]); assert!(a.sack_recovery.is_some());
+    let s1 = tx(&mut a, 201); assert_eq!((s1.seq(), s1.len()), (una.0, 128));
+    sack_o(&mut a, 202, una, 7, &[]);
+    assert_eq!((a.snd_una, a.send.len(), a.sack_recovery.unwrap().recovery_point), (s_add(una, 7), 1017, s_add(una, 1024)));
 }
 
 #[test]
@@ -5396,23 +3411,15 @@ fn sack_discontiguous_evidence_and_unaligned_retransmit() {
 //= reason=Both fresh SACK ACKs and their Limited Transmit output preserve the original cwnd.
 //# The congestion window (cwnd) MUST NOT be changed when these new segments are transmitted.
 fn sack_limited_transmit_requires_new_evidence_including_duplex_ack() {
-    let (mut a, _) = pair(sack_config(128), 100);
-    a.write(&[1; 1024]).unwrap();
-    for now in 40..44 { packet(&mut a, now); }
+    let (mut a, _) = pair(sack_config(128), 100); send_n(&mut a, 40, 1, 1024, 4);
     let (cwnd, una, end, next) = (a.congestion.cwnd(), a.snd_una, a.snd_nxt, a.receive.next());
-    sack_ack(&mut a, 50, una, &[]);
-    no_tx(&mut a, 51);
-    inject_sack(&mut a, 52, next, una, ACK, 8000, b"duplex", &[(una.wrapping_add(128).0, una.wrapping_add(256).0)]);
+    sack_ack(&mut a, 50, una, &[]); no_tx(&mut a, 51);
+    inject_sack(&mut a, 52, next, una, ACK, 8000, b"duplex", &[(s_u(una, 128), s_u(una, 256))]);
     assert_eq!((a.duplicate_acks, a.congestion.cwnd()), (1, cwnd));
-    let b1 = packet(&mut a, 53);
-    assert_eq!((seg_a(&b1).header.sequence, a.limited_sent, a.congestion.cwnd()), (end.0, 128, cwnd));
-    sack_ack(&mut a, 54, una, &[(una.wrapping_add(128).0, una.wrapping_add(256).0)]);
-    no_tx(&mut a, 55);
-    sack_ack(&mut a, 56, una, &[(una.wrapping_add(256).0, una.wrapping_add(384).0)]);
-    packet(&mut a, 57);
-    assert_eq!((a.limited_sent, a.congestion.cwnd()), (256, cwnd));
-    sack_ack(&mut a, 58, una, &[(una.wrapping_add(384).0, end.0)]);
-    assert!(a.sack_recovery.is_some() && a.congestion.ssthresh() == 256);
+    assert_eq!((tx(&mut a, 53).seq(), a.limited_sent, a.congestion.cwnd()), (end.0, 128, cwnd));
+    sack_o(&mut a, 54, una, 0, &[(128, 256)]); no_tx(&mut a, 55);
+    sack_o(&mut a, 56, una, 0, &[(256, 384)]); packet(&mut a, 57); assert_eq!((a.limited_sent, a.congestion.cwnd()), (256, cwnd));
+    sack_ack(&mut a, 58, una, &[(s_u(una, 384), end.0)]); assert!(a.sack_recovery.is_some() && a.congestion.ssthresh() == 256);
 }
 
 #[test]
@@ -5440,17 +3447,11 @@ fn sack_limited_transmit_requires_new_evidence_including_duplex_ack() {
 //# When [RFC3042] is in use, additional data sent in limited transmit MUST NOT be included
 //# in this calculation.
 fn sack_advancing_ack_keeps_unacked_limited_bytes_out_of_reduction() {
-    let (mut a, _) = pair(sack_config(128), 100);
-    a.write(&[1; 1024]).unwrap();
-    for now in 40..44 { packet(&mut a, now); }
+    let (mut a, _) = pair(sack_config(128), 100); send_n(&mut a, 40, 1, 1024, 4);
     let una = a.snd_una;
-    sack_ack(&mut a, 50, una, &[(una.wrapping_add(128).0, una.wrapping_add(256).0)]);
-    packet(&mut a, 51);
-    sack_ack(&mut a, 52, una, &[(una.wrapping_add(256).0, una.wrapping_add(384).0)]);
-    packet(&mut a, 53);
-    assert_eq!(a.limited_sent, 256);
-    let end = a.snd_nxt;
-    sack_ack(&mut a, 54, una.wrapping_add(64), &[(una.wrapping_add(128).0, end.0)]);
+    sack_o(&mut a, 50, una, 0, &[(128, 256)]); packet(&mut a, 51);
+    sack_o(&mut a, 52, una, 0, &[(256, 384)]); packet(&mut a, 53); assert_eq!(a.limited_sent, 256);
+    let end = a.snd_nxt; sack_ack(&mut a, 54, s_add(una, 64), &[(s_u(una, 128), end.0)]);
     assert!(a.sack_recovery.is_some() && (a.limited_sent, a.congestion.ssthresh()) == (256, 256));
 }
 
@@ -5514,24 +3515,17 @@ fn sack_advancing_ack_keeps_unacked_limited_bytes_out_of_reduction() {
 //# receiver.
 fn sack_rto_discards_advice_retransmits_head_and_guards_epoch() {
     let mut a = sack_flight(128, 100, 8);
-    let (una, point) = (a.snd_una, a.data_high());
-    sack_ack(&mut a, 200, una, &[(una.wrapping_add(128).0, point.0)]);
-    let orig_dl = a.rto_deadline;
-    small_tx(&mut a, 201, 8);
-    assert_eq!(a.rto_deadline, orig_dl);
-    packet(&mut a, 201);
-    let deadline = 201 + a.rto();
-    assert_eq!(a.rto_deadline, Some(deadline));
-    sack_ack(&mut a, 202, una, &[(una.0, point.0)]);
-    assert_eq!((a.scoreboard.ranges(), a.snd_una, a.rto_deadline), (&[(una, point)][..], una, Some(deadline)));
-    a.timeout(deadline).unwrap();
-    assert!(a.sack_recovery.is_none() && a.sample.is_none() && (a.sack_guard, a.scoreboard.pipe(una, point, una, 128)) == (Some(point), 1024));
-    let b1 = packet(&mut a, deadline);
-    assert_eq!((seg_a(&b1).header.sequence, seg_a(&b1).payload), (una.0, &[0x77; 128][..]));
-    sack_ack(&mut a, deadline + 1, una, &[(una.wrapping_add(128).0, point.0)]);
-    assert!(a.sack_recovery.is_none() && a.send.len() == 1024);
-    sack_ack(&mut a, deadline + 2, point, &[]);
-    assert!(a.sack_guard.is_none() && a.send.len() == 0);
+    let (una, pt) = (a.snd_una, a.data_high());
+    sack_ack(&mut a, 200, una, &[(s_u(una, 128), pt.0)]);
+    small_noop(&mut a, 201, 8, |a| a.rto_deadline); packet(&mut a, 201);
+    let dl = 201 + a.rto(); assert_eq!(a.rto_deadline, Some(dl));
+    sack_ack(&mut a, 202, una, &[(una.0, pt.0)]);
+    assert_eq!((a.scoreboard.ranges(), a.snd_una, a.rto_deadline), (&[(una, pt)][..], una, Some(dl)));
+    a.timeout(dl).unwrap();
+    assert!(a.sack_recovery.is_none() && a.sample.is_none() && (a.sack_guard, a.scoreboard.pipe(una, pt, una, 128)) == (Some(pt), 1024));
+    let s1 = tx(&mut a, dl); assert_eq!((s1.seq(), &s1.p[..]), (una.0, &[0x77; 128][..]));
+    sack_ack(&mut a, dl + 1, una, &[(s_u(una, 128), pt.0)]); assert!(a.sack_recovery.is_none() && a.send.len() == 1024);
+    sack_ack(&mut a, dl + 2, pt, &[]); assert!(a.sack_guard.is_none() && a.send.len() == 0);
 }
 
 #[test]
@@ -5557,69 +3551,38 @@ fn sack_rto_discards_advice_retransmits_head_and_guards_epoch() {
 //# (specifically NextSeg () is inappropriate during loss recovery after an
 //# RTO).
 fn sack_after_rto_uses_fresh_holes_without_reentering_recovery() {
-    let mut a = sack_flight(128, 100, 8);
-    let (una, point, deadline) = (a.snd_una, a.data_high(), a.rto_deadline.unwrap());
-    a.timeout(deadline).unwrap();
-    let b1 = packet(&mut a, deadline);
-    assert_eq!((seg_a(&b1).header.sequence, seg_a(&b1).payload), (una.0, &[0x77; 128][..]));
-    sack_ack(&mut a, deadline + 1, una.wrapping_add(256), &[(una.wrapping_add(384).0, point.0)]);
-    assert!(a.sack_recovery.is_none() && a.sack_guard == Some(point));
-    let b2 = packet(&mut a, deadline + 2);
-    assert_eq!((seg_a(&b2).header.sequence, seg_a(&b2).payload.len()), (una.wrapping_add(256).0, 128));
-    no_tx(&mut a, deadline + 3);
-    sack_ack(&mut a, deadline + 4, point, &[]);
-    assert!(a.sack_post_rto.is_none());
+    let mut a = sack_flight(128, 100, 8); let (una, pt) = (a.snd_una, a.data_high());
+    let dl = fire_rto(&mut a);
+    let s1 = tx(&mut a, dl); assert_eq!((s1.seq(), &s1.p[..]), (una.0, &[0x77; 128][..]));
+    sack_ack(&mut a, dl + 1, s_add(una, 256), &[(s_u(una, 384), pt.0)]);
+    assert!(a.sack_recovery.is_none() && a.sack_guard == Some(pt));
+    let s2 = tx(&mut a, dl + 2); assert_eq!((s2.seq(), s2.len()), (s_u(una, 256), 128));
+    no_tx(&mut a, dl + 3); sack_ack(&mut a, dl + 4, pt, &[]); assert!(a.sack_post_rto.is_none());
 }
 
 #[test]
-fn sack_sender_alternating_flight_retains_advice_until_rto() {
+fn sack_scoreboard_capacity_fallback_and_64_fragments() {
     let mut a = sack_flight(128, u32::MAX - 100, 8);
-    let (una, end, storage) = (a.snd_una, a.data_high(), a.scoreboard.ranges().as_ptr());
-    for i in 0..4 { sack_ack(&mut a, 200 + i as u64, una, &[(una.wrapping_add(256 * i + 128).0, una.wrapping_add(256 * i + 256).0)]); }
-    assert!(a.sack_fallback.is_none() && (a.scoreboard.ranges().len(), a.scoreboard.ranges().as_ptr(), a.scoreboard.unsacked_bytes(una, end), a.send.len()) == (4, storage, 512, 1024));
-    a.timeout(a.rto_deadline.unwrap()).unwrap();
-    assert!(a.scoreboard.ranges().is_empty());
-    let deadline = a.now;
-    let b1 = packet(&mut a, deadline);
-    assert!(seg_a(&b1).header.sequence == una.0 && !seg_a(&b1).payload.is_empty() && a.send.len() == 1024);
-    sack_ack(&mut a, deadline + 1, end, &[]);
-    assert_eq!(a.send.len(), 0);
-}
-
-#[test]
-fn sack_sender_misaligned_advice_beyond_the_scoreboard_falls_back() {
+    let (una, end, ptr) = (a.snd_una, a.data_high(), a.scoreboard.ranges().as_ptr());
+    for i in 0..4 { sack_o(&mut a, 200 + i as u64, una, 0, &[(256 * i + 128, 256 * i + 256)]); }
+    assert!(a.sack_fallback.is_none() && (a.scoreboard.ranges().len(), a.scoreboard.ranges().as_ptr(), a.scoreboard.unsacked_bytes(una, end), a.send.len()) == (4, ptr, 512, 1024));
+    let dl = fire_rto(&mut a); assert!(a.scoreboard.ranges().is_empty());
+    let s1 = tx(&mut a, dl); assert!(s1.seq() == una.0 && !s1.p.is_empty() && a.send.len() == 1024);
+    sack_ack(&mut a, dl + 1, end, &[]); assert_eq!(a.send.len(), 0);
     let mut a = sack_flight(128, u32::MAX - 100, 8);
     let (una, end) = (a.snd_una, a.data_high());
-    for i in 0..=(a.scoreboard.admitted_entries() / 2) as u32 {
-        sack_ack(&mut a, 200 + u64::from(i), una, &[(una.wrapping_add(2 * i + 1).0, una.wrapping_add(2 * i + 2).0)]);
-    }
+    for i in 0..=(a.scoreboard.admitted_entries() / 2) as u32 { sack_o(&mut a, 200 + u64::from(i), una, 0, &[(2 * i + 1, 2 * i + 2)]); }
     assert!(a.sack_fallback == Some(end) && a.scoreboard.ranges().is_empty() && a.rack.valid() && a.send.len() == 1024);
-    a.timeout(a.rto_deadline.unwrap()).unwrap();
-    let deadline = a.now;
-    let b1 = packet(&mut a, deadline);
-    assert_eq!(seg_a(&b1).header.sequence, una.0);
-    sack_ack(&mut a, deadline + 1, end, &[]);
-    assert_eq!((a.send.len(), a.sack_fallback), (0, None));
-}
-
-#[test]
-fn sack_receiver_more_than_64_fragments_survive_failed_output() {
+    let dl = fire_rto(&mut a); assert_eq!(tx(&mut a, dl).seq(), una.0);
+    sack_ack(&mut a, dl + 1, end, &[]); assert_eq!((a.send.len(), a.sack_fallback), (0, None));
     let (mut a, _) = pair(sack_config(128), 100);
     let (next, una) = (a.receive.next(), a.snd_una);
-    for i in 0..64 {
-        inject_sack(&mut a, 40 + i as u64, next.wrapping_add(2 * i + 1), una, ACK, 8192, &[1], &[]);
-        packet(&mut a, 40 + i as u64);
-    }
-    inject_sack(&mut a, 110, next.wrapping_add(201), una, ACK, 8192, &[2], &[]);
-    assert!(!a.sack_omit && a.receive_used == 65);
-    small_tx(&mut a, 111, 8);
-    assert!(!a.sack_omit);
-    let b1 = packet(&mut a, 111);
-    let ack = seg_a(&b1);
-    assert_eq!((ack.header.acknowledgment, ack.options.sack_blocks[0]), (next.0, Some((next.wrapping_add(201).0, next.wrapping_add(202).0))));
+    for i in 0..64 { inject_sack(&mut a, 40 + i as u64, s_add(next, 2 * i + 1), una, ACK, 8192, &[1], &[]); packet(&mut a, 40 + i as u64); }
+    inject_sack(&mut a, 110, s_add(next, 201), una, ACK, 8192, &[2], &[]);
+    assert!(!a.sack_omit && a.receive_used == 65); small_tx(&mut a, 111, 8); assert!(!a.sack_omit);
+    let s1 = tx(&mut a, 111); assert_eq!((s1.ack(), s1.o.sack_blocks[0]), (next.0, Some((s_u(next, 201), s_u(next, 202)))));
     inject_sack(&mut a, 112, next, una, ACK, 8192, &[3; 128], &[]);
-    let b2 = packet(&mut a, 113);
-    assert_eq!((seg_a(&b2).header.acknowledgment, a.read(&mut [0; 128]), a.read(&mut [0; 1])), (next.wrapping_add(128).0, Ok(128), Err(Error::WouldBlock)));
+    assert_eq!((tx(&mut a, 113).ack(), a.read(&mut [0; 128]), a.read(&mut [0; 1])), (s_u(next, 128), Ok(128), Err(Error::WouldBlock)));
 }
 
 #[test]
@@ -5684,22 +3647,13 @@ fn sack_receiver_more_than_64_fragments_survive_failed_output() {
 //= reason=Negotiated SACK; RFC 6675 algorithm evidence is for rack=false, prr=false. One segment per output poll; successive polls select ranges until credit less than SMSS, equivalent to loop.
 //# (C.5) If cwnd - pipe >= 1 SMSS, return to (C.1)
 fn sack_nextseg_new_data_precedes_speculative_holes_and_bounds_pipe() {
-    let mut a = sack_flight(128, 100, 12);
-    let (una, point) = (a.snd_una, a.data_high());
-    let ranges = [(una.wrapping_add(128).0, una.wrapping_add(256).0), (una.wrapping_add(512).0, una.wrapping_add(1152).0)];
-    a.write(&[9; 128]).unwrap();
-    sack_ack(&mut a, 200, una, &ranges);
-    for (now, offset) in [(201, 0), (202, 256), (203, 384)] {
-        let b1 = packet(&mut a, now);
-        let s = seg_a(&b1);
-        assert_eq!((a.last_output_ecn(), s.header.flags & CWR, s.header.sequence), (0, 0, una.wrapping_add(offset).0));
-    }
-    assert_eq!(a.sack_recovery.unwrap().pipe, a.congestion.cwnd());
-    no_tx(&mut a, 204);
-    sack_ack(&mut a, 210, una.wrapping_add(256), &ranges[1..]);
-    let b2 = packet(&mut a, 211);
-    let s2 = seg_a(&b2);
-    assert_eq!((s2.header.sequence, s2.payload, a.last_output_ecn(), s2.header.flags & CWR != 0, a.ecn_cwr_pending, a.sack_recovery.unwrap().recovery_point, a.snd_nxt), (point.0, &[9; 128][..], 2, true, false, point, point.wrapping_add(128)));
+    let mut a = sack_flight(128, 100, 12); let (una, pt) = (a.snd_una, a.data_high());
+    a.write(&[9; 128]).unwrap(); sack_o(&mut a, 200, una, 0, &[(128, 256), (512, 1152)]);
+    for (now, off) in [(201, 0), (202, 256), (203, 384)] { let s = tx(&mut a, now); assert_eq!((a.last_output_ecn(), s.flags() & CWR, s.seq()), (0, 0, s_u(una, off))); }
+    assert_eq!(a.sack_recovery.unwrap().pipe, a.congestion.cwnd()); no_tx(&mut a, 204);
+    sack_o(&mut a, 210, una, 256, &[(512, 1152)]);
+    let s2 = tx(&mut a, 211);
+    assert_eq!((s2.seq(), &s2.p[..], a.last_output_ecn(), s2.flags() & CWR != 0, a.ecn_cwr_pending, a.sack_recovery.unwrap().recovery_point, a.snd_nxt), (pt.0, &[9; 128][..], 2, true, false, pt, s_add(pt, 128)));
     no_tx(&mut a, 212);
 }
 
@@ -5753,71 +3707,39 @@ fn sack_nextseg_new_data_precedes_speculative_holes_and_bounds_pipe() {
 //# retransmitted to prevent stalling of the ACK clock when there is loss at the
 //# end of the window and no new data is available for transmission.
 fn sack_nextseg_speculative_then_single_transactional_tail_rescue() {
-    for speculative in [false, true] {
-        let mut a = sack_flight(128, 100, 8);
-        let (una, point) = (a.snd_una, a.data_high());
-        sack_ack(&mut a, 200, una, &[(una.wrapping_add(128).0, una.wrapping_add(256).0), (una.wrapping_add(384).0, una.wrapping_add(768).0)]);
-        packet(&mut a, 201);
-        packet(&mut a, 202);
-        no_tx(&mut a, 203);
-        let blocks = if speculative { &[(una.wrapping_add(896).0, point.0)][..] } else { &[][..] };
-        sack_ack(&mut a, 210, una.wrapping_add(384), blocks);
-        if speculative {
-            let b1 = packet(&mut a, 211);
-            let s1 = seg_a(&b1);
-            assert_eq!((s1.header.sequence, s1.payload.len(), a.sack_recovery.unwrap().high_rxt), (una.wrapping_add(768).0, 128, una.wrapping_add(896)));
-        }
+    for spec in [false, true] {
+        let mut a = sack_flight(128, 100, 8); let (una, pt) = (a.snd_una, a.data_high());
+        sack_o(&mut a, 200, una, 0, &[(128, 256), (384, 768)]); packet(&mut a, 201); packet(&mut a, 202); no_tx(&mut a, 203);
+        let blk = [(s_u(una, 896), pt.0)]; sack_ack(&mut a, 210, s_add(una, 384), if spec { &blk } else { &[] });
+        if spec { let s = tx(&mut a, 211); assert_eq!((s.seq(), s.len(), a.sack_recovery.unwrap().high_rxt), (s_u(una, 768), 128, s_add(una, 896))); }
         let old = a.sack_recovery.unwrap();
-        small_tx(&mut a, 212, 8);
-        assert_eq!((a.sack_recovery.unwrap().rescue_rxt, a.sack_recovery.unwrap().pipe), (old.rescue_rxt, old.pipe));
-        let b2 = packet(&mut a, 212);
-        let r = seg_a(&b2);
-        assert_eq!((r.header.sequence, r.payload.len(), a.sack_recovery.unwrap().high_rxt, a.sack_recovery.unwrap().rescue_rxt), (una.wrapping_add(if speculative { 768 } else { 896 }).0, 128, old.high_rxt, Some(point)));
-        no_tx(&mut a, 213);
-        sack_ack(&mut a, 214, una.wrapping_add(512), &[]);
-        no_tx(&mut a, 215);
+        small_noop(&mut a, 212, 8, |a| { let r = a.sack_recovery.unwrap(); (r.rescue_rxt, r.pipe) });
+        let r = tx(&mut a, 212);
+        assert_eq!((r.seq(), r.len(), a.sack_recovery.unwrap().high_rxt, a.sack_recovery.unwrap().rescue_rxt), (s_u(una, if spec { 768 } else { 896 }), 128, old.high_rxt, Some(pt)));
+        no_tx(&mut a, 213); sack_o(&mut a, 214, una, 512, &[]); no_tx(&mut a, 215);
     }
 }
 
 #[test]
-fn sack_fin_is_not_scoreboard_data_and_remains_rto_retransmittable() {
-    let mut a = sack_flight(128, 100, 8);
-    a.shutdown().unwrap();
-    let b1 = packet(&mut a, 150);
-    let fin = seg_a(&b1);
-    assert!(fin.header.flags & FIN == FIN && fin.payload.is_empty());
-    let (una, data_end) = (a.snd_una, a.fin_sequence.unwrap());
-    sack_ack(&mut a, 200, una, &[(una.wrapping_add(128).0, data_end.wrapping_add(1).0)]);
+fn sack_fin_and_ecn_recovery_boundaries() {
+    let mut a = sack_flight(128, 100, 8); a.shutdown().unwrap();
+    let fin = tx(&mut a, 150); assert!(fin.flags() & FIN == FIN && fin.p.is_empty());
+    let (una, end) = (a.snd_una, a.fin_sequence.unwrap());
+    sack_ack(&mut a, 200, una, &[(s_u(una, 128), s_u(end, 1))]); assert!(a.sack_recovery.is_none());
+    sack_ack(&mut a, 201, una, &[(s_u(una, 128), end.0)]); assert_eq!(a.sack_recovery.unwrap().recovery_point, end);
+    assert_eq!(tx(&mut a, 202).flags() & FIN, 0);
+    sack_ack(&mut a, 203, end, &[]); assert!(a.sack_recovery.is_none() && (a.send.len(), a.flight()) == (0, 1));
+    for now in 204..208 { sack_ack(&mut a, now, end, &[(end.0, s_u(end, 1))]); }
     assert!(a.sack_recovery.is_none());
-    sack_ack(&mut a, 201, una, &[(una.wrapping_add(128).0, data_end.0)]);
-    assert_eq!(a.sack_recovery.unwrap().recovery_point, data_end);
-    let b2 = packet(&mut a, 202);
-    assert_eq!(seg_a(&b2).header.flags & FIN, 0);
-    sack_ack(&mut a, 203, data_end, &[]);
-    assert!(a.sack_recovery.is_none() && (a.send.len(), a.flight()) == (0, 1));
-    for now in 204..208 { sack_ack(&mut a, now, data_end, &[(data_end.0, data_end.wrapping_add(1).0)]); }
-    assert!(a.sack_recovery.is_none());
-    let deadline = a.rto_deadline.unwrap();
-    a.timeout(deadline).unwrap();
-    let b3 = packet(&mut a, deadline);
-    let f2 = seg_a(&b3);
-    assert_eq!((f2.header.sequence, f2.header.flags & FIN), (data_end.0, FIN));
-    sack_ack(&mut a, deadline + 1, data_end.wrapping_add(1), &[]);
-    assert_eq!(a.state, State::FinWait2);
-}
-
-#[test]
-fn sack_ecn_shares_reduction_but_preserves_loss_retransmit() {
+    let dl = fire_rto(&mut a); let f2 = tx(&mut a, dl); assert_eq!((f2.seq(), f2.flags() & FIN), (end.0, FIN));
+    sack_ack(&mut a, dl + 1, s_add(end, 1), &[]); assert_eq!(a.state, State::FinWait2);
     let mut a = sack_flight(128, 100, 8);
-    let (una, point, next) = (a.snd_una, a.data_high(), a.receive.next());
-    inject_sack(&mut a, 200, next, una, ACK | ECE, 8192, &[], &[(una.wrapping_add(128).0, point.0)]);
+    let (una, pt, next) = (a.snd_una, a.data_high(), a.receive.next());
+    inject_sack(&mut a, 200, next, una, ACK | ECE, 8192, &[], &[(s_u(una, 128), pt.0)]);
     assert!(a.sack_recovery.is_some() && a.ecn_cwr_pending && (a.congestion.ssthresh(), a.congestion.cwnd()) == (512, 512));
-    let b1 = packet(&mut a, 201);
-    let s1 = seg_a(&b1);
-    assert!(a.ecn_cwr_pending && (s1.header.sequence, s1.header.flags & CWR, a.last_output_ecn()) == (una.0, 0, 0));
-    inject_sack(&mut a, 202, next, una, ACK | ECE, 8192, &[], &[(una.wrapping_add(128).0, point.0)]);
-    assert_eq!(a.congestion.cwnd(), 512);
-    no_tx(&mut a, 203);
+    let s1 = tx(&mut a, 201); assert!(a.ecn_cwr_pending && (s1.seq(), s1.flags() & CWR, a.last_output_ecn()) == (una.0, 0, 0));
+    inject_sack(&mut a, 202, next, una, ACK | ECE, 8192, &[], &[(s_u(una, 128), pt.0)]);
+    assert_eq!(a.congestion.cwnd(), 512); no_tx(&mut a, 203);
 }
 
 #[test]
@@ -5863,151 +3785,71 @@ fn sack_ecn_shares_reduction_but_preserves_loss_retransmit() {
 //# (B.1) Use Update () to record the new SACK information conveyed by the
 //# incoming ACK.
 fn sack_advancing_ack_resets_count_before_new_evidence_and_partial_cwnd() {
-    let mut a = sack_flight(128, 100, 8);
-    let una = a.snd_una;
-    sack_ack(&mut a, 200, una, &[(una.wrapping_add(128).0, una.wrapping_add(256).0)]);
-    assert_eq!(a.duplicate_acks, 1);
-    sack_ack(&mut a, 201, una.wrapping_add(17), &[(una.wrapping_add(256).0, una.wrapping_add(384).0)]);
-    assert_eq!(a.duplicate_acks, 1);
-    sack_ack(&mut a, 202, una.wrapping_add(17), &[(una.wrapping_add(384).0, una.wrapping_add(512).0)]);
-    assert!(a.sack_recovery.is_some());
-    let cwnd = a.congestion.cwnd();
-    packet(&mut a, 203);
-    sack_ack(&mut a, 204, una.wrapping_add(30), &[]);
+    let mut a = sack_flight(128, 100, 8); let una = a.snd_una;
+    sack_o(&mut a, 200, una, 0, &[(128, 256)]); assert_eq!(a.duplicate_acks, 1);
+    sack_o(&mut a, 201, una, 17, &[(256, 384)]); assert_eq!(a.duplicate_acks, 1);
+    sack_o(&mut a, 202, una, 17, &[(384, 512)]); assert!(a.sack_recovery.is_some());
+    let cwnd = a.congestion.cwnd(); packet(&mut a, 203); sack_o(&mut a, 204, una, 30, &[]);
     assert!(a.congestion.cwnd() == cwnd && a.sack_recovery.is_some());
 }
 
 #[test]
-fn sack_three_blocks_with_timestamps_fit_data_mss_and_path() {
+fn sack_option_budgets_small_mss_rescue_post_rto_and_dsack() {
     let (mut a, _) = pair(ConnectionConfig { timestamps: true, send_ip_payload_limit: 148, ..sack_config(128) }, 100);
     let (next, una) = (a.receive.next(), a.snd_una);
-    for offset in [10, 30, 50] { inject_sack(&mut a, 40, next.wrapping_add(offset), una, ACK, 8192, &[2; 5], &[]); }
+    for o in [10, 30, 50] { inject_sack(&mut a, 40, s_add(next, o), una, ACK, 8192, &[2; 5], &[]); }
     a.write(&[7; 128]).unwrap();
-    let before = (a.now, a.snd_nxt, a.last_timestamp_sent_at, a.ack_pending);
-    small_tx(&mut a, 1_000, 147);
-    assert_eq!((a.now, a.snd_nxt, a.last_timestamp_sent_at, a.ack_pending), before);
-    let b1 = packet(&mut a, 1_000);
-    let d = seg_a(&b1);
-    assert_eq!((b1.len(), d.raw_options.len(), &d.raw_options[..12], &d.raw_options[12..16]), (148, 40, &[1, 1, 8, 10, 0, 0, 0, 1, 0, 0, 0, 0][..], &[1, 1, 5, 26][..]));
-    assert_eq!(d.options.sack_blocks[..3], [Some((next.wrapping_add(50).0, next.wrapping_add(55).0)), Some((next.wrapping_add(10).0, next.wrapping_add(15).0)), Some((next.wrapping_add(30).0, next.wrapping_add(35).0))]);
-    assert_eq!((d.payload, d.payload.len() + d.raw_options.len()), (&[7; 88][..], 128));
-}
-
-#[test]
-fn sack_small_mss_ack_report_does_not_starve_data() {
+    small_noop(&mut a, 1_000, 147, |a| (a.now, a.snd_nxt, a.last_timestamp_sent_at, a.ack_pending));
+    let d = tx(&mut a, 1_000);
+    assert_eq!((d.raw.len(), d.raw_opts.len(), &d.raw_opts[..12], &d.raw_opts[12..16]), (148, 40, &[1, 1, 8, 10, 0, 0, 0, 1, 0, 0, 0, 0][..], &[1, 1, 5, 26][..]));
+    assert_eq!(d.o.sack_blocks[..3], [Some((s_u(next, 50), s_u(next, 55))), Some((s_u(next, 10), s_u(next, 15))), Some((s_u(next, 30), s_u(next, 35)))]);
+    assert_eq!((&d.p[..], d.len() + d.raw_opts.len()), (&[7; 88][..], 128));
     for (mss, timestamps) in [(8, false), (24, true)] {
         let (mut a, _) = pair(ConnectionConfig { timestamps, ..sack_config(mss) }, 100);
         let (next, una) = (a.receive.next(), a.snd_una);
-        inject_sack(&mut a, 40, next.wrapping_add(10), una, ACK, 8192, &[2; 5], &[]);
-        a.write(&[1; 8]).unwrap();
-        small_tx(&mut a, 41, 20);
-        let b1 = packet(&mut a, 41);
-        let s1 = seg_a(&b1);
-        assert!(s1.payload.is_empty() && s1.options.sack_blocks[0] == Some((next.wrapping_add(10).0, next.wrapping_add(15).0)));
-        let b2 = packet(&mut a, 42);
-        let s2 = seg_a(&b2);
-        assert!(!s2.payload.is_empty() && s2.payload.len() + s2.raw_options.len() <= mss as usize);
-    }
-}
-
-#[test]
-fn sack_only_ack_preserves_pending_rto_retransmission() {
-    for (mss, timestamps) in [(8, false), (24, true)] {
+        inject_sack(&mut a, 40, s_add(next, 10), una, ACK, 8192, &[2; 5], &[]); a.write(&[1; 8]).unwrap(); small_tx(&mut a, 41, 20);
+        let s1 = tx(&mut a, 41); assert!(s1.p.is_empty() && s1.o.sack_blocks[0] == Some((s_u(next, 10), s_u(next, 15))));
+        let s2 = tx(&mut a, 42); assert!(!s2.p.is_empty() && s2.len() + s2.raw_opts.len() <= mss as usize);
         let (mut a, _) = pair(ConnectionConfig { timestamps, ..sack_config(mss) }, 100);
-        let una = a.snd_una;
-        a.write(&[7; 8]).unwrap();
-        let sent = packet(&mut a, 40);
-        assert_eq!(seg_a(&sent).payload, &[7; 8]);
-        let timeout = a.rto_deadline.unwrap();
-        a.timeout(timeout).unwrap();
-        assert!(a.retx_pending);
-        let next = a.receive.next();
-        inject_sack(&mut a, timeout, next.wrapping_add(10), una, ACK, 8192, &[2; 5], &[]);
-        small_tx(&mut a, timeout, 20);
-        assert!(a.retx_pending);
-        let b1 = packet(&mut a, timeout);
-        assert!(seg_a(&b1).payload.is_empty() && seg_a(&b1).options.sack_blocks[0].is_some() && a.retx_pending);
-        let b2 = packet(&mut a, timeout);
-        assert_eq!((seg_a(&b2).header.sequence, seg_a(&b2).payload, a.retx_pending), (una.0, &[7; 8][..], false));
+        let una = a.snd_una; assert_eq!(&send_w(&mut a, 40, &[7; 8]).p[..], &[7; 8]);
+        let t = fire_rto(&mut a); assert!(a.retx_pending);
+        let next = a.receive.next(); inject_sack(&mut a, t, s_add(next, 10), una, ACK, 8192, &[2; 5], &[]);
+        small_tx(&mut a, t, 20); assert!(a.retx_pending);
+        let s1 = tx(&mut a, t); assert!(s1.p.is_empty() && s1.o.sack_blocks[0].is_some() && a.retx_pending);
+        let s2 = tx(&mut a, t); assert_eq!((s2.seq(), &s2.p[..], a.retx_pending), (una.0, &[7; 8][..], false));
     }
-}
-
-#[test]
-fn sack_options_leave_path_space_for_probe_and_keepalive_octets() {
     for timestamps in [false, true] {
         for probing in [false, true] {
-            let limit = if timestamps { 44 } else { 32 };
-            let cfg = ConnectionConfig { timestamps, send_ip_payload_limit: limit, keepalive: Some(KeepaliveConfig { idle_us: 100_000, interval_us: 100_000, probes: 3, send_garbage: true }), ..sack_config(64) };
-            let (mut a, _) = pair(cfg, 100);
-            if probing { a.write(&[7; 3]).unwrap(); packet(&mut a, 40); }
+            let lim = if timestamps { 44 } else { 32 };
+            let (mut a, _) = pair(ConnectionConfig { timestamps, send_ip_payload_limit: lim, keepalive: Some(KeepaliveConfig { idle_us: 100_000, interval_us: 100_000, probes: 3, send_garbage: true }), ..sack_config(64) }, 100);
+            if probing { send_w(&mut a, 40, &[7; 3]); }
             let (next, una) = (a.receive.next(), a.snd_una);
-            inject_sack(&mut a, 41, next.wrapping_add(10), una, ACK, if probing { 0 } else { 8192 }, &[2; 5], &[]);
-            let deadline = if probing { a.loss_timer.map(|(_, d)| d) } else { a.keepalive_deadline }.unwrap();
-            a.timeout(deadline).unwrap();
-            assert!(if probing { a.probe_pending } else { a.keepalive_pending });
-            let b1 = packet(&mut a, deadline);
-            assert!(b1.len() <= limit as usize && seg_a(&b1).payload.len() == 1);
+            inject_sack(&mut a, 41, s_add(next, 10), una, ACK, if probing { 0 } else { 8192 }, &[2; 5], &[]);
+            let dl = if probing { a.loss_timer.map(|(_, d)| d) } else { a.keepalive_deadline }.unwrap();
+            a.timeout(dl).unwrap(); assert!(if probing { a.probe_pending } else { a.keepalive_pending });
+            let s = tx(&mut a, dl); assert!(s.raw.len() <= lim as usize && s.len() == 1);
         }
     }
-}
-
-#[test]
-fn sack_rescue_waits_for_tail_to_fit_reopened_window() {
-    let mut a = sack_flight(128, 100, 8);
-    a.scaling = false;
-    let una = a.snd_una;
-    sack_ack(&mut a, 200, una, &[(una.wrapping_add(128).0, una.wrapping_add(256).0), (una.wrapping_add(384).0, una.wrapping_add(768).0)]);
-    for (now, offset) in [(201, 0), (202, 256)] {
-        let b1 = packet(&mut a, now);
-        assert_eq!(seg_a(&b1).header.sequence, una.wrapping_add(offset).0);
-    }
-    let next = a.receive.next();
-    inject_sack(&mut a, 210, next, una.wrapping_add(384), ACK, 576, &[], &[]);
-    let old = a.sack_recovery.unwrap().rescue_rxt;
-    no_tx(&mut a, 211);
-    assert_eq!(a.sack_recovery.unwrap().rescue_rxt, old);
-    inject_sack(&mut a, 212, next, una.wrapping_add(384), ACK, 8192, &[], &[]);
-    let b2 = packet(&mut a, 213);
-    assert_eq!((seg_a(&b2).header.sequence, seg_a(&b2).payload.len(), a.sack_recovery.unwrap().rescue_rxt), (una.wrapping_add(896).0, 128, Some(una.wrapping_add(1024))));
-}
-
-#[test]
-fn sack_post_rto_alternating_losses_fill_cwnd_with_retransmissions() {
-    let mut a = sack_flight(128, 100, 8);
-    let (una, point, deadline) = (a.snd_una, a.data_high(), a.rto_deadline.unwrap());
-    a.timeout(deadline).unwrap();
-    packet(&mut a, deadline);
-    let ranges = [(384, 512), (640, 768), (896, 1024)].map(|(l, r)| (una.wrapping_add(l).0, una.wrapping_add(r).0));
-    sack_ack(&mut a, deadline + 1, una.wrapping_add(256), &ranges);
-    assert_eq!(a.congestion.cwnd(), 256);
-    for (time, offset) in [(2, 256), (3, 512)] {
-        let b1 = packet(&mut a, deadline + time);
-        assert_eq!((seg_a(&b1).header.sequence, seg_a(&b1).payload.len()), (una.wrapping_add(offset).0, 128));
-    }
-    no_tx(&mut a, deadline + 4);
-    assert!(a.sack_recovery.is_none() && a.sample.is_none() && (a.sack_guard, a.send.len()) == (Some(point), 768));
-    a.write(&[9; 256]).unwrap();
-    sack_ack(&mut a, deadline + 5, una.wrapping_add(768), &ranges[2..]);
-    assert_eq!(a.congestion.cwnd(), 384);
-    for (time, offset) in [(6, 768), (7, 1024), (8, 1152)] {
-        let b1 = packet(&mut a, deadline + time);
-        assert_eq!((seg_a(&b1).header.sequence, seg_a(&b1).payload.len()), (una.wrapping_add(offset).0, 128));
-    }
-    assert_eq!(a.post_rto_pipe(), 384);
-    no_tx(&mut a, deadline + 9);
-    sack_ack(&mut a, deadline + 10, point, &[]);
-    assert!(a.sack_post_rto.is_none());
-}
-
-#[test]
-fn sack_fin_only_input_clears_previous_batched_dsack() {
-    let (mut a, _) = pair(sack_config(128), 100);
-    let (next, una) = (a.receive.next(), a.snd_una);
-    inject_sack(&mut a, 40, next.wrapping_add(10), una, ACK, 8192, &[1; 10], &[]);
-    inject_sack(&mut a, 41, next.wrapping_add(12), una, ACK, 8192, &[1; 3], &[]);
-    inject_sack(&mut a, 42, next.wrapping_add(30), una, ACK | FIN, 8192, &[], &[]);
-    let b1 = packet(&mut a, 43);
-    assert_eq!((seg_a(&b1).options.sack_blocks[0], seg_a(&b1).options.sack_blocks[1]), (Some((next.wrapping_add(10).0, next.wrapping_add(20).0)), None));
+    let mut a = sack_flight(128, 100, 8); a.scaling = false; let una = a.snd_una;
+    sack_o(&mut a, 200, una, 0, &[(128, 256), (384, 768)]);
+    for (now, off) in [(201, 0), (202, 256)] { assert_eq!(tx(&mut a, now).seq(), s_u(una, off)); }
+    let next = a.receive.next(); inject_sack(&mut a, 210, next, s_add(una, 384), ACK, 576, &[], &[]);
+    let old = a.sack_recovery.unwrap().rescue_rxt; no_tx(&mut a, 211); assert_eq!(a.sack_recovery.unwrap().rescue_rxt, old);
+    inject_sack(&mut a, 212, next, s_add(una, 384), ACK, 8192, &[], &[]);
+    let s2 = tx(&mut a, 213); assert_eq!((s2.seq(), s2.len(), a.sack_recovery.unwrap().rescue_rxt), (s_u(una, 896), 128, Some(s_add(una, 1024))));
+    let mut a = sack_flight(128, 100, 8); let (una, pt) = (a.snd_una, a.data_high());
+    let dl = fire_rto(&mut a); packet(&mut a, dl);
+    sack_o(&mut a, dl + 1, una, 256, &[(384, 512), (640, 768), (896, 1024)]); assert_eq!(a.congestion.cwnd(), 256);
+    for (dt, off) in [(2, 256), (3, 512)] { let s = tx(&mut a, dl + dt); assert_eq!((s.seq(), s.len()), (s_u(una, off), 128)); }
+    no_tx(&mut a, dl + 4); assert!(a.sack_recovery.is_none() && a.sample.is_none() && (a.sack_guard, a.send.len()) == (Some(pt), 768));
+    a.write(&[9; 256]).unwrap(); sack_o(&mut a, dl + 5, una, 768, &[(896, 1024)]); assert_eq!(a.congestion.cwnd(), 384);
+    for (dt, off) in [(6, 768), (7, 1024), (8, 1152)] { let s = tx(&mut a, dl + dt); assert_eq!((s.seq(), s.len()), (s_u(una, off), 128)); }
+    assert_eq!(a.post_rto_pipe(), 384); no_tx(&mut a, dl + 9); sack_ack(&mut a, dl + 10, pt, &[]); assert!(a.sack_post_rto.is_none());
+    let (mut a, _) = pair(sack_config(128), 100); let (next, una) = (a.receive.next(), a.snd_una);
+    inject_sack(&mut a, 40, s_add(next, 10), una, ACK, 8192, &[1; 10], &[]);
+    inject_sack(&mut a, 41, s_add(next, 12), una, ACK, 8192, &[1; 3], &[]);
+    inject_sack(&mut a, 42, s_add(next, 30), una, ACK | FIN, 8192, &[], &[]);
+    let s = tx(&mut a, 43); assert_eq!((s.o.sack_blocks[0], s.o.sack_blocks[1]), (Some((s_u(next, 10), s_u(next, 20))), None));
 }
 
 #[test]
@@ -6028,26 +3870,18 @@ fn sack_history_and_batched_reports_commit_only_after_encode() {
     for iss in [100, u32::MAX - 100] {
         let (mut a, _) = pair(sack_config(128), iss);
         let (next, una) = (a.receive.next(), a.snd_una);
-        let block = |off| Some((next.wrapping_add(off).0, next.wrapping_add(off + 1).0));
-        for off in [10, 30, 50, 70, 90, 110] { inject_sack(&mut a, 40, next.wrapping_add(off), una, ACK, 8192, &[1], &[]); }
+        let blk = |o| Some((s_u(next, o), s_u(next, o + 1)));
+        for o in [10, 30, 50, 70, 90, 110] { inject_sack(&mut a, 40, s_add(next, o), una, ACK, 8192, &[1], &[]); }
         let mut firsts = Vec::new();
-        for off in [110, 10, 30, 50, 70, 90] {
-            let planned = a.receive.sack_blocks(4);
-            assert_eq!(planned[0], block(off));
-            let before = alloc::format!("{:?}", a.receive);
-            small_tx(&mut a, 41, 8);
-            assert_eq!((alloc::format!("{:?}", a.receive), a.receive.sack_blocks(4)), (before, planned));
-            let b1 = packet(&mut a, 41);
-            let r = seg_a(&b1);
-            assert_eq!(r.options.sack_blocks, planned);
-            firsts.push(r.options.sack_blocks[0]);
-            if off == 30 { assert_eq!(r.options.sack_blocks, [block(30), block(10), block(110), block(50)]); }
+        for o in [110, 10, 30, 50, 70, 90] {
+            let pl = a.receive.sack_blocks(4); assert_eq!(pl[0], blk(o));
+            small_noop(&mut a, 41, 8, |a| (alloc::format!("{:?}", a.receive), a.receive.sack_blocks(4)));
+            let r = tx(&mut a, 41); assert_eq!(r.o.sack_blocks, pl); firsts.push(r.o.sack_blocks[0]);
+            if o == 30 { assert_eq!(r.o.sack_blocks, [blk(30), blk(10), blk(110), blk(50)]); }
         }
-        assert_eq!(firsts.len(), 6);
-        no_tx(&mut a, 41);
-        inject_sack(&mut a, 42, next.wrapping_add(130), una, ACK, 8192, &[1], &[]);
-        let b2 = packet(&mut a, 42);
-        assert_eq!(seg_a(&b2).options.sack_blocks, [block(130), block(90), block(70), block(50)]);
+        assert_eq!(firsts.len(), 6); no_tx(&mut a, 41);
+        inject_sack(&mut a, 42, s_add(next, 130), una, ACK, 8192, &[1], &[]);
+        assert_eq!(tx(&mut a, 42).o.sack_blocks, [blk(130), blk(90), blk(70), blk(50)]);
     }
 }
 
@@ -6062,22 +3896,13 @@ fn sack_full_reports_do_not_starve_low_mss_data() {
         for mss in [1, 4, 12, 13] {
             let (mut a, _) = pair(ConnectionConfig { timestamps, ..sack_config(mss) }, 100);
             let (next, una) = (a.receive.next(), a.snd_una);
-            for offset in [10, 30, 50, 70, 90, 110] { inject_sack(&mut a, 40, next.wrapping_add(offset), una, ACK, 8192, &[1], &[]); }
+            for o in [10, 30, 50, 70, 90, 110] { inject_sack(&mut a, 40, s_add(next, o), una, ACK, 8192, &[1], &[]); }
             a.write(&[7; 20]).unwrap();
             let (slots, mut sent, mut full) = (if timestamps { 3 } else { 4 }, 0, 0);
             for now in 41..141 {
-                small_tx(&mut a, now, 8);
-                let b1 = packet(&mut a, now);
-                let r = seg_a(&b1);
-                if r.payload.is_empty() {
-                    assert_eq!(r.options.sack_blocks.iter().flatten().count(), slots, "ts={timestamps} mss={mss} now={now}");
-                    full += 1;
-                } else {
-                    assert!(r.payload.iter().all(|&b| b == 7));
-                    sent += r.payload.len();
-                    let ack = a.snd_nxt;
-                    sack_ack(&mut a, now, ack, &[]);
-                }
+                small_tx(&mut a, now, 8); let r = tx(&mut a, now);
+                if r.p.is_empty() { assert_eq!(r.o.sack_blocks.iter().flatten().count(), slots); full += 1; }
+                else { assert!(r.p.iter().all(|&b| b == 7)); sent += r.len(); let ack = a.snd_nxt; sack_ack(&mut a, now, ack, &[]); }
                 if sent == 20 && !a.ack_pending { break; }
             }
             assert!(sent == 20 && full >= 6 && !a.ack_pending);
@@ -6096,93 +3921,62 @@ fn timestamp_fragmentation_retains_every_allowed_byte() {
     let (mut a, _) = pair(ConnectionConfig { timestamps: true, receive_capacity: 32768, ..sack_config(128) }, u32::MAX - 100);
     let (next, una) = (a.receive.next(), a.snd_una);
     timestamp_input(&mut a, 39_000, next, una, ACK, Some((40, 0)), b"i");
-    assert_eq!(a.read(&mut [0; 1]), Ok(1));
-    packet(&mut a, 39_000);
+    assert_eq!(a.read(&mut [0; 1]), Ok(1)); packet(&mut a, 39_000);
     let next = a.receive.next();
-    for offset in (1..256).step_by(2) { timestamp_input(&mut a, 40_000, next.wrapping_add(offset), una, ACK, Some((40, 0)), &[1]); }
-    assert_eq!(a.receive_used, 128);
-    small_tx(&mut a, 41_000, 8);
-    packet(&mut a, 41_000);
-    timestamp_input(&mut a, 42_000, next.wrapping_add(300), una, ACK, Some((1, 0)), &[9]);
-    assert_eq!(a.receive_used, 128);
+    for o in (1..256).step_by(2) { timestamp_input(&mut a, 40_000, s_add(next, o), una, ACK, Some((40, 0)), &[1]); }
+    assert_eq!(a.receive_used, 128); small_tx(&mut a, 41_000, 8); packet(&mut a, 41_000);
+    timestamp_input(&mut a, 42_000, s_add(next, 300), una, ACK, Some((1, 0)), &[9]); assert_eq!(a.receive_used, 128);
     timestamp_input(&mut a, 43_000, next, una, ACK, Some((43, 0)), &[2; 256]);
-    assert_eq!(a.receive_used, 256);
-    let mut out = [0; 256];
-    assert_eq!(a.read(&mut out), Ok(256));
+    let mut out = [0; 256]; assert_eq!((a.receive_used, a.read(&mut out)), (256, Ok(256)));
     assert!(out.iter().enumerate().all(|(i, &b)| b == if i % 2 == 0 { 2 } else { 1 }) && a.receive_used == 0);
-}
-
-#[test]
-fn sack_tiny_mss_option_budget_and_shrink_remain_safe() {
-    for mss in [1, 4, 12, 13] {
-        let (mut a, _) = pair(sack_config(mss), 100);
-        a.scaling = false;
-        let (una, next) = (a.snd_una, a.receive.next());
-        inject_sack(&mut a, 40, next.wrapping_add(4), una, ACK, 8192, &[2], &[]);
-        a.write(&[1; 20]).unwrap();
-        let b1 = packet(&mut a, 41);
-        let s = seg_a(&b1);
-        assert!(s.payload.len() <= mss as usize && s.options.sack_blocks.iter().flatten().count() <= 1);
-    }
-    let mut a = sack_flight(128, 100, 8);
-    a.scaling = false;
-    let (una, end, next) = (a.snd_una, a.data_high(), a.receive.next());
-    sack_ack(&mut a, 200, una, &[(una.wrapping_add(128).0, end.0)]);
-    inject_sack(&mut a, 201, next, una, ACK, 7, &[], &[]);
-    let b1 = packet(&mut a, 202);
-    assert!(seg_a(&b1).payload.len() == 7 && !a.sack_recovery.unwrap().entry_pending);
-    a.lower_mss(32).unwrap();
-    assert!(a.mss == 32 && a.rto_deadline.is_some());
 }
 
 #[test]
 fn sack_future_ack_and_paws_cannot_forge_old_duplicate_evidence() {
     let (mut a, mut b) = pair(ConnectionConfig { timestamps: true, ..sack_config(128) }, 100);
     a.write(&[1; 20]).unwrap();
-    let bytes = deliver(&mut a, &mut b, 2_000);
-    deliver(&mut b, &mut a, 3_000);
-    b.read(&mut [0; 20]).unwrap();
-    let old = seg_a(&bytes);
-    let future = b.snd_nxt.wrapping_add(1);
-    inject_sack(&mut b, 4_000, Seq(old.header.sequence), future, ACK, 8192, &[1; 20], &[]);
-    let b1 = packet(&mut b, 4_000);
-    assert!(seg_b(&b1).options.sack_blocks.iter().all(Option::is_none));
-    (b.ts_recent, b.ts_recent_at) = (100, 4_000);
-    b.input(5_000, &old).unwrap();
-    let b2 = packet(&mut b, 5_000);
-    assert!(seg_b(&b2).options.sack_blocks.iter().all(Option::is_none));
+    let old = del_p(&mut a, &mut b, 2_000); deliver(&mut b, &mut a, 3_000); b.read(&mut [0; 20]).unwrap();
+    let fut = s_add(b.snd_nxt, 1);
+    inject_sack(&mut b, 4_000, Seq(old.seq()), fut, ACK, 8192, &[1; 20], &[]);
+    assert!(tx(&mut b, 4_000).o.sack_blocks.iter().all(Option::is_none));
+    (b.ts_recent, b.ts_recent_at) = (100, 4_000); in_pkt(&mut b, 5_000, &old);
+    assert!(tx(&mut b, 5_000).o.sack_blocks.iter().all(Option::is_none));
 }
 
 #[test]
-fn sack_seeded_lossy_reordered_duplex_delivers_and_closes() {
+fn sack_tiny_mss_shrink_and_seeded_lossy_reordered_duplex() {
+    for mss in [1, 4, 12, 13] {
+        let (mut a, _) = pair(sack_config(mss), 100); a.scaling = false;
+        let (una, next) = (a.snd_una, a.receive.next());
+        inject_sack(&mut a, 40, s_add(next, 4), una, ACK, 8192, &[2], &[]);
+        let s = send_w(&mut a, 41, &[1; 20]); assert!(s.len() <= mss as usize && s.o.sack_blocks.iter().flatten().count() <= 1);
+    }
+    let mut a = sack_flight(128, 100, 8); a.scaling = false;
+    let (una, end, next) = (a.snd_una, a.data_high(), a.receive.next());
+    sack_ack(&mut a, 200, una, &[(s_u(una, 128), end.0)]);
+    inject_sack(&mut a, 201, next, una, ACK, 7, &[], &[]);
+    assert!(tx(&mut a, 202).len() == 7 && !a.sack_recovery.unwrap().entry_pending);
+    a.lower_mss(32).unwrap(); assert!(a.mss == 32 && a.rto_deadline.is_some());
     for seed in [1u64, 17, 0xdead_beef] {
         let (mut a, mut b) = pair(sack_config(128), u32::MAX - 200);
-        let left: Vec<u8> = (0..4096).map(|i| (i % 251) as u8).collect();
-        let right: Vec<u8> = (0..3072).map(|i| (i % 239) as u8).collect();
-        a.write(&left).unwrap(); b.write(&right).unwrap();
-        a.shutdown().unwrap(); b.shutdown().unwrap();
-        let (mut a_read, mut b_read, mut pending, mut rng, mut scratch) = (vec![], vec![], Vec::<(bool, Vec<u8>)>::new(), crate::test_support::Rng(seed), [0; 2048]);
+        let (left, right): (Vec<u8>, Vec<u8>) = ((0..4096).map(|i| (i % 251) as u8).collect(), (0..3072).map(|i| (i % 239) as u8).collect());
+        a.write(&left).unwrap(); b.write(&right).unwrap(); a.shutdown().unwrap(); b.shutdown().unwrap();
+        let (mut ar, mut br, mut pend, mut rng, mut buf) = (vec![], vec![], Vec::<(bool, Vec<u8>)>::new(), crate::test_support::Rng(seed), [0; 2048]);
         for tick in 1..20_000 {
             let now = 100 + tick * 10_000;
-            for (dir, conn) in [(true, &mut a), (false, &mut b)] {
-                if conn.next_deadline().is_some_and(|d| now >= d) { conn.timeout(now).unwrap(); }
-                for _ in 0..8 {
-                    let Some(len) = conn.transmit(now, &mut scratch).unwrap() else { break; };
-                    if rng.next_u64() % 7 != 0 { pending.push((dir, scratch[..len].to_vec())); }
-                }
+            for (d, c) in [(true, &mut a), (false, &mut b)] {
+                if c.next_deadline().is_some_and(|dl| now >= dl) { c.timeout(now).unwrap(); }
+                for _ in 0..8 { let Some(l) = c.transmit(now, &mut buf).unwrap() else { break; }; if rng.next_u64() % 7 != 0 { pend.push((d, buf[..l].to_vec())); } }
             }
             for _ in 0..4 {
-                if pending.is_empty() { break; }
-                let idx = rng.next_u64() as usize % pending.len();
-                let (dir, bytes) = pending.swap_remove(idx);
-                if dir { b.input(now, &seg_a(&bytes)).unwrap(); } else { a.input(now, &seg_b(&bytes)).unwrap(); }
+                if pend.is_empty() { break; }
+                let (d, raw) = pend.swap_remove(rng.next_u64() as usize % pend.len());
+                if d { b.input(now, &seg_a(&raw)).unwrap(); } else { a.input(now, &seg_b(&raw)).unwrap(); }
             }
-            for (conn, rec) in [(&mut a, &mut a_read), (&mut b, &mut b_read)] {
-                while let Ok(n) = conn.read(&mut scratch) { if n == 0 { break; } rec.extend_from_slice(&scratch[..n]); }
-            }
-            if a_read == right && b_read == left && a.flight() == 0 && b.flight() == 0 { break; }
+            for (c, r) in [(&mut a, &mut ar), (&mut b, &mut br)] { while let Ok(n) = c.read(&mut buf) { if n == 0 { break; } r.extend_from_slice(&buf[..n]); } }
+            if ar == right && br == left && a.flight() == 0 && b.flight() == 0 { break; }
         }
-        assert_eq!((a_read, b_read, a.flight(), b.flight()), (right, left, 0, 0), "seed={seed}");
+        assert_eq!((ar, br, a.flight(), b.flight()), (right, left, 0, 0), "seed={seed}");
         assert!(matches!(a.state, State::TimeWait | State::Closed) && matches!(b.state, State::TimeWait | State::Closed));
     }
 }
@@ -6219,26 +4013,19 @@ fn sack_seeded_lossy_reordered_duplex_delivers_and_closes() {
 //# form an ACK segment <SEQ=SND.NXT><ACK=RCV.NXT><CTL=ACK>
 fn handshake_queues_sends_until_established() {
     let cfg = config(64, 8);
-    let mut a = Connection::active(tuple(), cfg.clone(), 100, 0).unwrap();
-    assert_eq!(a.write(b"active"), Ok(6));
-    let syn_b = packet(&mut a, 0);
-    let syn = seg_a(&syn_b);
-    assert!(syn.payload.is_empty() && (a.state(), a.snd_nxt, a.snd_una, syn.header.flags & (SYN | ACK), syn.header.sequence) == (State::SynSent, Seq(101), Seq(100), SYN, 100));
+    let mut a = Connection::active(tuple(), cfg.clone(), 100, 0).unwrap(); assert_eq!(a.write(b"active"), Ok(6));
+    let syn = tx(&mut a, 0);
+    assert!(syn.p.is_empty() && (a.state(), a.snd_nxt, a.snd_una, syn.flags() & (SYN | ACK), syn.seq()) == (State::SynSent, Seq(101), Seq(100), SYN, 100));
     no_tx(&mut a, 1);
-    let mut b = Connection::passive(reverse(tuple()), cfg, 900, 10, &syn).unwrap();
+    let mut b = Connection::passive(reverse(tuple()), cfg, 900, 10, &seg_a(&syn.raw)).unwrap();
     assert_eq!((b.write(b"passive"), b.irs, b.receive.next(), b.snd_una), (Ok(7), Some(Seq(100)), Seq(101), Seq(900)));
-    let sa_b = deliver(&mut b, &mut a, 20);
-    let sa = seg_b(&sa_b);
-    assert!(sa.payload.is_empty() && (sa.header.flags & (SYN | ACK), sa.header.sequence, sa.header.acknowledgment, b.state(), b.snd_nxt) == (SYN | ACK, 900, 101, State::SynReceived, Seq(901)));
-    no_tx(&mut b, 21);
-    assert_eq!((a.state(), a.snd_una), (State::Established, Seq(101)));
-    let fa_b = deliver(&mut a, &mut b, 30);
-    let fa = seg_a(&fa_b);
-    assert_eq!((fa.header.flags & (SYN | ACK), fa.header.sequence, fa.header.acknowledgment, fa.payload, b.state()), (ACK, 101, 901, &b"active"[..], State::Established));
-    let pb = deliver(&mut b, &mut a, 40);
-    assert_eq!(seg_b(&pb).payload, b"passive");
-    read_eq(&mut b, b"active");
-    read_eq(&mut a, b"passive");
+    let sa = del_p(&mut b, &mut a, 20);
+    assert!(sa.p.is_empty() && (sa.flags() & (SYN | ACK), sa.seq(), sa.ack(), b.state(), b.snd_nxt) == (SYN | ACK, 900, 101, State::SynReceived, Seq(901)));
+    no_tx(&mut b, 21); assert_eq!((a.state(), a.snd_una), (State::Established, Seq(101)));
+    let fa = del_p(&mut a, &mut b, 30);
+    assert_eq!((fa.flags() & (SYN | ACK), fa.seq(), fa.ack(), &fa.p[..], b.state()), (ACK, 101, 901, &b"active"[..], State::Established));
+    assert_eq!(&del_p(&mut b, &mut a, 40).p[..], b"passive");
+    read_eq(&mut b, b"active"); read_eq(&mut a, b"passive");
 }
 
 #[test]
@@ -6247,18 +4034,13 @@ fn handshake_queues_sends_until_established() {
 //# If there are other controls or text in the segment, queue them for
 //# processing after the ESTABLISHED state has been reached, return.
 fn simultaneous_open_defers_syn_text_and_push_until_established() {
-    let mut a = Connection::active(tuple(), config(64, 8), 100, 0).unwrap();
-    packet(&mut a, 0);
+    let mut a = Connection::active(tuple(), config(64, 8), 100, 0).unwrap(); packet(&mut a, 0);
     inject(&mut a, 10, Seq(u32::MAX - 1), Seq(0), SYN | PSH, 64, b"abc");
     assert!(!a.events_pending() && (a.state(), a.read(&mut [0; 8])) == (State::SynReceived, Err(Error::WouldBlock)));
-    let b1 = packet(&mut a, 20);
-    let sa = seg_a(&b1);
-    assert_eq!((sa.header.flags & (SYN | ACK), sa.header.acknowledgment), (SYN | ACK, u32::MAX));
+    let sa = tx(&mut a, 20); assert_eq!((sa.flags() & (SYN | ACK), sa.ack()), (SYN | ACK, u32::MAX));
     inject(&mut a, 30, Seq(2), Seq(101), ACK, 64, b"");
-    let ev = a.take_events();
-    assert!(a.state() == State::Established && ev.connected && ev.readable && ev.pushed);
-    read_eq(&mut a, b"abc");
-    assert_eq!(a.read(&mut [0; 8]), Err(Error::WouldBlock));
+    let ev = a.take_events(); assert!(a.state() == State::Established && ev.connected && ev.readable && ev.pushed);
+    read_eq(&mut a, b"abc"); assert_eq!(a.read(&mut [0; 8]), Err(Error::WouldBlock));
 }
 
 #[test]
@@ -6274,18 +4056,13 @@ fn simultaneous_open_defers_syn_text_and_push_until_established() {
 //# the last actual data octet in a segment in which it occurs.
 fn fin_follows_all_queued_sends_across_segments() {
     let (mut a, mut b) = pair(config(64, 4), u32::MAX - 2);
-    a.set_nagle(false);
-    a.write(b"abcdef").unwrap();
-    a.write(b"ghij").unwrap();
-    a.shutdown().unwrap();
-    for (i, expected) in [&b"abcd"[..], &b"efgh"[..], &b"ij"[..]].into_iter().enumerate() {
-        let b1 = deliver(&mut a, &mut b, 40 + i as u64);
-        let s = seg_a(&b1);
-        assert_eq!((s.payload, s.header.sequence, s.header.flags & FIN != 0), (expected, (u32::MAX - 1).wrapping_add(i as u32 * 4), i == 2));
+    a.set_nagle(false); a.write(b"abcdef").unwrap(); a.write(b"ghij").unwrap(); a.shutdown().unwrap();
+    for (i, exp) in [&b"abcd"[..], &b"efgh"[..], &b"ij"[..]].into_iter().enumerate() {
+        let s = del_p(&mut a, &mut b, 40 + i as u64);
+        assert_eq!((&s.p[..], s.seq(), s.flags() & FIN != 0), (exp, (u32::MAX - 1).wrapping_add(i as u32 * 4), i == 2));
         assert_eq!((a.state(), b.state()), if i < 2 { (State::Established, State::Established) } else { (State::FinWait1, State::CloseWait) });
     }
-    read_eq(&mut b, b"abcdefghij");
-    assert_eq!(b.read(&mut [0; 16]), Ok(0));
+    read_eq(&mut b, b"abcdefghij"); assert_eq!(b.read(&mut [0; 16]), Ok(0));
 }
 
 #[test]
@@ -6297,34 +4074,17 @@ fn fin_follows_all_queued_sends_across_segments() {
 fn standalone_fin_at_full_cwnd_preserves_window_prr_and_output_commit() {
     let cfg = ConnectionConfig { initial_window: InitialWindow::Iw10, nagle: false, ..config(32_768, 1_000) };
     for iss in [100, u32::MAX - 5_000] {
-        let (mut a, _) = pair(cfg.clone(), iss);
-        assert_eq!(a.congestion.cwnd(), 10_000);
+        let (mut a, _) = pair(cfg.clone(), iss); assert_eq!(a.congestion.cwnd(), 10_000);
         a.write(&[1; 10_000]).unwrap();
-        for _ in 0..10 {
-            let b1 = packet(&mut a, 40);
-            let s = seg_a(&b1);
-            assert_eq!((s.payload.len(), s.header.flags & FIN), (1_000, 0));
-        }
-        assert_eq!(a.flight(), a.congestion.cwnd());
-        a.shutdown().unwrap();
-        let (next, window) = (a.snd_nxt, a.snd_wnd);
-        for closed_window in [0, a.flight()] {
-            a.snd_wnd = closed_window;
-            no_tx(&mut a, 50);
-            assert_eq!((a.fin_sequence, a.snd_nxt, a.state()), (None, next, State::Established));
-        }
-        a.snd_wnd = window;
-        a.prr = Some(Prr::new(a.rack.diagnostic_packet_counts().unacked));
-        assert_eq!(a.prr.unwrap().credit(), 0);
-        no_tx(&mut a, 50);
-        assert_eq!(a.prr.unwrap().credit(), 0);
-        a.prr = None;
-        let before = (a.now, a.rto_deadline, a.last_sent, a.fin_sent_at);
-        small_tx(&mut a, 50, 19);
-        assert_eq!(((a.now, a.rto_deadline, a.last_sent, a.fin_sent_at), a.fin_sequence, a.snd_nxt, a.state()), (before, None, next, State::Established));
-        let b1 = packet(&mut a, 50);
-        let fin = seg_a(&b1);
-        assert!(fin.payload.is_empty() && (fin.header.flags, fin.header.sequence, a.fin_sequence, a.snd_nxt, a.state(), a.congestion.cwnd()) == (FIN | ACK, next.0, Some(next), next.wrapping_add(1), State::FinWait1, 10_000));
+        for _ in 0..10 { let s = tx(&mut a, 40); assert_eq!((s.len(), s.flags() & FIN), (1_000, 0)); }
+        assert_eq!(a.flight(), a.congestion.cwnd()); a.shutdown().unwrap();
+        let (next, wnd) = (a.snd_nxt, a.snd_wnd);
+        for cw in [0, a.flight()] { a.snd_wnd = cw; no_tx(&mut a, 50); assert_eq!((a.fin_sequence, a.snd_nxt, a.state()), (None, next, State::Established)); }
+        a.snd_wnd = wnd; a.prr = Some(Prr::new(a.rack.diagnostic_packet_counts().unacked));
+        assert_eq!(a.prr.unwrap().credit(), 0); no_tx(&mut a, 50); assert_eq!(a.prr.unwrap().credit(), 0); a.prr = None;
+        small_noop(&mut a, 50, 19, |a| (a.now, a.rto_deadline, a.last_sent, a.fin_sent_at, a.fin_sequence, a.snd_nxt, a.state()));
+        let fin = tx(&mut a, 50);
+        assert!(fin.p.is_empty() && (fin.flags(), fin.seq(), a.fin_sequence, a.snd_nxt, a.state(), a.congestion.cwnd()) == (FIN | ACK, next.0, Some(next), s_add(next, 1), State::FinWait1, 10_000));
         no_tx(&mut a, 50);
     }
 }
@@ -6336,18 +4096,12 @@ fn standalone_fin_at_full_cwnd_preserves_window_prr_and_output_commit() {
 //# SND.WND <- SEG.WND, set SND.WL1 <- SEG.SEQ, and set SND.WL2 <- SEG.ACK.
 fn window_updates_order_by_sequence_then_ack() {
     for iss in [100, u32::MAX - 4] {
-        let (mut a, _) = pair(config(64, 8), iss);
-        a.write(b"abcdefgh").unwrap();
-        packet(&mut a, 40);
+        let (mut a, _) = pair(config(64, 8), iss); send_w(&mut a, 40, b"abcdefgh");
         let (seq, ack) = (a.receive.next(), a.snd_una);
-        for (i, (s, k, w, ok)) in [
-            (seq.wrapping_add(1), ack, 40, true), (seq.wrapping_add(1), ack, 41, true),
-            (seq.wrapping_add(1), ack.wrapping_add(1), 42, true), (seq.wrapping_add(1), ack, 43, false),
-            (seq, ack.wrapping_add(2), 44, false), (seq.wrapping_add(2), ack.wrapping_add(2), 45, true),
-        ].into_iter().enumerate() {
-            let before = (a.snd_wnd, a.wl1, a.wl2);
+        for (i, (so, ko, w, ok)) in [(1, 0, 40, true), (1, 0, 41, true), (1, 1, 42, true), (1, 0, 43, false), (0, 2, 44, false), (2, 2, 45, true)].into_iter().enumerate() {
+            let (s, k, b) = (s_add(seq, so), s_add(ack, ko), (a.snd_wnd, a.wl1, a.wl2));
             inject(&mut a, 50 + i as u64, s, k, ACK, w, b"");
-            assert_eq!((a.snd_wnd, a.wl1, a.wl2), if ok { (u32::from(w), s, k) } else { before });
+            assert_eq!((a.snd_wnd, a.wl1, a.wl2), if ok { (u32::from(w), s, k) } else { b });
         }
     }
 }
@@ -6366,20 +4120,17 @@ fn text_after_fin_is_ignored_in_closing_states() {
     for closing in [false, true] {
         let (mut a, mut b) = pair(config(64, 8), 100);
         if closing { a.shutdown().unwrap(); packet(&mut a, 40); }
-        b.write(b"last").unwrap();
-        b.shutdown().unwrap();
-        deliver(&mut b, &mut a, 50);
+        b.write(b"last").unwrap(); b.shutdown().unwrap(); deliver(&mut b, &mut a, 50);
         assert_eq!(a.state(), if closing { State::Closing } else { State::CloseWait });
         for step in 0..2 {
             a.take_events();
-            let (next, ack, state, total, urg) = (a.receive.next(), a.snd_una, a.state(), a.received_total, (a.rcv_up, a.urgent_remaining()));
+            let (next, ack, st, tot, urg) = (a.receive.next(), a.snd_una, a.state(), a.received_total, (a.rcv_up, a.urgent_remaining()));
             inject(&mut a, 60 + step * 20, next, ack, ACK | PSH | URG, 64, b"bad");
-            assert_eq!(((a.rcv_up, a.urgent_remaining()), a.state(), a.receive.next(), a.received_total, a.receive.readable()), (urg, state, next, total, if step == 0 { 4 } else { 0 }));
-            let ev = a.take_events();
-            assert!(!ev.readable && !ev.pushed);
+            assert_eq!(((a.rcv_up, a.urgent_remaining()), a.state(), a.receive.next(), a.received_total, a.receive.readable()), (urg, st, next, tot, if step == 0 { 4 } else { 0 }));
+            let ev = a.take_events(); assert!(!ev.readable && !ev.pushed);
             if step == 0 {
                 read_eq(&mut a, b"last");
-                if closing { let ack = a.snd_nxt; inject(&mut a, 70, next, ack, ACK, 64, b""); assert_eq!(a.state(), State::TimeWait); }
+                if closing { let k = a.snd_nxt; inject(&mut a, 70, next, k, ACK, 64, b""); assert_eq!(a.state(), State::TimeWait); }
                 else { a.shutdown().unwrap(); packet(&mut a, 70); assert_eq!(a.state(), State::LastAck); }
             }
             assert_eq!(a.read(&mut [0; 8]), Ok(0));
@@ -6401,22 +4152,12 @@ fn text_after_fin_is_ignored_in_closing_states() {
 fn handshake_data_backpressure_partial_reads_and_sequence_wrap() {
     let (mut a, mut b) = pair(config(8, 4), u32::MAX - 2);
     assert_eq!((a.write(b"abcdefghij"), a.write(b"i"), b.read(&mut [0; 1]), b.read(&mut [])), (Ok(8), Err(Error::WouldBlock), Err(Error::WouldBlock), Err(Error::InvalidArgument)));
-    deliver(&mut a, &mut b, 40);
-    assert!(!b.ack_pending && b.ack_deadline == Some(200_040));
-    deliver(&mut a, &mut b, 50);
-    assert!(b.ack_pending);
-    deliver(&mut b, &mut a, 60);
+    deliver(&mut a, &mut b, 40); assert!(!b.ack_pending && b.ack_deadline == Some(200_040));
+    deliver(&mut a, &mut b, 50); assert!(b.ack_pending); deliver(&mut b, &mut a, 60);
     assert_eq!((a.acknowledged(), a.take_events().acknowledged, a.write(b"ijkl")), (8, Some(8), Ok(4)));
-    read_eq(&mut b, b"ab");
-    assert!(!b.ack_pending);
-    read_eq(&mut b, b"cd");
-    assert!(!b.ack_pending);
-    read_eq(&mut b, b"efgh");
-    assert!(b.ack_pending);
-    deliver(&mut b, &mut a, 70);
-    deliver(&mut a, &mut b, 80);
-    read_eq(&mut b, b"ijkl");
-    assert_eq!(b.received_total, 12);
+    read_eq(&mut b, b"ab"); assert!(!b.ack_pending); read_eq(&mut b, b"cd"); assert!(!b.ack_pending);
+    read_eq(&mut b, b"efgh"); assert!(b.ack_pending);
+    deliver(&mut b, &mut a, 70); deliver(&mut a, &mut b, 80); read_eq(&mut b, b"ijkl"); assert_eq!(b.received_total, 12);
 }
 
 #[test]
@@ -6457,31 +4198,13 @@ fn handshake_data_backpressure_partial_reads_and_sequence_wrap() {
 //# second full-sized segment to arrive.
 fn delayed_ack_nagle_and_override_deadlines() {
     let (mut a, mut b) = pair(config(64, 4), 100);
-    a.write(b"abcd").unwrap();
-    deliver(&mut a, &mut b, 40);
-    no_tx(&mut a, 50);
-    no_tx(&mut b, 50);
-    b.timeout(200_040).unwrap();
-    deliver(&mut b, &mut a, 200_040);
-    a.write(b"e").unwrap();
-    deliver(&mut a, &mut b, 200_050);
-    a.write(b"f").unwrap();
-    no_tx(&mut a, 200_060);
-    a.timeout(700_050).unwrap();
-    no_tx(&mut a, 700_050);
-    a.set_nagle(false);
-    let b1 = packet(&mut a, 700_050);
-    assert_eq!(seg_a(&b1).payload, b"f");
-
-    let (mut a, _) = pair(config(64, 4), 100);
-    a.set_nagle(false);
-    let ack = a.snd_nxt;
-    ack_a(&mut a, 40, ack, 2);
-    a.write(b"abcdef").unwrap();
-    no_tx(&mut a, 50);
-    a.timeout(500_040).unwrap();
-    let b2 = packet(&mut a, 500_040);
-    assert_eq!(seg_a(&b2).payload, b"ab");
+    a.write(b"abcd").unwrap(); deliver(&mut a, &mut b, 40); no_tx(&mut a, 50); no_tx(&mut b, 50);
+    b.timeout(200_040).unwrap(); deliver(&mut b, &mut a, 200_040);
+    a.write(b"e").unwrap(); deliver(&mut a, &mut b, 200_050);
+    a.write(b"f").unwrap(); no_tx(&mut a, 200_060); a.timeout(700_050).unwrap(); no_tx(&mut a, 700_050);
+    a.set_nagle(false); assert_eq!(&tx(&mut a, 700_050).p[..], b"f");
+    let (mut a, _) = pair(config(64, 4), 100); a.set_nagle(false); ack_nxt(&mut a, 40, 2);
+    a.write(b"abcdef").unwrap(); no_tx(&mut a, 50); a.timeout(500_040).unwrap(); assert_eq!(&tx(&mut a, 500_040).p[..], b"ab");
 }
 
 #[test]
@@ -6490,22 +4213,14 @@ fn delayed_ack_nagle_and_override_deadlines() {
 //# A TCP implementation MUST support simultaneous open attempts (MUST- 10).
 fn simultaneous_open_and_lost_final_ack() {
     let cfg = config(64, 8);
-    let mut a = Connection::active(tuple(), cfg.clone(), 10, 0).unwrap();
-    let mut b = Connection::active(reverse(tuple()), cfg, 50, 0).unwrap();
-    let (a_syn, b_syn) = (packet(&mut a, 0), packet(&mut b, 0));
-    a.input(10, &seg_b(&b_syn)).unwrap();
-    b.input(10, &seg_a(&a_syn)).unwrap();
-    assert_eq!(a.state(), State::SynReceived);
-    let (a_sa, b_sa) = (packet(&mut a, 20), packet(&mut b, 20));
-    let (sa, sb) = (seg_a(&a_sa), seg_b(&b_sa));
-    assert_eq!((sa.header.sequence, sb.header.sequence, sa.header.flags, sb.header.flags), (10, 50, SYN | ACK | ECE, SYN | ACK | ECE));
-    a.input(30, &sb).unwrap();
-    b.input(30, &sa).unwrap();
+    let (mut a, mut b) = (Connection::active(tuple(), cfg.clone(), 10, 0).unwrap(), Connection::active(reverse(tuple()), cfg, 50, 0).unwrap());
+    let (as1, bs1) = (tx(&mut a, 0), tx(&mut b, 0));
+    in_pkt(&mut a, 10, &bs1); in_pkt(&mut b, 10, &as1); assert_eq!(a.state(), State::SynReceived);
+    let (sa, sb) = (tx(&mut a, 20), tx(&mut b, 20));
+    assert_eq!((sa.seq(), sb.seq(), sa.flags(), sb.flags()), (10, 50, SYN | ACK | ECE, SYN | ACK | ECE));
+    in_pkt(&mut a, 30, &sb); in_pkt(&mut b, 30, &sa);
     assert!(a.state() == State::Established && b.state() == State::Established && a.ecn_send() && b.ecn_send());
-    let _lost = packet(&mut a, 40);
-    a.input(50, &sb).unwrap();
-    let ack = packet(&mut a, 50);
-    assert_eq!((seg_a(&ack).header.flags, a.snd_nxt), (ACK, Seq(11)));
+    packet(&mut a, 40); in_pkt(&mut a, 50, &sb); assert_eq!((tx(&mut a, 50).flags(), a.snd_nxt), (ACK, Seq(11)));
 }
 
 //= https://www.rfc-editor.org/rfc/rfc9293#section-3.8.3
@@ -6533,28 +4248,20 @@ fn simultaneous_open_and_lost_final_ack() {
 //# connection aborted due to user timeout" in general and for any outstanding calls, delete
 //# the TCB, enter the CLOSED state, and return.
 fn syn_and_data_failures_warn_before_default_r2_expires() {
-    for handshake in [true, false] {
-        let cfg = config(64, 8);
-        assert!(cfg.user_timeout_us >= 100_000_000);
-        let mut a = if handshake { Connection::active(tuple(), cfg, 100, 0).unwrap() } else { pair(cfg, 100).0 };
-        a.take_events();
-        if !handshake { a.write(b"lost").unwrap(); }
-        let orig_b = packet(&mut a, 40);
-        let orig = seg_a(&orig_b);
-        for attempt in 0..3 {
-            let dl = a.rto_deadline.unwrap();
-            a.timeout(dl).unwrap();
-            assert_eq!((a.take_events().retransmission_warning, a.take_route_advice()), (attempt == 2, attempt == 2));
+    for hs in [true, false] {
+        let cfg = config(64, 8); assert!(cfg.user_timeout_us >= 100_000_000);
+        let mut a = if hs { Connection::active(tuple(), cfg, 100, 0).unwrap() } else { pair(cfg, 100).0 };
+        a.take_events(); if !hs { a.write(b"lost").unwrap(); }
+        let orig = tx(&mut a, 40);
+        for i in 0..3 {
+            let dl = fire_rto(&mut a);
+            assert_eq!((a.take_events().retransmission_warning, a.take_route_advice()), (i == 2, i == 2));
             assert_ne!(a.state(), State::Closed);
-            let rb = packet(&mut a, dl);
-            let r = seg_a(&rb);
-            assert_eq!((r.header.sequence, r.payload, r.header.flags & SYN), (orig.header.sequence, orig.payload, orig.header.flags & SYN));
+            let r = tx(&mut a, dl); assert_eq!((r.seq(), &r.p[..], r.flags() & SYN), (orig.seq(), &orig.p[..], orig.flags() & SYN));
         }
         let dl = a.user_deadline().unwrap();
-        a.timeout(dl - 1).unwrap();
-        assert_ne!(a.state(), State::Closed);
-        a.timeout(dl).unwrap();
-        assert_eq!(a.take_events().closed, Some(CloseReason::TimedOut));
+        a.timeout(dl - 1).unwrap(); assert_ne!(a.state(), State::Closed);
+        a.timeout(dl).unwrap(); assert_eq!(a.take_events().closed, Some(CloseReason::TimedOut));
     }
 }
 
@@ -6573,14 +4280,9 @@ fn syn_and_data_failures_warn_before_default_r2_expires() {
 //# Multiple SENDs are served in first come, first served order, so the TCP endpoint will
 //# queue those it cannot service immediately.
 fn successive_writes_coalesce_to_mss_and_push_the_final_segment() {
-    let (mut a, _) = pair(config(64, 8), 100);
-    a.set_nagle(false);
-    for bytes in [&b"ab"[..], &b"cdef"[..], &b"ghijk"[..]] { assert_eq!(a.write(bytes), Ok(bytes.len())); }
-    for expected in [&b"abcdefgh"[..], &b"ijk"[..]] {
-        let b1 = packet(&mut a, 40);
-        let s = seg_a(&b1);
-        assert!(s.payload == expected && s.header.flags & PSH != 0);
-    }
+    let (mut a, _) = pair(config(64, 8), 100); a.set_nagle(false);
+    for b in [&b"ab"[..], &b"cdef"[..], &b"ghijk"[..]] { assert_eq!(a.write(b), Ok(b.len())); }
+    for e in [&b"abcdefgh"[..], &b"ijk"[..]] { let s = tx(&mut a, 40); assert!(&s.p[..] == e && s.flags() & PSH != 0); }
     no_tx(&mut a, 40);
 }
 
@@ -6633,44 +4335,32 @@ fn successive_writes_coalesce_to_mss_and_push_the_final_segment() {
 //= reason=WS emits [NOP,3,3,local_scale], parser only accepts option length 3.
 //# Length: 3 bytes
 fn syn_option_layout_and_short_output_are_transactional() {
-    for (synack, scaling) in [(false, true), (true, false), (true, true)] {
-        for local_ts in [false, true] {
-            for peer_ts in [false, true] {
-                if !synack && peer_ts { continue; }
-                for (local_sack, peer_sack) in [(false, false), (false, true), (true, false), (true, true)] {
-                    let cfg = ConnectionConfig {
-                        ecn: false, receive_ip_payload_limit: 200, sack: local_sack, timestamps: local_ts,
-                        send_ip_payload_limit: match (local_ts, local_sack) { (true, true) => 44, (true, false) => 40, (false, true) => 32, (false, false) => 28 },
-                        ..config(131072, 300)
-                    };
-                    let mut c = if synack {
-                        let mut opts = vec![2, 4, 1, 44];
-                        if peer_sack { opts.extend_from_slice(&[1, 1, 4, 2]); }
-                        if scaling { opts.extend_from_slice(&[1, 3, 3, 7]); }
-                        if peer_ts { opts.extend_from_slice(&[1, 1, 8, 10, 0, 0, 0, 2, 0, 0, 0, 0]); }
-                        let (mut input, m) = ([0; 60], ip(reverse(tuple())));
-                        let n = wire::encode(m, hdr_b(900, 0, SYN, 65535), &opts, &[], &mut input).unwrap();
-                        Connection::passive(tuple(), cfg, 100, 3_000, &wire::parse(m, &input[..n]).unwrap()).unwrap()
+    for (sa, sc) in [(false, true), (true, false), (true, true)] {
+        for lts in [false, true] {
+            for pts in [false, true] {
+                if !sa && pts { continue; }
+                for (ls, ps) in [(false, false), (false, true), (true, false), (true, true)] {
+                    let cfg = ConnectionConfig { ecn: false, receive_ip_payload_limit: 200, sack: ls, timestamps: lts, send_ip_payload_limit: match (lts, ls) { (true, true) => 44, (true, false) => 40, (false, true) => 32, (false, false) => 28 }, ..config(131072, 300) };
+                    let mut c = if sa {
+                        let mut o = vec![2, 4, 1, 44];
+                        if ps { o.extend_from_slice(&[1, 1, 4, 2]); }
+                        if sc { o.extend_from_slice(&[1, 3, 3, 7]); }
+                        if pts { o.extend_from_slice(&[1, 1, 8, 10, 0, 0, 0, 2, 0, 0, 0, 0]); }
+                        let (mut inp, m) = ([0; 60], ip(reverse(tuple())));
+                        let n = wire::encode(m, hdr_b(900, 0, SYN, 65535), &o, &[], &mut inp).unwrap();
+                        Connection::passive(tuple(), cfg, 100, 3_000, &wire::parse(m, &inp[..n]).unwrap()).unwrap()
                     } else { Connection::active(tuple(), cfg, 100, 3_000).unwrap() };
-                    let (timestamps, sack_offer) = (local_ts && (!synack || peer_ts), local_sack && (!synack || peer_sack));
-                    let mut expected = vec![2, 4, 0, 180];
-                    if timestamps {
-                        expected.extend_from_slice(if sack_offer { &[4, 2, 8, 10] } else { &[1, 1, 8, 10] });
-                        expected.extend_from_slice(&[0, 0, 0, 4, 0, 0, 0, if synack { 2 } else { 0 }]);
-                    } else if sack_offer { expected.extend_from_slice(&[1, 1, 4, 2]); }
-                    if scaling { expected.extend_from_slice(&[1, 3, 3, 2]); }
-                    let size = 20 + expected.len();
-                    let snap = |c: &Connection| (c.now, c.snd_nxt, c.last_sent, c.last_ack_sent, c.advertised_edge, c.ts_recent, c.last_timestamp_sent_at, c.sample, c.next_deadline(), c.syn_pending, (c.ack_pending, c.sack_receive, c.sack_send, c.timestamps, c.scaling, c.state));
+                    let (ts, so) = (lts && (!sa || pts), ls && (!sa || ps));
+                    let mut exp = vec![2, 4, 0, 180];
+                    if ts { exp.extend_from_slice(if so { &[4, 2, 8, 10] } else { &[1, 1, 8, 10] }); exp.extend_from_slice(&[0, 0, 0, 4, 0, 0, 0, if sa { 2 } else { 0 }]); }
+                    else if so { exp.extend_from_slice(&[1, 1, 4, 2]); }
+                    if sc { exp.extend_from_slice(&[1, 3, 3, 2]); }
+                    let (sz, snap) = (20 + exp.len(), |c: &Connection| (c.now, c.snd_nxt, c.last_sent, c.last_ack_sent, c.advertised_edge, c.ts_recent, c.last_timestamp_sent_at, c.sample, c.next_deadline(), c.syn_pending, (c.ack_pending, c.sack_receive, c.sack_send, c.timestamps, c.scaling, c.state)));
                     let before = snap(&c);
-                    for len in 0..size {
-                        let mut short = vec![0xa5; len];
-                        assert_eq!(c.transmit(4_000, &mut short), Err(Error::OutputTooSmall));
-                        assert!(short.iter().all(|&b| b == 0xa5) && snap(&c) == before);
-                    }
-                    let mut out = vec![0; size];
-                    assert_eq!(c.transmit(4_000, &mut out), Ok(Some(size)));
+                    for len in 0..sz { let mut s = vec![0xa5; len]; assert_eq!(c.transmit(4_000, &mut s), Err(Error::OutputTooSmall)); assert!(s.iter().all(|&b| b == 0xa5) && snap(&c) == before); }
+                    let mut out = vec![0; sz]; assert_eq!(c.transmit(4_000, &mut out), Ok(Some(sz)));
                     let s = seg_a(&out);
-                    assert_eq!((s.raw_options, s.header.flags, s.header.window, s.options.mss, s.options.window_scale, s.options.timestamps, s.options.sack_permitted, c.sack_receive), (expected.as_slice(), SYN | if synack { ACK } else { 0 }, 65535, Some(180), scaling.then_some(2), timestamps.then_some((4, if synack { 2 } else { 0 })), sack_offer, sack_offer));
+                    assert_eq!((s.raw_options, s.header.flags, s.header.window, s.options.mss, s.options.window_scale, s.options.timestamps, s.options.sack_permitted, c.sack_receive), (exp.as_slice(), SYN | if sa { ACK } else { 0 }, 65535, Some(180), sc.then_some(2), ts.then_some((4, if sa { 2 } else { 0 })), so, so));
                     assert!(s.payload.is_empty() && !c.syn_pending);
                 }
             }
@@ -6681,26 +4371,17 @@ fn syn_option_layout_and_short_output_are_transactional() {
 #[test]
 fn output_small_and_none_do_not_commit_protocol_state() {
     let mut a = Connection::active(tuple(), config(64, 8), 42, 0).unwrap();
-    let before = (a.snd_nxt, a.next_deadline(), a.now, a.advertised_edge);
-    small_tx(&mut a, 100, 27);
-    assert!(a.syn_pending && (a.snd_nxt, a.next_deadline(), a.now, a.advertised_edge) == before);
-    assert_eq!(a.write(b"queued"), Ok(6));
-    let b1 = packet(&mut a, 100);
-    assert!(seg_a(&b1).payload.is_empty());
-    let before = (a.snd_nxt, a.next_deadline(), a.now);
-    no_tx(&mut a, 200);
-    assert_eq!((a.snd_nxt, a.next_deadline(), a.now), before);
+    small_noop(&mut a, 100, 27, |a| (a.syn_pending, a.snd_nxt, a.next_deadline(), a.now, a.advertised_edge));
+    assert_eq!(a.write(b"queued"), Ok(6)); assert!(tx(&mut a, 100).p.is_empty());
+    let b = (a.snd_nxt, a.next_deadline(), a.now); no_tx(&mut a, 200); assert_eq!((a.snd_nxt, a.next_deadline(), a.now), b);
     //= https://www.rfc-editor.org/rfc/rfc7323#section-5.4
     //= type=test
     //= reason=Every input/transmit checks nondecreasing Instant, TSval derived by fixed selected local tick scaling (default milliseconds) modulo2^32; repeated Instant intentionally repeats TSval. Physical rate/precision remain caller obligations; endpoint timestamp half-range gap checks are separate.
     //# The PAWS mechanism also puts a strong monotonicity requirement on the
     //# sender's timestamp clock.
     assert_eq!(a.transmit(99, &mut [0; 128]), Err(Error::TimeWentBackwards));
-    let (mut a, _) = pair(config(64, 8), 42);
-    a.write(b"data").unwrap();
-    let before = (a.snd_nxt, a.next_deadline(), a.now, a.advertised_edge);
-    small_tx(&mut a, 100, 23);
-    assert_eq!((a.snd_nxt, a.next_deadline(), a.now, a.advertised_edge), before);
+    let (mut a, _) = pair(config(64, 8), 42); a.write(b"data").unwrap();
+    small_noop(&mut a, 100, 23, |a| (a.snd_nxt, a.next_deadline(), a.now, a.advertised_edge));
 }
 
 #[test]
@@ -6756,43 +4437,22 @@ fn output_small_and_none_do_not_commit_protocol_state() {
 //# value of RTO after the doubling operation outlined in 5.5).
 fn retransmission_uses_partial_ack_base_and_never_sends_unsent_tail() {
     let (mut a, mut b) = pair(config(64, 8), u32::MAX - 4);
-    a.set_nagle(false);
-    a.write(b"abcdefghijk").unwrap();
-    let _lost = packet(&mut a, 40);
-    let ack = a.send_base.wrapping_add(3);
-    ack_a(&mut a, 50, ack, 64);
-    let high = a.snd_nxt;
-    assert_eq!((a.acknowledged(), a.rto_deadline), (3, Some(50 + a.rto())));
-    ack_a(&mut a, 60, ack, 64);
-    let dl = a.rto_deadline.unwrap();
-    assert_eq!(dl, 50 + a.rto());
-    a.timeout(dl - 1).unwrap();
-    assert!(!a.retx_pending);
-    a.timeout(dl).unwrap();
-    assert!(a.retx_pending && a.snd_nxt == high);
-    let before = a.next_deadline();
-    small_tx(&mut a, dl, 24);
-    assert!(a.retx_pending && a.next_deadline() == before);
-    let b1 = packet(&mut a, dl);
-    let r = seg_a(&b1);
-    assert_eq!((r.header.sequence, r.payload, a.snd_nxt, a.sample.is_none()), (ack.0, &b"defgh"[..], high, true));
+    a.set_nagle(false); send_w(&mut a, 40, b"abcdefghijk");
+    let ack = s_add(a.send_base, 3); ack_a(&mut a, 50, ack, 64);
+    let high = a.snd_nxt; assert_eq!((a.acknowledged(), a.rto_deadline), (3, Some(50 + a.rto())));
+    ack_a(&mut a, 60, ack, 64); let dl = a.rto_deadline.unwrap(); assert_eq!(dl, 50 + a.rto());
+    a.timeout(dl - 1).unwrap(); assert!(!a.retx_pending);
+    a.timeout(dl).unwrap(); assert!(a.retx_pending && a.snd_nxt == high);
+    small_noop(&mut a, dl, 24, |a| (a.retx_pending, a.next_deadline()));
+    let r = tx(&mut a, dl);
+    assert_eq!((r.seq(), &r.p[..], a.snd_nxt, a.sample.is_none()), (ack.0, &b"defgh"[..], high, true));
     assert!(a.rto() >= 2_000_000 && a.rto_deadline == Some(dl + a.rto()));
-    let (interval, second) = (a.rto(), dl + a.rto());
-    a.timeout(second - 1).unwrap();
-    let fresh = packet(&mut a, second - 1);
-    assert_eq!((seg_a(&fresh).header.sequence, seg_a(&fresh).payload, a.rto_deadline, a.retx_pending), (high.0, &b"ijk"[..], Some(second), false));
-    a.timeout(second).unwrap();
-    let b2 = packet(&mut a, second);
-    assert_eq!((seg_a(&b2).header.sequence, seg_a(&b2).payload, second - dl, a.rto_deadline), (ack.0, &b"defgh"[..], interval, Some(second + a.rto())));
-
-    let (mut c, mut d) = pair(config(64, 8), 100);
-    c.write(b"lost").unwrap();
-    let _lost = packet(&mut c, 40);
-    let dl = c.rto_deadline.unwrap();
-    c.timeout(dl).unwrap();
-    deliver(&mut c, &mut d, dl);
-    d.timeout(dl + 200_000).unwrap();
-    deliver(&mut d, &mut c, dl + 200_000);
+    let (iv, s2) = (a.rto(), dl + a.rto()); a.timeout(s2 - 1).unwrap();
+    let fr = tx(&mut a, s2 - 1); assert_eq!((fr.seq(), &fr.p[..], a.rto_deadline, a.retx_pending), (high.0, &b"ijk"[..], Some(s2), false));
+    a.timeout(s2).unwrap(); let r2 = tx(&mut a, s2);
+    assert_eq!((r2.seq(), &r2.p[..], s2 - dl, a.rto_deadline), (ack.0, &b"defgh"[..], iv, Some(s2 + a.rto())));
+    let (mut c, mut d) = pair(config(64, 8), 100); send_w(&mut c, 40, b"lost");
+    let dl = fire_rto(&mut c); deliver(&mut c, &mut d, dl); d.timeout(dl + 200_000).unwrap(); deliver(&mut d, &mut c, dl + 200_000);
     assert_eq!((c.acknowledged(), c.rto_deadline, d.read(&mut [0; 4]), b.read(&mut [0; 1])), (4, None, Ok(4), Err(Error::WouldBlock)));
 }
 
@@ -6829,30 +4489,19 @@ fn retransmission_uses_partial_ack_base_and_never_sends_unsent_tail() {
 //# the FIN. Note that FIN implies PUSH for any segment text not yet delivered to the user.
 fn fin_half_close_time_wait_and_duplicate_fin_restart() {
     let (mut a, mut b) = pair(config(64, 8), 100);
-    a.write(b"last").unwrap();
-    a.shutdown().unwrap();
-    assert_eq!(a.write(b"no"), Err(Error::InvalidState));
+    a.write(b"last").unwrap(); a.shutdown().unwrap(); assert_eq!(a.write(b"no"), Err(Error::InvalidState));
     deliver(&mut a, &mut b, 40);
     assert_eq!((a.state(), a.write(b"no"), a.send.len(), b.state()), (State::FinWait1, Err(Error::InvalidState), 4, State::CloseWait));
-    let ev = b.take_events();
-    assert!(ev.readable && ev.half_closed && (b.read(&mut [0; 8]), b.read(&mut [0; 8])) == (Ok(4), Ok(0)));
-    deliver(&mut b, &mut a, 50);
-    assert_eq!((a.state(), a.write(b"no"), a.send.len()), (State::FinWait2, Err(Error::InvalidState), 0));
-    b.write(b"reply").unwrap();
-    b.shutdown().unwrap();
-    let fin = deliver(&mut b, &mut a, 60);
+    let ev = b.take_events(); assert!(ev.readable && ev.half_closed && (b.read(&mut [0; 8]), b.read(&mut [0; 8])) == (Ok(4), Ok(0)));
+    deliver(&mut b, &mut a, 50); assert_eq!((a.state(), a.write(b"no"), a.send.len()), (State::FinWait2, Err(Error::InvalidState), 0));
+    b.write(b"reply").unwrap(); b.shutdown().unwrap(); let fin = del_p(&mut b, &mut a, 60);
     assert_eq!((b.state(), b.write(b"no"), b.send.len(), a.state(), a.write(b"no"), a.send.len(), a.take_events().closed), (State::LastAck, Err(Error::InvalidState), 5, State::TimeWait, Err(Error::InvalidState), 0, Some(CloseReason::Normal)));
-    let deadline = a.next_deadline().unwrap();
-    a.input(70, &seg_b(&fin)).unwrap();
-    assert_eq!((deadline, a.next_deadline()), (60 + 120_000_000, Some(70 + 120_000_000)));
-    deliver(&mut a, &mut b, 80);
-    assert_eq!((b.state(), b.close_reason(), b.next_deadline()), (State::Closed, Some(CloseReason::Normal), None));
-    no_tx(&mut b, 80);
-    assert_eq!((a.read(&mut [0; 8]), a.read(&mut [0; 8])), (Ok(5), Ok(0)));
-    a.timeout(deadline).unwrap();
-    assert_eq!(a.state(), State::TimeWait);
-    a.timeout(a.next_deadline().unwrap()).unwrap();
-    assert_eq!(a.state(), State::Closed);
+    let dl = a.next_deadline().unwrap(); in_pkt(&mut a, 70, &fin);
+    assert_eq!((dl, a.next_deadline()), (60 + 120_000_000, Some(70 + 120_000_000)));
+    deliver(&mut a, &mut b, 80); assert_eq!((b.state(), b.close_reason(), b.next_deadline()), (State::Closed, Some(CloseReason::Normal), None));
+    no_tx(&mut b, 80); assert_eq!((a.read(&mut [0; 8]), a.read(&mut [0; 8])), (Ok(5), Ok(0)));
+    a.timeout(dl).unwrap(); assert_eq!(a.state(), State::TimeWait);
+    fire_dl(&mut a); assert_eq!(a.state(), State::Closed);
 }
 
 #[test]
@@ -6866,23 +4515,13 @@ fn fin_half_close_time_wait_and_duplicate_fin_restart() {
 //# If our FIN has been ACKed (perhaps in this segment), then enter TIME-WAIT, start the
 //# time-wait timer, turn off the other timers; otherwise, enter the CLOSING state.
 fn simultaneous_close_and_fin_retransmission() {
-    let (mut a, mut b) = pair(config(64, 8), 100);
-    a.shutdown().unwrap(); b.shutdown().unwrap();
-    let (af, bf) = (packet(&mut a, 40), packet(&mut b, 40));
-    a.input(50, &seg_b(&bf)).unwrap(); b.input(50, &seg_a(&af)).unwrap();
+    let (mut a, mut b) = pair(config(64, 8), 100); a.shutdown().unwrap(); b.shutdown().unwrap();
+    let (af, bf) = (tx(&mut a, 40), tx(&mut b, 40)); in_pkt(&mut a, 50, &bf); in_pkt(&mut b, 50, &af);
     assert_eq!((a.state(), b.state(), a.write(b"no"), a.send.len()), (State::Closing, State::Closing, Err(Error::InvalidState), 0));
-    let una = a.snd_una;
-    ack_a(&mut a, 55, una, 64);
-    assert_eq!((a.state(), a.time_wait_deadline), (State::Closing, None));
-    let _lost = packet(&mut b, 60);
-    deliver(&mut a, &mut b, 60);
-    assert_eq!(b.state(), State::TimeWait);
-    let dl = a.rto_deadline.unwrap();
-    a.timeout(dl).unwrap();
-    let fin = deliver(&mut a, &mut b, dl);
-    assert_ne!(seg_a(&fin).header.flags & FIN, 0);
-    deliver(&mut b, &mut a, dl);
-    assert_eq!(a.state(), State::TimeWait);
+    ack_una(&mut a, 55, 64); assert_eq!((a.state(), a.time_wait_deadline), (State::Closing, None));
+    packet(&mut b, 60); deliver(&mut a, &mut b, 60); assert_eq!(b.state(), State::TimeWait);
+    let dl = fire_rto(&mut a); assert_ne!(del_p(&mut a, &mut b, dl).flags() & FIN, 0);
+    deliver(&mut b, &mut a, dl); assert_eq!(a.state(), State::TimeWait);
 }
 
 #[test]
@@ -6891,33 +4530,17 @@ fn simultaneous_close_and_fin_retransmission() {
 //# if the ACK acknowledges our FIN, then enter the TIME-WAIT state;
 //# otherwise, ignore the segment.
 fn closing_enters_time_wait_without_second_ack() {
-    let (mut a, mut b) = pair(config(64, 8), 100);
-    a.shutdown().unwrap(); b.shutdown().unwrap();
-    let (af, bf) = (packet(&mut a, 40), packet(&mut b, 40));
-    a.input(50, &seg_b(&bf)).unwrap(); b.input(50, &seg_a(&af)).unwrap();
+    let (mut a, mut b) = pair(config(64, 8), 100); a.shutdown().unwrap(); b.shutdown().unwrap();
+    let (af, bf) = (tx(&mut a, 40), tx(&mut b, 40)); in_pkt(&mut a, 50, &bf); in_pkt(&mut b, 50, &af);
     assert_eq!((a.state(), b.state()), (State::Closing, State::Closing));
-    let (a_ack, b_ack) = (packet(&mut a, 50), packet(&mut b, 50));
-    assert!(seg_a(&a_ack).header.flags == ACK && seg_a(&a_ack).payload.is_empty() && seg_b(&b_ack).header.flags == ACK && seg_b(&b_ack).payload.is_empty());
-    no_tx(&mut a, 50); no_tx(&mut b, 50);
-    a.input(60, &seg_b(&b_ack)).unwrap(); b.input(60, &seg_a(&a_ack)).unwrap();
-    assert_eq!((a.state(), b.state()), (State::TimeWait, State::TimeWait));
-    no_tx(&mut a, 60); no_tx(&mut b, 60);
-}
-
-#[test]
-fn fin_wait2_fin_enters_time_wait_with_one_ack() {
+    let (aa, ba) = (tx(&mut a, 50), tx(&mut b, 50));
+    assert!(aa.flags() == ACK && aa.p.is_empty() && ba.flags() == ACK && ba.p.is_empty());
+    no_tx(&mut a, 50); no_tx(&mut b, 50); in_pkt(&mut a, 60, &ba); in_pkt(&mut b, 60, &aa);
+    assert_eq!((a.state(), b.state()), (State::TimeWait, State::TimeWait)); no_tx(&mut a, 60); no_tx(&mut b, 60);
     let (mut a, mut b) = pair(config(64, 8), 100);
-    a.shutdown().unwrap();
-    deliver(&mut a, &mut b, 40);
-    deliver(&mut b, &mut a, 50);
-    assert_eq!(a.state(), State::FinWait2);
-    b.shutdown().unwrap();
-    let fin_b = deliver(&mut b, &mut a, 60);
-    assert_eq!(a.state(), State::TimeWait);
-    let ack_b = packet(&mut a, 60);
-    let (ack, fin) = (seg_a(&ack_b), seg_b(&fin_b));
-    assert_eq!((fin.header.flags & FIN, ack.header.flags, ack.header.acknowledgment), (FIN, ACK, fin.header.sequence.wrapping_add(1)));
-    no_tx(&mut a, 60);
+    a.shutdown().unwrap(); deliver(&mut a, &mut b, 40); deliver(&mut b, &mut a, 50); assert_eq!(a.state(), State::FinWait2);
+    b.shutdown().unwrap(); let fin = del_p(&mut b, &mut a, 60); assert_eq!(a.state(), State::TimeWait);
+    let ack = tx(&mut a, 60); assert_eq!((fin.flags() & FIN, ack.flags(), ack.ack()), (FIN, ACK, fin.seq().wrapping_add(1))); no_tx(&mut a, 60);
 }
 
 #[test]
@@ -6938,26 +4561,17 @@ fn fin_wait2_fin_enters_time_wait_with_one_ack() {
 //= reason=ACK-only/text without SYN cannot establish a SYN-SENT connection.
 //# Fifth, if neither of the SYN or RST bits is set, then drop the segment and return.
 fn invalid_ack_reset_and_unsynchronized_text_are_not_processed() {
-    let (mut a, _) = pair(config(64, 8), 100);
-    a.write(b"retained").unwrap();
-    packet(&mut a, 40);
+    let (mut a, _) = pair(config(64, 8), 100); send_w(&mut a, 40, b"retained");
     let (next, high) = (a.receive.next(), a.snd_nxt);
-    inject(&mut a, 50, next, high.wrapping_add(1), ACK, 0, b"bad");
-    assert_eq!((a.send.len(), a.receive.readable(), a.snd_wnd), (8, 0, 64));
-    packet(&mut a, 55);
-    inject(&mut a, 60, next, high, FIN | PSH, 0, b"bad");
+    inject(&mut a, 50, next, s_add(high, 1), ACK, 0, b"bad"); assert_eq!((a.send.len(), a.receive.readable(), a.snd_wnd), (8, 0, 64));
+    packet(&mut a, 55); inject(&mut a, 60, next, high, FIN | PSH, 0, b"bad");
     assert!(!a.events_pending() && (a.receive.readable(), a.receive.next(), a.state(), a.send.len(), a.snd_wnd) == (0, next, State::Established, 8, 64));
-    no_tx(&mut a, 60);
-    inject(&mut a, 70, next.wrapping_add(64), high, RST | ACK, 0, b"");
-    assert!(a.state() == State::Established && !a.ack_pending);
-    inject(&mut a, 80, next.wrapping_add(1), high, RST | ACK, 0, b"rejected");
+    no_tx(&mut a, 60); inject(&mut a, 70, s_add(next, 64), high, RST | ACK, 0, b""); assert!(a.state() == State::Established && !a.ack_pending);
+    inject(&mut a, 80, s_add(next, 1), high, RST | ACK, 0, b"rejected");
     assert!(a.challenge_ack_pending && (a.state(), a.receive.readable(), a.receive.next(), a.send.len()) == (State::Established, 0, next, 8));
-    let r1 = packet(&mut a, 80);
-    assert_eq!((seg_a(&r1).header.flags, seg_a(&r1).header.acknowledgment), (ACK, next.0));
-    inject(&mut a, 85, next, high, ACK, 64, b"x");
-    read_eq(&mut a, b"x");
-    let next = a.receive.next();
-    inject(&mut a, 90, next, high.wrapping_add(999), RST | ACK, 0, b"");
+    let r1 = tx(&mut a, 80); assert_eq!((r1.flags(), r1.ack()), (ACK, next.0));
+    inject(&mut a, 85, next, high, ACK, 64, b"x"); read_eq(&mut a, b"x");
+    let next = a.receive.next(); inject(&mut a, 90, next, s_add(high, 999), RST | ACK, 0, b"");
     assert_eq!((a.close_reason(), a.state()), (Some(CloseReason::Reset), State::Closed));
 }
 
@@ -7002,33 +4616,24 @@ fn invalid_ack_reset_and_unsynchronized_text_are_not_processed() {
 // Actor/condition: TCP endpoint; SYN-SENT reset validation.
 fn syn_sent_resets_require_ack_and_abort_outputs_once() {
     for iss in [100u32, u32::MAX] {
-        for sequence in [0, 0x1234_5678, u32::MAX] {
-            let mut a = Connection::active(tuple(), config(64, 8), iss, 0).unwrap();
-            packet(&mut a, 0);
-            for (flags, ack) in [(RST, iss.wrapping_add(1)), (RST | ACK, iss), (RST | ACK, iss.wrapping_add(2))] {
-                inject(&mut a, 10, Seq(sequence), Seq(ack), flags, 0, b"");
-                assert_eq!(a.state(), State::SynSent);
-                no_tx(&mut a, 10);
+        for seq in [0, 0x1234_5678, u32::MAX] {
+            let mut a = Connection::active(tuple(), config(64, 8), iss, 0).unwrap(); packet(&mut a, 0);
+            for (f, k) in [(RST, iss.wrapping_add(1)), (RST | ACK, iss), (RST | ACK, iss.wrapping_add(2))] {
+                inject(&mut a, 10, Seq(seq), Seq(k), f, 0, b""); assert_eq!(a.state(), State::SynSent); no_tx(&mut a, 10);
             }
-            for ack in [iss.wrapping_sub(1), iss, iss.wrapping_add(2)] {
-                inject(&mut a, 15, Seq(sequence), Seq(ack), SYN | ACK, 64, b"bad");
-                let b1 = packet(&mut a, 15);
-                let r = seg_a(&b1);
-                assert!(r.payload.is_empty() && !a.events_pending() && (r.header.flags, r.header.sequence, a.state(), a.snd_una, a.snd_nxt, a.irs, a.receive.readable()) == (RST, ack, State::SynSent, Seq(iss), Seq(iss.wrapping_add(1)), None, 0));
+            for k in [iss.wrapping_sub(1), iss, iss.wrapping_add(2)] {
+                inject(&mut a, 15, Seq(seq), Seq(k), SYN | ACK, 64, b"bad");
+                let r = tx(&mut a, 15);
+                assert!(r.p.is_empty() && !a.events_pending() && (r.flags(), r.seq(), a.state(), a.snd_una, a.snd_nxt, a.irs, a.receive.readable()) == (RST, k, State::SynSent, Seq(iss), Seq(iss.wrapping_add(1)), None, 0));
                 no_tx(&mut a, 15);
             }
-            inject(&mut a, 20, Seq(sequence), Seq(iss.wrapping_add(1)), RST | ACK, 0, b"");
-            assert_eq!((a.state(), a.close_reason()), (State::Closed, Some(CloseReason::Reset)));
-            no_tx(&mut a, 20);
+            inject(&mut a, 20, Seq(seq), Seq(iss.wrapping_add(1)), RST | ACK, 0, b"");
+            assert_eq!((a.state(), a.close_reason()), (State::Closed, Some(CloseReason::Reset))); no_tx(&mut a, 20);
         }
     }
-    let (mut a, mut b) = pair(config(64, 8), 100);
-    a.abort();
+    let (mut a, mut b) = pair(config(64, 8), 100); a.abort();
     assert_eq!((a.state(), a.close_reason()), (State::Closed, Some(CloseReason::Aborted)));
-    small_tx(&mut a, 40, 1);
-    deliver(&mut a, &mut b, 40);
-    assert_eq!(b.close_reason(), Some(CloseReason::Reset));
-    no_tx(&mut a, 50);
+    small_tx(&mut a, 40, 1); deliver(&mut a, &mut b, 40); assert_eq!(b.close_reason(), Some(CloseReason::Reset)); no_tx(&mut a, 50);
 }
 
 #[test]
@@ -7059,45 +4664,12 @@ fn syn_sent_resets_require_ack_and_abort_outputs_once() {
 //# needs to be able to continue uninterrupted over the same TCP connection.
 fn zero_window_probe_recovers_lost_update_and_responsive_peer_survives() {
     let (mut a, mut b) = pair(ConnectionConfig { user_timeout_us: 5_000_000, ..config(4, 4) }, 100);
-    a.write(b"abcd").unwrap();
-    deliver(&mut a, &mut b, 40);
-    deliver(&mut b, &mut a, 50);
-    assert_eq!(a.snd_wnd, 0);
-    a.write(b"efgh").unwrap();
-    for _ in 0..3 {
-        let when = a.loss_timer.unwrap().1;
-        a.timeout(when).unwrap();
-        deliver(&mut a, &mut b, when);
-        deliver(&mut b, &mut a, when);
-        assert_eq!(a.state(), State::Established);
-    }
-    assert_eq!(b.read(&mut [0; 4]), Ok(4));
-    let _lost = packet(&mut b, a.now + 10);
-    let when = a.loss_timer.unwrap().1;
-    assert_eq!(a.user_deadline(), None);
-    a.timeout(when).unwrap();
-    deliver(&mut a, &mut b, when);
-    b.timeout(when + 200_000).unwrap();
-    deliver(&mut b, &mut a, when + 200_000);
-    assert!(a.snd_wnd > 0);
-    a.set_nagle(false);
-    deliver(&mut a, &mut b, when + 200_010);
-    assert_eq!(b.read(&mut [0; 4]), Ok(4));
-}
-
-#[test]
-fn freed_receive_credit_is_not_accepted_until_advertised() {
-    let (mut a, mut b) = pair(config(4, 4), 100);
-    a.write(b"abcd").unwrap();
-    deliver(&mut a, &mut b, 40);
-    deliver(&mut b, &mut a, 50);
-    assert_eq!(b.read(&mut [0; 4]), Ok(4));
-    let (next, ack) = (b.receive.next(), b.snd_nxt);
-    inject(&mut b, 60, next, ack, ACK, 4, b"X");
-    assert_eq!(b.receive.readable(), 0);
-    packet(&mut b, 70);
-    inject(&mut b, 80, next, ack, ACK, 4, b"X");
-    assert_eq!(b.receive.readable(), 1);
+    a.write(b"abcd").unwrap(); deliver(&mut a, &mut b, 40); deliver(&mut b, &mut a, 50);
+    assert_eq!(a.snd_wnd, 0); a.write(b"efgh").unwrap();
+    for _ in 0..3 { let w = fire_loss(&mut a); deliver(&mut a, &mut b, w); deliver(&mut b, &mut a, w); assert_eq!(a.state(), State::Established); }
+    assert_eq!(b.read(&mut [0; 4]), Ok(4)); packet(&mut b, a.now + 10); assert_eq!(a.user_deadline(), None);
+    let w = fire_loss(&mut a); deliver(&mut a, &mut b, w); b.timeout(w + 200_000).unwrap(); deliver(&mut b, &mut a, w + 200_000);
+    assert!(a.snd_wnd > 0); a.set_nagle(false); deliver(&mut a, &mut b, w + 200_010); assert_eq!(b.read(&mut [0; 4]), Ok(4));
 }
 
 #[test]
@@ -7107,16 +4679,12 @@ fn freed_receive_credit_is_not_accepted_until_advertised() {
 //# whose ACK value doesn't satisfy the above condition MUST be
 //# discarded and an ACK sent back.
 fn passive_handshake_applies_blind_ack_check_before_state_specific_reset() {
-    let mut active = Connection::active(tuple(), config(64, 8), 100, 0).unwrap();
-    let syn_b = packet(&mut active, 0);
-    let mut passive = Connection::passive(reverse(tuple()), config(64, 8), 200, 0, &seg_a(&syn_b)).unwrap();
-    packet(&mut passive, 0);
-    inject(&mut passive, 1, Seq(101), Seq(202), ACK, 64, &[]);
-    let r1 = packet(&mut passive, 1);
-    assert_eq!((seg_b(&r1).header.flags, seg_b(&r1).header.sequence, passive.state()), (ACK, 201, State::SynReceived));
-    inject(&mut passive, 2, Seq(101), Seq(200), ACK, 64, &[]);
-    let r2 = packet(&mut passive, 2);
-    assert_eq!((seg_b(&r2).header.flags, seg_b(&r2).header.sequence), (RST, 200));
+    let mut act = Connection::active(tuple(), config(64, 8), 100, 0).unwrap();
+    let mut pas = Connection::passive(reverse(tuple()), config(64, 8), 200, 0, &seg_a(&packet(&mut act, 0))).unwrap();
+    packet(&mut pas, 0); inject(&mut pas, 1, Seq(101), Seq(202), ACK, 64, &[]);
+    let r1 = tx(&mut pas, 1); assert_eq!((r1.flags(), r1.seq(), pas.state()), (ACK, 201, State::SynReceived));
+    inject(&mut pas, 2, Seq(101), Seq(200), ACK, 64, &[]);
+    let r2 = tx(&mut pas, 2); assert_eq!((r2.flags(), r2.seq()), (RST, 200));
 }
 
 #[test]
@@ -7125,13 +4693,10 @@ fn passive_handshake_applies_blind_ack_check_before_state_specific_reset() {
 //# The urgent pointer MUST point to the sequence number of the octet following the
 //# urgent data (MUST-62).
 fn zero_urgent_offset_can_advance_the_stream_urgent_mark() {
-    let (_, mut receiver) = pair(config(64, 4), 100);
-    receiver.take_events();
-    let sequence = receiver.receive.next().wrapping_add(2);
-    let ack = receiver.snd_nxt;
-    inject(&mut receiver, 40, sequence, ack, ACK | URG, 64, &[]);
-    assert_eq!(receiver.urgent_remaining(), 2);
-    assert_eq!(receiver.take_events().urgent, Some(2));
+    let (_, mut r) = pair(config(64, 4), 100); r.take_events();
+    let (s, k) = (s_add(r.receive.next(), 2), r.snd_nxt);
+    inject(&mut r, 40, s, k, ACK | URG, 64, &[]);
+    assert_eq!((r.urgent_remaining(), r.take_events().urgent), (2, Some(2)));
 }
 
 #[test]
@@ -7161,30 +4726,11 @@ fn zero_urgent_offset_can_advance_the_stream_urgent_mark() {
 //# a hole in the buffer.
 fn out_of_order_data_fin_and_inline_urgent() {
     let (mut a, mut b) = pair(config(64, 4), u32::MAX - 2);
-    a.write_urgent(b"abcdef").unwrap();
-    let first = packet(&mut a, 40);
-    a.set_nagle(false);
-    a.shutdown().unwrap();
-    let second = packet(&mut a, 50);
-    b.input(60, &seg_a(&second)).unwrap();
-    assert!(b.ack_pending && !b.receive.eof() && (b.receive.readable(), b.take_events().urgent) == (0, Some(6)));
-    b.input(70, &seg_a(&first)).unwrap();
-    assert_eq!(b.state(), State::CloseWait);
-    read_eq(&mut b, b"abcdef");
-    assert_eq!((b.read(&mut [0; 8]), b.take_events().urgent), (Ok(0), None));
-}
-
-#[test]
-fn readable_bytes_defers_syn_payload_and_matches_inline_reads() {
-    let (m, mut buf) = (ip(tuple()), [0; 64]);
-    let n = wire::encode(m, Header { source_port: 1000, destination_port: 2000, sequence: 100, acknowledgment: 0, flags: SYN | URG, window: 64, urgent_pointer: 4 }, &[], b"abc", &mut buf).unwrap();
-    let mut b = Connection::passive(reverse(tuple()), config(64, 8), 900, 0, &wire::parse(m, &buf[..n]).unwrap()).unwrap();
-    assert_eq!(b.readable_bytes(), 0);
-    packet(&mut b, 10);
-    inject(&mut b, 20, Seq(104), Seq(901), ACK, 64, b"");
-    assert_eq!((b.readable_bytes(), b.read(&mut [0; 1]), b.readable_bytes()), (3, Ok(1), 2));
-    b.abort();
-    assert_eq!(b.readable_bytes(), 0);
+    a.write_urgent(b"abcdef").unwrap(); let p1 = tx(&mut a, 40);
+    a.set_nagle(false); a.shutdown().unwrap(); let p2 = tx(&mut a, 50);
+    in_pkt(&mut b, 60, &p2); assert!(b.ack_pending && !b.receive.eof() && (b.receive.readable(), b.take_events().urgent) == (0, Some(6)));
+    in_pkt(&mut b, 70, &p1); assert_eq!(b.state(), State::CloseWait);
+    read_eq(&mut b, b"abcdef"); assert_eq!((b.read(&mut [0; 8]), b.take_events().urgent), (Ok(0), None));
 }
 
 #[test]
@@ -7198,30 +4744,16 @@ fn readable_bytes_defers_syn_payload_and_matches_inline_reads() {
 //# although this practice is not universally accepted.
 fn syn_timeout_data_rto_user_timeout_and_keepalive() {
     let cfg = config(64, 8);
-    let mut a = Connection::active(tuple(), cfg.clone(), 100, 0).unwrap();
-    let _lost = packet(&mut a, 0);
-    a.timeout(1_000_000).unwrap();
-    let syn_b = packet(&mut a, 1_000_000);
-    let mut b = Connection::passive(reverse(tuple()), cfg, 200, 1_000_000, &seg_a(&syn_b)).unwrap();
-    deliver(&mut b, &mut a, 1_000_010);
-    deliver(&mut a, &mut b, 1_000_020);
-    a.write(b"data").unwrap();
-    packet(&mut a, 1_000_030);
-    assert!(a.rto_deadline.unwrap() >= 4_000_030);
-    a.timeout(a.progress_at + a.user_timeout_us).unwrap();
-    assert_eq!(a.close_reason(), Some(CloseReason::TimedOut));
-
-    let cfg = ConnectionConfig { keepalive: Some(KeepaliveConfig { idle_us: 7_200_000_000, interval_us: 1_000_000, probes: 2, send_garbage: false }), ..config(64, 8) };
-    let (mut a, mut b) = pair(cfg, 100);
-    let dl = a.keepalive_deadline.unwrap();
-    a.timeout(dl).unwrap();
-    deliver(&mut a, &mut b, dl);
-    deliver(&mut b, &mut a, dl);
+    let mut a = Connection::active(tuple(), cfg.clone(), 100, 0).unwrap(); packet(&mut a, 0); a.timeout(1_000_000).unwrap();
+    let mut b = Connection::passive(reverse(tuple()), cfg, 200, 1_000_000, &seg_a(&packet(&mut a, 1_000_000))).unwrap();
+    deliver(&mut b, &mut a, 1_000_010); deliver(&mut a, &mut b, 1_000_020);
+    send_w(&mut a, 1_000_030, b"data"); assert!(a.rto_deadline.unwrap() >= 4_000_030);
+    a.timeout(a.progress_at + a.user_timeout_us).unwrap(); assert_eq!(a.close_reason(), Some(CloseReason::TimedOut));
+    let (mut a, mut b) = pair(ConnectionConfig { keepalive: Some(KeepaliveConfig { idle_us: 7_200_000_000, interval_us: 1_000_000, probes: 2, send_garbage: false }), ..config(64, 8) }, 100);
+    let dl = a.keepalive_deadline.unwrap(); a.timeout(dl).unwrap(); deliver(&mut a, &mut b, dl); deliver(&mut b, &mut a, dl);
     assert_eq!(a.keepalive_probes, 0);
     for _ in 0..2 { let dl = a.keepalive_deadline.unwrap(); a.timeout(dl).unwrap(); packet(&mut a, dl); }
-    assert_eq!(a.state(), State::Established);
-    a.timeout(a.keepalive_deadline.unwrap()).unwrap();
-    assert_eq!(a.close_reason(), Some(CloseReason::TimedOut));
+    assert_eq!(a.state(), State::Established); a.timeout(a.keepalive_deadline.unwrap()).unwrap(); assert_eq!(a.close_reason(), Some(CloseReason::TimedOut));
 }
 
 #[test]
@@ -7258,16 +4790,9 @@ fn syn_timeout_data_rto_user_timeout_and_keepalive() {
 //# determined by the maximum receive buffer space.
 fn window_scaling_is_negotiated_but_syn_windows_are_unscaled() {
     let (mut a, mut b) = pair(config(131072, 1460), 100);
-    assert!(a.scaling && b.scaling);
-    assert_eq!(a.local_scale, 2);
-    assert_eq!(a.peer_scale, 2);
-    assert_eq!(a.snd_wnd, 65535); // From SYN+ACK, never scaled.
-    assert!(b.snd_wnd > 65535); // Final ACK is scaled.
-    b.immediate_ack();
-    deliver(&mut b, &mut a, 40);
-    assert!(a.snd_wnd > 65535);
-    assert!(a.snd_wnd <= 131072);
-    assert!(b.receive_window() <= 131072);
+    assert!(a.scaling && b.scaling && (a.local_scale, a.peer_scale, a.snd_wnd) == (2, 2, 65535) && b.snd_wnd > 65535);
+    b.immediate_ack(); deliver(&mut b, &mut a, 40);
+    assert!(a.snd_wnd > 65535 && a.snd_wnd <= 131072 && b.receive_window() <= 131072);
 }
 
 #[test]
@@ -7287,57 +4812,44 @@ fn syn_text_is_retained_but_not_readable_before_establishment() {
     let (m, mut buf) = (ip(tuple()), [0; 64]);
     let sz = wire::encode(m, Header { source_port: 1000, destination_port: 2000, sequence: u32::MAX - 1, acknowledgment: 0, flags: SYN | URG | PSH, window: 64, urgent_pointer: 4 }, &[], b"abc", &mut buf).unwrap();
     let syn = wire::parse(m, &buf[..sz]).unwrap();
-    let mut unc = Connection::passive(reverse(tuple()), config(64, 8), 900, 0, &syn).unwrap();
-    unc.abort();
+    let mut unc = Connection::passive(reverse(tuple()), config(64, 8), 900, 0, &syn).unwrap(); unc.abort();
     assert_eq!((unc.receive.readable(), unc.terminal_readable_bytes(), unc.peek_terminal(&mut [0; 8]), unc.read_terminal(&mut [0; 8]), unc.receive_used), (0, 0, Ok(0), Ok(0), 0));
     let mut b = Connection::passive(reverse(tuple()), config(64, 8), 900, 0, &syn).unwrap();
     assert!(!b.events_pending() && (b.receive.next(), b.read(&mut [0; 8]), b.peek(&mut [0; 8]), b.urgent_remaining()) == (Seq(u32::MAX), Err(Error::WouldBlock), Err(Error::WouldBlock), 0));
-    let sa_b = packet(&mut b, 10);
-    assert_eq!((seg_b(&sa_b).header.acknowledgment, seg_b(&sa_b).header.window), (u32::MAX, 64));
+    let sa = tx(&mut b, 10); assert_eq!((sa.ack(), sa.h.window), (u32::MAX, 64));
     inject(&mut b, 20, Seq(2), Seq(901), ACK, 64, b"");
-    let ev = b.take_events();
-    assert!(ev.connected && ev.readable && ev.pushed && (ev.urgent, b.urgent_remaining()) == (Some(3), 3));
-    let mut out = [0; 8];
-    assert_eq!((b.read(&mut out[..1]), b.urgent_remaining(), b.read(&mut out[1..]), &out[..3], b.urgent_remaining()), (Ok(1), 2, Ok(2), &b"abc"[..], 0));
+    let ev = b.take_events(); assert!(ev.connected && ev.readable && ev.pushed && (ev.urgent, b.urgent_remaining()) == (Some(3), 3));
+    let mut out = [0; 8]; assert_eq!((b.read(&mut out[..1]), b.urgent_remaining(), b.read(&mut out[1..]), &out[..3], b.urgent_remaining()), (Ok(1), 2, Ok(2), &b"abc"[..], 0));
 }
 
 #[test]
-fn peek_does_not_release_credit_or_schedule_ack_and_respects_shutdown() {
-    let (mut a, mut b) = pair(config(64, 8), 100);
-    a.write(b"abc").unwrap();
-    deliver(&mut a, &mut b, 40);
-    let (used, read, edge, ack, mut out) = (b.receive_used, b.received_read, window_bound(&b, b.receive_capacity), b.ack_pending, [0; 8]);
-    for _ in 0..2 {
-        assert_eq!((b.peek(&mut out), &out[..3], b.receive_used, b.received_read, window_bound(&b, b.receive_capacity), b.ack_pending), (Ok(3), &b"abc"[..], used, read, edge, ack));
-    }
-    assert_eq!(b.read(&mut out), Ok(3));
-    b.read_closed = true;
-    assert_eq!(b.peek(&mut out), Err(Error::InvalidState));
-}
-
-#[test]
-fn terminal_drain_preserves_read_contract_and_excludes_out_of_order_data() {
-    let (mut a, mut b) = pair(config(64, 8), 100);
-    assert_eq!(b.read_terminal(&mut [0; 8]), Err(Error::InvalidState));
-    a.write(b"abc").unwrap();
-    deliver(&mut a, &mut b, 40);
+fn receive_credit_readable_bytes_peek_and_terminal_drain() {
+    let (mut a, mut b) = pair(config(4, 4), 100);
+    a.write(b"abcd").unwrap(); deliver(&mut a, &mut b, 40); deliver(&mut b, &mut a, 50); assert_eq!(b.read(&mut [0; 4]), Ok(4));
     let (next, ack) = (b.receive.next(), b.snd_nxt);
-    inject(&mut b, 50, next.wrapping_add(4), ack, ACK, 64, b"ooo");
-    assert_eq!(b.receive_used, 6);
+    inject(&mut b, 60, next, ack, ACK, 4, b"X"); assert_eq!(b.receive.readable(), 0);
+    packet(&mut b, 70); inject(&mut b, 80, next, ack, ACK, 4, b"X"); assert_eq!(b.receive.readable(), 1);
+    let (m, mut buf) = (ip(tuple()), [0; 64]);
+    let n = wire::encode(m, Header { source_port: 1000, destination_port: 2000, sequence: 100, acknowledgment: 0, flags: SYN | URG, window: 64, urgent_pointer: 4 }, &[], b"abc", &mut buf).unwrap();
+    let mut b = Connection::passive(reverse(tuple()), config(64, 8), 900, 0, &wire::parse(m, &buf[..n]).unwrap()).unwrap();
+    assert_eq!(b.readable_bytes(), 0); packet(&mut b, 10); inject(&mut b, 20, Seq(104), Seq(901), ACK, 64, b"");
+    assert_eq!((b.readable_bytes(), b.read(&mut [0; 1]), b.readable_bytes()), (3, Ok(1), 2)); b.abort(); assert_eq!(b.readable_bytes(), 0);
+    let (mut a, mut b) = pair(config(64, 8), 100); a.write(b"abc").unwrap(); deliver(&mut a, &mut b, 40);
+    let (u, rd, e, ak, mut out) = (b.receive_used, b.received_read, window_bound(&b, b.receive_capacity), b.ack_pending, [0; 8]);
+    for _ in 0..2 { assert_eq!((b.peek(&mut out), &out[..3], b.receive_used, b.received_read, window_bound(&b, b.receive_capacity), b.ack_pending), (Ok(3), &b"abc"[..], u, rd, e, ak)); }
+    assert_eq!(b.read(&mut out), Ok(3)); b.read_closed = true; assert_eq!(b.peek(&mut out), Err(Error::InvalidState));
+    let (mut a, mut b) = pair(config(64, 8), 100); assert_eq!(b.read_terminal(&mut [0; 8]), Err(Error::InvalidState));
+    a.write(b"abc").unwrap(); deliver(&mut a, &mut b, 40);
+    let (next, ack) = (b.receive.next(), b.snd_nxt);
+    inject(&mut b, 50, s_add(next, 4), ack, ACK, 64, b"ooo"); assert_eq!(b.receive_used, 6);
     inject(&mut b, 60, next, ack, RST | ACK, 64, b"ignored");
     assert_eq!((b.state(), b.readable_bytes(), b.read(&mut [0; 8]), b.terminal_readable_bytes()), (State::Closed, 0, Err(Error::InvalidState), 3));
-    let (read_before, mut out) = (b.received_read, [0; 8]);
-    for _ in 0..2 {
-        assert!(!b.ack_pending && (b.peek_terminal(&mut out), &out[..3], b.receive_used, b.received_read) == (Ok(3), &b"abc"[..], 6, read_before));
-    }
+    let rb = b.received_read;
+    for _ in 0..2 { assert!(!b.ack_pending && (b.peek_terminal(&mut out), &out[..3], b.receive_used, b.received_read) == (Ok(3), &b"abc"[..], 6, rb)); }
     assert_eq!((b.read_terminal(&mut out[..1]), &out[..1], b.terminal_readable_bytes()), (Ok(1), &b"a"[..], 2));
-    assert_eq!(b.read_terminal(&mut out), Ok(2)); assert_eq!(&out[..2], b"bc"); assert_eq!((b.received_read, b.receive_used, b.read_terminal(&mut out), b.ack_pending), (read_before + 3, 3, Ok(0), false));
+    assert_eq!(b.read_terminal(&mut out), Ok(2)); assert_eq!(&out[..2], b"bc"); assert_eq!((b.received_read, b.receive_used, b.read_terminal(&mut out), b.ack_pending), (rb + 3, 3, Ok(0), false));
     no_tx(&mut b, 70);
-
-    let (mut a, mut b) = pair(config(64, 8), 100);
-    a.write(b"abc").unwrap();
-    deliver(&mut a, &mut b, 40);
-    b.close().unwrap();
+    let (mut a, mut b) = pair(config(64, 8), 100); a.write(b"abc").unwrap(); deliver(&mut a, &mut b, 40); b.close().unwrap();
     assert_eq!((b.state(), b.terminal_readable_bytes(), b.read_terminal(&mut out)), (State::Closed, 0, Ok(0)));
 }
 
@@ -7352,14 +4864,11 @@ fn terminal_drain_preserves_read_contract_and_excludes_out_of_order_data() {
 //# (SHLD-2).
 fn zero_window_still_processes_reset_and_urgent_controls_with_text() {
     let (mut a, mut b) = pair(config(4, 4), 100);
-    a.write(b"abcd").unwrap();
-    deliver(&mut a, &mut b, 40);
-    deliver(&mut b, &mut a, 50);
-    assert_eq!(b.receive_window(), 0);
-    let (bs, ba) = (b.receive.next().0, b.snd_nxt.0); raw_in(&mut b, 60, Header { source_port: 1000, destination_port: 2000, sequence: bs, acknowledgment: ba, flags: ACK | URG, window: 4, urgent_pointer: 1 }, &[], b"x");
+    a.write(b"abcd").unwrap(); deliver(&mut a, &mut b, 40); deliver(&mut b, &mut a, 50); assert_eq!(b.receive_window(), 0);
+    let (bs, ba) = (b.receive.next().0, b.snd_nxt.0);
+    raw_in(&mut b, 60, Header { source_port: 1000, destination_port: 2000, sequence: bs, acknowledgment: ba, flags: ACK | URG, window: 4, urgent_pointer: 1 }, &[], b"x");
     assert_eq!((b.receive.readable(), b.take_events().urgent, b.urgent_remaining()), (4, Some(5), 5));
-    let (next, ack) = (b.receive.next(), b.snd_nxt.wrapping_add(999));
-    inject(&mut b, 70, next, ack, RST | ACK, 4, b"ignored");
+    let (next, ack) = (b.receive.next(), s_add(b.snd_nxt, 999)); inject(&mut b, 70, next, ack, RST | ACK, 4, b"ignored");
     assert_eq!(b.close_reason(), Some(CloseReason::Reset));
 }
 
@@ -7380,36 +4889,25 @@ fn zero_window_still_processes_reset_and_urgent_controls_with_text() {
 //# If it does overflow, than a value of 65535
 //# should be inserted into the Urgent Pointer.
 fn urgent_run_larger_than_pointer_keeps_urg_set_from_first_packet() {
-    let (mut a, mut b) = pair(config(131072, 1460), u32::MAX - 100);
-    assert_eq!(a.write_urgent(&vec![42; 70000]), Ok(70000));
-    let b1 = deliver(&mut a, &mut b, 40);
-    let f1 = seg_a(&b1);
-    assert!(f1.header.flags & URG != 0 && (f1.header.urgent_pointer, b.take_events().urgent) == (65535, Some(65535)));
-    let b2 = deliver(&mut a, &mut b, 50);
-    assert!(seg_a(&b2).header.flags & URG != 0 && (b.take_events().urgent, b.urgent_remaining()) == (Some(65535 + 1460), 65535 + 1460));
+    let (mut a, mut b) = pair(config(131072, 1460), u32::MAX - 100); assert_eq!(a.write_urgent(&vec![42; 70000]), Ok(70000));
+    let f1 = del_p(&mut a, &mut b, 40); assert!(f1.flags() & URG != 0 && (f1.h.urgent_pointer, b.take_events().urgent) == (65535, Some(65535)));
+    assert!(del_p(&mut a, &mut b, 50).flags() & URG != 0 && (b.take_events().urgent, b.urgent_remaining()) == (Some(65535 + 1460), 65535 + 1460));
 }
 
 #[test]
 fn configured_recovery_reaches_active_and_passive_connections() {
     assert_eq!(ConnectionConfig::default().recovery_algorithm, RecoveryAlgorithm::NewReno);
-    for choice in [None, Some(RecoveryAlgorithm::Reno), Some(RecoveryAlgorithm::NewReno)] {
-        let mut cfg = config(64, 4);
-        if let Some(alg) = choice { cfg.recovery_algorithm = alg; }
-        let newreno = cfg.recovery_algorithm == RecoveryAlgorithm::NewReno;
+    for ch in [None, Some(RecoveryAlgorithm::Reno), Some(RecoveryAlgorithm::NewReno)] {
+        let cfg = cfg_with(64, 4, |c| if let Some(alg) = ch { c.recovery_algorithm = alg; });
+        let nr = cfg.recovery_algorithm == RecoveryAlgorithm::NewReno;
         let (a, b) = pair(cfg, u32::MAX - 7);
-        for mut sender in [a, b] {
-            prime_newreno(&mut sender);
-            sender.write(&[1; 16]).unwrap();
-            tx_n(&mut sender, 40, 4);
-            let una = sender.snd_una;
-            for _ in 0..3 { ack_a(&mut sender, 41, una, 64); }
-            assert!(sender.retx_pending);
-            packet(&mut sender, 42);
-            ack_a(&mut sender, 43, una.wrapping_add(4), 64);
-            assert_eq!((sender.retx_pending, sender.congestion.cwnd()), (newreno, if newreno { 20 } else { 8 }));
-            if newreno { let b1 = packet(&mut sender, 44); assert_eq!(seg_of(&sender, &b1).header.sequence, una.wrapping_add(4).0); }
-            ack_a(&mut sender, 45, una.wrapping_add(16), 64);
-            assert!(!sender.retx_pending && sender.flight() == 0);
+        for mut s in [a, b] {
+            prime_newreno(&mut s); send_n(&mut s, 40, 1, 16, 4);
+            let una = s.snd_una; for _ in 0..3 { ack_a(&mut s, 41, una, 64); }
+            assert!(s.retx_pending); packet(&mut s, 42); ack_off(&mut s, 43, una, 4, 64);
+            assert_eq!((s.retx_pending, s.congestion.cwnd()), (nr, if nr { 20 } else { 8 }));
+            if nr { assert_eq!(tx(&mut s, 44).seq(), s_u(una, 4)); }
+            ack_off(&mut s, 45, una, 16, 64); assert!(!s.retx_pending && s.flight() == 0);
         }
     }
 }
@@ -7466,20 +4964,14 @@ fn configured_recovery_reaches_active_and_passive_connections() {
 //# The lost segment starting at SND.UNA MUST be retransmitted and cwnd set to ssthresh plus
 //# 3*SMSS.
 fn fast_retransmit_uses_three_duplicate_acks_and_fin_shutdown_is_idempotent() {
-    let (mut a, mut b) = primed_pair(config(64, 4), 100);
-    a.write(b"abcdefghijklmnop").unwrap();
-    let _lost = packet(&mut a, 40);
+    let (mut a, mut b) = primed_pair(config(64, 4), 100); send_w(&mut a, 40, b"abcdefghijklmnop");
     for now in [50, 60, 70] { deliver(&mut a, &mut b, now); deliver(&mut b, &mut a, now); }
     assert!(a.retx_pending && a.rtt.rto() == 1_000_000);
-    let b1 = deliver(&mut a, &mut b, 80);
-    assert_eq!((seg_a(&b1).payload, seg_a(&b1).header.sequence), (&b"abcd"[..], 102));
-    deliver(&mut b, &mut a, 90);
-    assert!(!a.retx_pending && a.acknowledged() == 17);
-    a.shutdown().unwrap(); a.shutdown().unwrap();
-    deliver(&mut a, &mut b, 100); a.shutdown().unwrap();
+    let s = del_p(&mut a, &mut b, 80); assert_eq!((&s.p[..], s.seq()), (&b"abcd"[..], 102));
+    deliver(&mut b, &mut a, 90); assert!(!a.retx_pending && a.acknowledged() == 17);
+    a.shutdown().unwrap(); a.shutdown().unwrap(); deliver(&mut a, &mut b, 100); a.shutdown().unwrap();
     deliver(&mut b, &mut a, 110); a.shutdown().unwrap(); b.shutdown().unwrap();
-    deliver(&mut b, &mut a, 120); b.shutdown().unwrap(); a.shutdown().unwrap();
-    deliver(&mut a, &mut b, 130); b.shutdown().unwrap();
+    deliver(&mut b, &mut a, 120); b.shutdown().unwrap(); a.shutdown().unwrap(); deliver(&mut a, &mut b, 130); b.shutdown().unwrap();
 }
 
 #[test]
@@ -7496,30 +4988,15 @@ fn fast_retransmit_uses_three_duplicate_acks_and_fin_shutdown_is_idempotent() {
 //# The value of R1 SHOULD correspond to at least 3 retransmissions, at the current
 //# RTO (SHLD-10).
 fn handshake_minimum_timeout_warning_and_fresh_app_clock() {
-    let mut cfg = config(64, 8);
-    cfg.user_timeout_us = 1_000;
-    let mut a = Connection::active(tuple(), cfg, 100, 0).unwrap();
-    assert_eq!(a.user_deadline(), Some(180_000_000));
-    packet(&mut a, 0);
-    for attempt in 0..3 {
-        let deadline = a.rto_deadline.unwrap();
-        a.timeout(deadline).unwrap();
-        assert_eq!(a.take_events().retransmission_warning, attempt == 2);
-        assert_eq!(a.take_route_advice(), attempt == 2);
-        assert!(!a.take_route_advice());
-        packet(&mut a, deadline);
-    }
-    a.timeout(179_999_999).unwrap();
-    assert_eq!(a.state(), State::SynSent);
-    a.timeout(180_000_000).unwrap();
-    assert_eq!(a.close_reason(), Some(CloseReason::TimedOut));
+    let mut a = Connection::active(tuple(), cfg_with(64, 8, |c| c.user_timeout_us = 1_000), 100, 0).unwrap();
+    assert_eq!(a.user_deadline(), Some(180_000_000)); packet(&mut a, 0);
+    for i in 0..3 { let dl = fire_rto(&mut a); assert_eq!((a.take_events().retransmission_warning, a.take_route_advice(), a.take_route_advice()), (i == 2, i == 2, false)); packet(&mut a, dl); }
+    a.timeout(179_999_999).unwrap(); assert_eq!(a.state(), State::SynSent);
+    a.timeout(180_000_000).unwrap(); assert_eq!(a.close_reason(), Some(CloseReason::TimedOut));
     let (mut a, _) = pair(config(64, 8), 100);
-    a.set_user_timeout(10_000).unwrap();
-    assert_eq!(a.set_user_timeout(0), Err(Error::InvalidArgument));
-    a.update_time(10_000_000).unwrap();
-    a.write(b"new").unwrap();
-    assert_eq!(a.user_deadline(), Some(10_010_000));
-    assert_eq!(a.update_time(9_999_999), Err(Error::TimeWentBackwards));
+    a.set_user_timeout(10_000).unwrap(); assert_eq!(a.set_user_timeout(0), Err(Error::InvalidArgument));
+    a.update_time(10_000_000).unwrap(); a.write(b"new").unwrap();
+    assert_eq!((a.user_deadline(), a.update_time(9_999_999)), (Some(10_010_000), Err(Error::TimeWentBackwards)));
 }
 
 #[test]
@@ -7548,45 +5025,20 @@ fn handshake_minimum_timeout_warning_and_fresh_app_clock() {
 //# endpoints [RFC0816].
 
 fn network_errors_validate_quote_and_mss_reduction_repacketizes() {
-    let (mut a, mut b) = pair(config(64, 8), 100);
-    a.write(b"abcdefgh").unwrap();
-    let original = packet(&mut a, 40);
-    for (seq, err) in [
-        (100, NetworkError::HardUnreachable),
-        (110, NetworkError::HardUnreachable), // Beyond SND.NXT=109.
-        (101, NetworkError::SourceQuench),
-    ] {
-        assert_eq!(a.network_error(50, seq, err), Ok(false));
-    }
+    let (mut a, mut b) = pair(config(64, 8), 100); let orig = send_w(&mut a, 40, b"abcdefgh");
+    for (s, e) in [(100, NetworkError::HardUnreachable), (110, NetworkError::HardUnreachable), (101, NetworkError::SourceQuench)] { assert_eq!(a.network_error(50, s, e), Ok(false)); }
     assert!(!a.events_pending());
-    for (t, seq, err) in [
-        (60, 101, NetworkError::SoftUnreachable),
-        (70, 108, NetworkError::TimeExceeded),
-    ] {
-        assert_eq!(a.network_error(t, seq, err), Ok(true));
-        assert_eq!(a.take_events().network_error, Some(err));
-        assert_eq!(a.state(), State::Established);
+    for (t, s, e) in [(60, 101, NetworkError::SoftUnreachable), (70, 108, NetworkError::TimeExceeded)] {
+        assert_eq!((a.network_error(t, s, e), a.take_events().network_error, a.state()), (Ok(true), Some(e), State::Established));
     }
-    assert_eq!(a.lower_mss(0), Err(Error::InvalidArgument));
-    assert_eq!(a.lower_mss(9), Err(Error::InvalidArgument));
-    let high = a.snd_nxt;
-    a.lower_mss(3).unwrap();
-    assert!(a.retx_pending);
-    assert_eq!(seg_a(&packet(&mut a, 80)).payload, b"abc");
-    assert_eq!(a.snd_nxt, high);
-    assert!(a.sample.is_none());
-    assert_eq!(a.network_error(90, 101, NetworkError::ParameterProblem), Ok(true));
-    assert_eq!(a.close_reason(), None);
-    assert_eq!(a.take_events().network_error, Some(NetworkError::ParameterProblem));
-    b.input(100, &seg_a(&original)).unwrap();
-    b.timeout(200_100).unwrap();
-    deliver(&mut b, &mut a, 200_100);
-    assert_eq!((a.acknowledged(), a.state()), (8, State::Established));
-    read_eq(&mut b, b"abcdefgh");
-    a.write(b"new").unwrap();
-    deliver(&mut a, &mut b, 200_110);
-    assert_eq!(a.network_error(200_120, 109, NetworkError::HardUnreachable), Ok(true));
-    assert_eq!(a.close_reason(), Some(CloseReason::NetworkError));
+    assert_eq!((a.lower_mss(0), a.lower_mss(9)), (Err(Error::InvalidArgument), Err(Error::InvalidArgument)));
+    let high = a.snd_nxt; a.lower_mss(3).unwrap();
+    assert!(a.retx_pending && &tx(&mut a, 80).p[..] == b"abc" && a.snd_nxt == high && a.sample.is_none());
+    assert_eq!((a.network_error(90, 101, NetworkError::ParameterProblem), a.close_reason(), a.take_events().network_error), (Ok(true), None, Some(NetworkError::ParameterProblem)));
+    in_pkt(&mut b, 100, &orig); b.timeout(200_100).unwrap(); deliver(&mut b, &mut a, 200_100);
+    assert_eq!((a.acknowledged(), a.state()), (8, State::Established)); read_eq(&mut b, b"abcdefgh");
+    a.write(b"new").unwrap(); deliver(&mut a, &mut b, 200_110);
+    assert_eq!((a.network_error(200_120, 109, NetworkError::HardUnreachable), a.close_reason()), (Ok(true), Some(CloseReason::NetworkError)));
 }
 
 #[test]
@@ -7611,31 +5063,12 @@ fn network_errors_validate_quote_and_mss_reduction_repacketizes() {
 fn invalid_configuration_and_unscaled_peer_defaults() {
     assert!(Connection::active(tuple(), config(64, 65495), 100, 0).is_ok());
     assert!(matches!(Connection::active(tuple(), config(64, 65496), 100, 0), Err(Error::InvalidArgument)));
-    let mut cfg = config(64, 8);
-    cfg.delayed_ack_us = 500_000;
-    assert!(matches!(Connection::active(tuple(), cfg, 100, 0), Err(Error::InvalidArgument)));
-    let syn = Segment {
-        header: Header {
-            source_port: 1000,
-            destination_port: 2000,
-            sequence: 100,
-            acknowledgment: 0,
-            flags: SYN,
-            window: 65535,
-            urgent_pointer: 0,
-        },
-        options: wire::Options::default(),
-        raw_options: &[],
-        payload: &[],
-    };
+    assert!(matches!(Connection::active(tuple(), cfg_with(64, 8, |c| c.delayed_ack_us = 500_000), 100, 0), Err(Error::InvalidArgument)));
+    let syn = Segment { header: Header { source_port: 1000, destination_port: 2000, sequence: 100, acknowledgment: 0, flags: SYN, window: 65535, urgent_pointer: 0 }, options: wire::Options::default(), raw_options: &[], payload: &[] };
     let mut b = Connection::passive(reverse(tuple()), ConnectionConfig::default(), 900, 0, &syn).unwrap();
-    assert_eq!((b.mss, b.scaling), (536, false));
-    assert_eq!(seg_b(&packet(&mut b, 10)).options.window_scale, None);
-    let v6_tuple = Tuple {
-        local: "[2001:db8::1]:1000".parse().unwrap(),
-        remote: "[2001:db8::2]:2000".parse().unwrap(),
-    };
-    assert_eq!(Connection::passive(v6_tuple, ConnectionConfig::default(), 900, 0, &syn).unwrap().mss, 1220);
+    assert_eq!((b.mss, b.scaling, tx(&mut b, 10).o.window_scale), (536, false, None));
+    let v6 = Tuple { local: "[2001:db8::1]:1000".parse().unwrap(), remote: "[2001:db8::2]:2000".parse().unwrap() };
+    assert_eq!(Connection::passive(v6, ConnectionConfig::default(), 900, 0, &syn).unwrap().mss, 1220);
 }
 
 #[test]
@@ -7669,431 +5102,179 @@ fn invalid_configuration_and_unscaled_peer_defaults() {
 //# drastically beyond the requirements of the connection.
 fn scaled_window_rounding_never_overruns_storage_or_revokes_old_credit() {
     let (mut a, mut b) = pair(config(65536, 1460), 100);
-    let backing = window_bound(&b, b.receive_capacity);
+    let back = window_bound(&b, b.receive_capacity);
     for step in 0..32 {
-        let now = 40 + step * 10;
-        a.write(b"x").unwrap();
-        deliver(&mut a, &mut b, now);
-        b.immediate_ack();
-        let promised = b.advertised_edge;
-        let bytes = deliver(&mut b, &mut a, now);
-        let ack = seg_b(&bytes);
-        let edge = Seq(ack.header.acknowledgment).wrapping_add((ack.header.window as u32) << b.local_scale);
-        assert!(backing.at_or_after(edge) && backing.at_or_after(b.advertised_edge) && b.advertised_edge.at_or_after(promised));
+        let now = 40 + step * 10; a.write(b"x").unwrap(); deliver(&mut a, &mut b, now); b.immediate_ack();
+        let prom = b.advertised_edge; let ack = del_p(&mut b, &mut a, now);
+        let edge = Seq(ack.ack()).wrapping_add((ack.h.window as u32) << b.local_scale);
+        assert!(back.at_or_after(edge) && back.at_or_after(b.advertised_edge) && b.advertised_edge.at_or_after(prom));
     }
     assert_eq!(b.read(&mut [0; 32]), Ok(32));
 }
 
 #[test]
-fn read_credit_unscaled_wire_cap_does_not_schedule_redundant_ack() {
-    let cfg = ConnectionConfig { delayed_ack_us: 0, ..config(8 * 1024 * 1024, 1460) };
-    // Peer offers MSS=1000 but no WS, as in ioctl-siocinq-fin.pkt.
-    let mut bytes = [0; 64];
-    let n = wire::encode(
-        ip(tuple()),
-        Header { source_port: 1000, destination_port: 2000, sequence: 0, acknowledgment: 0, flags: SYN, window: 20000, urgent_pointer: 0 },
-        &[2, 4, 3, 232],
-        b"",
-        &mut bytes,
-    ).unwrap();
-    let mut b = Connection::passive(reverse(tuple()), cfg, 900, 0, &seg_a(&bytes[..n])).unwrap();
-    packet(&mut b, 10);
-    let ack = b.snd_nxt;
-    inject(&mut b, 20, Seq(1), ack, ACK, 20000, b"");
-    assert_eq!((b.scaling, b.window_threshold()), (false, 1000));
-    for (time, count, window) in [
-        (30, 500, u16::MAX - 500), // Capped credit below MSS stays withheld.
-        (40, 500, u16::MAX),
-        (50, 1000, u16::MAX),
-        (60, 2000, u16::MAX),
-    ] {
-        let next = b.receive.next();
-        inject(&mut b, time, next, ack, ACK, 20000, &vec![1; count]);
-        assert_eq!(seg_b(&packet(&mut b, time)).header.window, window);
-        let promised = b.advertised_edge;
-        assert_eq!(b.read(&mut vec![0; count]), Ok(count));
-        assert_eq!((b.advertised_window(false), b.advertised_edge, b.ack_pending), (window, promised, false));
-        no_tx(&mut b, time + 1);
-    }
-    let next = b.receive.next();
-    inject(&mut b, 70, next, ack, ACK | FIN, 20000, b"");
-    assert_eq!(seg_b(&packet(&mut b, 70)).header.acknowledgment, next.wrapping_add(1).0);
-}
-
-#[test]
-fn read_credit_scaled_waits_for_encodable_sws_credit() {
-    for mss in [1000, 1460] {
-        let cfg = ConnectionConfig { delayed_ack_us: 0, coalesce_read_window_updates: false, ..config(8 * 1024 * 1024, mss) };
-        let (_, mut b) = pair(cfg, u32::MAX - 2048);
-        assert_eq!(b.local_scale, 8);
-        let ack = b.snd_una;
-        let (size, frames) = if mss == 1000 { (1000, 1) } else { (736, 8) };
-        for _ in 0..frames {
-            let next = b.receive.next();
-            inject(&mut b, 40, next, ack, ACK, 20000, &vec![1; size]);
-        }
-        packet(&mut b, 40);
-        while b.transmit(40, &mut [0; 64]).unwrap().is_some() {}
-        let promised = b.advertised_edge;
-        assert_eq!(b.read(&mut vec![0; size]), Ok(size));
-        if mss == 1460 {
-            assert!(!b.ack_pending);
-            no_tx(&mut b, 41);
-            // Raw freed credit (1472) meets MSS, but floor(1472 / 256) does not.
-            assert_eq!(b.read(&mut [0; 736]), Ok(736));
-            assert!(!b.ack_pending);
-            no_tx(&mut b, 42);
-            assert_eq!(b.read(&mut [0; 736]), Ok(736));
-        }
-        assert!(b.ack_pending);
-        let bytes = packet(&mut b, 43);
-        let seg = seg_b(&bytes);
-        let encoded_edge = Seq(seg.header.acknowledgment).wrapping_add(u32::from(seg.header.window) << b.local_scale);
-        assert_eq!(encoded_edge.distance_from(promised), if mss == 1000 { 1024 } else { 2048 });
-        assert_eq!(b.advertised_edge, encoded_edge);
-        assert!(window_bound(&b, b.receive_capacity).at_or_after(encoded_edge));
-        no_tx(&mut b, 44);
-    }
-}
-
-#[test]
-fn coalesced_read_credit_is_bounded_and_commits_only_on_output() {
+fn read_credit_unscaled_scaled_and_coalesced_window_updates() {
     assert!(ConnectionConfig::default().coalesce_read_window_updates);
-    for (capacity, mss) in [(64, 8), (65536, 1460), (8 * 1024 * 1024, 1000), (8 * 1024 * 1024, 1460)] {
+    let feed = |b: &mut Connection, t, n, v| { let (nx, ak) = (b.receive.next(), b.snd_una); inject(b, t, nx, ak, ACK, 20000, &vec![v; n]); };
+    let mut raw = [0; 64];
+    let n = wire::encode(ip(tuple()), Header { source_port: 1000, destination_port: 2000, sequence: 0, acknowledgment: 0, flags: SYN, window: 20000, urgent_pointer: 0 }, &[2, 4, 3, 232], b"", &mut raw).unwrap();
+    let mut b = Connection::passive(reverse(tuple()), ConnectionConfig { delayed_ack_us: 0, ..config(8 << 20, 1460) }, 900, 0, &seg_a(&raw[..n])).unwrap();
+    packet(&mut b, 10); let ak = b.snd_nxt; inject(&mut b, 20, Seq(1), ak, ACK, 20000, b"");
+    assert_eq!((b.scaling, b.window_threshold()), (false, 1000));
+    for (t, cnt, w) in [(30, 500, u16::MAX - 500), (40, 500, u16::MAX), (50, 1000, u16::MAX), (60, 2000, u16::MAX)] {
+        feed(&mut b, t, cnt, 1); assert_eq!(tx(&mut b, t).h.window, w);
+        let p = b.advertised_edge; assert_eq!(b.read(&mut vec![0; cnt]), Ok(cnt));
+        assert_eq!((b.advertised_window(false), b.advertised_edge, b.ack_pending), (w, p, false)); no_tx(&mut b, t + 1);
+    }
+    let nx = b.receive.next(); inject(&mut b, 70, nx, ak, ACK | FIN, 20000, b""); assert_eq!(tx(&mut b, 70).ack(), s_u(nx, 1));
+    for mss in [1000, 1460] {
+        let (_, mut b) = pair(ConnectionConfig { delayed_ack_us: 0, coalesce_read_window_updates: false, ..config(8 << 20, mss) }, u32::MAX - 2048);
+        assert_eq!(b.local_scale, 8);
+        let (sz, fr) = if mss == 1000 { (1000, 1) } else { (736, 8) };
+        for _ in 0..fr { feed(&mut b, 40, sz, 1); }
+        drain_pkts(&mut b, 40); let p = b.advertised_edge;
+        assert_eq!(b.read(&mut vec![0; sz]), Ok(sz));
+        if mss == 1460 { assert!(!b.ack_pending); no_tx(&mut b, 41); assert_eq!(b.read(&mut [0; 736]), Ok(736)); assert!(!b.ack_pending); no_tx(&mut b, 42); assert_eq!(b.read(&mut [0; 736]), Ok(736)); }
+        assert!(b.ack_pending); let s = tx(&mut b, 43);
+        let ee = Seq(s.ack()).wrapping_add(u32::from(s.h.window) << b.local_scale);
+        assert_eq!((ee.distance_from(p), b.advertised_edge), (if mss == 1000 { 1024 } else { 2048 }, ee));
+        assert!(window_bound(&b, b.receive_capacity).at_or_after(ee)); no_tx(&mut b, 44);
+    }
+    for (cap, mss) in [(64, 8), (65536, 1460), (8 << 20, 1000), (8 << 20, 1460)] {
         for iss in [100, u32::MAX - 32] {
-            let cfg = ConnectionConfig { delayed_ack_us: 0, coalesce_read_window_updates: true, ..config(capacity, mss) };
-            let (_, mut b) = pair(cfg, iss);
-            b.immediate_ack();
-            packet(&mut b, 40);
-            let ack = b.snd_una;
-            let count = usize::from(mss);
-            let mut remaining = capacity * 3 / 4;
-            while remaining != 0 {
-                let received = remaining.min(32768).min(capacity / 4);
-                let next = b.receive.next();
-                inject(&mut b, 41, next, ack, ACK, 20000, &vec![1; received]);
-                packet(&mut b, 41);
-                remaining -= received;
-            }
-            let promised = b.advertised_edge;
-            let old = b.receive_window();
-            assert_eq!(old as usize, capacity / 4);
-            let unit = 1usize << b.local_scale;
-            let below = old as usize - unit;
-            assert!(below >= count);
-            assert_eq!(b.read(&mut vec![0; below]), Ok(below));
-            assert!(!b.ack_pending);
-            no_tx(&mut b, 42);
-            assert_eq!(b.advertised_edge, promised);
-            assert_eq!(b.read(&mut vec![0; unit]), Ok(unit));
-            assert!(b.ack_pending);
-            small_tx(&mut b, 43, 19);
-            assert_eq!((b.ack_pending, b.advertised_edge), (true, promised));
-            let bytes = packet(&mut b, 44);
-            let seg = seg_b(&bytes);
-            let edge = Seq(seg.header.acknowledgment).wrapping_add(u32::from(seg.header.window) << b.local_scale);
-            assert_eq!(u32::from(seg.header.window) << b.local_scale, 2 * old);
-            assert_eq!(edge.distance_from(promised), old);
-            assert_eq!(b.advertised_edge, edge);
-            assert!(window_bound(&b, b.receive_capacity).at_or_after(edge));
-            no_tx(&mut b, 45);
-
-            let next = b.receive.next();
-            inject(&mut b, 46, next, ack, ACK, 20000, &vec![1; count]);
-            packet(&mut b, 46);
-            let promised = b.advertised_edge;
-            assert_eq!(b.read(&mut vec![0; count]), Ok(count));
-            assert!(!b.ack_pending);
-            let next = b.receive.next();
-            inject(&mut b, 47, next, ack, ACK, 20000, &vec![2; count]);
-            assert!(b.ack_pending);
-            let u = (capacity / 4).min(32768);
-            let e = crate::rx_queue::RX_ENTRY_TRUESIZE;
-            let rmem: usize = b.receive.held_frames().iter().map(|f| f.2 + e).sum();
-            let free = capacity - rmem * u / (u + e);
+            let (_, mut b) = pair(ConnectionConfig { delayed_ack_us: 0, coalesce_read_window_updates: true, ..config(cap, mss) }, iss);
+            b.immediate_ack(); packet(&mut b, 40);
+            let (cnt, mut rem) = (usize::from(mss), cap * 3 / 4);
+            while rem != 0 { let r = rem.min(32768).min(cap / 4); feed(&mut b, 41, r, 1); packet(&mut b, 41); rem -= r; }
+            let (p, old, unit) = (b.advertised_edge, b.receive_window(), 1usize << b.local_scale);
+            let below = old as usize - unit; assert!(old as usize == cap / 4 && below >= cnt);
+            assert_eq!(b.read(&mut vec![0; below]), Ok(below)); assert!(!b.ack_pending); no_tx(&mut b, 42); assert_eq!(b.advertised_edge, p);
+            assert_eq!(b.read(&mut vec![0; unit]), Ok(unit)); assert!(b.ack_pending);
+            small_noop(&mut b, 43, 19, |b| (b.ack_pending, b.advertised_edge));
+            let s = tx(&mut b, 44); let e = Seq(s.ack()).wrapping_add(u32::from(s.h.window) << b.local_scale);
+            assert_eq!((u32::from(s.h.window) << b.local_scale, e.distance_from(p), b.advertised_edge), (2 * old, old, e));
+            assert!(window_bound(&b, b.receive_capacity).at_or_after(e)); no_tx(&mut b, 45);
+            feed(&mut b, 46, cnt, 1); packet(&mut b, 46); let p = b.advertised_edge;
+            assert_eq!(b.read(&mut vec![0; cnt]), Ok(cnt)); assert!(!b.ack_pending);
+            feed(&mut b, 47, cnt, 2); assert!(b.ack_pending);
+            let (u, rx_e) = ((cap / 4).min(32768), crate::rx_queue::RX_ENTRY_TRUESIZE);
+            let free = cap - b.receive.held_frames().iter().map(|f| f.2 + rx_e).sum::<usize>() * u / (u + rx_e);
             let old = b.receive_window() as usize;
-            let candidate = (free.max(old) >> b.local_scale).min(65535) << b.local_scale;
-            let advances = candidate.saturating_sub(old) >= b.window_threshold() as usize;
-            assert!(!advances, "{capacity} {mss}");
-            packet(&mut b, 47);
-            assert_eq!(b.advertised_edge.after(promised), advances);
-            assert!(window_bound(&b, b.receive_capacity).at_or_after(b.advertised_edge));
-            assert_eq!(b.read(&mut vec![0; count]), Ok(count));
+            let cand = (free.max(old) >> b.local_scale).min(65535) << b.local_scale;
+            let adv = cand.saturating_sub(old) >= b.window_threshold() as usize;
+            assert!(!adv, "{cap} {mss}"); packet(&mut b, 47);
+            assert!(b.advertised_edge.after(p) == adv && window_bound(&b, b.receive_capacity).at_or_after(b.advertised_edge));
+            assert_eq!(b.read(&mut vec![0; cnt]), Ok(cnt));
         }
     }
-}
-
-#[test]
-fn coalesced_reads_preserve_ack_triggers_and_suppress_eof_updates() {
-    for iss in [100, u32::MAX - 32] {
-        for trigger in 0..4 {
-            let (_, mut b) = pair(config(64, 8), iss);
-            let (next, ack) = (b.receive.next(), b.snd_una);
-            inject(&mut b, 40, next, ack, ACK, 20000, &[1; 8]);
-            let deadline = b.ack_deadline.unwrap();
-            match trigger {
-                1 => b.immediate_ack(),
-                2 => { b.write(b"reply").unwrap(); }
-                3 => {
-                    let next = b.receive.next();
-                    inject(&mut b, 41, next, ack, ACK | FIN, 20000, b"");
-                    assert!(b.receive.eof());
-                }
-                _ => {}
-            }
-            let (pending, scheduled) = (b.ack_pending, b.ack_deadline);
-            assert_eq!(b.read(&mut [0; 8]), Ok(8));
-            assert_eq!((b.ack_pending, b.ack_deadline), (pending, scheduled));
-            let now = if trigger == 0 { no_tx(&mut b, 42); b.timeout(deadline).unwrap(); deadline } else { 42 };
-            let bytes = packet(&mut b, now);
-            let seg = seg_b(&bytes);
-            assert_eq!((seg.header.flags & ACK, seg.header.acknowledgment, seg.header.window), (ACK, b.receive.next().0, 64));
-            assert_eq!(seg.payload, if trigger == 2 { &b"reply"[..] } else { b"" });
-            no_tx(&mut b, now + 1);
-            if trigger == 3 {
-                assert_eq!(b.read(&mut [0; 8]), Ok(0));
-                no_tx(&mut b, now + 2);
-            }
-        }
-        // A FIN ACK already sent must not be recreated by draining text.
-        let (_, mut b) = pair(config(64, 8), iss);
-        let (next, ack) = (b.receive.next(), b.snd_una);
-        inject(&mut b, 40, next, ack, ACK | FIN, 20000, &[1; 48]);
-        packet(&mut b, 40);
-        assert_eq!(b.read(&mut [0; 48]), Ok(48));
-        no_tx(&mut b, 41);
-    }
-}
-
-// The ACK of data and FIN offers the right edge the same data alone would
-// get, from the free receive space: Linux's __tcp_select_window has no FIN
-// case.
-#[test]
-fn ack_of_data_and_fin_offers_the_free_receive_space() {
-    for capacity in [4096, 1 << 20] {
-        let ack_of = |fin: u8| {
-            let (_, mut b) = pair(config(capacity, 1000), 100);
-            let (next, ack) = (b.receive.next(), b.snd_una);
-            inject(&mut b, 40, next, ack, ACK | PSH | fin, 20000, &[7; 1000]);
-            let now = if b.ack_pending { 40 } else { let d = b.ack_deadline.unwrap(); b.timeout(d).unwrap(); d };
-            let header = seg_b(&packet(&mut b, now)).header;
-            assert_eq!(header.acknowledgment, b.receive.next().0);
-            let shift = if b.scaling { b.local_scale } else { 0 };
-            assert_eq!(shift != 0, capacity > 65535);
-            let edge = Seq(header.acknowledgment).wrapping_add(u32::from(header.window) << shift);
-            (b, header.window, edge, now)
-        };
-        let (_, _, open, _) = ack_of(0);
-        let (mut b, window, edge, now) = ack_of(FIN);
-        assert!(b.receive.eof() && window != 0);
-        if b.local_scale == 0 {
-            assert_eq!((edge, usize::from(window)), (open, capacity - 1001));
-        } else {
-            let gap = edge.distance_from(open).min(open.distance_from(edge));
-            assert!(gap < 1 << b.local_scale, "{gap}");
-        }
-        assert_eq!(b.read(&mut [0; 1000]), Ok(1000));
-        no_tx(&mut b, now + 1);
-    }
-}
-
-#[test]
-fn coalesced_read_credit_at_half_the_locked_window() {
-    for capacity in [64u32, 65] {
+    for cap in [64u32, 65] {
         for old in [31, 32, 33] {
-            let cfg = ConnectionConfig { delayed_ack_us: 0, ..config(32, 8) };
-            let (_, mut b) = pair(cfg, u32::MAX - 4);
-            b.set_receive_buffer(capacity as usize);
-            packet(&mut b, 40);
-            let (next, ack) = (b.receive.next(), b.snd_una);
-            let payload = vec![1; (capacity - old) as usize];
-            inject(&mut b, 41, next, ack, ACK, 20000, &payload);
-            packet(&mut b, 41);
+            let (_, mut b) = pair(ConnectionConfig { delayed_ack_us: 0, ..config(32, 8) }, u32::MAX - 4);
+            b.set_receive_buffer(cap as usize); packet(&mut b, 40);
+            let (nx, pl) = (b.receive.next(), (cap - old) as usize); feed(&mut b, 41, pl, 1); packet(&mut b, 41);
             assert_eq!((b.receive_window(), b.ack_pending), (old, false));
-            let expected = old <= capacity / 2;
-            let mut out = [0; 64];
-            assert_eq!(b.read_stream(&mut out), Ok((payload.len(), expected, b.receive.storage())));
-            assert_eq!(b.ack_pending, expected);
+            let (exp, mut out) = (old <= cap / 2, [0; 64]);
+            assert_eq!((b.read_stream(&mut out), b.ack_pending), (Ok((pl, exp, b.receive.storage())), exp));
             let len = b.transmit(42, &mut out).unwrap();
-            if expected {
-                let seg = seg_b(&out[..len.unwrap()]);
-                assert_eq!((u32::from(seg.header.window), seg.header.acknowledgment), (capacity, next.wrapping_add(payload.len() as u32).0));
-            } else {
-                assert_eq!(len, None);
-            }
+            if exp { let s = seg_b(&out[..len.unwrap()]); assert_eq!((u32::from(s.header.window), s.header.acknowledgment), (cap, s_u(nx, pl as u32))); } else { assert_eq!(len, None); }
         }
     }
-}
-
-#[test]
-fn coalesced_read_credit_unscaled_large_mss_buffer_drain() {
     for iss in [100, u32::MAX - 32] {
         for coalesce in [false, true] {
             let cfg = ConnectionConfig { delayed_ack_us: 0, coalesce_read_window_updates: coalesce, ..config(262144, 40000) };
-            let mut bytes = [0; 64];
-            let n = wire::encode(
-                ip(tuple()),
-                Header { source_port: 1000, destination_port: 2000, sequence: iss, acknowledgment: 0, flags: SYN, window: u16::MAX, urgent_pointer: 0 },
-                &[2, 4, 156, 64], // MSS = 40000.
-                b"",
-                &mut bytes,
-            ).unwrap();
-            let mut b = Connection::passive(reverse(tuple()), cfg, 900, 0, &seg_a(&bytes[..n])).unwrap();
-            let synack = packet(&mut b, 10);
-            let synack = seg_b(&synack);
-            assert_eq!((synack.options.window_scale, synack.header.window), (None, u16::MAX));
-            let ack = b.snd_nxt;
-            inject(&mut b, 20, Seq(iss).wrapping_add(1), ack, ACK, u16::MAX, b"");
+            let n = wire::encode(ip(tuple()), Header { source_port: 1000, destination_port: 2000, sequence: iss, acknowledgment: 0, flags: SYN, window: u16::MAX, urgent_pointer: 0 }, &[2, 4, 156, 64], b"", &mut raw).unwrap();
+            let mut b = Connection::passive(reverse(tuple()), cfg, 900, 0, &seg_a(&raw[..n])).unwrap();
+            let sa = tx(&mut b, 10); assert_eq!((sa.o.window_scale, sa.h.window), (None, u16::MAX));
+            let ak = b.snd_nxt; inject(&mut b, 20, Seq(iss).wrapping_add(1), ak, ACK, u16::MAX, b"");
             assert_eq!((b.state(), b.scaling, b.window_threshold()), (State::Established, false, 40000));
             for step in 0..5 {
-                let next = b.receive.next();
-                inject(&mut b, 30 + step, next, ack, ACK, u16::MAX, &vec![1; 40000]);
-                let _raw = packet(&mut b, 30 + step); let seg = seg_b(&_raw);
-                assert_eq!(seg.header.acknowledgment, next.wrapping_add(40000).0);
-                assert_eq!(seg.header.window, if step < 4 { u16::MAX } else { 25535 });
+                let nx = b.receive.next(); inject(&mut b, 30 + step, nx, ak, ACK, u16::MAX, &vec![1; 40000]);
+                let s = tx(&mut b, 30 + step); assert_eq!((s.ack(), s.h.window), (s_u(nx, 40000), if step < 4 { u16::MAX } else { 25535 }));
             }
-            assert_eq!(b.receive_window(), 25535);
-            let promised = b.advertised_edge;
-            let mut drained = vec![0; 200000];
-            assert_eq!(b.read(&mut drained), Ok(200000));
-            assert!(drained.iter().all(|&byte| byte == 1));
-            assert_eq!((b.receive_used, b.advertised_window(false), b.ack_pending), (0, u16::MAX, true));
-            assert_eq!(b.read_window_threshold(b.receive_window()), if coalesce { 25535 } else { 40000 });
-            assert_eq!(b.advertised_edge, promised);
-            small_tx(&mut b, 40, 19);
-            assert_eq!(b.advertised_edge, promised);
-            let bytes = packet(&mut b, 41);
-            let seg = seg_b(&bytes);
-            assert_eq!((seg.header.flags, seg.header.window, seg.payload.is_empty()), (ACK, u16::MAX, true));
-            assert_eq!(b.advertised_edge.distance_from(promised), 40000);
-            assert!(window_bound(&b, b.receive_capacity).at_or_after(b.advertised_edge));
-            no_tx(&mut b, 42);
+            let (p, mut dr) = (b.advertised_edge, vec![0; 200000]);
+            assert!(b.receive_window() == 25535 && b.read(&mut dr) == Ok(200000) && dr.iter().all(|&x| x == 1));
+            assert_eq!((b.receive_used, b.advertised_window(false), b.ack_pending, b.read_window_threshold(b.receive_window()), b.advertised_edge), (0, u16::MAX, true, if coalesce { 25535 } else { 40000 }, p));
+            small_noop(&mut b, 40, 19, |b| b.advertised_edge);
+            let s = tx(&mut b, 41);
+            assert_eq!((s.flags(), s.h.window, s.p.is_empty(), b.advertised_edge.distance_from(p)), (ACK, u16::MAX, true, 40000));
+            assert!(window_bound(&b, b.receive_capacity).at_or_after(b.advertised_edge)); no_tx(&mut b, 42);
         }
     }
-}
-
-#[test]
-fn coalesced_read_credit_reopens_scaled_zero_with_retained_promise() {
-    let cfg = ConnectionConfig { delayed_ack_us: 0, coalesce_read_window_updates: true, ..config(65536, 1460) };
-    let (_, mut b) = pair(cfg, u32::MAX - 32);
-    b.immediate_ack();
-    packet(&mut b, 40);
-    let ack = b.snd_una;
-    for _ in 0..3 {
-        let next = b.receive.next();
-        inject(&mut b, 41, next, ack, ACK, 20000, &vec![1; 21845]);
-        packet(&mut b, 41);
+    let (_, mut b) = pair(ConnectionConfig { delayed_ack_us: 0, coalesce_read_window_updates: true, ..config(65536, 1460) }, u32::MAX - 32);
+    b.immediate_ack(); packet(&mut b, 40); for _ in 0..3 { feed(&mut b, 41, 21845, 1); packet(&mut b, 41); }
+    assert_eq!((b.receive_window(), b.advertised_window(false)), (1, 0)); let p = b.advertised_edge;
+    assert_eq!((b.read(&mut vec![0; 21845]), b.read_window_threshold(b.receive_window()), b.ack_pending), (Ok(21845), b.window_threshold(), true));
+    small_noop(&mut b, 42, 19, |b| b.advertised_edge);
+    let nx = b.receive.next(); feed(&mut b, 43, 1, b'x');
+    assert_eq!((b.receive.next(), b.advertised_edge), (s_add(nx, 1), p));
+    assert!(tx(&mut b, 43).h.window != 0 && b.advertised_edge.after(p) && window_bound(&b, b.receive_capacity).at_or_after(b.advertised_edge));
+    let (_, mut b) = pair(ConnectionConfig { delayed_ack_us: 0, receive_capacity_max: 1 << 17, ..config(4, 1) }, u32::MAX - 1);
+    assert_eq!((b.scaling, b.local_scale), (true, 2)); feed(&mut b, 40, 1, b'x');
+    assert_eq!((tx(&mut b, 40).h.window, b.receive_window()), (0, 3));
+    assert_eq!((b.read_stream(&mut [0]), tx(&mut b, 41).h.window), (Ok((1, true, b.receive.storage())), 1));
+    for cap in [1, 2, 3, 16, 64] {
+        let (_, mut b) = pair(ConnectionConfig { coalesce_read_window_updates: true, ..config(cap, 32) }, u32::MAX);
+        let th = (cap / 2).max(1); assert_eq!(b.read_window_threshold(b.receive_window()), cap as u32);
+        feed(&mut b, 40, cap, 1); packet(&mut b, 40); assert_eq!(b.receive_window(), 0);
+        if th < cap { assert_eq!(b.read(&mut vec![0; th]), Ok(th)); assert!(!b.ack_pending); }
+        let rest = cap - if th < cap { th } else { 0 };
+        assert_eq!(b.read(&mut vec![0; rest]), Ok(rest)); assert!(b.ack_pending); packet(&mut b, 41); assert_eq!(b.receive_window(), cap as u32);
     }
-    assert_eq!((b.receive_window(), b.advertised_window(false)), (1, 0));
-    let promised = b.advertised_edge;
-    assert_eq!(b.read(&mut vec![0; 21845]), Ok(21845));
-    assert_eq!((b.read_window_threshold(b.receive_window()), b.ack_pending), (b.window_threshold(), true));
-    small_tx(&mut b, 42, 19);
-    assert_eq!(b.advertised_edge, promised);
-    let next = b.receive.next();
-    inject(&mut b, 43, next, ack, ACK, 20000, b"x");
-    assert_eq!((b.receive.next(), b.advertised_edge), (next.wrapping_add(1), promised));
-    assert_ne!(seg_b(&packet(&mut b, 43)).header.window, 0);
-    assert!(b.advertised_edge.after(promised) && window_bound(&b, b.receive_capacity).at_or_after(b.advertised_edge));
-}
-
-#[test]
-fn coalesced_read_credit_reopens_a_subscale_promise_above_half_the_ceiling() {
-    let cfg = ConnectionConfig { delayed_ack_us: 0, receive_capacity_max: 1 << 17, ..config(4, 1) };
-    let (_, mut b) = pair(cfg, u32::MAX - 1);
-    assert_eq!((b.scaling, b.local_scale), (true, 2));
-    let (next, ack) = (b.receive.next(), b.snd_una);
-    inject(&mut b, 40, next, ack, ACK, 20000, b"x");
-    assert_eq!((seg_b(&packet(&mut b, 40)).header.window, b.receive_window()), (0, 3));
-    assert_eq!(b.read_stream(&mut [0]), Ok((1, true, b.receive.storage())));
-    assert_eq!(seg_b(&packet(&mut b, 41)).header.window, 1);
-}
-
-#[test]
-fn coalesced_read_credit_small_capacity_and_validation() {
-    for capacity in [1, 2, 3, 16, 64] {
-        let cfg = ConnectionConfig { coalesce_read_window_updates: true, ..config(capacity, 32) };
-        let (_, mut b) = pair(cfg, u32::MAX);
-        let threshold = (capacity / 2).max(1);
-        assert_eq!(b.read_window_threshold(b.receive_window()), capacity as u32);
-        let (next, ack) = (b.receive.next(), b.snd_una);
-        inject(&mut b, 40, next, ack, ACK, 20000, &vec![1; capacity]);
-        packet(&mut b, 40);
-        assert_eq!(b.receive_window(), 0);
-        if threshold < capacity {
-            assert_eq!(b.read(&mut vec![0; threshold]), Ok(threshold));
-            assert!(!b.ack_pending);
-        }
-        let rest = capacity - if threshold < capacity { threshold } else { 0 };
-        assert_eq!(b.read(&mut vec![0; rest]), Ok(rest));
-        assert!(b.ack_pending);
-        packet(&mut b, 41);
-        assert_eq!(b.receive_window(), capacity as u32);
-    }
-    for (capacity, mss) in [(0, 8), ((65535usize << 14) + 1, 8), (64, 0), (64, 65496)] {
-        let cfg = ConnectionConfig { coalesce_read_window_updates: true, ..config(capacity, mss) };
-        assert!(matches!(Connection::active(tuple(), cfg, 100, 0), Err(Error::InvalidArgument)));
+    for (cap, mss) in [(0, 8), ((65535usize << 14) + 1, 8), (64, 0), (64, 65496)] {
+        assert!(matches!(Connection::active(tuple(), ConnectionConfig { coalesce_read_window_updates: true, ..config(cap, mss) }, 100, 0), Err(Error::InvalidArgument)));
     }
     let (_, mut b) = pair(config(64, 8), 100);
-    b.config.coalesce_read_window_updates = true;
-    b.receive_capacity = 65535usize << 14;
-    b.local_scale = 14;
-    b.advertised_edge = b.receive.next().wrapping_add(65535 << 14);
-    b.mss = 65495;
+    (b.config.coalesce_read_window_updates, b.receive_capacity, b.local_scale, b.advertised_edge, b.mss) = (true, 65535 << 14, 14, s_add(b.receive.next(), 65535 << 14), 65495);
     assert_eq!(b.read_window_threshold(b.receive_window()), 65535 << 14);
-    b.scaling = false;
-    assert_eq!(b.read_window_threshold(b.receive_window()), 65535 << 14);
-}
-
-#[test]
-fn read_credit_reopens_zero_window_at_sws_threshold() {
-    for (capacity, mss, coalesce, size) in [
-        (64, 32, false, 64),
-        (65536, 1460, false, 1024),
-        (64, 32, true, 64),
-        (65536, 1460, true, 1024),
-    ] {
-        let cfg = ConnectionConfig { delayed_ack_us: 0, coalesce_read_window_updates: coalesce, ..config(capacity, mss) };
-        let (_, mut b) = pair(cfg, u32::MAX - 32);
-        b.immediate_ack();
-        packet(&mut b, 40);
-        let ack = b.snd_una;
-        let mut remaining = capacity;
-        while remaining != 0 {
-            let count = remaining.min(size);
-            let next = b.receive.next();
-            inject(&mut b, 41, next, ack, ACK, 20000, &vec![1; count]);
-            while b.transmit(41, &mut [0; 64]).unwrap().is_some() {}
-            remaining -= count;
-        }
+    b.scaling = false; assert_eq!(b.read_window_threshold(b.receive_window()), 65535 << 14);
+    for (cap, mss, coalesce, sz) in [(64, 32, false, 64), (65536, 1460, false, 1024), (64, 32, true, 64), (65536, 1460, true, 1024)] {
+        let (_, mut b) = pair(ConnectionConfig { delayed_ack_us: 0, coalesce_read_window_updates: coalesce, ..config(cap, mss) }, u32::MAX - 32);
+        b.immediate_ack(); packet(&mut b, 40); let mut rem = cap;
+        while rem != 0 { let c = rem.min(sz); feed(&mut b, 41, c, 1); drain_pkts(&mut b, 41); rem -= c; }
         assert_eq!((b.receive_window(), b.advertised_window(false)), (0, 0));
-        let promised = b.advertised_edge;
-        let threshold = b.window_threshold() as usize;
-        let below = if size >= threshold { threshold - 1 } else { size };
-        assert_eq!(b.read(&mut vec![0; below]), Ok(below));
-        assert_eq!((b.ack_pending, b.advertised_window(false)), (false, 0));
-        no_tx(&mut b, 42);
-        let credit = threshold.next_multiple_of(size);
-        assert_eq!(b.read(&mut vec![0; credit - below]), Ok(credit - below));
-        assert!(b.ack_pending);
-        small_tx(&mut b, 43, 19);
-        assert_eq!((b.receive_window(), b.advertised_edge, b.ack_pending), (0, promised, true));
-        assert_eq!(u32::from(seg_b(&packet(&mut b, 43)).header.window) << b.local_scale, credit as u32);
-        assert_eq!(b.advertised_edge.distance_from(promised), credit as u32);
-        no_tx(&mut b, 44);
+        let (p, th) = (b.advertised_edge, b.window_threshold() as usize);
+        let below = if sz >= th { th - 1 } else { sz };
+        assert_eq!((b.read(&mut vec![0; below]), b.ack_pending, b.advertised_window(false)), (Ok(below), false, 0)); no_tx(&mut b, 42);
+        let cr = th.next_multiple_of(sz); assert_eq!(b.read(&mut vec![0; cr - below]), Ok(cr - below)); assert!(b.ack_pending);
+        small_noop(&mut b, 43, 19, |b| (b.receive_window(), b.advertised_edge, b.ack_pending));
+        assert_eq!((u32::from(tx(&mut b, 43).h.window) << b.local_scale, b.advertised_edge.distance_from(p)), (cr as u32, cr as u32)); no_tx(&mut b, 44);
     }
 }
 
 #[test]
-fn eof_reads_do_not_generate_an_unbounded_ack_stream() {
-    let (mut a, mut b) = pair(config(64, 8), 100);
-    b.shutdown().unwrap();
-    deliver(&mut b, &mut a, 40);
-    deliver(&mut a, &mut b, 50);
-    for now in 60..100 {
-        assert_eq!(a.read(&mut [0; 8]), Ok(0));
-        assert_eq!(a.transmit(now, &mut [0; 64]), Ok(None));
+fn read_credit_ack_triggers_fin_and_eof_silence() {
+    for iss in [100, u32::MAX - 32] {
+        for tr in 0..4 {
+            let (_, mut b) = pair(config(64, 8), iss);
+            let (nx, ak) = (b.receive.next(), b.snd_una); inject(&mut b, 40, nx, ak, ACK, 20000, &[1; 8]);
+            let dl = b.ack_deadline.unwrap();
+            match tr { 1 => b.immediate_ack(), 2 => { b.write(b"reply").unwrap(); } 3 => { let nx = b.receive.next(); inject(&mut b, 41, nx, ak, ACK | FIN, 20000, b""); assert!(b.receive.eof()); } _ => {} }
+            let st = (b.ack_pending, b.ack_deadline); assert_eq!((b.read(&mut [0; 8]), (b.ack_pending, b.ack_deadline)), (Ok(8), st));
+            let now = if tr == 0 { no_tx(&mut b, 42); b.timeout(dl).unwrap(); dl } else { 42 };
+            let s = tx(&mut b, now);
+            assert_eq!((s.flags() & ACK, s.ack(), s.h.window, &s.p[..]), (ACK, b.receive.next().0, 64, if tr == 2 { &b"reply"[..] } else { b"" }));
+            no_tx(&mut b, now + 1); if tr == 3 { assert_eq!(b.read(&mut [0; 8]), Ok(0)); no_tx(&mut b, now + 2); }
+        }
+        let (_, mut b) = pair(config(64, 8), iss); let (nx, ak) = (b.receive.next(), b.snd_una);
+        inject(&mut b, 40, nx, ak, ACK | FIN, 20000, &[1; 48]); packet(&mut b, 40);
+        assert_eq!(b.read(&mut [0; 48]), Ok(48)); no_tx(&mut b, 41);
     }
+    for cap in [4096, 1 << 20] {
+        let ack_of = |fin: u8| {
+            let (_, mut b) = pair(config(cap, 1000), 100); let (nx, ak) = (b.receive.next(), b.snd_una);
+            inject(&mut b, 40, nx, ak, ACK | PSH | fin, 20000, &[7; 1000]);
+            let now = if b.ack_pending { 40 } else { let d = b.ack_deadline.unwrap(); b.timeout(d).unwrap(); d };
+            let h = tx(&mut b, now).h; assert_eq!(h.acknowledgment, b.receive.next().0);
+            let sh = if b.scaling { b.local_scale } else { 0 }; assert_eq!(sh != 0, cap > 65535);
+            (b, h.window, Seq(h.acknowledgment).wrapping_add(u32::from(h.window) << sh), now)
+        };
+        let (_, _, open, _) = ack_of(0); let (mut b, w, edge, now) = ack_of(FIN); assert!(b.receive.eof() && w != 0);
+        if b.local_scale == 0 { assert_eq!((edge, usize::from(w)), (open, cap - 1001)); }
+        else { assert!(edge.distance_from(open).min(open.distance_from(edge)) < 1 << b.local_scale); }
+        assert_eq!(b.read(&mut [0; 1000]), Ok(1000)); no_tx(&mut b, now + 1);
+    }
+    let (mut a, mut b) = pair(config(64, 8), 100); b.shutdown().unwrap(); deliver(&mut b, &mut a, 40); deliver(&mut a, &mut b, 50);
+    for now in 60..100 { assert_eq!((a.read(&mut [0; 8]), a.transmit(now, &mut [0; 64])), (Ok(0), Ok(None))); }
 }
 
 #[test]
@@ -8136,27 +5317,18 @@ fn eof_reads_do_not_generate_an_unbounded_ack_stream() {
 //# plus 2 segments. In other words, the sender can only send two segments beyond the
 //# congestion window (cwnd).
 fn limited_transmit_is_one_packet_per_duplicate_and_excluded_from_threshold() {
-    let (mut a, mut b) = primed_pair(config(64, 4), 100);
-    a.write(b"abcdefghijklmnopqrstuvwxyzABCDEF").unwrap();
-    let pkts = tx_n(&mut a, 40, 4);
-    assert_eq!(a.flight(), 16);
-    no_tx(&mut a, 40);
+    let (mut a, mut b) = primed_pair(config(64, 4), 100); a.write(b"abcdefghijklmnopqrstuvwxyzABCDEF").unwrap();
+    let pkts = tx_n(&mut a, 40, 4); assert_eq!(a.flight(), 16); no_tx(&mut a, 40);
     let cwnd = a.congestion.cwnd();
-    for (now, bytes) in [(50, &pkts[1]), (60, &pkts[2])] {
-        b.input(now, &seg_a(bytes)).unwrap();
-        deliver(&mut b, &mut a, now);
+    for (now, raw) in [(50, &pkts[1]), (60, &pkts[2])] {
+        b.input(now, &seg_a(raw)).unwrap(); deliver(&mut b, &mut a, now);
         assert_eq!((a.limited_pending, a.congestion.cwnd()), (true, cwnd));
-        let next = a.snd_nxt;
-        let extra = packet(&mut a, now);
-        let seg = seg_a(&extra);
-        assert_eq!((seg.header.sequence, seg.payload.len(), a.congestion.cwnd(), a.limited_pending), (next.0, 4, cwnd, false));
-        no_tx(&mut a, now);
+        let nx = a.snd_nxt; let s = tx(&mut a, now);
+        assert_eq!((s.seq(), s.len(), a.congestion.cwnd(), a.limited_pending), (nx.0, 4, cwnd, false)); no_tx(&mut a, now);
     }
     assert_eq!((a.flight(), a.limited_sent), (24, 8));
-    b.input(70, &seg_a(&pkts[3])).unwrap();
-    deliver(&mut b, &mut a, 70);
-    assert_eq!((a.retx_pending, a.congestion.ssthresh()), (true, 8));
-    assert_eq!(seg_a(&packet(&mut a, 80)).payload, b"abcd");
+    b.input(70, &seg_a(&pkts[3])).unwrap(); deliver(&mut b, &mut a, 70);
+    assert_eq!((a.retx_pending, a.congestion.ssthresh(), &tx(&mut a, 80).p[..]), (true, 8, &b"abcd"[..]));
 }
 
 #[test]
@@ -8165,26 +5337,15 @@ fn limited_transmit_is_one_packet_per_duplicate_and_excluded_from_threshold() {
 //= reason=Ordinary first two duplicate ACKs: no peer-window headroom emits nothing; one-MSS headroom emits one fresh packet only. Queue exhaustion independently emits nothing. Failed encoding preserves grant/accounting and successful output preserves cwnd.
 //# The receiver's advertised window allows the transmission of the segment.
 fn limited_transmit_window_queue_and_failed_output() {
-    for (window, queued, packets) in [(16, 32, 0), (20, 32, 1), (64, 16, 0)] {
-        let (mut a, _) = primed_pair(config(64, 4), u32::MAX - 7);
-        a.write(&vec![1; queued]).unwrap();
-        tx_n(&mut a, 40, 4);
-        let una = a.snd_una;
-        if a.snd_wnd != u32::from(window) { ack_a(&mut a, 45, una, window); }
+    for (w, q, n) in [(16, 32, 0), (20, 32, 1), (64, 16, 0)] {
+        let (mut a, _) = primed_pair(config(64, 4), u32::MAX - 7); send_n(&mut a, 40, 1, q, 4);
+        let una = a.snd_una; if a.snd_wnd != u32::from(w) { ack_a(&mut a, 45, una, w); }
         let (cwnd, end) = (a.congestion.cwnd(), a.snd_nxt);
-        for duplicate in 1..=2 {
-            let now = 50 + u64::from(duplicate) * 10;
-            ack_a(&mut a, now, una, window);
-            assert_eq!((a.duplicate_acks, a.limited_pending), (duplicate, true));
-            if duplicate <= packets {
-                small_tx(&mut a, now, 8);
-                assert_eq!((a.snd_nxt, a.limited_sent, a.limited_pending), (end, 0, true));
-                let _raw = packet(&mut a, now); let seg = seg_a(&_raw);
-                assert_eq!((seg.header.sequence, seg.payload.len()), (end.0, 4));
-            }
-            no_tx(&mut a, now);
-            assert_eq!((a.congestion.cwnd(), a.limited_sent), (cwnd, u32::from(packets) * 4));
-            assert!(a.flight() <= u32::from(window) && a.flight() <= cwnd + 2 * a.mss as u32);
+        for d in 1..=2 {
+            let now = 50 + u64::from(d) * 10; ack_a(&mut a, now, una, w); assert_eq!((a.duplicate_acks, a.limited_pending), (d, true));
+            if d <= n { small_noop(&mut a, now, 8, |a| (a.snd_nxt, a.limited_sent, a.limited_pending)); let s = tx(&mut a, now); assert_eq!((s.seq(), s.len()), (end.0, 4)); }
+            no_tx(&mut a, now); assert_eq!((a.congestion.cwnd(), a.limited_sent), (cwnd, u32::from(n) * 4));
+            assert!(a.flight() <= u32::from(w) && a.flight() <= cwnd + 2 * a.mss as u32);
         }
     }
 }
@@ -8209,73 +5370,31 @@ fn limited_transmit_window_queue_and_failed_output() {
 //# "collapsing" RTO back down after it has been subject to exponential back off (rule
 //# 5.5).
 fn karn_discards_retransmission_samples_but_can_time_fresh_sequence_space() {
-    let (mut a, _) = pair(config(64, 4), 100);
-    a.write(b"abcdefghijkl").unwrap();
-    tx_n(&mut a, 40, 2);
-    let deadline = a.rto_deadline.unwrap();
-    a.timeout(deadline).unwrap();
-    packet(&mut a, deadline);
-    assert!(a.sample.is_none());
-    ack_a(&mut a, deadline + 10, Seq(105), 64);
-    assert_eq!(seg_a(&packet(&mut a, deadline + 20)).payload, b"efgh");
-    assert!(a.sample.is_none());
-    assert_eq!(seg_a(&packet(&mut a, deadline + 20)).payload, b"ijkl");
-    assert_eq!(a.sample, Some((Seq(113), deadline + 20)));
-    ack_a(&mut a, deadline + 30, Seq(113), 64);
-    assert_eq!((a.sample, a.rto()), (None, 1_000_000));
+    let (mut a, _) = pair(config(64, 4), 100); a.write(b"abcdefghijkl").unwrap(); tx_n(&mut a, 40, 2);
+    let dl = fire_rto(&mut a); packet(&mut a, dl); assert!(a.sample.is_none());
+    ack_a(&mut a, dl + 10, Seq(105), 64); assert_eq!((&tx(&mut a, dl + 20).p[..], a.sample), (&b"efgh"[..], None));
+    assert_eq!((&tx(&mut a, dl + 20).p[..], a.sample), (&b"ijkl"[..], Some((Seq(113), dl + 20))));
+    ack_a(&mut a, dl + 30, Seq(113), 64); assert_eq!((a.sample, a.rto()), (None, 1_000_000));
 }
 
 #[test]
-fn non_sack_timeout_resends_the_flight_go_back_n_under_slow_start() {
+fn non_sack_rto_go_back_n_and_lost_fin() {
     for iss in [100, u32::MAX - 150] {
-        let (mut a, _) = pair(config(4096, 100), iss);
-        a.set_nagle(false);
-        a.write(&[7; 1200]).unwrap();
-        let base = a.snd_una;
-        let originals = super::test_support::drain_wire(&mut a, 40, 2048, 32).len();
-        assert!(originals >= 4, "{originals}");
-        let (high, deadline) = (a.snd_nxt, a.rto_deadline.unwrap());
-        a.timeout(deadline).unwrap();
-        assert_eq!(a.congestion.cwnd(), 100);
-        let sent = |a: &mut Connection, now| {
-            super::test_support::drain_wire(a, now, 2048, 16)
-                .into_iter()
-                .map(|(seq, len, _)| (Seq(seq).distance_from(base), len))
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(sent(&mut a, deadline), [(0, 100)]);
-        ack_a(&mut a, deadline + 10, base.wrapping_add(100), 4096);
-        assert_eq!((sent(&mut a, deadline + 10), a.snd_nxt), (vec![(100, 100), (200, 100)], high));
-        // The receiver held [200, 300): the frontier skips it.
-        ack_a(&mut a, deadline + 20, base.wrapping_add(300), 4096);
-        let flight = high.distance_from(base);
-        assert_eq!(sent(&mut a, deadline + 20), (3..6).map(|i| (i * 100, 100)).collect::<Vec<_>>(), "{flight}");
-        let mut now = deadline + 20;
-        while a.sack_post_rto.is_some() {
-            now += 10;
-            assert!(now < a.rto_deadline.unwrap(), "repair waited for a timeout");
-            let ack = a.data_high();
-            ack_a(&mut a, now, ack, 4096);
-            super::test_support::drain_wire(&mut a, now, 2048, 16);
-        }
+        let (mut a, _) = pair(config(4096, 100), iss); a.set_nagle(false); a.write(&[7; 1200]).unwrap();
+        let base = a.snd_una; assert!(drain_pkts(&mut a, 40).len() >= 4);
+        let (high, dl) = (a.snd_nxt, fire_rto(&mut a)); assert_eq!(a.congestion.cwnd(), 100);
+        let sent = |a: &mut Connection, now| drain_pkts(a, now).into_iter().map(|p| (Seq(p.seq()).distance_from(base), p.len())).collect::<Vec<_>>();
+        assert_eq!(sent(&mut a, dl), [(0, 100)]);
+        ack_off(&mut a, dl + 10, base, 100, 4096); assert_eq!((sent(&mut a, dl + 10), a.snd_nxt), (vec![(100, 100), (200, 100)], high));
+        ack_off(&mut a, dl + 20, base, 300, 4096); assert_eq!(sent(&mut a, dl + 20), (3..6).map(|i| (i * 100, 100)).collect::<Vec<_>>());
+        let mut now = dl + 20;
+        while a.sack_post_rto.is_some() { now += 10; assert!(now < a.rto_deadline.unwrap()); let ak = a.data_high(); ack_a(&mut a, now, ak, 4096); drain_pkts(&mut a, now); }
         assert!(a.snd_una.at_or_after(high) && a.consecutive_timeouts == 0 && (a.snd_nxt.after(high) || a.send.len() == 0));
     }
-}
-
-#[test]
-fn lost_payload_and_fin_are_retransmitted_together() {
-    let (mut a, mut b) = pair(config(64, 8), 100);
-    a.write(b"last").unwrap();
-    a.shutdown().unwrap();
-    let _lost = packet(&mut a, 40);
-    let (high, deadline) = (a.snd_nxt, a.rto_deadline.unwrap());
-    a.timeout(deadline).unwrap();
-    let bytes = deliver(&mut a, &mut b, deadline);
-    let seg = seg_a(&bytes);
-    assert_eq!((seg.payload, seg.header.flags & FIN != 0, a.snd_nxt), (&b"last"[..], true, high));
-    assert_eq!((b.read(&mut [0; 8]), b.read(&mut [0; 8])), (Ok(4), Ok(0)));
-    deliver(&mut b, &mut a, deadline);
-    assert_eq!((a.state(), a.rto_deadline), (State::FinWait2, None));
+    let (mut a, mut b) = pair(config(64, 8), 100); a.write(b"last").unwrap(); a.shutdown().unwrap(); packet(&mut a, 40);
+    let (high, dl) = (a.snd_nxt, fire_rto(&mut a)); let s = del_p(&mut a, &mut b, dl);
+    assert_eq!((&s.p[..], s.flags() & FIN != 0, a.snd_nxt, b.read(&mut [0; 8]), b.read(&mut [0; 8])), (&b"last"[..], true, high, Ok(4), Ok(0)));
+    deliver(&mut b, &mut a, dl); assert_eq!((a.state(), a.rto_deadline), (State::FinWait2, None));
 }
 
 #[test]
@@ -8292,32 +5411,17 @@ fn lost_payload_and_fin_are_retransmitted_together() {
 //# off (MUST-25).
 fn keepalive_can_be_disabled_or_overridden_without_reusing_stale_deadlines() {
     assert_eq!((ConnectionConfig::default().keepalive, KeepaliveConfig::default().idle_us), (None, 7_200_000_000));
-    let (mut a, _) = pair(config(64, 8), 100);
-    a.update_time(1_000_000).unwrap();
-    let keepalive = KeepaliveConfig { idle_us: 100, interval_us: 50, probes: 2, send_garbage: false };
-    a.set_keepalive(Some(keepalive)).unwrap();
-    assert_eq!(a.next_deadline(), Some(1_000_100));
-    a.timeout(1_000_100).unwrap();
-    packet(&mut a, 1_000_100);
-    assert_eq!(a.keepalive_probes, 1);
-    a.update_time(1_000_120).unwrap();
-    a.set_keepalive(Some(keepalive)).unwrap();
-    assert_eq!((a.keepalive_probes, a.next_deadline()), (0, Some(1_000_220)));
-    a.timeout(1_000_220).unwrap();
-    assert!(a.keepalive_pending);
-    a.set_keepalive(None).unwrap();
-    assert_eq!((a.keepalive_pending, a.next_deadline()), (false, None));
-    no_tx(&mut a, 1_000_220);
-    for invalid in [
-        KeepaliveConfig { idle_us: 0, ..keepalive },
-        KeepaliveConfig { interval_us: 0, ..keepalive },
-        KeepaliveConfig { probes: 1, ..keepalive },
-    ] {
-        assert_eq!(a.set_keepalive(Some(invalid)), Err(Error::InvalidArgument));
+    let (mut a, _) = pair(config(64, 8), 100); a.update_time(1_000_000).unwrap();
+    let ka = KeepaliveConfig { idle_us: 100, interval_us: 50, probes: 2, send_garbage: false };
+    a.set_keepalive(Some(ka)).unwrap(); assert_eq!(a.next_deadline(), Some(1_000_100));
+    a.timeout(1_000_100).unwrap(); packet(&mut a, 1_000_100); assert_eq!(a.keepalive_probes, 1);
+    a.update_time(1_000_120).unwrap(); a.set_keepalive(Some(ka)).unwrap(); assert_eq!((a.keepalive_probes, a.next_deadline()), (0, Some(1_000_220)));
+    a.timeout(1_000_220).unwrap(); assert!(a.keepalive_pending);
+    a.set_keepalive(None).unwrap(); assert_eq!((a.keepalive_pending, a.next_deadline()), (false, None)); no_tx(&mut a, 1_000_220);
+    for inv in [KeepaliveConfig { idle_us: 0, ..ka }, KeepaliveConfig { interval_us: 0, ..ka }, KeepaliveConfig { probes: 1, ..ka }] {
+        assert_eq!(a.set_keepalive(Some(inv)), Err(Error::InvalidArgument));
     }
-    let mut cfg = config(64, 8);
-    cfg.keepalive = Some(keepalive);
-    assert!(Connection::active(tuple(), cfg, 100, 0).is_ok());
+    assert!(Connection::active(tuple(), cfg_with(64, 8, |c| c.keepalive = Some(ka)), 100, 0).is_ok());
 }
 #[test]
 //= https://www.rfc-editor.org/rfc/rfc9293#section-3.10.4
@@ -8326,25 +5430,11 @@ fn keepalive_can_be_disabled_or_overridden_without_reusing_stale_deadlines() {
 //# SENDs, or RECEIVEs.
 fn syn_sent_shutdown_cancels_unsent_and_sent_open() {
     for sent in [false, true] {
-        let mut a = Connection::active(tuple(), config(64, 8), 100, 0).unwrap();
-        a.write(b"queued").unwrap();
-        if sent {
-            packet(&mut a, 0);
-            // Even an already queued response must not escape local cancellation.
-            inject(&mut a, 10, Seq(0), Seq(999), ACK, 64, b"");
-            assert!(a.pending_rst.is_some());
-        }
+        let mut a = Connection::active(tuple(), config(64, 8), 100, 0).unwrap(); a.write(b"queued").unwrap();
+        if sent { packet(&mut a, 0); inject(&mut a, 10, Seq(0), Seq(999), ACK, 64, b""); assert!(a.pending_rst.is_some()); }
         a.shutdown().unwrap();
-        assert_eq!(a.state(), State::Closed);
-        assert_eq!(a.close_reason(), Some(CloseReason::Normal));
-        assert_eq!(a.take_events().closed, Some(CloseReason::Normal));
-        assert_eq!(a.write(b"late"), Err(Error::InvalidState));
-        assert_eq!(a.read(&mut [0; 1]), Err(Error::InvalidState));
-        assert_eq!(a.next_deadline(), None);
-        assert_eq!(a.transmit(20, &mut []), Ok(None));
-        a.timeout(180_000_000).unwrap();
-        assert_eq!(a.transmit(180_000_000, &mut [0; 64]), Ok(None));
-        a.shutdown().unwrap();
+        assert_eq!((a.state(), a.close_reason(), a.take_events().closed, a.write(b"late"), a.read(&mut [0; 1]), a.next_deadline(), a.transmit(20, &mut [])), (State::Closed, Some(CloseReason::Normal), Some(CloseReason::Normal), Err(Error::InvalidState), Err(Error::InvalidState), None, Ok(None)));
+        a.timeout(180_000_000).unwrap(); no_tx(&mut a, 180_000_000); a.shutdown().unwrap();
     }
 }
 
@@ -8362,42 +5452,23 @@ fn syn_sent_shutdown_cancels_unsent_and_sent_open() {
 //= type=test
 //# Respond with "ok" and delete the TCB, enter CLOSED state, and return.
 fn abort_state_matrix_cancels_work_and_only_resets_required_states() {
-    for state in [
-        State::SynSent, State::SynReceived, State::Established, State::FinWait1, State::FinWait2,
-        State::CloseWait, State::Closing, State::LastAck, State::TimeWait,
-    ] {
-        let (mut a, _) = pair(config(64, 8), 100);
-        a.write(b"queued").unwrap();
-        a.state = state;
-        a.pending_rst = Some((Seq(999), true));
+    for st in [State::SynSent, State::SynReceived, State::Established, State::FinWait1, State::FinWait2, State::CloseWait, State::Closing, State::LastAck, State::TimeWait] {
+        let (mut a, _) = pair(config(64, 8), 100); a.write(b"queued").unwrap(); a.state = st; a.pending_rst = Some((Seq(999), true)); a.abort();
+        assert_eq!((a.state(), a.close_reason(), a.take_events().closed, a.next_deadline(), a.write(b"late"), a.read(&mut [0; 1])), (State::Closed, Some(CloseReason::Aborted), Some(CloseReason::Aborted), None, Err(Error::InvalidState), Err(Error::InvalidState)));
         a.abort();
-        assert_eq!((a.state(), a.close_reason(), a.take_events().closed, a.next_deadline()), (State::Closed, Some(CloseReason::Aborted), Some(CloseReason::Aborted), None));
-        assert_eq!((a.write(b"late"), a.read(&mut [0; 1])), (Err(Error::InvalidState), Err(Error::InvalidState)));
-        a.abort(); // Idempotence must not erase the required reset.
-        if matches!(state, State::SynReceived | State::Established | State::FinWait1 | State::FinWait2 | State::CloseWait) {
-            small_tx(&mut a, 40, 19);
-            let _raw = packet(&mut a, 40); let reset = seg_a(&_raw);
-            assert_eq!((reset.header.flags, reset.header.sequence, reset.payload.is_empty()), (RST, a.snd_nxt.0, true));
+        if matches!(st, State::SynReceived | State::Established | State::FinWait1 | State::FinWait2 | State::CloseWait) {
+            small_tx(&mut a, 40, 19); let r = tx(&mut a, 40); assert_eq!((r.flags(), r.seq(), r.p.is_empty()), (RST, a.snd_nxt.0, true));
         }
         assert_eq!(a.transmit(50, &mut []), Ok(None));
     }
-}
-
-#[test]
-fn abort_with_ack_does_not_change_handshake_rejection_resets() {
     for enabled in [false, true] {
         let cfg = ConnectionConfig { abort_with_ack: enabled, ..config(64, 8) };
         let mut a = Connection::active(tuple(), cfg.clone(), u32::MAX, 0).unwrap();
-        let syn = packet(&mut a, 0);
-        let mut b = Connection::passive(reverse(tuple()), cfg, 900, 10, &seg_a(&syn)).unwrap();
-        packet(&mut b, 20);
-        let (next, una) = (b.receive.next(), b.snd_una);
-        inject(&mut b, 30, next, una, ACK, 64, b"");
-        let h = seg_b(&packet(&mut b, 30)).header;
-        assert_eq!((h.flags, h.sequence, h.acknowledgment, h.window, b.state()), (RST, una.0, 0, 0, State::SynReceived));
+        let mut b = Connection::passive(reverse(tuple()), cfg, 900, 10, &seg_a(&packet(&mut a, 0))).unwrap();
+        packet(&mut b, 20); let (nx, una) = (b.receive.next(), b.snd_una); inject(&mut b, 30, nx, una, ACK, 64, b"");
+        let h = tx(&mut b, 30).h; assert_eq!((h.flags, h.sequence, h.acknowledgment, h.window, b.state()), (RST, una.0, 0, 0, State::SynReceived));
         inject(&mut a, 30, Seq(900), Seq(1), SYN | ACK, 64, b"");
-        let h = seg_a(&packet(&mut a, 30)).header;
-        assert_eq!((h.flags, h.sequence, h.acknowledgment, h.window, a.state()), (RST, 1, 0, 0, State::SynSent));
+        let h = tx(&mut a, 30).h; assert_eq!((h.flags, h.sequence, h.acknowledgment, h.window, a.state()), (RST, 1, 0, 0, State::SynSent));
     }
 }
 
@@ -8411,58 +5482,25 @@ fn abort_with_ack_does_not_change_handshake_rejection_resets() {
 //# option.
 fn abort_with_ack_is_scoped_and_byte_exact() {
     assert!(!ConnectionConfig::default().abort_with_ack);
-    for enabled in [false, true] {
-        for timestamps in [false, true] {
-            for complete in [false, true] {
-                for state in [
-                    State::Closed, State::SynSent, State::SynReceived, State::Established,
-                    State::FinWait1, State::FinWait2, State::CloseWait, State::Closing,
-                    State::LastAck, State::TimeWait,
-                ] {
-                    let cfg = ConnectionConfig { abort_with_ack: enabled, timestamps, ..config(64, 8) };
-                    let (a, b) = pair(cfg, u32::MAX);
-                    for mut c in [a, b] {
-                        c.state = state;
-                        c.handshake_complete = complete;
-                        c.set_timestamp_offset(u32::MAX);
-                        c.ts_recent = u32::MAX;
-                        c.reset_echo = Some(123);
-                        c.reset_reply = true;
-                        let (seq, ack, window) = (c.snd_nxt, c.receive.next(), c.advertised_window(false));
-                        let emits = matches!(state, State::SynReceived | State::Established | State::FinWait1 | State::FinWait2 | State::CloseWait);
-                        let with_ack = enabled && complete && state != State::SynReceived;
-                        c.abort();
-                        c.abort();
-                        if !emits {
-                            assert_eq!(c.transmit(2_000, &mut []), Ok(None));
-                            continue;
-                        }
-                        let before = (c.pending_rst, c.now, c.last_timestamp_sent_at);
-                        let size = if timestamps { 32 } else { 20 };
-                        small_tx(&mut c, 2_000, size - 1);
-                        assert_eq!((c.pending_rst, c.now, c.last_timestamp_sent_at), before);
-                        let bytes = packet(&mut c, 2_000);
-                        let mut options = Vec::new();
-                        if timestamps {
-                            options.extend_from_slice(&[1, 1, 8, 10]);
-                            options.extend_from_slice(&1u32.to_be_bytes());
-                            options.extend_from_slice(&(if with_ack { u32::MAX } else { 0 }).to_be_bytes());
-                        }
-                        let mut expected = vec![0; size];
-                        let h = Header {
-                            source_port: c.tuple.local.port(),
-                            destination_port: c.tuple.remote.port(),
-                            sequence: seq.0,
-                            acknowledgment: ack.0,
-                            flags: RST | if with_ack { ACK } else { 0 },
-                            window,
-                            urgent_pointer: 0,
-                        };
-                        assert_eq!(wire::encode(ip(c.tuple()), h, &options, &[], &mut expected).unwrap(), size);
-                        assert_eq!(bytes, expected, "{state:?} enabled={enabled} complete={complete}");
-                        assert_eq!(c.transmit(3_000, &mut []), Ok(None));
-                    }
-                }
+    for (en, ts, comp) in [(false, false, false), (false, false, true), (false, true, false), (false, true, true), (true, false, false), (true, false, true), (true, true, false), (true, true, true)] {
+        for st in [State::Closed, State::SynSent, State::SynReceived, State::Established, State::FinWait1, State::FinWait2, State::CloseWait, State::Closing, State::LastAck, State::TimeWait] {
+            let (a, b) = pair(ConnectionConfig { abort_with_ack: en, timestamps: ts, ..config(64, 8) }, u32::MAX);
+            for mut c in [a, b] {
+                (c.state, c.handshake_complete, c.ts_recent, c.reset_echo, c.reset_reply) = (st, comp, u32::MAX, Some(123), true);
+                c.set_timestamp_offset(u32::MAX);
+                let (seq, ack, window) = (c.snd_nxt, c.receive.next(), c.advertised_window(false));
+                let emits = matches!(st, State::SynReceived | State::Established | State::FinWait1 | State::FinWait2 | State::CloseWait);
+                let wa = en && comp && st != State::SynReceived;
+                c.abort(); c.abort();
+                if !emits { assert_eq!(c.transmit(2_000, &mut []), Ok(None)); continue; }
+                let sz = if ts { 32 } else { 20 };
+                small_noop(&mut c, 2_000, sz - 1, |c| (c.pending_rst, c.now, c.last_timestamp_sent_at));
+                let raw = packet(&mut c, 2_000);
+                let mut opts = Vec::new();
+                if ts { opts.extend_from_slice(&[1, 1, 8, 10]); opts.extend_from_slice(&1u32.to_be_bytes()); opts.extend_from_slice(&(if wa { u32::MAX } else { 0 }).to_be_bytes()); }
+                let mut exp = vec![0; sz];
+                let h = Header { source_port: c.tuple.local.port(), destination_port: c.tuple.remote.port(), sequence: seq.0, acknowledgment: ack.0, flags: RST | if wa { ACK } else { 0 }, window, urgent_pointer: 0 };
+                assert_eq!((wire::encode(ip(c.tuple()), h, &opts, &[], &mut exp).unwrap(), &raw, c.transmit(3_000, &mut [])), (sz, &exp, Ok(None)));
             }
         }
     }
@@ -8494,27 +5532,12 @@ fn abort_with_ack_is_scoped_and_byte_exact() {
 //# Finally, we repeat that an ACK MUST NOT be delayed for more than 500 ms waiting on a second
 //# full-sized segment to arrive.
 fn delayed_ack_counts_small_segments_and_commits_only_with_output() {
-    let (mut a, _) = pair(config(128, 8), 100);
-    a.mss = 4;
-    let ack = a.snd_nxt;
-    for i in 0..2 {
-        let next = a.receive.next();
-        inject(&mut a, 40 + i, next, ack, ACK, 128, b"ab");
-        assert_eq!((a.unacked_bytes, a.unacked_segments, a.ack_pending), (2 * (i + 1) as u32, (i + 1) as u8, i == 1));
-    }
-    let before = (a.unacked_bytes, a.unacked_segments, a.ack_pending, a.now);
-    small_tx(&mut a, 50, 19);
-    assert_eq!((a.unacked_bytes, a.unacked_segments, a.ack_pending, a.now), before);
-    packet(&mut a, 50);
-    assert_eq!(a.unacked_bytes, 0);
-    let next = a.receive.next();
-    inject(&mut a, 60, next, ack, ACK, 128, b"ab");
-    assert_eq!((a.ack_pending, a.unacked_bytes), (false, 2));
-    no_tx(&mut a, 70);
-    assert_eq!(a.unacked_bytes, 2);
-    a.write(b"reply").unwrap();
-    packet(&mut a, 70);
-    assert_eq!(a.unacked_bytes, 0);
+    let (mut a, _) = pair(config(128, 8), 100); a.mss = 4; let ak = a.snd_nxt;
+    for i in 0..2 { let nx = a.receive.next(); inject(&mut a, 40 + i, nx, ak, ACK, 128, b"ab"); assert_eq!((a.unacked_bytes, a.unacked_segments, a.ack_pending), (2 * (i + 1) as u32, (i + 1) as u8, i == 1)); }
+    small_noop(&mut a, 50, 19, |a| (a.unacked_bytes, a.unacked_segments, a.ack_pending, a.now));
+    packet(&mut a, 50); assert_eq!(a.unacked_bytes, 0);
+    let nx = a.receive.next(); inject(&mut a, 60, nx, ak, ACK, 128, b"ab"); assert_eq!((a.ack_pending, a.unacked_bytes), (false, 2));
+    no_tx(&mut a, 70); assert_eq!(a.unacked_bytes, 2); send_w(&mut a, 70, b"reply"); assert_eq!(a.unacked_bytes, 0);
 }
 
 #[test]
@@ -8537,35 +5560,15 @@ fn delayed_ack_counts_small_segments_and_commits_only_with_output() {
 //# Finally, we repeat that an ACK MUST NOT be delayed for more than 500 ms waiting on a
 //# second full-sized segment to arrive.
 fn delayed_ack_uses_advertised_receive_mss_not_peer_send_mss() {
-    for receive_limit in [28, 100] {
-        let mut cfg = config(128, 16);
-        cfg.receive_ip_payload_limit = receive_limit;
-        let mut a = Connection::active(tuple(), cfg, 100, 0).unwrap();
-        let bytes = packet(&mut a, 0);
-        let syn = seg_a(&bytes);
-        let rmss = syn.options.mss.unwrap();
-        assert_eq!(rmss, 16.min(receive_limit - 20));
-        let mut b = Connection::passive(reverse(tuple()), config(128, 4), 900, 10, &syn).unwrap();
-        deliver(&mut b, &mut a, 20);
-        deliver(&mut a, &mut b, 30);
-        assert_eq!(a.mss, 4);
-        let ack = a.snd_nxt;
-        for (i, now) in [40, 50].into_iter().enumerate() {
-            let next = a.receive.next();
-            inject(&mut a, now, next, ack, ACK, 128, b"abcd");
-            assert_eq!((a.unacked_segments, a.ack_pending), ((i + 1) as u8, i == 1));
-            if i == 0 { no_tx(&mut a, now); }
-        }
-        assert_eq!(a.ack_deadline, None);
-        packet(&mut a, 50);
-        for i in 0..2 {
-            let (now, next) = (200_050 + i, a.receive.next());
-            inject(&mut a, now, next, ack, ACK, 128, &vec![0; rmss as usize]);
-            assert_eq!((a.unacked_segments, a.unacked_bytes, a.ack_pending), ((i + 1) as u8, (i + 1) as u32 * u32::from(rmss), i == 1));
-            if i == 0 { no_tx(&mut a, now); }
-        }
-        packet(&mut a, 200_052);
-        assert_eq!((a.unacked_segments, a.unacked_bytes), (0, 0));
+    for rl in [28, 100] {
+        let mut a = Connection::active(tuple(), cfg_with(128, 16, |c| c.receive_ip_payload_limit = rl), 100, 0).unwrap();
+        let syn_p = tx(&mut a, 0); let rmss = syn_p.o.mss.unwrap(); assert_eq!(rmss, 16.min(rl - 20));
+        let mut b = Connection::passive(reverse(tuple()), config(128, 4), 900, 10, &seg_a(&syn_p.raw)).unwrap();
+        deliver(&mut b, &mut a, 20); deliver(&mut a, &mut b, 30); assert_eq!(a.mss, 4); let ak = a.snd_nxt;
+        for (i, now) in [40, 50].into_iter().enumerate() { let nx = a.receive.next(); inject(&mut a, now, nx, ak, ACK, 128, b"abcd"); assert_eq!((a.unacked_segments, a.ack_pending), ((i + 1) as u8, i == 1)); if i == 0 { no_tx(&mut a, now); } }
+        assert_eq!(a.ack_deadline, None); packet(&mut a, 50);
+        for i in 0..2 { let (now, nx) = (200_050 + i, a.receive.next()); inject(&mut a, now, nx, ak, ACK, 128, &vec![0; rmss as usize]); assert_eq!((a.unacked_segments, a.unacked_bytes, a.ack_pending), ((i + 1) as u8, (i + 1) as u32 * u32::from(rmss), i == 1)); if i == 0 { no_tx(&mut a, now); } }
+        packet(&mut a, 200_052); assert_eq!((a.unacked_segments, a.unacked_bytes), (0, 0));
     }
 }
 
@@ -8578,39 +5581,17 @@ fn delayed_ack_uses_advertised_receive_mss_not_peer_send_mss() {
 //# 29) (Section 3.8.1), and SHOULD increase exponentially the interval
 //# between successive probes (SHLD-30).
 fn persist_uses_updated_rto_once_per_episode() {
-    let (mut a, _) = pair(config(64, 4), 100);
-    a.write(b"abcdefgh").unwrap();
-    packet(&mut a, 40);
-    let old_rto = a.rto();
-    let ack = a.snd_nxt;
-    ack_a(&mut a, 2_000_040, ack, 0);
-    let first_rto = a.rto();
-    assert!(first_rto > old_rto);
-    assert_eq!((a.persist_interval, a.persist_deadline), (first_rto, Some(a.now + first_rto)));
-    let deadline = a.loss_timer.unwrap().1;
-    a.arm_work();
-    assert_eq!(a.persist_deadline, Some(deadline));
-    a.timeout(deadline).unwrap();
-    a.arm_work();
-    assert_eq!((a.persist_deadline, a.probe_pending), (None, true));
-    small_tx(&mut a, deadline, 19);
-    assert_eq!(a.persist_interval, first_rto);
-    packet(&mut a, deadline);
-    assert_eq!(a.persist_interval, 2 * first_rto);
-    let second = a.loss_timer.unwrap().1;
-    // A responsive, still-closed window must not restart the backoff.
-    let ack = a.snd_nxt;
-    ack_a(&mut a, deadline + 1, ack, 0);
-    a.arm_work();
-    assert_eq!((a.persist_deadline, a.persist_interval), (Some(second), 2 * first_rto));
-    a.timeout(second).unwrap();
-    packet(&mut a, second);
-    assert_eq!(a.persist_interval, 4 * first_rto);
-    let ack = a.snd_nxt;
-    ack_a(&mut a, second + 1, ack, 64);
-    assert_eq!((a.persist_interval, a.persist_deadline), (0, None));
-    ack_a(&mut a, second + 2, ack, 0);
-    assert_eq!((a.persist_interval, a.persist_deadline), (a.rto(), Some(second + 2 + a.rto())));
+    let (mut a, _) = pair(config(64, 4), 100); send_w(&mut a, 40, b"abcdefgh");
+    let old = a.rto(); ack_nxt(&mut a, 2_000_040, 0); let r1 = a.rto();
+    assert!(r1 > old && (a.persist_interval, a.persist_deadline) == (r1, Some(a.now + r1)));
+    let dl = a.loss_timer.unwrap().1; a.arm_work(); assert_eq!(a.persist_deadline, Some(dl));
+    a.timeout(dl).unwrap(); a.arm_work(); assert_eq!((a.persist_deadline, a.probe_pending), (None, true));
+    small_noop(&mut a, dl, 19, |a| a.persist_interval); packet(&mut a, dl); assert_eq!(a.persist_interval, 2 * r1);
+    let s2 = a.loss_timer.unwrap().1; ack_nxt(&mut a, dl + 1, 0); a.arm_work();
+    assert_eq!((a.persist_deadline, a.persist_interval), (Some(s2), 2 * r1));
+    a.timeout(s2).unwrap(); packet(&mut a, s2); assert_eq!(a.persist_interval, 4 * r1);
+    ack_nxt(&mut a, s2 + 1, 64); assert_eq!((a.persist_interval, a.persist_deadline), (0, None));
+    ack_nxt(&mut a, s2 + 2, 0); assert_eq!((a.persist_interval, a.persist_deadline), (a.rto(), Some(s2 + 2 + a.rto())));
 }
 
 #[test]
@@ -8618,57 +5599,24 @@ fn persist_uses_updated_rto_once_per_episode() {
 //= type=test
 //# For this specification the MSL is taken to be 2 minutes.
 fn time_wait_defaults_to_120_seconds_beside_a_two_minute_msl() {
-    let cfg = ConnectionConfig::default();
-    assert_eq!(cfg.timebase.max_segment_lifetime_us, 120_000_000);
-    assert_eq!(cfg.time_wait_us, 120_000_000);
-    let mut a = Connection::active(tuple(), config(64, 8), 100, 5).unwrap();
-    a.time_wait();
-    assert_eq!(a.time_wait_deadline, Some(5 + 120_000_000));
-}
-
-#[test]
-fn time_wait_accepts_any_positive_duration_and_ends_at_its_deadline() {
-    for units_per_second in [1_000_000, 1_000_000_000] {
-        for time_wait_us in [1, 2, 1_000, 59_999_999, 120_000_000, 240_000_001, u64::MAX] {
-            let mut cfg = config(64, 8);
-            cfg.timebase.units_per_second = units_per_second;
-            cfg.time_wait_us = time_wait_us;
-            let mut a = Connection::active(tuple(), cfg, 100, 5).unwrap();
-            a.time_wait();
-            let deadline = 5u64.saturating_add(time_wait_us.saturating_mul(units_per_second / 1_000_000));
-            assert_eq!((a.time_wait_deadline, a.next_deadline()), (Some(deadline), Some(deadline)));
-            a.timeout(deadline - 1).unwrap();
-            assert_eq!((a.state(), a.time_wait_valid(deadline - 1), a.time_wait_valid(deadline)), (State::TimeWait, true, false));
-            if deadline < u64::MAX {
-                a.timeout(deadline).unwrap();
-                assert_eq!((a.state(), a.next_deadline()), (State::Closed, None));
-            }
+    let cfg = ConnectionConfig::default(); assert_eq!((cfg.timebase.max_segment_lifetime_us, cfg.time_wait_us), (120_000_000, 120_000_000));
+    let mut a = Connection::active(tuple(), config(64, 8), 100, 5).unwrap(); a.time_wait(); assert_eq!(a.time_wait_deadline, Some(120_000_005));
+    for ups in [1_000_000, 1_000_000_000] {
+        for tw in [1, 2, 1_000, 59_999_999, 120_000_000, 240_000_001, u64::MAX] {
+            let mut a = Connection::active(tuple(), cfg_with(64, 8, |c| { c.timebase.units_per_second = ups; c.time_wait_us = tw; }), 100, 5).unwrap();
+            a.time_wait(); let dl = 5u64.saturating_add(tw.saturating_mul(ups / 1_000_000));
+            assert_eq!((a.time_wait_deadline, a.next_deadline()), (Some(dl), Some(dl)));
+            a.timeout(dl - 1).unwrap(); assert_eq!((a.state(), a.time_wait_valid(dl - 1), a.time_wait_valid(dl)), (State::TimeWait, true, false));
+            if dl < u64::MAX { a.timeout(dl).unwrap(); assert_eq!((a.state(), a.next_deadline()), (State::Closed, None)); }
         }
     }
-    let mut cfg = config(64, 8);
-    cfg.time_wait_us = 0;
-    assert!(matches!(Connection::active(tuple(), cfg, 100, 0), Err(Error::InvalidArgument)));
-}
-
-#[test]
-fn shortest_time_wait_still_acknowledges_the_peer_fin() {
-    let mut cfg = config(64, 8);
-    cfg.time_wait_us = 1;
-    let (mut a, mut b) = pair(cfg, 100);
-    a.shutdown().unwrap();
-    deliver(&mut a, &mut b, 40);
-    deliver(&mut b, &mut a, 50);
-    assert_eq!(a.state(), State::FinWait2);
-    b.shutdown().unwrap();
-    deliver(&mut b, &mut a, 60);
-    assert_eq!((a.state(), b.state()), (State::TimeWait, State::LastAck));
-    a.timeout(60).unwrap();
-    assert_eq!(a.state(), State::TimeWait);
-    deliver(&mut a, &mut b, 60);
+    assert!(matches!(Connection::active(tuple(), cfg_with(64, 8, |c| c.time_wait_us = 0), 100, 0), Err(Error::InvalidArgument)));
+    let (mut a, mut b) = pair(cfg_with(64, 8, |c| c.time_wait_us = 1), 100);
+    a.shutdown().unwrap(); deliver(&mut a, &mut b, 40); deliver(&mut b, &mut a, 50); assert_eq!(a.state(), State::FinWait2);
+    b.shutdown().unwrap(); deliver(&mut b, &mut a, 60); assert_eq!((a.state(), b.state()), (State::TimeWait, State::LastAck));
+    a.timeout(60).unwrap(); assert_eq!(a.state(), State::TimeWait); deliver(&mut a, &mut b, 60);
     assert_eq!((b.state(), b.close_reason(), a.next_deadline()), (State::Closed, Some(CloseReason::Normal), Some(61)));
-    a.timeout(61).unwrap();
-    assert_eq!(a.state(), State::Closed);
-    no_tx(&mut a, 61);
+    a.timeout(61).unwrap(); assert_eq!(a.state(), State::Closed); no_tx(&mut a, 61);
 }
 
 #[test]
@@ -8690,24 +5638,15 @@ fn shortest_time_wait_still_acknowledges_the_peer_fin() {
 //# the IP layer (EMTU_S [19]):
 fn mss_offers_and_asymmetric_send_limits_for_both_address_families() {
     let v6 = Tuple { local: "[2001:db8::1]:1000".parse().unwrap(), remote: "[2001:db8::2]:2000".parse().unwrap() };
-    for tuple in [tuple(), v6] {
-        let default_mss = if tuple.local.is_ipv4() { 536 } else { 1220 };
-        for (local_mss, peer_mss) in [(default_mss, 300), (300, default_mss), (1460, 1460)] {
-            let mut a = Connection::active(tuple, config(8192, local_mss), 100, 0).unwrap();
-            let bytes = packet(&mut a, 0);
-            let syn = wire::parse(ip(tuple), &bytes).unwrap();
-            assert_eq!(syn.options.mss, Some(local_mss));
-            let mut b = Connection::passive(reverse(tuple), config(8192, peer_mss), 900, 10, &syn).unwrap();
-            let synack = deliver(&mut b, &mut a, 20);
-            assert_eq!(wire::parse(ip(reverse(tuple)), &synack).unwrap().options.mss, Some(peer_mss));
-            deliver(&mut a, &mut b, 30);
-            let effective = usize::from(local_mss.min(peer_mss).min(if tuple.local.is_ipv4() { u16::MAX } else { 1220 }));
-            assert_eq!((a.mss, b.mss), (effective, effective));
-            for sender in [&mut a, &mut b] {
-                sender.write(&vec![42; 4096]).unwrap();
-                let _raw = packet(sender, 40); let data = seg_of(sender, &_raw);
-                assert_eq!((data.payload.len(), data.options.mss), (effective, None));
-            }
+    for t in [tuple(), v6] {
+        let def = if t.local.is_ipv4() { 536 } else { 1220 };
+        for (lm, pm) in [(def, 300), (300, def), (1460, 1460)] {
+            let mut a = Connection::active(t, config(8192, lm), 100, 0).unwrap();
+            let raw = packet(&mut a, 0); let syn = wire::parse(ip(t), &raw).unwrap(); assert_eq!(syn.options.mss, Some(lm));
+            let mut b = Connection::passive(reverse(t), config(8192, pm), 900, 10, &syn).unwrap();
+            assert_eq!(del_p(&mut b, &mut a, 20).o.mss, Some(pm)); deliver(&mut a, &mut b, 30);
+            let eff = usize::from(lm.min(pm).min(if t.local.is_ipv4() { u16::MAX } else { 1220 })); assert_eq!((a.mss, b.mss), (eff, eff));
+            for s in [&mut a, &mut b] { let d = send_w(s, 40, &vec![42; 4096]); assert_eq!((d.len(), d.o.mss), (eff, None)); }
         }
     }
 }
@@ -8723,29 +5662,16 @@ fn mss_offers_and_asymmetric_send_limits_for_both_address_families() {
 //# within an interval (MUST-26).
 fn keepalive_defaults_off_and_is_suppressed_by_outstanding_data() {
     assert_eq!(ConnectionConfig::default().keepalive, None);
-    let (mut a, _) = pair(config(64, 8), 100);
-    a.timeout(7_200_000_100).unwrap();
-    assert_eq!((a.keepalive_deadline, a.keepalive_pending), (None, false));
-    no_tx(&mut a, 7_200_000_100);
-
+    let (mut a, _) = pair(config(64, 8), 100); a.timeout(7_200_000_100).unwrap();
+    assert_eq!((a.keepalive_deadline, a.keepalive_pending), (None, false)); no_tx(&mut a, 7_200_000_100);
     let (mut a, _) = pair(config(64, 8), 100);
     a.set_keepalive(Some(KeepaliveConfig { idle_us: 100, interval_us: 50, probes: 2, send_garbage: false })).unwrap();
-    a.timeout(a.keepalive_deadline.unwrap()).unwrap();
-    assert!(a.keepalive_pending);
-    a.write(b"data").unwrap();
-    assert!(!a.keepalive_pending);
-    packet(&mut a, 130);
-    assert_eq!((a.flight(), a.keepalive_deadline), (4, None));
-    a.timeout(230).unwrap();
-    no_tx(&mut a, 230);
-    let ack = a.snd_nxt;
-    ack_a(&mut a, 240, ack, 64);
-    assert_eq!(a.keepalive_deadline, Some(340));
-    a.timeout(339).unwrap();
-    no_tx(&mut a, 339);
-    a.timeout(340).unwrap();
-    let _raw = packet(&mut a, 340); let probe = seg_a(&_raw);
-    assert_eq!((probe.header.sequence, probe.payload.is_empty()), (a.snd_nxt.wrapping_add(u32::MAX).0, true));
+    a.timeout(a.keepalive_deadline.unwrap()).unwrap(); assert!(a.keepalive_pending);
+    a.write(b"data").unwrap(); assert!(!a.keepalive_pending); packet(&mut a, 130);
+    assert_eq!((a.flight(), a.keepalive_deadline), (4, None)); a.timeout(230).unwrap(); no_tx(&mut a, 230);
+    ack_nxt(&mut a, 240, 64); assert_eq!(a.keepalive_deadline, Some(340));
+    a.timeout(339).unwrap(); no_tx(&mut a, 339); a.timeout(340).unwrap();
+    let p = tx(&mut a, 340); assert_eq!((p.seq(), p.p.is_empty()), (s_u(a.snd_nxt, u32::MAX), true));
 }
 
 #[test]
@@ -8755,21 +5681,12 @@ fn keepalive_defaults_off_and_is_suppressed_by_outstanding_data() {
 //# received from the remote side, then the local application MUST be informed
 //# whether it closed normally or was aborted (MUST-12).
 fn remote_fin_and_reset_have_distinct_close_notifications() {
-    let (mut a, mut b) = pair(config(64, 8), 100);
-    b.shutdown().unwrap();
-    deliver(&mut b, &mut a, 40);
-    let ev = a.take_events();
-    assert_eq!((ev.half_closed, ev.closed, a.read(&mut [0; 1])), (true, None, Ok(0)));
-    a.shutdown().unwrap();
-    deliver(&mut a, &mut b, 50);
-    deliver(&mut b, &mut a, 60);
+    let (mut a, mut b) = pair(config(64, 8), 100); b.shutdown().unwrap(); deliver(&mut b, &mut a, 40);
+    let ev = a.take_events(); assert_eq!((ev.half_closed, ev.closed, a.read(&mut [0; 1])), (true, None, Ok(0)));
+    a.shutdown().unwrap(); deliver(&mut a, &mut b, 50); deliver(&mut b, &mut a, 60);
     assert_eq!((a.take_events().closed, a.close_reason()), (Some(CloseReason::Normal), Some(CloseReason::Normal)));
-
-    let (mut a, _) = pair(config(64, 8), 100);
-    let ack = a.snd_nxt;
-    ack_f(&mut a, 40, ack, RST, 64);
-    let ev = a.take_events();
-    assert_eq!((ev.half_closed, ev.closed, a.close_reason(), a.read(&mut [0; 1])), (false, Some(CloseReason::Reset), Some(CloseReason::Reset), Err(Error::InvalidState)));
+    let (mut a, _) = pair(config(64, 8), 100); let ak = a.snd_nxt; ack_f(&mut a, 40, ak, RST, 64);
+    let ev = a.take_events(); assert_eq!((ev.half_closed, ev.closed, a.close_reason(), a.read(&mut [0; 1])), (false, Some(CloseReason::Reset), Some(CloseReason::Reset), Err(Error::InvalidState)));
 }
 #[test]
 //= https://www.rfc-editor.org/rfc/rfc9293#section-3.8.6
@@ -8808,42 +5725,21 @@ fn remote_fin_and_reset_have_distinct_close_notifications() {
 //# as the original segment was in window when it was sent.
 fn nonzero_shrink_below_flight_retains_bytes_retransmits_inside_and_reopens() {
     for iss in [100, u32::MAX - 4] {
-        let mut cfg = config(64, 8);
-        cfg.user_timeout_us = 5_000_000;
-        let (mut a, _) = pair(cfg, iss);
-        a.scaling = false;
-        a.write(b"abcdefghijkl").unwrap();
-        packet(&mut a, 40);
-        let (una, high) = (a.snd_una, a.snd_nxt);
-        ack_a(&mut a, 50, una, 3);
-        assert_eq!((a.flight(), a.send.len()), (8, 12));
-        no_tx(&mut a, 60);
-        let when = a.rto_deadline.unwrap();
-        a.timeout(when).unwrap();
-        let before = (a.snd_nxt, a.rto_deadline, a.now, a.retx_pending);
-        small_tx(&mut a, when + 1, 22);
-        assert_eq!((a.snd_nxt, a.rto_deadline, a.now, a.retx_pending), before);
-        let _raw = packet(&mut a, when + 1); let seg = seg_a(&_raw);
-        assert_eq!((seg.header.sequence, seg.payload, a.snd_nxt), (una.0, &b"abc"[..], high));
+        let (mut a, _) = pair(cfg_with(64, 8, |c| c.user_timeout_us = 5_000_000), iss);
+        a.scaling = false; send_w(&mut a, 40, b"abcdefghijkl");
+        let (una, high) = (a.snd_una, a.snd_nxt); ack_a(&mut a, 50, una, 3);
+        assert_eq!((a.flight(), a.send.len()), (8, 12)); no_tx(&mut a, 60);
+        let w = fire_rto(&mut a); small_noop(&mut a, w + 1, 22, |a| (a.snd_nxt, a.rto_deadline, a.now, a.retx_pending));
+        let s = tx(&mut a, w + 1); assert_eq!((s.seq(), &s.p[..], a.snd_nxt), (una.0, &b"abc"[..], high));
         for now in [4_000_000, 8_000_000, 12_000_000, 16_000_000] {
-            ack_a(&mut a, now, una, 3);
-            assert_eq!(a.user_deadline(), None);
-            a.timeout(now).unwrap();
-            assert_eq!(a.state(), State::Established);
-            if a.retx_pending && now != 16_000_000 {
-                assert_eq!(seg_a(&packet(&mut a, now)).payload, b"abc");
-            }
+            ack_a(&mut a, now, una, 3); assert_eq!(a.user_deadline(), None); a.timeout(now).unwrap(); assert_eq!(a.state(), State::Established);
+            if a.retx_pending && now != 16_000_000 { assert_eq!(&tx(&mut a, now).p[..], b"abc"); }
             assert_eq!((a.snd_nxt, a.send.len()), (high, 12));
         }
         ack_a(&mut a, 16_000_001, una, 64);
-        assert_eq!(a.user_deadline(), Some(21_000_001));
-        assert_eq!((seg_a(&packet(&mut a, 16_000_001)).payload, a.snd_nxt), (&b"abc"[..], high));
-        ack_a(&mut a, 16_000_002, high, 64);
-        assert_eq!(a.acknowledged(), 8);
-        assert_eq!(seg_a(&packet(&mut a, 16_000_003)).payload, b"ijkl");
-        let end = a.snd_nxt;
-        ack_a(&mut a, 16_000_004, end, 64);
-        assert_eq!((a.acknowledged(), a.send.len()), (12, 0));
+        assert_eq!((a.user_deadline(), &tx(&mut a, 16_000_001).p[..], a.snd_nxt), (Some(21_000_001), &b"abc"[..], high));
+        ack_a(&mut a, 16_000_002, high, 64); assert_eq!((a.acknowledged(), &tx(&mut a, 16_000_003).p[..]), (8, &b"ijkl"[..]));
+        ack_nxt(&mut a, 16_000_004, 64); assert_eq!((a.acknowledged(), a.send.len()), (12, 0));
     }
 }
 
@@ -8855,40 +5751,20 @@ fn nonzero_shrink_below_flight_retains_bytes_retransmits_inside_and_reopens() {
 //# acknowledged (SHLD-17).
 fn shrink_liveness_rejects_stale_feedback_and_keeps_ordinary_boundary_timeout() {
     for iss in [100, u32::MAX - 4] {
-        for window in [1, 7, 8, 9] {
-            let mut cfg = config(64, 8);
-            cfg.user_timeout_us = 5_000_000;
-            let (mut a, _) = pair(cfg, iss);
-            a.write(b"abcdefgh").unwrap();
-            packet(&mut a, 40);
-            let (seq, una) = (a.receive.next().wrapping_add(1), a.snd_una);
-            inject(&mut a, 50, seq, una, ACK, window, b"");
-            let baseline = a.user_deadline();
-            inject(&mut a, 100, seq, una, ACK, window, b"");
-            if window < 8 {
-                assert_eq!(a.user_deadline(), None);
-                let when = a.rto_deadline.unwrap();
-                a.timeout(when).unwrap();
-                packet(&mut a, when);
-                assert_eq!(a.user_deadline(), Some(when + 5_000_000));
-            } else {
-                assert_eq!(a.user_deadline(), baseline);
+        for w in [1, 7, 8, 9] {
+            let (mut a, _) = pair(cfg_with(64, 8, |c| c.user_timeout_us = 5_000_000), iss);
+            send_w(&mut a, 40, b"abcdefgh");
+            let (seq, una) = (s_add(a.receive.next(), 1), a.snd_una);
+            inject(&mut a, 50, seq, una, ACK, w, b""); let base = a.user_deadline();
+            inject(&mut a, 100, seq, una, ACK, w, b"");
+            if w < 8 { assert_eq!(a.user_deadline(), None); let t = fire_rto(&mut a); packet(&mut a, t); assert_eq!(a.user_deadline(), Some(t + 5_000_000)); }
+            else { assert_eq!(a.user_deadline(), base); }
+            let (dl, fb) = (a.user_deadline().unwrap(), a.now + 1);
+            for (s, k, f) in [(seq, s_add(una, u32::MAX), ACK), (a.receive.next(), una, ACK), (seq, s_add(a.snd_nxt, 1), ACK), (seq, una, RST | ACK), (seq, una, SYN | ACK)] {
+                inject(&mut a, fb, s, k, f, 64, b""); assert_eq!((a.user_deadline(), a.snd_wnd), (Some(dl), w as u32));
             }
-            let (deadline, feedback_at) = (a.user_deadline().unwrap(), a.now + 1);
-            for (seq, ack, flags) in [
-                (seq, una.wrapping_add(u32::MAX), ACK),
-                (a.receive.next(), una, ACK),
-                (seq, a.snd_nxt.wrapping_add(1), ACK),
-                (seq, una, RST | ACK),
-                (seq, una, SYN | ACK),
-            ] {
-                inject(&mut a, feedback_at, seq, ack, flags, 64, b"");
-                assert_eq!((a.user_deadline(), a.snd_wnd), (Some(deadline), window as u32));
-            }
-            a.timeout(deadline - 1).unwrap();
-            assert_eq!(a.state(), State::Established);
-            a.timeout(deadline).unwrap();
-            assert_eq!(a.close_reason(), Some(CloseReason::TimedOut));
+            a.timeout(dl - 1).unwrap(); assert_eq!(a.state(), State::Established);
+            a.timeout(dl).unwrap(); assert_eq!(a.close_reason(), Some(CloseReason::TimedOut));
         }
     }
 }
@@ -8913,48 +5789,23 @@ fn shrink_liveness_rejects_stale_feedback_and_keeps_ordinary_boundary_timeout() 
 //# (SHLD-6).
 fn ip_limits_bound_receive_offer_send_payload_options_and_allocations() {
     let v6 = Tuple { local: "[2001:db8::1]:1000".parse().unwrap(), remote: "[2001:db8::2]:2000".parse().unwrap() };
-    for tuple in [tuple(), v6] {
-        let family_limit = if tuple.local.is_ipv4() { 65515 } else { 65535 };
-        let max_mss = family_limit - 20;
-        for (configured, receive, send, peer) in [
-            (64, 25, 40, 64), (64, 100, 40, 9), (64, 21, 28, 64), (8, 100, 100, 64), (max_mss, u16::MAX, u16::MAX, max_mss),
-        ] {
-            let mut cfg = config(131072, configured);
-            cfg.receive_ip_payload_limit = receive;
-            cfg.send_ip_payload_limit = send;
-            let mut a = Connection::active(tuple, cfg, 100, 0).unwrap();
-            assert_eq!(a.config.mss, configured);
-            let before = (a.snd_nxt, a.now, a.next_deadline());
-            small_tx(&mut a, 1, 27);
-            assert_eq!((a.snd_nxt, a.now, a.next_deadline(), a.syn_pending), (before.0, before.1, before.2, true));
-            let bytes = packet(&mut a, 1);
-            assert!(bytes.len() == 28 && bytes.len() <= send as usize);
-            let syn = wire::parse(ip(tuple), &bytes).unwrap();
-            assert_eq!(syn.options.mss, Some(configured.min(receive.min(family_limit) - 20)));
-            assert!(syn.options.window_scale.is_some());
-            let mut b = Connection::passive(reverse(tuple), config(131072, peer), 900, 10, &syn).unwrap();
-            deliver(&mut b, &mut a, 20);
-            assert_eq!(deliver(&mut a, &mut b, 30).len(), 20);
-            let send_limit = send.min(if tuple.local.is_ipv4() { family_limit } else { 1240 });
-            let effective = configured.min(peer).min(send_limit - 20) as usize;
-            assert_eq!(a.mss, effective);
-            a.write(&vec![42; effective + 1]).unwrap();
-            let before = (a.snd_nxt, a.now, a.next_deadline());
-            small_tx(&mut a, 40, 19 + effective);
-            assert_eq!((a.snd_nxt, a.now, a.next_deadline()), before);
-            let bytes = packet(&mut a, 40);
-            assert!(bytes.len() == 20 + effective && bytes.len() <= send_limit as usize);
-            assert_eq!(wire::parse(ip(tuple), &bytes).unwrap().payload.len(), effective);
-            a.lower_mss(1).unwrap();
-            assert_eq!(packet(&mut a, 50).len(), 21);
-            a.abort();
-            assert_eq!(packet(&mut a, 60).len(), 20);
+    for t in [tuple(), v6] {
+        let fl = if t.local.is_ipv4() { 65515 } else { 65535 };
+        for (cfg_m, rx, tx_l, pm) in [(64, 25, 40, 64), (64, 100, 40, 9), (64, 21, 28, 64), (8, 100, 100, 64), (fl - 20, u16::MAX, u16::MAX, fl - 20)] {
+            let mut a = Connection::active(t, cfg_with(131072, cfg_m, |c| { c.receive_ip_payload_limit = rx; c.send_ip_payload_limit = tx_l; }), 100, 0).unwrap();
+            assert_eq!(a.config.mss, cfg_m); small_noop(&mut a, 1, 27, |a| (a.snd_nxt, a.now, a.next_deadline(), a.syn_pending));
+            let raw = packet(&mut a, 1); assert!(raw.len() == 28 && raw.len() <= tx_l as usize);
+            let syn = wire::parse(ip(t), &raw).unwrap(); assert!(syn.options.mss == Some(cfg_m.min(rx.min(fl) - 20)) && syn.options.window_scale.is_some());
+            let mut b = Connection::passive(reverse(t), config(131072, pm), 900, 10, &syn).unwrap();
+            deliver(&mut b, &mut a, 20); assert_eq!(deliver(&mut a, &mut b, 30).len(), 20);
+            let sl = tx_l.min(if t.local.is_ipv4() { fl } else { 1240 }); let eff = cfg_m.min(pm).min(sl - 20) as usize;
+            assert_eq!(a.mss, eff); a.write(&vec![42; eff + 1]).unwrap();
+            small_noop(&mut a, 40, 19 + eff, |a| (a.snd_nxt, a.now, a.next_deadline()));
+            let d = tx(&mut a, 40); assert!(d.raw.len() == 20 + eff && d.raw.len() <= sl as usize && d.len() == eff);
+            a.lower_mss(1).unwrap(); assert_eq!(packet(&mut a, 50).len(), 21); a.abort(); assert_eq!(packet(&mut a, 60).len(), 20);
         }
-        for (receive, send) in [(0, 100), (20, 100), (100, 0), (100, 20), (100, 21), (100, 27)] {
-            let mut cfg = config(64, 8);
-            cfg.receive_ip_payload_limit = receive;
-            cfg.send_ip_payload_limit = send;
-            assert!(matches!(Connection::active(tuple, cfg, 100, 0), Err(Error::InvalidArgument)));
+        for (rx, tx_l) in [(0, 100), (20, 100), (100, 0), (100, 20), (100, 21), (100, 27)] {
+            assert!(matches!(Connection::active(t, cfg_with(64, 8, |c| { c.receive_ip_payload_limit = rx; c.send_ip_payload_limit = tx_l; }), 100, 0), Err(Error::InvalidArgument)));
         }
     }
 }
@@ -9015,28 +5866,19 @@ fn ip_limits_bound_receive_offer_send_payload_options_and_allocations() {
 // Actor/condition: TCP endpoint; selected ACK bound mitigation.
 fn rfc5961_ack_bounds_are_inclusive_and_reject_all_incoming_side_effects() {
     for iss in [100, u32::MAX - 4] {
-        for bound in 0..4 {
-            let (mut a, _) = pair(config(64, 8), iss);
-            a.write(b"retained").unwrap();
-            packet(&mut a, 40);
-            let oldest = a.snd_una.wrapping_add(0u32.wrapping_sub(a.max_snd_wnd));
-            let high = a.snd_nxt;
-            let ack = [oldest, high, oldest.wrapping_add(u32::MAX), high.wrapping_add(1)][bound];
-            let next = a.receive.next();
-            let before = (a.snd_una, a.snd_wnd, a.wl1, a.wl2, a.progress_at, a.last_received, a.rto_deadline);
-            inject(&mut a, 50, next.wrapping_add(1), ack, ACK | URG | FIN, 1, b"bad");
-            if bound < 2 {
-                assert_eq!((a.urgent_remaining(), a.send.len()), (1, if bound == 0 { 8 } else { 0 }));
-                inject(&mut a, 60, next, high, ACK, 64, b"x");
-                read_eq(&mut a, b"xbad");
-                assert_eq!(a.state(), State::CloseWait);
+        for bnd in 0..4 {
+            let (mut a, _) = pair(config(64, 8), iss); send_w(&mut a, 40, b"retained");
+            let (old, high, nx) = (s_add(a.snd_una, 0u32.wrapping_sub(a.max_snd_wnd)), a.snd_nxt, a.receive.next());
+            let ak = [old, high, s_add(old, u32::MAX), s_add(high, 1)][bnd];
+            let bef = (a.snd_una, a.snd_wnd, a.wl1, a.wl2, a.progress_at, a.last_received, a.rto_deadline);
+            inject(&mut a, 50, s_add(nx, 1), ak, ACK | URG | FIN, 1, b"bad");
+            if bnd < 2 {
+                assert_eq!((a.urgent_remaining(), a.send.len()), (1, if bnd == 0 { 8 } else { 0 }));
+                inject(&mut a, 60, nx, high, ACK, 64, b"x"); read_eq(&mut a, b"xbad"); assert_eq!(a.state(), State::CloseWait);
             } else {
-                assert_eq!((a.snd_una, a.snd_wnd, a.wl1, a.wl2, a.progress_at, a.last_received, a.rto_deadline), before);
-                assert_eq!((a.urgent_remaining(), a.send.len(), a.receive.next(), a.state(), a.events_pending()), (0, 8, next, State::Established, false));
-                let r = seg_a(&packet(&mut a, 50)).header;
-                assert_eq!((r.flags, r.sequence, r.acknowledgment), (ACK, high.0, next.0));
-                inject(&mut a, 60, next, high, ACK, 64, b"x");
-                assert_eq!((a.read(&mut [0; 8]), a.state()), (Ok(1), State::Established));
+                assert_eq!(((a.snd_una, a.snd_wnd, a.wl1, a.wl2, a.progress_at, a.last_received, a.rto_deadline), (a.urgent_remaining(), a.send.len(), a.receive.next(), a.state(), a.events_pending())), (bef, (0, 8, nx, State::Established, false)));
+                let r = tx(&mut a, 50); assert_eq!((r.flags(), r.seq(), r.ack()), (ACK, high.0, nx.0));
+                inject(&mut a, 60, nx, high, ACK, 64, b"x"); assert_eq!((a.read(&mut [0; 8]), a.state()), (Ok(1), State::Established));
             }
         }
     }
@@ -9145,33 +5987,19 @@ fn rfc5961_ack_bounds_are_inclusive_and_reject_all_incoming_side_effects() {
 //# 1) If the RST bit is set and the sequence number is outside the current receive window, silently drop the segment.
 // Actor/condition: TCP endpoint; replacement RST mitigation, outside window.
 fn rfc5961_reset_and_syn_state_matrix_drops_text_urgent_fin_and_ack() {
-    for state in [
-        State::SynReceived, State::Established, State::FinWait1, State::FinWait2,
-        State::CloseWait, State::Closing, State::LastAck, State::TimeWait,
-    ] {
-        for control in [RST, SYN] {
-            for offset in [0, 1, 64, u32::MAX] {
-                let (mut a, _) = pair(config(64, 8), u32::MAX - 4);
-                a.write(b"retained").unwrap();
-                packet(&mut a, 40);
-                a.state = state;
-                a.receive = RxQueue::new(Seq(u32::MAX));
-                a.advertised_edge = Seq(63);
-                let (next, high) = (a.receive.next(), a.snd_nxt);
-                let before = (a.snd_una, a.snd_wnd, a.wl1, a.wl2, a.progress_at, a.last_received);
-                inject(&mut a, 50, next.wrapping_add(offset), high, control | ACK | URG | FIN, 0, b"bad");
-                if control == RST && offset == 0 {
-                    assert_eq!((a.state(), a.close_reason(), a.next_deadline()), (State::Closed, Some(CloseReason::Reset), None));
-                } else {
-                    assert_eq!(a.state(), state);
-                    assert_eq!((a.snd_una, a.snd_wnd, a.wl1, a.wl2, a.progress_at, a.last_received), before);
-                    assert_eq!(a.ack_pending || a.challenge_ack_pending, control == SYN || offset == 1 && state != State::TimeWait);
-                    if a.ack_pending || a.challenge_ack_pending {
-                        let ack = seg_a(&packet(&mut a, 50)).header;
-                        assert_eq!((ack.flags, ack.sequence, ack.acknowledgment), (ACK, high.0, next.0));
-                    }
+    for st in [State::SynReceived, State::Established, State::FinWait1, State::FinWait2, State::CloseWait, State::Closing, State::LastAck, State::TimeWait] {
+        for ctl in [RST, SYN] {
+            for off in [0, 1, 64, u32::MAX] {
+                let (mut a, _) = pair(config(64, 8), u32::MAX - 4); send_w(&mut a, 40, b"retained");
+                (a.state, a.receive, a.advertised_edge) = (st, RxQueue::new(Seq(u32::MAX)), Seq(63));
+                let (nx, high, bef) = (a.receive.next(), a.snd_nxt, (a.snd_una, a.snd_wnd, a.wl1, a.wl2, a.progress_at, a.last_received));
+                inject(&mut a, 50, s_add(nx, off), high, ctl | ACK | URG | FIN, 0, b"bad");
+                if ctl == RST && off == 0 { assert_eq!((a.state(), a.close_reason(), a.next_deadline()), (State::Closed, Some(CloseReason::Reset), None)); }
+                else {
+                    assert_eq!((a.state(), (a.snd_una, a.snd_wnd, a.wl1, a.wl2, a.progress_at, a.last_received), a.ack_pending || a.challenge_ack_pending), (st, bef, ctl == SYN || off == 1 && st != State::TimeWait));
+                    if a.ack_pending || a.challenge_ack_pending { let r = tx(&mut a, 50); assert_eq!((r.flags(), r.seq(), r.ack()), (ACK, high.0, nx.0)); }
                 }
-                assert_eq!((a.receive.next(), a.receive.readable(), a.receive.eof(), a.rcv_up, a.send.len()), (next, 0, false, None, 8));
+                assert_eq!((a.receive.next(), a.receive.readable(), a.receive.eof(), a.rcv_up, a.send.len()), (nx, 0, false, None, 8));
             }
         }
     }
@@ -9187,39 +6015,25 @@ fn rfc5961_reset_and_syn_state_matrix_drops_text_urgent_fin_and_ack() {
 //= reason=Packet assertions cover real pending RTO/TLP/persist, new/urgent data, FIN and failed output; sender work and deadlines are unchanged and the next poll emits preserved work.
 //# <SEQ=SND.NXT><ACK=RCV.NXT><CTL=ACK>
 fn rfc5961_challenge_preempts_sender_work_transactionally() {
-    for control in [RST, SYN] {
+    for ctl in [RST, SYN] {
         for work in ["rto", "tlp", "persist", "new"] {
             let (mut a, _) = if work == "tlp" { tlp_baseline_pair(u32::MAX - 500) } else { pair(config(4096, 1000), u32::MAX - 500) };
-            a.set_nagle(false);
-            let mut now = 100_001;
+            a.set_nagle(false); let mut now = 100_001;
             if work != "new" {
-                a.write(&[7; 1000]).unwrap();
-                packet(&mut a, now);
-                if work == "persist" {
-                    let una = a.snd_una;
-                    ack_a(&mut a, now, una, 0);
-                }
-                now = match work { "tlp" => a.tlp_deadline.unwrap(), "persist" => a.loss_timer.unwrap().1, _ => a.rto_deadline.unwrap() };
-                a.timeout(now).unwrap();
+                send_w(&mut a, now, &[7; 1000]); if work == "persist" { ack_una(&mut a, now, 0); }
+                now = match work { "tlp" => fire_pto(&mut a), "persist" => fire_loss(&mut a), _ => fire_rto(&mut a) };
             }
             assert_eq!((a.retx_pending, a.tlp_pending, a.probe_pending), (work == "rto", work == "tlp", work == "persist"));
-            a.write_urgent(b"tail").unwrap();
-            a.shutdown().unwrap();
-            let (high, next) = (a.snd_nxt, a.receive.next());
-            let snap = |c: &Connection| (
-                [c.rto_deadline, c.tlp_deadline, c.rack.deadline, c.persist_deadline, c.sws_deadline, c.keepalive_deadline, c.time_wait_deadline, c.ecn_pause],
-                (c.snd_una, c.snd_nxt, c.sample, c.last_sent, c.send.len(), c.retx_pending, c.tlp_pending, c.probe_pending, c.limited_pending, c.persist_interval, c.fin_sequence, c.retransmit_burst),
-            );
-            let before = snap(&a);
-            inject(&mut a, now, next.wrapping_add(1), high, control | ACK | FIN | URG, 0, b"bad");
-            assert_eq!((a.challenge_ack_pending, a.accepted_metadata, a.receive.next()), (true, false, next));
-            small_tx(&mut a, now + 1, 19);
-            assert_eq!((a.challenge_ack_pending, a.now, a.challenge_ack_sent, snap(&a)), (true, now, 0, before));
-            let _raw = packet(&mut a, now + 2); let p = seg_a(&_raw);
-            assert_eq!((p.header.flags, p.header.sequence, p.header.acknowledgment, p.header.urgent_pointer, p.payload.is_empty()), (ACK, high.0, next.0, 0, true));
-            assert_eq!((a.last_output_ecn, a.challenge_ack_pending, a.challenge_ack_sent, snap(&a)), (0, false, 1, before));
-            let _raw = packet(&mut a, now + 3); let p = seg_a(&_raw);
-            assert!(!p.payload.is_empty() && p.payload[0] == if work == "new" || work == "tlp" { b't' } else { 7 });
+            a.write_urgent(b"tail").unwrap(); a.shutdown().unwrap();
+            let (high, nx) = (a.snd_nxt, a.receive.next());
+            let snap = |c: &Connection| ([c.rto_deadline, c.tlp_deadline, c.rack.deadline, c.persist_deadline, c.sws_deadline, c.keepalive_deadline, c.time_wait_deadline, c.ecn_pause], (c.snd_una, c.snd_nxt, c.sample, c.last_sent, c.send.len(), c.retx_pending, c.tlp_pending, c.probe_pending, c.limited_pending, c.persist_interval, c.fin_sequence, c.retransmit_burst));
+            let bef = snap(&a);
+            inject(&mut a, now, s_add(nx, 1), high, ctl | ACK | FIN | URG, 0, b"bad");
+            assert_eq!((a.challenge_ack_pending, a.accepted_metadata, a.receive.next()), (true, false, nx));
+            small_tx(&mut a, now + 1, 19); assert_eq!((a.challenge_ack_pending, a.now, a.challenge_ack_sent, snap(&a)), (true, now, 0, bef));
+            let p = tx(&mut a, now + 2);
+            assert_eq!((p.flags(), p.seq(), p.ack(), p.h.urgent_pointer, p.p.is_empty(), a.last_output_ecn, a.challenge_ack_pending, a.challenge_ack_sent, snap(&a)), (ACK, high.0, nx.0, 0, true, 0, false, 1, bef));
+            let p2 = tx(&mut a, now + 3); assert!(!p2.p.is_empty() && p2.p[0] == if work == "new" || work == "tlp" { b't' } else { 7 });
         }
     }
 }
@@ -9230,60 +6044,29 @@ fn rfc5961_challenge_preempts_sender_work_transactionally() {
 //= reason=Real passive and simultaneous-open SYN-RECEIVED RST challenges preempt pending initial/retransmitted SYN-ACK without consuming handshake work or changing timers; failed encode retries are pure ACKs.
 //# <SEQ=SND.NXT><ACK=RCV.NXT><CTL=ACK>
 fn rfc5961_rst_challenge_preserves_pending_handshake_output() {
-    for simultaneous in [false, true] {
-        for synack_sent in [false, true] {
-            let (mut a, _) = opening_for_close(config(64, 8), 100, simultaneous);
-            if synack_sent {
-                packet(&mut a, 20);
-                let deadline = a.rto_deadline.unwrap();
-                a.timeout(deadline).unwrap();
-            }
-            assert!(a.syn_pending);
-            let (now, next, high) = (a.now, a.receive.next(), a.snd_nxt);
-            let before = (a.syn_pending, a.rto_deadline, a.next_deadline(), a.sample);
-            inject(&mut a, now, next.wrapping_add(1), high, RST, 0, b"bad");
-            assert!(a.challenge_ack_pending);
-            small_tx(&mut a, now, 19);
-            let _raw = packet(&mut a, now); let p = seg_a(&_raw);
-            assert_eq!((p.header.flags, p.header.sequence, p.header.acknowledgment, p.payload.is_empty()), (ACK, high.0, next.0, true));
-            assert_eq!((a.syn_pending, a.rto_deadline, a.next_deadline(), a.sample), before);
-            let _raw = packet(&mut a, now); let p = seg_a(&_raw);
-            assert_eq!((p.header.flags & (SYN | ACK | FIN | RST), p.header.sequence), (SYN | ACK, a.iss.0));
-        }
+    for (sim, sent) in [(false, false), (false, true), (true, false), (true, true)] {
+        let (mut a, _) = opening_for_close(config(64, 8), 100, sim);
+        if sent { packet(&mut a, 20); fire_rto(&mut a); }
+        assert!(a.syn_pending);
+        let (now, nx, high, bef) = (a.now, a.receive.next(), a.snd_nxt, (a.syn_pending, a.rto_deadline, a.next_deadline(), a.sample));
+        inject(&mut a, now, s_add(nx, 1), high, RST, 0, b"bad"); assert!(a.challenge_ack_pending); small_tx(&mut a, now, 19);
+        let p = tx(&mut a, now); assert_eq!((p.flags(), p.seq(), p.ack(), p.p.is_empty(), (a.syn_pending, a.rto_deadline, a.next_deadline(), a.sample)), (ACK, high.0, nx.0, true, bef));
+        let p2 = tx(&mut a, now); assert_eq!((p2.flags() & (SYN | ACK | FIN | RST), p2.seq()), (SYN | ACK, a.iss.0));
     }
-}
-
-#[test]
-fn rfc5961_timestamp_syn_precedence_and_ecn_feedback() {
-    for control in [SYN, RST] {
-        for timestamp in [None, Some((0, u32::MAX)), Some((500, u32::MAX))] {
-            for offset in [1, 1 << 30] {
+    for ctl in [SYN, RST] {
+        for ts in [None, Some((0, u32::MAX)), Some((500, u32::MAX))] {
+            for off in [1, 1 << 30] {
                 let (mut a, _) = pair(ConnectionConfig { timestamps: true, ..config(64, 8) }, 100);
-                a.ts_recent = 100;
-                a.ts_latest = 100;
-                a.ecn_echo = true;
-                a.ecn_cwr_pending = true;
-                a.write(b"queued").unwrap();
-                let (next, high) = (a.receive.next(), a.snd_nxt);
-                let before = (a.ts_recent, a.ts_latest, a.ts_recent_at, a.last_received, a.snd_wnd, a.rcv_up);
-                let segment = Segment {
-                    header: Header { source_port: 2000, destination_port: 1000, sequence: next.wrapping_add(offset).0, acknowledgment: high.0, flags: control | ACK | FIN | URG | CWR, window: 0, urgent_pointer: 9 },
-                    options: wire::Options { timestamps: timestamp, ..wire::Options::default() },
-                    raw_options: &[],
-                    payload: b"rejected",
-                };
-                a.input_with_traffic_class(1000, 3, &segment).unwrap();
-                assert_eq!((a.ts_recent, a.ts_latest, a.ts_recent_at, a.last_received, a.snd_wnd, a.rcv_up), before);
-                assert_eq!((a.accepted_metadata, a.receive.next()), (false, next));
-                let expected = (control == SYN) || (control == RST && offset == 1);
-                assert_eq!(a.challenge_ack_pending, expected);
-                if expected {
-                    let sent_at = a.last_timestamp_sent_at;
-                    small_tx(&mut a, 1001, 31);
-                    assert_eq!((a.challenge_ack_pending, a.challenge_ack_sent, a.last_timestamp_sent_at, a.now), (true, 0, sent_at, 1000));
-                    let _raw = packet(&mut a, 1001); let p = seg_a(&_raw);
-                    assert_eq!((p.header.flags, p.header.sequence, p.header.acknowledgment, p.options.timestamps, p.payload.is_empty()), (ACK | ECE, high.0, next.0, Some((1, 100)), true));
-                    assert_eq!((a.last_output_ecn, a.ecn_cwr_pending), (0, true));
+                (a.ts_recent, a.ts_latest, a.ecn_echo, a.ecn_cwr_pending) = (100, 100, true, true); a.write(b"queued").unwrap();
+                let (nx, high, bef) = (a.receive.next(), a.snd_nxt, (a.ts_recent, a.ts_latest, a.ts_recent_at, a.last_received, a.snd_wnd, a.rcv_up));
+                let seg = Segment { header: Header { source_port: 2000, destination_port: 1000, sequence: s_u(nx, off), acknowledgment: high.0, flags: ctl | ACK | FIN | URG | CWR, window: 0, urgent_pointer: 9 }, options: wire::Options { timestamps: ts, ..wire::Options::default() }, raw_options: &[], payload: b"rejected" };
+                a.input_with_traffic_class(1000, 3, &seg).unwrap();
+                let exp = ctl == SYN || (ctl == RST && off == 1);
+                assert_eq!(((a.ts_recent, a.ts_latest, a.ts_recent_at, a.last_received, a.snd_wnd, a.rcv_up), a.accepted_metadata, a.receive.next(), a.challenge_ack_pending), (bef, false, nx, exp));
+                if exp {
+                    small_noop(&mut a, 1001, 31, |a| (a.challenge_ack_pending, a.challenge_ack_sent, a.last_timestamp_sent_at, a.now));
+                    let p = tx(&mut a, 1001);
+                    assert_eq!((p.flags(), p.seq(), p.ack(), p.o.timestamps, p.p.is_empty(), a.last_output_ecn, a.ecn_cwr_pending), (ACK | ECE, high.0, nx.0, Some((1, 100)), true, 0, true));
                 }
             }
         }
@@ -9313,35 +6096,17 @@ fn rfc5961_timestamp_syn_precedence_and_ecn_feedback() {
 //# 1) The system administrator can configure the number of challenge ACKs that can be sent out in a given interval. For example, in any 5 second window, no more than 10 challenge ACKs should be sent.
 fn rfc5961_challenge_budget_reset_isolation_and_validation() {
     let cfg = ConnectionConfig { challenge_ack_limit: 2, challenge_ack_interval_us: 100, ..config(64, 8) };
-    let (mut a, mut b) = pair(cfg.clone(), 100);
-    let (next, high) = (a.receive.next(), a.snd_nxt);
+    let (mut a, mut b) = pair(cfg.clone(), 100); let (nx, high) = (a.receive.next(), a.snd_nxt);
     for now in [40, 41] {
-        for _ in 0..10 { inject(&mut a, now, next.wrapping_add(1), high, RST, 0, b""); }
-        assert!(a.challenge_ack_pending);
-        small_tx(&mut a, now, 19);
-        packet(&mut a, now);
-        assert_eq!(a.challenge_ack_sent, (now - 39) as u32);
+        for _ in 0..10 { inject(&mut a, now, s_add(nx, 1), high, RST, 0, b""); }
+        assert!(a.challenge_ack_pending); small_tx(&mut a, now, 19); packet(&mut a, now); assert_eq!(a.challenge_ack_sent, (now - 39) as u32);
     }
-    for now in [42, 139] {
-        inject(&mut a, now, next.wrapping_add(1), high, RST, 0, b"");
-        assert!(!a.challenge_ack_pending);
-        no_tx(&mut a, now);
-    }
-    let (b_next, b_high) = (b.receive.next(), b.snd_nxt);
-    inject(&mut b, 139, b_next.wrapping_add(1), b_high, RST, 0, b"");
-    packet(&mut b, 139);
-    assert_eq!(b.challenge_ack_sent, 1);
-    inject(&mut a, 140, next.wrapping_add(1), high, RST, 0, b"");
-    packet(&mut a, 140);
-    assert_eq!(a.challenge_ack_sent, 1);
-    a.immediate_ack();
-    packet(&mut a, 141);
-    assert_eq!(a.challenge_ack_sent, 1);
-    inject(&mut a, 142, next, high, RST, 0, b"");
-    assert_eq!((a.state(), a.challenge_ack_pending), (State::Closed, false));
-    for cfg in [ConnectionConfig { challenge_ack_limit: 0, ..cfg.clone() }, ConnectionConfig { challenge_ack_interval_us: 0, ..cfg }] {
-        assert!(matches!(Connection::active(tuple(), cfg, 100, 0), Err(Error::InvalidArgument)));
-    }
+    for now in [42, 139] { inject(&mut a, now, s_add(nx, 1), high, RST, 0, b""); assert!(!a.challenge_ack_pending); no_tx(&mut a, now); }
+    let (bn, bh) = (b.receive.next(), b.snd_nxt); inject(&mut b, 139, s_add(bn, 1), bh, RST, 0, b""); packet(&mut b, 139); assert_eq!(b.challenge_ack_sent, 1);
+    inject(&mut a, 140, s_add(nx, 1), high, RST, 0, b""); packet(&mut a, 140); assert_eq!(a.challenge_ack_sent, 1);
+    a.immediate_ack(); packet(&mut a, 141); assert_eq!(a.challenge_ack_sent, 1);
+    inject(&mut a, 142, nx, high, RST, 0, b""); assert_eq!((a.state(), a.challenge_ack_pending), (State::Closed, false));
+    for c in [ConnectionConfig { challenge_ack_limit: 0, ..cfg.clone() }, ConnectionConfig { challenge_ack_interval_us: 0, ..cfg }] { assert!(matches!(Connection::active(tuple(), c, 100, 0), Err(Error::InvalidArgument))); }
 }
 
 #[test]
@@ -9351,24 +6116,13 @@ fn rfc5961_challenge_budget_reset_isolation_and_validation() {
 //# A new state variable MAX.SND.WND is defined as the largest window that the local sender has ever received from its peer. This window may be scaled to a value larger than 65,535 bytes ([RFC1323]).
 fn rfc5961_max_sender_window_scaled_history() {
     let (mut a, _) = pair(config(262144, 1000), u32::MAX - 4);
-    assert!(a.scaling && a.peer_scale > 0);
-    assert_eq!((a.snd_wnd, a.max_snd_wnd), (65535, 65535));
-    let mut maximum = a.max_snd_wnd;
-    for (i, window) in [10000, 60000, 1000, 0].into_iter().enumerate() {
-        let una = a.snd_una;
-        ack_a(&mut a, 40 + i as u64, una, window);
-        assert_eq!(a.snd_wnd, (window as u32) << a.peer_scale);
-        maximum = maximum.max(a.snd_wnd);
-        assert_eq!(a.max_snd_wnd, maximum);
-    }
-    assert!(maximum > 65535);
-    let next = a.receive.next();
-    let oldest = a.snd_una.wrapping_add(0u32.wrapping_sub(maximum));
-    inject(&mut a, 50, next, oldest, ACK, 0, b"accepted");
-    assert_eq!(a.receive.readable(), 8);
-    let next = a.receive.next();
-    inject(&mut a, 51, next, oldest.wrapping_add(u32::MAX), ACK, 0, b"bad");
-    assert_eq!((a.receive.readable(), a.max_snd_wnd), (8, maximum));
+    assert!(a.scaling && a.peer_scale > 0 && (a.snd_wnd, a.max_snd_wnd) == (65535, 65535));
+    let mut max_w = a.max_snd_wnd;
+    for (i, w) in [10000, 60000, 1000, 0].into_iter().enumerate() { ack_una(&mut a, 40 + i as u64, w); max_w = max_w.max(a.snd_wnd); assert_eq!((a.snd_wnd, a.max_snd_wnd), ((w as u32) << a.peer_scale, max_w)); }
+    assert!(max_w > 65535);
+    let (nx, old) = (a.receive.next(), s_add(a.snd_una, 0u32.wrapping_sub(max_w)));
+    inject(&mut a, 50, nx, old, ACK, 0, b"accepted"); assert_eq!(a.receive.readable(), 8);
+    let nx = a.receive.next(); inject(&mut a, 51, nx, s_add(old, u32::MAX), ACK, 0, b"bad"); assert_eq!((a.receive.readable(), a.max_snd_wnd), (8, max_w));
 }
 
 #[test]
@@ -9379,15 +6133,12 @@ fn rfc5961_max_sender_window_scaled_history() {
 //# TCP endpoints MUST reset the connection in the manner
 //# prescribed below according to the connection state.
 fn passive_syn_received_exception_releases_child_without_user_notification() {
-    for control in [RST, SYN] {
+    for ctl in [RST, SYN] {
         let mut a = Connection::active(tuple(), config(64, 8), 100, 0).unwrap();
-        let syn = packet(&mut a, 0);
-        let mut b = Connection::passive(reverse(tuple()), config(64, 8), 900, 10, &seg_a(&syn)).unwrap();
-        packet(&mut b, 20);
-        let (next, high) = (b.receive.next(), b.snd_nxt);
-        inject(&mut b, 30, next, high, control | ACK | URG | FIN, 0, b"ignored");
-        assert_eq!((b.state(), b.events_pending(), b.receive.readable(), b.rcv_up, b.next_deadline()), (State::Closed, false, 0, None, None));
-        no_tx(&mut b, 40);
+        let mut b = Connection::passive(reverse(tuple()), config(64, 8), 900, 10, &seg_a(&packet(&mut a, 0))).unwrap();
+        packet(&mut b, 20); let (nx, high) = (b.receive.next(), b.snd_nxt);
+        inject(&mut b, 30, nx, high, ctl | ACK | URG | FIN, 0, b"ignored");
+        assert_eq!((b.state(), b.events_pending(), b.receive.readable(), b.rcv_up, b.next_deadline()), (State::Closed, false, 0, None, None)); no_tx(&mut b, 40);
     }
 }
 
@@ -9404,28 +6155,16 @@ fn passive_syn_received_exception_releases_child_without_user_notification() {
 //= type=test
 //# A TCP MAY keep its offered receive window closed indefinitely.
 fn receiver_zero_window_persists_without_reads_and_sender_probes_after_shrink() {
-    let (mut a, mut b) = pair(config(4, 4), u32::MAX - 2);
-    a.write(b"abcd").unwrap();
-    let edge = b.advertised_edge;
-    deliver(&mut a, &mut b, 40);
-    assert_eq!((seg_b(&deliver(&mut b, &mut a, 50)).header.window, b.advertised_edge), (0, edge));
+    let (mut a, mut b) = pair(config(4, 4), u32::MAX - 2); a.write(b"abcd").unwrap(); let edge = b.advertised_edge;
+    deliver(&mut a, &mut b, 40); assert_eq!((del_p(&mut b, &mut a, 50).h.window, b.advertised_edge), (0, edge));
     a.write(b"efgh").unwrap();
     for _ in 0..10 {
-        let deadline = a.loss_timer.unwrap().1;
-        a.timeout(deadline).unwrap();
-        assert_eq!(seg_a(&deliver(&mut a, &mut b, deadline)).payload.len(), 0);
-        b.timeout(deadline).unwrap();
-        assert_eq!(seg_b(&deliver(&mut b, &mut a, deadline)).header.window, 0);
-        assert_eq!((b.receive.readable(), b.advertised_edge, b.user_deadline(), a.state()), (4, edge, None, State::Established));
+        let dl = fire_loss(&mut a); assert_eq!(del_p(&mut a, &mut b, dl).len(), 0); b.timeout(dl).unwrap();
+        assert_eq!((del_p(&mut b, &mut a, dl).h.window, b.receive.readable(), b.advertised_edge, b.user_deadline(), a.state()), (0, 4, edge, None, State::Established));
     }
-    let when = a.loss_timer.unwrap().1;
-    a.timeout(when).unwrap();
-    packet(&mut a, when);
-    let deadline = a.user_deadline().unwrap();
-    a.timeout(deadline).unwrap();
-    assert_eq!(a.close_reason(), Some(CloseReason::TimedOut));
-    b.timeout(deadline).unwrap();
-    assert_eq!((b.state(), b.advertised_window(false)), (State::Established, 0));
+    let w = fire_loss(&mut a); packet(&mut a, w); let dl = a.user_deadline().unwrap();
+    a.timeout(dl).unwrap(); b.timeout(dl).unwrap();
+    assert_eq!((a.close_reason(), b.state(), b.advertised_window(false)), (Some(CloseReason::TimedOut), State::Established, 0));
 }
 
 #[test]
@@ -9436,26 +6175,15 @@ fn receiver_zero_window_persists_without_reads_and_sender_probes_after_shrink() 
 //# (MUST-35).
 fn shrink_to_zero_with_outstanding_bytes_probes_and_validates_liveness_feedback() {
     for iss in [100, u32::MAX - 4] {
-        let (mut a, _) = pair(config(64, 8), iss);
-        a.write(b"abcdefgh").unwrap();
-        packet(&mut a, 40);
-        let (una, high) = (a.snd_una, a.snd_nxt);
-        ack_a(&mut a, 50, una, 0);
+        let (mut a, _) = pair(config(64, 8), iss); send_w(&mut a, 40, b"abcdefgh");
+        let (una, high) = (a.snd_una, a.snd_nxt); ack_a(&mut a, 50, una, 0);
         assert_eq!((a.loss_timer.unwrap().0, a.user_deadline()), (LossTimer::Rto, None));
-        let when = a.loss_timer.unwrap().1;
-        a.timeout(when).unwrap();
-        let _raw = packet(&mut a, when); let probe = seg_a(&_raw);
-        assert_eq!((probe.header.sequence, probe.payload, a.snd_nxt, a.send.len()), (una.0, &b"a"[..], high, 8));
-        let deadline = a.user_deadline();
-        ack_a(&mut a, when + 1, una.wrapping_add(u32::MAX), 64);
-        assert_eq!((a.user_deadline(), a.snd_wnd), (deadline, 0));
-        ack_a(&mut a, when + 2, una, 0);
-        assert_eq!(a.user_deadline(), None);
-        ack_a(&mut a, when + 3, una, 64);
-        assert_eq!((a.persist_deadline, a.user_deadline()), (None, Some(when + 3 + a.user_timeout())));
-        let when = a.rto_deadline.unwrap();
-        a.timeout(when).unwrap();
-        assert_eq!(seg_a(&packet(&mut a, when)).payload, b"a");
+        let w = fire_loss(&mut a); let p = tx(&mut a, w);
+        assert_eq!((p.seq(), &p.p[..], a.snd_nxt, a.send.len()), (una.0, &b"a"[..], high, 8));
+        let dl = a.user_deadline(); ack_off(&mut a, w + 1, una, u32::MAX, 64); assert_eq!((a.user_deadline(), a.snd_wnd), (dl, 0));
+        ack_a(&mut a, w + 2, una, 0); assert_eq!(a.user_deadline(), None);
+        ack_a(&mut a, w + 3, una, 64); assert_eq!((a.persist_deadline, a.user_deadline()), (None, Some(w + 3 + a.user_timeout())));
+        let w = fire_rto(&mut a); assert_eq!(&tx(&mut a, w).p[..], b"a");
     }
 }
 #[test]
@@ -9466,33 +6194,17 @@ fn shrink_to_zero_with_outstanding_bytes_probes_and_validates_liveness_feedback(
 //# acknowledged (SHLD-17).
 fn shrink_peer_replying_only_to_retransmissions_survives_long_backoff() {
     for iss in [100, u32::MAX - 4] {
-        let mut cfg = config(64, 8);
-        cfg.user_timeout_us = 5_000_000;
-        let (mut a, _) = pair(cfg, iss);
-        a.scaling = false;
-        a.write(b"abcdefgh").unwrap();
-        packet(&mut a, 40);
-        let una = a.snd_una;
-        ack_a(&mut a, 50, una, 3);
+        let (mut a, _) = pair(cfg_with(64, 8, |c| c.user_timeout_us = 5_000_000), iss);
+        a.scaling = false; send_w(&mut a, 40, b"abcdefgh"); let una = a.snd_una; ack_a(&mut a, 50, una, 3);
         for _ in 0..6 {
-            assert_eq!(a.user_deadline(), None);
-            let when = a.next_deadline().unwrap();
-            assert_eq!(Some(when), a.rto_deadline);
-            a.timeout(when).unwrap();
-            assert_eq!(a.state(), State::Established);
-            let _raw = packet(&mut a, when); let retry = seg_a(&_raw);
-            assert_eq!((retry.header.sequence, retry.payload, a.user_deadline()), (una.0, &b"abc"[..], Some(when + 5_000_000)));
-            ack_a(&mut a, when + 1, una, 3);
-            assert_eq!((a.shrink_unanswered_since, a.flight(), a.send.len()), (None, 8, 8));
+            assert!(a.user_deadline().is_none() && a.next_deadline() == a.rto_deadline);
+            let w = fire_dl(&mut a); let r = tx(&mut a, w);
+            assert_eq!((a.state(), r.seq(), &r.p[..], a.user_deadline()), (State::Established, una.0, &b"abc"[..], Some(w + 5_000_000)));
+            ack_a(&mut a, w + 1, una, 3); assert_eq!((a.shrink_unanswered_since, a.flight(), a.send.len()), (None, 8, 8));
         }
-        assert!(a.rto() > a.user_timeout());
-        let when = a.next_deadline().unwrap();
-        a.timeout(when).unwrap();
-        packet(&mut a, when);
-        ack_a(&mut a, when + 1, una, 8);
-        assert_eq!((a.shrink_unanswered_since, a.user_deadline()), (None, Some(when + 1 + 5_000_000)));
-        a.timeout(a.user_deadline().unwrap()).unwrap();
-        assert_eq!(a.close_reason(), Some(CloseReason::TimedOut));
+        assert!(a.rto() > a.user_timeout()); let w = fire_dl(&mut a); packet(&mut a, w); ack_a(&mut a, w + 1, una, 8);
+        assert_eq!((a.shrink_unanswered_since, a.user_deadline()), (None, Some(w + 1 + 5_000_000)));
+        a.timeout(a.user_deadline().unwrap()).unwrap(); assert_eq!(a.close_reason(), Some(CloseReason::TimedOut));
     }
 }
 
@@ -9505,36 +6217,19 @@ fn shrink_peer_replying_only_to_retransmissions_survives_long_backoff() {
 //# acknowledged (SHLD-17).
 #[test]
 fn optional_beyond_window_retransmission_never_sends_new_bytes() {
-    for iss in [100, u32::MAX - 3] {
-        for enabled in [false, true] {
-            let mut cfg = config(64, 8);
-            cfg.retransmit_beyond_window = enabled;
-            cfg.user_timeout_us = 5_000_000;
-            let (mut a, _) = pair(cfg, iss);
-            a.scaling = false;
-            a.write(b"abcdefghijklmnop").unwrap();
-            packet(&mut a, 40);
-            let (una, next) = (a.snd_una, a.snd_nxt);
-            let want = if enabled { &b"abcdefgh"[..] } else { b"abc" };
-            ack_a(&mut a, 50, una, 3);
-            no_tx(&mut a, 60);
-            let mut last = a.rto_deadline.unwrap();
-            a.timeout(last).unwrap();
-            let _raw = packet(&mut a, last); let seg = seg_a(&_raw);
-            assert_eq!((seg.header.sequence, seg.payload, a.last_output_ecn(), a.snd_nxt, a.send.len()), (una.0, want, 0, next, 16));
-            for _ in 0..6 {
-                ack_a(&mut a, last + 1, una, 3);
-                assert_eq!(a.user_deadline(), None);
-                last = a.rto_deadline.unwrap();
-                a.timeout(last).unwrap();
-                assert_eq!((a.state(), seg_a(&packet(&mut a, last)).payload, a.snd_nxt), (State::Established, want, next));
-            }
-            assert!(last - 50 > a.user_timeout());
-            ack_a(&mut a, last + 1, una, 0);
-            let deadline = a.loss_timer.unwrap().1;
-            a.timeout(deadline).unwrap();
-            assert_eq!((seg_a(&packet(&mut a, deadline)).payload, a.snd_nxt), (&b"a"[..], next));
+    for (iss, en) in [(100, false), (100, true), (u32::MAX - 3, false), (u32::MAX - 3, true)] {
+        let (mut a, _) = pair(cfg_with(64, 8, |c| { c.retransmit_beyond_window = en; c.user_timeout_us = 5_000_000; }), iss);
+        a.scaling = false; send_w(&mut a, 40, b"abcdefghijklmnop");
+        let (una, nx, want) = (a.snd_una, a.snd_nxt, if en { &b"abcdefgh"[..] } else { b"abc" });
+        ack_a(&mut a, 50, una, 3); no_tx(&mut a, 60);
+        let mut last = fire_rto(&mut a); let s = tx(&mut a, last);
+        assert_eq!((s.seq(), &s.p[..], a.last_output_ecn(), a.snd_nxt, a.send.len()), (una.0, want, 0, nx, 16));
+        for _ in 0..6 {
+            ack_a(&mut a, last + 1, una, 3); assert_eq!(a.user_deadline(), None); last = fire_rto(&mut a);
+            assert_eq!((a.state(), &tx(&mut a, last).p[..], a.snd_nxt), (State::Established, want, nx));
         }
+        assert!(last - 50 > a.user_timeout()); ack_a(&mut a, last + 1, una, 0);
+        let dl = fire_loss(&mut a); assert_eq!((&tx(&mut a, dl).p[..], a.snd_nxt), (&b"a"[..], nx));
     }
 }
 
@@ -9550,40 +6245,23 @@ fn optional_beyond_window_retransmission_never_sends_new_bytes() {
 //= reason=Connection-boundary otherwise-identical ACK traces contrast ordinary MSS growth with advancing ECE suppression and non-ECE duplicate recovery inflation, for Reno/NewReno and ECN on/off.
 //# TCP also follows the normal procedures for increasing the congestion window when it receives ACK packets without the ECN-Echo bit set [RFC2581].
 fn ecn_duplicate_and_advancing_ack_growth_boundaries() {
-    for algorithm in [RecoveryAlgorithm::Reno, RecoveryAlgorithm::NewReno] {
-        for enabled in [false, true] {
-            for marked in [false, true] {
-                let mut cfg = config(8192, 64);
-                cfg.recovery_algorithm = algorithm;
-                cfg.ecn = enabled;
-                let (mut a, _) = pair(cfg.clone(), u32::MAX - 255);
-                prime_newreno(&mut a);
-                a.write(&[1; 256]).unwrap();
-                tx_n(&mut a, 40, 4);
-                let una = a.snd_una;
-                let flags = ACK | if marked { ECE } else { 0 };
-                let accepted_ece = enabled && marked;
-                for count in 1..=5 {
-                    let before = a.congestion.cwnd();
-                    ack_f(&mut a, 41, una, flags, 8192);
-                    if accepted_ece { assert!(a.congestion.cwnd() <= before); }
-                    if count == 3 {
-                        assert!(a.retx_pending);
-                        let threshold = a.congestion.ssthresh();
-                        small_tx(&mut a, 41, 20);
-                        assert!(a.retx_pending);
-                        let _raw = packet(&mut a, 41); let retry = seg_a(&_raw);
-                        assert_eq!((retry.header.sequence, retry.header.flags & CWR, a.last_output_ecn(), a.congestion.ssthresh()), (una.0, 0, 0, threshold));
-                    }
-                    if count > 3 && !accepted_ece { assert_eq!(a.congestion.cwnd(), before + 64); }
+    for alg in [RecoveryAlgorithm::Reno, RecoveryAlgorithm::NewReno] {
+        for (en, mk) in [(false, false), (false, true), (true, false), (true, true)] {
+            let cfg = cfg_with(8192, 64, |c| { c.recovery_algorithm = alg; c.ecn = en; });
+            let (mut a, _) = pair(cfg.clone(), u32::MAX - 255); prime_newreno(&mut a); send_n(&mut a, 40, 1, 256, 4);
+            let (una, flags, ece) = (a.snd_una, ACK | if mk { ECE } else { 0 }, en && mk);
+            for c in 1..=5 {
+                let bef = a.congestion.cwnd(); ack_f(&mut a, 41, una, flags, 8192);
+                if ece { assert!(a.congestion.cwnd() <= bef); }
+                if c == 3 {
+                    let th = a.congestion.ssthresh(); assert!(a.retx_pending); small_tx(&mut a, 41, 20); assert!(a.retx_pending);
+                    let r = tx(&mut a, 41); assert_eq!((r.seq(), r.flags() & CWR, a.last_output_ecn(), a.congestion.ssthresh()), (una.0, 0, 0, th));
                 }
-                let (mut a, _) = pair(cfg, 10);
-                a.write(&[1; 128]).unwrap();
-                tx_n(&mut a, 40, 2);
-                let (before, ack) = (a.congestion.cwnd(), a.snd_una.wrapping_add(64));
-                ack_f(&mut a, 41, ack, flags, 8192);
-                if accepted_ece { assert!(a.congestion.cwnd() < before); } else { assert_eq!(a.congestion.cwnd(), before + 64); }
+                if c > 3 && !ece { assert_eq!(a.congestion.cwnd(), bef + 64); }
             }
+            let (mut a, _) = pair(cfg, 10); send_n(&mut a, 40, 1, 128, 2);
+            let (bef, ak) = (a.congestion.cwnd(), s_add(a.snd_una, 64)); ack_f(&mut a, 41, ak, flags, 8192);
+            if ece { assert!(a.congestion.cwnd() < bef); } else { assert_eq!(a.congestion.cwnd(), bef + 64); }
         }
     }
 }
@@ -9600,34 +6278,22 @@ fn ecn_duplicate_and_advancing_ack_growth_boundaries() {
 //= reason=Otherwise-identical Reno/NewReno recovery traces contrast ECE exit capped at 64 with non-ECE exit restoring ssthresh/flight-bound 128, after duplicate-ECE entry below threshold.
 //# TCP also follows the normal procedures for increasing the congestion window when it receives ACK packets without the ECN-Echo bit set [RFC2581].
 fn ecn_duplicate_entry_below_threshold_and_covering_ack_exit() {
-    for algorithm in [RecoveryAlgorithm::Reno, RecoveryAlgorithm::NewReno] {
-        for iss in [100, u32::MAX - 95] {
-            for exit_ece in [false, true] {
-                let mut cfg = config(8192, 64);
-                cfg.recovery_algorithm = algorithm;
-                cfg.ecn = true;
-                let (mut a, _) = pair(cfg, iss);
-                for (now, expected) in [(40, 128), (50, 64)] {
-                    a.write(&[1; 64]).unwrap();
-                    let _raw = packet(&mut a, now); let data = seg_a(&_raw);
-                    assert_eq!((data.header.sequence, data.payload, a.last_output_ecn(), data.header.flags & CWR != 0), (a.snd_una.0, &[1; 64][..], 2, now == 50));
-                    let end = a.snd_nxt;
-                    ack_f(&mut a, now + 1, end, ACK | ECE, 8192);
-                    assert_eq!((a.flight(), a.congestion.cwnd(), a.congestion.ssthresh(), a.retx_pending), (0, expected, 128, false));
-                }
-                a.write(&[2; 64]).unwrap();
-                let _raw = packet(&mut a, 60); let data = seg_a(&_raw);
-                let (una, end) = (a.snd_una, a.snd_nxt);
-                assert_eq!((data.header.sequence, data.payload, data.header.flags & CWR != 0, a.flight()), (una.0, &[2; 64][..], true, 64));
-                for count in 1..=3 {
-                    ack_f(&mut a, 60 + count, una, ACK | ECE, 8192);
-                    assert_eq!((a.congestion.cwnd(), a.congestion.ssthresh(), a.congestion.in_recovery(), a.retx_pending), (64, 128, count == 3, count == 3));
-                }
-                let _raw = packet(&mut a, 63); let retry = seg_a(&_raw);
-                assert_eq!((retry.header.sequence, retry.payload, retry.header.flags & CWR, a.last_output_ecn(), a.snd_nxt, a.retx_pending), (una.0, &[2; 64][..], 0, 0, end, false));
-                ack_f(&mut a, 64, end, ACK | if exit_ece { ECE } else { 0 }, 8192);
-                assert_eq!((a.congestion.cwnd(), a.congestion.ssthresh(), a.congestion.in_recovery(), a.retx_pending, a.flight(), a.send.len(), a.rto_deadline), (if exit_ece { 64 } else { 128 }, 128, false, false, 0, 0, None));
+    for alg in [RecoveryAlgorithm::Reno, RecoveryAlgorithm::NewReno] {
+        for (iss, ex) in [(100, false), (100, true), (u32::MAX - 95, false), (u32::MAX - 95, true)] {
+            let (mut a, _) = pair(cfg_with(8192, 64, |c| { c.recovery_algorithm = alg; c.ecn = true; }), iss);
+            for (now, exp) in [(40, 128), (50, 64)] {
+                let d = send_w(&mut a, now, &[1; 64]);
+                assert_eq!((d.seq(), &d.p[..], a.last_output_ecn(), d.flags() & CWR != 0), (a.snd_una.0, &[1; 64][..], 2, now == 50));
+                let end = a.snd_nxt; ack_f(&mut a, now + 1, end, ACK | ECE, 8192);
+                assert_eq!((a.flight(), a.congestion.cwnd(), a.congestion.ssthresh(), a.retx_pending), (0, exp, 128, false));
             }
+            let d = send_w(&mut a, 60, &[2; 64]); let (una, end) = (a.snd_una, a.snd_nxt);
+            assert_eq!((d.seq(), &d.p[..], d.flags() & CWR != 0, a.flight()), (una.0, &[2; 64][..], true, 64));
+            for c in 1..=3 { ack_f(&mut a, 60 + c, una, ACK | ECE, 8192); assert_eq!((a.congestion.cwnd(), a.congestion.ssthresh(), a.congestion.in_recovery(), a.retx_pending), (64, 128, c == 3, c == 3)); }
+            let r = tx(&mut a, 63);
+            assert_eq!((r.seq(), &r.p[..], r.flags() & CWR, a.last_output_ecn(), a.snd_nxt, a.retx_pending), (una.0, &[2; 64][..], 0, 0, end, false));
+            ack_f(&mut a, 64, end, ACK | if ex { ECE } else { 0 }, 8192);
+            assert_eq!((a.congestion.cwnd(), a.congestion.ssthresh(), a.congestion.in_recovery(), a.retx_pending, a.flight(), a.send.len(), a.rto_deadline), (if ex { 64 } else { 128 }, 128, false, false, 0, 0, None));
         }
     }
 }
@@ -9649,41 +6315,21 @@ fn ecn_duplicate_entry_below_threshold_and_covering_ack_exit() {
 //# that host MUST process these packets as specified for an ECN-
 //# capable connection.
 fn ecn_zero_window_ce_probe_validation_and_no_receive_credit() {
-    for enabled in [false, true] {
-        let mut cfg = config(64, 64);
-        cfg.ecn = enabled;
-        let (mut a, mut b) = pair(cfg, u32::MAX - 63);
-        a.write(&[1; 64]).unwrap();
-        deliver(&mut a, &mut b, 40);
-        deliver(&mut b, &mut a, 40);
-        assert_eq!(b.receive_window(), 0);
-        a.write(&[2; 64]).unwrap();
-        let deadline = a.loss_timer.unwrap().1;
-        a.timeout(deadline).unwrap();
-        a.ecn_cwr_pending = enabled;
-        let bytes = packet(&mut a, deadline);
-        let mut probe = seg_a(&bytes);
-        let next = b.receive.next();
-        assert_eq!((probe.payload.len(), a.last_output_ecn(), probe.header.flags & CWR, a.ecn_cwr_pending, probe.header.sequence), (0, 0, 0, enabled, next.wrapping_add(u32::MAX).0));
-        probe.payload = &[2];
-        for (seq, ack, flags) in [
-            (next.wrapping_add(1).0, b.snd_una.0, ACK),
-            (next.wrapping_add(u32::MAX).0, b.snd_una.0, ACK),
-            (next.0, b.snd_nxt.wrapping_add(1).0, ACK),
-            (next.0, b.snd_una.wrapping_add(0u32.wrapping_sub(b.max_snd_wnd + 1)).0, ACK),
-            (next.0, b.snd_una.0, 0),
-        ] {
-            (probe.header.sequence, probe.header.acknowledgment, probe.header.flags) = (seq, ack, flags);
-            b.input_with_traffic_class(deadline, 3, &probe).unwrap();
-            assert_eq!((b.ecn_echo, b.receive.next()), (false, next));
+    for en in [false, true] {
+        let (mut a, mut b) = pair(cfg_with(64, 64, |c| c.ecn = en), u32::MAX - 63);
+        a.write(&[1; 64]).unwrap(); deliver(&mut a, &mut b, 40); deliver(&mut b, &mut a, 40); assert_eq!(b.receive_window(), 0);
+        a.write(&[2; 64]).unwrap(); let dl = fire_loss(&mut a); a.ecn_cwr_pending = en;
+        let raw = packet(&mut a, dl); let mut pr = seg_a(&raw); let nx = b.receive.next();
+        assert_eq!((pr.payload.len(), a.last_output_ecn(), pr.header.flags & CWR, a.ecn_cwr_pending, pr.header.sequence), (0, 0, 0, en, s_u(nx, u32::MAX)));
+        pr.payload = &[2];
+        for (s, k, f) in [(s_u(nx, 1), b.snd_una.0, ACK), (s_u(nx, u32::MAX), b.snd_una.0, ACK), (nx.0, s_u(b.snd_nxt, 1), ACK), (nx.0, s_u(b.snd_una, 0u32.wrapping_sub(b.max_snd_wnd + 1)), ACK), (nx.0, b.snd_una.0, 0)] {
+            (pr.header.sequence, pr.header.acknowledgment, pr.header.flags) = (s, k, f);
+            b.input_with_traffic_class(dl, 3, &pr).unwrap(); assert_eq!((b.ecn_echo, b.receive.next()), (false, nx));
         }
-        (probe.header.sequence, probe.header.acknowledgment, probe.header.flags) = (next.0, b.snd_una.0, ACK);
-        b.input_with_traffic_class(deadline, 3, &probe).unwrap();
-        assert_eq!((b.ecn_echo, b.receive.next(), b.receive_window()), (enabled, next, 0));
-        small_tx(&mut b, deadline, 19);
-        assert_eq!(b.ecn_echo, enabled);
-        let _raw = packet(&mut b, deadline); let ack = seg_b(&_raw);
-        assert_eq!((ack.header.acknowledgment, ack.header.window, ack.header.flags & ECE != 0, b.last_output_ecn()), (next.0, 0, enabled, 0));
+        (pr.header.sequence, pr.header.acknowledgment, pr.header.flags) = (nx.0, b.snd_una.0, ACK);
+        b.input_with_traffic_class(dl, 3, &pr).unwrap(); assert_eq!((b.ecn_echo, b.receive.next(), b.receive_window()), (en, nx, 0));
+        small_tx(&mut b, dl, 19); assert_eq!(b.ecn_echo, en);
+        let ak = tx(&mut b, dl); assert_eq!((ak.ack(), ak.h.window, ak.flags() & ECE != 0, b.last_output_ecn()), (nx.0, 0, en, 0));
         read_eq(&mut b, &[1; 64]);
     }
 }
@@ -9698,23 +6344,14 @@ fn ecn_zero_window_ce_probe_validation_and_no_receive_credit() {
 //= reason=Setup flags alone establish ECN capability; explicit ECN-off receive tests inject CE and ECT without enabling ECN or ECE, then assert outgoing data remains Not-ECT.
 //# a host is forbidden from using the reception of ECT data packets as an implicit signal that the other host is ECN- capable.
 fn ecn_delayed_ack_aggregate_and_nonnegotiated_ect() {
-    for enabled in [false, true] {
-        for marked in [0, 1] {
-            let mut cfg = config(1024, 64);
-            cfg.ecn = enabled;
-            let (mut a, mut b) = pair(cfg, 10);
-            a.write(&[1; 128]).unwrap();
-            for (index, bytes) in tx_n(&mut a, 40, 2).iter().enumerate() {
-                b.input_with_traffic_class(40, if index == marked { 3 } else { 2 }, &seg_a(bytes)).unwrap();
-                assert_eq!(b.ecn_send(), enabled);
-                if index == 0 && marked == 1 { no_tx(&mut b, 40); }
-            }
-            let _raw = packet(&mut b, 40); let ack = seg_b(&_raw);
-            assert_eq!((ack.header.acknowledgment, ack.header.flags & ECE != 0), (a.snd_nxt.0, enabled));
-            b.write(&[2; 64]).unwrap();
-            packet(&mut b, 41);
-            assert_eq!(b.last_output_ecn(), if enabled { 2 } else { 0 });
+    for (en, mk) in [(false, 0), (false, 1), (true, 0), (true, 1)] {
+        let (mut a, mut b) = pair(cfg_with(1024, 64, |c| c.ecn = en), 10); a.write(&[1; 128]).unwrap();
+        for (i, raw) in tx_n(&mut a, 40, 2).iter().enumerate() {
+            b.input_with_traffic_class(40, if i == mk { 3 } else { 2 }, &seg_a(raw)).unwrap();
+            assert_eq!(b.ecn_send(), en); if i == 0 && mk == 1 { no_tx(&mut b, 40); }
         }
+        let ak = tx(&mut b, 40); assert_eq!((ak.ack(), ak.flags() & ECE != 0), (a.snd_nxt.0, en));
+        send_w(&mut b, 41, &[2; 64]); assert_eq!(b.last_output_ecn(), if en { 2 } else { 0 });
     }
 }
 
@@ -9724,20 +6361,13 @@ fn ecn_delayed_ack_aggregate_and_nonnegotiated_ect() {
 //= reason=Terminal entry disables receive/send ECN commitment and clears echo/CWR; TIME-WAIT/CLOSED tests assert ignored negotiation and fresh same-tuple connections require new setup.
 //# When a TCP host enters TIME-WAIT or CLOSED state, it should ignore any previous state about the negotiation of ECN for that connection.
 fn ecn_terminal_and_reused_tuple_require_new_negotiation() {
-    for timewait in [false, true] {
-        let (mut a, _) = pair(config(1024, 64), 10);
-        assert!(a.ecn_send());
-        (a.ecn_echo, a.ecn_cwr_pending) = (true, true);
-        if timewait { a.time_wait(); } else { a.terminal(CloseReason::Reset); }
+    for tw in [false, true] {
+        let (mut a, _) = pair(config(1024, 64), 10); assert!(a.ecn_send()); (a.ecn_echo, a.ecn_cwr_pending) = (true, true);
+        if tw { a.time_wait(); } else { a.terminal(CloseReason::Reset); }
         assert!(!a.ecn_send() && !a.ecn_feedback() && !a.ecn_echo && !a.ecn_cwr_pending);
-        let mut cfg = config(1024, 64);
-        cfg.ecn = false;
-        let (mut fresh, _) = pair(cfg, 1000);
-        assert_eq!(fresh.tuple(), a.tuple());
-        assert!(!fresh.ecn_send() && !fresh.ecn_feedback());
-        fresh.write(&[0; 64]).unwrap();
-        let bytes = packet(&mut fresh, 40);
-        assert_eq!((fresh.last_output_ecn(), seg_a(&bytes).header.flags & (ECE | CWR)), (0, 0));
+        let (mut fr, _) = pair(cfg_with(1024, 64, |c| c.ecn = false), 1000);
+        assert!(fr.tuple() == a.tuple() && !fr.ecn_send() && !fr.ecn_feedback());
+        assert_eq!((send_w(&mut fr, 40, &[0; 64]).flags() & (ECE | CWR), fr.last_output_ecn()), (0, 0));
     }
 }
 
@@ -9756,39 +6386,22 @@ fn ecn_first_fresh_cwr_after_each_loss_recovery_mode() {
     for mode in 0..5 {
         for iss in [100, u32::MAX - 20_000] {
             let mut a = match mode {
-                3 => sack_flight(1000, iss, 6),
-                4 => rack_flight(iss),
-                _ => {
-                    let mut cfg = config(32_000, 1000);
-                    cfg.recovery_algorithm = if mode == 1 { RecoveryAlgorithm::Reno } else { RecoveryAlgorithm::NewReno };
-                    let (mut a, _) = pair(cfg, iss);
-                    prime_newreno(&mut a);
-                    a.write(&[1; 4000]).unwrap();
-                    tx_n(&mut a, 100_000, 4);
-                    a
-                }
+                3 => sack_flight(1000, iss, 6), 4 => rack_flight(iss),
+                _ => { let (mut a, _) = pair(cfg_with(32_000, 1000, |c| c.recovery_algorithm = if mode == 1 { RecoveryAlgorithm::Reno } else { RecoveryAlgorithm::NewReno }), iss); prime_newreno(&mut a); send_n(&mut a, 100_000, 1, 4000, 4); a }
             };
-            let (next, una) = (a.snd_nxt, a.snd_una);
+            let (nx, una) = (a.snd_nxt, a.snd_una);
             let now = match mode {
-                0 => { let d = a.rto_deadline.unwrap(); a.timeout(d).unwrap(); d }
+                0 => fire_rto(&mut a),
                 1 | 2 => { for _ in 0..3 { ack_a(&mut a, 200_000, una, 32_000); } 200_000 }
-                3 => { sack_ack(&mut a, 200_000, una, &[(una.wrapping_add(1000).0, next.0)]); 200_000 }
+                3 => { sack_ack(&mut a, 200_000, una, &[(s_u(una, 1000), nx.0)]); 200_000 }
                 _ => { rack_sack(&mut a, 200_000, 0, &[(7000, 8000)]); a.timeout(225_000).unwrap(); 225_000 }
             };
-            assert!(a.ecn_cwr_pending);
-            small_tx(&mut a, now, 20);
-            assert!(a.ecn_cwr_pending);
-            assert_eq!((seg_a(&packet(&mut a, now)).header.flags & CWR, a.last_output_ecn()), (0, 0));
-            if mode >= 3 { sack_ack(&mut a, now + 1, next, &[]); } else { ack_a(&mut a, now + 1, next, 32_000); }
-            a.write(&[2; 2000]).unwrap();
-            a.set_nagle(false);
-            small_tx(&mut a, now + 2, 20);
-            assert!(a.ecn_cwr_pending);
-            let _raw = packet(&mut a, now + 2); let first = seg_a(&_raw);
-            assert_eq!((first.header.sequence, first.header.flags & CWR != 0, a.last_output_ecn()), (next.0, true, 2));
-            let ack = a.snd_nxt;
-            ack_a(&mut a, now + 3, ack, 8192);
-            assert_eq!((seg_a(&packet(&mut a, now + 4)).header.flags & CWR, a.last_output_ecn()), (0, 2));
+            assert!(a.ecn_cwr_pending); small_tx(&mut a, now, 20);
+            assert!(a.ecn_cwr_pending && (tx(&mut a, now).flags() & CWR, a.last_output_ecn()) == (0, 0));
+            if mode >= 3 { sack_ack(&mut a, now + 1, nx, &[]); } else { ack_a(&mut a, now + 1, nx, 32_000); }
+            a.write(&[2; 2000]).unwrap(); a.set_nagle(false); small_tx(&mut a, now + 2, 20); assert!(a.ecn_cwr_pending);
+            let f = tx(&mut a, now + 2); assert_eq!((f.seq(), f.flags() & CWR != 0, a.last_output_ecn()), (nx.0, true, 2));
+            ack_nxt(&mut a, now + 3, 8192); assert_eq!((tx(&mut a, now + 4).flags() & CWR, a.last_output_ecn()), (0, 2));
         }
     }
 }
@@ -9802,34 +6415,16 @@ fn ecn_first_fresh_cwr_after_each_loss_recovery_mode() {
 //# unless the loss of that packet in the network would be detected by
 //# the end nodes and interpreted as an indication of congestion.
 fn ecn_limited_transmit_and_original_tlp_loss_remain_congestion_signals() {
-    let (mut a, _) = pair(config(8192, 64), 10);
-    prime_newreno(&mut a);
-    a.write(&[1; 384]).unwrap();
-    tx_n(&mut a, 40, 4);
+    let (mut a, _) = pair(config(8192, 64), 10); prime_newreno(&mut a); send_n(&mut a, 40, 1, 384, 4);
     let (una, cwnd) = (a.snd_una, a.congestion.cwnd());
-    for _ in 0..2 {
-        ack_a(&mut a, 41, una, 8192);
-        let bytes = packet(&mut a, 41);
-        assert_eq!((a.last_output_ecn(), seg_a(&bytes).header.flags & CWR, a.congestion.cwnd()), (2, 0, cwnd));
-    }
-    assert_eq!(a.limited_sent, 128);
-    ack_a(&mut a, 42, una, 8192);
-    assert_eq!(a.congestion.ssthresh(), 128);
-    let retry = packet(&mut a, 42);
-    assert_eq!((a.last_output_ecn(), seg_a(&retry).header.flags & CWR), (0, 0));
-
-    let (mut a, _) = tlp_baseline_pair(u32::MAX - 1999);
-    a.write(&[1; 6000]).unwrap();
-    tx_n(&mut a, 100_000, 4);
-    a.timeout(300_000).unwrap();
-    packet(&mut a, 300_000);
-    assert_eq!(a.last_output_ecn(), 2);
-    assert!(a.tlp_end.is_some_and(|(_, _, retransmit)| !retransmit));
-    let (before, deadline) = (a.congestion.cwnd(), a.rto_deadline.unwrap());
-    a.timeout(deadline).unwrap();
-    assert!(a.congestion.cwnd() < before && a.ecn_cwr_pending);
-    packet(&mut a, deadline);
-    assert_eq!(a.last_output_ecn(), 0);
+    for _ in 0..2 { ack_a(&mut a, 41, una, 8192); assert_eq!((tx(&mut a, 41).flags() & CWR, a.last_output_ecn(), a.congestion.cwnd()), (0, 2, cwnd)); }
+    assert_eq!(a.limited_sent, 128); ack_a(&mut a, 42, una, 8192);
+    assert_eq!((a.congestion.ssthresh(), tx(&mut a, 42).flags() & CWR, a.last_output_ecn()), (128, 0, 0));
+    let (mut a, _) = tlp_baseline_pair(u32::MAX - 1999); send_n(&mut a, 100_000, 1, 6000, 4);
+    a.timeout(300_000).unwrap(); packet(&mut a, 300_000);
+    assert!(a.last_output_ecn() == 2 && a.tlp_end.is_some_and(|(_, _, r)| !r));
+    let (bef, dl) = (a.congestion.cwnd(), fire_rto(&mut a));
+    assert!(a.congestion.cwnd() < bef && a.ecn_cwr_pending); packet(&mut a, dl); assert_eq!(a.last_output_ecn(), 0);
 }
 
 #[test]
@@ -9847,58 +6442,46 @@ fn ecn_limited_transmit_and_original_tlp_loss_remain_congestion_signals() {
 //# unless the loss of that packet in the network would be detected by
 //# the end nodes and interpreted as an indication of congestion.
 fn ecn_special_controls_preserve_cwr_for_fresh_fin_data() {
-    for garbage in [false, true] {
-        let (mut a, _) = pair(config(1024, 64), 10);
-        a.ecn_cwr_pending = true;
-        a.immediate_ack();
-        assert_eq!((seg_a(&packet(&mut a, 40)).header.flags & CWR, a.last_output_ecn(), a.ecn_cwr_pending), (0, 0, true));
-        a.set_keepalive(Some(KeepaliveConfig { idle_us: 100, interval_us: 50, probes: 2, send_garbage: garbage })).unwrap();
-        let deadline = a.keepalive_deadline.unwrap();
-        a.timeout(deadline).unwrap();
-        assert_eq!((seg_a(&packet(&mut a, deadline)).header.flags & CWR, a.last_output_ecn(), a.ecn_cwr_pending), (0, 0, true));
-        a.write(&[1; 64]).unwrap();
-        a.shutdown().unwrap();
-        let _raw = packet(&mut a, deadline + 1); let df = seg_a(&_raw);
-        assert_eq!((df.payload, df.header.flags & (CWR | FIN), a.last_output_ecn(), a.ecn_cwr_pending), (&[1; 64][..], CWR | FIN, 2, false));
-        a.abort();
-        let _raw = packet(&mut a, deadline + 2); let rst = seg_a(&_raw);
-        assert_eq!((rst.header.flags & (RST | CWR), a.last_output_ecn()), (RST, 0));
+    for g in [false, true] {
+        let (mut a, _) = pair(config(1024, 64), 10); a.ecn_cwr_pending = true; a.immediate_ack();
+        assert_eq!((tx(&mut a, 40).flags() & CWR, a.last_output_ecn(), a.ecn_cwr_pending), (0, 0, true));
+        a.set_keepalive(Some(KeepaliveConfig { idle_us: 100, interval_us: 50, probes: 2, send_garbage: g })).unwrap();
+        let dl = a.keepalive_deadline.unwrap(); a.timeout(dl).unwrap();
+        assert_eq!((tx(&mut a, dl).flags() & CWR, a.last_output_ecn(), a.ecn_cwr_pending), (0, 0, true));
+        a.write(&[1; 64]).unwrap(); a.shutdown().unwrap(); let df = tx(&mut a, dl + 1);
+        assert_eq!((&df.p[..], df.flags() & (CWR | FIN), a.last_output_ecn(), a.ecn_cwr_pending), (&[1; 64][..], CWR | FIN, 2, false));
+        a.abort(); assert_eq!((tx(&mut a, dl + 2).flags() & (RST | CWR), a.last_output_ecn()), (RST, 0));
     }
-    let (mut a, _) = pair(config(1024, 64), 10);
-    a.ecn_cwr_pending = true;
-    a.shutdown().unwrap();
-    assert_eq!((seg_a(&packet(&mut a, 40)).header.flags & (FIN | CWR), a.last_output_ecn(), a.ecn_cwr_pending), (FIN, 0, true));
+    let (mut a, _) = pair(config(1024, 64), 10); a.ecn_cwr_pending = true; a.shutdown().unwrap();
+    assert_eq!((tx(&mut a, 40).flags() & (FIN | CWR), a.last_output_ecn(), a.ecn_cwr_pending), (FIN, 0, true));
 }
 
 #[test]
-fn ecn_duplex_reordering_old_ack_preserves_receive_feedback() {
+fn ecn_duplex_reordering_initiation_and_cwr_control() {
     for iss in [100, u32::MAX - 63] {
-        let (mut a, mut b) = pair(config(1024, 64), iss);
-        a.write(&[1; 192]).unwrap();
-        let pkts = tx_n(&mut a, 40, 3);
-        let old_ack = b.snd_una;
-        b.write(&[2; 128]).unwrap();
-        deliver(&mut b, &mut a, 41);
-        packet(&mut b, 41);
-        a.immediate_ack();
-        deliver(&mut a, &mut b, 42);
-        assert_eq!((b.snd_una, b.flight()), (old_ack.wrapping_add(64), 64));
-        let cwnd = b.congestion.cwnd();
-        let mut ce = seg_a(&pkts[1]);
-        assert_eq!(Seq(ce.header.acknowledgment), old_ack);
-        ce.header.flags |= ECE;
-        b.input_with_traffic_class(43, 3, &ce).unwrap();
-        assert_eq!((b.ecn_echo, b.congestion.cwnd(), b.ecn_cwr_pending), (true, cwnd, false));
-        assert_ne!(seg_b(&packet(&mut b, 43)).header.flags & ECE, 0);
-        let mut old_cwr = seg_a(&pkts[0]);
-        old_cwr.header.flags |= CWR;
-        b.input(44, &old_cwr).unwrap();
-        assert!(b.ecn_echo && seg_b(&packet(&mut b, 44)).header.flags & ECE != 0);
-        let mut new_cwr = seg_a(&pkts[2]);
-        new_cwr.header.flags |= CWR;
-        b.input(45, &new_cwr).unwrap();
+        let (mut a, mut b) = pair(config(1024, 64), iss); a.write(&[1; 192]).unwrap(); let pkts = tx_n(&mut a, 40, 3);
+        let old = b.snd_una; b.write(&[2; 128]).unwrap(); deliver(&mut b, &mut a, 41); packet(&mut b, 41);
+        a.immediate_ack(); deliver(&mut a, &mut b, 42); assert_eq!((b.snd_una, b.flight()), (s_add(old, 64), 64));
+        let cwnd = b.congestion.cwnd(); let mut ce = seg_a(&pkts[1]); assert_eq!(Seq(ce.header.acknowledgment), old);
+        ce.header.flags |= ECE; b.input_with_traffic_class(43, 3, &ce).unwrap();
+        assert!(b.ecn_echo && (b.congestion.cwnd(), b.ecn_cwr_pending) == (cwnd, false) && tx(&mut b, 43).flags() & ECE != 0);
+        let mut c0 = seg_a(&pkts[0]); c0.header.flags |= CWR; b.input(44, &c0).unwrap();
+        assert!(b.ecn_echo && tx(&mut b, 44).flags() & ECE != 0);
+        let mut c2 = seg_a(&pkts[2]); c2.header.flags |= CWR; b.input(45, &c2).unwrap();
         assert_eq!((b.ecn_echo, b.ecn_ce_end, b.read(&mut [0; 192])), (false, None, Ok(192)));
     }
+    for (ci, neg) in [(false, false), (true, true)] {
+        let mut a = Connection::active(tuple(), cfg_with(1024, 64, |c| c.ecn_initiate = ci), 10, 0).unwrap();
+        let syn = tx(&mut a, 1); assert_eq!(syn.flags() & (ECE | CWR), if ci { ECE | CWR } else { 0 });
+        let mut b = Connection::passive(reverse(tuple()), cfg_with(1024, 64, |c| c.ecn_initiate = false), 900, 1, &seg_a(&syn.raw)).unwrap();
+        assert_eq!(del_p(&mut b, &mut a, 2).flags() & (ECE | CWR), if neg { ECE } else { 0 });
+        deliver(&mut a, &mut b, 3); assert_eq!((a.ecn_send(), b.ecn_send()), (neg, neg));
+        send_w(&mut a, 4, &[1; 64]); assert_eq!(a.last_output_ecn(), if neg { 2 } else { 0 });
+    }
+    let (mut a, mut b) = pair(config(1024, 64), 10); let d = send_w(&mut a, 40, &[0; 64]);
+    let mut ctl = seg_a(&d.raw); b.input_with_traffic_class(40, 3, &ctl).unwrap(); assert!(b.ecn_echo);
+    (ctl.header.sequence, ctl.header.flags, ctl.payload) = (a.snd_nxt.0, ACK | CWR, &[]);
+    b.input_with_traffic_class(40, 3, &ctl).unwrap(); assert_eq!((b.ecn_echo, b.ecn_ce_end), (false, None));
 }
 
 #[test]
@@ -9913,37 +6496,18 @@ fn ecn_duplex_reordering_old_ack_preserves_receive_feedback() {
 //# An additional goal is that the end-systems should react to congestion at most once per window of data (i.e., at most once per round-trip time), to avoid reacting multiple times to multiple indications of congestion within a round-trip time.
 // Actor/condition: TCP endpoint; multiple indications within original-flight epoch.
 fn ecn_rto_distinguishes_emitted_retransmission_from_pending_original_loss() {
-    for iss in [100, u32::MAX - 20_000] {
-        for emit_partial_retransmission in [false, true] {
-            let (mut a, _) = pair(config(32_000, 1000), iss);
-            for _ in 0..12 {
-                a.write(&[1; 1000]).unwrap();
-                packet(&mut a, 40);
-                let ack = a.snd_nxt;
-                ack_a(&mut a, 40, ack, 32_000);
-            }
-            a.write(&[2; 16_000]).unwrap();
-            tx_n(&mut a, 41, 16);
-            assert_eq!(a.flight(), 16_000);
-            let una = a.snd_una;
-            for _ in 0..3 { ack_f(&mut a, 42, una, ACK | ECE, 32_000); }
-            assert_eq!((a.congestion.ssthresh(), a.retx_pending), (8000, true));
-            packet(&mut a, 43);
-            ack_a(&mut a, 44, una.wrapping_add(12_000), 32_000);
-            assert_eq!((a.flight(), a.retx_pending), (4000, true));
-            small_tx(&mut a, 45, 20);
-            if emit_partial_retransmission {
-                let _raw = packet(&mut a, 45); let seg = seg_a(&_raw);
-                assert_eq!((seg.header.sequence, seg.payload.len()), (a.snd_una.0, 1000));
-            }
-            let deadline = a.rto_deadline.unwrap();
-            a.timeout(deadline).unwrap();
-            let threshold = if emit_partial_retransmission { 2000 } else { 8000 };
-            assert_eq!((a.congestion.ssthresh(), a.congestion.cwnd()), (threshold, 1000));
-            packet(&mut a, deadline);
-            a.timeout(a.rto_deadline.unwrap()).unwrap();
-            assert_eq!(a.congestion.ssthresh(), threshold);
-        }
+    for (iss, emit) in [(100, false), (100, true), (u32::MAX - 20_000, false), (u32::MAX - 20_000, true)] {
+        let (mut a, _) = pair(config(32_000, 1000), iss);
+        for _ in 0..12 { send_w(&mut a, 40, &[1; 1000]); ack_nxt(&mut a, 40, 32_000); }
+        send_n(&mut a, 41, 2, 16_000, 16); assert_eq!(a.flight(), 16_000); let una = a.snd_una;
+        for _ in 0..3 { ack_f(&mut a, 42, una, ACK | ECE, 32_000); }
+        assert_eq!((a.congestion.ssthresh(), a.retx_pending), (8000, true)); packet(&mut a, 43);
+        ack_off(&mut a, 44, una, 12_000, 32_000); assert_eq!((a.flight(), a.retx_pending), (4000, true));
+        small_tx(&mut a, 45, 20);
+        if emit { let s = tx(&mut a, 45); assert_eq!((s.seq(), s.len()), (a.snd_una.0, 1000)); }
+        let dl = fire_rto(&mut a); let th = if emit { 2000 } else { 8000 };
+        assert_eq!((a.congestion.ssthresh(), a.congestion.cwnd()), (th, 1000));
+        packet(&mut a, dl); fire_rto(&mut a); assert_eq!(a.congestion.ssthresh(), th);
     }
 }
 
@@ -9994,62 +6558,24 @@ fn ecn_rto_distinguishes_emitted_retransmission_from_pending_original_loss() {
 //# After a TCP receiver sends an ACK packet with the ECN-Echo bit set, that TCP receiver continues to set the ECN-Echo flag in all the ACK packets it sends (whether they acknowledge CE data packets or non-CE data packets) until it receives a CWR packet (a packet with the CWR flag set). After the receipt of the CWR packet, acknowledgments for subsequent non-CE data packets do not have the ECN-Echo flag set.
 // Actor/condition: TCP endpoint; echo persistence until CWR and later CE.
 fn ecn_validation_wrap_repeated_marks_and_transactional_output() {
-    let (mut a, mut b) = pair(config(1024, 64), u32::MAX - 63);
-    a.write(&[1; 128]).unwrap();
-    let data = packet(&mut a, 40);
-    assert_eq!(a.last_output_ecn(), 2);
-    let data2 = packet(&mut a, 40);
-    let parsed = seg_a(&data);
-    let mut segment = seg_a(&data);
-    for (seq, ack, flags) in [
-        (parsed.header.sequence.wrapping_sub(64), parsed.header.acknowledgment, ACK),
-        (parsed.header.sequence.wrapping_add(4096), parsed.header.acknowledgment, ACK),
-        (parsed.header.sequence, parsed.header.acknowledgment, 0),
-        (parsed.header.sequence, parsed.header.acknowledgment.wrapping_add(1), ACK),
-        (parsed.header.sequence, parsed.header.acknowledgment.wrapping_sub(b.max_snd_wnd + 1), ACK),
-    ] {
-        (segment.header.sequence, segment.header.acknowledgment, segment.header.flags) = (seq, ack, flags);
-        b.input_with_traffic_class(40, 3, &segment).unwrap();
-        assert!(!b.ecn_echo);
+    let (mut a, mut b) = pair(config(1024, 64), u32::MAX - 63); a.write(&[1; 128]).unwrap();
+    let d1 = tx(&mut a, 40); assert_eq!(a.last_output_ecn(), 2); let d2 = tx(&mut a, 40);
+    let mut seg = seg_a(&d1.raw);
+    for (s, k, f) in [(d1.seq().wrapping_sub(64), d1.ack(), ACK), (d1.seq().wrapping_add(4096), d1.ack(), ACK), (d1.seq(), d1.ack(), 0), (d1.seq(), d1.ack().wrapping_add(1), ACK), (d1.seq(), d1.ack().wrapping_sub(b.max_snd_wnd + 1), ACK)] {
+        (seg.header.sequence, seg.header.acknowledgment, seg.header.flags) = (s, k, f);
+        b.input_with_traffic_class(40, 3, &seg).unwrap(); assert!(!b.ecn_echo);
     }
-    b.input_with_traffic_class(40, 3, &parsed).unwrap();
-    assert!(b.ecn_echo);
-    let ece = packet(&mut b, 40);
-    let mut feedback = seg_b(&ece);
-    let (cwnd, valid_ack) = (a.congestion.cwnd(), feedback.header.acknowledgment);
-    feedback.header.acknowledgment = a.snd_nxt.wrapping_add(1).0;
-    a.input(40, &feedback).unwrap();
-    assert_eq!((a.congestion.cwnd(), a.ecn_cwr_pending), (cwnd, false));
-    feedback.header.acknowledgment = valid_ack;
-    a.input(40, &feedback).unwrap();
-    let reduced = a.congestion.cwnd();
-    assert!(reduced < cwnd && !a.retx_pending);
-    for _ in 0..2 {
-        a.input(40, &feedback).unwrap();
-        assert_eq!(a.congestion.cwnd(), reduced);
-    }
-    b.input_with_traffic_class(40, 3, &seg_a(&data2)).unwrap();
-    a.input(40, &seg_b(&packet(&mut b, 40))).unwrap();
-    assert_eq!(a.congestion.cwnd(), reduced);
-    a.write(&[2; 64]).unwrap();
-    let before = (a.snd_nxt, a.last_output_ecn(), a.ecn_cwr_pending, a.now);
-    small_tx(&mut a, 41, 20);
-    assert_eq!((a.snd_nxt, a.last_output_ecn(), a.ecn_cwr_pending, a.now), before);
-    let cwr = packet(&mut a, 41);
-    let cwr = seg_a(&cwr);
-    assert_ne!(cwr.header.flags & CWR, 0);
-    b.input_with_traffic_class(41, 3, &cwr).unwrap();
-    assert!(b.ecn_echo);
-    a.input(41, &seg_b(&packet(&mut b, 41))).unwrap();
-    assert!(a.ecn_cwr_pending);
-    a.write(&[3; 64]).unwrap();
-    b.input(42, &seg_a(&packet(&mut a, 42))).unwrap();
-    assert_eq!((b.ecn_echo, b.ecn_ce_end), (false, None));
-    b.input_with_traffic_class(42, 3, &cwr).unwrap();
-    assert!(!b.ecn_echo);
-    a.abort();
-    packet(&mut a, 42);
-    assert_eq!(a.last_output_ecn(), 0);
+    in_ce(&mut b, 40, &d1); assert!(b.ecn_echo);
+    let ece = tx(&mut b, 40); let mut fb = seg_b(&ece.raw); let (cwnd, vak) = (a.congestion.cwnd(), fb.header.acknowledgment);
+    fb.header.acknowledgment = s_u(a.snd_nxt, 1); a.input(40, &fb).unwrap(); assert_eq!((a.congestion.cwnd(), a.ecn_cwr_pending), (cwnd, false));
+    fb.header.acknowledgment = vak; a.input(40, &fb).unwrap(); let red = a.congestion.cwnd(); assert!(red < cwnd && !a.retx_pending);
+    for _ in 0..2 { a.input(40, &fb).unwrap(); assert_eq!(a.congestion.cwnd(), red); }
+    in_ce(&mut b, 40, &d2); deliver(&mut b, &mut a, 40); assert_eq!(a.congestion.cwnd(), red);
+    a.write(&[2; 64]).unwrap(); small_noop(&mut a, 41, 20, |a| (a.snd_nxt, a.last_output_ecn(), a.ecn_cwr_pending, a.now));
+    let cwr = tx(&mut a, 41); assert_ne!(cwr.flags() & CWR, 0); in_ce(&mut b, 41, &cwr); assert!(b.ecn_echo);
+    deliver(&mut b, &mut a, 41); assert!(a.ecn_cwr_pending);
+    a.write(&[3; 64]).unwrap(); deliver(&mut a, &mut b, 42); assert_eq!((b.ecn_echo, b.ecn_ce_end), (false, None));
+    in_ce(&mut b, 42, &cwr); assert!(!b.ecn_echo); a.abort(); packet(&mut a, 42); assert_eq!(a.last_output_ecn(), 0);
 }
 
 #[test]
@@ -10088,22 +6614,12 @@ fn ecn_validation_wrap_repeated_marks_and_transactional_output() {
 // Actor/condition: TCP endpoint; ECE at one-MSS cwnd.
 fn ecn_one_mss_waits_rto_and_zero_window_probe_is_not_ect() {
     let (mut a, mut b) = pair(config(1024, 64), 10);
-    a.congestion.on_timeout(64, a.snd_una.wrapping_add(u32::MAX));
-    a.write(&[1; 128]).unwrap();
-    b.input_with_traffic_class(40, 3, &seg_a(&packet(&mut a, 40))).unwrap();
-    deliver(&mut b, &mut a, 40);
-    assert_eq!(a.congestion.cwnd(), 64);
-    let pause = a.ecn_pause.unwrap();
-    no_tx(&mut a, pause - 1);
-    a.timeout(pause).unwrap();
-    let data = packet(&mut a, pause);
-    assert_eq!((a.last_output_ecn(), seg_a(&data).header.flags & CWR != 0), (2, true));
-    (a.snd_wnd, a.ecn_cwr_pending) = (0, true);
-    a.arm_work();
-    let deadline = a.loss_timer.unwrap().1;
-    a.timeout(deadline).unwrap();
-    let probe = packet(&mut a, deadline);
-    assert_eq!((a.last_output_ecn(), seg_a(&probe).header.flags & CWR, a.ecn_cwr_pending), (0, 0, true));
+    a.congestion.on_timeout(64, s_add(a.snd_una, u32::MAX)); a.write(&[1; 128]).unwrap();
+    deliver_ce(&mut a, &mut b, 40); deliver(&mut b, &mut a, 40); assert_eq!(a.congestion.cwnd(), 64);
+    let p = a.ecn_pause.unwrap(); no_tx(&mut a, p - 1); a.timeout(p).unwrap();
+    assert_eq!((tx(&mut a, p).flags() & CWR != 0, a.last_output_ecn()), (true, 2));
+    (a.snd_wnd, a.ecn_cwr_pending) = (0, true); a.arm_work(); let dl = fire_loss(&mut a);
+    assert_eq!((tx(&mut a, dl).flags() & CWR, a.last_output_ecn(), a.ecn_cwr_pending), (0, 0, true));
 }
 
 #[test]
@@ -10114,47 +6630,21 @@ fn ecn_one_mss_waits_rto_and_zero_window_probe_is_not_ect() {
 //# a sender with a _cwnd_ of 1 SMSS MUST reduce its sending rate even
 //# further.
 fn persistent_ecn_duplicate_flight_timer_and_control_liveness() {
-    for algorithm in [CongestionAlgorithm::Cubic, CongestionAlgorithm::Reno] {
-        let mut cfg = config(4096, 64);
-        (cfg.congestion_algorithm, cfg.sack, cfg.rack, cfg.tlp) = (algorithm, true, true, true);
-        let (mut a, mut b) = pair(cfg, u32::MAX - 32);
-        a.congestion.on_timeout(64, a.snd_una.wrapping_add(u32::MAX));
-        a.write(&[1; 128]).unwrap();
-        b.input_with_traffic_class(50, 3, &seg_a(&packet(&mut a, 40))).unwrap();
-        let fb_bytes = packet(&mut b, 50);
-        let mut fb = seg_b(&fb_bytes);
-        let end = fb.header.acknowledgment;
-        fb.header.acknowledgment = a.snd_una.0;
-        a.input(50, &fb).unwrap();
-        let (pause, backoff) = (a.ecn_pause.unwrap(), a.ecn_backoff);
-        assert_eq!((a.loss_timer, a.tlp_deadline), (Some((LossTimer::Rto, pause)), None));
-        for now in [51, 52] {
-            a.input(now, &fb).unwrap();
-            assert_eq!((a.ecn_pause, a.ecn_backoff, a.loss_timer), (Some(pause), backoff, Some((LossTimer::Rto, pause))));
-        }
-        fb.header.flags &= !ECE;
-        a.input(52, &fb).unwrap();
-        assert_eq!((a.ecn_backoff, a.ecn_pause), (backoff, Some(pause)));
-        fb.header.flags |= ECE;
-        fb.header.acknowledgment = a.snd_una.wrapping_add(1).0;
-        a.input(53, &fb).unwrap();
-        let (timer, loss_deadline) = a.loss_timer.unwrap();
-        assert_eq!((a.ecn_pause, a.ecn_backoff, timer), (Some(pause), backoff, LossTimer::Rto));
-        assert!(loss_deadline >= pause);
-        let pause = loss_deadline;
-        a.immediate_ack();
-        assert!(seg_a(&packet(&mut a, 54)).payload.is_empty());
-        no_tx(&mut a, pause - 1);
-        a.timeout(pause).unwrap();
-        assert_eq!((a.retx_pending, a.consecutive_timeouts), (true, 1));
-        assert!(!seg_a(&packet(&mut a, pause)).payload.is_empty());
-        assert_eq!((a.last_output_ecn(), a.ecn_backoff), (0, backoff));
-        fb.header.acknowledgment = end;
-        a.input(pause + 1, &fb).unwrap();
-        assert_eq!((a.ecn_pause, a.ecn_backoff), (None, backoff));
-        packet(&mut a, pause + 2);
-        a.input(pause + 3, &fb).unwrap();
-        assert_eq!((a.ecn_pause, a.ecn_backoff), (None, backoff));
+    for alg in [CongestionAlgorithm::Cubic, CongestionAlgorithm::Reno] {
+        let (mut a, mut b) = pair(cfg_with(4096, 64, |c| { (c.congestion_algorithm, c.sack, c.rack, c.tlp) = (alg, true, true, true); }), u32::MAX - 32);
+        a.congestion.on_timeout(64, s_add(a.snd_una, u32::MAX)); a.write(&[1; 128]).unwrap();
+        in_ce(&mut b, 50, &tx(&mut a, 40)); let raw = packet(&mut b, 50); let mut fb = seg_b(&raw);
+        let end = fb.header.acknowledgment; fb.header.acknowledgment = a.snd_una.0; a.input(50, &fb).unwrap();
+        let (p, bo) = (a.ecn_pause.unwrap(), a.ecn_backoff);
+        assert_eq!((a.loss_timer, a.tlp_deadline), (Some((LossTimer::Rto, p)), None));
+        for now in [51, 52] { a.input(now, &fb).unwrap(); assert_eq!((a.ecn_pause, a.ecn_backoff, a.loss_timer), (Some(p), bo, Some((LossTimer::Rto, p)))); }
+        fb.header.flags &= !ECE; a.input(52, &fb).unwrap(); assert_eq!((a.ecn_backoff, a.ecn_pause), (bo, Some(p)));
+        fb.header.flags |= ECE; fb.header.acknowledgment = s_u(a.snd_una, 1); a.input(53, &fb).unwrap();
+        let (tm, dl) = a.loss_timer.unwrap(); assert!(dl >= p && (a.ecn_pause, a.ecn_backoff, tm) == (Some(p), bo, LossTimer::Rto));
+        a.immediate_ack(); assert!(tx(&mut a, 54).p.is_empty()); no_tx(&mut a, dl - 1); a.timeout(dl).unwrap();
+        assert!((a.retx_pending, a.consecutive_timeouts) == (true, 1) && !tx(&mut a, dl).p.is_empty() && (a.last_output_ecn(), a.ecn_backoff) == (0, bo));
+        fb.header.acknowledgment = end; a.input(dl + 1, &fb).unwrap(); assert_eq!((a.ecn_pause, a.ecn_backoff), (None, bo));
+        packet(&mut a, dl + 2); a.input(dl + 3, &fb).unwrap(); assert_eq!((a.ecn_pause, a.ecn_backoff), (None, bo));
     }
 }
 
@@ -10174,78 +6664,32 @@ fn persistent_ecn_duplicate_flight_timer_and_control_liveness() {
 //# exponentially increases the transmission timer for each packet
 //# retransmission while congestion persists.
 fn persistent_ecn_wire_flights_backoff_reset_and_cap() {
-    for (algorithm, prr) in [
-        (CongestionAlgorithm::Cubic, false), (CongestionAlgorithm::Reno, false),
-        (CongestionAlgorithm::Cubic, true), (CongestionAlgorithm::Reno, true),
-    ] {
-        for scale in [1, 1000] {
-            let mut cfg = config(4096, 64);
-            (cfg.congestion_algorithm, cfg.prr, cfg.rto_min_us) = (algorithm, prr, 1000);
-            cfg.timebase.units_per_second = 1_000_000 * scale;
-            let (mut a, mut b) = pair(cfg, u32::MAX - 100);
-            a.congestion.on_timeout(64, a.snd_una.wrapping_add(u32::MAX));
-            a.write(&[1; 64]).unwrap();
-            let (mut now, mut interval, mut previous): (u64, u64, Option<Vec<u8>>) = (40 * scale, 0, None);
+    for (alg, prr) in [(CongestionAlgorithm::Cubic, false), (CongestionAlgorithm::Reno, false), (CongestionAlgorithm::Cubic, true), (CongestionAlgorithm::Reno, true)] {
+        for sc in [1, 1000] {
+            let (mut a, mut b) = pair(cfg_with(4096, 64, |c| { (c.congestion_algorithm, c.prr, c.rto_min_us, c.timebase.units_per_second) = (alg, prr, 1000, 1_000_000 * sc); }), u32::MAX - 100);
+            a.congestion.on_timeout(64, s_add(a.snd_una, u32::MAX)); a.write(&[1; 64]).unwrap();
+            let (mut now, mut iv, mut prev): (u64, u64, Option<Vec<u8>>) = (40 * sc, 0, None);
             for _ in 0..18 {
-                let data_bytes = packet(&mut a, now);
-                let data = seg_a(&data_bytes);
-                assert_eq!((data.payload.len(), a.last_output_ecn()), (64, 2));
-                if let Some(old) = &previous {
-                    let before = (a.ecn_backoff, a.ecn_pause);
-                    let mut old = seg_b(old);
-                    a.input(now, &old).unwrap();
-                    old.header.flags &= !ECE;
-                    a.input(now, &old).unwrap();
-                    assert_eq!((a.ecn_backoff, a.ecn_pause), before);
+                let d = tx(&mut a, now); assert_eq!((d.len(), a.last_output_ecn()), (64, 2));
+                if let Some(old) = &prev {
+                    let bef = (a.ecn_backoff, a.ecn_pause); let mut s = seg_b(old);
+                    a.input(now, &s).unwrap(); s.header.flags &= !ECE; a.input(now, &s).unwrap(); assert_eq!((a.ecn_backoff, a.ecn_pause), bef);
                 }
-                b.input_with_traffic_class(now, 3, &data).unwrap();
-                now += 10 * scale;
-                let fb_bytes = packet(&mut b, now);
-                let fb = seg_b(&fb_bytes);
-                assert_ne!(fb.header.flags & ECE, 0);
-                a.input(now, &fb).unwrap();
-                interval = if interval == 0 { a.rto() } else { (interval * 2).min(60_000_000 * scale) };
-                assert_eq!((a.ecn_backoff, a.ecn_pause, a.congestion.cwnd(), a.consecutive_timeouts, a.loss_timer), (Some((a.snd_nxt, interval)), Some(now + interval), 64, 0, None));
-                assert!(a.rto() <= 2000 * scale);
-                a.write(&[2; 64]).unwrap();
-                let snapshot = (a.ecn_backoff, a.ecn_pause, a.rto_deadline);
-                a.input(now + scale, &fb).unwrap();
-                let mut clear_dup = seg_b(&fb_bytes);
-                clear_dup.header.flags &= !ECE;
-                a.input(now + scale, &clear_dup).unwrap();
-                if let Some(old) = &previous {
-                    let mut old = seg_b(old);
-                    a.input(now + scale, &old).unwrap();
-                    old.header.flags &= !ECE;
-                    a.input(now + scale, &old).unwrap();
-                }
-                assert_eq!((a.ecn_backoff, a.ecn_pause, a.rto_deadline), snapshot);
-                previous = Some(fb_bytes);
-                let deadline = now + interval;
-                no_tx(&mut a, deadline - 1);
-                a.timeout(deadline).unwrap();
-                assert_eq!((a.ecn_pause, a.ecn_backoff), (None, snapshot.0));
-                let before = (a.snd_nxt, a.ecn_backoff, a.ecn_cwr_pending, a.now);
-                small_tx(&mut a, deadline, 20);
-                assert_eq!((a.snd_nxt, a.ecn_backoff, a.ecn_cwr_pending, a.now), before);
-                now = deadline;
+                in_ce(&mut b, now, &d); now += 10 * sc; let raw = packet(&mut b, now); let fb = seg_b(&raw);
+                assert_ne!(fb.header.flags & ECE, 0); a.input(now, &fb).unwrap();
+                iv = if iv == 0 { a.rto() } else { (iv * 2).min(60_000_000 * sc) };
+                assert!(a.rto() <= 2000 * sc && (a.ecn_backoff, a.ecn_pause, a.congestion.cwnd(), a.consecutive_timeouts, a.loss_timer) == (Some((a.snd_nxt, iv)), Some(now + iv), 64, 0, None));
+                a.write(&[2; 64]).unwrap(); let snap = (a.ecn_backoff, a.ecn_pause, a.rto_deadline);
+                a.input(now + sc, &fb).unwrap(); let mut cd = seg_b(&raw); cd.header.flags &= !ECE; a.input(now + sc, &cd).unwrap();
+                if let Some(old) = &prev { let mut s = seg_b(old); a.input(now + sc, &s).unwrap(); s.header.flags &= !ECE; a.input(now + sc, &s).unwrap(); }
+                assert_eq!((a.ecn_backoff, a.ecn_pause, a.rto_deadline), snap); prev = Some(raw);
+                let dl = now + iv; no_tx(&mut a, dl - 1); a.timeout(dl).unwrap(); assert_eq!((a.ecn_pause, a.ecn_backoff), (None, snap.0));
+                small_noop(&mut a, dl, 20, |a| (a.snd_nxt, a.ecn_backoff, a.ecn_cwr_pending, a.now)); now = dl;
             }
-            assert_eq!(interval, 60_000_000 * scale);
-            let data_bytes = packet(&mut a, now);
-            let data = seg_a(&data_bytes);
-            assert_ne!(data.header.flags & CWR, 0);
-            b.input(now, &data).unwrap();
-            assert!(!b.ecn_echo);
-            now += 10 * scale;
-            b.immediate_ack();
-            deliver(&mut b, &mut a, now);
-            assert_eq!((a.ecn_backoff, a.ecn_pause), (None, None));
-            a.congestion.on_timeout(64, a.snd_una.wrapping_add(u32::MAX));
-            a.write(&[3; 64]).unwrap();
-            b.input_with_traffic_class(now, 3, &seg_a(&packet(&mut a, now))).unwrap();
-            now += 10 * scale;
-            deliver(&mut b, &mut a, now);
-            assert_eq!((a.ecn_backoff, a.ecn_pause), (Some((a.snd_nxt, a.rto())), Some(now + a.rto())));
+            assert_eq!(iv, 60_000_000 * sc); let d = del_p(&mut a, &mut b, now); assert!(d.flags() & CWR != 0 && !b.ecn_echo);
+            now += 10 * sc; b.immediate_ack(); deliver(&mut b, &mut a, now); assert_eq!((a.ecn_backoff, a.ecn_pause), (None, None));
+            a.congestion.on_timeout(64, s_add(a.snd_una, u32::MAX)); a.write(&[3; 64]).unwrap(); deliver_ce(&mut a, &mut b, now);
+            now += 10 * sc; deliver(&mut b, &mut a, now); assert_eq!((a.ecn_backoff, a.ecn_pause), (Some((a.snd_nxt, a.rto())), Some(now + a.rto())));
         }
     }
 }
@@ -10298,19 +6742,12 @@ fn persistent_ecn_wire_flights_backoff_reset_and_cap() {
 fn ecn_fallback_retains_receive_commitment() {
     let cfg = config(1024, 64);
     let mut a = Connection::active(tuple(), cfg.clone(), 10, 0).unwrap();
-    let syn = packet(&mut a, 0);
-    let mut b = Connection::passive(reverse(tuple()), cfg, 900, 0, &seg_a(&syn)).unwrap();
-    let synack = packet(&mut b, 0);
-    a.timeout(1_000_000).unwrap();
-    packet(&mut a, 1_000_000);
-    a.input(1_000_000, &seg_b(&synack)).unwrap();
-    deliver(&mut a, &mut b, 1_000_000);
+    let mut b = Connection::passive(reverse(tuple()), cfg, 900, 0, &seg_a(&packet(&mut a, 0))).unwrap();
+    let sa = tx(&mut b, 0); a.timeout(1_000_000).unwrap(); packet(&mut a, 1_000_000);
+    in_pkt(&mut a, 1_000_000, &sa); deliver(&mut a, &mut b, 1_000_000);
     assert_eq!((a.ecn_send(), a.ecn_feedback()), (false, true));
-    b.write(&[0; 64]).unwrap();
-    let data = packet(&mut b, 1_000_001);
-    assert_eq!(b.last_output_ecn(), 2);
-    a.input_with_traffic_class(1_000_001, 3, &seg_b(&data)).unwrap();
-    assert!(a.ecn_echo);
+    b.write(&[0; 64]).unwrap(); deliver_ce(&mut b, &mut a, 1_000_001);
+    assert_eq!((b.last_output_ecn(), a.ecn_echo), (2, true));
 }
 #[test]
 //= https://www.rfc-editor.org/rfc/rfc3168#section-6.1.1
@@ -10348,81 +6785,33 @@ fn ecn_fallback_retains_receive_commitment() {
 //# the sending TCP correctly interprets a receiver's reflection of its own flags in the Reserved field as an indication that the receiver is not ECN-capable.
 // Actor/condition: TCP endpoint; SYN-ACK reflects both ECE/CWR.
 fn ecn_setup_output_is_atomic_and_synack_flags_are_not_echoed_reserved_bits() {
-    for flags in [0, ECE, CWR, ECE | CWR] {
-        let cfg = config(1024, 64);
-        let mut a = Connection::active(tuple(), cfg.clone(), 10, 0).unwrap();
-        small_tx(&mut a, 1, 19);
-        assert_eq!((a.ecn_sent_setup, a.ecn_sent_plain, a.last_output_ecn()), (false, false, 0));
-        let syn = packet(&mut a, 1);
-        let mut b = Connection::passive(reverse(tuple()), cfg, 900, 1, &seg_a(&syn)).unwrap();
-        let synack = packet(&mut b, 1);
-        let mut parsed = seg_b(&synack);
-        parsed.header.flags = SYN | ACK | flags;
-        a.input(1, &parsed).unwrap();
-        assert_eq!(a.ecn_send(), flags == ECE);
-        a.write(&[1; 64]).unwrap();
-        packet(&mut a, 1);
-        assert_eq!(a.last_output_ecn(), if flags == ECE { 2 } else { 0 });
-    }
-}
-
-#[test]
-fn ecn_without_initiation_answers_a_setup_syn_but_sends_none() {
-    for (client_initiates, negotiated) in [(false, false), (true, true)] {
-        let (mut client, mut server) = (config(1024, 64), config(1024, 64));
-        (client.ecn_initiate, server.ecn_initiate) = (client_initiates, false);
-        let mut a = Connection::active(tuple(), client, 10, 0).unwrap();
-        let syn = packet(&mut a, 1);
-        let parsed = seg_a(&syn);
-        assert_eq!(parsed.header.flags & (ECE | CWR), if client_initiates { ECE | CWR } else { 0 });
-        let mut b = Connection::passive(reverse(tuple()), server, 900, 1, &parsed).unwrap();
-        assert_eq!(seg_b(&deliver(&mut b, &mut a, 2)).header.flags & (ECE | CWR), if negotiated { ECE } else { 0 });
-        deliver(&mut a, &mut b, 3);
-        assert_eq!((a.ecn_send(), b.ecn_send()), (negotiated, negotiated));
-        a.write(&[1; 64]).unwrap();
-        packet(&mut a, 4);
-        assert_eq!(a.last_output_ecn(), if negotiated { 2 } else { 0 });
+    for f in [0, ECE, CWR, ECE | CWR] {
+        let cfg = config(1024, 64); let mut a = Connection::active(tuple(), cfg.clone(), 10, 0).unwrap();
+        small_tx(&mut a, 1, 19); assert_eq!((a.ecn_sent_setup, a.ecn_sent_plain, a.last_output_ecn()), (false, false, 0));
+        let mut b = Connection::passive(reverse(tuple()), cfg, 900, 1, &seg_a(&packet(&mut a, 1))).unwrap();
+        let raw = packet(&mut b, 1); let mut s = seg_b(&raw); s.header.flags = SYN | ACK | f;
+        a.input(1, &s).unwrap(); assert_eq!(a.ecn_send(), f == ECE);
+        send_w(&mut a, 1, &[1; 64]); assert_eq!(a.last_output_ecn(), if f == ECE { 2 } else { 0 });
     }
 }
 
 #[test]
 fn shrink_silence_times_out_from_first_committed_unanswered_retransmission() {
     for iss in [100, u32::MAX - 4] {
-        let mut cfg = config(64, 8);
-        cfg.user_timeout_us = 5_000_000;
-        let (mut a, _) = pair(cfg, iss);
-        a.write(b"abcdefgh").unwrap();
-        packet(&mut a, 40);
-        let (seq, una) = (a.receive.next().wrapping_add(1), a.snd_una);
-        inject(&mut a, 50, seq, una, ACK, 3, b"");
-        no_tx(&mut a, 60);
-        assert_eq!(a.shrink_unanswered_since, None);
-        let when = a.next_deadline().unwrap();
-        a.timeout(when).unwrap();
-        assert_eq!(a.user_deadline(), None);
-        let before = (a.now, a.next_deadline(), a.retx_pending);
-        small_tx(&mut a, when + 1, 22);
-        assert_eq!((a.now, a.next_deadline(), a.retx_pending, a.shrink_unanswered_since), (before.0, before.1, before.2, None));
-        let sent = when + 6_000_000;
-        a.timeout(sent).unwrap();
-        assert_eq!(a.state(), State::Established);
-        packet(&mut a, sent);
-        let deadline = sent + 5_000_000;
-        assert_eq!((a.shrink_unanswered_since, a.user_deadline()), (Some(sent), Some(deadline)));
-        let when = a.next_deadline().unwrap();
-        assert!(when < deadline);
-        a.timeout(when).unwrap();
-        packet(&mut a, when);
-        assert_eq!((a.shrink_unanswered_since, a.user_deadline()), (Some(sent), Some(deadline)));
-        for (seq, ack) in [(seq, una.wrapping_add(u32::MAX)), (a.receive.next(), una)] {
-            inject(&mut a, when + 1, seq, ack, ACK, 64, b"");
-            assert_eq!((a.shrink_unanswered_since, a.user_deadline(), a.snd_wnd), (Some(sent), Some(deadline), 3));
+        let (mut a, _) = pair(cfg_with(64, 8, |c| c.user_timeout_us = 5_000_000), iss);
+        send_w(&mut a, 40, b"abcdefgh"); let (seq, una) = (s_add(a.receive.next(), 1), a.snd_una);
+        inject(&mut a, 50, seq, una, ACK, 3, b""); no_tx(&mut a, 60); assert_eq!(a.shrink_unanswered_since, None);
+        let w = fire_dl(&mut a); assert_eq!(a.user_deadline(), None);
+        small_noop(&mut a, w + 1, 22, |a| (a.now, a.next_deadline(), a.retx_pending, a.shrink_unanswered_since));
+        let sent = w + 6_000_000; a.timeout(sent).unwrap(); assert_eq!(a.state(), State::Established); packet(&mut a, sent);
+        let dl = sent + 5_000_000; assert_eq!((a.shrink_unanswered_since, a.user_deadline()), (Some(sent), Some(dl)));
+        let w = fire_dl(&mut a); assert!(w < dl); packet(&mut a, w);
+        assert_eq!((a.shrink_unanswered_since, a.user_deadline()), (Some(sent), Some(dl)));
+        for (s, k) in [(seq, s_add(una, u32::MAX)), (a.receive.next(), una)] {
+            inject(&mut a, w + 1, s, k, ACK, 64, b""); assert_eq!((a.shrink_unanswered_since, a.user_deadline(), a.snd_wnd), (Some(sent), Some(dl), 3));
         }
-        assert_eq!(a.next_deadline(), Some(deadline));
-        a.timeout(deadline - 1).unwrap();
-        assert_eq!(a.state(), State::Established);
-        a.timeout(deadline).unwrap();
-        assert_eq!((a.close_reason(), a.shrink_unanswered_since), (Some(CloseReason::TimedOut), None));
+        assert_eq!(a.next_deadline(), Some(dl)); a.timeout(dl - 1).unwrap(); assert_eq!(a.state(), State::Established);
+        a.timeout(dl).unwrap(); assert_eq!((a.close_reason(), a.shrink_unanswered_since), (Some(CloseReason::TimedOut), None));
     }
 }
 
@@ -10435,22 +6824,12 @@ fn shrink_silence_times_out_from_first_committed_unanswered_retransmission() {
 //# subsequent SYN retransmissions with CWR and ECE cleared.
 // Actor/condition: TCP setup initiator/responder; no setup reply before SYN retransmission timeout.
 fn ecn_synack_timeout_fallback_and_invalid_handshake_ack() {
-    let cfg = config(1024, 64);
-    let mut a = Connection::active(tuple(), cfg.clone(), 10, 0).unwrap();
-    let syn = packet(&mut a, 0);
-    let mut b = Connection::passive(reverse(tuple()), cfg, 900, 0, &seg_a(&syn)).unwrap();
-    packet(&mut b, 0);
-    let mut invalid = seg_a(&syn);
-    (invalid.header.flags, invalid.header.acknowledgment) = (SYN | ACK, 123);
-    b.input(0, &invalid).unwrap();
-    assert!(!b.ecn_peer_plain);
-    b.timeout(1_000_000).unwrap();
-    let fallback = packet(&mut b, 1_000_000);
-    let fb = seg_b(&fallback);
-    assert_eq!(fb.header.flags, SYN | ACK);
-    a.input(1_000_000, &fb).unwrap();
-    deliver(&mut a, &mut b, 1_000_000);
-    assert_eq!((a.ecn_send(), b.ecn_send(), b.ecn_feedback()), (false, false, true));
+    let cfg = config(1024, 64); let mut a = Connection::active(tuple(), cfg.clone(), 10, 0).unwrap();
+    let syn = tx(&mut a, 0); let mut b = Connection::passive(reverse(tuple()), cfg, 900, 0, &seg_a(&syn.raw)).unwrap();
+    packet(&mut b, 0); let mut inv = seg_a(&syn.raw); (inv.header.flags, inv.header.acknowledgment) = (SYN | ACK, 123);
+    b.input(0, &inv).unwrap(); assert!(!b.ecn_peer_plain); b.timeout(1_000_000).unwrap();
+    let fb = del_p(&mut b, &mut a, 1_000_000); assert_eq!(fb.flags(), SYN | ACK);
+    deliver(&mut a, &mut b, 1_000_000); assert_eq!((a.ecn_send(), b.ecn_send(), b.ecn_feedback()), (false, false, true));
 }
 
 #[test]
@@ -10460,14 +6839,10 @@ fn ecn_synack_timeout_fallback_and_invalid_handshake_ack() {
 //# After a TCP receiver sends an ACK packet with the ECN-Echo bit set, that TCP receiver continues to set the ECN-Echo flag in all the ACK packets it sends (whether they acknowledge CE data packets or non-CE data packets) until it receives a CWR packet (a packet with the CWR flag set). After the receipt of the CWR packet, acknowledgments for subsequent non-CE data packets do not have the ECN-Echo flag set.
 // Actor/condition: TCP endpoint; echo persistence until CWR and later CE.
 fn ecn_reordered_cwr_cannot_clear_newer_ce() {
-    let (mut a, mut b) = pair(config(1024, 64), u32::MAX - 127);
-    a.write(&[1; 192]).unwrap();
-    let pkts = tx_n(&mut a, 40, 3);
-    b.input_with_traffic_class(40, 3, &seg_a(&pkts[2])).unwrap();
-    let mut old = seg_a(&pkts[1]);
-    old.header.flags |= CWR;
-    b.input(40, &old).unwrap();
-    assert!(b.ecn_echo && seg_b(&packet(&mut b, 40)).header.flags & ECE != 0);
+    let (mut a, mut b) = pair(config(1024, 64), u32::MAX - 127); a.write(&[1; 192]).unwrap();
+    let pkts = tx_n(&mut a, 40, 3); b.input_with_traffic_class(40, 3, &seg_a(&pkts[2])).unwrap();
+    let mut old = seg_a(&pkts[1]); old.header.flags |= CWR; b.input(40, &old).unwrap();
+    assert!(b.ecn_echo && tx(&mut b, 40).flags() & ECE != 0);
 }
 #[test]
 //= https://www.rfc-editor.org/rfc/rfc3168#section-6.1.2
@@ -10476,30 +6851,10 @@ fn ecn_reordered_cwr_cannot_clear_newer_ce() {
 //# When an ECN-Capable TCP sender reduces its congestion window for any reason (because of a retransmit timeout, a Fast Retransmit, or in response to an ECN Notification), the TCP sender sets the CWR flag in the TCP header of the first new data packet sent after the window reduction.
 // Actor/condition: TCP endpoint; any reduction cause including timeout, fast retransmit and ECN.
 fn ecn_idle_window_reduction_signals_cwr_on_committed_fresh_data() {
-    let (mut a, mut b) = pair(config(1024, 64), 10);
-    a.write(&[0; 64]).unwrap();
-    deliver(&mut a, &mut b, 40);
-    b.timeout(200_040).unwrap();
-    deliver(&mut b, &mut a, 200_040);
-    assert!(a.congestion.cwnd() > a.initial_window());
-    a.write(&[0; 64]).unwrap();
-    let (now, before) = (200_040 + a.rto(), a.congestion.cwnd());
-    small_tx(&mut a, now, 19);
-    assert_eq!(a.congestion.cwnd(), before);
-    let data = packet(&mut a, now);
-    assert_eq!((a.congestion.cwnd(), seg_a(&data).header.flags & CWR != 0, a.last_output_ecn()), (a.initial_window(), true, 2));
-}
-#[test]
-fn ecn_valid_cwr_control_clears_echo_but_pure_ack_ce_does_not_set_it() {
-    let (mut a, mut b) = pair(config(1024, 64), 10);
-    a.write(&[0; 64]).unwrap();
-    let data = packet(&mut a, 40);
-    let mut control = seg_a(&data);
-    b.input_with_traffic_class(40, 3, &control).unwrap();
-    assert!(b.ecn_echo);
-    (control.header.sequence, control.header.flags, control.payload) = (a.snd_nxt.0, ACK | CWR, &[]);
-    b.input_with_traffic_class(40, 3, &control).unwrap();
-    assert_eq!((b.ecn_echo, b.ecn_ce_end), (false, None));
+    let (mut a, mut b) = pair(config(1024, 64), 10); a.write(&[0; 64]).unwrap(); deliver(&mut a, &mut b, 40);
+    b.timeout(200_040).unwrap(); deliver(&mut b, &mut a, 200_040); assert!(a.congestion.cwnd() > a.initial_window());
+    a.write(&[0; 64]).unwrap(); let now = 200_040 + a.rto(); small_noop(&mut a, now, 19, |a| a.congestion.cwnd());
+    assert_eq!((tx(&mut a, now).flags() & CWR != 0, a.congestion.cwnd(), a.last_output_ecn()), (true, a.initial_window(), 2));
 }
 
 #[test]
@@ -10518,30 +6873,16 @@ fn ecn_valid_cwr_control_clears_echo_but_pure_ack_ce_does_not_set_it() {
 //# the receiver, and the PSH bit will be set in the last TCP segment created from the
 //# buffer.
 fn explicit_push_aggregates_crosses_marks_and_retransmits_after_partial_ack() {
-    let (mut a, _) = pair(config(16, 8), u32::MAX - 3);
-    a.set_nagle(false);
-    a.write_with_push(b"ab", false).unwrap();
-    no_tx(&mut a, 40);
-    a.write_with_push(b"cd", true).unwrap();
-    a.write_with_push(b"efghij", false).unwrap();
-    let before = (a.snd_nxt, a.send.len(), a.next_deadline());
-    small_tx(&mut a, 40, 27);
-    assert_eq!((a.snd_nxt, a.send.len(), a.next_deadline()), before);
-    let _raw = packet(&mut a, 40); let seg = seg_a(&_raw);
-    assert_eq!((seg.payload, seg.header.flags & PSH != 0), (&b"abcdefgh"[..], true));
+    let (mut a, _) = pair(config(16, 8), u32::MAX - 3); a.set_nagle(false);
+    a.write_with_push(b"ab", false).unwrap(); no_tx(&mut a, 40);
+    a.write_with_push(b"cd", true).unwrap(); a.write_with_push(b"efghij", false).unwrap();
+    small_noop(&mut a, 40, 27, |a| (a.snd_nxt, a.send.len(), a.next_deadline()));
+    let s = tx(&mut a, 40); assert_eq!((&s.p[..], s.flags() & PSH != 0), (&b"abcdefgh"[..], true));
     for (t, off, want) in [(50, 2, &b"cdefgh"[..]), (65, 4, &b"gh"[..])] {
-        let ack = a.send_base.wrapping_add(off);
-        inject(&mut a, t, Seq(901), ack, ACK, 16, b"");
-        a.retx_pending = true;
-        let _raw = packet(&mut a, t + 1); let seg = seg_a(&_raw);
-        assert_eq!((seg.payload, seg.header.flags & PSH != 0), (want, true));
+        ack_b_off(&mut a, t, off, 16); a.retx_pending = true; let s = tx(&mut a, t + 1); assert_eq!((&s.p[..], s.flags() & PSH != 0), (want, true));
     }
-    let ack = a.snd_nxt;
-    inject(&mut a, 70, Seq(901), ack, ACK, 16, b"");
-    no_tx(&mut a, 80);
-    a.write_with_push(b"", true).unwrap();
-    let _raw = packet(&mut a, 80); let seg = seg_a(&_raw);
-    assert_eq!((seg.payload, seg.header.flags & PSH != 0), (&b"ij"[..], true));
+    ack_nxt(&mut a, 70, 16); no_tx(&mut a, 80); a.write_with_push(b"", true).unwrap();
+    let s = tx(&mut a, 80); assert_eq!((&s.p[..], s.flags() & PSH != 0), (&b"ij"[..], true));
 }
 
 #[test]
@@ -10554,25 +6895,13 @@ fn explicit_push_aggregates_crosses_marks_and_retransmits_after_partial_ack() {
 //# in the last buffered segment (i.e., when there is no more queued data
 //# to be sent) (MUST-61).
 fn automatic_push_final_segment_partial_write_and_bounded_aggregation() {
-    let (mut a, _) = pair(config(10, 8), 100);
-    a.set_nagle(false);
+    let (mut a, _) = pair(config(10, 8), 100); a.set_nagle(false);
     assert_eq!((a.write(b"abcdefghijkl"), a.write_with_push(b"x", false)), (Ok(10), Err(Error::WouldBlock)));
-    for (expected, pushed) in [(&b"abcdefgh"[..], false), (&b"ij"[..], true)] {
-        let _raw = packet(&mut a, 40); let seg = seg_a(&_raw);
-        assert_eq!((seg.payload, seg.header.flags & PSH != 0), (expected, pushed));
-    }
-    let (mut a, _) = pair(config(16, 8), 100);
-    a.write_with_push(b"abc", false).unwrap();
-    no_tx(&mut a, 40);
-    let deadline = a.sws_deadline.unwrap();
-    a.timeout(deadline).unwrap();
-    assert_eq!(seg_a(&packet(&mut a, deadline)).payload, b"abc");
-
-    let (mut a, _) = pair(config(16, 8), 100);
-    a.write_with_push(b"abc", false).unwrap();
-    a.shutdown().unwrap();
-    let _raw = packet(&mut a, 40); let seg = seg_a(&_raw);
-    assert_eq!((seg.payload, seg.header.flags & FIN != 0), (&b"abc"[..], true));
+    for (e, p) in [(&b"abcdefgh"[..], false), (&b"ij"[..], true)] { let s = tx(&mut a, 40); assert_eq!((&s.p[..], s.flags() & PSH != 0), (e, p)); }
+    let (mut a, _) = pair(config(16, 8), 100); a.write_with_push(b"abc", false).unwrap(); no_tx(&mut a, 40);
+    let dl = a.sws_deadline.unwrap(); a.timeout(dl).unwrap(); assert_eq!(&tx(&mut a, dl).p[..], b"abc");
+    let (mut a, _) = pair(config(16, 8), 100); a.write_with_push(b"abc", false).unwrap(); a.shutdown().unwrap();
+    let s = tx(&mut a, 40); assert_eq!((&s.p[..], s.flags() & FIN != 0), (&b"abc"[..], true));
 }
 
 #[test]
@@ -10581,36 +6910,17 @@ fn automatic_push_final_segment_partial_write_and_bounded_aggregation() {
 //# The FLUSH call MAY be implemented (MAY-14).
 fn flush_retains_advertised_urgency_and_push_after_partial_ack() {
     let (mut a, _) = pair(config(16, 8), u32::MAX - 3);
-    a.write_with_push(b"ab", true).unwrap();
-    a.write_urgent(b"cdefghijklmnop").unwrap();
-    packet(&mut a, 40);
-    let ack = a.send_base.wrapping_add(2);
-    inject(&mut a, 50, Seq(901), ack, ACK, 6, b"");
-    let (next, urgent_end) = (a.snd_nxt, a.send_base.wrapping_add(14));
-    assert_eq!((a.flush(), a.send.len(), a.snd_nxt, a.snd_up, a.advertised_snd_up), (Ok(0), 14, next, Some(urgent_end), Some(urgent_end)));
-    assert_eq!((a.take_events().writable, a.send_admission_room(None)), (false, 2));
-    a.retx_pending = true;
-    let _raw = packet(&mut a, 60); let seg = seg_a(&_raw);
-    assert_eq!((seg.payload, seg.header.flags & PSH != 0, seg.header.urgent_pointer), (&b"cdefgh"[..], true, 14));
-    inject(&mut a, 70, Seq(901), next, ACK, 16, b"");
-    assert_eq!(seg_a(&packet(&mut a, 71)).payload, b"ijklmnop");
-    inject(&mut a, 72, Seq(901), urgent_end, ACK, 16, b"");
-    assert_eq!(a.advertised_snd_up, None);
-    let next = a.snd_nxt;
-    a.write(b"new").unwrap();
-    let _raw = packet(&mut a, 80); let seg = seg_a(&_raw);
-    assert_eq!((seg.header.sequence, seg.payload, seg.header.flags & (PSH | URG)), (next.0, &b"new"[..], PSH));
-    a.shutdown().unwrap();
-    assert_eq!(a.flush(), Err(Error::InvalidState));
-    a.abort();
-    assert_eq!(a.flush(), Err(Error::InvalidState));
-
-    let mut a = Connection::active(tuple(), config(16, 8), 100, 0).unwrap();
-    a.write_urgent(b"queued").unwrap();
-    assert_eq!((a.flush(), a.snd_nxt, a.snd_up), (Ok(6), Seq(100), None));
-    a.write(b"new").unwrap();
-    packet(&mut a, 0);
-    assert_eq!(a.snd_nxt, Seq(101));
+    a.write_with_push(b"ab", true).unwrap(); a.write_urgent(b"cdefghijklmnop").unwrap(); packet(&mut a, 40);
+    ack_b_off(&mut a, 50, 2, 6); let (nx, ue) = (a.snd_nxt, s_add(a.send_base, 14));
+    assert_eq!((a.flush(), a.send.len(), a.snd_nxt, a.snd_up, a.advertised_snd_up, a.take_events().writable, a.send_admission_room(None)), (Ok(0), 14, nx, Some(ue), Some(ue), false, 2));
+    a.retx_pending = true; let s = tx(&mut a, 60); assert_eq!((&s.p[..], s.flags() & PSH != 0, s.h.urgent_pointer), (&b"cdefgh"[..], true, 14));
+    ack_a(&mut a, 70, nx, 16); assert_eq!(&tx(&mut a, 71).p[..], b"ijklmnop");
+    ack_a(&mut a, 72, ue, 16); assert_eq!(a.advertised_snd_up, None);
+    let nx = a.snd_nxt; let s = send_w(&mut a, 80, b"new");
+    assert_eq!((s.seq(), &s.p[..], s.flags() & (PSH | URG)), (nx.0, &b"new"[..], PSH));
+    a.shutdown().unwrap(); assert_eq!(a.flush(), Err(Error::InvalidState)); a.abort(); assert_eq!(a.flush(), Err(Error::InvalidState));
+    let mut a = Connection::active(tuple(), config(16, 8), 100, 0).unwrap(); a.write_urgent(b"queued").unwrap();
+    assert_eq!((a.flush(), a.snd_nxt, a.snd_up), (Ok(6), Seq(100), None)); a.write(b"new").unwrap(); packet(&mut a, 0); assert_eq!(a.snd_nxt, Seq(101));
 }
 
 #[test]
@@ -10619,22 +6929,14 @@ fn flush_retains_advertised_urgency_and_push_after_partial_ack() {
 //# The FLUSH call MAY be implemented (MAY-14).
 fn flush_cannot_reclassify_replacement_bytes_as_urgent_at_peer() {
     for iss in [100, u32::MAX - 3] {
-        let (mut a, mut b) = pair(config(16, 8), iss);
-        a.write_urgent(b"abcdefghijklmnop").unwrap();
-        assert_eq!(seg_a(&deliver(&mut a, &mut b, 40)).header.urgent_pointer, 16);
+        let (mut a, mut b) = pair(config(16, 8), iss); a.write_urgent(b"abcdefghijklmnop").unwrap();
+        assert_eq!(del_p(&mut a, &mut b, 40).h.urgent_pointer, 16);
         assert_eq!((a.flush(), a.write(b"ordinary")), (Ok(0), Err(Error::WouldBlock)));
-        read_eq(&mut b, b"abcdefgh");
-        assert_eq!(b.urgent_remaining(), 8);
-        deliver(&mut b, &mut a, 50);
-        assert_eq!(a.write(b"ordinary"), Ok(8));
-        assert_eq!(seg_a(&deliver(&mut a, &mut b, 60)).payload, b"ijklmnop");
-        read_eq(&mut b, b"ijklmnop");
-        assert_eq!(b.urgent_remaining(), 0);
-        deliver(&mut b, &mut a, 70);
-        let _raw = deliver(&mut a, &mut b, 80); let seg = seg_a(&_raw);
-        assert_eq!((seg.payload, seg.header.flags & URG, b.urgent_remaining()), (&b"ordinary"[..], 0, 0));
+        read_eq(&mut b, b"abcdefgh"); assert_eq!(b.urgent_remaining(), 8); deliver(&mut b, &mut a, 50);
+        assert_eq!((a.write(b"ordinary"), &del_p(&mut a, &mut b, 60).p[..]), (Ok(8), &b"ijklmnop"[..]));
+        read_eq(&mut b, b"ijklmnop"); assert_eq!(b.urgent_remaining(), 0); deliver(&mut b, &mut a, 70);
+        let s = del_p(&mut a, &mut b, 80); assert_eq!((&s.p[..], s.flags() & URG, b.urgent_remaining(), a.send.capacity()), (&b"ordinary"[..], 0, 0, 16));
         read_eq(&mut b, b"ordinary");
-        assert_eq!(a.send.capacity(), 16);
     }
 }
 
@@ -10643,101 +6945,49 @@ fn flush_cannot_reclassify_replacement_bytes_as_urgent_at_peer() {
 //= type=test
 //# The FLUSH call MAY be implemented (MAY-14).
 fn flush_retains_offered_window_not_congestion_window() {
-    for (window, discarded) in [(8, 4), (12, 0), (16, 0), (0, 12)] {
-        let (mut a, _) = pair(config(16, 2), u32::MAX - 3);
-        let base = a.send_base;
-        inject(&mut a, 40, Seq(901), base, ACK, window, b"");
-        assert!(a.snd_wnd == window as u32 && a.congestion.cwnd() < 12);
-        a.write(b"abcdefghijkl").unwrap();
-        assert_eq!(a.flight(), 0);
-        a.take_events();
-        assert_eq!((a.flush(), a.send.len(), a.snd_nxt, a.take_events().writable), (Ok(discarded), 12 - discarded, base, discarded != 0));
-        inject(&mut a, 50, Seq(901), base, ACK, 16, b"");
-        a.write(b"XY").unwrap();
-        let _raw = packet(&mut a, 60); let seg = seg_a(&_raw);
-        assert_eq!((seg.header.sequence, seg.payload), (base.0, if window == 0 { &b"XY"[..] } else { b"ab" }));
+    for (w, d) in [(8, 4), (12, 0), (16, 0), (0, 12)] {
+        let (mut a, _) = pair(config(16, 2), u32::MAX - 3); let base = a.send_base;
+        ack_a(&mut a, 40, base, w); assert!(a.snd_wnd == w as u32 && a.congestion.cwnd() < 12);
+        a.write(b"abcdefghijkl").unwrap(); assert_eq!(a.flight(), 0); a.take_events();
+        assert_eq!((a.flush(), a.send.len(), a.snd_nxt, a.take_events().writable), (Ok(d), 12 - d, base, d != 0));
+        ack_a(&mut a, 50, base, 16); let s = send_w(&mut a, 60, b"XY");
+        assert_eq!((s.seq(), &s.p[..]), (base.0, if w == 0 { &b"XY"[..] } else { b"ab" }));
     }
 }
 
 #[test]
-fn flush_shrunk_window_retains_flight_after_partial_ack_and_wrap() {
-    for window in [0, 2, 8] {
+fn flush_shrunk_handshake_and_unadvertised_suffix() {
+    for w in [0, 2, 8] {
         let (mut a, _) = pair(config(16, 8), u32::MAX - 3);
-        a.write(b"abcdefgh").unwrap();
-        a.write(b"ijklmnop").unwrap();
-        packet(&mut a, 40);
-        let (next, ack) = (a.snd_nxt, a.send_base.wrapping_add(5));
-        assert_eq!(ack, Seq(2));
-        inject(&mut a, 50, Seq(901), ack, ACK, window, b"");
-        let retained = 3usize.max(window as usize);
-        assert_eq!((a.flush(), a.send.len(), a.snd_nxt), (Ok(11 - retained), retained, next));
-        inject(&mut a, 60, Seq(901), ack, ACK, 16, b"");
-        a.retx_pending = true;
-        let _raw = packet(&mut a, 61); let seg = seg_a(&_raw);
-        assert_eq!((seg.header.sequence, seg.payload, seg.header.flags & PSH != 0), (ack.0, &b"fgh"[..], true));
-        inject(&mut a, 70, Seq(901), next, ACK, 16, b"");
-        a.write(b"XY").unwrap();
-        let _raw = packet(&mut a, 71); let seg = seg_a(&_raw);
-        assert_eq!((seg.header.sequence, seg.payload), (next.0, if window == 8 { &b"ijklmXY"[..] } else { b"XY" }));
+        a.write(b"abcdefgh").unwrap(); send_w(&mut a, 40, b"ijklmnop");
+        let (nx, ak) = (a.snd_nxt, s_add(a.send_base, 5)); assert_eq!(ak, Seq(2)); ack_a(&mut a, 50, ak, w);
+        let ret = 3usize.max(w as usize); assert_eq!((a.flush(), a.send.len(), a.snd_nxt), (Ok(11 - ret), ret, nx));
+        ack_a(&mut a, 60, ak, 16); a.retx_pending = true; let s = tx(&mut a, 61);
+        assert_eq!((s.seq(), &s.p[..], s.flags() & PSH != 0), (ak.0, &b"fgh"[..], true));
+        ack_a(&mut a, 70, nx, 16); let s = send_w(&mut a, 71, b"XY");
+        assert_eq!((s.seq(), &s.p[..]), (nx.0, if w == 8 { &b"ijklmXY"[..] } else { b"XY" }));
     }
-}
-
-#[test]
-fn flush_handshake_window_accounts_for_syn_sequence_space() {
-    for iss in [100, u32::MAX] {
-        for sent_syn in [false, true] {
-            let mut a = Connection::active(tuple(), config(16, 8), iss, 0).unwrap();
-            if sent_syn { packet(&mut a, 0); }
-            a.write(b"queued").unwrap();
-            let next = a.snd_nxt;
-            assert_eq!((a.flush(), a.snd_nxt, a.send_base), (Ok(6), next, Seq(iss).wrapping_add(1)));
-            for window in [0, 1, 8] {
-                let mut peer = Connection::active(tuple(), config(16, 8), 900, 0).unwrap();
-                let bytes = packet(&mut peer, 0);
-                let mut syn = seg_a(&bytes);
-                syn.header.window = window;
-                let mut b = Connection::passive(reverse(tuple()), config(16, 8), iss, 0, &syn).unwrap();
-                if sent_syn { packet(&mut b, 0); }
-                assert_eq!(b.state(), State::SynReceived);
-                b.write(b"abcdefghijkl").unwrap();
-                let (next, retained) = (b.snd_nxt, window.saturating_sub(1) as usize);
-                assert_eq!((b.flush(), b.send.len(), b.snd_nxt, b.send_base), (Ok(12 - retained), retained, next, Seq(iss).wrapping_add(1)));
-            }
+    for (iss, sent) in [(100, false), (100, true), (u32::MAX, false), (u32::MAX, true)] {
+        let mut a = Connection::active(tuple(), config(16, 8), iss, 0).unwrap(); if sent { packet(&mut a, 0); }
+        a.write(b"queued").unwrap(); let nx = a.snd_nxt;
+        assert_eq!((a.flush(), a.snd_nxt, a.send_base), (Ok(6), nx, Seq(iss).wrapping_add(1)));
+        for w in [0, 1, 8] {
+            let mut peer = Connection::active(tuple(), config(16, 8), 900, 0).unwrap();
+            let raw = packet(&mut peer, 0); let mut syn = seg_a(&raw); syn.header.window = w;
+            let mut b = Connection::passive(reverse(tuple()), config(16, 8), iss, 0, &syn).unwrap();
+            if sent { packet(&mut b, 0); } assert_eq!(b.state(), State::SynReceived); b.write(b"abcdefghijkl").unwrap();
+            let (nx, ret) = (b.snd_nxt, w.saturating_sub(1) as usize);
+            assert_eq!((b.flush(), b.send.len(), b.snd_nxt, b.send_base), (Ok(12 - ret), ret, nx, Seq(iss).wrapping_add(1)));
         }
     }
-}
-
-#[test]
-fn flush_discards_only_unadvertised_suffix_even_after_failed_output() {
-    let (mut a, _) = pair(config(24, 8), u32::MAX - 3);
-    a.write_urgent(b"abcdefghijklmnop").unwrap();
-    packet(&mut a, 40);
-    let committed = a.advertised_snd_up;
-    a.write_urgent(b"qrstuvwx").unwrap();
-    small_tx(&mut a, 50, 27);
-    assert_eq!(a.advertised_snd_up, committed);
-    let ack = a.snd_una;
-    inject(&mut a, 51, Seq(901), ack, ACK, 8, b"");
-    assert_eq!((a.flush(), a.send.len(), a.snd_up, a.send.capacity()), (Ok(8), 16, committed, 24));
-
-    let (mut a, _) = pair(config(16, 8), 100);
-    a.write_urgent(b"abcdefghijklmnop").unwrap();
-    small_tx(&mut a, 40, 27);
-    let ack = a.snd_una;
-    inject(&mut a, 41, Seq(901), ack, ACK, 0, b"");
-    assert_eq!((a.flush(), a.snd_up, a.advertised_snd_up), (Ok(16), None, None));
-    inject(&mut a, 42, Seq(901), ack, ACK, 16, b"");
-    a.write(b"ordinary").unwrap();
-    assert_eq!(seg_a(&packet(&mut a, 50)).header.flags & URG, 0);
-
-    let (mut a, _) = pair(config(131072, 1460), u32::MAX - 100);
-    a.write_urgent(&vec![42; 70000]).unwrap();
-    packet(&mut a, 40);
-    packet(&mut a, 50);
-    a.retx_pending = true;
-    packet(&mut a, 60);
-    let ack = a.snd_una;
-    inject(&mut a, 61, Seq(901), ack, ACK, 0, b"");
+    let (mut a, _) = pair(config(24, 8), u32::MAX - 3); a.write_urgent(b"abcdefghijklmnop").unwrap(); packet(&mut a, 40);
+    let cm = a.advertised_snd_up; a.write_urgent(b"qrstuvwx").unwrap(); small_tx(&mut a, 50, 27); assert_eq!(a.advertised_snd_up, cm);
+    ack_una(&mut a, 51, 8); assert_eq!((a.flush(), a.send.len(), a.snd_up, a.send.capacity()), (Ok(8), 16, cm, 24));
+    let (mut a, _) = pair(config(16, 8), 100); a.write_urgent(b"abcdefghijklmnop").unwrap(); small_tx(&mut a, 40, 27);
+    ack_una(&mut a, 41, 0); assert_eq!((a.flush(), a.snd_up, a.advertised_snd_up), (Ok(16), None, None));
+    ack_una(&mut a, 42, 16); assert_eq!(send_w(&mut a, 50, b"ordinary").flags() & URG, 0);
+    let (mut a, _) = pair(config(131072, 1460), u32::MAX - 100); a.write_urgent(&vec![42; 70000]).unwrap();
+    packet(&mut a, 40); packet(&mut a, 50); a.retx_pending = true; packet(&mut a, 60); ack_una(&mut a, 61, 0);
     assert_eq!((a.flush(), a.send.len(), a.snd_up, a.send.capacity()), (Ok(70000 - 65535 - 1460), 65535 + 1460, a.advertised_snd_up, 131072));
 }
 
@@ -10748,25 +6998,14 @@ fn flush_discards_only_unadvertised_suffix_even_after_failed_output() {
 //# via the PUSH flag in the interface (MAY-17), but it is not required
 //# (this was clarified in RFC 1122, Section 4.2.2.2).
 fn receive_push_waits_for_gap_and_ignores_duplicate_empty_and_trimmed_marks() {
-    let (_, mut b) = pair(config(16, 8), u32::MAX - 2);
-    let start = b.receive.next();
-    inject(&mut b, 40, start.wrapping_add(2), Seq(901), ACK | PSH, 16, b"cd");
-    assert!(!b.take_events().pushed);
-    inject(&mut b, 50, start, Seq(901), ACK, 16, b"ab");
-    let ev = b.take_events();
-    assert!(ev.pushed && ev.readable);
-    inject(&mut b, 60, start.wrapping_add(2), Seq(901), ACK | PSH, 16, b"cd");
-    assert!(!b.take_events().pushed);
-    let next = b.receive.next();
-    inject(&mut b, 70, next, Seq(901), ACK | PSH, 16, b"");
-    assert!(!b.take_events().pushed);
-    inject(&mut b, 80, next, Seq(901), ACK | PSH, 16, b"efghijklmnopq");
-    assert!(!b.take_events().pushed);
-    assert_eq!(b.read(&mut [0; 16]), Ok(16));
-    packet(&mut b, 80);
-    let next = b.receive.next();
-    inject(&mut b, 90, next, Seq(901), ACK | PSH, 16, b"x");
-    inject(&mut b, 100, next.wrapping_add(1), Seq(901), ACK | PSH, 16, b"y");
+    let (_, mut b) = pair(config(16, 8), u32::MAX - 2); let st = b.receive.next();
+    inject(&mut b, 40, s_add(st, 2), Seq(901), ACK | PSH, 16, b"cd"); assert!(!b.take_events().pushed);
+    inject(&mut b, 50, st, Seq(901), ACK, 16, b"ab"); let ev = b.take_events(); assert!(ev.pushed && ev.readable);
+    inject(&mut b, 60, s_add(st, 2), Seq(901), ACK | PSH, 16, b"cd"); assert!(!b.take_events().pushed);
+    let nx = b.receive.next(); inject(&mut b, 70, nx, Seq(901), ACK | PSH, 16, b""); assert!(!b.take_events().pushed);
+    inject(&mut b, 80, nx, Seq(901), ACK | PSH, 16, b"efghijklmnopq"); assert!(!b.take_events().pushed);
+    assert_eq!(b.read(&mut [0; 16]), Ok(16)); packet(&mut b, 80); let nx = b.receive.next();
+    inject(&mut b, 90, nx, Seq(901), ACK | PSH, 16, b"x"); inject(&mut b, 100, s_add(nx, 1), Seq(901), ACK | PSH, 16, b"y");
     assert!(b.take_events().pushed && !b.take_events().pushed);
 }
 
@@ -10782,192 +7021,92 @@ fn receive_push_waits_for_gap_and_ignores_duplicate_empty_and_trimmed_marks() {
 //# the TCP connection, or if new data is received after CLOSE is called, its
 //# TCP implementation SHOULD send a RST to show that data was lost (SHLD-3).
 fn optional_close_resets_only_accepted_data_loss_shutdown_still_reads() {
-    for offset in [0, 2] {
-        let (mut a, _) = pair(config(16, 8), 100);
-        inject(&mut a, 40, Seq(901 + offset), Seq(101), ACK | PSH, 16, b"x");
-        a.close().unwrap();
-        assert_eq!(a.read(&mut [0]), Err(Error::InvalidState));
-        let ev = a.take_events();
-        assert_eq!((ev.closed, ev.readable, ev.pushed), (Some(CloseReason::Aborted), false, false));
-        assert_ne!(seg_a(&packet(&mut a, 50)).header.flags & RST, 0);
+    for off in [0, 2] {
+        let (mut a, _) = pair(config(16, 8), 100); inject(&mut a, 40, Seq(901 + off), Seq(101), ACK | PSH, 16, b"x");
+        a.close().unwrap(); let ev = a.take_events();
+        assert_eq!((a.read(&mut [0]), ev.closed, ev.readable, ev.pushed), (Err(Error::InvalidState), Some(CloseReason::Aborted), false, false));
+        assert_ne!(tx(&mut a, 50).flags() & RST, 0);
     }
-    let (mut a, _) = pair(config(16, 8), 100);
-    inject(&mut a, 40, Seq(901), Seq(101), ACK, 16, b"x");
-    assert_eq!(a.read(&mut [0]), Ok(1));
-    a.take_events();
-    a.close().unwrap();
-    assert_ne!(seg_a(&packet(&mut a, 50)).header.flags & FIN, 0);
-    for (seq, ack, flags) in [(901, 102, ACK), (950, 102, ACK), (902, 102, PSH), (902, 999, ACK)] {
-        inject(&mut a, 60, Seq(seq), Seq(ack), flags, 16, b"x");
-        assert_ne!(a.state(), State::Closed);
-    }
+    let (mut a, _) = pair(config(16, 8), 100); inject(&mut a, 40, Seq(901), Seq(101), ACK, 16, b"x");
+    assert_eq!(a.read(&mut [0]), Ok(1)); a.take_events(); a.close().unwrap(); assert_ne!(tx(&mut a, 50).flags() & FIN, 0);
+    for (s, k, f) in [(901, 102, ACK), (950, 102, ACK), (902, 102, PSH), (902, 999, ACK)] { inject(&mut a, 60, Seq(s), Seq(k), f, 16, b"x"); assert_ne!(a.state(), State::Closed); }
     inject(&mut a, 70, Seq(904), Seq(102), ACK | PSH, 16, b"x");
-    assert_eq!((a.state(), a.take_events().closed), (State::Closed, Some(CloseReason::Aborted)));
-    assert_ne!(seg_a(&packet(&mut a, 80)).header.flags & RST, 0);
-
-    let (mut a, _) = pair(config(16, 8), 100);
-    a.shutdown().unwrap();
-    packet(&mut a, 40);
-    inject(&mut a, 50, Seq(901), Seq(102), ACK | FIN, 16, b"reply");
-    read_eq(&mut a, b"reply");
-    assert_eq!(a.read(&mut [0; 8]), Ok(0));
-
-    let (mut a, _) = pair(config(16, 8), 100);
-    a.close().unwrap();
-    packet(&mut a, 40);
-    inject(&mut a, 50, Seq(901), Seq(102), ACK | FIN, 16, b"");
-    assert_eq!((a.state(), a.take_events().readable), (State::TimeWait, false));
+    assert!((a.state(), a.take_events().closed) == (State::Closed, Some(CloseReason::Aborted)) && tx(&mut a, 80).flags() & RST != 0);
+    let (mut a, _) = pair(config(16, 8), 100); a.shutdown().unwrap(); packet(&mut a, 40);
+    inject(&mut a, 50, Seq(901), Seq(102), ACK | FIN, 16, b"reply"); read_eq(&mut a, b"reply"); assert_eq!(a.read(&mut [0; 8]), Ok(0));
+    let (mut a, _) = pair(config(16, 8), 100); a.close().unwrap(); packet(&mut a, 40);
+    inject(&mut a, 50, Seq(901), Seq(102), ACK | FIN, 16, b""); assert_eq!((a.state(), a.take_events().readable), (State::TimeWait, false));
 }
 
 #[test]
-fn half_duplex_payload_reset_is_reactive_and_retry_owned() {
-    for enabled in [false, true] {
-        for timestamps in 0..3 {
+fn half_duplex_reset_and_close_after_shutdown_matrix() {
+    for en in [false, true] {
+        for ts_m in 0..3 {
             for iss in [100, u32::MAX - 1, u32::MAX] {
-                for fin_ack in 0..3 {
-                    for offset in [0, 2] {
-                        let cfg = ConnectionConfig { abort_with_ack: enabled, timestamps: timestamps == 1, ..config(64, 8) };
-                        let (a, b) = pair(cfg, iss);
+                for fa in 0..3 {
+                    for off in [0, 2] {
+                        let (a, b) = pair(ConnectionConfig { abort_with_ack: en, timestamps: ts_m == 1, ..config(64, 8) }, iss);
                         for mut a in [a, b] {
-                            let (next, fin_seq) = (a.receive.next(), a.snd_nxt);
-                            a.close().unwrap();
-                            packet(&mut a, 40);
-                            assert_eq!(a.state(), State::FinWait1);
-                            let ack = fin_seq.wrapping_add(u32::from(fin_ack != 0));
-                            let ts = (timestamps != 0).then_some((u32::MAX, 0));
-                            if timestamps != 0 { a.ts_recent = u32::MAX - 1; }
-                            if fin_ack == 2 {
-                                timestamp_input(&mut a, 50, next, ack, ACK, ts, b"");
-                                assert_eq!(a.state(), State::FinWait2);
-                            }
-                            timestamp_input(&mut a, 60, next.wrapping_add(offset), ack, ACK | PSH | FIN | URG, ts, b"lost");
-                            assert_eq!((a.state(), a.close_reason(), a.next_deadline(), a.receive_used, a.receive.has_data(), a.receive.next(), a.terminal_readable_bytes()), (State::Closed, Some(CloseReason::Aborted), None, 0, false, next, 0));
-                            let ev = a.take_events();
-                            assert_eq!((ev.closed, ev.readable, ev.pushed, ev.writable, ev.half_closed, ev.urgent), (Some(CloseReason::Aborted), false, false, false, false, None));
-                            let before = (a.pending_rst, a.reset_echo, a.reset_reply, a.now);
-                            small_tx(&mut a, 70, if timestamps != 0 { 31 } else { 19 });
-                            assert_eq!((a.pending_rst, a.reset_echo, a.reset_reply, a.now), before);
-                            a.abort();
-                            timestamp_input(&mut a, 70, next, ack, ACK, ts, b"later");
-                            assert_eq!(a.pending_rst, before.0);
-                            let _raw = packet(&mut a, 80); let reset = seg_of(&a, &_raw);
-                            assert_eq!((reset.header.flags, reset.header.sequence, reset.header.acknowledgment, reset.header.window, reset.payload.is_empty()), (RST, ack.0, 0, 0, true));
-                            assert_eq!((reset.options.timestamps, a.reset_pending(), a.reset_echo), (ts.map(|(v, _)| (0, v)), false, None));
-                            assert_eq!(a.transmit(90, &mut []), Ok(None));
+                            let (nx, fs) = (a.receive.next(), a.snd_nxt); a.close().unwrap(); packet(&mut a, 40); assert_eq!(a.state(), State::FinWait1);
+                            let (ak, ts) = (s_add(fs, u32::from(fa != 0)), (ts_m != 0).then_some((u32::MAX, 0)));
+                            if ts_m != 0 { a.ts_recent = u32::MAX - 1; }
+                            if fa == 2 { timestamp_input(&mut a, 50, nx, ak, ACK, ts, b""); assert_eq!(a.state(), State::FinWait2); }
+                            timestamp_input(&mut a, 60, s_add(nx, off), ak, ACK | PSH | FIN | URG, ts, b"lost");
+                            assert_eq!((a.state(), a.close_reason(), a.next_deadline(), a.receive_used, a.receive.has_data(), a.receive.next(), a.terminal_readable_bytes()), (State::Closed, Some(CloseReason::Aborted), None, 0, false, nx, 0));
+                            let ev = a.take_events(); assert_eq!((ev.closed, ev.readable, ev.pushed, ev.writable, ev.half_closed, ev.urgent), (Some(CloseReason::Aborted), false, false, false, false, None));
+                            let bef = a.pending_rst; small_noop(&mut a, 70, if ts_m != 0 { 31 } else { 19 }, |a| (a.pending_rst, a.reset_echo, a.reset_reply, a.now));
+                            a.abort(); timestamp_input(&mut a, 70, nx, ak, ACK, ts, b"later"); assert_eq!(a.pending_rst, bef);
+                            let r = tx(&mut a, 80);
+                            assert_eq!((r.flags(), r.seq(), r.ack(), r.h.window, r.p.is_empty(), r.o.timestamps, a.reset_pending(), a.reset_echo, a.transmit(90, &mut [])), (RST, ak.0, 0, 0, true, ts.map(|(v, _)| (0, v)), false, None, Ok(None)));
                         }
                     }
                 }
             }
         }
-    }
-}
-
-#[test]
-fn half_duplex_reset_rejects_invalid_segments_before_data_loss() {
-    for enabled in [false, true] {
         for iss in [100, u32::MAX] {
-            for invalid in 0..7 {
-                let (mut a, _) = pair(ConnectionConfig { timestamps: true, abort_with_ack: enabled, ..config(64, 8) }, iss);
-                let next = a.receive.next();
-                a.close().unwrap();
-                packet(&mut a, 40);
-                a.ts_recent = 100;
-                let oldest = a.snd_una.wrapping_add(0u32.wrapping_sub(a.max_snd_wnd));
-                let (seq, ack, flags, ts) = match invalid {
-                    0 => (next, a.snd_nxt, ACK, None),
-                    1 => (next, a.snd_nxt, ACK, Some((99, 0))),
-                    2 => (next.wrapping_add(64), a.snd_nxt, ACK, Some((101, 0))),
-                    3 => (next, a.snd_nxt, PSH, Some((101, 0))),
-                    4 => (next, a.snd_nxt.wrapping_add(1), ACK, Some((101, 0))),
-                    5 => (next, oldest.wrapping_add(u32::MAX), ACK, Some((101, 0))),
-                    _ => (next, a.snd_nxt, SYN | ACK, Some((101, 0))),
+            for inv in 0..7 {
+                let (mut a, _) = pair(ConnectionConfig { timestamps: true, abort_with_ack: en, ..config(64, 8) }, iss);
+                let nx = a.receive.next(); a.close().unwrap(); packet(&mut a, 40); a.ts_recent = 100;
+                let old = s_add(a.snd_una, 0u32.wrapping_sub(a.max_snd_wnd));
+                let (s, k, f, ts) = match inv {
+                    0 => (nx, a.snd_nxt, ACK, None), 1 => (nx, a.snd_nxt, ACK, Some((99, 0))), 2 => (s_add(nx, 64), a.snd_nxt, ACK, Some((101, 0))),
+                    3 => (nx, a.snd_nxt, PSH, Some((101, 0))), 4 => (nx, s_add(a.snd_nxt, 1), ACK, Some((101, 0))),
+                    5 => (nx, s_add(old, u32::MAX), ACK, Some((101, 0))), _ => (nx, a.snd_nxt, SYN | ACK, Some((101, 0))),
                 };
-                let before = (a.receive.next(), a.snd_una, a.ts_recent, a.ts_latest);
-                timestamp_input(&mut a, 50, seq, ack, flags, ts, b"bad");
-                assert_eq!((a.state(), a.reset_pending(), a.receive_used), (State::FinWait1, false, 0));
-                assert_eq!((a.receive.next(), a.snd_una, a.ts_recent, a.ts_latest), before);
-                let mut out = [0; 128];
-                if let Some(n) = a.transmit(60, &mut out).unwrap() {
-                    assert_eq!(seg_a(&out[..n]).header.flags & (RST | ACK), ACK);
-                }
-                let ack = a.snd_nxt;
-                timestamp_input(&mut a, 70, next, ack, ACK, Some((101, 0)), b"new");
-                assert_eq!((a.pending_rst, a.state()), (Some((ack, false)), State::Closed));
+                let bef = (a.receive.next(), a.snd_una, a.ts_recent, a.ts_latest);
+                timestamp_input(&mut a, 50, s, k, f, ts, b"bad");
+                assert_eq!((a.state(), a.reset_pending(), a.receive_used, (a.receive.next(), a.snd_una, a.ts_recent, a.ts_latest)), (State::FinWait1, false, 0, bef));
+                let mut out = [0; 128]; if let Some(n) = a.transmit(60, &mut out).unwrap() { assert_eq!(seg_a(&out[..n]).header.flags & (RST | ACK), ACK); }
+                let ak = a.snd_nxt; timestamp_input(&mut a, 70, nx, ak, ACK, Some((101, 0)), b"new");
+                assert_eq!((a.pending_rst, a.state()), (Some((ak, false)), State::Closed));
+            }
+            for sim in [false, true] {
+                let (mut a, _) = opening_for_close(ConnectionConfig { abort_with_ack: en, ..config(64, 8) }, iss, sim);
+                a.close().unwrap(); packet(&mut a, 20); packet(&mut a, 30); let nx = a.receive.next();
+                inject(&mut a, 40, nx, Seq(iss), ACK, 64, b"bad");
+                assert!(!a.handshake_complete() && a.state() != State::Closed && a.receive_used == 0); packet(&mut a, 40);
+                let ak = Seq(iss.wrapping_add(1));
+                inject(&mut a, 50, if sim { s_add(nx, u32::MAX) } else { nx }, ak, ACK | if sim { SYN } else { 0 }, 64, b"lost");
+                assert_eq!((a.handshake_complete(), a.state(), a.pending_rst), (true, State::Closed, Some((ak, false))));
+                let r = tx(&mut a, 60); assert_eq!((r.flags(), r.seq()), (RST, ak.0));
             }
         }
     }
-}
-
-#[test]
-fn half_duplex_reset_requires_completed_handshake() {
-    for enabled in [false, true] {
-        for iss in [100, u32::MAX] {
-            for simultaneous in [false, true] {
-                let (mut a, _) = opening_for_close(ConnectionConfig { abort_with_ack: enabled, ..config(64, 8) }, iss, simultaneous);
-                a.close().unwrap();
-                packet(&mut a, 20);
-                packet(&mut a, 30);
-                let next = a.receive.next();
-                inject(&mut a, 40, next, Seq(iss), ACK, 64, b"bad");
-                assert!(!a.handshake_complete() && a.state() != State::Closed && a.receive_used == 0);
-                packet(&mut a, 40);
-                let ack = Seq(iss.wrapping_add(1));
-                inject(&mut a, 50, if simultaneous { next.wrapping_add(u32::MAX) } else { next }, ack, ACK | if simultaneous { SYN } else { 0 }, 64, b"lost");
-                assert_eq!((a.handshake_complete(), a.state(), a.pending_rst), (true, State::Closed, Some((ack, false))));
-                let _raw = packet(&mut a, 60); let reset = seg_of(&a, &_raw);
-                assert_eq!((reset.header.flags, reset.header.sequence), (RST, ack.0));
-            }
-        }
+    for pas in [false, true] {
+        let (mut a, _) = pair(config(16, 8), 100); if pas { inject(&mut a, 40, Seq(901), Seq(101), ACK | FIN, 16, b""); }
+        a.shutdown().unwrap(); packet(&mut a, 50); if !pas { inject(&mut a, 60, Seq(901), Seq(101), ACK | FIN, 16, b""); packet(&mut a, 60); }
+        let st = if pas { State::LastAck } else { State::Closing }; assert_eq!(a.state(), st);
+        a.close().unwrap(); a.close().unwrap(); assert_eq!((a.state(), a.snd_nxt), (st, Seq(102))); no_tx(&mut a, 70);
     }
-}
-
-#[test]
-fn close_after_write_shutdown_preserves_fin_or_resets_unread_data() {
-    for passive in [false, true] {
-        let (mut a, _) = pair(config(16, 8), 100);
-        if passive { inject(&mut a, 40, Seq(901), Seq(101), ACK | FIN, 16, b""); }
-        a.shutdown().unwrap();
-        packet(&mut a, 50);
-        if !passive {
-            inject(&mut a, 60, Seq(901), Seq(101), ACK | FIN, 16, b"");
-            packet(&mut a, 60);
-        }
-        let state = if passive { State::LastAck } else { State::Closing };
-        assert_eq!(a.state(), state);
-        a.close().unwrap();
-        a.close().unwrap();
-        assert_eq!((a.state(), a.snd_nxt), (state, Seq(102)));
-        no_tx(&mut a, 70);
-    }
-    for phase in 0..3 {
-        for unread in [false, true] {
-            let (mut a, _) = pair(config(16, 8), 100);
-            a.shutdown().unwrap();
-            if phase >= 1 {
-                assert_ne!(seg_a(&packet(&mut a, 40)).header.flags & FIN, 0);
-                assert_eq!(a.state(), State::FinWait1);
-            }
-            if phase == 2 {
-                inject(&mut a, 50, Seq(901), Seq(102), ACK, 16, b"");
-                assert_eq!(a.state(), State::FinWait2);
-            }
-            if unread {
-                let ack = a.snd_nxt;
-                inject(&mut a, 60, Seq(901), ack, ACK, 16, b"x");
-            }
-            let (state, next) = (a.state(), a.snd_nxt);
-            a.close().unwrap();
-            assert_eq!(a.read(&mut [0]), Err(Error::InvalidState));
-            if unread {
-                assert_eq!((a.state(), a.close_reason()), (State::Closed, Some(CloseReason::Aborted)));
-                assert_ne!(seg_a(&packet(&mut a, 70)).header.flags & RST, 0);
-            } else {
-                assert_eq!((a.state(), a.snd_nxt), (state, next));
-                a.close().unwrap();
-                if phase == 0 { assert_ne!(seg_a(&packet(&mut a, 70)).header.flags & FIN, 0); }
-                assert_eq!(a.snd_nxt, Seq(102));
-                no_tx(&mut a, 70);
-            }
+    for ph in 0..3 {
+        for un in [false, true] {
+            let (mut a, _) = pair(config(16, 8), 100); a.shutdown().unwrap();
+            if ph >= 1 { assert!(tx(&mut a, 40).flags() & FIN != 0 && a.state() == State::FinWait1); }
+            if ph == 2 { inject(&mut a, 50, Seq(901), Seq(102), ACK, 16, b""); assert_eq!(a.state(), State::FinWait2); }
+            if un { let ak = a.snd_nxt; inject(&mut a, 60, Seq(901), ak, ACK, 16, b"x"); }
+            let (st, nx) = (a.state(), a.snd_nxt); a.close().unwrap(); assert_eq!(a.read(&mut [0]), Err(Error::InvalidState));
+            if un { assert!((a.state(), a.close_reason()) == (State::Closed, Some(CloseReason::Aborted)) && tx(&mut a, 70).flags() & RST != 0); }
+            else { assert_eq!((a.state(), a.snd_nxt), (st, nx)); a.close().unwrap(); if ph == 0 { assert_ne!(tx(&mut a, 70).flags() & FIN, 0); } assert_eq!(a.snd_nxt, Seq(102)); no_tx(&mut a, 70); }
         }
     }
 }
@@ -10982,22 +7121,16 @@ fn close_after_write_shutdown_preserves_fin_or_resets_unread_data() {
 //# erroneous TCP implementations.
 fn keepalive_garbage_is_initialized_atomic_and_outside_stream_accounting() {
     assert!(!KeepaliveConfig::default().send_garbage);
-    for garbage in [false, true] {
+    for g in [false, true] {
         let (mut a, mut b) = pair(config(16, 8), u32::MAX);
-        a.set_keepalive(Some(KeepaliveConfig { idle_us: 100, interval_us: 50, probes: 2, send_garbage: garbage })).unwrap();
-        let deadline = a.keepalive_deadline.unwrap();
-        a.timeout(deadline).unwrap();
-        let before = (a.snd_nxt, a.snd_una, a.acknowledged, a.sample, a.rto_deadline, a.keepalive_probes, a.next_deadline(), a.last_sent);
-        small_tx(&mut a, deadline, 19);
-        if garbage { small_tx(&mut a, deadline, 20); }
-        assert_eq!((a.snd_nxt, a.snd_una, a.acknowledged, a.sample, a.rto_deadline, a.keepalive_probes, a.next_deadline(), a.last_sent), before);
-        assert!(a.keepalive_pending);
-        let _raw = deliver(&mut a, &mut b, deadline); let seg = seg_a(&_raw);
-        assert_eq!((seg.header.sequence, seg.payload, seg.header.flags), (u32::MAX, if garbage { &b"\0"[..] } else { b"" }, ACK));
-        assert_eq!((a.snd_nxt, a.snd_una, a.acknowledged, a.sample, a.rto_deadline), (before.0, before.1, before.2, before.3, before.4));
-        assert_eq!((a.send.len(), a.keepalive_probes, b.read(&mut [0]), b.take_events().pushed), (0, 1, Err(Error::WouldBlock), false));
-        deliver(&mut b, &mut a, deadline);
-        assert_eq!(a.acknowledged, 0);
+        a.set_keepalive(Some(KeepaliveConfig { idle_us: 100, interval_us: 50, probes: 2, send_garbage: g })).unwrap();
+        let dl = a.keepalive_deadline.unwrap(); a.timeout(dl).unwrap();
+        let bef = (a.snd_nxt, a.snd_una, a.acknowledged, a.sample, a.rto_deadline);
+        small_noop(&mut a, dl, 19, |a| (a.snd_nxt, a.snd_una, a.acknowledged, a.sample, a.rto_deadline, a.keepalive_probes, a.next_deadline(), a.last_sent));
+        if g { small_noop(&mut a, dl, 20, |a| (a.snd_nxt, a.snd_una, a.acknowledged, a.sample, a.rto_deadline, a.keepalive_probes, a.next_deadline(), a.last_sent)); }
+        assert!(a.keepalive_pending); let s = del_p(&mut a, &mut b, dl);
+        assert_eq!((s.seq(), &s.p[..], s.flags(), (a.snd_nxt, a.snd_una, a.acknowledged, a.sample, a.rto_deadline), a.send.len(), a.keepalive_probes, b.read(&mut [0]), b.take_events().pushed), (u32::MAX, if g { &b"\0"[..] } else { b"" }, ACK, bef, 0, 1, Err(Error::WouldBlock), false));
+        deliver(&mut b, &mut a, dl); assert_eq!(a.acknowledged, 0);
     }
 }
 #[test]
@@ -11007,42 +7140,26 @@ fn keepalive_garbage_is_initialized_atomic_and_outside_stream_accounting() {
 //# (1) A D-SACK block is only used to report a duplicate contiguous
 //# sequence of data received by the receiver in the most recent packet.
 fn dsack_latest_checked_arrival_supersedes_pending_report() {
-    for queued in [false, true] {
+    for q in [false, true] {
         for newer in [None, Some(0), Some(1), Some(2), Some(3), Some(4)] {
             let (mut a, mut b) = pair(ConnectionConfig { timestamps: true, ..sack_config(128) }, u32::MAX - 4);
-            a.write(b"abcdefgh").unwrap();
-            let raw = packet(&mut a, 2_000);
-            let mut data = seg_a(&raw);
-            if queued { data.header.sequence = data.header.sequence.wrapping_add(2); }
-            let mut bytes = [0; 128];
-            let n = wire::encode(ip(tuple()), data.header, data.raw_options, data.payload, &mut bytes).unwrap();
-            let data = seg_a(&bytes[..n]);
-            b.input(2_000, &data).unwrap();
-            packet(&mut b, 2_000);
-            b.input(3_000, &data).unwrap();
-            let duplicate = (data.header.sequence, data.header.sequence.wrapping_add(8));
-            assert_eq!(b.receive.sack_blocks(3)[0], Some(duplicate));
-            small_tx(&mut b, 3_000, 19);
-            assert_eq!(b.receive.sack_blocks(3)[0], Some(duplicate));
-            let (next, ack, edge) = (b.receive.next(), b.snd_una, window_bound(&b, b.receive_capacity));
+            let raw = send_w(&mut a, 2_000, b"abcdefgh").raw; let mut d = seg_a(&raw);
+            if q { d.header.sequence = d.header.sequence.wrapping_add(2); }
+            let mut buf = [0; 128]; let n = wire::encode(ip(tuple()), d.header, d.raw_options, d.payload, &mut buf).unwrap();
+            let d = seg_a(&buf[..n]); b.input(2_000, &d).unwrap(); packet(&mut b, 2_000); b.input(3_000, &d).unwrap();
+            let dup = (d.header.sequence, d.header.sequence.wrapping_add(8));
+            assert_eq!(b.receive.sack_blocks(3)[0], Some(dup)); small_tx(&mut b, 3_000, 19); assert_eq!(b.receive.sack_blocks(3)[0], Some(dup));
+            let (nx, ak, ed) = (b.receive.next(), b.snd_una, window_bound(&b, b.receive_capacity));
             match newer {
-                None => {}
-                Some(0) => timestamp_input(&mut b, 4_000, next, ack, ACK, Some((4, 0)), b""),
-                Some(1) => timestamp_input(&mut b, 4_000, edge, ack, ACK, Some((4, 0)), b"rejected"),
-                Some(2) => timestamp_input(&mut b, 4_000, next, ack.wrapping_add(1), ACK, Some((4, 0)), b"bad ACK"),
-                Some(3) => timestamp_input(&mut b, 4_000, next, ack, ACK, None, b"missing"),
-                Some(4) => timestamp_input(&mut b, 4_000, next, ack, ACK, Some((u32::MAX, 0)), b"stale"),
-                _ => unreachable!(),
+                None => {} Some(0) => timestamp_input(&mut b, 4_000, nx, ak, ACK, Some((4, 0)), b""),
+                Some(1) => timestamp_input(&mut b, 4_000, ed, ak, ACK, Some((4, 0)), b"rejected"),
+                Some(2) => timestamp_input(&mut b, 4_000, nx, s_add(ak, 1), ACK, Some((4, 0)), b"bad ACK"),
+                Some(3) => timestamp_input(&mut b, 4_000, nx, ak, ACK, None, b"missing"),
+                Some(4) => timestamp_input(&mut b, 4_000, nx, ak, ACK, Some((u32::MAX, 0)), b"stale"), _ => unreachable!(),
             }
-            small_tx(&mut b, 4_000, 19);
-            let _raw = packet(&mut b, 4_000); let report = seg_b(&_raw);
-            if newer.is_none() {
-                assert_eq!((report.options.sack_blocks[0], report.options.sack_blocks[1]), (Some(duplicate), queued.then_some(duplicate)));
-            } else {
-                assert_eq!((report.options.sack_blocks[0], report.options.sack_blocks[1]), (queued.then_some(duplicate), None));
-            }
-            b.immediate_ack();
-            assert_eq!(seg_b(&packet(&mut b, 5_000)).options.sack_blocks[1], None);
+            small_tx(&mut b, 4_000, 19); let r = tx(&mut b, 4_000);
+            assert_eq!((r.o.sack_blocks[0], r.o.sack_blocks[1]), if newer.is_none() { (Some(dup), q.then_some(dup)) } else { (q.then_some(dup), None) });
+            b.immediate_ack(); assert_eq!(tx(&mut b, 5_000).o.sack_blocks[1], None);
         }
     }
 }
@@ -11055,24 +7172,13 @@ fn dsack_latest_checked_arrival_supersedes_pending_report() {
 //# reported as a duplicate segment could possibly have been from a prior
 //# cycle through the sequence number space.
 fn dsack_prior_cycle_wrap_is_advisory_during_recovery() {
-    for above_ack in [false, true] {
-        let mut a = rack_flight(u32::MAX - 4999);
-        let base = a.send_base;
-        rack_sack(&mut a, 200_000, 6000, &[(8000, 10_000)]);
-        a.timeout(225_000).unwrap();
-        packet(&mut a, 225_000);
-        assert!(a.sack_recovery.is_some());
+    for above in [false, true] {
+        let mut a = rack_flight(u32::MAX - 4999); let base = a.send_base;
+        rack_sack(&mut a, 200_000, 6000, &[(8000, 10_000)]); a.timeout(225_000).unwrap(); packet(&mut a, 225_000); assert!(a.sack_recovery.is_some());
         let snap = |c: &Connection| (c.snd_una, c.send.len(), c.congestion.cwnd(), c.congestion.ssthresh(), c.rtt.srtt(), c.rtt.rto(), c.sample, c.prr.unwrap().counters());
-        let before = snap(&a);
-        let blocks = if above_ack {
-            vec![(base.wrapping_add(8100).0, base.wrapping_add(8200).0), (base.wrapping_add(8000).0, base.wrapping_add(10_000).0)]
-        } else {
-            vec![(base.wrapping_add(4000).0, base.wrapping_add(6000).0)]
-        };
-        let una = a.snd_una;
-        sack_ack(&mut a, 226_000, una, &blocks);
-        assert_eq!(snap(&a), before);
-        assert!(a.sack_recovery.is_some() && a.rack.ack_sample.is_none() && a.rack.adaptation().0 <= 2);
+        let (bef, una) = (snap(&a), a.snd_una);
+        sack_o(&mut a, 226_000, base, una.distance_from(base), if above { &[(8100, 8200), (8000, 10_000)] } else { &[(4000, 6000)] });
+        assert!(snap(&a) == bef && a.sack_recovery.is_some() && a.rack.ack_sample.is_none() && a.rack.adaptation().0 <= 2);
     }
 }
 
@@ -11084,18 +7190,14 @@ fn dsack_prior_cycle_wrap_is_advisory_during_recovery() {
 //# the value of the TSecr field.
 fn timestamps_non_ack_echo_is_ignored() {
     let cfg = ConnectionConfig { timestamps: true, ..sack_config(128) };
-    let mut a = Connection::active(tuple(), cfg.clone(), 100, 0).unwrap();
-    packet(&mut a, 1_000);
-    let (before, end) = ((a.snd_una, a.rtt.srtt(), a.rtt.rto()), a.snd_nxt);
+    let mut a = Connection::active(tuple(), cfg.clone(), 100, 0).unwrap(); packet(&mut a, 1_000);
+    let (bef, end) = ((a.snd_una, a.rtt.srtt(), a.rtt.rto()), a.snd_nxt);
     timestamp_input(&mut a, 2_000, Seq(900), end, SYN, Some((9, 1)), b"");
-    assert_eq!(((a.snd_una, a.rtt.srtt(), a.rtt.rto()), a.ts_recent, a.sample), (before, 9, None));
-    let (mut a, _) = pair(cfg, 100);
-    a.write(b"sample").unwrap();
-    packet(&mut a, 2_000);
+    assert_eq!(((a.snd_una, a.rtt.srtt(), a.rtt.rto()), a.ts_recent, a.sample), (bef, 9, None));
+    let (mut a, _) = pair(cfg, 100); send_w(&mut a, 2_000, b"sample");
     let snap = |c: &Connection| (c.snd_una, c.snd_wnd, c.send.len(), c.sample, c.rtt.srtt(), c.rtt.rto(), c.receive.next());
-    let (before, next, end) = (snap(&a), a.receive.next(), a.snd_nxt);
-    timestamp_input(&mut a, 3_000, next, end, 0, Some((3, 2)), b"ignored");
-    assert_eq!(snap(&a), before);
+    let (bef, nx, end) = (snap(&a), a.receive.next(), a.snd_nxt);
+    timestamp_input(&mut a, 3_000, nx, end, 0, Some((3, 2)), b"ignored"); assert_eq!(snap(&a), bef);
 }
 
 #[test]
@@ -11107,18 +7209,12 @@ fn timestamps_non_ack_echo_is_ignored() {
 //# packet processed normally.
 fn timestamps_unnegotiated_established_options_are_ignored() {
     let mut a = Connection::active(tuple(), ConnectionConfig { timestamps: true, ..sack_config(128) }, 100, 0).unwrap();
-    let syn_bytes = packet(&mut a, 0);
-    let mut b = Connection::passive(reverse(tuple()), sack_config(128), 900, 10, &seg_a(&syn_bytes)).unwrap();
-    deliver(&mut b, &mut a, 20);
-    deliver(&mut a, &mut b, 30);
-    assert!(!a.timestamps && !b.timestamps);
-    a.rtt = RttEstimator::new(1_000_000);
-    a.write(b"sample").unwrap();
-    packet(&mut a, 2_000_000);
-    let (before, next, ack) = ((a.ts_recent, a.ts_recent_at, a.ts_latest), a.receive.next(), a.snd_nxt);
-    timestamp_input(&mut a, 2_600_000, next, ack, ACK, Some((0x8000_0000, u32::MAX)), b"normal");
-    assert_eq!((a.snd_una, a.snd_wnd, a.rtt.rto(), (a.ts_recent, a.ts_recent_at, a.ts_latest), a.timestamps, a.read(&mut [0; 6])), (ack, 1024, 1_800_000, before, false, Ok(6)));
-    assert!(seg_a(&packet(&mut a, 2_600_000)).options.timestamps.is_none());
+    let mut b = Connection::passive(reverse(tuple()), sack_config(128), 900, 10, &seg_a(&packet(&mut a, 0))).unwrap();
+    deliver(&mut b, &mut a, 20); deliver(&mut a, &mut b, 30); assert!(!a.timestamps && !b.timestamps);
+    a.rtt = RttEstimator::new(1_000_000); send_w(&mut a, 2_000_000, b"sample");
+    let (bef, nx, ak) = ((a.ts_recent, a.ts_recent_at, a.ts_latest), a.receive.next(), a.snd_nxt);
+    timestamp_input(&mut a, 2_600_000, nx, ak, ACK, Some((0x8000_0000, u32::MAX)), b"normal");
+    assert_eq!((a.snd_una, a.snd_wnd, a.rtt.rto(), (a.ts_recent, a.ts_recent_at, a.ts_latest), a.timestamps, a.read(&mut [0; 6]), tx(&mut a, 2_600_000).o.timestamps), (ak, 1024, 1_800_000, bef, false, Ok(6), None));
 }
 
 #[test]
@@ -11130,15 +7226,10 @@ fn timestamps_unnegotiated_established_options_are_ignored() {
 //# in sequence or it must be queued for later delivery.
 fn timestamps_queued_old_data_is_not_rechecked_after_hole_fill() {
     let (mut a, _) = pair(ConnectionConfig { timestamps: true, ..sack_config(128) }, 100);
-    let (next, ack) = (a.receive.next(), a.snd_una);
-    timestamp_input(&mut a, 1_000, next.wrapping_add(1), ack, ACK, Some((1, 0)), b"b");
-    assert_eq!(a.receive.next(), next);
-    packet(&mut a, 1_000);
-    timestamp_input(&mut a, 2_000, next, ack, ACK, Some((2, 0)), b"a");
-    assert_eq!((a.ts_recent, a.receive.next()), (2, next.wrapping_add(2)));
-    read_eq(&mut a, b"ab");
-    timestamp_input(&mut a, 3_000, next.wrapping_add(2), ack, ACK, Some((1, 0)), b"c");
-    assert_eq!((a.receive.next(), a.read(&mut [0; 2])), (next.wrapping_add(2), Err(Error::WouldBlock)));
+    let (nx, ak) = (a.receive.next(), a.snd_una);
+    timestamp_input(&mut a, 1_000, s_add(nx, 1), ak, ACK, Some((1, 0)), b"b"); assert_eq!(a.receive.next(), nx); packet(&mut a, 1_000);
+    timestamp_input(&mut a, 2_000, nx, ak, ACK, Some((2, 0)), b"a"); assert_eq!((a.ts_recent, a.receive.next()), (2, s_add(nx, 2))); read_eq(&mut a, b"ab");
+    timestamp_input(&mut a, 3_000, s_add(nx, 2), ak, ACK, Some((1, 0)), b"c"); assert_eq!((a.receive.next(), a.read(&mut [0; 2])), (s_add(nx, 2), Err(Error::WouldBlock)));
 }
 
 #[test]
@@ -11150,16 +7241,11 @@ fn timestamps_queued_old_data_is_not_rechecked_after_hole_fill() {
 //# then SEG.TSval is copied to TS.Recent; otherwise, it is ignored.
 fn timestamps_echo_predicates_are_inclusive() {
     let (mut a, _) = pair(ConnectionConfig { timestamps: true, ..sack_config(128) }, 100);
-    let (next, ack) = (a.receive.next(), a.snd_una);
-    (a.ts_recent, a.ts_latest) = (u32::MAX, u32::MAX);
-    timestamp_input(&mut a, 1_000, next, ack, ACK, Some((u32::MAX, 0)), b"");
-    assert_eq!(a.ts_recent_at, 1_000);
-    timestamp_input(&mut a, 2_000, next.wrapping_add(1), ack, ACK, Some((0, 0)), b"b");
-    assert_eq!(a.ts_recent, u32::MAX);
-    timestamp_input(&mut a, 3_000, next, ack, ACK, Some((0, 0)), b"a");
-    assert_eq!((a.ts_recent, seg_a(&packet(&mut a, 3_000)).options.timestamps), (0, Some((3, 0))));
-    timestamp_input(&mut a, 4_000, next.wrapping_add(2), ack, ACK, Some((u32::MAX, 0)), b"stale");
-    assert_eq!((a.ts_recent_at, a.receive.next()), (3_000, next.wrapping_add(2)));
+    let (nx, ak) = (a.receive.next(), a.snd_una); (a.ts_recent, a.ts_latest) = (u32::MAX, u32::MAX);
+    timestamp_input(&mut a, 1_000, nx, ak, ACK, Some((u32::MAX, 0)), b""); assert_eq!(a.ts_recent_at, 1_000);
+    timestamp_input(&mut a, 2_000, s_add(nx, 1), ak, ACK, Some((0, 0)), b"b"); assert_eq!(a.ts_recent, u32::MAX);
+    timestamp_input(&mut a, 3_000, nx, ak, ACK, Some((0, 0)), b"a"); assert_eq!((a.ts_recent, tx(&mut a, 3_000).o.timestamps), (0, Some((3, 0))));
+    timestamp_input(&mut a, 4_000, s_add(nx, 2), ak, ACK, Some((u32::MAX, 0)), b"stale"); assert_eq!((a.ts_recent_at, a.receive.next()), (3_000, s_add(nx, 2)));
 }
 
 #[test]
@@ -11180,42 +7266,25 @@ fn timestamps_echo_predicates_are_inclusive() {
 //# segment with the SYN bit on), hence the window scale is fixed in each
 //# direction when a connection is opened.
 fn window_scale_zero_offer_absence_and_non_syn_options() {
-    for capacity in [64, 131072] {
-        for offered in [false, true] {
-            let cfg = config(capacity, 128);
-            let mut a = Connection::active(tuple(), cfg.clone(), 100, 0).unwrap();
-            let raw = packet(&mut a, 0);
-            let syn = seg_a(&raw);
-            let exponent = if capacity == 64 { 0 } else { 2 };
-            assert_eq!(syn.options.window_scale, Some(exponent));
-            let mut options = vec![2, 4, 0, 128];
-            if offered { options.extend_from_slice(&[1, 3, 3, exponent]); }
-            let mut bytes = [0; 64];
-            let n = wire::encode(ip(tuple()), syn.header, &options, b"", &mut bytes).unwrap();
-            let mut b = Connection::passive(reverse(tuple()), cfg, 900, 10, &seg_a(&bytes[..n])).unwrap();
-            assert_eq!(seg_b(&deliver(&mut b, &mut a, 20)).options.window_scale, offered.then_some(exponent));
-            deliver(&mut a, &mut b, 30);
-            assert_eq!((a.scaling, b.scaling), (offered, offered));
-            let (before, shift, next, ack) = ((a.scaling, a.local_scale, a.peer_scale), if offered { exponent } else { 0 }, a.receive.next(), a.snd_una);
-            for (i, payload) in [b"x".as_slice(), b"".as_slice()].into_iter().enumerate() {
-                let mut bytes = [0; 64];
-                let n = wire::encode(ip(reverse(tuple())), hdr_b(next.wrapping_add(i as u32).0, ack.0, SYN | ACK, 7), &[1, 3, 3, 14], payload, &mut bytes).unwrap();
-                bytes[13] = ACK;
-                bytes[16..18].fill(0);
-                let sum = wire::checksum(ip(reverse(tuple())), &bytes[..n]).unwrap();
-                bytes[16..18].copy_from_slice(&sum.to_be_bytes());
-                a.input(40 + i as u64, &seg_b(&bytes[..n])).unwrap();
-                assert_eq!(((a.scaling, a.local_scale, a.peer_scale), a.snd_wnd), (before, 7u32 << shift));
-            }
-            inject(&mut a, 42, next.wrapping_add(1), ack, ACK, 9, b"");
-            assert_eq!(a.snd_wnd, 9u32 << shift);
-            a.immediate_ack();
-            let expected = if offered { ((capacity - 1) >> shift).min(65535) as u16 } else { (capacity.min(65535) - 1) as u16 };
-            let promised = a.advertised_edge;
-            let _raw = packet(&mut a, 43); let seg = seg_a(&_raw);
-            assert_eq!((seg.header.window, seg.options.window_scale), (expected, None));
-            if !offered { assert_eq!(a.advertised_edge, promised); }
+    for (cap, off) in [(64, false), (64, true), (131072, false), (131072, true)] {
+        let cfg = config(cap, 128); let mut a = Connection::active(tuple(), cfg.clone(), 100, 0).unwrap();
+        let syn = tx(&mut a, 0); let exp = if cap == 64 { 0 } else { 2 }; assert_eq!(syn.o.window_scale, Some(exp));
+        let mut opts = vec![2, 4, 0, 128]; if off { opts.extend_from_slice(&[1, 3, 3, exp]); }
+        let mut raw = [0; 64]; let n = wire::encode(ip(tuple()), syn.h, &opts, b"", &mut raw).unwrap();
+        let mut b = Connection::passive(reverse(tuple()), cfg, 900, 10, &seg_a(&raw[..n])).unwrap();
+        assert_eq!(del_p(&mut b, &mut a, 20).o.window_scale, off.then_some(exp));
+        deliver(&mut a, &mut b, 30); assert_eq!((a.scaling, b.scaling), (off, off));
+        let (bef, sh, nx, ak) = ((a.scaling, a.local_scale, a.peer_scale), if off { exp } else { 0 }, a.receive.next(), a.snd_una);
+        for (i, pl) in [b"x".as_slice(), b"".as_slice()].into_iter().enumerate() {
+            let n = wire::encode(ip(reverse(tuple())), hdr_b(s_u(nx, i as u32), ak.0, SYN | ACK, 7), &[1, 3, 3, 14], pl, &mut raw).unwrap();
+            raw[13] = ACK; raw[16..18].fill(0); let s = wire::checksum(ip(reverse(tuple())), &raw[..n]).unwrap();
+            raw[16..18].copy_from_slice(&s.to_be_bytes()); a.input(40 + i as u64, &seg_b(&raw[..n])).unwrap();
+            assert_eq!(((a.scaling, a.local_scale, a.peer_scale), a.snd_wnd), (bef, 7u32 << sh));
         }
+        inject(&mut a, 42, s_add(nx, 1), ak, ACK, 9, b""); assert_eq!(a.snd_wnd, 9u32 << sh); a.immediate_ack();
+        let (ew, prom) = (if off { ((cap - 1) >> sh).min(65535) as u16 } else { (cap.min(65535) - 1) as u16 }, a.advertised_edge);
+        let s = tx(&mut a, 43); assert_eq!((s.h.window, s.o.window_scale), (ew, None));
+        if !off { assert_eq!(a.advertised_edge, prom); }
     }
 }
 
@@ -11227,24 +7296,16 @@ fn window_scale_zero_offer_absence_and_non_syn_options() {
 //# have been in window for any <ACK> sent by the receiver.
 fn scaled_window_accepts_previously_promised_retracted_byte() {
     for iss in [100, u32::MAX - 4] {
-        let (_, mut b) = pair(config(65536, 1460), iss);
-        b.immediate_ack();
-        packet(&mut b, 40);
-        let (next, ack, promised) = (b.receive.next(), b.snd_una, b.advertised_edge);
-        assert_eq!(promised.distance_from(next), 65536);
-        inject(&mut b, 41, next, ack, ACK, 8192, b"a");
-        b.immediate_ack();
-        let _raw = packet(&mut b, 42); let seg = seg_b(&_raw);
-        assert_eq!(seg.header.window, 32767);
-        let encoded_edge = Seq(seg.header.acknowledgment).wrapping_add(u32::from(seg.header.window) << b.local_scale);
-        assert_eq!((encoded_edge, b.advertised_edge), (promised.wrapping_add(u32::MAX), promised));
-        inject(&mut b, 43, encoded_edge, ack, ACK, 8192, b"z");
-        assert_eq!((b.receive_used, b.receive.next()), (2, next.wrapping_add(1)));
-        inject(&mut b, 44, next.wrapping_add(1), ack, ACK, 8192, &[b'b'; 32767]);
-        inject(&mut b, 44, next.wrapping_add(32768), ack, ACK, 8192, &[b'c'; 32767]);
-        assert_eq!((b.receive.next(), b.receive_used, b.receive_window()), (promised, b.receive_capacity, 0));
+        let (_, mut b) = pair(config(65536, 1460), iss); b.immediate_ack(); packet(&mut b, 40);
+        let (nx, ak, prom) = (b.receive.next(), b.snd_una, b.advertised_edge); assert_eq!(prom.distance_from(nx), 65536);
+        inject(&mut b, 41, nx, ak, ACK, 8192, b"a"); b.immediate_ack(); let s = tx(&mut b, 42);
+        let ee = Seq(s.ack()).wrapping_add(u32::from(s.h.window) << b.local_scale);
+        assert_eq!((s.h.window, ee, b.advertised_edge), (32767, s_add(prom, u32::MAX), prom));
+        inject(&mut b, 43, ee, ak, ACK, 8192, b"z"); assert_eq!((b.receive_used, b.receive.next()), (2, s_add(nx, 1)));
+        inject(&mut b, 44, s_add(nx, 1), ak, ACK, 8192, &[b'b'; 32767]);
+        inject(&mut b, 44, s_add(nx, 32768), ak, ACK, 8192, &[b'c'; 32767]);
         let mut out = vec![0; 65536];
-        assert_eq!(b.read(&mut out), Ok(65536));
+        assert_eq!((b.receive.next(), b.receive_used, b.receive_window(), b.read(&mut out)), (prom, b.receive_capacity, 0, Ok(65536)));
         assert!(out[0] == b'a' && out[1..32768].iter().all(|&v| v == b'b') && out[32768..65535].iter().all(|&v| v == b'c') && out[65535] == b'z');
     }
 }
@@ -11258,25 +7319,15 @@ fn scaled_window_accepts_previously_promised_retracted_byte() {
 //# the left edge of the send window, i.e., SND.UNA is
 //# increased.
 fn timestamps_nonadvancing_echo_does_not_consume_ordinary_sample() {
-    for rack in [false, true] {
-        for echo in [2, u32::MAX] {
-            let cfg = ConnectionConfig { timestamps: true, rack, initial_window: InitialWindow::Iw10, ..sack_config(128) };
-            let (mut a, _) = pair(cfg, 100);
-            a.rtt = RttEstimator::new(1_000_000);
-            a.write(&[1; 256]).unwrap();
-            packet(&mut a, 2_000);
-            let second = Seq(seg_a(&packet(&mut a, 2_000)).header.sequence);
-            let (end, pending, una, next) = (a.snd_nxt, a.sample, a.snd_una, a.receive.next());
-            timestamp_input(&mut a, 2_500, next, una, ACK, Some((2, echo)), b"");
-            assert_eq!((a.sample, a.rtt.srtt()), (pending, None));
-            let mut options = vec![1, 1, 8, 10, 0, 0, 0, 3];
-            options.extend_from_slice(&echo.to_be_bytes());
-            options.extend_from_slice(&[1, 1, 5, 10]);
-            options.extend_from_slice(&second.0.to_be_bytes());
-            options.extend_from_slice(&end.0.to_be_bytes());
-            raw_in(&mut a, 3_000, hdr_b(next.0, una.0, ACK, 8192), &options, b"");
-            assert_eq!((a.snd_una, a.sample, a.rtt.srtt(), a.rack.ack_sample), (una, pending, rack.then_some(1_000), Some(1_000)));
-        }
+    for (rack, echo) in [(false, 2), (false, u32::MAX), (true, 2), (true, u32::MAX)] {
+        let (mut a, _) = pair(ConnectionConfig { timestamps: true, rack, initial_window: InitialWindow::Iw10, ..sack_config(128) }, 100);
+        a.rtt = RttEstimator::new(1_000_000); a.write(&[1; 256]).unwrap(); packet(&mut a, 2_000);
+        let s2 = tx(&mut a, 2_000).seq(); let (end, pend, una, nx) = (a.snd_nxt, a.sample, a.snd_una, a.receive.next());
+        timestamp_input(&mut a, 2_500, nx, una, ACK, Some((2, echo)), b""); assert_eq!((a.sample, a.rtt.srtt()), (pend, None));
+        let mut o = vec![1, 1, 8, 10, 0, 0, 0, 3]; o.extend_from_slice(&echo.to_be_bytes());
+        o.extend_from_slice(&[1, 1, 5, 10]); o.extend_from_slice(&s2.to_be_bytes()); o.extend_from_slice(&end.0.to_be_bytes());
+        raw_in(&mut a, 3_000, hdr_b(nx.0, una.0, ACK, 8192), &o, b"");
+        assert_eq!((a.snd_una, a.sample, a.rtt.srtt(), a.rack.ack_sample), (una, pend, rack.then_some(1_000), Some(1_000)));
     }
 }
 
@@ -11288,37 +7339,27 @@ fn timestamps_nonadvancing_echo_does_not_consume_ordinary_sample() {
 //# to the spirit of the history specified in [RFC6298].
 fn timestamps_bulk_flight_history_and_mixed_rack_samples() {
     for rack in [false, true] {
-        let cfg = ConnectionConfig { timestamps: true, rack, initial_window: InitialWindow::Iw10, ..sack_config(128) };
-        let (mut a, _) = pair(cfg, 100);
-        a.rtt = RttEstimator::new(1_000_000);
-        let mut expected = RttEstimator::new(1_000_000);
-        for round in 0..4u64 {
-            let (sent, latency) = (2_000_000 + round * 2_000_000, if round < 2 { 100_000 } else { 200_000 });
+        let (mut a, _) = pair(ConnectionConfig { timestamps: true, rack, initial_window: InitialWindow::Iw10, ..sack_config(128) }, 100);
+        a.rtt = RttEstimator::new(1_000_000); let mut exp = RttEstimator::new(1_000_000);
+        for rd in 0..4u64 {
+            let (sent, lat) = (2_000_000 + rd * 2_000_000, if rd < 2 { 100_000 } else { 200_000 });
             a.write(&[1; 8 * 116]).unwrap();
-            let ends: Vec<_> = (0..8).map(|_| {
-                let _raw = packet(&mut a, sent); let seg = seg_a(&_raw);
-                assert_eq!(seg.payload.len(), 116);
-                Seq(seg.header.sequence).wrapping_add(116)
-            }).collect();
-            let (pending, next, una) = (a.sample, a.receive.next(), a.snd_una);
+            let ends: Vec<_> = (0..8).map(|_| { let s = tx(&mut a, sent); assert_eq!(s.len(), 116); Seq(s.seq()).wrapping_add(116) }).collect();
+            let (pend, nx, una) = (a.sample, a.receive.next(), a.snd_una);
             if rack {
-                expected.sample(latency);
+                exp.sample(lat);
                 for end in &ends {
-                    let mut options = vec![1, 1, 8, 10];
-                    options.extend_from_slice(&((sent / 1000) as u32).to_be_bytes());
-                    options.extend_from_slice(&u32::MAX.to_be_bytes());
-                    options.extend_from_slice(&[1, 1, 5, 10]);
-                    options.extend_from_slice(&ends[0].wrapping_add(0u32.wrapping_sub(116)).0.to_be_bytes());
-                    options.extend_from_slice(&end.0.to_be_bytes());
-                    raw_in(&mut a, sent + latency, hdr_b(next.0, una.0, ACK, 8192), &options, b"");
-                    assert_eq!((a.rtt.srtt(), a.rtt.variance(), a.rtt.rto(), a.sample), (expected.srtt(), expected.variance(), expected.rto(), pending));
+                    let mut o = vec![1, 1, 8, 10]; o.extend_from_slice(&((sent / 1000) as u32).to_be_bytes()); o.extend_from_slice(&u32::MAX.to_be_bytes());
+                    o.extend_from_slice(&[1, 1, 5, 10]); o.extend_from_slice(&s_u(ends[0], 0u32.wrapping_sub(116)).to_be_bytes()); o.extend_from_slice(&end.0.to_be_bytes());
+                    raw_in(&mut a, sent + lat, hdr_b(nx.0, una.0, ACK, 8192), &o, b"");
+                    assert_eq!((a.rtt.srtt(), a.rtt.variance(), a.rtt.rto(), a.sample), (exp.srtt(), exp.variance(), exp.rto(), pend));
                 }
             }
             for (i, end) in ends.into_iter().enumerate() {
-                let tick = (sent / 1000) as u32;
-                timestamp_input(&mut a, sent + latency + 1000 + i as u64, next, end, ACK, Some((tick, tick)), b"");
-                if i == 0 && !rack { expected.sample(latency + 1000); }
-                assert_eq!((a.sample, a.rtt.srtt(), a.rtt.variance(), a.rtt.rto()), (None, expected.srtt(), expected.variance(), expected.rto()));
+                let tk = (sent / 1000) as u32;
+                timestamp_input(&mut a, sent + lat + 1000 + i as u64, nx, end, ACK, Some((tk, tk)), b"");
+                if i == 0 && !rack { exp.sample(lat + 1000); }
+                assert_eq!((a.sample, a.rtt.srtt(), a.rtt.variance(), a.rtt.rto()), (None, exp.srtt(), exp.variance(), exp.rto()));
             }
             assert_eq!(a.send.len(), 0);
         }
@@ -11339,49 +7380,32 @@ fn timestamps_bulk_flight_history_and_mixed_rack_samples() {
 //# take many RTT samples per window of data to avoid aliasing effects in the estimated
 //# RTT.
 fn rtt_cadence_continuous_delayed_stretched_and_same_tick() {
-    for width in [8usize, 64] {
-        for timestamps in [false, true] {
-            for &forge in if timestamps { &[0u32, 1, 0x8000_0000, 0x4000_0000][..] } else { &[0][..] } {
+    for w in [8usize, 64] {
+        for ts in [false, true] {
+            for &fg in if ts { &[0u32, 1, 0x8000_0000, 0x4000_0000][..] } else { &[0][..] } {
                 for rack in [false, true] {
-                    for batch in [1usize, 2, 8] {
+                    for bat in [1usize, 2, 8] {
                         for step in [100u64, 1_000, 10_000] {
-                            let cfg = ConnectionConfig { timestamps, rack, nagle: false, initial_window: InitialWindow::Iw10, ..sack_config(128) };
-                            let (mut a, _) = pair(cfg, u32::MAX - 100);
-                            a.timestamp_offset = u32::MAX - 2000;
-                            a.rtt = RttEstimator::new(1_000_000);
-                            let (mut expected, mut expected_local) = (RttEstimator::new(1_000_000), RttEstimator::new(1_000_000));
-                            a.rtt_sample_after = 0;
-                            let mut flight = alloc::collections::VecDeque::new();
-                            let send_one = |a: &mut Connection, sent| {
-                                a.write(b"x").unwrap();
-                                let _raw = packet(a, sent); let seg = seg_a(&_raw);
-                                assert_eq!(seg.payload, b"x");
-                                (Seq(seg.header.sequence).wrapping_add(1), sent, seg.options.timestamps.map(|ts| ts.0))
-                            };
-                            for i in 0..width { flight.push_back(send_one(&mut a, 2_000_000 + i as u64 * step)); }
-                            for group in 0..width * 8 / batch {
-                                let delivered: Vec<_> = (0..batch).map(|_| flight.pop_front().unwrap()).collect();
-                                let &(ack, sent, echo) = delivered.last().unwrap();
-                                let (now, next) = (sent + width as u64 * step, a.receive.next());
-                                if timestamps {
-                                    if forge != 0 {
-                                        assert!(a.sample.is_none_or(|(end, s)| !ack.at_or_after(end) || echo.unwrap().wrapping_add(forge) != a.timestamp_value(s)));
-                                    }
-                                    timestamp_input(&mut a, now, next, ack, ACK, Some((now as u32 / 1000, echo.unwrap().wrapping_add(forge))), b"");
-                                } else {
-                                    inject(&mut a, now, next, ack, ACK, 8192, b"");
+                            let (mut a, _) = pair(ConnectionConfig { timestamps: ts, rack, nagle: false, initial_window: InitialWindow::Iw10, ..sack_config(128) }, u32::MAX - 100);
+                            (a.timestamp_offset, a.rtt, a.rtt_sample_after) = (u32::MAX - 2000, RttEstimator::new(1_000_000), 0);
+                            let (mut exp, mut expl, mut fl) = (RttEstimator::new(1_000_000), RttEstimator::new(1_000_000), alloc::collections::VecDeque::new());
+                            let one = |a: &mut Connection, t| { let s = send_w(a, t, b"x"); assert_eq!(&s.p[..], b"x"); (Seq(s.seq()).wrapping_add(1), t, s.o.timestamps.map(|v| v.0)) };
+                            for i in 0..w { fl.push_back(one(&mut a, 2_000_000 + i as u64 * step)); }
+                            for g in 0..w * 8 / bat {
+                                let del: Vec<_> = (0..bat).map(|_| fl.pop_front().unwrap()).collect();
+                                let &(ak, sent, ec) = del.last().unwrap(); let (now, nx) = (sent + w as u64 * step, a.receive.next());
+                                if ts {
+                                    if fg != 0 { assert!(a.sample.is_none_or(|(e, s)| !ak.at_or_after(e) || ec.unwrap().wrapping_add(fg) != a.timestamp_value(s))); }
+                                    timestamp_input(&mut a, now, nx, ak, ACK, Some((now as u32 / 1000, ec.unwrap().wrapping_add(fg))), b"");
+                                } else { inject(&mut a, now, nx, ak, ACK, 8192, b""); }
+                                if g * bat % w == 0 {
+                                    let (_, s0, e0) = del[0];
+                                    exp.sample(now - if !ts || (fg == 0 && e0 == ec) { s0 } else { sent });
+                                    if fg != 0 { expl.sample(w as u64 * step); }
                                 }
-                                if group * batch % width == 0 {
-                                    let (_, first_sent, first_echo) = delivered[0];
-                                    let rttm = !timestamps || (forge == 0 && first_echo == echo);
-                                    expected.sample(now - if rttm { first_sent } else { sent });
-                                    if forge != 0 { expected_local.sample(width as u64 * step); }
-                                }
-                                assert_eq!((a.rtt.srtt(), a.rtt.variance(), a.rtt.rto()), (expected.srtt(), expected.variance(), expected.rto()), "TS={timestamps} RACK={rack} batch={batch} step={step}");
-                                if forge != 0 {
-                                    assert_eq!((a.rtt.srtt(), a.rtt.variance(), a.rtt.rto()), (expected_local.srtt(), expected_local.variance(), expected_local.rto()), "forge={forge} RACK={rack} width={width} batch={batch} step={step}");
-                                }
-                                for i in 0..delivered.len() { flight.push_back(send_one(&mut a, now + i as u64 * step)); }
+                                assert_eq!((a.rtt.srtt(), a.rtt.variance(), a.rtt.rto()), (exp.srtt(), exp.variance(), exp.rto()));
+                                if fg != 0 { assert_eq!((a.rtt.srtt(), a.rtt.variance(), a.rtt.rto()), (expl.srtt(), expl.variance(), expl.rto())); }
+                                for i in 0..del.len() { fl.push_back(one(&mut a, now + i as u64 * step)); }
                             }
                         }
                     }
@@ -11392,75 +7416,44 @@ fn rtt_cadence_continuous_delayed_stretched_and_same_tick() {
 }
 
 #[test]
-fn rtt_cadence_invalid_echo_ledger_fallback_and_karn_counts() {
+fn rtt_cadence_invalid_echo_and_tsecr_rto_collapse() {
     for rack in [false, true] {
         let cfg = ConnectionConfig { timestamps: true, rack, nagle: false, initial_window: InitialWindow::Iw10, ..sack_config(128) };
-        let (mut a, _) = pair(cfg.clone(), u32::MAX - 100);
-        a.timestamp_offset = u32::MAX - 2000;
-        a.rtt = RttEstimator::new(1_000_000);
-        a.rtt_sample_after = 0;
-        a.write(&[1; 232]).unwrap();
-        packet(&mut a, 2_000_000);
-        let first = a.snd_nxt;
-        packet(&mut a, 2_000_000);
-        let (end, next, echo) = (a.snd_nxt, a.receive.next(), a.timestamp_value(2_000_000));
-        timestamp_input(&mut a, 2_100_000, next, first, ACK, Some((3000, echo.wrapping_sub(1))), b"");
+        let (mut a, _) = pair(cfg.clone(), u32::MAX - 100); (a.timestamp_offset, a.rtt, a.rtt_sample_after) = (u32::MAX - 2000, RttEstimator::new(1_000_000), 0);
+        a.write(&[1; 232]).unwrap(); packet(&mut a, 2_000_000); let f1 = a.snd_nxt; packet(&mut a, 2_000_000);
+        let (end, nx, ec) = (a.snd_nxt, a.receive.next(), a.timestamp_value(2_000_000));
+        timestamp_input(&mut a, 2_100_000, nx, f1, ACK, Some((3000, ec.wrapping_sub(1))), b"");
         assert_eq!((a.rtt.srtt(), a.rtt.variance(), a.rtt.rto(), a.sample), (Some(100_000), 50_000, 1_000_000, None));
-        timestamp_input(&mut a, 2_100_000, next, end, ACK, Some((3000, echo)), b"");
+        timestamp_input(&mut a, 2_100_000, nx, end, ACK, Some((3000, ec)), b"");
         assert_eq!((a.rtt.srtt(), a.rtt.variance(), a.rtt.rto()), (Some(100_000), 50_000, 1_000_000));
-
-        let (mut a, _) = pair(cfg, 100);
-        a.rtt = RttEstimator::new(1_000_000);
-        a.rtt_sample_after = 0;
-        a.write(b"lost").unwrap();
-        packet(&mut a, 2_000_000);
-        a.timeout(3_000_000).unwrap();
-        packet(&mut a, 3_000_000);
-        let (end, next, echo) = (a.snd_nxt, a.receive.next(), a.timestamp_value(3_000_000));
-        timestamp_input(&mut a, 3_100_000, next, end, ACK, Some((4000, echo)), b"");
-        assert_eq!((a.rtt.srtt(), a.rtt.variance()), (Some(100_000), 50_000));
-        a.write(b"fresh").unwrap();
-        packet(&mut a, 3_100_000);
-        let (end, echo) = (a.snd_nxt, a.timestamp_value(3_100_000));
-        timestamp_input(&mut a, 3_200_000, next, end, ACK, Some((4000, echo)), b"");
-        assert_eq!((a.rtt.srtt(), a.rtt.variance()), (Some(100_000), 37_500));
+        let (mut a, _) = pair(cfg, 100); (a.rtt, a.rtt_sample_after) = (RttEstimator::new(1_000_000), 0);
+        send_w(&mut a, 2_000_000, b"lost"); a.timeout(3_000_000).unwrap(); packet(&mut a, 3_000_000);
+        let (end, nx, ec) = (a.snd_nxt, a.receive.next(), a.timestamp_value(3_000_000));
+        timestamp_input(&mut a, 3_100_000, nx, end, ACK, Some((4000, ec)), b""); assert_eq!((a.rtt.srtt(), a.rtt.variance()), (Some(100_000), 50_000));
+        send_w(&mut a, 3_100_000, b"fresh"); let (end, ec) = (a.snd_nxt, a.timestamp_value(3_100_000));
+        timestamp_input(&mut a, 3_200_000, nx, end, ACK, Some((4000, ec)), b""); assert_eq!((a.rtt.srtt(), a.rtt.variance()), (Some(100_000), 37_500));
+    }
+    for ts in [false, true] {
+        let (mut a, _) = pair(cfg_with(1024, 128, |c| { c.timestamps = ts; c.nagle = false; }), 10);
+        a.rtt = RttEstimator::new(1_000_000); send_w(&mut a, 1_000_000, b"first");
+        let (nx, ak, ec) = (a.receive.next(), a.snd_nxt, a.timestamp_value(1_000_000));
+        timestamp_input(&mut a, 1_100_000, nx, ak, ACK, ts.then_some((5, ec)), b""); assert_eq!(a.rtt.srtt(), Some(100_000));
+        let rto = a.rtt.rto(); send_w(&mut a, 2_000_000, b"lost");
+        a.timeout(2_000_000 + rto).unwrap(); packet(&mut a, 2_000_000 + rto);
+        let sent = 2_000_000 + 3 * rto; a.timeout(sent).unwrap(); packet(&mut a, sent); assert_eq!(a.rtt.rto(), 4 * rto);
+        let (ak, ec) = (a.snd_nxt, a.timestamp_value(sent));
+        timestamp_input(&mut a, sent + 100_000, nx, ak, ACK, ts.then_some((6, ec)), b""); assert_eq!(a.snd_una, ak);
+        if ts { let mut e = RttEstimator::new(1_000_000); e.sample(100_000); e.sample(100_000); assert!(a.rtt.rto() == e.rto() && a.rtt.rto() < 4 * rto); }
+        else { assert_eq!(a.rtt.rto(), 4 * rto); }
     }
 }
 
-fn timestamp_input(
-    c: &mut Connection,
-    now: u64,
-    sequence: Seq,
-    acknowledgment: Seq,
-    flags: u8,
-    ts: Option<(u32, u32)>,
-    payload: &[u8],
-) {
-    let mut options = [1, 1, 8, 10, 0, 0, 0, 0, 0, 0, 0, 0];
-    if let Some((value, echo)) = ts {
-        options[4..8].copy_from_slice(&value.to_be_bytes());
-        options[8..].copy_from_slice(&echo.to_be_bytes());
-    }
-    let mut bytes = vec![0; 32 + payload.len()];
-    let ip = ip(reverse(c.tuple));
-    let n = wire::encode(
-        ip,
-        Header {
-            source_port: c.tuple.remote.port(),
-            destination_port: c.tuple.local.port(),
-            sequence: sequence.0,
-            acknowledgment: acknowledgment.0,
-            flags,
-            window: 1024,
-            urgent_pointer: 0,
-        },
-        if ts.is_some() { &options } else { &[] },
-        payload,
-        &mut bytes,
-    )
-    .unwrap();
-    c.input(now, &wire::parse(ip, &bytes[..n]).unwrap())
-        .unwrap();
+fn timestamp_input(c: &mut Connection, now: u64, sequence: Seq, acknowledgment: Seq, flags: u8, ts: Option<(u32, u32)>, payload: &[u8]) {
+    let mut o = [1, 1, 8, 10, 0, 0, 0, 0, 0, 0, 0, 0];
+    if let Some((v, e)) = ts { o[4..8].copy_from_slice(&v.to_be_bytes()); o[8..].copy_from_slice(&e.to_be_bytes()); }
+    let (mut b, m) = (vec![0; 32 + payload.len()], ip(reverse(c.tuple)));
+    let n = wire::encode(m, Header { source_port: c.tuple.remote.port(), destination_port: c.tuple.local.port(), sequence: sequence.0, acknowledgment: acknowledgment.0, flags, window: 1024, urgent_pointer: 0 }, if ts.is_some() { &o } else { &[] }, payload, &mut b).unwrap();
+    c.input(now, &wire::parse(m, &b[..n]).unwrap()).unwrap();
 }
 
 #[test]
@@ -11502,28 +7495,17 @@ fn timestamp_input(
 //# TSval timestamps sent on <SYN> and <SYN,ACK> segments are used to
 //# initialize PAWS.
 fn timestamps_negotiate_fallback_and_atomic_output() {
-    for active_ts in [false, true] {
-        for passive_ts in [false, true] {
-            let (mut ac, mut bc) = (config(1024, 128), config(1024, 128));
-            (ac.timestamps, bc.timestamps) = (active_ts, passive_ts);
-            let mut a = Connection::active(tuple(), ac, 10, 1_000).unwrap();
-            let syn_bytes = packet(&mut a, 2_000);
-            let syn = seg_a(&syn_bytes);
-            assert_eq!(syn.options.timestamps, active_ts.then_some((2, 0)));
-            let mut b = Connection::passive(reverse(tuple()), bc, 20, 3_000, &syn).unwrap();
-            let old = (b.now, b.snd_nxt, b.last_ack_sent, b.ts_recent, b.sample, b.next_deadline());
-            small_tx(&mut b, 4_000, 23);
-            assert_eq!((b.now, b.snd_nxt, b.last_ack_sent, b.ts_recent, b.sample, b.next_deadline()), old);
-            assert_eq!(seg_b(&deliver(&mut b, &mut a, 4_000)).options.timestamps, (active_ts && passive_ts).then_some((4, 2)));
-            assert_eq!(seg_a(&deliver(&mut a, &mut b, 5_000)).options.timestamps, (active_ts && passive_ts).then_some((5, 4)));
-            assert_eq!((b.state, a.timestamps, b.timestamps), (State::Established, active_ts && passive_ts, active_ts && passive_ts));
-            b.write(b"hello").unwrap();
-            assert_eq!(seg_b(&deliver(&mut b, &mut a, 6_000)).options.timestamps.is_some(), a.timestamps);
-        }
+    for (at, pt) in [(false, false), (false, true), (true, false), (true, true)] {
+        let mut a = Connection::active(tuple(), cfg_with(1024, 128, |c| c.timestamps = at), 10, 1_000).unwrap();
+        let syn = tx(&mut a, 2_000); assert_eq!(syn.o.timestamps, at.then_some((2, 0)));
+        let mut b = Connection::passive(reverse(tuple()), cfg_with(1024, 128, |c| c.timestamps = pt), 20, 3_000, &seg_a(&syn.raw)).unwrap();
+        small_noop(&mut b, 4_000, 23, |b| (b.now, b.snd_nxt, b.last_ack_sent, b.ts_recent, b.sample, b.next_deadline()));
+        assert_eq!(del_p(&mut b, &mut a, 4_000).o.timestamps, (at && pt).then_some((4, 2)));
+        assert_eq!(del_p(&mut a, &mut b, 5_000).o.timestamps, (at && pt).then_some((5, 4)));
+        assert_eq!((b.state, a.timestamps, b.timestamps), (State::Established, at && pt, at && pt));
+        b.write(b"hello").unwrap(); assert_eq!(del_p(&mut b, &mut a, 6_000).o.timestamps.is_some(), a.timestamps);
     }
-    let mut cfg = config(1024, 128);
-    (cfg.timestamps, cfg.send_ip_payload_limit) = (true, 39);
-    assert!(matches!(Connection::active(tuple(), cfg, 0, 0), Err(Error::InvalidArgument)));
+    assert!(matches!(Connection::active(tuple(), cfg_with(1024, 128, |c| { c.timestamps = true; c.send_ip_payload_limit = 39; }), 0, 0), Err(Error::InvalidArgument)));
 }
 
 #[test]
@@ -11659,40 +7641,23 @@ fn timestamps_negotiate_fallback_and_atomic_output() {
 //# regardless of the failure of the timestamp check, and rule R3 updates
 //# TS.Recent with the TSval from the new segment.
 fn timestamps_paws_echo_order_wrap_idle_and_rst_exemption() {
-    for granularity in [TimestampGranularity::Milliseconds, TimestampGranularity::Microseconds] {
-        let mut cfg = config(1024, 128);
-        (cfg.timestamps, cfg.timestamp_granularity) = (true, granularity);
-        let (mut a, _) = pair(cfg.clone(), 10);
-        (a.ts_recent, a.ts_latest) = (u32::MAX - 2, u32::MAX - 2);
-        let (next, ack) = (a.receive.next(), a.snd_nxt);
-        timestamp_input(&mut a, 1_000, next, ack, ACK, None, b"missing");
-        assert_eq!((a.receive.next(), a.ack_pending), (next, false));
-        timestamp_input(&mut a, 2_000, next, ack, ACK, Some((u32::MAX - 3, 0)), b"stale");
-        assert_eq!((a.receive.next(), a.ack_pending), (next, true));
-        packet(&mut a, 2_000);
-        timestamp_input(&mut a, 3_000, next, ack, ACK, Some((u32::MAX - 1, 0)), b"a");
-        timestamp_input(&mut a, 4_000, next.wrapping_add(1), ack, ACK, Some((1, 0)), b"b");
-        assert_eq!(a.ts_recent, u32::MAX - 1);
-        a.immediate_ack();
-        assert_eq!((seg_a(&packet(&mut a, 4_000)).options.timestamps, a.last_ack_sent), (Some((granularity.tick(4_000) as u32, u32::MAX - 1)), next.wrapping_add(2)));
-        timestamp_input(&mut a, 5_000, next.wrapping_add(3), ack, ACK, Some((4, 0)), b"d");
-        assert_eq!(a.ts_recent, u32::MAX - 1);
-        packet(&mut a, 5_000);
-        timestamp_input(&mut a, 6_000, next.wrapping_add(2), ack, ACK, Some((3, 0)), b"c");
-        assert_eq!((a.ts_recent, a.receive.next()), (3, next.wrapping_add(4)));
-        packet(&mut a, 6_000);
-        timestamp_input(&mut a, 6_000 + PAWS_RECENT_EXPIRY_US - 1, next.wrapping_add(4), ack, ACK, Some((2, 0)), b"stale");
-        assert_eq!((a.receive.next(), a.ts_recent), (next.wrapping_add(4), 3));
+    for gr in [TimestampGranularity::Milliseconds, TimestampGranularity::Microseconds] {
+        let cfg = cfg_with(1024, 128, |c| { c.timestamps = true; c.timestamp_granularity = gr; });
+        let (mut a, _) = pair(cfg.clone(), 10); (a.ts_recent, a.ts_latest) = (u32::MAX - 2, u32::MAX - 2);
+        let (nx, ak) = (a.receive.next(), a.snd_nxt);
+        timestamp_input(&mut a, 1_000, nx, ak, ACK, None, b"missing"); assert_eq!((a.receive.next(), a.ack_pending), (nx, false));
+        timestamp_input(&mut a, 2_000, nx, ak, ACK, Some((u32::MAX - 3, 0)), b"stale"); assert_eq!((a.receive.next(), a.ack_pending), (nx, true)); packet(&mut a, 2_000);
+        timestamp_input(&mut a, 3_000, nx, ak, ACK, Some((u32::MAX - 1, 0)), b"a");
+        timestamp_input(&mut a, 4_000, s_add(nx, 1), ak, ACK, Some((1, 0)), b"b"); assert_eq!(a.ts_recent, u32::MAX - 1);
+        a.immediate_ack(); assert_eq!((tx(&mut a, 4_000).o.timestamps, a.last_ack_sent), (Some((gr.tick(4_000) as u32, u32::MAX - 1)), s_add(nx, 2)));
+        timestamp_input(&mut a, 5_000, s_add(nx, 3), ak, ACK, Some((4, 0)), b"d"); assert_eq!(a.ts_recent, u32::MAX - 1); packet(&mut a, 5_000);
+        timestamp_input(&mut a, 6_000, s_add(nx, 2), ak, ACK, Some((3, 0)), b"c"); assert_eq!((a.ts_recent, a.receive.next()), (3, s_add(nx, 4))); packet(&mut a, 6_000);
+        timestamp_input(&mut a, 6_000 + PAWS_RECENT_EXPIRY_US - 1, s_add(nx, 4), ak, ACK, Some((2, 0)), b"stale"); assert_eq!((a.receive.next(), a.ts_recent), (s_add(nx, 4), 3));
         let idle = 6_000 + PAWS_RECENT_EXPIRY_US;
-        timestamp_input(&mut a, idle, next.wrapping_add(4), ack, ACK, Some((0x8000_0003, 0)), b"e");
-        assert_eq!((a.ts_recent, a.receive.next()), (0x8000_0003, next.wrapping_add(5)));
-        let recent = a.ts_recent;
-        timestamp_input(&mut a, idle + 1, next.wrapping_add(5), ack, RST, Some((0, 0)), b"");
-        assert_eq!((a.state, a.ts_recent), (State::Closed, recent));
-        let (mut a, _) = pair(cfg, 10);
-        let (next, ack) = (a.receive.next(), a.snd_nxt);
-        timestamp_input(&mut a, 40, next, ack, RST, None, b"");
-        assert_eq!(a.state, State::Closed);
+        timestamp_input(&mut a, idle, s_add(nx, 4), ak, ACK, Some((0x8000_0003, 0)), b"e"); assert_eq!((a.ts_recent, a.receive.next()), (0x8000_0003, s_add(nx, 5)));
+        let rec = a.ts_recent; timestamp_input(&mut a, idle + 1, s_add(nx, 5), ak, RST, Some((0, 0)), b""); assert_eq!((a.state, a.ts_recent), (State::Closed, rec));
+        let (mut a, _) = pair(cfg, 10); let (nx, ak) = (a.receive.next(), a.snd_nxt);
+        timestamp_input(&mut a, 40, nx, ak, RST, None, b""); assert_eq!(a.state, State::Closed);
     }
 }
 
@@ -11717,64 +7682,20 @@ fn timestamps_paws_echo_order_wrap_idle_and_rst_exemption() {
 //# to update the RTT estimator, an implementation SHOULD try to adhere
 //# to the spirit of the history specified in [RFC6298].
 fn timestamps_rtt_validated_echo_and_karn() {
-    let mut cfg = config(1024, 128);
-    (cfg.timestamps, cfg.nagle) = (true, false);
+    let cfg = cfg_with(1024, 128, |c| { c.timestamps = true; c.nagle = false; });
     for echo in [2000, 1999, 0, u32::MAX, 200_000] {
-        let (mut a, _) = pair(cfg.clone(), 10);
-        a.rtt = RttEstimator::new(1_000_000);
-        a.write(b"sample").unwrap();
-        packet(&mut a, 2_000_000);
-        assert!(a.sample.is_some());
-        let (next, ack) = (a.receive.next(), a.snd_nxt);
-        timestamp_input(&mut a, 2_600_000, next, ack, ACK, Some((5, echo)), b"");
+        let (mut a, _) = pair(cfg.clone(), 10); a.rtt = RttEstimator::new(1_000_000); send_w(&mut a, 2_000_000, b"sample");
+        assert!(a.sample.is_some()); let (nx, ak) = (a.receive.next(), a.snd_nxt);
+        timestamp_input(&mut a, 2_600_000, nx, ak, ACK, Some((5, echo)), b"");
         assert_eq!((a.rtt.srtt(), a.rtt.variance(), a.rtt.rto(), a.sample), (Some(600_000), 300_000, 1_800_000, None));
     }
     for (echo, rtt) in [(3000, Some(600_000)), (2000, Some(1_600_000)), (0, None), (u32::MAX, None)] {
-        let (mut a, _) = pair(cfg.clone(), 10);
-        a.rtt = RttEstimator::new(1_000_000);
-        a.rtt_sample_after = 0;
-        a.write(b"lost").unwrap();
-        packet(&mut a, 2_000_000);
-        a.timeout(3_000_000).unwrap();
-        assert_eq!((seg_a(&packet(&mut a, 3_000_000)).options.timestamps.unwrap().0, a.sample), (3000, None));
-        let (rto, next, ack) = (a.rtt.rto(), a.receive.next(), a.snd_nxt);
-        timestamp_input(&mut a, 3_600_000, next, ack, ACK, Some((6, echo)), b"");
+        let (mut a, _) = pair(cfg.clone(), 10); (a.rtt, a.rtt_sample_after) = (RttEstimator::new(1_000_000), 0);
+        send_w(&mut a, 2_000_000, b"lost"); a.timeout(3_000_000).unwrap();
+        assert_eq!((tx(&mut a, 3_000_000).o.timestamps.unwrap().0, a.sample), (3000, None));
+        let (rto, nx, ak) = (a.rtt.rto(), a.receive.next(), a.snd_nxt);
+        timestamp_input(&mut a, 3_600_000, nx, ak, ACK, Some((6, echo)), b"");
         assert_eq!((a.rtt.srtt(), a.rtt.rto()), (rtt, rtt.map_or(rto, |r| 3 * r)));
-    }
-}
-
-#[test]
-fn rto_collapses_on_tsecr_of_acked_retransmission() {
-    for timestamps in [false, true] {
-        let mut cfg = config(1024, 128);
-        (cfg.timestamps, cfg.nagle) = (timestamps, false);
-        let (mut a, _) = pair(cfg, 10);
-        a.rtt = RttEstimator::new(1_000_000);
-        a.write(b"first").unwrap();
-        packet(&mut a, 1_000_000);
-        let (next, ack, echo) = (a.receive.next(), a.snd_nxt, a.timestamp_value(1_000_000));
-        timestamp_input(&mut a, 1_100_000, next, ack, ACK, timestamps.then_some((5, echo)), b"");
-        assert_eq!(a.rtt.srtt(), Some(100_000));
-        let rto = a.rtt.rto();
-        a.write(b"lost").unwrap();
-        packet(&mut a, 2_000_000);
-        a.timeout(2_000_000 + rto).unwrap();
-        packet(&mut a, 2_000_000 + rto);
-        let sent = 2_000_000 + 3 * rto;
-        a.timeout(sent).unwrap();
-        packet(&mut a, sent);
-        assert_eq!(a.rtt.rto(), 4 * rto);
-        let (ack, echo) = (a.snd_nxt, a.timestamp_value(sent));
-        timestamp_input(&mut a, sent + 100_000, next, ack, ACK, timestamps.then_some((6, echo)), b"");
-        assert_eq!(a.snd_una, ack);
-        if timestamps {
-            let mut expected = RttEstimator::new(1_000_000);
-            expected.sample(100_000);
-            expected.sample(100_000);
-            assert!(a.rtt.rto() == expected.rto() && a.rtt.rto() < 4 * rto);
-        } else {
-            assert_eq!(a.rtt.rto(), 4 * rto);
-        }
     }
 }
 
@@ -11810,47 +7731,17 @@ fn rto_collapses_on_tsecr_of_acked_retransmission() {
 //# frequency in the range 1 ms to 1 sec per tick.
 fn timestamps_ip_budget_data_fin_keepalive_and_clock_wrap() {
     for v6 in [false, true] {
-        let mut cfg = config(1024, 128);
-        (cfg.timestamps, cfg.send_ip_payload_limit, cfg.nagle) = (true, 40, false);
-        cfg.keepalive = Some(KeepaliveConfig { idle_us: 100_000, ..KeepaliveConfig::default() });
+        let cfg = cfg_with(1024, 128, |c| { (c.timestamps, c.send_ip_payload_limit, c.nagle) = (true, 40, false); c.keepalive = Some(KeepaliveConfig { idle_us: 100_000, ..KeepaliveConfig::default() }); });
         let t = if v6 { Tuple { local: "[2001:db8::1]:1000".parse().unwrap(), remote: "[2001:db8::2]:2000".parse().unwrap() } } else { tuple() };
-        let now = (u32::MAX as u64) * 1000;
-        let mut a = Connection::active(t, cfg.clone(), 10, now).unwrap();
-        let syn = packet(&mut a, now);
-        assert_eq!(syn.len(), 40);
+        let now = (u32::MAX as u64) * 1000; let mut a = Connection::active(t, cfg.clone(), 10, now).unwrap();
+        let syn = packet(&mut a, now); assert_eq!(syn.len(), 40);
         let mut b = Connection::passive(reverse(t), cfg, 20, now, &wire::parse(ip(t), &syn).unwrap()).unwrap();
-        deliver(&mut b, &mut a, now + 1_000);
-        assert_eq!(wire::parse(ip(t), &deliver(&mut a, &mut b, now + 2_000)).unwrap().options.timestamps.unwrap().0, 1);
-        a.write(b"12345678").unwrap();
-        let before = (a.now, a.snd_nxt, a.last_ack_sent, a.sample);
-        small_tx(&mut a, now + 3_000, 39);
-        assert_eq!((a.now, a.snd_nxt, a.last_ack_sent, a.sample), before);
-        assert_eq!(deliver(&mut a, &mut b, now + 3_000).len(), 40);
-        b.immediate_ack();
-        deliver(&mut b, &mut a, now + 4_000);
-        a.timeout(now + 104_000).unwrap();
-        assert_eq!(packet(&mut a, now + 104_000).len(), 32);
-        a.shutdown().unwrap();
-        let fin = packet(&mut a, now + 105_000);
-        assert!(fin.len() == 32 && wire::parse(ip(t), &fin).unwrap().header.flags & FIN != 0);
+        deliver(&mut b, &mut a, now + 1_000); assert_eq!(del_p(&mut a, &mut b, now + 2_000).o.timestamps.unwrap().0, 1);
+        a.write(b"12345678").unwrap(); small_noop(&mut a, now + 3_000, 39, |a| (a.now, a.snd_nxt, a.last_ack_sent, a.sample));
+        assert_eq!(deliver(&mut a, &mut b, now + 3_000).len(), 40); b.immediate_ack(); deliver(&mut b, &mut a, now + 4_000);
+        a.timeout(now + 104_000).unwrap(); assert_eq!(packet(&mut a, now + 104_000).len(), 32);
+        a.shutdown().unwrap(); let fin = tx(&mut a, now + 105_000); assert!(fin.raw.len() == 32 && fin.flags() & FIN != 0);
     }
-}
-
-#[test]
-fn time_wait_iss_projection_is_strict_serial_and_secret_candidate_dependent() {
-    let (mut a, _) = pair(config(1024, 128), 10);
-    for frontier in [0, 1, 0x7fff_ffff, 0x8000_0000, u32::MAX] {
-        a.snd_nxt = Seq(frontier);
-        for candidate in [0, 1, 12345, 0x7fff_ffff, 0x8000_0000, u32::MAX] {
-            let iss = a.reuse_iss(candidate);
-            assert!(Seq(iss).after(Seq(frontier)));
-            if Seq(candidate).after(Seq(frontier)) {
-                assert_eq!(iss, candidate);
-            }
-        }
-    }
-    a.snd_nxt = Seq(100_000);
-    assert_ne!(a.reuse_iss(1), a.reuse_iss(2));
 }
 #[test]
 //= https://www.rfc-editor.org/rfc/rfc7323#section-3.2
@@ -11867,55 +7758,16 @@ fn time_wait_iss_projection_is_strict_serial_and_secret_candidate_dependent() {
 //# because of a user abort, and Snd.TS.OK is set, then a Timestamps
 //# option SHOULD be included in the <RST>.
 fn timestamps_lower_mss_probe_garbage_keepalive_abort_and_simultaneous_open() {
-    let mut cfg = config(1024, 128);
-    (cfg.timestamps, cfg.nagle) = (true, false);
+    let cfg = cfg_with(1024, 128, |c| { c.timestamps = true; c.nagle = false; });
+    let (mut a, _) = pair(cfg.clone(), 10); a.lower_mss(64).unwrap(); assert_eq!((a.mss, send_w(&mut a, 1_000, &[1; 100]).raw.len()), (52, 84));
+    (a.probe_pending, a.snd_wnd) = (true, 0); let pr = tx(&mut a, 2_000); assert!(pr.raw.len() == 33 && pr.o.timestamps.is_some());
     let (mut a, _) = pair(cfg.clone(), 10);
-    a.lower_mss(64).unwrap();
-    assert_eq!(a.mss, 52);
-    a.write(&[1; 100]).unwrap();
-    assert_eq!(packet(&mut a, 1_000).len(), 84);
-    (a.probe_pending, a.snd_wnd) = (true, 0);
-    let probe = packet(&mut a, 2_000);
-    assert!(probe.len() == 33 && seg_a(&probe).options.timestamps.is_some());
-    let (mut a, _) = pair(cfg.clone(), 10);
-    a.cold.keepalive = Some(KeepaliveConfig { send_garbage: true, ..KeepaliveConfig::default() });
-    (a.has_keepalive, a.keepalive_pending) = (true, true);
-    assert_eq!(packet(&mut a, 1_000).len(), 33);
-    a.abort();
-    let _raw = packet(&mut a, 2_000); let reset = seg_a(&_raw);
-    assert!(reset.header.flags & RST != 0 && reset.options.timestamps.unwrap().0 == 2);
-
-    let mut a = Connection::active(tuple(), cfg.clone(), 10, 0).unwrap();
-    let mut b = Connection::active(reverse(tuple()), cfg, 20, 0).unwrap();
-    let (a_syn, b_syn) = (packet(&mut a, 1_000), packet(&mut b, 1_000));
-    a.input(2_000, &seg_b(&b_syn)).unwrap();
-    b.input(2_000, &seg_a(&a_syn)).unwrap();
-    let (a_sa, b_sa) = (packet(&mut a, 3_000), packet(&mut b, 3_000));
-    a.input(4_000, &seg_b(&b_sa)).unwrap();
-    b.input(4_000, &seg_a(&a_sa)).unwrap();
+    a.cold.keepalive = Some(KeepaliveConfig { send_garbage: true, ..KeepaliveConfig::default() }); (a.has_keepalive, a.keepalive_pending) = (true, true);
+    assert_eq!(packet(&mut a, 1_000).len(), 33); a.abort(); let r = tx(&mut a, 2_000); assert!(r.flags() & RST != 0 && r.o.timestamps.unwrap().0 == 2);
+    let (mut a, mut b) = (Connection::active(tuple(), cfg.clone(), 10, 0).unwrap(), Connection::active(reverse(tuple()), cfg, 20, 0).unwrap());
+    let (as1, bs1) = (tx(&mut a, 1_000), tx(&mut b, 1_000)); in_pkt(&mut a, 2_000, &bs1); in_pkt(&mut b, 2_000, &as1);
+    let (as2, bs2) = (tx(&mut a, 3_000), tx(&mut b, 3_000)); in_pkt(&mut a, 4_000, &bs2); in_pkt(&mut b, 4_000, &as2);
     assert_eq!((a.state, b.state, a.ts_recent, b.ts_recent), (State::Established, State::Established, 3, 3));
-}
-#[test]
-fn time_wait_timestamp_freshness_uses_latest_not_echo_and_handles_wrap() {
-    for granularity in [TimestampGranularity::Milliseconds, TimestampGranularity::Microseconds] {
-        let (mut a, _) = pair(ConnectionConfig { timestamp_granularity: granularity, ..config(1024, 128) }, 10);
-        a.time_wait();
-        (a.timestamps, a.ts_recent, a.ts_latest) = (true, 1, 9);
-        let mut syn = Segment {
-            header: hdr_b(1, 0, SYN, 1024),
-            options: wire::Options { timestamps: Some((8, 0)), ..wire::Options::default() },
-            raw_options: &[],
-            payload: &[],
-        };
-        assert!(!a.reuse_syn(40, &syn, true));
-        a.ts_latest = u32::MAX;
-        syn.options.timestamps = Some((0, 0));
-        assert!(a.reuse_syn(40, &syn, true));
-        syn.options.timestamps = Some((0x7fff_ffff, 0));
-        assert!(!a.reuse_syn(40, &syn, true));
-        a.timestamps = false;
-        assert!(a.reuse_syn(40, &syn, true) && !a.reuse_syn(40, &syn, false) && !a.reuse_syn(240_000_030, &syn, true));
-    }
 }
 #[test]
 //= https://www.rfc-editor.org/rfc/rfc6429#section-1
@@ -11932,55 +7784,44 @@ fn time_wait_timestamp_freshness_uses_latest_not_echo_and_handles_wrap() {
 //# As stated in [RFC1122], a TCP implementation MUST NOT close a connection
 //# merely because it seems to be stuck in the ZWP or persist condition.
 fn application_stall_bounds_responsive_persist_and_window_shrink() {
-    for window in [0, 3] {
-        for explicit in [false, true] {
-            let (mut a, _) = pair(config(64, 8), 100);
-            if explicit { a.set_application_timeout(Some(5_000_000)).unwrap(); }
-            a.write(b"abcdefgh").unwrap();
-            packet(&mut a, 40);
-            let una = a.snd_una;
-            ack_a(&mut a, 50, una, window);
-            let deadline = 30 + 5_000_000;
-            for now in [1_000_000, 2_000_000, 4_000_000, deadline - 1] {
-                a.timeout(now).unwrap();
-                a.transmit(now, &mut [0; 128]).unwrap();
-                ack_a(&mut a, now, una, window);
-                assert_eq!((a.user_deadline(), a.application_deadline(), a.state()), (None, explicit.then_some(deadline), State::Established));
-            }
-            a.timeout(deadline).unwrap();
-            if explicit {
-                assert_eq!((a.close_reason(), a.take_events().closed), (Some(CloseReason::TimedOut), Some(CloseReason::TimedOut)));
-            } else {
-                assert_eq!(a.state(), State::Established);
-            }
+    for (w, ex) in [(0, false), (0, true), (3, false), (3, true)] {
+        let (mut a, _) = pair(config(64, 8), 100); if ex { a.set_application_timeout(Some(5_000_000)).unwrap(); }
+        send_w(&mut a, 40, b"abcdefgh"); let una = a.snd_una; ack_a(&mut a, 50, una, w); let dl = 5_000_030;
+        for now in [1_000_000, 2_000_000, 4_000_000, dl - 1] {
+            a.timeout(now).unwrap(); a.transmit(now, &mut [0; 128]).unwrap(); ack_a(&mut a, now, una, w);
+            assert_eq!((a.user_deadline(), a.application_deadline(), a.state()), (None, ex.then_some(dl), State::Established));
         }
+        a.timeout(dl).unwrap();
+        if ex { assert_eq!((a.close_reason(), a.take_events().closed), (Some(CloseReason::TimedOut), Some(CloseReason::TimedOut))); }
+        else { assert_eq!(a.state(), State::Established); }
     }
 }
 
 #[test]
-fn application_progress_requires_cumulative_ack_not_output_or_window_feedback() {
+fn time_wait_reuse_and_application_progress() {
+    let (mut a, _) = pair(config(1024, 128), 10);
+    for fr in [0, 1, 0x7fff_ffff, 0x8000_0000, u32::MAX] {
+        a.snd_nxt = Seq(fr);
+        for c in [0, 1, 12345, 0x7fff_ffff, 0x8000_0000, u32::MAX] { let iss = a.reuse_iss(c); assert!(Seq(iss).after(Seq(fr)) && (!Seq(c).after(Seq(fr)) || iss == c)); }
+    }
+    a.snd_nxt = Seq(100_000); assert_ne!(a.reuse_iss(1), a.reuse_iss(2));
+    for gr in [TimestampGranularity::Milliseconds, TimestampGranularity::Microseconds] {
+        let (mut a, _) = pair(ConnectionConfig { timestamp_granularity: gr, ..config(1024, 128) }, 10);
+        a.time_wait(); (a.timestamps, a.ts_recent, a.ts_latest) = (true, 1, 9);
+        let mut syn = Segment { header: hdr_b(1, 0, SYN, 1024), options: wire::Options { timestamps: Some((8, 0)), ..wire::Options::default() }, raw_options: &[], payload: &[] };
+        assert!(!a.reuse_syn(40, &syn, true)); a.ts_latest = u32::MAX; syn.options.timestamps = Some((0, 0)); assert!(a.reuse_syn(40, &syn, true));
+        syn.options.timestamps = Some((0x7fff_ffff, 0)); assert!(!a.reuse_syn(40, &syn, true));
+        a.timestamps = false; assert!(a.reuse_syn(40, &syn, true) && !a.reuse_syn(40, &syn, false) && !a.reuse_syn(240_000_030, &syn, true));
+    }
     let (mut a, _) = pair(config(64, 8), 100);
-    assert_eq!(a.set_application_timeout(Some(0)), Err(Error::InvalidArgument));
-    a.set_application_timeout(Some(1_000)).unwrap();
-    a.write(b"abcdefgh").unwrap();
-    assert_eq!(a.application_deadline(), Some(1_030));
-    small_tx(&mut a, 100, 1);
-    assert_eq!((a.application_deadline(), a.acknowledged), (Some(1_030), 0));
-    packet(&mut a, 100);
-    assert_eq!(a.application_deadline(), Some(1_030));
-    let una = a.snd_una;
-    ack_a(&mut a, 200, una.wrapping_add(4), 64);
-    assert_eq!((a.acknowledged, a.application_deadline()), (4, Some(1_200)));
-    ack_a(&mut a, 300, una.wrapping_add(4), 0);
-    ack_a(&mut a, 400, una.wrapping_add(4), 64);
-    assert_eq!(a.application_deadline(), Some(1_200));
-    ack_a(&mut a, 500, una.wrapping_add(8), 64);
-    assert_eq!((a.application_deadline(), a.acknowledged), (None, 8));
-    a.timeout(2_000).unwrap();
-    a.write(b"new").unwrap();
-    assert_eq!(a.application_deadline(), Some(3_000));
-    a.set_application_timeout(None).unwrap();
-    assert_eq!((a.application_deadline(), a.user_deadline()), (None, Some(2_000 + a.user_timeout_us)));
+    assert_eq!(a.set_application_timeout(Some(0)), Err(Error::InvalidArgument)); a.set_application_timeout(Some(1_000)).unwrap();
+    a.write(b"abcdefgh").unwrap(); assert_eq!(a.application_deadline(), Some(1_030));
+    small_noop(&mut a, 100, 1, |a| (a.application_deadline(), a.acknowledged)); packet(&mut a, 100); assert_eq!(a.application_deadline(), Some(1_030));
+    let una = a.snd_una; ack_off(&mut a, 200, una, 4, 64); assert_eq!((a.acknowledged, a.application_deadline()), (4, Some(1_200)));
+    ack_off(&mut a, 300, una, 4, 0); ack_off(&mut a, 400, una, 4, 64); assert_eq!(a.application_deadline(), Some(1_200));
+    ack_off(&mut a, 500, una, 8, 64); assert_eq!((a.application_deadline(), a.acknowledged), (None, 8));
+    a.timeout(2_000).unwrap(); a.write(b"new").unwrap(); assert_eq!(a.application_deadline(), Some(3_000));
+    a.set_application_timeout(None).unwrap(); assert_eq!((a.application_deadline(), a.user_deadline()), (None, Some(2_000 + a.user_timeout_us)));
 }
 #[test]
 //= https://www.rfc-editor.org/rfc/rfc7323#section-2.3
@@ -11995,53 +7836,24 @@ fn application_progress_requires_cumulative_ack_not_output_or_window_feedback() 
 //= reason=Successful TS-bearing sequence-space bytes (including retransmitted copies and SYN/FIN) are transactionally limited by configured nonzero timestamp_bytes_per_tick <2^31. Exhaustion returns TimestampBudgetExceeded with caller time and protocol state unchanged; next tick resets credit. Boundary/wrap/output rollback tests verify the gate. Physical clock truth remains separately external.
 //# It MUST tick at least once for each 2^31 bytes sent.
 fn timestamp_contract_offset_budget_and_scale_diagnostic() {
-    for units in [0, 1_000, 1_000_001, u64::MAX] {
-        let mut cfg = config(64, 8);
-        cfg.timebase = CallerTimebase { units_per_second: units, ..CallerTimebase::default() };
-        assert!(matches!(Connection::active(tuple(), cfg, 100, 0), Err(Error::InvalidArgument)));
-    }
+    for u in [0, 1_000, 1_000_001, u64::MAX] { assert!(matches!(Connection::active(tuple(), cfg_with(64, 8, |c| c.timebase.units_per_second = u), 100, 0), Err(Error::InvalidArgument))); }
     let cfg = ConnectionConfig { timestamps: true, timestamp_bytes_per_tick: 8, ..config(64, 20) };
-    let mut a = Connection::active(tuple(), cfg.clone(), 100, 0).unwrap();
-    a.set_timestamp_offset(u32::MAX);
-    let mut bytes = packet(&mut a, 1_000);
-    let syn = seg_a(&bytes);
-    assert_eq!(syn.options.timestamps, Some((0, 0)));
-    let scale_byte = 20 + syn.raw_options.windows(3).position(|w| w[..2] == [3, 3]).unwrap() + 2;
-    let patch_scale = |bytes: &mut [u8], v: u8| {
-        bytes[scale_byte] = v;
-        bytes[16..18].fill(0);
-        let c = wire::checksum(ip(tuple()), bytes).unwrap();
-        bytes[16..18].copy_from_slice(&c.to_be_bytes());
-    };
-    patch_scale(&mut bytes, 15);
-    let syn = seg_a(&bytes);
-    assert_eq!((syn.options.window_scale, syn.options.invalid_window_scale), (Some(14), Some(15)));
-    let mut invalid = Connection::passive(reverse(tuple()), cfg.clone(), 800, 1_000, &syn).unwrap();
-    assert_eq!((invalid.peer_scale, invalid.take_events().invalid_window_scale), (14, Some(15)));
-    patch_scale(&mut bytes, 255);
-    let syn = seg_a(&bytes);
-    let mut b = Connection::passive(reverse(tuple()), cfg, 900, 1_000, &syn).unwrap();
-    b.set_timestamp_offset(42);
-    assert_eq!((b.peer_scale, b.take_events().invalid_window_scale), (14, Some(255)));
-    b.learn_syn(&syn, false);
-    assert_eq!(b.take_events().invalid_window_scale, None);
-    deliver(&mut b, &mut a, 2_000);
-    deliver(&mut a, &mut b, 2_000);
-    a.write(b"abcdefghijklmnop").unwrap();
-    let first = packet(&mut a, 3_000);
-    assert_eq!(seg_a(&first).options.timestamps.unwrap().0, 2);
-    let before = (a.now, a.snd_nxt, a.timestamp_bytes, a.sample, a.rto_deadline);
-    assert_eq!(a.transmit(3_000, &mut [0; 128]), Err(Error::TimestampBudgetExceeded));
-    assert_eq!((a.now, a.snd_nxt, a.timestamp_bytes, a.sample, a.rto_deadline), before);
-    b.input(3_500, &seg_a(&first)).unwrap();
-    b.immediate_ack();
-    deliver(&mut b, &mut a, 4_000);
-    assert_eq!(a.rtt.srtt(), Some(1_000));
-    assert!(a.transmit(4_000, &mut [0; 128]).unwrap().is_some());
-    let (now, resumed) = (a.now, a.now + (1u64 << 31) * 1_000);
-    a.update_time(resumed).unwrap();
-    assert_eq!((a.now, a.sample, a.last_timestamp_sent_at), (resumed, None, None));
-    assert_eq!(a.update_time(now - 1), Err(Error::TimeWentBackwards));
+    let mut a = Connection::active(tuple(), cfg.clone(), 100, 0).unwrap(); a.set_timestamp_offset(u32::MAX);
+    let mut raw = packet(&mut a, 1_000); let syn = seg_a(&raw); assert_eq!(syn.options.timestamps, Some((0, 0)));
+    let sb = 20 + syn.raw_options.windows(3).position(|w| w[..2] == [3, 3]).unwrap() + 2;
+    let patch = |b: &mut [u8], v: u8| { b[sb] = v; b[16..18].fill(0); let c = wire::checksum(ip(tuple()), b).unwrap(); b[16..18].copy_from_slice(&c.to_be_bytes()); };
+    patch(&mut raw, 15); let syn = seg_a(&raw); assert_eq!((syn.options.window_scale, syn.options.invalid_window_scale), (Some(14), Some(15)));
+    let mut inv = Connection::passive(reverse(tuple()), cfg.clone(), 800, 1_000, &syn).unwrap(); assert_eq!((inv.peer_scale, inv.take_events().invalid_window_scale), (14, Some(15)));
+    patch(&mut raw, 255); let syn = seg_a(&raw); let mut b = Connection::passive(reverse(tuple()), cfg, 900, 1_000, &syn).unwrap();
+    b.set_timestamp_offset(42); assert_eq!((b.peer_scale, b.take_events().invalid_window_scale), (14, Some(255)));
+    b.learn_syn(&syn, false); assert_eq!(b.take_events().invalid_window_scale, None); deliver(&mut b, &mut a, 2_000); deliver(&mut a, &mut b, 2_000);
+    let f1 = send_w(&mut a, 3_000, b"abcdefghijklmnop"); assert_eq!(f1.o.timestamps.unwrap().0, 2);
+    let bef = (a.now, a.snd_nxt, a.timestamp_bytes, a.sample, a.rto_deadline);
+    assert_eq!((a.transmit(3_000, &mut [0; 128]), (a.now, a.snd_nxt, a.timestamp_bytes, a.sample, a.rto_deadline)), (Err(Error::TimestampBudgetExceeded), bef));
+    in_pkt(&mut b, 3_500, &f1); b.immediate_ack(); deliver(&mut b, &mut a, 4_000);
+    assert!(a.rtt.srtt() == Some(1_000) && a.transmit(4_000, &mut [0; 128]).unwrap().is_some());
+    let (now, res) = (a.now, a.now + (1u64 << 31) * 1_000); a.update_time(res).unwrap();
+    assert_eq!((a.now, a.sample, a.last_timestamp_sent_at, a.update_time(now - 1)), (res, None, None, Err(Error::TimeWentBackwards)));
 }
 
 #[test]
@@ -12053,258 +7865,106 @@ fn timestamp_contract_offset_budget_and_scale_diagnostic() {
 fn timestamp_units_mixed_peer_echo_wrap_and_timebase() {
     use crate::{Endpoint, EndpointConfig};
     assert_eq!(ConnectionConfig::default().timestamp_granularity, TimestampGranularity::Milliseconds);
-    for granularity in [TimestampGranularity::Milliseconds, TimestampGranularity::Microseconds] {
-        for peer_granularity in [TimestampGranularity::Milliseconds, TimestampGranularity::Microseconds] {
-            let cfg = ConnectionConfig { timestamps: true, timestamp_granularity: granularity, nagle: false, ..config(256, 64) };
-            let peer_cfg = ConnectionConfig { timestamp_granularity: peer_granularity, ..cfg.clone() };
-            let now = u32::MAX as u64 * granularity.tick_us();
-            let mut a = Connection::active(tuple(), cfg.clone(), 100, now).unwrap();
-            a.set_timestamp_offset(42);
-            let syn_bytes = packet(&mut a, now);
-            let syn = seg_a(&syn_bytes);
-            assert_eq!(syn.options.timestamps, Some((41, 0)));
-            let mut b = Connection::passive(reverse(tuple()), peer_cfg, 900, now, &syn).unwrap();
-            b.set_timestamp_offset(u32::MAX);
-            let peer_value = (peer_granularity.tick(now + 1) as u32).wrapping_add(u32::MAX);
-            assert_eq!(seg_b(&deliver(&mut b, &mut a, now + 1)).options.timestamps, Some((peer_value, 41)));
-            assert_eq!(seg_a(&deliver(&mut a, &mut b, now + 2)).options.timestamps, Some((a.timestamp_value(now + 2), peer_value)));
+    for gr in [TimestampGranularity::Milliseconds, TimestampGranularity::Microseconds] {
+        for pgr in [TimestampGranularity::Milliseconds, TimestampGranularity::Microseconds] {
+            let cfg = ConnectionConfig { timestamps: true, timestamp_granularity: gr, nagle: false, ..config(256, 64) };
+            let now = u32::MAX as u64 * gr.tick_us();
+            let mut a = Connection::active(tuple(), cfg.clone(), 100, now).unwrap(); a.set_timestamp_offset(42);
+            let syn = tx(&mut a, now); assert_eq!(syn.o.timestamps, Some((41, 0)));
+            let mut b = Connection::passive(reverse(tuple()), ConnectionConfig { timestamp_granularity: pgr, ..cfg.clone() }, 900, now, &seg_a(&syn.raw)).unwrap();
+            b.set_timestamp_offset(u32::MAX); let pv = (pgr.tick(now + 1) as u32).wrapping_add(u32::MAX);
+            assert_eq!(del_p(&mut b, &mut a, now + 1).o.timestamps, Some((pv, 41)));
+            assert_eq!(del_p(&mut a, &mut b, now + 2).o.timestamps, Some((a.timestamp_value(now + 2), pv)));
             for c in [&mut a, &mut b] {
-                let old = c.timestamp_value(now + 2);
-                c.immediate_ack();
-                let _raw = packet(c, now + 3); let ts = seg_of(c, &_raw).options.timestamps.unwrap();
-                assert_eq!(ts.0.wrapping_sub(old), u32::from(c.config.timestamp_granularity == TimestampGranularity::Microseconds));
+                let old = c.timestamp_value(now + 2); c.immediate_ack();
+                assert_eq!(tx(c, now + 3).o.timestamps.unwrap().0.wrapping_sub(old), u32::from(c.config.timestamp_granularity == TimestampGranularity::Microseconds));
                 assert_eq!(c.timestamp_value(u64::MAX), (c.config.timestamp_granularity.tick(u64::MAX) as u32).wrapping_add(c.timestamp_offset));
             }
             (a.sample, a.last_timestamp_sent_at) = (Some((a.snd_nxt, now)), Some(now));
-            let half = (1u64 << 31) * granularity.tick_us();
-            a.update_time(now + half - granularity.tick_us()).unwrap();
-            assert!(a.sample.is_some());
-            a.update_time(now + half).unwrap();
-            assert_eq!((a.sample, a.last_timestamp_sent_at), (None, None));
+            let half = (1u64 << 31) * gr.tick_us();
+            a.update_time(now + half - gr.tick_us()).unwrap(); assert!(a.sample.is_some());
+            a.update_time(now + half).unwrap(); assert_eq!((a.sample, a.last_timestamp_sent_at), (None, None));
             let mut ep = Endpoint::new(EndpointConfig { connection: cfg, ..EndpointConfig::default() }, [1; 32], 0, |_| true).unwrap();
             assert_eq!(ep.on_timeout(half, 64), Err(crate::EndpointError::Connection(Error::AmbiguousTimeJump)));
-            ep.on_timeout(half - 1, 64).unwrap();
-            ep.on_timeout(half, 64).unwrap();
+            ep.on_timeout(half - 1, 64).unwrap(); ep.on_timeout(half, 64).unwrap();
         }
     }
 }
 
 #[test]
-fn timestamp_boundary_saturates_and_disabled_units_are_inert() {
-    for granularity in [TimestampGranularity::Milliseconds, TimestampGranularity::Microseconds] {
-        let mut cfg = ConnectionConfig { timestamps: true, timestamp_granularity: granularity, timestamp_bytes_per_tick: 1, ..config(64, 20) };
-        let mut a = Connection::active(tuple(), cfg.clone(), 100, u64::MAX).unwrap();
-        packet(&mut a, u64::MAX);
-        a.syn_pending = true;
-        assert_eq!(a.next_deadline(), Some(u64::MAX));
-        cfg.timestamps = false;
-        let (mut a, _) = pair(cfg.clone(), 100);
-        a.sample = Some((a.snd_nxt, 30));
-        a.update_time(30 + (1u64 << 31)).unwrap();
-        assert_eq!(a.sample, Some((a.snd_nxt, 30)));
-        let mut ep = crate::Endpoint::new(crate::EndpointConfig { connection: cfg, ..crate::EndpointConfig::default() }, [1; 32], 0, |_| true).unwrap();
-        ep.on_timeout(1u64 << 40, 64).unwrap();
-    }
-}
-
-#[test]
-fn timestamp_credit_clips_below_mss_and_defers_full_packet_fin() {
-    for granularity in [TimestampGranularity::Milliseconds, TimestampGranularity::Microseconds] {
-        for budget in [1, 8, 52] {
-            let cfg = ConnectionConfig { timestamps: true, timestamp_granularity: granularity, nagle: false, timestamp_bytes_per_tick: budget, ..config(256, 64) };
-            let (mut a, mut b) = pair(cfg, 100);
-            assert_eq!(a.mss, 52);
-            let data = [b'x'; 104];
-            a.write(&data).unwrap();
-            a.shutdown().unwrap();
-            let (start, mut received, mut now) = (a.snd_nxt, Vec::new(), 1_000);
+fn timestamp_credit_staleness_and_paws_expiry_matrix() {
+    for gr in [TimestampGranularity::Milliseconds, TimestampGranularity::Microseconds] {
+        let mut cfg = ConnectionConfig { timestamps: true, timestamp_granularity: gr, timestamp_bytes_per_tick: 1, ..config(64, 20) };
+        let mut a = Connection::active(tuple(), cfg.clone(), 100, u64::MAX).unwrap(); packet(&mut a, u64::MAX); a.syn_pending = true; assert_eq!(a.next_deadline(), Some(u64::MAX));
+        cfg.timestamps = false; let (mut a, _) = pair(cfg.clone(), 100); a.sample = Some((a.snd_nxt, 30)); a.update_time(30 + (1u64 << 31)).unwrap(); assert_eq!(a.sample, Some((a.snd_nxt, 30)));
+        crate::Endpoint::new(crate::EndpointConfig { connection: cfg, ..crate::EndpointConfig::default() }, [1; 32], 0, |_| true).unwrap().on_timeout(1u64 << 40, 64).unwrap();
+        for bud in [1, 8, 52] {
+            let (mut a, mut b) = pair(ConnectionConfig { timestamps: true, timestamp_granularity: gr, nagle: false, timestamp_bytes_per_tick: bud, ..config(256, 64) }, 100);
+            assert_eq!(a.mss, 52); let data = [b'x'; 104]; a.write(&data).unwrap(); a.shutdown().unwrap();
+            let (st, mut rec, mut now) = (a.snd_nxt, Vec::new(), 1_000);
             while a.fin_sequence.is_none() {
-                let before = (a.now, a.snd_nxt, a.timestamp_bytes, a.sample, a.rto_deadline);
-                small_tx(&mut a, now, 31);
-                assert_eq!((a.now, a.snd_nxt, a.timestamp_bytes, a.sample, a.rto_deadline), before);
-                let _raw = deliver(&mut a, &mut b, now); let seg = seg_a(&_raw);
-                let fin = seg.header.flags & FIN != 0;
-                assert!(seg.payload.len() as u32 + u32::from(fin) <= budget);
-                assert_eq!(seg.header.sequence, start.wrapping_add(received.len() as u32).0);
-                received.extend_from_slice(seg.payload);
-                if seg.payload.len() as u32 == budget { assert!(!fin); }
+                small_noop(&mut a, now, 31, |a| (a.now, a.snd_nxt, a.timestamp_bytes, a.sample, a.rto_deadline));
+                let s = del_p(&mut a, &mut b, now); let fin = s.flags() & FIN != 0;
+                assert!(s.len() as u32 + u32::from(fin) <= bud && s.seq() == s_u(st, rec.len() as u32) && !(s.len() as u32 == bud && fin));
+                rec.extend_from_slice(&s.p);
                 if !fin {
-                    assert_eq!(a.next_deadline(), Some(now + granularity.tick_us()));
-                    let before = (a.now, a.snd_nxt, a.sample, a.rto_deadline);
-                    assert_eq!(a.transmit(now, &mut [0; 256]), Err(Error::TimestampBudgetExceeded));
-                    assert_eq!((a.now, a.snd_nxt, a.sample, a.rto_deadline), before);
+                    let bef = (a.now, a.snd_nxt, a.sample, a.rto_deadline);
+                    assert_eq!((a.next_deadline(), a.transmit(now, &mut [0; 256]), (a.now, a.snd_nxt, a.sample, a.rto_deadline)), (Some(now + gr.tick_us()), Err(Error::TimestampBudgetExceeded), bef));
                 }
-                b.immediate_ack();
-                deliver(&mut b, &mut a, now + granularity.tick_us() / 10);
-                now += granularity.tick_us();
-                a.timeout(now).unwrap();
+                b.immediate_ack(); deliver(&mut b, &mut a, now + gr.tick_us() / 10); now += gr.tick_us(); a.timeout(now).unwrap();
                 assert!(a.next_deadline().is_none_or(|d| d > now) && now <= 106_000);
             }
-            assert_eq!((received.as_slice(), a.fin_sequence, a.state, a.rto_deadline), (&data[..], Some(start.wrapping_add(data.len() as u32)), State::FinWait2, None));
+            assert_eq!((rec.as_slice(), a.fin_sequence, a.state, a.rto_deadline), (&data[..], Some(s_add(st, data.len() as u32)), State::FinWait2, None));
             read_eq(&mut b, &data);
         }
-    }
-}
-
-#[test]
-fn timestamp_partial_credit_syn_fin_retransmit_and_zero_window_wakeup() {
-    for granularity in [TimestampGranularity::Milliseconds, TimestampGranularity::Microseconds] {
-        let cfg = ConnectionConfig { timestamps: true, timestamp_granularity: granularity, timestamp_bytes_per_tick: 8, nagle: false, ..config(256, 64) };
-        let (mut a, mut b) = pair(cfg, 100);
-        a.write(b"seven!!").unwrap();
-        deliver(&mut a, &mut b, 1_000);
-        a.write(b"tail").unwrap();
-        assert_eq!((seg_a(&packet(&mut a, 1_000)).payload, a.timestamp_bytes, a.next_deadline()), (&b"t"[..], 8, Some(1_000 + granularity.tick_us())));
-        let before = (a.now, a.snd_nxt, a.rto_deadline);
-        assert_eq!(a.transmit(1_000, &mut [0; 256]), Err(Error::TimestampBudgetExceeded));
-        assert_eq!((a.now, a.snd_nxt, a.rto_deadline), before);
-        a.snd_wnd = 0;
-        a.arm_work();
-        let loss = a.loss_timer;
-        a.timeout(2_000).unwrap();
-        assert!(a.loss_timer == loss && a.next_deadline().is_some_and(|d| d > 2_000));
-        no_tx(&mut a, 2_000);
-        a.snd_wnd = 256;
-        a.arm_work();
-        a.retx_pending = true;
-        let _raw = packet(&mut a, 2_000); let retry = seg_a(&_raw);
-        assert_eq!((retry.payload, a.timestamp_bytes, retry.header.sequence), (&b"seven!!"[..], 7, 101));
-
-        let cfg = ConnectionConfig { timestamps: true, timestamp_granularity: granularity, timestamp_bytes_per_tick: 1, ..config(64, 20) };
-        let mut c = Connection::active(tuple(), cfg, 100, 0).unwrap();
-        packet(&mut c, 0);
-        assert_eq!(c.timestamp_bytes, 1);
-        c.syn_pending = true;
-        assert_eq!((c.transmit(0, &mut [0; 256]), c.next_deadline()), (Err(Error::TimestampBudgetExceeded), Some(granularity.tick_us())));
-        c.timeout(1_000).unwrap();
-        assert_eq!(seg_a(&packet(&mut c, 1_000)).header.flags & SYN, SYN);
-    }
-}
-
-#[test]
-fn timestamp_staleness_is_exact_at_the_half_range_tick_boundary() {
-    let (mut a, _) = pair(ConnectionConfig { timestamps: true, timestamp_granularity: TimestampGranularity::Milliseconds, ..config(256, 64) }, 100);
-    a.write(b"old").unwrap();
-    packet(&mut a, 1_999);
-    let sample = a.sample;
-    assert!(sample.is_some());
-    let boundary = 1_999 + ((1u64 << 31) - 1) * 1_000;
-    a.update_time(boundary).unwrap();
-    assert_eq!(a.sample, sample);
-    a.update_time(boundary + 1).unwrap();
-    assert_eq!((a.sample, a.last_timestamp_sent_at), (None, None));
-}
-
-#[test]
-fn timestamp_stale_rtt_echo_cannot_alias_after_clock_recycle() {
-    for granularity in [TimestampGranularity::Milliseconds, TimestampGranularity::Microseconds] {
-        for timestamps in [false, true] {
-            let cfg = ConnectionConfig { timestamps, timestamp_granularity: granularity, sack: true, rack: true, ..config(256, 64) };
-            let (mut a, _) = pair(cfg, 100);
-            a.write(b"old").unwrap();
-            packet(&mut a, 1_000);
-            let (sample, srtt, deadline, end) = (a.sample, a.rtt.srtt(), a.rto_deadline, a.snd_nxt);
-            let after_recycle = 1_000 + (1u64 << 32) * if timestamps { granularity.tick_us() } else { 1_000 };
-            a.immediate_ack();
-            small_tx(&mut a, after_recycle, 19);
-            assert_eq!((a.now, a.sample, a.rto_deadline), (1_000, sample, deadline));
-            a.update_time(after_recycle).unwrap();
-            assert_eq!((a.sample, a.last_timestamp_sent_at, a.rack.valid(), a.rto_deadline, a.send.len()), (None, None, false, deadline, 3));
-            let (next, peer_value, echo) = (a.receive.next(), a.ts_recent, granularity.tick(1_000) as u32);
-            timestamp_input(&mut a, after_recycle, next, end, ACK, Some((peer_value, echo)), b"");
-            assert_eq!((a.snd_una, a.rtt.srtt(), a.send.len(), a.rto_deadline), (end, srtt, 0, None));
+        let (mut a, mut b) = pair(ConnectionConfig { timestamps: true, timestamp_granularity: gr, timestamp_bytes_per_tick: 8, nagle: false, ..config(256, 64) }, 100);
+        a.write(b"seven!!").unwrap(); deliver(&mut a, &mut b, 1_000);
+        assert_eq!((&send_w(&mut a, 1_000, b"tail").p[..], a.timestamp_bytes, a.next_deadline()), (&b"t"[..], 8, Some(1_000 + gr.tick_us())));
+        let bef = (a.now, a.snd_nxt, a.rto_deadline); assert_eq!((a.transmit(1_000, &mut [0; 256]), (a.now, a.snd_nxt, a.rto_deadline)), (Err(Error::TimestampBudgetExceeded), bef));
+        a.snd_wnd = 0; a.arm_work(); let loss = a.loss_timer; a.timeout(2_000).unwrap();
+        assert!(a.loss_timer == loss && a.next_deadline().is_some_and(|d| d > 2_000)); no_tx(&mut a, 2_000);
+        a.snd_wnd = 256; a.arm_work(); a.retx_pending = true; let r = tx(&mut a, 2_000);
+        assert_eq!((&r.p[..], a.timestamp_bytes, r.seq()), (&b"seven!!"[..], 7, 101));
+        let mut c = Connection::active(tuple(), ConnectionConfig { timestamps: true, timestamp_granularity: gr, timestamp_bytes_per_tick: 1, ..config(64, 20) }, 100, 0).unwrap();
+        packet(&mut c, 0); assert_eq!(c.timestamp_bytes, 1); c.syn_pending = true;
+        assert_eq!((c.transmit(0, &mut [0; 256]), c.next_deadline()), (Err(Error::TimestampBudgetExceeded), Some(gr.tick_us())));
+        c.timeout(1_000).unwrap(); assert_eq!(tx(&mut c, 1_000).flags() & SYN, SYN);
+        for ts in [false, true] {
+            let (mut a, _) = pair(ConnectionConfig { timestamps: ts, timestamp_granularity: gr, sack: true, rack: true, ..config(256, 64) }, 100);
+            send_w(&mut a, 1_000, b"old"); let (sm, sr, dl, end) = (a.sample, a.rtt.srtt(), a.rto_deadline, a.snd_nxt);
+            let rec = 1_000 + (1u64 << 32) * if ts { gr.tick_us() } else { 1_000 }; a.immediate_ack();
+            small_tx(&mut a, rec, 19); assert_eq!((a.now, a.sample, a.rto_deadline), (1_000, sm, dl));
+            a.update_time(rec).unwrap(); assert_eq!((a.sample, a.last_timestamp_sent_at, a.rack.valid(), a.rto_deadline, a.send.len()), (None, None, false, dl, 3));
+            let (nx, pv) = (a.receive.next(), a.ts_recent); timestamp_input(&mut a, rec, nx, end, ACK, Some((pv, gr.tick(1_000) as u32)), b"");
+            assert_eq!((a.snd_una, a.rtt.srtt(), a.send.len(), a.rto_deadline), (end, sr, 0, None));
         }
-    }
-}
-
-fn assert_timestamp_interop_on_serviced_clocks(
-    granularity: TimestampGranularity,
-    interval: Instant,
-    exchanges: u32,
-    accepted: bool,
-) {
-    use crate::{Endpoint, EndpointConfig};
-    let transfer = |from: &mut Endpoint, to: &mut Endpoint, now: Instant| {
-        let mut out = [0; 256];
-        let tx = from.poll_transmit(now, &mut out, 64).unwrap().packet.unwrap();
-        to.input(now, tx.ip, &out[..tx.len]).unwrap();
-        out[..tx.len].to_vec()
-    };
-    let cfg = EndpointConfig {
-        max_connections: 2,
-        connection: ConnectionConfig { timestamps: true, timestamp_granularity: granularity, nagle: false, ..config(256, 64) },
-        ..EndpointConfig::default()
-    };
-    let mut peer_cfg = cfg.clone();
-    peer_cfg.connection.timestamp_granularity = TimestampGranularity::Milliseconds;
-    let mut a = Endpoint::new(cfg, [1; 32], 0, |_| true).unwrap();
-    let mut b = Endpoint::new(peer_cfg, [2; 32], 0, |_| true).unwrap();
-    let listener = b.listen(tuple().remote, 1).unwrap();
-    let id = a.connect(0, tuple().local, tuple().remote).unwrap();
-    transfer(&mut a, &mut b, 0);
-    transfer(&mut b, &mut a, 10);
-    let handshake_ack = transfer(&mut a, &mut b, 20);
-    let peer = b.accept(listener).unwrap();
-    let mut previous_ts = seg_a(&handshake_ack).options.timestamps.unwrap().0;
-    let mut clock = 20;
-    for exchange in 1..=exchanges {
-        let now = 20 + interval * u64::from(exchange);
-        while clock < now {
-            clock = (clock + 600_000_000).min(now);
-            assert!(!a.on_timeout(clock, 64).unwrap() && !b.on_timeout(clock, 64).unwrap());
-        }
-        assert_eq!(a.write(id, b"x").unwrap(), 1);
-        let data_bytes = transfer(&mut a, &mut b, now);
-        let data = seg_a(&data_bytes);
-        let ts = data.options.timestamps.unwrap().0;
-        assert_eq!((data.payload, ts.wrapping_sub(previous_ts)), (&b"x"[..], (interval / granularity.tick_us()) as u32));
-        previous_ts = ts;
-        assert_eq!(b.readable_bytes(peer).unwrap(), usize::from(accepted));
-        if accepted { assert_eq!(b.read(peer, &mut [0; 1]).unwrap(), 1); }
-        let ack_time = now + 500_000;
-        b.on_timeout(ack_time, 64).unwrap();
-        let ack_bytes = transfer(&mut b, &mut a, ack_time);
-        let ack = seg_b(&ack_bytes);
-        assert_eq!((ack.payload.is_empty(), ack.header.flags & ACK, ack.header.acknowledgment), (true, ACK, data.header.sequence.wrapping_add(u32::from(accepted))));
-        assert_eq!(a.acknowledged(id).unwrap(), if accepted { u64::from(exchange) } else { 0 });
-        clock = ack_time;
-    }
-}
-
-#[test]
-fn timestamp_paws_expiry_boundary_preserves_tcp_validation_and_refresh() {
-    for granularity in [TimestampGranularity::Milliseconds, TimestampGranularity::Microseconds] {
-        for offset in [0, u32::MAX] {
-            for recent in [3u32, u32::MAX - 2] {
-                for age in [PAWS_RECENT_EXPIRY_US - 1, PAWS_RECENT_EXPIRY_US, PAWS_RECENT_EXPIRY_US + 1] {
-                    let (mut a, _) = pair(ConnectionConfig { timestamps: true, timestamp_granularity: granularity, ..config(256, 64) }, u32::MAX - 2);
-                    a.set_timestamp_offset(offset);
-                    (a.ts_recent, a.ts_latest, a.ts_recent_at) = (recent, recent, 123_456);
-                    let (now, next, ack, stale) = (a.ts_recent_at + age, a.receive.next(), a.snd_nxt, recent.wrapping_sub(4));
-                    let before = (a.ts_recent, a.ts_recent_at, a.ts_latest);
-                    timestamp_input(&mut a, now, next.wrapping_add(10_000), ack, ACK, Some((stale, 0)), b"x");
-                    assert_eq!((a.receive.next(), (a.ts_recent, a.ts_recent_at, a.ts_latest)), (next, before));
-                    for invalid_ack in [ack.wrapping_add(1), a.snd_una.wrapping_add(0u32.wrapping_sub(a.max_snd_wnd)).wrapping_add(u32::MAX)] {
-                        timestamp_input(&mut a, now, next, invalid_ack, ACK, Some((stale, 0)), b"x");
-                        assert_eq!((a.receive.next(), (a.ts_recent, a.ts_recent_at, a.ts_latest)), (next, before));
-                    }
-                    timestamp_input(&mut a, now, next, ack, ACK, None, b"x");
-                    assert_eq!(a.receive.next(), next);
-                    a.immediate_ack();
-                    assert_eq!(seg_a(&packet(&mut a, now)).options.timestamps.unwrap(), (a.timestamp_value(now), recent));
-                    assert_eq!((a.ts_recent, a.ts_recent_at, a.ts_latest), before);
-                    timestamp_input(&mut a, now, next, ack, ACK, Some((stale, 0)), b"x");
-                    if age < PAWS_RECENT_EXPIRY_US {
-                        assert_eq!((a.receive.next(), (a.ts_recent, a.ts_recent_at, a.ts_latest)), (next, before));
-                    } else {
-                        assert_eq!((a.receive.next(), (a.ts_recent, a.ts_recent_at, a.ts_latest)), (next.wrapping_add(1), (stale, now, stale)));
-                        timestamp_input(&mut a, now + 1, next.wrapping_add(1), ack, ACK, Some((stale.wrapping_sub(1), 0)), b"y");
-                        assert_eq!((a.receive.next(), (a.ts_recent, a.ts_recent_at, a.ts_latest)), (next.wrapping_add(1), (stale, now, stale)));
-                    }
+        for (off, rec) in [(0, 3u32), (0, u32::MAX - 2), (u32::MAX, 3), (u32::MAX, u32::MAX - 2)] {
+            for age in [PAWS_RECENT_EXPIRY_US - 1, PAWS_RECENT_EXPIRY_US, PAWS_RECENT_EXPIRY_US + 1] {
+                let (mut a, _) = pair(ConnectionConfig { timestamps: true, timestamp_granularity: gr, ..config(256, 64) }, u32::MAX - 2);
+                a.set_timestamp_offset(off); (a.ts_recent, a.ts_latest, a.ts_recent_at) = (rec, rec, 123_456);
+                let (now, nx, ak, stale, bef) = (123_456 + age, a.receive.next(), a.snd_nxt, rec.wrapping_sub(4), (rec, 123_456, rec));
+                timestamp_input(&mut a, now, s_add(nx, 10_000), ak, ACK, Some((stale, 0)), b"x");
+                assert_eq!((a.receive.next(), (a.ts_recent, a.ts_recent_at, a.ts_latest)), (nx, bef));
+                for bad in [s_add(ak, 1), s_add(a.snd_una, 0u32.wrapping_sub(a.max_snd_wnd)).wrapping_add(u32::MAX)] {
+                    timestamp_input(&mut a, now, nx, bad, ACK, Some((stale, 0)), b"x"); assert_eq!((a.receive.next(), (a.ts_recent, a.ts_recent_at, a.ts_latest)), (nx, bef));
+                }
+                timestamp_input(&mut a, now, nx, ak, ACK, None, b"x"); assert_eq!(a.receive.next(), nx); a.immediate_ack();
+                assert_eq!((tx(&mut a, now).o.timestamps.unwrap(), (a.ts_recent, a.ts_recent_at, a.ts_latest)), ((a.timestamp_value(now), rec), bef));
+                timestamp_input(&mut a, now, nx, ak, ACK, Some((stale, 0)), b"x");
+                if age < PAWS_RECENT_EXPIRY_US { assert_eq!((a.receive.next(), (a.ts_recent, a.ts_recent_at, a.ts_latest)), (nx, bef)); }
+                else {
+                    assert_eq!((a.receive.next(), (a.ts_recent, a.ts_recent_at, a.ts_latest)), (s_add(nx, 1), (stale, now, stale)));
+                    timestamp_input(&mut a, now + 1, s_add(nx, 1), ak, ACK, Some((stale.wrapping_sub(1), 0)), b"y");
+                    assert_eq!((a.receive.next(), (a.ts_recent, a.ts_recent_at, a.ts_latest)), (s_add(nx, 1), (stale, now, stale)));
                 }
             }
         }
     }
+    let (mut a, _) = pair(ConnectionConfig { timestamps: true, timestamp_granularity: TimestampGranularity::Milliseconds, ..config(256, 64) }, 100);
+    send_w(&mut a, 1_999, b"old"); let sm = a.sample; assert!(sm.is_some());
+    let bnd = 1_999 + ((1u64 << 31) - 1) * 1_000;
+    a.update_time(bnd).unwrap(); assert_eq!(a.sample, sm);
+    a.update_time(bnd + 1).unwrap(); assert_eq!((a.sample, a.last_timestamp_sent_at), (None, None));
 }
 
 #[test]
@@ -12318,88 +7978,56 @@ fn timestamp_paws_expiry_boundary_preserves_tcp_validation_and_refresh() {
 //# bytes must be at least two windows.
 fn timestamp_fixed_tick_preserves_small_window_network_rate_and_local_rtt() {
     let (mut a, mut b) = pair(ConnectionConfig { timestamps: true, nagle: false, receive_capacity: 1, ..config(256, 64) }, 100);
-    let (mut expected_rtt, mut values) = (a.rtt.clone(), Vec::new());
+    let (mut er, mut vs) = (a.rtt.clone(), Vec::new());
     for now in [100, 110] {
-        assert_eq!(a.snd_wnd, 1);
-        a.write(b"x").unwrap();
-        let _raw = deliver(&mut a, &mut b, now); let seg = seg_a(&_raw);
-        assert_eq!(seg.payload, b"x");
-        values.push(seg.options.timestamps.unwrap().0);
-        assert_eq!(b.read(&mut [0; 1]).unwrap(), 1);
-        b.immediate_ack();
-        deliver(&mut b, &mut a, now + 10);
-        expected_rtt.sample(10);
-        assert_eq!((a.send.len(), a.rtt.srtt(), a.rtt.variance(), a.rtt.rto()), (0, expected_rtt.srtt(), expected_rtt.variance(), expected_rtt.rto()));
+        assert_eq!(a.snd_wnd, 1); a.write(b"x").unwrap(); let s = del_p(&mut a, &mut b, now);
+        assert_eq!(&s.p[..], b"x"); vs.push(s.o.timestamps.unwrap().0);
+        assert_eq!(b.read(&mut [0; 1]).unwrap(), 1); b.immediate_ack(); deliver(&mut b, &mut a, now + 10); er.sample(10);
+        assert_eq!((a.send.len(), a.rtt.srtt(), a.rtt.variance(), a.rtt.rto()), (0, er.srtt(), er.variance(), er.rto()));
     }
-    assert_eq!(values[0], values[1]);
+    assert_eq!(vs[0], vs[1]);
 }
 
 #[test]
-fn timestamp_mixed_units_idle_half_range_resumes_after_paws_expiry() {
-    let m = 60_000_000;
-    assert_timestamp_interop_on_serviced_clocks(TimestampGranularity::Microseconds, 30 * m, 1, true);
-    assert_timestamp_interop_on_serviced_clocks(TimestampGranularity::Microseconds, 40 * m, 1, true);
-    assert_timestamp_interop_on_serviced_clocks(ConnectionConfig::default().timestamp_granularity, 40 * m, 1, true);
-}
-
-#[test]
-fn timestamp_mixed_units_real_data_refreshes_recent_over_sixty_minutes() {
-    assert_timestamp_interop_on_serviced_clocks(TimestampGranularity::Microseconds, 20 * 60_000_000, 3, true);
-}
-
-#[test]
-fn timestamp_long_idle_connections_resume_on_serviced_endpoint_clock() {
+fn timestamp_mixed_units_and_long_idle_endpoint_interop() {
     use crate::{Endpoint, EndpointConfig};
-    let transfer = |from: &mut Endpoint, to: &mut Endpoint, now: Instant| {
-        let mut out = [0; 256];
-        let tx = from.poll_transmit(now, &mut out, 64).unwrap().packet.unwrap();
-        to.input(now, tx.ip, &out[..tx.len]).unwrap();
+    let xfer = |f: &mut Endpoint, t: &mut Endpoint, now: Instant| {
+        let mut out = [0; 256]; let p = f.poll_transmit(now, &mut out, 64).unwrap().packet.unwrap();
+        t.input(now, p.ip, &out[..p.len]).unwrap(); out[..p.len].to_vec()
     };
-    for granularity in [TimestampGranularity::Milliseconds, TimestampGranularity::Microseconds] {
-        for negotiated in [false, true] {
-            let cfg = EndpointConfig {
-                max_connections: 2,
-                connection: ConnectionConfig { timestamps: true, timestamp_granularity: granularity, ..config(256, 64) },
-                ..EndpointConfig::default()
-            };
-            let mut peer_cfg = cfg.clone();
-            (peer_cfg.connection.timestamps, peer_cfg.connection.timestamp_granularity) = (negotiated, TimestampGranularity::Milliseconds);
-            let mut a = Endpoint::new(cfg, [1; 32], 0, |_| true).unwrap();
-            let mut b = Endpoint::new(peer_cfg, [2; 32], 0, |_| true).unwrap();
-            let listener = b.listen(tuple().remote, 1).unwrap();
-            let id = a.connect(0, tuple().local, tuple().remote).unwrap();
-            transfer(&mut a, &mut b, 0);
-            transfer(&mut b, &mut a, 10);
-            transfer(&mut a, &mut b, 20);
-            let peer = b.accept(listener).unwrap();
-            assert_eq!(a.next_deadline(), None);
-            let (day, step, mut clock) = (86_400_000_000, (1u64 << 30) * granularity.tick_us(), 20u64);
-            while clock < 26 * day {
-                clock = clock.saturating_add(step).min(26 * day);
-                assert!(!a.on_timeout(clock, 64).unwrap() && !b.on_timeout(clock, 64).unwrap());
-            }
-            assert_eq!(a.write(id, b"resumed").unwrap(), 7);
-            transfer(&mut a, &mut b, 26 * day);
-            let mut read = [0; 7];
-            assert_eq!(b.read(peer, &mut read).unwrap(), 7);
-            assert_eq!(&read, b"resumed");
-            b.on_timeout(26 * day + 500_000, 64).unwrap();
-            transfer(&mut b, &mut a, 26 * day + 500_000);
-            assert_eq!(a.acknowledged(id).unwrap(), 7);
-            clock = 26 * day + 500_000;
-            while clock < 52 * day {
-                clock = clock.saturating_add(step).min(52 * day);
-                a.on_timeout(clock, 64).unwrap();
-                b.on_timeout(clock, 64).unwrap();
-            }
-            a.abort(id).unwrap();
-            a.release(id).unwrap();
-            transfer(&mut a, &mut b, 52 * day);
-            assert_eq!(b.state(peer).unwrap(), State::Closed);
-            a.on_timeout(52 * day + 240_000_000, 64).unwrap();
-            a.poll_transmit(52 * day + 240_000_000, &mut [0; 256], 64).unwrap();
-            assert!(!a.connection_exists(id));
+    let ep_pair = |gr, peer_ts| {
+        let cfg = EndpointConfig { max_connections: 2, connection: ConnectionConfig { timestamps: true, timestamp_granularity: gr, nagle: false, ..config(256, 64) }, ..EndpointConfig::default() };
+        let mut pcfg = cfg.clone(); (pcfg.connection.timestamps, pcfg.connection.timestamp_granularity) = (peer_ts, TimestampGranularity::Milliseconds);
+        let (mut a, mut b) = (Endpoint::new(cfg, [1; 32], 0, |_| true).unwrap(), Endpoint::new(pcfg, [2; 32], 0, |_| true).unwrap());
+        let l = b.listen(tuple().remote, 1).unwrap(); let id = a.connect(0, tuple().local, tuple().remote).unwrap();
+        xfer(&mut a, &mut b, 0); xfer(&mut b, &mut a, 10); let hs = xfer(&mut a, &mut b, 20);
+        let peer = b.accept(l).unwrap(); (a, b, id, peer, hs)
+    };
+    let m = 60_000_000;
+    for (gr, iv, ex) in [(TimestampGranularity::Microseconds, 30 * m, 1u32), (TimestampGranularity::Microseconds, 40 * m, 1), (ConnectionConfig::default().timestamp_granularity, 40 * m, 1), (TimestampGranularity::Microseconds, 20 * m, 3)] {
+        let (mut a, mut b, id, peer, hs) = ep_pair(gr, true);
+        let (mut prev, mut clk) = (seg_a(&hs).options.timestamps.unwrap().0, 20u64);
+        for k in 1..=ex {
+            let now = 20 + iv * u64::from(k);
+            while clk < now { clk = (clk + 600_000_000).min(now); assert!(!a.on_timeout(clk, 64).unwrap() && !b.on_timeout(clk, 64).unwrap()); }
+            assert_eq!(a.write(id, b"x").unwrap(), 1); let raw = xfer(&mut a, &mut b, now); let d = seg_a(&raw);
+            let ts = d.options.timestamps.unwrap().0; assert_eq!((d.payload, ts.wrapping_sub(prev)), (&b"x"[..], (iv / gr.tick_us()) as u32));
+            prev = ts; assert_eq!((b.readable_bytes(peer).unwrap(), b.read(peer, &mut [0; 1]).unwrap()), (1, 1));
+            let at = now + 500_000; b.on_timeout(at, 64).unwrap(); let raw_a = xfer(&mut b, &mut a, at); let ak = seg_b(&raw_a);
+            assert_eq!((ak.payload.is_empty(), ak.header.flags & ACK, ak.header.acknowledgment, a.acknowledged(id).unwrap()), (true, ACK, d.header.sequence.wrapping_add(1), u64::from(k)));
+            clk = at;
         }
+    }
+    for (gr, neg) in [(TimestampGranularity::Milliseconds, false), (TimestampGranularity::Milliseconds, true), (TimestampGranularity::Microseconds, false), (TimestampGranularity::Microseconds, true)] {
+        let (mut a, mut b, id, peer, _) = ep_pair(gr, neg); assert_eq!(a.next_deadline(), None);
+        let (day, step, mut clk) = (86_400_000_000, (1u64 << 30) * gr.tick_us(), 20u64);
+        while clk < 26 * day { clk = clk.saturating_add(step).min(26 * day); assert!(!a.on_timeout(clk, 64).unwrap() && !b.on_timeout(clk, 64).unwrap()); }
+        assert_eq!(a.write(id, b"resumed").unwrap(), 7); xfer(&mut a, &mut b, 26 * day);
+        let mut rd = [0; 7]; assert_eq!((b.read(peer, &mut rd).unwrap(), &rd), (7, b"resumed"));
+        b.on_timeout(26 * day + 500_000, 64).unwrap(); xfer(&mut b, &mut a, 26 * day + 500_000); assert_eq!(a.acknowledged(id).unwrap(), 7);
+        clk = 26 * day + 500_000; while clk < 52 * day { clk = clk.saturating_add(step).min(52 * day); a.on_timeout(clk, 64).unwrap(); b.on_timeout(clk, 64).unwrap(); }
+        a.abort(id).unwrap(); a.release(id).unwrap(); xfer(&mut a, &mut b, 52 * day); assert_eq!(b.state(peer).unwrap(), State::Closed);
+        a.on_timeout(52 * day + 240_000_000, 64).unwrap(); a.poll_transmit(52 * day + 240_000_000, &mut [0; 256], 64).unwrap(); assert!(!a.connection_exists(id));
     }
 }
 
@@ -12414,57 +8042,27 @@ fn timestamp_long_idle_connections_resume_on_serviced_endpoint_clock() {
 //# To minimize spurious retransmissions, implementations MUST follow RFC 6298 [RFC6298] to restart the retransmission timer with the current value of RTO for each ACK received that acknowledges new data.
 fn iw10_loss_fallback_boundaries_restart_and_new_ack_timer() {
     for total in [4_096, 4_097] {
-        for fast in [false, true] {
-            for restart in [false, true] {
-                let cfg = ConnectionConfig {
-                    initial_window: InitialWindow::Iw10,
-                    recovery_algorithm: if fast && !restart { RecoveryAlgorithm::Reno } else { RecoveryAlgorithm::NewReno },
-                    nagle: false,
-                    rto_min_us: 1_000,
-                    ..config(65_536, 1_000)
-                };
-                let (mut a, _) = pair(cfg, u32::MAX - 2_000);
-                let una = a.snd_una;
-                ack_a(&mut a, 35, una, 32_767);
-                if restart {
-                    a.write(b"warmup").unwrap();
-                    packet(&mut a, 40);
-                    let end = a.snd_nxt;
-                    ack_a(&mut a, 100, end, 32_767);
-                    a.update_time(2_000_000).unwrap();
-                }
-                a.write(&vec![7; total]).unwrap();
-                a.flush().unwrap();
-                let (sent_at, start) = (if restart { 2_000_001 } else { 1_000 }, a.snd_nxt);
-                let bytes: usize = super::test_support::drain_wire(&mut a, sent_at, 2_000, 32).iter().map(|&(_, l, _)| l).sum();
-                assert_eq!((bytes, a.iw_epoch.unwrap().bytes), (total, total as u32));
-                if fast {
-                    for i in 1..=3 { ack_a(&mut a, sent_at + i, start, 32_767); }
-                    assert!(a.retx_pending);
-                } else {
-                    a.timeout(a.rto_deadline.unwrap()).unwrap();
-                    assert_eq!(a.congestion.cwnd(), 1_000);
-                }
-                assert_eq!((a.iw_setup_loss(), a.iw_fallback), (true, total > 4_096));
-                let (end, now, previous_rto) = (a.snd_nxt, a.now + 100, a.rto());
-                for offset in [500, 1_000, total as u32] {
-                    ack_a(&mut a, now + u64::from(offset), start.wrapping_add(offset), 32_767);
-                    if offset < total as u32 {
-                        let deadline = Some(a.now + a.rto());
-                        assert_eq!(a.rto_deadline, deadline);
-                        let t = a.now + 1; ack_a(&mut a, t, start.wrapping_add(offset), 32_767);
-                        assert_eq!(a.rto_deadline, deadline);
-                    } else {
-                        assert_eq!(a.rto_deadline, None);
-                    }
-                }
-                assert_eq!(a.snd_una, end);
-                if fast { assert_ne!(a.rto(), previous_rto); }
-                a.congestion = Congestion::new(1_000, RecoveryAlgorithm::NewReno, InitialWindow::Iw10, a.iss);
-                a.write(&vec![9; 20_000]).unwrap();
-                let t = a.now + a.rto() + 1; let sent: usize = super::test_support::drain_wire(&mut a, t, 2_000, 32).iter().map(|&(_, l, _)| l).sum();
-                assert_eq!(sent, if total > 4_096 { 4_000 } else { 10_000 });
+        for (fast, rest) in [(false, false), (false, true), (true, false), (true, true)] {
+            let (mut a, _) = pair(ConnectionConfig { initial_window: InitialWindow::Iw10, recovery_algorithm: if fast && !rest { RecoveryAlgorithm::Reno } else { RecoveryAlgorithm::NewReno }, nagle: false, rto_min_us: 1_000, ..config(65_536, 1_000) }, u32::MAX - 2_000);
+            ack_una(&mut a, 35, 32_767);
+            if rest { send_w(&mut a, 40, b"warmup"); ack_nxt(&mut a, 100, 32_767); a.update_time(2_000_000).unwrap(); }
+            a.write(&vec![7; total]).unwrap(); a.flush().unwrap();
+            let (sa, st) = (if rest { 2_000_001 } else { 1_000 }, a.snd_nxt);
+            let sent: usize = drain_pkts(&mut a, sa).iter().map(Pkt::len).sum();
+            assert_eq!((sent, a.iw_epoch.unwrap().bytes), (total, total as u32));
+            if fast { for i in 1..=3 { ack_a(&mut a, sa + i, st, 32_767); } assert!(a.retx_pending); }
+            else { fire_rto(&mut a); assert_eq!(a.congestion.cwnd(), 1_000); }
+            assert_eq!((a.iw_setup_loss(), a.iw_fallback), (true, total > 4_096));
+            let (end, now, pr) = (a.snd_nxt, a.now + 100, a.rto());
+            for off in [500, 1_000, total as u32] {
+                ack_off(&mut a, now + u64::from(off), st, off, 32_767);
+                if off < total as u32 { let dl = Some(a.now + a.rto()); assert_eq!(a.rto_deadline, dl); let t = a.now + 1; ack_off(&mut a, t, st, off, 32_767); assert_eq!(a.rto_deadline, dl); }
+                else { assert_eq!(a.rto_deadline, None); }
             }
+            assert!(a.snd_una == end && (!fast || a.rto() != pr));
+            a.congestion = Congestion::new(1_000, RecoveryAlgorithm::NewReno, InitialWindow::Iw10, a.iss);
+            a.write(&vec![9; 20_000]).unwrap(); let t = a.now + a.rto() + 1;
+            assert_eq!(drain_pkts(&mut a, t).iter().map(Pkt::len).sum::<usize>(), if total > 4_096 { 4_000 } else { 10_000 });
         }
     }
 }
@@ -12479,50 +8077,33 @@ fn iw10_loss_fallback_boundaries_restart_and_new_ack_timer() {
 //= reason=Manual receive_capacity=4000 with local RMSS=1000 advertises four segments on both handshake directions; default capacity advertises >=10. Manual mitigation selected, no low-speed autodetection claim.
 //# The negative impact can be mitigated by hosts directly connected to a low-speed link advertising an initial receive window smaller than 10 segments. This can be achieved either through manual configuration by the users or through the host stack auto-detecting the low- bandwidth links.
 fn iw10_initial_receive_window_and_manual_slow_link() {
-    for capacity in [65_536, 4_000] {
-        let cfg = ConnectionConfig { initial_window: InitialWindow::Iw10, ..config(capacity, 1_000) };
-        let mut a = Connection::active(tuple(), cfg.clone(), 100, 0).unwrap();
-        let bytes = packet(&mut a, 0);
-        let syn = seg_a(&bytes);
-        assert_eq!((syn.header.window, syn.header.window >= 10 * cfg.mss), (capacity.min(65_535) as u16, capacity >= 10_000));
-        let mut b = Connection::passive(reverse(tuple()), cfg, 900, 10, &syn).unwrap();
-        assert_eq!(seg_b(&packet(&mut b, 10)).header.window, syn.header.window);
-    }
-}
-#[test]
-fn iw10_sack_and_rack_losses_latch_initial_epoch() {
-    for rack in [false, true] {
-        let (mut a, _) = pair(ConnectionConfig { initial_window: InitialWindow::Iw10, sack: true, rack, nagle: false, ..config(65_536, 1_000) }, u32::MAX - 2_000);
-        a.rack.sample(1_000, 30);
-        a.write(&[7; 5_000]).unwrap();
-        let start = a.snd_nxt;
-        for n in 1..=5 { packet(&mut a, n * 1_000); }
-        let (next, high) = (a.receive.next(), a.snd_nxt);
-        inject_sack(&mut a, 10_000, next, start, ACK, 32_767, b"", &[(start.wrapping_add(1_000).0, high.0)]);
-        if !a.iw_fallback { a.timeout(a.rack.deadline.unwrap()).unwrap(); }
-        assert!(a.iw_fallback && a.iw_setup_loss() && a.restart_window() == 4_000);
+    for cap in [65_536, 4_000] {
+        let cfg = ConnectionConfig { initial_window: InitialWindow::Iw10, ..config(cap, 1_000) };
+        let mut a = Connection::active(tuple(), cfg.clone(), 100, 0).unwrap(); let syn = tx(&mut a, 0);
+        assert_eq!((syn.h.window, syn.h.window >= 10 * cfg.mss), (cap.min(65_535) as u16, cap >= 10_000));
+        let mut b = Connection::passive(reverse(tuple()), cfg, 900, 10, &seg_a(&syn.raw)).unwrap();
+        assert_eq!(tx(&mut b, 10).h.window, syn.h.window);
     }
 }
 
 #[test]
-fn reactive_syn_sent_reset_echo_and_clock_profile_validation() {
-    for budget in [0, 1 << 31] {
-        let mut cfg = config(64, 8);
-        cfg.timestamp_bytes_per_tick = budget;
-        assert!(matches!(Connection::active(tuple(), cfg, 100, 0), Err(Error::InvalidArgument)));
+fn iw10_sack_rack_epoch_and_reactive_reset_validation() {
+    for rack in [false, true] {
+        let (mut a, _) = pair(ConnectionConfig { initial_window: InitialWindow::Iw10, sack: true, rack, nagle: false, ..config(65_536, 1_000) }, u32::MAX - 2_000);
+        a.rack.sample(1_000, 30); a.write(&[7; 5_000]).unwrap(); let st = a.snd_nxt;
+        for n in 1..=5 { packet(&mut a, n * 1_000); }
+        let (nx, high) = (a.receive.next(), a.snd_nxt);
+        inject_sack(&mut a, 10_000, nx, st, ACK, 32_767, b"", &[(s_u(st, 1_000), high.0)]);
+        if !a.iw_fallback { a.timeout(a.rack.deadline.unwrap()).unwrap(); }
+        assert!(a.iw_fallback && a.iw_setup_loss() && a.restart_window() == 4_000);
     }
-    for msl in [0, 255_000_001] {
-        let mut cfg = config(64, 8);
-        cfg.timebase.max_segment_lifetime_us = msl;
-        assert!(matches!(Connection::active(tuple(), cfg, 100, 0), Err(Error::InvalidArgument)));
-    }
+    for b in [0, 1 << 31] { assert!(matches!(Connection::active(tuple(), cfg_with(64, 8, |c| c.timestamp_bytes_per_tick = b), 100, 0), Err(Error::InvalidArgument))); }
+    for m in [0, 255_000_001] { assert!(matches!(Connection::active(tuple(), cfg_with(64, 8, |c| c.timebase.max_segment_lifetime_us = m), 100, 0), Err(Error::InvalidArgument))); }
     assert!((1u64 << 32) * 1_000 > CallerTimebase::default().max_segment_lifetime_us);
-    for budget in [28, 31, 32] {
-        let mut a = Connection::active(tuple(), ConnectionConfig { send_ip_payload_limit: budget, ..config(64, 8) }, 100, 0).unwrap();
-        packet(&mut a, 0);
-        timestamp_input(&mut a, 1_000, Seq(900), Seq(99), ACK, Some((77, 0)), b"");
-        let _raw = packet(&mut a, 1_000); let reset = seg_a(&_raw);
-        assert_eq!((reset.header.flags, reset.options.timestamps), (RST, (budget >= 32).then_some((0, 77))));
+    for b in [28, 31, 32] {
+        let mut a = Connection::active(tuple(), ConnectionConfig { send_ip_payload_limit: b, ..config(64, 8) }, 100, 0).unwrap();
+        packet(&mut a, 0); timestamp_input(&mut a, 1_000, Seq(900), Seq(99), ACK, Some((77, 0)), b"");
+        let r = tx(&mut a, 1_000); assert_eq!((r.flags(), r.o.timestamps), (RST, (b >= 32).then_some((0, 77))));
     }
 }
 #[test]
@@ -12555,36 +8136,21 @@ fn reactive_syn_sent_reset_echo_and_clock_profile_validation() {
 //# assistance from routers.
 fn cubic_ten_mss_loss_threshold_and_existing_prr_wire_exit() {
     assert_eq!(ConnectionConfig::default().congestion_algorithm, CongestionAlgorithm::Reno);
-    for algorithm in [CongestionAlgorithm::Reno, CongestionAlgorithm::Cubic] {
-        for recovery in [RecoveryAlgorithm::Reno, RecoveryAlgorithm::NewReno] {
-            for iss in [100, u32::MAX - 4999] {
-                let cfg = ConnectionConfig { congestion_algorithm: algorithm, recovery_algorithm: recovery, initial_window: InitialWindow::Iw10, prr: true, nagle: false, ..config(32_000, 1000) };
-                let (mut a, b) = primed_pair(cfg, iss);
-                assert_eq!((alloc::format!("{:?}", a.congestion).contains("cubic: Some"), alloc::format!("{:?}", b.congestion).contains("cubic: Some")), (algorithm == CongestionAlgorithm::Cubic, algorithm == CongestionAlgorithm::Cubic));
-                let base = a.snd_una;
-                a.write(&[0x55; 20_000]).unwrap();
-                for bytes in tx_n(&mut a, 100_000, 10) { assert_eq!(seg_a(&bytes).payload.len(), 1000); }
-                assert_eq!(a.data_flight(), 10_000);
-                no_tx(&mut a, 100_000);
-                let window = (a.snd_wnd >> a.peer_scale) as u16;
-                for now in 200_000..200_003 { ack_a(&mut a, now, base, window); }
-                let threshold = if algorithm == CongestionAlgorithm::Cubic { 7000 } else { 5000 };
-                assert_eq!((a.congestion.ssthresh(), a.prr.unwrap().credit()), (threshold, 1));
-                let (state, counters) = (alloc::format!("{:?}", a.congestion), a.prr.unwrap().counters());
-                small_tx(&mut a, 200_003, 20);
-                assert_eq!((alloc::format!("{:?}", a.congestion), a.prr.unwrap().counters()), (state, counters));
-                let _raw = packet(&mut a, 200_003); let repair = seg_a(&_raw);
-                assert!(repair.header.sequence == base.0 && repair.payload.len() == 1000 && repair.payload.iter().all(|&b| b == 0x55));
-                assert_eq!(a.prr.unwrap().counters(), (10, 1, 1));
-                ack_a(&mut a, 300_000, base.wrapping_add(10_000), window);
-                assert_eq!((a.prr.is_none(), a.congestion.cwnd()), (true, threshold));
-                for i in 0..threshold / 1000 {
-                    let _raw = packet(&mut a, 300_000); let seg = seg_a(&_raw);
-                    assert_eq!((seg.header.sequence, seg.payload.len()), (base.wrapping_add(10_000 + i * 1000).0, 1000));
-                }
-                no_tx(&mut a, 300_000);
-                assert_eq!(a.data_flight(), threshold);
-            }
+    for (alg, rec) in [(CongestionAlgorithm::Reno, RecoveryAlgorithm::Reno), (CongestionAlgorithm::Reno, RecoveryAlgorithm::NewReno), (CongestionAlgorithm::Cubic, RecoveryAlgorithm::Reno), (CongestionAlgorithm::Cubic, RecoveryAlgorithm::NewReno)] {
+        for iss in [100, u32::MAX - 4999] {
+            let (mut a, b) = primed_pair(ConnectionConfig { congestion_algorithm: alg, recovery_algorithm: rec, initial_window: InitialWindow::Iw10, prr: true, nagle: false, ..config(32_000, 1000) }, iss);
+            assert_eq!((alloc::format!("{:?}", a.congestion).contains("cubic: Some"), alloc::format!("{:?}", b.congestion).contains("cubic: Some")), (alg == CongestionAlgorithm::Cubic, alg == CongestionAlgorithm::Cubic));
+            let base = a.snd_una; a.write(&[0x55; 20_000]).unwrap();
+            for raw in tx_n(&mut a, 100_000, 10) { assert_eq!(seg_a(&raw).payload.len(), 1000); }
+            assert_eq!(a.data_flight(), 10_000); no_tx(&mut a, 100_000);
+            let w = (a.snd_wnd >> a.peer_scale) as u16; for now in 200_000..200_003 { ack_a(&mut a, now, base, w); }
+            let th = if alg == CongestionAlgorithm::Cubic { 7000 } else { 5000 };
+            assert_eq!((a.congestion.ssthresh(), a.prr.unwrap().credit()), (th, 1));
+            small_noop(&mut a, 200_003, 20, |a| (alloc::format!("{:?}", a.congestion), a.prr.unwrap().counters()));
+            let r = tx(&mut a, 200_003); assert!(r.seq() == base.0 && r.len() == 1000 && r.p.iter().all(|&x| x == 0x55) && a.prr.unwrap().counters() == (10, 1, 1));
+            ack_off(&mut a, 300_000, base, 10_000, w); assert!(a.prr.is_none() && a.congestion.cwnd() == th);
+            for i in 0..th / 1000 { let s = tx(&mut a, 300_000); assert_eq!((s.seq(), s.len()), (s_u(base, 10_000 + i * 1000), 1000)); }
+            no_tx(&mut a, 300_000); assert_eq!(a.data_flight(), th);
         }
     }
 }
@@ -12603,99 +8169,46 @@ fn cubic_ten_mss_loss_threshold_and_existing_prr_wire_exit() {
 //# changes to the TCP Fast Recovery and Fast Retransmit algorithms
 //# [RFC6582] [RFC6675].
 fn cubic_wire_growth_idle_and_transactional_clocks_in_caller_units() {
-    let trace = |scale: u64| {
-        let cfg = ConnectionConfig {
-            congestion_algorithm: CongestionAlgorithm::Cubic,
-            recovery_algorithm: RecoveryAlgorithm::Reno,
-            initial_window: InitialWindow::Iw10,
-            timebase: CallerTimebase { units_per_second: 1_000_000 * scale, ..CallerTimebase::default() },
-            prr: true,
-            nagle: false,
-            ..config(32_000, 1000)
-        };
+    let trace = |sc: u64| {
+        let cfg = ConnectionConfig { congestion_algorithm: CongestionAlgorithm::Cubic, recovery_algorithm: RecoveryAlgorithm::Reno, initial_window: InitialWindow::Iw10, timebase: CallerTimebase { units_per_second: 1_000_000 * sc, ..CallerTimebase::default() }, prr: true, nagle: false, ..config(32_000, 1000) };
         let mut a = Connection::active(tuple(), cfg.clone(), 100, 0).unwrap();
-        let syn = packet(&mut a, 0);
-        let mut b = Connection::passive(reverse(tuple()), cfg, 900, 50_000 * scale, &seg_a(&syn)).unwrap();
-        deliver(&mut b, &mut a, 100_000 * scale);
-        deliver(&mut a, &mut b, 100_000 * scale);
-        assert_eq!(a.rtt.srtt(), Some(100_000 * scale));
-        let base = a.snd_una;
-        a.write(&[0x55; 1000]).unwrap();
-        packet(&mut a, 200_000 * scale);
-        ack_a(&mut a, 300_000 * scale, base.wrapping_add(1000), 32_000);
-        assert_eq!(a.congestion.cwnd(), 10_000);
-        let base = a.snd_una;
-        a.write(&[0x55; 20_000]).unwrap();
-        tx_n(&mut a, 400_000 * scale, 10);
-        for i in 0..3 { ack_a(&mut a, (500_000 + i) * scale, base, 32_000); }
-        packet(&mut a, 500_003 * scale);
-        ack_a(&mut a, 600_000 * scale, base.wrapping_add(10_000), 32_000);
-        assert_eq!(a.congestion.cwnd(), 7000);
-        tx_n(&mut a, 700_000 * scale, 7);
-        ack_a(&mut a, 800_000 * scale, base.wrapping_add(17_000), 32_000);
-        let grown = a.congestion.cwnd();
-        assert!(grown > 7000 && grown < 8000);
-        tx_n(&mut a, 800_000 * scale, 3);
-        ack_a(&mut a, 900_000 * scale, base.wrapping_add(20_000), 32_000);
-        assert_eq!(a.congestion.cwnd(), grown);
-        a.write(&[0x66; 20_000]).unwrap();
-        let before = alloc::format!("{:?}", a.congestion);
-        small_tx(&mut a, 10_000_000 * scale, 20);
-        assert_eq!(alloc::format!("{:?}", a.congestion), before);
-        let (start, restart) = (a.snd_una, grown.min(a.restart_window()));
-        while a.transmit(10_000_000 * scale, &mut [0; 1500]).unwrap().is_some() {}
-        let flight = restart / 1000 * 1000;
-        assert_eq!(a.data_flight(), flight);
-        ack_a(&mut a, 10_100_000 * scale, start.wrapping_add(flight), 32_000);
-        let resumed = a.congestion.cwnd();
-        assert!(resumed > restart && resumed < restart + 1000 && (100_000..120_000).contains(&(a.rtt.srtt().unwrap() / scale)));
-        (grown, resumed)
+        let mut b = Connection::passive(reverse(tuple()), cfg, 900, 50_000 * sc, &seg_a(&packet(&mut a, 0))).unwrap();
+        deliver(&mut b, &mut a, 100_000 * sc); deliver(&mut a, &mut b, 100_000 * sc); assert_eq!(a.rtt.srtt(), Some(100_000 * sc));
+        let base = a.snd_una; send_w(&mut a, 200_000 * sc, &[0x55; 1000]); ack_off(&mut a, 300_000 * sc, base, 1000, 32_000); assert_eq!(a.congestion.cwnd(), 10_000);
+        let base = a.snd_una; send_n(&mut a, 400_000 * sc, 0x55, 20_000, 10);
+        for i in 0..3 { ack_a(&mut a, (500_000 + i) * sc, base, 32_000); }
+        packet(&mut a, 500_003 * sc); ack_off(&mut a, 600_000 * sc, base, 10_000, 32_000); assert_eq!(a.congestion.cwnd(), 7000);
+        tx_n(&mut a, 700_000 * sc, 7); ack_off(&mut a, 800_000 * sc, base, 17_000, 32_000);
+        let gr = a.congestion.cwnd(); assert!(gr > 7000 && gr < 8000);
+        tx_n(&mut a, 800_000 * sc, 3); ack_off(&mut a, 900_000 * sc, base, 20_000, 32_000); assert_eq!(a.congestion.cwnd(), gr);
+        a.write(&[0x66; 20_000]).unwrap(); small_noop(&mut a, 10_000_000 * sc, 20, |a| alloc::format!("{:?}", a.congestion));
+        let (st, rs) = (a.snd_una, gr.min(a.restart_window())); drain_pkts(&mut a, 10_000_000 * sc);
+        let fl = rs / 1000 * 1000; assert_eq!(a.data_flight(), fl); ack_off(&mut a, 10_100_000 * sc, st, fl, 32_000);
+        let res = a.congestion.cwnd(); assert!(res > rs && res < rs + 1000 && (100_000..120_000).contains(&(a.rtt.srtt().unwrap() / sc)));
+        (gr, res)
     };
     assert_eq!(trace(1), trace(1000));
 }
 
 #[test]
-fn cubic_sack_rack_prr_loss_threshold_and_completion() {
-    for algorithm in [CongestionAlgorithm::Reno, CongestionAlgorithm::Cubic] {
+fn cubic_sack_rack_prr_and_receiver_limited_flight() {
+    for alg in [CongestionAlgorithm::Reno, CongestionAlgorithm::Cubic] {
         for iss in [0, u32::MAX - 4999] {
-            let cfg = ConnectionConfig { congestion_algorithm: algorithm, initial_window: InitialWindow::Iw10, sack: true, rack: true, prr: true, nagle: false, ..config(32_000, 1000) };
-            let (mut a, _) = primed_pair(cfg, iss);
-            let (base, next, window) = (a.snd_una, a.receive.next(), (a.snd_wnd >> a.peer_scale) as u16);
-            a.write(&[0x55; 20_000]).unwrap();
-            tx_n(&mut a, 100_000, 10);
-            inject_sack(&mut a, 200_000, next, base, ACK, window, b"", &[(base.wrapping_add(7000).0, base.wrapping_add(10_000).0)]);
-            let timer_entry = a.prr.is_none();
-            if timer_entry { a.timeout(a.rack.deadline.expect("RACK loss deadline")).unwrap(); }
-            let threshold = if algorithm == CongestionAlgorithm::Cubic { 7000 } else { 5000 };
-            assert_eq!((a.congestion.ssthresh(), a.sack_recovery.is_some()), (threshold, true));
-            let (recover_fs, _, _) = a.prr.unwrap().counters();
-            assert_eq!(recover_fs, if timer_entry { 7 } else { 10 });
-            let now = a.now;
-            let _raw = packet(&mut a, now); let repair = seg_a(&_raw);
-            assert_eq!((repair.header.sequence, repair.payload.len(), a.prr.unwrap().counters()), (base.0, 1000, (recover_fs, 3, 1)));
-            inject_sack(&mut a, now + 100_000, next, base.wrapping_add(10_000), ACK, window, b"", &[]);
-            assert_eq!((a.sack_recovery.is_none(), a.prr.is_none(), a.congestion.cwnd()), (true, true, threshold));
+            let (mut a, _) = primed_pair(ConnectionConfig { congestion_algorithm: alg, initial_window: InitialWindow::Iw10, sack: true, rack: true, prr: true, nagle: false, ..config(32_000, 1000) }, iss);
+            let (base, nx, w) = (a.snd_una, a.receive.next(), (a.snd_wnd >> a.peer_scale) as u16); send_n(&mut a, 100_000, 0x55, 20_000, 10);
+            inject_sack(&mut a, 200_000, nx, base, ACK, w, b"", &[(s_u(base, 7000), s_u(base, 10_000))]);
+            let te = a.prr.is_none(); if te { a.timeout(a.rack.deadline.unwrap()).unwrap(); }
+            let th = if alg == CongestionAlgorithm::Cubic { 7000 } else { 5000 };
+            let rfs = a.prr.unwrap().counters().0; assert_eq!((a.congestion.ssthresh(), a.sack_recovery.is_some(), rfs), (th, true, if te { 7 } else { 10 }));
+            let now = a.now; let r = tx(&mut a, now); assert_eq!((r.seq(), r.len(), a.prr.unwrap().counters()), (base.0, 1000, (rfs, 3, 1)));
+            inject_sack(&mut a, now + 100_000, nx, s_add(base, 10_000), ACK, w, b"", &[]);
+            assert!(a.sack_recovery.is_none() && a.prr.is_none() && a.congestion.cwnd() == th);
         }
-    }
-}
-
-#[test]
-fn cubic_receiver_limited_ack_does_not_grow_previous_full_flight() {
-    for algorithm in [CongestionAlgorithm::Reno, CongestionAlgorithm::Cubic] {
-        let (mut a, _) = pair(ConnectionConfig { congestion_algorithm: algorithm, initial_window: InitialWindow::Iw10, nagle: false, ..config(32_000, 1000) }, 100);
-        let base = a.snd_una;
-        a.write(&[0x55; 10_000]).unwrap();
-        tx_n(&mut a, 100_000, 10);
-        ack_a(&mut a, 200_000, base.wrapping_add(1000), 2000);
-        assert_eq!(a.congestion.cwnd(), if algorithm == CongestionAlgorithm::Cubic { 10_000 } else { 11_000 });
-        ack_a(&mut a, 300_000, base.wrapping_add(10_000), 2000);
-        if algorithm == CongestionAlgorithm::Cubic {
-            assert_eq!(a.congestion.cwnd(), 10_000);
-            a.write(&[0x66; 20_000]).unwrap();
-            tx_n(&mut a, 300_000, 2);
-            ack_a(&mut a, 400_000, base.wrapping_add(12_000), 2000);
-            assert_eq!(a.congestion.cwnd(), 10_000);
-        }
+        let (mut a, _) = pair(ConnectionConfig { congestion_algorithm: alg, initial_window: InitialWindow::Iw10, nagle: false, ..config(32_000, 1000) }, 100);
+        let base = a.snd_una; send_n(&mut a, 100_000, 0x55, 10_000, 10);
+        ack_off(&mut a, 200_000, base, 1000, 2000); assert_eq!(a.congestion.cwnd(), if alg == CongestionAlgorithm::Cubic { 10_000 } else { 11_000 });
+        ack_off(&mut a, 300_000, base, 10_000, 2000);
+        if alg == CongestionAlgorithm::Cubic { assert_eq!(a.congestion.cwnd(), 10_000); send_n(&mut a, 300_000, 0x66, 20_000, 2); ack_off(&mut a, 400_000, base, 12_000, 2000); assert_eq!(a.congestion.cwnd(), 10_000); }
     }
 }
 
@@ -12736,216 +8249,90 @@ mod pmtud_growth;
 #[path = "connection_managed_tests.rs"]
 mod managed_paths;
 #[test]
-fn logical_send_finish_marks_only_selected_byte_and_releases_cork() {
-    let (mut a, _) = pair(config(32, 4), 100);
-    a.set_cork(true);
-    a.write_with_options(b"abcdef", true, false).unwrap();
-    let end = a.acknowledged + 6;
-    a.write_with_options(b"gh", true, false).unwrap();
-    a.finish_send(end, false, true, false);
-    assert_eq!(a.send.record_len(0, 8), 6);
-    assert!(a.send.pushed(5, 1));
-    assert!(!a.send.pushed(6, 2));
-    assert!(a.more); // A later write owns the current MORE state.
-    a.finish_send(end, true, false, true);
-    assert!(a.cork_flush.is_some());
-    a.with_local_tx(|a, pool| a.send.acknowledge(pool, 6).unwrap());
-    a.acknowledged += 6;
-    a.finish_send(end, false, true, false);
-    assert_eq!(a.send.record_len(0, 2), 2);
-    assert!(!a.send.pushed(0, 2));
-}
-
-#[test]
-fn tx_timestamp_partial_coalesced_segmented_output_failure_and_ack_crossing() {
-    use crate::{TxTimestampOutcome, TxTimestampSource::Software, TxTimestampStage::*};
+fn tx_timestamp_and_logical_send_finish_matrix() {
+    use crate::{TxTimestampOutcome, TxTimestampSource::{Hardware, Software}, TxTimestampStage::*};
+    let (mut a, _) = pair(config(32, 4), 100); a.set_cork(true); a.write_with_options(b"abcdef", true, false).unwrap();
+    let end = a.acknowledged + 6; a.write_with_options(b"gh", true, false).unwrap(); a.finish_send(end, false, true, false);
+    assert!(a.send.record_len(0, 8) == 6 && a.send.pushed(5, 1) && !a.send.pushed(6, 2) && a.more);
+    a.finish_send(end, true, false, true); assert!(a.cork_flush.is_some());
+    a.with_local_tx(|a, pool| a.send.acknowledge(pool, 6).unwrap()); a.acknowledged += 6; a.finish_send(end, false, true, false);
+    assert!(a.send.record_len(0, 2) == 2 && !a.send.pushed(0, 2));
     for iss in [100, u32::MAX - 3] {
-        let mut cfg = config(8, 4);
-        cfg.nagle = false;
-        let (mut a, _) = pair(cfg, iss);
-        a.tx_timestamps.resize(4, usize::MAX).unwrap();
+        let (mut a, _) = pair(cfg_with(8, 4, |c| c.nagle = false), iss); a.tx_timestamps.resize(4, usize::MAX).unwrap();
         let req = |cookie| TxTimestampRequest { cookie, scheduled: true, acknowledged: true, ..Default::default() };
-        assert_eq!(a.write_with_timestamp(b"abc", true, false, None, req(1)), Ok(3));
-        assert_eq!(a.write_with_timestamp(b"defghijkl", false, false, None, req(2)), Ok(5));
-        assert_eq!(a.write_with_timestamp(b"x", false, false, None, req(3)), Err(Error::WouldBlock));
-        assert_eq!(a.write_with_timestamp(b"", false, false, None, req(4)), Ok(0));
+        assert_eq!((a.write_with_timestamp(b"abc", true, false, None, req(1)), a.write_with_timestamp(b"defghijkl", false, false, None, req(2)), a.write_with_timestamp(b"x", false, false, None, req(3)), a.write_with_timestamp(b"", false, false, None, req(4))), (Ok(3), Ok(5), Err(Error::WouldBlock), Ok(0)));
         assert_eq!((a.transmit(40, &mut []), a.tx_timestamps.next()), (Err(Error::OutputTooSmall), None));
-        assert_eq!((seg_a(&packet(&mut a, 41)).payload, a.last_output_range), (&b"abcd"[..], Some(TxStreamRange { start: 0, end: 4 })));
+        assert_eq!((&tx(&mut a, 41).p[..], a.last_output_range), (&b"abcd"[..], Some(TxStreamRange { start: 0, end: 4 })));
         let tb = a.config.timebase; let rec = |v| TxTimestampOutcome::Recorded { value: v, clock: TxTimestampClock::CallerTicks(tb) };
-        let first = a.tx_timestamps.next().unwrap();
-        assert_eq!((first.cookie, first.target, first.stage, first.source, first.outcome), (1, 2, Scheduled, Software, rec(41)));
-        assert_eq!(a.tx_timestamps.next(), None);
-        assert_eq!(seg_a(&packet(&mut a, 42)).payload, b"efgh");
-        let second = a.tx_timestamps.next().unwrap();
-        assert_eq!((second.cookie, second.target, second.stage, second.outcome), (2, 7, Scheduled, rec(42)));
-        let (base, next) = (Seq(iss).wrapping_add(1), a.receive.next());
-        inject_sack(&mut a, 50, next, base, ACK, 8, &[], &[(base.wrapping_add(4).0, base.wrapping_add(8).0)]);
-        ack_a(&mut a, 51, base.wrapping_add(2), 8);
-        assert_eq!(a.tx_timestamps.next(), None);
-        ack_a(&mut a, 52, base.wrapping_add(3), 8);
-        ack_a(&mut a, 53, base.wrapping_add(8), 8);
-        ack_a(&mut a, 54, base.wrapping_add(8), 8);
-        a.update_time(100).unwrap();
-        for (cookie, target, value) in [(1, 2, 52), (2, 7, 53)] {
-            let ev = a.tx_timestamps.next().unwrap();
-            assert_eq!((ev.cookie, ev.target, ev.stage, ev.outcome), (cookie, target, Acknowledged, rec(value)));
-        }
-        assert_eq!(a.tx_timestamps.next(), None);
-        a.tx_timestamps.resize(0, 0).unwrap();
-        assert_eq!(a.tx_timestamps.storage_bytes(), 0);
-    }
-}
-
-#[test]
-fn tx_timestamp_flush_cancels_tail_reuses_offsets_not_reservations_across_wrap() {
-    use crate::{TxTimestampOutcome, TxTimestampSource::Hardware, TxTimestampStage::*};
-    for iss in [100, u32::MAX - 3] {
-        let mut cfg = config(16, 8);
-        cfg.nagle = false;
-        let (mut a, _) = pair(cfg, iss);
-        a.tx_timestamps.resize(6, usize::MAX).unwrap();
+        let e1 = a.tx_timestamps.next().unwrap(); assert_eq!((e1.cookie, e1.target, e1.stage, e1.source, e1.outcome, a.tx_timestamps.next()), (1, 2, Scheduled, Software, rec(41), None));
+        assert_eq!(&tx(&mut a, 42).p[..], b"efgh"); let e2 = a.tx_timestamps.next().unwrap(); assert_eq!((e2.cookie, e2.target, e2.stage, e2.outcome), (2, 7, Scheduled, rec(42)));
+        let (base, nx) = (Seq(iss).wrapping_add(1), a.receive.next());
+        inject_sack(&mut a, 50, nx, base, ACK, 8, &[], &[(s_u(base, 4), s_u(base, 8))]);
+        ack_off(&mut a, 51, base, 2, 8); assert_eq!(a.tx_timestamps.next(), None);
+        ack_off(&mut a, 52, base, 3, 8); ack_off(&mut a, 53, base, 8, 8); ack_off(&mut a, 54, base, 8, 8); a.update_time(100).unwrap();
+        for (c, t, v) in [(1, 2, 52), (2, 7, 53)] { let e = a.tx_timestamps.next().unwrap(); assert_eq!((e.cookie, e.target, e.stage, e.outcome), (c, t, Acknowledged, rec(v))); }
+        assert_eq!(a.tx_timestamps.next(), None); a.tx_timestamps.resize(0, 0).unwrap(); assert_eq!(a.tx_timestamps.storage_bytes(), 0);
+        let (mut a, _) = pair(cfg_with(16, 8, |c| c.nagle = false), iss); a.tx_timestamps.resize(6, usize::MAX).unwrap();
         let req = |cookie| TxTimestampRequest { cookie, scheduled: true, hardware_transmit: true, acknowledged: true, ..Default::default() };
-        a.write_with_timestamp(b"abcdefgh", false, false, None, req(10)).unwrap();
-        a.write_with_timestamp(b"ijklmnop", false, false, None, req(20)).unwrap();
-        packet(&mut a, 40);
-        let original_range = a.last_output_range.unwrap();
-        assert_eq!(original_range, TxStreamRange { start: 0, end: 8 });
-        let base = Seq(iss).wrapping_add(1);
-        ack_a(&mut a, 41, base, 8);
-        assert_eq!((a.flush(), a.send.len()), (Ok(8), 8));
+        a.write_with_timestamp(b"abcdefgh", false, false, None, req(10)).unwrap(); a.write_with_timestamp(b"ijklmnop", false, false, None, req(20)).unwrap();
+        packet(&mut a, 40); let or = a.last_output_range.unwrap(); assert_eq!(or, TxStreamRange { start: 0, end: 8 });
+        let base = Seq(iss).wrapping_add(1); ack_a(&mut a, 41, base, 8); assert_eq!((a.flush(), a.send.len()), (Ok(8), 8));
         assert_eq!(a.write_with_timestamp(b"QRSTUVWX", false, false, None, req(30)), Err(Error::WouldBlock));
-        let ev = a.tx_timestamps.next().unwrap();
-        assert_eq!((ev.cookie, ev.stage), (10, Scheduled));
-        for stage in [Scheduled, Transmit, Acknowledged] {
-            let ev = a.tx_timestamps.next().unwrap();
-            assert_eq!((ev.cookie, ev.target, ev.stage, ev.outcome), (20, 15, stage, TxTimestampOutcome::Cancelled));
-        }
+        let e = a.tx_timestamps.next().unwrap(); assert_eq!((e.cookie, e.stage), (10, Scheduled));
+        for st in [Scheduled, Transmit, Acknowledged] { let e = a.tx_timestamps.next().unwrap(); assert_eq!((e.cookie, e.target, e.stage, e.outcome), (20, 15, st, TxTimestampOutcome::Cancelled)); }
         assert_eq!((a.tx_timestamps.next(), a.write_with_timestamp(b"QRSTUVWX", false, false, None, req(30))), (None, Ok(8)));
-        let clock = TxTimestampClock::DeviceTicks { identity: 7, units_per_second: None };
-        a.tx_timestamps.observe(original_range, Transmit, Hardware, 123, clock);
-        let ev = a.tx_timestamps.next().unwrap();
-        assert_eq!(((ev.cookie, ev.target, ev.stage), a.tx_timestamps.next()), ((10, 7, Transmit), None));
-        ack_a(&mut a, 50, base.wrapping_add(8), 16);
-        assert_eq!(a.tx_timestamps.next().unwrap().cookie, 10);
-        let _raw = packet(&mut a, 60); let seg = seg_a(&_raw);
-        let replacement_range = a.last_output_range.unwrap();
-        assert_eq!((seg.header.sequence, seg.payload, replacement_range), (base.wrapping_add(8).0, &b"QRSTUVWX"[..], TxStreamRange { start: 8, end: 16 }));
-        let ev = a.tx_timestamps.next().unwrap();
-        assert_eq!((ev.cookie, ev.target, ev.stage), (30, 15, Scheduled));
-        ack_a(&mut a, 70, base.wrapping_add(16), 16);
-        assert_eq!(a.tx_timestamps.next().unwrap().cookie, 30);
-        a.tx_timestamps.observe(original_range, Transmit, Hardware, 124, clock);
-        assert_eq!(a.tx_timestamps.next(), None);
-        a.tx_timestamps.observe(replacement_range, Transmit, Hardware, 125, clock);
-        assert_eq!((a.tx_timestamps.next().unwrap().cookie, a.tx_timestamps.next(), a.acknowledged()), (30, None, 16));
+        let clk = TxTimestampClock::DeviceTicks { identity: 7, units_per_second: None };
+        a.tx_timestamps.observe(or, Transmit, Hardware, 123, clk); let e = a.tx_timestamps.next().unwrap();
+        assert_eq!(((e.cookie, e.target, e.stage), a.tx_timestamps.next()), ((10, 7, Transmit), None));
+        ack_off(&mut a, 50, base, 8, 16); assert_eq!(a.tx_timestamps.next().unwrap().cookie, 10);
+        let s = tx(&mut a, 60); let rr = a.last_output_range.unwrap();
+        assert_eq!((s.seq(), &s.p[..], rr), (s_u(base, 8), &b"QRSTUVWX"[..], TxStreamRange { start: 8, end: 16 }));
+        let e = a.tx_timestamps.next().unwrap(); assert_eq!((e.cookie, e.target, e.stage), (30, 15, Scheduled));
+        ack_off(&mut a, 70, base, 16, 16); assert_eq!(a.tx_timestamps.next().unwrap().cookie, 30);
+        a.tx_timestamps.observe(or, Transmit, Hardware, 124, clk); assert_eq!(a.tx_timestamps.next(), None);
+        a.tx_timestamps.observe(rr, Transmit, Hardware, 125, clk); assert_eq!((a.tx_timestamps.next().unwrap().cookie, a.tx_timestamps.next(), a.acknowledged()), (30, None, 16));
         a.tx_timestamps.resize(0, 0).unwrap();
     }
-}
-
-#[test]
-fn tx_timestamp_write_error_lowat_eor_and_cursor_exhaustion_rollback() {
-    let mut cfg = config(16, 8);
-    cfg.nagle = false;
-    let (mut a, _) = pair(cfg, 100);
-    let request = TxTimestampRequest { cookie: 1, scheduled: true, ..Default::default() };
-    a.tx_timestamps.resize(2, usize::MAX).unwrap();
-    assert_eq!(a.write_with_timestamp(b"", true, true, Some(0), request), Ok(0));
-    assert_eq!(a.write_with_timestamp(b"abc", true, true, Some(1), request), Ok(1));
-    assert_eq!(a.write_with_timestamp(b"xyz", false, false, Some(1), request), Err(Error::WouldBlock));
-    a.tx_timestamps.resize(1, usize::MAX).unwrap();
-    a.tx_timestamps.cancel_from(0);
-    a.tx_timestamps.next().unwrap();
-    a.shutdown().unwrap();
-    assert_eq!(a.write_with_timestamp(b"x", false, false, None, request), Err(Error::InvalidState));
-    a.tx_timestamps.resize(0, 0).unwrap();
-
-    let (mut a, _) = pair(config(8, 4), 100);
-    a.tx_timestamps.resize(1, usize::MAX).unwrap();
-    a.acknowledged = u64::MAX - 2;
-    assert_eq!(a.write_with_timestamp(b"abc", false, false, None, request), Ok(2));
-    packet(&mut a, 40);
-    assert_eq!((a.tx_timestamps.next().unwrap().target, a.last_output_range.unwrap().end), (u64::MAX - 1, u64::MAX));
-    assert_eq!(a.write_with_timestamp(b"x", false, false, None, request), Err(Error::WouldBlock));
+    let (mut a, _) = pair(cfg_with(16, 8, |c| c.nagle = false), 100);
+    let r = TxTimestampRequest { cookie: 1, scheduled: true, ..Default::default() }; a.tx_timestamps.resize(2, usize::MAX).unwrap();
+    assert_eq!((a.write_with_timestamp(b"", true, true, Some(0), r), a.write_with_timestamp(b"abc", true, true, Some(1), r), a.write_with_timestamp(b"xyz", false, false, Some(1), r)), (Ok(0), Ok(1), Err(Error::WouldBlock)));
+    a.tx_timestamps.resize(1, usize::MAX).unwrap(); a.tx_timestamps.cancel_from(0); a.tx_timestamps.next().unwrap(); a.shutdown().unwrap();
+    assert_eq!(a.write_with_timestamp(b"x", false, false, None, r), Err(Error::InvalidState)); a.tx_timestamps.resize(0, 0).unwrap();
+    let (mut a, _) = pair(config(8, 4), 100); a.tx_timestamps.resize(1, usize::MAX).unwrap(); a.acknowledged = u64::MAX - 2;
+    assert_eq!(a.write_with_timestamp(b"abc", false, false, None, r), Ok(2)); packet(&mut a, 40);
+    assert_eq!((a.tx_timestamps.next().unwrap().target, a.last_output_range.unwrap().end, a.write_with_timestamp(b"x", false, false, None, r)), (u64::MAX - 1, u64::MAX, Err(Error::WouldBlock)));
     a.tx_timestamps.resize(0, 0).unwrap();
 }
 #[path = "connection_rx_tests.rs"]
 mod rx_metadata;
 
 #[test]
-fn receive_space_due_at_the_largest_receiver_rtt() {
-    for ticks_per_us in [1, 1_000] {
-        let mut cfg = config(4_096, 512);
-        cfg.receive_capacity_max = 65_536;
-        cfg.timebase.units_per_second = 1_000_000 * ticks_per_us;
-        let start = 37;
-        let mut c = Connection::active(tuple(), cfg, 100, start).unwrap();
-        assert!(!c.receive_space_adjust_due());
-        c.rcv_rtt_update(u32::MAX, true);
-        assert_eq!(c.rcv_rtt_us8, u32::MAX);
-        assert!(!c.receive_space_adjust_due());
-        let deadline = start + 536_870_911 * ticks_per_us;
-        c.update_time(deadline - 1).unwrap();
-        assert!(!c.receive_space_adjust_due());
-        c.update_time(deadline).unwrap();
-        assert!(c.receive_space_adjust_due());
+fn receive_space_update_time_and_read_window_eof() {
+    for tpu in [1, 1_000] {
+        let mut c = Connection::active(tuple(), cfg_with(4_096, 512, |c| { c.receive_capacity_max = 65_536; c.timebase.units_per_second = 1_000_000 * tpu; }), 100, 37).unwrap();
+        assert!(!c.receive_space_adjust_due()); c.rcv_rtt_update(u32::MAX, true); assert!(c.rcv_rtt_us8 == u32::MAX && !c.receive_space_adjust_due());
+        let dl = 37 + 536_870_911 * tpu; c.update_time(dl - 1).unwrap(); assert!(!c.receive_space_adjust_due());
+        c.update_time(dl).unwrap(); assert!(c.receive_space_adjust_due());
     }
-}
-
-#[test]
-fn update_time_processes_each_instant_once() {
     let (mut a, _) = pair(ConnectionConfig { timestamps: true, ..config(256, 64) }, 100);
-    a.write(b"old").unwrap();
-    packet(&mut a, 1_999);
-    let (sample, sent, ticks) = (a.sample, a.last_timestamp_sent_at, a.transport_ticks);
-    assert!(sample.is_some() && sent.is_some());
-    for _ in 0..3 {
-        a.update_time(1_999).unwrap();
-        assert_eq!((a.now, a.transport_ticks), (1_999, ticks));
-    }
-    let boundary = 1_999 + ((1u64 << 31) - 1) * 1_000;
-    a.update_time(boundary).unwrap();
-    let ticks = a.transport_ticks;
-    assert_ne!(ticks, [0; 3]);
-    a.update_time(boundary).unwrap();
-    assert_eq!((a.sample, a.last_timestamp_sent_at, a.transport_ticks), (sample, sent, ticks));
-    a.update_time(boundary + 1).unwrap();
-    assert_eq!((a.sample, a.last_timestamp_sent_at, a.update_time(boundary)), (None, None, Err(Error::TimeWentBackwards)));
-}
-
-#[test]
-fn read_window_update_handles_eof_and_ack_pending_states() {
-    let (mut a, mut b) = pair(config(256, 64), 100);
-    a.write(&[7; 256]).unwrap();
+    send_w(&mut a, 1_999, b"old"); let (sm, st, tk) = (a.sample, a.last_timestamp_sent_at, a.transport_ticks);
+    assert!(sm.is_some() && st.is_some());
+    for _ in 0..3 { a.update_time(1_999).unwrap(); assert_eq!((a.now, a.transport_ticks), (1_999, tk)); }
+    let bnd = 1_999 + ((1u64 << 31) - 1) * 1_000; a.update_time(bnd).unwrap(); let tk = a.transport_ticks;
+    assert_ne!(tk, [0; 3]); a.update_time(bnd).unwrap(); assert_eq!((a.sample, a.last_timestamp_sent_at, a.transport_ticks), (sm, st, tk));
+    a.update_time(bnd + 1).unwrap(); assert_eq!((a.sample, a.last_timestamp_sent_at, a.update_time(bnd)), (None, None, Err(Error::TimeWentBackwards)));
+    let (mut a, mut b) = pair(config(256, 64), 100); a.write(&[7; 256]).unwrap();
     for _ in 0..4 { deliver(&mut a, &mut b, 200); }
-    deliver(&mut b, &mut a, 200);
-    assert_eq!((b.ack_pending, b.ack_deadline), (false, None));
-    b.immediate_ack();
-    assert_eq!(b.read_stream(&mut [0; 64]), Ok((64, false, b.receive.storage())));
-    assert_eq!((b.ack_pending, b.ack_deadline), (true, None));
+    deliver(&mut b, &mut a, 200); assert_eq!((b.ack_pending, b.ack_deadline), (false, None));
+    b.immediate_ack(); assert_eq!((b.read_stream(&mut [0; 64]), b.ack_pending, b.ack_deadline), (Ok((64, false, b.receive.storage())), true, None));
     (b.ack_pending, b.ack_deadline) = (true, Some(50_000));
-    assert_eq!(b.read_stream(&mut [0; 192]), Ok((192, true, b.receive.storage())));
-    assert_eq!((b.ack_pending, b.ack_deadline), (true, None));
-    deliver(&mut b, &mut a, 300);
-    a.write(&[9; 128]).unwrap();
-    a.shutdown().unwrap();
-    let mut out = vec![0; 65535];
-    while let Some(len) = a.transmit(400, &mut out).unwrap() { b.input(400, &seg_a(&out[..len])).unwrap(); }
-    assert!(b.receive.eof());
-    deliver(&mut b, &mut a, 400);
-    assert_eq!((b.ack_pending, b.ack_deadline), (false, None));
-    assert_eq!(b.read_stream(&mut [0; 128]), Ok((128, false, b.receive.storage())));
-    assert_eq!((b.ack_pending, b.ack_deadline), (false, None));
+    assert_eq!((b.read_stream(&mut [0; 192]), b.ack_pending, b.ack_deadline), (Ok((192, true, b.receive.storage())), true, None));
+    deliver(&mut b, &mut a, 300); a.write(&[9; 128]).unwrap(); a.shutdown().unwrap(); drain_to(&mut a, &mut b, 400);
+    assert!(b.receive.eof()); deliver(&mut b, &mut a, 400);
+    assert_eq!((b.ack_pending, b.ack_deadline, b.read_stream(&mut [0; 128]), b.ack_pending, b.ack_deadline), (false, None, Ok((128, false, b.receive.storage())), false, None));
 }
 
-// The right edge the window rule may offer: `clamp` bytes past the read
-// point. The receive ring that once backed every offered edge, and whose
-// right edge the tests compared with it, went in n0bw stage 1; in these
-// fixed-size connections the ring's right edge was this bound.
 fn window_bound(b: &Connection, clamp: usize) -> Seq {
-    let held = b.receive.readable() as u32 + u32::from(b.receive.eof());
-    b.receive
-        .next()
-        .wrapping_add(held.wrapping_neg())
-        .wrapping_add(clamp as u32)
+    b.receive.next().wrapping_add((b.receive.readable() as u32 + u32::from(b.receive.eof())).wrapping_neg()).wrapping_add(clamp as u32)
 }
 
