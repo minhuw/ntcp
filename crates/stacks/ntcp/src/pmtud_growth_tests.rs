@@ -1,14 +1,8 @@
+use super::pmtud_policy::{base_cfg, family_pair, pmtud_state};
 use super::*;
-use crate::{PmtudConfig, pmtud::Pmtud};
+use crate::PmtudConfig;
 
-fn growth_pair(ipv4: bool, iss: u32, mtu: Option<u32>) -> (Connection, Connection) {
-    let cfg = ConnectionConfig {
-        pmtud: mtu.map(PmtudConfig::new), initial_window: InitialWindow::Iw10,
-        nagle: false, timestamps: false, sack: false, delayed_ack_us: 0,
-        ..config(65_536, 1460)
-    };
-    super::pmtud_policy::family_pair(cfg, ipv4, iss)
-}
+fn growth_pair(ipv4: bool, iss: u32, mtu: Option<u32>) -> (Connection, Connection) { family_pair(base_cfg(mtu, false, false), ipv4, iss) }
 
 //= https://www.rfc-editor.org/rfc/rfc4821#section-7.1
 //= type=test
@@ -23,30 +17,19 @@ fn growth_pair(ipv4: bool, iss: u32, mtu: Option<u32>) -> (Connection, Connectio
 
 #[test]
 fn pmtud_growth_ordinary_wire_ack_with_trailing_flight_and_legacy() {
-    for (ipv4, iss, enabled) in [
-        (true, 100, true), (true, u32::MAX - 1000, true), (true, 100, false),
-        (false, 100, true), (false, u32::MAX - 1000, true), (false, u32::MAX - 1000, false),
-    ] {
+    for (ipv4, iss, enabled) in [(true, 100, true), (true, u32::MAX - 1000, true), (true, 100, false), (false, 100, true), (false, u32::MAX - 1000, true), (false, u32::MAX - 1000, false)] {
         let (mut a, mut b) = growth_pair(ipv4, iss, enabled.then_some(1500));
-        let mss = a.mss;
-        a.write(&vec![7; 2 * mss]).unwrap();
-        let (first, tail) = (packet(&mut a, 40), packet(&mut a, 41));
+        let mss = a.mss; a.write(&vec![7; 2 * mss]).unwrap();
+        let (first, tail, before, window) = (packet(&mut a, 40), packet(&mut a, 41), a.path_mtu_info(), a.congestion.cwnd());
         assert!(a.pmtud.as_ref().is_none_or(|p| p.probe.is_none()));
-        let (before, window) = (a.path_mtu_info(), a.congestion.cwnd());
-        b.input(42, &wire::parse(ip(a.tuple), &first).unwrap()).unwrap();
-        deliver(&mut b, &mut a, 43);
-        assert_eq!((a.flight(), a.retx_pending, a.transmit(44, &mut [0; 1600])), (mss as u32, false, Ok(None)));
+        b.input(42, &wire::parse(ip(a.tuple), &first).unwrap()).unwrap(); deliver(&mut b, &mut a, 43);
+        assert_eq!((a.flight(), a.retx_pending, a.transmit(44, &mut [0; 1600]), a.congestion.cwnd(), a.mss), (mss as u32, false, Ok(None), window + mss as u32, mss));
         if enabled {
             let (info, prev) = (a.path_mtu_info().unwrap(), before.unwrap());
-            assert_eq!(info.search_low, first.len() as u32 + if ipv4 { 20 } else { 40 });
-            assert!(info.search_low > prev.search_low && info.current_mtu == prev.current_mtu && info.search_high == prev.search_high);
-            assert!(a.pmtud.as_ref().unwrap().next_deadline().is_some());
-        } else {
-            assert_eq!(a.path_mtu_info(), None);
-        }
-        assert_eq!((a.congestion.cwnd(), a.mss), (window + mss as u32, mss));
-        b.input(45, &wire::parse(ip(a.tuple), &tail).unwrap()).unwrap();
-        deliver(&mut b, &mut a, 46);
+            assert!(info.search_low == first.len() as u32 + if ipv4 { 20 } else { 40 } && info.search_low > prev.search_low
+                && (info.current_mtu, info.search_high) == (prev.current_mtu, prev.search_high) && a.pmtud.as_ref().unwrap().next_deadline().is_some());
+        } else { assert_eq!(a.path_mtu_info(), None); }
+        b.input(45, &wire::parse(ip(a.tuple), &tail).unwrap()).unwrap(); deliver(&mut b, &mut a, 46);
         assert_eq!(a.flight(), 0);
     }
 }
@@ -64,20 +47,15 @@ fn pmtud_growth_real_probe_ack_does_not_retry_trailing_bytes() {
         let (mut a, mut b) = growth_pair(ipv4, iss, Some(if ipv4 { 1100 } else { 1280 }));
         a.set_first_hop_mtu(31, 1500).unwrap();
         let now = a.pmtud.as_ref().unwrap().next_deadline().unwrap();
-        a.timeout(now).unwrap();
-        a.write(&[7; 20_000]).unwrap();
-        let first = packet(&mut a, now + 1);
-        let probe = a.pmtud.as_ref().unwrap().probe.unwrap();
-        let tail = packet(&mut a, now + 2);
+        a.timeout(now).unwrap(); a.write(&[7; 20_000]).unwrap();
+        let (first, probe, tail) = (packet(&mut a, now + 1), a.pmtud.as_ref().unwrap().probe.unwrap(), packet(&mut a, now + 2));
         let (next, old_mss, window, threshold) = (a.snd_nxt, a.mss, a.congestion.cwnd(), a.congestion.ssthresh());
         assert_eq!(first.len() as u32 + if ipv4 { 20 } else { 40 }, probe.size);
-        b.input(now + 3, &wire::parse(ip(a.tuple), &first).unwrap()).unwrap();
-        deliver(&mut b, &mut a, now + 4);
+        b.input(now + 3, &wire::parse(ip(a.tuple), &first).unwrap()).unwrap(); deliver(&mut b, &mut a, now + 4);
         let info = a.path_mtu_info().unwrap();
-        assert!(a.mss > old_mss && a.flight() > 0 && !a.retx_pending);
-        assert_eq!((info.search_low, info.current_mtu, a.congestion.cwnd(), a.congestion.ssthresh()), (probe.size, probe.size, window + a.mss as u32, threshold));
-        assert_eq!(wire::parse(ip(a.tuple), &packet(&mut a, now + 5)).unwrap().header.sequence, next.0);
-        assert_eq!(wire::parse(ip(a.tuple), &tail).unwrap().header.sequence, probe.end.0);
+        assert!(a.mss > old_mss && a.flight() > 0 && !a.retx_pending
+            && (info.search_low, info.current_mtu, a.congestion.cwnd(), a.congestion.ssthresh()) == (probe.size, probe.size, window + a.mss as u32, threshold));
+        assert_eq!((wire::parse(ip(a.tuple), &packet(&mut a, now + 5)).unwrap().header.sequence, wire::parse(ip(a.tuple), &tail).unwrap().header.sequence), (next.0, probe.end.0));
     }
 }
 
@@ -91,38 +69,22 @@ fn pmtud_growth_real_probe_ack_does_not_retry_trailing_bytes() {
 #[test]
 fn pmtud_growth_mss_changes_preserve_existing_retry_and_syn_work() {
     let (mut a, mut b) = growth_pair(true, 100, Some(1500));
-    a.write(&[7; 1460]).unwrap();
-    packet(&mut a, 40);
-    let now = a.rto_deadline.unwrap();
-    a.timeout(now).unwrap();
+    a.write(&[7; 1460]).unwrap(); packet(&mut a, 40);
+    let now = a.rto_deadline.unwrap(); a.timeout(now).unwrap();
     let (end, deadline) = (a.snd_nxt, a.rto_deadline);
-    assert!(a.retx_pending);
-    a.set_path_mss(1400);
-    a.set_path_mss(1460);
+    assert!(a.retx_pending); a.set_path_mss(1400); a.set_path_mss(1460);
     assert_eq!((a.retx_pending, a.snd_nxt, a.rto_deadline), (true, end, deadline));
     assert_eq!(wire::parse(ip(a.tuple), &deliver(&mut a, &mut b, now + 1)).unwrap().header.sequence, a.snd_una.0);
-    deliver(&mut b, &mut a, now + 2);
-    assert!(!a.retx_pending);
-
-    a.set_ip_header_len(60);
-    a.write(&[8; 1000]).unwrap();
-    let original = packet(&mut a, now + 3);
-    let (deadline, next) = (a.rto_deadline, a.snd_nxt);
+    deliver(&mut b, &mut a, now + 2); assert!(!a.retx_pending);
+    a.set_ip_header_len(60); a.write(&[8; 1000]).unwrap();
+    let (original, deadline, next) = (packet(&mut a, now + 3), a.rto_deadline, a.snd_nxt);
     a.set_ip_header_len(20);
     assert_eq!((a.retx_pending, a.snd_nxt, a.rto_deadline, a.transmit(now + 4, &mut [0; 1600])), (false, next, deadline, Ok(None)));
-    b.input(now + 5, &wire::parse(ip(a.tuple), &original).unwrap()).unwrap();
-    deliver(&mut b, &mut a, now + 6);
+    b.input(now + 5, &wire::parse(ip(a.tuple), &original).unwrap()).unwrap(); deliver(&mut b, &mut a, now + 6);
     assert_eq!(a.flight(), 0);
-
     let mut syn = Connection::active(tuple(), config(4096, 1460), 100, 0).unwrap();
-    packet(&mut syn, 0);
-    assert!(!syn.syn_pending);
-    syn.set_path_mss(1500);
-    assert!(!syn.syn_pending);
-    syn.set_path_mss(1400);
-    assert!(syn.syn_pending);
-    syn.set_path_mss(1460);
-    assert!(syn.syn_pending);
+    packet(&mut syn, 0); assert!(!syn.syn_pending);
+    for (m, exp) in [(1500, false), (1400, true), (1460, true)] { syn.set_path_mss(m); assert_eq!(syn.syn_pending, exp); }
 }
 
 //= https://www.rfc-editor.org/rfc/rfc4821#section-7.1
@@ -138,47 +100,32 @@ fn pmtud_growth_mss_changes_preserve_existing_retry_and_syn_work() {
 
 #[test]
 fn pmtud_growth_evidence_security_bounds_holdoff_and_probe_timeout() {
-    let state = || Pmtud::new(PmtudConfig::new(1500), 1500, true, 600_000_000).unwrap();
     for iss in [100, u32::MAX - 500] {
         let (start, end) = (Seq(iss), Seq(iss).wrapping_add(1360));
         for kind in 0..6 {
-            let mut p = state();
-            p.sent(start, end, 1400, 20, false);
+            let mut p = pmtud_state(true); p.sent(start, end, 1400, 20, false);
             match kind {
                 0 => p.sent(start, start.wrapping_add(984), 1024, 20, true),
                 1 => assert!(p.reject_latest(start, end)),
                 2 => assert!(p.feedback(1, start, 1400, 20, 1200)),
                 3 => p.link(1200, 1200, 1),
                 4 => { p.start_probe(start, 1360, 3000, 1400); p.timeout(1, start, 1, 1000); }
-                _ => {
-                    p.ack(end.wrapping_add(u32::MAX), 1, 1000, 1000);
-                    assert_eq!(p.info.search_low, 1024);
-                    continue;
-                }
+                _ => { p.ack(end.wrapping_add(u32::MAX), 1, 1000, 1000); assert_eq!(p.info.search_low, 1024); continue; }
             }
-            let (before, deadline) = (p.info, p.deadline);
+            let (before, dl) = (p.info, p.deadline);
             p.ack(end, 2, 1000, 1000);
-            assert_eq!((p.info, p.deadline), (before, deadline), "kind {kind}");
-            assert!(!p.feedback(3, start, 1400, 20, 1100));
+            assert!((p.info, p.deadline) == (before, dl) && !p.feedback(3, start, 1400, 20, 1100), "kind {kind}");
         }
-        let mut p = state();
-        p.sent(start, end, 1400, 20, false);
-        p.ack(end, 1, 1000, 1000);
-        assert_eq!(p.info.search_low, 1400);
+        let mut p = pmtud_state(true);
+        p.sent(start, end, 1400, 20, false); p.ack(end, 1, 1000, 1000);
         p.sent(end, end.wrapping_add(1460), 1500, 20, false);
-        assert!(p.feedback(2, end, 1500, 20, 1200));
-        let deadline = p.deadline;
-        p.ack(end.wrapping_add(1460), 3, 1000, 1000);
-        assert_eq!((p.info.search_low, p.deadline, p.target()), (1500, deadline, None));
-
-        let mut p = state();
-        let (probe_end, tail_end) = (start.wrapping_add(1200), start.wrapping_add(2560));
+        assert!(p.info.search_low == 1400 && p.feedback(2, end, 1500, 20, 1200));
+        let dl = p.deadline; p.ack(end.wrapping_add(1460), 3, 1000, 1000);
+        assert_eq!((p.info.search_low, p.deadline, p.target()), (1500, dl, None));
+        let (mut p, probe_end, tail_end) = (pmtud_state(true), start.wrapping_add(1200), start.wrapping_add(2560));
         p.start_probe(start, 1200, 1360, 1240);
-        p.sent(start, probe_end, 1240, 20, false);
-        p.sent(probe_end, tail_end, 1400, 20, false);
-        p.ack(tail_end, 1, 1000, 1000);
-        assert_eq!((p.info.search_low, p.info.current_mtu), (1400, 1500));
-        assert!(p.probe.is_none());
+        p.sent(start, probe_end, 1240, 20, false); p.sent(probe_end, tail_end, 1400, 20, false); p.ack(tail_end, 1, 1000, 1000);
+        assert!((p.info.search_low, p.info.current_mtu) == (1400, 1500) && p.probe.is_none());
     }
 }
 
@@ -191,33 +138,20 @@ fn pmtud_growth_evidence_security_bounds_holdoff_and_probe_timeout() {
 #[test]
 fn pmtud_growth_after_loss_preserves_byte_threshold_not_ack_growth() {
     let (mut a, mut b) = growth_pair(true, 100, Some(1100));
-    a.write(&vec![7; a.mss]).unwrap();
-    packet(&mut a, 40);
+    a.write(&vec![7; a.mss]).unwrap(); packet(&mut a, 40);
     let mut now = a.rto_deadline.unwrap();
-    a.timeout(now).unwrap();
-    deliver(&mut a, &mut b, now + 1);
-    deliver(&mut b, &mut a, now + 2);
+    a.timeout(now).unwrap(); deliver(&mut a, &mut b, now + 1); deliver(&mut b, &mut a, now + 2);
     assert_eq!(a.congestion.ssthresh(), 2120);
-    now += 3;
-    a.set_first_hop_mtu(now, 1500).unwrap();
-    for _ in 0..40 {
-        now += 10;
-        a.write(&vec![7; a.mss]).unwrap();
-        deliver(&mut a, &mut b, now);
-        deliver(&mut b, &mut a, now + 1);
-    }
+    now += 3; a.set_first_hop_mtu(now, 1500).unwrap();
+    for _ in 0..40 { now += 10; a.write(&vec![7; a.mss]).unwrap(); deliver(&mut a, &mut b, now); deliver(&mut b, &mut a, now + 1); }
     assert!(a.congestion.cwnd() > 5000 && a.congestion.ssthresh() == 2120);
     now = a.pmtud.as_ref().unwrap().next_deadline().unwrap();
-    a.timeout(now).unwrap();
-    a.write(&[7; 20_000]).unwrap();
-    let bytes = packet(&mut a, now + 1);
-    let probe = a.pmtud.as_ref().unwrap().probe.unwrap();
+    a.timeout(now).unwrap(); a.write(&[7; 20_000]).unwrap();
+    let (bytes, probe) = (packet(&mut a, now + 1), a.pmtud.as_ref().unwrap().probe.unwrap());
     packet(&mut a, now + 2);
     let (mut ack_only, threshold, window) = (a.congestion.clone(), a.congestion.ssthresh(), a.congestion.cwnd());
-    b.input(now + 3, &wire::parse(ip(a.tuple), &bytes).unwrap()).unwrap();
-    deliver(&mut b, &mut a, now + 4);
-    let mut generic = ack_only.clone();
-    generic.set_mss(a.mss as u32);
+    b.input(now + 3, &wire::parse(ip(a.tuple), &bytes).unwrap()).unwrap(); deliver(&mut b, &mut a, now + 4);
+    let mut generic = ack_only.clone(); generic.set_mss(a.mss as u32);
     assert_eq!(generic.ssthresh(), 2520);
     ack_only.set_path_mss(a.mss as u32);
     assert_eq!((ack_only.cwnd(), ack_only.ssthresh()), (window, threshold));
@@ -234,14 +168,8 @@ fn pmtud_growth_after_loss_preserves_byte_threshold_not_ack_growth() {
 #[test]
 fn pmtud_growth_header_budget_does_not_inflate_post_rto_byte_windows() {
     for algorithm in [CongestionAlgorithm::Reno, CongestionAlgorithm::Cubic] {
-        let cfg = ConnectionConfig {
-            pmtud: Some(PmtudConfig::new(1500)), congestion_algorithm: algorithm,
-            initial_window: InitialWindow::Iw10, nagle: false, ..config(65_536, 1460)
-        };
-        let (mut a, _) = pair(cfg, 100);
-        a.set_ip_header_len(60);
-        a.write(&vec![7; a.mss]).unwrap();
-        packet(&mut a, 40);
+        let (mut a, _) = pair(ConnectionConfig { pmtud: Some(PmtudConfig::new(1500)), congestion_algorithm: algorithm, initial_window: InitialWindow::Iw10, nagle: false, ..config(65_536, 1460) }, 100);
+        a.set_ip_header_len(60); a.write(&vec![7; a.mss]).unwrap(); packet(&mut a, 40);
         a.timeout(a.rto_deadline.unwrap()).unwrap();
         let (window, threshold) = (a.congestion.cwnd(), a.congestion.ssthresh());
         assert_eq!((window, threshold, a.retx_pending), (a.mss as u32, 2 * window, true));

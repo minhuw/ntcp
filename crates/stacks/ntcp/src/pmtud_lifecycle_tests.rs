@@ -1,29 +1,8 @@
+use super::pmtud_policy::{base_cfg, pmtud_state, unscaled_pair};
 use super::*;
-use crate::{Endpoint, EndpointConfig, PmtudConfig, pmtud::Pmtud};
+use crate::{Endpoint, EndpointConfig};
 
-fn cfg() -> ConnectionConfig {
-    ConnectionConfig {
-        pmtud: Some(PmtudConfig::new(1500)), initial_window: InitialWindow::Iw10,
-        nagle: false, timestamps: false, sack: false, delayed_ack_us: 0,
-        ..config(65_536, 1460)
-    }
-}
-
-fn state() -> Pmtud {
-    Pmtud::new(PmtudConfig::new(1500), 1500, true, 600_000_000).unwrap()
-}
-
-fn unscaled_pair(iss: u32) -> (Connection, Connection) {
-    let mut a = Connection::active(tuple(), cfg(), iss, 0).unwrap();
-    let bytes = packet(&mut a, 0);
-    let mut syn = wire::parse(ip(tuple()), &bytes).unwrap();
-    syn.options.window_scale = None;
-    let mut b = Connection::passive(reverse(tuple()), ConnectionConfig { pmtud: None, ..cfg() }, 900, 10, &syn).unwrap();
-    deliver(&mut b, &mut a, 20);
-    deliver(&mut a, &mut b, 30);
-    assert!(!a.scaling && !a.sack_receive);
-    (a, b)
-}
+fn cfg() -> ConnectionConfig { base_cfg(Some(1500), false, false) }
 
 #[test]
 //= https://www.rfc-editor.org/rfc/rfc4821#section-7.6.2
@@ -75,20 +54,16 @@ fn unscaled_pair(iss: u32) -> (Connection, Connection) {
 
 fn pmtud_lifecycle_real_repairs_isolated_and_second_hole_beyond_three_mss() {
     for (second_hole, iss) in [(false, 0), (false, u32::MAX - 4000), (true, 0), (true, u32::MAX - 4000)] {
-        let (mut a, mut b) = unscaled_pair(iss);
-        a.write(b"x").unwrap();
-        deliver(&mut a, &mut b, 32);
-        deliver(&mut b, &mut a, 33);
-        a.write(&[7; 20_000]).unwrap();
-        packet(&mut a, 40);
+        let (mut a, mut b) = unscaled_pair(cfg(), true, iss);
+        assert!(!a.scaling && !a.sack_receive);
+        a.write(b"x").unwrap(); deliver(&mut a, &mut b, 32); deliver(&mut b, &mut a, 33);
+        a.write(&[7; 20_000]).unwrap(); packet(&mut a, 40);
         let (probe, before) = (a.pmtud.as_ref().unwrap().probe.unwrap(), a.path_mtu_info().unwrap());
         let trailing: Vec<_> = (0..8).map(|_| packet(&mut a, 41)).collect();
         let trailing_end = a.snd_nxt;
         assert!(trailing_end.after(probe.trailing_end) && a.pmtud.as_ref().unwrap().probe.unwrap().trailing_end == trailing_end);
         for (n, bytes) in trailing.iter().enumerate() {
-            if second_hole && n == 5 { continue; }
-            b.input(43, &wire::parse(ip(a.tuple), bytes).unwrap()).unwrap();
-            deliver(&mut b, &mut a, 43);
+            if !(second_hole && n == 5) { b.input(43, &wire::parse(ip(a.tuple), bytes).unwrap()).unwrap(); deliver(&mut b, &mut a, 43); }
         }
         assert!(a.retx_pending);
         let mut repaired_probe = false;
@@ -103,19 +78,16 @@ fn pmtud_lifecycle_real_repairs_isolated_and_second_hole_beyond_three_mss() {
             if !repaired_probe && !probe.end.after(a.snd_una) {
                 repaired_probe = true;
                 if second_hole {
-                    assert!(a.snd_una.after(probe.trailing_end) && trailing_end.after(a.snd_una));
-                    assert!(a.pmtud.as_ref().unwrap().probe.is_some() && a.path_mtu_info().unwrap() == before);
+                    assert!(a.snd_una.after(probe.trailing_end) && trailing_end.after(a.snd_una)
+                        && a.pmtud.as_ref().unwrap().probe.is_some() && a.path_mtu_info().unwrap() == before);
                 }
             }
             if a.pmtud.as_ref().unwrap().probe.is_none() { break; }
         }
-        assert!(repaired_probe && a.pmtud.as_ref().unwrap().probe.is_none());
         let info = a.path_mtu_info().unwrap();
-        if second_hole {
-            assert_eq!(info, before);
-        } else {
-            assert_eq!((info.search_high, info.current_mtu), (probe.size - 1, before.search_low));
-        }
+        assert!(repaired_probe && a.pmtud.as_ref().unwrap().probe.is_none());
+        if second_hole { assert_eq!(info, before); }
+        else { assert_eq!((info.search_high, info.current_mtu), (probe.size - 1, before.search_low)); }
     }
 }
 
@@ -163,146 +135,69 @@ fn pmtud_lifecycle_real_repairs_isolated_and_second_hole_beyond_three_mss() {
 //# Packetization Layer SHOULD conduct MTU verification as described in Section 7.8.
 
 fn pmtud_lifecycle_multi_increase_keeps_verification_baseline_and_loss_evidence() {
-    let mut p = state();
-    p.info.current_mtu = 1024;
-    let mut seq = Seq(u32::MAX - 1000);
+    let mut p = pmtud_state(true); p.info.current_mtu = 1024; let mut seq = Seq(u32::MAX - 1000);
     for (now, size) in [(100, 1240), (1000, 1380), (2000, 1440)] {
         let end = seq.wrapping_add(size - 40);
-        p.start_probe(seq, size - 40, 3000, size);
-        p.sent(seq, end, size, 20, false);
-        p.ack(end, now, 1000, 1000);
-        assert_eq!(p.info.current_mtu, size);
-        seq = end;
-        for _ in 0..4 {
-            let end = seq.wrapping_add(size - 40);
-            p.sent(seq, end, size, 20, false);
-            p.sent(seq, end, size, 20, true);
-            seq = end;
-        }
+        p.start_probe(seq, size - 40, 3000, size); p.sent(seq, end, size, 20, false); p.ack(end, now, 1000, 1000);
+        assert_eq!(p.info.current_mtu, size); seq = end;
+        for _ in 0..4 { let e = seq.wrapping_add(size - 40); p.sent(seq, e, size, 20, false); p.sent(seq, e, size, 20, true); seq = e; }
     }
-    p.ack(seq, 2100, 1000, 1000);
-    assert_eq!(p.info.current_mtu, 1440);
-    p.ack(seq, 3999, 1000, 1000);
-    assert_eq!(p.info.current_mtu, 1440);
-    p.ack(seq, 4000, 1000, 1000);
-    assert_eq!((p.info.current_mtu, p.info.search_low, p.info.search_high), (1024, 1024, 1439));
-
-    // Increase on verification expiry requires new observation interval (or rolls back if due).
+    for (t, exp) in [(2100, 1440), (3999, 1440)] { p.ack(seq, t, 1000, 1000); assert_eq!(p.info.current_mtu, exp); }
+    p.ack(seq, 4000, 1000, 1000); assert_eq!((p.info.current_mtu, p.info.search_low, p.info.search_high), (1024, 1024, 1439));
     for prior_loss in [false, true] {
-        let mut p = state();
-        p.info.current_mtu = 1024;
-        p.start_probe(Seq(0), 1200, 3000, 1240);
-        p.sent(Seq(0), Seq(1200), 1240, 20, false);
-        p.ack(Seq(1200), 100, 1000, 1000);
+        let mut p = pmtud_state(true); p.info.current_mtu = 1024;
+        p.start_probe(Seq(0), 1200, 3000, 1240); p.sent(Seq(0), Seq(1200), 1240, 20, false); p.ack(Seq(1200), 100, 1000, 1000);
         let mut seq = Seq(1200);
-        for _ in 0..4 {
-            let end = seq.wrapping_add(1200);
-            p.sent(seq, end, 1240, 20, false);
-            if prior_loss { p.sent(seq, end, 1240, 20, true); }
-            seq = end;
-        }
+        for _ in 0..4 { let e = seq.wrapping_add(1200); p.sent(seq, e, 1240, 20, false); if prior_loss { p.sent(seq, e, 1240, 20, true); } seq = e; }
         p.ack(seq, 2000, 1000, 1000);
         let end = seq.wrapping_add(1340);
-        p.start_probe(seq, 1340, 3000, 1380);
-        p.sent(seq, end, 1380, 20, false);
-        p.ack(end, 2100, 1000, 1000);
-        seq = end;
-        if prior_loss {
-            assert_eq!((p.info.current_mtu, p.info.search_low, p.info.search_high), (1024, 1024, 1379));
-            continue;
-        }
+        p.start_probe(seq, 1340, 3000, 1380); p.sent(seq, end, 1380, 20, false); p.ack(end, 2100, 1000, 1000); seq = end;
+        if prior_loss { assert_eq!((p.info.current_mtu, p.info.search_low, p.info.search_high), (1024, 1024, 1379)); continue; }
         assert_eq!(p.info.current_mtu, 1380);
-        for n in 0..4 {
-            let end = seq.wrapping_add(1340);
-            p.sent(seq, end, 1380, 20, false);
-            if n < 2 { p.sent(seq, end, 1380, 20, true); }
-            seq = end;
-        }
-        p.ack(seq, 4099, 1000, 1000);
-        assert_eq!(p.info.current_mtu, 1380);
-        p.ack(seq, 4100, 1000, 1000);
-        assert_eq!((p.info.current_mtu, p.info.search_low, p.info.search_high), (1024, 1024, 1379));
+        for n in 0..4 { let e = seq.wrapping_add(1340); p.sent(seq, e, 1380, 20, false); if n < 2 { p.sent(seq, e, 1380, 20, true); } seq = e; }
+        p.ack(seq, 4099, 1000, 1000); assert_eq!(p.info.current_mtu, 1380);
+        p.ack(seq, 4100, 1000, 1000); assert_eq!((p.info.current_mtu, p.info.search_low, p.info.search_high), (1024, 1024, 1379));
     }
 }
 
 #[test]
 fn pmtud_lifecycle_timers_trailing_loss_and_local_rejection() {
-    let ep_pkt = |a: &mut Endpoint, now: u64| {
-        let mut bytes = vec![0; 2000];
-        let tx = a.poll_transmit(now, &mut bytes, 16).unwrap().packet.unwrap();
-        bytes.truncate(tx.len);
-        (tx.ip, bytes)
-    };
+    let ep_pkt = |a: &mut Endpoint, now: u64| { let mut b = vec![0; 2000]; let tx = a.poll_transmit(now, &mut b, 16).unwrap().packet.unwrap(); b.truncate(tx.len); (tx.ip, b) };
     let mut a = Endpoint::new(EndpointConfig { connection: cfg(), ..Default::default() }, [1; 32], 0, |_| true).unwrap();
     let id = a.connect(0, tuple().local, tuple().remote).unwrap();
     let (meta, bytes) = ep_pkt(&mut a, 0);
     let mut b = Connection::passive(reverse(tuple()), ConnectionConfig { pmtud: None, ..cfg() }, 900, 10, &wire::parse(meta, &bytes).unwrap()).unwrap();
     a.input(20, ip(b.tuple), &packet(&mut b, 20)).unwrap();
-    let (meta, bytes) = ep_pkt(&mut a, 30);
-    b.input(30, &wire::parse(meta, &bytes).unwrap()).unwrap();
+    let (meta, bytes) = ep_pkt(&mut a, 30); b.input(30, &wire::parse(meta, &bytes).unwrap()).unwrap();
     a.write(id, &[1; 1460]).unwrap();
-    let (meta, bytes) = ep_pkt(&mut a, 40);
-    let data = wire::parse(meta, &bytes).unwrap();
+    let (meta, bytes) = ep_pkt(&mut a, 40); let data = wire::parse(meta, &bytes).unwrap();
     assert!(a.pmtu_feedback(41, tuple(), data.header.sequence, 1500, 20, 1006).unwrap());
-    b.input(42, &data).unwrap();
-    let ack = packet(&mut b, 43);
-    a.input(43, ip(b.tuple), &ack).unwrap();
-    let dl = a.next_deadline().unwrap();
-    assert_eq!(dl, 600_000_041);
+    b.input(42, &data).unwrap(); let ack = packet(&mut b, 43); a.input(43, ip(b.tuple), &ack).unwrap();
+    let dl = a.next_deadline().unwrap(); assert_eq!(dl, 600_000_041);
     a.input(dl, ip(b.tuple), &ack).unwrap();
-    assert_eq!(a.next_deadline(), Some(dl));
-    assert!(!a.on_timeout(dl, 1).unwrap());
-    assert_eq!(a.path_mtu_info(id).unwrap().unwrap().search_high, 1500);
-    a.write(id, &[9; 20_000]).unwrap();
-    assert!(ep_pkt(&mut a, dl).1.len() + 20 > 1006);
-
-    // Saturated deadline is consumed once.
-    let (mut c, _) = unscaled_pair(0);
-    c.pmtud.as_mut().unwrap().deadline = Some(u64::MAX);
-    c.update_time(u64::MAX).unwrap();
-    assert_eq!(c.next_deadline(), Some(u64::MAX));
-    c.timeout(u64::MAX).unwrap();
-    assert_eq!((c.pmtud.as_ref().unwrap().deadline, c.next_deadline()), (None, None));
-
-    // Detected trailing loss survives delivery without retry.
-    let mut p = state();
-    p.start_probe(Seq(0), 1200, 3000, 1240);
-    p.sent(Seq(0), Seq(1200), 1240, 20, false);
-    for n in 0..5 {
-        p.sent(Seq(1200 + n * 1000), Seq(2200 + n * 1000), 1040, 20, false);
-    }
+    assert!(a.next_deadline() == Some(dl) && !a.on_timeout(dl, 1).unwrap() && a.path_mtu_info(id).unwrap().unwrap().search_high == 1500);
+    a.write(id, &[9; 20_000]).unwrap(); assert!(ep_pkt(&mut a, dl).1.len() + 20 > 1006);
+    let (mut c, _) = unscaled_pair(cfg(), true, 0);
+    c.pmtud.as_mut().unwrap().deadline = Some(u64::MAX); c.update_time(u64::MAX).unwrap(); assert_eq!(c.next_deadline(), Some(u64::MAX));
+    c.timeout(u64::MAX).unwrap(); assert_eq!((c.pmtud.as_ref().unwrap().deadline, c.next_deadline()), (None, None));
+    let mut p = pmtud_state(true);
+    p.start_probe(Seq(0), 1200, 3000, 1240); p.sent(Seq(0), Seq(1200), 1240, 20, false);
+    for n in 0..5 { p.sent(Seq(1200 + n * 1000), Seq(2200 + n * 1000), 1040, 20, false); }
     p.sent(Seq(0), Seq(984), 1024, 20, true);
-    let mut before = p.info;
-    before.search_low = 1040;
-    p.loss(Seq(5200), false);
-    p.ack(Seq(5200), 100, 1000, 1000);
-    assert!(p.probe.is_some() && p.info == before);
-    p.ack(Seq(6200), 110, 1000, 1000);
-    assert!(p.probe.is_none() && p.info == before);
-
-    // Local rejection invalidates only latest evidence without fabricating loss.
-    let mut p = state();
-    p.sent(Seq(0), Seq(1460), 1500, 20, false);
-    p.start_probe(Seq(1460), 1200, 3000, 1240);
-    p.sent(Seq(1460), Seq(2660), 1240, 20, false);
+    let mut before = p.info; before.search_low = 1040;
+    p.loss(Seq(5200), false); p.ack(Seq(5200), 100, 1000, 1000); assert!(p.probe.is_some() && p.info == before);
+    p.ack(Seq(6200), 110, 1000, 1000); assert!(p.probe.is_none() && p.info == before);
+    let mut p = pmtud_state(true);
+    p.sent(Seq(0), Seq(1460), 1500, 20, false); p.start_probe(Seq(1460), 1200, 3000, 1240); p.sent(Seq(1460), Seq(2660), 1240, 20, false);
     let before = p.info;
-    assert!(!p.reject_latest(Seq(0), Seq(1460)) && p.probe.is_some());
-    assert!(p.reject_latest(Seq(1460), Seq(2660)) && !p.reject_latest(Seq(1460), Seq(2660)));
-    assert!(p.probe.is_none() && p.info == before && p.deadline.is_none());
-    assert!(!p.feedback(10, Seq(1460), 1240, 20, 1006) && p.feedback(10, Seq(0), 1500, 20, 1006));
+    assert!(!p.reject_latest(Seq(0), Seq(1460)) && p.probe.is_some() && p.reject_latest(Seq(1460), Seq(2660)) && !p.reject_latest(Seq(1460), Seq(2660))
+        && p.probe.is_none() && p.info == before && p.deadline.is_none() && !p.feedback(10, Seq(1460), 1240, 20, 1006) && p.feedback(10, Seq(0), 1500, 20, 1006));
     for rejected_retry in [false, true] {
-        let mut p = state();
-        p.info.current_mtu = 1024;
-        p.start_probe(Seq(0), 1200, 3000, 1240);
-        p.sent(Seq(0), Seq(1200), 1240, 20, false);
-        p.ack(Seq(1200), 100, 1000, 1000);
-        for n in 1..=if rejected_retry { 10 } else { 9 } {
-            p.sent(Seq(n * 1200), Seq((n + 1) * 1200), 1240, 20, false);
-        }
-        p.sent(Seq(1200), Seq(2400), 1240, 20, true);
-        p.sent(Seq(2400), Seq(3600), 1240, 20, rejected_retry);
-        assert!(p.reject_latest(Seq(2400), Seq(3600)));
-        p.ack(Seq(13_200), 2100, 1000, 1000);
+        let mut p = pmtud_state(true); p.info.current_mtu = 1024;
+        p.start_probe(Seq(0), 1200, 3000, 1240); p.sent(Seq(0), Seq(1200), 1240, 20, false); p.ack(Seq(1200), 100, 1000, 1000);
+        for n in 1..=if rejected_retry { 10 } else { 9 } { p.sent(Seq(n * 1200), Seq((n + 1) * 1200), 1240, 20, false); }
+        p.sent(Seq(1200), Seq(2400), 1240, 20, true); p.sent(Seq(2400), Seq(3600), 1240, 20, rejected_retry);
+        assert!(p.reject_latest(Seq(2400), Seq(3600))); p.ack(Seq(13_200), 2100, 1000, 1000);
         assert_eq!(p.info.current_mtu, if rejected_retry { 1240 } else { 1024 });
     }
 }

@@ -1,17 +1,3 @@
-// The receive queue: received payload held as frames, charged by what it
-// holds, as Linux keeps skbs on sk_receive_queue (in order) and in the
-// out-of-order rbtree, each charged its truesize to sk_rmem_alloc.
-//
-// In-order data is a deque of frames, read from the front; a frame is
-// released when its last byte is read (Linux tcp_eat_recv_skb). Data
-// beyond a gap is a BTreeMap of non-overlapping entries keyed by stream
-// offset, beside the maximal contiguous runs they form, which answer the
-// SACK, D-SACK and FIN queries in one lookup. Report anchors (one per
-// out-of-order arrival, at its first new byte) are a set of offsets.
-// Offsets are u64 stream offsets from the queue's start; sequence numbers
-// are converted at the edge, so the maps never compare wrapped sequences.
-// An empty queue holds no heap storage, except a drained in-order deque
-// its connection keeps while active (`spare`).
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use core::mem::size_of;
 use ntcp_buffer::RxFrame;
@@ -22,24 +8,17 @@ use crate::seq::Seq;
 pub(crate) struct ReceiveOutcome {
     pub new_bytes: usize,
     pub sack_overflow: bool,
-    // next() changed, including consumption of FIN.
     pub advanced: bool,
-    // FIN became contiguous during this insertion, not merely accepted.
     pub fin: bool,
-    // Nonempty segment starts away from the previous next(), even if rejected.
     pub out_of_order: bool,
-    // The allocator refused the memory to hold the new text: nothing of the
-    // segment was taken, and the queue is as it was.
     pub refused: bool,
-    // The truesize of the frame the insertion took, 0 if none: the skb
-    // truesize Linux's receive window rules weigh (scaling_ratio, check #2
-    // of tcp_grow_window), less RX_ENTRY_TRUESIZE.
     pub truesize: usize,
 }
 
-// Accepted payload: borrowed from the segment, copied into a heap frame
-// (truesize = length) for the part the queue keeps, or a frame the queue
-// takes as it is.
+impl ReceiveOutcome {
+    fn refused() -> Self { Self { refused: true, ..Default::default() } }
+}
+
 pub(crate) enum RxPayload<'a> {
     Borrowed(&'a [u8]),
     #[cfg(test)]
@@ -54,29 +33,16 @@ impl RxPayload<'_> {
             Self::Owned(frame) => frame,
         }
     }
-
-    fn len(&self) -> usize {
-        self.bytes().len()
-    }
-
-    // The frame holding bytes `from..to` of the payload: a borrowed
-    // payload is copied into a heap frame of that length, whose allocation
-    // may be refused.
+    fn len(&self) -> usize { self.bytes().len() }
     #[cfg(test)]
     fn into_frame(self, from: usize, to: usize) -> Result<RxFrame, ()> {
         match self {
             Self::Borrowed(bytes) => heap_copy(&bytes[from..to]),
-            Self::Owned(mut frame) => {
-                frame.truncate(to);
-                frame.advance(from);
-                Ok(frame)
-            }
+            Self::Owned(mut frame) => { frame.truncate(to); frame.advance(from); Ok(frame) }
         }
     }
 }
 
-// A heap frame holding a copy of `bytes`, allocated to their length, or
-// none if the allocator refuses it.
 pub(crate) fn heap_copy(bytes: &[u8]) -> Result<RxFrame, ()> {
     let mut copy = alloc::vec::Vec::new();
     copy.try_reserve_exact(bytes.len()).map_err(|_| ())?;
@@ -84,49 +50,17 @@ pub(crate) fn heap_copy(bytes: &[u8]) -> Result<RxFrame, ()> {
     Ok(RxFrame::from_vec(copy))
 }
 
-// An entry beyond a gap: its frame, and whether a PUSH mark lies in it.
-struct OfoSeg {
-    frame: RxFrame,
-    push: bool,
-}
+struct OfoSeg { frame: RxFrame, push: bool }
 
-// The heap bytes of one BTreeMap node with `pair`-byte entries, an
-// internal node's (std's B = 6: 11 entries, 12 edges, parent pointer,
-// index and length) and so at least a leaf's.
-const fn node_bytes(pair: usize) -> usize {
-    16 + 11 * pair + 12 * size_of::<usize>()
-}
-
-// What a BTreeMap of `len` entries of `pair` bytes holds at most: its root,
-// and one node per 5 entries beyond it, as std keeps every other node at
-// least 5 entries full.
-const fn map_bytes(len: usize, pair: usize) -> usize {
-    if len == 0 {
-        0
-    } else {
-        node_bytes(pair) * (1 + len / 5)
-    }
-}
+const fn node_bytes(pair: usize) -> usize { 16 + 11 * pair + 12 * size_of::<usize>() }
+const fn map_bytes(len: usize, pair: usize) -> usize { if len == 0 { 0 } else { node_bytes(pair) * (1 + len / 5) } }
 
 const OFO_PAIR: usize = size_of::<u64>() + size_of::<OfoSeg>();
 const RUN_PAIR: usize = 2 * size_of::<u64>();
 const ANCHOR_PAIR: usize = size_of::<u64>();
 
-// The truesize every held entry adds to its frame's (`rmem`), as Linux's
-// SKB_TRUESIZE adds struct sk_buff and skb_shared_info (256 + 320 B on
-// x86_64): an in-order deque slot (size_of RxFrame, 40 B), plus an
-// out-of-order map node's share at minimum occupancy (an internal node of
-// 11 (u64, OfoSeg) pairs and 12 edges, 728 B, over 5 entries: 146 B),
-// rounded up to a cache line: 192 B. It leaves out the runs and anchors
-// maps' shares (at most one of each per entry: 58 and 40 B) and the
-// allocator's per-frame header; storage() charges the maps as allocated.
-// Constant, so that the window never depends on the deque's or the map's
-// allocation history.
 pub(crate) const RX_ENTRY_TRUESIZE: usize =
     (size_of::<RxFrame>() + node_bytes(OFO_PAIR).div_ceil(5)).next_multiple_of(64);
-
-// The in-order deque storage a drained queue keeps for its connection:
-// one page, as the send ring's SEND_RING_RESERVE.
 pub(crate) const DEQUE_RESERVE: usize = 4096;
 
 #[derive(Clone, Copy)]
@@ -135,16 +69,11 @@ pub(crate) struct RxOutputUndo {
     dsack: Option<(Seq, Seq)>,
     report_debt: usize,
     pending_first: Option<Seq>,
-    // The anchor the output consumed.
     anchor: Option<u64>,
 }
 
-// SYN data held until the handshake is validated: its frame (none if
-// empty), length, FIN and PUSH.
 type DeferredSyn = (Option<RxFrame>, usize, bool, bool);
 
-// One input can lend one frame. While it is in the queue, keep its
-// address range so that removing it gives ownership back to the input.
 #[derive(Default)]
 enum Lend {
     #[default]
@@ -154,84 +83,34 @@ enum Lend {
     Returned(RxFrame),
 }
 
-// Take a device buffer straight into an empty socket. Its descriptor is
-// local to the receive cursors for both handoff and read, and accepting it
-// needs no allocator. The regular deque owns copied data, out-of-order
-// promotions and subsequent frames, in stream order after this prefix.
 #[derive(Default)]
-struct FrameQueue {
-    first: Option<RxFrame>,
-    rest: VecDeque<RxFrame>,
-}
+struct FrameQueue { first: Option<RxFrame>, rest: VecDeque<RxFrame> }
 
 impl FrameQueue {
-    fn len(&self) -> usize {
-        usize::from(self.first.is_some()) + self.rest.len()
-    }
-
-    fn is_empty(&self) -> bool {
-        self.first.is_none() && self.rest.is_empty()
-    }
-
-    // The inline slot belongs to the connection. Only overflow storage
-    // adds a separate allocation to the socket's charge.
-    fn capacity(&self) -> usize {
-        self.rest.capacity()
-    }
-
-    fn try_reserve(&mut self, count: usize) -> Result<(), alloc::collections::TryReserveError> {
-        self.rest.try_reserve(count)
-    }
-
-    fn push_back(&mut self, frame: RxFrame) {
-        self.rest.push_back(frame);
-    }
-
-    fn pop_front(&mut self) -> Option<RxFrame> {
-        self.first.take().or_else(|| self.rest.pop_front())
-    }
-
-    fn pop_back(&mut self) -> Option<RxFrame> {
-        self.rest.pop_back().or_else(|| self.first.take())
-    }
-
-    fn front_mut(&mut self) -> Option<&mut RxFrame> {
-        self.first.as_mut().or_else(|| self.rest.front_mut())
-    }
-
-    fn iter(&self) -> impl DoubleEndedIterator<Item = &RxFrame> {
-        self.first.iter().chain(self.rest.iter())
-    }
-
-    fn into_iter(self) -> impl Iterator<Item = RxFrame> {
-        self.first.into_iter().chain(self.rest)
-    }
-
+    fn len(&self) -> usize { usize::from(self.first.is_some()) + self.rest.len() }
+    fn is_empty(&self) -> bool { self.first.is_none() && self.rest.is_empty() }
+    fn capacity(&self) -> usize { self.rest.capacity() }
+    fn try_reserve(&mut self, count: usize) -> Result<(), alloc::collections::TryReserveError> { self.rest.try_reserve(count) }
+    fn push_back(&mut self, frame: RxFrame) { self.rest.push_back(frame); }
+    fn pop_front(&mut self) -> Option<RxFrame> { self.first.take().or_else(|| self.rest.pop_front()) }
+    fn pop_back(&mut self) -> Option<RxFrame> { self.rest.pop_back().or_else(|| self.first.take()) }
+    fn front_mut(&mut self) -> Option<&mut RxFrame> { self.first.as_mut().or_else(|| self.rest.front_mut()) }
+    fn iter(&self) -> impl DoubleEndedIterator<Item = &RxFrame> { self.first.iter().chain(self.rest.iter()) }
+    fn into_iter(self) -> impl Iterator<Item = RxFrame> { self.first.into_iter().chain(self.rest) }
     fn drain(&mut self, range: core::ops::RangeFrom<usize>) -> impl Iterator<Item = RxFrame> + '_ {
         let start = range.start.saturating_sub(usize::from(self.first.is_some()));
-        let front = if range.start == 0 {
-            self.first.take()
-        } else {
-            None
-        };
+        let front = (range.start == 0).then(|| self.first.take()).flatten();
         front.into_iter().chain(self.rest.drain(start..))
     }
 }
 
-// Keep what an established stream with no gaps reads contiguous: the
-// in-order queue and its byte/sequence accounting, the tag of
-// `deferred_syn` and the length of `runs` (which end with it) and the head
-// of `lend` and `inorder` (which begin with it). The out-of-order maps and
-// SACK report history are cold.
+// Hot in-order fields contiguous; OOO maps and SACK history cold.
 #[repr(C)]
 pub(crate) struct RxQueue {
     deferred_syn: Option<DeferredSyn>,
-    // Start -> end of each maximal run of held out-of-order bytes.
     runs: BTreeMap<u64, u64>,
-    // The sequence and stream offset of the first unread byte.
     read: u64,
     readable: usize,
-    // Running sums over held frames: their truesize, and how many.
     frames: usize,
     entries: usize,
     report_debt: usize,
@@ -239,7 +118,6 @@ pub(crate) struct RxQueue {
     fin_sequence: Option<Seq>,
     dsack: Option<(Seq, Seq)>,
     read_base: Seq,
-    // Set on insertion. `shed` clears it after releasing all three maps.
     rooted: bool,
     pushed: bool,
     eof: bool,
@@ -266,79 +144,31 @@ impl core::fmt::Debug for RxQueue {
 impl RxQueue {
     pub(crate) fn new(start: Seq) -> Self {
         Self {
-            inorder: FrameQueue::default(),
-            ofo: BTreeMap::new(),
-            runs: BTreeMap::new(),
-            anchors: BTreeSet::new(),
-            rooted: false,
-            read_base: start,
-            read: 0,
-            readable: 0,
-            ofo_bytes: 0,
-            pushed: false,
-            deferred_syn: None,
-            fin_sequence: None,
-            eof: false,
-            latest: None,
-            reported: [None; 4],
-            report_debt: 0,
-            pending_first: None,
-            dsack: None,
-            frames: 0,
-            entries: 0,
-            lend: Lend::None,
+            inorder: FrameQueue::default(), ofo: BTreeMap::new(), runs: BTreeMap::new(),
+            anchors: BTreeSet::new(), rooted: false, read_base: start, read: 0, readable: 0,
+            ofo_bytes: 0, pushed: false, deferred_syn: None, fin_sequence: None, eof: false,
+            latest: None, reported: [None; 4], report_debt: 0, pending_first: None, dsack: None,
+            frames: 0, entries: 0, lend: Lend::None,
         }
     }
 
-    // Whether the in-order deque is drained and still allocated, and its
-    // release. Deferred SYN data keeps the slot it reserved for its
-    // promotion (`defer_syn`).
-    pub(crate) fn spare(&self) -> bool {
-        self.inorder.is_empty() && self.inorder.capacity() != 0 && self.deferred_syn.is_none()
-    }
+    pub(crate) fn spare(&self) -> bool { self.inorder.is_empty() && self.inorder.capacity() != 0 && self.deferred_syn.is_none() }
+    pub(crate) fn release_spare(&mut self) { debug_assert!(self.inorder.is_empty()); self.inorder = FrameQueue::default(); }
 
-    pub(crate) fn release_spare(&mut self) {
-        debug_assert!(self.inorder.is_empty());
-        self.inorder = FrameQueue::default();
-    }
-
-    // What the queue holds less a spare deque (at most DEQUE_RESERVE), as
-    // the tests of a drained queue weigh it.
     #[cfg(test)]
     pub(crate) fn storage_less_spare(&self) -> usize {
-        if !self.spare() {
-            return self.storage();
-        }
+        if !self.spare() { return self.storage(); }
         let deque = self.inorder.capacity() * size_of::<RxFrame>();
         assert!(deque <= DEQUE_RESERVE, "{deque}");
         self.storage() - deque
     }
 
-    // Lends `frame`, the received segment whose payload the next insertions
-    // borrow: the part one of them holds is taken from it, trimmed, in
-    // place of a copy. Until `end_lend`, the queue drops no frame it took
-    // from it.
-    pub(crate) fn lend(&mut self, frame: RxFrame) {
-        debug_assert!(matches!(self.lend, Lend::None));
-        self.lend = Lend::Available(frame);
-    }
-
-    // Ends the lend: the frame if the queue did not take it or has let it
-    // go since, which its lender drops once the segment is processed.
+    pub(crate) fn lend(&mut self, frame: RxFrame) { debug_assert!(matches!(self.lend, Lend::None)); self.lend = Lend::Available(frame); }
     pub(crate) fn end_lend(&mut self) -> Option<RxFrame> {
-        match core::mem::take(&mut self.lend) {
-            Lend::Available(frame) | Lend::Returned(frame) => Some(frame),
-            Lend::None | Lend::Held(_) => None,
-        }
+        match core::mem::take(&mut self.lend) { Lend::Available(f) | Lend::Returned(f) => Some(f), Lend::None | Lend::Held(_) => None }
     }
 
-    // The frame holding bytes `from..to` of `payload`.
-    fn payload_frame(
-        &mut self,
-        payload: RxPayload<'_>,
-        from: usize,
-        to: usize,
-    ) -> Result<RxFrame, ()> {
+    fn payload_frame(&mut self, payload: RxPayload<'_>, from: usize, to: usize) -> Result<RxFrame, ()> {
         match payload {
             RxPayload::Borrowed(bytes) => self.frame_of(&bytes[from..to]),
             #[cfg(test)]
@@ -346,162 +176,88 @@ impl RxQueue {
         }
     }
 
-    // The frame holding `bytes`, part of the payload being inserted: the
-    // lent frame trimmed to them, or else a heap copy, whose allocation may
-    // be refused. Empty bytes (a SYN's empty text, deferred with its FIN)
-    // take nothing from the lend: trimmed to nothing at the segment's end,
-    // the lent frame would lie past its range, and `discard` would not
-    // know it for the lent frame and would release it during its input.
     pub(crate) fn frame_of(&mut self, bytes: &[u8]) -> Result<RxFrame, ()> {
         if let Lend::Available(frame) = &mut self.lend {
             let base = frame.as_ptr() as usize;
             let end = base + frame.len();
             if !bytes.is_empty() && frame.retain_slice(bytes) {
-                let Lend::Available(frame) =
-                    core::mem::replace(&mut self.lend, Lend::Held(base..end))
-                else {
-                    unreachable!()
-                };
+                let Lend::Available(frame) = core::mem::replace(&mut self.lend, Lend::Held(base..end)) else { unreachable!() };
                 return Ok(frame);
             }
         }
         heap_copy(bytes)
     }
 
-    // Drops a frame the queue no longer holds, except the lent one, which
-    // goes back to the lend.
     fn discard(&mut self, frame: RxFrame) {
-        if let Lend::Held(bytes) = &self.lend
-            && bytes.contains(&(frame.as_ptr() as usize))
-        {
+        if let Lend::Held(bytes) = &self.lend && bytes.contains(&(frame.as_ptr() as usize)) {
             self.lend = Lend::Returned(frame);
         }
     }
 
-    pub(crate) fn has_held_frames(&self) -> bool {
-        self.entries != 0
-    }
+    pub(crate) fn has_held_frames(&self) -> bool { self.entries != 0 }
 
     pub(crate) fn inorder_meta(&self, idx: usize) -> Option<(usize, usize)> {
-        let frame = if let Some(first) = &self.inorder.first {
-            if idx == 0 {
-                first
-            } else {
-                self.inorder.rest.get(idx - 1)?
-            }
-        } else {
-            self.inorder.rest.get(idx)?
+        let frame = match &self.inorder.first {
+            Some(first) if idx == 0 => first,
+            Some(_) => self.inorder.rest.get(idx - 1)?,
+            None => self.inorder.rest.get(idx)?,
         };
         Some((frame.len(), frame.truesize()))
     }
 
-    // Linux's sk_rmem_alloc: every held frame's truesize plus
-    // RX_ENTRY_TRUESIZE.
-    pub(crate) fn rmem(&self) -> usize {
-        self.frames + self.entries * RX_ENTRY_TRUESIZE
-    }
+    pub(crate) fn rmem(&self) -> usize { self.frames + self.entries * RX_ENTRY_TRUESIZE }
 
-    // The heap the queue holds, as the memory budget charges it: the
-    // frames, the in-order deque's slots and the maps' nodes (a bound
-    // the counting-allocator test checks).
     pub(crate) fn storage(&self) -> usize {
         let inorder = self.frames + self.inorder.capacity() * size_of::<RxFrame>();
         if !self.rooted {
             debug_assert!(self.ofo.is_empty() && self.runs.is_empty() && self.anchors.is_empty());
             return inorder;
         }
-        inorder
-            + map_bytes(self.ofo.len(), OFO_PAIR)
-            + map_bytes(self.runs.len(), RUN_PAIR)
-            + map_bytes(self.anchors.len(), ANCHOR_PAIR)
+        inorder + map_bytes(self.ofo.len(), OFO_PAIR) + map_bytes(self.runs.len(), RUN_PAIR) + map_bytes(self.anchors.len(), ANCHOR_PAIR)
     }
 
-    fn hold(&mut self, frame: &RxFrame) {
-        self.frames += frame.truesize();
-        self.entries += 1;
-    }
+    fn hold(&mut self, frame: &RxFrame) { self.frames += frame.truesize(); self.entries += 1; }
+    fn release(&mut self, frame: RxFrame) { self.frames -= frame.truesize(); self.entries -= 1; self.discard(frame); }
 
-    fn release(&mut self, frame: RxFrame) {
-        self.frames -= frame.truesize();
-        self.entries -= 1;
-        self.discard(frame);
-    }
-
-    // std's BTreeMap keeps its root leaf after its last entry is removed:
-    // an emptied map gives it back, so an idle queue holds no storage.
     fn shed(&mut self) {
         if !self.rooted {
             debug_assert!(self.ofo.is_empty() && self.runs.is_empty() && self.anchors.is_empty());
             return;
         }
         self.rooted = !self.ofo.is_empty() || !self.runs.is_empty() || !self.anchors.is_empty();
-        if self.ofo.is_empty() {
-            self.ofo = BTreeMap::new();
-        }
-        if self.runs.is_empty() {
-            self.runs = BTreeMap::new();
-        }
-        if self.anchors.is_empty() {
-            self.anchors = BTreeSet::new();
-        }
+        if self.ofo.is_empty() { self.ofo = BTreeMap::new(); }
+        if self.runs.is_empty() { self.runs = BTreeMap::new(); }
+        if self.anchors.is_empty() { self.anchors = BTreeSet::new(); }
     }
 
-    fn seq(&self, offset: u64) -> Seq {
-        self.read_base.wrapping_add((offset - self.read) as u32)
-    }
-
-    // The stream offset of `seq`, if it is not before the read point.
+    fn seq(&self, offset: u64) -> Seq { self.read_base.wrapping_add((offset - self.read) as u32) }
     fn offset(&self, seq: Seq) -> Option<u64> {
-        let distance = seq.distance_from(self.read_base);
-        (distance < 1 << 31).then(|| self.read + u64::from(distance))
+        let d = seq.distance_from(self.read_base);
+        (d < 1 << 31).then(|| self.read + u64::from(d))
     }
-
-    // The out-of-order run holding byte `offset`.
     fn run_at(&self, offset: u64) -> Option<(u64, u64)> {
-        self.runs
-            .range(..=offset)
-            .next_back()
-            .filter(|&(_, &end)| end > offset)
-            .map(|(&start, &end)| (start, end))
+        self.runs.range(..=offset).next_back().filter(|&(_, &end)| end > offset).map(|(&s, &e)| (s, e))
     }
-
-    // The first out-of-order run that ends after `offset`.
     fn run_from(&self, offset: u64) -> Option<(u64, u64)> {
-        self.run_at(offset)
-            .or_else(|| self.runs.range(offset..).next().map(|(&s, &e)| (s, e)))
+        self.run_at(offset).or_else(|| self.runs.range(offset..).next().map(|(&s, &e)| (s, e)))
     }
 
-    // Only the initial SYN prefix can be staged. No presence/reporting
-    // state is published until validated establishment; next() remains
-    // IRS+1 throughout. The deque slot promotion needs is taken now, so
-    // that establishment never allocates; a refusal stages nothing, and
-    // lets the frame go (`discard`: a lent one goes back to the lend).
     pub(crate) fn defer_syn(&mut self, frame: RxFrame, fin: bool, push: bool) -> Result<(), ()> {
         assert!(!self.has_data() && self.fin_sequence.is_none() && self.deferred_syn.is_none());
         let len = frame.len();
-        if len != 0 && self.inorder.try_reserve(1).is_err() {
-            self.discard(frame);
-            return Err(());
-        }
+        if len != 0 && self.inorder.try_reserve(1).is_err() { self.discard(frame); return Err(()); }
         let frame = (len != 0).then_some(frame);
-        if let Some(frame) = &frame {
-            self.hold(frame);
-        }
+        if let Some(frame) = &frame { self.hold(frame); }
         self.deferred_syn = Some((frame, len, fin, push));
         Ok(())
     }
 
     pub(crate) fn promote_syn(&mut self) -> Option<usize> {
         let (frame, count, fin, push) = self.deferred_syn.take()?;
-        if let Some(frame) = frame {
-            self.inorder.push_back(frame);
-        }
+        if let Some(frame) = frame { self.inorder.push_back(frame); }
         self.readable = count;
         self.pushed = push && count != 0;
-        if fin {
-            self.fin_sequence = Some(self.next());
-            self.eof = true;
-        }
+        if fin { self.fin_sequence = Some(self.next()); self.eof = true; }
         Some(count)
     }
 
@@ -509,48 +265,23 @@ impl RxQueue {
         if matches!(self.lend, Lend::Held(_)) {
             let inorder = core::mem::take(&mut self.inorder);
             let ofo = core::mem::take(&mut self.ofo);
-            let syn = self.deferred_syn.take().and_then(|syn| syn.0);
-            for frame in inorder
-                .into_iter()
-                .chain(ofo.into_values().map(|seg| seg.frame))
-                .chain(syn)
-            {
+            let syn = self.deferred_syn.take().and_then(|s| s.0);
+            for frame in inorder.into_iter().chain(ofo.into_values().map(|s| s.frame)).chain(syn) {
                 self.discard(frame);
             }
         }
-        self.inorder = FrameQueue::default();
-        self.ofo = BTreeMap::new();
-        self.runs = BTreeMap::new();
-        self.anchors = BTreeSet::new();
-        self.rooted = false;
-        self.read_base = Seq(0);
-        self.read = 0;
-        self.readable = 0;
-        self.ofo_bytes = 0;
-        self.pushed = false;
-        self.deferred_syn = None;
-        self.fin_sequence = None;
-        self.eof = false;
-        self.latest = None;
-        self.reported = [None; 4];
-        self.report_debt = 0;
-        self.pending_first = None;
-        self.dsack = None;
-        self.frames = 0;
-        self.entries = 0;
+        let lend = core::mem::take(&mut self.lend);
+        *self = Self::new(Seq(0));
+        self.lend = lend;
     }
 
     pub(crate) fn reset_start(&mut self, start: Seq) -> Result<(), ()> {
-        if self.fin_sequence.is_some() || self.has_data() || self.deferred_syn.is_some() {
-            return Err(());
-        }
+        if self.fin_sequence.is_some() || self.has_data() || self.deferred_syn.is_some() { return Err(()); }
         self.read_base = start;
         self.dsack = None;
         Ok(())
     }
 
-    // Reports the contiguous receive frontier; ACK scheduling and transmission belong to
-    // the connection.
     //= https://www.rfc-editor.org/rfc/rfc9293#section-3.4
     //# The acknowledgment mechanism employed is cumulative so that an acknowledgment of
     //# sequence number X indicates that all octets up to but not including X have been
@@ -561,41 +292,14 @@ impl RxQueue {
     //# normally by advancing the left window edge in the Acknowledgement Number
     //# Field of the TCP header. The SACK option does not change the meaning of the
     //# Acknowledgement Number field.
-    pub(crate) fn next(&self) -> Seq {
-        self.read_base
-            .wrapping_add(self.readable as u32)
-            .wrapping_add(u32::from(self.eof))
-    }
+    pub(crate) fn next(&self) -> Seq { self.read_base.wrapping_add(self.readable as u32).wrapping_add(u32::from(self.eof)) }
+    pub(crate) fn readable(&self) -> usize { self.readable }
+    pub(crate) fn out_of_order_end(&self) -> Option<Seq> { Some(self.seq(*self.runs.last_key_value()?.1)) }
+    pub(crate) fn occupied(&self) -> usize { self.readable + self.ofo_bytes }
+    pub(crate) fn has_data(&self) -> bool { self.occupied() != 0 || self.deferred_syn.as_ref().is_some_and(|s| s.1 != 0) }
+    pub(crate) fn take_push(&mut self) -> bool { core::mem::take(&mut self.pushed) }
+    pub(crate) fn eof(&self) -> bool { self.eof }
 
-    pub(crate) fn readable(&self) -> usize {
-        self.readable
-    }
-
-    // The sequence after the last byte held beyond a gap, if any: the end
-    // of Linux's out-of-order queue (ooo_last_skb).
-    pub(crate) fn out_of_order_end(&self) -> Option<Seq> {
-        let (_, &end) = self.runs.last_key_value()?;
-        Some(self.seq(end))
-    }
-
-    pub(crate) fn occupied(&self) -> usize {
-        self.readable + self.ofo_bytes
-    }
-
-    pub(crate) fn has_data(&self) -> bool {
-        self.occupied() != 0 || self.deferred_syn.as_ref().is_some_and(|syn| syn.1 != 0)
-    }
-
-    pub(crate) fn take_push(&mut self) -> bool {
-        core::mem::take(&mut self.pushed)
-    }
-
-    pub(crate) fn eof(&self) -> bool {
-        self.eof
-    }
-
-    // Call once on the raw packet, before trimming or inserting; insertion must not
-    // replace this record with one based on the trimmed payload. FIN is not data.
     //= https://www.rfc-editor.org/rfc/rfc2883#section-2
     //= reason=Existing SACK negotiation gates duplicate reports, no separate D-SACK capability flag or handshake option.
     //# The use of D-SACK does not require separate negotiation between a TCP
@@ -619,60 +323,27 @@ impl RxQueue {
     //# sub-segment is reported in the SACK option.
     pub(crate) fn record_duplicate(&mut self, sequence: Seq, payload_len: usize) {
         self.dsack = None;
-        if payload_len == 0 || payload_len >= 1usize << 31 {
-            return;
-        }
+        if payload_len == 0 || payload_len >= 1usize << 31 { return; }
         let frontier = self.read_base.wrapping_add(self.readable as u32);
         let distance = sequence.distance_from(frontier);
-        if distance == 1 << 31 {
-            return;
-        }
+        if distance == 1 << 31 { return; }
         let start = distance as i32 as i64;
         if start < 0 {
-            self.dsack = Some((
-                sequence,
-                sequence.wrapping_add(payload_len.min((-start) as usize) as u32),
-            ));
+            self.dsack = Some((sequence, sequence.wrapping_add(payload_len.min((-start) as usize) as u32)));
             return;
         }
-        // Nothing is held beyond a gap, so data at or above the frontier
-        // duplicates nothing: as Linux tcp_data_queue sets a D-SACK only
-        // below rcv_nxt or over its out-of-order queue.
-        if self.runs.is_empty() {
-            return;
-        }
-        let edge = self.read + self.readable as u64;
-        let from = edge + start as u64;
+        if self.runs.is_empty() { return; }
+        let from = self.read + self.readable as u64 + start as u64;
         if let Some((left, right)) = self.run_from(from) {
             let (left, right) = (left.max(from), right.min(from + payload_len as u64));
-            if left < right {
-                self.dsack = Some((self.seq(left), self.seq(right)));
-            }
+            if left < right { self.dsack = Some((self.seq(left), self.seq(right))); }
         }
     }
 
-    pub(crate) fn clear_dsack(&mut self) {
-        self.dsack = None;
-    }
-
-    // Whether the next SACK-bearing output reports a duplicate.
-    pub(crate) fn dsack_pending(&self) -> bool {
-        self.dsack.is_some()
-    }
-
-    // Whether sack_blocks reports any block: a pending duplicate, or data
-    // held beyond a gap, as Linux tests its out-of-order queue for
-    // emptiness.
-    pub(crate) fn has_sack_blocks(&self) -> bool {
-        self.dsack.is_some() || !self.runs.is_empty()
-    }
-
-    // The next in-sequence segment can append all its admitted text. This
-    // also excludes a FIN held beyond a gap without accompanying text.
-    pub(crate) fn can_append(&self) -> bool {
-        debug_assert!(!self.eof || self.fin_sequence.is_some());
-        self.runs.is_empty() && self.fin_sequence.is_none()
-    }
+    pub(crate) fn clear_dsack(&mut self) { self.dsack = None; }
+    pub(crate) fn dsack_pending(&self) -> bool { self.dsack.is_some() }
+    pub(crate) fn has_sack_blocks(&self) -> bool { self.dsack.is_some() || !self.runs.is_empty() }
+    pub(crate) fn can_append(&self) -> bool { debug_assert!(!self.eof || self.fin_sequence.is_some()); self.runs.is_empty() && self.fin_sequence.is_none() }
 
     //= https://www.rfc-editor.org/rfc/rfc2018#section-4
     //= reason=Ordinary SACK selects newest contiguous retained union first, except arrivals advancing the cumulative frontier. RFC 2883 DSACK is a separate first-block extension, not asserted as ordinary RFC 2018 behavior.
@@ -726,105 +397,47 @@ impl RxQueue {
     //# acknowledgement.
     pub(crate) fn sack_blocks(&self, max_blocks: usize) -> [Option<(u32, u32)>; 4] {
         let mut blocks = [None; 4];
-        let limit = max_blocks.min(blocks.len());
-        if !self.has_sack_blocks() || limit == 0 {
-            return blocks;
-        }
+        let limit = max_blocks.min(4);
+        if !self.has_sack_blocks() || limit == 0 { return blocks; }
         let mut count = 0;
-        fn add(
-            blocks: &mut [Option<(u32, u32)>; 4],
-            count: &mut usize,
-            limit: usize,
-            range: Option<(Seq, Seq)>,
-        ) {
-            if let Some((left, right)) = range {
-                let block = Some((left.0, right.0));
-                if *count < limit && !blocks[..*count].contains(&block) {
-                    blocks[*count] = block;
-                    *count += 1;
-                }
+        let mut push = |range: Option<(Seq, Seq)>, dedup: bool| {
+            if let Some((l, r)) = range {
+                let b = Some((l.0, r.0));
+                if count < limit && (!dedup || !blocks[..count].contains(&b)) { blocks[count] = b; count += 1; }
             }
+            count < limit
+        };
+        if let Some(dup) = self.dsack {
+            let containing = self.block_at(dup.0);
+            if containing.is_none() || limit > 1 { push(Some(dup), true); }
+            push(containing, false);
         }
-        if let Some(duplicate) = self.dsack {
-            let containing = self.block_at(duplicate.0);
-            if containing.is_none() || limit > 1 {
-                add(&mut blocks, &mut count, limit, Some(duplicate));
-            }
-            if let Some((left, right)) = containing {
-                blocks[count] = Some((left.0, right.0));
-                count += 1;
-            }
-        }
-        add(
-            &mut blocks,
-            &mut count,
-            limit,
-            self.report_anchor().and_then(|seq| self.block_at(seq)),
-        );
-        for &seq in &self.reported {
-            add(
-                &mut blocks,
-                &mut count,
-                limit,
-                seq.and_then(|seq| self.block_at(seq)),
-            );
-        }
-        // Fill unused wire slots with actual held runs, not arrival history.
-        for (&left, &right) in &self.runs {
-            if count == limit {
-                break;
-            }
-            let block = Some((self.seq(left).0, self.seq(right).0));
-            if !blocks[..count].contains(&block) {
-                blocks[count] = block;
-                count += 1;
-            }
+        push(self.report_anchor().and_then(|s| self.block_at(s)), true);
+        for &seq in &self.reported { push(seq.and_then(|s| self.block_at(s)), true); }
+        for (&l, &r) in &self.runs {
+            if !push(Some((self.seq(l), self.seq(r))), true) { break; }
         }
         blocks
     }
 
     pub(crate) fn output_undo(&self) -> RxOutputUndo {
         RxOutputUndo {
-            reported: self.reported,
-            dsack: self.dsack,
-            report_debt: self.report_debt,
+            reported: self.reported, dsack: self.dsack, report_debt: self.report_debt,
             pending_first: self.pending_first,
-            anchor: self
-                .report_anchor()
-                .filter(|&seq| self.pending(seq))
-                .and_then(|seq| self.offset(seq)),
+            anchor: self.report_anchor().filter(|&s| self.pending(s)).and_then(|s| self.offset(s)),
         }
     }
 
-    // Output consumes at most one pending anchor. Reservation ownership
-    // excludes input/read mutation, so restoring it and the fixed report
-    // metadata is exact. Whether an anchor was put back (storage may have
-    // changed).
     pub(crate) fn restore_output(&mut self, undo: RxOutputUndo) -> bool {
-        self.reported = undo.reported;
-        self.dsack = undo.dsack;
-        self.report_debt = undo.report_debt;
-        self.pending_first = undo.pending_first;
-        undo.anchor.is_some_and(|anchor| {
-            self.rooted = true;
-            self.anchors.insert(anchor)
-        })
+        (self.reported, self.dsack, self.report_debt, self.pending_first) =
+            (undo.reported, undo.dsack, undo.report_debt, undo.pending_first);
+        undo.anchor.is_some_and(|a| { self.rooted = true; self.anchors.insert(a) })
     }
 
-    // Called only after a SACK-bearing packet has been successfully encoded.
     pub(crate) fn commit_sack(&mut self, first: (u32, u32)) {
-        let mut history = [None; 4];
-        let mut count = 0;
-        // A bridge can merge several historical anchors into one block. Resolve
-        // and deduplicate before truncation so distinct recent blocks survive.
-        for anchor in core::iter::once(Some(Seq(first.0)))
-            .chain(self.reported)
-            .flatten()
-        {
-            if let Some((left, _)) = self.block_at(anchor)
-                && count < history.len()
-                && !history[..count].contains(&Some(left))
-            {
+        let (mut history, mut count) = ([None; 4], 0);
+        for anchor in core::iter::once(Some(Seq(first.0))).chain(self.reported).flatten() {
+            if let Some((left, _)) = self.block_at(anchor) && count < 4 && !history[..count].contains(&Some(left)) {
                 history[count] = Some(left);
                 count += 1;
             }
@@ -833,30 +446,16 @@ impl RxQueue {
         self.dsack = None;
     }
 
-    pub(crate) fn has_pending_report(&self) -> bool {
-        self.report_debt != 0
-    }
-
-    fn pending(&self, seq: Seq) -> bool {
-        self.offset(seq)
-            .is_some_and(|offset| self.anchors.contains(&offset))
-    }
-
+    pub(crate) fn has_pending_report(&self) -> bool { self.report_debt != 0 }
+    fn pending(&self, seq: Seq) -> bool { self.offset(seq).is_some_and(|o| self.anchors.contains(&o)) }
     fn report_anchor(&self) -> Option<Seq> {
-        if let Some(latest) = self.latest
-            && self.pending(latest)
-        {
-            return Some(latest);
-        }
+        if let Some(latest) = self.latest && self.pending(latest) { return Some(latest); }
         self.pending_first.or(self.latest)
     }
 
-    // Whether an anchor was taken (storage may have changed).
     #[inline]
     pub(crate) fn commit_report(&mut self) -> bool {
         if !self.rooted {
-            // After the last anchor was read a cumulative ACK can still
-            // pay down report debt. There is no map entry to release.
             debug_assert!(self.anchors.is_empty());
             self.report_debt = self.report_debt.saturating_sub(1);
             return false;
@@ -867,46 +466,29 @@ impl RxQueue {
     #[inline(never)]
     fn commit_anchored_report(&mut self) -> bool {
         self.report_debt = self.report_debt.saturating_sub(1);
-        let Some(anchor) = self.report_anchor() else {
-            return false;
-        };
-        let Some(offset) = self.offset(anchor) else {
-            return false;
-        };
-        if !self.anchors.remove(&offset) {
-            return false;
-        }
-        if self.pending_first == Some(anchor) {
-            self.pending_first = self.find_pending(offset + 1);
-        }
+        let Some(anchor) = self.report_anchor() else { return false };
+        let Some(offset) = self.offset(anchor) else { return false };
+        if !self.anchors.remove(&offset) { return false; }
+        if self.pending_first == Some(anchor) { self.pending_first = self.find_pending(offset + 1); }
         self.shed();
         true
     }
 
-    // The first anchor at or after `offset`, while anything is held and a
-    // report is owed.
     fn find_pending(&self, offset: u64) -> Option<Seq> {
-        if self.occupied() == 0 || self.report_debt == 0 {
-            return None;
-        }
-        let &anchor = self.anchors.range(offset..).next()?;
-        Some(self.seq(anchor))
+        if self.occupied() == 0 || self.report_debt == 0 { return None; }
+        Some(self.seq(*self.anchors.range(offset..).next()?))
     }
 
     fn block_at(&self, seq: Seq) -> Option<(Seq, Seq)> {
-        let (left, right) = self.run_at(self.offset(seq)?)?;
-        Some((self.seq(left), self.seq(right)))
+        let (l, r) = self.run_at(self.offset(seq)?)?;
+        Some((self.seq(l), self.seq(r)))
     }
 
-    // Copies frames from the front of the in-order data into `out`; the
-    // count copied.
-    fn copy_front(&self, out: &mut [u8]) -> usize {
+    pub(crate) fn peek(&self, out: &mut [u8]) -> usize {
         let count = out.len().min(self.readable);
         let mut copied = 0;
         for frame in self.inorder.iter() {
-            if copied == count {
-                break;
-            }
+            if copied == count { break; }
             let len = frame.len().min(count - copied);
             out[copied..copied + len].copy_from_slice(&frame[..len]);
             copied += len;
@@ -914,35 +496,38 @@ impl RxQueue {
         count
     }
 
-    pub(crate) fn peek(&self, out: &mut [u8]) -> usize {
-        self.copy_front(out)
+    pub(crate) fn read(&mut self, out: &mut [u8]) -> usize { self.read_with_storage(out).0 }
+
+    #[inline]
+    fn finish_read(&mut self, count: usize) -> usize {
+        if self.inorder.capacity() > DEQUE_RESERVE / size_of::<RxFrame>() && self.inorder.is_empty() {
+            self.inorder = FrameQueue::default();
+        }
+        self.readable -= count;
+        self.read += count as u64;
+        self.read_base = self.read_base.wrapping_add(count as u32);
+        if !self.rooted {
+            debug_assert!(self.anchors.is_empty() && self.pending_first.is_none());
+            return self.storage();
+        }
+        while let Some(&anchor) = self.anchors.first() && anchor < self.read { self.anchors.pop_first(); }
+        self.shed();
+        if self.pending_first.is_some_and(|s| s.distance_from(self.read_base) >= 1 << 31) {
+            self.pending_first = self.find_pending(self.read);
+        }
+        self.storage()
     }
 
-    pub(crate) fn read(&mut self, out: &mut [u8]) -> usize {
-        self.read_with_storage(out).0
-    }
-
-    // The receive budget settles the heap left after the read. At this point
-    // both the deque reserve decision and any anchor removals are final.
     pub(crate) fn read_with_storage(&mut self, out: &mut [u8]) -> (usize, usize) {
         let count = out.len().min(self.readable);
-        if count == 0 {
-            return (0, self.storage());
-        }
-        // Each frame read to its end is released (Linux
-        // tcp_eat_recv_skb); a partly read one keeps its whole charge.
+        if count == 0 { return (0, self.storage()); }
         let mut remaining = &mut out[..count];
         if self.inorder.len() == 1 && count == self.readable {
-            // The last frame is both ends of the deque. Popping the back
-            // keeps its head (and the next append) on the same slot.
             let frame = self.inorder.pop_back().unwrap();
             debug_assert_eq!(frame.len(), count);
             remaining.copy_from_slice(&frame);
             self.release(frame);
         } else if count == self.readable {
-            // The destination takes every remaining byte. Each entire
-            // frame can leave the queue before its copy, with no cursor
-            // to advance or partial-frame ownership to retain.
             while !remaining.is_empty() {
                 let frame = self.inorder.pop_front().unwrap();
                 let (bytes, rest) = remaining.split_at_mut(frame.len());
@@ -955,122 +540,41 @@ impl RxQueue {
                 let front = self.inorder.front_mut().unwrap();
                 let copied = remaining.len().min(front.len());
                 remaining[..copied].copy_from_slice(&front[..copied]);
-                if copied < front.len() {
-                    front.advance(copied);
-                    break;
-                }
+                if copied < front.len() { front.advance(copied); break; }
                 remaining = &mut remaining[copied..];
                 let frame = self.inorder.pop_front().unwrap();
                 self.release(frame);
             }
         }
-        // A drained deque within DEQUE_RESERVE keeps its allocation,
-        // charged as held, until its connection frees it (`release_spare`);
-        // a larger one, grown for a burst of small frames, goes at once.
-        if self.inorder.capacity() > DEQUE_RESERVE / size_of::<RxFrame>() && self.inorder.is_empty()
-        {
-            self.inorder = FrameQueue::default();
-        }
-        self.readable -= count;
-        self.read += count as u64;
-        self.read_base = self.read_base.wrapping_add(count as u32);
-        if !self.rooted {
-            debug_assert!(self.anchors.is_empty() && self.pending_first.is_none());
-            return (count, self.storage());
-        }
-        // Anchors survive in the in-order data only after out-of-order
-        // input.
-        while let Some(&anchor) = self.anchors.first()
-            && anchor < self.read
-        {
-            self.anchors.pop_first();
-        }
-        self.shed();
-        if self
-            .pending_first
-            .is_some_and(|seq| seq.distance_from(self.read_base) >= 1 << 31)
-        {
-            self.pending_first = self.find_pending(self.read);
-        }
-        (count, self.storage())
+        (count, self.finish_read(count))
     }
 
-    // Total readable payload bytes across the first `max_frames` queued
-    // in-order frames (used to peek RX timestamps before zero-copy popping).
     pub(crate) fn peek_frames_bytes(&self, max_frames: usize) -> usize {
-        self.inorder
-            .iter()
-            .take(max_frames)
-            .map(|frame| frame.len())
-            .sum()
+        self.inorder.iter().take(max_frames).map(|f| f.len()).sum()
     }
 
-    // Zero-copy pop of up to `out.len()` whole in-order frames, returning
-    // `(frames_taken, total_bytes, storage_bytes)`.
-    pub(crate) fn read_frames_with_storage(
-        &mut self,
-        out: &mut [Option<RxFrame>],
-    ) -> (usize, usize, usize) {
+    pub(crate) fn read_frames_with_storage(&mut self, out: &mut [Option<RxFrame>]) -> (usize, usize, usize) {
         debug_assert!(!matches!(self.lend, Lend::Held(_)));
-        if out.is_empty() || self.readable == 0 {
-            return (0, 0, self.storage());
-        }
-        let mut taken = 0usize;
-        let mut total_bytes = 0usize;
+        if out.is_empty() || self.readable == 0 { return (0, 0, self.storage()); }
+        let (mut taken, mut total_bytes) = (0, 0);
         for slot in out.iter_mut() {
-            let Some(frame) = self.inorder.pop_front() else {
-                break;
-            };
-            let len = frame.len();
+            let Some(frame) = self.inorder.pop_front() else { break };
+            total_bytes += frame.len();
             self.frames -= frame.truesize();
             self.entries -= 1;
             *slot = Some(frame);
             taken += 1;
-            total_bytes += len;
         }
-        if total_bytes == 0 {
-            return (taken, 0, self.storage());
-        }
-        if self.inorder.capacity() > DEQUE_RESERVE / size_of::<RxFrame>() && self.inorder.is_empty()
-        {
-            self.inorder = FrameQueue::default();
-        }
-        self.readable -= total_bytes;
-        self.read += total_bytes as u64;
-        self.read_base = self.read_base.wrapping_add(total_bytes as u32);
-        if !self.rooted {
-            debug_assert!(self.anchors.is_empty() && self.pending_first.is_none());
-            return (taken, total_bytes, self.storage());
-        }
-        while let Some(&anchor) = self.anchors.first()
-            && anchor < self.read
-        {
-            self.anchors.pop_first();
-        }
-        self.shed();
-        if self
-            .pending_first
-            .is_some_and(|seq| seq.distance_from(self.read_base) >= 1 << 31)
-        {
-            self.pending_first = self.find_pending(self.read);
-        }
-        (taken, total_bytes, self.storage())
+        if total_bytes == 0 { return (taken, 0, self.storage()); }
+        (taken, total_bytes, self.finish_read(total_bytes))
     }
 
-    // Takes the run that starts at the in-order edge, if any, into the
-    // in-order data, with its PUSH marks.
     fn promote(&mut self) {
         let edge = self.read + self.readable as u64;
-        let Some((&start, &end)) = self.runs.first_key_value() else {
-            return;
-        };
-        if start != edge {
-            return;
-        }
+        let Some((&start, &end)) = self.runs.first_key_value() else { return };
+        if start != edge { return; }
         self.runs.pop_first();
-        while let Some(entry) = self.ofo.first_entry()
-            && *entry.key() < end
-        {
+        while let Some(entry) = self.ofo.first_entry() && *entry.key() < end {
             let seg = entry.remove();
             self.pushed |= seg.push;
             self.inorder.push_back(seg.frame);
@@ -1080,24 +584,12 @@ impl RxQueue {
         self.ofo_bytes -= len;
     }
 
-    // The new bytes of stream bytes [from, to): from the first one no run
-    // holds to the end of the last, if any.
     fn new_span(&self, from: u64, to: u64) -> Option<(u64, u64)> {
         let first = self.run_at(from).map_or(from, |(_, end)| end);
-        if first >= to {
-            return None;
-        }
-        let last = self.run_at(to - 1).map_or(to, |(start, _)| start);
-        Some((first, last))
+        if first >= to { return None; }
+        Some((first, self.run_at(to - 1).map_or(to, |(start, _)| start)))
     }
 
-    // A heap frame of `span`, the arrival's bytes from stream offset
-    // `from`, over which the entries it covers are copied: as Linux's
-    // tcp_data_queue_ofo (merge_right) one entry replaces those a new
-    // arrival covers, and a byte held twice keeps its first copy, as
-    // RFC 9293 processes only the new parts of a segment, so that the bytes
-    // read are those whose arrival the receive metadata (RX timestamps)
-    // records. A rare path: a retransmission covering held data.
     fn merged_frame(&self, span: &[u8], from: u64) -> Result<RxFrame, ()> {
         let mut bytes = alloc::vec::Vec::new();
         bytes.try_reserve_exact(span.len()).map_err(|_| ())?;
@@ -1109,9 +601,6 @@ impl RxQueue {
         Ok(RxFrame::from_vec(bytes))
     }
 
-    // Holds `frame`, stream bytes [from, to), which start and end at gaps
-    // beyond the in-order edge: every entry between them is replaced by the
-    // new frame, which takes its PUSH mark (`merged_frame`).
     fn hold_run(&mut self, frame: RxFrame, from: u64, to: u64) {
         let mut push = false;
         while let Some((&start, _)) = self.ofo.range(from..to).next() {
@@ -1119,226 +608,86 @@ impl RxQueue {
             push |= seg.push;
             self.release(seg.frame);
         }
-        while let Some((&start, _)) = self.runs.range(from..to).next() {
-            self.runs.remove(&start);
-        }
+        while let Some((&start, _)) = self.runs.range(from..to).next() { self.runs.remove(&start); }
         debug_assert_eq!(frame.len() as u64, to - from);
         self.hold(&frame);
         self.rooted = true;
         self.ofo.insert(from, OfoSeg { frame, push });
-        let mut start = from;
-        let mut end = to;
-        if let Some((&left, &right)) = self.runs.range(..from).next_back()
-            && right == from
-        {
-            start = left;
-        }
-        if let Some(right) = self.runs.remove(&to) {
-            end = right;
-        }
-        self.rooted = true;
+        let start = self.runs.range(..from).next_back().filter(|&(_, &r)| r == from).map_or(from, |(&l, _)| l);
+        let end = self.runs.remove(&to).unwrap_or(to);
         self.runs.insert(start, end);
     }
 
-    // Every byte is new, follows the readable prefix, and fits ahead of
-    // any held FIN. Secure both the frame and its queue slot before
-    // publishing it or its metadata.
-    fn append(
-        &mut self,
-        payload: RxPayload<'_>,
-        len: usize,
-        push: bool,
-        mut accepted: impl FnMut(usize, usize),
-    ) -> ReceiveOutcome {
-        let Ok(frame) = self.payload_frame(payload, 0, len) else {
-            return ReceiveOutcome {
-                refused: true,
-                ..Default::default()
-            };
-        };
-        if self.inorder.try_reserve(1).is_err() {
-            self.discard(frame);
-            return ReceiveOutcome {
-                refused: true,
-                ..Default::default()
-            };
-        }
+    fn append(&mut self, payload: RxPayload<'_>, len: usize, push: bool, mut accepted: impl FnMut(usize, usize)) -> ReceiveOutcome {
+        let Ok(frame) = self.payload_frame(payload, 0, len) else { return ReceiveOutcome::refused() };
+        if self.inorder.try_reserve(1).is_err() { self.discard(frame); return ReceiveOutcome::refused(); }
         let start = self.readable;
         let outcome = self.append_frame(frame, push);
         accepted(start, self.readable);
         outcome
     }
 
-    // A predicted in-order segment on an open read side keeps its entire
-    // text until a later input, read or clear. Keep ownership with the caller
-    // until there is a slot for it, including when allocation fails.
-    pub(crate) fn append_backed(
-        &mut self,
-        backing: &mut Option<RxFrame>,
-        bytes: &[u8],
-        push: bool,
-    ) -> Option<ReceiveOutcome> {
+    pub(crate) fn append_backed(&mut self, backing: &mut Option<RxFrame>, bytes: &[u8], push: bool) -> Option<ReceiveOutcome> {
         debug_assert!(self.can_append() && !self.eof && matches!(self.lend, Lend::None));
         let frame = backing.as_mut()?;
-        if bytes.is_empty() || !frame.retain_slice(bytes) {
-            return None;
-        }
+        if bytes.is_empty() || !frame.retain_slice(bytes) { return None; }
         let inline = self.inorder.is_empty() && !frame.is_heap();
-        if !inline && self.inorder.try_reserve(1).is_err() {
-            return Some(ReceiveOutcome {
-                refused: true,
-                ..Default::default()
-            });
-        }
+        if !inline && self.inorder.try_reserve(1).is_err() { return Some(ReceiveOutcome::refused()); }
         let frame = backing.take().unwrap();
-        if inline {
+        Some(if inline {
             let outcome = self.account_append(&frame, push);
             self.inorder.first = Some(frame);
-            Some(outcome)
+            outcome
         } else {
-            Some(self.append_frame(frame, push))
-        }
+            self.append_frame(frame, push)
+        })
     }
 
-    // Zero-copy batch append of already-trimmed unread `RxFrame`s (used by
-    // `Endpoint::fast_path_inject_unread_rx_batch` when promoting queued pipelined
-    // fast-path RX frames into the cold receive queue). Validates every slot
-    // and reserves deque capacity atomically before taking any frame so refusal
-    // leaves every caller frame and the queue untouched.
-    pub(crate) fn append_owned_frames(
-        &mut self,
-        frames: &mut [Option<RxFrame>],
-        push: bool,
-    ) -> Option<ReceiveOutcome> {
-        debug_assert!(self.can_append() && !self.eof && matches!(self.lend, Lend::None));
-        let count = frames.len();
-        if count == 0 {
-            return None;
-        }
-        for slot in frames.iter() {
-            let frame = slot.as_ref()?;
-            if frame.is_empty() {
-                return None;
-            }
-        }
-        let inline_first =
-            self.inorder.is_empty() && frames[0].as_ref().is_some_and(|f| !f.is_heap());
-        let need_deque = count.saturating_sub(usize::from(inline_first));
-        if need_deque != 0 && self.inorder.try_reserve(need_deque).is_err() {
-            return Some(ReceiveOutcome {
-                refused: true,
-                ..Default::default()
-            });
-        }
-        let mut new_bytes = 0usize;
-        let mut truesize = 0usize;
+    #[inline]
+    fn commit_frames(&mut self, frames: &mut [Option<RxFrame>], push: bool) -> ReceiveOutcome {
+        let inline_first = self.inorder.is_empty() && frames[0].as_ref().is_some_and(|f| !f.is_heap());
+        let need_deque = frames.len().saturating_sub(usize::from(inline_first));
+        if need_deque != 0 && self.inorder.try_reserve(need_deque).is_err() { return ReceiveOutcome::refused(); }
+        let (mut new_bytes, mut truesize) = (0, 0);
         for (idx, slot) in frames.iter_mut().enumerate() {
             let frame = slot.take().unwrap();
             new_bytes += frame.len();
             truesize += frame.truesize();
             self.hold(&frame);
-            if idx == 0 && inline_first {
-                self.inorder.first = Some(frame);
-            } else {
-                self.inorder.push_back(frame);
-            }
+            if idx == 0 && inline_first { self.inorder.first = Some(frame); } else { self.inorder.push_back(frame); }
         }
         self.readable += new_bytes;
         self.pushed |= push;
         self.latest = None;
-        Some(ReceiveOutcome {
-            new_bytes,
-            truesize,
-            advanced: true,
-            ..Default::default()
-        })
+        ReceiveOutcome { new_bytes, truesize, advanced: true, ..Default::default() }
     }
 
-    // Zero-copy batch append for a SW-GRO run of in-order backed frames.
-    // Reserves deque capacity atomically before taking any frame so refusal
-    // leaves every caller frame and the queue untouched.
-    pub(crate) fn append_gro_backed(
-        &mut self,
-        frames: &mut [Option<RxFrame>],
-        payloads: &[&[u8]],
-        push: bool,
-    ) -> Option<ReceiveOutcome> {
+    pub(crate) fn append_owned_frames(&mut self, frames: &mut [Option<RxFrame>], push: bool) -> Option<ReceiveOutcome> {
+        debug_assert!(self.can_append() && !self.eof && matches!(self.lend, Lend::None));
+        if frames.is_empty() || frames.iter().any(|s| s.as_ref().is_none_or(|f| f.is_empty())) { return None; }
+        Some(self.commit_frames(frames, push))
+    }
+
+    pub(crate) fn append_gro_backed(&mut self, frames: &mut [Option<RxFrame>], payloads: &[&[u8]], push: bool) -> Option<ReceiveOutcome> {
         debug_assert!(self.can_append() && !self.eof && matches!(self.lend, Lend::None));
         debug_assert_eq!(frames.len(), payloads.len());
-        let count = frames.len();
-        if count == 0 {
-            return None;
-        }
-        // Validate every frame slice before committing any mutation.
+        if frames.is_empty() { return None; }
         for (slot, bytes) in frames.iter_mut().zip(payloads.iter()) {
-            let frame = slot.as_mut()?;
-            if bytes.is_empty() || !frame.retain_slice(bytes) {
-                return None;
-            }
+            if bytes.is_empty() || !slot.as_mut()?.retain_slice(bytes) { return None; }
         }
-        let inline_first =
-            self.inorder.is_empty() && frames[0].as_ref().is_some_and(|f| !f.is_heap());
-        let need_deque = count.saturating_sub(usize::from(inline_first));
-        if need_deque != 0 && self.inorder.try_reserve(need_deque).is_err() {
-            return Some(ReceiveOutcome {
-                refused: true,
-                ..Default::default()
-            });
-        }
-        let mut new_bytes = 0usize;
-        let mut truesize = 0usize;
-        for (idx, slot) in frames.iter_mut().enumerate() {
-            let frame = slot.take().unwrap();
-            new_bytes += frame.len();
-            truesize += frame.truesize();
-            self.hold(&frame);
-            if idx == 0 && inline_first {
-                self.inorder.first = Some(frame);
-            } else {
-                self.inorder.push_back(frame);
-            }
-        }
-        self.readable += new_bytes;
-        self.pushed |= push;
-        self.latest = None;
-        Some(ReceiveOutcome {
-            new_bytes,
-            truesize,
-            advanced: true,
-            ..Default::default()
-        })
+        Some(self.commit_frames(frames, push))
     }
 
-    // Single-allocation coalescing append for an unbacked SW-GRO run.
-    pub(crate) fn append_gro_merged(
-        &mut self,
-        payloads: &[&[u8]],
-        total_len: usize,
-        push: bool,
-    ) -> ReceiveOutcome {
+    pub(crate) fn append_gro_merged(&mut self, payloads: &[&[u8]], total_len: usize, push: bool) -> ReceiveOutcome {
         debug_assert!(self.can_append() && !self.eof && matches!(self.lend, Lend::None));
-        if total_len == 0 {
-            return ReceiveOutcome::default();
-        }
+        if total_len == 0 { return ReceiveOutcome::default(); }
         let mut merged = alloc::vec::Vec::new();
-        if merged.try_reserve_exact(total_len).is_err() {
-            return ReceiveOutcome {
-                refused: true,
-                ..Default::default()
-            };
+        if merged.try_reserve_exact(total_len).is_err() || self.inorder.try_reserve(1).is_err() {
+            return ReceiveOutcome::refused();
         }
-        if self.inorder.try_reserve(1).is_err() {
-            return ReceiveOutcome {
-                refused: true,
-                ..Default::default()
-            };
-        }
-        for payload in payloads {
-            merged.extend_from_slice(payload);
-        }
+        for payload in payloads { merged.extend_from_slice(payload); }
         debug_assert_eq!(merged.len(), total_len);
-        let frame = RxFrame::from_vec(merged);
-        self.append_frame(frame, push)
+        self.append_frame(RxFrame::from_vec(merged), push)
     }
 
     fn append_frame(&mut self, frame: RxFrame, push: bool) -> ReceiveOutcome {
@@ -1348,27 +697,16 @@ impl RxQueue {
     }
 
     fn account_append(&mut self, frame: &RxFrame, push: bool) -> ReceiveOutcome {
-        let len = frame.len();
-        let truesize = frame.truesize();
+        let (new_bytes, truesize) = (frame.len(), frame.truesize());
         self.hold(frame);
-        self.readable += len;
+        self.readable += new_bytes;
         self.pushed |= push;
         self.latest = None;
-        ReceiveOutcome {
-            new_bytes: len,
-            truesize,
-            advanced: true,
-            ..Default::default()
-        }
+        ReceiveOutcome { new_bytes, truesize, advanced: true, ..Default::default() }
     }
 
     pub(crate) fn insert_segment<const IN_ORDER: bool>(
-        &mut self,
-        sequence: Seq,
-        payload: RxPayload<'_>,
-        fin: bool,
-        push: bool,
-        limit: Seq,
+        &mut self, sequence: Seq, payload: RxPayload<'_>, fin: bool, push: bool, limit: Seq,
         accepted: impl FnMut(usize, usize),
     ) -> ReceiveOutcome {
         if IN_ORDER {
@@ -1381,139 +719,74 @@ impl RxQueue {
         self.insert(sequence, payload, fin, push, limit, accepted)
     }
 
-    // Takes the part of `payload`, the stream from `sequence`, within the
-    // right edge `limit` and not already held; the connection performs
-    // state and segment acceptability checks. Accepted runs are relative to
-    // the unread payload base, excluding duplicates and FIN.
     //= https://www.rfc-editor.org/rfc/rfc9293#section-3.10.7.4
     //# Segments with higher beginning sequence numbers SHOULD be held for later processing
     //# (SHLD-31).
     pub(crate) fn insert(
-        &mut self,
-        sequence: Seq,
-        payload: RxPayload<'_>,
-        fin: bool,
-        push: bool,
-        limit: Seq,
+        &mut self, sequence: Seq, payload: RxPayload<'_>, fin: bool, push: bool, limit: Seq,
         mut accepted: impl FnMut(usize, usize),
     ) -> ReceiveOutcome {
         let len = payload.len();
         let previous_next = self.next();
         let had_holes = !self.runs.is_empty();
-        let mut outcome = ReceiveOutcome {
-            new_bytes: 0,
-            sack_overflow: false,
-            advanced: false,
-            fin: false,
-            out_of_order: (len != 0 || fin) && sequence != previous_next,
-            refused: false,
-            truesize: 0,
-        };
-        if self.eof || (len == 0 && !fin) {
-            return outcome;
-        }
+        let mut outcome = ReceiveOutcome { out_of_order: (len != 0 || fin) && sequence != previous_next, ..Default::default() };
+        if self.eof || (len == 0 && !fin) { return outcome; }
         let capacity = limit.distance_from(self.read_base) as usize;
         debug_assert!(capacity < 1 << 31);
-        let data_limit = self
-            .fin_sequence
-            .map_or(capacity, |end| end.distance_from(self.read_base) as usize);
+        let data_limit = self.fin_sequence.map_or(capacity, |end| end.distance_from(self.read_base) as usize);
         let contiguous = self.readable;
-        // In-order text that fits, with nothing held beyond a gap: every
-        // byte is new and extends the in-order data, with no reporting
-        // anchor and PUSH taken at once. A FIN on it follows every held
-        // byte, so it is kept when it lies within the limit and none is
-        // kept yet, as below. Its frame and deque slot are taken first: a
-        // refusal leaves the queue as it was.
         if len != 0 && !outcome.out_of_order && !had_holes && contiguous + len <= data_limit {
             let mut outcome = self.append(payload, len, push, &mut accepted);
-            if outcome.refused {
-                return outcome;
-            }
+            if outcome.refused { return outcome; }
             let end = self.readable;
             if fin && self.fin_sequence.is_none() && end < capacity {
                 self.fin_sequence = Some(self.read_base.wrapping_add(end as u32));
             }
-            if self.fin_sequence == Some(self.next()) {
-                self.eof = true;
-                outcome.fin = true;
-            }
+            if self.fin_sequence == Some(self.next()) { self.eof = true; outcome.fin = true; }
             return outcome;
         }
         //= https://www.rfc-editor.org/rfc/rfc9293#section-3.10.7.4
         //# If a segment's contents straddle the boundary between old and new, only the
         //# new parts are processed.
-        // The payload's bytes within [in-order edge, data_limit), as
-        // offsets from the read point; `skew` maps them back into it.
         let start = u64::from(sequence.distance_from(self.read_base));
         let (lo, hi, skew) = if start < 1 << 31 {
             (start, (start + len as u64).min(data_limit as u64), start)
         } else {
-            let wrapped = (start + len as u64).saturating_sub(1 << 32);
-            (
-                0,
-                wrapped.min(data_limit as u64),
-                start.wrapping_sub(1 << 32),
-            )
+            (0, (start + len as u64).saturating_sub(1 << 32).min(data_limit as u64), start.wrapping_sub(1 << 32))
         };
         let lo = lo.max(contiguous as u64);
-        // The frame holding the new bytes, and the deque slots a promotion
-        // they cause needs, are taken before anything changes: a refusal
-        // leaves the queue as it was. BTreeMap nodes are allocated
-        // infallibly (n0bw D8).
-        let span = if lo < hi {
-            self.new_span(self.read + lo, self.read + hi)
-        } else {
-            None
-        };
+        let span = (lo < hi).then(|| self.new_span(self.read + lo, self.read + hi)).flatten();
         let mut frame = None;
         if let Some((from, to)) = span {
             let skip = (from - self.read).wrapping_sub(skew) as usize;
-            let edge = self.read + contiguous as u64;
-            let promoted = if from == edge {
+            let promoted = if from == self.read + contiguous as u64 {
                 let end = self.runs.get(&to).copied().unwrap_or(to);
                 1 + self.ofo.range(to..end).count()
-            } else {
-                0
-            };
-            let len = (to - from) as usize;
+            } else { 0 };
+            let span_len = (to - from) as usize;
             let built = if self.ofo.range(from..to).next().is_some() {
-                self.merged_frame(&payload.bytes()[skip..skip + len], from)
+                self.merged_frame(&payload.bytes()[skip..skip + span_len], from)
             } else {
-                self.payload_frame(payload, skip, skip + len)
+                self.payload_frame(payload, skip, skip + span_len)
             };
             match built {
                 Ok(held) if self.inorder.try_reserve(promoted).is_ok() => frame = Some(held),
-                built => {
-                    if let Ok(held) = built {
-                        self.discard(held);
-                    }
-                    outcome.refused = true;
-                    return outcome;
-                }
+                built => { if let Ok(held) = built { self.discard(held); } outcome.refused = true; return outcome; }
             }
         }
-        let mut new_anchor = None;
-        // The first and past the last new byte, as stream offsets.
-        let mut stored: Option<(u64, u64)> = None;
+        let (mut new_anchor, mut stored): (Option<Seq>, Option<(u64, u64)>) = (None, None);
         if lo < hi {
             let read = self.read;
             let (from, to) = (read + lo, read + hi);
-            let mut at = from;
-            let mut gap = |start: u64, end: u64, accepted: &mut dyn FnMut(usize, usize)| {
-                if start < end {
-                    accepted((start - read) as usize, (end - read) as usize);
-                    outcome.new_bytes += (end - start) as usize;
-                    let span = stored.get_or_insert((start, end));
-                    span.1 = end;
+            let mut at = self.run_at(from).map_or(from, |(_, end)| end);
+            let mut gap = |s: u64, e: u64, accepted: &mut dyn FnMut(usize, usize)| {
+                if s < e {
+                    accepted((s - read) as usize, (e - read) as usize);
+                    outcome.new_bytes += (e - s) as usize;
+                    stored.get_or_insert((s, e)).1 = e;
                 }
             };
-            if let Some((_, end)) = self.run_at(from) {
-                at = end;
-            }
-            for (&left, &right) in self.runs.range(from..to) {
-                gap(at, left, &mut accepted);
-                at = right;
-            }
+            for (&l, &r) in self.runs.range(from..to) { gap(at, l, &mut accepted); at = r; }
             gap(at, to, &mut accepted);
         }
         debug_assert_eq!(stored, span);
@@ -1523,29 +796,16 @@ impl RxQueue {
             self.hold_run(frame, from, to);
             self.ofo_bytes += outcome.new_bytes;
         }
-
-        if let Some(anchor) = new_anchor
-            && (outcome.out_of_order || had_holes)
-        {
-            let offset = stored.unwrap().0;
+        if let Some(anchor) = new_anchor && (outcome.out_of_order || had_holes) {
             self.rooted = true;
-            self.anchors.insert(offset);
-            if self.pending_first.is_none_or(|old| {
-                anchor.distance_from(self.read_base) < old.distance_from(self.read_base)
-            }) {
+            self.anchors.insert(stored.unwrap().0);
+            if self.pending_first.is_none_or(|old| anchor.distance_from(self.read_base) < old.distance_from(self.read_base)) {
                 self.pending_first = Some(anchor);
             }
-            // ponytail: after application reads, cumulative-only ACK debt is
-            // coalesced at capacity under prolonged output exhaustion. Retained
-            // fragments keep individual anchors; use driver backpressure if
-            // every already-consumed arrival must retain a separate ACK.
             self.report_debt = self.report_debt.saturating_add(1).min(capacity);
         }
         if push && len != 0 {
-            let last = sequence.wrapping_add(len as u32 - 1);
-            let distance = last.distance_from(self.read_base) as usize;
-            // A duplicate may introduce PSH on buffered out-of-order text, but
-            // never re-notify a mark already passed by the in-order edge.
+            let distance = sequence.wrapping_add(len as u32 - 1).distance_from(self.read_base) as usize;
             if distance >= contiguous && distance < data_limit {
                 let offset = self.read + distance as u64;
                 if let Some((&start, seg)) = self.ofo.range_mut(..=offset).next_back()
@@ -1555,42 +815,26 @@ impl RxQueue {
                 }
             }
         }
-
         if fin && self.fin_sequence.is_none() {
             //= https://www.rfc-editor.org/rfc/rfc9293#section-3.4
             //# while the FIN is considered to occur after the last actual data octet in a
             //# segment in which it occurs.
             let end = sequence.wrapping_add(len as u32);
             let distance = end.distance_from(self.read_base) as usize;
-            // Reject a FIN before held text.
-            let held = self
-                .runs
-                .last_key_value()
-                .map_or(self.readable as u64, |(_, &end)| end - self.read);
-            if distance < capacity && held <= distance as u64 {
-                self.fin_sequence = Some(end);
-            }
+            let held = self.runs.last_key_value().map_or(self.readable as u64, |(_, &e)| e - self.read);
+            if distance < capacity && held <= distance as u64 { self.fin_sequence = Some(end); }
         }
-        // The in-order data extends over the run at its edge, taking its
-        // PUSH marks.
         self.promote();
         self.shed();
-        // This queue consumes FIN once after preceding data; SYN processing
-        // is in the connection.
         //= https://www.rfc-editor.org/rfc/rfc9293#section-3.4
         //# one and only one copy of the control will be acted upon
-        if self.fin_sequence == Some(self.next()) {
-            self.eof = true;
-            outcome.fin = true;
-        }
+        if self.fin_sequence == Some(self.next()) { self.eof = true; outcome.fin = true; }
         outcome.advanced = self.next() != previous_next;
         self.latest = None;
         if !outcome.advanced && len != 0 {
             let offset = u64::from(sequence.distance_from(self.read_base));
             let from = offset.max(self.readable as u64);
-            if from < capacity as u64
-                && let Some((left, _)) = self.run_from(self.read + from)
-            {
+            if from < capacity as u64 && let Some((left, _)) = self.run_from(self.read + from) {
                 let left = (left - self.read).max(from);
                 if left < data_limit as u64 && left < offset + len as u64 {
                     self.latest = new_anchor.or(Some(self.read_base.wrapping_add(left as u32)));
@@ -1601,44 +845,21 @@ impl RxQueue {
     }
 }
 
-// The most bytes a collapse copies into one heap frame: Linux's tcp_collapse
-// copies into order-0 skbs (SKB_MAX_ORDER(0, 0), a page less
-// skb_shared_info); an ntcp frame has no shared info, so a page.
 const COLLAPSE_CHUNK: usize = 4096;
-
-// Frames to copy in a collapse: each with its stream offset and PUSH mark.
 type Collapsed = alloc::vec::Vec<(u64, RxFrame, bool)>;
 
-// Copies `sources`, contiguous frames in stream order, into heap frames of
-// at most COLLAPSE_CHUNK bytes, each marked PUSH if a source it takes
-// bytes from was: the frames that replace them, and how many sources were
-// copied whole (and so dropped). An allocation refusal stops the copy, as
-// Linux's alloc_skb failure stops tcp_collapse: the source being copied is
-// advanced past the bytes copied and returned with the rest uncopied.
 fn collapse_frames(sources: Collapsed) -> Result<(Collapsed, u32), Collapsed> {
-    let total: usize = sources.iter().map(|(_, frame, _)| frame.len()).sum();
+    let total: usize = sources.iter().map(|(_, f, _)| f.len()).sum();
     let mut out = Collapsed::new();
-    if out
-        .try_reserve_exact(total.div_ceil(COLLAPSE_CHUNK) + sources.len())
-        .is_err()
-    {
-        return Err(sources);
-    }
-    let mut freed = 0;
-    let mut chunk: Option<(u64, alloc::vec::Vec<u8>, bool)> = None;
+    if out.try_reserve_exact(total.div_ceil(COLLAPSE_CHUNK) + sources.len()).is_err() { return Err(sources); }
+    let (mut freed, mut chunk): (u32, Option<(u64, alloc::vec::Vec<u8>, bool)>) = (0, None);
     let mut sources = sources.into_iter();
     while let Some((mut start, mut frame, push)) = sources.next() {
         while !frame.is_empty() {
-            if chunk
-                .as_ref()
-                .is_none_or(|(_, bytes, _)| bytes.len() == COLLAPSE_CHUNK)
-            {
-                if let Some((at, bytes, push)) = chunk.take() {
-                    out.push((at, RxFrame::from_vec(bytes), push));
-                }
+            if chunk.as_ref().is_none_or(|(_, b, _)| b.len() == COLLAPSE_CHUNK) {
+                if let Some((at, b, p)) = chunk.take() { out.push((at, RxFrame::from_vec(b), p)); }
                 let mut bytes = alloc::vec::Vec::new();
-                let size = COLLAPSE_CHUNK
-                    .min(frame.len() + sources.as_slice().iter().map(|s| s.1.len()).sum::<usize>());
+                let size = COLLAPSE_CHUNK.min(frame.len() + sources.as_slice().iter().map(|s| s.1.len()).sum::<usize>());
                 if bytes.try_reserve_exact(size).is_err() {
                     out.push((start, frame, push));
                     out.extend(sources);
@@ -1655,76 +876,41 @@ fn collapse_frames(sources: Collapsed) -> Result<(Collapsed, u32), Collapsed> {
         }
         freed += 1;
     }
-    if let Some((at, bytes, push)) = chunk {
-        out.push((at, RxFrame::from_vec(bytes), push));
-    }
+    if let Some((at, b, p)) = chunk { out.push((at, RxFrame::from_vec(b), p)); }
     Ok((out, freed))
 }
 
-// What a prune of the out-of-order queue dropped: frames and bytes.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub(crate) struct Pruned {
-    pub frames: u32,
-    pub bytes: usize,
+fn run_collapse(sources: Collapsed) -> (Collapsed, u32, usize) {
+    let dev_before = sources.iter().filter(|(_, f, _)| !f.is_heap()).count();
+    let (frames, freed) = collapse_frames(sources).unwrap_or_else(|kept| (kept, 0));
+    let dev_freed = dev_before - frames.iter().filter(|(_, f, _)| !f.is_heap()).count();
+    (frames, freed, dev_freed)
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct Pruned { pub frames: u32, pub bytes: usize }
+
 impl RxQueue {
-    // The truesize of the frame an insertion of `len` new bytes would hold:
-    // the lent frame's (`Endpoint::input_frame`), or a copy's.
     pub(crate) fn incoming_truesize(&self, len: usize) -> usize {
-        match &self.lend {
-            Lend::Available(frame) => frame.truesize(),
-            _ => len,
-        }
+        match &self.lend { Lend::Available(f) => f.truesize(), _ => len }
     }
+    fn assert_lend_untaken(&self) { assert!(matches!(self.lend, Lend::None | Lend::Available(_))); }
+    fn bloated(frame: &RxFrame, win: &impl Fn(usize) -> usize) -> bool { win(frame.truesize() + RX_ENTRY_TRUESIZE) > frame.len() }
 
-    // A collapse drops the frames it copies whole, which must not include
-    // a lent frame its input took (that input still reads its bytes):
-    // collapses run before an input takes its frame (tcp_try_rmem_schedule
-    // before queueing), so none is taken.
-    fn assert_lend_untaken(&self) {
-        assert!(matches!(self.lend, Lend::None | Lend::Available(_)));
-    }
-
-    // Collapse is worth it for a frame whose window cost, `win` of its
-    // truesize with RX_ENTRY_TRUESIZE, passes its length (Linux
-    // tcp_collapse's bloated skb).
-    fn bloated(frame: &RxFrame, win: &impl Fn(usize) -> usize) -> bool {
-        win(frame.truesize() + RX_ENTRY_TRUESIZE) > frame.len()
-    }
-
-    // Linux's tcp_collapse_ofo_queue: each run of contiguous out-of-order
-    // frames is copied, from its first bloated frame on, into page-sized
-    // heap frames; a run of one small frame is left (and once such tiny
-    // runs hold `limit` / 8 of truesize, collapsing stops). Runs, anchors
-    // and SACK state are unchanged: the bytes held are. The frames copied
-    // whole, Linux's TCPRcvCollapsed.
     pub(crate) fn collapse_ofo(&mut self, limit: usize, win: impl Fn(usize) -> usize) -> u32 {
         self.assert_lend_untaken();
-        let mut collapsed = 0;
-        let mut sum_tiny = 0;
-        let mut at = 0;
+        let (mut collapsed, mut sum_tiny, mut at) = (0, 0, 0);
         while let Some((&start, &end)) = self.runs.range(at..).next() {
             at = end;
             let mut entries = self.ofo.range(start..end);
             let (_, head) = entries.next().unwrap();
             if entries.next().is_none() && ((end - start) as usize) < COLLAPSE_CHUNK - 320 {
                 sum_tiny += head.frame.truesize() + RX_ENTRY_TRUESIZE;
-                if sum_tiny > limit >> 3 {
-                    break;
-                }
+                if sum_tiny > limit >> 3 { break; }
                 continue;
             }
-            let Some((&from, _)) = self
-                .ofo
-                .range(start..end)
-                .find(|(_, seg)| Self::bloated(&seg.frame, &win))
-            else {
-                continue;
-            };
-            let Some((freed, _)) = self.collapse_ofo_range(from, end) else {
-                break;
-            };
+            let Some((&from, _)) = self.ofo.range(start..end).find(|(_, s)| Self::bloated(&s.frame, &win)) else { continue };
+            let Some((freed, _)) = self.collapse_ofo_range(from, end) else { break };
             collapsed += freed;
         }
         collapsed
@@ -1732,18 +918,14 @@ impl RxQueue {
 
     fn collapse_ofo_range(&mut self, from: u64, end: u64) -> Option<(u32, usize)> {
         let mut sources = Collapsed::new();
-        sources
-            .try_reserve_exact(self.ofo.range(from..end).count())
-            .ok()?;
+        sources.try_reserve_exact(self.ofo.range(from..end).count()).ok()?;
         while let Some(entry) = self.ofo.range(from..end).next().map(|(&k, _)| k) {
             let seg = self.ofo.remove(&entry).unwrap();
             self.frames -= seg.frame.truesize();
             self.entries -= 1;
             sources.push((entry, seg.frame, seg.push));
         }
-        let dev_before = sources.iter().filter(|(_, f, _)| !f.is_heap()).count();
-        let (frames, freed) = collapse_frames(sources).unwrap_or_else(|kept| (kept, 0));
-        let dev_freed = dev_before - frames.iter().filter(|(_, f, _)| !f.is_heap()).count();
+        let (frames, freed, dev_freed) = run_collapse(sources);
         for (start, frame, push) in frames {
             self.hold(&frame);
             self.rooted = true;
@@ -1757,16 +939,8 @@ impl RxQueue {
         let count = self.inorder.len() - first;
         let mut sources = Collapsed::new();
         sources.try_reserve_exact(count).ok()?;
-        self.inorder
-            .try_reserve(bytes.div_ceil(COLLAPSE_CHUNK) + count)
-            .ok()?;
-        let mut at = self.read
-            + self
-                .inorder
-                .iter()
-                .take(first)
-                .map(|f| f.len() as u64)
-                .sum::<u64>();
+        self.inorder.try_reserve(bytes.div_ceil(COLLAPSE_CHUNK) + count).ok()?;
+        let mut at = self.read + self.inorder.iter().take(first).map(|f| f.len() as u64).sum::<u64>();
         for frame in self.inorder.drain(first..) {
             self.frames -= frame.truesize();
             self.entries -= 1;
@@ -1774,72 +948,32 @@ impl RxQueue {
             sources.push((at, frame, false));
             at += len;
         }
-        let dev_before = sources.iter().filter(|(_, f, _)| !f.is_heap()).count();
-        let (frames, freed) = collapse_frames(sources).unwrap_or_else(|kept| (kept, 0));
-        let dev_freed = dev_before - frames.iter().filter(|(_, f, _)| !f.is_heap()).count();
-        for (_, frame, _) in frames {
-            self.hold(&frame);
-            self.inorder.push_back(frame);
-        }
+        let (frames, freed, dev_freed) = run_collapse(sources);
+        for (_, frame, _) in frames { self.hold(&frame); self.inorder.push_back(frame); }
         Some((freed, dev_freed))
     }
 
-    // Linux's tcp_collapse of sk_receive_queue from the read point: the
-    // in-order frames from the first bloated one on are copied into
-    // page-sized heap frames. The frames copied whole.
     pub(crate) fn collapse_inorder(&mut self, win: impl Fn(usize) -> usize) -> u32 {
         self.assert_lend_untaken();
-        let Some(first) = self
-            .inorder
-            .iter()
-            .position(|frame| Self::bloated(frame, &win))
-        else {
-            return 0;
-        };
-        self.collapse_inorder_from(first).map_or(0, |(freed, _)| freed)
+        let first = self.inorder.iter().position(|f| Self::bloated(f, &win));
+        first.and_then(|i| self.collapse_inorder_from(i)).map_or(0, |(freed, _)| freed)
     }
 
-    // Every backend frame held (a device's, not a heap frame: RxFrame::
-    // is_heap) copied into page-sized heap frames, in order and out of
-    // order, from the first one on in each run, so that the device's pool
-    // has it back.
     pub(crate) fn collapse_device(&mut self) -> u32 {
         self.assert_lend_untaken();
         let mut freed = 0;
-        let first = self.inorder.iter().position(|frame| !frame.is_heap());
-        if let Some(first) = first
-            && let Some((_, dev_freed)) = self.collapse_inorder_from(first)
-        {
-            freed += dev_freed;
-        }
+        let first = self.inorder.iter().position(|f| !f.is_heap());
+        if let Some(first) = first && let Some((_, d)) = self.collapse_inorder_from(first) { freed += d; }
         let mut at = 0;
         while let Some((&start, &end)) = self.runs.range(at..).next() {
             at = end;
-            let from = self
-                .ofo
-                .range(start..end)
-                .find(|(_, seg)| !seg.frame.is_heap())
-                .map(|(&from, _)| from);
-            let Some(from) = from else {
-                continue;
-            };
-            let Some((_, dev_freed)) = self.collapse_ofo_range(from, end) else {
-                break;
-            };
-            freed += dev_freed;
+            let Some(from) = self.ofo.range(start..end).find(|(_, s)| !s.frame.is_heap()).map(|(&k, _)| k) else { continue };
+            let Some((_, d)) = self.collapse_ofo_range(from, end) else { break };
+            freed += d;
         }
         freed as u32
     }
 
-    // Linux's tcp_prune_ofo_queue for an arrival at `incoming`: drops
-    // out-of-order frames from the last one down, stopping at one that
-    // starts before the arrival (which would then land last), `limit` / 8
-    // of truesize at a time while the queue's memory passes `limit` (`rmem`
-    // over sk_rcvbuf) or `pressure` holds. If anything was dropped, the SACK
-    // state is reset (tcp_sack_reset): reported blocks, the latest
-    // arrival's and any pending D-SACK go, as do the report anchors in the
-    // dropped ranges. The sender keeps all data until cumulatively
-    // acknowledged.
     //= https://www.rfc-editor.org/rfc/rfc2018#section-8
     //= reason=Reneging as Linux's tcp_prune_ofo_queue: past the receive memory limit, after collapse, out-of-order frames already reported in SACK blocks are dropped from the top (DropReason::TcpOfoQueuePrune, OfoPruned).
     //# The data receiver MAY elect not to keep data which it has reported in a SACK
@@ -1853,9 +987,7 @@ impl RxQueue {
         let incoming = self.offset(incoming).unwrap_or(self.read);
         let mut goal = (limit >> 3) as isize;
         while let Some((&start, seg)) = self.ofo.last_key_value() {
-            if incoming > start {
-                break;
-            }
+            if incoming > start { break; }
             goal -= (seg.frame.truesize() + RX_ENTRY_TRUESIZE) as isize;
             let seg = self.ofo.remove(&start).unwrap();
             pruned.frames += 1;
@@ -1863,137 +995,71 @@ impl RxQueue {
             self.ofo_bytes -= seg.frame.len();
             self.release(seg.frame);
             let (&run, _) = self.runs.range(..=start).next_back().unwrap();
-            if run == start {
-                self.runs.remove(&run);
-            } else {
-                self.rooted = true;
-                self.runs.insert(run, start);
-            }
+            if run == start { self.runs.remove(&run); } else { self.rooted = true; self.runs.insert(run, start); }
             drop(self.anchors.split_off(&start));
-            if (self.ofo.is_empty() || goal <= 0) && {
-                if self.rmem() <= limit && !pressure {
-                    true
-                } else {
-                    goal = (limit >> 3) as isize;
-                    false
-                }
-            } {
-                break;
+            if self.ofo.is_empty() || goal <= 0 {
+                if self.rmem() <= limit && !pressure { break; }
+                goal = (limit >> 3) as isize;
             }
         }
         if pruned.frames != 0 {
-            self.reported = [None; 4];
-            self.latest = None;
-            self.dsack = None;
+            (self.reported, self.latest, self.dsack) = ([None; 4], None, None);
             self.pending_first = self.find_pending(self.read);
-            if self.anchors.is_empty() {
-                self.report_debt = 0;
-            }
+            if self.anchors.is_empty() { self.report_debt = 0; }
             self.shed();
         }
         pruned
     }
 }
 
-#[cfg(test)]
-impl RxQueue {
-    // Every held frame: its stream offset, length and truesize.
-    pub(crate) fn held_frames(&self) -> alloc::vec::Vec<(u64, usize, usize)> {
-        let mut at = self.read;
-        let mut held = alloc::vec::Vec::new();
-        for frame in self.inorder.iter() {
-            held.push((at, frame.len(), frame.truesize()));
-            at += frame.len() as u64;
-        }
-        for (&start, seg) in &self.ofo {
-            held.push((start, seg.frame.len(), seg.frame.truesize()));
-        }
-        held
-    }
-}
-
 #[cfg(debug_assertions)]
 impl RxQueue {
-    // Whether a held frame's bytes lie in `bytes`. Linear: debug builds
-    // only.
-    #[cfg(debug_assertions)]
     pub(crate) fn holds(&self, bytes: core::ops::Range<usize>) -> bool {
-        let within = |frame: &RxFrame| bytes.contains(&(frame.as_ptr() as usize));
-        self.inorder.iter().any(within)
-            || self.ofo.values().any(|seg| within(&seg.frame))
-            || matches!(&self.deferred_syn, Some((Some(frame), ..)) if within(frame))
+        let within = |f: &RxFrame| bytes.contains(&(f.as_ptr() as usize));
+        self.inorder.iter().any(within) || self.ofo.values().any(|s| within(&s.frame))
+            || matches!(&self.deferred_syn, Some((Some(f), ..)) if within(f))
     }
 }
 
 #[cfg(test)]
 impl RxQueue {
-    // A full recount of every running total and structural invariant:
-    // entries apart and in order, runs the maximal unions of the entries
-    // beyond a gap, anchors on held bytes.
+    pub(crate) fn held_frames(&self) -> alloc::vec::Vec<(u64, usize, usize)> {
+        let (mut at, mut held) = (self.read, alloc::vec::Vec::new());
+        for f in self.inorder.iter() { held.push((at, f.len(), f.truesize())); at += f.len() as u64; }
+        for (&start, s) in &self.ofo { held.push((start, s.frame.len(), s.frame.truesize())); }
+        held
+    }
+
     pub(crate) fn debug_check(&self) {
-        let (mut frames, mut entries) = (0, 0);
-        let mut readable = 0;
-        for frame in self.inorder.iter() {
-            assert!(!frame.is_empty());
-            frames += frame.truesize();
-            entries += 1;
-            readable += frame.len();
-        }
-        if let Some((Some(frame), ..)) = &self.deferred_syn {
-            frames += frame.truesize();
-            entries += 1;
-        }
+        let (mut frames, mut entries, mut readable, mut ofo_bytes) = (0, 0, 0, 0);
+        for f in self.inorder.iter() { assert!(!f.is_empty()); frames += f.truesize(); entries += 1; readable += f.len(); }
+        if let Some((Some(f), ..)) = &self.deferred_syn { frames += f.truesize(); entries += 1; }
         assert_eq!(readable, self.readable);
         let edge = self.read + readable as u64;
         let mut runs = alloc::vec::Vec::<(u64, u64)>::new();
-        let mut ofo_bytes = 0;
         for (&start, seg) in &self.ofo {
             assert!(!seg.frame.is_empty());
-            frames += seg.frame.truesize();
-            entries += 1;
-            ofo_bytes += seg.frame.len();
+            frames += seg.frame.truesize(); entries += 1; ofo_bytes += seg.frame.len();
             let end = start + seg.frame.len() as u64;
             match runs.last_mut() {
-                Some(run) if run.1 == start => run.1 = end,
-                Some(run) => {
-                    assert!(run.1 < start);
-                    runs.push((start, end));
-                }
-                None => {
-                    assert!(start > edge);
-                    runs.push((start, end));
-                }
+                Some(r) if r.1 == start => r.1 = end,
+                Some(r) => { assert!(r.1 < start); runs.push((start, end)); }
+                None => { assert!(start > edge); runs.push((start, end)); }
             }
         }
-        assert_eq!(ofo_bytes, self.ofo_bytes);
-        assert!(
-            runs.iter()
-                .copied()
-                .eq(self.runs.iter().map(|(&s, &e)| (s, e)))
-        );
-        assert_eq!((frames, entries), (self.frames, self.entries));
-        assert_eq!(self.rmem(), frames + entries * RX_ENTRY_TRUESIZE);
-        let held = runs.last().map_or(edge, |run| run.1);
-        for &anchor in &self.anchors {
-            assert!(anchor >= self.read && anchor < held);
-            assert!(anchor < edge || self.run_at(anchor).is_some());
-        }
-        assert!(
-            self.rooted || (self.ofo.is_empty() && self.runs.is_empty() && self.anchors.is_empty())
-        );
+        assert_eq!((ofo_bytes, frames, entries, self.rmem()), (self.ofo_bytes, self.frames, self.entries, frames + entries * RX_ENTRY_TRUESIZE));
+        assert!(runs.iter().copied().eq(self.runs.iter().map(|(&s, &e)| (s, e))));
+        let held = runs.last().map_or(edge, |r| r.1);
+        for &a in &self.anchors { assert!(a >= self.read && a < held && (a < edge || self.run_at(a).is_some())); }
+        assert!(self.rooted || (self.ofo.is_empty() && self.runs.is_empty() && self.anchors.is_empty()));
     }
-}
 
-#[cfg(test)]
-impl RxQueue {
     pub(crate) fn byte_at(&self, seq: Seq) -> Option<u8> {
         let offset = self.offset(seq)?;
         let mut at = self.read;
-        for frame in self.inorder.iter() {
-            if offset < at + frame.len() as u64 {
-                return Some(frame[(offset - at) as usize]);
-            }
-            at += frame.len() as u64;
+        for f in self.inorder.iter() {
+            if offset < at + f.len() as u64 { return Some(f[(offset - at) as usize]); }
+            at += f.len() as u64;
         }
         let (&start, seg) = self.ofo.range(..=offset).next_back()?;
         seg.frame.get((offset - start) as usize).copied()
@@ -2003,807 +1069,266 @@ impl RxQueue {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::allocation_tests::counting;
+    use crate::allocation_tests::{counting, fail_after};
     use alloc::vec::Vec;
 
     fn heap_frame(bytes: &[u8], spare: usize) -> RxFrame {
-        let mut vec = Vec::with_capacity(bytes.len() + spare);
-        vec.extend_from_slice(bytes);
-        RxFrame::from_vec(vec)
+        let mut v = Vec::with_capacity(bytes.len() + spare);
+        v.extend_from_slice(bytes);
+        RxFrame::from_vec(v)
     }
 
-    // An RxQueue whose every mutation runs under the counting allocator:
-    // `live` is the heap it holds (frames are reallocated inside the count),
-    // which must stay within what it charges.
-    struct Counted {
-        queue: RxQueue,
-        live: isize,
+    fn ins(q: &mut RxQueue, seq: Seq, payload: RxPayload<'_>, push: bool, limit: Seq) -> ReceiveOutcome {
+        q.insert(seq, payload, false, push, limit, |_, _| {})
     }
 
+    struct Counted { queue: RxQueue, live: isize }
     impl Counted {
-        fn new(start: Seq) -> Self {
-            let mut live = 0;
-            let queue = counting(&mut live, || RxQueue::new(start));
-            Self { queue, live }
-        }
-        fn with<T>(&mut self, call: impl FnOnce(&mut RxQueue) -> T) -> T {
-            let queue = &mut self.queue;
-            counting(&mut self.live, || call(queue))
-        }
-        fn adopt(&mut self, frame: RxFrame) -> RxFrame {
-            let spare = frame.truesize() - frame.len();
-            counting(&mut self.live, || heap_frame(&frame, spare))
-        }
-        fn insert(
-            &mut self,
-            sequence: Seq,
-            frame: RxFrame,
-            fin: bool,
-            push: bool,
-            limit: Seq,
-        ) -> ReceiveOutcome {
-            let frame = self.adopt(frame);
-            let borrowed = frame.truesize() == frame.len();
+        fn new(start: Seq) -> Self { let mut live = 0; let queue = counting(&mut live, || RxQueue::new(start)); Self { queue, live } }
+        fn with<T>(&mut self, call: impl FnOnce(&mut RxQueue) -> T) -> T { let q = &mut self.queue; counting(&mut self.live, || call(q)) }
+        fn adopt(&mut self, f: RxFrame) -> RxFrame { let s = f.truesize() - f.len(); counting(&mut self.live, || heap_frame(&f, s)) }
+        fn insert(&mut self, seq: Seq, frame: RxFrame, fin: bool, push: bool, limit: Seq) -> ReceiveOutcome {
+            let f = self.adopt(frame);
+            let borrowed = f.truesize() == f.len();
             let mut kept = None;
-            let outcome = self.with(|q| {
-                if borrowed {
-                    let outcome = RxQueue::insert(
-                        q,
-                        sequence,
-                        RxPayload::Borrowed(&frame),
-                        fin,
-                        push,
-                        limit,
-                        |_, _| {},
-                    );
-                    kept = Some(frame);
-                    outcome
-                } else {
-                    RxQueue::insert(
-                        q,
-                        sequence,
-                        RxPayload::Owned(frame),
-                        fin,
-                        push,
-                        limit,
-                        |_, _| {},
-                    )
-                }
-            });
-            if let Some(frame) = kept {
-                self.live -= frame.truesize() as isize;
-            }
-            outcome
+            let out = self.with(|q| if borrowed {
+                let o = q.insert(seq, RxPayload::Borrowed(&f), fin, push, limit, |_, _| {});
+                kept = Some(f); o
+            } else { q.insert(seq, RxPayload::Owned(f), fin, push, limit, |_, _| {}) });
+            if let Some(f) = kept { self.live -= f.truesize() as isize; }
+            out
         }
-        fn read(&mut self, out: &mut [u8]) -> usize {
-            self.with(|q| q.read(out))
-        }
+        fn read(&mut self, out: &mut [u8]) -> usize { self.with(|q| q.read(out)) }
         fn check(&self) {
-            let queue = &self.queue;
-            queue.debug_check();
+            let q = &self.queue; q.debug_check();
             let live = usize::try_from(self.live).unwrap();
-            assert!(
-                live >= queue.frames + queue.inorder.capacity() * size_of::<RxFrame>(),
-                "{live}"
-            );
-            assert!(live <= queue.storage(), "{live} > {}", queue.storage());
+            assert!(live >= q.frames + q.inorder.capacity() * size_of::<RxFrame>() && live <= q.storage(), "{live}");
         }
     }
 
     #[test]
     fn heap_held_stays_within_the_charged_storage() {
-        let mut state = 0x51ed_270b_u32;
-        let mut next = |bound: usize| -> usize {
-            state ^= state << 13;
-            state ^= state >> 17;
-            state ^= state << 5;
-            state as usize % bound.max(1)
-        };
+        let mut s = 0x51ed_270b_u32;
+        let mut next = |b: usize| { s ^= s << 13; s ^= s >> 17; s ^= s << 5; s as usize % b.max(1) };
         let mut out = [0u8; 256];
         for round in 0..24 {
-            let start = Seq(u32::MAX.wrapping_sub(round as u32 * 97));
-            let mut counted = Counted::new(start);
-            let mut syn_deferred = false;
+            let (mut c, mut syn) = (Counted::new(Seq(u32::MAX.wrapping_sub(round * 97))), false);
             for step in 0..80 {
-                let limit = counted.queue.read_base.wrapping_add(1024);
+                let limit = c.queue.read_base.wrapping_add(1024);
                 match next(8) {
-                    0 if !syn_deferred && counted.queue.occupied() == 0 && !counted.queue.eof() => {
-                        let len = 1 + next(48);
-                        let spare = if next(2) == 0 { 0 } else { 64 };
-                        let frame = counted.adopt(heap_frame(&alloc::vec![step as u8; len], spare));
-                        counted
-                            .with(|q| q.defer_syn(frame, next(4) == 0, next(2) == 0))
-                            .unwrap();
-                        syn_deferred = true;
+                    0 if !syn && c.queue.occupied() == 0 && !c.queue.eof() => {
+                        let f = c.adopt(heap_frame(&alloc::vec![step as u8; 1 + next(48)], if next(2) == 0 { 0 } else { 64 }));
+                        c.with(|q| q.defer_syn(f, next(4) == 0, next(2) == 0)).unwrap();
+                        syn = true;
                     }
-                    1 if syn_deferred => {
-                        let _ = counted.with(|q| q.promote_syn());
-                        syn_deferred = false;
+                    1 if syn => { let _ = c.with(|q| q.promote_syn()); syn = false; }
+                    2..=4 if !syn => {
+                        let (off, len) = (next(512) as u32, 1 + next(96));
+                        let seq = c.queue.read_base.wrapping_add(off);
+                        let _ = c.insert(seq, heap_frame(&alloc::vec![(step ^ len) as u8; len], if next(2) == 0 { 0 } else { 128 }), next(16) == 0, next(3) == 0, limit);
                     }
-                    2..=4 if !syn_deferred => {
-                        let off = next(512) as u32;
-                        let len = 1 + next(96);
-                        let spare = if next(2) == 0 { 0 } else { 128 };
-                        let seq = counted.queue.read_base.wrapping_add(off);
-                        let _ = counted.insert(
-                            seq,
-                            heap_frame(&alloc::vec![(step ^ len) as u8; len], spare),
-                            next(16) == 0,
-                            next(3) == 0,
-                            limit,
-                        );
-                    }
-                    5 => {
-                        let want = 1 + next(out.len());
-                        let _ = counted.read(&mut out[..want]);
-                    }
-                    6 => {
-                        let _ = counted.with(|q| q.commit_report());
-                    }
-                    _ => {
-                        counted.with(|q| q.clear());
-                        syn_deferred = false;
-                    }
+                    5 => { let n = 1 + next(out.len()); let _ = c.read(&mut out[..n]); }
+                    6 => { let _ = c.with(|q| q.commit_report()); }
+                    _ => { c.with(|q| q.clear()); syn = false; }
                 }
-                counted.check();
+                c.check();
             }
-            counted.with(|q| q.clear());
-            counted.with(RxQueue::release_spare);
-            counted.check();
-            assert_eq!((counted.queue.storage(), counted.live), (0, 0));
+            c.with(|q| q.clear()); c.with(RxQueue::release_spare); c.check();
+            assert_eq!((c.queue.storage(), c.live), (0, 0));
         }
     }
 
-    // A hostile peer's 1-byte segments, one in every other position, in
-    // order, in reverse and interleaved: the queue's heap stays within its
-    // charge at every size, and drains to nothing.
     #[test]
     fn one_byte_out_of_order_segments_stay_within_the_charge() {
-        let start = Seq(u32::MAX - 3000);
-        let mut queue = Counted::new(start);
+        let (start, mut q) = (Seq(u32::MAX - 3000), Counted::new(Seq(u32::MAX - 3000)));
         let limit = start.wrapping_add(1 << 20);
-        let insert = |queue: &mut Counted, offset: u32| {
-            let byte = [offset as u8];
-            let outcome = queue.insert(
-                start.wrapping_add(offset),
-                heap_frame(&byte, 0),
-                false,
-                false,
-                limit,
-            );
-            // The recount is linear: every 64th insertion.
-            if offset % 128 < 2 {
-                queue.check();
-            }
-            outcome.new_bytes
+        let put = |q: &mut Counted, off: u32| {
+            let o = q.insert(start.wrapping_add(off), heap_frame(&[off as u8], 0), false, false, limit);
+            if off % 128 < 2 { q.check(); }
+            o.new_bytes
         };
-        let mut held = 0;
-        for i in 0..3000 {
-            held += insert(&mut queue, 1 + 2 * i);
-        }
-        for i in (3000..6000).rev() {
-            held += insert(&mut queue, 1 + 2 * i);
-        }
-        for i in (6000..9000).step_by(3) {
-            for k in [2, 0, 1] {
-                held += insert(&mut queue, 1 + 2 * (i + k));
-            }
-        }
-        assert_eq!(held, 9000);
-        assert_eq!(queue.queue.ofo.len(), 9000);
-        assert_eq!(queue.queue.rmem(), 9000 * (1 + RX_ENTRY_TRUESIZE));
-        // Filling the gaps promotes everything.
-        for i in 0..=9000 {
-            insert(&mut queue, 2 * i);
-        }
-        assert_eq!(queue.queue.readable(), 18_001);
-        assert!(queue.queue.ofo.is_empty() && queue.queue.runs.is_empty());
-        let mut out = alloc::vec![0; 18_001];
-        assert_eq!(queue.read(&mut out), 18_001);
-        queue.check();
-        assert_eq!(
-            (queue.queue.storage(), queue.queue.rmem(), queue.live),
-            (0, 0, 0)
-        );
+        let mut held = (0..3000).map(|i| put(&mut q, 1 + 2 * i)).sum::<usize>()
+            + (3000..6000).rev().map(|i| put(&mut q, 1 + 2 * i)).sum::<usize>();
+        for i in (6000..9000).step_by(3) { for k in [2, 0, 1] { held += put(&mut q, 1 + 2 * (i + k)); } }
+        assert_eq!((held, q.queue.ofo.len(), q.queue.rmem()), (9000, 9000, 9000 * (1 + RX_ENTRY_TRUESIZE)));
+        for i in 0..=9000 { put(&mut q, 2 * i); }
+        assert!(q.queue.readable() == 18_001 && q.queue.ofo.is_empty() && q.queue.runs.is_empty());
+        assert_eq!(q.read(&mut alloc::vec![0; 18_001]), 18_001);
+        q.check();
+        assert_eq!((q.queue.storage(), q.queue.rmem(), q.live), (0, 0, 0));
     }
 
-    // Out-of-order input roots all three maps; once promotion and reads
-    // empty them, shed gives every root back, and the next out-of-order
-    // arrival roots them again.
     #[test]
     fn emptied_maps_give_their_roots_back() {
-        let start = Seq(5000);
+        let (start, mut q) = (Seq(5000), Counted::new(Seq(5000)));
         let limit = start.wrapping_add(65536);
-        let mut queue = Counted::new(start);
-        assert!(!queue.queue.rooted);
-        let insert = |queue: &mut Counted, offset: u32, len: usize| {
-            queue.insert(
-                start.wrapping_add(offset),
-                heap_frame(&alloc::vec![offset as u8; len], 0),
-                false,
-                false,
-                limit,
-            )
-        };
+        assert!(!q.queue.rooted);
+        let put = |q: &mut Counted, off: u32, len: usize| q.insert(start.wrapping_add(off), heap_frame(&alloc::vec![off as u8; len], 0), false, false, limit);
         for base in [0, 150] {
-            assert!(insert(&mut queue, base + 100, 50).out_of_order);
-            let held = &queue.queue;
-            assert!(held.rooted);
-            assert_eq!(
-                (held.ofo.len(), held.runs.len(), held.anchors.len()),
-                (1, 1, 1)
-            );
-            queue.check();
-            // Filling the hole promotes the held run.
-            insert(&mut queue, base, 100);
-            assert!(queue.queue.ofo.is_empty() && queue.queue.runs.is_empty());
-            queue.check();
-            let mut out = [0; 150];
-            assert_eq!(queue.read(&mut out), 150);
-            queue.check();
-            let held = &queue.queue;
-            assert!(!held.rooted && held.anchors.is_empty());
-            assert_eq!((held.storage_less_spare(), held.rmem()), (0, 0));
-            // The spare deque is the heap left.
-            queue.with(RxQueue::release_spare);
-            assert_eq!((queue.queue.storage(), queue.live), (0, 0));
+            assert!(put(&mut q, base + 100, 50).out_of_order && q.queue.rooted);
+            assert_eq!((q.queue.ofo.len(), q.queue.runs.len(), q.queue.anchors.len()), (1, 1, 1));
+            q.check();
+            put(&mut q, base, 100);
+            assert!(q.queue.ofo.is_empty() && q.queue.runs.is_empty()); q.check();
+            assert_eq!(q.read(&mut [0; 150]), 150); q.check();
+            assert!(!q.queue.rooted && q.queue.anchors.is_empty() && (q.queue.storage_less_spare(), q.queue.rmem()) == (0, 0));
+            q.with(RxQueue::release_spare);
+            assert_eq!((q.queue.storage(), q.live), (0, 0));
         }
     }
 
-    // Each frame stays charged its whole truesize until its last byte is
-    // read; an empty queue holds nothing.
     #[test]
-    fn frames_are_released_when_read_to_their_end() {
-        let start = Seq(1000);
-        let limit = start.wrapping_add(65536);
-        let mut queue = RxQueue::new(start);
-        assert_eq!((queue.storage(), queue.rmem()), (0, 0));
-        let frame = heap_frame(&[7; 100], 2204);
-        let outcome = queue.insert(
-            start,
-            RxPayload::Owned(frame),
-            false,
-            true,
-            limit,
-            |_, _| {},
-        );
-        assert_eq!(outcome.new_bytes, 100);
-        let deque = queue.inorder.capacity() * size_of::<RxFrame>();
-        assert_eq!(queue.storage(), 2304 + deque);
-        assert_eq!(queue.rmem(), 2304 + RX_ENTRY_TRUESIZE);
-        // A borrowed payload is copied at its length.
-        queue.insert(
-            start.wrapping_add(100),
-            RxPayload::Borrowed(&[8; 50]),
-            false,
-            false,
-            limit,
-            |_, _| {},
-        );
-        assert_eq!(queue.storage(), 2354 + deque);
+    fn frames_release_deque_reserve_and_covering_merge() {
+        let (start, limit, mut q) = (Seq(1000), Seq(66_536), RxQueue::new(Seq(1000)));
+        assert_eq!((q.storage(), q.rmem()), (0, 0));
+        assert_eq!(ins(&mut q, start, RxPayload::Owned(heap_frame(&[7; 100], 2204)), true, limit).new_bytes, 100);
+        let dq = q.inorder.capacity() * size_of::<RxFrame>();
+        assert_eq!((q.storage(), q.rmem()), (2304 + dq, 2304 + RX_ENTRY_TRUESIZE));
+        ins(&mut q, start.wrapping_add(100), RxPayload::Borrowed(&[8; 50]), false, limit);
         let mut out = [0; 99];
-        assert_eq!(queue.read(&mut out), 99);
-        assert_eq!(
-            queue.storage(),
-            2354 + deque,
-            "a partly read frame keeps its charge"
-        );
-        assert_eq!(queue.read(&mut out[..1]), 1);
-        assert_eq!(queue.storage(), 50 + deque);
-        assert_eq!(queue.read(&mut out), 50);
-        assert_eq!((queue.storage_less_spare(), queue.rmem()), (0, 0));
-        queue.release_spare();
-        assert_eq!((queue.storage(), queue.inorder.capacity()), (0, 0));
-        assert!(queue.take_push());
-    }
+        assert_eq!((q.storage(), q.read(&mut out), q.storage()), (2354 + dq, 99, 2354 + dq));
+        assert_eq!((q.read(&mut out[..1]), q.storage(), q.read(&mut out)), (1, 50 + dq, 50));
+        assert_eq!((q.storage_less_spare(), q.rmem()), (0, 0));
+        q.release_spare();
+        assert!(q.storage() == 0 && q.inorder.capacity() == 0 && q.take_push());
 
-    #[test]
-    fn drained_deque_respects_the_byte_reserve() {
         let slots = DEQUE_RESERVE / size_of::<RxFrame>();
-        for (capacity, retained) in [(slots, slots), (slots + 1, 0)] {
-            let mut queue = RxQueue::new(Seq(0));
-            queue.inorder.rest.reserve_exact(capacity);
-            let outcome = queue.append(RxPayload::Borrowed(b"ab"), 2, false, |_, _| {});
-            assert_eq!(outcome.new_bytes, 2);
-
-            let mut out = [0; 2];
-            assert_eq!(
-                queue.read_with_storage(&mut out[..1]),
-                (1, 2 + capacity * size_of::<RxFrame>())
-            );
-            assert_eq!(queue.inorder.capacity(), capacity);
-            assert_eq!(
-                queue.read_with_storage(&mut out[1..]),
-                (1, retained * size_of::<RxFrame>())
-            );
-            assert_eq!(&out, b"ab");
-            assert_eq!(queue.inorder.capacity(), retained);
-            assert_eq!(queue.storage(), retained * size_of::<RxFrame>());
-        }
-    }
-
-    // Overlapping arrivals with different bytes: a frame covering held
-    // entries replaces them with one entry (Linux tcp_data_queue_ofo's
-    // merge_right), whose held bytes keep their first copy, as the per-byte
-    // ring kept them; a frame inside one entry, or the parts of one that
-    // overlap its neighbours, are dropped. A covering frame owned by the
-    // queue is copied into a heap frame of the span.
-    #[test]
-    fn a_frame_covering_held_entries_replaces_them_keeping_their_bytes() {
-        let start = Seq(0);
-        let limit = Seq(1000);
-        let mut queue = RxQueue::new(start);
-        let insert = |queue: &mut RxQueue, at: u32, payload: RxPayload<'_>| {
-            queue
-                .insert(Seq(at), payload, false, false, limit, |_, _| {})
-                .new_bytes
-        };
-        assert_eq!(insert(&mut queue, 10, RxPayload::Borrowed(b"ab")), 2);
-        assert_eq!(insert(&mut queue, 13, RxPayload::Borrowed(b"c")), 1);
-        let owned = heap_frame(b"XXXXXXX", 2297);
-        assert_eq!(insert(&mut queue, 8, RxPayload::Owned(owned)), 4);
-        assert_eq!(queue.ofo.len(), 1);
-        assert_eq!(&queue.ofo[&8].frame[..], b"XXabXcX");
-        assert_eq!(queue.ofo[&8].frame.truesize(), 7);
-        // Inside one entry: dropped.
-        assert_eq!(insert(&mut queue, 10, RxPayload::Borrowed(b"Z")), 0);
-        // Overlapping its neighbours: trimmed to the new bytes.
-        assert_eq!(insert(&mut queue, 13, RxPayload::Borrowed(b"QQQQ")), 2);
-        assert_eq!(insert(&mut queue, 5, RxPayload::Borrowed(b"PPPP")), 3);
-        let stream: Vec<u8> = queue
-            .ofo
-            .values()
-            .flat_map(|seg| seg.frame.to_vec())
-            .collect();
-        assert_eq!(stream, b"PPPXXabXcXQQ");
-        assert_eq!(queue.runs.iter().collect::<Vec<_>>(), [(&5, &17)]);
-        queue.debug_check();
-    }
-
-    #[test]
-    fn single_pass_read_handles_multi_frame_partial_zero_and_oversized_out() {
-        let start = Seq(100);
-        let limit = Seq(1000);
-        let mut queue = RxQueue::new(start);
-
-        // Zero-length frame insert does not enqueue data or corrupt reads.
-        let zero = queue.insert(
-            start,
-            RxPayload::Borrowed(b""),
-            false,
-            false,
-            limit,
-            |_, _| {},
-        );
-        assert_eq!(zero.new_bytes, 0);
-        let mut out = [0u8; 32];
-        assert_eq!(queue.read(&mut out), 0);
-
-        // Multiple frames: borrowed, owned heap, borrowed.
-        queue.insert(
-            start,
-            RxPayload::Borrowed(b"abcd"),
-            false,
-            false,
-            limit,
-            |_, _| {},
-        );
-        queue.insert(
-            start.wrapping_add(4),
-            RxPayload::Owned(heap_frame(b"EFGHIJ", 64)),
-            false,
-            true,
-            limit,
-            |_, _| {},
-        );
-        queue.insert(
-            start.wrapping_add(10),
-            RxPayload::Borrowed(b"klm"),
-            false,
-            false,
-            limit,
-            |_, _| {},
-        );
-        // Zero-length inserts (borrowed and owned) leave queued frames untouched.
-        queue.insert(
-            start.wrapping_add(13),
-            RxPayload::Borrowed(b""),
-            false,
-            false,
-            limit,
-            |_, _| {},
-        );
-        queue.insert(
-            start.wrapping_add(13),
-            RxPayload::Owned(heap_frame(b"", 0)),
-            false,
-            false,
-            limit,
-            |_, _| {},
-        );
-        assert_eq!(queue.readable(), 13);
-
-        // Zero-length output slice is a no-op.
-        assert_eq!(queue.read(&mut []), 0);
-        assert_eq!(queue.readable(), 13);
-
-        // Partial read of first frame.
-        let mut peek = [0u8; 32];
-        assert_eq!(queue.peek(&mut peek[..2]), 2);
-        assert_eq!(queue.read(&mut out[..2]), 2);
-        assert_eq!(&out[..2], b"ab");
-        assert_eq!(&peek[..2], &out[..2]);
-        assert_eq!(queue.readable(), 11);
-        queue.debug_check();
-
-        // Multi-frame read spanning remainder of frame 1 + partial frame 2.
-        assert_eq!(queue.peek(&mut peek[..5]), 5);
-        assert_eq!(queue.read(&mut out[..5]), 5);
-        assert_eq!(&out[..5], b"cdEFG");
-        assert_eq!(&peek[..5], &out[..5]);
-        assert_eq!(queue.readable(), 6);
-        queue.debug_check();
-
-        // Oversized output slice (out.len() > readable) drains remaining frames cleanly.
-        assert_eq!(queue.peek(&mut peek), 6);
-        assert_eq!(queue.read(&mut out), 6);
-        assert_eq!(&out[..6], b"HIJklm");
-        assert_eq!(&peek[..6], &out[..6]);
-        assert_eq!(queue.readable(), 0);
-        assert_eq!((queue.storage_less_spare(), queue.rmem()), (0, 0));
-        queue.debug_check();
-    }
-
-    #[test]
-    fn lend_state_machine_transitions_and_clear_in_held_and_returned() {
-        let start = Seq(10);
-        let limit = Seq(1000);
-        let mut queue = RxQueue::new(start);
-
-        // None -> end_lend returns None.
-        assert!(queue.end_lend().is_none());
-
-        // Available -> end_lend returns the untaken frame.
-        let frame = heap_frame(b"unused-payload", 128);
-        let truesize = frame.truesize();
-        let ptr = frame.as_ptr();
-        queue.lend(frame);
-        assert_eq!(queue.incoming_truesize(4), truesize);
-        let back = queue.end_lend().expect("available frame returned");
-        assert_eq!(back.as_ptr(), ptr);
-        assert_eq!(&back[..], b"unused-payload");
-
-        // Available -> Held -> Returned (via read) -> end_lend returns the frame.
-        let frame = heap_frame(b"HDRhelloTRL", 160);
-        let truesize = frame.truesize();
-        let payload_slice = unsafe { core::slice::from_raw_parts(frame.as_ptr().add(3), 5) };
-        let orig_ptr = frame.as_ptr();
-        queue.lend(frame);
-        let out = queue.insert(
-            start,
-            RxPayload::Borrowed(payload_slice),
-            false,
-            false,
-            limit,
-            |_, _| {},
-        );
-        assert_eq!(out.new_bytes, 5);
-        assert_eq!(out.truesize, truesize);
-        assert!(matches!(queue.lend, Lend::Held(_)));
-        // Draining the held frame while lend is active moves it to Returned.
-        let mut buf = [0u8; 8];
-        assert_eq!(queue.read(&mut buf), 5);
-        assert_eq!(&buf[..5], b"hello");
-        assert!(matches!(queue.lend, Lend::Returned(_)));
-        let returned = queue.end_lend().expect("returned frame handed back");
-        assert_eq!(returned.as_ptr(), unsafe { orig_ptr.add(3) });
-        assert_eq!(&returned[..], b"hello");
-
-        // Available -> Held -> end_lend while still held returns None.
-        let frame = heap_frame(b"XXworldYY", 144);
-        let payload_slice = unsafe { core::slice::from_raw_parts(frame.as_ptr().add(2), 5) };
-        queue.lend(frame);
-        let out = queue.insert(
-            queue.next(),
-            RxPayload::Borrowed(payload_slice),
-            false,
-            false,
-            limit,
-            |_, _| {},
-        );
-        assert_eq!(out.new_bytes, 5);
-        assert!(matches!(queue.lend, Lend::Held(_)));
-        assert!(queue.end_lend().is_none());
-        assert_eq!(queue.read(&mut buf), 5);
-        assert_eq!(&buf[..5], b"world");
-
-        // clear() in Held state moves frame into Returned and end_lend returns it.
-        let frame = heap_frame(b"AAclearBB", 176);
-        let payload_slice = unsafe { core::slice::from_raw_parts(frame.as_ptr().add(2), 5) };
-        let expected_ptr = unsafe { frame.as_ptr().add(2) };
-        queue.lend(frame);
-        let out = queue.insert(
-            queue.next(),
-            RxPayload::Borrowed(payload_slice),
-            false,
-            false,
-            limit,
-            |_, _| {},
-        );
-        assert_eq!(out.new_bytes, 5);
-        assert!(matches!(queue.lend, Lend::Held(_)));
-        queue.clear();
-        assert!(matches!(queue.lend, Lend::Returned(_)));
-        let returned = queue.end_lend().expect("clear in Held returns frame");
-        assert_eq!(returned.as_ptr(), expected_ptr);
-        assert_eq!(&returned[..], b"clear");
-
-        // clear() in Returned state keeps Returned and end_lend still returns it.
-        let frame = heap_frame(b"CCagainDD", 192);
-        let payload_slice = unsafe { core::slice::from_raw_parts(frame.as_ptr().add(2), 5) };
-        let expected_ptr = unsafe { frame.as_ptr().add(2) };
-        queue.lend(frame);
-        queue.insert(
-            queue.next(),
-            RxPayload::Borrowed(payload_slice),
-            false,
-            false,
-            limit,
-            |_, _| {},
-        );
-        assert_eq!(queue.read(&mut buf), 5);
-        assert!(matches!(queue.lend, Lend::Returned(_)));
-        queue.clear();
-        assert!(matches!(queue.lend, Lend::Returned(_)));
-        let returned = queue.end_lend().expect("clear in Returned keeps frame");
-        assert_eq!(returned.as_ptr(), expected_ptr);
-        assert_eq!(&returned[..], b"again");
-    }
-
-    #[test]
-    fn frame_of_retain_slice_failure_leaves_lent_frame_unchanged() {
-        let mut queue = RxQueue::new(Seq(0));
-        let frame = heap_frame(b"HDR:payload:TRL", 200);
-        let truesize = frame.truesize();
-        let orig_ptr = frame.as_ptr();
-        let orig_len = frame.len();
-        let interior = unsafe { core::slice::from_raw_parts(orig_ptr.add(4), 7) };
-        queue.lend(frame);
-
-        // External bytes fail retain_slice -> heap copy returned, lent frame stays Available & unchanged.
-        let external = b"external-bytes";
-        let copied = queue.frame_of(external).unwrap();
-        assert_eq!(&copied[..], external);
-        assert_ne!(copied.as_ptr(), orig_ptr);
-        assert_eq!(queue.incoming_truesize(1), truesize);
-        match &queue.lend {
-            Lend::Available(f) => {
-                assert_eq!(f.as_ptr(), orig_ptr);
-                assert_eq!(f.len(), orig_len);
-                assert_eq!(&f[..], b"HDR:payload:TRL");
-            }
-            _ => panic!("expected lend to remain Available"),
+        for (cap, ret) in [(slots, slots), (slots + 1, 0)] {
+            let (mut q, mut out) = (RxQueue::new(Seq(0)), [0; 2]);
+            q.inorder.rest.reserve_exact(cap);
+            assert_eq!(q.append(RxPayload::Borrowed(b"ab"), 2, false, |_, _| {}).new_bytes, 2);
+            assert_eq!(q.read_with_storage(&mut out[..1]), (1, 2 + cap * size_of::<RxFrame>()));
+            assert_eq!(q.read_with_storage(&mut out[1..]), (1, ret * size_of::<RxFrame>()));
+            assert_eq!((&out, q.inorder.capacity(), q.storage()), (b"ab", ret, ret * size_of::<RxFrame>()));
         }
 
-        // Empty slice takes nothing from the lend either.
-        let empty = queue.frame_of(&[]).unwrap();
-        assert!(empty.is_empty());
-        assert!(matches!(queue.lend, Lend::Available(_)));
-
-        // A valid interior slice subsequently takes the lent frame intact.
-        let taken = queue.frame_of(interior).unwrap();
-        assert_eq!(taken.as_ptr(), unsafe { orig_ptr.add(4) });
-        assert_eq!(&taken[..], b"payload");
-        assert_eq!(taken.truesize(), truesize);
-        assert!(matches!(queue.lend, Lend::Held(_)));
-        queue.discard(taken);
-        let back = queue.end_lend().expect("discarded lent frame returned");
-        assert_eq!(&back[..], b"payload");
+        let mut q = RxQueue::new(Seq(0));
+        let put = |q: &mut RxQueue, at: u32, p: RxPayload<'_>| ins(q, Seq(at), p, false, Seq(1000)).new_bytes;
+        assert_eq!((put(&mut q, 10, RxPayload::Borrowed(b"ab")), put(&mut q, 13, RxPayload::Borrowed(b"c"))), (2, 1));
+        assert_eq!(put(&mut q, 8, RxPayload::Owned(heap_frame(b"XXXXXXX", 2297))), 4);
+        assert_eq!((q.ofo.len(), &q.ofo[&8].frame[..], q.ofo[&8].frame.truesize()), (1, &b"XXabXcX"[..], 7));
+        assert_eq!((put(&mut q, 10, RxPayload::Borrowed(b"Z")), put(&mut q, 13, RxPayload::Borrowed(b"QQQQ")), put(&mut q, 5, RxPayload::Borrowed(b"PPPP"))), (0, 2, 3));
+        let stream: Vec<u8> = q.ofo.values().flat_map(|s| s.frame.to_vec()).collect();
+        assert_eq!((stream.as_slice(), q.runs.iter().collect::<Vec<_>>()), (&b"PPPXXabXcXQQ"[..], alloc::vec![(&5, &17)]));
+        q.debug_check();
     }
 
     #[test]
-    fn read_three_branches_cover_partial_front_followed_by_full_drain() {
-        let start = Seq(500);
-        let limit = Seq(2000);
-        let mut queue = RxQueue::new(start);
-        let mut out = [0u8; 32];
+    fn read_branches_zero_len_partial_multi_frame_and_unrooted_storage() {
+        let (start, limit, mut q, mut out, mut peek) = (Seq(100), Seq(2000), RxQueue::new(Seq(100)), [0u8; 32], [0u8; 32]);
+        assert_eq!((ins(&mut q, start, RxPayload::Borrowed(b""), false, limit).new_bytes, q.read(&mut out)), (0, 0));
+        ins(&mut q, start, RxPayload::Borrowed(b"abcd"), false, limit);
+        ins(&mut q, start.wrapping_add(4), RxPayload::Owned(heap_frame(b"EFGHIJ", 64)), true, limit);
+        ins(&mut q, start.wrapping_add(10), RxPayload::Borrowed(b"klm"), false, limit);
+        ins(&mut q, start.wrapping_add(13), RxPayload::Borrowed(b""), false, limit);
+        ins(&mut q, start.wrapping_add(13), RxPayload::Owned(heap_frame(b"", 0)), false, limit);
+        assert_eq!((q.readable(), q.read(&mut []), q.readable()), (13, 0, 13));
+        for (n, exp, rem) in [(2usize, &b"ab"[..], 11usize), (5, b"cdEFG", 6), (32, b"HIJklm", 0)] {
+            assert_eq!((q.peek(&mut peek[..n]), q.read(&mut out[..n])), (exp.len(), exp.len()));
+            assert_eq!((&out[..exp.len()], &peek[..exp.len()], q.readable()), (exp, exp, rem));
+            q.debug_check();
+        }
+        assert_eq!((q.storage_less_spare(), q.rmem()), (0, 0));
 
-        // Branch A: single frame full drain (inorder.len() == 1 && count == readable).
-        queue.insert(
-            start,
-            RxPayload::Borrowed(b"solo!"),
-            false,
-            false,
-            limit,
-            |_, _| {},
-        );
-        assert_eq!(queue.inorder.len(), 1);
-        assert_eq!(queue.read(&mut out), 5);
-        assert_eq!(&out[..5], b"solo!");
-        assert_eq!(queue.readable(), 0);
-        assert_eq!(queue.rmem(), 0);
-        queue.debug_check();
+        // Branch A (single full), Branch C -> A (single partial then full), Branch C -> B (multi partial then full).
+        let s = q.next(); ins(&mut q, s, RxPayload::Borrowed(b"solo!"), false, limit);
+        assert_eq!((q.inorder.len(), q.read(&mut out), &out[..5], q.rmem()), (1, 5, &b"solo!"[..], 0));
+        let s = q.next(); ins(&mut q, s, RxPayload::Borrowed(b"abcdef"), false, limit);
+        assert!(q.read(&mut out[..2]) == 2 && &out[..2] == b"ab" && q.inorder.len() == 1);
+        assert!(q.read(&mut out[..4]) == 4 && &out[..4] == b"cdef" && q.rmem() == 0);
+        for p in [RxPayload::Borrowed(b"012345"), RxPayload::Owned(heap_frame(b"ABCDEF", 64)), RxPayload::Borrowed(b"xyz")] {
+            let s = q.next(); ins(&mut q, s, p, false, limit);
+        }
+        assert_eq!((q.inorder.len(), q.read(&mut out[..3]), &out[..3], q.inorder.len()), (3, 3, &b"012"[..], 3));
+        assert_eq!((q.read(&mut out), &out[..12], q.storage_less_spare(), q.rmem()), (12, &b"345ABCDEFxyz"[..], 0, 0));
+        q.debug_check();
 
-        // Branch C (partial read of single frame) followed by Branch A (full drain of remainder).
-        let seq = queue.next();
-        queue.insert(
-            seq,
-            RxPayload::Borrowed(b"abcdef"),
-            false,
-            false,
-            limit,
-            |_, _| {},
-        );
-        assert_eq!(queue.read(&mut out[..2]), 2);
-        assert_eq!(&out[..2], b"ab");
-        assert_eq!(queue.readable(), 4);
-        assert_eq!(queue.inorder.len(), 1);
-        assert_eq!(queue.read(&mut out[..4]), 4);
-        assert_eq!(&out[..4], b"cdef");
-        assert_eq!(queue.readable(), 0);
-        assert_eq!(queue.rmem(), 0);
-        queue.debug_check();
-
-        // Branch C (partial read of front frame in multi-frame queue) followed by
-        // Branch B (full drain of remaining partial front + subsequent frames).
-        let seq = queue.next();
-        queue.insert(
-            seq,
-            RxPayload::Borrowed(b"012345"),
-            false,
-            false,
-            limit,
-            |_, _| {},
-        );
-        let seq = queue.next();
-        queue.insert(
-            seq,
-            RxPayload::Owned(heap_frame(b"ABCDEF", 64)),
-            false,
-            true,
-            limit,
-            |_, _| {},
-        );
-        let seq = queue.next();
-        queue.insert(
-            seq,
-            RxPayload::Borrowed(b"xyz"),
-            false,
-            false,
-            limit,
-            |_, _| {},
-        );
-        assert_eq!(queue.inorder.len(), 3);
-        assert_eq!(queue.readable(), 15);
-
-        // Partial read leaves 3 bytes in front frame (Branch C).
-        assert_eq!(queue.read(&mut out[..3]), 3);
-        assert_eq!(&out[..3], b"012");
-        assert_eq!(queue.readable(), 12);
-        assert_eq!(queue.inorder.len(), 3);
-        queue.debug_check();
-
-        // Oversized read drains remaining 12 bytes across 3 frames (Branch B).
-        assert_eq!(queue.read(&mut out), 12);
-        assert_eq!(&out[..12], b"345ABCDEFxyz");
-        assert_eq!(queue.readable(), 0);
-        assert_eq!((queue.storage_less_spare(), queue.rmem()), (0, 0));
-        queue.debug_check();
+        let mut q = RxQueue::new(Seq(1_000));
+        let check_unrooted = |q: &RxQueue| assert!(!q.rooted && q.storage() == q.frames + q.inorder.capacity() * size_of::<RxFrame>());
+        check_unrooted(&q);
+        let n = q.next(); ins(&mut q, n, RxPayload::Owned(heap_frame(b"alpha", 128)), true, Seq(10_000));
+        check_unrooted(&q);
+        assert_eq!((q.read(&mut out[..5]), &out[..5]), (5, &b"alpha"[..]));
+        check_unrooted(&q);
+        let n = q.next();
+        ins(&mut q, n.wrapping_add(4), RxPayload::Borrowed(b"tail"), false, Seq(10_000));
+        assert!(q.rooted && !q.can_append());
+        ins(&mut q, n, RxPayload::Borrowed(b"head"), false, Seq(10_000));
+        assert_eq!((q.read(&mut out), &out[..8]), (8, &b"headtail"[..]));
+        assert!(!q.rooted && q.can_append() && !q.commit_report());
+        check_unrooted(&q); q.debug_check();
     }
 
     #[test]
-    fn append_backed_allocation_refusal_keeps_backing_and_retry_succeeds() {
-        use crate::allocation_tests::fail_after;
+    fn lend_transitions_retain_failure_and_append_backed_refusal() {
+        let (limit, mut q, mut buf) = (Seq(1000), RxQueue::new(Seq(10)), [0u8; 16]);
+        assert!(q.end_lend().is_none());
+        let f = heap_frame(b"unused-payload", 128);
+        let (ts, ptr) = (f.truesize(), f.as_ptr());
+        q.lend(f);
+        assert_eq!(q.incoming_truesize(4), ts);
+        let back = q.end_lend().unwrap();
+        assert_eq!((back.as_ptr(), &back[..]), (ptr, &b"unused-payload"[..]));
 
-        let mut queue = RxQueue::new(Seq(100));
-        let frame = heap_frame(b"HDR:payload:TRL", 256);
-        let truesize = frame.truesize();
-        let orig_ptr = frame.as_ptr();
-        let orig_len = frame.len();
-        let payload = unsafe { core::slice::from_raw_parts(orig_ptr.add(4), 7) };
-        let mut backing = Some(frame);
-
-        // Empty slice or out-of-frame slice returns None without modifying backing.
-        assert!(queue.append_backed(&mut backing, &[], false).is_none());
-        assert!(
-            queue
-                .append_backed(&mut backing, b"outside", false)
-                .is_none()
-        );
-        assert_eq!(backing.as_ref().unwrap().as_ptr(), orig_ptr);
-        assert_eq!(backing.as_ref().unwrap().len(), orig_len);
-        assert_eq!(queue.readable(), 0);
-
-        // Fresh queue has inorder.capacity() == 0, so try_reserve(1) allocates.
-        // Refusing that allocation returns refused=true and keeps ownership in `backing`.
-        assert_eq!(queue.inorder.capacity(), 0);
-        let refused = fail_after(0, || queue.append_backed(&mut backing, payload, true))
-            .expect("valid slice returns Some outcome");
-        assert!(refused.refused);
-        assert_eq!(refused.new_bytes, 0);
-        assert!(!refused.advanced);
-        assert_eq!(queue.readable(), 0);
-        assert!(!queue.take_push());
-        assert_eq!(queue.rmem(), 0);
-        let retained = backing
-            .as_ref()
-            .expect("backing retained by caller on refusal");
-        assert_eq!(&retained[..], b"payload");
-        queue.debug_check();
-
-        // Retry with the same bytes succeeds and transfers ownership into the queue.
-        let retry_slice = unsafe { core::slice::from_raw_parts(retained.as_ptr(), retained.len()) };
-        let accepted = queue
-            .append_backed(&mut backing, retry_slice, true)
-            .expect("retry returns Some outcome");
-        assert!(!accepted.refused);
-        assert!(accepted.advanced);
-        assert_eq!(accepted.new_bytes, 7);
-        assert_eq!(accepted.truesize, truesize);
-        assert!(backing.is_none());
-        assert_eq!(queue.readable(), 7);
-        assert!(queue.take_push());
-        let mut out = [0u8; 16];
-        assert_eq!(queue.read(&mut out), 7);
-        assert_eq!(&out[..7], b"payload");
-        queue.debug_check();
-    }
-
-    #[test]
-    fn unrooted_storage_tracks_in_order_and_restores_after_ooo() {
-        let start = Seq(1_000);
-        let limit = Seq(10_000);
-        let mut queue = RxQueue::new(start);
-
-        let check_unrooted_storage = |q: &RxQueue| {
-            assert!(!q.rooted);
-            let expected = q.frames + q.inorder.capacity() * size_of::<RxFrame>();
-            assert_eq!(q.storage(), expected);
+        let lend_ins = |q: &mut RxQueue, raw: &[u8], off: usize, len: usize, spare: usize| {
+            let f = heap_frame(raw, spare);
+            let (ts, ptr) = (f.truesize(), unsafe { f.as_ptr().add(off) });
+            let slice = unsafe { core::slice::from_raw_parts(ptr, len) };
+            q.lend(f);
+            let out = ins(q, q.next(), RxPayload::Borrowed(slice), false, limit);
+            assert!(out.new_bytes == len && out.truesize == ts && matches!(q.lend, Lend::Held(_)));
+            ptr
         };
-        check_unrooted_storage(&queue);
+        let p = lend_ins(&mut q, b"HDRhelloTRL", 3, 5, 160);
+        assert_eq!((q.read(&mut buf), &buf[..5]), (5, &b"hello"[..]));
+        assert!(matches!(q.lend, Lend::Returned(_)));
+        let r = q.end_lend().unwrap();
+        assert_eq!((r.as_ptr(), &r[..]), (p, &b"hello"[..]));
 
-        let next = queue.next();
-        queue.insert(
-            next,
-            RxPayload::Owned(heap_frame(b"alpha", 128)),
-            false,
-            true,
-            limit,
-            |_, _| {},
-        );
-        check_unrooted_storage(&queue);
-        let mut out = [0u8; 64];
-        assert_eq!(queue.read(&mut out[..5]), 5);
-        assert_eq!(&out[..5], b"alpha");
-        check_unrooted_storage(&queue);
+        let _ = lend_ins(&mut q, b"XXworldYY", 2, 5, 144);
+        assert!(q.end_lend().is_none() && q.read(&mut buf) == 5 && &buf[..5] == b"world");
 
-        // Verify rooted -> unrooted transition (after OOO gap fill + read) restores unrooted storage().
-        let next = queue.next();
-        queue.insert(
-            next.wrapping_add(4),
-            RxPayload::Borrowed(b"tail"),
-            false,
-            false,
-            limit,
-            |_, _| {},
-        );
-        assert!(queue.rooted);
-        assert!(!queue.can_append());
-        queue.insert(
-            next,
-            RxPayload::Borrowed(b"head"),
-            false,
-            false,
-            limit,
-            |_, _| {},
-        );
-        assert_eq!(queue.read(&mut out), 8);
-        assert_eq!(&out[..8], b"headtail");
-        assert!(!queue.rooted);
-        assert!(queue.can_append());
-        assert!(!queue.commit_report());
-        check_unrooted_storage(&queue);
-        queue.debug_check();
+        let p = lend_ins(&mut q, b"AAclearBB", 2, 5, 176);
+        q.clear();
+        let r = q.end_lend().unwrap();
+        assert_eq!((r.as_ptr(), &r[..]), (p, &b"clear"[..]));
+
+        let p = lend_ins(&mut q, b"CCagainDD", 2, 5, 192);
+        assert!(q.read(&mut buf) == 5 && matches!(q.lend, Lend::Returned(_)));
+        q.clear();
+        let r = q.end_lend().unwrap();
+        assert_eq!((r.as_ptr(), &r[..]), (p, &b"again"[..]));
+
+        let mut q = RxQueue::new(Seq(0));
+        let f = heap_frame(b"HDR:payload:TRL", 200);
+        let (ts, ptr, len) = (f.truesize(), f.as_ptr(), f.len());
+        let interior = unsafe { core::slice::from_raw_parts(ptr.add(4), 7) };
+        q.lend(f);
+        let copied = q.frame_of(b"external-bytes").unwrap();
+        assert!(&copied[..] == b"external-bytes" && copied.as_ptr() != ptr && q.incoming_truesize(1) == ts);
+        assert!(matches!(&q.lend, Lend::Available(f) if f.as_ptr() == ptr && f.len() == len && &f[..] == b"HDR:payload:TRL"));
+        assert!(q.frame_of(&[]).unwrap().is_empty() && matches!(q.lend, Lend::Available(_)));
+        let taken = q.frame_of(interior).unwrap();
+        assert_eq!((taken.as_ptr(), &taken[..], taken.truesize()), (unsafe { ptr.add(4) }, &b"payload"[..], ts));
+        q.discard(taken);
+        assert_eq!(&q.end_lend().unwrap()[..], b"payload");
+
+        let mut q = RxQueue::new(Seq(100));
+        let f = heap_frame(b"HDR:payload:TRL", 256);
+        let (ts, ptr, len) = (f.truesize(), f.as_ptr(), f.len());
+        let payload = unsafe { core::slice::from_raw_parts(ptr.add(4), 7) };
+        let mut backing = Some(f);
+        assert!(q.append_backed(&mut backing, &[], false).is_none() && q.append_backed(&mut backing, b"outside", false).is_none());
+        assert_eq!((backing.as_ref().unwrap().as_ptr(), backing.as_ref().unwrap().len(), q.inorder.capacity()), (ptr, len, 0));
+        let refused = fail_after(0, || q.append_backed(&mut backing, payload, true)).unwrap();
+        assert!(refused.refused && refused.new_bytes == 0 && !refused.advanced && q.readable() == 0 && !q.take_push() && q.rmem() == 0);
+        let ret = backing.as_ref().unwrap();
+        assert_eq!(&ret[..], b"payload"); q.debug_check();
+        let retry = unsafe { core::slice::from_raw_parts(ret.as_ptr(), ret.len()) };
+        let acc = q.append_backed(&mut backing, retry, true).unwrap();
+        assert!(!acc.refused && acc.advanced && (acc.new_bytes, acc.truesize) == (7, ts) && backing.is_none() && q.take_push());
+        assert_eq!((q.read(&mut buf), &buf[..7]), (7, &b"payload"[..]));
+        q.debug_check();
     }
 }
 

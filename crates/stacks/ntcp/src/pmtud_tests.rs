@@ -1,119 +1,76 @@
 use super::*;
-use crate::{OutgoingIpv4Options, PmtudConfig};
+use crate::{Endpoint, EndpointConfig, OutgoingIpv4Options, PmtudConfig};
 
-fn cfg(mtu: u32) -> ConnectionConfig {
-    ConnectionConfig {
-        pmtud: Some(PmtudConfig::new(mtu)),
-        initial_window: InitialWindow::Iw10,
-        nagle: false,
-        timestamps: true,
-        sack: true,
-        ..config(65_536, 1460)
-    }
-}
-
-pub(super) fn v6_tuple() -> Tuple {
-    Tuple {
-        local: "[2001:db8::1]:1000".parse().unwrap(),
-        remote: "[2001:db8::2]:2000".parse().unwrap(),
-    }
-}
-
-pub(super) fn family_pair(mut cfg: ConnectionConfig, ipv4: bool, iss: u32) -> (Connection, Connection) {
-    let tuple = if ipv4 { tuple() } else { v6_tuple() };
-    let mut a = Connection::active(tuple, cfg.clone(), iss, 0).unwrap();
+fn cfg(mtu: u32) -> ConnectionConfig { ConnectionConfig { pmtud: Some(PmtudConfig::new(mtu)), initial_window: InitialWindow::Iw10, nagle: false, timestamps: true, sack: true, ..config(65_536, 1460) } }
+pub(super) fn base_cfg(mtu: Option<u32>, timestamps: bool, sack: bool) -> ConnectionConfig { ConnectionConfig { pmtud: mtu.map(PmtudConfig::new), initial_window: InitialWindow::Iw10, nagle: false, timestamps, sack, delayed_ack_us: 0, ..config(65_536, 1460) } }
+pub(super) fn v6_tuple() -> Tuple { Tuple { local: "[2001:db8::1]:1000".parse().unwrap(), remote: "[2001:db8::2]:2000".parse().unwrap() } }
+pub(super) fn family_tuple(ipv4: bool) -> Tuple { if ipv4 { tuple() } else { v6_tuple() } }
+fn make_pair(mut cfg: ConnectionConfig, ipv4: bool, iss: u32, scaled: bool) -> (Connection, Connection) {
+    let t = family_tuple(ipv4);
+    let mut a = Connection::active(t, cfg.clone(), iss, 0).unwrap();
     let bytes = packet(&mut a, 0);
-    let syn = wire::parse(ip(tuple), &bytes).unwrap();
-    assert_eq!(syn.options.mss, Some(1460));
+    let mut syn = wire::parse(ip(t), &bytes).unwrap();
+    if scaled { assert_eq!(syn.options.mss, Some(1460)); } else { syn.options.window_scale = None; }
     cfg.pmtud = None;
-    let mut b = Connection::passive(reverse(tuple), cfg, 900, 10, &syn).unwrap();
-    deliver(&mut b, &mut a, 20);
-    deliver(&mut a, &mut b, 30);
+    let mut b = Connection::passive(reverse(t), cfg, 900, 10, &syn).unwrap();
+    deliver(&mut b, &mut a, 20); deliver(&mut a, &mut b, 30);
     (a, b)
 }
-
+pub(super) fn family_pair(cfg: ConnectionConfig, ipv4: bool, iss: u32) -> (Connection, Connection) { make_pair(cfg, ipv4, iss, true) }
+pub(super) fn unscaled_pair(cfg: ConnectionConfig, ipv4: bool, iss: u32) -> (Connection, Connection) { make_pair(cfg, ipv4, iss, false) }
+pub(super) fn warmup_pair(cfg: ConnectionConfig, ipv4: bool, iss: u32) -> (Connection, Connection) {
+    let (mut a, mut b) = family_pair(cfg, ipv4, iss);
+    a.write(b"x").unwrap(); deliver(&mut a, &mut b, 32); deliver(&mut b, &mut a, 33); (a, b)
+}
+pub(super) fn ep_pair(cfg: ConnectionConfig, ipv4: bool, iss: u32) -> (Connection, Endpoint, crate::ListenerId) {
+    let t = family_tuple(ipv4);
+    let a = Connection::active(t, cfg.clone(), iss, 0).unwrap();
+    let mut b = Endpoint::new(EndpointConfig { max_connections: 1, max_listeners: 1, connection: ConnectionConfig { pmtud: None, ..cfg }, ..Default::default() }, [2; 32], 0, |_| true).unwrap();
+    let listener = b.listen(t.remote, 1).unwrap(); (a, b, listener)
+}
+pub(super) fn read_ep(b: &mut Endpoint, child: crate::ConnectionId, dst: &mut Vec<u8>) {
+    let mut read = vec![0; 65_536];
+    while let Ok(n) = b.read(child, &mut read) { if n == 0 { break; } dst.extend_from_slice(&read[..n]); }
+}
+pub(super) fn pmtud_state(ipv4: bool) -> crate::pmtud::Pmtud { crate::pmtud::Pmtud::new(PmtudConfig::new(1500), 1500, ipv4, 600_000_000).unwrap() }
+fn wp(a: &mut Connection, now: u64) -> Vec<u8> { wire_packet(a, now, OutgoingIpv4Options::default()) }
 fn wire_packet(a: &mut Connection, now: u64, options: OutgoingIpv4Options) -> Vec<u8> {
-    let tcp = packet(a, now);
-    let mut out = vec![0; 65_575];
-    let header = match (a.tuple.local.ip(), a.tuple.remote.ip()) {
+    let (tcp, mut out) = (packet(a, now), vec![0; 65_575]);
+    let h = match (a.tuple.local.ip(), a.tuple.remote.ip()) {
         (core::net::IpAddr::V4(src), core::net::IpAddr::V4(dst)) => {
-            let (_, n) = options.encode(src, dst, 0, &mut out[20..60]).unwrap();
-            let h = 20 + n;
-            out[0] = 0x40 | (h / 4) as u8;
+            let h = 20 + options.encode(src, dst, 0, &mut out[20..60]).unwrap().1;
+            (out[0], out[6], out[8], out[9]) = (0x40 | (h / 4) as u8, 0x40, 64, 6);
             out[2..4].copy_from_slice(&((h + tcp.len()) as u16).to_be_bytes());
-            out[6] = 0x40;
-            out[8] = 64;
-            out[9] = 6;
-            out[12..16].copy_from_slice(&src.octets());
-            out[16..20].copy_from_slice(&dst.octets());
+            out[12..16].copy_from_slice(&src.octets()); out[16..20].copy_from_slice(&dst.octets());
             let csum = ntcp_ip_common::checksum(&out[..h]);
-            out[10..12].copy_from_slice(&csum.to_be_bytes());
-            h
+            out[10..12].copy_from_slice(&csum.to_be_bytes()); h
         }
         (core::net::IpAddr::V6(src), core::net::IpAddr::V6(dst)) => {
-            out[0] = 0x60;
+            (out[0], out[6], out[7]) = (0x60, 6, 64);
             out[4..6].copy_from_slice(&(tcp.len() as u16).to_be_bytes());
-            out[6] = 6;
-            out[7] = 64;
-            out[8..24].copy_from_slice(&src.octets());
-            out[24..40].copy_from_slice(&dst.octets());
-            40
+            out[8..24].copy_from_slice(&src.octets()); out[24..40].copy_from_slice(&dst.octets()); 40
         }
         _ => unreachable!(),
     };
-    out[header..header + tcp.len()].copy_from_slice(&tcp);
-    out.truncate(header + tcp.len());
-    let parsed = parse_ip_test(&out, true).unwrap();
-    wire::parse(ip(a.tuple), parsed.payload).unwrap();
-    out
+    out[h..h + tcp.len()].copy_from_slice(&tcp); out.truncate(h + tcp.len());
+    wire::parse(ip(a.tuple), parse_ip_test(&out, true).unwrap().payload).unwrap(); out
 }
-
-fn wire_seg(frame: &[u8]) -> wire::Segment<'_> {
-    let p = parse_ip_test(frame, false).unwrap();
-    wire::parse(IpMetadata { source: p.ip.source, destination: p.ip.destination }, p.payload).unwrap()
-}
-
+fn wire_seg(frame: &[u8]) -> wire::Segment<'_> { let p = parse_ip_test(frame, false).unwrap(); wire::parse(IpMetadata { source: p.ip.source, destination: p.ip.destination }, p.payload).unwrap() }
 fn ack(a: &mut Connection, now: u64, end: Seq) {
-    let t = reverse(a.tuple);
-    let mut out = [0; 64];
-    let mut ts = [1, 1, 8, 10, 0, 0, 0, 0, 0, 0, 0, 0];
-    let opts: &[u8] = if a.timestamps {
-        ts[4..8].copy_from_slice(&(now as u32).to_be_bytes());
-        ts[8..12].copy_from_slice(&a.timestamp_value(a.last_sent).to_be_bytes());
-        &ts
-    } else {
-        &[]
-    };
-    let n = wire::encode(
-        ip(t),
-        Header {
-            source_port: t.local.port(),
-            destination_port: t.remote.port(),
-            sequence: a.receive.next().0,
-            acknowledgment: end.0,
-            flags: ACK,
-            window: (65_535u32 >> a.peer_scale) as u16,
-            urgent_pointer: 0,
-        },
-        opts, &[], &mut out,
-    ).unwrap();
+    let (t, mut out, mut ts) = (reverse(a.tuple), [0; 64], [1, 1, 8, 10, 0, 0, 0, 0, 0, 0, 0, 0]);
+    let opts: &[u8] = if a.timestamps { ts[4..8].copy_from_slice(&(now as u32).to_be_bytes()); ts[8..12].copy_from_slice(&a.timestamp_value(a.last_sent).to_be_bytes()); &ts } else { &[] };
+    let n = wire::encode(ip(t), Header { source_port: t.local.port(), destination_port: t.remote.port(), sequence: a.receive.next().0, acknowledgment: end.0, flags: ACK, window: (65_535u32 >> a.peer_scale) as u16, urgent_pointer: 0 }, opts, &[], &mut out).unwrap();
     a.input(now, &wire::parse(ip(t), &out[..n]).unwrap()).unwrap();
 }
-
 fn inject_ooo_sack(a: &mut Connection, b: &mut Connection, now: u64) {
-    b.write(b"x").unwrap();
-    let bytes = packet(b, now);
-    let ip_b = ip(b.tuple);
+    b.write(b"x").unwrap(); let (bytes, ip_b, mut buf) = (packet(b, now), ip(b.tuple), [0; 128]);
     let seg = wire::parse(ip_b, &bytes).unwrap();
-    let mut hdr = seg.header;
-    hdr.sequence = hdr.sequence.wrapping_add(10);
-    let mut buf = [0; 128];
+    let mut hdr = seg.header; hdr.sequence = hdr.sequence.wrapping_add(10);
     let n = wire::encode(ip_b, hdr, seg.raw_options, seg.payload, &mut buf).unwrap();
     a.input(now + 1, &wire::parse(ip_b, &buf[..n]).unwrap()).unwrap();
 }
 
 #[test]
-// Tests parse complete IPv4/IPv6 packets, including timestamp options and retries.
 //= https://www.rfc-editor.org/rfc/rfc1191#section-3
 //= type=test
 //# A host MUST never reduce its estimate of the Path MTU below 68
@@ -233,41 +190,28 @@ fn pmtud_wire_family_floors_options_wrap_and_receive_offer() {
         let (mut a, _) = family_pair(cfg(1500), ipv4, iss);
         let (advertised, orig_cwnd, orig_mss) = (a.config.mss, a.congestion.cwnd(), a.mss);
         a.write(&[7; 1460]).unwrap();
-        let frame = wire_packet(&mut a, 40, OutgoingIpv4Options::default());
+        let frame = wp(&mut a, 40);
         let seg = wire_seg(&frame);
-        let (seq, header, floor) = (seg.header.sequence, if ipv4 { 20 } else { 40 }, if ipv4 { 68 } else { 1280 });
-        if !ipv4 {
-            assert!(!a.pmtu_feedback(41, seq, frame.len() as u32, header, 1279).unwrap());
-            assert_eq!(a.path_mtu_info().unwrap().current_mtu, 1500);
-        }
-        assert!(a.pmtu_feedback(42, seq, frame.len() as u32, header, floor).unwrap());
-        assert_eq!((a.path_mtu_info().unwrap().current_mtu, a.config.mss), (floor, advertised));
-        assert_eq!(a.congestion.cwnd(), (u64::from(orig_cwnd) * a.mss as u64 / orig_mss as u64) as u32);
-        let retry_frame = wire_packet(&mut a, 43, OutgoingIpv4Options::default());
-        assert!(retry_frame.len() <= floor as usize);
-        let retry = wire_seg(&retry_frame);
-        assert_eq!(retry.header.sequence, seq);
-        assert!(retry.options.timestamps.is_some());
-        assert_eq!(retry.payload, &seg.payload[..retry.payload.len()]);
+        let (seq, h, floor) = (seg.header.sequence, if ipv4 { 20 } else { 40 }, if ipv4 { 68 } else { 1280 });
+        if !ipv4 { assert!(!a.pmtu_feedback(41, seq, frame.len() as u32, h, 1279).unwrap() && a.path_mtu_info().unwrap().current_mtu == 1500); }
+        assert!(a.pmtu_feedback(42, seq, frame.len() as u32, h, floor).unwrap()
+            && (a.path_mtu_info().unwrap().current_mtu, a.config.mss, a.congestion.cwnd()) == (floor, advertised, (u64::from(orig_cwnd) * a.mss as u64 / orig_mss as u64) as u32));
+        let rf = wp(&mut a, 43); let retry = wire_seg(&rf);
+        assert!(rf.len() <= floor as usize && retry.header.sequence == seq && retry.options.timestamps.is_some() && retry.payload == &seg.payload[..retry.payload.len()]);
     }
     assert!(Connection::active(tuple(), cfg(67), 0, 0).is_err());
     let mut a = Connection::active(tuple(), cfg(68), 0, 0).unwrap();
-    let syn = wire_packet(&mut a, 0, OutgoingIpv4Options::default());
+    let syn = wp(&mut a, 0);
     assert!(syn.len() <= 68 && wire_seg(&syn).options.mss == Some(1460));
-    // Timebase scaling and impossible header budget stay bounded.
     for scale in [1, 1000] {
-        let mut c = cfg(1500);
-        c.timebase.units_per_second *= scale;
+        let mut c = cfg(1500); c.timebase.units_per_second *= scale;
         let (mut a, _) = family_pair(c, true, 0);
-        a.write(&[1; 1448]).unwrap();
-        packet(&mut a, 40);
-        assert!(a.pmtu_feedback(41, a.snd_una.0, 1500, 20, 1006).unwrap());
-        assert_eq!(a.pmtud.as_ref().unwrap().deadline, Some(41 + 600_000_000 * scale));
+        a.write(&[1; 1448]).unwrap(); packet(&mut a, 40);
+        assert!(a.pmtu_feedback(41, a.snd_una.0, 1500, 20, 1006).unwrap() && a.pmtud.as_ref().unwrap().deadline == Some(41 + 600_000_000 * scale));
     }
     let mut a = Connection::active(tuple(), cfg(68), 0, 0).unwrap();
     a.set_ip_header_len(60);
-    assert_eq!(a.transmit(0, &mut [0; 200]), Err(Error::InvalidArgument));
-    assert_eq!(a.snd_nxt, a.iss);
+    assert_eq!((a.transmit(0, &mut [0; 200]), a.snd_nxt), (Err(Error::InvalidArgument), a.iss));
 }
 
 #[test]
@@ -413,53 +357,27 @@ fn pmtud_wire_family_floors_options_wrap_and_receive_offer() {
 fn pmtud_quote_security_zero_plateaus_and_progress_deferred_candidate() {
     for iss in [0, u32::MAX - 100] {
         let (mut a, _) = family_pair(cfg(1500), true, iss);
-        a.write(&[1; 1448]).unwrap();
-        assert_eq!(wire_packet(&mut a, 40, OutgoingIpv4Options::default()).len(), 1500);
+        a.write(&[1; 1448]).unwrap(); assert_eq!(wp(&mut a, 40).len(), 1500);
         let seq = a.snd_una;
-        for (q, n, h, mtu) in [
-            (seq.0 + 1, 1500, 20, 1000), (seq.0, 1499, 20, 1000), (seq.0, 1500, 24, 1000),
-            (seq.0, 1500, 20, 1500), (seq.0, 1500, 20, 2000),
-        ] {
+        for (q, n, h, mtu) in [(seq.0 + 1, 1500, 20, 1000), (seq.0, 1499, 20, 1000), (seq.0, 1500, 24, 1000), (seq.0, 1500, 20, 1500), (seq.0, 1500, 20, 2000)] {
             assert!(!a.pmtu_feedback(41, q, n, h, mtu).unwrap());
         }
-        assert!(a.pmtu_feedback(42, seq.0, 1500, 20, 0).unwrap());
-        assert_eq!(a.path_mtu_info().unwrap().current_mtu, 1006);
-        let end = a.snd_nxt;
-        ack(&mut a, 43, end);
+        assert!(a.pmtu_feedback(42, seq.0, 1500, 20, 0).unwrap() && a.path_mtu_info().unwrap().current_mtu == 1006);
+        let end = a.snd_nxt; ack(&mut a, 43, end);
         assert!(!a.pmtu_feedback(44, seq.0, 1500, 20, 68).unwrap());
-
-        // Prove 1500-byte delivery, then test deferred PTB: full ACK clears, partial ACK or no ACK applies at RTO.
         for mode in 0..3 {
             let (mut a, _) = family_pair(cfg(1500), true, iss);
-            a.write(&[2; 1448]).unwrap();
-            packet(&mut a, 40);
-            let end = a.snd_nxt;
-            ack(&mut a, 50, end);
-            a.write(&[3; 1448]).unwrap();
-            packet(&mut a, 60);
-            let seq = a.snd_una;
-            assert!(a.pmtu_feedback(61, seq.0, 1500, 20, 68).unwrap());
-            assert_eq!(a.path_mtu_info().unwrap().current_mtu, 1500);
+            a.write(&[2; 1448]).unwrap(); packet(&mut a, 40); let end = a.snd_nxt; ack(&mut a, 50, end);
+            a.write(&[3; 1448]).unwrap(); packet(&mut a, 60); let seq = a.snd_una;
+            assert!(a.pmtu_feedback(61, seq.0, 1500, 20, 68).unwrap() && a.path_mtu_info().unwrap().current_mtu == 1500);
             match mode {
-                0 => {
-                    let end = a.snd_nxt;
-                    ack(&mut a, 62, end);
-                    a.write(&[4; 1448]).unwrap();
-                    packet(&mut a, 63);
-                }
-                1 => {
-                    ack(&mut a, 62, seq.wrapping_add(1));
-                    assert_eq!(a.path_mtu_info().unwrap().current_mtu, 1500);
-                }
+                0 => { let e = a.snd_nxt; ack(&mut a, 62, e); a.write(&[4; 1448]).unwrap(); packet(&mut a, 63); }
+                1 => { ack(&mut a, 62, seq.wrapping_add(1)); assert_eq!(a.path_mtu_info().unwrap().current_mtu, 1500); }
                 _ => {}
             }
-            let expiry = a.loss_timer.unwrap().1;
-            a.timeout(expiry).unwrap();
-            let expected = if mode == 0 { 1500 } else { 68 };
-            assert_eq!(a.path_mtu_info().unwrap().current_mtu, expected);
-            if mode == 2 {
-                assert!(wire_packet(&mut a, expiry, OutgoingIpv4Options::default()).len() <= 68);
-            }
+            let expiry = a.loss_timer.unwrap().1; a.timeout(expiry).unwrap();
+            assert_eq!(a.path_mtu_info().unwrap().current_mtu, if mode == 0 { 1500 } else { 68 });
+            if mode == 2 { assert!(wp(&mut a, expiry).len() <= 68); }
         }
     }
 }
@@ -476,19 +394,14 @@ fn pmtud_quote_security_zero_plateaus_and_progress_deferred_candidate() {
 
 fn pmtud_ipv4_header_options_exact_quote_and_retransmit_budget() {
     let (mut a, _) = family_pair(cfg(1500), true, 0);
-    let options = OutgoingIpv4Options {
-        source_route: Some(crate::SourceRoute::new(&[], false).unwrap()),
-        record_route_slots: Some(2),
-        timestamp: None,
-    };
+    let options = OutgoingIpv4Options { source_route: Some(crate::SourceRoute::new(&[], false).unwrap()), record_route_slots: Some(2), timestamp: None };
     let (_, n) = options.encode("192.0.2.1".parse().unwrap(), "192.0.2.2".parse().unwrap(), 0, &mut [0; 40]).unwrap();
     assert!(n > 0);
     a.set_ip_header_len(20 + n as u16);
     a.write(&[1; 1448]).unwrap();
     assert_eq!(wire_packet(&mut a, 40, options).len(), 1500);
     let seq = a.snd_una.0;
-    assert!(!a.pmtu_feedback(41, seq, 1500, 20, 508).unwrap());
-    assert!(a.pmtu_feedback(42, seq, 1500, 20 + n as u16, 508).unwrap());
+    assert!(!a.pmtu_feedback(41, seq, 1500, 20, 508).unwrap() && a.pmtu_feedback(42, seq, 1500, 20 + n as u16, 508).unwrap());
     assert!(wire_packet(&mut a, 43, options).len() <= 508);
 }
 
@@ -619,34 +532,23 @@ fn pmtud_ipv4_header_options_exact_quote_and_retransmit_budget() {
 
 fn pmtud_real_probe_ack_restore_failed_encode_and_periodic_retry() {
     for ipv4 in [true, false] {
-        let (mut a, _) = family_pair(cfg(1500), ipv4, u32::MAX - 4000);
-        let reduced = if ipv4 { 1006 } else { 1280 };
+        let ((mut a, _), reduced) = (family_pair(cfg(1500), ipv4, u32::MAX - 4000), if ipv4 { 1006 } else { 1280 });
         a.write(&vec![1; a.mss]).unwrap();
-        let frame = wire_packet(&mut a, 40, OutgoingIpv4Options::default());
+        let frame = wp(&mut a, 40);
         assert!(a.pmtu_feedback(41, a.snd_una.0, frame.len() as u32, if ipv4 { 20 } else { 40 }, reduced).unwrap());
-        let end = a.snd_nxt;
-        ack(&mut a, 50, end);
-        a.set_first_hop_mtu(51, 2000).unwrap();
-        assert_eq!(a.path_mtu_info().unwrap().current_mtu, reduced);
-        let deadline = a.pmtud.as_ref().unwrap().deadline.unwrap();
-        assert!(deadline >= 600_000_041);
-        a.timeout(deadline).unwrap();
-        a.write(&[5; 20_000]).unwrap();
+        let end = a.snd_nxt; ack(&mut a, 50, end); a.set_first_hop_mtu(51, 2000).unwrap();
+        let dl = a.pmtud.as_ref().unwrap().deadline.unwrap();
+        assert!(a.path_mtu_info().unwrap().current_mtu == reduced && dl >= 600_000_041);
+        a.timeout(dl).unwrap(); a.write(&[5; 20_000]).unwrap();
         let (before, flight) = (a.path_mtu_info(), a.flight());
-        assert_eq!(a.transmit(deadline, &mut [0; 20]), Err(Error::OutputTooSmall));
-        assert_eq!((a.path_mtu_info(), a.flight()), (before, flight));
-        assert!(a.pmtud.as_ref().unwrap().probe.is_none());
-        let frame = wire_packet(&mut a, deadline, OutgoingIpv4Options::default());
-        let probe = a.pmtud.as_ref().unwrap().probe.unwrap();
-        assert_eq!(frame.len(), probe.size as usize);
-        assert!(probe.size > reduced && probe.size <= if ipv4 { 1500 } else { 1520 });
-        assert_eq!(a.path_mtu_info().unwrap().current_mtu, reduced);
-        assert!(a.flight() <= a.congestion.cwnd().min(a.snd_wnd));
-        ack(&mut a, deadline + 100, probe.end);
+        assert!(a.transmit(dl, &mut [0; 20]) == Err(Error::OutputTooSmall) && a.path_mtu_info() == before && a.flight() == flight && a.pmtud.as_ref().unwrap().probe.is_none());
+        let (frame, probe) = (wp(&mut a, dl), a.pmtud.as_ref().unwrap().probe.unwrap());
+        assert!(frame.len() == probe.size as usize && probe.size > reduced && probe.size <= if ipv4 { 1500 } else { 1520 }
+            && a.path_mtu_info().unwrap().current_mtu == reduced && a.flight() <= a.congestion.cwnd().min(a.snd_wnd));
+        ack(&mut a, dl + 100, probe.end);
         let info = a.path_mtu_info().unwrap();
-        assert_eq!((info.current_mtu, info.search_low), (probe.size, probe.size));
-        assert!(a.pmtud.as_ref().unwrap().probe.is_none() && a.pmtud.as_ref().unwrap().deadline.is_none());
-        assert!(wire_packet(&mut a, deadline + 101, OutgoingIpv4Options::default()).len() > probe.size as usize);
+        assert!((info.current_mtu, info.search_low) == (probe.size, probe.size) && a.pmtud.as_ref().unwrap().probe.is_none() && a.pmtud.as_ref().unwrap().deadline.is_none());
+        assert!(wp(&mut a, dl + 101).len() > probe.size as usize);
     }
 }
 
@@ -686,35 +588,20 @@ fn pmtud_full_stop_r1_halving_and_normal_congestion_response() {
         for feedback in 0..4 {
             let (mut a, _) = family_pair(cfg(1500), ipv4, 0);
             a.write(&[7; 1400]).unwrap();
-            let original = wire_packet(&mut a, 40, OutgoingIpv4Options::default());
+            let orig = wp(&mut a, 40);
             assert!(!a.network_error(41, a.snd_nxt.0.wrapping_add(1), NetworkError::SoftUnreachable).unwrap());
             let known_mtu = match feedback {
-                1 => {
-                    assert!(a.network_error(42, a.snd_una.0, NetworkError::SoftUnreachable).unwrap());
-                    assert_eq!(a.take_events().network_error, Some(NetworkError::SoftUnreachable));
-                    Some(1500)
-                }
-                2 => {
-                    assert!(!a.network_error(42, a.snd_una.0, NetworkError::SourceQuench).unwrap());
-                    assert_eq!(a.take_events().network_error, None);
-                    None
-                }
-                3 => {
-                    let mtu = if ipv4 { 1006 } else { 1280 };
-                    assert!(a.pmtu_feedback(42, a.snd_una.0, original.len() as u32, if ipv4 { 20 } else { 40 }, mtu).unwrap());
-                    Some(mtu)
-                }
+                1 => { assert!(a.network_error(42, a.snd_una.0, NetworkError::SoftUnreachable).unwrap() && a.take_events().network_error == Some(NetworkError::SoftUnreachable)); Some(1500) }
+                2 => { assert!(!a.network_error(42, a.snd_una.0, NetworkError::SourceQuench).unwrap() && a.take_events().network_error.is_none()); None }
+                3 => { let m = if ipv4 { 1006 } else { 1280 }; assert!(a.pmtu_feedback(42, a.snd_una.0, orig.len() as u32, if ipv4 { 20 } else { 40 }, m).unwrap()); Some(m) }
                 _ => None,
             };
             for count in 1..=8 {
                 let expiry = a.loss_timer.unwrap().1;
                 a.timeout(expiry).unwrap();
-                let expected = known_mtu.unwrap_or_else(|| {
-                    if count < 3 { 1500 } else if !ipv4 { 1280 } else { (1024u32 >> (count - 3)).max(68) }
-                });
-                assert_eq!((a.consecutive_timeouts, a.path_mtu_info().unwrap().current_mtu), (count, expected));
-                assert!(wire_packet(&mut a, expiry, OutgoingIpv4Options::default()).len() <= expected as usize);
-                assert_eq!((a.congestion.cwnd(), a.state()), (a.mss as u32, State::Established));
+                let exp = known_mtu.unwrap_or_else(|| if count < 3 { 1500 } else if !ipv4 { 1280 } else { (1024u32 >> (count - 3)).max(68) });
+                assert_eq!((a.consecutive_timeouts, a.path_mtu_info().unwrap().current_mtu, a.congestion.cwnd(), a.state()), (count, exp, a.mss as u32, State::Established));
+                assert!(wp(&mut a, expiry).len() <= exp as usize);
             }
         }
     }
@@ -731,41 +618,23 @@ fn pmtud_full_stop_r1_halving_and_normal_congestion_response() {
 fn pmtud_probe_isolated_and_multiple_loss_wait_for_trailing_ack() {
     for multiple in [false, true] {
         let (mut a, _) = family_pair(cfg(1500), true, 0);
-        a.write(b"x").unwrap();
-        packet(&mut a, 32);
-        let end = a.snd_nxt;
-        ack(&mut a, 33, end);
+        a.write(b"x").unwrap(); packet(&mut a, 32); let end = a.snd_nxt; ack(&mut a, 33, end);
         a.write(&[9; 20_000]).unwrap();
-        let frame = wire_packet(&mut a, 40, OutgoingIpv4Options::default());
-        let probe = a.pmtud.as_ref().unwrap().probe.unwrap();
+        let (frame, probe, before) = (wp(&mut a, 40), a.pmtud.as_ref().unwrap().probe.unwrap(), a.path_mtu_info().unwrap());
         assert_eq!(frame.len(), probe.size as usize);
-        let before = a.path_mtu_info().unwrap();
-        while a.snd_nxt.distance_from(probe.start) < probe.trailing_end.distance_from(probe.start) {
-            packet(&mut a, 41);
-        }
+        while a.snd_nxt.distance_from(probe.start) < probe.trailing_end.distance_from(probe.start) { packet(&mut a, 41); }
         let trailing_end = a.snd_nxt;
-        for _ in 0..4 {
-            ack(&mut a, 42, probe.start);
-        }
+        for _ in 0..4 { ack(&mut a, 42, probe.start); }
         let cwnd = a.congestion.cwnd();
-        assert!(wire_packet(&mut a, 43, OutgoingIpv4Options::default()).len() <= before.search_low as usize);
-        assert_eq!(a.path_mtu_info().unwrap().search_high, before.search_high);
-        assert!(a.congestion.cwnd() <= cwnd);
-        if multiple {
-            ack(&mut a, 44, probe.end);
-            let retry = wire_packet(&mut a, 44, OutgoingIpv4Options::default());
-            assert_eq!(wire_seg(&retry).header.sequence, probe.end.0);
-        }
+        assert!(wp(&mut a, 43).len() <= before.search_low as usize && a.path_mtu_info().unwrap().search_high == before.search_high && a.congestion.cwnd() <= cwnd);
+        if multiple { ack(&mut a, 44, probe.end); assert_eq!(wire_seg(&wp(&mut a, 44)).header.sequence, probe.end.0); }
         ack(&mut a, 45, trailing_end);
         let info = a.path_mtu_info().unwrap();
-        if multiple {
-            assert_eq!((info.search_high, info.current_mtu), (before.search_high, before.current_mtu));
-        } else {
-            assert_eq!((info.search_high, info.current_mtu), (probe.size - 1, before.search_low));
-            let deadline = a.pmtud.as_ref().unwrap().deadline.unwrap();
-            assert!(deadline >= 45 + a.rto());
-            a.timeout(deadline).unwrap();
-            assert_eq!(a.path_mtu_info().unwrap().search_high, probe.size - 1);
+        if multiple { assert_eq!((info.search_high, info.current_mtu), (before.search_high, before.current_mtu)); }
+        else {
+            let dl = a.pmtud.as_ref().unwrap().deadline.unwrap();
+            assert!(info.search_high == probe.size - 1 && info.current_mtu == before.search_low && dl >= 45 + a.rto());
+            a.timeout(dl).unwrap(); assert_eq!(a.path_mtu_info().unwrap().search_high, probe.size - 1);
         }
     }
 }
@@ -796,33 +665,18 @@ fn pmtud_probe_isolated_and_multiple_loss_wait_for_trailing_ack() {
 fn pmtud_probe_rwnd_queue_eor_timestamp_and_pacing_gates() {
     for gate in 0..5 {
         let mut c = cfg(1500);
-        if gate == 4 {
-            c.pacing = Some(crate::PacingConfig {
-                max_bytes_per_second: Some(1000), max_burst_segments: 1, ..Default::default()
-            });
-        }
-        let (mut a, _) = family_pair(c, true, 0);
-        a.write(&[1; 20_000]).unwrap();
+        if gate == 4 { c.pacing = Some(crate::PacingConfig { max_bytes_per_second: Some(1000), max_burst_segments: 1, ..Default::default() }); }
+        let (mut a, _) = family_pair(c, true, 0); a.write(&[1; 20_000]).unwrap();
         match gate {
             0 => a.snd_wnd = 1500,
-            1 => {
-                a.with_local_tx(|a, pool| a.send.clear_chunks(pool));
-                a.send = SendBuffer::new(65_536).unwrap();
-                a.write(&[1; 1500]).unwrap();
-            }
+            1 => { a.with_local_tx(|a, pool| a.send.clear_chunks(pool)); a.send = SendBuffer::new(65_536).unwrap(); a.write(&[1; 1500]).unwrap(); }
             2 => a.config.timestamp_bytes_per_tick = 10,
             3 => a.rtt = RttEstimator::new(1_000_000),
             _ => {}
         }
         packet(&mut a, 40);
-        if gate < 4 {
-            assert!(a.pmtud.as_ref().unwrap().probe.is_none());
-        } else {
-            let flight = a.flight();
-            assert_eq!(a.transmit(40, &mut [0; 2000]), Ok(None));
-            assert_eq!(a.flight(), flight);
-            assert!(a.next_deadline().unwrap() > 40);
-        }
+        if gate < 4 { assert!(a.pmtud.as_ref().unwrap().probe.is_none()); }
+        else { let f = a.flight(); assert!(a.transmit(40, &mut [0; 2000]) == Ok(None) && a.flight() == f && a.next_deadline().unwrap() > 40); }
     }
 }
 
@@ -868,27 +722,21 @@ fn pmtud_probe_rwnd_queue_eor_timestamp_and_pacing_gates() {
 
 fn pmtud_missing_peer_mss_and_small_allocation_remain_independent() {
     for ipv4 in [true, false] {
-        let t = if ipv4 { tuple() } else { v6_tuple() };
+        let t = family_tuple(ipv4);
         let mut a = Connection::active(t, cfg(9000), 0, 0).unwrap();
         packet(&mut a, 0);
         let mut bytes = [0; 64];
-        let n = wire::encode(
-            ip(reverse(t)),
-            Header {
-                source_port: t.remote.port(), destination_port: t.local.port(),
-                sequence: 100, acknowledgment: 1, flags: SYN | ACK, window: 65_535, urgent_pointer: 0,
-            },
-            &[], &[], &mut bytes,
-        ).unwrap();
+        let n = wire::encode(ip(reverse(t)), Header {
+            source_port: t.remote.port(), destination_port: t.local.port(),
+            sequence: 100, acknowledgment: 1, flags: SYN | ACK, window: 65_535, urgent_pointer: 0,
+        }, &[], &[], &mut bytes).unwrap();
         a.input(10, &wire::parse(ip(reverse(t)), &bytes[..n]).unwrap()).unwrap();
         let def = if ipv4 { 536 } else { 1220 };
         assert_eq!((a.peer_mss, a.mss, a.config.mss), (def, usize::from(def), 1460));
         a.write(&[0; 1000]).unwrap();
-        assert!(wire_packet(&mut a, 20, OutgoingIpv4Options::default()).len() <= if ipv4 { 576 } else { 1280 });
+        assert!(wp(&mut a, 20).len() <= if ipv4 { 576 } else { 1280 });
     }
-    let mut small = cfg(1500);
-    small.mss = 64;
-    let a = Connection::active(v6_tuple(), small, 0, 0).unwrap();
+    let a = Connection::active(v6_tuple(), ConnectionConfig { mss: 64, ..cfg(1500) }, 0, 0).unwrap();
     assert_eq!((a.path_mtu_info().unwrap().current_mtu, a.mss), (1280, 64));
 }
 
@@ -940,30 +788,19 @@ fn pmtud_eor_and_allocation_free_probe_feedback_retry() {
 
 fn pmtud_floor_clips_timestamp_and_sack_options_on_retry_and_ack() {
     let (mut a, mut b) = family_pair(cfg(1500), true, 0);
-    a.write(&[1; 1448]).unwrap();
-    packet(&mut a, 40);
-    let seq = a.snd_una.0;
+    a.write(&[1; 1448]).unwrap(); packet(&mut a, 40); let seq = a.snd_una.0;
     assert!(a.pmtu_feedback(41, seq, 1500, 20, 68).unwrap());
     inject_ooo_sack(&mut a, &mut b, 42);
-    let bytes = wire_packet(&mut a, 44, OutgoingIpv4Options::default());
-    assert!(bytes.len() <= 68);
-    let seg = wire_seg(&bytes);
-    assert!(seg.options.timestamps.is_some() && seg.options.sack_blocks[0].is_some());
-    assert_eq!(seg.header.sequence, seq);
-    assert!(seg.payload.len() <= 4);
-
-    // Lost-probe retry subtracts SACK options once.
+    let bytes = wp(&mut a, 44); let seg = wire_seg(&bytes);
+    assert!(bytes.len() <= 68 && seg.options.timestamps.is_some() && seg.options.sack_blocks[0].is_some() && seg.header.sequence == seq && seg.payload.len() <= 4);
     let (mut a, mut b) = family_pair(cfg(1500), true, 0);
-    a.write(&[1; 20_000]).unwrap();
-    packet(&mut a, 40);
+    a.write(&[1; 20_000]).unwrap(); packet(&mut a, 40);
     let low = a.path_mtu_info().unwrap().search_low;
     assert!(a.pmtud.as_ref().unwrap().probe.is_some());
     inject_ooo_sack(&mut a, &mut b, 41);
-    let expiry = a.loss_timer.unwrap().1;
-    a.timeout(expiry).unwrap();
-    let frame = wire_packet(&mut a, expiry, OutgoingIpv4Options::default());
-    assert_eq!(frame.len(), low as usize);
-    assert!(wire_seg(&frame).options.sack_blocks[0].is_some());
+    let expiry = a.loss_timer.unwrap().1; a.timeout(expiry).unwrap();
+    let frame = wp(&mut a, expiry);
+    assert!(frame.len() == low as usize && wire_seg(&frame).options.sack_blocks[0].is_some());
 }
 
 #[test]
@@ -975,24 +812,21 @@ fn pmtud_floor_clips_timestamp_and_sack_options_on_retry_and_ack() {
 
 fn pmtud_cubic_prr_and_rate_cap_keep_original_allocation_and_pacing_debt() {
     for algorithm in [CongestionAlgorithm::Reno, CongestionAlgorithm::Cubic] {
-        let mut c = cfg(1500);
-        c.congestion_algorithm = algorithm;
-        c.prr = true;
-        c.pacing = Some(PacingConfig {
-            max_bytes_per_second: Some(1000), max_burst_segments: 1, ..Default::default()
-        });
+        let c = ConnectionConfig {
+            congestion_algorithm: algorithm, prr: true,
+            pacing: Some(PacingConfig { max_bytes_per_second: Some(1000), max_burst_segments: 1, ..Default::default() }),
+            ..cfg(1500)
+        };
         let (mut a, _) = family_pair(c, true, 0);
-        a.write(&[1; 1448]).unwrap();
-        packet(&mut a, 40);
+        a.write(&[1; 1448]).unwrap(); packet(&mut a, 40);
         let (old_cwnd, old_mss, debt, seq) = (a.congestion.cwnd(), a.mss, a.pacer, a.snd_una.0);
         assert!(a.pmtu_feedback(41, seq, 1500, 20, 508).unwrap());
         assert_eq!(a.congestion.cwnd(), (u64::from(old_cwnd) * a.mss as u64 / old_mss as u64) as u32);
-        assert_eq!((a.pacer, a.transport_info().mss), (debt, 456));
-        assert_eq!(a.transmit(41, &mut [0; 2000]), Ok(None));
+        assert_eq!((a.pacer, a.transport_info().mss, a.transmit(41, &mut [0; 2000])), (debt, 456, Ok(None)));
         let pacing = a.general_pacing_deadline(41).unwrap();
         assert!(pacing >= 1_448_040);
         a.timeout(pacing).unwrap();
-        assert!(wire_packet(&mut a, pacing, OutgoingIpv4Options::default()).len() <= 508);
+        assert!(wp(&mut a, pacing).len() <= 508);
     }
 }
 
@@ -1010,107 +844,58 @@ fn pmtud_cubic_prr_and_rate_cap_keep_original_allocation_and_pacing_debt() {
 
 fn pmtud_lower_mss_persists_administrative_ceiling_across_validated_growth() {
     for ceiling in [468u16, 1000] {
-        let mut c = cfg(1500);
-        c.timestamps = false;
-        let (mut a, _) = family_pair(c, true, 0);
-        assert_eq!(a.mss, 1460);
-        a.write(&[1; 1460]).unwrap();
-        let frame = wire_packet(&mut a, 40, OutgoingIpv4Options::default());
-        assert!(a.pmtu_feedback(41, a.snd_una.0, frame.len() as u32, 20, 508).unwrap());
-        assert_eq!(a.mss, 468);
-        a.lower_mss(ceiling).unwrap();
-        assert_eq!((a.send_mss_limit, a.mss, a.config.mss), (ceiling, 468, 1460));
-        let before = a.path_mtu_info();
-        assert_eq!(a.lower_mss(0), Err(Error::InvalidArgument));
-        assert_eq!(a.lower_mss(ceiling + 1), Err(Error::InvalidArgument));
-        assert_eq!(a.path_mtu_info(), before);
-        a.lower_mss(ceiling).unwrap();
-        let end = a.snd_nxt;
-        ack(&mut a, 50, end);
-        if ceiling == 468 {
-            a.set_first_hop_mtu(51, 296).unwrap();
-        }
+        let (mut a, _) = family_pair(ConnectionConfig { timestamps: false, ..cfg(1500) }, true, 0);
+        assert_eq!(a.mss, 1460); a.write(&[1; 1460]).unwrap(); let frame = wp(&mut a, 40);
+        assert!(a.pmtu_feedback(41, a.snd_una.0, frame.len() as u32, 20, 508).unwrap() && a.mss == 468);
+        a.lower_mss(ceiling).unwrap(); let before = a.path_mtu_info();
+        assert_eq!((a.send_mss_limit, a.mss, a.config.mss, a.lower_mss(0), a.lower_mss(ceiling + 1), a.path_mtu_info()),
+            (ceiling, 468, 1460, Err(Error::InvalidArgument), Err(Error::InvalidArgument), before));
+        a.lower_mss(ceiling).unwrap(); let end = a.snd_nxt; ack(&mut a, 50, end);
+        if ceiling == 468 { a.set_first_hop_mtu(51, 296).unwrap(); }
         let reduced = a.path_mtu_info().unwrap().current_mtu;
         a.set_first_hop_mtu(52, 2000).unwrap();
+        let dl = a.pmtud.as_ref().unwrap().deadline.unwrap();
         assert_eq!(a.path_mtu_info().unwrap().current_mtu, reduced);
-        let deadline = a.pmtud.as_ref().unwrap().deadline.unwrap();
-        a.timeout(deadline).unwrap();
-        assert_eq!(a.path_mtu_info().unwrap().search_high, u32::from(ceiling) + 40);
+        a.timeout(dl).unwrap(); assert_eq!(a.path_mtu_info().unwrap().search_high, u32::from(ceiling) + 40);
         a.write(&[5; 20_000]).unwrap();
         for step in 0..16 {
-            let now = deadline + step * 1000;
-            let frame = wire_packet(&mut a, now, OutgoingIpv4Options::default());
+            let (now, frame) = (dl + step * 1000, wp(&mut a, dl + step * 1000));
             let probe = a.pmtud.as_ref().unwrap().probe.unwrap();
-            assert_eq!(frame.len(), probe.size as usize);
-            assert!(probe.size > a.path_mtu_info().unwrap().current_mtu && frame.len() <= usize::from(ceiling) + 40);
+            assert!(frame.len() == probe.size as usize && probe.size > a.path_mtu_info().unwrap().current_mtu && frame.len() <= usize::from(ceiling) + 40);
             ack(&mut a, now + 100, probe.end);
-            assert_eq!(a.path_mtu_info().unwrap().current_mtu, probe.size);
-            assert!(a.mss <= usize::from(ceiling));
+            assert!(a.path_mtu_info().unwrap().current_mtu == probe.size && a.mss <= usize::from(ceiling));
             if a.mss == usize::from(ceiling) { break; }
         }
-        assert_eq!(a.mss, usize::from(ceiling));
-        assert_eq!(a.lower_mss(ceiling + 1), Err(Error::InvalidArgument));
+        assert_eq!((a.mss, a.lower_mss(ceiling + 1)), (usize::from(ceiling), Err(Error::InvalidArgument)));
     }
 }
-
 fn parse_ip_test(bytes: &[u8], source_routes: bool) -> Result<ntcp_ip::Packet<'_>, ntcp_ip_common::Error> {
     if bytes.first().ok_or(ntcp_ip_common::Error::Truncated)? >> 4 == 6 {
         let p = ntcp_ip6::parse(bytes)?;
-        Ok(ntcp_ip::Packet {
-            ip: p.ip, traffic_class: p.traffic_class, hop_limit: p.hop_limit,
-            protocol: p.protocol, ipv4_options: Default::default(), payload: p.payload,
-        })
-    } else {
-        ntcp_ip::parse(bytes, source_routes)
-    }
+        Ok(ntcp_ip::Packet { ip: p.ip, traffic_class: p.traffic_class, hop_limit: p.hop_limit, protocol: p.protocol, ipv4_options: Default::default(), payload: p.payload })
+    } else { ntcp_ip::parse(bytes, source_routes) }
 }
-
 #[path = "pmtud_ipv6_evidence_tests.rs"]
 mod ipv6_evidence;
-
 fn drain_lossless(a: &mut Connection, b: &mut Connection, mut now: u64, received: &mut Vec<u8>) -> u64 {
     let (mut out, mut read) = (vec![0; 65_575], vec![0; 65_536]);
     for _ in 0..10_000 {
         let mut moved = false;
-        while let Some(n) = a.transmit(now, &mut out).unwrap() {
-            b.input(now, &wire::parse(ip(a.tuple), &out[..n]).unwrap()).unwrap();
-            moved = true;
-        }
-        while let Some(n) = b.transmit(now, &mut out).unwrap() {
-            a.input(now, &wire::parse(ip(b.tuple), &out[..n]).unwrap()).unwrap();
-            moved = true;
-        }
-        if let Ok(n) = b.read(&mut read) {
-            received.extend_from_slice(&read[..n]);
-            moved |= n != 0;
-        }
-        if a.flight() == 0 && a.send.len() == 0 {
-            return now;
-        }
+        while let Some(n) = a.transmit(now, &mut out).unwrap() { b.input(now, &wire::parse(ip(a.tuple), &out[..n]).unwrap()).unwrap(); moved = true; }
+        while let Some(n) = b.transmit(now, &mut out).unwrap() { a.input(now, &wire::parse(ip(b.tuple), &out[..n]).unwrap()).unwrap(); moved = true; }
+        if let Ok(n) = b.read(&mut read) { received.extend_from_slice(&read[..n]); moved |= n != 0; }
+        if a.flight() == 0 && a.send.len() == 0 { return now; }
         if !moved {
             now = [a.next_deadline(), b.next_deadline()].into_iter().flatten().min().unwrap().max(now + 1);
             assert!(a.rto_deadline.is_none_or(|d| d > now), "recovery waited for an RTO");
-            a.timeout(now).unwrap();
-            b.timeout(now).unwrap();
-            assert_eq!(a.consecutive_timeouts, 0);
+            a.timeout(now).unwrap(); b.timeout(now).unwrap(); assert_eq!(a.consecutive_timeouts, 0);
         }
     }
     panic!("stream did not drain");
 }
-
-fn send_and_drop(a: &mut Connection, now: u64) {
-    let mut out = vec![0; 65_575];
-    while a.transmit(now, &mut out).unwrap().is_some() {}
-}
+fn send_and_drop(a: &mut Connection, now: u64) { let mut out = vec![0; 65_575]; while a.transmit(now, &mut out).unwrap().is_some() {} }
 
 #[test]
-// RFC 4821 section 7.7 after an earlier fallback and delivered recovery: a
-// renewed full stop resets eff_pmtu and search_low to the initial 1024 at
-// R1 (above the loss-inferred 512) and halves at the next timeout. The
-// raising timeout keeps the byte window (RFC 4821 section 4; RFC 5681
-// section 3.1 "no more than" one SMSS) and its ssthresh, its retransmission
-// still leaves and the stream drains through the receiver without another
-// RTO; a later decrease follows the normal one-SMSS response.
 //= https://www.rfc-editor.org/rfc/rfc4821#section-7.7
 //= type=test
 //= reason=User disposition (decision A, 2026-11-06, recorded): the reset is read as bounded by independently validated path ceilings, and the MAY of even lower bounds is not selected. Pmtud::timeout takes the black-hole action at R1, the third successive data RTO without cumulative progress or an explaining ICMP message since progress, with discovery enabled: if eff_pmtu is larger than search_low it sets eff_pmtu to search_low; otherwise it sets both eff_pmtu and search_low to the initial search_low, which may raise packet size above a loss-inferred estimate, bounded by reset_ceiling (first-hop, transport and configured search maximum, route policy and initial_search_high, administrative value, negative search evidence, accepted Packet Too Big authority and the managed shared estimate), never by the connection's current eff_pmtu. Each further successive timeout halves both, with a lower bound of 68 bytes for IPv4 and 1280 bytes for IPv6 (also bounded by the reset ceiling), clears probe and verification state and applies the fivefold cooldown. Accepted Packet Too Big authority outlives its hold and is released only by authorized path replacement or a larger acknowledged probe. A timeout whose reset raises the MSS keeps the byte cwnd held before the raise and its ssthresh (RFC 4821 section 4, RFC 5681 section 3.1); its retransmission and go-back-N repair leave within that window and the stream completes without another RTO; a later decrease takes the one-SMSS response. A loss-only fallback never publishes to or lowers the shared estimate. Real receiver traces in both families, SACK and non-SACK, across sequence wrap: IPv4 1500 to 1024 at RTO 3 and 512 at RTO 4, delivered recovery, then a renewed full stop resets to 1024 and halves to 512; IPv6 with initial search_low 1400: 1500 to 1400 to 1280, recovery, reset to 1400 then 1280. Route policy, first-hop, administrative, Packet Too Big and shared-estimate bounds clip the reset; with discovery disabled no fallback is taken, and re-enabling it during a run takes the run's first action (ntcp pmtud_reset_trace_tests.rs and pmtud_tests.rs, ntcp-host tests/black_hole_reset.rs).
@@ -1124,62 +909,34 @@ fn send_and_drop(a: &mut Connection, now: u64) {
 fn renewed_full_stop_resets_without_raising_the_byte_window() {
     for halve in [false, true] {
         let (mut a, mut b) = family_pair(ConnectionConfig { delayed_ack_us: 0, sack: false, ..cfg(1500) }, true, 0);
-        let data: Vec<u8> = (0..12_000u32).map(|i| (i % 251) as u8).collect();
-        let mut received = Vec::new();
-        a.write(&data[..4_000]).unwrap();
-        send_and_drop(&mut a, 40);
+        let (data, mut received): (Vec<u8>, Vec<u8>) = ((0..12_000u32).map(|i| (i % 251) as u8).collect(), Vec::new());
+        a.write(&data[..4_000]).unwrap(); send_and_drop(&mut a, 40);
         let mut expiry = 0;
-        for count in 1..=4 {
-            expiry = a.loss_timer.unwrap().1;
-            a.timeout(expiry).unwrap();
-            assert_eq!(a.consecutive_timeouts, count);
-            if count < 4 { send_and_drop(&mut a, expiry); }
-        }
-        let info = a.path_mtu_info().unwrap();
-        assert_eq!((info.current_mtu, info.search_low), (512, 512));
+        for count in 1..=4 { expiry = a.loss_timer.unwrap().1; a.timeout(expiry).unwrap(); assert_eq!(a.consecutive_timeouts, count); if count < 4 { send_and_drop(&mut a, expiry); } }
+        let info = a.path_mtu_info().unwrap(); assert_eq!((info.current_mtu, info.search_low), (512, 512));
         let now = drain_lossless(&mut a, &mut b, expiry, &mut received);
         assert_eq!((a.consecutive_timeouts, a.path_mtu_info().unwrap().current_mtu), (0, 512));
-        a.write(&data[4_000..]).unwrap();
-        send_and_drop(&mut a, now + 1);
-        for _ in 1..=2 {
-            let ex = a.loss_timer.unwrap().1;
-            a.timeout(ex).unwrap();
-            send_and_drop(&mut a, ex);
-            assert_eq!(a.path_mtu_info().unwrap().current_mtu, 512);
-        }
+        a.write(&data[4_000..]).unwrap(); send_and_drop(&mut a, now + 1);
+        for _ in 1..=2 { let ex = a.loss_timer.unwrap().1; a.timeout(ex).unwrap(); send_and_drop(&mut a, ex); assert_eq!(a.path_mtu_info().unwrap().current_mtu, 512); }
         let (window, ssthresh, mss) = (a.congestion.cwnd(), a.congestion.ssthresh(), a.mss);
         assert_eq!(window, mss as u32);
-        let mut now = a.loss_timer.unwrap().1;
-        a.timeout(now).unwrap();
+        let mut now = a.loss_timer.unwrap().1; a.timeout(now).unwrap();
         let info = a.path_mtu_info().unwrap();
-        assert_eq!((info.current_mtu, info.search_low, a.congestion.cwnd(), a.congestion.ssthresh()), (1024, 1024, window, ssthresh));
-        assert!(a.mss > mss);
+        assert!(a.mss > mss && (info.current_mtu, info.search_low, a.congestion.cwnd(), a.congestion.ssthresh()) == (1024, 1024, window, ssthresh));
         if halve {
-            send_and_drop(&mut a, now);
-            now = a.loss_timer.unwrap().1;
-            a.timeout(now).unwrap();
+            send_and_drop(&mut a, now); now = a.loss_timer.unwrap().1; a.timeout(now).unwrap();
             let info = a.path_mtu_info().unwrap();
             assert_eq!((info.current_mtu, info.search_low, a.congestion.cwnd(), a.congestion.ssthresh()), (512, 512, a.mss as u32, ssthresh));
         }
-        let una = a.snd_una;
-        let retry = wire_packet(&mut a, now, OutgoingIpv4Options::default());
-        let seg = wire_seg(&retry);
-        assert_eq!(seg.header.sequence, una.0);
-        assert!(retry.len() <= a.path_mtu_info().unwrap().current_mtu as usize);
-        b.input(now, &seg).unwrap();
-        let reply = packet(&mut b, now);
-        a.input(now, &wire::parse(ip(b.tuple), &reply).unwrap()).unwrap();
-        assert!(a.snd_una.after(una));
+        let (una, retry) = (a.snd_una, wp(&mut a, now)); let seg = wire_seg(&retry);
+        assert!(seg.header.sequence == una.0 && retry.len() <= a.path_mtu_info().unwrap().current_mtu as usize);
+        b.input(now, &seg).unwrap(); deliver(&mut b, &mut a, now); assert!(a.snd_una.after(una));
         if !halve {
-            let (cwnd, una) = (a.congestion.cwnd(), a.snd_una);
-            assert!(cwnd < a.mss as u32);
-            let repair = packet(&mut a, now);
+            let (cwnd, una, repair) = (a.congestion.cwnd(), a.snd_una, packet(&mut a, now));
             let seg = wire::parse(ip(a.tuple), &repair).unwrap();
-            assert_eq!(seg.header.sequence, una.0);
-            assert!(!seg.payload.is_empty() && seg.payload.len() as u32 <= cwnd);
+            assert!(cwnd < a.mss as u32 && seg.header.sequence == una.0 && !seg.payload.is_empty() && seg.payload.len() as u32 <= cwnd);
             b.input(now, &seg).unwrap();
         }
-        drain_lossless(&mut a, &mut b, now, &mut received);
-        assert_eq!(received, data);
+        drain_lossless(&mut a, &mut b, now, &mut received); assert_eq!(received, data);
     }
 }

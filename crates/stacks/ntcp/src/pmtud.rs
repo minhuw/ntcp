@@ -1,259 +1,63 @@
 use alloc::{boxed::Box, vec::Vec};
 use core::ops::{Deref, DerefMut};
-
-use crate::{
-    Error, Instant, Ipv4Plateaus, PmtudConfig, PmtudPolicy,
-    pmtud_config::{default_search_low, min_mtu},
-    seq::Seq,
-};
+use crate::{Error, Instant, Ipv4Plateaus, PmtudConfig, PmtudPolicy, pmtud_config::{default_search_low, min_mtu}, seq::Seq};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct PathMtuInfo {
-    pub first_hop_mtu: u32,
-    pub route_mtu: Option<u32>,
-    pub current_mtu: u32,
-    pub search_low: u32,
-    pub search_high: u32,
-}
+pub struct PathMtuInfo { pub first_hop_mtu: u32, pub route_mtu: Option<u32>, pub current_mtu: u32, pub search_low: u32, pub search_high: u32 }
 
-/// TCP policy's disposition of one correlated Packet Too Big report.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum PmtuFeedback {
-    /// Not acted on: wrong state/window, PMTUD disabled, malformed or
-    /// impossible candidate (no smaller than the dropped packet, or below
-    /// the IPv6 minimum).
-    Rejected,
-    /// A plausible drop that leaves the estimate unchanged; consumed as drop
-    /// advice only.
-    Unchanged,
-    /// Below previously proven delivery: held until the quoted data times out.
-    Deferred,
-    /// Applied immediately to this connection's estimate, which is now `mtu`
-    /// (under this connection's own plateau policy for an IPv4 report
-    /// without a next-hop MTU).
-    Decreased { mtu: u32 },
-}
+pub enum PmtuFeedback { Rejected, Unchanged, Deferred, Decreased { mtu: u32 } }
 
-/// One Host-correlated report: the local class together with the size the
-/// report itself derives under this connection's configured policy (next-hop
-/// MTU with family floor, or the plateau below an IPv4 quoted length
-/// corrected per RFC 1191 section 5 against the Host's shared path estimate,
-/// the IP layer's current PMTU estimate). The derived size is independent of
-/// the connection's current, possibly loss-inferred, estimate; `feedback`
-/// only says whether that local estimate fell.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct PmtuReport {
-    pub feedback: PmtuFeedback,
-    /// `None` exactly when `feedback` is `Rejected`.
-    pub derived_mtu: Option<u32>,
-}
+pub struct PmtuReport { pub feedback: PmtuFeedback, pub derived_mtu: Option<u32> }
+impl PmtuReport { const REJECTED: Self = Self { feedback: PmtuFeedback::Rejected, derived_mtu: None }; }
 
-impl PmtuReport {
-    const REJECTED: Self = Self {
-        feedback: PmtuFeedback::Rejected,
-        derived_mtu: None,
-    };
-}
-
-/// Why the administrative search target is not being probed yet.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum AdministrativeDeferral {
-    /// The path's conservative hold (retry_not_before) has not expired.
-    Hold,
-    /// A failure cooldown, convergence timer, outstanding probe or probe
-    /// repair blocks explicit probing (for the Echo adjunct: an outstanding
-    /// probe, its local retry deadline or the restart interval).
-    Cooldown,
-    /// Loss recovery (or another loss/timeout condition) is in progress.
-    LossRecovery,
-    /// Not enough queued data or window for the probe and its trailing
-    /// segments, or another output condition (pacing, cork, shutdown); for
-    /// the Host's Echo adjunct, no fragmentation demand since its search
-    /// converged.
-    DataOrWindow,
-    /// The path's owner disabled discovery; the target is kept for when
-    /// discovery is enabled again.
-    DiscoveryDisabled,
-}
-
-/// Which bound clipped the administrative search target.
+pub enum AdministrativeDeferral { Hold, Cooldown, LossRecovery, DataOrWindow, DiscoveryDisabled }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum AdministrativeClip {
-    /// The network side of the search upper bound: the first hop, the
-    /// configured search ceiling, or negative evidence from an earlier
-    /// failure.
-    SearchHigh,
-    /// A transport ceiling: the peer, local or user MSS, the configured
-    /// payload limit, allocation or an Endpoint destination policy.
-    Transport,
-    /// Nothing above search_low remains: the value is already validated
-    /// (for the Echo adjunct, also when it lies within the 8-octet fragment
-    /// granularity above the validated size).
-    SearchLow,
-}
-
-/// Bounded diagnostic of the administrative search transition: the latest
-/// administrative value's first explicit attempt, deferred or clipped.
+pub enum AdministrativeClip { SearchHigh, Transport, SearchLow }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AdministrativeSearch {
-    /// The next eligible explicit probe targets `target`; `deferred` names
-    /// the precondition that blocked the latest opportunity.
-    Pending {
-        target: u32,
-        deferred: Option<AdministrativeDeferral>,
-    },
-    /// The targeted probe was sent at `size`, smaller than `target` when
-    /// `clipped` names the bound.
-    Attempted {
-        target: u32,
-        size: u32,
-        clipped: Option<AdministrativeClip>,
-    },
+    Pending { target: u32, deferred: Option<AdministrativeDeferral> },
+    Attempted { target: u32, size: u32, clipped: Option<AdministrativeClip> },
 }
 
 #[derive(Clone, Copy, Debug)]
-struct Sent {
-    start: Seq,
-    end: Seq,
-    size: u32,
-    header: u16,
-    ambiguous: bool,
-    // Unfragmented-size provenance (RFC 4821 implicit probes need unfragmented
-    // delivery). True when the bytes were final at selection; reserved
-    // managed output stays unproven until the Host's definitely-submitted
-    // receipt shows DF set (IPv4) or no Fragment header (IPv6). DF-clear,
-    // uncertain or missing provenance never proves size; ACK, loss and
-    // retry accounting are independent of it.
-    proven: bool,
-    // Discovery-policy revision of the path at selection; a record from an
-    // older revision is never size evidence.
-    policy: u64,
-}
+struct Sent { start: Seq, end: Seq, size: u32, header: u16, ambiguous: bool, proven: bool, policy: u64 }
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Probe {
-    pub start: Seq,
-    pub end: Seq,
-    pub trailing_end: Seq,
-    pub size: u32,
-    // Matching PTB invalidates size inference, but not finite loss classification.
-    size_result_valid: bool,
-    retried: bool,
-    loss_reported: bool,
-    other_loss: bool,
-    timeout: bool,
-    repair_end: Seq,
-    // Same provenance rule as `Sent::proven` for the probe's own size.
-    proven: bool,
-    policy: u64,
+    pub start: Seq, pub end: Seq, pub trailing_end: Seq, pub size: u32,
+    size_result_valid: bool, retried: bool, loss_reported: bool, other_loss: bool,
+    timeout: bool, repair_end: Seq, proven: bool, policy: u64,
 }
 
-/// One deferred report below proven delivery. Its identity changes exactly
-/// when the size that a later timeout would apply changes, so provenance
-/// attached to one report never describes a replacement. `live..end` is the
-/// quoted data still outstanding: a partial ACK into it neither clears the
-/// report nor moves its authorization to unrelated data.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct Pending {
-    seq: Seq,
-    live: Seq,
-    end: Seq,
-    mtu: u32,
-    id: u64,
-}
-
+pub(crate) struct Pending { seq: Seq, live: Seq, end: Seq, mtu: u32, id: u64 }
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct ProbeOutcome {
-    pub start: Seq,
-    end: Seq,
-    pub isolated: bool,
-}
+pub(crate) struct ProbeOutcome { pub start: Seq, end: Seq, pub isolated: bool }
 
-// Discovery includes a history of transmitted packets. Only sockets that
-// enable discovery need the state. Allocate it fallibly during construction.
 #[derive(Debug)]
 pub(crate) struct Pmtud(Box<[DiscoveryState; 1]>);
-
-impl Deref for Pmtud {
-    type Target = DiscoveryState;
-
-    fn deref(&self) -> &DiscoveryState {
-        &self.0[0]
-    }
-}
-
-impl DerefMut for Pmtud {
-    fn deref_mut(&mut self) -> &mut DiscoveryState {
-        &mut self.0[0]
-    }
-}
+impl Deref for Pmtud { type Target = DiscoveryState; fn deref(&self) -> &DiscoveryState { &self.0[0] } }
+impl DerefMut for Pmtud { fn deref_mut(&mut self) -> &mut DiscoveryState { &mut self.0[0] } }
 
 #[derive(Debug)]
 pub(crate) struct DiscoveryState {
-    pub info: PathMtuInfo,
-    pub bound: u32,
-    ipv4: bool,
-    initial_low: u32,
-    // Fixed 600-second PTB hold in caller ticks, independent of periodic aging.
-    hold: u64,
-    aging: Option<u64>,
-    periodic_deadline: Option<Instant>,
-    high_limit: Option<u32>,
-    // Negative network evidence survives temporary administrative clipping.
-    discovered_high: Option<u32>,
-    // Lowest accepted Packet Too Big size: network authority, unlike the
-    // probe-failure evidence above, that outlives the hold and ages only by
-    // path replacement or a larger acknowledged probe. It bounds the
-    // black-hole reset, never the upward search.
-    ptb_ceiling: Option<u32>,
-    // The managed path's shared estimate (RFC 1191 section 5's current PMTU
-    // estimate): a reset bound that loss inference never publishes to.
-    shared_estimate: Option<u32>,
-    low_limit: Option<u32>,
-    plateaus: Ipv4Plateaus,
-    // PTB hold / failed-probe suppression; Infinity never disables this timer.
-    pub deadline: Option<Instant>,
-    reset_search: bool,
-    pub probe: Option<Probe>,
-    outcome: Option<ProbeOutcome>,
-    // Packetization boundary survives cancellation of the probe's search result.
-    repair_range: Option<(Seq, Seq)>,
-    pending: Option<Pending>,
-    pending_ids: u64,
-    // Exactly the pending report a quoted-data timeout applied, never inferred
-    // from current_mtu (loss inference changes that too).
-    applied_pending: Option<(u64, u32)>,
-    // Exact span and size of the latest probe whose delivery proved its size.
-    success: Option<(Seq, Seq, u32)>,
-    icmp_since_progress: bool,
-    // The current full-stop run already took its first recovery action; a
-    // run whose third timeout found discovery disabled has not.
-    fallback_taken: bool,
-    max_sent: u32,
-    max_acked: u32,
-    // ponytail: 64 recent exact packets; evicted quotes are ignored, never
-    // guessed from a sequence range. Increase this bound if feedback coverage
-    // on very large flights matters. No allocation on the packet path.
-    sent: [Option<Sent>; 64],
-    next: usize,
-    verification: Option<(u32, Instant, u64, u64)>,
-    // The path's effective owner administrative estimate: a search cap
-    // independent of transport limits (RFC 1191 6.6 / RFC 8201 5.6).
-    admin_cap: Option<u32>,
-    // Armed once per administrative value: the next eligible explicit probe
-    // targets it instead of the midpoint.
-    admin_target: Option<u32>,
-    admin_search: Option<AdministrativeSearch>,
-    // Discovery-policy revision of the bound path.
-    policy: u64,
-    // The bound path's owner disabled discovery (RFC 1191 6.6, RFC 8201
-    // 5.6): no probes and no size-search changes; loss recovery continues.
-    disabled: bool,
+    pub info: PathMtuInfo, pub bound: u32, pub deadline: Option<Instant>, pub probe: Option<Probe>,
+    ipv4: bool, initial_low: u32, hold: u64, aging: Option<u64>, periodic_deadline: Option<Instant>,
+    high_limit: Option<u32>, discovered_high: Option<u32>, ptb_ceiling: Option<u32>,
+    shared_estimate: Option<u32>, low_limit: Option<u32>, plateaus: Ipv4Plateaus, reset_search: bool,
+    outcome: Option<ProbeOutcome>, repair_range: Option<(Seq, Seq)>, pending: Option<Pending>,
+    pending_ids: u64, applied_pending: Option<(u64, u32)>, success: Option<(Seq, Seq, u32)>,
+    icmp_since_progress: bool, fallback_taken: bool, max_sent: u32, max_acked: u32,
+    sent: [Option<Sent>; 64], next: usize, verification: Option<(u32, Instant, u64, u64)>,
+    admin_cap: Option<u32>, admin_target: Option<u32>, admin_search: Option<AdministrativeSearch>,
+    policy: u64, disabled: bool,
 }
 
 fn overlaps(a: Seq, b: Seq, c: Seq, d: Seq) -> bool {
-    a.in_window(c, d.distance_from(c)) == Some(true)
-        || c.in_window(a, b.distance_from(a)) == Some(true)
+    a.in_window(c, d.distance_from(c)) == Some(true) || c.in_window(a, b.distance_from(a)) == Some(true)
 }
 
 impl Pmtud {
@@ -296,114 +100,61 @@ impl Pmtud {
         let mut state = Vec::new();
         state.try_reserve_exact(1).map_err(|_| Error::NoMemory)?;
         state.push(DiscoveryState {
-            info: PathMtuInfo {
-                first_hop_mtu: config.first_hop_mtu,
-                route_mtu: config.route_mtu,
-                current_mtu: mtu,
-                search_low: low,
-                search_high: high,
-            },
-            bound,
-            ipv4,
-            initial_low: low,
-            hold,
+            info: PathMtuInfo { first_hop_mtu: config.first_hop_mtu, route_mtu: config.route_mtu, current_mtu: mtu, search_low: low, search_high: high },
+            bound, ipv4, initial_low: low, hold,
             aging: config.policy.search_aging.ticks(hold / 600)?,
-            periodic_deadline: None,
-            high_limit: config.initial_search_high,
-            discovered_high: None,
-            ptb_ceiling: None,
-            shared_estimate: None,
-            low_limit: config.initial_search_low,
-            plateaus: config.policy.ipv4_plateaus,
-            deadline: None,
-            reset_search: false,
-            probe: None,
-            outcome: None,
-            repair_range: None,
-            pending: None,
-            pending_ids: 0,
-            applied_pending: None,
-            success: None,
-            icmp_since_progress: false,
-            fallback_taken: false,
-            max_sent: 0,
-            max_acked: 0,
-            sent: [None; 64],
-            next: 0,
-            verification: None,
-            admin_cap: None,
-            admin_target: None,
-            admin_search: None,
-            policy: 0,
-            disabled: false,
+            periodic_deadline: None, high_limit: config.initial_search_high, discovered_high: None,
+            ptb_ceiling: None, shared_estimate: None, low_limit: config.initial_search_low,
+            plateaus: config.policy.ipv4_plateaus, deadline: None, reset_search: false,
+            probe: None, outcome: None, repair_range: None, pending: None, pending_ids: 0,
+            applied_pending: None, success: None, icmp_since_progress: false, fallback_taken: false,
+            max_sent: 0, max_acked: 0, sent: [None; 64], next: 0, verification: None,
+            admin_cap: None, admin_target: None, admin_search: None, policy: 0, disabled: false,
         });
         Ok(Self(state.into_boxed_slice().try_into().unwrap()))
     }
 }
 
 impl DiscoveryState {
-    pub fn constrain(&mut self, bound: u32) {
-        self.constrain_inner(bound, false);
-    }
-
-    /// Managed physical selection bounds cannot cancel the finite loss
-    /// classification of a probe that was already submitted. All subsequent
-    /// ACK/MSS refreshes must retain that distinction as well as the update.
-    pub(crate) fn constrain_network(&mut self, bound: u32) {
-        self.constrain_inner(bound, true);
-    }
+    pub fn constrain(&mut self, bound: u32) { self.constrain_inner(bound, false); }
+    pub(crate) fn constrain_network(&mut self, bound: u32) { self.constrain_inner(bound, true); }
 
     fn constrain_inner(&mut self, bound: u32, preserve_probe_loss: bool) {
         self.bound = bound;
         let bound = self.route_bound();
         self.initial_low = bound.min(self.low_limit.unwrap_or(default_search_low(self.ipv4)));
-        if self.info.current_mtu > bound {
-            // A local limit decrease is not failure of the previously verified
-            // larger size; its loss ratio cannot classify this smaller MTU.
-            self.verification = None;
-        }
+        if self.info.current_mtu > bound { self.verification = None; }
         self.info.current_mtu = self.info.current_mtu.min(bound);
         self.info.search_low = self.info.search_low.min(bound);
         self.info.search_high = self.info.search_high.min(self.search_ceiling());
         if self.probe.is_some_and(|p| p.size > bound) {
-            if preserve_probe_loss {
-                self.invalidate_probe_size_result();
-            } else {
-                self.probe = None;
-            }
+            if preserve_probe_loss { self.invalidate_probe_size_result(); } else { self.probe = None; }
         }
     }
 
     pub fn link(&mut self, mtu: u32, bound: u32, now: Instant) {
         self.info.first_hop_mtu = mtu;
         self.constrain(bound);
-        // A local link increase is a new search bound, not proof about the path.
-        if self.info.search_high < self.search_ceiling() {
-            self.schedule_aging(now);
+        if self.info.search_high < self.search_ceiling() { self.schedule_aging(now); }
+    }
+
+    fn reopen_ceiling(&mut self, old: u32) {
+        let ceiling = self.search_ceiling();
+        if ceiling > old {
+            let high = ceiling.min(self.discovered_high.unwrap_or(u32::MAX));
+            if high > self.info.search_high {
+                self.info.search_high = high;
+                if self.info.search_low < high { self.periodic_deadline = None; }
+            }
         }
     }
 
-    // Same path only: this is permission to probe, never delivery evidence.
     pub fn set_route_mtu(&mut self, mtu: Option<u32>) {
-        if mtu == self.info.route_mtu {
-            return;
-        }
-        let old_ceiling = self.search_ceiling();
+        if mtu == self.info.route_mtu { return; }
+        let old = self.search_ceiling();
         self.info.route_mtu = mtu;
         self.constrain(self.bound);
-        if self.search_ceiling() > old_ceiling {
-            let high = self
-                .search_ceiling()
-                .min(self.discovered_high.unwrap_or(u32::MAX));
-            if high > self.info.search_high {
-                self.info.search_high = high;
-                if self.info.search_low < high {
-                    // New admissible space, not a periodic reset of negative
-                    // evidence. PTB/probe/RTO cooldown stays in `deadline`.
-                    self.periodic_deadline = None;
-                }
-            }
-        }
+        self.reopen_ceiling(old);
     }
 
     //= https://www.rfc-editor.org/rfc/rfc4821#section-7.3
@@ -427,14 +178,11 @@ impl DiscoveryState {
     pub fn tick(&mut self, now: Instant) {
         if self.deadline.is_some_and(|d| d <= now) {
             self.deadline = None;
-            if self.reset_search {
+            if core::mem::take(&mut self.reset_search) {
                 self.discovered_high = None;
                 self.info.search_high = self.search_ceiling();
             }
-            self.reset_search = false;
-            if self.info.search_low >= self.info.search_high {
-                self.schedule_aging(now);
-            }
+            if self.info.search_low >= self.info.search_high { self.schedule_aging(now); }
         }
         if self.periodic_deadline.is_some_and(|d| d <= now) {
             self.periodic_deadline = None;
@@ -451,84 +199,44 @@ impl DiscoveryState {
     //= https://www.rfc-editor.org/rfc/rfc4821#section-7.4
     //# o If the last probe failed or was inconclusive, then the probe timeout has expired (see Section 7.6.2).
     pub fn target(&self) -> Option<u32> {
-        if self.disabled
-            || self.deadline.is_some()
-            || self.periodic_deadline.is_some()
-            || self.probe.is_some()
-            || self.repair_range.is_some()
-            || self.info.search_low >= self.info.search_high
-        {
-            return None;
-        }
-        // Once per administrative value, the first eligible probe targets
-        // that value within search_high (which carries the first-hop,
-        // family, transport and negative-evidence bounds).
-        if let Some(target) = self.admin_target
-            && target.min(self.info.search_high) > self.info.search_low
-        {
-            return Some(target.min(self.info.search_high));
+        if !self.can_probe() || self.info.search_low >= self.info.search_high { return None; }
+        if let Some(t) = self.admin_target && t.min(self.info.search_high) > self.info.search_low {
+            return Some(t.min(self.info.search_high));
         }
         Some(self.info.search_low + (self.info.search_high - self.info.search_low).div_ceil(2))
     }
 
-    /// Apply the path's effective administrative estimate. It caps the
-    /// search (search_high never exceeds it) independently of transport
-    /// limits and arms one targeted attempt per distinct value; an
-    /// identical value changes nothing. Never delivery evidence: search_low,
-    /// current_mtu and max_acked are unchanged, and a value above earlier
-    /// negative evidence is clipped by it.
+    fn can_probe(&self) -> bool {
+        !self.disabled && self.deadline.is_none() && self.periodic_deadline.is_none()
+            && self.probe.is_none() && self.repair_range.is_none()
+    }
+
     pub(crate) fn set_administrative(&mut self, estimate: Option<u32>) {
-        if estimate == self.admin_cap {
-            return;
-        }
-        let old_ceiling = self.search_ceiling();
+        if estimate == self.admin_cap { return; }
+        let old = self.search_ceiling();
         self.admin_cap = estimate;
         self.info.search_high = self.info.search_high.min(self.search_ceiling());
-        if self.search_ceiling() > old_ceiling {
-            let high = self
-                .search_ceiling()
-                .min(self.discovered_high.unwrap_or(u32::MAX));
-            if high > self.info.search_high {
-                self.info.search_high = high;
-                if self.info.search_low < high {
-                    // New admissible space; cooldowns stay in `deadline`.
-                    self.periodic_deadline = None;
-                }
-            }
-        }
+        self.reopen_ceiling(old);
         if self.probe.is_some_and(|p| estimate.is_some_and(|e| p.size > e)) {
             self.invalidate_probe_size_result();
         }
         self.admin_target = estimate;
         self.admin_search = estimate.map(|target| {
             if target.min(self.info.search_high) > self.info.search_low {
-                AdministrativeSearch::Pending {
-                    target,
-                    deferred: None,
-                }
+                AdministrativeSearch::Pending { target, deferred: None }
             } else {
-                // Nothing to probe: already validated, or clipped below it
-                // by negative evidence or another search bound.
                 self.admin_target = None;
+                let low = self.info.search_low;
                 AdministrativeSearch::Attempted {
-                    target,
-                    size: self.info.search_low,
-                    clipped: if target <= self.info.search_low {
-                        Some(AdministrativeClip::SearchLow)
-                    } else {
-                        self.administrative_clip(target, self.info.search_low)
-                    },
+                    target, size: low,
+                    clipped: if target <= low { Some(AdministrativeClip::SearchLow) } else { self.administrative_clip(target, low) },
                 }
             }
         });
     }
 
-    /// The pending administrative target, if any.
-    pub(crate) fn administrative_target(&self) -> Option<u32> {
-        self.admin_target
-    }
+    pub(crate) fn administrative_target(&self) -> Option<u32> { self.admin_target }
 
-    /// Record why the pending administrative attempt was not made.
     pub(crate) fn defer_administrative(&mut self, reason: AdministrativeDeferral) {
         if self.admin_target.is_some()
             && let Some(AdministrativeSearch::Pending { deferred, .. }) = &mut self.admin_search
@@ -537,15 +245,8 @@ impl DiscoveryState {
         }
     }
 
-    pub(crate) fn administrative_search(&self) -> Option<AdministrativeSearch> {
-        self.admin_search
-    }
+    pub(crate) fn administrative_search(&self) -> Option<AdministrativeSearch> { self.admin_search }
 
-    /// The bound path reports another discovery-policy revision: every
-    /// outstanding record and probe selected under the older one loses
-    /// size-result eligibility (checked by revision on ACK and on
-    /// certification, so a disable then re-enable cannot revive them). ACK,
-    /// loss, repair and congestion accounting are unchanged.
     pub(crate) fn set_policy_revision(&mut self, revision: u64) {
         if revision != self.policy {
             self.policy = revision;
@@ -553,15 +254,6 @@ impl DiscoveryState {
         }
     }
 
-    /// The bound path's owner discovery policy. While disabled no probe is
-    /// selected (`target` is None) and the size search stops: delivery no
-    /// longer raises search_low or confirms a probe, isolated probe loss
-    /// narrows no bound, MTU verification and black-hole fallback change no
-    /// size. Every ACK, loss, repair and congestion outcome is still
-    /// accounted. Outstanding size results lose eligibility through the
-    /// policy revision delivered with the same change; enabling again
-    /// restores the creation configuration's search from its retained
-    /// bounds, never revived proof.
     pub(crate) fn set_discovery_disabled(&mut self, disabled: bool) {
         if disabled != self.disabled {
             self.disabled = disabled;
@@ -570,22 +262,10 @@ impl DiscoveryState {
         }
     }
 
-    pub(crate) fn discovery_disabled(&self) -> bool {
-        self.disabled
-    }
+    pub(crate) fn discovery_disabled(&self) -> bool { self.disabled }
 
-    /// Keep the working baseline under the administrative value. When the
-    /// shared budget fell below the value while this connection's working
-    /// baseline is at or above it, lower search_low and current_mtu to the
-    /// budget for revalidation; when the budget is at the value (a downward
-    /// set), a baseline above it is lowered to the value, since the value
-    /// caps the search and every probe (including the challenge of
-    /// `target_for_network`). Not delivery evidence; historical max_acked
-    /// is kept.
     pub(crate) fn lower_baseline(&mut self, budget: u32) {
-        let Some(admin) = self.admin_cap else {
-            return;
-        };
+        let Some(admin) = self.admin_cap else { return; };
         let budget = if budget >= admin {
             admin
         } else if self.info.search_low < admin && self.info.current_mtu < admin {
@@ -593,189 +273,106 @@ impl DiscoveryState {
         } else {
             budget
         };
-        if self.info.current_mtu > budget {
-            self.verification = None;
-        }
+        if self.info.current_mtu > budget { self.verification = None; }
         self.info.current_mtu = self.info.current_mtu.min(budget);
         self.info.search_low = self.info.search_low.min(budget);
     }
 
-    /// A shared decrease revokes permission to publish this probe's size;
-    /// its independent loss-classification evidence remains intact.
     pub(crate) fn invalidate_probe_size_result(&mut self) {
-        if let Some(probe) = &mut self.probe {
-            probe.size_result_valid = false;
-        }
+        if let Some(p) = &mut self.probe { p.size_result_valid = false; }
     }
 
-    pub(crate) fn set_plateaus(&mut self, plateaus: Ipv4Plateaus) {
-        self.plateaus = plateaus;
-    }
+    pub(crate) fn set_plateaus(&mut self, plateaus: Ipv4Plateaus) { self.plateaus = plateaus; }
 
     pub(crate) fn network_link_bound(&mut self, mtu: u32, bound: u32) {
         if self.info.first_hop_mtu == mtu && self.bound == bound { return; }
         self.info.first_hop_mtu = mtu;
         self.bound = bound;
-        // Authority to select a future size is separate from the outstanding
-        // probe's loss-classification record. Retain local negative evidence
-        // until its existing cooldown/aging rules authorize forgetting it.
-        self.info.search_high = self
-            .search_ceiling()
-            .min(self.discovered_high.unwrap_or(u32::MAX));
-        if self.probe.is_some_and(|p| p.size > self.route_bound()) {
-            self.invalidate_probe_size_result();
-        }
+        self.info.search_high = self.search_ceiling().min(self.discovered_high.unwrap_or(u32::MAX));
+        if self.probe.is_some_and(|p| p.size > self.route_bound()) { self.invalidate_probe_size_result(); }
     }
 
     pub(crate) fn replace_network_authority(&mut self) {
         self.invalidate_probe_size_result();
         self.verification = None;
         self.sent.fill(None);
-        self.max_sent = 0;
-        self.max_acked = 0;
-        self.pending = None;
-        self.applied_pending = None;
-        self.success = None;
-        self.discovered_high = None;
-        self.ptb_ceiling = None;
+        (self.max_sent, self.max_acked) = (0, 0);
+        (self.pending, self.applied_pending, self.success) = (None, None, None);
+        (self.discovered_high, self.ptb_ceiling) = (None, None);
         self.info.search_low = self.initial_low.min(self.route_bound());
         self.info.search_high = self.search_ceiling();
         self.info.current_mtu = self.info.search_low;
     }
 
-    /// The managed path's shared estimate. Within one path incarnation it
-    /// grows only through confirmed delivery, which is validated growth past
-    /// any smaller accepted PTB.
     pub(crate) fn set_shared_estimate(&mut self, estimate: Option<u32>) {
         if let (Some(new), Some(ceiling)) = (estimate, self.ptb_ceiling)
-            && self.shared_estimate.is_some_and(|old| new > old)
-            && new > ceiling
+            && self.shared_estimate.is_some_and(|old| new > old) && new > ceiling
         {
             self.ptb_ceiling = None;
         }
         self.shared_estimate = estimate;
     }
 
-    /// Challenge a shared ordinary ceiling with real TCP data. Existing local
-    /// probe/loss/cooldown admission still applies, even if prior local proof
-    /// is larger than the shared estimate. Positive publication is separate.
     pub(crate) fn target_for_network(&self, ordinary: u32) -> Option<u32> {
         self.target().or_else(|| {
-            // The owner's administrative value caps every probe, the
-            // challenge included; a disabled path sends none.
-            (!self.disabled && self.deadline.is_none() && self.periodic_deadline.is_none()
-                && self.probe.is_none() && self.repair_range.is_none()
-                && self.info.current_mtu > ordinary
+            (self.can_probe() && self.info.current_mtu > ordinary
                 && self.admin_cap.is_none_or(|admin| self.info.current_mtu <= admin))
                 .then_some(self.info.current_mtu)
         })
     }
 
-    /// Identity of the report a quoted-data timeout would apply.
-    pub(crate) fn pending_id(&self) -> Option<u64> {
-        self.pending.map(|p| p.id)
-    }
+    pub(crate) fn pending_id(&self) -> Option<u64> { self.pending.map(|p| p.id) }
+    pub(crate) fn take_applied_pending(&mut self) -> Option<(u64, u32)> { self.applied_pending.take() }
+    pub(crate) fn take_probe_success(&mut self) -> Option<(Seq, Seq, u32)> { self.success.take() }
 
-    /// The pending report identity and the size that report derived under
-    /// this connection's policy, which the last timeout applied.
-    pub(crate) fn take_applied_pending(&mut self) -> Option<(u64, u32)> {
-        self.applied_pending.take()
-    }
-
-    /// Exact span and size of a probe whose delivery the latest ACK proved.
-    pub(crate) fn take_probe_success(&mut self) -> Option<(Seq, Seq, u32)> {
-        self.success.take()
-    }
-
-    /// The outstanding probe while delivery could still prove its size.
     pub(crate) fn provable_probe(&self) -> Option<(Seq, Seq, u32)> {
-        self.probe
-            .filter(|p| p.size_result_valid && !p.retried && !p.timeout)
-            .map(|p| (p.start, p.end, p.size))
+        self.probe.filter(|p| p.size_result_valid && !p.retried && !p.timeout).map(|p| (p.start, p.end, p.size))
     }
 
     pub fn start_probe(&mut self, start: Seq, payload: u32, trailing: u32, size: u32) {
-        self.repair_range = Some((start, start.wrapping_add(payload)));
+        let end = start.wrapping_add(payload);
+        self.repair_range = Some((start, end));
         self.outcome = None;
         self.probe = Some(Probe {
-            start,
-            end: start.wrapping_add(payload),
-            trailing_end: start.wrapping_add(payload + trailing),
-            size,
-            size_result_valid: true,
-            retried: false,
-            loss_reported: false,
-            other_loss: false,
-            timeout: false,
-            repair_end: start,
-            proven: true,
-            policy: self.policy,
+            start, end, trailing_end: start.wrapping_add(payload + trailing), size,
+            size_result_valid: true, retried: false, loss_reported: false, other_loss: false,
+            timeout: false, repair_end: start, proven: true, policy: self.policy,
         });
         if let Some(target) = self.admin_target.take() {
             self.admin_search = Some(AdministrativeSearch::Attempted {
-                target,
-                size,
-                clipped: self.administrative_clip(target, size),
+                target, size, clipped: self.administrative_clip(target, size),
             });
         }
     }
 
-    // Which bound kept `size` below the administrative `target`. Transport
-    // ceilings (peer and local MSS, payload limit, allocation, destination
-    // policy) also cap the search through `bound`, so search_high alone
-    // cannot tell them from network bounds: only the first hop, the
-    // configured search ceiling and negative evidence are network bounds.
     fn administrative_clip(&self, target: u32, size: u32) -> Option<AdministrativeClip> {
-        let network = self
-            .info
-            .first_hop_mtu
+        let net = self.info.first_hop_mtu
             .min(self.high_limit.unwrap_or(u32::MAX))
             .min(self.discovered_high.unwrap_or(u32::MAX));
-        if size >= target {
-            None
-        } else if size >= network {
-            Some(AdministrativeClip::SearchHigh)
-        } else {
-            Some(AdministrativeClip::Transport)
-        }
+        if size >= target { None } else if size >= net { Some(AdministrativeClip::SearchHigh) } else { Some(AdministrativeClip::Transport) }
     }
 
-    /// The latest recorded packet (and the probe it starts, if any) leaves
-    /// through an embedding that may still rewrite its bytes: it proves no
-    /// size until `certify` sees the final submitted bytes.
+    fn latest_idx(&self, back: usize) -> usize { (self.next + self.sent.len() - back) % self.sent.len() }
+
     pub(crate) fn defer_proof_latest(&mut self) {
-        let index = (self.next + self.sent.len() - 1) % self.sent.len();
-        if let Some(packet) = &mut self.sent[index] {
-            packet.proven = false;
-            if let Some(p) = &mut self.probe
-                && p.start == packet.start
-            {
-                p.proven = false;
-            }
+        let i = self.latest_idx(1);
+        if let Some(pkt) = &mut self.sent[i] {
+            pkt.proven = false;
+            if let Some(p) = &mut self.probe && p.start == pkt.start { p.proven = false; }
         }
     }
 
-    /// Final-byte provenance of one definitely submitted physical packet:
-    /// its exact span and complete IP length, and whether the network may
-    /// not fragment it. A DF-clear packet stays unproven.
     pub(crate) fn certify(&mut self, start: Seq, end: Seq, size: u32, unfragmented: bool) {
         for k in 1..=self.sent.len() {
-            let index = (self.next + self.sent.len() - k) % self.sent.len();
-            if let Some(packet) = &mut self.sent[index]
-                && packet.start == start
-                && packet.end == end
-                && packet.size == size
-                && !packet.proven
+            let i = self.latest_idx(k);
+            if let Some(pkt) = &mut self.sent[i]
+                && pkt.start == start && pkt.end == end && pkt.size == size && !pkt.proven
             {
-                packet.proven = unfragmented && packet.policy == self.policy;
+                pkt.proven = unfragmented && pkt.policy == self.policy;
                 break;
             }
         }
-        if let Some(p) = &mut self.probe
-            && p.start == start
-            && p.size == size
-            && !p.proven
-        {
+        if let Some(p) = &mut self.probe && p.start == start && p.size == size && !p.proven {
             p.proven = unfragmented && p.policy == self.policy;
         }
     }
@@ -805,29 +402,17 @@ impl DiscoveryState {
     //# primary mechanism for loss indication unless there are no other alternatives.
 
     pub fn eligible_probe_loss(&self) -> Option<Seq> {
-        self.probe
-            .filter(|p| !p.other_loss && !p.timeout)
-            .map(|p| p.start)
+        self.probe.filter(|p| !p.other_loss && !p.timeout).map(|p| p.start)
             .or_else(|| self.outcome.filter(|o| o.isolated).map(|o| o.start))
     }
 
     pub fn take_probe_outcome(&mut self, ack: Seq) -> Option<ProbeOutcome> {
-        if self.outcome.is_some_and(|o| ack.at_or_after(o.end)) {
-            self.outcome.take()
-        } else {
-            None
-        }
+        self.outcome.is_some_and(|o| ack.at_or_after(o.end)).then(|| self.outcome.take()).flatten()
     }
 
     pub fn loss(&mut self, start: Seq, multiple: bool) {
-        if let Some(outcome) = &mut self.outcome {
-            // Cumulative proof can finish before this ACK's loss detection.
-            // Any remaining loss is outside that delivered flight and must
-            // invalidate isolation before another recovery can reuse its identity.
-            outcome.isolated = false;
-        }
+        if let Some(o) = &mut self.outcome { o.isolated = false; }
         if let Some(p) = &mut self.probe {
-            // Freeze before recovery can emit fresh data, not on its ending ACK.
             p.loss_reported = true;
             if multiple || start.in_window(p.start, p.end.distance_from(p.start)) != Some(true) {
                 p.other_loss = true;
@@ -842,78 +427,42 @@ impl DiscoveryState {
     pub fn sent(&mut self, start: Seq, end: Seq, size: u32, header: u16, retry: bool) {
         self.max_sent = self.max_sent.max(size);
         if let Some(p) = &mut self.probe
-            && !retry
-            && !p.loss_reported
-            && !p.retried
-            && !p.timeout
-            && end.at_or_after(p.trailing_end)
+            && !retry && !p.loss_reported && !p.retried && !p.timeout && end.at_or_after(p.trailing_end)
         {
-            // Retain the minimum trailing requirement and all flight emitted
-            // before loss. Recovery/replenishment must not move proof forever.
             p.trailing_end = end;
         }
         if retry {
-            for packet in self.sent.iter_mut().flatten() {
-                if overlaps(start, end, packet.start, packet.end) {
-                    packet.ambiguous = true;
-                }
+            for pkt in self.sent.iter_mut().flatten() {
+                if overlaps(start, end, pkt.start, pkt.end) { pkt.ambiguous = true; }
             }
             if let Some(p) = &mut self.probe {
                 if overlaps(start, end, p.start, p.end) {
                     p.retried = true;
-                    // A second copy of already repaired gap bytes is another
-                    // loss, unlike the next smaller segment of a split repair.
-                    if start != p.repair_end && p.repair_end.at_or_after(start) {
-                        p.other_loss = true;
-                    }
-                    if end.at_or_after(p.repair_end) {
-                        p.repair_end = end;
-                    }
+                    if start != p.repair_end && p.repair_end.at_or_after(start) { p.other_loss = true; }
+                    if end.at_or_after(p.repair_end) { p.repair_end = end; }
                 }
-                // Overlap past the gap is not evidence of another lost packet.
-                if start.in_window(p.start, p.end.distance_from(p.start)) != Some(true) {
-                    p.other_loss = true;
-                }
+                if start.in_window(p.start, p.end.distance_from(p.start)) != Some(true) { p.other_loss = true; }
             }
         }
         if let Some((_, _, sent, lost)) = &mut self.verification {
-            if retry {
-                *lost = lost.saturating_add(1);
-            } else {
-                *sent = sent.saturating_add(1);
-            }
+            let c = if retry { lost } else { sent };
+            *c = c.saturating_add(1);
         }
-        self.sent[self.next] = Some(Sent {
-            start,
-            end,
-            size,
-            header,
-            ambiguous: retry,
-            proven: true,
-            policy: self.policy,
-        });
+        self.sent[self.next] = Some(Sent { start, end, size, header, ambiguous: retry, proven: true, policy: self.policy });
         self.next = (self.next + 1) % self.sent.len();
     }
 
-    // Known synchronous nonsubmission only: the caller validates output identity
-    // and rearms transport work before any intervening output/input.
     pub fn reject_latest(&mut self, start: Seq, end: Seq) -> bool {
-        let index = (self.next + self.sent.len() - 1) % self.sent.len();
-        let Some(packet) = self.sent[index].filter(|p| p.start == start && p.end == end) else {
-            return false;
-        };
-        self.sent[index] = None;
-        // A local probe/trailing rejection is inconclusive, not network loss.
+        let i = self.latest_idx(1);
+        let Some(pkt) = self.sent[i].filter(|p| p.start == start && p.end == end) else { return false; };
+        self.sent[i] = None;
         self.probe = None;
         if let Some((_, _, sent, lost)) = &mut self.verification {
-            let counter = if packet.ambiguous { lost } else { sent };
-            *counter = counter.saturating_sub(1);
+            let c = if pkt.ambiguous { lost } else { sent };
+            *c = c.saturating_sub(1);
         }
-        // Earlier retry ambiguity stays conservative; no whole-state rollback.
         true
     }
-
-    // Core also checks tuple and that the quoted span overlaps [SND.UNA, SND.NXT).
     //= https://www.rfc-editor.org/rfc/rfc1191#section-3
     //= reason=Enabled IPv4 PMTUD: exact sent evidence and legal floor; only a candidate below the current estimate reduces it, and repeated/nondecreasing accepted reports are drop notifications that neither raise the estimate nor rearm the hold. Security-selected deferred updates are tested separately from immediate initial discovery.
     //# When a host receives a Datagram Too Big message, it MUST reduce its estimate of the
@@ -1124,30 +673,12 @@ impl DiscoveryState {
     //# node, however, must not raise its estimate of the PMTU based on a Packet Too Big
     //# message, so it should not be vulnerable to this attack.
 
-    /// Legacy ring-matched drop notification. `true` means accepted as a
-    /// notification that the exactly recorded transmission was dropped (its
-    /// candidate is below the submitted size), whether or not the estimate
-    /// decreases; a nondecreasing report never raises the estimate.
     #[cfg(test)]
-    pub fn feedback(
-        &mut self,
-        now: Instant,
-        seq: Seq,
-        size: u32,
-        header: u16,
-        candidate: u32,
-    ) -> bool {
+    pub fn feedback(&mut self, now: Instant, seq: Seq, size: u32, header: u16, candidate: u32) -> bool {
         self.legacy_report(now, seq, size, header, candidate).derived_mtu.is_some()
     }
 
-    pub(crate) fn legacy_report(
-        &mut self,
-        now: Instant,
-        seq: Seq,
-        size: u32,
-        header: u16,
-        candidate: u32,
-    ) -> PmtuReport {
+    pub(crate) fn legacy_report(&mut self, now: Instant, seq: Seq, size: u32, header: u16, candidate: u32) -> PmtuReport {
         match self.known(seq, size, header, candidate) {
             Some(known) => {
                 let reference = self.info.current_mtu;
@@ -1157,148 +688,53 @@ impl DiscoveryState {
         }
     }
 
-    /// Span of the recorded transmission a legacy quote identifies, if any.
-    pub(crate) fn quoted_span(
-        &self,
-        seq: Seq,
-        size: u32,
-        header: u16,
-        candidate: u32,
-    ) -> Option<(Seq, Seq)> {
+    pub(crate) fn quoted_span(&self, seq: Seq, size: u32, header: u16, candidate: u32) -> Option<(Seq, Seq)> {
         self.known(seq, size, header, candidate).map(|p| (p.start, p.end))
     }
 
     fn known(&self, seq: Seq, size: u32, header: u16, candidate: u32) -> Option<Sent> {
-        if !self.plausible_quote(size, header) {
-            return None;
-        }
+        if !self.plausible_quote(size, header) { return None; }
         self.sent.iter().flatten().copied().find(|p| {
-            p.start == seq
-                && p.header == header
-                && (p.size == size
-                    || self.ipv4
-                        && candidate == 0
-                        && p.size.checked_add(u32::from(header)) == Some(size))
+            p.start == seq && p.header == header
+                && (p.size == size || self.ipv4 && candidate == 0 && p.size.checked_add(u32::from(header)) == Some(size))
         })
     }
 
-    // A header length a valid packet of the family can have: IPv4 20..=60 in
-    // 4-octet words; IPv6 the 40-octet base plus whole 8-octet extension
-    // headers (RFC 8200 4), so a Host-proven SRH submission is judged with
-    // its complete header. The quote must still hold a minimal TCP header.
     fn plausible_quote(&self, size: u32, header: u16) -> bool {
         !((self.ipv4 && (!(20..=60).contains(&header) || !header.is_multiple_of(4)))
             || (!self.ipv4 && (header < 40 || !(header - 40).is_multiple_of(8)))
             || size < u32::from(header) + 20)
     }
 
-    /// Feedback whose physical submission a managed Host already proved
-    /// (exact span, size and header from its ledger), so the bounded `sent`
-    /// ring is not consulted a second time: its eviction must not negate a
-    /// valid Host match. TCP policy still applies in full. A report that
-    /// identifies a dropped packet without decreasing the estimate (equal or
-    /// larger than current and not below proven delivery, or about a path
-    /// incarnation the connection no longer uses) is consumed as drop advice
-    /// only: the black-hole timeout learns an ICMP message explained the
-    /// loss and probe attribution applies, but no estimate or hold changes.
-    /// A current-path report below proven delivery is Deferred whatever the
-    /// current estimate, so a loss-inferred local decrease never changes its
-    /// outcome, and the derived size never depends on that estimate either:
-    /// RFC 1191 section 5's "current PMTU estimate" for a legacy IPv4 quote
-    /// is `path_estimate`, the Host's shared estimate of the current path
-    /// incarnation. Without one (an older incarnation, whose report is drop
-    /// advice only) the reference is the submitted length: every estimate
-    /// the packet could have been sent under was at least that large, so it
-    /// reduces every quote any of them would, and it uses no local state.
     #[allow(clippy::too_many_arguments)]
     pub fn correlated_feedback(
-        &mut self,
-        now: Instant,
-        start: Seq,
-        end: Seq,
-        sent_size: u32,
-        header: u16,
-        quoted_size: u32,
-        candidate: u32,
-        current_path: bool,
-        path_estimate: Option<u32>,
+        &mut self, now: Instant, start: Seq, end: Seq, sent_size: u32, header: u16,
+        quoted_size: u32, candidate: u32, current_path: bool, path_estimate: Option<u32>,
     ) -> PmtuReport {
-        if !self.plausible_quote(quoted_size, header) {
-            return PmtuReport::REJECTED;
-        }
-        let known = Sent {
-            start,
-            end,
-            size: sent_size,
-            header,
-            ambiguous: false,
-            proven: true,
-            policy: self.policy,
-        };
+        if !self.plausible_quote(quoted_size, header) { return PmtuReport::REJECTED; }
+        let known = Sent { start, end, size: sent_size, header, ambiguous: false, proven: true, policy: self.policy };
         let reference = path_estimate.filter(|_| current_path).unwrap_or(sent_size);
-        self.report(
-            now,
-            known,
-            quoted_size,
-            header,
-            candidate,
-            Some(current_path),
-            reference,
-        )
+        self.report(now, known, quoted_size, header, candidate, Some(current_path), reference)
     }
 
-    // `advice` is None for the legacy ring-matched entrypoint, or whether the
-    // Host-proven submission used the connection's current path. `reference`
-    // is the PMTU estimate a legacy IPv4 quote is compared with. Every
-    // accepted class is a drop notification for `known`.
     #[allow(clippy::too_many_arguments)]
     fn report(
-        &mut self,
-        now: Instant,
-        known: Sent,
-        size: u32,
-        header: u16,
-        candidate: u32,
-        advice: Option<bool>,
-        reference: u32,
+        &mut self, now: Instant, known: Sent, size: u32, header: u16,
+        candidate: u32, advice: Option<bool>, reference: u32,
     ) -> PmtuReport {
-        let seq = known.start;
-        let sent_size = known.size;
-        // Only the exact original packet may retain probe classification. A
-        // smaller repair or any other live packet is independent loss evidence.
-        let original_probe = self
-            .probe
-            .is_some_and(|p| known.start == p.start && known.end == p.end && known.size == p.size);
+        let (seq, sent_size) = (known.start, known.size);
+        let original_probe = self.probe.is_some_and(|p| known.start == p.start && known.end == p.end && known.size == p.size);
         //= https://www.rfc-editor.org/rfc/rfc8201#section-4
         //# If a node receives a Packet Too Big message reporting a next-hop MTU
         //# that is less than the IPv6 minimum link MTU, it must discard it.
-        if !self.ipv4 && candidate < 1280 {
-            return PmtuReport::REJECTED;
-        }
+        if !self.ipv4 && candidate < 1280 { return PmtuReport::REJECTED; }
         let mtu = if self.ipv4 && candidate == 0 {
             //= https://www.rfc-editor.org/rfc/rfc1191#section-5
             //# If the Total Length field returned is
             //# not less than the current PMTU estimate, it must be reduced by
             //# 4 times the value of the returned Header Length field.
-            // header is in bytes already, not the IHL field's 32-bit words.
-            // A Host-correlated report compares with the Host's shared path
-            // estimate, the IP layer's current PMTU estimate, so the derived
-            // size never depends on connection-local loss inference, and an
-            // exact and a header-inflated quote of a packet smaller than that
-            // estimate derive the same size. A quote not less than it is
-            // reduced as the rule mandates. The uncorrelated legacy
-            // entrypoint has no shared estimate and keeps its own.
-            let corrected = if size >= reference {
-                size.saturating_sub(u32::from(header))
-            } else {
-                size
-            };
-            self.plateaus
-                .as_slice()
-                .iter()
-                .copied()
-                .find(|&p| p < corrected.min(sent_size))
-                .unwrap_or(68)
+            let corrected = if size >= reference { size.saturating_sub(u32::from(header)) } else { size };
+            self.plateaus.as_slice().iter().copied().find(|&p| p < corrected.min(sent_size)).unwrap_or(68)
         } else {
             //= https://www.rfc-editor.org/rfc/rfc1191#section-3
             //# A host MUST never reduce its estimate of the Path MTU below 68
@@ -1311,87 +747,38 @@ impl DiscoveryState {
         //= https://www.rfc-editor.org/rfc/rfc8201#section-4
         //# A node must not increase its estimate of the Path MTU in response to
         //# the contents of a Packet Too Big message.
-        // A hop cannot have dropped a packet no larger than its own MTU.
-        if mtu >= sent_size {
-            return PmtuReport::REJECTED;
-        }
-        // Probe attribution precedes and is independent of estimate policy.
-        // Only the exact original probe may retain its finite loss record,
-        // and a PTB about it always invalidates its size result. Any other
-        // dropped packet (including a repair copy) is independent loss.
-        if original_probe {
-            self.invalidate_probe_size_result();
-        } else {
-            self.probe = None;
-            self.outcome = None;
-        }
-        // RFC 4821 section 7.7: an ICMP message explained this loss.
+        if mtu >= sent_size { return PmtuReport::REJECTED; }
+        if original_probe { self.invalidate_probe_size_result(); } else { (self.probe, self.outcome) = (None, None); }
         self.icmp_since_progress = true;
-        let accepted = |feedback| PmtuReport {
-            feedback,
-            derived_mtu: Some(mtu),
-        };
+        let accepted = |feedback| PmtuReport { feedback, derived_mtu: Some(mtu) };
         let unchanged = match advice {
             None => mtu >= self.info.current_mtu,
-            // A current-path report below proven delivery is deferred below
-            // even when a loss-inferred decrease already took the local
-            // estimate under it: what it may change, here or for the Host's
-            // shared record, must not depend on connection-local inference.
-            Some(current_path) => {
-                !current_path || (mtu >= self.info.current_mtu && mtu >= self.max_acked)
-            }
+            Some(cur) => !cur || (mtu >= self.info.current_mtu && mtu >= self.max_acked),
         };
         if unchanged {
-            // Drop advice only: no estimate increase or hold restart. A
-            // current-path size consistent with proven delivery still
-            // bounds a later black-hole reset, which may otherwise raise
-            // the loss-inferred estimate above it.
-            if advice != Some(false) && mtu >= self.max_acked {
-                self.record_ptb_ceiling(mtu);
-            }
+            if advice != Some(false) && mtu >= self.max_acked { self.record_ptb_ceiling(mtu); }
             return accepted(PmtuFeedback::Unchanged);
         }
         //= https://www.rfc-editor.org/rfc/rfc5927#section-7.2
         //= reason=Informational mitigation selected as policy, not a TCP MUST. Exact bounded packet evidence strengthens the live-sequence gate; cumulative progress past the quoted data clears a pending report, while a partial ACK into it does not.
         //# A
         //# MAXSEGRTO of 1 provides enough protection for most cases.
-        // RFC5927 policy: defer a decrease below previously proven delivery,
-        // until the quoted data times out; cumulative progress past the
-        // quoted data clears it.
         if mtu < self.max_acked {
-            // Even deferred validated PTB feedback inhibits new upward probes.
             self.delay(now, self.hold);
             self.periodic_deadline = None;
             self.reset_search = true;
-            // The earliest outstanding quote times out first: a report about
-            // later data of the same flight does not displace it, or the
-            // head's timeout would leave the decrease waiting another RTO.
-            if self
-                .pending
-                .is_none_or(|old| mtu < old.mtu || old.live.after(seq))
-            {
+            if self.pending.is_none_or(|old| mtu < old.mtu || old.live.after(seq)) {
                 self.pending_ids += 1;
-                self.pending = Some(Pending {
-                    seq,
-                    live: seq,
-                    end: known.end,
-                    mtu,
-                    id: self.pending_ids,
-                });
+                self.pending = Some(Pending { seq, live: seq, end: known.end, mtu, id: self.pending_ids });
             }
-            // The deferred size is suspect, the reported drop is not.
             accepted(PmtuFeedback::Deferred)
         } else {
             self.apply_ptb(mtu, now, original_probe);
-            accepted(PmtuFeedback::Decreased {
-                mtu: self.info.current_mtu,
-            })
+            accepted(PmtuFeedback::Decreased { mtu: self.info.current_mtu })
         }
     }
 
-    pub fn network_error(&mut self) {
-        self.icmp_since_progress = true;
-    }
+    pub fn network_error(&mut self) { self.icmp_since_progress = true; }
 
     //= https://www.rfc-editor.org/rfc/rfc8201#section-4
     //= reason=Both families retain ten-minute PTB hold through ACK progress and local link growth; only subsequent ACK-confirmed PLPMTUD can raise effective PMTU.
@@ -1413,16 +800,9 @@ impl DiscoveryState {
         self.record_ptb_ceiling(mtu);
         self.info.search_low = self.info.search_low.min(mtu);
         if original_probe {
-            if let Some(p) = &mut self.probe {
-                // PTB establishes a ceiling independently of congestion. Keep
-                // the original finite delivery proof, never its size result:
-                // even an unexpected original ACK cannot undo this decrease.
-                p.size_result_valid = false;
-            }
+            self.invalidate_probe_size_result();
         } else {
-            // Other packets (including repairs) cannot prove isolated probe loss.
-            self.probe = None;
-            self.outcome = None;
+            (self.probe, self.outcome) = (None, None);
         }
         self.verification = None;
         self.delay(now, self.hold);
@@ -1544,57 +924,27 @@ impl DiscoveryState {
     //= reason=Categorized processing retains success/verification evidence at137/138, isolated loss with or without matching PTB at139/142, timeout congestion response and fivefold cooldown at143, and multiple-loss unchanged bounds plus same-sized re-probing at144. The real-probe success/failed-encode test, verification lifecycle, recovery/disqualifier matrices and probe_admission_real_loss_recovery_and_cooldown_output execute these outcomes. Independent PTB ceilings survive original or repair ACKs; timeout alone supplies no failed-size bound.
     //# When a probe has completed, the result SHOULD be processed as follows, categorized by the probe's result type.
     pub fn ack(&mut self, ack: Seq, now: Instant, cooldown: u64, rto: u64) {
-        if self
-            .repair_range
-            .is_some_and(|(_, end)| ack.at_or_after(end))
-        {
-            self.repair_range = None;
-        }
-        // Cumulative progress past the quoted data refutes a pending report;
-        // a partial ACK leaves its surviving quoted data outstanding.
+        if self.repair_range.is_some_and(|(_, end)| ack.at_or_after(end)) { self.repair_range = None; }
         if let Some(pending) = &mut self.pending {
-            if ack.at_or_after(pending.end) {
-                self.pending = None;
-            } else if ack.after(pending.live) {
-                pending.live = ack;
-            }
+            if ack.at_or_after(pending.end) { self.pending = None; }
+            else if ack.after(pending.live) { pending.live = ack; }
         }
-        self.icmp_since_progress = false;
-        self.fallback_taken = false;
+        (self.icmp_since_progress, self.fallback_taken) = (false, false);
+        let cap = self.info.current_mtu.min(self.info.search_high).min(self.bound);
         for entry in &mut self.sent {
-            if let Some(packet) = entry
-                && ack.at_or_after(packet.end)
-            {
-                // Only unfragmented, unambiguous delivery selected under the
-                // current discovery policy is size evidence.
-                if !packet.ambiguous && packet.proven && packet.policy == self.policy {
-                    self.max_acked = self.max_acked.max(packet.size);
-                    if self.disabled {
-                        *entry = None;
-                        continue;
-                    }
-                    // Ordinary delivery validates only the current non-probe
-                    // range. Old larger flight must not undo a PTB/link bound,
-                    // and explicit probes retain their own timeout/verification rules.
-                    if packet.size
-                        <= self
-                            .info
-                            .current_mtu
-                            .min(self.info.search_high)
-                            .min(self.bound)
-                        && self
-                            .probe
-                            .is_none_or(|p| !overlaps(packet.start, packet.end, p.start, p.end))
+            if let Some(pkt) = entry && ack.at_or_after(pkt.end) {
+                if !pkt.ambiguous && pkt.proven && pkt.policy == self.policy {
+                    self.max_acked = self.max_acked.max(pkt.size);
+                    if !self.disabled && pkt.size <= cap
+                        && self.probe.is_none_or(|p| !overlaps(pkt.start, pkt.end, p.start, p.end))
                     {
-                        self.info.search_low = self.info.search_low.max(packet.size);
+                        self.info.search_low = self.info.search_low.max(pkt.size);
                     }
                 }
                 *entry = None;
             }
         }
-        let verification_expired = self
-            .verification
-            .is_some_and(|(_, since, _, _)| now.saturating_sub(since) >= rto.saturating_mul(2));
+        let verification_expired = self.verification.is_some_and(|(_, s, _, _)| now.saturating_sub(s) >= rto.saturating_mul(2));
         if let Some(p) = self.probe {
             if !p.retried && !p.timeout && ack.at_or_after(p.end) {
                 //= https://www.rfc-editor.org/rfc/rfc4821#section-7.6.1
@@ -1602,61 +952,39 @@ impl DiscoveryState {
                 //# size.  If the probe size is larger than the eff_pmtu, raise eff_pmtu
                 //# to the probe size.
                 if p.size_result_valid && p.proven && p.policy == self.policy && !self.disabled {
-                    // Recorded even when local proof already exceeds it: the
-                    // probe still establishes a network fact for this size.
                     self.success = Some((p.start, p.end, p.size));
                     self.info.search_low = self.info.search_low.max(p.size);
-                    // Validated growth past an accepted PTB (RFC 4821
-                    // section 7.6.1) supersedes it as the reset bound.
-                    if self.ptb_ceiling.is_some_and(|c| p.size > c) {
-                        self.ptb_ceiling = None;
-                    }
+                    if self.ptb_ceiling.is_some_and(|c| p.size > c) { self.ptb_ceiling = None; }
                     if p.size > self.info.current_mtu {
-                        // Preserve the baseline across successive verified increases.
-                        self.verification
-                            .get_or_insert((self.info.current_mtu, now, 0, 0))
-                            .1 = now;
+                        self.verification.get_or_insert((self.info.current_mtu, now, 0, 0)).1 = now;
                         self.info.current_mtu = p.size;
                     }
                 }
                 self.probe = None;
             } else if ack.at_or_after(p.trailing_end) {
-                self.outcome = Some(ProbeOutcome {
-                    start: p.start,
-                    end: p.trailing_end,
-                    isolated: p.retried && !p.other_loss && !p.timeout,
-                });
-                if p.size_result_valid && !self.disabled && p.retried && !p.other_loss && !p.timeout {
+                let isolated = p.retried && !p.other_loss && !p.timeout;
+                self.outcome = Some(ProbeOutcome { start: p.start, end: p.trailing_end, isolated });
+                if p.size_result_valid && !self.disabled && isolated {
                     //= https://www.rfc-editor.org/rfc/rfc4821#section-7.6.2
                     //= reason=Wait for cumulative delivery of the trailing window and exclude timeout or nearby loss. Only conclusive size evidence narrows this bound; congestion outcome consumption is separate.
                     //# In the absence of other indications, set search_high to the probe
                     //# size minus one.
                     self.record_upper_limit(p.size - 1);
                     self.info.search_low = self.info.search_low.min(self.info.search_high);
-                    if self.info.current_mtu >= p.size {
-                        self.info.current_mtu = self.info.search_low;
-                    }
+                    if self.info.current_mtu >= p.size { self.info.current_mtu = self.info.search_low; }
                 }
                 if p.retried && !p.other_loss {
-                    // Preserve the conservative finishing-ACK timeout hold even
-                    // when the probe supplies no conclusive size evidence.
                     self.delay(now, cooldown.saturating_mul(if p.timeout { 5 } else { 1 }));
                 } else if p.other_loss && !p.timeout && !self.reset_search {
                     self.deadline = None;
                 }
-                // Timeout and multiple/nearby loss are inconclusive; they supply
-                // no MTU ceiling. Independent delivery/verification still applies.
-                // Only the one-shot non-timeout isolated result may waive CC.
                 self.probe = None;
             }
         }
         //= https://www.rfc-editor.org/rfc/rfc4821#section-7.8
         //# PLPMTUD implementations SHOULD implement MTU verification.
-        // Two RTO intervals with >10% retry/original packets revert the increase.
         if let Some((previous, since, sent, lost)) = self.verification
-            // A new increase must not defer an already-due lossy rollback.
-            && (now.saturating_sub(since) >= rto.saturating_mul(2)
-                || verification_expired && lost.saturating_mul(10) > sent)
+            && (now.saturating_sub(since) >= rto.saturating_mul(2) || verification_expired && lost.saturating_mul(10) > sent)
             && sent != 0
         {
             if lost.saturating_mul(10) > sent {
@@ -1673,19 +1001,13 @@ impl DiscoveryState {
         //# The value for this timer
         //# MUST NOT be less than 5 minutes and is recommended to be 10 minutes,
         //# per RFC 1981.
-        if self.info.search_low >= self.info.search_high {
-            self.schedule_aging(now);
-        }
+        if self.info.search_low >= self.info.search_high { self.schedule_aging(now); }
     }
 
     fn record_ptb_ceiling(&mut self, mtu: u32) {
         self.ptb_ceiling = Some(self.ptb_ceiling.map_or(mtu, |old| old.min(mtu)));
     }
 
-    // Independent bounds on a black-hole reset, never the connection's own
-    // (possibly loss-inferred) estimate: first hop and transport, route
-    // policy, configured search maximum, administrative value, negative
-    // search evidence, accepted PTB authority and the shared estimate.
     fn reset_ceiling(&self) -> u32 {
         self.search_ceiling()
             .min(self.discovered_high.unwrap_or(u32::MAX))
@@ -1698,120 +1020,53 @@ impl DiscoveryState {
         self.info.search_high = self.info.search_high.min(mtu);
     }
 
-    fn route_bound(&self) -> u32 {
-        self.bound.min(self.info.route_mtu.unwrap_or(self.bound))
-    }
+    fn route_bound(&self) -> u32 { self.bound.min(self.info.route_mtu.unwrap_or(self.bound)) }
 
     fn search_ceiling(&self) -> u32 {
-        self.route_bound()
-            .min(self.high_limit.unwrap_or(self.bound))
-            .min(self.admin_cap.unwrap_or(u32::MAX))
+        self.route_bound().min(self.high_limit.unwrap_or(self.bound)).min(self.admin_cap.unwrap_or(u32::MAX))
     }
 
     fn schedule_aging(&mut self, now: Instant) {
         if self.deadline.is_none() && self.periodic_deadline.is_none() {
-            self.periodic_deadline = self
-                .aging
-                .map(|interval| now.saturating_add(interval))
-                .filter(|&d| d > now);
+            self.periodic_deadline = self.aging.map(|iv| now.saturating_add(iv)).filter(|&d| d > now);
         }
     }
 
     pub fn next_deadline(&self) -> Option<Instant> {
-        self.deadline
-            .into_iter()
-            .chain(self.periodic_deadline)
-            .min()
+        self.deadline.into_iter().chain(self.periodic_deadline).min()
     }
 
-    /// Whether active PLPMTUD probing, PTB holdoff/deferred updates, aging
-    /// timers, or an unsearched MTU gap prevent graduating onto the RPC fast
-    /// path. Healthy fixed-MTU links (`current_mtu >= search_high`, no active
-    /// probe/PTB/verification/timer) return `false` and stay eligible.
     #[inline]
     pub(crate) fn blocks_fast_path(&self) -> bool {
-        self.probe.is_some()
-            || self.pending.is_some()
-            || self.repair_range.is_some()
-            || self.outcome.is_some()
-            || self.verification.is_some()
-            || self.admin_target.is_some()
-            || self.deadline.is_some()
-            || self.periodic_deadline.is_some()
-            || self.success.is_some()
-            || self.applied_pending.is_some()
-            || self.icmp_since_progress
-            || self.fallback_taken
+        self.probe.is_some() || self.pending.is_some() || self.repair_range.is_some()
+            || self.outcome.is_some() || self.verification.is_some() || self.admin_target.is_some()
+            || self.deadline.is_some() || self.periodic_deadline.is_some() || self.success.is_some()
+            || self.applied_pending.is_some() || self.icmp_since_progress || self.fallback_taken
             || self.reset_search
-            || (!self.disabled
-                && self.info.current_mtu < self.info.search_high
-                && self.info.search_low < self.info.search_high)
+            || (!self.disabled && self.info.current_mtu < self.info.search_high && self.info.search_low < self.info.search_high)
     }
 
-    /// Apply RFC 4821 / RFC 5927 §7.4 size evidence accumulated while the
-    /// connection operated on the RPC fast path (`DF=1`, unfragmented).
-    pub(crate) fn observe_fast_progress(
-        &mut self,
-        ack: Seq,
-        max_sent_ip_len: u32,
-        max_acked_ip_len: u32,
-        now: Instant,
-    ) {
-        if max_sent_ip_len != 0 {
-            self.max_sent = self.max_sent.max(max_sent_ip_len);
-        }
-        let mut effective_acked = max_acked_ip_len;
-        // Retire any pre-fast `sent` records now cumulatively acknowledged by `ack`.
+    pub(crate) fn observe_fast_progress(&mut self, ack: Seq, max_sent_ip_len: u32, max_acked_ip_len: u32, now: Instant) {
+        if max_sent_ip_len != 0 { self.max_sent = self.max_sent.max(max_sent_ip_len); }
+        let mut acked = max_acked_ip_len;
         for entry in &mut self.sent {
-            if let Some(packet) = entry
-                && ack.at_or_after(packet.end)
-            {
-                if !packet.ambiguous && packet.proven && packet.policy == self.policy {
-                    effective_acked = effective_acked.max(packet.size);
-                }
+            if let Some(pkt) = entry && ack.at_or_after(pkt.end) {
+                if !pkt.ambiguous && pkt.proven && pkt.policy == self.policy { acked = acked.max(pkt.size); }
                 *entry = None;
             }
         }
-        if effective_acked != 0 {
-            self.max_acked = self.max_acked.max(effective_acked);
-            self.icmp_since_progress = false;
-            self.fallback_taken = false;
-            if !self.disabled
-                && effective_acked
-                    <= self
-                        .info
-                        .current_mtu
-                        .min(self.info.search_high)
-                        .min(self.bound)
-                && self.probe.is_none()
-            {
-                self.info.search_low = self.info.search_low.max(effective_acked);
-                if self.info.search_low >= self.info.search_high {
-                    self.schedule_aging(now);
-                }
+        if acked != 0 {
+            self.max_acked = self.max_acked.max(acked);
+            (self.icmp_since_progress, self.fallback_taken) = (false, false);
+            if !self.disabled && acked <= self.info.current_mtu.min(self.info.search_high).min(self.bound) && self.probe.is_none() {
+                self.info.search_low = self.info.search_low.max(acked);
+                if self.info.search_low >= self.info.search_high { self.schedule_aging(now); }
             }
         }
     }
 
-    /// Record one live unacknowledged fast-path flight into the exact `sent`
-    /// ledger on cold handoff (so a subsequent ICMP PTB quoting it finds exact
-    /// DF-set provenance without duplicating entries preserved across live-
-    /// flight graduation).
-    pub(crate) fn record_fast_flight_if_absent(
-        &mut self,
-        start: Seq,
-        end: Seq,
-        size: u32,
-        header: u16,
-    ) {
-        let exists = self.sent.iter().flatten().any(|p| {
-            p.start == start
-                && p.end == end
-                && p.size == size
-                && p.header == header
-                && !p.ambiguous
-        });
-        if !exists {
+    pub(crate) fn record_fast_flight_if_absent(&mut self, start: Seq, end: Seq, size: u32, header: u16) {
+        if !self.sent.iter().flatten().any(|p| p.start == start && p.end == end && p.size == size && p.header == header && !p.ambiguous) {
             self.sent(start, end, size, header, false);
         }
     }
@@ -1847,9 +1102,7 @@ impl DiscoveryState {
         if self.aging != aging {
             self.aging = aging;
             self.periodic_deadline = None;
-            if self.info.search_low >= self.info.search_high
-                || self.info.search_high < self.search_ceiling()
-            {
+            if self.info.search_low >= self.info.search_high || self.info.search_high < self.search_ceiling() {
                 self.schedule_aging(now);
             }
         }
@@ -1868,18 +1121,12 @@ impl DiscoveryState {
 
     pub fn repair_limit(&self, seq: Seq, proposed: u32) -> u32 {
         match self.repair_range {
-            Some((start, end)) if seq.in_window(start, end.distance_from(start)) == Some(true) => {
-                proposed.min(end.distance_from(seq))
-            }
+            Some((s, e)) if seq.in_window(s, e.distance_from(s)) == Some(true) => proposed.min(e.distance_from(seq)),
             _ => proposed,
         }
     }
 
-    pub fn terminal(&mut self) {
-        self.probe = None;
-        self.outcome = None;
-        self.repair_range = None;
-    }
+    pub fn terminal(&mut self) { (self.probe, self.outcome, self.repair_range) = (None, None, None); }
 
     fn delay(&mut self, now: Instant, interval: u64) {
         self.deadline = Some(self.deadline.unwrap_or(0).max(now.saturating_add(interval)));
@@ -1915,15 +1162,8 @@ impl DiscoveryState {
     //# If there is a full-stop timeout and there was not an ICMP message indicating a reason (PTB, Net unreachable, etc., or the ICMP message was ignored for some reason), the RECOMMENDED first recovery action is to treat this as a detected ICMP black hole as defined in [RFC2923].
     pub fn timeout(&mut self, now: Instant, head: Seq, consecutive: u32, cooldown: u64) {
         if let Some(pending) = self.pending.take() {
-            // Only the timeout of still-outstanding quoted data authorizes a
-            // deferred decrease, never that of unrelated earlier data.
             if head.in_window(pending.live, pending.end.distance_from(pending.live)) == Some(true) {
-                // Deferred feedback is applied only on timeout, which cannot
-                // qualify for an isolated-loss congestion exemption.
                 self.apply_ptb(pending.mtu, now, false);
-                // The report's own size, never the estimate now in force: a
-                // lower loss-inferred estimate stays connection-local, and the
-                // report never raises it.
                 self.applied_pending = Some((pending.id, pending.mtu));
             } else {
                 self.pending = Some(pending);
@@ -1931,9 +1171,7 @@ impl DiscoveryState {
         }
         if let Some(p) = &mut self.probe {
             p.timeout = true;
-            if head != p.start {
-                p.other_loss = true;
-            }
+            if head != p.start { p.other_loss = true; }
             //= https://www.rfc-editor.org/rfc/rfc4821#section-7.6.3
             //# A time interval that is
             //# five times the non-timeout failure case (Section 7.6.2) is
@@ -1944,17 +1182,9 @@ impl DiscoveryState {
         //# For TCP, this occurs when the R1 timeout threshold described by
         //# [RFC1122] expires.
         if consecutive >= 3 && !self.icmp_since_progress && !self.disabled {
-            // The reset may raise packet size above a loss-inferred estimate
-            // left by an earlier full stop, but never above an independent
-            // bound (reset_ceiling). An explicit conservative transport
-            // bound is not an undersized physical link or PTB. Unconfigured
-            // IPv6 still retains the normal 1280-byte blackhole fallback
-            // floor; the MAY of lower floors is not selected.
             let ceiling = self.reset_ceiling();
             let floor = min_mtu(self.ipv4).min(self.initial_low).min(ceiling);
             if !self.fallback_taken {
-                // First action of this run, even when discovery was enabled
-                // only after its third timeout.
                 self.fallback_taken = true;
                 if self.info.current_mtu > self.info.search_low {
                     self.info.current_mtu = self.info.search_low.max(floor).min(ceiling);
@@ -1966,8 +1196,7 @@ impl DiscoveryState {
                 self.info.current_mtu = (self.info.current_mtu / 2).max(floor).min(ceiling);
             }
             self.info.search_low = self.info.search_low.min(self.info.current_mtu);
-            self.probe = None;
-            self.verification = None;
+            (self.probe, self.verification) = (None, None);
             self.delay(now, cooldown.saturating_mul(5));
         }
     }
@@ -1977,675 +1206,312 @@ impl DiscoveryState {
 mod tests {
     use super::*;
 
-    fn state(ipv4: bool) -> Pmtud {
-        Pmtud::new(PmtudConfig::new(1500), 1500, ipv4, 600_000_000).unwrap()
+    fn state(ipv4: bool) -> Pmtud { Pmtud::new(PmtudConfig::new(1500), 1500, ipv4, 600_000_000).unwrap() }
+    fn hdr(ipv4: bool) -> u16 { if ipv4 { 20 } else { 40 } }
+    fn ack(p: &mut Pmtud, seq: Seq, now: Instant) { p.ack(seq, now, 1000, 1000); }
+    fn send(p: &mut Pmtud, s: Seq, e: Seq, sz: u32, h: u16) { p.sent(s, e, sz, h, false); }
+    fn retry(p: &mut Pmtud, s: Seq, e: Seq, sz: u32, h: u16) { p.sent(s, e, sz, h, true); }
+    fn cfb(p: &mut Pmtud, now: u64, s: Seq, e: Seq, sz: u32, h: u16, c: u32, cur: bool) -> PmtuReport {
+        p.correlated_feedback(now, s, e, sz, h, sz, c, cur, None)
+    }
+    fn info3(p: &Pmtud) -> (u32, u32, u32) { (p.info.current_mtu, p.info.search_low, p.info.search_high) }
+    fn deliver(p: &mut Pmtud, seq: Seq, size: u32, now: Instant) -> Seq {
+        let end = seq.wrapping_add(size - 40);
+        send(p, seq, end, size, 20); ack(p, end, now);
+        end
+    }
+    fn full_stop(p: &mut Pmtud, head: Seq, counts: core::ops::RangeInclusive<u32>, now: Instant) -> Vec<(u32, u32)> {
+        counts.map(|c| { p.timeout(now + u64::from(c), head, c, 1000); (p.info.current_mtu, p.info.search_low) }).collect()
     }
 
-    // The administrative value caps search_high; once per value the first
-    // eligible probe targets it instead of the midpoint; an isolated failure
-    // (search_high = probe - 1) is not reopened by the same value, later
-    // probes use the midpoint below the cap, and a different value is
-    // clipped by the negative evidence.
     #[test]
     fn administrative_value_caps_search_and_targets_the_first_probe_once() {
         for ipv4 in [true, false] {
-            let header = if ipv4 { 20 } else { 40 };
-            let mut p = state(ipv4);
-            let low = p.info.search_low;
-            let midpoint = low + (1500 - low).div_ceil(2);
-            assert_eq!(p.target(), Some(midpoint));
-            let before = (p.info.search_low, p.info.current_mtu, p.max_acked);
+            let (h, mut p) = (u32::from(hdr(ipv4)), state(ipv4));
+            let (low, before) = (p.info.search_low, (p.info.search_low, p.info.current_mtu, p.max_acked));
+            assert_eq!(p.target(), Some(low + (1500 - low).div_ceil(2)));
             p.set_administrative(Some(1400));
-            // A search cap, never delivery evidence.
-            assert_eq!((p.info.search_low, p.info.current_mtu, p.max_acked), before);
-            assert_eq!(p.info.search_high, 1400);
-            assert_eq!(p.target(), Some(1400));
-            assert_eq!(
-                p.administrative_search(),
-                Some(AdministrativeSearch::Pending { target: 1400, deferred: None })
-            );
+            assert_eq!(((p.info.search_low, p.info.current_mtu, p.max_acked), p.info.search_high, p.target(), p.administrative_search()),
+                (before, 1400, Some(1400), Some(AdministrativeSearch::Pending { target: 1400, deferred: None })));
             p.defer_administrative(AdministrativeDeferral::LossRecovery);
-            assert_eq!(
-                p.administrative_search(),
-                Some(AdministrativeSearch::Pending {
-                    target: 1400,
-                    deferred: Some(AdministrativeDeferral::LossRecovery)
-                })
-            );
-            // The targeted probe and its isolated loss.
-            let payload = 1400 - header - 20;
-            let end = Seq(1).wrapping_add(payload);
-            p.start_probe(Seq(1), payload, 3000, 1400);
-            p.sent(Seq(1), end, 1400, header as u16, false);
-            assert_eq!(
-                p.administrative_search(),
-                Some(AdministrativeSearch::Attempted { target: 1400, size: 1400, clipped: None })
-            );
-            p.sent(end, end.wrapping_add(3000), 1100, header as u16, false);
-            p.loss(Seq(1), false);
-            p.sent(Seq(1), end, 1100, header as u16, true);
-            p.ack(end.wrapping_add(3000), 10, 1000, 1000);
-            assert_eq!(p.info.search_high, 1399);
-            assert!(p.deadline.is_some());
-            // The same value reopens nothing.
+            assert_eq!(p.administrative_search(), Some(AdministrativeSearch::Pending { target: 1400, deferred: Some(AdministrativeDeferral::LossRecovery) }));
+            let (payload, end) = (1400 - h - 20, Seq(1).wrapping_add(1400 - h - 20));
+            p.start_probe(Seq(1), payload, 3000, 1400); send(&mut p, Seq(1), end, 1400, h as u16);
+            assert_eq!(p.administrative_search(), Some(AdministrativeSearch::Attempted { target: 1400, size: 1400, clipped: None }));
+            send(&mut p, end, end.wrapping_add(3000), 1100, h as u16); p.loss(Seq(1), false);
+            retry(&mut p, Seq(1), end, 1100, h as u16); ack(&mut p, end.wrapping_add(3000), 10);
+            assert!(p.info.search_high == 1399 && p.deadline.is_some());
             p.set_administrative(Some(1400));
-            assert_eq!(p.info.search_high, 1399);
-            assert_eq!(p.administrative_target(), None);
-            // After the cooldown: the midpoint below the cap.
-            p.tick(10 + 1000);
+            assert_eq!((p.info.search_high, p.administrative_target()), (1399, None));
+            p.tick(1010);
             let low = p.info.search_low;
             assert_eq!(p.target(), Some(low + (1399 - low).div_ceil(2)));
-            // A different value is a new attempt, clipped by the failure.
             p.set_administrative(Some(1450));
-            assert_eq!(p.info.search_high, 1399);
-            assert_eq!(p.target(), Some(1399));
-            p.start_probe(Seq(9000), 1399 - header - 20, 3000, 1399);
-            assert_eq!(
-                p.administrative_search(),
-                Some(AdministrativeSearch::Attempted {
-                    target: 1450,
-                    size: 1399,
-                    clipped: Some(AdministrativeClip::SearchHigh)
-                })
-            );
-            // A value at or below the validated search_low has nothing to
-            // probe and records why.
+            assert_eq!((p.info.search_high, p.target()), (1399, Some(1399)));
+            p.start_probe(Seq(9000), 1399 - h - 20, 3000, 1399);
+            assert_eq!(p.administrative_search(), Some(AdministrativeSearch::Attempted { target: 1450, size: 1399, clipped: Some(AdministrativeClip::SearchHigh) }));
             let mut q = state(ipv4);
             let low = q.info.search_low;
             q.set_administrative(Some(low));
-            assert_eq!(q.administrative_target(), None);
-            assert_eq!(
-                q.administrative_search(),
-                Some(AdministrativeSearch::Attempted {
-                    target: low,
-                    size: low,
-                    clipped: Some(AdministrativeClip::SearchLow)
-                })
-            );
-            assert_eq!(q.target(), None);
+            assert_eq!((q.administrative_target(), q.target(), q.administrative_search()), (None, None, Some(AdministrativeSearch::Attempted { target: low, size: low, clipped: Some(AdministrativeClip::SearchLow) })));
         }
     }
 
-    // Records and probes selected under an older discovery-policy revision
-    // never prove size: no max_acked, search_low or probe success, also
-    // after certification and after disable then re-enable.
     #[test]
     fn stale_discovery_policy_revision_loses_size_eligibility() {
         for ipv4 in [true, false] {
-            let header = if ipv4 { 20u16 } else { 40 };
-            let mut p = state(ipv4);
+            let (h, mut p) = (hdr(ipv4), state(ipv4));
             let low = p.info.search_low;
-            // Ordinary record (final bytes) and a managed record awaiting
-            // its receipt, then a probe.
-            p.sent(Seq(1), Seq(1001), low + 10, header, false);
-            p.sent(Seq(1001), Seq(2001), low + 20, header, false);
-            p.defer_proof_latest();
-            p.start_probe(Seq(2001), 1000, 3000, low + 100);
-            p.sent(Seq(2001), Seq(3001), low + 100, header, false);
-            // Disable then re-enable: two newer revisions.
-            p.set_policy_revision(3);
-            p.set_policy_revision(4);
-            p.certify(Seq(1001), Seq(2001), low + 20, true);
-            p.ack(Seq(3001), 5, 1000, 1000);
-            assert_eq!(p.max_acked, 0);
-            assert_eq!(p.info.search_low, low);
-            assert!(p.take_probe_success().is_none());
-            // Records selected under the current revision still count.
-            p.sent(Seq(3001), Seq(4001), low + 30, header, false);
-            p.ack(Seq(4001), 6, 1000, 1000);
+            send(&mut p, Seq(1), Seq(1001), low + 10, h);
+            send(&mut p, Seq(1001), Seq(2001), low + 20, h); p.defer_proof_latest();
+            p.start_probe(Seq(2001), 1000, 3000, low + 100); send(&mut p, Seq(2001), Seq(3001), low + 100, h);
+            p.set_policy_revision(3); p.set_policy_revision(4);
+            p.certify(Seq(1001), Seq(2001), low + 20, true); ack(&mut p, Seq(3001), 5);
+            assert_eq!((p.max_acked, p.info.search_low, p.take_probe_success()), (0, low, None));
+            send(&mut p, Seq(3001), Seq(4001), low + 30, h); ack(&mut p, Seq(4001), 6);
             assert_eq!(p.max_acked, low + 30);
         }
     }
 
-    // Owner discovery disable (RFC 1191 6.6, RFC 8201 5.6): no probe target,
-    // an outstanding probe's success publishes nothing, ordinary delivery
-    // raises no search_low and a full-stop timeout changes no size (loss
-    // recovery is the caller's), while ACK accounting continues. Enabling
-    // again resumes the search from the retained bounds.
     #[test]
     fn discovery_disabled_stops_probing_and_size_search_changes() {
         for ipv4 in [true, false] {
-            let header = if ipv4 { 20u16 } else { 40 };
-            let mut p = state(ipv4);
-            let low = p.info.search_low;
+            let (h, mut p) = (hdr(ipv4), state(ipv4));
+            let (low, mtu) = (p.info.search_low, p.info.current_mtu);
             assert!(p.target().is_some());
-            p.start_probe(Seq(1), 1000, 3000, low + 100);
-            p.sent(Seq(1), Seq(1001), low + 100, header, false);
-            p.set_discovery_disabled(true);
-            assert_eq!(p.target(), None);
-            p.sent(Seq(1001), Seq(2001), low + 10, header, false);
-            p.ack(Seq(2001), 5, 1000, 1000);
-            assert!(p.take_probe_success().is_none());
-            assert!(p.probe.is_none());
-            assert_eq!(p.info.search_low, low);
-            let mtu = p.info.current_mtu;
-            for consecutive in 1..=4 {
-                p.timeout(10, Seq(2001), consecutive, 1000);
-            }
-            assert_eq!(p.info.current_mtu, mtu);
-            assert_eq!(p.target(), None);
-            p.set_discovery_disabled(false);
-            // The probe timeout's cooldown still applies; then search resumes.
-            p.tick(u64::MAX / 2);
+            p.start_probe(Seq(1), 1000, 3000, low + 100); send(&mut p, Seq(1), Seq(1001), low + 100, h);
+            p.set_discovery_disabled(true); assert_eq!(p.target(), None);
+            send(&mut p, Seq(1001), Seq(2001), low + 10, h); ack(&mut p, Seq(2001), 5);
+            assert!(p.take_probe_success().is_none() && p.probe.is_none() && p.info.search_low == low);
+            for c in 1..=4 { p.timeout(10, Seq(2001), c, 1000); }
+            assert_eq!((p.info.current_mtu, p.target()), (mtu, None));
+            p.set_discovery_disabled(false); p.tick(u64::MAX / 2);
             assert!(p.target().is_some_and(|t| t > low));
         }
     }
 
-    // A shared budget below the administrative value lowers a working
-    // baseline at or above that value, keeping historical max_acked.
     #[test]
     fn baseline_lowered_below_administrative_value_keeps_max_acked() {
         for ipv4 in [true, false] {
-            let header = if ipv4 { 20u16 } else { 40 };
-            let mut p = state(ipv4);
-            p.sent(Seq(1), Seq(1001), 1450, header, false);
-            p.ack(Seq(1001), 1, 1000, 1000);
+            let make = || { let mut p = state(ipv4); send(&mut p, Seq(1), Seq(1001), 1450, hdr(ipv4)); ack(&mut p, Seq(1001), 1); p };
+            let (mut p, mut q, mut r) = (make(), make(), make());
             assert_eq!((p.info.search_low, p.max_acked), (1450, 1450));
-            p.set_administrative(Some(1450));
-            // Budget at the value and the baseline not above it: nothing to
-            // revalidate.
-            p.lower_baseline(1450);
-            assert_eq!(p.info.search_low, 1450);
-            p.lower_baseline(1300);
-            assert_eq!((p.info.search_low, p.info.current_mtu), (1300, 1300));
-            assert_eq!(p.max_acked, 1450);
-            // Without an administrative value this is not the transition.
-            let mut q = state(ipv4);
-            q.sent(Seq(1), Seq(1001), 1450, header, false);
-            q.ack(Seq(1001), 1, 1000, 1000);
-            q.lower_baseline(1300);
-            assert_eq!(q.info.search_low, 1450);
-            // A downward set leaves the budget at the value: a baseline
-            // above it is lowered to the value, so no challenge exceeds it.
-            let mut r = state(ipv4);
-            r.sent(Seq(1), Seq(1001), 1450, header, false);
-            r.ack(Seq(1001), 1, 1000, 1000);
-            r.tick(u64::MAX / 2);
-            assert!(r.target_for_network(1300).is_some_and(|t| t > 1300), "probing without a value");
-            r.set_administrative(Some(1300));
-            assert_eq!(r.target_for_network(1300), None, "capped before the baseline update");
-            r.lower_baseline(1300);
-            assert_eq!((r.info.search_low, r.info.current_mtu), (1300, 1300));
-            assert_eq!(r.max_acked, 1450);
-            r.tick(u64::MAX / 2);
-            assert_eq!(r.target_for_network(1300), None);
+            p.set_administrative(Some(1450)); p.lower_baseline(1450); assert_eq!(p.info.search_low, 1450);
+            p.lower_baseline(1300); assert_eq!((p.info.search_low, p.info.current_mtu, p.max_acked), (1300, 1300, 1450));
+            q.lower_baseline(1300); assert_eq!(q.info.search_low, 1450);
+            r.tick(u64::MAX / 2); assert!(r.target_for_network(1300).is_some_and(|t| t > 1300));
+            r.set_administrative(Some(1300)); assert_eq!(r.target_for_network(1300), None);
+            r.lower_baseline(1300); r.tick(u64::MAX / 2);
+            assert_eq!((r.info.search_low, r.info.current_mtu, r.max_acked, r.target_for_network(1300)), (1300, 1300, 1450, None));
         }
     }
 
-    // Host-correlated drop advice: consumed by black-hole classification
-    // without raising the estimate, restarting the hold or deferring.
     #[test]
     fn correlated_unchanged_report_is_consumed_as_drop_advice_only() {
         for ipv4 in [true, false] {
-            let header = if ipv4 { 20 } else { 40 };
-            let report = |p: &mut Pmtud, now, mtu, current| {
-                p.correlated_feedback(
-                    now,
-                    Seq(1),
-                    Seq(1449),
-                    1500,
-                    header,
-                    1500,
-                    mtu,
-                    current,
-                    None,
-                )
-                .feedback
-            };
-            let mut advised = state(ipv4);
-            let mut control = state(ipv4);
+            let h = hdr(ipv4);
+            let rep = |p: &mut Pmtud, now, mtu, cur| cfb(p, now, Seq(1), Seq(1449), 1500, h, mtu, cur).feedback;
+            let (mut advised, mut control) = (state(ipv4), state(ipv4));
             for p in [&mut advised, &mut control] {
-                // The ring is never consulted: nothing was recorded in it.
-                assert!(!p.feedback(1, Seq(1), 1500, header, 1400));
-                assert_eq!(report(p, 2, 1500, true), PmtuFeedback::Rejected);
-                if !ipv4 {
-                    assert_eq!(report(p, 2, 1279, true), PmtuFeedback::Rejected);
-                }
-                assert_eq!(
-                    report(p, 3, 1400, true),
-                    PmtuFeedback::Decreased { mtu: 1400 }
-                );
-                assert_eq!(p.info.current_mtu, 1400);
-                // ACK progress clears the ICMP explanation of later loss.
-                p.ack(Seq(1), 4, 1000, 1000);
+                assert!(!p.feedback(1, Seq(1), 1500, h, 1400) && rep(p, 2, 1500, true) == PmtuFeedback::Rejected);
+                if !ipv4 { assert_eq!(rep(p, 2, 1279, true), PmtuFeedback::Rejected); }
+                assert!(rep(p, 3, 1400, true) == PmtuFeedback::Decreased { mtu: 1400 } && p.info.current_mtu == 1400);
+                ack(p, Seq(1), 4);
             }
-            let (info, deadline) = (advised.info, advised.deadline);
-            // Equal, larger-than-current and stale-incarnation reports.
-            assert_eq!(report(&mut advised, 5, 1400, true), PmtuFeedback::Unchanged);
-            assert_eq!(report(&mut advised, 6, 1450, true), PmtuFeedback::Unchanged);
-            assert_eq!(report(&mut advised, 7, 1300, false), PmtuFeedback::Unchanged);
-            assert_eq!((advised.info, advised.deadline), (info, deadline));
-            assert!(advised.pending.is_none() && advised.icmp_since_progress);
-            // The third consecutive RTO is explained by the ICMP drop; the
-            // control (no advice) treats it as a black hole.
-            advised.timeout(8, Seq(1), 3, 1000);
-            control.timeout(8, Seq(1), 3, 1000);
-            assert_eq!(advised.info.current_mtu, 1400);
-            assert!(control.info.current_mtu < 1400);
+            let (info, dl) = (advised.info, advised.deadline);
+            for (t, m, cur) in [(5, 1400, true), (6, 1450, true), (7, 1300, false)] { assert_eq!(rep(&mut advised, t, m, cur), PmtuFeedback::Unchanged); }
+            assert_eq!((advised.info, advised.deadline, advised.pending, advised.icmp_since_progress), (info, dl, None, true));
+            advised.timeout(8, Seq(1), 3, 1000); control.timeout(8, Seq(1), 3, 1000);
+            assert!(advised.info.current_mtu == 1400 && control.info.current_mtu < 1400);
         }
     }
 
-    // A Host-proven IPv6 submission may carry extension headers: its quote
-    // is judged with the complete header, any length an IPv6 packet can have
-    // (the base plus whole 8-octet extensions) that leaves room for a TCP
-    // header. The ring-matched entrypoint still needs the recorded header.
     #[test]
     fn correlated_ipv6_quote_is_judged_with_its_complete_header() {
-        let report = |header: u16, quoted: u32| {
-            let mut p = state(false);
-            let report = p.correlated_feedback(
-                1,
-                Seq(1),
-                Seq(1001),
-                1500,
-                header,
-                quoted,
-                1400,
-                true,
-                Some(1500),
-            );
-            (report, p.info.current_mtu)
-        };
-        for header in [48, 96] {
-            assert_eq!(
-                report(header, 1500),
-                (
-                    PmtuReport {
-                        feedback: PmtuFeedback::Decreased { mtu: 1400 },
-                        derived_mtu: Some(1400),
-                    },
-                    1400
-                ),
-                "{header}"
-            );
-            // The smallest quote holding the header and a TCP header.
-            assert_eq!(report(header, u32::from(header) + 20).0.derived_mtu, Some(1400));
-            assert_eq!(
-                report(header, u32::from(header) + 19),
-                (PmtuReport::REJECTED, 1500),
-                "{header}"
-            );
+        let rep = |h: u16, q: u32| { let mut p = state(false); (p.correlated_feedback(1, Seq(1), Seq(1001), 1500, h, q, 1400, true, Some(1500)), p.info.current_mtu) };
+        let dec = PmtuReport { feedback: PmtuFeedback::Decreased { mtu: 1400 }, derived_mtu: Some(1400) };
+        for h in [48, 96] {
+            assert_eq!((rep(h, 1500), rep(h, u32::from(h) + 20).0.derived_mtu, rep(h, u32::from(h) + 19)), ((dec, 1400), Some(1400), (PmtuReport::REJECTED, 1500)));
         }
-        for header in [39, 41, 44] {
-            assert_eq!(report(header, 1500), (PmtuReport::REJECTED, 1500), "{header}");
-        }
+        for h in [39, 41, 44] { assert_eq!(rep(h, 1500), (PmtuReport::REJECTED, 1500), "{h}"); }
         let mut p = state(false);
-        p.sent(Seq(1), Seq(1001), 1500, 96, false);
-        assert!(!p.feedback(2, Seq(1), 1500, 40, 1400));
-        assert!(p.feedback(2, Seq(1), 1500, 96, 1400));
-        assert_eq!(p.info.current_mtu, 1400);
+        send(&mut p, Seq(1), Seq(1001), 1500, 96);
+        assert!(!p.feedback(2, Seq(1), 1500, 40, 1400) && p.feedback(2, Seq(1), 1500, 96, 1400) && p.info.current_mtu == 1400);
     }
 
-    // A current-path report below proven delivery is deferred whether or not
-    // black-hole timeouts already lowered the local estimate under it; its
-    // timeout never raises that estimate and reports the report's own size,
-    // never the loss-inferred one.
     #[test]
     fn below_proven_delivery_report_defers_regardless_of_loss_inferred_estimate() {
         for ipv4 in [true, false] {
-            let (header, size, reported) = if ipv4 { (20, 1440, 1100) } else { (40, 1460, 1350) };
-            let (first, second, end) = (Seq(1), Seq(1401), Seq(2801));
-            let mut outcomes = [None, None];
-            for (index, inferred) in [false, true].into_iter().enumerate() {
+            let ((h, size, reported), (first, second, end), mut outcomes) = (if ipv4 { (20, 1440, 1100) } else { (40, 1460, 1350) }, (Seq(1), Seq(1401), Seq(2801)), [None; 2]);
+            for (idx, inferred) in [false, true].into_iter().enumerate() {
                 for progress in [true, false] {
                     let mut p = state(ipv4);
-                    p.sent(first, second, size, header, false);
-                    p.ack(second, 1, 1000, 1000);
-                    assert_eq!(p.max_acked, size);
-                    p.sent(second, end, size, header, false);
-                    let mut consecutive = 0;
-                    while inferred && p.info.current_mtu >= reported {
-                        consecutive += 1;
-                        p.timeout(2, second, consecutive, 1000);
-                    }
-                    assert_eq!(inferred, p.info.current_mtu < reported);
-                    let (local, deadline) = (p.info.current_mtu, p.deadline);
-                    assert_eq!(
-                        p.correlated_feedback(
-                            3, second, end, size, header, size, reported, true, None
-                        ),
-                        PmtuReport {
-                            feedback: PmtuFeedback::Deferred,
-                            derived_mtu: Some(reported),
-                        }
-                    );
-                    assert_eq!(p.info.current_mtu, local);
-                    assert_ne!(p.deadline, deadline);
-                    let pending = p.pending_id().unwrap();
+                    send(&mut p, first, second, size, h); ack(&mut p, second, 1); send(&mut p, second, end, size, h);
+                    let mut c = 0;
+                    while inferred && p.info.current_mtu >= reported { c += 1; p.timeout(2, second, c, 1000); }
+                    let (local, dl) = (p.info.current_mtu, p.deadline);
+                    assert!(p.max_acked == size && inferred == (local < reported));
+                    assert_eq!(cfb(&mut p, 3, second, end, size, h, reported, true), PmtuReport { feedback: PmtuFeedback::Deferred, derived_mtu: Some(reported) });
+                    let id = p.pending_id().unwrap();
+                    assert!(p.info.current_mtu == local && p.deadline != dl);
                     if progress {
-                        // Cumulative progress clears it: nothing is applied.
-                        p.ack(end, 4, 1000, 1000);
-                        p.timeout(5, end, 1, 1000);
+                        ack(&mut p, end, 4); p.timeout(5, end, 1, 1000);
                         assert_eq!((p.pending_id(), p.take_applied_pending()), (None, None));
-                        continue;
+                    } else {
+                        p.timeout(4, second, c + 1, 1000);
+                        assert_eq!((p.info.current_mtu, p.take_applied_pending()), (local.min(reported), Some((id, reported))));
+                        outcomes[idx] = Some(p.info.current_mtu);
                     }
-                    // The quoted data's timeout applies exactly that report.
-                    p.timeout(4, second, consecutive + 1, 1000);
-                    assert_eq!(p.info.current_mtu, local.min(reported));
-                    assert_eq!(p.take_applied_pending(), Some((pending, reported)));
-                    outcomes[index] = Some(p.info.current_mtu);
                 }
             }
-            assert_eq!(outcomes[0], Some(reported));
-            assert!(outcomes[1].unwrap() < reported);
+            assert!(outcomes[0] == Some(reported) && outcomes[1].unwrap() < reported);
         }
     }
 
-    // A window of oversized originals draws one deferred report each, in
-    // sequence order: the head's timeout applies the decrease, since a report
-    // about later data never displaces the earliest outstanding quote.
     #[test]
     fn later_deferred_report_keeps_the_earliest_quote() {
         for ipv4 in [true, false] {
-            let (header, size, reported) = if ipv4 {
-                (20, 1440, 1100)
-            } else {
-                (40, 1460, 1350)
+            let ((h, size, reported), heads) = (if ipv4 { (20, 1440, 1100) } else { (40, 1460, 1350) }, [Seq(1401), Seq(2801), Seq(4201), Seq(5601)]);
+            let setup = || {
+                let mut p = state(ipv4);
+                send(&mut p, Seq(1), Seq(1401), size, h); ack(&mut p, Seq(1401), 1);
+                for s in heads { send(&mut p, s, s.wrapping_add(1400), size, h); }
+                p
             };
-            let mut p = state(ipv4);
-            p.sent(Seq(1), Seq(1401), size, header, false);
-            p.ack(Seq(1401), 1, 1000, 1000);
-            let heads = [Seq(1401), Seq(2801), Seq(4201), Seq(5601)];
-            for start in heads {
-                p.sent(start, start.wrapping_add(1400), size, header, false);
-            }
-            let mut ids = [None; 4];
-            for (i, start) in heads.into_iter().enumerate() {
-                let report = p.correlated_feedback(
-                    2,
-                    start,
-                    start.wrapping_add(1400),
-                    size,
-                    header,
-                    size,
-                    reported,
-                    true,
-                    None,
-                );
-                assert_eq!(report.feedback, PmtuFeedback::Deferred);
-                ids[i] = p.pending_id();
-            }
-            assert!(ids.iter().all(|&id| id == ids[0]));
+            let mut p = setup();
+            let ids: [_; 4] = core::array::from_fn(|i| { assert_eq!(cfb(&mut p, 2, heads[i], heads[i].wrapping_add(1400), size, h, reported, true).feedback, PmtuFeedback::Deferred); p.pending_id() });
             p.timeout(3, heads[0], 1, 1000);
-            assert_eq!(p.info.current_mtu, reported);
-            assert_eq!(p.take_applied_pending(), Some((ids[0].unwrap(), reported)));
-            // A lower report about later data still replaces a higher one.
-            let mut p = state(ipv4);
-            p.sent(Seq(1), Seq(1401), size, header, false);
-            p.ack(Seq(1401), 1, 1000, 1000);
-            for start in heads {
-                p.sent(start, start.wrapping_add(1400), size, header, false);
-            }
-            p.correlated_feedback(
-                2, heads[0], heads[1], size, header, size, reported, true, None,
-            );
+            assert!(ids.iter().all(|&id| id == ids[0]) && (p.info.current_mtu, p.take_applied_pending()) == (reported, Some((ids[0].unwrap(), reported))));
+            let mut p = setup();
+            cfb(&mut p, 2, heads[0], heads[1], size, h, reported, true);
             let first = p.pending_id();
-            p.correlated_feedback(
-                2,
-                heads[1],
-                heads[2],
-                size,
-                header,
-                size,
-                reported - 50,
-                true,
-                None,
-            );
+            cfb(&mut p, 2, heads[1], heads[2], size, h, reported - 50, true);
             assert_ne!(p.pending_id(), first);
             p.timeout(3, heads[0], 1, 1000);
             assert_eq!((p.info.current_mtu, p.take_applied_pending()), (1500, None));
         }
     }
 
-    // An exact original-probe report invalidates the probe's size result,
-    // and any other dropped packet (including a repair copy of the probe)
-    // removes its isolation, whichever class the estimate policy returns.
     #[test]
     fn probe_attribution_is_independent_of_the_accepted_class() {
-        let cases = [
-            (1100, true, false, PmtuFeedback::Decreased { mtu: 1100 }),
-            (1220, true, false, PmtuFeedback::Unchanged),
-            (1100, false, false, PmtuFeedback::Unchanged),
-            (1100, true, true, PmtuFeedback::Deferred),
-        ];
-        for (candidate, current, delivered, class) in cases {
+        for (cand, cur, delivered, class) in [(1100, true, false, PmtuFeedback::Decreased { mtu: 1100 }), (1220, true, false, PmtuFeedback::Unchanged), (1100, false, false, PmtuFeedback::Unchanged), (1100, true, true, PmtuFeedback::Deferred)] {
             for target in 0..3 {
                 let mut p = state(true);
-                if delivered {
-                    p.sent(Seq(0), Seq(1160), 1200, 20, false);
-                    p.ack(Seq(1160), 1, 1000, 1000);
-                    assert_eq!(p.max_acked, 1200);
-                }
+                if delivered { send(&mut p, Seq(0), Seq(1160), 1200, 20); ack(&mut p, Seq(1160), 1); assert_eq!(p.max_acked, 1200); }
                 p.info.current_mtu = 1200;
-                let start = Seq(1160);
-                let end = start.wrapping_add(1200);
-                p.start_probe(start, 1200, 3000, 1240);
-                p.sent(start, end, 1240, 20, false);
-                p.sent(end, end.wrapping_add(1200), 1240, 20, false);
+                let (start, end) = (Seq(1160), Seq(2360));
+                p.start_probe(start, 1200, 3000, 1240); send(&mut p, start, end, 1240, 20); send(&mut p, end, end.wrapping_add(1200), 1240, 20);
                 let (s, e, size) = match target {
                     0 => (start, end, 1240),
-                    1 => {
-                        let copy = start.wrapping_add(1160);
-                        p.sent(start, copy, 1200, 20, true);
-                        (start, copy, 1200)
-                    }
+                    1 => { retry(&mut p, start, start.wrapping_add(1160), 1200, 20); (start, start.wrapping_add(1160), 1200) }
                     _ => (end, end.wrapping_add(1200), 1240),
                 };
-                if candidate >= size {
-                    continue;
-                }
-                let report =
-                    p.correlated_feedback(2, s, e, size, 20, size, candidate, current, None);
-                assert_eq!(report.feedback, class);
-                assert_eq!(report.derived_mtu, Some(candidate));
-                if target == 0 {
-                    assert!(p.probe.is_some_and(|q| !q.size_result_valid));
-                } else {
-                    assert!(p.probe.is_none());
-                }
-                assert!(p.provable_probe().is_none());
+                if cand >= size { continue; }
+                let rep = cfb(&mut p, 2, s, e, size, 20, cand, cur);
+                assert_eq!((rep.feedback, rep.derived_mtu, p.provable_probe()), (class, Some(cand), None));
+                assert!(if target == 0 { p.probe.is_some_and(|q| !q.size_result_valid) } else { p.probe.is_none() });
             }
         }
-        // The legacy entrypoint attributes a nondecreasing report alike.
         let mut p = state(true);
-        p.info.current_mtu = 1200;
-        p.start_probe(Seq(1), 1200, 3000, 1240);
-        p.sent(Seq(1), Seq(1201), 1240, 20, false);
-        assert!(p.feedback(2, Seq(1), 1240, 20, 1220));
-        assert_eq!(p.info.current_mtu, 1200);
-        assert!(p.probe.is_some_and(|q| !q.size_result_valid));
+        p.info.current_mtu = 1200; p.start_probe(Seq(1), 1200, 3000, 1240); send(&mut p, Seq(1), Seq(1201), 1240, 20);
+        assert!(p.feedback(2, Seq(1), 1240, 20, 1220) && p.info.current_mtu == 1200 && p.probe.is_some_and(|q| !q.size_result_valid));
     }
 
-    // A partial ACK into the quoted data neither clears a deferred report
-    // nor lets an unrelated head's timeout authorize it; the timeout of its
-    // surviving quoted data does, and progress past that data clears it.
     #[test]
     fn deferred_report_is_authorized_by_its_own_surviving_data_timeout() {
         for ipv4 in [true, false] {
-            let (header, reported) = if ipv4 { (20, 1100) } else { (40, 1350) };
-            let payload = 1500 - u32::from(header) - 20;
+            let (h, reported) = if ipv4 { (20, 1100) } else { (40, 1350) };
+            let payload = 1500 - u32::from(h) - 20;
             for clear in [false, true] {
-                let mut p = state(ipv4);
-                let first = Seq(u32::MAX - 700);
-                let second = first.wrapping_add(payload);
-                let third = second.wrapping_add(payload);
-                let end = third.wrapping_add(payload);
-                p.sent(first, second, 1500, header, false);
-                p.ack(second, 1, 1000, 1000);
-                p.sent(second, third, 1500, header, false);
-                p.sent(third, end, 1500, header, false);
-                let report =
-                    p.correlated_feedback(2, third, end, 1500, header, 1500, reported, true, None);
-                assert_eq!(report.feedback, PmtuFeedback::Deferred);
+                let (mut p, first) = (state(ipv4), Seq(u32::MAX - 700));
+                let (second, third, end) = (first.wrapping_add(payload), first.wrapping_add(2 * payload), first.wrapping_add(3 * payload));
+                send(&mut p, first, second, 1500, h); ack(&mut p, second, 1);
+                send(&mut p, second, third, 1500, h); send(&mut p, third, end, 1500, h);
+                assert_eq!(cfb(&mut p, 2, third, end, 1500, h, reported, true).feedback, PmtuFeedback::Deferred);
                 let id = p.pending_id().unwrap();
                 p.timeout(3, second, 1, 1000);
                 assert_eq!((p.info.current_mtu, p.pending_id()), (1500, Some(id)));
                 let partial = third.wrapping_add(100);
-                p.ack(partial, 4, 1000, 1000);
-                assert_eq!(p.pending_id(), Some(id));
+                ack(&mut p, partial, 4); assert_eq!(p.pending_id(), Some(id));
                 if clear {
-                    p.ack(end, 5, 1000, 1000);
-                    p.timeout(6, end, 1, 1000);
-                    assert_eq!((p.pending_id(), p.take_applied_pending()), (None, None));
-                    assert_eq!(p.info.current_mtu, 1500);
+                    ack(&mut p, end, 5); p.timeout(6, end, 1, 1000);
+                    assert_eq!((p.pending_id(), p.take_applied_pending(), p.info.current_mtu), (None, None, 1500));
                 } else {
                     p.timeout(5, partial, 2, 1000);
-                    assert_eq!(p.info.current_mtu, reported);
-                    assert_eq!(p.take_applied_pending(), Some((id, reported)));
+                    assert_eq!((p.info.current_mtu, p.take_applied_pending()), (reported, Some((id, reported))));
                 }
             }
         }
     }
 
-    // RFC 1191 section 5 for a Host-correlated legacy IPv4 report compares
-    // the quoted length with the Host's shared path estimate, the IP layer's
-    // current PMTU estimate, so the derived size never depends on a
-    // loss-inferred local estimate. A packet smaller than that estimate
-    // derives the same size from an exact and a header-inflated quote; for
-    // one not smaller, section 5 mandates reducing both quotes, which the
-    // rule then cannot tell apart. An older incarnation's report compares
-    // with the submitted length. The uncorrelated entrypoint keeps the
-    // current-estimate comparison.
     #[test]
     fn correlated_legacy_correction_is_independent_of_the_local_estimate() {
         let below = |p: &Pmtud, v: u32| p.plateaus.as_slice().iter().copied().find(|&x| x < v).unwrap();
-        // (table, shared estimate, submitted, exact-quote and inflated-quote
-        // sizes), each the plateau below the quote, reduced by its header
-        // when not less than the estimate, and capped by the submitted size.
-        let cases = [
-            (Ipv4Plateaus::RFC1191, 1500, 1010, 1006, 1006),
-            (Ipv4Plateaus::RFC1191, 1500, 1452, 1006, 1006),
-            (Ipv4Plateaus::RFC1191, 1500, 1500, 1006, 1492),
-            (Ipv4Plateaus::RFC1191, 1000, 1010, 508, 1006),
-            (Ipv4Plateaus::CONTEMPORARY, 1500, 1010, 576, 576),
-            (Ipv4Plateaus::CONTEMPORARY, 1500, 1495, 1492, 1492),
-            (Ipv4Plateaus::CONTEMPORARY, 1500, 1500, 1460, 1492),
-            (Ipv4Plateaus::CONTEMPORARY, 1000, 1010, 576, 576),
-        ];
-        for (table, estimate, sent, exact, inflated) in cases {
+        for (table, est, sent, exact, inflated) in [
+            (Ipv4Plateaus::RFC1191, 1500, 1010, 1006, 1006), (Ipv4Plateaus::RFC1191, 1500, 1452, 1006, 1006),
+            (Ipv4Plateaus::RFC1191, 1500, 1500, 1006, 1492), (Ipv4Plateaus::RFC1191, 1000, 1010, 508, 1006),
+            (Ipv4Plateaus::CONTEMPORARY, 1500, 1010, 576, 576), (Ipv4Plateaus::CONTEMPORARY, 1500, 1495, 1492, 1492),
+            (Ipv4Plateaus::CONTEMPORARY, 1500, 1500, 1460, 1492), (Ipv4Plateaus::CONTEMPORARY, 1000, 1010, 576, 576),
+        ] {
             for inferred in [None, Some(1006), Some(576)] {
-                let derive = |quoted, current, shared| {
-                    let mut p = state(true);
-                    p.set_plateaus(table);
-                    if let Some(mtu) = inferred {
-                        p.info.current_mtu = mtu;
-                    }
-                    let end = Seq(sent - 39);
-                    let report =
-                        p.correlated_feedback(1, Seq(1), end, sent, 20, quoted, 0, current, shared);
-                    assert_ne!(report.feedback, PmtuFeedback::Rejected);
-                    let rule = if quoted >= shared.filter(|_| current).unwrap_or(sent) {
-                        quoted - 20
-                    } else {
-                        quoted
-                    };
-                    assert_eq!(report.derived_mtu, Some(below(&p, rule.min(sent))));
-                    report.derived_mtu.unwrap()
+                let derive = |quoted, cur, shared| {
+                    let mut p = state(true); p.set_plateaus(table);
+                    if let Some(m) = inferred { p.info.current_mtu = m; }
+                    let r = p.correlated_feedback(1, Seq(1), Seq(sent - 39), sent, 20, quoted, 0, cur, shared);
+                    let rule = if quoted >= shared.filter(|_| cur).unwrap_or(sent) { quoted - 20 } else { quoted };
+                    assert!(r.feedback != PmtuFeedback::Rejected && r.derived_mtu == Some(below(&p, rule.min(sent))));
+                    r.derived_mtu.unwrap()
                 };
-                assert_eq!(derive(sent, true, Some(estimate)), exact);
-                assert_eq!(derive(sent + 20, true, Some(estimate)), inflated);
-                if sent < estimate {
-                    assert_eq!(exact, inflated);
-                }
-                // Older incarnation: drop advice compared with the submitted
-                // length, whatever estimate accompanies it.
-                derive(sent, false, Some(estimate));
-                derive(sent + 20, false, None);
+                assert_eq!((derive(sent, true, Some(est)), derive(sent + 20, true, Some(est))), (exact, inflated));
+                if sent < est { assert_eq!(exact, inflated); }
+                derive(sent, false, Some(est)); derive(sent + 20, false, None);
             }
         }
-        // Uncorrelated: the comparison stays with the current estimate.
-        for (current, corrected) in [(1500, false), (1006, true)] {
-            let mut p = state(true);
-            p.sent(Seq(1), Seq(971), 1010, 20, false);
-            p.info.current_mtu = current;
-            let report = p.legacy_report(1, Seq(1), 1010, 20, 0);
-            let expected = below(&p, if corrected { 990 } else { 1010 });
-            assert_eq!(report.derived_mtu, Some(expected));
+        for (cur, corr) in [(1500, false), (1006, true)] {
+            let mut p = state(true); send(&mut p, Seq(1), Seq(971), 1010, 20); p.info.current_mtu = cur;
+            assert_eq!(p.legacy_report(1, Seq(1), 1010, 20, 0).derived_mtu, Some(below(&p, if corr { 990 } else { 1010 })));
         }
     }
 
     #[test]
     fn matching_ptb_retains_finite_classification_and_repair_boundary() {
         for start in [Seq(1), Seq(u32::MAX - 499)] {
-            let mut p = state(false);
-            let end = start.wrapping_add(1330);
-            p.start_probe(start, 1330, 3660, 1390);
-            p.sent(start, end, 1390, 40, false);
+            let (mut p, end, partial) = (state(false), start.wrapping_add(1330), start.wrapping_add(1220));
+            p.start_probe(start, 1330, 3660, 1390); send(&mut p, start, end, 1390, 40);
             assert!(p.feedback(10, start, 1390, 40, 1389));
-            let partial = start.wrapping_add(1220);
-            p.sent(start, partial, 1280, 40, true);
-            // Retrying marks the old sent entry ambiguous for ACK size proof,
-            // but an exact quote still identifies the original larger probe.
+            retry(&mut p, start, partial, 1280, 40);
             assert!(p.feedback(11, start, 1390, 40, 1280));
-            let info = p.info;
-            let deadline = p.deadline;
-            assert!(p.probe.is_some());
-            assert!(!p.probe.unwrap().size_result_valid);
-            // Repeated and nondecreasing reports are still drop notifications
-            // for the original probe; they change no estimate or hold.
-            assert!(p.feedback(12, start, 1390, 40, 1280));
-            assert!(p.feedback(13, start, 1390, 40, 1389));
-            assert_eq!((p.info, p.deadline), (info, deadline));
-            assert!(p.probe.is_some_and(|p| !p.size_result_valid));
-            assert_eq!(p.repair_limit(start, 1220), 1220);
-            p.ack(partial, 20, 1000, 1000);
-            p.ack(partial, 21, 1000, 1000); // duplicate progress cannot clear the tail
-            assert_eq!(p.repair_limit(partial, 1220), 110);
-            assert_eq!(p.repair_limit(end, 1220), 1220);
-            assert_eq!(p.info, info);
-            assert_eq!(p.deadline, deadline);
-            p.tick(deadline.unwrap());
-            assert!(p.target().is_none()); // no replacement while repair is outstanding
-            p.sent(partial, end, 170, 40, true);
-            p.ack(end, deadline.unwrap() + 1, 1000, 1000);
-            assert!(p.repair_range.is_none());
-            assert!(p.probe.is_some()); // Gap delivery is not full-tail proof.
-            let tail = end.wrapping_add(3660);
-            p.ack(tail, deadline.unwrap() + 2, 1000, 1000);
-            assert!(p.take_probe_outcome(tail).unwrap().isolated);
-            assert!(p.take_probe_outcome(tail).is_none());
-            assert!(p.probe.is_none());
-            assert!(p.verification.is_none());
-            assert_eq!(p.info.current_mtu, 1280);
-            assert_eq!(p.info.search_low, 1280);
-            assert_eq!(p.info.search_high, 1500); // Hold expiry alone reopens search.
-            let ready = p.deadline.unwrap();
-            p.tick(ready);
+            let (info, dl) = (p.info, p.deadline);
+            assert!(p.probe.is_some_and(|q| !q.size_result_valid) && p.feedback(12, start, 1390, 40, 1280) && p.feedback(13, start, 1390, 40, 1389));
+            assert_eq!((p.info, p.deadline, p.repair_limit(start, 1220)), (info, dl, 1220));
+            ack(&mut p, partial, 20); ack(&mut p, partial, 21);
+            assert_eq!((p.repair_limit(partial, 1220), p.repair_limit(end, 1220), p.info, p.deadline), (110, 1220, info, dl));
+            p.tick(dl.unwrap()); assert!(p.target().is_none());
+            retry(&mut p, partial, end, 170, 40); ack(&mut p, end, dl.unwrap() + 1);
+            assert!(p.repair_range.is_none() && p.probe.is_some());
+            let tail = end.wrapping_add(3660); ack(&mut p, tail, dl.unwrap() + 2);
+            assert!(p.take_probe_outcome(tail).unwrap().isolated && p.take_probe_outcome(tail).is_none() && p.probe.is_none() && p.verification.is_none() && info3(&p) == (1280, 1280, 1500));
+            let ready = p.deadline.unwrap(); p.tick(ready);
             let next_size = p.target().unwrap();
+            let next_end = end.wrapping_add(next_size - 60);
             p.start_probe(end, next_size - 60, 3660, next_size);
             assert_eq!(p.repair_limit(end, 2000), next_size - 60);
-            let next_end = end.wrapping_add(next_size - 60);
-            p.sent(end, next_end, next_size, 40, false);
-            p.ack(next_end, ready + 1, 1000, 1000);
-            assert_eq!(p.info.current_mtu, next_size); // fresh probe still classifies
-            assert!(p.repair_range.is_none());
-            assert!(!p.feedback(ready + 2, start, 1390, 40, 1280)); // stale quote
-            p.start_probe(next_end, 1330, 3660, 1390);
-            p.apply_ptb(1280, ready + 2, false);
-            p.terminal();
-            assert!(p.repair_range.is_none());
-            assert!(p.probe.is_none());
-            assert_eq!(p.repair_limit(next_end, 2000), 2000);
+            send(&mut p, end, next_end, next_size, 40); ack(&mut p, next_end, ready + 1);
+            assert!(p.info.current_mtu == next_size && p.repair_range.is_none() && !p.feedback(ready + 2, start, 1390, 40, 1280));
+            p.start_probe(next_end, 1330, 3660, 1390); p.apply_ptb(1280, ready + 2, false); p.terminal();
+            assert!(p.repair_range.is_none() && p.probe.is_none() && p.repair_limit(next_end, 2000) == 2000);
         }
     }
 
     #[test]
     fn probe_repair_overlap_is_not_another_loss() {
         for start in [Seq(1), Seq(u32::MAX - 499)] {
-            let mut p = state(false);
+            let (mut p, end) = (state(false), start.wrapping_add(1330));
             p.start_probe(start, 1330, 3660, 1390);
-            let end = start.wrapping_add(1330);
-            p.sent(
-                start.wrapping_add(1220),
-                end.wrapping_add(1110),
-                1280,
-                40,
-                true,
-            );
-            assert!(p.probe.unwrap().retried);
-            assert!(!p.probe.unwrap().other_loss);
-            p.sent(end, end.wrapping_add(1220), 1280, 40, true);
-            assert!(p.probe.unwrap().other_loss); // a distinct trailing repair is evidence
+            retry(&mut p, start.wrapping_add(1220), end.wrapping_add(1110), 1280, 40);
+            assert!(p.probe.unwrap().retried && !p.probe.unwrap().other_loss);
+            retry(&mut p, end, end.wrapping_add(1220), 1280, 40);
+            assert!(p.probe.unwrap().other_loss);
         }
     }
 
@@ -2699,23 +1565,15 @@ mod tests {
         for (reported, expected) in [(1500, 1006), (1520, 1492)] {
             let mut p = state(true);
             p.sent(Seq(10), Seq(1470), 1500, 20, false);
-            assert!(p.feedback(1, Seq(10), reported, 20, 0));
-            assert_eq!(p.info.current_mtu, expected);
-            // A nondecreasing report of the same packet is a drop notification
-            // that never raises the estimate.
-            assert!(p.feedback(2, Seq(10), 1500, 20, 1499));
-            assert_eq!(p.info.current_mtu, expected);
+            assert!(p.feedback(1, Seq(10), reported, 20, 0) && p.info.current_mtu == expected);
+            assert!(p.feedback(2, Seq(10), 1500, 20, 1499) && p.info.current_mtu == expected);
         }
         let mut p = state(true);
         p.sent(Seq(10), Seq(60), 90, 20, false);
-        assert!(p.feedback(1, Seq(10), 90, 20, 0));
-        assert_eq!(p.info.current_mtu, 68);
+        assert!(p.feedback(1, Seq(10), 90, 20, 0) && p.info.current_mtu == 68);
         let mut p = state(true);
-        for n in 0..65 {
-            p.sent(Seq(n * 1460), Seq((n + 1) * 1460), 1500, 20, false);
-        }
-        assert!(!p.feedback(1, Seq(0), 1500, 20, 1000));
-        assert!(p.feedback(1, Seq(64 * 1460), 1500, 20, 1000));
+        for n in 0..65 { p.sent(Seq(n * 1460), Seq((n + 1) * 1460), 1500, 20, false); }
+        assert!(!p.feedback(1, Seq(0), 1500, 20, 1000) && p.feedback(1, Seq(64 * 1460), 1500, 20, 1000));
     }
 
     #[test]
@@ -2730,82 +1588,47 @@ mod tests {
 
     fn pmtud_probe_timeout_cooldown_inconclusive_and_unambiguous_ack() {
         for multiple in [false, true] {
-            let mut p = state(true);
-            let start = Seq(u32::MAX - 499);
-            let end = start.wrapping_add(1200);
-            let tail = end.wrapping_add(3000);
-            p.start_probe(start, 1200, 3000, 1240);
-            p.sent(start, end, 1240, 20, false);
-            p.timeout(100, start, 1, 1000);
-            assert_eq!(p.deadline, Some(5100));
-            p.sent(start, start.wrapping_add(984), 1024, 20, true);
-            if multiple {
-                p.sent(end, tail, 3040, 20, true);
-            }
+            let (mut p, start) = (state(true), Seq(u32::MAX - 499));
+            let (end, tail) = (start.wrapping_add(1200), start.wrapping_add(4200));
+            p.start_probe(start, 1200, 3000, 1240); send(&mut p, start, end, 1240, 20);
+            p.timeout(100, start, 1, 1000); assert_eq!(p.deadline, Some(5100));
+            retry(&mut p, start, start.wrapping_add(984), 1024, 20);
+            if multiple { retry(&mut p, end, tail, 3040, 20); }
             let before = p.info;
-            p.ack(end, 110, 1000, 1000);
-            assert_eq!(p.info, before); // retry ACK cannot prove probe success
-            p.ack(tail, 120, 1000, 1000);
-            assert_eq!(p.info, before);
-            assert!(!p.take_probe_outcome(tail).unwrap().isolated);
-            let deadline = if multiple { 5100 } else { 5120 };
-            assert_eq!(p.deadline, Some(deadline));
-            p.tick(deadline - 1);
-            assert!(p.target().is_none());
-            p.tick(deadline);
-            assert_eq!(p.info, before);
-            assert_eq!(p.target(), Some(1262));
-            // Independent, unambiguous ordinary delivery can still prove a
-            // larger lower bound after the inconclusive probe has completed.
+            ack(&mut p, end, 110); assert_eq!(p.info, before);
+            ack(&mut p, tail, 120);
+            let dl = if multiple { 5100 } else { 5120 };
+            assert!(p.info == before && !p.take_probe_outcome(tail).unwrap().isolated && p.deadline == Some(dl));
+            p.tick(dl - 1); assert!(p.target().is_none());
+            p.tick(dl); assert_eq!((p.info, p.target()), (before, Some(1262)));
             let delivered = tail.wrapping_add(1360);
-            p.sent(tail, delivered, 1400, 20, false);
-            p.ack(delivered, deadline + 1, 1000, 1000);
-            assert_eq!(p.info.search_low, 1400);
-            assert_eq!(p.info.search_high, before.search_high);
-            assert_eq!(p.info.current_mtu, before.current_mtu);
+            send(&mut p, tail, delivered, 1400, 20); ack(&mut p, delivered, dl + 1);
+            assert_eq!(info3(&p), (before.current_mtu, 1400, before.search_high));
         }
     }
 
     #[test]
     fn pmtud_mtu_verification_reverts_lossy_upward_change() {
         let mut p = state(true);
-        p.info.current_mtu = 1024;
-        p.start_probe(Seq(0), 1200, 3000, 1240);
-        p.sent(Seq(0), Seq(1200), 1240, 20, false);
-        p.ack(Seq(1200), 100, 1000, 1000);
+        p.info.current_mtu = 1024; p.start_probe(Seq(0), 1200, 3000, 1240);
+        send(&mut p, Seq(0), Seq(1200), 1240, 20); ack(&mut p, Seq(1200), 100);
         assert_eq!(p.info.current_mtu, 1240);
-        for n in 1..=10 {
-            let start = Seq(n * 1200);
-            let end = start.wrapping_add(1200);
-            p.sent(start, end, 1240, 20, false);
-            if n <= 2 {
-                p.sent(start, end, 1240, 20, true);
-            }
-        }
-        p.ack(Seq(13_200), 2100, 1000, 1000);
-        assert_eq!(p.info.current_mtu, 1024);
-        assert_eq!(p.info.search_low, 1024);
-        assert_eq!(p.info.search_high, 1239);
+        for n in 1..=10 { let (s, e) = (Seq(n * 1200), Seq((n + 1) * 1200)); send(&mut p, s, e, 1240, 20); if n <= 2 { retry(&mut p, s, e, 1240, 20); } }
+        ack(&mut p, Seq(13_200), 2100);
+        assert_eq!(info3(&p), (1024, 1024, 1239));
     }
 
     #[test]
     fn pmtud_deferred_ptb_hold_survives_probe_loss_and_progress() {
         for multiple in [false, true] {
             let mut p = state(true);
-            p.sent(Seq(0), Seq(1460), 1500, 20, false);
-            p.ack(Seq(1460), 10, 1000, 1000);
-            p.start_probe(Seq(1460), 1200, 3000, 1240);
-            p.sent(Seq(1460), Seq(2660), 1240, 20, false);
-            p.sent(Seq(2660), Seq(3644), 1024, 20, false);
+            send(&mut p, Seq(0), Seq(1460), 1500, 20); ack(&mut p, Seq(1460), 10);
+            p.start_probe(Seq(1460), 1200, 3000, 1240); send(&mut p, Seq(1460), Seq(2660), 1240, 20); send(&mut p, Seq(2660), Seq(3644), 1024, 20);
             assert!(p.feedback(20, Seq(2660), 1024, 20, 508));
-            p.timeout(30, Seq(1460), 1, 1000);
-            p.sent(Seq(1460), Seq(2444), 1024, 20, true);
-            if multiple {
-                p.sent(Seq(2660), Seq(3644), 1024, 20, true);
-            }
-            p.ack(Seq(5660), 40, 1000, 1000);
-            assert_eq!(p.deadline, Some(600_000_020));
-            assert!(p.pending.is_none());
+            p.timeout(30, Seq(1460), 1, 1000); retry(&mut p, Seq(1460), Seq(2444), 1024, 20);
+            if multiple { retry(&mut p, Seq(2660), Seq(3644), 1024, 20); }
+            ack(&mut p, Seq(5660), 40);
+            assert_eq!((p.deadline, p.pending), (Some(600_000_020), None));
         }
     }
 
@@ -2833,46 +1656,16 @@ mod tests {
 
     fn pmtud_convergence_hold_and_link_growth_require_ack_proof() {
         let mut p = state(true);
-        p.info.search_low = 1500;
-        p.ack(Seq(1), 100, 1000, 1000);
+        p.info.search_low = 1500; ack(&mut p, Seq(1), 100);
         assert_eq!(p.next_deadline(), Some(600_000_100));
-        p.link(9000, 2000, 101);
-        assert_eq!(p.info.current_mtu, 1500);
-        p.tick(600_000_099);
-        assert_eq!(p.target(), None);
+        p.link(9000, 2000, 101); p.tick(600_000_099);
+        assert_eq!((p.info.current_mtu, p.target()), (1500, None));
         p.tick(600_000_100);
-        assert_eq!(p.target(), Some(1750));
-        assert_eq!(p.info.current_mtu, 1500);
-        p.start_probe(Seq(1), 1710, 3000, 1750);
-        p.sent(Seq(1), Seq(1711), 1750, 20, false);
-        p.ack(Seq(1711), 600_000_200, 1000, 1000);
+        assert_eq!((p.target(), p.info.current_mtu), (Some(1750), 1500));
+        p.start_probe(Seq(1), 1710, 3000, 1750); send(&mut p, Seq(1), Seq(1711), 1750, 20); ack(&mut p, Seq(1711), 600_000_200);
         assert_eq!(p.info.current_mtu, 1750);
     }
 
-    // Delivered progress of one packet of `size` at `seq` through `now`.
-    fn deliver(p: &mut Pmtud, seq: Seq, size: u32, now: Instant) -> Seq {
-        let end = seq.wrapping_add(size - 40);
-        p.sent(seq, end, size, 20, false);
-        p.ack(end, now, 1000, 1000);
-        end
-    }
-
-    // Successive timeouts `counts` of one full-stop run; returns
-    // (eff_pmtu, search_low) after each.
-    fn full_stop(p: &mut Pmtud, head: Seq, counts: core::ops::RangeInclusive<u32>, now: Instant) -> alloc::vec::Vec<(u32, u32)> {
-        counts
-            .map(|count| {
-                p.timeout(now + u64::from(count), head, count, 1000);
-                (p.info.current_mtu, p.info.search_low)
-            })
-            .collect()
-    }
-
-    // RFC 4821 section 7.7: after a fallback and delivered recovery, a
-    // renewed full stop sets both eff_pmtu and search_low to the initial
-    // search_low (above the loss-inferred value) and halves both at each
-    // further timeout down to the family floor, with the fivefold cooldown.
-    // Serial-number wrap inside the run.
     #[test]
     //= https://www.rfc-editor.org/rfc/rfc4821#section-7.7
     //= type=test
@@ -2886,32 +1679,17 @@ mod tests {
     //# MTUs that are smaller than permitted by the IP specifications.
     fn renewed_full_stop_resets_to_the_initial_low_then_halves() {
         for ipv4 in [true, false] {
-            let config = PmtudConfig {
-                initial_search_low: (!ipv4).then_some(1400),
-                ..PmtudConfig::new(1500)
-            };
-            let mut p = Pmtud::new(config, 1500, ipv4, 600_000_000).unwrap();
+            let mut p = Pmtud::new(PmtudConfig { initial_search_low: (!ipv4).then_some(1400), ..PmtudConfig::new(1500) }, 1500, ipv4, 600_000_000).unwrap();
             let (initial, halved, next) = if ipv4 { (1024, 512, 256) } else { (1400, 1280, 1280) };
             let head = Seq(u32::MAX - 600);
-            assert_eq!(
-                full_stop(&mut p, head, 1..=4, 100),
-                [(1500, initial), (1500, initial), (initial, initial), (halved, halved)]
-            );
+            assert_eq!(full_stop(&mut p, head, 1..=4, 100), [(1500, initial), (1500, initial), (initial, initial), (halved, halved)]);
             let head = deliver(&mut p, head, halved, 200);
             assert_eq!((p.info.current_mtu, p.info.search_low), (halved, halved));
-            assert_eq!(
-                full_stop(&mut p, head, 1..=5, 300),
-                [(halved, halved), (halved, halved), (initial, initial), (halved, halved), (next, next)]
-            );
-            assert_eq!(p.deadline, Some(305 + 5000));
-            assert!(p.probe.is_none() && p.verification.is_none());
+            assert_eq!(full_stop(&mut p, head, 1..=5, 300), [(halved, halved), (halved, halved), (initial, initial), (halved, halved), (next, next)]);
+            assert!(p.deadline == Some(5305) && p.probe.is_none() && p.verification.is_none());
         }
     }
 
-    // The first action of a run and the halving floor are unchanged: IPv4
-    // halves to 68, IPv6 stays at 1280. A run whose third timeout found
-    // discovery disabled takes its first action at the first eligible later
-    // timeout instead of halving.
     #[test]
     //= https://www.rfc-editor.org/rfc/rfc4821#section-7.7
     //= type=test
@@ -2925,15 +1703,9 @@ mod tests {
     //# MTUs that are smaller than permitted by the IP specifications.
     fn first_fallback_and_family_floor_are_unchanged() {
         let mut p = state(true);
-        assert_eq!(
-            full_stop(&mut p, Seq(0), 1..=8, 100),
-            [(1500, 1024), (1500, 1024), (1024, 1024), (512, 512), (256, 256), (128, 128), (68, 68), (68, 68)]
-        );
+        assert_eq!(full_stop(&mut p, Seq(0), 1..=8, 100), [(1500, 1024), (1500, 1024), (1024, 1024), (512, 512), (256, 256), (128, 128), (68, 68), (68, 68)]);
         let mut p = state(false);
-        assert_eq!(
-            full_stop(&mut p, Seq(0), 1..=5, 100),
-            [(1500, 1280), (1500, 1280), (1280, 1280), (1280, 1280), (1280, 1280)]
-        );
+        assert_eq!(full_stop(&mut p, Seq(0), 1..=5, 100), [(1500, 1280), (1500, 1280), (1280, 1280), (1280, 1280), (1280, 1280)]);
         let mut p = state(true);
         p.set_discovery_disabled(true);
         assert_eq!(full_stop(&mut p, Seq(0), 1..=3, 100), [(1500, 1024); 3]);
@@ -2941,10 +1713,6 @@ mod tests {
         assert_eq!(full_stop(&mut p, Seq(0), 4..=5, 100), [(1024, 1024), (512, 512)]);
     }
 
-    // Accepted PTB authority bounds the reset after its hold expired (which
-    // forgets the PTB's search ceiling), including a report that changed no
-    // estimate because loss inference was already lower; a larger
-    // acknowledged probe or an authorized path replacement releases it.
     #[test]
     //= https://www.rfc-editor.org/rfc/rfc4821#section-7.7
     //= type=test
@@ -2958,36 +1726,20 @@ mod tests {
     //# MTUs that are smaller than permitted by the IP specifications.
     fn reset_is_clipped_by_accepted_ptb_authority_past_its_hold() {
         let mut p = state(true);
-        p.sent(Seq(0), Seq(1460), 1500, 20, false);
-        assert_eq!(
-            p.legacy_report(10, Seq(0), 1500, 20, 768).feedback,
-            PmtuFeedback::Decreased { mtu: 768 }
-        );
-        p.tick(600_000_010);
-        assert_eq!(p.info.search_high, 1500);
+        send(&mut p, Seq(0), Seq(1460), 1500, 20);
+        assert_eq!(p.legacy_report(10, Seq(0), 1500, 20, 768).feedback, PmtuFeedback::Decreased { mtu: 768 });
+        p.tick(600_000_010); assert_eq!(p.info.search_high, 1500);
         let head = deliver(&mut p, Seq(1460), 768, 600_000_020);
-        assert_eq!(
-            full_stop(&mut p, head, 1..=4, 600_000_100),
-            [(768, 768), (768, 768), (768, 768), (384, 384)]
-        );
-        // Validated growth past the PTB releases it.
+        assert_eq!(full_stop(&mut p, head, 1..=4, 600_000_100), [(768, 768), (768, 768), (768, 768), (384, 384)]);
         let head = deliver(&mut p, head, 384, 600_010_000);
-        p.start_probe(head, 1160, 3000, 1200);
-        p.sent(head, head.wrapping_add(1160), 1200, 20, false);
-        p.ack(head.wrapping_add(1160), 600_010_100, 1000, 1000);
-        assert_eq!((p.info.current_mtu, p.info.search_low), (1200, 1200));
-        let head = head.wrapping_add(1160);
-        assert_eq!(full_stop(&mut p, head, 3..=3, 600_020_000), [(1024, 1024)]);
+        p.start_probe(head, 1160, 3000, 1200); send(&mut p, head, head.wrapping_add(1160), 1200, 20); ack(&mut p, head.wrapping_add(1160), 600_010_100);
+        assert_eq!(((p.info.current_mtu, p.info.search_low), full_stop(&mut p, head.wrapping_add(1160), 3..=3, 600_020_000)), ((1200, 1200), alloc::vec![(1024, 1024)]));
 
-        // A report at or above the loss-inferred estimate is drop advice
-        // only, yet still bounds the renewed reset.
         let mut p = state(true);
-        p.sent(Seq(0), Seq(1460), 1500, 20, false);
-        assert_eq!(full_stop(&mut p, Seq(0), 1..=4, 100)[3], (512, 512));
-        assert_eq!(p.legacy_report(110, Seq(0), 1500, 20, 1006).feedback, PmtuFeedback::Unchanged);
+        send(&mut p, Seq(0), Seq(1460), 1500, 20);
+        assert!(full_stop(&mut p, Seq(0), 1..=4, 100)[3] == (512, 512) && p.legacy_report(110, Seq(0), 1500, 20, 1006).feedback == PmtuFeedback::Unchanged);
         let head = deliver(&mut p, Seq(0), 512, 200);
         assert_eq!(full_stop(&mut p, head, 1..=4, 300)[2..], [(1006, 1006), (503, 503)]);
-        // Path replacement releases every accepted PTB.
         p.replace_network_authority();
         let head = deliver(&mut p, head, 512, 350);
         assert_eq!(full_stop(&mut p, head, 1..=4, 400)[2..], [(1024, 1024), (512, 512)]);
@@ -2995,8 +1747,6 @@ mod tests {
         assert_eq!(full_stop(&mut p, head, 3..=3, 600), [(1024, 1024)]);
     }
 
-    // A managed path's shared estimate bounds the reset; its growth within
-    // the incarnation (confirmed delivery) releases a smaller accepted PTB.
     #[test]
     fn reset_is_clipped_by_the_shared_estimate() {
         let mut p = state(true);
@@ -3005,30 +1755,18 @@ mod tests {
         let head = deliver(&mut p, Seq(0), 512, 200);
         p.set_shared_estimate(Some(900));
         assert_eq!(full_stop(&mut p, head, 1..=3, 300)[2], (900, 900));
-        p.sent(head, head.wrapping_add(860), 900, 20, false);
-        assert_eq!(
-            p.legacy_report(400, head, 900, 20, 768).feedback,
-            PmtuFeedback::Decreased { mtu: 768 }
-        );
-        p.tick(600_000_400);
-        p.set_shared_estimate(Some(768));
-        p.set_shared_estimate(Some(1500));
+        send(&mut p, head, head.wrapping_add(860), 900, 20);
+        assert_eq!(p.legacy_report(400, head, 900, 20, 768).feedback, PmtuFeedback::Decreased { mtu: 768 });
+        p.tick(600_000_400); p.set_shared_estimate(Some(768)); p.set_shared_estimate(Some(1500));
         let head = deliver(&mut p, head, 768, 600_000_500);
         assert_eq!(full_stop(&mut p, head, 1..=3, 600_000_600)[2], (1024, 1024));
     }
 
     #[test]
     fn option_pmtud_is_pointer_sized_and_new_handles_allocation_failure() {
-        assert_eq!(
-            core::mem::size_of::<Option<Pmtud>>(),
-            core::mem::size_of::<usize>()
-        );
+        assert_eq!(core::mem::size_of::<Option<Pmtud>>(), core::mem::size_of::<usize>());
         assert!(core::mem::size_of::<DiscoveryState>() > 1024);
-
-        let result = crate::allocation_tests::fail_after(0, || {
-            Pmtud::new(PmtudConfig::new(1500), 1500, true, 600_000_000)
-        });
-        assert_eq!(result.unwrap_err(), Error::NoMemory);
+        assert_eq!(crate::allocation_tests::fail_after(0, || Pmtud::new(PmtudConfig::new(1500), 1500, true, 600_000_000)).unwrap_err(), Error::NoMemory);
     }
 }
 

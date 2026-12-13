@@ -18,34 +18,33 @@ impl Window {
         out
     }
     fn byte_at(&self, seq: Seq) -> Option<u8> { self.queue.byte_at(seq) }
+    fn rx(&mut self, seq: Seq, payload: &[u8]) -> ReceiveOutcome {
+        if let Some(first) = self.sack_blocks(4)[0] { self.commit_sack(first); }
+        self.commit_report();
+        self.record_duplicate(seq, payload.len());
+        let behind = self.next().distance_from(seq);
+        let skip = if behind < 1 << 31 { (behind as usize).min(payload.len()) } else { 0 };
+        self.insert(seq.wrapping_add(skip as u32), &payload[skip..], false)
+    }
 }
 
-fn held(recv: &Window) -> usize {
-    (0..recv.capacity).filter(|&o| recv.byte_at(recv.read_base.wrapping_add(o as u32)).is_some()).count()
-}
+fn held(r: &Window) -> usize { (0..r.capacity).filter(|&o| r.byte_at(r.read_base.wrapping_add(o as u32)).is_some()).count() }
 
-fn assert_ranges(recv: &Window) {
-    recv.debug_check();
-    let (mut exp, mut o) = (Vec::new(), recv.readable());
-    let has = |o: usize| recv.byte_at(recv.read_base.wrapping_add(o as u32)).is_some();
-    while o < recv.capacity {
+fn assert_ranges(r: &Window) {
+    r.debug_check();
+    let (mut exp, mut o) = (Vec::new(), r.readable());
+    let has = |o: usize| r.byte_at(r.read_base.wrapping_add(o as u32)).is_some();
+    while o < r.capacity {
         if !has(o) { o += 1; continue; }
         let s = o;
-        while o < recv.capacity && has(o) { o += 1; }
-        exp.push((recv.read_base.wrapping_add(s as u32), recv.read_base.wrapping_add(o as u32)));
+        while o < r.capacity && has(o) { o += 1; }
+        exp.push((r.read_base.wrapping_add(s as u32), r.read_base.wrapping_add(o as u32)));
     }
-    for &(l, r) in &exp { assert_eq!((recv.block_at(l), recv.block_at(r.wrapping_add(u32::MAX))), (Some((l, r)), Some((l, r)))); }
-    assert!(recv.occupied() == held(recv) && recv.has_sack_blocks() == (recv.dsack.is_some() || !exp.is_empty()) && recv.has_sack_blocks() == recv.sack_blocks(1)[0].is_some());
+    for &(l, u) in &exp { assert_eq!((r.block_at(l), r.block_at(u.wrapping_add(u32::MAX))), (Some((l, u)), Some((l, u)))); }
+    assert!(r.occupied() == held(r) && r.has_sack_blocks() == (r.dsack.is_some() || !exp.is_empty()) && r.has_sack_blocks() == r.sack_blocks(1)[0].is_some());
 }
 
-fn receive_packet(recv: &mut Window, seq: Seq, payload: &[u8]) -> ReceiveOutcome {
-    if let Some(first) = recv.sack_blocks(4)[0] { recv.commit_sack(first); }
-    recv.commit_report();
-    recv.record_duplicate(seq, payload.len());
-    let behind = recv.next().distance_from(seq);
-    let skip = if behind < 1 << 31 { (behind as usize).min(payload.len()) } else { 0 };
-    recv.insert(seq.wrapping_add(skip as u32), &payload[skip..], false)
-}
+fn blk(start: Seq, l: u32, u: u32) -> Option<(u32, u32)> { Some((start.wrapping_add(l).0, start.wrapping_add(u).0)) }
 
 #[test]
 fn merged_report_history_empty_in_order_and_clear() {
@@ -62,18 +61,15 @@ fn merged_report_history_empty_in_order_and_clear() {
             assert_eq!((r.sack_blocks(limit), r.reported), (bridge, hist));
             r.commit_sack(bridge[0].unwrap()); r.commit_report();
             r.insert(start.wrapping_add(110), b"x", false);
-            let blk = |l, u| Some((start.wrapping_add(l).0, start.wrapping_add(u).0));
             let rep = r.sack_blocks(limit);
-            assert_eq!((&rep[..3], rep[3]), (&[blk(110, 111), blk(49, 91), blk(30, 31)][..], if limit == 4 { blk(10, 11) } else { None }));
+            assert_eq!((&rep[..3], rep[3]), (&[blk(start, 110, 111), blk(start, 49, 91), blk(start, 30, 31)][..], (limit == 4).then(|| blk(start, 10, 11)).flatten()));
         }
     }
-    let start = Seq(u32::MAX - 1);
+    let (start, mut out) = (Seq(u32::MAX - 1), [0; 3]);
     let mut r = Window::new(start, 8 * 1024 * 1024);
     assert_eq!((held(&r), r.out_of_order_end(), r.sack_blocks(4)), (0, None, [None; 4]));
     r.insert(start, b"abc", false);
-    assert_eq!((r.byte_at(start.wrapping_add(2)), held(&r), r.out_of_order_end()), (Some(b'c'), 3, None));
-    assert!(r.insert(start.wrapping_add(3), &[], true).fin);
-    let mut out = [0; 3];
+    assert!(r.byte_at(start.wrapping_add(2)) == Some(b'c') && held(&r) == 3 && r.out_of_order_end().is_none() && r.insert(start.wrapping_add(3), &[], true).fin);
     assert_eq!((r.read(&mut out), out, r.find_pending(r.read)), (3, *b"abc", None));
 
     let mut r = Window::new(start, 64);
@@ -87,8 +83,7 @@ fn merged_report_history_empty_in_order_and_clear() {
         r.insert_with_push(s.wrapping_add(5), b"old", true, true); r.record_duplicate(s.wrapping_add(5), 3);
         if complete { r.insert(s.wrapping_add(2), b"cde", false); assert!(r.eof()); }
         r.clear();
-        assert_eq!((r.storage(), r.rmem(), held(&r), r.fin_sequence, r.sack_blocks(4)), (0, 0, 0, None, [None; 4]));
-        assert!(!r.has_data() && !r.eof() && !r.take_push());
+        assert!((r.storage(), r.rmem(), held(&r), r.fin_sequence, r.sack_blocks(4)) == (0, 0, 0, None, [None; 4]) && !r.has_data() && !r.eof() && !r.take_push());
         r.reset_start(Seq(100)).unwrap();
         let mut out = [0xaa; 17];
         assert_eq!((r.read(&mut out), r.insert(Seq(100), b"new", false).new_bytes, r.take_push()), (0, 3, false));
@@ -167,17 +162,17 @@ fn sack_rfc2018_examples_repeat_recent_blocks_and_merge() {
 
     for start in [Seq(0), Seq(u32::MAX - 9), Seq(u32::MAX - 65540)] {
         let mut r = Window::new(start, 70000);
-        for o in [65536, 10, 30, 20, 40] { receive_packet(&mut r, start.wrapping_add(o), b"ab"); assert_ranges(&r); }
-        let blk = |l, u| Some((start.wrapping_add(l).0, start.wrapping_add(u).0));
-        assert_eq!((r.sack_blocks(0), r.sack_blocks(3), r.sack_blocks(99)), ([None; 4], [blk(40, 42), blk(20, 22), blk(30, 32), None], [blk(40, 42), blk(20, 22), blk(30, 32), blk(10, 12)]));
-        receive_packet(&mut r, start.wrapping_add(12), &[b'x'; 18]);
-        assert_eq!(r.sack_blocks(4), [blk(20, 22), blk(10, 32), blk(40, 42), blk(65536, 65538)]);
+        for o in [65536, 10, 30, 20, 40] { r.rx(start.wrapping_add(o), b"ab"); assert_ranges(&r); }
+        let b = |l, u| blk(start, l, u);
+        assert_eq!((r.sack_blocks(0), r.sack_blocks(3), r.sack_blocks(99)), ([None; 4], [b(40, 42), b(20, 22), b(30, 32), None], [b(40, 42), b(20, 22), b(30, 32), b(10, 12)]));
+        r.rx(start.wrapping_add(12), &[b'x'; 18]);
+        assert_eq!(r.sack_blocks(4), [b(20, 22), b(10, 32), b(40, 42), b(65536, 65538)]);
         r.clear_dsack();
-        assert_eq!(r.sack_blocks(4), [blk(10, 32), blk(40, 42), blk(65536, 65538), None]);
-        receive_packet(&mut r, start, &[b'y'; 10]);
-        assert_eq!((r.next(), r.sack_blocks(4), r.read(&mut [0; 32])), (start.wrapping_add(32), [blk(40, 42), blk(65536, 65538), None, None], 32));
-        receive_packet(&mut r, start.wrapping_add(32), &[b'z'; 8]);
-        assert_eq!(r.sack_blocks(4), [blk(65536, 65538), None, None, None]);
+        assert_eq!(r.sack_blocks(4), [b(10, 32), b(40, 42), b(65536, 65538), None]);
+        r.rx(start, &[b'y'; 10]);
+        assert_eq!((r.next(), r.sack_blocks(4), r.read(&mut [0; 32])), (start.wrapping_add(32), [b(40, 42), b(65536, 65538), None, None], 32));
+        r.rx(start.wrapping_add(32), &[b'z'; 8]);
+        assert_eq!(r.sack_blocks(4), [b(65536, 65538), None, None, None]);
         assert_ranges(&r);
     }
 }
@@ -197,23 +192,19 @@ fn sack_rfc2018_examples_repeat_recent_blocks_and_merge() {
 //# the last sequence in the duplicate contiguous sequence.
 fn dsack_raw_prefix_after_read_latest_packet_and_commit() {
     for start in [Seq(100), Seq(u32::MAX - 3)] {
-        let mut r = Window::new(start, 16);
-        receive_packet(&mut r, start, b"abcdefgh");
-        assert_eq!(r.read(&mut [0; 8]), 8);
-        receive_packet(&mut r, start, b"XXXXXXXX");
-        let old = Some((start.0, start.wrapping_add(8).0));
+        let (mut r, mut out) = (Window::new(start, 16), [0; 2]);
+        r.rx(start, b"abcdefgh"); assert_eq!(r.read(&mut [0; 8]), 8);
+        r.rx(start, b"XXXXXXXX");
+        let old = blk(start, 0, 8);
         assert_eq!((r.sack_blocks(4), r.sack_blocks(4)), ([old, None, None, None], [old, None, None, None]));
         r.clear_dsack(); assert_eq!(r.sack_blocks(4), [None; 4]);
-        assert_eq!(receive_packet(&mut r, start.wrapping_add(6), b"XXij").new_bytes, 2);
-        assert_eq!(r.sack_blocks(4)[0], Some((start.wrapping_add(6).0, start.wrapping_add(8).0)));
-        let mut out = [0; 2]; assert_eq!((r.read(&mut out), &out), (2, b"ij"));
-        receive_packet(&mut r, start.wrapping_add(1), b"XX");
-        assert_eq!(r.sack_blocks(1)[0], Some((start.wrapping_add(1).0, start.wrapping_add(3).0)));
-        receive_packet(&mut r, start.wrapping_add(10), b"k"); assert_eq!(r.sack_blocks(4), [None; 4]);
+        assert_eq!((r.rx(start.wrapping_add(6), b"XXij").new_bytes, r.sack_blocks(4)[0]), (2, blk(start, 6, 8)));
+        assert_eq!((r.read(&mut out), &out), (2, b"ij"));
+        r.rx(start.wrapping_add(1), b"XX"); assert_eq!(r.sack_blocks(1)[0], blk(start, 1, 3));
+        r.rx(start.wrapping_add(10), b"k"); assert_eq!(r.sack_blocks(4), [None; 4]);
         r.insert(start.wrapping_add(11), b"", true);
         r.record_duplicate(start.wrapping_add(11), 1); assert_eq!(r.sack_blocks(4), [None; 4]);
-        r.record_duplicate(start.wrapping_add(10), 2);
-        assert_eq!(r.sack_blocks(4)[0], Some((start.wrapping_add(10).0, start.wrapping_add(11).0)));
+        r.record_duplicate(start.wrapping_add(10), 2); assert_eq!(r.sack_blocks(4)[0], blk(start, 10, 11));
         r.record_duplicate(start, 0); assert_eq!(r.sack_blocks(4), [None; 4]);
     }
 }
@@ -242,26 +233,27 @@ fn dsack_raw_prefix_after_read_latest_packet_and_commit() {
 //# sub-segment is reported in the SACK option.
 fn dsack_first_duplicate_region_and_containing_full_range() {
     let mut r = Window::new(Seq(1000), 4000);
-    for (s, b) in [(3500, b'a'), (1500, b'b'), (2500, b'c')] { receive_packet(&mut r, Seq(s), &[b; 500]); }
-    receive_packet(&mut r, Seq(1500), &[b'x'; 1500]);
+    for (s, b) in [(3500, b'a'), (1500, b'b'), (2500, b'c')] { r.rx(Seq(s), &[b; 500]); }
+    r.rx(Seq(1500), &[b'x'; 1500]);
     assert_eq!(r.sack_blocks(3), [Some((1500, 2000)), Some((1500, 3000)), Some((3500, 4000)), None]);
     assert_ranges(&r); r.clear_dsack();
     assert_eq!(r.sack_blocks(4), [Some((1500, 3000)), Some((3500, 4000)), None, None]);
-    receive_packet(&mut r, Seq(1800), &[b'x'; 100]);
-    assert_eq!(r.sack_blocks(4), [Some((1800, 1900)), Some((1500, 3000)), Some((3500, 4000)), None]);
-    receive_packet(&mut r, Seq(1000), &[b'y'; 600]);
-    assert_eq!(r.sack_blocks(4), [Some((1500, 1600)), Some((3500, 4000)), None, None]);
-    receive_packet(&mut r, Seq(2800), &[b'z'; 800]);
+    for (s, n, b, exp) in [
+        (1800, 100, b'x', [Some((1800, 1900)), Some((1500, 3000)), Some((3500, 4000)), None]),
+        (1000, 600, b'y', [Some((1500, 1600)), Some((3500, 4000)), None, None]),
+    ] {
+        r.rx(Seq(s), &alloc::vec![b; n]);
+        assert_eq!(r.sack_blocks(4), exp);
+    }
+    r.rx(Seq(2800), &[b'z'; 800]);
     assert_eq!(r.sack_blocks(4)[0], Some((2800, 3000)));
 
     for start in [Seq(1000), Seq(u32::MAX - 12)] {
         let mut r = Window::new(start, 64);
-        receive_packet(&mut r, start.wrapping_add(10), &[b'x'; 10]);
-        receive_packet(&mut r, start.wrapping_add(12), &[b'x'; 3]);
-        let (cont, dup) = (Some((start.wrapping_add(10).0, start.wrapping_add(20).0)), Some((start.wrapping_add(12).0, start.wrapping_add(15).0)));
+        r.rx(start.wrapping_add(10), &[b'x'; 10]); r.rx(start.wrapping_add(12), &[b'x'; 3]);
+        let (cont, dup) = (blk(start, 10, 20), blk(start, 12, 15));
         assert_eq!((r.sack_blocks(0), r.sack_blocks(1), r.sack_blocks(2)), ([None; 4], [cont, None, None, None], [dup, cont, None, None]));
-        receive_packet(&mut r, start, &[b'y'; 10]);
-        r.record_duplicate(start.wrapping_add(12), 3);
+        r.rx(start, &[b'y'; 10]); r.record_duplicate(start.wrapping_add(12), 3);
         assert_eq!(r.sack_blocks(1), [dup, None, None, None]);
         r.clear_dsack(); assert_eq!(r.sack_blocks(1), [None; 4]);
     }
@@ -271,10 +263,9 @@ fn dsack_first_duplicate_region_and_containing_full_range() {
 fn report_debt_random_insertion_alternating_gaps_and_bounded_recency() {
     let mut r = Window::new(Seq(u32::MAX - 7), 17);
     for _ in 0..8 {
-        let s = r.next();
+        let (s, mut out) = (r.next(), [0; 17]);
         for o in (1..17).step_by(2) { assert_eq!(r.insert(s.wrapping_add(o), b"a", false).new_bytes, 1); }
         r.insert(s, &[b'b'; 17], false);
-        let mut out = [0; 17];
         assert!(r.read(&mut out) == 17 && out.iter().enumerate().all(|(i, &b)| b == if i % 2 == 0 { b'b' } else { b'a' }));
         assert!(r.reported == [None; 4] && r.report_debt <= 17 && r.sack_blocks(4) == [None; 4]);
     }
@@ -283,8 +274,7 @@ fn report_debt_random_insertion_alternating_gaps_and_bounded_recency() {
     assert!(!r.has_pending_report() && r.storage_less_spare() == 0);
 
     for cap in [61, 64, 256] {
-        let start = Seq(u32::MAX - 40);
-        let mut r = Window::new(start, cap);
+        let (start, mut r) = (Seq(u32::MAX - 40), Window::new(Seq(u32::MAX - 40), cap));
         let stream: Vec<u8> = (0..20_000u32).map(|i| (i * 7 + i / 251) as u8).collect();
         let (mut seen, mut rng, mut del, mut out) = (alloc::vec![false; stream.len()], Rng::new(7), Vec::new(), alloc::vec![0; cap]);
         while del.len() < stream.len() {
@@ -296,23 +286,20 @@ fn report_debt_random_insertion_alternating_gaps_and_bounded_recency() {
                 assert_eq!(r.insert_with_push(start.wrapping_add(from as u32), &stream[from..end], false, rng.bool()).new_bytes, fresh);
                 seen[from..end].fill(true);
             }
-            let want = rng.usize(cap + 1);
-            let n = r.read(&mut out[..want]);
+            let n = r.read(&mut out[..rng.usize(cap + 1)]);
             del.extend_from_slice(&out[..n]);
         }
         assert_eq!((del, r.readable()), (stream, 0));
     }
 
     for cap in [64, 255, 256, 8192] {
-        let start = Seq(u32::MAX - 64);
-        let mut r = Window::new(start, cap);
+        let (start, mut r, mut out) = (Seq(u32::MAX - 64), Window::new(Seq(u32::MAX - 64), cap), alloc::vec![0; cap]);
         for o in (1..cap).step_by(2) {
             let res = r.insert_with_push(start.wrapping_add(o as u32), b"a", false, true);
-            assert!(res.new_bytes == 1 && !res.sack_overflow && r.sack_blocks(4)[0] == Some((start.wrapping_add(o as u32).0, start.wrapping_add(o as u32 + 1).0)));
+            assert!(res.new_bytes == 1 && !res.sack_overflow && r.sack_blocks(4)[0] == blk(start, o as u32, o as u32 + 1));
         }
         assert_ranges(&r);
         for o in (0..cap).step_by(2) { assert_eq!(r.insert(start.wrapping_add(o as u32), b"b", false).new_bytes, 1); }
-        let mut out = alloc::vec![0; cap];
         assert!(r.readable() == cap && r.take_push() && r.sack_blocks(4) == [None; 4] && r.read(&mut out) == cap);
         assert!(out.iter().enumerate().all(|(i, &b)| b == if i % 2 == 0 { b'b' } else { b'a' }) && !r.has_data() && r.storage_less_spare() == 0 && r.rmem() == 0);
         let n = r.next(); r.insert(n, b"abc", false); r.read(&mut out[..3]);
@@ -323,8 +310,8 @@ fn report_debt_random_insertion_alternating_gaps_and_bounded_recency() {
     let (mut r, mut rng) = (Window::new(Seq(u32::MAX - 10), 256), Rng::new(1));
     for _ in 0..4000 {
         let s = r.next().wrapping_add(rng.u32(260));
-        receive_packet(&mut r, s, &[b'x'; 3]); assert_ranges(&r);
-        if rng.usize(8) == 0 { let n = r.next(); receive_packet(&mut r, n, b"abc"); r.read(&mut [0; 16]); assert_ranges(&r); }
+        r.rx(s, &[b'x'; 3]); assert_ranges(&r);
+        if rng.usize(8) == 0 { let n = r.next(); r.rx(n, b"abc"); r.read(&mut [0; 16]); assert_ranges(&r); }
     }
 }
 
@@ -334,7 +321,7 @@ fn report_debt_random_insertion_alternating_gaps_and_bounded_recency() {
 //# If a segment's contents straddle the boundary between old and new, only the new
 //# parts are processed.
 fn wraps_trims_overlaps_and_reuses_read_credit() {
-    let start = Seq(u32::MAX - 2);
+    let (start, mut out) = (Seq(u32::MAX - 2), [0; 8]);
     let mut r = Window::new(start, 6);
     let o = r.insert(start.wrapping_add(2), b"cdefgh", false);
     assert!(o.new_bytes == 4 && o.out_of_order && !o.advanced);
@@ -346,11 +333,8 @@ fn wraps_trims_overlaps_and_reuses_read_credit() {
     let o = r.insert(start.wrapping_add(u32::MAX), b"!abXYZ", false);
     assert!(o.new_bytes == 2 && o.advanced && (r.next(), r.right_edge()) == (Seq(3), Seq(3)));
     assert_eq!((r.insert(start, b"XXXXXX", false).new_bytes, r.insert(r.right_edge(), b"g", false).new_bytes), (0, 0));
-    let mut out = [0; 8];
-    assert_eq!(r.read(&mut out[..2]), 2);
-    assert_eq!((&out[..2], r.next(), r.right_edge(), r.insert(Seq(3), b"ghi", false).new_bytes), (&b"ab"[..], Seq(3), Seq(5), 2));
-    assert_eq!(r.read(&mut out), 6);
-    assert!(&out[..6] == b"cdefgh" && r.read(&mut out) == 0 && (r.next(), held(&r)) == (Seq(5), 0));
+    assert_eq!((r.read(&mut out[..2]), &out[..2], r.next(), r.right_edge(), r.insert(Seq(3), b"ghi", false).new_bytes), (2, &b"ab"[..], Seq(3), Seq(5), 2));
+    assert!(r.read(&mut out) == 6 && &out[..6] == b"cdefgh" && r.read(&mut out) == 0 && (r.next(), held(&r)) == (Seq(5), 0));
 }
 
 #[test]
@@ -359,7 +343,7 @@ fn wraps_trims_overlaps_and_reuses_read_credit() {
 //# while the FIN is considered to occur after the last actual data octet in a segment
 //# in which it occurs.
 fn pending_fin_waits_for_gap_and_only_consumes_once() {
-    let mut r = Window::new(Seq(u32::MAX - 1), 8);
+    let (mut r, mut out) = (Window::new(Seq(u32::MAX - 1), 8), [0; 8]);
     let p = r.insert(Seq(0), b"cd", true);
     assert!(p.new_bytes == 2 && p.out_of_order && !p.fin && !p.advanced && r.fin_sequence == Some(Seq(2)));
     assert!(!r.insert(Seq(2), b"", true).fin && r.insert(Seq(2), b"ignored", false).new_bytes == 0);
@@ -371,7 +355,6 @@ fn pending_fin_waits_for_gap_and_only_consumes_once() {
     //= type=test
     //# one and only one copy of the control will be acted upon
     assert!(!dup.fin && !dup.advanced && r.insert(Seq(3), b"x", true).new_bytes == 0);
-    let mut out = [0; 8];
     assert!(r.read(&mut out[..1]) == 1 && out[0] == b'a' && r.read(&mut out) == 3 && &out[..3] == b"bcd" && r.next() == Seq(3) && r.eof() && r.reset_start(Seq(100)).is_err());
 
     let mut r = Window::new(Seq(u32::MAX - 1), 8);
@@ -405,8 +388,8 @@ fn capacity_wrap_peek_reset_and_push_bounds() {
     r.insert(Seq(10), b"ab", false); assert!(r.read(&mut [0; 4]) == 4 && !r.has_data() && r.storage_less_spare() == 0 && r.reset_start(Seq(20)).is_ok());
 
     let mut r = Window::new(Seq(0), 2); assert_eq!(r.reset_start(Seq(10)), Ok(()));
-    let o = r.insert(Seq(42), b"", false); assert!(o.new_bytes == 0 && !o.advanced && !o.fin && !o.out_of_order);
-    let rej = r.insert(Seq(42), b"x", false); assert!(rej.out_of_order && rej.new_bytes == 0);
+    let (o, rej) = (r.insert(Seq(42), b"", false), r.insert(Seq(42), b"x", false));
+    assert!((o.new_bytes, o.advanced, o.fin, o.out_of_order, rej.out_of_order, rej.new_bytes) == (0, false, false, false, true, 0));
     r.insert(Seq(11), b"b", false); assert!(r.reset_start(Seq(20)).is_err());
     r.insert(Seq(10), b"a", false); assert!(r.reset_start(Seq(20)).is_err() && r.read(&mut []) == 0 && r.read(&mut [0; 2]) == 2 && r.reset_start(Seq(20)).is_ok());
     r.insert(Seq(21), b"", true); assert!(r.reset_start(Seq(30)).is_err());
@@ -414,10 +397,9 @@ fn capacity_wrap_peek_reset_and_push_bounds() {
     assert!(o.fin && o.advanced && !o.out_of_order && r.next() == Seq(8) && r.read(&mut [0]) == 0);
 
     for cap in (1..=9).chain([15, 17, 63, 65, 70, 127, 129]) {
-        let mut r = Window::new(Seq(u32::MAX - 3), cap);
-        let (pay, mut out) = ((0..cap).map(|i| i as u8).collect::<Vec<_>>(), alloc::vec![0; cap]);
+        let (mut r, pay, mut out) = (Window::new(Seq(u32::MAX - 3), cap), (0..cap).map(|i| i as u8).collect::<Vec<_>>(), alloc::vec![0; cap]);
         for _ in 0..3 {
-            let s = r.next(); let last = s.wrapping_add(cap as u32 - 1);
+            let (s, last) = (r.next(), r.next().wrapping_add(cap as u32 - 1));
             r.insert_with_push(last, &pay[cap - 1..], false, true);
             assert_eq!(r.insert_with_push(last, b"!", false, true).new_bytes, 0);
             r.insert(s, &pay, false);
@@ -427,7 +409,7 @@ fn capacity_wrap_peek_reset_and_push_bounds() {
             let n = r.next();
             assert!(r.insert(n, b"z", false).new_bytes == 1 && !r.take_push() && r.read(&mut out) == cap && &out[..cap - 1] == &pay[1..] && out[cap - 1] == b'z' && r.storage_less_spare() == 0);
         }
-        let s = r.next(); let fin = s.wrapping_add(cap as u32 - 1);
+        let (s, fin) = (r.next(), r.next().wrapping_add(cap as u32 - 1));
         r.insert(fin, b"", true); r.insert_with_push(s, &pay[..cap - 1], false, true);
         assert!(r.eof() && r.next() == fin.wrapping_add(1) && r.read(&mut out) == cap - 1 && &out[..cap - 1] == &pay[..cap - 1] && r.storage_less_spare() == 0);
     }
@@ -459,25 +441,25 @@ fn capacity_wrap_peek_reset_and_push_bounds() {
 //# the PUSH flag in the interface (MAY-17), but it is not required
 fn duplicate_out_of_order_text_can_introduce_push() {
     for start in [Seq(100), Seq(u32::MAX - 3)] {
-        let mut r = Window::new(start, 8);
+        let (mut r, mut out) = (Window::new(start, 8), [0; 8]);
         r.insert_with_push(start.wrapping_add(4), b"efgh", false, false);
         assert!(r.insert_with_push(start.wrapping_add(4), b"efgh", false, true).new_bytes == 0 && !r.take_push());
-        r.insert_with_push(start, b"abcd", false, false);
-        assert!(r.take_push() && !r.take_push());
+        r.insert_with_push(start, b"abcd", false, false); assert!(r.take_push() && !r.take_push());
         r.insert_with_push(start.wrapping_add(4), b"efgh", false, true);
-        let mut out = [0; 8];
         assert!(!r.take_push() && r.read(&mut out) == 8 && &out == b"abcdefgh");
         r.insert_with_push(start.wrapping_add(4), b"efgh", false, true);
         r.insert_with_push(r.next(), b"", false, true);
         assert!(!r.take_push() && r.storage_less_spare() == 0);
     }
-    let mut r = Window::new(Seq(100), 8);
-    r.insert(Seq(104), b"efgh", false); r.insert_with_push(Seq(104), b"efghi", false, true);
-    r.insert_with_push(Seq(106), b"", true, true); r.insert(Seq(100), b"abcd", false);
-    assert!(r.fin_sequence.is_none() && !r.take_push() && r.read(&mut [0; 8]) == 8);
-
-    let mut r = Window::new(Seq(100), 8);
-    r.insert(Seq(104), b"ef", true); r.insert_with_push(Seq(104), b"efgh", false, true);
-    r.insert(Seq(100), b"abcd", false);
-    assert!(r.fin_sequence == Some(Seq(106)) && !r.take_push() && r.eof() && r.read(&mut [0; 8]) == 6);
+    for (tail, fin, extra, exp_fin, exp_len) in [
+        (&b"efgh"[..], false, true, None, 8),
+        (b"ef", true, false, Some(Seq(106)), 6),
+    ] {
+        let mut r = Window::new(Seq(100), 8);
+        r.insert(Seq(104), tail, fin);
+        r.insert_with_push(Seq(104), if extra { b"efghi" } else { b"efgh" }, false, true);
+        if extra { r.insert_with_push(Seq(106), b"", true, true); }
+        r.insert(Seq(100), b"abcd", false);
+        assert!(r.fin_sequence == exp_fin && !r.take_push() && r.eof() == fin && r.read(&mut [0; 8]) == exp_len);
+    }
 }
