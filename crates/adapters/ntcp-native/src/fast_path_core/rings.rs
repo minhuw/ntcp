@@ -276,11 +276,6 @@ pub(crate) struct FastPathRetxRing {
 }
 
 impl FastPathRetxRing {
-    #[cfg(test)]
-    pub(crate) fn try_new() -> Result<Self, AllocError> {
-        Self::try_new_with_capacity(FAST_PATH_RETX_INIT_SLOTS, FAST_PATH_RETX_MAX_SLOTS)
-    }
-
     pub(crate) fn try_new_with_capacity(init_slots: usize, max_slots: usize) -> Result<Self, AllocError> {
         if !init_slots.is_power_of_two()
             || !max_slots.is_power_of_two()

@@ -28,7 +28,7 @@ pub use ntcp::{
 pub use ntcp_host::{IcmpOutputCounters, IcmpRateLimits, ReassemblyCounters};
 pub use fast_path::{
     FAST_PATH_RETX_SLOT_BYTES, FAST_PATH_RETX_SLOTS, FAST_PATH_TX_AUTO_FLUSH_THRESHOLD,
-    FastPathConnState, FastPathDriveSummary, FastPathReadyEvent, FastPathStats,
+    FastPathStats,
 };
 pub use shared::{SharedNeighborLimits, SharedNeighbors};
 pub use types::*;
@@ -1846,7 +1846,6 @@ impl<P: PacketIo> Network<P> {
             debug_assert_eq!(fp.delack_ring.live_count(), 0);
             debug_assert!(fp.unsent_tx_conns.is_empty());
             debug_assert!(fp.pending_imm_acks.is_empty());
-            debug_assert!(fp.pending_tx_spill.is_empty());
             debug_assert!(fp.handoff.is_empty());
             debug_assert!(!fp.egress_valid);
         }
@@ -2259,7 +2258,6 @@ impl<P: PacketIo> Network<P> {
             ));
         }
         c.record = Some(key);
-        self.bind_fast_path_conn_record(id.slot, id.generation, key);
         Ok(())
     }
     pub fn connection_info(&self, id: ConnId) -> Result<ConnectionInfo> {

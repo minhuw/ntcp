@@ -3384,7 +3384,6 @@ impl<P: PacketIo> Network<P> {
         self.fast_path_state_unsynced(cs)
             || fast_path.is_handoff_pending(cs)
             || fast_path.conn_has_unsent_tx(cs)
-            || fast_path.has_pending_tx_spill(cs)
     }
     // `fragment`: a member of shared flows keyed the packet as a fragment.
     // `held`: the frame `frame` lies in, if the backend handed one over.
