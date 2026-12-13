@@ -100,6 +100,11 @@ const DELIVERY_END: u8 = 1 << 3;
 const DIAGNOSTIC_RETRY: u8 = 1 << 4;
 const DIAGNOSTIC_LOST: u8 = 1 << 5;
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum Ptb { #[default] None, All, Some }
+
+const PTB_SOME_SPANS: usize = 8;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Interval {
     start: Seq,
@@ -122,6 +127,7 @@ struct Interval {
     needs_retransmit: bool,
     meta_flags: u8,
     stats_flags: u8,
+    ptb: Ptb,
 }
 
 const _: () = {
@@ -222,6 +228,7 @@ impl Interval {
             retransmitted: false, delivered: false, sacked: false,
             original_lost: false, needs_retransmit: false,
             meta_flags, stats_flags: if committed { DELIVERY_END } else { 0 },
+            ptb: Ptb::None,
         }
     }
 }
@@ -316,6 +323,7 @@ struct Tally {
     pipe: u32,
     short: u32,
     lost: u32,
+    ptb_lost: u32,
     packets: Counts,
     units: Counts,
 }
@@ -325,6 +333,7 @@ impl Tally {
         self.pipe = self.pipe - before.pipe + after.pipe;
         self.short = self.short - before.short + after.short;
         self.lost = self.lost - before.lost + after.lost;
+        self.ptb_lost = self.ptb_lost - before.ptb_lost + after.ptb_lost;
         self.packets.apply(before.packets, after.packets);
         self.units.apply(before.units, after.units);
     }
@@ -419,8 +428,11 @@ pub(crate) struct Rack {
     multiplier: u128,
     timebase: CallerTimebase,
     pub(crate) reordering_events: u64,
+    ptb_some_len: usize,
+    ptb_some: [(Seq, Seq); PTB_SOME_SPANS],
     pub(crate) reordering: u32,
     reordering_seen: bool,
+    ptb_some_all: bool,
     persist: u8,
     super_extra: u32,
 }
@@ -591,6 +603,7 @@ impl Rack {
             deadline: None, ack_sample: None, delivered_segments: 0,
             delivered_segments_valid: true, tally: Tally::default(), short_mss: 0,
             dirty: [(Seq(0), Seq(0)); DIRTY], dirty_len: 0, rescan: false, super_extra: 0,
+            ptb_some: [(Seq(0), Seq(0)); PTB_SOME_SPANS], ptb_some_len: 0, ptb_some_all: false,
         })
     }
 
@@ -812,6 +825,8 @@ impl Rack {
         self.super_extra = 0;
         self.tally = Tally::default();
         self.dirty_len = 0;
+        self.ptb_some_len = 0;
+        self.ptb_some_all = false;
         self.departure.clear();
     }
 
@@ -829,6 +844,7 @@ impl Rack {
             || r.retransmitted || r.sacked || r.original_lost || r.needs_retransmit || r.delivered
             || r.original_retransmitted() || r.loss_response_pending()
             || !r.departure_committed() || !r.timestamp_eligible()
+            || r.ptb != Ptb::None
             || r.successful_retries != 0
             || r.stats_flags & (PACKET_DELIVERED | PACKET_INCLUDES_FIN | SYN_PAYLOAD | DIAGNOSTIC_RETRY | DIAGNOSTIC_LOST) != 0
             || r.start != r.original_wire_start || r.end != r.original_wire_end
@@ -856,6 +872,7 @@ impl Rack {
                     && self.tally.packets.lost == 0
                     && self.tally.packets.retransmitted == 0
                     && self.tally.lost == 0
+                    && self.tally.ptb_lost == 0
                     && u64::from(flight_bytes)
                         <= (self.intervals.len() as u64).saturating_mul(u64::from(if allow_gso {
                             max_payload_per_flight
@@ -1112,6 +1129,7 @@ impl Rack {
             pipe: if !r.sacked && !r.needs_retransmit { len } else { 0 },
             short: self.short_count(r),
             lost: if lost { u32::from(r.gso_segs) } else { 0 },
+            ptb_lost: if lost && r.ptb == Ptb::All { len } else { 0 },
             ..Tally::default()
         }
     }
@@ -1212,6 +1230,8 @@ impl Rack {
             self.intervals.remove_prefix(count);
             self.super_extra = 0;
             self.tally = Tally::default();
+            self.ptb_some_len = 0;
+            self.ptb_some_all = false;
             return;
         }
         if self.intervals.originals >= count && !self.same_packet(count - 1, count) {
@@ -1500,7 +1520,7 @@ impl Rack {
         }
         let r = &self.intervals[first];
         !r.sacked && !r.original_lost && !r.retransmitted && !r.original_retransmitted()
-            && !r.delivered && !r.needs_retransmit && r.stats_flags == 0
+            && !r.delivered && !r.needs_retransmit && r.stats_flags == 0 && r.ptb == Ptb::None
             && (first == 0 || start.after(r.start) || self.intervals[first - 1].stats_flag(DELIVERY_END) || self.intervals[first - 1].end == start)
     }
 
@@ -1610,7 +1630,7 @@ impl Rack {
                     && (selection.start, selection.end) == (start, end)
                     && previous.is_none_or(|r| r.end == start && r.sent <= now)
                     && !tail.delivered && !tail.retransmitted && !tail.original_retransmitted()
-                    && !tail.needs_retransmit && tail.stats_flags == 0;
+                    && !tail.needs_retransmit && tail.stats_flags == 0 && tail.ptb == Ptb::None;
                 self.commit_tail_original(index, selection, start, end, 1, 0, now, extend);
                 return true;
             }
@@ -2031,7 +2051,7 @@ impl Rack {
                 let first_k = start.distance_from(r.start).div_ceil(sz);
                 if first_k < u32::from(r.gso_segs) {
                     let edge = r.start.wrapping_add(first_k * sz);
-                    if !edge.after(end) { debug_assert!(self.split(edge)); }
+                    if !edge.after(end) { let ok = self.split(edge); debug_assert!(ok); }
                 }
             }
         }
@@ -2042,7 +2062,7 @@ impl Rack {
                 let last_k = end.distance_from(r.start) / sz;
                 if last_k > 0 {
                     let edge = r.start.wrapping_add(last_k * sz);
-                    if !start.after(edge) { debug_assert!(self.split(edge)); }
+                    if !start.after(edge) { let ok = self.split(edge); debug_assert!(ok); }
                 }
             }
         }
@@ -2570,7 +2590,7 @@ impl Rack {
         let r = &self.intervals[i];
         let at_end = if r.is_super() {
             let (offset, size) = (edge.distance_from(r.start), u32::from(r.gso_size));
-            if offset % size == 0 { debug_assert!(self.split(edge)); return; }
+            if offset % size == 0 { let ok = self.split(edge); debug_assert!(ok); return; }
             let seg_idx = offset / size;
             (i == self.locate(ack) && seg_idx == 0) || (i + 1 == self.intervals.len() && seg_idx + 1 == u32::from(r.gso_segs))
         } else {
@@ -2581,7 +2601,8 @@ impl Rack {
             self.split_refusals = self.split_refusals.saturating_add(1);
             return;
         }
-        debug_assert!(self.split(edge));
+        let ok = self.split(edge);
+        debug_assert!(ok);
     }
 
     fn newly_covered(&self, i: usize, input: &AckInput) -> bool {
@@ -2738,7 +2759,8 @@ impl Rack {
                 if r.is_super() && !sent_after(latest, (r.sent, r.end)) {
                     let size = u32::from(r.gso_size);
                     let edge = r.start.wrapping_add(((latest.1.distance_from(r.start) - 1) / size) * size);
-                    debug_assert!(self.split(edge));
+                    let ok = self.split(edge);
+                    debug_assert!(ok);
                 }
                 let r = &self.intervals[i];
                 retransmission_lost |= r.retransmitted && r.loss_response_pending();
@@ -2771,7 +2793,8 @@ impl Rack {
             && head.is_super() && head.start == ack
             && now < head.sent.saturating_add(self.rtt).saturating_add(window)
         {
-            debug_assert!(self.split(head.first_seg_end()));
+            let ok = self.split(head.first_seg_end());
+            debug_assert!(ok);
         }
         for r in self.intervals.iter_mut() {
             (r.sacked, r.delivered) = (false, false);
@@ -2788,7 +2811,8 @@ impl Rack {
     pub(crate) fn mark_head_lost(&mut self) {
         self.settle();
         if let Some(head) = self.intervals.first() && head.is_super() {
-            debug_assert!(self.split(head.first_seg_end()));
+            let ok = self.split(head.first_seg_end());
+            debug_assert!(ok);
         }
         if let Some(end) = self.intervals.first().map(|r| r.original_wire_end) {
             let count = self.intervals.iter().take_while(|r| r.original_wire_end == end).count();
@@ -2812,7 +2836,8 @@ impl Rack {
                     while k < u32::from(r.gso_segs) && scoreboard.is_lost(r.start.wrapping_add(k * size), mss) {
                         k += 1;
                     }
-                    debug_assert!(self.split(r.start.wrapping_add(k * size)));
+                    let ok = self.split(r.start.wrapping_add(k * size));
+                    debug_assert!(ok);
                 }
                 newly_lost |= !self.intervals[i].needs_retransmit;
                 self.edit(i, i + 1, |s| Self::mark_lost_entry(&mut s.intervals[i]));
@@ -2871,6 +2896,87 @@ impl Rack {
                 if r.start.after(start) { r.start } else { start },
                 if end.after(r.end) { r.end } else { end },
             ))
+    }
+
+    pub(crate) fn ptb_lost(&self, mut count: impl FnMut(Seq, Seq) -> u32) -> Option<u32> {
+        if self.ptb_some_all { return None; }
+        let mut lost = self.tally.ptb_lost;
+        for &(start, end) in &self.ptb_some[..self.ptb_some_len] {
+            let (first, last) = self.overlapping(start, end);
+            for r in self.intervals.range(first, last) {
+                if r.ptb == Ptb::Some && !r.sacked && r.needs_retransmit {
+                    lost += count(r.start, r.end);
+                }
+            }
+        }
+        Some(lost)
+    }
+
+    pub(crate) fn restate_ptb(&mut self, start: Seq, end: Seq, mut count: impl FnMut(Seq, Seq) -> u32) {
+        if !end.after(start) { return; }
+        self.settle();
+        let (first, last) = self.overlapping(start, end);
+        for i in first..last { self.restate_one(i, &mut count); }
+        self.verify();
+    }
+
+    fn restate_one(&mut self, i: usize, count: &mut impl FnMut(Seq, Seq) -> u32) {
+        let r = &self.intervals[i];
+        let len = r.end.distance_from(r.start);
+        let ptb = match count(r.start, r.end) {
+            0 => Ptb::None,
+            n if n == len => Ptb::All,
+            _ => Ptb::Some,
+        };
+        if ptb == Ptb::Some { self.note_ptb_some(r.start, r.end); }
+        let r = &mut self.intervals[i];
+        if !r.sacked && r.needs_retransmit {
+            if r.ptb == Ptb::All { self.tally.ptb_lost -= len; }
+            if ptb == Ptb::All { self.tally.ptb_lost += len; }
+        }
+        r.ptb = ptb;
+    }
+
+    pub(crate) fn settle_ptb(&mut self, mut count: impl FnMut(Seq, Seq) -> u32) {
+        self.settle();
+        let (mut spans, mut len) = (self.ptb_some, self.ptb_some_len);
+        if self.ptb_some_all {
+            len = 0;
+            if let (Some(first), Some(last)) = (self.intervals.first(), self.intervals.last()) {
+                spans[0] = (first.start, last.end);
+                len = 1;
+            }
+        }
+        self.ptb_some_len = 0;
+        self.ptb_some_all = false;
+        for &(start, end) in &spans[..len] {
+            let (first, last) = self.overlapping(start, end);
+            for i in first..last {
+                if self.intervals[i].ptb == Ptb::Some { self.restate_one(i, &mut count); }
+            }
+        }
+        self.verify();
+    }
+
+    fn note_ptb_some(&mut self, mut start: Seq, mut end: Seq) {
+        if self.ptb_some_all { return; }
+        let mut kept = 0;
+        for k in 0..self.ptb_some_len {
+            let span = self.ptb_some[k];
+            if !start.after(span.1) && !span.0.after(end) {
+                if start.after(span.0) { start = span.0; }
+                if span.1.after(end) { end = span.1; }
+            } else {
+                self.ptb_some[kept] = span;
+                kept += 1;
+            }
+        }
+        if kept < PTB_SOME_SPANS {
+            self.ptb_some[kept] = (start, end);
+            self.ptb_some_len = kept + 1;
+        } else {
+            self.ptb_some_all = true;
+        }
     }
 
     pub(crate) fn has_short_transmission(&mut self, mss: u32) -> bool {
@@ -2953,5 +3059,20 @@ mod diagnostic_packetization_tests {
         assert_eq!((r.diagnostic_packet_counts().unacked, r.diagnostic_packet_counts().retransmitted, r.packet_counts().unacked), (2, 1, 1));
         assert!(r.commit_departure(retry, Seq(1100), Seq(1420), 3));
         assert_eq!((r.diagnostic_packet_counts().unacked, r.diagnostic_packet_counts().retransmitted, r.packet_counts().unacked, r.pipe()), (2, 2, 1, 1320));
+    }
+
+    #[test]
+    fn fin_on_gso_tail_and_head_loss_split_super_segments() {
+        let mut r = Rack::with_capacity(16).unwrap();
+        r.transmit(Seq(100), Seq(2600), 10, false);
+        let sel = r.departure_selection().unwrap();
+        r.commit_validated_group(sel, Seq(100), 1000, 2500, 10);
+        assert_eq!((r.physical_len(), r.len(), r.pipe()), (1, 3, 2500));
+        assert!(!r.record_fin_payload(Seq(2100), Seq(2600)));
+        assert_eq!(r.physical_len(), 2);
+        assert!(!r.intervals[0].stats_flag(PACKET_INCLUDES_FIN) && r.intervals[1].stats_flag(PACKET_INCLUDES_FIN));
+        assert_eq!((r.intervals[0].start, r.intervals[0].end, r.intervals[1].start, r.intervals[1].end), (Seq(100), Seq(2100), Seq(2100), Seq(2600)));
+        r.mark_head_lost();
+        assert_eq!((r.physical_len(), r.lowest_lost(1000), r.pipe()), (3, Some((Seq(100), Seq(1100))), 1500));
     }
 }

@@ -11839,7 +11839,7 @@ impl Connection {
             && self.ptb_idle()
     }
 
-    #[cfg(any(test, debug_assertions))]
+    #[cfg(debug_assertions)]
     #[allow(clippy::too_many_arguments)]
     fn select_output<const STREAM: bool, const OFFERED: bool, const ACK_ONLY: bool>(
         &mut self,

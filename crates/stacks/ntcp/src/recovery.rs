@@ -265,7 +265,8 @@ impl Congestion {
         if let Some(cubic) = &mut self.cubic {
             cubic.prepare_ack(now, srtt, ack, 0, false);
             if !self.congestion_avoidance && self.cwnd <= self.ssthresh && let Some(h) = &mut self.hystart {
-                debug_assert!(h.finish_single_ack_round(ack, Some(rtt_ticks)));
+                let ok = h.finish_single_ack_round(ack, Some(rtt_ticks));
+                debug_assert!(ok);
             }
             cubic.ack_flight(0, self.cwnd);
         }
@@ -2351,6 +2352,23 @@ mod tests {
         c.on_ack_with_ecn(Seq(1001), 1000, 7000, true, Some(sampled)); assert_eq!(c.startup_state(), Some((0, None, 0, None)));
         c.on_ack_with_ecn(Seq(2001), 1000, 6000, false, Some(StartupAck { rtt: None, ..sampled })); assert_eq!(c.startup_state(), Some((0, None, 0, Some(end))));
         c.on_ack_with_ecn(Seq(3001), 1000, 5000, false, Some(sampled)); assert_eq!(c.startup_state(), Some((1, None, 0, Some(end))));
+    }
+
+    #[test]
+    fn fast_path_sync_hystart_single_round_sets_css_baseline() {
+        let mut c = cg_iw(1000, RecoveryAlgorithm::NewReno, InitialWindow::Iw10, Seq(0))
+            .with_congestion(CongestionAlgorithm::Cubic, CallerTimebase::default());
+        c.on_startup_sent(Seq(1001), false);
+        c.fast_path_sync_hystart_single_round(10_000, Some(10_000), Seq(1001), 10_000);
+        let full = c.test_hystart_full().unwrap();
+        assert_eq!((full.1, full.2), (None, Some(10_000)));
+        let end = Seq(10_001);
+        for i in 1..=8u32 {
+            let ack = Seq(1001 + i * 1000);
+            let ctx = StartupAck { rtt: Some(20_000), snd_nxt: end, paced: false };
+            c.on_ack_with_ecn(ack, 1000, 9000 - i * 1000, false, Some(ctx));
+        }
+        assert_eq!(c.startup_state().unwrap().1, Some(20_000));
     }
 }
 

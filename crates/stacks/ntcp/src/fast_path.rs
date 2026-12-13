@@ -3638,6 +3638,7 @@ mod tests {
         #[cfg(not(debug_assertions))]
         assert!(!steady);
         let mut fx = Fx::cubic(true, 524_288);
+        #[cfg(debug_assertions)]
         let mss = usize::from(fx.hot().mss);
         fx.t += 20_000;
         fx.grow_cwnd_to(1024 * 64);

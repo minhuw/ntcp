@@ -12,6 +12,7 @@ pub(super) struct PtbRepair {
     pub(super) fin_pending: bool,
     restart: bool,
     restart_spent: bool,
+    lost_edge: Option<(Seq, usize)>,
     fin_retransmitted: bool,
 }
 
@@ -100,10 +101,14 @@ impl Connection {
         if low.at_or_after(self.send_base) && high.after(low) {
             let base = self.send_base;
             for (left, right) in self.scoreboard.unsacked(low, high) {
-                let marked = self.send.mark_ptb(
-                    left.distance_from(base) as usize,
-                    right.distance_from(left) as usize,
-                );
+                let marked = change_marks(
+                    &mut self.rack,
+                    &mut self.send,
+                    base,
+                    &mut self.cold.ptb.lost_edge,
+                    (left, right),
+                    |send, offset, count| send.mark_ptb(offset, count) as isize,
+                ) as usize;
                 if marked != 0 {
                     self.cold.ptb.next = Some(match self.cold.ptb.next {
                         Some(next) if self.cold.ptb.pending != 0 => earlier(next, left),
@@ -207,33 +212,86 @@ impl Connection {
     }
 
     pub(super) fn ptb_still_counted(&self, rack: bool) -> u32 {
+        if self.cold.ptb.pending == 0 {
+            return 0;
+        }
+        let lost = if rack {
+            let (base, send) = (self.send_base, &self.send);
+            match self.rack.ptb_lost(|left, right| marked(send, base, left, right)) {
+                Some(lost) => lost as usize,
+                None => return self.ptb_still_counted_rack_scan(),
+            }
+        } else {
+            self.ptb_below(self.scoreboard.lost_edge(self.mss as u32))
+        };
+        let counted = self.cold.ptb.pending.saturating_sub(lost) as u32;
+        debug_assert_eq!(
+            counted,
+            if rack {
+                self.ptb_still_counted_rack_scan()
+            } else {
+                let edge = self.scoreboard.lost_edge(self.mss as u32);
+                let scan = self.cold.ptb.span
+                    .and_then(|(low, _)| self.ptb_window(low, edge))
+                    .map_or(0, |(off, cnt)| self.send.count_ptb(off, cnt));
+                self.cold.ptb.pending.saturating_sub(scan) as u32
+            }
+        );
+        counted
+    }
+
+    fn ptb_still_counted_rack_scan(&self) -> u32 {
         let Some((low, high)) = self.cold.ptb.span.filter(|_| self.cold.ptb.pending != 0) else {
             return 0;
         };
-        let lost: usize = if rack {
-            let base = self.send_base;
-            let start = later(later(self.cold.ptb.next.map_or(low, |n| later(n, low)), self.snd_una), base);
-            let end = earlier(high, self.snd_nxt);
-            if !end.after(start) {
-                0
-            } else {
-                self.rack
-                    .lost_ranges(start, end)
-                    .filter(|(l, r)| r.after(*l))
-                    .map(|(l, r)| {
-                        self.send.count_ptb(
-                            l.distance_from(base) as usize,
-                            r.distance_from(l) as usize,
-                        )
-                    })
-                    .sum()
-            }
-        } else {
-            let edge = self.scoreboard.lost_edge(self.mss as u32);
-            self.ptb_window(low, edge)
-                .map_or(0, |(off, cnt)| self.send.count_ptb(off, cnt))
-        };
+        let base = self.send_base;
+        let start = later(later(self.cold.ptb.next.map_or(low, |n| later(n, low)), self.snd_una), base);
+        let end = earlier(high, self.snd_nxt);
+        if !end.after(start) {
+            return self.cold.ptb.pending as u32;
+        }
+        let lost: usize = self.rack
+            .lost_ranges(start, end)
+            .filter(|(l, r)| r.after(*l))
+            .map(|(l, r)| self.send.count_ptb(l.distance_from(base) as usize, r.distance_from(l) as usize))
+            .sum();
         self.cold.ptb.pending.saturating_sub(lost) as u32
+    }
+
+    fn ptb_below(&self, edge: Seq) -> usize {
+        match self.cold.ptb.lost_edge {
+            Some((old, below)) if edge.after(old) => below + self.ptb_count(old, edge),
+            Some((old, below)) => below - self.ptb_count(edge, old),
+            None => self.cold.ptb.span.map_or(0, |(low, _)| self.ptb_count(low, edge)),
+        }
+    }
+
+    fn ptb_count(&self, left: Seq, right: Seq) -> usize {
+        self.ptb_window(left, right)
+            .map_or(0, |(offset, count)| self.send.count_ptb(offset, count))
+    }
+
+    fn ptb_sync(&mut self) {
+        if self.cold.ptb.pending == 0 {
+            return;
+        }
+        let (base, send) = (self.send_base, &self.send);
+        self.rack.settle_ptb(|left, right| marked(send, base, left, right));
+        self.cold.ptb.lost_edge = if self.sack_recovery.is_some() && !self.rack_enabled() {
+            let edge = self.scoreboard.lost_edge(self.mss as u32);
+            Some((edge, self.ptb_below(edge)))
+        } else {
+            None
+        };
+    }
+
+    fn change_ptb(
+        &mut self,
+        left: Seq,
+        right: Seq,
+        op: impl FnMut(&mut SendBuffer, usize, usize) -> isize,
+    ) -> isize {
+        change_marks(&mut self.rack, &mut self.send, self.send_base, &mut self.cold.ptb.lost_edge, (left, right), op)
     }
 
     pub(super) fn ptb_extends_frontier(&self, from: Seq, seq: Seq) -> bool {
@@ -284,6 +342,7 @@ impl Connection {
             }
             run
         }).flatten();
+        self.ptb_sync();
         let credit = match self.prr {
             Some(prr) => prr.credit().saturating_mul(packet_mss as u32),
             None if self.cold.ptb.restart => u32::MAX,
@@ -338,10 +397,17 @@ impl Connection {
             return;
         }
         let base = self.send_base;
-        self.cold.ptb.pending -= self.send.mark_retransmitted(
-            start.distance_from(base) as usize,
-            end.distance_from(start) as usize,
-        );
+        let cleared = if self.cold.ptb.pending == 0 {
+            self.send.mark_retransmitted(
+                start.distance_from(base) as usize,
+                end.distance_from(start) as usize,
+            )
+        } else {
+            -self.change_ptb(start, end, |send, offset, count| {
+                -(send.mark_retransmitted(offset, count) as isize)
+            }) as usize
+        };
+        self.cold.ptb.pending -= cleared;
         if ptb && self.sack_recovery_enabled() {
             let low = match self.sack_recovery {
                 Some(r) if !self.rack_enabled() && self.ptb_extends_frontier(r.high_rxt, start) => end,
@@ -442,7 +508,12 @@ impl Connection {
         if let Some((offset, count)) = self.ptb_window(left, right) {
             let left = self.send_base.wrapping_add(offset as u32);
             let right = left.wrapping_add(count as u32);
-            let (pending, copies) = self.send.release_ptb(offset, count);
+            let mut copies = 0;
+            let pending = -self.change_ptb(left, right, |send, offset, count| {
+                let (pending, released) = send.release_ptb(offset, count);
+                copies += released;
+                -(pending as isize)
+            }) as usize;
             self.cold.ptb.pending -= pending;
             self.cold.ptb.copies -= copies;
             if let Some((low, high)) = &mut self.cold.ptb.span {
@@ -462,6 +533,7 @@ impl Connection {
     fn ptb_settle(&mut self) {
         if self.cold.ptb.pending == 0 {
             self.cold.ptb.next = None;
+            self.cold.ptb.lost_edge = None;
             if self.cold.ptb.copies == 0 {
                 self.cold.ptb.span = None;
             }
@@ -485,4 +557,45 @@ fn widen(span: &mut Option<(Seq, Seq)>, left: Seq, right: Seq) {
         Some((low, high)) => (earlier(low, left), later(high, right)),
         None => (left, right),
     });
+}
+
+fn change_marks(
+    rack: &mut Rack,
+    send: &mut SendBuffer,
+    base: Seq,
+    lost_edge: &mut Option<(Seq, usize)>,
+    (left, right): (Seq, Seq),
+    mut op: impl FnMut(&mut SendBuffer, usize, usize) -> isize,
+) -> isize {
+    if !right.after(left) {
+        return 0;
+    }
+    let mut apply = |send: &mut SendBuffer, left: Seq, right: Seq| {
+        if right.after(left) {
+            op(send, left.distance_from(base) as usize, right.distance_from(left) as usize)
+        } else {
+            0
+        }
+    };
+    let total = match lost_edge {
+        Some((edge, below)) if edge.after(left) => {
+            let cut = earlier(*edge, right);
+            let low = apply(send, left, cut);
+            *below = below.wrapping_add_signed(low);
+            low + apply(send, cut, right)
+        }
+        _ => apply(send, left, right),
+    };
+    if total != 0 {
+        let send = &*send;
+        rack.restate_ptb(left, right, |left, right| marked(send, base, left, right));
+    }
+    total
+}
+
+fn marked(send: &SendBuffer, base: Seq, left: Seq, right: Seq) -> u32 {
+    let len = send.len();
+    let offset = (later(left, base).distance_from(base) as usize).min(len);
+    let end = (later(right, base).distance_from(base) as usize).min(len);
+    send.count_ptb(offset, end.saturating_sub(offset)) as u32
 }
