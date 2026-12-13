@@ -114,7 +114,7 @@ impl PathService {
         (plan.revision == self.revision && plan.admin_revision == self.admin_revision).then_some(()).ok_or(Error::StaleGeneration)
     }
 
-    fn admin_next(&self, change: AdminChange, index: usize, generation: u64, not_before: u64, next_rev: Option<u64>) -> Option<(PathSnapshot, bool)> {
+    fn admin_next(&self, change: AdminChange, index: usize, generation: u64, not_before: u64, revision: Option<u64>) -> Option<(PathSnapshot, bool)> {
         let cached = self.paths.slots[index].value?;
         let mut snapshot = cached.snapshot;
         if snapshot.status != PathStatus::Valid { return None; }
@@ -135,7 +135,8 @@ impl PathService {
             snapshot.learned_mtu = Some(e);
             snapshot.retry_not_before = snapshot.retry_not_before.max(not_before);
         }
-        if let Some(rev) = next_rev && (restricted.is_some() || snapshot != cached.snapshot) {
+        if let Some(base_rev) = revision && (restricted.is_some() || snapshot != cached.snapshot) {
+            let rev = base_rev.checked_add(1)?;
             if restricted.is_some() { snapshot.negative_revision = rev; }
             snapshot.stamp.version = rev;
         }
@@ -178,11 +179,10 @@ impl PathService {
 
     pub fn preview_admin(&self, plan: AdminPlan) -> Result<impl Iterator<Item = (PathSnapshot, PathSnapshot)> + '_, Error> {
         self.check_plan(plan)?;
-        let next_rev = plan.revision.checked_add(1);
         Ok((0..self.paths.slots.len()).filter_map(move |i| {
             if plan.is_noop() { return None; }
             let cur = self.paths.slots[i].value?.snapshot;
-            Some((cur, self.admin_next(plan.change, i, plan.generation, plan.restriction.unwrap_or(0), Some(next_rev?))?.0))
+            Some((cur, self.admin_next(plan.change, i, plan.generation, plan.restriction.unwrap_or(0), Some(plan.revision))?.0))
         }))
     }
 
@@ -205,9 +205,9 @@ impl PathService {
             }
         }
         self.admin_revision = plan.generation;
-        let (next_rev, mut changed) = (plan.revision.checked_add(1), false);
+        let mut changed = false;
         for i in 0..self.paths.slots.len() {
-            let Some((snap, _)) = next_rev.and_then(|r| self.admin_next(plan.change, i, plan.generation, plan.restriction.unwrap_or(0), Some(r))) else { continue };
+            let Some((snap, _)) = self.admin_next(plan.change, i, plan.generation, plan.restriction.unwrap_or(0), Some(plan.revision)) else { continue };
             let cached = self.paths.slots[i].value.as_mut().unwrap();
             if snap != cached.snapshot {
                 cached.snapshot = snap;

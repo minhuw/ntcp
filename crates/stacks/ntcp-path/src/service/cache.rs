@@ -8,26 +8,14 @@ pub(super) const fn family_bounds(ipv4: bool) -> (u32, u32) { if ipv4 { (68, 655
 #[cfg(test)]
 mod tests;
 mod admin;
+mod index;
+mod members;
 pub use admin::*;
+pub(in crate::service) use index::PathIndex;
+pub(in crate::service) use members::PathClients;
 
 handle!(PathId, ClientId);
 impl ClientId { pub const fn index(self) -> usize { self.0.slot } }
-
-#[derive(Clone, Copy, Eq, PartialEq, Ord, PartialOrd)]
-pub(in crate::service) struct FlowKey {
-    dst: IpAddr, fwd: IpAddr, src: (usize, u64), route: (usize, u64), link: (usize, u64), dscp: u8,
-}
-impl PathKey {
-    fn flow_key(self) -> FlowKey {
-        FlowKey {
-            dst: self.destination, fwd: self.forwarding_destination,
-            src: (self.source.0.slot, self.source.0.generation.get()),
-            route: (self.route.0.slot, self.route.0.generation.get()),
-            link: (self.link.0.slot, self.link.0.generation.get()),
-            dscp: self.dscp.value(),
-        }
-    }
-}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum InvalidationReason { SourceRemoved, LinkRemoved, RouteRemoved, SelectionChanged }
@@ -187,11 +175,11 @@ impl PathService {
     //= reason=PathService marks every client of a path dirty on each trusted decrease and on link MTU, route, source, link or plateau changes. Host::service_changes, run on every native service_egress and MTU-refresh pass and every tun_echo transmit pass, brings each dirty TCP binding (reserved owners included, budget only, no repair) and each Host UDP flow (a coalesced per-flow change slot carrying MMS_S and the payload limit) to the newest snapshot and acknowledges exactly that version; a failing client stays dirty without stopping the others, and stateless leases and every physical submission revalidate against the current version. Dual-family Host tests (two TCP flows plus a UDP flow, held scalar, zero-copy and partial software GSO reservations, a randomized multi-client model), native reservation-race tests and the isolated namespace shared-fanout case, in which a real router PTB quotes only TCP flow A, verify it.
     //# The packetization layers must be notified about decreases in the PMTU. Any packetization layer instance (for example, a TCP connection) that is actively using the path must be notified if the PMTU estimate is decreased.
     fn mark_dirty(&mut self, path: PathId) {
-        for &slot in &self.path_clients[path.0.slot] {
+        let mut at = self.members.first(path.0.slot);
+        while let Some(slot) = at {
+            at = self.members.after(slot);
             self.clients.slots[slot].value.as_mut().unwrap().dirty = true;
-            if !core::mem::replace(&mut self.queued[slot], true) {
-                self.dirty_queue.push_back(slot);
-            }
+            self.queue_dirty(slot);
         }
     }
 
@@ -202,35 +190,25 @@ impl PathService {
     }
 
     fn path_slot(&self, key: PathKey) -> Result<(usize, bool), Error> {
-        let matching = self.flow_slots.get(&key.flow_key()).and_then(|slots| {
-            slots.iter().copied().find(|&i| self.paths.slots[i].value.as_ref().is_some_and(|p| p.snapshot.key == key && p.snapshot.status == PathStatus::Valid))
+        let bucket = self.index.bucket(&key);
+        let matching = self.index.chain(bucket).find(|&i| {
+            self.paths.slots[i].value.as_ref().is_some_and(|p| p.snapshot.key == key && p.snapshot.status == PathStatus::Valid)
         });
         match matching {
             Some(index) => Ok((index, false)),
-            None => (self.used_paths < self.paths.slots.len()).then_some(self.used_paths)
-                .or_else(|| self.idle_paths.first().copied())
+            None => self.index.free()
+                .or_else(|| self.index.lowest_idle())
                 .map(|index| (index, true))
                 .ok_or(Error::Capacity),
         }
     }
     fn slot_path(&self, index: usize) -> PathId { self.paths.slots[index].value.as_ref().unwrap().snapshot.path() }
     fn refresh_idle(&mut self, index: usize) {
-        if self.paths.slots[index].value.as_ref().is_some_and(CachedPath::idle) { self.idle_paths.insert(index); }
-        else { self.idle_paths.remove(&index); }
-    }
-    fn unlink_flow(&mut self, key: PathKey, index: usize) {
-        let flow = key.flow_key();
-        if let Some(slots) = self.flow_slots.get_mut(&flow) {
-            if let Some(pos) = slots.iter().position(|&s| s == index) { slots.swap_remove(pos); }
-            if slots.is_empty() { self.flow_slots.remove(&flow); }
-        }
+        let idle = self.paths.slots[index].value.as_ref().is_some_and(CachedPath::idle);
+        self.index.set_idle(index, idle);
     }
 
-    //= https://www.rfc-editor.org/rfc/rfc1191#section-6.2
-    //= reason=Managed factories acquire per-host records from configured network/default routes before TCP construction, initializing unlearned budgets from the physical first hop. Trusted decreases change only per-host learned estimates, preserving forwarding routes and independent first-hop facts. Dual-family two-Endpoint tests exercise both route selections, first SYN/hidden child and later decreases without forwarding-route mutation. Generic ICMP publication remains the separate 1191-057 obligation.
-    //# When the first packet is sent to a host for which no per-host route exists, a route is chosen either from the set of per-network routes, or from the set of default routes. The PMTU fields in these route entries should be initialized to be the MTU of the associated first-hop data link, and must never be changed by the PMTU Discovery process. (PMTU Discovery only creates or changes entries for per-host routes). Until a Datagram Too Big message is received, the PMTU associated with the initially-chosen route is presumed to be accurate.
-    fn install_path(&mut self, index: usize, generation: u64, resolved: ResolvedPath, revision: u64) -> PathId {
-        let id = PathId(Handle { context: self.context, slot: index, generation: NonZeroU64::new(generation).expect("a live path generation") });
+    fn build_snapshot(&self, id: PathId, resolved: ResolvedPath, revision: u64) -> (PathSnapshot, u32, Option<u32>, Option<usize>, PathAdmin) {
         let route = self.route_admin(resolved.key.route()).unwrap_or_default();
         let mut snapshot = PathSnapshot {
             stamp: ChangeStamp { path: id, version: revision }, key: resolved.key, status: PathStatus::Valid,
@@ -245,21 +223,17 @@ impl PathService {
         };
         let unlearned_mtu = snapshot.pmtu_estimate().unwrap();
         snapshot.restriction = lower(route.restriction, route.policy.estimate).filter(|&e| e < unlearned_mtu);
-        if route.policy.estimate == snapshot.restriction && let Some(imposed) = snapshot.restriction {
-            self.retain_route_restriction(resolved.key.route(), imposed);
-        }
-        let flow = resolved.key.flow_key();
-        let carried = self.flow_slots.get(&flow).and_then(|slots| {
-            slots.iter().copied().find_map(|slot| {
-                let p = self.paths.slots[slot].value.as_ref()?;
-                (p.snapshot.status == PathStatus::Invalidated(InvalidationReason::SelectionChanged) && !p.admin.policy.is_empty())
-                    .then_some((slot, p.admin, p.snapshot))
-            })
+        let retained = (route.policy.estimate == snapshot.restriction).then_some(snapshot.restriction).flatten();
+        let bucket = self.index.bucket(&resolved.key);
+        let carried = self.index.chain(bucket).find_map(|slot| {
+            let p = self.paths.slots[slot].value.as_ref()?;
+            (p.snapshot.status == PathStatus::Invalidated(InvalidationReason::SelectionChanged)
+                && !p.admin.policy.is_empty()
+                && super::redirect::same_flow(p.snapshot.key, resolved.key))
+                .then_some((slot, p.admin, p.snapshot))
         });
-        let admin = match carried {
+        let (carried_slot, admin) = match carried {
             Some((slot, carried, previous)) => {
-                self.paths.slots[slot].value.as_mut().unwrap().admin = PathAdmin::default();
-                self.refresh_idle(slot);
                 let effective = EffectivePolicy::of(route.policy, carried.policy);
                 snapshot.admin_estimate = effective.estimate.map(|e| e.value);
                 if effective.discovery_disabled.is_some() {
@@ -268,14 +242,34 @@ impl PathService {
                 }
                 snapshot.retry_not_before = snapshot.retry_not_before.max(previous.retry_not_before);
                 snapshot.restriction = lower(snapshot.restriction, carried.policy.estimate).filter(|&e| e < unlearned_mtu);
-                carried
+                (Some(slot), carried)
             }
-            None => PathAdmin::default(),
+            None => (None, PathAdmin::default()),
         };
-        if let Some(evicted) = self.paths.slots[index].value { self.unlink_flow(evicted.snapshot.key, index); }
+        (snapshot, unlearned_mtu, retained, carried_slot, admin)
+    }
+
+    //= https://www.rfc-editor.org/rfc/rfc1191#section-6.2
+    //= reason=Managed factories acquire per-host records from configured network/default routes before TCP construction, initializing unlearned budgets from the physical first hop. Trusted decreases change only per-host learned estimates, preserving forwarding routes and independent first-hop facts. Dual-family two-Endpoint tests exercise both route selections, first SYN/hidden child and later decreases without forwarding-route mutation. Generic ICMP publication remains the separate 1191-057 obligation.
+    //# When the first packet is sent to a host for which no per-host route exists, a route is chosen either from the set of per-network routes, or from the set of default routes. The PMTU fields in these route entries should be initialized to be the MTU of the associated first-hop data link, and must never be changed by the PMTU Discovery process. (PMTU Discovery only creates or changes entries for per-host routes). Until a Datagram Too Big message is received, the PMTU associated with the initially-chosen route is presumed to be accurate.
+    fn install_path(&mut self, index: usize, generation: u64, resolved: ResolvedPath, revision: u64) -> PathId {
+        let id = PathId(Handle { context: self.context, slot: index, generation: NonZeroU64::new(generation).expect("a live path generation") });
+        let (snapshot, unlearned_mtu, retained, carried_slot, admin) = self.build_snapshot(id, resolved, revision);
+        if let Some(imposed) = retained {
+            self.retain_route_restriction(resolved.key.route(), imposed);
+        }
+        if let Some(slot) = carried_slot {
+            self.paths.slots[slot].value.as_mut().unwrap().admin = PathAdmin::default();
+            self.refresh_idle(slot);
+        }
+        let bucket = self.index.bucket(&resolved.key);
+        if let Some(evicted) = self.paths.slots[index].value {
+            let old_bucket = self.index.bucket(&evicted.snapshot.key);
+            self.index.unlink(index, old_bucket);
+        }
         self.paths.insert(self.context, index, generation, CachedPath { snapshot, unlearned_mtu, pins: 0, admin, application_mtu: None });
-        self.used_paths = self.used_paths.max(index + 1);
-        self.flow_slots.entry(flow).or_default().push(index);
+        self.index.occupy(index);
+        self.index.link(index, bucket);
         self.refresh_idle(index);
         id
     }
@@ -283,10 +277,6 @@ impl PathService {
         let pins = &mut self.paths.slots[path.0.slot].value.as_mut().unwrap().pins;
         *pins = pins.checked_add_signed(delta).unwrap();
         self.refresh_idle(path.0.slot);
-    }
-    fn leave_client(&mut self, path: PathId, client_slot: usize) {
-        let list = &mut self.path_clients[path.0.slot];
-        if let Some(pos) = list.iter().position(|&c| c == client_slot) { list.remove(pos); }
     }
 
     //= https://www.rfc-editor.org/rfc/rfc1191#section-6.2
@@ -309,6 +299,24 @@ impl PathService {
         let old = self.clients.get(self.context, client.0)?;
         let resolved = self.reselect(request, forwarding_destination, resolved)?;
         self.bind_client(Some((client, old.path)), resolved)
+    }
+    pub fn preview_rebind(&self, client: ClientId, request: PathRequest, forwarding_destination: ScopedAddress, resolved: ResolvedPath) -> Result<(ClientId, PathSnapshot), Error> {
+        let old = self.clients.get(self.context, client.0)?;
+        let resolved = self.reselect(request, forwarding_destination, resolved)?;
+        let (index, new) = self.path_slot(resolved.key)?;
+        if !new && self.slot_path(index) == old.path {
+            return Ok((client, self.snapshot(client)?));
+        }
+        let generation = self.generation.checked_add(if new { 2 } else { 1 }).ok_or(Error::Exhausted)?;
+        let revision = if new { self.next_revision()? } else { self.revision };
+        let snapshot = if new {
+            let id = PathId(Handle { context: self.context, slot: index, generation: NonZeroU64::new(generation - 1).expect("a live path generation") });
+            self.build_snapshot(id, resolved, revision).0
+        } else {
+            self.paths.slots[index].value.as_ref().unwrap().snapshot
+        };
+        let next_client = ClientId(Handle { context: self.context, slot: client.0.slot, generation: NonZeroU64::new(generation).expect("a live client generation") });
+        Ok((next_client, snapshot))
     }
 
     fn reselect(&self, request: PathRequest, forwarding_destination: ScopedAddress, resolved: ResolvedPath) -> Result<ResolvedPath, Error> {
@@ -335,12 +343,12 @@ impl PathService {
         let path = if new { self.install_path(index, generation - 1, resolved, revision) } else { self.slot_path(index) };
         if let Some((_, old_path)) = existing {
             self.adjust_pin(old_path, -1);
-            self.leave_client(old_path, client_slot);
+            self.members.leave(old_path.0.slot, client_slot);
         } else {
             self.free_clients.pop();
         }
         self.adjust_pin(path, 1);
-        self.path_clients[path.0.slot].push(client_slot);
+        self.members.join(path.0.slot, client_slot);
         let client = ClientId(self.clients.insert(self.context, client_slot, generation, Client { path, dirty: true }));
         self.queue_dirty(client_slot);
         self.generation = generation;
@@ -351,7 +359,7 @@ impl PathService {
     pub fn release(&mut self, client: ClientId) -> Result<(), Error> {
         let old = self.clients.get(self.context, client.0)?;
         self.adjust_pin(old.path, -1);
-        self.leave_client(old.path, client.0.slot);
+        self.members.leave(old.path.0.slot, client.0.slot);
         self.clients.slots[client.0.slot].value = None;
         self.free_clients.push(client.0.slot);
         Ok(())

@@ -1,4 +1,4 @@
-use alloc::{boxed::Box, collections::{BTreeMap, BTreeSet, VecDeque}, vec::Vec};
+use alloc::{boxed::Box, collections::VecDeque, vec::Vec};
 use core::{cmp::Reverse, mem::size_of, net::{IpAddr, Ipv6Addr}, num::NonZeroU64};
 
 use crate::{Error, Ipv4Plateaus};
@@ -233,21 +233,26 @@ pub struct PathService {
     free_clients: Vec<usize>, dirty_queue: VecDeque<usize>, queued: Vec<bool>,
     route_admin: Vec<RouteAdmin>, route_segments: Vec<Box<[Ipv6Addr]>>, redirects: Vec<redirect::Redirect>,
     generation: u64, revision: u64, admin_revision: u64, plateaus: Ipv4Plateaus,
-    flow_slots: BTreeMap<FlowKey, Vec<usize>>, used_paths: usize, idle_paths: BTreeSet<usize>,
-    path_clients: Vec<Vec<usize>>,
+    index: PathIndex, members: PathClients,
 }
 
 impl PathService {
-    pub fn new(context: ContextId, limits: Limits, _lookup_key: [u8; 16]) -> Result<Self, Error> {
+    pub fn new(context: ContextId, limits: Limits, lookup_key: [u8; 16]) -> Result<Self, Error> {
         let mut bytes = 0usize;
+        let index_accounting = PathIndex::accounting(limits.paths)?;
+        let members_accounting = PathClients::accounting(limits.paths, limits.clients)?;
         for (count, size) in [
             (limits.links, size_of::<Slot<LinkInfo>>()),
             (limits.sources, size_of::<Slot<ScopedAddress>>()),
             (limits.source_owners, size_of::<Slot<(SourceId, LinkId)>>()),
             (limits.routes, size_of::<Slot<Route>>() + size_of::<RouteAdmin>() + size_of::<Box<[Ipv6Addr]>>()),
-            (limits.paths, size_of::<Slot<CachedPath>>() + size_of::<redirect::Redirect>() + size_of::<Vec<usize>>()),
+            (limits.paths, size_of::<Slot<CachedPath>>() + size_of::<redirect::Redirect>()),
             (limits.clients, size_of::<Slot<Client>>() + 2 * size_of::<usize>() + size_of::<bool>()),
-        ] {
+        ]
+        .into_iter()
+        .chain(index_accounting)
+        .chain(members_accounting)
+        {
             bytes = bytes.checked_add(count.checked_mul(size).ok_or(Error::Capacity)?)
                 .filter(|v| *v <= isize::MAX as usize).ok_or(Error::Capacity)?;
         }
@@ -264,8 +269,8 @@ impl PathService {
             route_admin: vec_filled(limits.routes, RouteAdmin::default())?,
             route_segments: vec_default(limits.routes)?, redirects: vec_cap(limits.paths)?,
             generation: 0, revision: 0, admin_revision: 0, plateaus: Ipv4Plateaus::CONTEMPORARY,
-            flow_slots: BTreeMap::new(), used_paths: 0, idle_paths: BTreeSet::new(),
-            path_clients: vec_default(limits.paths)?,
+            index: PathIndex::new(limits.paths, lookup_key)?,
+            members: PathClients::new(limits.paths, limits.clients)?,
         })
     }
 

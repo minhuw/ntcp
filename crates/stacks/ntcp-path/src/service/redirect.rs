@@ -106,12 +106,15 @@ impl PathService {
     }
 
     pub(super) fn prune_redirects(&mut self) {
-        let mut i = 0;
-        while i < self.redirects.len() {
-            let r = self.redirects[i];
-            if self.route(r.route).is_ok_and(|rt| rt.link == r.link) && self.link(r.link).is_ok() { i += 1; }
-            else { self.redirects.remove(i); }
+        let mut write = 0;
+        for read in 0..self.redirects.len() {
+            let r = self.redirects[read];
+            if self.route(r.route).is_ok_and(|rt| rt.link == r.link) && self.link(r.link).is_ok() {
+                self.redirects[write] = r;
+                write += 1;
+            }
         }
+        self.redirects.truncate(write);
     }
 }
 

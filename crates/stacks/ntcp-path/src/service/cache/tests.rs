@@ -94,4 +94,61 @@ fn a_full_cache_evicts_the_lowest_index_idle_path() {
     for slot in [129, 70, 64, 3] { s.release(clients[slot].take().unwrap()).unwrap(); }
     for (n, slot) in [3, 64, 70, 129].into_iter().enumerate() { assert_eq!(s.acquire(req(200 + n)).unwrap().1.path().0.slot, slot); }
     assert_eq!(s.acquire(req(300)), Err(Error::Capacity));
+    assert!(s.index.lists_idle(|i| s.paths.slots[i].value.as_ref().is_some_and(CachedPath::idle)));
+    assert!(s.index.lists_chains(|i| s.paths.slots[i].value.as_ref().map(|p| s.index.bucket(&p.snapshot.key))));
+}
+
+#[test]
+fn preview_admin_keeps_unchanged_affected_paths_at_max_revision() {
+    let (mut s, _, rt, _, _, init) = setup();
+    let plan = s.prepare_admin(AdminChange {
+        target: AdminTarget::Path(init.path()),
+        expected: 0,
+        policy: AdminPolicy { discovery_disabled: false, estimate: Some(1200) },
+    }, 0, 600).unwrap();
+    s.commit_admin(plan).unwrap();
+    let cur = s.path_snapshot(init.path()).unwrap();
+    s.revision = u64::MAX;
+    // Setting a higher route estimate leaves the path's effective estimate at 1200 (snapshot unchanged).
+    let plan = s.prepare_admin(AdminChange {
+        target: AdminTarget::Route(rt),
+        expected: 0,
+        policy: AdminPolicy { discovery_disabled: false, estimate: Some(1400) },
+    }, 0, 600).unwrap();
+    assert!(!plan.is_noop());
+    let preview: Vec<_> = s.preview_admin(plan).unwrap().collect();
+    assert_eq!(preview, alloc::vec![(cur, cur)]);
+    s.commit_admin(plan).unwrap();
+    assert_eq!((s.revision(), s.path_snapshot(init.path()).unwrap()), (u64::MAX, cur));
+}
+
+#[test]
+fn colliding_chains_and_client_members_preserve_invariants() {
+    let addr = |t: &str| ScopedAddress::new(t.parse().unwrap(), None).unwrap();
+    for collide in [false, true] {
+        let mut s = PathService::new(ContextId::new(2), Limits { links: 1, sources: 1, source_owners: 1, routes: 2, paths: 4, clients: 8 }, [9; 16]).unwrap();
+        if collide { s.index.collide(); }
+        let link = s.register_link(InterfaceKey(1), 1500).unwrap();
+        let src = s.register_source(addr("192.0.2.1"), link).unwrap();
+        let gw = Route { destination: IpPrefix::new("0.0.0.0".parse().unwrap(), 0).unwrap(), source: None, dscp: None, link, next_hop: NextHop::Gateway(addr("192.0.2.2")), metric: 10 };
+        s.add_route(gw).unwrap();
+        let req = |n: u8| PathRequest { source: src, destination: addr(&alloc::format!("198.51.100.{}", n + 1)), dscp: Dscp::new(0).unwrap() };
+        let (c0, p0) = s.acquire(req(0)).unwrap();
+        let (c1, _) = s.acquire(req(0)).unwrap();
+        let (c2, p1) = s.acquire(req(1)).unwrap();
+        assert_ne!(p0.path(), p1.path());
+        // Redirect flow 0 -> carried exact-path policy must only attach to flow 0, not colliding flow 1.
+        let plan = s.prepare_admin(AdminChange { target: AdminTarget::Path(p0.path()), expected: 0, policy: AdminPolicy { discovery_disabled: true, estimate: None } }, 0, 600).unwrap();
+        s.commit_admin(plan).unwrap();
+        s.redirect(p0.key(), addr("192.0.2.2"), addr("192.0.2.3"), false).unwrap();
+        let (_, p2) = s.acquire(req(2)).unwrap();
+        assert!(!p2.discovery_disabled());
+        let (c0, p0_new) = s.rebind(c0, req(0)).unwrap();
+        assert!(p0_new.discovery_disabled());
+        s.release(c1).unwrap();
+        s.release(c2).unwrap();
+        s.release(c0).unwrap();
+        assert!(s.index.lists_idle(|i| s.paths.slots[i].value.as_ref().is_some_and(CachedPath::idle)));
+        assert!(s.index.lists_chains(|i| s.paths.slots[i].value.as_ref().map(|p| s.index.bucket(&p.snapshot.key))));
+    }
 }
