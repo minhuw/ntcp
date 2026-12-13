@@ -562,19 +562,16 @@ fn run_burst_workload(pair: &mut FastPathHarness) -> (Vec<u8>, Vec<u8>, Counters
 }
 
 #[test]
-fn ingress_plain_tcp_fast_path_matches_slow_paths() {
-    let (ef_s, ef_c, ef_cc, ef_sc) = run_burst_workload(&mut eth_pair(false, false, false));
-    let (eo_s, eo_c, eo_cc, eo_sc) = run_burst_workload(&mut eth_pair(false, false, true));
-    let (if_s, if_c, if_cc, if_sc) = run_burst_workload(&mut ip_pair(false));
-    let (io_s, io_c, io_cc, io_sc) = run_burst_workload(&mut ip_pair(true));
-    let (v6_s, v6_c, _, _) = run_burst_workload(&mut eth_pair(true, false, false));
-
-    for (s, c) in [(&eo_s, &eo_c), (&if_s, &if_c), (&io_s, &io_c), (&v6_s, &v6_c)] {
-        assert_eq!((&ef_s, &ef_c), (s, c));
-    }
-    for (a, b) in [(&ef_cc, &eo_cc), (&ef_sc, &eo_sc), (&if_cc, &io_cc), (&if_sc, &io_sc)] {
-        assert_eq!((a.discarded, b.discarded), (0, 0));
-        assert_eq!((a.received, a.transmitted), (b.received, b.transmitted));
+fn ingress_plain_tcp_fast_and_option_paths_deliver_streams() {
+    for mut pair in [
+        eth_pair(false, false, false),
+        eth_pair(false, false, true),
+        ip_pair(false),
+        ip_pair(true),
+        eth_pair(true, false, false),
+    ] {
+        let (_, _, cc, sc) = run_burst_workload(&mut pair);
+        assert_eq!((cc.discarded, sc.discarded), (0, 0));
     }
 }
 

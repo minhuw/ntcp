@@ -4308,10 +4308,8 @@ impl<P: PacketIo> Network<P> {
         Ok(())
     }
 
-    /// Out-of-line slow/bulk RX fallback for both `drive_fast_path` and
-    /// `drive_rx_burst_fast_path`: tries consecutive same-flow batching
-    /// (`deliver_burst_slow_run`) when the next slot shares the 4-tuple,
-    /// otherwise promotes the single slow slot. Returns slots consumed.
+    /// Out-of-line slow/bulk RX fallback: tries consecutive same-flow batching
+    /// (`deliver_burst_slow_run`) when the next slot shares the 4-tuple, else promotes one slot.
     #[cold]
     #[inline(never)]
     fn drive_fast_path_slow_from_burst_inner(
@@ -5425,8 +5423,7 @@ impl<P: PacketIo> Network<P> {
     }
 
     /// Append committed coalesced bytes into cold `SendBuffer`, or spill any
-    /// refused tail into `pending_tx_spill` + `handoff_pending` (returning
-    /// `false` if any bytes were spilled).
+    /// refused tail into `conn_unsent_tx` + `handoff_pending` (returning `false` if spilled).
     #[cold]
     #[inline(never)]
     fn write_pending_tx_to_cold_or_spill(
@@ -5485,11 +5482,8 @@ impl<P: PacketIo> Network<P> {
         }
     }
 
-    /// Defensive cold fallback when committed coalesced bytes cannot be emitted
-    /// on the fast path (e.g., `cwnd` tight, `IdleRestart`, `RetxRingFull`, or
-    /// vanished egress): hands prior fast flights to cold TCP and appends
-    /// `payload` in exact FIFO order into cold `SendBuffer` (or `pending_tx_spill`
-    /// + `handoff_pending` under `SharedBufferMemory` exhaustion).
+    /// Cold fallback when committed coalesced bytes cannot emit on the fast path:
+    /// syncs flights and appends `payload` in FIFO order to cold `SendBuffer` (or `conn_unsent_tx`).
     #[cold]
     #[inline(never)]
     fn flush_pending_fast_path_tx_cold_fallback(
