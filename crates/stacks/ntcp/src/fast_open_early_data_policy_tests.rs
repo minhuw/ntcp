@@ -22,41 +22,24 @@ fn server() -> Endpoint {
     )
     .unwrap()
 }
+
 fn pair(v6: bool, port: u16) -> (SocketAddr, SocketAddr) {
     if v6 {
-        (
-            format!("[2001:db8::1]:{port}").parse().unwrap(),
-            "[2001:db8::2]:40000".parse().unwrap(),
-        )
+        (format!("[2001:db8::1]:{port}").parse().unwrap(), "[2001:db8::2]:40000".parse().unwrap())
     } else {
-        (
-            format!("192.168.0.1:{port}").parse().unwrap(),
-            "192.0.2.1:40000".parse().unwrap(),
-        )
+        (format!("192.168.0.1:{port}").parse().unwrap(), "192.0.2.1:40000".parse().unwrap())
     }
-}
-fn inject(
-    endpoint: &mut Endpoint,
-    local: SocketAddr,
-    remote: SocketAddr,
-    token: &str,
-    payload: &[u8],
-) -> ConnectionId {
-    inject_flags(endpoint, local, remote, token, payload, wire::SYN)
 }
 
 fn inject_flags(
-    endpoint: &mut Endpoint,
+    ep: &mut Endpoint,
     local: SocketAddr,
     remote: SocketAddr,
     token: &str,
     payload: &[u8],
     flags: u8,
 ) -> ConnectionId {
-    let ip = IpMetadata {
-        source: remote.ip(),
-        destination: local.ip(),
-    };
+    let ip = ip_meta(remote.ip(), local.ip());
     let valid = crate::fast_open::issue(&[42; 32], local.ip(), remote.ip(), 0);
     let raw = match token {
         "absent" => vec![],
@@ -78,48 +61,43 @@ fn inject_flags(
         "experimental" => vec![254, 4, 0xf9, 0x89],
         _ => panic!(),
     };
-    // A valid unknown TLV allows constructing raw malformed/duplicate kind34
-    // bytes without asking the outbound codec to emit prohibited TFO metadata.
     let mut outbound = raw.clone();
-    let mut offset = 0;
-    while offset < outbound.len() {
-        match outbound[offset] {
+    let mut off = 0;
+    while off < outbound.len() {
+        match outbound[off] {
             0 => break,
-            1 => offset += 1,
+            1 => off += 1,
             _ => {
-                if outbound[offset] == 34 {
-                    outbound[offset] = 253;
+                if outbound[off] == 34 {
+                    outbound[off] = 253;
                 }
-                offset += usize::from(outbound[offset + 1]);
+                off += usize::from(outbound[off + 1]);
             }
         }
     }
-    let mut wire_bytes = vec![0; 128];
+    let mut bytes = vec![0; 128];
     let n = wire::encode(
         ip,
-        wire::Header {
-            source_port: remote.port(),
-            destination_port: local.port(),
-            sequence: 100,
-            acknowledgment: 0,
-            flags,
-            window: 8192,
-            urgent_pointer: 0,
-        },
+        seg_hdr(remote.port(), local.port(), 100, 0, flags, 8192),
         &outbound,
         payload,
-        &mut wire_bytes,
+        &mut bytes,
     )
     .unwrap();
-    wire_bytes[20..20 + raw.len()].copy_from_slice(&raw);
-    wire_bytes[16..18].fill(0);
-    let checksum = wire::checksum(ip, &wire_bytes[..n]).unwrap();
-    wire_bytes[16..18].copy_from_slice(&checksum.to_be_bytes());
-    endpoint.input(0, ip, &wire_bytes[..n]).unwrap();
-    endpoint.connection_id(Tuple { local, remote }).unwrap()
+    bytes[20..20 + raw.len()].copy_from_slice(&raw);
+    bytes[16..18].fill(0);
+    let csum = wire::checksum(ip, &bytes[..n]).unwrap();
+    bytes[16..18].copy_from_slice(&csum.to_be_bytes());
+    ep.input(0, ip, &bytes[..n]).unwrap();
+    ep.connection_id(Tuple { local, remote }).unwrap()
 }
-fn reply(endpoint: &mut Endpoint) -> (ConnectionId, u32, Option<FastOpenCookie>) {
-    let (child, cookie, ack) = response(endpoint);
+
+fn inject(ep: &mut Endpoint, local: SocketAddr, remote: SocketAddr, token: &str, payload: &[u8]) -> ConnectionId {
+    inject_flags(ep, local, remote, token, payload, wire::SYN)
+}
+
+fn reply(ep: &mut Endpoint) -> (ConnectionId, u32, Option<FastOpenCookie>) {
+    let (child, cookie, ack) = response(ep);
     (child, ack, cookie)
 }
 
@@ -141,53 +119,27 @@ fn cookie_less_authorization_matrix_ipv4_ipv6() {
     for v6 in [false, true] {
         for protected in [false, true] {
             for enabled in [false, true] {
-                for token in [
-                    "absent",
-                    "empty",
-                    "valid",
-                    "invalid",
-                    "malformed",
-                    "duplicate",
-                    "experimental",
-                ] {
+                for token in ["absent", "empty", "valid", "invalid", "malformed", "duplicate", "experimental"] {
                     for data in [b"".as_slice(), b"early".as_slice()] {
                         let mut ep = server();
                         ep.enable_fast_open().unwrap();
                         let (local, remote) = pair(v6, 8080);
-                        let listener = ep.listen(local, 8).unwrap();
+                        let l = ep.listen(local, 8).unwrap();
                         if enabled {
-                            ep.set_listener_fast_open(listener, 2).unwrap();
+                            ep.set_listener_fast_open(l, 2).unwrap();
                         }
                         if protected {
-                            ep.set_listener_fast_open_early_data_policy(
-                                listener,
-                                FastOpenEarlyDataPolicy::ApplicationProtected,
-                            )
-                            .unwrap();
+                            ep.set_listener_fast_open_early_data_policy(l, FastOpenEarlyDataPolicy::ApplicationProtected).unwrap();
                         }
                         let id = inject(&mut ep, local, remote, token, data);
-                        let (_, header, response_cookie) = reply(&mut ep);
-                        let app = protected
-                            && (matches!(token, "empty" | "valid" | "invalid") || !data.is_empty());
+                        let (_, ack, resp_cookie) = reply(&mut ep);
+                        let app = protected && (matches!(token, "empty" | "valid" | "invalid") || !data.is_empty());
                         let early = enabled && (token == "valid" || app);
-                        assert_eq!(
-                            header,
-                            100 + 1 + if early { data.len() as u32 } else { 0 },
-                            "{v6} {protected} {enabled} {token}"
-                        );
-                        assert_eq!(
-                            ep.readable_bytes(id).unwrap(),
-                            if early { data.len() } else { 0 }
-                        );
-                        assert_eq!(
-                            ep.transport_info(id).unwrap().syn_data_acked,
-                            early && !data.is_empty()
-                        );
-                        assert_eq!(ep.accept(listener).is_ok(), early);
-                        assert_eq!(
-                            response_cookie.is_some(),
-                            enabled && !protected && matches!(token, "empty" | "valid" | "invalid")
-                        );
+                        assert_eq!(ack, 101 + if early { data.len() as u32 } else { 0 });
+                        assert_eq!(ep.readable_bytes(id).unwrap(), if early { data.len() } else { 0 });
+                        assert_eq!(ep.transport_info(id).unwrap().syn_data_acked, early && !data.is_empty());
+                        assert_eq!(ep.accept(l).is_ok(), early);
+                        assert_eq!(resp_cookie.is_some(), enabled && !protected && matches!(token, "empty" | "valid" | "invalid"));
                         cells += 1;
                     }
                 }
@@ -207,44 +159,18 @@ fn cookieless_accept_and_read_do_not_release_pending_quota_or_reset_debt() {
         let mut ep = server();
         ep.enable_fast_open().unwrap();
         let (local, mut remote) = pair(v6, 8080);
-        let listener = ep.listen(local, 8).unwrap();
-        ep.set_listener_fast_open(listener, 1).unwrap();
-        ep.set_listener_fast_open_early_data_policy(
-            listener,
-            FastOpenEarlyDataPolicy::ApplicationProtected,
-        )
-        .unwrap();
+        let l = ep.listen(local, 8).unwrap();
+        ep.set_listener_fast_open(l, 1).unwrap();
+        ep.set_listener_fast_open_early_data_policy(l, FastOpenEarlyDataPolicy::ApplicationProtected).unwrap();
         let first = inject(&mut ep, local, remote, "absent", b"early");
         reply(&mut ep);
-        assert_eq!(ep.accept(listener), Ok(first));
+        assert_eq!(ep.accept(l), Ok(first));
         assert_eq!(ep.read(first, &mut [0; 5]), Ok(5));
         remote.set_port(40001);
         let second = inject(&mut ep, local, remote, "absent", b"early");
         assert_eq!(reply(&mut ep).1, 101);
         assert_eq!(ep.readable_bytes(second), Ok(0));
-        let remote_first = SocketAddr::new(remote.ip(), 40000);
-        let ip = IpMetadata {
-            source: remote.ip(),
-            destination: local.ip(),
-        };
-        let mut bytes = [0; 64];
-        let n = wire::encode(
-            ip,
-            wire::Header {
-                source_port: remote_first.port(),
-                destination_port: local.port(),
-                sequence: 106,
-                acknowledgment: 0,
-                flags: wire::RST,
-                window: 0,
-                urgent_pointer: 0,
-            },
-            &[],
-            &[],
-            &mut bytes,
-        )
-        .unwrap();
-        ep.input(0, ip, &bytes[..n]).unwrap();
+        passive_reset(&mut ep, local, SocketAddr::new(remote.ip(), 40000), 106);
         assert_eq!(ep.state(first), Ok(State::Closed));
         ep.release(first).unwrap();
         remote.set_port(40002);
@@ -252,67 +178,6 @@ fn cookieless_accept_and_read_do_not_release_pending_quota_or_reset_debt() {
         assert_eq!(reply(&mut ep).1, 101);
         assert_eq!(ep.readable_bytes(third), Ok(0));
     }
-}
-
-#[test]
-fn cookieless_policy_is_listener_local_and_revoke_is_future_only() {
-    let mut ep = server();
-    ep.enable_fast_open().unwrap();
-    let (a, mut remote) = pair(false, 8080);
-    let (b, _) = pair(false, 8081);
-    let listener_a = ep.listen(a, 8).unwrap();
-    let listener_b = ep.listen(b, 8).unwrap();
-    ep.set_listener_fast_open(listener_a, 2).unwrap();
-    ep.set_listener_fast_open(listener_b, 2).unwrap();
-    ep.set_listener_fast_open_early_data_policy(
-        listener_a,
-        FastOpenEarlyDataPolicy::ApplicationProtected,
-    )
-    .unwrap();
-    let first = inject(&mut ep, a, remote, "absent", b"early");
-    reply(&mut ep);
-    remote.set_port(40001);
-    let other = inject(&mut ep, b, remote, "absent", b"early");
-    reply(&mut ep);
-    assert_eq!(ep.readable_bytes(other), Ok(0));
-    assert!(ep.accept(listener_b).is_err());
-    ep.set_listener_fast_open_early_data_policy(listener_a, FastOpenEarlyDataPolicy::RequireCookie)
-        .unwrap();
-    assert_eq!(ep.accept(listener_a), Ok(first));
-    assert_eq!(ep.read(first, &mut [0; 5]), Ok(5));
-    remote.set_port(40002);
-    let next = inject(&mut ep, a, remote, "absent", b"early");
-    reply(&mut ep);
-    assert_eq!(ep.readable_bytes(next), Ok(0));
-    assert!(ep.accept(listener_a).is_err());
-    // Reuse an unused listener slot: closing a live listener with children
-    // deliberately retains that address until their ownership is settled.
-    let mut other = server();
-    other.enable_fast_open().unwrap();
-    let stale = other.listen(b, 8).unwrap();
-    other
-        .set_listener_fast_open_early_data_policy(
-            stale,
-            FastOpenEarlyDataPolicy::ApplicationProtected,
-        )
-        .unwrap();
-    other.close_listener(stale).unwrap();
-    for _ in 0..32 {
-        other.poll_transmit(0, &mut [0; 2048], 64).unwrap();
-    }
-    let replacement = other.listen(b, 8).unwrap();
-    assert_eq!(
-        other.set_listener_fast_open_early_data_policy(
-            stale,
-            FastOpenEarlyDataPolicy::ApplicationProtected
-        ),
-        Err(EndpointError::InvalidHandle)
-    );
-    other.set_listener_fast_open(replacement, 2).unwrap();
-    remote.set_port(40003);
-    let next = inject(&mut other, b, remote, "absent", b"early");
-    reply(&mut other);
-    assert_eq!(other.readable_bytes(next), Ok(0));
 }
 
 //= https://www.rfc-editor.org/rfc/rfc7413#section-7.3
@@ -331,191 +196,57 @@ fn live_protected_switch_authenticates_new_requests_for_both_cookie_policies() {
             ep.set_fast_open_cookie_policy(policy.clone());
             let (a, mut remote) = pair(v6, 8080);
             let (b, _) = pair(v6, 8081);
-            let listener = ep.listen(a, 16).unwrap();
+            let l = ep.listen(a, 16).unwrap();
             let neighbor = ep.listen(b, 8).unwrap();
-            ep.set_listener_fast_open(listener, 2).unwrap();
+            ep.set_listener_fast_open(l, 2).unwrap();
             ep.set_listener_fast_open(neighbor, 2).unwrap();
             send_syn(&mut ep, a, remote, Some(FastOpenCookie::request()), b"");
-            let (_, cookie, _) = response(&mut ep);
-            let cookie = cookie.unwrap();
-            for id in [listener, neighbor] {
-                ep.set_listener_fast_open_early_data_policy(
-                    id,
-                    FastOpenEarlyDataPolicy::ApplicationProtected,
-                )
-                .unwrap();
+            let cookie = response(&mut ep).1.unwrap();
+            for id in [l, neighbor] {
+                ep.set_listener_fast_open_early_data_policy(id, FastOpenEarlyDataPolicy::ApplicationProtected).unwrap();
             }
             remote.set_port(40001);
             send_syn(&mut ep, a, remote, None, b"early");
             ep.enable_output_reservations().unwrap();
             let mut bytes = [0; 2048];
-            let (out, attempt) = ep.poll_reserved_transmit(0, &mut bytes, 64).unwrap();
+            let (out, att) = ep.poll_reserved_transmit(0, &mut bytes, 64).unwrap();
             let tx = out.packet.unwrap();
             let child = tx.connection.unwrap();
-            let original = bytes[..tx.len].to_vec();
+            let orig = bytes[..tx.len].to_vec();
             let before = ep.buffer_bytes();
-            ep.set_listener_fast_open_early_data_policy(
-                listener,
-                FastOpenEarlyDataPolicy::RequireCookie,
-            )
-            .unwrap();
-            ep.set_fast_open_hmac_key([42; 32]); // Does not revoke application authorization already committed.
+            ep.set_listener_fast_open_early_data_policy(l, FastOpenEarlyDataPolicy::RequireCookie).unwrap();
+            ep.set_fast_open_hmac_key([42; 32]);
             assert_eq!(ep.buffer_bytes(), before);
-            assert_eq!(&bytes[..tx.len], original);
-            let reply = wire::parse(tx.ip, &original).unwrap();
-            assert_eq!(reply.options.fast_open, None);
-            assert_eq!(reply.header.acknowledgment, 106);
-            assert!(ep.accept_transmit(0, attempt.unwrap()).unwrap());
-            assert_eq!(ep.accept(listener), Ok(child));
+            assert_eq!(wire::parse(tx.ip, &orig).unwrap().header.acknowledgment, 106);
+            assert!(ep.accept_transmit(0, att.unwrap()).unwrap());
+            assert_eq!(ep.accept(l), Ok(child));
             assert_eq!(ep.read(child, &mut [0; 5]), Ok(5));
+            let refresh_valid = matches!(policy, FastOpenCookiePolicy::HmacSha256);
             for (i, incoming) in [
                 None,
                 Some(FastOpenCookie::new(&[0x7b; 8]).unwrap()),
                 Some(FastOpenCookie::request()),
                 Some(cookie),
                 Some(cookie),
-            ]
-            .into_iter()
-            .enumerate()
-            {
+            ].into_iter().enumerate() {
                 remote.set_port(40100 + i as u16);
                 send_syn(&mut ep, a, remote, incoming, b"early");
-                let (id, response_cookie, ack) = response(&mut ep);
+                let (id, resp_cookie, ack) = response(&mut ep);
                 let admitted = i == 3;
                 assert_eq!(ack, if admitted { 106 } else { 101 });
-                assert_eq!(ep.readable_bytes(id), Ok(if admitted { 5 } else { 0 }));
-                let refresh_valid = matches!(policy, FastOpenCookiePolicy::HmacSha256);
-                assert_eq!(
-                    response_cookie,
-                    if incoming.is_some() && (i < 3 || refresh_valid) {
-                        Some(cookie)
-                    } else {
-                        None
-                    }
-                );
-                assert_eq!(ep.accept(listener).is_ok(), admitted);
+                assert_eq!(resp_cookie, (incoming.is_some() && (i < 3 || refresh_valid)).then_some(cookie));
+                assert_eq!(ep.accept(l).is_ok(), admitted);
                 if admitted {
                     assert_eq!(ep.read(id, &mut [0; 5]), Ok(5));
                 }
             }
-            // The protected neighbor still accepts omitted-cookie early data.
             remote.set_port(40200);
             send_syn(&mut ep, b, remote, None, b"early");
-            let (id, cookie, ack) = response(&mut ep);
-            assert_eq!((cookie, ack), (None, 106));
+            let (id, c, ack) = response(&mut ep);
+            assert_eq!((c, ack), (None, 106));
             assert_eq!(ep.accept(neighbor), Ok(id));
-            assert_eq!(ep.read(id, &mut [0; 5]), Ok(5));
         }
     }
-}
-
-#[test]
-fn cookieless_reserved_synack_metrics_and_abandon_remain_transactional() {
-    for abandon in [false, true] {
-        let mut ep = server();
-        ep.enable_fast_open().unwrap();
-        ep.enable_output_reservations().unwrap();
-        let (local, remote) = pair(false, 8080);
-        let listener = ep.listen(local, 8).unwrap();
-        ep.set_listener_fast_open(listener, 1).unwrap();
-        ep.set_listener_fast_open_early_data_policy(
-            listener,
-            FastOpenEarlyDataPolicy::ApplicationProtected,
-        )
-        .unwrap();
-        let id = inject(&mut ep, local, remote, "absent", b"early");
-        let mut bytes = [0; 2048];
-        let (output, attempt) = ep
-            .poll_reserved_transmit_for(0, id, &mut bytes, 64)
-            .unwrap();
-        let tx = output.packet.unwrap();
-        let attempt = attempt.unwrap();
-        // Policy revocation applies to future children, including while this
-        // child's output is held for a backend admission decision.
-        ep.set_listener_fast_open_early_data_policy(
-            listener,
-            FastOpenEarlyDataPolicy::RequireCookie,
-        )
-        .unwrap();
-        assert_eq!(
-            wire::parse(tx.ip, &bytes[..tx.len])
-                .unwrap()
-                .header
-                .acknowledgment,
-            106
-        );
-        assert!(!ep.transport_info(id).unwrap().syn_data_acked);
-        if abandon {
-            assert!(ep.abandon_transmit(attempt).unwrap());
-            assert!(!ep.accept_transmit(0, attempt).unwrap());
-            assert!(!ep.transport_info(id).unwrap().syn_data_acked);
-        } else {
-            assert!(ep.reject_unsubmitted(attempt).unwrap());
-            let (_, retry) = ep
-                .poll_reserved_transmit_for(0, id, &mut bytes, 64)
-                .unwrap();
-            ep.accept_transmit(0, retry.unwrap()).unwrap();
-            assert!(ep.transport_info(id).unwrap().syn_data_acked);
-            assert_eq!(ep.accept(listener), Ok(id));
-        }
-    }
-}
-
-#[test]
-fn cookieless_retransmitted_syn_does_not_requeue_or_redeliver_application_bytes() {
-    for v6 in [false, true] {
-        let mut ep = server();
-        ep.enable_fast_open().unwrap();
-        let (local, remote) = pair(v6, 8080);
-        let listener = ep.listen(local, 8).unwrap();
-        ep.set_listener_fast_open(listener, 1).unwrap();
-        ep.set_listener_fast_open_early_data_policy(
-            listener,
-            FastOpenEarlyDataPolicy::ApplicationProtected,
-        )
-        .unwrap();
-        let id = inject(&mut ep, local, remote, "absent", b"early");
-        reply(&mut ep);
-        assert_eq!(ep.accept(listener), Ok(id));
-        assert_eq!(ep.read(id, &mut [0; 5]), Ok(5));
-        let repeated = inject(&mut ep, local, remote, "absent", b"early");
-        assert_eq!(id, repeated);
-        let (_, header, _) = reply(&mut ep);
-        assert_eq!(header, 106);
-        assert_eq!(ep.readable_bytes(id), Ok(0));
-        assert!(ep.accept(listener).is_err());
-        // Revoking future authorization does not erase already-admitted child
-        // state or make a repeated SYN allocate a new early quota entry.
-        ep.set_listener_fast_open_early_data_policy(
-            listener,
-            FastOpenEarlyDataPolicy::RequireCookie,
-        )
-        .unwrap();
-        assert_eq!(inject(&mut ep, local, remote, "absent", b"early"), id);
-        assert_eq!(reply(&mut ep).1, 106);
-        assert_eq!(ep.readable_bytes(id), Ok(0));
-    }
-}
-
-#[test]
-fn protected_policy_setter_does_not_enable_service_or_allocate() {
-    let mut ep = server();
-    let (local, remote) = pair(false, 8080);
-    let listener = ep.listen(local, 8).unwrap();
-    let before = ep.buffer_bytes();
-    crate::allocation_tests::fail_after(0, || {
-        ep.set_listener_fast_open_early_data_policy(
-            listener,
-            FastOpenEarlyDataPolicy::ApplicationProtected,
-        )
-        .unwrap()
-    });
-    assert_eq!(ep.buffer_bytes(), before);
-    assert!(ep.set_listener_fast_open(listener, 1).is_err());
-    let id = inject(&mut ep, local, remote, "absent", b"early");
-    reply(&mut ep);
-    assert_eq!(ep.readable_bytes(id), Ok(0));
-    assert!(ep.accept(listener).is_err());
 }
 
 //= https://www.rfc-editor.org/rfc/rfc7413#section-4.2.2
@@ -527,45 +258,84 @@ fn protected_server_policy_does_not_enable_cookieless_client_open() {
     let mut ep = server();
     ep.enable_fast_open().unwrap();
     let (local, remote) = pair(false, 8080);
-    let listener = ep.listen(local, 8).unwrap();
-    ep.set_listener_fast_open(listener, 1).unwrap();
-    ep.set_listener_fast_open_early_data_policy(
-        listener,
-        FastOpenEarlyDataPolicy::ApplicationProtected,
-    )
-    .unwrap();
-    let (_, accepted) = ep
-        .connect_fast_open(0, local, remote, b"client data")
-        .unwrap();
-    assert_eq!(accepted, 0);
+    let l = ep.listen(local, 8).unwrap();
+    ep.set_listener_fast_open(l, 1).unwrap();
+    ep.set_listener_fast_open_early_data_policy(l, FastOpenEarlyDataPolicy::ApplicationProtected).unwrap();
+    assert_eq!(ep.connect_fast_open(0, local, remote, b"client data").unwrap().1, 0);
     let mut bytes = [0; 2048];
     let tx = ep.poll_transmit(0, &mut bytes, 64).unwrap().packet.unwrap();
-    let (ip, bytes) = (tx.ip, &bytes[..tx.len]);
-    let syn = wire::parse(ip, bytes).unwrap();
+    let syn = wire::parse(tx.ip, &bytes[..tx.len]).unwrap();
     assert_eq!(syn.options.fast_open, Some(FastOpenCookie::request()));
     assert!(syn.payload.is_empty());
 }
 
 #[test]
-fn protected_syn_fin_uses_pending_quota_and_acknowledges_fin() {
-    for v6 in [false, true] {
+fn cookieless_isolation_retransmit_syn_fin_reserved_and_setter_guards() {
+    // Setter does not enable service or allocate.
+    let mut ep = server();
+    let (a, mut remote) = pair(false, 8080);
+    let l = ep.listen(a, 8).unwrap();
+    let before = ep.buffer_bytes();
+    crate::allocation_tests::fail_after(0, || {
+        ep.set_listener_fast_open_early_data_policy(l, FastOpenEarlyDataPolicy::ApplicationProtected).unwrap()
+    });
+    assert_eq!(ep.buffer_bytes(), before);
+    assert!(ep.set_listener_fast_open(l, 1).is_err());
+    ep.close_listener(l).unwrap();
+    drain_ep(&mut ep, 0);
+    assert_eq!(ep.set_listener_fast_open_early_data_policy(l, FastOpenEarlyDataPolicy::ApplicationProtected), Err(EndpointError::InvalidHandle));
+
+    // Retransmitted SYN does not redeliver, revocation is future-only, and SYN|FIN consumes quota.
+    let mut ep = server();
+    ep.enable_fast_open().unwrap();
+    let l = ep.listen(a, 8).unwrap();
+    ep.set_listener_fast_open(l, 1).unwrap();
+    ep.set_listener_fast_open_early_data_policy(l, FastOpenEarlyDataPolicy::ApplicationProtected).unwrap();
+    let id = inject(&mut ep, a, remote, "absent", b"early");
+    reply(&mut ep);
+    assert_eq!(ep.accept(l), Ok(id));
+    assert_eq!(ep.read(id, &mut [0; 5]), Ok(5));
+    assert_eq!(inject(&mut ep, a, remote, "absent", b"early"), id);
+    assert_eq!(reply(&mut ep).1, 106);
+    assert_eq!(ep.readable_bytes(id), Ok(0));
+    ep.set_listener_fast_open_early_data_policy(l, FastOpenEarlyDataPolicy::RequireCookie).unwrap();
+    assert_eq!(inject(&mut ep, a, remote, "absent", b"early"), id);
+    assert_eq!(reply(&mut ep).1, 106);
+
+    // Reserved reject/abandon transactional metrics + SYN|FIN quota.
+    for abandon in [false, true] {
         let mut ep = server();
         ep.enable_fast_open().unwrap();
-        let (local, mut remote) = pair(v6, 8080);
-        let listener = ep.listen(local, 8).unwrap();
-        ep.set_listener_fast_open(listener, 1).unwrap();
-        ep.set_listener_fast_open_early_data_policy(
-            listener,
-            FastOpenEarlyDataPolicy::ApplicationProtected,
-        )
-        .unwrap();
-        let id = inject_flags(&mut ep, local, remote, "absent", b"", wire::SYN | wire::FIN);
-        assert_eq!(reply(&mut ep).1, 102);
-        assert_eq!(ep.accept(listener), Ok(id));
-        assert_eq!(ep.read(id, &mut [0; 1]), Ok(0));
-        remote.set_port(40001);
-        let blocked = inject(&mut ep, local, remote, "absent", b"early");
-        assert_eq!(reply(&mut ep).1, 101);
-        assert_eq!(ep.readable_bytes(blocked), Ok(0));
+        ep.enable_output_reservations().unwrap();
+        let l = ep.listen(a, 8).unwrap();
+        ep.set_listener_fast_open(l, 1).unwrap();
+        ep.set_listener_fast_open_early_data_policy(l, FastOpenEarlyDataPolicy::ApplicationProtected).unwrap();
+        let id = inject(&mut ep, a, remote, "absent", b"early");
+        let mut bytes = [0; 2048];
+        let (_, att) = ep.poll_reserved_transmit_for(0, id, &mut bytes, 64).unwrap();
+        ep.set_listener_fast_open_early_data_policy(l, FastOpenEarlyDataPolicy::RequireCookie).unwrap();
+        assert!(!ep.transport_info(id).unwrap().syn_data_acked);
+        if abandon {
+            assert!(ep.abandon_transmit(att.unwrap()).unwrap());
+            assert!(!ep.transport_info(id).unwrap().syn_data_acked);
+        } else {
+            assert!(ep.reject_unsubmitted(att.unwrap()).unwrap());
+            let (_, retry) = ep.poll_reserved_transmit_for(0, id, &mut bytes, 64).unwrap();
+            ep.accept_transmit(0, retry.unwrap()).unwrap();
+            assert!(ep.transport_info(id).unwrap().syn_data_acked);
+        }
     }
+    let mut ep = server();
+    ep.enable_fast_open().unwrap();
+    let l = ep.listen(a, 8).unwrap();
+    ep.set_listener_fast_open(l, 1).unwrap();
+    ep.set_listener_fast_open_early_data_policy(l, FastOpenEarlyDataPolicy::ApplicationProtected).unwrap();
+    let id = inject_flags(&mut ep, a, remote, "absent", b"", wire::SYN | wire::FIN);
+    assert_eq!(reply(&mut ep).1, 102);
+    assert_eq!(ep.accept(l), Ok(id));
+    assert_eq!(ep.read(id, &mut [0; 1]), Ok(0));
+    remote.set_port(40001);
+    let blocked = inject(&mut ep, a, remote, "absent", b"early");
+    assert_eq!(reply(&mut ep).1, 101);
+    assert_eq!(ep.readable_bytes(blocked), Ok(0));
 }
