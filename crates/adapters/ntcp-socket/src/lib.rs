@@ -1,38 +1,7 @@
 // SPDX-License-Identifier: MIT AND GPL-2.0-or-later
 //! Linux socket interposition over ntcp.
-//!
-//! Descriptors: managed sockets, their aliases (dup, dup2, dup3, F_DUPFD)
-//! and the epoll instances that watch them are tracked by fd number, in
-//! tables grown on demand like Linux's fdtable (fs/file.c expand_files), so
-//! any descriptor the kernel hands out below RLIMIT_NOFILE can be managed.
-//!
-//! Limits, as Linux's: managed sockets are limited by RLIMIT_NOFILE alone,
-//! each holding descriptors as a Linux socket holds its file (socket() and
-//! accept() fail with EMFILE at the limit, as alloc_fd), and their
-//! connections and listeners by the endpoint's `tcp.max_connections` and
-//! `tcp.max_listeners` (512 each unless configured; connect() then fails
-//! with ENOBUFS and an incoming SYN is refused, as a full accept queue
-//! refuses it). Epoll instances watching managed sockets are descriptors
-//! too, limited the same way, and an instance watches any number of them,
-//! as Linux bounds watches only by memory (max_user_watches); epoll_wait
-//! returns at most 4096 events per call, leaving the rest ready for the
-//! next. poll() takes up to RLIMIT_NOFILE descriptors, as do_sys_poll, and
-//! managed FILEs (fdopen) are limited by memory. Earlier versions held at
-//! most 512 managed descriptors, 512 sockets (EMFILE), 512 epoll instances
-//! and 4096 registrations per instance (ENOSPC), 4096 poll() descriptors
-//! (EINVAL) and 512 managed FILEs (EMFILE).
-//!
-//! Costs, as Linux's: the owner reaches a socket from an event on its
-//! connection or listener by an index (as sk leads to its socket), and
-//! refreshes only the sockets an event, an operation, a completion or
-//! pending output concerned (as sk_data_ready and sk_write_space wake only
-//! their socket). Each epoll instance keeps a ready list fed by the owner's
-//! log of readiness changes (as ep_poll_callback feeds rdllist), so an
-//! epoll_wait costs what is ready or changed, not what is registered.
 #![cfg(target_os = "linux")]
 #![allow(clippy::missing_safety_doc)]
-// Linux preload boundary. Native cancellation points tail-jump through C to
-// libc; internal runtime syscalls avoid recursion. Tokens carry no payload.
 use libc::*;
 use std::{
     cell::Cell,
@@ -94,6 +63,7 @@ thread_local! {
 }
 unsafe extern "C" {
     fn ntcp_set_internal(value: i32);
+    fn __chk_fail() -> !;
 }
 fn set_internal(value: bool) -> bool {
     unsafe { ntcp_set_internal(value as i32) };
@@ -102,35 +72,20 @@ fn set_internal(value: bool) -> bool {
 static PID: AtomicI32 = AtomicI32::new(0);
 static RUNTIME: OnceLock<Result<Runtime>> = OnceLock::new();
 static SOCKET_FDS: FdTable = FdTable::new();
-fn inherited(fds: &FdTable, fd: i32) -> bool {
-    fds.contains(fd)
-}
-// Returns the claimed slot, which is the fd number.
-fn reserve_fd(fds: &FdTable, fd: i32) -> Result<usize> {
-    fds.reserve(fd)
-}
+fn inherited(fds: &FdTable, fd: i32) -> bool { fds.contains(fd) }
+fn reserve_fd(fds: &FdTable, fd: i32) -> Result<usize> { fds.reserve(fd) }
 static TOKENS: Mutex<Tokens> = Mutex::new(Tokens::new());
-// Managed descriptors by fd number, and each socket's descriptors (its fd
-// aliases) by socket id: the descriptors of a socket an epoll registration
-// or a readiness probe names are found without visiting the others.
+
 struct Tokens {
     by_fd: BTreeMap<i32, Token>,
     aliases: std::collections::BTreeSet<(u64, i32)>,
 }
 impl Tokens {
     const fn new() -> Self {
-        Self {
-            by_fd: BTreeMap::new(),
-            aliases: std::collections::BTreeSet::new(),
-        }
+        Self { by_fd: BTreeMap::new(), aliases: std::collections::BTreeSet::new() }
     }
-    fn get(&self, fd: &i32) -> Option<&Token> {
-        self.by_fd.get(fd)
-    }
-    // A token's socket never changes in place: only its slot.
-    fn get_mut(&mut self, fd: &i32) -> Option<&mut Token> {
-        self.by_fd.get_mut(fd)
-    }
+    fn get(&self, fd: &i32) -> Option<&Token> { self.by_fd.get(fd) }
+    fn get_mut(&mut self, fd: &i32) -> Option<&mut Token> { self.by_fd.get_mut(fd) }
     fn insert(&mut self, fd: i32, t: Token) -> Option<Token> {
         self.aliases.insert((t.id, fd));
         let old = self.by_fd.insert(fd, t)?;
@@ -144,104 +99,69 @@ impl Tokens {
         self.aliases.remove(&(t.id, *fd));
         Some(t)
     }
-    // Socket `id`'s descriptors, in fd order.
     fn of(&self, id: u64) -> impl Iterator<Item = (i32, &Token)> + '_ {
-        self.aliases
-            .range((id, i32::MIN)..=(id, i32::MAX))
-            .map(|&(_, fd)| (fd, &self.by_fd[&fd]))
+        self.aliases.range((id, i32::MIN)..=(id, i32::MAX)).map(|&(_, fd)| (fd, &self.by_fd[&fd]))
     }
-    fn holds(&self, id: u64) -> bool {
-        self.of(id).next().is_some()
-    }
-    // Bytes a reader staged from socket `id` and the transport no longer
-    // holds: readable, though the owner's readiness does not count them.
+    fn holds(&self, id: u64) -> bool { self.of(id).next().is_some() }
     fn buffered(&self, id: u64) -> usize {
         self.of(id).next().map_or(0, |(_, t)| {
-            t.input
-                .ready
-                .load(Ordering::Acquire)
-                .saturating_sub(t.input.pending.load(Ordering::Acquire))
+            t.input.ready.load(Ordering::Acquire).saturating_sub(t.input.pending.load(Ordering::Acquire))
         })
     }
 }
-// Native close/dup use an atomic read-side guard, never a registry lock. A
-// writer pins classification through the syscall and alias publication.
-// ponytail: one mutation gate; shard by target fd if contention matters.
+
 static FD_MUTATION: AtomicI32 = AtomicI32::new(0);
 struct NativeMutation;
 impl NativeMutation {
     fn enter() -> Option<Self> {
-        // Constant TLS, no allocation: a managed signal-handler mutation must
-        // not wait for the native syscall it interrupted on this same thread.
-        NATIVE_MUTATION.with(|depth| depth.set(depth.get() + 1));
-        // A fork child has no managed mutations: its inherited writer/readers
-        // may belong to vanished threads. Keep TLS protection, skip the gate.
-        if child() {
-            return Some(Self);
-        }
+        NATIVE_MUTATION.with(|d| d.set(d.get() + 1));
+        if child() { return Some(Self); }
         let mut n = FD_MUTATION.load(Ordering::Acquire);
         while n >= 0 {
             match FD_MUTATION.compare_exchange_weak(n, n + 1, Ordering::AcqRel, Ordering::Acquire) {
                 Ok(_) => return Some(Self),
-                Err(value) => n = value,
+                Err(v) => n = v,
             }
         }
-        NATIVE_MUTATION.with(|depth| depth.set(depth.get() - 1));
+        NATIVE_MUTATION.with(|d| d.set(d.get() - 1));
         None
     }
 }
 impl Drop for NativeMutation {
     fn drop(&mut self) {
-        if !child() {
-            FD_MUTATION.fetch_sub(1, Ordering::Release);
-        }
-        NATIVE_MUTATION.with(|depth| depth.set(depth.get() - 1));
+        if !child() { FD_MUTATION.fetch_sub(1, Ordering::Release); }
+        NATIVE_MUTATION.with(|d| d.set(d.get() - 1));
     }
 }
-// C owns this guard across libc close: cancellation must release it without
-// unwinding through Rust. Both hooks run with cancellation disabled.
 #[unsafe(no_mangle)]
 pub extern "C" fn ntcp_boundary_native_enter() -> i32 {
     match NativeMutation::enter() {
         Some(guard) => {
             std::mem::forget(guard);
             #[cfg(test)]
-            NATIVE_CLOSE_ENTERED.with(|hook| {
-                let callback = hook.borrow_mut().take();
-                if let Some(callback) = callback {
-                    callback();
-                }
-            });
+            NATIVE_CLOSE_ENTERED.with(|h| { if let Some(cb) = h.borrow_mut().take() { cb(); } });
             1
         }
         None => 0,
     }
 }
 #[unsafe(no_mangle)]
-pub extern "C" fn ntcp_boundary_native_exit() {
-    drop(NativeMutation);
-}
+pub extern "C" fn ntcp_boundary_native_exit() { drop(NativeMutation); }
+
 struct Mutation;
 impl Mutation {
-    // Caller holds TOKENS; readers never acquire it while holding their guard.
     fn enter() -> Self {
-        while FD_MUTATION
-            .compare_exchange(0, -1, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
+        while FD_MUTATION.compare_exchange(0, -1, Ordering::AcqRel, Ordering::Acquire).is_err() {
             std::hint::spin_loop();
         }
         Self
     }
 }
 impl Drop for Mutation {
-    fn drop(&mut self) {
-        FD_MUTATION.store(0, Ordering::Release);
-    }
+    fn drop(&mut self) { FD_MUTATION.store(0, Ordering::Release); }
 }
 fn mutation_context() -> Result<()> {
-    if DEPTH.with(Cell::get) > 1 || INTERNAL.with(Cell::get) || NATIVE_MUTATION.with(Cell::get) != 0
-    {
+    if DEPTH.with(Cell::get) > 1 || INTERNAL.with(Cell::get) || NATIVE_MUTATION.with(Cell::get) != 0 {
         Err(EDEADLK)
     } else if child() {
         Err(EOWNERDEAD)
@@ -258,39 +178,20 @@ thread_local! {
     static READ_TO_BEFORE_LOCK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
     static DUP_AFTER_KERNEL: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
 }
-/// Runs the test binary re-run as a child on one test, which isolates process-global
-/// state. The child's output is captured, so its libtest lines never interleave with
-/// the parent's; a failed child's output goes to the parent test's own output, each
-/// line quoted so that none reads as one of the parent's result lines.
 #[cfg(test)]
-trait ChildTest {
-    fn child_passed(&mut self) -> bool;
-}
+trait ChildTest { fn child_passed(&mut self) -> bool; }
 #[cfg(test)]
 impl ChildTest for std::process::Command {
     fn child_passed(&mut self) -> bool {
         let output = self.output().unwrap();
         if !output.status.success() {
-            let quote = |bytes: &[u8]| {
-                String::from_utf8_lossy(bytes)
-                    .lines()
-                    .map(|line| format!("| {line}\n"))
-                    .collect::<String>()
-            };
-            eprintln!(
-                "child {self:?}: {}\n--- child stdout\n{}--- child stderr\n{}",
-                output.status,
-                quote(&output.stdout),
-                quote(&output.stderr),
-            );
+            let quote = |b: &[u8]| String::from_utf8_lossy(b).lines().map(|l| format!("| {l}\n")).collect::<String>();
+            eprintln!("child {self:?}: {}\n--- child stdout\n{}--- child stderr\n{}",
+                output.status, quote(&output.stdout), quote(&output.stderr));
         }
         output.status.success()
     }
 }
-/// A fresh private (0700) directory `name` under TMPDIR, for one test. Removed on
-/// drop when the test passes; a failing test keeps it and names it. A test killed
-/// outright (SIGKILL, a nextest timeout) runs no drop and leaves it behind, so
-/// callers put the process id in `name`.
 #[cfg(test)]
 struct TestDir(std::path::PathBuf);
 #[cfg(test)]
@@ -302,18 +203,13 @@ impl TestDir {
         std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
         Self(dir)
     }
-    fn join(&self, name: &str) -> std::path::PathBuf {
-        self.0.join(name)
-    }
+    fn join(&self, name: &str) -> std::path::PathBuf { self.0.join(name) }
 }
 #[cfg(test)]
 impl Drop for TestDir {
     fn drop(&mut self) {
-        if std::thread::panicking() {
-            eprintln!("kept {}", self.0.display());
-        } else {
-            std::fs::remove_dir_all(&self.0).unwrap();
-        }
+        if std::thread::panicking() { eprintln!("kept {}", self.0.display()); }
+        else { std::fs::remove_dir_all(&self.0).unwrap(); }
     }
 }
 struct Token {
@@ -333,72 +229,37 @@ struct Input {
 impl Token {
     fn matches(&self, fd: i32) -> bool {
         let mut st: stat = unsafe { std::mem::zeroed() };
-        unsafe {
-            syscall(SYS_fstat, fd, &mut st) == 0 && st.st_dev == self.dev && st.st_ino == self.ino
-        }
+        unsafe { syscall(SYS_fstat, fd, &mut st) == 0 && st.st_dev == self.dev && st.st_ino == self.ino }
     }
 }
 struct Retained(i32);
-impl Drop for Retained {
-    fn drop(&mut self) {
-        unsafe {
-            syscall(SYS_close, self.0);
-        }
-    }
-}
+impl Drop for Retained { fn drop(&mut self) { unsafe { syscall(SYS_close, self.0) }; } }
 impl Drop for Token {
     fn drop(&mut self) {
-        if let Some(slot) = self.slot {
-            SOCKET_FDS.release(slot);
-        }
+        if let Some(slot) = self.slot { SOCKET_FDS.release(slot); }
     }
 }
-fn errno() -> i32 {
-    unsafe { *__errno_location() }
-}
-fn io_limit() -> usize {
-    RUNTIME
-        .get()
-        .and_then(|r| r.as_ref().ok())
-        .map_or(runtime::BYTES, |r| r.io_limit)
-}
+fn errno() -> i32 { unsafe { *__errno_location() } }
+fn io_limit() -> usize { RUNTIME.get().and_then(|r| r.as_ref().ok()).map_or(runtime::BYTES, |r| r.io_limit) }
 static CONFIG: OnceLock<Result<Option<SocketConfig>>> = OnceLock::new();
-
-// Also used for file selection: failures are immutable, never native fallback.
 fn select_config(explicit: Option<SocketConfig>) -> Result<&'static Option<SocketConfig>> {
     select_config_backend(explicit, None)
 }
 
-/// An owner-thread constructed Ethernet backend. It need not be Send: DPDK
-/// queues and their adapter remain confined to the thread that invokes factory.
 pub struct EthernetPacketIo {
     pub io: Box<dyn ntcp_io::PacketIo>,
     pub local_mac: [u8; 6],
-    /// The fixed next hop everything leaves through (the legacy forwarder
-    /// mode), or None for a port that resolves each next hop (the `io.*`
-    /// port with the `io.gateway`/`io.neighbor` configuration): by Neighbor Discovery
-    /// for IPv6 (the embedding's link must deliver all-nodes and the
-    /// address's solicited-node group), through its static neighbors for
-    /// IPv4.
     pub next_hop_mac: Option<[u8; 6]>,
 }
 type PacketIoFactory = Box<dyn FnOnce() -> std::io::Result<Vec<EthernetPacketIo>> + Send>;
 static PACKET_IO_FACTORY: Mutex<Option<PacketIoFactory>> = Mutex::new(None);
 
-/// Assign an explicitly owned address/subnet (`config.io.prefix` is required).
-/// The factory runs on the socket owner thread after lazy runtime startup.
-/// It provides the `io.*` port only (`config.ports` must be empty).
 pub fn configure_with_packet_io(
     config: SocketConfig,
     factory: impl FnOnce() -> std::io::Result<EthernetPacketIo> + Send + 'static,
 ) -> std::io::Result<()> {
     configure_with_packet_ports(config, move || factory().map(|io| vec![io]))
 }
-
-// Userspace-owned ports: the factory returns the `io.*` port's backend
-// first, then one for each `config.ports` entry in order, each with its
-// explicitly assigned address and subnet (every prefix is required). The
-// factory runs on the socket owner thread after lazy runtime startup.
 fn configure_with_packet_ports(
     config: SocketConfig,
     factory: impl FnOnce() -> std::io::Result<Vec<EthernetPacketIo>> + Send + 'static,
@@ -418,17 +279,9 @@ fn select_config_backend(
         return Ok(CONFIG.get().unwrap().as_ref().unwrap());
     }
     mutation_context()?;
-    PID.compare_exchange(
-        0,
-        unsafe { syscall(SYS_getpid) as i32 },
-        Ordering::AcqRel,
-        Ordering::Acquire,
-    )
-    .ok();
+    PID.compare_exchange(0, unsafe { syscall(SYS_getpid) as i32 }, Ordering::AcqRel, Ordering::Acquire).ok();
     let configuring = explicit.is_some();
     let mut selected = false;
-    // Mask recursion before OnceLock can acquire its initializing state, including
-    // native configure() calls which do not have an ffi depth guard.
     let old = set_internal(true);
     let result = CONFIG.get_or_init(|| {
         selected = true;
@@ -438,7 +291,6 @@ fn select_config_backend(
                 *PACKET_IO_FACTORY.lock().map_err(|_| EIO)? = factory;
                 Ok(Some(config))
             } else {
-                // Preserve non-UTF8 filesystem paths; only file contents are UTF8.
                 std::env::var_os("NTCP_SOCKET_CONFIG")
                     .map(SocketConfig::from_file)
                     .transpose()
@@ -448,30 +300,22 @@ fn select_config_backend(
         .unwrap_or(Err(EIO))
     });
     set_internal(old);
-    if configuring && !selected {
-        return Err(EALREADY);
-    }
+    if configuring && !selected { return Err(EALREADY); }
     result.as_ref().map_err(|e| *e)
 }
-
 pub fn configure(config: SocketConfig) -> std::io::Result<()> {
     if DEPTH.with(Cell::get) != 0 {
         return Err(std::io::Error::from_raw_os_error(EDEADLK));
     }
-    select_config(Some(config))
-        .map(|_| ())
-        .map_err(std::io::Error::from_raw_os_error)
+    select_config(Some(config)).map(|_| ()).map_err(std::io::Error::from_raw_os_error)
 }
-
 fn call_runtime_admin(op: Op) -> std::io::Result<()> {
     let apply = || -> Result<()> {
         mutation_context()?;
-        // Requiring selected configuration avoids committing either singleton
-        // on an unconfigured management call. Packet runtimes are already live.
         if RUNTIME.get().is_none() {
             match CONFIG.get() {
                 Some(Ok(Some(_))) => (),
-                Some(Err(error)) => return Err(*error),
+                Some(Err(e)) => return Err(*e),
                 _ => return Err(EINVAL),
             }
         }
@@ -480,105 +324,47 @@ fn call_runtime_admin(op: Op) -> std::io::Result<()> {
     };
     apply().map_err(std::io::Error::from_raw_os_error)
 }
-
 fn call_fd_admin(fd: i32, op: impl FnOnce() -> Result<Op>) -> std::io::Result<()> {
-    let apply = || -> Result<()> {
+    (|| -> Result<()> {
         mutation_context()?;
-        let id = owned(fd)?.ok_or(EOPNOTSUPP)?;
-        call(id, op()?)?;
+        call(owned(fd)?.ok_or(EOPNOTSUPP)?, op()?)?;
         Ok(())
-    };
-    apply().map_err(std::io::Error::from_raw_os_error)
+    })()
+    .map_err(std::io::Error::from_raw_os_error)
 }
-
-// Per-runtime administration, serialized with socket operations. This changes
-// admission only; it does not revoke pending sends or clear transport/cache state.
 pub fn set_fast_open_client_enabled(enabled: bool) -> std::io::Result<()> {
     call_runtime_admin(Op::SetFastOpenClientEnabled(enabled))
 }
-
-/// Set the policy for future active opens in this runtime. ApplicationProtected
-/// asserts agreement with the services the application will contact. Existing
-/// connections and already-deferred opens retain their admission; caches survive.
 pub fn set_fast_open_client_default_policy(policy: FastOpenClientPolicy) -> std::io::Result<()> {
     call_runtime_admin(Op::SetFastOpenClientDefaultPolicy(policy))
 }
-
-/// Override one fresh socket's client policy for an exact target IP and port.
-/// None removes the override. A supplied server cookie remains an explicit
-/// credential exchange; this setting does not enable TFO or erase failures.
-pub fn set_fast_open_client_policy(
-    fd: i32,
-    policy: Option<(SocketAddr, FastOpenClientPolicy)>,
-) -> std::io::Result<()> {
+pub fn set_fast_open_client_policy(fd: i32, policy: Option<(SocketAddr, FastOpenClientPolicy)>) -> std::io::Result<()> {
     call_fd_admin(fd, || Ok(Op::SetFastOpenClientPolicy(policy)))
 }
-
-/// Stage a cookie obtained from this target server for the local address on a fresh managed socket.
-/// None removes the staged credential. A zero-length cookie is valid only when
-/// the protected server explicitly supplied/agreed it (RFC7413 section7.3).
-/// No server agreement is inferred from an empty option or a local listener.
-/// Only the exact remote IP/port uses it. The Fast Open option remains on wire;
-/// cold peer MSS defaults still apply.
-/// This neither enables TFO calls nor clears independent failure evidence.
-pub fn set_fast_open_server_cookie(
-    fd: i32,
-    credential: Option<(SocketAddr, FastOpenCookie)>,
-) -> std::io::Result<()> {
+pub fn set_fast_open_server_cookie(fd: i32, credential: Option<(SocketAddr, FastOpenCookie)>) -> std::io::Result<()> {
     call_fd_admin(fd, || Ok(Op::SetFastOpenServerCookie(credential)))
 }
-
-/// Select a managed local listener as receive authority for a fresh active
-/// socket. The listener identity is resolved now and checked again at open and
-/// admission. None clears selection. This does not enable outgoing Fast Open.
 pub fn set_fast_open_receive_authority(fd: i32, listener_fd: Option<i32>) -> std::io::Result<()> {
     call_fd_admin(fd, || {
-        let listener = listener_fd
-            .map(|fd| owned(fd)?.ok_or(EOPNOTSUPP))
-            .transpose()?;
+        let listener = listener_fd.map(|fd| owned(fd)?.ok_or(EOPNOTSUPP)).transpose()?;
         Ok(Op::SetFastOpenReceiveAuthority(listener))
     })
 }
-
-/// Change future early admissions on one managed listening socket. TFO service
-/// and listener enablement remain separate. ApplicationProtected is appropriate
-/// only for applications with independent resource/amplification protection and
-/// normal Fast Open replay tolerance. Existing children keep their policy.
-pub fn set_listener_fast_open_early_data_policy(
-    fd: i32,
-    policy: FastOpenEarlyDataPolicy,
-) -> std::io::Result<()> {
+pub fn set_listener_fast_open_early_data_policy(fd: i32, policy: FastOpenEarlyDataPolicy) -> std::io::Result<()> {
     call_fd_admin(fd, || Ok(Op::SetListenerFastOpenEarlyDataPolicy(policy)))
 }
-
-// Per-destination same-path transport policy, serialized with the owner. None
-// removes the override. MTU changes cover existing connections; creation hints
-// affect future connections only. A held affected output returns WouldBlock.
-pub fn set_destination_route(
-    destination: impl Into<IpAddr>,
-    policy: Option<RoutePolicy>,
-) -> std::io::Result<()> {
+pub fn set_destination_route(destination: impl Into<IpAddr>, policy: Option<RoutePolicy>) -> std::io::Result<()> {
     call_runtime_admin(Op::SetDestinationRoute(destination.into(), policy))
 }
 
-fn configured() -> Result<bool> {
-    select_config(None).map(Option::is_some)
-}
+fn configured() -> Result<bool> { select_config(None).map(Option::is_some) }
 fn child() -> bool {
     let pid = PID.load(Ordering::Acquire);
     pid != 0 && pid != unsafe { syscall(SYS_getpid) as i32 }
 }
 fn runtime() -> Result<&'static Runtime> {
-    if child() {
-        return Err(EOWNERDEAD);
-    }
-    PID.compare_exchange(
-        0,
-        unsafe { syscall(SYS_getpid) as i32 },
-        Ordering::AcqRel,
-        Ordering::Acquire,
-    )
-    .ok();
+    if child() { return Err(EOWNERDEAD); }
+    PID.compare_exchange(0, unsafe { syscall(SYS_getpid) as i32 }, Ordering::AcqRel, Ordering::Acquire).ok();
     RUNTIME
         .get_or_init(|| {
             let old = set_internal(true);
@@ -595,16 +381,11 @@ fn runtime() -> Result<&'static Runtime> {
 }
 fn owned(fd: i32) -> Result<Option<u64>> {
     // Native signal-handler I/O must not touch TLS, allocate, or acquire a lock.
-    if !inherited(&SOCKET_FDS, fd) {
-        return Ok(None);
-    }
-    // Reject interrupted native readers and vanished fork-thread locks alike.
+    if !inherited(&SOCKET_FDS, fd) { return Ok(None); }
     mutation_context()?;
     let mut tokens = TOKENS.lock().map_err(|_| EIO)?;
     if let Some(t) = tokens.get(&fd) {
-        if t.matches(fd) {
-            return Ok(Some(t.id));
-        }
+        if t.matches(fd) { return Ok(Some(t.id)); }
         let last = remove_alias(&mut tokens, fd);
         drop(tokens);
         let _ = finish_close(last);
@@ -614,157 +395,81 @@ fn owned(fd: i32) -> Result<Option<u64>> {
 fn call(id: u64, op: Op) -> Result<Reply> {
     let buffered = if matches!(op, Op::Ready | Op::Available) {
         TOKENS.lock().map_err(|_| EIO)?.buffered(id)
-    } else {
-        0
-    };
-    let available = matches!(op, Op::Available);
-    let ready = matches!(op, Op::Ready);
+    } else { 0 };
+    let (available, ready) = (matches!(op, Op::Available), matches!(op, Op::Ready));
     let mut reply = runtime()?.call(id, op)?;
-    if available {
-        reply.value += buffered as i32;
-    }
-    if ready && buffered != 0 {
-        reply.value |= EPOLLIN;
-    }
+    if available { reply.value += buffered as i32; }
+    if ready && buffered != 0 { reply.value |= EPOLLIN; }
     Ok(reply)
 }
 fn ffi(f: impl FnOnce() -> Result<i64>) -> i64 {
     struct Depth;
-    impl Drop for Depth {
-        fn drop(&mut self) {
-            DEPTH.with(|d| d.set(d.get() - 1));
-        }
-    }
+    impl Drop for Depth { fn drop(&mut self) { DEPTH.with(|d| d.set(d.get() - 1)); } }
     DEPTH.with(|d| d.set(d.get() + 1));
     let _depth = Depth;
     match catch_unwind(AssertUnwindSafe(f)).unwrap_or(Err(EIO)) {
         Ok(n) => n,
-        Err(e) => {
-            unsafe {
-                *__errno_location() = e;
-            }
-            -1
-        }
+        Err(e) => { unsafe { *__errno_location() = e; } -1 }
     }
 }
-fn raw(n: c_long) -> Result<i64> {
-    if n < 0 { Err(errno()) } else { Ok(n) }
-}
-// All application memory crosses the kernel's fault-reporting boundary. Never
-// form a Rust reference/slice from a foreign pointer (even when non-null).
+fn raw(n: c_long) -> Result<i64> { if n < 0 { Err(errno()) } else { Ok(n) } }
 fn memory(local: *mut u8, remote: *mut u8, len: usize, write: bool) -> Result<()> {
-    if len == 0 {
-        return Ok(());
-    }
-    (remote as usize)
-        .checked_add(len)
-        .filter(|&n| n <= isize::MAX as usize)
-        .ok_or(EFAULT)?;
-    let local = iovec {
-        iov_base: local.cast(),
-        iov_len: len,
-    };
-    let remote = iovec {
-        iov_base: remote.cast(),
-        iov_len: len,
-    };
+    if len == 0 { return Ok(()); }
+    (remote as usize).checked_add(len).filter(|&n| n <= isize::MAX as usize).ok_or(EFAULT)?;
+    let local = iovec { iov_base: local.cast(), iov_len: len };
+    let remote = iovec { iov_base: remote.cast(), iov_len: len };
     let n = unsafe {
         syscall(
-            if write {
-                SYS_process_vm_writev
-            } else {
-                SYS_process_vm_readv
-            },
-            syscall(SYS_getpid),
-            &local,
-            1usize,
-            &remote,
-            1usize,
-            0usize,
+            if write { SYS_process_vm_writev } else { SYS_process_vm_readv },
+            syscall(SYS_getpid), &local, 1usize, &remote, 1usize, 0usize,
         )
     };
-    if n < 0 {
-        return Err(errno());
-    }
-    if n as usize != len {
-        return Err(EFAULT);
-    }
+    if n < 0 { return Err(errno()); }
+    if n as usize != len { return Err(EFAULT); }
     Ok(())
 }
 fn copy_out(p: *mut u8, bytes: &[u8]) -> Result<()> {
     memory(bytes.as_ptr().cast_mut(), p, bytes.len(), true)
 }
-// T is a C ABI POD type at each call site below, with no invalid bit patterns.
 fn load<T: Copy>(p: *const T) -> Result<T> {
     let mut value = std::mem::MaybeUninit::<T>::uninit();
-    memory(
-        value.as_mut_ptr().cast(),
-        p.cast_mut().cast(),
-        std::mem::size_of::<T>(),
-        false,
-    )?;
+    memory(value.as_mut_ptr().cast(), p.cast_mut().cast(), std::mem::size_of::<T>(), false)?;
     Ok(unsafe { value.assume_init() })
 }
 fn store<T: Copy>(p: *mut T, value: &T) -> Result<()> {
-    memory(
-        (value as *const T).cast_mut().cast(),
-        p.cast(),
-        std::mem::size_of::<T>(),
-        true,
-    )
+    memory((value as *const T).cast_mut().cast(), p.cast(), std::mem::size_of::<T>(), true)
 }
 fn load_array<T: Copy>(p: *const T, n: usize, cap: usize) -> Result<Vec<T>> {
-    if n > cap {
-        return Err(EINVAL);
-    }
+    if n > cap { return Err(EINVAL); }
     let len = n.checked_mul(std::mem::size_of::<T>()).ok_or(EINVAL)?;
     let mut out = Vec::<T>::with_capacity(n);
     memory(out.as_mut_ptr().cast(), p.cast_mut().cast(), len, false)?;
-    unsafe {
-        out.set_len(n);
-    }
+    unsafe { out.set_len(n); }
     Ok(out)
 }
 fn store_array<T: Copy>(p: *mut T, values: &[T]) -> Result<()> {
-    memory(
-        values.as_ptr().cast_mut().cast(),
-        p.cast(),
-        std::mem::size_of_val(values),
-        true,
-    )
+    memory(values.as_ptr().cast_mut().cast(), p.cast(), std::mem::size_of_val(values), true)
 }
-// Keep at most BYTES staged bytes per socket until every requested copyout
-// succeeds. Partial foreign-memory writes may occur, but a failed read consumes
-// no staged stream bytes. Serialize concurrent readers without holding TOKENS.
-fn read_into(
-    fd: i32,
-    id: u64,
-    n: usize,
-    flags: i32,
-    output: impl FnOnce(&[u8]) -> Result<()>,
-) -> Result<i64> {
-    let deadline = Deadline::socket(id, false, flags & MSG_DONTWAIT != 0)?;
-    let input = TOKENS
-        .lock()
-        .map_err(|_| EIO)?
-        .get(&fd)
-        .filter(|t| t.id == id)
-        .ok_or(EBADF)?
-        .input
-        .clone();
-    let mut bytes = loop {
+fn get_input(fd: i32, id: u64) -> Result<Arc<Input>> {
+    Ok(TOKENS.lock().map_err(|_| EIO)?.get(&fd).filter(|t| t.id == id).ok_or(EBADF)?.input.clone())
+}
+fn lock_input<'a>(input: &'a Input, id: u64, flags: i32, deadline: &Deadline) -> Result<std::sync::MutexGuard<'a, Vec<u8>>> {
+    loop {
         match input.bytes.try_lock() {
-            Ok(bytes) => break bytes,
+            Ok(guard) => return Ok(guard),
             Err(std::sync::TryLockError::Poisoned(_)) => return Err(EIO),
             Err(std::sync::TryLockError::WouldBlock) => {
-                if flags & MSG_DONTWAIT != 0 || !blocking(id)? {
-                    return Err(EAGAIN);
-                }
-                wait_until(id, EPOLLIN, &deadline)?;
+                if flags & MSG_DONTWAIT != 0 || !blocking(id)? { return Err(EAGAIN); }
+                wait_until(id, EPOLLIN, deadline)?;
                 std::thread::yield_now();
             }
         }
-    };
+    }
+}
+fn read_into(fd: i32, id: u64, n: usize, flags: i32, output: impl FnOnce(&[u8]) -> Result<()>) -> Result<i64> {
+    let deadline = Deadline::socket(id, false, flags & MSG_DONTWAIT != 0)?;
+    let input = get_input(fd, id)?;
+    let mut bytes = lock_input(&input, id, flags, &deadline)?;
     read_into_locked(&input, &mut bytes, id, n, flags, &deadline, output)
 }
 fn read_into_locked(
@@ -776,13 +481,8 @@ fn read_into_locked(
     deadline: &Deadline,
     output: impl FnOnce(&[u8]) -> Result<()>,
 ) -> Result<i64> {
-    read_prefix_locked(input, bytes, id, n, flags, deadline, |bytes| {
-        output(bytes)?;
-        Ok(bytes.len())
-    })
+    read_prefix_locked(input, bytes, id, n, flags, deadline, |b| { output(b)?; Ok(b.len()) })
 }
-// Pipe submission may accept a prefix. Keep the rest staged and in core until
-// that exact prefix has been submitted; caller holds the shared OFD reader lock.
 fn read_prefix_locked(
     input: &Input,
     bytes: &mut Vec<u8>,
@@ -797,56 +497,44 @@ fn read_prefix_locked(
         output(&[])?;
         return Ok(0);
     }
-    if !bytes.is_empty() && n > bytes.len() && input.pending.load(Ordering::Acquire) == bytes.len()
-    {
-        // All staged bytes still belong to core. A prior small EFAULT must
-        // not limit a later larger receive to that old staging size.
-        let reply = call(id, Op::Peek(n.min(runtime::BYTES)))?;
-        *bytes = reply.bytes;
+    if !bytes.is_empty() && n > bytes.len() && input.pending.load(Ordering::Acquire) == bytes.len() {
+        *bytes = call(id, Op::Peek(n.min(runtime::BYTES)))?.bytes;
         input.pending.store(bytes.len(), Ordering::Release);
         input.ready.store(bytes.len(), Ordering::Release);
     }
     if flags & MSG_PEEK != 0 && bytes.is_empty() {
-        let reply = retry_until(
-            id,
-            Op::Peek(n.min(runtime::BYTES)),
-            flags & MSG_DONTWAIT != 0,
-            EPOLLIN,
-            deadline,
-        )?;
+        let reply = retry_until(id, Op::Peek(n.min(runtime::BYTES)), flags & MSG_DONTWAIT != 0, EPOLLIN, deadline)?;
         return Ok(output(&reply.bytes)? as i64);
     }
     if bytes.is_empty() {
-        *bytes = retry_until(
-            id,
-            Op::Peek(n.min(runtime::BYTES)),
-            flags & MSG_DONTWAIT != 0,
-            EPOLLIN,
-            deadline,
-        )?
-        .bytes;
+        *bytes = retry_until(id, Op::Peek(n.min(runtime::BYTES)), flags & MSG_DONTWAIT != 0, EPOLLIN, deadline)?.bytes;
         input.pending.store(bytes.len(), Ordering::Release);
         input.ready.store(bytes.len(), Ordering::Release);
     }
     let n = n.min(bytes.len());
     let submitted = output(&bytes[..n])?;
-    if submitted > n {
-        return Err(EIO);
-    }
-    let n = submitted;
+    if submitted > n { return Err(EIO); }
     if flags & MSG_PEEK == 0 {
         let pending = input.pending.load(Ordering::Acquire);
         if pending != 0 {
-            let consumed = call(id, Op::Read(n.min(pending)))?.value as usize;
-            if consumed != n.min(pending) {
-                return Err(EIO);
-            }
+            let consumed = call(id, Op::Read(submitted.min(pending)))?.value as usize;
+            if consumed != submitted.min(pending) { return Err(EIO); }
             input.pending.store(pending - consumed, Ordering::Release);
         }
-        bytes.drain(..n);
+        bytes.drain(..submitted);
     }
     input.ready.store(bytes.len(), Ordering::Release);
-    Ok(n as i64)
+    Ok(submitted as i64)
+}
+fn copy_to_destinations(bytes: &[u8], destinations: &[(usize, usize)]) -> Result<()> {
+    let mut at = 0;
+    for &(addr, cap) in destinations {
+        let count = cap.min(bytes.len() - at);
+        copy_out(addr as *mut u8, &bytes[at..at + count])?;
+        at += count;
+        if at == bytes.len() { break; }
+    }
+    Ok(())
 }
 fn read_to(
     fd: i32,
@@ -856,97 +544,37 @@ fn read_to(
     destinations: Vec<(usize, usize)>,
     copies: Vec<(usize, Vec<u8>)>,
 ) -> Result<i64> {
-    let input = TOKENS
-        .lock()
-        .map_err(|_| EIO)?
-        .get(&fd)
-        .filter(|t| t.id == id)
-        .ok_or(EBADF)?
-        .input
-        .clone();
+    let input = get_input(fd, id)?;
     #[cfg(test)]
-    READ_TO_BEFORE_LOCK.with(|hook| {
-        if let Some(hook) = hook.borrow_mut().take() {
-            hook();
-        }
-    });
+    READ_TO_BEFORE_LOCK.with(|h| { if let Some(cb) = h.borrow_mut().take() { cb(); } });
     let deadline = Deadline::socket(id, false, flags & MSG_DONTWAIT != 0)?;
-    let mut bytes = loop {
-        match input.bytes.try_lock() {
-            Ok(guard) => break guard,
-            Err(std::sync::TryLockError::Poisoned(_)) => return Err(EIO),
-            Err(std::sync::TryLockError::WouldBlock) => {
-                if flags & MSG_DONTWAIT != 0 || !blocking(id)? {
-                    return Err(EAGAIN);
-                }
-                wait_until(id, EPOLLIN, &deadline)?;
-                std::thread::yield_now();
-            }
-        }
-    };
-    // Decide only under the shared OFD lock: recvmsg may have staged bytes
-    // while this reader waited, including after a failed ancillary copyout.
+    let mut bytes = lock_input(&input, id, flags, &deadline)?;
     if !bytes.is_empty() {
-        return read_into_locked(&input, &mut bytes, id, n, flags, &deadline, |bytes| {
-            let mut at = 0;
-            for &(address, capacity) in &destinations {
-                let count = capacity.min(bytes.len() - at);
-                copy_out(address as *mut u8, &bytes[at..at + count])?;
-                at += count;
-                if at == bytes.len() {
-                    break;
-                }
-            }
-            for (address, bytes) in &copies {
-                copy_out(*address as *mut u8, bytes)?;
-            }
+        return read_into_locked(&input, &mut bytes, id, n, flags, &deadline, |b| {
+            copy_to_destinations(b, &destinations)?;
+            for (addr, data) in &copies { copy_out(*addr as *mut u8, data)?; }
             Ok(())
         });
     }
-    let reply = retry_until(
-        id,
-        Op::ReadTo(n.min(runtime::BYTES), flags, destinations, copies),
-        flags & MSG_DONTWAIT != 0,
-        EPOLLIN,
-        &deadline,
-    )?;
-    Ok(reply.value as i64)
+    Ok(retry_until(id, Op::ReadTo(n.min(runtime::BYTES), flags, destinations, copies), flags & MSG_DONTWAIT != 0, EPOLLIN, &deadline)?.value as i64)
 }
 fn token(flags: i32) -> Result<(i32, Token)> {
-    let fd = unsafe {
-        syscall(
-            SYS_socket,
-            AF_UNIX,
-            SOCK_STREAM | (flags & (SOCK_NONBLOCK | SOCK_CLOEXEC)),
-            0,
-        ) as i32
-    };
-    if fd < 0 {
-        return Err(errno());
-    }
+    let fd = unsafe { syscall(SYS_socket, AF_UNIX, SOCK_STREAM | (flags & (SOCK_NONBLOCK | SOCK_CLOEXEC)), 0) as i32 };
+    if fd < 0 { return Err(errno()); }
     let retained = unsafe { syscall(SYS_fcntl, fd, F_DUPFD_CLOEXEC, 0) as i32 };
     let mut st: stat = unsafe { std::mem::zeroed() };
     if retained < 0 || unsafe { syscall(SYS_fstat, fd, &mut st) } < 0 {
         let e = errno();
         unsafe {
             syscall(SYS_close, fd);
-            if retained >= 0 {
-                syscall(SYS_close, retained);
-            }
+            if retained >= 0 { syscall(SYS_close, retained); }
         }
         return Err(e);
     }
-    Ok((
-        fd,
-        Token {
-            slot: None,
-            id: 0,
-            retained: Arc::new(Retained(retained)),
-            dev: st.st_dev,
-            ino: st.st_ino,
-            input: Arc::new(Input::default()),
-        },
-    ))
+    Ok((fd, Token {
+        slot: None, id: 0, retained: Arc::new(Retained(retained)),
+        dev: st.st_dev, ino: st.st_ino, input: Arc::new(Input::default()),
+    }))
 }
 fn install(fd: i32, mut t: Token, id: u64) -> Result<i64> {
     let result = (|| {
@@ -956,18 +584,13 @@ fn install(fd: i32, mut t: Token, id: u64) -> Result<i64> {
         Ok(fd as i64)
     })();
     if result.is_err() {
-        unsafe {
-            syscall(SYS_close, fd);
-        }
+        unsafe { syscall(SYS_close, fd); }
         let _ = call(id, Op::Close);
     }
     result
 }
-fn blocking(id: u64) -> Result<bool> {
-    Ok(call(id, Op::Flags(F_GETFL, 0))?.value & O_NONBLOCK == 0)
-}
-// Use an elapsed budget rather than Instant + duration: every finite u64
-// microsecond timeout remains representable, even beyond Instant's range.
+fn blocking(id: u64) -> Result<bool> { Ok(call(id, Op::Flags(F_GETFL, 0))?.value & O_NONBLOCK == 0) }
+
 struct Deadline {
     start: std::time::Instant,
     budget: Option<std::time::Duration>,
@@ -975,24 +598,15 @@ struct Deadline {
 impl Deadline {
     fn socket(id: u64, send: bool, dontwait: bool) -> Result<Self> {
         let start = std::time::Instant::now();
-        let micros = if dontwait {
-            0
-        } else {
-            call(id, Op::GetTimeout(send))?.timeout_us
-        };
-        Ok(Self {
-            start,
-            budget: (micros != 0).then(|| std::time::Duration::from_micros(micros)),
-        })
+        let micros = if dontwait { 0 } else { call(id, Op::GetTimeout(send))?.timeout_us };
+        Ok(Self { start, budget: (micros != 0).then(|| std::time::Duration::from_micros(micros)) })
     }
     fn poll_ms(&self) -> Result<i32> {
         match self.budget {
             None => Ok(10),
             Some(budget) => {
                 let left = budget.checked_sub(self.start.elapsed()).ok_or(EAGAIN)?;
-                if left.is_zero() {
-                    return Err(EAGAIN);
-                }
+                if left.is_zero() { return Err(EAGAIN); }
                 Ok(left.as_millis().saturating_add(1).min(10) as i32)
             }
         }
@@ -1001,14 +615,8 @@ impl Deadline {
 fn wait_until(id: u64, events: i32, deadline: &Deadline) -> Result<()> {
     loop {
         let ms = deadline.poll_ms()?;
-        if call(id, Op::Ready)?.value & (events | EPOLLERR | EPOLLHUP) != 0 {
-            return Ok(());
-        }
-        let mut p = pollfd {
-            fd: runtime()?.wake,
-            events: POLLIN,
-            revents: 0,
-        };
+        if call(id, Op::Ready)?.value & (events | EPOLLERR | EPOLLHUP) != 0 { return Ok(()); }
+        let mut p = pollfd { fd: runtime()?.wake, events: POLLIN, revents: 0 };
         raw(unsafe { syscall(SYS_poll, &mut p, 1, ms) })?;
         drain_wake();
     }
@@ -1016,72 +624,43 @@ fn wait_until(id: u64, events: i32, deadline: &Deadline) -> Result<()> {
 fn drain_wake() {
     if let Some(Ok(r)) = RUNTIME.get() {
         let mut n = 0u64;
-        unsafe {
-            syscall(SYS_read, r.wake, &mut n, 8);
-        }
+        unsafe { syscall(SYS_read, r.wake, &mut n, 8); }
     }
 }
 fn retry(id: u64, op: Op, dontwait: bool, events: i32) -> Result<Reply> {
-    let deadline = Deadline::socket(id, events == EPOLLOUT, dontwait)?;
-    retry_until(id, op, dontwait, events, &deadline)
+    retry_until(id, op, dontwait, events, &Deadline::socket(id, events == EPOLLOUT, dontwait)?)
 }
-fn retry_until(
-    id: u64,
-    op: Op,
-    dontwait: bool,
-    _events: i32,
-    deadline: &Deadline,
-) -> Result<Reply> {
-    if dontwait || !blocking(id)? {
-        return call(id, op);
-    }
-    let left = deadline
-        .budget
-        .map(|budget| budget.checked_sub(deadline.start.elapsed()).ok_or(EAGAIN))
-        .transpose()?;
+fn retry_until(id: u64, op: Op, dontwait: bool, _events: i32, deadline: &Deadline) -> Result<Reply> {
+    if dontwait || !blocking(id)? { return call(id, op); }
+    let left = deadline.budget.map(|b| b.checked_sub(deadline.start.elapsed()).ok_or(EAGAIN)).transpose()?;
     call(id, Op::Wait(Box::new(op), left))
 }
+fn maybe_sigpipe(res: &Result<Reply>, flags: i32) {
+    if matches!(res, Err(EPIPE)) && flags & MSG_NOSIGNAL == 0 {
+        unsafe { syscall(SYS_tgkill, syscall(SYS_getpid), syscall(SYS_gettid), SIGPIPE); }
+    }
+}
 unsafe fn address(p: *const sockaddr, len: socklen_t) -> Result<SocketAddr> {
-    if p.is_null() {
-        return Err(EFAULT);
-    }
-    if len < 2 {
-        return Err(EINVAL);
-    }
+    if p.is_null() { return Err(EFAULT); }
+    if len < 2 { return Err(EINVAL); }
     match load(p.cast::<u16>())? as i32 {
         AF_INET => {
-            if (len as usize) < std::mem::size_of::<sockaddr_in>() {
-                return Err(EINVAL);
-            }
+            if (len as usize) < std::mem::size_of::<sockaddr_in>() { return Err(EINVAL); }
             let p = load(p.cast::<sockaddr_in>())?;
-            Ok(SocketAddr::new(
-                Ipv4Addr::from(p.sin_addr.s_addr.to_ne_bytes()).into(),
-                u16::from_be(p.sin_port),
-            ))
+            Ok(SocketAddr::new(Ipv4Addr::from(p.sin_addr.s_addr.to_ne_bytes()).into(), u16::from_be(p.sin_port)))
         }
         AF_INET6 => {
-            if (len as usize) < std::mem::size_of::<sockaddr_in6>() {
-                return Err(EINVAL);
-            }
+            if (len as usize) < std::mem::size_of::<sockaddr_in6>() { return Err(EINVAL); }
             let p = load(p.cast::<sockaddr_in6>())?;
             let addr = std::net::SocketAddrV6::new(
-                p.sin6_addr.s6_addr.into(),
-                u16::from_be(p.sin6_port),
-                u32::from_be(p.sin6_flowinfo),
-                p.sin6_scope_id,
+                p.sin6_addr.s6_addr.into(), u16::from_be(p.sin6_port), u32::from_be(p.sin6_flowinfo), p.sin6_scope_id,
             );
-            // sin6_scope_id stays the raw interface index: the runtime
-            // resolves it to a live link (or ignores it for an address
-            // without link scope, as Linux does).
-            if addr.flowinfo() != 0 {
-                return Err(EOPNOTSUPP);
-            }
+            if addr.flowinfo() != 0 { return Err(EOPNOTSUPP); }
             Ok(addr.into())
         }
         _ => Err(EAFNOSUPPORT),
     }
 }
-// Linux rejects AF_UNSPEC for an implicit Fast Open connect (not a disconnect).
 unsafe fn send_address(p: *const sockaddr, len: socklen_t, flags: i32) -> Result<SocketAddr> {
     if flags & MSG_FASTOPEN != 0 && len >= 2 && load(p.cast::<u16>())? as i32 == AF_UNSPEC {
         return Err(EOPNOTSUPP);
@@ -1089,56 +668,39 @@ unsafe fn send_address(p: *const sockaddr, len: socklen_t, flags: i32) -> Result
     unsafe { address(p, len) }
 }
 unsafe fn output_addr(addr: SocketAddr, p: *mut sockaddr, len: *mut socklen_t) -> Result<()> {
-    if p.is_null() {
-        return Ok(());
-    }
-    if len.is_null() {
-        return Err(EFAULT);
-    }
-    let (mut storage, size) = match addr {
+    if p.is_null() { return Ok(()); }
+    if len.is_null() { return Err(EFAULT); }
+    let mut storage = [0u8; std::mem::size_of::<sockaddr_in6>()];
+    let size = match addr {
         SocketAddr::V4(addr) => {
             let a = sockaddr_in {
                 sin_family: AF_INET as u16,
                 sin_port: addr.port().to_be(),
-                sin_addr: in_addr {
-                    s_addr: u32::from_ne_bytes(addr.ip().octets()),
-                },
+                sin_addr: in_addr { s_addr: u32::from_ne_bytes(addr.ip().octets()) },
                 sin_zero: [0; 8],
             };
-            let mut storage = [0u8; std::mem::size_of::<sockaddr_in6>()];
-            storage[..std::mem::size_of::<sockaddr_in>()].copy_from_slice(unsafe {
-                std::slice::from_raw_parts(
-                    (&a as *const sockaddr_in).cast(),
-                    std::mem::size_of::<sockaddr_in>(),
-                )
-            });
-            (storage, std::mem::size_of::<sockaddr_in>())
+            let sz = std::mem::size_of::<sockaddr_in>();
+            storage[..sz].copy_from_slice(unsafe { std::slice::from_raw_parts((&a as *const sockaddr_in).cast(), sz) });
+            sz
         }
         SocketAddr::V6(addr) => {
             let a = sockaddr_in6 {
                 sin6_family: AF_INET6 as u16,
                 sin6_port: addr.port().to_be(),
                 sin6_flowinfo: addr.flowinfo().to_be(),
-                sin6_addr: in6_addr {
-                    s6_addr: addr.ip().octets(),
-                },
+                sin6_addr: in6_addr { s6_addr: addr.ip().octets() },
                 sin6_scope_id: addr.scope_id(),
             };
-            let mut storage = [0u8; std::mem::size_of::<sockaddr_in6>()];
-            storage.copy_from_slice(unsafe {
-                std::slice::from_raw_parts(
-                    (&a as *const sockaddr_in6).cast(),
-                    std::mem::size_of::<sockaddr_in6>(),
-                )
-            });
-            (storage, std::mem::size_of::<sockaddr_in6>())
+            let sz = std::mem::size_of::<sockaddr_in6>();
+            storage.copy_from_slice(unsafe { std::slice::from_raw_parts((&a as *const sockaddr_in6).cast(), sz) });
+            sz
         }
     };
     let n = (load(len)? as usize).min(size);
     memory(storage.as_mut_ptr(), p.cast(), n, true)?;
-    store(len, &(size as u32))?;
-    Ok(())
+    store(len, &(size as u32))
 }
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ntcp_managed_socket(domain: i32, kind: i32, protocol: i32) -> i32 {
     ffi(|| {
@@ -1150,86 +712,45 @@ pub unsafe extern "C" fn ntcp_managed_socket(domain: i32, kind: i32, protocol: i
             return raw(unsafe { syscall(SYS_socket, domain, kind, protocol) });
         }
         mutation_context()?;
-        if kind & !(SOCK_NONBLOCK | SOCK_CLOEXEC | 0xf) != 0 {
-            return Err(EINVAL);
-        }
-        if ![0, IPPROTO_TCP].contains(&protocol) {
-            return Err(EPROTONOSUPPORT);
-        }
+        if kind & !(SOCK_NONBLOCK | SOCK_CLOEXEC | 0xf) != 0 { return Err(EINVAL); }
+        if ![0, IPPROTO_TCP].contains(&protocol) { return Err(EPROTONOSUPPORT); }
         let rt = runtime()?;
-        if domain == AF_INET && rt.family != AF_INET {
-            return Err(EAFNOSUPPORT);
-        }
+        if domain == AF_INET && rt.family != AF_INET { return Err(EAFNOSUPPORT); }
         let (fd, t) = token(kind)?;
-        match rt.call(
-            0,
-            if domain == rt.family {
-                Op::New(kind)
-            } else {
-                Op::NewDomain(domain, kind)
-            },
-        ) {
+        let op = if domain == rt.family { Op::New(kind) } else { Op::NewDomain(domain, kind) };
+        match rt.call(0, op) {
             Ok(reply) => install(fd, t, reply.value as u64),
-            Err(e) => {
-                unsafe {
-                    syscall(SYS_close, fd);
-                }
-                Err(e)
-            }
+            Err(e) => { unsafe { syscall(SYS_close, fd); } Err(e) }
         }
     }) as i32
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ntcp_managed_bind(fd: i32, p: *const sockaddr, len: socklen_t) -> i32 {
     ffi(|| match owned(fd)? {
-        Some(id) => {
-            call(id, Op::Bind(unsafe { address(p, len)? }))?;
-            Ok(0)
-        }
+        Some(id) => { call(id, Op::Bind(unsafe { address(p, len)? }))?; Ok(0) }
         None => raw(unsafe { syscall(SYS_bind, fd, p, len) }),
     }) as i32
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ntcp_managed_listen(fd: i32, backlog: i32) -> i32 {
     ffi(|| match owned(fd)? {
-        Some(id) => {
-            call(id, Op::Listen(backlog))?;
-            Ok(0)
-        }
+        Some(id) => { call(id, Op::Listen(backlog))?; Ok(0) }
         None => raw(unsafe { syscall(SYS_listen, fd, backlog) }),
     }) as i32
 }
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ntcp_managed_accept4(
-    fd: i32,
-    p: *mut sockaddr,
-    len: *mut socklen_t,
-    flags: i32,
-) -> i32 {
+pub unsafe extern "C" fn ntcp_managed_accept4(fd: i32, p: *mut sockaddr, len: *mut socklen_t, flags: i32) -> i32 {
     ffi(|| {
-        let Some(id) = owned(fd)? else {
-            return raw(unsafe { syscall(SYS_accept4, fd, p, len, flags) });
-        };
-        if flags & !(SOCK_NONBLOCK | SOCK_CLOEXEC) != 0 {
-            return Err(EINVAL);
-        }
-        if !p.is_null() && len.is_null() {
-            return Err(EFAULT);
-        }
+        let Some(id) = owned(fd)? else { return raw(unsafe { syscall(SYS_accept4, fd, p, len, flags) }) };
+        if flags & !(SOCK_NONBLOCK | SOCK_CLOEXEC) != 0 { return Err(EINVAL); }
+        if !p.is_null() && len.is_null() { return Err(EFAULT); }
         let (newfd, t) = token(flags)?;
         let reply = match retry(id, Op::Accept(flags), false, EPOLLIN) {
             Ok(r) => r,
-            Err(e) => {
-                unsafe {
-                    syscall(SYS_close, newfd);
-                }
-                return Err(e);
-            }
+            Err(e) => { unsafe { syscall(SYS_close, newfd); } return Err(e); }
         };
         if let Err(e) = unsafe { output_addr(reply.addr.unwrap(), p, len) } {
-            unsafe {
-                syscall(SYS_close, newfd);
-            }
+            unsafe { syscall(SYS_close, newfd); }
             let _ = call(reply.value as u64, Op::Close);
             return Err(e);
         }
@@ -1237,27 +758,19 @@ pub unsafe extern "C" fn ntcp_managed_accept4(
     }) as i32
 }
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ntcp_managed_accept(
-    fd: i32,
-    p: *mut sockaddr,
-    len: *mut socklen_t,
-) -> i32 {
+pub unsafe extern "C" fn ntcp_managed_accept(fd: i32, p: *mut sockaddr, len: *mut socklen_t) -> i32 {
     unsafe { ntcp_managed_accept4(fd, p, len, 0) }
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ntcp_managed_connect(fd: i32, p: *const sockaddr, len: socklen_t) -> i32 {
     ffi(|| {
-        let Some(id) = owned(fd)? else {
-            return raw(unsafe { syscall(SYS_connect, fd, p, len) });
-        };
+        let Some(id) = owned(fd)? else { return raw(unsafe { syscall(SYS_connect, fd, p, len) }) };
         let deadline = Deadline::socket(id, true, false)?;
         let remote = unsafe { address(p, len)? };
         match call(id, Op::Connect(remote)) {
-            Err(EINPROGRESS) if blocking(id)? => {
-                retry_until(id, Op::FinishConnect, false, EPOLLOUT, &deadline)
-                    .map(|_| 0)
-                    .map_err(|e| if e == EAGAIN { EINPROGRESS } else { e })
-            }
+            Err(EINPROGRESS) if blocking(id)? => retry_until(id, Op::FinishConnect, false, EPOLLOUT, &deadline)
+                .map(|_| 0)
+                .map_err(|e| if e == EAGAIN { EINPROGRESS } else { e }),
             result => result.map(|_| 0),
         }
     }) as i32
@@ -1273,16 +786,10 @@ pub unsafe extern "C" fn ntcp_managed_close(fd: i32) -> i32 {
     ffi(|| {
         mutation_context()?;
         #[cfg(test)]
-        CLOSE_BEFORE_LOCK.with(|hook| {
-            if let Some(hook) = hook.borrow_mut().take() {
-                hook();
-            }
-        });
+        CLOSE_BEFORE_LOCK.with(|h| { if let Some(cb) = h.borrow_mut().take() { cb(); } });
         let (closed, last) = {
             let mut tokens = TOKENS.lock().map_err(|_| EIO)?;
             let _mutation = Mutation::enter();
-            // Also remove stale aliases: closing a reused native fd must not
-            // leave an owner lifetime pinned by an invalid registry entry.
             let closed = raw(unsafe { syscall(SYS_close, fd) });
             let last = remove_alias(&mut tokens, fd);
             readiness::close_epoll(fd)?;
@@ -1297,52 +804,26 @@ pub unsafe extern "C" fn ntcp_managed_close(fd: i32) -> i32 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ntcp_managed_shutdown(fd: i32, how: i32) -> i32 {
     ffi(|| match owned(fd)? {
-        Some(id) => {
-            call(id, Op::Shutdown(how))?;
-            Ok(0)
-        }
+        Some(id) => { call(id, Op::Shutdown(how))?; Ok(0) }
         None => raw(unsafe { syscall(SYS_shutdown, fd, how) }),
     }) as i32
 }
 unsafe fn name(fd: i32, p: *mut sockaddr, len: *mut socklen_t, peer: bool) -> i32 {
     ffi(|| match owned(fd)? {
         Some(id) => {
-            if p.is_null() || len.is_null() {
-                return Err(EFAULT);
-            }
-            unsafe {
-                output_addr(call(id, Op::Name(peer))?.addr.unwrap(), p, len)?;
-            }
+            if p.is_null() || len.is_null() { return Err(EFAULT); }
+            unsafe { output_addr(call(id, Op::Name(peer))?.addr.unwrap(), p, len)?; }
             Ok(0)
         }
-        None => raw(unsafe {
-            syscall(
-                if peer {
-                    SYS_getpeername
-                } else {
-                    SYS_getsockname
-                },
-                fd,
-                p,
-                len,
-            )
-        }),
+        None => raw(unsafe { syscall(if peer { SYS_getpeername } else { SYS_getsockname }, fd, p, len) }),
     }) as i32
 }
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ntcp_managed_getsockname(
-    fd: i32,
-    p: *mut sockaddr,
-    len: *mut socklen_t,
-) -> i32 {
+pub unsafe extern "C" fn ntcp_managed_getsockname(fd: i32, p: *mut sockaddr, len: *mut socklen_t) -> i32 {
     unsafe { name(fd, p, len, false) }
 }
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ntcp_managed_getpeername(
-    fd: i32,
-    p: *mut sockaddr,
-    len: *mut socklen_t,
-) -> i32 {
+pub unsafe extern "C" fn ntcp_managed_getpeername(fd: i32, p: *mut sockaddr, len: *mut socklen_t) -> i32 {
     unsafe { name(fd, p, len, true) }
 }
 unsafe fn transfer(fd: i32, p: *mut c_void, n: usize, flags: i32, write: bool) -> Result<i64> {
@@ -1351,228 +832,94 @@ unsafe fn transfer(fd: i32, p: *mut c_void, n: usize, flags: i32, write: bool) -
             if write {
                 syscall(SYS_sendto, fd, p, n, flags, ptr::null::<sockaddr>(), 0)
             } else {
-                syscall(
-                    SYS_recvfrom,
-                    fd,
-                    p,
-                    n,
-                    flags,
-                    ptr::null_mut::<sockaddr>(),
-                    ptr::null_mut::<socklen_t>(),
-                )
+                syscall(SYS_recvfrom, fd, p, n, flags, ptr::null_mut::<sockaddr>(), ptr::null_mut::<socklen_t>())
             }
         });
     };
-    if flags
-        & !(MSG_DONTWAIT
-            | if write {
-                MSG_NOSIGNAL | MSG_ZEROCOPY | MSG_MORE | MSG_EOR | MSG_FASTOPEN
-            } else {
-                MSG_PEEK
-            })
-        != 0
-    {
-        return Err(runtime::unsupported_option("send/recv flags"));
-    }
-    if !write && n != 0 && p.is_null() {
-        return Err(EFAULT);
-    }
-    if n > isize::MAX as usize {
-        return Err(EINVAL);
-    }
+    let allowed = MSG_DONTWAIT | if write { MSG_NOSIGNAL | MSG_ZEROCOPY | MSG_MORE | MSG_EOR | MSG_FASTOPEN } else { MSG_PEEK };
+    if flags & !allowed != 0 { return Err(runtime::unsupported_option("send/recv flags")); }
+    if !write && n != 0 && p.is_null() { return Err(EFAULT); }
+    if n > isize::MAX as usize { return Err(EINVAL); }
     if !write {
         return read_to(fd, id, n, flags, vec![(p as usize, n)], Vec::new());
     }
-    let op = Op::Send(vec![(p as usize, n)], flags);
-    let result = retry(
-        id,
-        op,
-        flags & MSG_DONTWAIT != 0,
-        if write { EPOLLOUT } else { EPOLLIN },
-    );
-    if let Err(EPIPE) = result
-        && write
-        && flags & MSG_NOSIGNAL == 0
-    {
-        unsafe {
-            syscall(
-                SYS_tgkill,
-                syscall(SYS_getpid),
-                syscall(SYS_gettid),
-                SIGPIPE,
-            );
-        }
-    }
-    let reply = result?;
-    Ok(reply.value as i64)
+    let result = retry(id, Op::Send(vec![(p as usize, n)], flags), flags & MSG_DONTWAIT != 0, EPOLLOUT);
+    maybe_sigpipe(&result, flags);
+    Ok(result?.value as i64)
 }
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ntcp_managed_send(
-    fd: i32,
-    p: *const c_void,
-    n: usize,
-    flags: i32,
-) -> ssize_t {
+pub unsafe extern "C" fn ntcp_managed_send(fd: i32, p: *const c_void, n: usize, flags: i32) -> ssize_t {
     ffi(|| unsafe { transfer(fd, p.cast_mut(), n, flags, true) }) as ssize_t
 }
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ntcp_managed_recv(
-    fd: i32,
-    p: *mut c_void,
-    n: usize,
-    flags: i32,
-) -> ssize_t {
+pub unsafe extern "C" fn ntcp_managed_recv(fd: i32, p: *mut c_void, n: usize, flags: i32) -> ssize_t {
     ffi(|| unsafe { transfer(fd, p, n, flags, false) }) as ssize_t
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ntcp_managed_read(fd: i32, p: *mut c_void, n: usize) -> ssize_t {
-    if !inherited(&SOCKET_FDS, fd) {
-        return unsafe { syscall(SYS_read, fd, p, n) as ssize_t };
-    }
-    ffi(|| {
-        if owned(fd)?.is_none() {
-            raw(unsafe { syscall(SYS_read, fd, p, n) })
-        } else {
-            unsafe { transfer(fd, p, n, 0, false) }
-        }
-    }) as ssize_t
+    if !inherited(&SOCKET_FDS, fd) { return unsafe { syscall(SYS_read, fd, p, n) as ssize_t }; }
+    ffi(|| if owned(fd)?.is_none() { raw(unsafe { syscall(SYS_read, fd, p, n) }) } else { unsafe { transfer(fd, p, n, 0, false) } }) as ssize_t
 }
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ntcp_managed___read_chk(
-    fd: i32,
-    p: *mut c_void,
-    n: usize,
-    size: usize,
-) -> ssize_t {
-    if n > size {
-        unsafe {
-            __chk_fail();
-        }
-    }
+pub unsafe extern "C" fn ntcp_managed_write(fd: i32, p: *const c_void, n: usize) -> ssize_t {
+    if !inherited(&SOCKET_FDS, fd) { return unsafe { syscall(SYS_write, fd, p, n) as ssize_t }; }
+    ffi(|| if owned(fd)?.is_none() { raw(unsafe { syscall(SYS_write, fd, p, n) }) } else { unsafe { transfer(fd, p.cast_mut(), n, 0, true) } }) as ssize_t
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ntcp_managed___read_chk(fd: i32, p: *mut c_void, n: usize, size: usize) -> ssize_t {
+    if n > size { unsafe { __chk_fail(); } }
     unsafe { ntcp_managed_read(fd, p, n) }
 }
-unsafe extern "C" {
-    fn __chk_fail() -> !;
-}
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ntcp_managed___recv_chk(
-    fd: i32,
-    p: *mut c_void,
-    n: usize,
-    size: usize,
-    flags: i32,
-) -> ssize_t {
-    if n > size {
-        unsafe {
-            __chk_fail();
-        }
-    }
+pub unsafe extern "C" fn ntcp_managed___recv_chk(fd: i32, p: *mut c_void, n: usize, size: usize, flags: i32) -> ssize_t {
+    if n > size { unsafe { __chk_fail(); } }
     unsafe { ntcp_managed_recv(fd, p, n, flags) }
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ntcp_managed___recvfrom_chk(
-    fd: i32,
-    p: *mut c_void,
-    n: usize,
-    size: usize,
-    flags: i32,
-    addr: *mut sockaddr,
-    len: *mut socklen_t,
+    fd: i32, p: *mut c_void, n: usize, size: usize, flags: i32, addr: *mut sockaddr, len: *mut socklen_t,
 ) -> ssize_t {
-    if n > size {
-        unsafe {
-            __chk_fail();
-        }
-    }
+    if n > size { unsafe { __chk_fail(); } }
     unsafe { ntcp_managed_recvfrom(fd, p, n, flags, addr, len) }
 }
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn ntcp_managed_write(fd: i32, p: *const c_void, n: usize) -> ssize_t {
-    if !inherited(&SOCKET_FDS, fd) {
-        return unsafe { syscall(SYS_write, fd, p, n) as ssize_t };
-    }
-    ffi(|| {
-        if owned(fd)?.is_none() {
-            raw(unsafe { syscall(SYS_write, fd, p, n) })
-        } else {
-            unsafe { transfer(fd, p.cast_mut(), n, 0, true) }
-        }
-    }) as ssize_t
-}
+
 // SPDX-License-Identifier: GPL-2.0-or-later (ported copied zerocopy control ABI)
-fn error_queue(id: u64, p: *mut msghdr, m: msghdr) -> Result<i64> {
-    let input = TOKENS
-        .lock()
-        .map_err(|_| EIO)?
-        .of(id)
-        .next()
-        .ok_or(EBADF)?
-        .1
-        .input
-        .clone();
+fn error_queue(id: u64, p: *mut msghdr, _m: msghdr) -> Result<i64> {
+    let input = TOKENS.lock().map_err(|_| EIO)?.of(id).next().ok_or(EBADF)?.1.input.clone();
     let _guard = input.bytes.lock().map_err(|_| EIO)?;
-    let _ = m;
     Ok(call(id, Op::ErrorQueueTo(p as usize))?.value as i64)
 }
-// Linux __sock_cmsg_send: only generation bits can be overridden per send.
 fn send_timestamp_control(m: &msghdr) -> Result<Option<u32>> {
     let bytes = load_array(m.msg_control.cast::<u8>(), m.msg_controllen, 4096)?;
-    let mut at = 0;
-    let mut stamp = None;
+    let (mut at, mut stamp) = (0, None);
     while bytes.len() - at >= 16 {
         let len = usize::from_ne_bytes(bytes[at..at + 8].try_into().unwrap());
-        if len < 16 || len > bytes.len() - at {
-            return Err(EINVAL);
-        }
+        if len < 16 || len > bytes.len() - at { return Err(EINVAL); }
         let level = i32::from_ne_bytes(bytes[at + 8..at + 12].try_into().unwrap());
         let kind = i32::from_ne_bytes(bytes[at + 12..at + 16].try_into().unwrap());
-        if level != SOL_SOCKET || !matches!(kind, 37 | 65) {
-            return Err(EOPNOTSUPP);
-        }
-        if len != 20 {
-            return Err(EINVAL);
-        }
+        if level != SOL_SOCKET || !matches!(kind, 37 | 65) { return Err(EOPNOTSUPP); }
+        if len != 20 { return Err(EINVAL); }
         let flags = u32::from_ne_bytes(bytes[at + 16..at + 20].try_into().unwrap());
         timestamping::Options::default().per_send(flags)?;
         stamp = Some(flags);
         let advance = len.next_multiple_of(8);
-        if advance > bytes.len() - at {
-            break;
-        }
+        if advance > bytes.len() - at { break; }
         at += advance;
     }
-    if !bytes.is_empty() && bytes.len() < 16 {
-        return Err(EINVAL);
-    }
+    if !bytes.is_empty() && bytes.len() < 16 { return Err(EINVAL); }
     Ok(stamp)
 }
-fn push_cmsg(
-    m: &mut msghdr,
-    used: &mut usize,
-    level: i32,
-    kind: i32,
-    data: &[u8],
-) -> Result<()> {
+fn push_cmsg(m: &mut msghdr, used: &mut usize, level: i32, kind: i32, data: &[u8]) -> Result<()> {
     let (control, n, truncated) = socket_options::cmsg_control(
-        m.msg_controllen - *used,
-        !m.msg_control.is_null(),
-        level,
-        kind,
-        data,
+        m.msg_controllen - *used, !m.msg_control.is_null(), level, kind, data,
     );
     copy_out((m.msg_control as usize + *used) as *mut u8, &control)?;
     *used += n;
-    if truncated {
-        m.msg_flags |= MSG_CTRUNC;
-    }
+    if truncated { m.msg_flags |= MSG_CTRUNC; }
     Ok(())
 }
 fn errqueue_level_kind(family: i32) -> (i32, i32) {
-    if family == AF_INET6 {
-        (SOL_IPV6, IPV6_RECVERR)
-    } else {
-        (SOL_IP, IP_RECVERR)
-    }
+    if family == AF_INET6 { (SOL_IPV6, IPV6_RECVERR) } else { (SOL_IP, IP_RECVERR) }
 }
 fn copy_timestamp_completion(
     p: *mut msghdr,
@@ -1584,96 +931,52 @@ fn copy_timestamp_completion(
     family: i32,
 ) -> Result<usize> {
     let mut error = error.to_vec();
-    if family == AF_INET6 {
-        error.resize(44, 0);
-    }
+    if family == AF_INET6 { error.resize(44, 0); }
     let vectors = load_array(m.msg_iov, m.msg_iovlen, 1024)?;
     let mut copied = 0;
     for v in vectors {
         let n = v.iov_len.min(payload.len() - copied);
         copy_out(v.iov_base.cast(), &payload[copied..copied + n])?;
         copied += n;
-        if copied == payload.len() {
-            break;
-        }
+        if copied == payload.len() { break; }
     }
     m.msg_flags = MSG_ERRQUEUE | if copied < payload.len() { MSG_TRUNC } else { 0 };
     let mut used = 0;
-    if let Some(stamp) = stamp {
-        push_cmsg(&mut m, &mut used, SOL_SOCKET, kind, stamp)?;
-    }
-    let (err_level, err_kind) = errqueue_level_kind(family);
-    push_cmsg(&mut m, &mut used, err_level, err_kind, &error)?;
-    m.msg_namelen = 0;
-    m.msg_controllen = used;
+    if let Some(stamp) = stamp { push_cmsg(&mut m, &mut used, SOL_SOCKET, kind, stamp)?; }
+    let (el, ek) = errqueue_level_kind(family);
+    push_cmsg(&mut m, &mut used, el, ek, &error)?;
+    (m.msg_namelen, m.msg_controllen) = (0, used);
     store(p, &m)?;
     Ok(copied)
 }
-// SPDX-License-Identifier: GPL-2.0-or-later
-fn copy_completion_family(
-    p: *mut msghdr,
-    mut m: msghdr,
-    (lo, hi): (u32, u32),
-    copied: bool,
-    family: i32,
-) -> Result<()> {
-    let mut extended = vec![0u8; if family == AF_INET6 { 44 } else { 32 }]; // sock_extended_err + zero offender
+fn copy_completion_family(p: *mut msghdr, mut m: msghdr, (lo, hi): (u32, u32), copied: bool, family: i32) -> Result<()> {
+    let mut extended = vec![0u8; if family == AF_INET6 { 44 } else { 32 }];
     extended[4] = 5; // SO_EE_ORIGIN_ZEROCOPY
     extended[6] = u8::from(copied); // SO_EE_CODE_ZEROCOPY_COPIED
     extended[8..12].copy_from_slice(&lo.to_ne_bytes());
     extended[12..16].copy_from_slice(&hi.to_ne_bytes());
     m.msg_flags = MSG_ERRQUEUE;
     let mut used = 0;
-    let (err_level, err_kind) = errqueue_level_kind(family);
-    push_cmsg(&mut m, &mut used, err_level, err_kind, &extended)?;
-    m.msg_namelen = 0;
-    m.msg_controllen = used;
-    store(p, &m)?;
-    Ok(())
+    let (el, ek) = errqueue_level_kind(family);
+    push_cmsg(&mut m, &mut used, el, ek, &extended)?;
+    (m.msg_namelen, m.msg_controllen) = (0, used);
+    store(p, &m)
 }
-// Linux v6.12 net/core/scm.c put_cmsg: header must fit, payload may
-// truncate; reported control usage includes only available alignment padding.
-fn copy_recvmsg_timestamp(
-    p: *mut msghdr,
-    mut m: msghdr,
-    inq: Option<i32>,
-    stamp: Option<(i32, &[u8])>,
-) -> Result<()> {
+fn copy_recvmsg_timestamp(p: *mut msghdr, mut m: msghdr, inq: Option<i32>, stamp: Option<(i32, &[u8])>) -> Result<()> {
     let mut used = 0;
     m.msg_flags = 0;
-    if let Some(inq) = inq {
-        push_cmsg(&mut m, &mut used, 6, 36, &inq.to_ne_bytes())?;
-    }
-    if let Some((kind, stamp)) = stamp {
-        push_cmsg(&mut m, &mut used, SOL_SOCKET, kind, stamp)?;
-    }
+    if let Some(inq) = inq { push_cmsg(&mut m, &mut used, 6, 36, &inq.to_ne_bytes())?; }
+    if let Some((kind, stamp)) = stamp { push_cmsg(&mut m, &mut used, SOL_SOCKET, kind, stamp)?; }
     m.msg_controllen = used;
-    // Only output fields, never overwrite input pointers (or msghdr padding).
-    copy_out(
-        (p as usize + std::mem::offset_of!(msghdr, msg_namelen)) as *mut u8,
-        &m.msg_namelen.to_ne_bytes(),
-    )?;
-    copy_out(
-        (p as usize + std::mem::offset_of!(msghdr, msg_controllen)) as *mut u8,
-        &m.msg_controllen.to_ne_bytes(),
-    )?;
-    copy_out(
-        (p as usize + std::mem::offset_of!(msghdr, msg_flags)) as *mut u8,
-        &m.msg_flags.to_ne_bytes(),
-    )
+    copy_out((p as usize + std::mem::offset_of!(msghdr, msg_namelen)) as *mut u8, &m.msg_namelen.to_ne_bytes())?;
+    copy_out((p as usize + std::mem::offset_of!(msghdr, msg_controllen)) as *mut u8, &m.msg_controllen.to_ne_bytes())?;
+    copy_out((p as usize + std::mem::offset_of!(msghdr, msg_flags)) as *mut u8, &m.msg_flags.to_ne_bytes())
 }
-unsafe fn vectors(fd: i32, v: *const iovec, count: i32, flags: i32, write: bool) -> Result<i64> {
-    unsafe { vectors_output(fd, v, count, flags, write, Vec::new()) }
-}
-unsafe fn vectors_output(
-    fd: i32,
-    v: *const iovec,
-    count: i32,
-    flags: i32,
-    write: bool,
-    copies: Vec<(usize, Vec<u8>)>,
-) -> Result<i64> {
-    unsafe { vectors_timestamp(fd, v, count, flags, write, copies, (None, None)) }
+fn validate_iovecs(vectors: &[iovec], check_null: bool) -> Result<usize> {
+    vectors.iter().try_fold(0usize, |total, v| {
+        if check_null && v.iov_len != 0 && v.iov_base.is_null() { return Err(EFAULT); }
+        total.checked_add(v.iov_len).filter(|&n| n <= isize::MAX as usize).ok_or(EINVAL)
+    })
 }
 unsafe fn vectors_timestamp(
     fd: i32,
@@ -1684,132 +987,59 @@ unsafe fn vectors_timestamp(
     copies: Vec<(usize, Vec<u8>)>,
     (stamp, destination): (Option<u32>, Option<SocketAddr>),
 ) -> Result<i64> {
-    if !(0..=1024).contains(&count) {
-        return Err(EINVAL);
-    }
-    if count != 0 && v.is_null() {
-        return Err(EFAULT);
-    }
+    if !(0..=1024).contains(&count) { return Err(EINVAL); }
+    if count != 0 && v.is_null() { return Err(EFAULT); }
     let vectors = load_array(v, count as usize, 1024)?;
-    let mut total = 0usize;
-    for v in &vectors {
-        if !write && v.iov_len != 0 && v.iov_base.is_null() {
-            return Err(EFAULT);
-        }
-        total = total
-            .checked_add(v.iov_len)
-            .filter(|&n| n <= isize::MAX as usize)
-            .ok_or(EINVAL)?;
-    }
+    let total = validate_iovecs(&vectors, !write)?;
+    let id = owned(fd)?.ok_or(EBADF)?;
+    let bufs: Vec<_> = vectors.iter().map(|v| (v.iov_base as usize, v.iov_len)).collect();
     if write {
-        if flags & !(MSG_DONTWAIT | MSG_NOSIGNAL | MSG_ZEROCOPY | MSG_MORE | MSG_EOR | MSG_FASTOPEN)
-            != 0
-        {
+        if flags & !(MSG_DONTWAIT | MSG_NOSIGNAL | MSG_ZEROCOPY | MSG_MORE | MSG_EOR | MSG_FASTOPEN) != 0 {
             return Err(runtime::unsupported_option("send flags"));
         }
-        let id = owned(fd)?.ok_or(EBADF)?;
-        let sources = vectors
-            .iter()
-            .map(|v| (v.iov_base as usize, v.iov_len))
-            .collect();
-        let result = retry(
-            id,
-            if destination.is_some() || stamp.is_some() {
-                Op::SendTo(sources, flags, destination, stamp)
-            } else {
-                Op::Send(sources, flags)
-            },
-            flags & MSG_DONTWAIT != 0,
-            EPOLLOUT,
-        );
-        if matches!(result, Err(EPIPE)) && flags & MSG_NOSIGNAL == 0 {
-            unsafe {
-                syscall(
-                    SYS_tgkill,
-                    syscall(SYS_getpid),
-                    syscall(SYS_gettid),
-                    SIGPIPE,
-                );
-            }
-        }
+        let op = if destination.is_some() || stamp.is_some() {
+            Op::SendTo(bufs, flags, destination, stamp)
+        } else {
+            Op::Send(bufs, flags)
+        };
+        let result = retry(id, op, flags & MSG_DONTWAIT != 0, EPOLLOUT);
+        maybe_sigpipe(&result, flags);
         return Ok(result?.value as i64);
     }
     if flags & !(MSG_DONTWAIT | MSG_PEEK) != 0 {
         return Err(runtime::unsupported_option("send/recv flags"));
     }
-    let id = owned(fd)?.ok_or(EBADF)?;
-    let destinations = vectors
-        .iter()
-        .map(|v| (v.iov_base as usize, v.iov_len))
-        .collect();
-    read_to(
-        fd,
-        id,
-        total.min(runtime::BYTES),
-        flags,
-        destinations,
-        copies,
-    )
+    read_to(fd, id, total.min(runtime::BYTES), flags, bufs, copies)
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ntcp_managed_readv(fd: i32, v: *const iovec, n: i32) -> ssize_t {
-    ffi(|| {
-        if owned(fd)?.is_none() {
-            raw(unsafe { syscall(SYS_readv, fd, v, n) })
-        } else {
-            unsafe { vectors(fd, v, n, 0, false) }
-        }
-    }) as ssize_t
+    ffi(|| if owned(fd)?.is_none() { raw(unsafe { syscall(SYS_readv, fd, v, n) }) }
+        else { unsafe { vectors_timestamp(fd, v, n, 0, false, Vec::new(), (None, None)) } }) as ssize_t
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ntcp_managed_writev(fd: i32, v: *const iovec, n: i32) -> ssize_t {
-    ffi(|| {
-        if owned(fd)?.is_none() {
-            raw(unsafe { syscall(SYS_writev, fd, v, n) })
-        } else {
-            unsafe { vectors(fd, v, n, 0, true) }
-        }
-    }) as ssize_t
+    ffi(|| if owned(fd)?.is_none() { raw(unsafe { syscall(SYS_writev, fd, v, n) }) }
+        else { unsafe { vectors_timestamp(fd, v, n, 0, true, Vec::new(), (None, None)) } }) as ssize_t
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ntcp_managed_sendmsg(fd: i32, p: *const msghdr, flags: i32) -> ssize_t {
     ffi(|| {
-        if owned(fd)?.is_none() {
-            return raw(unsafe { syscall(SYS_sendmsg, fd, p, flags) });
-        }
-        if p.is_null() {
-            return Err(EFAULT);
-        }
+        if owned(fd)?.is_none() { return raw(unsafe { syscall(SYS_sendmsg, fd, p, flags) }); }
+        if p.is_null() { return Err(EFAULT); }
         let m = load(p)?;
         let stamp = send_timestamp_control(&m)?;
         let destination = if !m.msg_name.is_null() {
             Some(unsafe { send_address(m.msg_name.cast(), m.msg_namelen, flags)? })
-        } else {
-            None
-        };
+        } else { None };
         let n = i32::try_from(m.msg_iovlen).map_err(|_| EINVAL)?;
-        unsafe {
-            vectors_timestamp(
-                fd,
-                m.msg_iov,
-                n,
-                flags,
-                true,
-                Vec::new(),
-                (stamp, destination),
-            )
-        }
+        unsafe { vectors_timestamp(fd, m.msg_iov, n, flags, true, Vec::new(), (stamp, destination)) }
     }) as ssize_t
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ntcp_managed_recvmsg(fd: i32, p: *mut msghdr, flags: i32) -> ssize_t {
     ffi(|| {
-        let Some(id) = owned(fd)? else {
-            return raw(unsafe { syscall(SYS_recvmsg, fd, p, flags) });
-        };
-        if p.is_null() {
-            return Err(EFAULT);
-        }
+        let Some(id) = owned(fd)? else { return raw(unsafe { syscall(SYS_recvmsg, fd, p, flags) }) };
+        if p.is_null() { return Err(EFAULT); }
         let mut m = load(p)?;
         if flags & MSG_ERRQUEUE != 0 {
             if flags & !(MSG_ERRQUEUE | MSG_DONTWAIT) != 0 {
@@ -1823,52 +1053,18 @@ pub unsafe extern "C" fn ntcp_managed_recvmsg(fd: i32, p: *mut msghdr, flags: i3
         }
         let n = i32::try_from(m.msg_iovlen).map_err(|_| EINVAL)?;
         if !m.msg_name.is_null() {
-            unsafe {
-                output_addr(
-                    call(id, Op::Name(true))?.addr.unwrap(),
-                    m.msg_name.cast(),
-                    &mut m.msg_namelen,
-                )?;
-            }
+            unsafe { output_addr(call(id, Op::Name(true))?.addr.unwrap(), m.msg_name.cast(), &mut m.msg_namelen)?; }
         }
-        if !(0..=1024).contains(&n) {
-            return Err(EINVAL);
-        }
+        if !(0..=1024).contains(&n) { return Err(EINVAL); }
         let vectors = load_array(m.msg_iov, n as usize, 1024)?;
-        let total = vectors.iter().try_fold(0usize, |total, v| {
-            if v.iov_len != 0 && v.iov_base.is_null() {
-                return Err(EFAULT);
-            }
-            total
-                .checked_add(v.iov_len)
-                .filter(|&n| n <= isize::MAX as usize)
-                .ok_or(EINVAL)
-        })?;
-        // Keep stream bytes staged until payload, ancillary data and msghdr
-        // copyouts all succeed. INQ observes the logically post-read queue;
-        // PEEK never subtracts the copied bytes (Linux tcp_inq_hint).
+        let total = validate_iovecs(&vectors, true)?;
+        let dests: Vec<_> = vectors.iter().map(|v| (v.iov_base as usize, v.iov_len)).collect();
         read_into(fd, id, total, flags, |bytes| {
-            let mut at = 0;
-            for v in &vectors {
-                let count = v.iov_len.min(bytes.len() - at);
-                copy_out(v.iov_base.cast(), &bytes[at..at + count])?;
-                at += count;
-                if at == bytes.len() {
-                    break;
-                }
-            }
-            let inq = call(
-                id,
-                Op::Inq(if flags & MSG_PEEK != 0 {
-                    0
-                } else {
-                    bytes.len()
-                }),
-            )?;
+            copy_to_destinations(bytes, &dests)?;
+            let inq = call(id, Op::Inq(if flags & MSG_PEEK != 0 { 0 } else { bytes.len() }))?;
             let stamp = call(id, Op::RxTimestamp(bytes.len()))?;
             copy_recvmsg_timestamp(
-                p,
-                m,
+                p, m,
                 (inq.timeout_us != 0).then_some(inq.value),
                 (!stamp.bytes.is_empty()).then_some((stamp.value, &stamp.bytes)),
             )
@@ -1877,71 +1073,39 @@ pub unsafe extern "C" fn ntcp_managed_recvmsg(fd: i32, p: *mut msghdr, flags: i3
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ntcp_managed_sendto(
-    fd: i32,
-    p: *const c_void,
-    n: usize,
-    flags: i32,
-    addr: *const sockaddr,
-    len: socklen_t,
+    fd: i32, p: *const c_void, n: usize, flags: i32, addr: *const sockaddr, len: socklen_t,
 ) -> ssize_t {
     ffi(|| {
-        if owned(fd)?.is_none() {
-            return raw(unsafe { syscall(SYS_sendto, fd, p, n, flags, addr, len) });
-        }
-        let destination = if !addr.is_null() {
-            Some(unsafe { send_address(addr, len, flags)? })
-        } else if len != 0 {
-            return Err(EFAULT);
-        } else {
-            None
-        };
-        let vector = iovec {
-            iov_base: p.cast_mut(),
-            iov_len: n,
-        };
+        if owned(fd)?.is_none() { return raw(unsafe { syscall(SYS_sendto, fd, p, n, flags, addr, len) }); }
+        let destination = if !addr.is_null() { Some(unsafe { send_address(addr, len, flags)? }) }
+            else if len != 0 { return Err(EFAULT); } else { None };
+        let vector = iovec { iov_base: p.cast_mut(), iov_len: n };
         unsafe { vectors_timestamp(fd, &vector, 1, flags, true, Vec::new(), (None, destination)) }
     }) as ssize_t
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ntcp_managed_recvfrom(
-    fd: i32,
-    p: *mut c_void,
-    n: usize,
-    flags: i32,
-    addr: *mut sockaddr,
-    len: *mut socklen_t,
+    fd: i32, p: *mut c_void, n: usize, flags: i32, addr: *mut sockaddr, len: *mut socklen_t,
 ) -> ssize_t {
     ffi(|| {
-        let Some(id) = owned(fd)? else {
-            return raw(unsafe { syscall(SYS_recvfrom, fd, p, n, flags, addr, len) });
-        };
-        if !addr.is_null() && len.is_null() {
-            return Err(EFAULT);
-        }
-        if flags & !(MSG_DONTWAIT | MSG_PEEK) != 0 {
-            return Err(runtime::unsupported_option("send/recv flags"));
-        }
-        if n > isize::MAX as usize {
-            return Err(EINVAL);
-        }
+        let Some(id) = owned(fd)? else { return raw(unsafe { syscall(SYS_recvfrom, fd, p, n, flags, addr, len) }) };
+        if !addr.is_null() && len.is_null() { return Err(EFAULT); }
+        if flags & !(MSG_DONTWAIT | MSG_PEEK) != 0 { return Err(runtime::unsupported_option("send/recv flags")); }
+        if n > isize::MAX as usize { return Err(EINVAL); }
         if !addr.is_null() {
-            unsafe {
-                output_addr(call(id, Op::Name(true))?.addr.unwrap(), addr, len)?;
-            }
+            unsafe { output_addr(call(id, Op::Name(true))?.addr.unwrap(), addr, len)?; }
         }
         read_to(fd, id, n, flags, vec![(p as usize, n)], Vec::new())
     }) as ssize_t
 }
-// Exact exported socket-option boundary only; typed runtime operations stay available.
+
 fn socket_option_feature(level: i32, name: i32) -> Result<()> {
     if !cfg!(feature = "linux")
         && matches!(
             (level, name),
-            (IPPROTO_TCP, TCP_CORK | TCP_INFO | TCP_CC_INFO | TCP_USER_TIMEOUT
-                | TCP_NOTSENT_LOWAT | TCP_INQ | TCP_KEEPIDLE | TCP_KEEPINTVL
-                | TCP_KEEPCNT | TCP_FASTOPEN | TCP_FASTOPEN_CONNECT | TCP_FASTOPEN_KEY
-                | TCP_SYNCNT)
-                // SO_TIMESTAMPING_OLD / SO_TIMESTAMPING_NEW.
+            (IPPROTO_TCP, TCP_CORK | TCP_INFO | TCP_CC_INFO | TCP_USER_TIMEOUT | TCP_NOTSENT_LOWAT
+                | TCP_INQ | TCP_KEEPIDLE | TCP_KEEPINTVL | TCP_KEEPCNT | TCP_FASTOPEN
+                | TCP_FASTOPEN_CONNECT | TCP_FASTOPEN_KEY | TCP_SYNCNT)
                 | (SOL_SOCKET, SO_ZEROCOPY | SO_MARK | SO_DOMAIN | SO_PROTOCOL | 37 | 65)
                 | (IPPROTO_IP, IP_FREEBIND | IP_MTU_DISCOVER | IP_MTU)
                 | (IPPROTO_IPV6, IPV6_FREEBIND)
@@ -1951,53 +1115,30 @@ fn socket_option_feature(level: i32, name: i32) -> Result<()> {
     }
     Ok(())
 }
-// Linux old timeval and new __kernel_sock_timeval are both two signed
-// 64-bit fields on the supported x86_64/aarch64 ABIs.
 fn timeout_option(level: i32, name: i32) -> Option<bool> {
-    if level != SOL_SOCKET {
-        return None;
-    }
-    match name {
-        SO_RCVTIMEO | 66 => Some(false),
-        SO_SNDTIMEO | 67 => Some(true),
-        _ => None,
-    }
+    (level == SOL_SOCKET).then_some(match name {
+        SO_RCVTIMEO | 66 => false,
+        SO_SNDTIMEO | 67 => true,
+        _ => return None,
+    })
 }
-fn timeout_micros(value: [i64; 2]) -> Result<u64> {
-    let [seconds, micros] = value;
-    if !(0..1_000_000).contains(&micros) {
-        return Err(EDOM);
-    }
-    if seconds < 0 {
-        return Ok(0);
-    }
-    // Explicit precision policy: exact microseconds, not host jiffy rounding.
-    (seconds as u64)
-        .checked_mul(1_000_000)
-        .and_then(|n| n.checked_add(micros as u64))
-        .ok_or(EINVAL)
+fn timeout_micros([seconds, micros]: [i64; 2]) -> Result<u64> {
+    if !(0..1_000_000).contains(&micros) { return Err(EDOM); }
+    if seconds < 0 { return Ok(0); }
+    (seconds as u64).checked_mul(1_000_000).and_then(|n| n.checked_add(micros as u64)).ok_or(EINVAL)
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ntcp_managed_setsockopt(
-    fd: i32,
-    level: i32,
-    name: i32,
-    p: *const c_void,
-    len: socklen_t,
+    fd: i32, level: i32, name: i32, p: *const c_void, len: socklen_t,
 ) -> i32 {
     ffi(|| {
-        let Some(id) = owned(fd)? else {
-            return raw(unsafe { syscall(SYS_setsockopt, fd, level, name, p, len) });
-        };
+        let Some(id) = owned(fd)? else { return raw(unsafe { syscall(SYS_setsockopt, fd, level, name, p, len) }) };
         socket_option_feature(level, name)?;
         if (level, name) == (IPPROTO_TCP, TCP_FASTOPEN_KEY) {
             #[cfg(feature = "tfo-linux-cookie")]
             {
-                if len != 16 {
-                    return Err(EINVAL);
-                }
-                let key = LinuxSipHash24Key::new(load(p.cast::<[u8; 16]>())?);
-                call(id, Op::SetFastOpenKey(key))?;
+                if len != 16 { return Err(EINVAL); }
+                call(id, Op::SetFastOpenKey(LinuxSipHash24Key::new(load(p.cast::<[u8; 16]>())?)))?;
                 return Ok(0);
             }
             #[cfg(not(feature = "tfo-linux-cookie"))]
@@ -2005,65 +1146,37 @@ pub unsafe extern "C" fn ntcp_managed_setsockopt(
         }
         if matches!(
             (level, name),
-            (SOL_SOCKET, SO_SNDBUF | SO_RCVBUF | 37 | 65)
-                | (IPPROTO_TCP, TCP_FASTOPEN | TCP_FASTOPEN_CONNECT)
-        ) && (len as i32) < 4
-        {
+            (SOL_SOCKET, SO_SNDBUF | SO_RCVBUF | 37 | 65) | (IPPROTO_TCP, TCP_FASTOPEN | TCP_FASTOPEN_CONNECT)
+        ) && (len as i32) < 4 {
             return Err(EINVAL);
         }
         if (level, name) == (SOL_SOCKET, SO_LINGER) {
-            // Linux checks optlen against struct linger before copying it.
-            if len < 8 {
-                return Err(EINVAL);
-            }
+            if len < 8 { return Err(EINVAL); }
             let [onoff, linger] = load(p.cast::<[i32; 2]>())?;
             call(id, Op::SetLinger(onoff, linger))?;
             return Ok(0);
         }
-        if p.is_null() {
-            return Err(EFAULT);
-        }
+        if p.is_null() { return Err(EFAULT); }
         if let Some(send) = timeout_option(level, name) {
-            if len < 16 {
-                return Err(EINVAL);
-            }
-            let micros = timeout_micros(load(p.cast::<[i64; 2]>())?)?;
-            call(id, Op::SetTimeout(send, micros))?;
+            if len < 16 { return Err(EINVAL); }
+            call(id, Op::SetTimeout(send, timeout_micros(load(p.cast::<[i64; 2]>())?)?))?;
             return Ok(0);
         }
         if level == SOL_SOCKET && matches!(name, 37 | 65) && len == 8 {
-            let _ = load(p.cast::<[i32; 2]>())?; // Linux copies all of so_timestamping, even without BIND_PHC.
+            let _ = load(p.cast::<[i32; 2]>())?;
         }
-        let value = if level == IPPROTO_IP && name == IP_FREEBIND {
-            if len == 0 {
-                return Err(EINVAL);
-            }
-            if len < 4 {
-                load(p.cast::<u8>())? as i32
-            } else {
-                load(p.cast::<i32>())?
-            }
-        } else if level == IPPROTO_IP && matches!(name, IP_TOS | IP_MTU_DISCOVER) {
-            if len == 1 {
-                load(p.cast::<u8>())? as i32
-            } else if len == 4 {
-                load(p.cast::<i32>())?
-            } else {
-                return Err(EINVAL);
-            }
-        } else {
-            if len < 4 {
-                return Err(EINVAL);
-            }
-            load(p.cast::<i32>())?
+        let value = match (level, name) {
+            (IPPROTO_IP, IP_FREEBIND) if len == 0 => return Err(EINVAL),
+            (IPPROTO_IP, IP_FREEBIND) if len < 4 => load(p.cast::<u8>())? as i32,
+            (IPPROTO_IP, IP_TOS | IP_MTU_DISCOVER) if len == 1 => load(p.cast::<u8>())? as i32,
+            (IPPROTO_IP, IP_TOS | IP_MTU_DISCOVER) if len != 4 => return Err(EINVAL),
+            _ if len < 4 => return Err(EINVAL),
+            _ => load(p.cast::<i32>())?,
         };
         if (level, name) == (SOL_SOCKET, SO_MARK) {
-            let mut header = [0x20080522u32, 0]; // Linux capability ABI v3, current thread.
-            let mut data = [0u32; 6];
+            let (mut header, mut data) = ([0x20080522u32, 0], [0u32; 6]);
             raw(unsafe { syscall(SYS_capget, header.as_mut_ptr(), data.as_mut_ptr()) })?;
-            if data[0] & ((1 << 12) | (1 << 13)) == 0 {
-                return Err(EPERM);
-            }
+            if data[0] & ((1 << 12) | (1 << 13)) == 0 { return Err(EPERM); }
         }
         call(id, Op::Set(level, name, value))?;
         Ok(0)
@@ -2077,111 +1190,63 @@ fn write_opt(p: *mut c_void, len: *mut socklen_t, bytes: &[u8], requested: usize
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ntcp_managed_getsockopt(
-    fd: i32,
-    level: i32,
-    name: i32,
-    p: *mut c_void,
-    len: *mut socklen_t,
+    fd: i32, level: i32, name: i32, p: *mut c_void, len: *mut socklen_t,
 ) -> i32 {
     ffi(|| {
-        let Some(id) = owned(fd)? else {
-            return raw(unsafe { syscall(SYS_getsockopt, fd, level, name, p, len) });
-        };
+        let Some(id) = owned(fd)? else { return raw(unsafe { syscall(SYS_getsockopt, fd, level, name, p, len) }) };
         socket_option_feature(level, name)?;
-        // No key export: never route this binary option through the integer ABI.
-        if (level, name) == (IPPROTO_TCP, TCP_FASTOPEN_KEY) {
-            return Err(ENOPROTOOPT);
-        }
+        if (level, name) == (IPPROTO_TCP, TCP_FASTOPEN_KEY) { return Err(ENOPROTOOPT); }
         if matches!(
             (level, name),
-            (SOL_SOCKET, SO_SNDBUF | SO_RCVBUF | 37 | 65 | SO_LINGER)
-                | (IPPROTO_TCP, TCP_FASTOPEN | TCP_FASTOPEN_CONNECT)
+            (SOL_SOCKET, SO_SNDBUF | SO_RCVBUF | 37 | 65 | SO_LINGER) | (IPPROTO_TCP, TCP_FASTOPEN | TCP_FASTOPEN_CONNECT)
         ) {
             let requested = load(len)?;
-            if (requested as i32) < 0 {
-                return Err(EINVAL);
-            }
+            if (requested as i32) < 0 { return Err(EINVAL); }
             return if level == SOL_SOCKET && matches!(name, 37 | 65 | SO_LINGER) {
-                let op = if name == SO_LINGER {
-                    Op::GetLinger
-                } else {
-                    Op::Get(level, name)
-                };
+                let op = if name == SO_LINGER { Op::GetLinger } else { Op::Get(level, name) };
                 write_opt(p, len, &call(id, op)?.bytes, requested as usize)
             } else {
-                let value = call(id, Op::Get(level, name))?.value.to_ne_bytes();
-                write_opt(p, len, &value, requested as usize)
+                write_opt(p, len, &call(id, Op::Get(level, name))?.value.to_ne_bytes(), requested as usize)
             };
         }
-        if p.is_null() || len.is_null() {
-            return Err(EFAULT);
-        }
-        if level == IPPROTO_TCP && (load(len)? as i32) < 0 {
-            return Err(EINVAL);
-        }
+        if p.is_null() || len.is_null() { return Err(EFAULT); }
+        let requested = load(len)?;
+        if level == IPPROTO_TCP && (requested as i32) < 0 { return Err(EINVAL); }
         if let Some(send) = timeout_option(level, name) {
             let micros = call(id, Op::GetTimeout(send))?.timeout_us;
             let mut value = [0u8; 16];
             value[..8].copy_from_slice(&((micros / 1_000_000) as i64).to_ne_bytes());
             value[8..].copy_from_slice(&((micros % 1_000_000) as i64).to_ne_bytes());
-            return write_opt(p, len, &value, load(len)? as usize);
+            return write_opt(p, len, &value, requested as usize);
         }
-        if let Some(option) = match (level, name) {
-            (IPPROTO_TCP, TCP_INFO) => Some(1),
-            (IPPROTO_TCP, TCP_CC_INFO) => Some(2),
-            _ => None,
-        } {
-            let requested = load(len)? as usize;
-            let op = if option == 1 {
-                Op::TransportPrefix(option, requested)
-            } else {
-                Op::Transport(option)
-            };
-            return write_opt(p, len, &call(id, op)?.bytes, requested);
+        if let Some(option) = match (level, name) { (IPPROTO_TCP, TCP_INFO) => Some(1), (IPPROTO_TCP, TCP_CC_INFO) => Some(2), _ => None } {
+            let req = requested as usize;
+            let op = if option == 1 { Op::TransportPrefix(option, req) } else { Op::Transport(option) };
+            return write_opt(p, len, &call(id, op)?.bytes, req);
         }
         let value = call(id, Op::Get(level, name))?.value.to_ne_bytes();
-        let requested = load(len)? as usize;
-        let cap = if level == IPPROTO_IP
-            && matches!(name, IP_TOS | IP_MTU_DISCOVER)
-            && (1..4).contains(&requested)
-        {
-            1
-        } else {
-            requested
-        };
+        let req = requested as usize;
+        let cap = if level == IPPROTO_IP && matches!(name, IP_TOS | IP_MTU_DISCOVER) && (1..4).contains(&req) { 1 } else { req };
         write_opt(p, len, &value, cap)
     }) as i32
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn ntcp_fcntl_dispatch(fd: i32, cmd: i32, arg: c_ulong) -> i32 {
     ffi(|| {
-        if [F_DUPFD, F_DUPFD_CLOEXEC].contains(&cmd) {
-            return duplicate(fd, None, cmd, arg);
-        }
+        if [F_DUPFD, F_DUPFD_CLOEXEC].contains(&cmd) { return duplicate(fd, None, cmd, arg); }
         let Some(id) = owned(fd)? else {
             if cmd == F_GETOWN {
-                // Linux UAPI constants not exposed by libc on every target.
-                const F_GETOWN_EX: i32 = 16;
-                const F_OWNER_PGRP: i32 = 2;
                 #[repr(C)]
-                struct Owner {
-                    kind: i32,
-                    pid: i32,
-                }
+                struct Owner { kind: i32, pid: i32 }
                 let mut owner = Owner { kind: 0, pid: 0 };
-                raw(unsafe { syscall(SYS_fcntl, fd, F_GETOWN_EX, &mut owner) })?;
-                return Ok(if owner.kind == F_OWNER_PGRP {
-                    -owner.pid
-                } else {
-                    owner.pid
-                } as i64);
+                raw(unsafe { syscall(SYS_fcntl, fd, 16, &mut owner) })?; // F_GETOWN_EX
+                return Ok(if owner.kind == 2 { -owner.pid } else { owner.pid } as i64); // F_OWNER_PGRP
             }
             return raw(unsafe { syscall(SYS_fcntl, fd, cmd, arg) });
         };
         match cmd {
             F_GETFL | F_SETFL => Ok(call(id, Op::Flags(cmd, arg as i32))?.value as i64),
             F_GETFD | F_SETFD => raw(unsafe { syscall(SYS_fcntl, fd, cmd, arg) }),
-            F_DUPFD | F_DUPFD_CLOEXEC => duplicate(fd, None, cmd, arg),
             _ => Err(EOPNOTSUPP),
         }
     }) as i32
@@ -2189,22 +1254,16 @@ pub extern "C" fn ntcp_fcntl_dispatch(fd: i32, cmd: i32, arg: c_ulong) -> i32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn ntcp_ioctl_dispatch(fd: i32, cmd: c_ulong, arg: c_ulong) -> i32 {
     ffi(|| {
-        let Some(id) = owned(fd)? else {
-            return raw(unsafe { syscall(SYS_ioctl, fd, cmd, arg) });
-        };
+        let Some(id) = owned(fd)? else { return raw(unsafe { syscall(SYS_ioctl, fd, cmd, arg) }) };
         match cmd {
             FIONBIO => {
-                if arg == 0 {
-                    return Err(EFAULT);
-                }
+                if arg == 0 { return Err(EFAULT); }
                 let n = load(arg as *const i32)?;
                 call(id, Op::Flags(F_SETFL, if n != 0 { O_NONBLOCK } else { 0 }))?;
                 Ok(0)
             }
             FIONREAD => {
-                if arg == 0 {
-                    return Err(EFAULT);
-                }
+                if arg == 0 { return Err(EFAULT); }
                 store(arg as *mut i32, &call(id, Op::Available)?.value)?;
                 Ok(0)
             }
@@ -2213,13 +1272,10 @@ pub extern "C" fn ntcp_ioctl_dispatch(fd: i32, cmd: c_ulong, arg: c_ulong) -> i3
         }
     }) as i32
 }
-// ABI-preserving tail calls: C, not Rust, decodes optional varargs.
 boundary_entry!(fcntl, "ntcp_variadic_fcntl", () -> i32);
 boundary_entry!(fcntl64, "ntcp_variadic_fcntl", () -> i32);
 boundary_entry!(ioctl, "ntcp_variadic_ioctl", () -> i32);
-// Registry mutation and the kernel descriptor operation are serialized together.
-// Close/dup release TOKENS before epoll cleanup and owner RPCs; ctl alone
-// nests the locks in TOKENS -> EPOLLS order.
+
 fn remove_alias(tokens: &mut Tokens, fd: i32) -> Option<u64> {
     let t = tokens.remove(&fd)?;
     (!tokens.holds(t.id)).then_some(t.id)
@@ -2234,7 +1290,6 @@ fn finish_close(last: Option<u64>) -> Result<()> {
 fn duplicate(fd: i32, new: Option<i32>, cmd: i32, arg: c_ulong) -> Result<i64> {
     duplicate_registered(fd, new, cmd, arg).map(|(fd, _)| fd)
 }
-// Return alias registration from the same admission that pins the source.
 fn duplicate_registered(fd: i32, new: Option<i32>, cmd: i32, arg: c_ulong) -> Result<(i64, bool)> {
     let kernel = || unsafe {
         match new {
@@ -2244,7 +1299,6 @@ fn duplicate_registered(fd: i32, new: Option<i32>, cmd: i32, arg: c_ulong) -> Re
             None => syscall(SYS_fcntl, fd, cmd, arg),
         }
     };
-    // Classify *both* endpoints while protected from managed replacement.
     if let Some(_native) = NativeMutation::enter()
         && !inherited(&SOCKET_FDS, fd)
         && !readiness::tracked_epoll(fd)
@@ -2254,123 +1308,70 @@ fn duplicate_registered(fd: i32, new: Option<i32>, cmd: i32, arg: c_ulong) -> Re
     }
     mutation_context()?;
     #[cfg(test)]
-    DUP_BEFORE_LOCK.with(|hook| {
-        if let Some(hook) = hook.borrow_mut().take() {
-            hook();
-        }
-    });
+    DUP_BEFORE_LOCK.with(|h| { if let Some(cb) = h.borrow_mut().take() { cb(); } });
     let (result, last, registered) = {
         let mut tokens = TOKENS.lock().map_err(|_| EIO)?;
         let _mutation = Mutation::enter();
         #[cfg(test)]
-        DUP_AFTER_MUTATION.with(|hook| {
-            if let Some(hook) = hook.borrow_mut().take() {
-                hook();
-            }
-        });
-        if readiness::is_epoll(fd)? {
-            return Err(EOPNOTSUPP);
-        }
+        DUP_AFTER_MUTATION.with(|h| { if let Some(cb) = h.borrow_mut().take() { cb(); } });
+        if readiness::is_epoll(fd)? { return Err(EOPNOTSUPP); }
         if new == Some(fd) {
             let registered = tokens.get(&fd).is_some_and(|t| t.matches(fd));
             return raw(kernel()).map(|fd| (fd, registered));
         }
-        if cmd == SYS_dup3 as i32 && arg & !(O_CLOEXEC as c_ulong) != 0 {
-            return Err(EINVAL);
-        }
+        if cmd == SYS_dup3 as i32 && arg & !(O_CLOEXEC as c_ulong) != 0 { return Err(EINVAL); }
         let alias = tokens.get(&fd).filter(|t| t.matches(fd)).map(|t| Token {
-            slot: None,
-            id: t.id,
-            retained: t.retained.clone(),
-            dev: t.dev,
-            ino: t.ino,
-            input: t.input.clone(),
+            slot: None, id: t.id, retained: t.retained.clone(), dev: t.dev, ino: t.ino, input: t.input.clone(),
         });
         let source = alias.as_ref().map(|t| t.id);
         if alias.is_some() {
             let mut limit: rlimit = unsafe { std::mem::zeroed() };
             raw(unsafe { syscall(SYS_getrlimit, RLIMIT_NOFILE, &mut limit) })?;
-            if new.is_some_and(|n| n < 0 || n as rlim_t >= limit.rlim_cur) {
-                return Err(EBADF);
-            }
-            if new.is_none()
-                && [F_DUPFD, F_DUPFD_CLOEXEC].contains(&cmd)
+            if new.is_some_and(|n| n < 0 || n as rlim_t >= limit.rlim_cur) { return Err(EBADF); }
+            if new.is_none() && [F_DUPFD, F_DUPFD_CLOEXEC].contains(&cmd)
                 && ((arg as i32) < 0 || (arg as i32) as rlim_t >= limit.rlim_cur)
             {
                 return Err(EINVAL);
             }
         }
         let reused_slot = new.and_then(|n| tokens.get(&n)).and_then(|t| t.slot);
-        // dup2/dup3 claim the known target before the kernel call. dup and
-        // F_DUPFD learn the number from the kernel and claim it after.
         let slot = match (&alias, reused_slot, new) {
-            (Some(_), Some(slot), _) => Some(slot),
+            (Some(_), Some(s), _) => Some(s),
             (Some(_), None, Some(n)) => Some(reserve_fd(&SOCKET_FDS, n)?),
             _ => None,
         };
         let result = match raw(kernel()) {
             Ok(n) => n,
             Err(e) => {
-                if reused_slot.is_none()
-                    && let Some(slot) = slot
-                {
-                    SOCKET_FDS.release(slot);
-                }
+                if reused_slot.is_none() && let Some(s) = slot { SOCKET_FDS.release(s); }
                 return Err(e);
             }
         };
         let slot = match slot {
             None if alias.is_some() => match reserve_fd(&SOCKET_FDS, result as i32) {
-                Ok(slot) => Some(slot),
-                Err(e) => {
-                    // No one else knows the fresh number yet.
-                    unsafe {
-                        syscall(SYS_close, result);
-                    }
-                    return Err(e);
-                }
+                Ok(s) => Some(s),
+                Err(e) => { unsafe { syscall(SYS_close, result); } return Err(e); }
             },
-            slot => slot,
+            s => s,
         };
         #[cfg(test)]
-        DUP_AFTER_KERNEL.with(|hook| {
-            if let Some(hook) = hook.borrow_mut().take() {
-                hook();
-            }
-        });
-        if alias.is_some()
-            && let Some(t) = new.and_then(|n| tokens.get_mut(&n))
-        {
-            // Transfer the slot without briefly publishing a native fast path.
-            t.slot = None;
-        }
+        DUP_AFTER_KERNEL.with(|h| { if let Some(cb) = h.borrow_mut().take() { cb(); } });
+        if alias.is_some() && let Some(t) = new.and_then(|n| tokens.get_mut(&n)) { t.slot = None; }
         let last = new.and_then(|n| remove_alias(&mut tokens, n));
         if let Some(mut t) = alias {
             t.slot = slot;
             tokens.insert(result as i32, t);
         }
-        if let Some(n) = new {
-            readiness::close_epoll(n)?;
-        }
-        // Replacing another alias of the source cannot end its OFD lifetime.
-        (
-            result,
-            last.filter(|id| Some(*id) != source),
-            source.is_some(),
-        )
+        if let Some(n) = new { readiness::close_epoll(n)?; }
+        (result, last.filter(|id| Some(*id) != source), source.is_some())
     };
-    // dup2/dup3 ignore errors from the target's implicit close.
     let _ = finish_close(last);
     Ok((result, registered))
 }
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ntcp_managed_dup(fd: i32) -> i32 {
-    ffi(|| duplicate(fd, None, SYS_dup as i32, 0)) as i32
-}
+pub unsafe extern "C" fn ntcp_managed_dup(fd: i32) -> i32 { ffi(|| duplicate(fd, None, SYS_dup as i32, 0)) as i32 }
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ntcp_managed_dup2(fd: i32, new: i32) -> i32 {
-    ffi(|| duplicate(fd, Some(new), SYS_dup2 as i32, 0)) as i32
-}
+pub unsafe extern "C" fn ntcp_managed_dup2(fd: i32, new: i32) -> i32 { ffi(|| duplicate(fd, Some(new), SYS_dup2 as i32, 0)) as i32 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ntcp_managed_dup3(fd: i32, new: i32, flags: i32) -> i32 {
     ffi(|| duplicate(fd, Some(new), SYS_dup3 as i32, flags as c_ulong)) as i32
@@ -2387,7 +1388,6 @@ mod tests {
         install(fd, t, id).unwrap();
         (fd, id)
     }
-
     fn raise_nofile(wanted: rlim_t) -> bool {
         let mut limit: rlimit = unsafe { std::mem::zeroed() };
         assert_eq!(unsafe { getrlimit(RLIMIT_NOFILE, &mut limit) }, 0);
@@ -2400,9 +1400,7 @@ mod tests {
 
     #[test]
     fn so_linger_abi_round_trip_lengths_and_faults() {
-        if !run_child("tests::so_linger_abi_round_trip_lengths_and_faults", "NTCP_TEST_LINGER_ABI_CHILD") {
-            return;
-        }
+        if !run_child("tests::so_linger_abi_round_trip_lengths_and_faults", "NTCP_TEST_LINGER_ABI_CHILD") { return; }
         assert!(RUNTIME.set(Ok(Runtime::in_memory_test())).is_ok());
         let (fd, _) = new_in_memory(SOCK_NONBLOCK);
         let get = |req: socklen_t| {
@@ -2410,97 +1408,71 @@ mod tests {
             let r = unsafe { ntcp_managed_getsockopt(fd, SOL_SOCKET, SO_LINGER, b.as_mut_ptr().cast(), &mut len) };
             (r, len, b)
         };
-        let set = |v: [i32; 2], len: socklen_t| unsafe {
-            ntcp_managed_setsockopt(fd, SOL_SOCKET, SO_LINGER, v.as_ptr().cast(), len)
-        };
+        let set = |v: [i32; 2], len: socklen_t| unsafe { ntcp_managed_setsockopt(fd, SOL_SOCKET, SO_LINGER, v.as_ptr().cast(), len) };
         let linger = |b: [u8; 16]| [i32::from_ne_bytes(b[..4].try_into().unwrap()), i32::from_ne_bytes(b[4..8].try_into().unwrap())];
-        let (r, l, b) = get(8);
-        assert_eq!((r, l, linger(b)), (0, 8, [0, 0]));
+        let (r, l, b) = get(8); assert_eq!((r, l, linger(b)), (0, 8, [0, 0]));
         assert_eq!(set([1, 5], 8), 0);
-        let (r, l, b) = get(16);
-        assert_eq!((r, l, linger(b), &b[8..]), (0, 8, [1, 5], &[0xa5; 8][..]));
-        let (r, l, b) = get(4);
-        assert_eq!((r, l, &b[..4], &b[4..]), (0, 4, &1i32.to_ne_bytes()[..], &[0xa5; 12][..]));
+        let (r, l, b) = get(16); assert_eq!((r, l, linger(b), &b[8..]), (0, 8, [1, 5], &[0xa5; 8][..]));
+        let (r, l, b) = get(4); assert_eq!((r, l, &b[..4], &b[4..]), (0, 4, &1i32.to_ne_bytes()[..], &[0xa5; 12][..]));
         assert_eq!((get(u32::MAX).0, get(u32::MAX).1, errno()), (-1, u32::MAX, EINVAL));
         assert_eq!((set([0, 9], 7), errno()), (-1, EINVAL));
         assert_eq!((unsafe { ntcp_managed_setsockopt(fd, SOL_SOCKET, SO_LINGER, ptr::null(), 8) }, errno()), (-1, EFAULT));
-        assert_eq!(linger(get(8).2), [1, 5]);
-        assert_eq!(set([0, 9], 12), 0);
-        assert_eq!(linger(get(8).2), [0, 5]);
-        assert_eq!(set([1, -1], 8), 0);
-        assert_eq!(linger(get(8).2), [1, (i64::MAX / 1000) as i32]);
-        assert_eq!(set([1, 0], 8), 0);
-        assert_eq!(linger(get(8).2), [1, 0]);
+        for (v, len, want) in [([0, 9], 12, [0, 5]), ([1, -1], 8, [1, (i64::MAX / 1000) as i32]), ([1, 0], 8, [1, 0])] {
+            assert_eq!((set(v, len), linger(get(8).2)), (0, want));
+        }
         assert_eq!(unsafe { close(fd) }, 0);
     }
 
     #[cfg(feature = "linux")]
     #[test]
     fn tcp_info_prefix_abi_lengths_and_faults() {
-        if !run_child("tests::tcp_info_prefix_abi_lengths_and_faults", "NTCP_TEST_INFO_ABI_CHILD") {
-            return;
-        }
+        if !run_child("tests::tcp_info_prefix_abi_lengths_and_faults", "NTCP_TEST_INFO_ABI_CHILD") { return; }
         assert!(RUNTIME.set(Ok(Runtime::in_memory_test())).is_ok());
         let (fd, id) = new_in_memory(SOCK_NONBLOCK);
         assert_eq!(call(id, Op::Connect("10.73.0.3:2000".parse().unwrap())).unwrap_err(), EINPROGRESS);
         let full = call(id, Op::Transport(1)).unwrap().bytes;
         assert_eq!((full.len(), full[0]), (280, 2));
         let assert_prefix = |bytes: &[u8]| {
-            for (o, &b) in bytes.iter().enumerate() {
-                if !(52..56).contains(&o) {
-                    assert_eq!(b, full[o], "offset {o}");
-                }
-            }
+            for (o, &b) in bytes.iter().enumerate() { if !(52..56).contains(&o) { assert_eq!(b, full[o], "offset {o}"); } }
         };
         unsafe {
             for req in [0, 1, 6, 7, 9, 191, 192, 193, 195, 196, 280, 512] {
                 let (mut b, mut len) = ([0xa5; 512], req);
-                assert_eq!(ntcp_managed_getsockopt(fd, IPPROTO_TCP, TCP_INFO, b.as_mut_ptr().cast(), &mut len), 0);
-                assert_eq!(len, req.min(280));
+                assert_eq!((ntcp_managed_getsockopt(fd, IPPROTO_TCP, TCP_INFO, b.as_mut_ptr().cast(), &mut len), len), (0, req.min(280)));
                 assert_prefix(&b[..len as usize]);
                 assert!(b[len as usize..].iter().all(|&x| x == 0xa5));
             }
             for req in [1 << 31, u32::MAX] {
                 let (mut b, mut len) = ([0xa5; 280], req);
-                assert_eq!(ntcp_managed_getsockopt(fd, IPPROTO_TCP, TCP_INFO, b.as_mut_ptr().cast(), &mut len), -1);
-                assert_eq!((errno(), len, b), (EINVAL, req, [0xa5; 280]));
+                assert_eq!((ntcp_managed_getsockopt(fd, IPPROTO_TCP, TCP_INFO, b.as_mut_ptr().cast(), &mut len), errno(), len, b), (-1, EINVAL, req, [0xa5; 280]));
             }
             for req in [0, 1, 192, 280] {
                 let mut len = req;
-                assert_eq!(ntcp_managed_getsockopt(fd, IPPROTO_TCP, TCP_INFO, ptr::null_mut(), &mut len), -1);
-                assert_eq!((errno(), len), (EFAULT, req));
+                assert_eq!((ntcp_managed_getsockopt(fd, IPPROTO_TCP, TCP_INFO, ptr::null_mut(), &mut len), errno(), len), (-1, EFAULT, req));
                 let r = ntcp_managed_getsockopt(fd, IPPROTO_TCP, TCP_INFO, ptr::dangling_mut::<c_void>(), &mut len);
                 assert_eq!((r, len), (if req == 0 { 0 } else { -1 }, req));
-                if req != 0 {
-                    assert_eq!(errno(), EFAULT);
-                }
+                if req != 0 { assert_eq!(errno(), EFAULT); }
             }
             let mut b = [0xa5; 280];
             for len in [ptr::null_mut(), ptr::dangling_mut::<socklen_t>()] {
-                assert_eq!(ntcp_managed_getsockopt(fd, IPPROTO_TCP, TCP_INFO, b.as_mut_ptr().cast(), len), -1);
-                assert_eq!((errno(), b), (EFAULT, [0xa5; 280]));
+                assert_eq!((ntcp_managed_getsockopt(fd, IPPROTO_TCP, TCP_INFO, b.as_mut_ptr().cast(), len), errno(), b), (-1, EFAULT, [0xa5; 280]));
             }
             let page = mmap(ptr::null_mut(), 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
             assert_ne!(page, MAP_FAILED);
             let len = page.cast::<socklen_t>();
             *len = 193;
             assert_eq!(mprotect(page, 4096, PROT_READ), 0);
-            assert_eq!(ntcp_managed_getsockopt(fd, IPPROTO_TCP, TCP_INFO, b.as_mut_ptr().cast(), len), -1);
-            assert_eq!((errno(), *len), (EFAULT, 193));
+            assert_eq!((ntcp_managed_getsockopt(fd, IPPROTO_TCP, TCP_INFO, b.as_mut_ptr().cast(), len), errno(), *len), (-1, EFAULT, 193));
             assert_prefix(&b[..193]);
-            assert_eq!(&b[193..], &[0xa5; 87]);
-            assert_eq!(munmap(page, 4096), 0);
+            assert_eq!((&b[193..], munmap(page, 4096)), (&[0xa5; 87][..], 0));
             let mut len = 280;
-            assert_eq!(ntcp_managed_getsockopt(fd, IPPROTO_TCP, TCP_CC_INFO, b.as_mut_ptr().cast(), &mut len), 0);
-            assert_eq!((len, close(fd)), (0, 0));
+            assert_eq!((ntcp_managed_getsockopt(fd, IPPROTO_TCP, TCP_CC_INFO, b.as_mut_ptr().cast(), &mut len), len, close(fd)), (0, 0, 0));
         }
     }
 
     #[test]
     fn socket_buffer_abi_native_differential_and_shared_aliases() {
-        if !run_child("tests::socket_buffer_abi_native_differential_and_shared_aliases", "NTCP_TEST_BUFFER_ABI_CHILD") {
-            return;
-        }
+        if !run_child("tests::socket_buffer_abi_native_differential_and_shared_aliases", "NTCP_TEST_BUFFER_ABI_CHILD") { return; }
         assert!(RUNTIME.set(Ok(Runtime::in_memory_test())).is_ok());
         let (fd, _) = new_in_memory(SOCK_NONBLOCK);
         #[cfg(not(feature = "packet-test"))]
@@ -2508,16 +1480,14 @@ mod tests {
             let mut bytes = vec![0u8; 65536];
             let mut v = iovec { iov_base: bytes.as_mut_ptr().cast(), iov_len: bytes.len() };
             let mut m: msghdr = std::mem::zeroed();
-            m.msg_iov = &mut v;
-            m.msg_iovlen = 1;
-            for (flags, expected) in [(MSG_WAITALL, EOPNOTSUPP), (MSG_DONTWAIT, ENOTCONN)] {
-                assert_eq!((recv(fd, bytes.as_mut_ptr().cast(), bytes.len(), flags), errno()), (-1, expected));
-                assert_eq!((recvfrom(fd, bytes.as_mut_ptr().cast(), bytes.len(), flags, ptr::null_mut(), ptr::null_mut()), errno()), (-1, expected));
-                assert_eq!((recvmsg(fd, &mut m, flags), errno()), (-1, expected));
+            (m.msg_iov, m.msg_iovlen) = (&mut v, 1);
+            for (flags, exp) in [(MSG_WAITALL, EOPNOTSUPP), (MSG_DONTWAIT, ENOTCONN)] {
+                assert_eq!((recv(fd, bytes.as_mut_ptr().cast(), bytes.len(), flags), errno()), (-1, exp));
+                assert_eq!((recvfrom(fd, bytes.as_mut_ptr().cast(), bytes.len(), flags, ptr::null_mut(), ptr::null_mut()), errno()), (-1, exp));
+                assert_eq!((recvmsg(fd, &mut m, flags), errno()), (-1, exp));
             }
         }
-        let alias = unsafe { dup(fd) };
-        let native = unsafe { syscall(SYS_socket, AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0) as i32 };
+        let (alias, native) = (unsafe { dup(fd) }, unsafe { syscall(SYS_socket, AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0) as i32 });
         assert!(alias >= 0 && native >= 0);
         for (name, minimum) in [(SO_SNDBUF, 4608), (SO_RCVBUF, 2304)] {
             for request in [0i32, 1, 1024, 65536, -1, i32::MAX] {
@@ -2529,9 +1499,7 @@ mod tests {
                     let (mut nv, mut nl) = (0i32, 4u32);
                     assert_eq!(unsafe { syscall(SYS_setsockopt, native, SOL_SOCKET, name, &request, 4) }, 0);
                     assert_eq!(unsafe { syscall(SYS_getsockopt, native, SOL_SOCKET, name, &mut nv, &mut nl) }, 0);
-                    if nv == (request * 2).max(minimum as i32) {
-                        assert_eq!(value, nv);
-                    }
+                    if nv == (request * 2).max(minimum as i32) { assert_eq!(value, nv); }
                 }
                 for req in 0..=3u32 {
                     let (mut short, mut len) = ([0xa5; 4], req);
@@ -2544,13 +1512,10 @@ mod tests {
                 assert_eq!((unsafe { ntcp_managed_setsockopt(fd, SOL_SOCKET, name, ptr::null(), len) }, errno()), (-1, EINVAL));
             }
             assert_eq!((unsafe { ntcp_managed_setsockopt(fd, SOL_SOCKET, name, ptr::null(), 4) }, errno()), (-1, EFAULT));
-            for (len_in, expected) in [(0u32, Ok(())), (u32::MAX, Err(EINVAL)), (4, Err(EFAULT))] {
+            for (len_in, exp) in [(0u32, Ok(())), (u32::MAX, Err(EINVAL)), (4, Err(EFAULT))] {
                 let mut len = len_in;
                 let r = unsafe { ntcp_managed_getsockopt(fd, SOL_SOCKET, name, ptr::null_mut(), &mut len) };
-                match expected {
-                    Ok(()) => assert_eq!(r, 0),
-                    Err(e) => assert_eq!((r, errno()), (-1, e)),
-                }
+                match exp { Ok(()) => assert_eq!(r, 0), Err(e) => assert_eq!((r, errno()), (-1, e)) }
             }
         }
         unsafe { assert_eq!((close(alias), close(fd), syscall(SYS_close, native)), (0, 0, 0)); }
@@ -2560,36 +1525,31 @@ mod tests {
     static SIGNAL_SOCKET: AtomicI32 = AtomicI32::new(-1);
     static SIGNAL_EPOLL: AtomicI32 = AtomicI32::new(-1);
     static SIGNAL_RESULT: AtomicI32 = AtomicI32::new(0);
-    const SIGNAL_IO_PASSED: i32 = 1;
-    const SIGNAL_CLOSE_PASSED: i32 = 2;
 
     extern "C" fn signal_io(_: i32) {
         let (pipe, sock, byte, mut out) = (SIGNAL_PIPE.load(Ordering::Relaxed), SIGNAL_SOCKET.load(Ordering::Relaxed), 1u8, 0u8);
-        let native = unsafe { write(pipe, (&byte as *const u8).cast(), 1) } == 1;
         let alias = unsafe { dup(pipe) };
-        let native_close = alias >= 0 && unsafe { close(alias) } == 0;
-        let recursive = unsafe { read(sock, (&mut out as *mut u8).cast(), 1) } == -1 && errno() == EDEADLK;
         let mut p = pollfd { fd: pipe, events: POLLOUT, revents: 0 };
         let zero = timespec { tv_sec: 0, tv_nsec: 0 };
         let mut set: fd_set = unsafe { std::mem::zeroed() };
         unsafe { FD_SET(p.fd, &mut set) };
         let mut tv = timeval { tv_sec: 0, tv_usec: 0 };
         let n = p.fd.max(sock) + 1;
-        let ok = native && native_close && recursive
+        let ok = unsafe { write(pipe, (&byte as *const u8).cast(), 1) } == 1
+            && alias >= 0 && unsafe { close(alias) } == 0
+            && unsafe { read(sock, (&mut out as *mut u8).cast(), 1) } == -1 && errno() == EDEADLK
             && unsafe { readiness::poll(&mut p, 1, 0) } == 1
             && unsafe { readiness::ppoll(&mut p, 1, &zero, ptr::null()) } == 1
             && unsafe { readiness::select(n, ptr::null_mut(), &mut set, ptr::null_mut(), &mut tv) } == 1
             && unsafe { readiness::pselect(n, ptr::null_mut(), &mut set, ptr::null_mut(), &zero, ptr::null()) } == 1
             && { p.fd = sock; (unsafe { readiness::poll(&mut p, 1, 0) }) == -1 && errno() == EDEADLK };
-        SIGNAL_RESULT.store(if ok { SIGNAL_IO_PASSED } else { -1 }, Ordering::Relaxed);
+        SIGNAL_RESULT.store(if ok { 1 } else { -1 }, Ordering::Relaxed);
     }
 
     unsafe extern "C" fn signal_close(_: i32) {
         let (sock, pipe, epfd, mut byte) = (
-            SIGNAL_SOCKET.load(Ordering::Relaxed),
-            SIGNAL_PIPE.load(Ordering::Relaxed),
-            SIGNAL_EPOLL.load(Ordering::Relaxed),
-            0u8,
+            SIGNAL_SOCKET.load(Ordering::Relaxed), SIGNAL_PIPE.load(Ordering::Relaxed),
+            SIGNAL_EPOLL.load(Ordering::Relaxed), 0u8,
         );
         let mut ev = epoll_event { events: 0, u64: 0 };
         let alias = unsafe { dup(pipe) };
@@ -2597,7 +1557,7 @@ mod tests {
             && unsafe { read(sock, (&mut byte as *mut u8).cast(), 1) } == -1 && errno() == EDEADLK
             && unsafe { readiness::epoll_wait(epfd, &mut ev, 1, 0) } == -1 && errno() == EDEADLK
             && alias >= 0 && unsafe { close(alias) } == 0;
-        SIGNAL_RESULT.store(if ok { SIGNAL_CLOSE_PASSED } else { -SIGNAL_CLOSE_PASSED }, Ordering::Relaxed);
+        SIGNAL_RESULT.store(if ok { 2 } else { -2 }, Ordering::Relaxed);
     }
 
     #[test]
@@ -2626,7 +1586,7 @@ mod tests {
             let _tokens = TOKENS.lock().unwrap();
             raw(unsafe { syscall(SYS_tgkill, syscall(SYS_getpid), syscall(SYS_gettid), SIGUSR1) })
         }), 0);
-        assert_eq!(SIGNAL_RESULT.load(Ordering::Relaxed), SIGNAL_IO_PASSED);
+        assert_eq!(SIGNAL_RESULT.load(Ordering::Relaxed), 1);
         SIGNAL_RESULT.store(0, Ordering::Relaxed);
         let epfd = unsafe { syscall(SYS_epoll_create1, EPOLL_CLOEXEC) as i32 };
         let mut event = epoll_event { events: EPOLLIN as u32, u64: 0 };
@@ -2648,8 +1608,7 @@ mod tests {
             assert_eq!(unsafe { close(native) }, 0);
         }
         drop(restore);
-        assert!(entered.get());
-        assert_eq!(SIGNAL_RESULT.load(Ordering::Relaxed), SIGNAL_CLOSE_PASSED);
+        assert!(entered.get() && SIGNAL_RESULT.load(Ordering::Relaxed) == 2);
         let mut byte = 0u8;
         assert_eq!(unsafe { read(pipes[0], (&mut byte as *mut u8).cast(), 1) }, 1);
         readiness::close_epoll(epfd).unwrap();
@@ -2659,10 +1618,9 @@ mod tests {
 
     #[test]
     fn duplicate_reclassifies_native_source_after_replacement() {
-        let (source, t) = token(SOCK_CLOEXEC).unwrap();
-        install(source, t, 980).unwrap();
-        let (target, t) = token(SOCK_CLOEXEC).unwrap();
-        install(target, t, 981).unwrap();
+        let ((source, t1), (target, t2)) = (token(SOCK_CLOEXEC).unwrap(), token(SOCK_CLOEXEC).unwrap());
+        install(source, t1, 980).unwrap();
+        install(target, t2, 981).unwrap();
         let native = unsafe { syscall(SYS_eventfd2, 0, EFD_CLOEXEC) as i32 };
         assert!(native >= 0);
         let (entered, resume) = (Arc::new(std::sync::Barrier::new(2)), Arc::new(std::sync::Barrier::new(2)));
@@ -2674,13 +1632,9 @@ mod tests {
         entered.wait();
         assert_eq!(duplicate(source, Some(native), SYS_dup2 as i32, 0), Ok(native as i64));
         resume.wait();
-        assert_eq!(worker.join().unwrap(), Ok((target as i64, true)));
-        assert_eq!((owned(target), owned(native)), (Ok(Some(980)), Ok(Some(980))));
+        assert_eq!((worker.join().unwrap(), owned(target), owned(native)), (Ok((target as i64, true)), Ok(Some(980)), Ok(Some(980))));
         let mut tokens = TOKENS.lock().unwrap();
-        for fd in [source, native, target] {
-            tokens.remove(&fd);
-            unsafe { syscall(SYS_close, fd); }
-        }
+        for fd in [source, native, target] { tokens.remove(&fd); unsafe { syscall(SYS_close, fd); } }
     }
 
     #[test]
@@ -2688,18 +1642,13 @@ mod tests {
         assert!(raise_nofile(2048));
         let (source, t) = token(SOCK_CLOEXEC).unwrap();
         install(source, t, 996).unwrap();
-        let mut aliases: Vec<i32> = (0..600)
-            .map(|_| duplicate(source, None, SYS_dup as i32, 0).unwrap() as i32)
-            .collect();
+        let mut aliases: Vec<i32> = (0..600).map(|_| duplicate(source, None, SYS_dup as i32, 0).unwrap() as i32).collect();
         aliases.push(duplicate(source, None, F_DUPFD_CLOEXEC, 1500).unwrap() as i32);
         assert!(*aliases.last().unwrap() >= 1500);
         let target = (1600..2048).find(|&fd| unsafe { syscall(SYS_fcntl, fd, F_GETFD) } < 0).unwrap();
-        assert!(!inherited(&SOCKET_FDS, target));
-        assert_eq!(duplicate(source, Some(target), SYS_dup2 as i32, 0), Ok(target as i64));
+        assert!(!inherited(&SOCKET_FDS, target) && duplicate(source, Some(target), SYS_dup2 as i32, 0) == Ok(target as i64));
         aliases.push(target);
-        for &fd in &aliases {
-            assert!(inherited(&SOCKET_FDS, fd) && owned(fd) == Ok(Some(996)));
-        }
+        for &fd in &aliases { assert!(inherited(&SOCKET_FDS, fd) && owned(fd) == Ok(Some(996))); }
         let mut tokens = TOKENS.lock().unwrap();
         for fd in aliases.into_iter().chain([source]) {
             tokens.remove(&fd);
@@ -2719,16 +1668,11 @@ mod tests {
             let (rp2, rs2) = (replaced.clone(), resume.clone());
             let worker = std::thread::spawn(move || {
                 let pause: Box<dyn FnOnce()> = Box::new(move || { rp2.wait(); rs2.wait(); });
-                if before_pub {
-                    DUP_AFTER_MUTATION.with(|h| *h.borrow_mut() = Some(pause));
-                } else {
-                    DUP_AFTER_KERNEL.with(|h| *h.borrow_mut() = Some(pause));
-                }
+                (if before_pub { &DUP_AFTER_MUTATION } else { &DUP_AFTER_KERNEL }).with(|h| *h.borrow_mut() = Some(pause));
                 duplicate(source, Some(target), SYS_dup2 as i32, 0)
             });
             replaced.wait();
-            assert_eq!(inherited(&SOCKET_FDS, target), !before_pub);
-            assert!(NativeMutation::enter().is_none());
+            assert!(inherited(&SOCKET_FDS, target) == !before_pub && NativeMutation::enter().is_none());
             let (tx, rx) = std::sync::mpsc::channel();
             let closer = std::thread::spawn(move || {
                 CLOSE_BEFORE_LOCK.with(|h| *h.borrow_mut() = Some(Box::new(move || tx.send(()).unwrap())));
@@ -2736,9 +1680,8 @@ mod tests {
             });
             rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
             resume.wait();
-            assert_eq!((worker.join().unwrap(), closer.join().unwrap()), (Ok(target as i64), 0));
+            assert_eq!((worker.join().unwrap(), closer.join().unwrap(), owned(source)), (Ok(target as i64), 0, Ok(Some(982))));
             assert!(!TOKENS.lock().unwrap().of(982).any(|(fd, _)| fd != source));
-            assert_eq!(owned(source), Ok(Some(982)));
             TOKENS.lock().unwrap().remove(&source);
             unsafe { syscall(SYS_close, source); }
         }
@@ -2746,19 +1689,15 @@ mod tests {
 
     #[test]
     fn fork_child_native_mutations_bypass_vanished_writer() {
-        if !run_child("tests::fork_child_native_mutations_bypass_vanished_writer", "NTCP_TEST_FORK_MUTATION_CHILD") {
-            return;
-        }
+        if !run_child("tests::fork_child_native_mutations_bypass_vanished_writer", "NTCP_TEST_FORK_MUTATION_CHILD") { return; }
         PID.store(unsafe { syscall(SYS_getpid) as i32 }, Ordering::Release);
         let (source, t) = token(SOCK_CLOEXEC).unwrap();
         install(source, t, 984).unwrap();
-        let target = unsafe { syscall(SYS_eventfd2, 0, EFD_CLOEXEC) as i32 };
-        let epfd = unsafe { syscall(SYS_epoll_create1, EPOLL_CLOEXEC) as i32 };
+        let (target, epfd) = (unsafe { syscall(SYS_eventfd2, 0, EFD_CLOEXEC) as i32 }, unsafe { syscall(SYS_epoll_create1, EPOLL_CLOEXEC) as i32 });
         let mut event = epoll_event { events: EPOLLIN as u32, u64: 0 };
         let mut pipe = [-1; 2];
         assert!(target >= 0 && epfd >= 0);
-        assert_eq!(unsafe { readiness::epoll_ctl(epfd, EPOLL_CTL_ADD, source, &mut event) }, 0);
-        assert_eq!(unsafe { syscall(SYS_pipe2, pipe.as_mut_ptr(), O_CLOEXEC) }, 0);
+        assert_eq!((unsafe { readiness::epoll_ctl(epfd, EPOLL_CTL_ADD, source, &mut event) }, unsafe { syscall(SYS_pipe2, pipe.as_mut_ptr(), O_CLOEXEC) }), (0, 0));
         let (entered, resume) = (Arc::new(std::sync::Barrier::new(2)), Arc::new(std::sync::Barrier::new(2)));
         let (e2, r2) = (entered.clone(), resume.clone());
         let worker = std::thread::spawn(move || {
@@ -2771,11 +1710,8 @@ mod tests {
         assert!(pid >= 0);
         if pid == 0 {
             unsafe { libc::alarm(5) };
-            let alias = unsafe { dup(target) };
-            let fa = ntcp_fcntl_dispatch(target, F_DUPFD_CLOEXEC, 0);
-            let ok = alias >= 0
-                && unsafe { dup2(target, alias) } == alias
-                && unsafe { dup3(target, alias, O_CLOEXEC) } == alias
+            let (alias, fa) = (unsafe { dup(target) }, ntcp_fcntl_dispatch(target, F_DUPFD_CLOEXEC, 0));
+            let ok = alias >= 0 && unsafe { dup2(target, alias) } == alias && unsafe { dup3(target, alias, O_CLOEXEC) } == alias
                 && fa >= 0 && unsafe { close(fa) } == 0
                 && unsafe { file_transfer::ntcp_managed_splice(pipe[0], ptr::null_mut(), source, ptr::null_mut(), 1, 0) } == -1 && errno() == EOWNERDEAD
                 && unsafe { dup(source) } == -1 && errno() == EOWNERDEAD
@@ -2795,16 +1731,12 @@ mod tests {
         assert_eq!(worker.join().unwrap(), Ok(target as i64));
         readiness::close_epoll(epfd).unwrap();
         let mut tokens = TOKENS.lock().unwrap();
-        for fd in [source, target, epfd, pipe[0], pipe[1]] {
-            tokens.remove(&fd);
-            unsafe { syscall(SYS_close, fd); }
-        }
+        for fd in [source, target, epfd, pipe[0], pipe[1]] { tokens.remove(&fd); unsafe { syscall(SYS_close, fd); } }
         assert_eq!(status, 0, "fork child failed or timed out: {status}");
     }
 
     #[test]
     fn native_reader_dup_timeout_peek_token_addr_and_fork_checks() {
-        // Managed close rejects before acquiring already-held TOKENS while native reader active.
         let (fd, t) = token(SOCK_CLOEXEC).unwrap();
         install(fd, t, 983).unwrap();
         let mut tokens = TOKENS.lock().unwrap();
@@ -2813,74 +1745,55 @@ mod tests {
         drop(native);
         tokens.remove(&fd);
         unsafe { syscall(SYS_close, fd); }
-        // Native dup bypasses locked TOKENS.
         let efd = unsafe { syscall(SYS_eventfd2, 0, EFD_CLOEXEC) as i32 };
         let (alias, registered) = duplicate_registered(efd, None, SYS_dup as i32, 0).unwrap();
         assert!(!registered);
         drop(tokens);
         unsafe { assert_eq!((close(alias as i32), close(efd)), (0, 0)); }
-        // Timeout validation and deadline budget.
-        assert_eq!(timeout_micros([0, 1]), Ok(1));
-        assert_eq!(timeout_micros([-1, 0]), Ok(0));
-        assert_eq!(timeout_micros([1, -1]), Err(EDOM));
-        assert_eq!(timeout_micros([1, 1_000_000]), Err(EDOM));
-        assert_eq!(timeout_micros([i64::MAX, 0]), Err(EINVAL));
+        for (v, want) in [([0, 1], Ok(1)), ([-1, 0], Ok(0)), ([1, -1], Err(EDOM)), ([1, 1_000_000], Err(EDOM)), ([i64::MAX, 0], Err(EINVAL))] {
+            assert_eq!(timeout_micros(v), want);
+        }
         let mut dl = Deadline { start: std::time::Instant::now(), budget: Some(std::time::Duration::from_micros(u64::MAX)) };
         assert_eq!(dl.poll_ms(), Ok(10));
         dl.budget = Some(std::time::Duration::from_millis(20));
         std::thread::sleep(std::time::Duration::from_millis(35));
         assert_eq!((dl.poll_ms(), dl.poll_ms()), (Err(EAGAIN), Err(EAGAIN)));
-        // Token identity rejects closed and reused descriptor.
         let (tfd, tok) = token(SOCK_CLOEXEC | SOCK_NONBLOCK).unwrap();
         assert!(tok.matches(tfd) && (unsafe { syscall(SYS_fcntl, tfd, F_GETFD) } & FD_CLOEXEC as i64) != 0);
         unsafe { syscall(SYS_close, tfd); }
-        assert!(!tok.matches(tfd));
         let other = unsafe { syscall(SYS_eventfd2, 0, EFD_CLOEXEC) as i32 };
-        assert!(other >= 0 && !tok.matches(other));
+        assert!(!tok.matches(tfd) && other >= 0 && !tok.matches(other));
         unsafe { syscall(SYS_close, other); }
-        // Address roundtrip & short output buffer.
         let addr: SocketAddr = "10.73.0.2:16379".parse().unwrap();
         let (mut out, mut n) = ([0u8; 16], 16);
         unsafe { output_addr(addr, out.as_mut_ptr().cast(), &mut n).unwrap(); }
         assert_eq!((n, unsafe { address(out.as_ptr().cast(), n).unwrap() }), (16, addr));
-        n = 2;
-        out.fill(0x55);
+        (n, out) = (2, [0x55; 16]);
         unsafe { output_addr(addr, out.as_mut_ptr().cast(), &mut n).unwrap(); }
-        assert!(n == 16 && out[2..].iter().all(|&b| b == 0x55));
-        assert_eq!(unsafe { address(ptr::null(), 16).unwrap_err() }, EFAULT);
+        assert!(n == 16 && out[2..].iter().all(|&b| b == 0x55) && unsafe { address(ptr::null(), 16) } == Err(EFAULT));
     }
 
     #[test]
     fn staged_peek_rollback_shared_input_and_nonblocking_contention() {
-        let (fd, t) = token(SOCK_CLOEXEC).unwrap();
+        let ((fd, t), (alias, mut t2)) = (token(SOCK_CLOEXEC).unwrap(), token(SOCK_CLOEXEC).unwrap());
         let input = t.input.clone();
         *input.bytes.lock().unwrap() = b"abcdef".to_vec();
         input.ready.store(6, Ordering::Release);
-        install(fd, t, 995).unwrap();
-        let (alias, mut t2) = token(SOCK_CLOEXEC).unwrap();
         t2.input = input.clone();
+        install(fd, t, 995).unwrap();
         install(alias, t2, 995).unwrap();
         let mut out = [0u8; 8];
         for d in [fd, alias] {
-            assert_eq!(unsafe { recv(d, out.as_mut_ptr().cast(), 6, MSG_PEEK | MSG_DONTWAIT) }, 6);
-            assert_eq!(&out[..6], b"abcdef");
+            assert_eq!((unsafe { recv(d, out.as_mut_ptr().cast(), 6, MSG_PEEK | MSG_DONTWAIT) }, &out[..6]), (6, &b"abcdef"[..]));
         }
-        assert_eq!(read_into(fd, 995, 3, MSG_DONTWAIT, |_| Err(EFAULT)), Err(EFAULT));
-        assert_eq!(input.ready.load(Ordering::Acquire), 6);
-        assert_eq!(unsafe { recv(alias, out.as_mut_ptr().cast(), 3, MSG_DONTWAIT) }, 3);
-        assert_eq!(&out[..3], b"abc");
-        assert_eq!(unsafe { recv(fd, out.as_mut_ptr().cast(), 3, MSG_PEEK | MSG_DONTWAIT) }, 3);
-        assert_eq!(&out[..3], b"def");
-        assert_eq!(unsafe { recv(fd, out.as_mut_ptr().cast(), 3, MSG_DONTWAIT) }, 3);
-        assert_eq!(input.ready.load(Ordering::Acquire), 0);
-        // Nonblocking read does not block on another reader holding input.bytes.
+        assert_eq!((read_into(fd, 995, 3, MSG_DONTWAIT, |_| Err(EFAULT)), input.ready.load(Ordering::Acquire)), (Err(EFAULT), 6));
+        assert_eq!((unsafe { recv(alias, out.as_mut_ptr().cast(), 3, MSG_DONTWAIT) }, &out[..3]), (3, &b"abc"[..]));
+        assert_eq!((unsafe { recv(fd, out.as_mut_ptr().cast(), 3, MSG_PEEK | MSG_DONTWAIT) }, &out[..3]), (3, &b"def"[..]));
+        assert_eq!((unsafe { recv(fd, out.as_mut_ptr().cast(), 3, MSG_DONTWAIT) }, input.ready.load(Ordering::Acquire)), (3, 0));
         let guard = input.bytes.lock().unwrap();
         assert_eq!((unsafe { recv(fd, out.as_mut_ptr().cast(), 1, MSG_DONTWAIT) }, errno()), (-1, EAGAIN));
         drop(guard);
-        for d in [fd, alias] {
-            TOKENS.lock().unwrap().remove(&d);
-            unsafe { syscall(SYS_close, d); }
-        }
+        for d in [fd, alias] { TOKENS.lock().unwrap().remove(&d); unsafe { syscall(SYS_close, d); } }
     }
 
     #[test]
@@ -2900,42 +1813,31 @@ mod tests {
             unreachable!();
         }
         let mut status = 0;
-        assert_eq!(unsafe { syscall(SYS_wait4, pid, &mut status, 0, ptr::null_mut::<rusage>()) }, pid);
-        assert_eq!(status, 0);
+        assert_eq!((unsafe { syscall(SYS_wait4, pid, &mut status, 0, ptr::null_mut::<rusage>()) }, status), (pid, 0));
         TOKENS.lock().unwrap().remove(&fd);
         unsafe { syscall(SYS_close, fd); syscall(SYS_close, pipes[0]); syscall(SYS_close, pipes[1]); }
     }
 
     #[test]
     fn sockets_and_epolls_beyond_512_through_the_abi() {
-        if !run_child("tests::sockets_and_epolls_beyond_512_through_the_abi", "NTCP_TEST_CAP_ABI_CHILD") {
-            return;
-        }
+        if !run_child("tests::sockets_and_epolls_beyond_512_through_the_abi", "NTCP_TEST_CAP_ABI_CHILD") { return; }
         assert!(raise_nofile(8192), "RLIMIT_NOFILE below 8192");
         PACKET_SOCKET.with(|p| p.set(true));
         assert!(RUNTIME.set(Ok(Runtime::in_memory_test())).is_ok());
         const SOCKETS: usize = 1500;
         const EPOLLS: usize = 600;
-        let fds: Vec<i32> = (0..SOCKETS)
-            .map(|i| {
-                let fd = unsafe { ntcp_managed_socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0) };
-                assert!(fd >= 0, "socket {i}: errno {}", errno());
-                fd
-            })
-            .collect();
-        let epoll = || {
-            let epfd = unsafe { syscall(SYS_epoll_create1, EPOLL_CLOEXEC) as i32 };
-            assert!(epfd >= 0);
-            epfd
-        };
+        let fds: Vec<i32> = (0..SOCKETS).map(|i| {
+            let fd = unsafe { ntcp_managed_socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0) };
+            assert!(fd >= 0, "socket {i}: errno {}", errno());
+            fd
+        }).collect();
+        let epoll = || { let e = unsafe { syscall(SYS_epoll_create1, EPOLL_CLOEXEC) as i32 }; assert!(e >= 0); e };
         let register = |epfd: i32, fd: i32| {
             let mut ev = epoll_event { events: (EPOLLIN | EPOLLOUT) as u32, u64: fd as u64 };
             assert_eq!(unsafe { readiness::ntcp_managed_epoll_ctl(epfd, EPOLL_CTL_ADD, fd, &mut ev) }, 0);
         };
         let all = epoll();
-        for &fd in &fds {
-            register(all, fd);
-        }
+        for &fd in &fds { register(all, fd); }
         let small: Vec<i32> = (0..EPOLLS).map(|i| { let e = epoll(); register(e, fds[i % SOCKETS]); e }).collect();
         let wait = |epfd: i32| {
             let mut out = [epoll_event { events: 0, u64: 0 }; 16];
@@ -2952,12 +1854,8 @@ mod tests {
             let ev = wait(all);
             assert!(ev.len() == 1 && ev[0].1 == changed as u64 && ev[0].0 & EPOLLHUP as u32 != 0);
         }
-        for (i, &epfd) in small.iter().enumerate() {
-            assert_eq!(wait(epfd).len(), usize::from(fds[i % SOCKETS] == changed));
-        }
-        for fd in fds.into_iter().chain(small).chain([all]) {
-            assert_eq!(unsafe { ntcp_managed_close(fd) }, 0);
-        }
+        for (i, &epfd) in small.iter().enumerate() { assert_eq!(wait(epfd).len(), usize::from(fds[i % SOCKETS] == changed)); }
+        for fd in fds.into_iter().chain(small).chain([all]) { assert_eq!(unsafe { ntcp_managed_close(fd) }, 0); }
     }
 }
 
@@ -2967,99 +1865,44 @@ boundary_entry!(readv, "ntcp_c_readv", (fd: i32, v: *const iovec, n: i32) -> ssi
 boundary_entry!(writev, "ntcp_c_writev", (fd: i32, v: *const iovec, n: i32) -> ssize_t);
 boundary_entry!(send, "ntcp_c_send", (fd: i32, p: *const c_void, n: usize, flags: i32) -> ssize_t);
 boundary_entry!(recv, "ntcp_c_recv", (fd: i32, p: *mut c_void, n: usize, flags: i32) -> ssize_t);
-boundary_entry!(sendto, "ntcp_c_sendto", (fd: i32,
-    p: *const c_void,
-    n: usize,
-    flags: i32,
-    addr: *const sockaddr,
-    len: socklen_t) -> ssize_t);
-boundary_entry!(recvfrom, "ntcp_c_recvfrom", (fd: i32,
-    p: *mut c_void,
-    n: usize,
-    flags: i32,
-    addr: *mut sockaddr,
-    len: *mut socklen_t) -> ssize_t);
+boundary_entry!(sendto, "ntcp_c_sendto", (fd: i32, p: *const c_void, n: usize, flags: i32, addr: *const sockaddr, len: socklen_t) -> ssize_t);
+boundary_entry!(recvfrom, "ntcp_c_recvfrom", (fd: i32, p: *mut c_void, n: usize, flags: i32, addr: *mut sockaddr, len: *mut socklen_t) -> ssize_t);
 boundary_entry!(sendmsg, "ntcp_c_sendmsg", (fd: i32, p: *const msghdr, flags: i32) -> ssize_t);
 boundary_entry!(recvmsg, "ntcp_c_recvmsg", (fd: i32, p: *mut msghdr, flags: i32) -> ssize_t);
 boundary_entry!(accept, "ntcp_c_accept", (fd: i32, p: *mut sockaddr, len: *mut socklen_t) -> i32);
-boundary_entry!(accept4, "ntcp_c_accept4", (fd: i32,
-    p: *mut sockaddr,
-    len: *mut socklen_t,
-    flags: i32) -> i32);
+boundary_entry!(accept4, "ntcp_c_accept4", (fd: i32, p: *mut sockaddr, len: *mut socklen_t, flags: i32) -> i32);
 boundary_entry!(connect, "ntcp_c_connect", (fd: i32, p: *const sockaddr, len: socklen_t) -> i32);
 boundary_entry!(close, "ntcp_c_close", (fd: i32) -> i32);
 boundary_entry!(__read_chk, "ntcp_c___read_chk", (fd: i32, p: *mut c_void, n: usize, size: usize) -> ssize_t);
-boundary_entry!(__recv_chk, "ntcp_c___recv_chk", (fd: i32,
-    p: *mut c_void,
-    n: usize,
-    size: usize,
-    flags: i32) -> ssize_t);
-boundary_entry!(__recvfrom_chk, "ntcp_c___recvfrom_chk", (fd: i32,
-    p: *mut c_void,
-    n: usize,
-    size: usize,
-    flags: i32,
-    addr: *mut sockaddr,
-    len: *mut socklen_t) -> ssize_t);
+boundary_entry!(__recv_chk, "ntcp_c___recv_chk", (fd: i32, p: *mut c_void, n: usize, size: usize, flags: i32) -> ssize_t);
+boundary_entry!(__recvfrom_chk, "ntcp_c___recvfrom_chk", (fd: i32, p: *mut c_void, n: usize, size: usize, flags: i32, addr: *mut sockaddr, len: *mut socklen_t) -> ssize_t);
 
-// C classifiers return before libc can enter a cancellation point. Native
-// descriptors only consult atomics; no locks, allocation, or TLS on that path.
 #[unsafe(no_mangle)]
-pub extern "C" fn ntcp_boundary_fd(fd: i32) -> i32 {
-    inherited(&SOCKET_FDS, fd) as i32
-}
+pub extern "C" fn ntcp_boundary_fd(fd: i32) -> i32 { inherited(&SOCKET_FDS, fd) as i32 }
 #[unsafe(no_mangle)]
-pub extern "C" fn ntcp_boundary_epoll(fd: i32) -> i32 {
-    readiness::tracked_epoll(fd) as i32
-}
+pub extern "C" fn ntcp_boundary_epoll(fd: i32) -> i32 { readiness::tracked_epoll(fd) as i32 }
 #[unsafe(no_mangle)]
 pub extern "C" fn ntcp_stdio_id(fd: i32) -> u64 {
     let mut id = 0;
-    ffi(|| {
-        id = owned(fd)?.unwrap_or(0);
-        Ok(0)
-    });
+    ffi(|| { id = owned(fd)?.unwrap_or(0); Ok(0) });
     id
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn ntcp_stdio_valid(fd: i32, id: u64) -> i32 {
-    ffi(|| {
-        if owned(fd)? == Some(id) {
-            Ok(0)
-        } else {
-            Err(EBADF)
-        }
-    }) as i32
+    ffi(|| if owned(fd)? == Some(id) { Ok(0) } else { Err(EBADF) }) as i32
 }
-
 #[unsafe(no_mangle)]
 pub extern "C" fn ntcp_boundary_socket(domain: i32, kind: i32) -> i32 {
-    ffi(|| {
-        Ok(
-            ([AF_INET, AF_INET6].contains(&domain) && kind & 0xf == SOCK_STREAM && configured()?)
-                as i64,
-        )
-    }) as i32
+    ffi(|| Ok(([AF_INET, AF_INET6].contains(&domain) && kind & 0xf == SOCK_STREAM && configured()?) as i64)) as i32
 }
 boundary_entry!(socket, "ntcp_c_socket", (domain: i32, kind: i32, protocol: i32) -> i32);
-
 boundary_entry!(bind, "ntcp_c_bind", (fd: i32, p: *const sockaddr, len: socklen_t) -> i32);
 boundary_entry!(listen, "ntcp_c_listen", (fd: i32, backlog: i32) -> i32);
 boundary_entry!(shutdown, "ntcp_c_shutdown", (fd: i32, how: i32) -> i32);
 boundary_entry!(getsockname, "ntcp_c_getsockname", (fd: i32, p: *mut sockaddr, len: *mut socklen_t) -> i32);
 boundary_entry!(getpeername, "ntcp_c_getpeername", (fd: i32, p: *mut sockaddr, len: *mut socklen_t) -> i32);
-boundary_entry!(setsockopt, "ntcp_c_setsockopt", (
-    fd: i32,
-    level: i32,
-    name: i32,
-    p: *const c_void,
-    len: socklen_t) -> i32);
-boundary_entry!(getsockopt, "ntcp_c_getsockopt", (
-    fd: i32,
-    level: i32,
-    name: i32,
-    p: *mut c_void,
-    len: *mut socklen_t) -> i32);
+boundary_entry!(setsockopt, "ntcp_c_setsockopt", (fd: i32, level: i32, name: i32, p: *const c_void, len: socklen_t) -> i32);
+boundary_entry!(getsockopt, "ntcp_c_getsockopt", (fd: i32, level: i32, name: i32, p: *mut c_void, len: *mut socklen_t) -> i32);
 boundary_entry!(dup, "ntcp_c_dup", (fd: i32) -> i32);
 boundary_entry!(dup2, "ntcp_c_dup2", (fd: i32, new: i32) -> i32);
 boundary_entry!(dup3, "ntcp_c_dup3", (fd: i32, new: i32, flags: i32) -> i32);
