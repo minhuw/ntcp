@@ -36,18 +36,13 @@ use crate::{
 };
 use ntcp_buffer::{TxPacket, TxPart};
 
-// A managed drain's provider of the complete IP header length of the path a
-// stateless reply with these addresses (and zone) leaves on now.
 pub(crate) type ReplyHeader<'a> =
     Option<&'a mut dyn FnMut(IpMetadata, Option<ntcp_path::LinkId>) -> Option<u16>>;
 
-// Per-active-open parameters; endpoint allocation and protocol policy remain authoritative.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ActiveOpenOptions {
     pub send_capacity: usize,
     pub receive_capacity: usize,
-    // None removes the per-open application cap. Legacy wrappers inherit the
-    // endpoint setting through From<&ConnectionConfig>.
     pub user_mss: Option<u16>,
 }
 impl From<&ConnectionConfig> for ActiveOpenOptions {
@@ -76,35 +71,26 @@ pub struct ConnectionId {
 }
 impl ConnectionId {
     fn retained_slot(self, slots: &[Option<Slot>]) -> Result<&Slot, EndpointError> {
-        slots.get(self.slot)
+        slots
+            .get(self.slot)
             .and_then(Option::as_ref)
             .filter(|slot| slot.generation == self.generation)
             .ok_or(EndpointError::InvalidHandle)
     }
 
     fn retained_slot_mut(self, slots: &mut [Option<Slot>]) -> Result<&mut Slot, EndpointError> {
-        slots.get_mut(self.slot)
+        slots
+            .get_mut(self.slot)
             .and_then(Option::as_mut)
             .filter(|slot| slot.generation == self.generation)
             .ok_or(EndpointError::InvalidHandle)
     }
 
-    /// The connection's slot, below the endpoint's `max_connections` and
-    /// shared by the slot's successive generations: an index for tables an
-    /// embedding keeps per connection.
-    pub fn index(self) -> usize {
-        self.slot
-    }
-
-    /// Distinguishes successive connections at the same index. A live
-    /// connection's generation starts at one and never wraps.
-    pub fn generation(self) -> u64 {
-        self.generation
-    }
+    pub fn index(self) -> usize { self.slot }
+    pub fn generation(self) -> u64 { self.generation }
 }
 
-/// A read-only view of one live stream. An adapter inspecting several
-/// readiness conditions can validate the handle once for the whole poll.
+/// Read-only view of one live stream for batched readiness checks.
 #[derive(Clone, Copy)]
 pub struct StreamState<'a> {
     connection: &'a Connection,
@@ -112,15 +98,8 @@ pub struct StreamState<'a> {
 }
 
 impl StreamState<'_> {
-    pub fn state(self) -> State {
-        self.connection.state()
-    }
-
-    pub fn close_reason(self) -> Option<crate::CloseReason> {
-        self.connection.close_reason()
-    }
-
-    /// Bytes available to a stream reader, including terminal draining.
+    pub fn state(self) -> State { self.connection.state() }
+    pub fn close_reason(self) -> Option<crate::CloseReason> { self.connection.close_reason() }
     pub fn readable_bytes(self) -> usize {
         if self.state() == State::Closed {
             self.connection.terminal_readable_bytes()
@@ -128,39 +107,21 @@ impl StreamState<'_> {
             self.connection.open_readable_bytes()
         }
     }
-
     pub fn writable(self, lowat: Option<u32>, request: TxTimestampRequest) -> bool {
         self.connection.writable(lowat, request)
     }
-
-    /// Whether a waiting writer meets the poll threshold and at least one
-    /// byte fits under its current memory admission limit.
     pub fn writable_with_storage(self, lowat: Option<u32>, request: TxTimestampRequest) -> bool {
-        // writable already checks byte admission. Only a writer waiting
-        // for memory is limited to the storage it has allocated.
         self.writable(lowat, request)
             && (!self.connection.send_memory_throttled()
                 || self.connection.allocated_send_room_in(self.pool) != 0)
     }
-
-    pub fn queued_end(self) -> u64 {
-        self.connection.queued_end()
-    }
-
-    pub fn send_progress(self) -> SendProgress {
-        self.connection.send_progress()
-    }
+    pub fn queued_end(self) -> u64 { self.connection.queued_end() }
+    pub fn send_progress(self) -> SendProgress { self.connection.send_progress() }
 }
 
-/// What `StreamIo::read_with_state` found and did.
 pub enum StreamRead {
-    /// SYN-SENT or SYN-RECEIVED: nothing was read.
     Connecting,
-    /// Nothing to read, and a nonempty read at this clock would report
-    /// WouldBlock (`read_available` None): nothing was read.
     Empty,
-    /// The read ran, in `state`, with `available` bytes to read before it
-    /// and the close reason `reason`; `result` is the read's.
     Read {
         state: State,
         available: usize,
@@ -169,17 +130,9 @@ pub enum StreamRead {
     },
 }
 
-/// What `Endpoint::read_frames_with_state` / `StreamIo::read_frames_with_state`
-/// found and popped zero-copy from the receive queue.
 pub enum StreamReadFrames {
-    /// SYN-SENT or SYN-RECEIVED: nothing was read.
     Connecting,
-    /// Nothing to read, and a nonempty read at this clock would report
-    /// WouldBlock (`read_available` None): nothing was read.
     Empty,
-    /// The frame read ran, in `state`, with `available` bytes to read before it
-    /// and the close reason `reason`; `result` carries
-    /// `(frames_taken, total_bytes, would_wait)`.
     Read {
         state: State,
         available: usize,
@@ -189,15 +142,12 @@ pub enum StreamReadFrames {
 }
 
 /// One ingress TCP segment in a batch offered to [`Endpoint::input_batch`].
-/// Supports both IPv4 and IPv6 (`ip: IpMetadata`).
 pub struct BatchSegment<'a> {
     pub ip: IpMetadata,
     pub traffic_class: u8,
     pub tcp: &'a [u8],
     pub metadata: crate::RxPacketMetadata,
     pub backing: Option<RxFrame>,
-    /// NIC RSS hash when available; `0` falls back to keyed software hashing
-    /// in the 4-way SIMD demux table.
     pub rss_hash: u32,
 }
 
@@ -210,8 +160,7 @@ pub struct BatchInputSummary {
     pub acks_compressed: usize,
 }
 
-/// Exclusive access to a live stream. Its owner and reservation cannot change
-/// between checking the cursor or timestamps and transferring the bytes.
+/// Exclusive access to a live stream.
 pub struct StreamIo<'a> {
     endpoint: &'a mut Endpoint,
     id: ConnectionId,
@@ -227,36 +176,19 @@ impl StreamIo<'_> {
         }
     }
 
-    /// Bytes to inspect before reading, or None when a nonempty read would
-    /// just report WouldBlock. A reservation or an older clock requires
-    /// entering the reader even when there are no bytes.
     pub fn read_available(&self) -> Option<usize> {
         let stream = self.state();
         let available = stream.readable_bytes();
-        if self.would_wait(stream, available) {
-            None
-        } else {
-            Some(available)
-        }
-    }
-
-    fn would_wait(&self, stream: StreamState<'_>, available: usize) -> bool {
-        stream.connection.would_wait_after_read(available, 0)
+        let wait = stream.connection.would_wait_after_read(available, 0)
             && !self.reserved
-            && stream.connection.at_time(self.endpoint.now)
+            && stream.connection.at_time(self.endpoint.now);
+        (!wait).then_some(available)
     }
 
     pub fn peek_timestamps(&self, count: usize) -> Result<Option<RxReadTimestamps>, EndpointError> {
         Ok(self.state().connection.peek_rx_timestamps(count)?)
     }
 
-    /// A nonempty read in one pass: the stream's state, the bytes
-    /// `read_available` gives, and the read, by `read_terminal` once CLOSED
-    /// and `read_with_wait` before. With `timestamps`, what
-    /// `peek_timestamps` gives for the bytes `out` takes is stored there
-    /// first. Nothing is read while the handshake is under way, or when
-    /// `read_available` would be None. The error is the timestamp peek's,
-    /// which reads nothing.
     #[inline]
     pub fn read_with_state(
         self,
@@ -266,17 +198,21 @@ impl StreamIo<'_> {
         let index = self.id.slot;
         self.endpoint.with_owner_turn(self.id, |endpoint, finish| {
             let mut update = None;
-            let slot = endpoint.slots[index].as_mut().unwrap();
-            let read = slot.read_with_state(
+            let read = endpoint.slots[index].as_mut().unwrap().read_with_state(
                 endpoint.now, self.reserved, out, timestamps, &mut update,
             )?;
-            ReadUpdate::finish(endpoint, index, &read, update, finish);
+            ReadUpdate::finish_read(
+                endpoint,
+                index,
+                matches!(read, StreamRead::Connecting | StreamRead::Empty),
+                matches!(read, StreamRead::Read { result: Err(_), .. }),
+                update,
+                finish,
+            );
             Ok(read)
         })
     }
 
-    /// Zero-copy counterpart of `read_with_state`: pops up to `out.len()` whole
-    /// `RxFrame`s directly from the receive queue without copying.
     #[inline]
     pub fn read_frames_with_state(
         self,
@@ -286,11 +222,17 @@ impl StreamIo<'_> {
         let index = self.id.slot;
         self.endpoint.with_owner_turn(self.id, |endpoint, finish| {
             let mut update = None;
-            let slot = endpoint.slots[index].as_mut().unwrap();
-            let read = slot.read_frames_with_state(
+            let read = endpoint.slots[index].as_mut().unwrap().read_frames_with_state(
                 endpoint.now, self.reserved, out, timestamps, &mut update,
             )?;
-            ReadUpdate::finish_frames(endpoint, index, &read, update, finish);
+            ReadUpdate::finish_read(
+                endpoint,
+                index,
+                matches!(read, StreamReadFrames::Connecting | StreamReadFrames::Empty),
+                matches!(read, StreamReadFrames::Read { result: Err(_), .. }),
+                update,
+                finish,
+            );
             Ok(read)
         })
     }
@@ -299,9 +241,6 @@ impl StreamIo<'_> {
         self.read_with_wait(out).map(|(count, _)| count)
     }
 
-    /// Read bytes and report whether a subsequent nonempty read at this
-    /// clock would wait for input. A reservation keeps its ordinary read
-    /// path, including invalidation of provisional send state.
     pub fn read_with_wait(self, out: &mut [u8]) -> Result<(usize, bool), EndpointError> {
         let index = self.id.slot;
         self.endpoint.with_owner_turn(self.id, |endpoint, finish| {
@@ -311,9 +250,7 @@ impl StreamIo<'_> {
                 Ok(ok) => ok,
                 Err(error) => {
                     if !self.reserved {
-                        endpoint
-                            .timer_turn
-                            .refresh(&mut endpoint.deadlines, index, slot, false, finish);
+                        endpoint.timer_turn.refresh(&mut endpoint.deadlines, index, slot, false, finish);
                     }
                     return Err(error.into());
                 }
@@ -323,15 +260,12 @@ impl StreamIo<'_> {
         })
     }
 
-    /// Queue bytes with PUSH at the end, retaining the timestamp request for
-    /// the last accepted byte when one was specified.
     pub fn write(
         self,
         bytes: &[u8],
         timestamp: Option<TxTimestampRequest>,
     ) -> Result<usize, EndpointError> {
-        self.endpoint
-            .write_copy(self.id, bytes, true, false, false, None, timestamp)
+        self.endpoint.write_copy(self.id, bytes, true, false, false, None, timestamp)
     }
 
     pub fn read_terminal(self, out: &mut [u8]) -> Result<usize, EndpointError> {
@@ -342,9 +276,6 @@ impl StreamIo<'_> {
     }
 }
 
-// A validated live writer and the endpoint resources its write may change.
-// A budget return can refresh *this* slot through the FIFO waiter list. The
-// caller ends this borrow before such a wake and reacquires it afterwards.
 struct WriteSlot<'a> {
     slot: &'a mut Slot,
     pool: &'a mut TxPool,
@@ -370,14 +301,10 @@ struct WriteGrant {
 
 enum WriteGrowth {
     Granted(WriteGrant),
-    // The idle tail was returned. Refresh the FIFO before deciding how much
-    // this writer can grow. Its original charge is the accounting baseline.
     WakeAfterReclaim { old_charge: usize },
 }
 
 impl WriteSlot<'_> {
-    // True when the return must run the endpoint's FIFO wake before the
-    // write continues. A return to an empty queue also clears the group flag.
     fn recharge(&mut self, old: usize, new: usize) -> bool {
         if !Endpoint::adjust_charge(self.budget, self.config, self.now, old, new) {
             return false;
@@ -389,9 +316,6 @@ impl WriteSlot<'_> {
         true
     }
 
-    // Compare storage bytes at the append site. Only a changed charge
-    // needs the budget and waiter queue. Bit 0 signals waiter wake after
-    // a charge drop; bit 1 signals pool growth while under memory pressure.
     #[inline(always)]
     fn settle_pool_charge(&mut self) -> u8 {
         let new = self.pool.storage_bytes();
@@ -409,13 +333,8 @@ impl WriteSlot<'_> {
     }
 
     fn growth_room(&self, own_charge: usize) -> usize {
-        let connection = &self.slot.connection;
-        Endpoint::send_growth_budget(
-            self.config,
-            self.budget,
-            connection,
-            own_charge.saturating_add(connection.send_chunk_bytes()),
-        )
+        let c = &self.slot.connection;
+        Endpoint::send_growth_budget(self.config, self.budget, c, own_charge.saturating_add(c.send_chunk_bytes()))
     }
 
     #[inline(never)]
@@ -439,10 +358,8 @@ impl WriteSlot<'_> {
         available: usize,
     ) -> WriteGrant {
         let before = self.budget.allocated();
-        let (approved, refused) = self
-            .slot
-            .connection
-            .grow_send_prefix_in(self.pool, accepted, kind, available);
+        let (approved, refused) =
+            self.slot.connection.grow_send_prefix_in(self.pool, accepted, kind, available);
         WriteGrant {
             approved,
             refused_total: refused.map(|wanted| before.saturating_add(wanted)),
@@ -450,8 +367,6 @@ impl WriteSlot<'_> {
         }
     }
 
-    // Before refusing storage under a tight budget, an idle tail that this
-    // write needs to replace can be returned. Its return precedes admission.
     fn shrink_for_growth(&mut self, accepted: usize, kind: SendWriteKind, room: usize) -> bool {
         if !self.pool.has_idle_tail() {
             return false;
@@ -469,7 +384,6 @@ impl WriteSlot<'_> {
     }
 }
 
-// Endpoint work that may visit other slots after releasing the reader's slot.
 struct ReadUpdate {
     charge: Option<(usize, usize)>,
     settled: bool,
@@ -478,51 +392,21 @@ struct ReadUpdate {
 
 impl ReadUpdate {
     #[inline(always)]
-    fn finish(
+    fn finish_read(
         endpoint: &mut Endpoint,
         index: usize,
-        read: &StreamRead,
+        idle_return: bool,
+        failed: bool,
         update: Option<Self>,
         finish: bool,
     ) {
         if let Some(update) = update {
             update.apply(endpoint, index, finish);
-        } else if finish && matches!(read, StreamRead::Connecting | StreamRead::Empty) {
+        } else if finish && idle_return {
             endpoint.timer_turn = TimerTurn::Open;
-        } else if let StreamRead::Read { result: Err(_), .. } = read
-            && !endpoint.slot_output_reserved(index)
-        {
+        } else if failed && !endpoint.slot_output_reserved(index) {
             let slot = endpoint.slots[index].as_ref().unwrap();
-            endpoint
-                .timer_turn
-                .refresh(&mut endpoint.deadlines, index, slot, false, finish);
-        }
-    }
-
-    #[inline(always)]
-    fn finish_frames(
-        endpoint: &mut Endpoint,
-        index: usize,
-        read: &StreamReadFrames,
-        update: Option<Self>,
-        finish: bool,
-    ) {
-        if let Some(update) = update {
-            update.apply(endpoint, index, finish);
-        } else if finish
-            && matches!(
-                read,
-                StreamReadFrames::Connecting | StreamReadFrames::Empty
-            )
-        {
-            endpoint.timer_turn = TimerTurn::Open;
-        } else if let StreamReadFrames::Read { result: Err(_), .. } = read
-            && !endpoint.slot_output_reserved(index)
-        {
-            let slot = endpoint.slots[index].as_ref().unwrap();
-            endpoint
-                .timer_turn
-                .refresh(&mut endpoint.deadlines, index, slot, false, finish);
+            endpoint.timer_turn.refresh(&mut endpoint.deadlines, index, slot, false, finish);
         }
     }
 
@@ -533,22 +417,15 @@ impl ReadUpdate {
             endpoint.recharge(old, new);
         }
         if settled {
-            // The previous entry still names the exact same deadline after
-            // this quiet read.
             if finish {
                 endpoint.timer_turn = TimerTurn::Open;
             }
             if !self.output_checked {
-                let slot = endpoint.slots[index].as_mut().unwrap();
-                slot.queue_output(&mut endpoint.output, index);
+                endpoint.slots[index].as_mut().unwrap().queue_output(&mut endpoint.output, index);
             } else {
                 debug_assert!(
                     endpoint.output.contains(index)
-                        || endpoint.slots[index]
-                            .as_ref()
-                            .unwrap()
-                            .connection
-                            .output_idle()
+                        || endpoint.slots[index].as_ref().unwrap().connection.output_idle()
                 );
             }
         } else {
@@ -560,47 +437,36 @@ impl ReadUpdate {
     }
 }
 
-/// Result of offering one directly addressed scalar output to a device.
+#[inline(always)]
+fn with_send_tx_parts<R>(
+    connection: &Connection,
+    pool: &TxPool,
+    offset: usize,
+    len: usize,
+    f: impl FnOnce(&[TxPart<'_>]) -> R,
+) -> R {
+    if let Some(part) = connection.front_send_tx_part(pool.arena(), offset, len) {
+        return f(&[part]);
+    }
+    let mut parts = TxPartsBuf::new();
+    let covered = connection.send_tx_parts(pool.arena(), offset, len, &mut parts);
+    debug_assert_eq!(covered, len);
+    f(parts.as_slice())
+}
+
 pub enum FreshPoll {
-    /// Use the regular scheduler, for example for repair or an aggregate.
     Unavailable,
-    Empty {
-        more_work: bool,
-    },
-    Submitted {
-        more_work: bool,
-        owner_drained: bool,
-    },
-    Reserved {
-        more_work: bool,
-        attempt: crate::TransmitAttempt,
-    },
+    Empty { more_work: bool },
+    Submitted { more_work: bool, owner_drained: bool },
+    Reserved { more_work: bool, attempt: crate::TransmitAttempt },
 }
 
-/// Result of offering one directly addressed fresh multi-segment GSO aggregate
-/// synchronously to a device, bypassing `OutputReservation` capture and
-/// throwaway scalar encoding.
 pub enum FreshGroupPoll {
-    /// Connection cannot form a synchronous fresh GSO aggregate right now (or
-    /// the callback declined submission without mutating TCP state). Fall back
-    /// to `offer_fresh_transmit` or the reserved scheduler.
     Unavailable,
-    Empty {
-        more_work: bool,
-    },
-    Submitted {
-        more_work: bool,
-        owner_drained: bool,
-        segments: usize,
-        payload_bytes: usize,
-    },
+    Empty { more_work: bool },
+    Submitted { more_work: bool, owner_drained: bool, segments: usize, payload_bytes: usize },
 }
 
-/// A preflighted multi-segment GSO aggregate during a synchronous device offer
-/// (`Endpoint::offer_fresh_transmit_group`). The single zero-checksum TCP TSO
-/// template header resides in `bytes[offset..offset + header_len]`; callers
-/// write outer L2/L3 headers into `bytes[..offset]` and borrow payload parts
-/// zero-copy via [`FreshTransmitGroup::with_tx_parts`].
 pub struct FreshTransmitGroup<'a> {
     slot: &'a mut Slot,
     pool: &'a mut TxPool,
@@ -620,20 +486,10 @@ pub struct FreshTransmitGroup<'a> {
 
 impl FreshTransmitGroup<'_> {
     pub fn view(&self) -> crate::TransmitGroupView<'_> {
-        let ip_header = IpHeader {
-            ecn: self.ecn,
-            ..self.slot.ip_header()
-        };
         let packet = Transmit {
-            connection: Some(self.owner),
             tx_timestamp: None,
-            ip: ip_header.ip,
-            hop_limit: ip_header.hop_limit,
-            dscp: ip_header.dscp,
-            ecn: ip_header.ecn,
-            ipv4_options: self.slot.ipv4_options,
-            len: self.header_len + self.payload_len,
-            mark: self.slot.mark,
+            ecn: self.ecn,
+            ..self.slot.transmit(self.owner, self.header_len + self.payload_len)
         };
         crate::TransmitGroupView {
             packet,
@@ -645,40 +501,14 @@ impl FreshTransmitGroup<'_> {
         }
     }
 
-    pub fn owner(&self) -> ConnectionId {
-        self.owner
-    }
-
-    /// Encoded zero-checksum TCP template header + options (`bytes[headroom..headroom + header_len]`).
-    pub fn header_bytes(&self) -> &[u8] {
-        &self.bytes[self.offset..self.offset + self.header_len]
-    }
-
-    /// Complete encapsulated header prefix (`bytes[..headroom + header_len]`),
-    /// mirroring [`FreshTransmit::header_frame`].
-    pub fn header_frame(&self) -> &[u8] {
-        &self.bytes[..self.offset + self.header_len]
-    }
-
-    pub fn header_len(&self) -> usize {
-        self.header_len
-    }
-
-    pub fn payload_len(&self) -> usize {
-        self.payload_len
-    }
-
-    pub fn segment_payload_len(&self) -> usize {
-        self.segment_payload_len
-    }
-
-    pub fn segment_count(&self) -> usize {
-        self.segment_count
-    }
-
-    pub fn headroom(&mut self) -> &mut [u8] {
-        &mut self.bytes[..self.offset]
-    }
+    pub fn owner(&self) -> ConnectionId { self.owner }
+    pub fn header_bytes(&self) -> &[u8] { &self.bytes[self.offset..self.offset + self.header_len] }
+    pub fn header_frame(&self) -> &[u8] { &self.bytes[..self.offset + self.header_len] }
+    pub fn header_len(&self) -> usize { self.header_len }
+    pub fn payload_len(&self) -> usize { self.payload_len }
+    pub fn segment_payload_len(&self) -> usize { self.segment_payload_len }
+    pub fn segment_count(&self) -> usize { self.segment_count }
+    pub fn headroom(&mut self) -> &mut [u8] { &mut self.bytes[..self.offset] }
 
     pub fn plain_encapsulation(&mut self) -> Option<(ConnectedIpHeader<'_>, &mut [u8])> {
         self.slot.ipv4_options.is_empty().then(|| {
@@ -693,31 +523,12 @@ impl FreshTransmitGroup<'_> {
         })
     }
 
-    /// Borrow the aggregate's zero-copy payload parts from the endpoint's TX pool.
     #[inline]
     pub fn with_tx_parts<R>(&self, f: impl FnOnce(&[TxPart<'_>]) -> R) -> R {
-        if let Some(part) = self.slot.connection.front_send_tx_part(
-            self.pool.arena(),
-            self.payload_offset,
-            self.payload_len,
-        ) {
-            let parts = [part];
-            return f(&parts);
-        }
-        let mut parts = TxPartsBuf::new();
-        let covered = self.slot.connection.send_tx_parts(
-            self.pool.arena(),
-            self.payload_offset,
-            self.payload_len,
-            &mut parts,
-        );
-        debug_assert_eq!(covered, self.payload_len);
-        f(parts.as_slice())
+        with_send_tx_parts(&self.slot.connection, self.pool, self.payload_offset, self.payload_len, f)
     }
 
-    pub fn managed_context(&self) -> Option<ntcp_path::ContextId> {
-        self.managed_context
-    }
+    pub fn managed_context(&self) -> Option<ntcp_path::ContextId> { self.managed_context }
 
     #[inline]
     pub fn take_neighbor_confirmation(&mut self) -> Option<Instant> {
@@ -726,17 +537,10 @@ impl FreshTransmitGroup<'_> {
 
     #[inline]
     pub fn take_neighbor_confirmation_if(&mut self, needed: bool) -> Option<Instant> {
-        self.slot
-            .take_neighbor_confirmation(&mut self.progress_una[self.owner.slot], needed)
+        self.slot.take_neighbor_confirmation(&mut self.progress_una[self.owner.slot], needed)
     }
 }
 
-/// A preflighted segment during a synchronous device offer. Encapsulation
-/// writes the headroom in `bytes[..offset]`; the TCP header (plus any 1-byte
-/// keepalive garbage) resides in `bytes[offset..offset + header_len]`, while
-/// payload bytes remain in the endpoint's TX pool and are exposed zero-copy
-/// through `with_tx_packet`. The original TCP header remains available if
-/// submission blocks and the endpoint must retain the selection.
 pub struct FreshTransmit<'a> {
     slot: &'a mut Slot,
     pool: &'a mut TxPool,
@@ -753,18 +557,11 @@ pub struct FreshTransmit<'a> {
 
 impl FreshTransmit<'_> {
     pub fn packet(&self) -> &Transmit {
-        self.packet
-            .get_or_init(|| self.slot.transmit(self.owner, self.selected.total_len))
+        self.packet.get_or_init(|| self.slot.transmit(self.owner, self.selected.total_len))
     }
-    pub fn owner(&self) -> ConnectionId {
-        self.owner
-    }
-    pub fn header_len(&self) -> usize {
-        self.selected.written_len
-    }
-    pub fn payload_len(&self) -> usize {
-        self.selected.payload_len
-    }
+    pub fn owner(&self) -> ConnectionId { self.owner }
+    pub fn header_len(&self) -> usize { self.selected.written_len }
+    pub fn payload_len(&self) -> usize { self.selected.payload_len }
     pub fn plain_encapsulation(&mut self) -> Option<(ConnectedIpHeader<'_>, &mut [u8])> {
         self.slot.ipv4_options.is_empty().then(|| {
             (
@@ -777,8 +574,6 @@ impl FreshTransmit<'_> {
             )
         })
     }
-    /// Issue this offer's identity on first request. If the offer is retained,
-    /// the returned token names the captured packet.
     pub fn attempt(&self) -> crate::TransmitAttempt {
         *self.attempt.get_or_init(|| {
             self.reservation
@@ -788,37 +583,21 @@ impl FreshTransmit<'_> {
                 .expect("preflighted fresh attempt")
         })
     }
-    pub fn managed_context(&self) -> Option<ntcp_path::ContextId> {
-        self.managed_context
-    }
-    /// The neighbour confirmation this segment's transmission carries
-    /// (`Endpoint::take_neighbor_confirmation`).
+    pub fn managed_context(&self) -> Option<ntcp_path::ContextId> { self.managed_context }
     #[inline]
     pub fn take_neighbor_confirmation(&mut self) -> Option<Instant> {
         self.take_neighbor_confirmation_if(true)
     }
-    /// Consume this transmission's ACK progress even when the resolved
-    /// neighbour already has all the confirmation it needs.
     #[inline]
     pub fn take_neighbor_confirmation_if(&mut self, needed: bool) -> Option<Instant> {
-        self.slot
-            .take_neighbor_confirmation(&mut self.progress_una[self.owner.slot], needed)
+        self.slot.take_neighbor_confirmation(&mut self.progress_una[self.owner.slot], needed)
     }
-    /// The IP/transport metadata and the disjoint, writable prefix.
     pub fn encapsulation(&mut self) -> (&Transmit, &mut [u8]) {
-        let packet = self
-            .packet
-            .get_or_init(|| self.slot.transmit(self.owner, self.selected.total_len));
+        let packet = self.packet.get_or_init(|| self.slot.transmit(self.owner, self.selected.total_len));
         (packet, &mut self.bytes[..self.offset])
     }
-    pub fn headroom(&mut self) -> &mut [u8] {
-        &mut self.bytes[..self.offset]
-    }
-    pub fn header_frame(&self) -> &[u8] {
-        &self.bytes[..self.offset + self.selected.written_len]
-    }
-    /// Whether the selected TCP segment carries bytes which can remain in
-    /// the device after submission.
+    pub fn headroom(&mut self) -> &mut [u8] { &mut self.bytes[..self.offset] }
+    pub fn header_frame(&self) -> &[u8] { &self.bytes[..self.offset + self.selected.written_len] }
     pub fn carries_payload(&self) -> bool {
         let carries = self.selected.payload_len != 0 || self.selected.keepalive_garbage;
         debug_assert_eq!(
@@ -828,25 +607,15 @@ impl FreshTransmit<'_> {
         carries
     }
 
-    /// Expose the encapsulated frame as a scatter-gather `TxPacket`, padding
-    /// short frames up to `minimum` bytes inline when `offset + len < minimum`.
     #[inline]
-    pub fn with_tx_packet<R>(
-        &mut self,
-        minimum: usize,
-        f: impl FnOnce(&TxPacket<'_>) -> R,
-    ) -> Option<R> {
+    pub fn with_tx_packet<R>(&mut self, minimum: usize, f: impl FnOnce(&TxPacket<'_>) -> R) -> Option<R> {
         let total = self.offset + self.selected.total_len;
         if total < minimum {
             return self.with_tx_packet_padded(minimum, total, f);
         }
         let header = self.header_frame();
         if self.selected.payload_len == 0 {
-            let packet = TxPacket {
-                header,
-                payload: &[],
-            };
-            return Some(f(&packet));
+            return Some(f(&TxPacket { header, payload: &[] }));
         }
         if let Some(part) = self.slot.connection.front_send_tx_part(
             self.pool.arena(),
@@ -854,11 +623,7 @@ impl FreshTransmit<'_> {
             self.selected.payload_len,
         ) {
             let parts = [part];
-            let packet = TxPacket {
-                header,
-                payload: &parts,
-            };
-            return Some(f(&packet));
+            return Some(f(&TxPacket { header, payload: &parts }));
         }
         Some(self.with_tx_packet_multi(f))
     }
@@ -874,39 +639,25 @@ impl FreshTransmit<'_> {
             return None;
         }
         if self.selected.payload_len != 0 {
-            let dst = self.offset + self.selected.written_len;
-            if let Some(part) = self.slot.connection.front_send_tx_part(
-                self.pool.arena(),
+            let mut at = self.offset + self.selected.written_len;
+            let bytes = &mut *self.bytes;
+            with_send_tx_parts(
+                &self.slot.connection,
+                self.pool,
                 self.selected.payload_offset,
                 self.selected.payload_len,
-            ) {
-                let src = part.bytes();
-                self.bytes[dst..dst + src.len()].copy_from_slice(src);
-                debug_assert_eq!(dst + src.len(), total);
-            } else {
-                let mut parts = TxPartsBuf::new();
-                let covered = self.slot.connection.send_tx_parts(
-                    self.pool.arena(),
-                    self.selected.payload_offset,
-                    self.selected.payload_len,
-                    &mut parts,
-                );
-                debug_assert_eq!(covered, self.selected.payload_len);
-                let mut at = dst;
-                for part in parts.as_slice() {
-                    let src = part.bytes();
-                    self.bytes[at..at + src.len()].copy_from_slice(src);
-                    at += src.len();
-                }
-                debug_assert_eq!(at, total);
-            }
+                |parts| {
+                    for part in parts {
+                        let src = part.bytes();
+                        bytes[at..at + src.len()].copy_from_slice(src);
+                        at += src.len();
+                    }
+                },
+            );
+            debug_assert_eq!(at, total);
         }
         self.bytes[total..minimum].fill(0);
-        let packet = TxPacket {
-            header: &self.bytes[..minimum],
-            payload: &[],
-        };
-        Some(f(&packet))
+        Some(f(&TxPacket { header: &self.bytes[..minimum], payload: &[] }))
     }
 
     #[cold]
@@ -919,24 +670,16 @@ impl FreshTransmit<'_> {
             &mut parts,
         );
         debug_assert_eq!(covered, self.selected.payload_len);
-        let packet = TxPacket {
-            header: self.header_frame(),
-            payload: parts.as_slice(),
-        };
-        f(&packet)
+        f(&TxPacket { header: self.header_frame(), payload: parts.as_slice() })
     }
 }
 
-// Own the endpoint through the offer so an unsubmitted selection can still
-// be captured if the backend unwinds. The backend itself only borrows the
-// selected slot and the packet resources it can use.
 struct FreshOffer<'a> {
     endpoint: &'a mut Endpoint,
     owner: ConnectionId,
     bytes: &'a mut [u8],
     offset: usize,
     pending: Option<SelectedOutput>,
-    // Arm only after selection commits and disarm on the physical receipt.
     reservation: Option<usize>,
     attempt: OnceCell<crate::TransmitAttempt>,
     record: Option<crate::connection::StreamRecord>,
@@ -956,9 +699,7 @@ impl FreshOffer<'_> {
     fn capture_unsubmitted(&mut self) -> FreshPoll {
         let index = self.reservation.take().unwrap();
         let attempt = self.attempt.take().unwrap_or_else(|| {
-            self.endpoint.reservations[index]
-                .token()
-                .expect("preflighted fresh attempt")
+            self.endpoint.reservations[index].token().expect("preflighted fresh attempt")
         });
         let selected = self.pending.unwrap();
         self.endpoint.output.move_to_back(self.owner.slot);
@@ -969,25 +710,12 @@ impl FreshOffer<'_> {
         }
         let tcp = &self.bytes[self.offset..self.offset + selected.written_len];
         self.endpoint
-            .capture_selection(
-                attempt.reservation,
-                attempt,
-                &packet,
-                tcp,
-                selected,
-                None,
-                None,
-            )
+            .capture_selection(attempt.reservation, attempt, &packet, tcp, selected, None, None)
             .expect("live scalar transmit owner");
-        FreshPoll::Reserved {
-            more_work: true,
-            attempt,
-        }
+        FreshPoll::Reserved { more_work: true, attempt }
     }
 }
 
-/// An exclusively borrowed, validated physical transmit attempt. Dropping it
-/// leaves the reservation held, for example when the backend is blocked.
 pub struct PreparedTransmit<'a> {
     endpoint: &'a mut Endpoint,
     index: usize,
@@ -995,7 +723,6 @@ pub struct PreparedTransmit<'a> {
 }
 
 impl PreparedTransmit<'_> {
-    /// Borrow the payload parts of this validated transmit attempt zero-copy.
     pub fn with_tx_parts<R>(&self, f: impl FnOnce(&[TxPart<'_>]) -> R) -> R {
         let slot = &self.endpoint.reservations[self.index];
         let r = slot.current.as_ref().unwrap();
@@ -1003,24 +730,16 @@ impl PreparedTransmit<'_> {
             f(&[])
         } else {
             let mut parts = TxPartsBuf::new();
-            slot.collect_parts(
-                self.endpoint.tx_pool.arena(),
-                r.offset,
-                r.emitted_bytes,
-                &mut parts,
-            );
+            slot.collect_parts(self.endpoint.tx_pool.arena(), r.offset, r.emitted_bytes, &mut parts);
             f(parts.as_slice())
         }
     }
 
-    /// Commit the departure after the backend reports physical submission.
-    /// Validation completed when this permit was constructed under an
-    /// exclusive borrow of the endpoint, so commitment is infallible.
     pub fn submitted(self, receipt: crate::PhysicalReceipt) {
-        self.endpoint
-            .commit_validated_transmit_receipt(self.now, self.index, Some(receipt));
+        self.endpoint.commit_validated_transmit_receipt(self.now, self.index, Some(receipt));
     }
 }
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub struct ListenerId {
     slot: usize,
@@ -1029,78 +748,38 @@ pub struct ListenerId {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AddressValidation {
-    Bind {
-        local: IpAddr,
-    },
-    Open {
-        local: IpAddr,
-        remote: IpAddr,
-    },
-    Incoming {
-        source: IpAddr,
-        destination: IpAddr,
-    },
-    Route {
-        source: IpAddr,
-        destination: IpAddr,
-        hop: IpAddr,
-    },
+    Bind { local: IpAddr },
+    Open { local: IpAddr, remote: IpAddr },
+    Incoming { source: IpAddr, destination: IpAddr },
+    Route { source: IpAddr, destination: IpAddr, hop: IpAddr },
 }
 
 #[derive(Clone, Debug)]
 pub struct EndpointConfig {
     pub max_connections: usize,
-    // Validated (at most max_connections, that many open charges within
-    // max_buffer_bytes) but reserves nothing: the receive rings it pooled
-    // went in n0bw stage 1. To be removed with the other breaking changes.
     pub preallocate_connections: usize,
     pub ipv4_options_enabled: bool,
     pub error_reports: bool,
-    // A SYN that passes RFC 6191's checks reopens a tuple in TIME-WAIT for
-    // the listener on its port, as Linux's always does (TCP_TW_SYN). Off in
-    // the RFC baseline; an active open never takes a tuple in TIME-WAIT.
     pub reuse_time_wait: bool,
-    // TIME-WAIT records kept for released connections, Linux's
-    // tcp_max_tw_buckets: beyond it a connection closes without TIME-WAIT.
     pub max_time_wait: usize,
     pub max_listeners: usize,
     pub max_control_packets: usize,
-    // Bounded FIFO of local/remote IP pairs with inferred initial/restart loss.
     pub max_setup_cache_entries: usize,
     pub max_route_policies: usize,
-    // The hard cap on the bytes charged for connection storage, Linux's
-    // tcp_mem[2].
     pub max_buffer_bytes: usize,
-    // Where memory pressure begins and ends (`buffer_memory`), Linux's
-    // tcp_mem[1] and tcp_mem[0]: None is ⌊max_buffer_bytes·2/3⌋ and
-    // ⌊max_buffer_bytes/2⌋. Given, low < pressure ≤ max_buffer_bytes.
     pub buffer_pressure_bytes: Option<usize>,
     pub buffer_low_bytes: Option<usize>,
     pub hop_limit: u8,
     pub dscp: u8,
-    // Linux's tcp_autocorking: an embedding's push of a small write may
-    // hold it while an earlier data frame of the connection is still in
-    // the device (`Endpoint::should_autocork`). On by default, as in Linux.
     pub autocorking: bool,
     pub connection: ConnectionConfig,
-    // The geometry of the owner's timer wheel (`TimerWheel`): how finely it
-    // keeps timers, and how far ahead it reaches. Every timer the
-    // configuration allows must be within its reach; a timer set later
-    // beyond it is refused.
     pub timer_wheel: crate::TimerWheel,
 }
 
 impl EndpointConfig {
-    /// The timer wheel's geometry in this configuration's timebase, if it
-    /// reaches every timer the configuration allows (InvalidArgument else).
     pub fn timer_wheel_geometry(&self) -> Result<crate::TimerWheelGeometry, EndpointError> {
-        let geometry = self
-            .timer_wheel
-            .geometry(self.connection.timebase.units_per_second)?;
-        if self
-            .connection
-            .timebase
-            .ticks_from_us(self.connection.longest_timer_us())
+        let geometry = self.timer_wheel.geometry(self.connection.timebase.units_per_second)?;
+        if self.connection.timebase.ticks_from_us(self.connection.longest_timer_us())
             > geometry.coverage
         {
             return Err(Error::InvalidArgument.into());
@@ -1109,37 +788,34 @@ impl EndpointConfig {
     }
 
     pub fn validate(&self) -> Result<(), EndpointError> {
+        let c = &self.connection;
         if !(1..=1_024).contains(&self.max_setup_cache_entries)
             || self.max_route_policies > 1024
-            || self.connection.advertised_mss == Some(0)
-            || self.connection.pmtud.is_some_and(|p| p.first_hop_mtu < 68)
-            || !self.connection.valid_timestamp_timebase()
-            || !self.connection.valid_pacing()
-            // As in ConnectionConfig::validate: TIME-WAIT must outlive the
-            // instant it begins so the ACK of the peer's FIN is still sent.
-            || self.connection.time_wait_us == 0
-            || self.connection.timestamp_bytes_per_tick == 0
-            || self.connection.timestamp_bytes_per_tick >= 1 << 31
-            || self.connection.challenge_ack_limit == 0
-            || self.connection.challenge_ack_interval_us == 0
+            || c.advertised_mss == Some(0)
+            || c.pmtud.is_some_and(|p| p.first_hop_mtu < 68)
+            || !c.valid_timestamp_timebase()
+            || !c.valid_pacing()
+            || c.time_wait_us == 0
+            || c.timestamp_bytes_per_tick == 0
+            || c.timestamp_bytes_per_tick >= 1 << 31
+            || c.challenge_ack_limit == 0
+            || c.challenge_ack_interval_us == 0
             || self.max_connections == 0
             || self.max_time_wait > 1 << 30
-            || self.connection.send_ip_payload_limit < self.connection.minimum_send_budget()
+            || c.send_ip_payload_limit < c.minimum_send_budget()
             || self.max_listeners == 0
             || self.hop_limit == 0
             || self.dscp > 63
-            || self.connection.send_capacity_min == 0
-            || self.connection.send_capacity_max >= 1 << 30
-            || self.connection.receive_capacity_min == 0
-            || self.connection.receive_capacity_max > (65535usize << 14)
+            || c.send_capacity_min == 0
+            || c.send_capacity_max >= 1 << 30
+            || c.receive_capacity_min == 0
+            || c.receive_capacity_max > (65535usize << 14)
         {
             return Err(Error::InvalidArgument.into());
         }
-        if let Some(p) = self.connection.pmtud {
-            p.policy
-                .search_aging
-                .ticks(self.connection.timebase.units_per_second)?;
-            if self.connection.validate(true).is_err() && self.connection.validate(false).is_err() {
+        if let Some(p) = c.pmtud {
+            p.policy.search_aging.ticks(c.timebase.units_per_second)?;
+            if c.validate(true).is_err() && c.validate(false).is_err() {
                 return Err(Error::InvalidArgument.into());
             }
         }
@@ -1154,11 +830,6 @@ impl EndpointConfig {
         Ok(())
     }
 
-    /// The buffer memory thresholds, Linux's tcp_mem in bytes: `high` is
-    /// `max_buffer_bytes`, the hard cap; pressure begins once the charge
-    /// exceeds `pressure` and ends once it is at most `low`
-    /// (`buffer_pressure_bytes`, `buffer_low_bytes`, by default ⅔ and ½ of
-    /// the cap, tcp_init_mem's ratios).
     pub fn buffer_memory(&self) -> crate::BufferMemory {
         crate::BufferMemory::resolve(
             self.max_buffer_bytes,
@@ -1167,9 +838,6 @@ impl EndpointConfig {
         )
     }
 
-    /// The buffer configuration in force, as Linux's tcp_wmem, tcp_rmem and
-    /// tcp_mem sysctls print it: `ConnectionConfig::send_buffer` and
-    /// `receive_buffer`, and `buffer_memory`.
     pub fn buffers(&self) -> crate::Buffers {
         crate::Buffers {
             send: self.connection.send_buffer(),
@@ -1178,36 +846,16 @@ impl EndpointConfig {
         }
     }
 
-    /// The share of `max_buffer_bytes` one connection with the configured
-    /// MSS is charged at open, once its TX timestamp phases and RX timestamp
-    /// ranges are set to these capacities: what it allocates before its
-    /// first write, its MSS-sized scratch segment and its sender ledgers'
-    /// first entries. A budget of N of these admits N connections and no
-    /// more: each is charged what it actually allocates, so its first write
-    /// adds a send ring of 2 bytes per byte of `send_capacity`, its RACK
-    /// and SACK ledgers grow with the bytes it holds queued, and the data it
-    /// receives is charged while it is held, frame by frame, until it is
-    /// read. None if it overflows.
     pub fn connection_charge(
         &self,
         tx_timestamp_phases: usize,
         rx_timestamp_ranges: usize,
     ) -> Option<usize> {
         Connection::open_bytes(usize::from(self.connection.mss))?
-            .checked_add(crate::tx_timestamp::TxTimestamps::allocation_bytes(
-                tx_timestamp_phases,
-            )?)?
-            .checked_add(crate::rx_timestamp::RxTimestamps::allocation_bytes(
-                rx_timestamp_ranges,
-            )?)
+            .checked_add(crate::tx_timestamp::TxTimestamps::allocation_bytes(tx_timestamp_phases)?)?
+            .checked_add(crate::rx_timestamp::RxTimestamps::allocation_bytes(rx_timestamp_ranges)?)
     }
 
-    /// The share of `max_buffer_bytes` taken by `count` output reservations
-    /// (`enable_output_reservations_with_packet_bytes` with the same
-    /// arguments). Reservations retain only the TCP header and references to
-    /// payload chunks rather than full packet or aggregate byte copies;
-    /// `packet_bytes` and `gso` still bound output selection but do not
-    /// allocate per-reservation byte buffers. None if it overflows.
     pub fn output_reservations_charge(
         &self,
         count: usize,
@@ -1215,23 +863,18 @@ impl EndpointConfig {
         _gso: Option<crate::GsoLimits>,
     ) -> Option<usize> {
         core::mem::size_of::<crate::output_reservation::OutputReservation>()
-            .checked_add(
-                RESERVATION_INITIAL_PARTS.checked_mul(core::mem::size_of::<OwnedTxPart>())?,
-            )?
+            .checked_add(RESERVATION_INITIAL_PARTS.checked_mul(core::mem::size_of::<OwnedTxPart>())?)?
             .checked_mul(count)
     }
 
-    // `preallocate_connections` reserves nothing since the receive ring it
-    // pooled went (n0bw); it is still validated as it was, within
-    // max_connections and with that many open charges within the budget.
     fn validate_preallocation(&self) -> Result<(), EndpointError> {
-        let per_connection_bytes = Connection::open_bytes(usize::from(self.connection.mss))
+        let per_conn = Connection::open_bytes(usize::from(self.connection.mss))
             .ok_or(EndpointError::LimitReached)?;
         if self.preallocate_connections > self.max_connections {
             return Err(EndpointError::LimitReached);
         }
         self.preallocate_connections
-            .checked_mul(per_connection_bytes)
+            .checked_mul(per_conn)
             .filter(|&bytes| bytes <= self.max_buffer_bytes)
             .ok_or(EndpointError::LimitReached)?;
         Ok(())
@@ -1246,7 +889,6 @@ impl Default for EndpointConfig {
             ipv4_options_enabled: false,
             error_reports: true,
             reuse_time_wait: false,
-            // Linux's default for a 2^17-bucket established hash (half of it).
             max_time_wait: 65_536,
             max_listeners: 64,
             max_control_packets: 64,
@@ -1268,25 +910,7 @@ impl Default for EndpointConfig {
 pub enum EndpointError {
     Connection(Error),
     InvalidHandle,
-    /// The connection's output is reserved (an attempt the embedding holds)
-    /// and the call waits for the reservation's end: input for the
-    /// connection, `abort`, `close`, `release`, `shutdown` in SYN-SENT, a
-    /// listener's close while a child's output is reserved, and what
-    /// changes the MSS or path the reserved packet was cut for
-    /// (`set_user_mss` to another value, `lower_mss`, `set_route_mtu`,
-    /// `set_destination_route`, `pmtu_feedback`, `network_error`). Every
-    /// other call takes effect at once and never returns it, its wire work
-    /// alone waiting, as a Linux socket call does while the device holds
-    /// the skb last sent: read, write and their admission checks, the send
-    /// and receive buffer setters, Nagle, cork, flush, other `shutdown`s,
-    /// `accept`, and the timeout, keepalive, hop limit and DSCP setters.
     OutputReserved,
-    /// A held packet cannot be cut for its path's budget, which a Packet
-    /// Too Big or the administrator lowered after it was built: a SYN
-    /// carrying Fast Open data, or an option header, longer than the
-    /// budget allows. From a reserved poll the connection has failed
-    /// (`Aborted`) and its reservation is freed; from a group's validation
-    /// or acceptance the group is to be rejected and polled again.
     ReservationMtuTooSmall,
     LimitReached,
     AddressInUse,
@@ -1295,19 +919,13 @@ pub enum EndpointError {
     Registration(crate::Ipv4RegistrationError),
 }
 impl From<Ipv4OptionsError> for EndpointError {
-    fn from(error: Ipv4OptionsError) -> Self {
-        Self::Ipv4Options(error)
-    }
+    fn from(error: Ipv4OptionsError) -> Self { Self::Ipv4Options(error) }
 }
 impl From<crate::Ipv4RegistrationError> for EndpointError {
-    fn from(error: crate::Ipv4RegistrationError) -> Self {
-        Self::Registration(error)
-    }
+    fn from(error: crate::Ipv4RegistrationError) -> Self { Self::Registration(error) }
 }
 impl From<Error> for EndpointError {
-    fn from(error: Error) -> Self {
-        Self::Connection(error)
-    }
+    fn from(error: Error) -> Self { Self::Connection(error) }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1315,14 +933,9 @@ pub enum Event<C = ConnectionEvents> {
     Connection(ConnectionId, C),
     Acceptable(ListenerId),
     RouteAdvice(Tuple),
-    PassiveError {
-        listener: ListenerId,
-        tuple: Tuple,
-        error: crate::NetworkError,
-    },
+    PassiveError { listener: ListenerId, tuple: Tuple, error: crate::NetworkError },
 }
 
-/// Per-datagram IP fields common to IPv4 and IPv6.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct IpHeader {
     pub ip: IpMetadata,
@@ -1331,9 +944,6 @@ pub struct IpHeader {
     pub ecn: u8,
 }
 
-/// IP fields of a selected socket segment and the checksum seed of its
-/// address pair and TCP protocol. The fields share the lifetime of the
-/// selection's route decision.
 #[derive(Clone, Copy)]
 pub struct ConnectedIpHeader<'a> {
     slot: &'a Slot,
@@ -1342,40 +952,21 @@ pub struct ConnectedIpHeader<'a> {
 }
 
 impl<'a> ConnectedIpHeader<'a> {
-    pub fn fields(self) -> IpHeader {
-        IpHeader {
-            ecn: self.ecn,
-            ..self.slot.ip_header()
-        }
-    }
-    pub fn ip(self) -> &'a IpMetadata {
-        &self.slot.connection.ip
-    }
-    pub fn hop_limit(self) -> u8 {
-        self.slot.hop_limit
-    }
-    pub fn dscp(self) -> u8 {
-        self.slot.dscp
-    }
-    pub fn ecn(self) -> u8 {
-        self.ecn
-    }
-    pub fn tcp_len(self) -> usize {
-        self.len
-    }
-    pub fn address_protocol_sum(self) -> u16 {
-        self.slot.connection.pseudo_header().address_protocol_sum()
-    }
+    pub fn fields(self) -> IpHeader { IpHeader { ecn: self.ecn, ..self.slot.ip_header() } }
+    pub fn ip(self) -> &'a IpMetadata { &self.slot.connection.ip }
+    pub fn hop_limit(self) -> u8 { self.slot.hop_limit }
+    pub fn dscp(self) -> u8 { self.slot.dscp }
+    pub fn ecn(self) -> u8 { self.ecn }
+    pub fn tcp_len(self) -> usize { self.len }
+    pub fn address_protocol_sum(self) -> u16 { self.slot.connection.pseudo_header().address_protocol_sum() }
     pub fn matches_route(self, route: &crate::ManagedRoute) -> bool {
-        self.slot
-            .matches_route(route, self.slot.connection.ip.destination)
+        self.slot.matches_route(route, self.slot.connection.ip.destination)
     }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Transmit {
     pub tx_timestamp: Option<TxTimestampToken>,
-    // Stable owner, including connection-associated final resets.
     pub connection: Option<ConnectionId>,
     pub ipv4_options: OutgoingIpv4Options,
     pub ecn: u8,
@@ -1383,9 +974,6 @@ pub struct Transmit {
     pub len: usize,
     pub hop_limit: u8,
     pub dscp: u8,
-    // The packet mark (Linux's SO_MARK) for the backend to tag it with:
-    // the connection's, kept by its TIME-WAIT record, and 0 for a reply
-    // without one, as Linux's control socket has.
     pub mark: u32,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1393,10 +981,6 @@ pub struct PollTransmit {
     pub packet: Option<Transmit>,
     pub more_work: bool,
 }
-// What a reserved poll selected. With an attempt, its packet is the
-// attempt's (`emitted_packet`), which the public poll copies out of the
-// reservation once (`Endpoint::polled`) rather than moving it through each
-// internal return.
 #[derive(Clone, Copy)]
 pub(crate) struct Polled {
     more_work: bool,
@@ -1411,7 +995,6 @@ pub enum InputDisposition {
 #[derive(Clone, Copy, Eq, PartialEq)]
 struct Ipv4Flow {
     addresses: [core::net::Ipv4Addr; 2],
-    // TCP header order: the remote (source) port occupies the high 16 bits.
     wire_ports: u32,
 }
 impl Ipv4Flow {
@@ -1430,14 +1013,15 @@ impl Ipv4Flow {
             wire_ports: Self::wire_ports(local.port(), remote.port()),
         })
     }
-}
 
-// Logical table entries. The socket already owns the complete scoped key.
-#[derive(Clone, Copy)]
-enum Entry {
-    Empty,
-    Deleted,
-    Occupied(ScopedTuple, usize),
+    #[inline(always)]
+    fn ne_keys(self) -> (u32, u32, u32) {
+        (
+            u32::from_ne_bytes(self.addresses[0].octets()),
+            u32::from_ne_bytes(self.addresses[1].octets()),
+            self.wire_ports,
+        )
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1448,26 +1032,15 @@ enum Bucket {
     Scoped(usize),
 }
 
-impl Entry {
-    fn bucket(self) -> Bucket {
-        match self {
-            Self::Empty => Bucket::Empty,
-            Self::Deleted => Bucket::Deleted,
-            Self::Occupied(tuple, slot) => match Ipv4Flow::from_tuple(&tuple) {
-                Some(key) => Bucket::Ipv4(key, slot),
-                None => Bucket::Scoped(slot),
-            },
+impl Bucket {
+    fn occupied(tuple: ScopedTuple, slot: usize) -> Self {
+        match Ipv4Flow::from_tuple(&tuple) {
+            Some(key) => Self::Ipv4(key, slot),
+            None => Self::Scoped(slot),
         }
     }
-}
 
-impl Bucket {
-    fn owner(
-        &self,
-        tuple: &ScopedTuple,
-        v4: Option<Ipv4Flow>,
-        slots: &[Option<Slot>],
-    ) -> Option<usize> {
+    fn owner(&self, tuple: &ScopedTuple, v4: Option<Ipv4Flow>, slots: &[Option<Slot>]) -> Option<usize> {
         match self {
             Self::Ipv4(key, slot) if Some(*key) == v4 => Some(*slot),
             Self::Scoped(slot) if v4.is_none() => slots[*slot]
@@ -1478,8 +1051,6 @@ impl Bucket {
         }
     }
 
-    // Each live, mapped slot has exactly one entry, until it is replaced
-    // or removed. Reclamation can already hold the slot outside the array.
     fn matches_owner(&self, v4: Option<Ipv4Flow>, owner: usize) -> bool {
         match self {
             Self::Ipv4(key, slot) => Some(*key) == v4 && *slot == owner,
@@ -1489,33 +1060,8 @@ impl Bucket {
     }
 }
 
-// Store the IPv4 key in the bucket itself. Scoped and IPv6 comparisons
-// consult the full tuple already owned by the socket.
-struct TupleEntries {
-    buckets: Vec<Bucket>,
-}
-
-impl TupleEntries {
-    fn new(count: usize) -> Result<Self, Error> {
-        let mut buckets = Vec::new();
-        buckets.try_reserve_exact(count).map_err(|_| Error::NoMemory)?;
-        buckets.resize(count, Entry::Empty.bucket());
-        Ok(Self { buckets })
-    }
-
-    fn set(&mut self, position: usize, entry: Entry) {
-        self.buckets[position] = entry.bucket();
-    }
-    #[cfg(test)]
-    fn fill(&mut self, entry: Entry) {
-        self.buckets.fill(entry.bucket());
-    }
-}
-
 struct TupleTable {
-    entries: TupleEntries,
-    // 64 B-aligned 4-way SIMD hash table for all unscoped IPv4 flows (zero
-    // u16 truncation, zero tombstones, zero SipHash) plus 4-way NIC rss_hash cache.
+    buckets: Vec<Bucket>,
     ipv4: crate::fast_path_demux::Ipv4FlowDemux,
 }
 impl TupleTable {
@@ -1526,10 +1072,9 @@ impl TupleTable {
             .ok_or(EndpointError::LimitReached)?;
         let ipv4 = crate::fast_path_demux::Ipv4FlowDemux::try_new(capacity, seed)
             .map_err(|_| Error::NoMemory)?;
-        Ok(Self {
-            entries: TupleEntries::new(count)?,
-            ipv4,
-        })
+        let mut buckets = reserved_vec(count)?;
+        buckets.resize(count, Bucket::Empty);
+        Ok(Self { buckets, ipv4 })
     }
 
     #[inline(always)]
@@ -1572,10 +1117,9 @@ impl TupleTable {
         if let Some(v4) = Ipv4Flow::from_tuple(&tuple) {
             return self.predicted_ipv4(v4.addresses[0], v4.addresses[1], v4.wire_ports);
         }
-        let buckets = &self.entries.buckets;
-        for probe in 0..buckets.len().min(64) {
-            let position = hash.wrapping_add(probe) & (buckets.len() - 1);
-            let entry = &buckets[position];
+        let mask = self.buckets.len() - 1;
+        for probe in 0..self.buckets.len().min(64) {
+            let entry = &self.buckets[hash.wrapping_add(probe) & mask];
             if let Some(slot) = entry.owner(&tuple, None, slots) {
                 return Some(slot);
             }
@@ -1587,22 +1131,17 @@ impl TupleTable {
     }
 
     fn insert(&mut self, hash: usize, tuple: ScopedTuple, slot: usize) -> Result<(), EndpointError> {
-        // A keyed hash plus a fixed probe budget bounds hostile lookup work.
-        let buckets = &self.entries.buckets;
-        for probe in 0..buckets.len().min(64) {
-            let position = hash.wrapping_add(probe) & (buckets.len() - 1);
-            if matches!(buckets[position], Bucket::Empty | Bucket::Deleted) {
-                if let Some(v4) = Ipv4Flow::from_tuple(&tuple)
-                    && !self.ipv4.insert(
-                        u32::from_ne_bytes(v4.addresses[0].octets()),
-                        u32::from_ne_bytes(v4.addresses[1].octets()),
-                        v4.wire_ports,
-                        slot,
-                    )
-                {
-                    return Err(EndpointError::LimitReached);
+        let mask = self.buckets.len() - 1;
+        for probe in 0..self.buckets.len().min(64) {
+            let pos = hash.wrapping_add(probe) & mask;
+            if matches!(self.buckets[pos], Bucket::Empty | Bucket::Deleted) {
+                if let Some(v4) = Ipv4Flow::from_tuple(&tuple) {
+                    let (l, r, p) = v4.ne_keys();
+                    if !self.ipv4.insert(l, r, p, slot) {
+                        return Err(EndpointError::LimitReached);
+                    }
                 }
-                self.entries.set(position, Entry::Occupied(tuple, slot));
+                self.buckets[pos] = Bucket::occupied(tuple, slot);
                 return Ok(());
             }
         }
@@ -1610,45 +1149,35 @@ impl TupleTable {
     }
 
     fn replace(&mut self, hash: usize, tuple: ScopedTuple, old: usize, new: usize) -> bool {
-        if let Some(position) = self.position_of(hash, tuple, old) {
-            if let Some(v4) = Ipv4Flow::from_tuple(&tuple) {
-                let _ = self.ipv4.replace(
-                    u32::from_ne_bytes(v4.addresses[0].octets()),
-                    u32::from_ne_bytes(v4.addresses[1].octets()),
-                    v4.wire_ports,
-                    old,
-                    new,
-                );
-            }
-            self.entries.set(position, Entry::Occupied(tuple, new));
-            true
-        } else {
-            false
+        let Some(pos) = self.position_of(hash, tuple, old) else {
+            return false;
+        };
+        if let Some(v4) = Ipv4Flow::from_tuple(&tuple) {
+            let (l, r, p) = v4.ne_keys();
+            let _ = self.ipv4.replace(l, r, p, old, new);
         }
+        self.buckets[pos] = Bucket::occupied(tuple, new);
+        true
     }
 
     fn remove(&mut self, hash: usize, tuple: ScopedTuple, owner: usize) {
         if let Some(v4) = Ipv4Flow::from_tuple(&tuple) {
-            let _ = self.ipv4.remove(
-                u32::from_ne_bytes(v4.addresses[0].octets()),
-                u32::from_ne_bytes(v4.addresses[1].octets()),
-                v4.wire_ports,
-                owner,
-            );
+            let (l, r, p) = v4.ne_keys();
+            let _ = self.ipv4.remove(l, r, p, owner);
         }
-        if let Some(position) = self.position_of(hash, tuple, owner) {
-            self.entries.set(position, Entry::Deleted);
+        if let Some(pos) = self.position_of(hash, tuple, owner) {
+            self.buckets[pos] = Bucket::Deleted;
         }
     }
 
     fn position_of(&self, hash: usize, tuple: ScopedTuple, owner: usize) -> Option<usize> {
-        let buckets = &self.entries.buckets;
+        let mask = self.buckets.len() - 1;
         let v4 = Ipv4Flow::from_tuple(&tuple);
-        for probe in 0..buckets.len().min(64) {
-            let position = hash.wrapping_add(probe) & (buckets.len() - 1);
-            let bucket = &buckets[position];
+        for probe in 0..self.buckets.len().min(64) {
+            let pos = hash.wrapping_add(probe) & mask;
+            let bucket = &self.buckets[pos];
             if bucket.matches_owner(v4, owner) {
-                return Some(position);
+                return Some(pos);
             }
             if matches!(bucket, Bucket::Empty) {
                 break;
@@ -1658,9 +1187,6 @@ impl TupleTable {
     }
 }
 
-// What a connection's segment and refresh read come first, `Connection`'s
-// rule; at 224 bytes and 32-byte alignment, a slot's first 154 take three
-// cache lines wherever it starts.
 #[repr(C, align(32))]
 pub(crate) struct Slot {
     //= https://www.rfc-editor.org/rfc/rfc9293#section-3.5
@@ -1668,14 +1194,8 @@ pub(crate) struct Slot {
     //# connection has reached SYN-RECEIVED state as the result of a passive
     //# OPEN or an active OPEN (MUST-11).
     pub(crate) listener: Option<ListenerId>,
-    // Independent of accept-queue ownership: early accept must not free quota.
     fast_open_owner: Option<ListenerId>,
-    // While the connection waits for memory (`memory_waiters`), when it
-    // looks again whether its growth fits (`memory_throttled`).
     pub(crate) memory_retry: Option<Instant>,
-    // Boxed, so a table of `max_connections` slots holds pointers rather
-    // than ~10 KB connections, and a connection moves into and out of its
-    // slot by pointer.
     pub(crate) connection: Box<Connection>,
     pub(crate) generation: u64,
     mark: u32,
@@ -1684,27 +1204,70 @@ pub(crate) struct Slot {
     accepted_ready: bool,
     pub(crate) released: bool,
     closed_output_drained: bool,
-    // The last refresh either found no output or queued the owner. A
-    // selection that produced nothing removes the hint until a change
-    // (including a read) asks the scheduler to try again.
     output_checked: bool,
     pub(crate) mapped: bool,
-    // The connection's state was TIME-WAIT at its last refresh: counted in
-    // `time_wait_connections`.
     time_wait: bool,
     hop_limit: u8,
     dscp: u8,
     received_ipv4_options: Option<Ipv4Options>,
-    // Cold: read at TIME-WAIT, route setup and listener admission.
-    // The application's SO_REUSEADDR, which its TIME-WAIT record keeps.
     reuse_address: bool,
     explicit_route: bool,
     receive_authority: Option<ListenerId>,
 }
 
+enum ReadPrecheck {
+    Connecting,
+    Empty,
+    Ready { state: State, terminal: bool, available: usize, reason: Option<crate::CloseReason> },
+}
+
 impl Slot {
-    // Let the caller consume state and count directly. Passing StreamRead
-    // or the read's scheduler update out of line needs a return buffer.
+    #[inline(always)]
+    fn precheck_read(&self, now: Instant, reserved: bool) -> ReadPrecheck {
+        let c = &self.connection;
+        let state = c.state();
+        if matches!(state, State::SynSent | State::SynReceived) {
+            return ReadPrecheck::Connecting;
+        }
+        let terminal = state == State::Closed;
+        let available = if terminal { c.terminal_readable_bytes() } else { c.open_readable_bytes() };
+        if c.would_wait_after_read(available, 0) && !reserved && c.at_time(now) {
+            return ReadPrecheck::Empty;
+        }
+        ReadPrecheck::Ready { state, terminal, available, reason: c.close_reason() }
+    }
+
+    #[inline(always)]
+    fn prepare_read_open(&mut self, now: Instant, reserved: bool) -> Result<bool, Error> {
+        let c = &mut self.connection;
+        let same_clock = c.at_time(now);
+        let quiet_clock = same_clock || c.quiet_advance(now);
+        if reserved {
+            c.forget_reserved_undo();
+        } else if !same_clock {
+            c.update_time(now)?;
+        }
+        Ok(quiet_clock)
+    }
+
+    #[inline(always)]
+    fn finalize_read_open(
+        &mut self,
+        quiet_clock: bool,
+        update: bool,
+        storage: usize,
+        reserved: bool,
+    ) -> ReadUpdate {
+        self.connection.adjust_receive_space_if_due();
+        let charge = self.connection.settle_receive_storage(storage);
+        let settled = quiet_clock
+            && !update
+            && !reserved
+            && self.steady()
+            && !self.connection.refresh_work();
+        ReadUpdate { charge, settled, output_checked: self.output_checked }
+    }
+
     #[inline(always)]
     fn read_with_state(
         &mut self,
@@ -1714,26 +1277,17 @@ impl Slot {
         timestamps: Option<&mut Option<RxReadTimestamps>>,
         update: &mut Option<ReadUpdate>,
     ) -> Result<StreamRead, EndpointError> {
-        let connection = &self.connection;
-        let state = connection.state();
-        if matches!(state, State::SynSent | State::SynReceived) {
-            return Ok(StreamRead::Connecting);
-        }
-        let terminal = state == State::Closed;
-        let available = if terminal {
-            connection.terminal_readable_bytes()
-        } else {
-            connection.open_readable_bytes()
+        let ReadPrecheck::Ready { state, terminal, available, reason } = self.precheck_read(now, reserved) else {
+            return Ok(match self.connection.state() {
+                State::SynSent | State::SynReceived => StreamRead::Connecting,
+                _ => StreamRead::Empty,
+            });
         };
-        if connection.would_wait_after_read(available, 0) && !reserved && connection.at_time(now) {
-            return Ok(StreamRead::Empty);
-        }
-        let reason = connection.close_reason();
         let admitted = available != 0 && !out.is_empty();
         if let Some(timestamps) = timestamps
             && admitted
         {
-            connection.peek_rx_timestamps_into(out.len().min(available), timestamps)?;
+            self.connection.peek_rx_timestamps_into(out.len().min(available), timestamps)?;
         }
         let result = if terminal {
             self.read_terminal(now, reserved, out).map(|len| (len, false))
@@ -1745,12 +1299,7 @@ impl Slot {
                 })
                 .map_err(EndpointError::Connection)
         };
-        Ok(StreamRead::Read {
-            state,
-            available,
-            reason,
-            result,
-        })
+        Ok(StreamRead::Read { state, available, reason, result })
     }
 
     #[inline(always)]
@@ -1762,40 +1311,14 @@ impl Slot {
         available: usize,
         admitted: bool,
     ) -> Result<((usize, bool), ReadUpdate), Error> {
-        let connection = &mut self.connection;
-        // A successful open read takes min(available, out.len()). Neither a
-        // clock advance nor receive tuning changes its input, state or FIN.
-        let waiting = !reserved && connection.would_wait_after_read(available, out.len());
-        let same_clock = connection.at_time(now);
-        let quiet_clock = same_clock || connection.quiet_advance(now);
-        if reserved {
-            connection.forget_reserved_undo();
-        } else if !same_clock {
-            connection.update_time(now)?;
-        }
+        let waiting = !reserved && self.connection.would_wait_after_read(available, out.len());
+        let quiet_clock = self.prepare_read_open(now, reserved)?;
         let (count, update, storage) = if admitted {
-            connection.consume_stream(out)
+            self.connection.consume_stream(out)
         } else {
-            connection.read_stream(out)?
+            self.connection.read_stream(out)?
         };
-        connection.adjust_receive_space_if_due();
-        let charge = connection.settle_receive_storage(storage);
-        // A stream read can newly arm a window update or free a drained
-        // deque. At the same clock, or after a clock advance that reviews
-        // no timestamp and moves no deadline, it otherwise changes no
-        // timer, event or managed progress. Keep the scheduler's live
-        // output hint.
-        let settled = quiet_clock
-            && !update
-            && !reserved
-            && self.steady()
-            && !self.connection.refresh_work();
-        let update = ReadUpdate {
-            charge,
-            settled,
-            output_checked: self.output_checked,
-        };
-        Ok(((count, waiting), update))
+        Ok(((count, waiting), self.finalize_read_open(quiet_clock, update, storage, reserved)))
     }
 
     fn read_terminal(
@@ -1819,31 +1342,21 @@ impl Slot {
         timestamps: Option<&mut Option<RxReadTimestamps>>,
         update: &mut Option<ReadUpdate>,
     ) -> Result<StreamReadFrames, EndpointError> {
-        let connection = &self.connection;
-        let state = connection.state();
-        if matches!(state, State::SynSent | State::SynReceived) {
-            return Ok(StreamReadFrames::Connecting);
-        }
-        let terminal = state == State::Closed;
-        let available = if terminal {
-            connection.terminal_readable_bytes()
-        } else {
-            connection.open_readable_bytes()
+        let ReadPrecheck::Ready { state, terminal, available, reason } = self.precheck_read(now, reserved) else {
+            return Ok(match self.connection.state() {
+                State::SynSent | State::SynReceived => StreamReadFrames::Connecting,
+                _ => StreamReadFrames::Empty,
+            });
         };
-        if connection.would_wait_after_read(available, 0) && !reserved && connection.at_time(now) {
-            return Ok(StreamReadFrames::Empty);
-        }
-        let reason = connection.close_reason();
         let admitted = available != 0 && !out.is_empty();
         if let Some(timestamps) = timestamps
             && admitted
         {
-            let bytes = connection.peek_frames_bytes(out.len()).min(available);
-            connection.peek_rx_timestamps_into(bytes, timestamps)?;
+            let bytes = self.connection.peek_frames_bytes(out.len()).min(available);
+            self.connection.peek_rx_timestamps_into(bytes, timestamps)?;
         }
         let result = if terminal {
-            self.read_frames_terminal(now, reserved, out)
-                .map(|(frames, len)| (frames, len, false))
+            self.read_frames_terminal(now, reserved, out).map(|(frames, len)| (frames, len, false))
         } else {
             self.read_frames_open(now, reserved, out, available, admitted)
                 .map(|(read, changes)| {
@@ -1852,12 +1365,7 @@ impl Slot {
                 })
                 .map_err(EndpointError::Connection)
         };
-        Ok(StreamReadFrames::Read {
-            state,
-            available,
-            reason,
-            result,
-        })
+        Ok(StreamReadFrames::Read { state, available, reason, result })
     }
 
     #[inline(always)]
@@ -1869,33 +1377,14 @@ impl Slot {
         available: usize,
         admitted: bool,
     ) -> Result<((usize, usize, bool), ReadUpdate), Error> {
-        let connection = &mut self.connection;
-        let same_clock = connection.at_time(now);
-        let quiet_clock = same_clock || connection.quiet_advance(now);
-        if reserved {
-            connection.forget_reserved_undo();
-        } else if !same_clock {
-            connection.update_time(now)?;
-        }
+        let quiet_clock = self.prepare_read_open(now, reserved)?;
         let (frames, count, update, storage) = if admitted {
-            connection.consume_frames_stream(out)
+            self.connection.consume_frames_stream(out)
         } else {
-            connection.read_frames_stream(out)?
+            self.connection.read_frames_stream(out)?
         };
-        let waiting = !reserved && connection.would_wait_after_read(available, count);
-        connection.adjust_receive_space_if_due();
-        let charge = connection.settle_receive_storage(storage);
-        let settled = quiet_clock
-            && !update
-            && !reserved
-            && self.steady()
-            && !self.connection.refresh_work();
-        let update = ReadUpdate {
-            charge,
-            settled,
-            output_checked: self.output_checked,
-        };
-        Ok(((frames, count, waiting), update))
+        let waiting = !reserved && self.connection.would_wait_after_read(available, count);
+        Ok(((frames, count, waiting), self.finalize_read_open(quiet_clock, update, storage, reserved)))
     }
 
     fn read_frames_terminal(
@@ -1927,11 +1416,7 @@ impl Slot {
             return None;
         }
         *progress_una = una;
-        if needed {
-            self.connection.delivered_sent_at()
-        } else {
-            None
-        }
+        needed.then(|| self.connection.delivered_sent_at()).flatten()
     }
 
     fn ip_header(&self) -> IpHeader {
@@ -1947,10 +1432,7 @@ impl Slot {
         let header = self.ip_header();
         Transmit {
             connection: Some(id),
-            tx_timestamp: self
-                .connection
-                .last_output_range
-                .map(|range| TxTimestampToken::new(id, range)),
+            tx_timestamp: self.connection.last_output_range.map(|range| TxTimestampToken::new(id, range)),
             ecn: header.ecn,
             ipv4_options: self.ipv4_options,
             //= https://www.rfc-editor.org/rfc/rfc9293#section-3.9.1.1
@@ -1971,9 +1453,6 @@ impl Slot {
         }
     }
 
-    // Neither closed nor in TIME-WAIT, counted as it is, with no listener
-    // handoff or Fast Open owner left: the state part of Endpoint::refresh
-    // has nothing to do.
     fn steady(&self) -> bool {
         !matches!(self.connection.state(), State::Closed | State::TimeWait)
             && !self.time_wait
@@ -1981,8 +1460,6 @@ impl Slot {
             && (self.listener.is_none() || self.accepted_ready)
     }
 
-    // The slot's next timer: the connection's, or the retry of a wait for
-    // memory if that comes first.
     #[inline(always)]
     pub(crate) fn deadline(&self) -> Option<Instant> {
         match (self.connection.scheduled_deadline(), self.memory_retry) {
@@ -1990,17 +1467,14 @@ impl Slot {
             (deadline, retry) => deadline.or(retry),
         }
     }
-
 }
-// What a segment's tuple names: a connection slot or a TIME-WAIT record.
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Target {
     Connection(usize),
     TimeWait(u32),
 }
 
-// Only Endpoint can construct this invocation-scoped decision. It carries no
-// retained key or permission; Connection still validates the crossing SYN.
 pub(crate) struct CrossingSynAuthorization {
     early: bool,
     response: Option<wire::FastOpenCookie>,
@@ -2012,7 +1486,6 @@ impl CrossingSynAuthorization {
     }
 }
 
-// Why passive admission refuses a SYN (`Endpoint::passive_refusal`).
 impl PassiveRefusal {
     fn reason(self) -> DropReason {
         match self {
@@ -2028,19 +1501,11 @@ impl PassiveRefusal {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum PassiveRefusal {
-    // The connection of its tuple may not be reopened: it still owes its
-    // reset, or it is in TIME-WAIT and the SYN is not fresh (RFC 6191).
     TimeWait,
-    // The listener's SYN queue (its half-open children) is full.
     SynQueue,
-    // The listener's accept queue (its established, unaccepted children) is
-    // full: Linux's ListenOverflows.
     AcceptQueue,
-    // No connection slot for the connection.
     Resources,
-    // No buffer budget for the connection's storage.
     Memory,
-    // A tuple no connection may have (a zero port).
     Invalid,
 }
 
@@ -2052,38 +1517,21 @@ struct Listener {
     reset_debt_expiry: Option<Instant>,
     rx_timestamp_capacity: usize,
     buffer_capacities: (usize, usize),
-    // The send and receive sizes a setter locked (`set_listener_send_buffer`,
-    // `set_listener_receive_buffer`): children take them locked, as a
-    // child socket inherits its listener's sk_userlocks.
     buffer_locks: (bool, bool),
     application_timeout_us: Option<u64>,
     handshake_retransmission_limit: Option<NonZeroU8>,
     user_mss: Option<u16>,
     address: SocketAddr,
-    // Present exactly for a link-local address of a managed Endpoint.
     zone: Option<ntcp_path::LinkId>,
-    // The listen() backlog, Linux's sk_max_ack_backlog: it bounds the SYN
-    // queue and the accept queue each.
     backlog: usize,
-    // Every unaccepted child, half-open or established; `pending` the
-    // established ones, in the order they joined the accept queue.
     children: Vec<ConnectionId>,
     pending: VecDeque<ConnectionId>,
     closing: bool,
 }
 
 impl Listener {
-    // As Linux's inet_csk_reqsk_queue_is_full and sk_acceptq_is_full, a
-    // queue is full once it holds more than the backlog, so a SYN or a
-    // handshake's last ACK finding one entry fewer makes it backlog + 1.
-    fn syn_queue_full(&self) -> bool {
-        self.children.len() - self.pending.len() > self.backlog
-    }
-
-    fn accept_queue_full(&self) -> bool {
-        self.pending.len() > self.backlog
-    }
-
+    fn syn_queue_full(&self) -> bool { self.children.len() - self.pending.len() > self.backlog }
+    fn accept_queue_full(&self) -> bool { self.pending.len() > self.backlog }
     fn reset_debt(&mut self, now: Instant) -> usize {
         if self.reset_debt_expiry.is_some_and(|expiry| now >= expiry) {
             self.reset_debt = 0;
@@ -2093,10 +1541,6 @@ impl Listener {
     }
 }
 
-// An endpoint and its policy are bound to one ingress network context. Policies
-// may select routes using the address pair and capture owned network state.
-// Ambiguous overlapping ingress domains need separate endpoints, not implicit
-// context guessing from addresses.
 #[path = "endpoint_managed.rs"]
 mod managed;
 pub use managed::{
@@ -2116,10 +1560,6 @@ pub struct Endpoint {
     fast_open_hmac_error: Option<Error>,
     fast_open: Option<crate::fast_open::FastOpen>,
     reservations: Vec<crate::output_reservation::OutputReservation>,
-    // Reservation bookkeeping, kept in step with every change of a slot's
-    // `current` or its `attempt` (`check_reservation_index`): the slot held
-    // by each connection slot index and by the stateless lane, the number of
-    // free slots, and the held slots without a current attempt.
     reservation_owners: Vec<Option<usize>>,
     stateless_reservation: Option<usize>,
     free_reservations: usize,
@@ -2128,16 +1568,9 @@ pub struct Endpoint {
     pub(crate) config: EndpointConfig,
     shared_connection_config: crate::connection::SharedConfig,
     routes: Vec<(IpAddr, crate::RoutePolicy)>,
-    // HMAC-SHA256 keyed with the endpoint's secret, before any input: the
-    // key's inner and outer pad blocks are hashed once here, not again for
-    // every digest (two per connection: its ISN and its TSval offset).
     keyed: Hmac<Sha256>,
-    // SipHash key of the connection-table hash (`hash`), derived from the
-    // secret.
     lookup_key: [u8; 16],
     pub(crate) now: Instant,
-    // Kept adjacent to `now` so `Endpoint::clock` / `refresh_in_turn` /
-    // `fast_path_ensure_cold_slot` never pull an extra cache line on the normal path.
     pub(crate) fast_path_active: usize,
     pub(crate) fast_path_egress_armed: usize,
     pub(crate) fast_path_sync_pending: usize,
@@ -2146,7 +1579,6 @@ pub struct Endpoint {
     pub(crate) fast_path_live: u32,
     last_isn_time: Instant,
     pub(crate) slots: Vec<Option<Slot>>,
-    // The occupied `slots`, for counts over live connections.
     occupied: ReadyQueue,
     free: Vec<ConnectionId>,
     listeners: Vec<Option<Listener>>,
@@ -2156,56 +1588,26 @@ pub struct Endpoint {
     events: ReadyQueue,
     advice: ReadyQueue,
     cleanup: ReadyQueue,
-    // Managed connections that hold results to publish, since
-    // `next_progress` last gave them.
     progress: ReadyQueue,
-    // Each slot's SND.UNA when its transmission last took a neighbour
-    // confirmation: one is pending while SND.UNA differs, Linux's
-    // sk_dst_pending_confirm (`take_neighbor_confirmation`).
     progress_una: Vec<u32>,
-    // Connections whose write found its storage growth refused for memory,
-    // oldest first, each once: memory coming back wakes them in this order
-    // while what each needs fits (`wake_memory_waiters`). Preallocated with
-    // a link per slot, so a refusal never allocates and a wake visits only
-    // the connections it wakes and the first it cannot.
     memory_waiters: ReadyQueue,
-    // Draws for the waiters' random retry delays (`memory_retry_delay`).
     memory_retry_draws: u64,
-    // `memory_counters`.
     memory_throttled_writes: u64,
     memory_refused_opens: u64,
     memory_refused_growths: u64,
-    // MemoryCounters::ledger_split_refusals, taken from connections at
-    // their refresh and reclaim.
     ledger_split_refusals: u64,
     pub(crate) deadlines: SocketWheel,
     timer_turn: TimerTurn,
-    // The owner's timer wheel geometry: how far ahead a timer may be set.
     timer_wheel: crate::TimerWheelGeometry,
     reclaimed: u64,
-    // The last `max_connections` reclaimed connections, the one counted
-    // `n` (from 0) at `n % max_connections`: `reclaimed_since`.
     reclaims: Vec<ConnectionId>,
-    // `listen_overflows`, `listen_drops` and `time_wait_connections`, the
-    // last for connections; records count themselves.
     listen_overflows: u64,
     listen_drops: u64,
-    // `checksum_errors`.
     checksum_errors: u64,
     time_wait_slots: usize,
     time_wait: crate::time_wait::TimeWaitTable,
-    // Released connections that closed without TIME-WAIT because the table
-    // was full (Linux's TCPTimeWaitOverflow).
     time_wait_overflows: u64,
-    // `loss_counters`: what connections counted, taken at their refresh or
-    // reclaim.
     loss_counters: crate::LossCounters,
-    // Stateless replies: addresses, header, IPv4 options, timestamp echo and,
-    // when a managed provider stated it at queueing, the complete IP header
-    // length (extensions included) of the IPv6 path the reply leaves on (a
-    // managed drain states it again for the path selected then), and
-    // the arrival link of the input that caused it when one of its addresses
-    // is IPv6 link-local (the only link the reply may leave on).
     #[allow(clippy::type_complexity)]
     control: VecDeque<(
         IpMetadata,
@@ -2215,42 +1617,23 @@ pub struct Endpoint {
         Option<u16>,
         Option<ntcp_path::LinkId>,
     )>,
-    // Stateless replies discarded because even their minimal form could not
-    // fit the path: dropped once, never retried.
     oversized_control: u64,
-    // Scoped stateless replies whose link was gone before they drained.
     undeliverable_control: u64,
-    // Every segment and reply this Endpoint discarded, by reason.
     drops: crate::DropRecorder,
-    // `set_local_transmit_refusals`.
     local_refusals: bool,
     passive_errors: VecDeque<(ListenerId, Tuple, crate::NetworkError)>,
     control_epoch: Instant,
     control_count: usize,
     control_turn: bool,
-    // The bytes charged against max_buffer_bytes and the pressure state.
     budget: crate::memory::Budget,
-    // Of them, the embedding's (`set_embedding_charge`).
     embedding_charge: usize,
-    // ponytail: conservative FIFO loss retention until eviction; add path-qualified
-    // aging only when measured deployment behavior warrants it.
     setup_loss_cache: VecDeque<(IpAddr, IpAddr, Option<ntcp_path::LinkId>)>,
-    // What the connections' receive memory rules did (MemoryCounters).
     receive_memory: crate::memory::ReceiveMemoryEvents,
-    // The frame `input_frame` is processing, except while its connection's
-    // input has it lent (`input_admitted`) or after its receive queue kept
-    // it: the segment borrows its bytes until that input returns.
     ingress: Option<RxFrame>,
-    // Per-owner shared transmit chunk pool and its last settled budget charge.
     pub(crate) tx_pool: TxPool,
     tx_pool_charged: usize,
-    // The bytes of the frame `input_frame` is processing, for the check
-    // that no connection holding it is reclaimed before the input returns.
     #[cfg(debug_assertions)]
     ingress_bytes: Option<core::ops::Range<usize>>,
-    // Tier A/B 1-CL (64 B) RPC fast-path parallel slab, cold anchor metadata,
-    // and 4-way SIMD demux table (placed at tail so normal-path hot fields keep
-    // compact leading cache lines).
     pub(crate) hot_fast_path: Vec<crate::HotFastPathConn>,
     pub(crate) fast_path_cold_meta: Vec<crate::fast_path::FastPathSlotMeta>,
     pub(crate) fast_path_demux: crate::FastPathDemuxTable,
@@ -2263,8 +1646,6 @@ pub struct Endpoint {
     pub(crate) fast_path_diag: crate::fast_path::FastPathEndpointDiag,
 }
 
-// A member of shared buffer memory that goes leaves its group
-// (`Endpoint::leave_buffer_memory`).
 impl Drop for Endpoint {
     fn drop(&mut self) {
         for slot in &mut self.reservations {
@@ -2274,11 +1655,7 @@ impl Drop for Endpoint {
             slot.connection.release_send_chunks(&mut self.tx_pool);
         }
         self.tx_pool.release_tail();
-        debug_assert_eq!(
-            self.tx_pool.live(),
-            0,
-            "Endpoint dropped with live TxPool ChunkRefs"
-        );
+        debug_assert_eq!(self.tx_pool.live(), 0, "Endpoint dropped with live TxPool ChunkRefs");
         self.budget.leave_group(self.now);
     }
 }
@@ -2289,20 +1666,12 @@ fn keyed_mac(secret: &[u8; 32], domain: &[u8]) -> Hmac<Sha256> {
     mac
 }
 
-// Family-tagged addresses and ports, then the link identity of a scoped
-// tuple: the input of the tuple digests and of the lookup hash.
 fn encode_tuple(scoped: ScopedTuple, mut write: impl FnMut(&[u8])) {
     let tuple = scoped.tuple();
     for address in [tuple.local, tuple.remote] {
         match address.ip() {
-            IpAddr::V4(ip) => {
-                write(&[4]);
-                write(&ip.octets());
-            }
-            IpAddr::V6(ip) => {
-                write(&[6]);
-                write(&ip.octets());
-            }
+            IpAddr::V4(ip) => { write(&[4]); write(&ip.octets()); }
+            IpAddr::V6(ip) => { write(&[6]); write(&ip.octets()); }
         }
         write(&address.port().to_be_bytes());
     }
@@ -2314,9 +1683,19 @@ fn encode_tuple(scoped: ScopedTuple, mut write: impl FnMut(&[u8])) {
 
 fn reserved_vec<T>(capacity: usize) -> Result<Vec<T>, EndpointError> {
     let mut result = Vec::new();
-    result
-        .try_reserve_exact(capacity)
-        .map_err(|_| Error::NoMemory)?;
+    result.try_reserve_exact(capacity).map_err(|_| Error::NoMemory)?;
+    Ok(result)
+}
+
+fn reserved_filled<T: Clone>(count: usize, value: T) -> Result<Vec<T>, EndpointError> {
+    let mut result = reserved_vec(count)?;
+    result.resize(count, value);
+    Ok(result)
+}
+
+fn reserved_deque<T>(capacity: usize) -> Result<VecDeque<T>, EndpointError> {
+    let mut result = VecDeque::new();
+    result.try_reserve_exact(capacity).map_err(|_| Error::NoMemory)?;
     Ok(result)
 }
 
@@ -2328,20 +1707,14 @@ fn unzoned_link_local(address: IpAddr) -> bool {
     matches!(address, IpAddr::V6(ip) if ip.is_unicast_link_local())
 }
 
-// The subject of a received TCP segment `bytes` between `ip`'s addresses:
-// its ports, when the header holds them.
 fn received_subject(ip: IpMetadata, bytes: &[u8]) -> crate::DropSubject {
     match bytes.get(..4) {
-        Some(ports) => crate::DropSubject::Transport {
+        Some(p) => crate::DropSubject::Transport {
             protocol: 6,
-            source: SocketAddr::new(ip.source, u16::from_be_bytes([ports[0], ports[1]])),
-            destination: SocketAddr::new(ip.destination, u16::from_be_bytes([ports[2], ports[3]])),
+            source: SocketAddr::new(ip.source, u16::from_be_bytes([p[0], p[1]])),
+            destination: SocketAddr::new(ip.destination, u16::from_be_bytes([p[2], p[3]])),
         },
-        None => crate::DropSubject::Ip {
-            source: ip.source,
-            destination: ip.destination,
-            protocol: 6,
-        },
+        None => crate::DropSubject::Ip { source: ip.source, destination: ip.destination, protocol: 6 },
     }
 }
 
@@ -2372,30 +1745,17 @@ impl AddressPolicy {
 }
 
 impl Endpoint {
-    /// The most payload references a shared-output packet carries, and the
-    /// most spans a connection's shared payload holds apart: Linux's IOV_MAX
-    /// (UIO_MAXIOV), the most buffers one writev/sendmsg takes.
     pub const MAX_SHARED_SEGMENTS: usize = 1024;
 
-    // The caller must supply a confidential, unpredictable 32-byte key from an
-    // initialized CSPRNG. The required callback captures authoritative network
-    // context for this endpoint; the endpoint cannot prove the caller's policy true.
     pub fn new<F: Fn(AddressValidation) -> bool + 'static>(
         config: EndpointConfig,
         secret: [u8; 32],
         now: Instant,
         address_policy: F,
     ) -> Result<Self, EndpointError> {
-        Self::with_policy(
-            config,
-            secret,
-            now,
-            AddressPolicy::Callback(Box::new(address_policy)),
-        )
+        Self::with_policy(config, secret, now, AddressPolicy::Callback(Box::new(address_policy)))
     }
 
-    /// An endpoint whose binds, opens, incoming destinations and route
-    /// sources are restricted to one local address throughout its life.
     pub fn for_local_address(
         config: EndpointConfig,
         secret: [u8; 32],
@@ -2413,7 +1773,6 @@ impl Endpoint {
     ) -> Result<Self, EndpointError> {
         config.validate()?;
         if config.ipv4_options_enabled {
-            // ponytail: reserve all 40 IPv4 option bytes; per-packet budgeting can reclaim slack later.
             config.connection.send_ip_payload_limit = config
                 .connection
                 .send_ip_payload_limit
@@ -2422,33 +1781,21 @@ impl Endpoint {
                 .filter(|&budget| budget >= config.connection.minimum_send_budget())
                 .ok_or(Error::InvalidArgument)?;
         }
-        let mut setup_loss_cache = VecDeque::new();
-        setup_loss_cache
-            .try_reserve_exact(config.max_setup_cache_entries)
-            .map_err(|_| Error::NoMemory)?;
-        let count = config.max_connections;
-        let listeners_count = config.max_listeners;
-        let event_capacity = count
-            .checked_add(listeners_count)
-            .ok_or(EndpointError::LimitReached)?;
+        let setup_loss_cache = reserved_deque(config.max_setup_cache_entries)?;
+        let (count, listeners_count) = (config.max_connections, config.max_listeners);
+        let event_capacity = count.checked_add(listeners_count).ok_or(EndpointError::LimitReached)?;
         config.validate_preallocation()?;
-        let budget = crate::memory::Budget::new();
         let mut slots = reserved_vec(count)?;
         slots.resize_with(count, || None);
-        let mut hot_fast_path = reserved_vec(count)?;
-        hot_fast_path.resize(count, crate::HotFastPathConn::default());
-        let mut fast_path_cold_meta = reserved_vec(count)?;
-        fast_path_cold_meta.resize(count, crate::fast_path::FastPathSlotMeta::default());
-        let lookup_key: [u8; 16] = keyed_mac(&secret, b"ntcp lookup key")
-            .finalize()
-            .into_bytes()[..16]
-            .try_into()
-            .unwrap();
+        let hot_fast_path = reserved_filled(count, crate::HotFastPathConn::default())?;
+        let fast_path_cold_meta = reserved_filled(count, crate::fast_path::FastPathSlotMeta::default())?;
+        let lookup_key: [u8; 16] =
+            keyed_mac(&secret, b"ntcp lookup key").finalize().into_bytes()[..16].try_into().unwrap();
         let fast_path_demux_seed = u64::from_ne_bytes(lookup_key[..8].try_into().unwrap());
-        let fast_path_demux = crate::FastPathDemuxTable::try_new(count.saturating_mul(2), fast_path_demux_seed)?;
-        let fast_path_rto_min_16us = (config.connection.rto_min_us / 16)
-            .min(u64::from(u16::MAX))
-            .max(1) as u16;
+        let fast_path_demux =
+            crate::FastPathDemuxTable::try_new(count.saturating_mul(2), fast_path_demux_seed)?;
+        let fast_path_rto_min_16us =
+            (config.connection.rto_min_us / 16).min(u64::from(u16::MAX)).max(1) as u16;
         let fast_path_ack_floor_quarter_us = if config.connection.adaptive_ack {
             (config.connection.delayed_ack_us.min(40_000) / 4) as u32
         } else {
@@ -2457,30 +1804,17 @@ impl Endpoint {
         let fast_path_has_pmtud = config.connection.pmtud.is_some();
         let fast_path_has_pacing = config.connection.pacing.is_some();
         let mut free = reserved_vec(count)?;
-        free.extend((0..count).rev().map(|slot| ConnectionId {
-            slot,
-            generation: 1,
-        }));
-        let mut reclaims = reserved_vec(count)?;
-        reclaims.resize(
-            count,
-            ConnectionId {
-                slot: 0,
-                generation: 0,
-            },
-        );
+        free.extend((0..count).rev().map(|slot| ConnectionId { slot, generation: 1 }));
+        let reclaims = reserved_filled(count, ConnectionId { slot: 0, generation: 0 })?;
         let mut listeners = reserved_vec(listeners_count)?;
         listeners.resize_with(listeners_count, || None);
-        let mut listener_generations = reserved_vec(listeners_count)?;
-        listener_generations.resize(listeners_count, 1);
-        let mut control = VecDeque::new();
-        control
-            .try_reserve_exact(config.max_control_packets)
-            .map_err(|_| Error::NoMemory)?;
-        let mut passive_errors = VecDeque::new();
-        passive_errors
-            .try_reserve_exact(count)
-            .map_err(|_| Error::NoMemory)?;
+        let listener_generations = reserved_filled(listeners_count, 1)?;
+        let control = reserved_deque(config.max_control_packets)?;
+        let passive_errors = reserved_deque(count)?;
+        let timer_wheel = config.timer_wheel_geometry()?;
+        let mut deadlines = SocketWheel::new(count, timer_wheel).map_err(|_| Error::NoMemory)?;
+        deadlines.forward(now);
+        let rq = |n| ReadyQueue::new(n).map_err(|_| Error::NoMemory);
         Ok(Self {
             managed_context: None,
             factory_transaction: None,
@@ -2501,7 +1835,7 @@ impl Endpoint {
             reservation_owners: Vec::new(),
             stateless_reservation: None,
             free_reservations: 0,
-            unattempted_reservations: ReadyQueue::new(0).map_err(|_| Error::NoMemory)?,
+            unattempted_reservations: rq(0)?,
             address_policy,
             passive_errors,
             tuples: TupleTable::new(
@@ -2509,32 +1843,22 @@ impl Endpoint {
                 u64::from_le_bytes(lookup_key[0..8].try_into().unwrap())
                     ^ u64::from_le_bytes(lookup_key[8..16].try_into().unwrap()),
             )?,
-            occupied: ReadyQueue::new(count).map_err(|_| Error::NoMemory)?,
-            output: ReadyQueue::new(count).map_err(|_| Error::NoMemory)?,
-            advice: ReadyQueue::new(count).map_err(|_| Error::NoMemory)?,
-            events: ReadyQueue::new(event_capacity).map_err(|_| Error::NoMemory)?,
-            cleanup: ReadyQueue::new(listeners_count).map_err(|_| Error::NoMemory)?,
-            progress: ReadyQueue::new(count).map_err(|_| Error::NoMemory)?,
-            memory_waiters: ReadyQueue::new(count).map_err(|_| Error::NoMemory)?,
+            occupied: rq(count)?,
+            output: rq(count)?,
+            advice: rq(count)?,
+            events: rq(event_capacity)?,
+            cleanup: rq(listeners_count)?,
+            progress: rq(count)?,
+            memory_waiters: rq(count)?,
             memory_retry_draws: 0,
             memory_throttled_writes: 0,
             memory_refused_opens: 0,
             memory_refused_growths: 0,
             ledger_split_refusals: 0,
-            progress_una: {
-                let mut una = reserved_vec(count)?;
-                una.resize(count, 0);
-                una
-            },
-            deadlines: {
-                let mut wheel =
-                    SocketWheel::new(count, config.timer_wheel_geometry()?)
-                        .map_err(|_| Error::NoMemory)?;
-                wheel.forward(now);
-                wheel
-            },
+            progress_una: reserved_filled(count, 0)?,
+            deadlines,
             timer_turn: TimerTurn::Outside,
-            timer_wheel: config.timer_wheel_geometry()?,
+            timer_wheel,
             reclaimed: 0,
             reclaims,
             listen_overflows: 0,
@@ -2587,7 +1911,7 @@ impl Endpoint {
             drops: crate::DropRecorder::new(),
             local_refusals: false,
             control_turn: true,
-            budget,
+            budget: crate::memory::Budget::new(),
             embedding_charge: 0,
             ingress: None,
             tx_pool: TxPool::heap_default(),
@@ -2598,18 +1922,10 @@ impl Endpoint {
         })
     }
 
-    /// Resolved destination policy snapshot; no route lookup or clock mutation.
     pub fn destination_route(&self, destination: IpAddr) -> Option<crate::RoutePolicy> {
-        self.routes
-            .iter()
-            .find(|(ip, _)| *ip == destination)
-            .map(|(_, policy)| *policy)
+        self.routes.iter().find(|(ip, _)| *ip == destination).map(|(_, policy)| *policy)
     }
 
-    /// Update caller-owned same-path parameters for one destination. Creation
-    /// hints apply only to future active/passive children. A changed MTU ceiling
-    /// applies to all matching retained connections, atomically after preflight.
-    /// This is not an OS route table or a notification of a different path.
     //= https://www.rfc-editor.org/rfc/rfc4821#section-4
     //= reason=TCP destination-policy creation parameters are selected before active/passive allocation. This Endpoint policy is TCP-local; the shared IP-layer path cache and Host UDP budgets live in ntcp-path PathService and ntcp-host, and this annotation claims neither.
     //# Implementations MAY use different heuristics to select the initial effective Path MTU for each protocol. Connectionless protocols and protocols that do not support PLPMTUD SHOULD have their own default value for the initial effective Path MTU, which can be set to a more conservative (smaller) value than the initial value used by TCP and other protocols that are well suited to PLPMTUD. There SHOULD be per-protocol and per-route limits on the initial effective Path MTU (eff_pmtu) and the upper searching limit (search_high). See Section 7.2 for further discussion.
@@ -2630,28 +1946,15 @@ impl Endpoint {
             policy.validate(&self.config.connection, destination.is_ipv4())?;
         }
         let index = self.routes.iter().position(|(ip, _)| *ip == destination);
-        if policy.is_some()
-            && index.is_none()
-            && self.routes.len() == self.config.max_route_policies
-        {
+        if policy.is_some() && index.is_none() && self.routes.len() == self.config.max_route_policies {
             return Err(EndpointError::LimitReached);
         }
-        let old = self
-            .destination_route(destination)
-            .unwrap_or_default()
-            .route_mtu(&self.config.connection);
-        let new = policy
-            .unwrap_or_default()
-            .route_mtu(&self.config.connection);
+        let old = self.destination_route(destination).unwrap_or_default().route_mtu(&self.config.connection);
+        let new = policy.unwrap_or_default().route_mtu(&self.config.connection);
         if old != new {
-            for (index, slot) in self
-                .slots
-                .iter()
-                .enumerate()
-                .filter_map(|(index, slot)| slot.as_ref().map(|s| (index, s)))
-            {
+            for (i, slot) in self.slots.iter().enumerate().filter_map(|(i, s)| s.as_ref().map(|s| (i, s))) {
                 if slot.connection.tuple().remote.ip() == destination {
-                    self.reject_if_output_reserved(self.id(index))?;
+                    self.reject_if_output_reserved(self.id(i))?;
                     slot.connection.validate_route_mtu(now, new)?;
                 }
             }
@@ -2663,15 +1966,8 @@ impl Endpoint {
         self.fast_path_invalidate_all();
         if old != new {
             for i in 0..self.slots.len() {
-                if self.slots[i]
-                    .as_ref()
-                    .is_some_and(|s| s.connection.tuple().remote.ip() == destination)
-                {
-                    self.slots[i]
-                        .as_mut()
-                        .unwrap()
-                        .connection
-                        .set_route_mtu(now, new)?;
+                if self.slots[i].as_ref().is_some_and(|s| s.connection.tuple().remote.ip() == destination) {
+                    self.slots[i].as_mut().unwrap().connection.set_route_mtu(now, new)?;
                     self.refresh(i);
                 }
             }
@@ -2679,38 +1975,23 @@ impl Endpoint {
         match (index, policy) {
             (Some(i), Some(policy)) => self.routes[i].1 = policy,
             (None, Some(policy)) => self.routes.push((destination, policy)),
-            (Some(i), None) => {
-                self.routes.swap_remove(i);
-            }
+            (Some(i), None) => { self.routes.swap_remove(i); }
             (None, None) => (),
         }
         Ok(())
     }
 
-    /// Whether `route`, the return route reversed from a received datagram,
-    /// may carry a reply from `local` to `remote`: every hop passes the base
-    /// address checks and the `AddressValidation::Route` policy, as for the
-    /// return route of a received TCP segment.
     pub fn admits_return_route(&self, local: IpAddr, remote: IpAddr, route: &SourceRoute) -> bool {
-        route
-            .hops()
-            .iter()
-            .all(|&hop| self.valid_route(local, remote, hop.into()))
+        route.hops().iter().all(|&hop| self.valid_route(local, remote, hop.into()))
     }
 
     fn valid_route(&self, source: IpAddr, destination: IpAddr, hop: IpAddr) -> bool {
         valid_address(source)
             && valid_address(destination)
             && valid_address(hop)
-            && self.address_policy.allows(AddressValidation::Route {
-                source,
-                destination,
-                hop,
-            })
+            && self.address_policy.allows(AddressValidation::Route { source, destination, hop })
     }
 
-    // Test-only per-network-context configuration control.
-    // Existing connections own their configuration and are never changed here.
     #[cfg(feature = "packet-test-controls")]
     pub fn packet_test_timestamp_default(&mut self, enabled: bool) {
         self.test_timestamp_default = Some(enabled);
@@ -2727,7 +2008,6 @@ impl Endpoint {
     fn timestamp_clock_required(&self) -> bool {
         #[cfg(feature = "packet-test-controls")]
         if self.test_timestamp_default.is_some() {
-            // Never weaken ambiguity checks for any previously created connection.
             return true;
         }
         self.config.connection.timestamps
@@ -2751,12 +2031,9 @@ impl Endpoint {
     #[cold]
     #[inline(never)]
     fn check_clock_jump_slow(&self, now: Instant) -> Result<(), EndpointError> {
-        let granularity = self.config.connection.timestamp_granularity;
-        let timebase = self.config.connection.timebase;
-        if self.timestamp_clock_required()
-            && granularity.tick_in(now, timebase) - granularity.tick_in(self.now, timebase)
-                >= 1 << 31
-        {
+        let g = self.config.connection.timestamp_granularity;
+        let tb = self.config.connection.timebase;
+        if self.timestamp_clock_required() && g.tick_in(now, tb) - g.tick_in(self.now, tb) >= 1 << 31 {
             return Err(Error::AmbiguousTimeJump.into());
         }
         Ok(())
@@ -2769,27 +2046,13 @@ impl Endpoint {
         Ok(())
     }
 
-    /// One clock sample whose advance includes `suspended` ticks that the
-    /// clock provider measured as suspended. Such a jump may reach the
-    /// timestamp half-range without being ambiguous; only the time left after
-    /// the suspend is checked, and no intermediate sample is manufactured.
-    /// Every connection stops sampling RTT across the gap. One whose next
-    /// TSval would appear older to a peer that may still hold TS.Recent ends
-    /// with a timeout error, sending nothing; with output reserved, once the
-    /// reservation is settled. Fails without effect when the sample goes back
-    /// or `suspended` exceeds its advance.
     pub fn resume(&mut self, now: Instant, suspended: Instant) -> Result<(), EndpointError> {
-        let advance = now
-            .checked_sub(self.now)
-            .ok_or(Error::TimeWentBackwards)?;
+        let advance = now.checked_sub(self.now).ok_or(Error::TimeWentBackwards)?;
         if suspended > advance {
             return Err(Error::InvalidArgument.into());
         }
         self.check_clock(now - suspended)?;
-        let mut stale = Vec::new();
-        stale
-            .try_reserve_exact(self.time_wait.len())
-            .map_err(|_| Error::NoMemory)?;
+        let mut stale = reserved_vec(self.time_wait.len())?;
         self.now = now;
         self.fast_path_invalidate_all();
         for index in 0..self.slots.len() {
@@ -2802,12 +2065,8 @@ impl Endpoint {
             }
             self.refresh(index);
         }
-        // A TIME-WAIT record whose next TSval would look older ends as its
-        // connection would, without output.
-        stale.extend(self.time_wait.indices().filter(|&index| {
-            self.time_wait
-                .record(index)
-                .timestamp_appears_older(now, &self.config.connection)
+        stale.extend(self.time_wait.indices().filter(|&i| {
+            self.time_wait.record(i).timestamp_appears_older(now, &self.config.connection)
         }));
         for index in stale {
             self.remove_time_wait(index);
@@ -2820,27 +2079,15 @@ impl Endpoint {
     //# an attacker could still guess at sequence numbers from the ISN used
     //# for some other connection.
 
-    // HMAC secrecy depends on the embedding supplying an unpredictable secret.
-    // A scoped identity appends its complete link identity after the
-    // unscoped encoding, so unscoped digests keep their exact bytes and the
-    // same link-local pair on two links (or a recycled link) never shares an
-    // ISN, timestamp offset or lookup position.
     fn digest(&self, domain: &[u8], scoped: ScopedTuple) -> [u8; 32] {
         let mut mac = self.keyed.clone();
         mac.update(domain);
         encode_tuple(scoped, |bytes| mac.update(bytes));
         mac.finalize().into_bytes().into()
     }
-    // The connection-table hash runs for every segment, so it is a keyed
-    // SipHash-1-3 of the digest's tuple encoding, not an HMAC. Its key is
-    // secret-derived and the hash never leaves the endpoint: hostile tuples
-    // cannot be chosen to collide, and the probe budget bounds the rest.
-    // The encoding is gathered on the stack and written once: SipHash
-    // streams its input, so one write of the concatenation hashes exactly
-    // what a write per field did, without a call per field.
+
     fn hash(&self, tuple: ScopedTuple) -> usize {
         use core::hash::Hasher;
-        // Two family-tagged IPv6 addresses with ports, then a zone.
         let mut encoded = [0; 2 * (1 + 16 + 2) + 4 + 24];
         let mut len = 0;
         encode_tuple(tuple, |bytes| {
@@ -2870,58 +2117,34 @@ impl Endpoint {
         //# (SHLD-1).
 
         let tag = self.digest(b"ntcp initial sequence", tuple);
-        let ticks = (self.now / self.config.connection.timebase.ticks_from_us(4))
-            .saturating_sub(self.last_isn_time / self.config.connection.timebase.ticks_from_us(4))
-            .max(1);
+        let step = self.config.connection.timebase.ticks_from_us(4);
+        let ticks = (self.now / step).saturating_sub(self.last_isn_time / step).max(1);
         self.isn_clock = self.isn_clock.wrapping_add(ticks as u32);
         self.last_isn_time = self.now;
         u32::from_be_bytes(tag[..4].try_into().unwrap()).wrapping_add(self.isn_clock)
     }
-    // A connection's TSval offset: a keyed function of its tuple alone, the
-    // ISN's PRF under another domain (RFC 7323 section 5.4), as Linux draws
-    // it from the addresses and ports under net_secret
-    // (secure_tcp_seq_and_ts_off). Every incarnation of a tuple shares it,
-    // so a peer's TIME-WAIT and PAWS see one timestamp clock across them,
-    // while an off-path host learns nothing of another tuple's offset.
+
     fn timestamp_offset(&self, tuple: ScopedTuple) -> u32 {
         let tag = self.digest(b"ntcp timestamp offset", tuple);
         u32::from_be_bytes(tag[..4].try_into().unwrap())
     }
+
     pub(crate) fn id(&self, slot: usize) -> ConnectionId {
         ConnectionId {
             slot,
             generation: self.slots[slot].as_ref().expect("connection ID of a live slot").generation,
         }
     }
-    // Internal output ownership outlives application release, but not generation reuse.
-    fn retained_slot(&self, id: ConnectionId) -> Result<&Slot, EndpointError> {
-        id.retained_slot(&self.slots)
-    }
-    fn retained_slot_mut(&mut self, id: ConnectionId) -> Result<&mut Slot, EndpointError> {
-        id.retained_slot_mut(&mut self.slots)
-    }
-    fn slot(&self, id: ConnectionId) -> Result<&Slot, EndpointError> {
-        let slot = self.retained_slot(id)?;
-        if slot.released {
-            return Err(EndpointError::InvalidHandle);
-        }
-        Ok(slot)
-    }
-    fn slot_mut(&mut self, id: ConnectionId) -> Result<&mut Slot, EndpointError> {
-        self.access_slot(id, false)
-    }
 
-    // An application call may invalidate the undo state of a held departure.
-    // Reserved owners keep their selection time until the backend responds.
-    fn access_slot(
-        &mut self,
-        id: ConnectionId,
-        invalidate_undo: bool,
-    ) -> Result<&mut Slot, EndpointError> {
-        self.fast_path_ensure_cold_slot_with_reason(
-            id.slot,
-            crate::FastPathExitReason::EndpointColdControl,
-        );
+    fn retained_slot(&self, id: ConnectionId) -> Result<&Slot, EndpointError> { id.retained_slot(&self.slots) }
+    fn retained_slot_mut(&mut self, id: ConnectionId) -> Result<&mut Slot, EndpointError> { id.retained_slot_mut(&mut self.slots) }
+    fn slot(&self, id: ConnectionId) -> Result<&Slot, EndpointError> {
+        self.retained_slot(id).and_then(|s| if s.released { Err(EndpointError::InvalidHandle) } else { Ok(s) })
+    }
+    fn slot_mut(&mut self, id: ConnectionId) -> Result<&mut Slot, EndpointError> { self.access_slot(id, false) }
+
+    fn access_slot(&mut self, id: ConnectionId, invalidate_undo: bool) -> Result<&mut Slot, EndpointError> {
+        self.fast_path_ensure_cold_slot_with_reason(id.slot, crate::FastPathExitReason::EndpointColdControl);
         let reserved = self.is_output_reserved(id);
         let now = self.now;
         let slot = id.retained_slot_mut(&mut self.slots)?;
@@ -2933,8 +2156,7 @@ impl Endpoint {
                 slot.connection.forget_reserved_undo();
             }
         } else if !slot.connection.at_time(now) {
-            let publish = self.timer_turn != TimerTurn::Owner(id)
-                && !slot.connection.quiet_advance(now);
+            let publish = self.timer_turn != TimerTurn::Owner(id) && !slot.connection.quiet_advance(now);
             slot.connection.update_time(now)?;
             if publish {
                 self.deadlines.set(id.slot, slot.deadline());
@@ -2942,18 +2164,21 @@ impl Endpoint {
         }
         Ok(slot)
     }
+
     fn listener(&self, id: ListenerId) -> Result<&Listener, EndpointError> {
         if self.listener_generations.get(id.slot) != Some(&id.generation) {
             return Err(EndpointError::InvalidHandle);
         }
-        self.listeners[id.slot]
-            .as_ref()
-            .filter(|listener| !listener.closing)
-            .ok_or(EndpointError::InvalidHandle)
+        self.listeners[id.slot].as_ref().filter(|l| !l.closing).ok_or(EndpointError::InvalidHandle)
     }
 
-    /// Validate an explicit local receive authority independently of its port.
-    /// Selection grants no early-data permission and reserves no pending quota.
+    fn listener_mut(&mut self, id: ListenerId) -> Result<&mut Listener, EndpointError> {
+        if self.listener_generations.get(id.slot) != Some(&id.generation) {
+            return Err(EndpointError::InvalidHandle);
+        }
+        self.listeners[id.slot].as_mut().filter(|l| !l.closing).ok_or(EndpointError::InvalidHandle)
+    }
+
     pub fn validate_fast_open_receive_authority(
         &self,
         id: ListenerId,
@@ -2973,13 +2198,8 @@ impl Endpoint {
         syn: &wire::Segment<'_>,
     ) -> CrossingSynAuthorization {
         let tuple = scoped.tuple;
-        let mut decision = CrossingSynAuthorization {
-            early: false,
-            response: None,
-        };
-        if self
-            .validate_fast_open_receive_authority(listener, tuple.local.ip())
-            .is_err()
+        let mut decision = CrossingSynAuthorization { early: false, response: None };
+        if self.validate_fast_open_receive_authority(listener, tuple.local.ip()).is_err()
             || self.fast_open.is_none()
         {
             return decision;
@@ -2992,32 +2212,18 @@ impl Endpoint {
         let debt = record.reset_debt(self.now);
         let protected =
             record.early_data_policy == crate::FastOpenEarlyDataPolicy::ApplicationProtected;
-        let policy = record
-            .fast_open_cookie_policy
-            .as_ref()
-            .unwrap_or(&self.fast_open_cookie_policy);
+        let policy = record.fast_open_cookie_policy.as_ref().unwrap_or(&self.fast_open_cookie_policy);
         let early = |slot: &&Slot| {
             slot.fast_open_owner == Some(listener)
                 && !slot.connection.handshake_complete()
                 && slot.connection.state() != State::Closed
         };
-        let pending = self
-            .occupied
-            .iter()
-            .filter_map(|index| self.slots[index].as_ref())
-            .filter(early)
-            .count();
-        // The full scan `occupied` replaces, for debug builds.
+        let pending = self.occupied.iter().filter_map(|i| self.slots[i].as_ref()).filter(early).count();
         debug_assert_eq!(pending, self.slots.iter().flatten().filter(early).count());
         let valid = !protected
             && syn.options.fast_open.is_some_and(|cookie| {
                 policy.valid_in(
-                    &self.fast_open_credentials,
-                    self.now,
-                    tuple.local.ip(),
-                    tuple.remote.ip(),
-                    scoped.zone,
-                    cookie,
+                    &self.fast_open_credentials, self.now, tuple.local.ip(), tuple.remote.ip(), scoped.zone, cookie,
                 )
             });
         let application_authorized = protected
@@ -3027,19 +2233,11 @@ impl Endpoint {
         //= https://www.rfc-editor.org/rfc/rfc7413#section-4.2
         //= reason=Pending children plus reset debt constrain both authorization modes before admitting a new early child.
         //# If this variable goes over a preset system limit, the server MUST disable TFO for all new connection requests until PendingFastOpenRequests drops below the system limit.
-        let accept_syn_data =
-            (valid || application_authorized) && pending.saturating_add(debt) < limit;
+        let accept_syn_data = (valid || application_authorized) && pending.saturating_add(debt) < limit;
         decision.early = accept_syn_data;
-        if !protected
-            && syn.options.fast_open.is_some()
-            && (!valid || policy.policy().refresh_valid_cookie())
-        {
+        if !protected && syn.options.fast_open.is_some() && (!valid || policy.policy().refresh_valid_cookie()) {
             decision.response = policy.issue_in(
-                &self.fast_open_credentials,
-                self.now,
-                tuple.local.ip(),
-                tuple.remote.ip(),
-                scoped.zone,
+                &self.fast_open_credentials, self.now, tuple.local.ip(), tuple.remote.ip(), scoped.zone,
             );
         }
         decision
@@ -3049,47 +2247,27 @@ impl Endpoint {
     //# Every passive OPEN call either creates a new connection record in
     //# LISTEN state, or it returns an error; it MUST NOT affect any
     //# previously created connection record (MUST-41).
-    /// `backlog` is Linux's listen() backlog after its somaxconn clamp
-    /// (sk_max_ack_backlog), at most `max_connections`. It bounds the
-    /// listener's SYN queue, its half-open children, and its accept queue,
-    /// its established children not yet accepted, each to `backlog + 1`, as
-    /// Linux does: a SYN finding either full is dropped, and so is the last
-    /// ACK of a handshake finding the accept queue full, its child left in
-    /// SYN-RECEIVED to retransmit the SYN-ACK.
-    pub fn listen(
-        &mut self,
-        address: SocketAddr,
-        backlog: usize,
-    ) -> Result<ListenerId, EndpointError> {
+    pub fn listen(&mut self, address: SocketAddr, backlog: usize) -> Result<ListenerId, EndpointError> {
         self.listen_scoped(address, None, backlog)
     }
 
-    /// `listen` on a link-local address of a managed Endpoint, which names
-    /// its link: exactly that address and zone beats the family wildcard,
-    /// and identical link-local addresses on different links listen
-    /// independently. An unscoped wildcard listener accepts on every link,
-    /// each child carrying its arrival link's zone.
     pub fn listen_scoped(
         &mut self,
         address: SocketAddr,
         zone: Option<ntcp_path::LinkId>,
         backlog: usize,
     ) -> Result<ListenerId, EndpointError> {
-        // A raw Endpoint's link-local listener stays unscoped; a managed one
-        // needs the zone its arrivals carry.
         let scoped = crate::connection::link_local(address.ip())
             && (zone.is_some() || self.managed_context.is_some());
         if !supported_socket(address)
             || scoped != zone.is_some()
-            || zone.is_some_and(|zone| Some(zone.context()) != self.managed_context)
+            || zone.is_some_and(|z| Some(z.context()) != self.managed_context)
         {
             return Err(EndpointError::InvalidAddress);
         }
         if address.port() == 0
             || (!address.ip().is_unspecified() && !valid_address(address.ip()))
-            || !self.address_policy.allows(AddressValidation::Bind {
-                local: address.ip(),
-            })
+            || !self.address_policy.allows(AddressValidation::Bind { local: address.ip() })
             || backlog > self.config.max_connections
         {
             return Err(Error::InvalidArgument.into());
@@ -3099,12 +2277,7 @@ impl Endpoint {
         //# MUST provide an OPEN call that will functionally allow an application
         //# to LISTEN on a port while a connection block with the same local port
         //# is in SYN-SENT or SYN-RECEIVED state (MUST-42).
-        if self
-            .listeners
-            .iter()
-            .flatten()
-            .any(|listener| listener.address == address && listener.zone == zone)
-        {
+        if self.listeners.iter().flatten().any(|l| l.address == address && l.zone == zone) {
             return Err(EndpointError::AddressInUse);
         }
         let slot = self
@@ -3113,14 +2286,8 @@ impl Endpoint {
             .enumerate()
             .position(|(i, l)| l.is_none() && self.listener_generations[i] != u64::MAX)
             .ok_or(EndpointError::LimitReached)?;
-        // Both queues full; a child is a connection, so no more than
-        // max_connections in all. Only TIME-WAIT reopens, which skip the SYN
-        // queue's bound as in Linux, reserve beyond (`reopen_time_wait`).
         let children = reserved_vec((2 * (backlog + 1)).min(self.config.max_connections))?;
-        let mut pending = VecDeque::new();
-        pending
-            .try_reserve_exact(backlog + 1)
-            .map_err(|_| Error::NoMemory)?;
+        let pending = reserved_deque(backlog + 1)?;
         //= https://www.rfc-editor.org/rfc/rfc9293#section-3.10.1
         //# If passive, enter the LISTEN state and return.
         self.listeners[slot] = Some(Listener {
@@ -3145,19 +2312,11 @@ impl Endpoint {
             pending,
             closing: false,
         });
-        Ok(ListenerId {
-            slot,
-            generation: self.listener_generations[slot],
-        })
+        Ok(ListenerId { slot, generation: self.listener_generations[slot] })
     }
 
     pub fn close_listener(&mut self, id: ListenerId) -> Result<(), EndpointError> {
-        if self
-            .listener(id)?
-            .children
-            .iter()
-            .any(|&child| self.is_output_reserved(child))
-        {
+        if self.listener(id)?.children.iter().any(|&child| self.is_output_reserved(child)) {
             return Err(EndpointError::OutputReserved);
         }
         self.listeners[id.slot].as_mut().unwrap().closing = true;
@@ -3167,9 +2326,7 @@ impl Endpoint {
     }
 
     fn cleanup_one(&mut self) {
-        let Some(index) = self.cleanup.pop() else {
-            return;
-        };
+        let Some(index) = self.cleanup.pop() else { return };
         if self.listeners[index]
             .as_ref()
             .unwrap()
@@ -3180,13 +2337,12 @@ impl Endpoint {
             self.cleanup.push(index);
             return;
         }
-        let child = self.listeners[index].as_mut().unwrap().children.pop();
-        if let Some(id) = child {
+        if let Some(id) = self.listeners[index].as_mut().unwrap().children.pop() {
             if self.retained_slot(id).is_ok() {
-                // Listener shutdown explicitly abandons unaccepted children.
-                self.slots[id.slot].as_mut().unwrap().listener = None;
-                self.slots[id.slot].as_mut().unwrap().connection.abort();
-                self.slots[id.slot].as_mut().unwrap().released = true;
+                let slot = self.slots[id.slot].as_mut().unwrap();
+                slot.listener = None;
+                slot.connection.abort();
+                slot.released = true;
                 self.refresh(id.slot);
             }
             self.cleanup.push(index);
@@ -3202,7 +2358,6 @@ impl Endpoint {
     //# invalid remote IP address (e.g., a broadcast or multicast address)
     //# (MUST-46).
 
-    // Scoped to the embedding policy's bound network; base invalid addresses cannot be allowed.
     fn admission(&self, scoped: ScopedTuple) -> Result<(), EndpointError> {
         let tuple = scoped.tuple;
         if !self.admits_zone(scoped)
@@ -3223,23 +2378,13 @@ impl Endpoint {
         self.resource_admission(scoped)
     }
 
-    // A zone is authority of this Endpoint's managed network context; a raw
-    // Endpoint has none, so its tuples are unscoped.
     fn admits_zone(&self, scoped: ScopedTuple) -> bool {
-        scoped
-            .zone
-            .is_none_or(|zone| Some(zone.context()) == self.managed_context)
+        scoped.zone.is_none_or(|zone| Some(zone.context()) == self.managed_context)
     }
 
-    // A tuple's identity in the current operation: the zone of the managed
-    // factory transaction constructing it. Raw tuples carry no link
-    // authority and are unscoped.
     fn scoped(&self, tuple: Tuple) -> ScopedTuple {
         match self.factory_transaction {
-            Some(transaction) if transaction.request.tuple == tuple => ScopedTuple {
-                tuple,
-                zone: transaction.request.zone,
-            },
+            Some(tx) if tx.request.tuple == tuple => ScopedTuple { tuple, zone: tx.request.zone },
             _ => ScopedTuple::unscoped(tuple),
         }
     }
@@ -3261,8 +2406,6 @@ impl Endpoint {
         self.room_for()
     }
 
-    // Room for a connection: a slot (LimitReached) and its charge at open
-    // within the budget (NoMemory).
     fn room_for(&self) -> Result<(), EndpointError> {
         if self.free.is_empty() {
             return Err(EndpointError::LimitReached);
@@ -3275,16 +2418,10 @@ impl Endpoint {
         Ok(())
     }
 
-    // Remaining endpoint buffer budget, before any caller-specific credit:
-    // its own, or its group's as it sees it.
     pub(crate) fn buffer_room(&self) -> usize {
-        self.budget
-            .high(self.config.max_buffer_bytes)
-            .saturating_sub(self.budget.allocated())
+        self.budget.high(self.config.max_buffer_bytes).saturating_sub(self.budget.allocated())
     }
 
-    // The thresholds in force: the group's for a member of shared buffer
-    // memory (`share_buffer_memory`), else the configuration's.
     fn memory(&self) -> crate::BufferMemory {
         self.budget.memory(self.config.buffer_memory())
     }
@@ -3294,15 +2431,11 @@ impl Endpoint {
         !self.budget.under_pressure() && self.budget.allocated() < self.memory().low
     }
 
-    /// Whether the endpoint's buffer memory budget can accommodate `copy_bytes`
-    /// of fast-path buffered TX without exceeding `BufferMemory::high` (including
-    /// any cold `TxPool` chunk allocation needed on handoff).
     #[inline]
     pub fn fast_path_tx_memory_ok(&self, copy_bytes: usize) -> bool {
         !self.budget.under_pressure() && self.tx_pool.growth_bytes(copy_bytes) <= self.buffer_room()
     }
 
-    // Charge `bytes` to the budget.
     fn charge(&mut self, bytes: usize) {
         let memory = self.memory();
         self.budget.raise(bytes, self.now, memory);
@@ -3311,19 +2444,11 @@ impl Endpoint {
         }
     }
 
-    // Return `bytes` to the budget. Every return wakes the writers waiting
-    // for memory (`wake_memory_waiters`): a connection's storage released,
-    // reclaimed or shrunk, and the end of pressure, which lets the writers
-    // pressure held back grow again. A wake visits only the waiters it
-    // wakes and one more, so a return with none waiting costs one check.
     fn uncharge(&mut self, bytes: usize) {
-        self.budget
-            .reduce(bytes, self.now, self.config.buffer_memory().low);
+        self.budget.reduce(bytes, self.now, self.config.buffer_memory().low);
         self.wake_memory_waiters();
     }
 
-    // Storage charged `old` bytes now holds `new`. A return also wakes the
-    // FIFO, which may visit the owner of the storage as well as other slots.
     pub(crate) fn recharge(&mut self, old: usize, new: usize) {
         if Self::adjust_charge(&mut self.budget, &self.config, self.now, old, new) {
             self.wake_memory_waiters();
@@ -3373,10 +2498,7 @@ impl Endpoint {
             tuple,
             iss,
             syn,
-            (
-                self.config.connection.send_capacity,
-                self.config.connection.receive_capacity,
-            ),
+            (self.config.connection.send_capacity, self.config.connection.receive_capacity),
             (false, false),
             0,
             RxPacketTimestamps::default(),
@@ -3457,43 +2579,38 @@ impl Endpoint {
         receive_authority: Option<ListenerId>,
     ) -> Result<Box<Connection>, Error> {
         options.validate()?;
-        // Managed mode requires a live provisional path before allocation,
-        // TFO authorization or controller/initial PMTU construction.
         let (managed_path, receive_capability) = match self.managed_context {
             Some(context) => {
-                let transaction = self.factory_transaction.ok_or(Error::InvalidState)?;
-                if transaction.request.tuple != tuple
-                    || transaction.inserted.is_some()
-                    || !crate::managed_path::valid_prepared(context, transaction.request, transaction.prepared)
-                    || !crate::managed_path::valid_receive(context, transaction.request, transaction.receive)
+                let tx = self.factory_transaction.ok_or(Error::InvalidState)?;
+                if tx.request.tuple != tuple
+                    || tx.inserted.is_some()
+                    || !crate::managed_path::valid_prepared(context, tx.request, tx.prepared)
+                    || !crate::managed_path::valid_receive(context, tx.request, tx.receive)
                 {
                     return Err(Error::InvalidState);
                 }
-                (Some(transaction.prepared), Some(transaction.receive))
+                (Some(tx.prepared), Some(tx.receive))
             }
             None => (None, None),
         };
-        let initial_ip_header_len = if let Some(transaction) = self.factory_transaction {
-            if let (IpAddr::V4(source), IpAddr::V4(destination)) =
-                (tuple.local.ip(), tuple.remote.ip())
-            {
+        let initial_ip_header_len = if let Some(tx) = self.factory_transaction {
+            if let (IpAddr::V4(src), IpAddr::V4(dst)) = (tuple.local.ip(), tuple.remote.ip()) {
                 Some(
-                    20 + transaction
+                    20 + tx
                         .request
                         .ipv4_options
-                        .encode(source, destination, 0, &mut [0; 40])
+                        .encode(src, dst, 0, &mut [0; 40])
                         .map_err(|_| Error::InvalidArgument)?
                         .1 as u16,
                 )
             } else {
-                Some(transaction.prepared.snapshot.ip_header_len() as u16)
+                Some(tx.prepared.snapshot.ip_header_len() as u16)
             }
         } else {
             None
         };
         let capacities = (options.send_capacity, options.receive_capacity);
-        let charge = Connection::open_bytes(usize::from(self.config.connection.mss))
-            .ok_or(Error::NoMemory)?;
+        let charge = Connection::open_bytes(usize::from(self.config.connection.mss)).ok_or(Error::NoMemory)?;
         let available = self.buffer_room();
         if charge
             .checked_add(RxTimestamps::allocation_bytes(rx_ranges).ok_or(Error::NoMemory)?)
@@ -3504,58 +2621,38 @@ impl Endpoint {
         let mut rx_timestamps = RxTimestamps::default();
         rx_timestamps.resize(rx_ranges, available - charge)?;
         let scoped = self.scoped(tuple);
-        let mut connection_config = self.config.connection.clone();
-        connection_config.timestamps = self.new_connection_timestamps();
-        // A size its listener locked, or one given for this open, is locked,
-        // as a size set with SO_SNDBUF or SO_RCVBUF before connect() or
-        // listen() is (SOCK_SNDBUF_LOCK, SOCK_RCVBUF_LOCK, which a child
-        // inherits): neither autotuning nor pressure changes it, and a
-        // locked receive size sets the window scale. A max at the initial
-        // size leaves a direction untuned.
-        if locks.0 || capacities.0 != connection_config.send_capacity {
-            connection_config.send_capacity_max = capacities.0;
+        let mut cc = self.config.connection.clone();
+        cc.timestamps = self.new_connection_timestamps();
+        if locks.0 || capacities.0 != cc.send_capacity {
+            cc.send_capacity_max = capacities.0;
         }
-        if locks.1 || capacities.1 != connection_config.receive_capacity {
-            connection_config.receive_capacity_max = capacities.1;
+        if locks.1 || capacities.1 != cc.receive_capacity {
+            cc.receive_capacity_max = capacities.1;
         }
-        connection_config.send_capacity = capacities.0;
-        connection_config.receive_capacity = capacities.1;
-        connection_config.user_mss = options.user_mss;
+        cc.send_capacity = capacities.0;
+        cc.receive_capacity = capacities.1;
+        cc.user_mss = options.user_mss;
         if syn.is_some()
             && let Some(listener) = self.match_listener(tuple.local, scoped.zone)
         {
-            connection_config.user_mss = self
-                .listener(listener)
-                .map_err(|_| Error::InvalidArgument)?
-                .user_mss;
+            cc.user_mss = self.listener(listener).map_err(|_| Error::InvalidArgument)?.user_mss;
         }
-        if connection_config.initial_window == crate::InitialWindow::Iw10
-            && self
-                .setup_loss_cache
-                .contains(&(tuple.local.ip(), tuple.remote.ip(), scoped.zone))
+        if (cc.initial_window == crate::InitialWindow::Iw10
+            && self.setup_loss_cache.contains(&(tuple.local.ip(), tuple.remote.ip(), scoped.zone)))
+            || receive_authority.is_some()
         {
-            connection_config.initial_window = crate::InitialWindow::Rfc5681;
-        }
-        if receive_authority.is_some() {
-            connection_config.initial_window = crate::InitialWindow::Rfc5681;
+            cc.initial_window = crate::InitialWindow::Rfc5681;
         }
         if let Some(route) = self.destination_route(tuple.remote.ip()) {
-            route.apply(&mut connection_config)?;
+            route.apply(&mut cc)?;
         }
         if let Some(path) = managed_path
-            && let Some(pmtud) = &mut connection_config.pmtud
+            && let Some(pmtud) = &mut cc.pmtud
         {
-            pmtud.first_hop_mtu = path.snapshot.first_hop_mtu().min(if tuple.local.is_ipv4() {
-                65535
-            } else {
-                65575
-            });
+            pmtud.first_hop_mtu =
+                path.snapshot.first_hop_mtu().min(if tuple.local.is_ipv4() { 65535 } else { 65575 });
         }
-        // Apply the same policy to ordinary passive opens and TIME-WAIT reuse.
-        let mut fast_open_response = None;
-        let mut early = false;
-        // RFC 7413 §4.2.2 step 5: recognized TFO needs receive authorization,
-        // even when the listener or endpoint service is disabled.
+        let (mut fast_open_response, mut early) = (None, false);
         let mut accept_syn_data = syn.is_none_or(|syn| syn.options.fast_open.is_none());
         let mut filtered_syn = None;
         if let Some(syn) = syn
@@ -3564,11 +2661,7 @@ impl Endpoint {
             let decision = self.crossing_syn_authorization(listener, scoped, syn);
             early = decision.early;
             if self.fast_open.is_some()
-                && self.listeners[listener.slot]
-                    .as_ref()
-                    .unwrap()
-                    .fast_open_limit
-                    != 0
+                && self.listeners[listener.slot].as_ref().unwrap().fast_open_limit != 0
             {
                 accept_syn_data = early;
             }
@@ -3588,52 +2681,28 @@ impl Endpoint {
             });
         }
         let syn = filtered_syn.as_ref().or(syn);
-        let shared_config = self.shared_config_for(&connection_config)?;
-        let mut result = match syn {
+        let shared_config = self.shared_config_for(&cc)?;
+        let mut connection = match syn {
             Some(syn) => Connection::passive_in_endpoint(
-                tuple,
-                shared_config,
-                iss,
-                self.now,
-                syn,
-                early,
-                rx_timestamps,
-                timestamps,
-                managed_path,
-                receive_capability,
-                initial_ip_header_len,
-            ),
+                tuple, shared_config, iss, self.now, syn, early, rx_timestamps, timestamps,
+                managed_path, receive_capability, initial_ip_header_len,
+            )?,
             None => Connection::active_in_endpoint(
-                tuple,
-                shared_config,
-                iss,
-                self.now,
-                managed_path,
-                receive_capability,
+                tuple, shared_config, iss, self.now, managed_path, receive_capability,
                 initial_ip_header_len,
-            ),
+            )?,
         };
-        if result
-            .as_ref()
-            .is_ok_and(|connection| connection.buffer_charge() > self.buffer_room())
-        {
+        if connection.buffer_charge() > self.buffer_room() {
             return Err(Error::NoMemory);
         }
-        if let Ok(connection) = &mut result {
-            connection.set_zone(scoped.zone);
-            connection.passive_fast_open(fast_open_response, early);
-            connection.set_timestamp_offset(self.timestamp_offset(scoped));
-        }
-        if let Ok(connection) = &result {
-            self.charge(connection.buffer_charge());
-        }
-        result
+        connection.set_zone(scoped.zone);
+        connection.passive_fast_open(fast_open_response, early);
+        connection.set_timestamp_offset(self.timestamp_offset(scoped));
+        self.charge(connection.buffer_charge());
+        Ok(connection)
     }
 
-    fn shared_config_for(
-        &mut self,
-        config: &ConnectionConfig,
-    ) -> Result<crate::connection::SharedConfig, Error> {
+    fn shared_config_for(&mut self, config: &ConnectionConfig) -> Result<crate::connection::SharedConfig, Error> {
         if *self.shared_connection_config == *config {
             return Ok(self.shared_connection_config.clone());
         }
@@ -3644,8 +2713,6 @@ impl Endpoint {
         Ok(fresh)
     }
 
-    // A connection the cap or the allocator refused storage for counts in
-    // `memory_refused_opens`.
     #[allow(clippy::too_many_arguments)]
     fn new_connection_with_options(
         &mut self,
@@ -3659,38 +2726,22 @@ impl Endpoint {
         receive_authority: Option<ListenerId>,
     ) -> Result<Box<Connection>, Error> {
         let result = self.construct_connection(
-            tuple,
-            iss,
-            syn,
-            options,
-            locks,
-            rx_ranges,
-            timestamps,
-            receive_authority,
+            tuple, iss, syn, options, locks, rx_ranges, timestamps, receive_authority,
         );
         self.memory_refused_opens += u64::from(result.as_ref().err() == Some(&Error::NoMemory));
         result
     }
 
-    // An active open's admission, a refusal for memory counted in
-    // `memory_refused_opens`.
-    pub(crate) fn admit_open(
-        &mut self,
-        admission: Result<(), EndpointError>,
-    ) -> Result<(), EndpointError> {
+    pub(crate) fn admit_open(&mut self, admission: Result<(), EndpointError>) -> Result<(), EndpointError> {
         self.memory_refused_opens += u64::from(admission == Err(Error::NoMemory.into()));
         admission
     }
 
     #[cfg(test)]
-    pub(crate) fn tx_pool_bytes(&self) -> usize {
-        self.tx_pool_charged
-    }
+    pub(crate) fn tx_pool_bytes(&self) -> usize { self.tx_pool_charged }
 
     #[cfg(test)]
-    pub(crate) fn tx_pool_live(&self) -> usize {
-        self.tx_pool.live()
-    }
+    pub(crate) fn tx_pool_live(&self) -> usize { self.tx_pool.live() }
 
     #[inline]
     pub(crate) fn settle_tx_pool_charge(&mut self) {
@@ -3702,27 +2753,23 @@ impl Endpoint {
     }
 
     #[inline]
-    fn tx_pool_low_threshold(&self) -> usize {
-        let own_low = self
-            .config
-            .buffer_low_bytes
-            .unwrap_or(self.config.max_buffer_bytes / 2);
-        self.budget
-            .memory(crate::BufferMemory {
-                low: own_low,
-                pressure: 0,
-                high: 0,
-            })
-            .low
-    }
-
-    #[inline]
     fn tx_pool_should_shrink(&self) -> bool {
+        let own_low = self.config.buffer_low_bytes.unwrap_or(self.config.max_buffer_bytes / 2);
+        let low = self.budget.memory(crate::BufferMemory { low: own_low, pressure: 0, high: 0 }).low;
         self.budget.under_pressure()
             || !self.memory_waiters.is_empty()
             || self.budget.has_group_waiters()
-            || self.budget.allocated() >= self.tx_pool_low_threshold()
+            || self.budget.allocated() >= low
             || self.occupied.is_empty()
+    }
+
+    fn shrink_tx_pool_if_needed(&mut self) {
+        if (self.tx_pool_should_shrink()
+            && (self.tx_pool.has_idle_tail() || self.tx_pool.live() == 0))
+            || self.tx_pool.has_excess_arena_pages()
+        {
+            self.tx_pool.shrink();
+        }
     }
 
     #[inline(always)]
@@ -3742,23 +2789,13 @@ impl Endpoint {
     #[cold]
     #[inline(never)]
     fn maybe_shrink_and_settle_tx_pool_slow(&mut self) {
-        if (self.tx_pool_should_shrink()
-            && (self.tx_pool.has_idle_tail() || self.tx_pool.live() == 0))
-            || self.tx_pool.has_excess_arena_pages()
-        {
-            self.tx_pool.shrink();
-        }
+        self.shrink_tx_pool_if_needed();
         self.settle_tx_pool_charge();
     }
 
     fn recycle_connection(&mut self, mut connection: Box<Connection>) {
         connection.release_send_chunks(&mut self.tx_pool);
-        if (self.tx_pool_should_shrink()
-            && (self.tx_pool.has_idle_tail() || self.tx_pool.live() == 0))
-            || self.tx_pool.has_excess_arena_pages()
-        {
-            self.tx_pool.shrink();
-        }
+        self.shrink_tx_pool_if_needed();
         let storage = self.tx_pool.storage_bytes();
         let old_tx = core::mem::replace(&mut self.tx_pool_charged, storage);
         let conn_charge = connection.buffer_charge();
@@ -3770,11 +2807,6 @@ impl Endpoint {
         }
     }
 
-    // `replaces` names the TIME-WAIT incarnation, a connection the
-    // application still holds or a record, whose tuple a reopening SYN gives
-    // to `connection`. Its TIME-WAIT ends at once, as Linux deletes the
-    // timewait socket before its listener takes the SYN (tcp_v4_rcv,
-    // TCP_TW_SYN).
     fn insert(
         &mut self,
         mut connection: Box<Connection>,
@@ -3791,9 +2823,7 @@ impl Endpoint {
             }
             match replaces {
                 Some(Target::Connection(old)) => {
-                    if !self.slots[old]
-                        .as_ref()
-                        .is_some_and(|slot| slot.connection.time_wait_valid(self.now))
+                    if !self.slots[old].as_ref().is_some_and(|s| s.connection.time_wait_valid(self.now))
                         || !self.tuples.replace(self.hash(tuple), tuple, old, index)
                     {
                         return Err(EndpointError::AddressInUse);
@@ -3819,8 +2849,6 @@ impl Endpoint {
         let index = id.slot;
         match replaces {
             Some(Target::Connection(old)) => {
-                // The application sees it CLOSED, as a Linux socket is once
-                // tcp_time_wait has handed its TIME-WAIT on.
                 self.fast_path_clear_slot(old);
                 let slot = self.slots[old].as_mut().unwrap();
                 slot.mapped = false;
@@ -3834,11 +2862,7 @@ impl Endpoint {
         self.free.pop();
         self.occupied.push(index);
         self.budget.open_socket();
-        let fast_open_owner = if connection.cold.fast_open_early {
-            listener
-        } else {
-            None
-        };
+        let fast_open_owner = connection.cold.fast_open_early.then_some(listener).flatten();
         self.slots[index] = Some(Slot {
             generation: id.generation,
             fast_open_owner,
@@ -3861,19 +2885,14 @@ impl Endpoint {
             explicit_route: false,
             received_ipv4_options: None,
         });
-        if let Some(transaction) = &mut self.factory_transaction {
-            debug_assert!(transaction.inserted.is_none());
-            transaction.inserted = Some(id);
+        if let Some(tx) = &mut self.factory_transaction {
+            debug_assert!(tx.inserted.is_none());
+            tx.inserted = Some(id);
             let slot = self.slots[index].as_mut().unwrap();
-            slot.dscp = transaction.request.dscp.value();
-            slot.ipv4_options = transaction.request.ipv4_options;
-            // Passive factories carry learned peer return routes. Only an
-            // active application's selection (including empty/direct) wins
-            // over later validated received route definitions; a planned
-            // open's whole option area stays fixed for the connection.
-            slot.explicit_route = transaction.request.role == crate::FactoryRole::Active
-                && (slot.ipv4_options.source_route.is_some()
-                    || transaction.request.registration.is_some());
+            slot.dscp = tx.request.dscp.value();
+            slot.ipv4_options = tx.request.ipv4_options;
+            slot.explicit_route = tx.request.role == crate::FactoryRole::Active
+                && (slot.ipv4_options.source_route.is_some() || tx.request.registration.is_some());
             Self::sync_ip_header_len(slot);
         }
         if let Some(parent) = listener {
@@ -3897,10 +2916,6 @@ impl Endpoint {
     //= https://www.rfc-editor.org/rfc/rfc7413#section-7.3
     //= reason=ApplicationProtected is an explicit host assertion of independent application defenses, not a proof of application security; tests show authorization replaces MAC checks only for this opt-in. Omitted-option wire behavior is a Linux-compatible choice.
     //# cookies are not necessary if the server has application-level protection or is immune to these attacks.
-    /// Set one listener's authorization for future SYNs. This does not enable
-    /// endpoint/listener TFO, alter existing children, or change pending/reset
-    /// quotas. ApplicationProtected requires independent application protection
-    /// and replay tolerance; it bypasses cookie validation and cookie generation.
     //= https://www.rfc-editor.org/rfc/rfc7413#section-7.3
     //# If the server believes it's under a DoS attack through other defense mechanisms, it can switch to regular Fast Open for listener sockets.
     pub fn set_listener_fast_open_early_data_policy(
@@ -3908,71 +2923,37 @@ impl Endpoint {
         id: ListenerId,
         policy: crate::FastOpenEarlyDataPolicy,
     ) -> Result<(), EndpointError> {
-        self.listener(id)?;
-        self.listeners[id.slot].as_mut().unwrap().early_data_policy = policy;
+        self.listener_mut(id)?.early_data_policy = policy;
         Ok(())
     }
 
-    /// Replace the default server cookie policy for future passive opens.
-    /// Does not enable TFO, change quotas/cache/ISN secrets, or alter existing children.
     //= https://www.rfc-editor.org/rfc/rfc7413#section-4.1
     //# The server can expire the cookie at any time to enhance security.
     pub fn set_fast_open_cookie_policy(&mut self, policy: FastOpenCookiePolicy) {
-        if let Err(EndpointError::Connection(error)) = self.try_set_fast_open_cookie_policy(policy)
-        {
+        if let Err(EndpointError::Connection(error)) = self.try_set_fast_open_cookie_policy(policy) {
             self.fast_open_cookie_policy.error = Some(error);
         }
     }
 
-    /// Atomic policy selection. Known material retains its original timing,
-    /// including an expired lease (selection succeeds but remains inactive).
-    /// New identities require memory within max_buffer_bytes; none are evicted.
     pub fn try_set_fast_open_cookie_policy(
         &mut self,
         policy: FastOpenCookiePolicy,
     ) -> Result<(), EndpointError> {
         let key = self.fast_open_server_key(policy);
-        let id = self.register_fast_open_credential(
-            &key,
-            self.fast_open_cookie_policy.lifetime,
-            self.now,
-            None,
-        )?;
+        let id = self.register_fast_open_credential(&key, self.fast_open_cookie_policy.lifetime, self.now, None)?;
         self.fast_open_cookie_policy.replace(key, id);
         Ok(())
     }
 
-    /// Inspect a legacy default selection failure. A blocked selection issues
-    /// and accepts no cookies; ordinary TCP remains available.
-    pub fn fast_open_cookie_error(&self) -> Option<Error> {
-        self.fast_open_cookie_policy.error
+    pub fn fast_open_cookie_error(&self) -> Option<Error> { self.fast_open_cookie_policy.error }
+    pub fn fast_open_hmac_key_error(&self) -> Option<Error> { self.fast_open_hmac_error }
+
+    pub fn listener_fast_open_cookie_error(&self, id: ListenerId) -> Result<Option<Error>, EndpointError> {
+        Ok(self.listener(id)?.fast_open_cookie_policy.as_ref().unwrap_or(&self.fast_open_cookie_policy).error)
     }
 
-    /// Last legacy HMAC registration failure, including a key staged while a
-    /// different codec is selected. Contains no key material.
-    pub fn fast_open_hmac_key_error(&self) -> Option<Error> {
-        self.fast_open_hmac_error
-    }
-
-    pub fn listener_fast_open_cookie_error(
-        &self,
-        id: ListenerId,
-    ) -> Result<Option<Error>, EndpointError> {
-        let listener = self.listener(id)?;
-        Ok(listener
-            .fast_open_cookie_policy
-            .as_ref()
-            .unwrap_or(&self.fast_open_cookie_policy)
-            .error)
-    }
-
-    /// Permanent identity count and actual dynamic registry allocation charge.
-    /// The constructor identity uses inline storage and requires no allocation.
     pub fn fast_open_key_registry_usage(&self) -> (usize, usize) {
-        (
-            self.fast_open_credentials.len(),
-            self.fast_open_credentials.allocation_bytes(),
-        )
+        (self.fast_open_credentials.len(), self.fast_open_credentials.allocation_bytes())
     }
 
     fn register_fast_open_credential(
@@ -3985,20 +2966,12 @@ impl Endpoint {
         let before = self.fast_open_credentials.allocation_bytes();
         let room = self.buffer_room();
         let id = self.fast_open_credentials.register(
-            key,
-            lifetime,
-            now,
-            self.config.connection.timebase,
-            lease,
-            room,
+            key, lifetime, now, self.config.connection.timebase, lease, room,
         )?;
         self.charge(self.fast_open_credentials.allocation_bytes() - before);
         Ok(id)
     }
 
-    /// Register staged administrative material without selecting it. Socket
-    /// adapters use this before listen so staging cannot renew an old identity.
-    /// Failure changes neither canonical bounds nor the endpoint clock.
     pub fn register_fast_open_key(
         &mut self,
         now: Instant,
@@ -4006,40 +2979,25 @@ impl Endpoint {
         lease: crate::FastOpenKeyLease,
     ) -> Result<(), EndpointError> {
         self.check_clock(now)?;
-        self.register_fast_open_credential(
-            &key,
-            self.fast_open_cookie_policy.lifetime,
-            now,
-            Some(lease),
-        )?;
+        self.register_fast_open_credential(&key, self.fast_open_cookie_policy.lifetime, now, Some(lease))?;
         self.clock(now)
     }
 
-    /// Replace the endpoint-wide HMAC cookie key for future passive opens,
-    /// including explicit HMAC listener policies. A changed key immediately
-    /// revokes current and previous epoch credentials; the same key is idempotent.
-    /// Supply a confidential, unpredictable 32-byte key from an initialized
-    /// CSPRNG. Replacing the key leaves TCP identity secrets, live children,
-    /// held responses, client caches and quotas unchanged.
-    /// This does not select a policy or enable the endpoint or its listeners.
     //= https://www.rfc-editor.org/rfc/rfc7413#section-4.1
     //# The server can expire the cookie at any time to enhance security.
     pub fn set_fast_open_hmac_key(&mut self, key: [u8; 32]) {
         if let Err(EndpointError::Connection(error)) = self.try_set_fast_open_hmac_key(key) {
-            // Preserve revocation intent even though the void API cannot return
-            // failure. Explicit listeners stay explicit, including blocked ones.
             self.fast_open_hmac_key = key;
             self.fast_open_hmac_error = Some(error);
             self.fast_open_cookie_policy.block_hmac(key, error);
             for listener in self.listeners.iter_mut().flatten() {
-                if let Some(context) = &mut listener.fast_open_cookie_policy {
-                    context.block_hmac(key, error);
+                if let Some(ctx) = &mut listener.fast_open_cookie_policy {
+                    ctx.block_hmac(key, error);
                 }
             }
         }
     }
 
-    /// Fallible endpoint-wide HMAC replacement; failure is atomic for all users.
     pub fn try_set_fast_open_hmac_key(&mut self, key: [u8; 32]) -> Result<(), EndpointError> {
         let id = self.register_fast_open_credential(
             &crate::FastOpenServerKey::HmacSha256(key),
@@ -4051,15 +3009,13 @@ impl Endpoint {
         self.fast_open_hmac_error = None;
         self.fast_open_cookie_policy.replace_hmac(key, id);
         for listener in self.listeners.iter_mut().flatten() {
-            if let Some(context) = &mut listener.fast_open_cookie_policy {
-                context.replace_hmac(key, id);
+            if let Some(ctx) = &mut listener.fast_open_cookie_policy {
+                ctx.replace_hmac(key, id);
             }
         }
         Ok(())
     }
 
-    /// Override one live listener's policy; `None` inherits the endpoint policy.
-    /// Does not enable TFO or alter already-created children or held output.
     pub fn set_listener_fast_open_cookie_policy(
         &mut self,
         id: ListenerId,
@@ -4068,69 +3024,50 @@ impl Endpoint {
         self.listener(id)?;
         let context = if let Some(policy) = policy {
             let key = self.fast_open_server_key(policy);
-            let mut context = self.listeners[id.slot]
+            let mut ctx = self.listeners[id.slot]
                 .as_ref()
                 .unwrap()
                 .fast_open_cookie_policy
                 .clone()
                 .unwrap_or_else(|| self.fast_open_cookie_policy.clone());
-            let credential =
-                self.register_fast_open_credential(&key, context.lifetime, self.now, None)?;
-            context.replace(key, credential);
-            Some(context)
+            let cred = self.register_fast_open_credential(&key, ctx.lifetime, self.now, None)?;
+            ctx.replace(key, cred);
+            Some(ctx)
         } else {
             None
         };
-        self.listeners[id.slot]
-            .as_mut()
-            .unwrap()
-            .fast_open_cookie_policy = context;
+        self.listeners[id.slot].as_mut().unwrap().fast_open_cookie_policy = context;
         Ok(())
     }
 
     fn fast_open_server_key(&self, policy: FastOpenCookiePolicy) -> crate::FastOpenServerKey {
         match policy {
-            FastOpenCookiePolicy::HmacSha256 => {
-                crate::FastOpenServerKey::HmacSha256(self.fast_open_hmac_key)
-            }
+            FastOpenCookiePolicy::HmacSha256 => crate::FastOpenServerKey::HmacSha256(self.fast_open_hmac_key),
             #[cfg(feature = "tfo-linux-cookie")]
-            FastOpenCookiePolicy::LinuxSipHash24(key) => {
-                crate::FastOpenServerKey::LinuxSipHash24(key)
-            }
+            FastOpenCookiePolicy::LinuxSipHash24(key) => crate::FastOpenServerKey::LinuxSipHash24(key),
         }
     }
 
-    /// Configure the duration for future key installations. Existing credentials
-    /// keep their epoch and lease deadlines; this cannot renew or revive them.
-    /// Client cache aging and negative-cache policy remain independent.
     pub fn set_fast_open_cookie_lifetime(&mut self, lifetime: crate::FastOpenCookieLifetime) {
         self.fast_open_cookie_policy.lifetime = lifetime;
     }
 
-    /// Configure one listener's future key installations. An inherited listener
-    /// snapshots the default key context, including its original deadlines.
     pub fn set_listener_fast_open_cookie_lifetime(
         &mut self,
         id: ListenerId,
         lifetime: crate::FastOpenCookieLifetime,
     ) -> Result<(), EndpointError> {
         self.listener(id)?;
-        let context = self.listeners[id.slot]
+        let default = self.fast_open_cookie_policy.clone();
+        self.listeners[id.slot]
             .as_mut()
             .unwrap()
             .fast_open_cookie_policy
-            .get_or_insert_with(|| self.fast_open_cookie_policy.clone());
-        context.lifetime = lifetime;
+            .get_or_insert(default)
+            .lifetime = lifetime;
         Ok(())
     }
 
-    /// Install actual key material with absolute deadlines in the endpoint's
-    /// timebase. `rotate` retains at most one prior accepting key through its
-    /// original deadline; false immediately revokes it. Same-key installs never
-    /// extend deadlines, including after expiry. Reuse of a retiring key fails.
-    /// Across restart the embedding must preserve trusted lease deadlines or
-    /// install fresh keys; this endpoint does not provide persistent time trust.
-    /// Does not select protected mode, enable TFO, or mutate children/output.
     //= https://www.rfc-editor.org/rfc/rfc7413#section-3
     //= reason=Actual IPv4/IPv6 endpoints repeatedly reuse credentials before expiry, reject expired SYN data at admission and complete ordinary TCP byte delivery with fresh-cookie learning or no-cookie fallback. HMAC keeps current/previous epochs; LinuxSipHash24 keeps raw bytes under finite key leases. Raw epoch-independent codec vectors are not server acceptance evidence. External raw keys are accepted only with their original lease in CLOCK_BOOTTIME microseconds of the boot socket.fast_open_key_boot_id names: another boot's lease, an expired lease or an external key without one is refused at configuration, a restarted process reinstalling the same key keeps the original deadlines, and setsockopt(TCP_FASTOPEN_KEY) selects only a configured key under its lease. HMAC keys are per-process secrets whose epochs derive from transport time.
     //# 5. The rest of the connection proceeds like a normal TCP connection. The client can repeat many Fast Open operations once it acquires a cookie (until the cookie is expired by the server).
@@ -4155,34 +3092,20 @@ impl Endpoint {
     ) -> Result<(), EndpointError> {
         self.check_clock(now)?;
         let hmac_key = match &key {
-            crate::FastOpenServerKey::HmacSha256(key) => Some(*key),
+            crate::FastOpenServerKey::HmacSha256(k) => Some(*k),
             #[cfg(feature = "tfo-linux-cookie")]
             crate::FastOpenServerKey::LinuxSipHash24(_) => None,
         };
-        self.fast_open_cookie_policy.check_install(&key)?;
-        let id = self.register_fast_open_credential(
-            &key,
-            self.fast_open_cookie_policy.lifetime,
-            now,
-            Some(lease),
-        )?;
-        self.fast_open_cookie_policy.install(
-            key,
-            id,
-            &mut self.fast_open_credentials,
-            now,
-            self.config.connection.timebase,
-            rotate,
-        );
-        if let Some(key) = hmac_key {
-            self.fast_open_hmac_key = key;
+        let mut ctx = self.fast_open_cookie_policy.clone();
+        self.install_key_in_context(&mut ctx, now, key, lease, rotate)?;
+        self.fast_open_cookie_policy = ctx;
+        if let Some(k) = hmac_key {
+            self.fast_open_hmac_key = k;
             self.fast_open_hmac_error = None;
         }
         self.clock(now)
     }
 
-    /// Listener-scoped timed installation using the same bounded key context.
-    /// None/default inheritance can subsequently be restored with the policy setter.
     pub fn install_listener_fast_open_key(
         &mut self,
         now: Instant,
@@ -4194,51 +3117,43 @@ impl Endpoint {
         self.listener(id)?;
         self.check_clock(now)?;
         lease.validate(now, self.config.connection.timebase)?;
-        let timebase = self.config.connection.timebase;
-        let mut context = self.listeners[id.slot]
+        let mut ctx = self.listeners[id.slot]
             .as_ref()
             .unwrap()
             .fast_open_cookie_policy
             .clone()
             .unwrap_or_else(|| self.fast_open_cookie_policy.clone());
-        context.check_install(&key)?;
-        let credential =
-            self.register_fast_open_credential(&key, context.lifetime, now, Some(lease))?;
-        context.install(
-            key,
-            credential,
-            &mut self.fast_open_credentials,
-            now,
-            timebase,
-            rotate,
-        );
-        self.listeners[id.slot]
-            .as_mut()
-            .unwrap()
-            .fast_open_cookie_policy = Some(context);
+        self.install_key_in_context(&mut ctx, now, key, lease, rotate)?;
+        self.listeners[id.slot].as_mut().unwrap().fast_open_cookie_policy = Some(ctx);
         self.clock(now)
     }
 
-    /// Enable the bounded cookie service. Cookies authenticate addresses, not
-    /// freshness of application operations; listeners must separately opt in.
+    fn install_key_in_context(
+        &mut self,
+        ctx: &mut crate::fast_open::ServerCookieContext,
+        now: Instant,
+        key: crate::FastOpenServerKey,
+        lease: crate::FastOpenKeyLease,
+        rotate: bool,
+    ) -> Result<(), EndpointError> {
+        ctx.check_install(&key)?;
+        let cred = self.register_fast_open_credential(&key, ctx.lifetime, now, Some(lease))?;
+        ctx.install(key, cred, &mut self.fast_open_credentials, now, self.config.connection.timebase, rotate);
+        Ok(())
+    }
+
     pub fn enable_fast_open(&mut self) -> Result<(), EndpointError> {
         if self.fast_open.is_none() {
             let charge = crate::fast_open::FastOpen::allocation_bytes();
             if charge > self.buffer_room() {
                 return Err(Error::NoMemory.into());
             }
-            let service = crate::fast_open::FastOpen::new()?;
-            self.fast_open = Some(service);
+            self.fast_open = Some(crate::fast_open::FastOpen::new()?);
             self.charge(charge);
         }
         Ok(())
     }
 
-    // Explicit administration after server/path maintenance, not an automatic
-    // retry heuristic. Clear learned client credentials, peer MSS and per-service
-    // failure records, retaining allocated storage. Existing connections keep
-    // their snapshots; their later handshakes can learn fresh entries again.
-    // Server cookie keys/policies, listeners and output reservations are untouched.
     pub fn clear_fast_open_client_cache(&mut self) {
         if let Some(cache) = &mut self.fast_open {
             cache.clear_client_cache();
@@ -4246,25 +3161,21 @@ impl Endpoint {
     }
 
     fn fast_open_lifetime(&self) -> u64 {
-        self.config
-            .connection
-            .timebase
-            .ticks_from_us(crate::fast_open::LIFETIME_US)
+        self.config.connection.timebase.ticks_from_us(crate::fast_open::LIFETIME_US)
     }
 
-    /// Opt this listener into replay-tolerant early delivery; zero disables it.
     pub fn set_listener_fast_open(
         &mut self,
         id: ListenerId,
         pending_limit: usize,
     ) -> Result<(), EndpointError> {
-        self.listener(id)?;
-        if pending_limit > self.config.max_connections
-            || pending_limit != 0 && self.fast_open.is_none()
-        {
+        let max = self.config.max_connections;
+        let has_fo = self.fast_open.is_some();
+        let listener = self.listener_mut(id)?;
+        if pending_limit > max || pending_limit != 0 && !has_fo {
             return Err(Error::InvalidArgument.into());
         }
-        self.listeners[id.slot].as_mut().unwrap().fast_open_limit = pending_limit;
+        listener.fast_open_limit = pending_limit;
         Ok(())
     }
 
@@ -4275,10 +3186,8 @@ impl Endpoint {
         remote: IpAddr,
     ) -> Result<bool, EndpointError> {
         self.check_clock(now)?;
-        Ok(self.fast_open.as_ref().is_some_and(|service| {
-            service
-                .get_in(now, self.fast_open_lifetime(), local, remote, None)
-                .is_some()
+        Ok(self.fast_open.as_ref().is_some_and(|s| {
+            s.get_in(now, self.fast_open_lifetime(), local, remote, None).is_some()
         }))
     }
 
@@ -4288,19 +3197,9 @@ impl Endpoint {
         local: IpAddr,
         remote: SocketAddr,
     ) -> Result<bool, EndpointError> {
-        self.can_defer_scoped_fast_open(
-            now,
-            local,
-            remote,
-            None,
-            None,
-            crate::FastOpenClientPolicy::RequireCookie,
-        )
+        self.can_defer_scoped_fast_open(now, local, remote, None, None, crate::FastOpenClientPolicy::RequireCookie)
     }
 
-    /// Deferral eligibility for a peer whose tuple has `zone` (Some exactly
-    /// when an address is IPv6 link-local): a supplied `cookie`, otherwise
-    /// `policy`, with that zone's cookie cache.
     pub fn can_defer_scoped_fast_open(
         &self,
         now: Instant,
@@ -4312,15 +3211,13 @@ impl Endpoint {
     ) -> Result<bool, EndpointError> {
         self.check_clock(now)?;
         let lifetime = self.fast_open_lifetime();
-        Ok(self.fast_open.as_ref().is_some_and(|service| {
+        Ok(self.fast_open.as_ref().is_some_and(|s| {
             cookie.is_some()
                 || policy == crate::FastOpenClientPolicy::ApplicationProtected
-                || service.get_in(now, lifetime, local, remote.ip(), zone).is_some()
+                || s.get_in(now, lifetime, local, remote.ip(), zone).is_some()
         }))
     }
 
-    /// Copy initial data before publishing an active TFO connection. A cache
-    /// miss accepts zero bytes and sends a cookie request, not cookieless data.
     pub fn connect_fast_open(
         &mut self,
         now: Instant,
@@ -4332,11 +3229,6 @@ impl Endpoint {
         self.connect_fast_open_with_server_cookie(now, local, remote, initial, options, None)
     }
 
-    /// Open using a cookie already obtained from `remote` for this local address, or the ordinary
-    /// learned cache when `cookie` is None. A supplied zero cookie requires
-    /// explicit agreement with a protected service under RFC7413 section7.3.
-    /// The option is sent on wire. Without learned peer MSS, protocol defaults
-    /// bound initial data. Suppression, memory and output admission still apply.
     //= https://www.rfc-editor.org/rfc/rfc7413#section-7.3
     //= reason=Only an explicit server-provided/agreed zero cookie is admitted through the supplied-cookie API; default misses still request a cookie. The protected server and client opt in independently.
     //# For such applications the server may choose to generate a trivial or even a zero-length cookie to improve performance by avoiding the cookie generation and verification.
@@ -4352,20 +3244,10 @@ impl Endpoint {
         cookie: Option<wire::FastOpenCookie>,
     ) -> Result<(ConnectionId, usize), EndpointError> {
         self.connect_fast_open_authorized(
-            now,
-            local,
-            remote,
-            initial,
-            options,
-            cookie,
-            crate::FastOpenClientPolicy::RequireCookie,
-            None,
+            now, local, remote, initial, options, cookie, crate::FastOpenClientPolicy::RequireCookie, None,
         )
     }
 
-    /// Open to an explicitly agreed protected service without a cookie option.
-    /// Default policy still requires a cookie. Neither this authorization nor
-    /// absence of an option invents a peer MSS or clears failure evidence.
     pub fn connect_fast_open_with_policy(
         &mut self,
         now: Instant,
@@ -4378,8 +3260,6 @@ impl Endpoint {
         self.connect_fast_open_authorized(now, local, remote, initial, options, None, policy, None)
     }
 
-    /// Active Fast Open with an independent local listener receive authority.
-    /// Outgoing supplied/cache cookies and client policy retain their own roles.
     #[allow(clippy::too_many_arguments)]
     pub fn connect_fast_open_with_receive_authority(
         &mut self,
@@ -4393,14 +3273,7 @@ impl Endpoint {
         receive_authority: Option<ListenerId>,
     ) -> Result<(ConnectionId, usize), EndpointError> {
         self.connect_fast_open_authorized(
-            now,
-            local,
-            remote,
-            initial,
-            options,
-            cookie,
-            policy,
-            receive_authority,
+            now, local, remote, initial, options, cookie, policy, receive_authority,
         )
     }
 
@@ -4417,67 +3290,41 @@ impl Endpoint {
         receive_authority: Option<ListenerId>,
     ) -> Result<(ConnectionId, usize), EndpointError> {
         let tuple = Tuple { local, remote };
-        let zone = self.scoped(tuple).zone;
-        let admission =
-            self.active_admission(now, self.scoped(tuple), &options, receive_authority, true);
+        let scoped = self.scoped(tuple);
+        let admission = self.active_admission(now, scoped, &options, receive_authority, true);
         self.admit_open(admission)?;
+        let lifetime = self.fast_open_lifetime();
         let service = self.fast_open.as_ref().ok_or(Error::InvalidState)?;
-        let cached = service.get_in(now, self.fast_open_lifetime(), local.ip(), remote.ip(), zone);
-        let peer_mss =
-            service.peer_mss(now, self.fast_open_lifetime(), local.ip(), remote.ip(), zone);
+        let cached = service.get_in(now, lifetime, local.ip(), remote.ip(), scoped.zone);
+        let peer_mss = service.peer_mss(now, lifetime, local.ip(), remote.ip(), scoped.zone);
         self.clock(now)?;
-        let iss = self.isn(self.scoped(tuple));
+        let iss = self.isn(scoped);
         let mut connection = self.new_connection_with_options(
-            tuple,
-            iss,
-            None,
-            options,
-            (false, false),
-            0,
-            RxPacketTimestamps::default(),
-            receive_authority,
+            tuple, iss, None, options, (false, false), 0, RxPacketTimestamps::default(), receive_authority,
         )?;
         let old_charge = connection.buffer_charge();
         let budget = self.buffer_room();
-        let accepted = match if let Some(cookie) = cookie {
-            connection.prepare_fast_open_with_server_cookie_in(
-                &mut self.tx_pool,
-                cookie,
-                peer_mss,
-                initial,
-                budget,
-            )
+        let prep = if let Some(cookie) = cookie {
+            connection.prepare_fast_open_with_server_cookie_in(&mut self.tx_pool, cookie, peer_mss, initial, budget)
         } else if policy == crate::FastOpenClientPolicy::ApplicationProtected {
-            connection.prepare_fast_open_without_cookie_in(
-                &mut self.tx_pool,
-                peer_mss,
-                initial,
-                budget,
-            )
+            connection.prepare_fast_open_without_cookie_in(&mut self.tx_pool, peer_mss, initial, budget)
         } else {
             connection.prepare_fast_open_with_budget_in(&mut self.tx_pool, cached, initial, budget)
-        } {
+        };
+        self.recharge(old_charge, connection.buffer_charge());
+        self.settle_tx_pool_charge();
+        let accepted = match prep {
             Ok(count) => count,
             Err(error) => {
-                // A send entry deque or chunk that grew before the other
-                // failed is charged until recycling releases it.
-                self.recharge(old_charge, connection.buffer_charge());
-                self.settle_tx_pool_charge();
                 self.recycle_connection(connection);
                 return Err(error.into());
             }
         };
-        self.recharge(old_charge, connection.buffer_charge());
-        self.settle_tx_pool_charge();
         let id = self.insert(connection, None, None)?;
         self.slots[id.slot].as_mut().unwrap().receive_authority = receive_authority;
         Ok((id, accepted))
     }
 
-    /// Non-constructing active-open admission in the raw open paths' error
-    /// precedence. Managed factories run it before preparing path authority,
-    /// so a rejected OPEN draws no ISN, advances no clock and leaves no
-    /// provider reservation, and keeps its established error.
     pub(crate) fn active_admission(
         &self,
         now: Instant,
@@ -4505,10 +3352,11 @@ impl Endpoint {
     ) -> Result<ConnectionId, EndpointError> {
         self.check_clock(now)?;
         let tuple = Tuple { local, remote };
-        let admission = self.admission(self.scoped(tuple));
+        let scoped = self.scoped(tuple);
+        let admission = self.admission(scoped);
         self.admit_open(admission)?;
         self.clock(now)?;
-        let iss = self.isn(self.scoped(tuple));
+        let iss = self.isn(scoped);
         let connection = self.new_connection(tuple, iss, None)?;
         self.insert(connection, None, None)
     }
@@ -4543,8 +3391,6 @@ impl Endpoint {
         self.connect_with_receive_authority(now, local, remote, options, None)
     }
 
-    /// Select a live local listener as receive authority before active output.
-    /// The active connection retains its identity and never enters accept queues.
     pub fn connect_with_receive_authority(
         &mut self,
         now: Instant,
@@ -4560,14 +3406,7 @@ impl Endpoint {
         self.clock(now)?;
         let iss = self.isn(scoped);
         let connection = self.new_connection_with_options(
-            tuple,
-            iss,
-            None,
-            options,
-            (false, false),
-            0,
-            RxPacketTimestamps::default(),
-            receive_authority,
+            tuple, iss, None, options, (false, false), 0, RxPacketTimestamps::default(), receive_authority,
         )?;
         let id = self.insert(connection, None, None)?;
         self.slots[id.slot].as_mut().unwrap().receive_authority = receive_authority;
@@ -4578,10 +3417,6 @@ impl Endpoint {
         Ok(self.slot(id)?.connection.buffer_capacities())
     }
 
-    /// Sets the send limit of `id` to `bytes` and locks its send
-    /// direction, as SO_SNDBUF sets SOCK_SNDBUF_LOCK: neither autotuning
-    /// nor memory pressure changes it. Allocates nothing; the next write
-    /// grows the send ring. 0 < `bytes` < 2^30.
     pub fn set_send_buffer(&mut self, id: ConnectionId, bytes: usize) -> Result<(), EndpointError> {
         self.reserved_call(id)?;
         Connection::validate_buffer_capacities(bytes, 1)?;
@@ -4590,21 +3425,7 @@ impl Endpoint {
         Ok(())
     }
 
-    /// Sets the receive window of `id` to `bytes` and locks its receive
-    /// direction, as SO_RCVBUF sets SOCK_RCVBUF_LOCK: DRS no longer grows
-    /// it. A limit: it allocates nothing, and a smaller size never retracts
-    /// the window offered. It also sets the receive memory limit (twice
-    /// `bytes` until a full-size segment measures the payload-to-truesize
-    /// ratio, then `bytes` at that ratio, at least 2304 B): data already
-    /// held stays, and segments arriving past the limit are collapsed,
-    /// pruned or dropped as `ConnectionConfig::receive_capacity` describes.
-    /// Before the SYN leaves, it also sets the window scale.
-    /// 0 < `bytes` ≤ 65535·2^14.
-    pub fn set_receive_buffer(
-        &mut self,
-        id: ConnectionId,
-        bytes: usize,
-    ) -> Result<(), EndpointError> {
+    pub fn set_receive_buffer(&mut self, id: ConnectionId, bytes: usize) -> Result<(), EndpointError> {
         self.reserved_call(id)?;
         Connection::validate_buffer_capacities(1, bytes)?;
         self.slot_mut(id)?.connection.set_receive_buffer(bytes);
@@ -4617,17 +3438,11 @@ impl Endpoint {
         self.config.max_buffer_bytes = bytes;
     }
 
-    // The heap the RX timestamp metadata of `id` holds.
     #[cfg(test)]
     pub(crate) fn rx_timestamp_storage(&self, id: ConnectionId) -> usize {
-        self.slot(id)
-            .unwrap()
-            .connection
-            .rx_timestamps
-            .storage_bytes()
+        self.slot(id).unwrap().connection.rx_timestamps.storage_bytes()
     }
 
-    // Shorthand for tests: both setters.
     #[cfg(test)]
     pub(crate) fn set_buffer_capacities(
         &mut self,
@@ -4640,41 +3455,28 @@ impl Endpoint {
         self.set_send_buffer(id, send)
     }
 
-    /// `set_send_buffer` for the connections `id` accepts from now on:
-    /// each starts with this send limit, locked.
-    pub fn set_listener_send_buffer(
-        &mut self,
-        id: ListenerId,
-        bytes: usize,
-    ) -> Result<(), EndpointError> {
-        self.listener(id)?;
+    pub fn set_listener_send_buffer(&mut self, id: ListenerId, bytes: usize) -> Result<(), EndpointError> {
         Connection::validate_buffer_capacities(bytes, 1)?;
-        let listener = self.listeners[id.slot].as_mut().unwrap();
-        listener.buffer_capacities.0 = bytes;
-        listener.buffer_locks.0 = true;
+        let l = self.listener_mut(id)?;
+        l.buffer_capacities.0 = bytes;
+        l.buffer_locks.0 = true;
         Ok(())
     }
 
-    /// `set_receive_buffer` for the connections `id` accepts from now on:
-    /// each opens with a window of this size, locked, and takes its window
-    /// scale from it. Refused with `NoMemory` if one such connection's open
-    /// charge with the listener's RX timestamp capacity exceeds the cap.
     pub fn set_listener_receive_buffer(
         &mut self,
         id: ListenerId,
         bytes: usize,
     ) -> Result<(), EndpointError> {
-        let listener = self.listener(id)?;
-        let rx_ranges = listener.rx_timestamp_capacity;
+        let rx_ranges = self.listener(id)?.rx_timestamp_capacity;
         Connection::validate_buffer_capacities(1, bytes)?;
         self.validate_listener_rx_capacity(rx_ranges)?;
-        let listener = self.listeners[id.slot].as_mut().unwrap();
-        listener.buffer_capacities.1 = bytes;
-        listener.buffer_locks.1 = true;
+        let l = self.listeners[id.slot].as_mut().unwrap();
+        l.buffer_capacities.1 = bytes;
+        l.buffer_locks.1 = true;
         Ok(())
     }
 
-    // Shorthand for tests: both listener setters, receive first.
     #[cfg(test)]
     pub(crate) fn set_listener_buffer_capacities(
         &mut self,
@@ -4708,10 +3510,7 @@ impl Endpoint {
     ) -> Result<(), EndpointError> {
         self.listener(id)?;
         self.validate_listener_rx_capacity(ranges)?;
-        self.listeners[id.slot]
-            .as_mut()
-            .unwrap()
-            .rx_timestamp_capacity = ranges;
+        self.listeners[id.slot].as_mut().unwrap().rx_timestamp_capacity = ranges;
         Ok(())
     }
 
@@ -4719,16 +3518,12 @@ impl Endpoint {
         Ok(self.listener(id)?.rx_timestamp_capacity)
     }
 
-    // Accepted children waiting for accept, and the configured accept backlog.
     pub fn listener_queue_info(&self, id: ListenerId) -> Result<(usize, usize), EndpointError> {
-        let listener = self.listener(id)?;
-        Ok((listener.pending.len(), listener.backlog))
+        let l = self.listener(id)?;
+        Ok((l.pending.len(), l.backlog))
     }
 
-    pub fn listener_buffer_capacities(
-        &self,
-        id: ListenerId,
-    ) -> Result<(usize, usize), EndpointError> {
+    pub fn listener_buffer_capacities(&self, id: ListenerId) -> Result<(usize, usize), EndpointError> {
         Ok(self.listener(id)?.buffer_capacities)
     }
 
@@ -4746,11 +3541,7 @@ impl Endpoint {
         if !self.config.ipv4_options_enabled {
             return Err(Ipv4OptionsError::SourceRouteDisabled.into());
         }
-        if options.source_route.is_some_and(|r| {
-            r.hops()
-                .iter()
-                .any(|&a| !self.valid_route(ip.source, ip.destination, a.into()))
-        }) {
+        if options.source_route.is_some_and(|r| !self.admits_return_route(ip.source, ip.destination, &r)) {
             return Err(EndpointError::InvalidAddress);
         }
         if let Some(TimestampRequest::Prespecified { addresses, len }) = options.timestamp
@@ -4762,8 +3553,6 @@ impl Endpoint {
             return Err(EndpointError::InvalidAddress);
         }
         options.encode(source, destination, 0, &mut [0; 40])?;
-        // An automatic return route can grow to 39 bytes. An explicit route (including
-        // an empty direct route) bounds space available to optional RR/TS requests.
         if options.source_route.is_none()
             && (options.record_route_slots.is_some() || options.timestamp.is_some())
         {
@@ -4783,13 +3572,7 @@ impl Endpoint {
         remote: SocketAddr,
         options: OutgoingIpv4Options,
     ) -> Result<ConnectionId, EndpointError> {
-        self.validate_ipv4_options(
-            IpMetadata {
-                source: local.ip(),
-                destination: remote.ip(),
-            },
-            options,
-        )?;
+        self.validate_ipv4_options(IpMetadata { source: local.ip(), destination: remote.ip() }, options)?;
         let id = self.connect(now, local, remote)?;
         let slot = self.slots[id.slot].as_mut().unwrap();
         slot.ipv4_options = options;
@@ -4798,10 +3581,7 @@ impl Endpoint {
         Ok(id)
     }
 
-    pub fn received_ipv4_options(
-        &self,
-        id: ConnectionId,
-    ) -> Result<Option<Ipv4Options>, EndpointError> {
+    pub fn received_ipv4_options(&self, id: ConnectionId) -> Result<Option<Ipv4Options>, EndpointError> {
         Ok(self.slot(id)?.received_ipv4_options)
     }
 
@@ -4815,10 +3595,7 @@ impl Endpoint {
     fn save_ipv4_options(slot: &mut Slot, options: Ipv4Options, route: Option<SourceRoute>) {
         if route.is_none()
             && options.is_empty()
-            && slot
-                .received_ipv4_options
-                .as_ref()
-                .is_some_and(Ipv4Options::is_empty)
+            && slot.received_ipv4_options.as_ref().is_some_and(Ipv4Options::is_empty)
         {
             return;
         }
@@ -4833,12 +3610,8 @@ impl Endpoint {
 
     fn sync_ip_header_len(slot: &mut Slot) {
         let tuple = slot.connection.tuple();
-        if let (IpAddr::V4(source), IpAddr::V4(destination)) = (tuple.local.ip(), tuple.remote.ip())
-        {
-            let len = slot
-                .ipv4_options
-                .encode(source, destination, 0, &mut [0; 40])
-                .map_or(40, |(_, len)| len);
+        if let (IpAddr::V4(src), IpAddr::V4(dst)) = (tuple.local.ip(), tuple.remote.ip()) {
+            let len = slot.ipv4_options.encode(src, dst, 0, &mut [0; 40]).map_or(40, |(_, len)| len);
             slot.connection.set_ip_header_len(20 + len as u16);
         }
     }
@@ -4853,15 +3626,12 @@ impl Endpoint {
         remote: SocketAddr,
         select_source: impl FnOnce(SocketAddr) -> Result<SocketAddr, EndpointError>,
     ) -> Result<ConnectionId, EndpointError> {
-        self.check_clock(now)?;
         self.clock(now)?;
         //= https://www.rfc-editor.org/rfc/rfc9293#section-3.9.1.1
         //# If an application on a multihomed host does not specify the local IP
         //# address when actively opening a TCP connection, then the TCP
         //# implementation MUST ask the IP layer to select a local IP address
         //# before sending the (first) SYN (MUST-44).
-
-        // Traceability limitation: The callback is supplied by the embedding IP layer.
         let local = match local {
             Some(address) => address,
             None => select_source(remote)?,
@@ -4874,9 +3644,8 @@ impl Endpoint {
             return;
         }
         if let Some(listener) = self.listeners[parent.slot].as_mut() {
-            // ponytail: bounded backlog search on admission cleanup, not packet lookup.
-            if let Some(position) = listener.children.iter().position(|child| *child == id) {
-                listener.children.swap_remove(position);
+            if let Some(pos) = listener.children.iter().position(|child| *child == id) {
+                listener.children.swap_remove(pos);
             }
             listener.pending.retain(|child| *child != id);
         }
@@ -4887,14 +3656,6 @@ impl Endpoint {
         debug_assert!(!self.is_output_reserved(id));
         self.fast_path_clear_slot(index);
         let slot = self.slots[index].take().unwrap();
-        // The lend of a frame `input_frame` is processing ends with the
-        // connection's input (`input_admitted`), so a reclaim during the
-        // rest of it, which refresh may do, drops none of the frame's bytes
-        // unless the receive queue kept it. Then the connection received
-        // data in this input, and no state that refresh reclaims follows
-        // that within it: a reader that closed aborts on new text and
-        // clears its queue during the lend; a released connection is
-        // CLOSED or in TIME-WAIT, where no text is taken.
         #[cfg(debug_assertions)]
         if let Some(bytes) = &self.ingress_bytes {
             assert!(
@@ -4934,8 +3695,6 @@ impl Endpoint {
         }
     }
 
-    // The connection or TIME-WAIT record that owns `tuple`. At most one does:
-    // a record whose tuple a reopened connection took is not in the index.
     fn lookup(&self, tuple: ScopedTuple) -> Option<Target> {
         if let Some(index) = self.tuples.predicted(tuple, &self.slots) {
             return Some(Target::Connection(index));
@@ -4943,112 +3702,56 @@ impl Endpoint {
         let hash = self.hash(tuple);
         match self.tuples.find(hash, tuple, &self.slots) {
             Some(index) => Some(Target::Connection(index)),
-            None => self
-                .time_wait
-                .find(hash as u64, tuple)
-                .map(Target::TimeWait),
+            None => self.time_wait.find(hash as u64, tuple).map(Target::TimeWait),
         }
     }
 
-    // A released connection in TIME-WAIT with nothing left to send keeps
-    // only its TIME-WAIT record (Linux's tcp_time_wait): its slot, buffers
-    // and timer are freed now, not when TIME-WAIT ends. Over
-    // `max_time_wait` it closes without TIME-WAIT, as Linux does over
-    // tcp_max_tw_buckets. False if it is not ready to.
     fn enter_time_wait(&mut self, index: usize) -> bool {
         let slot = self.slots[index].as_ref().unwrap();
         let Some(record) = slot.connection.time_wait_record(
-            slot.hop_limit,
-            slot.dscp,
-            slot.mark,
-            slot.reuse_address,
-            slot.ipv4_options,
+            slot.hop_limit, slot.dscp, slot.mark, slot.reuse_address, slot.ipv4_options,
         ) else {
             return false;
         };
-        // A connection whose tuple went to a reopened one left TIME-WAIT then.
         debug_assert!(slot.mapped);
         let hash = self.hash(record.tuple);
         self.reclaim(index);
-        if !self.insert_time_wait(hash as u64, record) {
+        if !self.time_wait.insert(hash as u64, record) {
             self.time_wait_overflows += 1;
         }
         true
     }
 
-    // The one place TIME-WAIT records are stored.
-    fn insert_time_wait(&mut self, hash: u64, record: crate::time_wait::Record) -> bool {
-        self.time_wait.insert(hash, record)
-    }
+    fn remove_time_wait(&mut self, index: u32) { self.time_wait.remove(index); }
+    pub fn time_wait_overflows(&self) -> u64 { self.time_wait_overflows }
 
-    // The one place TIME-WAIT records end: expiry, an acceptable RST, a
-    // reopening SYN, or an ambiguous timestamp clock.
-    fn remove_time_wait(&mut self, index: u32) {
-        self.time_wait.remove(index);
-    }
-
-    /// Released connections closed without TIME-WAIT because
-    /// `max_time_wait` records were kept (Linux's TCPTimeWaitOverflow).
-    pub fn time_wait_overflows(&self) -> u64 {
-        self.time_wait_overflows
-    }
-
-    /// Retransmissions, retransmission timeouts, tail loss probes, loss
-    /// recovery entries and D-SACKs received, over every connection since
-    /// the endpoint's creation, after Linux's MIB counters (`LossCounters`).
-    /// For administrative reporting.
     pub fn loss_counters(&self) -> crate::LossCounters {
-        // Every connection's refresh took what it counted.
-        debug_assert!(self.occupied.iter().all(|index| {
-            self.slots[index]
+        debug_assert!(self.occupied.iter().all(|i| {
+            self.slots[i]
                 .as_ref()
-                .is_none_or(|slot| slot.connection.cold.loss_events == crate::LossCounters::default())
+                .is_none_or(|s| s.connection.cold.loss_events == crate::LossCounters::default())
         }));
         self.loss_counters
     }
 
-    /// Whether a TIME-WAIT record holds `port` as its local port: a port
-    /// stays bound through TIME-WAIT, as in a Linux bind bucket, after the
-    /// connection that used it was reclaimed.
-    pub fn time_wait_holds_port(&self, port: u16) -> bool {
-        self.time_wait.holds_port(port)
-    }
+    pub fn time_wait_holds_port(&self, port: u16) -> bool { self.time_wait.holds_port(port) }
 
-    /// The tuple and SO_REUSEADDR (`set_reuse_address`) of every TIME-WAIT
-    /// record whose local port is `port`, for a bind to judge, as Linux's
-    /// inet_csk_bind_conflict walks the timewait sockets of the port's bind
-    /// bucket. None without a pass over the records while no record holds
-    /// the port (`time_wait_holds_port`); else a pass over all of them.
     pub fn time_wait_binds(&self, port: u16) -> impl Iterator<Item = (ScopedTuple, bool)> + '_ {
         self.time_wait
             .holds_port(port)
             .then(|| self.time_wait.indices())
             .into_iter()
             .flatten()
-            .map(|index| self.time_wait.record(index))
-            .filter(move |record| record.tuple.tuple.local.port() == port)
-            .map(|record| (record.tuple, record.reuse_address))
+            .map(|i| self.time_wait.record(i))
+            .filter(move |r| r.tuple.tuple.local.port() == port)
+            .map(|r| (r.tuple, r.reuse_address))
     }
 
     //= https://www.rfc-editor.org/rfc/rfc9293#section-3.4.1
     //# A connection is defined by a pair of sockets.  Connections can be
     //# reused.
-    /// Whether a connection or a TIME-WAIT record has `tuple`, so that an
-    /// active open of it would be refused (`EndpointError::AddressInUse`):
-    /// the check an adapter's ephemeral port selection makes of each
-    /// candidate (`EphemeralPorts::select`), as Linux's
-    /// __inet_check_established looks up the established hash. One lookup
-    /// in the tuple tables, whatever the number of connections.
-    pub fn tuple_in_use(&self, tuple: ScopedTuple) -> bool {
-        self.lookup(tuple).is_some()
-    }
+    pub fn tuple_in_use(&self, tuple: ScopedTuple) -> bool { self.lookup(tuple).is_some() }
 
-    /// The deadline of the TIME-WAIT record of `tuple`, kept for a released
-    /// connection the endpoint reclaimed: it ends then, unless a segment
-    /// restarts its timer first. None once it has ended, or while a
-    /// connection has the tuple. For state an adapter keeps per tuple as
-    /// long as its record lasts, as Linux keeps a timewait socket in its
-    /// connection's established hash until inet_twsk_kill.
     pub fn time_wait_deadline(&self, tuple: ScopedTuple) -> Option<Instant> {
         match self.lookup(tuple)? {
             Target::TimeWait(index) => Some(self.time_wait.record(index).deadline),
@@ -5059,10 +3762,6 @@ impl Endpoint {
     //= https://www.rfc-editor.org/rfc/rfc6056#section-3.4
     //# To protect against this, the secret key should be of a reasonable
     //# length.  Key lengths of 128 bits should be adequate.
-    /// The state of ephemeral port selection for this endpoint's active
-    /// opens (RFC 6056 Algorithm 4), keyed by the endpoint's secret under
-    /// its own label, as the ISN and lookup keys are: the ports it selects
-    /// are unpredictable to whoever does not know the secret.
     pub fn ephemeral_ports(&self) -> Result<crate::EphemeralPorts, EndpointError> {
         let mut mac = self.keyed.clone();
         mac.update(b"ntcp ephemeral port key");
@@ -5071,18 +3770,10 @@ impl Endpoint {
             .map_err(|_| Error::NoMemory.into())
     }
 
-    // A connection in a steady state (`Slot::steady`) with no rare work
-    // pending (`Connection::refresh_work`) needs only its timer, events,
-    // output and managed results: the walk would find nothing else to do,
-    // as Linux does that work where it arises, not on every pass.
-    pub(crate) fn refresh(&mut self, index: usize) {
-        self.refresh_in_turn(index, false);
-    }
+    pub(crate) fn refresh(&mut self, index: usize) { self.refresh_in_turn(index, false); }
 
     fn refresh_in_turn(&mut self, index: usize, finish: bool) {
-        let Some(slot) = self.slots[index].as_ref().filter(|slot| {
-            slot.steady() && !slot.connection.refresh_work()
-        }) else {
+        let Some(slot) = self.slots[index].as_ref().filter(|s| s.steady() && !s.connection.refresh_work()) else {
             return self.refresh_unsteady(index, finish);
         };
         if self.managed_context.is_some()
@@ -5091,13 +3782,10 @@ impl Endpoint {
         {
             self.progress.push(index);
         }
-        // A held reservation owns this slot until it is released, including
-        // for a closed connection's reset.
         let reserved = self.slot_output_reserved(index);
         debug_assert_eq!(reserved, self.is_output_reserved(self.id(index)));
         let slot = self.slots[index].as_mut().unwrap();
-        self.timer_turn
-            .refresh(&mut self.deadlines, index, slot, reserved, finish);
+        self.timer_turn.refresh(&mut self.deadlines, index, slot, reserved, finish);
         if reserved {
             return;
         }
@@ -5110,8 +3798,6 @@ impl Endpoint {
         }
     }
 
-    // Keep the full walk's frame off the steady path. The walk can reclaim
-    // its slot, so look it up again before settling the remaining work.
     #[inline(never)]
     fn refresh_unsteady(&mut self, index: usize, finish: bool) {
         self.refresh_walk(index, finish);
@@ -5152,61 +3838,39 @@ impl Endpoint {
     //= https://www.rfc-editor.org/rfc/rfc7413#section-4.2.1
     //# 3. If the SYN-ACK has a Fast Open option with a cookie, the client replaces the cookie and other information as described in the "Client Cookie Handling" section (Section 4.1.3). Otherwise, if the SYN-ACK is first seen and not a (spurious) retransmission, the client MAY remove the server information from the cookie cache. If the SYN-ACK is a spurious retransmission, the client does nothing to the cookie cache for the reasons below.
     fn refresh_walk(&mut self, index: usize, finish: bool) {
-        // RFC 7413 §5.1: retain recent remote resets in admission accounting.
-        // Sixty seconds and latest-reset batch retention are local policy.
         let reset_cooldown = self.config.connection.timebase.ticks_from_us(60_000_000);
-        if self.slots[index]
-            .as_ref()
-            .is_some_and(|slot| slot.connection.send_purge_pending())
-        {
-            // The send storage of a connection an abort, reset, timeout or
-            // hard error ended returns to the budget now, whatever a reset
-            // it still owes waits for; the settles below take the send
-            // ring, PTB marks and chunks. No reservation holds the
-            // connection: abort, close, input and network errors wait for
-            // its end, its timers do not run while it is held, and a
-            // reservation that fails or expires the connection is cleared
-            // before this refresh.
+        if self.slots[index].as_ref().is_some_and(|s| s.connection.send_purge_pending()) {
             debug_assert!(!self.slot_output_reserved(index));
-            let connection = &mut self.slots[index].as_mut().unwrap().connection;
-            let old = connection.buffer_charge();
-            connection.purge_send_queue(&mut self.tx_pool);
-            let new = connection.buffer_charge();
+            let c = &mut self.slots[index].as_mut().unwrap().connection;
+            let old = c.buffer_charge();
+            c.purge_send_queue(&mut self.tx_pool);
+            let new = c.buffer_charge();
             self.recharge(old, new);
         }
-        if self.slots[index]
-            .as_ref()
-            .is_some_and(|slot| slot.connection.send_expand_pending())
-        {
-            // tcp_should_expand_sndbuf: neither under memory pressure nor
-            // charged tcp_mem[0] or more.
-            let allowed =
-                !self.budget.under_pressure() && self.budget.allocated() < self.memory().low;
-            let slot = self.slots[index].as_mut().unwrap();
-            slot.connection.expand_send(allowed);
+        if self.slots[index].as_ref().is_some_and(|s| s.connection.send_expand_pending()) {
+            let allowed = self.fast_path_send_expand_allowed();
+            self.slots[index].as_mut().unwrap().connection.expand_send(allowed);
         }
         if let Some(slot) = self.slots[index].as_mut()
             && let Some((old, new)) = slot.connection.settle_send_entries_charge()
         {
             self.recharge(old, new);
         }
-        if self.slots[index].as_ref().is_some_and(|slot| {
-            slot.connection.ledgers_reclaimable() || slot.connection.send_ring_reclaimable()
-        }) {
-            // Drained ledgers and send ring above their reserves return to
-            // the budget, waking writers waiting for memory.
-            let connection = &mut self.slots[index].as_mut().unwrap().connection;
-            let old = connection.buffer_charge();
-            if connection.ledgers_reclaimable() {
-                connection.reclaim_ledgers();
+        if self.slots[index]
+            .as_ref()
+            .is_some_and(|s| s.connection.ledgers_reclaimable() || s.connection.send_ring_reclaimable())
+        {
+            let c = &mut self.slots[index].as_mut().unwrap().connection;
+            let old = c.buffer_charge();
+            if c.ledgers_reclaimable() {
+                c.reclaim_ledgers();
             }
-            if connection.send_ring_reclaimable() {
-                connection.reclaim_send_ring();
+            if c.send_ring_reclaimable() {
+                c.reclaim_send_ring();
             }
-            let new = connection.buffer_charge();
+            let new = c.buffer_charge();
             self.recharge(old, new);
         }
-        // A drained in-order deque its connection no longer keeps.
         if let Some(slot) = self.slots[index].as_mut()
             && slot.connection.receive_spare_reclaimable()
         {
@@ -5218,27 +3882,18 @@ impl Endpoint {
             self.recharge(old, new);
         }
         self.maybe_shrink_and_settle_tx_pool();
-        // A change of the receive queue outside input and reads: a clear,
-        // or report anchors SACK output took or put back.
         if let Some(slot) = self.slots[index].as_mut()
             && let Some((old, new)) = slot.connection.settle_receive_charge()
         {
             self.recharge(old, new);
         }
         if let Some(slot) = self.slots[index].as_mut() {
-            // Every change of a connection's state is followed by its
-            // refresh, or ends in its reclaim.
             let time_wait = slot.connection.state() == State::TimeWait;
             if slot.time_wait != time_wait {
                 slot.time_wait = time_wait;
-                if time_wait {
-                    self.time_wait_slots += 1;
-                } else {
-                    self.time_wait_slots -= 1;
-                }
+                if time_wait { self.time_wait_slots += 1; } else { self.time_wait_slots -= 1; }
             }
-            self.loss_counters
-                .add(core::mem::take(&mut slot.connection.cold.loss_events));
+            self.loss_counters.add(core::mem::take(&mut slot.connection.cold.loss_events));
             self.ledger_split_refusals += slot.connection.take_split_refusals();
             if let Some((cookie, mss)) = slot.connection.cold.fast_open_learned.take()
                 && let Some(service) = self.fast_open.as_mut()
@@ -5253,21 +3908,16 @@ impl Endpoint {
             if core::mem::take(&mut slot.connection.cold.fast_open_peer_reset)
                 && let Some(owner) = slot.fast_open_owner
                 && self.listener_generations.get(owner.slot) == Some(&owner.generation)
-                && let Some(listener) = self.listeners[owner.slot].as_mut()
-                && !listener.closing
+                && let Some(l) = self.listeners[owner.slot].as_mut()
+                && !l.closing
             {
-                listener.reset_debt = listener
-                    .reset_debt(self.now)
-                    .saturating_add(1)
-                    .min(self.config.max_connections);
-                listener.reset_debt_expiry = Some(self.now.saturating_add(reset_cooldown));
+                l.reset_debt = l.reset_debt(self.now).saturating_add(1).min(self.config.max_connections);
+                l.reset_debt_expiry = Some(self.now.saturating_add(reset_cooldown));
             }
             if slot.connection.handshake_complete() || slot.connection.state() == State::Closed {
                 slot.fast_open_owner = None;
             }
         }
-        // Reserved connections too: the provider's results do not wait for
-        // the reservation.
         if self.managed_context.is_some()
             && let Some(slot) = &self.slots[index]
             && slot.connection.pmtud_active()
@@ -5277,8 +3927,7 @@ impl Endpoint {
         }
         if self.slot_output_reserved(index) {
             if let Some(slot) = &self.slots[index] {
-                self.timer_turn
-                    .refresh(&mut self.deadlines, index, slot, true, finish);
+                self.timer_turn.refresh(&mut self.deadlines, index, slot, true, finish);
             } else {
                 self.deadlines.set(index, None);
             }
@@ -5296,19 +3945,11 @@ impl Endpoint {
                 self.setup_loss_cache.push_back(key);
             }
         }
-        if self.slots[index]
-            .as_mut()
-            .is_some_and(|slot| slot.connection.take_route_advice())
-        {
+        if self.slots[index].as_mut().is_some_and(|s| s.connection.take_route_advice()) {
             self.advice.push(index);
         }
-        let Some(slot) = self.slots[index].as_ref() else {
-            return;
-        };
-        if slot.released
-            && slot.connection.state() == State::TimeWait
-            && self.enter_time_wait(index)
-        {
+        let Some(slot) = self.slots[index].as_ref() else { return };
+        if slot.released && slot.connection.state() == State::TimeWait && self.enter_time_wait(index) {
             return;
         }
         let slot = self.slots[index].as_ref().unwrap();
@@ -5317,8 +3958,6 @@ impl Endpoint {
         let newly_established = !slot.accepted_ready
             && (slot.connection.handshake_complete() || slot.connection.cold.fast_open_early)
             && state != State::Closed;
-        // Accept readiness transfers terminal delivery to the application.
-        // Explicit release/listener cleanup still abandons that ownership.
         let retained_ready = slot.accepted_ready && !slot.released;
         let failed_child = parent.is_some() && state == State::Closed && !retained_ready;
         let reset_reserved = slot.connection.reset_pending();
@@ -5328,8 +3967,6 @@ impl Endpoint {
         //# then the receiver returns to the LISTEN state; otherwise, the
         //# receiver aborts the connection and goes to the CLOSED state.
 
-        // A Closed connection may still owe a reset. Only reclaim after a
-        // successful output attempt (including one that finds no packet).
         if state == State::Closed
             && (failed_child || slot.released)
             && slot.closed_output_drained
@@ -5355,29 +3992,19 @@ impl Endpoint {
         {
             self.slots[index].as_mut().unwrap().accepted_ready = true;
             let id = self.id(index);
-            if let Some(listener) = self.listeners[parent.slot].as_mut()
-                && !listener.closing
+            if let Some(l) = self.listeners[parent.slot].as_mut()
+                && !l.closing
             {
-                // Every connection that joins the queue raises Acceptable,
-                // as each new child wakes a Linux listener (sk_data_ready):
-                // an edge-triggered caller that took fewer than all pending
-                // connections hears of the next one. The ready queue holds
-                // the listener once, so joins before a drain coalesce.
-                // A child joins only one the queue has room for: its SYN
-                // or its handshake's last ACK found the queue not full.
-                debug_assert!(!listener.accept_queue_full());
-                listener.pending.push_back(id);
+                debug_assert!(!l.accept_queue_full());
+                l.pending.push_back(id);
                 self.events.push(self.config.max_connections + parent.slot);
             }
         }
         let slot = self.slots[index].as_ref().unwrap();
-        self.timer_turn
-            .refresh(&mut self.deadlines, index, slot, false, finish);
-        if slot.listener.is_none() && !slot.released && slot.connection.events_pending() {
+        self.timer_turn.refresh(&mut self.deadlines, index, slot, false, finish);
+        if slot.application_events_pending() {
             self.events.push(index);
         }
-        // An idle connection is not offered output: polling it would find
-        // nothing, and only a change, followed by this refresh, gives it some.
         if (slot.mapped && state != State::Closed && !slot.connection.output_idle())
             || (state == State::Closed && !slot.closed_output_drained)
         {
@@ -5386,16 +4013,7 @@ impl Endpoint {
     }
 
     pub fn accept(&mut self, listener: ListenerId) -> Result<ConnectionId, EndpointError> {
-        self.listener(listener)?;
-        // A child whose output is reserved is accepted as any other, as
-        // Linux's accept takes a child whatever its device holds: its
-        // reservation keeps the child's own output.
-        let id = self.listeners[listener.slot]
-            .as_mut()
-            .unwrap()
-            .pending
-            .pop_front()
-            .ok_or(Error::WouldBlock)?;
+        let id = self.listener_mut(listener)?.pending.pop_front().ok_or(Error::WouldBlock)?;
         self.unlink_child(listener, id);
         self.slots[id.slot].as_mut().unwrap().listener = None;
         self.refresh(id.slot);
@@ -5413,29 +4031,17 @@ impl Endpoint {
         local: SocketAddr,
         zone: Option<ntcp_path::LinkId>,
     ) -> Option<ListenerId> {
-        // Listener count is independently bounded; established lookup never scans it.
         let mut wildcard = None;
         for (slot, listener) in self.listeners.iter().enumerate() {
-            let Some(listener) = listener else {
-                continue;
-            };
-            if listener.closing
-                || listener.address.port() != local.port()
-                || listener.address.is_ipv4() != local.is_ipv4()
-            {
+            let Some(l) = listener else { continue };
+            if l.closing || l.address.port() != local.port() || l.address.is_ipv4() != local.is_ipv4() {
                 continue;
             }
-            let id = ListenerId {
-                slot,
-                generation: self.listener_generations[slot],
-            };
-            // Only a link-local local address is scoped by the zone.
-            if listener.address == local
-                && listener.zone == zone.filter(|_| crate::connection::link_local(local.ip()))
-            {
+            let id = ListenerId { slot, generation: self.listener_generations[slot] };
+            if l.address == local && l.zone == zone.filter(|_| crate::connection::link_local(local.ip())) {
                 return Some(id);
             }
-            if listener.address.ip().is_unspecified() {
+            if l.address.ip().is_unspecified() {
                 wildcard = Some(id);
             }
         }
@@ -5447,7 +4053,6 @@ impl Endpoint {
     //# segment containing a RST is discarded.  An incoming segment not
     //# containing a RST causes a RST to be sent in response.
 
-    // Traceability limitation: Control replies are capacity- and rate-limited.
     //= https://www.rfc-editor.org/rfc/rfc9293#section-3.10.7.1
     //= reason=Unknown tuple reset suppression and data discarded; control output subject to explicit capacity/rate bounds.
     //# all data in the incoming segment is discarded. An incoming segment containing a RST is
@@ -5477,9 +4082,7 @@ impl Endpoint {
         segment: &wire::Segment<'_>,
         route: Option<SourceRoute>,
     ) {
-        if segment.header.flags & RST != 0
-            || self.control.len() >= self.config.max_control_packets
-        {
+        if segment.header.flags & RST != 0 || self.control.len() >= self.config.max_control_packets {
             return;
         }
         if self.now.saturating_sub(self.control_epoch)
@@ -5519,15 +4122,9 @@ impl Endpoint {
             urgent_pointer: 0,
         };
         self.control.push_back((
-            IpMetadata {
-                source: ip.destination,
-                destination: ip.source,
-            },
+            IpMetadata { source: ip.destination, destination: ip.source },
             header,
-            OutgoingIpv4Options {
-                source_route: route,
-                ..OutgoingIpv4Options::default()
-            },
+            OutgoingIpv4Options { source_route: route, ..OutgoingIpv4Options::default() },
             //= https://www.rfc-editor.org/rfc/rfc7323#section-5.2
             //= reason=Reactive RST uses (0,incoming TSval) independently of local TS configuration/negotiation when the IP payload budget permits 32 TCP bytes. At budgets 28..31 the optional TS is omitted rather than exceeding the path bound; this bounded SHOULD departure is tested for ACK/no-ACK resets. SYN-SENT and synchronized handshake rejection preserve the same echo policy.
             //# While still under discussion, to enable research into this area it is
@@ -5550,12 +4147,7 @@ impl Endpoint {
         self.control_count += 1;
     }
 
-    pub fn input(
-        &mut self,
-        now: Instant,
-        ip: IpMetadata,
-        bytes: &[u8],
-    ) -> Result<InputDisposition, EndpointError> {
+    pub fn input(&mut self, now: Instant, ip: IpMetadata, bytes: &[u8]) -> Result<InputDisposition, EndpointError> {
         self.input_with_traffic_class(now, ip, 0, bytes)
     }
 
@@ -5588,14 +4180,7 @@ impl Endpoint {
         options: Ipv4Options,
         bytes: &[u8],
     ) -> Result<InputDisposition, EndpointError> {
-        self.input_with_metadata(
-            now,
-            ip,
-            traffic_class,
-            options,
-            bytes,
-            crate::RxPacketMetadata::default(),
-        )
+        self.input_with_metadata(now, ip, traffic_class, options, bytes, crate::RxPacketMetadata::default())
     }
 
     #[cfg(test)]
@@ -5610,28 +4195,11 @@ impl Endpoint {
         timestamps: RxPacketTimestamps,
     ) -> Result<InputDisposition, EndpointError> {
         self.input_with_metadata(
-            now,
-            ip,
-            traffic_class,
-            options,
-            bytes,
-            crate::RxPacketMetadata {
-                timestamps,
-                ..Default::default()
-            },
+            now, ip, traffic_class, options, bytes,
+            crate::RxPacketMetadata { timestamps, ..Default::default() },
         )
     }
 
-    /// Copies the backend frames (`RxFrame::from_raw_parts`: a DPDK mbuf,
-    /// an AF_XDP UMEM frame) connections hold unread into heap frames,
-    /// connection by connection in the order they were opened, until at
-    /// least `goal` have gone back to their backend or none is left:
-    /// how many went back. The data and every window stay as they were;
-    /// the receive memory charged is the copies'. An embedding whose
-    /// backend's frame pool runs short calls it between inputs (ntcp-native
-    /// does past ¾ of its frame budget), so that readers that stop do not
-    /// keep every later arrival from being held by reference. Linux has no
-    /// counterpart: its page_pool allocates more pages instead.
     pub fn collapse_device_frames(&mut self, goal: usize) -> usize {
         debug_assert!(self.ingress.is_none());
         #[cfg(debug_assertions)]
@@ -5642,9 +4210,7 @@ impl Endpoint {
             && let Some(index) = next
         {
             next = self.occupied.next_of(index);
-            let Some(slot) = self.slots[index].as_mut() else {
-                continue;
-            };
+            let Some(slot) = self.slots[index].as_mut() else { continue };
             let released = slot.connection.collapse_device_frames();
             if released == 0 {
                 continue;
@@ -5657,12 +4223,6 @@ impl Endpoint {
         freed
     }
 
-    /// Input of a received TCP segment held in `frame` (IP header removed),
-    /// as `input_with_metadata`, except that the payload the connection
-    /// accepts is not copied: the frame itself, trimmed to that payload, is
-    /// held in the receive queue and charged its truesize until it is read
-    /// (Linux queues the skb). A frame nothing is taken from is dropped
-    /// before this returns.
     pub fn input_frame(
         &mut self,
         now: Instant,
@@ -5672,37 +4232,17 @@ impl Endpoint {
         frame: RxFrame,
         metadata: crate::RxPacketMetadata,
     ) -> Result<InputDisposition, EndpointError> {
-        // SAFETY: `bytes` serves this input alone, which ends before
-        // `end_ingress` (`lend_ingress`).
+        // SAFETY: `bytes` serves this input alone, ending before `end_ingress`.
         let bytes = unsafe { self.lend_ingress(frame) };
         let result = self.input_scoped(now, ip, None, traffic_class, options, bytes, metadata);
         drop(self.end_ingress());
         result
     }
 
-    // Makes `frame` the ingress frame a connection's receive queue may take
-    // (`input_admitted`) during the input of the segment it holds, and
-    // gives that segment's bytes for the input. `end_ingress` ends it.
-    //
-    // # Safety
-    // The bytes are used only by inputs that end before the `end_ingress`
-    // that follows, and nothing else is lent before it.
     #[inline]
     pub(crate) unsafe fn lend_ingress<'a>(&mut self, frame: RxFrame) -> &'a [u8] {
         debug_assert!(self.ingress.is_none());
-        // SAFETY: an RxFrame's bytes stay valid and unchanged until it is
-        // dropped, and neither moving nor trimming it moves them. This one
-        // is dropped only after the input: it stays in `ingress`, or is
-        // lent to the connection's receive queue for the connection's
-        // input, which gives back every frame it lets go of that is this
-        // one until `end_lend`, and ends the lend before it returns
-        // (`input_admitted`), putting the frame back in `ingress` unless the
-        // queue holds it. A queue that holds it does not let it go before
-        // the input returns: the connection neither reads nor clears its
-        // queue outside its own input and reads, and a reclaim of a
-        // connection whose queue holds it does not happen during the
-        // input (`reclaim` checks it in debug builds). The caller reads
-        // the bytes no later than `end_ingress`.
+        // SAFETY: `frame` remains alive in `self.ingress` or the receive queue until `end_ingress`.
         let bytes = unsafe { core::slice::from_raw_parts(frame.as_ptr(), frame.len()) };
         #[cfg(debug_assertions)]
         {
@@ -5713,10 +4253,6 @@ impl Endpoint {
         bytes
     }
 
-    // Ends `lend_ingress`: the frame given back unless the queue holds it.
-    // A frame the queue took and let go again is given back trimmed to the
-    // part it took; its other bytes stay valid while it lives (`RxFrame::
-    // advance`), so the caller may still read the slice it had over it.
     #[inline]
     pub(crate) fn end_ingress(&mut self) -> Option<RxFrame> {
         #[cfg(debug_assertions)]
@@ -5726,11 +4262,57 @@ impl Endpoint {
         self.ingress.take()
     }
 
-    /// Input of a received option-free IPv4 TCP segment with an optional
-    /// NIC-supplied `rss_hash` (0 falls back to keyed software hashing).
-    /// Performs a single 64 B 4-way SIMD lookup on established flows, bypassing
-    /// SipHash, and falls back seamlessly for SYN, listener, TIME-WAIT, and
-    /// stateless reset handling.
+    #[inline(always)]
+    fn input_predicted_backed(
+        &mut self,
+        now: Instant,
+        index: usize,
+        traffic_class: u8,
+        bytes: &[u8],
+        metadata: &crate::RxPacketMetadata,
+        frame: Option<&mut Option<RxFrame>>,
+    ) -> Result<InputDisposition, EndpointError> {
+        let backing = frame.and_then(|slot| {
+            slot.as_mut().is_some_and(|f| f.retain_slice(bytes)).then_some(slot)
+        });
+        #[cfg(debug_assertions)]
+        {
+            let at = bytes.as_ptr() as usize;
+            self.ingress_bytes = backing.is_some().then_some(at..at + bytes.len());
+        }
+        let result = self.input_predicted(now, index, traffic_class, bytes, metadata, backing);
+        #[cfg(debug_assertions)]
+        {
+            self.ingress_bytes = None;
+        }
+        result
+    }
+
+    fn input_scoped_backed(
+        &mut self,
+        now: Instant,
+        ip: IpMetadata,
+        traffic_class: u8,
+        bytes: &[u8],
+        frame: Option<&mut Option<RxFrame>>,
+        metadata: crate::RxPacketMetadata,
+    ) -> Result<InputDisposition, EndpointError> {
+        if let Some(slot) = frame
+            && let Some(mut owned) = slot.take()
+        {
+            if owned.retain_slice(bytes) {
+                // SAFETY: `lent` serves this input alone and ends before `end_ingress`.
+                let lent = unsafe { self.lend_ingress(owned) };
+                let result =
+                    self.input_scoped(now, ip, None, traffic_class, Ipv4Options::default(), lent, metadata);
+                *slot = self.end_ingress();
+                return result;
+            }
+            *slot = Some(owned);
+        }
+        self.input_scoped(now, ip, None, traffic_class, Ipv4Options::default(), bytes, metadata)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn input_ipv4_tcp_with_hash(
         &mut self,
@@ -5745,71 +4327,26 @@ impl Endpoint {
     ) -> Result<InputDisposition, EndpointError> {
         if bytes.len() >= 20 && bytes.len() <= u16::MAX as usize && bytes[13] & SYN == 0 {
             let wire_ports = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-            if let Some(index) = self
-                .tuples
-                .predicted_ipv4_with_hash(destination, source, wire_ports, rss_hash)
+            if let Some(index) =
+                self.tuples.predicted_ipv4_with_hash(destination, source, wire_ports, rss_hash)
             {
-                let backing = if let Some(slot) = frame {
-                    let held = slot.as_mut().is_some_and(|f| f.retain_slice(bytes));
-                    held.then_some(slot)
-                } else {
-                    None
-                };
-                #[cfg(debug_assertions)]
-                {
-                    let at = bytes.as_ptr() as usize;
-                    self.ingress_bytes = backing.is_some().then_some(at..at + bytes.len());
-                }
-                let result =
-                    self.input_predicted(now, index, traffic_class, bytes, &metadata, backing);
-                #[cfg(debug_assertions)]
-                {
-                    self.ingress_bytes = None;
-                }
-                return result;
+                return self.input_predicted_backed(now, index, traffic_class, bytes, &metadata, frame);
             }
         }
-        let ip = IpMetadata {
-            source: IpAddr::V4(source),
-            destination: IpAddr::V4(destination),
-        };
-        if let Some(slot) = frame
-            && let Some(mut owned) = slot.take()
-        {
-            if owned.retain_slice(bytes) {
-                // SAFETY: `lent` serves this input alone and ends before `end_ingress`.
-                let lent = unsafe { self.lend_ingress(owned) };
-                let result = self.input_scoped(
-                    now,
-                    ip,
-                    None,
-                    traffic_class,
-                    Ipv4Options::default(),
-                    lent,
-                    metadata,
-                );
-                *slot = self.end_ingress();
-                return result;
-            }
-            *slot = Some(owned);
-        }
-        self.input_scoped(
-            now,
-            ip,
-            None,
-            traffic_class,
-            Ipv4Options::default(),
-            bytes,
-            metadata,
-        )
+        let ip = IpMetadata { source: IpAddr::V4(source), destination: IpAddr::V4(destination) };
+        self.input_scoped_backed(now, ip, traffic_class, bytes, frame, metadata)
     }
 
-    /// Process a burst of incoming IPv4/IPv6 TCP segments with per-flow
-    /// software TCP GRO coalescing (respecting `ack_quick <= 2` in slow start
-    /// per RFC 5681 §4.2 and flushing immediately on PSH/FIN/SYN/RST/ECN/URG/
-    /// non-TS options) and pure-ACK compression (disabled during slow start /
-    /// active HyStart++ per RFC 9406 §4.3, recovery, window updates, ECN, SACK,
-    /// or TX timestamps).
+    #[inline(always)]
+    fn same_batch_flow(seg: &BatchSegment<'_>, ip: IpMetadata, ports: [u8; 4]) -> bool {
+        seg.ip == ip
+            && seg.tcp.len() >= 20
+            && seg.tcp[..4] == ports
+            && seg.metadata.timestamps == Default::default()
+            && seg.metadata.tcp_segment_size.is_none()
+            && seg.traffic_class & 3 != 3
+    }
+
     pub fn input_batch(
         &mut self,
         now: Instant,
@@ -5821,25 +4358,13 @@ impl Endpoint {
         while i < len {
             let predicted = {
                 let seg = &segments[i];
-                if seg.tcp.len() >= 20
-                    && seg.tcp.len() <= u16::MAX as usize
-                    && seg.tcp[13] & SYN == 0
-                {
+                if seg.tcp.len() >= 20 && seg.tcp.len() <= u16::MAX as usize && seg.tcp[13] & SYN == 0 {
                     match (seg.ip.source, seg.ip.destination) {
                         (IpAddr::V4(src), IpAddr::V4(dst)) => {
-                            let wire_ports = u32::from_be_bytes([
-                                seg.tcp[0], seg.tcp[1], seg.tcp[2], seg.tcp[3],
-                            ]);
-                            self.tuples.predicted_ipv4_with_hash(
-                                dst,
-                                src,
-                                wire_ports,
-                                seg.rss_hash,
-                            )
+                            let wp = u32::from_be_bytes([seg.tcp[0], seg.tcp[1], seg.tcp[2], seg.tcp[3]]);
+                            self.tuples.predicted_ipv4_with_hash(dst, src, wp, seg.rss_hash)
                         }
-                        (IpAddr::V6(_), IpAddr::V6(_)) => {
-                            self.predicted_plain_input(seg.ip, None, seg.tcp)
-                        }
+                        (IpAddr::V6(_), IpAddr::V6(_)) => self.predicted_plain_input(seg.ip, None, seg.tcp),
                         _ => None,
                     }
                 } else {
@@ -5848,8 +4373,7 @@ impl Endpoint {
             };
 
             let same_flow_next = i + 1 < len && {
-                let a = &segments[i];
-                let b = &segments[i + 1];
+                let (a, b) = (&segments[i], &segments[i + 1]);
                 a.ip == b.ip
                     && a.tcp.len() >= 20
                     && b.tcp.len() >= 20
@@ -5884,23 +4408,14 @@ impl Endpoint {
                 if !conn.reset_pending() {
                     let pseudo = conn.pseudo_header();
                     let mut parsed0 = Err(wire::WireError::Truncated);
-                    pseudo.parse_into(
-                        segments[i].tcp,
-                        segments[i].metadata.tcp_checksum_verified,
-                        &mut parsed0,
-                    );
+                    pseudo.parse_into(segments[i].tcp, segments[i].metadata.tcp_checksum_verified, &mut parsed0);
                     if let Ok(seg0) = parsed0 {
                         let rcv_nxt = conn.batch_rcv_nxt();
                         let (snd_una, snd_nxt, max_snd_wnd) = conn.batch_snd_edges();
                         let ip0 = segments[i].ip;
-                        let ports0 = [
-                            segments[i].tcp[0],
-                            segments[i].tcp[1],
-                            segments[i].tcp[2],
-                            segments[i].tcp[3],
-                        ];
+                        let ports0 = [segments[i].tcp[0], segments[i].tcp[1], segments[i].tcp[2], segments[i].tcp[3]];
 
-                        // --- CASE A: Consecutive Pure-ACK Compression ---
+                        // Case A: consecutive pure-ACK compression.
                         let ack0 = Seq(seg0.header.acknowledgment);
                         if seg0.payload.is_empty()
                             && seg0.header.flags == wire::ACK
@@ -5917,25 +4432,13 @@ impl Endpoint {
                             let mut prev_ts = ts0.map(|(ts, _)| ts);
                             let mut run_end = i + 1;
                             while run_end < len {
-                                let seg_ref = &segments[run_end];
-                                if seg_ref.ip != ip0
-                                    || seg_ref.tcp.len() < 20
-                                    || seg_ref.tcp[..4] != ports0
-                                    || seg_ref.metadata.timestamps != Default::default()
-                                    || seg_ref.metadata.tcp_segment_size.is_some()
-                                    || seg_ref.traffic_class & 3 == 3
-                                {
+                                let sr = &segments[run_end];
+                                if !Self::same_batch_flow(sr, ip0, ports0) {
                                     break;
                                 }
                                 let mut parsed_j = Err(wire::WireError::Truncated);
-                                pseudo.parse_into(
-                                    seg_ref.tcp,
-                                    seg_ref.metadata.tcp_checksum_verified,
-                                    &mut parsed_j,
-                                );
-                                let Ok(seg_j) = parsed_j else {
-                                    break;
-                                };
+                                pseudo.parse_into(sr.tcp, sr.metadata.tcp_checksum_verified, &mut parsed_j);
+                                let Ok(seg_j) = parsed_j else { break };
                                 let ack_j = Seq(seg_j.header.acknowledgment);
                                 if !seg_j.payload.is_empty()
                                     || seg_j.header.flags != wire::ACK
@@ -5948,9 +4451,7 @@ impl Endpoint {
                                     break;
                                 }
                                 if let Some(prev_t) = prev_ts {
-                                    let Some((ts_j, _)) = seg_j.options.timestamps else {
-                                        break;
-                                    };
+                                    let Some((ts_j, _)) = seg_j.options.timestamps else { break };
                                     if !Seq(ts_j).at_or_after(Seq(prev_t)) {
                                         break;
                                     }
@@ -5960,54 +4461,23 @@ impl Endpoint {
                                 run_end += 1;
                             }
                             if run_end - i >= 2 {
-                                // Preserve exact first causal-round RTT sample
-                                // when `last_sent >= rtt_sample_after`: deliver
-                                // `ACK_0` individually (setting `rtt_sample_after`),
-                                // then compress the remaining ACKs `i+1..run_end`
-                                // into `ACK_{run_end-1}` (which carries the exact
-                                // minimum & latest departure sample for `Rack`).
                                 let may_sample = conn.batch_pure_ack_may_sample_rtt();
                                 if may_sample {
-                                    let disp0 = self.input_batch_segment(
-                                        now,
-                                        Some(index),
-                                        &mut segments[i],
-                                    )?;
-                                    summary.processed +=
-                                        usize::from(disp0 == InputDisposition::Processed);
-                                    summary.dropped +=
-                                        usize::from(disp0 == InputDisposition::Dropped);
-                                    let tail_start = i + 1;
-                                    let compressed = (run_end - tail_start).saturating_sub(1);
-                                    let disp = self.input_batch_segment(
-                                        now,
-                                        Some(index),
-                                        &mut segments[run_end - 1],
-                                    )?;
-                                    summary.acks_compressed += compressed;
-                                    summary.processed += compressed
-                                        + usize::from(disp == InputDisposition::Processed);
-                                    summary.dropped +=
-                                        usize::from(disp == InputDisposition::Dropped);
-                                } else {
-                                    let compressed = run_end - i - 1;
-                                    let disp = self.input_batch_segment(
-                                        now,
-                                        Some(index),
-                                        &mut segments[run_end - 1],
-                                    )?;
-                                    summary.acks_compressed += compressed;
-                                    summary.processed += compressed
-                                        + usize::from(disp == InputDisposition::Processed);
-                                    summary.dropped +=
-                                        usize::from(disp == InputDisposition::Dropped);
+                                    let d0 = self.input_batch_segment(now, Some(index), &mut segments[i])?;
+                                    summary.processed += usize::from(d0 == InputDisposition::Processed);
+                                    summary.dropped += usize::from(d0 == InputDisposition::Dropped);
                                 }
+                                let compressed = (run_end - i - usize::from(may_sample)).saturating_sub(1);
+                                let d = self.input_batch_segment(now, Some(index), &mut segments[run_end - 1])?;
+                                summary.acks_compressed += compressed;
+                                summary.processed += compressed + usize::from(d == InputDisposition::Processed);
+                                summary.dropped += usize::from(d == InputDisposition::Dropped);
                                 i = run_end;
                                 continue;
                             }
                         }
 
-                        // --- CASE B: Per-Flow Software TCP GRO Data Coalescing ---
+                        // Case B: per-flow software TCP GRO data coalescing.
                         let max_segs = conn.batch_gro_max_segments();
                         let max_run_bytes = conn.batch_receive_window().min(65_535) as usize;
                         if max_segs >= 2
@@ -6023,9 +4493,7 @@ impl Endpoint {
                             && seg0.options.fast_open.is_none()
                             && Seq(seg0.header.sequence) == rcv_nxt
                             && snd_nxt.at_or_after(ack0)
-                            && ack0.at_or_after(
-                                snd_una.wrapping_add(0u32.wrapping_sub(max_snd_wnd)),
-                            )
+                            && ack0.at_or_after(snd_una.wrapping_add(0u32.wrapping_sub(max_snd_wnd)))
                             && let Some(ts0) = conn.batch_timestamps_ok(&seg0.options)
                         {
                             let seg_size = seg0.payload.len();
@@ -6040,25 +4508,13 @@ impl Endpoint {
                             let max_end = (i + max_segs).min(len);
                             let mut j = i + 1;
                             while j < max_end {
-                                let seg_ref = &segments[j];
-                                if seg_ref.ip != ip0
-                                    || seg_ref.tcp.len() < 20
-                                    || seg_ref.tcp[..4] != ports0
-                                    || seg_ref.metadata.timestamps != Default::default()
-                                    || seg_ref.metadata.tcp_segment_size.is_some()
-                                    || seg_ref.traffic_class & 3 == 3
-                                {
+                                let sr = &segments[j];
+                                if !Self::same_batch_flow(sr, ip0, ports0) {
                                     break;
                                 }
                                 let mut parsed_j = Err(wire::WireError::Truncated);
-                                pseudo.parse_into(
-                                    seg_ref.tcp,
-                                    seg_ref.metadata.tcp_checksum_verified,
-                                    &mut parsed_j,
-                                );
-                                let Ok(seg_j) = parsed_j else {
-                                    break;
-                                };
+                                pseudo.parse_into(sr.tcp, sr.metadata.tcp_checksum_verified, &mut parsed_j);
+                                let Ok(seg_j) = parsed_j else { break };
                                 let p_len = seg_j.payload.len();
                                 if p_len == 0
                                     || p_len > seg_size
@@ -6077,12 +4533,8 @@ impl Endpoint {
                                     break;
                                 }
                                 if let Some(prev_t) = prev_ts {
-                                    let Some((ts_j, echo_j)) = seg_j.options.timestamps else {
-                                        break;
-                                    };
-                                    if !Seq(ts_j).at_or_after(Seq(prev_t))
-                                        || Some(echo_j) != echo0
-                                    {
+                                    let Some((ts_j, echo_j)) = seg_j.options.timestamps else { break };
+                                    if !Seq(ts_j).at_or_after(Seq(prev_t)) || Some(echo_j) != echo0 {
                                         break;
                                     }
                                     prev_ts = Some(ts_j);
@@ -6098,20 +4550,11 @@ impl Endpoint {
                                 }
                             }
                             if run_segs >= 2 {
-                                let ts_first_last =
-                                    ts0.zip(prev_ts).map(|((first, _), last)| (first, last));
-                                let traffic_class = segments[i + run_segs - 1].traffic_class;
+                                let ts_first_last = ts0.zip(prev_ts).map(|((first, _), last)| (first, last));
+                                let tc = segments[i + run_segs - 1].traffic_class;
                                 if self.input_gro_run(
-                                    now,
-                                    index,
-                                    traffic_class,
-                                    &seg0,
-                                    seg_size,
-                                    &payloads[..run_segs],
-                                    total_bytes,
-                                    ts_first_last,
-                                    last_push,
-                                    &mut segments[i..i + run_segs],
+                                    now, index, tc, &seg0, seg_size, &payloads[..run_segs],
+                                    total_bytes, ts_first_last, last_push, &mut segments[i..i + run_segs],
                                 )? {
                                     summary.processed += run_segs;
                                     summary.gro_coalesced += run_segs - 1;
@@ -6125,10 +4568,8 @@ impl Endpoint {
             }
 
             let disp = self.input_batch_segment(now, predicted, &mut segments[i])?;
-            match disp {
-                InputDisposition::Processed => summary.processed += 1,
-                InputDisposition::Dropped => summary.dropped += 1,
-            }
+            summary.processed += usize::from(disp == InputDisposition::Processed);
+            summary.dropped += usize::from(disp == InputDisposition::Dropped);
             i += 1;
         }
         Ok(summary)
@@ -6150,8 +4591,7 @@ impl Endpoint {
     ) -> Result<bool, EndpointError> {
         let run_segs = payloads.len();
         let all_backed = run_segments.iter().all(|s| s.backing.is_some());
-        let none_backed = run_segments.iter().all(|s| s.backing.is_none());
-        if !all_backed && !none_backed {
+        if !all_backed && !run_segments.iter().all(|s| s.backing.is_none()) {
             return Ok(false);
         }
         if !self.fast_path_ensure_cold_input(index) {
@@ -6161,52 +4601,34 @@ impl Endpoint {
             endpoint.clock(now)?;
             let pressure = endpoint.budget.under_pressure();
             let total_frame_charge: u64 = if all_backed {
-                let mut sum = 0u64;
-                for s in run_segments.iter() {
-                    sum = sum.saturating_add(s.backing.as_ref().unwrap().truesize() as u64);
-                }
-                sum.saturating_add(
-                    (run_segs as u64) * (crate::rx_queue::RX_ENTRY_TRUESIZE as u64),
-                )
+                run_segments
+                    .iter()
+                    .fold(0u64, |s, seg| s.saturating_add(seg.backing.as_ref().unwrap().truesize() as u64))
+                    .saturating_add((run_segs as u64) * (crate::rx_queue::RX_ENTRY_TRUESIZE as u64))
             } else {
                 (total_bytes as u64) + (crate::rx_queue::RX_ENTRY_TRUESIZE as u64)
             };
             let own_low = || endpoint.config.buffer_memory().low;
-            let (room, low) = if !pressure
-                && total_frame_charge <= endpoint.budget.local_low_room(own_low) as u64
-            {
-                (usize::MAX, true)
-            } else {
-                // Under memory pressure or near the low watermark, defer to
-                // per-segment delivery so normal pruning/backpressure runs.
+            if pressure || total_frame_charge > endpoint.budget.local_low_room(own_low) as u64 {
                 return Ok(false);
-            };
+            }
             let slot = endpoint.slots[index].as_mut().unwrap();
-            slot.connection.receive_room = room;
-            slot.connection.receive_memory_low = low;
+            slot.connection.receive_room = usize::MAX;
+            slot.connection.receive_memory_low = true;
             slot.connection.hold_establishment = false;
-            slot.connection.memory_pressure = pressure;
+            slot.connection.memory_pressure = false;
             slot.received_dscp = Some(traffic_class >> 2);
 
             let mut scratch: [Option<RxFrame>; 32] = core::array::from_fn(|_| None);
-            let backed = if all_backed {
+            let backed = all_backed.then(|| {
                 for (dst, src) in scratch[..run_segs].iter_mut().zip(run_segments.iter_mut()) {
                     *dst = src.backing.take();
                 }
-                Some(&mut scratch[..run_segs])
-            } else {
-                None
-            };
+                &mut scratch[..run_segs]
+            });
             let committed = slot.connection.input_gro_run_in(
-                &mut endpoint.tx_pool,
-                now,
-                first_segment,
-                seg_size,
-                payloads,
-                total_bytes,
-                ts_first_last,
-                last_push,
-                backed,
+                &mut endpoint.tx_pool, now, first_segment, seg_size, payloads, total_bytes,
+                ts_first_last, last_push, backed,
             )?;
             if !committed {
                 if all_backed {
@@ -6217,15 +4639,11 @@ impl Endpoint {
                 return Ok(false);
             }
             if slot.connection.accepted_metadata
-                && slot
-                    .received_ipv4_options
-                    .as_ref()
-                    .is_none_or(|options| !options.is_empty())
+                && slot.received_ipv4_options.as_ref().is_none_or(|o| !o.is_empty())
             {
                 Self::save_ipv4_options(slot, Ipv4Options::default(), None);
             }
-            let charge = slot.connection.settle_receive_charge();
-            if let Some((old, new)) = charge {
+            if let Some((old, new)) = slot.connection.settle_receive_charge() {
                 endpoint.recharge(old, new);
             }
             endpoint.maybe_shrink_and_settle_tx_pool();
@@ -6241,69 +4659,16 @@ impl Endpoint {
         seg: &mut BatchSegment<'_>,
     ) -> Result<InputDisposition, EndpointError> {
         if let Some(index) = predicted {
-            let backing = if seg.backing.as_mut().is_some_and(|f| f.retain_slice(seg.tcp)) {
-                Some(&mut seg.backing)
-            } else {
-                None
-            };
-            #[cfg(debug_assertions)]
-            {
-                let at = seg.tcp.as_ptr() as usize;
-                self.ingress_bytes = backing.is_some().then_some(at..at + seg.tcp.len());
-            }
-            let result = self.input_predicted(
-                now,
-                index,
-                seg.traffic_class,
-                seg.tcp,
-                &seg.metadata,
-                backing,
+            return self.input_predicted_backed(
+                now, index, seg.traffic_class, seg.tcp, &seg.metadata, Some(&mut seg.backing),
             );
-            #[cfg(debug_assertions)]
-            {
-                self.ingress_bytes = None;
-            }
-            return result;
         }
         if let (IpAddr::V4(src), IpAddr::V4(dst)) = (seg.ip.source, seg.ip.destination) {
             return self.input_ipv4_tcp_with_hash(
-                now,
-                src,
-                dst,
-                seg.traffic_class,
-                seg.rss_hash,
-                seg.tcp,
-                Some(&mut seg.backing),
-                seg.metadata,
+                now, src, dst, seg.traffic_class, seg.rss_hash, seg.tcp, Some(&mut seg.backing), seg.metadata,
             );
         }
-        if let Some(mut owned) = seg.backing.take() {
-            if owned.retain_slice(seg.tcp) {
-                // SAFETY: `lent` serves this input alone and ends before `end_ingress`.
-                let lent = unsafe { self.lend_ingress(owned) };
-                let result = self.input_scoped(
-                    now,
-                    seg.ip,
-                    None,
-                    seg.traffic_class,
-                    Ipv4Options::default(),
-                    lent,
-                    seg.metadata,
-                );
-                seg.backing = self.end_ingress();
-                return result;
-            }
-            seg.backing = Some(owned);
-        }
-        self.input_scoped(
-            now,
-            seg.ip,
-            None,
-            seg.traffic_class,
-            Ipv4Options::default(),
-            seg.tcp,
-            seg.metadata,
-        )
+        self.input_scoped_backed(now, seg.ip, seg.traffic_class, seg.tcp, Some(&mut seg.backing), seg.metadata)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -6319,8 +4684,6 @@ impl Endpoint {
         self.input_scoped(now, ip, None, traffic_class, options, bytes, metadata)
     }
 
-    // Input whose tuple is scoped by `zone` (the arrival link of a scoped
-    // managed input; raw input is unscoped).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn input_scoped(
         &mut self,
@@ -6346,34 +4709,23 @@ impl Endpoint {
         //# parameter is unspecified, a passive OPEN will await an incoming
         //# connection request to any local IP address and then bind the local IP
         //# address of the connection to the particular address that is used.
-        let tuple = Tuple {
-            local: SocketAddr::new(ip.destination, segment.header.destination_port),
-            remote: SocketAddr::new(ip.source, segment.header.source_port),
+        let tuple = ScopedTuple {
+            tuple: Tuple {
+                local: SocketAddr::new(ip.destination, segment.header.destination_port),
+                remote: SocketAddr::new(ip.source, segment.header.source_port),
+            },
+            zone,
         };
-        let tuple = ScopedTuple { tuple, zone };
         let target = self.lookup(tuple);
-        self.input_admitted(
-            now,
-            ip,
-            tuple,
-            target,
-            traffic_class,
-            options,
-            route,
-            &segment,
-            metadata,
-        )
+        self.input_admitted(now, ip, tuple, target, traffic_class, options, route, &segment, metadata)
     }
 
-    // The table entry identifies this connection and is its scoped tuple.
-    // Look at that tuple only on branches that actually need the addresses.
     #[allow(clippy::too_many_arguments)]
     fn input_connection<const PREDICTED: bool>(
         &mut self,
         now: Instant,
         index: usize,
         traffic_class: u8,
-        // None denotes the option-free IPv4 path.
         received_options: Option<(&Ipv4Options, Option<&SourceRoute>)>,
         segment: &wire::Segment<'_>,
         metadata: Option<&crate::RxPacketMetadata>,
@@ -6414,16 +4766,10 @@ impl Endpoint {
         }
         self.clock(now)?;
         let slot = self.slots[index].as_ref().unwrap();
-        // A connection keeps its tuple only until its terminal reset is
-        // generated (`poll_transmit`), then is unmapped: Linux sends that
-        // reset from tcp_close itself (tcp_send_active_reset) and keeps
-        // nothing of the tuple after it.
         if slot.connection.reset_pending() {
             self.drop_segment(DropReason::TcpClose, slot.connection.scoped_tuple(), segment);
             return Ok(InputDisposition::Dropped);
         }
-        // Apply freshness to the same connection requests accepted by the
-        // passive factory, including SYN data and auxiliary control flags.
         //= https://www.rfc-editor.org/rfc/rfc6191#section-2
         //= reason=Only a SYN without ACK or RST to a TIME-WAIT connection reaches reopen_time_wait, whose reuse_syn freshness uses both the incoming sequence number and its Timestamps option when present. Reuse enabled versus disabled leaves results, state, resources, deadlines and emitted bytes identical in CLOSED, LISTEN, SYN-SENT, SYN-RECEIVED, ESTABLISHED, FIN-WAIT-1/2, CLOSE-WAIT, LAST-ACK and CLOSING across flag, checksum, timestamp and sequence variants.
         //# The following paragraphs summarize the processing of SYN segments
@@ -6449,51 +4795,25 @@ impl Endpoint {
         }
         let slot = self.slots[index].as_ref().unwrap();
         let authority = slot.receive_authority.filter(|_| {
-            !PREDICTED
-                && slot.connection.state() == State::SynSent
-                && segment.header.flags & (SYN | ACK | RST) == SYN
+            !PREDICTED && slot.connection.state() == State::SynSent && segment.header.flags & (SYN | ACK | RST) == SYN
         });
-        // An unaccepted child yet to join its listener's accept queue
-        // completes its handshake only if the queue has room.
         let hold = slot
             .listener
             .filter(|_| !slot.accepted_ready)
-            .is_some_and(|parent| {
-                self.listener(parent)
-                    .is_ok_and(|listener| listener.accept_queue_full())
-            });
-        let authorization = if let Some(id) = authority {
-            let tuple = slot.connection.scoped_tuple();
-            Some(self.crossing_syn_authorization(id, tuple, segment))
-        } else {
-            None
-        };
+            .is_some_and(|parent| self.listener(parent).is_ok_and(Listener::accept_queue_full));
+        let tuple = slot.connection.scoped_tuple();
+        let authorization = authority.map(|id| self.crossing_syn_authorization(id, tuple, segment));
         let slot = self.slots[index].as_mut().unwrap();
         let pressure = self.budget.under_pressure();
         let backing = backing.unwrap_or(&mut self.ingress);
-        // Only text schedules a frame. A backend frame keeps its truesize
-        // through trimming; a copied segment takes at most its payload length.
         if !segment.payload.is_empty() {
-            let frame_size = backing
-                .as_ref()
-                .map_or(segment.payload.len(), RxFrame::truesize);
-            // The charge is a u32 truesize or a byte slice length (at most
-            // isize::MAX). Adding the entry fits u64 even on a 32-bit host
-            // whose backend reports u32::MAX.
+            let frame_size = backing.as_ref().map_or(segment.payload.len(), RxFrame::truesize);
             let frame_charge = frame_size as u64 + crate::rx_queue::RX_ENTRY_TRUESIZE as u64;
             let own_low = || self.config.buffer_memory().low;
-            let (room, low) = if !pressure
-                && frame_charge <= self.budget.local_low_room(own_low) as u64
-            {
+            let (room, low) = if !pressure && frame_charge <= self.budget.local_low_room(own_low) as u64 {
                 (usize::MAX, true)
             } else {
-                Self::receive_budget(
-                    &self.budget,
-                    &self.config,
-                    &slot.connection,
-                    pressure,
-                    frame_size,
-                )
+                Self::receive_budget(&self.budget, &self.config, &slot.connection, pressure, frame_size)
             };
             slot.connection.receive_room = room;
             slot.connection.receive_memory_low = low;
@@ -6502,8 +4822,6 @@ impl Endpoint {
         slot.connection.memory_pressure = pressure;
         slot.received_dscp = Some(traffic_class >> 2);
         let backing = (!segment.payload.is_empty() && backing.is_some()).then_some(backing);
-        // Ingress admission checked these timestamps and any GRO size
-        // against the parsed segment before choosing an owner.
         let admitted = if let Some(metadata) = metadata {
             if authorization.is_none()
                 && !slot.connection.has_rx_timestamps
@@ -6512,25 +4830,13 @@ impl Endpoint {
             {
                 slot.connection
                     .input_backed_gro_in(
-                        &mut self.tx_pool,
-                        now,
-                        traffic_class,
-                        segment,
-                        metadata.tcp_segment_size,
-                        backing,
+                        &mut self.tx_pool, now, traffic_class, segment, metadata.tcp_segment_size, backing,
                     )
                     .map(|()| false)
             } else {
                 let tx_pool = &mut self.tx_pool;
                 slot.connection.with_input_lend(backing, |c| {
-                    c.input_validated_in(
-                        tx_pool,
-                        now,
-                        traffic_class,
-                        segment,
-                        metadata,
-                        authorization,
-                    )
+                    c.input_validated_in(tx_pool, now, traffic_class, segment, metadata, authorization)
                 })
             }
         } else {
@@ -6540,8 +4846,6 @@ impl Endpoint {
                 .map(|()| false)
         };
         let dropped = slot.connection.dropped.take();
-        // Every receive memory event starts in try_rmem_schedule's prune
-        // path. Skip touching `ConnectionCold` unless pruning actually ran.
         let events = if slot.connection.has_receive_events {
             slot.connection.has_receive_events = false;
             let counters = &mut slot.connection.cold.receive_events;
@@ -6559,19 +4863,12 @@ impl Endpoint {
         if slot.connection.accepted_metadata {
             if let Some((options, route)) = received_options {
                 Self::save_ipv4_options(slot, *options, route.copied());
-            } else if slot
-                .received_ipv4_options
-                .as_ref()
-                .is_none_or(|options| !options.is_empty())
-            {
+            } else if slot.received_ipv4_options.as_ref().is_none_or(|o| !o.is_empty()) {
                 Self::save_ipv4_options(slot, Ipv4Options::default(), None);
             }
         }
         slot.connection.hold_establishment = false;
-        // The data the input took into, or released from, the receive
-        // queue, as Linux charges an skb when it is queued.
         let charge = slot.connection.settle_receive_charge();
-        // Linux counts it at tcp_v4_syn_recv_sock's exit_overflow.
         let mut held = false;
         if let Some(reason) = dropped {
             let tuple = slot.connection.scoped_tuple();
@@ -6590,15 +4887,9 @@ impl Endpoint {
         }
         self.maybe_shrink_and_settle_tx_pool();
         self.refresh_in_turn(index, finish);
-        Ok(if held {
-            InputDisposition::Dropped
-        } else {
-            InputDisposition::Processed
-        })
+        Ok(if held { InputDisposition::Dropped } else { InputDisposition::Processed })
     }
 
-    // `input_scoped` of a segment `ingress_admission` admitted, for `tuple`,
-    // whose connection slot or TIME-WAIT record (if any) is `target`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn input_admitted(
         &mut self,
@@ -6616,13 +4907,7 @@ impl Endpoint {
         let zone = tuple.zone;
         if let Some(Target::Connection(index)) = target {
             return self.input_connection::<false>(
-                now,
-                index,
-                traffic_class,
-                Some((&options, route.as_ref())),
-                segment,
-                Some(&metadata),
-                None,
+                now, index, traffic_class, Some((&options, route.as_ref())), segment, Some(&metadata), None,
             );
         }
         self.clock(now)?;
@@ -6638,12 +4923,7 @@ impl Endpoint {
             if self.config.reuse_time_wait
                 && segment.header.flags & (SYN | ACK | RST) == SYN
                 && let Some(disposition) = self.reopen_time_wait(
-                    Target::TimeWait(index),
-                    tuple,
-                    traffic_class,
-                    options,
-                    segment,
-                    timestamps,
+                    Target::TimeWait(index), tuple, traffic_class, options, segment, timestamps,
                 )?
             {
                 return Ok(disposition);
@@ -6675,7 +4955,6 @@ impl Endpoint {
             //# formed for any arriving ACK-bearing segment.
             if segment.header.flags & ACK != 0 {
                 self.reset_for(ip, zone, segment, route);
-                // Linux's tcp_rcv_state_process returns TCP_FLAGS for it.
                 self.drop_segment(DropReason::TcpFlags, tuple, segment);
                 return Ok(InputDisposition::Processed);
             }
@@ -6693,63 +4972,77 @@ impl Endpoint {
                 self.drop_segment(refusal.reason(), tuple, segment);
                 return Ok(InputDisposition::Dropped);
             }
-            let record = self.listeners[listener.slot].as_ref().unwrap();
-            let application_timeout = record.application_timeout_us;
-            let handshake_retransmission_limit = record.handshake_retransmission_limit;
-            let buffer_capacities = record.buffer_capacities;
-            let buffer_locks = record.buffer_locks;
-            let rx_ranges = record.rx_timestamp_capacity;
             let iss = self.isn(tuple);
-            let mut connection = match self.new_connection_with_buffers(
-                tuple.tuple,
-                iss,
-                Some(segment),
-                buffer_capacities,
-                buffer_locks,
-                rx_ranges,
-                timestamps,
-            ) {
-                Ok(connection) => connection,
-                Err(Error::NoMemory) => {
-                    self.count_listen_drop(false);
-                    self.drop_segment(DropReason::MemoryRefused, tuple, segment);
-                    return Ok(InputDisposition::Dropped);
-                }
-                Err(error) => return Err(error.into()),
-            };
-            connection.set_handshake_retransmission_limit(handshake_retransmission_limit);
-            if let Err(error) = connection.set_application_timeout(application_timeout) {
-                self.recycle_connection(connection);
-                return Err(error.into());
-            }
-            match self.insert(connection, Some(listener), None) {
-                Ok(id) => {
-                    let slot = self.slots[id.slot].as_mut().unwrap();
-                    slot.received_dscp = Some(traffic_class >> 2);
-                    Self::save_ipv4_options(slot, options, route);
-                    return Ok(InputDisposition::Processed);
-                }
-                Err(EndpointError::LimitReached) => {
-                    self.count_listen_drop(false);
-                    self.drop_segment(DropReason::TcpConnectionLimit, tuple, segment);
-                    return Ok(InputDisposition::Dropped);
-                }
-                Err(error) => return Err(error),
-            }
+            return self.open_passive_child(
+                listener, None, tuple, iss, None, traffic_class, options, route, segment, timestamps,
+            );
         }
         self.reset_for(ip, zone, segment, route);
         self.drop_segment(DropReason::NoSocket, tuple, segment);
         Ok(InputDisposition::Dropped)
     }
 
-    // Record the discard of a received segment `bytes` (`ingress_admission`'s
-    // None).
+    #[allow(clippy::too_many_arguments)]
+    fn open_passive_child(
+        &mut self,
+        listener: ListenerId,
+        replaces: Option<Target>,
+        scoped: ScopedTuple,
+        iss: u32,
+        ts_offset: Option<u32>,
+        traffic_class: u8,
+        options: Ipv4Options,
+        route: Option<SourceRoute>,
+        syn: &wire::Segment<'_>,
+        timestamps: RxPacketTimestamps,
+    ) -> Result<InputDisposition, EndpointError> {
+        let r = self.listeners[listener.slot].as_ref().unwrap();
+        let (app_timeout, hs_limit, caps, locks, rx_ranges) = (
+            r.application_timeout_us,
+            r.handshake_retransmission_limit,
+            r.buffer_capacities,
+            r.buffer_locks,
+            r.rx_timestamp_capacity,
+        );
+        let mut connection = match self.new_connection_with_buffers(
+            scoped.tuple, iss, Some(syn), caps, locks, rx_ranges, timestamps,
+        ) {
+            Ok(c) => c,
+            Err(Error::NoMemory) => {
+                self.count_listen_drop(false);
+                self.drop_segment(DropReason::MemoryRefused, scoped, syn);
+                return Ok(InputDisposition::Dropped);
+            }
+            Err(e) => return Err(e.into()),
+        };
+        if let Some(offset) = ts_offset {
+            connection.set_timestamp_offset(offset);
+        }
+        connection.set_handshake_retransmission_limit(hs_limit);
+        if let Err(e) = connection.set_application_timeout(app_timeout) {
+            self.recycle_connection(connection);
+            return Err(e.into());
+        }
+        match self.insert(connection, Some(listener), replaces) {
+            Ok(id) => {
+                let slot = self.slots[id.slot].as_mut().unwrap();
+                slot.received_dscp = Some(traffic_class >> 2);
+                Self::save_ipv4_options(slot, options, route);
+                Ok(InputDisposition::Processed)
+            }
+            Err(EndpointError::LimitReached) if replaces.is_none() => {
+                self.count_listen_drop(false);
+                self.drop_segment(DropReason::TcpConnectionLimit, scoped, syn);
+                Ok(InputDisposition::Dropped)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     #[cold]
     #[inline(never)]
     fn drop_input<T>(&mut self, reason: DropReason, ip: IpMetadata, bytes: &[u8]) -> Option<T> {
-        self.drops.record(reason, self.now, bytes.len(), || {
-            received_subject(ip, bytes)
-        });
+        self.drops.record(reason, self.now, bytes.len(), || received_subject(ip, bytes));
         None
     }
 
@@ -6775,44 +5068,29 @@ impl Endpoint {
         segment: &wire::Segment<'_>,
     ) -> Result<InputDisposition, EndpointError> {
         self.clock(now)?;
-        let tuple = self.slots[index]
-            .as_ref()
-            .unwrap()
-            .connection
-            .scoped_tuple();
+        let tuple = self.slots[index].as_ref().unwrap().connection.scoped_tuple();
         self.drop_segment(DropReason::FastPathSyncPending, tuple, segment);
         Ok(InputDisposition::Dropped)
     }
 
-    // Record the discard of an admitted segment of `tuple`.
     #[cold]
     #[inline(never)]
-    fn drop_segment(
-        &mut self,
-        reason: DropReason,
-        tuple: ScopedTuple,
-        segment: &wire::Segment<'_>,
-    ) {
+    fn drop_segment(&mut self, reason: DropReason, tuple: ScopedTuple, segment: &wire::Segment<'_>) {
         let len = 20 + segment.raw_options.len() + segment.payload.len();
-        self.drops
-            .record(reason, self.now, len, || crate::DropSubject::Transport {
-                protocol: 6,
-                source: tuple.tuple.remote,
-                destination: tuple.tuple.local,
-            });
+        self.drops.record(reason, self.now, len, || crate::DropSubject::Transport {
+            protocol: 6,
+            source: tuple.tuple.remote,
+            destination: tuple.tuple.local,
+        });
     }
 
-    // A prediction counts only after comparing both addresses and ports to
-    // a live IPv4 table entry. SYN can need a new path (TIME-WAIT reuse).
     fn predicted_plain_input(
         &self,
         ip: IpMetadata,
         options: Option<&Ipv4Options>,
         bytes: &[u8],
     ) -> Option<usize> {
-        let (IpAddr::V4(local), IpAddr::V4(remote)) = (ip.destination, ip.source) else {
-            return None;
-        };
+        let (IpAddr::V4(local), IpAddr::V4(remote)) = (ip.destination, ip.source) else { return None };
         if options.is_some_and(|o| !o.is_empty()) {
             return None;
         }
@@ -6833,14 +5111,9 @@ impl Endpoint {
         self.tuples.predicted_ipv4(local, remote, wire_ports)
     }
 
-    // Tuple prediction compares both transport endpoints. The connection
-    // therefore supplies the incoming addresses for policy and diagnostics.
     fn predicted_addresses(&self, index: usize) -> IpMetadata {
         let ip = &self.slots[index].as_ref().unwrap().connection.ip;
-        IpMetadata {
-            source: ip.destination,
-            destination: ip.source,
-        }
+        IpMetadata { source: ip.destination, destination: ip.source }
     }
 
     fn input_predicted(
@@ -6856,38 +5129,23 @@ impl Endpoint {
             || metadata.timestamps.software.is_some()
             || metadata.timestamps.hardware.is_some())
         .then_some(metadata);
-        if let Some(metadata) = ancillary {
-            metadata
-                .timestamps
-                .validate(self.config.connection.timebase)?;
+        if let Some(m) = ancillary {
+            m.timestamps.validate(self.config.connection.timebase)?;
         }
-        // Tuple prediction already matched this destination against the
-        // socket. A fixed policy admitted that address at open; a callback
-        // can still change its decision while the socket is live.
         #[cfg(debug_assertions)]
         {
             let ip = self.predicted_addresses(index);
             debug_assert!(valid_address(ip.source) && valid_address(ip.destination));
-            debug_assert!(
-                !matches!(self.address_policy, AddressPolicy::Local(address) if address != ip.destination)
-            );
+            debug_assert!(!matches!(self.address_policy, AddressPolicy::Local(a) if a != ip.destination));
         }
         if let AddressPolicy::Callback(check) = &self.address_policy {
             let ip = self.predicted_addresses(index);
-            if !check(AddressValidation::Incoming {
-                source: ip.source,
-                destination: ip.destination,
-            }) {
+            if !check(AddressValidation::Incoming { source: ip.source, destination: ip.destination }) {
                 self.drop_input::<()>(DropReason::AddressPolicy, ip, bytes);
                 return Ok(InputDisposition::Dropped);
             }
         }
-        // The Internet checksum adds the addresses in either direction.
-        let pseudo = self.slots[index]
-            .as_ref()
-            .unwrap()
-            .connection
-            .pseudo_header();
+        let pseudo = self.slots[index].as_ref().unwrap().connection.pseudo_header();
         let mut parsed = Err(wire::WireError::Truncated);
         pseudo.parse_into(bytes, metadata.tcp_checksum_verified, &mut parsed);
         let Some(segment) = self.admit_segment(
@@ -6895,19 +5153,10 @@ impl Endpoint {
             bytes,
             ancillary,
             parsed.as_ref().map_err(|e| *e),
-        )?
-        else {
+        )? else {
             return Ok(InputDisposition::Dropped);
         };
-        self.input_connection::<true>(
-            now,
-            index,
-            traffic_class,
-            None,
-            segment,
-            ancillary,
-            backing,
-        )
+        self.input_connection::<true>(now, index, traffic_class, None, segment, ancillary, backing)
     }
 
     #[inline]
@@ -6920,8 +5169,8 @@ impl Endpoint {
     ) -> Result<Option<S>, EndpointError> {
         match parsed {
             Ok(segment) => {
-                if let Some(metadata) = metadata {
-                    metadata.validate_segment(segment.borrow())?;
+                if let Some(m) = metadata {
+                    m.validate_segment(segment.borrow())?;
                 }
                 Ok(Some(segment))
             }
@@ -6946,11 +5195,6 @@ impl Endpoint {
         self.drop_input::<()>(reason, ip, bytes);
     }
 
-    /// Non-constructing wire, address and received-route admission shared by
-    /// raw and managed input. A managed factory runs this before preparing
-    /// path authority, so input this Endpoint silently discards can neither
-    /// consume a provider transaction nor surface as an embedding error.
-    /// `Ok(None)` is the ordinary discard.
     pub(crate) fn ingress_admission<'a>(
         &mut self,
         ip: IpMetadata,
@@ -6959,12 +5203,8 @@ impl Endpoint {
         bytes: &'a [u8],
         metadata: crate::RxPacketMetadata,
     ) -> Result<Option<(Option<SourceRoute>, wire::Segment<'a>)>, EndpointError> {
-        metadata
-            .timestamps
-            .validate(self.config.connection.timebase)?;
+        metadata.timestamps.validate(self.config.connection.timebase)?;
         if !options.is_empty()
-            // Disabled IPv4 options refuse source routes only; RR, Timestamp
-            // and unknown options are retained as metadata (RFC 1122 3.2.1.8).
             && ((!self.config.ipv4_options_enabled && options.has_source_route())
                 || !ip.source.is_ipv4()
                 || !ip.destination.is_ipv4())
@@ -6981,9 +5221,6 @@ impl Endpoint {
         //# |  An incoming SYN with an invalid source address MUST be ignored
         //# |  either by TCP or by the IP layer [(MUST-63)] (see
         //# |  Section 3.2.1.3).
-
-        // Scoped to the required ingress-context policy; no subnet is inferred.
-        // Jumbo-link TCP is not supported by this endpoint profile.
         if bytes.len() > u16::MAX as usize {
             return Ok(self.drop_input(DropReason::PktTooBig, ip, bytes));
         }
@@ -6996,13 +5233,8 @@ impl Endpoint {
         //# |
         //# |  A TCP implementation MUST silently discard an incoming SYN segment
         //# |  that is addressed to a broadcast or multicast address [(MUST-57)].
-
-        // Scoped to the required ingress-context policy; no subnet is inferred.
         !valid_address(ip.destination)
             || ip.source.is_ipv4() != ip.destination.is_ipv4()
-            // Managed path authority needs a zone for an IPv6 link-local
-            // address (RFC 4007): input without its arrival link is
-            // unsupported here rather than an authority failure.
             || (self.managed_context.is_some()
                 && (unzoned_link_local(ip.source) || unzoned_link_local(ip.destination))
                 && zone.is_none())
@@ -7033,10 +5265,6 @@ impl Endpoint {
         Ok(Some((route, segment)))
     }
 
-    /// Non-constructing passive factory admission shared by the listener and
-    /// TIME-WAIT reuse factories and by the managed pre-check: backlog,
-    /// transport resources and, for reuse, the old record's reset/freshness
-    /// state. A failure is the ordinary silent discard.
     pub(crate) fn passive_room(
         &self,
         now: Instant,
@@ -7045,13 +5273,9 @@ impl Endpoint {
         tuple: ScopedTuple,
         syn: &wire::Segment<'_>,
     ) -> bool {
-        self.passive_refusal(now, target, listener, tuple, syn)
-            .is_none()
+        self.passive_refusal(now, target, listener, tuple, syn).is_none()
     }
 
-    // Why `passive_room` refuses a SYN. A SYN that may not reopen its
-    // TIME-WAIT connection is that connection's to answer and never reaches
-    // the listener's queue, as in Linux, so it is told apart first.
     fn passive_refusal(
         &self,
         now: Instant,
@@ -7060,30 +5284,19 @@ impl Endpoint {
         tuple: ScopedTuple,
         syn: &wire::Segment<'_>,
     ) -> Option<PassiveRefusal> {
+        let ts = self.new_connection_timestamps();
         let fresh = match target {
-            Some(Target::Connection(index)) => {
-                let slot = self.slots[index].as_ref().unwrap();
-                !slot.connection.reset_pending()
-                    && slot
-                        .connection
-                        .reuse_syn(now, syn, self.new_connection_timestamps())
+            Some(Target::Connection(i)) => {
+                let c = &self.slots[i].as_ref().unwrap().connection;
+                !c.reset_pending() && c.reuse_syn(now, syn, ts)
             }
-            Some(Target::TimeWait(index)) => {
-                self.time_wait
-                    .record(index)
-                    .reuse_syn(now, syn, self.new_connection_timestamps())
-            }
+            Some(Target::TimeWait(i)) => self.time_wait.record(i).reuse_syn(now, syn, ts),
             None => true,
         };
         if !fresh {
             return Some(PassiveRefusal::TimeWait);
         }
         let record = self.listeners[listener.slot].as_ref().unwrap();
-        // In Linux's order (tcp_conn_request): the SYN queue, which a SYN
-        // reopening a TIME-WAIT skips, then the accept queue. Without SYN
-        // cookies a full SYN queue drops the SYN, as Linux's does with
-        // tcp_syncookies=0 (TCPReqQFullDrop); Linux's default,
-        // tcp_syncookies=1, answers it with a cookie SYN-ACK instead.
         if target.is_none() && record.syn_queue_full() {
             return Some(PassiveRefusal::SynQueue);
         }
@@ -7097,35 +5310,17 @@ impl Endpoint {
                 Err(EndpointError::Connection(Error::NoMemory)) => Some(PassiveRefusal::Memory),
                 Err(_) => Some(PassiveRefusal::Invalid),
             },
-            Some(_) => self.room_for().err().map(|error| {
-                if error == Error::NoMemory.into() {
-                    PassiveRefusal::Memory
-                } else {
-                    PassiveRefusal::Resources
-                }
+            Some(_) => self.room_for().err().map(|e| {
+                if e == Error::NoMemory.into() { PassiveRefusal::Memory } else { PassiveRefusal::Resources }
             }),
         }
     }
 
-    // A SYN, or the last ACK of a handshake, a listener took and dropped
-    // (`listen_drops`), one refused for its full accept queue also an
-    // overflow (`listen_overflows`).
     fn count_listen_drop(&mut self, overflow: bool) {
         self.listen_overflows += u64::from(overflow);
         self.listen_drops += 1;
     }
 
-    // RFC 9293 section 3.6.1 MAY-2 is recorded as an exception: the new
-    // incarnation's ISN follows the old one's (reuse_iss), but the old
-    // TIME-WAIT ends when the new connection takes the tuple, as in Linux,
-    // and nothing returns to it if the SYN was an old duplicate.
-    //
-    // `None` leaves the SYN to the TIME-WAIT, which answers it as it does
-    // any SYN, with its challenge ACK: a SYN that is not fresh, or finds no
-    // listener. Linux does the same (tcp_timewait_state_process returns
-    // TCP_TW_ACK_OOW for the first, and tcp_v4_rcv's TCP_TW_SYN falls through
-    // to the timewait ACK for the second), where RFC 6191 drops the SYN
-    // silently; duvet/rfc6191-todos.toml records that exception.
     //= https://www.rfc-editor.org/rfc/rfc9293#section-3.6.1
     //# This algorithm for reducing TIME-WAIT is a Best
     //# Current Practice that SHOULD be implemented since Timestamp Options
@@ -7160,8 +5355,7 @@ impl Endpoint {
         syn: &wire::Segment<'_>,
         timestamps: RxPacketTimestamps,
     ) -> Result<Option<InputDisposition>, EndpointError> {
-        let tuple = scoped.tuple;
-        let Some(listener) = self.match_listener(tuple.local, scoped.zone) else {
+        let Some(listener) = self.match_listener(scoped.tuple.local, scoped.zone) else {
             return Ok(None);
         };
         match self.passive_refusal(self.now, Some(target), listener, scoped, syn) {
@@ -7174,73 +5368,30 @@ impl Endpoint {
             }
             None => {}
         }
-        // Past the SYN queue's bound, the child needs room of its own among
-        // the listener's children.
-        if self.listeners[listener.slot]
-            .as_mut()
-            .unwrap()
-            .children
-            .try_reserve(1)
-            .is_err()
-        {
+        if self.listeners[listener.slot].as_mut().unwrap().children.try_reserve(1).is_err() {
             self.count_listen_drop(false);
             self.drop_segment(DropReason::MemoryRefused, scoped, syn);
             return Ok(Some(InputDisposition::Dropped));
         }
-        let record = self.listeners[listener.slot].as_ref().unwrap();
-        let application_timeout = record.application_timeout_us;
-        let handshake_retransmission_limit = record.handshake_retransmission_limit;
-        let buffer_capacities = record.buffer_capacities;
-        let buffer_locks = record.buffer_locks;
-        let rx_ranges = record.rx_timestamp_capacity;
         let candidate = self.isn(scoped);
         let (iss, offset) = match target {
-            Target::Connection(index) => {
-                let old = &self.slots[index].as_ref().unwrap().connection;
+            Target::Connection(i) => {
+                let old = &self.slots[i].as_ref().unwrap().connection;
                 (old.reuse_iss(candidate), old.timestamp_offset())
             }
-            Target::TimeWait(index) => {
-                let old = self.time_wait.record(index);
+            Target::TimeWait(i) => {
+                let old = self.time_wait.record(i);
                 (old.reuse_iss(candidate), old.timestamp_offset)
             }
         };
-        // Allocate the entire bounded child before transferring tuple ownership.
-        // The old incarnation keeps TIME-WAIT until the child takes its tuple.
-        let mut connection = match self.new_connection_with_buffers(
-            tuple,
-            iss,
-            Some(syn),
-            buffer_capacities,
-            buffer_locks,
-            rx_ranges,
-            timestamps,
-        ) {
-            Ok(connection) => connection,
-            Err(Error::NoMemory) => {
-                self.count_listen_drop(false);
-                self.drop_segment(DropReason::MemoryRefused, scoped, syn);
-                return Ok(Some(InputDisposition::Dropped));
-            }
-            Err(error) => return Err(error.into()),
-        };
-        // Reuse keeps the old local virtual clock: peer PAWS must not see a
-        // random jump. Candidate failure leaves the old offset/timer untouched.
-        connection.set_timestamp_offset(offset);
-        connection.set_handshake_retransmission_limit(handshake_retransmission_limit);
-        if let Err(error) = connection.set_application_timeout(application_timeout) {
-            self.recycle_connection(connection);
-            return Err(error.into());
-        }
-        let id = self.insert(connection, Some(listener), Some(target))?;
-        let slot = self.slots[id.slot].as_mut().unwrap();
-        slot.received_dscp = Some(traffic_class >> 2);
-        // Input validated the route before selecting the TIME-WAIT reuse path.
-        let route = match tuple.remote.ip() {
+        let route = match scoped.tuple.remote.ip() {
             IpAddr::V4(source) => options.return_route(source),
             _ => None,
         };
-        Self::save_ipv4_options(slot, options, route);
-        Ok(Some(InputDisposition::Processed))
+        self.open_passive_child(
+            listener, Some(target), scoped, iss, Some(offset), traffic_class, options, route, syn, timestamps,
+        )
+        .map(Some)
     }
 
     #[inline]
@@ -7260,17 +5411,17 @@ impl Endpoint {
         })
     }
 
-    #[inline(never)]
-    fn prepare_write_metadata(
+    #[inline(always)]
+    fn prepare_write_room(
         &mut self,
         id: ConnectionId,
+        reserved: bool,
         len: usize,
         lowat: Option<u32>,
         timestamp: Option<TxTimestampRequest>,
         kind: SendWriteKind,
     ) -> Result<usize, EndpointError> {
         let index = id.slot;
-        let reserved = self.is_output_reserved(id);
         let defer_deadline = self.timer_turn == TimerTurn::Owner(id);
         let mut writer = self.write_slot(id)?;
         let connection = &mut writer.slot.connection;
@@ -7283,20 +5434,31 @@ impl Endpoint {
         }
         let accepted = writer.slot.connection.write_prefix(len, lowat, timestamp)?;
         let connection = &mut writer.slot.connection;
-        let room = if accepted == 0 || connection.send_storage_fits_in(writer.pool, accepted, kind)
-        {
+        if accepted == 0 || connection.send_storage_fits_in(writer.pool, accepted, kind) {
             if accepted != 0 {
                 connection.memory_released();
             }
             if writer.slot.memory_retry.is_some() && !connection.send_memory_throttled() {
                 writer.stop_wait(index);
             }
-            accepted
+            Ok(accepted)
         } else {
             drop(writer);
-            self.write_room_grow_slow(id, accepted, kind)?
-        };
-        Ok(room)
+            self.write_room_grow_slow(id, accepted, kind)
+        }
+    }
+
+    #[inline(never)]
+    fn prepare_write_metadata(
+        &mut self,
+        id: ConnectionId,
+        len: usize,
+        lowat: Option<u32>,
+        timestamp: Option<TxTimestampRequest>,
+        kind: SendWriteKind,
+    ) -> Result<usize, EndpointError> {
+        let reserved = self.is_output_reserved(id);
+        self.prepare_write_room(id, reserved, len, lowat, timestamp, kind)
     }
 
     #[cold]
@@ -7341,7 +5503,7 @@ impl Endpoint {
             self.wake_memory_waiters();
             writer = self.write_slot(id)?;
         }
-        if let Some(total) = grant.refused_total {
+        let approved = if let Some(total) = grant.refused_total {
             let memory = writer.budget.memory(writer.config.buffer_memory());
             writer.budget.attempted(total, writer.now, memory);
             if writer.budget.under_pressure() {
@@ -7350,19 +5512,16 @@ impl Endpoint {
                     .connection
                     .moderate_send_in(writer.pool, grant.approved);
             }
-            // Registration can visit other waiters after a group return.
             self.memory_throttled(index);
-            if self.budget.under_pressure() {
-                self.fast_path_check_memory_pressure();
-            }
-            Ok(grant.approved.min(accepted))
+            grant.approved.min(accepted)
         } else {
             writer.stop_wait(index);
-            if self.budget.under_pressure() {
-                self.fast_path_check_memory_pressure();
-            }
-            Ok(grant.approved)
+            grant.approved
+        };
+        if self.budget.under_pressure() {
+            self.fast_path_check_memory_pressure();
         }
+        Ok(approved)
     }
 
     #[cold]
@@ -7390,10 +5549,6 @@ impl Endpoint {
         }
     }
 
-    // What `connection`, charged `charge`, may add to the budget for its send
-    // storage, after Linux's __sk_mem_raise_allocated: a tuned direction at
-    // its floor and fair share may not pass the pressure threshold, and
-    // under pressure may not grow. Otherwise only the hard cap applies.
     fn send_growth_budget(
         config: &EndpointConfig,
         budget: &crate::memory::Budget,
@@ -7420,9 +5575,6 @@ impl Endpoint {
         Self::send_growth_budget(&self.config, &self.budget, connection, charge)
     }
 
-    // The budget's room for a connection's receive memory: Linux's
-    // __sk_mem_raise_allocated for SK_MEM_RECV, which grants a socket below
-    // tcp_rmem[0] whatever pressure.
     fn receive_budget(
         budget: &crate::memory::Budget,
         config: &EndpointConfig,
@@ -7431,9 +5583,6 @@ impl Endpoint {
         frame_size: usize,
     ) -> (usize, bool) {
         let forward = connection.receive_forward();
-        // Prepaid bytes remain available even if another owner filled the
-        // budget. Only a prune outside pressure can use the low watermark.
-        // An established ACK leaves its receive queue intact before text.
         if Connection::receive_frame_fits(forward, frame_size)
             && (pressure
                 || connection.state() == State::Established
@@ -7446,9 +5595,6 @@ impl Endpoint {
         let mut room = memory.high.saturating_sub(allocated);
         if !connection.receive_below_min() {
             let sockets = budget.sockets();
-            // A connection's charged storage is part of this endpoint's
-            // charge even in a shared group. Walk the socket's allocations
-            // only if this upper bound could reach its fair share.
             if budget.charged().saturating_mul(sockets) >= memory.high
                 && connection
                     .buffer_charge()
@@ -7462,13 +5608,9 @@ impl Endpoint {
                 };
             }
         }
-        // Its forward allocation is charged already: sk_rmem_schedule takes
-        // what sk_forward_alloc covers before __sk_mem_schedule.
         (room.saturating_add(forward), allocated < memory.low)
     }
 
-    // Counts what a connection's receive memory rules did, and records the
-    // out-of-order frames a prune dropped.
     #[cold]
     #[inline(never)]
     fn receive_memory_events(
@@ -7491,22 +5633,9 @@ impl Endpoint {
         }
     }
 
-    // A write of the connection at `index` found its storage growth refused.
-    // Besides the wakes that returns bring (`wake_memory_waiters`), it looks
-    // again after a random delay, as Linux's sk_stream_wait_memory sleeps a
-    // writer whose send buffer has room but whose memory was refused at
-    // most vm_wait before it retries: what decides its growth also changes
-    // without a return to wake it (the group's connections and thresholds,
-    // another member's return still held in its reserve), and a wake may
-    // come late. The first refusal arms it; later ones keep that deadline.
     fn memory_throttled(&mut self, index: usize) {
         self.memory_throttled_writes += 1;
         self.memory_refused_growths += 1;
-        // A member of shared buffer memory flags its waiters for the others
-        // to wake it, then looks for memory they returned meanwhile and
-        // wakes its other waiters with it. Not this one: its write, under
-        // way, takes what its storage holds, and a wake now would let the
-        // write grow with no budget; it looks again at its retry.
         self.memory_waiters.remove(index);
         self.budget.set_waiting(true);
         if self.budget.poll_returns() {
@@ -7516,9 +5645,7 @@ impl Endpoint {
         self.budget.set_waiting(true);
         if self.slots[index].as_ref().unwrap().memory_retry.is_none() {
             let retry = self.now.saturating_add(self.memory_retry_delay());
-            let slot = self.slots[index].as_mut().unwrap();
-            slot.memory_retry = Some(retry);
-            // A write refused whole refreshes nothing.
+            self.slots[index].as_mut().unwrap().memory_retry = Some(retry);
             let reserved = self.slot_output_reserved(index);
             let slot = self.slots[index].as_ref().unwrap();
             self.timer_turn
@@ -7526,23 +5653,6 @@ impl Endpoint {
         }
     }
 
-    // Memory came back to the budget: wake the connections whose writes
-    // were refused, oldest first, each to try its growth again with its next
-    // write (sk_stream_wait_memory's writer retrying sk_wmem_schedule), while
-    // the growth that write needs to take a byte fits (`send_growth_fit`),
-    // each counted against the room, so that one return wakes no more
-    // writers than it can feed. A woken connection is writable if
-    // `stream_writable` holds (Linux's sk_stream_write_space test); one
-    // whose write is refused again (others took the memory meanwhile)
-    // waits at the end. Linux wakes no writer on another socket's return
-    // (its writers retry after vm_wait, `memory_throttled`); ntcp's returns
-    // wake them so that memory one connection frees reaches another at once.
-    // A connection whose growth does not fit (no room under the cap, less
-    // than it needs, or pressure holding it to its fair share) is not woken:
-    // its Writable would only bring the same refusal, which an
-    // edge-triggered writer would retry at once. It ends the wake and moves
-    // to the end, so that it holds up no other and a wake visits the
-    // connections it wakes and one more.
     fn wake_memory_waiters(&mut self) {
         let mut spent = 0usize;
         loop {
@@ -7551,7 +5661,6 @@ impl Endpoint {
                 break;
             };
             self.memory_waiters.remove(index);
-            // Reclaim takes a connection off the list.
             let connection = &self.slots[index].as_ref().unwrap().connection;
             let Some(growth) = self.send_growth_fit(connection, spent) else {
                 self.memory_waiters.push(index);
@@ -7565,10 +5674,6 @@ impl Endpoint {
         }
     }
 
-    // The bytes the next write of `connection` must grow its storage by to
-    // take any (`Connection::send_next_growth`, as the storage is now), if
-    // they fit what it may add (`send_growth_room`) less `spent`, taken by
-    // the writers a wake woke before it: then that write takes bytes.
     fn send_growth_fit(&self, connection: &Connection, spent: usize) -> Option<usize> {
         let fair_share = connection
             .buffer_charge()
@@ -7581,15 +5686,8 @@ impl Endpoint {
             .filter(|&growth| growth <= room)
     }
 
-    // The waiter at `index` reached its retry (`memory_throttled`): as
-    // sk_stream_wait_memory returns after vm_wait for tcp_sendmsg to try
-    // sk_wmem_schedule again, it is woken if its growth fits now
-    // (`send_growth_fit`), and otherwise waits another random delay, with
-    // no event: a blocking Linux writer's retry raises no poll edge either.
-    // Its caller refreshes it.
     fn retry_memory(&mut self, index: usize) {
-        let slot = self.slots[index].as_ref().unwrap();
-        let connection = &slot.connection;
+        let connection = &self.slots[index].as_ref().unwrap().connection;
         if self.send_growth_fit(connection, 0).is_none() {
             let retry = self.now.saturating_add(self.memory_retry_delay());
             self.slots[index].as_mut().unwrap().memory_retry = Some(retry);
@@ -7603,7 +5701,6 @@ impl Endpoint {
             .memory_released();
     }
 
-    // The connection at `index` waits for memory no more.
     fn stop_memory_wait(&mut self, index: usize) {
         Self::clear_memory_wait(
             self.slots[index].as_mut(),
@@ -7632,8 +5729,6 @@ impl Endpoint {
         }
     }
 
-    // Linux's vm_wait, get_random_u32_below(HZ / 5) + 2 jiffies: with HZ
-    // 1000, 2 to 201 ms.
     fn memory_retry_delay(&mut self) -> Instant {
         use core::hash::Hasher;
         self.memory_retry_draws += 1;
@@ -7644,15 +5739,6 @@ impl Endpoint {
         self.config.connection.timebase.ticks_from_us(ms * 1000)
     }
 
-    /// Admit an immutable payload prefix without copying its bytes. The caller
-    /// owns the backing allocation's budget; the endpoint charges its bounded
-    /// queued-byte and range metadata. Partial ACKs retain the unacknowledged
-    /// range. Backend clones can outlive ACK or connection termination.
-    /// A payload that continues the last one queued (`Payload::join`) extends
-    /// its span. Any other takes a span of its own, and is refused with
-    /// `InvalidArgument` while the connection holds MAX_SHARED_SEGMENTS, as
-    /// Linux refuses more than UIO_MAXIOV buffers with EINVAL; ACKs free
-    /// spans.
     pub fn write_shared(
         &mut self,
         id: ConnectionId,
@@ -7662,19 +5748,14 @@ impl Endpoint {
         lowat: Option<u32>,
     ) -> Result<usize, EndpointError> {
         self.with_owner_turn(id, |endpoint, finish| {
-            // A span the connection may not take grows nothing.
-            if !payload.is_empty()
-                && !endpoint
-                    .slot(id)?
-                    .connection
-                    .admits_shared(&payload, Self::MAX_SHARED_SEGMENTS)
-            {
-                return Err(Error::InvalidArgument.into());
-            }
             let new_entries = if payload.is_empty() {
                 0
             } else {
-                endpoint.slot(id)?.connection.needed_entries_for_shared(&payload)
+                let conn = &endpoint.slot(id)?.connection;
+                if !conn.admits_shared(&payload, Self::MAX_SHARED_SEGMENTS) {
+                    return Err(Error::InvalidArgument.into());
+                }
+                conn.needed_entries_for_shared(&payload)
             };
             let room = endpoint.prepare_write_metadata(
                 id,
@@ -7741,8 +5822,6 @@ impl Endpoint {
         Ok(self.fast_path_live_send_progress(id.slot, cold))
     }
 
-    /// Configured send buffer capacity of one connection, without sampling
-    /// the rest of `transport_info`.
     pub fn send_capacity(&self, id: ConnectionId) -> Result<usize, EndpointError> {
         Ok(self.slot(id)?.connection.send_capacity())
     }
@@ -7794,46 +5873,19 @@ impl Endpoint {
         Ok(())
     }
 
-    /// Check byte and timestamp admission before consuming an external source.
-    /// The caller must not mutate the endpoint between this check and its write.
-    /// The room is what a write takes if its storage can grow; a write whose
-    /// growth the buffer budget refuses takes what the storage holds.
     pub fn check_write_admission(
         &self,
         id: ConnectionId,
         lowat: Option<u32>,
         request: TxTimestampRequest,
     ) -> Result<usize, EndpointError> {
-        Ok(self
-            .slot(id)?
-            .connection
-            .check_write_admission(lowat, request)?)
+        Ok(self.slot(id)?.connection.check_write_admission(lowat, request)?)
     }
 
-    /// Whether connection `id` is writable as Linux's tcp_poll reports
-    /// EPOLLOUT, `__sk_stream_is_writeable(sk, 1)`, with the send usage
-    /// (`TransportInfo::send_used`) as sk_wmem_queued and the send space
-    /// (`TransportInfo::send_space`) as sk_sndbuf: free space of at least
-    /// half the usage, usage below the space and, for a notsent low-water
-    /// mark `lowat` (TCP_NOTSENT_LOWAT; None or u32::MAX for none), fewer
-    /// than `lowat / 2` bytes unsent. Writes are admitted up to the space,
-    /// and up to `lowat` unsent, beyond what this reports. Whether memory to
-    /// store more is there is not asked: a write whose storage growth the
-    /// buffer budget refuses finds WouldBlock, and the connection's next
-    /// event after memory comes back lets it try again. The connection's
-    /// state is not asked either.
-    pub fn stream_writable(
-        &self,
-        id: ConnectionId,
-        lowat: Option<u32>,
-    ) -> Result<bool, EndpointError> {
+    pub fn stream_writable(&self, id: ConnectionId, lowat: Option<u32>) -> Result<bool, EndpointError> {
         Ok(self.slot(id)?.connection.stream_writable(lowat))
     }
 
-    /// Whether a write to connection `id` with `request` is admitted at
-    /// least one octet (`check_write_admission`) and the connection is
-    /// writable (`stream_writable`), in one look: false for a handle that
-    /// is not live, as both are then errors.
     pub fn writable(
         &self,
         id: ConnectionId,
@@ -7852,10 +5904,6 @@ impl Endpoint {
         Ok(writable)
     }
 
-    /// Prepare bookkeeping for at most `capacity` bytes before consuming an
-    /// external producer. No bytes or timestamp requests are committed here.
-    /// Keep exclusive transaction ownership until the corresponding write;
-    /// another intervening write can consume the checked byte/phase credit.
     pub fn prepare_write_admission(
         &mut self,
         id: ConnectionId,
@@ -7891,7 +5939,6 @@ impl Endpoint {
                 }
                 endpoint.settle_tx_pool_charge();
             }
-            // Storage refused for memory admits what the allocated storage holds.
             match count.min(approved) {
                 0 => Err(Error::WouldBlock.into()),
                 count => Ok(count),
@@ -7989,51 +6036,15 @@ impl Endpoint {
             |endpoint, finish| {
                 let index = id.slot;
                 let reserved = endpoint.is_output_reserved(id);
-                let defer_deadline = endpoint.timer_turn == TimerTurn::Owner(id);
-                let mut writer = endpoint.write_slot(id).map_err(E::from)?;
-                let checked = check(StreamState {
-                    connection: &writer.slot.connection,
-                    pool: writer.pool,
-                })?;
+                let checked = check(endpoint.stream_state(id).map_err(E::from)?)?;
                 let len = copy.bytes.len();
                 if inspect_empty_only && len == 0 {
                     return Ok((checked, 0));
                 }
-                let connection = &mut writer.slot.connection;
-                if reserved {
-                    connection.forget_reserved_undo();
-                } else if !connection.at_time(writer.now) {
-                    drop(writer);
-                    endpoint
-                        .write_room_advance_clock_slow(id, defer_deadline)
-                        .map_err(E::from)?;
-                    writer = endpoint.write_slot(id).map_err(E::from)?;
-                }
-                let accepted = writer
-                    .slot
-                    .connection
-                    .write_prefix(len, lowat, timestamp)
-                    .map_err(EndpointError::from)
+                let room = endpoint
+                    .prepare_write_room(id, reserved, len, lowat, timestamp, SendWriteKind::Copy)
                     .map_err(E::from)?;
-                let connection = &mut writer.slot.connection;
-                let room = if accepted == 0
-                    || connection.send_storage_fits_in(writer.pool, accepted, SendWriteKind::Copy)
-                {
-                    if accepted != 0 {
-                        connection.memory_released();
-                    }
-                    if writer.slot.memory_retry.is_some() && !connection.send_memory_throttled() {
-                        writer.stop_wait(index);
-                    }
-                    accepted
-                } else {
-                    drop(writer);
-                    let approved = endpoint
-                        .write_room_grow_slow(id, accepted, SendWriteKind::Copy)
-                        .map_err(E::from)?;
-                    writer = endpoint.write_slot(id).map_err(E::from)?;
-                    approved
-                };
+                let mut writer = endpoint.write_slot(id).map_err(E::from)?;
                 let result = writer.slot.connection.write_prepared_in(
                     writer.pool,
                     copy.bytes,
@@ -8062,9 +6073,6 @@ impl Endpoint {
                 }
                 let count = result.map_err(EndpointError::from).map_err(E::from)?;
                 let slot = writer.slot;
-                // Appending to a synchronized stream leaves new unsent bytes. It
-                // changes the write timers and can free a memory-waiting writer,
-                // but cannot advance SND.UNA or the managed path's delivery.
                 if count != 0
                     && !reserved
                     && slot.mapped
@@ -8270,40 +6278,14 @@ impl Endpoint {
                 .connection
                 .write_urgent_prepared_in(&mut endpoint.tx_pool, bytes, room);
             endpoint.settle_tx_pool_charge();
-            let count = match result {
-                Ok(count) => {
-                    if count < room
-                        && endpoint.slots[index]
-                            .as_ref()
-                            .unwrap()
-                            .connection
-                            .send_memory_throttled()
-                        && endpoint.slots[index].as_ref().unwrap().memory_retry.is_none()
-                    {
-                        endpoint.memory_throttled(index);
-                    }
-                    count
-                }
-                Err(err) => {
-                    if err == Error::WouldBlock
-                        && endpoint.slots[index]
-                            .as_ref()
-                            .unwrap()
-                            .connection
-                            .send_memory_throttled()
-                        && endpoint.slots[index].as_ref().unwrap().memory_retry.is_none()
-                    {
-                        endpoint.memory_throttled(index);
-                    }
-                    return Err(err.into());
-                }
-            };
+            if result == Err(Error::WouldBlock) || result.is_ok_and(|count| count < room) {
+                endpoint.write_room_post_copy_slow(id, false, false, true);
+            }
+            let count = result?;
             endpoint.refresh_in_turn(index, finish);
             Ok(count)
         })
     }
-    // Inspect accepted contiguous bytes without consuming receive credit or
-    // scheduling output. Terminal eligibility matches read_terminal.
     pub fn peek(&self, id: ConnectionId, out: &mut [u8]) -> Result<usize, EndpointError> {
         Ok(self.slot(id)?.connection.peek(out)?)
     }
@@ -8311,8 +6293,34 @@ impl Endpoint {
         Ok(self.slot(id)?.connection.peek_terminal(out)?)
     }
 
-    /// Inspect and read a live stream with a single handle lookup. The
-    /// returned state and timestamps describe the bytes before consumption.
+    #[inline(always)]
+    fn read_slot_with_state<R>(
+        &mut self,
+        id: ConnectionId,
+        mut read: R,
+        run: impl FnOnce(&mut Slot, Instant, bool, &mut Option<ReadUpdate>) -> Result<R, EndpointError>,
+        classify: impl FnOnce(&R) -> (bool, bool),
+    ) -> Result<R, EndpointError> {
+        self.with_owner_turn(
+            id,
+            #[inline(always)]
+            |endpoint, finish| {
+                let reserved = endpoint.has_output_reservations() && endpoint.is_output_reserved(id);
+                let now = endpoint.now;
+                let slot = id.retained_slot_mut(&mut endpoint.slots)?;
+                if slot.released {
+                    return Err(EndpointError::InvalidHandle);
+                }
+                let mut update = None;
+                read = run(slot, now, reserved, &mut update)?;
+                let (idle_return, failed) = classify(&read);
+                ReadUpdate::finish_read(endpoint, id.slot, idle_return, failed, update, finish);
+                Ok(())
+            },
+        )?;
+        Ok(read)
+    }
+
     #[inline(always)]
     pub fn read_with_state(
         &mut self,
@@ -8320,31 +6328,18 @@ impl Endpoint {
         out: &mut [u8],
         timestamps: Option<&mut Option<RxReadTimestamps>>,
     ) -> Result<StreamRead, EndpointError> {
-        // Keep the transfer in its destination while the owner turn finishes.
-        let mut read = StreamRead::Empty;
-        self.with_owner_turn(
+        self.read_slot_with_state(
             id,
+            StreamRead::Empty,
             #[inline(always)]
-            |endpoint, finish| {
-                let reserved = endpoint.has_output_reservations() && endpoint.is_output_reserved(id);
-                let now = endpoint.now;
-                let slot = id.retained_slot_mut(&mut endpoint.slots)?;
-                if slot.released {
-                    return Err(EndpointError::InvalidHandle);
-                }
-                let mut update = None;
-                read = slot.read_with_state(now, reserved, out, timestamps, &mut update)?;
-                ReadUpdate::finish(endpoint, id.slot, &read, update, finish);
-                Ok(())
-            },
-        )?;
-        Ok(read)
+            |slot, now, reserved, update| slot.read_with_state(now, reserved, out, timestamps, update),
+            |read| (
+                matches!(read, StreamRead::Connecting | StreamRead::Empty),
+                matches!(read, StreamRead::Read { result: Err(_), .. }),
+            ),
+        )
     }
 
-    /// Zero-copy counterpart of [`Endpoint::read_with_state`]: pops up to
-    /// `out.len()` backed `RxFrame`s directly from the receive queue, updating
-    /// `received_read`, advertised window, and scheduler state identically to
-    /// `read_with_state`.
     #[inline(always)]
     pub fn read_frames_with_state(
         &mut self,
@@ -8352,24 +6347,18 @@ impl Endpoint {
         out: &mut [Option<RxFrame>],
         timestamps: Option<&mut Option<RxReadTimestamps>>,
     ) -> Result<StreamReadFrames, EndpointError> {
-        let mut read = StreamReadFrames::Empty;
-        self.with_owner_turn(
+        self.read_slot_with_state(
             id,
+            StreamReadFrames::Empty,
             #[inline(always)]
-            |endpoint, finish| {
-                let reserved = endpoint.has_output_reservations() && endpoint.is_output_reserved(id);
-                let now = endpoint.now;
-                let slot = id.retained_slot_mut(&mut endpoint.slots)?;
-                if slot.released {
-                    return Err(EndpointError::InvalidHandle);
-                }
-                let mut update = None;
-                read = slot.read_frames_with_state(now, reserved, out, timestamps, &mut update)?;
-                ReadUpdate::finish_frames(endpoint, id.slot, &read, update, finish);
-                Ok(())
+            |slot, now, reserved, update| {
+                slot.read_frames_with_state(now, reserved, out, timestamps, update)
             },
-        )?;
-        Ok(read)
+            |read| (
+                matches!(read, StreamReadFrames::Connecting | StreamReadFrames::Empty),
+                matches!(read, StreamReadFrames::Read { result: Err(_), .. }),
+            ),
+        )
     }
 
     #[inline]
@@ -8661,6 +6650,24 @@ impl Endpoint {
         Ok(())
     }
 
+    fn apply_slot_first_hop_mtu(
+        &mut self,
+        index: usize,
+        now: Instant,
+        mtu: u32,
+    ) -> Result<(), EndpointError> {
+        let reserved = self.slot_output_reserved(index);
+        if let Some(slot) = &mut self.slots[index] {
+            if reserved {
+                slot.connection.set_reserved_first_hop_mtu(now, mtu)?;
+            } else {
+                slot.connection.set_first_hop_mtu(now, mtu)?;
+            }
+            self.refresh(index);
+        }
+        Ok(())
+    }
+
     pub fn set_first_hop_mtu(
         &mut self,
         now: Instant,
@@ -8670,15 +6677,7 @@ impl Endpoint {
         self.slot(id)?.connection.validate_first_hop_mtu(now, mtu)?;
         self.clock(now)?;
         self.fast_path_drop_slot_egress(id.slot);
-        if self.is_output_reserved(id) {
-            self.slot_mut(id)?
-                .connection
-                .set_reserved_first_hop_mtu(now, mtu)?;
-        } else {
-            self.slot_mut(id)?.connection.set_first_hop_mtu(now, mtu)?;
-        }
-        self.refresh(id.slot);
-        Ok(())
+        self.apply_slot_first_hop_mtu(id.slot, now, mtu)
     }
 
     pub fn set_endpoint_first_hop_mtu(
@@ -8702,26 +6701,14 @@ impl Endpoint {
         if template.validate(true).is_err() && template.validate(false).is_err() {
             return Err(Error::InvalidArgument.into());
         }
-        // Validate the whole occupied set before any clock/path mutation. This
-        // includes passive children and closed slots retained for final RSTs.
         for slot in self.slots.iter().flatten() {
             slot.connection.validate_first_hop_mtu(now, mtu)?;
         }
         self.clock(now)?;
         self.fast_path_invalidate_all();
         for index in 0..self.slots.len() {
-            let reserved = self.slot_output_reserved(index);
-            if let Some(slot) = &mut self.slots[index] {
-                if reserved {
-                    slot.connection.set_reserved_first_hop_mtu(now, mtu)?;
-                } else {
-                    slot.connection.set_first_hop_mtu(now, mtu)?;
-                }
-                self.refresh(index);
-            }
+            self.apply_slot_first_hop_mtu(index, now, mtu)?;
         }
-        // This template also supplies the stateless reply budget. Do not change
-        // MSS/scratch/send limits: a link increase never grows allocations.
         self.config.connection.pmtud.as_mut().unwrap().first_hop_mtu = mtu;
         Ok(())
     }
@@ -8757,11 +6744,11 @@ impl Endpoint {
         id: ListenerId,
         mss: Option<u16>,
     ) -> Result<(), EndpointError> {
-        self.listener(id)?;
         if mss == Some(0) {
+            self.listener(id)?;
             return Err(Error::InvalidArgument.into());
         }
-        self.listeners[id.slot].as_mut().unwrap().user_mss = mss;
+        self.listener_mut(id)?.user_mss = mss;
         Ok(())
     }
 
@@ -8842,11 +6829,7 @@ impl Endpoint {
         id: ListenerId,
         limit: Option<NonZeroU8>,
     ) -> Result<(), EndpointError> {
-        self.listener(id)?;
-        self.listeners[id.slot]
-            .as_mut()
-            .unwrap()
-            .handshake_retransmission_limit = limit;
+        self.listener_mut(id)?.handshake_retransmission_limit = limit;
         Ok(())
     }
 
@@ -8867,10 +6850,7 @@ impl Endpoint {
             return Err(Error::InvalidArgument.into());
         }
         self.timer_in_reach(timeout_us.unwrap_or(0))?;
-        self.listeners[id.slot]
-            .as_mut()
-            .unwrap()
-            .application_timeout_us = timeout_us;
+        self.listener_mut(id)?.application_timeout_us = timeout_us;
         Ok(())
     }
 
@@ -9160,97 +7140,33 @@ impl Endpoint {
         None
     }
 
-    /// Stateless replies discarded because even their form without the
-    /// optional timestamp echo could not fit the path they leave on: each is
-    /// dropped once, never retried. For administrative reporting.
     pub fn oversized_control_replies(&self) -> u64 {
         self.oversized_control
     }
-
-    /// Stateless replies to a link-local peer dropped because the link they
-    /// arrived on, the only one they may leave on, was removed or replaced
-    /// before they drained (`count_undeliverable_reply`): each is dropped
-    /// once, never sent on another link. For administrative reporting.
     pub fn undeliverable_control_replies(&self) -> u64 {
         self.undeliverable_control
     }
-
-    /// What a listener dropped because its accept queue was full, as Linux
-    /// counts LINUX_MIB_LISTENOVERFLOWS: a SYN (tcp_conn_request), and the
-    /// last ACK of a handshake, whose child stays half-open
-    /// (tcp_v4_syn_recv_sock), counted again for each such ACK the peer
-    /// sends. A SYN its full SYN queue refuses is not counted, even when
-    /// the accept queue is full too, as Linux checks the SYN queue first.
-    /// For administrative reporting.
     pub fn listen_overflows(&self) -> u64 {
         self.listen_overflows
     }
-
-    /// Every segment and reply this Endpoint discarded, by reason, as Linux
-    /// names each kfree_skb_reason: received segments it refused or whose
-    /// content it did not take (a connection's sequence, PAWS, window and
-    /// flag checks among them, as Linux's tcp_validate_incoming and
-    /// tcp_data_queue drop), and output it prepared and then discarded.
-    /// `checksum_errors` is `TcpCsum`; `listen_drops` is the sum of
-    /// `TcpListenOverflow`, `TcpSynQueueOverflow`, `TcpConnectionLimit`,
-    /// `MemoryRefused` and the listener's share of `IpOutnoroutes`.
     pub fn drop_counts(&self) -> crate::DropCounts {
         self.drops.counts()
     }
-
-    /// This Endpoint's discard counts and feed (`DropRecorder::set_feed`,
-    /// `DropRecorder::take_event`), and whether an error the last call
-    /// returned was recorded (`DropRecorder::take_error_recorded`).
     pub fn drops_mut(&mut self) -> &mut crate::DropRecorder {
         &mut self.drops
     }
-
     pub fn drops(&self) -> &crate::DropRecorder {
         &self.drops
     }
-
-    /// Segments discarded because their TCP checksum was wrong (RFC 9293
-    /// MUST-3), as Linux counts TCP_MIB_CSUMERRORS (Tcp InCsumErrors) in
-    /// tcp_v4_rcv and tcp_v6_rcv. For administrative reporting.
     pub fn checksum_errors(&self) -> u64 {
         self.checksum_errors
     }
-
-    /// What a listener dropped for lack of room, as Linux counts
-    /// LINUX_MIB_LISTENDROPS (tcp_listendrop): `listen_overflows`, SYNs its
-    /// full SYN queue refuses (with tcp_syncookies=0, as ntcp has no SYN
-    /// cookies; Linux also counts them in TCPReqQFullDrop), and SYNs
-    /// refused for want of a connection slot (`max_connections`) or buffer
-    /// budget (`max_buffer_bytes`), whose connection could not be
-    /// allocated, or that a managed path provider found no path to answer.
-    /// A SYN that may not reopen its TIME-WAIT connection is that
-    /// connection's to drop and is not counted. For administrative
-    /// reporting.
     pub fn listen_drops(&self) -> u64 {
         self.listen_drops
     }
-
-    /// Writes that took fewer bytes than they offered, or none
-    /// (WouldBlock), because the buffer budget (`max_buffer_bytes`) or the
-    /// allocator refused their send storage, not because the send buffer
-    /// was full: where Linux's tcp_sendmsg finds sk_wmem_schedule fail and
-    /// waits in sk_stream_wait_memory, which has no MIB counter. Its writes
-    /// then take no more than its storage holds until memory comes back to
-    /// the budget (a connection's storage released, reclaimed or shrunk),
-    /// enough for the storage growth its next write needs to take a byte,
-    /// which raises its writable event if it is `stream_writable`, or a
-    /// write's own growth succeeds; whether it is `stream_writable` does
-    /// not depend on memory.
     pub fn memory_throttled_writes(&self) -> u64 {
         self.memory_throttled_writes
     }
-
-    /// Connections in TIME-WAIT now, as Linux reports its TIME-WAIT sockets
-    /// (/proc/net/sockstat `tw`), released or not, kept whole or as a
-    /// TIME-WAIT record. A reopening SYN ends the TIME-WAIT of the
-    /// incarnation it replaces, as Linux deletes its timewait socket. A
-    /// connection that holds its tuple for the TIME-WAIT duration after
-    /// sending a reset is CLOSED, not counted. For administrative reporting.
     pub fn time_wait_connections(&self) -> usize {
         debug_assert_eq!(
             self.time_wait_slots,
@@ -9264,9 +7180,6 @@ impl Endpoint {
         self.time_wait_slots + self.time_wait.len()
     }
 
-    // The reference the owner's timers are checked against: every
-    // connection's exact next timer (`Connection::next_deadline`, the
-    // minimum of its timers' exact deadlines), every TIME-WAIT record's
     #[inline]
     pub fn next_deadline(&self) -> Option<Instant> {
         let mut earliest = self.first_connection_deadline().map(|(time, _)| time);
@@ -9275,7 +7188,6 @@ impl Endpoint {
         {
             earliest = Some(earliest.map_or(tw, |best| best.min(tw)));
         }
-        // Only a held slot without a current attempt can wait for pacing.
         if !self.unattempted_reservations.is_empty() {
             earliest = self.next_unattempted_reservation_deadline(earliest);
         }
@@ -9301,27 +7213,19 @@ impl Endpoint {
         earliest
     }
 
-    /// Whether a selected transmission is still held by the caller. Input
-    /// targeting its owner may have to be retained for replay after submission.
     #[inline(always)]
     pub fn has_output_reservations(&self) -> bool {
         self.free_reservations != self.reservations.len()
     }
-
     pub fn has_pending_output(&self) -> bool {
         self.has_output_reservations()
             || !self.output.is_empty()
             || self.stateless_pending()
             || !self.cleanup.is_empty()
     }
-    // Stateless lane output: queued replies and owed TIME-WAIT ACKs.
     fn stateless_pending(&self) -> bool {
         !self.control.is_empty() || self.time_wait.has_output()
     }
-    /// Output waiting to be polled, apart from attempts held in output
-    /// reservations: an embedding that keeps a reserved attempt waiting on
-    /// an event of its own (a next hop being resolved) has no work to poll
-    /// for while this is false.
     pub fn has_queued_output(&self) -> bool {
         let lane_free = |owner| {
             self.reservation_of(owner).is_none_or(|index| {
@@ -9338,35 +7242,14 @@ impl Endpoint {
     pub fn buffer_bytes(&self) -> usize {
         self.budget.charged()
     }
-
-    /// Charge `bytes` of storage the embedding holds for this endpoint's
-    /// traffic outside it (a Host's ICMP output, for one) against
-    /// `max_buffer_bytes`, in place of what the last call charged. It
-    /// counts in `buffer_bytes`, in the pressure state and in the room every
-    /// allocation of the endpoint is admitted against, as its own storage
-    /// does, and returning it wakes the writers waiting for memory. Nothing
-    /// is refused here: the embedding bounds that storage itself.
     pub fn set_embedding_charge(&mut self, bytes: usize) {
         let old = core::mem::replace(&mut self.embedding_charge, bytes);
         self.recharge(old, bytes);
     }
-
-    /// Whether the endpoint is under memory pressure, Linux's
-    /// tcp_memory_pressure: since the bytes charged (`buffer_bytes`)
-    /// exceeded `EndpointConfig::buffer_memory().pressure`, until they fell
-    /// to at most its `low` (`__sk_mem_raise_allocated`,
-    /// `__sk_mem_reduce_allocated`).
     #[inline(always)]
     pub fn memory_pressure(&self) -> bool {
         self.budget.under_pressure()
     }
-
-    /// Join `shared` as its member `owner` (`SharedBufferMemory`): from now
-    /// on this endpoint charges the group's budget, in batches, against the
-    /// group's thresholds, and is under pressure whenever the group is.
-    /// All it charged and holds open moves into the group; leaving
-    /// (`leave_buffer_memory`, or dropping the endpoint) takes it out
-    /// again. Once, and `owner` not another member's (InvalidArgument).
     pub fn share_buffer_memory(
         &mut self,
         shared: &crate::SharedBufferMemory,
@@ -9381,28 +7264,13 @@ impl Endpoint {
         self.wake_memory_waiters();
         Ok(())
     }
-
-    /// For a member of shared buffer memory: leave the group, as dropping
-    /// the endpoint does. Its unpublished reserve is published and then all
-    /// it charged, its connections and, for summed thresholds, its own go
-    /// out of the group; pressure ends if what the group still holds is at
-    /// most its low threshold; the other members find memory returned
-    /// (`poll_shared_memory`), and those `SharedBufferMemory::waiting`
-    /// names should drive. The endpoint goes on with a budget of its own,
-    /// against its configuration's thresholds. False if it was no member.
     pub fn leave_buffer_memory(&mut self) -> bool {
         if !self.budget.leave_group(self.now) {
             return false;
         }
-        // Its own waiters now wait on its own budget.
         self.wake_memory_waiters();
         true
     }
-
-    /// For a member of shared buffer memory: wake the writers waiting for
-    /// memory if another member returned some, or pressure ended, since the
-    /// last look. One atomic load when nothing came back. Call it as each
-    /// drive begins; true if it looked again.
     #[inline(always)]
     pub fn poll_shared_memory(&mut self) -> bool {
         self.fast_path_check_memory_pressure();
@@ -9412,17 +7280,10 @@ impl Endpoint {
         self.wake_memory_waiters();
         true
     }
-
-    /// For a member of shared buffer memory: whether this endpoint returned
-    /// memory to its group since the last call (a batch published back, or
-    /// the end of pressure). Then the members `SharedBufferMemory::waiting`
-    /// names should drive and `poll_shared_memory`.
     #[inline]
     pub fn take_memory_returned(&mut self) -> bool {
         self.budget.take_returned()
     }
-
-    /// The endpoint's buffer memory gauges and counters (`MemoryCounters`).
     pub fn memory_counters(&self) -> crate::MemoryCounters {
         let (pressures, ticks) = self.budget.pressure_totals(self.now);
         crate::MemoryCounters {
@@ -9442,11 +7303,6 @@ impl Endpoint {
             ofo_drops: self.receive_memory.ofo_drops,
         }
     }
-
-    /// Advance the endpoint's clock to `now`, running no timer: what
-    /// `on_timeout(now, 0)` does, without finding out whether a timer is
-    /// due. Fails as it does (`TimeWentBackwards`, `AmbiguousTimeJump`),
-    /// without effect.
     #[inline(always)]
     pub fn advance_clock(&mut self, now: Instant) -> Result<(), EndpointError> {
         self.clock(now)
@@ -9497,43 +7353,17 @@ impl Endpoint {
                 drained = true;
                 break;
             };
-            // Fast-path timer suppression:
-            // 1. A pre-graduation cold delayed-ACK deadline is stale once the
-            //    fast path has satisfied it (`!ACK_PENDING`), advanced RX past
-            //    graduation (`rcv_nxt != enter_rcv_nxt`, where the fast path
-            //    owns any fresh delayed-ACK timer), OR while unacked fast
-            //    flights (`has_flight()`) live outside cold `SendBuffer`/`Rack`.
-            // 2. While a slot is parked in `sync_pending` (unacked fast flights
-            //    awaiting cold handoff after memory pressure or OOM refusal),
-            //    suppress stale pre-graduation cold deadlines even if cached
-            //    egress was invalidated (`fast_path_egress_armed == 0`).
-            if self.fast_path_active != 0 && self.hot_fast_path[index].fast_ok() {
-                let hot = self.hot_fast_path[index];
-                let meta = &self.fast_path_cold_meta[index];
-                let suppress = (hot.hot_flags & crate::FAST_PATH_FLAG_ACK_PENDING) == 0
-                    || hot.has_flight()
-                    || hot.rcv_nxt != meta.enter_rcv_nxt;
-                if suppress {
-                    if let Some(slot) = self.slots[index].as_mut() {
-                        slot.connection.fast_path_clear_satisfied_ack_deadline();
-                        let next = slot.deadline();
-                        self.deadlines.set(index, next);
-                        if next.is_none_or(|d| d > now) {
-                            continue;
-                        }
-                    } else {
-                        self.deadlines.set(index, None);
-                        continue;
-                    }
-                    if hot.has_flight() {
-                        self.deadlines.set(index, None);
-                        continue;
-                    }
-                }
-            }
-            if self.fast_path_sync_pending != 0
-                && self.fast_path_cold_meta.get(index).is_some_and(|m| m.sync_pending)
-            {
+            let suppress_fast_path = (self.fast_path_active != 0
+                && self.hot_fast_path[index].fast_ok()
+                && {
+                    let hot = self.hot_fast_path[index];
+                    (hot.hot_flags & crate::FAST_PATH_FLAG_ACK_PENDING) == 0
+                        || hot.has_flight()
+                        || hot.rcv_nxt != self.fast_path_cold_meta[index].enter_rcv_nxt
+                })
+                || (self.fast_path_sync_pending != 0
+                    && self.fast_path_cold_meta.get(index).is_some_and(|m| m.sync_pending));
+            if suppress_fast_path {
                 if let Some(slot) = self.slots[index].as_mut() {
                     slot.connection.fast_path_clear_satisfied_ack_deadline();
                     let next = slot.deadline();
@@ -9587,10 +7417,6 @@ impl Endpoint {
         Ok(self.deadlines.due_by(now).is_some() || self.time_wait.due(now).is_some())
     }
 
-    /// Allocate reusable payload-reference descriptors before packet service.
-    /// The existing reservation pool must be enabled first and contain no held
-    /// output. `max_segments` is a caller/backend resource bound, not a TCP MSS,
-    /// at most MAX_SHARED_SEGMENTS.
     pub fn enable_shared_output(&mut self, max_segments: usize) -> Result<(), EndpointError> {
         if max_segments == 0
             || max_segments > Self::MAX_SHARED_SEGMENTS
@@ -9639,9 +7465,6 @@ impl Endpoint {
         Ok(())
     }
 
-    /// Install a custom TX payload chunk source (for example a DPDK mbuf or
-    /// ring-buffer pool). Must be called before any connections or output
-    /// reservations are active and while no chunks are live.
     pub fn enable_tx_chunk_source(
         &mut self,
         source: Box<dyn ntcp_buffer::TxChunkSource>,
@@ -9658,14 +7481,6 @@ impl Endpoint {
         Ok(())
     }
 
-    /// Poll one owner with immutable payload references. For shared output,
-    /// `packet.len` includes payload but only its TCP header is written to `out`;
-    /// subtract payload lengths to obtain the initialized header length. Empty
-    /// `payload` denotes a normal/control packet fully encoded into `out`.
-    /// Its capacity bounds the entire TCP wire packet even when only a header
-    /// is written; size it to the backend's complete-packet TCP budget.
-    /// Reuse the ordinary accept/reject/abandon reservation APIs. Do not submit
-    /// both representations or reuse an uncertain submission.
     pub fn poll_reserved_transmit_shared_for(
         &mut self,
         now: Instant,
@@ -9691,14 +7506,12 @@ impl Endpoint {
     pub fn enable_output_reservations(&mut self) -> Result<(), EndpointError> {
         self.enable_output_reservations_with_capacity(1)
     }
-
     pub fn enable_output_reservations_with_capacity(
         &mut self,
         count: usize,
     ) -> Result<(), EndpointError> {
         self.enable_output_reservations_with_packet_bytes(count, usize::MAX, None)
     }
-
     pub fn enable_output_reservations_with_gso(
         &mut self,
         count: usize,
@@ -9707,13 +7520,6 @@ impl Endpoint {
         self.enable_output_reservations_with_packet_bytes(count, usize::MAX, Some(limits))
     }
 
-    /// `count` output reservations, each holding one TCP packet of up to
-    /// `packet_bytes`, at most `send_ip_payload_limit`, and with `gso` the
-    /// payload of one aggregate. A poll encodes into no more of `out` than
-    /// this, as if `out` were no longer, and a packet that does not fit is
-    /// `OutputTooSmall`: an embedding that always polls with `out` of one
-    /// size passes that size and is charged no room it never uses.
-    /// `packet_bytes` below what a SYN with its options needs is refused.
     pub fn enable_output_reservations_with_packet_bytes(
         &mut self,
         count: usize,
@@ -9775,28 +7581,46 @@ impl Endpoint {
         Ok(())
     }
 
+    fn current_attempt_reservation(
+        &self,
+        attempt: crate::TransmitAttempt,
+    ) -> Option<&crate::output_reservation::ReservedOutput> {
+        self.reservations
+            .get(attempt.reservation)?
+            .current
+            .as_ref()
+            .filter(|r| r.attempt == Some(attempt))
+    }
+
+    fn abandon_reservation_for(
+        &self,
+        attempt: crate::TransmitAttempt,
+    ) -> Option<&crate::output_reservation::ReservedOutput> {
+        self.reservations
+            .get(attempt.reservation)?
+            .current
+            .as_ref()
+            .filter(|r| r.abandon_attempt == attempt)
+    }
+
+    fn cancel_reserved_tx_timestamp(owner: &mut Connection, token: Option<TxTimestampToken>) {
+        if let Some(token) = token {
+            for source in [TxTimestampSource::Software, TxTimestampSource::Hardware] {
+                owner
+                    .cold
+                    .tx_timestamps
+                    .cancel_transmit(token.stream_range(), source);
+            }
+        }
+    }
+
     pub fn transmit_segmentation(
         &self,
         attempt: crate::TransmitAttempt,
     ) -> Option<crate::TransmitSegmentation> {
-        let r = self
-            .reservations
-            .get(attempt.reservation)?
-            .current
-            .as_ref()?;
-        (r.attempt == Some(attempt))
-            .then_some(r.departure?.segmentation)
-            .flatten()
+        self.current_attempt_reservation(attempt)?.departure?.segmentation
     }
 
-    /// Offer the consecutive full segments of a GSO reservation from the
-    /// current attempt's segment on as one backend aggregate, within
-    /// `limits`. The attempt must be certainly unsubmitted. Changes no TCP
-    /// state: like every reservation, the range was selected when polled,
-    /// and its departure (RACK transmission, RTT and PMTU evidence, PRR,
-    /// timers) is recorded only by `accept_transmit_group`. None or an
-    /// error leaves the attempt intact; success replaces it with the group,
-    /// which alone can then be accepted, rejected or abandoned.
     pub fn prepare_transmit_group(
         &mut self,
         attempt: crate::TransmitAttempt,
@@ -9924,27 +7748,14 @@ impl Endpoint {
         Some(f(parts.as_slice()))
     }
 
-    /// Resident bytes written into `out` for this attempt: the TCP header
-    /// length, plus one byte for a keepalive garbage octet if present.
     pub fn transmit_attempt_resident_len(
         &self,
         attempt: crate::TransmitAttempt,
     ) -> Option<usize> {
-        let r = self
-            .reservations
-            .get(attempt.reservation)?
-            .current
-            .as_ref()?;
-        (r.attempt == Some(attempt)).then_some(r.emitted_header_len)
+        self.current_attempt_reservation(attempt)
+            .map(|r| r.emitted_header_len)
     }
 
-    /// Read-only form of every check `accept_transmit_group` performs, as
-    /// `preflight_accept_transmit` is for one attempt. False for a stale
-    /// token. Call immediately before each submission (including WouldBlock
-    /// retries), serializing endpoint access through submission and
-    /// acceptance: a path that shrank since preparation fails here with
-    /// `ReservationMtuTooSmall`, and the group must be rejected and the
-    /// reservation polled again, which splits it for the new path.
     pub fn validate_transmit_group(
         &self,
         now: Instant,
@@ -9973,11 +7784,6 @@ impl Endpoint {
         Ok(true)
     }
 
-    /// Record the backend's submission of the whole group at `now`, its
-    /// submission time: exactly what accepting each of its segments in turn
-    /// at `now` records, so every segment departs at `now` (Linux likewise
-    /// stamps every segment of a TSO skb with the skb's departure). Errors
-    /// are those of `validate_transmit_group` and change nothing.
     pub fn accept_transmit_group(
         &mut self,
         now: Instant,
@@ -9992,14 +7798,20 @@ impl Endpoint {
         let mut departure = r.departure.unwrap();
         let (offset, id) = (r.offset, r.packet.connection.unwrap());
         let finished = offset + group.bytes == departure.payload;
-        // Checked above.
         self.clock(now)?;
         self.retained_slot(id)?;
         self.slots[id.slot]
             .as_mut()
             .unwrap()
             .connection
-            .accept_reserved_group_in(&mut self.tx_pool, now, &mut departure, offset, group.bytes, finished);
+            .accept_reserved_group_in(
+                &mut self.tx_pool,
+                now,
+                &mut departure,
+                offset,
+                group.bytes,
+                finished,
+            );
         let r = self.reservations[index].current.as_mut().unwrap();
         r.emitted_bytes = group.bytes;
         r.emitted_sacks = 0;
@@ -10009,10 +7821,6 @@ impl Endpoint {
         Ok(true)
     }
 
-    /// Only for a backend's synchronous, certainly-unsubmitted refusal of
-    /// the group (WouldBlock keeps it for a retry instead). Nothing departed:
-    /// the reservation is unattempted again, and polling it emits the same
-    /// scalar segment the group started with.
     pub fn reject_unsubmitted_group(
         &mut self,
         token: crate::TransmitGroup,
@@ -10033,9 +7841,6 @@ impl Endpoint {
         Ok(true)
     }
 
-    /// `abandon_transmit` for a group, with its certainly-unsubmitted
-    /// precondition. The handle survives rejection and accepted prefixes
-    /// until a later attempt or group replaces it.
     pub fn abandon_transmit_group(
         &mut self,
         token: crate::TransmitGroup,
@@ -10043,25 +7848,6 @@ impl Endpoint {
         self.abandon_transmit(token.0)
     }
 
-    /// Whether a poll for connection `id` (`poll_reserved_transmit_for`)
-    /// would select it now: the rest of its reservation, none of whose
-    /// attempts is outstanding, or, without a reservation, its entry in the
-    /// ready queue. Its selection may still find nothing to send (Nagle,
-    /// the windows, pacing). A lookup, not a pass over the queue.
-    /// Linux's tcp_should_autocork, its TCP half: whether a push
-    /// (tcp_push) of connection `id` should leave its output for later,
-    /// asked by an embedding that knows an earlier data frame of the
-    /// connection is still in its device (Linux's sk_wmem_alloc test, the
-    /// half TCP cannot see). True when autocorking is on
-    /// (`EndpointConfig::autocorking`), data is in flight (the retransmit
-    /// queue is not empty), unsent data waits and is less than the size
-    /// goal (the write queue's tail is shorter than it), its last byte
-    /// ends no record (tcp_skb_can_collapse_to) and no FIN is queued
-    /// (tcp_send_fin pushes without autocorking). The size goal is
-    /// tcp_xmit_size_goal's: the largest aggregate the device segments
-    /// (`gso_max_bytes` of payload, `gso_max_segments`; 0 for a device
-    /// that segments nothing) in whole segments of the current MSS, at most
-    /// half the largest window the peer offered, at least one MSS.
     pub fn should_autocork(
         &self,
         id: ConnectionId,
@@ -10373,14 +8159,6 @@ impl Endpoint {
         self.check_clock(now)
     }
 
-    /// Offer a fresh scalar segment before making a retained copy. Writes only
-    /// the TCP header (plus any 1-byte keepalive garbage) into `bytes[headroom..]`;
-    /// payload parts remain zero-copy in the TX pool and are exposed through
-    /// `FreshTransmit::with_tx_packet`. The callback has exclusively borrowed
-    /// its owner through the physical attempt. Returning no receipt (including
-    /// link or device backpressure) leaves an ordinary, fully captured
-    /// reservation. A directed poll can also consume the drained owner's hint
-    /// when it has budget to poll again.
     pub fn offer_fresh_transmit(
         &mut self,
         now: Instant,
@@ -10399,14 +8177,6 @@ impl Endpoint {
         )
     }
 
-    /// Synchronously offer a fresh multi-segment GSO aggregate directly to a
-    /// device without capturing an `OutputReservation` or encoding a throwaway
-    /// scalar header. Encodes one zero-checksum TCP TSO template header into
-    /// `bytes[headroom..]`; payload parts are borrowed zero-copy via
-    /// [`FreshTransmitGroup::with_tx_parts`]. If the callback declines (`None`),
-    /// zero TCP state is mutated and [`FreshGroupPoll::Unavailable`] is
-    /// returned so the caller can fall back to `offer_fresh_transmit` or the
-    /// reserved scheduler.
     #[allow(clippy::too_many_arguments)]
     pub fn offer_fresh_transmit_group(
         &mut self,
@@ -10433,6 +8203,47 @@ impl Endpoint {
                 )
             },
         )
+    }
+
+    #[inline(always)]
+    fn finish_fresh_stream_submit(
+        &mut self,
+        index: usize,
+        finish_owner: bool,
+        stream_drained: bool,
+    ) -> bool {
+        let drained = finish_owner && stream_drained;
+        if !drained {
+            self.output.move_to_back(index);
+        }
+        let charge = self.slots[index]
+            .as_mut()
+            .unwrap()
+            .connection
+            .settle_send_entries_charge();
+        let charge = match charge {
+            Some((old, new)) if new < old && !self.memory_waiters.is_empty() => {
+                self.recharge(old, new);
+                None
+            }
+            other => other,
+        };
+        let slot = self.slots[index].as_ref().unwrap();
+        if slot.application_events_pending() {
+            self.events.push(index);
+        }
+        if drained || !finish_owner {
+            let next = slot.deadline();
+            self.deadlines.set(index, next);
+            self.timer_turn = TimerTurn::Open;
+        }
+        if drained {
+            self.output.remove(index);
+        }
+        if let Some((old, new)) = charge {
+            self.recharge(old, new);
+        }
+        drained
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -10502,41 +8313,15 @@ impl Endpoint {
         };
         self.now = now;
         self.control_turn = true;
-        let segments = plan.segments;
-        let payload_bytes = plan.payload_len;
-        let connection = &mut slot.connection;
+        let (segments, payload_bytes) = (plan.segments, plan.payload_len);
         let stream_drained =
-            connection.submit_immediate_group_in(&mut self.tx_pool, now, plan, receipt);
-        let drained = finish_owner && stream_drained;
-        debug_assert!(!connection.refresh_work());
-        if !drained {
-            self.output.move_to_back(index);
-        }
-        let charge = connection.settle_send_entries_charge();
-        let (slot, charge) = match charge {
-            Some((old, new)) if new < old && !self.memory_waiters.is_empty() => {
-                self.recharge(old, new);
-                (self.slots[index].as_ref().unwrap(), None)
-            }
-            _ => (&*slot, charge),
-        };
-        if slot.application_events_pending() {
-            self.events.push(index);
-        }
-        if drained || !finish_owner {
-            let next = slot.deadline();
-            self.deadlines.set(index, next);
-            self.timer_turn = TimerTurn::Open;
-        }
-        if drained {
-            self.output.remove(index);
-        }
-        if let Some((old, new)) = charge {
-            self.recharge(old, new);
-        }
+            slot.connection
+                .submit_immediate_group_in(&mut self.tx_pool, now, plan, receipt);
+        debug_assert!(!slot.connection.refresh_work());
+        let owner_drained = self.finish_fresh_stream_submit(index, finish_owner, stream_drained);
         Ok(FreshGroupPoll::Submitted {
             more_work: true,
-            owner_drained: drained,
+            owner_drained,
             segments,
             payload_bytes,
         })
@@ -10676,51 +8461,12 @@ impl Endpoint {
             ep.refresh(index);
             false
         } else {
-            let connection = &mut slot.connection;
-            let stream_drained =
-                connection.submit_immediate_stream_in(now, offer.record.take().unwrap());
-            let drained = finish_owner && stream_drained;
-            debug_assert_eq!(drained, finish_owner && connection.output_idle());
-            debug_assert!(!connection.refresh_work());
-            // The endpoint is exclusive through the callback. A drained
-            // owner can consume its turn by leaving the queue directly.
-            if !drained {
-                ep.output.move_to_back(index);
-            }
-            // A return with waiters can change this owner's events and retry
-            // timer. Other budget updates can follow publication under this borrow.
-            let charge = connection.settle_send_entries_charge();
-            let (slot, charge) = match charge {
-                Some((old, new)) if new < old && !ep.memory_waiters.is_empty() => {
-                    ep.recharge(old, new);
-                    (ep.slots[index].as_ref().unwrap(), None)
-                }
-                _ => (&*slot, charge),
-            };
-            debug_assert!(slot.steady());
-            debug_assert!(
-                ep.managed_context.is_none()
-                    || ep.progress.contains(index)
-                    || !slot.connection.cold.managed_results.unpublished()
-            );
-            if slot.application_events_pending() {
-                ep.events.push(index);
-            }
-            // This submission ends the push when it drains the owner or uses
-            // the last frame. Publish from the slot still borrowed here. A
-            // further selection in the same push would only replace this wake.
-            if drained || !finish_owner {
-                let next = slot.deadline();
-                ep.deadlines.set(index, next);
-                ep.timer_turn = TimerTurn::Open;
-            }
-            if drained {
-                ep.output.remove(index);
-            }
-            if let Some((old, new)) = charge {
-                ep.recharge(old, new);
-            }
-            drained
+            let stream_drained = slot
+                .connection
+                .submit_immediate_stream_in(now, offer.record.take().unwrap());
+            debug_assert_eq!(stream_drained, slot.connection.output_idle());
+            debug_assert!(!slot.connection.refresh_work());
+            ep.finish_fresh_stream_submit(index, finish_owner, stream_drained)
         };
         Ok(FreshPoll::Submitted {
             more_work: true,
@@ -11096,16 +8842,9 @@ impl Endpoint {
         now: Instant,
         attempt: crate::TransmitAttempt,
     ) -> Result<bool, EndpointError> {
-        let Some(r) = self
-            .reservations
-            .get(attempt.reservation)
-            .and_then(|slot| slot.current.as_ref())
-        else {
+        let Some(r) = self.current_attempt_reservation(attempt) else {
             return Ok(false);
         };
-        if r.attempt != Some(attempt) {
-            return Ok(false);
-        }
         let count = if r.repaired {
             r.emitted_bytes
         } else {
@@ -11233,25 +8972,15 @@ impl Endpoint {
         }
     }
 
-    // Caller certifies this attempt was synchronously rejected before submission;
-    // never use for a timeout, asynchronous error, or an uncertain backend result.
     pub fn reject_unsubmitted(
         &mut self,
         attempt: crate::TransmitAttempt,
     ) -> Result<bool, EndpointError> {
         let index = attempt.reservation;
-        let Some(r) = self
-            .reservations
-            .get(index)
-            .and_then(|slot| slot.current.as_ref())
-        else {
+        let Some(r) = self.current_attempt_reservation(attempt) else {
             return Ok(false);
         };
-        if r.attempt != Some(attempt) {
-            return Ok(false);
-        }
         let Some(connection) = r.packet.connection else {
-            // A stateless reply is not built again.
             let reason = if r.undeliverable {
                 DropReason::IpOutnoroutes
             } else {
@@ -11261,34 +8990,17 @@ impl Endpoint {
             self.clear_reservation(index);
             return Ok(true);
         };
-        let timestamp = r.packet.tx_timestamp;
-        if !r.repaired {
+        let (repaired, timestamp) = (r.repaired, r.packet.tx_timestamp);
+        if !repaired {
             let owner = &mut self.retained_slot_mut(connection)?.connection;
             owner.reject_reserved_output();
-            if let Some(token) = timestamp {
-                for source in [TxTimestampSource::Software, TxTimestampSource::Hardware] {
-                    owner
-                        .cold.tx_timestamps
-                        .cancel_transmit(token.stream_range(), source);
-                }
-            }
+            Self::cancel_reserved_tx_timestamp(owner, timestamp);
         }
         self.set_reservation_attempt(index, None);
         self.reservations[index].current.as_mut().unwrap().repaired = true;
         Ok(true)
     }
 
-    /// Whether the embedding's backend can refuse output synchronously,
-    /// before anything is queued (`TxOutcome::Rejected`), which it reports
-    /// with `reject_local_output`: Linux's qdisc enqueue refusal
-    /// (NET_XMIT_DROP), after which tcp_transmit_skb fails and the skb is
-    /// not counted sent. Each connection's fresh data then keeps, while
-    /// nothing else is outstanding, what its selection changes, so that a
-    /// refused segment returns to the unsent queue and is tried again on
-    /// the resource-probe clock (Linux's TCP_RESOURCE_PROBE_INTERVAL), as
-    /// if never selected. Off by default: a backend that only blocks
-    /// (WouldBlock) or drops after it took output pays nothing for it.
-    /// Applies to connections opened after the call and to every live one.
     pub fn set_local_transmit_refusals(&mut self, enabled: bool) {
         self.local_refusals = enabled;
         for slot in self.slots.iter_mut().flatten() {
@@ -11300,11 +9012,6 @@ impl Endpoint {
         self.local_refusals
     }
 
-    // Caller certifies a synchronous local rejection, not a WouldBlock or an
-    // unknown/asynchronous result. Fresh data the selection kept for
-    // (`set_local_transmit_refusals`) returns unsent to the resource-probe
-    // clock; a first RACK repair is cancelled. Other output keeps its
-    // reservation (false).
     pub fn reject_local_output(
         &mut self,
         now: Instant,
@@ -11314,28 +9021,6 @@ impl Endpoint {
         self.cancel_local_output(attempt, Some(now))
     }
 
-    /// Dispose of an attempt certified never submitted because its next hop
-    /// could not be resolved (RFC 4861 section 7.2.2), or found no
-    /// neighbour storage. A whole fresh data segment is accounted as sent
-    /// and lost, as Linux accounts a skb its neighbour queue frees
-    /// (neigh_resolve_output queued it and returned success;
-    /// kfree_skb_reason NEIGH_FAILED or NEIGH_QUEUEFULL): its departure is
-    /// taken as if submitted, without PMTU size evidence or transmit
-    /// timestamps, and TLP, RACK or the RTO repairs it on the ordinary
-    /// loss path. Other output is withdrawn without a departure: no RTT
-    /// sample, retransmission count, backoff step, ledger commit,
-    /// departure charge or timestamp completion. A pure ACK or RST is dropped like any lost control (the
-    /// peer's own retransmission elicits another). Retransmittable output
-    /// (SYN, SYN-ACK, data, FIN) is restored as unselected and retried by
-    /// the connection's local-failure retry clock, no earlier than the
-    /// current RTO; its application deadline still ends it. A selection
-    /// that cannot be restored exactly, or the suffix after an accepted
-    /// prefix, is released as unsent output instead: its sequence space
-    /// stays outstanding without a departure, for the connection's own loss
-    /// recovery, on the same retry clock. `error` is the owner's advice,
-    /// recorded as its soft error (RFC 1122 section 4.2.3.9: no abort).
-    /// The attempt's discard is recorded with `reason`. False only for an
-    /// attempt that is not the reservation's current one.
     pub fn discard_unsubmitted(
         &mut self,
         now: Instant,
@@ -11345,16 +9030,9 @@ impl Endpoint {
     ) -> Result<bool, EndpointError> {
         self.clock(now)?;
         let index = attempt.reservation;
-        let Some(r) = self
-            .reservations
-            .get(index)
-            .and_then(|s| s.current.as_ref())
-        else {
+        let Some(r) = self.current_attempt_reservation(attempt) else {
             return Ok(false);
         };
-        if r.attempt != Some(attempt) {
-            return Ok(false);
-        }
         let owner = r.packet.connection;
         self.drop_reserved(index, reason);
         let Some(id) = owner else {
@@ -11382,7 +9060,6 @@ impl Endpoint {
         Ok(true)
     }
 
-    // `discard_unsubmitted` of output other than a whole fresh segment.
     fn withdraw_unsubmitted(
         &mut self,
         now: Instant,
@@ -11401,21 +9078,11 @@ impl Endpoint {
         } else if offset != 0 || !owner.cancel_reserved_unsubmitted(now)? {
             owner.release_reserved_unsubmitted(now, departure.as_ref())?;
         }
-        // An accepted prefix keeps the timestamp its departure owns.
-        if let Some(token) = timestamp.filter(|_| offset == 0) {
-            for source in [TxTimestampSource::Software, TxTimestampSource::Hardware] {
-                owner
-                    .cold.tx_timestamps
-                    .cancel_transmit(token.stream_range(), source);
-            }
-        }
+        Self::cancel_reserved_tx_timestamp(owner, timestamp.filter(|_| offset == 0));
         self.clear_reservation(index);
         Ok(())
     }
 
-    // Whether reservation `index` holds a whole fresh data segment of a
-    // connection that no attempt submitted any of: one
-    // `lose_unsubmitted` takes as sent and lost.
     fn lost_fresh(&self, index: usize) -> bool {
         self.reservations[index].current.as_ref().is_some_and(|r| {
             r.packet.connection.is_some()
@@ -11434,19 +9101,8 @@ impl Endpoint {
         })
     }
 
-    // Account reservation `index`'s fresh segment (`lost_fresh`), certified
-    // never submitted, as sent and lost: its departure as if submitted, so
-    // that TLP, RACK or the RTO repair it. Linux's tcp_write_xmit counts a
-    // skb sent once tcp_transmit_skb returns (tcp_event_new_data_sent),
-    // which a drop in a qdisc (NET_XMIT_CN), the driver or a neighbour's
-    // queue (neigh_resolve_output, kfree_skb_reason NEIGH_FAILED) does not
-    // change: the skb stays on the retransmit queue and is recovered as a
-    // loss. What never reached the wire leaves no PMTU size evidence and no
-    // transmit timestamp.
     fn lose_unsubmitted(&mut self, now: Instant, index: usize) -> Result<(), EndpointError> {
         let r = self.reservations[index].current.as_mut().unwrap();
-        // Never physically submitted: no PMTU size evidence at acceptance
-        // for a selection that deferred it there.
         if let Some(d) = &mut r.departure {
             d.deferred_fresh = false;
         }
@@ -11457,13 +9113,7 @@ impl Endpoint {
         );
         let owner = &mut self.retained_slot_mut(id)?.connection;
         owner.reject_reserved_output();
-        if let Some(token) = timestamp {
-            for source in [TxTimestampSource::Software, TxTimestampSource::Hardware] {
-                owner
-                    .cold.tx_timestamps
-                    .cancel_transmit(token.stream_range(), source);
-            }
-        }
+        Self::cancel_reserved_tx_timestamp(owner, timestamp);
         let accepted = self.accept_transmit(now, attempt)?;
         debug_assert!(accepted);
         Ok(())
@@ -11475,16 +9125,9 @@ impl Endpoint {
         resource: Option<Instant>,
     ) -> Result<bool, EndpointError> {
         let index = attempt.reservation;
-        let Some(r) = self
-            .reservations
-            .get(index)
-            .and_then(|s| s.current.as_ref())
-        else {
+        let Some(r) = self.current_attempt_reservation(attempt).filter(|r| r.offset == 0) else {
             return Ok(false);
         };
-        if r.attempt != Some(attempt) || r.offset != 0 {
-            return Ok(false);
-        }
         let Some(id) = r.packet.connection else {
             return Ok(false);
         };
@@ -11498,13 +9141,7 @@ impl Endpoint {
         if !cancelled {
             return Ok(false);
         }
-        if let Some(token) = timestamp {
-            for source in [TxTimestampSource::Software, TxTimestampSource::Hardware] {
-                owner
-                    .cold.tx_timestamps
-                    .cancel_transmit(token.stream_range(), source);
-            }
-        }
+        Self::cancel_reserved_tx_timestamp(owner, timestamp);
         self.drop_reserved(index, DropReason::BackendRefused);
         self.clear_reservation(index);
         self.refresh(id.slot);
@@ -11515,37 +9152,25 @@ impl Endpoint {
         &self,
         attempt: crate::TransmitAttempt,
     ) -> Result<Option<Instant>, EndpointError> {
-        let Some(r) = self
-            .reservations
-            .get(attempt.reservation)
-            .and_then(|s| s.current.as_ref())
-            .filter(|r| r.abandon_attempt == attempt)
+        let Some(id) = self
+            .abandon_reservation_for(attempt)
+            .and_then(|r| r.packet.connection)
         else {
-            return Ok(None);
-        };
-        let Some(id) = r.packet.connection else {
             return Ok(None);
         };
         Ok(self.retained_slot(id)?.connection.application_deadline())
     }
 
-    // Like abandon_transmit, this requires certain non-submission of the held
-    // suffix. Only the application's absolute deadline may authorize expiry.
     pub fn expire_reserved_application(
         &mut self,
         now: Instant,
         attempt: crate::TransmitAttempt,
     ) -> Result<bool, EndpointError> {
         self.clock(now)?;
-        let Some(r) = self
-            .reservations
-            .get(attempt.reservation)
-            .and_then(|s| s.current.as_ref())
-            .filter(|r| r.abandon_attempt == attempt)
+        let Some(id) = self
+            .abandon_reservation_for(attempt)
+            .and_then(|r| r.packet.connection)
         else {
-            return Ok(false);
-        };
-        let Some(id) = r.packet.connection else {
             return Ok(false);
         };
         if !self
@@ -11561,20 +9186,7 @@ impl Endpoint {
         Ok(true)
     }
 
-    // Reservation `index`'s output, held with no attempt outstanding (so never
-    // submitted past what was accepted), cannot be cut for its owner's path:
-    // an indivisible SYN carrying Fast Open data, or an option header, larger
-    // than a budget a Packet Too Big or the administrator lowered since. Its
-    // owner fails as `abandon_transmit` fails it, and the poll that found it
-    // returns `ReservationMtuTooSmall` for the embedding to free what it kept
-    // for the reservation; other connections on the path continue.
-    #[cold]
-    #[inline(never)]
-    fn abandon_unfit(&mut self, index: usize) {
-        let r = self.reservations[index].current.as_ref().unwrap();
-        debug_assert!(r.attempt.is_none());
-        let id = r.packet.connection.unwrap();
-        self.drop_reserved(index, DropReason::PktTooBig);
+    fn finish_abandon_reservation(&mut self, index: usize, id: ConnectionId) {
         let slot = self.slots[id.slot].as_mut().unwrap();
         slot.connection.abandon_reserved_output();
         slot.closed_output_drained = true;
@@ -11582,44 +9194,60 @@ impl Endpoint {
         self.refresh(id.slot);
     }
 
-    // Fail the owner and discard only the remaining reservation. Caller certifies
-    // any pending attempt was not submitted (e.g. an adapter-owned WouldBlock
-    // deadline). The latest handle survives rejection, accepted prefixes and
-    // encoding errors for this operation only. Never use for an uncertain submit.
+    #[cold]
+    #[inline(never)]
+    fn abandon_unfit(&mut self, index: usize) {
+        let r = self.reservations[index].current.as_ref().unwrap();
+        debug_assert!(r.attempt.is_none());
+        let id = r.packet.connection.unwrap();
+        self.drop_reserved(index, DropReason::PktTooBig);
+        self.finish_abandon_reservation(index, id);
+    }
+
     pub fn abandon_transmit(
         &mut self,
         attempt: crate::TransmitAttempt,
     ) -> Result<bool, EndpointError> {
         let index = attempt.reservation;
-        let Some(r) = self
-            .reservations
-            .get(index)
-            .and_then(|slot| slot.current.as_ref())
-        else {
+        let Some(r) = self.abandon_reservation_for(attempt) else {
             return Ok(false);
         };
-        if r.abandon_attempt != attempt {
-            return Ok(false);
-        }
         let owner = r.packet.connection;
         self.drop_reserved(index, DropReason::SocketClose);
         if let Some(id) = owner {
-            let slot = self.retained_slot_mut(id)?;
-            slot.connection.abandon_reserved_output();
-            slot.closed_output_drained = true;
-            self.clear_reservation(index);
-            self.refresh(id.slot);
+            self.retained_slot(id)?;
+            self.finish_abandon_reservation(index, id);
         } else {
             self.clear_reservation(index);
         }
         Ok(true)
     }
 
-    // The ACK the first TIME-WAIT record in line owes, built as
-    // `Connection::transmit` builds a TIME-WAIT connection's and sent on the
-    // stateless lane, as Linux answers for a timewait socket from its
-    // control socket. None if it could not fit its path and was discarded,
-    // as a stateless reply would be.
+    fn stateless_tcp_budget(
+        &self,
+        ip: IpMetadata,
+        ipv4_options: OutgoingIpv4Options,
+        path_header: Option<u16>,
+    ) -> Result<Option<u32>, EndpointError> {
+        let Some(policy) = self.config.connection.pmtud else {
+            return Ok(None);
+        };
+        let ip_len = match (ip.source, ip.destination) {
+            (IpAddr::V4(source), IpAddr::V4(destination)) => {
+                20 + ipv4_options.encode(source, destination, 0, &mut [0; 40])?.1 as u32
+            }
+            _ => path_header.map_or(40, u32::from),
+        };
+        let route_mtu = self
+            .destination_route(ip.destination)
+            .and_then(|route| route.mtu);
+        let mtu = policy
+            .first_hop_mtu
+            .min(policy.route_mtu.unwrap_or(u32::MAX))
+            .min(route_mtu.unwrap_or(u32::MAX));
+        Ok(Some(mtu.saturating_sub(ip_len)))
+    }
+
     #[allow(clippy::type_complexity)]
     fn time_wait_ack(
         &mut self,
@@ -11647,29 +9275,17 @@ impl Endpoint {
         {
             path_header = resize(ip, tuple.zone);
         }
-        if let Some(policy) = self.config.connection.pmtud {
-            let ip_len = match (ip.source, ip.destination) {
-                (IpAddr::V4(source), IpAddr::V4(destination)) => {
-                    20 + ipv4_options.encode(source, destination, 0, &mut [0; 40])?.1 as u32
-                }
-                _ => path_header.map_or(40, u32::from),
-            };
-            let route_mtu = self
-                .destination_route(ip.destination)
-                .and_then(|route| route.mtu);
-            let mtu = policy
-                .first_hop_mtu
-                .min(policy.route_mtu.unwrap_or(u32::MAX))
-                .min(route_mtu.unwrap_or(u32::MAX));
-            if mtu.saturating_sub(ip_len) < 20 + option_len as u32 {
-                let record = self.time_wait.record_mut(index);
-                record.ack_pending = false;
-                record.challenge_pending = false;
-                self.time_wait.update(index, false);
-                self.oversized_control += 1;
-                self.drop_reply(DropReason::PktTooBig, ip, header);
-                return Ok(None);
-            }
+        if self
+            .stateless_tcp_budget(ip, ipv4_options, path_header)?
+            .is_some_and(|budget| budget < 20 + option_len as u32)
+        {
+            let record = self.time_wait.record_mut(index);
+            record.ack_pending = false;
+            record.challenge_pending = false;
+            self.time_wait.update(index, false);
+            self.oversized_control += 1;
+            self.drop_reply(DropReason::PktTooBig, ip, header);
+            return Ok(None);
         }
         let partial = self.config.connection.tcp_checksum_offload;
         let len = wire::encode_with(ip, header, &options[..option_len], &[], out, partial)
@@ -11888,26 +9504,8 @@ impl Endpoint {
                 {
                     path_header = resize(ip, zone);
                 }
-                if let Some(policy) = self.config.connection.pmtud {
-                    let ip_len = match (ip.source, ip.destination) {
-                        (IpAddr::V4(source), IpAddr::V4(destination)) => {
-                            20 + ipv4_options.encode(source, destination, 0, &mut [0; 40])?.1 as u32
-                        }
-                        // The embedding places the reply after its path's
-                        // complete header (an SR route's SRH included).
-                        _ => path_header.map_or(40, u32::from),
-                    };
-                    let route_mtu = self
-                        .destination_route(ip.destination)
-                        .and_then(|route| route.mtu);
-                    let mtu = policy
-                        .first_hop_mtu
-                        .min(policy.route_mtu.unwrap_or(u32::MAX))
-                        .min(route_mtu.unwrap_or(u32::MAX));
-                    let budget = mtu.saturating_sub(ip_len);
+                if let Some(budget) = self.stateless_tcp_budget(ip, ipv4_options, path_header)? {
                     if budget < 20 {
-                        // Stateless replies cannot fragment or drop a required
-                        // source route or Segment Routing Header.
                         self.control.pop_front();
                         self.oversized_control += 1;
                         self.drop_reply(DropReason::PktTooBig, ip, header);
@@ -12000,68 +9598,54 @@ mod recovery_observation_tests {
     use super::*;
     use crate::InitialWindow;
     use alloc::vec;
+    use core::net::Ipv4Addr;
 
+    fn sa(host: u8, port: u16) -> SocketAddr {
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, host)), port)
+    }
+    fn ep(cfg: EndpointConfig, seed: u8, now: u64) -> Endpoint {
+        Endpoint::new(cfg, [seed; 32], now, |_| true).unwrap()
+    }
     fn packet(endpoint: &mut Endpoint, now: u64) -> (Transmit, Vec<u8>) {
         let mut bytes = vec![0; 2000];
-        let packet = endpoint
-            .poll_transmit(now, &mut bytes, 16)
-            .unwrap()
-            .packet
-            .unwrap();
+        let packet = endpoint.poll_transmit(now, &mut bytes, 16).unwrap().packet.unwrap();
         bytes.truncate(packet.len);
         (packet, bytes)
+    }
+    fn xfer(from: &mut Endpoint, to: &mut Endpoint, now: u64) -> Transmit {
+        let (tx, bytes) = packet(from, now);
+        to.input(now, tx.ip, &bytes).unwrap();
+        tx
+    }
+    fn abort_and_reclaim(endpoint: &mut Endpoint, id: ConnectionId) {
+        endpoint.abort(id).unwrap();
+        endpoint.release(id).unwrap();
+        endpoint.poll_transmit(1, &mut [0; 128], 16).unwrap();
+        endpoint.on_timeout(240_000_001, 16).unwrap();
+        endpoint.poll_transmit(240_000_001, &mut [0; 128], 16).unwrap();
+    }
+    fn drain_tx(endpoint: &mut Endpoint, now: u64) {
+        while endpoint.poll_transmit(now, &mut [0; 2000], 16).unwrap().more_work {}
     }
 
     #[test]
     fn transport_info_samples_endpoint_clock_for_dormant_connection_without_mutation() {
-        let cfg = EndpointConfig::default();
-        let mut endpoint = Endpoint::new(cfg, [1; 32], 0, |_| true).unwrap();
-        let id = endpoint
-            .connect(
-                0,
-                "192.0.2.1:40000".parse().unwrap(),
-                "192.0.2.2:8080".parse().unwrap(),
-            )
-            .unwrap();
+        let mut endpoint = ep(EndpointConfig::default(), 1, 0);
+        let id = endpoint.connect(0, sa(1, 40000), sa(2, 8080)).unwrap();
         endpoint.write(id, b"queued during handshake").unwrap();
-        assert_eq!(
-            endpoint
-                .slot(id)
-                .unwrap()
-                .connection
-                .transport_info()
-                .busy_time_us,
-            0
-        );
-        // Servicing the endpoint need not touch this connection's timer or output.
+        assert_eq!(endpoint.slot(id).unwrap().connection.transport_info().busy_time_us, 0);
         endpoint.on_timeout(100_000, 0).unwrap();
         let info = crate::allocation_tests::fail_after(0, || endpoint.transport_info(id).unwrap());
-        assert_eq!(info.busy_time_us, 100_000);
-        assert_eq!(info.last_data_recv_ms, 100);
+        assert_eq!((info.busy_time_us, info.last_data_recv_ms), (100_000, 100));
         assert_eq!(endpoint.transport_info(id).unwrap(), info);
-        assert_eq!(
-            endpoint
-                .slot(id)
-                .unwrap()
-                .connection
-                .transport_info()
-                .busy_time_us,
-            0
-        );
+        assert_eq!(endpoint.slot(id).unwrap().connection.transport_info().busy_time_us, 0);
     }
 
     #[test]
     fn caller_units_endpoint_isn_control_epoch_deadlines_and_guards() {
         use crate::connection::{CallerTimebase, TimestampGranularity};
-        for granularity in [
-            TimestampGranularity::Milliseconds,
-            TimestampGranularity::Microseconds,
-        ] {
+        for granularity in [TimestampGranularity::Milliseconds, TimestampGranularity::Microseconds] {
             let trace = |scale: u64| {
-                let timebase = CallerTimebase {
-                    units_per_second: 1_000_000 * scale,
-                    ..CallerTimebase::default()
-                };
                 let cfg = EndpointConfig {
                     max_connections: 1,
                     max_listeners: 1,
@@ -12069,46 +9653,31 @@ mod recovery_observation_tests {
                     connection: ConnectionConfig {
                         timestamps: true,
                         timestamp_granularity: granularity,
-                        timebase,
+                        timebase: CallerTimebase { units_per_second: 1_000_000 * scale, ..Default::default() },
                         send_capacity: 64,
                         receive_capacity: 64,
                         mss: 8,
-                        ..ConnectionConfig::default()
+                        ..Default::default()
                     },
-                    ..EndpointConfig::default()
+                    ..Default::default()
                 };
-                let tuple = Tuple {
-                    local: "192.0.2.1:40000".parse().unwrap(),
-                    remote: "192.0.2.2:8080".parse().unwrap(),
-                };
-                let mut endpoint = Endpoint::new(cfg.clone(), [1; 32], 0, |_| true).unwrap();
+                let tuple = Tuple { local: sa(1, 40000), remote: sa(2, 8080) };
+                let mut endpoint = ep(cfg.clone(), 1, 0);
                 let first_isn = endpoint.isn(ScopedTuple::unscoped(tuple));
                 endpoint.clock(4000 * scale).unwrap();
                 let next_isn = endpoint.isn(ScopedTuple::unscoped(tuple));
                 assert_eq!(next_isn.wrapping_sub(first_isn), 1000);
-                let id = endpoint
-                    .connect(4000 * scale, tuple.local, tuple.remote)
-                    .unwrap();
+                let id = endpoint.connect(4000 * scale, tuple.local, tuple.remote).unwrap();
                 let (_, syn) = packet(&mut endpoint, 4000 * scale);
-                assert_eq!(endpoint.next_deadline(), Some(1_004_000 * scale));
-                assert_eq!(endpoint.transport_info(id).unwrap().rto_us, 1_000_000);
-                assert_eq!(
-                    endpoint.clock(4000 * scale - 1),
-                    Err(Error::TimeWentBackwards.into())
-                );
+                assert_eq!((endpoint.next_deadline(), endpoint.transport_info(id).unwrap().rto_us), (Some(1_004_000 * scale), 1_000_000));
+                assert_eq!(endpoint.clock(4000 * scale - 1), Err(Error::TimeWentBackwards.into()));
                 let half = (1u64 << 31) * granularity.tick_us() * scale;
-                assert_eq!(
-                    endpoint.clock(4000 * scale + half),
-                    Err(Error::AmbiguousTimeJump.into())
-                );
+                assert_eq!(endpoint.clock(4000 * scale + half), Err(Error::AmbiguousTimeJump.into()));
                 endpoint.clock(4000 * scale + half - 1).unwrap();
                 endpoint.clock(4000 * scale + half).unwrap();
-                // Control budget counts survive draining output until one physical second.
-                let mut control = Endpoint::new(cfg.clone(), [1; 32], 0, |_| true).unwrap();
-                let ip = IpMetadata {
-                    source: tuple.local.ip(),
-                    destination: tuple.remote.ip(),
-                };
+
+                let mut control = ep(cfg.clone(), 1, 0);
+                let ip = IpMetadata { source: tuple.local.ip(), destination: tuple.remote.ip() };
                 let incoming = wire::parse(ip, &syn).unwrap();
                 control.reset_for(ip, None, &incoming, None);
                 assert_eq!(control.control_count, 1);
@@ -12120,25 +9689,17 @@ mod recovery_observation_tests {
                 control.reset_for(ip, None, &incoming, None);
                 assert_eq!(control.control.len(), 1);
                 let (_, reset) = packet(&mut control, 1_000_000 * scale);
-                let mut passive = Endpoint::new(cfg.clone(), [2; 32], 0, |_| true).unwrap();
+
+                let mut passive = ep(cfg.clone(), 2, 0);
                 passive.listen(tuple.remote, 1).unwrap();
                 passive.input(0, ip, &syn).unwrap();
-                let child = passive
-                    .connection_id(Tuple {
-                        local: tuple.remote,
-                        remote: tuple.local,
-                    })
-                    .unwrap();
+                let child = passive.connection_id(Tuple { local: tuple.remote, remote: tuple.local }).unwrap();
                 passive.abort(child).unwrap();
                 let (_, reset_child) = packet(&mut passive, 0);
-                assert_ne!(reset_child[13] & RST, 0);
-                // Its reset sent, the child leaves nothing behind.
-                assert!(!passive.connection_exists(child));
-                assert_eq!(passive.next_deadline(), None);
-                // Absolute end-of-clock deadlines saturate, rather than wrapping early.
-                let mut end = Endpoint::new(cfg, [1; 32], u64::MAX - 1, |_| true).unwrap();
-                end.connect(u64::MAX - 1, tuple.local, tuple.remote)
-                    .unwrap();
+                assert!(reset_child[13] & RST != 0 && !passive.connection_exists(child) && passive.next_deadline().is_none());
+
+                let mut end = ep(cfg, 1, u64::MAX - 1);
+                end.connect(u64::MAX - 1, tuple.local, tuple.remote).unwrap();
                 packet(&mut end, u64::MAX - 1);
                 assert_eq!(end.next_deadline(), Some(u64::MAX));
                 (first_isn, next_isn, syn, reset)
@@ -12148,200 +9709,103 @@ mod recovery_observation_tests {
     }
 
     #[test]
-    fn sender_metadata_global_peak_precedes_external_producer_admission() {
-        let config = EndpointConfig {
+    fn sender_metadata_global_peak_and_buffer_setters_budget() {
+        // External producer admission checks peak budget without mutating state on refusal.
+        let cfg = EndpointConfig {
             preallocate_connections: 0,
-            connection: ConnectionConfig {
-                send_capacity: 128,
-                receive_capacity: 1,
-                mss: 64,
-                ..ConnectionConfig::default()
-            },
-            ..EndpointConfig::default()
+            connection: ConnectionConfig { send_capacity: 128, receive_capacity: 1, mss: 64, ..Default::default() },
+            ..Default::default()
         };
-        let mut endpoint = Endpoint::new(config, [1; 32], 0, |_| true).unwrap();
-        let id = endpoint
-            .connect(
-                0,
-                "192.0.2.1:40000".parse().unwrap(),
-                "192.0.2.2:8080".parse().unwrap(),
-            )
-            .unwrap();
+        let mut endpoint = ep(cfg, 1, 0);
+        let id = endpoint.connect(0, sa(1, 40000), sa(2, 8080)).unwrap();
         let charged = endpoint.buffer_bytes();
         endpoint.config.max_buffer_bytes = charged;
-        let request = TxTimestampRequest::default();
-        let result = crate::allocation_tests::fail_after(0, || {
-            endpoint.prepare_write_admission(id, 128, None, request)
-        });
-        // Refused for memory, it waits, as Linux's sk_stream_wait_memory.
-        assert_eq!(result, Err(Error::WouldBlock.into()));
-        assert_eq!(endpoint.memory_throttled_writes(), 1);
-        assert_eq!(endpoint.send_progress(id).unwrap().queued_end, 0);
-        assert_eq!(endpoint.buffer_bytes(), charged);
-        // Admission allocates the send ring and grows the ledgers, charged as
-        // allocated; the write that follows allocates nothing.
+        let req = TxTimestampRequest::default();
+        assert_eq!(
+            crate::allocation_tests::fail_after(0, || endpoint.prepare_write_admission(id, 128, None, req)),
+            Err(Error::WouldBlock.into())
+        );
+        assert_eq!((endpoint.memory_throttled_writes(), endpoint.send_progress(id).unwrap().queued_end, endpoint.buffer_bytes()), (1, 0, charged));
         endpoint.config.max_buffer_bytes = usize::MAX;
-        assert_eq!(
-            endpoint.prepare_write_admission(id, 128, None, request),
-            Ok(128)
-        );
+        assert_eq!(endpoint.prepare_write_admission(id, 128, None, req), Ok(128));
         let prepared = endpoint.buffer_bytes();
-        assert!(prepared > charged);
-        assert_eq!(
-            prepared,
-            endpoint.slot(id).unwrap().connection.buffer_charge() + endpoint.tx_pool_bytes()
-        );
+        assert!(prepared > charged && prepared == endpoint.slot(id).unwrap().connection.buffer_charge() + endpoint.tx_pool_bytes());
         crate::allocation_tests::fail_after(0, || {
-            assert_eq!(
-                endpoint.write_with_timestamp(id, &[1; 128], false, true, None, request),
-                Ok(128)
-            );
+            assert_eq!(endpoint.write_with_timestamp(id, &[1; 128], false, true, None, req), Ok(128));
         });
         assert_eq!(endpoint.buffer_bytes(), prepared);
-    }
 
-    // Both buffer setters are limits: neither allocates, so a budget with
-    // no room left takes either, and the charge does not move (the receive
-    // ring a larger receive size grew, with its staged peak, went in n0bw
-    // stage 1).
-    #[test]
-    fn buffer_setters_allocate_nothing_within_a_full_budget() {
+        // Buffer capacity setters allocate nothing within a full budget.
         for (send, receive) in [(2048, 1), (1024, 2048), (2048, 2048)] {
-            let config = EndpointConfig {
+            let cfg = EndpointConfig {
                 preallocate_connections: 0,
-                connection: ConnectionConfig {
-                    send_capacity: 1024,
-                    receive_capacity: 1,
-                    mss: 64,
-                    ..ConnectionConfig::default()
-                },
-                ..EndpointConfig::default()
+                connection: ConnectionConfig { send_capacity: 1024, receive_capacity: 1, mss: 64, ..Default::default() },
+                ..Default::default()
             };
-            let mut endpoint = Endpoint::new(config, [1; 32], 0, |_| true).unwrap();
-            let id = endpoint
-                .connect(
-                    0,
-                    "192.0.2.1:40000".parse().unwrap(),
-                    "192.0.2.2:8080".parse().unwrap(),
-                )
-                .unwrap();
-            let old = endpoint.buffer_bytes();
-            endpoint.config.max_buffer_bytes = old;
-            endpoint.set_buffer_capacities(id, send, receive).unwrap();
-            assert_eq!(endpoint.buffer_capacities(id).unwrap(), (send, receive));
-            assert_eq!(endpoint.buffer_bytes(), old);
-            assert_eq!(
-                endpoint.buffer_bytes(),
-                endpoint.slot(id).unwrap().connection.buffer_charge()
-            );
-            endpoint.set_buffer_capacities(id, 1, 1).unwrap();
-            assert_eq!(endpoint.buffer_bytes(), old);
+            let mut e = ep(cfg, 1, 0);
+            let id = e.connect(0, sa(1, 40000), sa(2, 8080)).unwrap();
+            let old = e.buffer_bytes();
+            e.config.max_buffer_bytes = old;
+            e.set_buffer_capacities(id, send, receive).unwrap();
+            assert_eq!((e.buffer_capacities(id).unwrap(), e.buffer_bytes(), e.slot(id).unwrap().connection.buffer_charge()), ((send, receive), old, old));
+            e.set_buffer_capacities(id, 1, 1).unwrap();
+            assert_eq!(e.buffer_bytes(), old);
         }
     }
 
-    // preallocate_connections reserves nothing since the pooled receive
-    // rings went (n0bw stage 1, Q4): a connection is charged its open
-    // charge, a failed table insertion and a reclaim give it back.
     #[test]
-    fn open_charge_returns_on_failed_table_insertion_and_reclaim() {
+    fn open_charge_and_reserved_tuple_insert_lifecycle() {
         for target in [0, 1] {
-            let config = EndpointConfig {
+            let cfg = EndpointConfig {
                 max_connections: 1,
                 max_listeners: 1,
                 preallocate_connections: target,
-                connection: ConnectionConfig {
-                    receive_capacity: 17,
-                    send_capacity: 17,
-                    mss: 8,
-                    ..ConnectionConfig::default()
-                },
-                ..EndpointConfig::default()
+                connection: ConnectionConfig { receive_capacity: 17, send_capacity: 17, mss: 8, ..Default::default() },
+                ..Default::default()
             };
-            let tuple = Tuple {
-                local: "192.0.2.1:40000".parse().unwrap(),
-                remote: "192.0.2.2:8080".parse().unwrap(),
-            };
-            let mut endpoint = Endpoint::new(config, [1; 32], 0, |_| true).unwrap();
-            assert_eq!(endpoint.buffer_bytes(), 0);
+            let tuple = Tuple { local: sa(1, 40000), remote: sa(2, 8080) };
+            let mut e = ep(cfg, 1, 0);
+            assert_eq!(e.buffer_bytes(), 0);
             let charge = Connection::open_bytes(8).unwrap();
-            // A full bounded probe table can fail insertion after construction.
-            let mut occupied = tuple;
-            occupied.remote.set_port(occupied.remote.port() + 1);
-            endpoint
-                .tuples
-                .entries
-                .fill(Entry::Occupied(ScopedTuple::unscoped(occupied), 0));
-            let connection = endpoint.new_connection(tuple, 100, None).unwrap();
-            assert_eq!(endpoint.buffer_bytes(), charge);
-            assert_eq!(
-                endpoint.insert(connection, None, None),
-                Err(EndpointError::LimitReached)
-            );
-            assert_eq!(endpoint.buffer_bytes(), 0);
-            endpoint.tuples.entries.fill(Entry::Empty);
-            let id = endpoint.connect(0, tuple.local, tuple.remote).unwrap();
-            assert_eq!(endpoint.buffer_bytes(), charge);
-            let mut remote = tuple.remote;
-            remote.set_port(remote.port() + 1);
-            assert_eq!(
-                endpoint.connect(0, tuple.local, remote),
-                Err(EndpointError::LimitReached)
-            );
-            endpoint.abort(id).unwrap();
-            endpoint.release(id).unwrap();
-            endpoint.poll_transmit(0, &mut [0; 128], 16).unwrap();
-            assert_eq!(endpoint.buffer_bytes(), 0);
+            let occupied = Tuple { local: tuple.local, remote: sa(2, 8081) };
+            e.tuples.buckets.fill(Bucket::occupied(ScopedTuple::unscoped(occupied), 0));
+            let connection = e.new_connection(tuple, 100, None).unwrap();
+            assert_eq!(e.buffer_bytes(), charge);
+            assert_eq!(e.insert(connection, None, None), Err(EndpointError::LimitReached));
+            assert_eq!(e.buffer_bytes(), 0);
+            e.tuples.buckets.fill(Bucket::Empty);
+            let id = e.connect(0, tuple.local, tuple.remote).unwrap();
+            assert_eq!(e.buffer_bytes(), charge);
+            assert_eq!(e.connect(0, tuple.local, sa(2, 8081)), Err(EndpointError::LimitReached));
+            e.abort(id).unwrap();
+            e.release(id).unwrap();
+            e.poll_transmit(0, &mut [0; 128], 16).unwrap();
+            assert_eq!(e.buffer_bytes(), 0);
         }
-    }
 
-    #[test]
-    fn reserved_tuple_insert_rejects_duplicates_and_replacing_a_live_owner() {
-        let config = EndpointConfig {
-            max_connections: 3,
-            ..EndpointConfig::default()
-        };
-        let tuple = Tuple {
-            local: "192.0.2.1:40000".parse().unwrap(),
-            remote: "192.0.2.2:8080".parse().unwrap(),
-        };
-        let mut a = Endpoint::new(config.clone(), [1; 32], 0, |_| true).unwrap();
-        let mut b = Endpoint::new(config, [2; 32], 0, |_| true).unwrap();
+        // Duplicate/live-owner replacement rejected; reset drain reclaims tuple.
+        let cfg = EndpointConfig { max_connections: 3, ..Default::default() };
+        let tuple = Tuple { local: sa(1, 40000), remote: sa(2, 8080) };
+        let (mut a, mut b) = (ep(cfg.clone(), 1, 0), ep(cfg, 2, 0));
         b.listen(tuple.remote, 1).unwrap();
         a.connect(0, tuple.local, tuple.remote).unwrap();
-        let (tx, bytes) = packet(&mut a, 0);
-        b.input(0, tx.ip, &bytes).unwrap();
-        let tuple = Tuple {
-            local: tuple.remote,
-            remote: tuple.local,
-        };
-        let owner = b.connection_id(tuple).unwrap();
-        b.abort(owner).unwrap(); // Terminal pending reset, automatically unlinked/released.
+        xfer(&mut a, &mut b, 0);
+        let rev = Tuple { local: tuple.remote, remote: tuple.local };
+        let owner = b.connection_id(rev).unwrap();
+        b.abort(owner).unwrap();
         let charge = b.buffer_bytes();
-        // The owner is not in TIME-WAIT, and no record holds the tuple.
-        for replaces in [
-            None,
-            Some(Target::Connection(owner.slot)),
-            Some(Target::TimeWait(0)),
-        ] {
-            let connection = b.new_connection(tuple, 100, None).unwrap();
-            assert_eq!(
-                b.insert(connection, None, replaces),
-                Err(EndpointError::AddressInUse)
-            );
-            assert_eq!(b.connection_id(tuple), Some(owner));
-            assert_eq!(b.buffer_bytes(), charge);
+        for replaces in [None, Some(Target::Connection(owner.slot)), Some(Target::TimeWait(0))] {
+            let conn = b.new_connection(rev, 100, None).unwrap();
+            assert_eq!(b.insert(conn, None, replaces), Err(EndpointError::AddressInUse));
+            assert_eq!((b.connection_id(rev), b.buffer_bytes()), (Some(owner), charge));
         }
-        let (tx, _) = packet(&mut b, 0);
-        assert_eq!(tx.connection, Some(owner));
-        // Its reset sent, the released owner is reclaimed with its tuple.
-        assert_eq!(b.next_deadline(), None);
-        assert!(!b.connection_exists(owner));
-        assert_eq!(b.connection_id(tuple), None);
+        assert_eq!(packet(&mut b, 0).0.connection, Some(owner));
+        assert!(b.next_deadline().is_none() && !b.connection_exists(owner) && b.connection_id(rev).is_none());
     }
 
     #[test]
     fn rack_deadline_budget_ready_queue_and_stable_owner() {
-        let config = EndpointConfig {
+        let cfg = EndpointConfig {
             max_connections: 4,
             max_listeners: 1,
             connection: ConnectionConfig {
@@ -12349,89 +9813,53 @@ mod recovery_observation_tests {
                 sack: true,
                 rack: true,
                 prr: true,
-                prr_pacing: false, // Fixed-time ready-queue oracle, not pacing.
+                prr_pacing: false,
                 initial_window: InitialWindow::Iw10,
                 nagle: false,
-                ..ConnectionConfig::default()
+                ..Default::default()
             },
-            ..EndpointConfig::default()
+            ..Default::default()
         };
-        let tuple = Tuple {
-            local: "192.0.2.1:40000".parse().unwrap(),
-            remote: "192.0.2.2:8080".parse().unwrap(),
-        };
-        let mut a = Endpoint::new(config.clone(), [1; 32], 0, |_| true).unwrap();
-        let mut b = Endpoint::new(config, [2; 32], 0, |_| true).unwrap();
+        let tuple = Tuple { local: sa(1, 40000), remote: sa(2, 8080) };
+        let (mut a, mut b) = (ep(cfg.clone(), 1, 0), ep(cfg, 2, 0));
         let listener = b.listen(tuple.remote, 4).unwrap();
         let client = a.connect(0, tuple.local, tuple.remote).unwrap();
-        assert_eq!(a.connection_id(tuple), Some(client));
-        assert!(a.connection_exists(client));
-        assert!(!a.connection_exists(ConnectionId {
-            generation: client.generation + 1,
-            ..client
-        }));
-        let (tx, bytes) = packet(&mut a, 0);
-        assert_eq!(tx.connection, Some(client));
-        b.input(0, tx.ip, &bytes).unwrap();
+        assert!(a.connection_id(tuple) == Some(client) && a.connection_exists(client));
+        assert!(!a.connection_exists(ConnectionId { generation: client.generation + 1, ..client }));
+        assert_eq!(xfer(&mut a, &mut b, 0).connection, Some(client));
         let (tx, bytes) = packet(&mut b, 0);
         let child = tx.connection.unwrap();
         a.input(100_000, tx.ip, &bytes).unwrap();
-        let (tx, bytes) = packet(&mut a, 100_000);
-        b.input(100_000, tx.ip, &bytes).unwrap();
+        xfer(&mut a, &mut b, 100_000);
         assert_eq!(b.accept(listener).unwrap(), child);
         a.write(client, &[1; 10_000]).unwrap();
-        let mut sent = Vec::new();
-        for _ in 0..10 {
-            sent.push(packet(&mut a, 100_000));
-        }
-        let (tx, bytes) = &sent[7];
-        b.input(200_000, tx.ip, bytes).unwrap();
-        let (tx, bytes) = packet(&mut b, 200_000);
-        a.input(200_000, tx.ip, &bytes).unwrap();
+        let sent: Vec<_> = (0..10).map(|_| packet(&mut a, 100_000)).collect();
+        b.input(200_000, sent[7].0.ip, &sent[7].1).unwrap();
+        xfer(&mut b, &mut a, 200_000);
         assert_eq!(a.next_deadline(), Some(225_000));
-        assert!(!a.on_timeout(224_999, 1).unwrap());
-        assert!(a.on_timeout(225_000, 0).unwrap());
-        assert!(!a.on_timeout(225_000, 1).unwrap());
+        assert!(!a.on_timeout(224_999, 1).unwrap() && a.on_timeout(225_000, 0).unwrap() && !a.on_timeout(225_000, 1).unwrap());
         assert!(a.has_pending_output());
         let info = a.transport_info(client).unwrap();
-        assert_eq!((info.recovery, info.lost, info.sacked), (true, 7, 1));
-        assert_eq!(b.transport_info(child).unwrap().receive_used, 1000);
+        assert_eq!((info.recovery, info.lost, info.sacked, b.transport_info(child).unwrap().receive_used), (true, 7, 1, 1000));
         a.enable_output_reservations().unwrap();
         let mut bytes = vec![0; 1500];
-        assert!(a.poll_reserved_transmit(225_000, &mut [0; 20], 16).is_err());
-        assert!(a.has_pending_output());
-        let (output, attempt) = a.poll_reserved_transmit(225_000, &mut bytes, 16).unwrap();
-        let tx = output.packet.unwrap();
-        assert_eq!(tx.connection, Some(client));
-        assert!(a.reject_unsubmitted(attempt.unwrap()).unwrap());
-        let (output, attempt) = a.poll_reserved_transmit(225_000, &mut bytes, 16).unwrap();
-        let tx = output.packet.unwrap();
+        assert!(a.poll_reserved_transmit(225_000, &mut [0; 20], 16).is_err() && a.has_pending_output());
+        let (out, att) = a.poll_reserved_transmit(225_000, &mut bytes, 16).unwrap();
+        assert_eq!(out.packet.unwrap().connection, Some(client));
+        assert!(a.reject_unsubmitted(att.unwrap()).unwrap());
+        let (out, att) = a.poll_reserved_transmit(225_000, &mut bytes, 16).unwrap();
+        let tx = out.packet.unwrap();
         bytes.truncate(tx.len);
-        assert!(a.accept_transmit(225_000, attempt.unwrap()).unwrap());
-        assert_eq!(
-            wire::parse(tx.ip, &bytes).unwrap().header.sequence,
-            wire::parse(sent[0].0.ip, &sent[0].1)
-                .unwrap()
-                .header
-                .sequence
-        );
-        assert_eq!(wire::parse(tx.ip, &bytes).unwrap().payload.len(), 1000);
-        assert!(
-            a.poll_transmit(225_000, &mut [0; 1500], 16)
-                .unwrap()
-                .packet
-                .is_none()
-        );
+        assert!(a.accept_transmit(225_000, att.unwrap()).unwrap());
+        let parsed = wire::parse(tx.ip, &bytes).unwrap();
+        assert_eq!((parsed.header.sequence, parsed.payload.len()), (wire::parse(sent[0].0.ip, &sent[0].1).unwrap().header.sequence, 1000));
+        assert!(a.poll_transmit(225_000, &mut [0; 1500], 16).unwrap().packet.is_none());
         a.abort(client).unwrap();
         a.release(client).unwrap();
-        assert!(a.connection_exists(client));
-        assert_eq!(a.state(client), Err(EndpointError::InvalidHandle));
+        assert!(a.connection_exists(client) && a.state(client) == Err(EndpointError::InvalidHandle));
         let (tx, bytes) = packet(&mut a, 225_000);
-        assert_eq!(tx.connection, Some(client));
-        assert_ne!(wire::parse(tx.ip, &bytes).unwrap().header.flags & RST, 0);
-        assert_eq!(a.connection_id(tuple), None);
-        assert!(!a.connection_exists(client));
-        assert_eq!(a.transport_info(client), Err(EndpointError::InvalidHandle));
+        assert!(tx.connection == Some(client) && wire::parse(tx.ip, &bytes).unwrap().header.flags & RST != 0);
+        assert!(a.connection_id(tuple).is_none() && !a.connection_exists(client) && a.transport_info(client) == Err(EndpointError::InvalidHandle));
     }
 
     #[test]
@@ -12441,54 +9869,35 @@ mod recovery_observation_tests {
     //# If the time-wait timeout expires on a connection, delete the TCB, enter the CLOSED
     //# state, and return.
     fn released_timewait_keeps_its_tuple_and_rejects_reused_generation() {
-        let config = EndpointConfig {
-            max_connections: 2,
-            max_listeners: 1,
-            ..EndpointConfig::default()
-        };
-        let local = "192.0.2.1:40000".parse().unwrap();
-        let remote = "192.0.2.2:8080".parse().unwrap();
-        let mut a = Endpoint::new(config.clone(), [1; 32], 0, |_| true).unwrap();
-        let mut b = Endpoint::new(config, [2; 32], 0, |_| true).unwrap();
+        let cfg = EndpointConfig { max_connections: 2, max_listeners: 1, ..Default::default() };
+        let (local, remote) = (sa(1, 40000), sa(2, 8080));
+        let (mut a, mut b) = (ep(cfg.clone(), 1, 0), ep(cfg, 2, 0));
         let listener = b.listen(remote, 2).unwrap();
         let client = a.connect(0, local, remote).unwrap();
-        let (tx, bytes) = packet(&mut a, 0);
-        b.input(0, tx.ip, &bytes).unwrap();
+        xfer(&mut a, &mut b, 0);
         let (tx, bytes) = packet(&mut b, 0);
         a.input(100, tx.ip, &bytes).unwrap();
-        let (tx, bytes) = packet(&mut a, 100);
-        b.input(100, tx.ip, &bytes).unwrap();
+        xfer(&mut a, &mut b, 100);
         let child = b.accept(listener).unwrap();
         a.shutdown(client).unwrap();
-        let (tx, bytes) = packet(&mut a, 200);
-        b.input(200, tx.ip, &bytes).unwrap();
-        let (tx, bytes) = packet(&mut b, 200);
-        a.input(200, tx.ip, &bytes).unwrap();
+        xfer(&mut a, &mut b, 200);
+        xfer(&mut b, &mut a, 200);
         b.shutdown(child).unwrap();
-        let (tx, bytes) = packet(&mut b, 300);
-        a.input(300, tx.ip, &bytes).unwrap();
-        let (tx, bytes) = packet(&mut a, 300);
-        b.input(300, tx.ip, &bytes).unwrap();
-        assert_eq!(a.state(client), Ok(State::TimeWait));
-        assert!(a.connection_exists(client));
+        xfer(&mut b, &mut a, 300);
+        xfer(&mut a, &mut b, 300);
+        assert!(a.state(client) == Ok(State::TimeWait) && a.connection_exists(client));
         a.release(client).unwrap();
-        // Released, only its TIME-WAIT record remains; the tuple stays taken.
-        assert!(!a.connection_exists(client));
-        assert_eq!(a.state(client), Err(EndpointError::InvalidHandle));
+        assert!(!a.connection_exists(client) && a.state(client) == Err(EndpointError::InvalidHandle));
         let expiry = a.next_deadline().unwrap();
-        assert_eq!(
-            a.connect(expiry - 1, local, remote),
-            Err(EndpointError::AddressInUse)
-        );
+        assert_eq!(a.connect(expiry - 1, local, remote), Err(EndpointError::AddressInUse));
         a.on_timeout(expiry, 8).unwrap();
         a.poll_transmit(expiry, &mut [0; 2000], 8).unwrap();
         assert!(!a.connection_exists(client));
         let replacement = a.connect(expiry, local, remote).unwrap();
-        assert_ne!(replacement, client);
-        assert!(a.connection_exists(replacement));
-        assert!(!a.connection_exists(client));
+        assert!(replacement != client && a.connection_exists(replacement) && !a.connection_exists(client));
         assert_eq!(a.transport_info(client), Err(EndpointError::InvalidHandle));
     }
+
     #[test]
     //= https://www.rfc-editor.org/rfc/rfc6928#section-12
     //= type=test
@@ -12498,653 +9907,291 @@ mod recovery_observation_tests {
         let cfg = EndpointConfig {
             max_connections: 16,
             max_setup_cache_entries: 1,
-            connection: ConnectionConfig {
-                mss: 1_000,
-                nagle: false,
-                initial_window: InitialWindow::Iw10,
-                ..ConnectionConfig::default()
-            },
-            ..EndpointConfig::default()
+            connection: ConnectionConfig { mss: 1_000, nagle: false, initial_window: InitialWindow::Iw10, ..Default::default() },
+            ..Default::default()
         };
-        let mut a = Endpoint::new(cfg.clone(), [1; 32], 0, |_| true).unwrap();
-        let mut now = 0;
+        let (mut a, mut now) = (ep(cfg.clone(), 1, 0), 0);
         for host in [2, 3] {
-            loop {
-                let output = a.poll_transmit(now, &mut [0; 2000], 16).unwrap();
-                if !output.more_work {
-                    break;
-                }
-            }
-            let local = "192.0.2.1:40000".parse().unwrap();
-            let remote: SocketAddr = if host == 2 {
-                "192.0.2.2:8080"
-            } else {
-                "192.0.2.3:8080"
-            }
-            .parse()
-            .unwrap();
-            let mut b = Endpoint::new(cfg.clone(), [2; 32], now, |_| true).unwrap();
+            drain_tx(&mut a, now);
+            let (local, remote) = (sa(1, 40000), sa(host, 8080));
+            let mut b = ep(cfg.clone(), 2, now);
             let listener = b.listen(remote, 4).unwrap();
             let client = a.connect(now, local, remote).unwrap();
-            let (tx, bytes) = packet(&mut a, now);
-            b.input(now, tx.ip, &bytes).unwrap();
-            let (tx, bytes) = packet(&mut b, now + 10);
-            a.input(now + 10, tx.ip, &bytes).unwrap();
-            let (tx, bytes) = packet(&mut a, now + 20);
-            b.input(now + 20, tx.ip, &bytes).unwrap();
+            xfer(&mut a, &mut b, now);
+            xfer(&mut b, &mut a, now + 10);
+            xfer(&mut a, &mut b, now + 20);
             b.accept(listener).unwrap();
-            // Merely opting in/establishing is not loss evidence.
             assert!(a.setup_loss_cache.is_empty() || host == 3);
-            let mut other = local;
-            other.set_port(40_001);
-            let fresh = a.connect(now + 20, other, remote).unwrap();
+            let fresh = a.connect(now + 20, sa(1, 40001), remote).unwrap();
             assert_eq!(a.transport_info(fresh).unwrap().cwnd, 10_000);
             a.write(client, &[7; 5_000]).unwrap();
-            // Poll all output including the unrelated fresh SYN, discard data.
-            loop {
-                let output = a.poll_transmit(now + 30, &mut [0; 2000], 16).unwrap();
-                if !output.more_work {
-                    break;
-                }
-            }
+            drain_tx(&mut a, now + 30);
             let deadline = a.slot(client).unwrap().connection.next_deadline().unwrap();
             a.on_timeout(deadline, 16).unwrap();
             assert!(a.slot(client).unwrap().connection.iw_setup_loss());
             assert_eq!(a.setup_loss_cache.len(), 1);
             assert_eq!(a.setup_loss_cache[0], (local.ip(), remote.ip(), None));
-            other.set_port(40_002);
-            let fallback = a.connect(deadline, other, remote).unwrap();
+            let fallback = a.connect(deadline, sa(1, 40002), remote).unwrap();
             assert_eq!(a.transport_info(fallback).unwrap().cwnd, 4_000);
             now = deadline + 100;
         }
-        let evicted = a
-            .connect(
-                now,
-                "192.0.2.1:40003".parse().unwrap(),
-                "192.0.2.2:8080".parse().unwrap(),
-            )
-            .unwrap();
+        let evicted = a.connect(now, sa(1, 40003), sa(2, 8080)).unwrap();
         assert_eq!(a.transport_info(evicted).unwrap().cwnd, 10_000);
-    }
-    #[test]
-    fn logical_timestamp_discard_releases_only_selected_cookie() {
-        let mut endpoint = Endpoint::new(EndpointConfig::default(), [1; 32], 0, |_| true).unwrap();
-        let id = endpoint
-            .connect(
-                0,
-                "192.0.2.1:40000".parse().unwrap(),
-                "192.0.2.2:8080".parse().unwrap(),
-            )
-            .unwrap();
-        endpoint.set_tx_timestamp_capacity(id, 2).unwrap();
-        for cookie in [1, 2] {
-            endpoint
-                .write_with_timestamp(
-                    id,
-                    b"x",
-                    true,
-                    false,
-                    None,
-                    TxTimestampRequest {
-                        cookie,
-                        acknowledged: true,
-                        ..Default::default()
-                    },
-                )
-                .unwrap();
-        }
-        endpoint.cancel_tx_timestamps(id).unwrap(); // Ready events are discarded too.
-        endpoint.discard_tx_timestamp_request(id, 1).unwrap();
-        assert_eq!(endpoint.next_tx_timestamp(id).unwrap().unwrap().cookie, 2);
-        assert_eq!(endpoint.next_tx_timestamp(id).unwrap(), None);
-        endpoint.set_tx_timestamp_capacity(id, 0).unwrap();
-        assert_eq!(endpoint.send_progress(id).unwrap().queued_end, 2);
     }
 
     #[test]
-    fn targeted_tx_cancel_preserves_other_phases_ranges_events_and_generation() {
-        use crate::{TxStreamRange, TxTimestampOutcome as Outcome, TxTimestampRequest};
+    fn tx_timestamp_discard_targeted_cancel_and_capacity_budget() {
+        use crate::{TxStreamRange, TxTimestampOutcome as Outcome};
         use TxTimestampSource::{Hardware, Software};
         use TxTimestampStage::{Acknowledged, Scheduled, Transmit};
-        let mut endpoint = Endpoint::new(EndpointConfig::default(), [1; 32], 0, |_| true).unwrap();
-        let id = endpoint
-            .connect(
-                0,
-                "192.0.2.1:40000".parse().unwrap(),
-                "192.0.2.2:8080".parse().unwrap(),
-            )
-            .unwrap();
-        endpoint.set_tx_timestamp_capacity(id, 12).unwrap();
-        let request = TxTimestampRequest {
-            cookie: 7,
-            scheduled: true,
-            software_transmit: true,
-            hardware_transmit: true,
-            acknowledged: true,
-        };
-        for byte in [b"a", b"b", b"c"] {
-            endpoint
-                .write_with_timestamp(id, byte, false, false, None, request)
-                .unwrap();
-        }
-        // Equal opaque cookies are deliberately not cancellation identities.
-        let range = TxStreamRange { start: 0, end: 2 };
-        let token = TxTimestampToken::new(id, range);
-        endpoint
-            .report_tx_timestamp(token, Software, 123, TxTimestampClock::RealtimeNanoseconds)
-            .unwrap();
-        endpoint.cancel_tx_timestamp(token, Software).unwrap(); // Preserve ready records.
-        endpoint.cancel_tx_timestamp(token, Hardware).unwrap();
-        endpoint.cancel_tx_timestamp(token, Hardware).unwrap(); // Idempotent, no extra events.
-        endpoint
-            .report_tx_timestamp(token, Hardware, 456, TxTimestampClock::RealtimeNanoseconds)
-            .unwrap(); // Late completion ignored.
-        let mut events = Vec::new();
-        while let Some(event) = endpoint.next_tx_timestamp(id).unwrap() {
-            events.push(event);
-        }
-        assert_eq!(events.len(), 4);
-        assert!(events.iter().all(|e| e.stage == Transmit && e.target < 2));
-        for event in events {
-            assert_eq!(
-                event.outcome,
-                if event.source == Software {
-                    Outcome::Recorded {
-                        value: 123,
-                        clock: TxTimestampClock::RealtimeNanoseconds,
-                    }
-                } else {
-                    Outcome::Cancelled
-                }
-            );
-        }
         let clock = TxTimestampClock::RealtimeNanoseconds;
-        let all = TxStreamRange { start: 0, end: 3 };
+        let all_req = TxTimestampRequest { cookie: 7, scheduled: true, software_transmit: true, hardware_transmit: true, acknowledged: true };
+
+        // 1) Logical cookie discard releases only selected cookie.
+        let mut e = ep(EndpointConfig::default(), 1, 0);
+        let id = e.connect(0, sa(1, 40000), sa(2, 8080)).unwrap();
+        e.set_tx_timestamp_capacity(id, 2).unwrap();
+        for cookie in [1, 2] {
+            e.write_with_timestamp(id, b"x", true, false, None, TxTimestampRequest { cookie, acknowledged: true, ..Default::default() }).unwrap();
+        }
+        e.cancel_tx_timestamps(id).unwrap();
+        e.discard_tx_timestamp_request(id, 1).unwrap();
+        assert_eq!((e.next_tx_timestamp(id).unwrap().unwrap().cookie, e.next_tx_timestamp(id).unwrap()), (2, None));
+        e.set_tx_timestamp_capacity(id, 0).unwrap();
+        assert_eq!(e.send_progress(id).unwrap().queued_end, 2);
+
+        // 2) Targeted TX cancel preserves other phases, ranges, ready events, and generation checks.
+        let mut e = ep(EndpointConfig::default(), 1, 0);
+        let id = e.connect(0, sa(1, 40000), sa(2, 8080)).unwrap();
+        e.set_tx_timestamp_capacity(id, 12).unwrap();
+        for byte in [b"a", b"b", b"c"] {
+            e.write_with_timestamp(id, byte, false, false, None, all_req).unwrap();
+        }
+        let token = TxTimestampToken::new(id, TxStreamRange { start: 0, end: 2 });
+        e.report_tx_timestamp(token, Software, 123, clock).unwrap();
+        e.cancel_tx_timestamp(token, Software).unwrap();
+        e.cancel_tx_timestamp(token, Hardware).unwrap();
+        e.cancel_tx_timestamp(token, Hardware).unwrap();
+        e.report_tx_timestamp(token, Hardware, 456, clock).unwrap();
+        let events: Vec<_> = core::iter::from_fn(|| e.next_tx_timestamp(id).unwrap()).collect();
+        assert!(events.len() == 4 && events.iter().all(|ev| ev.stage == Transmit && ev.target < 2));
+        for ev in events {
+            assert_eq!(ev.outcome, if ev.source == Software { Outcome::Recorded { value: 123, clock } } else { Outcome::Cancelled });
+        }
         for stage in [Scheduled, Acknowledged] {
-            endpoint
-                .slot_mut(id)
-                .unwrap()
-                .connection
-                .tx_timestamps
-                .observe(all, stage, Software, 789, clock);
+            e.slot_mut(id).unwrap().connection.tx_timestamps.observe(TxStreamRange { start: 0, end: 3 }, stage, Software, 789, clock);
         }
         for _ in 0..6 {
-            let event = endpoint.next_tx_timestamp(id).unwrap().unwrap();
-            assert!(matches!(event.stage, Scheduled | Acknowledged));
-            assert_eq!(event.outcome, Outcome::Recorded { value: 789, clock });
+            let ev = e.next_tx_timestamp(id).unwrap().unwrap();
+            assert!(matches!(ev.stage, Scheduled | Acknowledged) && ev.outcome == Outcome::Recorded { value: 789, clock });
         }
         let last = TxTimestampToken::new(id, TxStreamRange { start: 2, end: 3 });
-        for source in [Software, Hardware] {
-            endpoint
-                .report_tx_timestamp(last, source, 999, clock)
-                .unwrap();
-        }
+        for src in [Software, Hardware] { e.report_tx_timestamp(last, src, 999, clock).unwrap(); }
         for _ in 0..2 {
-            let event = endpoint.next_tx_timestamp(id).unwrap().unwrap();
-            assert_eq!(event.target, 2);
-            assert_eq!(event.outcome, Outcome::Recorded { value: 999, clock });
+            let ev = e.next_tx_timestamp(id).unwrap().unwrap();
+            assert_eq!((ev.target, ev.outcome), (2, Outcome::Recorded { value: 999, clock }));
         }
-        assert_eq!(endpoint.next_tx_timestamp(id).unwrap(), None);
-        endpoint.abort(id).unwrap();
-        endpoint.release(id).unwrap();
-        assert_eq!(
-            endpoint.cancel_tx_timestamp(token, Hardware),
-            Err(EndpointError::InvalidHandle)
-        );
-        endpoint.poll_transmit(1, &mut [0; 128], 16).unwrap();
-        endpoint.on_timeout(240_000_001, 16).unwrap();
-        endpoint
-            .poll_transmit(240_000_001, &mut [0; 128], 16)
-            .unwrap();
-        let replacement = endpoint
-            .connect(
-                240_000_001,
-                "192.0.2.1:40000".parse().unwrap(),
-                "192.0.2.2:8080".parse().unwrap(),
-            )
-            .unwrap();
-        assert_eq!(replacement.slot, id.slot);
-        assert_ne!(replacement.generation, id.generation);
-        endpoint.set_tx_timestamp_capacity(replacement, 4).unwrap();
-        endpoint
-            .write_with_timestamp(replacement, b"a", false, false, None, request)
-            .unwrap();
-        assert_eq!(
-            endpoint.cancel_tx_timestamp(token, Hardware),
-            Err(EndpointError::InvalidHandle)
-        );
-        assert_eq!(endpoint.next_tx_timestamp(replacement).unwrap(), None);
-    }
-    #[test]
-    fn tx_timestamp_capacity_peak_budget_allocation_failure_and_buffer_resize() {
-        let mut endpoint = Endpoint::new(EndpointConfig::default(), [1; 32], 0, |_| true).unwrap();
-        let id = endpoint
-            .connect(
-                0,
-                "192.0.2.1:40000".parse().unwrap(),
-                "192.0.2.2:8080".parse().unwrap(),
-            )
-            .unwrap();
-        let baseline = endpoint.buffer_bytes();
-        endpoint.config.max_buffer_bytes = baseline;
-        assert_eq!(
-            endpoint.set_tx_timestamp_capacity(id, 1),
-            Err(Error::NoMemory.into())
-        );
-        assert_eq!(endpoint.buffer_bytes(), baseline);
-        endpoint.config.max_buffer_bytes = usize::MAX;
-        assert_eq!(
-            crate::allocation_tests::fail_after(0, || endpoint.set_tx_timestamp_capacity(id, 4)),
-            Err(Error::NoMemory.into())
-        );
-        assert_eq!(endpoint.buffer_bytes(), baseline);
-        endpoint.set_tx_timestamp_capacity(id, 4).unwrap();
-        let charge = endpoint.buffer_bytes() - baseline;
+        assert_eq!(e.next_tx_timestamp(id).unwrap(), None);
+        e.abort(id).unwrap();
+        e.release(id).unwrap();
+        assert_eq!(e.cancel_tx_timestamp(token, Hardware), Err(EndpointError::InvalidHandle));
+        e.poll_transmit(1, &mut [0; 128], 16).unwrap();
+        e.on_timeout(240_000_001, 16).unwrap();
+        e.poll_transmit(240_000_001, &mut [0; 128], 16).unwrap();
+        let rep = e.connect(240_000_001, sa(1, 40000), sa(2, 8080)).unwrap();
+        assert!(rep.slot == id.slot && rep.generation != id.generation);
+        e.set_tx_timestamp_capacity(rep, 4).unwrap();
+        e.write_with_timestamp(rep, b"a", false, false, None, all_req).unwrap();
+        assert_eq!((e.cancel_tx_timestamp(token, Hardware), e.next_tx_timestamp(rep).unwrap()), (Err(EndpointError::InvalidHandle), None));
+
+        // 3) TX timestamp capacity peak budget, alloc failure, and buffer resize.
+        let mut e = ep(EndpointConfig::default(), 1, 0);
+        let id = e.connect(0, sa(1, 40000), sa(2, 8080)).unwrap();
+        let base = e.buffer_bytes();
+        e.config.max_buffer_bytes = base;
+        assert_eq!((e.set_tx_timestamp_capacity(id, 1), e.buffer_bytes()), (Err(Error::NoMemory.into()), base));
+        e.config.max_buffer_bytes = usize::MAX;
+        assert_eq!(crate::allocation_tests::fail_after(0, || e.set_tx_timestamp_capacity(id, 4)), Err(Error::NoMemory.into()));
+        assert_eq!(e.buffer_bytes(), base);
+        e.set_tx_timestamp_capacity(id, 4).unwrap();
+        let charge = e.buffer_bytes() - base;
         assert!(charge > 0);
-        endpoint.config.max_buffer_bytes = baseline + 2 * charge; // Final size fits, staging does not.
-        assert_eq!(
-            endpoint.set_tx_timestamp_capacity(id, 8),
-            Err(Error::NoMemory.into())
-        );
-        assert_eq!(endpoint.buffer_bytes(), baseline + charge);
-        endpoint.config.max_buffer_bytes = baseline + 3 * charge;
-        endpoint.set_tx_timestamp_capacity(id, 8).unwrap();
-        assert_eq!(endpoint.buffer_bytes(), baseline + 2 * charge);
-        assert_eq!(
-            crate::allocation_tests::fail_after(0, || endpoint.set_tx_timestamp_capacity(id, 4)),
-            Err(Error::NoMemory.into())
-        );
-        assert_eq!(endpoint.buffer_bytes(), baseline + 2 * charge);
-        endpoint.set_tx_timestamp_capacity(id, 4).unwrap();
-        assert_eq!(endpoint.buffer_bytes(), baseline + charge);
-        let request = crate::TxTimestampRequest {
-            cookie: 7,
-            scheduled: true,
-            software_transmit: true,
-            hardware_transmit: true,
-            acknowledged: true,
-        };
-        // The first write allocates the send ring.
-        endpoint.config.max_buffer_bytes = usize::MAX;
-        endpoint
-            .write_with_timestamp(id, b"x", false, false, None, request)
-            .unwrap();
-        assert_eq!(
-            endpoint.set_tx_timestamp_capacity(id, 3),
-            Err(Error::WouldBlock.into())
-        );
-        assert_eq!(
-            crate::allocation_tests::fail_after(0, || endpoint.set_tx_timestamp_capacity(id, 8)),
-            Err(Error::NoMemory.into())
-        );
-        endpoint.set_tx_timestamp_capacity(id, 8).unwrap(); // Preserve pending phases.
-        endpoint.cancel_tx_timestamps(id).unwrap();
-        endpoint.set_tx_timestamp_capacity(id, 4).unwrap(); // Preserve ready events.
-        assert_eq!(
-            endpoint.set_tx_timestamp_capacity(id, 0),
-            Err(Error::WouldBlock.into())
-        );
-        for _ in 0..4 {
-            assert_eq!(
-                endpoint.next_tx_timestamp(id).unwrap().unwrap().outcome,
-                crate::TxTimestampOutcome::Cancelled
-            );
-        }
-        // Timestamp allocation also remains charged during ordinary buffer
-        // resize, which allocates nothing: a full budget takes it.
-        let (send, receive) = endpoint.buffer_capacities(id).unwrap();
-        endpoint.config.max_buffer_bytes = endpoint.buffer_bytes();
-        endpoint
-            .set_buffer_capacities(id, send * 2, receive * 2)
-            .unwrap();
-        assert_eq!(
-            endpoint.buffer_bytes(),
-            endpoint.slot(id).unwrap().connection.buffer_charge() + endpoint.tx_pool_bytes()
-        );
-        let retained = endpoint.buffer_bytes();
-        endpoint.set_tx_timestamp_capacity(id, 0).unwrap();
-        assert_eq!(endpoint.buffer_bytes(), retained - charge);
-        endpoint.abort(id).unwrap();
-        endpoint.release(id).unwrap();
-        endpoint.poll_transmit(1, &mut [0; 128], 16).unwrap();
-        endpoint.on_timeout(240_000_001, 16).unwrap();
-        endpoint
-            .poll_transmit(240_000_001, &mut [0; 128], 16)
-            .unwrap();
-        assert_eq!(endpoint.buffer_bytes(), 0);
-        let replacement = endpoint
-            .connect(
-                240_000_001,
-                "192.0.2.1:40000".parse().unwrap(),
-                "192.0.2.2:8080".parse().unwrap(),
-            )
-            .unwrap();
-        assert_eq!(replacement.slot, id.slot);
-        assert_ne!(replacement.generation, id.generation);
-        assert_eq!(
-            endpoint.write_with_timestamp(replacement, b"x", false, false, None, request),
-            Err(Error::WouldBlock.into())
-        );
+        e.config.max_buffer_bytes = base + 2 * charge;
+        assert_eq!((e.set_tx_timestamp_capacity(id, 8), e.buffer_bytes()), (Err(Error::NoMemory.into()), base + charge));
+        e.config.max_buffer_bytes = base + 3 * charge;
+        e.set_tx_timestamp_capacity(id, 8).unwrap();
+        assert_eq!(e.buffer_bytes(), base + 2 * charge);
+        assert_eq!(crate::allocation_tests::fail_after(0, || e.set_tx_timestamp_capacity(id, 4)), Err(Error::NoMemory.into()));
+        assert_eq!(e.buffer_bytes(), base + 2 * charge);
+        e.set_tx_timestamp_capacity(id, 4).unwrap();
+        assert_eq!(e.buffer_bytes(), base + charge);
+        e.config.max_buffer_bytes = usize::MAX;
+        e.write_with_timestamp(id, b"x", false, false, None, all_req).unwrap();
+        assert_eq!(e.set_tx_timestamp_capacity(id, 3), Err(Error::WouldBlock.into()));
+        assert_eq!(crate::allocation_tests::fail_after(0, || e.set_tx_timestamp_capacity(id, 8)), Err(Error::NoMemory.into()));
+        e.set_tx_timestamp_capacity(id, 8).unwrap();
+        e.cancel_tx_timestamps(id).unwrap();
+        e.set_tx_timestamp_capacity(id, 4).unwrap();
+        assert_eq!(e.set_tx_timestamp_capacity(id, 0), Err(Error::WouldBlock.into()));
+        for _ in 0..4 { assert_eq!(e.next_tx_timestamp(id).unwrap().unwrap().outcome, Outcome::Cancelled); }
+        let (send, recv) = e.buffer_capacities(id).unwrap();
+        e.config.max_buffer_bytes = e.buffer_bytes();
+        e.set_buffer_capacities(id, send * 2, recv * 2).unwrap();
+        assert_eq!(e.buffer_bytes(), e.slot(id).unwrap().connection.buffer_charge() + e.tx_pool_bytes());
+        let retained = e.buffer_bytes();
+        e.set_tx_timestamp_capacity(id, 0).unwrap();
+        assert_eq!(e.buffer_bytes(), retained - charge);
+        abort_and_reclaim(&mut e, id);
+        assert_eq!(e.buffer_bytes(), 0);
+        let rep = e.connect(240_000_001, sa(1, 40000), sa(2, 8080)).unwrap();
+        assert!(rep.slot == id.slot && rep.generation != id.generation);
+        assert_eq!(e.write_with_timestamp(rep, b"x", false, false, None, all_req), Err(Error::WouldBlock.into()));
     }
+
     #[test]
-    fn rx_timestamp_capacity_budget_resize_rollback_and_release() {
+    fn rx_timestamp_capacity_budget_listener_constructor_and_slot_reuse() {
         use crate::{RxTimestamp, TimestampClock};
-        let mut endpoint = Endpoint::new(EndpointConfig::default(), [1; 32], 0, |_| true).unwrap();
-        let id = endpoint
-            .connect(
-                0,
-                "192.0.2.1:40000".parse().unwrap(),
-                "192.0.2.2:8080".parse().unwrap(),
-            )
-            .unwrap();
-        let baseline = endpoint.buffer_bytes();
-        endpoint.config.max_buffer_bytes = baseline;
-        assert_eq!(
-            endpoint.set_rx_timestamp_capacity(id, 1),
-            Err(Error::NoMemory.into())
-        );
-        endpoint.config.max_buffer_bytes = usize::MAX;
-        assert_eq!(
-            crate::allocation_tests::fail_after(0, || endpoint.set_rx_timestamp_capacity(id, 1)),
-            Err(Error::NoMemory.into())
-        );
-        assert_eq!(endpoint.buffer_bytes(), baseline);
-        endpoint.set_rx_timestamp_capacity(id, 1).unwrap();
-        let charge = endpoint.buffer_bytes() - baseline;
-        let timestamps = RxPacketTimestamps {
-            software: Some(RxTimestamp {
-                value: 7,
-                clock: TimestampClock::RealtimeNanoseconds,
-            }),
+        let stamps = RxPacketTimestamps {
+            software: Some(RxTimestamp { value: 7, clock: TimestampClock::RealtimeNanoseconds }),
             hardware: None,
         };
-        // Direct storage setup isolates allocation accounting; wire acceptance tested separately.
-        endpoint
-            .slot_mut(id)
-            .unwrap()
-            .connection
-            .rx_timestamps
-            .insert(0, 3, timestamps);
-        endpoint.config.max_buffer_bytes = baseline + 2 * charge;
-        assert_eq!(
-            endpoint.set_rx_timestamp_capacity(id, 2),
-            Err(Error::NoMemory.into())
-        );
-        assert_eq!(endpoint.rx_timestamp_status(id).unwrap().retained_ranges, 1);
-        assert_eq!(
-            endpoint.set_rx_timestamp_capacity(id, 0),
-            Err(Error::WouldBlock.into())
-        );
-        endpoint.config.max_buffer_bytes = baseline + 3 * charge;
-        assert_eq!(
-            crate::allocation_tests::fail_after(0, || endpoint.set_rx_timestamp_capacity(id, 2)),
-            Err(Error::NoMemory.into())
-        );
-        endpoint.set_rx_timestamp_capacity(id, 2).unwrap();
-        assert_eq!(endpoint.buffer_bytes(), baseline + 2 * charge);
-        assert_eq!(
-            endpoint.slot(id).unwrap().connection.rx_timestamps.at(2),
-            timestamps
-        );
-        // A resize allocates nothing: a full budget takes it.
-        let (send, receive) = endpoint.buffer_capacities(id).unwrap();
-        endpoint.config.max_buffer_bytes = endpoint.buffer_bytes();
-        endpoint
-            .set_buffer_capacities(id, send, receive * 2)
-            .unwrap();
-        assert_eq!(
-            endpoint.buffer_bytes(),
-            endpoint.slot(id).unwrap().connection.buffer_charge()
-        );
-        endpoint.set_buffer_capacities(id, send, 1).unwrap();
-        assert_eq!(
-            endpoint.slot(id).unwrap().connection.rx_timestamps.at(2),
-            timestamps
-        );
-        endpoint
-            .slot_mut(id)
-            .unwrap()
-            .connection
-            .rx_timestamps
-            .consumed(3);
-        let retained = endpoint.buffer_bytes();
-        endpoint.set_rx_timestamp_capacity(id, 0).unwrap();
-        assert_eq!(endpoint.buffer_bytes(), retained - 2 * charge);
-        endpoint.abort(id).unwrap();
-        endpoint.release(id).unwrap();
-        endpoint.poll_transmit(1, &mut [0; 128], 16).unwrap();
-        endpoint.on_timeout(240_000_001, 16).unwrap();
-        endpoint
-            .poll_transmit(240_000_001, &mut [0; 128], 16)
-            .unwrap();
-        assert_eq!(endpoint.buffer_bytes(), 0);
-    }
-    #[test]
-    fn listener_rx_timestamp_budget_constructor_failures_restore_pool_and_backlog() {
-        let tuple = Tuple {
-            local: "192.0.2.2:8080".parse().unwrap(),
-            remote: "192.0.2.1:40000".parse().unwrap(),
-        };
-        let ip = IpMetadata {
-            source: tuple.remote.ip(),
-            destination: tuple.local.ip(),
-        };
+
+        // 1) Connection RX timestamp capacity budget, resize, rollback, and release.
+        let mut e = ep(EndpointConfig::default(), 1, 0);
+        let id = e.connect(0, sa(1, 40000), sa(2, 8080)).unwrap();
+        let base = e.buffer_bytes();
+        e.config.max_buffer_bytes = base;
+        assert_eq!(e.set_rx_timestamp_capacity(id, 1), Err(Error::NoMemory.into()));
+        e.config.max_buffer_bytes = usize::MAX;
+        assert_eq!(crate::allocation_tests::fail_after(0, || e.set_rx_timestamp_capacity(id, 1)), Err(Error::NoMemory.into()));
+        assert_eq!(e.buffer_bytes(), base);
+        e.set_rx_timestamp_capacity(id, 1).unwrap();
+        let charge = e.buffer_bytes() - base;
+        e.slot_mut(id).unwrap().connection.rx_timestamps.insert(0, 3, stamps);
+        e.config.max_buffer_bytes = base + 2 * charge;
+        assert_eq!((e.set_rx_timestamp_capacity(id, 2), e.rx_timestamp_status(id).unwrap().retained_ranges), (Err(Error::NoMemory.into()), 1));
+        assert_eq!(e.set_rx_timestamp_capacity(id, 0), Err(Error::WouldBlock.into()));
+        e.config.max_buffer_bytes = base + 3 * charge;
+        assert_eq!(crate::allocation_tests::fail_after(0, || e.set_rx_timestamp_capacity(id, 2)), Err(Error::NoMemory.into()));
+        e.set_rx_timestamp_capacity(id, 2).unwrap();
+        assert_eq!((e.buffer_bytes(), e.slot(id).unwrap().connection.rx_timestamps.at(2)), (base + 2 * charge, stamps));
+        let (send, recv) = e.buffer_capacities(id).unwrap();
+        e.config.max_buffer_bytes = e.buffer_bytes();
+        e.set_buffer_capacities(id, send, recv * 2).unwrap();
+        assert_eq!(e.buffer_bytes(), e.slot(id).unwrap().connection.buffer_charge());
+        e.set_buffer_capacities(id, send, 1).unwrap();
+        assert_eq!(e.slot(id).unwrap().connection.rx_timestamps.at(2), stamps);
+        e.slot_mut(id).unwrap().connection.rx_timestamps.consumed(3);
+        let retained = e.buffer_bytes();
+        e.set_rx_timestamp_capacity(id, 0).unwrap();
+        assert_eq!(e.buffer_bytes(), retained - 2 * charge);
+        abort_and_reclaim(&mut e, id);
+        assert_eq!(e.buffer_bytes(), 0);
+
+        // 2) Listener RX timestamp budget & constructor allocation failures.
+        let tuple = Tuple { local: sa(2, 8080), remote: sa(1, 40000) };
+        let ip = IpMetadata { source: tuple.remote.ip(), destination: tuple.local.ip() };
         let mut syn = [0; 128];
         let n = wire::encode(
             ip,
-            Header {
-                source_port: tuple.remote.port(),
-                destination_port: tuple.local.port(),
-                sequence: 100,
-                acknowledgment: 0,
-                flags: SYN,
-                window: 64,
-                urgent_pointer: 0,
-            },
-            &[],
-            b"abc",
-            &mut syn,
-        )
-        .unwrap();
-        let stamps = RxPacketTimestamps {
-            software: Some(crate::RxTimestamp {
-                value: 123,
-                clock: crate::TimestampClock::RealtimeNanoseconds,
-            }),
-            hardware: None,
-        };
-        let establish = |endpoint: &mut Endpoint, child: ConnectionId| {
+            Header { source_port: 40000, destination_port: 8080, sequence: 100, acknowledgment: 0, flags: SYN, window: 64, urgent_pointer: 0 },
+            &[], b"abc", &mut syn,
+        ).unwrap();
+        let establish = |e: &mut Endpoint, child: ConnectionId| {
             let mut out = [0; 128];
-            let tx = endpoint
-                .poll_transmit(4, &mut out, 16)
-                .unwrap()
-                .packet
-                .unwrap();
+            let tx = e.poll_transmit(4, &mut out, 16).unwrap().packet.unwrap();
             let reply = wire::parse(tx.ip, &out[..tx.len]).unwrap();
             assert_eq!(reply.header.acknowledgment, 101);
-            let header = Header {
-                source_port: tuple.remote.port(),
-                destination_port: tuple.local.port(),
-                sequence: 101,
-                acknowledgment: reply.header.sequence.wrapping_add(1),
-                flags: ACK,
-                window: 64,
-                urgent_pointer: 0,
-            };
-            let n = wire::encode(ip, header, &[], &[], &mut out).unwrap();
-            endpoint.input(5, ip, &out[..n]).unwrap();
-            assert_eq!(
-                endpoint.slot(child).unwrap().connection.rx_timestamps.at(2),
-                stamps
-            );
-            assert_eq!(endpoint.peek(child, &mut out), Ok(3));
+            let n = wire::encode(
+                ip,
+                Header { source_port: 40000, destination_port: 8080, sequence: 101, acknowledgment: reply.header.sequence.wrapping_add(1), flags: ACK, window: 64, urgent_pointer: 0 },
+                &[], &[], &mut out,
+            ).unwrap();
+            e.input(5, ip, &out[..n]).unwrap();
+            assert_eq!((e.slot(child).unwrap().connection.rx_timestamps.at(2), e.peek(child, &mut out)), (stamps, Ok(3)));
             assert_eq!(&out[..3], b"abc");
         };
-        let base = Connection::open_bytes(8).unwrap();
+        let open_base = Connection::open_bytes(8).unwrap();
         let metadata = RxTimestamps::allocation_bytes(2).unwrap();
-        // The SYN's 3 bytes, held as a frame from the child's construction,
-        // and the deque slot reserved for their promotion.
         let syn_data = {
-            let mut deque = alloc::collections::VecDeque::<ntcp_buffer::RxFrame>::new();
-            deque.try_reserve(1).unwrap();
-            3 + deque.capacity() * core::mem::size_of::<ntcp_buffer::RxFrame>()
-        };
-        // The child's charge once established: its open charge, timestamps
-        // and the queue holding the SYN data.
-        let established = |endpoint: &Endpoint, child| {
-            base + metadata
-                + endpoint
-                    .slot(child)
-                    .unwrap()
-                    .connection
-                    .receive_queue()
-                    .storage()
+            let mut d = alloc::collections::VecDeque::<ntcp_buffer::RxFrame>::new();
+            d.try_reserve(1).unwrap();
+            3 + d.capacity() * core::mem::size_of::<ntcp_buffer::RxFrame>()
         };
         for preallocate in [0, 1] {
             let cfg = EndpointConfig {
                 max_connections: 2,
                 max_listeners: 1,
                 preallocate_connections: preallocate,
-                max_buffer_bytes: base + metadata + syn_data,
-                connection: ConnectionConfig {
-                    send_capacity: 17,
-                    receive_capacity: 17,
-                    mss: 8,
-                    ..Default::default()
-                },
+                max_buffer_bytes: open_base + metadata + syn_data,
+                connection: ConnectionConfig { send_capacity: 17, receive_capacity: 17, mss: 8, ..Default::default() },
                 ..Default::default()
             };
             let make = || {
-                let mut endpoint = Endpoint::new(cfg.clone(), [2; 32], 0, |_| true).unwrap();
-                let listener = endpoint.listen(tuple.local, 2).unwrap();
-                endpoint
-                    .set_listener_rx_timestamp_capacity(listener, 2)
-                    .unwrap();
-                (endpoint, listener)
+                let mut e = ep(cfg.clone(), 2, 0);
+                let l = e.listen(tuple.local, 2).unwrap();
+                e.set_listener_rx_timestamp_capacity(l, 2).unwrap();
+                (e, l)
             };
-            let clean = |endpoint: &Endpoint, listener: ListenerId| {
-                assert_eq!(endpoint.buffer_bytes(), 0);
-                assert_eq!(endpoint.free.len(), 2);
-                assert!(endpoint.slots.iter().all(Option::is_none));
-                let record = endpoint.listener(listener).unwrap();
-                assert!(record.children.is_empty());
-                assert!(record.pending.is_empty());
-                assert_eq!(endpoint.connection_id(tuple), None);
+            let clean = |e: &Endpoint, l: ListenerId| {
+                let r = e.listener(l).unwrap();
+                assert!(e.buffer_bytes() == 0 && e.free.len() == 2 && e.slots.iter().all(Option::is_none));
+                assert!(r.children.is_empty() && r.pending.is_empty() && e.connection_id(tuple).is_none());
             };
-            let (mut endpoint, listener) = make();
-            // A listener's capacity is checked against one open charge with
-            // its metadata: a cap holding two ranges refuses three. SYN data
-            // is charged as the child holds it.
-            endpoint.config.max_buffer_bytes = base + metadata;
-            assert_eq!(
-                endpoint.set_listener_rx_timestamp_capacity(listener, usize::MAX),
-                Err(Error::NoMemory.into())
-            );
-            assert_eq!(
-                endpoint.set_listener_rx_timestamp_capacity(listener, 3),
-                Err(Error::NoMemory.into())
-            );
-            endpoint.config.max_buffer_bytes = base + metadata + syn_data;
-            assert_eq!(endpoint.listener_rx_timestamp_capacity(listener), Ok(2));
-            assert_eq!(endpoint.listener_buffer_capacities(listener), Ok((17, 17)));
-            // Base storage fits, but metadata and SYN data do not.
-            endpoint.config.max_buffer_bytes -= 1;
-            assert_eq!(
-                endpoint.input_with_timestamps(1, ip, 0, Ipv4Options::default(), &syn[..n], stamps),
-                Ok(InputDisposition::Dropped)
-            );
-            clean(&endpoint, listener);
-            endpoint.config.max_buffer_bytes += 1;
-            // Force failure after the complete child (including SYN metadata) exists.
-            let mut occupied = tuple;
-            occupied.remote.set_port(40001);
-            endpoint.tuples.entries.fill(Entry::Occupied(ScopedTuple::unscoped(occupied), 0));
-            assert_eq!(
-                endpoint.input_with_timestamps(2, ip, 0, Ipv4Options::default(), &syn[..n], stamps),
-                Ok(InputDisposition::Dropped)
-            );
-            clean(&endpoint, listener);
-            endpoint.tuples.entries.fill(Entry::Empty);
-            assert_eq!(
-                endpoint.input_with_timestamps(3, ip, 0, Ipv4Options::default(), &syn[..n], stamps),
-                Ok(InputDisposition::Processed)
-            );
-            let child = endpoint.connection_id(tuple).unwrap();
-            assert_eq!(endpoint.buffer_bytes(), base + metadata + syn_data);
-            assert_eq!(endpoint.rx_timestamp_status(child).unwrap().capacity, 2);
-            assert_eq!(
-                endpoint.slot(child).unwrap().connection.rx_timestamps.at(0),
-                stamps
-            );
-            establish(&mut endpoint, child);
+            let (mut e, l) = make();
+            e.config.max_buffer_bytes = open_base + metadata;
+            assert_eq!(e.set_listener_rx_timestamp_capacity(l, usize::MAX), Err(Error::NoMemory.into()));
+            assert_eq!(e.set_listener_rx_timestamp_capacity(l, 3), Err(Error::NoMemory.into()));
+            e.config.max_buffer_bytes = open_base + metadata + syn_data;
+            assert_eq!((e.listener_rx_timestamp_capacity(l), e.listener_buffer_capacities(l)), (Ok(2), Ok((17, 17))));
+            e.config.max_buffer_bytes -= 1;
+            assert_eq!(e.input_with_timestamps(1, ip, 0, Ipv4Options::default(), &syn[..n], stamps), Ok(InputDisposition::Dropped));
+            clean(&e, l);
+            e.config.max_buffer_bytes += 1;
+            e.tuples.buckets.fill(Bucket::occupied(ScopedTuple::unscoped(Tuple { local: tuple.local, remote: sa(1, 40001) }), 0));
+            assert_eq!(e.input_with_timestamps(2, ip, 0, Ipv4Options::default(), &syn[..n], stamps), Ok(InputDisposition::Dropped));
+            clean(&e, l);
+            e.tuples.buckets.fill(Bucket::Empty);
+            assert_eq!(e.input_with_timestamps(3, ip, 0, Ipv4Options::default(), &syn[..n], stamps), Ok(InputDisposition::Processed));
+            let child = e.connection_id(tuple).unwrap();
+            assert_eq!((e.buffer_bytes(), e.rx_timestamp_status(child).unwrap().capacity, e.slot(child).unwrap().connection.rx_timestamps.at(0)), (open_base + metadata + syn_data, 2, stamps));
+            establish(&mut e, child);
 
-            // Walk every constructor allocation, not just the first metadata reserve.
-            let mut failures = 0;
-            let mut succeeded = false;
+            let (mut failures, mut succeeded) = (0, false);
             for fail_at in 0..32 {
-                let (mut endpoint, listener) = make();
-                let result = crate::allocation_tests::fail_after(fail_at, || {
-                    endpoint.input_with_timestamps(
-                        1,
-                        ip,
-                        0,
-                        Ipv4Options::default(),
-                        &syn[..n],
-                        stamps,
-                    )
+                let (mut e, l) = make();
+                let res = crate::allocation_tests::fail_after(fail_at, || {
+                    e.input_with_timestamps(1, ip, 0, Ipv4Options::default(), &syn[..n], stamps)
                 });
-                if result == Ok(InputDisposition::Processed) {
-                    let child = endpoint.connection_id(tuple).unwrap();
-                    assert_eq!(
-                        endpoint.slot(child).unwrap().connection.rx_timestamps.at(2),
-                        stamps
-                    );
-                    establish(&mut endpoint, child);
-                    assert_eq!(endpoint.buffer_bytes(), established(&endpoint, child));
+                if res == Ok(InputDisposition::Processed) {
+                    let child = e.connection_id(tuple).unwrap();
+                    assert_eq!(e.slot(child).unwrap().connection.rx_timestamps.at(2), stamps);
+                    establish(&mut e, child);
+                    assert_eq!(e.buffer_bytes(), open_base + metadata + e.slot(child).unwrap().connection.receive_queue().storage());
                     succeeded = true;
                     break;
                 }
-                assert_eq!(result, Ok(InputDisposition::Dropped));
-                clean(&endpoint, listener);
-                assert_eq!(endpoint.next_event(), None);
-                assert_eq!(endpoint.next_deadline(), None);
-                assert!(!endpoint.has_pending_output());
+                assert_eq!(res, Ok(InputDisposition::Dropped));
+                clean(&e, l);
+                assert!(e.next_event().is_none() && e.next_deadline().is_none() && !e.has_pending_output());
                 failures += 1;
             }
             assert!(succeeded && failures > 1);
         }
-    }
 
-    #[test]
-    fn listener_rx_timestamp_slot_reuse_defaults_and_zero_policy_preserves_legacy_limits() {
-        let mut endpoint = Endpoint::new(EndpointConfig::default(), [1; 32], 0, |_| true).unwrap();
-        let address = "192.0.2.2:8080".parse().unwrap();
-        let listener = endpoint.listen(address, 1).unwrap();
-        endpoint
-            .set_listener_rx_timestamp_capacity(listener, 2)
-            .unwrap();
-        endpoint.close_listener(listener).unwrap();
-        endpoint.poll_transmit(0, &mut [0; 128], 16).unwrap();
-        let next = endpoint.listen(address, 1).unwrap();
-        assert_eq!(next.slot, listener.slot);
-        assert_ne!(next.generation, listener.generation);
-        assert_eq!(endpoint.listener_rx_timestamp_capacity(next), Ok(0));
-        assert_eq!(
-            endpoint.listener_rx_timestamp_capacity(listener),
-            Err(EndpointError::InvalidHandle)
-        );
-        // Existing buffer policy can configure future impossible admission when RX is off.
-        endpoint.config.max_buffer_bytes = 0;
-        endpoint
-            .set_listener_buffer_capacities(next, 17, 17)
-            .unwrap();
-        endpoint
-            .set_listener_rx_timestamp_capacity(next, 0)
-            .unwrap();
-        assert_eq!(
-            endpoint.set_listener_rx_timestamp_capacity(next, 1),
-            Err(Error::NoMemory.into())
-        );
+        // 3) Listener RX timestamp slot reuse defaults and zero policy.
+        let mut e = ep(EndpointConfig::default(), 1, 0);
+        let l = e.listen(sa(2, 8080), 1).unwrap();
+        e.set_listener_rx_timestamp_capacity(l, 2).unwrap();
+        e.close_listener(l).unwrap();
+        e.poll_transmit(0, &mut [0; 128], 16).unwrap();
+        let next = e.listen(sa(2, 8080), 1).unwrap();
+        assert!(next.slot == l.slot && next.generation != l.generation);
+        assert_eq!((e.listener_rx_timestamp_capacity(next), e.listener_rx_timestamp_capacity(l)), (Ok(0), Err(EndpointError::InvalidHandle)));
+        e.config.max_buffer_bytes = 0;
+        e.set_listener_buffer_capacities(next, 17, 17).unwrap();
+        e.set_listener_rx_timestamp_capacity(next, 0).unwrap();
+        assert_eq!(e.set_listener_rx_timestamp_capacity(next, 1), Err(Error::NoMemory.into()));
     }
 }
 
@@ -13152,16 +10199,15 @@ mod recovery_observation_tests {
 mod endpoint_mtu_update_tests {
     use super::*;
 
-    fn endpoint() -> Endpoint {
+    fn ep(route_mtu: Option<u32>) -> Endpoint {
+        let mut pmtud = crate::PmtudConfig::new(1500);
+        pmtud.route_mtu = route_mtu;
         Endpoint::new(
             EndpointConfig {
                 max_connections: 8,
                 max_listeners: 2,
-                connection: ConnectionConfig {
-                    pmtud: Some(crate::PmtudConfig::new(1500)),
-                    ..ConnectionConfig::default()
-                },
-                ..EndpointConfig::default()
+                connection: ConnectionConfig { pmtud: Some(pmtud), ..Default::default() },
+                ..Default::default()
             },
             [1; 32],
             0,
@@ -13170,12 +10216,20 @@ mod endpoint_mtu_update_tests {
         .unwrap()
     }
 
+    fn push_rr_rst(e: &mut Endpoint, echo: Option<u32>) {
+        e.control.push_back((
+            IpMetadata { source: "192.0.2.1".parse().unwrap(), destination: "192.0.2.2".parse().unwrap() },
+            Header { source_port: 1, destination_port: 2, sequence: 0, acknowledgment: 0, flags: RST, window: 0, urgent_pointer: 0 },
+            OutgoingIpv4Options { record_route_slots: Some(9), ..Default::default() },
+            echo, None, None,
+        ));
+    }
+
     #[test]
-    fn endpoint_mtu_update_hidden_child_future_template_and_allocation_ceiling() {
-        let mut a = endpoint();
-        let mut b = endpoint();
-        let local = "192.0.2.1:40000".parse().unwrap();
-        let remote = "192.0.2.2:8080".parse().unwrap();
+    fn endpoint_mtu_update_hidden_child_validation_and_stateless_budget() {
+        // 1) Hidden child, future template, and zero-alloc ceiling.
+        let (mut a, mut b) = (ep(None), ep(None));
+        let (local, remote) = ("192.0.2.1:40000".parse().unwrap(), "192.0.2.2:8080".parse().unwrap());
         let listener = b.listen(remote, 4).unwrap();
         a.connect(0, local, remote).unwrap();
         let mut bytes = [0; 2048];
@@ -13183,205 +10237,62 @@ mod endpoint_mtu_update_tests {
         b.input(1, syn.ip, &bytes[..syn.len]).unwrap();
         let child = b.listener(listener).unwrap().children[0];
         assert!(!b.slot(child).unwrap().accepted_ready);
-        let allocated = b.budget.charged();
-        let mss = b.config.connection.mss;
-        let send_limit = b.config.connection.send_ip_payload_limit;
-        crate::allocation_tests::fail_after(0, || {
-            b.set_endpoint_first_hop_mtu(2, 68).unwrap();
-        });
+        let (allocated, mss, send_limit) = (b.budget.charged(), b.config.connection.mss, b.config.connection.send_ip_payload_limit);
+        crate::allocation_tests::fail_after(0, || b.set_endpoint_first_hop_mtu(2, 68).unwrap());
         assert_eq!(b.path_mtu_info(child).unwrap().unwrap().first_hop_mtu, 68);
         let syn_ack = b.poll_transmit(2, &mut bytes, 16).unwrap().packet.unwrap();
-        assert!(syn_ack.len + 20 <= 68);
-        assert_eq!(
-            wire::parse(syn_ack.ip, &bytes[..syn_ack.len])
-                .unwrap()
-                .header
-                .flags
-                & (SYN | ACK),
-            SYN | ACK
-        );
+        assert!(syn_ack.len + 20 <= 68 && wire::parse(syn_ack.ip, &bytes[..syn_ack.len]).unwrap().header.flags & (SYN | ACK) == SYN | ACK);
         assert!(b.listener(listener).unwrap().pending.is_empty());
-        // Complete the real handshake, then expose the previously hidden child.
         a.input(2, syn_ack.ip, &bytes[..syn_ack.len]).unwrap();
         let ack = a.poll_transmit(2, &mut bytes, 16).unwrap().packet.unwrap();
         b.input(2, ack.ip, &bytes[..ack.len]).unwrap();
         assert_eq!(b.accept(listener).unwrap(), child);
-        let future = b
-            .connect(2, "192.0.2.2:40001".parse().unwrap(), local)
-            .unwrap();
+        let future = b.connect(2, "192.0.2.2:40001".parse().unwrap(), local).unwrap();
         assert_eq!(b.path_mtu_info(future).unwrap().unwrap().first_hop_mtu, 68);
-        let allocated_after_open = b.budget.charged();
-        assert!(allocated_after_open >= allocated);
-        crate::allocation_tests::fail_after(0, || {
-            b.set_endpoint_first_hop_mtu(3, 9000).unwrap();
-        });
-        assert_eq!(b.budget.charged(), allocated_after_open);
-        assert_eq!(b.config.connection.mss, mss);
-        assert_eq!(b.config.connection.send_ip_payload_limit, send_limit);
-        assert_eq!(b.path_mtu_info(child).unwrap().unwrap().current_mtu, 68);
-        assert_eq!(b.config.connection.pmtud.unwrap().first_hop_mtu, 9000);
-    }
+        let after_open = b.budget.charged();
+        assert!(after_open >= allocated);
+        crate::allocation_tests::fail_after(0, || b.set_endpoint_first_hop_mtu(3, 9000).unwrap());
+        assert_eq!((b.budget.charged(), b.config.connection.mss, b.config.connection.send_ip_payload_limit), (after_open, mss, send_limit));
+        assert_eq!((b.path_mtu_info(child).unwrap().unwrap().current_mtu, b.config.connection.pmtud.unwrap().first_hop_mtu), (68, 9000));
 
-    #[test]
-    fn endpoint_mtu_update_validation_is_atomic_for_mixed_families_and_listeners() {
-        let mut e = endpoint();
-        let v4 = e
-            .connect(
-                0,
-                "192.0.2.1:1".parse().unwrap(),
-                "192.0.2.2:2".parse().unwrap(),
-            )
-            .unwrap();
-        let v6 = e
-            .connect(
-                0,
-                "[2001:db8::1]:1".parse().unwrap(),
-                "[2001:db8::2]:2".parse().unwrap(),
-            )
-            .unwrap();
+        // 2) Atomic validation for mixed families, listeners, and disabled PMTUD.
+        let mut e = ep(None);
+        let v4 = e.connect(0, "192.0.2.1:1".parse().unwrap(), "192.0.2.2:2".parse().unwrap()).unwrap();
+        let v6 = e.connect(0, "[2001:db8::1]:1".parse().unwrap(), "[2001:db8::2]:2".parse().unwrap()).unwrap();
         let before = e.path_mtu_info(v4).unwrap();
-        assert_eq!(
-            e.set_endpoint_first_hop_mtu(10, 1279),
-            Err(Error::InvalidArgument.into())
-        );
-        assert_eq!(e.now, 0);
-        assert_eq!(e.path_mtu_info(v4).unwrap(), before);
-        assert_eq!(e.config.connection.pmtud.unwrap().first_hop_mtu, 1500);
+        assert_eq!(e.set_endpoint_first_hop_mtu(10, 1279), Err(Error::InvalidArgument.into()));
+        assert_eq!((e.now, e.path_mtu_info(v4).unwrap(), e.config.connection.pmtud.unwrap().first_hop_mtu), (0, before, 1500));
         e.set_endpoint_first_hop_mtu(1, 1280).unwrap();
         assert_eq!(e.path_mtu_info(v6).unwrap().unwrap().first_hop_mtu, 1280);
-        assert_eq!(
-            e.set_endpoint_first_hop_mtu(0, 1400),
-            Err(Error::TimeWentBackwards.into())
-        );
-        assert_eq!(e.path_mtu_info(v4).unwrap().unwrap().first_hop_mtu, 1280);
-        assert_eq!(
-            e.set_first_hop_mtu(10, v6, 68),
-            Err(Error::InvalidArgument.into())
-        );
-        assert_eq!(e.now, 1);
+        assert_eq!(e.set_endpoint_first_hop_mtu(0, 1400), Err(Error::TimeWentBackwards.into()));
+        assert_eq!((e.path_mtu_info(v4).unwrap().unwrap().first_hop_mtu, e.set_first_hop_mtu(10, v6, 68), e.now), (1280, Err(Error::InvalidArgument.into()), 1));
 
-        let mut listener_only = endpoint();
-        listener_only
-            .listen("[::]:8080".parse().unwrap(), 1)
-            .unwrap();
-        assert_eq!(
-            listener_only.set_endpoint_first_hop_mtu(10, 68),
-            Err(Error::InvalidArgument.into())
-        );
-        assert_eq!(listener_only.now, 0);
-        assert_eq!(
-            listener_only.set_endpoint_first_hop_mtu(10, 67),
-            Err(Error::InvalidArgument.into())
-        );
-
+        let mut lo = ep(None);
+        lo.listen("[::]:8080".parse().unwrap(), 1).unwrap();
+        assert_eq!((lo.set_endpoint_first_hop_mtu(10, 68), lo.now, lo.set_endpoint_first_hop_mtu(10, 67)), (Err(Error::InvalidArgument.into()), 0, Err(Error::InvalidArgument.into())));
         let mut disabled = Endpoint::new(EndpointConfig::default(), [1; 32], 0, |_| true).unwrap();
-        assert_eq!(
-            disabled.set_endpoint_first_hop_mtu(10, 1500),
-            Err(Error::InvalidArgument.into())
-        );
-        assert_eq!(disabled.now, 0);
-    }
+        assert_eq!((disabled.set_endpoint_first_hop_mtu(10, 1500), disabled.now), (Err(Error::InvalidArgument.into()), 0));
 
-    #[test]
-    fn default_route_ceiling_bounds_stateless_reply_and_optional_timestamp() {
+        // 3) Default route ceiling and updated template bound stateless replies.
         for route in [None, Some(68), Some(80)] {
-            let mut policy = crate::PmtudConfig::new(1500);
-            policy.route_mtu = route;
-            let mut e = Endpoint::new(
-                EndpointConfig {
-                    connection: ConnectionConfig {
-                        pmtud: Some(policy),
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                },
-                [1; 32],
-                0,
-                |_| true,
-            )
-            .unwrap();
-            e.control.push_back((
-                IpMetadata {
-                    source: "192.0.2.1".parse().unwrap(),
-                    destination: "192.0.2.2".parse().unwrap(),
-                },
-                Header {
-                    source_port: 1,
-                    destination_port: 2,
-                    sequence: 0,
-                    acknowledgment: 0,
-                    flags: RST,
-                    window: 0,
-                    urgent_pointer: 0,
-                },
-                OutgoingIpv4Options {
-                    record_route_slots: Some(9),
-                    ..Default::default()
-                },
-                Some(100),
-                None,
-                None,
-            ));
-            let mut bytes = [0; 256];
-            let output = e.poll_transmit(1, &mut bytes, 16).unwrap().packet;
+            let mut e = ep(route);
+            push_rr_rst(&mut e, Some(100));
+            let mut buf = [0; 256];
+            let out = e.poll_transmit(1, &mut buf, 16).unwrap().packet;
             if route == Some(68) {
-                assert!(output.is_none());
+                assert!(out.is_none());
             } else {
-                let output = output.unwrap();
-                assert_eq!(output.len, if route.is_some() { 20 } else { 32 });
-                assert!(60 + output.len <= route.unwrap_or(1500) as usize);
-                assert_eq!(
-                    wire::parse(output.ip, &bytes[..output.len])
-                        .unwrap()
-                        .header
-                        .flags,
-                    RST
-                );
+                let out = out.unwrap();
+                assert!(out.len == if route.is_some() { 20 } else { 32 } && 60 + out.len <= route.unwrap_or(1500) as usize);
+                assert_eq!(wire::parse(out.ip, &buf[..out.len]).unwrap().header.flags, RST);
             }
             assert!(e.control.is_empty());
         }
-    }
-
-    #[test]
-    fn endpoint_mtu_update_stateless_budget_uses_new_template() {
-        let mut e = endpoint();
-        let ip = IpMetadata {
-            source: "192.0.2.1".parse().unwrap(),
-            destination: "192.0.2.2".parse().unwrap(),
-        };
-        // A queued reply needs 60 IP bytes with these options: the new floor
-        // leaves no room for its TCP header, so it must be discarded.
-        let options = OutgoingIpv4Options {
-            record_route_slots: Some(9),
-            ..OutgoingIpv4Options::default()
-        };
-        e.control.push_back((
-            ip,
-            Header {
-                source_port: 1,
-                destination_port: 2,
-                sequence: 0,
-                acknowledgment: 0,
-                flags: RST,
-                window: 0,
-                urgent_pointer: 0,
-            },
-            options,
-            None,
-            None,
-            None,
-        ));
+        let mut e = ep(None);
+        push_rr_rst(&mut e, None);
         e.set_endpoint_first_hop_mtu(1, 68).unwrap();
-        assert!(
-            e.poll_transmit(1, &mut [0; 256], 16)
-                .unwrap()
-                .packet
-                .is_none()
-        );
-        assert!(e.control.is_empty());
-        assert_eq!(e.oversized_control_replies(), 1);
-        assert_eq!(e.drop_counts()[DropReason::PktTooBig], 1);
-        assert_eq!(e.drop_counts().total(), 1);
+        assert!(e.poll_transmit(1, &mut [0; 256], 16).unwrap().packet.is_none() && e.control.is_empty());
+        assert_eq!((e.oversized_control_replies(), e.drop_counts()[DropReason::PktTooBig], e.drop_counts().total()), (1, 1, 1));
     }
 }
 
@@ -13456,10 +10367,6 @@ mod timestamp_default_control_tests {
     }
 }
 
-// A write whose storage growth the buffer budget refuses waits for memory as
-// Linux's tcp_sendmsg does in sk_stream_wait_memory: it takes what fits, then
-// would block, and the connection is woken once memory comes back. Whether
-// it is writable does not ask for memory, as tcp_poll does not.
 #[cfg(test)]
 mod memory_wait_tests {
     use super::*;
@@ -13467,8 +10374,8 @@ mod memory_wait_tests {
     use alloc::vec::Vec;
     use core::net::Ipv4Addr;
 
-    // Eight-byte segments, so that a write of a few hundred bytes needs
-    // more ledger entries than the first write allocated.
+    const REMOTE: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2)), 8080);
+
     fn config() -> EndpointConfig {
         EndpointConfig {
             max_connections: 4,
@@ -13478,109 +10385,111 @@ mod memory_wait_tests {
                 receive_capacity: 1024,
                 nagle: false,
                 delayed_ack_us: 0,
-                ..ConnectionConfig::default()
+                ..Default::default()
             },
-            ..EndpointConfig::default()
+            ..Default::default()
         }
     }
-
+    fn tuned(min: usize, tw: u64) -> EndpointConfig {
+        let mut c = config();
+        c.connection.send_capacity_max = 4096;
+        c.connection.send_capacity_min = min;
+        if tw != 0 { c.connection.time_wait_us = tw; }
+        c
+    }
+    fn local(port: u16) -> SocketAddr { SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), port) }
     fn flush(from: &mut Endpoint, to: &mut Endpoint, now: u64) -> bool {
         let pkts = crate::test_support::drain_endpoint(from, now);
         crate::test_support::deliver_packets(to, now, &pkts);
         !pkts.is_empty()
     }
-
-    fn exchange(a: &mut Endpoint, b: &mut Endpoint, now: u64) {
-        crate::test_support::exchange_endpoints(a, b, now);
-    }
-
-    const REMOTE: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2)), 8080);
-
-    fn endpoints() -> (Endpoint, Endpoint, ListenerId) {
-        let a = crate::test_support::make_endpoint(config(), 1, 0);
-        let mut b = crate::test_support::make_endpoint(config(), 2, 0);
+    fn exchange(a: &mut Endpoint, b: &mut Endpoint, now: u64) { crate::test_support::exchange_endpoints(a, b, now); }
+    fn drain(from: &mut Endpoint, now: u64) { let _ = crate::test_support::drain_endpoint(from, now); }
+    fn endpoints_cfg(cfg: EndpointConfig) -> (Endpoint, Endpoint, ListenerId) {
+        let a = crate::test_support::make_endpoint(cfg.clone(), 1, 0);
+        let mut b = crate::test_support::make_endpoint(cfg, 2, 0);
         let listener = b.listen(REMOTE, 4).unwrap();
         (a, b, listener)
     }
-
-    fn connect(
-        a: &mut Endpoint,
-        b: &mut Endpoint,
-        listener: ListenerId,
-        port: u16,
-    ) -> (ConnectionId, ConnectionId) {
-        let local = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), port);
-        let client = a.connect(0, local, REMOTE).unwrap();
+    fn endpoints() -> (Endpoint, Endpoint, ListenerId) { endpoints_cfg(config()) }
+    fn connect(a: &mut Endpoint, b: &mut Endpoint, l: ListenerId, port: u16) -> (ConnectionId, ConnectionId) {
+        let client = a.connect(0, local(port), REMOTE).unwrap();
         exchange(a, b, 0);
-        (client, b.accept(listener).unwrap())
+        (client, b.accept(l).unwrap())
     }
-
-    // The bytes beyond those queued that `id`'s allocated send ring and
-    // ledger entries hold: what a write the budget refuses to grow takes.
-    fn held(a: &Endpoint, id: ConnectionId) -> usize {
-        a.slot(id)
-            .unwrap()
-            .connection
-            .allocated_send_room_in(&a.tx_pool)
-    }
-
-    // Makes `a`'s end of `peer`'s connection hold `bytes` that `peer`, on
-    // `b`, sent and `a`'s application has not read. A connection's receive
-    // memory counts toward its share, as sk_rmem_alloc does in Linux's
-    // __sk_mem_raise_allocated: since a receive size allocates nothing
-    // (n0bw stage 1), this, not a large receive size, keeps a connection
-    // above its fair share.
-    fn hold_unread(a: &mut Endpoint, b: &mut Endpoint, peer: ConnectionId, bytes: usize) {
-        let mut left = bytes;
+    fn connect_big(a: &mut Endpoint, b: &mut Endpoint, l: ListenerId, port: u16, unread: usize) -> (ConnectionId, ConnectionId) {
+        let client = a.connect_with_buffer_capacities(0, local(port), REMOTE, 1024, 65536).unwrap();
+        exchange(a, b, 0);
+        let peer = b.accept(l).unwrap();
+        let mut left = unread;
         while left != 0 {
             left -= b.write(peer, &alloc::vec![9; left.min(1024)]).unwrap_or(0);
             exchange(a, b, 0);
         }
+        (client, peer)
     }
-
-    // More bytes than the ledgers the first write allocated hold entries
-    // for.
-    fn long_data() -> Vec<u8> {
-        (0..512).map(|i| i as u8).collect()
+    fn held(a: &Endpoint, id: ConnectionId) -> usize { a.slot(id).unwrap().connection.allocated_send_room_in(&a.tx_pool) }
+    fn long_data() -> Vec<u8> { (0..512).map(|i| i as u8).collect() }
+    fn retry_at(a: &Endpoint, id: ConnectionId) -> Option<Instant> { a.slot(id).unwrap().memory_retry }
+    fn is_waiting(a: &Endpoint, id: ConnectionId) -> bool { a.slot(id).unwrap().connection.send_memory_throttled() }
+    fn within_vm_wait(from: Instant, at: Instant) -> bool { (from + 2_000..=from + 201_000).contains(&at) }
+    fn taken(res: Result<usize, EndpointError>) -> usize {
+        match res { Err(EndpointError::Connection(Error::WouldBlock)) => 0, r => r.unwrap() }
     }
-
-    // Whether the events since the last call made `id` writable.
-    fn writable(endpoint: &mut Endpoint, id: ConnectionId) -> bool {
-        let mut writable = false;
-        while let Some(event) = endpoint.next_event() {
-            if let Event::Connection(of, events) = event
-                && of == id
-            {
-                writable |= events.writable;
-            }
+    fn enter_pressure(a: &mut Endpoint, pressure: usize, low: usize) {
+        a.config.buffer_pressure_bytes = Some(pressure);
+        a.config.buffer_low_bytes = Some(low);
+        a.charge(1);
+        a.uncharge(1);
+        assert!(a.memory_pressure());
+    }
+    fn woken_ids(ep: &mut Endpoint) -> Vec<ConnectionId> {
+        core::iter::from_fn(|| ep.next_event())
+            .filter_map(|ev| match ev { Event::Connection(id, e) if e.writable => Some(id), _ => None })
+            .collect()
+    }
+    fn writable(ep: &mut Endpoint, id: ConnectionId) -> bool { woken_ids(ep).contains(&id) }
+    fn drain_read(a: &mut Endpoint, b: &mut Endpoint, sender: ConnectionId, server: ConnectionId, steps: u64) -> Vec<u8> {
+        let mut read = Vec::new();
+        for now in 1..steps {
+            exchange(a, b, now);
+            let mut out = [0; 2048];
+            let len = b.read(server, &mut out).unwrap_or(0);
+            read.extend_from_slice(&out[..len]);
+            let c = &a.slot(sender).unwrap().connection;
+            if c.send_progress().queued_end == c.acknowledged() { break; }
         }
-        writable
+        read
+    }
+    fn shared_writer(batch: usize) -> (Endpoint, Endpoint, ConnectionId, ConnectionId, crate::SharedBufferMemory, usize) {
+        let (mut a, mut b, l) = endpoints();
+        let (writer, server) = connect(&mut a, &mut b, l, 40000);
+        assert_eq!(a.write(writer, &[1; 9]), Ok(9));
+        writable(&mut a, writer);
+        b.charge(10_000);
+        let base = a.buffer_bytes() + b.buffer_bytes();
+        let mem = crate::BufferMemory { low: 0, pressure: base, high: base };
+        let group = crate::SharedBufferMemory::new(2, Some(mem), batch).unwrap();
+        a.share_buffer_memory(&group, 0).unwrap();
+        b.share_buffer_memory(&group, 1).unwrap();
+        (a, b, writer, server, group, base)
     }
 
     #[test]
-    fn a_refused_write_takes_what_fits_and_completes_after_the_peer_acks() {
-        let (mut a, mut b, listener) = endpoints();
-        let (client, server) = connect(&mut a, &mut b, listener, 40000);
-        // The first write allocates the send ring and the ledgers.
+    fn refused_write_completion_drain_reclaim_and_release_wakes() {
+        // 1) Refused write takes what fits and completes as peer ACKs free room.
+        let (mut a, mut b, l) = endpoints();
+        let (client, server) = connect(&mut a, &mut b, l, 40000);
         assert_eq!(a.write(client, &[1; 9]), Ok(9));
         writable(&mut a, client);
-        // The budget has no room for the ledgers to grow.
         a.config.max_buffer_bytes = a.buffer_bytes();
         let data = long_data();
         let room = held(&a, client);
         assert!(room > 0 && room < data.len());
-        assert_eq!(a.write(client, &data), Ok(room));
-        assert_eq!(a.memory_throttled_writes(), 1);
-        assert_eq!(
-            a.write(client, &data[room..]),
-            Err(Error::WouldBlock.into())
-        );
-        assert_eq!(a.memory_throttled_writes(), 2);
-        assert_eq!(a.send_admission_room(client, None), Ok(0));
+        assert_eq!((a.write(client, &data), a.memory_throttled_writes()), (Ok(room), 1));
+        assert_eq!((a.write(client, &data[room..]), a.memory_throttled_writes(), a.send_admission_room(client, None)), (Err(Error::WouldBlock.into()), 2, Ok(0)));
         assert!(!writable(&mut a, client));
-        // The peer's ACK frees ring and ledger room the connection holds.
-        let mut now = 1;
-        let mut sent = room;
+        let (mut now, mut sent) = (1, room);
         exchange(&mut a, &mut b, now);
         while sent < data.len() {
             assert!(writable(&mut a, client), "{sent}");
@@ -13590,278 +10499,185 @@ mod memory_wait_tests {
         }
         let mut out = [0; 1024];
         assert_eq!(b.read(server, &mut out), Ok(9 + data.len()));
-        assert_eq!(out[..9], [1; 9]);
-        assert_eq!(out[9..9 + data.len()], data[..]);
-        assert!(a.buffer_bytes() <= a.config.max_buffer_bytes);
-    }
+        assert!(out[..9] == [1; 9] && out[9..9 + data.len()] == data[..] && a.buffer_bytes() <= a.config.max_buffer_bytes);
 
-    // A connection whose queue and flight drained frees ledgers grown past
-    // a page, as Linux frees an emptied retransmission queue's skbs at ACK
-    // and sk_mem_reclaim returns what exceeds its reserve; the return wakes
-    // a writer waiting for memory. Ledgers within a page stay: the next
-    // small write and its exchange reallocate nothing.
-    #[test]
-    fn drained_ledgers_above_a_page_are_freed_and_wake_a_waiter() {
-        let (mut a, mut b, listener) = endpoints();
-        let (bulk, server) = connect(&mut a, &mut b, listener, 40000);
-        let (waiter, _) = connect(&mut a, &mut b, listener, 40001);
+        // 2) Drained oversized ledgers free and wake a waiter; small ledgers stay warm.
+        let (mut a, mut b, l) = endpoints();
+        let (bulk, server) = connect(&mut a, &mut b, l, 40000);
+        let (waiter, _) = connect(&mut a, &mut b, l, 40001);
         let ledgers = |a: &Endpoint| a.slot(bulk).unwrap().connection.ledger_bytes();
-        let data = long_data();
         assert_eq!(a.write(bulk, &data), Ok(data.len()));
-        let held_ledgers = ledgers(&a);
-        let held_tx = a.tx_pool_bytes();
-        assert!(held_ledgers > crate::connection::LEDGER_RESERVE);
-        assert!(held_tx > 0);
+        let (held_l, held_tx) = (ledgers(&a), a.tx_pool_bytes());
+        assert!(held_l > crate::connection::LEDGER_RESERVE && held_tx > 0);
         writable(&mut a, waiter);
         a.config.max_buffer_bytes = a.buffer_bytes();
         assert_eq!(a.write(waiter, &[1; 9]), Err(Error::WouldBlock.into()));
         assert!(!writable(&mut a, waiter));
         let charged = a.buffer_bytes();
-        let mut read = 0;
-        for now in 1..64 {
-            exchange(&mut a, &mut b, now);
-            read += b.read(server, &mut [0; 1024]).unwrap_or(0);
-            if a.slot(bulk).unwrap().connection.send_progress().queued_end
-                == a.acknowledged(bulk).unwrap()
-            {
-                break;
-            }
-        }
-        assert_eq!(read, data.len());
-        assert_eq!(ledgers(&a), 0);
-        // Draining freed both the oversized ledgers and the TxPool chunks
-        // (and the idle tail chunk because a waiter was pending).
-        assert_eq!(a.tx_pool_bytes(), 0);
-        assert_eq!(a.buffer_bytes(), charged - held_ledgers - held_tx);
-        assert!(writable(&mut a, waiter));
-        assert_eq!(a.write(waiter, &[1; 9]), Ok(9));
-        // A small write allocates ledgers within the reserve, which stay
-        // once it is acknowledged.
+        assert_eq!(drain_read(&mut a, &mut b, bulk, server, 64).len(), data.len());
+        assert_eq!((ledgers(&a), a.tx_pool_bytes(), a.buffer_bytes()), (0, 0, charged - held_l - held_tx));
+        assert!(writable(&mut a, waiter) && a.write(waiter, &[1; 9]) == Ok(9));
         a.config.max_buffer_bytes = usize::MAX;
         assert_eq!(a.write(bulk, &[2; 9]), Ok(9));
         let small = ledgers(&a);
         assert!(small > 0 && small <= crate::connection::LEDGER_RESERVE);
         exchange(&mut a, &mut b, 100);
         assert_eq!(b.read(server, &mut [0; 16]), Ok(9));
-        let progress = a.slot(bulk).unwrap().connection.send_progress();
-        assert_eq!(progress.queued_end, progress.acknowledged);
-        assert_eq!(ledgers(&a), small);
-    }
+        let p = a.slot(bulk).unwrap().connection.send_progress();
+        assert_eq!((p.queued_end, ledgers(&a)), (p.acknowledged, small));
 
-    // A connection whose queue drains frees its TxPool chunks and oversized
-    // ledgers, waking a writer waiting for memory. Under an unbounded budget
-    // with no waiters, a small exchange reuses the warm shared tail chunk.
-    #[test]
-    fn drained_send_ring_above_a_page_is_freed_and_wakes_a_waiter() {
-        let (mut a, mut b, listener) = endpoints();
-        let (bulk, server) = connect(&mut a, &mut b, listener, 40000);
-        let (waiter, _) = connect(&mut a, &mut b, listener, 40001);
+        // 3) Drained multi-chunk send ring frees TxPool & ledgers and wakes waiter; warm tail reused.
+        let (mut a, mut b, l) = endpoints();
+        let (bulk, server) = connect(&mut a, &mut b, l, 40000);
+        let (waiter, _) = connect(&mut a, &mut b, l, 40001);
         let entries = |a: &Endpoint| a.slot(bulk).unwrap().connection.send_ring_bytes();
         let ledgers = |a: &Endpoint| a.slot(bulk).unwrap().connection.ledger_bytes();
         a.set_send_buffer(bulk, 40_000).unwrap();
-        let data: Vec<u8> = (0..36_000).map(|i| (i % 251) as u8).collect();
-        assert_eq!(a.write(bulk, &data), Ok(data.len()));
-        assert!(a.tx_pool_bytes() >= 3 * a.tx_pool.chunk_size());
-        let held = a.tx_pool_bytes() + ledgers(&a);
-        assert!(ledgers(&a) > crate::connection::LEDGER_RESERVE);
+        let big: Vec<u8> = (0..36_000).map(|i| (i % 251) as u8).collect();
+        assert_eq!(a.write(bulk, &big), Ok(big.len()));
+        assert!(a.tx_pool_bytes() >= 3 * a.tx_pool.chunk_size() && ledgers(&a) > crate::connection::LEDGER_RESERVE);
+        let held_all = a.tx_pool_bytes() + ledgers(&a);
         writable(&mut a, waiter);
         a.config.max_buffer_bytes = a.buffer_bytes();
         assert_eq!(a.write(waiter, &[1; 9]), Err(Error::WouldBlock.into()));
         assert!(!writable(&mut a, waiter));
         let charged = a.buffer_bytes();
-        let mut read = Vec::new();
-        for now in 1..512 {
-            exchange(&mut a, &mut b, now);
-            let mut out = [0; 2048];
-            let len = b.read(server, &mut out).unwrap_or(0);
-            read.extend_from_slice(&out[..len]);
-            if a.slot(bulk).unwrap().connection.send_progress().queued_end
-                == a.acknowledged(bulk).unwrap()
-            {
-                break;
-            }
-        }
-        assert_eq!(read, data);
-        // Chunks and oversized ledgers are freed and return to the budget.
-        assert_eq!((a.tx_pool_bytes(), ledgers(&a)), (0, 0));
-        assert_eq!(a.buffer_bytes(), charged - held);
-        assert_eq!(a.buffer_capacities(bulk).unwrap().0, 40_000);
-        assert!(writable(&mut a, waiter));
-        assert_eq!(a.write(waiter, &[1; 9]), Ok(9));
-        // A small write shares the warm tail chunk without growing entries
-        // past the reserve, and keeps the tail warm when unpressured.
+        assert_eq!(drain_read(&mut a, &mut b, bulk, server, 512), big);
+        assert_eq!((a.tx_pool_bytes(), ledgers(&a), a.buffer_bytes(), a.buffer_capacities(bulk).unwrap().0), (0, 0, charged - held_all, 40_000));
+        assert!(writable(&mut a, waiter) && a.write(waiter, &[1; 9]) == Ok(9));
         a.config.max_buffer_bytes = usize::MAX;
         let pool_before = a.tx_pool_bytes();
         assert_eq!(a.write(bulk, &[2; 600]), Ok(600));
-        assert_eq!(a.tx_pool_bytes(), pool_before);
-        assert!(entries(&a) <= crate::connection::SEND_RING_RESERVE);
-        for now in 600..610 {
-            exchange(&mut a, &mut b, now);
-            let _ = b.read(server, &mut [0; 1024]);
-        }
-        let progress = a.slot(bulk).unwrap().connection.send_progress();
-        assert_eq!(progress.queued_end, progress.acknowledged);
-        assert!(entries(&a) <= crate::connection::SEND_RING_RESERVE);
-    }
-    // A writer refused a second chunk, whose first chunk the peer then
-    // acknowledges, is woken by the returned chunk memory and becomes
-    // writable again.
-    #[test]
-    fn a_refused_writer_whose_ring_an_ack_frees_is_woken() {
-        let (mut a, mut b, listener) = endpoints();
-        let (client, server) = connect(&mut a, &mut b, listener, 40000);
-        let chunk_size = a.tx_pool.chunk_size();
-        a.set_send_buffer(client, 3 * chunk_size).unwrap();
-        let data: Vec<u8> = (0..2 * chunk_size).map(|i| (i % 251) as u8).collect();
-        // Fill most of the first chunk.
-        assert_eq!(a.write(client, &data[..chunk_size - 1000]), Ok(chunk_size - 1000));
+        assert!(a.tx_pool_bytes() == pool_before && entries(&a) <= crate::connection::SEND_RING_RESERVE);
+        for now in 600..610 { exchange(&mut a, &mut b, now); let _ = b.read(server, &mut [0; 1024]); }
+        let p = a.slot(bulk).unwrap().connection.send_progress();
+        assert!(p.queued_end == p.acknowledged && entries(&a) <= crate::connection::SEND_RING_RESERVE);
+
+        // 4) Refused writer whose first chunk ACK frees is woken.
+        let (mut a, mut b, l) = endpoints();
+        let (client, server) = connect(&mut a, &mut b, l, 40000);
+        let cs = a.tx_pool.chunk_size();
+        a.set_send_buffer(client, 3 * cs).unwrap();
+        let data2: Vec<u8> = (0..2 * cs).map(|i| (i % 251) as u8).collect();
+        assert_eq!(a.write(client, &data2[..cs - 1000]), Ok(cs - 1000));
         assert_eq!(a.tx_pool.live(), 1);
         writable(&mut a, client);
-        // The budget has no room for a second chunk.
         a.config.max_buffer_bytes = a.buffer_bytes();
-        let mut sent = (chunk_size - 1000) + a.write(client, &data[chunk_size - 1000..]).unwrap();
-        assert!(sent < data.len());
-        assert_eq!(a.memory_throttled_writes(), 1);
-        assert_eq!(a.send_admission_room(client, None), Ok(0));
+        let mut sent = (cs - 1000) + a.write(client, &data2[cs - 1000..]).unwrap();
+        assert!(sent < data2.len() && a.memory_throttled_writes() == 1 && a.send_admission_room(client, None) == Ok(0));
         let mut read = Vec::new();
         for now in 1..512 {
             exchange(&mut a, &mut b, now);
             let mut out = [0; 2048];
-            let len = b.read(server, &mut out).unwrap_or(0);
-            read.extend_from_slice(&out[..len]);
-            if read.len() == sent {
-                break;
-            }
+            let n = b.read(server, &mut out).unwrap_or(0);
+            read.extend_from_slice(&out[..n]);
+            if read.len() == sent { break; }
         }
         exchange(&mut a, &mut b, 600);
-        assert_eq!(read, data[..sent]);
-        // The chunk went back to the budget, and with it the writer's wait.
-        assert_eq!(a.tx_pool_bytes(), 0);
-        assert!(a.memory_waiters.is_empty());
-        assert!(writable(&mut a, client));
-        sent += a.write(client, &data[sent..]).unwrap();
+        assert!(read == data2[..sent] && a.tx_pool_bytes() == 0 && a.memory_waiters.is_empty() && writable(&mut a, client));
+        sent += a.write(client, &data2[sent..]).unwrap();
         assert!(sent > read.len());
-    }
 
-    #[test]
-    fn another_connections_release_wakes_a_waiting_writer() {
-        let (mut a, mut b, listener) = endpoints();
-        let (waiter, server) = connect(&mut a, &mut b, listener, 40000);
-        let (other, _) = connect(&mut a, &mut b, listener, 40001);
+        // 5) Another connection's release & returned slack wake a waiting writer.
+        let (mut a, mut b, l) = endpoints();
+        let (waiter, server) = connect(&mut a, &mut b, l, 40000);
+        let (other, _) = connect(&mut a, &mut b, l, 40001);
         assert_eq!(a.write(other, &[2; 9]), Ok(9));
         exchange(&mut a, &mut b, 1);
         writable(&mut a, waiter);
         a.config.max_buffer_bytes = a.buffer_bytes();
-        // No send ring yet, and no room to allocate one.
-        assert_eq!(a.write(waiter, &[1; 9]), Err(Error::WouldBlock.into()));
-        assert_eq!(a.memory_throttled_writes(), 1);
-        assert_eq!(a.send_admission_room(waiter, None), Ok(0));
+        assert_eq!((a.write(waiter, &[1; 9]), a.memory_throttled_writes(), a.send_admission_room(waiter, None)), (Err(Error::WouldBlock.into()), 1, Ok(0)));
         assert!(!writable(&mut a, waiter));
-        // The other connection's end returns its storage to the budget.
         a.abort(other).unwrap();
         a.release(other).unwrap();
         exchange(&mut a, &mut b, 2);
-        // Reclaimed once its reset is out.
-        let reclaimed = 2;
-        assert!(!a.connection_exists(other));
-        assert!(writable(&mut a, waiter));
-        assert_eq!(a.write(waiter, &[1; 9]), Ok(9));
-        exchange(&mut a, &mut b, reclaimed);
-        assert_eq!(b.read(server, &mut [0; 16]), Ok(9));
-        assert!(a.buffer_bytes() <= a.config.max_buffer_bytes);
+        assert!(!a.connection_exists(other) && writable(&mut a, waiter) && a.write(waiter, &[1; 9]) == Ok(9));
+        exchange(&mut a, &mut b, 2);
+        assert!(b.read(server, &mut [0; 16]) == Ok(9) && a.buffer_bytes() <= a.config.max_buffer_bytes);
+
+        let (mut a, mut b, l) = endpoints();
+        let ((writer, _), (other, _), (released, _)) = (connect(&mut a, &mut b, l, 40000), connect(&mut a, &mut b, l, 40001), connect(&mut a, &mut b, l, 40002));
+        a.set_rx_timestamp_capacity(other, 1024).unwrap();
+        let recs = a.slot(other).unwrap().connection.rx_timestamps.storage_bytes();
+        writable(&mut a, writer);
+        a.config.max_buffer_bytes = a.buffer_bytes();
+        for id in [released, writer] { assert_eq!(a.write(id, &[1; 9]), Err(Error::WouldBlock.into())); }
+        assert_eq!(a.memory_waiters.iter().count(), 2);
+        a.abort(released).unwrap();
+        a.release(released).unwrap();
+        assert_eq!(a.memory_waiters.iter().collect::<Vec<_>>(), [writer.slot]);
+        assert!((!a.memory_pressure() || a.buffer_bytes() > a.config.buffer_memory().low) && !writable(&mut a, writer));
+        let charged = a.buffer_bytes();
+        a.set_rx_timestamp_capacity(other, 0).unwrap();
+        assert!(a.buffer_bytes() == charged - recs && a.memory_waiters.is_empty() && writable(&mut a, writer) && a.write(writer, &[1; 9]) == Ok(9));
     }
 
-    // As Linux's tcp_mem: pressure begins once the charge exceeds the
-    // pressure threshold (__sk_mem_raise_allocated) and ends only once it
-    // is at most the low one (__sk_mem_reduce_allocated), whatever it does
-    // between them.
     #[test]
-    fn pressure_begins_above_its_threshold_and_ends_at_low() {
+    fn pressure_hysteresis_thresholds_counters_and_storage_lifecycle() {
+        // 1) Pressure hysteresis & counter chrono.
         let (mut a, _, _) = endpoints();
         let base = a.buffer_bytes();
         a.config.max_buffer_bytes = base + 3000;
         a.config.buffer_pressure_bytes = Some(base + 2000);
         a.config.buffer_low_bytes = Some(base + 1000);
+        assert_eq!(a.memory_counters(), MemoryCounters { buffer_bytes: base, ..Default::default() });
         a.now = 10;
         a.charge(2000);
-        assert!(!a.memory_pressure(), "at the threshold");
+        assert!(!a.memory_pressure());
         a.charge(1);
         assert!(a.memory_pressure());
         a.now = 25;
         a.uncharge(900);
-        assert!(a.memory_pressure(), "above low");
+        assert!(a.memory_pressure());
         a.charge(800);
         a.uncharge(800);
-        assert!(a.memory_pressure(), "above low");
+        assert!(a.memory_pressure());
         a.now = 50;
         a.uncharge(101);
-        assert_eq!(a.buffer_bytes(), base + 1000);
-        assert!(!a.memory_pressure(), "at low");
+        assert!(a.buffer_bytes() == base + 1000 && !a.memory_pressure());
         a.charge(1000);
-        assert!(!a.memory_pressure(), "at the threshold");
+        assert!(!a.memory_pressure());
         a.now = 100;
         a.charge(1);
-        assert!(a.memory_pressure());
+        a.now = 130;
+        let c = a.memory_counters();
+        assert_eq!((c.memory_pressure, c.memory_pressures, c.memory_pressure_us, c.buffer_bytes), (true, 2, 70, base + 2001));
         a.uncharge(2001);
         assert_eq!(a.buffer_bytes(), base);
-    }
 
-    // The storage connections allocate is what enters and leaves pressure.
-    #[test]
-    fn connection_storage_enters_and_leaves_pressure() {
-        let (mut a, mut b, listener) = endpoints();
-        let (client, _) = connect(&mut a, &mut b, listener, 40000);
-        let (other, _) = connect(&mut a, &mut b, listener, 40001);
+        // 2) Connection storage enters and leaves pressure.
+        let (mut a, mut b, l) = endpoints();
+        let ((client, _), (other, _)) = (connect(&mut a, &mut b, l, 40000), connect(&mut a, &mut b, l, 40001));
         let open = a.buffer_bytes();
-        // The first write allocates the shared TxPool tail chunk, send entries,
-        // and ledgers. A second connection's small write shares that tail chunk
-        // and adds only its own entries + ledgers.
         assert_eq!(a.write(client, &[1; 9]), Ok(9));
         let written = a.buffer_bytes();
-        let client_meta_growth = written - open - a.tx_pool_bytes();
-        assert!(client_meta_growth > 0);
+        let meta = written - open - a.tx_pool_bytes();
+        assert!(meta > 0);
         a.config.max_buffer_bytes = written * 4;
-        a.config.buffer_pressure_bytes = Some(written + client_meta_growth - 1);
+        a.config.buffer_pressure_bytes = Some(written + meta - 1);
         a.config.buffer_low_bytes = Some(open / 2);
         assert!(!a.memory_pressure());
         let tx_before = a.tx_pool_bytes();
         assert_eq!(a.write(other, &[1; 9]), Ok(9));
-        assert_eq!(a.tx_pool_bytes(), tx_before, "second write shares tail chunk");
-        assert!(a.memory_pressure());
-        // Reclaiming one connection does not reach low.
+        assert!(a.tx_pool_bytes() == tx_before && a.memory_pressure());
         a.abort(other).unwrap();
         a.release(other).unwrap();
         exchange(&mut a, &mut b, 1);
-        a.on_timeout(1 + a.config.connection.time_wait_us, 64)
-            .unwrap();
-        assert!(!a.connection_exists(other));
-        assert!(a.buffer_bytes() < written);
-        assert!(a.memory_pressure());
+        a.on_timeout(1 + a.config.connection.time_wait_us, 64).unwrap();
+        assert!(!a.connection_exists(other) && a.buffer_bytes() < written && a.memory_pressure());
         a.config.buffer_low_bytes = Some(a.buffer_bytes());
         a.charge(1);
-        assert!(a.memory_pressure(), "only a return leaves");
+        assert!(a.memory_pressure());
         a.uncharge(1);
         assert!(!a.memory_pressure());
-    }
 
-    #[test]
-    fn buffer_memory_resolves_tcp_mem_thresholds() {
-        let config = EndpointConfig {
-            max_buffer_bytes: 3 << 20,
-            ..config()
-        };
-        let memory = config.buffer_memory();
-        assert_eq!(
-            (memory.low, memory.pressure, memory.high),
-            (3 << 19, 2 << 20, 3 << 20)
-        );
-        assert_eq!(alloc::format!("{memory}"), "1572864 2097152 3145728");
-        assert!(config.validate().is_ok());
-        let usize_max = EndpointConfig {
-            max_buffer_bytes: usize::MAX,
-            ..config.clone()
-        };
-        assert_eq!(usize_max.buffer_memory().pressure, usize::MAX / 3 * 2);
+        // 3) BufferMemory threshold resolution & validation.
+        let cfg = EndpointConfig { max_buffer_bytes: 3 << 20, ..config() };
+        let mem = cfg.buffer_memory();
+        assert_eq!((mem.low, mem.pressure, mem.high), (3 << 19, 2 << 20, 3 << 20));
+        assert_eq!(alloc::format!("{mem}"), "1572864 2097152 3145728");
+        assert!(cfg.validate().is_ok());
+        assert_eq!(EndpointConfig { max_buffer_bytes: usize::MAX, ..cfg.clone() }.buffer_memory().pressure, usize::MAX / 3 * 2);
         for (pressure, low, valid) in [
             (Some(2 << 20), Some(1 << 20), true),
             (Some(3 << 20), None, true),
@@ -13869,161 +10685,72 @@ mod memory_wait_tests {
             (None, Some(2 << 20), false),
             (Some((3 << 20) + 1), None, false),
         ] {
-            let config = EndpointConfig {
-                buffer_pressure_bytes: pressure,
-                buffer_low_bytes: low,
-                ..config.clone()
-            };
-            assert_eq!(config.validate().is_ok(), valid, "{pressure:?} {low:?}");
-            assert_eq!(Endpoint::new(config, [1; 32], 0, |_| true).is_ok(), valid);
+            let c = EndpointConfig { buffer_pressure_bytes: pressure, buffer_low_bytes: low, ..cfg.clone() };
+            assert_eq!((c.validate().is_ok(), Endpoint::new(c, [1; 32], 0, |_| true).is_ok()), (valid, valid));
         }
+
+        // 4) Refused opens, SYN drops, and send growths counters.
+        let (mut a, mut b, l) = endpoints();
+        let (client, _) = connect(&mut a, &mut b, l, 40000);
+        assert_eq!(a.write(client, &[1; 9]), Ok(9));
+        a.config.max_buffer_bytes = a.buffer_bytes();
+        assert_eq!((a.connect(0, local(40001), REMOTE), a.memory_counters().memory_refused_opens), (Err(Error::NoMemory.into()), 1));
+        let room = held(&a, client);
+        assert_eq!((a.write(client, &long_data()), a.set_buffer_capacities(client, 1024, 4096)), (Ok(room), Ok(())));
+        let mc = a.memory_counters();
+        assert_eq!((mc.memory_refused_growths, mc.memory_throttled_writes), (1, 1));
+        let mut c = crate::test_support::make_endpoint(config(), 3, 0);
+        b.config.max_buffer_bytes = b.buffer_bytes();
+        c.connect(0, SocketAddr::new("192.0.2.3".parse().unwrap(), 40002), REMOTE).unwrap();
+        flush(&mut c, &mut b, 0);
+        assert_eq!((b.listen_drops(), b.memory_counters().memory_refused_opens, b.memory_counters().memory_refused_growths), (1, 1, 0));
     }
 
-    // A send direction memory pressure applies to: its limit may grow to
-    // 4096 bytes (`send_capacity_max` above `send_capacity`), down to a
-    // 16-byte floor.
-    fn tuned() -> EndpointConfig {
-        let mut config = config();
-        config.connection.send_capacity_max = 4096;
-        config.connection.send_capacity_min = 16;
-        config
-    }
-
-    fn drain(from: &mut Endpoint, now: u64) {
-        let _ = crate::test_support::drain_endpoint(from, now);
-    }
-
-    // The bytes a write took, WouldBlock as none.
-    fn taken(result: Result<usize, EndpointError>) -> usize {
-        match result {
-            Err(EndpointError::Connection(Error::WouldBlock)) => 0,
-            result => result.unwrap(),
-        }
-    }
-
-    // Puts `a` into pressure now: the next charge passes `pressure`.
-    fn enter_pressure(a: &mut Endpoint, pressure: usize, low: usize) {
-        a.config.buffer_pressure_bytes = Some(pressure);
-        a.config.buffer_low_bytes = Some(low);
-        a.charge(1);
-        a.uncharge(1);
-        assert!(a.memory_pressure());
-    }
-
-    // As Linux's __sk_mem_raise_allocated under pressure: a tuned
-    // connection holding its floor and its fair share of the cap grows
-    // nothing, and the refusal moderates its send limit to what it has
-    // queued (sk_stream_moderate_sndbuf); a connection below its fair share
-    // grows, as does one below its floor.
     #[test]
-    fn pressure_refuses_growth_past_the_fair_share_and_moderates_the_limit() {
-        let mut a = Endpoint::new(tuned(), [1; 32], 0, |_| true).unwrap();
-        let mut b = Endpoint::new(tuned(), [2; 32], 0, |_| true).unwrap();
-        let listener = b.listen(REMOTE, 4).unwrap();
-        // The data `big` holds unread keeps it above its fair share.
-        let local = SocketAddr::new("192.0.2.1".parse().unwrap(), 40000);
-        let big = a
-            .connect_with_buffer_capacities(0, local, REMOTE, 1024, 65536)
-            .unwrap();
-        exchange(&mut a, &mut b, 0);
-        let peer = b.accept(listener).unwrap();
-        hold_unread(&mut a, &mut b, peer, 24_576);
-        let (small, _) = connect(&mut a, &mut b, listener, 40001);
-        assert_eq!(a.write(big, &[1; 200]), Ok(200));
-        assert_eq!(a.write(small, &[2; 20]), Ok(20));
-        // Establishment's expansion to ten segments (tcp_init_buffer_space)
-        // stays below the initial limit.
+    fn pressure_fair_share_moderation_fixed_parity_and_selective_wakes() {
+        // 1) Fair-share refusal, sndbuf moderation, and floor recovery.
+        let (mut a, mut b, l) = endpoints_cfg(tuned(16, 0));
+        let (big, _) = connect_big(&mut a, &mut b, l, 40000, 24_576);
+        let (small, _) = connect(&mut a, &mut b, l, 40001);
+        assert_eq!((a.write(big, &[1; 200]), a.write(small, &[2; 20])), (Ok(200), Ok(20)));
         let small_limit = a.buffer_capacities(small).unwrap().0;
         assert_eq!(small_limit, 1024);
         let charged = a.buffer_bytes();
-        let big_conn = &a.slot(big).unwrap().connection;
-        let big_charge = big_conn.buffer_charge() + big_conn.send_chunk_bytes();
-        // Two connections: the fair share is half the cap, which `big`
-        // holds and `small` does not.
+        let big_c = &a.slot(big).unwrap().connection;
+        let big_charge = big_c.buffer_charge() + big_c.send_chunk_bytes();
         a.config.max_buffer_bytes = 2 * big_charge;
         assert!(charged < a.config.max_buffer_bytes);
         enter_pressure(&mut a, charged - 1, charged / 2);
         let room = a.buffer_room();
-        let connection = &a.slot(big).unwrap().connection;
-        assert_eq!(a.send_growth_room(connection, big_charge), 0);
+        assert_eq!(a.send_growth_room(&a.slot(big).unwrap().connection, big_charge), 0);
         writable(&mut a, big);
-        // The write takes what the allocated ledgers hold, if anything.
-        let taken = taken(a.write(big, &[1; 300]));
-        assert!(taken < 300);
-        assert_eq!(a.memory_throttled_writes(), 1);
-        assert_eq!(a.buffer_capacities(big).unwrap().0, 200 + taken);
-        assert_eq!(a.send_admission_room(big, None), Ok(0));
-        assert!(!writable(&mut a, big));
-        // Below its fair share, `small` grows its ledgers.
-        assert!(held(&a, small) < 400);
-        assert_eq!(a.write(small, &[2; 400]), Ok(400));
-        assert_eq!(a.memory_throttled_writes(), 1);
-        assert!(a.buffer_room() < room);
-        assert_eq!(a.buffer_capacities(small).unwrap().0, small_limit);
-        // Once the peer acknowledges everything, `big` holds less than its
-        // floor: it may grow again, within its moderated limit.
+        let got = taken(a.write(big, &[1; 300]));
+        assert!(got < 300 && a.memory_throttled_writes() == 1 && a.buffer_capacities(big).unwrap().0 == 200 + got);
+        assert!(a.send_admission_room(big, None) == Ok(0) && !writable(&mut a, big));
+        assert!(held(&a, small) < 400 && a.write(small, &[2; 400]) == Ok(400));
+        assert!(a.memory_throttled_writes() == 1 && a.buffer_room() < room && a.buffer_capacities(small).unwrap().0 == small_limit);
         exchange(&mut a, &mut b, 1);
-        let connection = &a.slot(big).unwrap().connection;
-        let progress = connection.send_progress();
-        assert_eq!(progress.queued_end, progress.acknowledged);
-        assert_eq!(
-            a.send_growth_room(connection, connection.buffer_charge()),
-            a.buffer_room()
-        );
-        assert!(writable(&mut a, big));
-        assert_eq!(a.write(big, &[1; 300]), Ok(300.min(200 + taken)));
-        assert!(a.memory_pressure());
-    }
+        let c = &a.slot(big).unwrap().connection;
+        assert_eq!((c.send_progress().queued_end, a.send_growth_room(c, c.buffer_charge())), (c.send_progress().acknowledged, a.buffer_room()));
+        assert!(writable(&mut a, big) && a.write(big, &[1; 300]) == Ok(300.min(200 + got)) && a.memory_pressure());
 
-    // A release that leaves the endpoint in pressure does not wake a writer
-    // pressure refused, whatever room the cap has; the release that ends
-    // pressure does (__sk_mem_reduce_allocated, sk_stream_write_space).
-    #[test]
-    fn the_end_of_pressure_wakes_a_writer_pressure_refused() {
-        // An aborted connection's slot answers for its reset this long.
-        let mut config = tuned();
-        config.connection.time_wait_us = 10;
-        config.connection.send_capacity_min = 1;
-        let mut a = Endpoint::new(config.clone(), [1; 32], 0, |_| true).unwrap();
-        let mut b = Endpoint::new(config, [2; 32], 0, |_| true).unwrap();
-        let listener = b.listen(REMOTE, 4).unwrap();
-        // The data the writer holds unread keeps it above its fair share.
-        let local = SocketAddr::new("192.0.2.1".parse().unwrap(), 40000);
-        let writer = a
-            .connect_with_buffer_capacities(0, local, REMOTE, 1024, 65536)
-            .unwrap();
-        exchange(&mut a, &mut b, 0);
-        let peer = b.accept(listener).unwrap();
-        hold_unread(&mut a, &mut b, peer, 24_576);
-        let (first, _) = connect(&mut a, &mut b, listener, 40001);
-        let (second, _) = connect(&mut a, &mut b, listener, 40002);
-        let (_idle, _) = connect(&mut a, &mut b, listener, 40003);
-        assert_eq!(a.write(writer, &[1; 9]), Ok(9));
-        assert_eq!(a.write(first, &[2; 200]), Ok(200));
-        assert_eq!(a.write(second, &[3; 200]), Ok(200));
+        // 2) End of pressure wakes writer; release staying in pressure does not.
+        let (mut a, mut b, l) = endpoints_cfg(tuned(1, 10));
+        let (writer, _) = connect_big(&mut a, &mut b, l, 40000, 24_576);
+        let ((first, _), (second, _), _) = (connect(&mut a, &mut b, l, 40001), connect(&mut a, &mut b, l, 40002), connect(&mut a, &mut b, l, 40003));
+        assert_eq!((a.write(writer, &[1; 9]), a.write(first, &[2; 200]), a.write(second, &[3; 200])), (Ok(9), Ok(200), Ok(200)));
         drain(&mut a, 1);
         let charged = a.buffer_bytes();
-        let writer_conn = &a.slot(writer).unwrap().connection;
-        let writer_charge = writer_conn.buffer_charge() + writer_conn.send_chunk_bytes();
-        // `first` and `second` share the tail chunk with `writer`, so
-        // reclaiming them frees their own connection charges while `writer`
-        // keeps the shared chunk alive.
-        let first_charge = a.slot(first).unwrap().connection.buffer_charge();
-        let second_charge = a.slot(second).unwrap().connection.buffer_charge();
-        // Two connections left still hold the writer to half the cap.
-        a.config.max_buffer_bytes = 2 * writer_charge;
-        assert!(charged < a.config.max_buffer_bytes);
-        enter_pressure(&mut a, charged - 1, charged - first_charge - second_charge);
+        let wc = &a.slot(writer).unwrap().connection;
+        let w_charge = wc.buffer_charge() + wc.send_chunk_bytes();
+        let (fc, sc) = (a.slot(first).unwrap().connection.buffer_charge(), a.slot(second).unwrap().connection.buffer_charge());
+        a.config.max_buffer_bytes = 2 * w_charge;
+        enter_pressure(&mut a, charged - 1, charged - fc - sc);
         writable(&mut a, writer);
-        // The write takes what the allocated ledgers hold, and the limit
-        // falls to what is then queued (sk_stream_moderate_sndbuf).
-        let usage = a.transport_info(writer).unwrap().send_used;
-        let room = held(&a, writer);
-        assert_eq!(a.write(writer, &long_data()), Ok(room));
-        assert_eq!(a.memory_throttled_writes(), 1);
+        let (usage, room) = (a.transport_info(writer).unwrap().send_used, held(&a, writer));
+        assert_eq!((a.write(writer, &long_data()), a.memory_throttled_writes()), (Ok(room), 1));
         let limit = a.buffer_capacities(writer).unwrap().0;
-        assert_eq!(limit, usage + room);
-        assert!(!writable(&mut a, writer));
+        assert!(limit == usage + room && !writable(&mut a, writer) && is_waiting(&a, writer));
         let reclaim = |a: &mut Endpoint, id: ConnectionId, now: u64| {
             a.abort(id).unwrap();
             a.release(id).unwrap();
@@ -14031,738 +10758,265 @@ mod memory_wait_tests {
             a.on_timeout(now + 10, 64).unwrap();
             assert!(!a.connection_exists(id));
         };
-        let waiting = |a: &Endpoint| a.slot(writer).unwrap().connection.send_memory_throttled();
-        assert!(waiting(&a));
         reclaim(&mut a, first, 2);
-        assert!(a.memory_pressure());
-        assert!(a.buffer_room() >= first_charge);
-        assert!(waiting(&a));
-        assert!(!writable(&mut a, writer));
+        assert!(a.memory_pressure() && a.buffer_room() >= fc && is_waiting(&a, writer) && !writable(&mut a, writer));
         reclaim(&mut a, second, 20);
-        assert!(!a.memory_pressure());
-        assert!(!waiting(&a));
-        // Its moderated limit is full until the peer acknowledges what
-        // `drain` dropped, once the retransmission timer sends it again.
-        assert!(!writable(&mut a, writer));
+        assert!(!a.memory_pressure() && !is_waiting(&a, writer) && !writable(&mut a, writer));
         a.on_timeout(5_000_000, 64).unwrap();
         exchange(&mut a, &mut b, 5_000_000);
-        assert!(writable(&mut a, writer));
-        assert_eq!(a.write(writer, &[1; 64]), Ok(64.min(limit)));
-        assert_eq!(a.memory_throttled_writes(), 1);
-    }
+        assert!(writable(&mut a, writer) && a.write(writer, &[1; 64]) == Ok(64.min(limit)) && a.memory_throttled_writes() == 1);
 
-    // A fixed send direction (send_capacity_max at send_capacity) is held
-    // to the hard cap alone: pressure leaves its trace as it was. A tuned
-    // one, which pressure holds back, shows that the comparison sees it.
-    #[test]
-    fn pressure_leaves_a_fixed_configuration_as_it_was() {
-        // The write results, every packet `a` sent and its throttled
-        // writes, for a client among four connections that takes more than
-        // its fair share: under pressure from the start, or only once a
-        // growth passes the cap.
-        #[allow(clippy::type_complexity)]
-        fn transfer(
-            fixed: bool,
-            early: bool,
-        ) -> (Vec<Result<usize, EndpointError>>, Vec<Vec<u8>>, u64) {
-            let mut config = tuned();
-            config.connection.send_capacity_min = 1;
-            if fixed {
-                config.connection.send_capacity_max = config.connection.send_capacity;
-            }
-            let mut a = Endpoint::new(config.clone(), [1; 32], 0, |_| true).unwrap();
-            let mut b = Endpoint::new(config, [2; 32], 0, |_| true).unwrap();
-            let listener = b.listen(REMOTE, 4).unwrap();
-            // The data the client holds unread keeps it above its fair
-            // share.
-            let local = SocketAddr::new("192.0.2.1".parse().unwrap(), 40000);
-            let client = a
-                .connect_with_buffer_capacities(0, local, REMOTE, 1024, 65536)
-                .unwrap();
-            exchange(&mut a, &mut b, 0);
-            let server = b.accept(listener).unwrap();
-            hold_unread(&mut a, &mut b, server, 4096);
-            for port in 40001..40004 {
-                connect(&mut a, &mut b, listener, port);
-            }
-            // Room to grow the ledgers for a quarter of the limit, not for
-            // all of it.
+        // 3) Fixed config trace invariant under pressure; tuned config differs.
+        let transfer = |fixed: bool, early: bool| {
+            let mut cfg = tuned(1, 0);
+            if fixed { cfg.connection.send_capacity_max = cfg.connection.send_capacity; }
+            let (mut a, mut b, l) = endpoints_cfg(cfg);
+            let (client, server) = connect_big(&mut a, &mut b, l, 40000, 4096);
+            for port in 40001..40004 { connect(&mut a, &mut b, l, port); }
             assert_eq!(a.write(client, &[1; 9]), Ok(9));
             a.config.max_buffer_bytes = a.buffer_bytes() + 16384;
-            if early {
-                enter_pressure(&mut a, 1, 0);
-            } else {
-                a.config.buffer_pressure_bytes = Some(a.config.max_buffer_bytes);
-            }
-            let mut results = Vec::new();
-            let mut packets = Vec::new();
-            let data: Vec<u8> = (0..1015).map(|i| i as u8).collect();
-            let mut sent = 0;
-            let mut read = 0;
+            if early { enter_pressure(&mut a, 1, 0); } else { a.config.buffer_pressure_bytes = Some(a.config.max_buffer_bytes); }
+            let (mut results, mut packets, data) = (Vec::new(), Vec::new(), (0..1015).map(|i| i as u8).collect::<Vec<_>>());
+            let (mut sent, mut read) = (0, 0);
             for now in 2..200 {
                 if sent < data.len() {
-                    let result = a.write(client, &data[sent..]);
-                    if let Ok(count) = result {
-                        sent += count;
-                    }
-                    results.push(result);
+                    let r = a.write(client, &data[sent..]);
+                    if let Ok(n) = r { sent += n; }
+                    results.push(r);
                 }
                 loop {
                     let mut moved = false;
                     loop {
                         let mut bytes = [0; 2048];
-                        let output = a.poll_transmit(now, &mut bytes, 16).unwrap();
-                        if let Some(packet) = output.packet {
-                            packets.push(bytes[..packet.len].to_vec());
-                            b.input(now, packet.ip, &bytes[..packet.len]).unwrap();
+                        let out = a.poll_transmit(now, &mut bytes, 16).unwrap();
+                        if let Some(pkt) = out.packet {
+                            packets.push(bytes[..pkt.len].to_vec());
+                            b.input(now, pkt.ip, &bytes[..pkt.len]).unwrap();
                             moved = true;
                         }
-                        if !output.more_work {
-                            break;
-                        }
+                        if !out.more_work { break; }
                     }
-                    if !(flush(&mut b, &mut a, now) | moved) {
-                        break;
-                    }
+                    if !(flush(&mut b, &mut a, now) | moved) { break; }
                 }
                 read += b.read(server, &mut [0; 512]).unwrap_or(0);
-                if read == data.len() + 9 {
-                    break;
-                }
+                if read == data.len() + 9 { break; }
             }
             (results, packets, a.memory_throttled_writes())
-        }
+        };
         let late = transfer(true, false);
-        assert!(late.2 > 0);
-        assert_eq!(late.1.iter().map(|p| p.len() - 20).sum::<usize>(), 1024);
+        assert!(late.2 > 0 && late.1.iter().map(|p| p.len() - 20).sum::<usize>() == 1024);
         assert_eq!(transfer(true, true), late);
         assert_ne!(transfer(false, true), transfer(false, false));
-    }
 
-    // Pressure time counts in the endpoint's clock, the current pressure
-    // included up to it (TCPMemoryPressures, TCPMemoryPressuresChrono).
-    #[test]
-    fn memory_counters_count_pressures_and_their_time() {
-        let (mut a, _, _) = endpoints();
-        let base = a.buffer_bytes();
-        a.config.max_buffer_bytes = base + 3000;
-        a.config.buffer_pressure_bytes = Some(base + 2000);
-        a.config.buffer_low_bytes = Some(base + 1000);
-        assert_eq!(
-            a.memory_counters(),
-            MemoryCounters {
-                buffer_bytes: base,
-                ..MemoryCounters::default()
-            }
-        );
-        a.now = 10;
-        a.charge(2001);
-        a.now = 50;
-        a.uncharge(1001);
-        a.now = 100;
-        a.charge(1001);
-        a.now = 130;
-        let counters = a.memory_counters();
-        assert!(counters.memory_pressure);
-        assert_eq!(counters.memory_pressures, 2);
-        assert_eq!(counters.memory_pressure_us, 40 + 30);
-        assert_eq!(counters.buffer_bytes, base + 2001);
-    }
-
-    // An active open, a SYN and a send growth the budget refuses each
-    // count, the SYN in listen_drops too.
-    #[test]
-    fn memory_counters_count_refused_opens_and_growths() {
-        let (mut a, mut b, listener) = endpoints();
-        let (client, _) = connect(&mut a, &mut b, listener, 40000);
-        assert_eq!(a.write(client, &[1; 9]), Ok(9));
-        a.config.max_buffer_bytes = a.buffer_bytes();
-        let local = SocketAddr::new("192.0.2.1".parse().unwrap(), 40001);
-        assert_eq!(
-            a.connect(0, local, REMOTE),
-            Err(Error::NoMemory.into())
-        );
-        assert_eq!(a.memory_counters().memory_refused_opens, 1);
-        // The ledgers hold entries for `room` more bytes; more is refused.
-        let room = held(&a, client);
-        assert_eq!(a.write(client, &long_data()), Ok(room));
-        // A larger receive size allocates nothing, so it is not refused
-        // (the receive ring it grew went in n0bw stage 1).
-        assert_eq!(a.set_buffer_capacities(client, 1024, 4096), Ok(()));
-        let counters = a.memory_counters();
-        assert_eq!(counters.memory_refused_growths, 1);
-        assert_eq!(counters.memory_throttled_writes, 1);
-        // The server has room for none: its SYN is dropped.
-        let mut c = Endpoint::new(config(), [3; 32], 0, |_| true).unwrap();
-        b.config.max_buffer_bytes = b.buffer_bytes();
-        let local = SocketAddr::new("192.0.2.3".parse().unwrap(), 40002);
-        c.connect(0, local, REMOTE).unwrap();
-        flush(&mut c, &mut b, 0);
-        assert_eq!(b.listen_drops(), 1);
-        assert_eq!(b.memory_counters().memory_refused_opens, 1);
-        assert_eq!(b.memory_counters().memory_refused_growths, 0);
-    }
-
-    // Storage a connection gives back outside pressure wakes a writer as a
-    // reclaim does; a released waiter leaves the queue.
-    #[test]
-    fn returned_slack_wakes_a_waiting_writer() {
-        let (mut a, mut b, listener) = endpoints();
-        let (writer, _) = connect(&mut a, &mut b, listener, 40000);
-        let (other, _) = connect(&mut a, &mut b, listener, 40001);
-        let (released, _) = connect(&mut a, &mut b, listener, 40002);
-        a.set_rx_timestamp_capacity(other, 1024).unwrap();
-        let records = a
-            .slot(other)
-            .unwrap()
-            .connection
-            .rx_timestamps
-            .storage_bytes();
-        writable(&mut a, writer);
-        a.config.max_buffer_bytes = a.buffer_bytes();
-        assert_eq!(a.write(released, &[1; 9]), Err(Error::WouldBlock.into()));
-        assert_eq!(a.write(writer, &[1; 9]), Err(Error::WouldBlock.into()));
-        assert_eq!(a.memory_waiters.iter().count(), 2);
-        a.abort(released).unwrap();
-        a.release(released).unwrap();
-        assert_eq!(a.memory_waiters.iter().collect::<Vec<_>>(), [writer.slot]);
-        assert!(!a.memory_pressure() || a.buffer_bytes() > a.config.buffer_memory().low);
-        assert!(!writable(&mut a, writer));
-        // The other connection's timestamp records shrink.
-        let charged = a.buffer_bytes();
-        a.set_rx_timestamp_capacity(other, 0).unwrap();
-        assert_eq!(a.buffer_bytes(), charged - records);
-        assert!(a.memory_waiters.is_empty());
-        assert!(writable(&mut a, writer));
-        assert_eq!(a.write(writer, &[1; 9]), Ok(9));
-    }
-
-    // Two endpoints of one group, charging through reserves of `batch`
-    // bytes: the group sees each member's charge late by less than one
-    // batch, members share one pressure state and connection count, and a
-    // member that goes takes its charge out.
-    #[test]
-    fn shared_buffer_memory_publishes_in_batches_with_bounded_lag() {
-        let (mut a, mut b, listener) = endpoints();
-        connect(&mut a, &mut b, listener, 40000);
-        connect(&mut a, &mut b, listener, 40001);
-        let (base_a, base_b) = (a.buffer_bytes(), b.buffer_bytes());
-        let base = base_a + base_b;
-        let memory = crate::BufferMemory {
-            low: base + 3000,
-            pressure: base + 6000,
-            high: base + 10_000,
-        };
-        let batch = 1000;
-        let group = crate::SharedBufferMemory::new(2, Some(memory), batch).unwrap();
-        a.share_buffer_memory(&group, 0).unwrap();
-        assert_eq!(
-            b.share_buffer_memory(&group, 0),
-            Err(Error::InvalidArgument.into())
-        );
-        b.share_buffer_memory(&group, 1).unwrap();
-        assert_eq!(
-            a.share_buffer_memory(&group, 1),
-            Err(Error::InvalidArgument.into())
-        );
-        assert_eq!(group.buffer_bytes(), base);
-        assert_eq!(group.connections(), 4);
-        assert_eq!(a.budget.sockets(), 4);
-        // Below a batch nothing is published; each member sees its own.
-        a.charge(999);
-        b.charge(999);
-        assert_eq!(group.buffer_bytes(), base);
-        assert_eq!(a.budget.allocated(), base + 999);
-        let truth = a.buffer_bytes() + b.buffer_bytes();
-        assert!(truth - group.buffer_bytes() < 2 * batch);
-        a.charge(1);
-        assert_eq!(group.buffer_bytes(), base + 1000);
-        assert_eq!(b.budget.allocated(), base + 1000 + 999);
-        // Past the group's pressure threshold both members are in pressure,
-        // and the group counts one entry.
-        a.charge(5000);
-        assert_eq!(group.buffer_bytes(), base + 6000);
-        assert!(!a.memory_pressure());
-        a.charge(1);
-        assert!(a.memory_pressure() && b.memory_pressure() && group.memory_pressure());
-        assert_eq!(b.memory_counters().memory_pressures, 1);
-        // The room each sees is the group's.
-        assert_eq!(b.buffer_room(), memory.high - (base + 6000 + 999));
-        // A return that brings the group to low ends it for both, seen
-        // through what has been published.
-        a.uncharge(2000);
-        assert_eq!(group.buffer_bytes(), base + 4001);
-        assert!(a.memory_pressure());
-        b.uncharge(999);
-        assert!(b.memory_pressure(), "the group is above low");
-        a.uncharge(1000);
-        assert_eq!(group.buffer_bytes(), base + 3001);
-        assert!(a.memory_pressure(), "above low");
-        // The member's own reserve counts in what it sees.
-        a.uncharge(1);
-        assert_eq!(group.buffer_bytes(), base + 3001);
-        assert!(!a.memory_pressure() && !b.memory_pressure());
-        assert!(a.take_memory_returned());
-        assert!(!a.take_memory_returned());
-        assert_eq!(a.memory_counters().memory_pressures, 1);
-        assert_eq!(a.memory_counters().buffer_bytes, base_a + 3000);
-        // b leaves: its charge and connections go with it.
-        assert_eq!(b.buffer_bytes(), base_b);
-        drop(b);
-        assert_eq!(group.buffer_bytes(), base_a + 3001);
-        assert_eq!(group.connections(), 2);
-    }
-
-    // A member whose writer waits for memory is flagged; another member
-    // that returns memory says so, and the waiting member's next poll wakes
-    // the writer (sk_stream_write_space after another CPU's release).
-    #[test]
-    fn shared_buffer_memory_returned_by_one_member_wakes_anothers_writer() {
-        let (mut a, mut b, listener) = endpoints();
-        let (writer, server) = connect(&mut a, &mut b, listener, 40000);
-        assert_eq!(a.write(writer, &[1; 9]), Ok(9));
-        writable(&mut a, writer);
-        // Storage b will give back.
-        b.charge(10_000);
-        let base = a.buffer_bytes() + b.buffer_bytes();
-        let memory = crate::BufferMemory {
-            low: 0,
-            pressure: base,
-            high: base,
-        };
-        let group = crate::SharedBufferMemory::new(2, Some(memory), 1).unwrap();
-        a.share_buffer_memory(&group, 0).unwrap();
-        b.share_buffer_memory(&group, 1).unwrap();
-        assert!(!group.waiting(0));
-        let data = long_data();
-        let room = held(&a, writer);
-        assert_eq!(a.write(writer, &data), Ok(room));
-        assert!(group.waiting(0));
-        assert!(!writable(&mut a, writer));
-        assert!(!a.poll_shared_memory());
-        b.uncharge(10_000);
-        assert!(b.take_memory_returned());
-        assert!(group.waiting(0));
-        assert!(!writable(&mut a, writer));
-        assert!(a.poll_shared_memory());
-        assert!(!group.waiting(0));
-        assert!(!a.poll_shared_memory());
-        exchange(&mut a, &mut b, 1);
-        // The server reads what it received, which the group charged, and
-        // keeps it charged as its receive forward allocation: the writer
-        // takes only what the group's room still holds.
-        while b.read(server, &mut [0; 1024]).is_ok() {}
-        let forward = b.slot(server).unwrap().connection.receive_forward();
-        assert!(forward != 0 && forward <= crate::connection::RECEIVE_FORWARD);
-        assert!(writable(&mut a, writer));
-        let wrote = a.write(writer, &data[room..]).unwrap();
-        assert!(wrote < data.len() - room);
-        assert!(group.waiting(0));
-        // The server's end returns its forward allocation, which wakes the
-        // writer for the rest.
-        let before = group.buffer_bytes();
-        b.abort(server).unwrap();
-        assert_eq!(b.slot(server).unwrap().connection.receive_forward(), 0);
-        assert!(group.buffer_bytes() <= before - forward);
-        assert!(b.take_memory_returned());
-        assert!(a.poll_shared_memory());
-        assert!(writable(&mut a, writer));
-        assert_eq!(
-            a.write(writer, &data[room + wrote..]),
-            Ok(data.len() - room - wrote)
-        );
-    }
-
-    // A waiting writer whose own write finds memory another member returned,
-    // before its member's poll woke it, ends its wait with that write as
-    // the wake would have: the room it was held from is writable, so an
-    // embedding that was told it was not writable hears of it.
-    #[test]
-    fn a_waiting_writers_own_growth_ends_its_wait_as_a_wake() {
-        let (mut a, mut b, listener) = endpoints();
-        let (writer, _) = connect(&mut a, &mut b, listener, 40000);
-        assert_eq!(a.write(writer, &[1; 9]), Ok(9));
-        writable(&mut a, writer);
-        b.charge(10_000);
-        let base = a.buffer_bytes() + b.buffer_bytes();
-        let memory = crate::BufferMemory {
-            low: 0,
-            pressure: base,
-            high: base,
-        };
-        let group = crate::SharedBufferMemory::new(2, Some(memory), 1).unwrap();
-        a.share_buffer_memory(&group, 0).unwrap();
-        b.share_buffer_memory(&group, 1).unwrap();
-        let data = long_data();
-        let room = held(&a, writer);
-        assert_eq!(a.write(writer, &data), Ok(room));
-        assert_eq!(a.send_admission_room(writer, None), Ok(0));
-        assert!(!writable(&mut a, writer));
-        b.uncharge(10_000);
-        assert!(group.waiting(0));
-        assert_eq!(a.write(writer, &data[room..room + 1]), Ok(1));
-        assert!(!group.waiting(0));
-        assert!(a.memory_waiters.is_empty());
-        assert!(a.send_admission_room(writer, None).unwrap() > 0);
-        assert!(writable(&mut a, writer));
-    }
-
-    // A writer with nothing queued is writable, as Linux's tcp_poll finds
-    // __sk_stream_is_writeable without asking for memory, also while the
-    // budget refuses the storage its write needs: the write finds
-    // WouldBlock. A return too small for a send ring does not wake it, as
-    // its write would be refused again; the next, which makes room, does,
-    // and the write goes through.
-    #[test]
-    fn a_writable_writer_refused_memory_is_woken_by_the_first_return_its_write_fits() {
-        let (mut a, mut b, listener) = endpoints();
-        let (writer, _) = connect(&mut a, &mut b, listener, 40000);
-        let (few, _) = connect(&mut a, &mut b, listener, 40001);
-        let (many, _) = connect(&mut a, &mut b, listener, 40002);
-        let records = |a: &Endpoint, id: ConnectionId| {
-            a.slot(id).unwrap().connection.rx_timestamps.storage_bytes()
-        };
-        a.set_rx_timestamp_capacity(few, 1).unwrap();
-        a.set_rx_timestamp_capacity(many, 1024).unwrap();
-        let (small, large) = (records(&a, few), records(&a, many));
-        assert!(small > 0 && small < crate::connection::SEND_RING_RESERVE);
-        assert!(large > 2 * crate::connection::SEND_RING_RESERVE, "{large}");
-        writable(&mut a, writer);
-        a.config.max_buffer_bytes = a.buffer_bytes();
-        assert_eq!(a.stream_writable(writer, None), Ok(true));
-        assert_eq!(a.write(writer, &[1; 9]), Err(Error::WouldBlock.into()));
-        assert_eq!(a.memory_throttled_writes(), 1);
-        assert_eq!(a.stream_writable(writer, None), Ok(true));
-        assert_eq!(a.send_admission_room(writer, None), Ok(0));
-        assert!(!writable(&mut a, writer));
-        // Too little for a send ring: it waits on.
-        a.set_rx_timestamp_capacity(few, 0).unwrap();
-        assert_eq!(a.memory_waiters.iter().collect::<Vec<_>>(), [writer.slot]);
-        assert!(!writable(&mut a, writer));
-        assert_eq!(a.send_admission_room(writer, None), Ok(0));
-        // Enough.
-        a.set_rx_timestamp_capacity(many, 0).unwrap();
-        assert!(a.memory_waiters.is_empty());
-        assert!(writable(&mut a, writer));
-        assert_eq!(a.write(writer, &[1; 9]), Ok(9));
-        assert_eq!(a.memory_throttled_writes(), 1);
-        assert!(!a.slot(writer).unwrap().connection.send_memory_throttled());
-    }
-
-    // Under pressure a return wakes the waiters that may grow: a fixed send
-    // direction the full cap refused is woken, while a tuned one holding its
-    // fair share stays until pressure ends (__sk_mem_raise_allocated).
-    // Neither one's writability asks for memory: the fixed one is writable
-    // throughout, and the tuned one is not, because the refusal moderated
-    // its limit to what it queued (sk_stream_moderate_sndbuf).
-    #[test]
-    fn under_pressure_a_return_wakes_a_writer_below_its_fair_share_only() {
-        let mut a = Endpoint::new(tuned(), [1; 32], 0, |_| true).unwrap();
-        let mut b = Endpoint::new(tuned(), [2; 32], 0, |_| true).unwrap();
-        let listener = b.listen(REMOTE, 4).unwrap();
-        // The data `big` holds unread keeps it above its fair share.
-        let local = SocketAddr::new("192.0.2.1".parse().unwrap(), 40000);
-        let big = a
-            .connect_with_buffer_capacities(0, local, REMOTE, 1024, 65536)
-            .unwrap();
-        exchange(&mut a, &mut b, 0);
-        let peer = b.accept(listener).unwrap();
-        // Above a third of a cap that also holds `other`'s records.
-        hold_unread(&mut a, &mut b, peer, 16384);
-        let (fixed, _) = connect(&mut a, &mut b, listener, 40001);
-        let (other, _) = connect(&mut a, &mut b, listener, 40002);
+        // 4) Return under pressure wakes below-fair-share fixed writer only; end of pressure wakes tuned writer.
+        let (mut a, mut b, l) = endpoints_cfg(tuned(16, 0));
+        let (big, _) = connect_big(&mut a, &mut b, l, 40000, 16384);
+        let ((fixed, _), (other, _)) = (connect(&mut a, &mut b, l, 40001), connect(&mut a, &mut b, l, 40002));
         a.set_send_buffer(fixed, 1024).unwrap();
-        assert_eq!(a.write(big, &[1; 200]), Ok(200));
-        assert_eq!(a.write(fixed, &[2; 20]), Ok(20));
+        assert_eq!((a.write(big, &[1; 200]), a.write(fixed, &[2; 20])), (Ok(200), Ok(20)));
         a.set_rx_timestamp_capacity(other, 1024).unwrap();
-        let records = a
-            .slot(other)
-            .unwrap()
-            .connection
-            .rx_timestamps
-            .storage_bytes();
+        let recs = a.slot(other).unwrap().connection.rx_timestamps.storage_bytes();
         drain(&mut a, 1);
         writable(&mut a, big);
         writable(&mut a, fixed);
-        // The cap is full, and pressure stays on after the return below.
         let charged = a.buffer_bytes();
         a.config.max_buffer_bytes = charged;
         enter_pressure(&mut a, charged - 1, 1);
         let big_charge = a.slot(big).unwrap().connection.buffer_charge();
-        let connection = &a.slot(big).unwrap().connection;
-        assert_eq!(a.send_growth_room(connection, big_charge), 0);
-        assert!(taken(a.write(fixed, &[2; 400])) < 400);
-        assert!(taken(a.write(big, &[1; 300])) < 300);
-        assert_eq!(a.memory_throttled_writes(), 2);
-        assert_eq!(a.stream_writable(fixed, None), Ok(true));
-        assert_eq!(a.stream_writable(big, None), Ok(false));
+        assert_eq!(a.send_growth_room(&a.slot(big).unwrap().connection, big_charge), 0);
+        assert!(taken(a.write(fixed, &[2; 400])) < 400 && taken(a.write(big, &[1; 300])) < 300);
+        assert_eq!((a.memory_throttled_writes(), a.stream_writable(fixed, None), a.stream_writable(big, None)), (2, Ok(true), Ok(false)));
         assert!(!writable(&mut a, fixed) && !writable(&mut a, big));
-        let waiting = |a: &Endpoint, id| a.slot(id).unwrap().connection.send_memory_throttled();
-        // Another connection's records go back; pressure stays.
         a.set_rx_timestamp_capacity(other, 0).unwrap();
-        assert_eq!(a.buffer_bytes(), charged - records);
-        assert!(a.memory_pressure());
-        assert!(!waiting(&a, fixed) && waiting(&a, big));
-        assert!(writable(&mut a, fixed));
-        assert!(!writable(&mut a, big));
-        assert!(taken(a.write(fixed, &[2; 400])) > 0);
-        // Pressure ends: the tuned writer is woken, writable once ACKs
-        // drain its moderated limit.
+        assert!(a.buffer_bytes() == charged - recs && a.memory_pressure() && !is_waiting(&a, fixed) && is_waiting(&a, big));
+        assert!(writable(&mut a, fixed) && !writable(&mut a, big) && taken(a.write(fixed, &[2; 400])) > 0);
         a.config.buffer_pressure_bytes = Some(a.config.max_buffer_bytes);
         a.config.buffer_low_bytes = Some(a.config.max_buffer_bytes);
         a.charge(1);
         a.uncharge(1);
-        assert!(!a.memory_pressure());
-        assert!(!waiting(&a, big));
-        assert!(a.memory_waiters.is_empty());
-        assert_eq!(a.stream_writable(big, None), Ok(false));
+        assert!(!a.memory_pressure() && !is_waiting(&a, big) && a.memory_waiters.is_empty() && a.stream_writable(big, None) == Ok(false));
     }
 
-    // A refused write of a group member that finds another member's return
-    // too small for its growth wakes no other waiter it cannot feed and
-    // not itself: its write takes what its storage holds, WouldBlock here,
-    // and nothing grows past the group's cap. (Its refusal looks for
-    // returns to wake its member's other waiters; waking itself there
-    // would end its wait inside the write, which would then grow its
-    // storage with no budget.)
     #[test]
-    fn a_refused_write_does_not_wake_itself_on_a_return_too_small_for_it() {
-        let (mut a, mut b, listener) = endpoints();
-        let (writer, _) = connect(&mut a, &mut b, listener, 40000);
-        assert_eq!(a.write(writer, &[1; 9]), Ok(9));
-        writable(&mut a, writer);
-        b.charge(10_000);
-        let base = a.buffer_bytes() + b.buffer_bytes();
-        let memory = crate::BufferMemory {
-            low: 0,
-            pressure: base,
-            high: base,
-        };
-        let group = crate::SharedBufferMemory::new(2, Some(memory), 1).unwrap();
+    fn shared_buffer_memory_batches_wakes_growth_and_leave() {
+        // 1) Batched publication, bounded lag, shared pressure, and drop leave.
+        let (mut a, mut b, l) = endpoints();
+        connect(&mut a, &mut b, l, 40000);
+        connect(&mut a, &mut b, l, 40001);
+        let (base_a, base_b) = (a.buffer_bytes(), b.buffer_bytes());
+        let base = base_a + base_b;
+        let mem = crate::BufferMemory { low: base + 3000, pressure: base + 6000, high: base + 10_000 };
+        let group = crate::SharedBufferMemory::new(2, Some(mem), 1000).unwrap();
         a.share_buffer_memory(&group, 0).unwrap();
+        assert_eq!(b.share_buffer_memory(&group, 0), Err(Error::InvalidArgument.into()));
         b.share_buffer_memory(&group, 1).unwrap();
+        assert_eq!(a.share_buffer_memory(&group, 1), Err(Error::InvalidArgument.into()));
+        assert_eq!((group.buffer_bytes(), group.connections(), a.budget.sockets()), (base, 4, 4));
+        a.charge(999);
+        b.charge(999);
+        assert_eq!((group.buffer_bytes(), a.budget.allocated()), (base, base + 999));
+        assert!(a.buffer_bytes() + b.buffer_bytes() - group.buffer_bytes() < 2000);
+        a.charge(1);
+        assert_eq!((group.buffer_bytes(), b.budget.allocated()), (base + 1000, base + 1999));
+        a.charge(5000);
+        assert!(group.buffer_bytes() == base + 6000 && !a.memory_pressure());
+        a.charge(1);
+        assert!(a.memory_pressure() && b.memory_pressure() && group.memory_pressure() && b.memory_counters().memory_pressures == 1);
+        assert_eq!(b.buffer_room(), mem.high - (base + 6999));
+        a.uncharge(2000);
+        assert!(group.buffer_bytes() == base + 4001 && a.memory_pressure());
+        b.uncharge(999);
+        assert!(b.memory_pressure());
+        a.uncharge(1000);
+        assert!(group.buffer_bytes() == base + 3001 && a.memory_pressure());
+        a.uncharge(1);
+        assert!(group.buffer_bytes() == base + 3001 && !a.memory_pressure() && !b.memory_pressure());
+        assert!(a.take_memory_returned() && !a.take_memory_returned());
+        assert_eq!((a.memory_counters().memory_pressures, a.memory_counters().buffer_bytes, b.buffer_bytes()), (1, base_a + 3000, base_b));
+        drop(b);
+        assert_eq!((group.buffer_bytes(), group.connections()), (base_a + 3001, 2));
+
+        // 2) Return from one member wakes another's writer, including forward-alloc return on abort.
+        let (mut a, mut b, writer, server, group, _) = shared_writer(1);
+        assert!(!group.waiting(0));
         let data = long_data();
         let room = held(&a, writer);
         assert_eq!(a.write(writer, &data), Ok(room));
-        assert!(group.waiting(0));
-        b.uncharge(100);
-        assert!(b.take_memory_returned());
-        assert_eq!(
-            a.write(writer, &data[room..]),
-            Err(Error::WouldBlock.into())
-        );
-        assert_eq!(a.memory_throttled_writes(), 2);
-        assert!(a.slot(writer).unwrap().connection.send_memory_throttled());
-        assert!(group.waiting(0));
-        assert!(group.buffer_bytes() <= memory.high);
-        assert_eq!(a.budget.allocated(), a.buffer_bytes() + b.buffer_bytes());
-    }
+        assert!(group.waiting(0) && !writable(&mut a, writer) && !a.poll_shared_memory());
+        b.uncharge(10_000);
+        assert!(b.take_memory_returned() && group.waiting(0) && !writable(&mut a, writer));
+        assert!(a.poll_shared_memory() && !group.waiting(0) && !a.poll_shared_memory());
+        exchange(&mut a, &mut b, 1);
+        while b.read(server, &mut [0; 1024]).is_ok() {}
+        let fwd = b.slot(server).unwrap().connection.receive_forward();
+        assert!(fwd != 0 && fwd <= crate::connection::RECEIVE_FORWARD && writable(&mut a, writer));
+        let wrote = a.write(writer, &data[room..]).unwrap();
+        assert!(wrote < data.len() - room && group.waiting(0));
+        let before = group.buffer_bytes();
+        b.abort(server).unwrap();
+        assert!(b.slot(server).unwrap().connection.receive_forward() == 0 && group.buffer_bytes() <= before - fwd);
+        assert!(b.take_memory_returned() && a.poll_shared_memory() && writable(&mut a, writer));
+        assert_eq!(a.write(writer, &data[room + wrote..]), Ok(data.len() - room - wrote));
 
-    // A member that leaves publishes its reserve and takes its whole charge
-    // and connections out of the group; the group leaves pressure if what
-    // it holds is then at most low (__sk_mem_reduce_allocated), and the
-    // other members' waiting writers look again. A member dropped leaves
-    // the same way.
-    #[test]
-    fn a_leaving_member_releases_its_reserve_and_wakes_the_others() {
-        let (mut a, mut b, listener) = endpoints();
-        let (writer, _) = connect(&mut a, &mut b, listener, 40000);
+        // 3) Waiting writer's own growth ends wait; small return does not wake self.
+        let (mut a, mut b, writer, _, group, _) = shared_writer(1);
+        let room = held(&a, writer);
+        assert_eq!(a.write(writer, &data), Ok(room));
+        assert!(a.send_admission_room(writer, None) == Ok(0) && !writable(&mut a, writer));
+        b.uncharge(10_000);
+        assert!(group.waiting(0) && a.write(writer, &data[room..room + 1]) == Ok(1));
+        assert!(!group.waiting(0) && a.memory_waiters.is_empty() && a.send_admission_room(writer, None).unwrap() > 0 && writable(&mut a, writer));
+
+        let (mut a, mut b, writer, _, group, base) = shared_writer(1);
+        let room = held(&a, writer);
+        assert_eq!(a.write(writer, &data), Ok(room));
+        b.uncharge(100);
+        assert!(b.take_memory_returned() && a.write(writer, &data[room..]) == Err(Error::WouldBlock.into()));
+        assert!(a.memory_throttled_writes() == 2 && is_waiting(&a, writer) && group.waiting(0));
+        assert!(group.buffer_bytes() <= base && a.budget.allocated() == a.buffer_bytes() + b.buffer_bytes());
+
+        // 4) Leaving member publishes reserve, ends pressure, wakes peer, and can rejoin/drop.
+        let (mut a, mut b, l) = endpoints();
+        let (writer, _) = connect(&mut a, &mut b, l, 40000);
         assert_eq!(a.write(writer, &[1; 9]), Ok(9));
         writable(&mut a, writer);
         b.charge(10_000);
         let (base_a, base_b) = (a.buffer_bytes(), b.buffer_bytes());
-        let memory = crate::BufferMemory {
-            low: base_a + 5000,
-            pressure: base_a + base_b,
-            high: base_a + base_b,
-        };
-        let group = crate::SharedBufferMemory::new(2, Some(memory), 1000).unwrap();
+        let mem = crate::BufferMemory { low: base_a + 5000, pressure: base_a + base_b, high: base_a + base_b };
+        let group = crate::SharedBufferMemory::new(2, Some(mem), 1000).unwrap();
         a.share_buffer_memory(&group, 0).unwrap();
         b.share_buffer_memory(&group, 1).unwrap();
-        // Charged and unpublished: b's reserve.
         b.charge(600);
         assert_eq!(group.buffer_bytes(), base_a + base_b);
-        let data = long_data();
         let room = held(&a, writer);
         assert_eq!(a.write(writer, &data), Ok(room));
-        assert!(group.memory_pressure());
-        assert!(group.waiting(0));
-        assert_eq!(group.connections(), 2);
-        assert!(b.leave_buffer_memory());
-        assert!(!b.leave_buffer_memory());
-        // All b charged goes, its reserve included: a's charge is left.
-        assert_eq!(group.buffer_bytes(), base_a);
-        assert_eq!(a.budget.allocated(), a.buffer_bytes());
-        assert_eq!(b.buffer_bytes(), base_b + 600);
-        assert_eq!(group.connections(), 1);
-        assert!(!group.memory_pressure(), "the group holds at most low");
-        assert!(!b.memory_pressure());
-        assert!(!group.waiting(1));
-        assert!(group.waiting(0));
-        // a's writer looks again, and its growth fits.
-        assert!(a.poll_shared_memory());
-        assert!(!group.waiting(0));
+        assert!(group.memory_pressure() && group.waiting(0) && group.connections() == 2);
+        assert!(b.leave_buffer_memory() && !b.leave_buffer_memory());
+        assert_eq!((group.buffer_bytes(), a.budget.allocated(), b.buffer_bytes(), group.connections()), (base_a, a.buffer_bytes(), base_b + 600, 1));
+        assert!(!group.memory_pressure() && !b.memory_pressure() && !group.waiting(1) && group.waiting(0));
+        assert!(a.poll_shared_memory() && !group.waiting(0));
         exchange(&mut a, &mut b, 1);
-        assert!(writable(&mut a, writer));
-        assert_eq!(a.write(writer, &data[room..]), Ok(data.len() - room));
-        // b's owner number is free again; dropped, b leaves as it did. It
-        // rejoins with all it charges, the data its server holds unread
-        // included.
-        let before = group.buffer_bytes();
-        let rejoining = b.buffer_bytes();
+        assert!(writable(&mut a, writer) && a.write(writer, &data[room..]) == Ok(data.len() - room));
+        let (before, rejoining) = (group.buffer_bytes(), b.buffer_bytes());
         b.share_buffer_memory(&group, 1).unwrap();
-        assert_eq!(group.buffer_bytes(), before + rejoining);
-        assert_eq!(group.connections(), 2);
-        assert!(!a.poll_shared_memory());
+        assert!(group.buffer_bytes() == before + rejoining && group.connections() == 2 && !a.poll_shared_memory());
         drop(b);
-        assert_eq!(a.budget.allocated(), a.buffer_bytes());
-        assert_eq!(group.connections(), 1);
-        assert!(a.poll_shared_memory());
+        assert!(a.budget.allocated() == a.buffer_bytes() && group.connections() == 1 && a.poll_shared_memory());
     }
 
-    // When a refused writer looks again (`memory_retry`).
-    fn retry_at(a: &Endpoint, id: ConnectionId) -> Option<Instant> {
-        a.slot(id).unwrap().memory_retry
-    }
-
-    // Linux's vm_wait with HZ 1000: 2 to 201 ms after `from`.
-    fn within_vm_wait(from: Instant, at: Instant) -> bool {
-        (from + 2_000..=from + 201_000).contains(&at)
-    }
-
-    // A member's return smaller than its batch stays in its reserve and
-    // wakes no other member, but what it changes reaches a writer waiting
-    // on another member at that writer's retry, at most vm_wait after its
-    // refusal: here the group's connections, by which the fair share under
-    // pressure divides the cap (__sk_mem_raise_allocated reads
-    // sk_sockets_allocated again when sk_stream_wait_memory's vm_wait
-    // ends and tcp_sendmsg retries).
     #[test]
-    fn a_writer_retries_within_vm_wait_after_another_members_small_return() {
-        let mut config = tuned();
-        // An aborted connection's slot answers for its reset this long.
-        config.connection.time_wait_us = 10;
-        config.connection.send_capacity_min = 1;
-        let mut a = Endpoint::new(config.clone(), [1; 32], 0, |_| true).unwrap();
-        let mut b = Endpoint::new(config, [2; 32], 0, |_| true).unwrap();
-        let listener = b.listen(REMOTE, 4).unwrap();
-        // The data the writer holds unread keeps it above its fair share.
-        let local = SocketAddr::new("192.0.2.1".parse().unwrap(), 40000);
-        let writer = a
-            .connect_with_buffer_capacities(0, local, REMOTE, 1024, 65536)
-            .unwrap();
-        exchange(&mut a, &mut b, 0);
-        let peer = b.accept(listener).unwrap();
-        hold_unread(&mut a, &mut b, peer, 4096);
-        let (_, idle) = connect(&mut a, &mut b, listener, 40001);
+    fn memory_retry_vm_wait_fit_gating_and_backoff() {
+        // 1) First return that fits wakes writer; too-small return does not.
+        let (mut a, mut b, l) = endpoints();
+        let ((writer, _), (few, _), (many, _)) = (connect(&mut a, &mut b, l, 40000), connect(&mut a, &mut b, l, 40001), connect(&mut a, &mut b, l, 40002));
+        a.set_rx_timestamp_capacity(few, 1).unwrap();
+        a.set_rx_timestamp_capacity(many, 1024).unwrap();
+        let (small, large) = (
+            a.slot(few).unwrap().connection.rx_timestamps.storage_bytes(),
+            a.slot(many).unwrap().connection.rx_timestamps.storage_bytes(),
+        );
+        assert!(small > 0 && small < crate::connection::SEND_RING_RESERVE && large > 2 * crate::connection::SEND_RING_RESERVE);
+        writable(&mut a, writer);
+        a.config.max_buffer_bytes = a.buffer_bytes();
+        assert_eq!((a.stream_writable(writer, None), a.write(writer, &[1; 9]), a.memory_throttled_writes()), (Ok(true), Err(Error::WouldBlock.into()), 1));
+        assert!(a.stream_writable(writer, None) == Ok(true) && a.send_admission_room(writer, None) == Ok(0) && !writable(&mut a, writer));
+        a.set_rx_timestamp_capacity(few, 0).unwrap();
+        assert!(a.memory_waiters.iter().collect::<Vec<_>>() == [writer.slot] && !writable(&mut a, writer) && a.send_admission_room(writer, None) == Ok(0));
+        a.set_rx_timestamp_capacity(many, 0).unwrap();
+        assert!(a.memory_waiters.is_empty() && writable(&mut a, writer) && a.write(writer, &[1; 9]) == Ok(9));
+        assert!(a.memory_throttled_writes() == 1 && !is_waiting(&a, writer));
+
+        // 2) vm_wait retry notices peer connection drop even when storage stays in peer reserve.
+        let (mut a, mut b, l) = endpoints_cfg(tuned(1, 10));
+        let (writer, _) = connect_big(&mut a, &mut b, l, 40000, 4096);
+        let (_, idle) = connect(&mut a, &mut b, l, 40001);
         assert_eq!(a.write(writer, &[1; 9]), Ok(9));
         drain(&mut a, 1);
-        let writer_charge = a.slot(writer).unwrap().connection.buffer_charge();
+        let w_charge = a.slot(writer).unwrap().connection.buffer_charge();
         let base = a.buffer_bytes() + b.buffer_bytes();
-        // Four connections hold the writer to a quarter of the cap, three
-        // would not; the group stays in pressure throughout.
-        let memory = crate::BufferMemory {
-            low: 1,
-            pressure: base - 1,
-            high: 4 * writer_charge,
-        };
-        assert!(base < memory.high);
-        let group = crate::SharedBufferMemory::new(2, Some(memory), 1 << 20).unwrap();
+        let mem = crate::BufferMemory { low: 1, pressure: base - 1, high: 4 * w_charge };
+        assert!(base < mem.high);
+        let group = crate::SharedBufferMemory::new(2, Some(mem), 1 << 20).unwrap();
         a.share_buffer_memory(&group, 0).unwrap();
         b.share_buffer_memory(&group, 1).unwrap();
-        assert!(group.memory_pressure());
-        assert_eq!(group.connections(), 4);
+        assert!(group.memory_pressure() && group.connections() == 4);
         writable(&mut a, writer);
-        // The write takes what the allocated ledgers hold.
         let room = held(&a, writer);
-        assert_eq!(a.write(writer, &long_data()), Ok(room));
-        assert_eq!(a.memory_throttled_writes(), 1);
-        let refused = a.now;
+        assert_eq!((a.write(writer, &long_data()), a.memory_throttled_writes()), (Ok(room), 1));
         let retry = retry_at(&a, writer).unwrap();
-        assert!(within_vm_wait(refused, retry), "{refused} {retry}");
-        // b's idle connection goes. Its storage, less than a batch, stays in
-        // b's reserve: nothing comes back to the group to wake a.
+        assert!(within_vm_wait(a.now, retry));
         b.abort(idle).unwrap();
         b.release(idle).unwrap();
         drain(&mut b, 2);
         b.on_timeout(12, 64).unwrap();
-        assert!(!b.connection_exists(idle));
-        assert_eq!(group.connections(), 3);
-        assert!(!b.take_memory_returned());
-        assert!(group.memory_pressure());
-        assert!(!a.poll_shared_memory());
-        let waiting = |a: &Endpoint| a.slot(writer).unwrap().connection.send_memory_throttled();
+        assert!(!b.connection_exists(idle) && group.connections() == 3 && !b.take_memory_returned() && group.memory_pressure() && !a.poll_shared_memory());
         a.on_timeout(retry - 1, 64).unwrap();
-        assert!(waiting(&a));
-        // At its retry the writer fits its fair share again.
+        assert!(is_waiting(&a, writer));
         a.on_timeout(retry, 64).unwrap();
-        assert!(!waiting(&a));
-        assert_eq!(retry_at(&a, writer), None);
-        assert!(!group.waiting(0));
-        // Its moderated limit is full until the peer acknowledges what
-        // `drain` dropped, once the retransmission timer sends it again.
-        assert!(!writable(&mut a, writer));
+        assert!(!is_waiting(&a, writer) && retry_at(&a, writer).is_none() && !group.waiting(0) && !writable(&mut a, writer));
         a.on_timeout(5_000_000, 64).unwrap();
         exchange(&mut a, &mut b, 5_000_000);
-        assert!(writable(&mut a, writer));
-        assert!(taken(a.write(writer, &[1; 64])) > 0);
-        assert_eq!(a.memory_throttled_writes(), 1);
-    }
+        assert!(writable(&mut a, writer) && taken(a.write(writer, &[1; 64])) > 0 && a.memory_throttled_writes() == 1);
 
-    // Bytes another member returns stay in its reserve below a batch, and a
-    // retry does not see them, as Linux's sk_memory_allocated reads the
-    // shared counter, not the other CPUs' per_cpu_fw_alloc: the writer
-    // waits another random vm_wait. The return that completes the batch
-    // publishes it and wakes the writer.
-    #[test]
-    fn a_retry_that_finds_no_room_waits_another_vm_wait() {
-        let (mut a, mut b, listener) = endpoints();
-        let (writer, _) = connect(&mut a, &mut b, listener, 40000);
-        assert_eq!(a.write(writer, &[1; 9]), Ok(9));
-        writable(&mut a, writer);
-        b.charge(10_000);
-        let base = a.buffer_bytes() + b.buffer_bytes();
-        let memory = crate::BufferMemory {
-            low: 0,
-            pressure: base,
-            high: base,
-        };
-        let group = crate::SharedBufferMemory::new(2, Some(memory), 10_000).unwrap();
-        a.share_buffer_memory(&group, 0).unwrap();
-        b.share_buffer_memory(&group, 1).unwrap();
+        // 3) Retry finding no room reschedules another vm_wait until batch publishes.
+        let (mut a, mut b, writer, _, group, _) = shared_writer(10_000);
         let data = long_data();
         let room = held(&a, writer);
         assert_eq!(a.write(writer, &data), Ok(room));
         let first = retry_at(&a, writer).unwrap();
         b.uncharge(5_000);
-        assert!(!b.take_memory_returned());
-        assert!(!a.poll_shared_memory());
+        assert!(!b.take_memory_returned() && !a.poll_shared_memory());
         a.on_timeout(first, 64).unwrap();
-        let waiting = |a: &Endpoint| a.slot(writer).unwrap().connection.send_memory_throttled();
-        assert!(waiting(&a));
-        assert!(group.waiting(0));
         let second = retry_at(&a, writer).unwrap();
-        assert!(within_vm_wait(first, second), "{first} {second}");
-        assert!(!writable(&mut a, writer));
+        assert!(is_waiting(&a, writer) && group.waiting(0) && within_vm_wait(first, second) && !writable(&mut a, writer));
         b.uncharge(5_000);
-        assert!(b.take_memory_returned());
-        assert!(a.poll_shared_memory());
-        assert!(!waiting(&a));
-        assert_eq!(retry_at(&a, writer), None);
+        assert!(b.take_memory_returned() && a.poll_shared_memory() && !is_waiting(&a, writer) && retry_at(&a, writer).is_none());
         exchange(&mut a, &mut b, first);
-        assert!(writable(&mut a, writer));
-        assert_eq!(a.write(writer, &data[room..]), Ok(data.len() - room));
-    }
+        assert!(writable(&mut a, writer) && a.write(writer, &data[room..]) == Ok(data.len() - room));
 
-    // A lone endpoint's waiter retries too, as every Linux writer short of
-    // memory does: a retry that finds no room changes nothing but when it
-    // next looks, each delay drawn anew within vm_wait, and a return still
-    // wakes it at once.
-    #[test]
-    fn a_lone_waiter_retries_at_random_delays_until_a_return_wakes_it() {
-        let (mut a, mut b, listener) = endpoints();
-        let (waiter, server) = connect(&mut a, &mut b, listener, 40000);
-        let (other, _) = connect(&mut a, &mut b, listener, 40001);
+        // 4) Lone waiter retries at varying random delays, keeps deadline on repeat refusal, and does not spin with sub-ring spare.
+        let (mut a, mut b, l) = endpoints();
+        let ((waiter, server), (other, _)) = (connect(&mut a, &mut b, l, 40000), connect(&mut a, &mut b, l, 40001));
         assert_eq!(a.write(other, &[2; 9]), Ok(9));
         exchange(&mut a, &mut b, 1);
         writable(&mut a, waiter);
@@ -14774,400 +11028,161 @@ mod memory_wait_tests {
         let mut delays = Vec::new();
         for _ in 0..8 {
             a.on_timeout(retry, 64).unwrap();
-            assert!(!writable(&mut a, waiter));
-            assert_eq!(a.memory_throttled_writes(), 1);
+            assert!(!writable(&mut a, waiter) && a.memory_throttled_writes() == 1);
             let next = retry_at(&a, waiter).unwrap();
-            assert!(within_vm_wait(retry, next), "{retry} {next}");
+            assert!(within_vm_wait(retry, next));
             delays.push(next - retry);
             retry = next;
         }
-        assert!(delays.iter().any(|&delay| delay != delays[0]), "{delays:?}");
-        assert_eq!(a.buffer_bytes(), charged);
-        // A later refused write keeps the deadline.
-        assert_eq!(a.write(waiter, &[1; 9]), Err(Error::WouldBlock.into()));
-        assert_eq!(retry_at(&a, waiter), Some(retry));
-        // The other connection's end returns its storage and wakes it.
+        assert!(delays.iter().any(|&d| d != delays[0]) && a.buffer_bytes() == charged);
+        assert_eq!((a.write(waiter, &[1; 9]), retry_at(&a, waiter)), (Err(Error::WouldBlock.into()), Some(retry)));
         a.abort(other).unwrap();
         a.release(other).unwrap();
         exchange(&mut a, &mut b, retry);
         let reclaimed = retry + a.config.connection.time_wait_us;
         a.on_timeout(reclaimed, 64).unwrap();
-        assert!(!a.connection_exists(other));
-        assert!(writable(&mut a, waiter));
-        assert_eq!(retry_at(&a, waiter), None);
+        assert!(!a.connection_exists(other) && writable(&mut a, waiter) && retry_at(&a, waiter).is_none());
         assert_eq!(a.write(waiter, &[1; 9]), Ok(9));
         exchange(&mut a, &mut b, reclaimed);
         assert_eq!(b.read(server, &mut [0; 16]), Ok(9));
-    }
 
-    // A writer with nothing queued whose first send ring the cap refuses,
-    // with some room left but less than that ring, is not woken while
-    // nothing comes back: each retry after vm_wait looks again and waits
-    // another, as sk_stream_wait_memory loops inside a blocking tcp_sendmsg
-    // with no wake, so that an edge-triggered writer does not spin on
-    // writes refused again (Stackbench c184). A return that makes room for
-    // the ring wakes it once, and its write goes through.
-    #[test]
-    fn a_refused_writer_is_not_woken_while_its_smallest_growth_does_not_fit() {
-        let (mut a, mut b, listener) = endpoints();
-        let (waiter, server) = connect(&mut a, &mut b, listener, 40000);
-        let (other, _) = connect(&mut a, &mut b, listener, 40001);
+        let (mut a, mut b, l) = endpoints();
+        let ((waiter, server), (other, _)) = (connect(&mut a, &mut b, l, 40000), connect(&mut a, &mut b, l, 40001));
         a.set_rx_timestamp_capacity(other, 1024).unwrap();
         writable(&mut a, waiter);
         let spare = 100;
         assert!(spare < crate::connection::SEND_RING_RESERVE);
         a.config.max_buffer_bytes = a.buffer_bytes() + spare;
-        assert_eq!(a.write(waiter, &[1; 9]), Err(Error::WouldBlock.into()));
-        assert_eq!(a.memory_throttled_writes(), 1);
-        let connection = &a.slot(waiter).unwrap().connection;
-        assert_eq!(
-            a.send_growth_room(connection, connection.buffer_charge()),
-            spare
-        );
-        assert_eq!(a.stream_writable(waiter, None), Ok(true));
-        let charged = a.buffer_bytes();
-        let waiting = |a: &Endpoint| a.slot(waiter).unwrap().connection.send_memory_throttled();
-        let mut retry = retry_at(&a, waiter).unwrap();
+        assert_eq!((a.write(waiter, &[1; 9]), a.memory_throttled_writes(), a.stream_writable(waiter, None)), (Err(Error::WouldBlock.into()), 1, Ok(true)));
+        let c = &a.slot(waiter).unwrap().connection;
+        assert_eq!(a.send_growth_room(c, c.buffer_charge()), spare);
+        let (charged, mut retry) = (a.buffer_bytes(), retry_at(&a, waiter).unwrap());
         for _ in 0..64 {
             a.on_timeout(retry, 64).unwrap();
-            assert!(!writable(&mut a, waiter), "woken at {retry}");
-            assert!(waiting(&a));
-            assert_eq!(a.send_admission_room(waiter, None), Ok(0));
+            assert!(!writable(&mut a, waiter) && is_waiting(&a, waiter) && a.send_admission_room(waiter, None) == Ok(0));
             let next = retry_at(&a, waiter).unwrap();
-            assert!(within_vm_wait(retry, next), "{retry} {next}");
+            assert!(within_vm_wait(retry, next));
             retry = next;
         }
-        assert_eq!(a.memory_throttled_writes(), 1);
-        assert_eq!(a.buffer_bytes(), charged);
-        // The other connection's records go back: one wake, and the write
-        // fits.
+        assert_eq!((a.memory_throttled_writes(), a.buffer_bytes()), (1, charged));
         a.set_rx_timestamp_capacity(other, 0).unwrap();
-        assert!(!waiting(&a));
-        assert_eq!(retry_at(&a, waiter), None);
-        assert!(writable(&mut a, waiter));
+        assert!(!is_waiting(&a, waiter) && retry_at(&a, waiter).is_none() && writable(&mut a, waiter));
         a.on_timeout(retry, 64).unwrap();
-        assert!(!writable(&mut a, waiter));
-        assert_eq!(a.write(waiter, &[1; 9]), Ok(9));
-        assert_eq!(a.memory_throttled_writes(), 1);
+        assert!(!writable(&mut a, waiter) && a.write(waiter, &[1; 9]) == Ok(9) && a.memory_throttled_writes() == 1);
         exchange(&mut a, &mut b, retry);
-        assert_eq!(b.read(server, &mut [0; 16]), Ok(9));
-        assert!(a.buffer_bytes() <= a.config.max_buffer_bytes);
+        assert!(b.read(server, &mut [0; 16]) == Ok(9) && a.buffer_bytes() <= a.config.max_buffer_bytes);
     }
 
     #[test]
-    fn save_ipv4_options_tracks_first_repeat_route_change_and_explicit_route() {
-        use core::net::Ipv4Addr;
-
-        let (mut a, mut b, listener) = endpoints();
-        let (client, _) = connect(&mut a, &mut b, listener, 40010);
-
+    fn write_admission_ipv4_options_idle_tail_and_waiter_controls() {
+        // 1) save_ipv4_options: first save, route install/repeat/change, explicit route override.
+        let (mut a, mut b, l) = endpoints();
+        let (client, _) = connect(&mut a, &mut b, l, 40010);
         let route1 = SourceRoute::new(&[Ipv4Addr::new(198, 51, 100, 1)], false).unwrap();
-        let route2 = SourceRoute::new(
-            &[
-                Ipv4Addr::new(198, 51, 100, 2),
-                Ipv4Addr::new(198, 51, 100, 3),
-            ],
-            false,
-        )
-        .unwrap();
-        let opts1 = Ipv4Options::parse(&[200, 4, 1, 2], false).unwrap();
-        let opts2 = Ipv4Options::parse(&[200, 4, 3, 4], false).unwrap();
-        let empty = Ipv4Options::default();
-
-        // First save without a route still syncs header len and stores options.
+        let route2 = SourceRoute::new(&[Ipv4Addr::new(198, 51, 100, 2), Ipv4Addr::new(198, 51, 100, 3)], false).unwrap();
+        let (opts1, opts2, empty) = (Ipv4Options::parse(&[200, 4, 1, 2], false).unwrap(), Ipv4Options::parse(&[200, 4, 3, 4], false).unwrap(), Ipv4Options::default());
         {
             let slot = a.slot_mut(client).unwrap();
             slot.received_ipv4_options = None;
             slot.ipv4_options.record_route_slots = Some(1);
             Endpoint::save_ipv4_options(slot, opts1, None);
-            assert_eq!(slot.received_ipv4_options, Some(opts1));
-            // 20 base + 8 padded (3 + 4 = 7 -> 8).
-            assert_eq!(slot.connection.ip_header_len(), 28);
+            assert_eq!((slot.received_ipv4_options, slot.connection.ip_header_len()), (Some(opts1), 28));
             slot.ipv4_options.record_route_slots = None;
             Endpoint::sync_ip_header_len(slot);
             assert_eq!(slot.connection.ip_header_len(), 20);
-        }
-
-        // First route arrival installs route1 and syncs header len (20 + 8 = 28).
-        {
-            let slot = a.slot_mut(client).unwrap();
-            Endpoint::save_ipv4_options(slot, opts1, Some(route1));
-            assert_eq!(slot.ipv4_options.source_route, Some(route1));
-            assert_eq!(slot.received_ipv4_options, Some(opts1));
-            assert_eq!(slot.connection.ip_header_len(), 28);
-        }
-
-        // Repeat save with the same route keeps route and header len intact.
-        {
-            let slot = a.slot_mut(client).unwrap();
-            Endpoint::save_ipv4_options(slot, opts2, Some(route1));
-            assert_eq!(slot.ipv4_options.source_route, Some(route1));
-            assert_eq!(slot.received_ipv4_options, Some(opts2));
-            assert_eq!(slot.connection.ip_header_len(), 28);
-        }
-
-        // Repeat save without route keeps existing route and skips redundant resync.
-        {
-            let slot = a.slot_mut(client).unwrap();
-            Endpoint::save_ipv4_options(slot, empty, None);
-            assert_eq!(slot.ipv4_options.source_route, Some(route1));
-            assert_eq!(slot.received_ipv4_options, Some(empty));
-            assert_eq!(slot.connection.ip_header_len(), 28);
-        }
-
-        // Route change to a 2-hop source route updates route and syncs header len (20 + 12 = 32).
-        {
-            let slot = a.slot_mut(client).unwrap();
-            Endpoint::save_ipv4_options(slot, opts1, Some(route2));
-            assert_eq!(slot.ipv4_options.source_route, Some(route2));
-            assert_eq!(slot.received_ipv4_options, Some(opts1));
-            assert_eq!(slot.connection.ip_header_len(), 32);
-        }
-
-        // With explicit_route set, an incoming route must not override the configured route.
-        {
-            let slot = a.slot_mut(client).unwrap();
+            for (opts, route, exp_route, exp_len) in [
+                (opts1, Some(route1), Some(route1), 28),
+                (opts2, Some(route1), Some(route1), 28),
+                (empty, None, Some(route1), 28),
+                (opts1, Some(route2), Some(route2), 32),
+            ] {
+                Endpoint::save_ipv4_options(slot, opts, route);
+                assert_eq!((slot.ipv4_options.source_route, slot.received_ipv4_options, slot.connection.ip_header_len()), (exp_route, Some(opts), exp_len));
+            }
             slot.explicit_route = true;
             slot.ipv4_options.source_route = Some(route1);
             Endpoint::sync_ip_header_len(slot);
-            assert_eq!(slot.connection.ip_header_len(), 28);
             Endpoint::save_ipv4_options(slot, opts2, Some(route2));
-            assert_eq!(slot.ipv4_options.source_route, Some(route1));
-            assert_eq!(slot.received_ipv4_options, Some(opts2));
-            assert_eq!(slot.connection.ip_header_len(), 28);
+            assert_eq!((slot.ipv4_options.source_route, slot.received_ipv4_options, slot.connection.ip_header_len()), (Some(route1), Some(opts2), 28));
         }
-    }
 
-    #[test]
-    fn write_memory_refusal_keeps_queue_empty_and_registers_waiter() {
-        let (mut a, mut b, listener) = endpoints();
-        let (client, _) = connect(&mut a, &mut b, listener, 40011);
-        let before_charge = a.buffer_bytes();
-        a.config.max_buffer_bytes = before_charge;
+        // 2) Full refusal, partial prefix grant, and zero-length write under full budget.
+        let (mut a, mut b, l) = endpoints();
+        let ((c1, _), (c2, _), (c3, _)) = (connect(&mut a, &mut b, l, 40011), connect(&mut a, &mut b, l, 40012), connect(&mut a, &mut b, l, 40013));
+        assert_eq!(a.write(c2, &[1; 9]), Ok(9));
+        let room = held(&a, c2);
+        let before = a.buffer_bytes();
+        a.config.max_buffer_bytes = before;
+        assert_eq!((a.write(c3, b""), a.write_with_options(c3, b"", false, true), a.buffer_bytes(), a.memory_throttled_writes()), (Ok(0), Ok(0), before, 0));
+        assert!(a.memory_waiters.is_empty() && retry_at(&a, c3).is_none());
+        assert_eq!((a.write(c1, b"hello"), a.send_progress(c1).unwrap().queued_end, a.buffer_bytes()), (Err(Error::WouldBlock.into()), 0, before));
+        assert!(a.memory_waiters.contains(c1.slot) && retry_at(&a, c1).is_some() && is_waiting(&a, c1));
+        assert_eq!((a.write(c2, &long_data()), a.send_progress(c2).unwrap().queued_end), (Ok(room), (9 + room) as u64));
+        assert!(a.memory_waiters.contains(c2.slot) && retry_at(&a, c2).is_some());
+        assert_eq!((a.write(c2, b"x"), a.send_progress(c2).unwrap().queued_end), (Err(Error::WouldBlock.into()), (9 + room) as u64));
 
-        assert_eq!(a.write(client, b"hello"), Err(Error::WouldBlock.into()));
-        assert_eq!(a.send_progress(client).unwrap().queued_end, 0);
-        assert_eq!(a.buffer_bytes(), before_charge);
-        assert!(a.memory_waiters.contains(client.slot));
-        assert!(retry_at(&a, client).is_some());
-        assert!(a.slot(client).unwrap().connection.send_memory_throttled());
-    }
-
-    #[test]
-    fn write_partial_memory_grants_exact_prefix_and_registers_waiter() {
-        let (mut a, mut b, listener) = endpoints();
-        let (client, _) = connect(&mut a, &mut b, listener, 40012);
-        assert_eq!(a.write(client, &[1; 9]), Ok(9));
-        let room = held(&a, client);
-        assert!(room > 0);
-        a.config.max_buffer_bytes = a.buffer_bytes();
-
-        let data = long_data();
-        assert!(data.len() > room);
-        assert_eq!(a.write(client, &data), Ok(room));
-        assert_eq!(
-            a.send_progress(client).unwrap().queued_end,
-            (9 + room) as u64
-        );
-        assert!(a.memory_waiters.contains(client.slot));
-        assert!(retry_at(&a, client).is_some());
-        assert_eq!(a.write(client, b"x"), Err(Error::WouldBlock.into()));
-        assert_eq!(
-            a.send_progress(client).unwrap().queued_end,
-            (9 + room) as u64
-        );
-        assert!(a.memory_waiters.contains(client.slot));
-    }
-
-    #[test]
-    fn scalar_write_returning_an_idle_tail_wakes_queued_writers_in_order() {
-        let (mut a, mut b, listener) = endpoints();
-        let (warm, _) = connect(&mut a, &mut b, listener, 40000);
-        let (first, _) = connect(&mut a, &mut b, listener, 40001);
-        let (writer, _) = connect(&mut a, &mut b, listener, 40002);
+        // 3) Scalar write reclaiming idle tail wakes queued writers in order.
+        let (mut a, mut b, l) = endpoints();
+        let ((warm, _), (first, _), (writer, _)) = (connect(&mut a, &mut b, l, 40000), connect(&mut a, &mut b, l, 40001), connect(&mut a, &mut b, l, 40002));
         let data = alloc::vec![7; 128 * 1024];
         a.set_send_buffer(writer, data.len()).unwrap();
         assert_eq!(a.write(warm, &[1]), Ok(1));
         exchange(&mut a, &mut b, 1);
         assert!(a.tx_pool.has_idle_tail());
-        while a.next_event().is_some() {}
-
-        // Each short write fits the tail but needs metadata. Neither one
-        // reclaims it. Queue this write behind the first writer.
+        woken_ids(&mut a);
         a.config.max_buffer_bytes = a.buffer_bytes();
-        for id in [first, writer] {
-            assert_eq!(a.write(id, &[1]), Err(Error::WouldBlock.into()));
-        }
-        assert_eq!(
-            a.memory_waiters.iter().collect::<Vec<_>>(),
-            [first.slot, writer.slot]
-        );
-
-        // Room for both one-byte retries, while a large copy still needs
-        // to reclaim the tail. Its return wakes both slots *inside* this
-        // write; its partial grant then registers the writer again.
-        let retry = a
-            .slot(writer)
-            .unwrap()
-            .connection
-            .send_next_growth_in(&a.tx_pool)
-            .unwrap();
+        for id in [first, writer] { assert_eq!(a.write(id, &[1]), Err(Error::WouldBlock.into())); }
+        assert_eq!(a.memory_waiters.iter().collect::<Vec<_>>(), [first.slot, writer.slot]);
+        let retry = a.slot(writer).unwrap().connection.send_next_growth_in(&a.tx_pool).unwrap();
         a.config.max_buffer_bytes += 2 * (a.tx_pool_bytes() + retry);
         assert!(a.tx_pool.growth_bytes(data.len()) > a.buffer_room());
-        let (start, count) = a
-            .write_stream_checked(writer, &data, None, |stream| {
-                Ok::<_, EndpointError>(stream.queued_end())
-            })
-            .unwrap();
-        assert_eq!(start, 0);
-        assert!(count > 0 && count < data.len());
-        assert_eq!(a.send_progress(writer).unwrap().queued_end, count as u64);
-        let mut woken = Vec::new();
-        while let Some(event) = a.next_event() {
-            if let Event::Connection(id, events) = event
-                && events.writable
-            {
-                woken.push(id);
-            }
-        }
-        assert_eq!(woken, [first, writer]);
-        assert_eq!(a.memory_waiters.iter().collect::<Vec<_>>(), [writer.slot]);
+        let (start, count) = a.write_stream_checked(writer, &data, None, |s| Ok::<_, EndpointError>(s.queued_end())).unwrap();
+        assert!(start == 0 && count > 0 && count < data.len() && a.send_progress(writer).unwrap().queued_end == count as u64);
+        assert_eq!((woken_ids(&mut a), a.memory_waiters.iter().collect::<Vec<_>>()), (alloc::vec![first, writer], alloc::vec![writer.slot]));
         assert!(a.buffer_bytes() <= a.config.max_buffer_bytes);
-    }
 
-    #[test]
-    fn zero_length_write_under_memory_pressure_succeeds_without_charging_or_stalling() {
-        let (mut a, mut b, listener) = endpoints();
-        let (client, _) = connect(&mut a, &mut b, listener, 40013);
-        let before_charge = a.buffer_bytes();
-        a.config.max_buffer_bytes = before_charge;
+        // 4) Timestamped write admission refusal & acceptance.
+        let (mut a, mut b, l) = endpoints();
+        let (c, _) = connect(&mut a, &mut b, l, 40014);
+        a.set_tx_timestamp_capacity(c, 1).unwrap();
+        let req = TxTimestampRequest { cookie: 42, scheduled: true, software_transmit: false, hardware_transmit: false, acknowledged: false };
+        assert_eq!((a.write_with_timestamp(c, b"abcd", false, false, None, req), a.send_progress(c).unwrap().queued_end), (Ok(4), 4));
+        assert_eq!((a.write_with_timestamp(c, b"efgh", false, false, None, req), a.send_progress(c).unwrap().queued_end), (Err(Error::WouldBlock.into()), 4));
+        assert_eq!((a.write_with_timestamp(c, b"", false, false, None, req), a.send_progress(c).unwrap().queued_end), (Ok(0), 4));
+        let _ = a.poll_transmit(1, &mut [0u8; 2048], 2048).unwrap();
+        assert_eq!((a.next_tx_timestamp(c).unwrap().unwrap().cookie, a.write_with_timestamp(c, b"ef", false, false, None, req)), (42, Ok(2)));
 
-        assert_eq!(a.write(client, b""), Ok(0));
-        assert_eq!(a.write_with_options(client, b"", false, true), Ok(0));
-        assert_eq!(a.buffer_bytes(), before_charge);
-        assert_eq!(a.memory_throttled_writes(), 0);
-        assert!(a.memory_waiters.is_empty());
-        assert_eq!(retry_at(&a, client), None);
-    }
-
-    #[test]
-    fn write_with_timestamp_admission_refusal_and_acceptance() {
-        let (mut a, mut b, listener) = endpoints();
-        let (client, _) = connect(&mut a, &mut b, listener, 40014);
-        a.set_tx_timestamp_capacity(client, 1).unwrap();
-        let request = TxTimestampRequest {
-            cookie: 42,
-            scheduled: true,
-            software_transmit: false,
-            hardware_transmit: false,
-            acknowledged: false,
-        };
-
-        assert_eq!(
-            a.write_with_timestamp(client, b"abcd", false, false, None, request),
-            Ok(4)
-        );
-        assert_eq!(a.send_progress(client).unwrap().queued_end, 4);
-        // Second timestamped write exceeds capacity=1: refused without mutating send queue.
-        assert_eq!(
-            a.write_with_timestamp(client, b"efgh", false, false, None, request),
-            Err(Error::WouldBlock.into())
-        );
-        assert_eq!(a.send_progress(client).unwrap().queued_end, 4);
-        // Zero-length timestamped write does not charge a timestamp slot.
-        assert_eq!(
-            a.write_with_timestamp(client, b"", false, false, None, request),
-            Ok(0)
-        );
-        assert_eq!(a.send_progress(client).unwrap().queued_end, 4);
-        // Draining the scheduled timestamp event frees capacity for another write.
-        let mut out = [0u8; 2048];
-        let _ = a.poll_transmit(1, &mut out, 2048).unwrap();
-        let event = a.next_tx_timestamp(client).unwrap().unwrap();
-        assert_eq!(event.cookie, 42);
-        assert_eq!(
-            a.write_with_timestamp(client, b"ef", false, false, None, request),
-            Ok(2)
-        );
-    }
-
-    #[test]
-    fn read_with_state_returns_data_while_waking_the_reader_and_a_peer() {
-        let (mut a, mut b, listener) = endpoints();
-        let local = SocketAddr::new("192.0.2.1".parse().unwrap(), 40000);
-        let reader = a
-            .connect_with_buffer_capacities(0, local, REMOTE, 1024, 65536)
-            .unwrap();
-        exchange(&mut a, &mut b, 0);
-        let peer = b.accept(listener).unwrap();
-        let (other, _) = connect(&mut a, &mut b, listener, 40001);
-        let mut bytes = [0; 24_576];
-        hold_unread(&mut a, &mut b, peer, bytes.len());
-        while a.next_event().is_some() {}
+        // 5) read_with_state wakes reader and peer; stop_memory_wait clears queue and retry timer.
+        let (mut a, mut b, l) = endpoints();
+        let (reader, _) = connect_big(&mut a, &mut b, l, 40000, 24_576);
+        let (other, _) = connect(&mut a, &mut b, l, 40001);
+        woken_ids(&mut a);
         a.config.max_buffer_bytes = a.buffer_bytes();
         for id in [other, reader] {
-            assert_eq!(a.write(id, &[7; 9]), Err(Error::WouldBlock.into()));
-            assert!(retry_at(&a, id).is_some());
+            assert!(a.write(id, &[7; 9]) == Err(Error::WouldBlock.into()) && retry_at(&a, id).is_some());
         }
-        assert!(matches!(
-            a.read_with_state(reader, &mut bytes, None).unwrap(),
-            StreamRead::Read {
-                state: State::Established,
-                reason: None,
-                available: 24_576,
-                result: Ok((24_576, true)),
-            }
-        ));
-        assert!(bytes.iter().all(|&byte| byte == 9));
-        let woken: Vec<_> = core::iter::from_fn(|| a.next_event())
-            .filter_map(|event| match event {
-                Event::Connection(id, events) if events.writable => Some(id),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(woken, [other, reader]);
-        assert!(a.memory_waiters.is_empty());
-        assert_eq!(a.deadlines.first(), None);
-    }
+        let mut bytes = [0; 24_576];
+        assert!(matches!(a.read_with_state(reader, &mut bytes, None).unwrap(), StreamRead::Read { state: State::Established, reason: None, available: 24_576, result: Ok((24_576, true)) }));
+        assert!(bytes.iter().all(|&x| x == 9) && woken_ids(&mut a) == [other, reader] && a.memory_waiters.is_empty() && a.deadlines.first().is_none());
 
-    #[test]
-    fn throttled_memory_waiter_wakes_on_free_and_stop_memory_wait_clears_waiter() {
-        let (mut a, mut b, listener) = endpoints();
-        let (waiter, _) = connect(&mut a, &mut b, listener, 40015);
-        let (other, _) = connect(&mut a, &mut b, listener, 40016);
+        let (mut a, mut b, l) = endpoints();
+        let ((waiter, _), (other, _)) = (connect(&mut a, &mut b, l, 40015), connect(&mut a, &mut b, l, 40016));
         a.set_rx_timestamp_capacity(other, 1024).unwrap();
         writable(&mut a, waiter);
         a.config.max_buffer_bytes = a.buffer_bytes();
-
-        // Calling stop_memory_wait on an unflagged slot hits the fast path safely.
         a.stop_memory_wait(waiter.slot);
         assert!(a.memory_waiters.is_empty());
-
-        // Refused write registers waiter and retry deadline.
-        assert_eq!(a.write(waiter, &[7; 9]), Err(Error::WouldBlock.into()));
-        assert!(a.memory_waiters.contains(waiter.slot));
-        assert!(retry_at(&a, waiter).is_some());
-
-        // The return cancels the waiter's indexed retry inside another owner's turn.
-        assert_eq!(a.next_deadline(), retry_at(&a, waiter));
+        assert!(a.write(waiter, &[7; 9]) == Err(Error::WouldBlock.into()) && a.memory_waiters.contains(waiter.slot) && a.next_deadline() == retry_at(&a, waiter));
         a.with_owner_turn(other, |ep, _| {
             ep.set_rx_timestamp_capacity(other, 0).unwrap();
             assert_eq!(ep.next_deadline(), None);
         });
-        assert!(a.memory_waiters.is_empty());
-        assert_eq!(retry_at(&a, waiter), None);
-        assert!(writable(&mut a, waiter));
-        assert_eq!(a.write(waiter, &[7; 9]), Ok(9));
-
-        // Re-throttle and verify explicit stop_memory_wait clears both queue and retry timer.
+        assert!(a.memory_waiters.is_empty() && retry_at(&a, waiter).is_none() && writable(&mut a, waiter) && a.write(waiter, &[7; 9]) == Ok(9));
         a.config.max_buffer_bytes = a.buffer_bytes();
         let room = held(&a, waiter);
-        assert_eq!(a.write(waiter, &long_data()), Ok(room));
-        assert!(a.memory_waiters.contains(waiter.slot));
-        assert!(retry_at(&a, waiter).is_some());
+        assert!(a.write(waiter, &long_data()) == Ok(room) && a.memory_waiters.contains(waiter.slot) && retry_at(&a, waiter).is_some());
         a.stop_memory_wait(waiter.slot);
-        assert!(!a.memory_waiters.contains(waiter.slot));
-        assert_eq!(retry_at(&a, waiter), None);
+        assert!(!a.memory_waiters.contains(waiter.slot) && retry_at(&a, waiter).is_none());
     }
 }
 
@@ -15180,56 +11195,34 @@ mod reserved_poll_tests {
     };
     use core::net::Ipv4Addr;
 
-    fn pair_connected(port: u16) -> (Endpoint, Endpoint, ConnectionId, ConnectionId) {
-        let (a, b, _, ca, sb) = establish_endpoints_on(
-            EndpointConfig::default(),
-            EndpointConfig::default(),
-            addr4(1, port),
-            addr4(2, 8080),
-            1,
-        );
+    fn pair_with_cfg(cfg_a: EndpointConfig, cfg_b: EndpointConfig, port: u16) -> (Endpoint, Endpoint, ConnectionId, ConnectionId) {
+        let (a, b, _, ca, sb) = establish_endpoints_on(cfg_a, cfg_b, addr4(1, port), addr4(2, 8080), 1);
         (a, b, ca, sb)
     }
-
-    fn pair_with_cfg(
-        cfg_a: EndpointConfig,
-        cfg_b: EndpointConfig,
-        port: u16,
-    ) -> (Endpoint, Endpoint, ConnectionId, ConnectionId) {
-        let (a, b, _, ca, sb) =
-            establish_endpoints_on(cfg_a, cfg_b, addr4(1, port), addr4(2, 8080), 1);
-        (a, b, ca, sb)
+    fn pair_connected(port: u16) -> (Endpoint, Endpoint, ConnectionId, ConnectionId) {
+        pair_with_cfg(EndpointConfig::default(), EndpointConfig::default(), port)
+    }
+    fn ok_receipt(f: &mut FreshTransmit<'_>) -> Option<crate::PhysicalReceipt> {
+        Some(receipt_for(20, f.packet().len, true))
     }
 
     #[test]
     fn fresh_offer_identity_validation_and_decline_lifecycle() {
-        // Ordinal saturation & backward clock before selecting.
         let (mut ep, _, id, _) = pair_connected(41003);
         ep.enable_output_reservations_with_capacity(1).unwrap();
         ep.write(id, b"queued").unwrap();
-        let mut bytes = [0; 128];
-        let now = ep.latest_clock();
+        let (mut bytes, now) = ([0; 128], ep.latest_clock());
         ep.reservations[0].ordinal = u64::MAX;
-        assert_eq!(
-            ep.offer_fresh_transmit(now + 1, id, &mut bytes, 0, true, |_| unreachable!()).err(),
-            Some(Error::InvalidArgument.into())
-        );
+        assert_eq!(ep.offer_fresh_transmit(now + 1, id, &mut bytes, 0, true, |_| unreachable!()).err(), Some(Error::InvalidArgument.into()));
         assert_eq!(ep.latest_clock(), now);
         ep.reservations[0].ordinal = 0;
-        assert_eq!(
-            ep.offer_fresh_transmit(now - 1, id, &mut bytes, 0, true, |_| unreachable!()).err(),
-            Some(Error::TimeWentBackwards.into())
-        );
+        assert_eq!(ep.offer_fresh_transmit(now - 1, id, &mut bytes, 0, true, |_| unreachable!()).err(), Some(Error::TimeWentBackwards.into()));
         assert!(!ep.is_output_reserved(id));
         assert!(matches!(
-            ep.offer_fresh_transmit(now, id, &mut bytes, 0, true, |f| {
-                assert_eq!(f.payload_len(), 6);
-                Some(receipt_for(20, f.packet().len, true))
-            }),
+            ep.offer_fresh_transmit(now, id, &mut bytes, 0, true, |f| { assert_eq!(f.payload_len(), 6); ok_receipt(f) }),
             Ok(FreshPoll::Submitted { owner_drained: true, .. })
         ));
 
-        // Explicit identity request on accepted fresh scalar consumes ordinal once.
         for request_id in [false, true] {
             let (mut ep, _, id, _) = pair_connected(41003);
             ep.enable_output_reservations_with_capacity(1).unwrap();
@@ -15237,57 +11230,33 @@ mod reserved_poll_tests {
             ep.write(id, b"last identity").unwrap();
             let mut req = None;
             let poll = ep.offer_fresh_transmit(9, id, &mut bytes, 0, true, |f| {
-                if request_id {
-                    req = Some(f.attempt());
-                    assert_eq!(req, Some(f.attempt()));
-                }
-                Some(receipt_for(20, f.packet().len, true))
+                if request_id { req = Some(f.attempt()); assert_eq!(req, Some(f.attempt())); }
+                ok_receipt(f)
             });
-            assert!(matches!(poll, Ok(FreshPoll::Submitted { .. })));
-            assert_eq!(ep.free_reservations, 1);
+            assert!(matches!(poll, Ok(FreshPoll::Submitted { .. })) && ep.free_reservations == 1);
             assert_eq!(ep.reservations[0].ordinal, u64::MAX - 1 + u64::from(request_id));
             if let Some(tok) = req {
-                assert!(!ep.accept_transmit(9, tok).unwrap());
-                assert!(!ep.reject_unsubmitted(tok).unwrap());
-                assert_eq!(
-                    ep.offer_fresh_transmit(8, id, &mut bytes, 0, true, |_| unreachable!()).err(),
-                    Some(Error::InvalidArgument.into())
-                );
+                assert!(!ep.accept_transmit(9, tok).unwrap() && !ep.reject_unsubmitted(tok).unwrap());
+                assert_eq!(ep.offer_fresh_transmit(8, id, &mut bytes, 0, true, |_| unreachable!()).err(), Some(Error::InvalidArgument.into()));
             }
         }
 
-        // Declined fresh scalar holds identity until rejected/re-polled or accepted.
         for unsubmitted in [false, true] {
             let (mut ep, _, id, _) = pair_connected(41003);
             ep.enable_output_reservations_with_capacity(1).unwrap();
             ep.write(id, b"held until resolved").unwrap();
             let mut req = None;
             let Ok(FreshPoll::Reserved { attempt, .. }) =
-                ep.offer_fresh_transmit(9, id, &mut bytes, 0, false, |f| {
-                    req = Some(f.attempt());
-                    None
-                })
-            else {
-                panic!("declined scalar must be held");
-            };
-            assert_eq!(req, Some(attempt));
-            assert_eq!(
-                ep.poll_transmit_attempt(10, &mut bytes, 1, Some(id)),
-                Err(EndpointError::OutputReserved)
-            );
+                ep.offer_fresh_transmit(9, id, &mut bytes, 0, false, |f| { req = Some(f.attempt()); None })
+            else { panic!("declined scalar must be held"); };
+            assert_eq!((req, ep.poll_transmit_attempt(10, &mut bytes, 1, Some(id))), (Some(attempt), Err(EndpointError::OutputReserved)));
             let cur = if unsubmitted {
-                assert!(ep.reject_unsubmitted(attempt).unwrap());
-                assert!(!ep.reject_unsubmitted(attempt).unwrap());
+                assert!(ep.reject_unsubmitted(attempt).unwrap() && !ep.reject_unsubmitted(attempt).unwrap());
                 let retry = ep.poll_transmit_attempt(10, &mut bytes, 1, Some(id)).unwrap().1.unwrap();
-                assert_ne!(retry, attempt);
-                assert!(!ep.accept_transmit(10, attempt).unwrap());
+                assert!(retry != attempt && !ep.accept_transmit(10, attempt).unwrap());
                 retry
-            } else {
-                attempt
-            };
-            assert!(ep.accept_transmit(10, cur).unwrap());
-            assert!(!ep.accept_transmit(10, cur).unwrap());
-            assert!(!ep.is_output_reserved(id));
+            } else { attempt };
+            assert!(ep.accept_transmit(10, cur).unwrap() && !ep.accept_transmit(10, cur).unwrap() && !ep.is_output_reserved(id));
         }
     }
 
@@ -15299,96 +11268,68 @@ mod reserved_poll_tests {
             let (mut ep, _, id, _) = pair_connected(41003);
             ep.enable_output_reservations_with_capacity(1).unwrap();
             ep.write(id, b"unsubmitted").unwrap();
-            let mut captured = None;
-            let mut bytes = [0; 128];
+            let (mut captured, mut bytes) = (None, [0; 128]);
             let res = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
                 ep.offer_fresh_transmit(9, id, &mut bytes, 14, true, |f| {
-                    if grab_id {
-                        captured = Some(f.attempt());
-                    }
+                    if grab_id { captured = Some(f.attempt()); }
                     panic!("backend unwound")
                 })
             }));
-            assert!(res.is_err());
-            assert!(ep.is_output_reserved(id));
+            assert!(res.is_err() && ep.is_output_reserved(id));
             let tok = captured.unwrap_or_else(|| ep.reservations[0].current.as_ref().unwrap().attempt.unwrap());
             let pkt = ep.transmit_attempt_packet(tok).unwrap();
-            assert!(ep.accept_transmit_submitted(10, tok, receipt_for(20, pkt.len, true)).unwrap());
-            assert!(!ep.is_output_reserved(id));
+            assert!(ep.accept_transmit_submitted(10, tok, receipt_for(20, pkt.len, true)).unwrap() && !ep.is_output_reserved(id));
         }
     }
 
     #[test]
     fn fresh_offer_handles_data_ack_shutdown_pmtud_keepalive_and_drop_capture() {
-        // 1) Data payload immediate & blocked + headroom + padding + peer delivery.
         for blocked in [false, true] {
             let (mut a, mut b, ca, sb) = pair_connected(41003);
             a.enable_output_reservations_with_capacity(2).unwrap();
             let payload = [0x7b; 37];
             a.write(ca, &payload).unwrap();
-            assert_eq!(a.next_fresh_connection(), Some(ca));
-            assert!(a.follows_own_output(ca));
-            let mut bytes = [0xa5; 2048];
-            let prefix = 34;
-            let mut wire = Vec::new();
-            let mut ip = None;
-            let offered = a
-                .offer_fresh_transmit(9, ca, &mut bytes, prefix, false, |f| {
-                    ip = Some(f.packet().ip);
-                    assert!(f.carries_payload());
-                    assert_eq!(f.payload_len(), payload.len());
-                    wire = f
-                        .with_tx_packet(0, |tx| {
-                            let mut flat = tx.header[prefix..].to_vec();
-                            for part in tx.payload {
-                                flat.extend_from_slice(part.bytes());
-                            }
-                            flat
-                        })
-                        .unwrap();
-                    f.headroom().fill(0x82);
-                    let end = prefix + f.packet().len;
-                    f.with_tx_packet(end + 5, |tx| {
-                        assert!(tx.payload.is_empty());
-                        assert_eq!(&tx.header[end..], &[0; 5]);
-                    })
-                    .unwrap();
-                    (!blocked).then(|| receipt_for(20, f.packet().len, true))
-                })
-                .unwrap();
+            assert!(a.next_fresh_connection() == Some(ca) && a.follows_own_output(ca));
+            let (mut bytes, prefix, mut wire, mut ip) = ([0xa5; 2048], 34, Vec::new(), None);
+            let offered = a.offer_fresh_transmit(9, ca, &mut bytes, prefix, false, |f| {
+                ip = Some(f.packet().ip);
+                assert!(f.carries_payload() && f.payload_len() == payload.len());
+                wire = f.with_tx_packet(0, |tx| {
+                    let mut flat = tx.header[prefix..].to_vec();
+                    for part in tx.payload { flat.extend_from_slice(part.bytes()); }
+                    flat
+                }).unwrap();
+                f.headroom().fill(0x82);
+                let end = prefix + f.packet().len;
+                f.with_tx_packet(end + 5, |tx| assert!(tx.payload.is_empty() && &tx.header[end..] == &[0; 5])).unwrap();
+                (!blocked).then(|| receipt_for(20, f.packet().len, true))
+            }).unwrap();
             match offered {
                 FreshPoll::Reserved { attempt, .. } if blocked => {
                     assert!(a.accept_transmit_submitted(21, attempt, receipt_for(20, wire.len(), true)).unwrap());
                 }
                 FreshPoll::Submitted { owner_drained: false, .. } if !blocked => {
-                    assert!(a.finish_idle_output(ca));
-                    assert!(!a.has_pending_output());
+                    assert!(a.finish_idle_output(ca) && !a.has_pending_output());
                 }
                 _ => panic!("unexpected offer outcome"),
             }
             b.input(21, ip.unwrap(), &wire).unwrap();
             let mut got = [0u8; 64];
-            assert_eq!(b.read(sb, &mut got), Ok(payload.len()));
-            assert_eq!(&got[..payload.len()], &payload);
+            assert_eq!((b.read(sb, &mut got), &got[..payload.len()]), (Ok(payload.len()), &payload[..]));
         }
 
-        // 2) Delayed pure ACK via fresh offer (immediate & blocked).
         for blocked in [false, true] {
             let (mut peer, mut ep, sender, receiver) = pair_connected(41004);
             peer.write(sender, b"data to acknowledge").unwrap();
-            let pkts = drain_endpoint(&mut peer, 2);
-            deliver_packets(&mut ep, 2, &pkts);
+            deliver_packets(&mut ep, 2, &drain_endpoint(&mut peer, 2));
             ep.enable_output_reservations_with_capacity(2).unwrap();
             let at = 2 + ep.config.connection.timebase.ticks_from_us(200_000);
             ep.on_timeout(at, 16).unwrap();
             let mut bytes = [0; 2048];
-            let res = ep
-                .offer_fresh_transmit(at, receiver, &mut bytes, 0, false, |f| {
-                    assert!(!f.carries_payload());
-                    assert_eq!(f.payload_len(), 0);
-                    (!blocked).then(|| receipt_for(20, f.packet().len, true))
-                })
-                .unwrap();
+            let res = ep.offer_fresh_transmit(at, receiver, &mut bytes, 0, false, |f| {
+                assert!(!f.carries_payload() && f.payload_len() == 0);
+                (!blocked).then(|| receipt_for(20, f.packet().len, true))
+            }).unwrap();
             match res {
                 FreshPoll::Reserved { attempt, .. } if blocked => {
                     let pkt = ep.transmit_attempt_packet(attempt).unwrap();
@@ -15399,70 +11340,35 @@ mod reserved_poll_tests {
             }
         }
 
-        // 3) Blocked drop capture followed by shutdown queues FIN for next offer.
-        {
-            let (mut ep, _, id, _) = pair_connected(41008);
-            ep.enable_output_reservations_with_capacity(2).unwrap();
-            ep.write(id, b"blocked-then-shutdown").unwrap();
-            let mut bytes = [0u8; 2048];
-            let FreshPoll::Reserved { attempt, .. } = ep
-                .offer_fresh_transmit(12, id, &mut bytes, 20, true, |_| None)
-                .unwrap()
-            else {
-                panic!("must capture reservation on Drop");
-            };
-            ep.shutdown(id).unwrap();
-            assert_eq!(ep.state(id).unwrap(), State::Established);
-            let pkt = ep.transmit_attempt_packet(attempt).unwrap();
-            assert!(ep.accept_transmit_submitted(13, attempt, receipt_for(20, pkt.len, true)).unwrap());
-            assert!(matches!(
-                ep.offer_fresh_transmit(14, id, &mut bytes, 20, true, |f| {
-                    Some(receipt_for(20, f.packet().len, true))
-                }),
-                Ok(FreshPoll::Submitted { .. })
-            ));
-            assert_eq!(ep.state(id).unwrap(), State::FinWait1);
-        }
+        let (mut ep, _, id, _) = pair_connected(41008);
+        ep.enable_output_reservations_with_capacity(2).unwrap();
+        ep.write(id, b"blocked-then-shutdown").unwrap();
+        let mut bytes = [0u8; 2048];
+        let FreshPoll::Reserved { attempt, .. } = ep.offer_fresh_transmit(12, id, &mut bytes, 20, true, |_| None).unwrap()
+        else { panic!("must capture reservation on Drop"); };
+        ep.shutdown(id).unwrap();
+        assert_eq!(ep.state(id).unwrap(), State::Established);
+        let pkt = ep.transmit_attempt_packet(attempt).unwrap();
+        assert!(ep.accept_transmit_submitted(13, attempt, receipt_for(20, pkt.len, true)).unwrap());
+        assert!(matches!(ep.offer_fresh_transmit(14, id, &mut bytes, 20, true, ok_receipt), Ok(FreshPoll::Submitted { .. })));
+        assert_eq!(ep.state(id).unwrap(), State::FinWait1);
 
-        // 4) PMTUD and keepalive pending during fresh offer.
-        {
-            let mut cfg = EndpointConfig::default();
-            cfg.connection.pmtud = Some(crate::PmtudConfig::new(1500));
-            let (mut ep, _, id, _) = pair_with_cfg(cfg, EndpointConfig::default(), 41009);
-            ep.enable_output_reservations_with_capacity(2).unwrap();
-            ep.write(id, b"pmtud-payload").unwrap();
-            let mut bytes = [0u8; 2048];
-            assert!(matches!(
-                ep.offer_fresh_transmit(15, id, &mut bytes, 14, false, |f| {
-                    Some(receipt_for(20, f.packet().len, true))
-                }),
-                Ok(FreshPoll::Submitted { .. })
-            ));
-        }
-        {
-            let (mut ep, _, id, _) = pair_connected(41010);
-            ep.enable_output_reservations_with_capacity(2).unwrap();
-            ep.set_keepalive(
-                id,
-                Some(crate::KeepaliveConfig {
-                    idle_us: 1_000_000,
-                    interval_us: 500_000,
-                    probes: 3,
-                    ..crate::KeepaliveConfig::default()
-                }),
-            )
-            .unwrap();
-            let due = ep.next_deadline().unwrap();
-            ep.on_timeout(due, 16).unwrap();
-            let mut bytes = [0u8; 2048];
-            assert!(matches!(
-                ep.offer_fresh_transmit(due, id, &mut bytes, 0, false, |f| {
-                    assert_eq!(f.payload_len(), 0);
-                    Some(receipt_for(20, f.packet().len, true))
-                }),
-                Ok(FreshPoll::Submitted { .. })
-            ));
-        }
+        let mut cfg = EndpointConfig::default();
+        cfg.connection.pmtud = Some(crate::PmtudConfig::new(1500));
+        let (mut ep, _, id, _) = pair_with_cfg(cfg, EndpointConfig::default(), 41009);
+        ep.enable_output_reservations_with_capacity(2).unwrap();
+        ep.write(id, b"pmtud-payload").unwrap();
+        assert!(matches!(ep.offer_fresh_transmit(15, id, &mut bytes, 14, false, ok_receipt), Ok(FreshPoll::Submitted { .. })));
+
+        let (mut ep, _, id, _) = pair_connected(41010);
+        ep.enable_output_reservations_with_capacity(2).unwrap();
+        ep.set_keepalive(id, Some(crate::KeepaliveConfig { idle_us: 1_000_000, interval_us: 500_000, probes: 3, ..Default::default() })).unwrap();
+        let due = ep.next_deadline().unwrap();
+        ep.on_timeout(due, 16).unwrap();
+        assert!(matches!(
+            ep.offer_fresh_transmit(due, id, &mut bytes, 0, false, |f| { assert_eq!(f.payload_len(), 0); ok_receipt(f) }),
+            Ok(FreshPoll::Submitted { .. })
+        ));
     }
 
     #[test]
@@ -15475,25 +11381,14 @@ mod reserved_poll_tests {
             let mut cfg_b = EndpointConfig::default();
             cfg_b.connection.delayed_ack_us = 0;
             let mut provider = SimpleProvider::new(102, Ipv4Addr::new(10, 0, 0, 1));
-            let mut a = make_endpoint(cfg_a.clone(), 1, 0);
+            let (mut a, mut b) = (make_endpoint(cfg_a.clone(), 1, 0), make_endpoint(cfg_b, 2, 0));
             a.enable_managed_paths(provider.service.context()).unwrap();
-            let mut b = make_endpoint(cfg_b, 2, 0);
             let listener = b.listen(addr4(2, 8080), 8).unwrap();
-            let ca = a
-                .connect_with_path_provider(
-                    0,
-                    addr4(1, port),
-                    addr4(2, 8080),
-                    crate::ManagedOpenOptions {
-                        transport: ActiveOpenOptions::from(&cfg_a.connection),
-                        dscp: 0,
-                        ipv4_options: OutgoingIpv4Options::default(),
-                        registration: None,
-                        receive_authority: None,
-                    },
-                    &mut provider,
-                )
-                .unwrap();
+            let ca = a.connect_with_path_provider(
+                0, addr4(1, port), addr4(2, 8080),
+                crate::ManagedOpenOptions { transport: ActiveOpenOptions::from(&cfg_a.connection), dscp: 0, ipv4_options: Default::default(), registration: None, receive_authority: None },
+                &mut provider,
+            ).unwrap();
             exchange_endpoints(&mut a, &mut b, 1);
             let sb = b.accept(listener).unwrap();
             a.write(ca, b"x").unwrap();
@@ -15501,61 +11396,46 @@ mod reserved_poll_tests {
             a.enable_output_reservations_with_capacity(2).unwrap();
             (a, b, ca, sb)
         };
-
         let find_probe = |a: &mut Endpoint, b: &mut Endpoint, ca: ConnectionId| {
             let mut out = [0u8; 2048];
             for step in 0..8u64 {
                 let now = 10 + step;
                 let (poll, att) = a.poll_reserved_transmit_for(now, ca, &mut out, 4).unwrap();
-                let att = att.unwrap();
-                let pkt = poll.packet.unwrap();
-                if a.transmit_discovery_intent(att).is_some() {
-                    return (now, att, pkt, out[..pkt.len].to_vec());
-                }
+                let (att, pkt) = (att.unwrap(), poll.packet.unwrap());
+                if a.transmit_discovery_intent(att).is_some() { return (now, att, pkt, out[..pkt.len].to_vec()); }
                 assert!(a.accept_transmit_submitted(now, att, receipt_for(20, pkt.len, true)).unwrap());
                 b.input(now, pkt.ip, &out[..pkt.len]).unwrap();
-                let acks = drain_endpoint(b, now);
-                deliver_packets(a, now, &acks);
+                deliver_packets(a, now, &drain_endpoint(b, now));
             }
             panic!("expected a PLPMTUD probe attempt")
         };
 
-        // Case 1: App write while probe reserved does not erase probe tracking.
         let (mut a, mut b, ca, _) = make_pair(41005);
         a.write(ca, &[0x33; 20_000]).unwrap();
-        let (probe_now, att, pkt, probe_wire) = find_probe(&mut a, &mut b, ca);
+        let (probe_now, att, pkt, wire) = find_probe(&mut a, &mut b, ca);
         let intent = a.transmit_discovery_intent(att).unwrap();
         a.write(ca, b"app-write-while-probe-reserved").unwrap();
         assert_eq!(a.transmit_discovery_intent(att), Some(intent));
         let receipt = receipt_for(20, pkt.len, true);
         assert!(a.accept_transmit_submitted(probe_now, att, receipt).unwrap());
-        b.input(probe_now + 1, pkt.ip, &probe_wire).unwrap();
-        let acks = drain_endpoint(&mut b, probe_now + 1);
-        deliver_packets(&mut a, probe_now + 2, &acks);
+        b.input(probe_now + 1, pkt.ip, &wire).unwrap();
+        deliver_packets(&mut a, probe_now + 2, &drain_endpoint(&mut b, probe_now + 1));
         let confirmed = a.take_confirmed_probe(ca).unwrap().unwrap();
         assert_eq!((confirmed.intent, confirmed.receipt), (intent, receipt));
 
-        // Case 2: Withdrawn probe does not retain a receipt.
         let (mut a2, mut b2, ca2, _) = make_pair(41006);
         a2.write(ca2, &[0x44; 20_000]).unwrap();
         let (_, att2, _, _) = find_probe(&mut a2, &mut b2, ca2);
-        assert!(a2.reject_unsubmitted(att2).unwrap());
-        assert_eq!(a2.transmit_discovery_intent(att2), None);
-        assert!(a2.abandon_transmit(att2).unwrap());
-        assert_eq!(a2.take_confirmed_probe(ca2).unwrap(), None);
+        assert!(a2.reject_unsubmitted(att2).unwrap() && a2.transmit_discovery_intent(att2).is_none());
+        assert!(a2.abandon_transmit(att2).unwrap() && a2.take_confirmed_probe(ca2).unwrap().is_none());
         assert!(a2.slots[ca2.slot].as_ref().unwrap().connection.managed_results.receipt.is_none());
     }
 
     #[test]
     fn offer_fresh_under_gso_routes_single_and_multi_segment_and_sack_overhead() {
         let gso = crate::GsoLimits { max_bytes: 16_384, max_segments: 16 };
-        let limits = crate::TransmitGroupLimits {
-            max_bytes: 16_384,
-            max_segments: 16,
-            allow_psh: true,
-            allow_cwr: false,
-            allow_options: true,
-        };
+        let limits = crate::TransmitGroupLimits { max_bytes: 16_384, max_segments: 16, allow_psh: true, allow_cwr: false, allow_options: true };
+        let mut bytes = [0u8; 2048];
         for (i, (timestamps, flush)) in [(true, false), (true, true), (false, false)].into_iter().enumerate() {
             let wire_mss = if timestamps { 1448 } else { 1460 };
             let mut cfg = EndpointConfig::default();
@@ -15564,67 +11444,43 @@ mod reserved_poll_tests {
             cfg.connection.rack = true;
             cfg.connection.initial_window = crate::InitialWindow::Iw10;
             cfg.connection.output_group_flush = flush;
-            // 1) Small and exact 1-MSS writes take offer_fresh directly without capturing reservation.
             for (j, size) in [64usize, wire_mss].into_iter().enumerate() {
                 let (mut ep, _, id, _) = pair_with_cfg(cfg.clone(), cfg.clone(), 42000 + (i * 10 + j) as u16);
                 ep.enable_output_reservations_with_gso(2, gso).unwrap();
                 ep.write(id, &alloc::vec![0x5a; size]).unwrap();
-                let mut bytes = [0u8; 2048];
                 assert!(matches!(
-                    ep.offer_fresh_transmit(10, id, &mut bytes, 34, false, |f| {
-                        assert!(f.carries_payload());
-                        Some(receipt_for(20, f.packet().len, true))
-                    }),
+                    ep.offer_fresh_transmit(10, id, &mut bytes, 34, false, |f| { assert!(f.carries_payload()); ok_receipt(f) }),
                     Ok(FreshPoll::Submitted { .. })
                 ));
-                assert!(!ep.has_output_reservations());
-                assert!(ep.reservations[0].parts.is_empty());
+                assert!(!ep.has_output_reservations() && ep.reservations[0].parts.is_empty());
             }
-            // 2) Pure ACK and FIN stay on offer_fresh under GSO.
-            {
-                let (mut peer, mut ep, sender, receiver) = pair_with_cfg(cfg.clone(), cfg.clone(), 42100 + i as u16);
-                peer.write(sender, b"ack-me").unwrap();
-                deliver_packets(&mut ep, 2, &drain_endpoint(&mut peer, 2));
-                ep.enable_output_reservations_with_gso(2, gso).unwrap();
-                let ack_due = 2 + ep.config.connection.timebase.ticks_from_us(200_000);
-                ep.on_timeout(ack_due, 16).unwrap();
-                let mut bytes = [0u8; 2048];
-                assert!(matches!(
-                    ep.offer_fresh_transmit(ack_due, receiver, &mut bytes, 0, true, |f| {
-                        assert!(!f.carries_payload());
-                        Some(receipt_for(20, f.packet().len, true))
-                    }),
-                    Ok(FreshPoll::Submitted { .. })
-                ));
-                ep.shutdown(receiver).unwrap();
-                assert!(matches!(
-                    ep.offer_fresh_transmit(ack_due + 1, receiver, &mut bytes, 0, true, |f| {
-                        Some(receipt_for(20, f.packet().len, true))
-                    }),
-                    Ok(FreshPoll::Submitted { .. })
-                ));
-                assert_eq!(ep.state(receiver).unwrap(), State::FinWait1);
-            }
-            // 3) Multi-MSS writes defer to GSO TransmitGroup.
+            let (mut peer, mut ep, sender, receiver) = pair_with_cfg(cfg.clone(), cfg.clone(), 42100 + i as u16);
+            peer.write(sender, b"ack-me").unwrap();
+            deliver_packets(&mut ep, 2, &drain_endpoint(&mut peer, 2));
+            ep.enable_output_reservations_with_gso(2, gso).unwrap();
+            let ack_due = 2 + ep.config.connection.timebase.ticks_from_us(200_000);
+            ep.on_timeout(ack_due, 16).unwrap();
+            assert!(matches!(
+                ep.offer_fresh_transmit(ack_due, receiver, &mut bytes, 0, true, |f| { assert!(!f.carries_payload()); ok_receipt(f) }),
+                Ok(FreshPoll::Submitted { .. })
+            ));
+            ep.shutdown(receiver).unwrap();
+            assert!(matches!(ep.offer_fresh_transmit(ack_due + 1, receiver, &mut bytes, 0, true, ok_receipt), Ok(FreshPoll::Submitted { .. })));
+            assert_eq!(ep.state(receiver).unwrap(), State::FinWait1);
+
             for (j, size) in [wire_mss + 1, 6144].into_iter().enumerate() {
                 let (mut ep, _, id, _) = pair_with_cfg(cfg.clone(), cfg.clone(), 42200 + (i * 10 + j) as u16);
                 ep.enable_output_reservations_with_gso(2, gso).unwrap();
                 ep.write(id, &alloc::vec![0x3c; size]).unwrap();
-                let mut bytes = [0u8; 2048];
-                assert!(matches!(
-                    ep.offer_fresh_transmit(10, id, &mut bytes, 34, false, |_| panic!("must defer")),
-                    Ok(FreshPoll::Unavailable)
-                ));
+                assert!(matches!(ep.offer_fresh_transmit(10, id, &mut bytes, 34, false, |_| panic!("must defer")), Ok(FreshPoll::Unavailable)));
                 let att = ep.poll_reserved_transmit_for(10, id, &mut bytes, 1).unwrap().1.unwrap();
                 let seg = ep.transmit_segmentation(att).unwrap();
-                assert_eq!(seg.segment_payload_len, wire_mss);
                 let grp = ep.prepare_transmit_group(att, limits).unwrap().unwrap();
                 let view = ep.transmit_group(grp).unwrap();
-                assert!(view.segment_count >= 2 && view.payload_len == seg.payload_len);
+                assert!(seg.segment_payload_len == wire_mss && view.segment_count >= 2 && view.payload_len == seg.payload_len);
             }
         }
 
-        // 4) Outgoing SACK option overhead shrinks wire_mss from 1448 to 1436.
         let mut cfg = EndpointConfig::default();
         cfg.connection.timestamps = true;
         cfg.connection.sack = true;
@@ -15632,16 +11488,12 @@ mod reserved_poll_tests {
         cfg.connection.nagle = false;
         let (mut a, mut b, ca, sb) = pair_with_cfg(cfg.clone(), cfg, 42300);
         b.write(sb, &[0x11; 1448]).unwrap();
-        let _dropped = drain_endpoint(&mut b, 2);
+        let _ = drain_endpoint(&mut b, 2);
         b.write(sb, &[0x22; 100]).unwrap();
         deliver_packets(&mut a, 3, &drain_endpoint(&mut b, 3));
         a.enable_output_reservations_with_gso(2, gso).unwrap();
         a.write(ca, &[0x77; 1440]).unwrap();
-        let mut bytes = [0u8; 2048];
-        assert!(matches!(
-            a.offer_fresh_transmit(4, ca, &mut bytes, 0, false, |_| panic!("must defer")),
-            Ok(FreshPoll::Unavailable)
-        ));
+        assert!(matches!(a.offer_fresh_transmit(4, ca, &mut bytes, 0, false, |_| panic!("must defer")), Ok(FreshPoll::Unavailable)));
         let att = a.poll_reserved_transmit_for(4, ca, &mut bytes, 1).unwrap().1.unwrap();
         let seg = a.transmit_segmentation(att).unwrap();
         assert_eq!((seg.segment_payload_len, seg.payload_len), (1436, 1440));
@@ -15649,37 +11501,28 @@ mod reserved_poll_tests {
         assert_eq!(a.transmit_group(grp).unwrap().segment_count, 2);
         a.accept_transmit_group(4, grp).unwrap();
         a.write(ca, &[0x88; 100]).unwrap();
-        assert!(matches!(
-            a.offer_fresh_transmit(5, ca, &mut bytes, 0, true, |f| Some(receipt_for(20, f.packet().len, true))),
-            Ok(FreshPoll::Submitted { .. })
-        ));
+        assert!(matches!(a.offer_fresh_transmit(5, ca, &mut bytes, 0, true, ok_receipt), Ok(FreshPoll::Submitted { .. })));
     }
 
     #[test]
     fn stream_io_zero_length_read_and_reserved_poll_edge_cases() {
-        // Zero-length read returns InvalidArgument and preserves data.
         let (mut a, mut b, ca, sb) = pair_connected(41011);
         assert_eq!(b.stream_io(sb).unwrap().read_available(), None);
-        assert_eq!(b.read(sb, &mut []), Err(Error::InvalidArgument.into()));
-        assert_eq!(b.stream_io(sb).unwrap().read(&mut []), Err(Error::InvalidArgument.into()));
-        assert_eq!(b.stream_io(sb).unwrap().read_with_wait(&mut []), Err(Error::InvalidArgument.into()));
+        assert_eq!((b.read(sb, &mut []), b.stream_io(sb).unwrap().read(&mut []), b.stream_io(sb).unwrap().read_with_wait(&mut [])),
+            (Err(Error::InvalidArgument.into()), Err(Error::InvalidArgument.into()), Err(Error::InvalidArgument.into())));
         a.write(ca, b"hello-stream-io").unwrap();
         deliver_packets(&mut b, 5, &drain_endpoint(&mut a, 5));
-        assert_eq!(b.stream_io(sb).unwrap().read_available(), Some(15));
-        assert_eq!(b.stream_io(sb).unwrap().read_with_wait(&mut []), Err(Error::InvalidArgument.into()));
+        assert_eq!((b.stream_io(sb).unwrap().read_available(), b.stream_io(sb).unwrap().read_with_wait(&mut [])), (Some(15), Err(Error::InvalidArgument.into())));
         let mut buf = [0u8; 32];
         let (n, wait) = b.stream_io(sb).unwrap().read_with_wait(&mut buf).unwrap();
         assert_eq!((&buf[..n], wait), (&b"hello-stream-io"[..], true));
 
-        // Out-of-bounds id does not panic.
         a.enable_output_reservations().unwrap();
-        let oob = ConnectionId { slot: 999_999, generation: 1 };
-        let mut out = [0u8; 2048];
-        assert_eq!(a.poll_reserved_transmit_for(6, oob, &mut out, 8), Err(EndpointError::InvalidHandle));
-        assert_eq!(a.poll_transmit_attempt(6, &mut out, 8, Some(oob)), Err(EndpointError::InvalidHandle));
+        let (oob, mut out) = (ConnectionId { slot: 999_999, generation: 1 }, [0u8; 2048]);
+        assert_eq!((a.poll_reserved_transmit_for(6, oob, &mut out, 8), a.poll_transmit_attempt(6, &mut out, 8, Some(oob))),
+            (Err(EndpointError::InvalidHandle), Err(EndpointError::InvalidHandle)));
         assert!(a.poll_reserved_selected(6, &mut out, 8, Some(oob), false, None, None).unwrap().attempt.is_none());
 
-        // Idle fast path, backward clock, and Closed reclamation.
         let (mut a, _, client, _) = pair_connected(41001);
         a.enable_output_reservations().unwrap();
         a.set_keepalive(client, Some(crate::KeepaliveConfig::default())).unwrap();
@@ -15687,47 +11530,33 @@ mod reserved_poll_tests {
         a.output.push(client.slot);
         a.deadlines.set(client.slot, None);
         let (more, att) = a.poll_transmit_attempt(5, &mut out, 8, Some(client)).unwrap();
-        assert!(!more && att.is_none() && !a.output.contains(client.slot));
-        assert_eq!(a.deadlines.first(), expected_deadline.map(|at| (at, client.slot)));
+        assert!(!more && att.is_none() && !a.output.contains(client.slot) && a.deadlines.first() == expected_deadline.map(|at| (at, client.slot)));
 
         a.slot_mut(client).unwrap().connection.timeout(100).unwrap();
         a.output.push(client.slot);
         assert_eq!(a.poll_transmit_attempt(50, &mut out, 8, Some(client)), Err(Error::TimeWentBackwards.into()));
-        assert!(a.output.contains(client.slot));
-        assert!(a.poll_transmit_attempt(100, &mut out, 8, Some(client)).unwrap().1.is_none());
+        assert!(a.output.contains(client.slot) && a.poll_transmit_attempt(100, &mut out, 8, Some(client)).unwrap().1.is_none());
 
         a.abort(client).unwrap();
-        if let Some(tok) = a.poll_transmit_attempt(101, &mut out, 8, Some(client)).unwrap().1 {
-            assert!(a.accept_transmit(101, tok).unwrap());
-        }
+        if let Some(tok) = a.poll_transmit_attempt(101, &mut out, 8, Some(client)).unwrap().1 { assert!(a.accept_transmit(101, tok).unwrap()); }
         assert_eq!(a.state(client), Ok(State::Closed));
         let before = a.reclaimed();
         let slot = a.slots[client.slot].as_mut().unwrap();
-        slot.released = true;
-        slot.closed_output_drained = false;
+        (slot.released, slot.closed_output_drained) = (true, false);
         a.output.push(client.slot);
         assert!(a.poll_reserved_selected(102, &mut out, 8, Some(client), false, None, None).unwrap().attempt.is_none());
         assert!(a.slots[client.slot].is_none() && a.reclaimed() == before + 1);
 
-        // GSO + TX timestamps via poll_transmit_attempt + packet_ref.
         let (mut ep, _, c, _) = pair_connected(41002);
         ep.enable_output_reservations_with_gso(1, crate::GsoLimits { max_bytes: 8192, max_segments: 4 }).unwrap();
         ep.set_tx_timestamp_capacity(c, 8).unwrap();
-        let req = TxTimestampRequest {
-            cookie: 99,
-            scheduled: false,
-            software_transmit: true,
-            hardware_transmit: false,
-            acknowledged: false,
-        };
+        let req = TxTimestampRequest { cookie: 99, scheduled: false, software_transmit: true, hardware_transmit: false, acknowledged: false };
         assert_eq!(ep.write_with_timestamp(c, &[0x5Au8; 4096], false, false, None, req), Ok(4096));
         let (mut segs, mut covered) = (0usize, 0u64);
         while let (_, Some(tok)) = ep.poll_transmit_attempt(10, &mut out, 16, None).unwrap() {
-            let pkt = *ep.transmit_attempt_packet_ref(tok).unwrap();
-            let res = ep.transmit_attempt_resident_len(tok).unwrap();
+            let (pkt, res) = (*ep.transmit_attempt_packet_ref(tok).unwrap(), ep.transmit_attempt_resident_len(tok).unwrap());
             let prep = ep.prepare_transmit_submission(10, tok).unwrap().unwrap();
-            let total = prep.with_tx_parts(|ps| res + ps.iter().map(|p| p.bytes().len()).sum::<usize>());
-            assert_eq!(total, pkt.len);
+            assert_eq!(prep.with_tx_parts(|ps| res + ps.iter().map(|p| p.bytes().len()).sum::<usize>()), pkt.len);
             drop(prep);
             if let Some(ts) = pkt.tx_timestamp {
                 let r = ts.stream_range();
@@ -15744,163 +11573,92 @@ mod reserved_poll_tests {
 #[cfg(test)]
 mod commit7_ingress_policy_tests {
     use super::*;
-    use crate::test_support::{
-        addr4, addr6, drain_endpoint, encode_seg, exchange_endpoints, ip_meta, seg_hdr, v4, v6,
-    };
+    use crate::test_support::{addr4, addr6, drain_endpoint, encode_seg, exchange_endpoints, ip_meta, seg_hdr, v4, v6};
     use alloc::rc::Rc;
-    use core::{
-        cell::Cell as CoreCell,
-        net::{IpAddr, Ipv4Addr, SocketAddr},
-    };
+    use core::{cell::Cell as CoreCell, net::{IpAddr, Ipv4Addr, SocketAddr}};
 
     fn test_config() -> EndpointConfig {
-        EndpointConfig {
-            max_connections: 16,
-            max_listeners: 4,
-            max_time_wait: 16,
-            connection: ConnectionConfig { nagle: false, ..ConnectionConfig::default() },
-            ..EndpointConfig::default()
-        }
+        EndpointConfig { max_connections: 16, max_listeners: 4, max_time_wait: 16, connection: ConnectionConfig { nagle: false, ..Default::default() }, ..Default::default() }
     }
-
-    fn connect_pair(
-        a: &mut Endpoint,
-        b: &mut Endpoint,
-        listener: ListenerId,
-        local: SocketAddr,
-        remote: SocketAddr,
-        now: Instant,
-    ) -> (ConnectionId, ConnectionId) {
-        let client = a.connect(now, local, remote).unwrap();
+    fn connect_pair(a: &mut Endpoint, b: &mut Endpoint, l: ListenerId, loc: SocketAddr, rem: SocketAddr, now: Instant) -> (ConnectionId, ConnectionId) {
+        let c = a.connect(now, loc, rem).unwrap();
         exchange_endpoints(a, b, now);
-        (client, b.accept(listener).unwrap())
+        (c, b.accept(l).unwrap())
     }
 
     #[test]
-    fn connection_id_generation_starts_at_one_and_increments_on_slot_reuse() {
+    fn generation_address_policy_and_predicted_ingress() {
+        // 1) Generation starts at 1 and increments on slot reuse.
         let mut cfg = test_config();
         cfg.max_connections = 1;
-        let mut a = Endpoint::for_local_address(cfg.clone(), [1; 32], 0, v4(1)).unwrap();
-        let mut b = Endpoint::for_local_address(cfg, [2; 32], 0, v4(2)).unwrap();
-        let listener = b.listen(addr4(2, 80), 1).unwrap();
-        let (c1, s1) = connect_pair(&mut a, &mut b, listener, addr4(1, 40001), addr4(2, 80), 100);
+        let (mut a, mut b) = (Endpoint::for_local_address(cfg.clone(), [1; 32], 0, v4(1)).unwrap(), Endpoint::for_local_address(cfg, [2; 32], 0, v4(2)).unwrap());
+        let l = b.listen(addr4(2, 80), 1).unwrap();
+        let (c1, s1) = connect_pair(&mut a, &mut b, l, addr4(1, 40001), addr4(2, 80), 100);
         assert_eq!((c1.index(), c1.generation(), s1.index(), s1.generation()), (0, 1, 0, 1));
-        for (ep, id) in [(&mut a, c1), (&mut b, s1)] {
-            ep.abort(id).unwrap();
-            let _ = drain_endpoint(ep, 100);
-            ep.release(id).unwrap();
-        }
-        let (c2, s2) = connect_pair(&mut a, &mut b, listener, addr4(1, 40002), addr4(2, 80), 1_100);
+        for (ep, id) in [(&mut a, c1), (&mut b, s1)] { ep.abort(id).unwrap(); let _ = drain_endpoint(ep, 100); ep.release(id).unwrap(); }
+        let (c2, s2) = connect_pair(&mut a, &mut b, l, addr4(1, 40002), addr4(2, 80), 1_100);
         assert_eq!((c2.index(), c2.generation(), s2.index(), s2.generation()), (0, 2, 0, 2));
-    }
 
-    #[test]
-    fn address_policy_local_restricts_bind_open_incoming_and_route() {
+        // 2) Local address policy restricts bind/open/incoming/route for IPv4 and IPv6.
         let mut cfg = test_config();
         cfg.ipv4_options_enabled = true;
         let mut ep = Endpoint::for_local_address(cfg, [3; 32], 0, v4(10)).unwrap();
         assert!(ep.listen(addr4(10, 8080), 4).is_ok());
         assert_eq!(ep.listen(addr4(11, 8081), 4), Err(Error::InvalidArgument.into()));
-        assert_eq!(
-            ep.listen(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 8082), 4),
-            Err(Error::InvalidArgument.into())
-        );
+        assert_eq!(ep.listen(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 8082), 4), Err(Error::InvalidArgument.into()));
         assert!(ep.connect(10, addr4(10, 40000), addr4(20, 80)).is_ok());
         assert_eq!(ep.connect(10, addr4(11, 40001), addr4(20, 80)), Err(EndpointError::InvalidAddress));
-
-        let opts = OutgoingIpv4Options {
-            source_route: Some(SourceRoute::new(&[Ipv4Addr::new(10, 0, 0, 99)], false).unwrap()),
-            ..OutgoingIpv4Options::default()
-        };
+        let opts = OutgoingIpv4Options { source_route: Some(SourceRoute::new(&[Ipv4Addr::new(10, 0, 0, 99)], false).unwrap()), ..Default::default() };
         assert!(ep.connect_with_ipv4_options(20, addr4(10, 40002), addr4(20, 80), opts).is_ok());
-        assert_eq!(
-            ep.connect_with_ipv4_options(20, addr4(11, 40003), addr4(20, 80), opts),
-            Err(EndpointError::InvalidAddress)
-        );
-
+        assert_eq!(ep.connect_with_ipv4_options(20, addr4(11, 40003), addr4(20, 80), opts), Err(EndpointError::InvalidAddress));
         let hdr = seg_hdr(55555, 8080, 1000, 0, SYN, 32_768);
-        let ip_wrong = ip_meta(v4(20), v4(11));
+        let (ip_wrong, ip_ok) = (ip_meta(v4(20), v4(11)), ip_meta(v4(20), v4(10)));
         let before = ep.drop_counts().get(DropReason::AddressPolicy);
-        assert_eq!(
-            ep.input(30, ip_wrong, &encode_seg(ip_wrong, hdr, wire::Options::default(), &[])).unwrap(),
-            InputDisposition::Dropped
-        );
+        assert_eq!(ep.input(30, ip_wrong, &encode_seg(ip_wrong, hdr, wire::Options::default(), &[])).unwrap(), InputDisposition::Dropped);
         assert_eq!(ep.drop_counts().get(DropReason::AddressPolicy), before + 1);
-        let ip_ok = ip_meta(v4(20), v4(10));
-        assert_eq!(
-            ep.input(30, ip_ok, &encode_seg(ip_ok, hdr, wire::Options::default(), &[])).unwrap(),
-            InputDisposition::Processed
-        );
-
+        assert_eq!(ep.input(30, ip_ok, &encode_seg(ip_ok, hdr, wire::Options::default(), &[])).unwrap(), InputDisposition::Processed);
         let mut ep6 = Endpoint::for_local_address(test_config(), [4; 32], 0, v6(10)).unwrap();
-        assert!(ep6.listen(addr6(10, 8080), 4).is_ok());
-        assert_eq!(ep6.listen(addr6(11, 8081), 4), Err(Error::InvalidArgument.into()));
-        assert!(ep6.connect(10, addr6(10, 40000), addr6(20, 80)).is_ok());
-        assert_eq!(ep6.connect(10, addr6(11, 40001), addr6(20, 80)), Err(EndpointError::InvalidAddress));
-    }
+        assert!(ep6.listen(addr6(10, 8080), 4).is_ok() && ep6.listen(addr6(11, 8081), 4) == Err(Error::InvalidArgument.into()));
+        assert!(ep6.connect(10, addr6(10, 40000), addr6(20, 80)).is_ok() && ep6.connect(10, addr6(11, 40001), addr6(20, 80)) == Err(EndpointError::InvalidAddress));
 
-    #[test]
-    fn predicted_ingress_handles_lsrr_policy_bad_csum_syn_and_reserved() {
+        // 3) Predicted ingress handles LSRR, dynamic policy, bad checksum, SYN, and output reservations.
         let allow = Rc::new(CoreCell::new(true));
         let allow_cb = Rc::clone(&allow);
         let mut cfg = test_config();
         cfg.reuse_time_wait = true;
         let mut client = Endpoint::for_local_address(cfg.clone(), [10; 32], 0, v4(1)).unwrap();
         let mut srv = Endpoint::new(cfg, [20; 32], 0, move |req| {
-            allow_cb.get()
-                && match req {
-                    AddressValidation::Bind { local } | AddressValidation::Open { local, .. } => local == v4(2),
-                    AddressValidation::Incoming { destination, .. } => destination == v4(2),
-                    AddressValidation::Route { source, .. } => source == v4(2),
-                }
-        })
-        .unwrap();
-        let listener = srv.listen(addr4(2, 80), 4).unwrap();
-        let (cid, sid) = connect_pair(&mut client, &mut srv, listener, addr4(1, 40000), addr4(2, 80), 1_000);
+            allow_cb.get() && match req {
+                AddressValidation::Bind { local } | AddressValidation::Open { local, .. } => local == v4(2),
+                AddressValidation::Incoming { destination, .. } => destination == v4(2),
+                AddressValidation::Route { source, .. } => source == v4(2),
+            }
+        }).unwrap();
+        let l = srv.listen(addr4(2, 80), 4).unwrap();
+        let (cid, sid) = connect_pair(&mut client, &mut srv, l, addr4(1, 40000), addr4(2, 80), 1_000);
         client.write(cid, b"hello").unwrap();
         let pkts = drain_endpoint(&mut client, 1_000);
         let ip = pkts[0].0.ip;
-        assert_eq!(
-            srv.input_with_metadata(1_005, ip, 0, Ipv4Options::default(), &pkts[0].1, Default::default()),
-            Ok(InputDisposition::Processed)
-        );
+        assert_eq!(srv.input_with_metadata(1_005, ip, 0, Default::default(), &pkts[0].1, Default::default()), Ok(InputDisposition::Processed));
         assert!(srv.predicted_plain_input(ip, None, &pkts[0].1).is_some());
-
         let lsrr = Ipv4Options::parse(&[131u8, 7, 8, 10, 0, 0, 99, 0], true).unwrap();
         assert!(srv.predicted_plain_input(ip, Some(&lsrr), &pkts[0].1).is_none());
-        assert_eq!(
-            srv.input_with_metadata(1_010, ip, 0, lsrr, &pkts[0].1, Default::default()),
-            Ok(InputDisposition::Dropped)
-        );
+        assert_eq!(srv.input_with_metadata(1_010, ip, 0, lsrr, &pkts[0].1, Default::default()), Ok(InputDisposition::Dropped));
         assert_eq!(srv.drop_counts().get(DropReason::IpSourceRouteRefused), 1);
-
         allow.set(false);
-        assert_eq!(
-            srv.input_with_metadata(1_015, ip, 0, Ipv4Options::default(), &pkts[0].1, Default::default()),
-            Ok(InputDisposition::Dropped)
-        );
+        assert_eq!(srv.input_with_metadata(1_015, ip, 0, Default::default(), &pkts[0].1, Default::default()), Ok(InputDisposition::Dropped));
         assert_eq!(srv.drop_counts().get(DropReason::AddressPolicy), 1);
         allow.set(true);
-
         let mut bad = pkts[0].1.clone();
         bad[16] ^= 0xff;
-        assert_eq!(
-            srv.input_with_metadata(1_020, ip, 0, Ipv4Options::default(), &bad, Default::default()),
-            Ok(InputDisposition::Dropped)
-        );
+        assert_eq!(srv.input_with_metadata(1_020, ip, 0, Default::default(), &bad, Default::default()), Ok(InputDisposition::Dropped));
         assert_eq!(srv.drop_counts().get(DropReason::TcpCsum), 1);
-
         let syn = encode_seg(ip, seg_hdr(40000, 80, 99999, 0, SYN, 32_768), wire::Options::default(), &[]);
         assert!(srv.predicted_plain_input(ip, None, &syn).is_none());
-
         srv.enable_output_reservations().unwrap();
         srv.write(sid, b"reserve-me").unwrap();
-        let mut out = [0u8; 2048];
-        let (_, att) = srv.poll_reserved_transmit(1_030, &mut out, 1).unwrap();
-        assert_eq!(
-            srv.input_with_metadata(1_035, ip, 0, Ipv4Options::default(), &pkts[0].1, Default::default()),
-            Err(EndpointError::OutputReserved)
-        );
+        let (_, att) = srv.poll_reserved_transmit(1_030, &mut [0u8; 2048], 1).unwrap();
+        assert_eq!(srv.input_with_metadata(1_035, ip, 0, Default::default(), &pkts[0].1, Default::default()), Err(EndpointError::OutputReserved));
         srv.accept_transmit(1_035, att.unwrap()).unwrap();
     }
 }
@@ -15914,62 +11672,40 @@ mod deferred_timer_model_tests {
     };
 
     fn make_ep(seed: u8, now: Instant, delayed_ack_us: u64) -> Endpoint {
-        let cfg = EndpointConfig {
-            max_connections: 16,
-            max_listeners: 4,
-            max_time_wait: 16,
-            connection: ConnectionConfig {
-                delayed_ack_us,
-                sack: true,
-                rack: true,
-                tlp: true,
-                ..ConnectionConfig::default()
-            },
-            ..EndpointConfig::default()
-        };
-        mk_ep(cfg, seed, now)
+        mk_ep(EndpointConfig {
+            max_connections: 16, max_listeners: 4, max_time_wait: 16,
+            connection: ConnectionConfig { delayed_ack_us, sack: true, rack: true, tlp: true, ..Default::default() },
+            ..Default::default()
+        }, seed, now)
     }
-
     fn slot_deadline(slot: &Slot) -> Option<Instant> {
         slot.connection.next_deadline().into_iter().chain(slot.memory_retry).min()
     }
-
     fn assert_timer_oracle(ep: &Endpoint, label: &str) {
-        assert!(ep.timer_turn == TimerTurn::Outside, "{label}: unfinished timer turn");
-        let brute = ep
-            .occupied
-            .iter()
-            .filter(|&i| !ep.is_output_reserved(ep.id(i)))
-            .filter_map(|i| slot_deadline(ep.slots[i].as_ref()?).map(|at| (at, i)))
-            .min();
+        assert!(ep.timer_turn == TimerTurn::Outside, "{label}");
+        let brute = ep.occupied.iter().filter(|&i| !ep.is_output_reserved(ep.id(i)))
+            .filter_map(|i| slot_deadline(ep.slots[i].as_ref()?).map(|at| (at, i))).min();
         assert!(ep.deadlines.earliest_possible() <= brute.map_or(Instant::MAX, |(at, _)| at));
-        assert_eq!(ep.deadlines.first(), brute, "{label}: published connection deadline");
+        assert_eq!(ep.deadlines.first(), brute, "{label}");
     }
-
-    fn open_pair(
-        a: &mut Endpoint,
-        b: &mut Endpoint,
-        listener: ListenerId,
-        port: u16,
-        now: &mut Instant,
-    ) -> (ConnectionId, ConnectionId) {
+    fn open_pair(a: &mut Endpoint, b: &mut Endpoint, l: ListenerId, port: u16, now: &mut Instant) -> (ConnectionId, ConnectionId) {
         let cid = a.connect(*now, addr4(1, port), addr4(2, 80)).unwrap();
         *now += 10;
         exchange_endpoints(a, b, *now);
-        let sid = b.accept(listener).unwrap();
+        let sid = b.accept(l).unwrap();
         assert_eq!((a.state(cid), b.state(sid)), (Ok(State::Established), Ok(State::Established)));
         (cid, sid)
     }
 
     #[test]
-    fn interposed_timer_query_and_budget_observe_both_owners() {
+    fn deferred_timer_turns_oracle_and_denied_read_write() {
+        // 1) Interposed owner turns & budget queries.
         let mut now = 1_000;
         let (mut a, mut b) = (make_ep(1, now, 40_000), make_ep(2, now, 40_000));
-        let listener = b.listen(addr4(2, 80), 4).unwrap();
-        let (one, _) = open_pair(&mut a, &mut b, listener, 40001, &mut now);
-        let (two, _) = open_pair(&mut a, &mut b, listener, 40002, &mut now);
+        let l = b.listen(addr4(2, 80), 4).unwrap();
+        let ((one, _), (two, _)) = (open_pair(&mut a, &mut b, l, 40001, &mut now), open_pair(&mut a, &mut b, l, 40002, &mut now));
         a.advance_clock(now).unwrap();
-        let ka = |idle_us| Some(crate::KeepaliveConfig { idle_us, ..crate::KeepaliveConfig::default() });
+        let ka = |idle_us| Some(crate::KeepaliveConfig { idle_us, ..Default::default() });
         Endpoint::with_stream_turn(&mut a, |ep| ep, |ep| {
             ep.with_owner_turn(one, |ep, _| {
                 ep.set_keepalive(one, ka(500)).unwrap();
@@ -15981,25 +11717,18 @@ mod deferred_timer_model_tests {
                 ep.set_keepalive(one, None).unwrap();
                 assert_eq!(ep.next_deadline(), Some(now + 100));
                 ep.set_keepalive(one, ka(100)).unwrap();
-                assert!(ep.on_timeout(now + 100, 0).unwrap());
-                assert!(ep.on_timeout(now + 100, 1).unwrap());
-                assert!(!ep.on_timeout(now + 100, 1).unwrap());
+                assert!(ep.on_timeout(now + 100, 0).unwrap() && ep.on_timeout(now + 100, 1).unwrap() && !ep.on_timeout(now + 100, 1).unwrap());
                 ep.set_keepalive(one, ka(50)).unwrap();
             });
         });
         assert_eq!(a.deadlines.first(), Some((now + 150, one.slot)));
-    }
 
-    #[test]
-    fn write_and_delayed_ack_compete_and_suspended_turn_ignores_reused_slot() {
+        // 2) Delayed ACK vs user timeout competition & suspended turn ignoring reused slot.
         let mut now = 1_000;
         let (mut a, mut b) = (make_ep(1, now, 40_000), make_ep(2, now, 40_000));
         b.config.connection.adaptive_ack = false;
-        let listener = b.listen(addr4(2, 80), 4).unwrap();
-        let (c1, s1) = open_pair(&mut a, &mut b, listener, 40001, &mut now);
-        let (c2, _) = open_pair(&mut a, &mut b, listener, 40002, &mut now);
-
-        // Delayed ACK vs user timeout inside stream turn.
+        let l = b.listen(addr4(2, 80), 4).unwrap();
+        let ((c1, s1), (c2, _)) = (open_pair(&mut a, &mut b, l, 40001, &mut now), open_pair(&mut a, &mut b, l, 40002, &mut now));
         a.write(c1, b"request").unwrap();
         let pkts = drain_tx(&mut a, now);
         now += 10;
@@ -16018,17 +11747,14 @@ mod deferred_timer_model_tests {
             let next = ep.next_deadline().unwrap();
             assert!(next > ack && Some(next) == slot_deadline(ep.slot(s1).unwrap()));
         });
-        assert_timer_oracle(&b, "after write/ack competition");
-
-        // Suspended turn cannot publish over a reused slot.
+        assert_timer_oracle(&b, "after write/ack");
         let expected = a.with_owner_turn(c1, |ep, _| {
             let new = ep.with_owner_turn(c2, |ep, _| {
                 ep.abort(c1).unwrap();
                 drain_tx(ep, now);
                 ep.release(c1).unwrap();
                 let new = ep.connect(now, addr4(1, 40003), addr4(2, 80)).unwrap();
-                assert!(new.slot == c1.slot && new.generation != c1.generation);
-                assert_eq!(drain_tx(ep, now).len(), 1);
+                assert!(new.slot == c1.slot && new.generation != c1.generation && drain_tx(ep, now).len() == 1);
                 new
             });
             assert_eq!(ep.write(c1, b"x"), Err(EndpointError::InvalidHandle));
@@ -16038,11 +11764,8 @@ mod deferred_timer_model_tests {
             (due, new.slot)
         });
         assert_eq!(a.deadlines.first(), Some(expected));
-    }
 
-    #[test]
-    fn denied_read_write_quiet_advance_and_lifecycle_keep_timer_oracle_exact() {
-        // Denied read/write still publishes new timestamp tick.
+        // 3) Denied read/write publishes timestamp tick; quiet advance & cork lifecycle preserve oracle.
         for read in [true, false] {
             let mut now = 0;
             let (mut a, mut b) = (make_ep(1, now, 40_000), make_ep(2, now, 40_000));
@@ -16051,39 +11774,25 @@ mod deferred_timer_model_tests {
                 ep.config.connection.timestamp_bytes_per_tick = 8;
                 ep.config.connection.timestamp_granularity = crate::TimestampGranularity::Milliseconds;
             }
-            let listener = b.listen(addr4(2, 80), 4).unwrap();
-            let (id, _) = open_pair(&mut a, &mut b, listener, 40001, &mut now);
+            let l = b.listen(addr4(2, 80), 4).unwrap();
+            let (id, _) = open_pair(&mut a, &mut b, l, 40001, &mut now);
             a.write(id, &[1; 32]).unwrap();
-            assert!(a.poll_transmit(1_000, &mut [0; 2048], 1).unwrap().packet.is_some());
-            assert_eq!(a.next_deadline(), Some(2_000));
+            assert!(a.poll_transmit(1_000, &mut [0; 2048], 1).unwrap().packet.is_some() && a.next_deadline() == Some(2_000));
             a.advance_clock(2_000).unwrap();
             if read {
                 assert_eq!(a.read(id, &mut []), Err(Error::InvalidArgument.into()));
             } else {
-                assert_eq!(
-                    a.write_with_options_and_notsent_lowat(id, b"x", false, false, Some(1)),
-                    Err(Error::WouldBlock.into())
-                );
+                assert_eq!(a.write_with_options_and_notsent_lowat(id, b"x", false, false, Some(1)), Err(Error::WouldBlock.into()));
             }
             assert!(a.deadlines.first().unwrap().0 > 2_000 && !a.on_timeout(2_000, 0).unwrap());
         }
-
-        // Quiet clock advance read + lifecycle transitions preserve timer oracle.
         let mut now = 1_000u64;
         let (mut cli, mut srv) = (make_ep(1, now, 40_000), make_ep(2, now, 40_000));
-        let listener = srv.listen(addr4(2, 80), 8).unwrap();
-        let (c1, s1) = open_pair(&mut cli, &mut srv, listener, 40001, &mut now);
-        let (c2, s2) = open_pair(&mut cli, &mut srv, listener, 40002, &mut now);
-        let ka = Some(crate::KeepaliveConfig {
-            idle_us: 5_000_000,
-            interval_us: 1_000_000,
-            probes: 2,
-            ..crate::KeepaliveConfig::default()
-        });
-        cli.set_keepalive(c1, ka).unwrap();
-        cli.set_keepalive(c2, ka).unwrap();
+        let l = srv.listen(addr4(2, 80), 8).unwrap();
+        let ((c1, s1), (c2, s2)) = (open_pair(&mut cli, &mut srv, l, 40001, &mut now), open_pair(&mut cli, &mut srv, l, 40002, &mut now));
+        let ka = Some(crate::KeepaliveConfig { idle_us: 5_000_000, interval_us: 1_000_000, probes: 2, ..Default::default() });
+        for id in [c1, c2] { cli.set_keepalive(id, ka).unwrap(); }
         assert_timer_oracle(&cli, "keepalive");
-
         cli.write(c1, b"request-1").unwrap();
         cli.write(c2, b"request-2").unwrap();
         let pkts = drain_tx(&mut cli, now);
@@ -16104,29 +11813,24 @@ mod deferred_timer_model_tests {
         srv.on_timeout(due, 8).unwrap();
         deliver(&mut cli, due + 10, &drain_tx(&mut srv, due));
         assert_timer_oracle(&cli, "after delayed ack");
-
         cli.abort(c1).unwrap();
         let rsts = drain_tx(&mut cli, due + 10);
         cli.release(c1).unwrap();
         deliver(&mut srv, due + 15, &rsts);
         srv.release(s1).unwrap();
-        assert_timer_oracle(&cli, "after abort/release");
-        assert_timer_oracle(&srv, "server after rst/release");
-
-        // Corked empty poll clears output_checked; settled read restores it.
+        assert_timer_oracle(&cli, "abort/release");
+        assert_timer_oracle(&srv, "rst/release");
         now = due + 20;
-        let (c3, s3) = open_pair(&mut cli, &mut srv, listener, 40003, &mut now);
+        let (c3, s3) = open_pair(&mut cli, &mut srv, l, 40003, &mut now);
         cli.write(c3, b"keep-c3-deferred").unwrap();
         deliver(&mut srv, now + 5, &drain_tx(&mut cli, now));
         let mut rbuf = [0u8; 4];
         assert_eq!(srv.read(s3, &mut rbuf), Ok(4));
         srv.set_cork(s3, true).unwrap();
         srv.write(s3, b"x").unwrap();
-        assert!(drain_tx(&mut srv, now + 5).is_empty());
-        assert!(!srv.slots[s3.slot].as_ref().unwrap().output_checked);
-        assert_eq!(srv.read(s3, &mut rbuf), Ok(4));
-        assert!(srv.slots[s3.slot].as_ref().unwrap().output_checked);
-        assert_timer_oracle(&srv, "settled read rechecked");
+        assert!(drain_tx(&mut srv, now + 5).is_empty() && !srv.slots[s3.slot].as_ref().unwrap().output_checked);
+        assert!(srv.read(s3, &mut rbuf) == Ok(4) && srv.slots[s3.slot].as_ref().unwrap().output_checked);
+        assert_timer_oracle(&srv, "settled read");
     }
 
     #[test]
@@ -16140,92 +11844,57 @@ mod deferred_timer_model_tests {
                 ntcp_buffer::TxChunk::try_heap(self.0)
             }
         }
-        let allocated = alloc::sync::Arc::new(AtomicUsize::new(0));
-        let mut a = mk_ep(EndpointConfig::default(), 1, 0);
-        let mut b = mk_ep(EndpointConfig::default(), 2, 0);
-        a.enable_tx_chunk_source(Box::new(CountingSource(4096, allocated.clone()))).unwrap();
+        let allocs = alloc::sync::Arc::new(AtomicUsize::new(0));
+        let (mut a, mut b) = (mk_ep(Default::default(), 1, 0), mk_ep(Default::default(), 2, 0));
+        a.enable_tx_chunk_source(Box::new(CountingSource(4096, allocs.clone()))).unwrap();
         assert_eq!((a.tx_pool.chunk_size(), a.tx_pool_bytes()), (4096, 0));
-        let listener = b.listen(addr4(2, 8080), 8).unwrap();
+        let l = b.listen(addr4(2, 8080), 8).unwrap();
         let client = a.connect(0, addr4(1, 43001), addr4(2, 8080)).unwrap();
-        assert_eq!(
-            a.enable_tx_chunk_source(Box::new(CountingSource(4096, allocated.clone()))),
-            Err(Error::InvalidState.into())
-        );
+        assert_eq!(a.enable_tx_chunk_source(Box::new(CountingSource(4096, allocs.clone()))), Err(Error::InvalidState.into()));
         exchange_endpoints(&mut a, &mut b, 1);
-        let _srv = b.accept(listener).unwrap();
+        let _ = b.accept(l).unwrap();
         a.write(client, &[0xAB; 1448]).unwrap();
-        assert!(allocated.load(Ordering::SeqCst) >= 1 && a.tx_pool_bytes() == a.tx_pool.storage_bytes());
+        assert!(allocs.load(Ordering::SeqCst) >= 1 && a.tx_pool_bytes() == a.tx_pool.storage_bytes());
 
-        // Header-only buffer scatter-gather checksum + drop capture + min-frame padding.
-        let (mut a, mut b, _, client, server) = establish_endpoints_on(
-            EndpointConfig::default(),
-            EndpointConfig::default(),
-            addr4(1, 43002),
-            addr4(2, 8080),
-            1,
-        );
+        let (mut a, mut b, _, client, server) = establish_endpoints_on(Default::default(), Default::default(), addr4(1, 43002), addr4(2, 8080), 1);
         a.enable_output_reservations_with_capacity(2).unwrap();
         let payload: Vec<u8> = (0..1448).map(|i| (i * 31) as u8).collect();
         a.write(client, &payload).unwrap();
         let (mut small, mut assembled) = ([0u8; 128], Vec::new());
-        let FreshPoll::Reserved { attempt, .. } = a
-            .offer_fresh_transmit(10, client, &mut small, 34, false, |f| {
-                assert_eq!((f.payload_len(), f.header_frame().len()), (1448, 34 + f.header_len()));
-                f.with_tx_packet(60, |tx| {
-                    assembled.extend_from_slice(&tx.header[34..]);
-                    for part in tx.payload {
-                        assembled.extend_from_slice(part.bytes());
-                    }
-                })
-                .unwrap();
-                None
-            })
-            .unwrap()
-        else {
-            panic!("expected Reserved");
-        };
+        let FreshPoll::Reserved { attempt, .. } = a.offer_fresh_transmit(10, client, &mut small, 34, false, |f| {
+            assert_eq!((f.payload_len(), f.header_frame().len()), (1448, 34 + f.header_len()));
+            f.with_tx_packet(60, |tx| {
+                assembled.extend_from_slice(&tx.header[34..]);
+                for p in tx.payload { assembled.extend_from_slice(p.bytes()); }
+            }).unwrap();
+            None
+        }).unwrap() else { panic!("expected Reserved"); };
         let pkt = *a.transmit_attempt_packet_ref(attempt).unwrap();
         b.input(10, pkt.ip, &assembled).unwrap();
         let mut recv = [0u8; 1448];
-        assert_eq!(b.read(server, &mut recv), Ok(1448));
-        assert_eq!(recv.as_slice(), payload.as_slice());
-
-        let prep = a.prepare_transmit_submission(10, attempt).unwrap().unwrap();
-        let cap = prep.with_tx_parts(|ps| ps.iter().flat_map(|p| p.bytes()).copied().collect::<Vec<_>>());
-        assert_eq!(cap, payload);
-        drop(prep);
-
+        assert_eq!((b.read(server, &mut recv), recv.as_slice()), (Ok(1448), payload.as_slice()));
+        let check_parts = |ep: &mut Endpoint, now: u64, tok: crate::TransmitAttempt, exp: &[u8]| {
+            let prep = ep.prepare_transmit_submission(now, tok).unwrap().unwrap();
+            assert_eq!(prep.with_tx_parts(|ps| ps.iter().flat_map(|p| p.bytes()).copied().collect::<Vec<_>>()), exp);
+        };
+        check_parts(&mut a, 10, attempt, &payload);
         assert!(a.reject_unsubmitted(attempt).unwrap());
-        let mut hdr_only = [0u8; 64];
-        let att2 = a.poll_transmit_attempt(11, &mut hdr_only, 8, Some(client)).unwrap().1.unwrap();
-        let prep = a.prepare_transmit_submission(11, att2).unwrap().unwrap();
-        assert_eq!(prep.with_tx_parts(|ps| ps.iter().flat_map(|p| p.bytes()).copied().collect::<Vec<_>>()), payload);
-        drop(prep);
+        let att2 = a.poll_transmit_attempt(11, &mut [0u8; 64], 8, Some(client)).unwrap().1.unwrap();
+        check_parts(&mut a, 11, att2, &payload);
         assert!(a.accept_transmit(12, att2).unwrap());
-
         let _ = b.on_timeout(300_000, 16);
         deliver(&mut a, 300_000, &drain_tx(&mut b, 300_000));
         a.write(client, b"xyz").unwrap();
         let mut pad_buf = [0xEEu8; 128];
-        let FreshPoll::Reserved { attempt: pad_att, .. } = a
-            .offer_fresh_transmit(300_000, client, &mut pad_buf, 14, false, |f| {
-                let h = f.header_len();
-                f.with_tx_packet(96, |tx| {
-                    assert_eq!((tx.header.len(), tx.payload.len()), (96, 0));
-                    assert_eq!(&tx.header[14 + h..14 + h + 3], b"xyz");
-                    assert!(tx.header[14 + h + 3..96].iter().all(|&b| b == 0));
-                })
-                .unwrap();
-                None
-            })
-            .unwrap()
-        else {
-            panic!("expected Reserved");
-        };
-        let prep = a.prepare_transmit_submission(300_000, pad_att).unwrap().unwrap();
-        assert_eq!(prep.with_tx_parts(|ps| ps.iter().flat_map(|p| p.bytes()).copied().collect::<Vec<_>>()), b"xyz");
-        drop(prep);
-        drop(a);
+        let FreshPoll::Reserved { attempt: pad_att, .. } = a.offer_fresh_transmit(300_000, client, &mut pad_buf, 14, false, |f| {
+            let h = f.header_len();
+            f.with_tx_packet(96, |tx| {
+                assert_eq!((tx.header.len(), tx.payload.len(), &tx.header[14 + h..14 + h + 3]), (96, 0, &b"xyz"[..]));
+                assert!(tx.header[14 + h + 3..96].iter().all(|&b| b == 0));
+            }).unwrap();
+            None
+        }).unwrap() else { panic!("expected Reserved"); };
+        check_parts(&mut a, 300_000, pad_att, b"xyz");
     }
 }
 
@@ -16491,130 +12160,81 @@ mod route2_bulk_tests {
 
     fn bulk_config(timestamps: bool, pacing: Option<crate::PacingConfig>) -> EndpointConfig {
         EndpointConfig {
-            max_connections: 16,
-            max_listeners: 4,
+            max_connections: 16, max_listeners: 4,
             connection: ConnectionConfig {
-                mss: 1460,
-                send_capacity: 256 * 1024,
-                receive_capacity: 256 * 1024,
-                timestamps,
-                sack: true,
-                rack: true,
-                tlp: true,
-                nagle: false,
-                prr_pacing: false,
-                pacing,
-                delayed_ack_us: 40_000,
-                initial_window: crate::InitialWindow::Iw10,
-                ..ConnectionConfig::default()
+                mss: 1460, send_capacity: 256 * 1024, receive_capacity: 256 * 1024,
+                timestamps, sack: true, rack: true, tlp: true, nagle: false, prr_pacing: false,
+                pacing, delayed_ack_us: 40_000, initial_window: crate::InitialWindow::Iw10, ..Default::default()
             },
-            ..EndpointConfig::default()
+            ..Default::default()
         }
     }
-
-    fn establish_pair(
-        client_cfg: EndpointConfig,
-        server_cfg: EndpointConfig,
-        now: Instant,
-    ) -> (Endpoint, Endpoint, ConnectionId, ConnectionId) {
-        let mut a = make_endpoint(client_cfg, 1, now);
-        let mut b = make_endpoint(server_cfg, 2, now);
+    fn establish_pair(c_cfg: EndpointConfig, s_cfg: EndpointConfig, now: Instant) -> (Endpoint, Endpoint, ConnectionId, ConnectionId) {
+        let (mut a, mut b) = (make_endpoint(c_cfg, 1, now), make_endpoint(s_cfg, 2, now));
         let gso = crate::GsoLimits { max_bytes: 65_535, max_segments: 32 };
         a.enable_output_reservations_with_gso(4, gso).unwrap();
         b.enable_output_reservations_with_gso(4, gso).unwrap();
-        let listener = b.listen(addr4(2, 9000), 8).unwrap();
+        let l = b.listen(addr4(2, 9000), 8).unwrap();
         let cid = a.connect(now, addr4(1, 41000), addr4(2, 9000)).unwrap();
         exchange_all(&mut a, &mut b, now);
-        let sid = b.accept(listener).unwrap();
+        let sid = b.accept(l).unwrap();
         (a, b, cid, sid)
     }
-
     fn split_gso(ip: IpMetadata, header: wire::Header, options: &[u8], payload: &[u8], seg_size: usize) -> Vec<Vec<u8>> {
         let segs = payload.len().div_ceil(seg_size);
-        (0..segs)
-            .map(|i| {
-                let (start, end) = (i * seg_size, ((i + 1) * seg_size).min(payload.len()));
-                let mut h = header;
-                h.sequence = h.sequence.wrapping_add(start as u32);
-                if i + 1 != segs { h.flags &= !(wire::PSH | wire::FIN); }
-                if i != 0 { h.flags &= !wire::CWR; }
-                let mut pkt = vec![0u8; 60 + (end - start)];
-                let n = wire::encode(ip, h, options, &payload[start..end], &mut pkt).unwrap();
-                pkt.truncate(n);
-                pkt
-            })
-            .collect()
+        (0..segs).map(|i| {
+            let (s, e) = (i * seg_size, ((i + 1) * seg_size).min(payload.len()));
+            let mut h = header;
+            h.sequence = h.sequence.wrapping_add(s as u32);
+            if i + 1 != segs { h.flags &= !(wire::PSH | wire::FIN); }
+            if i != 0 { h.flags &= !wire::CWR; }
+            let mut pkt = vec![0u8; 60 + (e - s)];
+            let n = wire::encode(ip, h, options, &payload[s..e], &mut pkt).unwrap();
+            pkt.truncate(n);
+            pkt
+        }).collect()
     }
-
     fn make_batch<'a>(pkts: &'a [Vec<u8>], ip: IpMetadata, hash: u32) -> Vec<BatchSegment<'a>> {
-        pkts.iter()
-            .map(|p| BatchSegment {
-                ip,
-                traffic_class: 0,
-                tcp: p,
-                metadata: crate::RxPacketMetadata { tcp_checksum_verified: true, ..Default::default() },
-                backing: None,
-                rss_hash: hash,
-            })
-            .collect()
+        pkts.iter().map(|p| BatchSegment {
+            ip, traffic_class: 0, tcp: p,
+            metadata: crate::RxPacketMetadata { tcp_checksum_verified: true, ..Default::default() },
+            backing: None, rss_hash: hash,
+        }).collect()
     }
 
     #[test]
     fn offer_fresh_transmit_group_and_pacing_and_multi_segment_gate() {
-        let limits = gso_limits();
+        let (limits, now, mut buf) = (gso_limits(), 1_000_000, [0u8; 128]);
         for timestamps in [false, true] {
-            let now = 1_000_000;
             let (mut a, mut b, cid, sid) = establish_pair(bulk_config(timestamps, None), bulk_config(timestamps, None), now);
             let mss = a.transport_info(cid).unwrap().mss as usize;
             let data: Vec<u8> = (0..mss * 6 + 321).map(|i| (i & 0xff) as u8).collect();
             assert_eq!(a.write(cid, &data), Ok(data.len()));
-            let mut buf = [0u8; 128];
             let (_, snd0, _, _, flt0, _) = a.slots[cid.slot].as_ref().unwrap().connection.batch_test_snapshot(now);
-            assert!(matches!(
-                a.offer_fresh_transmit_group(now + 10, cid, limits, &mut buf, 34, true, |_| None),
-                Ok(FreshGroupPoll::Unavailable)
-            ));
+            assert!(matches!(a.offer_fresh_transmit_group(now + 10, cid, limits, &mut buf, 34, true, |_| None), Ok(FreshGroupPoll::Unavailable)));
             let (_, snd1, _, _, flt1, _) = a.slots[cid.slot].as_ref().unwrap().connection.batch_test_snapshot(now + 10);
             assert_eq!((snd1, flt1), (snd0, flt0));
-
             let (mut cap_p, mut cap_h, mut cap_o, mut cap_ip, mut cap_seg) = (Vec::new(), None, Vec::new(), None, 0);
-            let polled = a
-                .offer_fresh_transmit_group(now + 10, cid, limits, &mut buf, 34, true, |g| {
-                    let hlen = if timestamps { 32 } else { 20 };
-                    assert_eq!((g.owner(), g.header_len(), g.segment_count(), g.payload_len(), g.segment_payload_len()), (cid, hlen, 7, data.len(), mss));
-                    assert_eq!(&g.header_bytes()[16..18], &[0, 0]);
-                    {
-                        let (ip_hdr, hr) = g.plain_encapsulation().unwrap();
-                        assert_eq!(ip_hdr.tcp_len(), hlen + data.len());
-                        hr.fill(0xA5);
-                    }
-                    assert!(g.header_frame()[..34].iter().all(|&x| x == 0xA5));
-                    let v = g.view();
-                    (cap_h, cap_o, cap_ip, cap_seg) = (Some(v.header), v.options.to_vec(), Some(v.packet.ip), v.segment_payload_len);
-                    g.with_tx_parts(|ps| for p in ps { cap_p.extend_from_slice(p.bytes()); });
-                    Some(receipt_for(20, hlen + mss, true))
-                })
-                .unwrap();
-            assert!(matches!(polled, FreshGroupPoll::Submitted { more_work: true, owner_drained: true, segments: 7, payload_bytes } if payload_bytes == data.len()));
-            assert_eq!(cap_p, data);
-            for pkt in &split_gso(cap_ip.unwrap(), cap_h.unwrap(), &cap_o, &cap_p, cap_seg) {
-                b.input(now + 20, cap_ip.unwrap(), pkt).unwrap();
-            }
+            let polled = a.offer_fresh_transmit_group(now + 10, cid, limits, &mut buf, 34, true, |g| {
+                let hlen = if timestamps { 32 } else { 20 };
+                assert_eq!((g.owner(), g.header_len(), g.segment_count(), g.payload_len(), g.segment_payload_len()), (cid, hlen, 7, data.len(), mss));
+                assert_eq!(&g.header_bytes()[16..18], &[0, 0]);
+                { let (ip_hdr, hr) = g.plain_encapsulation().unwrap(); assert_eq!(ip_hdr.tcp_len(), hlen + data.len()); hr.fill(0xA5); }
+                assert!(g.header_frame()[..34].iter().all(|&x| x == 0xA5));
+                let v = g.view();
+                (cap_h, cap_o, cap_ip, cap_seg) = (Some(v.header), v.options.to_vec(), Some(v.packet.ip), v.segment_payload_len);
+                g.with_tx_parts(|ps| for p in ps { cap_p.extend_from_slice(p.bytes()); });
+                Some(receipt_for(20, hlen + mss, true))
+            }).unwrap();
+            assert!(matches!(polled, FreshGroupPoll::Submitted { more_work: true, owner_drained: true, segments: 7, payload_bytes } if payload_bytes == data.len()) && cap_p == data);
+            for pkt in &split_gso(cap_ip.unwrap(), cap_h.unwrap(), &cap_o, &cap_p, cap_seg) { b.input(now + 20, cap_ip.unwrap(), pkt).unwrap(); }
             let mut got = vec![0u8; data.len()];
-            assert_eq!(b.read(sid, &mut got), Ok(data.len()));
-            assert_eq!(got, data);
+            assert_eq!((b.read(sid, &mut got), got), (Ok(data.len()), data));
             exchange_all(&mut a, &mut b, now + 30);
             assert_eq!(a.slots[cid.slot].as_ref().unwrap().connection.batch_test_snapshot(now + 30).4, 0);
         }
 
-        // Paced GSO caps burst and arms pacing deadline; reserved GSO resumes cleanly.
-        let now = 1_000_000;
-        let pacing = crate::PacingConfig {
-            rate_gain_percent: 120,
-            max_burst_segments: 4,
-            max_bytes_per_second: Some(1_000_000_000),
-            initial_window_burst: false,
-        };
+        let pacing = crate::PacingConfig { rate_gain_percent: 120, max_burst_segments: 4, max_bytes_per_second: Some(1_000_000_000), initial_window_burst: false };
         let (mut a, mut b, cid, sid) = establish_pair(bulk_config(true, Some(pacing)), bulk_config(true, None), now);
         assert_eq!(a.write(cid, &[7u8; 64]), Ok(64));
         exchange_all(&mut a, &mut b, now + 500);
@@ -16622,12 +12242,9 @@ mod route2_bulk_tests {
         exchange_all(&mut a, &mut b, now + 1_000);
         let mss = a.transport_info(cid).unwrap().mss as usize;
         assert_eq!(a.write(cid, &vec![0x3Cu8; mss * 10]), Ok(mss * 10));
-        let mut hdr_buf = [0u8; 128];
         let t_send = now + 200_000;
         assert!(matches!(
-            a.offer_fresh_transmit_group(t_send, cid, limits, &mut hdr_buf, 34, false, |g| {
-                Some(receipt_for(20, g.header_len() + g.segment_payload_len(), true))
-            }),
+            a.offer_fresh_transmit_group(t_send, cid, limits, &mut buf, 34, false, |g| Some(receipt_for(20, g.header_len() + g.segment_payload_len(), true))),
             Ok(FreshGroupPoll::Submitted { segments: 4, .. })
         ));
         let resume = a.next_deadline().unwrap();
@@ -16635,10 +12252,8 @@ mod route2_bulk_tests {
         a.on_timeout(resume, 16).unwrap();
         let att = a.poll_reserved_transmit_for(resume, cid, &mut [0u8; 2048], 16).unwrap().1.unwrap();
         let grp = a.prepare_transmit_group(att, limits).unwrap().unwrap();
-        assert!((2..=4).contains(&a.transmit_group(grp).unwrap().segment_count));
-        assert!(a.accept_transmit_group(resume, grp).unwrap());
+        assert!((2..=4).contains(&a.transmit_group(grp).unwrap().segment_count) && a.accept_transmit_group(resume, grp).unwrap());
 
-        // has_multi_segment_fresh gate: 0, 64B, 1 MSS bail; 2 MSS passes.
         let (mut a, mut b, cid, sid) = establish_pair(bulk_config(true, None), bulk_config(true, None), now);
         let mss = a.transport_info(cid).unwrap().mss as usize;
         assert!(!a.slots[cid.slot].as_ref().unwrap().connection.has_multi_segment_fresh());
@@ -16646,10 +12261,7 @@ mod route2_bulk_tests {
         for (k, len) in [64usize, mss].into_iter().enumerate() {
             a.write(cid, &vec![0x42; len]).unwrap();
             assert!(!a.slots[cid.slot].as_ref().unwrap().connection.has_multi_segment_fresh());
-            assert!(matches!(
-                a.offer_fresh_transmit_group(now + 10 + (k as u64) * 30, cid, limits, &mut hdr_buf, 34, false, |_| panic!("must bail")),
-                Ok(FreshGroupPoll::Unavailable)
-            ));
+            assert!(matches!(a.offer_fresh_transmit_group(now + 10 + (k as u64) * 30, cid, limits, &mut buf, 34, false, |_| panic!("must bail")), Ok(FreshGroupPoll::Unavailable)));
             exchange_all(&mut a, &mut b, now + 20 + (k as u64) * 30);
             assert_eq!(b.read(sid, &mut sink), Ok(len));
             exchange_all(&mut a, &mut b, now + 30 + (k as u64) * 30);
@@ -16657,7 +12269,7 @@ mod route2_bulk_tests {
         a.write(cid, &vec![0x45; mss * 2]).unwrap();
         assert!(a.slots[cid.slot].as_ref().unwrap().connection.has_multi_segment_fresh());
         assert!(matches!(
-            a.offer_fresh_transmit_group(now + 70, cid, limits, &mut hdr_buf, 34, false, |g| {
+            a.offer_fresh_transmit_group(now + 70, cid, limits, &mut buf, 34, false, |g| {
                 assert_eq!((g.segment_count(), g.payload_len()), (2, mss * 2));
                 Some(receipt_for(20, g.header_len() + g.segment_payload_len(), true))
             }),
@@ -16666,146 +12278,79 @@ mod route2_bulk_tests {
     }
 
     #[test]
-    fn lro_zero_copy_sw_gro_and_pure_ack_compression() {
-        let now = 1_000_000;
-        let ip = ip_meta(v4(1), v4(2));
-
-        // 1) HW LRO zero-copy append_backed + read_frames_with_state.
+    fn lro_zero_copy_sw_gro_pure_ack_compression_and_fast_path_guards() {
+        let (now, ip) = (1_000_000, ip_meta(v4(1), v4(2)));
         let (a, mut b, cid, sid) = establish_pair(bulk_config(true, None), bulk_config(true, None), now);
         let mss = a.transport_info(cid).unwrap().mss as usize;
         let lro_payload: Vec<u8> = (0..mss * 4).map(|i| ((i * 7) & 0xff) as u8).collect();
         let (_, seq, ack, ts_ecr, _, ts_val) = a.slots[cid.slot].as_ref().unwrap().connection.batch_test_snapshot(now + 100);
-        let raw = encode_seg(
-            ip,
-            seg_hdr(41000, 9000, seq, ack, wire::ACK | wire::PSH, 65_535),
-            wire::Options { timestamps: Some((ts_val, ts_ecr)), ..wire::Options::default() },
-            &lro_payload,
-        );
+        let raw = encode_seg(ip, seg_hdr(41000, 9000, seq, ack, wire::ACK | wire::PSH, 65_535), wire::Options { timestamps: Some((ts_val, ts_ecr)), ..Default::default() }, &lro_payload);
         let mut backing = Some(RxFrame::from_vec(raw));
         let (ptr, len) = (backing.as_ref().unwrap().as_ptr(), backing.as_ref().unwrap().len());
         let tcp_slice = unsafe { core::slice::from_raw_parts(ptr, len) };
-        let meta = crate::RxPacketMetadata {
-            tcp_checksum_verified: true,
-            tcp_segment_size: core::num::NonZeroU16::new(mss as u16),
-            ..Default::default()
-        };
-        assert_eq!(
-            b.input_ipv4_tcp_with_hash(now + 100, CLIENT_IP, SERVER_IP, 0, 0xdead_beef, tcp_slice, Some(&mut backing), meta),
-            Ok(InputDisposition::Processed)
-        );
+        let meta = crate::RxPacketMetadata { tcp_checksum_verified: true, tcp_segment_size: core::num::NonZeroU16::new(mss as u16), ..Default::default() };
+        assert_eq!(b.input_ipv4_tcp_with_hash(now + 100, CLIENT_IP, SERVER_IP, 0, 0xdead_beef, tcp_slice, Some(&mut backing), meta), Ok(InputDisposition::Processed));
         assert!(backing.is_none());
         let mut out_frames: [Option<RxFrame>; 4] = [None, None, None, None];
-        assert!(matches!(
-            b.read_frames_with_state(sid, &mut out_frames, None).unwrap(),
-            StreamReadFrames::Read { state: State::Established, available, reason: None, result: Ok((1, n, true)) }
-            if available == lro_payload.len() && n == lro_payload.len()
-        ));
+        assert!(matches!(b.read_frames_with_state(sid, &mut out_frames, None).unwrap(),
+            StreamReadFrames::Read { state: State::Established, available, reason: None, result: Ok((1, n, true)) } if available == lro_payload.len() && n == lro_payload.len()));
         assert_eq!(&*out_frames[0].take().unwrap(), lro_payload.as_slice());
         assert!(matches!(b.read_frames_with_state(sid, &mut out_frames, None).unwrap(), StreamReadFrames::Empty));
 
-        // 2) SW GRO respects ack_quick, splits on PSH, and supports backed RxFrames.
         let mut srv_cfg = bulk_config(true, None);
         srv_cfg.connection.adaptive_ack = true;
         let (a, mut b, cid, sid) = establish_pair(bulk_config(true, None), srv_cfg, now);
         let (_, base_seq, ack, ts_ecr, _, ts0) = a.slots[cid.slot].as_ref().unwrap().connection.batch_test_snapshot(now + 100);
         let build_segs = |start: u32, count: usize, psh_at: Option<usize>| -> Vec<Vec<u8>> {
-            (0..count)
-                .map(|k| {
-                    let flags = if psh_at == Some(k) { wire::ACK | wire::PSH } else { wire::ACK };
-                    encode_seg(
-                        ip,
-                        seg_hdr(41000, 9000, start.wrapping_add((k * mss) as u32), ack, flags, 65_535),
-                        wire::Options { timestamps: Some((ts0, ts_ecr)), ..wire::Options::default() },
-                        &vec![(k as u8).wrapping_add(1); mss],
-                    )
-                })
-                .collect()
+            (0..count).map(|k| {
+                let flags = if psh_at == Some(k) { wire::ACK | wire::PSH } else { wire::ACK };
+                encode_seg(ip, seg_hdr(41000, 9000, start.wrapping_add((k * mss) as u32), ack, flags, 65_535), wire::Options { timestamps: Some((ts0, ts_ecr)), ..Default::default() }, &vec![(k as u8).wrapping_add(1); mss])
+            }).collect()
         };
         b.slots[sid.slot].as_mut().unwrap().connection.batch_test_set_ack_quick(4);
         let p_q = build_segs(base_seq, 4, None);
         let s_q = b.input_batch(now + 100, &mut make_batch(&p_q, ip, 0x1234_5678)).unwrap();
         assert_eq!((s_q.processed, s_q.dropped, s_q.gro_coalesced), (4, 0, 2));
-
         b.slots[sid.slot].as_mut().unwrap().connection.batch_test_set_ack_quick(0);
         let p_b = build_segs(base_seq.wrapping_add((4 * mss) as u32), 6, Some(2));
         let s_b = b.input_batch(now + 200, &mut make_batch(&p_b, ip, 0x1234_5678)).unwrap();
         assert_eq!((s_b.processed, s_b.dropped, s_b.gro_coalesced), (6, 0, 4));
-        let mut all_rx = vec![0u8; mss * 10];
-        assert_eq!(b.read(sid, &mut all_rx), Ok(mss * 10));
-
-        let mut frames: Vec<Option<RxFrame>> = build_segs(base_seq.wrapping_add((10 * mss) as u32), 3, Some(2))
-            .into_iter()
-            .map(|r| Some(RxFrame::from_vec(r)))
-            .collect();
+        assert_eq!(b.read(sid, &mut vec![0u8; mss * 10]), Ok(mss * 10));
+        let mut frames: Vec<_> = build_segs(base_seq.wrapping_add((10 * mss) as u32), 3, Some(2)).into_iter().map(|r| Some(RxFrame::from_vec(r))).collect();
         let ptrs: Vec<_> = frames.iter().map(|o| (o.as_ref().unwrap().as_ptr(), o.as_ref().unwrap().len())).collect();
-        let mut batch_backed: Vec<_> = frames
-            .iter_mut()
-            .zip(ptrs.iter())
-            .map(|(o, &(p, l))| BatchSegment {
-                ip,
-                traffic_class: 0,
-                tcp: unsafe { core::slice::from_raw_parts(p, l) },
-                metadata: crate::RxPacketMetadata { tcp_checksum_verified: true, ..Default::default() },
-                backing: o.take(),
-                rss_hash: 0x1234_5678,
-            })
-            .collect();
+        let mut batch_backed: Vec<_> = frames.iter_mut().zip(ptrs.iter()).map(|(o, &(p, l))| BatchSegment {
+            ip, traffic_class: 0, tcp: unsafe { core::slice::from_raw_parts(p, l) },
+            metadata: crate::RxPacketMetadata { tcp_checksum_verified: true, ..Default::default() },
+            backing: o.take(), rss_hash: 0x1234_5678,
+        }).collect();
         let s_bk = b.input_batch(now + 300, &mut batch_backed).unwrap();
-        assert_eq!((s_bk.processed, s_bk.gro_coalesced), (3, 2));
-        assert!(batch_backed.iter().all(|s| s.backing.is_none()));
+        assert!((s_bk.processed, s_bk.gro_coalesced) == (3, 2) && batch_backed.iter().all(|s| s.backing.is_none()));
         let mut popped: [Option<RxFrame>; 4] = [None, None, None, None];
-        assert!(matches!(
-            b.read_frames_with_state(sid, &mut popped, None).unwrap(),
-            StreamReadFrames::Read { result: Ok((3, n, true)), .. } if n == 3 * mss
-        ));
+        assert!(matches!(b.read_frames_with_state(sid, &mut popped, None).unwrap(), StreamReadFrames::Read { result: Ok((3, n, true)), .. } if n == 3 * mss));
 
-        // 3) Pure ACK compression skipped in HyStart slow start, enabled in CA and broken by window update.
         let mut cli_cfg = bulk_config(true, None);
         cli_cfg.connection.congestion_algorithm = crate::CongestionAlgorithm::Cubic;
         let (mut a, b, cid, sid) = establish_pair(cli_cfg, bulk_config(true, None), now);
         assert_eq!(a.write(cid, &vec![0x55u8; mss * 8]), Ok(mss * 8));
-        for _ in 0..8 {
-            assert!(a.poll_transmit(now + 10, &mut [0u8; 2048], 16).unwrap().packet.is_some());
-        }
+        for _ in 0..8 { assert!(a.poll_transmit(now + 10, &mut [0u8; 2048], 16).unwrap().packet.is_some()); }
         let (una0, _, rcv0, _, _, ts_ecr) = a.slots[cid.slot].as_ref().unwrap().connection.batch_test_snapshot(now + 10);
         let (_, _, _, _, _, ts_val) = b.slots[sid.slot].as_ref().unwrap().connection.batch_test_snapshot(now + 50);
         let ip_ba = ip_meta(v4(2), v4(1));
-        let mk_ack = |n: usize, wnd: u16, ts: u32| {
-            encode_seg(
-                ip_ba,
-                seg_hdr(9000, 41000, rcv0, una0.wrapping_add((n * mss) as u32), wire::ACK, wnd),
-                wire::Options { timestamps: Some((ts, ts_ecr)), ..wire::Options::default() },
-                &[],
-            )
-        };
+        let mk_ack = |n: usize, wnd: u16, ts: u32| encode_seg(ip_ba, seg_hdr(9000, 41000, rcv0, una0.wrapping_add((n * mss) as u32), wire::ACK, wnd), wire::Options { timestamps: Some((ts, ts_ecr)), ..Default::default() }, &[]);
         assert!(a.slots[cid.slot].as_ref().unwrap().connection.batch_test_hystart_active());
         let ss = [mk_ack(1, 4096, ts_val), mk_ack(2, 4096, ts_val)];
         let sum_ss = a.input_batch(now + 100, &mut make_batch(&ss, ip_ba, 0xabcd)).unwrap();
         assert_eq!((sum_ss.processed, sum_ss.acks_compressed), (2, 0));
-
         a.slots[cid.slot].as_mut().unwrap().connection.batch_test_enter_ca();
-        let ca = [
-            mk_ack(3, 4096, ts_val + 1),
-            mk_ack(4, 4096, ts_val + 1),
-            mk_ack(5, 4096, ts_val + 1),
-            mk_ack(6, 4096, ts_val + 1),
-            mk_ack(7, 8192, ts_val + 2),
-            mk_ack(8, 8192, ts_val + 2),
-        ];
+        let ca = [mk_ack(3, 4096, ts_val + 1), mk_ack(4, 4096, ts_val + 1), mk_ack(5, 4096, ts_val + 1), mk_ack(6, 4096, ts_val + 1), mk_ack(7, 8192, ts_val + 2), mk_ack(8, 8192, ts_val + 2)];
         let sum_ca = a.input_batch(now + 200, &mut make_batch(&ca, ip_ba, 0xabcd)).unwrap();
-        assert_eq!((sum_ca.processed, sum_ca.acks_compressed), (6, 4));
-        assert_eq!(a.slots[cid.slot].as_ref().unwrap().connection.batch_test_snapshot(now + 200).4, 0);
-    }
+        assert_eq!((sum_ca.processed, sum_ca.acks_compressed, a.slots[cid.slot].as_ref().unwrap().connection.batch_test_snapshot(now + 200).4), (6, 4, 0));
 
-    #[test]
-    fn fast_path_egress_armed_counter_and_oob_stale_write_metadata() {
-        let now = 1_000_000;
+        // Fast-path egress counter and OOB/stale handle guards while output reservations are active.
         let (mut a, mut b, cid, sid) = establish_pair(bulk_config(true, None), bulk_config(true, None), now);
-        assert_eq!((a.fast_path_egress_armed, b.fast_path_egress_armed), (0, 0));
-        assert_eq!(a.write(cid, b"hello"), Ok(5));
+        assert_eq!((a.fast_path_egress_armed, b.fast_path_egress_armed, a.write(cid, b"hello")), (0, 0, Ok(5)));
         exchange_all(&mut a, &mut b, now + 10);
-        assert_eq!(b.read(sid, &mut [0u8; 16]), Ok(5));
-        assert_eq!((a.fast_path_egress_armed, b.fast_path_egress_armed), (0, 0));
+        assert_eq!((b.read(sid, &mut [0u8; 16]), a.fast_path_egress_armed, b.fast_path_egress_armed), (Ok(5), 0, 0));
         b.fast_path_set_egress(sid, 0, 1460);
         b.fast_path_set_egress(sid, 0, 1460);
         assert_eq!(b.fast_path_egress_armed, 1);
@@ -16814,18 +12359,11 @@ mod route2_bulk_tests {
         b.fast_path_set_egress(sid, 1, 1460);
         b.fast_path_invalidate_all();
         assert_eq!(b.fast_path_egress_armed, 0);
-
-        // OOB & stale handle rejection while output reservations are active.
         assert_eq!(a.write(cid, b"reserved-flight"), Ok(15));
         assert!(a.poll_reserved_any(now + 20, &mut [0u8; 2048], 1, false, None).unwrap().attempt.is_some());
-        let oob = ConnectionId { slot: a.slots.len() + 16, generation: 1 };
-        let stale = ConnectionId { slot: cid.slot, generation: cid.generation.wrapping_add(1) };
-        for bad in [oob, stale] {
-            assert_eq!(a.write_urgent(bad, b"u"), Err(EndpointError::InvalidHandle));
-            assert_eq!(
-                a.write_shared(bad, crate::Payload::from_vec(Vec::new()), false, false, None),
-                Err(EndpointError::InvalidHandle)
-            );
+        for bad in [ConnectionId { slot: a.slots.len() + 16, generation: 1 }, ConnectionId { slot: cid.slot, generation: cid.generation.wrapping_add(1) }] {
+            assert_eq!((a.write_urgent(bad, b"u"), a.write_shared(bad, crate::Payload::from_vec(Vec::new()), false, false, None)),
+                (Err(EndpointError::InvalidHandle), Err(EndpointError::InvalidHandle)));
         }
     }
 }
