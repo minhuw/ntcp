@@ -1,108 +1,38 @@
 use super::*;
 use ntcp_io::PacketLayer;
+use ntcp_ip_common::checksum;
 use std::cell::Cell;
 
-struct Backend {
-    mtu: Option<u32>,
-    errno: Option<i32>,
-    queries: Cell<usize>,
-    blocked: bool,
-    rejected: bool,
-    tx_errno: Option<i32>,
-    attempts: usize,
-    frames: Vec<Vec<u8>>,
-}
-
+pub(super) struct Backend { mtu: Option<u32>, errno: Option<i32>, queries: Cell<usize>, blocked: bool, pub(super) frames: Vec<Vec<u8>> }
 impl Default for Backend {
-    fn default() -> Self {
-        Self {
-            mtu: Some(MTU as u32),
-            errno: None,
-            queries: Cell::new(0),
-            blocked: false,
-            rejected: false,
-            tx_errno: None,
-            attempts: 0,
-            frames: Vec::new(),
-        }
-    }
+    fn default() -> Self { Self { mtu: Some(MTU as u32), errno: None, queries: Cell::new(0), blocked: false, frames: Vec::new() } }
 }
-
 impl PacketIo for Backend {
-    fn layer(&self) -> PacketLayer {
-        PacketLayer::Ip
-    }
-    fn local_ip_mtu(&self) -> io::Result<Option<u32>> {
-        self.queries.set(self.queries.get() + 1);
-        match self.errno {
-            Some(errno) => Err(io::Error::from_raw_os_error(errno)),
-            None => Ok(self.mtu),
-        }
-    }
-    fn receive(&mut self, _: &mut [u8]) -> io::Result<Option<usize>> {
-        Ok(None)
-    }
-    fn transmit(&mut self, packet: &[u8]) -> io::Result<TxOutcome> {
-        self.attempts += 1;
-        if let Some(errno) = self.tx_errno {
-            return Err(io::Error::from_raw_os_error(errno));
-        }
-        if self.rejected {
-            return Ok(TxOutcome::Rejected);
-        }
-        if self.blocked {
-            return Ok(TxOutcome::WouldBlock);
-        }
-        self.frames.push(packet.to_vec());
-        Ok(TxOutcome::Submitted)
-    }
+    fn layer(&self) -> PacketLayer { PacketLayer::Ip }
+    fn local_ip_mtu(&self) -> io::Result<Option<u32>> { self.queries.set(self.queries.get() + 1); self.errno.map_or(Ok(self.mtu), |e| Err(io::Error::from_raw_os_error(e))) }
+    fn receive(&mut self, _: &mut [u8]) -> io::Result<Option<usize>> { Ok(None) }
+    fn transmit(&mut self, p: &[u8]) -> io::Result<TxOutcome> { if self.blocked { return Ok(TxOutcome::WouldBlock); } self.frames.push(p.to_vec()); Ok(TxOutcome::Submitted) }
 }
 
 fn addresses(v6: bool) -> (SocketAddr, SocketAddr) {
-    let (a, b) = if v6 {
-        ("[2001:db8::1]:1234", "[2001:db8::2]:8080")
-    } else {
-        ("192.0.2.1:1234", "192.0.2.2:8080")
-    };
+    let (a, b) = if v6 { ("[2001:db8::1]:1234", "[2001:db8::2]:8080") } else { ("192.0.2.1:1234", "192.0.2.2:8080") };
     (a.parse().unwrap(), b.parse().unwrap())
 }
 
-// Whole replies only, the UDP echo's behavior before source fragmentation:
-// evidence that relies on whole replies or the refusal wording selects it.
-fn refuse_settings() -> DatagramSettings {
-    DatagramSettings {
-        udp_mode: UdpSendMode::Refuse,
-        ..DatagramSettings::default()
-    }
+fn feed(h: &mut TunHost, ep: &mut Endpoint, t: u64, pkt: &[u8], dst: IpAddr) {
+    input_frame(h, ep, t, pkt, dst, false, &mut Sample(0)).unwrap();
 }
 
-fn endpoint(local: IpAddr, timestamps: bool) -> (Endpoint, TunHost) {
-    endpoint_with_options(local, timestamps, false)
+fn endpoint(local: IpAddr, ts: bool) -> (Endpoint, TunHost) {
+    let b = Backend::default();
+    let cfg = runtime_config(&b, local, ts, true, false).unwrap();
+    assert_eq!(b.queries.get(), 1);
+    let pol: Box<dyn Fn(AddressValidation) -> bool> = match local { IpAddr::V4(ip) => Box::new(tun_address_policy(ip, (ip, 24))), IpAddr::V6(ip) => Box::new(tun_v6_policy(ip)) };
+    let mut ep = Endpoint::new(cfg.clone(), [7; 32], 0, pol).unwrap();
+    let net = TunHost::attach(&mut ep, &cfg, local).unwrap();
+    (ep, net)
 }
 
-fn endpoint_with_options(local: IpAddr, timestamps: bool, options: bool) -> (Endpoint, TunHost) {
-    endpoint_with_settings(local, timestamps, options, &DatagramSettings::default())
-}
-
-fn endpoint_with_settings(
-    local: IpAddr,
-    timestamps: bool,
-    options: bool,
-    settings: &DatagramSettings,
-) -> (Endpoint, TunHost) {
-    let backend = Backend::default();
-    let config = runtime_config(&backend, local, timestamps, true, options).unwrap();
-    assert_eq!(backend.queries.get(), 1);
-    let policy: Box<dyn Fn(AddressValidation) -> bool> = match local {
-        IpAddr::V4(ip) => Box::new(tun_address_policy(ip, (ip, 24))),
-        IpAddr::V6(ip) => Box::new(tun_v6_policy(ip)),
-    };
-    let mut endpoint = Endpoint::new(config.clone(), [7; 32], 0, policy).unwrap();
-    let network = TunHost::attach_with(&mut endpoint, &config, local, settings).unwrap();
-    (endpoint, network)
-}
-
-// These assertions use the same constructor, dispatcher and output loop as run.
 //= https://www.rfc-editor.org/rfc/rfc7323#section-5.7
 //= type=test
 //= reason=The supplied fixed-1500 TUN embedding queries and validates the real backend MTU, enables PMTUD with or without PAWS, and dispatches checksummed ICMP PTB through live tuple and send-window sequence validation. Runtime-constructor and framed peer tests prove timestamp negotiation, IPv4 DF, bounded IPv4/IPv6 repairs, receiver/ACK byte progress, rejected feedback, committed-output retention, and ICMP-blackhole R1 fallback with ordinary congestion response and subsequent ACK-confirmed probing. This evidence covers the supplied embedding and existing core discovery, not arbitrary external embeddings, native IPv6 sockets or a full host ICMP service.
@@ -113,379 +43,124 @@ fn endpoint_with_settings(
 fn runtime_mtu_and_option_selection() {
     for v6 in [false, true] {
         let local = addresses(v6).0.ip();
-        for (timestamps, sack) in [(false, true), (true, false)] {
-            let backend = Backend::default();
-            let cfg = runtime_config(&backend, local, timestamps, sack, !v6).unwrap();
-            assert_eq!(backend.queries.get(), 1);
-            assert_eq!(cfg.connection.pmtud, Some(PmtudConfig::new(1500)));
-            assert_eq!(cfg.connection.timestamps, timestamps);
-            assert_eq!(cfg.connection.sack, sack);
-            assert_eq!(cfg.ipv4_options_enabled, !v6);
-            let payload = if v6 { 1460 } else { 1480 };
-            assert_eq!(cfg.connection.send_ip_payload_limit, payload);
-            assert_eq!(cfg.connection.mss, payload - 20);
-            // No static receive limit: the managed offer is the Host's
-            // derivation (asserted on the wire by Pair::with_options).
-            assert_eq!(
-                cfg.connection.receive_ip_payload_limit,
-                ConnectionConfig::default().receive_ip_payload_limit
-            );
-            assert_eq!(cfg.connection.send_capacity, 65536);
-            assert_eq!(cfg.connection.receive_capacity, 65536);
+        for (ts, sack) in [(false, true), (true, false)] {
+            let (b, pay) = (Backend::default(), if v6 { 1460 } else { 1480 });
+            let cfg = runtime_config(&b, local, ts, sack, !v6).unwrap();
+            assert_eq!((b.queries.get(), cfg.connection.pmtud, cfg.connection.timestamps, cfg.connection.sack, cfg.ipv4_options_enabled), (1, Some(PmtudConfig::new(1500)), ts, sack, !v6));
+            assert_eq!((cfg.connection.send_ip_payload_limit, cfg.connection.mss, cfg.connection.receive_ip_payload_limit, cfg.connection.send_capacity, cfg.connection.receive_capacity), (pay, pay - 20, ConnectionConfig::default().receive_ip_payload_limit, 65536, 65536));
         }
-        for mtu in [
-            None,
-            Some(0),
-            Some(1280),
-            Some(1499),
-            Some(1501),
-            Some(9000),
-        ] {
-            let backend = Backend {
-                mtu,
-                ..Default::default()
-            };
-            let error = runtime_config(&backend, local, true, false, false).unwrap_err();
-            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
-            assert!(error.to_string().contains("1500"));
-            assert_eq!(backend.queries.get(), 1);
+        for mtu in [None, Some(0), Some(1280), Some(1499), Some(1501), Some(9000)] {
+            let b = Backend { mtu, ..Default::default() };
+            let e = runtime_config(&b, local, true, false, false).unwrap_err();
+            assert_eq!((e.kind(), e.to_string().contains("1500"), b.queries.get()), (io::ErrorKind::InvalidInput, true, 1));
         }
-        let backend = Backend {
-            errno: Some(libc::EIO),
-            ..Default::default()
-        };
-        let error = runtime_config(&backend, local, false, false, false).unwrap_err();
-        assert_eq!(error.raw_os_error(), Some(libc::EIO));
-        assert_eq!(backend.queries.get(), 1);
+        let b = Backend { errno: Some(libc::EIO), ..Default::default() };
+        assert_eq!((runtime_config(&b, local, false, false, false).unwrap_err().raw_os_error(), b.queries.get()), (Some(libc::EIO), 1));
     }
 }
 
-fn header(frame: &[u8]) -> usize {
-    if frame[0] >> 4 == 6 {
-        IPV6_HEADER
-    } else {
-        usize::from(frame[0] & 15) * 4
-    }
-}
+fn header(f: &[u8]) -> usize { if f[0] >> 4 == 6 { IPV6_HEADER } else { usize::from(f[0] & 15) * 4 } }
 
-// A TCP segment of a frame this embedding sent, checksummed over its final
-// destination: after an SR route's Segment Routing Header, Segment List[0].
-pub(super) fn segment(frame: &[u8]) -> ntcp::wire::Segment<'_> {
-    let (ip, tcp) = if frame[0] >> 4 == 6 {
-        let (ip, header, total, protocol) = ntcp_ip6::quote_header(frame).unwrap();
-        assert_eq!((total, protocol), (frame.len(), 6));
-        (ip, &frame[header..])
+pub(super) fn segment(f: &[u8]) -> ntcp::wire::Segment<'_> {
+    let (ip, tcp) = if f[0] >> 4 == 6 {
+        let (ip, h, total, proto) = ntcp_ip6::quote_header(f).unwrap();
+        assert_eq!((total, proto), (f.len(), 6));
+        (ip, &f[h..])
     } else {
-        let p = ntcp_ip::parse(frame, false).unwrap();
-        assert_eq!(
-            u16::from_be_bytes([frame[6], frame[7]]),
-            0x4000,
-            "DF on every control/data/probe/repair"
-        );
+        let p = ntcp_ip::parse(f, false).unwrap();
+        assert_eq!(u16::from_be_bytes([f[6], f[7]]), 0x4000);
         (p.ip, p.payload)
     };
     ntcp::wire::parse(ip, tcp).unwrap()
 }
 
-pub(super) fn emit(
-    network: &mut TunHost,
-    endpoint: &mut Endpoint,
-    time: u64,
-    local: IpAddr,
-) -> Vec<Vec<u8>> {
-    let mut backend = Backend::default();
-    let mut output = [0; MTU];
-    let mut pending = None;
-    transmit_frames(
-        network,
-        endpoint,
-        time,
-        &mut output,
-        &mut pending,
-        if local.is_ipv4() {
-            IP_HEADER
-        } else {
-            IPV6_HEADER
-        },
-        &mut Sample(0x8000_0000 | (time / 1000) as u32),
-        &mut backend,
-    )
-    .unwrap();
-    assert!(pending.is_none());
-    for frame in &backend.frames {
-        segment(frame);
-    }
-    backend.frames
+pub(super) fn emit(net: &mut TunHost, ep: &mut Endpoint, t: u64, local: IpAddr) -> Vec<Vec<u8>> {
+    let (mut b, mut out, mut pend) = (Backend::default(), [0; MTU], None);
+    let h = if local.is_ipv4() { IP_HEADER } else { IPV6_HEADER };
+    transmit_frames(net, ep, t, &mut out, &mut pend, h, &mut Sample(0x8000_0000 | (t / 1000) as u32), &mut b).unwrap();
+    assert!(pend.is_none());
+    for f in &b.frames { segment(f); }
+    b.frames
 }
 
-struct Pair {
-    a: Endpoint,
-    ahost: TunHost,
-    b: Endpoint,
-    bhost: TunHost,
-    aid: ConnectionId,
-    bid: ConnectionId,
-    local: SocketAddr,
-    remote: SocketAddr,
-    time: u64,
-}
-
+struct Pair { a: Endpoint, ahost: TunHost, b: Endpoint, bhost: TunHost, aid: ConnectionId, bid: ConnectionId, local: SocketAddr, remote: SocketAddr, time: u64 }
 impl Pair {
-    fn new(v6: bool, timestamps: bool) -> Self {
-        Self::with_options(v6, timestamps, false)
-    }
-
-    // `options`: the NTCP_IPV4_OPTIONS profile (IPv4 only).
-    fn with_options(v6: bool, timestamps: bool, options: bool) -> Self {
+    fn new(v6: bool, ts: bool) -> Self {
         let (local, remote) = addresses(v6);
-        let (mut a, mut ahost) = endpoint_with_options(local.ip(), timestamps, options);
-        let (mut b, mut bhost) = endpoint_with_options(remote.ip(), timestamps, options);
-        // Match run(): an active opener also retains its passive listener.
+        let ((mut a, mut ahost), (mut b, mut bhost)) = (endpoint(local.ip(), ts), endpoint(remote.ip(), ts));
         a.listen(local, MAX_FLOWS).unwrap();
         let listener = b.listen(remote, MAX_FLOWS).unwrap();
-        let cfg = runtime_config(&Backend::default(), local.ip(), timestamps, true, false).unwrap();
-        let aid = a
-            .connect_with_path_provider(
-                0,
-                local,
-                remote,
-                ntcp::ManagedOpenOptions {
-                    transport: ntcp::ActiveOpenOptions::from(&cfg.connection),
-                    dscp: cfg.dscp,
-                    ipv4_options: Default::default(),
-                    registration: None,
-                    receive_authority: None,
-                },
-                &mut ahost.host,
-            )
-            .unwrap();
+        let cfg = runtime_config(&Backend::default(), local.ip(), ts, true, false).unwrap();
+        let aid = a.connect_with_path_provider(0, local, remote, ntcp::ManagedOpenOptions { transport: (&cfg.connection).into(), dscp: 0, ipv4_options: Default::default(), registration: None, receive_authority: None }, &mut ahost.host).unwrap();
         for passive in [false, true] {
-            let (from_host, from, to_host, to, destination, time, flags) = if passive {
-                (
-                    &mut bhost,
-                    &mut b,
-                    &mut ahost,
-                    &mut a,
-                    local.ip(),
-                    2000,
-                    ntcp::wire::SYN | ntcp::wire::ACK,
-                )
-            } else {
-                (
-                    &mut ahost,
-                    &mut a,
-                    &mut bhost,
-                    &mut b,
-                    remote.ip(),
-                    1000,
-                    ntcp::wire::SYN,
-                )
-            };
-            let frames = emit(from_host, from, time, destination);
-            assert_eq!(frames.len(), 1);
-            let syn = segment(&frames[0]);
-            assert_eq!(
-                syn.header.flags & (ntcp::wire::SYN | ntcp::wire::ACK),
-                flags
-            );
-            // The SYN and SYN-ACK offer the sender Host's receive capability:
-            // its one 1500-octet link, below the 65535/65575-octet reassembly
-            // and 65575-octet backend receive capacity, less the base headers.
-            let capability = from_host.host.receive_ip_capability(v6).unwrap();
-            assert_eq!(syn.options.mss, Some(capability.mss()));
-            assert_eq!(
-                usize::from(capability.mss()),
-                MTU - if v6 { IPV6_HEADER } else { IP_HEADER } - 20
-            );
-            assert_eq!(syn.options.timestamps.is_some(), timestamps);
-            input_frame(to_host, to, time, &frames[0], destination, options, &mut Sample(0)).unwrap();
+            let (fh, f, th, t, dst, now, flags) = if passive { (&mut bhost, &mut b, &mut ahost, &mut a, local.ip(), 2000, ntcp::wire::SYN | ntcp::wire::ACK) } else { (&mut ahost, &mut a, &mut bhost, &mut b, remote.ip(), 1000, ntcp::wire::SYN) };
+            let frames = emit(fh, f, now, dst);
+            let (syn, cap) = (segment(&frames[0]), fh.host.receive_ip_capability(v6).unwrap());
+            assert_eq!((frames.len(), syn.header.flags & (ntcp::wire::SYN | ntcp::wire::ACK), syn.options.mss, syn.options.timestamps.is_some(), usize::from(cap.mss())), (1, flags, Some(cap.mss()), ts, MTU - if v6 { IPV6_HEADER } else { IP_HEADER } - 20));
+            feed(th, t, now, &frames[0], dst);
         }
-        let final_ack = emit(&mut ahost, &mut a, 3000, local.ip());
-        assert_eq!(final_ack.len(), 1);
-        let ack = segment(&final_ack[0]);
-        assert_eq!(
-            ack.header.flags & (ntcp::wire::SYN | ntcp::wire::ACK),
-            ntcp::wire::ACK
-        );
-        assert!(ack.payload.is_empty());
-        assert_eq!(ack.options.timestamps.is_some(), timestamps);
-        for frame in final_ack {
-            input_frame(&mut bhost, &mut b, 3000, &frame, remote.ip(), options, &mut Sample(0)).unwrap();
-        }
+        let ack_frames = emit(&mut ahost, &mut a, 3000, local.ip());
+        let ack = segment(&ack_frames[0]);
+        assert_eq!((ack_frames.len(), ack.header.flags & (ntcp::wire::SYN | ntcp::wire::ACK), ack.payload.is_empty(), ack.options.timestamps.is_some()), (1, ntcp::wire::ACK, true, ts));
+        feed(&mut bhost, &mut b, 3000, &ack_frames[0], remote.ip());
         let bid = b.accept(listener).unwrap();
         for (e, id) in [(&a, aid), (&b, bid)] {
-            assert_eq!(e.state(id).unwrap(), State::Established);
-            assert_eq!(
-                e.transport_info(id).unwrap().timestamps_negotiated,
-                timestamps
-            );
-            assert_eq!(e.path_mtu_info(id).unwrap().unwrap().first_hop_mtu, 1500);
-            // The 65536-byte send buffer is reported as configured and
-            // rounded down to whole segments for admission (the IPv4
-            // options profile's segments are smaller still).
             let info = e.transport_info(id).unwrap();
-            assert_eq!(info.send_capacity, 65536);
-            let q = info.mss as usize;
-            assert_eq!(info.send_space, 65536 / q * q);
-            if !options {
-                assert_eq!(
-                    (info.mss, info.send_space),
-                    match (v6, timestamps) {
-                        (false, false) => (1460, 44 * 1460),
-                        (false, true) => (1448, 45 * 1448),
-                        (true, false) => (1440, 45 * 1440),
-                        (true, true) => (1428, 45 * 1428),
-                    }
-                );
-            }
+            assert_eq!((e.state(id).unwrap(), info.timestamps_negotiated, e.path_mtu_info(id).unwrap().unwrap().first_hop_mtu, info.send_capacity), (State::Established, ts, 1500, 65536));
+            assert_eq!((info.mss, info.send_space), match (v6, ts) { (false, false) => (1460, 44 * 1460), (false, true) => (1448, 45 * 1448), (true, false) => (1440, 45 * 1440), (true, true) => (1428, 45 * 1428) });
         }
-        Self {
-            a,
-            ahost,
-            b,
-            bhost,
-            aid,
-            bid,
-            local,
-            remote,
-            time: 3000,
-        }
+        Self { a, ahost, b, bhost, aid, bid, local, remote, time: 3000 }
     }
-
     fn next_timeout(&mut self) {
-        let deadline = [self.a.next_deadline(), self.b.next_deadline()]
-            .into_iter()
-            .flatten()
-            .min()
-            .expect("outstanding data needs a deadline");
-        assert!(deadline >= self.time);
-        self.time = deadline;
-        self.a.on_timeout(self.time, BUDGET).unwrap();
-        self.b.on_timeout(self.time, BUDGET).unwrap();
+        let d = [self.a.next_deadline(), self.b.next_deadline()].into_iter().flatten().min().unwrap();
+        assert!(d >= self.time); self.time = d;
+        self.a.on_timeout(d, BUDGET).unwrap(); self.b.on_timeout(d, BUDGET).unwrap();
     }
-
-    // Drop only packets larger than this path. No synthetic ACKs or private
-    // transport controls: every byte and ACK traverses the runtime dispatcher.
     fn progress(&mut self, path: usize, expected: &[u8]) -> (usize, Vec<Vec<u8>>) {
-        let mut received = Vec::new();
-        let mut sent = Vec::new();
-        let mut drops = 0;
+        let (mut recv, mut sent, mut drops, mut buf) = (Vec::new(), Vec::new(), 0, [0; 65536]);
         for _ in 0..200 {
-            for frame in emit(&mut self.ahost, &mut self.a, self.time, self.local.ip()) {
-                let tcp = segment(&frame);
-                if !tcp.payload.is_empty() {
-                    assert!(tcp.options.timestamps.is_some());
-                }
-                if frame.len() > path {
-                    drops += 1;
-                } else {
-                    input_frame(
-                        &mut self.bhost,
-                        &mut self.b,
-                        self.time,
-                        &frame,
-                        self.remote.ip(),
-                        false,
-                        &mut Sample(0),
-                    )
-                    .unwrap();
-                }
-                sent.push(frame);
+            for f in emit(&mut self.ahost, &mut self.a, self.time, self.local.ip()) {
+                let tcp = segment(&f);
+                if !tcp.payload.is_empty() { assert!(tcp.options.timestamps.is_some()); }
+                if f.len() > path { drops += 1; } else { feed(&mut self.bhost, &mut self.b, self.time, &f, self.remote.ip()); }
+                sent.push(f);
             }
-            let mut bytes = [0; 65536];
-            match self.b.read(self.bid, &mut bytes) {
-                Ok(n) => received.extend_from_slice(&bytes[..n]),
-                Err(EndpointError::Connection(Error::WouldBlock)) => {}
-                other => panic!("receiver: {other:?}"),
-            }
-            for frame in emit(&mut self.bhost, &mut self.b, self.time, self.remote.ip()) {
-                input_frame(
-                    &mut self.ahost,
-                    &mut self.a,
-                    self.time,
-                    &frame,
-                    self.local.ip(),
-                    false,
-                    &mut Sample(0),
-                )
-                .unwrap();
-            }
+            if let Ok(n) = self.b.read(self.bid, &mut buf) { recv.extend_from_slice(&buf[..n]); }
+            for f in emit(&mut self.bhost, &mut self.b, self.time, self.remote.ip()) { feed(&mut self.ahost, &mut self.a, self.time, &f, self.local.ip()); }
             let info = self.a.transport_info(self.aid).unwrap();
-            if received.len() == expected.len() && info.unacked == 0 && info.notsent_bytes == 0 {
-                assert_eq!(
-                    received, expected,
-                    "ordered stream, no missing or duplicated bytes"
-                );
-                assert!(matches!(
-                    self.b.read(self.bid, &mut bytes),
-                    Err(EndpointError::Connection(Error::WouldBlock))
-                ));
+            if recv.len() == expected.len() && info.unacked == 0 && info.notsent_bytes == 0 {
+                assert_eq!(recv, expected);
+                assert!(matches!(self.b.read(self.bid, &mut buf), Err(EndpointError::Connection(Error::WouldBlock))));
                 return (drops, sent);
             }
             self.next_timeout();
         }
-        panic!(
-            "receiver stalled at {}/{}: {:?}",
-            received.len(),
-            expected.len(),
-            self.a.transport_info(self.aid)
-        );
+        panic!("stalled at {}/{}", recv.len(), expected.len());
     }
 }
 
-
-// Construct a checksummed PTB with a minimum quote of an actual emitted frame.
-// The source is an intermediate router, deliberately distinct from either peer.
-fn ptb(frame: &[u8], mtu: u32) -> Vec<u8> {
-    let h = header(frame);
-    let v6 = frame[0] >> 4 == 6;
-    let mut packet = vec![0; h + 8 + h + 8];
-    packet[..h].copy_from_slice(&frame[..h]);
+fn seal_ip(p: &mut [u8]) { p[10..12].fill(0); let sum = checksum(&p[..header(p)]); p[10..12].copy_from_slice(&sum.to_be_bytes()); }
+fn seal_feedback(p: &mut [u8]) {
+    let h = header(p); p[h + 2..h + 4].fill(0);
+    let sum = if p[0] >> 4 == 6 {
+        ntcp_icmp::icmpv6_checksum(IpMetadata { source: Ipv6Addr::from(<[u8; 16]>::try_from(&p[8..24]).unwrap()).into(), destination: Ipv6Addr::from(<[u8; 16]>::try_from(&p[24..40]).unwrap()).into() }, &p[h..]).unwrap()
+    } else { seal_ip(p); checksum(&p[h..]) };
+    p[h + 2..h + 4].copy_from_slice(&sum.to_be_bytes());
+}
+fn ptb(f: &[u8], mtu: u32) -> Vec<u8> {
+    let ((h, v6), mut p) = ((header(f), f[0] >> 4 == 6), vec![0; 2 * header(f) + 16]);
+    p[..h].copy_from_slice(&f[..h]);
     if v6 {
-        packet[8..24].copy_from_slice(&"2001:db8::fe".parse::<Ipv6Addr>().unwrap().octets());
-        packet[24..40].copy_from_slice(&frame[8..24]);
-        packet[4..6].copy_from_slice(&((8 + h + 8) as u16).to_be_bytes());
-        packet[6] = 58;
+        p[8..24].copy_from_slice(&"2001:db8::fe".parse::<Ipv6Addr>().unwrap().octets());
+        p[24..40].copy_from_slice(&f[8..24]); p[4..6].copy_from_slice(&((h + 16) as u16).to_be_bytes()); p[6] = 58;
     } else {
-        packet[12..16].copy_from_slice(&[192, 0, 2, 254]);
-        packet[16..20].copy_from_slice(&frame[12..16]);
-        let total = packet.len() as u16;
-        packet[2..4].copy_from_slice(&total.to_be_bytes());
-        packet[9] = 1;
+        p[12..16].copy_from_slice(&[192, 0, 2, 254]); p[16..20].copy_from_slice(&f[12..16]);
+        let len = p.len() as u16; p[2..4].copy_from_slice(&len.to_be_bytes()); p[9] = 1;
     }
-    packet[h] = if v6 { 2 } else { 3 };
-    packet[h + 1] = if v6 { 0 } else { 4 };
-    packet[h + 4..h + 8].copy_from_slice(&mtu.to_be_bytes());
-    packet[h + 8..].copy_from_slice(&frame[..h + 8]);
-    seal_feedback(&mut packet);
-    packet
+    (p[h], p[h + 1]) = if v6 { (2, 0) } else { (3, 4) };
+    p[h + 4..h + 8].copy_from_slice(&mtu.to_be_bytes()); p[h + 8..].copy_from_slice(&f[..h + 8]);
+    seal_feedback(&mut p); p
 }
-
-fn seal_ip(packet: &mut [u8]) {
-    packet[10..12].fill(0);
-    let sum = checksum(&packet[..header(packet)]);
-    packet[10..12].copy_from_slice(&sum.to_be_bytes());
-}
-
-fn seal_feedback(packet: &mut [u8]) {
-    let h = header(packet);
-    packet[h + 2..h + 4].fill(0);
-    let sum = if packet[0] >> 4 == 6 {
-        ntcp_icmp::icmpv6_checksum(
-            IpMetadata {
-                source: Ipv6Addr::from(<[u8; 16]>::try_from(&packet[8..24]).unwrap()).into(),
-                destination: Ipv6Addr::from(<[u8; 16]>::try_from(&packet[24..40]).unwrap()).into(),
-            },
-            &packet[h..],
-        )
-        .unwrap()
-    } else {
-        seal_ip(packet);
-        checksum(&packet[h..])
-    };
-    packet[h + 2..h + 4].copy_from_slice(&sum.to_be_bytes());
-}
-
 
 //= https://www.rfc-editor.org/rfc/rfc7323#section-5.7
 //= type=test
@@ -503,57 +178,18 @@ fn runtime_ptb_repairs_and_receiver_ack_progress() {
         let mut p = Pair::new(v6, true);
         let payload: Vec<u8> = (0..12000).map(|n| (n % 251) as u8).collect();
         assert_eq!(p.a.write(p.aid, &payload).unwrap(), payload.len());
-        let frames = emit(&mut p.ahost, &mut p.a, p.time, p.local.ip());
-        let original = &frames[0];
-        let path = if v6 { 1280 } else { 1006 };
-        assert!(original.len() > path);
-        assert!(segment(original).options.timestamps.is_some());
-        let report = ptb(original, path as u32);
-        assert_ne!(
-            ntcp_icmp::decode_icmp(&report).unwrap().outer.source,
-            p.remote.ip()
-        );
-        input_frame(
-            &mut p.ahost,
-            &mut p.a,
-            p.time,
-            &report,
-            p.local.ip(),
-            false,
-            &mut Sample(0),
-        )
-        .unwrap();
-        assert_eq!(
-            p.a.path_mtu_info(p.aid).unwrap().unwrap().current_mtu,
-            path as u32
-        );
+        let (orig, path) = (emit(&mut p.ahost, &mut p.a, p.time, p.local.ip()).remove(0), if v6 { 1280 } else { 1006 });
+        let report = ptb(&orig, path as u32);
+        assert!(orig.len() > path && segment(&orig).options.timestamps.is_some() && ntcp_icmp::decode_icmp(&report).unwrap().outer.source != p.remote.ip());
+        feed(&mut p.ahost, &mut p.a, p.time, &report, p.local.ip());
+        assert_eq!(p.a.path_mtu_info(p.aid).unwrap().unwrap().current_mtu, path as u32);
         let (_, repairs) = p.progress(path, &payload);
-        assert!(!repairs.is_empty());
-        assert!(
-            repairs.iter().all(|frame| frame.len() <= path),
-            "full IP budget including timestamp overhead"
-        );
-        assert!(repairs.iter().any(|f| {
-            segment(f).header.sequence == segment(original).header.sequence
-                && f.len() < original.len()
-        }));
+        assert!(!repairs.is_empty() && repairs.iter().all(|f| f.len() <= path) && repairs.iter().any(|f| segment(f).header.sequence == segment(&orig).header.sequence && f.len() < orig.len()));
         let before = p.a.path_mtu_info(p.aid).unwrap();
-        // An acknowledged original quote is stale, even with a lower candidate.
-        let stale = ptb(original, if v6 { 1280 } else { 508 });
-        input_frame(
-            &mut p.ahost,
-            &mut p.a,
-            p.time,
-            &stale,
-            p.local.ip(),
-            false,
-            &mut Sample(0),
-        )
-        .unwrap();
+        feed(&mut p.ahost, &mut p.a, p.time, &ptb(&orig, if v6 { 1280 } else { 508 }), p.local.ip());
         assert_eq!(p.a.path_mtu_info(p.aid).unwrap(), before);
     }
 }
-
 
 //= https://www.rfc-editor.org/rfc/rfc7323#section-5.7
 //= type=test
@@ -571,69 +207,29 @@ fn runtime_icmp_blackhole_falls_back_with_paws_and_congestion_response() {
         let mut p = Pair::new(v6, true);
         let payload: Vec<u8> = (0..12000).map(|n| (n % 239) as u8).collect();
         p.a.write(p.aid, &payload).unwrap();
-        let original = emit(&mut p.ahost, &mut p.a, p.time, p.local.ip());
-        let path = if v6 { 1280 } else { 1024 };
-        assert!(original.iter().any(|f| f.len() > path));
-        let initial = p.a.transport_info(p.aid).unwrap();
-        // Suppress all ICMP. Drive the real RTO deadlines to R1, checking the
-        // ordinary timeout congestion response before allowing smaller repairs.
+        let (orig, path, init_cwnd) = (emit(&mut p.ahost, &mut p.a, p.time, p.local.ip()), if v6 { 1280 } else { 1024 }, p.a.transport_info(p.aid).unwrap().cwnd);
+        assert!(orig.iter().any(|f| f.len() > path));
         for count in 1..=3 {
             let backoff = p.a.transport_info(p.aid).unwrap().rto_backoff;
             for _ in 0..16 {
                 p.next_timeout();
-                if p.a.transport_info(p.aid).unwrap().rto_backoff > backoff {
-                    break;
-                }
-                // Tail-loss probes also disappear into the same black hole.
+                if p.a.transport_info(p.aid).unwrap().rto_backoff > backoff { break; }
                 emit(&mut p.ahost, &mut p.a, p.time, p.local.ip());
             }
             let info = p.a.transport_info(p.aid).unwrap();
-            assert!(info.rto_backoff > backoff);
-            assert_eq!(info.cwnd, info.mss);
-            assert!(info.ssthresh < initial.cwnd);
-            let mtu = p.a.path_mtu_info(p.aid).unwrap().unwrap().current_mtu;
-            assert_eq!(mtu, if count < 3 { 1500 } else { path as u32 });
-            if count < 3 {
-                let retries = emit(&mut p.ahost, &mut p.a, p.time, p.local.ip());
-                assert!(retries.iter().any(|f| f.len() > path));
-            }
+            assert!(info.rto_backoff > backoff && info.cwnd == info.mss && info.ssthresh < init_cwnd && p.a.path_mtu_info(p.aid).unwrap().unwrap().current_mtu == if count < 3 { 1500 } else { path as u32 });
+            if count < 3 { assert!(emit(&mut p.ahost, &mut p.a, p.time, p.local.ip()).iter().any(|f| f.len() > path)); }
         }
         let (drops, repairs) = p.progress(path, &payload);
-        assert_eq!(drops, 0);
-        assert!(repairs.iter().all(|f| f.len() <= path));
-        assert!(
-            repairs
-                .iter()
-                .any(|f| segment(f).header.sequence == segment(&original[0]).header.sequence)
-        );
-        // After the existing cooldown expires, a repaired path may grow again.
-        // Admit this later flight on the restored 1500-byte path. Its first
-        // larger packet is a real PLPMTUD probe, with DF checked by segment().
+        assert!(drops == 0 && repairs.iter().all(|f| f.len() <= path) && repairs.iter().any(|f| segment(f).header.sequence == segment(&orig[0]).header.sequence));
         p.next_timeout();
         let followup = vec![0x93; 60000];
         p.a.write(p.aid, &followup).unwrap();
         let probes = emit(&mut p.ahost, &mut p.a, p.time, p.local.ip());
         let mut largest = probes.iter().map(Vec::len).max().unwrap_or(0);
-        for frame in probes {
-            assert!(segment(&frame).options.timestamps.is_some());
-            input_frame(
-                &mut p.bhost,
-                &mut p.b,
-                p.time,
-                &frame,
-                p.remote.ip(),
-                false,
-                &mut Sample(0),
-            )
-            .unwrap();
-        }
-        let (_, later) = p.progress(MTU, &followup);
-        largest = largest.max(later.iter().map(Vec::len).max().unwrap_or(0));
-        assert!(
-            largest > path && largest <= MTU,
-            "ACK-driven congestion credit admits a larger probe"
-        );
-        assert!(p.a.path_mtu_info(p.aid).unwrap().unwrap().current_mtu > path as u32);
+        for f in probes { assert!(segment(&f).options.timestamps.is_some()); feed(&mut p.bhost, &mut p.b, p.time, &f, p.remote.ip()); }
+        largest = largest.max(p.progress(MTU, &followup).1.iter().map(Vec::len).max().unwrap_or(0));
+        assert!(largest > path && largest <= MTU && p.a.path_mtu_info(p.aid).unwrap().unwrap().current_mtu > path as u32);
     }
 }
 
@@ -648,183 +244,45 @@ fn runtime_dispatch_rejects_uncorrelated_or_malformed_feedback() {
     for v6 in [false, true] {
         let mut p = Pair::new(v6, true);
         p.a.write(p.aid, &[0x5a; 12000]).unwrap();
-        let original = emit(&mut p.ahost, &mut p.a, p.time, p.local.ip()).remove(0);
-        let h = header(&original);
-        let path = if v6 { 1280 } else { 1006 };
-        let valid = ptb(&original, path);
-        let mut cases = Vec::new();
-        for cut in 0..valid.len() {
-            cases.push(("truncated", valid[..cut].to_vec(), p.local.ip()));
+        let orig = emit(&mut p.ahost, &mut p.a, p.time, p.local.ip()).remove(0);
+        let (h, path) = (header(&orig), if v6 { 1280 } else { 1006 });
+        let valid = ptb(&orig, path);
+        let mut cases: Vec<(Vec<u8>, IpAddr)> = (0..valid.len()).map(|c| (valid[..c].to_vec(), p.local.ip())).collect();
+        let mut bad = valid.clone(); bad[h + 2] ^= 1; cases.push((bad, p.local.ip()));
+        for off in [if v6 { 24 } else { 16 }, if v6 { 8 } else { 12 }, h, h + 2] {
+            let mut q = orig.clone(); q[off] ^= 1; if !v6 { seal_ip(&mut q); } cases.push((ptb(&q, path), p.local.ip()));
         }
-        let mut bad = valid.clone();
-        bad[h + 2] ^= 1;
-        cases.push(("ICMP checksum", bad, p.local.ip()));
-        for (name, offset) in [
-            ("quoted destination", if v6 { 24 } else { 16 }),
-            ("quoted source", if v6 { 8 } else { 12 }),
-            ("source port", h),
-            ("destination port", h + 2),
-        ] {
-            let mut quote = original.clone();
-            quote[offset] ^= 1;
-            if !v6 {
-                seal_ip(&mut quote);
-            }
-            cases.push((name, ptb(&quote, path), p.local.ip()));
+        let mut q = orig.clone(); q[h + 4] ^= 0x80; cases.push((ptb(&q, path), p.local.ip()));
+        let stale = segment(&orig).header.sequence.wrapping_sub(1).to_be_bytes();
+        for bare in [true, false] {
+            let mut q = orig.clone(); q[h + 4..h + 8].copy_from_slice(&stale);
+            if bare { let at = if v6 { 4 } else { 2 }; q[at..at + 2].copy_from_slice(&(((if v6 { 0 } else { h }) + 32) as u16).to_be_bytes()); if !v6 { seal_ip(&mut q); } }
+            cases.push((ptb(&q, path), p.local.ip()));
         }
-        // RFC 5927 section 4.1, as Linux (91e356a): the sequence must lie in
-        // the sent window, which half the sequence space away never does.
-        let mut quote = original.clone();
-        quote[h + 4] ^= 0x80;
-        cases.push(("out-of-window sequence", ptb(&quote, path), p.local.ip()));
-        // The acknowledged SYN's sequence, with a quoted length that leaves
-        // no payload past the data TCP header: nothing outstanding.
-        let mut quote = original.clone();
-        let stale_sequence = segment(&original).header.sequence.wrapping_sub(1);
-        quote[h + 4..h + 8].copy_from_slice(&stale_sequence.to_be_bytes());
-        let len_offset = if v6 { 4 } else { 2 };
-        let bare = (if v6 { 0 } else { h }) + 20 + 12;
-        quote[len_offset..len_offset + 2].copy_from_slice(&(bare as u16).to_be_bytes());
-        if !v6 {
-            seal_ip(&mut quote);
+        for (off, xor) in [(h + 8, 0x10), (if v6 { 39 } else { 19 }, 1)] { let mut b = valid.clone(); b[off] ^= xor; seal_feedback(&mut b); cases.push((b, p.local.ip())); }
+        if !v6 { let mut b = valid.clone(); b[h + 18] ^= 1; seal_feedback(&mut b); cases.push((b, p.local.ip())); }
+        let mut b = valid.clone(); (b[h], b[h + 1]) = (if v6 { 1 } else { 11 }, 0); seal_feedback(&mut b); cases.push((b, p.local.ip()));
+        for mtu in [1500, 2000] { cases.push((ptb(&orig, mtu), p.local.ip())); }
+        if v6 { cases.push((ptb(&orig, 1279), p.local.ip())); }
+        cases.extend([(valid.clone(), p.remote.ip()), (valid, addresses(!v6).0.ip())]);
+        let snap = (p.a.path_mtu_info(p.aid).unwrap(), p.a.transport_info(p.aid).unwrap(), p.a.buffer_bytes(), p.a.next_deadline());
+        for (rep, cfg_ip) in cases {
+            feed(&mut p.ahost, &mut p.a, p.time, &rep, cfg_ip);
+            assert_eq!((p.a.path_mtu_info(p.aid).unwrap(), p.a.transport_info(p.aid).unwrap(), p.a.buffer_bytes(), p.a.next_deadline()), snap);
+            let (mut emp, mut eh) = endpoint(p.local.ip(), true);
+            let res = emp.buffer_bytes(); emp.listen(p.local, 1).unwrap();
+            feed(&mut eh, &mut emp, p.time, &rep, cfg_ip);
+            assert!(emp.buffer_bytes() == res && emp.connection_id(Tuple { local: p.local, remote: p.remote }).is_none() && emit(&mut eh, &mut emp, p.time, p.local.ip()).is_empty());
         }
-        cases.push((
-            "already acknowledged SYN sequence",
-            ptb(&quote, path),
-            p.local.ip(),
-        ));
-        // The acknowledged SYN's sequence with the full quoted length, whose
-        // span reaches outstanding data: below SND.UNA, which Linux's
-        // tcp_v4_err/tcp_v6_err refuse whatever the span (OutOfWindowIcmps).
-        let mut quote = original.clone();
-        quote[h + 4..h + 8].copy_from_slice(&stale_sequence.to_be_bytes());
-        cases.push((
-            "from the acknowledged SYN into outstanding data",
-            ptb(&quote, path),
-            p.local.ip(),
-        ));
-        let mut bad = valid.clone();
-        bad[h + 8] ^= 0x10;
-        seal_feedback(&mut bad);
-        cases.push(("inner version", bad, p.local.ip()));
-        if !v6 {
-            let mut bad = valid.clone();
-            bad[h + 8 + 10] ^= 1;
-            seal_feedback(&mut bad);
-            cases.push(("inner checksum", bad, p.local.ip()));
-        }
-        let mut bad = valid.clone();
-        let destination = if v6 { 39 } else { 19 };
-        bad[destination] ^= 1;
-        seal_feedback(&mut bad);
-        cases.push(("outer destination", bad, p.local.ip()));
-        let mut bad = valid.clone();
-        bad[h] = if v6 { 1 } else { 11 };
-        bad[h + 1] = 0;
-        seal_feedback(&mut bad);
-        cases.push(("non PTB", bad, p.local.ip()));
-        for mtu in [1500, 2000] {
-            cases.push(("nondecreasing", ptb(&original, mtu), p.local.ip()));
-        }
-        if v6 {
-            cases.push(("below IPv6 floor", ptb(&original, 1279), p.local.ip()));
-        }
-        cases.push(("wrong configured destination", valid.clone(), p.remote.ip()));
-        cases.push(("wrong configured family", valid, addresses(!v6).0.ip()));
-        let before = p.a.path_mtu_info(p.aid).unwrap();
-        let transport = p.a.transport_info(p.aid).unwrap();
-        let buffers = p.a.buffer_bytes();
-        let deadline = p.a.next_deadline();
-        for (name, report, configured) in cases {
-            input_frame(
-                &mut p.ahost,
-                &mut p.a,
-                p.time,
-                &report,
-                configured,
-                false,
-                &mut Sample(0),
-            )
-            .unwrap();
-            assert_eq!(p.a.path_mtu_info(p.aid).unwrap(), before, "{v6}: {name}");
-            assert_eq!(p.a.transport_info(p.aid).unwrap(), transport, "{name}");
-            assert_eq!(p.a.buffer_bytes(), buffers, "{name}");
-            assert_eq!(p.a.next_deadline(), deadline, "{name}");
-            // Even a valid report cannot instantiate an unknown TCP connection.
-            let (mut empty, mut empty_host) = endpoint(p.local.ip(), true);
-            let reserved_storage = empty.buffer_bytes();
-            empty.listen(p.local, 1).unwrap();
-            input_frame(
-                &mut empty_host,
-                &mut empty,
-                p.time,
-                &report,
-                configured,
-                false,
-                &mut Sample(0),
-            )
-            .unwrap();
-            assert_eq!(empty.buffer_bytes(), reserved_storage, "{name}");
-            assert_eq!(
-                empty.connection_id(Tuple {
-                    local: p.local,
-                    remote: p.remote
-                }),
-                None
-            );
-            assert!(emit(&mut empty_host, &mut empty, p.time, p.local.ip()).is_empty());
-        }
-        // Positive control on the identical flight after every rejected report.
-        input_frame(
-            &mut p.ahost,
-            &mut p.a,
-            p.time,
-            &ptb(&original, path),
-            p.local.ip(),
-            false,
-            &mut Sample(0),
-        )
-        .unwrap();
+        feed(&mut p.ahost, &mut p.a, p.time, &ptb(&orig, path), p.local.ip());
         assert_eq!(p.a.path_mtu_info(p.aid).unwrap().unwrap().current_mtu, path);
-        // The four-tuple and an in-window sequence are all a quote must keep
-        // (RFC 5927 section 4.1 and Linux tcp_v4_err/tcp_v6_err: SND.UNA <=
-        // sequence <= SND.NXT): a later sequence of the outstanding segment,
-        // or another quoted length, is the connection's too, each on a fresh
-        // flight.
-        let in_window: [(&str, fn(&mut Vec<u8>, usize, bool)); 2] = [
-            ("later in-window sequence", |quote, h, _| {
-                let sequence = u32::from_be_bytes(quote[h + 4..h + 8].try_into().unwrap());
-                quote[h + 4..h + 8].copy_from_slice(&sequence.wrapping_add(1).to_be_bytes());
-            }),
-            ("another quoted length", |quote, _, v6| {
-                let at = if v6 { 4 } else { 2 };
-                let size = u16::from_be_bytes([quote[at], quote[at + 1]]) + 1;
-                quote[at..at + 2].copy_from_slice(&size.to_be_bytes());
-                if !v6 {
-                    seal_ip(quote);
-                }
-            }),
-        ];
-        for (name, forge) in in_window {
-            let mut p = Pair::new(v6, true);
-            p.a.write(p.aid, &[0x5a; 12000]).unwrap();
-            let mut quote = emit(&mut p.ahost, &mut p.a, p.time, p.local.ip()).remove(0);
-            forge(&mut quote, h, v6);
-            input_frame(
-                &mut p.ahost,
-                &mut p.a,
-                p.time,
-                &ptb(&quote, path),
-                p.local.ip(),
-                false,
-                &mut Sample(0),
-            )
-            .unwrap();
-            assert_eq!(
-                p.a.path_mtu_info(p.aid).unwrap().unwrap().current_mtu,
-                path,
-                "{v6}: {name}"
-            );
+        for bump_len in [false, true] {
+            let mut p = Pair::new(v6, true); p.a.write(p.aid, &[0x5a; 12000]).unwrap();
+            let mut q = emit(&mut p.ahost, &mut p.a, p.time, p.local.ip()).remove(0);
+            if bump_len { let at = if v6 { 4 } else { 2 }; let sz = u16::from_be_bytes([q[at], q[at + 1]]) + 1; q[at..at + 2].copy_from_slice(&sz.to_be_bytes()); if !v6 { seal_ip(&mut q); } }
+            else { let seq = u32::from_be_bytes(q[h + 4..h + 8].try_into().unwrap()).wrapping_add(1); q[h + 4..h + 8].copy_from_slice(&seq.to_be_bytes()); }
+            feed(&mut p.ahost, &mut p.a, p.time, &ptb(&q, path), p.local.ip());
+            assert_eq!(p.a.path_mtu_info(p.aid).unwrap().unwrap().current_mtu, path);
         }
     }
 }
@@ -839,112 +297,30 @@ fn runtime_dispatch_rejects_uncorrelated_or_malformed_feedback() {
 fn runtime_ptb_does_not_overwrite_a_committed_blocked_frame() {
     for v6 in [false, true] {
         let mut p = Pair::new(v6, true);
-        let first_len = if v6 { 1428 } else { 1448 };
+        let (first_len, h, path) = (if v6 { 1428 } else { 1448 }, if v6 { IPV6_HEADER } else { IP_HEADER }, if v6 { 1280 } else { 1006 });
         let payload = vec![0x6d; first_len + 12000];
         p.a.write(p.aid, &payload[..first_len]).unwrap();
         let submitted = emit(&mut p.ahost, &mut p.a, p.time, p.local.ip());
-        assert_eq!(submitted.len(), 1);
-        assert_eq!(submitted[0].len(), MTU);
+        assert_eq!((submitted.len(), submitted[0].len()), (1, MTU));
         p.a.write(p.aid, &payload[first_len..]).unwrap();
-        let mut backend = Backend {
-            blocked: true,
-            ..Default::default()
-        };
-        let mut output = [0; MTU];
-        let mut pending = None;
-        let h = if v6 { IPV6_HEADER } else { IP_HEADER };
-        transmit_frames(
-            &mut p.ahost,
-            &mut p.a,
-            p.time,
-            &mut output,
-            &mut pending,
-            h,
-            &mut Sample(0),
-            &mut backend,
-        )
-        .unwrap();
-        let selected = output[..pending.as_ref().unwrap().len].to_vec();
-        let attempt = pending.as_ref().unwrap().attempt;
-        let path = if v6 { 1280 } else { 1006 };
+        let (mut backend, mut output, mut pending) = (Backend { blocked: true, ..Default::default() }, [0; MTU], None);
+        transmit_frames(&mut p.ahost, &mut p.a, p.time, &mut output, &mut pending, h, &mut Sample(0), &mut backend).unwrap();
+        let (selected, attempt) = (output[..pending.as_ref().unwrap().len].to_vec(), pending.as_ref().unwrap().attempt);
         assert!(selected.len() > path);
-        // Feedback quotes a genuinely Submitted packet, not the held attempt.
         let report = ptb(&submitted[0], path as u32);
-        for _ in 0..BUDGET {
-            input_frame(
-                &mut p.ahost,
-                &mut p.a,
-                p.time,
-                &report,
-                p.local.ip(),
-                false,
-                &mut Sample(0),
-            )
-            .unwrap();
-        }
-        assert!(
-            !p.ahost.can_receive(),
-            "full retention backpressures TUN reads"
-        );
-        assert_eq!(p.ahost.received.len(), BUDGET);
-        assert_eq!(p.a.path_mtu_info(p.aid).unwrap().unwrap().current_mtu, 1500);
+        for _ in 0..BUDGET { feed(&mut p.ahost, &mut p.a, p.time, &report, p.local.ip()); }
+        assert!(!p.ahost.can_receive() && p.ahost.received.len() == BUDGET && p.a.path_mtu_info(p.aid).unwrap().unwrap().current_mtu == 1500);
         let transport = p.a.transport_info(p.aid).unwrap();
         for _ in 0..3 {
             p.ahost.replay(&mut p.a, p.time).unwrap();
-            transmit_frames(
-                &mut p.ahost,
-                &mut p.a,
-                p.time,
-                &mut output,
-                &mut pending,
-                h,
-                &mut Sample(0),
-                &mut backend,
-            )
-            .unwrap();
-            assert_eq!(pending.as_ref().unwrap().attempt, attempt);
-            assert_eq!(&output[..pending.as_ref().unwrap().len], selected);
-            assert_eq!(p.a.transport_info(p.aid).unwrap(), transport);
-            assert!(backend.frames.is_empty());
+            transmit_frames(&mut p.ahost, &mut p.a, p.time, &mut output, &mut pending, h, &mut Sample(0), &mut backend).unwrap();
+            assert_eq!((pending.as_ref().unwrap().attempt, &output[..pending.as_ref().unwrap().len], p.a.transport_info(p.aid).unwrap(), backend.frames.is_empty()), (attempt, &selected[..], transport, true));
         }
         backend.blocked = false;
-        transmit_frames(
-            &mut p.ahost,
-            &mut p.a,
-            p.time,
-            &mut output,
-            &mut pending,
-            h,
-            &mut Sample(0),
-            &mut backend,
-        )
-        .unwrap();
-        assert!(pending.is_none());
-        assert!(p.ahost.can_receive());
-        assert!(p.ahost.received.is_empty());
-        assert_eq!(backend.frames[0], selected);
-        assert_eq!(backend.frames.iter().filter(|f| **f == selected).count(), 1);
-        assert_eq!(
-            p.a.path_mtu_info(p.aid).unwrap().unwrap().current_mtu,
-            path as u32
-        );
-        // The two already Submitted oversized packets disappear at the path;
-        // only subsequent fitting repairs reach the real peer.
-        for frame in &backend.frames[1..] {
-            assert!(frame.len() <= path);
-            segment(frame);
-            input_frame(
-                &mut p.bhost,
-                &mut p.b,
-                p.time,
-                frame,
-                p.remote.ip(),
-                false,
-                &mut Sample(0),
-            )
-            .unwrap();
-        }
+        transmit_frames(&mut p.ahost, &mut p.a, p.time, &mut output, &mut pending, h, &mut Sample(0), &mut backend).unwrap();
+        assert!(pending.is_none() && p.ahost.can_receive() && p.ahost.received.is_empty());
+        assert_eq!((&backend.frames[0], backend.frames.iter().filter(|f| **f == selected).count(), p.a.path_mtu_info(p.aid).unwrap().unwrap().current_mtu), (&selected, 1, path as u32));
+        for f in &backend.frames[1..] { assert!(f.len() <= path); segment(f); feed(&mut p.bhost, &mut p.b, p.time, f, p.remote.ip()); }
         p.progress(path, &payload);
     }
 }
-

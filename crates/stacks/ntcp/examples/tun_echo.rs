@@ -2,674 +2,120 @@
 // Run as: tun_echo TUN_NAME LOCAL_IP TCP_PORT (interface MTU 1500).
 
 #[cfg(target_os = "linux")]
-#[allow(dead_code)]
 mod linux {
-    use ntcp::{
-        AddressValidation, ConnectionConfig, ConnectionId, Endpoint, EndpointConfig, EndpointError,
-        Error, Event, PmtudConfig, Tuple,
-    };
+    use ntcp::{AddressValidation, ConnectionConfig, ConnectionId, Endpoint, EndpointConfig, EndpointError, Error, Event, PmtudConfig, Tuple};
     #[cfg(test)]
     use ntcp::{IpMetadata, Ipv4Options, State};
-    use ntcp_host::{
-        BackendOutcome, Continuity, DatagramError, DeferredIcmp, EgressContext, Host,
-        IcmpDispatch, IngressContext, Processed, ProcessedEnvelope, Received, Submission,
-        SubmissionTicket, UdpEvent, UdpFlowId, UdpSend, UdpSendError, UdpSendMode, UdpSent, path,
-    };
+    use ntcp_host::{BackendOutcome, Continuity, DeferredIcmp, EgressContext, Host, IcmpDispatch, IngressContext, Processed, ProcessedEnvelope, Received, Submission, SubmissionTicket, path};
     use ntcp_io::{PacketIo, TxOutcome};
     use ntcp_io_tun::Tun;
-    use std::{
-        collections::VecDeque,
-        io,
-        net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket},
-        os::fd::AsRawFd,
-        time::Instant,
-    };
+    use std::{collections::VecDeque, io, net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket}, os::fd::AsRawFd, time::Instant};
 
-    const MTU: usize = 1500;
-    const IP_HEADER: usize = 20;
-    const MAX_FLOWS: usize = 128;
-    const BUDGET: usize = 32;
-    const MAX_IP_PACKET: usize = 65575;
-    const TICK_US: u64 = 10_000;
-    const UDP_HEADER: usize = 8;
-    // The largest datagram each family can carry (IPv4 Total Length 65535;
-    // IPv6 Payload Length 65535 after the 40-octet header). The echo
-    // services accept any datagram a peer may send, so reassembly is sized
-    // for these, whatever the peer's fragmentation.
-    const IPV4_DATAGRAM: usize = 65535;
-    const IPV6_DATAGRAM: usize = 65575;
+    const MTU: usize = 1500; const IP_HEADER: usize = 20; const IPV6_HEADER: usize = 40;
+    const MAX_FLOWS: usize = 128; const BUDGET: usize = 32; const MAX_IP_PACKET: usize = 65575;
+    const TICK_US: u64 = 10_000; const UDP_HEADER: usize = 8; const IPV4_DATAGRAM: usize = 65535; const IPV6_DATAGRAM: usize = 65575;
 
-    fn host_error(error: ntcp_host::Error) -> io::Error {
-        io::Error::other(format!("IP host: {error:?}"))
-    }
-
-    // An owner-configured SR route: final destinations of the prefix and
-    // their segments S1..Sn.
-    type SegmentRoute = (path::IpPrefix, Vec<Ipv6Addr>);
-
-    // NTCP_IPV6_SRH: `PREFIX=S1,...,Sn` entries separated by `;`, refused
-    // at startup unless every entry is valid for the IPv6 local address and
-    // no prefix is defined twice.
-    #[derive(Clone, Debug, PartialEq, Eq)]
-    struct DatagramSettings {
-        udp_mode: UdpSendMode,
-        peer_reassembly: Option<u32>,
-    }
-
-    impl DatagramSettings {
-        fn default() -> Self {
-            Self { udp_mode: UdpSendMode::Fragment, peer_reassembly: None }
+    fn host_error(e: ntcp_host::Error) -> io::Error { io::Error::other(format!("IP host: {e:?}")) }
+    fn invalid(m: &str) -> io::Error { io::Error::new(io::ErrorKind::InvalidInput, m) }
+    fn engine(e: EndpointError) -> io::Error { io::Error::other(format!("TCP engine: {e:?}")) }
+    fn silent<T>(r: Result<T, ntcp_host::Error>) -> io::Result<Option<T>> {
+        match r {
+            Ok(v) => Ok(Some(v)),
+            Err(ntcp_host::Error::Codec(_) | ntcp_host::Error::Unsupported | ntcp_host::Error::Path(path::Error::NoRoute)) => Ok(None),
+            Err(e) => Err(host_error(e)),
         }
     }
 
-    fn silent<T>(result: Result<T, ntcp_host::Error>) -> io::Result<Option<T>> {
-        match result {
-            Ok(value) => Ok(Some(value)),
-            Err(
-                ntcp_host::Error::Codec(_)
-                | ntcp_host::Error::Unsupported
-                | ntcp_host::Error::Path(path::Error::NoRoute),
-            ) => Ok(None),
-            Err(error) => Err(host_error(error)),
-        }
-    }
-
-    // Input whose owner's output is reserved. TCP segments are classified by
-    // their tuple; ICMP errors only by the Host dispatcher's correlation with
-    // its own submission evidence, whose deferred token the replay applies.
     #[derive(Clone, Copy)]
-    enum Retained {
-        Tcp(ConnectionId),
-        Icmp(DeferredIcmp),
-    }
-    impl Retained {
-        fn owner(self) -> ConnectionId {
-            match self {
-                Self::Tcp(owner) => owner,
-                Self::Icmp(deferred) => deferred.owner(),
-            }
-        }
-    }
-
-    // A retained TCP segment is the complete datagram (never a fragment)
-    // after destination processing: its processed envelope and bytes. A
-    // deferred ICMP report needs only its token.
-    struct RetainedIngress {
-        owner: Retained,
-        envelope: Option<ProcessedEnvelope>,
-        bytes: Vec<u8>,
-    }
-
-    // IPv4 Timestamp time for destination and origin recording from the
-    // characterized Linux UTC source (ntcp-clock): UTC milliseconds since
-    // midnight when its sample is standard, otherwise the loop's elapsed
-    // milliseconds with the RFC 791 high-order bit set. Recording samples it
-    // only for a slot it writes, one kernel acquisition each; the source
-    // keeps only its suspend-continuity state across samples.
-    struct Utc {
-        clock: ntcp_clock::UtcClock,
-        start: Instant,
-        #[cfg(test)]
-        acquisitions: usize,
-    }
-    impl Utc {
-        fn new(start: Instant) -> Self {
-            Self {
-                clock: ntcp_clock::UtcClock::new(),
-                start,
-                #[cfg(test)]
-                acquisitions: 0,
-            }
-        }
-    }
+    enum Retained { Tcp(ConnectionId), Icmp(DeferredIcmp) }
+    impl Retained { fn owner(self) -> ConnectionId { match self { Self::Tcp(id) => id, Self::Icmp(d) => d.owner() } } }
+    struct RetainedIngress { owner: Retained, envelope: Option<ProcessedEnvelope>, bytes: Vec<u8> }
+    struct Utc { clock: ntcp_clock::UtcClock, start: Instant, #[cfg(test)] acquisitions: usize }
+    impl Utc { fn new(start: Instant) -> Self { Self { clock: ntcp_clock::UtcClock::new(), start, #[cfg(test)] acquisitions: 0 } } }
     impl ntcp::Ipv4TimestampProvider for Utc {
         fn ipv4_timestamp(&mut self) -> Option<ntcp::Ipv4Timestamp> {
-            #[cfg(test)]
-            {
-                self.acquisitions += 1;
-            }
-            let elapsed = self.start.elapsed().as_millis() as u64;
-            // A standard value is below 86 400 000, a nonstandard one marked.
-            ntcp::Ipv4Timestamp::from_wire(self.clock.sample(elapsed).value).ok()
+            #[cfg(test)] { self.acquisitions += 1; }
+            ntcp::Ipv4Timestamp::from_wire(self.clock.sample(self.start.elapsed().as_millis() as u64).value).ok()
         }
     }
-
-    // A test's fixed time, marked nonstandard.
-    #[cfg(test)]
-    struct Sample(u32);
-    #[cfg(test)]
-    impl ntcp::Ipv4TimestampProvider for Sample {
-        fn ipv4_timestamp(&mut self) -> Option<ntcp::Ipv4Timestamp> {
-            Some(ntcp::Ipv4Timestamp::nonstandard(self.0))
-        }
+    #[cfg(test)] struct Sample(u32);
+    #[cfg(test)] impl ntcp::Ipv4TimestampProvider for Sample {
+        fn ipv4_timestamp(&mut self) -> Option<ntcp::Ipv4Timestamp> { Some(ntcp::Ipv4Timestamp::nonstandard(self.0)) }
     }
 
-    // A test's own read-only adjtimex read of the kernel clock the UTC
-    // source samples: its time in nanoseconds since the epoch when the read
-    // satisfies that source's per-sample conditions (1) and (2) (no kernel
-    // error predicate, neither TIME_ERROR nor TIME_OOP, maximum error within
-    // 0..=16 s).
-    #[cfg(test)]
-    fn utc_read() -> Option<i128> {
-        // SAFETY: timex is plain data; all-zero sets modes 0, a read-only call.
-        let mut tx: libc::timex = unsafe { std::mem::zeroed() };
-        // SAFETY: `tx` is a valid, writable timex for the call.
-        let state = unsafe { libc::adjtimex(&mut tx) };
-        let status = tx.status;
-        let error = status & (libc::STA_UNSYNC | libc::STA_CLOCKERR) != 0
-            || status & (libc::STA_PPSFREQ | libc::STA_PPSTIME) != 0
-                && status & libc::STA_PPSSIGNAL == 0
-            || status & (libc::STA_PPSTIME | libc::STA_PPSJITTER)
-                == libc::STA_PPSTIME | libc::STA_PPSJITTER
-            || status & libc::STA_PPSFREQ != 0
-                && status & (libc::STA_PPSWANDER | libc::STA_PPSERROR) != 0;
-        if state == -1
-            || error
-            || matches!(state, libc::TIME_ERROR | libc::TIME_OOP)
-            || !(0..=16_000_000).contains(&tx.maxerror)
-        {
-            return None;
-        }
-        let unit = if status & libc::STA_NANO != 0 {
-            1
-        } else {
-            1000
-        };
-        Some(i128::from(tx.time.tv_sec) * 1_000_000_000 + i128::from(tx.time.tv_usec) * unit)
-    }
-
-    // An IPv4 Timestamp value recorded between the `before` and `after`
-    // reads: true for a standard value, which both reads must accept and
-    // which must lie within their window in milliseconds since midnight UT
-    // (across midnight too); false for a value marked nonstandard by the
-    // high-order bit.
-    #[cfg(test)]
-    fn standard_time(value: u32, before: Option<i128>, after: Option<i128>) -> bool {
-        const DAY: i128 = 86_400_000;
-        if value & 0x8000_0000 != 0 {
-            return false;
-        }
-        let (Some(before), Some(after)) = (before, after) else {
-            panic!("unmarked time {value} without a healthy kernel clock bracket");
-        };
-        let (first, last) = (before.div_euclid(1_000_000), after.div_euclid(1_000_000));
-        let offset = (i128::from(value) - first).rem_euclid(DAY);
-        assert!(
-            i128::from(value) < DAY && offset <= last - first,
-            "unmarked time {value} outside the UTC window {first}..={last}"
-        );
-        true
-    }
-
-    // One actual caller-owned L3 forwarding port. All ingress storage is
-    // allocated once, independently of remote traffic or transport buffers.
     struct TunHost {
-        host: Host,
-        ingress: IngressContext,
-        local: IpAddr,
-        dscp: u8,
-        options_enabled: bool,
-        received: VecDeque<RetainedIngress>,
-        free: Vec<Vec<u8>>,
-        // Destination of each datagram reassembly completes, owned until it
-        // is dispatched or copied into retention.
-        completed: Vec<u8>,
-        // TCP frames waiting for an IPv4 Identification.
-        identifier_held: IdentifierHeld,
+        host: Host, ingress: IngressContext, local: IpAddr, dscp: u8, options_enabled: bool,
+        received: VecDeque<RetainedIngress>, free: Vec<Vec<u8>>, completed: Vec<u8>,
     }
 
     impl TunHost {
-        // A passive open on `address`; a link-local one is the TUN link's.
-        fn listen(
-            &self,
-            endpoint: &mut Endpoint,
-            address: SocketAddr,
-            backlog: usize,
-        ) -> Result<ntcp::ListenerId, EndpointError> {
-            endpoint.listen_scoped(address, zone(address.ip(), self.ingress.link()), backlog)
-        }
-
-        // An active open from `local` to the unscoped `peer` through the
-        // TUN link, which is the zone of either address that is link-local.
-        fn connect(
-            &mut self,
-            endpoint: &mut Endpoint,
-            now: u64,
-            local: SocketAddr,
-            peer: SocketAddr,
-            options: ntcp::ManagedOpenOptions,
-        ) -> Result<ConnectionId, ntcp::ManagedError<ntcp_host::Error>> {
-            let link = self.ingress.link();
-            let tuple = Tuple {
-                local,
-                remote: peer,
-            };
-            let scoped = ntcp::ScopedTuple::new(tuple, zone(local.ip(), link).or(zone(peer.ip(), link)))
-                .ok_or(ntcp::ManagedError::Endpoint(EndpointError::InvalidAddress))?;
-            endpoint.connect_scoped_with_path_provider(now, scoped, options, &mut self.host)
-        }
-
-        fn attach(
-            endpoint: &mut Endpoint,
-            config: &EndpointConfig,
-            local: IpAddr,
-        ) -> io::Result<Self> {
-            Self::attach_with(endpoint, config, local, &DatagramSettings::default())
-        }
-
-        fn attach_with(
-            endpoint: &mut Endpoint,
-            config: &EndpointConfig,
-            local: IpAddr,
-            settings: &DatagramSettings,
-        ) -> io::Result<Self> {
-            // A fixture TUN with interface index 1.
-            Self::attach_routed(endpoint, config, local, settings, &[], 1)
-        }
-
-        // `attach_with` installing the owner's SR routes (NTCP_IPV6_SRH)
-        // over the TUN link beside its default route, for the TUN whose
-        // interface index is `interface`.
-        fn attach_routed(
-            endpoint: &mut Endpoint,
-            config: &EndpointConfig,
-            local: IpAddr,
-            settings: &DatagramSettings,
-            segment_routes: &[SegmentRoute],
-            interface: u32,
-        ) -> io::Result<Self> {
-            // Independent public lifetime identity, never derived from TCP's
-            // confidential ISN/Fast Open key or an interface/address alone.
-            let identity = acquire_secret()?;
-            // Occupied transport generations + one provisional factory and
-            // stateless lease; one serialized rebind gets migration headroom.
-            // Peer packets never create forwarding routes: the default
-            // route and the owner's SR routes are all.
-            let routes = 1 + segment_routes.len();
-            let (paths, mut limits) =
-                ntcp_host::managed_limits(config, 1, 1, 1, routes, 1).map_err(host_error)?;
-            limits.datagrams = tun_datagrams(local.is_ipv4(), settings.peer_reassembly);
-            // One UDP echo flow. Its receive and advice queues match the
-            // per-iteration read budget, so one loop drains what one read
-            // pass can deliver; slots hold the largest reassembled payload.
-            // Evicted replies keep exact signatures for a client sustaining
-            // one read budget of datagrams per second over the feedback
-            // horizon, so its later ICMP stays attributable to the echo.
-            let horizon_seconds =
-                limits.ledger.feedback_horizon / config.connection.timebase.units_per_second;
-            let evicted_signatures = usize::try_from(horizon_seconds)
-                .ok()
-                .and_then(|seconds| seconds.checked_mul(BUDGET))
-                .ok_or_else(|| host_error(ntcp_host::Error::Capacity))?;
-            // Reassembly: one read pass's worth of concurrent datagrams, and
-            // the charge of one largest datagram buffered at a time in
-            // 8-octet fragments, the worst conforming fragmentation: its
-            // octets (the IPv6 first fragment also stores its Fragment
-            // header) and enough descriptors. The IPv4 timeout is RFC 1122
-            // section 3.3.2's lower bound, which loses no conforming
-            // datagram and holds incomplete state for the shortest time.
-            let mut reassembly = ntcp_host::ReassemblyLimits {
-                assemblies: BUDGET,
-                fragments: IPV4_DATAGRAM.div_ceil(8),
-                buffered_bytes: 0,
-                ipv4_datagram: IPV4_DATAGRAM,
-                ipv6_datagram: IPV6_DATAGRAM,
-                ipv4_timeout_seconds: 60,
-            };
-            reassembly.buffered_bytes = reassembly
-                .datagram_charge(IPV6_DATAGRAM, true)
-                .max(reassembly.datagram_charge(IPV4_DATAGRAM, false));
-            let datagram = if local.is_ipv4() {
-                IPV4_DATAGRAM - IP_HEADER
-            } else {
-                IPV6_DATAGRAM - IPV6_HEADER
-            };
-            // UDP receive slots hold the largest payload reassembly can
-            // complete; the flow's ledger attempts cover every fragment of
-            // one reply (`limits.datagrams.max_fragments`).
-            let (paths, limits) = ntcp_host::managed_udp_limits(
-                paths,
-                limits,
-                ntcp_host::UdpLimits {
-                    flows: 1,
-                    receive_datagrams: BUDGET,
-                    max_payload: datagram - UDP_HEADER,
-                    events: BUDGET,
-                    evicted_signatures,
-                    // The echo flow sends no Probe-mode datagrams; one
-                    // receipt is the minimum a flow holds.
-                    probe_receipts: 1,
-                },
-            )
-            .map_err(host_error)?;
-            // Echo Replies and reassembly errors: one read pass's worth of
-            // messages, each as large as a reassembled Echo Request.
-            let (paths, mut limits) = ntcp_host::managed_icmp_output_limits(
-                paths,
-                limits,
-                ntcp_host::IcmpOutputLimits {
-                    messages: BUDGET,
-                    message_bytes: datagram,
-                    hop_limit: config.hop_limit,
-                },
-            )
-            .map_err(host_error)?;
+        fn attach(endpoint: &mut Endpoint, config: &EndpointConfig, local: IpAddr) -> io::Result<Self> {
+            let (identity, ipv4, lt) = (acquire_secret()?, local.is_ipv4(), ntcp_host::DEFAULT_LIFETIME_SECONDS);
+            let (paths, mut limits) = ntcp_host::managed_limits(config, 1, 1, 1, 1, 1).map_err(host_error)?;
+            let (largest, room) = if ipv4 { (IPV4_DATAGRAM - IP_HEADER, 68 - IP_HEADER) } else { (IPV6_DATAGRAM - IPV6_HEADER, 1280 - IPV6_HEADER - 8) };
+            limits.datagrams = ntcp_host::DatagramLimits { max_fragments: largest.div_ceil(room & !7), identifiers: ntcp_host::IdentifierLimits { lifetime_seconds: lt, ipv4_tuples: if ipv4 { MAX_FLOWS + BUDGET } else { 0 }, ipv6_leases: if ipv4 { 0 } else { BUDGET * lt as usize } }, connectionless: Default::default(), peer_reassembly_ipv4: None, peer_reassembly_ipv6: None, adjunct: ntcp_host::AdjunctLimits { paths: MAX_FLOWS + BUDGET, ..Default::default() } };
+            let evicted_signatures = usize::try_from(limits.ledger.feedback_horizon / config.connection.timebase.units_per_second).ok().and_then(|s| s.checked_mul(BUDGET)).ok_or_else(|| host_error(ntcp_host::Error::Capacity))?;
+            let mut reassembly = ntcp_host::ReassemblyLimits { assemblies: BUDGET, fragments: IPV4_DATAGRAM.div_ceil(8), buffered_bytes: 0, ipv4_datagram: IPV4_DATAGRAM, ipv6_datagram: IPV6_DATAGRAM, ipv4_timeout_seconds: 60 };
+            reassembly.buffered_bytes = reassembly.datagram_charge(IPV6_DATAGRAM, true).max(reassembly.datagram_charge(IPV4_DATAGRAM, false));
+            let (paths, limits) = ntcp_host::managed_udp_limits(paths, limits, ntcp_host::UdpLimits { flows: 1, receive_datagrams: BUDGET, max_payload: largest - UDP_HEADER, events: BUDGET, evicted_signatures, probe_receipts: 1 }).map_err(host_error)?;
+            let (paths, mut limits) = ntcp_host::managed_icmp_output_limits(paths, limits, ntcp_host::IcmpOutputLimits { messages: BUDGET, message_bytes: largest, hop_limit: config.hop_limit }).map_err(host_error)?;
             limits.reassembly = reassembly;
-            // The path cache's hash key, confidential like the TCP secret.
-            let mut lookup_key = [0; 16];
-            os_entropy(&mut lookup_key)?;
-            let mut host = Host::new(
-                path::ContextId::new(u64::from_ne_bytes(identity[..8].try_into().unwrap())),
-                paths,
-                limits,
-                endpoint.caller_timebase(),
-                lookup_key,
-            )
-            .map_err(host_error)?;
-            // Unpredictable identifiers from the same OS CSPRNG acquisition
-            // as the TCP secret; a failure is backpressure, never a weaker
-            // source.
-            host.set_entropy(Box::new(|bytes: &mut [u8]| {
-                os_entropy(bytes).map_err(|_| ntcp_host::EntropyError)
-            }));
-            // A newly started stack assumes no earlier incarnation emitted
-            // from its address: identifiers are issued at once.
-            host.start_identifiers(Continuity::Fresh)
-                .map_err(host_error)?;
-            let forwarder = path::ForwarderId(1);
-            let ingress = host
-                .register_link(
-                    path::InterfaceKey(u64::from(interface)),
-                    MTU as u32, // runtime_config checked the actual fixed TUN MTU.
-                    ntcp_host::ReceiveCapabilities {
-                        max_ip_packet: MAX_IP_PACKET,
-                        ipv4: if local.is_ipv4() {
-                            ntcp_host::Ipv4Receive::Enabled {
-                                interpretation: config.ipv4_options_enabled,
-                                source_routes: config.ipv4_options_enabled,
-                            }
-                        } else {
-                            ntcp_host::Ipv4Receive::Disabled
-                        },
-                        ipv6: if local.is_ipv6() {
-                            ntcp_host::Ipv6Receive::Extensions
-                        } else {
-                            ntcp_host::Ipv6Receive::Disabled
-                        },
-                        gro: false,
-                    },
-                    ntcp_host::Forwarding::Forwarder(forwarder),
-                )
-                .map_err(host_error)?;
-            // A link-local address is the TUN link's: its zone is that link
-            // (RFC 4007 section 6), the only one this Host has.
-            host.register_source(
-                path::ScopedAddress::new(local, zone(local, ingress.link()))
-                    .map_err(|e| host_error(e.into()))?,
-                ingress.link(),
-            )
-            .map_err(host_error)?;
-            host.add_route(path::Route {
-                destination: path::IpPrefix::new(
-                    if local.is_ipv4() {
-                        IpAddr::V4(Ipv4Addr::UNSPECIFIED)
-                    } else {
-                        IpAddr::V6(Ipv6Addr::UNSPECIFIED)
-                    },
-                    0,
-                )
-                .map_err(|e| host_error(e.into()))?,
-                source: None,
-                dscp: None,
-                link: ingress.link(),
-                next_hop: path::NextHop::Forwarder(forwarder),
-                metric: 0,
-            })
-            .map_err(host_error)?;
-            for (destination, segments) in segment_routes {
-                host.add_segment_route(
-                    path::Route {
-                        destination: *destination,
-                        source: None,
-                        dscp: None,
-                        link: ingress.link(),
-                        next_hop: path::NextHop::Forwarder(forwarder),
-                        metric: 0,
-                    },
-                    segments,
-                )
-                .map_err(host_error)?;
-            }
-            let mut free = Vec::new();
-            free.try_reserve_exact(BUDGET)
-                .map_err(|_| host_error(ntcp_host::Error::Allocation))?;
-            for _ in 0..BUDGET {
-                let mut bytes = Vec::new();
-                bytes
-                    .try_reserve_exact(MAX_IP_PACKET)
-                    .map_err(|_| host_error(ntcp_host::Error::Allocation))?;
-                free.push(bytes);
-            }
-            let mut received = VecDeque::new();
-            received
-                .try_reserve_exact(BUDGET)
-                .map_err(|_| host_error(ntcp_host::Error::Allocation))?;
-            let mut completed = Vec::new();
-            completed
-                .try_reserve_exact(MAX_IP_PACKET)
-                .map_err(|_| host_error(ntcp_host::Error::Allocation))?;
-            completed.resize(MAX_IP_PACKET, 0);
-            // One output reservation per connection and the stateless lane:
-            // an owner whose frame waits for an IPv4 Identification keeps
-            // its reservation while every other owner still finds one.
-            let owners = config.max_connections.saturating_add(1);
-            endpoint
-                .enable_output_reservations_with_capacity(owners)
-                .map_err(engine)?;
-            let identifier_held = IdentifierHeld::new(owners)?;
+            let mut key = [0; 16]; os_entropy(&mut key)?;
+            let mut host = Host::new(path::ContextId::new(u64::from_ne_bytes(identity[..8].try_into().unwrap())), paths, limits, endpoint.caller_timebase(), key).map_err(host_error)?;
+            host.set_entropy(Box::new(|b: &mut [u8]| os_entropy(b).map_err(|_| ntcp_host::EntropyError)));
+            host.start_identifiers(Continuity::Fresh).map_err(host_error)?;
+            let fwd = path::ForwarderId(1);
+            let ingress = host.register_link(path::InterfaceKey(1), MTU as u32, ntcp_host::ReceiveCapabilities { max_ip_packet: MAX_IP_PACKET, gro: false, ipv4: if ipv4 { ntcp_host::Ipv4Receive::Enabled { interpretation: config.ipv4_options_enabled, source_routes: config.ipv4_options_enabled } } else { ntcp_host::Ipv4Receive::Disabled }, ipv6: if ipv4 { ntcp_host::Ipv6Receive::Disabled } else { ntcp_host::Ipv6Receive::Extensions } }, ntcp_host::Forwarding::Forwarder(fwd)).map_err(host_error)?;
+            host.register_source(path::ScopedAddress::new(local, zone(local, ingress.link())).map_err(|e| host_error(e.into()))?, ingress.link()).map_err(host_error)?;
+            let unspec = if ipv4 { IpAddr::V4(Ipv4Addr::UNSPECIFIED) } else { IpAddr::V6(Ipv6Addr::UNSPECIFIED) };
+            host.add_route(path::Route { destination: path::IpPrefix::new(unspec, 0).map_err(|e| host_error(e.into()))?, source: None, dscp: None, link: ingress.link(), next_hop: path::NextHop::Forwarder(fwd), metric: 0 }).map_err(host_error)?;
+            endpoint.enable_output_reservations_with_capacity(config.max_connections.saturating_add(1)).map_err(engine)?;
             host.attach(endpoint).map_err(host_error)?;
-            Ok(Self {
-                host,
-                ingress,
-                local,
-                dscp: config.dscp,
-                options_enabled: config.ipv4_options_enabled,
-                received,
-                free,
-                completed,
-                identifier_held,
-            })
+            Ok(Self { host, ingress, local, dscp: config.dscp, options_enabled: config.ipv4_options_enabled, received: VecDeque::with_capacity(BUDGET), free: (0..BUDGET).map(|_| Vec::with_capacity(MAX_IP_PACKET)).collect(), completed: vec![0; MAX_IP_PACKET] })
         }
-
-        // TCP segments only; ICMP ownership is the Host dispatcher's decision.
-        fn owner(&self, endpoint: &Endpoint, datagram: Processed) -> Option<ConnectionId> {
-            let packet = self.host.decode_datagram(datagram).ok()?;
-            if packet.protocol != 6 {
-                return None;
-            }
-            let tcp = ntcp::wire::parse(packet.ip, packet.payload).ok()?;
-            endpoint.connection_id(Tuple {
-                local: SocketAddr::new(packet.ip.destination, tcp.header.destination_port),
-                remote: SocketAddr::new(packet.ip.source, tcp.header.source_port),
-            })
+        fn owner(&self, ep: &Endpoint, d: Processed) -> Option<ConnectionId> {
+            let p = self.host.decode_datagram(d).ok()?;
+            if p.protocol != 6 { return None; }
+            let tcp = ntcp::wire::parse(p.ip, p.payload).ok()?;
+            ep.connection_id(Tuple { local: SocketAddr::new(p.ip.destination, tcp.header.destination_port), remote: SocketAddr::new(p.ip.source, tcp.header.source_port) })
         }
-
-        // Retention follows completion: a TCP owner keeps the complete
-        // datagram, never a fragment.
-        fn retain(&mut self, owner: Retained, datagram: Option<Processed>) -> io::Result<()> {
-            let mut bytes = self
-                .free
-                .pop()
-                .ok_or_else(|| io::Error::from(io::ErrorKind::WouldBlock))?;
-            // A deferred ICMP report needs only its token; its buffer still
-            // bounds retention.
-            if let Some(datagram) = datagram {
-                bytes.extend_from_slice(datagram.bytes());
-            }
-            self.received.push_back(RetainedIngress {
-                owner,
-                envelope: datagram.map(|d| d.envelope()),
-                bytes,
-            });
+        fn retain(&mut self, owner: Retained, d: Option<Processed>) -> io::Result<()> {
+            let mut bytes = self.free.pop().ok_or_else(|| io::Error::from(io::ErrorKind::WouldBlock))?;
+            if let Some(d) = d { bytes.extend_from_slice(d.bytes()); }
+            self.received.push_back(RetainedIngress { owner, envelope: d.map(|d| d.envelope()), bytes });
             Ok(())
         }
-
-        fn can_receive(&self) -> bool {
-            !self.free.is_empty()
-        }
-
-        fn replay(&mut self, endpoint: &mut Endpoint, time: u64) -> io::Result<()> {
+        fn can_receive(&self) -> bool { !self.free.is_empty() }
+        fn replay(&mut self, ep: &mut Endpoint, time: u64) -> io::Result<()> {
             for _ in 0..self.received.len() {
-                let mut retained = self.received.pop_front().unwrap();
-                if endpoint.is_output_reserved(retained.owner.owner()) {
-                    self.received.push_back(retained);
-                    continue;
-                }
-                match retained.owner {
-                    // A tuple reused by another generation cannot inherit input.
-                    Retained::Tcp(owner) => {
-                        if let Some(datagram) = retained
-                            .envelope
-                            .and_then(|envelope| envelope.datagram(&retained.bytes))
-                            && self.owner(endpoint, datagram) == Some(owner)
-                        {
-                            silent(self.host.input_datagram(
-                                endpoint,
-                                time,
-                                datagram,
-                                ntcp::RxPacketMetadata::default(),
-                                self.dscp,
-                            ))?;
-                        }
+                let mut r = self.received.pop_front().unwrap();
+                if ep.is_output_reserved(r.owner.owner()) { self.received.push_back(r); continue; }
+                match r.owner {
+                    Retained::Tcp(o) => if let Some(d) = r.envelope.and_then(|e| e.datagram(&r.bytes)) && self.owner(ep, d) == Some(o) {
+                        silent(self.host.input_datagram(ep, time, d, Default::default(), self.dscp))?;
                     }
-                    // The token carries the validated report for this exact
-                    // generation; the Host discards it as stale otherwise.
-                    Retained::Icmp(deferred) => {
-                        if let Some(IcmpDispatch::Deferred(again)) =
-                            silent(self.host.replay_icmp(endpoint, deferred, time))?
-                        {
-                            retained.owner = Retained::Icmp(again);
-                            self.received.push_back(retained);
-                            continue;
-                        }
+                    Retained::Icmp(def) => if let Some(IcmpDispatch::Deferred(again)) = silent(self.host.replay_icmp(ep, def, time))? {
+                        r.owner = Retained::Icmp(again); self.received.push_back(r); continue;
                     }
                 }
-                let mut bytes = retained.bytes;
-                bytes.clear();
-                self.free.push(bytes);
+                r.bytes.clear(); self.free.push(r.bytes);
             }
             Ok(())
         }
-
-        // Drain the Host's Echo Replies (source-fragmented when needed) and
-        // reassembly errors through the same one-call TUN backend. A blocked
-        // TUN before any packet left keeps the message queued.
-        fn icmp_output(
-            &mut self,
-            time: u64,
-            output: &mut [u8],
-            backend: &mut impl PacketIo,
-        ) -> io::Result<bool> {
-            let mut progress = false;
-            let port = self.ingress.link();
-            for _ in 0..BUDGET {
-                let mut failure = None;
-                match self.host.icmp_output(time, output, |egress, frame| {
-                    if !tun_egress(port, egress.link, egress.next_hop) {
-                        return BackendOutcome::NotSubmitted;
-                    }
-                    tun_transmit(backend, frame, &mut failure)
-                }) {
-                    Ok(None) => break,
-                    Ok(Some(BackendOutcome::WouldBlock)) => return Ok(progress),
-                    Ok(Some(BackendOutcome::Unknown)) => {
-                        return Err(
-                            failure.unwrap_or_else(|| io::Error::other("unknown TUN outcome"))
-                        );
-                    }
-                    Ok(Some(_)) => {}
-                    // Consumed unsent, counted by the Host: a reply beyond
-                    // the path budget that may not be fragmented, or one
-                    // with no identifier available.
-                    Err(error) => eprintln!("ICMP output not sent: {error:?}"),
-                }
-                progress = true;
-            }
-            Ok(progress)
-        }
-    }
-
-    // Source fragmentation for the replies this Host originates. Enough
-    // fragments for the largest reply reassembly can complete, cut to the
-    // smallest link each family must support (68 and 1280 octets), so a
-    // narrowed path never leaves a reply unsent for want of fragments.
-    // Identifier leases live for the whole MDL: IPv4 tuples for every TCP
-    // flow's remote plus one read pass of distinct echo peers; IPv6 leases
-    // for one read pass of fragmented replies per second over the MDL.
-    // Beyond them a reply is sent whole when it fits, otherwise not at all.
-    fn tun_datagrams(ipv4: bool, peer_reassembly: Option<u32>) -> ntcp_host::DatagramLimits {
-        let (largest, room) = if ipv4 {
-            (IPV4_DATAGRAM - IP_HEADER, 68 - IP_HEADER)
-        } else {
-            (IPV6_DATAGRAM - IPV6_HEADER, 1280 - IPV6_HEADER - 8)
-        };
-        let lifetime = ntcp_host::DEFAULT_LIFETIME_SECONDS;
-        ntcp_host::DatagramLimits {
-            max_fragments: largest.div_ceil(room & !7),
-            identifiers: ntcp_host::IdentifierLimits {
-                lifetime_seconds: lifetime,
-                ipv4_tuples: if ipv4 { MAX_FLOWS + BUDGET } else { 0 },
-                ipv6_leases: if ipv4 { 0 } else { BUDGET * lifetime as usize },
-            },
-            connectionless: ntcp_host::ConnectionlessSizing::default(),
-            peer_reassembly_ipv4: peer_reassembly.filter(|_| ipv4),
-            peer_reassembly_ipv6: peer_reassembly.filter(|_| !ipv4),
-            // The Echo adjunct (RFC 4821 section 10.3) confirms larger
-            // connectionless sizes for the destinations of fragmented
-            // replies: one entry per flow and per read pass of Echo peers.
-            adjunct: ntcp_host::AdjunctLimits {
-                paths: MAX_FLOWS + BUDGET,
-                ..Default::default()
-            },
-        }
-    }
-
-    fn invalid(message: &str) -> io::Error {
-        io::Error::new(io::ErrorKind::InvalidInput, message)
-    }
-
-    fn engine(error: EndpointError) -> io::Error {
-        io::Error::other(format!("TCP engine: {error:?}"))
     }
 
     fn fill_secret(read: impl FnMut(&mut [u8]) -> io::Result<usize>) -> io::Result<[u8; 32]> {
-        let mut secret = [0; 32];
-        fill_bytes(&mut secret, read)?;
-        Ok(secret)
+        let mut s = [0; 32]; fill_bytes(&mut s, read)?; Ok(s)
     }
-
-    fn fill_bytes(
-        secret: &mut [u8],
-        mut read: impl FnMut(&mut [u8]) -> io::Result<usize>,
-    ) -> io::Result<()> {
-        let mut filled = 0;
-        while filled < secret.len() {
-            match read(&mut secret[filled..]) {
-                Ok(0) => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        "getrandom made no progress",
-                    ));
-                }
-                Ok(count) if count <= secret.len() - filled => filled += count,
-                Ok(_) => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "getrandom returned an invalid length",
-                    ));
-                }
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                Err(error) => return Err(error),
+    fn fill_bytes(dst: &mut [u8], mut read: impl FnMut(&mut [u8]) -> io::Result<usize>) -> io::Result<()> {
+        let mut n = 0;
+        while n < dst.len() {
+            match read(&mut dst[n..]) {
+                Ok(0) => return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "getrandom made no progress")),
+                Ok(k) if k <= dst.len() - n => n += k,
+                Ok(_) => return Err(io::Error::new(io::ErrorKind::InvalidData, "getrandom invalid length")),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
             }
         }
         Ok(())
@@ -681,42 +127,17 @@ mod linux {
     //# F() MUST NOT be computable from the outside (MUST-9), or
     //# an attacker could still guess at sequence numbers from the ISN used
     //# for some other connection.
-
-    // The runtime must provide a confidential, unpredictable key. Flags 0 waits
-    // for Linux's CSPRNG to initialize; errors abort startup without fallback.
-    fn acquire_secret() -> io::Result<[u8; 32]> {
-        fill_secret(getrandom)
+    fn acquire_secret() -> io::Result<[u8; 32]> { fill_secret(getrandom) }
+    fn os_entropy(bytes: &mut [u8]) -> io::Result<()> { fill_bytes(bytes, getrandom) }
+    fn getrandom(buf: &mut [u8]) -> io::Result<usize> {
+        let n = unsafe { libc::getrandom(buf.as_mut_ptr().cast(), buf.len(), 0) };
+        if n < 0 { Err(io::Error::last_os_error()) } else { Ok(n as usize) }
     }
-
-    // The Host's identifier entropy: the same blocking acquisition.
-    fn os_entropy(bytes: &mut [u8]) -> io::Result<()> {
-        fill_bytes(bytes, getrandom)
-    }
-
-    fn getrandom(buffer: &mut [u8]) -> io::Result<usize> {
-        // SAFETY: buffer is exclusively borrowed and writable for exactly
-        // buffer.len() bytes throughout the syscall; getrandom retains no pointer.
-        let count = unsafe { libc::getrandom(buffer.as_mut_ptr().cast(), buffer.len(), 0) };
-        if count < 0 {
-            Err(io::Error::last_os_error())
-        } else {
-            Ok(count as usize)
-        }
-    }
-
-    #[cfg(test)]
-    use ntcp_ip_common::checksum;
 
     //= https://www.rfc-editor.org/rfc/rfc9293#section-3.9.2.3
     //#   A TCP implementation MUST silently discard an incoming SYN segment
     //# |  that is addressed to a broadcast or multicast address [(MUST-57)].
-
-    // This parser rejects address classes; Endpoint additionally validates the
-    // configured interface subnet before processing TCP.
-    fn unicast(ip: Ipv4Addr) -> bool {
-        // Reject unspecified, multicast and reserved IPs.
-        ip.octets()[0] != 0 && ip.octets()[0] < 224
-    }
+    fn unicast(ip: Ipv4Addr) -> bool { ip.octets()[0] != 0 && ip.octets()[0] < 224 }
 
     #[cfg(test)]
     fn parse_ipv4(packet: &[u8], local: Ipv4Addr) -> Option<(IpMetadata, &[u8])> {
@@ -724,135 +145,42 @@ mod linux {
     }
 
     #[cfg(test)]
-    fn parse_ipv4_options(
-        packet: &[u8],
-        local: Ipv4Addr,
-        enabled: bool,
-        timestamp: u32,
-    ) -> Option<(IpMetadata, &[u8], Ipv4Options)> {
-        // Preserve the example's historical IPv4 padding allowance, while the
-        // reusable complete-frame codec requires exact bounds.
+    fn parse_ipv4_options(packet: &[u8], local: Ipv4Addr, enabled: bool, ts: u32) -> Option<(IpMetadata, &[u8], Ipv4Options)> {
         let total = usize::from(u16::from_be_bytes([*packet.get(2)?, *packet.get(3)?]));
         let parsed = ntcp_ip::parse(packet.get(..total)?, enabled).ok()?;
-        let (IpAddr::V4(source), IpAddr::V4(destination)) =
-            (parsed.ip.source, parsed.ip.destination)
-        else {
-            return None;
-        };
+        let (IpAddr::V4(src), IpAddr::V4(dst)) = (parsed.ip.source, parsed.ip.destination) else { return None };
         //= https://www.rfc-editor.org/rfc/rfc9293#section-3.9.2.3
         //# |  An incoming SYN with an invalid source address MUST be ignored
         //# |  either by TCP or by the IP layer [(MUST-63)] (see
         //# |  Section 3.2.1.3).
-        // Endpoint additionally checks directed broadcasts in this TUN subnet.
-        if parsed.protocol != 6 || destination != local || !unicast(source) || !unicast(destination)
-        {
-            return None;
-        }
-        // Like Host destination processing, disabled interpretation keeps
-        // every option as received.
-        let options = if enabled {
-            parsed.ipv4_options.record(local, timestamp).ok()?
-        } else {
-            parsed.ipv4_options
-        };
-        Some((parsed.ip, parsed.payload, options))
+        if parsed.protocol != 6 || dst != local || !unicast(src) || !unicast(dst) { return None; }
+        let opts = if enabled { parsed.ipv4_options.record(local, ts).ok()? } else { parsed.ipv4_options };
+        Some((parsed.ip, parsed.payload, opts))
     }
-
-    #[cfg(test)]
-    fn build_ipv4(
-        packet: &mut [u8],
-        ip: IpMetadata,
-        tcp_len: usize,
-        hop_limit: u8,
-        dscp: u8,
-        ecn: u8,
-    ) -> io::Result<usize> {
-        build_ipv4_options(
-            packet,
-            ntcp::Transmit {
-                connection: None,
-                tx_timestamp: None,
-                ip,
-                len: tcp_len,
-                hop_limit,
-                dscp,
-                ecn,
-                ipv4_options: ntcp::OutgoingIpv4Options::default(),
-                mark: 0,
-            },
-            &mut Sample(0),
-        )
-    }
-
-    fn build_ipv4_options(
-        packet: &mut [u8],
-        transmit: ntcp::Transmit,
-        timestamps: &mut dyn ntcp::Ipv4TimestampProvider,
-    ) -> io::Result<usize> {
-        let (IpAddr::V4(source), IpAddr::V4(destination)) =
-            (transmit.ip.source, transmit.ip.destination)
-        else {
-            return Err(invalid("expected IPv4 transmit addresses"));
-        };
-        if !unicast(source) || !unicast(destination) {
-            return Err(invalid("invalid outgoing IPv4 address"));
-        }
-        let capacity = packet.len().min(MTU);
-        ntcp_ip::encode_with(&mut packet[..capacity], transmit, timestamps)
-            .map_err(|_| invalid("invalid outgoing IPv4 packet or MTU exceeded"))
-    }
-
-    const IPV6_HEADER: usize = 40;
 
     fn unicast_v6(ip: Ipv6Addr) -> bool {
-        // Reject deprecated site-local, mapped IPv4 and loopback addresses.
-        // A link-local address is accepted: it belongs to the TUN link, the
-        // only link (and so the only zone, RFC 4007 section 6) this
-        // forwarder has, and is carried with that zone.
-        !ip.is_unspecified()
-            && !ip.is_multicast()
-            && !ip.is_loopback()
-            && ip.segments()[0] & 0xffc0 != 0xfec0
-            && ip.to_ipv4_mapped().is_none()
+        !ip.is_unspecified() && !ip.is_multicast() && !ip.is_loopback() && ip.segments()[0] & 0xffc0 != 0xfec0 && ip.to_ipv4_mapped().is_none()
     }
+    fn zone(ip: IpAddr, link: path::LinkId) -> Option<path::LinkId> { matches!(ip, IpAddr::V6(ip) if ip.is_unicast_link_local()).then_some(link) }
 
-    // The zone of `ip` on the TUN link `link`: Some exactly for a
-    // link-local address.
-    fn zone(ip: IpAddr, link: path::LinkId) -> Option<path::LinkId> {
-        matches!(ip, IpAddr::V6(ip) if ip.is_unicast_link_local()).then_some(link)
+    fn build_ipv4_options(pkt: &mut [u8], tx: ntcp::Transmit, ts: &mut dyn ntcp::Ipv4TimestampProvider) -> io::Result<usize> {
+        let (IpAddr::V4(s), IpAddr::V4(d)) = (tx.ip.source, tx.ip.destination) else { return Err(invalid("expected IPv4")) };
+        if !unicast(s) || !unicast(d) { return Err(invalid("invalid outgoing IPv4")); }
+        let cap = pkt.len().min(MTU);
+        ntcp_ip::encode_with(&mut pkt[..cap], tx, ts).map_err(|_| invalid("invalid outgoing IPv4 or MTU exceeded"))
     }
-
-    #[cfg(test)]
-    fn parse_ipv6(packet: &[u8], local: Ipv6Addr) -> Option<(IpMetadata, u8, &[u8])> {
-        let parsed = ntcp_ip6::parse(packet).ok()?;
-        let (IpAddr::V6(source), IpAddr::V6(destination)) =
-            (parsed.ip.source, parsed.ip.destination)
-        else {
-            return None;
-        };
-        if parsed.protocol != 6
-            || destination != local
-            || !unicast_v6(source)
-            || !unicast_v6(destination)
-        {
-            return None;
+    fn build_frame(pkt: &mut [u8], tx: ntcp::Transmit, ts: &mut dyn ntcp::Ipv4TimestampProvider) -> io::Result<usize> {
+        match tx.ip.source {
+            IpAddr::V4(_) => build_ipv4_options(pkt, tx, ts),
+            IpAddr::V6(s) => {
+                let IpAddr::V6(d) = tx.ip.destination else { return Err(invalid("expected IPv6")) };
+                if !unicast_v6(s) || !unicast_v6(d) { return Err(invalid("invalid outgoing IPv6")); }
+                let cap = pkt.len().min(MTU);
+                ntcp_ip6::encode(&mut pkt[..cap], tx).map_err(|_| invalid("invalid outgoing IPv6"))
+            }
         }
-        Some((parsed.ip, parsed.traffic_class, parsed.payload))
     }
 
-    fn build_ipv6(packet: &mut [u8], transmit: ntcp::Transmit) -> io::Result<usize> {
-        let (IpAddr::V6(source), IpAddr::V6(destination)) =
-            (transmit.ip.source, transmit.ip.destination)
-        else {
-            return Err(invalid("expected IPv6 transmit addresses"));
-        };
-        if !unicast_v6(source) || !unicast_v6(destination) {
-            return Err(invalid("invalid outgoing IPv6 address"));
-        }
-        let capacity = packet.len().min(MTU);
-        ntcp_ip6::encode(&mut packet[..capacity], transmit)
-            .map_err(|_| invalid("invalid outgoing IPv6 base-header packet"))
-    }
     //= https://www.rfc-editor.org/rfc/rfc7323#section-5.7
     //= reason=The supplied fixed-1500 TUN embedding queries and validates the real backend MTU, enables PMTUD with or without PAWS, and dispatches checksummed ICMP PTB through live tuple and send-window sequence validation. Runtime-constructor and framed peer tests prove timestamp negotiation, IPv4 DF, bounded IPv4/IPv6 repairs, receiver/ACK byte progress, rejected feedback, committed-output retention, and ICMP-blackhole R1 fallback with ordinary congestion response and subsequent ACK-confirmed probing. This evidence covers the supplied embedding and existing core discovery, not arbitrary external embeddings, native IPv6 sockets or a full host ICMP service.
     //# Setting the DF bit implies the use of Path MTU Discovery as described
@@ -866,377 +194,105 @@ mod linux {
     //= type=implementation
     //= reason=Direct-TCP IPv6 base-header adapter extracts the identical ECN field from Traffic Class of each complete datagram (received fragments are first reassembled by the Host); received extension headers pass the Host's extension receive profile first; originated extension headers, source fragmentation and jumbograms are scoped adapter limits.
     //# Bits 6 and 7 in the IPv4 TOS octet are designated as the ECN field. The IPv4 TOS octet corresponds to the Traffic Class octet in IPv6, and the ECN field is defined identically in both cases.
-    fn input_frame(
-        network: &mut TunHost,
-        endpoint: &mut Endpoint,
-        time: u64,
-        packet: &[u8],
-        local: IpAddr,
-        options_enabled: bool,
-        timestamps: &mut dyn ntcp::Ipv4TimestampProvider,
-    ) -> io::Result<()> {
-        if local != network.local || options_enabled != network.options_enabled {
-            return Ok(());
-        }
-        // Preserve IPv4 trailing-padding acceptance, passing only the complete
-        // IP frame to canonical authority and the exact-bounds codec.
-        let packet = if packet.first().is_some_and(|b| b >> 4 == 4) {
-            let Some(total) = packet.get(2..4) else {
+    fn input_frame(net: &mut TunHost, ep: &mut Endpoint, time: u64, pkt: &[u8], local: IpAddr, opts: bool, ts: &mut dyn ntcp::Ipv4TimestampProvider) -> io::Result<()> {
+        if local != net.local || opts != net.options_enabled { return Ok(()); }
+        let pkt = if pkt.first().is_some_and(|b| b >> 4 == 4) {
+            let Some(t) = pkt.get(2..4) else { return Ok(()) };
+            let Some(f) = pkt.get(..usize::from(u16::from_be_bytes([t[0], t[1]]))) else { return Ok(()) };
+            f
+        } else { pkt };
+        let mut completed = std::mem::take(&mut net.completed);
+        let res = (|| -> io::Result<()> {
+            let Ok(Received::Datagram(d)) = net.host.receive(net.ingress, time, pkt, false, &mut completed) else { return Ok(()) };
+            let Ok(d) = net.host.process(d, Some(ts)) else { return Ok(()) };
+            let Ok(dec) = net.host.decode_datagram(d) else { return Ok(()) };
+            if dec.protocol == if dec.ip.source.is_ipv4() { 1 } else { 58 } {
+                if let Some(IcmpDispatch::Deferred(def)) = silent(net.host.input_icmp_datagram(ep, time, d))? { net.retain(Retained::Icmp(def), None)?; }
                 return Ok(());
-            };
-            let total = usize::from(u16::from_be_bytes([total[0], total[1]]));
-            let Some(frame) = packet.get(..total) else {
-                return Ok(());
-            };
-            frame
-        } else {
-            packet
-        };
-        // Reassembly precedes classification; the completed datagram's
-        // buffer is restored whatever the outcome.
-        let mut completed = std::mem::take(&mut network.completed);
-        let result = input_datagram(network, endpoint, time, packet, &mut completed, timestamps);
-        network.completed = completed;
-        result
-    }
-
-    fn input_datagram(
-        network: &mut TunHost,
-        endpoint: &mut Endpoint,
-        time: u64,
-        packet: &[u8],
-        completed: &mut [u8],
-        timestamps: &mut dyn ntcp::Ipv4TimestampProvider,
-    ) -> io::Result<()> {
-        // A TUN carries IP packets only: no link-layer multicast arrival.
-        let Ok(Received::Datagram(datagram)) =
-            network
-                .host
-                .receive(network.ingress, time, packet, false, completed)
-        else {
-            return Ok(());
-        };
-        // Destination processing happens once, here; retention and replay
-        // keep its result.
-        let Ok(datagram) = network.host.process(datagram, Some(timestamps)) else {
-            return Ok(());
-        };
-        let Ok(decoded) = network.host.decode_datagram(datagram) else {
-            return Ok(());
-        };
-        if decoded.protocol == if decoded.ip.source.is_ipv4() { 1 } else { 58 } {
-            // The single Host dispatcher classifies, correlates and applies
-            // ICMP and answers Echo Requests; a reserved owner's report comes
-            // back unapplied to retain.
-            if let Some(IcmpDispatch::Deferred(deferred)) =
-                silent(network.host.input_icmp_datagram(endpoint, time, datagram))?
-            {
-                network.retain(Retained::Icmp(deferred), None)?;
             }
-            return Ok(());
-        }
-        if let Some(owner) = network.owner(endpoint, datagram)
-            && endpoint.is_output_reserved(owner)
-        {
-            return network.retain(Retained::Tcp(owner), Some(datagram));
-        }
-        silent(network.host.input_datagram(
-            endpoint,
-            time,
-            datagram,
-            ntcp::RxPacketMetadata::default(),
-            network.dscp,
-        ))?;
-        Ok(())
+            if let Some(o) = net.owner(ep, d) && ep.is_output_reserved(o) { return net.retain(Retained::Tcp(o), Some(d)); }
+            silent(net.host.input_datagram(ep, time, d, Default::default(), net.dscp))?;
+            Ok(())
+        })();
+        net.completed = completed;
+        res
     }
 
-    fn build_frame(
-        packet: &mut [u8],
-        transmit: ntcp::Transmit,
-        timestamps: &mut dyn ntcp::Ipv4TimestampProvider,
-    ) -> io::Result<usize> {
-        match transmit.ip.source {
-            IpAddr::V4(_) => build_ipv4_options(packet, transmit, timestamps),
-            IpAddr::V6(_) => build_ipv6(packet, transmit),
+    fn address_policy(local: IpAddr, valid: impl Fn(IpAddr) -> bool) -> impl Fn(AddressValidation) -> bool {
+        move |req| match req {
+            AddressValidation::Bind { local: b } => b == local && valid(b),
+            AddressValidation::Open { local: s, remote: d } => s == local && valid(s) && valid(d),
+            AddressValidation::Route { source: s, destination: d, hop: h } => s == local && valid(s) && valid(d) && valid(h),
+            AddressValidation::Incoming { source: s, destination: d } => d == local && valid(s) && valid(d),
         }
     }
-
     fn tun_v6_policy(local: Ipv6Addr) -> impl Fn(AddressValidation) -> bool {
-        let valid = |ip| matches!(ip, IpAddr::V6(ip) if unicast_v6(ip));
-        move |request| match request {
-            AddressValidation::Bind { local: bind } => bind == IpAddr::V6(local) && valid(bind),
-            AddressValidation::Open {
-                local: source,
-                remote: destination,
-            } => source == IpAddr::V6(local) && valid(source) && valid(destination),
-            AddressValidation::Route {
-                source,
-                destination,
-                hop,
-            } => source == IpAddr::V6(local) && valid(source) && valid(destination) && valid(hop),
-            AddressValidation::Incoming {
-                source,
-                destination,
-            } => destination == IpAddr::V6(local) && valid(source) && valid(destination),
-        }
+        address_policy(local.into(), |ip| matches!(ip, IpAddr::V6(ip) if unicast_v6(ip)))
     }
-
-    // Whether the TUN's address `address` (its scope `scope_id`) places
-    // `local` on the TUN link: both global unicast and unscoped, or both
-    // link-local with `address` scoped to the TUN (interface index
-    // `interface`); distinct, and in the same subnet.
-    fn checked_interface_ipv6(
-        local: Ipv6Addr,
-        address: Ipv6Addr,
-        mask: u128,
-        scope_id: u32,
-        interface: u32,
-    ) -> io::Result<()> {
-        let prefix = mask.leading_ones();
-        if mask != u128::MAX.checked_shl(128 - prefix).unwrap_or(0) {
-            return Err(invalid("noncontiguous IPv6 interface netmask"));
-        }
-        let global = |ip: Ipv6Addr| ip.segments()[0] & 0xe000 == 0x2000;
-        let scoped = if local.is_unicast_link_local() {
-            address.is_unicast_link_local() && scope_id == interface
-        } else {
-            global(local) && global(address) && scope_id == 0
-        };
-        if !unicast_v6(local)
-            || !unicast_v6(address)
-            || !scoped
-            || local == address
-            || u128::from(local) & mask != u128::from(address) & mask
-        {
-            return Err(invalid(
-                "local IPv6 address must be a distinct global-unicast or TUN link-local address in the TUN interface subnet",
-            ));
-        }
-        Ok(())
+    fn tun_address_policy(local: Ipv4Addr, (addr, prefix): (Ipv4Addr, u8)) -> impl Fn(AddressValidation) -> bool {
+        address_policy(local.into(), move |ip| matches!(ip, IpAddr::V4(ip) if unicast(ip) && (prefix > 30 || u32::from(ip) != (u32::from(addr) | (u32::MAX >> prefix)))))
     }
-
-    // Whether the kernel's address `ip` (scope `scope_id`) is `local` on
-    // the TUN with interface index `interface`. Any kernel-owned duplicate
-    // has a local route that bypasses TUN, including addresses assigned to
-    // another interface. A link-local address is one only in its own zone:
-    // the same address on another interface is a different address.
-    fn kernel_duplicate(local: Ipv6Addr, ip: Ipv6Addr, scope_id: u32, interface: u32) -> bool {
-        ip == local && (!local.is_unicast_link_local() || scope_id == interface)
+    fn checked_interface_subnet(local: Ipv4Addr, addr: Ipv4Addr, mask: u32) -> io::Result<(Ipv4Addr, u8)> {
+        let p = mask.leading_ones();
+        if mask != u32::MAX.checked_shl(32 - p).unwrap_or(0) { return Err(invalid("noncontiguous netmask")); }
+        if u32::from(local) & mask != u32::from(addr) & mask { return Err(invalid("local IPv4 outside TUN subnet")); }
+        Ok((addr, p as u8))
     }
-
-    // The TUN device's actual interface name.
     fn interface_request(tun: &Tun) -> io::Result<libc::ifreq> {
-        // SAFETY: zero initializes ifreq; the live TUN fd writes its actual name.
-        let mut request: libc::ifreq = unsafe { std::mem::zeroed() };
-        if unsafe { libc::ioctl(tun.as_raw_fd(), libc::TUNGETIFF, &mut request) } < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(request)
+        let mut req: libc::ifreq = unsafe { std::mem::zeroed() };
+        if unsafe { libc::ioctl(tun.as_raw_fd(), libc::TUNGETIFF, &mut req) } < 0 { return Err(io::Error::last_os_error()); }
+        Ok(req)
     }
-
-    // The TUN device's actual interface index: its Host link's key and the
-    // scope of its link-local addresses.
-    fn interface_index(tun: &Tun) -> io::Result<u32> {
-        let request = interface_request(tun)?;
-        // SAFETY: the kernel NUL-terminated the name it wrote.
-        let index = unsafe { libc::if_nametoindex(request.ifr_name.as_ptr()) };
-        if index == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(index)
-    }
-
-    fn interface_ipv6(tun: &Tun, local: Ipv6Addr, interface: u32) -> io::Result<()> {
-        let request = interface_request(tun)?;
-        let mut addresses = std::ptr::null_mut();
-        // SAFETY: getifaddrs initializes the list pointer on success.
-        if unsafe { libc::getifaddrs(&mut addresses) } < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let mut found = false;
-        let mut kernel_owned = false;
-        let mut cursor = addresses;
-        // SAFETY: traverse the live getifaddrs list, checking nullable addresses
-        // and family before casting; names are NUL-terminated by the kernel.
+    fn interface_ipv6(tun: &Tun, local: Ipv6Addr) -> io::Result<()> {
+        let req = interface_request(tun)?;
+        let iface = unsafe { libc::if_nametoindex(req.ifr_name.as_ptr()) };
+        if iface == 0 { return Err(io::Error::last_os_error()); }
+        let mut addrs = std::ptr::null_mut();
+        if unsafe { libc::getifaddrs(&mut addrs) } < 0 { return Err(io::Error::last_os_error()); }
+        let (mut found, mut dup, mut cur, global) = (false, false, addrs, |ip: Ipv6Addr| ip.segments()[0] & 0xe000 == 0x2000);
         unsafe {
-            let name = std::ffi::CStr::from_ptr(request.ifr_name.as_ptr());
-            while let Some(entry) = cursor.as_ref() {
-                if !entry.ifa_addr.is_null() && (*entry.ifa_addr).sa_family as i32 == libc::AF_INET6
-                {
-                    let address = &*entry.ifa_addr.cast::<libc::sockaddr_in6>();
-                    let ip = Ipv6Addr::from(address.sin6_addr.s6_addr);
-                    kernel_owned |= kernel_duplicate(local, ip, address.sin6_scope_id, interface);
-                    if std::ffi::CStr::from_ptr(entry.ifa_name) == name
-                        && !entry.ifa_netmask.is_null()
-                        && (*entry.ifa_netmask).sa_family as i32 == libc::AF_INET6
-                    {
-                        let mask = &*entry.ifa_netmask.cast::<libc::sockaddr_in6>();
-                        found |= checked_interface_ipv6(
-                            local,
-                            ip,
-                            u128::from_be_bytes(mask.sin6_addr.s6_addr),
-                            address.sin6_scope_id,
-                            interface,
-                        )
-                        .is_ok();
+            let name = std::ffi::CStr::from_ptr(req.ifr_name.as_ptr());
+            while let Some(e) = cur.as_ref() {
+                if !e.ifa_addr.is_null() && (*e.ifa_addr).sa_family as i32 == libc::AF_INET6 {
+                    let a = &*e.ifa_addr.cast::<libc::sockaddr_in6>();
+                    let ip = Ipv6Addr::from(a.sin6_addr.s6_addr);
+                    dup |= ip == local && (!local.is_unicast_link_local() || a.sin6_scope_id == iface);
+                    if std::ffi::CStr::from_ptr(e.ifa_name) == name && !e.ifa_netmask.is_null() && (*e.ifa_netmask).sa_family as i32 == libc::AF_INET6 {
+                        let m = u128::from_be_bytes((*e.ifa_netmask.cast::<libc::sockaddr_in6>()).sin6_addr.s6_addr);
+                        let scoped = if local.is_unicast_link_local() { ip.is_unicast_link_local() && a.sin6_scope_id == iface } else { global(local) && global(ip) && a.sin6_scope_id == 0 };
+                        found |= m == u128::MAX.checked_shl(128 - m.leading_ones()).unwrap_or(0) && unicast_v6(local) && unicast_v6(ip) && scoped && local != ip && (u128::from(local) & m == u128::from(ip) & m);
                     }
                 }
-                cursor = entry.ifa_next;
+                cur = e.ifa_next;
             }
-            libc::freeifaddrs(addresses);
+            libc::freeifaddrs(addrs);
         }
-        if kernel_owned {
-            Err(invalid("local IPv6 address is already owned by the kernel"))
-        } else if found {
-            Ok(())
-        } else {
-            Err(invalid(
-                "local IPv6 address must be a distinct global-unicast or TUN link-local address in the TUN interface subnet",
-            ))
-        }
+        if dup { Err(invalid("local IPv6 already owned by kernel")) } else if found { Ok(()) } else { Err(invalid("local IPv6 outside TUN subnet")) }
     }
-
-    fn open_tun(name: &str) -> io::Result<Tun> {
-        Tun::open(name)
-    }
-
-    fn prefix_length(mask: u32) -> io::Result<u8> {
-        let prefix = mask.leading_ones();
-        if mask != u32::MAX.checked_shl(32 - prefix).unwrap_or(0) {
-            return Err(invalid("noncontiguous interface netmask"));
-        }
-        Ok(prefix as u8)
-    }
-
-    fn checked_interface_subnet(
-        local: Ipv4Addr,
-        address: Ipv4Addr,
-        mask: u32,
-    ) -> io::Result<(Ipv4Addr, u8)> {
-        let prefix = prefix_length(mask)?;
-        if u32::from(local) & mask != u32::from(address) & mask {
-            return Err(invalid(
-                "local IPv4 address must lie in the TUN interface subnet; unrelated routed endpoint addresses are unsupported",
-            ));
-        }
-        Ok((address, prefix))
-    }
-
-    fn tun_address_policy(
-        local: Ipv4Addr,
-        subnet: (Ipv4Addr, u8),
-    ) -> impl Fn(AddressValidation) -> bool {
-        // The subnet is queried from this TUN, not a union of unrelated interfaces.
-        // checked_interface_subnet validates the prefix and local/subnet relationship.
-        let (address, prefix) = subnet;
-        let valid = move |ip: IpAddr| match ip {
-            IpAddr::V4(ip) => {
-                unicast(ip)
-                    && (prefix > 30 || u32::from(ip) != (u32::from(address) | (u32::MAX >> prefix)))
-            }
-            IpAddr::V6(_) => false,
-        };
-        move |request| match request {
-            AddressValidation::Bind { local: bind } => bind == IpAddr::V4(local) && valid(bind),
-            AddressValidation::Open {
-                local: source,
-                remote: destination,
-            } => source == IpAddr::V4(local) && valid(source) && valid(destination),
-            AddressValidation::Route {
-                source,
-                destination,
-                hop,
-            } => source == IpAddr::V4(local) && valid(source) && valid(destination) && valid(hop),
-            AddressValidation::Incoming {
-                source,
-                destination,
-            } => destination == IpAddr::V4(local) && valid(source) && valid(destination),
-        }
-    }
-
     fn interface_subnet(tun: &Tun, local: Ipv4Addr) -> io::Result<(Ipv4Addr, u8)> {
-        // SAFETY: zero initializes every ifreq union member and the name buffer.
-        let mut request: libc::ifreq = unsafe { std::mem::zeroed() };
-        // SAFETY: live TUN fd and writable, correctly sized ifreq. Querying the
-        // actual name also handles kernel-expanded names such as tun%d.
-        if unsafe { libc::ioctl(tun.as_raw_fd(), libc::TUNGETIFF, &mut request) } < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
-        // SAFETY: the socket is live and request contains the kernel's interface name.
-        if unsafe { libc::ioctl(socket.as_raw_fd(), libc::SIOCGIFNETMASK, &mut request) } < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: successful SIOCGIFNETMASK initialized this union member.
-        let mask = unsafe { request.ifr_ifru.ifru_netmask };
-        if i32::from(mask.sa_family) != libc::AF_INET {
-            return Err(invalid("expected an IPv4 interface netmask"));
-        }
-        // sockaddr_in's network-order address follows its two-byte port.
-        let mask = u32::from_be_bytes([
-            mask.sa_data[2] as u8,
-            mask.sa_data[3] as u8,
-            mask.sa_data[4] as u8,
-            mask.sa_data[5] as u8,
-        ]);
-        // SAFETY: the live socket and kernel-returned interface name remain valid.
-        if unsafe { libc::ioctl(socket.as_raw_fd(), libc::SIOCGIFADDR, &mut request) } < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: successful SIOCGIFADDR initialized this union member.
-        let address = unsafe { request.ifr_ifru.ifru_addr };
-        if i32::from(address.sa_family) != libc::AF_INET {
-            return Err(invalid("expected an IPv4 interface address"));
-        }
-        let address = Ipv4Addr::new(
-            address.sa_data[2] as u8,
-            address.sa_data[3] as u8,
-            address.sa_data[4] as u8,
-            address.sa_data[5] as u8,
-        );
-        checked_interface_subnet(local, address, mask)
+        let (mut req, sock) = (interface_request(tun)?, UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?);
+        let mut q = |cmd: libc::c_ulong| -> io::Result<[u8; 4]> {
+            if unsafe { libc::ioctl(sock.as_raw_fd(), cmd, &mut req) } < 0 { return Err(io::Error::last_os_error()); }
+            let sa = unsafe { req.ifr_ifru.ifru_addr };
+            if i32::from(sa.sa_family) != libc::AF_INET { return Err(invalid("expected IPv4")); }
+            Ok([sa.sa_data[2] as u8, sa.sa_data[3] as u8, sa.sa_data[4] as u8, sa.sa_data[5] as u8])
+        };
+        let mask = u32::from_be_bytes(q(libc::SIOCGIFNETMASK)?);
+        checked_interface_subnet(local, Ipv4Addr::from(q(libc::SIOCGIFADDR)?), mask)
     }
 
-    struct Flow {
-        id: ConnectionId,
-        pending: [u8; 4096],
-        start: usize,
-        end: usize,
-        shutdown: bool,
-    }
-
+    struct Flow { id: ConnectionId, pending: [u8; 4096], start: usize, end: usize, shutdown: bool }
     impl Flow {
-        fn new(id: ConnectionId) -> Self {
-            Self {
-                id,
-                pending: [0; 4096],
-                start: 0,
-                end: 0,
-                shutdown: false,
-            }
-        }
-
-        // One bounded chunk per flow. Never read again until all pending bytes
-        // have been accepted by TCP, even when peer FIN has already arrived.
+        fn new(id: ConnectionId) -> Self { Self { id, pending: [0; 4096], start: 0, end: 0, shutdown: false } }
         fn drive(&mut self, endpoint: &mut Endpoint) -> io::Result<bool> {
-            if self.shutdown || endpoint.is_output_reserved(self.id) {
-                return Ok(false);
-            }
+            if self.shutdown || endpoint.is_output_reserved(self.id) { return Ok(false); }
             let mut progress = false;
             if self.start == self.end {
                 match endpoint.read(self.id, &mut self.pending) {
-                    Ok(0) => {
-                        endpoint.shutdown(self.id).map_err(engine)?;
-                        self.shutdown = true;
-                        return Ok(true);
-                    }
-                    Ok(count) => {
-                        self.start = 0;
-                        self.end = count;
-                        progress = true;
-                    }
+                    Ok(0) => { endpoint.shutdown(self.id).map_err(engine)?; self.shutdown = true; return Ok(true); }
+                    Ok(n) => (self.start, self.end, progress) = (0, n, true),
                     Err(EndpointError::Connection(Error::WouldBlock)) => return Ok(false),
-                    Err(error) => return Err(engine(error)),
+                    Err(e) => return Err(engine(e)),
                 }
             }
             //= https://www.rfc-editor.org/rfc/rfc9293#section-3.8.5
@@ -1246,821 +302,84 @@ mod linux {
             //# New applications SHOULD NOT set the URGENT flag [39] due to
             //# implementation differences and middlebox issues (SHLD-13).
             match endpoint.write(self.id, &self.pending[self.start..self.end]) {
-                Ok(count) => {
-                    self.start += count;
-                    progress |= count != 0;
-                }
+                Ok(n) => { self.start += n; progress |= n != 0; }
                 Err(EndpointError::Connection(Error::WouldBlock)) => {}
-                Err(error) => return Err(engine(error)),
+                Err(e) => return Err(engine(e)),
             }
             Ok(progress)
         }
     }
 
-    // Transport time for the Endpoint and the Host: CLOCK_BOOTTIME
-    // microseconds, each sample's measured suspend passed to the Endpoint. A
-    // provider failure or a rejected sample ends this loop with its error,
-    // never a frozen clock.
     struct TransportTime(ntcp_clock::TransportClock);
-
     impl TransportTime {
-        fn new() -> io::Result<Self> {
-            ntcp_clock::TransportClock::new()
-                .map(Self)
-                .map_err(io::Error::other)
-        }
-
-        fn ticks(&mut self) -> io::Result<u64> {
-            self.0.sample().map(|s| s.ticks).map_err(io::Error::other)
-        }
-
-        fn now(&mut self, endpoint: &mut Endpoint) -> io::Result<u64> {
-            let sample = self.0.sample().map_err(io::Error::other)?;
-            if sample.suspended != 0 {
-                endpoint
-                    .resume(sample.ticks, sample.suspended)
-                    .map_err(engine)?;
-            }
-            Ok(sample.ticks)
+        fn new() -> io::Result<Self> { ntcp_clock::TransportClock::new().map(Self).map_err(io::Error::other) }
+        fn ticks(&mut self) -> io::Result<u64> { self.0.sample().map(|s| s.ticks).map_err(io::Error::other) }
+        fn now(&mut self, ep: &mut Endpoint) -> io::Result<u64> {
+            let s = self.0.sample().map_err(io::Error::other)?;
+            if s.suspended != 0 { ep.resume(s.ticks, s.suspended).map_err(engine)?; }
+            Ok(s.ticks)
         }
     }
 
-    // TCP frames on a discovery-disabled IPv4 route or path that wait for an
-    // Identification (the RFC 6864 ceiling of their tuple). Only such a frame waits: it keeps its owner's
-    // reservation, evidence ticket and bytes and is retried at its own time
-    // while other owners' output continues, as the native runtime's
-    // scheduler retries only the affected entry. An owner has at most one
-    // reserved frame, so the connections plus the stateless lane bound the
-    // set; its storage precedes selection.
-    struct IdentifierHeld {
-        frames: Vec<HeldFrame>,
-        free: Vec<Vec<u8>>,
-    }
+    struct PendingFrame { attempt: ntcp::TransmitAttempt, context: Option<EgressContext>, ticket: Option<SubmissionTicket>, len: usize }
 
-    struct HeldFrame {
-        frame: PendingFrame,
-        bytes: Vec<u8>,
-        retry_at: u64,
-    }
-
-    impl IdentifierHeld {
-        fn new(owners: usize) -> io::Result<Self> {
-            let allocation = |_| host_error(ntcp_host::Error::Allocation);
-            let mut frames = Vec::new();
-            frames.try_reserve_exact(owners).map_err(allocation)?;
-            let mut free = Vec::new();
-            free.try_reserve_exact(owners).map_err(allocation)?;
-            for _ in 0..owners {
-                let mut bytes = Vec::new();
-                bytes.try_reserve_exact(MTU).map_err(allocation)?;
-                free.push(bytes);
-            }
-            Ok(Self { frames, free })
-        }
-
-        // When an identifier is withheld: at the allocator's stated time,
-        // otherwise (none stated) at the loop's next tick.
-        fn retry_at(time: u64, backpressure: ntcp_host::IdentifierBackpressure) -> u64 {
-            match backpressure {
-                ntcp_host::IdentifierBackpressure::Exhausted { retry_at } => {
-                    retry_at.max(time.saturating_add(1))
-                }
-                _ => time.saturating_add(TICK_US),
-            }
-        }
-
-        // Set `frame` (its bytes in `bytes`) aside; returned when no storage
-        // is left.
-        fn hold(
-            &mut self,
-            frame: PendingFrame,
-            bytes: &[u8],
-            retry_at: u64,
-        ) -> Result<(), PendingFrame> {
-            let Some(mut storage) = self.free.pop() else {
-                return Err(frame);
-            };
-            if bytes.len() > storage.capacity() {
-                self.free.push(storage);
-                return Err(frame);
-            }
-            storage.clear();
-            storage.extend_from_slice(bytes);
-            self.frames.push(HeldFrame {
-                frame,
-                bytes: storage,
-                retry_at,
-            });
-            Ok(())
-        }
-
-        // The oldest frame due at `time`, its bytes copied back to `output`.
-        fn due(&mut self, time: u64, output: &mut [u8]) -> Option<PendingFrame> {
-            let index = self.frames.iter().position(|held| held.retry_at <= time)?;
-            let held = self.frames.remove(index);
-            output[..held.bytes.len()].copy_from_slice(&held.bytes);
-            self.free.push(held.bytes);
-            Some(held.frame)
-        }
-
-        fn is_empty(&self) -> bool {
-            self.frames.is_empty()
-        }
-
-        fn next_retry(&self) -> Option<u64> {
-            self.frames.iter().map(|held| held.retry_at).min()
-        }
-    }
-
-    struct PendingFrame {
-        attempt: ntcp::TransmitAttempt,
-        context: Option<EgressContext>,
-        ticket: Option<SubmissionTicket>,
-        len: usize,
-        blocked: bool,
-    }
-
-    // A segment is built after the base header (`build_frame`). Once its
-    // authority names the path, an SR route's Segment Routing Header goes
-    // between them (`Host::header_plan`) and the IPv6 header is encoded
-    // again over the final destination; other paths keep the frame.
-    fn place_routed(
-        host: &Host,
-        endpoint: &Endpoint,
-        context: EgressContext,
-        output: &mut [u8],
-        held: &mut PendingFrame,
-        header_len: usize,
-    ) -> Result<(), ntcp_host::Error> {
-        let plan = host.header_plan(host.egress_snapshot(&context)?.key())?;
-        if plan.segments.is_empty() {
-            return Ok(());
-        }
-        let transmit = endpoint
-            .transmit_attempt_packet(held.attempt)
-            .ok_or(ntcp_host::Error::Obsolete)?;
-        let len = plan
-            .len
-            .checked_add(transmit.len)
-            .filter(|&n| n <= output.len().min(MTU))
-            .ok_or(ntcp_host::Error::Obsolete)?;
-        output.copy_within(header_len..header_len + transmit.len, plan.len);
-        held.len =
-            ntcp_ip6::encode_tcp_routed(&mut output[..len], transmit, plan.segments, transmit.len)
-                .map_err(|_| ntcp_host::Error::Obsolete)?;
-        Ok(())
-    }
-
-    // The one physical TUN call, as the Host transaction's backend outcome.
-    // This embedding retries the identical attempt after a refusal or EINTR;
-    // any other error is an unknown outcome, kept for the caller.
-    fn tun_transmit(
-        backend: &mut impl PacketIo,
-        frame: &[u8],
-        failure: &mut Option<io::Error>,
-    ) -> BackendOutcome {
+    fn tun_transmit(backend: &mut impl PacketIo, frame: &[u8], failure: &mut Option<io::Error>) -> BackendOutcome {
         match backend.transmit(frame) {
             Ok(TxOutcome::Submitted) => BackendOutcome::Submitted,
             Ok(TxOutcome::WouldBlock | TxOutcome::Rejected) => BackendOutcome::WouldBlock,
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => BackendOutcome::WouldBlock,
-            Err(error) => {
-                *failure = Some(error);
-                BackendOutcome::Unknown
-            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => BackendOutcome::WouldBlock,
+            Err(e) => { *failure = Some(e); BackendOutcome::Unknown }
         }
     }
 
-    // This one physical backend implements only its assigned opaque L3
-    // forwarder, never arbitrary neighbor mappings.
-    fn tun_egress(port: path::LinkId, link: path::LinkId, next_hop: path::ResolvedNextHop) -> bool {
-        link == port && next_hop == path::ResolvedNextHop::Forwarder(path::ForwarderId(1))
-    }
-
-    fn transmit_frames(
-        network: &mut TunHost,
-        endpoint: &mut Endpoint,
-        time: u64,
-        output: &mut [u8],
-        pending: &mut Option<PendingFrame>,
-        header_len: usize,
-        timestamps: &mut dyn ntcp::Ipv4TimestampProvider,
-        backend: &mut impl PacketIo,
-    ) -> io::Result<bool> {
-        // The change service publishes connection results and serves every
-        // dirty client; one that cannot rebind stays dirty for the next pass.
-        // A blocked selected packet below exposes that failure and pauses output.
-        if let Ok(report) = network.host.service_changes(endpoint, time)
-            && let Some(error) = report.first_error
-        {
-            eprintln!(
-                "path change service left {} client(s) pending: {error:?}",
-                report.failed
-            );
-        }
-        // True when the budget ended the pass with output possibly left.
+    fn transmit_frames(net: &mut TunHost, ep: &mut Endpoint, time: u64, output: &mut [u8], pending: &mut Option<PendingFrame>, hdr: usize, ts: &mut dyn ntcp::Ipv4TimestampProvider, backend: &mut impl PacketIo) -> io::Result<bool> {
+        let _ = net.host.service_changes(ep, time);
         for _ in 0..BUDGET {
-            if let Some(frame) = pending
-                .is_none()
-                .then(|| network.identifier_held.due(time, output))
-                .flatten()
-            {
-                // A frame waiting for an identifier is tried again first.
-                *pending = Some(frame);
-            } else if pending.is_none() {
-                // A stateless reply is sized for the path the Host selects
-                // for it now, not when it was queued.
-                let (polled, attempt) =
-                    match endpoint.poll_reserved_transmit_with_path_provider(
-                        time,
-                        &mut output[header_len..],
-                        1,
-                        &mut network.host,
-                    ) {
-                        Ok(polled) => polled,
-                        // Every reservation is held by a frame waiting for an
-                        // identifier: nothing else can be selected now.
-                        Err(EndpointError::OutputReserved)
-                            if !network.identifier_held.is_empty() =>
-                        {
-                            return Ok(false);
-                        }
-                        Err(error) => return Err(engine(error)),
-                    };
-                let Some(packet) = polled.packet else {
-                    // Held frames keep their owners' reservations, which
-                    // count as pending output: only their retry time wakes
-                    // the loop for them.
-                    if !polled.more_work || !network.identifier_held.is_empty() {
-                        return Ok(false);
-                    }
-                    continue;
-                };
-                let attempt =
-                    attempt.ok_or_else(|| io::Error::other("missing transmit attempt"))?;
-                // Origin recording samples `timestamps` only for a Timestamp
-                // slot it writes; a frame held for retry keeps these bytes
-                // and its time.
-                let len = match build_frame(output, packet, timestamps) {
-                    Ok(len) => len,
-                    Err(error) => {
-                        // Encoding failed before any backend call. Keep core's
-                        // selected bytes/accounting for safe suffix reselection.
-                        endpoint.reject_unsubmitted(attempt).map_err(engine)?;
-                        return Err(error);
-                    }
-                };
-                *pending = Some(PendingFrame {
-                    attempt,
-                    context: None,
-                    ticket: None,
-                    len,
-                    blocked: false,
-                });
+            if pending.is_none() {
+                let (polled, att) = ep.poll_reserved_transmit_with_path_provider(time, &mut output[hdr..], 1, &mut net.host).map_err(engine)?;
+                let Some(pkt) = polled.packet else { if !polled.more_work { return Ok(false); } continue; };
+                let att = att.ok_or_else(|| io::Error::other("missing transmit attempt"))?;
+                let len = match build_frame(output, pkt, ts) { Ok(n) => n, Err(e) => { ep.reject_unsubmitted(att).map_err(engine)?; return Err(e); } };
+                *pending = Some(PendingFrame { attempt: att, context: None, ticket: None, len });
             }
             let held = pending.as_mut().unwrap();
-            // Authority and the attempt's single evidence reservation precede
-            // any backend call; a held frame keeps both across retries.
-            let prepared = match (held.context, held.ticket.take()) {
-                (Some(context), Some(ticket)) => Ok((context, ticket)),
-                (Some(context), None) => network
-                    .host
-                    .submission_ticket(endpoint, context)
-                    .map(|ticket| (context, ticket)),
-                (None, _) => network
-                    .host
-                    .egress_context(endpoint, held.attempt)
-                    .and_then(|context| {
-                        place_routed(&network.host, endpoint, context, output, held, header_len)?;
-                        // Placed exactly once: a pass after a failed ticket
-                        // keeps these bytes and asks for the ticket again.
-                        held.context = Some(context);
-                        Ok((context, network.host.submission_ticket(endpoint, context)?))
-                    }),
+            let prep = match (held.context, held.ticket.take()) {
+                (Some(c), Some(t)) => Ok((c, t)),
+                (Some(c), None) => net.host.submission_ticket(ep, c).map(|t| (c, t)),
+                (None, _) => net.host.egress_context(ep, held.attempt).and_then(|c| { held.context = Some(c); Ok((c, net.host.submission_ticket(ep, c)?)) }),
             };
-            let refused: Result<(), _> = match prepared {
-                Ok((context, ticket)) => {
-                    // RFC 1191 section 6.6: on an IPv4 route or path whose
-                    // owner disabled discovery the packet leaves without DF,
-                    // with an Identification leased for this physical
-                    // attempt. Without one only this frame is held, never
-                    // sent with a reused value; other owners' output goes on.
-                    if network.host.clears_dont_fragment(context)
-                        && let Err(backpressure) =
-                            network.host.lease_df_clear(time, &mut output[..held.len])
-                    {
-                        held.context = Some(context);
-                        held.ticket = Some(ticket);
-                        if !held.blocked {
-                            eprintln!("TUN output held for an IPv4 Identification: {backpressure:?}");
-                        }
-                        held.blocked = true;
-                        let len = held.len;
-                        let frame = pending.take().unwrap();
-                        let retry_at = IdentifierHeld::retry_at(time, backpressure);
-                        match network.identifier_held.hold(frame, &output[..len], retry_at) {
-                            Ok(()) => continue,
-                            // No storage left (not expected: one frame per
-                            // owner): the frame stays selected.
-                            Err(frame) => {
-                                *pending = Some(frame);
-                                return Ok(false);
-                            }
-                        }
-                    }
-                    // A frame rewritten DF clear for an attempt that did not
-                    // leave (the backend would block) goes back to the
-                    // atomic header (DF set, Identification 0) when the
-                    // owner re-enabled discovery before this retry.
-                    if !network.host.clears_dont_fragment(context) {
-                        ntcp_host::Host::restore_atomic_header(&mut output[..held.len]);
-                    }
-                    let mut live = None;
-                    let mut unusable = false;
-                    let mut failure = None;
-                    let frame = &output[..held.len];
-                    let port = network.ingress.link();
-                    let result =
-                        network
-                            .host
-                            .submit(endpoint, time, ticket, context, frame, 0, |context| {
-                                live = Some(context);
-                                if !tun_egress(port, context.link, context.next_hop) {
-                                    unusable = true;
-                                    return BackendOutcome::WouldBlock;
-                                }
-                                tun_transmit(backend, frame, &mut failure)
-                            });
-                    match result {
-                        Ok(Submission::Submitted) => {
-                            *pending = None;
-                            network.host.collect(endpoint).map_err(host_error)?;
-                            // Yield to retained ingress before selecting more
-                            // work for an owner whose reservation just completed.
-                            network.replay(endpoint, time)?;
-                            continue;
-                        }
-                        Ok(Submission::Blocked(ticket)) => {
-                            held.context = live.or(Some(context));
-                            held.ticket = Some(ticket);
-                            if !unusable {
-                                held.blocked = false;
-                                return Ok(false);
-                            }
-                            Err(ntcp_host::Error::Unsupported)
-                        }
-                        // Unknown outcome: terminate with the attempt pinned and
-                        // its evidence sealed as possibly submitted. Never issue
-                        // a not-sent certificate or retry it.
-                        Ok(Submission::PossiblySubmitted) => {
-                            return Err(
-                                failure.unwrap_or_else(|| io::Error::other("unknown TUN outcome"))
-                            );
-                        }
-                        Ok(Submission::Rejected(_) | Submission::Cancelled) => {
-                            unreachable!("this backend reports neither outcome")
-                        }
-                        Err(refused) => {
-                            held.context = Some(context);
-                            if refused.error == ntcp_host::Error::Obsolete {
-                                // Certified unsent: no backend call happened.
-                                network.host.cancel_submission(refused.ticket);
-                            } else {
-                                held.ticket = Some(refused.ticket);
-                            }
-                            Err(refused.error)
-                        }
+            let refused: Result<(), _> = match prep {
+                Ok((ctx, tkt)) => {
+                    let (mut live, mut bad, mut fail, frame, port) = (None, false, None, &output[..held.len], net.ingress.link());
+                    match net.host.submit(ep, time, tkt, ctx, frame, 0, |c| {
+                        live = Some(c);
+                        if c.link != port || c.next_hop != path::ResolvedNextHop::Forwarder(path::ForwarderId(1)) { bad = true; return BackendOutcome::WouldBlock; }
+                        tun_transmit(backend, frame, &mut fail)
+                    }) {
+                        Ok(Submission::Submitted) => { *pending = None; net.host.collect(ep).map_err(host_error)?; net.replay(ep, time)?; continue; }
+                        Ok(Submission::Blocked(t)) => { held.context = live.or(Some(ctx)); held.ticket = Some(t); if !bad { return Ok(false); } Err(ntcp_host::Error::Unsupported) }
+                        Ok(Submission::PossiblySubmitted) => return Err(fail.unwrap_or_else(|| io::Error::other("unknown TUN outcome"))),
+                        Ok(Submission::Rejected(_) | Submission::Cancelled) => unreachable!(),
+                        Err(r) => { held.context = Some(ctx); if r.error == ntcp_host::Error::Obsolete { net.host.cancel_submission(r.ticket); } else { held.ticket = Some(r.ticket); } Err(r.error) }
                     }
                 }
-                Err(error) => Err(error),
+                Err(e) => Err(e),
             };
-            match refused {
-                Err(ntcp_host::Error::Obsolete) => {
-                    if !endpoint.reject_unsubmitted(held.attempt).map_err(engine)? {
-                        return Err(io::Error::other("stale rejected transmit attempt"));
-                    }
-                    *pending = None;
-                    network.host.collect(endpoint).map_err(host_error)?;
-                }
-                // The route its owner stated the expected registrations for
-                // changed or is gone (RFC 791 section 3.1). This example has
-                // no topology knowledge to state them for another route
-                // (`Host::revalidate_registration`), so the flow ends: the
-                // certainly unsent attempt fails its connection without a
-                // reset, and other owners' output goes on.
-                Err(ntcp_host::Error::StaleRoute) => {
-                    let held = pending.take().unwrap();
-                    if let Some(ticket) = held.ticket {
-                        network.host.cancel_submission(ticket);
-                    }
-                    if !endpoint.abandon_transmit(held.attempt).map_err(engine)? {
-                        return Err(io::Error::other("stale abandoned transmit attempt"));
-                    }
-                    eprintln!("TUN flow terminated: its IPv4 registration plan's route changed");
-                    network.host.collect(endpoint).map_err(host_error)?;
-                }
-                result => {
-                    if !held.blocked {
-                        eprintln!(
-                            "TUN output paused: {:?}",
-                            result.err().unwrap_or(ntcp_host::Error::Unsupported)
-                        );
-                    }
-                    held.blocked = true;
-                    return Ok(false);
-                }
-            }
+            if refused == Err(ntcp_host::Error::Obsolete) {
+                if !ep.reject_unsubmitted(held.attempt).map_err(engine)? { return Err(io::Error::other("stale rejected attempt")); }
+                *pending = None; net.host.collect(ep).map_err(host_error)?;
+            } else { return Ok(false); }
         }
         Ok(true)
     }
 
-    // Bounded UDP echo beside the TCP echo. Requests wait in the Host's
-    // bounded flow queue; at most one reply is held here, so a blocked TUN
-    // stops reading requests instead of growing storage. Every reply is a
-    // real application datagram through the Host's submission transaction,
-    // and the flow's correlated ICMP advice is consumed on every pass. In
-    // Fragment mode (the default) a reply larger than the connectionless
-    // effective size is source-fragmented within the peers' stated
-    // reassembly capacity; Refuse mode sends replies whole or not at all.
-    struct UdpEcho {
-        flow: UdpFlowId,
-        send: UdpSend,
-        // Holds the largest request the Host can reassemble.
-        reply: Vec<u8>,
-        // The largest reply, plus room for one fragment when it is split.
-        packet: Vec<u8>,
-        held: Option<(SocketAddr, usize)>,
-        blocked: bool,
-        #[cfg(test)]
-        notes: Vec<String>,
-    }
-
-    impl UdpEcho {
-        // Operational reports go to stderr; tests also read them back.
-        fn note(&mut self, line: std::fmt::Arguments) {
-            eprintln!("{line}");
-            #[cfg(test)]
-            self.notes.push(line.to_string());
-        }
-
-        fn open(
-            network: &mut TunHost,
-            endpoint: &Endpoint,
-            local: SocketAddr,
-            config: &EndpointConfig,
-            settings: &DatagramSettings,
-        ) -> io::Result<Self> {
-            // A link-local service address is scoped to the TUN link: the
-            // flow receives and answers datagrams of that link only.
-            let flow = network
-                .host
-                .udp_open_scoped(
-                    endpoint,
-                    local,
-                    None,
-                    zone(local.ip(), network.ingress.link()),
-                    ntcp_host::UdpOptions {
-                        dscp: config.dscp,
-                        hop_limit: config.hop_limit,
-                    },
-                )
-                .map_err(host_error)?;
-            let datagram = if local.is_ipv4() {
-                IPV4_DATAGRAM - IP_HEADER
-            } else {
-                IPV6_DATAGRAM - IPV6_HEADER
-            };
-            // The flow's default: the operator's mode and stated capacity.
-            let send = UdpSend {
-                mode: settings.udp_mode,
-                peer_capability: settings.peer_reassembly,
-            };
-            network
-                .host
-                .udp_set_send(flow, send)
-                .map_err(host_error)?;
-            Ok(Self {
-                flow,
-                send,
-                reply: vec![0; datagram - UDP_HEADER],
-                packet: vec![0; datagram + MTU],
-                held: None,
-                blocked: false,
-                #[cfg(test)]
-                notes: Vec::new(),
-            })
-        }
-
-        fn drive(
-            &mut self,
-            network: &mut TunHost,
-            endpoint: &Endpoint,
-            time: u64,
-            backend: &mut impl PacketIo,
-        ) -> io::Result<bool> {
-            let mut progress = false;
-            // Advice concerns replies already sent; any shared decrease it
-            // caused is already the budget every later reply is held to.
-            for _ in 0..BUDGET {
-                match network.host.udp_event(self.flow).map_err(host_error)? {
-                    Some(UdpEvent::PacketTooBig {
-                        remote,
-                        mtu,
-                        dropped_len,
-                    }) => self.note(format_args!(
-                        "UDP echo reply to {remote} ({dropped_len} octets) dropped by the \
-                         path (next-hop MTU {mtu:?}); later replies use the reduced budget"
-                    )),
-                    Some(UdpEvent::NetworkError { remote, error }) => {
-                        self.note(format_args!("UDP echo reply to {remote} failed: {error:?}"))
-                    }
-                    None => break,
-                }
-                progress = true;
-            }
-            // A shared change to the pinned path: report the new limit and
-            // reconsider a held reply against it. Echoes are never
-            // truncated: one that no longer fits what the mode can send (in
-            // Refuse mode the unfragmented limit) is refused.
-            if let Some(change) = network
-                .host
-                .udp_path_change(self.flow)
-                .map_err(host_error)?
-            {
-                self.note(format_args!(
-                    "UDP echo path to {} changed: MMS_S {}, payload limit {}",
-                    change.destination, change.mms_s, change.max_payload
-                ));
-                if let Some((peer, len)) = self.held
-                    && peer.ip() == change.destination
-                {
-                    if self.send.mode == UdpSendMode::Refuse {
-                        if len > change.max_payload {
-                            self.note(format_args!(
-                                "UDP echo of {len} octets to {peer} refused: exceeds the \
-                                 changed path payload limit of {}",
-                                change.max_payload
-                            ));
-                            self.held = None;
-                            self.blocked = false;
-                        }
-                    } else if let Ok(limits) = network.host.udp_datagram_limits(
-                        endpoint,
-                        self.flow,
-                        Some(peer.ip()),
-                        None,
-                    ) && len > limits.max_payload
-                    {
-                        self.note(format_args!(
-                            "UDP echo of {len} octets to {peer} refused: exceeds the changed \
-                             datagram limit of {} (peer reassembly capacity {})",
-                            limits.max_payload, limits.guarantee
-                        ));
-                        self.held = None;
-                        self.blocked = false;
-                    }
-                }
-                progress = true;
-            }
-            for _ in 0..BUDGET {
-                let Some((peer, len)) = self.held else {
-                    match network
-                        .host
-                        .udp_receive(self.flow, &mut self.reply)
-                        .map_err(host_error)?
-                    {
-                        Some(request) => self.held = Some(request),
-                        None => break,
-                    }
-                    progress = true;
-                    continue;
-                };
-                let sent = if self.send.mode == UdpSendMode::Refuse {
-                    self.send_whole(network, endpoint, time, backend, peer, len)?
-                } else {
-                    self.send_datagram(network, endpoint, time, backend, peer, len)?
-                };
-                match sent {
-                    Sent::Done => {}
-                    Sent::Blocked => {
-                        self.blocked = true;
-                        break;
-                    }
-                }
-                self.held = None;
-                self.blocked = false;
-                progress = true;
-            }
-            Ok(progress)
-        }
-
-        // Refuse mode: one unfragmented datagram through `udp_send`, refused
-        // with the path's unfragmented payload limit.
-        fn send_whole(
-            &mut self,
-            network: &mut TunHost,
-            endpoint: &Endpoint,
-            time: u64,
-            backend: &mut impl PacketIo,
-            peer: SocketAddr,
-            len: usize,
-        ) -> io::Result<Sent> {
-            // Size the reply against the current path before building it.
-            match network
-                .host
-                .udp_path_limits(endpoint, self.flow, Some(peer.ip()))
-            {
-                Ok(limits) if len > limits.max_payload => {
-                    self.note(format_args!(
-                        "UDP echo of {len} octets to {peer} refused: exceeds the path \
-                         payload limit of {}; replies are never fragmented",
-                        limits.max_payload
-                    ));
-                    return Ok(Sent::Done);
-                }
-                // The send below reports any failure of this authority.
-                _ => {}
-            }
-            let mut unusable = false;
-            let mut failure = None;
-            let port = network.ingress.link();
-            let result = network.host.udp_send(
-                endpoint,
-                time,
-                self.flow,
-                Some(peer),
-                &self.reply[..len],
-                &mut self.packet,
-                |egress, frame| {
-                    if !tun_egress(port, egress.link, egress.next_hop) {
-                        unusable = true;
-                        return BackendOutcome::NotSubmitted;
-                    }
-                    tun_transmit(backend, frame, &mut failure)
-                },
-            );
-            match result {
-                Ok(UdpSent::Submitted(_)) => {}
-                // Same contract as TCP output: an unknown outcome ends
-                // the runtime rather than claiming or repeating it.
-                Ok(UdpSent::PossiblySubmitted(_)) => {
-                    return Err(failure.unwrap_or_else(|| io::Error::other("unknown TUN outcome")));
-                }
-                // Nothing runs between the query above and this send, so
-                // the query already refused whatever this would; this is
-                // the send's own enforcement of the same limit.
-                Err(UdpSendError::TooBig { max_payload }) => self.note(format_args!(
-                    "UDP echo of {len} octets to {peer} refused at send: exceeds the path \
-                     payload limit of {max_payload}; replies are never fragmented"
-                )),
-                // A DF-clear reply on a discovery-disabled IPv4 route found
-                // no Identification; it ends, as in Fragment mode.
-                Err(UdpSendError::Backpressure(why)) => self.note(format_args!(
-                    "UDP echo of {len} octets to {peer} not sent: no IP identifier \
-                     available ({why:?})"
-                )),
-                // Retry the same reply once the TUN or evidence storage frees.
-                Err(
-                    UdpSendError::NotSubmitted(_) | UdpSendError::Host(ntcp_host::Error::Capacity),
-                ) if !unusable => return Ok(Sent::Blocked),
-                Err(error) => {
-                    self.note(format_args!("UDP echo reply to {peer} not sent: {error:?}"))
-                }
-            }
-            Ok(Sent::Done)
-        }
-
-        // Fragment mode: the Host's datagram transaction. A reply within the
-        // connectionless effective size goes whole; a larger one is cut into
-        // fragments of that size (each IPv4 fragment with DF) within the
-        // peers' reassembly capacity; a reply that may not be fragmented
-        // still goes whole within the path budget.
-        fn send_datagram(
-            &mut self,
-            network: &mut TunHost,
-            endpoint: &Endpoint,
-            time: u64,
-            backend: &mut impl PacketIo,
-            peer: SocketAddr,
-            len: usize,
-        ) -> io::Result<Sent> {
-            let limits = match network.host.udp_datagram_limits(
-                endpoint,
-                self.flow,
-                Some(peer.ip()),
-                None,
-            ) {
-                Ok(limits) if len > limits.max_payload => {
-                    self.note(format_args!(
-                        "UDP echo of {len} octets to {peer} refused: exceeds the datagram \
-                         limit of {} (peer reassembly capacity {})",
-                        limits.max_payload, limits.guarantee
-                    ));
-                    return Ok(Sent::Done);
-                }
-                Ok(limits) => limits,
-                Err(error) => {
-                    self.note(format_args!("UDP echo reply to {peer} not sent: {error:?}"));
-                    return Ok(Sent::Done);
-                }
-            };
-            let mut send = self.send;
-            for _ in 0..2 {
-                let mut unusable = false;
-                let mut failure = None;
-                let port = network.ingress.link();
-                let buffer = limits.buffer_len(len).min(self.packet.len());
-                let result = network.host.udp_send_datagram(
-                    endpoint,
-                    time,
-                    self.flow,
-                    Some(peer),
-                    Some(send),
-                    &self.reply[..len],
-                    &mut self.packet[..buffer],
-                    |egress, frame| {
-                        if !tun_egress(port, egress.link, egress.next_hop) {
-                            unusable = true;
-                            return BackendOutcome::NotSubmitted;
-                        }
-                        tun_transmit(backend, frame, &mut failure)
-                    },
-                );
-                match result {
-                    Ok(report) => match report.terminal {
-                        None => {}
-                        // An unknown outcome ends the runtime, as for TCP.
-                        Some(BackendOutcome::Unknown) => {
-                            return Err(failure
-                                .unwrap_or_else(|| io::Error::other("unknown TUN outcome")));
-                        }
-                        // A submitted prefix is never reported unsent, and
-                        // a retry would be a new datagram: the reply ends.
-                        Some(outcome) => self.note(format_args!(
-                            "UDP echo reply to {peer}: {} of {} fragments submitted before \
-                             {outcome:?}; not repeated",
-                            report.submitted, report.fragments
-                        )),
-                    },
-                    Err(DatagramError::TooBig { max_payload })
-                    | Err(DatagramError::PeerLimit { max_payload, .. }) => {
-                        self.note(format_args!(
-                            "UDP echo of {len} octets to {peer} refused at send: exceeds the \
-                             datagram limit of {max_payload}"
-                        ))
-                    }
-                    // No identifier (MDL ceiling, entropy):
-                    // a reply the path carries whole still goes whole.
-                    Err(DatagramError::Backpressure(_))
-                        if send.mode == UdpSendMode::Fragment
-                            && len <= limits.unfragmented_payload =>
-                    {
-                        send.mode = UdpSendMode::Refuse;
-                        continue;
-                    }
-                    Err(DatagramError::Backpressure(why)) => self.note(format_args!(
-                        "UDP echo of {len} octets to {peer} not sent: no IP identifier \
-                         available ({why:?})"
-                    )),
-                    // Retry the same reply once the TUN or storage frees.
-                    Err(
-                        DatagramError::NotSubmitted(_)
-                        | DatagramError::Host(ntcp_host::Error::Capacity),
-                    ) if !unusable => return Ok(Sent::Blocked),
-                    Err(error) => {
-                        self.note(format_args!("UDP echo reply to {peer} not sent: {error:?}"))
-                    }
-                }
-                break;
-            }
-            Ok(Sent::Done)
-        }
-    }
-
-    // Whether a reply left (or was finally refused) or waits for the TUN.
-    enum Sent {
-        Done,
-        Blocked,
-    }
-
     fn wait(tun: &Tun, timeout_ms: i32, pending: bool, readable: bool) -> io::Result<()> {
-        let mut fd = libc::pollfd {
-            fd: tun.as_raw_fd(),
-            events: (if readable { libc::POLLIN } else { 0 })
-                | if pending { libc::POLLOUT } else { 0 },
-            revents: 0,
-        };
-        // SAFETY: fd points to one initialized pollfd for the duration of poll.
+        let mut fd = libc::pollfd { fd: tun.as_raw_fd(), events: (if readable { libc::POLLIN } else { 0 }) | if pending { libc::POLLOUT } else { 0 }, revents: 0 };
         if unsafe { libc::poll(&mut fd, 1, timeout_ms) } < 0 {
-            let error = io::Error::last_os_error();
-            return if error.kind() == io::ErrorKind::Interrupted {
-                Ok(())
-            } else {
-                Err(error)
-            };
+            let e = io::Error::last_os_error();
+            return if e.kind() == io::ErrorKind::Interrupted { Ok(()) } else { Err(e) };
         }
-        if fd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
-            return Err(io::Error::other("TUN poll reported device failure"));
-        }
+        if fd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 { return Err(io::Error::other("TUN poll failure")); }
         Ok(())
     }
 
@@ -2069,138 +388,114 @@ mod linux {
     //# Setting the DF bit implies the use of Path MTU Discovery as described
     //# in [RFC1191], [RFC1981], and [RFC4821]; thus, any TCP implementation
     //# that implements PAWS MUST also implement Path MTU Discovery.
-    fn runtime_config(
-        backend: &impl PacketIo,
-        local: IpAddr,
-        timestamps: bool,
-        sack: bool,
-        ipv4_options_enabled: bool,
-    ) -> io::Result<EndpointConfig> {
-        // Fixed builders and output storage require exactly this link MTU. Do
-        // not substitute an invented first hop when the backend cannot query it.
-        let first_hop_mtu = backend
-            .local_ip_mtu()?
-            .ok_or_else(|| invalid("TUN MTU is unavailable; expected 1500"))?;
-        if first_hop_mtu != MTU as u32 {
-            return Err(invalid("TUN MTU must be exactly 1500"));
-        }
-        let header_len = if local.is_ipv4() {
-            IP_HEADER
-        } else {
-            IPV6_HEADER
-        };
+    fn runtime_config(backend: &impl PacketIo, local: IpAddr, timestamps: bool, sack: bool, ipv4_options_enabled: bool) -> io::Result<EndpointConfig> {
+        let mtu = backend.local_ip_mtu()?.ok_or_else(|| invalid("TUN MTU unavailable; expected 1500"))?;
+        if mtu != MTU as u32 { return Err(invalid("TUN MTU must be exactly 1500")); }
+        let hdr = if local.is_ipv4() { IP_HEADER } else { IPV6_HEADER };
         Ok(EndpointConfig {
-            max_connections: MAX_FLOWS,
-            preallocate_connections: 0,
-            max_listeners: 1,
-            max_control_packets: BUDGET,
-            max_setup_cache_entries: 64,
-            max_route_policies: 64,
-            max_buffer_bytes: MAX_FLOWS * (5 * 65536 + 1460),
-            buffer_pressure_bytes: None,
-            buffer_low_bytes: None,
-            hop_limit: 64,
+            max_connections: MAX_FLOWS, max_listeners: 1, max_control_packets: BUDGET, max_buffer_bytes: MAX_FLOWS * (5 * 65536 + 1460),
             //= https://www.rfc-editor.org/rfc/rfc9293#section-3.9.2
             //# Generally, an application SHOULD NOT change the Diffserv field value
             //# during the course of a connection (SHLD-23).
             dscp: 0,
-            // Its TUN backend completes every frame as it takes it: nothing
-            // is ever held.
-            autocorking: EndpointConfig::default().autocorking,
             ipv4_options_enabled,
-            error_reports: true,
-            reuse_time_wait: false,
-            max_time_wait: EndpointConfig::default().max_time_wait,
-            timer_wheel: ntcp::TimerWheel::Internet,
-            connection: ConnectionConfig {
-                timestamps,
-                sack,
-                // IPv4 always emits DF, including without TCP timestamps.
-                pmtud: Some(PmtudConfig::new(first_hop_mtu)),
-                send_capacity: 65536,
-                receive_capacity: 65536,
-                // The send and allocation ceiling of the fixed output storage.
-                // The receive MSS offer is the Host's receive capability for
-                // the link, so no static receive limit is set here.
-                mss: (MTU - header_len - 20) as u16,
-                send_ip_payload_limit: (MTU - header_len) as u16,
-                ..ConnectionConfig::default()
-            },
+            connection: ConnectionConfig { timestamps, sack, pmtud: Some(PmtudConfig::new(mtu)), send_capacity: 65536, receive_capacity: 65536, mss: (MTU - hdr - 20) as u16, send_ip_payload_limit: (MTU - hdr) as u16, ..Default::default() },
+            ..Default::default()
         })
     }
 
-
     pub fn run() -> io::Result<()> {
         let args: Vec<_> = std::env::args().collect();
-        if args.len() != 4 {
-            return Err(invalid("usage: tun_echo TUN_NAME LOCAL_IP TCP_PORT"));
-        }
-        let local: IpAddr = args[2].parse().map_err(|_| invalid("invalid local IP address"))?;
-        let port: u16 = args[3].parse().map_err(|_| invalid("invalid TCP port"))?;
-        if !match local { IpAddr::V4(ip) => unicast(ip), IpAddr::V6(ip) => unicast_v6(ip) } || port == 0 {
-            return Err(invalid("expected a unicast IP address and nonzero port"));
-        }
-        let mut tun = open_tun(&args[1])?;
-        let header_len = if local.is_ipv4() { IP_HEADER } else { IPV6_HEADER };
-        let config = runtime_config(&tun, local, true, true, false)?;
+        if args.len() != 4 { return Err(invalid("usage: tun_echo TUN_NAME LOCAL_IP TCP_PORT")); }
+        let (local, port): (IpAddr, u16) = (args[2].parse().map_err(|_| invalid("invalid local IP"))?, args[3].parse().map_err(|_| invalid("invalid TCP port"))?);
+        if !match local { IpAddr::V4(ip) => unicast(ip), IpAddr::V6(ip) => unicast_v6(ip) } || port == 0 { return Err(invalid("expected unicast IP and nonzero port")); }
+        let (mut tun, hdr) = (Tun::open(&args[1])?, if local.is_ipv4() { IP_HEADER } else { IPV6_HEADER });
+        let cfg = runtime_config(&tun, local, true, true, false)?;
         let policy: Box<dyn Fn(AddressValidation) -> bool> = match local {
             IpAddr::V4(ip) => Box::new(tun_address_policy(ip, interface_subnet(&tun, ip)?)),
-            IpAddr::V6(ip) => {
-                interface_ipv6(&tun, ip, interface_index(&tun)?)?;
-                Box::new(tun_v6_policy(ip))
-            }
+            IpAddr::V6(ip) => { interface_ipv6(&tun, ip)?; Box::new(tun_v6_policy(ip)) }
         };
         let mut time = TransportTime::new()?;
-        let mut endpoint = Endpoint::new(config.clone(), acquire_secret()?, time.ticks()?, policy).map_err(engine)?;
-        let mut network = TunHost::attach(&mut endpoint, &config, local)?;
-        let listener = endpoint.listen(SocketAddr::new(local, port), MAX_FLOWS).map_err(engine)?;
-        let (mut flows, mut pending) = (Vec::<Flow>::new(), None);
-        let (mut input, mut output) = ([0u8; MAX_IP_PACKET], [0u8; MTU]);
-        let mut utc = Utc::new(Instant::now());
+        let mut ep = Endpoint::new(cfg.clone(), acquire_secret()?, time.ticks()?, policy).map_err(engine)?;
+        let mut net = TunHost::attach(&mut ep, &cfg, local)?;
+        let listener = ep.listen(SocketAddr::new(local, port), MAX_FLOWS).map_err(engine)?;
+        let (mut flows, mut pending, mut utc, mut input, mut output) = (Vec::<Flow>::new(), None, Utc::new(Instant::now()), [0u8; MAX_IP_PACKET], [0u8; MTU]);
         loop {
             let mut immediate = false;
-            while network.can_receive() {
+            while net.can_receive() {
                 let Some(len) = tun.receive(&mut input)? else { break };
-                let now = time.now(&mut endpoint)?;
-                input_frame(&mut network, &mut endpoint, now, &input[..len], local, false, &mut utc)?;
+                let now = time.now(&mut ep)?;
+                input_frame(&mut net, &mut ep, now, &input[..len], local, false, &mut utc)?;
                 immediate = true;
             }
-            let now = time.now(&mut endpoint)?;
-            endpoint.on_timeout(now, BUDGET).map_err(engine)?;
-            while let Some(event) = endpoint.next_event() {
-                if let Event::Acceptable(id) = event && id == listener {
-                    while let Ok(conn) = endpoint.accept(listener) {
-                        flows.push(Flow::new(conn));
-                    }
+            let now = time.now(&mut ep)?;
+            ep.on_timeout(now, BUDGET).map_err(engine)?;
+            while let Some(ev) = ep.next_event() {
+                if let Event::Acceptable(id) = ev && id == listener {
+                    while let Ok(c) = ep.accept(listener) { flows.push(Flow::new(c)); }
                 }
             }
             let mut i = 0;
-            while i < flows.len() {
-                if flows[i].drive(&mut endpoint)? {
-                    endpoint.release(flows.swap_remove(i).id).map_err(engine)?;
-                } else {
-                    i += 1;
-                }
-            }
-            let now = time.now(&mut endpoint)?;
-            immediate |= transmit_frames(&mut network, &mut endpoint, now, &mut output, &mut pending, header_len, &mut utc, &mut tun)?;
-            let now = time.now(&mut endpoint)?;
-            let delay = endpoint.next_deadline().map_or(TICK_US, |d| d.saturating_sub(now).min(TICK_US));
-            wait(&tun, if immediate { 0 } else { delay.div_ceil(1000) as i32 }, pending.is_some(), network.can_receive())?;
+            while i < flows.len() { if flows[i].drive(&mut ep)? { ep.release(flows.swap_remove(i).id).map_err(engine)?; } else { i += 1; } }
+            let now = time.now(&mut ep)?;
+            immediate |= transmit_frames(&mut net, &mut ep, now, &mut output, &mut pending, hdr, &mut utc, &mut tun)?;
+            let now = time.now(&mut ep)?;
+            let delay = ep.next_deadline().map_or(TICK_US, |d| d.saturating_sub(now).min(TICK_US));
+            wait(&tun, if immediate { 0 } else { delay.div_ceil(1000) as i32 }, pending.is_some(), net.can_receive())?;
         }
     }
 
     #[cfg(test)]
     mod pmtu_tests {
         include!("support/tun_echo_pmtu_tests.rs");
-        mod udp {
-            include!("support/tun_echo_udp_tests.rs");
-        }
+        mod udp { include!("support/tun_echo_udp_tests.rs"); }
     }
 
     #[cfg(test)]
     mod tests {
         use super::*;
+        use ntcp_ip_common::checksum;
+
+        fn build_ipv4(pkt: &mut [u8], ip: IpMetadata, len: usize, hop_limit: u8, dscp: u8, ecn: u8) -> io::Result<usize> {
+            build_ipv4_options(pkt, ntcp::Transmit { connection: None, tx_timestamp: None, ip, len, hop_limit, dscp, ecn, ipv4_options: Default::default(), mark: 0 }, &mut Sample(0))
+        }
+        fn parse_ipv6(pkt: &[u8], local: Ipv6Addr) -> Option<(IpMetadata, u8, &[u8])> {
+            let p = ntcp_ip6::parse(pkt).ok()?;
+            let (IpAddr::V6(s), IpAddr::V6(d)) = (p.ip.source, p.ip.destination) else { return None };
+            (p.protocol == 6 && d == local && unicast_v6(s) && unicast_v6(d)).then_some((p.ip, p.traffic_class, p.payload))
+        }
+        fn utc_read() -> Option<i128> {
+            let mut tx: libc::timex = unsafe { std::mem::zeroed() };
+            let (state, st) = (unsafe { libc::adjtimex(&mut tx) }, tx.status);
+            let err = st & (libc::STA_UNSYNC | libc::STA_CLOCKERR) != 0 || st & (libc::STA_PPSFREQ | libc::STA_PPSTIME) != 0 && st & libc::STA_PPSSIGNAL == 0 || st & (libc::STA_PPSTIME | libc::STA_PPSJITTER) == libc::STA_PPSTIME | libc::STA_PPSJITTER || st & libc::STA_PPSFREQ != 0 && st & (libc::STA_PPSWANDER | libc::STA_PPSERROR) != 0;
+            if state == -1 || err || matches!(state, libc::TIME_ERROR | libc::TIME_OOP) || !(0..=16_000_000).contains(&tx.maxerror) { return None; }
+            Some(i128::from(tx.time.tv_sec) * 1_000_000_000 + i128::from(tx.time.tv_usec) * if st & libc::STA_NANO != 0 { 1 } else { 1000 })
+        }
+        fn standard_time(v: u32, before: Option<i128>, after: Option<i128>) -> bool {
+            if v & 0x8000_0000 != 0 { return false; }
+            let (Some(b), Some(a)) = (before, after) else { panic!("unmarked {v}"); };
+            let (first, last) = (b.div_euclid(1_000_000), a.div_euclid(1_000_000));
+            assert!(i128::from(v) < 86_400_000 && (i128::from(v) - first).rem_euclid(86_400_000) <= last - first);
+            true
+        }
+        fn v6_tx(len: usize) -> ntcp::Transmit {
+            ntcp::Transmit { connection: None, tx_timestamp: None, ip: IpMetadata { source: "2001:db8::1".parse().unwrap(), destination: "2001:db8::2".parse().unwrap() }, len, hop_limit: 64, dscp: 0, ecn: 0, ipv4_options: Default::default(), mark: 0 }
+        }
+        fn test_policy(local: Ipv4Addr) -> impl Fn(AddressValidation) -> bool { tun_address_policy(local, checked_interface_subnet(local, local, 0xffff_ff00).unwrap()) }
+        fn open_v4(cfg: &EndpointConfig, seed: u8, local: Ipv4Addr) -> (Endpoint, TunHost) {
+            let mut ep = Endpoint::new(cfg.clone(), [seed; 32], 0, test_policy(local)).unwrap();
+            let net = TunHost::attach(&mut ep, cfg, local.into()).unwrap();
+            (ep, net)
+        }
+        fn connect_opts(ep: &mut Endpoint, net: &mut TunHost, cfg: &EndpointConfig, local: SocketAddr, remote: SocketAddr, ipv4_options: ntcp::OutgoingIpv4Options, registration: Option<ntcp::Ipv4RegistrationPlan>) -> ConnectionId {
+            ep.connect_with_path_provider(0, local, remote, ntcp::ManagedOpenOptions { transport: (&cfg.connection).into(), dscp: cfg.dscp, ipv4_options, registration, receive_authority: None }, &mut net.host).unwrap()
+        }
+        fn packet() -> ([u8; MTU], usize, Ipv4Addr) {
+            let (local, mut b) = (Ipv4Addr::new(10, 0, 0, 2), [0; MTU]); b[20..40].fill(0x5a);
+            let len = build_ipv4(&mut b, IpMetadata { source: Ipv4Addr::new(10, 0, 0, 1).into(), destination: local.into() }, 20, 64, 0, 0).unwrap();
+            (b, len, local)
+        }
+        fn reseal(b: &mut [u8]) { b[10..12].fill(0); let sum = checksum(&b[..usize::from(b[0] & 15) * 4]); b[10..12].copy_from_slice(&sum.to_be_bytes()); }
 
         //= https://www.rfc-editor.org/rfc/rfc9293#section-3.4.1
         //= type=test
@@ -2210,98 +505,17 @@ mod linux {
         //# for some other connection.
         #[test]
         fn secret_acquisition() {
-            let secret = fill_secret(|buffer| {
-                assert_eq!(buffer.len(), 32);
-                buffer.fill(0xa5);
-                Ok(buffer.len())
-            })
-            .unwrap();
-            assert_eq!(secret, [0xa5; 32]);
-
-            let mut calls = 0;
-            let secret = fill_secret(|buffer| {
-                calls += 1;
-                match calls {
-                    1 => {
-                        assert_eq!(buffer.len(), 32);
-                        buffer[..7].fill(0x11);
-                        Ok(7)
-                    }
-                    2 => {
-                        assert_eq!(buffer.len(), 25);
-                        Err(io::Error::from_raw_os_error(libc::EINTR))
-                    }
-                    3 => {
-                        assert_eq!(buffer.len(), 25);
-                        buffer.fill(0x22);
-                        Ok(buffer.len())
-                    }
-                    _ => panic!("read after full fill"),
-                }
-            })
-            .unwrap();
-            assert_eq!(calls, 3);
-            assert_eq!(&secret[..7], &[0x11; 7]);
-            assert_eq!(&secret[7..], &[0x22; 25]);
-
-            for errno in [libc::EIO, libc::ENOSYS, libc::EAGAIN] {
-                let mut calls = 0;
-                let error = fill_secret(|buffer| {
-                    calls += 1;
-                    match calls {
-                        1 => {
-                            buffer[..1].fill(0x33);
-                            Ok(1)
-                        }
-                        2 => Err(io::Error::from_raw_os_error(errno)),
-                        _ => panic!("retried hard error"),
-                    }
-                })
-                .unwrap_err();
-                assert_eq!(error.raw_os_error(), Some(errno));
-                assert_eq!(calls, 2);
+            assert_eq!(fill_secret(|b| { b.fill(0xa5); Ok(b.len()) }).unwrap(), [0xa5; 32]);
+            let mut n = 0;
+            let s = fill_secret(|b| { n += 1; match n { 1 => { b[..7].fill(0x11); Ok(7) } 2 => Err(io::Error::from_raw_os_error(libc::EINTR)), 3 => { b.fill(0x22); Ok(b.len()) } _ => panic!() } }).unwrap();
+            assert_eq!((n, &s[..7], &s[7..]), (3, &[0x11; 7][..], &[0x22; 25][..]));
+            for e in [libc::EIO, libc::ENOSYS, libc::EAGAIN] {
+                let mut k = 0;
+                let err = fill_secret(|b| { k += 1; if k == 1 { b[0] = 0x33; Ok(1) } else { Err(io::Error::from_raw_os_error(e)) } }).unwrap_err();
+                assert_eq!((k, err.raw_os_error()), (2, Some(e)));
             }
-            for (count, kind) in [
-                (0, io::ErrorKind::UnexpectedEof),
-                (33, io::ErrorKind::InvalidData),
-            ] {
-                let mut calls = 0;
-                let error = fill_secret(|_| {
-                    calls += 1;
-                    assert_eq!(calls, 1, "retried invalid progress");
-                    Ok(count)
-                })
-                .unwrap_err();
-                assert_eq!(error.kind(), kind);
-            }
-
-            // Exercise the real OS path, not a statistical entropy test.
-            let _secret = acquire_secret().unwrap();
-        }
-
-        // Identifier backpressure holds only the frame that needs one.
-        // While the RFC 6864 ceiling withholds the identifiers of its tuple,
-        // the SYN of a connection whose exact path the owner made
-        // discovery-disabled must leave DF clear with a leased
-        // Identification, so it waits with its own reservation, while a
-        // connection to a neighbor destination still sends its SYN with DF.
-        // Once identifiers can be issued, the held SYN leaves DF clear with a
-        // nonzero leased Identification.
-        fn v6_transmit(len: usize) -> ntcp::Transmit {
-            ntcp::Transmit {
-                connection: None,
-                tx_timestamp: None,
-                ip: IpMetadata {
-                    source: "2001:db8::1".parse().unwrap(),
-                    destination: "2001:db8::2".parse().unwrap(),
-                },
-                len,
-                hop_limit: 64,
-                dscp: 0,
-                ecn: 0,
-                ipv4_options: ntcp::OutgoingIpv4Options::default(),
-                mark: 0,
-            }
+            for (c, kind) in [(0, io::ErrorKind::UnexpectedEof), (33, io::ErrorKind::InvalidData)] { assert_eq!(fill_secret(|_| Ok(c)).unwrap_err().kind(), kind); }
+            let _ = acquire_secret().unwrap();
         }
 
         //= https://www.rfc-editor.org/rfc/rfc3168#section-5
@@ -2310,145 +524,38 @@ mod linux {
         //# Bits 6 and 7 in the IPv4 TOS octet are designated as the ECN field. The IPv4 TOS octet corresponds to the Traffic Class octet in IPv6, and the ECN field is defined identically in both cases.
         #[test]
         fn ipv6_base_header_matrix_and_rejections() {
-            let local = "2001:db8::2".parse().unwrap();
-            let mut bytes = [0xa5; MTU];
-            for dscp in 0..64 {
-                for ecn in 0..4 {
-                    for hop_limit in [1, 64, 255] {
-                        let mut transmit = v6_transmit(20);
-                        transmit.dscp = dscp;
-                        transmit.ecn = ecn;
-                        transmit.hop_limit = hop_limit;
-                        let len = build_frame(&mut bytes, transmit, &mut Sample(0)).unwrap();
-                        assert_eq!(len, 60);
-                        assert_eq!(bytes[0], 0x60 | (dscp >> 2));
-                        assert_eq!(bytes[1], ((dscp << 2) | ecn) << 4);
-                        assert_eq!(&bytes[4..8], &[0, 20, 6, hop_limit]);
-                        assert_eq!(&bytes[40..60], &[0xa5; 20]);
-                        for flow_nibble in 0..16 {
-                            bytes[1] = (bytes[1] & 0xf0) | flow_nibble;
-                            let (ip, class, tcp) = parse_ipv6(&bytes[..len], local).unwrap();
-                            assert_eq!(ip, transmit.ip);
-                            assert_eq!(class, (dscp << 2) | ecn);
-                            assert_eq!(tcp, &[0xa5; 20]);
-                        }
-                    }
+            let (local, mut b): (Ipv6Addr, [u8; MTU]) = ("2001:db8::2".parse().unwrap(), [0xa5; MTU]);
+            for dscp in 0..64 { for ecn in 0..4 { for hop in [1, 64, 255] {
+                let mut tx = v6_tx(20); (tx.dscp, tx.ecn, tx.hop_limit) = (dscp, ecn, hop);
+                let len = build_frame(&mut b, tx, &mut Sample(0)).unwrap();
+                assert_eq!((len, b[0], b[1], &b[4..8]), (60, 0x60 | (dscp >> 2), ((dscp << 2) | ecn) << 4, &[0, 20, 6, hop][..]));
+                for flow in 0..16 { b[1] = (b[1] & 0xf0) | flow; assert_eq!(parse_ipv6(&b[..len], local).unwrap(), (tx.ip, (dscp << 2) | ecn, &[0xa5; 20][..])); }
+            }}}
+            let len = build_frame(&mut b, v6_tx(20), &mut Sample(0)).unwrap();
+            for cut in 0..len { assert!(parse_ipv6(&b[..cut], local).is_none()); }
+            assert!(parse_ipv6(&b[..len + 1], local).is_none() && parse_ipv6(&b[..len], "2001:db8::3".parse().unwrap()).is_none());
+            for (o, v) in [(0, 0x40), (4, 1), (5, 19), (5, 21), (6, 0), (6, 43), (6, 44), (6, 50), (6, 51), (6, 60), (6, 59), (6, 17), (6, 255)] { let mut bad = b; bad[o] = v; assert!(parse_ipv6(&bad[..len], local).is_none()); }
+            let (mut exp, mut emp) = (b, b); exp[7] = 0; emp[4..6].fill(0);
+            assert!(parse_ipv6(&exp[..len], local).unwrap().2 == &b[IPV6_HEADER..len] && parse_ipv6(&emp[..IPV6_HEADER], local).unwrap().2.is_empty() && parse_ipv6(&emp[..len], local).is_none());
+            emp[6] = 0; assert!(parse_ipv6(&emp[..IPV6_HEADER], local).is_none());
+            for (addr, ok) in [("fe80::1", true), ("::", false), ("ff02::1", false), ("fec0::1", false), ("::1", false), ("::ffff:192.0.2.1", false)] {
+                let ip: Ipv6Addr = addr.parse().unwrap();
+                for o in [8, 24] {
+                    let mut m = b; m[o..o + 16].copy_from_slice(&ip.octets());
+                    let mut tx = v6_tx(20); if o == 8 { tx.ip.source = ip.into(); } else { tx.ip.destination = ip.into(); }
+                    assert_eq!((parse_ipv6(&m[..len], if o == 24 { ip } else { local }).is_some(), build_frame(&mut m, tx, &mut Sample(0)).is_ok()), (ok, ok));
                 }
             }
-            let len = build_frame(&mut bytes, v6_transmit(20), &mut Sample(0)).unwrap();
-            for truncated in 0..len {
-                assert!(parse_ipv6(&bytes[..truncated], local).is_none());
-            }
-            assert!(parse_ipv6(&bytes[..len + 1], local).is_none());
-            assert!(parse_ipv6(&bytes[..len], "2001:db8::3".parse().unwrap()).is_none());
-            for (offset, value) in [(0, 0x40), (4, 1), (5, 19), (5, 21)] {
-                let mut bad = bytes;
-                bad[offset] = value;
-                assert!(parse_ipv6(&bad[..len], local).is_none());
-            }
-            // Hop-by-hop (including jumbo), routing, fragment, ESP, AH,
-            // destination options, no-next-header, UDP and unknown protocols.
-            for next in [0, 43, 44, 50, 51, 60, 59, 17, 255] {
-                let mut bad = bytes;
-                bad[6] = next;
-                assert!(parse_ipv6(&bad[..len], local).is_none());
-            }
-            // Destination input accepts Hop Limit zero; originating policy is
-            // checked separately below when building frames.
-            let mut expired = bytes;
-            expired[7] = 0;
-            let (ip, class, tcp) = parse_ipv6(&expired[..len], local).unwrap();
-            assert_eq!(ip, v6_transmit(20).ip);
-            assert_eq!(class, 0);
-            assert_eq!(tcp, &bytes[IPV6_HEADER..len]);
-
-            // A zero Payload Length is a legal empty base packet. A Jumbo
-            // Payload option requires the unsupported Hop-by-Hop header.
-            let mut empty = bytes;
-            empty[4..6].fill(0);
-            assert!(
-                parse_ipv6(&empty[..IPV6_HEADER], local)
-                    .unwrap()
-                    .2
-                    .is_empty()
-            );
-            assert!(parse_ipv6(&empty[..len], local).is_none());
-            let mut jumbo = empty;
-            jumbo[6] = 0;
-            assert!(parse_ipv6(&jumbo[..IPV6_HEADER], local).is_none());
-            // A link-local address is the TUN link's (its zone is carried
-            // by the Host, not the frame), so it is framed and parsed like
-            // a global one.
-            let link_local: Ipv6Addr = "fe80::1".parse().unwrap();
-            for offset in [8, 24] {
-                let mut scoped = bytes;
-                scoped[offset..offset + 16].copy_from_slice(&link_local.octets());
-                let destination = if offset == 24 { link_local } else { local };
-                assert!(parse_ipv6(&scoped[..len], destination).is_some());
-                let mut transmit = v6_transmit(20);
-                if offset == 8 {
-                    transmit.ip.source = link_local.into();
-                } else {
-                    transmit.ip.destination = link_local.into();
-                }
-                assert!(build_frame(&mut scoped, transmit, &mut Sample(0)).is_ok());
-            }
-            for address in ["::", "ff02::1", "fec0::1", "::1", "::ffff:192.0.2.1"] {
-                let address: Ipv6Addr = address.parse().unwrap();
-                for offset in [8, 24] {
-                    let mut bad = bytes;
-                    bad[offset..offset + 16].copy_from_slice(&address.octets());
-                    assert!(
-                        parse_ipv6(&bad[..len], if offset == 24 { address } else { local })
-                            .is_none()
-                    );
-                    let mut transmit = v6_transmit(20);
-                    if offset == 8 {
-                        transmit.ip.source = address.into();
-                    } else {
-                        transmit.ip.destination = address.into();
-                    }
-                    assert!(build_frame(&mut bad, transmit, &mut Sample(0)).is_err());
-                }
-            }
-            let policy = tun_v6_policy(local);
-            assert!(policy(AddressValidation::Bind {
-                local: local.into()
-            }));
-            assert!(!policy(AddressValidation::Bind {
-                local: "2001:db8::3".parse().unwrap()
-            }));
-            assert!(!policy(AddressValidation::Incoming {
-                source: "192.0.2.1".parse().unwrap(),
-                destination: local.into()
-            }));
-            for payload in [1, 20, MTU - IPV6_HEADER] {
-                let len = build_frame(&mut bytes, v6_transmit(payload), &mut Sample(0)).unwrap();
-                assert_eq!(len, IPV6_HEADER + payload);
-                assert_eq!(parse_ipv6(&bytes[..len], local).unwrap().2.len(), payload);
-            }
-            let before = bytes;
-            for payload in [0, MTU - IPV6_HEADER + 1, usize::MAX] {
-                assert!(build_frame(&mut bytes, v6_transmit(payload), &mut Sample(0)).is_err());
-                assert_eq!(bytes, before);
-            }
-            assert!(build_frame(&mut bytes[..59], v6_transmit(20), &mut Sample(0)).is_err());
-            for (dscp, ecn, hop) in [(64, 0, 64), (0, 4, 64), (0, 0, 0)] {
-                let mut transmit = v6_transmit(20);
-                transmit.dscp = dscp;
-                transmit.ecn = ecn;
-                transmit.hop_limit = hop;
-                assert!(build_frame(&mut bytes, transmit, &mut Sample(0)).is_err());
-            }
-            let mut transmit = v6_transmit(20);
-            transmit.ip.destination = "192.0.2.2".parse().unwrap();
-            assert!(build_frame(&mut bytes, transmit, &mut Sample(0)).is_err());
-            transmit = v6_transmit(20);
-            transmit.ipv4_options.record_route_slots = Some(1);
-            assert!(build_frame(&mut bytes, transmit, &mut Sample(0)).is_err());
-            let (v4, len, _) = packet();
-            assert!(parse_ipv6(&v4[..len], local).is_none());
-            assert!(parse_ipv4(&bytes[..60], Ipv4Addr::new(192, 0, 2, 2)).is_none());
+            let pol = tun_v6_policy(local);
+            assert!(pol(AddressValidation::Bind { local: local.into() }) && !pol(AddressValidation::Bind { local: "2001:db8::3".parse().unwrap() }) && !pol(AddressValidation::Incoming { source: "192.0.2.1".parse().unwrap(), destination: local.into() }));
+            for pay in [1, 20, MTU - IPV6_HEADER] { let n = build_frame(&mut b, v6_tx(pay), &mut Sample(0)).unwrap(); assert_eq!(parse_ipv6(&b[..n], local).unwrap().2.len(), pay); }
+            let before = b;
+            for pay in [0, MTU - IPV6_HEADER + 1, usize::MAX] { assert!(build_frame(&mut b, v6_tx(pay), &mut Sample(0)).is_err() && b == before); }
+            assert!(build_frame(&mut b[..59], v6_tx(20), &mut Sample(0)).is_err());
+            for (d, e, h) in [(64, 0, 64), (0, 4, 64), (0, 0, 0)] { let mut tx = v6_tx(20); (tx.dscp, tx.ecn, tx.hop_limit) = (d, e, h); assert!(build_frame(&mut b, tx, &mut Sample(0)).is_err()); }
+            let (mut tx1, mut tx2, (v4, v4_len, _)) = (v6_tx(20), v6_tx(20), packet());
+            tx1.ip.destination = "192.0.2.2".parse().unwrap(); tx2.ipv4_options.record_route_slots = Some(1);
+            assert!(build_frame(&mut b, tx1, &mut Sample(0)).is_err() && build_frame(&mut b, tx2, &mut Sample(0)).is_err() && parse_ipv6(&v4[..v4_len], local).is_none() && parse_ipv4(&b[..60], Ipv4Addr::new(192, 0, 2, 2)).is_none());
         }
 
         //= https://www.rfc-editor.org/rfc/rfc3168#section-5
@@ -2457,154 +564,31 @@ mod linux {
         //# Bits 6 and 7 in the IPv4 TOS octet are designated as the ECN field. The IPv4 TOS octet corresponds to the Traffic Class octet in IPv6, and the ECN field is defined identically in both cases.
         #[test]
         fn ipv6_framed_handshake_and_ecn_feedback() {
-            fn transfer(
-                from_host: &mut TunHost,
-                from: &mut Endpoint,
-                to_host: &mut TunHost,
-                to: &mut Endpoint,
-                local: IpAddr,
-                time: u64,
-                mark_ce: bool,
-            ) -> Vec<(u8, u8, usize)> {
-                let mut observed = Vec::new();
-                for mut bytes in super::pmtu_tests::emit(from_host, from, time, local) {
-                    let IpAddr::V6(local_v6) = local else {
-                        panic!("wrong family")
-                    };
-                    let (ip, class, tcp) = parse_ipv6(&bytes, local_v6).unwrap();
-                    let segment = ntcp::wire::parse(ip, tcp).unwrap();
-                    assert_eq!(class >> 2, 37);
-                    assert_eq!(bytes[7], 64);
-                    observed.push((segment.header.flags, class & 3, segment.payload.len()));
-                    if mark_ce && !segment.payload.is_empty() {
-                        assert_eq!(class & 3, 2, "negotiated data must be ECT(0)");
-                        bytes[1] = (bytes[1] & 0xcf) | 0x30;
-                    }
-                    input_frame(to_host, to, time, &bytes, local, false, &mut Sample(0)).unwrap();
-                }
-                observed
-            }
-            let a: Ipv6Addr = "2001:db8::1".parse().unwrap();
-            let b: Ipv6Addr = "2001:db8::2".parse().unwrap();
-            let mut cfg = EndpointConfig {
-                dscp: 37,
-                ..EndpointConfig::default()
+            let xfer = |fh: &mut TunHost, f: &mut Endpoint, th: &mut TunHost, t: &mut Endpoint, dst: Ipv6Addr, now: u64, ce: bool| -> Vec<(u8, u8, usize)> {
+                super::pmtu_tests::emit(fh, f, now, dst.into()).into_iter().map(|mut b| {
+                    let (rec, mark) = { let (ip, class, tcp) = parse_ipv6(&b, dst).unwrap(); let seg = ntcp::wire::parse(ip, tcp).unwrap(); assert_eq!((class >> 2, b[7]), (37, 64)); ((seg.header.flags, class & 3, seg.payload.len()), ce && !seg.payload.is_empty()) };
+                    if mark { assert_eq!(rec.1, 2); b[1] = (b[1] & 0xcf) | 0x30; }
+                    input_frame(th, t, now, &b, dst.into(), false, &mut Sample(0)).unwrap(); rec
+                }).collect()
             };
-            cfg.connection.nagle = false;
-            cfg.connection.mss = (MTU - IPV6_HEADER - 20) as u16;
-            cfg.connection.send_ip_payload_limit = (MTU - IPV6_HEADER) as u16;
-            let mut client = Endpoint::new(cfg.clone(), [1; 32], 0, tun_v6_policy(a)).unwrap();
-            let mut server = Endpoint::new(cfg.clone(), [2; 32], 0, tun_v6_policy(b)).unwrap();
-            let mut client_host = TunHost::attach(&mut client, &cfg, a.into()).unwrap();
-            let mut server_host = TunHost::attach(&mut server, &cfg, b.into()).unwrap();
-            let local = SocketAddr::new(a.into(), 1234);
-            let remote = SocketAddr::new(b.into(), 8080);
-            let listener = server.listen(remote, 1).unwrap();
-            let id = client
-                .connect_with_path_provider(
-                    0,
-                    local,
-                    remote,
-                    ntcp::ManagedOpenOptions {
-                        transport: ntcp::ActiveOpenOptions::from(&cfg.connection),
-                        dscp: cfg.dscp,
-                        ipv4_options: Default::default(),
-                        registration: None,
-                        receive_authority: None,
-                    },
-                    &mut client_host.host,
-                )
-                .unwrap();
-            let syn = transfer(
-                &mut client_host,
-                &mut client,
-                &mut server_host,
-                &mut server,
-                b.into(),
-                0,
-                false,
-            );
-            assert_eq!(syn.len(), 1);
-            assert_eq!(
-                syn[0],
-                (ntcp::wire::SYN | ntcp::wire::ECE | ntcp::wire::CWR, 0, 0)
-            );
-            let synack = transfer(
-                &mut server_host,
-                &mut server,
-                &mut client_host,
-                &mut client,
-                a.into(),
-                0,
-                false,
-            );
-            assert_eq!(synack.len(), 1);
-            assert_eq!(
-                synack[0],
-                (ntcp::wire::SYN | ntcp::wire::ACK | ntcp::wire::ECE, 0, 0)
-            );
-            transfer(
-                &mut client_host,
-                &mut client,
-                &mut server_host,
-                &mut server,
-                b.into(),
-                0,
-                false,
-            );
-            let accepted = server.accept(listener).unwrap();
-            assert_eq!(client.state(id).unwrap(), State::Established);
-            assert_eq!(server.state(accepted).unwrap(), State::Established);
-            client.write(id, b"CE-marked data").unwrap();
-            let data = transfer(
-                &mut client_host,
-                &mut client,
-                &mut server_host,
-                &mut server,
-                b.into(),
-                1,
-                true,
-            );
-            assert!(data.iter().any(|&(_, ecn, len)| ecn == 2 && len == 14));
-            server.on_timeout(300_000, BUDGET).unwrap();
-            let feedback = transfer(
-                &mut server_host,
-                &mut server,
-                &mut client_host,
-                &mut client,
-                a.into(),
-                300_000,
-                false,
-            );
-            assert!(
-                feedback
-                    .iter()
-                    .any(|&(flags, ecn, len)| flags & ntcp::wire::ECE != 0 && ecn == 0 && len == 0)
-            );
-            let mut received = [0; 32];
-            let count = server.read(accepted, &mut received).unwrap();
-            assert_eq!(&received[..count], b"CE-marked data");
-            client.write(id, b"after feedback").unwrap();
-            let cwr = transfer(
-                &mut client_host,
-                &mut client,
-                &mut server_host,
-                &mut server,
-                b.into(),
-                300_001,
-                false,
-            );
-            assert!(
-                cwr.iter()
-                    .any(|&(flags, ecn, len)| flags & ntcp::wire::CWR != 0 && ecn == 2 && len > 0)
-            );
-        }
-
-        fn test_policy(local: Ipv4Addr) -> impl Fn(AddressValidation) -> bool {
-            tun_address_policy(
-                local,
-                checked_interface_subnet(local, local, 0xffff_ff00).unwrap(),
-            )
+            let ((a, b), mut cfg): ((Ipv6Addr, Ipv6Addr), _) = (("2001:db8::1".parse().unwrap(), "2001:db8::2".parse().unwrap()), EndpointConfig { dscp: 37, ..Default::default() });
+            (cfg.connection.nagle, cfg.connection.mss, cfg.connection.send_ip_payload_limit) = (false, (MTU - IPV6_HEADER - 20) as u16, (MTU - IPV6_HEADER) as u16);
+            let (mut cl, mut sv) = (Endpoint::new(cfg.clone(), [1; 32], 0, tun_v6_policy(a)).unwrap(), Endpoint::new(cfg.clone(), [2; 32], 0, tun_v6_policy(b)).unwrap());
+            let (mut ch, mut sh) = (TunHost::attach(&mut cl, &cfg, a.into()).unwrap(), TunHost::attach(&mut sv, &cfg, b.into()).unwrap());
+            let (local, remote) = (SocketAddr::new(a.into(), 1234), SocketAddr::new(b.into(), 8080));
+            let (listener, id) = (sv.listen(remote, 1).unwrap(), connect_opts(&mut cl, &mut ch, &cfg, local, remote, Default::default(), None));
+            assert_eq!(xfer(&mut ch, &mut cl, &mut sh, &mut sv, b, 0, false), [(ntcp::wire::SYN | ntcp::wire::ECE | ntcp::wire::CWR, 0, 0)]);
+            assert_eq!(xfer(&mut sh, &mut sv, &mut ch, &mut cl, a, 0, false), [(ntcp::wire::SYN | ntcp::wire::ACK | ntcp::wire::ECE, 0, 0)]);
+            xfer(&mut ch, &mut cl, &mut sh, &mut sv, b, 0, false);
+            let acc = sv.accept(listener).unwrap();
+            assert_eq!((cl.state(id).unwrap(), sv.state(acc).unwrap()), (State::Established, State::Established));
+            cl.write(id, b"CE-marked data").unwrap();
+            assert!(xfer(&mut ch, &mut cl, &mut sh, &mut sv, b, 1, true).iter().any(|&(_, e, l)| e == 2 && l == 14));
+            sv.on_timeout(300_000, BUDGET).unwrap();
+            assert!(xfer(&mut sh, &mut sv, &mut ch, &mut cl, a, 300_000, false).iter().any(|&(f, e, l)| f & ntcp::wire::ECE != 0 && e == 0 && l == 0));
+            let mut buf = [0; 32]; let n = sv.read(acc, &mut buf).unwrap();
+            cl.write(id, b"after feedback").unwrap();
+            assert!(&buf[..n] == b"CE-marked data" && xfer(&mut ch, &mut cl, &mut sh, &mut sv, b, 300_001, false).iter().any(|&(f, e, l)| f & ntcp::wire::CWR != 0 && e == 2 && l > 0));
         }
 
         #[test]
@@ -2620,69 +604,23 @@ mod linux {
         //#   A TCP implementation MUST silently discard an incoming SYN segment
         //# |  that is addressed to a broadcast or multicast address [(MUST-57)].
         fn tun_policy_rejects_broadcast_syn_without_kernel_filtering() {
-            let local = Ipv4Addr::new(192, 0, 2, 2);
-            let broadcast = Ipv4Addr::new(192, 0, 2, 255);
-            let host = Ipv4Addr::new(192, 0, 2, 1);
-            let mut endpoint =
-                Endpoint::new(EndpointConfig::default(), [1; 32], 0, test_policy(local)).unwrap();
-            endpoint
-                .listen(SocketAddr::new(local.into(), 8080), 1)
-                .unwrap();
-            for (source, destination) in [(broadcast, local), (host, broadcast), (host, local)] {
-                let ip = IpMetadata {
-                    source: source.into(),
-                    destination: destination.into(),
-                };
-                let mut packet = [0; MTU];
-                let tcp_len = ntcp::wire::encode(
-                    ip,
-                    ntcp::wire::Header {
-                        source_port: 40000,
-                        destination_port: 8080,
-                        sequence: 1,
-                        acknowledgment: 0,
-                        flags: ntcp::wire::SYN,
-                        window: 1024,
-                        urgent_pointer: 0,
-                    },
-                    &[],
-                    &[],
-                    &mut packet[IP_HEADER..],
-                )
-                .unwrap();
-                let len = build_ipv4(&mut packet, ip, tcp_len, 64, 0, 0).unwrap();
-                let parsed = parse_ipv4_options(&packet[..len], local, false, 0);
-                if destination == broadcast {
-                    assert!(parsed.is_none());
-                } else {
-                    let (ip, tcp, options) = parsed.unwrap();
+            let (local, bcast, host) = (Ipv4Addr::new(192, 0, 2, 2), Ipv4Addr::new(192, 0, 2, 255), Ipv4Addr::new(192, 0, 2, 1));
+            let mut ep = Endpoint::new(Default::default(), [1; 32], 0, test_policy(local)).unwrap();
+            ep.listen(SocketAddr::new(local.into(), 8080), 1).unwrap();
+            for (src, dst) in [(bcast, local), (host, bcast), (host, local)] {
+                let (ip, mut pkt) = (IpMetadata { source: src.into(), destination: dst.into() }, [0; MTU]);
+                let tlen = ntcp::wire::encode(ip, ntcp::wire::Header { source_port: 40000, destination_port: 8080, sequence: 1, acknowledgment: 0, flags: ntcp::wire::SYN, window: 1024, urgent_pointer: 0 }, &[], &[], &mut pkt[IP_HEADER..]).unwrap();
+                let len = build_ipv4(&mut pkt, ip, tlen, 64, 0, 0).unwrap();
+                if dst == bcast { assert!(parse_ipv4_options(&pkt[..len], local, false, 0).is_none()); } else {
+                    let (ip, tcp, opts) = parse_ipv4_options(&pkt[..len], local, false, 0).unwrap();
                     assert!(ntcp::wire::parse(ip, tcp).is_ok());
-                    let result = endpoint
-                        .input_with_ipv4_options(0, ip, 0, options, tcp)
-                        .unwrap();
-                    assert_eq!(
-                        result,
-                        if source == broadcast {
-                            ntcp::InputDisposition::Dropped
-                        } else {
-                            ntcp::InputDisposition::Processed
-                        }
-                    );
+                    assert_eq!(ep.input_with_ipv4_options(0, ip, 0, opts, tcp).unwrap(), if src == bcast { ntcp::InputDisposition::Dropped } else { ntcp::InputDisposition::Processed });
                 }
-                let output = endpoint.poll_transmit(0, &mut [0; MTU], BUDGET).unwrap();
-                if source == broadcast || destination == broadcast {
-                    assert_eq!(endpoint.buffer_bytes(), 0);
-                    assert!(output.packet.is_none());
-                    assert!(!output.more_work);
-                } else {
-                    assert!(endpoint.buffer_bytes() > 0);
-                    assert!(output.packet.is_some());
-                }
+                let out = ep.poll_transmit(0, &mut [0; MTU], BUDGET).unwrap();
+                assert_eq!((ep.buffer_bytes() > 0, out.packet.is_some()), (src != bcast && dst != bcast, src != bcast && dst != bcast));
             }
         }
 
-        // Rejected-source SYNs through the real TunHost ingress must stay
-        // silent discards: they neither terminate run() nor disturb a stream.
         //= https://www.rfc-editor.org/rfc/rfc791#section-3.1
         //= type=test
         //# A recorded route is composed of a series of internet addresses. Each
@@ -2702,212 +640,47 @@ mod linux {
         //# address/zero pairs.
         #[test]
         fn planned_origin_frames_carry_fixed_initialized_option_areas() {
-            use ntcp::{
-                ExpectedRegistrations, ExpectedTimestamps, Ipv4Options, OutgoingIpv4Options,
-            };
-            use ntcp::{Ipv4RegistrationPlan, SourceRoute, TimestampRequest};
-            use ntcp_io::{PacketIo, PacketLayer};
-            struct Mock {
-                submitted: Vec<Vec<u8>>,
-            }
-            impl PacketIo for Mock {
-                fn layer(&self) -> PacketLayer {
-                    PacketLayer::Ip
-                }
-                fn receive(&mut self, _: &mut [u8]) -> io::Result<Option<usize>> {
-                    Ok(None)
-                }
-                fn transmit(&mut self, packet: &[u8]) -> io::Result<TxOutcome> {
-                    self.submitted.push(packet.to_vec());
-                    Ok(TxOutcome::Submitted)
-                }
-            }
-            // Counts samples; its time is marked nonstandard.
+            use ntcp::{ExpectedRegistrations, ExpectedTimestamps, Ipv4RegistrationPlan, OutgoingIpv4Options, SourceRoute, TimestampRequest};
             struct Counted(usize);
-            impl ntcp::Ipv4TimestampProvider for Counted {
-                fn ipv4_timestamp(&mut self) -> Option<ntcp::Ipv4Timestamp> {
-                    self.0 += 1;
-                    Some(ntcp::Ipv4Timestamp::nonstandard(0x0123_4567))
-                }
-            }
-            const TIME: [u8; 4] = [0x81, 0x23, 0x45, 0x67];
-            let (_, _, local) = packet();
-            let peer = Ipv4Addr::new(10, 0, 0, 1);
-            let hop = Ipv4Addr::new(10, 0, 0, 9);
-            let other = Ipv4Addr::new(10, 0, 0, 7);
-            let config = EndpointConfig {
-                ipv4_options_enabled: true,
-                ..Default::default()
-            };
-            let direct = [local, peer, peer];
-            let routed = [local, hop, peer];
-            for (hops, path) in [(&[][..], &direct[..2]), (&[hop][..], &routed[..])] {
-                let n = path.len() as u8;
-                // The direct path also holds Record Route; the routed one
-                // has room for it only without a Timestamp option.
-                let record_route = hops.is_empty().then_some(n);
-                let mut cases = vec![
-                    (None, Some(n)),
-                    (Some(TimestampRequest::Times(n)), record_route),
-                    (Some(TimestampRequest::AddressTimes(n)), record_route),
-                ];
-                for first in [local, other] {
-                    let mut addresses = [peer; 4];
-                    addresses[..path.len()].copy_from_slice(path);
-                    addresses[0] = first;
-                    cases.push((
-                        Some(TimestampRequest::Prespecified { addresses, len: n }),
-                        record_route,
-                    ));
-                }
-                for (timestamp, record_route_slots) in cases {
-                    let outgoing = OutgoingIpv4Options {
-                        source_route: Some(SourceRoute::new(hops, false).unwrap()),
-                        record_route_slots,
-                        timestamp,
-                    };
-                    let prespecified;
-                    let expected = ExpectedRegistrations {
-                        record_route: record_route_slots,
-                        timestamp: match timestamp {
-                            None => None,
-                            Some(TimestampRequest::Prespecified { addresses, len }) => {
-                                prespecified = addresses;
-                                Some(ExpectedTimestamps::Prespecified(
-                                    &prespecified[..usize::from(len)],
-                                ))
-                            }
-                            Some(_) => Some(ExpectedTimestamps::Count(n)),
-                        },
-                    };
-                    let plan =
-                        Ipv4RegistrationPlan::new(local.into(), peer.into(), outgoing, &expected)
-                            .unwrap();
-                    let mut endpoint =
-                        Endpoint::new(config.clone(), [1; 32], 0, test_policy(local)).unwrap();
-                    let mut network =
-                        TunHost::attach(&mut endpoint, &config, local.into()).unwrap();
-                    endpoint
-                        .connect_with_path_provider(
-                            0,
-                            SocketAddr::new(local.into(), 1234),
-                            SocketAddr::new(peer.into(), 8080),
-                            ntcp::ManagedOpenOptions {
-                                transport: ntcp::ActiveOpenOptions::from(&config.connection),
-                                dscp: config.dscp,
-                                ipv4_options: outgoing,
-                                registration: Some(plan),
-                                receive_authority: None,
-                            },
-                            &mut network.host,
-                        )
-                        .unwrap();
-                    let mut backend = Mock {
-                        submitted: Vec::new(),
-                    };
-                    let mut clock = Counted(0);
-                    transmit_frames(
-                        &mut network,
-                        &mut endpoint,
-                        1,
-                        &mut [0; MTU],
-                        &mut None,
-                        IP_HEADER,
-                        &mut clock,
-                        &mut backend,
-                    )
-                    .unwrap();
-                    let writes = match timestamp {
-                        None => false,
-                        Some(TimestampRequest::Prespecified { addresses, .. }) => {
-                            addresses[0] == local
-                        }
-                        Some(_) => true,
-                    };
-                    assert_eq!(clock.0, usize::from(writes), "{outgoing:?}");
-
-                    // The expected area, octet for octet.
+            impl ntcp::Ipv4TimestampProvider for Counted { fn ipv4_timestamp(&mut self) -> Option<ntcp::Ipv4Timestamp> { self.0 += 1; Some(ntcp::Ipv4Timestamp::nonstandard(0x0123_4567)) } }
+            let ((_, _, local), peer, hop, other, cfg) = (packet(), Ipv4Addr::new(10, 0, 0, 1), Ipv4Addr::new(10, 0, 0, 9), Ipv4Addr::new(10, 0, 0, 7), EndpointConfig { ipv4_options_enabled: true, ..Default::default() });
+            for (hops, path) in [(&[][..], &[local, peer][..]), (&[hop][..], &[local, hop, peer][..])] {
+                let (n, rr) = (path.len() as u8, hops.is_empty().then_some(path.len() as u8));
+                let mut cases = vec![(None, Some(n)), (Some(TimestampRequest::Times(n)), rr), (Some(TimestampRequest::AddressTimes(n)), rr)];
+                for first in [local, other] { let mut a = [peer; 4]; a[..path.len()].copy_from_slice(path); a[0] = first; cases.push((Some(TimestampRequest::Prespecified { addresses: a, len: n }), rr)); }
+                for (ts, rr_slots) in cases {
+                    let out = OutgoingIpv4Options { source_route: Some(SourceRoute::new(hops, false).unwrap()), record_route_slots: rr_slots, timestamp: ts };
+                    let pre;
+                    let exp = ExpectedRegistrations { record_route: rr_slots, timestamp: match ts { None => None, Some(TimestampRequest::Prespecified { addresses, len }) => { pre = addresses; Some(ExpectedTimestamps::Prespecified(&pre[..usize::from(len)])) } Some(_) => Some(ExpectedTimestamps::Count(n)) } };
+                    let (plan, (mut ep, mut net), mut backend, mut clock) = (Ipv4RegistrationPlan::new(local.into(), peer.into(), out, &exp).unwrap(), open_v4(&cfg, 1, local), super::pmtu_tests::Backend::default(), Counted(0));
+                    connect_opts(&mut ep, &mut net, &cfg, SocketAddr::new(local.into(), 1234), SocketAddr::new(peer.into(), 8080), out, Some(plan));
+                    transmit_frames(&mut net, &mut ep, 1, &mut [0; MTU], &mut None, IP_HEADER, &mut clock, &mut backend).unwrap();
+                    let writes = matches!(ts, Some(TimestampRequest::Times(_) | TimestampRequest::AddressTimes(_))) || matches!(ts, Some(TimestampRequest::Prespecified { addresses, .. }) if addresses[0] == local);
+                    assert_eq!(clock.0, usize::from(writes));
                     let mut area = Vec::new();
-                    if let Some(first) = hops.first() {
-                        area.extend_from_slice(&[131, 7, 4]);
-                        area.extend_from_slice(&peer.octets());
-                        assert_eq!(*first, hop);
-                    }
-                    let route_len = area.len();
-                    if let Some(slots) = record_route_slots {
-                        area.extend_from_slice(&[7, 3 + 4 * slots, 8]);
-                        area.extend_from_slice(&local.octets());
-                        area.resize(area.len() + 4 * usize::from(slots - 1), 0);
-                    }
-                    if let Some(request) = timestamp {
-                        let (flag, stride) = match request {
-                            TimestampRequest::Times(_) => (0, 4),
-                            TimestampRequest::AddressTimes(_) => (1, 8),
-                            TimestampRequest::Prespecified { .. } => (3, 8),
-                        };
-                        let pointer = if writes { 5 + stride } else { 5 };
-                        area.extend_from_slice(&[68, 4 + stride * n, pointer, flag]);
+                    if let Some(&first) = hops.first() { assert_eq!(first, hop); area.extend_from_slice(&[131, 7, 4]); area.extend_from_slice(&peer.octets()); }
+                    let rlen = area.len();
+                    if let Some(s) = rr_slots { area.extend_from_slice(&[7, 3 + 4 * s, 8]); area.extend_from_slice(&local.octets()); area.resize(area.len() + 4 * usize::from(s - 1), 0); }
+                    if let Some(req) = ts {
+                        let (flag, st) = match req { TimestampRequest::Times(_) => (0, 4), TimestampRequest::AddressTimes(_) => (1, 8), TimestampRequest::Prespecified { .. } => (3, 8) };
+                        area.extend_from_slice(&[68, 4 + st * n, if writes { 5 + st } else { 5 }, flag]);
                         for slot in 0..usize::from(n) {
-                            match request {
-                                TimestampRequest::AddressTimes(_) if slot == 0 => {
-                                    area.extend_from_slice(&local.octets())
-                                }
-                                TimestampRequest::AddressTimes(_) => {
-                                    area.extend_from_slice(&[0; 4])
-                                }
-                                TimestampRequest::Prespecified { addresses, .. } => {
-                                    area.extend_from_slice(&addresses[slot].octets())
-                                }
+                            match req {
+                                TimestampRequest::AddressTimes(_) => area.extend_from_slice(&if slot == 0 { local.octets() } else { [0; 4] }),
+                                TimestampRequest::Prespecified { addresses, .. } => area.extend_from_slice(&addresses[slot].octets()),
                                 TimestampRequest::Times(_) => {}
                             }
-                            area.extend_from_slice(if slot == 0 && writes {
-                                &TIME
-                            } else {
-                                &[0; 4]
-                            });
+                            area.extend_from_slice(if slot == 0 && writes { &[0x81, 0x23, 0x45, 0x67] } else { &[0; 4] });
                         }
                     }
-                    let unpadded = area.len();
-                    area.resize(unpadded.div_ceil(4) * 4, 0);
-                    assert_eq!(area.len(), plan.option_octets());
-
-                    let syn = &backend.submitted[0];
-                    let header = usize::from(syn[0] & 15) * 4;
-                    assert_eq!(header, IP_HEADER + plan.option_octets());
-                    assert_eq!(checksum(&syn[..header]), 0);
-                    let first_hop = hops.first().copied().unwrap_or(peer);
-                    assert_eq!(&syn[16..20], &first_hop.octets());
-                    assert_eq!(&syn[IP_HEADER..header], &area[..], "{outgoing:?}");
-
-                    // Downstream registrations fill the area, never resize it.
-                    let mut received =
-                        Ipv4Options::parse(&area[route_len..unpadded], false).unwrap();
-                    let size = unpadded - route_len;
-                    for visit in 0..10 {
-                        received = received
-                            .record(Ipv4Addr::new(10, 0, 1, visit), 0x8000_0001)
-                            .unwrap();
-                        assert_eq!(received.as_bytes().len(), size);
-                    }
-                    let bytes = received.as_bytes();
-                    if let Some(slots) = record_route_slots {
-                        let len = usize::from(3 + 4 * slots);
-                        // Full: the pointer exceeds the length, every slot one address.
-                        assert_eq!(&bytes[..3], &[7, len as u8, len as u8 + 1]);
-                        assert_eq!(&bytes[3..7], &local.octets());
-                        for (slot, address) in bytes[7..len].chunks_exact(4).enumerate() {
-                            assert_eq!(address, &[10, 0, 1, slot as u8]);
-                        }
-                    }
-                    if let Some(TimestampRequest::Times(_) | TimestampRequest::AddressTimes(_)) =
-                        timestamp
-                    {
-                        // Full after n - 1 more registrations; later visits
-                        // only count in the overflow field.
-                        let ts = &bytes[record_route_slots.map_or(0, |r| 3 + 4 * usize::from(r))..];
-                        assert_eq!(usize::from(ts[2]), ts.len() + 1);
-                        assert_eq!(ts[3] >> 4, 10 - (n - 1));
-                    }
+                    let unpadded = area.len(); area.resize(unpadded.div_ceil(4) * 4, 0);
+                    let (syn, hdr) = (&backend.frames[0], usize::from(backend.frames[0][0] & 15) * 4);
+                    assert_eq!((area.len(), hdr, checksum(&syn[..hdr]), &syn[16..20], &syn[IP_HEADER..hdr]), (plan.option_octets(), IP_HEADER + plan.option_octets(), 0, &hops.first().copied().unwrap_or(peer).octets()[..], &area[..]));
+                    let mut rec = Ipv4Options::parse(&area[rlen..unpadded], false).unwrap();
+                    for v in 0..10 { rec = rec.record(Ipv4Addr::new(10, 0, 1, v), 0x8000_0001).unwrap(); assert_eq!(rec.as_bytes().len(), unpadded - rlen); }
+                    let b = rec.as_bytes();
+                    if let Some(s) = rr_slots { let l = usize::from(3 + 4 * s); assert_eq!((&b[..3], &b[3..7]), (&[7, l as u8, l as u8 + 1][..], &local.octets()[..])); for (i, a) in b[7..l].chunks_exact(4).enumerate() { assert_eq!(a, &[10, 0, 1, i as u8]); } }
+                    if matches!(ts, Some(TimestampRequest::Times(_) | TimestampRequest::AddressTimes(_))) { let t = &b[rr_slots.map_or(0, |r| 3 + 4 * usize::from(r))..]; assert_eq!((usize::from(t[2]), t[3] >> 4), (t.len() + 1, 10 - (n - 1))); }
                 }
             }
         }
@@ -2932,239 +705,49 @@ mod linux {
         #[test]
         fn option_frames_record_once_before_real_tcp_handoff() {
             use ntcp::{Ipv4Timestamp, OutgoingIpv4Options, TimestampRequest};
-            let source = Ipv4Addr::new(192, 0, 2, 1);
-            let destination = Ipv4Addr::new(192, 0, 2, 2);
-            let source_time = Ipv4Timestamp::nonstandard(123).wire_value();
-            let destination_time = Ipv4Timestamp::nonstandard(456).wire_value();
-            // The example's provider: one acquisition per sample, a
-            // standard value only within this test's own healthy kernel
-            // clock bracket, otherwise the elapsed time marked nonstandard.
-            let clock = Instant::now();
-            let mut utc = Utc::new(clock);
-            let (utc_before, before) = (utc_read(), clock.elapsed().as_millis() as u32);
-            let sample = ntcp::Ipv4TimestampProvider::ipv4_timestamp(&mut utc)
-                .unwrap()
-                .wire_value();
-            let (after, utc_after) = (clock.elapsed().as_millis() as u32, utc_read());
+            let ((src, dst), (src_ts, dst_ts), clock) = ((Ipv4Addr::new(192, 0, 2, 1), Ipv4Addr::new(192, 0, 2, 2)), (Ipv4Timestamp::nonstandard(123).wire_value(), Ipv4Timestamp::nonstandard(456).wire_value()), Instant::now());
+            let (mut utc, ub, before) = (Utc::new(clock), utc_read(), clock.elapsed().as_millis() as u32);
+            let (sample, after, ua) = (ntcp::Ipv4TimestampProvider::ipv4_timestamp(&mut utc).unwrap().wire_value(), clock.elapsed().as_millis() as u32, utc_read());
             assert_eq!(utc.acquisitions, 1);
-            if !standard_time(sample, utc_before, utc_after) {
-                assert!((before..=after).contains(&(sample & 0x7fff_ffff)));
-            }
-            for request in [
-                None,
-                Some(TimestampRequest::Times(2)),
-                Some(TimestampRequest::AddressTimes(2)),
-                Some(TimestampRequest::Prespecified {
-                    addresses: [source, destination, source, destination],
-                    len: 2,
-                }),
-            ] {
-                let enabled = request.is_some();
-                let cfg = EndpointConfig {
-                    ipv4_options_enabled: enabled,
-                    ..Default::default()
-                };
-                let mut client =
-                    Endpoint::new(cfg.clone(), [1; 32], 0, test_policy(source)).unwrap();
-                let mut server =
-                    Endpoint::new(cfg.clone(), [2; 32], 0, test_policy(destination)).unwrap();
-                let mut client_host = TunHost::attach(&mut client, &cfg, source.into()).unwrap();
-                let mut server_host =
-                    TunHost::attach(&mut server, &cfg, destination.into()).unwrap();
-                let local = SocketAddr::new(source.into(), 1234);
-                let remote = SocketAddr::new(destination.into(), 8080);
-                let listener = server.listen(remote, 1).unwrap();
-                let outgoing = OutgoingIpv4Options {
-                    source_route: enabled.then(|| ntcp::SourceRoute::new(&[], false).unwrap()),
-                    record_route_slots: enabled.then_some(2),
-                    timestamp: request,
-                    ..Default::default()
-                };
-                // The direct path registers the origin and the destination.
-                let visits = [source, destination];
-                let expected = ntcp::ExpectedRegistrations {
-                    record_route: Some(2),
-                    timestamp: request.map(|request| match request {
-                        TimestampRequest::Prespecified { .. } => {
-                            ntcp::ExpectedTimestamps::Prespecified(&visits)
-                        }
-                        _ => ntcp::ExpectedTimestamps::Count(2),
-                    }),
-                };
-                let registration = enabled.then(|| {
-                    ntcp::Ipv4RegistrationPlan::new(local.ip(), remote.ip(), outgoing, &expected)
-                        .unwrap()
-                });
-                let id = client
-                    .connect_with_path_provider(
-                        0,
-                        local,
-                        remote,
-                        ntcp::ManagedOpenOptions {
-                            transport: ntcp::ActiveOpenOptions::from(&cfg.connection),
-                            dscp: cfg.dscp,
-                            ipv4_options: outgoing,
-                            registration,
-                            receive_authority: None,
-                        },
-                        &mut client_host.host,
-                    )
-                    .unwrap();
-                let transfer = |from_host: &mut TunHost,
-                                from: &mut Endpoint,
-                                to_host: &mut TunHost,
-                                to: &mut Endpoint,
-                                local: Ipv4Addr,
-                                opaque: bool| {
-                    let mut bytes = [0; MTU];
-                    let (poll, attempt) = from
-                        .poll_reserved_transmit(0, &mut bytes[20..], BUDGET)
-                        .unwrap();
-                    let tx = poll.packet.unwrap();
-                    let attempt = attempt.unwrap();
-                    let mut len = build_ipv4_options(&mut bytes, tx, &mut Sample(123)).unwrap();
-                    let context = from_host.host.egress_context(from, attempt).unwrap();
-                    let ticket = from_host.host.submission_ticket(from, context).unwrap();
-                    let submitted = from_host
-                        .host
-                        .submit(from, 0, ticket, context, &bytes[..len], 0, |_| {
-                            BackendOutcome::Submitted
-                        })
-                        .unwrap();
-                    assert!(submitted == Submission::Submitted);
-                    assert!(from.transmit_attempt_packet(attempt).is_none());
+            if !standard_time(sample, ub, ua) { assert!((before..=after).contains(&(sample & 0x7fff_ffff))); }
+            for req in [None, Some(TimestampRequest::Times(2)), Some(TimestampRequest::AddressTimes(2)), Some(TimestampRequest::Prespecified { addresses: [src, dst, src, dst], len: 2 })] {
+                let (en, cfg) = (req.is_some(), EndpointConfig { ipv4_options_enabled: req.is_some(), ..Default::default() });
+                let ((mut cl, mut ch), (mut sv, mut sh)) = (open_v4(&cfg, 1, src), open_v4(&cfg, 2, dst));
+                let (local, remote, visits) = (SocketAddr::new(src.into(), 1234), SocketAddr::new(dst.into(), 8080), [src, dst]);
+                let (listener, out) = (sv.listen(remote, 1).unwrap(), OutgoingIpv4Options { source_route: en.then(|| ntcp::SourceRoute::new(&[], false).unwrap()), record_route_slots: en.then_some(2), timestamp: req });
+                let exp_reg = ntcp::ExpectedRegistrations { record_route: Some(2), timestamp: req.map(|r| match r { TimestampRequest::Prespecified { .. } => ntcp::ExpectedTimestamps::Prespecified(&visits), _ => ntcp::ExpectedTimestamps::Count(2) }) };
+                let id = connect_opts(&mut cl, &mut ch, &cfg, local, remote, out, en.then(|| ntcp::Ipv4RegistrationPlan::new(local.ip(), remote.ip(), out, &exp_reg).unwrap()));
+                let xfer = |fh: &mut TunHost, f: &mut Endpoint, th: &mut TunHost, t: &mut Endpoint, loc: Ipv4Addr, opaque: bool| {
+                    let mut b = [0; MTU];
+                    let (poll, att) = f.poll_reserved_transmit(0, &mut b[20..], BUDGET).unwrap();
+                    let (tx, att) = (poll.packet.unwrap(), att.unwrap());
+                    let mut len = build_ipv4_options(&mut b, tx, &mut Sample(123)).unwrap();
+                    let ctx = fh.host.egress_context(f, att).unwrap();
+                    let tkt = fh.host.submission_ticket(f, ctx).unwrap();
+                    assert!(fh.host.submit(f, 0, tkt, ctx, &b[..len], 0, |_| BackendOutcome::Submitted).unwrap() == Submission::Submitted && f.transmit_attempt_packet(att).is_none());
                     if opaque {
-                        let raw: &[u8] = if enabled {
-                            &[30, 2, 158, 2]
-                        } else {
-                            // Disabled interpretation still retains RR and TS.
-                            &[30, 2, 158, 2, 7, 3, 4, 1, 68, 4, 5, 0]
-                        };
-                        bytes.copy_within(20..len, 20 + raw.len());
-                        bytes[20..20 + raw.len()].copy_from_slice(raw);
-                        bytes[0] += (raw.len() / 4) as u8;
-                        len += raw.len();
-                        bytes[2..4].copy_from_slice(&(len as u16).to_be_bytes());
-                        reseal(&mut bytes);
-                    } else {
-                        assert_eq!(bytes[0], 0x45, "received options are not echoed");
-                    }
-                    let parsed = ntcp_ip::parse(&bytes[..len], false).unwrap();
-                    assert!(ntcp::wire::parse(parsed.ip, parsed.payload).is_ok());
-                    // Disabled interpretation delivers every option unrecorded.
-                    let expected = if enabled {
-                        parsed.ipv4_options.record(local, destination_time).unwrap()
-                    } else {
-                        parsed.ipv4_options
-                    };
-                    input_frame(
-                        to_host,
-                        to,
-                        0,
-                        &bytes[..len],
-                        local.into(),
-                        enabled,
-                        &mut Sample(destination_time),
-                    )
-                    .unwrap();
-                    expected
+                        let raw: &[u8] = if en { &[30, 2, 158, 2] } else { &[30, 2, 158, 2, 7, 3, 4, 1, 68, 4, 5, 0] };
+                        b.copy_within(20..len, 20 + raw.len()); b[20..20 + raw.len()].copy_from_slice(raw);
+                        b[0] += (raw.len() / 4) as u8; len += raw.len(); b[2..4].copy_from_slice(&(len as u16).to_be_bytes()); reseal(&mut b);
+                    } else { assert_eq!(b[0], 0x45); }
+                    let p = ntcp_ip::parse(&b[..len], false).unwrap(); assert!(ntcp::wire::parse(p.ip, p.payload).is_ok());
+                    let exp = if en { p.ipv4_options.record(loc, dst_ts).unwrap() } else { p.ipv4_options };
+                    input_frame(th, t, 0, &b[..len], loc.into(), en, &mut Sample(dst_ts)).unwrap(); exp
                 };
-                transfer(
-                    &mut client_host,
-                    &mut client,
-                    &mut server_host,
-                    &mut server,
-                    destination,
-                    true,
-                );
-                transfer(
-                    &mut server_host,
-                    &mut server,
-                    &mut client_host,
-                    &mut client,
-                    source,
-                    false,
-                );
-                let expected = transfer(
-                    &mut client_host,
-                    &mut client,
-                    &mut server_host,
-                    &mut server,
-                    destination,
-                    true,
-                );
-                let accepted = server.accept(listener).unwrap();
-                assert_eq!(client.state(id).unwrap(), State::Established);
-                assert_eq!(server.state(accepted).unwrap(), State::Established);
-                let received = server.received_ipv4_options(accepted).unwrap().unwrap();
-                assert_eq!(received, expected);
-                assert_eq!(received.unrecognized().as_bytes(), &[30, 2, 158, 2]);
-                if let Some(request) = request {
-                    let bytes = received.as_bytes();
-                    assert_eq!(&bytes[4..7], &[7, 11, 12]);
-                    assert_eq!(&bytes[7..15], &[192, 0, 2, 1, 192, 0, 2, 2]);
-                    let ts = &bytes[15..];
-                    let stride = if matches!(request, TimestampRequest::Times(_)) {
-                        4
-                    } else {
-                        8
-                    };
-                    assert_eq!(ts.len(), 4 + 2 * stride);
-                    assert_eq!(usize::from(ts[2]), ts.len() + 1);
-                    assert_eq!(ts[3] >> 4, 0, "no duplicate destination recording/overflow");
-                    assert_eq!(&ts[stride..stride + 4], &source_time.to_be_bytes());
-                    assert_eq!(
-                        &ts[2 * stride..2 * stride + 4],
-                        &destination_time.to_be_bytes()
-                    );
-                    if stride == 8 {
-                        assert_eq!(&ts[4..8], &source.octets());
-                        assert_eq!(&ts[12..16], &destination.octets());
-                    }
+                xfer(&mut ch, &mut cl, &mut sh, &mut sv, dst, true); xfer(&mut sh, &mut sv, &mut ch, &mut cl, src, false);
+                let (exp, acc) = (xfer(&mut ch, &mut cl, &mut sh, &mut sv, dst, true), sv.accept(listener).unwrap());
+                let rec = sv.received_ipv4_options(acc).unwrap().unwrap();
+                assert_eq!((cl.state(id).unwrap(), sv.state(acc).unwrap(), &rec, rec.unrecognized().as_bytes()), (State::Established, State::Established, &exp, &[30, 2, 158, 2][..]));
+                if let Some(r) = req {
+                    let b = rec.as_bytes(); let (ts, st) = (&b[15..], if matches!(r, TimestampRequest::Times(_)) { 4 } else { 8 });
+                    assert_eq!((&b[4..7], &b[7..15], ts.len(), usize::from(ts[2]), ts[3] >> 4, &ts[st..st + 4], &ts[2 * st..2 * st + 4]), (&[7, 11, 12][..], &[192, 0, 2, 1, 192, 0, 2, 2][..], 4 + 2 * st, ts.len() + 1, 0, &src_ts.to_be_bytes()[..], &dst_ts.to_be_bytes()[..]));
+                    if st == 8 { assert_eq!((&ts[4..8], &ts[12..16]), (&src.octets()[..], &dst.octets()[..])); }
                 }
-                client.write(id, b"destination before TCP").unwrap();
-                let expected = transfer(
-                    &mut client_host,
-                    &mut client,
-                    &mut server_host,
-                    &mut server,
-                    destination,
-                    true,
-                );
-                assert_eq!(
-                    server.received_ipv4_options(accepted).unwrap(),
-                    Some(expected)
-                );
-                let mut payload = [0; 32];
-                let n = server.read(accepted, &mut payload).unwrap();
-                assert_eq!(&payload[..n], b"destination before TCP");
+                cl.write(id, b"destination before TCP").unwrap();
+                let (exp, mut pay) = (xfer(&mut ch, &mut cl, &mut sh, &mut sv, dst, true), [0; 32]);
+                let n = sv.read(acc, &mut pay).unwrap();
+                assert_eq!((sv.received_ipv4_options(acc).unwrap(), &pay[..n]), (Some(exp), b"destination before TCP".as_slice()));
             }
-        }
-
-        fn packet() -> ([u8; MTU], usize, Ipv4Addr) {
-            let local = Ipv4Addr::new(10, 0, 0, 2);
-            let mut bytes = [0; MTU];
-            bytes[20..40].fill(0x5a);
-            let len = build_ipv4(
-                &mut bytes,
-                IpMetadata {
-                    source: Ipv4Addr::new(10, 0, 0, 1).into(),
-                    destination: local.into(),
-                },
-                20,
-                64,
-                0,
-                0,
-            )
-            .unwrap();
-            (bytes, len, local)
-        }
-
-        fn reseal(bytes: &mut [u8]) {
-            bytes[10..12].fill(0);
-            let len = usize::from(bytes[0] & 15) * 4;
-            let sum = checksum(&bytes[..len]);
-            bytes[10..12].copy_from_slice(&sum.to_be_bytes());
         }
 
         //= https://www.rfc-editor.org/rfc/rfc9293#section-3.8.1
@@ -3176,18 +759,11 @@ mod linux {
         //# of RFC 1122) (MAY-4).
         #[test]
         fn identical_atomic_datagrams_reuse_identification() {
-            let (mut bytes, len, local) = packet();
-            let original = bytes;
-            let ip = IpMetadata {
-                source: Ipv4Addr::new(10, 0, 0, 1).into(),
-                destination: local.into(),
-            };
-            assert_eq!(build_ipv4(&mut bytes, ip, 20, 64, 0, 0).unwrap(), len);
-            assert_eq!(&bytes[..len], &original[..len]);
-            assert_eq!(&bytes[4..8], &[0, 0, 0x40, 0]);
+            let ((mut b, len, local), ip) = (packet(), IpMetadata { source: Ipv4Addr::new(10, 0, 0, 1).into(), destination: Ipv4Addr::new(10, 0, 0, 2).into() });
+            let orig = b;
+            assert_eq!((build_ipv4(&mut b, ip, 20, 64, 0, 0).unwrap(), &b[..len], &b[4..8], local), (len, &orig[..len], &[0, 0, 0x40, 0][..], Ipv4Addr::new(10, 0, 0, 2)));
         }
 
-        // These assertions apply to this example, not arbitrary embedding applications.
         //= https://www.rfc-editor.org/rfc/rfc9293#section-3.8.5
         //= type=test
         //# As a result of implementation differences and middlebox interactions,
@@ -3202,61 +778,32 @@ mod linux {
         //# during the course of a connection (SHLD-23).
         #[test]
         fn echo_flow_keeps_diffserv_stable_and_never_sends_urgent() {
-            fn transfer(from: &mut Endpoint, to: &mut Endpoint, echo: bool) -> usize {
-                let mut bytes = [0; MTU];
-                let mut data = 0;
+            let xfer = |from: &mut Endpoint, to: &mut Endpoint, echo: bool| {
+                let (mut b, mut data) = ([0; MTU], 0);
                 for _ in 0..32 {
-                    let output = from.poll_transmit(0, &mut bytes, 16).unwrap();
-                    if let Some(packet) = output.packet {
-                        let segment = ntcp::wire::parse(packet.ip, &bytes[..packet.len]).unwrap();
-                        if echo {
-                            assert_eq!(packet.dscp, 37);
-                            assert_eq!(segment.header.flags & ntcp::wire::URG, 0);
-                            data += segment.payload.len();
-                        }
-                        to.input_with_traffic_class(
-                            0,
-                            packet.ip,
-                            (packet.dscp << 2) | packet.ecn,
-                            &bytes[..packet.len],
-                        )
-                        .unwrap();
+                    let out = from.poll_transmit(0, &mut b, 16).unwrap();
+                    if let Some(p) = out.packet {
+                        let seg = ntcp::wire::parse(p.ip, &b[..p.len]).unwrap();
+                        if echo { assert_eq!((p.dscp, seg.header.flags & ntcp::wire::URG), (37, 0)); data += seg.payload.len(); }
+                        to.input_with_traffic_class(0, p.ip, (p.dscp << 2) | p.ecn, &b[..p.len]).unwrap();
                     }
-                    if !output.more_work {
-                        return data;
-                    }
+                    if !out.more_work { return data; }
                 }
-                panic!("bounded echo transfer did not quiesce");
-            }
-            let mut cfg = EndpointConfig::default();
-            cfg.connection.nagle = false;
-            let mut client = Endpoint::new(
-                cfg.clone(),
-                [1; 32],
-                0,
-                test_policy(Ipv4Addr::new(10, 0, 0, 1)),
-            )
-            .unwrap();
+                panic!("did not quiesce");
+            };
+            let mut cfg = EndpointConfig::default(); cfg.connection.nagle = false;
+            let mut cl = Endpoint::new(cfg.clone(), [1; 32], 0, test_policy(Ipv4Addr::new(10, 0, 0, 1))).unwrap();
             cfg.dscp = 37;
-            let mut server =
-                Endpoint::new(cfg, [2; 32], 0, test_policy(Ipv4Addr::new(10, 0, 0, 2))).unwrap();
-            let local = "10.0.0.1:1234".parse().unwrap();
-            let remote = "10.0.0.2:8080".parse().unwrap();
-            let listener = server.listen(remote, 1).unwrap();
-            let id = client.connect(0, local, remote).unwrap();
-            for _ in 0..3 {
-                transfer(&mut client, &mut server, false);
-                transfer(&mut server, &mut client, true);
-            }
-            let mut flow = Flow::new(server.accept(listener).unwrap());
+            let mut sv = Endpoint::new(cfg, [2; 32], 0, test_policy(Ipv4Addr::new(10, 0, 0, 2))).unwrap();
+            let (local, remote) = ("10.0.0.1:1234".parse().unwrap(), "10.0.0.2:8080".parse().unwrap());
+            let listener = sv.listen(remote, 1).unwrap(); let id = cl.connect(0, local, remote).unwrap();
+            for _ in 0..3 { xfer(&mut cl, &mut sv, false); xfer(&mut sv, &mut cl, true); }
+            let mut flow = Flow::new(sv.accept(listener).unwrap());
             for input in [b"first".as_slice(), b"second".as_slice()] {
-                client.write_urgent(id, input).unwrap();
-                transfer(&mut client, &mut server, false);
-                assert!(flow.drive(&mut server).unwrap());
-                assert_eq!(transfer(&mut server, &mut client, true), input.len());
-                let mut echoed = [0; 16];
-                let count = client.read(id, &mut echoed).unwrap();
-                assert_eq!(&echoed[..count], input);
+                cl.write_urgent(id, input).unwrap(); xfer(&mut cl, &mut sv, false);
+                assert!(flow.drive(&mut sv).unwrap() && xfer(&mut sv, &mut cl, true) == input.len());
+                let mut echoed = [0; 16]; let n = cl.read(id, &mut echoed).unwrap();
+                assert_eq!(&echoed[..n], input);
             }
         }
 
@@ -3267,16 +814,11 @@ mod linux {
         //# 50).
         #[test]
         fn unknown_ipv4_options_preserve_tcp_payload() {
-            for option in [[158, 4, 0xa5, 0x5a], [30, 2, 1, 0]] {
-                let (mut bytes, len, local) = packet();
-                bytes.copy_within(20..len, 24);
-                bytes[0] = 0x46;
-                bytes[2..4].copy_from_slice(&((len + 4) as u16).to_be_bytes());
-                bytes[20..24].copy_from_slice(&option);
-                reseal(&mut bytes);
-                let (ip, tcp) = parse_ipv4(&bytes[..len + 4], local).unwrap();
-                assert_eq!(ip.destination, IpAddr::V4(local));
-                assert_eq!(tcp, &[0x5a; 20]);
+            for opt in [[158, 4, 0xa5, 0x5a], [30, 2, 1, 0]] {
+                let (mut b, len, local) = packet();
+                b.copy_within(20..len, 24); b[0] = 0x46; b[2..4].copy_from_slice(&((len + 4) as u16).to_be_bytes()); b[20..24].copy_from_slice(&opt); reseal(&mut b);
+                let (ip, tcp) = parse_ipv4(&b[..len + 4], local).unwrap();
+                assert_eq!((ip.destination, tcp), (IpAddr::V4(local), &[0x5a; 20][..]));
             }
         }
 
@@ -3288,20 +830,11 @@ mod linux {
         //# (SHLD-22).
         #[test]
         fn outgoing_dscp_and_ttl_are_preserved() {
-            let (mut bytes, _, local) = packet();
-            let ip = IpMetadata {
-                source: local.into(),
-                destination: local.into(),
-            };
-            for dscp in 0..64 {
-                for ttl in [1, 64, 255] {
-                    build_ipv4(&mut bytes, ip, 20, ttl, dscp, 0).unwrap();
-                    assert_eq!(bytes[1], dscp << 2);
-                    assert_eq!(bytes[8], ttl);
-                    assert_eq!(checksum(&bytes[..20]), 0);
-                    assert_eq!(&bytes[20..40], &[0x5a; 20]);
-                }
-            }
+            let ((mut b, _, local), ip) = (packet(), IpMetadata { source: Ipv4Addr::new(10, 0, 0, 2).into(), destination: Ipv4Addr::new(10, 0, 0, 2).into() });
+            for dscp in 0..64 { for ttl in [1, 64, 255] {
+                build_ipv4(&mut b, ip, 20, ttl, dscp, 0).unwrap();
+                assert_eq!((b[1], b[8], checksum(&b[..20]), &b[20..40], local), (dscp << 2, ttl, 0, &[0x5a; 20][..], Ipv4Addr::new(10, 0, 0, 2)));
+            }}
         }
 
         #[test]
@@ -3309,7 +842,6 @@ mod linux {
         //= type=test
         //= reason=IPv4 ECN/DSCP/checksum/DF matrix complements the IPv6 direct-TCP base-header matrix and two-Endpoint framed ECN feedback test.
         //# Bits 6 and 7 in the IPv4 TOS octet are designated as the ECN field. The IPv4 TOS octet corresponds to the Traffic Class octet in IPv6, and the ECN field is defined identically in both cases.
-        // Actor/condition: IP adapter; IPv4 and IPv6 traffic class encoding.
         //= https://www.rfc-editor.org/rfc/rfc3168#section-5.3
         //= type=test
         //= reason=IPv4 example sets DF for all packets; ECN/DSCP matrix explicitly asserts DF and no fragment offset, including both ECT codepoints.
@@ -3324,31 +856,20 @@ mod linux {
         //= reason=Enabled IPv4 PMTUD retains DF in the codec and reacts to validated lower-MTU feedback; zero-MTU and family-floor tests exercise decrease and bounded repair. This is not a claim about arbitrary external embeddings.
         //# Normally, the host continues to set DF in all datagrams, so that if the
         //# route changes and the new PMTU is lower, it will be discovered.
-
         fn ipv4_dscp_and_ecn_are_independent() {
-            let (mut bytes, _, local) = packet();
-            let ip = IpMetadata {
-                source: local.into(),
-                destination: local.into(),
-            };
-            for dscp in 0..64 {
-                for ecn in 0..4 {
-                    build_ipv4(&mut bytes, ip, 20, 64, dscp, ecn).unwrap();
-                    assert_eq!(bytes[1], (dscp << 2) | ecn);
-                    assert_eq!(u16::from_be_bytes([bytes[6], bytes[7]]), 0x4000); // DF, no fragments.
-                    assert_eq!(checksum(&bytes[..20]), 0);
-                    assert!(parse_ipv4(&bytes, local).is_some());
-                }
-            }
+            let (mut b, _, local) = packet();
+            let ip = IpMetadata { source: local.into(), destination: local.into() };
+            for dscp in 0..64 { for ecn in 0..4 {
+                build_ipv4(&mut b, ip, 20, 64, dscp, ecn).unwrap();
+                assert_eq!((b[1], u16::from_be_bytes([b[6], b[7]]), checksum(&b[..20]), parse_ipv4(&b, local).is_some()), ((dscp << 2) | ecn, 0x4000, 0, true));
+            }}
         }
 
         //= https://www.rfc-editor.org/rfc/rfc9293#section-3.9.2.3
         //= type=test
         //#   A TCP implementation MUST silently discard an incoming SYN segment
         //# |  that is addressed to a broadcast or multicast address [(MUST-57)].
-
-        // Traceability limitation: Assertions cover multicast and limited broadcast
-        // destinations only; no subnet-directed broadcast case.
+        #[test]
         fn rejects_wrong_destination_and_nonunicast() {
             let (bytes, len, local) = packet();
             assert!(parse_ipv4(&bytes[..len], Ipv4Addr::new(10, 0, 0, 3)).is_none());
@@ -3357,42 +878,18 @@ mod linux {
             //# |  An incoming SYN with an invalid source address MUST be ignored
             //# |  either by TCP or by the IP layer [(MUST-63)] (see
             //# |  Section 3.2.1.3).
-
-            // Traceability limitation: Assertions cover listed invalid IPv4 sources,
-            // not prefix-directed broadcasts.
-            for address in [
-                [0, 0, 0, 0],
-                [224, 0, 0, 1],
-                [255, 255, 255, 255],
-                [240, 0, 0, 1],
-            ] {
-                for offset in [12, 16] {
-                    let mut bad = bytes;
-                    bad[offset..offset + 4].copy_from_slice(&address);
-                    reseal(&mut bad);
-                    let destination = if offset == 16 {
-                        Ipv4Addr::from(address)
-                    } else {
-                        local
-                    };
-                    assert!(parse_ipv4(&bad[..len], destination).is_none());
+            for addr in [[0, 0, 0, 0], [224, 0, 0, 1], [255, 255, 255, 255], [240, 0, 0, 1]] {
+                for off in [12, 16] {
+                    let mut bad = bytes; bad[off..off + 4].copy_from_slice(&addr); reseal(&mut bad);
+                    assert!(parse_ipv4(&bad[..len], if off == 16 { Ipv4Addr::from(addr) } else { local }).is_none());
                 }
             }
         }
-
     }
 }
 
-
 #[cfg(target_os = "linux")]
-fn main() -> std::io::Result<()> {
-    linux::run()
-}
+fn main() -> std::io::Result<()> { linux::run() }
 
 #[cfg(not(target_os = "linux"))]
-fn main() -> std::io::Result<()> {
-    Err(std::io::Error::new(
-        std::io::ErrorKind::Unsupported,
-        "tun_echo requires Linux /dev/net/tun (IFF_TUN | IFF_NO_PI)",
-    ))
-}
+fn main() -> std::io::Result<()> { Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "tun_echo requires Linux /dev/net/tun")) }

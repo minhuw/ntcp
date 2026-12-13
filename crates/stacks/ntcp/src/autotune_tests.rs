@@ -3,11 +3,9 @@ use crate::test_support::{addr4, drain_endpoint, make_endpoint};
 use crate::{BufferMemory, BufferSizes, Buffers};
 use alloc::{collections::VecDeque, format, vec::Vec};
 
-fn config() -> EndpointConfig {
-    EndpointConfig { max_connections: 4, connection: ConnectionConfig { nagle: false, delayed_ack_us: 0, ..Default::default() }, ..Default::default() }
-}
-fn bulk_sender(ts: bool) -> EndpointConfig { let mut c = config(); c.connection.send_capacity = 512 << 10; c.connection.timestamps = ts; c.max_buffer_bytes = 1 << 30; c }
-fn bulk_receiver(ts: bool) -> EndpointConfig { let mut c = config(); c.connection.receive_capacity_max = 1 << 20; c.connection.timestamps = ts; c }
+fn config() -> EndpointConfig { EndpointConfig { max_connections: 4, connection: ConnectionConfig { nagle: false, delayed_ack_us: 0, ..Default::default() }, ..Default::default() } }
+fn bulk_sender(ts: bool) -> EndpointConfig { let mut c = config(); (c.connection.send_capacity, c.connection.timestamps, c.max_buffer_bytes) = (512 << 10, ts, 1 << 30); c }
+fn bulk_receiver(ts: bool) -> EndpointConfig { let mut c = config(); (c.connection.receive_capacity_max, c.connection.timestamps) = (1 << 20, ts); c }
 fn sender_config() -> EndpointConfig { let mut c = config(); (c.connection.send_capacity, c.connection.send_capacity_max, c.connection.receive_capacity) = (4096, 256 << 10, 1 << 20); c }
 
 fn exchange(a: &mut Endpoint, b: &mut Endpoint, now: u64, trace: &mut [Vec<Vec<u8>>; 2]) {
@@ -19,7 +17,6 @@ fn exchange(a: &mut Endpoint, b: &mut Endpoint, now: u64, trace: &mut [Vec<Vec<u
     }
     panic!("endpoints did not settle");
 }
-
 fn connect(a: &mut Endpoint, b: &mut Endpoint, port: u16, trace: &mut [Vec<Vec<u8>>; 2]) -> (ConnectionId, ConnectionId) {
     let l = match b.listen(addr4(2, 8080), 4) {
         Ok(l) => l,
@@ -30,7 +27,6 @@ fn connect(a: &mut Endpoint, b: &mut Endpoint, port: u16, trace: &mut [Vec<Vec<u
     exchange(a, b, 0, trace);
     (c, b.accept(l).unwrap())
 }
-
 fn window_field(p: &[u8]) -> u16 { u16::from_be_bytes([p[14], p[15]]) }
 fn window_scale_option(p: &[u8]) -> Option<u8> {
     let (end, mut at) = (usize::from(p[12] >> 4) * 4, 20);
@@ -48,11 +44,8 @@ fn assert_edges_monotonic(packets: &[Vec<u8>], scale: u8) {
 }
 
 struct Link { a: Endpoint, b: Endpoint, queues: [VecDeque<(u64, IpMetadata, Vec<u8>)>; 2], free_at: [u64; 2], now: u64, bytes_per_ms: u64, delay: u64, from_b: Vec<Vec<u8>> }
-
 impl Link {
-    fn new(a: Endpoint, b: Endpoint, bytes_per_ms: u64, delay: u64) -> Self {
-        Self { a, b, queues: Default::default(), free_at: [0; 2], now: 0, bytes_per_ms, delay, from_b: Vec::new() }
-    }
+    fn new(a: Endpoint, b: Endpoint, bytes_per_ms: u64, delay: u64) -> Self { Self { a, b, queues: Default::default(), free_at: [0; 2], now: 0, bytes_per_ms, delay, from_b: Vec::new() } }
     fn pump(&mut self) {
         loop {
             let mut moved = false;
@@ -85,8 +78,7 @@ impl Link {
 
 fn bulk(a_cfg: EndpointConfig, b_cfg: EndpointConfig, total: usize, mut obs: impl FnMut(&mut Link, ConnectionId)) -> Link {
     let (mut a, mut b) = (make_endpoint(a_cfg, 1, 0), make_endpoint(b_cfg, 2, 0));
-    let l = b.listen(addr4(2, 8080), 4).unwrap();
-    let c = a.connect(0, addr4(1, 40000), addr4(2, 8080)).unwrap();
+    let (l, c) = (b.listen(addr4(2, 8080), 4).unwrap(), a.connect(0, addr4(1, 40000), addr4(2, 8080)).unwrap());
     let mut link = Link::new(a, b, 12_500, 5_000);
     let s = link.accept(l); link.from_b.clear();
     let (data, mut out, mut read) = ([7; 65536], [0; 65536], 0);
@@ -98,7 +90,6 @@ fn bulk(a_cfg: EndpointConfig, b_cfg: EndpointConfig, total: usize, mut obs: imp
     }
     link
 }
-
 fn receive_sizes(b_cfg: EndpointConfig, total: usize, mut adj: impl FnMut(&mut Endpoint, ConnectionId, usize)) -> (Vec<usize>, Link) {
     let mut sizes = Vec::new();
     let link = bulk(bulk_sender(true), b_cfg, total, |link, s| {
@@ -143,15 +134,13 @@ fn buffer_sizes_window_scale_drs_eof_and_fixed_trace() {
     let mut c = config(); c.connection.receive_capacity_max = 32 << 20;
     for (before_syn, bytes, scale) in [(true, 65536, 1), (true, 1 << 20, 5), (false, 65536, 10)] {
         let (mut a, mut b, mut tr) = (make_endpoint(c.clone(), 1, 0), make_endpoint(c.clone(), 2, 0), [Vec::new(), Vec::new()]);
-        let l = b.listen(addr4(2, 8080), 4).unwrap(); let cl = a.connect(0, addr4(1, 40000), addr4(2, 8080)).unwrap();
+        let (l, cl) = (b.listen(addr4(2, 8080), 4).unwrap(), a.connect(0, addr4(1, 40000), addr4(2, 8080)).unwrap());
         if before_syn { a.set_receive_buffer(cl, bytes).unwrap(); }
         exchange(&mut a, &mut b, 0, &mut tr); b.accept(l).unwrap();
         if !before_syn { a.set_receive_buffer(cl, bytes).unwrap(); }
         let i = a.transport_info(cl).unwrap();
         assert_eq!((window_scale_option(&tr[0][0]), window_scale_option(&tr[1][0]), i.receive_window_scale, i.receive_capacity), (Some(scale), Some(10), scale, bytes));
     }
-
-    // DRS EOF measure at 1 RTT + fixed sizes trace invariance.
     for scale in [1, 1_000] {
         let mut cfg = bulk_receiver(true); cfg.connection.timebase.units_per_second = 1_000_000 * scale;
         let (mut a, mut b, mut tr) = (make_endpoint(cfg.clone(), 1, 0), make_endpoint(cfg, 2, 0), [Vec::new(), Vec::new()]);
@@ -176,9 +165,8 @@ fn buffer_sizes_window_scale_drs_eof_and_fixed_trace() {
         }
         panic!("unfinished");
     };
-    let def = transfer(&config());
-    let mut fix = config(); (fix.connection.send_capacity_min, fix.connection.receive_capacity_min, fix.connection.send_capacity_max) = (1, 1 << 20, 1);
-    let mut tuned = config(); tuned.connection.receive_capacity_max = 1 << 20;
+    let (def, mut fix, mut tuned) = (transfer(&config()), config(), config());
+    (fix.connection.send_capacity_min, fix.connection.receive_capacity_min, fix.connection.send_capacity_max, tuned.connection.receive_capacity_max) = (1, 1 << 20, 1, 1 << 20);
     assert!(transfer(&fix) == def && transfer(&tuned) != def);
 }
 
@@ -197,7 +185,7 @@ fn send_limit_follows_cwnd_and_respects_locks_and_pressure() {
     };
     let (lims, max) = (send_limits(sender_config(), None), 256 << 10);
     let (est, mss) = (lims[0].0, lims[0].2 as usize); assert_eq!(est, 20 * mss);
-    for p in lims.windows(2) { assert!(p[1].0 >= p[0].0 && p[1].0 <= (2 * (p[1].1 as usize / mss).max(10) * mss).min(max) && (p[1].0 == max || p[1].0 % (2 * mss) == 0)); }
+    assert!(lims.windows(2).all(|p| p[1].0 >= p[0].0 && p[1].0 <= (2 * (p[1].1 as usize / mss).max(10) * mss).min(max) && (p[1].0 == max || p[1].0 % (2 * mss) == 0)));
     assert!(lims.iter().any(|&(l, _, _)| l > est && l < max) && lims.last().unwrap().0 == max);
 
     let mut fixed = sender_config(); fixed.connection.send_capacity_max = 0;
@@ -205,15 +193,13 @@ fn send_limit_follows_cwnd_and_respects_locks_and_pressure() {
         let l = send_limits(cfg, open); assert!(l.iter().all(|&(x, _, _)| x == lim) && l.last().unwrap().1 > 20 * 1460);
     }
     for (pr, low) in [(2, 1), (usize::MAX / 2, 1)] {
-        let mut c = sender_config(); c.buffer_pressure_bytes = Some(pr.min(c.max_buffer_bytes)); c.buffer_low_bytes = Some(low);
+        let mut c = sender_config(); (c.buffer_pressure_bytes, c.buffer_low_bytes) = (Some(pr.min(c.max_buffer_bytes)), Some(low));
         let l = send_limits(c, None); let est = 20 * l[0].2 as usize;
         assert!(l.iter().all(|&(x, _, _)| x == est) && l.last().unwrap().1 as usize > est);
     }
-
     let (mut a, mut b, mut tr) = (make_endpoint(sender_config(), 1, 0), make_endpoint(sender_config(), 2, 0), [Vec::new(), Vec::new()]);
-    let (cl, sv) = connect(&mut a, &mut b, 40000, &mut tr); let charge = a.buffer_bytes();
+    let (cl, sv) = connect(&mut a, &mut b, 40000, &mut tr); let (charge, inv) = (a.buffer_bytes(), Err(Error::InvalidArgument.into()));
     a.set_send_buffer(cl, 6000).unwrap();
-    let inv = Err(Error::InvalidArgument.into());
     assert_eq!((a.buffer_bytes(), a.set_send_buffer(cl, 0), a.set_send_buffer(cl, 1 << 30), a.set_receive_buffer(cl, 0)), (charge, inv, inv, inv));
     let (data, mut out) = ([7; 65536], [0; 65536]);
     for now in 1..40 { while a.write(cl, &data).is_ok_and(|n| n != 0) {} exchange(&mut a, &mut b, now, &mut tr); while b.read(sv, &mut out).is_ok() {} }
@@ -237,9 +223,8 @@ fn drs_bulk_small_requests_locks_pressure_cap_and_listener_inheritance() {
         assert!((10_000..95_000).contains(&c.receive_rtt_us()) && c.receive_queue().storage() == 0);
     }
 
-    // Small request/response mix raises clamp without raising rcv_ssthresh or holding storage.
     let (mut a, mut b) = (make_endpoint(bulk_receiver(true), 1, 0), make_endpoint(bulk_receiver(true), 2, 0));
-    let l = b.listen(addr4(2, 8080), 4).unwrap(); let cl = a.connect(0, addr4(1, 40000), addr4(2, 8080)).unwrap();
+    let (l, cl) = (b.listen(addr4(2, 8080), 4).unwrap(), a.connect(0, addr4(1, 40000), addr4(2, 8080)).unwrap());
     let mut link = Link::new(a, b, 12_500, 1_000); let sv = link.accept(l); link.from_b.clear();
     let (mut out, mut raised) = ([0; 4096], 0);
     for round in 0..4000 {
@@ -255,9 +240,7 @@ fn drs_bulk_small_requests_locks_pressure_cap_and_listener_inheritance() {
     assert!(raised > 500 && receive_state(&link.b, sv).2 > 500_000 && link.b.memory_refused_growths == 0);
     assert_edges_monotonic(&link.from_b, 5);
 
-    // Locked receive size, embedding charge, memory pressure, and buffer cap pruning.
-    let (sizes, _) = receive_sizes(bulk_receiver(true), 2 << 20, |b, s, sz| if sz == 65536 { b.set_receive_buffer(s, 65536).unwrap(); });
-    assert_eq!(sizes, [65536]);
+    assert_eq!(receive_sizes(bulk_receiver(true), 2 << 20, |b, s, sz| if sz == 65536 { b.set_receive_buffer(s, 65536).unwrap(); }).0, [65536]);
 
     let open = Connection::open_bytes(usize::from(config().connection.mss)).unwrap();
     let mut b = make_endpoint(EndpointConfig { max_buffer_bytes: open + 1000, buffer_pressure_bytes: Some(500), buffer_low_bytes: Some(100), ..config() }, 2, 0);
@@ -289,10 +272,9 @@ fn drs_bulk_small_requests_locks_pressure_cap_and_listener_inheritance() {
     assert!(phase == 1 && link.b.buffer_bytes() <= cap && link.b.memory_refused_growths == 0 && mc.prune_called != 0 && link.b.drop_counts()[crate::DropReason::ProtoMem] == mc.rcv_queue_drops + mc.ofo_drops);
     assert_edges_monotonic(&link.from_b.iter().filter(|p| window_field(p) != 0).cloned().collect::<Vec<_>>(), 5);
 
-    // Children inherit listener per-direction locks.
     for (sl, rl) in [(true, true), (false, true), (true, false)] {
         let (mut sc, mut cc) = (bulk_receiver(true), bulk_sender(true));
-        sc.connection.send_capacity_max = 1 << 20; cc.connection.receive_capacity = 1 << 20;
+        (sc.connection.send_capacity_max, cc.connection.receive_capacity) = (1 << 20, 1 << 20);
         let (mut a, mut b) = (make_endpoint(cc, 1, 0), make_endpoint(sc, 2, 0));
         let l = b.listen(addr4(2, 8080), 4).unwrap();
         if sl { b.set_listener_send_buffer(l, 8192).unwrap(); }
