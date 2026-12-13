@@ -46,6 +46,16 @@ unsafe extern "C" {
         rss_valid: i32,
         l4_good: i32,
     ) -> i32;
+    fn ntcp_test_tx_prepare_spy_install(port: u16);
+    fn ntcp_test_tx_prepare_spy_reset();
+    fn ntcp_test_tx_prepare_spy_set_reject_byte(byte_val: i32);
+    fn ntcp_test_tx_prepare_spy_stats(
+        calls: *mut u32,
+        pkts: *mut u32,
+        max_burst: *mut u32,
+        double_prepares: *mut u32,
+    );
+    fn ntcp_test_tx_prepare_spy_remove(port: u16);
 }
 
 const RING_SLOTS: usize = 7;
@@ -390,6 +400,8 @@ fn scheduled_mbuf_encoding_and_rejection_not_live_launch() {
         assert_eq!(ntcp_test_available(), 1023);
         fast_path_burst_io_and_ipv4_offload(new_io());
         assert_eq!(ntcp_test_available(), 1023);
+        tx_prepare_batching_and_rejection(new_io());
+        assert_eq!(ntcp_test_available(), 1023);
         rx_lro_and_rss_forwarding(new_io());
         assert_eq!(ntcp_test_available(), 1023);
     }
@@ -450,6 +462,182 @@ unsafe fn fast_path_burst_io_and_ipv4_offload(mut io: Dpdk) {
     };
     assert_eq!((tx.info.l2_len, tx.info.l3_len, tx.info.ol_flags), (14, 20, expected_ol));
     drop((tx, io));
+    assert_eq!(unsafe { ntcp_test_available() }, 1023);
+}
+
+unsafe fn tx_prepare_batching_and_rejection(mut io: Dpdk) {
+    let port = io.port;
+    struct SpyGuard(u16);
+    impl Drop for SpyGuard {
+        fn drop(&mut self) {
+            unsafe { ntcp_test_tx_prepare_spy_remove(self.0) };
+        }
+    }
+    unsafe { ntcp_test_tx_prepare_spy_install(port) };
+    let _guard = SpyGuard(port);
+
+    let spy_stats = || {
+        let (mut calls, mut pkts, mut max_burst, mut doubles) = (0u32, 0u32, 0u32, 0u32);
+        unsafe { ntcp_test_tx_prepare_spy_stats(&mut calls, &mut pkts, &mut max_burst, &mut doubles) };
+        (calls, pkts, max_burst, doubles)
+    };
+
+    (io.tx_ipv4_checksum, io.tx_checksum, io.fast_free_tx) = (true, true, false);
+    let hdr = build_tcp_header(false, 20, 14, true);
+    let payload = b"batched-tx-prep";
+    let fp_flags = FastPathTxFlags { ipv4_checksum_offload: true, tcp_checksum_offload: true };
+
+    // 1. 7 staged packets (fits TX ring) -> flush runs rte_eth_tx_prepare ONCE with nb_pkts == 7.
+    unsafe { ntcp_test_tx_prepare_spy_reset() };
+    for _ in 0..7 {
+        assert_eq!(io.transmit_fast_path_copy_staged(&hdr, payload, fp_flags).unwrap(), TxOutcome::Submitted);
+    }
+    assert_eq!(spy_stats(), (0, 0, 0, 0));
+    assert_eq!(io.flush_fast_path_staged().unwrap(), 0);
+    assert_eq!(spy_stats(), (1, 7, 7, 0));
+    for _ in 0..7 {
+        let tx = unsafe { TestTx::dequeue_one() };
+        assert_eq!(tx.info.pkt_len as usize, hdr.len() + payload.len());
+    }
+
+    // 2. Partial TX ring backpressure (16 staged > 7-slot TX ring):
+    //    tx_prepare runs ONCE with 16; subsequent flushes of leftovers NEVER re-prepare!
+    unsafe { ntcp_test_tx_prepare_spy_reset() };
+    let mut held = Vec::new();
+    for seq in 0..16u8 {
+        let mut h = hdr.clone();
+        h[0] = seq;
+        assert_eq!(io.transmit_fast_path_copy_staged(&h, payload, fp_flags).unwrap(), TxOutcome::Submitted);
+    }
+    assert_eq!(spy_stats(), (0, 0, 0, 0));
+    assert_eq!(io.flush_fast_path_staged().unwrap(), 9);
+    assert_eq!(spy_stats(), (1, 16, 16, 0));
+    while held.len() < 16 {
+        while let Some(tx) = unsafe { TestTx::dequeue() } {
+            let wire = tx.read();
+            assert_eq!(wire[0], held.len() as u8);
+            held.push(tx);
+        }
+        if io.tx_staged() > 0 {
+            io.flush_fast_path_staged().unwrap();
+        }
+    }
+    assert_eq!(spy_stats(), (1, 16, 16, 0));
+    drop(held);
+
+    // 3. Auto-flush at NTCP_TX_STAGE (32) + explicit flush of 6 -> 2 prepare calls (max_burst == 32).
+    unsafe { ntcp_test_tx_prepare_spy_reset() };
+    let mut held = Vec::new();
+    for seq in 0..32u8 {
+        let mut h = hdr.clone();
+        h[0] = seq;
+        assert_eq!(io.transmit_fast_path_copy_staged(&h, payload, fp_flags).unwrap(), TxOutcome::Submitted);
+    }
+    // 32nd packet auto-flushed; TX ring took 7, 25 remain staged (already prepared!).
+    assert_eq!(io.tx_staged(), 25);
+    assert_eq!(spy_stats(), (1, 32, 32, 0));
+    while io.tx_staged() > 0 || unsafe { ntcp_test_tx_count() } > 0 {
+        while let Some(tx) = unsafe { TestTx::dequeue() } {
+            let wire = tx.read();
+            assert_eq!(wire[0], held.len() as u8);
+            held.push(tx);
+        }
+        if io.tx_staged() > 0 {
+            io.flush_fast_path_staged().unwrap();
+        }
+    }
+    assert_eq!(held.len(), 32);
+    for seq in 32..38u8 {
+        let mut h = hdr.clone();
+        h[0] = seq;
+        assert_eq!(io.transmit_fast_path_copy_staged(&h, payload, fp_flags).unwrap(), TxOutcome::Submitted);
+    }
+    assert_eq!(io.flush_fast_path_staged().unwrap(), 0);
+    while let Some(tx) = unsafe { TestTx::dequeue() } {
+        let wire = tx.read();
+        assert_eq!(wire[0], held.len() as u8);
+        held.push(tx);
+    }
+    assert_eq!(held.len(), 38);
+    assert_eq!(spy_stats(), (2, 38, 32, 0));
+    drop(held);
+
+    // 4. Mixed fast-path offload + slow-path transmit_packet offload in the same stage:
+    //    slow-path prepares itself once, preceding fast-path packets prepared once, zero doubles.
+    unsafe { ntcp_test_tx_prepare_spy_reset() };
+    let mut held = Vec::new();
+    for seq in 0..3u8 {
+        let mut h = hdr.clone();
+        h[0] = seq;
+        assert_eq!(io.transmit_fast_path_copy_staged(&h, payload, fp_flags).unwrap(), TxOutcome::Submitted);
+    }
+    let mut slow_hdr = hdr.clone();
+    slow_hdr[0] = 3;
+    let slow_req = TransmitRequest { ipv4_checksum_offload: true, tcp_checksum_offload: true, ..Default::default() };
+    assert_eq!(io.transmit_packet(&TxPacket { header: &slow_hdr, payload: &[] }, slow_req).unwrap(), TxOutcome::Submitted);
+    for seq in 4..6u8 {
+        let mut h = hdr.clone();
+        h[0] = seq;
+        assert_eq!(io.transmit_fast_path_copy_staged(&h, payload, fp_flags).unwrap(), TxOutcome::Submitted);
+    }
+    assert_eq!(io.flush_fast_path_staged().unwrap(), 0);
+    while let Some(tx) = unsafe { TestTx::dequeue() } {
+        let wire = tx.read();
+        assert_eq!(wire[0], held.len() as u8);
+        held.push(tx);
+    }
+    assert_eq!(held.len(), 6);
+    // Calls: slow_pkt (1) + preceding fast_pkts (3) + trailing fast_pkts (2) = 3 calls, 6 pkts, 0 doubles.
+    assert_eq!(spy_stats(), (3, 6, 3, 0));
+    drop(held);
+
+    // 5. fast_free_tx == true skips tx_prepare completely (0 calls).
+    unsafe { ntcp_test_tx_prepare_spy_reset() };
+    io.fast_free_tx = true;
+    for _ in 0..5 {
+        assert_eq!(io.transmit_fast_path_copy_staged(&hdr, payload, fp_flags).unwrap(), TxOutcome::Submitted);
+    }
+    assert_eq!(io.flush_fast_path_staged().unwrap(), 0);
+    assert_eq!(spy_stats(), (0, 0, 0, 0));
+    for _ in 0..5 {
+        drop(unsafe { TestTx::dequeue_one() });
+    }
+
+    // 6. Fault-injected tx_prepare rejecting packets at positions 0, 2, 5 of 6:
+    //    packets 1, 3, 4 transmit intact in exact order; rejected mbufs freed with zero leaks.
+    unsafe {
+        ntcp_test_tx_prepare_spy_reset();
+        ntcp_test_tx_prepare_spy_set_reject_byte(0xee);
+    }
+    io.fast_free_tx = false;
+    let markers = [0xeeu8, 0x11, 0xee, 0x33, 0x44, 0xee];
+    for &mark in &markers {
+        let mut h = hdr.clone();
+        h[0] = mark;
+        assert_eq!(io.transmit_fast_path_copy_staged(&h, payload, fp_flags).unwrap(), TxOutcome::Submitted);
+    }
+    assert_eq!(io.flush_fast_path_staged().unwrap(), 0);
+    let mut got = Vec::new();
+    while let Some(tx) = unsafe { TestTx::dequeue() } {
+        got.push(tx.read()[0]);
+    }
+    assert_eq!(got, vec![0x11, 0x33, 0x44]);
+    let (_, pkts, _, doubles) = spy_stats();
+    assert_eq!((pkts, doubles), (3, 0));
+
+    // Also verify all-rejected burst drops cleanly without leaking or sending garbage.
+    unsafe {
+        ntcp_test_tx_prepare_spy_reset();
+        ntcp_test_tx_prepare_spy_set_reject_byte(0xee);
+    }
+    for _ in 0..3 {
+        let mut h = hdr.clone();
+        h[0] = 0xee;
+        assert_eq!(io.transmit_fast_path_copy_staged(&h, payload, fp_flags).unwrap(), TxOutcome::Submitted);
+    }
+    assert_eq!(io.flush_fast_path_staged().unwrap(), 0);
+    assert!(unsafe { TestTx::dequeue() }.is_none());
+    drop(io);
     assert_eq!(unsafe { ntcp_test_available() }, 1023);
 }
 

@@ -55,15 +55,34 @@ pub(crate) struct TsoConfig { mtu: u16, room: u16, max_descriptors: u16 }
 struct TxStage {
     count: u16,
     alloc_count: u16,
+    prepared: u16,
+    port: u16,
+    queue: u16,
+    pad_: [u16; 3],
+    pool: *mut c_void,
     mbufs: [*mut c_void; TX_STAGE_LEN],
     alloc_cache: [*mut c_void; TX_ALLOC_CACHE_LEN],
     stats: TxQueueStats,
 }
 
-impl Default for TxStage {
-    fn default() -> Self {
+const FAST_TX_IPV4_CSUM: u32 = 1 << 0;
+const FAST_TX_TCP_CSUM: u32 = 1 << 1;
+const FAST_TX_FAST_FREE: u32 = 1 << 2;
+
+const _: () = {
+    use core::mem::offset_of;
+    assert!(offset_of!(TxStage, count) == 0 && offset_of!(TxStage, alloc_count) == 2);
+    assert!(offset_of!(TxStage, prepared) == 4 && offset_of!(TxStage, port) == 6);
+    assert!(offset_of!(TxStage, queue) == 8 && offset_of!(TxStage, pool) == 16);
+    assert!(offset_of!(TxStage, mbufs) == 24);
+    assert!(offset_of!(TxStage, alloc_cache) == 24 + 8 * TX_STAGE_LEN);
+};
+
+impl TxStage {
+    fn new(port: u16, queue: u16, pool: *mut c_void) -> Self {
         Self {
-            count: 0, alloc_count: 0, mbufs: [ptr::null_mut(); TX_STAGE_LEN],
+            count: 0, alloc_count: 0, prepared: 0, port, queue, pad_: [0; 3], pool,
+            mbufs: [ptr::null_mut(); TX_STAGE_LEN],
             alloc_cache: [ptr::null_mut(); TX_ALLOC_CACHE_LEN], stats: TxQueueStats::default(),
         }
     }
@@ -258,9 +277,8 @@ unsafe extern "C" {
     ) -> u16;
     fn ntcp_dpdk_release_fast_path_burst(packets: *mut *mut c_void, count: u16);
     fn ntcp_dpdk_transmit_fast_path_copy_staged(
-        port: u16, queue: u16, stage: *mut TxStage, pool: *mut c_void,
-        header: *const u8, header_length: usize, payload: *const u8, payload_length: usize,
-        ipv4_csum: u8, tcp_csum: u8, fast_free_tx: u8,
+        stage: *mut TxStage, header: *const u8, header_length: usize,
+        payload: *const u8, payload_length: usize, flags: u32,
     ) -> i32;
     fn ntcp_dpdk_flow_fast_path_mark(
         port: u16, src_ip_be: u32, dst_ip_be: u32, src_port_be: u16, dst_port_be: u16, mark: u32, queue: u16,
@@ -416,7 +434,7 @@ impl Dpdk {
             fast_path_rx_packets: [ptr::null_mut(); RX_BURST_MAX],
             fast_path_rx_views: [RxView::default(); RX_BURST_MAX],
             fast_path_rx_views_valid: false, fast_path_rx_count: 0,
-            tx_stage: TxStage::default(), tso: None, tso_psh: false,
+            tx_stage: TxStage::new(port, tx_queue, pool.as_ptr()), tso: None, tso_psh: false,
             shared_limit: None, tx_release: TxRelease::Cleanup, lease_zero_copy: None,
             rx_timestamp: None, tx_scheduling: None, rx_checksum: false, rx_ipv4_checksum: false,
             rx_lro: false, last_rx_rss_hash: None, rx_rss_toeplitz_key: None,
@@ -1067,19 +1085,20 @@ impl PacketIo for Dpdk {
         if self.rx_next < self.rx_count {
             return Ok(self.take_prefetched_fast_path_burst((self.rx_count - self.rx_next).min(cap), out));
         }
-        if cap.is_multiple_of(8) {
+        if cap >= 8 {
+            let poll_cap = cap & !7;
             #[cfg(feature = "rx-poll-window")]
             let mut poll_start_ns = 0;
             let received = unsafe {
                 ntcp_dpdk_receive_fast_path_burst(
-                    self.port, self.rx_queue, self.fast_path_rx_packets.as_mut_ptr(), cap as u16,
+                    self.port, self.rx_queue, self.fast_path_rx_packets.as_mut_ptr(), poll_cap as u16,
                     self.pool.as_ptr(), i32::from(self.rx_ipv4_checksum), i32::from(self.rx_checksum),
                     #[cfg(feature = "rx-poll-window")] &mut poll_start_ns,
                     out.as_mut_ptr(),
                 )
             } as usize;
             #[cfg(feature = "rx-poll-window")]
-            self.record_poll_window(poll_start_ns, received == cap);
+            self.record_poll_window(poll_start_ns, received == poll_cap);
             (self.fast_path_rx_views_valid, self.fast_path_rx_count) = (false, received);
             return Ok(received);
         }
@@ -1129,11 +1148,13 @@ impl PacketIo for Dpdk {
         {
             return Err(TransmitError::InvalidInput);
         }
+        let tx_flags = (u32::from(flags.ipv4_checksum_offload) * FAST_TX_IPV4_CSUM)
+            | (u32::from(flags.tcp_checksum_offload) * FAST_TX_TCP_CSUM)
+            | (u32::from(self.fast_free_tx) * FAST_TX_FAST_FREE);
         let res = unsafe {
             ntcp_dpdk_transmit_fast_path_copy_staged(
-                self.port, self.tx_queue, &mut self.tx_stage, self.pool.as_ptr(),
-                header.as_ptr(), header.len(), payload.as_ptr(), payload.len(),
-                u8::from(flags.ipv4_checksum_offload), u8::from(flags.tcp_checksum_offload), u8::from(self.fast_free_tx),
+                &mut self.tx_stage, header.as_ptr(), header.len(),
+                payload.as_ptr(), payload.len(), tx_flags,
             )
         };
         self.map_tx_outcome(res)

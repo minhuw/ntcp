@@ -35,6 +35,7 @@ unsafe extern "C" {
     fn ntcp_test_external(length: u32);
     fn ntcp_test_external_freed() -> u32;
     fn ntcp_test_element() -> u32;
+    fn ntcp_test_fill_fast_path_slots_matrix();
 }
 
 const TEST_CLOCK: ClockDescriptor = ClockDescriptor {
@@ -212,6 +213,8 @@ fn real_ring_pmd_copy_and_ownership() {
         drop_with_leftovers_and_outstanding_frames(port, pool);
         rx_views_fault_injected_mbufs(port, pool);
         transmit_rewrite_and_midchain_nombuf(port, pool);
+        ntcp_test_fill_fast_path_slots_matrix();
+        assert_eq!(ntcp_test_available(), 1023);
 
         let mut again = Dpdk::from_borrowed(port, 0, 0, pool).unwrap();
         send_loopback(&mut again, &[1; 64]);

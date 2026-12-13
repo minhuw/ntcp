@@ -61,6 +61,7 @@ fn hosted_ring_ports() {
     held_frames(eal);
     hosted_network_e2e(eal);
     fast_path_burst_tso_and_fast_free_ports(eal);
+    fast_path_unaligned_cap_and_tx_copy_matrix(eal);
     multi_queue_budget_and_lro_fallback(eal);
     outstanding_mbufs_retain_pool(eal);
 }
@@ -487,6 +488,181 @@ fn fast_path_burst_tso_and_fast_free_ports(eal: &'static Eal) {
         drop((q, port));
         assert_eq!((port_named(name), pools()), (None, (0, 0)));
     }
+}
+
+fn fast_path_unaligned_cap_and_tx_copy_matrix(eal: &'static Eal) {
+    let mut cfg = PortConfig::new("net_ring_fp");
+    (cfg.queues, cfg.rx_desc, cfg.tx_desc, cfg.mbuf_data_size, cfg.mbufs_per_queue) =
+        (1, 256, 256, 2048, 2047);
+    let port = Port::start(eal, cfg).unwrap();
+    let mut q = port.take_queue(0).unwrap().attach().unwrap();
+    let flags = ntcp_io::FastPathTxFlags::default();
+
+    let send_seq_frames = |q: &mut ntcp_io_dpdk::HostedQueue, count: usize, base: u8| {
+        for i in 0..count {
+            let mut pkt = frame(base.wrapping_add(i as u8), 64);
+            pkt[0] = base.wrapping_add(i as u8);
+            pkt[1] = i as u8;
+            assert_eq!(q.transmit_fast_path_copy_staged(&pkt, &[], flags).unwrap(), TxOutcome::Submitted);
+        }
+        assert_eq!(q.flush_fast_path_staged().unwrap(), 0);
+    };
+
+    // 1. Unaligned cap=49 (conns<=16 cliff) must clamp to poll_cap=48 (NOT 32-pkt refill fallback!).
+    send_seq_frames(&mut q, 55, 10);
+    let mut slots = [ntcp_io::RxBurstSlot::default(); 70];
+    assert_eq!(q.receive_rx_burst(&mut slots[..0]).unwrap(), 0);
+    let n = q.receive_rx_burst(&mut slots[..49]).unwrap();
+    assert_eq!(n, 48, "cap=49 must clamp to poll_cap=48 on direct fast path");
+    for (i, slot) in slots[..n].iter().enumerate() {
+        assert!(!slot.data.is_null() && slot.len == 64 && slot.slot_token == i as u32);
+        let bytes = unsafe { std::slice::from_raw_parts(slot.data, usize::from(slot.len)) };
+        assert_eq!((bytes[0], bytes[1]), (10u8.wrapping_add(i as u8), i as u8));
+    }
+    q.release_rx_burst(n);
+    let rem = q.receive_rx_burst(&mut slots[..49]).unwrap();
+    assert_eq!(rem, 7);
+    for (i, slot) in slots[..rem].iter().enumerate() {
+        let idx = 48 + i;
+        assert!(!slot.data.is_null() && slot.len == 64 && slot.slot_token == i as u32);
+        let bytes = unsafe { std::slice::from_raw_parts(slot.data, usize::from(slot.len)) };
+        assert_eq!((bytes[0], bytes[1]), (10u8.wrapping_add(idx as u8), idx as u8));
+    }
+    q.release_rx_burst(rem);
+    assert_eq!(q.receive_rx_burst(&mut slots[..49]).unwrap(), 0);
+
+    // 2. Sweep aligned & unaligned caps across 1..=70 with count=0..=64 and verify strict FIFO,
+    //    including cap<8 prefetch leftover handoff into cap>=8.
+    for cap in [1usize, 2, 3, 4, 7, 8, 9, 15, 16, 17, 23, 24, 31, 32, 33, 47, 48, 49, 55, 56, 63, 64, 70] {
+        let queued = (cap + 5).min(64);
+        send_seq_frames(&mut q, queued, 100);
+        let mut got = 0usize;
+        let expected_first = if cap >= 8 { (cap.min(64) & !7).min(queued) } else { cap.min(queued) };
+        let mut first = true;
+        while got < queued {
+            let n = q.receive_rx_burst(&mut slots[..cap]).unwrap();
+            assert!(n > 0 && n <= cap);
+            if first {
+                assert_eq!(n, expected_first, "cap={cap} queued={queued}");
+                first = false;
+            }
+            for (i, slot) in slots[..n].iter().enumerate() {
+                assert!(!slot.data.is_null() && slot.len == 64 && slot.slot_token == i as u32);
+                let bytes = unsafe { std::slice::from_raw_parts(slot.data, usize::from(slot.len)) };
+                let idx = got + i;
+                assert_eq!((bytes[0], bytes[1]), (100u8.wrapping_add(idx as u8), idx as u8));
+            }
+            q.release_rx_burst(n);
+            got += n;
+        }
+        assert_eq!(q.receive_rx_burst(&mut slots[..cap]).unwrap(), 0);
+    }
+
+    // Interleaved cap=3 (triggers 32-pkt refill) -> cap=49 (drains 29 leftovers first, then direct burst).
+    send_seq_frames(&mut q, 60, 200);
+    let mut got = 0usize;
+    let n0 = q.receive_rx_burst(&mut slots[..3]).unwrap();
+    assert_eq!(n0, 3);
+    q.release_rx_burst(n0);
+    got += n0;
+    while got < 60 {
+        let n = q.receive_rx_burst(&mut slots[..49]).unwrap();
+        assert!(n > 0);
+        for (i, slot) in slots[..n].iter().enumerate() {
+            let bytes = unsafe { std::slice::from_raw_parts(slot.data, usize::from(slot.len)) };
+            let idx = got + i;
+            assert_eq!((bytes[0], bytes[1]), (200u8.wrapping_add(idx as u8), idx as u8));
+        }
+        q.release_rx_burst(n);
+        got += n;
+    }
+    assert_eq!(q.receive_rx_burst(&mut slots[..64]).unwrap(), 0);
+
+    #[cfg(feature = "rx-poll-window")]
+    {
+        let w0 = q.take_rx_poll_window().unwrap();
+        send_seq_frames(&mut q, 48, 30);
+        assert_eq!(q.receive_rx_burst(&mut slots[..49]).unwrap(), 48);
+        q.release_rx_burst(48);
+        let w1 = q.take_rx_poll_window().unwrap();
+        assert_eq!(w1.full_bursts, w0.full_bursts + 1, "received==poll_cap (48) must record a full burst");
+        send_seq_frames(&mut q, 47, 80);
+        assert_eq!(q.receive_rx_burst(&mut slots[..49]).unwrap(), 47);
+        q.release_rx_burst(47);
+        let w2 = q.take_rx_poll_window().unwrap();
+        assert_eq!(w2.full_bursts, w1.full_bursts, "received<poll_cap (47<48) must not record a full burst");
+    }
+
+    // 3. Pre-dirty mempool mbufs so recycled buffers contain 0xCC before testing TX copy & padding.
+    let dirty = vec![0xccu8; 1500];
+    for _ in 0..80 {
+        assert_eq!(q.transmit_fast_path_copy_staged(&dirty[..66], &dirty[66..], flags).unwrap(), TxOutcome::Submitted);
+    }
+    assert_eq!(q.flush_fast_path_staged().unwrap(), 0);
+    let mut drained = 0usize;
+    while drained < 80 {
+        let n = q.receive_rx_burst(&mut slots[..64]).unwrap();
+        assert!(n > 0);
+        q.release_rx_burst(n);
+        drained += n;
+    }
+
+    // 4. Exhaustive small & large TX copy matrix (all copy_small_tx_inline tiers + >128B fallback +
+    //    header_length==0 + payload_length==0 + every short padding length total=1..=60).
+    let make_bytes = |seed: u8, len: usize| -> Vec<u8> {
+        (0..len).map(|i| seed.wrapping_mul(37).wrapping_add((i * 13 + 7) as u8)).collect()
+    };
+    let mut cases: Vec<(usize, usize)> = Vec::new();
+    // Every short total 1..=60 (header-only and split header+payload) to verify exact zero padding.
+    for total in 1..=60usize {
+        cases.push((total, 0));
+        if total >= 2 {
+            cases.push((total / 2, total - total / 2));
+        }
+    }
+    // header_length == 0 with small and large payloads.
+    for pay_len in [1usize, 2, 3, 4, 6, 7, 8, 15, 16, 18, 31, 32, 33, 59, 60, 63, 64, 66, 71, 89, 127, 128, 129, 256, 512, 1448] {
+        cases.push((0, pay_len));
+    }
+    // Realistic 54B (no-TS) and 66B (TS) headers + large >128B headers across all payload tiers.
+    for hdr_len in [54usize, 66, 128, 129, 200] {
+        for pay_len in [0usize, 1, 2, 3, 4, 5, 6, 7, 8, 15, 16, 18, 31, 32, 33, 63, 64, 65, 71, 89, 127, 128, 129, 256, 1448] {
+            cases.push((hdr_len, pay_len));
+        }
+    }
+
+    // Process in batches of 40 (crosses NTCP_TX_STAGE=32 auto-flush & NTCP_TX_ALLOC_CACHE=32 refill!).
+    for chunk in cases.chunks(40) {
+        let mut expected: Vec<Vec<u8>> = Vec::with_capacity(chunk.len());
+        for (idx, &(h_len, p_len)) in chunk.iter().enumerate() {
+            let hdr = make_bytes((idx as u8).wrapping_add(1), h_len);
+            let pay = make_bytes((idx as u8).wrapping_add(97), p_len);
+            assert_eq!(q.transmit_fast_path_copy_staged(&hdr, &pay, flags).unwrap(), TxOutcome::Submitted);
+            let mut wire = Vec::with_capacity((h_len + p_len).max(60));
+            wire.extend_from_slice(&hdr);
+            wire.extend_from_slice(&pay);
+            if wire.len() < 60 {
+                wire.resize(60, 0);
+            }
+            expected.push(wire);
+        }
+        assert_eq!(q.flush_fast_path_staged().unwrap(), 0);
+        let mut got = 0usize;
+        while got < expected.len() {
+            let n = q.receive_rx_burst(&mut slots[..49]).unwrap();
+            assert!(n > 0);
+            for slot in &slots[..n] {
+                assert!(!slot.data.is_null());
+                let rx = unsafe { std::slice::from_raw_parts(slot.data, usize::from(slot.len)) };
+                assert_eq!(rx, expected[got].as_slice(), "case {:?}", chunk[got]);
+                got += 1;
+            }
+            q.release_rx_burst(n);
+        }
+    }
+
+    drop((q, port));
+    assert_eq!((port_named("net_ring_fp"), pools()), (None, (0, 0)));
 }
 
 fn multi_queue_budget_and_lro_fallback(eal: &'static Eal) {

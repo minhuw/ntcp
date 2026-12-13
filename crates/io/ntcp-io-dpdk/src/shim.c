@@ -22,6 +22,20 @@ _Static_assert(offsetof(struct ntcp_rx_burst_slot, l4_good) == 11, "RxBurstSlot 
 _Static_assert(offsetof(struct ntcp_rx_burst_slot, slot_token) == 12, "RxBurstSlot slot_token offset");
 _Static_assert(offsetof(struct ntcp_rx_burst_slot, rss_hash) == 16, "RxBurstSlot rss_hash offset");
 _Static_assert(offsetof(struct ntcp_rx_burst_slot, fdir_mark) == 20, "RxBurstSlot fdir_mark offset");
+_Static_assert(NTCP_DPDK_MAX_PACKET_LEN == UINT16_MAX, "max packet len must match uint16_t data_len");
+_Static_assert((RTE_MBUF_F_RX_IP_CKSUM_MASK | RTE_MBUF_F_RX_L4_CKSUM_MASK |
+                RTE_MBUF_F_RX_RSS_HASH | RTE_MBUF_F_RX_FDIR_ID) <= UINT32_MAX,
+               "RX offload flags must fit in uint32_t");
+_Static_assert(NTCP_TX_ALLOC_CACHE >= 3, "alloc cache must support refill lookahead prefetches");
+_Static_assert(offsetof(struct ntcp_tx_stage, count) == 0, "TxStage count offset");
+_Static_assert(offsetof(struct ntcp_tx_stage, alloc_count) == 2, "TxStage alloc_count offset");
+_Static_assert(offsetof(struct ntcp_tx_stage, prepared) == 4, "TxStage prepared offset");
+_Static_assert(offsetof(struct ntcp_tx_stage, port) == 6, "TxStage port offset");
+_Static_assert(offsetof(struct ntcp_tx_stage, queue) == 8, "TxStage queue offset");
+_Static_assert(offsetof(struct ntcp_tx_stage, pool) == 16, "TxStage pool offset");
+_Static_assert(offsetof(struct ntcp_tx_stage, mbufs) == 24, "TxStage mbufs offset");
+_Static_assert(offsetof(struct ntcp_tx_stage, alloc_cache) == 24 + sizeof(void *) * NTCP_TX_STAGE,
+               "TxStage alloc_cache offset");
 
 int ntcp_dpdk_get_mtu(uint16_t port, uint16_t *mtu) {
     return rte_eth_dev_get_mtu(port, mtu);
@@ -258,26 +272,50 @@ uint16_t ntcp_dpdk_receive_burst(uint16_t port, uint16_t queue,
 void ntcp_dpdk_fill_fast_path_slots(struct rte_mbuf *const *packets, uint16_t count,
                               const void *pool, int l3_checksum, int l4_checksum,
                               struct ntcp_rx_burst_slot *slots) {
-    for (uint16_t i = 0; i < count; ++i) {
-        if (i + 2 < count) {
-            __builtin_prefetch(packets[i + 2], 0, 3);
+    size_t n = count;
+    if (unlikely(n == 0)) {
+        return;
+    }
+    const uint64_t forbidden_ol =
+        RTE_MBUF_F_INDIRECT | RTE_MBUF_F_EXTERNAL |
+        RTE_MBUF_F_RX_VLAN_STRIPPED | RTE_MBUF_F_RX_QINQ_STRIPPED |
+        RTE_MBUF_F_RX_LRO;
+    const uint32_t l3_target = l3_checksum ? (uint32_t)RTE_MBUF_F_RX_IP_CKSUM_GOOD : 1u;
+    const uint32_t l4_target = l4_checksum ? (uint32_t)RTE_MBUF_F_RX_L4_CKSUM_GOOD : 1u;
+
+    for (size_t i = 0; i < n; ++i) {
+        if (i + 4 < n) {
+            const uint8_t *pf = (const uint8_t *)packets[i + 4];
+            __builtin_prefetch(pf, 0, 3);
+            __builtin_prefetch(pf + 64, 0, 3);
         }
         struct rte_mbuf *m = packets[i];
-        slots[i].slot_token = i;
-        if (likely(direct_frame(m, pool) &&
-                   receive_header_check(m, NTCP_DPDK_MAX_PACKET_LEN, 0) == 0 &&
-                   receive_single_check(m) == 0)) {
-            uint64_t ol = m->ol_flags;
-            const uint8_t *data = rte_pktmbuf_mtod(m, const uint8_t *);
+        uint64_t ol = m->ol_flags;
+        uint32_t data_len = m->data_len;
+        uint32_t end = (uint32_t)m->data_off + data_len;
+        uint32_t bad32 =
+            (m->pkt_len ^ data_len) |
+            ((uint32_t)m->nb_segs ^ 1u) |
+            ((uint32_t)rte_mbuf_refcnt_read(m) ^ 1u) |
+            (((uint32_t)m->buf_len - end) >> 31);
+        uint64_t bad =
+            (ol & forbidden_ol) |
+            ((uintptr_t)m->pool ^ (uintptr_t)pool) |
+            (uintptr_t)m->next |
+            (uint64_t)bad32;
+        slots[i].slot_token = (uint32_t)i;
+        if (likely(bad == 0)) {
+            const uint8_t *data = (const uint8_t *)m->buf_addr + m->data_off;
             __builtin_prefetch(data, 0, 3);
+            uint32_t ol32 = (uint32_t)ol;
             slots[i].data = data;
-            slots[i].len = m->data_len;
-            slots[i].l3_good = l3_checksum &&
-                ((ol & RTE_MBUF_F_RX_IP_CKSUM_MASK) == RTE_MBUF_F_RX_IP_CKSUM_GOOD) ? 1 : 0;
-            slots[i].l4_good = l4_checksum &&
-                ((ol & RTE_MBUF_F_RX_L4_CKSUM_MASK) == RTE_MBUF_F_RX_L4_CKSUM_GOOD) ? 1 : 0;
-            slots[i].rss_hash = (ol & RTE_MBUF_F_RX_RSS_HASH) ? m->hash.rss : 0;
-            slots[i].fdir_mark = (ol & RTE_MBUF_F_RX_FDIR_ID) ? m->hash.fdir.hi : 0;
+            slots[i].len = (uint16_t)data_len;
+            slots[i].l3_good = (uint8_t)((ol32 & (uint32_t)RTE_MBUF_F_RX_IP_CKSUM_MASK) == l3_target);
+            slots[i].l4_good = (uint8_t)((ol32 & (uint32_t)RTE_MBUF_F_RX_L4_CKSUM_MASK) == l4_target);
+            slots[i].rss_hash =
+                (-(uint32_t)((ol32 & (uint32_t)RTE_MBUF_F_RX_RSS_HASH) != 0)) & m->hash.rss;
+            slots[i].fdir_mark =
+                (-(uint32_t)((ol32 & (uint32_t)RTE_MBUF_F_RX_FDIR_ID) != 0)) & m->hash.fdir.hi;
         } else {
             slots[i].data = NULL;
             slots[i].len = 0;
@@ -304,7 +342,9 @@ uint16_t ntcp_dpdk_receive_fast_path_burst(uint16_t port, uint16_t queue,
 #ifdef NTCP_RX_POLL_WINDOW
     *poll_start_ns = (uint64_t)start.tv_sec * UINT64_C(1000000000) + start.tv_nsec;
 #endif
-    ntcp_dpdk_fill_fast_path_slots(packets, received, pool, l3_checksum, l4_checksum, slots);
+    if (received) {
+        ntcp_dpdk_fill_fast_path_slots(packets, received, pool, l3_checksum, l4_checksum, slots);
+    }
     return received;
 }
 
@@ -420,13 +460,59 @@ uint16_t ntcp_dpdk_pool_room(const void *pool) {
     return room > RTE_PKTMBUF_HEADROOM ? (uint16_t)(room - RTE_PKTMBUF_HEADROOM) : 0;
 }
 
+__attribute__((noinline, cold))
+static void prepare_staged_slow(uint16_t port, uint16_t queue, struct ntcp_tx_stage *stage) {
+    while (stage->prepared < stage->count) {
+        uint16_t to_prep = stage->count - stage->prepared;
+        uint16_t prepped = rte_eth_tx_prepare(
+            port, queue, (struct rte_mbuf **)&stage->mbufs[stage->prepared], to_prep);
+        stage->prepared += prepped;
+        if (stage->prepared < stage->count) {
+            uint16_t bad = stage->prepared;
+            rte_pktmbuf_free((struct rte_mbuf *)stage->mbufs[bad]);
+            stage->count--;
+            if (bad < stage->count) {
+                memmove(&stage->mbufs[bad], &stage->mbufs[bad + 1],
+                        (stage->count - bad) * sizeof(*stage->mbufs));
+            }
+        }
+    }
+}
+
+static inline void prepare_staged_pending(uint16_t port, uint16_t queue,
+                                          struct ntcp_tx_stage *stage) {
+    if (stage->prepared < stage->count) {
+        uint16_t to_prep = stage->count - stage->prepared;
+        uint16_t prepped = rte_eth_tx_prepare(
+            port, queue, (struct rte_mbuf **)&stage->mbufs[stage->prepared], to_prep);
+        stage->prepared += prepped;
+        if (unlikely(prepped < to_prep)) {
+            uint16_t bad = stage->prepared;
+            rte_pktmbuf_free((struct rte_mbuf *)stage->mbufs[bad]);
+            stage->count--;
+            if (bad < stage->count) {
+                memmove(&stage->mbufs[bad], &stage->mbufs[bad + 1],
+                        (stage->count - bad) * sizeof(*stage->mbufs));
+            }
+            if (stage->prepared < stage->count) {
+                prepare_staged_slow(port, queue, stage);
+            }
+        }
+    }
+}
+
 uint16_t ntcp_dpdk_tx_flush(uint16_t port, uint16_t queue, struct ntcp_tx_stage *stage) {
+    prepare_staged_pending(port, queue, stage);
+    if (unlikely(stage->count == 0)) {
+        return 0;
+    }
     uint16_t sent = rte_eth_tx_burst(port, queue, (struct rte_mbuf **)stage->mbufs,
                                      stage->count);
     stage->stats.bursts++;
     stage->stats.packets += sent;
     stage->stats.accepted_per_burst[sent]++;
     stage->count -= sent;
+    stage->prepared = stage->count;
     if (stage->count) {
         stage->stats.unaccepted_packets += stage->count;
         if (sent) {
@@ -444,33 +530,104 @@ void ntcp_dpdk_tx_stage_free(struct ntcp_tx_stage *stage) {
         rte_pktmbuf_free_bulk((struct rte_mbuf **)stage->mbufs, stage->count);
         stage->count = 0;
     }
+    stage->prepared = 0;
     if (stage->alloc_count) {
         rte_pktmbuf_free_bulk((struct rte_mbuf **)stage->alloc_cache, stage->alloc_count);
         stage->alloc_count = 0;
     }
 }
 
-static inline struct rte_mbuf *alloc_fast_path_mbuf(struct ntcp_tx_stage *stage, void *pool) {
-    if (unlikely(stage->alloc_count == 0)) {
-        if (likely(rte_pktmbuf_alloc_bulk((struct rte_mempool *)pool,
-                                          (struct rte_mbuf **)stage->alloc_cache,
-                                          NTCP_TX_ALLOC_CACHE) == 0)) {
-            stage->alloc_count = NTCP_TX_ALLOC_CACHE;
-            __builtin_prefetch(stage->alloc_cache[NTCP_TX_ALLOC_CACHE - 1], 1, 3);
-            __builtin_prefetch(stage->alloc_cache[NTCP_TX_ALLOC_CACHE - 2], 1, 3);
-        } else {
-            return rte_pktmbuf_alloc((struct rte_mempool *)pool);
-        }
-    }
-    struct rte_mbuf *m = (struct rte_mbuf *)stage->alloc_cache[--stage->alloc_count];
-    if (likely(stage->alloc_count > 0)) {
-        struct rte_mbuf *next = (struct rte_mbuf *)stage->alloc_cache[stage->alloc_count - 1];
+__attribute__((noinline, cold))
+static struct rte_mbuf *alloc_fast_path_mbuf_refill(struct ntcp_tx_stage *stage, void *pool) {
+    if (likely(rte_pktmbuf_alloc_bulk((struct rte_mempool *)pool,
+                                      (struct rte_mbuf **)stage->alloc_cache,
+                                      NTCP_TX_ALLOC_CACHE) == 0)) {
+        stage->alloc_count = NTCP_TX_ALLOC_CACHE - 1;
+        struct rte_mbuf *m = (struct rte_mbuf *)stage->alloc_cache[NTCP_TX_ALLOC_CACHE - 1];
+        struct rte_mbuf *next = (struct rte_mbuf *)stage->alloc_cache[NTCP_TX_ALLOC_CACHE - 2];
         __builtin_prefetch(rte_pktmbuf_mtod(next, void *), 1, 3);
-        if (likely(stage->alloc_count > 1)) {
-            __builtin_prefetch(stage->alloc_cache[stage->alloc_count - 2], 1, 3);
+        __builtin_prefetch(stage->alloc_cache[NTCP_TX_ALLOC_CACHE - 3], 1, 3);
+        return m;
+    }
+    return rte_pktmbuf_alloc((struct rte_mempool *)pool);
+}
+
+static inline struct rte_mbuf *alloc_fast_path_mbuf(struct ntcp_tx_stage *stage, void *pool) {
+    uint16_t n = stage->alloc_count;
+    if (unlikely(n == 0)) {
+        return alloc_fast_path_mbuf_refill(stage, pool);
+    }
+    n--;
+    stage->alloc_count = n;
+    struct rte_mbuf *m = (struct rte_mbuf *)stage->alloc_cache[n];
+    if (likely(n > 0)) {
+        struct rte_mbuf *next = (struct rte_mbuf *)stage->alloc_cache[n - 1];
+        __builtin_prefetch(rte_pktmbuf_mtod(next, void *), 1, 3);
+        if (likely(n > 1)) {
+            __builtin_prefetch(stage->alloc_cache[n - 2], 1, 3);
         }
     }
     return m;
+}
+
+static inline void copy_small_tx_inline(uint8_t * restrict dst, const uint8_t * restrict src,
+                                        size_t len) {
+    if (likely(len >= 64)) {
+        __builtin_memcpy(dst, src, 32);
+        __builtin_memcpy(dst + 32, src + 32, 32);
+        __builtin_memcpy(dst + len - 64, src + len - 64, 32);
+        __builtin_memcpy(dst + len - 32, src + len - 32, 32);
+    } else if (len >= 32) {
+        __builtin_memcpy(dst, src, 32);
+        __builtin_memcpy(dst + len - 32, src + len - 32, 32);
+    } else if (len >= 16) {
+        __builtin_memcpy(dst, src, 16);
+        __builtin_memcpy(dst + len - 16, src + len - 16, 16);
+    } else if (len >= 8) {
+        __builtin_memcpy(dst, src, 8);
+        __builtin_memcpy(dst + len - 8, src + len - 8, 8);
+    } else if (len >= 4) {
+        __builtin_memcpy(dst, src, 4);
+        __builtin_memcpy(dst + len - 4, src + len - 4, 4);
+    } else if (len >= 2) {
+        __builtin_memcpy(dst, src, 2);
+        dst[len - 1] = src[len - 1];
+    } else {
+        dst[0] = src[0];
+    }
+}
+
+static inline void zero_small_pad(uint8_t *dst, size_t len) {
+    // 1 <= len <= 59; keep stores <= 16B so no extra YMM register stays live.
+    if (len >= 16) {
+        __builtin_memset(dst, 0, 16);
+        if (len > 32) {
+            __builtin_memset(dst + 16, 0, 16);
+            __builtin_memset(dst + len - 32, 0, 16);
+        }
+        __builtin_memset(dst + len - 16, 0, 16);
+    } else if (len >= 8) {
+        __builtin_memset(dst, 0, 8);
+        __builtin_memset(dst + len - 8, 0, 8);
+    } else if (len >= 4) {
+        __builtin_memset(dst, 0, 4);
+        __builtin_memset(dst + len - 4, 0, 4);
+    } else if (len >= 2) {
+        __builtin_memset(dst, 0, 2);
+        dst[len - 1] = 0;
+    } else if (len == 1) {
+        dst[0] = 0;
+    }
+}
+
+#if defined(__GNUC__) && !defined(__clang__)
+__attribute__((noipa))
+#else
+__attribute__((noinline))
+#endif
+static int flush_stage_and_return_ok(struct ntcp_tx_stage *stage) {
+    ntcp_dpdk_tx_flush(stage->port, stage->queue, stage);
+    return 1;
 }
 
 // Whether the stage takes one more packet. A full one is the rest of a
@@ -483,19 +640,28 @@ static inline int stage_room(uint16_t port, uint16_t queue, struct ntcp_tx_stage
 
 // `head` joins the stage, which stage_room found room in; the PMD owns it
 // from here, and a stage it fills goes to the PMD at once.
-static inline void stage_put(uint16_t port, uint16_t queue, struct ntcp_tx_stage *stage,
-                             struct rte_mbuf *head) {
-    stage->mbufs[stage->count++] = head;
-    if (stage->count == NTCP_TX_STAGE)
+static inline void stage_put_prepared(uint16_t port, uint16_t queue, struct ntcp_tx_stage *stage,
+                                      struct rte_mbuf *head) {
+    uint16_t idx = stage->count;
+    if (stage->prepared == idx) {
+        stage->prepared = idx + 1;
+    }
+    stage->mbufs[idx] = head;
+    idx++;
+    stage->count = idx;
+    if (unlikely(idx == NTCP_TX_STAGE)) {
         ntcp_dpdk_tx_flush(port, queue, stage);
+    }
 }
 
-int ntcp_dpdk_transmit_fast_path_copy_staged(uint16_t port, uint16_t queue,
-                                       struct ntcp_tx_stage *stage, void *pool,
-                                       const uint8_t *header, size_t header_length,
-                                       const uint8_t *payload, size_t payload_length,
-                                       uint8_t ipv4_csum, uint8_t tcp_csum,
-                                       uint8_t fast_free_tx) {
+__attribute__((noinline))
+static int transmit_fast_path_copy_staged_slow(struct ntcp_tx_stage *stage,
+                                               const uint8_t *header, size_t header_length,
+                                               const uint8_t *payload, size_t payload_length,
+                                               uint32_t flags) {
+    uint16_t port = stage->port;
+    uint16_t queue = stage->queue;
+    void *pool = stage->pool;
     if (unlikely(header_length > NTCP_DPDK_MAX_PACKET_LEN ||
                  payload_length > NTCP_DPDK_MAX_PACKET_LEN))
         return -EMSGSIZE;
@@ -521,32 +687,109 @@ int ntcp_dpdk_transmit_fast_path_copy_staged(uint16_t port, uint16_t queue,
     }
     uint8_t *dst = rte_pktmbuf_mtod(m, uint8_t *);
     if (header_length) {
-        memcpy(dst, header, header_length);
+        if (likely(header_length <= 128)) {
+            copy_small_tx_inline(dst, header, header_length);
+        } else {
+            memcpy(dst, header, header_length);
+        }
     }
     if (payload_length) {
-        memcpy(dst + header_length, payload, payload_length);
+        if (payload_length <= 128) {
+            copy_small_tx_inline(dst + header_length, payload, payload_length);
+        } else {
+            memcpy(dst + header_length, payload, payload_length);
+        }
     }
     if (total < wire_len) {
-        memset(dst + total, 0, wire_len - total);
+        zero_small_pad(dst + total, wire_len - total);
     }
     m->data_len = (uint16_t)wire_len;
     m->pkt_len = (uint32_t)wire_len;
-    if (ipv4_csum || tcp_csum) {
-        m->l2_len = 14;
-        m->l3_len = 20;
+    uint16_t idx = stage->count;
+    if (flags & (NTCP_FAST_TX_IPV4_CSUM | NTCP_FAST_TX_TCP_CSUM)) {
+        m->tx_offload = ((uint64_t)14u << RTE_MBUF_L2_LEN_OFS) |
+                        ((uint64_t)20u << RTE_MBUF_L3_LEN_OFS);
         uint64_t ol = RTE_MBUF_F_TX_IPV4;
-        if (ipv4_csum) ol |= RTE_MBUF_F_TX_IP_CKSUM;
-        if (tcp_csum) ol |= RTE_MBUF_F_TX_TCP_CKSUM;
+        if (flags & NTCP_FAST_TX_IPV4_CSUM) ol |= RTE_MBUF_F_TX_IP_CKSUM;
+        if (flags & NTCP_FAST_TX_TCP_CSUM) ol |= RTE_MBUF_F_TX_TCP_CKSUM;
         m->ol_flags = ol;
-        if (!fast_free_tx) {
-            if (rte_eth_tx_prepare(port, queue, &m, 1) != 1) {
-                int error = rte_errno ? -rte_errno : -EIO;
-                rte_pktmbuf_free(m);
-                return error;
-            }
+        if ((flags & NTCP_FAST_TX_FAST_FREE) && stage->prepared == idx) {
+            stage->prepared = idx + 1;
+        }
+    } else if (stage->prepared == idx) {
+        stage->prepared = idx + 1;
+    }
+    stage->mbufs[idx] = m;
+    idx++;
+    stage->count = idx;
+    if (unlikely(idx == NTCP_TX_STAGE)) {
+        return flush_stage_and_return_ok(stage);
+    }
+    return 1;
+}
+
+int ntcp_dpdk_transmit_fast_path_copy_staged(struct ntcp_tx_stage *stage,
+                                       const uint8_t *header, size_t header_length,
+                                       const uint8_t *payload, size_t payload_length,
+                                       uint32_t flags) {
+    uint32_t alloc_n = stage->alloc_count;
+    if (unlikely(header_length > 128u || payload_length > 128u ||
+                 alloc_n == 0 || stage->count >= NTCP_TX_STAGE)) {
+        return transmit_fast_path_copy_staged_slow(
+            stage, header, header_length, payload, payload_length, flags);
+    }
+    size_t total = header_length + payload_length;
+    if (unlikely(total == 0)) {
+        return -EINVAL;
+    }
+    struct rte_mbuf *m = (struct rte_mbuf *)stage->alloc_cache[alloc_n - 1];
+    uint16_t room = rte_pktmbuf_tailroom(m);
+    if (unlikely((total < 60 ? 60u : total) > room)) {
+        return -ENOTSUP;
+    }
+    stage->alloc_count = (uint16_t)(alloc_n - 1);
+    uint8_t *dst = rte_pktmbuf_mtod(m, uint8_t *);
+    if (likely(header_length)) {
+        copy_small_tx_inline(dst, header, header_length);
+    }
+    if (likely(payload_length)) {
+        copy_small_tx_inline(dst + header_length, payload, payload_length);
+    }
+    uint32_t wire_len = (uint32_t)total;
+    if (unlikely(total < 60)) {
+        zero_small_pad(dst + total, 60 - total);
+        wire_len = 60;
+    }
+    uint32_t rem = stage->alloc_count;
+    if (likely(rem > 0)) {
+        struct rte_mbuf *next = (struct rte_mbuf *)stage->alloc_cache[rem - 1];
+        __builtin_prefetch(rte_pktmbuf_mtod(next, void *), 1, 3);
+        if (likely(rem > 1)) {
+            __builtin_prefetch(stage->alloc_cache[rem - 2], 1, 3);
         }
     }
-    stage_put(port, queue, stage, m);
+    m->data_len = (uint16_t)wire_len;
+    m->pkt_len = wire_len;
+    uint16_t stage_n = stage->count;
+    if (flags & (NTCP_FAST_TX_IPV4_CSUM | NTCP_FAST_TX_TCP_CSUM)) {
+        m->tx_offload = ((uint64_t)14u << RTE_MBUF_L2_LEN_OFS) |
+                        ((uint64_t)20u << RTE_MBUF_L3_LEN_OFS);
+        uint64_t ol = RTE_MBUF_F_TX_IPV4;
+        if (flags & NTCP_FAST_TX_IPV4_CSUM) ol |= RTE_MBUF_F_TX_IP_CKSUM;
+        if (flags & NTCP_FAST_TX_TCP_CSUM) ol |= RTE_MBUF_F_TX_TCP_CKSUM;
+        m->ol_flags = ol;
+        if ((flags & NTCP_FAST_TX_FAST_FREE) && stage->prepared == stage_n) {
+            stage->prepared = stage_n + 1;
+        }
+    } else if (stage->prepared == stage_n) {
+        stage->prepared = stage_n + 1;
+    }
+    stage->mbufs[stage_n] = m;
+    stage_n++;
+    stage->count = stage_n;
+    if (unlikely(stage_n == NTCP_TX_STAGE)) {
+        return flush_stage_and_return_ok(stage);
+    }
     return 1;
 }
 
@@ -882,7 +1125,10 @@ static int prepare_and_stage(uint16_t port, uint16_t queue, struct ntcp_tx_stage
             return error;
         }
     }
-    stage_put(port, queue, stage, head);
+    if (unlikely(stage->prepared < stage->count)) {
+        prepare_staged_pending(port, queue, stage);
+    }
+    stage_put_prepared(port, queue, stage, head);
     return 1;
 }
 

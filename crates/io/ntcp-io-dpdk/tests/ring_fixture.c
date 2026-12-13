@@ -12,6 +12,7 @@
 #include <rte_mbuf.h>
 #include <rte_mbuf_dyn.h>
 #include <rte_ring.h>
+#include "../src/shim.h"
 
 static struct rte_ring *rx, *tx;
 static struct rte_mempool *pool, *other_pool;
@@ -579,4 +580,328 @@ int ntcp_test_inject_lro_rss(const uint8_t *frame, unsigned length, uint16_t lro
         return -3;
     }
     return 0;
+}
+
+// Exhaustive direct verification of ntcp_dpdk_fill_fast_path_slots across
+// count=0..=64, all (l3_checksum, l4_checksum) modes, poison-filled slots,
+// trailing guard slot, and mixed valid/invalid/multi-seg/csum/RSS/FDIR mbufs.
+void ntcp_test_fill_fast_path_slots_matrix(void) {
+    if (!other_pool) {
+        other_pool = rte_pktmbuf_pool_create("ntcp_other_pool", 63, 0, 0, 256, SOCKET_ID_ANY);
+        assert(other_pool);
+    }
+    const unsigned avail0 = rte_mempool_avail_count(pool);
+    const unsigned other_avail0 = rte_mempool_avail_count(other_pool);
+
+    static const uint64_t ip_flags[4] = {
+        RTE_MBUF_F_RX_IP_CKSUM_UNKNOWN,
+        RTE_MBUF_F_RX_IP_CKSUM_BAD,
+        RTE_MBUF_F_RX_IP_CKSUM_GOOD,
+        RTE_MBUF_F_RX_IP_CKSUM_NONE,
+    };
+    static const uint64_t l4_flags[4] = {
+        RTE_MBUF_F_RX_L4_CKSUM_UNKNOWN,
+        RTE_MBUF_F_RX_L4_CKSUM_BAD,
+        RTE_MBUF_F_RX_L4_CKSUM_GOOD,
+        RTE_MBUF_F_RX_L4_CKSUM_NONE,
+    };
+    static uint8_t ext_buf[128];
+    static struct rte_mbuf_ext_shared_info ext_shinfo[64];
+
+    for (int l3_en = 0; l3_en <= 1; ++l3_en) {
+        for (int l4_en = 0; l4_en <= 1; ++l4_en) {
+            for (uint16_t count = 0; count <= 64; ++count) {
+                struct rte_mbuf *pkts[64] = {0};
+                struct rte_mbuf *extra_free[64] = {0};
+                unsigned extra_n = 0;
+                uint8_t expect_valid[64] = {0};
+                const uint8_t *expect_data[64] = {0};
+                uint16_t expect_len[64] = {0};
+                uint8_t expect_l3[64] = {0};
+                uint8_t expect_l4[64] = {0};
+                uint32_t expect_rss[64] = {0};
+                uint32_t expect_fdir[64] = {0};
+                // Track mbufs whose refcnt/fields were mutated so cleanup restores them safely.
+                struct rte_mbuf *shared_refs[64] = {0};
+                unsigned shared_n = 0;
+                struct rte_mbuf *indirect_mbufs[64] = {0};
+                unsigned indirect_n = 0;
+
+                for (uint16_t i = 0; i < count; ++i) {
+                    // Mix valid (~60%) and every invalid class (~40%), rotating with count.
+                    unsigned kind = (i + count) % 27;
+                    if (kind < 16) {
+                        struct rte_mbuf *m = rte_pktmbuf_alloc(pool);
+                        assert(m);
+                        uint16_t len;
+                        if (kind == 0) {
+                            len = 0; // Valid zero-length mbuf.
+                        } else if (kind == 1) {
+                            len = (uint16_t)(m->buf_len - m->data_off); // Exact buf_len boundary.
+                        } else {
+                            len = (uint16_t)(16 + (i % 96));
+                        }
+                        if (len) {
+                            assert(rte_pktmbuf_append(m, len));
+                        }
+                        unsigned ip_idx = kind & 3;
+                        unsigned l4_idx = (kind >> 2) & 3;
+                        int has_rss = (i % 2) == 0;
+                        int has_fdir = (i % 3) == 0;
+                        uint64_t ol = ip_flags[ip_idx] | l4_flags[l4_idx];
+                        // Always write non-zero hash fields to verify masking when flags absent.
+                        uint32_t rss_val = 0x10203000u + (uint32_t)i * 17u + (uint32_t)count;
+                        uint32_t fdir_val = 0x00abc000u + (uint32_t)i * 31u + (uint32_t)count;
+                        m->hash.rss = rss_val;
+                        m->hash.fdir.hi = fdir_val;
+                        if (has_rss) ol |= RTE_MBUF_F_RX_RSS_HASH;
+                        if (has_fdir) ol |= RTE_MBUF_F_RX_FDIR_ID;
+                        m->ol_flags = ol;
+
+                        pkts[i] = m;
+                        expect_valid[i] = 1;
+                        expect_data[i] = rte_pktmbuf_mtod(m, const uint8_t *);
+                        expect_len[i] = len;
+                        expect_l3[i] = (l3_en && ip_idx == 2) ? 1 : 0;
+                        expect_l4[i] = (l4_en && l4_idx == 2) ? 1 : 0;
+                        expect_rss[i] = has_rss ? rss_val : 0;
+                        expect_fdir[i] = has_fdir ? fdir_val : 0;
+                    } else {
+                        unsigned bad_kind = kind - 16; // 0..10 (11 invalid classes)
+                        struct rte_mbuf *m = NULL;
+                        switch (bad_kind) {
+                        case 0: { // Multi-segment (nb_segs == 2)
+                            m = rte_pktmbuf_alloc(pool);
+                            struct rte_mbuf *m2 = rte_pktmbuf_alloc(pool);
+                            assert(m && m2);
+                            assert(rte_pktmbuf_append(m, 64));
+                            assert(rte_pktmbuf_append(m2, 32));
+                            m->next = m2;
+                            m->nb_segs = 2;
+                            m->pkt_len = 96;
+                            break;
+                        }
+                        case 1: { // External buffer (RTE_MBUF_F_EXTERNAL)
+                            m = rte_pktmbuf_alloc(pool);
+                            assert(m);
+                            ext_shinfo[i].free_cb = external_free;
+                            ext_shinfo[i].fcb_opaque = NULL;
+                            rte_mbuf_ext_refcnt_set(&ext_shinfo[i], 1);
+                            rte_pktmbuf_attach_extbuf(m, ext_buf, rte_mem_virt2iova(ext_buf),
+                                                      sizeof(ext_buf), &ext_shinfo[i]);
+                            m->data_off = 0;
+                            m->data_len = 64;
+                            m->pkt_len = 64;
+                            break;
+                        }
+                        case 2: { // Indirect / cloned (RTE_MBUF_F_INDIRECT)
+                            m = rte_pktmbuf_alloc(pool);
+                            assert(m);
+                            assert(rte_pktmbuf_append(m, 64));
+                            m->ol_flags |= RTE_MBUF_F_INDIRECT;
+                            indirect_mbufs[indirect_n++] = m;
+                            break;
+                        }
+                        case 3: { // Wrong mempool
+                            m = rte_pktmbuf_alloc(other_pool);
+                            assert(m);
+                            assert(rte_pktmbuf_append(m, 64));
+                            break;
+                        }
+                        case 4: { // Shared refcnt == 2
+                            m = rte_pktmbuf_alloc(pool);
+                            assert(m);
+                            assert(rte_pktmbuf_append(m, 64));
+                            rte_mbuf_refcnt_update(m, 1);
+                            shared_refs[shared_n++] = m;
+                            break;
+                        }
+                        case 5: { // VLAN stripped
+                            m = rte_pktmbuf_alloc(pool);
+                            assert(m);
+                            assert(rte_pktmbuf_append(m, 64));
+                            m->ol_flags |= RTE_MBUF_F_RX_VLAN | RTE_MBUF_F_RX_VLAN_STRIPPED;
+                            break;
+                        }
+                        case 6: { // QinQ stripped
+                            m = rte_pktmbuf_alloc(pool);
+                            assert(m);
+                            assert(rte_pktmbuf_append(m, 64));
+                            m->ol_flags |= RTE_MBUF_F_RX_QINQ | RTE_MBUF_F_RX_QINQ_STRIPPED;
+                            break;
+                        }
+                        case 7: { // RX LRO
+                            m = rte_pktmbuf_alloc(pool);
+                            assert(m);
+                            assert(rte_pktmbuf_append(m, 64));
+                            m->ol_flags |= RTE_MBUF_F_RX_LRO;
+                            m->tso_segsz = 32;
+                            break;
+                        }
+                        case 8: { // pkt_len != data_len (including > 65535)
+                            m = rte_pktmbuf_alloc(pool);
+                            assert(m);
+                            assert(rte_pktmbuf_append(m, 64));
+                            m->pkt_len = (i & 1) ? 70000u : 63u;
+                            break;
+                        }
+                        case 9: { // Corrupt next != NULL with nb_segs == 1
+                            m = rte_pktmbuf_alloc(pool);
+                            struct rte_mbuf *extra = rte_pktmbuf_alloc(pool);
+                            assert(m && extra);
+                            assert(rte_pktmbuf_append(m, 64));
+                            m->next = extra;
+                            extra_free[extra_n++] = extra;
+                            break;
+                        }
+                        case 10: { // Corrupt data_off + data_len > buf_len
+                            m = rte_pktmbuf_alloc(pool);
+                            assert(m);
+                            uint16_t over = (uint16_t)(m->buf_len - m->data_off + 1);
+                            m->data_len = over;
+                            m->pkt_len = over;
+                            break;
+                        }
+                        default:
+                            assert(0);
+                        }
+                        // Also set GOOD csum + RSS + FDIR flags on invalid mbufs to verify
+                        // they still zero out completely!
+                        m->ol_flags |= RTE_MBUF_F_RX_IP_CKSUM_GOOD | RTE_MBUF_F_RX_L4_CKSUM_GOOD |
+                                       RTE_MBUF_F_RX_RSS_HASH | RTE_MBUF_F_RX_FDIR_ID;
+                        m->hash.rss = 0xdeadbeefu;
+                        m->hash.fdir.hi = 0x00123456u;
+                        pkts[i] = m;
+                        expect_valid[i] = 0;
+                    }
+                }
+
+                struct ntcp_rx_burst_slot slots[65];
+                memset(slots, 0xaa, sizeof(slots));
+                struct ntcp_rx_burst_slot guard;
+                memset(&guard, 0xaa, sizeof(guard));
+
+                ntcp_dpdk_fill_fast_path_slots(pkts, count, pool, l3_en, l4_en, slots);
+
+                for (uint16_t i = 0; i < count; ++i) {
+                    assert(slots[i].slot_token == i);
+                    if (expect_valid[i]) {
+                        assert(slots[i].data == expect_data[i]);
+                        assert(slots[i].len == expect_len[i]);
+                        assert(slots[i].l3_good == expect_l3[i]);
+                        assert(slots[i].l4_good == expect_l4[i]);
+                        assert(slots[i].rss_hash == expect_rss[i]);
+                        assert(slots[i].fdir_mark == expect_fdir[i]);
+                    } else {
+                        assert(slots[i].data == NULL);
+                        assert(slots[i].len == 0);
+                        assert(slots[i].l3_good == 0);
+                        assert(slots[i].l4_good == 0);
+                        assert(slots[i].rss_hash == 0);
+                        assert(slots[i].fdir_mark == 0);
+                    }
+                }
+                // Guard slot right past `count` must remain completely untouched.
+                assert(memcmp(&slots[count], &guard, sizeof(guard)) == 0);
+
+                // Clean up every mbuf without leaks.
+                for (unsigned k = 0; k < indirect_n; ++k) {
+                    indirect_mbufs[k]->ol_flags &= ~RTE_MBUF_F_INDIRECT;
+                }
+                for (unsigned k = 0; k < shared_n; ++k) {
+                    rte_pktmbuf_free(shared_refs[k]);
+                }
+                for (uint16_t i = 0; i < count; ++i) {
+                    if (pkts[i]->nb_segs == 1 && pkts[i]->next != NULL) {
+                        pkts[i]->next = NULL; // Freed separately via extra_free.
+                    }
+                    rte_pktmbuf_free(pkts[i]);
+                }
+                for (unsigned k = 0; k < extra_n; ++k) {
+                    rte_pktmbuf_free(extra_free[k]);
+                }
+            }
+        }
+    }
+
+    assert(rte_mempool_avail_count(pool) == avail0);
+    assert(rte_mempool_avail_count(other_pool) == other_avail0);
+}
+
+// Spy hook on rte_eth_fp_ops[port].tx_pkt_prepare to verify batched
+// rte_eth_tx_prepare call counts, zero double-prepares, and rejection cleanup.
+static eth_tx_prep_t saved_tx_prepare;
+static uint32_t spy_prepare_calls;
+static uint32_t spy_prepare_pkts;
+static uint32_t spy_prepare_max_burst;
+static int spy_reject_first_byte = -1;
+static struct rte_mbuf *spy_seen_mbufs[128];
+static uint32_t spy_seen_count;
+static uint32_t spy_double_prepares;
+
+static uint16_t test_tx_prepare_spy(void *txq, struct rte_mbuf **tx_pkts, uint16_t nb_pkts) {
+    (void)txq;
+    spy_prepare_calls++;
+    if (nb_pkts > spy_prepare_max_burst) {
+        spy_prepare_max_burst = nb_pkts;
+    }
+    for (uint16_t i = 0; i < nb_pkts; ++i) {
+        struct rte_mbuf *m = tx_pkts[i];
+        if (spy_reject_first_byte >= 0 && m->data_len > 0) {
+            const uint8_t *b = rte_pktmbuf_mtod(m, const uint8_t *);
+            if (b[0] == (uint8_t)spy_reject_first_byte) {
+                rte_errno = EINVAL;
+                return i;
+            }
+        }
+        for (uint32_t s = 0; s < spy_seen_count; ++s) {
+            if (spy_seen_mbufs[s] == m) {
+                spy_double_prepares++;
+            }
+        }
+        if (spy_seen_count < RTE_DIM(spy_seen_mbufs)) {
+            spy_seen_mbufs[spy_seen_count++] = m;
+        }
+        spy_prepare_pkts++;
+    }
+    return nb_pkts;
+}
+
+void ntcp_test_tx_prepare_spy_install(uint16_t port_id) {
+    assert(saved_tx_prepare == NULL);
+    saved_tx_prepare = rte_eth_fp_ops[port_id].tx_pkt_prepare;
+    spy_prepare_calls = 0;
+    spy_prepare_pkts = 0;
+    spy_prepare_max_burst = 0;
+    spy_reject_first_byte = -1;
+    spy_seen_count = 0;
+    spy_double_prepares = 0;
+    rte_eth_fp_ops[port_id].tx_pkt_prepare = test_tx_prepare_spy;
+}
+
+void ntcp_test_tx_prepare_spy_reset(void) {
+    spy_prepare_calls = 0;
+    spy_prepare_pkts = 0;
+    spy_prepare_max_burst = 0;
+    spy_reject_first_byte = -1;
+    spy_seen_count = 0;
+    spy_double_prepares = 0;
+}
+
+void ntcp_test_tx_prepare_spy_set_reject_byte(int byte_val) {
+    spy_reject_first_byte = byte_val;
+}
+
+void ntcp_test_tx_prepare_spy_stats(uint32_t *calls, uint32_t *pkts,
+                                    uint32_t *max_burst, uint32_t *double_prepares) {
+    *calls = spy_prepare_calls;
+    *pkts = spy_prepare_pkts;
+    *max_burst = spy_prepare_max_burst;
+    *double_prepares = spy_double_prepares;
+}
+
+void ntcp_test_tx_prepare_spy_remove(uint16_t port_id) {
+    assert(saved_tx_prepare != NULL);
+    rte_eth_fp_ops[port_id].tx_pkt_prepare = saved_tx_prepare;
+    saved_tx_prepare = NULL;
 }

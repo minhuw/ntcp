@@ -24,6 +24,11 @@ struct ntcp_tx_queue_stats {
 struct ntcp_tx_stage {
     uint16_t count;
     uint16_t alloc_count;
+    uint16_t prepared;
+    uint16_t port;
+    uint16_t queue;
+    uint16_t pad_[3];
+    void *pool;
     void *mbufs[NTCP_TX_STAGE];
     void *alloc_cache[NTCP_TX_ALLOC_CACHE];
     struct ntcp_tx_queue_stats stats;
@@ -106,12 +111,15 @@ struct ntcp_rx_meta {
 int ntcp_dpdk_receive_meta(void *packet, const void *pool, int timestamp_offset,
                            uint64_t timestamp_flag, int l4_checksum, int rx_lro,
                            struct ntcp_rx_meta *out);
-int ntcp_dpdk_transmit_fast_path_copy_staged(uint16_t port, uint16_t queue,
-                                       struct ntcp_tx_stage *stage, void *pool,
+enum {
+    NTCP_FAST_TX_IPV4_CSUM = 1u << 0,
+    NTCP_FAST_TX_TCP_CSUM = 1u << 1,
+    NTCP_FAST_TX_FAST_FREE = 1u << 2,
+};
+int ntcp_dpdk_transmit_fast_path_copy_staged(struct ntcp_tx_stage *stage,
                                        const uint8_t *header, size_t header_length,
                                        const uint8_t *payload, size_t payload_length,
-                                       uint8_t ipv4_csum, uint8_t tcp_csum,
-                                       uint8_t fast_free_tx);
+                                       uint32_t flags);
 void ntcp_dpdk_pool_geometry(const void *pool, uint32_t *element, uint32_t *cache,
                              uint32_t *size);
 uint16_t ntcp_dpdk_pool_room(const void *pool);
