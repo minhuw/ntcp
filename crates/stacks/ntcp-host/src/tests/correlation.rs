@@ -51,9 +51,9 @@ fn datagram(link: LinkId, generation: u64, path: PathId, length: u16, checksum: 
 }
 
 #[test]
-fn lossy_history_is_zoned_and_only_denies() {
+fn ring_correlation_is_zoned_ownerless_after_release_and_checks_path_agreement() {
     let (link, paths_id) = fixture();
-    // Folded link-local history denies only within its own zone.
+    // Released link-local history stays isolated to its own zone and ownerless.
     let mut ps = PathService::new(ContextId::new(9), path::Limits { links: 2, sources: 1, source_owners: 1, routes: 1, paths: 1, clients: 1 }, [1; 16]).unwrap();
     let (la, lb) = (ps.register_link(InterfaceKey(1), 1500).unwrap(), ps.register_link(InterfaceKey(2), 1500).unwrap());
     let sent = |l, flow| Evidence {
@@ -70,24 +70,26 @@ fn lossy_history_is_zoned_and_only_denies() {
     assert!(commit(&mut ledger, live, 3));
     let q = key(&live);
     let on_a = ledger.correlate_in(4, &q, Some(la));
-    assert_eq!((on_a.matches, on_a.summarized, on_a.path, on_a.owner.map(|r| r.evidence.owner)), (1, false, Some(paths_id[0]), Some(live.owner)));
+    assert_eq!((on_a.matches, on_a.path, on_a.owner.map(|r| r.evidence.owner)), (1, Some(paths_id[0]), Some(live.owner)));
     let on_b = ledger.correlate_in(4, &q, Some(lb));
-    assert_eq!((on_b.matches, on_b.summarized, on_b.path, on_b.owner), (0, true, None, None));
+    assert_eq!((on_b.matches, on_b.path, on_b.owner), (1, Some(paths_id[0]), None));
 
-    // Exact match agreeing with summary allows path-level action only; summary alone proves nothing.
+    // Released + live on same path denies owner attribution while preserving path; expiry restores owner.
     let mut ledger = Ledger::new(limits(0)).unwrap();
     let p = paths_id[0];
-    assert!(commit(&mut ledger, datagram(link, 1, p, 1308, 0x1111), 1) && commit(&mut ledger, datagram(link, 1, p, 1408, 0x2222), 2));
-    let idx = ledger.owner_index(datagram(link, 1, p, 0, 0).owner).unwrap();
-    assert!(ledger.release_owner(idx, 3));
-    let lossy = ledger.correlate(4, &key(&datagram(link, 0, p, 1358, 0x1234)));
-    assert_eq!((lossy.matches, lossy.summarized, lossy.path, lossy.owner), (0, true, None, None));
+    let old = datagram(link, 1, p, 1408, 0x2222);
+    assert!(commit(&mut ledger, old, 1));
+    let idx = ledger.owner_index(old.owner).unwrap();
+    assert!(ledger.release_owner(idx, 2));
+    assert_eq!(ledger.correlate(3, &key(&datagram(link, 0, p, 1358, 0x1234))).matches, 0);
     let next = datagram(link, 2, p, 1408, 0x2222);
     assert!(commit(&mut ledger, next, 5));
     let both = ledger.correlate(6, &key(&next));
-    assert_eq!((both.matches, both.summarized, both.path, both.owner), (1, true, Some(p), None));
+    assert_eq!((both.matches, both.path, both.owner), (2, Some(p), None));
+    let after = ledger.correlate(1 + H, &key(&next));
+    assert_eq!((after.matches, after.path, after.owner.map(|r| r.evidence.owner)), (1, Some(p), Some(next.owner)));
 
-    // Exact match with summary on another path allows no path action; `either` withdraws agreement.
+    // Different paths disagree (path: None); `either` withdraws path/owner agreement.
     let mut ledger = Ledger::new(limits(0)).unwrap();
     let old = datagram(link, 1, paths_id[0], 1408, 0x2222);
     assert!(commit(&mut ledger, old, 1));
@@ -96,7 +98,7 @@ fn lossy_history_is_zoned_and_only_denies() {
     let next = datagram(link, 2, paths_id[1], 1408, 0x2222);
     assert!(commit(&mut ledger, next, 3));
     let c = ledger.correlate(4, &key(&next));
-    assert_eq!((c.matches, c.summarized, c.path, c.owner), (1, true, None, None));
+    assert_eq!((c.matches, c.path, c.owner), (2, None, None));
     assert!(commit(&mut ledger, datagram(link, 2, paths_id[1], 1000, 0x3333), 5));
     let fresh = ledger.correlate(6, &key(&datagram(link, 2, paths_id[1], 1000, 0x3333)));
     assert_eq!(fresh.path, Some(paths_id[1]));

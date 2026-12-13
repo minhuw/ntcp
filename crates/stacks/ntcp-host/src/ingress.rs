@@ -1,4 +1,4 @@
-//! The physical input pipeline and the Host's own ICMP output.
+//! Physical input pipeline and Host-originated ICMP output.
 
 use alloc::vec::Vec;
 use core::net::IpAddr;
@@ -105,18 +105,13 @@ impl PlainIngressFamily for core::net::Ipv6Addr {
 /// Storage for ICMP messages this Host originates.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct IcmpOutputLimits {
-    /// Messages queued for the drain; later ones are dropped and counted, except that a message held for an identifier gives way to them (`Host::icmp_output`).
     pub messages: usize,
-    /// Largest ICMP message (header and data) the queue takes.
     pub message_bytes: usize,
-    /// TTL or Hop Limit of originated messages (RFC 1122 section 3.2.1.7).
     pub hop_limit: u8,
 }
 
 impl IcmpOutputLimits {
-    /// The storage the queue holds with no message in it, allocated with
-    /// the Host: what `Host::icmp_memory` reports when nothing is queued and
-    /// no rate-limited message was sent.
+    /// Fixed queue storage held with no messages queued.
     #[inline]
     pub fn queue_bytes(&self) -> usize {
         self.messages * (core::mem::size_of::<Option<Queued>>() + core::mem::size_of::<Vec<u8>>())
@@ -133,46 +128,28 @@ impl IcmpOutputLimits {
     }
 }
 
-/// Add the path client an ICMP output drain uses to limits from
-/// `managed_limits`: each drained message reads its current path estimate
-/// through one transient client, released before the call returns.
+/// Add the transient path client needed by `Host::icmp_output` to limits from `managed_limits`.
 pub fn managed_icmp_output_limits(
     paths: ntcp_path::Limits,
     limits: crate::Limits,
     icmp_output: IcmpOutputLimits,
 ) -> Result<(ntcp_path::Limits, crate::Limits), Error> {
-    let clients = usize::from(icmp_output.messages != 0);
-    let add = |a: usize| a.checked_add(clients).ok_or(Error::Capacity);
+    let n = usize::from(icmp_output.messages != 0);
+    let add = |a: usize| a.checked_add(n).ok_or(Error::Capacity);
     Ok((
-        ntcp_path::Limits {
-            paths: add(paths.paths)?,
-            clients: add(paths.clients)?,
-            ..paths
-        },
-        crate::Limits {
-            icmp_output,
-            ..limits
-        },
+        ntcp_path::Limits { paths: add(paths.paths)?, clients: add(paths.clients)?, ..paths },
+        crate::Limits { icmp_output, ..limits },
     ))
 }
 
-/// What happened to the ICMP messages this Host originated.
+/// Counters for Host-originated ICMP messages.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct IcmpOutputCounters {
-    /// Echo Replies queued for answered Echo Requests.
     pub echo_replies: u64,
-    /// Errors queued (after suppression and rate limiting).
     pub errors: u64,
-    /// Messages not queued: the queue was full of messages no drain attempt
-    /// had held for an identifier, or the message exceeded a slot.
     pub dropped: u64,
-    /// Echo Requests not answered because the return route reversed from
-    /// their source route is not authorized
-    /// (`EchoDisposition::UnauthorizedRoute`).
     pub unauthorized_routes: u64,
-    /// Queued messages discarded at the drain: no route or source any more, larger than the path allows and beyond the peer reassembly guarantee, or no identifier available for its fragments, refused by the backend (`BackendOutcome::NotSubmitted`), no neighbor storage, or a failed neighbor resolution on an ND-capable port; and held messages (waiting for an identifier on a DF-clear route, or for neighbor resolution) displaced by a new message arriving at a full queue.
     pub unsent: u64,
-    /// Messages the rate limits refused (`IcmpRateLimits`): the bucket shared by every limited message, Linux's Icmp RateLimitGlobal (its ICMP_MIB_RATELIMITGLOBAL), and a destination's own bucket, RateLimitHost.
     pub rate_limited_global: u64,
     pub rate_limited_host: u64,
 }
@@ -180,42 +157,26 @@ pub struct IcmpOutputCounters {
 /// Disposition of an Echo Request addressed to this Host.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum EchoDisposition {
-    /// Its Echo Reply waits in the Host ICMP output queue.
     Queued,
-    /// Not answered: the queue was full, the reply exceeds
-    /// `IcmpOutputLimits::message_bytes`, the rate limits refused it (only
-    /// when their mask names Echo Replies) or output is disabled.
     Dropped,
-    /// Not answered because the reply would take the reversed return route of the request's IPv4 source route, which the endpoint's address policy does not authorize (`Endpoint::admits_return_route`); counted in `IcmpOutputCounters::unauthorized_routes`.
     UnauthorizedRoute,
 }
 
 #[derive(Clone, Copy, Debug)]
 struct Queued {
-    // The final destination; a source route's first hop is in `options`.
     ip: IpMetadata,
     link: LinkId,
     len: usize,
-    // IPv4 options sent as is with the message, kept beside its slot so
-    // that they follow it through hold, rotation and displacement.
     options: Option<EncodedIpv4Options>,
-    // An error, stored with the quote for a minimal outer header and
-    // encoded again for the header its route needs when it is sent.
     error: Option<ErrorMessage>,
-    // Queueing order, which rotation does not change.
     arrival: u64,
-    // An `icmp_output` attempt found it waiting for an identifier.
     held: bool,
 }
 
 pub(crate) struct IcmpOutput {
     limits: IcmpOutputLimits,
     entries: Vec<Option<Queued>>,
-    // Each queued message in storage of its own length, allocated as it is
-    // queued and freed as it leaves (Linux's skb per message): the queue
-    // holds the messages it has, not `messages` of the largest.
     messages: Vec<Vec<u8>>,
-    // The bytes `messages` holds.
     held: usize,
     head: usize,
     len: usize,
@@ -240,13 +201,10 @@ impl IcmpOutput {
             counters: IcmpOutputCounters::default(),
         })
     }
-    // Bytes of storage held: the fixed queue and the messages in it.
     #[inline]
     pub fn memory(&self) -> usize {
         self.limits.queue_bytes() + self.held
     }
-    // Physical slot of the held message that has waited longest, when the
-    // queue is full: the one a new message replaces.
     fn displaced(&self) -> Option<usize> {
         let n = self.limits.messages;
         if self.len != n {
@@ -254,14 +212,10 @@ impl IcmpOutput {
         }
         (0..n)
             .map(|i| (self.head + i) % n)
-            .filter_map(|index| Some((index, self.entries[index]?)))
-            .filter(|(_, queued)| queued.held)
-            .min_by_key(|(_, queued)| queued.arrival)
-            .map(|(index, _)| index)
+            .filter_map(|idx| self.entries[idx].filter(|q| q.held).map(|q| (idx, q.arrival)))
+            .min_by_key(|&(_, arrival)| arrival)
+            .map(|(idx, _)| idx)
     }
-    // Whether a new message can be queued: a free slot or, when the queue
-    // is full, a held message `push` will displace; false (counted) when
-    // the queue is full and no message is held.
     fn room(&mut self) -> bool {
         if self.len < self.limits.messages || self.displaced().is_some() {
             return true;
@@ -269,9 +223,6 @@ impl IcmpOutput {
         self.counters.dropped += 1;
         false
     }
-    // Queue `message`. In a full queue it replaces the displaced held
-    // message (counted unsent, and returned) and moves behind the others,
-    // which keep their relative order.
     #[must_use]
     fn push(
         &mut self,
@@ -293,48 +244,41 @@ impl IcmpOutput {
         };
         self.arrivals = self.arrivals.saturating_add(1);
         if self.len < n {
-            let index = (self.head + self.len) % n;
-            self.entries[index] = Some(queued);
-            self.store(index, message);
+            let idx = (self.head + self.len) % n;
+            self.entries[idx] = Some(queued);
+            self.store(idx, message);
             self.len += 1;
             return None;
         }
-        let mut index = self.displaced()?;
+        let mut idx = self.displaced()?;
         self.counters.unsent += 1;
-        let displaced = self.entries[index].as_ref().map(|q| q.ip);
-        self.entries[index] = Some(queued);
-        self.store(index, message);
+        let displaced = self.entries[idx].map(|q| q.ip);
+        self.entries[idx] = Some(queued);
+        self.store(idx, message);
         let tail = (self.head + n - 1) % n;
-        while index != tail {
-            let next = (index + 1) % n;
-            self.swap(index, next);
-            index = next;
+        while idx != tail {
+            let next = (idx + 1) % n;
+            self.swap(idx, next);
+            idx = next;
         }
         displaced
     }
-    // Put `message` in slot `index`, freeing what it held.
-    fn store(&mut self, index: usize, message: Vec<u8>) {
+    fn store(&mut self, idx: usize, message: Vec<u8>) {
         self.held += message.capacity();
-        let old = core::mem::replace(&mut self.messages[index], message);
+        let old = core::mem::replace(&mut self.messages[idx], message);
         self.held -= old.capacity();
     }
-    // Exchange two slots.
     fn swap(&mut self, a: usize, b: usize) {
         self.messages.swap(a, b);
         self.entries.swap(a, b);
     }
-    // The oldest message waits for an identifier.
     fn hold(&mut self) {
-        if let Some(queued) = self.entries.get_mut(self.head).and_then(Option::as_mut) {
-            queued.held = true;
+        if let Some(q) = self.entries.get_mut(self.head).and_then(Option::as_mut) {
+            q.held = true;
         }
     }
     fn front(&self) -> Option<(Queued, &[u8])> {
-        if self.len == 0 {
-            return None;
-        }
-        let queued = self.entries[self.head]?;
-        Some((queued, &self.messages[self.head]))
+        (self.len != 0).then(|| Some((self.entries[self.head]?, self.messages[self.head].as_slice()))).flatten()
     }
     fn queued(&self) -> impl Iterator<Item = Queued> + '_ {
         (0..self.len).filter_map(|i| self.entries[(self.head + i) % self.limits.messages])
@@ -345,21 +289,13 @@ impl IcmpOutput {
         self.head = (self.head + 1) % self.limits.messages;
         self.len -= 1;
     }
-    // The message queued as `arrival`, if still queued.
     fn position(&self, arrival: u64) -> Option<usize> {
-        (0..self.len).find(|i| {
-            self.entries[(self.head + i) % self.limits.messages]
-                .is_some_and(|q| q.arrival == arrival)
-        })
+        (0..self.len).find(|i| self.entries[(self.head + i) % self.limits.messages].is_some_and(|q| q.arrival == arrival))
     }
-    // Remove the message queued as `arrival` unsent (counted), keeping the
-    // order of the others.
     fn discard(&mut self, arrival: u64) -> Option<IpMetadata> {
         let mut i = self.position(arrival)?;
-        let ip = self.entries[(self.head + i) % self.limits.messages]
-            .as_ref()?
-            .ip;
         let n = self.limits.messages;
+        let ip = self.entries[(self.head + i) % n]?.ip;
         while i > 0 {
             self.swap((self.head + i) % n, (self.head + i - 1) % n);
             i -= 1;
@@ -368,8 +304,6 @@ impl IcmpOutput {
         self.counters.unsent += 1;
         Some(ip)
     }
-    // Move the oldest message behind the others, keeping the relative order
-    // of the rest.
     fn rotate(&mut self) {
         if self.len < 2 {
             return;
@@ -382,50 +316,30 @@ impl IcmpOutput {
     }
 }
 
-/// Metadata of a complete datagram, kept with its bytes while an embedding
-/// retains them (`Datagram::envelope`, `Envelope::datagram`).
+/// Metadata of a complete datagram retained across `Datagram::envelope` / `Envelope::datagram`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Envelope {
     context: IngressContext,
     len: usize,
-    // Reconstructed from fragments: bounded by the reassembly capacity
-    // rather than the arrival link's physical packet limit.
     reassembled: bool,
-    // The arriving packet carried a Fragment header, an atomic fragment's
-    // included (RFC 6946), whatever the reconstruction's bytes now hold;
-    // Neighbor Discovery refuses such messages (RFC 6980 section 5).
     fragment_header: bool,
-    // From `receive`, which verified the header checksum of each IPv4 packet as it arrived (`ntcp_ip::parse_fragment`); a reassembled datagram's header is fragment zero's, sealed again by reassembly.
     received: bool,
-    // The link layer addressed the arriving frame (for a reassembled datagram, its last fragment's) to a multicast or broadcast destination: no ICMP error answers it (RFC 1122 section 3.2.2, RFC 4443 section 2.4(e.3)).
     link_multicast: bool,
 }
 
 impl Envelope {
-    // An unfragmented packet as it arrived; `received` as for the field.
     pub(crate) const fn physical(context: IngressContext, len: usize, received: bool) -> Self {
-        Self {
-            context,
-            len,
-            reassembled: false,
-            fragment_header: false,
-            received,
-            link_multicast: false,
-        }
+        Self { context, len, reassembled: false, fragment_header: false, received, link_multicast: false }
     }
     pub const fn context(self) -> IngressContext {
         self.context
     }
-    /// Rejoin retained bytes; None unless they have the datagram's length.
     pub fn datagram(self, bytes: &[u8]) -> Option<Datagram<'_>> {
-        (bytes.len() == self.len).then_some(Datagram {
-            envelope: self,
-            bytes,
-        })
+        (bytes.len() == self.len).then_some(Datagram { envelope: self, bytes })
     }
 }
 
-/// One complete IP datagram from `Host::receive`: an unfragmented packet as it arrived, or a datagram reconstructed from fragments (fragment zero's header, IPv4 options included, with lengths and fragmentation fields rewritten; an IPv6 datagram without its Fragment header).
+/// One complete IP datagram returned by `Host::receive`.
 #[derive(Clone, Copy, Debug)]
 pub struct Datagram<'a> {
     envelope: Envelope,
@@ -433,40 +347,29 @@ pub struct Datagram<'a> {
 }
 
 impl<'a> Datagram<'a> {
-    pub const fn bytes(&self) -> &'a [u8] {
-        self.bytes
-    }
-    pub const fn envelope(&self) -> Envelope {
-        self.envelope
-    }
-    pub const fn context(&self) -> IngressContext {
-        self.envelope.context
-    }
+    pub const fn bytes(&self) -> &'a [u8] { self.bytes }
+    pub const fn envelope(&self) -> Envelope { self.envelope }
+    pub const fn context(&self) -> IngressContext { self.envelope.context }
 }
 
-/// Metadata of a complete datagram after destination processing (`Host::process`), kept with its bytes while an embedding retains them (`Processed::envelope`, `ProcessedEnvelope::datagram`).
+/// Metadata of a complete datagram after `Host::process`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ProcessedEnvelope {
     envelope: Envelope,
     ip: IpMetadata,
     traffic_class: u8,
     protocol: u8,
-    // IPv6 extension headers may make it longer than 65535 octets.
     header_len: usize,
     options: Ipv4Options,
 }
 
 impl ProcessedEnvelope {
-    /// Rejoin the retained datagram bytes; None unless they have its length.
     pub fn datagram(self, bytes: &[u8]) -> Option<Processed<'_>> {
-        (bytes.len() == self.envelope.len).then_some(Processed {
-            envelope: self,
-            bytes,
-        })
+        (bytes.len() == self.envelope.len).then_some(Processed { envelope: self, bytes })
     }
 }
 
-/// One complete datagram admitted to this Host and processed as its destination: the authoritative ingress context, the addresses (the destination is one this Host context owns), traffic class, protocol, complete header length, reassembly provenance, every IPv4 option except NOP and EOL as processed, and the immutable payload.
+/// One complete datagram admitted to this Host and processed as its destination.
 #[derive(Clone, Copy, Debug)]
 pub struct Processed<'a> {
     envelope: ProcessedEnvelope,
@@ -474,32 +377,12 @@ pub struct Processed<'a> {
 }
 
 impl<'a> Processed<'a> {
-    pub const fn envelope(&self) -> ProcessedEnvelope {
-        self.envelope
-    }
-    pub const fn context(&self) -> IngressContext {
-        self.envelope.envelope.context
-    }
-    /// The datagram as received or reassembled: its header still holds the
-    /// options as they arrived.
-    pub const fn bytes(&self) -> &'a [u8] {
-        self.bytes
-    }
-    /// Reconstructed from fragments.
-    pub const fn reassembled(&self) -> bool {
-        self.envelope.envelope.reassembled
-    }
-    /// The arriving packet carried a Fragment header: a reassembled
-    /// datagram, or an atomic fragment processed whole.
-    pub const fn contained_fragment_header(&self) -> bool {
-        self.envelope.envelope.fragment_header
-    }
-    /// The link layer addressed it to a multicast or broadcast destination
-    /// (`Host::receive`'s `link_multicast`).
-    pub const fn link_multicast(&self) -> bool {
-        self.envelope.envelope.link_multicast
-    }
-    /// The processed header with the datagram's payload.
+    pub const fn envelope(&self) -> ProcessedEnvelope { self.envelope }
+    pub const fn context(&self) -> IngressContext { self.envelope.envelope.context }
+    pub const fn bytes(&self) -> &'a [u8] { self.bytes }
+    pub const fn reassembled(&self) -> bool { self.envelope.envelope.reassembled }
+    pub const fn contained_fragment_header(&self) -> bool { self.envelope.envelope.fragment_header }
+    pub const fn link_multicast(&self) -> bool { self.envelope.envelope.link_multicast }
     pub fn packet(&self) -> crate::IngressPacket<'a> {
         let e = self.envelope;
         crate::IngressPacket {
@@ -512,14 +395,11 @@ impl<'a> Processed<'a> {
     }
 }
 
-// Time for destination Timestamp recording.
 pub(crate) enum Clock<'c> {
-    // A caller-asserted wire value, or none.
     Asserted(Option<u32>),
     Provider(&'c mut dyn Ipv4TimestampProvider),
 }
 
-// No time is available: Timestamp slots are kept, Record Route still recorded.
 struct Unavailable;
 impl Ipv4TimestampProvider for Unavailable {
     fn ipv4_timestamp(&mut self) -> Option<Ipv4Timestamp> {
@@ -527,24 +407,16 @@ impl Ipv4TimestampProvider for Unavailable {
     }
 }
 
-/// The outcome of one physical packet.
+/// Outcome of one physical packet passed to `Host::receive`.
 #[derive(Clone, Copy, Debug)]
 pub enum Received<'a> {
     Datagram(Datagram<'a>),
-    /// A fragment stored (or an exact duplicate): its datagram is still
-    /// incomplete.
     Held,
-    /// A Neighbor Solicitation or Advertisement on an ND-capable port,
-    /// consumed by the Host's Neighbor Discovery.
     Neighbor,
-    /// An ICMPv6 Redirect on an ND-capable port, and what became of it.
     Redirect(crate::RedirectOutcome),
-    /// A fragment discarded by reassembly, counted in
-    /// `Host::reassembly_counters`; any error it caused is queued.
     Discarded,
 }
 
-// The ICMPv6 types Linux's icmpv6_rcv hands to Neighbor Discovery (Router Solicitation and Advertisement, Neighbor Solicitation and Advertisement, Redirect: RFC 4861 section 4) and to MLD (Query, MLDv1 Report and Done: RFC 2710 section 3; MLDv2 Report: RFC 3810 section 5.2).
 fn link_control(kind: u8) -> bool {
     matches!(kind, 130..=137 | 143)
 }
@@ -553,7 +425,6 @@ fn is_link_local(address: IpAddr) -> bool {
     matches!(address, IpAddr::V6(v) if v.is_unicast_link_local())
 }
 
-// Any IPv4 Loose or Strict Source and Record Route option.
 pub(crate) fn source_routed(options: &[u8]) -> bool {
     let mut i = 0;
     while let Some(&kind) = options.get(i) {
@@ -570,18 +441,15 @@ pub(crate) fn source_routed(options: &[u8]) -> bool {
     false
 }
 
-// The Record Route and Timestamp options of `options` (processed options,
-// without NOP or End), in received order, copied into `out`.
 fn recorded_options<'a>(options: &[u8], out: &'a mut [u8; 40]) -> &'a [u8] {
-    let mut len = 0;
-    let mut i = 0;
+    let (mut len, mut i) = (0, 0);
     while let (Some(&kind), Some(&size)) = (options.get(i), options.get(i + 1)) {
         let size = usize::from(size);
-        let Some(option) = options.get(i..i + size).filter(|_| size >= 2) else {
+        let Some(opt) = options.get(i..i + size).filter(|_| size >= 2) else {
             break;
         };
         if matches!(kind, 7 | 68) {
-            out[len..len + size].copy_from_slice(option);
+            out[len..len + size].copy_from_slice(opt);
             len += size;
         }
         i += size;
@@ -589,8 +457,15 @@ fn recorded_options<'a>(options: &[u8], out: &'a mut [u8; 40]) -> &'a [u8] {
     &out[..len]
 }
 
+fn physical_datagram<'o>(context: IngressContext, frame: &'o [u8], link_multicast: bool) -> Datagram<'o> {
+    Datagram {
+        envelope: Envelope { link_multicast, ..Envelope::physical(context, frame.len(), true) },
+        bytes: frame,
+    }
+}
+
 impl Host {
-    /// Physical input: framing against the arrival link's receive capabilities, then local destination authority, then reassembly.
+    /// Physical input: framing against link capabilities, local destination authority, and reassembly.
     pub fn receive<'o>(
         &mut self,
         context: IngressContext,
@@ -599,44 +474,33 @@ impl Host {
         link_multicast: bool,
         out: &'o mut [u8],
     ) -> Result<Received<'o>, Error> {
-        let capabilities = self.port(context.link)?.receive;
-        if frame.len() > capabilities.max_ip_packet {
+        let caps = self.port(context.link)?.receive;
+        if frame.len() > caps.max_ip_packet {
             return Err(Error::Unsupported);
         }
-        if capabilities.ipv6 != crate::Ipv6Receive::Disabled
+        if caps.ipv6 != crate::Ipv6Receive::Disabled
             && frame.first().is_some_and(|b| b >> 4 == 6)
             && let Some(received) = self.neighbor_receive(context, now, frame)?
         {
             return Ok(received);
         }
-        let whole = Datagram {
-            envelope: Envelope {
-                link_multicast,
-                ..Envelope::physical(context, frame.len(), true)
-            },
-            bytes: frame,
-        };
+        let whole = physical_datagram(context, frame, link_multicast);
         let piece = match frame.first().ok_or(ntcp_ip::Error::Truncated)? >> 4 {
             4 => {
-                // Source-route admission and completion, per fragment and before reassembly (RFC 1122 section 3.2.1.8).
-                let packet = self.receive_ipv4(now, frame, capabilities.ipv4)?;
+                let packet = self.receive_ipv4(now, frame, caps.ipv4)?;
                 if packet.fragmentation.is_complete() {
                     return Ok(Received::Datagram(whole));
                 }
                 Piece::ipv4(&packet)
             }
-            6 if capabilities.ipv6 == crate::Ipv6Receive::BaseHeader => {
-                if let Some(header) = frame.first_chunk::<{ ntcp_ip6::IPV6_HEADER }>()
-                    && processed_upper_layer(header[6])
-                    && ntcp_ip6::IPV6_HEADER
-                        + usize::from(u16::from_be_bytes([header[4], header[5]]))
-                        == frame.len()
+            6 if caps.ipv6 == crate::Ipv6Receive::BaseHeader => {
+                if let Some(h) = frame.first_chunk::<{ ntcp_ip6::IPV6_HEADER }>()
+                    && processed_upper_layer(h[6])
+                    && ntcp_ip6::IPV6_HEADER + usize::from(u16::from_be_bytes([h[4], h[5]])) == frame.len()
                 {
                     return Ok(Received::Datagram(whole));
                 }
                 let packet = ntcp_ip6::parse_fragment(frame)?;
-                // This profile has no extension header receive processing
-                // or reassembly of a variable unfragmentable part.
                 if !packet.base_layout() {
                     return Err(ntcp_ip::Error::ExtensionsUnsupported.into());
                 }
@@ -645,99 +509,77 @@ impl Host {
                 };
                 piece
             }
-            6 if capabilities.ipv6 == crate::Ipv6Receive::Extensions => {
+            6 if caps.ipv6 == crate::Ipv6Receive::Extensions => {
                 return self.receive_extensions(context, now, frame, link_multicast, out);
             }
             6 => return Err(self.version_refused(now, frame, DropReason::Ipv6Disabled)),
             _ => return Err(Error::Unsupported),
         };
         let local = self.local_in_context(context, piece.destination)?;
-        let arrival = Arrival {
-            link: context.link,
-            local,
-            link_multicast,
-        };
+        let arrival = Arrival { link: context.link, local, link_multicast };
         let ipv6 = piece.source.is_ipv6();
-        let Self {
-            reassembly,
-            errors,
-            icmp_output,
-            drops,
-            paths,
-            ..
-        } = self;
-        match reassembly.input(now, arrival, piece) {
+        self.finish_reassembly(now, arrival, piece, frame, out, ipv6, ntcp_ip6::IPV6_HEADER, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_reassembly<'o>(
+        &mut self,
+        now: Instant,
+        arrival: Arrival,
+        piece: Piece<'_>,
+        frame: &[u8],
+        out: &'o mut [u8],
+        ipv6: bool,
+        fragment_offset: usize,
+        validate_chain: bool,
+    ) -> Result<Received<'o>, Error> {
+        let Self { reassembly, errors, icmp_output, drops, paths, .. } = self;
+        let (len, done_arrival, reassembled) = match reassembly.input(now, arrival, piece) {
             Input::Whole => {
-                // An IPv6 atomic fragment (IPv4 atomic datagrams returned
-                // above): the base header naming the Fragment header's Next
-                // Header, followed by the data.
-                let len = ntcp_ip6::IPV6_HEADER + piece.data.len();
-                let out = out.get_mut(..len).ok_or(Error::Unsupported)?;
-                out[..ntcp_ip6::IPV6_HEADER].copy_from_slice(&frame[..ntcp_ip6::IPV6_HEADER]);
-                out[4..6].copy_from_slice(&(piece.data.len() as u16).to_be_bytes());
-                out[6] = piece.protocol;
-                out[ntcp_ip6::IPV6_HEADER..].copy_from_slice(piece.data);
-                Ok(Received::Datagram(Datagram {
-                    envelope: Envelope {
-                        context,
-                        len,
-                        reassembled: false,
-                        fragment_header: true,
-                        received: true,
-                        link_multicast,
-                    },
-                    bytes: out,
-                }))
+                let prefix = piece.header.len() - ntcp_ip6::FRAGMENT_HEADER;
+                let len = prefix + piece.data.len();
+                let dst = out.get_mut(..len).ok_or(Error::Unsupported)?;
+                dst[..prefix].copy_from_slice(&frame[..prefix]);
+                dst[prefix..].copy_from_slice(piece.data);
+                dst[4..6].copy_from_slice(&((len - ntcp_ip6::IPV6_HEADER) as u16).to_be_bytes());
+                dst[piece.selector] = piece.protocol;
+                (len, arrival, false)
             }
-            Input::Held => Ok(Received::Held),
+            Input::Held => return Ok(Received::Held),
             Input::Duplicate => {
                 self.drop_fragment(now, crate::reassembly::Discard::Overlap, frame);
-                Ok(Received::Held)
+                return Ok(Received::Held);
             }
             Input::Complete(done) => {
                 let len = done.packet.len();
-                let Some(out) = out.get_mut(..len) else {
-                    return Err(Error::Unsupported);
-                };
-                out.copy_from_slice(done.packet);
-                Ok(Received::Datagram(Datagram {
-                    envelope: Envelope {
-                        context: IngressContext {
-                            link: done.arrival.link,
-                        },
-                        len,
-                        reassembled: true,
-                        fragment_header: true,
-                        received: true,
-                        link_multicast: done.arrival.link_multicast,
-                    },
-                    bytes: out,
-                }))
+                out.get_mut(..len).ok_or(Error::Unsupported)?.copy_from_slice(done.packet);
+                (len, done.arrival, true)
             }
             Input::Discarded(discard) => {
-                // RFC 8200 section 4.5's Parameter Problems about this
-                // fragment; overlap and every IPv4 discard are silent.
-                let fragment = ntcp_ip6::IPV6_HEADER;
-                if let Some(error) = ReassemblyError::for_discard(ipv6, discard, fragment) {
-                    queue_error(
-                        errors,
-                        icmp_output,
-                        drops,
-                        paths,
-                        now,
-                        error,
-                        arrival,
-                        frame,
-                    );
+                if let Some(err) = ReassemblyError::for_discard(ipv6, discard, fragment_offset) {
+                    queue_error(errors, icmp_output, drops, paths, now, err, arrival, frame);
                 }
                 self.drop_fragment(now, discard, frame);
-                Ok(Received::Discarded)
+                return Ok(Received::Discarded);
             }
+        };
+        let out: &'o [u8] = &out[..len];
+        if validate_chain {
+            self.receive_chain(now, done_arrival, out, false)?;
         }
+        Ok(Received::Datagram(Datagram {
+            envelope: Envelope {
+                context: IngressContext { link: done_arrival.link },
+                len,
+                reassembled,
+                fragment_header: true,
+                received: true,
+                link_multicast: done_arrival.link_multicast,
+            },
+            bytes: out,
+        }))
     }
 
-    // Record an arriving fragment `frame` reassembly discarded, or (Overlap)
-    // duplicated, and the held fragments discarded with its assembly.
     #[cold]
     #[inline(never)]
     fn drop_fragment(&mut self, now: Instant, discard: crate::reassembly::Discard, frame: &[u8]) {
@@ -748,14 +590,7 @@ impl Host {
             D::Overlap | D::Conflict => R::DupFrag,
             D::Late => R::FragReasmTimeout,
             D::Capacity | D::Assemblies | D::Fragments | D::Bytes => R::FragReasmCapacity,
-            D::Empty
-            | D::Misaligned
-            | D::Oversize
-            | D::IncompleteHeader
-            | D::Rejected
-            | D::Contradiction
-            | D::Options
-            | D::Ecn => R::FragInvalid,
+            _ => R::FragInvalid,
         };
         let subject = || ntcp::DropSubject::of_ip_packet(frame);
         self.drops.record(reason, now, frame.len(), subject);
@@ -820,7 +655,7 @@ impl Host {
         Ok(None)
     }
 
-    /// Validate port capabilities, GRO/LRO admission, and local destination ownership for a parsed [`ntcp_ip::PlainTcp`] datagram without entering `endpoint`.
+    /// Validate port capabilities, GRO/LRO admission, and local destination ownership for a parsed [`ntcp_ip::PlainTcp`].
     #[inline]
     pub fn admit_plain_tcp(
         &mut self,
@@ -831,12 +666,11 @@ impl Host {
         metadata: RxPacketMetadata,
     ) -> Result<(), Error> {
         let bytes = tcp.bytes();
-        let Some(header) = bytes.first_chunk::<{ ntcp_ip::IPV4_HEADER }>() else {
+        let Some(h) = bytes.first_chunk::<{ ntcp_ip::IPV4_HEADER }>() else {
             return Err(Error::Codec(ntcp_ip::Error::Truncated));
         };
-        let destination =
-            core::net::Ipv4Addr::from([header[16], header[17], header[18], header[19]]);
-        self.admit_plain_tcp_inner(endpoint, context, now, bytes, destination, metadata)
+        let dst = core::net::Ipv4Addr::from([h[16], h[17], h[18], h[19]]);
+        self.admit_plain_tcp_inner(endpoint, context, now, bytes, dst, metadata)
     }
 
     #[cold]
@@ -865,7 +699,6 @@ impl Host {
                 cached.max_lro_packet
             };
             if bytes.len() <= A::limit_usize(max_len) {
-                // A cached entry identifies a link on this host.
                 debug_assert_eq!(context.context(), self.paths.context());
                 if endpoint.managed_context() == Some(context.context()) {
                     return Ok(());
@@ -898,44 +731,31 @@ impl Host {
         lro: bool,
     ) -> Result<(), Error> {
         let port = self.port(context.link)?.receive;
-        let max_len = if lro && port.gro {
-            A::MAX_LRO
-        } else {
-            port.max_ip_packet
-        };
+        let max_len = if lro && port.gro { A::MAX_LRO } else { port.max_ip_packet };
         if bytes.len() > max_len {
             return Err(Error::Unsupported);
         }
         if let Some(reason) = A::refused_drop(port) {
             return Err(self.version_refused(now, bytes, reason));
         }
-        let ip_destination = destination.into();
-        let owned = crate::LocalDestination {
-            link: context.link,
-            address: ip_destination,
-            revision,
-        };
+        let ip_dst = destination.into();
+        let owned = crate::LocalDestination { link: context.link, address: ip_dst, revision };
         if self.local.get() != Some(owned) {
-            self.owned_in_context(context, ip_destination)?;
+            self.owned_in_context(context, ip_dst)?;
         }
         debug_assert_eq!(context.context(), self.paths.context());
         if endpoint.managed_context() != Some(context.context()) {
             return Err(Error::InvalidContext);
         }
-        self.owned_on_link(context, ip_destination)?;
+        self.owned_on_link(context, ip_dst)?;
         if lro && !port.gro {
             return Err(Error::Unsupported);
         }
-        A::store_cache(
-            self,
-            A::from_port(context.link, destination, revision, port),
-        );
+        A::store_cache(self, A::from_port(context.link, destination, revision, port));
         Ok(())
     }
 
-    /// Deliver an IPv4/TCP header validated while delimiting its link frame.
-    /// A caller that can defer reserved input checks the endpoint's output
-    /// reservations before delivery.
+    /// Deliver an optionless unfragmented IPv4/TCP datagram validated while delimiting its frame.
     #[allow(clippy::too_many_arguments)]
     pub fn receive_plain_tcp(
         &mut self,
@@ -948,32 +768,21 @@ impl Host {
         outgoing_dscp: u8,
     ) -> Result<InputDisposition, Error> {
         let bytes = tcp.bytes();
-        let Some((header, payload)) = bytes.split_first_chunk::<{ ntcp_ip::IPV4_HEADER }>() else {
+        let Some((h, payload)) = bytes.split_first_chunk::<{ ntcp_ip::IPV4_HEADER }>() else {
             return Err(Error::Codec(ntcp_ip::Error::Truncated));
         };
-        let source = core::net::Ipv4Addr::from([header[12], header[13], header[14], header[15]]);
-        let destination =
-            core::net::Ipv4Addr::from([header[16], header[17], header[18], header[19]]);
-        let traffic_class = header[1];
-        self.admit_plain_tcp_inner(endpoint, context, now, bytes, destination, metadata)?;
+        let src = core::net::Ipv4Addr::from([h[12], h[13], h[14], h[15]]);
+        let dst = core::net::Ipv4Addr::from([h[16], h[17], h[18], h[19]]);
+        self.admit_plain_tcp_inner(endpoint, context, now, bytes, dst, metadata)?;
         self.make_binding_room(endpoint)?;
-        let disposition = endpoint.input_plain_ipv4_tcp_backed(
-            now,
-            context.link,
-            source,
-            destination,
-            traffic_class,
-            payload,
-            frame,
-            metadata,
-            outgoing_dscp,
-            self,
+        let disp = endpoint.input_plain_ipv4_tcp_backed(
+            now, context.link, src, dst, h[1], payload, frame, metadata, outgoing_dscp, self,
         )?;
         self.take_progress(endpoint);
-        Ok(disposition)
+        Ok(disp)
     }
 
-    /// Validate port capabilities, GRO/LRO admission, and local destination ownership for a parsed [`ntcp_ip6::PlainTcp6`] datagram without entering `endpoint`.
+    /// Validate port capabilities, GRO/LRO admission, and local destination ownership for a parsed [`ntcp_ip6::PlainTcp6`].
     #[inline]
     pub fn admit_plain_tcp6(
         &mut self,
@@ -984,14 +793,14 @@ impl Host {
         metadata: RxPacketMetadata,
     ) -> Result<(), Error> {
         let bytes = tcp.bytes();
-        let Some(header) = bytes.first_chunk::<{ ntcp_ip6::IPV6_HEADER }>() else {
+        let Some(h) = bytes.first_chunk::<{ ntcp_ip6::IPV6_HEADER }>() else {
             return Err(Error::Codec(ntcp_ip::Error::Truncated));
         };
-        let destination = core::net::Ipv6Addr::from(<[u8; 16]>::try_from(&header[24..40]).unwrap());
-        self.admit_plain_tcp_inner(endpoint, context, now, bytes, destination, metadata)
+        let dst = core::net::Ipv6Addr::from(<[u8; 16]>::try_from(&h[24..40]).unwrap());
+        self.admit_plain_tcp_inner(endpoint, context, now, bytes, dst, metadata)
     }
 
-    /// Deliver an extension-free, unfragmented IPv6/TCP header validated in one pass (mirroring [`Host::receive_plain_tcp`]).
+    /// Deliver an extension-free unfragmented IPv6/TCP datagram in one pass.
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     pub fn receive_plain_tcp6(
@@ -1005,22 +814,19 @@ impl Host {
         outgoing_dscp: u8,
     ) -> Result<InputDisposition, Error> {
         let bytes = tcp.bytes();
-        let Some((header, payload)) = bytes.split_first_chunk::<{ ntcp_ip6::IPV6_HEADER }>() else {
+        let Some((h, payload)) = bytes.split_first_chunk::<{ ntcp_ip6::IPV6_HEADER }>() else {
             return Err(Error::Codec(ntcp_ip::Error::Truncated));
         };
-        let source = core::net::Ipv6Addr::from(<[u8; 16]>::try_from(&header[8..24]).unwrap());
-        let destination = core::net::Ipv6Addr::from(<[u8; 16]>::try_from(&header[24..40]).unwrap());
-        let traffic_class = (header[0] << 4) | (header[1] >> 4);
-        self.admit_plain_tcp_inner(endpoint, context, now, bytes, destination, metadata)?;
+        let src = core::net::Ipv6Addr::from(<[u8; 16]>::try_from(&h[8..24]).unwrap());
+        let dst = core::net::Ipv6Addr::from(<[u8; 16]>::try_from(&h[24..40]).unwrap());
+        let tc = (h[0] << 4) | (h[1] >> 4);
+        self.admit_plain_tcp_inner(endpoint, context, now, bytes, dst, metadata)?;
         self.make_binding_room(endpoint)?;
-        let disposition = endpoint.input_backed_with_path_provider(
+        let disp = endpoint.input_backed_with_path_provider(
             now,
             context.link,
-            IpMetadata {
-                source: IpAddr::V6(source),
-                destination: IpAddr::V6(destination),
-            },
-            traffic_class,
+            IpMetadata { source: IpAddr::V6(src), destination: IpAddr::V6(dst) },
+            tc,
             None,
             payload,
             frame,
@@ -1029,7 +835,7 @@ impl Host {
             self,
         )?;
         self.take_progress(endpoint);
-        Ok(disposition)
+        Ok(disp)
     }
 
     /// Receive and process a datagram on this host in one pass.
@@ -1042,32 +848,22 @@ impl Host {
         out: &'a mut [u8],
         timestamps: Option<&mut dyn Ipv4TimestampProvider>,
     ) -> Result<Option<Processed<'a>>, Error> {
-        if frame
-            .get(..8)
-            .is_some_and(|h| h[0] >> 4 == 4 && u16::from_be_bytes([h[6], h[7]]) & !0x4000 == 0)
-        {
-            let capabilities = self.port(context.link)?.receive;
-            if frame.len() > capabilities.max_ip_packet {
+        if frame.get(..8).is_some_and(|h| h[0] >> 4 == 4 && u16::from_be_bytes([h[6], h[7]]) & !0x4000 == 0) {
+            let caps = self.port(context.link)?.receive;
+            if frame.len() > caps.max_ip_packet {
                 return Err(Error::Unsupported);
             }
-            let packet = self.receive_ipv4(now, frame, capabilities.ipv4)?;
-            let datagram = Datagram {
-                envelope: Envelope {
-                    link_multicast,
-                    ..Envelope::physical(context, frame.len(), true)
-                },
-                bytes: frame,
-            };
-            let packet = crate::IngressPacket {
-                ip: packet.ip,
-                traffic_class: packet.traffic_class,
-                protocol: packet.protocol,
-                options: packet.ipv4_options,
-                payload: packet.payload,
+            let p = self.receive_ipv4(now, frame, caps.ipv4)?;
+            let dgram = physical_datagram(context, frame, link_multicast);
+            let pkt = crate::IngressPacket {
+                ip: p.ip,
+                traffic_class: p.traffic_class,
+                protocol: p.protocol,
+                options: p.ipv4_options,
+                payload: p.payload,
             };
             let clock = timestamps.map_or(Clock::Asserted(None), Clock::Provider);
-            let processed = self.process_header(datagram, packet, capabilities.ipv4, clock)?;
-            return processed.map(Some).ok_or(ntcp_ip::Error::Options.into());
+            return self.process_header(dgram, pkt, caps.ipv4, clock)?.map(Some).ok_or(ntcp_ip::Error::Options.into());
         }
         if let Some(processed) =
             self.try_receive_plain_ipv6_processed(context, now, frame, link_multicast, false)?
@@ -1075,12 +871,11 @@ impl Host {
             return Ok(Some(processed));
         }
         match self.receive(context, now, frame, link_multicast, out)? {
-            Received::Datagram(datagram) => self.process(datagram, timestamps).map(Some),
+            Received::Datagram(dgram) => self.process(dgram, timestamps).map(Some),
             _ => Ok(None),
         }
     }
 
-    // One-pass receive + destination processing for an ordinary unfragmented, extension-free IPv6 packet (TCP, UDP, or non-ND ICMPv6).
     pub(crate) fn try_receive_plain_ipv6_processed<'a>(
         &mut self,
         context: IngressContext,
@@ -1089,60 +884,45 @@ impl Host {
         link_multicast: bool,
         lro: bool,
     ) -> Result<Option<Processed<'a>>, Error> {
-        let Some(header) = frame.first_chunk::<{ ntcp_ip6::IPV6_HEADER }>() else {
+        let Some(h) = frame.first_chunk::<{ ntcp_ip6::IPV6_HEADER }>() else {
             return Ok(None);
         };
-        if header[0] >> 4 != 6 {
+        let protocol = h[6];
+        let plain_upper = h[0] >> 4 == 6
+            && matches!(protocol, ntcp_ip6::PROTOCOL_TCP | ntcp_ip6::PROTOCOL_UDP)
+            || (h[0] >> 4 == 6 && protocol == 58 && !matches!(frame.get(ntcp_ip6::IPV6_HEADER), Some(&(135..=137))));
+        if !plain_upper {
             return Ok(None);
         }
-        let protocol = header[6];
-        let is_plain_upper = match protocol {
-            ntcp_ip6::PROTOCOL_TCP | ntcp_ip6::PROTOCOL_UDP => true,
-            58 => !matches!(frame.get(ntcp_ip6::IPV6_HEADER), Some(&(135..=137))),
-            _ => false,
-        };
-        if !is_plain_upper {
-            return Ok(None);
-        }
-        let capabilities = self.port(context.link)?.receive;
-        let max_len = if lro && capabilities.gro {
+        let caps = self.port(context.link)?.receive;
+        let max_len = if lro && caps.gro {
             ntcp_ip6::IPV6_HEADER + usize::from(u16::MAX)
         } else {
-            capabilities.max_ip_packet
+            caps.max_ip_packet
         };
         if frame.len() > max_len {
             return Err(Error::Unsupported);
         }
-        if capabilities.ipv6 == crate::Ipv6Receive::Disabled {
+        if caps.ipv6 == crate::Ipv6Receive::Disabled {
             return Err(self.version_refused(now, frame, DropReason::Ipv6Disabled));
         }
-        let declared =
-            ntcp_ip6::IPV6_HEADER + usize::from(u16::from_be_bytes([header[4], header[5]]));
+        let declared = ntcp_ip6::IPV6_HEADER + usize::from(u16::from_be_bytes([h[4], h[5]]));
         if frame.len() != declared {
-            return Err(
-                if capabilities.ipv6 == crate::Ipv6Receive::Extensions && frame.len() < declared {
-                    ntcp_ip::Error::Truncated
-                } else {
-                    ntcp_ip::Error::Length
-                }
-                .into(),
-            );
+            return Err(if caps.ipv6 == crate::Ipv6Receive::Extensions && frame.len() < declared {
+                ntcp_ip::Error::Truncated
+            } else {
+                ntcp_ip::Error::Length
+            }
+            .into());
         }
-        let source = IpAddr::from(<[u8; 16]>::try_from(&header[8..24]).unwrap());
-        let destination = IpAddr::from(<[u8; 16]>::try_from(&header[24..40]).unwrap());
+        let source = IpAddr::from(<[u8; 16]>::try_from(&h[8..24]).unwrap());
+        let destination = IpAddr::from(<[u8; 16]>::try_from(&h[24..40]).unwrap());
         self.owned_in_context(context, destination)?;
-        let traffic_class = (header[0] << 4) | (header[1] >> 4);
         Ok(Some(Processed {
             envelope: ProcessedEnvelope {
-                envelope: Envelope {
-                    link_multicast,
-                    ..Envelope::physical(context, frame.len(), true)
-                },
-                ip: IpMetadata {
-                    source,
-                    destination,
-                },
-                traffic_class,
+                envelope: Envelope { link_multicast, ..Envelope::physical(context, frame.len(), true) },
+                ip: IpMetadata { source, destination },
+                traffic_class: (h[0] << 4) | (h[1] >> 4),
                 protocol,
                 header_len: ntcp_ip6::IPV6_HEADER,
                 options: Ipv4Options::default(),
@@ -1151,17 +931,13 @@ impl Host {
         }))
     }
 
-    // An arriving IPv4 packet refused with `error` (`ipv4_header_errors`).
     #[cold]
     #[inline(never)]
     fn version_refused(&mut self, now: Instant, frame: &[u8], reason: DropReason) -> Error {
-        self.drops.record_error(reason, now, frame.len(), || {
-            ntcp::DropSubject::of_ip_packet(frame)
-        });
+        self.drops.record_error(reason, now, frame.len(), || ntcp::DropSubject::of_ip_packet(frame));
         Error::Unsupported
     }
 
-    // An ICMPv6 Neighbor Discovery or MLD message `packet` (`link_control`) that reached dispatch, which processes none: refused, as Linux's icmpv6_rcv refuses any ICMPv6 message, by its checksum and then its length as an ICMP error; an ND message with a Fragment header (RFC 6980 section 5) as a fragment; otherwise recorded as IPV6_NDISC_IGNORED, never as an invalid ICMP message: Linux hands these to ndisc_rcv and the MLD handlers, which process or ignore them without counting an ICMP error.
     #[cold]
     #[inline(never)]
     fn link_control_refused(
@@ -1182,10 +958,9 @@ impl Host {
             return ntcp_ip::Error::FragmentationUnsupported.into();
         }
         let bytes = processed.bytes();
-        self.drops
-            .record_error(DropReason::Ipv6NdiscIgnored, now, bytes.len(), || {
-                ntcp::DropSubject::of_ip_packet(bytes)
-            });
+        self.drops.record_error(DropReason::Ipv6NdiscIgnored, now, bytes.len(), || {
+            ntcp::DropSubject::of_ip_packet(bytes)
+        });
         Error::Unsupported
     }
 
@@ -1193,7 +968,6 @@ impl Host {
         self.ipv4_header_errors += u64::from(ntcp_ip::header_error(frame, error));
     }
 
-    // `receive` under `Ipv6Receive::Extensions`.
     fn receive_extensions<'o>(
         &mut self,
         context: IngressContext,
@@ -1204,122 +978,31 @@ impl Host {
     ) -> Result<Received<'o>, Error> {
         let declared = ntcp_ip6::ipv6_fragment_bounds(frame)?;
         if frame.len() != declared {
-            return Err(if frame.len() < declared {
-                ntcp_ip::Error::Truncated
-            } else {
-                ntcp_ip::Error::Length
-            }
-            .into());
+            return Err(if frame.len() < declared { ntcp_ip::Error::Truncated } else { ntcp_ip::Error::Length }.into());
         }
-        let destination = <[u8; 16]>::try_from(&frame[24..40]).map_err(|_| Error::Unsupported)?;
-        let local = self.local_in_context(context, IpAddr::from(destination))?;
-        let arrival = Arrival {
-            link: context.link,
-            local,
-            link_multicast,
-        };
+        let dst = <[u8; 16]>::try_from(&frame[24..40]).map_err(|_| Error::Unsupported)?;
+        let local = self.local_in_context(context, IpAddr::from(dst))?;
+        let arrival = Arrival { link: context.link, local, link_multicast };
         if processed_upper_layer(frame[6]) {
-            return Ok(Received::Datagram(Datagram {
-                envelope: Envelope {
-                    link_multicast,
-                    ..Envelope::physical(context, frame.len(), true)
-                },
-                bytes: frame,
-            }));
+            return Ok(Received::Datagram(physical_datagram(context, frame, link_multicast)));
         }
-        if let Some(fragment) = ntcp_ip6::FragmentHeader::locate(frame)
+        if let Some(frag) = ntcp_ip6::FragmentHeader::locate(frame)
             .filter(|f| f.fragment_offset != 0 || f.more_fragments)
         {
-            let source = <[u8; 16]>::try_from(&frame[8..24]).map_err(|_| Error::Unsupported)?;
-            let (source, destination) = (IpAddr::from(source), IpAddr::from(destination));
-            if self
-                .reassembly
-                .rejects(now, arrival, source, destination, fragment.identification)
-            {
+            let src = <[u8; 16]>::try_from(&frame[8..24]).map_err(|_| Error::Unsupported)?;
+            if self.reassembly.rejects(now, arrival, IpAddr::from(src), IpAddr::from(dst), frag.identification) {
                 self.drop_fragment(now, crate::reassembly::Discard::Rejected, frame);
                 return Ok(Received::Discarded);
             }
         }
         let chain = self.receive_chain(now, arrival, frame, true)?;
         let Some(piece) = Piece::ipv6(frame, &chain) else {
-            return Ok(Received::Datagram(Datagram {
-                envelope: Envelope {
-                    link_multicast,
-                    ..Envelope::physical(context, frame.len(), true)
-                },
-                bytes: frame,
-            }));
+            return Ok(Received::Datagram(physical_datagram(context, frame, link_multicast)));
         };
-        let fragment = chain.fragment().map_or(0, |f| f.offset);
-        let Self {
-            reassembly,
-            errors,
-            icmp_output,
-            drops,
-            paths,
-            ..
-        } = self;
-        let (len, arrival, reassembled) = match reassembly.input(now, arrival, piece) {
-            Input::Whole => {
-                // An atomic fragment (RFC 6946): the unfragmentable part,
-                // its selector naming the Fragment header's Next Header,
-                // followed by the data.
-                let prefix = piece.header.len() - ntcp_ip6::FRAGMENT_HEADER;
-                let len = prefix + piece.data.len();
-                let out = out.get_mut(..len).ok_or(Error::Unsupported)?;
-                out[..prefix].copy_from_slice(&frame[..prefix]);
-                out[prefix..].copy_from_slice(piece.data);
-                let payload = (len - ntcp_ip6::IPV6_HEADER) as u16;
-                out[4..6].copy_from_slice(&payload.to_be_bytes());
-                out[piece.selector] = piece.protocol;
-                (len, arrival, false)
-            }
-            Input::Held => return Ok(Received::Held),
-            Input::Duplicate => {
-                self.drop_fragment(now, crate::reassembly::Discard::Overlap, frame);
-                return Ok(Received::Held);
-            }
-            Input::Complete(done) => {
-                let len = done.packet.len();
-                out.get_mut(..len)
-                    .ok_or(Error::Unsupported)?
-                    .copy_from_slice(done.packet);
-                (len, done.arrival, true)
-            }
-            Input::Discarded(discard) => {
-                if let Some(error) = ReassemblyError::for_discard(true, discard, fragment) {
-                    queue_error(
-                        errors,
-                        icmp_output,
-                        drops,
-                        paths,
-                        now,
-                        error,
-                        arrival,
-                        frame,
-                    );
-                }
-                self.drop_fragment(now, discard, frame);
-                return Ok(Received::Discarded);
-            }
-        };
-        let out: &'o [u8] = out;
-        let out = &out[..len];
-        self.receive_chain(now, arrival, out, false)?;
-        Ok(Received::Datagram(Datagram {
-            envelope: Envelope {
-                context: IngressContext { link: arrival.link },
-                len,
-                reassembled,
-                fragment_header: true,
-                received: true,
-                link_multicast: arrival.link_multicast,
-            },
-            bytes: out,
-        }))
+        let frag_off = chain.fragment().map_or(0, |f| f.offset);
+        self.finish_reassembly(now, arrival, piece, frame, out, true, frag_off, true)
     }
 
-    // Receive processing of one complete packet's chain (RFC 8200 section 4): its fault, or for a chain without a Fragment header an upper layer this Host does not process, queues the Parameter Problem and refuses the packet.
     fn receive_chain<'p>(
         &mut self,
         now: Instant,
@@ -1341,116 +1024,63 @@ impl Host {
             ),
             Err(fault) => (ReassemblyError::for_fault(fault), fault.into()),
         };
-        if let Some(error) = error {
-            queue_error(
-                &mut self.errors,
-                &mut self.icmp_output,
-                &mut self.drops,
-                &self.paths,
-                now,
-                error,
-                arrival,
-                packet,
-            );
+        if let Some(err) = error {
+            queue_error(&mut self.errors, &mut self.icmp_output, &mut self.drops, &self.paths, now, err, arrival, packet);
         }
         Err(refused.into())
     }
 
-    // A fragment is admitted for a destination this context owns on any of its links (an ICMP error may return asymmetrically; transport input is held to its arrival link after completion, like unfragmented input); a link-local destination only on the arrival link.
-    fn local_in_context(
-        &self,
-        context: IngressContext,
-        destination: IpAddr,
-    ) -> Result<SourceId, Error> {
+    fn local_in_context(&self, context: IngressContext, destination: IpAddr) -> Result<SourceId, Error> {
         if is_link_local(destination) {
-            return Ok(self.paths.local_source(
-                ScopedAddress::new(destination, Some(context.link))?,
-                context.link,
-            )?);
+            return Ok(self.paths.local_source(ScopedAddress::new(destination, Some(context.link))?, context.link)?);
         }
-        let address = ScopedAddress::new(destination, None)?;
+        let addr = ScopedAddress::new(destination, None)?;
         self.ports
             .iter()
             .flatten()
-            .find_map(|port| self.paths.local_source(address, port.link).ok())
+            .find_map(|port| self.paths.local_source(addr, port.link).ok())
             .ok_or(ntcp_path::Error::NoRoute.into())
     }
 
-    /// Discard expired assemblies and those whose local address or arrival link this context no longer owns, queueing RFC 1122 section 3.3.2's (or RFC 8200 section 4.5's) Time Exceeded for each expired one whose fragment zero arrived.
     pub(crate) fn expire_reassembly(&mut self, now: Instant) {
-        let Self {
-            reassembly,
-            errors,
-            icmp_output,
-            paths,
-            ports,
-            drops,
-            ..
-        } = self;
+        let Self { reassembly, errors, icmp_output, paths, ports, drops, .. } = self;
         let (timed_out, retired) = reassembly.expire(
             now,
             |link, local| {
                 paths.link(link).is_ok()
-                    && ports
-                        .iter()
-                        .flatten()
-                        .any(|port| paths.owns_source(local, port.link).unwrap_or(false))
+                    && ports.iter().flatten().any(|p| paths.owns_source(local, p.link).unwrap_or(false))
             },
             |expired| {
                 queue_error(
-                    errors,
-                    icmp_output,
-                    drops,
-                    paths,
-                    now,
-                    ReassemblyError::TimeExceeded,
-                    expired.arrival,
-                    expired.first_fragment,
+                    errors, icmp_output, drops, paths, now,
+                    ReassemblyError::TimeExceeded, expired.arrival, expired.first_fragment,
                 );
             },
         );
         for (reason, count) in [
-            (ntcp::DropReason::FragReasmTimeout, timed_out),
-            (ntcp::DropReason::IpInaddrerrors, retired),
+            (DropReason::FragReasmTimeout, timed_out),
+            (DropReason::IpInaddrerrors, retired),
         ] {
             for _ in 0..count {
-                self.drops
-                    .record(reason, now, 0, || ntcp::DropSubject::Unknown);
+                self.drops.record(reason, now, 0, || ntcp::DropSubject::Unknown);
             }
         }
     }
 
-    /// A complete datagram another Host context received (`receive`) on a port this context also serves, the contexts dividing the port's flows, taken over as one that arrived on `context`: an unfragmented packet stays within the link's physical limit, and one the other context reassembled within this context's reassembly capacity, as if reassembled here.
-    pub fn adopt_datagram<'a>(
-        &self,
-        context: IngressContext,
-        datagram: Datagram<'a>,
-    ) -> Result<Datagram<'a>, Error> {
+    /// Adopt a complete datagram received on another Host context sharing `context.link`.
+    pub fn adopt_datagram<'a>(&self, context: IngressContext, datagram: Datagram<'a>) -> Result<Datagram<'a>, Error> {
         self.port(context.link)?;
-        Ok(Datagram {
-            envelope: Envelope {
-                context,
-                ..datagram.envelope
-            },
-            bytes: datagram.bytes,
-        })
+        Ok(Datagram { envelope: Envelope { context, ..datagram.envelope }, bytes: datagram.bytes })
     }
 
-    /// The processed header and payload of a datagram, with transport ingress ownership (the destination is a source registered on its arrival link), as `decode_ingress` checks for an unfragmented frame.
-    pub fn decode_datagram<'a>(
-        &self,
-        processed: Processed<'a>,
-    ) -> Result<crate::IngressPacket<'a>, Error> {
+    /// Processed header and payload of a datagram owned on its arrival link.
+    pub fn decode_datagram<'a>(&self, processed: Processed<'a>) -> Result<crate::IngressPacket<'a>, Error> {
         let packet = self.processed_packet(processed)?;
         self.owned_on_link(processed.context(), packet.ip.destination)?;
         Ok(packet)
     }
 
-    // The packet of a processed datagram of this Host context.
-    fn processed_packet<'a>(
-        &self,
-        processed: Processed<'a>,
-    ) -> Result<crate::IngressPacket<'a>, Error> {
+    fn processed_packet<'a>(&self, processed: Processed<'a>) -> Result<crate::IngressPacket<'a>, Error> {
         if processed.context().context() != self.paths.context() {
             return Err(Error::InvalidContext);
         }
@@ -1458,7 +1088,7 @@ impl Host {
         Ok(processed.packet())
     }
 
-    /// Destination processing of one complete datagram from `receive`, the single step between reassembly and protocol dispatch: validation as for any arriving packet (source-route admission included), admission of a destination this context owns on any of its links (the dispatch of transport and Echo input then holds it to the arrival link), and, when the link's profile enables interpretation, Record Route and Timestamp recording of that destination exactly once (`Ipv4Options::record_with`).
+    /// Destination processing of one complete datagram from `receive`.
     //= https://www.rfc-editor.org/rfc/rfc1122#section-3.2.1.8
     //# All IP options (except NOP or END-OF-LIST) received in datagrams MUST be
     //# passed to the transport layer (or to ICMP processing when the datagram is
@@ -1474,19 +1104,13 @@ impl Host {
         timestamps: Option<&mut dyn Ipv4TimestampProvider>,
     ) -> Result<Processed<'a>, Error> {
         let clock = timestamps.map_or(Clock::Asserted(None), Clock::Provider);
-        self.process_clock(datagram, clock)?
-            .ok_or(ntcp_ip::Error::Options.into())
+        self.process_clock(datagram, clock)?.ok_or(ntcp_ip::Error::Options.into())
     }
 
-    // `process`, with None for a datagram whose options cannot be recorded.
-    pub(crate) fn process_clock<'a>(
-        &self,
-        datagram: Datagram<'a>,
-        clock: Clock<'_>,
-    ) -> Result<Option<Processed<'a>>, Error> {
+    pub(crate) fn process_clock<'a>(&self, datagram: Datagram<'a>, clock: Clock<'_>) -> Result<Option<Processed<'a>>, Error> {
         let packet = self.parse_datagram(datagram)?;
-        let capability = self.port(datagram.context().link)?.receive.ipv4;
-        self.process_header(datagram, packet, capability, clock)
+        let cap = self.port(datagram.context().link)?.receive.ipv4;
+        self.process_header(datagram, packet, cap, clock)
     }
 
     fn process_header<'a>(
@@ -1501,15 +1125,11 @@ impl Host {
             && !packet.options.is_empty()
         {
             let recorded = match clock {
-                Clock::Asserted(Some(timestamp)) => packet.options.record(local, timestamp),
+                Clock::Asserted(Some(ts)) => packet.options.record(local, ts),
                 Clock::Asserted(None) => packet.options.record_with(local, &mut Unavailable),
                 Clock::Provider(provider) => packet.options.record_with(local, provider),
             };
-            // Failure invalidates this datagram, not the embedding: a full
-            // Timestamp option with overflow 15 cannot be advanced further.
-            let Ok(recorded) = recorded else {
-                return Ok(None);
-            };
+            let Ok(recorded) = recorded else { return Ok(None); };
             packet.options = recorded;
         }
         let bytes = datagram.bytes();
@@ -1526,31 +1146,17 @@ impl Host {
         }))
     }
 
-    pub(crate) fn parse_datagram<'a>(
-        &self,
-        datagram: Datagram<'a>,
-    ) -> Result<crate::IngressPacket<'a>, Error> {
+    pub(crate) fn parse_datagram<'a>(&self, datagram: Datagram<'a>) -> Result<crate::IngressPacket<'a>, Error> {
         let limit = if datagram.envelope.reassembled {
             let ipv6 = datagram.bytes.first().is_some_and(|b| b >> 4 == 6);
-            Some(
-                self.reassembly
-                    .limits()
-                    .datagram_capacity(ipv6)
-                    .ok_or(Error::Unsupported)?,
-            )
+            Some(self.reassembly.limits().datagram_capacity(ipv6).ok_or(Error::Unsupported)?)
         } else {
             None
         };
-        self.parse_ingress_limited(
-            datagram.context(),
-            datagram.bytes,
-            limit,
-            datagram.envelope.received,
-        )
+        self.parse_ingress_limited(datagram.context(), datagram.bytes, limit, datagram.envelope.received)
     }
 
-    /// Dispatch one processed datagram exactly like an unfragmented packet:
-    /// see `input_ip`, which is this after `receive` and `process`.
+    /// Dispatch one processed datagram.
     #[inline]
     pub fn input_datagram(
         &mut self,
@@ -1563,7 +1169,7 @@ impl Host {
         self.input_datagram_frame(endpoint, now, processed, &mut None, metadata, outgoing_dscp)
     }
 
-    /// `input_datagram` of a datagram received in `frame`, which `processed` borrows: a TCP segment whose bytes lie in the frame is taken in by reference (`Endpoint::input_frame_with_path_provider`), the frame trimmed to the segment (its Ethernet and IP headers and any Ethernet padding dropped), so that the payload the connection accepts is held as the frame itself.
+    /// Dispatch a processed datagram backed by `frame`.
     pub fn input_datagram_frame(
         &mut self,
         endpoint: &mut ntcp::Endpoint,
@@ -1575,42 +1181,25 @@ impl Host {
     ) -> Result<InputDisposition, Error> {
         self.check_endpoint(endpoint)?;
         let packet = self.processed_packet(processed)?;
-        // A device's checksum verdict is about the packet that arrived, not
-        // a datagram reassembled from it or rewritten without its Fragment
-        // header.
         let metadata = RxPacketMetadata {
-            tcp_checksum_verified: metadata.tcp_checksum_verified
-                && !processed.contained_fragment_header(),
+            tcp_checksum_verified: metadata.tcp_checksum_verified && !processed.contained_fragment_header(),
             ..metadata
         };
         if crate::is_icmp(&packet) {
-            // One dispatcher for every embedding. A reserved owner keeps this
-            // entrypoint's established OutputReserved contract, with nothing
-            // applied or published; callers that retain use input_icmp_datagram.
             return match self.input_icmp_datagram(endpoint, now, processed)? {
                 IcmpDispatch::Deferred(_) => Err(ntcp::EndpointError::OutputReserved.into()),
                 IcmpDispatch::Completed(
                     IcmpOutcome::Discarded(crate::IcmpDiscard::SourceQuench)
-                    | IcmpOutcome::Echo(
-                        EchoDisposition::Dropped | EchoDisposition::UnauthorizedRoute,
-                    )
+                    | IcmpOutcome::Echo(EchoDisposition::Dropped | EchoDisposition::UnauthorizedRoute)
                     | IcmpOutcome::Probe(crate::ProbeOutcome::Unmatched),
                 ) => Ok(InputDisposition::Dropped),
                 IcmpDispatch::Completed(_) => Ok(InputDisposition::Processed),
             };
         }
-        self.input_transport(
-            endpoint,
-            now,
-            &processed,
-            &packet,
-            metadata,
-            outgoing_dscp,
-            frame,
-        )
+        self.input_transport(endpoint, now, &processed, &packet, metadata, outgoing_dscp, frame)
     }
 
-    /// The single ICMP dispatch for one processed datagram: an Echo Request is answered by the Host's Echo service, every other message goes to error classification and correlation (`input_icmp`).
+    /// Single ICMP dispatch for a processed datagram.
     pub fn input_icmp_datagram(
         &mut self,
         endpoint: &mut ntcp::Endpoint,
@@ -1623,20 +1212,11 @@ impl Host {
         Ok(dispatch)
     }
 
-    // Record the discard of an ICMP message `packet` that `dispatch`
-    // completed without acting on it.
-    pub(crate) fn record_icmp_outcome(
-        &mut self,
-        now: Instant,
-        dispatch: &IcmpDispatch,
-        packet: &[u8],
-    ) {
+    pub(crate) fn record_icmp_outcome(&mut self, now: Instant, dispatch: &IcmpDispatch, packet: &[u8]) {
         if let IcmpDispatch::Completed(outcome) = dispatch
             && let Some(reason) = crate::icmp_outcome_reason(outcome)
         {
-            self.drops.record(reason, now, packet.len(), || {
-                ntcp::DropSubject::of_ip_packet(packet)
-            });
+            self.drops.record(reason, now, packet.len(), || ntcp::DropSubject::of_ip_packet(packet));
         }
     }
 
@@ -1651,18 +1231,8 @@ impl Host {
         if !crate::is_icmp(&packet) {
             return Err(Error::Unsupported);
         }
-        let (request, reply) = if packet.ip.source.is_ipv4() {
-            (8, 0)
-        } else {
-            (128, 129)
-        };
-        // Neighbor Discovery is consumed by `receive` from unfragmented packets only, on an ND-capable port; MLD is never consumed.
-        if packet.ip.source.is_ipv6()
-            && packet
-                .payload
-                .first()
-                .is_some_and(|&kind| link_control(kind))
-        {
+        let (request, reply) = if packet.ip.source.is_ipv4() { (8, 0) } else { (128, 129) };
+        if packet.ip.source.is_ipv6() && packet.payload.first().is_some_and(|&k| link_control(k)) {
             return Err(self.link_control_refused(now, &packet, processed));
         }
         if packet.ip.source.is_ipv4() && packet.payload.first() == Some(&5) {
@@ -1671,20 +1241,14 @@ impl Host {
             )));
         }
         if packet.payload.first() == Some(&request) {
-            return Ok(IcmpDispatch::Completed(IcmpOutcome::Echo(self.echo(
-                endpoint,
-                now,
-                processed.context(),
-                &packet,
-            )?)));
+            return Ok(IcmpDispatch::Completed(IcmpOutcome::Echo(
+                self.echo(endpoint, now, processed.context(), &packet)?,
+            )));
         }
         if packet.payload.first() == Some(&reply) {
-            // Echo Replies answer only the Host's adjunct probes.
             self.owned_in_context(processed.context(), packet.ip.destination)?;
             self.now = self.now.max(now);
-            return Ok(IcmpDispatch::Completed(IcmpOutcome::Probe(
-                self.adjunct_reply(now, &packet)?,
-            )));
+            return Ok(IcmpDispatch::Completed(IcmpOutcome::Probe(self.adjunct_reply(now, &packet)?)));
         }
         self.dispatch_icmp(endpoint, now, processed.context(), &packet)
     }
@@ -1692,7 +1256,6 @@ impl Host {
     //= https://www.rfc-editor.org/rfc/rfc1122#section-3.2.2.6
     //# Every host MUST implement an ICMP Echo server function that
     //# receives Echo Requests and sends corresponding Echo Replies.
-    // RFC 1122 section 3.2.2.6 and RFC 4443 sections 4.1 and 4.2: the reply comes from the request's specific destination (one of this Host's unicast addresses on the arrival link) and echoes identifier, sequence and every data octet unmodified.
     fn echo(
         &mut self,
         endpoint: &ntcp::Endpoint,
@@ -1711,18 +1274,14 @@ impl Host {
         if self.icmp_output.limits.messages == 0 {
             return Ok(EchoDisposition::Dropped);
         }
-        let interpretation = self.port(context.link)?.receive.ipv4.interpretation();
+        let interp = self.port(context.link)?.receive.ipv4.interpretation();
         let output = &mut self.icmp_output;
         let options = match (packet.ip.destination, packet.ip.source) {
             (IpAddr::V4(local), IpAddr::V4(remote)) => {
                 let received = packet.options.as_bytes();
                 let route = if source_routed(received) {
                     match packet.options.return_route(remote) {
-                        Some(route)
-                            if endpoint.admits_return_route(local.into(), remote.into(), &route) =>
-                        {
-                            Some(route)
-                        }
+                        Some(r) if endpoint.admits_return_route(local.into(), remote.into(), &r) => Some(r),
                         _ => {
                             output.counters.unauthorized_routes += 1;
                             return Ok(EchoDisposition::UnauthorizedRoute);
@@ -1732,16 +1291,9 @@ impl Host {
                     None
                 };
                 let mut carried = [0; 40];
-                let carried = if interpretation {
-                    recorded_options(received, &mut carried)
-                } else {
-                    &[]
-                };
-                // Always representable: the received options fit 40
-                // octets and the reversed route is no longer than the
-                // received one.
+                let carried = if interp { recorded_options(received, &mut carried) } else { &[] };
                 match EncodedIpv4Options::new(route.as_ref(), remote, carried) {
-                    Ok(options) => Some(options).filter(|o| !o.as_bytes().is_empty()),
+                    Ok(opts) => Some(opts).filter(|o| !o.as_bytes().is_empty()),
                     Err(_) => {
                         output.counters.dropped += 1;
                         return Ok(EchoDisposition::Dropped);
@@ -1758,19 +1310,11 @@ impl Host {
         if !output.room() {
             return Ok(EchoDisposition::Dropped);
         }
-        let reply = IpMetadata {
-            source: packet.ip.destination,
-            destination: packet.ip.source,
-        };
-        // Echo Replies are limited only when the mask names their type,
-        // which Linux's does not by default (icmp_reply, icmp.c:421-456;
-        // icmpv6_echo_reply, net/ipv6/icmp.c:790-793).
+        let reply = IpMetadata { source: packet.ip.destination, destination: packet.ip.source };
         let ipv6 = reply.source.is_ipv6();
         let kind = (EchoKind::Reply.message_type(ipv6), 0);
         let paths = &self.paths;
-        if !self.errors.allow(now, ipv6, kind, reply.destination, || {
-            route_prefix(paths, reply, context.link)
-        }) {
+        if !self.errors.allow(now, ipv6, kind, reply.destination, || route_prefix(paths, reply, context.link)) {
             return Ok(EchoDisposition::Dropped);
         }
         let output = &mut self.icmp_output;
@@ -1781,79 +1325,38 @@ impl Host {
         }
         message.resize(8, 0);
         message.extend_from_slice(request.data);
-        // Encoding cannot fail: the request decoded under the same address
-        // pair, and the message is its length.
-        let len = ntcp_icmp::encode_echo(
-            reply,
-            EchoKind::Reply,
-            request.identifier,
-            request.sequence,
-            &mut message,
-            len - 8,
-        )?;
+        let len = ntcp_icmp::encode_echo(reply, EchoKind::Reply, request.identifier, request.sequence, &mut message, len - 8)?;
         message.truncate(len);
         output.counters.echo_replies += 1;
         if let Some(displaced) = output.push(reply, context.link, message, options, None) {
-            drop_icmp_output(
-                &mut self.drops,
-                self.now,
-                DropReason::IcmpOutputDropped,
-                displaced,
-            );
+            drop_icmp_output(&mut self.drops, self.now, DropReason::IcmpOutputDropped, displaced);
         }
         Ok(EchoDisposition::Queued)
     }
 
-    // The path request of a queued message and the address its first hop
-    // is resolved toward: the first hop of its source route, otherwise its
-    // destination. Output and its accounting share it.
-    fn icmp_route(
-        &self,
-        queued: Queued,
-    ) -> Result<(ntcp_path::PathRequest, ScopedAddress), Error> {
-        let ip = queued.ip;
-        // A message to a link-local address stays on the link it concerns.
+    fn icmp_route(&self, queued: Queued) -> Result<(ntcp_path::PathRequest, ScopedAddress), Error> {
         let zone = Some(queued.link);
-        let request = self.request(ip.source, ip.destination, zone, Dscp::new(0)?)?;
-        let first_hop = queued
-            .options
-            .map_or(ip.destination, |options| options.destination().into());
-        Ok((request, crate::scoped(first_hop, zone)?))
+        let req = self.request(queued.ip.source, queued.ip.destination, zone, Dscp::new(0)?)?;
+        let first_hop = queued.options.map_or(queued.ip.destination, |o| o.destination().into());
+        Ok((req, crate::scoped(first_hop, zone)?))
     }
 
-    // Whether the queued message is routed over the path with `key` now.
     fn icmp_routed(&self, queued: Queued, key: ntcp_path::PathKey) -> bool {
         self.icmp_route(queued)
-            .and_then(|(request, via)| Ok(self.paths.resolve_via(request, via)?))
-            .is_ok_and(|resolved| resolved.key() == key)
+            .and_then(|(req, via)| Ok(self.paths.resolve_via(req, via)?))
+            .is_ok_and(|r| r.key() == key)
     }
 
-    /// Whether the Host answers Echo Requests (its ICMP output is
-    /// configured), and how many queued ICMP messages leave over the path
-    /// with `key`.
     pub(crate) fn icmp_output_on(&self, key: ntcp_path::PathKey) -> Option<usize> {
-        (self.icmp_output.limits.messages != 0).then(|| {
-            self.icmp_output
-                .queued()
-                .filter(|&queued| self.icmp_routed(queued, key))
-                .count()
-        })
+        (self.icmp_output.limits.messages != 0).then(|| self.icmp_output.queued().filter(|&q| self.icmp_routed(q, key)).count())
     }
 
-    /// Whether a queued ICMP message leaving over the path with `key`
-    /// carries a source route.
     pub(crate) fn icmp_source_routed_on(&self, key: ntcp_path::PathKey) -> bool {
-        self.icmp_output.queued().any(|queued| {
-            queued
-                .options
-                .is_some_and(|o| source_routed(o.as_bytes()))
-                && self.icmp_routed(queued, key)
+        self.icmp_output.queued().any(|q| {
+            q.options.is_some_and(|o| source_routed(o.as_bytes())) && self.icmp_routed(q, key)
         })
     }
 
-    // A queued message whose neighbor resolution ended (`resolved`), or is
-    // still waiting (None): a failed one is discarded, counted unsent.
-    // False when the message is no longer queued.
     pub(crate) fn icmp_output_settle(&mut self, arrival: u64, resolved: Option<bool>) -> bool {
         if self.icmp_output.position(arrival).is_none() {
             return false;
@@ -1873,37 +1376,36 @@ impl Host {
             ..self.icmp_output.counters
         }
     }
-    /// Bytes of storage the Host's ICMP origination holds now: its output queue, the messages in it and the rate limits' destination entries (`IcmpRateLimits::destinations`).
     #[inline]
     pub fn icmp_memory(&self) -> usize {
         self.icmp_output.memory() + self.errors.memory()
     }
-    /// Messages waiting for `icmp_output`.
     #[inline]
     pub fn icmp_output_pending(&self) -> usize {
         self.icmp_output.len
     }
 
-    /// Send the oldest queued ICMP message through the datagram emitter under current path authority: its source must still be this Host's and a route must reach its destination through a usable port.
+    fn discard_icmp_head(&mut self, now: Instant, ip: IpMetadata, reason: DropReason) {
+        self.icmp_output.counters.unsent += 1;
+        self.icmp_output.pop();
+        drop_icmp_output(&mut self.drops, now, reason, ip);
+    }
+
+    /// Drain the oldest queued ICMP message (or next due Echo adjunct probe) under current path authority.
     pub fn icmp_output(
         &mut self,
         now: Instant,
         packet: &mut [u8],
         submit: impl FnMut(UdpEgress, &[u8]) -> BackendOutcome,
     ) -> Result<Option<BackendOutcome>, Error> {
-        // Free what held messages no longer need.
         self.settle_held_icmp(now);
         if self.icmp_output.len == 0 {
-            // With nothing queued, the Echo adjunct's next due probe.
             return self.adjunct_probe(now, packet, submit);
         }
         self.now = self.now.max(now);
         let mut submit = submit;
-        // Each queued message is tried at most once per call.
         for _ in 0..self.icmp_output.len {
-            let Some((queued, _)) = self.icmp_output.front() else {
-                break;
-            };
+            let Some((queued, _)) = self.icmp_output.front() else { break; };
             match self.icmp_output_head(now, queued, packet, &mut submit)? {
                 Some(outcome) => return Ok(Some(outcome)),
                 None => {
@@ -1912,16 +1414,9 @@ impl Host {
                 }
             }
         }
-        // Every queued message waits for an identifier.
-        Ok(Some(
-            self.adjunct_probe(now, packet, &mut submit)?
-                .unwrap_or(BackendOutcome::WouldBlock),
-        ))
+        Ok(Some(self.adjunct_probe(now, packet, &mut submit)?.unwrap_or(BackendOutcome::WouldBlock)))
     }
 
-    // Send the oldest queued message (as `icmp_output` describes); None when
-    // it waits for an identifier on a DF-clear route, or for its neighbor's
-    // resolution, and stays queued.
     fn icmp_output_head(
         &mut self,
         now: Instant,
@@ -1930,14 +1425,11 @@ impl Host {
         submit: &mut impl FnMut(UdpEgress, &[u8]) -> BackendOutcome,
     ) -> Result<Option<BackendOutcome>, Error> {
         let mut result = Err(DatagramError::Host(Error::Obsolete));
-        // On a route that keeps DF, a message that the path budget carries whole is never lost for want of an identifier: without one it goes out unfragmented.
         for fragments in [true, false] {
             let plan = match self.plan_icmp_output(queued, packet, fragments) {
                 Ok(plan) => plan,
                 Err(error) => {
-                    self.icmp_output.counters.unsent += 1;
-                    self.icmp_output.pop();
-                    drop_icmp_output(&mut self.drops, now, DropReason::IpOutnoroutes, queued.ip);
+                    self.discard_icmp_head(now, queued.ip, DropReason::IpOutnoroutes);
                     return Err(error);
                 }
             };
@@ -1947,31 +1439,17 @@ impl Host {
             let link_layer = match self.host_output_neighbor(plan.snapshot.key(), now, held) {
                 Ok(None) => None,
                 Ok(Some(crate::NeighborHop::Resolved(mac))) => Some(mac),
-                // Nothing was submitted: held output, sent once resolved.
                 Ok(Some(crate::NeighborHop::Held)) => return Ok(None),
                 Err(error) => {
-                    self.icmp_output.counters.unsent += 1;
-                    self.icmp_output.pop();
-                    drop_icmp_output(&mut self.drops, now, DropReason::NeighQueueFull, queued.ip);
+                    self.discard_icmp_head(now, queued.ip, DropReason::NeighQueueFull);
                     return Err(error);
                 }
             };
-            let mut resolved = |egress: UdpEgress, bytes: &[u8]| {
-                submit(
-                    UdpEgress {
-                        link_layer,
-                        ..egress
-                    },
-                    bytes,
-                )
-            };
+            let mut resolved = |egress: UdpEgress, bytes: &[u8]| submit(UdpEgress { link_layer, ..egress }, bytes);
             result = self.transmit(now, plan, packet, |_, _| None, None, None, &mut resolved);
-            if let Err(DatagramError::Backpressure(backpressure)) = result
+            if let Err(DatagramError::Backpressure(IdentifierBackpressure::Exhausted { .. })) = result
                 && clears_df
-                && matches!(backpressure, IdentifierBackpressure::Exhausted { .. })
             {
-                // Nothing was submitted (the lease precedes every packet):
-                // held output, retried on a later pass.
                 return Ok(None);
             }
             if !(fragmented && matches!(result, Err(DatagramError::Backpressure(_)))) {
@@ -1984,101 +1462,57 @@ impl Host {
                 Ok(Some(report.terminal.unwrap_or(BackendOutcome::Submitted)))
             }
             Err(DatagramError::NotSubmitted(outcome)) => {
-                if !matches!(
-                    outcome,
-                    BackendOutcome::WouldBlock | BackendOutcome::Rejected
-                ) {
-                    // Refused by the backend (an IPv4 next hop without a
-                    // static neighbor, for one): consumed unsent.
+                if !matches!(outcome, BackendOutcome::WouldBlock | BackendOutcome::Rejected) {
                     if outcome == BackendOutcome::NotSubmitted {
-                        self.icmp_output.counters.unsent += 1;
-                        drop_icmp_output(
-                            &mut self.drops,
-                            now,
-                            DropReason::BackendRefused,
-                            queued.ip,
-                        );
+                        self.discard_icmp_head(now, queued.ip, DropReason::BackendRefused);
+                    } else {
+                        self.icmp_output.pop();
                     }
-                    self.icmp_output.pop();
                 }
                 Ok(Some(outcome))
             }
             Err(error) => {
-                self.icmp_output.counters.unsent += 1;
-                self.icmp_output.pop();
-                drop_icmp_output(
-                    &mut self.drops,
-                    now,
-                    DropReason::IcmpOutputDropped,
-                    queued.ip,
-                );
+                self.discard_icmp_head(now, queued.ip, DropReason::IcmpOutputDropped);
                 Err(match error {
-                    DatagramError::Host(error) => error,
-                    // No identifier on a route that keeps DF for a message the budget cannot carry whole (MDL ceiling), or none can ever be issued (no allocator, entropy failure): the message is not sent rather than held at the head of the queue.
+                    DatagramError::Host(err) => err,
                     _ => Error::Capacity,
                 })
             }
         }
     }
 
-    // Path authority and layout for the queued message: the complete packet
-    // in `packet[..header + len]`, or for fragmentation the message at
-    // `packet[size..]`.
-    fn plan_icmp_output(
-        &mut self,
-        queued: Queued,
-        packet: &mut [u8],
-        fragments: bool,
-    ) -> Result<Plan, Error> {
+    fn plan_icmp_output(&mut self, queued: Queued, packet: &mut [u8], fragments: bool) -> Result<Plan, Error> {
         let ip = queued.ip;
-        let (request, via) = self.icmp_route(queued)?;
-        let resolved = self.paths.resolve_via(request, via)?;
+        let (req, via) = self.icmp_route(queued)?;
+        let resolved = self.paths.resolve_via(req, via)?;
         self.forwarding_resolved(resolved.key())?;
-        let (client, snapshot) = self.paths.acquire_resolved(request, via, resolved)?;
+        let (client, snapshot) = self.paths.acquire_resolved(req, via, resolved)?;
         self.paths.release(client)?;
-        if snapshot.status() != PathStatus::Valid {
-            return Err(Error::Obsolete);
-        }
-        // A link-local destination is bound to the link it was received on.
-        if is_link_local(ip.destination) && snapshot.key().link() != queued.link {
+        if snapshot.status() != PathStatus::Valid || (is_link_local(ip.destination) && snapshot.key().link() != queued.link) {
             return Err(Error::Obsolete);
         }
         let ipv4 = ip.source.is_ipv4();
         let options = queued.options;
-        // The complete header H of the route selected now: an SR route's
-        // Segment Routing Header is part of it.
-        let header =
-            self.header_plan(snapshot.key())?.len + options.map_or(0, |o| o.as_bytes().len());
+        let header = self.header_plan(snapshot.key())?.len + options.map_or(0, |o| o.as_bytes().len());
         let hop_limit = self.icmp_output.limits.hop_limit;
         let (_, message) = self.icmp_output.front().ok_or(Error::Obsolete)?;
-        // An error is encoded again, behind the header of the route selected now, from the quote stored for a minimal header: the quote is truncated (and the checksum recomputed) whenever that header is longer, at every attempt, so after WouldBlock or a route replacement the packet stays within the family's error size and an IPv6 error is never fragmented; a header that leaves no room for the ICMP header within the minimum MTU is not sent.
         let data_len = match queued.error {
             Some(kind) => ntcp_icmp::encode_error(
-                ip,
-                kind,
-                message.get(8..).ok_or(Error::Obsolete)?,
-                header,
-                packet.get_mut(header..).ok_or(Error::Capacity)?,
+                ip, kind, message.get(8..).ok_or(Error::Obsolete)?, header, packet.get_mut(header..).ok_or(Error::Capacity)?,
             )?,
             None => queued.len,
         };
         let len = header + data_len;
         let budget = snapshot.ip_packet_budget()? as usize;
-        // The Echo adjunct probes the direct path: its confirmed size says
-        // nothing about a source route.
         let size = if options.is_some_and(|o| source_routed(o.as_bytes())) {
             self.connectionless_unconfirmed_size(snapshot)?
         } else {
             self.connectionless_size(snapshot)?
         } as usize;
         let guarantee = if ipv4 {
-            self.datagram_limits
-                .peer_reassembly_ipv4
-                .unwrap_or(crate::IPV4_PEER_REASSEMBLY)
+            self.datagram_limits.peer_reassembly_ipv4.unwrap_or(crate::IPV4_PEER_REASSEMBLY)
         } else {
-            self.datagram_limits
-                .peer_reassembly_ipv6
-                .unwrap_or(crate::IPV6_PEER_REASSEMBLY)
+            self.datagram_limits.peer_reassembly_ipv6.unwrap_or(crate::IPV6_PEER_REASSEMBLY)
         } as usize;
         let protocol = if ipv4 { 1 } else { 58 };
         let fragment_size = if len <= size {
@@ -2086,15 +1520,7 @@ impl Host {
         } else if fragments
             && (ipv4 || queued.error.is_none())
             && len <= guarantee
-            && self
-                .fragment_count(
-                    ip,
-                    options.as_ref(),
-                    self.header_plan(snapshot.key())?.segments,
-                    queued.len,
-                    size,
-                )
-                .is_ok()
+            && self.fragment_count(ip, options.as_ref(), self.header_plan(snapshot.key())?.segments, queued.len, size).is_ok()
         {
             Some(size)
         } else if len <= budget {
@@ -2103,65 +1529,27 @@ impl Host {
             return Err(Error::Unsupported);
         };
         match fragment_size {
-            Some(size) => {
-                packet
-                    .get_mut(size..size + queued.len)
-                    .ok_or(Error::Capacity)?
-                    .copy_from_slice(message);
-            }
+            Some(size) => packet.get_mut(size..size + queued.len).ok_or(Error::Capacity)?.copy_from_slice(message),
             None => {
-                // The codec moves the message behind the options; an error
-                // is already in place.
                 let base = if ipv4 { header_len(ipv4) } else { header };
                 if queued.error.is_none() {
-                    packet
-                        .get_mut(base..base + queued.len)
-                        .ok_or(Error::Capacity)?
-                        .copy_from_slice(message);
+                    packet.get_mut(base..base + queued.len).ok_or(Error::Capacity)?.copy_from_slice(message);
                 }
-                let header = ntcp_ip::Header {
-                    ip,
-                    hop_limit,
-                    dscp: 0,
-                    ecn: 0,
-                    ipv4_options: Default::default(),
-                };
-                let encoded = if let Some(options) = options {
-                    ntcp_ip::encode_datagram_with_options(
-                        packet, header, &options, protocol, data_len,
-                    )
+                let h4 = ntcp_ip::Header { ip, hop_limit, dscp: 0, ecn: 0, ipv4_options: Default::default() };
+                let encoded = if let Some(opts) = options {
+                    ntcp_ip::encode_datagram_with_options(packet, h4, &opts, protocol, data_len)
                 } else if ipv4 {
-                    ntcp_ip::encode_datagram(packet, header, protocol, data_len, 0)
+                    ntcp_ip::encode_datagram(packet, h4, protocol, data_len, 0)
                 } else {
-                    ntcp_ip6::encode_routed(
-                        packet,
-                        ntcp_ip6::Header {
-                            ip,
-                            hop_limit,
-                            dscp: 0,
-                            ecn: 0,
-                        },
-                        self.header_plan(snapshot.key())?.segments,
-                        protocol,
-                        data_len,
-                    )
+                    let h6 = ntcp_ip6::Header { ip, hop_limit, dscp: 0, ecn: 0 };
+                    ntcp_ip6::encode_routed(packet, h6, self.header_plan(snapshot.key())?.segments, protocol, data_len)
                 };
                 if encoded? != len {
                     return Err(Error::Obsolete);
                 }
             }
         }
-        Ok(Plan {
-            ip,
-            protocol,
-            dscp: 0,
-            hop_limit,
-            data_len,
-            fragment_size,
-            snapshot,
-            client: None,
-            options,
-        })
+        Ok(Plan { ip, protocol, dscp: 0, hop_limit, data_len, fragment_size, snapshot, client: None, options })
     }
 
     //= https://www.rfc-editor.org/rfc/rfc1122#section-3.2.2.1
@@ -2175,7 +1563,6 @@ impl Host {
     //#      protocol (e.g., UDP) is unable to demultiplex the
     //#      datagram but has no protocol mechanism to inform the
     //#      sender.
-    // Queue error `kind` about `processed`, a datagram for this Host that no transport protocol or port took, under the rules every originated error obeys (`originate`): never about a link-layer multicast or broadcast, an ICMP error, a non-initial fragment or a source that is not one host, and within the rate limits.
     pub(crate) fn queue_unreachable(
         &mut self,
         now: Instant,
@@ -2183,31 +1570,15 @@ impl Host {
         kind: ErrorMessage,
     ) {
         let link = processed.context().link;
-        let Ok(local) = self.source(processed.packet().ip.destination, Some(link)) else {
-            return;
-        };
-        let error = crate::ingress::Originated {
+        let Ok(local) = self.source(processed.packet().ip.destination, Some(link)) else { return; };
+        let error = Originated {
             kind,
             multicast_exception: false,
-            arrival: Arrival {
-                link,
-                local,
-                link_multicast: processed.link_multicast(),
-            },
+            arrival: Arrival { link, local, link_multicast: processed.link_multicast() },
         };
-        queue_originated(
-            &mut self.errors,
-            &mut self.icmp_output,
-            &mut self.drops,
-            &self.paths,
-            now,
-            error,
-            processed.bytes(),
-        );
+        queue_originated(&mut self.errors, &mut self.icmp_output, &mut self.drops, &self.paths, now, error, processed.bytes());
     }
 
-    // Queue one ICMP message with its IPv4 options as the Host's own
-    // originators do; false when it is dropped (counted).
     #[cfg(test)]
     pub(crate) fn queue_icmp(
         &mut self,
@@ -2227,19 +1598,12 @@ impl Host {
             return false;
         }
         if let Some(displaced) = output.push(ip, link, message.to_vec(), options, None) {
-            drop_icmp_output(
-                &mut self.drops,
-                self.now,
-                DropReason::IcmpOutputDropped,
-                displaced,
-            );
+            drop_icmp_output(&mut self.drops, self.now, DropReason::IcmpOutputDropped, displaced);
         }
         true
     }
 }
 
-// Queue one originated error (`originate`) when the Host ICMP output is
-// enabled and has room.
 #[allow(clippy::too_many_arguments)]
 fn queue_error(
     errors: &mut RateLimiter,
@@ -2252,15 +1616,9 @@ fn queue_error(
     invoking: &[u8],
 ) {
     let (kind, multicast_exception) = error.message();
-    let error = Originated {
-        kind,
-        multicast_exception,
-        arrival,
-    };
-    queue_originated(errors, icmp_output, drops, paths, now, error, invoking);
+    queue_originated(errors, icmp_output, drops, paths, now, Originated { kind, multicast_exception, arrival }, invoking);
 }
 
-// An error to originate and what it is about.
 #[derive(Clone, Copy)]
 pub(crate) struct Originated {
     pub kind: ErrorMessage,
@@ -2281,25 +1639,11 @@ pub(crate) fn queue_originated(
         return;
     }
     if !icmp_output.room() {
-        drops.record(DropReason::IcmpOutputDropped, now, 0, || {
-            ntcp::DropSubject::of_ip_packet(invoking)
-        });
+        drops.record(DropReason::IcmpOutputDropped, now, 0, || ntcp::DropSubject::of_ip_packet(invoking));
         return;
     }
-    let Originated {
-        kind,
-        multicast_exception,
-        arrival,
-    } = error;
-    let Some(sent) = originate(
-        errors,
-        now,
-        kind,
-        multicast_exception,
-        arrival,
-        invoking,
-        |reply| route_prefix(paths, reply, arrival.link),
-    ) else {
+    let Originated { kind, multicast_exception, arrival } = error;
+    let Some(sent) = originate(errors, now, kind, multicast_exception, arrival, invoking, |r| route_prefix(paths, r, arrival.link)) else {
         return;
     };
     let Some(message) = build(sent, invoking) else {
@@ -2313,41 +1657,23 @@ pub(crate) fn queue_originated(
     }
 }
 
-// The prefix length of the route a message from `ip.source` to `ip.destination` about a packet that arrived on `link` takes, which shortens an IPv6 destination's rate-limit interval (`RateLimiter::allow`): 128, no shortening, when none is selected.
 pub(crate) fn route_prefix(paths: &ntcp_path::PathService, ip: IpMetadata, link: LinkId) -> u8 {
-    let link_local = matches!(ip.source, IpAddr::V6(v) if v.is_unicast_link_local());
-    let zone = link_local.then_some(link);
-    let Some(source) = paths
-        .sources()
-        .find(|(_, a)| a.address() == ip.source && a.zone() == zone)
-        .map(|(id, _)| id)
-    else {
+    let zone = is_link_local(ip.source).then_some(link);
+    let Some(source) = paths.sources().find(|(_, a)| a.address() == ip.source && a.zone() == zone).map(|(id, _)| id) else {
         return 128;
     };
-    let (Ok(destination), Ok(dscp)) = (crate::scoped(ip.destination, Some(link)), Dscp::new(0))
-    else {
+    let (Ok(destination), Ok(dscp)) = (crate::scoped(ip.destination, Some(link)), Dscp::new(0)) else {
         return 128;
-    };
-    let request = ntcp_path::PathRequest {
-        source,
-        destination,
-        dscp,
     };
     paths
-        .resolve(request)
-        .and_then(|resolved| paths.route(resolved.key().route()))
+        .resolve(ntcp_path::PathRequest { source, destination, dscp })
+        .and_then(|r| paths.route(r.key().route()))
         .map_or(128, |route| route.destination.length())
 }
 
-// Record ICMP output to `ip` this Host discarded.
 #[cold]
 #[inline(never)]
-fn drop_icmp_output(
-    drops: &mut ntcp::DropRecorder,
-    now: Instant,
-    reason: DropReason,
-    ip: IpMetadata,
-) {
+fn drop_icmp_output(drops: &mut ntcp::DropRecorder, now: Instant, reason: DropReason, ip: IpMetadata) {
     let protocol = if ip.destination.is_ipv4() { 1 } else { 58 };
     drops.record(reason, now, 0, || ntcp::DropSubject::Ip {
         source: ip.source,
@@ -2356,12 +1682,6 @@ fn drop_icmp_output(
     });
 }
 
-// The protocols that end an IPv6 header chain this Host processes: the
-// upper layers it dispatches and No Next Header (RFC 8200 section 4.7).
-// Every other selector, AH and ESP included, is unrecognized.
 pub(crate) fn processed_upper_layer(protocol: u8) -> bool {
-    matches!(
-        protocol,
-        ntcp_ip::PROTOCOL_TCP | ntcp_ip::PROTOCOL_UDP | 58 | 59
-    )
+    matches!(protocol, ntcp_ip::PROTOCOL_TCP | ntcp_ip::PROTOCOL_UDP | 58 | 59)
 }

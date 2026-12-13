@@ -1,4 +1,4 @@
-//! The Host datagram emitter: one transaction that sends a complete datagram the Host originates (a UDP datagram or an ICMP message) unfragmented or as source fragments, with per-fragment submission evidence.
+//! Host datagram emitter for unfragmented and source-fragmented UDP/ICMP datagrams.
 
 use core::net::{IpAddr, Ipv6Addr};
 
@@ -9,34 +9,23 @@ use crate::ident::{IdentifierBackpressure, IdentifierLimits};
 use crate::ledger::Evidence;
 use crate::{BackendOutcome, Error, Host, UdpEgress};
 
-/// RFC 1122 section 3.3.3 (and its DISCUSSION): without knowledge of the
-/// destination's reassembly capacity, a host must not send a datagram that
-/// would need more than EMTU_R = 576 octets to be reassembled.
+/// RFC 1122 §3.3.3 default IPv4 peer reassembly capacity (EMTU_R = 576).
 pub const IPV4_PEER_REASSEMBLY: u32 = 576;
-/// RFC 8200 section 5: a node must be able to accept a fragmented packet
-/// that, after reassembly, is up to 1500 octets long.
+/// RFC 8200 §5 minimum IPv6 peer reassembly capacity (1500 octets).
 pub const IPV6_PEER_REASSEMBLY: u32 = 1500;
 
 /// Configuration of the datagram emitter.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct DatagramLimits {
-    /// Most fragments one datagram may use.
     pub max_fragments: usize,
-    /// The identifier allocator's storage and maximum datagram lifetime.
     pub identifiers: IdentifierLimits,
-    /// Connectionless initial effective PMTU, complete IP octets, per family.
     pub connectionless: ConnectionlessSizing,
-    /// Peer reassembly capacity (complete reconstructed IP octets) this
-    /// deployment may assume for messages the Host itself originates (Echo
-    /// Replies); None keeps the receiver guarantee of RFC 1122 / RFC 8200.
     pub peer_reassembly_ipv4: Option<u32>,
     pub peer_reassembly_ipv6: Option<u32>,
-    /// The ICMP Echo adjunct that confirms larger connectionless sizes per
-    /// path (RFC 4821 section 10.3); disabled by default.
     pub adjunct: crate::AdjunctLimits,
 }
 
-/// Initial effective PMTU used to size fragments for connectionless senders (RFC 4821 section 7.2), separate from TCP's search and from shared learned ceilings: it is never written into shared state and never lowers another client's budget.
+/// Initial effective PMTU used to size fragments for connectionless senders (RFC 4821 §7.2).
 //= https://www.rfc-editor.org/rfc/rfc4821#section-10.3
 //= reason=The Host has a separate Host-wide control for the connectionless initial eff_pmtu, DatagramLimits::connectionless (ConnectionlessSizing, crates/stacks/ntcp-host/src/emitter.rs), distinct from TCP's PLPMTUD configuration: by default RFC 4821 section 7.2's suggested 1024 octets for IPv4 and the 1280-octet IPv6 minimum link MTU, validated when the Host is created. Until the Echo adjunct confirms a larger size, Host UDP Fragment mode and Echo Replies (a reply to an IPv4 source-routed Echo Request takes the reversed, policy-authorized return route, registers no adjunct demand and is never sized by an adjunct-confirmed bound, while IPv6 Echo Replies use only owner-configured routes) cut fragments to min(shared ordinary budget, initial value), even below a 1500 first hop, and the initial value is never written into shared state or lowers another client's budget. Host tests assert the 1024/1280 effective size and fragments within it under a 1500 budget; the integration/rfc_host fragment case captures 1020-octet IPv4 and 1280-octet IPv6 reply fragments before any probe.
 //# Since connectionless protocols might not keep enough state to effectively diagnose MTU black holes, it would be more robust to err on the side of using too small of an initial MTU (e.g., 1 kByte or less) prior to probing a path to measure the MTU. For this reason, implementations that use IP fragmentation SHOULD use an initial eff_pmtu, which is selected as described in Section 7.2, except using a separate global control for the default initial eff_mtu for connectionless protocols.
@@ -47,27 +36,19 @@ pub struct ConnectionlessSizing {
 }
 
 impl Default for ConnectionlessSizing {
-    /// RFC 4821 section 7.2 suggests 1024 octets as a search_low "likely to
-    /// work over a very wide range of environments"; IPv6 links carry at
-    /// least 1280 (RFC 8200 section 5).
     fn default() -> Self {
-        Self {
-            ipv4: 1024,
-            ipv6: 1280,
-        }
+        Self { ipv4: 1024, ipv6: 1280 }
     }
 }
 
 impl DatagramLimits {
     pub(crate) fn validate(&self) -> Result<(), Error> {
         let ConnectionlessSizing { ipv4, ipv6 } = self.connectionless;
-        let capability = |c: Option<u32>, floor: u32, max: u32| {
-            c.is_none_or(|c| (floor..=max).contains(&c))
-        };
+        let ok = |c: Option<u32>, lo, hi| c.is_none_or(|c| (lo..=hi).contains(&c));
         if !(68..=65535).contains(&ipv4)
             || !(1280..=65575).contains(&ipv6)
-            || !capability(self.peer_reassembly_ipv4, IPV4_PEER_REASSEMBLY, 65535)
-            || !capability(self.peer_reassembly_ipv6, IPV6_PEER_REASSEMBLY, 65575)
+            || !ok(self.peer_reassembly_ipv4, IPV4_PEER_REASSEMBLY, 65535)
+            || !ok(self.peer_reassembly_ipv6, IPV6_PEER_REASSEMBLY, 65575)
         {
             return Err(Error::Capacity);
         }
@@ -75,21 +56,15 @@ impl DatagramLimits {
     }
 }
 
-/// How one UDP datagram larger than the unfragmented limit is handled.
+/// How a UDP datagram larger than the unfragmented limit is handled.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum UdpSendMode {
-    /// Source-fragment it to the connectionless effective size (RFC 4821
-    /// section 8) when the receiver can reassemble it.
     Fragment,
-    /// Refuse it with the unfragmented payload limit; nothing is submitted
-    /// (the `udp_send` contract).
     Refuse,
-    /// Send it as one unfragmented probe up to the first-hop MTU (RFC 4821
-    /// section 9): only the learned-size admission is bypassed.
     Probe,
 }
 
-/// Mode and the peer reassembly capability, in complete reconstructed IP octets, that the application knows from explicit application, protocol or deployment knowledge.
+/// Mode and optional application-stated peer reassembly capability (complete IP octets).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct UdpSend {
     pub mode: UdpSendMode,
@@ -98,51 +73,34 @@ pub struct UdpSend {
 
 impl Default for UdpSend {
     fn default() -> Self {
-        Self {
-            mode: UdpSendMode::Refuse,
-            peer_capability: None,
-        }
+        Self { mode: UdpSendMode::Refuse, peer_capability: None }
     }
 }
 
-/// What a flow may send to one destination now, and how `udp_send_datagram` will send each payload size under `send`.
+/// What a UDP flow may send to one destination under `send`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct UdpDatagramLimits {
     pub path: crate::UdpPathLimits,
     pub send: UdpSend,
-    /// Largest UDP payload one unfragmented datagram carries under the shared ordinary budget (`path.max_payload`).
     pub unfragmented_payload: usize,
-    /// The flow's connectionless effective size (complete IP octets): min(shared ordinary budget, the flow's probe upper bound, max(connectionless initial PMTU, the adjunct's confirmed lower bound, the flow's confirmed probe size)).
     pub effective_size: u32,
-    /// Largest UDP payload whose datagram fits `effective_size` whole.
     pub effective_payload: usize,
-    /// Largest UDP payload Fragment mode fragments: bounded by the peer guarantee in force, `max_fragments` and the family's datagram size.
     pub fragmentable_payload: usize,
-    /// Largest UDP payload this mode accepts: in Fragment mode the larger of
-    /// `fragmentable_payload` and `unfragmented_payload`, the first-hop
-    /// maximum in Probe mode, `unfragmented_payload` in Refuse mode.
     pub max_payload: usize,
-    /// The peer reassembly guarantee in force (complete IP octets) and
-    /// whether it was stated by the application.
     pub guarantee: u32,
     pub guarantee_stated: bool,
-    /// The flow's own probe-outcome bounds for this path (all None when its
-    /// application reported no outcome on this path incarnation).
     pub probe: crate::UdpProbeBounds,
 }
 
 impl UdpDatagramLimits {
-    /// Whether `udp_send_datagram` sends a payload of this length as source
-    /// fragments (the decision it applies itself).
+    /// Whether `udp_send_datagram` source-fragments a payload of this length.
     pub fn fragments(&self, payload_len: usize) -> bool {
         self.send.mode == UdpSendMode::Fragment
             && payload_len > self.effective_payload
             && payload_len <= self.fragmentable_payload
     }
 
-    /// Length of the `packet` buffer `udp_send_datagram` needs for a payload:
-    /// the complete datagram when it goes whole; when it is split, its UDP
-    /// header and payload plus room for one fragment.
+    /// Required `packet` buffer length for `udp_send_datagram`.
     pub fn buffer_len(&self, payload_len: usize) -> usize {
         let transport = ntcp_ip::UDP_HEADER + payload_len;
         if self.fragments(payload_len) {
@@ -153,63 +111,40 @@ impl UdpDatagramLimits {
     }
 }
 
-/// The record of a Probe-mode submission.
+/// Record of a Probe-mode submission.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ProbeRecord {
-    /// False when the backend outcome was unknown.
     pub definite: bool,
     pub flow_generation: u64,
     pub path: ntcp_path::PathId,
-    /// The shared version and negative revision the probe was sized against.
     pub version: u64,
     pub negative_revision: u64,
-    /// Complete IP octets, and the estimate it exceeded (None when it did
-    /// not exceed the ordinary budget).
     pub size: u32,
     pub above: Option<u32>,
     pub submitted_at: Instant,
     pub receipt: Option<crate::ProbeReceipt>,
 }
 
-/// The outcome of a datagram transaction that submitted at least one packet.
+/// Outcome of a datagram transaction that submitted at least one packet.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DatagramReport {
-    /// Complete datagram length in IP octets (one header).
     pub ip_len: usize,
-    /// Physical packets planned: 1 when unfragmented.
     pub fragments: usize,
     pub submitted: usize,
     pub possibly_submitted: usize,
-    /// The backend outcome that stopped the transaction early, None when
-    /// every fragment was submitted.
     pub terminal: Option<BackendOutcome>,
-    /// The leased Identification of a fragmented datagram.
     pub identification: Option<u32>,
     pub probe: Option<ProbeRecord>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DatagramError {
-    /// Larger than this mode allows: `max_payload` is the largest UDP payload
-    /// accepted now (Refuse keeps today's unfragmented limit).
     TooBig { max_payload: usize },
-    /// The datagram would need fragmentation beyond the peer reassembly
-    /// guarantee in force; a larger stated capability may permit it.
     PeerLimit { max_payload: usize, guarantee: u32 },
-    /// No identifier can be leased now; nothing was submitted.
     Backpressure(IdentifierBackpressure),
-    /// Probe mode on a path whose owner disabled discovery (RFC 1191
-    /// section 6.6, RFC 8201 section 5.6); nothing was submitted.
     DiscoveryDisabled,
-    /// Probe mode while the flow already holds its configured number of
-    /// unreported, still usable receipts (`UdpLimits::probe_receipts`);
-    /// nothing was submitted. Reporting outcomes, or their expiry, frees them.
     ReceiptsExhausted,
-    /// Probe mode at or above `size` complete IP octets before `until`: the
-    /// flow's application reported a timeout failure at that size (RFC 4821
-    /// section 7.6.3); nothing was submitted. Smaller probes are accepted.
     RetrySuppressed { size: u32, until: Instant },
-    /// The first packet was certainly not submitted; nothing was recorded.
     NotSubmitted(BackendOutcome),
     Host(Error),
 }
@@ -219,29 +154,21 @@ impl From<Error> for DatagramError {
     }
 }
 
-/// Parameters of a connected TCP GSO aggregate offered for single-pass
-/// synchronous emission.
+/// Parameters of a connected TCP GSO aggregate offered for single-pass emission.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TcpGsoDescriptor {
     pub owner: ntcp::ConnectionId,
     pub header: ntcp::IpHeader,
-    /// Total aggregate TCP length (`tcp_header_len + payload_len`).
     pub aggregate_tcp_len: usize,
-    /// Length of one physical segment's TCP header + options (`20..=60`).
     pub tcp_header_len: usize,
-    /// Maximum TCP payload carried by each segmented wire packet (`mss`).
     pub segment_payload_len: usize,
 }
 
 /// Validated egress grant produced by [`Host::encapsulate_connected_tcp_gso`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ConnectedGsoGrant {
-    /// Physical IP packet length of one segmented wire packet
-    /// (`ip_header_len + tcp_header_len + segment_payload_len`).
     pub segment_ip_len: u32,
-    /// Encoded IP header length (`20` for IPv4, `40` for IPv6).
     pub ip_header_len: usize,
-    /// Physical receipt certifying every segment's wire size (`dont_fragment = true`).
     pub receipt: ntcp::PhysicalReceipt,
 }
 
@@ -261,9 +188,7 @@ pub fn write_tcp_gso_ip_header(
                 .checked_add(ntcp_ip::IPV4_HEADER)
                 .and_then(|len| u16::try_from(len).ok())
                 .ok_or(ntcp_ip::Error::Length)?;
-            let out = space
-                .get_mut(..ntcp_ip::IPV4_HEADER)
-                .ok_or(ntcp_ip::Error::Length)?;
+            let out = space.get_mut(..ntcp_ip::IPV4_HEADER).ok_or(ntcp_ip::Error::Length)?;
             out[0] = 0x45;
             out[1] = (header.dscp << 2) | header.ecn;
             out[2..4].copy_from_slice(&total.to_be_bytes());
@@ -282,7 +207,7 @@ pub fn write_tcp_gso_ip_header(
     }
 }
 
-/// Encode the outer IP header (zeroed IPv4 checksum for HW TSO offload, or 40-byte IPv6 base header) and zero-checksum TCP aggregate header for `view` into `buf[link_header..]` in one pass.
+/// Encode the outer IP header and zero-checksum TCP aggregate header into `buf[link_header..]` in one pass.
 #[inline]
 pub fn encode_tcp_gso_header(
     buf: &mut [u8],
@@ -292,11 +217,7 @@ pub fn encode_tcp_gso_header(
     if !view.packet.ipv4_options.is_empty() {
         return Err(Error::Unsupported);
     }
-    let ip_len = if view.packet.ip.source.is_ipv4() {
-        ntcp_ip::IPV4_HEADER
-    } else {
-        ntcp_ip6::IPV6_HEADER
-    };
+    let ip_len = header_len(view.packet.ip.source.is_ipv4());
     let tcp_offset = link_header.checked_add(ip_len).ok_or(Error::Capacity)?;
     let tcp_space = buf.get_mut(tcp_offset..).ok_or(Error::Capacity)?;
     let tcp_len = ntcp::wire::encode_header_zero_checksum(
@@ -321,22 +242,15 @@ pub fn encode_tcp_gso_header(
     Ok(written_ip + tcp_len)
 }
 
+#[inline]
 pub(crate) fn header_len(ipv4: bool) -> usize {
-    if ipv4 {
-        ntcp_ip::IPV4_HEADER
-    } else {
-        ntcp_ip6::IPV6_HEADER
-    }
+    if ipv4 { ntcp_ip::IPV4_HEADER } else { ntcp_ip6::IPV6_HEADER }
 }
 
-/// Largest complete datagram (IP octets) one family can carry: IPv4 Total
-/// Length, IPv6 Payload Length plus the fixed header.
 pub(crate) fn family_max(ipv4: bool) -> usize {
     if ipv4 { 65535 } else { 65535 + 40 }
 }
 
-/// One datagram to send: its IP parameters, the transport bytes and how to
-/// cut it.
 #[derive(Clone, Copy)]
 pub(crate) struct Plan {
     pub ip: IpMetadata,
@@ -344,27 +258,20 @@ pub(crate) struct Plan {
     pub dscp: u8,
     pub hop_limit: u8,
     pub data_len: usize,
-    /// Cut into fragments of at most this many octets; None sends it whole.
     pub fragment_size: Option<usize>,
     pub snapshot: PathSnapshot,
     pub client: Option<ntcp_path::ClientId>,
-    /// IPv4 options sent as is in the first packet (and their copied ones
-    /// in later fragments); `ip.destination` is their final destination.
     pub options: Option<EncodedIpv4Options>,
 }
 
 impl Plan {
-    // A source route takes the datagram off the direct path the Echo
-    // adjunct probes.
     fn source_routed(&self) -> bool {
-        self.options
-            .is_some_and(|o| crate::ingress::source_routed(o.as_bytes()))
+        self.options.is_some_and(|o| crate::ingress::source_routed(o.as_bytes()))
     }
 }
 
 enum Cutter<'a> {
     V4(ntcp_ip::Fragmenter),
-    // Every fragment repeats the base header and any Segment Routing Header.
     V6(ntcp_ip6::Fragmenter<'a>),
 }
 impl Cutter<'_> {
@@ -388,8 +295,6 @@ impl Cutter<'_> {
     }
 }
 
-// The fragmenter of one datagram: IPv4 with its options, or IPv6 with the
-// Segment Routing Header of `segments` (none: the base header alone).
 #[allow(clippy::too_many_arguments)]
 fn cutter<'a>(
     ip: IpMetadata,
@@ -401,44 +306,21 @@ fn cutter<'a>(
     identification: u32,
     data_len: usize,
 ) -> Result<Cutter<'a>, Error> {
-    Ok(if ip.source.is_ipv4() {
-        let header = ntcp_ip::Header {
-            ip,
-            hop_limit,
-            dscp,
-            ecn: 0,
-            ipv4_options: Default::default(),
-        };
-        let identification = identification as u16;
-        Cutter::V4(match options {
-            Some(options) => ntcp_ip::Fragmenter::with_options(
-                header,
-                options,
-                protocol,
-                identification,
-                data_len,
-            )?,
-            None => ntcp_ip::Fragmenter::new(header, protocol, identification, data_len, 0)?,
-        })
+    if ip.source.is_ipv4() {
+        let header = ntcp_ip::Header { ip, hop_limit, dscp, ecn: 0, ipv4_options: Default::default() };
+        let id = identification as u16;
+        Ok(Cutter::V4(match options {
+            Some(opts) => ntcp_ip::Fragmenter::with_options(header, opts, protocol, id, data_len)?,
+            None => ntcp_ip::Fragmenter::new(header, protocol, id, data_len, 0)?,
+        }))
     } else if options.is_some() {
-        return Err(Error::Unsupported);
+        Err(Error::Unsupported)
     } else {
-        Cutter::V6(ntcp_ip6::Fragmenter::routed(
-            ntcp_ip6::Header {
-                ip,
-                hop_limit,
-                dscp,
-                ecn: 0,
-            },
-            segments,
-            protocol,
-            identification,
-            data_len,
-        )?)
-    })
+        let header = ntcp_ip6::Header { ip, hop_limit, dscp, ecn: 0 };
+        Ok(Cutter::V6(ntcp_ip6::Fragmenter::routed(header, segments, protocol, identification, data_len)?))
+    }
 }
 
-/// One planned fragment as recorded in the ledger.
 #[derive(Clone, Copy)]
 pub(crate) struct Piece {
     pub offset: usize,
@@ -448,8 +330,6 @@ pub(crate) struct Piece {
 }
 
 impl Host {
-    // Count the fragments of `data_len` octets cut to `size`, without
-    // allocating; Capacity beyond `max_fragments`.
     fn plan_pieces(
         &self,
         cutter: &Cutter,
@@ -457,32 +337,20 @@ impl Host {
         size: usize,
         mut each: impl FnMut(usize, Piece),
     ) -> Result<usize, Error> {
-        let mut offset = 0;
-        let mut index = 0;
+        let (mut offset, mut index) = (0, 0);
         while offset < data_len {
             let len = cutter.len(offset, size)?;
             if index == self.datagram_limits.max_fragments {
                 return Err(Error::Capacity);
             }
             let header_len = cutter.header(offset);
-            each(
-                index,
-                Piece {
-                    offset,
-                    more: offset + len < data_len,
-                    header_len,
-                    packet_len: header_len + len,
-                },
-            );
+            each(index, Piece { offset, more: offset + len < data_len, header_len, packet_len: header_len + len });
             offset += len;
             index += 1;
         }
         Ok(index)
     }
 
-    /// The number of fragments a datagram of `data_len` transport octets
-    /// between `ip`'s addresses with `options`, or over an SR route of
-    /// `segments`, cut to `size`, needs; Capacity beyond `max_fragments`.
     pub(crate) fn fragment_count(
         &self,
         ip: IpMetadata,
@@ -491,19 +359,14 @@ impl Host {
         data_len: usize,
         size: usize,
     ) -> Result<usize, Error> {
-        let cutter = cutter(ip, options, segments, 17, 0, 1, 0, data_len)?;
-        self.plan_pieces(&cutter, data_len, size, |_, _| ())
+        self.plan_pieces(&cutter(ip, options, segments, 17, 0, 1, 0, data_len)?, data_len, size, |_, _| ())
     }
 
-    // The complete header length of `plan`'s datagram (options included)
-    // and the segment list its route generation encodes.
     fn plan_header(&self, plan: &Plan) -> Result<(usize, &[Ipv6Addr]), Error> {
         let header = self.header_plan(plan.snapshot.key())?;
-        let options = plan.options.map_or(0, |o| o.as_bytes().len());
-        Ok((header.len + options, header.segments))
+        Ok((header.len + plan.options.map_or(0, |o| o.as_bytes().len()), header.segments))
     }
 
-    // `plan`'s fragmenter under its route generation's header plan.
     fn plan_cutter(&self, plan: &Plan, identification: u32) -> Result<Cutter<'_>, Error> {
         cutter(
             plan.ip,
@@ -517,17 +380,29 @@ impl Host {
         )
     }
 
-    // The path authority each fragment is revalidated against: the same
-    // live path incarnation, link and next hop the transaction started on.
     fn still_valid(&self, plan: &Plan) -> bool {
-        let Some(client) = plan.client else {
-            return true;
-        };
-        self.paths.snapshot(client).is_ok_and(|s| {
-            s.status() == PathStatus::Valid
-                && s.path() == plan.snapshot.path()
-                && s.key() == plan.snapshot.key()
+        plan.client.is_none_or(|c| {
+            self.paths.snapshot(c).is_ok_and(|s| {
+                s.status() == PathStatus::Valid
+                    && s.path() == plan.snapshot.path()
+                    && s.key() == plan.snapshot.key()
+            })
         })
+    }
+
+    fn record_outcome(&mut self, now: Instant, ticket: Option<u64>, outcome: BackendOutcome, report: &mut DatagramReport) {
+        match outcome {
+            BackendOutcome::Submitted => {
+                if let Some(t) = ticket { self.ledger.seal(t, now, false); }
+                report.submitted += 1;
+            }
+            BackendOutcome::Unknown => {
+                if let Some(t) = ticket { self.ledger.seal(t, now, true); }
+                report.possibly_submitted += 1;
+                report.terminal = Some(outcome);
+            }
+            _ => report.terminal = Some(outcome),
+        }
     }
 
     /// Send `plan`'s datagram.
@@ -556,69 +431,53 @@ impl Host {
             if packet.len() < len {
                 return Err(Error::Capacity.into());
             }
-            let piece = Piece {
-                offset: 0,
-                more: false,
-                header_len: header,
-                packet_len: len,
-            };
+            let piece = Piece { offset: 0, more: false, header_len: header, packet_len: len };
             let ticket = match (owner, evidence(piece, &packet[..len])) {
                 (Some(owner), Some(e)) => Some(self.reserve_fragments(endpoint, owner, &[e])?),
                 _ => None,
             };
-            let mut identification = None;
-            if plan.snapshot.clears_dont_fragment() {
-                // The whole packet leaves without DF, a non-atomic datagram
-                // that needs its own leased Identification.
+            let identification = if plan.snapshot.clears_dont_fragment() {
                 match self.lease_df_clear(now, &mut packet[..len]) {
-                    Ok(id) => identification = Some(u32::from(id)),
-                    Err(backpressure) => {
-                        if let Some(ticket) = ticket {
-                            self.ledger.cancel(ticket);
-                        }
-                        return Err(DatagramError::Backpressure(backpressure));
+                    Ok(id) => Some(u32::from(id)),
+                    Err(bp) => {
+                        if let Some(t) = ticket { self.ledger.cancel(t); }
+                        return Err(DatagramError::Backpressure(bp));
                     }
                 }
-            }
+            } else {
+                None
+            };
             self.now = self.now.max(now);
             let outcome = submit(egress, &packet[..len]);
-            let mut report = self.finish_single(now, ticket, outcome, len)?;
-            report.identification = identification;
+            let mut report = DatagramReport {
+                ip_len: len, fragments: 1, submitted: 0, possibly_submitted: 0,
+                terminal: None, identification, probe: None,
+            };
+            self.record_outcome(now, ticket, outcome, &mut report);
+            if report.submitted + report.possibly_submitted == 0 {
+                if let Some(t) = ticket { self.ledger.cancel(t); }
+                return Err(DatagramError::NotSubmitted(outcome));
+            }
             return Ok(report);
         };
         if size > packet.len() {
             return Err(Error::Capacity.into());
         }
-        // Everything fallible precedes the identifier lease: the plan must
-        // fit the fragment limit and the buffer before an identifier is spent.
-        let count =
-            self.plan_pieces(&self.plan_cutter(&plan, 0)?, plan.data_len, size, |_, _| ())?;
+        let count = self.plan_pieces(&self.plan_cutter(&plan, 0)?, plan.data_len, size, |_, _| ())?;
         if packet.len() < size + plan.data_len {
             return Err(Error::Capacity.into());
         }
         let identification = self
             .identifiers
-            .issue(
-                now,
-                plan.ip.source,
-                plan.ip.destination,
-                plan.protocol,
-                self.entropy.as_mut(),
-            )
+            .issue(now, plan.ip.source, plan.ip.destination, plan.protocol, self.entropy.as_mut())
             .map_err(DatagramError::Backpressure)?;
         let (scratch, data) = packet.split_at_mut(size);
         let data = &data[..plan.data_len];
-        // One independently sealable ticket per fragment, all reserved
-        // before the first submission.
         let mut tickets = alloc::vec::Vec::new();
         if let Some(owner) = owner {
             let mut records = alloc::vec::Vec::new();
-            records
-                .try_reserve_exact(count)
-                .map_err(|_| Error::Allocation)?;
-            tickets
-                .try_reserve_exact(count)
-                .map_err(|_| Error::Allocation)?;
+            records.try_reserve_exact(count).map_err(|_| Error::Allocation)?;
+            tickets.try_reserve_exact(count).map_err(|_| Error::Allocation)?;
             let mut failed = false;
             let cutter = self.plan_cutter(&plan, identification)?;
             self.plan_pieces(&cutter, plan.data_len, size, |_, piece| {
@@ -633,12 +492,10 @@ impl Host {
             }
             for e in &records {
                 match self.reserve_fragments(endpoint, owner, core::slice::from_ref(e)) {
-                    Ok(ticket) => tickets.push(ticket),
-                    Err(error) => {
-                        for ticket in tickets {
-                            self.ledger.cancel(ticket);
-                        }
-                        return Err(error.into());
+                    Ok(t) => tickets.push(t),
+                    Err(err) => {
+                        for t in tickets { self.ledger.cancel(t); }
+                        return Err(err.into());
                     }
                 }
             }
@@ -653,47 +510,22 @@ impl Host {
             identification: Some(identification),
             probe: None,
         };
-        let mut offset = 0;
-        let mut index = 0;
+        let (mut offset, mut index) = (0, 0);
         while offset < plan.data_len {
             let (len, outcome) = if index != 0 && !self.still_valid(&plan) {
-                // Authority changed: nothing more is sent under it.
                 (0, BackendOutcome::NotSubmitted)
             } else {
-                // Cut under the header plan of the route generation the
-                // transaction holds.
-                let cutter = self
-                    .plan_cutter(&plan, identification)
-                    .map_err(DatagramError::Host)?;
+                let cutter = self.plan_cutter(&plan, identification).map_err(DatagramError::Host)?;
                 let len = cutter.len(offset, size).map_err(DatagramError::Host)?;
                 let packet_len = cutter
                     .encode(scratch, offset, &data[offset..offset + len])
                     .map_err(DatagramError::Host)?;
                 if plan.snapshot.clears_dont_fragment() {
-                    // RFC 1191 section 6.6: DF clear on every packet of a
-                    // discovery-disabled route, source fragments included;
-                    // MF, the offset and the datagram's Identification stay.
                     clear_dont_fragment(&mut scratch[..packet_len]);
                 }
                 (len, submit(egress, &scratch[..packet_len]))
             };
-            let ticket = tickets.get(index).copied();
-            match outcome {
-                BackendOutcome::Submitted => {
-                    if let Some(ticket) = ticket {
-                        self.ledger.seal(ticket, now, false);
-                    }
-                    report.submitted += 1;
-                }
-                BackendOutcome::Unknown => {
-                    if let Some(ticket) = ticket {
-                        self.ledger.seal(ticket, now, true);
-                    }
-                    report.possibly_submitted += 1;
-                    report.terminal = Some(outcome);
-                }
-                _ => report.terminal = Some(outcome),
-            }
+            self.record_outcome(now, tickets.get(index).copied(), outcome, &mut report);
             index += 1;
             offset += len;
             if report.terminal.is_some() {
@@ -701,23 +533,13 @@ impl Host {
             }
         }
         let attempted_ok = report.submitted + report.possibly_submitted;
-        for &ticket in tickets.iter().skip(attempted_ok) {
-            self.ledger.cancel(ticket);
+        for &t in tickets.iter().skip(attempted_ok) {
+            self.ledger.cancel(t);
         }
         if attempted_ok != 0 && !plan.source_routed() {
-            // Fragmentation demand for the Echo adjunct on this path; a
-            // source-routed datagram did not take the path it probes.
-            self.adjunct_demand(
-                now,
-                plan.snapshot,
-                plan.ip,
-                plan.dscp,
-                report.ip_len as u32,
-            );
+            self.adjunct_demand(now, plan.snapshot, plan.ip, plan.dscp, report.ip_len as u32);
         }
         if attempted_ok == 0 {
-            // Nothing reached the link; the identifier stays leased (it may
-            // not be reissued early) and a retry uses a new one.
             return Err(DatagramError::NotSubmitted(
                 report.terminal.unwrap_or(BackendOutcome::NotSubmitted),
             ));
@@ -725,97 +547,48 @@ impl Host {
         Ok(report)
     }
 
-    /// Clear DF on one atomically encoded IPv4 packet (DF set, Identification 0) and give it an Identification leased for its (source, final destination, protocol) tuple, recomputing the header checksum.
+    /// Clear DF on an atomic IPv4 packet, lease an Identification, and recompute the header checksum.
     pub fn lease_df_clear(
         &mut self,
         now: Instant,
         ip: &mut [u8],
     ) -> Result<u16, IdentifierBackpressure> {
-        let Ok(destination) = ntcp_ip::final_destination(ip) else {
+        let Ok(dst) = ntcp_ip::final_destination(ip) else {
             return Err(IdentifierBackpressure::Unavailable);
         };
-        let source = IpAddr::V4(core::net::Ipv4Addr::new(ip[12], ip[13], ip[14], ip[15]));
-        let destination = IpAddr::V4(destination);
-        let mut identification = 0;
+        let src = IpAddr::V4(core::net::Ipv4Addr::new(ip[12], ip[13], ip[14], ip[15]));
+        let mut id = 0;
         for _ in 0..2 {
-            identification = self.lease_identification(now, source, destination, ip[9])? as u16;
-            if identification != 0 {
+            id = self.lease_identification(now, src, IpAddr::V4(dst), ip[9])? as u16;
+            if id != 0 {
                 break;
             }
         }
-        if identification == 0 {
-            return Err(IdentifierBackpressure::Exhausted {
-                retry_at: now.saturating_add(1),
-            });
+        if id == 0 {
+            return Err(IdentifierBackpressure::Exhausted { retry_at: now.saturating_add(1) });
         }
-        ip[4..6].copy_from_slice(&identification.to_be_bytes());
+        ip[4..6].copy_from_slice(&id.to_be_bytes());
         clear_dont_fragment(ip);
-        Ok(identification)
+        Ok(id)
     }
 
-    /// The inverse of `lease_df_clear` for a held packet whose final bytes must no longer leave DF clear: an embedding rewrote it for a DF-clear submission that did not happen (the backend would block), and before its retry the owner re-enabled discovery on its path while its connection does not ask for IP_PMTUDISC_DONT.
+    /// Inverse of `lease_df_clear` for a held unfragmented IPv4 packet.
     pub fn restore_atomic_header(ip: &mut [u8]) -> bool {
         if ip.len() < ntcp_ip::IPV4_HEADER
             || ip[0] >> 4 != 4
             || ip[0] & 0x0f < 5
             || usize::from(ip[0] & 0x0f) * 4 > ip.len()
-            || ip[6] & 0x40 != 0
-            || ip[6] & 0x3f != 0
+            || ip[6] & 0x7f != 0
             || ip[7] != 0
         {
             return false;
         }
-        let header = usize::from(ip[0] & 0x0f) * 4;
         ip[4..6].fill(0);
         ip[6] |= 0x40;
-        ip[10..12].fill(0);
-        let checksum = ntcp_ip_common::checksum(&ip[..header]);
-        ip[10..12].copy_from_slice(&checksum.to_be_bytes());
+        rechecksum_ipv4(ip);
         true
     }
 
-    fn finish_single(
-        &mut self,
-        now: Instant,
-        ticket: Option<u64>,
-        outcome: BackendOutcome,
-        len: usize,
-    ) -> Result<DatagramReport, DatagramError> {
-        let mut report = DatagramReport {
-            ip_len: len,
-            fragments: 1,
-            submitted: 0,
-            possibly_submitted: 0,
-            terminal: None,
-            identification: None,
-            probe: None,
-        };
-        match outcome {
-            BackendOutcome::Submitted => {
-                if let Some(ticket) = ticket {
-                    self.ledger.seal(ticket, now, false);
-                }
-                report.submitted = 1;
-            }
-            BackendOutcome::Unknown => {
-                if let Some(ticket) = ticket {
-                    self.ledger.seal(ticket, now, true);
-                }
-                report.possibly_submitted = 1;
-                report.terminal = Some(outcome);
-            }
-            outcome => {
-                if let Some(ticket) = ticket {
-                    self.ledger.cancel(ticket);
-                }
-                return Err(DatagramError::NotSubmitted(outcome));
-            }
-        }
-        Ok(report)
-    }
-
-    // One ledger ticket for `evidence`, reclaiming dead generations once
-    // before backpressuring.
     fn reserve_fragments(
         &mut self,
         endpoint: Option<&ntcp::Endpoint>,
@@ -827,8 +600,8 @@ impl Host {
             host.ledger.reserve_group(index, evidence)
         };
         match (reserve(self), endpoint) {
-            (Err(Error::Capacity), Some(endpoint)) => {
-                self.maintain_ledger(endpoint);
+            (Err(Error::Capacity), Some(ep)) => {
+                self.maintain_ledger(ep);
                 reserve(self)
             }
             (result, _) => result,
@@ -836,12 +609,14 @@ impl Host {
     }
 }
 
-// Clear DF on one encoded IPv4 header, keeping MF, the fragment offset and
-// the Identification, and recompute the header checksum.
-pub(crate) fn clear_dont_fragment(ip: &mut [u8]) {
+fn rechecksum_ipv4(ip: &mut [u8]) {
     let header = usize::from(ip[0] & 0x0f) * 4;
-    ip[6] &= !0x40;
     ip[10..12].fill(0);
     let checksum = ntcp_ip_common::checksum(&ip[..header]);
     ip[10..12].copy_from_slice(&checksum.to_be_bytes());
+}
+
+pub(crate) fn clear_dont_fragment(ip: &mut [u8]) {
+    ip[6] &= !0x40;
+    rechecksum_ipv4(ip);
 }

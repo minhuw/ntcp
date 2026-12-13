@@ -1,25 +1,18 @@
-//! Probe-outcome reporting for Host UDP flows (RFC 4821 section 9: an application implementing PLPMTUD informs the stack about each probe's outcome as described in section 7.6).
+//! Probe-outcome reporting for Host UDP flows (RFC 4821 §§7.6, 9).
 
 use super::{Flow, Udp, UdpFlowId};
 use crate::{Administration, Error, Host};
 use ntcp::Instant;
 use ntcp_path::{DeliveryConfirmation, DeliveryEvidence, PathId, PathKey, PathSnapshot};
 
-/// What one flow's application learned from its own probes on one path
-/// incarnation (complete IP octets).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct UdpProbeBounds {
-    /// The path incarnation the bounds describe; None before any outcome.
     pub path: Option<PathId>,
-    /// Largest successfully probed size (search_low).
     pub confirmed: Option<u32>,
-    /// Upper bound after an isolated probe loss (search_high).
     pub upper: Option<u32>,
-    /// Retry suppression after a timeout failure.
     pub suppressed: Option<RetrySuppression>,
 }
 
-/// Probe-mode sends at or above `size` are refused before `until`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RetrySuppression {
     pub size: u32,
@@ -27,52 +20,33 @@ pub struct RetrySuppression {
 }
 
 impl UdpProbeBounds {
-    /// The bounds when they describe `path`, otherwise none.
     pub(crate) fn on(self, path: PathId) -> Self {
-        if self.path == Some(path) {
-            self
-        } else {
-            Self::default()
-        }
+        if self.path == Some(path) { self } else { Self::default() }
     }
 }
 
-/// RFC 4821 section 7.6 result categories an application reports.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum UdpProbeOutcome {
-    /// The probe was delivered (section 7.6.1).
     Success,
-    /// Only the probe was lost, without a timeout (section 7.6.2).
     IsolatedLoss,
-    /// The probe was lost and detected by a timeout (section 7.6.3).
     TimeoutFailure,
-    /// Other losses near the probe: no size information (section 7.6.2).
     Inconclusive,
 }
 
-/// Opaque, single-use handle for one definite Probe-mode submission.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ProbeReceipt {
     instance: u64,
     flow: UdpFlowId,
     index: usize,
-    // Crate-visible so Host tests can present altered copies.
     pub(crate) serial: u64,
     path: PathId,
     pub(crate) size: u32,
-    // Crate-visible so Host tests can check the expiry policy.
     pub(crate) expires_at: Instant,
 }
-
 impl ProbeReceipt {
-    /// Complete IP octets of the probe.
-    pub const fn size(&self) -> u32 {
-        self.size
-    }
+    pub const fn size(&self) -> u32 { self.size }
 }
 
-/// Owner-granted capability letting one flow generation's successful probe
-/// reports be offered to the shared path estimate.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct UdpSharedWriter {
     instance: u64,
@@ -80,51 +54,33 @@ pub struct UdpSharedWriter {
     serial: u64,
 }
 
-/// The shared half of a report, separate from the flow's local effect.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SharedOffer {
-    /// Not a Success, or reported without the shared-writer capability.
     NotOffered,
-    /// `confirm_delivery`'s disposition; only Raised changed shared state,
-    /// with provenance owner-trusted application evidence.
     Offered(DeliveryConfirmation),
-    /// The path service refused it (the path incarnation is no longer
-    /// valid); nothing shared changed.
     Refused(ntcp_path::Error),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct UdpProbeReport {
-    /// The flow's bounds after the outcome.
     pub bounds: UdpProbeBounds,
     pub shared: SharedOffer,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ProbeReportError {
-    /// Not a receipt this Host issued to this flow generation, or altered.
     Foreign,
-    /// Already reported, or reclaimed once it became unusable.
     Consumed,
-    /// Reported at or after its expiry; reclaimed.
     Expired,
-    /// The flow no longer sends on the probe's path incarnation; reclaimed.
     PathChanged,
-    /// A decrease or discovery-policy change followed the submission;
-    /// reclaimed.
     StaleRevision,
-    /// The presented shared-writer capability is not this flow's grant;
-    /// nothing changed and the receipt stays usable.
     Unauthorized,
     Host(Error),
 }
 impl From<Error> for ProbeReportError {
-    fn from(error: Error) -> Self {
-        Self::Host(error)
-    }
+    fn from(e: Error) -> Self { Self::Host(e) }
 }
 
-/// Host-retained state of one issued receipt.
 #[derive(Clone, Copy)]
 pub(super) struct Receipt {
     serial: u64,
@@ -136,10 +92,7 @@ pub(super) struct Receipt {
     submitted_at: Instant,
     expires_at: Instant,
 }
-
 impl Receipt {
-    // Whether a report could still be accepted against `live`, the flow's
-    // current path at `now`.
     fn usable(&self, now: Instant, live: PathSnapshot) -> bool {
         now < self.expires_at
             && live.path() == self.path
@@ -151,141 +104,67 @@ impl Receipt {
 
 impl Udp {
     fn receipt_range(&self, slot: usize) -> core::ops::Range<usize> {
-        let depth = self.limits.probe_receipts;
-        slot * depth..(slot + 1) * depth
+        let d = self.limits.probe_receipts;
+        slot * d..(slot + 1) * d
     }
     pub(super) fn clear_receipts(&mut self, slot: usize) {
-        let range = self.receipt_range(slot);
-        self.receipts[range].fill(None);
+        let r = self.receipt_range(slot);
+        self.receipts[r].fill(None);
     }
 }
 
 impl Host {
-    /// The flow's connectionless effective size on `snapshot`'s path under
-    /// its probe bounds: min(shared ordinary budget, upper bound,
-    /// max(connectionless initial, adjunct-confirmed, flow-confirmed)).
-    pub(super) fn flow_size(
-        &self,
-        snapshot: PathSnapshot,
-        bounds: UdpProbeBounds,
-    ) -> Result<u32, Error> {
+    pub(super) fn flow_size(&self, snapshot: PathSnapshot, bounds: UdpProbeBounds) -> Result<u32, Error> {
         let shared = self.connectionless_size(snapshot)?;
         let budget = snapshot.ip_packet_budget()?;
-        let raised = bounds
-            .confirmed
-            .map_or(shared, |c| shared.max(c.min(budget)));
+        let raised = bounds.confirmed.map_or(shared, |c| shared.max(c.min(budget)));
         Ok(bounds.upper.map_or(raised, |u| raised.min(u)))
     }
 
-    /// One flow's usable datagram size on `snapshot`'s path (administration
-    /// reporting).
-    pub(crate) fn udp_flow_size(
-        &self,
-        id: UdpFlowId,
-        snapshot: PathSnapshot,
-    ) -> Result<u32, Error> {
+    pub(crate) fn udp_flow_size(&self, id: UdpFlowId, snapshot: PathSnapshot) -> Result<u32, Error> {
         let flow = self.udp.flow(id)?;
         self.flow_size(snapshot, flow.bounds.on(snapshot.path()))
     }
 
-    // Reserve one receipt entry for a Probe-mode submission on `live`,
-    // reclaiming the flow's expired and stale ones first.
-    pub(super) fn reserve_receipt(
-        &mut self,
-        id: UdpFlowId,
-        now: Instant,
-        live: PathSnapshot,
-    ) -> Result<usize, crate::DatagramError> {
-        self.udp
-            .receipt_serial
-            .checked_add(1)
-            .ok_or(Error::Capacity)?;
-        let range = self.udp.receipt_range(id.slot);
+    pub(super) fn reserve_receipt(&mut self, id: UdpFlowId, now: Instant, live: PathSnapshot) -> Result<usize, crate::DatagramError> {
+        self.udp.receipt_serial.checked_add(1).ok_or(Error::Capacity)?;
         let mut free = None;
-        for index in range {
+        for index in self.udp.receipt_range(id.slot) {
             let entry = &mut self.udp.receipts[index];
-            if entry.is_some_and(|r| !r.usable(now, live)) {
-                *entry = None;
-            }
-            if entry.is_none() && free.is_none() {
-                free = Some(index);
-            }
+            if entry.is_some_and(|r| !r.usable(now, live)) { *entry = None; }
+            if entry.is_none() && free.is_none() { free = Some(index); }
         }
         free.ok_or(crate::DatagramError::ReceiptsExhausted)
     }
 
-    // Record the definite submission in the reserved entry.
-    pub(super) fn issue_receipt(
-        &mut self,
-        id: UdpFlowId,
-        index: usize,
-        snapshot: PathSnapshot,
-        size: u32,
-        now: Instant,
-    ) -> ProbeReceipt {
-        // Checked when the entry was reserved, within the same call.
+    pub(super) fn issue_receipt(&mut self, id: UdpFlowId, index: usize, snapshot: PathSnapshot, size: u32, now: Instant) -> ProbeReceipt {
         self.udp.receipt_serial += 1;
         let serial = self.udp.receipt_serial;
         let expires_at = now.saturating_add(self.ledger.feedback_horizon());
         self.udp.receipts[index] = Some(Receipt {
-            serial,
-            path: snapshot.path(),
-            key: snapshot.key(),
-            negative_revision: snapshot.negative_revision(),
-            discovery_revision: snapshot.discovery_revision(),
-            size,
-            submitted_at: now,
-            expires_at,
+            serial, path: snapshot.path(), key: snapshot.key(),
+            negative_revision: snapshot.negative_revision(), discovery_revision: snapshot.discovery_revision(),
+            size, submitted_at: now, expires_at,
         });
-        ProbeReceipt {
-            instance: self.instance,
-            flow: id,
-            index,
-            serial,
-            path: snapshot.path(),
-            size,
-            expires_at,
-        }
+        ProbeReceipt { instance: self.instance, flow: id, index, serial, path: snapshot.path(), size, expires_at }
     }
 
-    /// Owner entrypoint: let flow `id` (this generation only) offer its
-    /// successful probe reports to the shared path estimate. Replaces any
-    /// earlier grant to the flow.
-    pub fn udp_grant_shared_writer(
-        &mut self,
-        capability: &Administration,
-        id: UdpFlowId,
-    ) -> Result<UdpSharedWriter, Error> {
-        self.authorize(capability)?;
+    pub fn udp_grant_shared_writer(&mut self, cap: &Administration, id: UdpFlowId) -> Result<UdpSharedWriter, Error> {
+        self.authorize(cap)?;
         self.udp.flow(id)?;
-        let serial = self
-            .udp
-            .writer_serial
-            .checked_add(1)
-            .ok_or(Error::Capacity)?;
+        let serial = self.udp.writer_serial.checked_add(1).ok_or(Error::Capacity)?;
         self.udp.writer_serial = serial;
         self.udp.slots[id.slot].flow.as_mut().unwrap().writer = Some(serial);
-        Ok(UdpSharedWriter {
-            instance: self.instance,
-            flow: id,
-            serial,
-        })
+        Ok(UdpSharedWriter { instance: self.instance, flow: id, serial })
     }
 
-    /// Owner entrypoint: withdraw the flow's shared-writer grant; every
-    /// capability issued for it stops working.
-    pub fn udp_revoke_shared_writer(
-        &mut self,
-        capability: &Administration,
-        id: UdpFlowId,
-    ) -> Result<(), Error> {
-        self.authorize(capability)?;
+    pub fn udp_revoke_shared_writer(&mut self, cap: &Administration, id: UdpFlowId) -> Result<(), Error> {
+        self.authorize(cap)?;
         self.udp.flow(id)?;
         self.udp.slots[id.slot].flow.as_mut().unwrap().writer = None;
         Ok(())
     }
 
-    /// Report the outcome of the probe `receipt` names (RFC 4821 sections 7.6 and 9), consuming it.
     //= https://www.rfc-editor.org/rfc/rfc4821#section-2
     //= reason=PathService is the IP-layer path information cache shared by the Host's packetization protocols. TCP runs its own PLPMTUD, reads the cache through Host::service_changes budget application and updates it with correlated PTBs and with probe-confirmed sizes (a definitely submitted, unfragmented probe selected after the hold whose span the peer acknowledged, published through PathService::confirm_delivery). A correlated TCP report about the connection's current path at or above its proven delivery lowers the cache at once when lower and otherwise restarts its hold; one below proven delivery is deferred whatever the connection's loss-inferred estimate and changes nothing shared until that exact report's quoted-data timeout applies it, when the larger of the Host estimate and the report's own policy-derived size is published; cumulative progress past the quoted data refutes it. The report's derived size never depends on the connection's estimate: a legacy IPv4 report without a Next-Hop MTU is corrected against the Host's shared path estimate, RFC 1191 section 5's current PMTU estimate, never the connection's estimate. Loss-inferred decreases stay connection-local. Host UDP flows read MMS_S and the payload limit (Host::udp_path_limits, Host::udp_path_change), and their source fragments are sized from the shared ordinary budget; they lower the cache only through correlated PTBs quoting their datagrams or fragments. The Host-owned ICMP Echo adjunct is a Host-trusted writer: the forward delivery an exact, timely Echo Reply certifies for a definitely submitted, unfragmented probe is offered to PathService::confirm_delivery under its revision, hold and first-hop rules (4821-183). T13's Probe mode (Host::udp_send_datagram with UdpSendMode::Probe) lets a datagram application send its own probes above the estimate up to the first-hop MTU, unfragmented with IPv4 DF; a probe submission writes nothing shared. Host::udp_report_probe takes the application's outcome for each definitely submitted probe (4821-160): an ordinary flow's report changes only its own search state, whose bounds size that flow's fragments, and an application updates the shared cache only with authority granted by the Host owner (4821-195): a Success reported with the owner-granted, flow-scoped UdpSharedWriter is offered to PathService::confirm_delivery_as under the same revision, hold and first-hop rules and recorded as owner-trusted application evidence. The integration/rfc_host probe-report case reports outcomes observed by a real receiver (4821-160). Each packetization protocol therefore has its own PLPMTUD and the means to access and update the shared cache: TCP directly, a datagram application through Host UDP Probe mode and Host::udp_report_probe (shared writes only with the owner's grant) and the Host's IP fragmentation through its Echo adjunct; dual-family Host tests in crates/stacks/ntcp-host/src/tests/probe_receipts.rs show an ordinary flow's report changing only its own bounds and an owner-granted Success reaching PathService with its separately reported result.
     //# Most of the difficulty in implementing PLPMTUD arises because it needs to be implemented in several different places within a single node. In general, each Packetization Protocol needs to have its own implementation of PLPMTUD. Furthermore, the natural mechanism to share Path MTU information between concurrent or subsequent connections is a path information cache in the IP layer. The various Packetization Protocols need to have the means to access and update the shared cache in the IP layer. This memo describes PLPMTUD in terms of its primary subsystems without fully describing how they are assembled into a complete implementation.
@@ -301,78 +180,47 @@ impl Host {
         writer: Option<&UdpSharedWriter>,
     ) -> Result<UdpProbeReport, ProbeReportError> {
         let flow: Flow = self.udp.flow(id)?;
-        if receipt.instance != self.instance
-            || receipt.flow != id
-            || !self.udp.receipt_range(id.slot).contains(&receipt.index)
-        {
+        if receipt.instance != self.instance || receipt.flow != id || !self.udp.receipt_range(id.slot).contains(&receipt.index) {
             return Err(ProbeReportError::Foreign);
         }
-        let Some(retained) =
-            self.udp.receipts[receipt.index].filter(|r| r.serial == receipt.serial)
-        else {
+        let Some(ret) = self.udp.receipts[receipt.index].filter(|r| r.serial == receipt.serial) else {
             return Err(ProbeReportError::Consumed);
         };
-        if retained.path != receipt.path
-            || retained.size != receipt.size
-            || retained.expires_at != receipt.expires_at
-        {
+        if (ret.path, ret.size, ret.expires_at) != (receipt.path, receipt.size, receipt.expires_at) {
             return Err(ProbeReportError::Foreign);
         }
-        if writer.is_some_and(|w| {
-            w.instance != self.instance || w.flow != id || flow.writer != Some(w.serial)
-        }) {
+        if writer.is_some_and(|w| w.instance != self.instance || w.flow != id || flow.writer != Some(w.serial)) {
             return Err(ProbeReportError::Unauthorized);
         }
-        let live = self.paths.path_snapshot(retained.path).ok();
-        let bound = flow
-            .path
-            .is_some_and(|p| p.snapshot.path() == retained.path)
+        let live = self.paths.path_snapshot(ret.path).ok();
+        let bound = flow.path.is_some_and(|p| p.snapshot.path() == ret.path)
             && live.is_some_and(|l| l.status() == ntcp_path::PathStatus::Valid);
-        let rejection = if now >= retained.expires_at {
-            Some(ProbeReportError::Expired)
-        } else if !bound || live.is_none_or(|l| l.key() != retained.key) {
-            Some(ProbeReportError::PathChanged)
-        } else if live.is_none_or(|l| !retained.usable(now, l)) {
-            Some(ProbeReportError::StaleRevision)
-        } else {
-            None
-        };
-        // Consumed exactly once; an unusable receipt is reclaimed.
+        let rejection = if now >= ret.expires_at { Some(ProbeReportError::Expired) }
+            else if !bound || live.is_none_or(|l| l.key() != ret.key) { Some(ProbeReportError::PathChanged) }
+            else if live.is_none_or(|l| !ret.usable(now, l)) { Some(ProbeReportError::StaleRevision) }
+            else { None };
         self.udp.receipts[receipt.index] = None;
-        if let Some(rejection) = rejection {
-            return Err(rejection);
-        }
+        if let Some(rej) = rejection { return Err(rej); }
         self.now = self.now.max(now);
-        let ipv4 = retained.key.destination().address().is_ipv4();
-        let floor = if ipv4 { 68 } else { 1280 };
-        let size = retained.size;
-        let mut bounds = flow.bounds.on(retained.path);
-        bounds.path = Some(retained.path);
+        let floor = if ret.key.destination().address().is_ipv4() { 68 } else { 1280 };
+        let size = ret.size;
+        let mut bounds = flow.bounds.on(ret.path);
+        bounds.path = Some(ret.path);
         match outcome {
             UdpProbeOutcome::Success => {
                 bounds.confirmed = Some(bounds.confirmed.map_or(size, |c| c.max(size)));
-                // Newer delivery evidence supersedes a smaller upper bound
-                // and any suppression at or below the delivered size.
                 bounds.upper = bounds.upper.filter(|&u| u >= size);
                 bounds.suppressed = bounds.suppressed.filter(|s| s.size > size);
             }
             UdpProbeOutcome::IsolatedLoss => {
-                let upper = (size - 1).max(floor);
-                let upper = bounds.upper.map_or(upper, |u| u.min(upper));
-                bounds.upper = Some(upper);
-                // search_low never exceeds search_high.
-                bounds.confirmed = bounds.confirmed.map(|c| c.min(upper));
+                let u = bounds.upper.map_or((size - 1).max(floor), |u| u.min((size - 1).max(floor)));
+                bounds.upper = Some(u);
+                bounds.confirmed = bounds.confirmed.map(|c| c.min(u));
             }
             UdpProbeOutcome::TimeoutFailure => {
                 bounds.suppressed = Some(match bounds.suppressed {
-                    Some(s) if now < s.until => RetrySuppression {
-                        size: s.size.min(size),
-                        until: s.until.max(retained.expires_at),
-                    },
-                    _ => RetrySuppression {
-                        size,
-                        until: retained.expires_at,
-                    },
+                    Some(s) if now < s.until => RetrySuppression { size: s.size.min(size), until: s.until.max(ret.expires_at) },
+                    _ => RetrySuppression { size, until: ret.expires_at },
                 });
             }
             UdpProbeOutcome::Inconclusive => {}
@@ -380,15 +228,10 @@ impl Host {
         self.udp.slots[id.slot].flow.as_mut().unwrap().bounds = bounds;
         let shared = match (outcome, writer) {
             (UdpProbeOutcome::Success, Some(_)) => match self.paths.confirm_delivery_as(
-                retained.path,
-                size,
-                retained.negative_revision,
-                retained.submitted_at,
-                now,
-                DeliveryEvidence::OwnerTrustedApplication,
+                ret.path, size, ret.negative_revision, ret.submitted_at, now, DeliveryEvidence::OwnerTrustedApplication,
             ) {
-                Ok(disposition) => SharedOffer::Offered(disposition),
-                Err(error) => SharedOffer::Refused(error),
+                Ok(d) => SharedOffer::Offered(d),
+                Err(e) => SharedOffer::Refused(e),
             },
             _ => SharedOffer::NotOffered,
         };

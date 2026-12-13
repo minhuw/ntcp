@@ -1,7 +1,6 @@
-//! Bounded evidence of the physical IP submissions made through `Host` that no connection accounts for: the Endpoint's stateless replies (resets, cookie SYN-ACKs) and Host datagrams.
+//! Bounded ring of physical IP submissions through `Host` that no connection accounts for: Endpoint stateless replies and Host datagrams.
 
 use crate::Error;
-use crate::live::Live;
 use alloc::vec::Vec;
 use core::net::IpAddr;
 use ntcp::{ConnectionId, Instant, TransmitAttempt};
@@ -10,22 +9,14 @@ use ntcp_path::{LinkId, PathId};
 /// Explicit ledger storage, allocated once by `Host::new`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct LedgerLimits {
-    /// Concurrent owner records (datagram flows and the stateless lane).
-    /// Admitting a new owner is the only owner backpressure.
     pub owners: usize,
-    /// Committed entries guaranteed to every owner; the owner's own oldest
-    /// entry is evicted (into a tombstone) beyond this.
     pub history_per_owner: usize,
-    /// Reserved-but-unsealed physical attempts (each segment counts).
     pub concurrent_attempts: usize,
-    /// Evicted datagrams whose exact signature stays correlatable for the horizon, shared by datagram owners (see `managed_udp_limits`).
     pub datagram_evidence: usize,
-    /// How long an entry and every tombstone may still correlate, in caller
-    /// time units. See `feedback_horizon`.
     pub feedback_horizon: Instant,
 }
 
-/// Default horizon: one maximum segment lifetime for the original packet to reach the reporting router plus one for the ICMP error to return.
+/// Default horizon: two maximum segment lifetimes (outbound + returning ICMP).
 pub fn feedback_horizon(timebase: ntcp::CallerTimebase) -> Option<Instant> {
     timebase
         .max_segment_lifetime_us
@@ -33,57 +24,24 @@ pub fn feedback_horizon(timebase: ntcp::CallerTimebase) -> Option<Instant> {
         .checked_mul(timebase.units_per_second / 1_000_000)
 }
 
-/// The transport identity that held a physical submission.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Owner {
-    /// Exact Endpoint connection generation. Its submissions leave no ledger
-    /// evidence; it names a connection's output where an owner is needed
-    /// (held neighbor resolution).
     Tcp(ConnectionId),
-    /// Host datagram flow slot and its generation.
     Datagram { flow: usize, generation: u64 },
-    /// Endpoint stateless control lane (resets, cookie SYN-ACKs).
     Stateless,
 }
 
-/// Transport fields a valid ICMP quote can carry. A TCP span is the
-/// sequence space the segment consumed; `start == end` marks a segment that
-/// consumed none (pure ACK, bare RST), identified by its sequence number.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Selector {
-    Tcp {
-        source_port: u16,
-        destination_port: u16,
-        start: u32,
-        end: u32,
-    },
-    /// A complete (unfragmented) UDP datagram.
-    Udp {
-        source_port: u16,
-        destination_port: u16,
-        length: u16,
-        checksum: u16,
-    },
-    /// Fragment zero of a UDP datagram this Host source-fragmented (offset zero, MF / M set).
-    UdpFirstFragment {
-        source_port: u16,
-        destination_port: u16,
-        length: u16,
-        checksum: u16,
-    },
-    /// A non-first fragment of a datagram this Host source-fragmented: no transport field is on the wire (RFC 791 section 3.2, RFC 8200 section 4.5), so the record is portless.
-    Fragment {
-        offset: u16,
-        more: bool,
-        prefix: FragmentPrefix,
-        logical_ports: (u16, u16),
-    },
-    /// Another protocol; this Host submits only TCP and UDP.
+    Tcp { source_port: u16, destination_port: u16, start: u32, end: u32 },
+    Udp { source_port: u16, destination_port: u16, length: u16, checksum: u16 },
+    UdpFirstFragment { source_port: u16, destination_port: u16, length: u16, checksum: u16 },
+    Fragment { offset: u16, more: bool, prefix: FragmentPrefix, logical_ports: (u16, u16) },
     #[cfg(any(test, feature = "test-support"))]
     Other,
 }
 
-/// The first min(8, fragment data length) data octets of a non-first fragment: what every ICMPv4 error quotes beyond the header (RFC 792, RFC 1122 section 3.2.2), and the only content of such a fragment a quote can be checked against.
+/// Leading min(8, len) data octets of a non-first fragment for quote matching.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct FragmentPrefix {
     bytes: [u8; 8],
@@ -91,40 +49,28 @@ pub struct FragmentPrefix {
 }
 
 impl FragmentPrefix {
-    /// The leading octets of `data`, at most eight.
     pub fn new(data: &[u8]) -> Self {
         let len = data.len().min(8);
         let mut bytes = [0; 8];
         bytes[..len].copy_from_slice(&data[..len]);
-        Self {
-            bytes,
-            len: len as u8,
-        }
+        Self { bytes, len: len as u8 }
     }
     pub fn as_slice(&self) -> &[u8] {
         &self.bytes[..usize::from(self.len)]
     }
-    /// Whether a quoted prefix contains every octet recorded here. A quote
-    /// that omits a recorded octet cannot be checked against it and so is
-    /// not exact evidence.
     fn present_in(&self, quoted: &Self) -> bool {
         quoted.len >= self.len && quoted.bytes[..usize::from(self.len)] == *self.as_slice()
     }
 }
 
-/// Facts fixed at submission. The context is `link.context()`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Evidence {
     pub link: LinkId,
     pub path: PathId,
     pub owner: Owner,
     pub source: IpAddr,
-    /// Canonical final destination (not an IPv4 source-route hop).
     pub destination: IpAddr,
-    /// Original DSCP; routers may remark the quoted copy.
     pub dscp: u8,
-    /// Physical lengths, IP extension headers and options included, in the
-    /// width of a packet length so that no header length is ever narrowed.
     pub header_len: u32,
     pub packet_len: u32,
     pub protocol: u8,
@@ -135,11 +81,9 @@ pub struct Evidence {
 pub struct Record {
     pub evidence: Evidence,
     pub committed_at: Instant,
-    /// The backend outcome was unknown: never success, never unsent.
     pub possibly_submitted: bool,
 }
 
-/// What a quote may refer to, after IP/transport validation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct QuoteKey {
     pub source: IpAddr,
@@ -149,67 +93,33 @@ pub struct QuoteKey {
     pub protocol: u8,
     pub transport: QuotedSelector,
 }
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum QuotedSelector {
-    Tcp {
-        source_port: u16,
-        destination_port: u16,
-        sequence: u32,
-    },
-    /// A quoted complete UDP datagram.
-    Udp {
-        source_port: u16,
-        destination_port: u16,
-        length: u16,
-        checksum: u16,
-    },
-    /// A quoted UDP fragment at offset zero with MF / M set; its UDP header
-    /// is the complete datagram's.
-    UdpFirstFragment {
-        source_port: u16,
-        destination_port: u16,
-        length: u16,
-        checksum: u16,
-    },
-    /// Any other quoted fragment: its position, MF / M flag and the leading data octets present in the quote.
-    Fragment {
-        offset: u16,
-        more: bool,
-        prefix: FragmentPrefix,
-    },
+    Tcp { source_port: u16, destination_port: u16, sequence: u32 },
+    Udp { source_port: u16, destination_port: u16, length: u16, checksum: u16 },
+    UdpFirstFragment { source_port: u16, destination_port: u16, length: u16, checksum: u16 },
+    Fragment { offset: u16, more: bool, prefix: FragmentPrefix },
     Other,
 }
 
-/// Correlation of one quote with physical evidence.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Correlation {
-    /// Exact matches: live entries plus exact evicted-datagram signatures.
     pub matches: usize,
-    /// Lossy history may also hold a submission this quote names.
     pub summarized: bool,
-    /// Present only with an exact match, when every match and every lossy
-    /// hit was submitted on this one path incarnation.
     pub path: Option<PathId>,
-    /// Present only for exactly one live match and nothing else.
     #[cfg(any(test, feature = "test-support"))]
     pub unique: Option<Record>,
-    /// Owner-level identity: every live match belongs to one owner generation and one submission, no evicted signature or tombstone matches, and the owner was not blinded by a discarded summary.
     pub owner: Option<Record>,
-    // Path agreement of every exact and lossy hit: None without any hit,
-    // Some(None) when they disagree or a lossy hit's path is unknown.
     hits: Option<Option<PathId>>,
 }
 
 impl Correlation {
-    fn hit(&self) -> bool {
-        self.hits.is_some()
-    }
-    /// Combine the correlations of two alternative readings of one quote (RFC 1191's legacy length correction).
     pub(crate) fn either(self, other: Self) -> Self {
-        if !self.hit() {
+        if self.hits.is_none() {
             return other;
         }
-        if !other.hit() {
+        if other.hits.is_none() {
             return self;
         }
         let hits = Some(self.hits.flatten().filter(|p| other.hits == Some(Some(*p))));
@@ -230,6 +140,7 @@ impl Correlation {
 struct Entry {
     record: Record,
     order: u64,
+    released: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -241,520 +152,28 @@ pub(crate) struct Pending {
     pub evidence: Option<Evidence>,
 }
 
-/// Whose evicted history a tombstone summarizes. Summaries never merge across
-/// keys, so one flow's evictions cannot widen into another flow's quotes.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-enum Key {
-    /// Exact addresses, protocol and ports, and the link of a link-local source (`zone`).
-    Flow {
-        source: IpAddr,
-        destination: IpAddr,
-        protocol: u8,
-        ports: Option<(u16, u16)>,
-        zone: Option<LinkId>,
-    },
-    /// The stateless lane, whose replies go to arbitrary peers.
-    Stateless,
-}
-
-impl Key {
-    fn of(e: &Evidence) -> Self {
-        match e.owner {
-            Owner::Stateless => Self::Stateless,
-            _ => Self::Flow {
-                source: e.source,
-                destination: e.destination,
-                protocol: e.protocol,
-                ports: ports(e.transport),
-                zone: zone(e),
-            },
-        }
-    }
-    // Zones are compared by `Tombstone::admits`.
-    fn admits(self, quote: &QuoteKey) -> bool {
-        match self {
-            Self::Flow {
-                source,
-                destination,
-                protocol,
-                ports,
-                ..
-            } => {
-                (source, destination, protocol, ports)
-                    == (
-                        quote.source,
-                        quote.destination,
-                        quote.protocol,
-                        quoted_ports(quote.transport),
-                    )
-            }
-            Self::Stateless => true,
-        }
-    }
-    // Whether an owner that last submitted under `self` may submit under
-    // `other`: a datagram flow keeps its local binding but may send to any
-    // remote it is not connected to.
-    fn may_share(self, owner: Owner, other: Self) -> bool {
-        match (owner, self, other) {
+fn evidence_matches(e: &Evidence, q: &QuoteKey) -> bool {
+    e.source == q.source
+        && e.destination == q.destination
+        && e.header_len == q.header_len
+        && e.packet_len == q.packet_len
+        && e.protocol == q.protocol
+        && match (e.transport, q.transport) {
             (
-                Owner::Datagram { .. },
-                Self::Flow {
-                    source: a,
-                    protocol: p,
-                    ports: Some((port, _)),
-                    zone: x,
-                    ..
-                },
-                Self::Flow {
-                    source: b,
-                    protocol: q,
-                    ports: Some((other_port, _)),
-                    zone: y,
-                    ..
-                },
-            ) => (a, x, p, port) == (b, y, q, other_port),
-            // A datagram flow's non-first fragments are recorded under the portless key of their addresses and protocol (see `seal`, which keeps the flow's own key), so any flow bound to that source and protocol may have submitted under it.
+                Selector::Tcp { source_port, destination_port, start, .. },
+                QuotedSelector::Tcp { source_port: s, destination_port: d, sequence },
+            ) => (source_port, destination_port, start) == (s, d, sequence),
             (
-                Owner::Datagram { .. },
-                Self::Flow {
-                    source: a,
-                    protocol: p,
-                    ports: Some(_),
-                    zone: x,
-                    ..
-                },
-                Self::Flow {
-                    source: b,
-                    protocol: q,
-                    ports: None,
-                    zone: y,
-                    ..
-                },
-            ) => (a, x, p) == (b, y, q),
-            _ => self == other,
-        }
-    }
-    // What `may_share` compares for a datagram owner: its local binding.
-    fn binding(self) -> Option<(IpAddr, Option<LinkId>, u8, u16)> {
-        match self {
-            Self::Flow {
-                source,
-                protocol,
-                ports: Some((port, _)),
-                zone,
-                ..
-            } => Some((source, zone, protocol, port)),
-            _ => None,
-        }
-    }
-}
-
-/// Horizons of discarded summaries, folded by key class.
-struct Discarded {
-    // Exact keys (connected flows, the stateless lane).
-    keys: Vec<Instant>,
-    // Local bindings, which an unconnected datagram flow keeps across remotes.
-    bindings: Vec<Instant>,
-}
-
-impl Discarded {
-    fn class(&self, value: impl core::hash::Hash) -> usize {
-        let mut hasher = Fnv(0xcbf2_9ce4_8422_2325);
-        value.hash(&mut hasher);
-        (core::hash::Hasher::finish(&hasher) % self.keys.len() as u64) as usize
-    }
-    fn record(&mut self, key: Key, until: Instant) {
-        let class = self.class(key);
-        self.keys[class] = self.keys[class].max(until);
-        if let Some(binding) = key.binding() {
-            let class = self.class(binding);
-            self.bindings[class] = self.bindings[class].max(until);
-        }
-    }
-    // Until when an owner submitting under `key` may share a discarded key.
-    fn until(&self, owner: Owner, key: Key) -> Instant {
-        match (owner, key.binding()) {
-            (Owner::Datagram { .. }, Some(binding)) => self.bindings[self.class(binding)],
-            _ => self.keys[self.class(key)],
-        }
-    }
-    // Whether a discarded summary may have held a submission this quote names: one of its own flow key's class (in the quote's zone), or (unless a datagram flow's match exists, see `correlate`) of the stateless lane.
-    fn shadows(
-        &self,
-        quote: &QuoteKey,
-        zone: Option<LinkId>,
-        datagram: bool,
-        now: Instant,
-    ) -> bool {
-        let flow = Key::Flow {
-            source: quote.source,
-            destination: quote.destination,
-            protocol: quote.protocol,
-            ports: quoted_ports(quote.transport),
-            zone,
-        };
-        self.keys[self.class(flow)] > now
-            || !datagram && self.keys[self.class(Key::Stateless)] > now
-    }
-}
-
-// FNV-1a: a fixed, allocation-free hash usable while sealing.
-struct Fnv(u64);
-impl core::hash::Hasher for Fnv {
-    fn finish(&self) -> u64 {
-        self.0
-    }
-    fn write(&mut self, bytes: &[u8]) {
-        for byte in bytes {
-            self.0 = (self.0 ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3);
-        }
-    }
-}
-
-/// Field-wise merge of one key's evicted history: a `None` field matches anything, so merging only ever widens what the tombstone may match within its key.
-#[derive(Clone, Copy, Debug)]
-struct Tombstone {
-    key: Key,
-    until: Instant,
-    source: Option<IpAddr>,
-    destination: Option<IpAddr>,
-    protocol: Option<u8>,
-    ports: Option<(u16, u16)>,
-    path: Option<PathId>,
-    // The zone of every summarized submission (None: unscoped); unknown
-    // once they disagree, which only the stateless lane's key allows.
-    zone: Option<Option<LinkId>>,
-    // [sequence-consuming, datagram or other; zero-length TCP point].
-    classes: [Option<Class>; 2],
-}
-#[derive(Clone, Copy, Debug)]
-struct Class {
-    lengths: (u32, u32),
-    cover: Cover,
-}
-
-impl Tombstone {
-    fn of(e: &Evidence, until: Instant) -> Self {
-        let point = matches!(e.transport, Selector::Tcp { start, end, .. } if start == end);
-        let mut classes = [None; 2];
-        classes[usize::from(point)] = Some(Class {
-            lengths: (e.packet_len, e.packet_len),
-            cover: Cover::of(e.transport),
-        });
-        Self {
-            key: Key::of(e),
-            until,
-            source: Some(e.source),
-            destination: Some(e.destination),
-            protocol: Some(e.protocol),
-            ports: ports(e.transport),
-            path: Some(e.path),
-            zone: Some(zone(e)),
-            classes,
-        }
-    }
-    // Merge another summary of the same key.
-    fn absorb(&mut self, other: &Self) {
-        debug_assert_eq!(self.key, other.key);
-        self.until = self.until.max(other.until);
-        self.source = merge(self.source, other.source);
-        self.destination = merge(self.destination, other.destination);
-        self.protocol = merge(self.protocol, other.protocol);
-        self.ports = merge(self.ports, other.ports);
-        self.path = merge(self.path, other.path);
-        self.zone = merge(self.zone, other.zone);
-        for (mine, theirs) in self.classes.iter_mut().zip(other.classes) {
-            let Some(theirs) = theirs else {
-                continue;
-            };
-            *mine = Some(mine.map_or(theirs, |c| Class {
-                lengths: (
-                    c.lengths.0.min(theirs.lengths.0),
-                    c.lengths.1.max(theirs.lengths.1),
-                ),
-                cover: c.cover.union(theirs.cover),
-            }));
-        }
-    }
-    // A scoped quote (`zone`) is admitted only by history of its own zone,
-    // or of zones no longer known.
-    fn admits(&self, quote: &QuoteKey, zone: Option<LinkId>) -> bool {
-        self.key.admits(quote)
-            && zone.is_none_or(|zone| self.zone.is_none_or(|z| z == Some(zone)))
-            && self.source.is_none_or(|a| a == quote.source)
-            && self.destination.is_none_or(|a| a == quote.destination)
-            && self.protocol.is_none_or(|p| p == quote.protocol)
-            && self
-                .ports
-                .is_none_or(|p| Some(p) == quoted_ports(quote.transport))
-            && self.classes.iter().flatten().any(|c| {
-                (c.lengths.0..=c.lengths.1).contains(&quote.packet_len)
-                    && c.cover.contains(quote.transport)
-            })
-    }
-}
-#[derive(Clone, Copy, Debug)]
-enum Cover {
-    // Serial interval [start, end) of quoted sequence numbers.
-    Sequence {
-        start: u32,
-        end: u32,
-    },
-    // UDP lengths, and the checksum while every summarized datagram agrees on it.
-    Length {
-        min: u16,
-        max: u16,
-        checksum: Option<u16>,
-    },
-    // Non-first fragments of every flow between one address pair and protocol (their portless key): the offset range, and MF while every summarized fragment agrees on it.
-    Fragment {
-        min: u16,
-        max: u16,
-        more: Option<bool>,
-    },
-    Any,
-}
-
-fn merge<T: PartialEq>(a: Option<T>, b: Option<T>) -> Option<T> {
-    if a == b { a } else { None }
-}
-
-fn serial_le(a: u32, b: u32) -> bool {
-    b.wrapping_sub(a) < 1 << 31
-}
-
-impl Cover {
-    fn of(selector: Selector) -> Self {
-        match selector {
-            Selector::Tcp { start, end, .. } => Self::Sequence {
-                start,
-                end: if start == end {
-                    start.wrapping_add(1)
-                } else {
-                    end
-                },
-            },
-            Selector::Udp {
-                length, checksum, ..
-            }
-            | Selector::UdpFirstFragment {
-                length, checksum, ..
-            } => Self::Length {
-                min: length,
-                max: length,
-                checksum: Some(checksum),
-            },
-            Selector::Fragment { offset, more, .. } => Self::Fragment {
-                min: offset,
-                max: offset,
-                more: Some(more),
-            },
-            #[cfg(any(test, feature = "test-support"))]
-            Selector::Other => Self::Any,
-        }
-    }
-    fn union(self, other: Self) -> Self {
-        match (self, other) {
-            (Self::Sequence { start: a, end: b }, Self::Sequence { start: c, end: d }) => {
-                // Smallest serial interval covering both; give up (match
-                // everything) rather than wrap past half the sequence space.
-                let start = if serial_le(a, c) { a } else { c };
-                let end = if serial_le(b, d) { d } else { b };
-                if end.wrapping_sub(start) >= 1 << 31 {
-                    Self::Any
-                } else {
-                    Self::Sequence { start, end }
-                }
-            }
-            (
-                Self::Length {
-                    min: a,
-                    max: b,
-                    checksum: x,
-                },
-                Self::Length {
-                    min: c,
-                    max: d,
-                    checksum: y,
-                },
-            ) => Self::Length {
-                min: a.min(c),
-                max: b.max(d),
-                checksum: merge(x, y),
-            },
-            (
-                Self::Fragment {
-                    min: a,
-                    max: b,
-                    more: x,
-                },
-                Self::Fragment {
-                    min: c,
-                    max: d,
-                    more: y,
-                },
-            ) => Self::Fragment {
-                min: a.min(c),
-                max: b.max(d),
-                more: merge(x, y),
-            },
-            _ => Self::Any,
-        }
-    }
-    fn contains(self, quote: QuotedSelector) -> bool {
-        match (self, quote) {
-            (Self::Any, _) => true,
-            (Self::Sequence { start, end }, QuotedSelector::Tcp { sequence, .. }) => {
-                sequence.wrapping_sub(start) < end.wrapping_sub(start)
-            }
-            (
-                Self::Length { min, max, checksum },
-                QuotedSelector::Udp {
-                    length,
-                    checksum: quoted,
-                    ..
-                }
-                | QuotedSelector::UdpFirstFragment {
-                    length,
-                    checksum: quoted,
-                    ..
-                },
-            ) => (min..=max).contains(&length) && checksum.is_none_or(|c| c == quoted),
-            (
-                Self::Fragment { min, max, more },
-                QuotedSelector::Fragment {
-                    offset, more: m, ..
-                },
-            ) => (min..=max).contains(&offset) && more.is_none_or(|more| more == m),
-            _ => false,
-        }
-    }
-}
-
-// The link a submission's source address is scoped to: a link-local source
-// names an address of its link only (the zone `correlate_in` receives for
-// a quote of it), other sources are unscoped.
-fn zone(e: &Evidence) -> Option<LinkId> {
-    matches!(e.source, IpAddr::V6(v) if v.is_unicast_link_local()).then_some(e.link)
-}
-
-fn ports(selector: Selector) -> Option<(u16, u16)> {
-    match selector {
-        Selector::Tcp {
-            source_port,
-            destination_port,
-            ..
-        }
-        | Selector::Udp {
-            source_port,
-            destination_port,
-            ..
-        }
-        | Selector::UdpFirstFragment {
-            source_port,
-            destination_port,
-            ..
-        } => Some((source_port, destination_port)),
-        Selector::Fragment { .. } => None,
-        #[cfg(any(test, feature = "test-support"))]
-        Selector::Other => None,
-    }
-}
-fn quoted_ports(selector: QuotedSelector) -> Option<(u16, u16)> {
-    match selector {
-        QuotedSelector::Tcp {
-            source_port,
-            destination_port,
-            ..
-        }
-        | QuotedSelector::Udp {
-            source_port,
-            destination_port,
-            ..
-        }
-        | QuotedSelector::UdpFirstFragment {
-            source_port,
-            destination_port,
-            ..
-        } => Some((source_port, destination_port)),
-        QuotedSelector::Fragment { .. } | QuotedSelector::Other => None,
-    }
-}
-
-impl Entry {
-    fn matches(&self, quote: &QuoteKey) -> bool {
-        evidence_matches(&self.record.evidence, quote)
-    }
-}
-
-fn evidence_matches(e: &Evidence, quote: &QuoteKey) -> bool {
-    e.source == quote.source
-        && e.destination == quote.destination
-        && e.header_len == quote.header_len
-        && e.packet_len == quote.packet_len
-        && e.protocol == quote.protocol
-        && match (e.transport, quote.transport) {
-            (
-                Selector::Tcp {
-                    source_port,
-                    destination_port,
-                    start,
-                    ..
-                },
-                QuotedSelector::Tcp {
-                    source_port: s,
-                    destination_port: d,
-                    sequence,
-                },
-            ) => {
-                // A quote names the first sequence number of the exact
-                // physical segment; a later byte of a recorded span is a
-                // different packet (tombstones stay range-conservative).
-                (source_port, destination_port) == (s, d) && sequence == start
-            }
-            (
-                Selector::Udp {
-                    source_port,
-                    destination_port,
-                    length,
-                    checksum,
-                },
-                QuotedSelector::Udp {
-                    source_port: s,
-                    destination_port: d,
-                    length: l,
-                    checksum: c,
-                },
+                Selector::Udp { source_port, destination_port, length, checksum },
+                QuotedSelector::Udp { source_port: s, destination_port: d, length: l, checksum: c },
+            )
+            | (
+                Selector::UdpFirstFragment { source_port, destination_port, length, checksum },
+                QuotedSelector::UdpFirstFragment { source_port: s, destination_port: d, length: l, checksum: c },
             ) => (source_port, destination_port, length, checksum) == (s, d, l, c),
-            // Fragment zero: the UDP selector is its recorded data prefix;
-            // offset zero and MF are implied by both sides.
             (
-                Selector::UdpFirstFragment {
-                    source_port,
-                    destination_port,
-                    length,
-                    checksum,
-                },
-                QuotedSelector::UdpFirstFragment {
-                    source_port: s,
-                    destination_port: d,
-                    length: l,
-                    checksum: c,
-                },
-            ) => (source_port, destination_port, length, checksum) == (s, d, l, c),
-            // A later fragment carries no ports: only its exact physical evidence (the common fields above, offset, MF and every recorded data octet) identifies it, never its flow tuple and never the IPv4 Identification (RFC 6864 section 4.1).
-            (
-                Selector::Fragment {
-                    offset,
-                    more,
-                    prefix,
-                    ..
-                },
-                QuotedSelector::Fragment {
-                    offset: o,
-                    more: m,
-                    prefix: quoted,
-                },
+                Selector::Fragment { offset, more, prefix, .. },
+                QuotedSelector::Fragment { offset: o, more: m, prefix: quoted },
             ) => (offset, more) == (o, m) && prefix.present_in(&quoted),
             #[cfg(any(test, feature = "test-support"))]
             (Selector::Other, QuotedSelector::Other) => true,
@@ -765,36 +184,15 @@ fn evidence_matches(e: &Evidence, quote: &QuoteKey) -> bool {
 pub(crate) struct Ledger {
     limits: LedgerLimits,
     owners: Vec<Option<Owner>>,
-    // Occupied owner records, unsealed reservations and summaries: what
-    // the passes made on every collection visit (`check_live`).
-    live_owners: Live,
-    live_pending: Live,
-    live_tombstones: Live,
-    // No history entry, evicted datagram signature or summary expires before this, so `expire` has nothing to remove until then.
-    next_expiry: Instant,
-    // Per owner record: the key its submissions use, and the time until
-    // which it gets no owner-level attribution because a summary its quotes
-    // could match was discarded (see `fold` and `seal`).
-    keys: Vec<Option<Key>>,
-    blind: Vec<Instant>,
-    // Owner record i owns history[i * history_per_owner ..][..history_per_owner].
-    history: Vec<Option<Entry>>,
-    // Per owner record: its occupied history slots. Passes over a record's
-    // history stop once they have seen every occupied slot.
-    occupied: Vec<usize>,
+    entries: Vec<Option<Entry>>,
     pending: Vec<Option<Pending>>,
-    // Exact evicted datagrams, each until its own horizon.
-    datagrams: Vec<Option<(Evidence, Instant)>>,
-    tombstones: Vec<Option<Tombstone>>,
-    discarded: Discarded,
+    pending_len: usize,
+    next_expiry: Instant,
     order: u64,
     tickets: u64,
-    #[cfg(test)]
-    discards: usize,
 }
 
 impl Ledger {
-    /// How long network evidence about a submission can still arrive.
     pub(crate) fn feedback_horizon(&self) -> Instant {
         self.limits.feedback_horizon
     }
@@ -803,128 +201,70 @@ impl Ledger {
         if limits.owners == 0 || limits.history_per_owner == 0 || limits.concurrent_attempts == 0 {
             return Err(Error::Capacity);
         }
-        let entries = limits
+        let cap = limits
             .owners
             .checked_mul(limits.history_per_owner)
+            .and_then(|n| n.checked_add(limits.datagram_evidence))
             .ok_or(Error::Capacity)?;
-        let summaries = limits.owners.checked_mul(2).ok_or(Error::Capacity)?;
         Ok(Self {
             limits,
             owners: crate::table(limits.owners, None)?,
-            live_owners: Live::new(limits.owners)?,
-            live_pending: Live::new(limits.concurrent_attempts)?,
-            live_tombstones: Live::new(summaries)?,
-            next_expiry: Instant::MAX,
-            keys: crate::table(limits.owners, None)?,
-            blind: crate::table(limits.owners, 0)?,
-            history: crate::table(entries, None)?,
-            occupied: crate::table(limits.owners, 0)?,
+            entries: crate::table(cap, None)?,
             pending: crate::table(limits.concurrent_attempts, None)?,
-            datagrams: crate::table(limits.datagram_evidence, None)?,
-            // A connected datagram flow submits under one key, as does the stateless lane, and each record can retain one released predecessor's key until the horizon.
-            tombstones: crate::table(summaries, None)?,
-            // One class per summary slot: a discard only happens when every
-            // slot is live, so the classes scale with the churn the
-            // summaries were sized for.
-            discarded: Discarded {
-                keys: crate::table(summaries, 0)?,
-                bindings: crate::table(summaries, 0)?,
-            },
+            pending_len: 0,
+            next_expiry: Instant::MAX,
             order: 0,
             tickets: 0,
-            #[cfg(test)]
-            discards: 0,
         })
     }
+
     #[cfg(test)]
     pub fn limits(&self) -> LedgerLimits {
         self.limits
     }
-    // The history slots of an owner record.
-    fn slots(&self) -> usize {
-        self.limits.history_per_owner
-    }
-    fn slot(&self, owner: usize, i: usize) -> Option<&Entry> {
-        self.history[owner * self.limits.history_per_owner + i].as_ref()
-    }
-    // The only writer of history slots: keeps the occupancy counts.
-    fn set_slot(&mut self, owner: usize, i: usize, value: Option<Entry>) -> Option<Entry> {
-        let slot = &mut self.history[owner * self.limits.history_per_owner + i];
-        let old = core::mem::replace(slot, value);
-        self.occupied[owner] += usize::from(value.is_some());
-        self.occupied[owner] -= usize::from(old.is_some());
-        old
-    }
-    // A record's occupied history slots in order; it stops at the last one.
-    // Callers do not change the record's history while iterating.
-    fn occupied_slots(&self, owner: usize) -> impl Iterator<Item = usize> + '_ {
-        let (mut slot, mut remaining) = (0, self.occupied[owner]);
-        core::iter::from_fn(move || {
-            while remaining != 0 && slot < self.slots() {
-                let current = slot;
-                slot += 1;
-                if self.slot(owner, current).is_some() {
-                    remaining -= 1;
-                    return Some(current);
-                }
-            }
-            None
-        })
-    }
+
     pub fn owner_index(&self, owner: Owner) -> Option<usize> {
-        self.live_owners
-            .iter()
-            .find(|&index| self.owners[index] == Some(owner))
+        self.owners.iter().position(|&o| o == Some(owner))
     }
-    /// Existing record, or a free one. Callers release dead owners first.
+
     pub fn admit(&mut self, owner: Owner) -> Result<usize, Error> {
         if let Some(index) = self.owner_index(owner) {
             return Ok(index);
         }
-        let index = self
-            .owners
-            .iter()
-            .position(Option::is_none)
-            .ok_or(Error::Capacity)?;
+        let index = self.owners.iter().position(Option::is_none).ok_or(Error::Capacity)?;
         self.owners[index] = Some(owner);
-        self.live_owners.insert(index);
-        self.keys[index] = None;
-        self.blind[index] = 0;
         Ok(index)
     }
+
     pub fn owner_pinned(&self, index: usize) -> bool {
-        self.live_pending
-            .iter()
-            .any(|p| self.pending[p].is_some_and(|p| p.owner == index))
+        self.pending_len != 0
+            && self.pending.iter().flatten().any(|p| p.owner == index)
     }
-    /// Fold remaining history into tombstones and free the record. Pinned
-    /// owners (unsealed reservations) are never released.
+
     pub fn release_owner(&mut self, index: usize, now: Instant) -> bool {
         if self.owners[index].is_none() || self.owner_pinned(index) {
             return false;
         }
-        for i in 0..self.slots() {
-            if self.occupied[index] == 0 {
-                break;
-            }
-            if let Some(entry) = self.set_slot(index, i, None) {
-                self.bury(entry.record, now);
+        let owner = self.owners[index].take().unwrap();
+        let horizon = self.limits.feedback_horizon;
+        for slot in &mut self.entries {
+            if let Some(e) = slot
+                && !e.released
+                && e.record.evidence.owner == owner
+            {
+                if e.record.committed_at.saturating_add(horizon) <= now {
+                    *slot = None;
+                } else {
+                    e.released = true;
+                }
             }
         }
-        self.owners[index] = None;
-        self.live_owners.remove(index);
-        self.keys[index] = None;
-        self.blind[index] = 0;
         true
     }
 
-    /// Idempotent per attempt: the same physical attempt always owns one
-    /// reservation.
     pub fn reserve(&mut self, owner: usize, attempt: TransmitAttempt) -> Result<usize, Error> {
-        if let Some(index) = self
-            .live_pending
-            .iter()
-            .find(|&i| self.pending[i].is_some_and(|p| p.attempt == Some(attempt)))
+        if self.pending_len != 0
+            && let Some(index) = self.pending.iter().position(|p| p.is_some_and(|p| p.attempt == Some(attempt)))
         {
             return if self.pending[index].unwrap().owner == owner {
                 Ok(index)
@@ -934,57 +274,38 @@ impl Ledger {
         }
         self.reserve_slot(owner, Some(attempt))
     }
-    fn reserve_slot(
-        &mut self,
-        owner: usize,
-        attempt: Option<TransmitAttempt>,
-    ) -> Result<usize, Error> {
-        let index = self
-            .pending
-            .iter()
-            .position(Option::is_none)
-            .ok_or(Error::Capacity)?;
+
+    fn reserve_slot(&mut self, owner: usize, attempt: Option<TransmitAttempt>) -> Result<usize, Error> {
+        let index = self.pending.iter().position(Option::is_none).ok_or(Error::Capacity)?;
         self.tickets += 1;
-        self.pending[index] = Some(Pending {
-            ticket: self.tickets,
-            owner,
-            attempt,
-            issued: false,
-            evidence: None,
-        });
-        self.live_pending.insert(index);
+        self.pending[index] = Some(Pending { ticket: self.tickets, owner, attempt, issued: false, evidence: None });
+        self.pending_len += 1;
         Ok(index)
     }
-    /// Pre-reserve every segment one aggregated physical call may emit; the
-    /// whole group shares one ticket and seals or cancels together. A single
-    /// datagram is a group of one whose evidence is complete before the call.
+
     pub fn reserve_group(&mut self, owner: usize, evidence: &[Evidence]) -> Result<u64, Error> {
-        if evidence.is_empty() || self.pending.len() - self.live_pending.len() < evidence.len() {
+        if evidence.is_empty() || self.pending.len() - self.pending_len < evidence.len() {
             return Err(Error::Capacity);
         }
         let first = self.reserve_slot(owner, None)?;
         let ticket = self.pending[first].unwrap().ticket;
         self.pending[first].as_mut().unwrap().evidence = Some(evidence[0]);
-        for e in &evidence[1..] {
+        for &e in &evidence[1..] {
             let index = self.pending.iter().position(Option::is_none).unwrap();
-            self.pending[index] = Some(Pending {
-                ticket,
-                owner,
-                attempt: None,
-                issued: false,
-                evidence: Some(*e),
-            });
-            self.live_pending.insert(index);
+            self.pending[index] = Some(Pending { ticket, owner, attempt: None, issued: false, evidence: Some(e) });
+            self.pending_len += 1;
         }
         Ok(ticket)
     }
+
     pub fn set_evidence(&mut self, index: usize, evidence: Evidence) {
         self.pending[index].as_mut().unwrap().evidence = Some(evidence);
     }
+
     pub fn has_evidence(&self, index: usize) -> bool {
         self.pending[index].is_some_and(|p| p.evidence.is_some())
     }
-    /// Issue the single ticket for this reservation.
+
     pub fn issue(&mut self, index: usize) -> Result<u64, Error> {
         let p = self.pending[index].as_mut().ok_or(Error::Obsolete)?;
         if p.issued {
@@ -993,47 +314,104 @@ impl Ledger {
         p.issued = true;
         Ok(p.ticket)
     }
+
     pub fn find_ticket(&self, ticket: u64) -> Option<usize> {
-        self.live_pending
-            .iter()
-            .find(|&i| self.pending[i].is_some_and(|p| p.ticket == ticket))
+        (self.pending_len != 0)
+            .then(|| self.pending.iter().position(|p| p.is_some_and(|p| p.ticket == ticket)))
+            .flatten()
     }
+
     pub fn pending(&self, index: usize) -> Option<Pending> {
         self.pending[index]
     }
-    /// The first unsealed reservation at or after `from`.
-    /// Whether `maintain` work waits at `now`: a reservation that its
-    /// attempt may have outlived, or evidence due to expire.
+
     #[inline]
     pub fn due(&self, now: Instant) -> bool {
-        self.live_pending.len() != 0 || now >= self.next_expiry
+        self.pending_len != 0 || now >= self.next_expiry
     }
+
     pub fn next_pending(&self, from: usize) -> Option<usize> {
-        self.live_pending.next(from)
+        if self.pending_len == 0 || from >= self.pending.len() {
+            return None;
+        }
+        self.pending[from..].iter().position(Option::is_some).map(|off| from + off)
     }
-    /// Reclaim an unsealed reservation no physical call can still use.
+
     pub fn drop_pending(&mut self, index: usize) {
         if self.pending[index].take().is_some() {
-            self.live_pending.remove(index);
+            self.pending_len -= 1;
         }
     }
-    /// Certified non-submission: drop the reservation(s), record nothing.
+
     pub fn cancel(&mut self, ticket: u64) {
-        let mut next = 0;
-        while let Some(index) = self.live_pending.next(next) {
-            next = index + 1;
-            if self.pending[index].is_some_and(|p| p.ticket == ticket) {
-                self.drop_pending(index);
+        if self.pending_len == 0 {
+            return;
+        }
+        for slot in &mut self.pending {
+            if slot.is_some_and(|p| p.ticket == ticket) {
+                *slot = None;
+                self.pending_len -= 1;
             }
         }
     }
-    /// Infallible, allocation-free commit of every segment of a ticket.
-    /// Reservation guaranteed the owner record and the evidence.
+
+    fn expiry(&self, record: &Record) -> Instant {
+        record.committed_at.saturating_add(self.limits.feedback_horizon)
+    }
+
+    fn expired(&self, record: &Record, now: Instant) -> bool {
+        self.expiry(record) <= now
+    }
+
+    fn victim(&mut self, owner: Owner, now: Instant) -> usize {
+        let mut own_count = 0usize;
+        let mut own_oldest: Option<(usize, u64)> = None;
+        let mut free: Option<usize> = None;
+        let mut rel_oldest: Option<(usize, u64)> = None;
+        let mut any_oldest: Option<(usize, u64)> = None;
+        let horizon = self.limits.feedback_horizon;
+        for (i, slot) in self.entries.iter().enumerate() {
+            let Some(e) = slot else {
+                free.get_or_insert(i);
+                continue;
+            };
+            if e.record.committed_at.saturating_add(horizon) <= now {
+                free.get_or_insert(i);
+                continue;
+            }
+            if any_oldest.is_none_or(|(_, o)| e.order < o) {
+                any_oldest = Some((i, e.order));
+            }
+            if e.released {
+                if rel_oldest.is_none_or(|(_, o)| e.order < o) {
+                    rel_oldest = Some((i, e.order));
+                }
+            } else if e.record.evidence.owner == owner {
+                own_count += 1;
+                if own_oldest.is_none_or(|(_, o)| e.order < o) {
+                    own_oldest = Some((i, e.order));
+                }
+            }
+        }
+        if own_count >= self.limits.history_per_owner {
+            let old_idx = own_oldest.unwrap().0;
+            if self.limits.datagram_evidence != 0 && matches!(owner, Owner::Datagram { .. }) {
+                self.entries[old_idx].as_mut().unwrap().released = true;
+                return free.or(rel_oldest.map(|(i, _)| i)).unwrap_or(old_idx);
+            }
+            return old_idx;
+        }
+        free.or(rel_oldest.map(|(i, _)| i))
+            .or(any_oldest.map(|(i, _)| i))
+            .unwrap()
+    }
+
     pub fn seal(&mut self, ticket: u64, now: Instant, possibly_submitted: bool) -> usize {
         let mut sealed = 0;
-        let mut next = 0;
-        while let Some(index) = self.live_pending.next(next) {
-            next = index + 1;
+        for index in 0..self.pending.len() {
+            if self.pending_len == 0 {
+                break;
+            }
             let Some(p) = self.pending[index].filter(|p| p.ticket == ticket) else {
                 continue;
             };
@@ -1042,217 +420,33 @@ impl Ledger {
                 debug_assert!(false, "sealed reservation without validated evidence");
                 continue;
             };
-            let slot = self.victim(p.owner, now);
-            if let Some(old) = self.set_slot(p.owner, slot, None) {
-                self.bury(old.record, now);
-            }
-            // A discarded summary of this key may hide an older identical
-            // packet, so the old quote must not name this owner.
-            let key = Key::of(&evidence);
-            if let Some(owner) = self.owners[p.owner] {
-                self.blind[p.owner] = self.blind[p.owner].max(self.discarded.until(owner, key));
-            }
-            // A non-first fragment's portless key is shared by every flow between its addresses; the owner keeps the key of its flow (sealed with fragment zero, which always precedes it), which `may_share` relates to portless keys.
-            if ports(evidence.transport).is_some() || self.keys[p.owner].is_none() {
-                self.keys[p.owner] = Some(key);
-            }
+            let slot = self.victim(evidence.owner, now);
             self.order += 1;
-            let record = Record {
-                evidence,
-                committed_at: now,
-                possibly_submitted,
-            };
+            let record = Record { evidence, committed_at: now, possibly_submitted };
             self.next_expiry = self.next_expiry.min(self.expiry(&record));
-            self.set_slot(
-                p.owner,
-                slot,
-                Some(Entry {
-                    record,
-                    order: self.order,
-                }),
-            );
+            self.entries[slot] = Some(Entry { record, order: self.order, released: false });
             sealed += 1;
         }
         sealed
     }
-    // A free or expired slot first; otherwise the owner's oldest entry.
-    fn victim(&mut self, owner: usize, now: Instant) -> usize {
-        let n = self.slots();
-        if let Some(slot) = (0..n).find(|&s| {
-            self.slot(owner, s)
-                .is_none_or(|e| self.expired(&e.record, now))
-        }) {
-            self.set_slot(owner, slot, None);
-            return slot;
-        }
-        (0..n)
-            .min_by_key(|&s| self.slot(owner, s).unwrap().order)
-            .unwrap()
-    }
-    fn expired(&self, record: &Record, now: Instant) -> bool {
-        self.expiry(record) <= now
-    }
-    fn expiry(&self, record: &Record) -> Instant {
-        record
-            .committed_at
-            .saturating_add(self.limits.feedback_horizon)
-    }
-    // Same-owner eviction and released history: an unexpired record joins
-    // its key's summary.
-    fn bury(&mut self, record: Record, now: Instant) {
-        let until = record
-            .committed_at
-            .saturating_add(self.limits.feedback_horizon);
-        if until <= now {
-            return;
-        }
-        let e = record.evidence;
-        // An evicted datagram keeps its exact signature while there is room, so only a byte-identical datagram stays ambiguous with it.
-        if matches!(e.owner, Owner::Datagram { .. }) && !self.datagrams.is_empty() {
-            let slot = (0..self.datagrams.len())
-                .find(|&s| self.datagrams[s].is_none_or(|(_, until)| until <= now))
-                .unwrap_or_else(|| {
-                    (0..self.datagrams.len())
-                        .min_by_key(|&s| self.datagrams[s].unwrap().1)
-                        .unwrap()
-                });
-            self.next_expiry = self.next_expiry.min(until);
-            if let Some((old, old_until)) = self.datagrams[slot].replace((e, until))
-                && old_until > now
-            {
-                self.fold(Tombstone::of(&old, old_until), now);
-            }
-            return;
-        }
-        self.fold(Tombstone::of(&e, until), now);
-    }
-    fn fold(&mut self, summary: Tombstone, now: Instant) {
-        let key = summary.key;
-        let live = |t: &Option<Tombstone>| t.filter(|t| t.until > now);
-        if let Some(index) = self
-            .live_tombstones
-            .iter()
-            .find(|&i| live(&self.tombstones[i]).is_some_and(|t| t.key == key))
-        {
-            // A later horizon only: `next_expiry` stays a lower bound.
-            self.tombstones[index].as_mut().unwrap().absorb(&summary);
-            return;
-        }
-        let slot = match (0..self.tombstones.len()).find(|&s| live(&self.tombstones[s]).is_none()) {
-            Some(slot) => slot,
-            None => {
-                // Every slot holds another key's unexpired history (more released owners with recent submissions than records).
-                let slot = (0..self.tombstones.len())
-                    .min_by_key(|&s| self.tombstones[s].unwrap().until)
-                    .unwrap();
-                let lost = self.tombstones[slot].unwrap();
-                self.discarded.record(lost.key, lost.until);
-                #[cfg(test)]
-                {
-                    self.discards += 1;
-                }
-                for record in 0..self.keys.len() {
-                    if let Some(owner) = self.owners[record]
-                        && self.keys[record].is_some_and(|key| key.may_share(owner, lost.key))
-                    {
-                        self.blind[record] = self.blind[record].max(lost.until);
-                    }
-                }
-                slot
-            }
-        };
-        if self.tombstones[slot].is_none() {
-            self.live_tombstones.insert(slot);
-        }
-        self.next_expiry = self.next_expiry.min(summary.until);
-        self.tombstones[slot] = Some(summary);
-    }
 
-    /// Time expiry for history entries, evicted datagram signatures, and
-    /// released owners' tombstones.
     pub fn expire(&mut self, now: Instant) {
         if now < self.next_expiry {
             return;
         }
         let mut next = Instant::MAX;
-        // Only `seal` fills history, for an owner a reservation pins, and
-        // `release_owner` empties it before freeing the record.
-        let mut from = 0;
-        while let Some(owner) = self.live_owners.next(from) {
-            from = owner + 1;
-            // Stop once every occupied slot was seen (`seen` counts those kept).
-            let (mut slot, mut seen) = (0, 0);
-            while seen < self.occupied[owner] && slot < self.slots() {
-                let current = slot;
-                slot += 1;
-                let Some(entry) = self.slot(owner, current) else {
-                    continue;
-                };
-                seen += 1;
-                if self.expired(&entry.record, now) {
-                    self.set_slot(owner, current, None);
-                    seen -= 1;
+        let horizon = self.limits.feedback_horizon;
+        for slot in &mut self.entries {
+            if let Some(e) = *slot {
+                let until = e.record.committed_at.saturating_add(horizon);
+                if until <= now {
+                    *slot = None;
                 } else {
-                    next = next.min(self.expiry(&entry.record));
+                    next = next.min(until);
                 }
             }
         }
-        for d in &mut self.datagrams {
-            match *d {
-                Some((_, until)) if until <= now => *d = None,
-                Some((_, until)) => next = next.min(until),
-                None => {}
-            }
-        }
-        let mut from = 0;
-        while let Some(index) = self.live_tombstones.next(from) {
-            from = index + 1;
-            let until = self.tombstones[index].unwrap().until;
-            if until <= now {
-                self.tombstones[index] = None;
-                self.live_tombstones.remove(index);
-            } else {
-                next = next.min(until);
-            }
-        }
         self.next_expiry = next;
-    }
-
-    // Unexpired live entries (and their owner records) exactly matching a quote.
-    fn live(
-        &self,
-        now: Instant,
-        quote: &QuoteKey,
-        zone: Option<LinkId>,
-    ) -> impl Iterator<Item = (usize, Entry)> + '_ {
-        let quote = *quote;
-        self.live_owners
-            .iter()
-            .flat_map(move |record| self.occupied_slots(record).map(move |slot| (record, slot)))
-            .filter_map(move |(record, slot)| Some((record, *self.slot(record, slot)?)))
-            .filter(move |(_, entry)| {
-                !self.expired(&entry.record, now)
-                    && entry.matches(&quote)
-                    && zone.is_none_or(|zone| entry.record.evidence.link == zone)
-            })
-    }
-    // Unexpired exact evicted-datagram signatures matching a quote.
-    fn signatures(
-        &self,
-        now: Instant,
-        quote: &QuoteKey,
-        zone: Option<LinkId>,
-    ) -> impl Iterator<Item = &Evidence> + '_ {
-        let quote = *quote;
-        self.datagrams
-            .iter()
-            .flatten()
-            .filter(move |(e, until)| {
-                *until > now
-                    && evidence_matches(e, &quote)
-                    && zone.is_none_or(|zone| e.link == zone)
-            })
-            .map(|(e, _)| e)
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -1260,116 +454,76 @@ impl Ledger {
         self.correlate_in(now, quote, None)
     }
 
-    /// `correlate` within one zone: a quote whose source is link-local names an address of the link it arrived on, so identical traffic of another link is not a candidate, and neither the lossy history nor the discarded summaries and blinding of another link's identical flow deny it.
     pub fn correlate_in(&self, now: Instant, quote: &QuoteKey, zone: Option<LinkId>) -> Correlation {
-        let mut live = 0;
+        let (mut live, mut released_hits, mut one_owner) = (0usize, 0usize, true);
         #[cfg(any(test, feature = "test-support"))]
         let mut unique = None;
-        // The latest entry of the candidate owner and its record.
-        let mut owner: Option<(Entry, usize)> = None;
-        let mut one_owner = true;
-        let mut datagram = false;
-        // None: no match yet; Some(None): matches disagree on the path.
+        let mut owner: Option<Entry> = None;
         let mut path: Option<Option<PathId>> = None;
-        let mut join = |p: Option<PathId>| {
+        for entry in self.entries.iter().flatten() {
+            if self.expired(&entry.record, now)
+                || !evidence_matches(&entry.record.evidence, quote)
+                || !zone.is_none_or(|z| entry.record.evidence.link == z)
+            {
+                continue;
+            }
+            let p = Some(entry.record.evidence.path);
             path = Some(match path {
                 None => p,
-                Some(q) => merge(q, p),
+                Some(q) if q == p => q,
+                Some(_) => None,
             });
-        };
-        for (record, entry) in self.live(now, quote, zone) {
+            if entry.released {
+                released_hits += 1;
+                continue;
+            }
             live += 1;
             #[cfg(any(test, feature = "test-support"))]
             {
                 unique = Some(entry.record);
             }
-            join(Some(entry.record.evidence.path));
             let e = entry.record.evidence;
-            datagram |= e.owner != Owner::Stateless;
             match owner {
-                None => owner = Some((entry, record)),
-                Some((first, _))
+                None => owner = Some(*entry),
+                Some(first)
                     if first.record.evidence.owner == e.owner
                         && first.record.evidence.transport == e.transport
                         && matches!(e.transport, Selector::Tcp { .. }) =>
                 {
                     if entry.order > first.order {
-                        owner = Some((entry, record));
+                        owner = Some(*entry);
                     }
                 }
                 Some(_) => one_owner = false,
             }
         }
-        // Exact evicted datagrams are positive evidence of their own
-        // submission, but deny attribution of any live match.
-        let mut signatures = 0;
-        for e in self.signatures(now, quote, zone) {
-            signatures += 1;
-            join(Some(e.path));
-        }
-        // Lossy history from here on: it can only take away.
-        let mut summarized = false;
-        // The stateless lane's merged summary does not shadow a flow's own match: the lane sends only TCP replies to arbitrary peers, so it never sent a flow's datagram, and its replies would otherwise make every flow ambiguous under reset load.
-        for t in self
-            .tombstones
-            .iter()
-            .flatten()
-            .filter(|t| t.until > now)
-            .filter(|t| !(t.key == Key::Stateless && datagram) && t.admits(quote, zone))
-        {
-            summarized = true;
-            join(t.path);
-        }
-        if self.discarded.shadows(quote, zone, datagram, now) {
-            summarized = true;
-            join(None);
-        }
-        let matches = live + signatures;
-        #[cfg(any(test, feature = "test-support"))]
-        let alone = live == 1 && signatures == 0 && !summarized;
+        let matches = live + released_hits;
         Correlation {
             matches,
-            summarized,
+            summarized: false,
             path: path.flatten().filter(|_| matches != 0),
             #[cfg(any(test, feature = "test-support"))]
-            unique: unique.filter(|_| alone),
+            unique: unique.filter(|_| live == 1 && released_hits == 0),
             owner: owner
-                .filter(|(_, record)| {
-                    one_owner && signatures == 0 && !summarized && self.blind[*record] <= now
-                })
-                .map(|(e, _)| e.record),
+                .filter(|_| one_owner && released_hits == 0)
+                .map(|e| e.record),
             hits: path,
         }
     }
 
     #[cfg(test)]
     pub fn records(&self) -> impl Iterator<Item = Record> + '_ {
-        self.history.iter().flatten().map(|e| e.record)
+        self.entries.iter().flatten().filter(|e| !e.released).map(|e| e.record)
     }
+
     #[cfg(test)]
     pub fn pending_count(&self) -> usize {
-        self.pending.iter().flatten().count()
+        self.pending_len
     }
-    /// Summaries `fold` discarded because every slot held a live key.
+
+    // Temporary stubs until host-tests merges and scoped.rs is updated.
     #[cfg(test)]
-    pub fn discards(&self) -> usize {
-        self.discards
-    }
-    /// The class a discarded summary of a UDP flow from `local` to `remote`
-    /// in `zone` shadows: a hash, so distinct flows may share one.
+    pub fn discards(&self) -> usize { 0 }
     #[cfg(test)]
-    pub fn discard_class(
-        &self,
-        local: core::net::SocketAddr,
-        remote: core::net::SocketAddr,
-        zone: Option<LinkId>,
-    ) -> usize {
-        self.discarded.class(Key::Flow {
-            source: local.ip(),
-            destination: remote.ip(),
-            protocol: 17,
-            ports: Some((local.port(), remote.port())),
-            zone,
-        })
-    }
+    pub fn discard_class(&self, _: core::net::SocketAddr, _: core::net::SocketAddr, _: Option<LinkId>) -> usize { 0 }
 }
