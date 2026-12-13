@@ -4,18 +4,9 @@
 #include <stddef.h>
 #include <stdint.h>
 
-/*
- * Ultra-thin control-plane-only C glue over rdma-core (libibverbs + libmlx5).
- *
- * Wraps only inline functions, macros, and versioned struct ABIs from
- * <infiniband/verbs.h> and <infiniband/mlx5dv.h> so Rust never hardcodes
- * fragile C struct layouts. Zero data-plane functions live here.
- *
- * Error convention: every int-returning function returns 0 on success or a
- * negative errno (-errno) on failure.
- */
+/* Thin control-plane C glue over rdma-core (libibverbs + libmlx5).
+ * Every int-returning function returns 0 on success or -errno on failure. */
 
-/* Portable memory registration access flags translated to IBV_ACCESS_*. */
 enum ntcp_mlx5_access_flags {
     NTCP_MLX5_ACCESS_LOCAL_WRITE      = 1u << 0,
     NTCP_MLX5_ACCESS_REMOTE_WRITE     = 1u << 1,
@@ -24,33 +15,28 @@ enum ntcp_mlx5_access_flags {
     NTCP_MLX5_ACCESS_HUGETLB          = 1u << 4,
 };
 
-/* Requested UAR allocation policy. */
 enum ntcp_mlx5_uar_pref {
-    NTCP_MLX5_UAR_PREF_BF = 0, /* Try WC/BlueFlame, fall back to NC */
-    NTCP_MLX5_UAR_PREF_NC = 1, /* Try NC, fall back to WC/BlueFlame */
+    NTCP_MLX5_UAR_PREF_BF = 0,
+    NTCP_MLX5_UAR_PREF_NC = 1,
 };
 
-/* Actual UAR allocation mode granted by libmlx5. */
 enum ntcp_mlx5_uar_type {
     NTCP_MLX5_UAR_TYPE_BF           = 0,
     NTCP_MLX5_UAR_TYPE_NC           = 1,
     NTCP_MLX5_UAR_TYPE_NC_DEDICATED = 2,
 };
 
-/* Mirror of MLX5DV_DR_DOMAIN_SYNC_FLAGS_*. */
 enum ntcp_mlx5_dr_sync_flags {
     NTCP_MLX5_DR_SYNC_SW  = 1u << 0,
     NTCP_MLX5_DR_SYNC_HW  = 1u << 1,
     NTCP_MLX5_DR_SYNC_MEM = 1u << 2,
 };
 
-/* Mirror of MLX5DV_DR_MATCHER_LAYOUT_*. */
 enum ntcp_mlx5_dr_layout_flags {
     NTCP_MLX5_DR_LAYOUT_RESIZABLE = 1u << 0,
     NTCP_MLX5_DR_LAYOUT_NUM_RULE  = 1u << 1,
 };
 
-/* Maximum mlx5dv_dr match parameter buffer size in rdma-core (7 * 64 B). */
 #define NTCP_MLX5_DR_MAX_MATCH_SZ 448u
 
 struct ntcp_mlx5_device_caps {
@@ -90,63 +76,44 @@ struct ntcp_mlx5_uar_info {
     uint32_t actual_type;
 };
 
-/* Device lifecycle & capabilities */
 int ntcp_mlx5_open(const char *ibdev_name, void **ctx_out);
 int ntcp_mlx5_close(void *ctx);
 int ntcp_mlx5_query_device_caps(void *ctx, struct ntcp_mlx5_device_caps *caps_out);
 int ntcp_mlx5_query_rt_clock(void *ctx, uint64_t *raw_clock_out);
 
-/* PD, MR, DevX UMEM, DevX UAR, EQN */
 int ntcp_mlx5_alloc_pd(void *ctx, void **pd_out, uint32_t *pdn_out);
 int ntcp_mlx5_dealloc_pd(void *pd);
-
 int ntcp_mlx5_reg_mr(void *pd, void *addr, size_t length, uint32_t access_flags,
                      void **mr_out, uint32_t *lkey_out, uint32_t *rkey_out);
 int ntcp_mlx5_dereg_mr(void *mr);
-
 int ntcp_mlx5_umem_reg(void *ctx, void *addr, size_t size, uint32_t access_flags,
                        void **umem_out, uint32_t *umem_id_out);
 int ntcp_mlx5_umem_dereg(void *umem);
-
 int ntcp_mlx5_alloc_uar(void *ctx, uint32_t pref, struct ntcp_mlx5_uar_info *uar_out);
 void ntcp_mlx5_free_uar(void *uar);
-
 int ntcp_mlx5_query_eqn(void *ctx, uint32_t vector, uint32_t *eqn_out);
 
-/* DevX commands & object lifecycle */
-int ntcp_mlx5_devx_general_cmd(void *ctx, const void *in, size_t inlen,
-                               void *out, size_t outlen);
-int ntcp_mlx5_devx_obj_create(void *ctx, const void *in, size_t inlen,
-                              void *out, size_t outlen, void **obj_out);
-int ntcp_mlx5_devx_obj_modify(void *obj, const void *in, size_t inlen,
-                              void *out, size_t outlen);
+int ntcp_mlx5_devx_general_cmd(void *ctx, const void *in, size_t inlen, void *out, size_t outlen);
+int ntcp_mlx5_devx_obj_create(void *ctx, const void *in, size_t inlen, void *out, size_t outlen, void **obj_out);
+int ntcp_mlx5_devx_obj_modify(void *obj, const void *in, size_t inlen, void *out, size_t outlen);
 int ntcp_mlx5_devx_obj_destroy(void *obj);
 
-/* mlx5dv_dr software steering (NIC_RX) */
 int ntcp_mlx5_dr_domain_create_nic_rx(void *ctx, void **domain_out);
 int ntcp_mlx5_dr_domain_sync(void *domain, uint32_t flags);
 int ntcp_mlx5_dr_domain_destroy(void *domain);
-
 int ntcp_mlx5_dr_table_create(void *domain, uint32_t level, void **table_out);
 int ntcp_mlx5_dr_table_destroy(void *table);
-
-int ntcp_mlx5_dr_matcher_create(void *table, uint16_t priority,
-                                uint8_t match_criteria_enable,
-                                const uint8_t *mask_buf, size_t mask_sz,
-                                void **matcher_out);
-int ntcp_mlx5_dr_matcher_set_layout(void *matcher, uint32_t flags,
-                                    uint32_t log_num_of_rules_hint);
+int ntcp_mlx5_dr_matcher_create(void *table, uint16_t priority, uint8_t match_criteria_enable,
+                                const uint8_t *mask_buf, size_t mask_sz, void **matcher_out);
+int ntcp_mlx5_dr_matcher_set_layout(void *matcher, uint32_t flags, uint32_t log_num_of_rules_hint);
 int ntcp_mlx5_dr_matcher_destroy(void *matcher);
-
 int ntcp_mlx5_dr_action_create_dest_devx_tir(void *devx_tir_obj, void **action_out);
 int ntcp_mlx5_dr_action_create_dest_table(void *table, void **action_out);
 int ntcp_mlx5_dr_action_create_tag(uint32_t tag_value, void **action_out);
 int ntcp_mlx5_dr_action_create_default_miss(void **action_out);
 int ntcp_mlx5_dr_action_destroy(void *action);
-
-int ntcp_mlx5_dr_rule_create(void *matcher, const uint8_t *value_buf,
-                             size_t value_sz, void *const *actions,
-                             size_t num_actions, void **rule_out);
+int ntcp_mlx5_dr_rule_create(void *matcher, const uint8_t *value_buf, size_t value_sz,
+                             void *const *actions, size_t num_actions, void **rule_out);
 int ntcp_mlx5_dr_rule_destroy(void *rule);
 
 #endif /* NTCP_MLX5_CTRL_H */
