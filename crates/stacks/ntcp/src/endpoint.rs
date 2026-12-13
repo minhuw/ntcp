@@ -1599,6 +1599,7 @@ pub struct Endpoint {
     pub(crate) deadlines: SocketWheel,
     timer_turn: TimerTurn,
     timer_wheel: crate::TimerWheelGeometry,
+    wheel: crate::wheel::Wheel,
     reclaimed: u64,
     reclaims: Vec<ConnectionId>,
     listen_overflows: u64,
@@ -1814,6 +1815,8 @@ impl Endpoint {
         let timer_wheel = config.timer_wheel_geometry()?;
         let mut deadlines = SocketWheel::new(count, timer_wheel).map_err(|_| Error::NoMemory)?;
         deadlines.forward(now);
+        let mut wheel = crate::wheel::Wheel::new(timer_wheel).map_err(|_| Error::NoMemory)?;
+        wheel.forward(now);
         let rq = |n| ReadyQueue::new(n).map_err(|_| Error::NoMemory);
         Ok(Self {
             managed_context: None,
@@ -1859,6 +1862,7 @@ impl Endpoint {
             deadlines,
             timer_turn: TimerTurn::Outside,
             timer_wheel,
+            wheel,
             reclaimed: 0,
             reclaims,
             listen_overflows: 0,
@@ -3456,8 +3460,8 @@ impl Endpoint {
     }
 
     pub fn set_listener_send_buffer(&mut self, id: ListenerId, bytes: usize) -> Result<(), EndpointError> {
-        Connection::validate_buffer_capacities(bytes, 1)?;
         let l = self.listener_mut(id)?;
+        Connection::validate_buffer_capacities(bytes, 1)?;
         l.buffer_capacities.0 = bytes;
         l.buffer_locks.0 = true;
         Ok(())
@@ -3716,13 +3720,14 @@ impl Endpoint {
         debug_assert!(slot.mapped);
         let hash = self.hash(record.tuple);
         self.reclaim(index);
-        if !self.time_wait.insert(hash as u64, record) {
+        self.wheel.forward(self.now);
+        if !self.time_wait.insert(hash as u64, record, &mut self.wheel) {
             self.time_wait_overflows += 1;
         }
         true
     }
 
-    fn remove_time_wait(&mut self, index: u32) { self.time_wait.remove(index); }
+    fn remove_time_wait(&mut self, index: u32) { self.time_wait.remove(index, &mut self.wheel); }
     pub fn time_wait_overflows(&self) -> u64 { self.time_wait_overflows }
 
     pub fn loss_counters(&self) -> crate::LossCounters {
@@ -4934,7 +4939,8 @@ impl Endpoint {
                 crate::time_wait::Input::Reset => self.remove_time_wait(index),
                 input => {
                     let restarted = self.time_wait.record(index).deadline != deadline;
-                    self.time_wait.update(index, restarted);
+                    self.wheel.forward(now);
+                    self.time_wait.update(index, restarted, &mut self.wheel);
                     if let crate::time_wait::Input::Dropped(reason) = input {
                         self.drop_segment(reason, tuple, segment);
                     }
@@ -7184,7 +7190,7 @@ impl Endpoint {
     pub fn next_deadline(&self) -> Option<Instant> {
         let mut earliest = self.first_connection_deadline().map(|(time, _)| time);
         if self.time_wait.len() != 0
-            && let Some(tw) = self.time_wait.next_expiry()
+            && let Some(tw) = self.wheel.next_expiry()
         {
             earliest = Some(earliest.map_or(tw, |best| best.min(tw)));
         }
@@ -7318,7 +7324,7 @@ impl Endpoint {
             && now < self.deadlines.earliest_possible()
             && self.time_wait.len() == 0
         {
-            debug_assert!(self.time_wait.next_expiry().is_none());
+            debug_assert!(self.wheel.next_expiry().is_none());
             return Ok(false);
         }
         self.on_timeout_at_clock(now, budget)
@@ -7327,8 +7333,15 @@ impl Endpoint {
     #[inline(never)]
     fn on_timeout_at_clock(&mut self, now: Instant, budget: usize) -> Result<bool, EndpointError> {
         self.publish_timer_turn();
-        if self.deadlines.due_by(now).is_none() && self.time_wait.due(now).is_none() {
-            return Ok(false);
+        if self.deadlines.due_by(now).is_none() {
+            if self.time_wait.len() == 0 {
+                debug_assert!(self.wheel.next_expiry().is_none());
+                return Ok(false);
+            }
+            if self.wheel.idle(now) {
+                self.wheel.finish(now);
+                return Ok(false);
+            }
         }
         self.on_timeout_pass(now, budget)
     }
@@ -7340,9 +7353,14 @@ impl Endpoint {
         let mut drained = false;
         for _ in 0..budget {
             let connection = self.deadlines.due_by(now);
-            if let Some((index, expiry)) = self.time_wait.due(now)
+            if self.time_wait.len() != 0
+                && let Some((index, expiry)) = self.wheel.due(now)
                 && connection.is_none_or(|(first, _)| expiry < first)
             {
+                if self.time_wait.record(index).deadline > now {
+                    self.time_wait.refile(index, &mut self.wheel);
+                    continue;
+                }
                 //= https://www.rfc-editor.org/rfc/rfc9293#section-3.10.8
                 //# If the time-wait timeout expires on a connection, delete the TCB,
                 //# enter the CLOSED state, and return.
@@ -7412,9 +7430,11 @@ impl Endpoint {
         // against it.
         if drained {
             self.deadlines.forward(now);
+            self.wheel.finish(now);
         }
         self.publish_timer_turn();
-        Ok(self.deadlines.due_by(now).is_some() || self.time_wait.due(now).is_some())
+        Ok(self.deadlines.due_by(now).is_some()
+            || self.wheel.next_expiry().is_some_and(|at| at <= now))
     }
 
     pub fn enable_shared_output(&mut self, max_segments: usize) -> Result<(), EndpointError> {
@@ -9282,7 +9302,7 @@ impl Endpoint {
             let record = self.time_wait.record_mut(index);
             record.ack_pending = false;
             record.challenge_pending = false;
-            self.time_wait.update(index, false);
+            self.time_wait.update(index, false, &mut self.wheel);
             self.oversized_control += 1;
             self.drop_reply(DropReason::PktTooBig, ip, header);
             return Ok(None);
@@ -9293,7 +9313,7 @@ impl Endpoint {
         self.time_wait
             .record_mut(index)
             .sent(now, &self.config.connection);
-        self.time_wait.update(index, false);
+        self.time_wait.update(index, false, &mut self.wheel);
         self.control_turn = false;
         Ok(Some((
             PollTransmit {

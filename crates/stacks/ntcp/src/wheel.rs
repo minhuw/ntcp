@@ -65,6 +65,255 @@ fn try_vec<T: Clone>(len: usize, val: T) -> Result<Vec<T>, ()> {
     Ok(v)
 }
 
+#[inline(always)]
+fn clear_occupied_bit(occupied: &mut [u64], level_mask: &mut u16, slot_bits: u32, bucket: u32) {
+    let word = (bucket >> 6) as usize;
+    occupied[word] &= !(1u64 << (bucket & 63));
+    if occupied[word] == 0 {
+        let level = bucket >> slot_bits;
+        let empty = if slot_bits == 6 {
+            true
+        } else {
+            let words = 1usize << (slot_bits - 6);
+            let base = level as usize * words;
+            occupied[base..base + words].iter().all(|&w| w == 0)
+        };
+        if empty { *level_mask &= !(1u16 << level); }
+    }
+}
+
+/// Intrusive link for a timer filed in `Wheel`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct TimerLink { previous: u32, next: u32, bucket: u32 }
+
+impl TimerLink {
+    pub(crate) const UNLINKED: Self = Self { previous: NONE, next: NONE, bucket: NONE };
+    pub(crate) fn linked(&self) -> bool { self.bucket != NONE }
+}
+
+/// Owner storage for intrusive timers filed in `Wheel`.
+pub(crate) trait TimerLinks {
+    fn timer(&mut self, id: u32) -> &mut TimerLink;
+}
+
+/// Hierarchical bitmap timer wheel for intrusive TIME-WAIT timers (no cascading, zero runtime allocs).
+pub(crate) struct Wheel {
+    tick_shift: u32,
+    slot_bits: u32,
+    levels: u32,
+    clk: u64,
+    heads: Vec<u32>,
+    occupied: Vec<u64>,
+    level_mask: u16,
+    due_min: u64,
+    next: Cell<u64>,
+    next_bucket: Cell<u32>,
+    stale: Cell<bool>,
+}
+
+impl Wheel {
+    pub(crate) fn new(geometry: TimerWheelGeometry) -> Result<Self, ()> {
+        let (slot_bits, levels) = (geometry.slots.trailing_zeros(), u32::from(geometry.levels));
+        Ok(Self {
+            tick_shift: geometry.tick.trailing_zeros(),
+            slot_bits,
+            levels,
+            clk: 0,
+            heads: try_vec(((levels as usize) << slot_bits) + 1, NONE)?,
+            occupied: try_vec((levels as usize) << (slot_bits - 6), 0)?,
+            level_mask: 0,
+            due_min: u64::MAX,
+            next: Cell::new(u64::MAX),
+            next_bucket: Cell::new(NONE),
+            stale: Cell::new(false),
+        })
+    }
+
+    #[inline(always)] fn mask(&self) -> u64 { (1 << self.slot_bits) - 1 }
+    #[inline(always)] fn due_list(&self) -> u32 { self.levels << self.slot_bits }
+
+    #[inline]
+    fn ticks(&self, deadline: u64) -> u64 {
+        (deadline >> self.tick_shift) + u64::from(deadline & ((1 << self.tick_shift) - 1) != 0)
+    }
+
+    fn place(&self, deadline: u64) -> (u32, u64) {
+        let t = self.ticks(deadline);
+        if t <= self.clk { return (self.due_list(), self.clk); }
+        let level = level_of(t - self.clk, 1 << self.slot_bits, self.levels);
+        let shift = LEVEL_SHIFT * level;
+        let c = self.clk >> shift;
+        let pos = (t >> shift)
+            .saturating_add(u64::from(t & ((1 << shift) - 1) != 0))
+            .min(c.saturating_add(1 << self.slot_bits));
+        ((level << self.slot_bits) | (pos & self.mask()) as u32, sat_shl(pos, shift))
+    }
+
+    fn bucket_expiry(&self, bucket: u32) -> u64 {
+        let (level, pos) = (bucket >> self.slot_bits, u64::from(bucket) & self.mask());
+        let shift = LEVEL_SHIFT * level;
+        let c = self.clk >> shift;
+        let ahead = pos.wrapping_sub(c.wrapping_add(1)) & self.mask();
+        sat_shl(c.saturating_add(1).saturating_add(ahead), shift)
+    }
+
+    fn expiry_units(&self, bucket: u32) -> u64 {
+        if bucket == self.due_list() { sat_shl(self.clk, self.tick_shift) }
+        else { sat_shl(self.bucket_expiry(bucket), self.tick_shift) }
+    }
+
+    fn link(&mut self, links: &mut impl TimerLinks, id: u32, bucket: u32, deadline: u64, expiry: u64) {
+        let head = core::mem::replace(&mut self.heads[bucket as usize], id);
+        *links.timer(id) = TimerLink { previous: NONE, next: head, bucket };
+        if head != NONE { links.timer(head).previous = id; }
+        if bucket == self.due_list() { self.due_min = self.due_min.min(deadline); return; }
+        self.occupied[(bucket >> 6) as usize] |= 1u64 << (bucket & 63);
+        self.level_mask |= 1u16 << (bucket >> self.slot_bits);
+        if self.next_bucket.get() == NONE || expiry < self.next.get() {
+            self.next.set(expiry);
+            self.next_bucket.set(bucket);
+            self.stale.set(false);
+        }
+    }
+
+    fn unlink(&mut self, links: &mut impl TimerLinks, id: u32) {
+        let l = core::mem::replace(links.timer(id), TimerLink::UNLINKED);
+        if l.previous == NONE { self.heads[l.bucket as usize] = l.next; } else { links.timer(l.previous).next = l.next; }
+        if l.next != NONE { links.timer(l.next).previous = l.previous; }
+        if self.heads[l.bucket as usize] != NONE { return; }
+        if l.bucket == self.due_list() { self.due_min = u64::MAX; return; }
+        clear_occupied_bit(&mut self.occupied, &mut self.level_mask, self.slot_bits, l.bucket);
+        if l.bucket == self.next_bucket.get() { self.stale.set(true); }
+    }
+
+    pub(crate) fn arm(&mut self, links: &mut impl TimerLinks, id: u32, deadline: u64) {
+        let bucket = links.timer(id).bucket;
+        if bucket != NONE && self.expiry_units(bucket) <= deadline {
+            if bucket == self.due_list() { self.due_min = self.due_min.min(deadline); }
+            return;
+        }
+        let (to, expiry) = self.place(deadline);
+        if bucket == to { return; }
+        if bucket != NONE { self.unlink(links, id); }
+        self.link(links, id, to, deadline, expiry);
+    }
+
+    pub(crate) fn cancel(&mut self, links: &mut impl TimerLinks, id: u32) {
+        if links.timer(id).linked() { self.unlink(links, id); }
+    }
+
+    fn earliest(&self, level: u32) -> Option<(u64, u32)> {
+        let words = 1usize << (self.slot_bits - 6);
+        let (base, shift) = (level as usize * words, LEVEL_SHIFT * level);
+        let c = self.clk >> shift;
+        let start = (c.wrapping_add(1) & self.mask()) as usize;
+        let (first, bit) = (start / 64, start % 64);
+        for i in 0..=words {
+            let word = (first + i) % words;
+            let mut bits = self.occupied[base + word];
+            if i == 0 { bits &= !0 << bit; } else if i == words { bits &= (1u64 << bit).wrapping_sub(1); }
+            if bits != 0 {
+                let pos = (word * 64 + bits.trailing_zeros() as usize) as u64;
+                let ahead = pos.wrapping_sub(start as u64) & self.mask();
+                return Some((sat_shl(c.saturating_add(1).saturating_add(ahead), shift), (level << self.slot_bits) | pos as u32));
+            }
+        }
+        None
+    }
+
+    #[inline]
+    fn first_bucket(&self) -> Option<(u64, u32)> {
+        if self.stale.get() {
+            let (mut found, mut mask) = (None::<(u64, u32)>, self.level_mask);
+            while mask != 0 {
+                let level = mask.trailing_zeros();
+                mask &= mask - 1;
+                if let Some(cand) = self.earliest(level) && found.is_none_or(|best| cand.0 < best.0) {
+                    found = Some(cand);
+                }
+            }
+            let (expiry, bucket) = found.unwrap_or((u64::MAX, NONE));
+            self.next.set(expiry);
+            self.next_bucket.set(bucket);
+            self.stale.set(false);
+        }
+        (self.next_bucket.get() != NONE).then(|| (self.next.get(), self.next_bucket.get()))
+    }
+
+    pub(crate) fn next_expiry(&self) -> Option<u64> {
+        if self.heads[self.due_list() as usize] != NONE { return Some(self.due_min); }
+        self.first_bucket().map(|(expiry, _)| sat_shl(expiry, self.tick_shift))
+    }
+
+    pub(crate) fn due(&mut self, now: u64) -> Option<(u32, u64)> {
+        let due = self.heads[self.due_list() as usize];
+        if due != NONE { return Some((due, self.due_min)); }
+        let (expiry, bucket) = self.first_bucket()?;
+        if sat_shl(expiry, self.tick_shift) > now { return None; }
+        self.clk = self.clk.max(expiry - 1);
+        Some((self.heads[bucket as usize], sat_shl(expiry, self.tick_shift)))
+    }
+
+    #[inline]
+    pub(crate) fn idle(&self, now: u64) -> bool {
+        self.heads[self.due_list() as usize] == NONE
+            && self.first_bucket().is_none_or(|(expiry, _)| sat_shl(expiry, self.tick_shift) > now)
+    }
+
+    #[inline]
+    pub(crate) fn finish(&mut self, now: u64) {
+        debug_assert!(self.heads[self.due_list() as usize] == NONE);
+        debug_assert!(self.first_bucket().is_none_or(|(expiry, _)| sat_shl(expiry, self.tick_shift) > now));
+        self.clk = self.clk.max(now >> self.tick_shift);
+    }
+
+    pub(crate) fn forward(&mut self, now: u64) {
+        let t = now >> self.tick_shift;
+        if t > self.clk
+            && self.heads[self.due_list() as usize] == NONE
+            && self.first_bucket().is_none_or(|(expiry, _)| expiry > t)
+        {
+            self.clk = t;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn filed(&self, link: &TimerLink) -> Option<u64> {
+        link.linked().then(|| self.expiry_units(link.bucket))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clock(&self) -> u64 { sat_shl(self.clk, self.tick_shift) }
+
+    #[cfg(test)]
+    pub(crate) fn check(&self, links: &mut impl TimerLinks, ids: impl Iterator<Item = u32>) {
+        let mut chained = 0usize;
+        for (bucket, &head) in self.heads.iter().enumerate() {
+            let (mut previous, mut id) = (NONE, head);
+            while id != NONE {
+                let link = *links.timer(id);
+                assert_eq!((link.bucket as usize, link.previous), (bucket, previous));
+                (previous, id, chained) = (id, link.next, chained + 1);
+            }
+            if bucket < self.due_list() as usize {
+                assert_eq!((self.occupied[bucket >> 6] >> (bucket & 63)) & 1 == 1, head != NONE, "bucket {bucket}");
+            }
+        }
+        let mut expected_mask = 0u16;
+        let words = 1usize << (self.slot_bits - 6);
+        for level in 0..self.levels {
+            let base = level as usize * words;
+            if self.occupied[base..base + words].iter().any(|&w| w != 0) { expected_mask |= 1u16 << level; }
+        }
+        assert_eq!(self.level_mask, expected_mask);
+        let mut filed = 0usize;
+        for id in ids { assert!(links.timer(id).linked(), "timer {id} lost"); filed += 1; }
+        assert_eq!(chained, filed);
+        let earliest = (0..self.levels).filter_map(|l| self.earliest(l)).map(|(e, _)| e).min();
+        assert_eq!(self.first_bucket().map(|(e, _)| e), earliest);
+    }
+}
+
 #[derive(Clone, Copy)]
 struct SocketTimerSlot { deadline: Option<u64>, bucket_start: u64, prev: u32, next: u32, bucket: u32 }
 impl SocketTimerSlot {
@@ -132,19 +381,7 @@ impl SocketWheel {
 
     #[inline(always)]
     fn clear_bucket_bit(&mut self, bucket: u32) {
-        let word = (bucket >> 6) as usize;
-        self.occupied[word] &= !(1u64 << (bucket & 63));
-        if self.occupied[word] == 0 {
-            let level = bucket >> self.slot_bits;
-            let empty = if self.slot_bits == 6 {
-                true
-            } else {
-                let words = 1usize << (self.slot_bits - 6);
-                let base = level as usize * words;
-                self.occupied[base..base + words].iter().all(|&w| w == 0)
-            };
-            if empty { self.level_mask &= !(1u16 << level); }
-        }
+        clear_occupied_bit(&mut self.occupied, &mut self.level_mask, self.slot_bits, bucket);
     }
 
     #[inline(never)]
@@ -425,7 +662,22 @@ impl SocketWheel {
 mod tests {
     extern crate std;
     use super::*;
-    use std::vec;
+    use std::{collections::BTreeMap, vec, vec::Vec};
+
+    struct Links(Vec<TimerLink>);
+    impl TimerLinks for Links {
+        fn timer(&mut self, id: u32) -> &mut TimerLink { &mut self.0[id as usize] }
+    }
+
+    struct Rng(u64);
+    impl Rng {
+        fn below(&mut self, n: u64) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13; x ^= x >> 7; x ^= x << 17;
+            self.0 = x;
+            x % n.max(1)
+        }
+    }
 
     fn geometries() -> [TimerWheelGeometry; 4] {
         [
@@ -452,6 +704,144 @@ mod tests {
         assert_eq!((int.lateness_bound(40_000), int.lateness_bound(200_000)), (4_096, 4_096));
         for (tick_ns, slots, levels) in [(0, 64, 4), (1000, 32, 4), (1000, 96, 4), (1000, 64, 0), (1000, 64, 17), (1000, 8192, 4)] {
             assert!(TimerWheel::Custom { tick_ns, slots, levels }.geometry(1_000_000).is_err());
+        }
+    }
+
+    #[test]
+    fn wheel_each_level_keeps_its_bound_and_matches_oracle() {
+        for g in geometries() {
+            let mut wheel = Wheel::new(g).unwrap();
+            let mut links = Links(vec![TimerLink::UNLINKED; 1]);
+            let now = 12_345 * g.tick;
+            wheel.forward(now);
+            for level in 0..u32::from(g.levels) {
+                let start = if level == 0 { 1 } else { u64::from(g.slots - 1) << (3 * (level - 1)) };
+                let end = (u64::from(g.slots - 1) << (3 * level)) - 1;
+                for delay in [start, start + 1, (start + end) / 2, end] {
+                    for offset in [0, 1, g.tick - 1] {
+                        let deadline = now + delay * g.tick - offset.min(delay * g.tick - 1);
+                        wheel.arm(&mut links, 0, deadline);
+                        let filed = wheel.filed(&links.0[0]).unwrap();
+                        let bound = g.lateness_bound(deadline - now);
+                        assert!(filed >= deadline && filed - deadline < bound && bound <= sat_shl(g.tick, 3 * level));
+                        wheel.cancel(&mut links, 0);
+                    }
+                }
+            }
+
+            for seed in 1..=8u64 {
+                let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+                let ids = 64 + 64 * (seed % 3) as usize;
+                let mut wheel = Wheel::new(g).unwrap();
+                let mut links = Links(vec![TimerLink::UNLINKED; ids]);
+                let mut armed: BTreeMap<u32, (u64, u64, u64)> = BTreeMap::new();
+                let mut now = rng.below(1 << 40);
+                wheel.forward(now);
+                let span = [g.tick * 60, g.tick * 3000, g.tick << 20, g.coverage / 4][seed as usize % 4];
+                let mut fired = 0u64;
+                for _ in 0..1000 {
+                    for _ in 0..rng.below(4) {
+                        let id = rng.below(ids as u64) as u32;
+                        match rng.below(8) {
+                            0 => { wheel.cancel(&mut links, id); armed.remove(&id); }
+                            roll => {
+                                let deadline = match (roll, armed.get(&id)) {
+                                    (1, Some(&(exact, ..))) => exact,
+                                    (2, Some(&(exact, ..))) => exact + rng.below(span),
+                                    _ => now + 1 + rng.below(span),
+                                };
+                                let before = wheel.filed(&links.0[id as usize]);
+                                wheel.arm(&mut links, id, deadline);
+                                let after = wheel.filed(&links.0[id as usize]).unwrap();
+                                let (filed, since) = match before {
+                                    Some(b) if b <= deadline => {
+                                        assert_eq!(after, b);
+                                        let a = armed[&id];
+                                        (a.1, a.2)
+                                    }
+                                    _ => {
+                                        if deadline.saturating_sub(wheel.clock()) + g.tick <= g.coverage {
+                                            assert!(after >= deadline);
+                                        }
+                                        (deadline, wheel.clock())
+                                    }
+                                };
+                                armed.insert(id, (deadline, filed, since));
+                            }
+                        }
+                    }
+                    wheel.check(&mut links, armed.keys().copied());
+                    let wake = wheel.next_expiry();
+                    let earliest = armed.keys().map(|&id| wheel.filed(&links.0[id as usize]).unwrap()).min();
+                    assert_eq!(wake.is_some(), earliest.is_some());
+                    if let (Some(w), Some(e)) = (wake, earliest) { assert!(w <= e); }
+                    now += rng.below((span / 16).max(g.tick * 2));
+                    let mut refiled = Vec::new();
+                    while let Some((id, expiry)) = wheel.due(now) {
+                        let (exact, filed, since) = armed[&id];
+                        if exact > now {
+                            assert!(!refiled.contains(&id), "filed twice in one run");
+                            let clock = wheel.clock();
+                            wheel.cancel(&mut links, id);
+                            wheel.arm(&mut links, id, exact);
+                            if wheel.filed(&links.0[id as usize]).unwrap() > now { refiled.push(id); }
+                            else { assert!(exact - clock + g.tick > g.coverage); }
+                            armed.insert(id, (exact, exact, clock));
+                            continue;
+                        }
+                        assert!(now >= exact);
+                        if filed > since && filed - since + g.tick <= g.coverage {
+                            assert!(expiry >= filed && expiry - filed < g.lateness_bound(filed - since));
+                        }
+                        wheel.cancel(&mut links, id);
+                        armed.remove(&id);
+                        fired += 1;
+                    }
+                    wheel.finish(now);
+                }
+                while !armed.is_empty() {
+                    now = wheel.next_expiry().unwrap().max(now);
+                    while let Some((id, _)) = wheel.due(now) {
+                        let exact = armed[&id].0;
+                        wheel.cancel(&mut links, id);
+                        if exact > now { wheel.arm(&mut links, id, exact); } else { armed.remove(&id); }
+                    }
+                    wheel.finish(now);
+                }
+                assert!(wheel.next_expiry().is_none() && fired > 0);
+            }
+        }
+    }
+
+    #[test]
+    fn wheel_beyond_coverage_and_u64_max_saturate() {
+        let g = TimerWheel::Custom { tick_ns: 1_000, slots: 64, levels: 2 }.geometry(1_000_000).unwrap();
+        let (mut wheel, mut links, deadline, mut runs) = (Wheel::new(g).unwrap(), Links(vec![TimerLink::UNLINKED; 1]), g.coverage * 5 + 3, 0);
+        let now = {
+            wheel.arm(&mut links, 0, deadline);
+            loop {
+                let now = wheel.next_expiry().unwrap();
+                let (id, _) = wheel.due(now).unwrap();
+                wheel.cancel(&mut links, id);
+                runs += 1;
+                if deadline <= now { break now; }
+                wheel.arm(&mut links, id, deadline);
+                assert!(wheel.due(now).is_none());
+                wheel.finish(now);
+            }
+        };
+        assert!(now >= deadline && now - deadline < g.lateness_bound(g.coverage) && runs >= 5);
+
+        for g in geometries() {
+            let (mut wheel, mut links) = (Wheel::new(g).unwrap(), Links(vec![TimerLink::UNLINKED; 2]));
+            let now = u64::MAX - 1000;
+            wheel.forward(now);
+            wheel.arm(&mut links, 0, u64::MAX);
+            wheel.arm(&mut links, 1, now + 500);
+            assert!(wheel.next_expiry().is_some());
+            let mut ran = 0;
+            while let Some((id, _)) = wheel.due(u64::MAX) { wheel.cancel(&mut links, id); ran += 1; }
+            assert_eq!((ran, wheel.next_expiry()), (2, None));
         }
     }
 

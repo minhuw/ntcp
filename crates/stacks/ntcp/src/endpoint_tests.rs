@@ -1977,6 +1977,8 @@ fn buffer_quotas_inheritance_cork_lowat_admission_pmtud_and_autocork() {
     b.set_listener_buffer_capacities(l, 8192, 4096).unwrap(); let sa_p = packets(&mut b, 0); assert_eq!(seg(&sa_p[0]).options.window_scale, Some(2));
     deliver(&mut a, 0, sa_p); pump(&mut a, &mut b, 0);
     assert_eq!((b.accept(l), b.buffer_capacities(child), a.buffer_capacities(client), b.buffer_bytes()), (Ok(child), Ok((4096, 131072)), Ok((2048, 262144)), charge_of(&b, child)));
+    b.close_listener(l).unwrap();
+    assert_eq!((b.set_listener_send_buffer(l, 0), b.set_listener_receive_buffer(l, 0)), (Err(EndpointError::InvalidHandle), Err(EndpointError::InvalidHandle)));
 
     let (mut a, mut b, _, client, server) = est(); a.set_cork(client, true).unwrap(); a.write_with_options(client, b"abc", true, true).unwrap();
     assert!(packets(&mut a, 0).is_empty() && a.next_deadline() == Some(200_000)); let ch = a.buffer_bytes();
