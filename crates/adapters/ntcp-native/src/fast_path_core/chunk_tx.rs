@@ -1,0 +1,1289 @@
+// SPDX-License-Identifier: MIT
+//! Zero-copy `TxChunk`-backed fast-path TX pool, unsent queue, chunk retransmit
+//! flight table, and atomic fast-to-cold handoff state machine.
+
+use super::rings::{
+    AgeList, AgeNode, ConnTxFifo, FastPathDelayedAckRing, FastPathRetxRing,
+};
+use super::{AllocError, PendingFastRx};
+use ntcp::{Endpoint, FAST_PATH_NONE_U16, FastPathFlightSlice, HotFastPathConn, Instant};
+use ntcp_buffer::{ChunkArena, ChunkRef, ChunkSlice, TxChunk, TxChunkSource, TxPart};
+use std::{collections::VecDeque, io};
+
+pub(crate) const MAX_FAST_PATH_TX_PARTS: usize = 8;
+const CHUNK_NODE_NONE: u32 = u32::MAX;
+pub(crate) const MAX_PENDING_PTB_BYTES: usize = 2048;
+
+#[derive(Debug)]
+pub(crate) enum ChunkAllocError {
+    Exhausted,
+    OutOfMemory,
+    Io(io::Error),
+}
+
+#[derive(Debug)]
+pub(crate) struct ChunkSpan {
+    pub(crate) chunk: ChunkRef,
+    pub(crate) offset: u32,
+    pub(crate) len: u32,
+}
+
+/// Lazily initialized transmit chunk pool isolated from `Endpoint::tx_pool`.
+pub(crate) struct FastPathChunkPool {
+    arena: ChunkArena,
+    source: Option<Box<dyn TxChunkSource>>,
+    tail: Option<ChunkRef>,
+    tail_remaining: u32,
+}
+
+impl Default for FastPathChunkPool {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FastPathChunkPool {
+    #[inline]
+    pub(crate) fn new() -> Self {
+        Self { arena: ChunkArena::new(), source: None, tail: None, tail_remaining: 0 }
+    }
+    #[inline]
+    pub(crate) fn ensure_source(&mut self, make_source: impl FnOnce() -> Box<dyn TxChunkSource>) {
+        if self.source.is_none() {
+            self.source = Some(make_source());
+        }
+    }
+    #[inline(always)] pub(crate) fn arena(&self) -> &ChunkArena { &self.arena }
+    #[inline(always)] pub(crate) fn live(&self) -> usize { self.arena.live() }
+    #[inline(always)] pub(crate) fn dup(&mut self, handle: &ChunkRef) -> ChunkRef { self.arena.dup(handle) }
+    #[inline(always)] pub(crate) fn same_chunk(&self, a: &ChunkRef, b: &ChunkRef) -> bool { self.arena.same_chunk(a, b) }
+    #[inline(always)]
+    pub(crate) fn span_bytes<'a>(&'a self, span: &ChunkSpan) -> &'a [u8] {
+        let start = span.offset as usize;
+        self.arena.get(&span.chunk).bytes(start..start + span.len as usize)
+    }
+    #[inline]
+    pub(crate) fn release_ref(&mut self, handle: ChunkRef) {
+        if let Some(chunk) = self.arena.release(handle) {
+            drop(chunk);
+        }
+    }
+    #[inline]
+    pub(crate) fn release_tail(&mut self) {
+        if let Some(tail) = self.tail.take() {
+            self.tail_remaining = 0;
+            self.release_ref(tail);
+        }
+    }
+    #[inline]
+    pub(crate) fn release_idle_tail(&mut self) {
+        if let Some(tail) = self.tail.as_ref() && self.arena.references(tail) == 1 {
+            self.release_tail();
+        }
+    }
+    #[inline]
+    fn tail_continues(&self, handle: &ChunkRef, end: u32) -> bool {
+        self.tail.as_ref().is_some_and(|tail| {
+            self.tail_remaining != 0
+                && self.arena.same_chunk(handle, tail)
+                && self.arena.get(tail).len() as u32 == end
+        })
+    }
+    fn allocate_tail(
+        &mut self,
+        reclaim: &mut impl FnMut() -> io::Result<usize>,
+    ) -> Result<(), ChunkAllocError> {
+        debug_assert!(self.tail.is_none());
+        let source = self.source.as_mut().expect("FastPathChunkPool::ensure_source must be called first");
+        let chunk = match source.allocate() {
+            Some(c) => c,
+            None => {
+                let _ = reclaim().map_err(ChunkAllocError::Io)?;
+                match self.source.as_mut().expect("source installed").allocate() {
+                    Some(c) => c,
+                    None => return Err(ChunkAllocError::Exhausted),
+                }
+            }
+        };
+        let cap = chunk.capacity();
+        if cap == 0 || cap > u32::MAX as usize {
+            drop(chunk);
+            return Err(ChunkAllocError::Exhausted);
+        }
+        let handle = match self.arena.try_insert(chunk) {
+            Ok(h) => h,
+            Err(c) => {
+                drop(c);
+                return Err(ChunkAllocError::OutOfMemory);
+            }
+        };
+        self.tail_remaining = cap as u32;
+        self.tail = Some(handle);
+        Ok(())
+    }
+
+    pub(crate) fn append_into_vec_deque(
+        &mut self,
+        spans: &mut VecDeque<ChunkSpan>,
+        mut data: &[u8],
+        reclaim: &mut impl FnMut() -> io::Result<usize>,
+    ) -> Result<(), ChunkAllocError> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        let orig_len = spans.len();
+        let orig_back_len = spans.back().map(|s| s.len);
+        while !data.is_empty() {
+            if self.tail_remaining == 0 {
+                self.release_tail();
+                if let Err(err) = self.allocate_tail(reclaim) {
+                    self.rollback_vec_deque(spans, orig_len, orig_back_len);
+                    return Err(err);
+                }
+            }
+            if spans.back().is_some_and(|b| self.tail_continues(&b.chunk, b.offset + b.len)) {
+                let tail_handle = self.tail.as_ref().expect("tail present");
+                let chunk = self.arena.get_mut(tail_handle);
+                let taken = chunk.append(data);
+                let full = chunk.is_full();
+                self.tail_remaining = chunk.remaining() as u32;
+                spans.back_mut().expect("non-empty").len += taken as u32;
+                data = &data[taken..];
+                if full {
+                    self.release_tail();
+                }
+                continue;
+            }
+            if spans.try_reserve(1).is_err() {
+                self.rollback_vec_deque(spans, orig_len, orig_back_len);
+                return Err(ChunkAllocError::OutOfMemory);
+            }
+            let tail_handle = self.tail.as_ref().expect("tail present");
+            let (offset, taken, full, dup) = self.arena.append_and_dup(tail_handle, data);
+            self.tail_remaining = self.tail_remaining.saturating_sub(taken as u32);
+            spans.push_back(ChunkSpan { chunk: dup, offset, len: taken as u32 });
+            data = &data[taken..];
+            if full {
+                self.release_tail();
+            }
+        }
+        Ok(())
+    }
+
+    /// Append `data` into a heap-backed `TxChunk` (strictly for cold-spill or retx-only
+    /// flights that are NEVER submitted to NIC DMA).
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn append_heap_span(
+        &mut self,
+        spans: &mut VecDeque<ChunkSpan>,
+        data: &[u8],
+    ) -> Result<(), ChunkAllocError> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        spans.try_reserve(1).map_err(|_| ChunkAllocError::OutOfMemory)?;
+        let mut chunk = TxChunk::try_heap(data.len()).ok_or(ChunkAllocError::OutOfMemory)?;
+        let taken = chunk.append(data);
+        debug_assert_eq!(taken, data.len());
+        let handle = match self.arena.try_insert(chunk) {
+            Ok(h) => h,
+            Err(c) => {
+                drop(c);
+                return Err(ChunkAllocError::OutOfMemory);
+            }
+        };
+        spans.push_back(ChunkSpan { chunk: handle, offset: 0, len: data.len() as u32 });
+        Ok(())
+    }
+
+    fn rollback_vec_deque(
+        &mut self,
+        spans: &mut VecDeque<ChunkSpan>,
+        orig_len: usize,
+        orig_back_len: Option<u32>,
+    ) {
+        while spans.len() > orig_len {
+            if let Some(span) = spans.pop_back() {
+                self.release_ref(span.chunk);
+            }
+        }
+        if let Some(len) = orig_back_len && let Some(back) = spans.back_mut() {
+            back.len = len;
+        }
+    }
+
+    pub(crate) fn alloc_flight_spans_from_slice(
+        &mut self,
+        data: &[u8],
+        allow_heap_fallback: bool,
+        reclaim: &mut impl FnMut() -> io::Result<usize>,
+    ) -> Result<FlightSpans, ChunkAllocError> {
+        if data.is_empty() {
+            return Ok(FlightSpans::Empty);
+        }
+        let mut dq = VecDeque::new();
+        match self.append_into_vec_deque(&mut dq, data, reclaim) {
+            Ok(()) => Ok(FlightSpans::from_vec_deque(dq)),
+            Err(ChunkAllocError::Exhausted) if allow_heap_fallback => {
+                self.append_heap_span(&mut dq, data)?;
+                Ok(FlightSpans::from_vec_deque(dq))
+            }
+            Err(err) => Err(err),
+        }
+    }
+}
+
+/// Per-connection chunk-backed unsent TX FIFO (also used for OOM cold-handoff spill).
+pub(crate) struct ChunkUnsentQueue {
+    pub(crate) conn_slot: u32,
+    pub(crate) generation: u64,
+    pub(crate) spans: VecDeque<ChunkSpan>,
+    pub(crate) total_bytes: usize,
+    pub(crate) last_now: Instant,
+}
+
+impl ChunkUnsentQueue {
+    #[inline]
+    pub(crate) fn new(conn_slot: u32, generation: u64, last_now: Instant) -> Self {
+        Self { conn_slot, generation, spans: VecDeque::new(), total_bytes: 0, last_now }
+    }
+    #[inline(always)] pub(crate) fn is_empty(&self) -> bool { self.total_bytes == 0 }
+    #[inline(always)] pub(crate) fn len(&self) -> usize { self.total_bytes }
+
+    #[inline]
+    pub(crate) fn push_bytes(
+        &mut self,
+        pool: &mut FastPathChunkPool,
+        data: &[u8],
+        now: Instant,
+        reclaim: &mut impl FnMut() -> io::Result<usize>,
+    ) -> Result<(), ChunkAllocError> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        pool.append_into_vec_deque(&mut self.spans, data, reclaim)?;
+        self.total_bytes = self.total_bytes.saturating_add(data.len());
+        self.last_now = self.last_now.max(now);
+        Ok(())
+    }
+
+    /// Cold-handoff spill append (NEVER submitted to NIC DMA): uses a heap chunk
+    /// directly so DMA chunk exhaustion never loses committed fast-TX bytes.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn push_cold_spill_bytes(&mut self, pool: &mut FastPathChunkPool, data: &[u8]) {
+        if data.is_empty() {
+            return;
+        }
+        pool.append_heap_span(&mut self.spans, data)
+            .expect("cold spill heap allocation");
+        self.total_bytes = self.total_bytes.saturating_add(data.len());
+    }
+
+    #[inline]
+    pub(crate) fn clear(&mut self, pool: &mut FastPathChunkPool) {
+        while let Some(span) = self.spans.pop_front() {
+            pool.release_ref(span.chunk);
+        }
+        self.total_bytes = 0;
+    }
+
+    #[inline]
+    pub(crate) fn max_bytes_within_parts(
+        &self,
+        pool: &FastPathChunkPool,
+        max_bytes: usize,
+        max_parts: usize,
+    ) -> usize {
+        if max_bytes == 0 || max_parts == 0 || self.spans.is_empty() {
+            return 0;
+        }
+        let (mut acc, mut parts) = (0usize, 0usize);
+        let (mut prev_chunk, mut prev_end): (Option<&ChunkRef>, u32) = (None, 0);
+        for span in &self.spans {
+            let take = (span.len as usize).min(max_bytes - acc);
+            if take == 0 {
+                break;
+            }
+            if prev_chunk.is_some_and(|pc| pool.same_chunk(pc, &span.chunk) && prev_end == span.offset) {
+                prev_end += take as u32;
+            } else {
+                if parts == max_parts {
+                    break;
+                }
+                parts += 1;
+                prev_chunk = Some(&span.chunk);
+                prev_end = span.offset + take as u32;
+            }
+            acc += take;
+            if acc == max_bytes {
+                break;
+            }
+        }
+        acc
+    }
+
+    #[inline]
+    pub(crate) fn with_prefix_tx_parts<R>(
+        &self,
+        pool: &FastPathChunkPool,
+        len: usize,
+        f: impl FnOnce(&[TxPart<'_>]) -> R,
+    ) -> R {
+        debug_assert!(len > 0 && len <= self.total_bytes);
+        let front = self.spans.front().expect("non-empty unsent queue");
+        if front.len as usize >= len {
+            let start = front.offset as usize;
+            let slice = ChunkSlice::new(pool.arena().get(&front.chunk), start..start + len).expect("valid span");
+            return f(&[TxPart::Chunk(slice)]);
+        }
+        let mut coalesced = [(0usize, 0usize, 0usize); MAX_FAST_PATH_TX_PARTS];
+        let (mut part_count, mut remaining) = (0usize, len);
+        for (idx, span) in self.spans.iter().enumerate() {
+            let take = (span.len as usize).min(remaining);
+            if take == 0 {
+                break;
+            }
+            let (start, end) = (span.offset as usize, span.offset as usize + take);
+            if part_count > 0 {
+                let (pi, _, ref mut pe) = coalesced[part_count - 1];
+                if pool.same_chunk(&self.spans[pi].chunk, &span.chunk) && *pe == start {
+                    *pe = end;
+                    remaining -= take;
+                    if remaining == 0 {
+                        break;
+                    }
+                    continue;
+                }
+            }
+            debug_assert!(part_count < MAX_FAST_PATH_TX_PARTS);
+            coalesced[part_count] = (idx, start, end);
+            part_count += 1;
+            remaining -= take;
+            if remaining == 0 {
+                break;
+            }
+        }
+        let (i0, s0, e0) = coalesced[0];
+        let first = TxPart::Chunk(ChunkSlice::new(pool.arena().get(&self.spans[i0].chunk), s0..e0).unwrap());
+        let mut parts = [first; MAX_FAST_PATH_TX_PARTS];
+        for k in 1..part_count {
+            let (ik, sk, ek) = coalesced[k];
+            parts[k] = TxPart::Chunk(ChunkSlice::new(pool.arena().get(&self.spans[ik].chunk), sk..ek).unwrap());
+        }
+        f(&parts[..part_count])
+    }
+
+    #[inline]
+    pub(crate) fn front_contiguous_slice<'a>(&'a self, pool: &'a FastPathChunkPool, len: usize) -> Option<&'a [u8]> {
+        let front = self.spans.front()?;
+        if (front.len as usize) < len {
+            return None;
+        }
+        let start = front.offset as usize;
+        Some(pool.arena().get(&front.chunk).bytes(start..start + len))
+    }
+
+    #[inline]
+    pub(crate) fn copy_prefix_into(&self, pool: &FastPathChunkPool, dst: &mut [u8]) {
+        let (mut off, need) = (0usize, dst.len());
+        for span in &self.spans {
+            if off >= need {
+                break;
+            }
+            let take = (span.len as usize).min(need - off);
+            dst[off..off + take].copy_from_slice(&pool.span_bytes(span)[..take]);
+            off += take;
+        }
+        debug_assert_eq!(off, need);
+    }
+
+    #[inline]
+    pub(crate) fn front_span_bytes<'a>(&'a self, pool: &'a FastPathChunkPool) -> Option<&'a [u8]> {
+        self.spans.front().map(|s| pool.span_bytes(s))
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn compact_prefix(
+        &mut self,
+        pool: &mut FastPathChunkPool,
+        len: usize,
+        reclaim: &mut impl FnMut() -> io::Result<usize>,
+    ) -> Result<(), ChunkAllocError> {
+        let mut tmp = Vec::new();
+        tmp.try_reserve_exact(len).map_err(|_| ChunkAllocError::OutOfMemory)?;
+        tmp.resize(len, 0u8);
+        self.copy_prefix_into(pool, &mut tmp);
+        let mut compacted = VecDeque::new();
+        pool.append_into_vec_deque(&mut compacted, &tmp, reclaim)?;
+        if compacted.len() > MAX_FAST_PATH_TX_PARTS || self.spans.try_reserve(compacted.len()).is_err() {
+            let err = if compacted.len() > MAX_FAST_PATH_TX_PARTS {
+                ChunkAllocError::Exhausted
+            } else {
+                ChunkAllocError::OutOfMemory
+            };
+            while let Some(span) = compacted.pop_front() {
+                pool.release_ref(span.chunk);
+            }
+            return Err(err);
+        }
+        self.consume_prefix(pool, len);
+        while let Some(span) = compacted.pop_back() {
+            self.spans.push_front(span);
+        }
+        self.total_bytes = self.total_bytes.saturating_add(len);
+        Ok(())
+    }
+
+    pub(crate) fn take_prefix_flight_spans(&mut self, pool: &mut FastPathChunkPool, len: usize) -> FlightSpans {
+        debug_assert!(len > 0 && len <= self.total_bytes);
+        let mut remaining = len;
+        let mut out = FlightSpans::Empty;
+        while remaining > 0 {
+            let front_len = self.spans.front().expect("non-empty spans").len as usize;
+            let span = if front_len <= remaining {
+                remaining -= front_len;
+                self.spans.pop_front().unwrap()
+            } else {
+                let front = self.spans.front_mut().unwrap();
+                let offset = front.offset;
+                let dup = pool.dup(&front.chunk);
+                front.offset += remaining as u32;
+                front.len -= remaining as u32;
+                let take = remaining as u32;
+                remaining = 0;
+                ChunkSpan { chunk: dup, offset, len: take }
+            };
+            out.push_coalesced(pool, span);
+        }
+        self.total_bytes -= len;
+        out
+    }
+
+    #[inline]
+    pub(crate) fn consume_prefix(&mut self, pool: &mut FastPathChunkPool, len: usize) {
+        debug_assert!(len <= self.total_bytes);
+        let mut remaining = len;
+        while remaining > 0 {
+            let front_len = self.spans.front().expect("non-empty spans").len as usize;
+            if front_len <= remaining {
+                let span = self.spans.pop_front().unwrap();
+                pool.release_ref(span.chunk);
+                remaining -= front_len;
+            } else {
+                let front = self.spans.front_mut().unwrap();
+                front.offset += remaining as u32;
+                front.len -= remaining as u32;
+                remaining = 0;
+            }
+        }
+        self.total_bytes -= len;
+    }
+}
+
+#[derive(Debug)]
+pub(crate) enum FlightSpans {
+    Empty,
+    One(ChunkSpan),
+    Two([ChunkSpan; 2]),
+    Many(Vec<ChunkSpan>),
+}
+
+impl FlightSpans {
+    pub(crate) fn from_vec_deque(mut dq: VecDeque<ChunkSpan>) -> Self {
+        match dq.len() {
+            0 => Self::Empty,
+            1 => Self::One(dq.pop_front().unwrap()),
+            2 => Self::Two([dq.pop_front().unwrap(), dq.pop_front().unwrap()]),
+            _ => Self::Many(dq.into_iter().collect()),
+        }
+    }
+    #[inline(always)]
+    pub(crate) fn as_slice(&self) -> &[ChunkSpan] {
+        match self {
+            Self::Empty => &[],
+            Self::One(s) => core::slice::from_ref(s),
+            Self::Two(pair) => pair.as_slice(),
+            Self::Many(v) => v.as_slice(),
+        }
+    }
+    #[inline(always)] pub(crate) fn span_count(&self) -> usize { self.as_slice().len() }
+
+    fn push_coalesced(&mut self, pool: &mut FastPathChunkPool, span: ChunkSpan) {
+        let can_merge = |last: &ChunkSpan, s: &ChunkSpan| {
+            pool.same_chunk(&last.chunk, &s.chunk) && last.offset + last.len == s.offset
+        };
+        match self {
+            Self::Empty => *self = Self::One(span),
+            Self::One(s0) if can_merge(s0, &span) => {
+                s0.len += span.len;
+                pool.release_ref(span.chunk);
+            }
+            Self::One(_) => {
+                let Self::One(s0) = core::mem::replace(self, Self::Empty) else { unreachable!() };
+                *self = Self::Two([s0, span]);
+            }
+            Self::Two([_, s1]) if can_merge(s1, &span) => {
+                s1.len += span.len;
+                pool.release_ref(span.chunk);
+            }
+            Self::Two(_) => {
+                let Self::Two([s0, s1]) = core::mem::replace(self, Self::Empty) else { unreachable!() };
+                *self = Self::Many(vec![s0, s1, span]);
+            }
+            Self::Many(v) => {
+                if let Some(last) = v.last_mut() && can_merge(last, &span) {
+                    last.len += span.len;
+                    pool.release_ref(span.chunk);
+                } else {
+                    v.push(span);
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn release_all(&mut self, pool: &mut FastPathChunkPool) {
+        match core::mem::replace(self, Self::Empty) {
+            Self::Empty => {}
+            Self::One(s) => pool.release_ref(s.chunk),
+            Self::Two([s0, s1]) => {
+                pool.release_ref(s0.chunk);
+                pool.release_ref(s1.chunk);
+            }
+            Self::Many(v) => v.into_iter().for_each(|s| pool.release_ref(s.chunk)),
+        }
+    }
+
+    pub(crate) fn trim_front(&mut self, pool: &mut FastPathChunkPool, mut bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
+        match core::mem::replace(self, Self::Empty) {
+            Self::Empty => debug_assert_eq!(bytes, 0),
+            Self::One(mut s) => {
+                debug_assert!(bytes < s.len as usize);
+                s.offset += bytes as u32;
+                s.len -= bytes as u32;
+                *self = Self::One(s);
+            }
+            Self::Two([mut s0, mut s1]) => {
+                if bytes < s0.len as usize {
+                    s0.offset += bytes as u32;
+                    s0.len -= bytes as u32;
+                    *self = Self::Two([s0, s1]);
+                } else {
+                    bytes -= s0.len as usize;
+                    pool.release_ref(s0.chunk);
+                    debug_assert!(bytes < s1.len as usize);
+                    s1.offset += bytes as u32;
+                    s1.len -= bytes as u32;
+                    *self = Self::One(s1);
+                }
+            }
+            Self::Many(v) => {
+                let mut iter = v.into_iter();
+                let mut kept = Vec::new();
+                for mut span in &mut iter {
+                    let slen = span.len as usize;
+                    if bytes >= slen {
+                        pool.release_ref(span.chunk);
+                        bytes -= slen;
+                    } else {
+                        span.offset += bytes as u32;
+                        span.len -= bytes as u32;
+                        bytes = 0;
+                        kept.push(span);
+                        break;
+                    }
+                }
+                kept.extend(iter);
+                debug_assert_eq!(bytes, 0);
+                *self = match kept.len() {
+                    0 => Self::Empty,
+                    1 => Self::One(kept.pop().unwrap()),
+                    2 => {
+                        let s1 = kept.pop().unwrap();
+                        Self::Two([kept.pop().unwrap(), s1])
+                    }
+                    _ => Self::Many(kept),
+                };
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn copy_to_vec(&self, pool: &FastPathChunkPool, dst: &mut Vec<u8>) {
+        for span in self.as_slice() {
+            dst.extend_from_slice(pool.span_bytes(span));
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct ChunkConnFifo {
+    head: u32,
+    tail: u32,
+    bytes: usize,
+}
+impl Default for ChunkConnFifo {
+    fn default() -> Self {
+        Self { head: CHUNK_NODE_NONE, tail: CHUNK_NODE_NONE, bytes: 0 }
+    }
+}
+
+#[derive(Debug)]
+struct ChunkFlightNode {
+    tx_instant: Instant,
+    core_slot: u32,
+    seq_start: u32,
+    seq_end: u32,
+    payload_len: u32,
+    seg_mss: u16,
+    live: bool,
+    next_in_conn: u32,
+    age_prev: u32,
+    age_next: u32,
+    alloc_seq: u32,
+    spans: FlightSpans,
+}
+impl AgeNode<u32> for ChunkFlightNode {
+    #[inline(always)] fn age_prev(&self) -> u32 { self.age_prev }
+    #[inline(always)] fn age_next(&self) -> u32 { self.age_next }
+    #[inline(always)] fn set_age_prev(&mut self, idx: u32) { self.age_prev = idx; }
+    #[inline(always)] fn set_age_next(&mut self, idx: u32) { self.age_next = idx; }
+    #[inline(always)] fn tx_instant(&self) -> Instant { self.tx_instant }
+    #[inline(always)] fn core_slot(&self) -> u32 { self.core_slot }
+    #[inline(always)] fn alloc_seq(&self) -> u32 { self.alloc_seq }
+}
+
+/// Lazily allocated zero-copy chunk flight retransmit table with O(1) age list.
+pub(crate) struct ChunkRetxTable {
+    nodes: Vec<ChunkFlightNode>,
+    conn_fifos: Vec<ChunkConnFifo>,
+    age: AgeList<u32>,
+    total_bytes: usize,
+}
+impl Default for ChunkRetxTable {
+    fn default() -> Self { Self::new() }
+}
+impl ChunkRetxTable {
+    #[inline]
+    pub(crate) const fn new() -> Self {
+        Self {
+            nodes: Vec::new(),
+            conn_fifos: Vec::new(),
+            age: AgeList::new(CHUNK_NODE_NONE),
+            total_bytes: 0,
+        }
+    }
+    #[inline(always)] pub(crate) fn live_count(&self) -> usize { self.age.live_count }
+    #[inline(always)] pub(crate) fn total_bytes(&self) -> usize { self.total_bytes }
+    #[inline(always)]
+    pub(crate) fn conn_has_flights(&self, core_slot: u32) -> bool {
+        self.age.live_count != 0
+            && self.conn_fifos.get(core_slot as usize).is_some_and(|f| f.head != CHUNK_NODE_NONE)
+    }
+    #[inline(always)]
+    pub(crate) fn conn_bytes(&self, core_slot: u32) -> usize {
+        if self.age.live_count == 0 {
+            return 0;
+        }
+        self.conn_fifos.get(core_slot as usize).map_or(0, |f| f.bytes)
+    }
+    #[inline]
+    pub(crate) fn try_reserve_for_push(&mut self, max_connections: usize, extra_nodes: usize) -> Result<(), AllocError> {
+        if self.conn_fifos.len() < max_connections {
+            self.conn_fifos
+                .try_reserve_exact(max_connections - self.conn_fifos.len())
+                .map_err(|_| AllocError::OutOfMemory)?;
+            self.conn_fifos.resize(max_connections, ChunkConnFifo::default());
+        }
+        let need_growth = if extra_nodes == 1 && self.age.free_head != CHUNK_NODE_NONE {
+            0
+        } else {
+            extra_nodes
+        };
+        if need_growth != 0 {
+            if self.nodes.len().saturating_add(need_growth) >= CHUNK_NODE_NONE as usize {
+                return Err(AllocError::OutOfMemory);
+            }
+            self.nodes.try_reserve(need_growth).map_err(|_| AllocError::OutOfMemory)?;
+        }
+        Ok(())
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn push_flight(
+        &mut self,
+        core_slot: u32,
+        tx_instant: Instant,
+        seq_start: u32,
+        seq_end: u32,
+        payload_len: u32,
+        seg_mss: u16,
+        spans: FlightSpans,
+    ) -> u32 {
+        debug_assert!((core_slot as usize) < self.conn_fifos.len() && payload_len > 0);
+        let seq = self.age.next_alloc_seq();
+        let node_val = ChunkFlightNode {
+            tx_instant,
+            core_slot,
+            seq_start,
+            seq_end,
+            payload_len,
+            seg_mss,
+            live: true,
+            next_in_conn: CHUNK_NODE_NONE,
+            age_prev: self.age.age_tail,
+            age_next: CHUNK_NODE_NONE,
+            alloc_seq: seq,
+            spans,
+        };
+        let idx = if let Some(s) = self.age.pop_free(&self.nodes) {
+            self.nodes[s as usize] = node_val;
+            s
+        } else {
+            let s = self.nodes.len() as u32;
+            self.nodes.push(node_val);
+            s
+        };
+        self.age.link_tail(&mut self.nodes, idx);
+        self.total_bytes = self.total_bytes.saturating_add(payload_len as usize);
+        let fifo = &mut self.conn_fifos[core_slot as usize];
+        fifo.bytes = fifo.bytes.saturating_add(payload_len as usize);
+        if fifo.head == CHUNK_NODE_NONE {
+            fifo.head = idx;
+            fifo.tail = idx;
+        } else {
+            self.nodes[fifo.tail as usize].next_in_conn = idx;
+            fifo.tail = idx;
+        }
+        idx
+    }
+    #[inline] pub(crate) fn note_out_of_order_tx(&mut self) { self.age.note_out_of_order_tx(); }
+
+    #[inline]
+    fn retire_node(&mut self, idx: u32, pool: &mut FastPathChunkPool) -> usize {
+        let node = &mut self.nodes[idx as usize];
+        if !node.live {
+            return 0;
+        }
+        let payload_len = node.payload_len as usize;
+        node.spans.release_all(pool);
+        node.live = false;
+        node.payload_len = 0;
+        node.seg_mss = 0;
+        node.next_in_conn = CHUNK_NODE_NONE;
+        self.age.unlink_and_free(&mut self.nodes, idx);
+        self.total_bytes = self.total_bytes.saturating_sub(payload_len);
+        payload_len
+    }
+
+    pub(crate) fn retire_conn_acked(
+        &mut self,
+        core_slot: u32,
+        acked_to: u32,
+        in_flight_segs: u16,
+        pool: &mut FastPathChunkPool,
+    ) -> bool {
+        let cidx = core_slot as usize;
+        let Some(fifo_copy) = self.conn_fifos.get(cidx).copied() else {
+            return false;
+        };
+        if fifo_copy.head == CHUNK_NODE_NONE {
+            return false;
+        }
+        if in_flight_segs == 0 {
+            self.commit_detach_conn_fifo(core_slot, pool);
+            return false;
+        }
+        let (mut cur, mut bytes_rem) = (fifo_copy.head, fifo_copy.bytes);
+        while cur != CHUNK_NODE_NONE {
+            let (seq_start, seq_end, next) = {
+                let n = &self.nodes[cur as usize];
+                (n.seq_start, n.seq_end, n.next_in_conn)
+            };
+            if (acked_to.wrapping_sub(seq_end) as i32) >= 0 {
+                bytes_rem = bytes_rem.saturating_sub(self.retire_node(cur, pool));
+                cur = next;
+            } else {
+                let partial = acked_to.wrapping_sub(seq_start) as i32;
+                if partial > 0 {
+                    let delta = partial as usize;
+                    let n = &mut self.nodes[cur as usize];
+                    let plen = n.payload_len as usize;
+                    debug_assert!(delta < plen);
+                    if delta < plen {
+                        n.spans.trim_front(pool, delta);
+                        n.seq_start = acked_to;
+                        n.payload_len = (plen - delta) as u32;
+                        if n.seg_mss != 0 && n.payload_len <= u32::from(n.seg_mss) {
+                            n.seg_mss = 0;
+                        }
+                        self.total_bytes = self.total_bytes.saturating_sub(delta);
+                        bytes_rem = bytes_rem.saturating_sub(delta);
+                    }
+                }
+                break;
+            }
+        }
+        let fifo = &mut self.conn_fifos[cidx];
+        fifo.head = cur;
+        if cur == CHUNK_NODE_NONE {
+            fifo.tail = CHUNK_NODE_NONE;
+            fifo.bytes = 0;
+            false
+        } else {
+            fifo.bytes = bytes_rem;
+            true
+        }
+    }
+
+    pub(crate) fn commit_detach_conn_fifo(&mut self, core_slot: u32, pool: &mut FastPathChunkPool) {
+        let Some(fifo) = self.conn_fifos.get_mut(core_slot as usize) else {
+            return;
+        };
+        let mut cur = fifo.head;
+        *fifo = ChunkConnFifo::default();
+        while cur != CHUNK_NODE_NONE {
+            let next = self.nodes[cur as usize].next_in_conn;
+            let _ = self.retire_node(cur, pool);
+            cur = next;
+        }
+    }
+
+    pub(crate) fn clear_all(&mut self, pool: &mut FastPathChunkPool) {
+        let mut cur = self.age.age_head;
+        while cur != CHUNK_NODE_NONE {
+            let next = self.nodes[cur as usize].age_next;
+            let _ = self.retire_node(cur, pool);
+            cur = next;
+        }
+        self.conn_fifos.fill(ChunkConnFifo::default());
+        debug_assert_eq!((self.age.live_count, self.total_bytes), (0, 0));
+    }
+
+    #[inline(always)]
+    pub(crate) fn oldest_reached_floor(&self, now: Instant, pto_ticks: u64) -> bool {
+        self.age.oldest_reached_floor(&self.nodes, now, pto_ticks)
+    }
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn scan_floor_expired(
+        &self,
+        now: Instant,
+        pto_ticks: u64,
+        skip: impl FnMut(u32) -> bool,
+        visit: impl FnMut(u32) -> bool,
+    ) -> Option<Instant> {
+        self.age.scan_floor_expired(&self.nodes, now, pto_ticks, skip, visit)
+    }
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn earliest_exact_deadline(
+        &self,
+        deadline_for: impl FnMut(u32, Instant) -> Option<Instant>,
+    ) -> Option<Instant> {
+        self.age.earliest_exact_deadline(&self.nodes, deadline_for)
+    }
+
+    pub(crate) fn collect_conn_nodes(&self, core_slot: u32, out_nodes: &mut Vec<u32>) {
+        out_nodes.clear();
+        let Some(fifo) = self.conn_fifos.get(core_slot as usize) else {
+            return;
+        };
+        let mut cur = fifo.head;
+        while cur != CHUNK_NODE_NONE {
+            out_nodes.push(cur);
+            cur = self.nodes[cur as usize].next_in_conn;
+        }
+    }
+
+    pub(crate) fn prepare_handoff_scratch(
+        &self,
+        nodes: &[u32],
+        pool: &FastPathChunkPool,
+        scratch: &mut Vec<u8>,
+    ) -> Result<Vec<(usize, usize)>, AllocError> {
+        scratch.clear();
+        let total_multi: usize = nodes
+            .iter()
+            .filter_map(|&idx| {
+                let n = &self.nodes[idx as usize];
+                (n.spans.span_count() > 1).then_some(n.payload_len as usize)
+            })
+            .sum();
+        if total_multi > scratch.capacity() {
+            scratch.try_reserve(total_multi - scratch.len()).map_err(|_| AllocError::OutOfMemory)?;
+        }
+        let mut ranges = Vec::new();
+        ranges.try_reserve_exact(nodes.len()).map_err(|_| AllocError::OutOfMemory)?;
+        for &idx in nodes {
+            let n = &self.nodes[idx as usize];
+            if n.spans.span_count() > 1 {
+                let start = scratch.len();
+                n.spans.copy_to_vec(pool, scratch);
+                ranges.push((start, scratch.len()));
+            } else {
+                ranges.push((usize::MAX, 0));
+            }
+        }
+        Ok(ranges)
+    }
+
+    #[inline]
+    pub(crate) fn flight_slice<'a>(
+        &'a self,
+        node_idx: u32,
+        pool: &'a FastPathChunkPool,
+        scratch: &'a [u8],
+        scratch_range: (usize, usize),
+    ) -> FastPathFlightSlice<'a> {
+        let n = &self.nodes[node_idx as usize];
+        let payload = if scratch_range.0 != usize::MAX {
+            &scratch[scratch_range.0..scratch_range.1]
+        } else {
+            pool.span_bytes(&n.spans.as_slice()[0])
+        };
+        debug_assert_eq!(payload.len(), n.payload_len as usize);
+        FastPathFlightSlice {
+            seq_start: n.seq_start,
+            seq_end: n.seq_end,
+            payload,
+            tx_instant: n.tx_instant,
+            seg_mss: n.seg_mss,
+        }
+    }
+}
+
+// =========================================================================
+// Atomic fast-to-cold handoff tracker & state machine
+// =========================================================================
+
+const FLAG_PENDING: u8 = 1 << 0;
+const FLAG_PTO: u8 = 1 << 1;
+const FLAG_DELACK: u8 = 1 << 2;
+
+#[derive(Clone, Debug)]
+pub(crate) struct PendingIcmpPtb {
+    pub(crate) next_hop_mtu: u16,
+    pub(crate) envelope: Option<ntcp_host::ProcessedEnvelope>,
+    pub(crate) datagram: Vec<u8>,
+}
+
+#[derive(Default)]
+pub(crate) struct HandoffTracker {
+    flags: Vec<u8>,
+    pending: Vec<u32>,
+    pending_ptb: Vec<(u32, PendingIcmpPtb)>,
+}
+
+impl HandoffTracker {
+    pub(crate) fn try_new(max_connections: usize) -> Result<Self, AllocError> {
+        let mut flags = Vec::new();
+        flags.try_reserve_exact(max_connections).map_err(|_| AllocError::OutOfMemory)?;
+        flags.resize(max_connections, 0);
+        Ok(Self { flags, pending: Vec::new(), pending_ptb: Vec::new() })
+    }
+    #[inline(always)] pub(crate) fn is_empty(&self) -> bool { self.pending.is_empty() }
+    #[inline(always)] pub(crate) fn pending_slots(&self) -> &[u32] { &self.pending }
+    #[inline(always)]
+    pub(crate) fn is_pending(&self, core_slot: u32) -> bool {
+        !self.pending.is_empty()
+            && self.flags.get(core_slot as usize).is_some_and(|&f| (f & FLAG_PENDING) != 0)
+    }
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn mark_pending(&mut self, core_slot: u32, promote_timeout: bool, is_delack: bool) {
+        let Some(f) = self.flags.get_mut(core_slot as usize) else {
+            return;
+        };
+        if (*f & FLAG_PENDING) == 0 {
+            *f |= FLAG_PENDING;
+            self.pending.push(core_slot);
+        }
+        if promote_timeout {
+            *f |= FLAG_PTO | if is_delack { FLAG_DELACK } else { 0 };
+        }
+    }
+    #[inline]
+    pub(crate) fn take_pto_flags(&mut self, core_slot: u32) -> Option<bool> {
+        let f = self.flags.get_mut(core_slot as usize)?;
+        if (*f & FLAG_PTO) == 0 {
+            return None;
+        }
+        let is_delack = (*f & FLAG_DELACK) != 0;
+        *f &= !(FLAG_PTO | FLAG_DELACK);
+        Some(is_delack)
+    }
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn record_pending_ptb_with_envelope(
+        &mut self,
+        core_slot: u32,
+        next_hop_mtu: u16,
+        envelope: Option<ntcp_host::ProcessedEnvelope>,
+        datagram: &[u8],
+    ) -> bool {
+        if (core_slot as usize) >= self.flags.len() || datagram.is_empty() || datagram.len() > MAX_PENDING_PTB_BYTES {
+            return false;
+        }
+        if let Some((_, existing)) = self.pending_ptb.iter_mut().find(|(cs, _)| *cs == core_slot) {
+            let replaces = (existing.next_hop_mtu == 0 && next_hop_mtu != 0)
+                || (next_hop_mtu != 0 && next_hop_mtu < existing.next_hop_mtu);
+            if !replaces {
+                return true;
+            }
+            let mut copy = Vec::new();
+            if copy.try_reserve_exact(datagram.len()).is_err() {
+                return false;
+            }
+            copy.extend_from_slice(datagram);
+            *existing = PendingIcmpPtb { next_hop_mtu, envelope, datagram: copy };
+            return true;
+        }
+        let mut copy = Vec::new();
+        if copy.try_reserve_exact(datagram.len()).is_err() || self.pending_ptb.try_reserve(1).is_err() {
+            return false;
+        }
+        copy.extend_from_slice(datagram);
+        self.pending_ptb.push((core_slot, PendingIcmpPtb { next_hop_mtu, envelope, datagram: copy }));
+        true
+    }
+    #[inline]
+    pub(crate) fn take_pending_ptb(&mut self, core_slot: u32) -> Option<PendingIcmpPtb> {
+        let pos = self.pending_ptb.iter().position(|(cs, _)| *cs == core_slot)?;
+        Some(self.pending_ptb.swap_remove(pos).1)
+    }
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn clear(&mut self, core_slot: u32) -> (bool, bool) {
+        if let Some(pos) = self.pending_ptb.iter().position(|(cs, _)| *cs == core_slot) {
+            self.pending_ptb.swap_remove(pos);
+        }
+        let Some(f) = self.flags.get_mut(core_slot as usize) else {
+            return (false, false);
+        };
+        let (was_pending, had_pto, is_delack) = ((*f & FLAG_PENDING) != 0, (*f & FLAG_PTO) != 0, (*f & FLAG_DELACK) != 0);
+        *f &= !(FLAG_PENDING | FLAG_PTO | FLAG_DELACK);
+        if was_pending && let Some(pos) = self.pending.iter().position(|&cs| cs == core_slot) {
+            self.pending.swap_remove(pos);
+        }
+        (had_pto, is_delack)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum HandoffOutcome {
+    Synced { rx_injected: bool, pto_promoted: bool, delack_promoted: bool },
+    Blocked,
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn inject_conn_tx_to_cold(
+    endpoint: &mut Endpoint,
+    retx_ring: Option<&mut FastPathRetxRing>,
+    fifo: Option<&mut ConnTxFifo>,
+    chunk_retx: &mut ChunkRetxTable,
+    chunk_pool: &mut FastPathChunkPool,
+    handoff_scratch: &mut Vec<u8>,
+    core_slot: u32,
+) -> bool {
+    let has_chunks = chunk_retx.conn_has_flights(core_slot);
+    if !has_chunks {
+        let (Some(ring), Some(fifo)) = (retx_ring, fifo) else { return true; };
+        if fifo.is_empty() {
+            return true;
+        }
+        if let Some(single) = ring.peek_single_slot(fifo) {
+            if !endpoint.fast_path_inject_flights(core_slot, &[ring.flight_slice(single)]) {
+                return false;
+            }
+            ring.commit_detach_single_slot(fifo, single);
+            return true;
+        }
+        let mut slots = Vec::new();
+        ring.collect_conn_fifo(fifo, &mut slots);
+        let flights: Vec<_> = slots.iter().map(|&s| ring.flight_slice(s)).collect();
+        if !endpoint.fast_path_inject_flights(core_slot, &flights) {
+            return false;
+        }
+        ring.commit_detach_conn_fifo(fifo);
+        return true;
+    }
+
+    let mut ring_slots = Vec::new();
+    let has_ring = match (&retx_ring, &fifo) {
+        (Some(ring), Some(fifo)) if !fifo.is_empty() => {
+            ring.collect_conn_fifo(fifo, &mut ring_slots);
+            !ring_slots.is_empty()
+        }
+        _ => false,
+    };
+    let mut chunk_nodes = Vec::new();
+    chunk_retx.collect_conn_nodes(core_slot, &mut chunk_nodes);
+    let Ok(scratch_ranges) = chunk_retx.prepare_handoff_scratch(&chunk_nodes, chunk_pool, handoff_scratch) else {
+        return false;
+    };
+    let mut flights = Vec::new();
+    if flights.try_reserve_exact(ring_slots.len() + chunk_nodes.len()).is_err() {
+        return false;
+    }
+    if has_ring {
+        let ring = retx_ring.as_deref().unwrap();
+        for &slot in &ring_slots {
+            flights.push(ring.flight_slice(slot));
+        }
+    }
+    for (&node_idx, &range) in chunk_nodes.iter().zip(scratch_ranges.iter()) {
+        flights.push(chunk_retx.flight_slice(node_idx, chunk_pool, handoff_scratch, range));
+    }
+    let injected = endpoint.fast_path_inject_flights(core_slot, &flights);
+    drop(flights);
+    handoff_scratch.clear();
+    if !injected {
+        return false;
+    }
+    if has_ring && let (Some(ring), Some(fifo)) = (retx_ring, fifo) {
+        ring.commit_detach_conn_fifo(fifo);
+    }
+    chunk_retx.commit_detach_conn_fifo(core_slot, chunk_pool);
+    true
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn sync_core_slot_to_cold_with_chunks(
+    endpoint: &mut Endpoint,
+    retx_ring: Option<&mut FastPathRetxRing>,
+    fifo: Option<&mut ConnTxFifo>,
+    chunk_retx: &mut ChunkRetxTable,
+    chunk_pool: &mut FastPathChunkPool,
+    handoff_scratch: &mut Vec<u8>,
+    pending_rx: Option<&mut PendingFastRx>,
+    mut delack_ring: Option<&mut FastPathDelayedAckRing>,
+    mut conn_delack_slot: Option<&mut u16>,
+    handoff: &mut HandoffTracker,
+    core_slot: u32,
+    now: Instant,
+) -> HandoffOutcome {
+    let mut clear_delack = || {
+        if let (Some(ring), Some(slot_ref)) = (delack_ring.as_deref_mut(), conn_delack_slot.as_deref_mut()) {
+            let dslot = *slot_ref;
+            if dslot != FAST_PATH_NONE_U16 {
+                *slot_ref = FAST_PATH_NONE_U16;
+                ring.retire(dslot);
+            }
+        }
+    };
+    let (mut rx_injected, mut pto_promoted, mut delack_promoted) = (false, false, false);
+    let _ = endpoint.advance_clock(now);
+
+    let has_tx = (retx_ring.is_some() && fifo.as_deref().is_some_and(|f| !f.is_empty()))
+        || chunk_retx.conn_has_flights(core_slot);
+    if has_tx {
+        if !inject_conn_tx_to_cold(endpoint, retx_ring, fifo, chunk_retx, chunk_pool, handoff_scratch, core_slot) {
+            handoff.mark_pending(core_slot, false, false);
+            return HandoffOutcome::Blocked;
+        }
+        clear_delack();
+        if endpoint.fast_path_slot_is_closed(core_slot) {
+            if let Some(pending) = pending_rx {
+                let _ = pending.clear();
+            }
+            let _ = handoff.take_pto_flags(core_slot);
+            return HandoffOutcome::Synced { rx_injected: false, pto_promoted: false, delack_promoted: false };
+        }
+        if let Some(is_delack) = handoff.take_pto_flags(core_slot) {
+            if is_delack { delack_promoted = true; } else { pto_promoted = true; }
+            endpoint.fast_path_promote_timeout(core_slot, now);
+        }
+    }
+
+    if let Some(pending) = pending_rx && !pending.is_empty() {
+        let mut frames = pending.drain_to_options();
+        if endpoint.fast_path_inject_unread_rx_batch(core_slot, &mut frames, now) != frames.len() {
+            pending.restore_from_options(frames);
+            if endpoint.fast_path_slot_is_closed(core_slot) {
+                let _ = pending.clear();
+                clear_delack();
+                let _ = handoff.take_pto_flags(core_slot);
+                return HandoffOutcome::Synced { rx_injected: false, pto_promoted, delack_promoted };
+            }
+            handoff.mark_pending(core_slot, false, false);
+            return HandoffOutcome::Blocked;
+        }
+        rx_injected = true;
+    }
+
+    clear_delack();
+
+    if (endpoint.fast_path_slot_hot(core_slot).is_some_and(HotFastPathConn::fast_ok)
+        || endpoint.fast_path_slot_sync_pending(core_slot))
+        && !endpoint.fast_path_inject_flights(core_slot, &[])
+    {
+        handoff.mark_pending(core_slot, false, false);
+        return HandoffOutcome::Blocked;
+    }
+
+    if let Some(is_delack) = handoff.take_pto_flags(core_slot) && !endpoint.fast_path_slot_is_closed(core_slot) {
+        if is_delack { delack_promoted = true; } else { pto_promoted = true; }
+        endpoint.fast_path_promote_timeout(core_slot, now);
+    }
+
+    HandoffOutcome::Synced { rx_injected, pto_promoted, delack_promoted }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use super::super::complete_tcp_checksum_from_pseudo_parts;
+
+    #[test]
+    fn chunk_unsent_coalesce_sge_compact_retx_trim_and_parts_checksum() {
+        // Odd-boundary multi-part TCP checksum parity with contiguous checksum.
+        let mut hdr_parts = [0u8; 20];
+        let mut hdr_flat = [0u8; 20];
+        hdr_parts[16..18].copy_from_slice(&0x1234u16.to_be_bytes());
+        hdr_flat[16..18].copy_from_slice(&0x1234u16.to_be_bytes());
+        let mut c = TxChunk::try_heap(16).unwrap();
+        c.append(b"abcdefghij");
+        complete_tcp_checksum_from_pseudo_parts(
+            &mut hdr_parts,
+            &[
+                TxPart::Chunk(ChunkSlice::new(&c, 0..3).unwrap()),
+                TxPart::Chunk(ChunkSlice::new(&c, 3..5).unwrap()),
+                TxPart::Chunk(ChunkSlice::new(&c, 5..10).unwrap()),
+            ],
+        );
+        super::super::complete_tcp_checksum_from_pseudo(&mut hdr_flat, b"abcdefghij");
+        assert_eq!(hdr_parts[16..18], hdr_flat[16..18]);
+
+        // ChunkUnsentQueue coalescing, SGE cap, compact_prefix, and ChunkRetxTable partial-ACK trim.
+        let mut pool = FastPathChunkPool::new();
+        pool.ensure_source(|| Box::new(ntcp_io::HeapChunkSource::new(64)));
+        let mut q = ChunkUnsentQueue::new(0, 1, 0);
+        let mut reclaim = || Ok(0usize);
+        for i in 0u8..12 {
+            q.push_bytes(&mut pool, &[i; 16], 10, &mut reclaim).unwrap();
+        }
+        assert_eq!(q.len(), 192);
+        let spans = q.take_prefix_flight_spans(&mut pool, 140);
+        assert!(spans.span_count() >= 2 && q.len() == 52);
+
+        let mut retx = ChunkRetxTable::new();
+        retx.try_reserve_for_push(4, 2).unwrap();
+        retx.push_flight(0, 100, 1000, 1140, 140, 64, spans);
+        assert!(retx.retire_conn_acked(0, 1080, 1, &mut pool));
+        assert_eq!(retx.conn_bytes(0), 60);
+        assert!(!retx.retire_conn_acked(0, 1140, 0, &mut pool));
+        q.clear(&mut pool);
+        pool.release_tail();
+        assert_eq!((retx.live_count(), pool.live()), (0, 0));
+    }
+}

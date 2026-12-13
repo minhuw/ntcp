@@ -7,7 +7,10 @@ use crate::{
     BlockReason, ConnId, Error, EthernetNextHop, Event, FastPathReadyEvent, Link, ListenerId,
     Network, NetworkConfig, PacketIo, WorkBudget, WriteOptions,
 };
-use ntcp_fast_path::{complete_tcp_checksum_from_pseudo, ipv4_header_checksum_20b};
+use crate::fast_path_core::{
+    FAST_PATH_RETX_SLOT_BYTES, MAX_FAST_PATH_TX_PARTS, complete_tcp_checksum_from_pseudo,
+    ipv4_header_checksum_20b,
+};
 use ntcp_io::{
     FastPathTxFlags, PacketLayer, RX_BURST_MAX, RxBurstSlot, RxFrame, TcpSegmentationCapabilities,
     TcpSegmentationError, TcpSegmentationRequest, TransmitError, TransmitRequest, TxChunk,
@@ -877,7 +880,7 @@ impl PacketIo for TestIo {
             "staged scalar frames MUST be flushed before io.transmit_packet"
         );
         assert!(
-            packet.payload.len() <= ntcp_fast_path::MAX_FAST_PATH_TX_PARTS,
+            packet.payload.len() <= MAX_FAST_PATH_TX_PARTS,
             "transmit_packet exceeded SGE cap: {}",
             packet.payload.len()
         );
@@ -949,7 +952,7 @@ impl PacketIo for TestIo {
             self.max_packet_len
         );
         verify_and_finish_eth_ipv4_tcp(&mut frame, false, request.tcp_checksum_offload, false);
-        if payload_len > ntcp_fast_path::FAST_PATH_RETX_SLOT_BYTES {
+        if payload_len > FAST_PATH_RETX_SLOT_BYTES {
             self.stats
                 .tx_packet_jumbo_scalar_calls
                 .set(self.stats.tx_packet_jumbo_scalar_calls.get() + 1);

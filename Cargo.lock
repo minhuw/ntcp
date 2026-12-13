@@ -143,17 +143,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ntcp-fast-path"
-version = "0.0.1"
-dependencies = [
- "ntcp",
- "ntcp-buffer",
- "ntcp-host",
- "ntcp-io",
- "ntcp-ip-common",
-]
-
-[[package]]
 name = "ntcp-host"
 version = "0.0.1"
 dependencies = [
@@ -278,14 +267,15 @@ dependencies = [
  "libc",
  "ntcp",
  "ntcp-arp",
+ "ntcp-buffer",
  "ntcp-ethernet",
- "ntcp-fast-path",
  "ntcp-host",
  "ntcp-icmp",
  "ntcp-io",
  "ntcp-io-af-packet",
  "ntcp-io-tun",
  "ntcp-ip",
+ "ntcp-ip-common",
  "ntcp-ip6",
  "sha2",
 ]

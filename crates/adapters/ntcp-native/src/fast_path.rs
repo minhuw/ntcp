@@ -32,16 +32,18 @@ use ntcp_io::{
     FastPathTxFlags, PacketLayer, RX_BURST_MAX, RxBurstSlot, RxChecksum, RxFrame,
     TcpSegmentationRequest, TransmitError, TransmitRequest, TxOutcome,
 };
-use ntcp_fast_path::{
-    ChunkAllocError, ChunkRetxTable, ChunkUnsentQueue, ConnTxFifo, FAST_PATH_DELACK_MAX_SLOTS,
-    FastPathChunkPool, FastPathClockCache, HandoffOutcome, HandoffTracker,
-    LazyFastPathDelayedAckRing, LazyFastPathRetxRing, MAX_FAST_PATH_TX_PARTS, PendingFastRx,
-    PendingIcmpPtb, complete_tcp_checksum_from_pseudo, complete_tcp_checksum_from_pseudo_parts,
-    copy_small_slice, ipv4_header_checksum_20b, prefetch_t0, promoted_tcp_is_pure_ack,
-    raw_eth_ipv4_tcp_demux_key, raw_ipv4_icmp_quoted_tcp_demux_key, raw_ipv4_tcp_demux_key,
-    sync_core_slot_to_cold_with_chunks, ticks_from_us,
+use crate::fast_path_core::{
+    ChunkAllocError, ChunkRetxTable, ChunkUnsentQueue, ConnTxFifo, FastPathChunkPool,
+    FastPathClockCache, HandoffOutcome, HandoffTracker, LazyFastPathDelayedAckRing,
+    LazyFastPathRetxRing, MAX_FAST_PATH_TX_PARTS, PendingFastRx, PendingIcmpPtb,
+    complete_tcp_checksum_from_pseudo, complete_tcp_checksum_from_pseudo_parts, copy_small_slice,
+    ipv4_header_checksum_20b, prefetch_t0, promoted_tcp_is_pure_ack, raw_eth_ipv4_tcp_demux_key,
+    raw_ipv4_icmp_quoted_tcp_demux_key, raw_ipv4_tcp_demux_key, sync_core_slot_to_cold_with_chunks,
+    ticks_from_us,
 };
-pub use ntcp_fast_path::{FAST_PATH_RETX_MAX_SLOTS as FAST_PATH_RETX_SLOTS, FAST_PATH_RETX_SLOT_BYTES};
+pub use crate::fast_path_core::{
+    FAST_PATH_RETX_MAX_SLOTS as FAST_PATH_RETX_SLOTS, FAST_PATH_RETX_SLOT_BYTES,
+};
 use std::{collections::VecDeque, io, net::{IpAddr, SocketAddr}, ptr};
 
 /// Number of concurrent per-connection fast-TX coalescing slots in one burst
@@ -805,8 +807,7 @@ impl FastPathState {
     ) -> Result<Self> {
         let tx_ipv4_offload = conn_cfg.tcp_checksum_offload;
         let retx_ring = LazyFastPathRetxRing::default_native();
-        let delack_ring =
-            LazyFastPathDelayedAckRing::new(FAST_PATH_DELACK_MAX_SLOTS).map_err(|_| Error::Capacity)?;
+        let delack_ring = LazyFastPathDelayedAckRing::new_native();
         let handoff = HandoffTracker::try_new(max_connections).map_err(|_| Error::Capacity)?;
         let default_send_cap = conn_cfg.send_capacity.min(u32::MAX as usize) as u32;
 
@@ -9448,7 +9449,7 @@ mod tests {
         BlockReason, CloseReason, EthernetNextHop, Event, NetworkConfig, ReadOutcome, State,
         WorkBudget, WriteOptions, test_support::*,
     };
-    use ntcp_fast_path::{FastPathRetxRing, burst_now_us, burst_ts_tick};
+    use crate::fast_path_core::{FastPathRetxRing, burst_now_us, burst_ts_tick};
     use ntcp_io::{RxBurstSlot, TxCompletion};
     use std::{
         collections::VecDeque,

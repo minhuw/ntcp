@@ -15,6 +15,7 @@ mod handle_tests;
 pub(crate) mod test_support;
 mod inbox;
 mod fast_path;
+mod fast_path_core;
 mod shared;
 mod toeplitz;
 mod types;

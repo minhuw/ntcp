@@ -1,0 +1,387 @@
+// SPDX-License-Identifier: MIT
+//! Internal fast-path primitives for `ntcp-native`: rings, chunk TX, checksums,
+//! clock cache, owned unread RX queue, and atomic cold handoff.
+
+pub(crate) mod chunk_tx;
+pub(crate) mod rings;
+
+pub(crate) use chunk_tx::{
+    ChunkAllocError, ChunkRetxTable, ChunkUnsentQueue, FastPathChunkPool, HandoffOutcome,
+    HandoffTracker, MAX_FAST_PATH_TX_PARTS, PendingIcmpPtb, sync_core_slot_to_cold_with_chunks,
+};
+pub(crate) use rings::{ConnTxFifo, FastPathRetxRing, LazyFastPathDelayedAckRing, LazyFastPathRetxRing};
+pub use rings::{FAST_PATH_RETX_MAX_SLOTS, FAST_PATH_RETX_SLOT_BYTES};
+
+use ntcp::{CallerTimebase, FastPathDemuxKey, Instant, TimestampGranularity};
+use ntcp_io::RxFrame;
+use std::collections::VecDeque;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum AllocError {
+    InvalidCapacity,
+    OutOfMemory,
+}
+
+/// Prefetch a cache line into L1D (`T0`). Non-faulting architectural hint.
+#[inline(always)]
+pub(crate) fn prefetch_t0<T>(ptr: *const T) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        #[allow(unsafe_code)]
+        // SAFETY: x86 `_mm_prefetch` is a non-faulting cache hint; null or
+        // unmapped addresses are architecturally ignored.
+        unsafe {
+            core::arch::x86_64::_mm_prefetch::<{ core::arch::x86_64::_MM_HINT_T0 }>(
+                ptr.cast::<i8>(),
+            );
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = ptr;
+}
+
+/// Copy `src` into `dst[..src.len()]`, keeping small RPC replies (`<= 128 B`)
+/// inline without a `memcpy@PLT` call.
+#[inline(always)]
+pub(crate) fn copy_small_slice(dst: &mut [u8], src: &[u8]) {
+    let len = src.len();
+    debug_assert!(dst.len() >= len);
+    if len <= 128 {
+        if len >= 64 {
+            dst[..64].copy_from_slice(&src[..64]);
+            dst[len - 64..len].copy_from_slice(&src[len - 64..len]);
+        } else if len >= 32 {
+            dst[..32].copy_from_slice(&src[..32]);
+            dst[len - 32..len].copy_from_slice(&src[len - 32..len]);
+        } else if len >= 16 {
+            dst[..16].copy_from_slice(&src[..16]);
+            dst[len - 16..len].copy_from_slice(&src[len - 16..len]);
+        } else if len >= 8 {
+            dst[..8].copy_from_slice(&src[..8]);
+            dst[len - 8..len].copy_from_slice(&src[len - 8..len]);
+        } else {
+            dst[..len].copy_from_slice(src);
+        }
+    } else {
+        dst[..len].copy_from_slice(src);
+    }
+}
+
+#[inline(always)]
+pub(crate) fn ticks_from_us(timebase: CallerTimebase, us: u64) -> u64 {
+    match timebase.units_per_second {
+        1_000_000 => us,
+        1_000_000_000 => us.saturating_mul(1_000),
+        units => us.saturating_mul(units / 1_000_000),
+    }
+}
+
+#[inline(always)]
+pub(crate) fn burst_now_us(now: Instant, timebase: CallerTimebase) -> u32 {
+    let us = match timebase.units_per_second {
+        1_000_000 => now,
+        1_000_000_000 => now / 1_000,
+        units => now / (units / 1_000_000),
+    };
+    us as u32
+}
+
+#[inline(always)]
+pub(crate) fn burst_ts_tick(
+    now: Instant,
+    timebase: CallerTimebase,
+    granularity: TimestampGranularity,
+) -> u32 {
+    let tick = match (timebase.units_per_second, granularity) {
+        (1_000_000, TimestampGranularity::Microseconds) => now,
+        (1_000_000_000, TimestampGranularity::Milliseconds) => now / 1_000_000,
+        (1_000_000, TimestampGranularity::Milliseconds)
+        | (1_000_000_000, TimestampGranularity::Microseconds) => now / 1_000,
+        (units, TimestampGranularity::Milliseconds) => (now / (units / 1_000_000)) / 1_000,
+        (units, TimestampGranularity::Microseconds) => now / (units / 1_000_000),
+    };
+    tick as u32
+}
+
+/// Cached `[base, next)` windows for `burst_now_us` and `burst_ts_tick`.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct FastPathClockCache {
+    cached_ts_base: Instant,
+    cached_ts_next: Instant,
+    cached_ts_tick: u32,
+    cached_us_base: Instant,
+    cached_us_next: Instant,
+    cached_now_us: u32,
+}
+
+impl FastPathClockCache {
+    #[inline(always)]
+    pub(crate) const fn new() -> Self {
+        Self {
+            cached_ts_base: 0,
+            cached_ts_next: 0,
+            cached_ts_tick: 0,
+            cached_us_base: 0,
+            cached_us_next: 0,
+            cached_now_us: 0,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn now_us(&mut self, now: Instant, timebase: CallerTimebase) -> u32 {
+        if now >= self.cached_us_base && now < self.cached_us_next {
+            return self.cached_now_us;
+        }
+        self.refresh_now_us(now, timebase)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn refresh_now_us(&mut self, now: Instant, timebase: CallerTimebase) -> u32 {
+        let step = match timebase.units_per_second {
+            1_000_000 => 1u64,
+            1_000_000_000 => 1_000u64,
+            units => (units / 1_000_000).max(1),
+        };
+        let us = burst_now_us(now, timebase);
+        let base = (now / step).saturating_mul(step);
+        self.cached_us_base = base;
+        self.cached_us_next = base.saturating_add(step);
+        self.cached_now_us = us;
+        us
+    }
+
+    #[inline(always)]
+    pub(crate) fn ts_tick(
+        &mut self,
+        now: Instant,
+        timebase: CallerTimebase,
+        granularity: TimestampGranularity,
+    ) -> u32 {
+        if now >= self.cached_ts_base && now < self.cached_ts_next {
+            return self.cached_ts_tick;
+        }
+        self.refresh_ts_tick(now, timebase, granularity)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn refresh_ts_tick(
+        &mut self,
+        now: Instant,
+        timebase: CallerTimebase,
+        granularity: TimestampGranularity,
+    ) -> u32 {
+        let step = match (timebase.units_per_second, granularity) {
+            (1_000_000, TimestampGranularity::Microseconds) => 1u64,
+            (1_000_000_000, TimestampGranularity::Milliseconds) => 1_000_000u64,
+            (1_000_000, TimestampGranularity::Milliseconds)
+            | (1_000_000_000, TimestampGranularity::Microseconds) => 1_000u64,
+            (units, TimestampGranularity::Milliseconds) => (units / 1_000).max(1),
+            (units, TimestampGranularity::Microseconds) => (units / 1_000_000).max(1),
+        };
+        let tick = burst_ts_tick(now, timebase, granularity);
+        let base = (now / step).saturating_mul(step);
+        self.cached_ts_base = base;
+        self.cached_ts_next = base.saturating_add(step);
+        self.cached_ts_tick = tick;
+        tick
+    }
+}
+
+/// Compute the 20-byte optionless IPv4 header checksum (ignoring bytes `10..12`).
+#[inline]
+pub(crate) fn ipv4_header_checksum_20b(ip_hdr: &[u8; 20]) -> u16 {
+    let prefix = u64::from(!ntcp_ip_common::checksum(&ip_hdr[..10]));
+    ntcp_ip_common::checksum_with_sum(&ip_hdr[12..20], prefix)
+}
+
+/// Complete wire TCP checksum in-place from the non-inverted pseudo seed in `tcp_hdr[16..18]`.
+#[inline]
+pub(crate) fn complete_tcp_checksum_from_pseudo(tcp_hdr: &mut [u8], payload: &[u8]) {
+    debug_assert_eq!(tcp_hdr.len() & 1, 0);
+    let prefix = u64::from(!ntcp_ip_common::checksum(tcp_hdr));
+    let csum = ntcp_ip_common::checksum_with_sum(payload, prefix);
+    tcp_hdr[16..18].copy_from_slice(&csum.to_be_bytes());
+}
+
+/// Complete wire TCP checksum in-place across scatter-gather `TxPart` slices.
+#[inline]
+pub(crate) fn complete_tcp_checksum_from_pseudo_parts(tcp_hdr: &mut [u8], parts: &[ntcp::TxPart<'_>]) {
+    debug_assert_eq!(tcp_hdr.len() & 1, 0);
+    let mut sum = u64::from(!ntcp_ip_common::checksum(tcp_hdr));
+    let mut odd_carry: Option<u8> = None;
+    for part in parts {
+        let mut bytes = part.bytes();
+        if bytes.is_empty() {
+            continue;
+        }
+        if let Some(prev) = odd_carry.take() {
+            sum += u64::from(u16::from_be_bytes([prev, bytes[0]]));
+            bytes = &bytes[1..];
+        }
+        if (bytes.len() & 1) != 0 {
+            let split = bytes.len() - 1;
+            odd_carry = Some(bytes[split]);
+            bytes = &bytes[..split];
+        }
+        if !bytes.is_empty() {
+            sum += u64::from(!ntcp_ip_common::checksum(bytes));
+        }
+    }
+    if let Some(last) = odd_carry {
+        sum += u64::from(last) << 8;
+    }
+    let csum = ntcp_ip_common::checksum_with_sum(&[], sum);
+    tcp_hdr[16..18].copy_from_slice(&csum.to_be_bytes());
+}
+
+#[inline(always)]
+fn strip_eth_ipv4(frame: &[u8]) -> Option<&[u8]> {
+    let (eth, ip) = frame.split_first_chunk::<14>()?;
+    (eth[12..14] == [0x08, 0x00]).then_some(ip)
+}
+
+#[inline]
+pub(crate) fn promoted_tcp_is_pure_ack(frame: &[u8]) -> bool {
+    let Some(ip) = strip_eth_ipv4(frame) else {
+        return false;
+    };
+    if ip.len() < 40 || (ip[0] >> 4) != 4 {
+        return false;
+    }
+    let ihl = usize::from(ip[0] & 0x0f) * 4;
+    if ihl < 20 || ip[9] != 6 {
+        return false;
+    }
+    let ip_total = usize::from(u16::from_be_bytes([ip[2], ip[3]]));
+    if ip_total < ihl + 20 || ip_total > ip.len() {
+        return false;
+    }
+    let tcp = &ip[ihl..ip_total];
+    let tcp_hdr_len = usize::from(tcp[12] >> 4) * 4;
+    tcp_hdr_len >= 20 && tcp.len() == tcp_hdr_len && (tcp[13] & 0x17) == 0x10
+}
+
+#[inline]
+pub(crate) fn raw_eth_ipv4_tcp_demux_key(frame: &[u8]) -> Option<FastPathDemuxKey> {
+    raw_ipv4_tcp_demux_key(strip_eth_ipv4(frame)?)
+}
+
+#[inline]
+pub(crate) fn raw_ipv4_tcp_demux_key(datagram: &[u8]) -> Option<FastPathDemuxKey> {
+    if datagram.len() < 40 || (datagram[0] >> 4) != 4 {
+        return None;
+    }
+    let ihl = usize::from(datagram[0] & 0x0f) * 4;
+    if ihl < 20 || datagram[9] != 6 || datagram.len() < ihl + 4 {
+        return None;
+    }
+    let peer_ipv4_be = u32::from_ne_bytes([datagram[12], datagram[13], datagram[14], datagram[15]]);
+    let tcp = &datagram[ihl..];
+    let wire_ports = u32::from_be_bytes([tcp[0], tcp[1], tcp[2], tcp[3]]).rotate_left(16);
+    Some(FastPathDemuxKey { peer_ipv4_be, wire_ports })
+}
+
+#[cold]
+#[inline]
+pub(crate) fn raw_ipv4_icmp_quoted_tcp_demux_key(icmp_payload: &[u8]) -> Option<FastPathDemuxKey> {
+    if icmp_payload.len() < 32 || !matches!(icmp_payload[0], 3 | 4 | 11 | 12) {
+        return None;
+    }
+    let quoted = &icmp_payload[8..];
+    if (quoted[0] >> 4) != 4 {
+        return None;
+    }
+    let ihl = usize::from(quoted[0] & 0x0f) * 4;
+    let frag_off = u16::from_be_bytes([quoted[6], quoted[7]]) & 0x1fff;
+    if ihl < 20 || frag_off != 0 || quoted[9] != 6 || quoted.len() < ihl + 4 {
+        return None;
+    }
+    let peer_ipv4_be = u32::from_ne_bytes([quoted[16], quoted[17], quoted[18], quoted[19]]);
+    let tcp = &quoted[ihl..];
+    let wire_ports = u32::from_be_bytes([tcp[0], tcp[1], tcp[2], tcp[3]]);
+    if (wire_ports >> 16) == 0 || (wire_ports & 0xffff) == 0 {
+        return None;
+    }
+    Some(FastPathDemuxKey { peer_ipv4_be, wire_ports })
+}
+
+/// Owned unread fast-RX `RxFrame` FIFO queue tracking exact unread byte count and pinned truesize.
+#[derive(Default)]
+pub(crate) struct PendingFastRx {
+    pub(crate) frames: VecDeque<RxFrame>,
+    pub(crate) bytes: usize,
+    pub(crate) truesize: u32,
+}
+
+impl PendingFastRx {
+    #[inline(always)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.frames.is_empty()
+    }
+    #[inline(always)]
+    pub(crate) fn push_back(&mut self, frame: RxFrame) {
+        if frame.is_empty() {
+            return;
+        }
+        self.bytes += frame.len();
+        self.truesize = self.truesize.saturating_add(frame.truesize().min(u32::MAX as usize) as u32);
+        self.frames.push_back(frame);
+    }
+    #[inline(always)]
+    pub(crate) fn pop_front(&mut self) -> Option<RxFrame> {
+        let frame = self.frames.pop_front()?;
+        self.bytes -= frame.len();
+        self.truesize = self.truesize.saturating_sub(frame.truesize().min(u32::MAX as usize) as u32);
+        Some(frame)
+    }
+    #[inline]
+    pub(crate) fn read_into(&mut self, dst: &mut [u8]) -> usize {
+        let mut copied = 0usize;
+        while copied < dst.len() {
+            let Some(front) = self.frames.front_mut() else {
+                break;
+            };
+            let slice = front.as_slice();
+            let take = slice.len().min(dst.len() - copied);
+            dst[copied..copied + take].copy_from_slice(&slice[..take]);
+            copied += take;
+            if take == slice.len() {
+                let popped = self.frames.pop_front().expect("front exists");
+                self.bytes -= take;
+                self.truesize = self.truesize.saturating_sub(popped.truesize().min(u32::MAX as usize) as u32);
+            } else {
+                front.advance(take);
+                self.bytes -= take;
+            }
+        }
+        copied
+    }
+    #[inline]
+    pub(crate) fn clear(&mut self) -> bool {
+        let had = !self.frames.is_empty();
+        self.frames.clear();
+        self.bytes = 0;
+        self.truesize = 0;
+        had
+    }
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn drain_to_options(&mut self) -> Vec<Option<RxFrame>> {
+        let mut out = Vec::with_capacity(self.frames.len());
+        while let Some(frame) = self.frames.pop_front() {
+            out.push(Some(frame));
+        }
+        self.bytes = 0;
+        self.truesize = 0;
+        out
+    }
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn restore_from_options(&mut self, frames: Vec<Option<RxFrame>>) {
+        for frame in frames.into_iter().flatten() {
+            self.push_back(frame);
+        }
+    }
+}
