@@ -126,11 +126,11 @@ fn buffer_getters_validation_and_receive_limit_vs_budget() {
     let (listener, peer) = (server.listen(PORT, 4).unwrap(), SocketAddr::from(([10, 76, 0, 2], PORT)));
     let (id, mut now) = (client.connect(peer).unwrap(), 0);
     while server.accept(listener).is_err() { now += MS; client.drive(now, BUDGET).unwrap(); server.drive(now, BUDGET).unwrap(); }
-    let (charged, refused) = (client.counters().buffer_bytes, client.counters().memory_refused_opens);
+    let (charged, refused) = (client.stack_counters().buffer_bytes, client.stack_counters().memory_refused_opens);
     client.set_receive_buffer(id, 32 << 20).unwrap();
-    assert_eq!((client.buffer_capacities(id).unwrap(), client.counters().buffer_bytes), ((INITIAL, 32 << 20), charged));
+    assert_eq!((client.buffer_capacities(id).unwrap(), client.stack_counters().buffer_bytes), ((INITIAL, 32 << 20), charged));
     let other = client.connect_with(peer, ConnectOptions { local_port: Some(40000), receive_buffer: Some(32 << 20), ..Default::default() }).unwrap();
-    assert_eq!((client.counters().memory_refused_opens, client.buffer_capacities(other).unwrap()), (refused, (INITIAL, 32 << 20)));
+    assert_eq!((client.stack_counters().memory_refused_opens, client.buffer_capacities(other).unwrap()), (refused, (INITIAL, 32 << 20)));
 }
 
 // 2. Memory throttling & Writable wakeups.
@@ -175,9 +175,9 @@ fn memory_throttled_writers_recover_and_wake_only_when_returned_memory_fits() {
     let (mut sent, mut received, mut refused) = (0, Vec::with_capacity(data.len()), 0);
     while received.len() < data.len() {
         while sent < data.len() {
-            let th = s.server.counters().memory_throttled_writes;
+            let th = s.server.stack_counters().memory_throttled_writes;
             let res = s.server.try_write(accepted, &data[sent..data.len().min(sent + 65536)], WriteOptions::default());
-            refused += usize::from(s.server.counters().memory_throttled_writes > th);
+            refused += usize::from(s.server.stack_counters().memory_throttled_writes > th);
             match res { Ok(r) => { sent += r.accepted; s.drive_server(FLUSH, 20_000); } Err(e) => { assert!(e.is_would_block(), "{e:?}"); break; } }
         }
         let before = received.len();
@@ -199,13 +199,13 @@ fn memory_throttled_writers_recover_and_wake_only_when_returned_memory_fits() {
         s.server.set_send_buffer(waiter, 131072).unwrap();
         let mut sent = 0;
         while let Ok(r) = s.server.try_write(bulk, &data[sent..], WriteOptions::default()) { sent += r.accepted; s.drive_server(FLUSH, 20_000); }
-        let charge = s.server.counters().buffer_bytes;
-        assert!(sent > 0 && s.server.counters().memory_throttled_writes == 0);
+        let charge = s.server.stack_counters().buffer_bytes;
+        assert!(sent > 0 && s.server.stack_counters().memory_throttled_writes == 0);
         if cap.is_none() { return charge; }
         s.drive_server(BUDGET64, 20_000);
         let taken = write_ok(&mut s.server, waiter, &data);
-        assert!(taken > 0 && taken < data.len() && s.server.counters().memory_throttled_writes == 1);
-        assert!(s.server.try_write(waiter, &data[taken..], WriteOptions::default()).unwrap_err().is_would_block() && s.server.counters().memory_throttled_writes == 2);
+        assert!(taken > 0 && taken < data.len() && s.server.stack_counters().memory_throttled_writes == 1);
+        assert!(s.server.try_write(waiter, &data[taken..], WriteOptions::default()).unwrap_err().is_would_block() && s.server.stack_counters().memory_throttled_writes == 2);
         assert!(s.server.readiness(waiter).unwrap().writable && !s.drive_server(BUDGET64, 20_000).contains(&Event::Writable(waiter)));
         let (mut recv, mut woken) = (0, false);
         for _ in 0..10_000 {
@@ -227,15 +227,15 @@ fn memory_throttled_writers_recover_and_wake_only_when_returned_memory_fits() {
         let (holder, waiter) = (s.accepted[0], s.accepted[1]);
         assert_eq!(write_ok(&mut s.client, s.dialers[0], &req), req.len());
         for _ in 0..64 { s.drive_client(BUDGET64, 20_000); s.drive_server(BUDGET64, 20_000); }
-        let charge = s.server.counters().buffer_bytes;
-        assert_eq!(s.server.counters().memory_throttled_writes, 0);
+        let charge = s.server.stack_counters().buffer_bytes;
+        assert_eq!(s.server.stack_counters().memory_throttled_writes, 0);
         if cap.is_none() { return charge; }
-        assert!(s.server.try_write(waiter, &req, WriteOptions::default()).unwrap_err().is_would_block() && s.server.counters().memory_throttled_writes == 1 && s.server.readiness(waiter).unwrap().writable);
+        assert!(s.server.try_write(waiter, &req, WriteOptions::default()).unwrap_err().is_would_block() && s.server.stack_counters().memory_throttled_writes == 1 && s.server.readiness(waiter).unwrap().writable);
         for _ in 0..1000 { assert!(!s.drive_server(BUDGET64, 10_000_000).contains(&Event::Writable(waiter))); s.drive_client(BUDGET64, 0); }
-        assert_eq!((s.server.counters().memory_throttled_writes, s.server.counters().buffer_bytes, read_all(&mut s.server, holder).len()), (1, charge, req.len()));
+        assert_eq!((s.server.stack_counters().memory_throttled_writes, s.server.stack_counters().buffer_bytes, read_all(&mut s.server, holder).len()), (1, charge, req.len()));
         let mut woken = 0;
         for _ in 0..64 { woken += count_event(&s.drive_server(BUDGET64, 20_000), Event::Writable(waiter)); s.drive_client(BUDGET64, 20_000); }
-        assert_eq!((woken, write_ok(&mut s.server, waiter, &req[..1000]), s.server.counters().memory_throttled_writes), (1, 1000, 1));
+        assert_eq!((woken, write_ok(&mut s.server, waiter, &req[..1000]), s.server.stack_counters().memory_throttled_writes), (1, 1000, 1));
         charge
     };
     let charge = run_hold(None);
@@ -256,7 +256,7 @@ fn aborts_free_send_storage_while_tx_is_blocked_and_reset_later() {
     let listener = pair.server.listen(PORT, CONNS).unwrap();
     let drive = |net: &mut Network<Wire>, now: &mut u64| { *now += 20_000; net.drive(*now, BUDGET64).unwrap(); drain_events(net); };
     drive(&mut pair.server, &mut pair.now);
-    let idle = pair.server.counters().buffer_bytes;
+    let idle = pair.server.stack_counters().buffer_bytes;
     for _ in 0..CONNS { pair.client.connect(pair.server_addr).unwrap(); }
     let mut accepted = Vec::new();
     while accepted.len() < CONNS {
@@ -264,17 +264,17 @@ fn aborts_free_send_storage_while_tx_is_blocked_and_reset_later() {
         while let Ok(id) = pair.server.accept(listener) { accepted.push(id); }
     }
     drive(&mut pair.server, &mut pair.now);
-    let (opened, data) = (pair.server.counters().buffer_bytes, vec![7u8; WRITE]);
+    let (opened, data) = (pair.server.stack_counters().buffer_bytes, vec![7u8; WRITE]);
     let queued: usize = accepted.iter().map(|&id| write_ok(&mut pair.server, id, &data)).sum();
     drive(&mut pair.server, &mut pair.now);
     assert!(!pair.to_client.is_empty()); pair.to_client.clear();
     pair.server_ctrl.set_blocked(true);
     drive(&mut pair.server, &mut pair.now);
-    assert!(pair.server.counters().buffer_bytes - opened >= queued);
+    assert!(pair.server.stack_counters().buffer_bytes - opened >= queued);
     for &id in &accepted { pair.server.abort(id).unwrap(); }
     for _ in 0..4 { drive(&mut pair.server, &mut pair.now); }
-    assert!(pair.server.counters().buffer_bytes - idle < queued / CONNS && pair.to_client.is_empty());
+    assert!(pair.server.stack_counters().buffer_bytes - idle < queued / CONNS && pair.to_client.is_empty());
     pair.server_ctrl.set_blocked(false);
     for _ in 0..4 { drive(&mut pair.server, &mut pair.now); }
-    assert_eq!((pair.to_client.packets().iter().filter(|p| tcp_flags(p) & RST != 0).count(), pair.server.counters().buffer_bytes), (CONNS, idle));
+    assert_eq!((pair.to_client.packets().iter().filter(|p| tcp_flags(p) & RST != 0).count(), pair.server.stack_counters().buffer_bytes), (CONNS, idle));
 }

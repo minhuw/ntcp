@@ -538,8 +538,8 @@ impl<B: BarAccess> PacketIo for Iavf<B> {
     #[inline] fn fast_path_in_place_tx_supported(&self) -> bool { self.in_place_tx }
 
     #[inline]
-    fn device_counters(&self) -> DeviceCounters {
-        DeviceCounters { rx_nombuf: self.rx.stats.rx_nombuf, rx_missed: 0, tx_nombuf: self.tx.stats.tx_nombuf }
+    fn device_counters(&self) -> io::Result<DeviceCounters> {
+        Ok(DeviceCounters { rx_nombuf: self.rx.stats.rx_nombuf, rx_missed: 0, tx_nombuf: self.tx.stats.tx_nombuf })
     }
 
     #[cfg(feature = "rx-poll-window")]

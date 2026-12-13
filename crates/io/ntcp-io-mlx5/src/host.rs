@@ -10,7 +10,7 @@ use std::io;
 use crate::{
     DEFAULT_RSS_KEY, Rss, RssAlgorithm, RxQueueStats, TxQueueStats,
     cqe::{MLX5_CQE_INIT_OP_OWN, cqe64_ptr_at},
-    dr::{DrFlow, DrSteering, DrSteeringConfig},
+    dr::{DrFlow, DrSteering, DrSteeringConfig, DrTableKind},
     ffi::{
         DeviceCaps, DevxContext, DevxObject, DevxUar, DevxUmem, MemoryRegion, MrAccessFlags,
         ProtectionDomain, UarPreference,
@@ -28,7 +28,7 @@ use crate::{
         CqRing, MPRQ_WQE_SIZE, Mlx5ChunkPool, MprqPool, MprqRing, RegularRqRing, RegularRxPool,
         SqConfig, SqRing, TxBouncePool,
     },
-    sysfs::{EthtoolStatsReader, ResolvedDevice, resolve_device},
+    sysfs::{ResolvedDevice, resolve_device},
     wqe::{DS_SIZE, WQEBB_SIZE, write_rq_dbr},
 };
 #[cfg(feature = "native")]
@@ -290,7 +290,6 @@ struct PortInner {
     pd: Arc<ProtectionDomain>,
     ctx: Arc<DevxContext>,
 
-    ethtool: EthtoolStatsReader,
     resolved: ResolvedDevice,
     config: PortConfig,
     hca_caps: HcaCapabilities,
@@ -311,18 +310,13 @@ struct PortInner {
 }
 
 #[cfg(feature = "native")]
-// SAFETY: DevX/DR/ethtool handles are Send+Sync; per-queue exclusivity is enforced by `taken`.
+// SAFETY: DevX/DR handles are Send+Sync; per-queue exclusivity is enforced by `taken`.
 unsafe impl Send for PortInner {}
 #[cfg(feature = "native")]
 unsafe impl Sync for PortInner {}
 
 #[cfg(feature = "native")]
 impl PortInner {
-    fn port_device_counters(&self) -> DeviceCounters {
-        let rx_nombuf = self.rx_queues.iter().map(|q| q.rx_nombuf.load(Ordering::Relaxed)).sum();
-        self.ethtool.device_counters_with_rx_nombuf(rx_nombuf)
-    }
-
     fn read_clock(&self) -> io::Result<u64> {
         self.ctx.read_clock_mmio().map_or_else(|| self.ctx.read_clock(), Ok)
     }
@@ -528,13 +522,20 @@ impl Port {
             DrSteeringConfig { isolate: config.isolate, flow_mark_log_hint: Some(DEFAULT_FLOW_MARK_LOG_HINT) },
             default_tir,
         )?;
+        if steering.active_table() == DrTableKind::Root {
+            eprintln!(
+                "ntcp-io-mlx5: {} (netdev {}, pci {}) has no mlx5dv_dr software steering \
+                 (mlx5dv_dr_table_create(level=1): EOPNOTSUPP); installing steering rules \
+                 in the root table",
+                resolved.ibdev_name, resolved.netdev_name, resolved.pci_addr,
+            );
+        }
 
-        let ethtool = EthtoolStatsReader::new(&resolved.netdev_name);
         let taken = (0..config.queues).map(|_| AtomicBool::new(false)).collect();
         Ok(Self {
             inner: Arc::new(PortInner {
                 steering, rss, rx_queues, _tis: tis, tisn, _td: td, _tdn: tdn, port_cq_uar, pd, ctx,
-                ethtool, resolved, config, hca_caps, device_caps, effective_rx_mode, effective_mtu,
+                resolved, config, hca_caps, device_caps, effective_rx_mode, effective_mtu,
                 min_inline_mode, tcp_segmentation, rx_checksum: csum, rx_ipv4_checksum: csum,
                 tx_checksum: csum, tx_ipv4_checksum: csum, tcp_lro, empw, wait_on_time, clock, taken,
             }),
@@ -561,7 +562,8 @@ impl Port {
     #[inline] pub fn tcp_lro(&self) -> bool { self.inner.tcp_lro }
     #[inline] pub fn empw(&self) -> bool { self.inner.empw }
     #[inline] pub fn wait_on_time(&self) -> bool { self.inner.wait_on_time }
-    pub fn device_counters(&self) -> DeviceCounters { self.inner.port_device_counters() }
+    #[inline] pub fn steering_table(&self) -> DrTableKind { self.inner.steering.active_table() }
+    pub fn device_counters(&self) -> io::Result<DeviceCounters> { Err(crate::unsupported_device_counters()) }
 
     fn rx_tir(&self, queue: u16) -> io::Result<&Arc<DevxObject>> {
         self.inner.rx_queues.get(usize::from(queue))
@@ -822,10 +824,8 @@ impl HostedQueue {
     #[inline] pub fn tcp_lro(&self) -> bool { self.io.rx_lro() }
     #[inline] pub fn fast_path_flow_marks_len(&self) -> usize { self.flow_mark_handles.len() }
 
-    pub fn device_counters(&self) -> DeviceCounters {
-        let mut c = self.port.port_device_counters();
-        c.tx_nombuf = self.io.tx_nombuf();
-        c
+    pub fn device_counters(&self) -> io::Result<DeviceCounters> {
+        Err(crate::unsupported_device_counters())
     }
 }
 
@@ -853,7 +853,7 @@ ntcp_io::delegate_packet_io! {
     #[cfg(feature = "native")]
     impl PacketIo for HostedQueue => io;
     device_counters: {
-        fn device_counters(&self) -> DeviceCounters { HostedQueue::device_counters(self) }
+        fn device_counters(&self) -> io::Result<DeviceCounters> { HostedQueue::device_counters(self) }
     }
     flow_marks: {
         fn install_fast_path_flow_mark(&mut self, local_ip: Ipv4Addr, remote_ip: Ipv4Addr, local_port: u16, remote_port: u16, mark: u32) -> Option<u64> {
@@ -914,6 +914,10 @@ mod tests {
             assert_send::<QueueHandle>();
             assert_send::<HostedQueue>();
             assert_send::<Flow>();
+            let _: fn(&Port) -> io::Result<DeviceCounters> = Port::device_counters;
+            let _: fn(&HostedQueue) -> io::Result<DeviceCounters> = HostedQueue::device_counters;
+            let _: fn(&HostedQueue) -> io::Result<DeviceCounters> = <HostedQueue as PacketIo>::device_counters;
         }
+        assert_eq!(crate::unsupported_device_counters().kind(), io::ErrorKind::Unsupported);
     }
 }

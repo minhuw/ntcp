@@ -60,8 +60,8 @@ fn backend_backpressure_retains_input_and_abort_withdraws_unsent_frame() {
     pair.client.drive(pair.now, BUDGET).unwrap();
     assert_eq!(write_ok(&mut pair.client, client, b" suffix"), 7);
     write_ok(&mut pair.server, server, b"server payload");
-    for _ in 0..100 { pair.step(); if pair.client.counters().retained_input > 0 { break; } }
-    assert!(pair.client.counters().retained_input > 0);
+    for _ in 0..100 { pair.step(); if pair.client.stack_counters().retained_input > 0 { break; } }
+    assert!(pair.client.stack_counters().retained_input > 0);
     pair.client_ctrl.set_blocked(false);
     let (mut from_a, mut from_b) = (Vec::new(), Vec::new());
     for _ in 0..100 {
@@ -71,7 +71,7 @@ fn backend_backpressure_retains_input_and_abort_withdraws_unsent_frame() {
         if from_a.len() == 21 && from_b.len() == 14 { break; }
     }
     assert_eq!((&from_a[..], &from_b[..]), (&b"client payload suffix"[..], &b"server payload"[..]));
-    assert!(pair.client.counters().backend_backpressure > 0 && pair.client.counters().retained_input == 0);
+    assert!(pair.client.stack_counters().backend_backpressure > 0 && pair.client.stack_counters().retained_input == 0);
 
     let (mut pair, client, server) = make_pair(false, false);
     pair.client_ctrl.set_blocked(true);
@@ -88,7 +88,7 @@ fn backend_backpressure_retains_input_and_abort_withdraws_unsent_frame() {
             other => panic!("withdrawn data reached peer: {other:?}"),
         }
     }
-    assert!(reset && pair.client.counters().retained_input == 0);
+    assert!(reset && pair.client.stack_counters().retained_input == 0);
 }
 
 #[test]
@@ -224,7 +224,7 @@ fn scalar_read_and_rx_hardware_clock_metadata() {
         let (len, range, meta) = (0..100).find_map(|_| { pair.step(); if let Ok(ReadOutcome::Data { len, range, last_byte_timestamps }) = pair.server.try_read(server, &mut out) { Some((len, range, last_byte_timestamps)) } else { None } }).unwrap();
         assert_eq!((len, &out[..len], range), (4, &b"data"[..], TxStreamRange { start: epoch * 4, end: epoch * 4 + 4 }));
         let hw = meta.and_then(|m| m.timestamps.hardware);
-        if epoch < 2 { assert_eq!(pair.server.backend_clock(hw.unwrap().clock), Some(desc)); } else { assert!(hw.is_none() && pair.server.counters().timestamp_metadata_lost > 0); }
+        if epoch < 2 { assert_eq!(pair.server.backend_clock(hw.unwrap().clock), Some(desc)); } else { assert!(hw.is_none() && pair.server.stack_counters().timestamp_metadata_lost > 0); }
     }
 }
 
@@ -275,12 +275,12 @@ fn lifecycle_handles_scheduling_link_local_and_listener_events() {
         write_ok(&mut pair.client, client, b"outbound");
         pair.client.drive(pair.now, BUDGET).unwrap();
         write_ok(&mut pair.server, server, b"inbound");
-        for _ in 0..100 { pair.step(); if pair.client.counters().retained_input != 0 { break; } }
-        assert!(pair.client.counters().retained_input != 0);
+        for _ in 0..100 { pair.step(); if pair.client.stack_counters().retained_input != 0 { break; } }
+        assert!(pair.client.stack_counters().retained_input != 0);
         pair.client_ctrl.set_blocked(false);
         let mut got = Vec::new();
-        for _ in 0..100 { pair.step(); got.extend(read_all(&mut pair.client, client)); if got.len() == 7 && pair.client.counters().retained_input == 0 { break; } }
-        assert_eq!((&got[..], pair.client.counters().retained_input), (&b"inbound"[..], 0));
+        for _ in 0..100 { pair.step(); got.extend(read_all(&mut pair.client, client)); if got.len() == 7 && pair.client.stack_counters().retained_input == 0 { break; } }
+        assert_eq!((&got[..], pair.client.stack_counters().retained_input), (&b"inbound"[..], 0));
     }
 }
 
@@ -298,7 +298,7 @@ fn buffer_budget_and_memory_cap_for_tcp_init_mem() {
         let mut c = plain.clone();
         c.tcp.max_buffer_bytes = cap;
         let mut net = Network::new(c, Wire::ip(Queue::default(), Queue::default()), [1; 32], 0).unwrap();
-        ((0..9).take_while(|_| net.connect(peer).is_ok()).count(), net.connect(peer).unwrap_err(), net.counters())
+        ((0..9).take_while(|_| net.connect(peer).is_ok()).count(), net.connect(peer).unwrap_err(), net.stack_counters())
     };
     let (n, err, c) = admitted(budget);
     assert!(n == 3 && matches!(err, Error::NoMemory) && c.memory_refused_opens == 2 && c.buffer_bytes == budget && c.memory_pressure);
@@ -373,10 +373,10 @@ fn listen_overflows_drops_and_retransmission_counters() {
         if !full_syn { pair.client.connect(pair.server_addr).unwrap(); pair.steps(10); accepted.push(pair.server.accept(listener).unwrap()); }
         let (first, second) = (pair.client.connect(pair.server_addr).unwrap(), pair.client.connect(pair.server_addr).unwrap());
         pair.step();
-        assert_eq!((pair.server.counters().listen_overflows, pair.server.counters().listen_drops), (0, 1));
+        assert_eq!((pair.server.stack_counters().listen_overflows, pair.server.stack_counters().listen_drops), (0, 1));
         if !full_syn { assert!(matches!(pair.server.connect(SocketAddr::from(([10, 75, 0, 1], PORT))), Err(Error::Capacity))); }
         for _ in 0..150 { pair.step(); accepted.extend(pair.server.accept(listener)); }
-        let c = pair.server.counters();
+        let c = pair.server.stack_counters();
         assert_eq!((pair.client.connection_info(first).unwrap().state, accepted.len()), (State::Established, 2));
         assert_eq!((pair.client.connection_info(second).unwrap().state, c.listen_overflows, c.listen_drops), if full_syn { (State::Established, 0, 1) } else { (State::SynSent, 0, 2) });
     }
@@ -387,11 +387,11 @@ fn listen_overflows_drops_and_retransmission_counters() {
     let first = pair.client.connect(pair.server_addr).unwrap(); pair.steps(10);
     let (second, third) = (pair.client.connect(pair.server_addr).unwrap(), pair.client.connect(pair.server_addr).unwrap()); pair.steps(10);
     for id in [first, second, third] { assert_eq!(pair.client.connection_info(id).unwrap().state, State::Established); }
-    assert_eq!((pair.server.counters().listen_overflows, pair.server.counters().listen_drops), (1, 1));
+    assert_eq!((pair.server.stack_counters().listen_overflows, pair.server.stack_counters().listen_drops), (1, 1));
     let mut accepted = vec![pair.server.accept(listener).unwrap(), pair.server.accept(listener).unwrap()];
     assert!(matches!(pair.server.accept(listener), Err(Error::WouldBlock(_))));
     for _ in 0..150 { pair.step(); accepted.extend(pair.server.accept(listener)); }
-    assert_eq!((accepted.len(), pair.server.counters().listen_overflows, pair.server.counters().listen_drops), (3, 1, 1));
+    assert_eq!((accepted.len(), pair.server.stack_counters().listen_overflows, pair.server.stack_counters().listen_drops), (3, 1, 1));
 
     let (mut pair, client, server) = make_pair_addrs([10, 73, 0, 1].into(), [10, 73, 0, 2].into(), false, 8192);
     pair.step_us = MS;
@@ -405,9 +405,9 @@ fn listen_overflows_drops_and_retransmission_counters() {
         panic!("stalled at {received}/{target}");
     };
     drop_and_deliver(&mut pair, 200);
-    let c = pair.client.counters();
+    let c = pair.client.stack_counters();
     assert_eq!((c.retransmitted_segments, c.loss_probes, c.timeouts, c.sack_recoveries), (1, 1, 0, 0));
     drop_and_deliver(&mut pair, 4000);
-    let c = pair.client.counters();
-    assert_eq!((c.retransmitted_segments, c.timeout_retransmitted_segments, c.loss_probes, c.timeouts, c.sack_recoveries, c.reno_recoveries, pair.server.counters().retransmitted_segments), (2, 0, 1, 0, 1, 0, 0));
+    let c = pair.client.stack_counters();
+    assert_eq!((c.retransmitted_segments, c.timeout_retransmitted_segments, c.loss_probes, c.timeouts, c.sack_recoveries, c.reno_recoveries, pair.server.stack_counters().retransmitted_segments), (2, 0, 1, 0, 1, 0, 0));
 }

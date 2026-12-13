@@ -46,31 +46,31 @@ impl Lan {
 #[test]
 fn rx_checksum_verdicts_reassembly_and_handoff_verification() {
     let mut lan = Lan::new();
-    let before = lan.a.network.counters();
+    let before = lan.a.network.stack_counters();
     assert_eq!((before.tcp_checksum_errors, before.ip_header_errors), (0, 0));
     let packet = lan.peer_data(b"request");
     assert!(lan.deliver(&corrupt_tcp(&packet), RxChecksum::Unknown).is_empty());
     let mut bad_hdr = packet.clone(); bad_hdr[8] ^= 1;
     assert!(lan.deliver(&bad_hdr, RxChecksum::Unknown).is_empty());
-    let c = lan.a.network.counters();
+    let c = lan.a.network.stack_counters();
     assert_eq!((c.tcp_checksum_errors, c.ip_header_errors, c.discarded), (1, 1, before.discarded + 2));
-    assert_eq!((lan.deliver(&packet, RxChecksum::Unknown), lan.a.network.counters().tcp_checksum_errors, lan.a.network.counters().ip_header_errors), (b"request".to_vec(), 1, 1));
+    assert_eq!((lan.deliver(&packet, RxChecksum::Unknown), lan.a.network.stack_counters().tcp_checksum_errors, lan.a.network.stack_counters().ip_header_errors), (b"request".to_vec(), 1, 1));
 
     let mut lan = Lan::new();
     let good = lan.peer_data(b"first");
-    assert_eq!((lan.deliver(&corrupt_tcp(&good), RxChecksum::Good), lan.a.network.counters().tcp_checksum_errors), (b"firsu".to_vec(), 0));
+    assert_eq!((lan.deliver(&corrupt_tcp(&good), RxChecksum::Good), lan.a.network.stack_counters().tcp_checksum_errors), (b"firsu".to_vec(), 0));
     for (l4, errs) in [(RxChecksum::Bad, 1), (RxChecksum::Unknown, 2)] {
         let pkt = lan.peer_data(b"again");
-        assert!(lan.deliver(&corrupt_tcp(&pkt), l4).is_empty() && lan.a.network.counters().tcp_checksum_errors == errs && lan.deliver(&pkt, l4) == b"again");
+        assert!(lan.deliver(&corrupt_tcp(&pkt), l4).is_empty() && lan.a.network.stack_counters().tcp_checksum_errors == errs && lan.deliver(&pkt, l4) == b"again");
     }
     let pkt = lan.peer_data(b"header");
     let mut bad_hdr = pkt.clone(); bad_hdr[8] ^= 1;
-    assert!(lan.deliver(&bad_hdr, RxChecksum::Good).is_empty() && (lan.a.network.counters().tcp_checksum_errors, lan.a.network.counters().ip_header_errors) == (2, 1) && lan.deliver(&pkt, RxChecksum::Good) == b"header");
+    assert!(lan.deliver(&bad_hdr, RxChecksum::Good).is_empty() && (lan.a.network.stack_counters().tcp_checksum_errors, lan.a.network.stack_counters().ip_header_errors) == (2, 1) && lan.deliver(&pkt, RxChecksum::Good) == b"header");
 
     let mut lan = Lan::new();
     let packet = lan.peer_data(&[3; 600]);
     let pieces = fragment_ip(&corrupt_tcp(&packet), 276, 7);
-    assert!(pieces.len() == 3 && lan.deliver_all(&pieces, RxChecksum::Good).is_empty() && lan.a.network.counters().tcp_checksum_errors == 1);
+    assert!(pieces.len() == 3 && lan.deliver_all(&pieces, RxChecksum::Good).is_empty() && lan.a.network.stack_counters().tcp_checksum_errors == 1);
     assert!(lan.deliver_all(&fragment_ip(&packet, 276, 8), RxChecksum::Good) == [3; 600] && lan.a.network.reassembly_counters().completed == 2);
 
     let limits = SharedFlowLimits { members: 2, inbox_packets: 16, packet_bytes: 1500, redirected_flows: 4, ..SharedFlowLimits::default() };
@@ -92,7 +92,7 @@ fn rx_checksum_verdicts_reassembly_and_handoff_verification() {
     now += TICK; peer.network.drive(now, BUDGET).unwrap();
     members[0].incoming.push_with_csum(corrupt_tcp(&peer.sent().pop().unwrap()), RxChecksum::Good);
     for m in &mut members { now += TICK; m.network.drive(now, BUDGET).unwrap(); m.sent(); }
-    let (sender, owner) = (members[0].network.counters(), members[1].network.counters());
+    let (sender, owner) = (members[0].network.stack_counters(), members[1].network.stack_counters());
     assert_eq!((sender.handed_off, sender.tcp_checksum_errors, owner.tcp_checksum_errors), (owner.handoffs_received, 0, 1));
 }
 
@@ -113,7 +113,7 @@ fn offloaded_tcp_checksums_leave_as_software_computes_them() {
             server = server.or_else(|| b.network.accept(listener).ok());
             if let Some(s) = server { read_all(&mut b.network, s); }
         }
-        assert_eq!((written, b.network.counters().tcp_checksum_errors), (data.len(), 0));
+        assert_eq!((written, b.network.stack_counters().tcp_checksum_errors), (data.len(), 0));
         (sent, a.ctrl.lock().offloaded_count)
     };
     let ((sw, none), (off, count)) = (exchange(false), exchange(true));

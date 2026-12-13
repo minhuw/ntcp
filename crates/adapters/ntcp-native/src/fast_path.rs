@@ -30,7 +30,7 @@ use crate::fast_path_core::{
 pub use crate::fast_path_core::{
     FAST_PATH_RETX_MAX_SLOTS as FAST_PATH_RETX_SLOTS, FAST_PATH_RETX_SLOT_BYTES,
 };
-use std::{collections::VecDeque, io, net::IpAddr, ptr};
+use std::{collections::VecDeque, io, net::{IpAddr, SocketAddr}, ptr};
 
 /// Number of concurrent per-connection fast-TX coalescing slots in one burst
 /// turn (`192 = 3 × 64` bitmask words, fitting `< u8::MAX` in `FastNativeMeta`).
@@ -377,6 +377,29 @@ impl Default for FastNativeMeta {
             pending_tx_idx: u8::MAX,
         }
     }
+}
+
+/// Per-connection fast-path diagnostic snapshot.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct FastPathConnState {
+    pub conn_id: Option<ConnId>,
+    pub local: Option<SocketAddr>,
+    pub peer: Option<SocketAddr>,
+    pub fast_ok: bool,
+    pub sync_pending: bool,
+    pub handoff_pending: bool,
+    pub has_flight: bool,
+    pub pipe_mode: bool,
+    pub egress_armed: bool,
+    pub in_flight_segs: u16,
+    pub flight_bytes: u32,
+    pub pending_tx_bytes: usize,
+    pub pending_rx_bytes: usize,
+    pub graduations: u32,
+    pub exits: u32,
+    pub graduate_rejects: u32,
+    pub last_exit_reason: Option<FastPathExitReason>,
+    pub last_graduate_reject: Option<FastPathGraduateRejectReason>,
 }
 
 /// 32-byte metadata entry for one active per-connection fast-TX coalescing slot.
@@ -1611,6 +1634,57 @@ impl<P: PacketIo> Network<P> {
         stats.exits = self.endpoint.fast_path_exits();
         stats.graduate_rejects = self.endpoint.fast_path_graduate_rejects();
         stats
+    }
+
+    /// Export per-connection fast-path diagnostic state for one open connection.
+    pub fn connection_fast_path_state(&self, id: ConnId) -> Result<FastPathConnState> {
+        if id.instance != self.instance {
+            return Err(Error::InvalidHandle);
+        }
+        let Some(entry) = self.connections.get(id.slot) else {
+            return Err(Error::InvalidHandle);
+        };
+        if entry.generation != id.generation {
+            return Err(Error::InvalidHandle);
+        }
+        let Some(c) = entry.value.as_ref().filter(|c| !c.released) else {
+            return Err(Error::InvalidHandle);
+        };
+        let core_slot = c.core.index() as u32;
+        let core_state = self
+            .endpoint
+            .fast_path_conn_state(c.core)
+            .unwrap_or_default();
+        let (handoff_pending, pending_tx_bytes, pending_rx_bytes) =
+            if let Some(fp) = self.fast_path.as_ref() {
+                (
+                    fp.is_handoff_pending(core_slot),
+                    self.fast_path_pending_tx_bytes(id, core_slot),
+                    self.fast_path_unread_rx_bytes(id.slot),
+                )
+            } else {
+                (false, 0, 0)
+            };
+        Ok(FastPathConnState {
+            conn_id: Some(id),
+            local: Some(c.local),
+            peer: Some(c.peer),
+            fast_ok: core_state.fast_ok,
+            sync_pending: core_state.sync_pending,
+            handoff_pending,
+            has_flight: core_state.has_flight,
+            pipe_mode: core_state.pipe_mode,
+            egress_armed: core_state.egress_armed,
+            in_flight_segs: core_state.in_flight_segs,
+            flight_bytes: core_state.flight_bytes,
+            pending_tx_bytes,
+            pending_rx_bytes,
+            graduations: core_state.graduations,
+            exits: core_state.exits,
+            graduate_rejects: core_state.graduate_rejects,
+            last_exit_reason: core_state.last_exit_reason,
+            last_graduate_reject: core_state.last_graduate_reject,
+        })
     }
 
     #[inline(always)]
@@ -8965,21 +9039,21 @@ mod tests {
             h.client.push(h.c, now).unwrap();
             h.client.drive(now, BUDGET).unwrap();
             assert_eq!(h.to_server.borrow().len(), 3);
-            let (p0, d0) = (h.server_stats.rx_promote_calls.get(), h.server.counters().discarded);
+            let (p0, d0) = (h.server_stats.rx_promote_calls.get(), h.server.stack_counters().discarded);
             h.server_stats.fail_promote_slot.set(Some(1));
             assert_eq!(h.server.drive(now, BUDGET).unwrap().received, 3);
-            assert_eq!((h.server_stats.rx_promote_calls.get() - p0, h.server_stats.duplicate_promote_calls.get(), h.server.counters().discarded - d0), (3, 0, 1));
+            assert_eq!((h.server_stats.rx_promote_calls.get() - p0, h.server_stats.duplicate_promote_calls.get(), h.server.stack_counters().discarded - d0), (3, 0, 1));
             assert_eq!(h.read_server_str(), p3[..1448]);
 
             let (sm, dm) = ([0x02, 0, 0, 0, 0, 1], [0x02, 0, 0, 0, 0, 2]);
             h.to_server.borrow_mut().push_back(build_eth_ipv4_tcp_data_frame(sm, dm, [10, 0, 0, 1], [10, 0, 0, 2], 55_555, 8080, 9_000, 1, &[0x11; 64]));
             h.to_server.borrow_mut().push_back(build_eth_ipv4_tcp_data_frame(sm, dm, [10, 0, 0, 1], [10, 0, 0, 2], 55_555, 8080, 9_064, 1, &[0x22; 64]));
-            let (p0, d0) = (h.server_stats.rx_promote_calls.get(), h.server.counters().discarded);
+            let (p0, d0) = (h.server_stats.rx_promote_calls.get(), h.server.stack_counters().discarded);
             h.server_stats.fail_promote_slot.set(Some(0));
             let now = h.tick(1_000);
             assert_eq!(h.server.drive(now, BUDGET).unwrap().received, 2);
             assert_eq!((h.server_stats.rx_promote_calls.get() - p0, h.server_stats.duplicate_promote_calls.get()), (2, 0));
-            assert!(h.server.counters().discarded > d0);
+            assert!(h.server.stack_counters().discarded > d0);
         }
 
         // Part B: Foreign dst IP (IPv4 & IPv6) never double-promotes + IPv6 plain TCP6 + EOF.
@@ -8988,10 +9062,10 @@ mod tests {
             let (sm, dm) = ([0x02, 0, 0, 0, 0, 1], [0x02, 0, 0, 0, 0, 2]);
             h.to_server.borrow_mut().push_back(build_eth_ipv4_tcp_data_frame(sm, dm, [10, 0, 0, 1], [10, 0, 0, 99], 40_000, 8080, 1_000, 1, &[0xaa; 64]));
             h.to_server.borrow_mut().push_back(build_eth_ipv4_tcp_data_frame(sm, dm, [10, 0, 0, 1], [10, 0, 0, 99], 40_000, 8080, 1_064, 1, &[0xbb; 64]));
-            let (p0, d0, r0) = (h.server_stats.rx_promote_calls.get(), h.server.counters().discarded, h.server.counters().received);
+            let (p0, d0, r0) = (h.server_stats.rx_promote_calls.get(), h.server.stack_counters().discarded, h.server.stack_counters().received);
             let now = h.tick(1_000);
             assert_eq!(h.server.drive(now, BUDGET).unwrap().received, 2);
-            assert_eq!((h.server.counters().received - r0, h.server_stats.rx_promote_calls.get() - p0, h.server_stats.duplicate_promote_calls.get(), h.server.counters().discarded - d0), (2, 2, 0, 2));
+            assert_eq!((h.server.stack_counters().received - r0, h.server_stats.rx_promote_calls.get() - p0, h.server_stats.duplicate_promote_calls.get(), h.server.stack_counters().discarded - d0), (2, 2, 0, 2));
 
             let mut h6 = FastPathHarness::builder().ipv6().port(8080).build();
             let payload = make_pattern(8_192, 13, 9);
@@ -9015,13 +9089,13 @@ mod tests {
             let mut out: [Option<RxFrame>; 4] = [None, None, None, None];
             assert_eq!(h6.server.try_read_frames(h6.s, &mut out).unwrap(), crate::ReadFramesOutcome::Eof);
 
-            let (p0, d0) = (h6.server_stats.rx_promote_calls.get(), h6.server.counters().discarded);
+            let (p0, d0) = (h6.server_stats.rx_promote_calls.get(), h6.server.stack_counters().discarded);
             let (src6, foreign6): (Ipv6Addr, Ipv6Addr) = ("fd00::1".parse().unwrap(), "fd00::99".parse().unwrap());
             h6.to_server.borrow_mut().push_back(build_eth_ipv6_tcp_data_frame(CLIENT_MAC, SERVER_MAC, src6, foreign6, 40_001, 8080, 2_000, 1, &[0xcc; 64]));
             h6.to_server.borrow_mut().push_back(build_eth_ipv6_tcp_data_frame(CLIENT_MAC, SERVER_MAC, src6, foreign6, 40_001, 8080, 2_064, 1, &[0xdd; 64]));
             let now = h6.tick(1_000);
             assert_eq!(h6.server.drive(now, BUDGET).unwrap().received, 2);
-            assert_eq!((h6.server_stats.rx_promote_calls.get() - p0, h6.server_stats.duplicate_promote_calls.get(), h6.server.counters().discarded - d0), (2, 0, 2));
+            assert_eq!((h6.server_stats.rx_promote_calls.get() - p0, h6.server_stats.duplicate_promote_calls.get(), h6.server.stack_counters().discarded - d0), (2, 0, 2));
         }
 
         // Part C: Mixed-flow cold `drive` bypasses `receive_rx_burst`; same-flow enters it.
@@ -9698,7 +9772,7 @@ mod tests {
         // Part B: Progressing pipelined flow past 40 ms never spuriously promotes; stopping ACKs promotes at exact PTO.
         {
             let mut h = FastPathHarness::graduated(
-                |_| {},
+                |cfg| cfg.tcp.connection.tlp = false,
                 |cfg| cfg.tcp.connection.delayed_ack_us = 200_000,
                 false,
                 7031,
@@ -9808,7 +9882,7 @@ mod tests {
                 assert!(h.server.sync_conn_fast_state_to_cold_with_reason(cs, t_ack, FastPathExitReason::ApiControl).unwrap());
             }
             h.server.drive(t_ack, BUDGET).unwrap();
-            assert_eq!((h.server.counters().loss_probes, h.server.counters().timeouts), (0, 0));
+            assert_eq!((h.server.stack_counters().loss_probes, h.server.stack_counters().timeouts), (0, 0));
 
             let pto_wait = srtt_us * 2 + margin_us + 200;
             assert!(pto_wait < 20_000);
@@ -9816,7 +9890,7 @@ mod tests {
             if !force_handoff {
                 assert!(h.server.fast_path_stats().pto_promotions >= 1);
             }
-            assert!(h.server.counters().loss_probes >= 1 && h.server.counters().timeouts == 0 && !h.to_client.borrow().is_empty());
+            assert!(h.server.stack_counters().loss_probes >= 1 && h.server.stack_counters().timeouts == 0 && !h.to_client.borrow().is_empty());
         }
     }
 
@@ -10584,7 +10658,14 @@ mod tests {
             let info = h.server.transport_info(h.s).unwrap();
             assert_eq!(info.unacked, PIPE_DEPTH as u32);
             let expected_rto = base_tx + us_to_ticks(&h.server, info.rto_us);
-            assert_eq!(h.server.next_deadline(), Some(expected_rto));
+            let last_tx = base_tx + ((PIPE_DEPTH - 1) as u64) * step_10us;
+            let srtt_ticks = us_to_ticks(&h.server, info.rtt_us.expect("sampled SRTT"));
+            let pto_ticks = srtt_ticks
+                .saturating_mul(2)
+                .saturating_add(us_to_ticks(&h.server, h.server.config.tcp.connection.tlp_timer_margin_us));
+            let expected_tlp = last_tx.saturating_add(pto_ticks).min(expected_rto);
+            assert_eq!(h.server.next_deadline(), Some(expected_tlp));
+            assert!(expected_tlp < expected_rto);
             h.now = expected_rto;
             let mut got = Vec::with_capacity(expected.len());
             for _ in 0..600 {
@@ -11296,7 +11377,7 @@ mod tests {
             h.server.bind_record(h.s, key).unwrap();
             h.client.set_nodelay(h.c, true).unwrap();
             h.server.set_nodelay(h.s, true).unwrap();
-            let (mut exp_rx, mut exp_tx) = (h.server.counters().received, h.server.counters().transmitted);
+            let (mut exp_rx, mut exp_tx) = (h.server.stack_counters().received, h.server.stack_counters().transmitted);
 
             let now = h.tick(1_000);
             h.client.write_turn(h.c, b"GET warmup", true, || now).unwrap();
@@ -11335,7 +11416,7 @@ mod tests {
                 assert_eq!(h.read_client_str(), rep.as_bytes());
             }
             assert_eq!((h.server_stats.rx_promote_calls.get(), h.server_stats.tx_staged_calls.get()), (prom0, stg0 + 10));
-            assert_eq!((h.server.counters().received, h.server.counters().transmitted), (exp_rx, exp_tx));
+            assert_eq!((h.server.stack_counters().received, h.server.stack_counters().transmitted), (exp_rx, exp_tx));
         }
 
         // Part B: Unmodified xylem pattern on `NextPoll` (autocorking + zero TX on try_write/readiness/close).
@@ -11354,7 +11435,7 @@ mod tests {
             for b in [0x22u8, 0x33] {
                 h.server.try_write(h.s, &[b; 32], WriteOptions::default()).unwrap();
                 let p = h.server.push(h.s, h.now).unwrap();
-                assert_eq!((p.transmitted, p.more_work, h.server.counters().autocorked, h.server.next_deadline()), (0, true, 1, Some(h.now)));
+                assert_eq!((p.transmitted, p.more_work, h.server.stack_counters().autocorked, h.server.next_deadline()), (0, true, 1, Some(h.now)));
             }
             let now = h.tick(100);
             assert_eq!((h.server.drive(now, BUDGET).unwrap().transmitted, h.to_client.borrow().len()), (1, 2));
@@ -11927,7 +12008,7 @@ mod tests {
             assert!(h.server_fast_ok() && h.server_stats.flow_mark_installs.get() == 1);
             let st = h.server.fast_path_stats();
             assert!(st.tx_fast_writes > 0 && st.tx_fast_wire_packets >= 40 && (st.total_tx_core_fallbacks(), st.total_rx_core_fallbacks()) == (0, 0));
-            assert!(h.server.counters().segmented >= 1 && h.server_stats.tso_segments.get() >= 30);
+            assert!(h.server.stack_counters().segmented >= 1 && h.server_stats.tso_segments.get() >= 30);
 
             if allow_psh {
                 let big = make_pattern(6_144, 31, 7);
@@ -12078,9 +12159,9 @@ mod tests {
                 if sent == p_sack.len() && got.len() == p_sack.len() && h.server.transport_info(h.s).unwrap().unacked == 0 { break; }
             }
             assert!(saw_sacked && got == p_sack && h.server.transport_info(h.s).unwrap().total_retrans >= 2);
-            let seg0 = h.server.counters().segmented;
+            let seg0 = h.server.stack_counters().segmented;
             h.drive_bulk_transfer(&make_pattern(16_384, 23, 1), 1_000);
-            assert!(h.server_fast_ok() && h.server.counters().segmented > seg0);
+            assert!(h.server_fast_ok() && h.server.stack_counters().segmented > seg0);
 
             let p_ooo = make_pattern(16_384, 41, 9);
             let mut c_sent = h.client.try_write(h.c, &p_ooo, WriteOptions::default()).unwrap().accepted;
@@ -12281,7 +12362,7 @@ mod tests {
             let (j0, fb0) = (h.server_stats.tx_packet_jumbo_scalar_calls.get(), h.server.fast_path_stats().total_tx_core_fallbacks());
             h.server_stats.gso_refuse_remaining.set(1);
             h.drive_bulk_transfer(&make_pattern(26_844, 31, 5), 1_000);
-            assert!(h.server.counters().segmentation_refused >= 1 && h.server_stats.tx_packet_jumbo_scalar_calls.get() > j0 && h.server.fast_path_stats().total_tx_core_fallbacks() == fb0);
+            assert!(h.server.stack_counters().segmentation_refused >= 1 && h.server_stats.tx_packet_jumbo_scalar_calls.get() > j0 && h.server.fast_path_stats().total_tx_core_fallbacks() == fb0);
 
             let p_loss = make_pattern(53_688, 19, 2);
             let mut sent = h.server.try_write(h.s, &p_loss, WriteOptions::default()).unwrap().accepted;
@@ -12467,7 +12548,7 @@ mod tests {
 
         let max_wait = now + us_to_ticks(&h.server, 50_000);
         assert!(h.server.next_deadline().unwrap() <= max_wait);
-        let (pto0, to0, pr0) = (h.server.fast_path_stats().pto_promotions, h.server.endpoint.loss_counters().timeouts, h.server.counters().loss_probes);
+        let (pto0, to0, pr0) = (h.server.fast_path_stats().pto_promotions, h.server.endpoint.loss_counters().timeouts, h.server.stack_counters().loss_probes);
         while h.now < max_wait {
             let now = h.tick(1_000);
             h.server.drive(now, BUDGET).unwrap();
@@ -12476,7 +12557,7 @@ mod tests {
             got_tlp.extend_from_slice(&h.read_client_str());
             if got_tlp.len() == p_tlp.len() && h.server.transport_info(h.s).unwrap().unacked == 0 { break; }
         }
-        assert!(h.server.fast_path_stats().pto_promotions > pto0 && h.server.counters().loss_probes > pr0 && h.server.endpoint.loss_counters().timeouts == to0);
+        assert!(h.server.fast_path_stats().pto_promotions > pto0 && h.server.stack_counters().loss_probes > pr0 && h.server.endpoint.loss_counters().timeouts == to0);
         for _ in 0..80 {
             if got_tlp.len() == p_tlp.len() && h.server.transport_info(h.s).unwrap().unacked == 0 { break; }
             h.step(10_000);

@@ -51,10 +51,10 @@ fn time_wait_syn_options_and_rto_floor_match_linux_defaults() {
     pair.client.close(id).unwrap();
     while !matches!(pair.server.try_read(accepted, &mut [0; 8]), Ok(ReadOutcome::Eof)) { pair.step(); assert!(pair.now < 3 * SECOND); }
     pair.server.close(accepted).unwrap();
-    let began = loop { pair.step(); if pair.client.counters().time_wait_connections == 1 { break pair.now; } assert!(pair.now < 4 * SECOND); };
+    let began = loop { pair.step(); if pair.client.stack_counters().time_wait_connections == 1 { break pair.now; } assert!(pair.now < 4 * SECOND); };
     let end = began + 60 * SECOND;
-    pair.client.drive(end - 1, BUDGET).unwrap(); assert_eq!(pair.client.counters().time_wait_connections, 1);
-    pair.client.drive(end, BUDGET).unwrap(); assert_eq!(pair.client.counters().time_wait_connections, 0);
+    pair.client.drive(end - 1, BUDGET).unwrap(); assert_eq!(pair.client.stack_counters().time_wait_connections, 1);
+    pair.client.drive(end, BUDGET).unwrap(); assert_eq!(pair.client.stack_counters().time_wait_connections, 0);
 
     let mut pair = make_pair(|_| {});
     let (id, accepted) = (pair.client.connect_from(pair.server_addr, Some(40_000)).unwrap(), pair.accept());
@@ -63,7 +63,7 @@ fn time_wait_syn_options_and_rto_floor_match_linux_defaults() {
     while !matches!(pair.client.try_read(id, &mut [0; 8]), Ok(ReadOutcome::Eof)) { pair.step(); assert!(pair.now < SECOND); }
     pair.client.close(id).unwrap();
     for _ in 0..20 { pair.step_draining(); }
-    assert_eq!((pair.server.counters().time_wait_connections, pair.client.counters().time_wait_connections), (1, 0));
+    assert_eq!((pair.server.stack_counters().time_wait_connections, pair.client.stack_counters().time_wait_connections), (1, 0));
     let sent_before = pair.server_ctrl.lock().sent.len();
     pair.to_server.push(old_syn);
     for _ in 0..20 { pair.now += MS; pair.server.drive(pair.now, BUDGET).unwrap(); }
@@ -71,7 +71,7 @@ fn time_wait_syn_options_and_rto_floor_match_linux_defaults() {
     let ans = pair.server_ctrl.sent_snapshot()[sent_before..].to_vec();
     assert!((ans.len(), tcp_flags(&ans[0]), tcp_payload_len(&ans[0])) == (1, ACK, 0) && !pair.server.acceptable(pair.listener).unwrap());
     let (id, accepted) = (pair.client.connect_from(pair.server_addr, Some(40_000)).unwrap(), pair.accept());
-    assert_eq!(pair.server.counters().time_wait_connections, 0);
+    assert_eq!(pair.server.stack_counters().time_wait_connections, 0);
     write_ok(&mut pair.client, id, &[9; 10]); pair.steps(5);
     assert_eq!(read_all(&mut pair.server, accepted), [9; 10]);
 }
@@ -86,7 +86,7 @@ fn exchange_reclaims_send_storage_and_jumbo_mtu_clamps_to_peer_mss() {
     let mut accepted = Vec::new();
     while accepted.len() < N { pair.step(); while let Ok(id) = pair.server.accept(listener) { accepted.push(id); } assert!(pair.now < SECOND); }
     pair.steps(50);
-    let idle = (pair.client.counters().buffer_bytes, pair.server.counters().buffer_bytes);
+    let idle = (pair.client.stack_counters().buffer_bytes, pair.server.stack_counters().buffer_bytes);
     let exchange = |pair: &mut Pair, resp| {
         for &id in &clients { assert_eq!(write_ok(&mut pair.client, id, &[1; 300]), 300); }
         let (mut reqs, mut resps) = (vec![300; N], vec![resp; N]);
@@ -102,10 +102,10 @@ fn exchange_reclaims_send_storage_and_jumbo_mtu_clamps_to_peer_mss() {
         pair.steps(50);
     };
     exchange(&mut pair, 600);
-    let small = (pair.client.counters().buffer_bytes, pair.server.counters().buffer_bytes);
+    let small = (pair.client.stack_counters().buffer_bytes, pair.server.stack_counters().buffer_bytes);
     assert!(small.0 > idle.0 && small.0 - idle.0 <= N * 8192 && small.1 > idle.1 && small.1 - idle.1 <= N * 8192);
-    exchange(&mut pair, 60_000); assert!(pair.server.counters().buffer_bytes <= small.1);
-    exchange(&mut pair, 600); assert_eq!(pair.server.counters().buffer_bytes, small.1);
+    exchange(&mut pair, 60_000); assert!(pair.server.stack_counters().buffer_bytes <= small.1);
+    exchange(&mut pair, 600); assert_eq!(pair.server.stack_counters().buffer_bytes, small.1);
 
     let run = |c_mtu: u32, s_mtu: u32, strip_mss: bool| {
         let cfg = |mtu| move |c: &mut NetworkConfig| {

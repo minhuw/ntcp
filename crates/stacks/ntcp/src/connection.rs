@@ -1227,6 +1227,16 @@ pub(crate) struct Connection {
     congestion: Congestion,
     #[cfg(test)]
     local_tx: Option<TxPool>,
+    #[cfg(test)]
+    last_fast_path_rewind_abort_route: Option<FastPathRewindAbortRoute>,
+}
+
+#[cfg(test)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub(crate) enum FastPathRewindAbortRoute {
+    DeltaUnderflow,
+    ReceiveNextMismatch,
+    ResetStartRefused,
 }
 
 #[cfg(test)]
@@ -1590,6 +1600,8 @@ impl Connection {
             rtt, send, receive: RxQueue::new(Seq(0)), rack, scoreboard, congestion,
             #[cfg(test)]
             local_tx: with_local_tx.then(TxPool::heap_default),
+            #[cfg(test)]
+            last_fast_path_rewind_abort_route: None,
         };
         let mut connection = Box::write(storage, connection);
         connection.refresh_managed_ip_payload_budget();
@@ -2643,7 +2655,7 @@ impl Connection {
     //# Summarizing these considerations in pseudocode form, a sender SHOULD
     //# use the following logic to select the duration of a PTO:
     //= https://www.rfc-editor.org/rfc/rfc8985#section-7.2
-    //= reason=RTO cap, no-SRTT fallback and peer ACK budget are retained. The configurable multi-packet scheduling margin is scoped to the 2*SRTT line by duvet/rfc8985-additions.toml; it does not waive expiry gating, probe bounds or accounting. Short-packet flights retain their section9.4 peer-delay floor.
+    //= reason=RTO cap, no-SRTT fallback and single-packet peer ACK budget are retained. The configurable multi-packet scheduling margin is scoped to the 2*SRTT line by duvet/rfc8985-additions.toml; multi-segment flights compute 2*SRTT + margin (matching Linux tcp_output.c:2891-2897) without a short-packet floor.
     //# TLP_calc_PTO():
     //# If SRTT is available:
     //# PTO = 2 * SRTT
@@ -2655,7 +2667,7 @@ impl Connection {
     //# If Now() + PTO > TCP_RTO_expiration():
     //# PTO = TCP_RTO_expiration() - Now()
     //= https://www.rfc-editor.org/rfc/rfc8985#section-9.4
-    //= reason=Peer-delay inflation plus a short-packet-flight floor cover delayed and stretched short-packet ACKs; PTO is still capped by the unarmed RTO reference.
+    //= reason=Single-packet peer-delay inflation covers delayed ACKs on FlightSize==1 flights; multi-segment flights use 2*SRTT+margin (matching Linux tcp_output.c:2891-2897) with at most one outstanding probe per flight; PTO is still capped by the unarmed RTO reference.
     //# To mitigate this
     //# complication, before sending a TLP loss probe retransmission, the
     //# sender should attempt to wait long enough that the receiver has sent
@@ -2678,12 +2690,16 @@ impl Connection {
         )
     }
 
+    // Multi-segment PTO matches Linux `tcp_schedule_loss_probe`
+    // (`tcp_output.c:2864-2911`: `(srtt_us >> 2) + TCP_TIMEOUT_MIN_US`) and
+    // RFC 8985 §7.2 (`2 * SRTT`) without a short-segment `peer_max_ack_delay`
+    // floor (which previously stretched multi-segment flights ending in a
+    // sub-MSS tail out to the RTO deadline). Single-segment (`packets == 1`)
+    // delayed-ACK inflation stays in `single_tlp_interval`.
     fn tlp_fallback_interval(
         config: &ConnectionConfig,
-        peer_delay: u64,
         srtt: Option<u64>,
         packets: u32,
-        has_short: impl FnOnce() -> bool,
     ) -> u64 {
         let Some(srtt) = srtt else {
             return config.timebase.ticks_from_us(1_000_000);
@@ -2691,9 +2707,6 @@ impl Connection {
         let mut pto = srtt.saturating_mul(2);
         if packets > 1 {
             pto = pto.saturating_add(config.timebase.ticks_from_us(config.tlp_timer_margin_us));
-        }
-        if has_short() {
-            pto = pto.max(srtt.saturating_add(peer_delay));
         }
         pto.max(1)
     }
@@ -2705,18 +2718,13 @@ impl Connection {
         data_packets + u32::from(fin_packet)
     }
 
+    // Keep the timebase read off the sampled single-packet path.
     #[inline(never)]
-    fn other_tlp_interval(&mut self, packets: u32) -> u64 {
-        Self::tlp_fallback_interval(
-            &self.config,
-            self.peer_max_ack_delay_ticks,
-            self.rtt.srtt(),
-            packets,
-            || self.rack.has_short_transmission(self.mss as u32),
-        )
+    fn other_tlp_interval(&self, packets: u32) -> u64 {
+        Self::tlp_fallback_interval(&self.config, self.rtt.srtt(), packets)
     }
 
-    fn capped_tlp_deadline(&mut self, packets: u32, rto: Instant) -> Instant {
+    fn capped_tlp_deadline(&self, packets: u32, rto: Instant) -> Instant {
         let pto = self
             .single_tlp_interval(packets)
             .unwrap_or_else(|| self.other_tlp_interval(packets));
@@ -9472,42 +9480,54 @@ impl Connection {
                 }
             }
         } else if duplicate {
-            self.duplicate_acks = self.duplicate_acks.saturating_add(1);
-            //= https://www.rfc-editor.org/rfc/rfc3042#section-2
-            //= reason=Non-SACK first two consecutive duplicates grant fresh output; advancing/ineligible ACKs reset the epoch. Wire tests assert fresh sequence, one packet per grant, cwnd invariance, and denial with exhausted window or queue. Negotiated SACK uses RFC6675 SetPipe, not a claim of one output packet per SACK ACK.
-            //# When a TCP sender has previously unsent data queued for transmission it SHOULD use the
-            //# Limited Transmit algorithm, which calls for a TCP sender to transmit new data upon the
-            //# arrival of the first two consecutive duplicate ACKs when the following conditions are
-            //# satisfied:
-            self.limited_pending =
-                self.duplicate_acks <= 2 && (!self.sack_receive || sack_evidence);
-            if self.duplicate_acks == 3 {
-                self.note_probe_loss(self.snd_una, false);
-            }
-            let probe = self.cold.pmtud.as_ref().and_then(|p| p.eligible_probe_loss());
-            if self.congestion.on_duplicate_ack_with_probe(
-                ack,
-                self.data_flight().saturating_sub(self.limited_sent),
-                self.data_high(),
-                ece,
-                probe,
-            ) {
-                self.cold.loss_events.reno_recoveries += 1;
-                self.refresh_work = true;
-                if self.config.prr {
-                    let mut prr = Prr::new(self.rack.diagnostic_packet_counts().unacked);
-                    if !self.sack_recovery_enabled() {
-                        prr.include_prior_duplicates(
-                            u32::from(self.duplicate_acks).saturating_sub(1),
-                        );
-                    }
-                    self.prr = Some(prr);
+            // Linux `tcp_is_reno()` (`tcp_input.c:3144-3147`, `:2376-2389`,
+            // `tcp_recovery.c:100`), RFC 6675 §2, and RFC 6582 §1: when SACK
+            // was bidirectionally negotiated (`sack_receive && sack_send`),
+            // block-less duplicate ACKs carry no SACK evidence and must not
+            // count as Reno dup ACKs or enter Reno fast recovery. Stay in
+            // Open (cwnd/ssthresh untouched, TLP unblocked; RTO repairs
+            // mid-window holes).
+            if !(self.sack_receive && self.sack_send) {
+                self.duplicate_acks = self.duplicate_acks.saturating_add(1);
+                //= https://www.rfc-editor.org/rfc/rfc3042#section-2
+                //= reason=Non-SACK first two consecutive duplicates grant fresh output; advancing/ineligible ACKs reset the epoch. Wire tests assert fresh sequence, one packet per grant, cwnd invariance, and denial with exhausted window or queue. Negotiated SACK uses RFC6675 SetPipe, not a claim of one output packet per SACK ACK.
+                //# When a TCP sender has previously unsent data queued for transmission it SHOULD use the
+                //# Limited Transmit algorithm, which calls for a TCP sender to transmit new data upon the
+                //# arrival of the first two consecutive duplicate ACKs when the following conditions are
+                //# satisfied:
+                self.limited_pending =
+                    self.duplicate_acks <= 2 && (!self.sack_receive || sack_evidence);
+                if self.duplicate_acks == 3 {
+                    self.note_probe_loss(self.snd_una, false);
                 }
-                self.note_iw_loss(self.snd_una);
-                self.note_probe_loss(self.snd_una, false);
-                self.retx_pending = true;
-                self.ecn_cwr_pending |= self.ecn_feedback();
-                self.limited_pending = false;
+                let probe = self.cold.pmtud.as_ref().and_then(|p| p.eligible_probe_loss());
+                if self.congestion.on_duplicate_ack_with_probe(
+                    ack,
+                    self.data_flight().saturating_sub(self.limited_sent),
+                    self.data_high(),
+                    ece,
+                    probe,
+                ) {
+                    self.cold.loss_events.reno_recoveries += 1;
+                    self.refresh_work = true;
+                    if self.config.prr {
+                        let mut prr = Prr::new(self.rack.diagnostic_packet_counts().unacked);
+                        if !self.sack_recovery_enabled() {
+                            // This ACK's duplicate is its delivery estimate below.
+                            prr.include_prior_duplicates(
+                                u32::from(self.duplicate_acks).saturating_sub(1),
+                            );
+                        }
+                        self.prr = Some(prr);
+                    }
+                    self.note_iw_loss(self.snd_una);
+                    self.note_probe_loss(self.snd_una, false);
+                    self.retx_pending = true;
+                    self.ecn_cwr_pending |= self.ecn_feedback();
+                    self.limited_pending = false;
+                }
+            } else {
+                self.congestion.observe_ack(ack);
             }
         } else if !advancing {
             self.reset_limited_transmit();
@@ -14125,7 +14145,12 @@ impl Connection {
         if length != 0 && !keepalive {
             let end = seq.wrapping_add(length);
             if retransmitted {
-                if !syn && !probe && !deferred_ptb {
+                // A TLP retransmission is an Open/CWR speculative probe, not a
+                // recovery retransmission after a prior congestion cut. Leaving
+                // it out of `retransmitted_end` keeps a subsequent RTO from
+                // compounding `ssthresh` by beta on every loss, matching Linux
+                // `tcp_enter_loss` (`tcp_input.c:2201-2206`).
+                if !syn && !probe && !deferred_ptb && !tlp {
                     self.congestion.on_retransmit(end);
                 }
                 //= https://www.rfc-editor.org/rfc/rfc9293#section-3.8.1
@@ -14987,9 +15012,8 @@ impl Connection {
         {
             return Err(R::RecoveryOrEcn);
         }
-        if self.receive.has_data()
+        if !self.receive.can_reset_start()
             || self.receive.has_held_frames()
-            || self.receive.eof()
             || self.receive.has_sack_blocks()
             || self.receive.dsack_pending()
             || self.receive.has_pending_report()
@@ -15538,8 +15562,9 @@ impl Connection {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn fast_path_flush_single_flight_cc(
         &mut self,
-        old_snd_una: Seq,
         new_snd_una: Seq,
+        unsynced_tx_delta: u64,
+        eff_mss: u16,
         srtt_var_ticks: Option<(u64, u64)>,
         rtt_sample_after: Option<Instant>,
         last_flight_rtt_ticks: Option<u64>,
@@ -15553,8 +15578,11 @@ impl Connection {
             self.tlp_fresh_rtt = true;
             self.karn_pending = false;
         }
-        if old_snd_una != new_snd_una {
-            self.congestion.observe_ack_advance(old_snd_una, new_snd_una);
+        if unsynced_tx_delta > 0 {
+            self.rack.observe_fast_ack(new_snd_una, unsynced_tx_delta);
+            let step = unsynced_tx_delta.min(u64::from(eff_mss.max(1))) as u32;
+            self.congestion
+                .observe_fast_ack_advance(new_snd_una, unsynced_tx_delta, step);
             if let Some(rtt_ticks) = last_flight_rtt_ticks {
                 self.congestion.fast_path_sync_hystart_single_round(
                     ack_instant,
@@ -15563,7 +15591,16 @@ impl Connection {
                     rtt_ticks,
                 );
             }
-            self.close_iw_epoch();
+            let tx_crossed = unsynced_tx_delta >= (1u64 << 30);
+            if let Some(ep) = &mut self.cold.iw_epoch {
+                if tx_crossed || !ep.end.after(new_snd_una) {
+                    self.cold.iw_epoch = None;
+                    self.iw_open = false;
+                } else if self.iw_open {
+                    ep.open = false;
+                    self.iw_open = false;
+                }
+            }
         }
         self.congestion.cwnd()
     }
@@ -15804,8 +15841,10 @@ impl Connection {
     pub(crate) fn fast_path_sync_from_hot(
         &mut self,
         hot: &crate::HotFastPathConn,
-        rx_bytes_delta: u64,
+        enter_rcv_nxt: u32,
+        rx_bytes_delta: Option<u64>,
         tx_acked_delta: u64,
+        unsynced_tx_delta: u64,
         last_tx_instant: Instant,
         last_tx_updated: bool,
         last_rx_instant: Instant,
@@ -15829,11 +15868,40 @@ impl Connection {
             FAST_PATH_FLAG_ACK_DELAYED, FAST_PATH_FLAG_ACK_PENDING, FAST_PATH_FLAG_TIMESTAMPS,
             FAST_PATH_FLAG_ZERO_RTT_BLOCKED, FAST_PATH_MIN_RTT_COLD,
         };
+        #[cfg(test)]
+        {
+            self.last_fast_path_rewind_abort_route = None;
+        }
         let hot_rcv_nxt = Seq(hot.rcv_nxt);
-        if !hot_rcv_nxt.at_or_after(self.receive.next())
+        let tx_sent_delta = tx_acked_delta.saturating_add(u64::from(hot.flight_bytes()));
+        let Some(rx_bytes_delta) = rx_bytes_delta else {
+            #[cfg(test)]
+            {
+                self.last_fast_path_rewind_abort_route =
+                    Some(FastPathRewindAbortRoute::DeltaUnderflow);
+            }
+            self.fast_path_advance_snd_nxt_for_abort(Seq(hot.snd_nxt), tx_sent_delta);
+            self.abort();
+            return false;
+        };
+        if self.receive.next() != Seq(enter_rcv_nxt)
             || self.receive.reset_start(hot_rcv_nxt).is_err()
         {
-            self.fast_path_advance_snd_nxt_for_abort(Seq(hot.snd_nxt));
+            #[cfg(test)]
+            {
+                // `reset_start` returns `Err` without mutating `self.receive`,
+                // so `self.receive.next() != Seq(enter_rcv_nxt)` still holds iff
+                // the LHS short-circuited (Route 2); otherwise `reset_start`
+                // refused (Route 3).
+                self.last_fast_path_rewind_abort_route = Some(
+                    if self.receive.next() != Seq(enter_rcv_nxt) {
+                        FastPathRewindAbortRoute::ReceiveNextMismatch
+                    } else {
+                        FastPathRewindAbortRoute::ResetStartRefused
+                    },
+                );
+            }
+            self.fast_path_advance_snd_nxt_for_abort(Seq(hot.snd_nxt), tx_sent_delta);
             self.abort();
             return false;
         }
@@ -15848,6 +15916,7 @@ impl Connection {
         self.send_base = Seq(hot.snd_una);
         self.snd_una = Seq(hot.snd_una);
         self.snd_sml = Seq(hot.snd_una);
+        self.scoreboard.acknowledge_empty(Seq(hot.snd_una));
         self.snd_nxt = Seq(if hot.has_flight() { hot.snd_una } else { hot.snd_nxt });
         self.rto_deadline = None;
         self.tlp_deadline = None;
@@ -15879,15 +15948,19 @@ impl Connection {
 
         self.acknowledged = self.acknowledged.saturating_add(tx_acked_delta);
         if tx_acked_delta > 0 {
+            let hot_snd_una = Seq(hot.snd_una);
+            let tx_crossed = tx_acked_delta >= (1u64 << 30);
+            self.rack.observe_fast_ack(hot_snd_una, tx_acked_delta);
             if !cc_already_synced {
-                let step = tx_acked_delta.min(u64::from(hot.mss.max(1))) as u32;
+                let cc_delta = unsynced_tx_delta.max(1);
+                let step = cc_delta.min(u64::from(hot.mss.max(1))) as u32;
                 self.congestion
-                    .observe_ack_advance(Seq(hot.snd_una.wrapping_sub(step)), Seq(hot.snd_una));
+                    .observe_fast_ack_advance(hot_snd_una, cc_delta, step);
                 if let Some(rtt_ticks) = last_flight_rtt_ticks {
                     self.congestion.fast_path_sync_hystart_single_round(
                         last_rtt_ack_instant.max(active_now),
                         self.rtt.srtt(),
-                        Seq(hot.snd_una),
+                        hot_snd_una,
                         rtt_ticks,
                     );
                 }
@@ -15895,7 +15968,48 @@ impl Connection {
             self.initial_pacing_open = false;
             self.send_backpressured = false;
             self.consecutive_timeouts = 0;
-            self.close_iw_epoch();
+            if let Some(ep) = &mut self.cold.iw_epoch {
+                if tx_crossed || !ep.end.after(hot_snd_una) {
+                    self.cold.iw_epoch = None;
+                    self.iw_open = false;
+                } else if self.iw_open {
+                    ep.open = false;
+                    self.iw_open = false;
+                }
+            }
+            if self
+                .limited_end
+                .is_some_and(|end| tx_crossed || !end.after(hot_snd_una))
+            {
+                self.reset_limited_transmit();
+            }
+            if self
+                .sack_guard
+                .is_some_and(|end| tx_crossed || hot_snd_una.at_or_after(end))
+            {
+                self.sack_guard = None;
+                self.sack_post_rto = None;
+            }
+            if self
+                .cold
+                .sack_fallback
+                .is_some_and(|end| tx_crossed || hot_snd_una.at_or_after(end))
+            {
+                self.cold.sack_fallback = None;
+            }
+            if self
+                .cork_flush
+                .is_some_and(|end| tx_crossed || !end.after(Seq(hot.snd_nxt)))
+            {
+                self.cork_flush = None;
+            }
+            if self.has_retransmit_burst || self.cold.retransmit_burst.is_some() {
+                self.cold.retransmit_burst = None;
+                self.has_retransmit_burst = false;
+            }
+            if self.ptb_active {
+                self.ptb_retire_fast_ack(hot_snd_una, tx_crossed);
+            }
             self.progress_at = self.progress_at.max(active_now);
             self.application_progress_at = self.application_progress_at.max(active_now);
         }
@@ -15906,8 +16020,24 @@ impl Connection {
         let remaining_wnd =
             (u32::from(hot.rcv_wnd_wire) << local_shift).saturating_sub(rcv_wnd_deficit);
         let adv_edge = hot_rcv_nxt.wrapping_add(remaining_wnd);
-        if adv_edge.after(self.advertised_edge) {
+        if rx_bytes_delta >= (1u64 << 30) || adv_edge.after(self.advertised_edge) {
             self.advertised_edge = adv_edge;
+        }
+        if rx_bytes_delta > 0
+            && self.rcv_rtt_time.is_some()
+            && self.rcv_rtt_seq.distance_from(hot_rcv_nxt) >= (1u32 << 30)
+        {
+            self.rcv_rtt_time = None;
+        }
+        if self.has_syn_data
+            && (self.cold.syn_data_acked
+                || (hot.hot_flags & FAST_PATH_FLAG_ACK_PENDING) == 0
+                || last_tx_updated)
+        {
+            self.cold.syn_data_acked = true;
+            self.cold.syn_data_fully_acked = true;
+            self.cold.received_syn_data_start = None;
+            self.has_syn_data = false;
         }
 
         self.wl1 = hot_rcv_nxt;
@@ -15993,6 +16123,7 @@ impl Connection {
         if let Some(p) = &mut self.cold.pmtud {
             p.observe_fast_progress(
                 Seq(hot.snd_una),
+                tx_acked_delta,
                 u32::from(max_sent_ip_len),
                 u32::from(max_acked_ip_len),
                 active_now,
@@ -16133,10 +16264,17 @@ impl Connection {
         self.fast_path_anchor_tlp_to(last.tx_instant.max(last_ack_progress), rto);
     }
 
+    /// Advance cold `snd_nxt` up to `final_snd_nxt` immediately before `abort()`
+    /// so an active or OOM-blocked fast-path abort emits its RST with the live
+    /// sequence number (RFC 9293 §3.5.2), even after `>= 2 GiB` fast-path TX.
     #[cold]
     #[inline(never)]
-    pub(crate) fn fast_path_advance_snd_nxt_for_abort(&mut self, final_snd_nxt: Seq) {
-        if final_snd_nxt.after(self.snd_nxt) {
+    pub(crate) fn fast_path_advance_snd_nxt_for_abort(
+        &mut self,
+        final_snd_nxt: Seq,
+        tx_sent_delta: u64,
+    ) {
+        if tx_sent_delta >= (1u64 << 30) || final_snd_nxt.after(self.snd_nxt) {
             self.snd_nxt = final_snd_nxt;
         }
     }
@@ -16330,6 +16468,13 @@ impl Connection {
     #[cfg(test)]
     pub(crate) fn fast_path_test_receive_next(&self) -> Seq { self.receive.next() }
     #[cfg(test)]
+    pub(crate) fn fast_path_test_reset_receive_start(&mut self, start: Seq) {
+        self.receive
+            .reset_start(start)
+            .expect("test receive queue must be empty");
+    }
+
+    #[cfg(test)]
     pub(crate) fn fast_path_test_received_counts(&self) -> (u64, u64) { (self.received_read, self.received_total) }
     #[cfg(test)]
     pub(crate) fn fast_path_test_loss_deadlines(&self) -> (Option<Instant>, Option<Instant>) { (self.tlp_deadline, self.rto_deadline) }
@@ -16341,6 +16486,42 @@ impl Connection {
     }
     #[cfg(test)]
     pub(crate) fn fast_path_test_snd_sml(&self) -> Seq { self.snd_sml }
+
+    #[cfg(test)]
+    pub(crate) fn fast_path_test_seq_state(&self) -> (Seq, Seq, Seq, Seq, Seq, Seq, Seq, u64) {
+        (
+            self.send_base,
+            self.snd_una,
+            self.snd_nxt,
+            self.snd_sml,
+            self.wl1,
+            self.wl2,
+            self.advertised_edge,
+            self.acknowledged,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fast_path_test_rack_reordering_seen(&self) -> bool {
+        self.rack.reordering_seen_for_test()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fast_path_test_last_rewind_abort_route(
+        &self,
+    ) -> Option<FastPathRewindAbortRoute> {
+        self.last_fast_path_rewind_abort_route
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fast_path_test_reset_start_predicates(&self) -> (usize, usize, bool, bool, bool) {
+        self.receive.reset_start_predicates()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fast_path_test_receive_fin_state(&self) -> (bool, bool) {
+        (self.receive.has_fin(), self.receive.eof())
+    }
     #[cfg(all(test, debug_assertions))]
     pub(crate) fn fast_path_test_audit_rack(&self) { self.rack.audit_test_flight(); }
 }

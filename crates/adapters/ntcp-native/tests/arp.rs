@@ -59,7 +59,7 @@ fn stations_resolve_each_other_and_exchange_data_both_ways() {
     let report = a.drive(10);
     let sent = a.sent();
     assert_eq!((sent.len(), arps(&sent)), (1, vec![(ntcp_ethernet::BROADCAST, arp_request(MAC_A, IP_A, IP_B))]));
-    assert_eq!((report.transmitted, report.more_work, report.tx_blocked, a.network.next_deadline(), a.network.counters().out_segments), (1, false, false, Some(10 + SECOND), 0));
+    assert_eq!((report.transmitted, report.more_work, report.tx_blocked, a.network.next_deadline(), a.network.stack_counters().out_segments), (1, false, false, Some(10 + SECOND), 0));
     for now in [20, 1000, 500_000] {
         let rep = a.drive(now);
         assert_eq!((rep.transmitted, rep.more_work, rep.tx_blocked, a.network.next_deadline()), (0, false, false, Some(10 + SECOND)));
@@ -71,7 +71,7 @@ fn stations_resolve_each_other_and_exchange_data_both_ways() {
     a.deliver(&reply);
     let report = a.drive(500_010);
     let syn = a.sent();
-    assert_eq!((eth_ipv4(&syn).len(), &syn[0][..6], &syn[0][6..12], report.transmitted, a.network.counters().out_segments), (1, &MAC_B[..], &MAC_A[..], 1, 1));
+    assert_eq!((eth_ipv4(&syn).len(), &syn[0][..6], &syn[0][6..12], report.transmitted, a.network.stack_counters().out_segments), (1, &MAC_B[..], &MAC_A[..], 1, 1));
     b.deliver(&syn);
     let mut now = 500_010;
     let server = established(&mut a, &mut b, &mut now, listener);
@@ -88,7 +88,7 @@ fn stations_resolve_each_other_and_exchange_data_both_ways() {
     }
     assert_eq!((gu, gd), (up, down));
     assert!(arps(&fa).is_empty() && arps(&fb).is_empty() && eth_ipv4(&fa).iter().all(|f| f[..6] == MAC_B) && eth_ipv4(&fb).iter().all(|f| f[..6] == MAC_A));
-    let (ca, cb) = (a.network.counters(), b.network.counters());
+    let (ca, cb) = (a.network.stack_counters(), b.network.stack_counters());
     assert_eq!((ca.arp_sent, ca.arp_received, ca.resolution_failures, cb.arp_sent, cb.arp_received, cb.resolution_failures), (1, 1, 0, 1, 1, 0));
 }
 
@@ -138,7 +138,7 @@ fn silent_peer_fails_resolution_and_aborted_held_records_drain() {
     }
     assert_eq!(reqs, [0, SECOND, 2 * SECOND].map(|at| (at, (ntcp_ethernet::BROADCAST, arp_request(MAC_A, IP_A, silent)))));
     let rep = a.drive(now);
-    assert!(now == 3 * SECOND && drives <= 4 && a.sent().is_empty() && a.network.counters().resolution_failures == 1 && !rep.more_work && !rep.tx_blocked);
+    assert!(now == 3 * SECOND && drives <= 4 && a.sent().is_empty() && a.network.stack_counters().resolution_failures == 1 && !rep.more_work && !rep.tx_blocked);
     let retry = a.network.next_deadline().unwrap();
     assert!(retry >= now + SECOND && a.network.connection_info(client).unwrap().state == State::SynSent);
     a.drive(retry);
@@ -159,7 +159,7 @@ fn silent_peer_fails_resolution_and_aborted_held_records_drain() {
     };
     a.drive(now); a.network.abort(late).unwrap();
     while now < 5 * SECOND { now += SECOND / 4; a.drive(now); }
-    assert!(a.network.counters().resolution_failures >= 1);
+    assert!(a.network.stack_counters().resolution_failures >= 1);
     a.sent();
     let c = a.network.connect(SocketAddr::new(IP_B.into(), 80)).unwrap();
     let s = established(&mut a, &mut b, &mut now, listener);
@@ -188,7 +188,7 @@ fn gateway_static_neighbors_and_config_validation() {
     let server = established(&mut a, &mut b, &mut now, listener);
     write_ok(&mut a.network, client, b"static");
     let (fa, fb) = run(&mut a, &mut b, &mut now, 20, 10_000);
-    assert!(read_all(&mut b.network, server) == b"static" && arps(&fa).is_empty() && arps(&fb).is_empty() && a.network.counters().arp_sent + b.network.counters().arp_sent == 0);
+    assert!(read_all(&mut b.network, server) == b"static" && arps(&fa).is_empty() && arps(&fb).is_empty() && a.network.stack_counters().arp_sent + b.network.stack_counters().arp_sent == 0);
 
     let refused = |cfg| matches!(Network::new(cfg, Wire::ethernet(Queue::default(), Queue::default()), [7; 32], 0), Err(Error::InvalidConfig(_)));
     let with = |local, next_hop| { let mut c = eth_arp_config(IP_A, MAC_A, None); c.local_address = local; c.link = Link::Ethernet { local_mac: MAC_A, next_hop }; c };
@@ -223,14 +223,14 @@ fn only_requests_for_the_local_address_are_answered() {
     a.drive(0); assert!(a.sent().is_empty());
     a.deliver(&[arp_frame(ntcp_ethernet::BROADCAST, &arp_request(STATION_MAC, from_ip, IP_A))]);
     a.drive(1);
-    assert_eq!((arps(&a.sent()), a.network.counters().arp_received), (vec![(STATION_MAC, arp_reply(MAC_A, IP_A, STATION_MAC, from_ip))], 2));
-    let disc = a.network.counters().discarded;
+    assert_eq!((arps(&a.sent()), a.network.stack_counters().arp_received), (vec![(STATION_MAC, arp_reply(MAC_A, IP_A, STATION_MAC, from_ip))], 2));
+    let disc = a.network.stack_counters().discarded;
     a.deliver(&[arp_frame([2, 0, 0, 0, 0, 0x55], &arp_request(STATION_MAC, from_ip, IP_A))]);
     a.drive(2);
-    assert!(a.sent().is_empty() && a.network.counters().arp_received == 2 && a.network.counters().discarded == disc + 1);
+    assert!(a.sent().is_empty() && a.network.stack_counters().arp_received == 2 && a.network.stack_counters().discarded == disc + 1);
     a.deliver(&[eth_frame(ntcp_ethernet::BROADCAST, STATION_MAC, 0x0800, &[0x45; 20])]);
     a.drive(3);
-    assert!(a.sent().is_empty() && a.network.counters().discarded == disc + 2);
+    assert!(a.sent().is_empty() && a.network.stack_counters().discarded == disc + 2);
 }
 
 //= https://www.rfc-editor.org/rfc/rfc826#name-abstract
@@ -270,7 +270,7 @@ fn idle_entries_are_validated_by_probe_unless_tcp_confirms_them() {
         b.deliver(&sent); b.drive(now); b.sent();
     }
     let at = probes[0].0;
-    assert!((start + 5 * SECOND..=start + 5 * SECOND + 200_000).contains(&at) && probes.len() == 3 && a.network.counters().resolution_failures == 1);
+    assert!((start + 5 * SECOND..=start + 5 * SECOND + 200_000).contains(&at) && probes.len() == 3 && a.network.stack_counters().resolution_failures == 1);
     for (i, &(t, (dst, p))) in probes.iter().enumerate() { assert_eq!((dst, p, t), (MAC_B, arp_request(MAC_A, IP_A, IP_B), at + i as u64 * SECOND)); }
 
     let (mut a, mut b, client, server, mut now) = connected_pair(eth_arp_config(IP_A, MAC_A, None));

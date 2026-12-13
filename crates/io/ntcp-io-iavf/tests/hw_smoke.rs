@@ -101,7 +101,7 @@ fn boot_capabilities_and_queue_packet_io() {
     let tso = queue.tcp_segmentation_capabilities().expect("TSO capabilities with tcp_segmentation = true");
     eprintln!("HW_SMOKE tso max_aggregate_len={} max_segments={} max_wire_bytes={}", tso.max_aggregate_len, tso.max_segments, tso.max_wire_bytes);
     assert_eq!(tso.max_aggregate_len, MAX_PACKET_LEN);
-    assert!(tso.max_segments > 0 && !queue.reset_detected() && queue.device_counters().tx_nombuf == 0);
+    assert!(tso.max_segments > 0 && !queue.reset_detected() && queue.device_counters().expect("HostedQueue::device_counters").tx_nombuf == 0);
     let rxs = queue.rx_queue_stats();
     eprintln!("HW_SMOKE rx_stats packets={} error_descs={} rx_nombuf={}", rxs.packets, rxs.error_descs, rxs.rx_nombuf);
 

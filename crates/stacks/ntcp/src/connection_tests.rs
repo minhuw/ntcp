@@ -124,9 +124,16 @@ fn pto_peer_ack_budget_covers_delayed_and_stretched_short_packets() {
         a.config.rto_min_us = 1_000_000; a.rtt = RttEstimator::new(1_000_000); a.rtt.sample(100_000); a.set_nagle(false);
         send_n(&mut a, 100_000, 1, 300, 1);
         if stretched { send_n(&mut a, 100_001, 2, 300, 1); }
-        assert!(a.loss_timer.unwrap().1 >= 600_000);
-        a.timeout(599_999).unwrap(); assert!(!a.tlp_pending);
-        ack_nxt(&mut a, 600_000, 16_000); assert_eq!((a.loss_timer, a.tlp_end), (None, None));
+        let deadline = a.loss_timer.unwrap().1;
+        if !stretched {
+            assert!(deadline >= 600_000);
+            a.timeout(599_999).unwrap(); assert!(!a.tlp_pending);
+            ack_nxt(&mut a, 600_000, 16_000); assert_eq!((a.loss_timer, a.tlp_end), (None, None));
+        } else {
+            assert_eq!(deadline, 300_001);
+            a.timeout(300_000).unwrap(); assert!(!a.tlp_pending);
+            a.timeout(300_001).unwrap(); assert!(a.tlp_pending);
+        }
     }
 }
 
@@ -182,7 +189,7 @@ fn pto_rto_sack_fallback_closing_and_tiny_rtt_timers() {
             assert_eq!(a.loss_timer, Some((LossTimer::Pto, 300_000)));
             let next = a.receive.next();
             inject_sack(&mut a, 200_000, next, s_add(base, acked), ACK, 65_535, b"", &[(s_u(base, 3999), s_u(base, 4000))]);
-            assert!(a.sack_recovery.is_none() && !a.rack.has_short_transmission(a.mss as u32) && (a.rack.counts().sacked, a.rack.ack_sample, a.rack.deadline) == (0, None, None));
+            assert!(a.sack_recovery.is_none() && (a.rack.counts().sacked, a.rack.ack_sample, a.rack.deadline) == (0, None, None));
             let (pto, rto) = (if acked == 0 { 300_000 } else { 400_000 }, a.rto());
             assert_eq!(a.loss_timer, Some((LossTimer::Pto, pto)));
             a.timeout(pto - 1).unwrap(); assert!(!a.tlp_pending);
@@ -435,6 +442,9 @@ mod sender_metadata;
 
 #[path = "connection_pto_margin_tests.rs"]
 mod pto_margin;
+
+#[path = "connection_tlp_sack_tests.rs"]
+mod tlp_sack_tests;
 
 #[path = "connection_adaptive_ack_tests.rs"]
 mod adaptive_ack_tests;
@@ -1906,10 +1916,21 @@ fn strict_prr_bare_dups_ecn_timer_zwp_capacity_and_traces() {
 
     for iss in [0, u32::MAX - 4999] {
         let mut a = rack_flight(iss); a.config.rack = false; rack_sack(&mut a, 200_000, 1000, &[]);
+        let (cwnd_before, ssthresh_before) = (a.congestion.cwnd(), a.congestion.ssthresh());
         for _ in 0..3 { rack_sack(&mut a, 201_000, 1000, &[]); }
-        assert!(a.prr.is_some() && a.sack_recovery.is_none() && (a.prr.unwrap().counters(), a.prr.unwrap().credit()) == ((9, 0, 0), 0));
-        no_tx(&mut a, 201_000); rack_sack(&mut a, 202_000, 1000, &[(7000, 8000)]);
-        assert_eq!((a.prr.unwrap().counters(), a.prr.unwrap().credit(), a.congestion.cwnd(), prr_packet(&mut a, 202_000), a.prr.unwrap().counters()), ((9, 1, 0), 1, 8000, (s_u(a.iss, 1001), 1000), (9, 1, 1)));
+        assert!(a.prr.is_none() && a.sack_recovery.is_none() && !a.congestion.in_recovery());
+        assert_eq!((a.duplicate_acks, a.cold.loss_events.reno_recoveries, a.congestion.cwnd(), a.congestion.ssthresh()), (0, 0, cwnd_before, ssthresh_before));
+        no_tx(&mut a, 201_000);
+        rack_sack(&mut a, 202_000, 1000, &[(3000, 4000)]);
+        rack_sack(&mut a, 202_010, 1000, &[(3000, 5000)]);
+        rack_sack(&mut a, 202_020, 1000, &[(3000, 6000)]);
+        assert!(a.prr.is_some() && a.sack_recovery.is_some());
+        assert_eq!((a.prr.unwrap().counters(), a.prr.unwrap().credit(), prr_packet(&mut a, 202_020), a.prr.unwrap().counters(), a.prr.unwrap().credit()), ((7, 1, 0), 1, (s_u(a.iss, 1001), 1000), (7, 1, 1), 0));
+        for _ in 0..3 { rack_sack(&mut a, 202_030, 1000, &[]); }
+        assert_eq!((a.prr.unwrap().counters(), a.prr.unwrap().credit()), ((7, 1, 1), 0));
+        no_tx(&mut a, 202_030);
+        rack_sack(&mut a, 202_040, 1000, &[(3000, 6000), (7000, 8000)]);
+        assert_eq!((a.prr.unwrap().counters(), a.prr.unwrap().credit(), prr_packet(&mut a, 202_040)), ((7, 2, 1), 1, (s_u(a.iss, 2001), 1000)));
         rack_sack(&mut a, 203_000, 10_000, &[]); assert!(a.prr.is_none() && a.congestion.cwnd() == 4500);
 
         let mut a = rack_flight(iss); strict_ack(&mut a, 200_000, 0, &[(7000, 8000)]); assert!(a.prr.is_none());

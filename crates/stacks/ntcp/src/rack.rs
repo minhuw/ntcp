@@ -139,19 +139,6 @@ fn set_bit(flags: &mut u8, bit: u8, value: bool) {
     if value { *flags |= bit; } else { *flags &= !bit; }
 }
 
-#[inline(always)]
-fn super_short_count(bytes: u32, gso_segs: u16, gso_size: u16, short_mss: u32) -> u32 {
-    if gso_segs <= 1 {
-        return u32::from(bytes < short_mss);
-    }
-    let sz = u32::from(gso_size);
-    if sz < short_mss {
-        u32::from(gso_segs)
-    } else {
-        u32::from(bytes - u32::from(gso_segs - 1) * sz < short_mss)
-    }
-}
-
 impl Interval {
     #[inline(always)] fn meta_flag(&self, bit: u8) -> bool { self.meta_flags & bit != 0 }
     #[inline(always)] fn set_meta_flag(&mut self, bit: u8, v: bool) { set_bit(&mut self.meta_flags, bit, v); }
@@ -321,7 +308,6 @@ impl Counts {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 struct Tally {
     pipe: u32,
-    short: u32,
     lost: u32,
     ptb_lost: u32,
     packets: Counts,
@@ -331,7 +317,6 @@ struct Tally {
 impl Tally {
     fn apply(&mut self, before: Self, after: Self) {
         self.pipe = self.pipe - before.pipe + after.pipe;
-        self.short = self.short - before.short + after.short;
         self.lost = self.lost - before.lost + after.lost;
         self.ptb_lost = self.ptb_lost - before.ptb_lost + after.ptb_lost;
         self.packets.apply(before.packets, after.packets);
@@ -418,7 +403,6 @@ pub(crate) struct Rack {
     fallback: Option<Seq>,
     fack: Option<Seq>,
     dsack_round: Option<Seq>,
-    short_mss: u32,
     pub(crate) reo_grew: bool,
     pub(crate) delivered_segments_valid: bool,
     rescan: bool,
@@ -463,9 +447,6 @@ impl Single {
         let size = u32::from(self.gso_size);
         let k = seq.distance_from(self.start) / size;
         if k + 1 == u32::from(self.gso_segs) { self.end } else { self.start.wrapping_add((k + 1) * size) }
-    }
-    #[inline] fn has_short(&self, mss: u32) -> bool {
-        super_short_count(self.end.distance_from(self.start), self.gso_segs, self.gso_size, mss) != 0
     }
 }
 
@@ -577,7 +558,7 @@ impl Rack {
         let Some(s) = self.single() else { return };
         debug_assert!(self.intervals.is_empty() && self.valid());
         self.departure.kind = DepartureKind::Original;
-        self.tally_original_group(s.end.distance_from(s.start), s.gso_segs, s.gso_size);
+        self.tally_original_group(s.end.distance_from(s.start), s.gso_segs);
         self.intervals.push(Interval::original_group(s.start, s.end, s.gso_segs, s.gso_size, s.sent, s.originally_in_window, true));
         self.super_extra = u32::from(s.gso_segs - 1);
         self.intervals.originals = 1;
@@ -601,7 +582,7 @@ impl Rack {
             reordering_seen: false, reordering: 3, reordering_events: 0,
             multiplier: 1, persist: 0, reo_grew: false, dsack_round: None,
             deadline: None, ack_sample: None, delivered_segments: 0,
-            delivered_segments_valid: true, tally: Tally::default(), short_mss: 0,
+            delivered_segments_valid: true, tally: Tally::default(),
             dirty: [(Seq(0), Seq(0)); DIRTY], dirty_len: 0, rescan: false, super_extra: 0,
             ptb_some: [(Seq(0), Seq(0)); PTB_SOME_SPANS], ptb_some_len: 0, ptb_some_all: false,
         })
@@ -733,12 +714,10 @@ impl Rack {
 
     fn trim_super_head_aligned(&mut self, head: Interval, ack: Seq, trim_segs: u16) {
         let trimmed_bytes = ack.distance_from(head.start);
-        let trimmed_short = if u32::from(head.gso_size) < self.short_mss { u32::from(trim_segs) } else { 0 };
         let trimmed = head.slice_super(ack, head.end, head.gso_segs - trim_segs);
         self.super_extra -= u32::from(trim_segs);
         if self.intervals.originals > 0 {
             self.tally.pipe -= trimmed_bytes;
-            self.tally.short -= trimmed_short;
             self.tally.packets.unacked -= u32::from(trim_segs);
             self.tally.units.unacked -= u32::from(trim_segs);
             self.intervals.replace_head_preserving_originals(trimmed);
@@ -968,6 +947,31 @@ impl Rack {
         self.verify();
     }
 
+    /// Advance RACK's cumulative/reordering sequence anchors (`fack`,
+    /// `dsack_round`, and `latest` sequence end) after fast-path cumulative ACK
+    /// progress (`tx_acked_delta > 0`), preventing `>= 2 GiB` modular wrap
+    /// inversions on subsequent cold deliveries and loss detection.
+    pub(crate) fn observe_fast_ack(&mut self, ack: Seq, tx_acked_delta: u64) {
+        if tx_acked_delta == 0 {
+            return;
+        }
+        self.fack = Some(ack);
+        if self
+            .dsack_round
+            .is_some_and(|end| tx_acked_delta >= (1u64 << 30) || !end.after(ack))
+        {
+            self.dsack_round = None;
+        }
+        if let Some((_, end)) = &mut self.latest {
+            *end = ack;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reordering_seen_for_test(&self) -> bool {
+        self.reordering_seen
+    }
+
     pub(crate) fn abandon(&mut self, boundary: Seq) {
         self.clear_live();
         self.delivered_segments_valid = false;
@@ -981,7 +985,6 @@ impl Rack {
         let r = self.intervals[i];
         if !r.is_super() {
             if self.len() >= self.capacity { return false; }
-            self.tally.short += self.short_count(&r);
             self.tally.lost += u32::from(!r.sacked && r.needs_retransmit);
             self.divide(i, edge);
             return true;
@@ -1023,7 +1026,6 @@ impl Rack {
             );
         }
         self.divide(mid, edge);
-        self.tally.short += u32::from(seg_end.distance_from(seg_start) < self.short_mss);
         self.tally.lost += u32::from(!r.sacked && r.needs_retransmit);
         true
     }
@@ -1113,21 +1115,11 @@ impl Rack {
         Hull { items: (a, b), packets: (self.packet_start(a), self.packet_end(b)), units: (self.unit_start(a), self.unit_end(b)) }
     }
 
-    fn short_count(&self, r: &Interval) -> u32 {
-        let bytes = if r.is_super() {
-            r.end.distance_from(r.start)
-        } else {
-            r.transmission_end.distance_from(r.transmission_start)
-        };
-        super_short_count(bytes, r.gso_segs, r.gso_size, self.short_mss)
-    }
-
     fn item(&self, r: &Interval) -> Tally {
         let lost = !r.sacked && r.needs_retransmit;
         let len = r.end.distance_from(r.start);
         Tally {
             pipe: if !r.sacked && !r.needs_retransmit { len } else { 0 },
-            short: self.short_count(r),
             lost: if lost { u32::from(r.gso_segs) } else { 0 },
             ptb_lost: if lost && r.ptb == Ptb::All { len } else { 0 },
             ..Tally::default()
@@ -1236,13 +1228,12 @@ impl Rack {
         }
         if self.intervals.originals >= count && !self.same_packet(count - 1, count) {
             let data = self.intervals[count - 1].end.distance_from(self.intervals[0].start);
-            let (mut short, mut segs) = (0u32, 0u32);
-            for r in self.intervals.range(0, count) {
-                short += self.short_count(r);
-                segs += u32::from(r.gso_segs);
-            }
+            let segs = if count == 1 {
+                u32::from(self.intervals[0].gso_segs)
+            } else {
+                self.intervals.range(0, count).map(|r| u32::from(r.gso_segs)).sum()
+            };
             self.tally.pipe -= data;
-            self.tally.short -= short;
             self.tally.packets.unacked -= segs;
             self.tally.units.unacked -= segs;
             self.super_extra -= segs - count as u32;
@@ -1563,15 +1554,12 @@ impl Rack {
             .map(|i| &self.intervals[i])
             .filter(|r| r.end == start)
             .map_or(start, Interval::last_seg_start);
-        let short_before = if gso_segs > 1 { self.short_count(&self.intervals[index]) } else { 0 };
         let tail = &mut self.intervals[index];
         Self::depart(tail, selection, start, end, now);
         if gso_segs > 1 {
             tail.gso_segs = gso_segs;
             tail.gso_size = gso_size;
             self.super_extra += u32::from(gso_segs - 1);
-            let short_after = self.short_count(&self.intervals[index]);
-            self.tally.short = self.tally.short - short_before + short_after;
             self.tally.packets.unacked += u32::from(gso_segs) - 1;
         }
         if extend {
@@ -1663,11 +1651,10 @@ impl Rack {
                 if r.stats_flag(DELIVERY_END) { Run::EMPTY.unit(r).add_to(&mut counts); }
                 counts
             };
-            let (short_before, unit_before) = (self.short_count(r), unit(r));
+            let unit_before = unit(r);
             let r = &mut self.intervals[first];
             Self::depart(r, selection, start, end, now);
             self.tally.units.apply(unit_before, unit(r));
-            self.tally.short = self.tally.short - short_before + u32::from(end.distance_from(start) < self.short_mss);
         } else {
             self.retally(from, last, |s| {
                 s.close_previous_unit(first, start);
@@ -2005,7 +1992,7 @@ impl Rack {
             };
             let from = previous.last_seg_start();
             let bytes = end.distance_from(start);
-            self.tally_original_group(bytes, gso_segs, gso_size);
+            self.tally_original_group(bytes, gso_segs);
             self.intervals.push(Interval::original_group(
                 start, end, gso_segs, gso_size, now, originally_in_window, true,
             ));
@@ -2033,9 +2020,8 @@ impl Rack {
         true
     }
 
-    fn tally_original_group(&mut self, bytes: u32, gso_segs: u16, gso_size: u16) {
+    fn tally_original_group(&mut self, bytes: u32, gso_segs: u16) {
         self.tally.pipe += bytes;
-        self.tally.short += super_short_count(bytes, gso_segs, gso_size, self.short_mss);
         self.tally.packets.unacked += u32::from(gso_segs);
         self.tally.units.unacked += u32::from(gso_segs);
     }
@@ -2977,17 +2963,6 @@ impl Rack {
         } else {
             self.ptb_some_all = true;
         }
-    }
-
-    pub(crate) fn has_short_transmission(&mut self, mss: u32) -> bool {
-        if let Some(s) = self.single() {
-            return s.has_short(mss);
-        }
-        if mss != self.short_mss {
-            self.short_mss = mss;
-            self.tally.short = self.intervals.iter().map(|r| self.short_count(r)).sum();
-        }
-        self.tally.short != 0
     }
 
     pub(crate) fn empty_valid(&self) -> bool {

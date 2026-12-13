@@ -35,7 +35,7 @@ fn aggregates_carry_full_segments_and_retransmit_lost_cuts() {
                 if !ipv6 { assert_eq!((&f[ip + 10..ip + 12], f[ip + 6] & 0x40), (&[0, 0][..], 0x40)); }
                 largest = largest.max(len / mss);
             }
-            let (c, tx_frames) = (pair.client.counters(), pair.client_ctrl.lock().tx_frames);
+            let (c, tx_frames) = (pair.client.stack_counters(), pair.client_ctrl.lock().tx_frames);
             assert!(largest > 10 && (c.segmented as usize, c.segmentation_refused, c.transmitted as usize) == (aggs.len(), 0, tx_frames) && tx_frames - frames > aggs.len() * 2);
         }
 
@@ -44,7 +44,7 @@ fn aggregates_carry_full_segments_and_retransmit_lost_cuts() {
         pair.client_ctrl.lock().lose_cut_indices.extend(lost);
         let data = pattern(800_000);
         assert_eq!(pair.transfer(client, server, &data), data);
-        let (c, (cuts, tx_frames)) = (pair.client.counters(), { let s = pair.client_ctrl.lock(); (s.cut_count, s.tx_frames) });
+        let (c, (cuts, tx_frames)) = (pair.client.stack_counters(), { let s = pair.client_ctrl.lock(); (s.cut_count, s.tx_frames) });
         assert!(cuts > 250 && pair.client_ctrl.retransmitted() >= lost.len() && c.segmented > 20 && c.out_segments + c.retransmitted_segments == (tx_frames + lost.len()) as u64);
     }
 }
@@ -56,7 +56,7 @@ fn refused_or_blocked_aggregates_fall_back_retry_and_respect_budget_ecn_and_abor
         pair.client_ctrl.set_tx_mode(mode);
         let data = pattern(200_000);
         assert_eq!(pair.transfer(client, server, &data), data);
-        let (c, (aggs, cuts, frames)) = (pair.client.counters(), { let s = pair.client_ctrl.lock(); (s.aggregates.len(), s.cut_count, s.tx_frames) });
+        let (c, (aggs, cuts, frames)) = (pair.client.stack_counters(), { let s = pair.client_ctrl.lock(); (s.aggregates.len(), s.cut_count, s.tx_frames) });
         assert!((c.segmented, c.segmentation_refused as usize, cuts) == (0, aggs, 0) && c.segmentation_refused > 0 && frames as u64 >= 200_000 / 1448);
     }
 
@@ -66,11 +66,11 @@ fn refused_or_blocked_aggregates_fall_back_retry_and_respect_budget_ecn_and_abor
     let (accepted, frames) = (write_ok(&mut pair.client, client, &data), pair.client_ctrl.lock().tx_frames);
     pair.steps(5);
     let blocked = pair.client_ctrl.lock().aggregates.clone();
-    let c = pair.client.counters();
+    let c = pair.client.stack_counters();
     assert!(blocked.len() >= 5 && blocked.iter().all(|a| a.frame == blocked[0].frame) && (pair.client_ctrl.lock().tx_frames, c.out_segments) == (frames, frames as u64) && c.backend_backpressure >= 5);
     pair.client_ctrl.set_tx_mode(TxMode::Submit); pair.step();
     let first = pair.client_ctrl.lock().aggregates.iter().find(|a| a.submitted).unwrap().clone();
-    assert!(first.frame == blocked[0].frame && pair.client.counters().out_segments == pair.client_ctrl.lock().tx_frames as u64);
+    assert!(first.frame == blocked[0].frame && pair.client.stack_counters().out_segments == pair.client_ctrl.lock().tx_frames as u64);
     let mut got = Vec::new();
     for _ in 0..1000 { got.extend(read_all(&mut pair.server, server)); if got.len() == accepted { break; } pair.step(); }
     assert_eq!((got, pair.client_ctrl.retransmitted()), (data[..accepted].to_vec(), 0));
@@ -85,7 +85,7 @@ fn refused_or_blocked_aggregates_fall_back_retry_and_respect_budget_ecn_and_abor
 
     let (mut pair, client, server) = make_pair(false, true, Some(tso_dpdk()), |c| c.tcp.connection.ecn_initiate = true);
     let data = pattern(100_000);
-    assert!(pair.transfer(client, server, &data) == data && pair.client.counters().segmentation_refused == 0 && pair.client_ctrl.lock().aggregates.is_empty());
+    assert!(pair.transfer(client, server, &data) == data && pair.client.stack_counters().segmentation_refused == 0 && pair.client_ctrl.lock().aggregates.is_empty());
 
     let (addr, peer): (IpAddr, SocketAddr) = ([10, 73, 0, 1].into(), SocketAddr::from(([10, 73, 0, 2], PORT)));
     let make_cfg = || {
@@ -129,7 +129,7 @@ fn timestamped_writes_and_pushed_tails_and_fins_use_aggregates_correctly() {
         pair.step(); events.extend(drain_timestamps(&mut pair.client, client)); recv += read_all(&mut pair.server, server).len();
         if recv == data.len() && events.len() == 2 * targets.len() { break; }
     }
-    assert!(recv == data.len() && events.len() == 2 * targets.len() && targets.len() >= 10 && pair.client.counters().segmented >= 10);
+    assert!(recv == data.len() && events.len() == 2 * targets.len() && targets.len() >= 10 && pair.client.stack_counters().segmented >= 10);
     for (cookie, &target) in targets.iter().enumerate() {
         for stage in [TxTimestampStage::Scheduled, TxTimestampStage::Acknowledged] {
             let m: Vec<_> = events.iter().map(|e| e.observation).filter(|o| o.cookie == cookie as u64 && o.stage == stage).collect();

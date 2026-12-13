@@ -1062,6 +1062,7 @@ pub(crate) mod mock_pf {
         pub phc_time_ns: u64,
         pub phc_step: u64,
         pub stats: VirtchnlEthStats,
+        pub stats_error: Option<i32>,
         pub hena_caps: u64,
         pub request_queues_grant_limit: u16,
     }
@@ -1086,6 +1087,7 @@ pub(crate) mod mock_pf {
                     rx_discards: 3, rx_unknown_protocol: 1, tx_bytes: 987_654_321, tx_unicast: 20_000,
                     tx_multicast: 5, tx_broadcast: 2, tx_discards: 0, tx_errors: 0,
                 },
+                stats_error: None,
                 hena_caps: HENA_NONF_IPV4_TCP | HENA_NONF_IPV4_TCP_SYN_NO_ACK | HENA_NONF_IPV4_UDP | HENA_NONF_IPV4_OTHER | HENA_FRAG_IPV4,
                 request_queues_grant_limit: 16,
             }
@@ -1287,7 +1289,14 @@ pub(crate) mod mock_pf {
                     ok(&[]);
                 }
                 OP_CONFIG_PROMISCUOUS_MODE => { assert_eq!(req.len(), 4); st.promisc_flags = rd(req, 2); ok(&[]); }
-                OP_GET_STATS => { assert_eq!(req.len(), 12); ok(&st.cfg.stats.encode()); }
+                OP_GET_STATS => {
+                    assert_eq!(req.len(), 12);
+                    if let Some(status) = st.cfg.stats_error {
+                        self.push_arq(&st.dma_maps, op, status, &[]);
+                        return;
+                    }
+                    ok(&st.cfg.stats.encode());
+                }
                 OP_CONFIG_RSS_KEY => { let n = usize::from(rd::<u16>(req, 2)); assert_eq!(req.len(), 5 + n); st.last_rss_key = req[4..4 + n].to_vec(); ok(&[]); }
                 OP_CONFIG_RSS_LUT => { let n = usize::from(rd::<u16>(req, 2)); assert_eq!(req.len(), 5 + n); st.last_rss_lut = req[4..4 + n].to_vec(); ok(&[]); }
                 OP_GET_RSS_HENA_CAPS => { assert!(req.is_empty()); ok(&st.cfg.hena_caps.to_le_bytes()); }

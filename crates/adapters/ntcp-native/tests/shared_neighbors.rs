@@ -161,7 +161,7 @@ fn any_member_answers_for_every_members_address_and_for_no_other() {
         }
     }
     members[1].deliver(&[arp_frame(ntcp_ethernet::BROADCAST, &arp_request(STATION_MAC, STATION_IP, Ipv4Addr::new(10, 0, 0, 50)))]);
-    for m in &mut members { m.drive(20); assert!(m.sent().is_empty() && m.network.counters().out_segments == 0); }
+    for m in &mut members { m.drive(20); assert!(m.sent().is_empty() && m.network.stack_counters().out_segments == 0); }
     assert_eq!(shared.counters().replies_sent, 3);
 }
 
@@ -223,7 +223,7 @@ fn silent_next_hop_fails_all_members_and_leaving_member_frees_held_records() {
     for (k, m) in members.iter_mut().enumerate() {
         let rep = m.drive(now);
         assert!(m.sent().is_empty() && !rep.more_work && !rep.tx_blocked && m.network.next_deadline().unwrap() >= now + SECOND);
-        assert_eq!((m.network.connection_info(clients[k]).unwrap().state, m.network.counters().resolution_failures), (State::SynSent, 1));
+        assert_eq!((m.network.connection_info(clients[k]).unwrap().state, m.network.stack_counters().resolution_failures), (State::SynSent, 1));
     }
     assert_eq!(shared.counters().resolution_failures, 1);
 

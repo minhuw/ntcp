@@ -165,7 +165,7 @@ fn real_ring_pmd_copy_and_ownership() {
             let s = io.tx_queue_stats();
             assert_eq!((s.empty_flushes - before.empty_flushes, s.nonempty_flushes - before.nonempty_flushes, s.accepted_per_burst[7] - before.accepted_per_burst[7]), (1, 2, 1));
             assert_eq!((s.bursts - bursts, s.accepted_per_burst[0] - before.accepted_per_burst[0], s.unaccepted_packets - before.unaccepted_packets, s.partial_bursts), (4, 3, 96, before.partial_bursts));
-            assert_eq!(io.device_counters(), DeviceCounters::default());
+            assert_eq!(io.device_counters().unwrap(), DeviceCounters::default());
             for _ in 0..7 {
                 io.flush_transmit().unwrap();
                 ntcp_test_loopback();
@@ -189,7 +189,7 @@ fn real_ring_pmd_copy_and_ownership() {
                 assert_eq!((io.transmit(&[9; 129]).unwrap(), ntcp_test_available()), (TxOutcome::WouldBlock, leave));
                 ntcp_test_release();
             }
-            assert_eq!(io.device_counters(), DeviceCounters { tx_nombuf: 2, ..Default::default() });
+            assert_eq!(io.device_counters().unwrap(), DeviceCounters { tx_nombuf: 2, ..Default::default() });
         }
 
         #[cfg(feature = "rx-poll-window")]
@@ -566,7 +566,7 @@ unsafe fn transmit_rewrite_and_midchain_nombuf(port: u16, pool: *mut c_void) {
         for (attempt, leave) in [0u32, 1, 2].into_iter().enumerate() {
             ntcp_test_hold(leave);
             assert_eq!((io.transmit(&three_seg).unwrap(), ntcp_test_tx_count(), ntcp_test_available()), (TxOutcome::WouldBlock, 0, leave));
-            assert_eq!((io.tx_nombuf(), io.device_counters().tx_nombuf), ((attempt + 1) as u64, (attempt + 1) as u64));
+            assert_eq!((io.tx_nombuf(), io.device_counters().unwrap().tx_nombuf), ((attempt + 1) as u64, (attempt + 1) as u64));
             ntcp_test_release();
             assert_eq!(ntcp_test_available(), 1023);
         }

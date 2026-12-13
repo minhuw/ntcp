@@ -1,7 +1,8 @@
 //! Opt-in safe DPDK host owning EAL, ports, queue mempools, and `rte_flow` rules.
 
 use crate::native::{
-    Dpdk, OffloadKind, RX_BURST_LEN, driver_name, offload_check, pool_geometry, tso_check,
+    Dpdk, OffloadKind, RX_BURST_LEN, TxCopyRefusals, driver_name, offload_check, pool_geometry,
+    tso_check,
 };
 use ntcp_io::{ClockDescriptor, ClockDomain, DeviceCounters, TimestampUnit, lock_unpoisoned};
 pub use ntcp_io::{Rss, RssAlgorithm};
@@ -285,13 +286,26 @@ unsafe impl Send for PortInner {}
 unsafe impl Sync for PortInner {}
 
 impl PortInner {
-    fn port_stats(&self) -> (u64, u64) {
-        let (mut rx_nombuf, mut imissed) = (0, 0);
+    fn port_stats(&self) -> io::Result<(u64, u64)> {
         let _serial = lock_unpoisoned(&self.stats);
-        if unsafe { ntcp_dpdk_port_stats(self.port, &mut rx_nombuf, &mut imissed) } == 0 {
-            (rx_nombuf, imissed)
-        } else { (0, 0) }
+        read_port_stats(self.port)
     }
+}
+
+fn port_stats_from_result(result: i32, rx_nombuf: u64, imissed: u64) -> io::Result<(u64, u64)> {
+    if result < 0 {
+        return Err(dpdk_error("rte_eth_stats_get", result));
+    }
+    if result != 0 {
+        return Err(io::Error::other(format!("rte_eth_stats_get returned unexpected status {result}")));
+    }
+    Ok((rx_nombuf, imissed))
+}
+
+fn read_port_stats(port: u16) -> io::Result<(u64, u64)> {
+    let (mut rx_nombuf, mut imissed) = (0, 0);
+    let result = unsafe { ntcp_dpdk_port_stats(port, &mut rx_nombuf, &mut imissed) };
+    port_stats_from_result(result, rx_nombuf, imissed)
 }
 
 impl Drop for PortInner {
@@ -418,9 +432,9 @@ impl Port {
     pub fn driver_name(&self) -> io::Result<String> {
         unsafe { driver_name(self.inner.port) }.map_err(|r| dpdk_error("rte_eth_dev_info_get", r))
     }
-    pub fn device_counters(&self) -> DeviceCounters {
-        let (rx_nombuf, rx_missed) = self.inner.port_stats();
-        DeviceCounters { rx_nombuf, rx_missed, tx_nombuf: 0 }
+    pub fn device_counters(&self) -> io::Result<DeviceCounters> {
+        let (rx_nombuf, rx_missed) = self.inner.port_stats()?;
+        Ok(DeviceCounters { rx_nombuf, rx_missed, tx_nombuf: 0 })
     }
 
     pub fn steer_ipv4(&self, dst: Ipv4Addr, queue: u16) -> io::Result<Flow> {
@@ -631,9 +645,9 @@ impl HostedQueue {
     pub fn mac_address(&self) -> io::Result<[u8; 6]> { mac_address(self.port.port) }
     pub fn dpdk(&self) -> &Dpdk { &self.io }
     pub fn tx_nombuf(&self) -> u64 { self.io.tx_nombuf() }
-    pub fn device_counters(&self) -> DeviceCounters {
-        let (rx_nombuf, rx_missed) = self.port.port_stats();
-        DeviceCounters { rx_nombuf, rx_missed, tx_nombuf: self.io.tx_nombuf() }
+    pub fn device_counters(&self) -> io::Result<DeviceCounters> {
+        let (rx_nombuf, rx_missed) = self.port.port_stats()?;
+        Ok(DeviceCounters { rx_nombuf, rx_missed, tx_nombuf: self.io.tx_nombuf() })
     }
     pub fn enable_zero_copy(&mut self) -> io::Result<()> {
         let result = self.io.enable_zero_copy();
@@ -646,6 +660,7 @@ impl HostedQueue {
         unsafe { ntcp_dpdk_pool_in_use(self.port.pools[usize::from(self.queue)].as_ptr()) as usize }
     }
     pub fn tx_external(&self) -> u64 { self.io.tx_external() }
+    pub fn tx_copy_refusals(&self) -> TxCopyRefusals { self.io.tx_copy_refusals() }
     pub fn tx_copybreak(&self) -> usize { self.io.tx_copybreak() }
     pub fn set_tx_copybreak(&mut self, bytes: usize) { self.io.set_tx_copybreak(bytes); }
     pub fn fast_free_tx(&self) -> bool { self.io.fast_free_tx() }
@@ -665,7 +680,7 @@ impl Drop for HostedQueue {
 ntcp_io::delegate_packet_io! {
     impl PacketIo for HostedQueue => io;
     device_counters: {
-        fn device_counters(&self) -> DeviceCounters { HostedQueue::device_counters(self) }
+        fn device_counters(&self) -> io::Result<DeviceCounters> { HostedQueue::device_counters(self) }
     }
     flow_marks: {
         fn install_fast_path_flow_mark(&mut self, local_ip: Ipv4Addr, remote_ip: Ipv4Addr, local_port: u16, remote_port: u16, mark: u32) -> Option<u64> {
@@ -786,5 +801,19 @@ mod tests {
         let (res, calls) = run(vec![Err((ENOSPC, (40, 64)))]);
         assert!(res.unwrap_err().to_string().starts_with("rss query") && calls.len() == 1);
         assert_eq!(run(vec![Err((-95, (40, 64)))]).0.unwrap_err().kind(), io::ErrorKind::Unsupported);
+    }
+
+    #[test]
+    fn port_stats_error_propagates_instead_of_returning_zeros() {
+        assert_eq!(port_stats_from_result(0, 17, 42).unwrap(), (17, 42));
+        let err = port_stats_from_result(-19, 99, 88).unwrap_err();
+        assert!(err.to_string().starts_with("rte_eth_stats_get:"), "{err}");
+        let err = port_stats_from_result(EINVAL, 0, 0).unwrap_err();
+        assert!(err.kind() == io::ErrorKind::InvalidInput && err.to_string().starts_with("rte_eth_stats_get:"));
+        assert_eq!(port_stats_from_result(-95, 0, 0).unwrap_err().kind(), io::ErrorKind::Unsupported);
+        assert_eq!(port_stats_from_result(ENOSYS, 0, 0).unwrap_err().kind(), io::ErrorKind::Unsupported);
+        assert_eq!(port_stats_from_result(1, 0, 0).unwrap_err().kind(), io::ErrorKind::Other);
+        let err = read_port_stats(u16::MAX).unwrap_err();
+        assert!(err.to_string().starts_with("rte_eth_stats_get:"), "{err}");
     }
 }

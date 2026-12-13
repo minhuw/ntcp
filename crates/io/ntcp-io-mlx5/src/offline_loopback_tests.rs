@@ -485,4 +485,15 @@ fn wait_on_time_scheduled_tx_and_hw_tx_timestamps_wire_roundtrip() {
     let ts = io.poll_tx_timestamp().unwrap().unwrap();
     assert!((ts.cookie, ts.timestamp.point, ts.timestamp.clock) == (42, TimestampPoint::DeviceTransmit, clock) && ts.timestamp.value > 0);
     assert_eq!((io.poll_tx_scheduling_error().unwrap(), io.tx_submissions_completed()), (None, 1));
+    assert_eq!(io.device_counters().unwrap_err().kind(), std::io::ErrorKind::Unsupported);
+}
+
+#[test]
+fn network_over_mlx5_reports_unsupported_device_counters() {
+    let (io, _mem) = SimEndpointMem::create(64, 32, false, Mlx5Config::default(), false, 256);
+    assert_eq!(io.device_counters().unwrap_err().kind(), std::io::ErrorKind::Unsupported);
+    let net = make_net(CLIENT_IP, CLIENT_MAC, SERVER_MAC, io, 0x33);
+    let _ = net.stack_counters();
+    assert_eq!(net.device_counters().unwrap_err().kind(), std::io::ErrorKind::Unsupported);
+    assert_eq!(net.counters().unwrap_err().kind(), std::io::ErrorKind::Unsupported);
 }

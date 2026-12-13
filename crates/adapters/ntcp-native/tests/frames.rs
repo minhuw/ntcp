@@ -33,7 +33,7 @@ fn frames_by_reference_match_copying_wire_and_retain_frames_across_backpressure(
             pair.step(); received.extend(read_all(&mut pair.server, server));
             if received.len() == 20 * 18 + 5 * 190 + bulk.len() { break; }
         }
-        let c = pair.server.counters();
+        let c = pair.server.counters().unwrap();
         assert!(received.ends_with(&bulk) && c.rx_missed == 0 && (pool.is_none() || (c.rx_frames_held, c.rx_frames_copied) == (0, 0)));
         ((pair.server_ctrl.take_sent(), pair.client_ctrl.take_sent()), received)
     };
@@ -50,10 +50,10 @@ fn frames_by_reference_match_copying_wire_and_retain_frames_across_backpressure(
     pair.server_ctrl.set_blocked(true);
     write_ok(&mut pair.server, server, b"reply"); pair.step();
     write_ok(&mut pair.client, client, b"request"); pair.step();
-    let c = pair.server.counters();
+    let c = pair.server.stack_counters();
     assert_eq!((c.retained_input, c.rx_frames_held, c.rx_frames_copied), (1, 1, 0));
     pair.server_ctrl.set_blocked(false); pair.steps(2);
-    assert_eq!((read_all(&mut pair.server, server), pair.server.counters().retained_input, pair.server.counters().rx_frames_held), (b"request".to_vec(), 0, 0));
+    assert_eq!((read_all(&mut pair.server, server), pair.server.stack_counters().retained_input, pair.server.stack_counters().rx_frames_held), (b"request".to_vec(), 0, 0));
 
     let wire = || Wire::ip(Queue::default(), Queue::default());
     let mut cfg = NetworkConfig::new(IpAddr::V4(Ipv4Addr::new(10, 80, 0, 2)), 1500);
@@ -71,10 +71,10 @@ fn stalled_holders_collapse_at_three_quarters_and_active_arrivals_stay_held() {
     let (mut written, mut most) = (0, 0);
     for _ in 0..200 {
         written += write_all(&mut pair.client, client, &bulk[written..]); pair.step();
-        let held = pair.server.counters().rx_frames_held;
+        let held = pair.server.stack_counters().rx_frames_held;
         most = most.max(held); assert!(held <= budget * 3 / 4, "{held}");
     }
-    let stalled = pair.server.counters();
+    let stalled = pair.server.counters().unwrap();
     assert!(most >= budget / 2 && stalled.rx_frames_collapsed > 0 && stalled.rx_missed == 0 && POOL_ELEMENT * budget / 2 <= stalled.buffer_bytes);
     let mut read = read_all(&mut pair.server, server);
     for _ in 0..2000 {
@@ -82,7 +82,7 @@ fn stalled_holders_collapse_at_three_quarters_and_active_arrivals_stay_held() {
         if written < bulk.len() { written += write_all(&mut pair.client, client, &bulk[written..]); }
         pair.step(); read.extend(read_all(&mut pair.server, server));
     }
-    assert!(read == bulk && pair.server.counters().rx_frames_held == 0);
+    assert!(read == bulk && pair.server.stack_counters().rx_frames_held == 0);
 
     let (elements, budget) = (256, 48);
     let mut pair = pool_pair(Some((elements, budget)));
@@ -91,9 +91,9 @@ fn stalled_holders_collapse_at_three_quarters_and_active_arrivals_stay_held() {
     let mut written = 0;
     for _ in 0..300 {
         if written < bulk.len() { written += write_all(&mut pair.client, sc, &bulk[written..]); }
-        pair.step(); assert!(pair.server.counters().rx_frames_held <= budget * 3 / 4);
+        pair.step(); assert!(pair.server.stack_counters().rx_frames_held <= budget * 3 / 4);
     }
-    let before = pair.server.counters();
+    let before = pair.server.stack_counters();
     assert!(before.rx_frames_collapsed > 0);
     for round in 0..64 {
         let req = pattern(100 + round);
@@ -102,14 +102,14 @@ fn stalled_holders_collapse_at_three_quarters_and_active_arrivals_stay_held() {
         for _ in 0..8 { pair.step(); got.extend(read_all(&mut pair.server, active)); if got.len() == req.len() { break; } }
         assert_eq!(got, req, "round {round}");
     }
-    assert!(pair.server.counters().rx_frames_copied - before.rx_frames_copied < 8);
+    assert!(pair.server.stack_counters().rx_frames_copied - before.rx_frames_copied < 8);
     let mut read = read_all(&mut pair.server, stalled_id);
     for _ in 0..4000 {
         if read.len() == bulk.len() { break; }
         if written < bulk.len() { written += write_all(&mut pair.client, sc, &bulk[written..]); }
         pair.step(); read.extend(read_all(&mut pair.server, stalled_id));
     }
-    assert!(read == bulk && pair.server.counters().rx_frames_held == 0);
+    assert!(read == bulk && pair.server.stack_counters().rx_frames_held == 0);
 }
 
 // 2. Vectored writes & TSO PSH placement.

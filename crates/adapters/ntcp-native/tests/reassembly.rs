@@ -77,7 +77,7 @@ fn reassembly_defaults_both_families_conflict_and_30s_expiry() {
     for ipv6 in [false, true] {
         let (got, s, frags, _, offered, _, _) = transfer_fragmented(ipv6, DATAGRAMS, 32768, 2 * SECOND, |_, ip, id| fragment_ip(ip, LIMIT, id));
         let rc = s.network.reassembly_counters();
-        assert!(got == pattern(32768) && offered == Some(if ipv6 { 1440 } else { 1460 }) && (rc.completed as usize, rc.duplicates, s.network.counters().discarded) == (frags, 0, 0));
+        assert!(got == pattern(32768) && offered == Some(if ipv6 { 1440 } else { 1460 }) && (rc.completed as usize, rc.duplicates, s.network.stack_counters().discarded) == (frags, 0, 0));
     }
 
     let (got, mut s, frags, _, _, first, end) = transfer_fragmented(false, DATAGRAMS, 32768, 10 * SECOND, |idx, ip, id| {
@@ -118,10 +118,10 @@ fn reassembly_capacity_ipv6_1280_backpressure_and_shared_flows_matching() {
     write_ok(&mut s.network, server, &[7; 5]); offer(&mut s, &mut now, &mut id, &[], 1280);
     assert_eq!(write_ok(&mut s.network, server, &[7; 5]), 5);
     offer(&mut s, &mut now, &mut id, &[sized_pkt(b6, a6, 40000, 1, isn.wrapping_add(1), ACK, 1500)], 1280);
-    assert_eq!(s.network.counters().retained_input, 1);
+    assert_eq!(s.network.stack_counters().retained_input, 1);
     s.ctrl.set_blocked(false); offer(&mut s, &mut now, &mut id, &[], 1280);
     let got = read_all(&mut s.network, server);
-    assert!(s.network.counters().retained_input == 0 && got.len() == 1440 && got.iter().enumerate().all(|(i, &o)| o == i as u8));
+    assert!(s.network.stack_counters().retained_input == 0 && got.len() == 1440 && got.iter().enumerate().all(|(i, &o)| o == i as u8));
 
     let limits = SharedFlowLimits { members: 4, inbox_packets: 4, packet_bytes: 1500, redirected_flows: 4, ..SharedFlowLimits::default() };
     let addr = IpAddr::V4(Ipv4Addr::new(10, 9, 0, 1));

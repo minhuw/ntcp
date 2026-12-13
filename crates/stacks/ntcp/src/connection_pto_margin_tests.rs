@@ -66,13 +66,31 @@ fn pto_margin_preserves_single_short_unsampled_and_oversized_budgets() {
             a.rto_deadline = Some(t.ticks_from_us(2_000_000)); a.schedule_tlp(); assert_eq!(a.tlp_deadline, Some(t.ticks_from_us(1_000_200)));
         }
         for margin in [0, 2000] {
-            let (mut a, _) = sampled(margin, 10_000, units, 0); let t = a.config.timebase; a.set_nagle(false);
-            for (b, us) in [(42, 200), (43, 201)] { a.write(&[b; 500]).unwrap(); packet(&mut a, t.ticks_from_us(us)); }
-            assert_eq!(a.tlp_deadline, Some(t.ticks_from_us(10_301)));
+            let (mut a, _) = sampled(margin, 10_000, units, 0);
+            let t = a.config.timebase;
+            a.set_nagle(false);
+            a.write(&[42; 500]).unwrap();
+            packet(&mut a, t.ticks_from_us(200));
+            // Single short packet uses `2 * SRTT + peer_max_ack_delay`.
+            assert_eq!(a.tlp_deadline, Some(t.ticks_from_us(10_400)));
+            a.write(&[43; 500]).unwrap();
+            packet(&mut a, t.ticks_from_us(201));
+            // Multi-packet flight uses `2 * SRTT + margin` without a
+            // short-packet peer-delay floor (Linux `tcp_output.c:2864-2911`).
+            assert_eq!(a.tlp_deadline, Some(t.ticks_from_us(201 + 200 + margin)));
         }
         for delay in [u64::MAX / 1000 + 1, u64::MAX] {
-            let (mut a, _) = sampled(0, delay, units, 0); let t = a.config.timebase; a.set_nagle(false);
-            for sent in [200, 201] { a.write(&[42; 500]).unwrap(); packet(&mut a, t.ticks_from_us(sent)); assert_eq!(a.tlp_deadline, a.rto_deadline); }
+            let (mut a, _) = sampled(0, delay, units, 0);
+            let t = a.config.timebase;
+            a.set_nagle(false);
+            // Single short segment applies oversized peer delay -> capped at RTO.
+            a.write(&[42; 500]).unwrap();
+            packet(&mut a, t.ticks_from_us(200));
+            assert_eq!(a.tlp_deadline, Some(a.rto_deadline.unwrap()));
+            // Multi-segment flight uses `2 * SRTT + margin` (0), unaffected by peer delay.
+            a.write(&[42; 500]).unwrap();
+            packet(&mut a, t.ticks_from_us(201));
+            assert_eq!(a.tlp_deadline, Some(t.ticks_from_us(401)));
         }
     }
 }

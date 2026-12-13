@@ -243,4 +243,13 @@ mod tests {
         }
         assert!(hit, "queue never filled");
     }
+
+    #[test]
+    fn device_counters_returns_unsupported() {
+        let (tun, _b) = pair();
+        assert_eq!(
+            tun.device_counters().unwrap_err().kind(),
+            io::ErrorKind::Unsupported
+        );
+    }
 }

@@ -340,19 +340,19 @@ fn receive_pool_exhausted(eal: &'static Eal) {
     let port = Port::start(eal, cfg).unwrap();
     assert_eq!(port.driver_name().unwrap(), "net_pcap");
     let mut queue = port.take_queue(0).unwrap().attach().unwrap();
-    assert_eq!((port.device_counters(), queue.device_counters(), queue.tx_nombuf()), (DeviceCounters::default(), DeviceCounters::default(), 0));
+    assert_eq!((port.device_counters().unwrap(), queue.device_counters().unwrap(), queue.tx_nombuf()), (DeviceCounters::default(), DeviceCounters::default(), 0));
     let mut out = vec![0; 2048];
     assert_eq!(unsafe { ntcp_host_test_pool_hold(0) }, 0);
     for _ in 0..2 { assert_eq!(queue.receive(&mut out).unwrap(), None); }
-    let starved_port = std::thread::scope(|s| s.spawn(|| port.device_counters()).join().unwrap());
+    let starved_port = std::thread::scope(|s| s.spawn(|| port.device_counters().unwrap()).join().unwrap());
     assert_eq!((starved_port.rx_nombuf, starved_port.rx_missed, starved_port.tx_nombuf), (2, 0, 0));
-    assert_eq!((queue.device_counters(), queue.tx_nombuf()), (starved_port, 0));
+    assert_eq!((queue.device_counters().unwrap(), queue.tx_nombuf()), (starved_port, 0));
     unsafe { ntcp_host_test_pool_release() };
     for index in 2..6 {
         assert_eq!(queue.receive(&mut out).unwrap(), Some(60));
         assert_eq!(&out[..60], frame(index, 60).as_slice());
     }
-    assert_eq!((queue.receive(&mut out).unwrap(), port.device_counters().rx_nombuf, queue.device_counters().rx_nombuf), (None, 2, 2));
+    assert_eq!((queue.receive(&mut out).unwrap(), port.device_counters().unwrap().rx_nombuf, queue.device_counters().unwrap().rx_nombuf), (None, 2, 2));
     drop((port, queue, pcap));
     assert_eq!(pools(), (0, 0));
 }
@@ -459,7 +459,7 @@ fn hosted_network_e2e(eal: &'static Eal) {
         while let Ok(ReadOutcome::Data { len, .. }) = a.try_read(client, &mut out) { got_c.extend_from_slice(&out[..len]); }
         if got_s.len() == c_to_s.len() && got_c.len() == s_to_c.len() { break; }
     }
-    assert_eq!((got_s, got_c, a.counters().tcp_checksum_errors, b.counters().tcp_checksum_errors), (c_to_s, s_to_c, 0, 0));
+    assert_eq!((got_s, got_c, a.stack_counters().tcp_checksum_errors, b.stack_counters().tcp_checksum_errors), (c_to_s, s_to_c, 0, 0));
     assert_eq!((q0.borrow().tx_external(), q1.borrow().tx_external()), (0, 0));
 
     let _ = a.close(client);

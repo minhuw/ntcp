@@ -492,13 +492,12 @@ impl PacketIo for AfXdp {
             }
         }
     }
-
-    fn device_counters(&self) -> DeviceCounters {
+    fn device_counters(&self) -> io::Result<DeviceCounters> {
         let (mut stats, mut size) = (XdpStatistics::default(), size_of::<XdpStatistics>() as libc::socklen_t);
         if unsafe { libc::getsockopt(self.fd.as_raw_fd(), SOL_XDP, XDP_STATISTICS, (&mut stats as *mut XdpStatistics).cast(), &mut size) } < 0 {
-            return DeviceCounters::default();
+            return Err(io::Error::last_os_error());
         }
-        DeviceCounters { rx_nombuf: stats.rx_fill_ring_empty_descs, rx_missed: stats.rx_dropped + stats.rx_ring_full, tx_nombuf: 0 }
+        Ok(DeviceCounters { rx_nombuf: stats.rx_fill_ring_empty_descs, rx_missed: stats.rx_dropped + stats.rx_ring_full, tx_nombuf: 0 })
     }
 
     fn transmit(&mut self, packet: &[u8]) -> io::Result<TxOutcome> {
@@ -656,7 +655,8 @@ mod tests {
     fn receive_frame_takes_releases_back_first() {
         let mut a = frame_adapter();
         let _peer = wakeup_peer(&mut a);
-        assert_eq!(a.device_counters(), DeviceCounters::default());
+        let err = a.device_counters().unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EOPNOTSUPP), "{err}");
         inject(&mut a, 0, &[5; 70]);
         let mut frame = None;
         let meta = a.receive_frame(&mut [], &mut frame).unwrap().unwrap();
@@ -664,6 +664,19 @@ mod tests {
         drop(frame.take());
         assert!(a.receive_frame(&mut [], &mut frame).unwrap().is_none() && frame.is_none());
         assert!(a.frames[0] == Frame::Free && a.free.contains(&0));
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn device_counters_propagates_getsockopt_errors() {
+        let mut a = frame_adapter();
+        let err = a.device_counters().unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EOPNOTSUPP), "{err}");
+        let efd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC) };
+        assert!(efd >= 0);
+        a.fd = unsafe { OwnedFd::from_raw_fd(efd) };
+        let err = a.device_counters().unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::ENOTSOCK), "{err}");
     }
 
     #[test]

@@ -530,7 +530,7 @@ pub(crate) struct FastPathSlotMeta {
     pub(crate) unacked_rx_segs: u16,
     pub(crate) unacked_rx_bytes: u32,
     pub(crate) last_ack_sent: u32,
-    pub(crate) cc_synced_snd_una: u32,
+    pub(crate) cc_synced_tx_delta: u64,
     pub(crate) rtt_sample_after: Instant,
     pub(crate) rcv_wnd_deficit_u32: u32,
     pub(crate) last_ack_progress_instant: Instant,
@@ -590,6 +590,13 @@ impl FastPathSlotMeta {
     #[inline]
     pub(crate) fn rx_bytes_delta(&self, rcv_nxt: u32) -> u64 {
         (self.rx_wrap_hi + u64::from(rcv_nxt)).saturating_sub(u64::from(self.enter_rcv_nxt))
+    }
+
+    #[inline]
+    pub(crate) fn rx_bytes_delta_checked(&self, rcv_nxt: u32) -> Option<u64> {
+        self.rx_wrap_hi
+            .checked_add(u64::from(rcv_nxt))?
+            .checked_sub(u64::from(self.enter_rcv_nxt))
     }
 
     #[inline]
@@ -1565,7 +1572,7 @@ impl Endpoint {
         (meta.window_threshold, meta.last_rx_us) = (cand.window_threshold, cand.init_last_rx_us);
         (meta.cwnd, meta.ssthresh, meta.send_capacity, meta.rcv_mss) = (cand.cwnd, cand.ssthresh, cand.send_capacity, cand.rcv_mss);
         (meta.unacked_rx_segs, meta.unacked_rx_bytes, meta.last_ack_sent) = (cand.unacked_rx_segs, cand.unacked_rx_bytes, cand.last_ack_sent);
-        (meta.cc_synced_snd_una, meta.rtt_sample_after, meta.rcv_wnd_deficit_u32) = (hot.snd_una, cand.rtt_sample_after, cand.rcv_wnd_deficit_u32);
+        (meta.cc_synced_tx_delta, meta.rtt_sample_after, meta.rcv_wnd_deficit_u32) = (0, cand.rtt_sample_after, cand.rcv_wnd_deficit_u32);
         (meta.last_ack_progress_instant, meta.pipe_mode, meta.sync_pending) = (init_ack_progress, pipe_mode, false);
         (meta.max_sent_ip_len, meta.max_acked_ip_len, meta.last_single_flight_ip_len) = (0, 0, 0);
         (meta.snd_sml, meta.max_snd_wnd, meta.pacing, meta.initial_pacing_open) = (cand.snd_sml, cand.max_snd_wnd, cand.pacing, cand.initial_pacing_open);
@@ -1869,12 +1876,7 @@ impl Endpoint {
             let meta = self.fast_path_cold_meta.get(slot as usize);
             let multi = pipe_slot_cc_active(hot) && meta.map_or(pipe_slot_in_flight(hot) > 1, |m| m.in_flight_wire_segs > 1);
             if multi {
-                let mut pto = srtt_us.saturating_mul(2).saturating_add(cfg.tlp_timer_margin_us);
-                let full_ip = 20u16.saturating_add(u16::from(fast_tcp_hdr_len(hot.hot_flags))).saturating_add(hot.mss);
-                if meta.is_some_and(|m| m.pipe_flights.iter().any(|f| f.ip_len < full_ip || f.tail_ip_len < full_ip)) {
-                    pto = pto.max(srtt_us.saturating_add(cfg.peer_max_ack_delay_us));
-                }
-                pto
+                srtt_us.saturating_mul(2).saturating_add(cfg.tlp_timer_margin_us)
             } else {
                 srtt_us.saturating_mul(2).saturating_add(cfg.peer_max_ack_delay_us)
             }
@@ -2207,8 +2209,9 @@ impl Endpoint {
             meta.rtt_sample_after = meta.rtt_sample_after.max(ack_inst.saturating_add(u64::from(zero_gate)));
             meta.rtt_sample_after
         });
-        let prev_synced = meta.cc_synced_snd_una;
-        let last_rtt_ticks = (hot.snd_una != prev_synced).then(|| {
+        let cur_tx_delta = meta.tx_acked_delta(hot.snd_una);
+        let unsynced_tx = cur_tx_delta.saturating_sub(meta.cc_synced_tx_delta);
+        let last_rtt_ticks = (unsynced_tx != 0).then(|| {
             let us = if (hot.hot_flags & FAST_PATH_FLAG_LAST_RTT_IN_META) != 0 || hot.last_rx_delta_us == u16::MAX {
                 meta.last_rtt_us
             } else {
@@ -2222,9 +2225,10 @@ impl Endpoint {
                 self.hot_fast_path[idx].min_rtt_us = FAST_PATH_MIN_RTT_COLD;
             }
             meta.cwnd = s.connection.fast_path_flush_single_flight_cc(
-                crate::seq::Seq(prev_synced), crate::seq::Seq(hot.snd_una), srtt_var, rtt_sample_after, last_rtt_ticks, ack_inst,
+                crate::seq::Seq(hot.snd_una), unsynced_tx, hot.mss, srtt_var, rtt_sample_after, last_rtt_ticks, ack_inst,
             );
-            meta.cc_synced_snd_una = hot.snd_una;
+            meta.cc_synced_tx_delta = cur_tx_delta;
+            meta.snd_sml = hot.snd_una;
             let f1_bytes = flight1_end.wrapping_sub(hot.snd_una);
             if f1_bytes != 0 {
                 if f1_bytes < u32::from(hot.mss) { meta.snd_sml = flight1_end; }
@@ -2355,6 +2359,9 @@ impl Endpoint {
         let mut updated_flags = hot.hot_flags;
         hot.snd_una = ack;
         let tx_wrapped = ack < old_snd_una;
+        if rem_flights == 0 || ack_seq.at_or_after(crate::seq::Seq(meta.snd_sml)) {
+            meta.snd_sml = ack;
+        }
         if rem_flights == 0 { updated_flags &= !FAST_PATH_FLAG_HAS_FLIGHT; } else { updated_flags |= FAST_PATH_FLAG_HAS_FLIGHT; }
         let prior_min_rtt_us = core::mem::replace(&mut hot.min_rtt_us, FAST_PATH_MIN_RTT_COLD);
         let (mut raw_rtt_ticks, mut rtt_updated) = (None, false);
@@ -2387,7 +2394,8 @@ impl Endpoint {
                 now_inst, crate::seq::Seq(old_snd_una), ack_seq, acked_bytes, crate::seq::Seq(snd_nxt),
                 pkt_snd_wnd, raw_rtt_ticks, srtt_var, rtt_sample_after, rtt_updated,
             );
-            meta.cc_synced_snd_una = ack;
+            let post_wrap_hi = meta.tx_wrap_hi + if tx_wrapped { 1u64 << 32 } else { 0 };
+            meta.cc_synced_tx_delta = (post_wrap_hi + u64::from(ack)).saturating_sub(u64::from(meta.enter_snd_una));
             if rem_flights == 0 && !multi_rx && meta.pacing.is_none()
                 && (updated_flags & FAST_PATH_FLAG_ZERO_RTT_BLOCKED) == 0
                 && !s.connection.fast_path_needs_cc_active_when_idle()
@@ -2602,6 +2610,11 @@ impl Endpoint {
     #[inline(always)]
     pub(crate) fn fast_path_ensure_cold_input(&mut self, index: usize) -> bool {
         if self.fast_path_live != 0 { return self.fast_path_ensure_cold_input_slow(index); }
+        debug_assert!(
+            !self.hot_fast_path.get(index).is_some_and(HotFastPathConn::fast_ok)
+                && !self.fast_path_cold_meta.get(index).is_some_and(|m| m.sync_pending),
+            "fast_path_live == 0 while slot {index} remained fast-armed or sync_pending"
+        );
         true
     }
 
@@ -2611,7 +2624,14 @@ impl Endpoint {
         if self.hot_fast_path.get(index).is_some_and(HotFastPathConn::fast_ok) {
             let _ = self.fast_path_sync_to_cold_slot_with_reason(index, FastPathExitReason::EndpointColdInput);
         }
-        !self.fast_path_cold_meta.get(index).is_some_and(|m| m.sync_pending)
+        let cold_owned = !self.fast_path_cold_meta.get(index).is_some_and(|m| m.sync_pending);
+        if cold_owned {
+            assert!(
+                !self.hot_fast_path.get(index).is_some_and(HotFastPathConn::fast_ok),
+                "cold input passed fast_path_ensure_cold_input while slot {index} remained fast-armed after sync"
+            );
+        }
+        cold_owned
     }
 
     #[cold]
@@ -2724,7 +2744,8 @@ impl Endpoint {
         let Some(s) = self.slots.get_mut(index).and_then(Option::as_mut) else { return FastPathSyncResult::NotFast };
         let meta = &mut self.fast_path_cold_meta[index];
         let tb = self.config.connection.timebase;
-        let (rx_bytes_delta, tx_acked_delta) = (meta.rx_bytes_delta(hot.rcv_nxt), meta.tx_acked_delta(hot.snd_una));
+        let enter_rcv_nxt = meta.enter_rcv_nxt;
+        let (rx_bytes_delta, tx_acked_delta) = (meta.rx_bytes_delta_checked(hot.rcv_nxt), meta.tx_acked_delta(hot.snd_una));
         let last_tx_inst = meta.instant_from_us32(hot.last_tx_us, tb);
         let last_rx_inst = meta.instant_from_us32(meta.resolve_last_rx_us(&hot), tb);
         let last_flight_rtt_us = (tx_acked_delta != 0).then(|| {
@@ -2744,10 +2765,13 @@ impl Endpoint {
             meta.instant_from_us32(hot.last_tx_us.wrapping_add(u32::from(hot.last_rx_delta_us)), tb)
         };
         let rcv_wnd_deficit = if hot.rcv_wnd_deficit == u16::MAX { meta.rcv_wnd_deficit_u32 } else { u32::from(hot.rcv_wnd_deficit) };
-        let cc_already_synced = meta.pipe_mode && hot.snd_una == meta.cc_synced_snd_una;
+        let unsynced_tx_delta = tx_acked_delta.saturating_sub(meta.cc_synced_tx_delta);
+        let cc_already_synced = meta.pipe_mode && unsynced_tx_delta == 0;
         let (unacked_rx_segs, unacked_rx_bytes, exact_last_ack_sent) =
             if meta.pipe_mode && (pipe_slot_multi_rx(&hot) || meta.unacked_rx_segs != 0) {
-                (meta.unacked_rx_segs, meta.unacked_rx_bytes, (meta.last_ack_sent != hot.rcv_nxt).then_some(meta.last_ack_sent))
+                let last_ack_dist = hot.rcv_nxt.wrapping_sub(meta.last_ack_sent);
+                let exact_last_ack = (last_ack_dist != 0 && last_ack_dist < (1u32 << 30)).then_some(meta.last_ack_sent);
+                (meta.unacked_rx_segs, meta.unacked_rx_bytes, exact_last_ack)
             } else {
                 (0, 0, None)
             };
@@ -2755,7 +2779,7 @@ impl Endpoint {
         let last_flight_rtt_ticks = (!cc_already_synced).then(|| last_flight_rtt_us.map(|us| tb.ticks_from_us(u64::from(us)))).flatten();
 
         let synced_ok = s.connection.fast_path_sync_from_hot(
-            &hot, rx_bytes_delta, tx_acked_delta, last_tx_inst, hot.last_tx_us != meta.enter_last_tx_us,
+            &hot, enter_rcv_nxt, rx_bytes_delta, tx_acked_delta, unsynced_tx_delta, last_tx_inst, hot.last_tx_us != meta.enter_last_tx_us,
             last_rx_inst, (hot.hot_flags & FAST_PATH_FLAG_RTT_SAMPLED) != 0, last_flight_rtt_ticks,
             last_rtt_ack_inst, self.now, rcv_wnd_deficit, cc_already_synced, cc_already_synced.then_some(meta.rtt_sample_after),
             unacked_rx_segs, unacked_rx_bytes, exact_last_ack_sent, meta.max_sent_ip_len,
@@ -2778,7 +2802,7 @@ impl Endpoint {
         }
 
         (meta.enter_rcv_nxt, meta.enter_snd_una, meta.enter_last_tx_us) = (hot.rcv_nxt, hot.snd_una, hot.last_tx_us);
-        (meta.rx_wrap_hi, meta.tx_wrap_hi, meta.rcv_wnd_deficit_u32, meta.unacked_rx_segs, meta.unacked_rx_bytes) = (0, 0, 0, 0, 0);
+        (meta.rx_wrap_hi, meta.tx_wrap_hi, meta.cc_synced_tx_delta, meta.rcv_wnd_deficit_u32, meta.unacked_rx_segs, meta.unacked_rx_bytes) = (0, 0, 0, 0, 0, 0);
         (meta.max_sent_ip_len, meta.max_acked_ip_len, meta.last_single_flight_ip_len, meta.snd_wnd_unscaled_rem) = (0, 0, 0, 0);
         if !hot.has_flight() { meta.clear_pipe_flights(); }
         self.fast_path_set_sync_pending(index, false);
@@ -2849,11 +2873,14 @@ impl Endpoint {
         let Some(hot) = self.hot_fast_path.get(index).copied() else { return };
         let sync_pending = self.fast_path_cold_meta[index].sync_pending;
         if !hot.fast_ok() && !sync_pending && !hot.has_flight() { return; }
+        let tx_sent_delta = self.fast_path_cold_meta[index]
+            .tx_acked_delta(hot.snd_una)
+            .saturating_add(u64::from(hot.flight_bytes()));
         if hot.fast_ok() || sync_pending {
             let _ = self.fast_path_sync_to_cold_slot_inner(index, FastPathExitReason::ConnectionClosed);
         }
         if hot.has_flight() && let Some(s) = self.slots.get_mut(index).and_then(Option::as_mut) {
-            s.connection.fast_path_advance_snd_nxt_for_abort(crate::seq::Seq(hot.snd_nxt));
+            s.connection.fast_path_advance_snd_nxt_for_abort(crate::seq::Seq(hot.snd_nxt), tx_sent_delta);
         }
         let h = &mut self.hot_fast_path[index];
         h.hot_flags &= !FAST_PATH_FLAG_HAS_FLIGHT;
@@ -2932,7 +2959,9 @@ mod tests {
     use alloc::{vec, vec::Vec};
     use core::net::{IpAddr, Ipv4Addr, SocketAddr};
     use crate::{
-        ConnectionConfig, EndpointConfig, IpMetadata, State, seq::Seq, test_support,
+        ConnectionConfig, EndpointConfig, IpMetadata, State,
+        connection::FastPathRewindAbortRoute,
+        seq::Seq, test_support,
         wire::{self, ACK, FIN, Options, PSH},
     };
 
@@ -3268,6 +3297,7 @@ mod tests {
         let mut fx = Fx::armed(false, true);
         let (idx, near) = (fx.slot as usize, 0xFFFF_FFF0u32);
         {
+            fx.srv.slots[idx].as_mut().unwrap().connection.fast_path_test_reset_receive_start(Seq(near));
             let (h, m) = (&mut fx.srv.hot_fast_path[idx], &mut fx.srv.fast_path_cold_meta[idx]);
             (h.rcv_nxt, h.snd_una, h.snd_nxt, m.enter_rcv_nxt, m.enter_snd_una) = (near, near, near, near, near);
         }
@@ -3877,7 +3907,7 @@ mod tests {
         fx.t = t_ack;
         assert!(matches!(fx.rx_ack(ends[9]), FastPathPipeRxOutcome::FastPureAck { in_flight_segs: 10, .. }));
         let srtt = u64::from(fx.hot().srtt_ticks);
-        let pto = (srtt * 2 + 2_000).max(srtt + 40_000) as u32;
+        let pto = (srtt * 2 + 2_000) as u32;
         assert_eq!((fx.srv.fast_path_effective_pto_us(fx.slot), fx.srv.fast_path_flight_pto_deadline(fx.slot)), (pto, Some(t_ack + u64::from(pto))));
         let rem: Vec<_> = (10..20).map(|i| flight(starts[i], ends[i], insts[i], &payloads[i], 0)).collect();
         assert!(fx.srv.fast_path_inject_flights(fx.slot, &rem));
@@ -4487,5 +4517,271 @@ mod tests {
         fx3.srv.hot_fast_path[fx3.sid.index()].rcv_nxt = cold_rcv.0.wrapping_sub(16);
         assert!(fx3.srv.fast_path_inject_flights(fx3.slot, &[flight(r_s, r_e, fx3.t, &[0x77u8; 64], 0)]));
         assert_aborted(&fx3, cold_rcv);
+        assert_eq!(fx3.conn().fast_path_test_last_rewind_abort_route(), Some(FastPathRewindAbortRoute::DeltaUnderflow));
+    }
+
+    fn assert_route3_reset_start_refused(
+        label: &str,
+        server: &mut Endpoint,
+        idx: usize,
+        now: Instant,
+        base_hot: HotFastPathConn,
+        expected_predicates: (usize, usize, bool, bool, bool),
+    ) {
+        let slot = idx as u32;
+        assert!(!server.hot_fast_path[idx].fast_ok(), "{label}");
+        let rewind_before = server.drop_counts()[crate::DropReason::FastPathRxRewind];
+        let (rcv_before, counts_before, cold_snd_nxt) = {
+            let conn = &server.slots[idx].as_ref().unwrap().connection;
+            assert_eq!(conn.fast_path_test_reset_start_predicates(), expected_predicates, "{label}");
+            (conn.fast_path_test_receive_next(), conn.fast_path_test_received_counts(), conn.fast_path_test_seq_state().2)
+        };
+        let (rx_abs, tx_abs) = (u64::from(rcv_before.0) + 16, u64::from(cold_snd_nxt.0) + 128);
+        let mut corrupt = base_hot;
+        (corrupt.rcv_nxt, corrupt.snd_una, corrupt.snd_nxt, corrupt.last_tx_us) = (rx_abs as u32, tx_abs as u32, tx_abs as u32, now as u32);
+        corrupt.hot_flags = (corrupt.hot_flags & !FAST_PATH_FLAG_HAS_FLIGHT) | FAST_PATH_OK;
+        server.hot_fast_path[idx] = corrupt;
+        {
+            let m = &mut server.fast_path_cold_meta[idx];
+            (m.enter_rcv_nxt, m.rx_wrap_hi) = (rcv_before.0, rx_abs & !u64::from(u32::MAX));
+            (m.enter_snd_una, m.tx_wrap_hi, m.enter_now_us64) = (cold_snd_nxt.0, tx_abs & !u64::from(u32::MAX), now);
+            assert_eq!(m.rx_bytes_delta_checked(corrupt.rcv_nxt), Some(16), "{label}");
+        }
+        let expected_rst_seq = corrupt.snd_nxt;
+        server.record_fast_path_graduation(idx);
+        assert!(server.fast_path_sync_to_cold_slot_with_reason(idx, FastPathExitReason::ApiControl).is_none(), "{label}");
+        assert_eq!(server.drop_counts()[crate::DropReason::FastPathRxRewind] - rewind_before, 1, "{label}");
+        assert!(!server.fast_path_slot_hot(slot).unwrap().fast_ok() && server.fast_path_slot_is_closed(slot) && server.fast_path_live == 0, "{label}");
+        let conn = &server.slots[idx].as_ref().unwrap().connection;
+        assert_eq!(
+            (conn.state(), conn.fast_path_test_last_rewind_abort_route(), conn.close_reason(), conn.fast_path_test_receive_next(), conn.fast_path_test_received_counts()),
+            (State::Closed, Some(FastPathRewindAbortRoute::ResetStartRefused), Some(crate::CloseReason::Aborted), rcv_before, counts_before),
+            "{label}"
+        );
+        assert!(drain_tx(server, now + 10).iter().any(|(ip, seg)| {
+            wire::parse_unchecked(*ip, seg).is_ok_and(|p| (p.header.flags & wire::RST) != 0 && p.header.sequence == expected_rst_seq)
+        }), "{label}: expected RST at {expected_rst_seq:#x}");
+    }
+
+    #[test]
+    fn fast_path_sync_route3_reset_start_refused_and_graduation_gating() {
+        // Route 3a/3b/3c (unread in-order, OOO bytes, OOO FIN, in-order FIN).
+        for (label, seq_off, flags, payload, exp_state, exp_pred) in [
+            ("3a_unread", 0u32, ACK | PSH, &[0x3Au8; 32][..], State::Established, (32, 0, false, false, true)),
+            ("3b_ooo", 100, ACK | PSH, &[0x3Bu8; 32][..], State::Established, (0, 32, false, false, true)),
+            ("3c_ooo_fin", 100, ACK | FIN, &[][..], State::Established, (0, 0, true, false, false)),
+            ("3c_in_fin", 0, ACK | FIN, &[][..], State::CloseWait, (0, 0, true, false, false)),
+        ] {
+            let mut fx = Fx::armed(true, false);
+            let h0 = fx.hot();
+            let idx = fx.sid.index();
+            assert!(fx.srv.fast_path_sync_to_cold_slot(idx).is_some());
+            fx.srv.fast_path_drop_slot_egress(idx);
+            fx.t += 100;
+            let seg = build_cli_seg(h0.rcv_nxt.wrapping_add(seq_off), h0.snd_nxt, flags, h0.peer_wnd_wire, Some((h0.ts_recent.wrapping_add(1), 0)), payload);
+            fx.srv.input(fx.t, c2s_ip(), &seg).unwrap();
+            assert_eq!(fx.srv.state(fx.sid).unwrap(), exp_state, "{label}");
+            let _ = drain_tx(&mut fx.srv, fx.t);
+            assert_route3_reset_start_refused(label, &mut fx.srv, idx, fx.t, h0, exp_pred);
+        }
+
+        // Route 3d: passive SYN|FIN stages deferred_syn with len == 0.
+        let mut srv = Endpoint::for_local_address(fp_cfg(true, false), [2; 32], 1_000, IpAddr::V4(SERVER_IP)).unwrap();
+        let _l = srv.listen(SocketAddr::new(IpAddr::V4(SERVER_IP), SERVER_PORT), 8).unwrap();
+        let syn_fin = build_cli_seg(0x1000_0000, 0, wire::SYN | FIN, 65_535, Some((100, 0)), &[]);
+        srv.input(1_050, c2s_ip(), &syn_fin).unwrap();
+        assert_eq!(drain_tx(&mut srv, 1_050).len(), 1);
+        let idx = srv.slots.iter().position(Option::is_some).unwrap();
+        assert_eq!(srv.slots[idx].as_ref().unwrap().connection.state(), State::SynReceived);
+        assert_route3_reset_start_refused("3d_deferred_syn", &mut srv, idx, 1_050, HotFastPathConn::default(), (0, 0, false, true, false));
+
+        // OOO FIN-only blocks graduation across all entry points and completes cleanly once gap fills.
+        let mut fx = Fx::armed(true, false);
+        let h0 = fx.hot();
+        let (rcv0, snd0, wnd, mut ts) = (h0.rcv_nxt, h0.snd_nxt, h0.peer_wnd_wire, h0.ts_recent.wrapping_add(1));
+        fx.t += 100;
+        let ooo_fin = build_cli_seg(rcv0.wrapping_add(64), snd0, ACK | FIN, wnd, Some((ts, 0)), &[]);
+        assert_eq!(fx.srv.fast_path_rx_accept_pipelined(fx.slot, fx.t as u32, fx.key, &ooo_fin), FastPathPipeRxOutcome::SlowPath(FastPathRxFallbackReason::HeaderFlagsOrOptions));
+        fx.srv.input(fx.t, c2s_ip(), &ooo_fin).unwrap();
+        assert!(!drain_tx(&mut fx.srv, fx.t).is_empty());
+        assert_eq!((fx.conn().fast_path_test_receive_fin_state(), fx.conn().fast_path_test_reset_start_predicates()), ((true, false), (0, 0, true, false, false)));
+        assert!(!fx.hot().fast_ok() && !fx.srv.fast_path_candidate_quick(fx.sid) && !fx.srv.fast_path_candidate_with_flights_quick(fx.sid, 16, 16 * 1460));
+        assert_eq!(fx.srv.fast_path_diagnose_graduate_reject(fx.sid, 0, 1460, 0, false), FastPathGraduateRejectReason::ReceiveQueueOrSack);
+        fx.srv.fast_path_set_egress(fx.sid, 1, 1480);
+        assert!(!fx.hot().fast_ok() && fx.srv.drop_counts()[crate::DropReason::FastPathRxRewind] == 0);
+        fx.t += 100; ts = ts.wrapping_add(1);
+        fx.srv.input(fx.t, c2s_ip(), &build_cli_seg(rcv0, snd0, ACK | PSH, wnd, Some((ts, 0)), &[0xA1u8; 32])).unwrap();
+        let mut rbuf = [0u8; 64];
+        assert_eq!(fx.srv.read(fx.sid, &mut rbuf).unwrap(), 32);
+        fx.srv.write(fx.sid, b"cold-reply").unwrap();
+        let _ = drain_tx(&mut fx.srv, fx.t);
+        fx.t += 100; ts = ts.wrapping_add(1);
+        fx.srv.input(fx.t, c2s_ip(), &build_cli_seg(rcv0.wrapping_add(32), snd0.wrapping_add(10), ACK | PSH, wnd, Some((ts, 0)), &[0xB2u8; 32])).unwrap();
+        assert_eq!((fx.srv.state(fx.sid).unwrap(), fx.srv.read(fx.sid, &mut rbuf).unwrap(), fx.srv.read(fx.sid, &mut rbuf).unwrap()), (State::CloseWait, 32, 0));
+        assert_eq!((fx.conn().fast_path_test_receive_fin_state(), fx.srv.drop_counts()[crate::DropReason::FastPathRxRewind]), ((true, true), 0));
+
+        // Unread cold data blocks re-graduation and re-arms cleanly after read().
+        let mut fx = Fx::armed(true, false);
+        let h0 = fx.hot();
+        fx.t += 100;
+        fx.srv.input(fx.t, c2s_ip(), &build_cli_seg(h0.rcv_nxt, h0.snd_nxt, ACK | PSH, h0.peer_wnd_wire, Some((h0.ts_recent.wrapping_add(1), 0)), &[0x5Au8; 48])).unwrap();
+        let _ = drain_tx(&mut fx.srv, fx.t);
+        assert!(!fx.hot().fast_ok() && !fx.srv.fast_path_candidate_quick(fx.sid));
+        assert_eq!(fx.srv.fast_path_diagnose_graduate_reject(fx.sid, 0, 1460, 0, false), FastPathGraduateRejectReason::ReceiveQueueOrSack);
+        assert_eq!(fx.srv.read(fx.sid, &mut rbuf).unwrap(), 48);
+        assert!(fx.hot().fast_ok() && fx.hot().rcv_nxt == h0.rcv_nxt.wrapping_add(48) && fx.srv.fast_path_graduations() == 2);
+    }
+
+    #[test]
+    fn fast_path_sync_wrap_safe_2gib_4gib_and_short_tail_pto_parity() {
+        let advance_fast = |ep: &mut Endpoint, idx: usize, rx_delta: u64, tx_delta: u64| {
+            let (rx_abs, tx_abs) = (
+                u64::from(ep.fast_path_cold_meta[idx].enter_rcv_nxt) + rx_delta,
+                u64::from(ep.fast_path_cold_meta[idx].enter_snd_una) + tx_delta,
+            );
+            (ep.hot_fast_path[idx].rcv_nxt, ep.hot_fast_path[idx].snd_una, ep.hot_fast_path[idx].snd_nxt) = (rx_abs as u32, tx_abs as u32, tx_abs as u32);
+            (ep.fast_path_cold_meta[idx].rx_wrap_hi, ep.fast_path_cold_meta[idx].tx_wrap_hi) = (rx_abs & !u64::from(u32::MAX), tx_abs & !u64::from(u32::MAX));
+        };
+
+        // 1. Continuous 2.5 GiB / 4.5 GiB RX+TX wraps preserve anchors and cold SACK/RACK recovery.
+        for (label, rx_d, tx_d) in [
+            ("2.5G", 0xA000_0000u64, 0xA000_0000u64),
+            ("4.5G_3.5G", 0x1_2000_0000, 0xE000_0000),
+            ("4.5G", 0x1_2000_0000, 0x1_2000_0000),
+        ] {
+            let mut fx = Fx::new(fp_cfg(true, false), fp_cfg(true, false));
+            let idx = fx.sid.index();
+            assert_eq!(fx.srv.write(fx.sid, &[0x41u8; 1024]).unwrap(), 1024);
+            fx.t += 100;
+            let pre = drain_tx(&mut fx.srv, fx.t);
+            let ph = wire::parse_unchecked(pre[0].0, &pre[0].1).unwrap();
+            fx.t += 50;
+            fx.srv.input(fx.t, c2s_ip(), &build_cli_seg(ph.header.acknowledgment, ph.header.sequence.wrapping_add(1024), ACK, ph.header.window, Some((ph.options.timestamps.unwrap().1.wrapping_add(1), ph.options.timestamps.unwrap().0)), &[])).unwrap();
+            fx.arm(1, 1480);
+            let h0 = fx.hot();
+            let (counts0, ack0) = (fx.conn().fast_path_test_received_counts(), fx.conn().fast_path_test_seq_state().7);
+            advance_fast(&mut fx.srv, idx, rx_d, tx_d);
+            let (exp_rcv, exp_snd) = (h0.rcv_nxt.wrapping_add(rx_d as u32), h0.snd_una.wrapping_add(tx_d as u32));
+            fx.t += 500;
+            let _ = fx.srv.clock(fx.t);
+            assert!(fx.srv.fast_path_sync_to_cold_slot_with_reason(idx, FastPathExitReason::RxFallback).is_some(), "{label}");
+            assert_eq!(fx.srv.drop_counts()[crate::DropReason::FastPathRxRewind], 0, "{label}");
+            let s = fx.conn().fast_path_test_seq_state();
+            assert_eq!((fx.conn().fast_path_test_receive_next(), fx.conn().fast_path_test_received_counts(), s.0, s.1, s.2, s.3, s.4, s.5, s.7), (Seq(exp_rcv), (counts0.0 + rx_d, counts0.1 + rx_d), Seq(exp_snd), Seq(exp_snd), Seq(exp_snd), Seq(exp_snd), Seq(exp_rcv), Seq(exp_snd), ack0 + tx_d), "{label}");
+            assert!(s.6.after(Seq(exp_rcv)), "{label}: advertised_edge");
+
+            fx.t += 100;
+            fx.srv.input(fx.t, c2s_ip(), &build_cli_seg(exp_rcv, exp_snd, ACK | PSH, h0.peer_wnd_wire, Some((h0.ts_recent.wrapping_add(10), 0)), b"post-wrap-rx")).unwrap();
+            let mut rbuf = [0u8; 32];
+            assert_eq!((fx.srv.read(fx.sid, &mut rbuf).unwrap(), &rbuf[..12]), (12, &b"post-wrap-rx"[..]));
+            let cur_rcv = exp_rcv.wrapping_add(12);
+            let mss = usize::from(h0.mss);
+            assert_eq!(fx.srv.write(fx.sid, &vec![0x55u8; mss * 6]).unwrap(), mss * 6);
+            let collect = |pkts: &[(IpMetadata, Vec<u8>)]| -> Vec<(u32, u32, u32)> {
+                pkts.iter().filter_map(|(ip, seg)| {
+                    let p = wire::parse_unchecked(*ip, seg).ok()?;
+                    (!p.payload.is_empty()).then_some((p.header.sequence, p.header.sequence.wrapping_add(p.payload.len() as u32), p.options.timestamps.unwrap().0))
+                }).collect()
+            };
+            fx.t += 100;
+            let mut segs = collect(&drain_tx(&mut fx.srv, fx.t));
+            fx.t += 100;
+            fx.srv.input(fx.t, c2s_ip(), &build_cli_seg(cur_rcv, segs[0].1, ACK, h0.peer_wnd_wire, Some((h0.ts_recent.wrapping_add(20), segs[0].2)), &[])).unwrap();
+            assert!(!fx.conn().fast_path_test_rack_reordering_seen(), "{label}");
+            fx.t += 20;
+            segs.extend(collect(&drain_tx(&mut fx.srv, fx.t)));
+            let lost_seq = segs[1].0;
+            for (k, &(_, s_end, ts_echo)) in segs[2..5].iter().enumerate() {
+                fx.t += 50;
+                let opts = Options { timestamps: Some((h0.ts_recent.wrapping_add(30 + k as u32), ts_echo)), sack_blocks: [Some((segs[2].0, s_end)), None, None, None], ..Options::default() };
+                fx.srv.input(fx.t, c2s_ip(), &build_cli_opts_seg(cur_rcv, lost_seq, ACK, h0.peer_wnd_wire, opts, &[])).unwrap();
+            }
+            fx.t += 50;
+            assert!(drain_tx(&mut fx.srv, fx.t).iter().any(|(ip, seg)| wire::parse_unchecked(*ip, seg).is_ok_and(|p| !p.payload.is_empty() && p.header.sequence == lost_seq)), "{label}");
+        }
+
+        // 2. Non-SACK NewReno retires `initial_recover` across 2.5 GiB TX wrap.
+        let mut nc = fp_cfg(true, false);
+        (nc.connection.sack, nc.connection.rack, nc.connection.tlp, nc.connection.initial_window) = (false, false, false, crate::InitialWindow::Iw10);
+        let mut fx = Fx::new(nc.clone(), nc);
+        fx.arm(1, 1480);
+        let h0 = fx.hot();
+        advance_fast(&mut fx.srv, fx.sid.index(), 0xA000_0000, 0xA000_0000);
+        let (exp_rcv, exp_snd) = (h0.rcv_nxt.wrapping_add(0xA000_0000), h0.snd_una.wrapping_add(0xA000_0000));
+        fx.t += 500;
+        let _ = fx.srv.clock(fx.t);
+        assert!(fx.srv.fast_path_sync_to_cold_slot_with_reason(fx.sid.index(), FastPathExitReason::RxFallback).is_some());
+        fx.srv.write(fx.sid, &vec![0x66u8; usize::from(h0.mss) * 4]).unwrap();
+        fx.t += 100;
+        let segs = drain_tx(&mut fx.srv, fx.t);
+        let ts0 = wire::parse_unchecked(segs[0].0, &segs[0].1).unwrap().options.timestamps.unwrap().0;
+        for d in 0..3u32 {
+            fx.t += 50;
+            fx.srv.input(fx.t, c2s_ip(), &build_cli_seg(exp_rcv, exp_snd, ACK, h0.peer_wnd_wire, Some((h0.ts_recent.wrapping_add(40 + d), ts0)), &[])).unwrap();
+        }
+        fx.t += 50;
+        assert!(drain_tx(&mut fx.srv, fx.t).iter().any(|(ip, seg)| wire::parse_unchecked(*ip, seg).is_ok_and(|p| !p.payload.is_empty() && p.header.sequence == exp_snd)));
+
+        // 3. Real rewind caught across behind (-16), +2.5 GiB, and +4.5 GiB wraps; exact 4.0 GiB wrap succeeds.
+        for (label, rx_signed, tx_d, route) in [
+            ("behind", -16i64, 0u64, FastPathRewindAbortRoute::DeltaUnderflow),
+            ("2.5G", 0xA000_0000, 0xA000_0000, FastPathRewindAbortRoute::ReceiveNextMismatch),
+            ("4.5G", 0x1_2000_0000, 0x1_2000_0000, FastPathRewindAbortRoute::ReceiveNextMismatch),
+        ] {
+            let mut fx = Fx::armed(true, false);
+            let (idx, h0) = (fx.sid.index(), fx.hot());
+            assert!(fx.srv.fast_path_sync_to_cold_slot(idx).is_some());
+            fx.t += 100;
+            fx.srv.input(fx.t, c2s_ip(), &build_cli_seg(h0.rcv_nxt, h0.snd_nxt, ACK | PSH, h0.peer_wnd_wire, Some((h0.ts_recent.wrapping_add(1), 0)), &[0x99u8; 100])).unwrap();
+            assert_eq!(fx.srv.read(fx.sid, &mut [0u8; 128]).unwrap(), 100);
+            let mut corrupt = h0;
+            corrupt.hot_flags |= FAST_PATH_OK;
+            fx.srv.hot_fast_path[idx] = corrupt;
+            (fx.srv.fast_path_cold_meta[idx].enter_rcv_nxt, fx.srv.fast_path_cold_meta[idx].enter_snd_una) = (h0.rcv_nxt, h0.snd_una);
+            if rx_signed < 0 {
+                fx.srv.hot_fast_path[idx].rcv_nxt = h0.rcv_nxt.wrapping_sub((-rx_signed) as u32);
+                (fx.srv.fast_path_cold_meta[idx].rx_wrap_hi, fx.srv.fast_path_cold_meta[idx].tx_wrap_hi) = (0, 0);
+            } else {
+                advance_fast(&mut fx.srv, idx, rx_signed as u64, tx_d);
+            }
+            let exp_rst = fx.srv.hot_fast_path[idx].snd_nxt;
+            fx.srv.record_fast_path_graduation(idx);
+            assert!(fx.srv.fast_path_sync_to_cold_slot_with_reason(idx, FastPathExitReason::RxFallback).is_none(), "{label}");
+            assert_eq!(fx.conn().fast_path_test_last_rewind_abort_route(), Some(route), "{label}");
+            assert!(drain_tx(&mut fx.srv, fx.t + 10).iter().any(|(ip, s)| wire::parse_unchecked(*ip, s).is_ok_and(|p| (p.header.flags & wire::RST) != 0 && p.header.sequence == exp_rst)), "{label}");
+        }
+        let mut fx = Fx::armed(true, false);
+        let idx = fx.sid.index();
+        (fx.srv.fast_path_cold_meta[idx].pipe_mode, fx.srv.fast_path_cold_meta[idx].cc_synced_tx_delta) = (true, 0);
+        advance_fast(&mut fx.srv, idx, 1u64 << 32, 1u64 << 32);
+        fx.t += 500;
+        let _ = fx.srv.clock(fx.t);
+        assert!(fx.srv.fast_path_sync_to_cold_slot_with_reason(idx, FastPathExitReason::RxFallback).is_some());
+        assert_eq!((fx.conn().fast_path_test_received_counts(), fx.conn().fast_path_test_seq_state().7), ((1u64 << 32, 1u64 << 32), 1u64 << 32));
+
+        // 4. Short-tail multi-flight vs single-flight PTO parity between fast path and cold Connection.
+        let mut sc = cubic_cfg(true, true, 262_144);
+        (sc.connection.rto_min_us, sc.connection.peer_max_ack_delay_us, sc.connection.tlp_timer_margin_us) = (200_000, 499_999, 2_000);
+        let mut cc = fp_cfg(true, false);
+        (cc.connection.sack, cc.connection.receive_capacity) = (true, 262_144);
+        let mut fx = Fx::new(cc, sc);
+        fx.arm(1, 1480);
+        let mss = fx.hot().mss;
+        fx.t += 5_000;
+        fx.tx_ack_round(mss, 100);
+        fx.t += 1_000;
+        let (_, s1_e, _) = fx.tx(472);
+        assert_eq!(fx.srv.fast_path_effective_pto_us(fx.slot), 200_000);
+        fx.t += 100;
+        assert!(matches!(fx.rx_ack(s1_e), FastPathPipeRxOutcome::FastPureAck { in_flight_segs: 0, .. }));
+        fx.t += 1_000;
+        let t_tx = fx.t;
+        let (f0_s, f0_e, _) = fx.tx(mss);
+        let (f1_s, f1_e, _) = fx.tx(472);
+        let exp_pto = (u64::from(fx.hot().srtt_ticks) * 2 + 2_000) as u32;
+        assert!(exp_pto < 5_000 && fx.srv.fast_path_effective_pto_us(fx.slot) == exp_pto && fx.srv.fast_path_flight_pto_deadline(fx.slot) == Some(t_tx + u64::from(exp_pto)));
+        let (p0, p1) = (vec![0x41u8; usize::from(mss)], vec![0x42u8; 472]);
+        assert!(fx.srv.fast_path_inject_flights(fx.slot, &[flight(f0_s, f0_e, t_tx, &p0, 0), flight(f1_s, f1_e, t_tx, &p1, 0)]));
+        assert_eq!(fx.conn().fast_path_test_loss_deadlines(), (Some(t_tx + u64::from(exp_pto)), Some(t_tx + 200_000)));
     }
 }

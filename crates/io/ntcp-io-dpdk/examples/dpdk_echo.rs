@@ -39,7 +39,7 @@ struct RpcReport {
     requests: u64, echoed: u64, window_ns: u64,
     software_rtt: Vec<u64>, hardware_rtt: Vec<u64>,
     hardware_missing: u64, hardware_negative: u64,
-    connections: usize, counters: ntcp_native::Counters,
+    connections: usize, counters: ntcp_native::Counters, device_counters_ok: bool,
     tso: Option<(usize, bool)>, clock: Option<String>,
     fit: Option<ClockFit>, calibration_rejected: u64, errors: Vec<String>,
 }
@@ -443,7 +443,12 @@ fn serve(mut worker: Worker, original: libc::cpu_set_t, args: &Args) -> RpcRepor
         );
         worker.finished.mark();
         serve_others(&mut net, &worker.finished);
-        (report.counters, report.fit) = (net.counters(), cal.fit().copied());
+        let stack = net.stack_counters();
+        report.fit = cal.fit().copied();
+        match net.counters() {
+            Ok(counters) => { report.counters = counters; report.device_counters_ok = true; }
+            Err(error) => { report.counters = stack; report.errors.push(format!("device counters: {error}")); }
+        }
         outcome
     })();
     if let Err(err) = res { report.errors.push(err); }
@@ -465,11 +470,16 @@ fn summarize(reports: &[RpcReport], neighbors: &SharedNeighbors, steering: Optio
     let port_max = |f: fn(&ntcp_native::Counters) -> u64| reports.iter().map(|r| f(&r.counters)).max().unwrap_or(0);
     println!(
         "METRIC echoed_bytes={}\nMETRIC tso_queues={}\nMETRIC segmented={}\nMETRIC segmentation_refused={}\n\
-         METRIC transmitted={}\nMETRIC received={}\nMETRIC rx_nombuf={}\nMETRIC rx_missed={}\nMETRIC tx_nombuf={}",
+         METRIC transmitted={}\nMETRIC received={}",
         sum(|r| r.echoed), reports.iter().filter(|r| r.tso.is_some()).count(), sum(|r| r.counters.segmented),
         sum(|r| r.counters.segmentation_refused), sum(|r| r.counters.transmitted), sum(|r| r.counters.received),
-        port_max(|c| c.rx_nombuf), port_max(|c| c.rx_missed), sum(|r| r.counters.tx_nombuf),
     );
+    if reports.iter().all(|r| r.device_counters_ok) {
+        println!(
+            "METRIC rx_nombuf={}\nMETRIC rx_missed={}\nMETRIC tx_nombuf={}",
+            port_max(|c| c.rx_nombuf), port_max(|c| c.rx_missed), sum(|r| r.counters.tx_nombuf),
+        );
+    }
     for (i, r) in reports.iter().enumerate() {
         let c = &r.counters;
         println!("METRIC t{i}_tso={}", u8::from(r.tso.is_some()));
@@ -477,10 +487,15 @@ fn summarize(reports: &[RpcReport], neighbors: &SharedNeighbors, steering: Optio
         println!(
             "METRIC t{i}_connections={}\nMETRIC t{i}_requests={}\nMETRIC t{i}_echoed_bytes={}\nMETRIC t{i}_segmented={}\n\
              METRIC t{i}_segmentation_refused={}\nMETRIC t{i}_transmitted={}\nMETRIC t{i}_received={}\nMETRIC t{i}_discarded={}\n\
-             METRIC t{i}_backend_backpressure={}\nMETRIC t{i}_tx_nombuf={}\nMETRIC t{i}_arp_sent={}\nMETRIC t{i}_arp_received={}\n\
-             METRIC t{i}_handed_off={}\nMETRIC t{i}_handoffs_received={}\nMETRIC t{i}_handoffs_dropped={}\nMETRIC t{i}_calibration_rejected={}",
+             METRIC t{i}_backend_backpressure={}",
             r.connections, r.requests, r.echoed, c.segmented, c.segmentation_refused, c.transmitted, c.received, c.discarded,
-            c.backend_backpressure, c.tx_nombuf, c.arp_sent, c.arp_received, c.handed_off, c.handoffs_received, c.handoffs_dropped, r.calibration_rejected,
+            c.backend_backpressure,
+        );
+        if r.device_counters_ok { println!("METRIC t{i}_tx_nombuf={}", c.tx_nombuf); }
+        println!(
+            "METRIC t{i}_arp_sent={}\nMETRIC t{i}_arp_received={}\n\
+             METRIC t{i}_handed_off={}\nMETRIC t{i}_handoffs_received={}\nMETRIC t{i}_handoffs_dropped={}\nMETRIC t{i}_calibration_rejected={}",
+            c.arp_sent, c.arp_received, c.handed_off, c.handoffs_received, c.handoffs_dropped, r.calibration_rejected,
         );
         if let Some(fit) = r.fit {
             println!("METRIC t{i}_calibration_rate={:.9}\nMETRIC t{i}_residual_rms_ns={:.1}\nMETRIC t{i}_max_residual_ns={:.1}\nMETRIC t{i}_inliers={}\nMETRIC t{i}_outliers={}",

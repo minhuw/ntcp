@@ -191,7 +191,7 @@ impl Lan {
     }
     fn handoffs(&self) -> (u64, u64, u64) {
         self.members.iter().flatten().fold((0, 0, 0), |(a, b, c), m| {
-            let cnt = m.network.counters(); assert_eq!(cnt.drops[DropReason::CpuBacklog], cnt.handoffs_dropped);
+            let cnt = m.network.stack_counters(); assert_eq!(cnt.drops[DropReason::CpuBacklog], cnt.handoffs_dropped);
             (a + cnt.handed_off, b + cnt.handoffs_received, c + cnt.handoffs_dropped)
         })
     }
@@ -281,7 +281,7 @@ fn passive_opens_across_steering_modes_and_wake_pipe() {
         let (mut lan, servers) = passive(lan, 64, 4 * MSS, 5 * SECOND);
         let (h, r, d) = lan.handoffs();
         assert!(servers.iter().all(|s| !s.connections.is_empty()) && h > 0 && r > 0 && r <= h && d == 0);
-        for k in 1..n { assert_eq!(lan.network(k).counters().handed_off, 0); }
+        for k in 1..n { assert_eq!(lan.network(k).stack_counters().handed_off, 0); }
         #[cfg(unix)] { use std::io::Read; lan.members.truncate(1); let mut w = Vec::new(); pipe_r.read_to_end(&mut w).unwrap(); assert!(!w.is_empty() && w.len() % 8 == 0); }
 
         let lan = hash_lan(n, Dispatch::rss(n), INBOX);
@@ -336,7 +336,7 @@ fn misdelivered_icmp_fragments_and_full_inbox_recovery() {
         let mut lan = Lan::new(stations, Dispatch::rss(n), Some(flows));
         lan.router.misdeliver_icmp = true; icmp_case(&mut lan);
         let errs = lan.router.drops.len() as u64;
-        assert!(lan.handoffs() == (errs, errs, 0) && (0..n).all(|k| lan.network(k).counters().handoffs_received > 0));
+        assert!(lan.handoffs() == (errs, errs, 0) && (0..n).all(|k| lan.network(k).stack_counters().handoffs_received > 0));
 
         for d in [Dispatch::Scatter(0xd1b5_4a32_d192_ed03), Dispatch::rss(n)] {
             let (flows, stations) = hash_members(n, INBOX, |c| c.reassembly_datagrams = 2 * BUDGET.transmit);
@@ -346,7 +346,7 @@ fn misdelivered_icmp_fragments_and_full_inbox_recovery() {
             assert!(lan.handoffs().0 > 0 && lan.handoffs().2 == 0);
             let mut owners = 0;
             for (k, srv) in servers.iter().enumerate() {
-                let (rc, cnt) = (lan.network(k).reassembly_counters(), lan.network(k).counters());
+                let (rc, cnt) = (lan.network(k).reassembly_counters(), lan.network(k).stack_counters());
                 if k == reassembler { assert!(rc.completed > 0); } else {
                     assert_eq!((rc.held, rc.completed), (0, 0));
                     if !srv.connections.is_empty() { assert!(cnt.handoffs_received > 0); owners += 1; }
@@ -426,7 +426,7 @@ fn run_threaded(n: usize, use_wake: bool) {
                 }
                 let _ = (rep, prev); thread::sleep(Duration::from_micros(100));
             }
-            (client.received, net.counters(), flows.owner(v4(net.connection_info(client.connection).unwrap().local), SocketAddrV4::new(PEER, LISTEN)), woken)
+            (client.received, net.stack_counters(), flows.owner(v4(net.connection_info(client.connection).unwrap().local), SocketAddrV4::new(PEER, LISTEN)), woken)
         })
     }).collect();
     drop(ready);
@@ -485,7 +485,7 @@ fn tagged_ports_steering_fallback_icmp_and_fragments() {
         let mut lan = Lan::new(stations, Dispatch::Rules(rules, Box::new(shifted)), Some(flows));
         (lan.router.misdeliver_icmp, lan.router.fragment) = (true, Some(576));
         icmp_case(&mut lan);
-        assert!(lan.handoffs().2 == 0 && (0..n).all(|k| (lan.network(k).reassembly_counters().completed > 0) == (k == reassembler) && lan.network(k).counters().handoffs_received > 0));
+        assert!(lan.handoffs().2 == 0 && (0..n).all(|k| (lan.network(k).reassembly_counters().completed > 0) == (k == reassembler) && lan.network(k).stack_counters().handoffs_received > 0));
     }
 }
 
@@ -539,7 +539,7 @@ fn ipv4_options_source_route_icmp_syn_stray_and_single_slot() {
     for opts in [&rr, &all] {
         let mut lan = hash_lan(4, Dispatch::Queue0, INBOX); lan.router.options = Some(opts.clone());
         let (mut lan, servers) = passive(lan, 16, 1000, 5 * SECOND);
-        assert!(lan.router.optioned >= 48 && lan.handoffs().2 == 0 && servers.iter().enumerate().skip(1).all(|(k, s)| !s.connections.is_empty() && lan.network(k).counters().handoffs_received > 0));
+        assert!(lan.router.optioned >= 48 && lan.handoffs().2 == 0 && servers.iter().enumerate().skip(1).all(|(k, s)| !s.connections.is_empty() && lan.network(k).stack_counters().handoffs_received > 0));
     }
 
     let mut lan = hash_lan(4, Dispatch::Queue0, INBOX);
@@ -548,7 +548,7 @@ fn ipv4_options_source_route_icmp_syn_stray_and_single_slot() {
     let mut servers: Vec<_> = (0..4).map(|k| Echo::new(lan.network(k))).collect();
     let conn = lan.peer.network.connect_from(SocketAddr::new(ADDRESS.into(), LISTEN), Some(from)).unwrap();
     lan.run(3 * SECOND + 500_000, |lan| { for (k, s) in servers.iter_mut().enumerate() { s.serve(lan.network(k)); } false });
-    assert_eq!((lan.peer.network.connection_info(conn).unwrap().state, lan.router.optioned, lan.network(0).counters().handed_off, lan.network(3).counters().handoffs_received, lan.network(3).counters().discarded), (State::SynSent, 3, 3, 3, 3));
+    assert_eq!((lan.peer.network.connection_info(conn).unwrap().state, lan.router.optioned, lan.network(0).stack_counters().handed_off, lan.network(3).stack_counters().handoffs_received, lan.network(3).stack_counters().discarded), (State::SynSent, 3, 3, 3, 3));
 
     for (code, state, reason) in [(3, State::Closed, Some(CloseReason::NetworkError)), (1, State::SynSent, None)] {
         let (flows, table) = (SharedFlows::new(FlowOwnership::ByAddress, flow_limits(2, INBOX)).unwrap(), neighbors_for(2));
@@ -558,7 +558,7 @@ fn ipv4_options_source_route_icmp_syn_stray_and_single_slot() {
             let c = lan.network(k).connect(SocketAddr::new(PEER.into(), LISTEN)).unwrap();
             lan.run(3 * SECOND + 500_000, |_| false);
             let (info, drops) = (lan.network(k).connection_info(c).unwrap(), lan.router.drops.len() as u64);
-            assert!(drops > 0 && (info.state, info.reason, lan.network(0).counters().handed_off, lan.network(k).counters().handoffs_received) == (state, reason, drops, drops));
+            assert!(drops > 0 && (info.state, info.reason, lan.network(0).stack_counters().handed_off, lan.network(k).stack_counters().handoffs_received) == (state, reason, drops, drops));
             lan.assert_no_resets();
         }
     }
@@ -616,7 +616,7 @@ fn syns_for_non_listening_or_stopped_members_redirect_and_return() {
             let (ports, later): (Vec<_>, Vec<_>) = (owned.iter().flat_map(|p| &p[..4]).copied().collect(), owned.iter().flat_map(|p| &p[4..]).copied().collect());
             let mut clients = open_ports(&mut lan, &ports, 0, 4 * MSS);
             echo_all(&mut lan, &mut servers, &mut clients, 5 * SECOND); lan.assert_no_resets();
-            for k in (1..n).step_by(2) { assert_eq!((lan.network(k).counters().redirected, flows.redirected(k)), (4, 4)); servers[k] = Some(Echo::new(lan.network(k))); }
+            for k in (1..n).step_by(2) { assert_eq!((lan.network(k).stack_counters().redirected, flows.redirected(k)), (4, 4)); servers[k] = Some(Echo::new(lan.network(k))); }
             for &p in &ports { let h = holder(&lan, &servers, p).unwrap(); assert!(h % 2 == 0 && flows.owner(local, SocketAddrV4::new(PEER, p)) == Some(h)); }
             let mut again: Vec<_> = clients.iter().enumerate().map(|(i, c)| Client::new(c.connection, payload(100 + i, 2 * MSS))).chain(open_ports(&mut lan, &later, 200, 2 * MSS)).collect();
             echo_all(&mut lan, &mut servers, &mut again, 5 * SECOND); lan.assert_no_resets();
@@ -632,7 +632,7 @@ fn syns_for_non_listening_or_stopped_members_redirect_and_return() {
         lan.network(1).close_listener(servers[1].as_ref().unwrap().listener).unwrap(); lan.run_draining(10_000, false);
         let mut again: Vec<_> = first.iter().enumerate().map(|(i, c)| Client::new(c.connection, payload(100 + i, MSS))).chain(open_ports(&mut lan, &owned[4..8], 200, 2 * MSS)).collect();
         echo_all(&mut lan, &mut servers, &mut again, 5 * SECOND);
-        assert!((lan.network(1).counters().redirected, flows.redirected(1)) == (4, 4) && owned[4..8].iter().all(|&p| holder(&lan, &servers, p).unwrap() != 1));
+        assert!((lan.network(1).stack_counters().redirected, flows.redirected(1)) == (4, 4) && owned[4..8].iter().all(|&p| holder(&lan, &servers, p).unwrap() != 1));
         servers[1].as_mut().unwrap().listener = lan.network(1).listen(LISTEN, 64).unwrap();
         let mut last = open_ports(&mut lan, &owned[8..], 300, 2 * MSS);
         echo_all(&mut lan, &mut servers, &mut last, 5 * SECOND);
@@ -769,7 +769,7 @@ fn held_flow_time_wait_and_redirect_bounds() {
     let (tw_start, mut second, until) = (lan.now, vec![open_from(&mut lan, owned[1], 1, MSS)], lan.now + 500_000);
     assert_eq!(flows.redirected(1), 1);
     lan.run(until, |lan| { servers[0].as_mut().unwrap().serve(lan.network(0)); drain_events(lan.network(0)); false });
-    assert_eq!(lan.network(1).counters().redirects_dropped, 1);
+    assert_eq!(lan.network(1).stack_counters().redirects_dropped, 1);
     echo_all(&mut lan, &mut servers, &mut second, 7 * SECOND);
     assert!(lan.now > tw_start + SECOND && holder(&lan, &servers, owned[1]) == Some(0));
 
@@ -778,7 +778,7 @@ fn held_flow_time_wait_and_redirect_bounds() {
     let mut cs = open_ports(&mut lan, &owned, 0, MSS);
     let until = lan.now + 200_000;
     lan.run(until, |lan| { servers[0].as_mut().unwrap().serve(lan.network(0)); false });
-    let c = lan.network(1).counters();
+    let c = lan.network(1).stack_counters();
     assert_eq!((flows.redirected(1), c.redirected, c.redirects_dropped, c.drops[DropReason::RedirectTableFull]), (2, 2, 2, 2));
     servers[1] = Some(Echo::new(lan.network(1)));
     echo_all(&mut lan, &mut servers, &mut cs, 5 * SECOND); lan.assert_no_resets();
@@ -834,27 +834,27 @@ fn ports_neighbors_budget_split_and_frame_pool_handoffs() {
     let local = SocketAddrV4::new(ADDRESS, LISTEN);
     let mut bad = tcp_eth(SocketAddrV4::new(PEER, (1024..).find(|&p| flows.owner(local, SocketAddrV4::new(PEER, p)) == Some(1)).unwrap()), local, 1, 1, ACK);
     bad[50..52].fill(0);
-    let rx = |s: &mut Station, b| { let before = s.network.counters().handoffs_received; let rep = s.network.drive(MS, WorkBudget::new(b, 8, 8, 8)).unwrap(); (rep.received, (s.network.counters().handoffs_received - before) as usize) };
-    st[0].incoming.extend((0..24).map(|_| bad.clone())); rx(&mut st[0], 64); assert_eq!(st[0].network.counters().handed_off, 24);
+    let rx = |s: &mut Station, b| { let before = s.network.stack_counters().handoffs_received; let rep = s.network.drive(MS, WorkBudget::new(b, 8, 8, 8)).unwrap(); (rep.received, (s.network.stack_counters().handoffs_received - before) as usize) };
+    st[0].incoming.extend((0..24).map(|_| bad.clone())); rx(&mut st[0], 64); assert_eq!(st[0].network.stack_counters().handed_off, 24);
     st[1].incoming.extend((0..24).map(|_| bad.clone()));
     for (b, exp) in [(0, (0, 0)), (8, (4, 4)), (7, (3, 4))] { assert_eq!(rx(&mut st[1], b), exp); }
     st[1].incoming.truncate(1);
     assert_eq!((rx(&mut st[1], 8), rx(&mut st[1], 8)), ((1, 7), (0, 8)));
     st[1].incoming.extend((0..20).map(|_| bad.clone()));
-    assert_eq!((rx(&mut st[1], 8), st[1].network.counters().handoffs_dropped), ((7, 1), 0));
+    assert_eq!((rx(&mut st[1], 8), st[1].network.stack_counters().handoffs_dropped), ((7, 1), 0));
 
     // Handoffs move zero-copy frames held by receiving member.
     let (flows, table) = (SharedFlows::new(hash_ownership(2, 16), flow_limits(2, 64)).unwrap(), neighbors_for(2));
     let members = (0..2).map(|k| Station::build(PacketLayer::Ethernet, |w| Network::with_shared_flows(flow_cfg(ADDRESS, PORT_MAC, MEMBER_CONNS), if k == 0 { w.with_frame_pool(512, 448) } else { w }, SECRET, 0, Some(&table), &flows, k)).unwrap()).collect();
     let (mut lan, servers) = passive(Lan::new(members, Dispatch::Queue0, Some(flows)), 12, 3000, 10 * SECOND);
-    let (c0, c1) = (lan.network(0).counters(), lan.network(1).counters());
+    let (c0, c1) = (lan.network(0).stack_counters(), lan.network(1).stack_counters());
     assert!(c0.handed_off > 0 && c1.handoffs_received > 0 && c1.received == 0 && (c0.rx_frames_held, c0.rx_frames_copied) == (0, 0));
     let p = (30_000..).find(|&p| lan.flows.as_ref().unwrap().owner(local, SocketAddrV4::new(PEER, p)) == Some(1)).unwrap();
     let (far, mut srv_c, until) = (lan.peer.network.connect_from(SocketAddr::new(ADDRESS.into(), LISTEN), Some(p)).unwrap(), None, lan.now + 2 * SECOND);
     assert!(lan.run(until, |lan| { if let Ok(a) = lan.network(1).accept(servers[1].listener) { srv_c = Some(a); } srv_c.is_some() }));
     let data = payload(99, 3000);
     write_ok(&mut lan.peer.network, far, &data); lan.run_draining(50 * MS, false);
-    assert!(lan.network(0).counters().rx_frames_held >= data.len().div_ceil(1460) && read_all(lan.network(1), srv_c.unwrap()) == data && (lan.network(0).counters().rx_frames_held, lan.network(0).counters().rx_frames_copied) == (0, 0));
+    assert!(lan.network(0).stack_counters().rx_frames_held >= data.len().div_ceil(1460) && read_all(lan.network(1), srv_c.unwrap()) == data && (lan.network(0).stack_counters().rx_frames_held, lan.network(0).stack_counters().rx_frames_copied) == (0, 0));
 }
 
 fn shared_memory_lan(extra: usize, memory: Option<ntcp::BufferMemory>) -> (Lan, SharedFlows, Vec<ConnId>) {
@@ -917,8 +917,8 @@ fn shared_buffer_memory_defaults_and_wakes() {
         let retry = |lan: &mut Lan, t: &mut usize| if drain_events(lan.network(1)).contains(&Event::Writable(ids[1])) { *t += write_all(lan.network(1), ids[1], &data[*t..]); };
         lan.step(); retry(&mut lan, &mut taken); wake.poll_and_reset(0);
         lan.network(0).abort(ids[0]).unwrap();
-        let (held, mut woken) = (lan.network(0).counters().buffer_bytes, false);
-        while lan.network(0).counters().buffer_bytes > held - cost / 2 {
+        let (held, mut woken) = (lan.network(0).stack_counters().buffer_bytes, false);
+        while lan.network(0).stack_counters().buffer_bytes > held - cost / 2 {
             assert!(lan.now < 200 * SECOND);
             lan.now += SECOND; lan.step(); drain_events(lan.network(0));
             woken |= wake.poll_and_reset(0); if !woken { retry(&mut lan, &mut taken); }
@@ -954,7 +954,7 @@ fn shared_buffer_memory_defaults_and_wakes() {
         assert!(matches!(lan.network(1).try_write(id, &vec![5u8; 4096], WriteOptions::default()), Err(Error::WouldBlock(_))));
         lan.step(); drain_events(lan.network(1)); wake.poll_and_reset(0);
         assert!(matches!(lan.network(0).connect(SocketAddr::new(PEER.into(), 7000)), Err(Error::NoMemory)));
-        assert!(wake.poll_and_reset(0) && lan.network(0).counters().memory_refused_opens == 1 && mem.buffer_bytes() == lan.network(0).counters().buffer_bytes + lan.network(1).counters().buffer_bytes);
+        assert!(wake.poll_and_reset(0) && lan.network(0).stack_counters().memory_refused_opens == 1 && mem.buffer_bytes() == lan.network(0).stack_counters().buffer_bytes + lan.network(1).stack_counters().buffer_bytes);
     }
 }
 
@@ -1085,8 +1085,8 @@ fn burst_wire_shared_flows_handoff_take_syn_and_redirect() {
     }
     assert_eq!(s0_conns.len(), ports_m0.len());
     assert_eq!(s1_conns.len(), ports_m1.len() + ports_redir.len());
-    let c0 = members[0].0.counters();
-    let c1 = members[1].0.counters();
+    let c0 = members[0].0.stack_counters();
+    let c1 = members[1].0.stack_counters();
     assert!(c0.handed_off > 0 && c1.handoffs_received > 0 && c0.handoffs_dropped == 0);
     assert!(c0.redirected >= ports_redir.len() as u64);
     assert_eq!(flows.redirected(0), ports_redir.len());

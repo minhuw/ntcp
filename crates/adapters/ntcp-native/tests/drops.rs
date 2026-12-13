@@ -1,9 +1,9 @@
 mod common;
 
 use common::*;
-use ntcp_io::{DeviceCounters, PacketLayer};
+use ntcp_io::{DeviceCounters, PacketIo, PacketLayer, TxOutcome};
 use ntcp_native::*;
-use std::{io, net::{IpAddr, Ipv4Addr, Ipv6Addr}};
+use std::{cell::Cell, io, net::{IpAddr, Ipv4Addr, Ipv6Addr}, rc::Rc};
 
 const LOCAL: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 2);
 const REMOTE: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
@@ -28,11 +28,11 @@ fn station(layer: PacketLayer, local: IpAddr) -> Station {
 }
 
 fn take(s: &mut Station, items: Vec<RxItem>) -> Vec<DropReason> {
-    let before = s.network.counters();
+    let before = s.network.stack_counters();
     for item in items { s.incoming.push_item(item); }
     s.now += 100;
     let rep = s.network.drive(s.now, BUDGET).unwrap();
-    let after = s.network.counters();
+    let after = s.network.stack_counters();
     assert_eq!((after.discarded, rep.discarded as u64), (after.drops.total(), after.discarded - before.discarded));
     DropReason::ALL.iter().flat_map(|&r| std::iter::repeat_n(r, (after.drops[r] - before.drops[r]) as usize)).collect()
 }
@@ -49,7 +49,7 @@ fn drop_reasons_cover_backend_ip_udp_tcp_icmp_fragments_and_link() {
     let mut bad_ip = udp4(REMOTE, LOCAL, 40_000, 9, b"x"); bad_ip[10] ^= 0xff;
     assert_eq!(take_ip(&mut s, bad_ip), [DropReason::IpCsum]);
     assert_eq!(take_ip(&mut s, ipv4(REMOTE, LOCAL, 17, &[])[..12].to_vec()), [DropReason::PktTooSmall]);
-    assert_eq!(s.network.counters().ip_header_errors, 2);
+    assert_eq!(s.network.stack_counters().ip_header_errors, 2);
     assert_eq!(take_ip(&mut s, udp4(REMOTE, Ipv4Addr::new(192, 0, 2, 99), 40_000, 9, b"x")), [DropReason::IpInaddrerrors]);
     assert_eq!(take_ip(&mut s, ipv4(REMOTE, LOCAL, 99, b"payload")), [DropReason::IpNoproto]);
 
@@ -58,7 +58,7 @@ fn drop_reasons_cover_backend_ip_udp_tcp_icmp_fragments_and_link() {
     assert_eq!(take_ip(&mut s, bad_udp), [DropReason::UdpCsum]);
     assert_eq!(take_ip(&mut s, syn_pkt(9)), [DropReason::NoSocket]);
     let mut bad_tcp = syn_pkt(9); bad_tcp[36] ^= 1;
-    assert_eq!((take_ip(&mut s, bad_tcp), s.network.counters().tcp_checksum_errors), (vec![DropReason::TcpCsum], 1));
+    assert_eq!((take_ip(&mut s, bad_tcp), s.network.stack_counters().tcp_checksum_errors), (vec![DropReason::TcpCsum], 1));
 
     assert_eq!(take_ip(&mut s, icmp_pkt((4, 0))), [DropReason::IcmpSourceQuench]);
     assert_eq!(take_ip(&mut s, icmp_pkt((3, 1))), [DropReason::IcmpNoSocket]);
@@ -106,7 +106,7 @@ fn wrong_family_and_unprocessed_ipv6_link_control_are_classified() {
             let mut bad = pkt; bad[42] ^= 1;
             assert_eq!(deliver(&mut s, bad), [DropReason::IcmpCsum]);
         }
-        assert_eq!(s.network.counters().drops[DropReason::IcmpInvalid], 0);
+        assert_eq!(s.network.stack_counters().drops[DropReason::IcmpInvalid], 0);
     }
 }
 
@@ -127,22 +127,61 @@ fn drop_feed_and_device_vs_stack_counters_behave_independently() {
     assert_eq!(reasons, [DropReason::DevHdr, DropReason::IpNoproto, DropReason::NoSocket, DropReason::NoSocket]);
     assert!(events.windows(2).all(|w| w[0].at <= w[1].at) && events[2].at == first + 100);
     assert_eq!(events[2].subject, DropSubject::Transport { protocol: 6, source: (REMOTE, 40_000).into(), destination: (LOCAL, 9).into() });
-    assert_eq!(s.network.counters().drop_events_lost, 2);
+    assert_eq!(s.network.stack_counters().drop_events_lost, 2);
     s.network.set_drop_feed(0).unwrap(); take_ip(&mut s, syn_pkt(9));
     events.clear(); s.network.drain_drop_events(|e| events.push(e));
-    assert!(events.is_empty() && s.network.counters().drops[DropReason::NoSocket] == 6);
+    assert!(events.is_empty() && s.network.stack_counters().drops[DropReason::NoSocket] == 6);
 
     let wire = Wire::ip(Queue::default(), Queue::default()).with_rx_frames_outstanding(4);
     let ctrl = wire.ctrl();
     let mut net = Network::new(NetworkConfig::new(IpAddr::V4(LOCAL), 1500), wire, [5; 32], 0).unwrap();
-    assert_eq!((net.counters().rx_nombuf, net.counters().rx_missed, net.counters().tx_nombuf), (0, 0, 0));
+    let init = net.counters().unwrap();
+    assert_eq!((init.rx_nombuf, init.rx_missed, init.tx_nombuf), (0, 0, 0));
     let dev = DeviceCounters { rx_nombuf: 13, rx_missed: 29, tx_nombuf: 5 };
     ctrl.lock().device_counters = dev;
     net.drive(100, BUDGET).unwrap();
     let calls = ctrl.lock().device_counters_calls;
     let stack = net.stack_counters();
     assert_eq!((ctrl.lock().device_counters_calls, stack.rx_nombuf, stack.rx_missed, stack.tx_nombuf, stack.rx_frames_held), (calls, 0, 0, 0, 4));
-    assert_eq!((net.device_counters(), ctrl.lock().device_counters_calls), (dev, calls + 1));
-    let full = net.counters();
+    assert_eq!((net.device_counters().unwrap(), ctrl.lock().device_counters_calls), (dev, calls + 1));
+    let full = net.counters().unwrap();
     assert_eq!((ctrl.lock().device_counters_calls, full, full.discarded, full.drops.total()), (calls + 2, Counters { rx_nombuf: 13, rx_missed: 29, tx_nombuf: 5, ..stack }, 0, 0));
+}
+
+#[test]
+fn device_counters_error_and_default_unsupported_propagate_while_stack_counters_succeed() {
+    struct FailingDevice { calls: Rc<Cell<usize>>, rx_frames_held: usize }
+    impl PacketIo for FailingDevice {
+        fn layer(&self) -> PacketLayer { PacketLayer::Ip }
+        fn receive(&mut self, _: &mut [u8]) -> io::Result<Option<usize>> { Ok(None) }
+        fn transmit(&mut self, _: &[u8]) -> io::Result<TxOutcome> { Ok(TxOutcome::Submitted) }
+        fn rx_frames_outstanding(&self) -> Option<usize> { Some(self.rx_frames_held) }
+        fn device_counters(&self) -> io::Result<DeviceCounters> {
+            self.calls.set(self.calls.get() + 1);
+            Err(io::Error::new(io::ErrorKind::BrokenPipe, "device counter read failed"))
+        }
+    }
+    let calls = Rc::new(Cell::new(0));
+    let cfg = NetworkConfig::new(IpAddr::V4(LOCAL), 1500);
+    let mut net = Network::new(cfg.clone(), FailingDevice { calls: calls.clone(), rx_frames_held: 3 }, [7; 32], 0).unwrap();
+    net.drive(100, BUDGET).unwrap();
+    let stack = net.stack_counters();
+    assert_eq!((calls.get(), stack.rx_frames_held, stack.rx_nombuf, stack.rx_missed, stack.tx_nombuf), (0, 3, 0, 0, 0));
+    let err = net.device_counters().unwrap_err();
+    assert_eq!((calls.get(), err.kind(), err.to_string().as_str()), (1, io::ErrorKind::BrokenPipe, "device counter read failed"));
+    let err = net.counters().unwrap_err();
+    assert_eq!((calls.get(), err.kind(), err.to_string().as_str()), (2, io::ErrorKind::BrokenPipe, "device counter read failed"));
+
+    struct PlainDevice;
+    impl PacketIo for PlainDevice {
+        fn layer(&self) -> PacketLayer { PacketLayer::Ip }
+        fn receive(&mut self, _: &mut [u8]) -> io::Result<Option<usize>> { Ok(None) }
+        fn transmit(&mut self, _: &[u8]) -> io::Result<TxOutcome> { Ok(TxOutcome::Submitted) }
+    }
+    let mut plain = Network::new(cfg, PlainDevice, [8; 32], 0).unwrap();
+    plain.drive(100, BUDGET).unwrap();
+    let stack = plain.stack_counters();
+    assert_eq!((stack.rx_nombuf, stack.rx_missed, stack.tx_nombuf), (0, 0, 0));
+    assert_eq!(plain.device_counters().unwrap_err().kind(), io::ErrorKind::Unsupported);
+    assert_eq!(plain.counters().unwrap_err().kind(), io::ErrorKind::Unsupported);
 }

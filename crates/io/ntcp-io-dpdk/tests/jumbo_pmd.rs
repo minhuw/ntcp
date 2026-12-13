@@ -140,7 +140,7 @@ fn dpdk_mtu_9000_bidirectional_fast_path(eal: &'static Eal) {
         assert!(fp.graduations >= 1 && writes > 0 && rx_hits > 0 && rx_max >= 8948, "{label}");
         assert_eq!(fp.tx_fast_writes - before.tx_fast_writes, writes, "{label}");
         assert!(fp.tx_fast_wire_packets >= before.tx_fast_wire_packets + 6, "{label}");
-        assert_eq!((fp.active_flows, net.counters().rx_frames_copied, net.counters().tcp_checksum_errors), (1, 0, 0), "{label}");
+        assert_eq!((fp.active_flows, net.stack_counters().rx_frames_copied, net.stack_counters().tcp_checksum_errors), (1, 0, 0), "{label}");
     }
 
     let _ = (client.close(cid), server.close(sid));
@@ -186,7 +186,7 @@ fn dpdk_mtu_9000_clamps_to_1500_peer_syn_mss(eal: &'static Eal) {
     }
     assert_eq!((got_p, got_l), (to_peer, to_local));
     assert_eq!((*local_stats.borrow().tx_tcp_payload_lens.iter().max().unwrap(), *peer_stats.borrow().tx_tcp_payload_lens.iter().max().unwrap()), (1448, 1448));
-    assert_eq!((local.transport_info(cid).unwrap().mss, local.counters().tcp_checksum_errors, peer.counters().tcp_checksum_errors), (1448, 0, 0));
+    assert_eq!((local.transport_info(cid).unwrap().mss, local.stack_counters().tcp_checksum_errors, peer.stack_counters().tcp_checksum_errors), (1448, 0, 0));
 
     let _ = local.close(cid);
     if let Some(s) = sid { let _ = peer.close(s); }

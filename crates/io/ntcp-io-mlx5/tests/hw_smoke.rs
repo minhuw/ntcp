@@ -1,8 +1,16 @@
 //! Isolated ConnectX hardware smoke tests (opt-in via `-- --ignored`).
 
 use ntcp_io::PacketIo;
-use ntcp_io_mlx5::{Port, PortConfig, RxMode};
+use ntcp_io_mlx5::{DrTableKind, Port, PortConfig, RxMode};
 use std::{io, net::Ipv4Addr};
+
+fn expected_steering_table() -> DrTableKind {
+    match std::env::var("NTCP_MLX5_TEST_STEERING_TABLE").as_deref() {
+        Err(std::env::VarError::NotPresent) | Ok("software") => DrTableKind::Software,
+        Ok("root") => DrTableKind::Root,
+        other => panic!("NTCP_MLX5_TEST_STEERING_TABLE must be software or root, got {other:?}"),
+    }
+}
 
 const TEST_LOCAL_IP: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 77);
 const TEST_REMOTE_IP: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 78);
@@ -41,17 +49,19 @@ fn isolated_single_queue_devx_lifecycle() {
     let Some(port) = start_or_skip("isolated_single_queue_devx_lifecycle", cfg) else { return };
 
     assert!(port.is_isolated() && port.queues() == 1 && port.driver_name().unwrap() == "mlx5_devx");
+    assert_eq!(port.steering_table(), expected_steering_table());
     let _ = port.mac_address().expect("mac_address");
     let t0 = port.read_clock().expect("Port::read_clock");
     assert!(port.read_clock().expect("Port::read_clock #2") >= t0);
-    assert_eq!(port.device_counters().tx_nombuf, 0);
+    assert_eq!(port.device_counters().unwrap_err().kind(), io::ErrorKind::Unsupported);
 
     let ip_flow = port.steer_ipv4(TEST_LOCAL_IP, 0).expect("steer_ipv4");
     let tcp_flow = port.steer_tcp_port(TEST_LOCAL_IP, TEST_LOCAL_PORT, 0xffff, 0).expect("steer_tcp_port");
     let mut q = port.take_queue(0).expect("take_queue(0)").attach().expect("attach(0)");
     assert!((q.rx_frames_outstanding(), q.tx_nombuf(), q.fast_path_burst_supported()) == (Some(0), 0, false));
     assert!(q.read_clock().expect("queue.read_clock") >= t0);
-    let _ = q.device_counters();
+    assert_eq!(q.device_counters().unwrap_err().kind(), io::ErrorKind::Unsupported);
+    assert_eq!(PacketIo::device_counters(&q).unwrap_err().kind(), io::ErrorKind::Unsupported);
 
     let h = q.install_fast_path_flow_mark(TEST_LOCAL_IP, TEST_REMOTE_IP, TEST_LOCAL_PORT, TEST_REMOTE_PORT, 1).expect("install_fast_path_flow_mark");
     q.remove_fast_path_flow_mark(h);
@@ -66,6 +76,7 @@ fn isolated_multi_queue_rss_and_mprq_lro_lifecycle() {
     let Some(port) = start_or_skip("isolated_multi_queue_rss_and_mprq_lro_lifecycle", cfg) else { return };
 
     assert!(port.is_isolated() && port.queues() == 2);
+    assert_eq!(port.steering_table(), expected_steering_table());
     let rss = port.rss().expect("Port::rss").expect("RSS must be active");
     assert!(!rss.reta.is_empty() && rss.key.len() == 40);
     let rev: Vec<u16> = rss.reta.iter().rev().copied().collect();

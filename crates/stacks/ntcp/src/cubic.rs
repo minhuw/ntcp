@@ -155,6 +155,15 @@ impl Cubic {
         if !growth_allowed { self.pause(); }
     }
 
+    pub(crate) fn retire_limited_fast(&mut self, ack: Seq, crossed_half_space: bool) {
+        if self
+            .limited_end
+            .is_some_and(|end| crossed_half_space || ack.at_or_after(end))
+        {
+            self.limited_end = None;
+            self.set_flag(FLAG_ACTIVE, false);
+        }
+    }
     pub(crate) fn growth_prefix(&self, start: Seq, bytes: u32) -> u32 {
         self.limited_end.map_or(0, |end| if end.after(start) { bytes.min(end.distance_from(start)) } else { 0 })
     }

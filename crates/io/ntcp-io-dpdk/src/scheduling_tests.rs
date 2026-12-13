@@ -272,14 +272,14 @@ fn scheduled_mbuf_encoding_and_rejection_not_live_launch() {
             let frames = fill_ring(&mut io, |io| io.transmit_segmented(&packet, request).unwrap());
             drain_ring(&mut io, frames, |_| ntcp_test_check_tso(l3 as u32, l4 as u32, 100, packet.len() as u32));
             assert_eq!(ntcp_test_available(), 1023);
-            let full = io.device_counters().tx_nombuf;
+            let full = io.device_counters().unwrap().tx_nombuf;
             for leave in [0, 1, 2] {
                 ntcp_test_hold(leave);
                 assert_eq!(io.transmit_segmented(&packet, request).unwrap(), TxOutcome::WouldBlock);
                 assert_eq!(ntcp_test_available(), leave);
                 ntcp_test_release();
             }
-            assert_eq!(io.device_counters().tx_nombuf, full + 3);
+            assert_eq!(io.device_counters().unwrap().tx_nombuf, full + 3);
             io.tso.as_mut().unwrap().max_descriptors = 1;
             assert!(matches!(io.transmit_segmented(&packet, request), Err(TcpSegmentationError::InvalidInput)));
             assert_eq!((ntcp_test_tx_count(), ntcp_test_available()), (0, 1023));
@@ -350,14 +350,14 @@ fn scheduled_mbuf_encoding_and_rejection_not_live_launch() {
         }
         let frames = fill_ring(&mut io, |io| io.transmit_at(&[7; 64], when, None).unwrap());
         drain_ring(&mut io, frames, |_| ntcp_test_check_scheduled(when.value, 64));
-        let full = io.device_counters().tx_nombuf;
+        let full = io.device_counters().unwrap().tx_nombuf;
         for leave in [0, 1] {
             ntcp_test_hold(leave);
             assert_eq!(io.transmit_at(&[7; 129], when, None).unwrap(), TxOutcome::WouldBlock);
             assert_eq!(ntcp_test_available(), leave);
             ntcp_test_release();
         }
-        assert_eq!(io.device_counters().tx_nombuf, full + 2);
+        assert_eq!(io.device_counters().unwrap().tx_nombuf, full + 2);
         // Recycled mbufs do not retain launch flag for ordinary transmit.
         assert_eq!(io.transmit(&[7; 64]).unwrap(), TxOutcome::Submitted);
         io.flush_transmit().unwrap();
@@ -676,9 +676,9 @@ unsafe fn segmented_network(mut io: Dpdk) {
             targets.push((writes, r.range.end - 1));
             writes += 1;
         }
-        let pressure = net.a.counters().backend_backpressure;
+        let pressure = net.a.stack_counters().backend_backpressure;
         net.a.drive(now, budget).unwrap();
-        blocked += usize::from(net.a.counters().backend_backpressure > pressure);
+        blocked += usize::from(net.a.stack_counters().backend_backpressure > pressure);
         if holding && blocked != 0 {
             unsafe { ntcp_test_release() };
             holding = false;
@@ -713,7 +713,7 @@ unsafe fn segmented_network(mut io: Dpdk) {
         }
     }
     assert!(!holding && aggregates > 0 && blocked > 0);
-    assert_eq!(net.a.counters().segmented, aggregates as u64);
+    assert_eq!(net.a.stack_counters().segmented, aggregates as u64);
     net.drain_residual(30_000_000, budget, false);
 }
 
@@ -748,7 +748,7 @@ unsafe fn checksummed_network(mut io: Dpdk, offload: bool) {
         }
         if received.len() == data.len() { break; }
     }
-    assert_eq!((received, net.b.counters().tcp_checksum_errors), (data, 0));
+    assert_eq!((received, net.b.stack_counters().tcp_checksum_errors), (data, 0));
     assert_eq!(unsafe { ntcp_test_checksummed() } - before, if offload { frames } else { 0 });
     assert!(frames > 70);
     net.drain_residual(30_000_000, budget, false);
@@ -841,7 +841,7 @@ unsafe fn pool_exhausted_network(io: Dpdk) {
     }
     let server = server.unwrap();
     exchange(&mut net, &mut frame, 200_000);
-    let before = net.a.counters();
+    let before = net.a.counters().unwrap();
     assert_eq!(before.tx_nombuf, 0);
 
     let data: Vec<u8> = (0..3000).map(|i| (i * 11 % 251) as u8).collect();
@@ -849,7 +849,7 @@ unsafe fn pool_exhausted_network(io: Dpdk) {
     unsafe { ntcp_test_hold(0) };
     for _ in 0..3 { net.a.drive(300_000, budget).unwrap(); }
     assert_eq!(unsafe { ntcp_test_tx_count() }, 0);
-    let held = net.a.counters();
+    let held = net.a.counters().unwrap();
     assert!(held.tx_nombuf >= 3);
     assert_eq!(held.backend_backpressure - before.backend_backpressure, held.tx_nombuf);
     assert_eq!((held.transmitted, held.drops, held.discarded, held.rx_nombuf, held.rx_missed), (before.transmitted, before.drops, before.discarded, 0, 0));
@@ -864,7 +864,7 @@ unsafe fn pool_exhausted_network(io: Dpdk) {
         if received.len() == data.len() { break; }
     }
     assert_eq!(received, data);
-    let after = net.a.counters();
+    let after = net.a.counters().unwrap();
     assert_eq!((after.tx_nombuf, after.retransmitted_segments, after.loss_probes, after.drops), (held.tx_nombuf, 0, 0, before.drops));
     net.drain_residual(30_000_000, budget, false);
 }
@@ -1041,14 +1041,21 @@ unsafe fn chunk_and_transmit_packet_ring_test(io: &mut Dpdk) {
         drop(tx);
         assert_eq!(released.load(Ordering::SeqCst), 1);
 
-        // Non-DPDK part falls back to copy path.
+        // Non-DPDK part falls back to copy path and counts under not_dma_backed.
         let heap = Payload::from_vec(vec![0x77; 200]);
         let fb = [TxPart::Chunk(ChunkSlice::new(&c, 0..100).unwrap()), TxPart::Shared(PayloadSlice::new(&heap, 0..200).unwrap())];
+        let refusals = io.tx_copy_refusals();
         let tx = unsafe { submit_and_dequeue(io, &header, &fb, TransmitRequest::default()) };
         assert_eq!((chunk::chunk_refcnt(&c), tx.info.pkt_len, tx.has_ext()), (1, 354, false));
         let w = tx.read();
         assert_eq!((&w[54..154], &w[154..354]), (&data[..100], &[0x77; 200][..]));
         drop(tx);
+        let r_after = io.tx_copy_refusals();
+        assert_eq!(
+            (r_after.head_room.packets - refusals.head_room.packets, r_after.segment_limit.packets - refusals.segment_limit.packets,
+             r_after.not_dma_backed.packets - refusals.not_dma_backed.packets, r_after.not_dma_backed.bytes - refusals.not_dma_backed.bytes),
+            (0, 0, 1, 300)
+        );
 
         // NOMBUF on extbuf path restores refcnt & releases leases cleanly.
         let mut buf2 = unsafe { DpdkBuffer::allocate(1024) }.unwrap();
@@ -1058,10 +1065,10 @@ unsafe fn chunk_and_transmit_packet_ring_test(io: &mut Dpdk) {
         let p2 = buf2.freeze().with_release(move || { rc.fetch_add(1, Ordering::SeqCst); });
         let np = [TxPart::Chunk(ChunkSlice::new(&c, 0..600).unwrap()), TxPart::Shared(PayloadSlice::new(&p2, 0..300).unwrap())];
         for leave in [0u32, 1, 2] {
-            let (before, ext0) = (io.device_counters().tx_nombuf, io.tx_external());
+            let (before, ext0) = (io.device_counters().unwrap().tx_nombuf, io.tx_external());
             unsafe { ntcp_test_hold(leave) };
             assert_eq!(io.transmit_packet(&TxPacket { header: &header, payload: &np }, TransmitRequest::default()).unwrap(), TxOutcome::WouldBlock);
-            assert_eq!((io.device_counters().tx_nombuf, io.tx_external(), chunk::chunk_refcnt(&c), unsafe { ntcp_test_available() }), (before + 1, ext0, 1, leave));
+            assert_eq!((io.device_counters().unwrap().tx_nombuf, io.tx_external(), chunk::chunk_refcnt(&c), unsafe { ntcp_test_available() }), (before + 1, ext0, 1, leave));
             unsafe { ntcp_test_release() };
         }
         drop(p2);
@@ -1144,6 +1151,71 @@ unsafe fn chunk_and_transmit_packet_ring_test(io: &mut Dpdk) {
         io.tx_scheduling = None;
     }
 
+    // 6. Payload above copybreak refused from external path is counted by first failing check.
+    {
+        let mut src = chunk::DpdkChunkSource::new(chunk::DEFAULT_DPDK_CHUNK_SIZE);
+        let mut c = src.allocate().unwrap();
+        let data: Vec<u8> = (0..2048).map(|i| ((i * 17) % 251) as u8).collect();
+        c.append(&data);
+        let heap = Payload::from_vec((0..700).map(|i| (i % 233) as u8).collect());
+        let header = [0x55u8; 54];
+        let long = vec![0x56u8; usize::from(io.pool_room) + 1];
+        let chunk_part = [TxPart::Chunk(ChunkSlice::new(&c, 0..600).unwrap())];
+        let heap_part = [TxPart::Shared(PayloadSlice::new(&heap, 0..700).unwrap())];
+        let scattered: [TxPart<'_>; 8] = core::array::from_fn(|i| TxPart::Chunk(ChunkSlice::new(&c, i * 200..i * 200 + 100).unwrap()));
+        let mut scattered_heap = scattered;
+        scattered_heap[7] = TxPart::Shared(PayloadSlice::new(&heap, 0..100).unwrap());
+        let delta = |a: TxCopyRefusals, b: TxCopyRefusals| [
+            (b.head_room.packets - a.head_room.packets, b.head_room.bytes - a.head_room.bytes),
+            (b.segment_limit.packets - a.segment_limit.packets, b.segment_limit.bytes - a.segment_limit.bytes),
+            (b.not_dma_backed.packets - a.not_dma_backed.packets, b.not_dma_backed.bytes - a.not_dma_backed.bytes),
+        ];
+        let z = (0, 0);
+        for (hdr, pay, exp) in [
+            (&[][..], &chunk_part[..], [(1, 600), z, z]),
+            (&long[..], &chunk_part[..], [(1, 600), z, z]),
+            (&header[..], &scattered[..], [z, (1, 800), z]),
+            (&header[..], &heap_part[..], [z, z, (1, 700)]),
+            (&long[..], &scattered[..], [(1, 800), z, z]),
+            (&long[..], &heap_part[..], [(1, 700), z, z]),
+            (&header[..], &scattered_heap[..], [z, (1, 800), z]),
+            (&long[..], &scattered_heap[..], [(1, 800), z, z]),
+        ] {
+            let (r0, ext0) = (io.tx_copy_refusals(), io.tx_external());
+            let tx = unsafe { submit_and_dequeue(io, hdr, pay, TransmitRequest::default()) };
+            assert!(!tx.has_ext());
+            assert_eq!((delta(r0, io.tx_copy_refusals()), io.tx_external()), (exp, ext0));
+        }
+        let (r0, ext0) = (io.tx_copy_refusals(), io.tx_external());
+        assert!(unsafe { submit_and_dequeue(io, &header, &chunk_part, TransmitRequest::default()) }.has_ext());
+        assert_eq!(io.tx_external(), ext0 + 1);
+        let at_break = [TxPart::Chunk(ChunkSlice::new(&c, 0..512).unwrap())];
+        let heap_at_break = [TxPart::Shared(PayloadSlice::new(&heap, 0..512).unwrap())];
+        let scat_at_break: [TxPart<'_>; 8] = core::array::from_fn(|i| TxPart::Chunk(ChunkSlice::new(&c, i * 200..i * 200 + 64).unwrap()));
+        for (hdr, pay) in [(&long[..], &at_break[..]), (&header[..], &scat_at_break[..]), (&header[..], &heap_at_break[..])] {
+            assert!(!unsafe { submit_and_dequeue(io, hdr, pay, TransmitRequest::default()) }.has_ext());
+        }
+        io.shared_limit = None;
+        for (hdr, pay) in [(&long[..], &chunk_part[..]), (&header[..], &heap_part[..])] {
+            assert!(!unsafe { submit_and_dequeue(io, hdr, pay, TransmitRequest::default()) }.has_ext());
+        }
+        io.shared_limit = Some(8);
+        assert_eq!((io.tx_copy_refusals(), io.tx_external()), (r0, ext0 + 1));
+        let pkt = TxPacket { header: &header, payload: &heap_part };
+        let nombuf = io.device_counters().unwrap().tx_nombuf;
+        for leave in [0u32, 1] {
+            unsafe { ntcp_test_hold(leave) };
+            assert_eq!(io.transmit_packet(&pkt, TransmitRequest::default()).unwrap(), TxOutcome::WouldBlock);
+            assert_eq!(unsafe { ntcp_test_available() }, leave);
+            unsafe { ntcp_test_release() };
+        }
+        assert_eq!((io.device_counters().unwrap().tx_nombuf, io.tx_copy_refusals()), (nombuf + 2, r0));
+        let frames = unsafe { fill_ring(io, |io| io.transmit_packet(&pkt, TransmitRequest::default()).unwrap()) };
+        assert_eq!(delta(r0, io.tx_copy_refusals()), [z, z, (frames as u64, 700 * frames as u64)]);
+        unsafe { drain_ring(io, frames, |_| { assert!(!TestTx::dequeue_one().has_ext()); }) };
+        assert_eq!(io.tx_external(), ext0 + 1);
+    }
+
     io.shared_limit = None;
     assert_eq!((unsafe { ntcp_test_available() }, chunk::live_dpdk_chunks()), (1023, 0));
 }
@@ -1207,7 +1279,7 @@ unsafe fn dpdk_chunk_source_network(mut io: Dpdk) {
         }
         if received.len() == total_len { break; }
     }
-    assert_eq!((received, net.b.counters().tcp_checksum_errors), (expected, 0));
+    assert_eq!((received, net.b.stack_counters().tcp_checksum_errors), (expected, 0));
     assert!(small_copy >= 4 && large_ext >= 4 && tso_ext >= 1);
     net.drain_residual(30_000_000, budget, true);
     drop(net);
@@ -1300,7 +1372,7 @@ unsafe fn later_burst_network(mut io: Dpdk, hold: bool) -> usize {
     let (mut refused, mut resumed, mut waiting) = (0, 0, false);
     for step in 0..20_000u64 {
         while sent < data.len() {
-            let throttled = net.a.counters().memory_throttled_writes;
+            let throttled = net.a.stack_counters().memory_throttled_writes;
             match net.a.try_write(net.client, &data[sent..data.len().min(sent + 4096)], WriteOptions::default()) {
                 Ok(r) => {
                     sent += r.accepted;
@@ -1309,7 +1381,7 @@ unsafe fn later_burst_network(mut io: Dpdk, hold: bool) -> usize {
                 }
                 Err(e) => {
                     assert!(e.is_would_block(), "{e:?}");
-                    if net.a.counters().memory_throttled_writes > throttled { refused += 1; waiting = true; }
+                    if net.a.stack_counters().memory_throttled_writes > throttled { refused += 1; waiting = true; }
                     break;
                 }
             }
@@ -1322,7 +1394,7 @@ unsafe fn later_burst_network(mut io: Dpdk, hold: bool) -> usize {
     }
     assert_eq!(received, data);
     assert!(refused > 0 && net.a.backend().tx_external() > 0);
-    let charge = net.a.counters().buffer_bytes;
+    let charge = net.a.stack_counters().buffer_bytes;
     if hold {
         assert!(resumed > 0 && held.iter().any(|&(_, ext)| ext));
         let live = chunk::live_dpdk_chunks();

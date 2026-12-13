@@ -201,11 +201,11 @@ impl PacketIo for Wire {
     fn rx_frame_budget(&self) -> Option<usize> { self.pool.as_ref().map(|p| p.budget) }
     fn rx_frames_outstanding(&self) -> Option<usize> { self.pool.as_ref().map(Pool::outstanding).or_else(|| self.ctrl.lock().rx_frames_outstanding_override) }
     fn timestamp_capabilities(&self) -> TimestampCapabilities { TimestampCapabilities { rx_hardware: self.ctrl.lock().rx_hw_clock.is_some(), ..Default::default() } }
-    fn device_counters(&self) -> DeviceCounters {
+    fn device_counters(&self) -> io::Result<DeviceCounters> {
         let mut s = self.ctrl.lock(); s.device_counters_calls += 1;
         let mut c = s.device_counters;
         if let Some(pool) = &self.pool { c.rx_missed = c.rx_missed.saturating_add(pool.missed); }
-        c
+        Ok(c)
     }
     fn transmit(&mut self, packet: &[u8]) -> io::Result<TxOutcome> {
         if self.layer == PacketLayer::Ethernet && packet.len() >= 14 && ethertype(packet) == 0x0806 && let Some(g) = &self.arp_gate {

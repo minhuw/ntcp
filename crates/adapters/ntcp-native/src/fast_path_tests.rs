@@ -558,7 +558,7 @@ fn run_burst_workload(pair: &mut FastPathHarness) -> (Vec<u8>, Vec<u8>, Counters
     let quiet_s = pair.server.drive(now, BUDGET).unwrap();
     assert_eq!((quiet_c.transmitted, quiet_s.transmitted), (0, 0));
     assert!(!quiet_c.more_work && !quiet_s.more_work);
-    (s_recv, c_recv, pair.client.counters(), pair.server.counters())
+    (s_recv, c_recv, pair.client.stack_counters(), pair.server.stack_counters())
 }
 
 #[test]
@@ -619,7 +619,7 @@ fn egress_offer_fresh_blocked_retry_and_arp_resolution() {
     pair.client_stats.tx_blocked.set(true);
     let push_rep = pair.client.push(c, pair.now).unwrap();
     assert_eq!((push_rep.transmitted, push_rep.tx_blocked, pair.client.tx_pending), (0, true, 1));
-    assert!(pair.client.counters().backend_backpressure >= 1);
+    assert!(pair.client.stack_counters().backend_backpressure >= 1);
 
     let now = pair.tick(1_000);
     let blocked_drive = pair.client.drive(now, BUDGET).unwrap();
@@ -689,23 +689,23 @@ fn tso_enabled_network_uses_offer_fresh_for_single_segment_and_tso_for_multi_seg
             assert_eq!(pair.client.push(c, pair.now).unwrap().transmitted, 1);
             assert_eq!(pair.client_stats.scalar_transmits.get(), before_s + 1);
             assert_eq!(pair.client_stats.tso_calls.get(), before_a);
-            assert_eq!(pair.client.counters().segmented, 0);
+            assert_eq!(pair.client.stack_counters().segmented, 0);
             assert_eq!(read_expected(&mut pair, s, data.len()), data);
         }
 
         let bulk: Vec<u8> = (0..6144).map(|i| (i % 251) as u8).collect();
         pair.client.try_write(c, &bulk, WriteOptions::default()).unwrap();
         assert!(pair.client.push(c, pair.now).unwrap().transmitted >= 2);
-        assert!(pair.client_stats.tso_calls.get() >= 1 && pair.client.counters().segmented >= 1);
+        assert!(pair.client_stats.tso_calls.get() >= 1 && pair.client.stack_counters().segmented >= 1);
         assert_eq!(read_expected(&mut pair, s, bulk.len()), bulk);
 
         let (seg_after, agg_after) =
-            (pair.client.counters().segmented, pair.client_stats.tso_calls.get());
+            (pair.client.stack_counters().segmented, pair.client_stats.tso_calls.get());
         let rpc2 = [0x43u8; 128];
         pair.client.try_write(c, &rpc2, WriteOptions::default()).unwrap();
         assert_eq!(pair.client.push(c, pair.now).unwrap().transmitted, 1);
         assert_eq!(
-            (pair.client_stats.tso_calls.get(), pair.client.counters().segmented),
+            (pair.client_stats.tso_calls.get(), pair.client.stack_counters().segmented),
             (agg_after, seg_after)
         );
         assert_eq!(read_expected(&mut pair, s, rpc2.len()), rpc2);
@@ -737,6 +737,6 @@ fn tso_enabled_network_uses_offer_fresh_for_single_segment_and_tso_for_multi_seg
         assert!(!pending.is_scalar() && pending.has_group());
         pair.client_stats.tx_blocked.set(false);
         assert_eq!(read_expected(&mut pair, s, large.len()), large);
-        assert!(pair.client_stats.tso_calls.get() >= 1 && pair.client.counters().segmented >= 1);
+        assert!(pair.client_stats.tso_calls.get() >= 1 && pair.client.stack_counters().segmented >= 1);
     }
 }

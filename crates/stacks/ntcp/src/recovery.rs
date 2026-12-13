@@ -905,6 +905,51 @@ impl Congestion {
         if ack.after(previous) { self.ack_history = Some((previous, ack)); self.observe_ack(ack); }
     }
 
+    pub(crate) fn observe_fast_ack_advance(
+        &mut self,
+        ack: Seq,
+        tx_acked_delta: u64,
+        step: u32,
+    ) {
+        if tx_acked_delta == 0 {
+            return;
+        }
+        let crossed = tx_acked_delta >= (1u64 << 30);
+        if step != 0 {
+            self.ack_history = Some((Seq(ack.0.wrapping_sub(step)), ack));
+        }
+        if self
+            .initial_recover
+            .is_some_and(|end| crossed || ack.after(end))
+        {
+            self.initial_recover = None;
+        }
+        if self.recover.is_some_and(|end| crossed || ack.after(end)) {
+            self.recover = None;
+        }
+        if self
+            .tlp_reduction_end
+            .is_some_and(|end| crossed || ack.after(end))
+        {
+            self.tlp_reduction_end = None;
+        }
+        if self.ecn_end.is_some_and(|end| crossed || ack.after(end)) {
+            self.ecn_end = None;
+        }
+        if self
+            .retransmitted_end
+            .is_some_and(|end| crossed || ack.at_or_after(end))
+        {
+            self.retransmitted_end = None;
+        }
+        if let Some(cubic) = &mut self.cubic {
+            cubic.retire_limited_fast(ack, crossed);
+        }
+        if let Some(hystart) = &mut self.hystart {
+            hystart.retire_unpaced_fast(ack, crossed);
+        }
+    }
+
     #[cfg(test)] pub(crate) fn ack_history(&self) -> Option<(Seq, Seq)> { self.ack_history }
     pub(crate) fn disarm_initial_ack_heuristic(&mut self) { self.initial_ack_heuristic = false; }
 
@@ -1056,6 +1101,9 @@ impl Congestion {
         reduced.max(self.mss.saturating_mul(2)).min(MAX_WINDOW)
     }
 
+    // Called only after successful recovery/timeout retransmission output (not
+    // when scheduled, and not for Open/CWR TLP probes: matching Linux
+    // `tcp_enter_loss` at `tcp_input.c:2201-2206`).
     pub(crate) fn on_retransmit(&mut self, end: Seq) {
         if self.retransmitted_end.is_none_or(|old| end.after(old)) { self.retransmitted_end = Some(end); }
     }

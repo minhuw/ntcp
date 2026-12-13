@@ -192,15 +192,15 @@ fn zero_receive_budget_defers_arrivals_and_retained_input_and_preserves_event_or
     write_ok(&mut pair.server, server, b"reserved"); pair.server.drive(pair.now, BUDGET).unwrap();
     assert_eq!(write_ok(&mut pair.server, server, b"more"), 4);
     write_ok(&mut pair.client, client, &[7; 200]);
-    for _ in 0..100 { pair.step(); if pair.server.counters().retained_input != 0 { break; } }
-    assert!(pair.server.counters().retained_input != 0);
+    for _ in 0..100 { pair.step(); if pair.server.stack_counters().retained_input != 0 { break; } }
+    assert!(pair.server.stack_counters().retained_input != 0);
     drain_events(&mut pair.server); pair.server_ctrl.set_blocked(false); pair.now += MS;
     let rep = pair.server.drive(pair.now, NO_RECEIVE).unwrap();
-    assert!(rep.received == 0 && rep.transmitted != 0 && pair.server.counters().retained_input != 0);
+    assert!(rep.received == 0 && rep.transmitted != 0 && pair.server.stack_counters().retained_input != 0);
     pair.server.drive(pair.now, NO_RECEIVE).unwrap();
-    assert!(pair.server.counters().retained_input != 0 && readables(&next_drain(&mut pair.server), server) == 0 && !pair.server.readiness(server).unwrap().readable);
+    assert!(pair.server.stack_counters().retained_input != 0 && readables(&next_drain(&mut pair.server), server) == 0 && !pair.server.readiness(server).unwrap().readable);
     pair.server.drive(pair.now, BUDGET).unwrap();
-    assert!(pair.server.counters().retained_input == 0 && readables(&next_drain(&mut pair.server), server) == 1 && matches!(read_n(&mut pair.server, server, 1024), Ok(ReadOutcome::Data { len: 200, .. })));
+    assert!(pair.server.stack_counters().retained_input == 0 && readables(&next_drain(&mut pair.server), server) == 1 && matches!(read_n(&mut pair.server, server, 1024), Ok(ReadOutcome::Data { len: 200, .. })));
 
     // 3. Queued Readable survives other API calls; Closed comes before queued Readable.
     let mut pair = Pair::new();

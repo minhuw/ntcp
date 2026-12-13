@@ -308,7 +308,7 @@ fn serve(mut w: Worker, a: &Args) -> RpcReport {
         let outcome = run_exchange(&mut net, a.server, a.duration, w.connections, w.index, &mut report);
         w.finished.mark();
         serve_others(&mut net, &w.finished);
-        report.counters = net.counters();
+        report.counters = net.stack_counters();
         outcome
     })() {
         report.errors.push(e);

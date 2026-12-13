@@ -211,7 +211,27 @@ impl<T: Copy, const N: usize> SmallBuf<T, N> {
     fn last_mut(&mut self) -> Option<&mut T> { self.as_mut_slice().last_mut() }
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct TxCopyRefusals {
+    pub head_room: TxCopied,
+    pub segment_limit: TxCopied,
+    pub not_dma_backed: TxCopied,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct TxCopied {
+    pub packets: u64,
+    pub bytes: u64,
+}
+
+#[derive(Clone, Copy)]
+struct Refused {
+    header_fits_head: bool,
+    seg_limit_ok: bool,
+}
+
 unsafe extern "C" {
+    fn ntcp_dpdk_shim_build_info() -> *const c_char;
     fn ntcp_dpdk_tso_check(port: u16, queue: u16, pool: *mut c_void, config: *mut TsoConfig) -> i32;
     fn ntcp_dpdk_get_mtu(port: u16, mtu: *mut u16) -> i32;
     fn ntcp_dpdk_port_driver(port: u16, name: *mut c_char, capacity: usize) -> i32;
@@ -328,6 +348,7 @@ pub struct Dpdk {
     fast_path_flow_marks_disabled: bool,
     tx_nombuf: u64,
     tx_external: u64,
+    tx_copy_refusals: TxCopyRefusals,
     tx_out: NonNull<AtomicU64>,
     frames_taken: u64,
     frames: NonNull<RxFrameCount>,
@@ -401,7 +422,8 @@ impl Dpdk {
             rx_lro: false, last_rx_rss_hash: None, rx_rss_toeplitz_key: None,
             tx_checksum: false, tx_ipv4_checksum: false, fast_free_tx: false,
             fast_path_flow_marks: HashMap::new(), next_fast_path_flow_mark_handle: 1,
-            fast_path_flow_marks_disabled: false, tx_nombuf: 0, tx_external: 0, tx_out,
+            fast_path_flow_marks_disabled: false, tx_nombuf: 0, tx_external: 0,
+            tx_copy_refusals: TxCopyRefusals::default(), tx_out,
             frames_taken: 0, frames: NonNull::from(Box::leak(Box::new(RxFrameCount::new()))),
             frame_truesize, pool_room, tx_copybreak: DEFAULT_TX_COPYBREAK, rx_frame_budget: None,
             _local: PhantomData,
@@ -409,6 +431,7 @@ impl Dpdk {
     }
 
     pub fn tx_external(&self) -> u64 { self.tx_external }
+    pub fn tx_copy_refusals(&self) -> TxCopyRefusals { self.tx_copy_refusals }
     pub fn tx_nombuf(&self) -> u64 { self.tx_nombuf }
     fn tx_out(&self) -> u64 { unsafe { self.tx_out.as_ref() }.load(Ordering::Relaxed).saturating_sub(1) }
     pub fn tx_bursts(&self) -> u64 { self.tx_stage.stats.bursts }
@@ -682,7 +705,22 @@ impl Dpdk {
         })
     }
 
-    fn transmit_external_packet(&mut self, packet: &TxPacket<'_>, total_len: usize, offload: &TxOffload, max_descriptors: u16, limit: u16) -> Option<i32> {
+    #[cold]
+    #[inline(never)]
+    fn copied_refused(&mut self, refused: Refused, payload_len: usize) {
+        let r = &mut self.tx_copy_refusals;
+        let slot = if !refused.header_fits_head {
+            &mut r.head_room
+        } else if !refused.seg_limit_ok {
+            &mut r.segment_limit
+        } else {
+            &mut r.not_dma_backed
+        };
+        slot.packets += 1;
+        slot.bytes += payload_len as u64;
+    }
+
+    fn transmit_external_packet(&mut self, packet: &TxPacket<'_>, total_len: usize, offload: &TxOffload, max_descriptors: u16, limit: u16) -> Result<i32, Refused> {
         let mut merged = SmallBuf::<MergedPart<'_>, INLINE_PARTS>::new();
         for &part in packet.payload {
             if part.is_empty() { continue; }
@@ -705,15 +743,19 @@ impl Dpdk {
         let min_hdr = if offload.mss != 0 { 14 + usize::from(offload.l3) + usize::from(offload.l4) }
             else if offload.tcp_csum != 0 { 14 + usize::from(offload.l3) + 20 }
             else if offload.ipv4_csum != 0 { 14 + usize::from(offload.l3) } else { 1 };
-        let ok = !packet.header.is_empty() && packet.header.len() <= usize::from(self.pool_room)
-            && packet.header.len() >= min_hdr && total_segs <= usize::from(limit)
-            && (max_descriptors == 0 || total_segs <= usize::from(max_descriptors))
-            && payload_segs > 0
+        let header_fits_head = !packet.header.is_empty()
+            && packet.header.len() <= usize::from(self.pool_room)
+            && packet.header.len() >= min_hdr;
+        let seg_limit_ok = total_segs <= usize::from(limit)
+            && (max_descriptors == 0 || total_segs <= usize::from(max_descriptors));
+        let all_dma_backed = payload_segs > 0
             && merged_slice.iter().all(|p| match p {
                 MergedPart::Chunk { chunk, .. } => core::ptr::eq(chunk.vtable(), &chunk::DPDK_CHUNK_VTABLE),
                 MergedPart::Shared(s) => s.payload().storage::<DpdkBuffer>().is_some(),
             });
-        if !ok { return None; }
+        if !(header_fits_head && seg_limit_ok && all_dma_backed) {
+            return Err(Refused { header_fits_head, seg_limit_ok });
+        }
         let mut ext_parts = SmallBuf::<ExtPart, INLINE_PARTS>::new();
         for &part in merged_slice {
             match part {
@@ -738,7 +780,7 @@ impl Dpdk {
             }
         }
         let ext_slice = ext_parts.as_slice();
-        Some(unsafe {
+        Ok(unsafe {
             ntcp_dpdk_packet_transmit_ext(
                 self.port, self.tx_queue, &mut self.tx_stage, self.pool.as_ptr(),
                 packet.header.as_ptr(), packet.header.len() as u16,
@@ -846,7 +888,9 @@ impl PacketIo for Dpdk {
         Some(w)
     }
 
-    fn device_counters(&self) -> DeviceCounters { DeviceCounters { tx_nombuf: self.tx_nombuf, ..Default::default() } }
+    fn device_counters(&self) -> io::Result<DeviceCounters> {
+        Ok(DeviceCounters { tx_nombuf: self.tx_nombuf, ..Default::default() })
+    }
 
     fn local_ip_mtu(&self) -> io::Result<Option<u32>> {
         let mut mtu = 0;
@@ -984,9 +1028,14 @@ impl PacketIo for Dpdk {
 
         let external = self.shared_limit
             .filter(|_| total_len - packet.header.len() > self.tx_copybreak)
-            .and_then(|limit| self.transmit_external_packet(packet, total_len, &offload, max_descriptors, limit));
+            .map(|limit| self.transmit_external_packet(packet, total_len, &offload, max_descriptors, limit));
         let res = match external {
-            Some(r) => { if r == 1 { self.tx_external += 1; } r }
+            Some(Ok(r)) => { if r == 1 { self.tx_external += 1; } r }
+            Some(Err(refused)) => {
+                let r = self.transmit_copied_packet(packet, &offload, max_descriptors);
+                if r == 1 { self.copied_refused(refused, total_len - packet.header.len()); }
+                r
+            }
             None => self.transmit_copied_packet(packet, &offload, max_descriptors),
         };
         self.map_tx_outcome(res)
@@ -1119,6 +1168,12 @@ impl PacketIo for Dpdk {
             unsafe { ntcp_dpdk_flow_destroy(self.port, flow.as_ptr()); }
         }
     }
+}
+
+pub(crate) fn shim_build_info() -> &'static str {
+    let ptr = unsafe { ntcp_dpdk_shim_build_info() };
+    assert!(!ptr.is_null(), "ntcp_dpdk_shim_build_info returned null");
+    unsafe { CStr::from_ptr(ptr) }.to_str().expect("ntcp_dpdk_shim_build_info must be valid UTF-8")
 }
 
 #[cfg(all(test, feature = "test-pmd"))]

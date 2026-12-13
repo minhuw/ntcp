@@ -23,7 +23,7 @@ use crate::{
         OP_CONFIG_VSI_QUEUES, OP_DISABLE_QUEUES, OP_DISABLE_QUEUES_V2, OP_ENABLE_QUEUES,
         OP_GET_SUPPORTED_RXDIDS, OP_GET_VF_RESOURCES, OP_REQUEST_QUEUES,
         PF_EVENT_SEVERITY_CERTAIN_DOOM, PTP_CAP_READ_PHC, PTP_CAP_RX_TSTAMP, PfEvent, PhcRegs,
-        PtpCaps, VF_LARGE_NUM_QPAIRS, VF_OFFLOAD_ADV_RSS_PF,
+        PtpCaps, STATUS_ERR_NOT_SUPPORTED, VF_LARGE_NUM_QPAIRS, VF_OFFLOAD_ADV_RSS_PF,
         mock_pf::{MockPf, MockPfConfig},
     },
 };
@@ -547,7 +547,7 @@ fn e2e_tso_zero_copy_chunk_bulk_transfer() {
     let (cconn, sconn) = establish(&mut client, &mut cs, &mut server, &mut ss, 9090, &mut now, false);
     let payload = pattern(512 * 1024, 7);
     let (received, _) = stream_counted(&mut client, &mut cs, &mut server, &mut ss, cconn, sconn, &payload, &mut now, 0);
-    assert!(received == payload && client.counters().segmented > 0);
+    assert!(received == payload && client.stack_counters().segmented > 0);
     assert!(cs.stats.tso_aggregates > 0 && cs.stats.tso_segments > cs.stats.tso_aggregates);
     assert!(cs.stats.max_data_desc_len <= 16_320 && cs.stats.max_descs_per_packet <= 8);
     let cio = client.backend();
@@ -616,6 +616,9 @@ fn e2e_e810_port_boot_flex22_fdir_mark_to_ntcp() {
     let reta: Vec<u16> = (0..64).map(|i| (i % 2) as u16 ^ 1).collect();
     port.set_rss_reta(&reta).unwrap();
     assert!(port.rss().unwrap().reta == reta && pf.st().last_rss_lut[0] == 1 && port.device_counters().unwrap().rx_missed == 17);
+    pf.st().cfg.stats_error = Some(STATUS_ERR_NOT_SUPPORTED);
+    assert_eq!(port.device_counters().unwrap_err().kind(), io::ErrorKind::Unsupported);
+    pf.st().cfg.stats_error = None;
 
     let flow = port.flow_tcp_4tuple(CLIENT_IP, SERVER_IP, 4000, 9443, 0, Some(77)).unwrap();
     assert_eq!(pf.st().fdir.len(), 1);

@@ -1046,11 +1046,19 @@ impl DiscoveryState {
             || (!self.disabled && self.info.current_mtu < self.info.search_high && self.info.search_low < self.info.search_high)
     }
 
-    pub(crate) fn observe_fast_progress(&mut self, ack: Seq, max_sent_ip_len: u32, max_acked_ip_len: u32, now: Instant) {
+    pub(crate) fn observe_fast_progress(
+        &mut self,
+        ack: Seq,
+        tx_acked_delta: u64,
+        max_sent_ip_len: u32,
+        max_acked_ip_len: u32,
+        now: Instant,
+    ) {
         if max_sent_ip_len != 0 { self.max_sent = self.max_sent.max(max_sent_ip_len); }
         let mut acked = max_acked_ip_len;
+        let crossed = tx_acked_delta >= (1u64 << 30);
         for entry in &mut self.sent {
-            if let Some(pkt) = entry && ack.at_or_after(pkt.end) {
+            if let Some(pkt) = entry && (crossed || ack.at_or_after(pkt.end)) {
                 if !pkt.ambiguous && pkt.proven && pkt.policy == self.policy { acked = acked.max(pkt.size); }
                 *entry = None;
             }

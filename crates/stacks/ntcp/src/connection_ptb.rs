@@ -455,6 +455,27 @@ impl Connection {
         }
     }
 
+    pub(super) fn ptb_retire_fast_ack(&mut self, ack: Seq, crossed_half_space: bool) {
+        if self
+            .cold
+            .ptb
+            .rto_flight_end
+            .is_some_and(|end| crossed_half_space || ack.at_or_after(end))
+        {
+            self.cold.ptb.rto_flight_end = None;
+        }
+        if self.cold.ptb.pending == 0
+            && self.cold.ptb.copies == 0
+            && self.cold.ptb.span.is_none()
+            && !self.cold.ptb.fin_pending
+            && self.cold.ptb.rto_flight_end.is_none()
+            && !self.cold.ptb.restart
+            && self.cold.send_ptb_charged == 0
+        {
+            self.ptb_active = false;
+        }
+    }
+
     pub(super) fn ptb_sack_candidates(&self, blocks: &[Option<(u32, u32)>; 4]) -> [Option<(Seq, Seq)>; 4] {
         let mut hulls = [None; 4];
         let Some((low, high)) = self.cold.ptb.span else {

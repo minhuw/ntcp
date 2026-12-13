@@ -616,7 +616,7 @@ impl<D: IavfDevice> HostedQueue<D> {
     pub fn clock(&self) -> Option<ClockDescriptor> { self.port.clock }
     pub fn read_clock(&self) -> io::Result<u64> { self.port.read_clock() }
     pub fn reset_detected(&self) -> bool { self.port.reset_detected() }
-    pub fn device_counters(&self) -> DeviceCounters { self.io.device_counters() }
+    pub fn device_counters(&self) -> io::Result<DeviceCounters> { self.io.device_counters() }
     pub fn tx_queue_stats(&self) -> &TxQueueStats { self.io.tx_queue_stats() }
     pub fn rx_queue_stats(&self) -> &RxQueueStats { self.io.rx_queue_stats() }
     pub fn set_in_place_tx(&mut self, enabled: bool) { self.io.set_in_place_tx(enabled); }

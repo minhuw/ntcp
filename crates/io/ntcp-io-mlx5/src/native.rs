@@ -673,7 +673,7 @@ impl PacketIo for Mlx5 {
     #[inline] fn layer(&self) -> PacketLayer { PacketLayer::Ethernet }
     #[inline] fn local_ip_mtu(&self) -> io::Result<Option<u32>> { Ok(Some(self.local_ip_mtu)) }
     #[inline] fn max_packet_len(&self) -> Option<usize> { Some(MAX_PACKET_LEN) }
-    #[inline] fn device_counters(&self) -> DeviceCounters { DeviceCounters { tx_nombuf: self.sq.stats.tx_nombuf, ..Default::default() } }
+    #[inline] fn device_counters(&self) -> io::Result<DeviceCounters> { Err(crate::unsupported_device_counters()) }
     #[inline] fn tx_completion(&self) -> TxCompletion { TxCompletion::Counter }
     #[inline] fn tx_submissions_completed(&self) -> u64 { self.sq.submissions_completed() }
     fn reclaim_transmit(&mut self, budget: usize) -> io::Result<usize> { self.reclaim_tx_bounded(budget) }
@@ -1264,5 +1264,9 @@ mod tests {
             Err(TransmitError::Unsupported)
         ));
         assert_eq!(io.tx_nombuf(), 0);
+        assert_eq!(io.device_counters().unwrap_err().kind(), io::ErrorKind::Unsupported);
+        while io.transmit(&[0x44u8; 64]).unwrap() == TxOutcome::Submitted {}
+        assert_eq!(io.tx_nombuf(), 1);
+        assert_eq!(io.device_counters().unwrap_err().kind(), io::ErrorKind::Unsupported);
     }
 }

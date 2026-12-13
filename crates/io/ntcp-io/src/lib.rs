@@ -547,10 +547,16 @@ pub trait PacketIo {
         }
     }
 
-    // Read on demand, never on the packet path: a backend may ask its device
-    // (DPDK rte_eth_stats_get, which mlx5 serves with a system call).
-    fn device_counters(&self) -> DeviceCounters {
-        DeviceCounters::default()
+    /// Read on demand, never on the packet path: a backend may ask its device
+    /// (DPDK `rte_eth_stats_get`, which mlx5 serves with a system call).
+    /// Returns an error when querying the device fails rather than fabricating
+    /// zeros. Backends without device counters inherit
+    /// `Err(io::ErrorKind::Unsupported)` rather than silently returning zeros.
+    fn device_counters(&self) -> io::Result<DeviceCounters> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "device counters unsupported by backend",
+        ))
     }
 
     /// Finish this queue's RX poll interval and begin the next. Ordinary
@@ -1048,7 +1054,7 @@ macro_rules! delegate_packet_io {
         $(#[$meta])*
         impl $(<$($gen $(: $bound)?),*>)? $crate::PacketIo for $ty {
             $crate::__delegate_packet_io_core!($field);
-            fn device_counters(&self) -> $crate::DeviceCounters { self.$field.device_counters() }
+            fn device_counters(&self) -> ::std::io::Result<$crate::DeviceCounters> { self.$field.device_counters() }
             fn install_fast_path_flow_mark(&mut self, local_ip: ::std::net::Ipv4Addr, remote_ip: ::std::net::Ipv4Addr, local_port: u16, remote_port: u16, mark: u32) -> ::core::option::Option<u64> {
                 self.$field.install_fast_path_flow_mark(local_ip, remote_ip, local_port, remote_port, mark)
             }
@@ -1059,7 +1065,7 @@ macro_rules! delegate_packet_io {
         $(#[$meta])*
         impl $(<$($gen $(: $bound)?),*>)? $crate::PacketIo for $ty {
             $crate::__delegate_packet_io_core!($field);
-            fn device_counters(&self) -> $crate::DeviceCounters { self.$field.device_counters() }
+            fn device_counters(&self) -> ::std::io::Result<$crate::DeviceCounters> { self.$field.device_counters() }
             $($flow_items)*
         }
     };
@@ -1086,6 +1092,7 @@ mod tests {
             fn transmit(&mut self, _: &[u8]) -> io::Result<TxOutcome> { Ok(TxOutcome::Submitted) }
         }
         let mut io = Plain;
+        assert_eq!(io.device_counters().unwrap_err().kind(), io::ErrorKind::Unsupported);
         assert!(io.last_rx_rss_hash().is_none() && io.rx_rss_toeplitz_key().is_none() && !io.rx_lro_enabled() && !io.fast_path_in_place_tx_supported());
         assert!(matches!(io.transmit_fast_path_in_place_staged(64, FastPathTxFlags::default(), |_| unreachable!()), Err(TransmitError::Unsupported)));
         let dyn_io: &dyn PacketIo = &io;

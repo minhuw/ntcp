@@ -13,7 +13,7 @@ pub(crate) mod native;
 pub(crate) mod prm;
 pub(crate) mod ring;
 #[cfg(any(feature = "native", test))]
-#[cfg_attr(not(feature = "native"), allow(dead_code))]
+#[allow(dead_code)]
 pub(crate) mod sysfs;
 pub(crate) mod wqe;
 
@@ -29,10 +29,19 @@ pub use ntcp_io::{
     bracketed_reading,
 };
 pub use prm::{HcaCapabilities, PrmError};
+#[cfg(any(feature = "native", test))]
+pub use dr::DrTableKind;
 #[cfg(feature = "native")]
 pub use host::{Flow, HostedQueue, Port, QueueHandle};
 
 use std::io;
+
+pub(crate) fn unsupported_device_counters() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::Unsupported,
+        "mlx5 DevX RQ hardware drop counters (q_counter) are not wired yet",
+    )
+}
 
 pub const MAX_PACKET_LEN: usize = 65_535;
 pub const DEFAULT_TX_INLINE_MAX: u16 = 256;

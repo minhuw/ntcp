@@ -238,7 +238,7 @@ pub struct EthtoolStatsReader {
     netdev_name: String,
     ifr_name: [c_char; libc::IFNAMSIZ],
     sysfs_rx_missed_path: PathBuf,
-    sock: Option<OwnedFd>,
+    sock: Result<OwnedFd, Option<i32>>,
     cache: Mutex<EthtoolCache>,
 }
 
@@ -246,7 +246,7 @@ impl std::fmt::Debug for EthtoolStatsReader {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("EthtoolStatsReader")
             .field("netdev_name", &self.netdev_name)
-            .field("has_socket", &self.sock.is_some())
+            .field("has_socket", &self.sock.is_ok())
             .finish()
     }
 }
@@ -263,18 +263,20 @@ impl EthtoolStatsReader {
         let sock = if valid {
             for (dst, &src) in ifr_name.iter_mut().zip(netdev_name.as_bytes()) { *dst = src as c_char; }
             let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
-            (fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(fd) })
+            if fd >= 0 { Ok(unsafe { OwnedFd::from_raw_fd(fd) }) } else { Err(io::Error::last_os_error().raw_os_error()) }
         } else {
-            None
+            Err(None)
         };
         let sysfs_rx_missed_path = sysfs_root.join("class/net").join(&netdev_name).join("statistics/rx_missed_errors");
         Self { netdev_name, ifr_name, sysfs_rx_missed_path, sock, cache: Mutex::new(EthtoolCache::default()) }
     }
 
     pub fn query_ethtool(&self) -> io::Result<EthtoolStatsSnapshot> {
-        let fd = self.sock.as_ref().ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidInput, format!("no ioctl socket for {:?}", self.netdev_name))
-        })?.as_raw_fd();
+        let fd = match &self.sock {
+            Ok(sock) => sock.as_raw_fd(),
+            Err(Some(errno)) => return Err(io::Error::from_raw_os_error(*errno)),
+            Err(None) => return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("invalid netdev name {:?}", self.netdev_name))),
+        };
         let mut cache = lock_unpoisoned(&self.cache);
 
         let n_stats = self.query_stat_count(fd)?;
@@ -301,13 +303,16 @@ impl EthtoolStatsReader {
         Ok(extract_ethtool_stats(&cache.stats_buf[1..1 + valid_n], cache.indices))
     }
 
-    pub fn read_rx_missed(&self) -> u64 {
-        self.query_ethtool().ok().and_then(|s| s.rx_missed())
-            .unwrap_or_else(|| read_parsed::<u64>(&self.sysfs_rx_missed_path).unwrap_or(0))
+    pub fn read_rx_missed(&self) -> io::Result<u64> {
+        resolve_rx_missed(self.query_ethtool(), &self.sysfs_rx_missed_path)
     }
 
-    pub fn device_counters_with_rx_nombuf(&self, rx_nombuf: u64) -> DeviceCounters {
-        DeviceCounters { rx_nombuf, rx_missed: self.read_rx_missed(), tx_nombuf: 0 }
+    pub fn device_counters(&self) -> io::Result<DeviceCounters> {
+        self.device_counters_with_rx_nombuf(0)
+    }
+
+    pub fn device_counters_with_rx_nombuf(&self, rx_nombuf: u64) -> io::Result<DeviceCounters> {
+        Ok(DeviceCounters { rx_nombuf, rx_missed: self.read_rx_missed()?, tx_nombuf: 0 })
     }
 
     fn query_stat_count(&self, fd: i32) -> io::Result<usize> {
@@ -333,6 +338,22 @@ impl EthtoolStatsReader {
             return Err(io::Error::last_os_error());
         }
         Ok(())
+    }
+}
+
+fn is_ethtool_unsupported(err: &io::Error) -> bool {
+    err.kind() == io::ErrorKind::Unsupported
+        || matches!(err.raw_os_error(), Some(libc::EOPNOTSUPP | libc::ENOSYS))
+}
+
+fn resolve_rx_missed(ethtool: io::Result<EthtoolStatsSnapshot>, sysfs_path: &Path) -> io::Result<u64> {
+    match ethtool {
+        Ok(snap) => match snap.rx_missed() {
+            Some(val) => Ok(val),
+            None => read_parsed::<u64>(sysfs_path),
+        },
+        Err(err) if is_ethtool_unsupported(&err) => read_parsed::<u64>(sysfs_path),
+        Err(err) => Err(err),
     }
 }
 
@@ -400,12 +421,28 @@ mod tests {
         assert_eq!(resolve_device_under(&root, "../etc").unwrap_err().kind(), io::ErrorKind::InvalidInput);
         assert_eq!(resolve_device_under(&root, "").unwrap_err().kind(), io::ErrorKind::InvalidInput);
 
-        let fake_stats = root.join("class/net/ntcp_fake0/statistics");
-        fs::create_dir_all(&fake_stats).unwrap();
-        fs::write(fake_stats.join("rx_missed_errors"), "4242\n").unwrap();
-        let reader = EthtoolStatsReader::new_with_sysfs_root("ntcp_fake0", &root);
-        assert_eq!(reader.device_counters_with_rx_nombuf(7), DeviceCounters { rx_nombuf: 7, rx_missed: 4242, tx_nombuf: 0 });
-        assert_eq!(EthtoolStatsReader::new_with_sysfs_root("nonexistent_if0", &root).device_counters_with_rx_nombuf(0), DeviceCounters::default());
+        let lo_stats = root.join("class/net/lo/statistics");
+        fs::create_dir_all(&lo_stats).unwrap();
+        fs::write(lo_stats.join("rx_missed_errors"), "4242\n").unwrap();
+        let reader = EthtoolStatsReader::new_with_sysfs_root("lo", &root);
+        assert_eq!(reader.device_counters_with_rx_nombuf(7).unwrap(), DeviceCounters { rx_nombuf: 7, rx_missed: 4242, tx_nombuf: 0 });
+        let err = EthtoolStatsReader::new_with_sysfs_root("nonexistent_if0", &root).device_counters().unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::ENODEV), "{err}");
+
+        let sysfs_path = lo_stats.join("rx_missed_errors");
+        let missing_path = root.join("class/net/missing/statistics/rx_missed_errors");
+        let snap = EthtoolStatsSnapshot { rx_out_of_buffer: Some(11), rx_missed_errors: Some(22), ..Default::default() };
+        assert_eq!(resolve_rx_missed(Ok(snap), &missing_path).unwrap(), 11);
+        assert_eq!(resolve_rx_missed(Ok(EthtoolStatsSnapshot::default()), &sysfs_path).unwrap(), 4242);
+        assert_eq!(resolve_rx_missed(Ok(EthtoolStatsSnapshot::default()), &missing_path).unwrap_err().kind(), io::ErrorKind::NotFound);
+        for errno in [libc::EOPNOTSUPP, libc::ENOSYS] {
+            assert_eq!(resolve_rx_missed(Err(io::Error::from_raw_os_error(errno)), &sysfs_path).unwrap(), 4242);
+            assert_eq!(resolve_rx_missed(Err(io::Error::from_raw_os_error(errno)), &missing_path).unwrap_err().kind(), io::ErrorKind::NotFound);
+        }
+        for errno in [libc::EIO, libc::EPERM, libc::ENODEV, libc::EINVAL] {
+            assert_eq!(resolve_rx_missed(Err(io::Error::from_raw_os_error(errno)), &sysfs_path).unwrap_err().raw_os_error(), Some(errno));
+        }
+        assert_eq!(EthtoolStatsReader::new_with_sysfs_root("", &root).device_counters().unwrap_err().kind(), io::ErrorKind::InvalidInput);
         let _ = fs::remove_dir_all(&root);
     }
 

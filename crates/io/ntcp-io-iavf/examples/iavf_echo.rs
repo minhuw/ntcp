@@ -323,7 +323,7 @@ fn run(args: Args) -> Result<(), String> {
     println!("METRIC tx_fast_wire_packets={fast_wire}");
     match port.device_counters() {
         Ok(c) => { println!("METRIC rx_missed={}", c.rx_missed); println!("METRIC rx_nombuf={}", c.rx_nombuf); }
-        Err(err) => eprintln!("iavf_echo: device_counters failed: {err}"),
+        Err(err) => { eprintln!("iavf_echo: device_counters failed: {err}"); errors.push(format!("device_counters: {err}")); }
     }
     println!("METRIC tx_nombuf={tx_nombuf}");
 

@@ -32,9 +32,9 @@ fn a_closed_connections_tuple_is_taken_until_its_time_wait_ends() {
     pair.client.close(client).unwrap(); drain_steps(&mut pair, 4);
     assert!(matches!(pair.server.try_read(server, &mut [0; 8]), Ok(ReadOutcome::Eof)));
     pair.server.close(server).unwrap();
-    for _ in 0..100 { pair.step_draining(); if pair.client.counters().time_wait_connections == 1 { break; } }
+    for _ in 0..100 { pair.step_draining(); if pair.client.stack_counters().time_wait_connections == 1 { break; } }
     drain_steps(&mut pair, 4);
-    assert!(pair.client.counters().time_wait_connections == 1 && matches!(pair.client.connection_info(client), Err(Error::InvalidHandle)));
+    assert!(pair.client.stack_counters().time_wait_connections == 1 && matches!(pair.client.connection_info(client), Err(Error::InvalidHandle)));
     assert!(in_use(pair.client.connect_from(pair.server_addr, Some(40000))) && matches!(pair.client.connect(pair.server_addr), Err(Error::AddressNotAvailable)));
 
     let other = SocketAddr::new(pair.server_addr.ip(), PORT + 1);
@@ -45,8 +45,8 @@ fn a_closed_connections_tuple_is_taken_until_its_time_wait_ends() {
     pair.client.abort(elsewhere).unwrap(); drain_steps(&mut pair, 4);
     let (tw, bound) = { let c = pair.client.config(); let t = c.tcp.connection.time_wait_us; (t, c.tcp.timer_wheel_geometry().unwrap().lateness_bound(t)) };
     pair.now += tw;
-    for _ in 0..100 + bound / MS { pair.step_draining(); if pair.client.counters().time_wait_connections == 0 { break; } }
-    assert_eq!(pair.client.counters().time_wait_connections, 0);
+    for _ in 0..100 + bound / MS { pair.step_draining(); if pair.client.stack_counters().time_wait_connections == 0 { break; } }
+    assert_eq!(pair.client.stack_counters().time_wait_connections, 0);
     let next = pair.client.connect(pair.server_addr).unwrap();
     assert_eq!(local_port(&pair.client, next), 40000);
     pair.accept();
@@ -153,13 +153,13 @@ fn a_full_table_takes_again_only_the_slots_freed_and_isolates_handles() {
 #[test]
 fn server_closed_connections_scale_into_time_wait_and_overflow_past_limit() {
     let mut pair = pair_with(40000..=50000, 50000..=50000, None);
-    for n in 1..=32 { close_server_first(&mut pair); assert_eq!(pair.server.counters().time_wait_connections, n); }
+    for n in 1..=32 { close_server_first(&mut pair); assert_eq!(pair.server.stack_counters().time_wait_connections, n); }
     assert!(pair.now < pair.server.config().tcp.connection.time_wait_us);
 
     let mut pair = pair_with(40000..=40100, 50000..=50000, Some(2));
     for n in 1..=4usize {
         close_server_first(&mut pair);
-        let c = pair.server.counters();
+        let c = pair.server.stack_counters();
         assert_eq!((c.time_wait_connections, c.time_wait_overflows), (n.min(2), n.saturating_sub(2) as u64));
     }
 }
@@ -207,10 +207,10 @@ fn each_destination_starts_at_its_own_secret_offset_and_proxy_shares_ports() {
             for (i, &id) in servers.iter().enumerate() {
                 if !closed[i] && matches!(pair.server.try_read(id, &mut [0; 8]), Ok(ReadOutcome::Eof)) { pair.server.close(id).unwrap(); closed[i] = true; }
             }
-            if pair.client.counters().time_wait_connections == opened + BATCH && clients.iter().all(|&id| pair.client.connection_info(id).is_err()) { break; }
+            if pair.client.stack_counters().time_wait_connections == opened + BATCH && clients.iter().all(|&id| pair.client.connection_info(id).is_err()) { break; }
         }
         opened += BATCH;
-        assert_eq!(pair.client.counters().time_wait_connections, opened);
+        assert_eq!(pair.client.stack_counters().time_wait_connections, opened);
     }
-    assert!(pair.now < pair.client.config().tcp.connection.time_wait_us && pair.client.counters().time_wait_overflows == 0 && used_ports.len() <= 64 && used_ports.len() < RECORDS);
+    assert!(pair.now < pair.client.config().tcp.connection.time_wait_us && pair.client.stack_counters().time_wait_overflows == 0 && used_ports.len() <= 64 && used_ports.len() < RECORDS);
 }

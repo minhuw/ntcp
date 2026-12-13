@@ -15,6 +15,7 @@ use ntcp_native::{
 };
 use std::{
     collections::{HashMap, VecDeque},
+    io,
     net::IpAddr,
     process::ExitCode,
     sync::{Arc, atomic::Ordering},
@@ -282,13 +283,23 @@ fn run(args: Args) -> Result<(), String> {
         if let Some(err) = rep.error { errors.push(err); }
     }
 
-    let dc = port.device_counters();
     println!("METRIC accepted={accepted}");
     println!("METRIC bytes_echoed={echoed}");
     println!("METRIC tx_fast_writes={fast_writes}");
     println!("METRIC tx_fast_wire_packets={fast_wire}");
-    println!("METRIC rx_missed={}", dc.rx_missed);
-    println!("METRIC rx_nombuf={}", dc.rx_nombuf);
+    match port.device_counters() {
+        Ok(dc) => {
+            println!("METRIC rx_missed={}", dc.rx_missed);
+            println!("METRIC rx_nombuf={}", dc.rx_nombuf);
+        }
+        Err(err) if err.kind() == io::ErrorKind::Unsupported => {
+            eprintln!("mlx5_echo: device_counters unread (unsupported: {err})");
+        }
+        Err(err) => {
+            eprintln!("mlx5_echo: device_counters failed: {err}");
+            errors.push(format!("device_counters: {err}"));
+        }
+    }
     println!("METRIC tx_nombuf={tx_nombuf}");
 
     drop((flows, port));

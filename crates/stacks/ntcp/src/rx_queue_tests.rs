@@ -344,11 +344,13 @@ fn wraps_trims_overlaps_and_reuses_read_credit() {
 //# in which it occurs.
 fn pending_fin_waits_for_gap_and_only_consumes_once() {
     let (mut r, mut out) = (Window::new(Seq(u32::MAX - 1), 8), [0; 8]);
+    assert!(r.can_reset_start());
     let p = r.insert(Seq(0), b"cd", true);
     assert!(p.new_bytes == 2 && p.out_of_order && !p.fin && !p.advanced && r.fin_sequence == Some(Seq(2)));
+    assert!(r.has_fin() && !r.can_reset_start() && !r.eof());
     assert!(!r.insert(Seq(2), b"", true).fin && r.insert(Seq(2), b"ignored", false).new_bytes == 0);
     let c = r.insert(Seq(u32::MAX - 1), b"abXXtail", false);
-    assert!(c.new_bytes == 2 && c.advanced && c.fin && !c.out_of_order && r.next() == Seq(3) && r.eof());
+    assert!(c.new_bytes == 2 && c.advanced && c.fin && !c.out_of_order && r.next() == Seq(3) && r.eof() && r.has_fin() && !r.can_reset_start());
     let dup = r.insert(Seq(2), b"", true);
     assert!(dup.out_of_order);
     //= https://www.rfc-editor.org/rfc/rfc9293#section-3.4

@@ -1,0 +1,67 @@
+diff --git a/drivers/net/mlx5/linux/mlx5_ethdev_os.c b/drivers/net/mlx5/linux/mlx5_ethdev_os.c
+--- a/drivers/net/mlx5/linux/mlx5_ethdev_os.c
++++ b/drivers/net/mlx5/linux/mlx5_ethdev_os.c
+@@ -1419,12 +1419,22 @@ mlx5_os_read_dev_counters(struct rte_eth_dev *dev, bool bond_master, uint64_t *s
+ 	for (i = xstats_ctrl->dev_cnt_start; i < xstats_ctrl->mlx5_stats_n; i++) {
+ 		if (!xstats_ctrl->info[i].dev)
+ 			continue;
+-		/* return last xstats counter if fail to read. */
+-		if (mlx5_os_read_dev_stat(priv, xstats_ctrl->info[i].ctr_name,
+-					  &stats[i]) == 0)
++		int err = mlx5_os_read_dev_stat(priv, xstats_ctrl->info[i].ctr_name,
++						&stats[i]);
++
++		if (err == 0) {
+ 			xstats_ctrl->xstats[i] = stats[i];
+-		else
++		} else if (strcmp(xstats_ctrl->info[i].ctr_name,
++				  "out_of_buffer") == 0) {
++			/* rx_out_of_buffer: a failed read fails, never the last value. */
++			DRV_LOG(ERR, "port %u cannot read out_of_buffer",
++				dev->data->port_id);
++			rte_errno = err < 0 ? -err : EIO;
++			return -rte_errno;
++		} else {
++			/* return last xstats counter if fail to read. */
+ 			stats[i] = xstats_ctrl->xstats[i];
++		}
+ 	}
+ 	return ret;
+ }
+diff --git a/drivers/net/mlx5/mlx5_stats.c b/drivers/net/mlx5/mlx5_stats.c
+--- a/drivers/net/mlx5/mlx5_stats.c
++++ b/drivers/net/mlx5/mlx5_stats.c
+@@ -276,7 +276,11 @@ mlx5_stats_get(struct rte_eth_dev *dev, struct rte_eth_stats *stats)
+ 		tmp.imissed |= (wrap_n) << 32;
+ 		stats_ctrl->imissed = tmp.imissed;
+ 	} else {
+-		tmp.imissed = stats_ctrl->imissed;
++		/* A failed read must fail, not report the cached imissed. */
++		DRV_LOG(ERR, "port %u cannot read out_of_buffer (imissed)",
++			dev->data->port_id);
++		rte_errno = ret < 0 ? -ret : EIO;
++		return -rte_errno;
+ 	}
+ #ifndef MLX5_PMD_SOFT_COUNTERS
+ 	/* FIXME: retrieve and add hardware counters. */
+diff --git a/drivers/net/mlx5/mlx5_trigger.c b/drivers/net/mlx5/mlx5_trigger.c
+--- a/drivers/net/mlx5/mlx5_trigger.c
++++ b/drivers/net/mlx5/mlx5_trigger.c
+@@ -1249,6 +1249,17 @@ mlx5_dev_start(struct rte_eth_dev *dev)
+ 	int fine_inline;
+ 
+ 	DRV_LOG(DEBUG, "port %u starting device", dev->data->port_id);
++	/*
++	 * Without the DevX queue counter, out_of_buffer (imissed) is read
++	 * from the kernel's sysfs hw_counters, or reads 0 when that is
++	 * missing; refuse to start rather than report either.
++	 */
++	if (priv->q_counters == NULL) {
++		DRV_LOG(ERR, "port %u: mlx5: no DevX q-counter for out_of_buffer; "
++			"refusing a silent sysfs imissed", dev->data->port_id);
++		rte_errno = ENOTSUP;
++		return -rte_errno;
++	}
+ #ifdef HAVE_MLX5_HWS_SUPPORT
+ 	if (priv->sh->config.dv_flow_en == 2) {
+ 		struct rte_flow_error error = { 0, };

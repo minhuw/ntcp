@@ -28,7 +28,7 @@ pub use ntcp::{
 pub use ntcp_host::{IcmpOutputCounters, IcmpRateLimits, ReassemblyCounters};
 pub use fast_path::{
     FAST_PATH_RETX_SLOT_BYTES, FAST_PATH_RETX_SLOTS, FAST_PATH_TX_AUTO_FLUSH_THRESHOLD,
-    FastPathStats,
+    FastPathConnState, FastPathStats,
 };
 pub use shared::{SharedNeighborLimits, SharedNeighbors};
 pub use types::*;
@@ -1179,19 +1179,25 @@ impl<P: PacketIo> Network<P> {
             ..self.counters
         }
     }
-    /// Backend device counters (`PacketIo::device_counters`); call on demand, not per packet.
-    pub fn device_counters(&self) -> ntcp_io::DeviceCounters {
+    /// Backend device counters (`PacketIo::device_counters`); call on demand,
+    /// not per packet. Propagates any backend error (including
+    /// `io::ErrorKind::Unsupported` on backends without device counters)
+    /// rather than fabricating zeros.
+    pub fn device_counters(&self) -> io::Result<ntcp_io::DeviceCounters> {
         self.io.device_counters()
     }
-    /// Stack counters plus backend device counters (use `stack_counters` on data threads).
-    pub fn counters(&self) -> Counters {
-        let device = self.io.device_counters();
-        Counters {
+    /// Stack counters plus backend device counters (use `stack_counters` on
+    /// data threads). Propagates any backend error (including
+    /// `io::ErrorKind::Unsupported` on backends without device counters)
+    /// rather than fabricating zeros.
+    pub fn counters(&self) -> io::Result<Counters> {
+        let device = self.device_counters()?;
+        Ok(Counters {
             rx_nombuf: device.rx_nombuf,
             rx_missed: device.rx_missed,
             tx_nombuf: device.tx_nombuf,
             ..self.stack_counters()
-        }
+        })
     }
     fn drop_counts(&self) -> ntcp::DropCounts {
         self.endpoint.drop_counts() + self.host.drop_counts() + self.drops.counts()

@@ -187,15 +187,15 @@ pub(super) fn ring_test(io: &mut Dpdk) {
         let packet = OwnedPacket { header: vec![0x42; 34], payload: vec![lease] };
         assert!(io.zero_copy_payload_supported(&packet.payload[0]) && !io.zero_copy_payload_supported(&Payload::from_vec(vec![1])));
         for leave in [0, 1] {
-            let nb = io.device_counters().tx_nombuf;
+            let nb = io.device_counters().unwrap().tx_nombuf;
             unsafe { ntcp_test_hold(leave) };
-            assert_eq!((io.transmit_zero_copy(&packet).unwrap(), unsafe { ntcp_test_available() }, io.device_counters().tx_nombuf), (TxOutcome::WouldBlock, leave, nb + 1));
+            assert_eq!((io.transmit_zero_copy(&packet).unwrap(), unsafe { ntcp_test_available() }, io.device_counters().unwrap().tx_nombuf), (TxOutcome::WouldBlock, leave, nb + 1));
             unsafe { ntcp_test_release() };
         }
         assert_eq!(io.tx_out(), 0);
-        let nb = io.device_counters().tx_nombuf;
+        let nb = io.device_counters().unwrap().tx_nombuf;
         let frames = unsafe { super::scheduling_tests::fill_ring(io, |io| io.transmit_zero_copy(&packet).unwrap()) };
-        assert_eq!((io.device_counters().tx_nombuf, io.tx_out()), (nb, frames as u64));
+        assert_eq!((io.device_counters().unwrap().tx_nombuf, io.tx_out()), (nb, frames as u64));
         let mut expected = io.tx_queue_stats().clone();
         assert_eq!((io.reclaim_transmit(0).unwrap(), io.reclaim_transmit(1).unwrap_err().kind()), (0, io::ErrorKind::Unsupported));
         expected.cleanup_polls += 1;

@@ -114,11 +114,11 @@ fn push_deadlines_nagle_tso_and_frame_limit() {
     assert_eq!((net.push(id).transmitted, net.pair.server_ctrl.lock().aggregates_count), (7, 1));
     assert_eq!(net.read(id).len(), 10_000);
     net.sent();
-    let refused = net.pair.server.counters().segmentation_refused;
+    let refused = net.pair.server.stack_counters().segmentation_refused;
     net.pair.server_ctrl.set_tx_mode(TxMode::TsoUnsupported);
     net.write(id, 5000);
     assert_eq!((net.push(id).transmitted, lengths(&net.sent())), (4, vec![1448, 1448, 1448, 656]));
-    assert!(net.pair.server.counters().segmentation_refused > refused);
+    assert!(net.pair.server.stack_counters().segmentation_refused > refused);
 
     let mut net = Net::build(false, TxCompletion::Synchronous, |c| c.mtu = 576);
     net.pair.budget = WorkBudget::new(1024, 1024, 64, 64);
@@ -205,22 +205,22 @@ fn a_push_after_a_packet_too_big_cuts_for_the_new_mtu() {
 fn autocorking_policies_and_counter_completions() {
     let mut net = Net::build(true, TxCompletion::NextPoll, |_| {});
     let id = net.connect(true);
-    let before = net.pair.server.counters();
+    let before = net.pair.server.stack_counters();
     net.write(id, 4120); assert_eq!(net.push(id).transmitted, 3);
     net.write(id, 24);
     let r = net.push(id);
     assert!(r.transmitted == 0 && r.more_work && net.pair.server.next_deadline() == Some(net.pair.now));
     net.write(id, 24);
-    assert_eq!((net.push(id).transmitted, net.pair.server.counters().autocorked - before.autocorked, lengths(&net.sent())), (0, 1, vec![1448, 1448, 1224]));
+    assert_eq!((net.push(id).transmitted, net.pair.server.stack_counters().autocorked - before.autocorked, lengths(&net.sent())), (0, 1, vec![1448, 1448, 1224]));
     assert_eq!((net.flush().transmitted, lengths(&net.sent())), (1, vec![48]));
     net.write(id, 24);
-    assert_eq!((net.push(id).transmitted, net.pair.server.counters().autocorked - before.autocorked, net.read(id).len()), (0, 2, 4192));
+    assert_eq!((net.push(id).transmitted, net.pair.server.stack_counters().autocorked - before.autocorked, net.read(id).len()), (0, 2, 4192));
 
     for mut net in [Net::build(true, TxCompletion::Synchronous, |_| {}), Net::build(true, TxCompletion::NextPoll, |c| c.tcp.autocorking = false)] {
         let id = net.connect(true);
         net.write(id, 4120); assert_eq!(net.push(id).transmitted, 3);
         for _ in 0..3 { net.write(id, 24); let r = net.push(id); assert!(r.transmitted == 1 && !r.more_work); }
-        assert_eq!(net.pair.server.counters().autocorked, 0);
+        assert_eq!(net.pair.server.stack_counters().autocorked, 0);
     }
 
     let mut net = Net::build(false, TxCompletion::NextPoll, |_| {});
@@ -244,7 +244,7 @@ fn autocorking_policies_and_counter_completions() {
     let r = net.push(id);
     assert!(r.transmitted == 0 && r.more_work);
     net.flush();
-    assert_eq!((lengths(&net.sent()), net.pair.server.counters().autocorked, net.read(id).len()), (vec![100, 100, 100], 1, 300));
+    assert_eq!((lengths(&net.sent()), net.pair.server.stack_counters().autocorked, net.read(id).len()), (vec![100, 100, 100], 1, 300));
 }
 
 #[test]
@@ -269,6 +269,6 @@ fn autocorked_and_lossy_pushes_deliver_every_byte() {
             net.pair.step(); read.extend(read_all(&mut net.pair.client, peer));
             if read.len() == written.len() && net.pair.server.transport_info(id).unwrap().unacked == 0 { break; }
         }
-        assert!(read == written && (loss || net.pair.server.counters().autocorked > 0), "seed={seed} tso={tso} loss={loss}");
+        assert!(read == written && (loss || net.pair.server.stack_counters().autocorked > 0), "seed={seed} tso={tso} loss={loss}");
     }
 }

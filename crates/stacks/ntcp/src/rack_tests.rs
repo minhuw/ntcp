@@ -866,20 +866,20 @@ fn locate_single_interval_fast_path_and_in_order_ack_boundaries() {
     }
 
     let (mut r, mut sb) = (Rack::with_capacity(16).unwrap(), Scoreboard::new());
-    assert!(r.acknowledge(Seq(100), Seq(100), &mut sb, 5, None, None, 1000, false) == 0 && !r.has_short_transmission(1000));
+    assert_eq!(r.acknowledge(Seq(100), Seq(100), &mut sb, 5, None, None, 1000, false), 0);
     r.transmit(Seq(100), Seq(600), 10, false); let sel = r.departure_selection().unwrap();
     assert!(r.validate_departure(sel, Seq(100), Seq(600), 10) && r.validate_departure(sel, Seq(200), Seq(500), 12));
     assert!(!r.validate_departure(sel, Seq(99), Seq(600), 10) && !r.validate_departure(sel, Seq(100), Seq(601), 10) && !r.validate_departure(sel, Seq(100), Seq(600), 9));
-    assert!(r.commit_departure(sel, Seq(100), Seq(600), 11) && !r.validate_departure(sel, Seq(100), Seq(600), 11) && r.has_short_transmission(1000));
+    assert!(r.commit_departure(sel, Seq(100), Seq(600), 11) && !r.validate_departure(sel, Seq(100), Seq(600), 11));
     commit(&mut r, Seq(600), Seq(1600), 20, false);
-    assert_eq!((r.tally.short, r.diagnostic_packet_counts().unacked), (1, 2));
-    r.mark_head_lost(); assert!(!r.has_short_transmission(400) && r.has_short_transmission(600));
+    assert_eq!(r.diagnostic_packet_counts().unacked, 2);
+    r.mark_head_lost();
     commit(&mut r, Seq(100), Seq(600), 30, true);
-    assert!(r.has_short_transmission(1000) && (r.tally.short, r.diagnostic_packet_counts().retransmitted) == (1, 1));
-    r.transmit(Seq(100), Seq(1600), 40, true); assert_eq!(r.tally.short, 0);
+    assert_eq!(r.diagnostic_packet_counts().retransmitted, 1);
+    r.transmit(Seq(100), Seq(1600), 40, true);
     let rb = r.departure_selection().unwrap();
-    assert!(r.commit_departure(rb, Seq(100), Seq(600), 41) && r.tally.short == 1 && r.commit_departure(rb, Seq(600), Seq(1600), 42));
-    assert_eq!((r.tally.short, r.diagnostic_packet_counts().unacked, r.diagnostic_packet_counts().retransmitted), (1, 2, 2));
+    assert!(r.commit_departure(rb, Seq(100), Seq(600), 41) && r.commit_departure(rb, Seq(600), Seq(1600), 42));
+    assert_eq!((r.diagnostic_packet_counts().unacked, r.diagnostic_packet_counts().retransmitted), (2, 2));
 
     let (mut r, mut sb) = (Rack::with_capacity(16).unwrap(), Scoreboard::new());
     let (start, end, fack) = (Seq(u32::MAX - 49), Seq(u32::MAX - 49).wrapping_add(100), Seq(u32::MAX - 49).wrapping_add(200));
@@ -915,10 +915,10 @@ fn super_segment_gso_commit_partial_ack_sack_retransmit_and_full_capacity_loss()
     assert_eq!((r.fresh_room(), r.fresh_group_segments(mss, 64), r.fresh_group_segments(mss, 10), r.fresh_group_segments(u32::from(u16::MAX) + 1, 64)), (32 - SPARE, 32 - SPARE, 10, 32 - SPARE));
     let g1 = base.wrapping_add(8 * mss + 400);
     assert!(r.record_submitted_group(base, g1, mss, 100, true));
-    assert_eq!((r.physical_len(), r.len(), r.pipe(), r.packet_counts().unacked, r.diagnostic_packet_counts().unacked, r.has_short_transmission(mss), r.head_transmission(base), r.tail_segment(mss)), (1, 9, 8400, 9, 9, true, Some((base.wrapping_add(mss), 100)), Some((base.wrapping_add(8 * mss), g1))));
+    assert_eq!((r.physical_len(), r.len(), r.pipe(), r.packet_counts().unacked, r.diagnostic_packet_counts().unacked, r.head_transmission(base), r.tail_segment(mss)), (1, 9, 8400, 9, 9, Some((base.wrapping_add(mss), 100)), Some((base.wrapping_add(8 * mss), g1))));
     let g2 = g1.wrapping_add(6 * mss);
-    assert!(r.record_submitted_group(g1, g2, mss, 110, false) && r.has_short_transmission(mss));
-    assert_eq!((r.physical_len(), r.len(), r.intervals.originals, r.pipe(), r.packet_counts().unacked, r.diagnostic_packet_counts().unacked, r.tally.short), (2, 15, 2, 14_400, 15, 15, 1));
+    assert!(r.record_submitted_group(g1, g2, mss, 110, false));
+    assert_eq!((r.physical_len(), r.len(), r.intervals.originals, r.pipe(), r.packet_counts().unacked, r.diagnostic_packet_counts().unacked), (2, 15, 2, 14_400, 15, 15));
     let (g3m, g3e) = (g2.wrapping_add(4 * mss), g2.wrapping_add(10 * mss));
     r.transmit(g2, g3e, 120, false); let sel = r.departure_selection().unwrap();
     assert!(r.validate_departure_group(sel, g2, mss, 4 * mss as usize, 125));
