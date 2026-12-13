@@ -30,38 +30,18 @@ use local_repair::{ControlUndo, RepairUndo, ReservationUndo};
 mod ptb;
 use ptb::PtbRepair;
 
-// Linux's SOCK_MIN_RCVBUF (include/net/sock.h): the least receive memory a
-// socket has, whatever its SO_RCVBUF.
 const SOCK_MIN_RCVBUF: usize = 2048 + 256;
 
-// Caller-owned ticks in CallerTimebase units; deadlines use the same unit.
-// The caller supplies monotonic, consistent-rate time in its real or simulated
-// time domain, with precision at least as fine as the wire timestamp tick and
-// finer than min_RTT/4 when using RACK.
-// Violations leave protocol timing guarantees unspecified, never Rust undefined
-// behavior or memory-safety violations. Nondecreasing input and resource bounds are checked.
-// No wall/system clock is sampled.
 pub type Instant = u64;
 
-// Linux 22430ae5d90ab288b0ee2ad99ae941f4a666b694, include/net/tcp.h:
-// TCP_PAWS_WRAP = INT_MAX / USEC_PER_SEC; tcp_paws_check expires at >=2147s.
-// Peer units are unknown: support clocks <=1MHz, independent of local ticks.
-// 2147s exceeds the configured MSL maximum (255s) and precedes sign-bit wrap.
-// Linux compares floor-seconds (up to <1s earlier); we use exact elapsed us,
-// retaining the same conservative bound, not identical quantized deadlines.
 pub(crate) const PAWS_RECENT_EXPIRY_US: u64 = 2_147_000_000;
-// RFC 7323 section 5.5: a peer invalidates TS.Recent only once idle for more
-// than 24 days, whatever shorter limit this receiver applies to itself.
 pub(crate) const PEER_TS_RECENT_IDLE_US: u64 = 24 * 86_400 * 1_000_000;
 
-// Adaptive ACK timeout floor (Linux TCP_ATO_MIN); a shorter delayed_ack_us lowers it.
 const ACK_TIMEOUT_FLOOR_US: u64 = 40_000;
 const SWS_OVERRIDE_US: u64 = 500_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CallerTimebase {
-    // Supported caller units: 1_000_000 (microseconds, default) or
-    // 1_000_000_000 (nanoseconds). This is a unit, not a resolution declaration.
     pub units_per_second: u64,
     pub max_segment_lifetime_us: u64,
 }
@@ -76,9 +56,6 @@ impl Default for CallerTimebase {
     }
 }
 impl CallerTimebase {
-    // Config durations are microseconds; internal elapsed times retain caller ticks.
-    // The two supported units convert by constant factors, so neither
-    // direction divides at run time; any other unit keeps the division.
     pub(crate) fn ticks_from_us(self, us: u64) -> u64 {
         match self.units_per_second {
             1_000_000 => us,
@@ -95,8 +72,6 @@ impl CallerTimebase {
         }
     }
 
-    // Keeping the general conversion out of line leaves constant divisors
-    // in the validated microsecond and nanosecond paths.
     #[cold]
     fn other_us_from_ticks(ticks: u64, units: u64) -> u64 {
         ticks / (units / 1_000_000)
@@ -112,9 +87,6 @@ impl CallerTimebase {
 pub enum TimestampGranularity {
     #[default]
     Milliseconds,
-    // Explicit policy exception to RFC7323's chosen 1ms..1s range, like Linux
-    // tcp_usec_ts. External legacy 24-day PAWS peers may reject after ~35.8min
-    // idle; ntcp receivers expire independently at 2147s in either local mode.
     Microseconds,
 }
 
@@ -143,15 +115,9 @@ impl TimestampGranularity {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PacingConfig {
-    // Percentage of cwnd/SRTT (estimator RTO before the first RTT sample).
     pub rate_gain_percent: u16,
-    // Stream bytes, including retransmissions, per second; excludes headers.
     pub max_bytes_per_second: Option<u64>,
-    // Maximum rate-paced burst after startup, in effective sender MSS units. Nonzero;
-    // the product with configured MSS must fit u32. Probes may exceed it.
     pub max_burst_segments: u32,
-    // One initial flight may bypass rate spacing, bounded by its selected IW.
-    // Explicit byte-rate caps and pre-data loss keep ordinary pacing instead.
     pub initial_window_burst: bool,
 }
 
@@ -166,48 +132,16 @@ impl Default for PacingConfig {
     }
 }
 
-// What a connection reads on every segment first (`Connection`'s layout).
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[repr(C)]
 pub struct ConnectionConfig {
-    // The initial send limit and receive window, Linux's tcp_wmem[1] and
-    // tcp_rmem[1].
-    //
-    // Receive sizes are window bytes (n0bw D2): `receive_capacity`, like
-    // the window DRS or `Endpoint::set_receive_buffer` sets, is Linux's
-    // window_clamp. Received data is charged by its memory, as Linux's
-    // sk_rmem_alloc: each held frame's truesize (its allocation) plus
-    // RX_ENTRY_TRUESIZE (192 B, the queue entry, as SKB_TRUESIZE adds the
-    // sk_buff). The memory limit, Linux's sk_rcvbuf, is the window at the
-    // ratio of payload to truesize that the first full-size in-order
-    // segment measures (tcp_measure_rcv_mss), twice the window until then
-    // (Linux's 50% start), and never below SOCK_MIN_RCVBUF (2304 B). Past
-    // it the receive queue is collapsed into 4 KiB copies, then
-    // out-of-order data is pruned, then segments are dropped
-    // (`MemoryCounters`, DropReason::ProtoMem and TcpOfoQueuePrune).
-    // The window offered is the window less what the held frames take at
-    // the ratio (tcp_space), within rcv_ssthresh on a tuned direction; the
-    // ratio starts at 1:1, so the configured window is offered in full.
-    // Besides reads and DRS, four rules of Linux's move it: out-of-order
-    // frames count against it; a small segment costs its entry overhead as
-    // well as its payload; a partly read frame keeps its whole truesize
-    // until its last byte is read; and on a tuned direction a segment
-    // whose truesize the window would not back raises rcv_ssthresh by
-    // 2 * rcv_mss or nothing (__tcp_grow_window), not 2 * advmss. The edge
-    // offered never moves left.
     pub send_capacity: usize,
     pub receive_capacity: usize,
     pub timebase: CallerTimebase,
-    // Peer delayed-ACK budget, independent of our receive ACK policy. Default
-    // covers RFC 9293's <500ms bound; tune only with knowledge of the peer.
     pub peer_max_ack_delay_us: u64,
     pub delayed_ack_us: u64,
     pub user_timeout_us: u64,
-    // Successful sequence-space bytes (including copies and SYN/FIN) per local timestamp tick; <2^31.
     pub timestamp_bytes_per_tick: u32,
-    // Maximum TCP segment bytes after IP headers/extensions are subtracted from
-    // the transmission bound; must fit SYN with MSS/WS: 28 bytes, 32 with
-    // SACK alone, or 40 with timestamps (with or without SACK).
     pub send_ip_payload_limit: u16,
     pub nagle: bool,
     //= https://www.rfc-editor.org/rfc/rfc6928#section-1
@@ -215,87 +149,28 @@ pub struct ConnectionConfig {
     //# We recommend that all TCP implementations have a settable TCP IW parameter, as long as there is a reasonable effort to monitor for possible interactions with other Internet applications and services as described in Section 12. Furthermore, Section 10 details why 10 segments may be an appropriate value, and while that value may continue to rise in the future, this document does not include any supporting evidence for values of IW larger than 10.
     pub initial_window: InitialWindow,
     pub timestamp_granularity: TimestampGranularity,
-    // Opt-in RFC 8985 time-based loss detection (requires negotiated SACK).
-    // Physical clock precision is a caller precondition, not a runtime gate.
     pub rack: bool,
-    // Opt-in PRR byte-credit control for SACK or non-SACK loss recovery.
     pub prr: bool,
-    // RFC9937 data pacing, effective only with prr=true.
-    // With pacing=None, false is a nonpaced override for equation tests or
-    // caller-managed pacing; it does not implement RFC9937 section 6.4.
-    // Ignored by the independent Some(PacingConfig) policy.
     pub prr_pacing: bool,
-    // Opt-in RFC 8985 tail loss probes; requires rack and sack configuration
-    // and negotiated SACK. At most one probe per outstanding flight.
     pub tlp: bool,
-    // Opt-in receive-spacing policy; delayed_ack_us is its positive maximum.
     pub adaptive_ack: bool,
-    // Default Linux-style standalone read updates: double the remaining
-    // receive window. Ordinary ACKs and zero/sub-scale reopening retain
-    // receiver SWS selection. False opts into eager one-MSS read updates.
-    // Boolean policy has no invalid values; existing capacity/MSS validation applies.
     pub coalesce_read_window_updates: bool,
-    // The embedding hands every TCP segment to a device that computes its
-    // checksum, as Linux leaves a CHECKSUM_PARTIAL skb to a device with
-    // NETIF_F_IP_CSUM or NETIF_F_IPV6_CSUM: segments leave with the
-    // pseudo-header sum in their checksum field, for the device to
-    // complete, and their bytes are not summed. ntcp-native sets it from
-    // its backend (`PacketIo::tcp_checksum_offload`); a segment sent any
-    // other way leaves with a wrong checksum.
     pub tcp_checksum_offload: bool,
     pub keepalive: Option<KeepaliveConfig>,
-    // None preserves legacy PRR-only pacing, including its one-tick minimum.
-    // Some enables fractional bounded-burst pacing independently of PRR/CC.
     pub pacing: Option<PacingConfig>,
-    // Cold: read at setup, by PMTUD, autotuning, or by timers that do not
-    // run on an established in-order exchange.
     pub pmtud: Option<crate::PmtudConfig>,
-    // Each direction's floor and ceiling, Linux's tcp_wmem[0]/tcp_wmem[2]
-    // and tcp_rmem[0]/tcp_rmem[2] (`send_buffer`, `receive_buffer`). A
-    // direction is tuned while its max exceeds its initial size and no
-    // setter locked it (`Endpoint::set_send_buffer`, SOCK_SNDBUF_LOCK, and
-    // `set_receive_buffer`, SOCK_RCVBUF_LOCK): autotuning grows it up to
-    // max, and memory pressure refuses its growth and moderates its send
-    // limit, down to min. As Linux's tcp_wmem and tcp_rmem sysctls, which
-    // check no order, a min above the initial size acts as the initial size
-    // and a max below it leaves the direction fixed at it; only
-    // `set_send_buffer` and `set_receive_buffer` require the order. By
-    // default min is 4096 and max 0, so neither direction is tuned whatever
-    // its initial size.
     pub send_capacity_min: usize,
     pub send_capacity_max: usize,
     pub receive_capacity_min: usize,
     pub receive_capacity_max: usize,
-    // Extra scheduling/granularity allowance for sampled multi-packet PTOs.
-    // Default 2ms reduces spurious probes on very low-RTT paths; 0 selects
-    // the RFC8985 section7.2 baseline. Always capped by the existing RTO.
-    // Single-packet peer ACK budgets and the no-SRTT fallback are independent.
     pub tlp_timer_margin_us: u64,
-    // RTT-derived RTO floor, 1..=60_000_000 us. Values below one second are an
-    // explicit deviation from RFC 6298 section 2.4's SHOULD floor. Initial
-    // RTO remains one second; the post-SYN-timeout three-second guard remains.
     pub rto_min_us: u64,
     pub challenge_ack_interval_us: u64,
-    // TIME-WAIT duration after an active close, and the tuple reservation
-    // after a locally generated reset. The 120 s default lingers 2xMSL only
-    // for a 60 s MSL, not RFC 9293's 2 minutes; Linux fixes 60 s
-    // (TCP_TIMEWAIT_LEN), which ntcp-native's Linux defaults and the
-    // packetdrill upstream profile configure. Any positive value the
-    // owner's timer wheel reaches may be configured (`EndpointConfig::
-    // timer_wheel`), a shorter one for example for benchmarks. RFC 6191
-    // timestamp-based reuse applies within whatever duration is configured.
     pub time_wait_us: u64,
-    // Per-connection fixed-window challenge budget, in microseconds.
-    // ponytail: permits boundary bursts; use sliding windows if a rolling cap is needed.
     pub challenge_ack_limit: u32,
-    // Application maximum segment size; independent of path MTU and storage ceiling.
     pub user_mss: Option<u16>,
-    // Receive-only MSS offer cap. Does not constrain outgoing data/probes or
-    // reduce actual receive/storage capacity. None retains the normal offer.
     pub advertised_mss: Option<u16>,
     pub mss: u16,
-    // Maximum TCP segment bytes after IP headers/extensions are subtracted from
-    // the reassembly bound; use the smallest bound if it varies.
     //= https://www.rfc-editor.org/rfc/rfc9293#section-3.7.3
     //# As a result, when the effective MTU of an interface varies packet-to-
     //# packet, TCP implementations SHOULD use the smallest effective MTU of
@@ -303,33 +178,13 @@ pub struct ConnectionConfig {
     //# (SHLD-6).
     pub receive_ip_payload_limit: u16,
     pub ecn: bool,
-    // With ecn: an active open sends an ECN-setup SYN. False only answers a
-    // peer's ECN-setup SYN, as Linux does by default (tcp_ecn=2); without
-    // ecn nothing is negotiated either way.
     pub ecn_initiate: bool,
     pub recovery_algorithm: RecoveryAlgorithm,
-    // Optional growth/backoff policy; does not select loss recovery or PRR.
     pub congestion_algorithm: CongestionAlgorithm,
-    // RFC 9406 initial startup for CUBIC; false selects standard Reno slow start.
-    // Ignored when congestion_algorithm is Reno.
     pub cubic_hystart: bool,
-    // Disable for a known single-flow path without competing traffic (RFC 9438).
     pub cubic_fast_convergence: bool,
-    // Opt-in RST|ACK for local abort after a completed, synchronized handshake.
-    // Default retains the bare RST illustrated by RFC 9293 section 3.10.5.
-    // Linux tcp_send_active_reset uses RST|ACK; only the flag policy is matched:
-    // https://github.com/torvalds/linux/blob/22430ae5d90ab288b0ee2ad99ae941f4a666b694/net/ipv4/tcp_output.c
     pub abort_with_ack: bool,
-    // Opt-in authenticated passive response packets after a committed SYN-ACK.
-    // Default withholding avoids pre-handshake reflection (RFC 7413 section 5.2).
     pub fast_open_early_response: bool,
-    // Optional flush hint on the terminal physical segment of an admitted GSO
-    // group covered by pending application PUSH. Group size follows actual
-    // backend/queue/window limits and a 1ms window/RTT work target (minimum
-    // useful aggregation: two full segments), capped to half the effective cwnd. The hint
-    // is transient: it never creates an application PUSH mark for retries.
-    // Default false preserves exact scalar/GSO wire-equivalence for callers
-    // that use segmentation solely as an encoding optimization.
     pub output_group_flush: bool,
     pub timestamps: bool,
     pub sack: bool,
@@ -362,8 +217,6 @@ impl Default for KeepaliveConfig {
 }
 
 impl ConnectionConfig {
-    /// The send sizes in force, Linux's tcp_wmem: a min above
-    /// `send_capacity` is `send_capacity`, and so is a max below it.
     pub fn send_buffer(&self) -> crate::BufferSizes {
         crate::BufferSizes {
             min: self.send_capacity_min.min(self.send_capacity),
@@ -372,8 +225,6 @@ impl ConnectionConfig {
         }
     }
 
-    /// The receive sizes in force, Linux's tcp_rmem, resolved as
-    /// `send_buffer`.
     pub fn receive_buffer(&self) -> crate::BufferSizes {
         crate::BufferSizes {
             min: self.receive_capacity_min.min(self.receive_capacity),
@@ -382,7 +233,6 @@ impl ConnectionConfig {
         }
     }
 
-    /// Sets the send sizes: 1 ≤ min ≤ initial ≤ max < 2^30.
     pub fn set_send_buffer(&mut self, sizes: crate::BufferSizes) -> Result<(), Error> {
         sizes.validate((1 << 30) - 1)?;
         self.send_capacity_min = sizes.min;
@@ -391,8 +241,6 @@ impl ConnectionConfig {
         Ok(())
     }
 
-    /// Sets the receive sizes: 1 ≤ min ≤ initial ≤ max ≤ 65535·2^14, the
-    /// largest window scaling reaches.
     pub fn set_receive_buffer(&mut self, sizes: crate::BufferSizes) -> Result<(), Error> {
         sizes.validate(65535 << 14)?;
         self.receive_capacity_min = sizes.min;
@@ -401,11 +249,6 @@ impl ConnectionConfig {
         Ok(())
     }
 
-    // The longest delay any timer of a connection under this configuration
-    // is armed for, in microseconds: what the owner's timer wheel must reach
-    // (`TimerWheelGeometry::coverage`). The retransmission timer, zero-window
-    // probes and the ECN pause back off to 60 s at most; the handshake keeps
-    // the user timeout at 180 s at least; the PLPMTUD search holds 600 s.
     pub(crate) fn longest_timer_us(&self) -> u64 {
         let pmtud = self.pmtud.map_or(0, |p| match p.policy.search_aging {
             crate::SearchAging::Seconds(seconds) => {
@@ -478,11 +321,6 @@ impl ConnectionConfig {
             || self.challenge_ack_limit == 0
             || self.challenge_ack_interval_us == 0
             || self.user_timeout_us == 0
-            // A zero TIME-WAIT would expire at the instant it begins, where
-            // time_wait_valid already fails, and a timer serviced at that
-            // instant before output would drop the ACK of the peer's FIN.
-            // Any positive duration outlives that instant; the endpoint
-            // refuses one its timer wheel does not reach.
             || self.time_wait_us == 0
             || self
                 .keepalive
@@ -529,8 +367,6 @@ impl ConnectionConfig {
         if ipv4 {
             68
         } else {
-            // Administrative limits must still fit the IPv6 header, enabled
-            // TCP options and the same minimum data budget as normal output.
             40 + 20 + u32::from(self.timestamps) * 12 + u32::from(self.sack) * 12 + 8
         }
     }
@@ -553,12 +389,8 @@ impl Default for ConnectionConfig {
         Self {
             send_capacity: 65536,
             receive_capacity: 65536,
-            // Linux's tcp_wmem[0] and tcp_rmem[0], PAGE_SIZE.
             send_capacity_min: 4096,
             receive_capacity_min: 4096,
-            // Below any initial size: each direction stays fixed at the
-            // initial size a configuration chooses, so that one which sets
-            // only `send_capacity` or `receive_capacity` is not tuned.
             send_capacity_max: 0,
             receive_capacity_max: 0,
             mss: 1460,
@@ -618,19 +450,12 @@ pub struct Tuple {
     pub remote: SocketAddr,
 }
 
-/// A canonical tuple with the link that scopes it. The zone is present
-/// exactly when either address is IPv6 link-local, whose identity is only
-/// meaningful on one link (RFC 4007 section 6), so identical link-local
-/// address and port pairs on two links are two connections. Unscoped tuples
-/// carry no zone and keep their exact identity.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct ScopedTuple {
     pub(crate) tuple: Tuple,
     pub(crate) zone: Option<ntcp_path::LinkId>,
 }
 impl ScopedTuple {
-    /// `None` unless `zone` is present exactly when an address of `tuple`
-    /// is IPv6 link-local.
     pub fn new(tuple: Tuple, zone: Option<ntcp_path::LinkId>) -> Option<Self> {
         (needs_zone(tuple) == zone.is_some()).then_some(Self { tuple, zone })
     }
@@ -640,8 +465,6 @@ impl ScopedTuple {
     pub const fn zone(self) -> Option<ntcp_path::LinkId> {
         self.zone
     }
-    // The identity of a raw (unmanaged) tuple, whose addresses have no link
-    // authority: never scoped.
     pub(crate) const fn unscoped(tuple: Tuple) -> Self {
         Self { tuple, zone: None }
     }
@@ -677,102 +500,52 @@ pub enum State {
     TimeWait,
 }
 
-// Core diagnostics, not a platform TCP_INFO ABI. Windows and queues use bytes;
-// times use microseconds. Counts identify original successful data segments:
-// split intervals retain their identity. SACK counts require complete delivery;
-// loss/retransmission counts include outstanding fragments. SACKed data remains
-// unacked until cumulative ACK.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TransportInfo {
     pub state: State,
     pub recovery: bool,
-    // Active ECN congestion-response epoch, not negotiation or pending CWR output.
     pub ecn_response: bool,
     pub loss: bool,
-    // False only after explicit diagnostic abandonment; capacity-backed production flights retain every byte interval.
     pub ledger_valid: bool,
     pub timestamps_negotiated: bool,
     pub sack_negotiated: bool,
     pub window_scaling_negotiated: bool,
-    // Effective peer/local shifts, zero when window scaling was not negotiated.
     pub send_window_scale: u8,
     pub receive_window_scale: u8,
-    // Bilateral setup permitting ECN sending, independent of the CWR epoch.
     pub ecn_negotiated: bool,
-    // Initial handshake acknowledged a positive prefix actually sent in SYN.
     pub syn_data_acked: bool,
-    // Active: initial handshake ACK covers the entire original SYN payload.
-    // Passive: authenticated early data has been acknowledged on the wire.
-    // Linux TCPI_OPT_SYN_DATA excludes partial active-open progress.
     pub syn_data_fully_acked: bool,
-    // Saturating one-shot ACK/SACK delivery of queued packetization units,
-    // including SYN/standalone FIN, not bytes or every physical retry copy.
-    // Resegmentation updates unit boundaries; repeated SACK/ACK cannot renew credit.
     pub delivered_segments: u64,
-    // False only after diagnostic ledger/inference abandonment. Partial
-    // retransmission and mixed prior SACK credit keep exact delivery units.
-    // Recovery's ledger_valid is independent and can remain true.
     pub delivered_segments_valid: bool,
     pub unacked: u32,
     pub sacked: u32,
-    // Original loss attribution persists through retransmission until delivery.
     pub lost: u32,
-    // Outstanding, non-lost retransmissions, excluding SACKed retransmissions.
     pub retransmitted: u32,
-    // Cumulative over the connection's life: segments sent carrying
-    // retransmitted sequence space, as LossCounters::retransmitted_segments
-    // counts them: Linux's tcpi_total_retrans.
     pub total_retrans: u64,
     pub reordering: u32,
-    // Saturating observed reordering detections for never-retransmitted
-    // original data. SACK and cumulative hole filling each count once per
-    // ACK; interval splits and repeated advice add no events. Separate DSACK
-    // adaptation and non-SACK duplicate-ACK heuristics are not counted.
     pub reordering_events: u64,
-    // Local resource timer attempts, independent of wire transmission and RTO.
     pub resource_probes: u32,
     pub rto_backoff: u32,
     pub cwnd: u32,
     pub ssthresh: u32,
     pub mss: u32,
-    // Current observed incoming full-segment payload estimate, not the peer MSS offer.
     pub received_mss: u32,
-    // Receive MSS offer, without TCP option overhead or the peer's send limit.
     pub advertised_mss: u32,
-    // Largest accepted peer window, in bytes; useful for bounded host batching.
     pub max_send_window: u32,
     pub rtt_us: Option<u64>,
-    // Windowed minimum of accepted RTT samples, in microseconds. None means
-    // no sample; a measured zero remains Some(0). Sampling, not querying,
-    // ages the minimum as in the RACK estimator.
     pub min_rtt_us: Option<u64>,
     pub rttvar_us: u64,
     pub rto_us: u64,
-    // Queued payload not yet first-transmitted; SYN/FIN and retransmissions excluded.
     pub notsent_bytes: usize,
-    // Elapsed caller-clock milliseconds since establishment or last newly accepted
-    // payload (including out-of-order bytes); ACKs, FINs and duplicates do not reset it.
     pub last_data_recv_ms: u32,
-    // Pending payload/FIN time, including the mutually exclusive limited intervals.
     pub busy_time_us: u64,
     pub rwnd_limited_us: u64,
-    // Actual byte-buffer backpressure, not Linux skb memory accounting.
     pub sndbuf_limited_us: u64,
-    // Send usage, what writes are admitted against: the queued payload plus
-    // a ledger entry's bytes for each entry it takes beyond
-    // ceil(queued / MSS), the full-size segments it needs (short segments
-    // and splits). Equal to the queued payload for full-size traffic.
     pub send_used: usize,
     pub send_capacity: usize,
-    // Ceiling on unacknowledged plus queued payload: send_capacity rounded
-    // down to whole segments for a managed connection. send_used may exceed
-    // it after it shrinks; those bytes stay queued.
     pub send_space: usize,
     pub receive_used: usize,
     pub receive_capacity: usize,
-    // This connection's share of Endpoint::buffer_bytes: what its buffers
-    // and records hold allocated now, and the receive memory it keeps
-    // charged for its next data (at most RECEIVE_FORWARD).
     pub buffer_charge: usize,
 }
 
@@ -823,9 +596,7 @@ pub struct ConnectionEvents {
     pub urgent: Option<u64>,
     pub retransmission_warning: bool,
     pub network_error: Option<NetworkError>,
-    // One notification per connection, coalesced in the existing bounded event queue.
     pub invalid_window_scale: Option<u8>,
-    // A TX timestamp observation became ready to take with next_tx_timestamp.
     pub tx_timestamps: bool,
 }
 
@@ -850,38 +621,18 @@ fn due(deadline: Option<Instant>, now: Instant) -> bool {
     deadline.is_some_and(|deadline| now >= deadline)
 }
 
-// RFC 1191 section 6.4: the greatest multiple of the segment size in use
-// not above the sender's buffer space, so no partial segment is left over.
-// A legal buffer below one segment keeps its whole capacity: the literal
-// multiple, zero, would deadlock it, and the peer and congestion windows
-// still bound what is outstanding.
-// The smallest window scale shift whose largest window holds `space` bytes,
-// at most 14 (RFC 7323 section 2.3).
 fn window_scale(space: usize) -> u8 {
     (0..=14)
         .find(|&shift| space <= (65535usize << shift))
         .unwrap_or(14)
 }
 
-// Ledger storage a drained connection keeps: one page, as Linux's
-// sk_mem_reclaim leaves a socket less than PAGE_SIZE of sk_forward_alloc.
-// The first write's ledgers (2 * 10 + SPARE entries, 2.2 KB) fit in it.
 pub(crate) const LEDGER_RESERVE: usize = 4096;
 
-// The least send ring storage a write allocates, and what a drained
-// connection keeps: one page, as Linux charges send memory in whole pages
-// (__sk_mem_schedule, sk_mem_pages) and sk_mem_reclaim leaves a socket
-// less than a page of sk_forward_alloc. The ring holds a payload byte and
-// a mark byte per queued byte, so this is 2048 queued bytes: a
-// request/response connection's 600-byte responses reallocate nothing.
 pub(crate) const SEND_RING_RESERVE: usize = 4096;
 
-// The most receive memory a connection keeps charged beyond its receive
-// queue's storage (`settle_receive_charge`): Linux's SK_MEM_QUANTUM, one
-// page. It holds the next request's frame of a request/response stream.
 pub(crate) const RECEIVE_FORWARD: usize = 4096;
 
-// Minimum number of segments used when sizing a send ledger.
 const LEDGER_INITIAL_SEGMENTS: usize = 10;
 
 fn rounded_send_space(capacity: usize, quantum: usize) -> usize {
@@ -892,13 +643,10 @@ fn rounded_send_space(capacity: usize, quantum: usize) -> usize {
     }
 }
 
-// One initial/restart burst, not a duplicate original-transmission ledger.
 #[derive(Clone, Copy, Debug)]
 struct IwEpoch {
     start: Seq,
     end: Seq,
-    // Probe ACKs cannot validate the ordinary restart flight. Its first byte
-    // is recorded separately from the complete (possibly probe-led) range.
     fresh_start: Option<Seq>,
     bytes: u32,
     open: bool,
@@ -913,7 +661,6 @@ struct LocalResource {
 
 #[derive(Copy, Clone, Debug)]
 struct SackRecovery {
-    // All sequence markers are exclusive, unlike the RFC's inclusive octets.
     recovery_point: Seq,
     high_rxt: Seq,
     rescue_rxt: Option<Seq>,
@@ -926,12 +673,8 @@ struct DeferredSyn {
     urgent: Option<u64>,
 }
 
-// Sentinel for an unpopulated `rcv_memory_limit` cache. Valid receive
-// capacities are bounded by `65535 << 14`, so `usize::MAX` never matches.
 const RCV_MEMORY_LIMIT_UNSET: (usize, usize) = (usize::MAX, 0);
 
-// A fresh scalar packet offered with its owner exclusively borrowed. RACK
-// and the PTO timer learn of the selection together when the device returns.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct SelectedOutput {
     pub total_len: usize,
@@ -950,13 +693,9 @@ struct OutputMode {
 
 enum PlanSource {
     General,
-    // The entire nonempty unsent tail fits the path and contains a PUSH mark.
     SinglePushedTail,
 }
 
-// One output as selection planned it, before it is encoded: the segment's
-// sequence, payload and flags, its options and timestamp credit, and the
-// output obligations and recovery choices its commit settles.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct OutputPlan {
     segmentation: Option<crate::TransmitSegmentation>,
@@ -996,10 +735,24 @@ struct OutputPlan {
     ptb_repair: bool,
 }
 
+impl Default for OutputPlan {
+    fn default() -> Self {
+        Self {
+            segmentation: None, keepalive_garbage: false, idle_before_send: false, startup_room: 0,
+            reset: None, challenge: false, syn: false, retransmit: false, probe: false,
+            urgent_probe: false, tlp: false, keepalive: false, tick: 0,
+            options: wire::Options::default(), option_len: 0, sack_offer: false, timestamp: None,
+            response_syn: false, fast_open_option: None, sack_option_len: 0, sack_first: None,
+            sack_limited: false, tick_bytes: 0, timestamp_credit: u32::MAX, wire_mss: 0,
+            repair_packet_mss: 0, burst_push: false, sack_segment: None, seq: Seq(0), flags: ACK,
+            count: 0, pmtu_probe: None, new_fin: false, retransmitted: false, ptb_repair: false,
+        }
+    }
+}
+
 pub(crate) struct StreamRecord {
     start: Seq,
     end: Seq,
-    // Queued bytes past this selection, while the offer holds its owner.
     unsent: u32,
     data_ack: bool,
     window: u16,
@@ -1041,10 +794,6 @@ impl StreamRecord {
         self.start != self.end
     }
 
-    // A device refusal needs the complete selected departure for the usual
-    // reservation and retry. An original has no retransmission, probe,
-    // partial GSO, or control-packet state to save before the offer.
-    // Each consumer uses the departure fields its kind of submission needs.
     #[inline(always)]
     fn departure(&self, owner: &Connection, now: Instant) -> Departure {
         let data = self.has_data();
@@ -1067,7 +816,6 @@ impl StreamRecord {
     }
 }
 
-// Window information from before the ACK changed flight or sender state.
 struct AckWindow {
     prior: u32,
     offered: u32,
@@ -1086,8 +834,6 @@ struct SharedConfigInner {
     value: ConnectionConfig,
 }
 
-// Fallibly allocated reference-counted immutable configuration shared across
-// all connections on an Endpoint that use the same ConnectionConfig.
 pub(crate) struct SharedConfig {
     ptr: core::ptr::NonNull<SharedConfigInner>,
 }
@@ -1196,8 +942,6 @@ impl core::fmt::Debug for SharedConfig {
     }
 }
 
-// Cold connection state allocated once fallibly beside the hot `Connection`.
-// Kept off the established in-order RX/TX/ACK cache lines.
 pub(crate) struct ConnectionCold {
     repair_undo: Option<ReservationUndo>,
     pub(crate) managed_path: Option<crate::PreparedPath>,
@@ -1213,37 +957,26 @@ pub(crate) struct ConnectionCold {
     pacer: Pacer,
     pacing_deadline: Option<Instant>,
     fast_open: Option<wire::FastOpenCookie>,
-    // A crossing SYN's locally issued response never replaces our peer cookie.
     fast_open_response: Option<wire::FastOpenCookie>,
     pub(crate) fast_open_learned: Option<(Option<wire::FastOpenCookie>, Option<u16>)>,
     fast_open_initial: usize,
     fast_open_client_policy: crate::FastOpenClientPolicy,
     fast_open_response_committed: bool,
-    // Physical option provenance is independent of early-send authorization.
     fast_open_option_sent: bool,
     pub(crate) fast_open_early: bool,
     pub(crate) fast_open_peer_reset: bool,
     fast_open_write_pending: bool,
     deferred_tfo_push: bool,
     deferred_syn: Option<DeferredSyn>,
-    // First actually stored authenticated SYN byte, independent of reads and
-    // active/passive open role. Its exclusive ACK is sufficient departure proof.
     received_syn_data_start: Option<Seq>,
-    // Physical SYN acceptance, separate from attempted/queued Fast Open data.
     syn_payload_sent: usize,
-    // When the SYN last left: the departure its acknowledgment delivers,
-    // which RACK, tracking payload only, does not record.
     syn_sent_at: Option<Instant>,
-    // Inclusive wire TSval bounds from accepted active-open SYNs, not selection.
     syn_timestamp_range: Option<(u32, u32)>,
     syn_retransmissions: u32,
     committed_syn_retransmissions: u8,
     handshake_retransmission_limit: Option<NonZeroU8>,
     syn_window: u16,
     peer_mss: u16,
-    // Managed only: the MSS of the Host's receive capability derived when
-    // this connection was constructed, kept so that a user MSS set before
-    // the SYN commits composes with it.
     receive_capability: Option<u16>,
     send_mss_limit: u16,
     iss: Seq,
@@ -1258,7 +991,6 @@ pub(crate) struct ConnectionCold {
     fin_sequence: Option<Seq>,
     fin_sent_at: Option<Instant>,
     fin_delivered: bool,
-    // Distinguish standalone FIN from data+FIN even at the same caller instant.
     fin_standalone: bool,
     fin_needs_separate_credit: bool,
     time_wait_deadline: Option<Instant>,
@@ -1266,8 +998,6 @@ pub(crate) struct ConnectionCold {
     reset_reply: bool,
     sack_fallback: Option<Seq>,
     sack_data_turn: bool,
-    // Retain a retransmitted probe at equality until DSACK/duplicate ACK or
-    // an ACK beyond its end resolves the RFC 8985 section 7.4.2 ambiguity.
     tlp_end: Option<(Seq, Seq, bool)>,
     tlp_flight: Option<Seq>,
     iw_epoch: Option<IwEpoch>,
@@ -1275,10 +1005,7 @@ pub(crate) struct ConnectionCold {
     iw_fallback: bool,
     iw_setup_loss: bool,
     retransmit_burst: Option<(Seq, u32)>,
-    // Earlier no-SACK delivery estimates, consumed only by real data ACKs.
-    // Independent of Limited Transmit grants and recovery's PRR counters.
     growth_dupack_bytes: u32,
-    // Independent of RTT sampling and loss RTO backoff: (flight end, interval).
     ecn_backoff: Option<(Seq, u64)>,
     ecn_ce_end: Option<Seq>,
     shrink_unanswered_since: Option<Instant>,
@@ -1289,9 +1016,7 @@ pub(crate) struct ConnectionCold {
     rcv_up: Option<u64>,
     local_resource: Option<LocalResource>,
     last_pmtu_output: Option<(Seq, Seq)>,
-    // The intent of the PLPMTUD probe `last_departure` sends, if it is one.
     pub(crate) last_discovery: Option<crate::DiscoveryIntent>,
-    // Optional timing evidence, separate from the retained output obligation.
     reserved_ledger: Option<crate::rack::DepartureSelection>,
     reserved_retransmit_counts: Option<crate::rack::Counts>,
     user_mss: Option<u16>,
@@ -1301,45 +1026,26 @@ pub(crate) struct ConnectionCold {
     pmtud_policy: Option<crate::PmtudPolicy>,
     route_advice_pending: bool,
     send_ptb_charged: usize,
-    // Loss events the endpoint has not yet taken into its LossCounters, at
-    // the connection's refresh or reclaim.
     pub(crate) loss_events: crate::LossCounters,
-    // Segments sent carrying retransmitted sequence space, over the
-    // connection's life (`TransportInfo::total_retrans`).
     total_retrans: u64,
-    // What the receive memory rules did, for the Endpoint to take.
     pub(crate) receive_events: crate::memory::ReceiveMemoryEvents,
     send_min: usize,
-    // The ceiling autotuning raises the send limit to.
     send_max: usize,
-    // Linux's tcp_rmem[0]: receive memory always granted under pressure.
     receive_min: usize,
     receive_max: usize,
-    // Dynamic right-sizing, Linux's rcvq_space: the most the application
-    // read in one receiver RTT, and where (in bytes read) the current measure began.
     rcvq_space: usize,
     rcvq_seq: u64,
 }
 
-// Laid out as Linux groups tcp_sock into cache-line groups: the hot fields an
-// established connection reads on every in-order RX, TX, ACK, read, and write
-// come first, followed by the hot engines (`RttEstimator`, `SendBuffer`,
-// `RxQueue`, `Rack`, `Congestion`), while all cold/exceptional state lives
-// behind `cold: Box<ConnectionCold>` and immutable config is shared via
-// `config: SharedConfig`.
 #[repr(C, align(64))]
 pub(crate) struct Connection {
-    // --- Hot core state (leading cache lines) ---
     config: SharedConfig,
     pub(crate) cold: Box<ConnectionCold>,
     now: Instant,
-    // Cumulative ACK retirement updates these with the send-buffer head.
     acknowledged: u64,
     send_base: Seq,
     snd_una: Seq,
     snd_nxt: Seq,
-    // End of the last new-data segment sent shorter than the MSS (Linux's
-    // snd_sml), for Minshall's Nagle test.
     snd_sml: Seq,
     //= https://www.rfc-editor.org/rfc/rfc9293#section-3.1
     //= reason=Send windows use u32; receive_window derives u32 width from Seq-backed advertised_edge.
@@ -1352,39 +1058,22 @@ pub(crate) struct Connection {
     wl2: Seq,
     last_ack_sent: Seq,
     advertised_edge: Seq,
-    // Above this remaining promise a read cannot trigger a coalesced update.
     read_window_cutoff: u32,
-    // Linux's rcv_ssthresh: the most window a tuned receive direction
-    // offers from RCV.NXT while it learns what the connection needs. It
-    // starts at the initial size and rises with the data received
-    // (`grow_window`) toward window_clamp, the limit DRS raises: here
-    // `receive_capacity`. u32::MAX for a fixed or locked direction.
     rcv_ssthresh: u32,
     mss: usize,
-    // The usable space rounds the send limit down to a whole send quantum.
-    // Both can change independently (autotuning, negotiation and path MTU).
     send_space: usize,
     send_capacity: usize,
     receive_capacity: usize,
     received_read: u64,
     received_total: u64,
     receive_used: usize,
-    // Set by the Endpoint for each input with text: MAX if the entire
-    // frame fits the budget, otherwise the exact room for a trimmed frame
-    // and any prune. Only the current input may schedule against it.
     pub(crate) receive_room: usize,
     send_entries_charged: usize,
-    // Queue storage at the last settlement. Admission can run while the
-    // current queue still holds an unsettled frame.
     receive_settled_storage: usize,
-    // Total receive charge in the Endpoint's budget. The excess over
-    // receive_settled_storage is the queue's prepaid forward allocation.
     receive_charged: usize,
-    // Source and destination are fixed for the life of the connection.
     pub(crate) ip: IpMetadata,
     pseudo_header: wire::PseudoHeader,
     wire_ports: u32,
-    // The managed path's packet budget after its complete IP header.
     managed_ip_payload_budget: u32,
     send_ip_payload_limit: u16,
     ip_header_len: u16,
@@ -1398,65 +1087,35 @@ pub(crate) struct Connection {
     last_timestamp_sent_at: Option<Instant>,
     last_received: Instant,
     last_data_received: Instant,
-    // Successful data output only; ACKs and keepalives do not restart data-idle time.
     last_sent: Instant,
     progress_at: Instant,
-    // Immutable peer delayed-ACK budget in caller ticks, beside the clock PTO reads.
     peer_max_ack_delay_ticks: u64,
     user_timeout_us: u64,
-    // Caller ticks retain sub-microsecond fractions across state transitions.
-    // Busy ticks start at zero and count disjoint intervals through `self.now`.
-    // Thus adding `next - self.now` to the busy total yields at most `next`.
     transport_ticks: [u64; 3],
     ack_ato: u64,
-    // Validated, immutable delayed-ACK bounds in the socket's caller clock.
-    // Both are below half a second, even in nanosecond units.
     ack_floor: u32,
     ack_max: u32,
     unacked_bytes: u32,
     ack_deadline: Option<Instant>,
-    // The boolean distinguishes the establishment seed from the first data sample.
     ack_receive: Option<(Instant, bool)>,
-    // Unarmed RFC 6298 reference expiration, retained for PTO cap/fallback.
     rto_deadline: Option<Instant>,
     tlp_deadline: Option<Instant>,
     loss_timer: Option<(LossTimer, Instant)>,
-    // Exact minimum of the selected loss, SWS and transport user timers
-    // after stream timer arming. None requests the general calculation.
     send_deadline: Option<Option<Instant>>,
     sample: Option<(Seq, Instant)>,
-    // Earliest eligible departure. Zero admits every local send instant.
     rtt_sample_after: Instant,
-    // First clock instant at which an RTT or timestamp sample can have
-    // aged by a serial half-range. New samples can only move it later.
     sample_review: Instant,
     rcv_rtt_time: Option<Instant>,
-    // The receiver's RTT estimate, Linux's rcv_rtt_est: eight times the
-    // smoothed microseconds, 0 before the first sample; the sequence that
-    // ends the window being timed and when its timing began
-    // (`rcv_rtt_time`); the last TSecr seen (rcv_rtt_last_tsecr).
     rcv_rtt_us8: u32,
     rcv_rtt_seq: Seq,
     rcv_rtt_last_tsecr: u32,
-    // Linux's scaling_ratio, as an exact ratio (payload, truesize) of the
-    // last in-order segment that changed the receive MSS estimate
-    // (tcp_measure_rcv_mss): how much window the receive memory backs.
-    // 1:1 until then (Linux starts at 1:2, TCP_DEFAULT_SCALING_RATIO: n0bw
-    // decision Q2, as buffer sizes are configured in window bytes, D2).
     rcv_scaling: (u32, u32),
-    // The ratio that turns window_clamp into the receive memory limit
-    // (Linux's sk_rcvbuf, `receive_limit`): Linux's 1:2 until the same
-    // measurement sets it to `rcv_scaling` (n0bw decision Q2), so the
-    // frames of a window offered before then have room for their overhead.
     rcv_limit_scaling: (u32, u32),
-    // Window clamp and corresponding byte limit at the measured scaling.
     rcv_memory_limit: core::cell::Cell<(usize, usize)>,
     received_mss: crate::receive_metadata::ReceiveMss,
     pub(crate) last_output_range: Option<TxStreamRange>,
     events: PendingEvents,
     state: State,
-    // Why the segment input last took was discarded, for the Endpoint to
-    // take and record: Linux's tcp_rcv_state_process returns its reason.
     pub(crate) dropped: Option<crate::DropReason>,
     reason: Option<CloseReason>,
     local_scale: u8,
@@ -1465,7 +1124,6 @@ pub(crate) struct Connection {
     duplicate_acks: u8,
     last_output_ecn: u8,
     unacked_segments: u8,
-    // --- Hot status & cold-gate booleans (packed contiguously) ---
     scaling: bool,
     timestamps: bool,
     sack_send: bool,
@@ -1474,50 +1132,18 @@ pub(crate) struct Connection {
     send_issued: bool,
     shutdown: bool,
     read_closed: bool,
-    // Set where any connection state that keeps an ACK off process_ack's
-    // in-order path can begin (`in_order_state`: our FIN, SACK ranges,
-    // recovery, PRR, ECN response, a loss probe); cleared only by the
-    // in-order gate once none holds. While clear, the gate tests only the
-    // segment's own terms and the RACK ledger.
     slow_path: bool,
-    // Set wherever this connection leaves work for Endpoint::refresh to
-    // take: the flags and counters `refresh_work_held` reads. The refresh
-    // that takes them settles it, so the refresh of a connection with
-    // nothing pending skips the walk over them.
     refresh_work: bool,
-    // An abort, reset, timeout or hard error left the send queue and
-    // ledgers for Endpoint::refresh to free (`purge_send_queue`), which
-    // needs the owner's TxPool.
     send_purge_pending: bool,
-    // Storage grows only on admission. An ordinary refresh needs to
-    // inspect a drained queue for reclamation only above its reserve.
     large_send_ring: bool,
     large_ledgers: bool,
     send_backpressured: bool,
-    // Whether a write's storage growth was refused by the buffer budget or
-    // the allocator, as Linux's tcp_sendmsg finds sk_wmem_schedule fail and
-    // waits in sk_stream_wait_memory. Until memory comes back
-    // (`memory_released`) or a later write's growth succeeds, writes take
-    // only what the allocated storage holds. Writability ignores it, as
-    // tcp_poll does (`stream_writable`).
     send_memory_waiting: bool,
-    // Whether memory pressure applies to the send direction
-    // (`ConnectionConfig::send_capacity_max`), and the floor it moderates
-    // the send limit to (`send_min`).
     send_tuned: bool,
-    // An ACK that freed send space for a blocked writer, whose limit
-    // (`send_max`) the endpoint may now raise (Linux's tcp_check_space
-    // with SOCK_NOSPACE set).
     send_expand_pending: bool,
-    // The receive direction's limits, as the send direction's: whether it
-    // is tuned and the window_clamp DRS may raise it to (tcp_rmem[2],
-    // `receive_max`).
     receive_tuned: bool,
-    // Set by the Endpoint for each input: whether its memory is in
-    // pressure (tcp_under_memory_pressure), which stops rcv_ssthresh growth.
     pub(crate) memory_pressure: bool,
     pub(crate) receive_memory_low: bool,
-    // Flags that select a control packet instead of ordinary stream output.
     syn_pending: bool,
     challenge_ack_pending: bool,
     retx_pending: bool,
@@ -1525,11 +1151,8 @@ pub(crate) struct Connection {
     keepalive_pending: bool,
     tlp_pending: bool,
     ack_pending: bool,
-    // A waiting Fast Open writer can initialize ATO without stream receive history.
     ack_engine_initialized: bool,
     ack_interactive: bool,
-    // A segment refused for memory: the next segment sent advertises a zero
-    // window, which moves no edge (Linux's ICSK_ACK_NOMEM, tcp_select_window).
     ack_nomem: bool,
     limited_pending: bool,
     ecn_sent_setup: bool,
@@ -1539,20 +1162,10 @@ pub(crate) struct Connection {
     ecn_echo: bool,
     ecn_cwr_pending: bool,
     pub(crate) accepted_metadata: bool,
-    // Set by the Endpoint for the input of an unaccepted passive child whose
-    // listener's accept queue is full: the ACK that would complete the
-    // handshake is dropped (TcpListenOverflow), and the child stays in
-    // SYN-RECEIVED to retransmit its SYN-ACK.
     pub(crate) hold_establishment: bool,
-    // `Endpoint::set_local_transmit_refusals`: fresh selections keep what a
-    // synchronous refusal must undo.
     pub(crate) local_refusals: bool,
     tlp_fresh_rtt: bool,
-    // A retransmission voided the pending samples (Karn) and no RTT sample
-    // has been taken since; with timestamps, an advancing ACK times its echo.
     karn_pending: bool,
-    // A substantiated suspend left the next TSval older than what the peer
-    // may hold: no further output, and the next timeout service ends this.
     timestamp_ambiguous: bool,
     sws_override: bool,
     cork: bool,
@@ -1564,7 +1177,6 @@ pub(crate) struct Connection {
     delayed_ack_disabled: bool,
     #[cfg_attr(test, allow(dead_code))]
     timestamp_granularity: TimestampGranularity,
-    // Inline fast-path guards so steady-state RX/TX/ACK/read/write skip `cold`.
     pub(crate) has_tx_timestamps: bool,
     pub(crate) has_rx_timestamps: bool,
     has_syn_data: bool,
@@ -1581,16 +1193,11 @@ pub(crate) struct Connection {
     initial_pacing_open: bool,
     syn_timed_out: bool,
     sack_omit: bool,
-    // Set when any timer outside loss/ACK/SWS/user becomes eligible,
-    // including clock-derived pacing and exhausted timestamp credit.
-    // Only a deadline calculation that checks them all may clear it.
     rare_timers: core::cell::Cell<bool>,
     receive_mss_offer: u16,
     consecutive_timeouts: u32,
     resource_probes: u32,
     limited_sent: u32,
-    // Hot timestamps/deadlines & rare-option fields checked on steady-state
-    // RX/ACK/read/write/TX/refresh (kept inline so normal path never derefs `cold`).
     application_progress_at: Instant,
     rcvq_time: Instant,
     persist_interval: u64,
@@ -1612,7 +1219,6 @@ pub(crate) struct Connection {
     pending_rst: Option<(Seq, bool)>,
     prr: Option<Prr>,
     sack_recovery: Option<SackRecovery>,
-    // --- Hot engines ---
     rtt: RttEstimator,
     send: SendBuffer,
     receive: RxQueue,
@@ -1641,11 +1247,6 @@ impl core::ops::DerefMut for Connection {
     }
 }
 
-// The production owner allocates an aligned Connection box per flow.
-// Cold state (repair_undo, PTB, PMTUD, timestamps, TFO, handshake,
-// managed path, local resource) lives in ConnectionCold while every field
-// touched on steady-state normal RX/ACK/read/write/TX stays inline on
-// Connection so the ordinary hot path touches zero cold cache lines.
 #[cfg(all(
     target_arch = "x86_64",
     target_pointer_width = "64",
@@ -1776,22 +1377,16 @@ impl Connection {
         if tuple.local.is_ipv4() != tuple.remote.is_ipv4() {
             return Err(Error::InvalidArgument);
         }
-        // A managed connection receives under its Host's derived capability
-        // for this family; a raw one under its configured legacy limits.
         if managed_path.is_some() != receive_capability.is_some()
             || receive_capability.is_some_and(|c| c.ipv6() == tuple.local.is_ipv4())
         {
             return Err(Error::InvalidState);
         }
         let receive_capability = receive_capability.map(crate::ReceiveIpCapability::mss);
-        // Non-jumbo family limits include the TCP header, not the IP header.
         let family_limit = if tuple.local.is_ipv4() { 65515 } else { 65535 };
         let receive_ip_payload_limit = config.receive_ip_payload_limit.min(family_limit);
         let mut send_ip_payload_limit = config.send_ip_payload_limit.min(family_limit);
         if !tuple.local.is_ipv4() && config.pmtud.is_none() {
-            // Without discovery, a legal minimum-MTU path must carry every
-            // packet. This send budget includes TCP options, but excludes the
-            // supported base IPv6 header; receive offers and storage stay independent.
             send_ip_payload_limit = send_ip_payload_limit.min((min_mtu(false) - 40) as u16);
         }
         let initial_window = initial_window_override.unwrap_or(config.initial_window);
@@ -1825,7 +1420,6 @@ impl Connection {
                     config.timebase.ticks_from_us(600_000_000),
                 )
                 .map(|mut pmtud| {
-                    // The binding delivers the path's administrative policy.
                     if let Some(path) = managed_path {
                         pmtud.set_policy_revision(path.snapshot.discovery_revision());
                         pmtud.set_discovery_disabled(path.snapshot.discovery_disabled());
@@ -1874,8 +1468,8 @@ impl Connection {
         let rtt = RttEstimator::with_timebase(config.rto_min_us, config.timebase);
         let rack = Rack::with_timebase(SPARE, config.timebase).map_err(|_| Error::NoMemory)?;
         let scoreboard = Scoreboard::with_capacity(0).map_err(|_| Error::NoMemory)?;
-        let storage = Self::storage()?;
-        let cold_storage = Self::cold_storage()?;
+        let storage = Self::alloc_uninit::<Self>()?;
+        let cold_storage = Self::alloc_uninit::<ConnectionCold>()?;
         let timestamp_tick = config.timestamp_granularity.tick_in(now, config.timebase);
         let ack_ato = config.ack_timeout_floor();
         let ack_max = config.timebase.ticks_from_us(config.delayed_ack_us) as u32;
@@ -1907,283 +1501,93 @@ impl Connection {
         let cold = Box::write(
             cold_storage,
             ConnectionCold {
-                repair_undo: None,
-                managed_path,
-                managed_results,
-                last_departure: None,
-                ptb: PtbRepair::default(),
-                pmtud,
-                tx_timestamps: TxTimestamps::default(),
-                rx_timestamps: RxTimestamps::default(),
-                input_timestamps: RxPacketTimestamps::default(),
-                tuple,
-                zone: None,
-                pacer: Pacer::default(),
-                pacing_deadline: None,
-                fast_open: None,
-                fast_open_response: None,
-                fast_open_learned: None,
-                fast_open_initial: 0,
-                fast_open_client_policy: crate::FastOpenClientPolicy::RequireCookie,
-                fast_open_response_committed: false,
-                fast_open_option_sent: false,
-                fast_open_early: false,
-                fast_open_peer_reset: false,
-                fast_open_write_pending: false,
-                deferred_tfo_push: false,
-                deferred_syn: None,
-                received_syn_data_start: None,
-                syn_payload_sent: 0,
-                syn_sent_at: None,
-                syn_timestamp_range: None,
-                syn_retransmissions: 0,
-                committed_syn_retransmissions: 0,
-                handshake_retransmission_limit: None,
-                syn_window,
-                peer_mss: config.mss,
-                receive_capability,
-                send_mss_limit: config.mss,
-                iss: Seq(iss),
-                irs: None,
-                passive_open: false,
-                syn_data_acked: false,
-                syn_data_fully_acked: false,
-                syn_delivered: false,
-                syn_committed: false,
-                syn_loss_detected: false,
-                invalid_scale_reported: false,
-                fin_sequence: None,
-                fin_sent_at: None,
-                fin_delivered: false,
-                fin_standalone: false,
-                fin_needs_separate_credit: false,
-                time_wait_deadline: None,
-                reset_echo: None,
-                reset_reply: false,
-                sack_fallback: None,
-                sack_data_turn: false,
-                tlp_end: None,
-                tlp_flight: None,
-                iw_epoch: None,
-                iw_started: false,
-                iw_fallback: false,
-                iw_setup_loss: false,
-                retransmit_burst: None,
-                growth_dupack_bytes: 0,
-                ecn_backoff: None,
-                ecn_ce_end: None,
-                shrink_unanswered_since: None,
-                keepalive_probes: 0,
-                keepalive: config.keepalive,
-                challenge_ack_start: None,
-                challenge_ack_sent: 0,
-                rcv_up: None,
-                local_resource: None,
-                last_pmtu_output: None,
-                last_discovery: None,
-                reserved_ledger: None,
-                reserved_retransmit_counts: None,
-                user_mss: config.user_mss,
-                config_mss: config.mss,
-                receive_ip_payload_limit,
-                initial_window,
-                pmtud_policy,
-                route_advice_pending: false,
-                send_ptb_charged: 0,
-                loss_events: crate::LossCounters::default(),
-                total_retrans: 0,
+                repair_undo: None, managed_path, managed_results, last_departure: None,
+                ptb: PtbRepair::default(), pmtud, tx_timestamps: TxTimestamps::default(),
+                rx_timestamps: RxTimestamps::default(), input_timestamps: RxPacketTimestamps::default(),
+                tuple, zone: None, pacer: Pacer::default(), pacing_deadline: None,
+                fast_open: None, fast_open_response: None, fast_open_learned: None,
+                fast_open_initial: 0, fast_open_client_policy: crate::FastOpenClientPolicy::RequireCookie,
+                fast_open_response_committed: false, fast_open_option_sent: false,
+                fast_open_early: false, fast_open_peer_reset: false, fast_open_write_pending: false,
+                deferred_tfo_push: false, deferred_syn: None, received_syn_data_start: None,
+                syn_payload_sent: 0, syn_sent_at: None, syn_timestamp_range: None,
+                syn_retransmissions: 0, committed_syn_retransmissions: 0,
+                handshake_retransmission_limit: None, syn_window, peer_mss: config.mss,
+                receive_capability, send_mss_limit: config.mss, iss: Seq(iss), irs: None,
+                passive_open: false, syn_data_acked: false, syn_data_fully_acked: false,
+                syn_delivered: false, syn_committed: false, syn_loss_detected: false,
+                invalid_scale_reported: false, fin_sequence: None, fin_sent_at: None,
+                fin_delivered: false, fin_standalone: false, fin_needs_separate_credit: false,
+                time_wait_deadline: None, reset_echo: None, reset_reply: false, sack_fallback: None,
+                sack_data_turn: false, tlp_end: None, tlp_flight: None, iw_epoch: None,
+                iw_started: false, iw_fallback: false, iw_setup_loss: false, retransmit_burst: None,
+                growth_dupack_bytes: 0, ecn_backoff: None, ecn_ce_end: None,
+                shrink_unanswered_since: None, keepalive_probes: 0, keepalive: config.keepalive,
+                challenge_ack_start: None, challenge_ack_sent: 0, rcv_up: None, local_resource: None,
+                last_pmtu_output: None, last_discovery: None, reserved_ledger: None,
+                reserved_retransmit_counts: None, user_mss: config.user_mss, config_mss: config.mss,
+                receive_ip_payload_limit, initial_window, pmtud_policy, route_advice_pending: false,
+                send_ptb_charged: 0, loss_events: crate::LossCounters::default(), total_retrans: 0,
                 receive_events: crate::memory::ReceiveMemoryEvents::default(),
-                send_min: send_sizes.min,
-                send_max: send_sizes.max,
-                receive_min: receive_sizes.min,
-                receive_max: receive_sizes.max,
-                rcvq_space: 0,
-                rcvq_seq: 0,
+                send_min: send_sizes.min, send_max: send_sizes.max,
+                receive_min: receive_sizes.min, receive_max: receive_sizes.max,
+                rcvq_space: 0, rcvq_seq: 0,
             },
         );
         let connection = Self {
-            config,
-            cold,
-            now,
-            acknowledged: 0,
-            send_base: Seq(iss).wrapping_add(1),
-            snd_una: Seq(iss),
-            snd_nxt: Seq(iss),
-            snd_sml: Seq(iss),
-            snd_wnd: 0,
-            max_snd_wnd: 0,
-            wl1: Seq(0),
-            wl2: Seq(0),
-            last_ack_sent: Seq(0),
-            advertised_edge: Seq(0),
+            config, cold, now, acknowledged: 0, send_base: Seq(iss).wrapping_add(1),
+            snd_una: Seq(iss), snd_nxt: Seq(iss), snd_sml: Seq(iss), snd_wnd: 0, max_snd_wnd: 0,
+            wl1: Seq(0), wl2: Seq(0), last_ack_sent: Seq(0), advertised_edge: Seq(0),
             read_window_cutoff: u32::MAX,
-            rcv_ssthresh: if receive_tuned {
-                receive_sizes.initial as u32
-            } else {
-                u32::MAX
-            },
-            mss,
-            send_space: send_capacity,
-            send_capacity,
-            receive_capacity,
-            received_read: 0,
-            received_total: 0,
-            receive_used: 0,
-            receive_room: usize::MAX,
-            send_entries_charged: 0,
-            receive_settled_storage: 0,
-            receive_charged: 0,
-            ip,
-            pseudo_header,
+            rcv_ssthresh: if receive_tuned { receive_sizes.initial as u32 } else { u32::MAX },
+            mss, send_space: send_capacity, send_capacity, receive_capacity,
+            received_read: 0, received_total: 0, receive_used: 0, receive_room: usize::MAX,
+            send_entries_charged: 0, receive_settled_storage: 0, receive_charged: 0,
+            ip, pseudo_header,
             wire_ports: (u32::from(tuple.local.port()) << 16) | u32::from(tuple.remote.port()),
-            managed_ip_payload_budget: u32::MAX,
-            send_ip_payload_limit,
-            ip_header_len,
-            input_segment_size: None,
-            ts_recent: 0,
-            ts_latest: 0,
-            timestamp_offset: 0,
-            timestamp_bytes: 0,
-            ts_recent_at: now,
-            timestamp_tick,
-            last_timestamp_sent_at: None,
-            last_received: now,
-            last_data_received: now,
-            last_sent: now,
-            progress_at: now,
-            peer_max_ack_delay_ticks,
-            user_timeout_us,
-            transport_ticks: [0; 3],
-            ack_ato,
-            ack_floor: ack_ato as u32,
-            ack_max,
-            unacked_bytes: 0,
-            ack_deadline: None,
-            ack_receive: None,
-            rto_deadline: None,
-            tlp_deadline: None,
-            loss_timer: None,
-            send_deadline: None,
-            sample: None,
-            rtt_sample_after: 0,
-            sample_review,
-            rcv_rtt_time: None,
-            rcv_rtt_us8: 0,
-            rcv_rtt_seq: Seq(0),
-            rcv_rtt_last_tsecr: 0,
-            rcv_scaling: (1, 1),
-            rcv_limit_scaling: (1, 2),
+            managed_ip_payload_budget: u32::MAX, send_ip_payload_limit, ip_header_len,
+            input_segment_size: None, ts_recent: 0, ts_latest: 0, timestamp_offset: 0,
+            timestamp_bytes: 0, ts_recent_at: now, timestamp_tick, last_timestamp_sent_at: None,
+            last_received: now, last_data_received: now, last_sent: now, progress_at: now,
+            peer_max_ack_delay_ticks, user_timeout_us, transport_ticks: [0; 3], ack_ato,
+            ack_floor: ack_ato as u32, ack_max, unacked_bytes: 0, ack_deadline: None,
+            ack_receive: None, rto_deadline: None, tlp_deadline: None, loss_timer: None,
+            send_deadline: None, sample: None, rtt_sample_after: 0, sample_review,
+            rcv_rtt_time: None, rcv_rtt_us8: 0, rcv_rtt_seq: Seq(0), rcv_rtt_last_tsecr: 0,
+            rcv_scaling: (1, 1), rcv_limit_scaling: (1, 2),
             rcv_memory_limit: core::cell::Cell::new(RCV_MEMORY_LIMIT_UNSET),
             received_mss: crate::receive_metadata::ReceiveMss::new(receive_mss_offer),
-            last_output_range: None,
-            events: PendingEvents::default(),
-            state: State::SynSent,
-            dropped: None,
-            reason: None,
-            local_scale,
-            peer_scale: 0,
-            ack_quick: 0,
-            duplicate_acks: 0,
-            last_output_ecn: 0,
-            unacked_segments: 0,
-            scaling: false,
-            timestamps: false,
-            sack_send: false,
-            sack_receive: false,
-            handshake_complete: false,
-            send_issued: false,
-            shutdown: false,
-            read_closed: false,
-            slow_path: true,
-            refresh_work: false,
-            send_purge_pending: false,
-            large_send_ring: false,
-            large_ledgers,
-            send_backpressured: false,
-            send_memory_waiting: false,
-            send_tuned,
-            send_expand_pending: false,
-            receive_tuned,
-            memory_pressure: false,
-            receive_memory_low: true,
-            syn_pending: true,
-            challenge_ack_pending: false,
-            retx_pending: false,
-            probe_pending: false,
-            keepalive_pending: false,
-            tlp_pending: false,
-            ack_pending: false,
-            ack_engine_initialized: false,
-            ack_interactive: false,
-            ack_nomem: false,
-            limited_pending: false,
-            ecn_sent_setup: false,
-            ecn_sent_plain: false,
-            ecn_peer_setup: false,
-            ecn_peer_plain: false,
-            ecn_echo: false,
-            ecn_cwr_pending: false,
-            accepted_metadata: false,
-            hold_establishment: false,
-            local_refusals: false,
-            tlp_fresh_rtt: false,
-            karn_pending: false,
-            timestamp_ambiguous: false,
-            sws_override: false,
-            cork: false,
-            more: false,
-            nagle,
-            adaptive_ack,
-            delayed_ack_disabled,
-            timestamp_granularity,
-            has_tx_timestamps: false,
-            has_rx_timestamps: false,
-            has_syn_data: false,
-            iw_open: initial_window == InitialWindow::Iw10,
-            cold_tx_dirty: false,
-            has_retransmit_burst: false,
-            has_shrink_unanswered: false,
-            has_receive_events: false,
-            has_pmtud,
-            has_keepalive,
-            has_managed_path,
-            has_local_resource: false,
-            ptb_active: false,
-            initial_pacing_open: true,
-            syn_timed_out: false,
-            sack_omit: false,
-            rare_timers,
-            receive_mss_offer,
-            consecutive_timeouts: 0,
-            resource_probes: 0,
-            limited_sent: 0,
-            application_progress_at: now,
-            rcvq_time: now,
-            persist_interval: 0,
-            sws_deadline: None,
-            cork_deadline: None,
-            keepalive_deadline: None,
-            persist_deadline: None,
-            persist_unanswered_since: None,
-            ecn_pause: None,
-            sample_departure: None,
-            application_timeout_us: None,
-            cork_flush: None,
-            snd_up: None,
-            advertised_snd_up: None,
-            limited_end: None,
-            sack_guard: None,
-            fast_open_retry: None,
-            sack_post_rto: None,
-            pending_rst: None,
-            prr: None,
-            sack_recovery: None,
-            rtt,
-            send,
-            receive: RxQueue::new(Seq(0)),
-            rack,
-            scoreboard,
-            congestion,
+            last_output_range: None, events: PendingEvents::default(), state: State::SynSent,
+            dropped: None, reason: None, local_scale, peer_scale: 0, ack_quick: 0,
+            duplicate_acks: 0, last_output_ecn: 0, unacked_segments: 0,
+            scaling: false, timestamps: false, sack_send: false, sack_receive: false,
+            handshake_complete: false, send_issued: false, shutdown: false, read_closed: false,
+            slow_path: true, refresh_work: false, send_purge_pending: false,
+            large_send_ring: false, large_ledgers, send_backpressured: false,
+            send_memory_waiting: false, send_tuned, send_expand_pending: false, receive_tuned,
+            memory_pressure: false, receive_memory_low: true, syn_pending: true,
+            challenge_ack_pending: false, retx_pending: false, probe_pending: false,
+            keepalive_pending: false, tlp_pending: false, ack_pending: false,
+            ack_engine_initialized: false, ack_interactive: false, ack_nomem: false,
+            limited_pending: false, ecn_sent_setup: false, ecn_sent_plain: false,
+            ecn_peer_setup: false, ecn_peer_plain: false, ecn_echo: false,
+            ecn_cwr_pending: false, accepted_metadata: false, hold_establishment: false,
+            local_refusals: false, tlp_fresh_rtt: false, karn_pending: false,
+            timestamp_ambiguous: false, sws_override: false, cork: false, more: false,
+            nagle, adaptive_ack, delayed_ack_disabled, timestamp_granularity,
+            has_tx_timestamps: false, has_rx_timestamps: false, has_syn_data: false,
+            iw_open: initial_window == InitialWindow::Iw10, cold_tx_dirty: false,
+            has_retransmit_burst: false, has_shrink_unanswered: false, has_receive_events: false,
+            has_pmtud, has_keepalive, has_managed_path, has_local_resource: false,
+            ptb_active: false, initial_pacing_open: true, syn_timed_out: false, sack_omit: false,
+            rare_timers, receive_mss_offer, consecutive_timeouts: 0, resource_probes: 0,
+            limited_sent: 0, application_progress_at: now, rcvq_time: now, persist_interval: 0,
+            sws_deadline: None, cork_deadline: None, keepalive_deadline: None,
+            persist_deadline: None, persist_unanswered_since: None, ecn_pause: None,
+            sample_departure: None, application_timeout_us: None, cork_flush: None, snd_up: None,
+            advertised_snd_up: None, limited_end: None, sack_guard: None, fast_open_retry: None,
+            sack_post_rto: None, pending_rst: None, prr: None, sack_recovery: None,
+            rtt, send, receive: RxQueue::new(Seq(0)), rack, scoreboard, congestion,
             #[cfg(test)]
             local_tx: with_local_tx.then(TxPool::heap_default),
         };
@@ -2207,33 +1611,15 @@ impl Connection {
             .min(config.advertised_mss.unwrap_or(u16::MAX))
     }
 
-    // A connection's heap home. The value is copied into it once, and
-    // from then on only the pointer moves: through the endpoint's
-    // constructors into its slot and out at reclaim. Fallible, as every
-    // other allocation of a connection is: Box::new aborts when memory runs
-    // out.
-    fn storage() -> Result<Box<MaybeUninit<Self>>, Error> {
-        let layout = core::alloc::Layout::new::<Self>();
-        // SAFETY: a Connection is not zero-sized.
-        let pointer = unsafe { alloc::alloc::alloc(layout) }.cast::<MaybeUninit<Self>>();
-        if pointer.is_null() {
+    fn alloc_uninit<T>() -> Result<Box<MaybeUninit<T>>, Error> {
+        let layout = core::alloc::Layout::new::<T>();
+        // SAFETY: T is non-zero sized and layout matches Box<MaybeUninit<T>>.
+        let ptr = unsafe { alloc::alloc::alloc(layout) }.cast::<MaybeUninit<T>>();
+        if ptr.is_null() {
             return Err(Error::NoMemory);
         }
-        // SAFETY: allocated by the global allocator with the layout Box uses
-        // for this type; a MaybeUninit needs no initialization.
-        Ok(unsafe { Box::from_raw(pointer) })
-    }
-
-    fn cold_storage() -> Result<Box<MaybeUninit<ConnectionCold>>, Error> {
-        let layout = core::alloc::Layout::new::<ConnectionCold>();
-        // SAFETY: ConnectionCold is not zero-sized.
-        let pointer = unsafe { alloc::alloc::alloc(layout) }.cast::<MaybeUninit<ConnectionCold>>();
-        if pointer.is_null() {
-            return Err(Error::NoMemory);
-        }
-        // SAFETY: allocated by the global allocator with the layout Box uses
-        // for this type; a MaybeUninit needs no initialization.
-        Ok(unsafe { Box::from_raw(pointer) })
+        // SAFETY: allocated by the global allocator with MaybeUninit<T>'s layout.
+        Ok(unsafe { Box::from_raw(ptr) })
     }
 
     #[cfg(test)]
@@ -2245,14 +1631,8 @@ impl Connection {
         syn: &Segment<'_>,
     ) -> Result<Self, Error> {
         Self::passive_with_receive(
-            tuple,
-            config.into(),
-            iss,
-            now,
-            syn,
-            false,
-            RxTimestamps::default(),
-            RxPacketTimestamps::default(),
+            tuple, config.into(), iss, now, syn, false,
+            RxTimestamps::default(), RxPacketTimestamps::default(),
         )
     }
 
@@ -2266,141 +1646,69 @@ impl Connection {
     #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn passive_with_receive(
-        tuple: Tuple,
-        config: ConnectionConfig,
-        iss: u32,
-        now: Instant,
-        syn: &Segment<'_>,
-        early_authorized: bool,
-        rx_timestamps: RxTimestamps,
-        timestamps: RxPacketTimestamps,
+        tuple: Tuple, config: ConnectionConfig, iss: u32, now: Instant, syn: &Segment<'_>,
+        early_authorized: bool, rx_timestamps: RxTimestamps, timestamps: RxPacketTimestamps,
     ) -> Result<Self, Error> {
         Self::passive_with_path(
-            tuple,
-            config,
-            iss,
-            now,
-            syn,
-            early_authorized,
-            rx_timestamps,
-            timestamps,
-            None,
-            None,
-            None,
+            tuple, config, iss, now, syn, early_authorized, rx_timestamps, timestamps, None, None, None,
         )
         .map(|connection| *connection)
     }
 
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn passive_in_endpoint(
-        tuple: Tuple,
-        config: SharedConfig,
-        iss: u32,
-        now: Instant,
-        syn: &Segment<'_>,
-        early_authorized: bool,
-        rx_timestamps: RxTimestamps,
-        timestamps: RxPacketTimestamps,
-        managed_path: Option<crate::PreparedPath>,
-        receive_capability: Option<crate::ReceiveIpCapability>,
+        tuple: Tuple, config: SharedConfig, iss: u32, now: Instant, syn: &Segment<'_>,
+        early_authorized: bool, rx_timestamps: RxTimestamps, timestamps: RxPacketTimestamps,
+        managed_path: Option<crate::PreparedPath>, receive_capability: Option<crate::ReceiveIpCapability>,
         initial_ip_header_len: Option<u16>,
     ) -> Result<Box<Self>, Error> {
         Self::passive_with_path_inner(
-            tuple,
-            config,
-            iss,
-            now,
-            syn,
-            early_authorized,
-            rx_timestamps,
-            timestamps,
-            managed_path,
-            receive_capability,
-            initial_ip_header_len,
-            false,
+            tuple, config, iss, now, syn, early_authorized, rx_timestamps, timestamps,
+            managed_path, receive_capability, initial_ip_header_len, false,
         )
     }
 
     #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn passive_with_path(
-        tuple: Tuple,
-        config: ConnectionConfig,
-        iss: u32,
-        now: Instant,
-        syn: &Segment<'_>,
-        early_authorized: bool,
-        rx_timestamps: RxTimestamps,
-        timestamps: RxPacketTimestamps,
-        managed_path: Option<crate::PreparedPath>,
-        receive_capability: Option<crate::ReceiveIpCapability>,
+        tuple: Tuple, config: ConnectionConfig, iss: u32, now: Instant, syn: &Segment<'_>,
+        early_authorized: bool, rx_timestamps: RxTimestamps, timestamps: RxPacketTimestamps,
+        managed_path: Option<crate::PreparedPath>, receive_capability: Option<crate::ReceiveIpCapability>,
         initial_ip_header_len: Option<u16>,
     ) -> Result<Box<Self>, Error> {
         let shared = SharedConfig::try_new(config)?;
         Self::passive_with_path_inner(
-            tuple,
-            shared,
-            iss,
-            now,
-            syn,
-            early_authorized,
-            rx_timestamps,
-            timestamps,
-            managed_path,
-            receive_capability,
-            initial_ip_header_len,
-            true,
+            tuple, shared, iss, now, syn, early_authorized, rx_timestamps, timestamps,
+            managed_path, receive_capability, initial_ip_header_len, true,
         )
     }
 
     #[allow(clippy::too_many_arguments)]
     fn passive_with_path_inner(
-        tuple: Tuple,
-        config: SharedConfig,
-        iss: u32,
-        now: Instant,
-        syn: &Segment<'_>,
-        early_authorized: bool,
-        rx_timestamps: RxTimestamps,
-        timestamps: RxPacketTimestamps,
-        managed_path: Option<crate::PreparedPath>,
-        receive_capability: Option<crate::ReceiveIpCapability>,
-        initial_ip_header_len: Option<u16>,
-        with_local_tx: bool,
+        tuple: Tuple, config: SharedConfig, iss: u32, now: Instant, syn: &Segment<'_>,
+        early_authorized: bool, rx_timestamps: RxTimestamps, timestamps: RxPacketTimestamps,
+        managed_path: Option<crate::PreparedPath>, receive_capability: Option<crate::ReceiveIpCapability>,
+        initial_ip_header_len: Option<u16>, with_local_tx: bool,
     ) -> Result<Box<Self>, Error> {
         if syn.header.flags & (SYN | ACK | RST) != SYN {
             return Err(Error::InvalidArgument);
         }
         timestamps.validate(config.timebase)?;
-        // Before handshake validation, authorized early responses use the
-        // conservative RFC5681 startup profile even if ordinary opens opt in
-        // to IW10. Select it before constructing the actual controller so MSS
-        // negotiation, pacing and every output path share the same authority.
         let initial_window_override = early_authorized.then_some(InitialWindow::Rfc5681);
         let mut connection = Self::active_with_path_inner(
-            tuple,
-            config,
-            initial_window_override,
-            iss,
-            now,
-            managed_path,
-            receive_capability,
-            initial_ip_header_len,
-            with_local_tx,
+            tuple, config, initial_window_override, iss, now,
+            managed_path, receive_capability, initial_ip_header_len, with_local_tx,
         )?;
         connection.has_rx_timestamps = rx_timestamps.enabled();
         connection.cold.rx_timestamps = rx_timestamps;
         connection.cold.input_timestamps = timestamps;
         connection.cold.passive_open = true;
-        // Listener policy authorizes an early child even for a server-first
-        // exchange. Payload presence separately controls readable data.
         connection.cold.fast_open_early = early_authorized;
         if connection.learn_syn(syn, early_authorized) {
             return Err(Error::NoMemory);
         }
         connection.cold.input_timestamps = RxPacketTimestamps::default();
         connection.state = State::SynReceived;
-        // SYN data the queue holds is charged from the open.
         connection.receive_settled_storage = connection.receive.storage();
         connection.receive_charged = connection.receive_settled_storage;
         Ok(connection)
@@ -2413,121 +1721,61 @@ impl Connection {
         Ok(())
     }
 
-    // What a connection allocates at open, its charge until the first write:
-    // the sender ledgers' initial entries (the RACK ledger's SPARE entries,
-    // the scoreboard's four spare ranges). The send queue entries and the
-    // ledgers' growth are allocated, and charged, at write; received data is
-    // charged as it is held (`settle_receive_charge`), as Linux charges skbs
-    // to sk_rmem_alloc when they are queued.
     pub(crate) fn open_bytes(_mss: usize) -> Option<usize> {
         Rack::storage_bytes(SPARE)?.checked_add(Scoreboard::allocation_bytes(0)?)
     }
 
-    // What the connection's buffers and records hold allocated, as last
-    // settled with the Endpoint: its share of the endpoint's
-    // max_buffer_bytes.
     #[inline(always)]
     pub(crate) fn pmtud_active(&self) -> bool {
-        #[cfg(not(test))]
-        {
-            self.has_pmtud
-        }
-        #[cfg(test)]
-        {
-            self.cold.pmtud.is_some()
-        }
+        #[cfg(not(test))] { self.has_pmtud }
+        #[cfg(test)] { self.cold.pmtud.is_some() }
     }
 
     #[inline]
     pub(crate) fn pmtud_blocks_fast_path(&self) -> bool {
-        self.pmtud_active()
-            && self
-                .cold
-                .pmtud
-                .as_ref()
-                .is_some_and(|p| p.blocks_fast_path())
+        self.pmtud_active() && self.cold.pmtud.as_ref().is_some_and(|p| p.blocks_fast_path())
     }
 
     #[inline(always)]
     fn adaptive_ack_active(&self) -> bool {
-        #[cfg(not(test))]
-        {
-            self.adaptive_ack
-        }
-        #[cfg(test)]
-        {
-            self.config.adaptive_ack
-        }
+        #[cfg(not(test))] { self.adaptive_ack }
+        #[cfg(test)] { self.config.adaptive_ack }
     }
 
     #[inline(always)]
     fn delayed_ack_disabled(&self) -> bool {
-        #[cfg(not(test))]
-        {
-            self.delayed_ack_disabled
-        }
-        #[cfg(test)]
-        {
-            self.config.delayed_ack_us == 0
-        }
+        #[cfg(not(test))] { self.delayed_ack_disabled }
+        #[cfg(test)] { self.config.delayed_ack_us == 0 }
     }
 
     #[inline(always)]
     fn timestamp_granularity_active(&self) -> TimestampGranularity {
-        #[cfg(not(test))]
-        {
-            self.timestamp_granularity
-        }
-        #[cfg(test)]
-        {
-            self.config.timestamp_granularity
-        }
+        #[cfg(not(test))] { self.timestamp_granularity }
+        #[cfg(test)] { self.config.timestamp_granularity }
     }
 
     #[inline(always)]
     fn keepalive_active(&self) -> bool {
-        #[cfg(not(test))]
-        {
-            self.has_keepalive
-        }
-        #[cfg(test)]
-        {
-            self.cold.keepalive.is_some()
-        }
+        #[cfg(not(test))] { self.has_keepalive }
+        #[cfg(test)] { self.cold.keepalive.is_some() }
     }
 
     #[inline(always)]
     fn managed_path_active(&self) -> bool {
-        #[cfg(not(test))]
-        {
-            self.has_managed_path
-        }
-        #[cfg(test)]
-        {
-            self.cold.managed_path.is_some()
-        }
+        #[cfg(not(test))] { self.has_managed_path }
+        #[cfg(test)] { self.cold.managed_path.is_some() }
     }
 
     #[inline(always)]
     fn local_resource_active(&self) -> bool {
-        #[cfg(not(test))]
-        {
-            self.has_local_resource
-        }
-        #[cfg(test)]
-        {
-            self.cold.local_resource.is_some()
-        }
+        #[cfg(not(test))] { self.has_local_resource }
+        #[cfg(test)] { self.cold.local_resource.is_some() }
     }
 
     #[inline(always)]
     fn ptb_is_active(&self) -> bool {
-        #[cfg(not(test))]
-        {
-            self.ptb_active
-        }
-        #[cfg(test)]
-        {
+        #[cfg(not(test))] { self.ptb_active }
+        #[cfg(test)] {
             self.ptb_active
                 || self.cold.send_ptb_charged != 0
                 || self.cold.ptb.pending != 0
@@ -2539,12 +1787,8 @@ impl Connection {
 
     #[inline(always)]
     fn tx_timestamps_active(&self) -> bool {
-        #[cfg(not(test))]
-        {
-            self.has_tx_timestamps
-        }
-        #[cfg(test)]
-        {
+        #[cfg(not(test))] { self.has_tx_timestamps }
+        #[cfg(test)] {
             self.has_tx_timestamps
                 || !self.cold.tx_timestamps.is_empty()
                 || self.cold.tx_timestamps.signalled()
@@ -2702,17 +1946,6 @@ impl Connection {
         self.send.dup_tx_parts(pool, offset, count, out)
     }
 
-    // The receive queue's storage as charged becomes its storage now. As
-    // Linux's sk_mem_charge and sk_mem_uncharge move sk_forward_alloc, the
-    // forward allocation takes a growth it covers and keeps what the queue
-    // releases: up to RECEIVE_FORWARD, as sk_mem_reclaim keeps less than a
-    // page. A closed connection returns all its excess on a settlement
-    // without growth, along with its send storage (`purge_send_queue`). The
-    // connection's receive charge moves from the first to the second
-    // value, and the Endpoint's budget with it: by exactly the growth the
-    // forward allocation does not cover, so the budget is charged what it
-    // admitted. Input and reads settle at once; any other change of the
-    // queue (a clear, SACK output's anchors) leaves refresh work.
     pub(crate) fn settle_receive_charge(&mut self) -> Option<(usize, usize)> {
         self.settle_receive_storage(self.receive.storage())
     }
@@ -2741,8 +1974,6 @@ impl Connection {
         Some((charged, new_charge))
     }
 
-    // General input can consume or clear a frame in several phases. Keep
-    // its lender's allocation alive until the last use of the segment.
     pub(crate) fn with_input_lend<R>(
         &mut self,
         backing: Option<&mut Option<crate::RxFrame>>,
@@ -2760,7 +1991,6 @@ impl Connection {
         }
     }
 
-    // Whether the receive queue holds a frame whose bytes lie in `bytes`.
     #[cfg(debug_assertions)]
     pub(crate) fn receive_holds(&self, bytes: core::ops::Range<usize>) -> bool {
         self.receive.holds(bytes)
@@ -2787,8 +2017,6 @@ impl Connection {
         (self.send.capacity(), self.receive_capacity)
     }
 
-    // Shorthand for tests: both setters. The charge limit is left from
-    // when a larger receive size grew a ring; neither setter allocates.
     #[cfg(test)]
     pub(crate) fn set_buffer_capacities(
         &mut self,
@@ -2802,9 +2030,6 @@ impl Connection {
         Ok(())
     }
 
-    // The send limit, locked as SO_SNDBUF sets SOCK_SNDBUF_LOCK: neither
-    // expansion nor pressure changes it. It allocates nothing; the next
-    // write grows the send ring.
     pub(crate) fn set_send_buffer(&mut self, send: usize) {
         self.set_send_limit(send);
         self.send_tuned = false;
@@ -2815,13 +2040,9 @@ impl Connection {
         self.refresh_writable();
     }
 
-    // The receive window, locked as SO_RCVBUF sets SOCK_RCVBUF_LOCK: DRS no
-    // longer grows it. A limit, as SO_RCVBUF is: it allocates nothing, and
-    // a smaller one never retracts the window already offered.
     pub(crate) fn set_receive_buffer(&mut self, receive: usize) {
         let old_window = self.advertised_window(false);
         self.receive_tuned = false;
-        // A locked direction offers its whole window, as a fixed one.
         self.rcv_ssthresh = u32::MAX;
         self.receive_capacity = receive;
         //= https://www.rfc-editor.org/rfc/rfc7323#section-2.1
@@ -2832,7 +2053,6 @@ impl Connection {
         //# This determines the scale factor, and therefore no new user interface
         //# is needed for window scaling.
         if self.handshake_pending() && self.snd_nxt == self.cold.iss {
-            // No local SYN has reached the wire, including after failed output.
             self.local_scale = window_scale(receive);
             self.cold.syn_window = if self.receive.eof() {
                 0
@@ -2856,8 +2076,6 @@ impl Connection {
         }
     }
 
-    // A setter's writability: an open send direction that is
-    // `stream_writable`.
     fn refresh_writable(&mut self) {
         self.events.set(
             Signal::Writable,
@@ -2887,7 +2105,6 @@ impl Connection {
     pub(crate) fn state(&self) -> State {
         self.state
     }
-    // Set only by validated handshake ACK processing, never inferred from state.
     pub(crate) fn handshake_complete(&self) -> bool {
         self.handshake_complete
     }
@@ -2937,9 +2154,6 @@ impl Connection {
         )
     }
 
-    // A supplied cookie is a credential obtained from this server, including
-    // an explicitly agreed zero cookie for a protected RFC7413 section7.3 service.
-    // It is still serialized as a Fast Open option; no omitted-option bypass.
     pub(crate) fn prepare_fast_open_with_server_cookie_in(
         &mut self,
         pool: &mut TxPool,
@@ -2992,15 +2206,8 @@ impl Connection {
         } else {
             1220
         });
-        // SYN data fits the cached peer MSS or, without one, the MSS this
-        // end offers, as Linux's tcp_send_syn_data clamps it (mss_clamp =
-        // advmss unless tcp_fastopen_cache_get has an MSS). The actual peer
-        // MSS defaults above stay for a SYN-ACK without the option.
         self.refresh_send_space();
         let admission_mss = peer_mss.unwrap_or(self.receive_mss_offer);
-        // Reserve the entire option budget (MAX_TCP_OPTION_SPACE), including
-        // cookies up to 16 bytes. A changed path may clip the SYN further;
-        // all accepted bytes remain queued.
         let limit = usize::from(
             admission_mss
                 .min(self.cold.config_mss)
@@ -3013,10 +2220,6 @@ impl Connection {
         if count == 0 {
             return Ok(0);
         }
-        // Defer the internal automatic PUSH; explicit application marks still
-        // apply to SYN data and are never suppressed by the output path.
-        // Storage refused for the data leaves a plain SYN, as Linux's
-        // tcp_send_syn_data falls back when it cannot allocate syn_data.
         if self.prepare_send_metadata_in(pool, count, None, max_additional, None)? {
             self.send_memory_waiting = false;
             self.send_backpressured = false;
@@ -3155,8 +2358,6 @@ impl Connection {
             )
     }
 
-    // What TIME-WAIT keeps once this connection is gone; None before it is
-    // in TIME-WAIT with nothing left to send.
     pub(crate) fn time_wait_record(
         &self,
         hop_limit: u8,
@@ -3168,10 +2369,6 @@ impl Connection {
         if self.state != State::TimeWait || !self.output_idle() {
             return None;
         }
-        // The ACK of the peer's FIN has gone out. The record answers with
-        // the window that ACK offered, as Linux's tcp_time_wait keeps
-        // tw_rcv_wnd = tcp_receive_window(tp) and tcp_v4_timewait_ack /
-        // tcp_v6_timewait_ack send tw_rcv_wnd >> tw_rcv_wscale.
         debug_assert_eq!(self.last_ack_sent, self.receive.next());
         Some(crate::time_wait::Record {
             tuple: self.scoped_tuple(),
@@ -3205,8 +2402,6 @@ impl Connection {
         crate::time_wait::reincarnation_iss(self.snd_nxt, candidate)
     }
 
-    // TIME-WAIT ends: at its timer, or when a reopening SYN gave the tuple
-    // to a new connection.
     pub(crate) fn end_time_wait(&mut self) {
         debug_assert_eq!(self.state, State::TimeWait);
         self.state = State::Closed;
@@ -3226,7 +2421,6 @@ impl Connection {
         self.now
     }
 
-    // Read-only sampling also covers dormant connections whose clock lags Endpoint.
     pub(crate) fn transport_info_at(&self, now: Instant) -> TransportInfo {
         let counts = self
             .cold.reserved_retransmit_counts
@@ -3326,7 +2520,6 @@ impl Connection {
     fn limited_chronograph(&self) -> Option<usize> {
         let flight = self.flight();
         let room = self.snd_wnd.saturating_sub(flight);
-        // A full segment of peer credit also covers a standalone FIN.
         if !self.send_backpressured && room >= self.mss as u32 && room != 0 {
             return None;
         }
@@ -3335,8 +2528,6 @@ impl Connection {
 
     fn window_or_buffer_limited(&self, flight: u32, room: u32) -> Option<usize> {
         let unsent = self.notsent_bytes();
-        // Linux chronographs prioritize sndbuf over rwnd. Here NOSPACE means
-        // an actual short/blocked core write, and ends at core writable credit.
         if self.send_backpressured
             && self.send_space_remaining() == 0
             && unsent == 0
@@ -3346,8 +2537,6 @@ impl Connection {
             return Some(2);
         }
         let next_payload = unsent.min(self.mss) as u32;
-        // Standalone FIN needs one peer-window sequence unit, but no
-        // payload cwnd credit. Match transmit's PRR/recovery admission.
         let standalone_fin = unsent == 0
             && self.shutdown
             && self.cold.fin_sequence.is_none()
@@ -3388,28 +2577,21 @@ impl Connection {
     }
 
     fn tlp_arm_packets<const STREAM: bool>(&self) -> Option<u32> {
-        // Plain state tests first, the flight before all (an ACK of every
-        // byte arms nothing, as tcp_set_xmit_timer tests packets_out
-        // first); the composite rack_enabled and synchronized last.
         if !(self.config.tlp
             && (STREAM || self.flight() != 0 && self.snd_wnd != 0)
             && self.consecutive_timeouts == 0
             && (STREAM || !self.retx_pending)
             && self.rack.deadline.is_none()
-            // A clear slow_path leaves only the ledger's validity of these.
             && (!self.slow_path && self.rack.valid()
                 || (STREAM || self.sack_post_rto.is_none())
                     && !self.congestion.in_recovery()
                     && self.ecn_pause.is_none_or(|deadline| self.now >= deadline)
                     && self.rack_enabled())
-            // A loss probe must not bypass the PTB Restart allowance or
-            // ordinary admission of known-dropped ranges.
             && (STREAM || self.ptb_idle())
             && (STREAM || self.synchronized()))
         {
             return None;
         }
-        // Reuse the ledger's original data packet count if this event arms a PTO.
         let counts = self.rack.packet_counts();
         (counts.sacked == 0).then_some(counts.unacked)
     }
@@ -3418,8 +2600,6 @@ impl Connection {
         self.tlp_arm_packets::<false>().is_some()
     }
 
-    // Only this value is armed. The protocol-specific deadlines are candidate
-    // expirations, not independent timers; RTO remains an unarmed reference.
     //= https://www.rfc-editor.org/rfc/rfc8985#section-8
     //# The RACK reordering timer, the TLP PTO timer, the RTO, and Zero
     //# Window Probe (ZWP) timer [RFC793] are mutually exclusive and are used
@@ -3512,8 +2692,6 @@ impl Connection {
         if packets > 1 {
             pto = pto.saturating_add(config.timebase.ticks_from_us(config.tlp_timer_margin_us));
         }
-        // Short originals retain their peer-delay floor even when ledger
-        // splits leave no whole outstanding packet.
         if has_short() {
             pto = pto.max(srtt.saturating_add(peer_delay));
         }
@@ -3521,15 +2699,12 @@ impl Connection {
     }
 
     fn tlp_flight_packets(&self, data_packets: u32) -> u32 {
-        // A standalone FIN, or the FIN left after its data was acknowledged,
-        // counts as one more packet than the data ledger reports.
         let fin_packet = self.cold.fin_sequence.is_some_and(|fin| {
             fin.at_or_after(self.snd_una) && (self.cold.fin_standalone || fin == self.snd_una)
         });
         data_packets + u32::from(fin_packet)
     }
 
-    // Keep the timebase, MSS and ledger reads off the sampled single-packet path.
     #[inline(never)]
     fn other_tlp_interval(&mut self, packets: u32) -> u64 {
         Self::tlp_fallback_interval(
@@ -3548,10 +2723,6 @@ impl Connection {
         self.now.saturating_add(pto).min(rto)
     }
 
-    // The PTO deadline for `packets`, tlp_arm_packets() as the caller has
-    // just computed it (a loss timer selection must follow). Linux likewise
-    // recomputes the probe timeout on each arm and only resets its timer
-    // (tcp_schedule_loss_probe).
     fn arm_tlp(&mut self, packets: Option<u32>) {
         debug_assert_eq!(packets, self.tlp_arm_packets::<false>());
         if let Some(data_packets) = packets {
@@ -3571,10 +2742,8 @@ impl Connection {
         self.tlp_pending = false;
         self.cold.tlp_end = None;
         self.cold.tlp_flight = None;
-        // Do not manufacture the fresh RTT sample required since the last probe.
     }
 
-    // Called only for validated ACKs, before advancing SND.UNA.
     //= https://www.rfc-editor.org/rfc/rfc8985#section-7.4.2
     //= reason=Without matching DSACK or bare duplicate ACK, ACK strictly beyond probe end reports repaired loss; equality keeps ambiguity pending.
     //# If the TLP
@@ -3660,8 +2829,6 @@ impl Connection {
         if self.rack_enabled() {
             self.rack.pipe()
         } else {
-            // Outstanding PTB copies committed above HighRxt are in transit
-            // too, though SetPipe's HighRxt term does not see them.
             self.scoreboard
                 .pipe(self.snd_una, self.data_high(), high_rxt, self.mss as u32)
                 + self.ptb_copy_pipe()
@@ -3679,27 +2846,15 @@ impl Connection {
         )
     }
 
-    // PRR admits whole packets: Linux's tcp_cwnd_reduction sets cwnd in
-    // packets, and tcp_xmit_retransmit_queue and tcp_write_xmit send whole
-    // skbs within it. A packet carries up to one SMSS, so a credit of n
-    // admits n segments of any size, never a segment cut to a byte remainder.
     fn prr_bytes(&self, prr: Prr) -> u32 {
         prr.credit().saturating_mul(self.mss as u32)
     }
 
-    // PRR's packets are RACK's transmission units, Linux's skbs: an
-    // original packet, or each piece a repair cut it into, as
-    // tcp_retransmit_skb's tcp_fragment splits an skb. A unit counts as
-    // delivered once all of it is cumulatively acknowledged or SACKed.
-    // Those neither (Linux packets_out - sacked_out) are PRR's RecoverFS,
-    // and the drop in them is an ACK's DeliveredData (tcp_newly_delivered).
     fn prr_unsacked(&self) -> u32 {
         let c = self.rack.diagnostic_packet_counts();
         c.unacked.saturating_sub(c.sacked)
     }
 
-    // PRR's inflight in packets, Linux's tcp_packets_in_flight:
-    // packets_out - (sacked_out + lost_out) + retrans_out.
     fn prr_in_flight(&self) -> u32 {
         let c = self.rack.diagnostic_packet_counts();
         c.unacked
@@ -3707,16 +2862,10 @@ impl Connection {
             .saturating_add(c.retransmitted)
     }
 
-    // PRR's ssthresh in packets, as Linux keeps snd_ssthresh: the packets
-    // that hold the byte target, rounded up. A partly acknowledged or short
-    // packet leaves the byte target a fraction of SMSS above a whole count;
-    // Linux's packet ssthresh still counts that packet, and rounding down
-    // would leave the headroom byte PRR had, but no packet to use it.
     fn prr_target(&self) -> u32 {
         self.congestion.recovery_target().div_ceil(self.mss as u32)
     }
 
-    // cwnd = inflight + SndCnt, in packets (Linux tcp_snd_cwnd_set), as bytes.
     fn set_prr_window(&mut self, pipe: u32, prr: Prr) {
         self.congestion.prr_window(
             pipe.saturating_add(prr.credit())
@@ -3851,9 +3000,6 @@ impl Connection {
             self.sack_recovery.is_some() || self.sack_post_rto.is_some(),
             self.rtt.srtt(),
         );
-        // RFC 8985 section 9.3 requires an additional response in the absence
-        // of PRR, not merely when PRR is disabled in configuration. Active PRR
-        // handles fresh loss through pipe and SafeACK (RFC 9937 section 6.2).
         let new_response = retransmission_lost && self.prr.is_none();
         if retransmission_lost {
             self.note_probe_loss(self.snd_una, true);
@@ -3874,8 +3020,6 @@ impl Connection {
         (new_response, further_loss)
     }
 
-    // Holds the new part of `payload`, the stream from `sequence`, within
-    // `limit`, the right edge of the window offered.
     fn receive_payload<const IN_ORDER: bool>(
         &mut self,
         sequence: Seq,
@@ -3930,8 +3074,6 @@ impl Connection {
         Ok(timestamps)
     }
 
-    // Keep the validation result independent of the stamps. A count-only
-    // reader can discard the lookup while still checking the byte range.
     #[inline(always)]
     pub(crate) fn peek_rx_timestamps_into(
         &self,
@@ -4123,7 +3265,6 @@ impl Connection {
         if self.has_rx_timestamps {
             self.cold.rx_timestamps.consumed(self.received_read);
         }
-        // Terminal draining never schedules ACKs or window updates.
         Ok(count)
     }
 
@@ -4263,10 +3404,6 @@ impl Connection {
         Ok(true)
     }
 
-    /// The advice about this connection's own reserved attempt, withdrawn
-    /// unsubmitted (`Endpoint::discard_unsubmitted`): the local Host's
-    /// authority stands in for the quoted-sequence check, which exists to
-    /// reject reports about sequence space never sent.
     pub(crate) fn unsubmitted_network_error(
         &mut self,
         now: Instant,
@@ -4332,8 +3469,6 @@ impl Connection {
     fn path_bound(&self, link: u32) -> u32 {
         let base = if self.cold.tuple.local.is_ipv4() { 20 } else { 40 };
         let floor = min_mtu(self.cold.tuple.local.is_ipv4());
-        // A tiny peer/allocation ceiling limits packetization, not the IP
-        // family's minimum legal path estimate. Such flows cannot size-probe.
         link.min(
             (u32::from(self.send_ip_payload_limit) + u32::from(self.ip_header_len))
                 .max(floor),
@@ -4403,8 +3538,6 @@ impl Connection {
         self.refresh_path_mss_with(true);
     }
 
-    // `repair` selects whether an MSS decrease schedules the generic head
-    // retry (non-PTB causes) or only updates the packet budget.
     fn refresh_path_mss_with(&mut self, repair: bool) {
         let Some(link) = self.cold.pmtud.as_ref().map(|p| p.info.first_hop_mtu) else {
             if self.cold.managed_path.is_some() {
@@ -4496,9 +3629,6 @@ impl Connection {
         Ok(())
     }
 
-    /// `validate_reserved_output` of the segments of a GSO reservation that
-    /// cover `bytes` from `offset`, each accepted at `now` in turn: once this
-    /// holds, none of those acceptances can fail part way through a group.
     pub(crate) fn validate_reserved_group(
         &self,
         now: Instant,
@@ -4529,9 +3659,6 @@ impl Connection {
                 .record_fin_payload(start, start.wrapping_add(payload as u32));
     }
 
-    /// Returns whether the reservation ends at this fragment although its
-    /// suffix was not emitted: a PTB repair split during Restart, whose
-    /// never-charged suffix stays pending repair work.
     #[cfg(test)]
     pub(crate) fn accept_reserved_output(
         &mut self,
@@ -4547,9 +3674,6 @@ impl Connection {
         }))
     }
 
-    /// `accept_reserved_output` once `validate_reserved_output` held for
-    /// the same arguments, with the connection unchanged since (a held
-    /// reservation freezes it). Structurally infallible after validation.
     pub(crate) fn accept_validated_output_in(
         &mut self,
         pool: &mut TxPool,
@@ -4562,9 +3686,6 @@ impl Connection {
         self.commit_selected_checked(pool, now, d, offset, count, finished, false)
     }
 
-    // Called immediately after selecting this scalar packet, before releasing
-    // the owner. A new data packet with a ledger selection just appended
-    // exactly one interval. A control-only packet has no interval to check.
     pub(crate) fn can_submit_immediate(&self, now: Instant) -> Option<Departure> {
         let d = self.cold.last_departure?;
         if d.segmentation.is_some() {
@@ -4580,42 +3701,111 @@ impl Connection {
         }
     }
 
-    // Structurally infallible synchronous departure commit for a stream record
-    // selected at `now` with the owner held exclusively.
     #[cfg(test)]
     pub(crate) fn submit_immediate_stream(&mut self, now: Instant, r: StreamRecord) {
         self.submit_immediate_stream_in(now, r);
     }
 
-    // Linux's tcp_event_new_data_sent for the original selection just
-    // encoded at `now` and taken by the backend: what the offer's staged
-    // commit left to submission, in one pass. The owner was held
-    // exclusively since selection, which left the RTO, the head, the undo
-    // records and the RACK ledger untouched.
-    // Returns whether the submitted stream exhausted both queued data and ACK work.
+    #[inline(always)]
+    fn clear_local_resource(&mut self, now: Instant) {
+        if self.local_resource_active() {
+            if let Some(resource) = self.cold.local_resource.take() {
+                self.application_progress_at = resource.epoch.unwrap_or(now);
+            }
+            self.has_local_resource = false;
+        }
+    }
+
+    #[inline(always)]
+    fn arm_fresh_rto_if_unset(&mut self, start: Seq, now: Instant) {
+        if self.rto_deadline.is_none() {
+            let head = (start != self.snd_una)
+                .then(|| self.rack.head_transmission(self.snd_una))
+                .flatten();
+            self.rto_deadline = Some(head.map_or(now, |(_, sent)| sent).saturating_add(self.rto()));
+        }
+    }
+
+    #[inline(always)]
+    fn collapse_push_and_track(&mut self, pool: &mut TxPool, offset: usize, count: usize) {
+        self.send.collapse_push(pool, offset, count);
+        self.large_send_ring = self.send.entries_storage_bytes() > SEND_RING_RESERVE;
+    }
+
+    #[inline(always)]
+    fn observe_tx_scheduled(&mut self, start_seq: Seq, count: usize, now: Instant) {
+        let start = self.acknowledged + u64::from(start_seq.distance_from(self.send_base));
+        let range = TxStreamRange {
+            start,
+            end: start + count as u64,
+        };
+        if self.tx_timestamps_active() && !self.cold.tx_timestamps.is_empty() {
+            self.cold.tx_timestamps.observe(
+                range,
+                TxTimestampStage::Scheduled,
+                TxTimestampSource::Software,
+                now,
+                TxTimestampClock::CallerTicks(self.config.timebase),
+            );
+        }
+        self.last_output_range = Some(range);
+    }
+
+    #[inline(always)]
+    fn record_iw_epoch_fresh(&mut self, seq: Seq, end: Seq, count: usize, idle_restart: bool) {
+        if !(self.iw_open || idle_restart) || self.cold.initial_window != InitialWindow::Iw10 {
+            return;
+        }
+        if !self.cold.iw_started || idle_restart {
+            self.cold.iw_epoch = Some(IwEpoch {
+                start: seq,
+                end: seq,
+                fresh_start: None,
+                bytes: 0,
+                open: true,
+                lost: false,
+            });
+            self.cold.iw_started = true;
+            self.iw_open = true;
+        }
+        if let Some(epoch) = &mut self.cold.iw_epoch
+            && epoch.open
+        {
+            epoch.end = end;
+            epoch.bytes = epoch.bytes.saturating_add(count as u32);
+            epoch.fresh_start.get_or_insert(seq);
+            if epoch.lost && epoch.bytes > 4_096 {
+                self.cold.iw_fallback = true;
+            }
+        } else {
+            self.iw_open = false;
+        }
+    }
+
+    #[inline(always)]
+    fn record_pacer_sent(&mut self, now: Instant, bytes: usize, interval: u128, initial_burst: bool) {
+        if initial_burst {
+            let burst = self.config.pacing.unwrap().max_burst_segments * self.mss as u32;
+            self.cold.pacer.startup_sent(now, bytes, interval, burst);
+        } else {
+            self.cold.pacer.sent(now, bytes, interval);
+        }
+        self.cold.pacing_deadline = self.general_pacing_deadline(now);
+        self.rare_timers.set(true);
+    }
+
     pub(crate) fn submit_immediate_stream_in(&mut self, now: Instant, r: StreamRecord) -> bool {
         debug_assert!(self.now == now && self.cold.pmtud.is_none());
         if !r.has_data() {
-            // Selection settled the advertised window and idle timers.
-            // This ACK consumes no send sequence space or RACK entry.
             self.ack_departed(r.data_ack, false, r.received_syn_data_acked);
             return !self.ack_pending;
         }
-        debug_assert!(self.cold.repair_undo.is_none() && self.cold.reserved_retransmit_counts.is_none());
-        // The backend already owns this packet. No reservation can
-        // present its token to validate or commit it a second time.
-        debug_assert!(self.cold.reserved_ledger.is_none());
-        if self.rto_deadline.is_none() {
-            // A non-head departure keeps the oldest outstanding packet's
-            // timer (`prior_rto_deadline`).
-            let rto = self.rto();
-            let head = if r.start == self.snd_una {
-                None
-            } else {
-                self.rack.head_transmission(self.snd_una)
-            };
-            self.rto_deadline = Some(head.map_or(now, |(_, sent)| sent).saturating_add(rto));
-        }
+        debug_assert!(
+            self.cold.repair_undo.is_none()
+                && self.cold.reserved_retransmit_counts.is_none()
+                && self.cold.reserved_ledger.is_none()
+        );
+        self.arm_fresh_rto_if_unset(r.start, now);
         self.commit_ack_window(r.window, false, false);
         #[cfg(all(test, debug_assertions))]
         crate::rack::verify_work::count(|w| w.submitted += 1);
@@ -4623,14 +3813,8 @@ impl Connection {
         self.congestion.on_startup_sent(self.snd_nxt, false);
         self.rack
             .record_submitted_original(r.start, r.end, now, true);
-        if self.has_local_resource {
-            if let Some(resource) = self.cold.local_resource.take() {
-                self.application_progress_at = resource.epoch.unwrap_or(now);
-            }
-            self.has_local_resource = false;
-        }
+        self.clear_local_resource(now);
         self.ack_departed(r.data_ack, true, r.received_syn_data_acked);
-        // The submitted original is sampled by its RACK interval.
         if self.sample.is_some_and(|(edge, _)| edge == r.end) {
             self.sample = None;
         }
@@ -4669,7 +3853,6 @@ impl Connection {
             && let Some(selection) = self.cold.reserved_ledger
         {
             let start = Seq(d.start).wrapping_add(u32::from(d.syn) + offset as u32);
-            // Validated; nothing since changed the intervals.
             if immediate && d.fresh_data {
                 self.rack.commit_new_packet(selection)
             } else {
@@ -4691,17 +3874,10 @@ impl Connection {
             count,
             finished,
             whole_packet && now == d.selected_at && d.tlp && !d.syn && !d.fin,
+            1,
         )
     }
 
-    /// `accept_reserved_output` of each segment of a GSO reservation that
-    /// covers `bytes` from `offset`, in turn at `now`, after
-    /// `validate_reserved_group` held. RACK records the whole group at once:
-    /// what the rest of each acceptance reads of it (packet counts, short
-    /// transmissions, its timer) is overwritten by the last segment's, which
-    /// sees every segment committed either way. Fresh data only; SYN,
-    /// retransmission and PTB repair acceptances, which record more in RACK,
-    /// take each segment alone.
     pub(crate) fn accept_reserved_group_in(
         &mut self,
         pool: &mut TxPool,
@@ -4711,8 +3887,7 @@ impl Connection {
         bytes: usize,
         finished: bool,
     ) {
-        let s = d.segmentation.unwrap();
-        let size = s.segment_payload_len;
+        let size = d.segmentation.unwrap().segment_payload_len;
         let segments = bytes.div_ceil(size);
         let whole = !(d.syn || d.retransmission || d.ptb_repair);
         debug_assert!(self.validate_reserved_group(now, d, offset, bytes).is_ok());
@@ -4728,9 +3903,6 @@ impl Connection {
                 now,
             );
         }
-        // Collapse O(N) per-segment departure updates into one O(1) pass for
-        // fresh stream GSO groups (same `now`, additive pacer/PRR, RACK already
-        // committed above).
         if whole
             && d.stream
             && bytes != 0
@@ -4740,118 +3912,24 @@ impl Connection {
             && !d.loss_probe
             && d.legacy_rate.is_none()
         {
-            self.cold.repair_undo = None;
-            if self.local_resource_active() {
-                if let Some(resource) = self.cold.local_resource.take() {
-                    self.application_progress_at = resource.epoch.unwrap_or(now);
-                }
-                self.has_local_resource = false;
-            }
-            self.cold.reserved_retransmit_counts = None;
-            if finished && d.defer_push {
-                self.send.collapse_push(
-                    pool,
-                    Seq(d.start).distance_from(self.send_base) as usize,
-                    d.payload,
-                );
-                self.large_send_ring = self.send.entries_storage_bytes() > SEND_RING_RESERVE;
-                d.defer_push = false;
-            }
-            if let Some(p) = &mut self.cold.pmtud {
-                for n in 0..segments {
-                    let (at, count) = (offset + n * size, size.min(bytes - n * size));
-                    let start = Seq(d.start).wrapping_add(at as u32);
-                    p.sent(
-                        start,
-                        start.wrapping_add(count as u32),
-                        (count + s.tcp_header_len) as u32 + u32::from(self.ip_header_len),
-                        self.ip_header_len,
-                        false,
-                    );
-                    if self.cold.managed_path.is_some() {
-                        p.defer_proof_latest();
-                    }
-                }
-            }
-            if d.deferred_fresh && !finished {
-                self.cold.reserved_retransmit_counts = Some(self.rack.diagnostic_packet_counts());
-                self.cold_tx_dirty = true;
-            }
-            debug_assert!(self.check_time(now).is_ok());
-            self.commit_checked_time(now);
-            if let Some(prr) = &mut self.prr
-                && prr.timer_repair()
-            {
-                prr.sent(segments as u32);
-                if finished {
-                    prr.finish_timer_repair();
-                }
-            }
-            self.ack_departed(d.data_ack, d.fresh_data, d.received_syn_data_acked);
-            d.data_ack = false;
-            let end = Seq(d.start).wrapping_add(d.payload as u32 + u32::from(d.fin));
-            if d.payload != 0 && self.sample.is_some_and(|(edge, _)| edge == end) {
-                self.sample = None;
-            }
-            self.last_sent = now;
-            if let Some(interval) = d.interval {
-                if d.initial_burst {
-                    let burst = self.config.pacing.unwrap().max_burst_segments * self.mss as u32;
-                    self.cold.pacer.startup_sent(now, bytes, interval, burst);
-                } else {
-                    self.cold.pacer.sent(now, bytes, interval);
-                }
-                self.cold.pacing_deadline = self.general_pacing_deadline(now);
-                self.rare_timers.set(true);
-            }
-            if d.fin && finished {
-                let last_offset = offset + (segments - 1) * size;
-                let last_count = bytes - (segments - 1) * size;
-                self.record_fin_departure(
-                    Seq(d.start).wrapping_add(last_offset as u32),
-                    last_count,
-                );
-                self.cold.fin_sent_at = Some(now);
-            }
-            if d.rto {
-                self.rto_deadline = if d.rto_head {
-                    Some(now.saturating_add(self.rto()))
-                } else {
-                    Some(
-                        d.prior_rto_deadline
-                            .unwrap_or(d.selected_at.saturating_add(self.rto())),
-                    )
-                };
-                d.rto = false;
-            }
-            if d.tlp {
-                if self.rto_deadline.is_some_and(|deadline| deadline <= now) {
-                    self.tlp_deadline = None;
-                } else {
-                    self.arm_tlp(self.tlp_arm_packets::<false>());
-                }
-            }
-            self.select_loss_timer();
+            let withdrawn = self.accept_departed_output_checked(
+                pool, now, d, offset, bytes, finished, false, segments,
+            );
+            debug_assert!(!withdrawn);
             return;
         }
         for n in 0..segments {
             let (at, count) = (offset + n * size, size.min(bytes - n * size));
             let last = finished && n + 1 == segments;
-            // The group preflight covers every segment, and nothing else
-            // runs between these acceptances.
             let withdrawn = if whole {
-                self.accept_departed_output_checked(pool, now, d, at, count, last, false)
+                self.accept_departed_output_checked(pool, now, d, at, count, last, false, 1)
             } else {
                 self.accept_validated_output_in(pool, now, d, at, count, last)
             };
-            // Only PTB repairs withdraw a suffix; GSO selects fresh data.
             debug_assert!(!withdrawn);
         }
     }
 
-    /// O(1) synchronous commit for a freshly offered multi-segment GSO group
-    /// (`Endpoint::offer_fresh_transmit_group`). Returns whether the owner is
-    /// now completely drained (`unsent == 0 && !ack_pending`).
     #[inline(never)]
     pub(crate) fn submit_immediate_group_in(
         &mut self,
@@ -4863,89 +3941,33 @@ impl Connection {
         if self.cold_tx_dirty {
             self.clear_cold_tx_state();
         }
-        debug_assert!(self.cold.pmtud.is_none());
-        debug_assert!(self.cold.repair_undo.is_none() && self.cold.reserved_retransmit_counts.is_none());
-        debug_assert!(self.cold.reserved_ledger.is_none());
+        debug_assert!(
+            self.cold.pmtud.is_none()
+                && self.cold.repair_undo.is_none()
+                && self.cold.reserved_retransmit_counts.is_none()
+                && self.cold.reserved_ledger.is_none()
+        );
         if plan.idle_before_send {
             self.congestion.restart_after_idle(self.restart_window());
         }
-        if self.rto_deadline.is_none() {
-            let rto = self.rto();
-            let head = if plan.start == self.snd_una {
-                None
-            } else {
-                self.rack.head_transmission(self.snd_una)
-            };
-            self.rto_deadline = Some(head.map_or(now, |(_, sent)| sent).saturating_add(rto));
-        }
+        self.arm_fresh_rto_if_unset(plan.start, now);
         self.commit_ack_window(plan.window, false, false);
-        let start_pos = self.acknowledged + plan.offset as u64;
-        let range = TxStreamRange {
-            start: start_pos,
-            end: start_pos + plan.payload_len as u64,
-        };
-        if self.tx_timestamps_active() && !self.cold.tx_timestamps.is_empty() {
-            self.cold.tx_timestamps.observe(
-                range,
-                TxTimestampStage::Scheduled,
-                TxTimestampSource::Software,
-                now,
-                TxTimestampClock::CallerTicks(self.config.timebase),
-            );
-        }
-        self.last_output_range = Some(range);
-        if self.iw_open {
-            if !self.cold.iw_started {
-                self.cold.iw_epoch = Some(IwEpoch {
-                    start: plan.start,
-                    end: plan.start,
-                    fresh_start: None,
-                    bytes: 0,
-                    open: true,
-                    lost: false,
-                });
-                self.cold.iw_started = true;
-            }
-            if let Some(epoch) = &mut self.cold.iw_epoch
-                && epoch.open
-            {
-                epoch.end = plan.end;
-                epoch.bytes = epoch.bytes.saturating_add(plan.payload_len as u32);
-                epoch.fresh_start.get_or_insert(plan.start);
-                if epoch.lost && epoch.bytes > 4_096 {
-                    self.cold.iw_fallback = true;
-                }
-            } else {
-                self.iw_open = false;
-            }
-        }
-        if plan.timestamp {
-            self.timestamp_tick = plan.tick;
-            self.set_timestamp_bytes(plan.tick_bytes + plan.payload_len as u32);
-            self.last_timestamp_sent_at = Some(now);
-        }
-        if !plan.push_at_end {
-            self.send.collapse_push(pool, plan.offset, plan.payload_len);
-            self.large_send_ring = self.send.entries_storage_bytes() > SEND_RING_RESERVE;
-        }
-        self.commit_checked_time(now);
-        self.last_output_ecn = plan.ecn;
-        if plan.flags & CWR != 0 {
-            self.ecn_cwr_pending = false;
-        }
-        self.refresh_work |= self.receive.commit_report();
-        self.syn_pending = false;
-        if plan.end.after(self.snd_nxt) {
-            self.send_deadline = None;
-            self.snd_nxt = plan.end;
-        }
-        let last_len = plan.payload_len - (plan.segments - 1) * plan.wire_mss;
-        if last_len < plan.wire_mss {
-            self.snd_sml = plan.end;
-        }
-        self.send_deadline = None;
-        self.sws_deadline = None;
-        self.sws_override = false;
+        self.commit_fresh_stream_meta(
+            pool,
+            now,
+            plan.start,
+            plan.end,
+            plan.offset,
+            plan.payload_len,
+            plan.push_at_end,
+            plan.timestamp,
+            plan.tick,
+            plan.tick_bytes,
+            plan.ecn,
+            plan.flags,
+            plan.idle_before_send,
+            plan.payload_len - (plan.segments - 1) * plan.wire_mss < plan.wire_mss,
+        );
         self.account_data_flight(true, now, plan.unsent);
         self.congestion.on_startup_sent(
             self.snd_nxt,
@@ -4958,23 +3980,9 @@ impl Connection {
             self.prr = None;
         }
         if let Some(interval) = plan.pacing_interval {
-            if plan.initial_burst {
-                let burst = self.config.pacing.unwrap().max_burst_segments * self.mss as u32;
-                self.cold
-                    .pacer
-                    .startup_sent(now, plan.payload_len, interval, burst);
-            } else {
-                self.cold.pacer.sent(now, plan.payload_len, interval);
-            }
-            self.cold.pacing_deadline = self.general_pacing_deadline(now);
-            self.rare_timers.set(true);
+            self.record_pacer_sent(now, plan.payload_len, interval, plan.initial_burst);
         }
-        if self.has_local_resource {
-            if let Some(resource) = self.cold.local_resource.take() {
-                self.application_progress_at = resource.epoch.unwrap_or(now);
-            }
-            self.has_local_resource = false;
-        }
+        self.clear_local_resource(now);
         self.ack_departed(plan.data_ack, true, plan.received_syn_data_acked);
         if self.sample.is_some_and(|(edge, _)| edge == plan.end) {
             self.sample = None;
@@ -4984,8 +3992,54 @@ impl Connection {
         plan.unsent == 0 && !self.ack_pending
     }
 
-    // The rest of `accept_reserved_output`, once RACK has the departure and
-    // `check_time(now)` has already been proven. Structurally infallible.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    fn commit_fresh_stream_meta(
+        &mut self,
+        pool: &mut TxPool,
+        now: Instant,
+        start: Seq,
+        end: Seq,
+        offset: usize,
+        count: usize,
+        push_at_end: bool,
+        timestamp: bool,
+        tick: u64,
+        tick_bytes: u32,
+        ecn: u8,
+        flags: u8,
+        idle_restart: bool,
+        short_tail: bool,
+    ) {
+        self.observe_tx_scheduled(start, count, now);
+        self.record_iw_epoch_fresh(start, end, count, idle_restart);
+        if timestamp {
+            self.timestamp_tick = tick;
+            self.set_timestamp_bytes(tick_bytes + count as u32);
+            self.last_timestamp_sent_at = Some(now);
+        }
+        if !push_at_end {
+            self.collapse_push_and_track(pool, offset, count);
+        }
+        self.commit_checked_time(now);
+        self.last_output_ecn = ecn;
+        if flags & CWR != 0 {
+            self.ecn_cwr_pending = false;
+        }
+        self.refresh_work |= self.receive.commit_report();
+        self.syn_pending = false;
+        if end.after(self.snd_nxt) {
+            self.snd_nxt = end;
+        }
+        if short_tail {
+            self.snd_sml = end;
+        }
+        self.send_deadline = None;
+        self.sws_deadline = None;
+        self.sws_override = false;
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn accept_departed_output_checked(
         &mut self,
         pool: &mut TxPool,
@@ -4995,57 +4049,48 @@ impl Connection {
         count: usize,
         finished: bool,
         same_probe: bool,
+        segments: usize,
     ) -> bool {
-        let data = count != 0;
-        let syn = d.syn;
-        let fin = d.fin;
-        let selected_rto = self.rto_deadline;
+        let (data, syn, fin, selected_rto) = (count != 0, d.syn, d.fin, self.rto_deadline);
         if data || matches!(self.cold.repair_undo, Some(ReservationUndo::Control(_))) {
             self.cold.repair_undo = None;
         }
         if data {
-            if self.local_resource_active() {
-                if let Some(resource) = self.cold.local_resource.take() {
-                    self.application_progress_at = resource.epoch.unwrap_or(now);
-                }
-                self.has_local_resource = false;
-            }
+            self.clear_local_resource(now);
             self.cold.reserved_retransmit_counts = None;
         }
         if finished && d.defer_push {
-            self.send.collapse_push(
+            self.collapse_push_and_track(
                 pool,
                 Seq(d.start).distance_from(self.send_base) as usize,
                 d.payload,
             );
-            self.large_send_ring = self.send.entries_storage_bytes() > SEND_RING_RESERVE;
             d.defer_push = false;
         }
         if data
             && (d.segmentation.is_some() || d.deferred_fresh)
             && let Some(p) = &mut self.cold.pmtud
         {
-            // An aggregate is not a physical packet or PMTU observation. Record
-            // only the actual accepted segment, including any reduced-MTU split.
-            let start = Seq(d.start).wrapping_add(u32::from(syn) + offset as u32);
-            p.sent(
-                start,
-                start.wrapping_add(count as u32),
-                (count
-                    + d.segmentation
-                        .map_or(if self.timestamps { 32 } else { 20 }, |s| s.tcp_header_len))
-                    as u32
-                    + u32::from(self.ip_header_len),
-                self.ip_header_len,
-                false,
-            );
-            if self.cold.managed_path.is_some() {
-                p.defer_proof_latest();
+            let seg_size = d.segmentation.map_or(count, |s| s.segment_payload_len);
+            let hdr_len = d
+                .segmentation
+                .map_or(if self.timestamps { 32 } else { 20 }, |s| s.tcp_header_len);
+            for n in 0..segments {
+                let (at, seg_len) = (offset + n * seg_size, seg_size.min(count - n * seg_size));
+                let start = Seq(d.start).wrapping_add(u32::from(syn) + at as u32);
+                p.sent(
+                    start,
+                    start.wrapping_add(seg_len as u32),
+                    (seg_len + hdr_len) as u32 + u32::from(self.ip_header_len),
+                    self.ip_header_len,
+                    false,
+                );
+                if self.cold.managed_path.is_some() {
+                    p.defer_proof_latest();
+                }
             }
         }
         if d.deferred_fresh && data && !finished {
-            // The unsubmitted suffix is reserved sequence space, not another
-            // physical packet. Keep partial-acceptance diagnostics truthful.
             self.cold.reserved_retransmit_counts = Some(self.rack.diagnostic_packet_counts());
             self.cold_tx_dirty = true;
         }
@@ -5056,22 +4101,13 @@ impl Connection {
             && let Some(prr) = &mut self.prr
             && prr.timer_repair()
         {
-            prr.sent(u32::from(data)); // One accepted fragment.
+            prr.sent(if data { segments as u32 } else { 0 });
             if finished {
                 prr.finish_timer_repair();
             }
         }
-        self.ack_departed(
-            d.data_ack,
-            d.fresh_data && data && !syn,
-            d.received_syn_data_acked,
-        );
-        d.data_ack = false; // One logical ACK, including SACK-only repair fragments.
-        // Payload has accepted-departure evidence in RACK. SYN (including
-        // SYN+data) and standalone FIN retain their Karn-eligible sample, but
-        // measure from acceptance, never from the encoded TSval's selection.
-        // A retransmission already invalidated sample during selection; an
-        // earlier flight's sample must not acquire this output's departure.
+        self.ack_departed(d.data_ack, d.fresh_data && data && !syn, d.received_syn_data_acked);
+        d.data_ack = false;
         let end = Seq(d.start).wrapping_add(if syn {
             1
         } else {
@@ -5090,9 +4126,7 @@ impl Connection {
                 Seq(d.start).wrapping_add(1 + count as u32),
             );
         }
-        if (d.payload != 0 || syn || fin)
-            && self.sample.is_some_and(|(edge, _)| edge == end)
-        {
+        if (d.payload != 0 || syn || fin) && self.sample.is_some_and(|(edge, _)| edge == end) {
             if d.payload != 0 && !syn {
                 self.sample = None;
             } else if syn || (fin && finished) {
@@ -5104,21 +4138,14 @@ impl Connection {
         if d.stream && data {
             self.last_sent = now;
             if let Some(interval) = d.interval {
-                if d.initial_burst {
-                    let burst = self.config.pacing.unwrap().max_burst_segments * self.mss as u32;
-                    self.cold.pacer.startup_sent(now, count, interval, burst);
-                } else {
-                    self.cold.pacer.sent(now, count, interval);
-                }
-                self.cold.pacing_deadline = self.general_pacing_deadline(now);
-                self.rare_timers.set(true);
+                self.record_pacer_sent(now, count, interval, d.initial_burst);
             } else if let Some((rtt, cwnd)) = d.legacy_rate {
                 let spacing = (count as u128 * rtt as u128)
                     .div_ceil(cwnd as u128)
                     .clamp(1, u64::MAX as u128) as u64;
-                // Bypass probes cannot erase debt belonging to earlier output.
                 self.cold.pacing_deadline = Some(
-                    self.cold.pacing_deadline
+                    self.cold
+                        .pacing_deadline
                         .unwrap_or(now)
                         .max(now)
                         .saturating_add(spacing),
@@ -5127,17 +4154,21 @@ impl Connection {
             }
         }
         if fin && finished {
-            self.record_fin_departure(Seq(d.start).wrapping_add(offset as u32), count);
+            let (fin_off, fin_cnt) = if segments > 1 {
+                let seg_size = d.segmentation.unwrap().segment_payload_len;
+                let step = (segments - 1) * seg_size;
+                (offset + step, count - step)
+            } else {
+                (offset, count)
+            };
+            self.record_fin_departure(Seq(d.start).wrapping_add(fin_off as u32), fin_cnt);
             self.cold.fin_sent_at = Some(now);
         }
-        // Accepted PTB repair coverage consumes the Restart allowance. In
-        // Restart a split repair ends at its first accepted fragment.
         let mut withdrawn = false;
         if d.ptb_repair && (data || fin && finished) {
             withdrawn = !finished && self.ptb_in_restart();
             self.ptb_repair_committed();
         }
-        // Only this accepted coverage became a (possibly) submitted copy.
         if d.retransmission {
             self.record_retransmission(
                 Seq(d.start).wrapping_add(u32::from(syn) + offset as u32),
@@ -5149,7 +4180,6 @@ impl Connection {
                 self.count_retransmitted_segment(d.timeout_recovery);
             }
         }
-        // The probe's first accepted sequence-bearing segment sends it.
         if sequence && d.loss_probe {
             self.cold.loss_events.loss_probes += 1;
             self.refresh_work = true;
@@ -5166,18 +4196,12 @@ impl Connection {
             );
         }
         if sequence && d.rto {
-            // A non-head retry cannot replace an ACK-restarted timer with
-            // head.sent + RTO (nor defer an already overdue older flight).
-            self.rto_deadline = if d.rto_head {
-                Some(now.saturating_add(self.rto()))
+            self.rto_deadline = Some(if d.rto_head {
+                now.saturating_add(self.rto())
             } else {
-                Some(
-                    d.prior_rto_deadline
-                        .unwrap_or(d.selected_at.saturating_add(self.rto())),
-                )
-            };
-            // The first accepted sequence-bearing fragment owns this restart;
-            // later siblings must not defer that prefix's RTO.
+                d.prior_rto_deadline
+                    .unwrap_or(d.selected_at.saturating_add(self.rto()))
+            });
             d.rto = false;
         }
         if sequence && d.shrink {
@@ -5196,8 +4220,6 @@ impl Connection {
                     self.persist_deadline = Some(now.saturating_add(self.persist_interval));
                 }
             } else if sequence && self.flight() != 0 {
-                // A real data retry accepted after reopening rejoins normal
-                // RTO management. An empty control cannot create that timer.
                 self.rto_deadline = Some(now.saturating_add(self.rto()));
             }
             d.unanswered = false;
@@ -5213,8 +4235,6 @@ impl Connection {
         }
         if sequence && d.tlp {
             if self.rto_deadline.is_some_and(|deadline| deadline <= now) {
-                // Local waiting cannot insert a new PTO ahead of an already
-                // expired older flight's RTO (PTO wins capped ties otherwise).
                 self.tlp_deadline = None;
             } else if !same_probe || self.rto_deadline != selected_rto {
                 self.arm_tlp(self.tlp_arm_packets::<false>());
@@ -5228,7 +4248,6 @@ impl Connection {
         withdrawn
     }
 
-    // One accepted segment carried retransmitted sequence space.
     fn count_retransmitted_segment(&mut self, timeout_recovery: bool) {
         self.cold.total_retrans += 1;
         self.cold.loss_events.retransmitted_segments += 1;
@@ -5277,7 +4296,6 @@ impl Connection {
     fn refresh_managed_ip_payload_budget(&mut self) {
         self.managed_ip_payload_budget = self.cold.managed_path.as_ref().map_or(u32::MAX, |path| {
             let mut budget = path.snapshot.ip_packet_budget().unwrap_or(0);
-            // With discovery off the IPv6 minimum includes any Segment Routing Header.
             if self.cold.pmtud.is_none() && !self.cold.tuple.local.is_ipv4() {
                 budget = budget.min(min_mtu(false));
             }
@@ -5285,9 +4303,6 @@ impl Connection {
         });
     }
 
-    // The complete IP header this connection's packets carry on `path`: its
-    // IPv4 header with options, or the path's IPv6 header (the base header
-    // and an SR route's Segment Routing Header).
     fn path_ip_header_len(&self, path: &crate::PreparedPath) -> u16 {
         if self.cold.tuple.local.is_ipv4() {
             self.ip_header_len
@@ -5296,9 +4311,6 @@ impl Connection {
         }
     }
 
-    /// Whether the packet budget of `path` still carries this connection's
-    /// complete IP header on it (options and extension headers included),
-    /// its TCP header with every option it sends and one payload octet.
     pub(crate) fn represents_budget(&self, path: &crate::PreparedPath) -> bool {
         path.snapshot.ip_packet_budget().is_ok_and(|budget| {
             budget
@@ -5306,8 +4318,6 @@ impl Connection {
         })
     }
 
-    /// Read-only check that `apply_managed_budget(path)` succeeds (the same
-    /// binding authority).
     pub(crate) fn check_managed_budget(&self, path: &crate::PreparedPath) -> Result<(), Error> {
         let old = self.cold.managed_path.as_ref().ok_or(Error::InvalidState)?;
         if path.snapshot.status() != ntcp_path::PathStatus::Valid
@@ -5321,10 +4331,6 @@ impl Connection {
         Ok(())
     }
 
-    /// Network authority changes packetization, never loss/retry classification.
-    /// Safe while a reservation is held: its immutable bytes are checked again
-    /// by the serialized submission barrier and split only after nonsubmission.
-    /// Returns whether anything changed: false for the binding already applied.
     pub(crate) fn apply_managed_budget(
         &mut self,
         path: crate::PreparedPath,
@@ -5352,11 +4358,6 @@ impl Connection {
             } else if negative {
                 p.invalidate_probe_size_result();
             }
-            // Owner policy delivered with the snapshot: stale-policy size
-            // results lose eligibility; the administrative value caps the
-            // search and arms its targeted attempt; a working baseline at or
-            // above it is lowered to a smaller shared network estimate (not
-            // the discovery-policy sending limit, which is no estimate).
             p.set_policy_revision(path.snapshot.discovery_revision());
             p.set_discovery_disabled(path.snapshot.discovery_disabled());
             p.set_administrative(path.snapshot.administrative_estimate());
@@ -5366,17 +4367,12 @@ impl Connection {
             }
         }
         if replaced || rebound {
-            // Results and provenance describe only the binding they arose on.
             self.cold.managed_results.clear();
         } else if negative {
-            // Newer negative evidence makes earlier delivery proof stale. An
-            // applied decrease stays: the Host discards it once subsumed.
             self.cold.managed_results.clear_probe();
         }
         self.cold.managed_path = Some(path);
         self.has_managed_path = true;
-        // A replacement route may add, change or drop a Segment Routing
-        // Header: every later packet is sized for the new path's header.
         self.ip_header_len = self.path_ip_header_len(&path);
         self.refresh_managed_ip_payload_budget();
         self.refresh_send_space();
@@ -5397,8 +4393,6 @@ impl Connection {
 
     pub(crate) fn ip_header_len(&self) -> u16 { self.ip_header_len }
 
-    /// Convert exactly identified Pmtud events into unpublished results and
-    /// drop provenance or receipts whose report or probe no longer exists.
     fn observe_pmtud_results(&mut self) {
         let Some(p) = &mut self.cold.pmtud else {
             return;
@@ -5412,7 +4406,6 @@ impl Connection {
         {
             result.applied_mtu = mtu;
             let shared = |r: crate::PendingPmtuApplied| r.host_estimate.max(r.applied_mtu);
-            // One slot: an unpublished smaller decrease is never lost.
             if results.applied.is_none_or(|old| shared(result) < shared(old)) {
                 results.applied = Some(result);
             }
@@ -5434,10 +4427,6 @@ impl Connection {
         }
     }
 
-    /// Final-byte provenance for the physical packet of reserved output that
-    /// was definitely submitted as `receipt` (accepted at `offset`, `count`
-    /// payload octets): an unfragmentable packet becomes size evidence; a
-    /// DF-clear IPv4 packet stays ineligible.
     pub(crate) fn certify_submission(
         &mut self,
         departure: &Departure,
@@ -5452,7 +4441,6 @@ impl Connection {
         }
     }
 
-    /// Retain a definitely-submitted receipt with the active probe it proves.
     pub(crate) fn retain_probe_receipt(
         &mut self,
         start: Seq,
@@ -5509,7 +4497,6 @@ impl Connection {
         Ok(())
     }
 
-    /// The connection's creation (or last set) PLPMTUD policy, if enabled.
     pub(crate) fn pmtud_policy(&self) -> Option<crate::PmtudPolicy> {
         self.cold.pmtud_policy
     }
@@ -5569,8 +4556,6 @@ impl Connection {
         now: Instant,
         mtu: u32,
     ) -> Result<(), Error> {
-        // Local repair owns this output. An MSS change must not schedule an
-        // additional SYN/head retransmission for the same unsubmitted bytes.
         let pending = (self.syn_pending, self.retx_pending);
         self.set_first_hop_mtu(now, mtu)?;
         (self.syn_pending, self.retx_pending) = pending;
@@ -5665,23 +4650,15 @@ impl Connection {
             .as_mut()
             .unwrap()
             .legacy_report(now, Seq(seq), size, header, mtu);
-        // `true` means accepted as a drop notification of that recorded
-        // transmission, whether or not the estimate decreased.
         Ok(self.accept_pmtu_report(outcome.feedback, span))
     }
 
-    /// Managed counterpart of `pmtu_feedback`: the Host already proved the
-    /// physical submission (span and sizes), so only TCP policy runs here.
-    /// Every accepted class is a drop notification for the quoted span's
-    /// outstanding bytes; Deferred and Decreased keep their estimate effects.
     pub(crate) fn correlated_pmtu_feedback(
         &mut self,
         now: Instant,
         report: crate::CorrelatedPmtu,
         host_estimate: Option<u32>,
     ) -> Result<crate::PmtuReport, Error> {
-        // A current-path report is corrected against the Host's shared
-        // estimate (RFC 1191 section 5); without one it is malformed input.
         if report.current_path && report.path_estimate.is_none() {
             return Err(Error::InvalidArgument);
         }
@@ -5692,9 +4669,6 @@ impl Connection {
             feedback: crate::PmtuFeedback::Rejected,
             derived_mtu: None,
         };
-        // The Host accepted the quote at arrival by `quote_in_window`; a
-        // replayed report is judged again by the same rule. Repair work is
-        // then the span's outstanding part, none for a pure ACK/RST quote.
         if matches!(self.state, State::Closed | State::TimeWait) || !self.quote_in_window(start) {
             return Ok(rejected);
         }
@@ -5714,8 +4688,6 @@ impl Connection {
         );
         let id = p.pending_id();
         if id != self.cold.managed_results.pending.map(|(id, _)| id) {
-            // This report replaced the pending one (or none is pending): only
-            // its own provenance, never the replaced report's, may describe it.
             self.cold.managed_results.set_pending(
                 match (outcome.feedback, id, host_estimate, self.cold.managed_path) {
                     (
@@ -5740,8 +4712,6 @@ impl Connection {
         Ok(outcome)
     }
 
-    // Local consequences of one report: the drop notification is separate
-    // from the estimate policy. Returns whether the report was accepted.
     //= https://www.rfc-editor.org/rfc/rfc1191#section-6.2
     //= reason=Every accepted correlated report is a drop notification separate from the estimate policy (Connection::accept_pmtu_report): Host-correlated Unchanged reports about the current or an older path incarnation, Deferred and Decreased reports, and a ring-matched legacy pmtu_feedback report below the recorded submitted size whether or not the estimate falls, all add the quoted span's eligible outstanding, unSACKed, never-retransmitted bytes as exact repair work, which TCP retransmits at the currently authorized size; a Deferred report's suspicious size waits for authorization, its dropped range does not. The dual-family real-receiver scheduler test repairs the ranges of four successively smaller PTBs that, below proven delivery, leave the estimate unchanged; Host tests repair a deferred report replayed after ledger eviction and, as advice only, after path replacement; the isolated namespace tcp-burst case repairs every range named by real router PTBs, including those that left the estimate unchanged. A Host UDP flow receives the same advice as UdpEvent::PacketTooBig.
     //# Also, the instance that sent the datagram that elicited the Datagram Too Big message should be notified that its datagram has been dropped, even if the PMTU estimate has not changed, so that it may retransmit the dropped datagram.
@@ -5752,20 +4722,12 @@ impl Connection {
         match feedback {
             crate::PmtuFeedback::Rejected => return false,
             crate::PmtuFeedback::Unchanged => {
-                // Probe attribution may have changed the loss classification.
                 self.resolve_probe_response();
             }
             crate::PmtuFeedback::Deferred | crate::PmtuFeedback::Decreased { .. } => {
-                // Budget only: the exact quoted range below is the repair,
-                // not a head retry from SND.UNA.
                 self.refresh_path_mss_with(false);
             }
         }
-        // SYN is a control position: whatever the estimate did, a dropped
-        // outstanding SYN (with any Fast Open data) is repaired by the
-        // existing handshake retry, which falls back to a regular SYN. As for
-        // stream bytes, only a never-retransmitted SYN is eligible: a minimal
-        // quote cannot name the copy, so duplicates never amplify retries.
         if self.quote_covers_syn(span.0, span.1) && self.cold.committed_syn_retransmissions == 0 {
             self.syn_pending = true;
         }
@@ -5785,8 +4747,6 @@ impl Connection {
         }
     }
 
-    // Resolve after recovery/PRR's ending-ACK bookkeeping, not at the earlier
-    // PMTU ACK hook: exit deflation must apply only to repair admission.
     //= https://www.rfc-editor.org/rfc/rfc4821#section-4
     //= reason=Finite original-probe proof survives exact matching PTB while its size result is invalidated. Receiver-driven IPv4/IPv6 traces cover PTB before/after loss, decreasing quotes, wrap, split repairs and finite extended-tail delivery followed by recovery/PRR exit. Normal repair admission, MSS rescaling and PRR remain active; additional original loss, ECE, repair-copy loss, timeout and non-probe PTB commit normal congestion response. Replenishment resumes ACK growth; encoding failure and reservation rejection preserve conservative state.
     //# Normal congestion control algorithms MUST remain in effect under all conditions
@@ -5873,8 +4833,6 @@ impl Connection {
             return Ok(());
         }
         self.cold.user_mss = mss;
-        // An application can limit future sends after establishment, but cannot
-        // retroactively change the receive capability advertised in its SYN.
         if !self.cold.syn_committed {
             self.receive_mss_offer = Self::compute_receive_mss_offer(
                 &self.config,
@@ -5901,7 +4859,6 @@ impl Connection {
 
     pub(crate) fn lower_mss(&mut self, mss: u16) -> Result<(), Error> {
         if self.cold.pmtud.is_some() {
-            // Administrative reductions are independent of the transient path MSS.
             if mss == 0 || mss > self.cold.send_mss_limit {
                 return Err(Error::InvalidArgument);
             }
@@ -5918,7 +4875,6 @@ impl Connection {
         if effective as usize == self.mss {
             return Ok(());
         }
-        // Legacy explicit MSS override retains its original SYN behavior.
         self.cold.config_mss = self.cold.config_mss.min(mss);
         self.cold.receive_capability = self.cold.receive_capability.map(|c| c.min(mss));
         self.receive_mss_offer = self.receive_mss_offer.min(mss);
@@ -5927,9 +4883,6 @@ impl Connection {
         Ok(())
     }
 
-    // MSS changes or a new congestion event can separate CUBIC's direct ECN
-    // window from ssthresh. Drop only optional PRR admission/credit, never
-    // complete it by raising the logical window to the threshold floor.
     fn cancel_divergent_ecn_prr(&mut self) {
         if self.congestion.ecn_prr_end().is_some()
             && self.congestion.unsuppressed_cwnd() != self.congestion.ssthresh()
@@ -5962,7 +4915,6 @@ impl Connection {
         let blocked = !self.stream_writable(None);
         self.mss = effective;
         self.refresh_send_space();
-        // A new segment size moves C; reopened room is writable as after an ACK.
         if blocked && self.stream_writable(None) {
             self.send_backpressured = false;
             self.events.raise_if(
@@ -5980,10 +4932,6 @@ impl Connection {
             recovery.pipe = self.recovery_pipe(recovery.high_rxt);
             self.sack_recovery = Some(recovery);
         }
-        // An increase is not evidence of loss. Leave existing retry work alone;
-        // only a decrease may require repacketizing outstanding bytes.
-        // PTB-caused decreases pass repair=false: their drop notification
-        // schedules exact-range repair instead of this head retry.
         if repair && decreased && self.flight() != 0 {
             if self.handshake_pending() {
                 self.syn_pending = true;
@@ -6003,10 +4951,6 @@ impl Connection {
 
     #[inline]
     fn commit_checked_time(&mut self, now: Instant) {
-        // The instant is processed once, as tcp_mstamp_refresh takes the
-        // clock once: at the same instant no chronograph advances, and
-        // nothing has been sampled since that predates it, so the stale
-        // rule below has nothing new to find.
         if now == self.now {
             debug_assert!(!self.timestamps_stale(now));
         } else {
@@ -6021,8 +4965,6 @@ impl Connection {
         }
         if self.transport_busy() {
             let flight = self.flight();
-            // With a full segment of peer credit and no backpressure,
-            // limited_chronograph can only return None.
             if self.send_backpressured
                 || self.snd_wnd <= flight
                 || self.snd_wnd - flight < self.mss as u32
@@ -6038,8 +4980,6 @@ impl Connection {
     #[cold]
     #[inline(never)]
     fn advance_checked_time_slow(&mut self, now: Instant) {
-        // Only a running chronograph has a counter to update. Both move
-        // across the state transition using the same pre-transition time.
         if self.transport_busy() {
             let elapsed = now - self.now;
             self.transport_ticks[0] += elapsed;
@@ -6063,7 +5003,6 @@ impl Connection {
         }
     }
 
-    // First instant in the tick half a sequence space after `sample`.
     fn sample_expiration(config: &ConnectionConfig, sample: Instant) -> Instant {
         let granularity = Self::sample_granularity(config);
         granularity
@@ -6078,12 +5017,8 @@ impl Connection {
             self.sample = None;
             self.last_timestamp_sent_at = None;
             self.tlp_fresh_rtt = false;
-            // Discard stale transmission history, not queued bytes or
-            // cleanup/retransmission deadlines; ordinary loss recovery remains.
             if self.flight() != 0 {
                 self.rack.abandon(self.data_high());
-                // The exact reserved bytes/timers survive, but acceptance must
-                // not require or recreate this discarded timestamp evidence.
                 self.cold.reserved_ledger = None;
                 self.congestion.end_ecn_prr();
                 self.prr = None;
@@ -6096,15 +5031,8 @@ impl Connection {
         self.sample_review = Self::sample_expiration(&self.config, oldest);
     }
 
-    // Whether the RTT sample or the last timestamp sent is too old at `now`
-    // for its timestamp to compare in serial order.
     fn timestamps_stale(&self, now: Instant) -> bool {
-        // Endpoint validates caller clock gaps. A dormant connection may lag
-        // that serviced clock by more than the timestamp serial half-range.
         let granularity = Self::sample_granularity(&self.config);
-        // Ticks of one period differ by less than 2^31 while fewer than
-        // 2^31 - 1 periods separate the samples, so only an older sample
-        // needs its ticks divided out.
         let period = self.config.timebase.ticks_from_us(granularity.tick_us());
         let stale = |sent: Instant| {
             now.saturating_sub(sent) >= ((1 << 31) - 1u64).saturating_mul(period)
@@ -6126,11 +5054,6 @@ impl Connection {
     //= reason=Every input/transmit checks nondecreasing Instant, TSval derived by fixed selected local tick scaling (default milliseconds) modulo2^32; repeated Instant intentionally repeats TSval. Physical rate/precision remain caller obligations; endpoint timestamp half-range gap checks are separate.
     //# The PAWS mechanism also puts a strong monotonicity requirement on the
     //# sender's timestamp clock.
-    // `now` carries a suspend the clock provider measured. Nothing measured
-    // across it is a path RTT, so in-flight transmissions stop sampling. RFC
-    // 7323 section 5.5: beyond 24 days idle the peer must have invalidated
-    // TS.Recent and ours has expired by elapsed time; within them, the
-    // returned ambiguity ends the connection.
     pub(crate) fn suspended(&mut self, now: Instant) -> Result<bool, Error> {
         self.check_time(now)?;
         self.timestamp_ambiguous |= self.next_timestamp_appears_older(now);
@@ -6191,17 +5114,10 @@ impl Connection {
         }
     }
 
-    // TSval at timestamp clock tick `tick`.
     fn timestamp_value_at(&self, tick: u64) -> u32 {
         (tick as u32).wrapping_add(self.timestamp_offset)
     }
 
-    // Held output `d`, built again at `now` with this tick's TSval, as Linux's
-    // tcp_transmit_skb stamps every transmission. What its selection keyed on
-    // the selection's TSval follows: this tick's TS-bearing byte credit, which
-    // the selection's whole cost is charged to once (within a fresh tick's
-    // credit: the reserved connection selects nothing else), and the pending
-    // RTT sample, which matches the peer's echo against its send time.
     pub(crate) fn restamp_reserved(&mut self, now: Instant, d: &Departure) {
         let tick = self
             .config
@@ -6223,8 +5139,6 @@ impl Connection {
         }
     }
 
-    // Classic RFC 3168 only: setup offers remain binding for receive feedback even
-    // after a local fallback forbids sending ECT data.
     //= https://www.rfc-editor.org/rfc/rfc9293#section-3.8.2
     //# A TCP endpoint SHOULD implement ECN as described in RFC 3168 (SHLD-
     //# 8).
@@ -6233,17 +5147,14 @@ impl Connection {
     //# A host that receives no reply to an ECN-setup SYN within the normal
     //# SYN retransmission timeout interval MAY resend the SYN and any
     //# subsequent SYN retransmissions with CWR and ECE cleared.
-    // Actor/condition: TCP setup initiator/responder; no setup reply before SYN retransmission timeout.
     //= https://www.rfc-editor.org/rfc/rfc3168#section-6.1.1
     //= reason=Responder ECN setup only after peer setup: endpoint asserts setup SYN yields ECE-only SYN-ACK; opt-out/plain SYN yields plain SYN-ACK. No ECT on handshake output.
     //# * If a host has received an ECN-setup SYN packet, then it MAY send
     //# an ECN-setup SYN-ACK packet.
-    // Actor/condition: TCP setup responder; received ECN-setup SYN.
     //= https://www.rfc-editor.org/rfc/rfc3168#section-6.1.1
     //= reason=Responder ECN setup only after peer setup: endpoint asserts setup SYN yields ECE-only SYN-ACK; opt-out/plain SYN yields plain SYN-ACK. No ECT on handshake output.
     //# Otherwise, it MUST NOT send an
     //# ECN-setup SYN-ACK packet.
-    // Actor/condition: TCP setup responder; no received ECN-setup SYN.
     //= https://www.rfc-editor.org/rfc/rfc3168#section-6.1.1
     //= reason=Setup/opt-out evidence: exact SYN/SYN-ACK flag interpretation, plain setup forbids ECT, all SYN-ACK ECE/CWR forms are asserted. Earlier receive commitment is separately retained.
     //# * A host MUST NOT set ECT on data packets unless it has sent at
@@ -6251,13 +5162,11 @@ impl Connection {
     //# received at least one ECN-setup SYN or ECN-setup SYN-ACK packet,
     //# and has sent no non-ECN-setup SYN or non-ECN-setup SYN-ACK
     //# packet.
-    // Actor/condition: TCP sender; ECT eligibility after bilateral setup with no local plain setup.
     //= https://www.rfc-editor.org/rfc/rfc3168#section-6.1.1
     //= reason=Setup/opt-out evidence: exact SYN/SYN-ACK flag interpretation, plain setup forbids ECT, all SYN-ACK ECE/CWR forms are asserted. Earlier receive commitment is separately retained.
     //# If a host has received at least one non-ECN-setup SYN
     //# or non-ECN-setup SYN-ACK packet, then it SHOULD NOT set ECT on
     //# data packets.
-    // Actor/condition: TCP sender; received any plain setup packet.
     //= https://www.rfc-editor.org/rfc/rfc3168#section-6.1.1
     //= reason=Negotiated receive commitment gates CE handling after sequence/control/ACK validation, including exact-sequence zero-window probes without receive credit. Tests cover normal CE, repeated feedback, fallback commitment, invalid packets and ECN-off receive.
     //# * If a host has sent at least one ECN-setup SYN or ECN-setup SYN-
@@ -6266,30 +5175,24 @@ impl Connection {
     //# packets with ECT and CE codepoints set in the IP header, then
     //# that host MUST process these packets as specified for an ECN-
     //# capable connection.
-    // Actor/condition: TCP receiver; sent setup and received no plain setup; ECN data received.
     //= https://www.rfc-editor.org/rfc/rfc3168#section-6.1.1
     //= reason=Setup/opt-out evidence: exact SYN/SYN-ACK flag interpretation, plain setup forbids ECT, all SYN-ACK ECE/CWR forms are asserted. Earlier receive commitment is separately retained.
     //# * A host that is not willing to use ECN on a TCP connection SHOULD
     //# clear both the ECE and CWR flags in all non-ECN-setup SYN and/or
     //# SYN-ACK packets that it sends to indicate this unwillingness.
-    // Actor/condition: TCP setup sender; unwilling to use ECN.
     //= https://www.rfc-editor.org/rfc/rfc3168#section-6.1.1
     //= reason=Setup/opt-out evidence: exact SYN/SYN-ACK flag interpretation, plain setup forbids ECT, all SYN-ACK ECE/CWR forms are asserted. Earlier receive commitment is separately retained.
     //# Receivers MUST correctly handle all forms of the non-ECN-setup
     //# SYN and SYN-ACK packets.
-    // Actor/condition: TCP setup receiver; any non-ECN-setup SYN/SYN-ACK flag combination.
     //= https://www.rfc-editor.org/rfc/rfc3168#section-6.1.1
     //= reason=Explicit receive commitment assertion after delayed setup SYN-ACK and local plain-SYN fallback; sender no longer sets ECT, receiver still latches CE.
     //# However, the commitment to respond appropriately to incoming packets with the CE codepoint set remains even if the TCP sender in a later transmission, within this TCP connection, sends a SYN packet without ECE and CWR set.
-    // Actor/condition: TCP endpoint; ECN setup followed by local plain-SYN fallback.
     //= https://www.rfc-editor.org/rfc/rfc3168#section-6.1.1.1
     //= reason=Setup flags alone establish ECN capability; explicit ECN-off receive tests inject CE and ECT without enabling ECN or ECE, then assert outgoing data remains Not-ECT.
     //# a host is forbidden from using the reception of ECT data packets as an implicit signal that the other host is ECN- capable.
-    // Actor/condition: TCP endpoint; ECT packet without bilateral setup.
     //= https://www.rfc-editor.org/rfc/rfc3168#section-6.1.1.2
     //= reason=Exact flag-combination assertion enables ECN only for ECE-only SYN-ACK, rejecting reflected ECE|CWR.
     //# the sending TCP correctly interprets a receiver's reflection of its own flags in the Reserved field as an indication that the receiver is not ECN-capable.
-    // Actor/condition: TCP endpoint; SYN-ACK reflects both ECE/CWR.
     fn learn_ecn(&mut self, flags: u8) {
         let setup = flags & (ECE | CWR) == if flags & ACK != 0 { ECE } else { ECE | CWR };
         self.ecn_peer_setup |= setup;
@@ -6314,8 +5217,6 @@ impl Connection {
                 .then_some(segment.options.fast_open)
                 .flatten()
                 .filter(|cookie| !cookie.as_bytes().is_empty());
-            // A family default is not an observed MSS. Pure crossing SYNs
-            // never reach this path: their credential was issued locally.
             self.cold.fast_open_learned = Some((cookie, segment.options.mss));
             self.refresh_work = true;
         }
@@ -6355,8 +5256,6 @@ impl Connection {
     //# Window Scale option is received with a shift.cnt value larger than
     //# 14, the TCP SHOULD log the error but MUST use 14 instead of the
     //# specified value.
-    // Whether the allocator refused the memory to hold the SYN's text,
-    // which is then not taken.
     fn learn_syn(&mut self, syn: &Segment<'_>, early_authorized: bool) -> bool {
         self.learn_ecn(syn.header.flags);
         self.sack_send |= self.config.sack && syn.options.sack_permitted;
@@ -6391,8 +5290,6 @@ impl Connection {
         } else {
             1220
         };
-        // The configured MSS remains the scratch/buffer ceiling, independently of
-        // the receive offer. IP has already subtracted its actual header overhead.
         //= https://www.rfc-editor.org/rfc/rfc9293#section-3.7.1
         //# The maximum size of a segment that a TCP endpoint really sends, the
         //# "effective send MSS", MUST be the smaller (MUST-16) of the send MSS
@@ -6433,9 +5330,6 @@ impl Connection {
             let Ok(frame) = self.receive.frame_of(&syn.payload[..count]) else {
                 return true;
             };
-            // Conservative RFC 9293 reference ordering: retain ordinary SYN
-            // text, but do not process it until validated establishment. The
-            // staged prefix occupies the same window slots, not extra credit.
             if self
                 .receive
                 .defer_syn(
@@ -6447,8 +5341,6 @@ impl Connection {
             {
                 return true;
             }
-            // Keep first-arrival metadata in its existing bounded store. It is
-            // unreadable until promotion, but still constrains metadata resize.
             if count != 0 {
                 self.cold.rx_timestamps
                     .insert(0, count as u64, self.cold.input_timestamps);
@@ -6501,7 +5393,6 @@ impl Connection {
             })
     }
 
-    // A non-head departure preserves the oldest outstanding packet's timer.
     fn prior_rto_deadline(&self, start: Seq) -> Option<Instant> {
         self.rto_deadline.or_else(|| {
             if start == self.snd_una {
@@ -6514,7 +5405,6 @@ impl Connection {
         })
     }
 
-    // FlightSize counts payload, not SYN/FIN sequence-space consumption.
     //= https://www.rfc-editor.org/rfc/rfc5681#section-2
     //= reason=Separate payload FlightSize from transport sequence-space flight: SYN0/FIN0 payload accounting, SACK-only preservation, divided cumulative release and unchanged cwnd on FIN-only ACK are directly asserted through wrap. RFC9937 PRR snapshots unsacked payload and includes the triggering ACK delivery.
     //# FLIGHT SIZE: The amount of data that has been sent but not yet cumulatively acknowledged.
@@ -6532,7 +5422,6 @@ impl Connection {
         self.snd_nxt.distance_from(self.snd_una)
     }
 
-    // Endpoint::should_autocork's test of this connection.
     pub(crate) fn should_autocork(&self, gso_max_bytes: usize, gso_max_segments: usize) -> bool {
         let unsent = self.notsent_bytes();
         unsent != 0
@@ -6542,10 +5431,6 @@ impl Connection {
             && unsent < self.size_goal(gso_max_bytes, gso_max_segments)
     }
 
-    // Linux's tcp_xmit_size_goal: the device's largest aggregate, bounded
-    // to half the largest window the peer offered (tcp_bound_to_half_wnd),
-    // in whole segments of the current MSS (tcp_current_mss, net of
-    // timestamps), at least one.
     fn size_goal(&self, gso_max_bytes: usize, gso_max_segments: usize) -> usize {
         let mss = self
             .mss
@@ -6561,9 +5446,6 @@ impl Connection {
         ((goal / mss).min(gso_max_segments) * mss).max(mss)
     }
 
-    // Linux tcp_minshall_check: a short segment sent is not yet wholly
-    // acknowledged. It implies data in flight (tcp_nagle_check's
-    // packets_out), and SND.UNA never passes SND.NXT.
     fn minshall_check(&self) -> bool {
         self.snd_sml.after(self.snd_una) && !self.snd_sml.after(self.snd_nxt)
     }
@@ -6585,8 +5467,6 @@ impl Connection {
         self.ack_deadline = None;
     }
 
-    // RFC 5961 section 7; held erratum 4772 warns against global counters.
-    // Count successful output, not coalesced requests or failed encodes.
     //= https://www.rfc-editor.org/rfc/rfc5961#section-7
     //= reason=Validated nonzero per-connection count/interval tunables; caller-clock fixed windows, bounded successful-output counters, coalescing and transactional encode. No shared challenge counter; held erratum 4772 is considered, not treated as verified normative text.
     //# 2) The values for both the time and number of ACKs SHOULD be tunable
@@ -6636,13 +5516,9 @@ impl Connection {
     //= https://www.rfc-editor.org/rfc/rfc7413#section-4.2.2
     //# 3. Advance to the ESTABLISHED state.
     fn establish(&mut self, pool: &mut TxPool) {
-        // Linux's tcp_init_buffer_space sizes an unlocked send buffer for
-        // the initial window as the connection is established.
         if self.send_tuned {
             self.sndbuf_expand();
         }
-        // It also starts the first DRS measure, from the initial window,
-        // at most ten segments (rcvq_space.space).
         self.rcvq_time = self.now;
         self.cold.rcvq_seq = self.received_read;
         self.cold.rcvq_space = self
@@ -6652,8 +5528,6 @@ impl Connection {
             self.cold.deferred_tfo_push = false;
             let end = self.cold.iss.wrapping_add(1 + self.cold.fast_open_initial as u32);
             let remaining = end.distance_from(self.send_base) as usize;
-            // ACK processing has already reclaimed accepted SYN data. Promote
-            // only its still-buffered original endpoint, not later queued data.
             if end.after(self.send_base) && remaining <= self.send.len() {
                 self.send.finish_send(pool, remaining - 1, true, false);
             }
@@ -6697,8 +5571,6 @@ impl Connection {
         );
         self.events
             .raise_if(Signal::Pushed, self.receive.take_push());
-        // An admitted active opener already published its urgent endpoint with
-        // the early receive prefix. Establishment must not notify it again.
         if self.cold.passive_open || !self.cold.fast_open_early {
             self.events
                 .urgent(if self.read_closed { None } else { self.cold.rcv_up });
@@ -6710,7 +5582,6 @@ impl Connection {
             } else if self.state == State::FinWait1 {
                 self.state = State::Closing;
             } else if self.state == State::FinWait2 {
-                // Linux's tcp_fin: tcp_send_ack, then tcp_time_wait.
                 self.time_wait();
                 self.immediate_ack();
             }
@@ -6741,7 +5612,6 @@ impl Connection {
                 .reset_start(next)
                 .expect("cleared receive buffer");
             self.receive_used = 0;
-            // The SYN data's charge goes back at the next refresh.
             self.refresh_work = true;
         }
         self.state = State::Closed;
@@ -6785,12 +5655,6 @@ impl Connection {
         if reason != CloseReason::Aborted {
             self.pending_rst = None;
         }
-        // Only a normal close keeps its send queue until release, as
-        // Linux's tcp_done and tcp_close do; the queue is empty there but
-        // after a close in SYN-SENT. Every other end purges it at once:
-        // tcp_disconnect at an abort, tcp_done_with_error at a reset
-        // (tcp_reset), a timeout (tcp_write_err) and a hard error
-        // (tcp_v4_err).
         if reason != CloseReason::Normal {
             self.send_purge_pending = true;
         }
@@ -6819,9 +5683,6 @@ impl Connection {
         self.keepalive_deadline = None;
     }
 
-    // Lingers for the configured time_wait_us rather than RFC 9293's 2xMSL
-    // (section 3.6.1 MUST-13, recorded as an exception): 120 s by default,
-    // and any positive duration when configured.
     fn time_wait(&mut self) {
         self.terminal(CloseReason::Normal);
         self.state = State::TimeWait;
@@ -6858,10 +5719,6 @@ impl Connection {
     //# As long as the receiving TCP peer continues to send acknowledgments in response
     //# to the probe segments, the sending TCP peer MUST allow the connection to stay
     //# open (MUST-37).
-    // Nonzero shrink keeps normal in-window RTO retransmission. Like persist,
-    // intentional backoff is not peer failure: only a committed, unanswered
-    // retransmission starts the liveness clock. Current ACK/window feedback
-    // clears it; reopening starts a fresh ordinary progress timeout.
     //= https://www.rfc-editor.org/rfc/rfc9293#section-3.8.6
     //# but SHOULD NOT
     //# time out the connection if data beyond the right window edge is not
@@ -6896,8 +5753,6 @@ impl Connection {
                 return None;
             }
             if self.snd_wnd == 0 && pending {
-                // Persist backoff is not evidence of peer failure. Only start the
-                // liveness timeout once a probe has actually gone unanswered.
                 self.persist_unanswered_since?
             } else if self.flight() > self.snd_wnd {
                 self.cold.shrink_unanswered_since?
@@ -6908,8 +5763,6 @@ impl Connection {
         Some(since.saturating_add(self.user_timeout()))
     }
 
-    // Explicit application resource policy is separate from transport R2 liveness
-    // (RFC 6429 section 4). Responsive probes do not constitute output progress.
     fn application_timer_needed(&self) -> bool {
         self.handshake_pending()
             || (self.synchronized()
@@ -6942,8 +5795,6 @@ impl Connection {
     //# Therefore, zero window probing needs to be supported to prevent a
     //# connection from hanging forever if ACK segments that re-open the window
     //# are lost.
-    // Returns tlp_arm_packets(), unchanged by the rest of this work, for a
-    // caller that arms the PTO next.
     fn arm_work(&mut self) {
         self.arm_work_with_probe(false);
     }
@@ -6963,8 +5814,6 @@ impl Connection {
             self.sws_override = false;
             self.arm_idle_keepalive();
             self.select_loss_timer();
-            // No send queue, flight or FIN. User and SWS are disarmed;
-            // select_loss_timer still owns the RFC 8985 arbitration.
             self.send_deadline = Some(self.loss_timer.map(|(_, at)| at));
             return;
         }
@@ -6973,8 +5822,6 @@ impl Connection {
             self.select_loss_timer();
             return;
         }
-        // With no probe armed or pending and no request to start one,
-        // eligibility cannot change this pass's timers.
         let probe_packets = if restart_probe || self.tlp_deadline.is_some() || self.tlp_pending {
             self.tlp_arm_packets::<false>()
         } else {
@@ -6990,10 +5837,8 @@ impl Connection {
         //= https://www.rfc-editor.org/rfc/rfc9293#section-3.8.6
         //# If the window shrinks to zero, the TCP implementation MUST probe it in the
         //# standard way (described below) (MUST-35).
-        // Early response coalescing is live, but loss/persist timing stays SYN-owned.
         if !early_response && self.snd_wnd == 0 && pending {
             if self.prr.is_some() {
-                // Complete the PRR episode before zero-window probes.
                 self.congestion.complete_prr();
                 self.sack_guard = self.sack_recovery.map(|r| r.recovery_point);
                 self.sack_recovery = None;
@@ -7012,9 +5857,6 @@ impl Connection {
                 }
                 self.rto_deadline = None;
             } else {
-                // Outstanding bytes use RTO, including the required post-PTO
-                // fallback. Unsent-only work uses ZWP; both expirations probe
-                // a closed window with the same exponential backoff.
                 self.persist_deadline = None;
                 if self.rto_deadline.is_none() && !self.probe_pending {
                     self.rto_deadline = Some(self.now.saturating_add(self.persist_interval));
@@ -7055,8 +5897,6 @@ impl Connection {
                 .cork_flush
                 .is_none_or(|end| self.send_base.wrapping_add(self.send.len() as u32).after(end))
         {
-            // Linux tcp(7): corking has a 200ms ceiling. Like all timers this
-            // is caller-clock time, and does not override transport admission.
             if self.cork_deadline.is_none() {
                 self.cork_deadline = Some(
                     self.now
@@ -7083,10 +5923,6 @@ impl Connection {
         }
     }
 
-    // Selection advanced SND.NXT into an open window and installed the
-    // RTO. With the device and socket held together, no timer can fire
-    // between selection and submission. Arm the PTO against the final RTO
-    // and the actual wire packet count, once, after the physical departure.
     #[inline(always)]
     fn arm_submitted_stream(&mut self, unsent: u32) {
         debug_assert_eq!(self.state, State::Established);
@@ -7094,8 +5930,6 @@ impl Connection {
         debug_assert!(self.stream_output_only() && self.cold.pmtud.is_none());
         self.clear_persist();
         let sws = if unsent == 0 {
-            // Selection already cleared SWS. Only the cork flush boundary
-            // and its timer need settling when the last queued byte leaves.
             self.update_cork_flush();
             self.cork_deadline = None;
             None
@@ -7108,8 +5942,6 @@ impl Connection {
             && rto > self.now
             && let Some(packets) = self.tlp_arm_packets::<true>()
         {
-            // Established stream output has no FIN. Eligibility excludes a
-            // RACK timer, so this PTO wins even when capped at the RTO.
             let at = self.capped_tlp_deadline(packets, rto);
             self.tlp_deadline = Some(at);
             self.loss_timer = Some((LossTimer::Pto, at));
@@ -7117,15 +5949,10 @@ impl Connection {
             self.tlp_deadline = None;
             self.select_loss_timer();
         }
-        // The selected range ends inside the peer window. Its outstanding
-        // bytes use the progress deadline even when the queue is exhausted.
         let send = first_timer(self.loss_timer.map(|(_, at)| at), sws);
         self.send_deadline = Some(first_timer(send, Some(self.progress_deadline())));
     }
 
-    // Appending bytes changes the unsent queue and ends keepalive idleness.
-    // In an established socket with an open window, it does not change
-    // flight, RACK delivery, PTO eligibility or an armed retransmission.
     fn arm_after_write(&mut self, was_idle: bool) {
         if self.state != State::Established
             || self.snd_wnd == 0
@@ -7136,16 +5963,9 @@ impl Connection {
             self.arm_work();
             return;
         }
-        // Appending a nonempty prefix to this open stream leaves its
-        // last byte beyond SND.NXT.
         debug_assert!(self.send.len() > self.snd_nxt.distance_from(self.send_base) as usize);
         self.arm_send_queue(true);
-        // An append only adds SWS to this open window. Its first byte
-        // also starts user timeout from this write's progress epoch.
-        // No armed loss timer is restarted by the append.
         let send = if was_idle {
-            // SWS was armed no later than now + SWS_OVERRIDE_US. The
-            // user epoch just began, so only a shorter timeout can win.
             let queue = match self.sws_deadline {
                 Some(at) if self.user_timeout_us >= SWS_OVERRIDE_US => Some(at),
                 sws => first_timer(sws, Some(self.progress_deadline())),
@@ -7161,8 +5981,6 @@ impl Connection {
         self.keepalive_pending = false;
     }
 
-    // Established data is pending and the advertised window is nonzero.
-    // Shrink liveness starts only on an unanswered retransmission.
     fn active_send_deadline(&self) -> Option<Instant> {
         let user = if self.flight() <= self.snd_wnd {
             Some(self.progress_deadline())
@@ -7274,8 +6092,6 @@ impl Connection {
         request: TxTimestampRequest,
     ) -> Result<usize, Error> {
         if !data.is_empty() {
-            // No fallible operation follows write acceptance: these slots are
-            // already allocated, and this exclusive borrow reserves admission.
             self.cold.tx_timestamps.admit(request)?;
         }
         let count = self.write_with_options_and_notsent_lowat(data, more, end_of_record, lowat)?;
@@ -7320,10 +6136,6 @@ impl Connection {
         }
     }
 
-    // What a write takes now: the admission room, and while its storage
-    // growth stays refused (`send_memory_waiting`) no more than the
-    // allocated storage holds, as tcp_sendmsg copies into what
-    // sk_wmem_schedule granted and then waits for memory.
     #[cfg(test)]
     pub(crate) fn send_admission_room(&self, lowat: Option<u32>) -> usize {
         self.send_admission_room_in(
@@ -7352,13 +6164,8 @@ impl Connection {
         }
     }
 
-    // The admission room with `space` of send space left.
     fn admission_room(&self, lowat: Option<u32>, space: usize) -> usize {
-        // Keep the u64 TCP-stream position representable, including output's
-        // exclusive end. Never wrap offsets or admit bytes we cannot identify.
         let cursor_room = u64::MAX - self.acknowledged - self.send.len() as u64;
-        // Send space includes the queued bytes and their excess ledger
-        // charge; it already fits within the logical ring capacity.
         debug_assert!(space <= self.send.remaining());
         let room = space.min(usize::try_from(cursor_room).unwrap_or(usize::MAX));
         if lowat.is_some() {
@@ -7368,13 +6175,6 @@ impl Connection {
         }
     }
 
-    // Whether the ledgers hold more than LEDGER_RESERVE while nothing is
-    // queued or in flight. Linux frees an emptied retransmission queue's
-    // skbs at ACK (tcp_clean_rtx_queue, sk_wmem_free_skb) and sk_mem_reclaim
-    // returns the memory above less than a page of reserve; the ledgers
-    // likewise free what they grew past a page once drained, and a
-    // connection whose writes never needed more (a request/response one)
-    // reallocates nothing per exchange.
     pub(crate) fn ledgers_reclaimable(&self) -> bool {
         debug_assert_eq!(
             self.large_ledgers,
@@ -7383,13 +6183,6 @@ impl Connection {
         self.large_ledgers && self.send.len() == 0 && self.rack.len() == 0 && self.scoreboard.is_empty()
     }
 
-    // Whether the send ring holds more than SEND_RING_RESERVE with nothing
-    // queued, so nothing in flight. Linux frees an emptied write queue's
-    // skbs at ACK (tcp_clean_rtx_queue, sk_wmem_free_skb) and sk_mem_reclaim
-    // returns the memory above less than a page; the ring likewise frees
-    // what it grew past a page once drained. A ring within the page (the
-    // first growth step, send_ring_target) stays, so request/response
-    // traffic reallocates nothing per exchange.
     pub(crate) fn send_ring_reclaimable(&self) -> bool {
         debug_assert_eq!(
             self.large_send_ring,
@@ -7398,9 +6191,6 @@ impl Connection {
         self.large_send_ring && self.send.len() == 0
     }
 
-    // Frees the drained send entries (`send_ring_reclaimable`); nothing
-    // allocates, the send limit stays, and the next write grows the entries
-    // again.
     pub(crate) fn reclaim_send_ring(&mut self) {
         self.send.release();
         self.send_entries_charged = 0;
@@ -7417,19 +6207,10 @@ impl Connection {
         self.rack.allocation_bytes() + self.scoreboard.storage_bytes()
     }
 
-    // Whether a terminal other than a normal close left the send queue and
-    // ledgers to free.
     pub(crate) fn send_purge_pending(&self) -> bool {
         self.send_purge_pending
     }
 
-    // Linux's tcp_write_queue_purge at an abort (tcp_disconnect), a reset
-    // (tcp_reset), a timeout (tcp_write_err) or a hard error (tcp_v4_err):
-    // the queued and unacknowledged bytes, their send ring and both ledgers
-    // go now, not when the slot is reclaimed. A reset `abort` scheduled
-    // keeps only its sequence and the tuple. A chunk a device still
-    // transmits from stays alive through the device's own reference
-    // (`TxChunkVtable`), as at an ACK that frees its entry.
     pub(crate) fn purge_send_queue(&mut self, pool: &mut TxPool) {
         debug_assert!(self.send_purge_pending && self.state == State::Closed);
         self.send_purge_pending = false;
@@ -7440,17 +6221,12 @@ impl Connection {
         self.large_ledgers = false;
     }
 
-    // Frees both ledgers' storage (`ledgers_reclaimable`); nothing
-    // allocates, and the next write grows them again.
     pub(crate) fn reclaim_ledgers(&mut self) {
         self.rack.release();
         self.scoreboard.release();
         self.large_ledgers = false;
     }
 
-    // What an ACK's SACK splits are held to: the queued payload and
-    // ENTRY_BYTES per RACK entry (Linux's sk_wmem_queued, skb truesize)
-    // against the send limit (tcp_fragment).
     fn split_bound(&self) -> SplitBound {
         SplitBound {
             queued: self.send.len(),
@@ -7458,13 +6234,6 @@ impl Connection {
         }
     }
 
-    // SACK splits the ledger refused since the last call
-    // (MemoryCounters::ledger_split_refusals).
-    // Whether Endpoint::refresh has work to take from this connection:
-    // anything `refresh_work_held` reads, or a drained send ring or ledger
-    // set above its reserve. Both reclaims need an empty send queue, which
-    // a connection with data queued tests in one load. Or a drained
-    // receive deque the connection no longer keeps.
     #[inline(always)]
     pub(crate) fn refresh_work(&self) -> bool {
         debug_assert!(self.refresh_work || !self.refresh_work_held());
@@ -7475,7 +6244,6 @@ impl Connection {
             || self.receive_spare_reclaimable()
     }
 
-    // A write accepted bytes, so neither send allocation can be reclaimed.
     pub(crate) fn refresh_after_write(&self) -> bool {
         debug_assert!(self.send.len() != 0);
         let work = self.refresh_work
@@ -7485,12 +6253,6 @@ impl Connection {
         work
     }
 
-    // The drained in-order receive deque stays allocated (charged as held)
-    // while the connection is active, so that request/response traffic
-    // does not free and reallocate it per exchange: while data it sent is
-    // unacknowledged, or data it received is not yet acknowledged, either
-    // of which a later input or output ends. The refresh that finds
-    // neither frees it, so an idle connection holds none.
     #[inline(always)]
     pub(crate) fn receive_spare_reclaimable(&self) -> bool {
         self.receive.spare() && self.flight() == 0 && self.last_ack_sent == self.receive.next()
@@ -7500,9 +6262,6 @@ impl Connection {
         self.receive.release_spare();
     }
 
-    // After Endpoint::refresh took what it could: work stays pending only
-    // while something is left, such as advice a reserved connection keeps
-    // for a later refresh, or a setup loss, which every refresh records.
     pub(crate) fn settle_refresh_work(&mut self) {
         self.refresh_work = self.refresh_work_held();
     }
@@ -7525,8 +6284,6 @@ impl Connection {
         self.rack.split_refusals
     }
 
-    // Bytes the pool tail, send entry deque, and both sender ledgers hold
-    // allocated beyond those queued without requiring any new allocation.
     pub(crate) fn allocated_send_room_in(&self, pool: &TxPool) -> usize {
         self.allocated_send_room_for(pool, SendWriteKind::Copy)
     }
@@ -7558,15 +6315,10 @@ impl Connection {
         }
     }
 
-    // Entries both ledgers hold allocated: the RACK ledger's, as far as the
-    // scoreboard has a range for every two.
     fn ledger_capacity(&self) -> usize {
         self.rack.capacity().min(self.scoreboard.admitted_entries())
     }
 
-    // Entries the RACK ledger holds once `live` queued bytes have all been
-    // sent in segments of the current MSS: those it holds now and one per
-    // segment of what is not yet sent.
     fn ledger_entries(&self, live: usize) -> usize {
         let sent = self.send.len() - self.notsent_bytes();
         self.rack
@@ -7574,8 +6326,6 @@ impl Connection {
             .saturating_add(live.saturating_sub(sent).div_ceil(self.mss.max(1)))
     }
 
-    // Bytes beyond those queued that the allocated ledger entries admit:
-    // an entry for each segment of the unsent bytes, beside SPARE.
     fn ledger_room(&self) -> usize {
         self.ledger_capacity()
             .saturating_sub(self.rack.len().saturating_add(SPARE))
@@ -7583,18 +6333,6 @@ impl Connection {
             .saturating_sub(self.notsent_bytes())
     }
 
-    // Ledger entries for `live` queued bytes: (wanted, target). A write
-    // needs every entry the ledger holds once those bytes are sent, plus
-    // SPARE. It grows a ledger holding fewer than wanted, twice as many
-    // (room for an ACK, SACK or retransmission split of each, and for
-    // segments shorter than the MSS: record ends, window and credit
-    // clipping), and no fewer than twice the initial window's ten segments,
-    // as Linux's tcp_sndbuf_expand sizes sk_sndbuf for 2 * max(cwnd, 10)
-    // skbs. It grows to target, the next power of two, so that a stream of
-    // writes reallocates geometrically. Neither passes the entries at which
-    // SplitBound starts refusing SACK splits, where peer-forced splits stop:
-    // past them fresh output waits for ACKs to free entries
-    // (fresh_entry_room), and the bytes queued meanwhile leave coalesced.
     fn ledger_growth(&self, live: usize) -> (usize, usize) {
         let entries = self.ledger_entries(live);
         let needed = entries.saturating_add(SPARE);
@@ -7613,9 +6351,6 @@ impl Connection {
         self.send_memory_waiting
     }
 
-    // Memory came back to the buffer budget: the next write may grow the
-    // storage again, and the connection is writable if `stream_writable`
-    // holds (sk_stream_write_space).
     pub(crate) fn memory_released(&mut self) {
         if core::mem::take(&mut self.send_memory_waiting) && self.stream_writable(None) {
             self.send_backpressured = false;
@@ -7630,20 +6365,10 @@ impl Connection {
         self.send_tuned
     }
 
-    // Queued payload below the send floor: as Linux lets a socket whose
-    // sk_wmem_queued is below tcp_wmem[0] allocate under pressure
-    // (__sk_mem_raise_allocated), so that RFC 7323 still works.
     pub(crate) fn send_below_min(&self) -> bool {
         self.send.len() < self.cold.send_min
     }
 
-    // A tuned send limit falls to what is queued, but not below its floor:
-    // Linux's sk_stream_moderate_sndbuf, applied where an allocation was
-    // suppressed. The write being refused still takes what the storage
-    // already allocated holds, as Linux then forces the allocation in
-    // flight through for a socket at its new sndbuf, so the limit keeps
-    // those bytes too. It allocates and frees nothing; the next ACKs that
-    // free room let writes in within it.
     pub(crate) fn moderate_send_in(&mut self, pool: &TxPool, approved: usize) {
         if !self.send_tuned {
             return;
@@ -7655,13 +6380,6 @@ impl Connection {
         }
     }
 
-    // Linux's tcp_sndbuf_expand: room for twice the congestion window
-    // (Cubic's 1.7 factor, rounded up for an application slow to refill),
-    // and for no fewer than the initial window or the reordering degree
-    // plus one segments, up to send_capacity_max. Linux counts each
-    // segment's skb truesize; this limit counts payload, so a segment is
-    // its MSS. Raising the limit allocates nothing: the next write grows
-    // the ring, within the budget. It never lowers the limit.
     fn sndbuf_expand(&mut self) {
         let mss = self.mss.max(1);
         let segments = (self.congestion.cwnd() as usize / mss)
@@ -7677,11 +6395,6 @@ impl Connection {
         self.send_expand_pending
     }
 
-    // Whether the flight leaves part of the congestion window unused once
-    // what is queued has been sent as both windows allow, in segments:
-    // Linux's tcp_should_expand_sndbuf asks this after tcp_data_snd_check
-    // has pushed the pending frames, and does not expand a buffer whose
-    // flight already fills cwnd.
     fn cwnd_unfilled(&self) -> bool {
         let mss = self.mss.max(1) as u64;
         let cwnd = u64::from(self.congestion.cwnd());
@@ -7691,11 +6404,6 @@ impl Connection {
         pushed.div_ceil(mss) < cwnd / mss
     }
 
-    // After an ACK freed send space for a blocked writer
-    // (`send_expand_pending`): Linux's tcp_new_space, which expands the
-    // send limit unless `allowed` is false (the endpoint is under memory
-    // pressure, or charged at least tcp_mem[0]) or the flight fills the
-    // congestion window, and lets the writer in if it now has room.
     pub(crate) fn expand_send(&mut self, allowed: bool) {
         self.send_expand_pending = false;
         if !allowed || !self.cwnd_unfilled() {
@@ -7711,16 +6419,11 @@ impl Connection {
         }
     }
 
-    // A write found its storage growth refused.
     pub(crate) fn throttle_send(&mut self) {
         self.send_memory_waiting = true;
         self.send_backpressured = true;
     }
 
-    // The ordinary effective data-segment size Q under the current PMTU:
-    // `mss` already carries the fixed IP and TCP headers, negotiated
-    // timestamps and the user, local and path ceilings. Fast Open installs
-    // a cached or default peer MSS before the SYN-ACK updates `mss`.
     fn set_send_limit(&mut self, limit: usize) {
         self.send_capacity = limit;
         self.send.set_limit(limit);
@@ -7747,18 +6450,11 @@ impl Connection {
     //# PMTU Discovery changes the PMTU value. The maximum window size should be set to the
     //# greatest multiple of the segment size (PMTU - 40) that is less than or equal to the
     //# sender's buffer space size.
-    // The send-space ceiling C bounding unacknowledged plus queued payload.
-    // A managed connection rounds its logical capacity B to whole segments;
-    // a raw Endpoint keeps B. Derived on demand, so every PMTU, MSS, header
-    // and capacity change applies before the next admission.
     pub(crate) fn send_space(&self) -> usize {
         debug_assert_eq!(self.send_space, self.calculate_send_space());
         self.send_space
     }
 
-    // Only a buffer resize, MSS negotiation or a change of IP path can
-    // alter the usable space. Reads of it in write admission, poll and
-    // output selection all use this same configured limit.
     fn refresh_send_space(&mut self) {
         self.send_space = self.calculate_send_space();
     }
@@ -7771,35 +6467,15 @@ impl Connection {
         }
     }
 
-    // Send usage, what writes are admitted against and what
-    // TransportInfo::send_used reports: the queued (unacknowledged and
-    // unsent) payload plus ENTRY_BYTES for each ledger entry beyond the
-    // ceil(queued / MSS) that full-size segments need. The entries counted
-    // are those covering queued payload: every RACK entry held now (a sent
-    // segment, or a piece an ACK, SACK or retransmission split off) and one
-    // per MSS of the unsent bytes, which fresh output will take
-    // (ledger_entries). Linux charges each skb's truesize to sk_wmem_queued
-    // (tcp_sendmsg, sk_wmem_queued_add) and sk_stream_memory_free stops
-    // writes at sk_sndbuf, which tcp_sndbuf_expand inflates to cover the
-    // per-skb overhead of full-size segments; this counts only the excess
-    // entries short segments and splits take, so that full-size traffic is
-    // admitted on payload alone while one-byte segments stop at about
-    // limit / (1 + ENTRY_BYTES) entries. An abandoned ledger holds no
-    // entries, and entries larger than the MSS (after it fell) charge none.
     fn send_usage(&self) -> usize {
         let queued = self.send.len();
         let entries = self.rack.len();
-        // Nothing sent: the unsent bytes need no more entries than full-size
-        // segments of everything queued.
         if entries == 0 {
             return queued;
         }
         let unsent = self.notsent_bytes();
         let sent = queued - unsent;
         let mss = self.mss.max(1);
-        // No division where there is no excess: the sent entries are all
-        // full-size, or everything is sent in no more than ceil(sent / MSS)
-        // entries (a request/response connection's short segment).
         if entries.saturating_mul(mss) <= sent
             || unsent == 0 && (entries - 1).saturating_mul(mss) < sent
         {
@@ -7811,34 +6487,18 @@ impl Connection {
         queued.saturating_add(excess.saturating_mul(ENTRY_BYTES))
     }
 
-    // Bytes admitted above a smaller new C stay queued; room reopens only
-    // once ordinary ACK progress drains below it. Room is what Linux's
-    // sk_stream_memory_free asks for (sk_wmem_queued < sk_sndbuf): it does
-    // not ask whether memory to store more is there.
     #[inline]
     fn send_space_remaining(&self) -> usize {
         self.send_space().saturating_sub(self.send_usage())
     }
 
-    // Linux's __sk_stream_is_writeable(sk, 1), which tcp_poll reports as
-    // EPOLLOUT and sk_stream_write_space wakes a writer on, with send usage
-    // as sk_wmem_queued and the send space C as sk_sndbuf: free space of at
-    // least half the usage (sk_stream_wspace >= sk_stream_min_wspace),
-    // usage below C, and with a notsent low-water mark `lowat`, fewer than
-    // half of it unsent (__sk_stream_memory_free, tcp_stream_memory_free
-    // with wake = 1; u32::MAX is none, Linux's default). Memory is not
-    // asked: a write whose storage growth is refused finds WouldBlock and
-    // waits for memory to come back (`memory_released`).
     #[inline]
     pub(crate) fn stream_writable(&self, lowat: Option<u32>) -> bool {
         self.writable_with(lowat, self.send_usage(), self.send_space())
     }
 
-    // `stream_writable` with send usage `usage` and send space `space`.
     #[inline]
     fn writable_with(&self, lowat: Option<u32>, usage: usize, space: usize) -> bool {
-        // Send usage includes every queued byte. An empty queue clears
-        // any positive NOTSENT_LOWAT and the stream's space threshold.
         if usage == 0 {
             debug_assert_eq!(self.send.len(), 0);
             return space != 0 && lowat != Some(0);
@@ -7850,13 +6510,7 @@ impl Connection {
                 .is_none_or(|lowat| (self.notsent_bytes() as u64) << 1 < u64::from(lowat))
     }
 
-    // Whether a write with `request` is admitted at least one octet
-    // (`check_write_admission`) and the connection is writable
-    // (`stream_writable`), the send usage and space computed once.
     pub(crate) fn writable(&self, lowat: Option<u32>, request: TxTimestampRequest) -> bool {
-        // The poll thresholds imply positive send room and satisfy the
-        // write's NOTSENT_LOWAT test. Check the other admission bounds
-        // directly, without computing the size of a possible write.
         !self.shutdown
             && matches!(
                 self.state,
@@ -7867,11 +6521,6 @@ impl Connection {
             && (!request.any() || self.cold.tx_timestamps.admit(request).is_ok())
     }
 
-    // Fresh payload a managed connection may newly transmit: C less the
-    // unacknowledged payload. Retransmissions, SYN/FIN sequence units and
-    // persist/keepalive probes take none of it. After C falls below the
-    // flight, no new payload leaves until ACK progress reopens it. A raw
-    // Endpoint keeps its legacy output, bounded by its windows alone.
     fn fresh_send_allowance(&self) -> usize {
         if !self.managed_path_active() {
             return usize::MAX;
@@ -7880,10 +6529,6 @@ impl Connection {
             .saturating_sub(self.data_flight() as usize)
     }
 
-    // Fresh payload the RACK ledger has an entry for: none once fresh
-    // output has taken every entry the writes allocated beyond SPARE, as
-    // Linux's tcp_write_xmit stops when tso_fragment cannot allocate the skb
-    // it splits off. ACKs free entries; the next write allocates more.
     #[inline(always)]
     fn fresh_entry_room(&self) -> usize {
         if self.rack.fresh_room() == 0 {
@@ -7893,20 +6538,6 @@ impl Connection {
         }
     }
 
-    // Allocate the send ring and stage both sender ledgers before accepting
-    // any bytes, within `max_charge` for the whole connection. Both follow
-    // admitted live bytes, with geometric growth (send_ring_target,
-    // ledger_growth). Nothing allocates
-    // from ACK, output, SACK or timeout processing. A ring that grew before
-    // the other failed keeps its storage, which buffer_charge counts.
-    //
-    // Growth the budget or the allocator refuses fails no write: as Linux's
-    // tcp_sendmsg copies what fits and then waits for memory
-    // (sk_wmem_schedule, sk_stream_wait_memory), the write takes what the
-    // allocated storage holds, as a partial write or WouldBlock, and later
-    // writes take no more than that until memory comes back or their own
-    // growth succeeds. Writability does not change (`stream_writable`).
-    // Returns whether growth was refused.
     #[cfg(test)]
     pub(crate) fn prepare_send_metadata(
         &mut self,
@@ -7940,8 +6571,6 @@ impl Connection {
             .map(|(_, refused)| refused.is_some())
     }
 
-    // As prepare_send_metadata; a refused growth gives the bytes the whole
-    // write's growth would have charged, along with the approved prefix length.
     pub(crate) fn prepare_send_storage_in(
         &mut self,
         pool: &TxPool,
@@ -7976,8 +6605,6 @@ impl Connection {
         {
             self.cold.tx_timestamps.admit(request)?;
         }
-        // What the write would take with memory to grow: a refused write
-        // tries again.
         Ok(bytes.min(self.admission_room(lowat, self.send_space_remaining())))
     }
 
@@ -8008,8 +6635,6 @@ impl Connection {
         let live = self.send.len() + accepted;
         let held = self.rack.len();
         const INITIAL_WANTED: usize = 2 * LEDGER_INITIAL_SEGMENTS + SPARE;
-        // At most one new segment beside the held entries still fits in the
-        // initial window. Test each ledger against its fixed reserve directly.
         let fits = if live <= self.mss
             && held < LEDGER_INITIAL_SEGMENTS
             && self.rack.capacity() >= INITIAL_WANTED
@@ -8017,15 +6642,10 @@ impl Connection {
         {
             true
         } else {
-            // Growth asks for twice the needed entries plus the split reserve,
-            // bounded by the configured ceiling. Work backwards from the held
-            // entries. If even all live bytes fit, no send cursor is needed.
             let capacity = self.ledger_capacity();
             let entries = capacity.saturating_sub(SPARE) / 2;
             entries >= LEDGER_INITIAL_SEGMENTS && entries >= held && {
                 let free = entries - held;
-                // One free entry takes a full MSS without counting a send cursor
-                // or converting the whole ledger's capacity to bytes.
                 free != 0 && live <= self.mss || {
                     let bytes = free.saturating_mul(self.mss.max(1));
                     live <= bytes || self.notsent_bytes().saturating_add(accepted) <= bytes
@@ -8047,17 +6667,9 @@ impl Connection {
             return (0, None);
         }
         let Err(wanted) = self.grow_send_storage_in(pool, accepted, kind, max_additional) else {
-            // A writer waiting for memory found it before any wake: its
-            // wait ends as with one, and the room beyond the allocated
-            // storage it was held to is writable.
             self.memory_released();
             return (accepted, None);
         };
-        // As tcp_sendmsg copies skb by skb until sk_wmem_schedule refuses,
-        // grow for the longest prefix the budget takes (binary-searching costs
-        // only, then allocating once); the write takes that. With no byte
-        // spare in the storage the smallest prefix checked is 1 byte, matching
-        // the growth a wake asks to fit (`send_next_growth_in`).
         let held = self.allocated_send_room_for(pool, kind);
         let mut lo = held.min(accepted);
         let mut hi = accepted;
@@ -8088,12 +6700,6 @@ impl Connection {
         (approved, Some(wanted))
     }
 
-    // What the next write needs added to the charge to take any byte: none
-    // while the allocated storage holds one beyond those queued, and
-    // otherwise the growth to hold one byte more, the last a refused write
-    // tries (`prepare_send_storage`); None if it overflows. Derived from
-    // the storage as it is now, so chunks, entries, or ledgers freed since
-    // the refusal change it at once.
     pub(crate) fn send_next_growth_in(&self, pool: &TxPool) -> Option<usize> {
         if self.allocated_send_room_in(pool) != 0 {
             return Some(0);
@@ -8101,9 +6707,6 @@ impl Connection {
         self.send_growth_cost_in(pool, 1, SendWriteKind::Copy)
     }
 
-    // The peak bytes growing the pool chunks, send entries, and both ledgers
-    // to hold `bytes` additional queued bytes adds to the charge, or None if
-    // it overflows.
     fn send_growth_cost_in(
         &self,
         pool: &TxPool,
@@ -8136,11 +6739,6 @@ impl Connection {
             .checked_add(scoreboard)
     }
 
-    // Grow the send entries and the ledgers to hold `bytes` additional queued
-    // bytes (and verify `pool.growth_bytes(bytes)` fits in `max_additional`),
-    // or leave them as they were and give the bytes the growth needed. The
-    // ledgers' headroom beyond the entries those bytes need is taken only
-    // if the budget and the allocator grant it.
     fn grow_send_storage_in(
         &mut self,
         pool: &TxPool,
@@ -8152,6 +6750,79 @@ impl Connection {
             Err(_) if bytes <= self.allocated_send_room_for(pool, kind) => Ok(()),
             result => result,
         }
+    }
+
+    fn grow_ledgers_and_entries(
+        &mut self,
+        needed_entries: usize,
+        wanted: usize,
+        target: usize,
+        chunk_cost: usize,
+        max_additional: usize,
+    ) -> Result<(), usize> {
+        let grow_entries = !self.send.has_entry_room(needed_entries);
+        let grow_rack = self.rack.capacity() < wanted;
+        let grow_sb = !self.scoreboard.admits_entries(wanted);
+        if chunk_cost == 0 && !grow_entries && !grow_rack && !grow_sb {
+            return Ok(());
+        }
+        let entries_est = if grow_entries {
+            self.send.entry_growth_bytes(needed_entries).ok_or(usize::MAX)?
+        } else {
+            0
+        };
+        let rack_est = if grow_rack {
+            self.rack.growth_bytes(target).ok_or(usize::MAX)?
+        } else {
+            0
+        };
+        let sb_est = if grow_sb {
+            Scoreboard::allocation_bytes(target).ok_or(usize::MAX)?
+        } else {
+            0
+        };
+        let staged = chunk_cost
+            .checked_add(entries_est)
+            .and_then(|v| v.checked_add(rack_est))
+            .and_then(|v| v.checked_add(sb_est))
+            .ok_or(usize::MAX)?;
+        if staged > max_additional {
+            return Err(staged);
+        }
+        let rack_g = if grow_rack {
+            Some(self.rack.prepare_growth(target).map_err(|_| staged)?)
+        } else {
+            None
+        };
+        let sb_g = if grow_sb {
+            Some(self.scoreboard.grown(target).map_err(|_| staged)?)
+        } else {
+            None
+        };
+        let actual = rack_g
+            .as_ref()
+            .map_or(0, |g| g.allocation_bytes())
+            .saturating_add(sb_g.as_ref().map_or(0, Scoreboard::storage_bytes))
+            .saturating_add(entries_est)
+            .saturating_add(chunk_cost);
+        if actual > max_additional {
+            return Err(actual);
+        }
+        if grow_entries {
+            let result = self.send.reserve_entries(needed_entries);
+            self.send_entries_charged = self.send.entries_storage_bytes();
+            self.large_send_ring = self.send_entries_charged > SEND_RING_RESERVE;
+            result.map_err(|_| staged)?;
+        }
+        if let Some(g) = rack_g {
+            self.rack.commit_growth(g, target);
+        }
+        if let Some(sb) = sb_g {
+            self.scoreboard = sb;
+        }
+        self.large_ledgers =
+            self.rack.allocation_bytes() + self.scoreboard.storage_bytes() > LEDGER_RESERVE;
+        Ok(())
     }
 
     fn grow_send_storage_to(
@@ -8170,59 +6841,7 @@ impl Connection {
             ),
             SendWriteKind::Shared { new_entries } => (0, new_entries),
         };
-        let grow_entries = !self.send.has_entry_room(needed_entries);
-        let grow_rack = self.rack.capacity() < wanted;
-        let grow_scoreboard = !self.scoreboard.admits_entries(wanted);
-        if chunk_cost == 0 && !grow_entries && !grow_rack && !grow_scoreboard {
-            return Ok(());
-        }
-        let staged = self
-            .send_growth_cost_in(pool, bytes, kind)
-            .ok_or(usize::MAX)?;
-        if staged > max_additional {
-            return Err(staged);
-        }
-        let rack = if grow_rack {
-            Some(self.rack.prepare_growth(target).map_err(|_| staged)?)
-        } else {
-            None
-        };
-        let scoreboard = if grow_scoreboard {
-            Some(self.scoreboard.grown(target).map_err(|_| staged)?)
-        } else {
-            None
-        };
-        let entries_cost = if grow_entries {
-            self.send
-                .entry_growth_bytes(needed_entries)
-                .ok_or(usize::MAX)?
-        } else {
-            0
-        };
-        let actual = rack
-            .as_ref()
-            .map_or(0, |growth| growth.allocation_bytes())
-            .saturating_add(scoreboard.as_ref().map_or(0, Scoreboard::storage_bytes))
-            .saturating_add(entries_cost)
-            .saturating_add(chunk_cost);
-        if actual > max_additional {
-            return Err(actual);
-        }
-        if grow_entries {
-            let result = self.send.reserve_entries(needed_entries);
-            self.send_entries_charged = self.send.entries_storage_bytes();
-            self.large_send_ring = self.send_entries_charged > SEND_RING_RESERVE;
-            result.map_err(|_| staged)?;
-        }
-        if let Some(rack) = rack {
-            self.rack.commit_growth(rack, target);
-        }
-        if let Some(scoreboard) = scoreboard {
-            self.scoreboard = scoreboard;
-        }
-        self.large_ledgers =
-            self.rack.allocation_bytes() + self.scoreboard.storage_bytes() > LEDGER_RESERVE;
-        Ok(())
+        self.grow_ledgers_and_entries(needed_entries, wanted, target, chunk_cost, max_additional)
     }
 
     pub(crate) fn admits_shared(&self, payload: &crate::Payload, max_spans: usize) -> bool {
@@ -8251,6 +6870,25 @@ impl Connection {
         Ok(())
     }
 
+    fn finish_enqueue_write(
+        &mut self,
+        accepted: usize,
+        push: bool,
+        more: bool,
+        end_of_record: bool,
+        application_idle: bool,
+    ) -> usize {
+        self.send_issued = true;
+        self.more = more;
+        self.send.finish_append(push, end_of_record);
+        if application_idle {
+            self.progress_at = self.now;
+            self.application_progress_at = self.now;
+        }
+        self.arm_after_write(application_idle);
+        accepted
+    }
+
     pub(crate) fn write_shared_prepared(
         &mut self,
         payload: crate::Payload,
@@ -8260,31 +6898,19 @@ impl Connection {
     ) -> Result<usize, Error> {
         if payload.is_empty() {
             self.send_issued = true;
-            if !more {
-                self.send.mark_push();
-            }
+            if !more { self.send.mark_push(); }
             return Ok(0);
         }
-        let input_len = payload.len();
-        let count = input_len.min(room);
-        self.send_backpressured |= count < input_len;
+        let count = payload.len().min(room);
+        self.send_backpressured |= count < payload.len();
         if count == 0 {
             return Err(Error::WouldBlock);
         }
         let application_idle = !self.application_timer_needed();
-        debug_assert_ne!(self.state, State::FinWait2);
-        debug_assert_eq!(application_idle, !self.user_timer_needed());
+        debug_assert!(self.state != State::FinWait2 && application_idle == !self.user_timer_needed());
         let accepted = self.send.write_shared(payload.slice(0..count).unwrap());
         debug_assert_eq!(count, accepted);
-        self.send_issued = true;
-        self.more = more;
-        self.send.finish_append(!more, end_of_record);
-        if application_idle {
-            self.progress_at = self.now;
-            self.application_progress_at = self.now;
-        }
-        self.arm_after_write(application_idle);
-        Ok(accepted)
+        Ok(self.finish_enqueue_write(accepted, !more, more, end_of_record, application_idle))
     }
 
     #[cfg(test)]
@@ -8344,8 +6970,6 @@ impl Connection {
             },
             None => SendWriteKind::Copy,
         };
-        // A write the endpoint found short of memory takes what the storage
-        // holds; it grows nothing here.
         let room = if !self.send_memory_waiting {
             let accepted = self.write_prefix(input_len, lowat, None)?;
             let (approved, _) = self.grow_send_prefix_in(pool, accepted, kind, usize::MAX);
@@ -8356,8 +6980,6 @@ impl Connection {
         self.enqueue_prepared_in(pool, data, shared, push, more, end_of_record, room)
     }
 
-    // The endpoint has already checked the connection state, timestamp
-    // capacity and storage growth against its memory budget.
     pub(crate) fn write_prepared_in(
         &mut self,
         pool: &mut TxPool,
@@ -8403,8 +7025,6 @@ impl Connection {
             return Err(Error::WouldBlock);
         }
         let application_idle = !self.application_timer_needed();
-        // The user timer additionally covers FIN-WAIT-2, which cannot
-        // accept a stream write.
         debug_assert_ne!(self.state, State::FinWait2);
         debug_assert_eq!(application_idle, !self.user_timer_needed());
         let accepted = if let Some(payload) = shared {
@@ -8421,15 +7041,7 @@ impl Connection {
             }
             accepted
         };
-        self.send_issued = true;
-        self.more = more;
-        self.send.finish_append(push, end_of_record);
-        if application_idle {
-            self.progress_at = self.now;
-            self.application_progress_at = self.now;
-        }
-        self.arm_after_write(application_idle);
-        Ok(accepted)
+        Ok(self.finish_enqueue_write(accepted, push, more, end_of_record, application_idle))
     }
 
     //= https://www.rfc-editor.org/rfc/rfc9293#section-3.8.5
@@ -8477,7 +7089,6 @@ impl Connection {
     }
 
     pub(crate) fn flush_in(&mut self, pool: &mut TxPool) -> Result<usize, Error> {
-        // FIN and SYN occupy sequence space, not buffer slots.
         if self.shutdown
             || !matches!(
                 self.state,
@@ -8491,13 +7102,9 @@ impl Connection {
         } else {
             (self.snd_nxt.distance_from(self.send_base) as usize).min(self.send.len())
         };
-        // An on-wire urgent endpoint cannot be retracted: retain even unsent
-        // bytes covered by it beyond the offered window.
         let advertised = self
             .advertised_snd_up
             .map_or(0, |end| end.distance_from(self.send_base) as usize);
-        // FLUSH discards only to the right of the offered send window, not
-        // all unsent data (which may merely be waiting for congestion control).
         let edge = self.snd_una.wrapping_add(self.snd_wnd);
         let window_prefix = if edge.after(self.send_base) {
             (edge.distance_from(self.send_base) as usize).min(self.send.len())
@@ -8509,8 +7116,6 @@ impl Connection {
         if self.cold.deferred_tfo_push {
             let end = self.cold.iss.wrapping_add(1 + self.cold.fast_open_initial as u32);
             let remaining = end.distance_from(self.send_base) as usize;
-            // Discarding the original mark must not let replacement bytes at
-            // the same sequence numbers inherit the deferred PUSH.
             if end.after(self.send_base) && remaining > retained && remaining <= self.send.len() {
                 self.cold.deferred_tfo_push = false;
             }
@@ -8560,8 +7165,6 @@ impl Connection {
         {
             return Err(Error::InvalidState);
         }
-        // Closing the reader after write shutdown must not send a second FIN;
-        // unread accepted bytes still take the existing data-loss abort path.
         self.read_closed = true;
         self.events.set(Signal::Readable, false);
         self.events.set(Signal::Pushed, false);
@@ -8616,8 +7219,6 @@ impl Connection {
         self.now == now
     }
 
-    // Advancing to `now` changes only the chronographs and the clock: no
-    // timestamp review runs, and no deadline is relative to the clock.
     pub(crate) fn quiet_advance(&self, now: Instant) -> bool {
         now < self.sample_review && !self.deadline_uses_clock()
     }
@@ -8629,9 +7230,6 @@ impl Connection {
             && !self.receive.eof()
     }
 
-    // The second result records a new immediate window update. Draining
-    // receive data at the current clock otherwise leaves the timers alone.
-    // The third result is the storage to settle with the endpoint.
     #[inline(always)]
     pub(crate) fn read_stream(&mut self, out: &mut [u8]) -> Result<(usize, bool, usize), Error> {
         if self.read_closed {
@@ -8657,8 +7255,6 @@ impl Connection {
         Ok(self.consume_stream(out))
     }
 
-    // An open connection with a positive min(open_readable_bytes, out.len())
-    // has already passed the stream checks above.
     #[inline(always)]
     pub(crate) fn consume_stream(&mut self, out: &mut [u8]) -> (usize, bool, usize) {
         let (count, storage) = self.receive.read_with_storage(out);
@@ -8715,21 +7311,15 @@ impl Connection {
         (frames, count, update, storage)
     }
 
-    // A read made room: ACK now if the window it opens is worth an update.
     fn read_window_update(&mut self) -> bool {
         if self.receive.eof() || self.ack_pending && self.ack_deadline.is_none() {
             return false;
         }
-        // Only credit that an ordinary ACK can actually offer is useful: the
-        // free space may exceed the wire cap, or be below a scale unit.
         let old = self.receive_window();
         if old > self.read_window_cutoff {
             return false;
         }
         let threshold = self.read_window_threshold(old);
-        // Even a fully drained queue cannot open more than the clamp and
-        // receive slow-start threshold allow. Most reads replace only a
-        // small part of the last advertised window.
         if self.read_window_ceiling().saturating_sub(old) < threshold {
             return false;
         }
@@ -8753,11 +7343,6 @@ impl Connection {
         self.cold.rcvq_space
     }
 
-    // Linux's tcp_rcv_rtt_update: a sample of `sample` microseconds. A
-    // smaller one replaces the estimate. A larger one is ignored when it
-    // timed a whole window (`whole_window`), which an application stalled
-    // by other work inflates, or while unread data waits; otherwise it is
-    // smoothed in by 1/8.
     fn rcv_rtt_update(&mut self, sample: u32, whole_window: bool) {
         let old = self.rcv_rtt_us8;
         let scaled = sample.saturating_mul(8);
@@ -8770,9 +7355,6 @@ impl Connection {
         };
     }
 
-    // Linux's tcp_rcv_rtt_measure, for in-sequence data: the time it took
-    // the peer to send the window advertised when the last timing began, a
-    // receiver's RTT without timestamps (DRS).
     #[inline]
     fn rcv_rtt_measure(&mut self) {
         let next = self.receive.next();
@@ -8803,7 +7385,6 @@ impl Connection {
             return;
         }
         let delta = self.timestamp_value(self.now).wrapping_sub(echo);
-        // tcp_rtt_tsopt_us: a zero delta in milliseconds is no sample.
         let us = match self.config.timestamp_granularity {
             TimestampGranularity::Milliseconds if delta < i32::MAX as u32 / 1000 => delta * 1000,
             TimestampGranularity::Microseconds if delta <= i32::MAX as u32 => delta,
@@ -8826,8 +7407,6 @@ impl Connection {
         if !self.receive_tuned || self.rcv_rtt_us8 == 0 {
             return false;
         }
-        // Connections validate the clock unit at open. Even the largest
-        // whole-microsecond RTT (u32::MAX >> 3) fits in u64 nanoseconds.
         let rtt_us = u64::from(self.rcv_rtt_us8 >> 3);
         let rtt_ticks = if self.config.timebase.units_per_second == 1_000_000_000 {
             rtt_us * 1_000
@@ -8837,12 +7416,6 @@ impl Connection {
         self.now.saturating_sub(self.rcvq_time) >= rtt_ticks
     }
 
-    // Linux's tcp_rcv_space_adjust, after a read: once a receiver RTT has
-    // passed since the measure began, the bytes read in it, less those
-    // still unread, and if they exceed the most read in one RTT so far the
-    // window_clamp DRS asks for (`rcvbuf_grow`), when larger than the
-    // current one. Reads the connection's clock as of its last event, as
-    // Linux reads the cached tcp_mstamp.
     #[inline(never)]
     fn receive_space_adjust(&mut self) {
         let copied = (self.received_read - self.cold.rcvq_seq) as i64 - self.receive.readable() as i64;
@@ -8858,14 +7431,6 @@ impl Connection {
         }
     }
 
-    // Linux's tcp_rcvbuf_grow for `copied` bytes read in one RTT: a window
-    // of twice them (DRS lags an RTT), plus room for the sender to double
-    // its rate as in slow start, in proportion to the growth since the last
-    // measure; below 1 ms (tcp_rcvbuf_low_rtt) only rtt/1 ms of the window
-    // more, so short paths do not inflate the buffer; plus the span of the
-    // data held beyond a gap. At most receive_capacity_max. It is the
-    // window_clamp, a limit in window bytes, where Linux's rcvbuf counts
-    // skb truesize (tcp_space_from_win).
     fn rcvbuf_grow(&mut self, copied: usize) -> Option<usize> {
         let old = self.cold.rcvq_space.max(1) as u64;
         self.cold.rcvq_space = copied;
@@ -8884,10 +7449,6 @@ impl Connection {
         (target > self.receive_capacity).then_some(target)
     }
 
-    // Raises window_clamp to the `target` DRS asked for, as Linux's
-    // tcp_rcvbuf_grow raises sk_rcvbuf and window_clamp: a limit, which
-    // allocates nothing. The window offered stays within rcv_ssthresh,
-    // which only the data received raises (`grow_window`).
     //= https://www.rfc-editor.org/rfc/rfc9293#section-3.8.6
     //= reason=Autotuning only raises window_clamp (receive_capacity) and rcv_ssthresh; it never lowers either, so no right edge already offered moves left.
     //# A TCP receiver SHOULD NOT shrink the window, i.e., move the right window
@@ -8897,9 +7458,6 @@ impl Connection {
         self.refresh_read_window_cutoff();
     }
 
-    // Linux's tcp_win_from_space: the window `space` bytes of receive
-    // memory back at the scaling ratio (floor). Exact: a stream of uniform
-    // segments is offered window_clamp less exactly its unread bytes.
     fn win_from_space(&self, space: usize) -> usize {
         let (len, truesize) = self.rcv_scaling;
         if len == truesize || space == 0 {
@@ -8909,22 +7467,11 @@ impl Connection {
         }
     }
 
-    // Linux's tcp_space: the window the receive memory not yet used backs,
-    // window_clamp less what the held frames (in order or beyond a gap,
-    // each with its RX_ENTRY_TRUESIZE) take at the scaling ratio. The
-    // window_clamp is configured in window bytes (n0bw D2), so this is
-    // win_from_space(sk_rcvbuf - sk_rmem_alloc) without double rounding.
     fn receive_free(&self) -> usize {
         self.receive_capacity
             .saturating_sub(self.win_from_space(self.receive.rmem()))
     }
 
-    // Linux's tcp_measure_rcv_mss scaling_ratio update, for an in-order
-    // segment of `size` bytes (the GSO size of an aggregate) whose `len`
-    // accepted bytes were held in a frame of `truesize`: when the segment is
-    // at least the receive MSS estimate and differs from it, the ratio
-    // becomes this segment's, for the window and the limit alike. The
-    // window_clamp stays (D2); the limit moves.
     //= https://www.rfc-editor.org/rfc/rfc7323#section-7
     //= reason=The window the receive memory backs follows the measured payload-to-truesize ratio of full-size in-order segments, as Linux's scaling_ratio, so a window offered is a window the memory can hold. Deliberate deviation from Linux (n0bw Q2): Linux derives both the window and the memory limit (sk_rcvbuf) from scaling_ratio, which starts at 50% (TCP_DEFAULT_SCALING_RATIO = 128/256), so it offers half its buffer until the first measurement. ntcp configures receive sizes in window bytes (n0bw D2): its window ratio starts at 1:1, so the configured window is offered in full, while its memory limit starts at Linux's 50% (twice the window), so the frames of that window, each counting RX_ENTRY_TRUESIZE, have room for their overhead; the first full-size in-order segment sets both to the measured ratio.
     //# Hence, implementers should take care to not open the TCP window
@@ -8941,21 +7488,6 @@ impl Connection {
         }
     }
 
-    // Linux's tcp_grow_window, for a tuned receive direction, after `len`
-    // new bytes were taken in a frame of `truesize`: in order
-    // (tcp_event_data_recv, from 128 bytes) or, with SACK, beyond a gap
-    // (tcp_data_queue_ofo). Outside memory pressure (check #1), a segment
-    // whose truesize the window would back (check #2: win_from_space of its
-    // truesize at most its payload) raises rcv_ssthresh by twice the
-    // payload of a full-size segment (advmss); one with more overhead by
-    // __tcp_grow_window's 2 * rcv_mss, or nothing; twice `len` if more; at
-    // most to min(window_clamp, free space). Under D2 Linux's
-    // tcp_win_from_space(tcp_rmem[2]) is receive_max. Linux's
-    // truesize_adjust (a GRO head's share) has no counterpart: a frame has
-    // no head/frag split. Under pressure Linux also lowers rcv_ssthresh to
-    // 4 * advmss (tcp_adjust_rcv_ssthresh); here pressure only stops the
-    // growth. Linux also grants one quick ACK (icsk_ack.quick |= 1), which
-    // ntcp's ACK policy does not have; the ACK is sent as it would be.
     //= https://www.rfc-editor.org/rfc/rfc7323#section-7
     //= reason=A tuned receive window opens past its initial size only as full-size data arrives (rcv_ssthresh), and only for segments whose memory the window would back (Linux's check #2), up to the limit DRS set from what the application reads per RTT.
     //# Hence, implementers should take care to not open the TCP window
@@ -8979,9 +7511,6 @@ impl Connection {
         }
     }
 
-    // Linux's __tcp_grow_window: halve the segment's window cost and the
-    // largest window together while rcv_ssthresh is within that window; a
-    // segment whose halved cost fits its payload earns 2 * rcv_mss.
     fn grow_window_slow(&self, len: usize, truesize: usize) -> u32 {
         let mut truesize = self.win_from_space(truesize) >> 1;
         let mut window = (self.cold.receive_max.min(u32::MAX as usize) as u32) >> 1;
@@ -8995,12 +7524,6 @@ impl Connection {
         0
     }
 
-    // Linux's sk_rcvbuf under n0bw D2: the receive memory window_clamp
-    // needs at the limit's scaling ratio (tcp_space_from_win; twice the
-    // clamp until the first measurement, as Linux's initial sk_rcvbuf is
-    // twice its window), and never below SOCK_MIN_RCVBUF, the truesize of
-    // one 2 KiB skb (TCP_SKB_MIN_TRUESIZE, 2048 + 256 on x86_64), to which
-    // Linux clamps every SO_RCVBUF.
     pub(crate) fn receive_limit(&self) -> usize {
         let capacity = self.receive_capacity;
         let (clamp, limit) = self.rcv_memory_limit.get();
@@ -9014,16 +7537,10 @@ impl Connection {
         limit
     }
 
-    // Whether receive memory below tcp_rmem[0] (always granted under
-    // pressure, as __sk_mem_raise_allocated guarantees SK_MEM_RECV).
     pub(crate) fn receive_below_min(&self) -> bool {
         self.receive.rmem() < self.cold.receive_min
     }
 
-    // Linux's tcp_try_rmem_schedule for the accepted `count` bytes at
-    // `seq`: if the queue is past its limit or the budget has no room for
-    // the frame and its entry, prune, then drop out-of-order data until the
-    // budget has room. False if the segment cannot be taken.
     fn try_rmem_schedule(
         &mut self,
         seq: Seq,
@@ -9031,11 +7548,6 @@ impl Connection {
         backing: Option<&crate::RxFrame>,
     ) -> bool {
         let queue_fits = self.receive_queue_within_limit();
-        // The whole segment already fits the budget, including any prefix
-        // the sequence/window checks trimmed. Pruning still checks the queue.
-        // A u32 backend truesize plus its entry always fits usize on 64-bit
-        // hosts, as does a copy (bounded by the maximum slice length). On
-        // 32-bit hosts even MAX room must check the actual frame below.
         if usize::BITS > 32 && self.receive_room == usize::MAX && queue_fits {
             return true;
         }
@@ -9047,8 +7559,6 @@ impl Connection {
             || self.prune_for_receive(seq, frame_size)
     }
 
-    // Equivalent to frame + RX_ENTRY_TRUESIZE <= room, including when
-    // that sum would exceed usize::MAX. The entry has positive size.
     pub(crate) fn receive_frame_fits(room: usize, frame: usize) -> bool {
         room.saturating_sub(frame) >= RX_ENTRY_TRUESIZE
     }
@@ -9061,7 +7571,6 @@ impl Connection {
     #[cold]
     fn prune_for_receive(&mut self, seq: Seq, frame_size: usize) -> bool {
         let storage = self.receive.storage();
-        // The Endpoint's room for this input, plus what pruning freed.
         let room = |c: &Self| {
             c.receive_room
                 .saturating_add(storage.saturating_sub(c.receive.storage()))
@@ -9077,7 +7586,6 @@ impl Connection {
         true
     }
 
-    // Linux's tcp_prune_ofo_queue, counted (OfoPruned, the frames dropped).
     fn prune_ofo(&mut self, seq: Seq) -> bool {
         let pruned = self
             .receive
@@ -9092,14 +7600,6 @@ impl Connection {
         true
     }
 
-    // Linux's tcp_prune_queue: past the limit, clamp the window
-    // (tcp_clamp_window); else under pressure lower rcv_ssthresh to 4
-    // advmss (tcp_adjust_rcv_ssthresh). Then, while still past the limit:
-    // collapse the out-of-order runs and the in-order frames, then drop
-    // out-of-order data. False if none of it brought the queue within its
-    // limit (RcvPruned). rcv_ssthresh is lowered only on a tuned
-    // direction: a fixed or locked one keeps offering its whole window, as
-    // nothing would raise it again (grow_window runs on tuned ones only).
     fn prune_queue(&mut self, seq: Seq) -> bool {
         self.cold.receive_events.prune_called += 1;
         self.has_receive_events = true;
@@ -9132,17 +7632,10 @@ impl Connection {
         false
     }
 
-    // The receive queue's backend frames copied into heap frames
-    // (`RxQueue::collapse_device`): how many went back to the backend.
     pub(crate) fn collapse_device_frames(&mut self) -> u32 {
         self.receive.collapse_device()
     }
 
-    // Linux's tcp_clamp_window, the queue at or past its limit: a tuned
-    // direction outside pressure, with the budget below its low threshold,
-    // raises window_clamp to the window whose limit is the memory held
-    // (Linux raises sk_rcvbuf to sk_rmem_alloc), at most receive_max; if
-    // the queue is still past the limit, rcv_ssthresh drops to 2 advmss.
     fn clamp_window(&mut self) {
         if self.receive_tuned
             && !self.memory_pressure
@@ -9246,22 +7739,15 @@ impl Connection {
             )
             .then_some((
                 self.snd_nxt,
-                // An early-accepted peer can still be SYN-SENT: its reset
-                // validation requires an ACK covering the original SYN.
                 self.cold.fast_open_early && self.handshake_pending()
                     || self.config.abort_with_ack && self.handshake_complete && self.synchronized(),
             ));
-            // This replaces any reactive reset; its TSval=0 echo override
-            // must not escape on the newly scheduled local-abort reset.
             self.cold.reset_echo = None;
             self.cold.reset_reply = false;
             self.terminal(CloseReason::Aborted);
         }
     }
 
-    // Frees the receive queues of a CLOSED connection its application
-    // released, as Linux's tcp_close frees unread data: no terminal read
-    // can follow. RCV.NXT stays for a reset still owed.
     pub(crate) fn discard_receive(&mut self) {
         debug_assert_eq!(self.state, State::Closed);
         let next = self.receive.next();
@@ -9281,8 +7767,6 @@ impl Connection {
     //# on an individual connection (MUST-17).
     pub(crate) fn set_nagle(&mut self, enabled: bool) {
         self.nagle = enabled;
-        // Linux tcp(7): explicitly setting NODELAY flushes currently queued
-        // output even under CORK; CORK still applies to subsequent writes.
         if !enabled {
             self.release_corked();
         }
@@ -9510,8 +7994,6 @@ impl Connection {
         self.input_authorized(pool, now, traffic_class, segment, None, backing)
     }
 
-    /// Direct zero-copy backed ingress preserving HW LRO/GRO `tcp_segment_size`
-    /// without going through `with_input_lend` (hits `RxQueue::append_backed`).
     pub(crate) fn input_backed_gro_in(
         &mut self,
         pool: &mut TxPool,
@@ -9527,10 +8009,6 @@ impl Connection {
         result
     }
 
-    /// Whether consecutive in-order pure ACKs for this connection can be
-    /// compressed in `Endpoint::input_batch`. Disabled during slow start /
-    /// active HyStart++ (RFC 9406 §4.3 / RFC 3465 ABC), loss recovery,
-    /// zero-window, TX timestamps, or PMTUD probing.
     #[inline]
     pub(crate) fn batch_pure_ack_eligible(&self) -> bool {
         self.state == State::Established
@@ -9547,17 +8025,11 @@ impl Connection {
             && self.receive.can_append()
     }
 
-    /// Whether the first ACK of a compressed pure-ACK run could still pass the
-    /// causal-round `rtt_sample_after` gate and supply a distinct `RttEstimator`
-    /// sample from an earlier in-flight departure timestamp.
     #[inline]
     pub(crate) fn batch_pure_ack_may_sample_rtt(&self) -> bool {
         self.last_sent >= self.rtt_sample_after
     }
 
-    /// Maximum SW TCP GRO coalescing run length for an in-order data burst on
-    /// this connection (`0` if ineligible, `2` while `ack_quick` is active in
-    /// slow start per RFC 5681 §4.2, otherwise up to `32`).
     #[inline]
     pub(crate) fn batch_gro_max_segments(&self) -> usize {
         if self.state != State::Established
@@ -9626,11 +8098,6 @@ impl Connection {
             .then_some(Some((ts, echo)))
     }
 
-    /// Deliver a pre-validated contiguous in-order SW TCP GRO data run in one
-    /// TCP state/ACK/timer pass, taking backed `RxFrame`s zero-copy or merging
-    /// unbacked slices into one allocation. Returns `Ok(true)` on fast GRO
-    /// commit, `Ok(false)` if memory scheduling/allocation refused so the caller
-    /// falls back cleanly to per-segment delivery without mutating state.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn input_gro_run_in(
         &mut self,
@@ -9654,8 +8121,6 @@ impl Connection {
         debug_assert!(self.receive.can_append() && !self.read_closed);
         self.check_time(now)?;
 
-        // Check memory admission BEFORE mutating any connection state so
-        // pressure/OOM falls back cleanly to per-segment delivery.
         let need_charge = if let Some(frames) = backed_frames.as_deref() {
             let mut sum = 0usize;
             for f in frames {
@@ -9674,8 +8139,6 @@ impl Connection {
             return Ok(false);
         }
 
-        // Append frames into RxQueue BEFORE committing ACK/timestamp state so an
-        // allocator refusal still leaves the connection untouched.
         let outcome = if let Some(frames) = backed_frames.as_deref_mut() {
             let Some(o) = self.receive.append_gro_backed(frames, payloads, last_push) else {
                 return Ok(false);
@@ -9700,8 +8163,6 @@ impl Connection {
         self.clear_retransmit_burst();
         if let Some((ts_first, ts_last)) = ts_first_last {
             self.ts_latest = ts_last;
-            // RFC 7323 §4.3: TS.Recent takes the TSval of the segment covering
-            // `last_ack_sent` (the first segment of the run), not later ones.
             if self.last_ack_sent.at_or_after(seq) {
                 self.ts_recent = ts_first;
                 self.ts_recent_at = now;
@@ -9760,7 +8221,6 @@ impl Connection {
         self.unacked_segments = self
             .unacked_segments
             .saturating_add(run_segs.min(usize::from(u8::MAX)) as u8);
-        // At least 2 full/contiguous segments arrived -> schedule ACK now.
         if outcome.new_bytes as u32 >= window
             || self.unacked_segments >= 2
             || self.unacked_bytes >= 2 * u32::from(offer)
@@ -9796,15 +8256,9 @@ impl Connection {
     ) -> Result<(), Error> {
         self.accepted_metadata = false;
         self.update_time(now)?;
-        // Supersede the previous packet's D-SACK even when this checked arrival
-        // is later dropped. Endpoint rejects checksum-invalid packets before
-        // this boundary; output failure alone must not consume the report.
         self.receive.clear_dsack();
         self.clear_retransmit_burst();
 
-        // An ordinary in-order ACK or data segment passes the sequence,
-        // state and PAWS checks below. Limit prediction to text that fits
-        // the advertised window and arrives on a receive queue without gaps.
         let h = segment.header;
         let seq = Seq(h.sequence);
         let ack = Seq(h.acknowledgment);
@@ -9870,7 +8324,6 @@ impl Connection {
             //= reason=SYN-SENT reset validation assertion matrix includes arbitrary peer sequences, invalid/missing ACK silence and valid reset closure.
             //# In all
             //# other cases the receiver MUST silently discard the segment.
-            // Actor/condition: TCP endpoint; SYN-SENT reset validation.
             let valid_ack =
                 h.flags & ACK != 0 && ack.after(self.cold.iss) && self.snd_nxt.at_or_after(ack);
             if h.flags & ACK != 0 && !valid_ack {
@@ -9886,8 +8339,6 @@ impl Connection {
             //# Otherwise (no ACK), drop the segment and return.
             if h.flags & RST != 0 {
                 if valid_ack {
-                    // A validated refusal ends this connection, but alone is not
-                    // evidence that the service cannot accept Fast Open.
                     self.terminal(CloseReason::Reset);
                 } else {
                     self.dropped = Some(DropReason::TcpReset);
@@ -9898,10 +8349,6 @@ impl Connection {
                 self.dropped = Some(DropReason::TcpFlags);
                 return Ok(());
             }
-            // Active-open hardening: a nonzero echo must lie within the
-            // timestamps we actually sent in SYNs. Reject before learning any
-            // peer options or data, while leaving this handshake alive. This
-            // supplements ACK validation; it is not the negotiated PAWS test.
             if self.config.timestamps
                 && valid_ack
                 && let Some((_, echo)) = segment.options.timestamps
@@ -9917,8 +8364,6 @@ impl Connection {
                 return Ok(());
             }
             self.accepted_metadata = true;
-            // RFC 7413 §4.2.2 also governs simultaneous open. An outgoing
-            // cookie is not receive authorization; normal SYN-ACK data is allowed.
             let (early, response) = if !valid_ack {
                 authorization.map_or((false, None), |grant| grant.consume())
             } else {
@@ -9974,7 +8419,6 @@ impl Connection {
                 self.establish(pool);
                 //= https://www.rfc-editor.org/rfc/rfc9293#section-3.10.7.3
                 //# Data or controls that were queued for transmission MAY be included.
-                // Pending ACKs share the output path with queued stream data.
                 self.immediate_ack();
             } else {
                 self.state = State::SynReceived;
@@ -9985,8 +8429,6 @@ impl Connection {
             return Ok(());
         }
 
-        // RFC 7323 sections 3.2 and 5.2: RST bypasses PAWS, and its
-        // timestamps never update connection state. Missing TS data/ACK silently drops.
         //= https://www.rfc-editor.org/rfc/rfc7323#section-3.2
         //= reason=Negotiated missing-TS data/ACK silently drops without abort; RST exempt. Only synchronized non-handshake SYN is challenged and dropped under selected RFC5961 MUST, never accepted or used to update TS/ACK/payload/metadata. Handshake paths retain TS checks. Narrow justified departure from silent SHOULD, not a blanket waiver.
         //# non-<RST> segment is received without a TSopt, a TCP SHOULD silently
@@ -10062,9 +8504,6 @@ impl Connection {
             < self.config.timebase.ticks_from_us(PAWS_RECENT_EXPIRY_US);
         if self.timestamps && h.flags & RST == 0 {
             let Some((value, _)) = segment.options.timestamps else {
-                // Narrow SHOULD departure: SYN is never accepted; selected RFC5961
-                // MUST challenge wins without admitting data or updating TS state.
-                // Handshake SYNs and RST handling retain their original paths.
                 let challenged = h.flags & SYN != 0 && !self.handshake_pending();
                 if challenged {
                     self.challenge_ack();
@@ -10088,36 +8527,25 @@ impl Connection {
             }
         }
 
-        // RFC 7323 5.3 R1 is checked above, including SYN: stale SYN is
-        // challenged and dropped without timestamp or stream side effects.
-        // Missing-TS non-handshake SYN follows the narrow SHOULD departure
-        // above; it is challenged, never accepted. Handshake paths below
-        // retain their passive/SYN+ACK simultaneous-open handling.
         //= https://www.rfc-editor.org/rfc/rfc5961#section-4.2
         //= reason=Selected RFC5961 mitigation challenges and drops synchronized non-handshake SYN regardless of TS presence/sequence, under the existing bounded challenge budget. Narrow RFC7323 missing-TS SHOULD departure accepts no data/ACK/metadata/TS updates; valid/stale TS still traverse PAWS and RST remains exempt. Precedence/output rollback matrix covers all three TS cases.
         //# Instead, the handling of the SYN in the synchronized state SHOULD be
         //# performed as follows:
-        // Actor/condition: TCP endpoint; selected blind-attack mitigation.
         //= https://www.rfc-editor.org/rfc/rfc5961#section-4.2
         //= reason=Selected RFC5961 mitigation challenges and drops synchronized non-handshake SYN regardless of TS presence/sequence, under the existing bounded challenge budget. Narrow RFC7323 missing-TS SHOULD departure accepts no data/ACK/metadata/TS updates; valid/stale TS still traverse PAWS and RST remains exempt. Precedence/output rollback matrix covers all three TS cases.
         //# 1) If the SYN bit is set, irrespective of the sequence number, TCP
         //# MUST send an ACK (also referred to as challenge ACK) to the remote
         //# peer:
-        // Actor/condition: TCP endpoint; selected blind-attack mitigation.
         //= https://www.rfc-editor.org/rfc/rfc5961#section-4.2
         //= reason=Selected RFC5961 mitigation challenges and drops synchronized non-handshake SYN regardless of TS presence/sequence, under the existing bounded challenge budget. Narrow RFC7323 missing-TS SHOULD departure accepts no data/ACK/metadata/TS updates; valid/stale TS still traverse PAWS and RST remains exempt. Precedence/output rollback matrix covers all three TS cases.
         //# After sending the acknowledgment, TCP MUST drop the unacceptable
         //# segment and stop processing further.
-        // Actor/condition: TCP endpoint; selected blind-attack mitigation.
         if h.flags & (SYN | RST) == SYN && !self.handshake_pending() {
             self.challenge_ack();
             self.dropped = Some(DropReason::TcpInvalidSyn);
             return Ok(());
         }
 
-        // Match the original handshake SYN before payload/window overlap can
-        // classify it as a conflicting SYN. Rejected TFO text stays rejected;
-        // a retry only repeats our existing SYN-ACK and receive commitment.
         if self.handshake_pending()
             && self.cold.irs == Some(seq)
             && h.flags & (SYN | ACK | RST) == SYN
@@ -10131,8 +8559,6 @@ impl Connection {
 
         //= https://www.rfc-editor.org/rfc/rfc9293#section-3.5
         //# A TCP implementation MUST support simultaneous open attempts (MUST- 10).
-        // Simultaneous open: the SYN has already consumed receive sequence
-        // space. Only the identical SYN+ACK can finish this handshake here.
         if self.handshake_pending()
             && !self.cold.passive_open
             && self.cold.irs == Some(seq)
@@ -10161,10 +8587,6 @@ impl Connection {
                 self.ts_latest = value;
                 self.ts_recent_at = now;
             }
-            // The SYN-ACK can acknowledge only a prefix and close the peer's
-            // window after early admission. Apply its unscaled SYN window
-            // before ACK processing creates repair work; do not relearn the
-            // SYN or reset the already readable receive frontier.
             self.snd_wnd = h.window as u32;
             self.max_snd_wnd = self.max_snd_wnd.max(self.snd_wnd);
             self.wl1 = seq;
@@ -10185,8 +8607,6 @@ impl Connection {
             self.immediate_ack();
             self.receive_text::<false>(seq.wrapping_add(1), segment, self.receive_window(), None);
             if self.sack_send && segment.payload.is_empty() {
-                // Linux-compatible D-SACK of the repeated SYN sequence only,
-                // not rejected Fast Open text. Preserve any payload D-SACK.
                 self.receive.record_duplicate(seq, 1);
                 self.sack_omit = false;
             }
@@ -10197,7 +8617,6 @@ impl Connection {
         //= reason=The restarted timeout is the configured TIME-WAIT duration, not 2xMSL; the section 3.6.1 exception records that deviation.
         //# The only thing that can arrive in this state is a retransmission of the
         //# remote FIN. Acknowledge it, and restart the 2 MSL timeout.
-        // A duplicate FIN falls just below RCV.NXT after its first receipt.
         if self.state == State::TimeWait
             && h.flags & (FIN | ACK | RST | SYN) == (FIN | ACK)
             && seq
@@ -10222,10 +8641,6 @@ impl Connection {
             + u64::from(h.flags & SYN != 0)
             + u64::from(h.flags & FIN != 0);
         let next = self.receive.next();
-        // TIME-WAIT accepts RCV.NXT only, whatever window its ACKs offer:
-        // Linux's tcp_timewait_state_process takes a bare ACK or RST at
-        // rcv_nxt and answers or drops everything else, as the TIME-WAIT
-        // record does (`time_wait::Record::input`).
         let window = if self.state == State::TimeWait {
             0
         } else {
@@ -10241,55 +8656,43 @@ impl Connection {
             //# SHOULD be implemented in devices that regularly need to maintain TCP
             //# connections of the kind most vulnerable to the attacks described in
             //# this document.
-            // Actor/condition: TCP endpoint; selected blind-attack mitigation.
             //= https://www.rfc-editor.org/rfc/rfc5961#section-1.1
             //= reason=All three defenses are selected for ordinary endpoint operation; RST/SYN/ACK assertion matrices establish the operative behavior, not cryptographic/on-path protection or administrator threat assessment.
             //# These mitigations
             //# MAY be implemented in other cases.
-            // Actor/condition: TCP endpoint; selected blind-attack mitigation.
             //= https://www.rfc-editor.org/rfc/rfc5961#section-3.2
             //= reason=Selected RST/SYN defenses: existing state/sequence matrix asserts exact reset termination, outside reset silence, nonexact in-window challenge and SYN challenge fields/drop. Matrix exercises sequence wrap and rejects appended text/URG/FIN/ACK effects.
             //# Instead, implementations SHOULD implement the following steps in
             //# place of those specified in [RFC0793] (as listed above).
-            // Actor/condition: TCP endpoint; selected blind-attack mitigation.
             //= https://www.rfc-editor.org/rfc/rfc5961#section-3.2
             //= reason=Selected RST/SYN defenses: existing state/sequence matrix asserts exact reset termination, outside reset silence, nonexact in-window challenge and SYN challenge fields/drop. Matrix exercises sequence wrap and rejects appended text/URG/FIN/ACK effects.
             //# 2) If the RST bit is set and the sequence number exactly matches the
             //# next expected sequence number (RCV.NXT), then TCP MUST reset the
             //# connection.
-            // Actor/condition: TCP endpoint; selected blind-attack mitigation.
             //= https://www.rfc-editor.org/rfc/rfc5961#section-3.2
             //= reason=Selected RST/SYN defenses: existing state/sequence matrix asserts exact reset termination, outside reset silence, nonexact in-window challenge and SYN challenge fields/drop. Matrix exercises sequence wrap and rejects appended text/URG/FIN/ACK effects.
             //# 3) If the RST bit is set and the sequence number does not exactly
             //# match the next expected sequence value, yet is within the current
             //# receive window (RCV.NXT < SEG.SEQ < RCV.NXT+RCV.WND), TCP MUST
             //# send an acknowledgment (challenge ACK):
-            // Actor/condition: TCP endpoint; selected blind-attack mitigation.
             //= https://www.rfc-editor.org/rfc/rfc5961#section-3.2
             //= reason=Selected RST/SYN defenses: existing state/sequence matrix asserts exact reset termination, outside reset silence, nonexact in-window challenge and SYN challenge fields/drop. Matrix exercises sequence wrap and rejects appended text/URG/FIN/ACK effects.
             //# After sending the challenge ACK, TCP MUST drop the unacceptable
             //# segment and stop processing the incoming packet further.
-            // Actor/condition: TCP endpoint; selected blind-attack mitigation.
             //= https://www.rfc-editor.org/rfc/rfc5961#section-3.2
             //= reason=Selected RST/SYN defenses: existing state/sequence matrix asserts exact reset termination, outside reset silence, nonexact in-window challenge and SYN challenge fields/drop. Matrix exercises sequence wrap and rejects appended text/URG/FIN/ACK effects.
             //# In all other cases, where
             //# the SEQ-field does not match and is outside the window, the receiver
             //# MUST silently discard the segment.
-            // Actor/condition: TCP endpoint; selected blind-attack mitigation.
             //= https://www.rfc-editor.org/rfc/rfc5961#section-4.2
             //= reason=Selected RST/SYN defenses: existing state/sequence matrix asserts exact reset termination, outside reset silence, nonexact in-window challenge and SYN challenge fields/drop. Matrix exercises sequence wrap and rejects appended text/URG/FIN/ACK effects.
             //# Upon receipt of a valid RST, the local TCP
             //# endpoint MUST terminate its connection.
-            // Actor/condition: TCP endpoint; selected blind-attack mitigation.
             //= https://www.rfc-editor.org/rfc/rfc5961#section-3.2
             //= reason=This is the operative replacement list, not the preceding historical RFC793 rule. State matrix asserts outside-window RST does not schedule ACK or mutate state; verified erratum 4845 corrects only the historical list inequality.
             //# 1) If the RST bit is set and the sequence number is outside the current receive window, silently drop the segment.
-            // Actor/condition: TCP endpoint; replacement RST mitigation, outside window.
-            // RST validation uses SEG.SEQ, never the end of accompanying text.
             seq == next || seq.in_window(next, window) == Some(true)
         } else if window == 0 {
-            // Even when accompanying text has no receive credit, exact-sequence
-            // ACK/RST/URG controls must still be processed (RFC 9293 MUST-66).
             seq == next && (len == 0 || h.flags & (ACK | RST | URG) != 0)
         } else if len == 0 {
             seq.in_window(next, window) == Some(true)
@@ -10304,8 +8707,6 @@ impl Connection {
         //# R2)  If the segment is outside the window, reject it (normal TCP
         //# processing).
         if !acceptable {
-            // Old text is not admitted, but a validated duplicate may be
-            // reported without accepting its ACK/window/metadata (RFC 2883).
             if self.sack_send
                 && self.synchronized()
                 && h.flags & (ACK | RST | SYN) == ACK
@@ -10323,7 +8724,6 @@ impl Connection {
                 self.sack_omit = false;
             }
             if h.flags & RST == 0 {
-                // A repeated handshake SYN is answered again, not discarded.
                 if self.handshake_pending() && h.flags & SYN != 0 && self.cold.irs == Some(seq) {
                     self.syn_pending = true;
                     return Ok(());
@@ -10335,9 +8735,6 @@ impl Connection {
             } else if window == 0 && seq == next && len != 0 {
                 DropReason::TcpZeroWindow
             } else if !segment.payload.is_empty() && seq.wrapping_add(len as u32) == next {
-                // A retransmission of text ending at RCV.NXT, which Linux
-                // takes in (tcp_sequence checks against rcv_wup) and drops
-                // in tcp_data_queue.
                 DropReason::TcpOldData
             } else if next.at_or_after(seq.wrapping_add(len as u32)) {
                 DropReason::TcpOldSequence
@@ -10365,7 +8762,6 @@ impl Connection {
             if seq == next {
                 self.cold.fast_open_peer_reset = self.handshake_pending() && self.cold.fast_open_early;
                 self.refresh_work |= self.cold.fast_open_peer_reset;
-                // Preserve earlier path-failure evidence without adding any for RST.
                 let passive =
                     self.handshake_pending() && self.cold.passive_open && !self.cold.fast_open_early;
                 self.terminal(CloseReason::Reset);
@@ -10388,8 +8784,6 @@ impl Connection {
         //# drop the unacceptable segment and stop processing further.
         if h.flags & SYN != 0 {
             if self.handshake_pending() && self.cold.passive_open {
-                // Ordinary unaccepted children close silently; authenticated
-                // early children may already be application-owned.
                 self.terminal(CloseReason::Reset);
                 if !self.cold.fast_open_early {
                     self.events.clear();
@@ -10419,31 +8813,25 @@ impl Connection {
         //# SHOULD be implemented in devices that regularly need to maintain TCP
         //# connections of the kind most vulnerable to the attacks described in
         //# this document.
-        // Actor/condition: TCP endpoint; selected blind-attack mitigation.
         //= https://www.rfc-editor.org/rfc/rfc5961#section-1.1
         //= reason=All three defenses are selected for ordinary endpoint operation; RST/SYN/ACK assertion matrices establish the operative behavior, not cryptographic/on-path protection or administrator threat assessment.
         //# These mitigations
         //# MAY be implemented in other cases.
-        // Actor/condition: TCP endpoint; selected blind-attack mitigation.
         //= https://www.rfc-editor.org/rfc/rfc5961#section-5.2
         //= reason=Selected DATA/FIN mitigation: inclusive serial ACK bounds, adjacent rejection, challenge fields and no receive/URG/FIN/window/send/timer effects are asserted. RST/SYN state validation remains prior to ordinary ACK/data handling.
         //# All TCP stacks MAY implement the following mitigation.
-        // Actor/condition: TCP endpoint; ACK-bearing segments after state/control validation.
         //= https://www.rfc-editor.org/rfc/rfc5961#section-5.2
         //= reason=Selected DATA/FIN mitigation: inclusive serial ACK bounds, adjacent rejection, challenge fields and no receive/URG/FIN/window/send/timer effects are asserted. RST/SYN state validation remains prior to ordinary ACK/data handling.
         //# TCP stacks
         //# that implement this mitigation MUST add an additional input check to
         //# any incoming segment.
-        // Actor/condition: TCP endpoint; ACK-bearing segments after state/control validation.
         //= https://www.rfc-editor.org/rfc/rfc5961#section-5.2
         //= reason=Selected DATA/FIN mitigation: inclusive serial ACK bounds, adjacent rejection, challenge fields and no receive/URG/FIN/window/send/timer effects are asserted. RST/SYN state validation remains prior to ordinary ACK/data handling.
         //# All incoming segments whose ACK value doesn't satisfy the
         //# above condition MUST be discarded and an ACK sent back.
-        // Actor/condition: TCP endpoint; ACK-bearing segments after state/control validation.
         //= https://www.rfc-editor.org/rfc/rfc5961#section-5.2
         //= reason=Inclusive lower/upper bounds, adjacent invalid values and modular wrap are explicitly asserted.
         //# The ACK value is considered acceptable only if it is in the range of ((SND.UNA - MAX.SND.WND) <= SEG.ACK <= SND.NXT).
-        // Actor/condition: TCP endpoint; selected ACK bound mitigation.
         let oldest_ack = self
             .snd_una
             .wrapping_add(0u32.wrapping_sub(self.max_snd_wnd));
@@ -10460,16 +8848,10 @@ impl Connection {
             });
             return Ok(());
         }
-        // As Linux's tcp_check_req with tcp_abort_on_overflow off, after the
-        // same sequence, PAWS, RST, SYN and ACK checks: the request stays,
-        // marked acked, its SYN-ACK retransmits, and the peer's next ACK
-        // completes it once accept() made room. Nothing of the segment is
-        // taken, neither its timestamp nor its data.
         if self.hold_establishment && self.handshake_pending() && ack.after(self.snd_una) {
             self.dropped = Some(DropReason::TcpListenOverflow);
             return Ok(());
         }
-        // TCP sequence and ACK validation must precede timestamp refresh.
         if self.timestamps
             && let Some((value, _)) = segment.options.timestamps
             && (!recent_valid || Seq(value).after(Seq(self.ts_latest)))
@@ -10522,8 +8904,6 @@ impl Connection {
             && self.data_flight() != 0;
         let split_response_ack = response_handshake && ack.after(self.cold.iss.wrapping_add(1));
         if response_handshake {
-            // This wire ACK may be processed as SYN then payload internally.
-            // Preserve its actual cumulative advance for RFC6582 section4.1.
             self.congestion.observe_ack_advance(self.snd_una, ack);
         }
         if self.handshake_pending() {
@@ -10534,7 +8914,6 @@ impl Connection {
                 self.dropped = Some(DropReason::TcpInvalidAckSequence);
                 return Ok(());
             }
-            // Leave response delivery for the normal ACK/SACK/PRR snapshot below.
             self.accept_ack(
                 pool,
                 if split_response_ack {
@@ -10594,7 +8973,6 @@ impl Connection {
         //# packets with ECT and CE codepoints set in the IP header, then
         //# that host MUST process these packets as specified for an ECN-
         //# capable connection.
-        // Actor/condition: TCP receiver; sent setup and received no plain setup; ECN data received.
         //= https://www.rfc-editor.org/rfc/rfc3168#section-6.1.5
         //= reason=Sender retransmission Not-ECT asserted at endpoint; receiver invalid/out-of-window CE rejection asserted at sequence/ACK boundaries. TCP roles only, no network marking behavior.
         //# This document specifies ECN-capable TCP implementations MUST NOT set
@@ -10602,33 +8980,24 @@ impl Connection {
         //# retransmitted data packets, and that the TCP data receiver SHOULD
         //# ignore the ECN field on arriving data packets that are outside of the
         //# receiver's current window.
-        // Actor/condition: TCP sender and receiver; retransmitted data output and out-of-window received data.
         //= https://www.rfc-editor.org/rfc/rfc3168#section-6.1.5
         //= reason=Sender retransmission Not-ECT asserted at endpoint; receiver invalid/out-of-window CE rejection asserted at sequence/ACK boundaries. TCP roles only, no network marking behavior.
         //# To prevent such a denial-of-service attack, we
         //# specify that a legitimate TCP data sender MUST NOT set an ECT
         //# codepoint on retransmitted data packets, and that the TCP data
         //# receiver SHOULD ignore the CE codepoint on out-of-window packets.
-        // Actor/condition: TCP sender and receiver; retransmitted data output and out-of-window received data.
         //= https://www.rfc-editor.org/rfc/rfc3168#section-6.1.1
         //= reason=Explicit receive commitment assertion after delayed setup SYN-ACK and local plain-SYN fallback; sender no longer sets ECT, receiver still latches CE.
         //# However, the commitment to respond appropriately to incoming packets with the CE codepoint set remains even if the TCP sender in a later transmission, within this TCP connection, sends a SYN packet without ECE and CWR set.
-        // Actor/condition: TCP endpoint; ECN setup followed by local plain-SYN fallback.
         //= https://www.rfc-editor.org/rfc/rfc3168#section-6.1.3
         //= reason=Receive CE latch survives to the next ACK; two-packet aggregate tests mark either first or second segment, assert cumulative coverage of both and ECE, and contrast ECN-off. Immediate ACK scheduling on CE is retained.
         //# When TCP receives a CE data packet at the destination end-system, the TCP data receiver sets the ECN-Echo flag in the TCP header of the subsequent ACK packet. If there is any ACK withholding implemented, as in current "delayed-ACK" TCP implementations where the TCP receiver can send an ACK for two arriving data packets, then the ECN-Echo flag in the ACK packet will be set to '1' if the CE codepoint is set in any of the data packets being acknowledged. That is, if any of the received data packets are CE packets, then the returning ACK has the ECN-Echo flag set.
-        // Actor/condition: TCP endpoint; CE data including delayed-ACK aggregation.
         //= https://www.rfc-editor.org/rfc/rfc3168#section-6.1.3
         //= reason=Dropped feedback/repeated echo, unmarked CWR clearing, subsequent CE and CE-marked CWR assertions establish latch behavior. Erratum 3639 clarifies CWR-before-CE; reordered older CWR is guarded by CE epoch sequence.
         //# After a TCP receiver sends an ACK packet with the ECN-Echo bit set, that TCP receiver continues to set the ECN-Echo flag in all the ACK packets it sends (whether they acknowledge CE data packets or non-CE data packets) until it receives a CWR packet (a packet with the CWR flag set). After the receipt of the CWR packet, acknowledgments for subsequent non-CE data packets do not have the ECN-Echo flag set.
-        // Actor/condition: TCP endpoint; echo persistence until CWR and later CE.
         //= https://www.rfc-editor.org/rfc/rfc3168#section-6.1.1
         //= reason=ECN-off CE/ECT receive tests now prove no implicit enablement or echo; negotiated exact-sequence probes explicitly honor section 6.1.6. Sender Not-ECT outputs are asserted. A receiver cannot recover an overwritten original Not-ECT from CE alone, so universal per-packet ignore applicability is not proven. Rejected errata 3636/3680 do not waive the original text; retain this unresolved interpretation/evidence obligation.
         //# If the TCP connection does not wish to use ECN notification for a particular packet, the sending TCP sets the ECN codepoint to not-ECT, and the TCP receiver ignores the CE codepoint in the received packet.
-        // Actor/condition: TCP endpoint; packet not sent as ECN-capable.
-        // ECN never bypasses sequence, RST/SYN, or ACK-range validation.
-        // Old ACKs cannot signal sender congestion, but their accepted duplex
-        // data still carries receive-side CE/CWR (RFC 3168 section 6.1.3).
         let ece = self.ecn_feedback()
             && !IN_ORDER
             && h.flags & ECE != 0
@@ -10648,8 +9017,6 @@ impl Connection {
             //# SHOULD respond to the ECN indications.
             if traffic_class & 3 == 3 && !segment.payload.is_empty() {
                 self.ecn_echo = true;
-                // Exact-sequence zero-window controls passed validation above;
-                // echo CE without accepting the probe's byte or receive credit.
                 let end = seq.wrapping_add(if window == 0 {
                     0
                 } else {
@@ -10666,16 +9033,12 @@ impl Connection {
             return;
         }
         self.receive_text::<IN_ORDER>(seq, segment, window, backing);
-        // MSG_MORE is a per-call hint, unlike persistent TCP_CORK. Linux's
-        // ACK-driven output uses socket Nagle policy, releasing a MORE tail
-        // without inventing PUSH: once Nagle (Minshall) no longer holds it.
         if advancing && self.more && !self.cork && (!self.nagle || !self.minshall_check()) {
             self.release_corked();
         }
         self.arm_work_with_probe(advancing);
     }
 
-    // Returns whether the connection can still receive the segment's text.
     #[inline]
     fn process_ack<const IN_ORDER: bool>(
         &mut self,
@@ -10691,9 +9054,6 @@ impl Connection {
         let ack = Seq(h.acknowledgment);
         let high = self.snd_nxt;
         let old_window = self.snd_wnd;
-        // Compute the existing WL1/WL2 admission once. CUBIC needs the
-        // accepted receive window before cumulative ACK growth; commit it
-        // below at the existing transactional window-update boundary.
         let window_update = ack.at_or_after(self.snd_una)
             && (seq.after(self.wl1) || seq == self.wl1 && ack.at_or_after(self.wl2));
         let was_blocked = old_window == 0 || self.flight() > old_window;
@@ -10702,9 +9062,6 @@ impl Connection {
         if advancing {
             self.tlp_pending = false;
         }
-        // A forward ACK on a flight with neither holes nor congestion
-        // feedback only retires data and grants ordinary congestion credit.
-        // A nonadvancing ACK carrying data supplies no duplicate-ACK signal.
         let drained = ack == high;
         if (IN_ORDER || self.state == State::Established && !response_handshake && !ece)
             && !segment.carries_sack()
@@ -10717,7 +9074,6 @@ impl Connection {
                 !segment.payload.is_empty(),
             )
         {
-            // An invalid ledger holds no entry, so in_order_ack refuses it.
             debug_assert!(self.in_order_state());
             self.scoreboard.acknowledge_empty(ack);
             if advancing {
@@ -10747,7 +9103,6 @@ impl Connection {
                 self.congestion.reset_duplicate_acks();
             }
             if window_update {
-                // Admission proved that ACK is the surviving cumulative edge.
                 let blocked = was_blocked || high.distance_from(ack) > new_window;
                 self.apply_send_window(seq, ack, new_window, blocked);
             }
@@ -10771,9 +9126,6 @@ impl Connection {
         )
     }
 
-    // Whether no connection state keeps an ACK off the in-order path. The
-    // sack flags only ever turn on; the rest begin only where slow_path
-    // is set.
     fn in_order_state(&self) -> bool {
         self.cold.fin_sequence.is_none()
             && self.rack_enabled()
@@ -10789,8 +9141,6 @@ impl Connection {
             && self.cold.tlp_end.is_none()
     }
 
-    // Clears slow_path once in_order_state holds. SACK splits, refused
-    // only on the slow path, are counted for the refresh here.
     #[cold]
     #[inline(never)]
     fn leave_slow_path(&mut self) -> bool {
@@ -10833,8 +9183,6 @@ impl Connection {
                 self.congestion.cwnd()
             }) <= self.mss as u32
             && self.cold.ecn_backoff.is_none_or(|(end, _)| ack.after(end));
-        // A duplicate or reordered no-ECE ACK does not prove congestion ended.
-        // Require new cumulative data delivery beyond the last marked flight.
         if advancing
             && !ece
             && self.data_flight() != 0
@@ -10852,8 +9200,6 @@ impl Connection {
             self.cold.growth_dupack_bytes = 0;
             self.reset_limited_transmit();
         }
-        // Snapshot before ACK removal; start only after old loss recovery exits
-        // and this ACK's loss detection runs. ECE never fabricates lost bytes.
         let ecn_prr_entry = (ecn_reduced
             && self.config.congestion_algorithm == CongestionAlgorithm::Cubic
             && self.config.prr
@@ -10867,8 +9213,6 @@ impl Connection {
             )
         });
         let ecn_prr_was_active = self.congestion.ecn_prr_end().is_some();
-        // Snapshot before this ACK: if it enters recovery, its entire current
-        // delta belongs to the new epoch. Timer entry has no current ACK.
         let prr_was_active = self.prr.is_some();
         let ordinary_prr = prr_was_active && !ecn_prr_was_active && self.sack_recovery.is_none();
         let mut further_loss = false;
@@ -10884,23 +9228,16 @@ impl Connection {
         //# NOT send new segments in response to duplicate ACKs that contain no new SACK information,
         //# as a misbehaving receiver can generate such ACKs to trigger inappropriate transmission of
         //# data segments.
-        // RFC5961 ACK bounds were checked above. A reordered ACK may carry
-        // fresh SACK evidence, but cannot move the cumulative edge backwards.
         let live_ack = if advancing { ack } else { self.snd_una };
         let sack_allowed =
             self.sack_receive && self.cold.sack_fallback.is_none_or(|end| ack.at_or_after(end));
-        // Snapshot before SACK/cumulative retirement removes earlier delivery.
-        // SYN/FIN sequence space never contributes data growth credit.
         let growth_discount = if advancing {
             self.ack_growth_discount(ack, sack_allowed)
         } else {
             0
         };
-        // Per-input ledger sample: SACK fallback may skip acknowledge entirely.
-        // Never let a prior ACK's candidate leak into startup or RTO sampling.
         self.rack.ack_sample = None;
         let sack_evidence = if sack_allowed {
-            // Only blocks can SACK bytes inside the PTB bounds.
             let ptb_sack = if segment.carries_sack() {
                 self.ptb_sack_candidates(&segment.options.sack_blocks)
             } else {
@@ -10916,8 +9253,6 @@ impl Connection {
             self.cold.loss_events.dsack_received += u64::from(update.dsack);
             self.refresh_work |= update.dsack;
             if update.overflow {
-                // SACK advice exhaustion disables inference, never timestamp
-                // retention: normal RTO still needs each latest wire boundary.
                 self.rack.deadline = None;
                 self.congestion.end_ecn_prr();
                 self.prr = None;
@@ -10950,8 +9285,6 @@ impl Connection {
             if update.newly_sacked != 0 {
                 self.ptb_sacked(&ptb_sack);
             }
-            // Capacity backing preserves timestamp splits. Advice fallback
-            // cannot retain a PRR epoch based on the discarded scoreboard.
             if !self.rack.valid() {
                 self.congestion.end_ecn_prr();
                 self.prr = None;
@@ -10997,9 +9330,6 @@ impl Connection {
                 && ack == self.snd_una
                 && old_window == new_window,
         );
-        // RFC 8985 section 7.4.2: an ACK beyond a retransmitted probe without
-        // duplicate-delivery evidence needs the same loss/ECN epoch guards as
-        // fast recovery, but no retransmission (the probe repaired the loss).
         self.cold.loss_events.loss_probe_recoveries += u64::from(tlp_repaired);
         self.refresh_work |= tlp_repaired;
         let tlp_reduced =
@@ -11014,7 +9344,6 @@ impl Connection {
         let was_rto_recovery = self.sack_post_rto.is_some();
         let mut recovery_exited = false;
         if advancing {
-            // Do not grow cwnd on the ACK that just triggered a loss reduction.
             self.accept_ack(
                 pool,
                 ack,
@@ -11061,11 +9390,9 @@ impl Connection {
         //# Therefore, the sending TCP MUST reset the
         //# retransmit timer on receiving the ECN-Echo packet when the congestion
         //# window is one.
-        // Actor/condition: TCP sender; accepted ECE at one-MSS cwnd.
         //= https://www.rfc-editor.org/rfc/rfc3168#section-6.1.2
         //= reason=Existing assertion blocks fresh output until RTO-length pause deadline and permits fresh ECT/CWR output at expiry.
         //# The sending TCP will then be able to send a new packet only when the retransmit timer expires.
-        // Actor/condition: TCP endpoint; ECE at one-MSS cwnd.
         //= https://www.rfc-editor.org/rfc/rfc9438#section-4.6
         //= reason=Shared ECN rate control retains an independent interval across RTT samples and pause expiry; serial flight boundaries prevent repeated feedback from doubling or postponing the same pause.
         //# If congestion events indicated by ECN-Echo ACKs persist,
@@ -11088,11 +9415,8 @@ impl Connection {
             self.cold.ecn_backoff = Some((self.snd_nxt, interval));
             self.ecn_pause = Some(now.saturating_add(interval));
             self.rare_timers.set(true);
-            // PTO must not clock out another packet during the ECN pause.
             self.reset_tlp();
         }
-        // Partial advancing ACKs may restart the ordinary RTO earlier, but
-        // cannot shorten the current ECN pause or postpone it on duplicates.
         if let Some(deadline) = self.ecn_pause
             && self.flight() != 0
         {
@@ -11105,9 +9429,6 @@ impl Connection {
             let blocked = was_blocked || self.flight() > new_window;
             self.apply_send_window(seq, ack, new_window, blocked);
         }
-        // Permission to receive SACK is directional, not proof that this
-        // peer supplies it. Retained advice keeps RFC6675 active across ACKs
-        // without a SACK option; absent advice use ordinary loss inference.
         let duplicate = !advancing
             && ack == self.snd_una
             && self.data_flight() != 0
@@ -11122,15 +9443,11 @@ impl Connection {
             && self.prr.is_none()
             && self.config.congestion_algorithm == CongestionAlgorithm::Cubic
         {
-            // Duplicate ACKs are only bounded evidence of delivery. They grant
-            // no cwnd growth; their estimates discount later cumulative growth.
             self.cold.growth_dupack_bytes = self
                 .cold.growth_dupack_bytes
                 .saturating_add(self.mss as u32)
                 .min(self.data_flight());
         }
-        // SACK evidence first: an ACK with none and no advice held (the
-        // common case) tests nothing else.
         if (!self.scoreboard.is_empty()
             || self.sack_recovery.is_some()
             || segment.carries_sack())
@@ -11139,8 +9456,6 @@ impl Connection {
         {
             if sack_evidence && self.sack_recovery.is_none() {
                 if !had_sack_advice {
-                    // Fresh SACK starts the RFC6675 evidence counter, not an
-                    // accumulation of earlier bare duplicate ACKs.
                     self.duplicate_acks = 0;
                     self.congestion.reset_duplicate_acks();
                 }
@@ -11164,8 +9479,6 @@ impl Connection {
             //# Limited Transmit algorithm, which calls for a TCP sender to transmit new data upon the
             //# arrival of the first two consecutive duplicate ACKs when the following conditions are
             //# satisfied:
-            // RFC 5681 limited transmit: one new segment on each of the first
-            // two duplicate ACKs, bounded by cwnd + 2 MSS and the peer window.
             self.limited_pending =
                 self.duplicate_acks <= 2 && (!self.sack_receive || sack_evidence);
             if self.duplicate_acks == 3 {
@@ -11184,7 +9497,6 @@ impl Connection {
                 if self.config.prr {
                     let mut prr = Prr::new(self.rack.diagnostic_packet_counts().unacked);
                     if !self.sack_recovery_enabled() {
-                        // This ACK's duplicate is its delivery estimate below.
                         prr.include_prior_duplicates(
                             u32::from(self.duplicate_acks).saturating_sub(1),
                         );
@@ -11219,7 +9531,6 @@ impl Connection {
                 .congestion
                 .start_ecn_prr(end, self.data_flight(), target, target_mss)
         {
-            // The ending ACK is excluded even when it also caused the event.
             if self.snd_una.at_or_after(end) {
                 self.congestion.complete_prr();
                 self.prr = None;
@@ -11228,9 +9539,6 @@ impl Connection {
                 started_ecn_prr = true;
             }
         }
-        // Outside recovery DeliveredData is deltaUNA, not RACK's detection
-        // evidence (which can include SACKs). An ACK entering recovery uses
-        // the pre-ACK scoreboard baseline; no earlier ACK is replayed.
         //= https://www.rfc-editor.org/rfc/rfc9937#section-6.2
         //= reason=Current entry ACK is processed; ending ACK clears PRR without running its per-ACK steps, before ordinary output. No deferred causative ACK replay; timer/default trace asserts that separately.
         //# On every ACK starting or during fast recovery, excluding the ACK that
@@ -11241,16 +9549,12 @@ impl Connection {
         //# the congestion control cwnd increase or decrease mechanisms outside
         //# of congestion control response episodes.
         if let Some(mut prr) = self.prr {
-            // Whole packets, as Linux's tcp_newly_delivered: a packet counts
-            // once all of it is cumulatively acknowledged or SACKed.
             let sack_accounting = self.sack_recovery_enabled();
             let delivered = if !sack_accounting {
                 let cumulative =
                     unacked_before.saturating_sub(self.rack.diagnostic_packet_counts().unacked);
                 prr.non_sack_delivery(cumulative, duplicate)
             } else {
-                // The drop in unSACKed packets: newly SACKed plus newly
-                // cumulatively acknowledged, less those SACKed before.
                 unsacked_before.saturating_sub(self.prr_unsacked())
             };
             if sack_accounting && !started_ecn_prr && (!prr_was_active || new_response) {
@@ -11264,7 +9568,6 @@ impl Connection {
             } else {
                 self.prr_in_flight()
             };
-            // RFC6675 rescue selection is itself evidence of further loss.
             let rescue_indicated = !self.rack_enabled()
                 && self.sack_recovery.is_some_and(|r| {
                     !r.entry_pending
@@ -11295,8 +9598,6 @@ impl Connection {
                 && !ecn_reduced
                 && let Some(window) = prr_window_before
             {
-                // Ordinary Reno/NewReno accounting must not inflate/deflate
-                // PRR's window on a zero-delivery ACK (including capped estimates).
                 self.congestion.prr_window(window);
             }
             self.prr = Some(prr);
@@ -11324,20 +9625,14 @@ impl Connection {
         //# window values locally as 32-bit numbers.
         self.send_deadline = None;
         self.snd_wnd = window;
-        // Also freeze CUBIC on accepted non-advancing window updates;
-        // otherwise a zero-window interval could age the cubic curve.
         self.congestion.on_window_update(self.now, self.snd_wnd);
         //= https://www.rfc-editor.org/rfc/rfc5961#section-5.2
         //= reason=Initial SYN window is unscaled; accepted updates are scaled and monotonically maxed. Scaled growth/shrink/zero history and ACK lower bounds across wrap are asserted.
         //# A new state variable MAX.SND.WND is defined as the largest window that the local sender has ever received from its peer. This window may be scaled to a value larger than 65,535 bytes ([RFC1323]).
-        // Actor/condition: TCP endpoint; largest historically received scaled sender window.
         self.max_snd_wnd = self.max_snd_wnd.max(self.snd_wnd);
         self.wl1 = seq;
         self.wl2 = ack;
         self.clear_shrink_unanswered();
-        // Only current, acceptable ACK/window feedback proves responsiveness.
-        // Old ACKs, stale window updates and rejected controls cannot prolong
-        // persist or shrink liveness. Reopening also gets a fresh timeout.
         if blocked_before_or_after {
             self.progress_at = self.now;
             self.persist_unanswered_since = None;
@@ -11361,15 +9656,11 @@ impl Connection {
         let cumulative = end.distance_from(start);
         let eligible = self.congestion.growth_prefix(start, cumulative);
         if sack_allowed {
-            // Only advice inside the actual eligible prefix can discount it.
-            // A SACKed tail beyond a historical full flight is irrelevant.
             eligible
                 - self
                     .scoreboard
                     .unsacked_bytes(start, start.wrapping_add(eligible))
         } else if !self.sack_receive {
-            // Consume estimates by bytes, even on divided ACKs or when growth
-            // is disallowed. Unknown delivery positions are treated conservatively.
             let estimated = cumulative.min(self.cold.growth_dupack_bytes);
             self.cold.growth_dupack_bytes -= estimated;
             eligible.min(estimated)
@@ -11412,11 +9703,6 @@ impl Connection {
         self.limited_end = None;
     }
 
-    // ponytail: one update per causal RTT, not per packet. Fixed RFC6298 weights
-    // retain round history even under ACK compression or arbitrarily dense SACKs.
-    // RFC6298's many-per-window suggestion trades aliasing for history loss here;
-    // use rate-adjusted weights only if per-packet RTO sampling becomes necessary.
-    // The ledger keeps in-flight candidates, so output need not rearm a timer.
     fn update_rtt(&mut self, sample: u64) -> bool {
         let sent = self.now.saturating_sub(sample);
         if sent < self.rtt_sample_after {
@@ -11433,12 +9719,6 @@ impl Connection {
         self.karn_pending = false;
     }
 
-    // Linux tcp_rtt_tsopt_us: the RTT that echo `tsecr` stands for, now less
-    // the tick of the TSval it echoes, a zero difference counting one tick.
-    // The causal-round gate applies at the timestamp clock's granularity: the
-    // echoed tick must not precede the last sampling ACK's (before any
-    // sample, the clock's first tick). An echo from the future or more than
-    // half the TS space back names no transmission.
     #[cold]
     fn tsecr_rtt(&self, tsecr: u32) -> Option<u64> {
         let granularity = self.config.timestamp_granularity;
@@ -11603,7 +9883,6 @@ impl Connection {
             self.congestion.observe_ack_advance(self.snd_una, ack);
         }
         let syn_ack = !DRAINED && self.snd_una == self.cold.iss && self.handshake_pending();
-        // A split handshake ACK owns one PMTU observation, at its actual full ACK.
         if self.pmtud_active() && self.cold.pmtud.is_some() && !(response_handshake && syn_ack) {
             let cooldown = self.pmtu_cooldown();
             let rto = self.rto();
@@ -11614,9 +9893,6 @@ impl Connection {
             self.observe_pmtud_results();
             self.refresh_path_mss();
         }
-        // When the ledger is available, only its newly delivered complete
-        // original qualifies. A scalar RTTM pending across a SACK must not
-        // count that same transmission again on its later cumulative ACK.
         let startup_scalar_allowed = !DRAINED && !self.rack.valid();
         if syn_ack {
             self.cold.syn_delivered = true;
@@ -11647,8 +9923,6 @@ impl Connection {
             );
             self.refresh_work |= self.rack.split_refusals != 0;
         }
-        // Timestamp storage follows cumulative send-buffer reclamation even
-        // while SACK inference is suspended below its fallback boundary.
         if !DRAINED {
             self.rack.trim_cumulative(ack);
         }
@@ -11666,15 +9940,11 @@ impl Connection {
             && let Some(epoch) = &mut self.cold.iw_epoch
             && epoch.fresh_start.is_some_and(|start| ack.after(start))
         {
-            // Only cumulative progress into ordinary fresh data validates
-            // this burst; a probe-only ACK leaves its accounting open.
             epoch.open = false;
             self.iw_open = false;
         }
         let distance = ack.distance_from(self.send_base);
         let bytes = if DRAINED {
-            // Established and FIN-free: all newly acknowledged sequence
-            // space up to SND.NXT is data in the send buffer.
             debug_assert!(ack.after(self.send_base) && distance as usize <= self.send.len());
             distance
         } else if ack.at_or_after(self.send_base) {
@@ -11692,9 +9962,6 @@ impl Connection {
             self.send
                 .acknowledge(pool, bytes as usize)
                 .expect("ACK is bounded by sent sequence space");
-            // As Linux's tcp_check_space calls tcp_new_space once ACKs free
-            // space while SOCK_NOSPACE is set: a writer that found no room
-            // lets the endpoint raise a tuned limit (`expand_send`).
             self.send_expand_pending |= self.send_tuned && self.send_backpressured;
             self.refresh_work |= self.send_expand_pending;
             self.send_base = if DRAINED {
@@ -11716,10 +9983,7 @@ impl Connection {
                     TxTimestampClock::CallerTicks(self.config.timebase),
                 );
             }
-            // sk_stream_write_space: SOCK_NOSPACE clears, and the writer is
-            // told, once the space the ACK freed makes it writable.
             let writable = if DRAINED {
-                // Removing the last ledger entry leaves only payload charged.
                 self.writable_with(None, self.send.len(), self.send_space())
             } else {
                 self.stream_writable(None)
@@ -11777,9 +10041,6 @@ impl Connection {
         if let Some((end, sent)) = self.sample
             && ack.at_or_after(end)
         {
-            // One bounded sample per flight, timed on the local clock from a
-            // matching echo. Karn voids it on retransmit; with timestamps the
-            // TSecr fallback below then times the repair.
             //= https://www.rfc-editor.org/rfc/rfc7323#section-4.1
             //= reason=Matching TSecr on duplicate and SACK-only ACK cannot consume/update the ordinary pending RTTM sample or advance UNA. Under negotiated TS, original-transmission RACK samples now-minus-local-send-time independently of matching/forged TSecr; only RACK-enabled connections feed that separate sample into RTO. After a retransmission voids those, an advancing ACK's TSecr alone is timed, as Linux tcp_ack_update_rtt.
             //# RTTM Rule: A TSecr value received in a segment MAY be used to update
@@ -11805,13 +10066,6 @@ impl Connection {
             }
             self.sample = None;
         }
-        // A covered/mismatched pending RTTM must not starve the remaining flight.
-        // The ledger candidate is a complete, never-retransmitted original
-        // measured on the local clock, regardless of the loss-recovery algorithm.
-        // Unlike RTTM above, it uses no peer echo, valid or otherwise.
-        // The SYN scalar owns handshake RTT: payload must not sample twice or
-        // bypass a rejected echo/Karn gate when that ACK also covers SYN data.
-        // The split passive response ACK retains this rule through its data step.
         if !syn_ack && !response_handshake {
             if let Some(sample) = self.rack.ack_sample
                 && self.update_rtt(sample)
@@ -11824,11 +10078,6 @@ impl Connection {
                     .filter(|&tsecr| tsecr != 0)
                     .and_then(|tsecr| self.tsecr_rtt(tsecr))
             {
-                // No sample since a retransmission: the echo is unambiguous where the
-                // sequence is not, so time it as Linux tcp_ack_update_rtt does when
-                // seq_rtt_us < 0. Otherwise each further lost repair segment waits
-                // the backed-off RTO, which only fresh data could collapse. A zero
-                // TSecr is taken as unset, as Linux does.
                 //= https://www.rfc-editor.org/rfc/rfc6298#section-3
                 //= reason=Negotiated timestamps only, after Karn voided the sequence-based samples: an advancing ACK's nonzero TSecr within the causal-round gate is timed at timestamp-clock granularity and collapses the backed-off RTO. Without timestamps Karn's exclusion stands; RACK's ack_sample and min-RTT still exclude retransmissions.
                 //# The only case when TCP can safely take RTT samples from retransmitted segments
@@ -11842,8 +10091,6 @@ impl Connection {
         let retransmit = if syn_ack {
             false
         } else {
-            // send_base is the cumulative DATA edge (unlike SEG.ACK it excludes
-            // an acknowledged FIN), matching the successful-output data marker.
             //= https://www.rfc-editor.org/rfc/rfc9438#section-4.1.2
             //= reason=CUBIC receives freshly updated RFC6298 SRTT in caller ticks; raw HyStart RTT is forwarded separately.
             //# *  _RTT_: Smoothed round-trip time in seconds, calculated as
@@ -11858,10 +10105,6 @@ impl Connection {
             if growth_discount != 0 {
                 self.congestion.discount_ack_growth(growth_discount);
             }
-            // Consume at most one fresh raw candidate, independent of the
-            // causal-round gate used by the fixed-weight RTO estimator. RACK's
-            // ledger excludes incomplete/retransmitted/previously delivered
-            // originals even when time-based loss detection is disabled.
             //= https://www.rfc-editor.org/rfc/rfc9406#section-4.3
             //= reason=At most one fresh original-delivery RTT per ACK, independent of RTO estimator gating; Karn-safe scalar fallback only without original-send ledger coverage. Retransmitted/incomplete/cached candidates are excluded.
             //# While all TCP implementations are REQUIRED to take at least one RTT
@@ -11880,8 +10123,6 @@ impl Connection {
                     paced: self.pacing_enabled(),
                 });
             if DRAINED && !self.pmtud_active() {
-                // The ordinary ACK path already excluded loss and ECN
-                // recovery. Without PMTU feedback these have not changed.
                 self.congestion.on_drained_ack(ack, bytes, startup_ack)
             } else {
                 let flight = if DRAINED { 0 } else { self.data_flight() };
@@ -11910,9 +10151,6 @@ impl Connection {
                 //= https://www.rfc-editor.org/rfc/rfc9293#section-3.10.7.4
                 //# if the ACK acknowledges our FIN, then enter the TIME-WAIT state;
                 //# otherwise, ignore the segment.
-                // No ACK, as Linux's tcp_rcv_state_process (TCP_CLOSING ->
-                // tcp_time_wait): a bare in-window ACK restarts the peer's
-                // TIME-WAIT timer.
                 State::Closing => self.time_wait(),
                 //= https://www.rfc-editor.org/rfc/rfc9293#section-3.10.7.4
                 //= reason=Terminal connection storage is reclaimed by Endpoint release, not by this transition.
@@ -11933,9 +10171,6 @@ impl Connection {
     //= reason=Once the ACK of the peer's FIN has gone out, every TIME-WAIT ACK, the held connection's as its record's, offers the window frozen then, however much the application reads: Linux's tcp_time_wait keeps tw_rcv_wnd = tcp_receive_window(tp) (tcp_minisocks.c:346) and tcp_v4_timewait_ack / tcp_v6_timewait_ack send tw_rcv_wnd >> tw_rcv_wscale (tcp_ipv4.c:1071, tcp_ipv6.c:1205).
     //# The only thing that can arrive in this state is a retransmission of the
     //# remote FIN. Acknowledge it, and restart the 2 MSL timeout.
-    // TIME-WAIT's window field: Linux's tw_rcv_wnd >> tw_rcv_wscale. The
-    // edge only moves forward on ACKs, so it is fixed from the ACK of the
-    // peer's FIN on, as Linux's tw_rcv_wnd.
     fn time_wait_window(&self) -> u16 {
         let shift = if self.scaling { self.local_scale } else { 0 };
         (self.receive_window() >> shift).min(u32::from(u16::MAX)) as u16
@@ -12070,7 +10305,6 @@ impl Connection {
                 State::Established | State::FinWait1 | State::FinWait2
             )
         {
-            // Text after the peer's FIN, or a duplicate of text before it.
             if !payload.is_empty() {
                 let next = self.receive.next();
                 self.dropped = Some(
@@ -12083,8 +10317,6 @@ impl Connection {
             }
             return;
         }
-        // As Linux's tcp_rcv_established, every segment with a new echo,
-        // before its text; only a tuned receive direction uses the estimate.
         //= https://www.rfc-editor.org/rfc/rfc7323#section-4.1
         //= reason=A TSecr already seen is not sampled again: during one-way data flow it repeats across segments sent before the next local segment, and timing those would add the peer's sending time.
         //# When timestamps are used, every segment that is received will contain
@@ -12116,8 +10348,6 @@ impl Connection {
             //# following the urgent data (MUST-62).
             let end = seq.wrapping_add(urgent as u32);
             let delta = end.distance_from(next);
-            // Inline urgent data, not a separate OOB byte. Absolute offsets
-            // remain useful after TCP's 32-bit sequence space wraps.
             let absolute = if delta < 1 << 31 {
                 Some(self.received_total.saturating_add(delta as u64))
             } else {
@@ -12160,8 +10390,6 @@ impl Connection {
         let fin =
             !IN_ORDER && flags & FIN != 0 && fin_position.in_window(next, window) == Some(true);
         if self.sack_send && (!payload.is_empty() || fin) {
-            // A valid FIN-only arrival supersedes the previous duplicate report;
-            // FIN itself is not a byte of data for D-SACK.
             if !IN_ORDER {
                 self.receive.record_duplicate(seq, payload.len());
             } else {
@@ -12169,21 +10397,13 @@ impl Connection {
             }
             self.sack_omit = false;
         }
-        // Receive memory, in Linux's order (tcp_data_queue,
-        // tcp_data_queue_ofo): schedule, prune, then refuse.
         if count != 0 {
             if !self.try_rmem_schedule(start, count, backing.as_deref().and_then(Option::as_ref)) {
                 if offset != 0 {
-                    // tcp_data_queue_ofo: TCPOFODrop.
                     self.cold.receive_events.ofo_drops += 1;
                     self.dropped = Some(DropReason::ProtoMem);
                     return;
                 }
-                // tcp_data_queue: a zero-window ACK now (ICSK_ACK_NOMEM |
-                // ICSK_ACK_NOW); the segment is dropped if unread data is
-                // queued (TCPRcvQDrop), else taken by force
-                // (sk_forced_mem_schedule): an in-order segment into an
-                // empty queue is never refused.
                 self.ack_nomem = true;
                 self.immediate_ack();
                 if self.receive.readable() != 0 {
@@ -12221,13 +10441,9 @@ impl Connection {
         let size = self
             .input_segment_size
             .map_or(payload.len(), |s| usize::from(s.get()));
-        // In-sequence data, as Linux's tcp_event_data_recv.
         if self.receive_tuned && offset == 0 && count != 0 && outcome.advanced {
             self.rcv_rtt_measure();
         }
-        // In-order data measures the scaling ratio first, as Linux's
-        // tcp_event_data_recv runs tcp_measure_rcv_mss before
-        // tcp_grow_window.
         if offset == 0 && count != 0 && outcome.advanced {
             self.measure_receive_scaling(size, outcome.new_bytes, outcome.truesize);
         }
@@ -12260,13 +10476,7 @@ impl Connection {
             self.events.set(Signal::Pushed, false);
             self.events.urgent(None);
             self.events.set(Signal::Writable, false);
-            // RFC 9293 3.6.1: new text after half-duplex CLOSE loses data.
-            // This is a segment-triggered reset, not the local ABORT of 3.10.5.
-            // PAWS, sequence, controls, handshake and ACK bounds were checked
-            // before receive_text; use SEG.ACK (3.5.2) rather than SND.NXT so
-            // an unacknowledged FIN does not shift the peer's reset sequence.
             self.pending_rst = Some((Seq(segment.header.acknowledgment), false));
-            // RFC 7323 5.2: reactive RST uses TSval=0, TSecr=SEG.TSval.
             self.cold.reset_echo = segment.options.timestamps.map(|ts| ts.0);
             self.cold.reset_reply = true;
             self.receive.clear();
@@ -12275,8 +10485,6 @@ impl Connection {
                 .reset_start(next)
                 .expect("cleared receive buffer");
             self.receive_used = 0;
-            // Aborted preserves the pending reset until successful output;
-            // terminal cancels all ordinary output and timers.
             self.terminal(CloseReason::Aborted);
             self.dropped = Some(DropReason::TcpAbortOnData);
             return;
@@ -12301,15 +10509,6 @@ impl Connection {
                 self.progress_at = self.now;
             }
         }
-        // A FIN that ends the peer's stream in ESTABLISHED leaves the
-        // application to answer it, as a server does that closes on EOF, so
-        // the adaptive engine turns interactive and delays its ACK for the
-        // reply's FIN to carry, as Linux's tcp_fin enters pingpong mode on
-        // the move to CLOSE-WAIT. Linux delays it by the delayed-ACK
-        // engine's timeout, which stays zero until data first arrives
-        // (tcp_event_data_recv), so a FIN on a connection that received none
-        // is acknowledged at once, as is one in FIN-WAIT, which nothing
-        // local follows (tcp_fin sends that ACK itself).
         let fin_awaits_reply = !IN_ORDER
             && self.adaptive_ack_active()
             && self.ack_engine_initialized
@@ -12347,7 +10546,6 @@ impl Connection {
                     });
                 self.unacked_segments = self.unacked_segments.saturating_add(segments);
             } else if !payload.is_empty() {
-                // None of the text was taken (Linux's tcp_data_queue drops).
                 self.dropped = Some(if IN_ORDER || outcome.refused {
                     DropReason::ProtoMem
                 } else if skip == payload.len() {
@@ -12401,7 +10599,6 @@ impl Connection {
             match self.state {
                 State::Established => self.state = State::CloseWait,
                 State::FinWait1 => self.state = State::Closing,
-                // Linux's tcp_fin: tcp_send_ack, then tcp_time_wait.
                 State::FinWait2 => {
                     self.time_wait();
                     self.immediate_ack();
@@ -12424,7 +10621,6 @@ impl Connection {
                 self.ack_quick = self.adaptive_quick_budget();
                 self.ack_interactive = false;
             } else if gap <= min / 2 {
-                // At its floor the spacing filter has reached a fixed point.
                 if self.ack_ato == min {
                     return;
                 }
@@ -12467,7 +10663,6 @@ impl Connection {
     }
 
     fn adaptive_quick_budget(&self) -> u8 {
-        // Use the remaining local advertised byte window, not the peer's send credit.
         let budget = self.receive_window() / (2 * u32::from(self.receive_mss()));
         if budget == 0 { 2 } else { budget.min(16) as u8 }
     }
@@ -12476,9 +10671,6 @@ impl Connection {
         self.receive_mss_offer
     }
 
-    // Linux's tp->advmss once established: the MSS offered, less the
-    // timestamp option every segment then carries (TCPOLEN_TSTAMP_ALIGNED),
-    // the payload of a full-size segment from the peer.
     fn advertised_payload_mss(&self) -> u16 {
         self.receive_mss()
             .saturating_sub(if self.timestamps { 12 } else { 0 })
@@ -12486,7 +10678,6 @@ impl Connection {
     }
 
     fn window_threshold(&self) -> u32 {
-        // RFC 9293 section 3.8.6.2.2: min(Fr * RCV.BUFF, Eff.snd.MSS), Fr = 1/2.
         (self.receive_capacity / 2).max(1).min(self.mss) as u32
     }
 
@@ -12495,9 +10686,6 @@ impl Connection {
     }
 
     fn refresh_read_window_cutoff(&mut self) {
-        // A coalesced update must double a promise of at least one scale unit.
-        // Above half the ceiling even a drained queue cannot do that. Equality
-        // can double exactly, and a sub-unit promise follows the SWS rule.
         self.read_window_cutoff = if self.config.coalesce_read_window_updates {
             let shift = if self.scaling { self.local_scale } else { 0 };
             (self.read_window_ceiling() / 2).max((1u32 << shift) - 1)
@@ -12508,16 +10696,9 @@ impl Connection {
 
     fn read_window_threshold(&self, remaining: u32) -> u32 {
         let shift = if self.scaling { self.local_scale } else { 0 };
-        // A retained sub-scale promise can coexist with a zero wire window.
-        // Do not make a stalled sender wait for the coalescing threshold.
         if !self.config.coalesce_read_window_updates || remaining < (1u32 << shift) {
             return self.window_threshold();
         }
-        // Linux v6.12 __tcp_cleanup_rbuf: new_window >= 2 * rcv_window_now.
-        // read() compares encodable new credit with the remaining window,
-        // equivalently doubling without multiplication/overflow. Selection
-        // still enforces RFC9293 3.8.6.2.2 / RFC1122 4.2.3.3 receiver SWS;
-        // this only gates unsolicited read updates, not data/delayed ACKs.
         remaining
     }
 
@@ -12538,7 +10719,6 @@ impl Connection {
     //# o  The window field (SEG.WND) of every outgoing segment, with the
     //# exception of <SYN> segments, MUST be right-shifted by
     //# Rcv.Wind.Shift bits:
-    // Scope: Shrinking windows retain payload; original validity and retry coverage implement scaled first/sub-scale permission with conservative overflow fallback and separate persist.
     //= https://www.rfc-editor.org/rfc/rfc7323#section-2.4
     //= reason=Shrinking windows retain payload; capacity-backed original validity and retry coverage implement scaled first/sub-scale retry permission with conservative overflow fallback and separate persist behavior.
     //# Implementations MUST ensure that they handle a shrinking
@@ -12564,26 +10744,16 @@ impl Connection {
     }
 
     fn select_receive_window(&self, old: u32, shift: u8) -> u16 {
-        // Reads after the ACK of the peer's FIN open no TIME-WAIT window.
         if self.state == State::TimeWait && self.last_ack_sent == self.receive.next() {
             return self.time_wait_window();
         }
-        // The peer's FIN closes no window: Linux's __tcp_select_window has
-        // no FIN case and keeps offering the free space.
         let unit = 1u32 << shift;
-        // Linux's __tcp_select_window: the free space (tcp_space, counting
-        // the truesize of every held frame, beyond a gap too), at most
-        // rcv_ssthresh (u32::MAX for a fixed or locked direction).
         let quota = if self.receive.has_held_frames() {
             (self.receive_free().min(u32::MAX as usize) as u32).min(self.rcv_ssthresh)
         } else {
             self.read_window_ceiling()
         };
-        // Never retract credit already offered to the peer on shrink.
         let retained = (old >> shift).min(u32::from(u16::MAX));
-        // Apply both wire limits before SWS avoidance. If the available
-        // field is no larger than the retained field, no new unit can be
-        // offered regardless of the SWS threshold.
         let candidate = (quota >> shift).min(u32::from(u16::MAX));
         if candidate <= retained {
             return retained as u16;
@@ -12592,11 +10762,6 @@ impl Connection {
         //= reason=Retains prior acceptance credit; RFC 7323 rounding can retract the encoded edge by less than one scale unit.
         //# A TCP receiver SHOULD NOT shrink the window, i.e., move the right window
         //# edge to the left (SHLD-14).
-        // RFC 7323 section 2.4: sub-scale advances can require retraction
-        // on the wire. Never round beyond the free space; retain the old
-        // promise separately so in-flight bytes remain acceptable.
-        // The retained width is below half the sequence space and shift
-        // is at most 14, so rounding it up fits in u32.
         let old_field = (old + (unit - 1)) >> shift;
         debug_assert!(old_field <= candidate);
         if (candidate << shift) - old >= self.window_threshold() {
@@ -12613,9 +10778,6 @@ impl Connection {
         let Some((high_rxt, boundary)) = self.sack_post_rto else {
             return 0;
         };
-        // RFC 6675 §5.1: fill fresh holes under slow start, not SetPipe.
-        // Timeout-era originals do not consume the new congestion window.
-        // Count the retransmitted prefix once, plus data first sent after RTO.
         let retransmitted_end = if high_rxt.after(boundary) {
             boundary
         } else {
@@ -12635,8 +10797,6 @@ impl Connection {
         retransmitted + self.scoreboard.unsacked_bytes(new_start, self.data_high())
     }
 
-    // Pure planning shared by cumulative RTO/Reno, SACK/RACK and TLP data.
-    // Persist deliberately bypasses this rule and never consumes retry credit.
     //= https://www.rfc-editor.org/rfc/rfc9937#section-3
     //= reason=Fresh ordinary/PRR/TLP output is bounded by the latest rwnd. Reconcile this inherited definition only with RFC9293 section3.8.6 MAY-7 old-data shrink retries and section3.8.6.1 mandatory zero-window probes; scaled retries additionally obey RFC7323 section2.4 items4/5 (originally in-window, first/sub-scale permission, otherwise current window). retry_limit is shared by RTO/Reno/SACK/RACK/TLP; missing scaled metadata cannot authorize beyond-window retries. Persist is separate and active strict PRR is cancelled before probing. Wire/shrink matrices and scaled retry regressions assert these limits, not a general recovery exemption.
     //# At any given time, a connection MUST
@@ -12644,8 +10804,6 @@ impl Connection {
     //# SND.UNA and rwnd.
     fn retry_limit(&self, seq: Seq, proposed: u32) -> u32 {
         let proposed = proposed.min(self.data_high().distance_from(seq));
-        // Keep probe repairs within the original gap even after PTB cancels
-        // the probe's search result; trailing bytes may already be delivered.
         let proposed = self
             .cold.pmtud
             .as_ref()
@@ -12661,8 +10819,6 @@ impl Connection {
         {
             let limit = span.retry_end.distance_from(seq);
             let edge = self.snd_una.wrapping_add(self.snd_wnd);
-            // RFC7323 tests the segment's sequence number (SEG.SEQ), not
-            // its last byte; permitted retries still stop at original/coverage edges.
             let near_edge = seq.in_window(self.snd_una, self.snd_wnd) == Some(true)
                 || seq.distance_from(edge) < (1u32 << self.peer_scale);
             if span.originally_in_window && (span.successful_retries == 0 || near_edge) {
@@ -12670,8 +10826,6 @@ impl Connection {
             }
             return limit.min(window);
         }
-        // RFC9293 MAY-7 opt-in cannot override RFC7323 scaled retry rules,
-        // including when the original-validity/retry ledger is unavailable.
         if !self.scaling && self.config.retransmit_beyond_window {
             proposed
         } else {
@@ -13112,8 +11266,6 @@ impl Connection {
         })
     }
 
-    // The caller lends an empty destination. A successfully encoded segment
-    // fills it in place, including when the general planner supplies the output.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn transmit_offered_in(
         &mut self,
@@ -13125,12 +11277,9 @@ impl Connection {
         record: &mut Option<StreamRecord>,
         selected: &mut Option<SelectedOutput>,
     ) -> Result<(), Error> {
-        // A directly offered packet has a scalar backend buffer. Keep its
-        // selection and accounting together while the owner is borrowed.
         if self.selects_stream()
             && !self.pacing_enabled()
             && !self.local_refusals
-            // A clock review can discard the RACK head during selection.
             && now < self.sample_review
             && self.rack.valid()
         {
@@ -13222,15 +11371,8 @@ impl Connection {
         shared: Option<&mut Vec<crate::Payload>>,
         selected: &mut Option<SelectedOutput>,
     ) -> Result<(), Error> {
-        // A connection is offered output after every change, and most changes
-        // (input, a read, the send that took its last data) leave it nothing
-        // to send. The selection below would find that only after building
-        // its options and planning every kind of output; see it at once, as
-        // Linux tests the send head before tcp_write_xmit.
         if self.output_idle() {
             let idle = self.check_time(now);
-            // The selection finds nothing either, and changes nothing doing
-            // so.
             #[cfg(debug_assertions)]
             debug_assert_eq!(
                 self.select_output::<false, false, false>(
@@ -13278,11 +11420,6 @@ impl Connection {
         }
     }
 
-    // Whether this connection certainly has nothing to send: no reset,
-    // acknowledgment, SYN or probe owed, no retransmission or recovery work,
-    // every queued octet and any FIN sent, and no administrative PMTU target
-    // whose deferral a selection would record. Each of these is set by a
-    // change, never by time alone.
     pub(crate) fn output_idle(&self) -> bool {
         self.stream_queue_drained()
             && self.stream_output_only()
@@ -13299,14 +11436,7 @@ impl Connection {
         !self.ack_pending && self.send.len() <= self.snd_nxt.distance_from(self.send_base) as usize
     }
 
-    /// Whether this connection's next output poll could form a multi-segment
-    /// GSO aggregate (or alter `burst_push` under `output_group_flush`).
-    /// Conservatively lower-bounds `wire_mss` for timestamps, SACK options, and
-    /// downward PMTU probes so no TSO-eligible connection takes the scalar
-    /// `offer_fresh_transmit` path.
     pub(crate) fn may_segment_gso(&self) -> bool {
-        // Two segments need more than the smallest of them unsent; that
-        // fails most often, so it goes before the output kinds below.
         let offset = self.snd_nxt.distance_from(self.send_base) as usize;
         let unsent = self.send.len().saturating_sub(offset);
         if unsent == 0 {
@@ -13323,9 +11453,6 @@ impl Connection {
             };
             self.gso_min_wire_mss(ts_len, sack_max)
         };
-        // A managed MSS already fits the path budget with the option-free or
-        // timestamp-only header (select_output asserts it), so without SACK
-        // blocks or a PMTU probe the smallest segment is the MSS itself.
         let fits = if !has_sack
             && self.managed_path_active()
             && self.mss > 1
@@ -13349,10 +11476,6 @@ impl Connection {
             || !self.rack.valid())
     }
 
-    /// Fast O(1) pre-check for `plan_fresh_group`: returns `true` only when
-    /// this connection has more than one wire-MSS of unsent fresh payload bytes
-    /// ready (so a `<= MSS` write or pure ACK bails in hot-field instructions
-    /// with zero `self.cold` dereference on the common path).
     #[inline(always)]
     pub(crate) fn has_multi_segment_fresh(&self) -> bool {
         let offset = self.snd_nxt.distance_from(self.send_base) as usize;
@@ -13370,10 +11493,158 @@ impl Connection {
         wire_mss != 0 && unsent > wire_mss
     }
 
-    /// Pure read-only GSO planner + single-pass zero-checksum TCP TSO header
-    /// encoder for synchronous `Endpoint::offer_fresh_transmit_group`.
-    /// Mutates ZERO connection state so a callback refusal leaves the
-    /// connection untouched without capturing an `OutputReservation`.
+    #[inline(always)]
+    fn timestamp_credit_at(&self, now: Instant, with_ts: bool) -> (u64, u32, u32) {
+        let tick = self
+            .config
+            .timestamp_granularity
+            .tick_in(now, self.config.timebase);
+        let tick_bytes = if tick == self.timestamp_tick {
+            self.timestamp_bytes
+        } else {
+            0
+        };
+        let credit = if with_ts {
+            self.config
+                .timestamp_bytes_per_tick
+                .saturating_sub(tick_bytes)
+        } else {
+            u32::MAX
+        };
+        (tick, tick_bytes, credit)
+    }
+
+    #[inline(always)]
+    fn stamp_room_from(&self, offset: usize, wire_mss: usize) -> usize {
+        if !self.tx_timestamps_active() {
+            return usize::MAX;
+        }
+        let position = self.acknowledged + offset as u64;
+        match self.cold.tx_timestamps.pending_transmit_from(position) {
+            Some(target) => {
+                let before = usize::try_from(target - position).unwrap_or(usize::MAX);
+                before / wire_mss.max(1) * wire_mss
+            }
+            None => usize::MAX,
+        }
+    }
+
+    fn gso_segment_cap(&self, cwnd: u32, wire_mss: usize, max_segments: usize) -> usize {
+        if let Some(pacing) = self.config.pacing {
+            max_segments.min(self.paced_gso_segment_cap(pacing, cwnd, wire_mss))
+        } else if self.config.output_group_flush {
+            let rtt_us = self
+                .config
+                .timebase
+                .us_from_ticks(self.rtt.srtt().unwrap_or(self.rtt.rto()))
+                .max(1);
+            let gain = if cwnd < self.congestion.ssthresh() { 200u128 } else { 120 };
+            let bytes = u128::from(cwnd.max(self.data_flight())) * gain * 1000
+                / (u128::from(rtt_us) * 100);
+            let target = usize::try_from(bytes / wire_mss as u128)
+                .unwrap_or(usize::MAX)
+                .max(2);
+            max_segments.min(target.min((cwnd as usize / wire_mss / 2).max(1)))
+        } else {
+            max_segments
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn plan_gso_range(
+        &self,
+        offset: usize,
+        unsent: usize,
+        usable: usize,
+        wire_mss: usize,
+        cwnd: u32,
+        limit: usize,
+        bounded: usize,
+        flush_credit: usize,
+        fin_admissible: bool,
+        timestamp_credit: u32,
+        startup_flush: bool,
+        allow_shutdown: bool,
+    ) -> Option<(usize, usize)> {
+        let record = self.send.record_len_within(offset, bounded);
+        let full = (record / wire_mss).min(limit);
+        if full == 0 {
+            return None;
+        }
+        let sent = full * wire_mss;
+        let tail_avail = record - sent;
+        let flush = flush_credit > sent;
+        let tail_fin = fin_admissible && ((sent + tail_avail) as u32) < timestamp_credit;
+        let credit_left = !(self.sack_recovery.is_some()
+            || self.sack_post_rto.is_some()
+            || self.limited_pending)
+            || usable.saturating_sub(sent) >= self.mss;
+        let shut = allow_shutdown && self.shutdown;
+        let tail_sendable = tail_avail != 0
+            && credit_left
+            && (record < bounded
+                || record == unsent
+                    && !(self.nagle && !flush && !tail_fin && self.minshall_check())
+                    && (flush || shut || self.sws_override || self.send.pushed(offset + sent, tail_avail))
+                    && (!(self.cork || self.more) || shut || flush_credit.saturating_sub(sent) >= tail_avail));
+        let tail = if full == record / wire_mss && full < limit && tail_sendable {
+            tail_avail
+        } else {
+            0
+        };
+        let (mut segments, mut total) = (full + usize::from(tail != 0), sent + tail);
+        let edge = (self.snd_wnd.min(cwnd).saturating_sub(self.flight())) as usize;
+        if (!self.config.output_group_flush || startup_flush)
+            && edge < total
+            && edge >= wire_mss
+            && edge.is_multiple_of(wire_mss)
+            && self.send.pushed(offset + edge - wire_mss, unsent - edge + wire_mss)
+        {
+            segments = edge / wire_mss;
+            total = edge;
+        }
+        if segments >= 2
+            && let Some(first) = self.send.first_pushed_segment(offset, wire_mss, segments - 1)
+        {
+            segments = first + 1;
+            total = segments * wire_mss;
+        }
+        (segments >= 2).then_some((segments, total))
+    }
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn encode_stream_tcp(
+        &self,
+        pool: &TxPool,
+        offset: usize,
+        wire_count: usize,
+        wire_header: Header,
+        timestamps: Option<(u32, u32)>,
+        out: &mut [u8],
+        gather: bool,
+    ) -> Result<usize, Error> {
+        let partial = self.config.tcp_checksum_offload;
+        let slice = if wire_count == 0 || (partial && !gather) {
+            Some(&[][..])
+        } else {
+            self.send.single_tx_slice(pool.arena(), offset, wire_count)
+        };
+        let encoded = if let Some(slice) = slice {
+            wire::encode_stream_slice(
+                self.pseudo_header, self.wire_ports, wire_header, timestamps,
+                slice, wire_count, out, partial, gather,
+            )
+        } else {
+            self.encode_stream_multi_parts(
+                pool.arena(), offset, wire_count, wire_header, timestamps, out, partial, gather,
+            )
+        };
+        encoded.map_err(|e| {
+            if e == wire::WireError::OutputTooSmall { Error::OutputTooSmall } else { Error::Wire(e) }
+        })
+    }
+
     #[inline(never)]
     pub(crate) fn plan_fresh_group(
         &self,
@@ -13382,11 +11653,9 @@ impl Connection {
         out: &mut [u8],
     ) -> Result<FreshGroupPlanOutcome, Error> {
         self.check_time(now)?;
-        if self.cold.local_resource.is_some_and(|r| r.retry_at.is_some()) || self.timestamp_ambiguous
-        {
-            return Ok(FreshGroupPlanOutcome::Unavailable);
-        }
-        if !self.selects_stream()
+        if self.cold.local_resource.is_some_and(|r| r.retry_at.is_some())
+            || self.timestamp_ambiguous
+            || !self.selects_stream()
             || self.local_refusals
             || now >= self.sample_review
             || !self.rack.valid()
@@ -13399,56 +11668,28 @@ impl Connection {
         if self.stream_queue_drained() {
             return Ok(FreshGroupPlanOutcome::Empty);
         }
-        if limits.max_segments < 2 || limits.max_bytes < 2 {
+        if limits.max_segments < 2
+            || limits.max_bytes < 2
+            || (self.timestamps && !limits.allow_options)
+            || (self.ecn_cwr_pending && !limits.allow_cwr)
+            || (self.config.pacing.is_some() && self.general_pacing_deadline(now).is_some())
+        {
             return Ok(FreshGroupPlanOutcome::Unavailable);
         }
-        if self.timestamps && !limits.allow_options {
-            return Ok(FreshGroupPlanOutcome::Unavailable);
-        }
-        if self.ecn_cwr_pending && !limits.allow_cwr {
-            return Ok(FreshGroupPlanOutcome::Unavailable);
-        }
-        if self.config.pacing.is_some() && self.general_pacing_deadline(now).is_some() {
-            return Ok(FreshGroupPlanOutcome::Unavailable);
-        }
-
-        let option_len = if self.timestamps { 12 } else { 0 };
-        let header_len = 20 + option_len;
+        let header_len = 20 + if self.timestamps { 12 } else { 0 };
         if out.len() < header_len {
             return Err(Error::OutputTooSmall);
         }
-        let wire_mss = self
-            .mss
-            .min(self.path_payload_limit().saturating_sub(header_len));
-        if wire_mss == 0 {
-            return Ok(FreshGroupPlanOutcome::Unavailable);
-        }
+        let wire_mss = self.mss.min(self.path_payload_limit().saturating_sub(header_len));
         let offset = self.snd_nxt.distance_from(self.send_base) as usize;
         let unsent = self.send.len().saturating_sub(offset);
-        if unsent <= wire_mss {
+        if wire_mss == 0 || unsent <= wire_mss {
             return Ok(FreshGroupPlanOutcome::Unavailable);
         }
-
-        let tick = self
-            .config
-            .timestamp_granularity
-            .tick_in(now, self.config.timebase);
-        let tick_bytes = if tick == self.timestamp_tick {
-            self.timestamp_bytes
-        } else {
-            0
-        };
-        let timestamp_credit = if self.timestamps {
-            self.config
-                .timestamp_bytes_per_tick
-                .saturating_sub(tick_bytes)
-        } else {
-            u32::MAX
-        };
+        let (tick, tick_bytes, timestamp_credit) = self.timestamp_credit_at(now, self.timestamps);
         if (timestamp_credit as usize) <= wire_mss {
             return Ok(FreshGroupPlanOutcome::Unavailable);
         }
-
         let idle_before_send =
             self.flight() == 0 && now.saturating_sub(self.last_sent) >= self.rto();
         let cwnd = if idle_before_send {
@@ -13456,120 +11697,45 @@ impl Connection {
         } else {
             self.congestion.cwnd()
         };
-        let mut usable = self.snd_wnd.min(cwnd).saturating_sub(self.flight()) as usize;
         let startup_room = self.initial_pacing_room();
-        if startup_room != 0 {
-            usable = usable.min(startup_room as usize);
-        }
         let allowance = if self.managed_path_active() {
             self.send_space().saturating_sub(offset)
         } else {
             self.fresh_send_allowance()
         };
-        usable = usable.min(allowance).min(self.fresh_entry_room());
-        if usable <= wire_mss {
+        let mut usable = (self.snd_wnd.min(cwnd).saturating_sub(self.flight()) as usize)
+            .min(allowance)
+            .min(self.fresh_entry_room());
+        if startup_room != 0 {
+            usable = usable.min(startup_room as usize);
+        }
+        let stamp_room = self.stamp_room_from(offset, wire_mss);
+        if usable <= wire_mss || stamp_room <= wire_mss {
             return Ok(FreshGroupPlanOutcome::Unavailable);
         }
-
-        let position = self.acknowledged + offset as u64;
-        let stamp_room = if self.tx_timestamps_active() {
-            match self.cold.tx_timestamps.pending_transmit_from(position) {
-                Some(target) => {
-                    let before = usize::try_from(target - position).unwrap_or(usize::MAX);
-                    before / wire_mss * wire_mss
-                }
-                None => usize::MAX,
-            }
-        } else {
-            usize::MAX
-        };
-        if stamp_room <= wire_mss {
-            return Ok(FreshGroupPlanOutcome::Unavailable);
-        }
-
-        let mut group_limit = limits.max_segments;
-        if let Some(pacing) = self.config.pacing {
-            group_limit = group_limit.min(self.paced_gso_segment_cap(pacing, cwnd, wire_mss));
-        } else if self.config.output_group_flush {
-            let rtt_us = self
-                .config
-                .timebase
-                .us_from_ticks(self.rtt.srtt().unwrap_or(self.rtt.rto()))
-                .max(1);
-            let gain = if cwnd < self.congestion.ssthresh() {
-                200u128
-            } else {
-                120
-            };
-            let bytes = u128::from(cwnd.max(self.data_flight())) * gain * 1000
-                / (u128::from(rtt_us) * 100);
-            let target = usize::try_from(bytes / wire_mss as u128)
-                .unwrap_or(usize::MAX)
-                .max(2);
-            group_limit = group_limit.min(target.min((cwnd as usize / wire_mss / 2).max(1)));
-        }
+        let group_limit = self.gso_segment_cap(cwnd, wire_mss, limits.max_segments);
         let limit = self.rack.fresh_group_segments(wire_mss as u32, group_limit);
         if limit < 2 {
             return Ok(FreshGroupPlanOutcome::Unavailable);
         }
-
         let bounded = unsent
             .min(usable)
             .min(timestamp_credit as usize)
             .min(limits.max_bytes)
             .min(stamp_room);
-        let record = self.send.record_len_within(offset, bounded);
-        let full = (record / wire_mss).min(limit);
-        if full == 0 {
-            return Ok(FreshGroupPlanOutcome::Unavailable);
-        }
         let flush_credit = self
             .cork_flush
             .filter(|&end| end.after(self.snd_nxt))
             .map_or(0, |end| end.distance_from(self.snd_nxt) as usize);
-        let sent = full * wire_mss;
-        let tail_avail = record - sent;
-        let flush = flush_credit > sent;
-        let tail_sendable = tail_avail != 0
-            && (record < bounded
-                || record == unsent
-                    && !(self.nagle && !flush && self.minshall_check())
-                    && (flush || self.sws_override || self.send.pushed(offset + sent, tail_avail))
-                    && (!(self.cork || self.more)
-                        || flush_credit.saturating_sub(sent) >= tail_avail));
-        let tail = if full == record / wire_mss && full < limit && tail_sendable {
-            tail_avail
-        } else {
-            0
-        };
-        let mut segments = full + usize::from(tail != 0);
-        let mut total = sent + tail;
-
         let startup_flush = !self.congestion.in_recovery()
             && self.congestion.ecn_prr_end().is_none()
             && cwnd < self.congestion.ssthresh();
-        let edge = (self.snd_wnd.min(cwnd).saturating_sub(self.flight())) as usize;
-        if (!self.config.output_group_flush || startup_flush)
-            && edge < total
-            && edge >= wire_mss
-            && edge.is_multiple_of(wire_mss)
-            && self
-                .send
-                .pushed(offset + edge - wire_mss, unsent - edge + wire_mss)
-        {
-            segments = edge / wire_mss;
-            total = edge;
-        }
-        if segments >= 2
-            && let Some(first) = self.send.first_pushed_segment(offset, wire_mss, segments - 1)
-        {
-            segments = first + 1;
-            total = segments * wire_mss;
-        }
-        if segments < 2 {
+        let Some((mut segments, mut total)) = self.plan_gso_range(
+            offset, unsent, usable, wire_mss, cwnd, limit, bounded, flush_credit,
+            false, timestamp_credit, startup_flush, false,
+        ) else {
             return Ok(FreshGroupPlanOutcome::Unavailable);
-        }
-
+        };
         let application_push = self.send.pushed(offset, total);
         let burst_push = (!self.config.output_group_flush || startup_flush)
             && self.flight().saturating_add(total as u32) == self.snd_wnd.min(cwnd)
@@ -13580,7 +11746,6 @@ impl Connection {
                 if segments <= 2 {
                     return Ok(FreshGroupPlanOutcome::Unavailable);
                 }
-                // Drop final pushed segment so PSH stays on a scalar tail.
                 segments -= 1;
                 total = segments * wire_mss;
                 if self.send.pushed(offset, total) {
@@ -13590,18 +11755,10 @@ impl Connection {
                 flags |= PSH;
             }
         }
-        if self.ecn_echo {
-            flags |= ECE;
-        }
-        if self.ecn_cwr_pending {
-            flags |= CWR;
-        }
+        if self.ecn_echo { flags |= ECE; }
+        if self.ecn_cwr_pending { flags |= CWR; }
         let ecn = if self.ecn_send() { 2 } else { 0 };
-        let window = if self.ack_nomem {
-            0
-        } else {
-            self.advertised_window(false)
-        };
+        let window = if self.ack_nomem { 0 } else { self.advertised_window(false) };
         let seq = self.snd_nxt;
         let end = seq.wrapping_add(total as u32);
         let ack_num = self.receive.next().0;
@@ -13614,32 +11771,23 @@ impl Connection {
             window,
             urgent_pointer: 0,
         };
-
-        // Single-pass zero-checksum TCP TSO template header encode.
         out[..4].copy_from_slice(&self.wire_ports.to_be_bytes());
         out[4..8].copy_from_slice(&seq.0.to_be_bytes());
         out[8..12].copy_from_slice(&ack_num.to_be_bytes());
         out[12] = ((header_len / 4) as u8) << 4;
         out[13] = flags;
         out[14..16].copy_from_slice(&window.to_be_bytes());
-        out[16..18].fill(0);
-        out[18..20].fill(0);
+        out[16..20].fill(0);
         if self.timestamps {
             let ts_val = self.timestamp_value_at(tick);
             out[20..24].copy_from_slice(&[1, 1, 8, 10]);
             out[24..28].copy_from_slice(&ts_val.to_be_bytes());
             out[28..32].copy_from_slice(&self.ts_recent.to_be_bytes());
         }
-
         let received_syn_data_acked = self.has_syn_data
-            && self
-                .cold
-                .received_syn_data_start
-                .is_some_and(|start| Seq(ack_num).after(start));
+            && self.cold.received_syn_data_start.is_some_and(|start| Seq(ack_num).after(start));
         let data_ack =
             self.unacked_segments != 0 || (received_syn_data_acked && !self.cold.syn_data_acked);
-        let push_at_end = self.send.push_at_end(offset, total);
-        let initial_burst = startup_room >= total as u32;
         let pacing_interval = self.config.pacing.map(|pacing| {
             Pacer::interval(
                 self.rtt.srtt().unwrap_or(self.rtt.rto()),
@@ -13649,45 +11797,22 @@ impl Connection {
                 self.config.timebase.units_per_second,
             )
         });
-
         Ok(FreshGroupPlanOutcome::Ready(FreshGroupPlan {
-            start: seq,
-            end,
-            offset,
-            payload_len: total,
-            wire_mss,
-            segments,
-            header_len,
-            header,
-            unsent: unsent - total,
-            tick,
-            tick_bytes,
-            timestamp: self.timestamps,
-            idle_before_send,
-            initial_burst,
-            pacing_interval,
-            data_ack,
-            received_syn_data_acked,
-            push_at_end,
-            ecn,
-            flags,
+            start: seq, end, offset, payload_len: total, wire_mss, segments, header_len, header,
+            unsent: unsent - total, tick, tick_bytes, timestamp: self.timestamps, idle_before_send,
+            initial_burst: startup_room >= total as u32, pacing_interval, data_ack,
+            received_syn_data_acked, push_at_end: self.send.push_at_end(offset, total), ecn, flags,
             window,
         }))
     }
 
-    // The smallest payload a fresh stream segment can carry: the MSS less
-    // the largest SACK option and any downward PMTU probe's lower bound.
     fn gso_min_wire_mss(&self, ts_len: usize, sack_max: usize) -> usize {
         let option_len = ts_len + sack_max;
         let ordinary_mss = if let Some(p) = self.cold.pmtud.as_ref().filter(|p| {
-            p.probe
-                .is_some_and(|probe| probe.size <= p.info.current_mtu)
+            p.probe.is_some_and(|probe| probe.size <= p.info.current_mtu)
         }) {
             self.mss.min(
-                p.info
-                    .search_low
-                    .saturating_sub(u32::from(self.ip_header_len) + 20 + ts_len as u32)
-                    .max(1) as usize,
+                p.info.search_low.saturating_sub(u32::from(self.ip_header_len) + 20 + ts_len as u32).max(1) as usize,
             )
         } else {
             self.mss
@@ -13697,14 +11822,10 @@ impl Connection {
             .min(self.path_payload_limit().saturating_sub(20 + option_len))
     }
 
-    // Control packets, probes and repairs all precede ordinary stream output.
     fn stream_output_only(&self) -> bool {
-        // Test the six adjacent flag bytes with two scalar comparisons.
         let syn_through_persist = u32::from_ne_bytes([
-            self.syn_pending as u8,
-            self.challenge_ack_pending as u8,
-            self.retx_pending as u8,
-            self.probe_pending as u8,
+            self.syn_pending as u8, self.challenge_ack_pending as u8,
+            self.retx_pending as u8, self.probe_pending as u8,
         ]);
         let keepalive_and_tlp =
             u16::from_ne_bytes([self.keepalive_pending as u8, self.tlp_pending as u8]);
@@ -13734,16 +11855,7 @@ impl Connection {
     ) -> Result<Option<SelectedOutput>, Error> {
         let mut selected = None;
         self.select_output_into::<STREAM, OFFERED, ACK_ONLY>(
-            pool,
-            now,
-            out,
-            packet_limit,
-            gather,
-            reserve,
-            gso,
-            shared,
-            offered,
-            &mut selected,
+            pool, now, out, packet_limit, gather, reserve, gso, shared, offered, &mut selected,
         )?;
         Ok(selected)
     }
@@ -13767,13 +11879,9 @@ impl Connection {
             && self.cold.local_resource.is_some_and(|r| r.retry_at.is_some()))
             || self.timestamp_ambiguous
         {
-            return Ok(()); // Owner must service the timer first.
+            return Ok(());
         }
-        let mode = OutputMode {
-            stream: STREAM,
-            offered: OFFERED,
-            ack_only: ACK_ONLY,
-        };
+        let mode = OutputMode { stream: STREAM, offered: OFFERED, ack_only: ACK_ONLY };
         if STREAM
             && OFFERED
             && !ACK_ONLY
@@ -13781,29 +11889,12 @@ impl Connection {
         {
             if reserve && shared.is_none() && let Some(offered_slot) = offered {
                 return self.commit_single_pushed_tail(
-                    pool,
-                    now,
-                    out,
-                    packet_limit,
-                    gather,
-                    offered_slot,
-                    selected,
-                    plan,
+                    pool, now, out, packet_limit, gather, offered_slot, selected, plan,
                 );
             }
             return self.commit_output(
-                mode,
-                pool,
-                now,
-                out,
-                packet_limit,
-                gather,
-                reserve,
-                shared,
-                offered,
-                selected,
-                plan,
-                PlanSource::SinglePushedTail,
+                mode, pool, now, out, packet_limit, gather, reserve, shared, offered, selected,
+                plan, PlanSource::SinglePushedTail,
             );
         }
         self.select_planned_output_into(
@@ -13811,8 +11902,6 @@ impl Connection {
         )
     }
 
-    // Tiny dedicated leaf for the common offered single-segment pushed tail.
-    // Keeps the 2,680-line general plan/commit path out of the hot TX icache.
     #[allow(clippy::too_many_arguments)]
     fn commit_single_pushed_tail(
         &mut self,
@@ -13825,37 +11914,22 @@ impl Connection {
         selected: &mut Option<SelectedOutput>,
         plan: OutputPlan,
     ) -> Result<(), Error> {
-        let count = plan.count;
-        let seq = plan.seq;
+        let (count, seq) = (plan.count, plan.seq);
         let offset = seq.distance_from(self.send_base) as usize;
-        let push_at_end = self.send.push_at_end(offset, count);
-        let option_len = plan.option_len;
-        let timestamp = plan.timestamp;
-        let timestamp_cost = count as u32;
-        if timestamp_cost > plan.timestamp_credit {
+        if count as u32 > plan.timestamp_credit {
             return Err(Error::TimestampBudgetExceeded);
         }
-        debug_assert!(20 + option_len + count <= self.path_payload_limit());
-        let header_len = 20 + option_len;
+        let header_len = 20 + plan.option_len;
         let total_len = header_len + count;
-        let required_out = if gather { total_len } else { header_len };
-        if total_len > packet_limit || out.len() < required_out {
+        debug_assert!(total_len <= self.path_payload_limit());
+        if total_len > packet_limit || out.len() < if gather { total_len } else { header_len } {
             return Err(Error::OutputTooSmall);
         }
-
         let mut flags = ACK | PSH;
+        if self.ecn_echo { flags |= ECE; }
+        if self.ecn_cwr_pending { flags |= CWR; }
         let ecn = if self.ecn_send() { 2 } else { 0 };
-        if self.ecn_echo {
-            flags |= ECE;
-        }
-        if self.ecn_cwr_pending {
-            flags |= CWR;
-        }
-        let window = if self.ack_nomem {
-            0
-        } else {
-            self.advertised_window(false)
-        };
+        let window = if self.ack_nomem { 0 } else { self.advertised_window(false) };
         let header = Header {
             source_port: (self.wire_ports >> 16) as u16,
             destination_port: self.wire_ports as u16,
@@ -13865,147 +11939,38 @@ impl Connection {
             window,
             urgent_pointer: 0,
         };
-
-        let partial = self.config.tcp_checksum_offload;
-        let slice = if partial && !gather {
-            Some(&[][..])
-        } else {
-            self.send.single_tx_slice(pool.arena(), offset, count)
-        };
-        let encoded = if let Some(slice) = slice {
-            wire::encode_stream_slice(
-                self.pseudo_header,
-                self.wire_ports,
-                header,
-                timestamp,
-                slice,
-                count,
-                out,
-                partial,
-                gather,
-            )
-        } else {
-            self.encode_stream_multi_parts(
-                pool.arena(),
-                offset,
-                count,
-                header,
-                timestamp,
-                out,
-                partial,
-                gather,
-            )
-        };
-        let written_len = encoded.map_err(|error| {
-            if error == wire::WireError::OutputTooSmall {
-                Error::OutputTooSmall
-            } else {
-                Error::Wire(error)
-            }
-        })?;
+        let written_len = self.encode_stream_tcp(
+            pool, offset, count, header, plan.timestamp, out, gather,
+        )?;
         *selected = Some(SelectedOutput {
-            total_len,
-            written_len,
-            payload_offset: offset,
-            payload_len: count,
+            total_len, written_len, payload_offset: offset, payload_len: count,
             keepalive_garbage: false,
         });
-
         if self.cold_tx_dirty {
             self.clear_cold_tx_state();
         }
         let received_syn_data_acked = self.has_syn_data
-            && self
-                .cold
-                .received_syn_data_start
-                .is_some_and(|start| Seq(header.acknowledgment).after(start));
+            && self.cold.received_syn_data_start.is_some_and(|start| Seq(header.acknowledgment).after(start));
         let data_ack =
             self.unacked_segments != 0 || (received_syn_data_acked && !self.cold.syn_data_acked);
         let end = seq.wrapping_add(count as u32);
         debug_assert!(
             seq.distance_from(self.snd_una) < self.snd_wnd
                 && end.distance_from(self.snd_una) <= self.snd_wnd
+                && self.rack.fresh_room() != 0
         );
-        debug_assert!(self.rack.fresh_room() != 0);
         *offered = Some(StreamRecord {
-            start: seq,
-            end,
-            unsent: 0,
-            data_ack,
-            window,
-            received_syn_data_acked,
+            start: seq, end, unsent: 0, data_ack, window, received_syn_data_acked,
         });
-        let start = self.acknowledged + u64::from(seq.distance_from(self.send_base));
-        let range = TxStreamRange {
-            start,
-            end: start + count as u64,
-        };
-        if self.tx_timestamps_active() && !self.cold.tx_timestamps.is_empty() {
-            self.cold.tx_timestamps.observe(
-                range,
-                TxTimestampStage::Scheduled,
-                TxTimestampSource::Software,
-                now,
-                TxTimestampClock::CallerTicks(self.config.timebase),
-            );
-        }
-        self.last_output_range = Some(range);
-        if self.iw_open {
-            if !self.cold.iw_started {
-                self.cold.iw_epoch = Some(IwEpoch {
-                    start: seq,
-                    end: seq,
-                    fresh_start: None,
-                    bytes: 0,
-                    open: true,
-                    lost: false,
-                });
-                self.cold.iw_started = true;
-            }
-            if let Some(epoch) = &mut self.cold.iw_epoch
-                && epoch.open
-            {
-                epoch.end = end;
-                epoch.bytes = epoch.bytes.saturating_add(count as u32);
-                epoch.fresh_start.get_or_insert(seq);
-                if epoch.lost && epoch.bytes > 4_096 {
-                    self.cold.iw_fallback = true;
-                }
-            } else {
-                self.iw_open = false;
-            }
-        }
-        if timestamp.is_some() {
-            self.timestamp_tick = plan.tick;
-            self.set_timestamp_bytes(plan.tick_bytes + timestamp_cost);
-            self.last_timestamp_sent_at = Some(now);
-        }
-        if !push_at_end {
-            self.send.collapse_push(pool, offset, count);
-            self.large_send_ring = self.send.entries_storage_bytes() > SEND_RING_RESERVE;
-        }
-        self.commit_checked_time(now);
-        self.last_output_ecn = ecn;
-        if flags & CWR != 0 {
-            self.ecn_cwr_pending = false;
-        }
-        self.refresh_work |= self.receive.commit_report();
-        self.syn_pending = false;
-        if end.after(self.snd_nxt) {
-            self.send_deadline = None;
-            self.snd_nxt = end;
-        }
-        if count < plan.wire_mss {
-            self.snd_sml = end;
-        }
-        self.send_deadline = None;
-        self.sws_deadline = None;
-        self.sws_override = false;
+        self.commit_fresh_stream_meta(
+            pool, now, seq, end, offset, count,
+            self.send.push_at_end(offset, count),
+            plan.timestamp.is_some(), plan.tick, plan.tick_bytes,
+            ecn, flags, false, count < plan.wire_mss,
+        );
         Ok(())
     }
 
-    // Keep the general plan and its commit together as a single non-generic
-    // cold slow path outside the single-segment offer.
     #[allow(clippy::too_many_arguments)]
     #[cold]
     #[inline(never)]
@@ -14023,47 +11988,18 @@ impl Connection {
         offered: Option<&mut Option<StreamRecord>>,
         selected: &mut Option<SelectedOutput>,
     ) -> Result<(), Error> {
-        let plan = self.plan_output(
-            mode,
-            now,
-            out.len(),
-            packet_limit,
-            reserve,
-            gso,
-            shared.is_some(),
-        );
+        let plan = self.plan_output(mode, now, out.len(), packet_limit, reserve, gso, shared.is_some());
         self.commit_output(
-            mode,
-            pool,
-            now,
-            out,
-            packet_limit,
-            gather,
-            reserve,
-            shared,
-            offered,
-            selected,
-            plan,
-            PlanSource::General,
+            mode, pool, now, out, packet_limit, gather, reserve, shared, offered, selected,
+            plan, PlanSource::General,
         )
     }
 
-    // The common offered stream segment, as Linux's tcp_write_xmit sends one
-    // from tcp_push_one: the established connection's whole unsent tail,
-    // one segment long, which both windows, the send space and a RACK entry
-    // admit and which no Nagle, CORK, urgent, ECN or record hold keeps back.
-    // It is the send head with the timestamp option alone, as plan_output
-    // plans it there; anything else is left to plan_output. The offered
-    // path already excludes control, repair, probe, recovery, SACK, PMTU,
-    // pacing and shutdown work.
     #[inline(always)]
     fn single_segment_plan(&self, now: Instant) -> Option<OutputPlan> {
         let offset = self.snd_nxt.distance_from(self.send_base) as usize;
         let unsent = self.send.len().saturating_sub(offset);
         let flight = self.flight();
-        // More than an MSS (bulk output) leaves at once; then Linux's
-        // tcp_nagle_test and tcp_cwnd_restart cases, CORK and an urgent or
-        // ECN hold; without a PUSH past the head, aggregation.
         if unsent == 0
             || unsent > self.mss
             || self.cork | self.more
@@ -14075,39 +12011,16 @@ impl Connection {
         {
             return None;
         }
-        let tick = self
-            .config
-            .timestamp_granularity
-            .tick_in(now, self.config.timebase);
+        let (tick, tick_bytes, timestamp_credit) = self.timestamp_credit_at(now, self.timestamps);
         let timestamp = self
             .timestamps
             .then(|| (self.timestamp_value_at(tick), self.ts_recent));
         let option_len = if timestamp.is_some() { 12 } else { 0 };
-        let tick_bytes = if tick == self.timestamp_tick {
-            self.timestamp_bytes
-        } else {
-            0
-        };
-        let timestamp_credit = if timestamp.is_some() {
-            self.config
-                .timestamp_bytes_per_tick
-                .saturating_sub(tick_bytes)
-        } else {
-            u32::MAX
-        };
-        let timestamp_limit = if timestamp_credit == 0 {
-            usize::MAX
-        } else {
-            timestamp_credit as usize
-        };
+        let timestamp_limit = if timestamp_credit == 0 { usize::MAX } else { timestamp_credit as usize };
         let payload_mss = self
             .mss
             .min(self.configured_path_payload_limit().saturating_sub(20 + option_len));
-        let wire_mss = if self.managed_path_active() && self.mss > 1 {
-            self.mss
-        } else {
-            payload_mss
-        };
+        let wire_mss = if self.managed_path_active() && self.mss > 1 { self.mss } else { payload_mss };
         let window = self.snd_wnd.min(self.congestion.cwnd());
         let allowance = if self.managed_path_active() {
             self.send_space().saturating_sub(offset)
@@ -14117,8 +12030,6 @@ impl Connection {
         let usable = (window.saturating_sub(flight) as usize)
             .min(allowance)
             .min(self.fresh_entry_room());
-        // Within the path's payload budget, which a managed MSS need not
-        // be: commit_output need not check the fit again.
         if unsent > payload_mss.min(timestamp_limit)
             || unsent > usable
             || self.send.record_len_within(offset, unsent) != unsent
@@ -14126,45 +12037,18 @@ impl Connection {
             return None;
         }
         Some(OutputPlan {
-            segmentation: None,
-            keepalive_garbage: false,
-            idle_before_send: false,
-            startup_room: 0,
-            reset: None,
-            challenge: false,
-            syn: false,
-            retransmit: false,
-            probe: false,
-            urgent_probe: false,
-            tlp: false,
-            keepalive: false,
             tick,
-            options: wire::Options {
-                timestamps: timestamp,
-                ..wire::Options::default()
-            },
+            options: wire::Options { timestamps: timestamp, ..wire::Options::default() },
             option_len,
-            sack_offer: false,
             timestamp,
-            response_syn: false,
-            fast_open_option: None,
-            sack_option_len: 0,
-            sack_first: None,
-            sack_limited: false,
             tick_bytes,
             timestamp_credit,
             wire_mss,
             repair_packet_mss: payload_mss.min(timestamp_limit),
-            // The segment that fills the window takes PSH.
             burst_push: flight.saturating_add(unsent as u32) == window,
-            sack_segment: None,
             seq: self.snd_nxt,
-            flags: ACK,
             count: unsent,
-            pmtu_probe: None,
-            new_fin: false,
-            retransmitted: false,
-            ptb_repair: false,
+            ..OutputPlan::default()
         })
     }
 
@@ -14188,8 +12072,6 @@ impl Connection {
         }
     }
 
-    // Chooses everything the next output will be; commit_output encodes it
-    // and commits its effects.
     #[allow(clippy::too_many_arguments)]
     #[cold]
     #[inline(never)]
@@ -14232,23 +12114,15 @@ impl Connection {
         let mut keepalive_garbage = false;
         let mut idle_before_send = false;
         let mut startup_room = 0;
-        // Plan entirely before encode. Even timer/clock/accounting changes
-        // are committed only once the adapter has sufficient output space.
         let reset = if STREAM { None } else { self.pending_rst };
         let challenge = !STREAM && reset.is_none() && self.challenge_ack_pending;
         let syn = !STREAM && reset.is_none() && !challenge && self.syn_pending;
         let live = STREAM || self.synchronized() && !challenge;
         let early_response = !STREAM && self.early_response_eligible() && !challenge;
-        // Control and due protocol probes bypass pacing: SYN/RST/challenge,
-        // pure ACK/FIN, RTO head retry outside PRR, TLP, persist and keepalive.
-        // Actual stream data on bypasses still schedules spacing (keepalive's
-        // garbage octet is not stream data). Fast recovery retries do not
-        // bypass. Selection/admission below remains the sole authority to send.
         let pacing_blocked = if OFFERED {
             debug_assert!(!self.pacing_enabled());
             false
         } else if self.config.pacing.is_some() {
-            // A saturated deadline still blocks at Instant::MAX.
             self.general_pacing_deadline(now).is_some()
         } else {
             self.pacing_enabled() && self.cold.pacing_deadline.is_some_and(|deadline| now < deadline)
@@ -14262,10 +12136,6 @@ impl Connection {
             && self.retx_pending
             && self.flight() != 0;
         let probe = !STREAM && reset.is_none() && !syn && live && self.probe_pending;
-        // An old-sequence control elicits a window reply, but cannot deliver
-        // a new urgent pointer. First notify URG at the acceptable sequence;
-        // the unchanged probe obligation then emits the old-sequence control.
-        // Compare the encodable pointer edge so long urgent runs stay bounded.
         let urgent_probe = probe
             && self.flight() == 0
             && self.snd_up.is_some_and(|end| {
@@ -14292,14 +12162,10 @@ impl Connection {
         //= https://www.rfc-editor.org/rfc/rfc9293#section-3.7.1
         //# where MMS_R is the maximum size for a transport-layer message that
         //# can be received (and reassembled at the IP layer) (MUST-67).
-        // The timestamp clock's tick at `now`: TSval, this tick's TS-bearing
-        // credit and its commit all read it, so it is divided out once.
         let tick = self
             .config
             .timestamp_granularity
             .tick_in(now, self.config.timebase);
-        // The option set, sized here as it is chosen and written once, by
-        // `wire::write_options`, as every rebuild of the segment writes it.
         let mut options = wire::Options {
             mss: syn.then(|| self.receive_mss()),
             ..wire::Options::default()
@@ -14396,7 +12262,6 @@ impl Connection {
         if let Some((value, echo)) =
             timestamp.filter(|_| reset.is_none() || self.path_payload_limit() >= 32)
         {
-            // SACK-permitted replaces timestamp padding on SYN, as in Linux.
             options.timestamps = Some((value, echo));
             options.sack_permitted = sack_offer;
             option_len += 12;
@@ -14454,8 +12319,6 @@ impl Connection {
         //= https://www.rfc-editor.org/rfc/rfc7413#section-4.2.2
         //= reason=Supplied cookies use the existing first-SYN-only data/option selection; actual timer retry drops both and preserves service failure evidence.
         //# To deal with network or servers dropping SYN packets with payload or unknown options, when the SYN timer fires, the client SHOULD retransmit a SYN packet without data and Fast Open options.
-        // Original Length 0 below is interpreted using verified erratum 4239:
-        // the empty request emitted here has Length 2, never Length 0.
         //= https://www.rfc-editor.org/rfc/rfc7413#section-3
         //# 1. The client sends a SYN with a Fast Open option with an empty cookie field to request a cookie.
         //= https://www.rfc-editor.org/rfc/rfc7413#section-3
@@ -14506,9 +12369,6 @@ impl Connection {
         let mut sack_option_len = 0;
         let mut sack_first = None;
         let mut sack_limited = false;
-        // With no out-of-order data and no duplicate to report every budget
-        // yields no block, so the option is neither sized nor built, as
-        // Linux tcp_established_options adds SACK only for eff_sacks != 0.
         if !STREAM
             && reset.is_none()
             && !syn
@@ -14522,8 +12382,6 @@ impl Connection {
             );
             let available = (40 - option_len)
                 .min((self.path_payload_limit()).saturating_sub(20 + option_len + control_payload))
-                // Pure ACK options are independent of MSS. Once reported, limit
-                // piggybacked SACKs to leave room for data on the next poll.
                 .min(if self.ack_pending && !self.cold.sack_data_turn {
                     40
                 } else {
@@ -14535,7 +12393,6 @@ impl Connection {
             let blocks = self.receive.sack_blocks(max_blocks);
             let n = blocks.iter().flatten().count();
             let full_max_blocks = full_available.saturating_sub(4) / 8;
-            // Reuse matching budgets; DSACK can change with the slot count.
             sack_limited = max_blocks != full_max_blocks
                 && self
                     .receive
@@ -14551,23 +12408,10 @@ impl Connection {
                 option_len += sack_option_len;
             }
         }
-        let tick_bytes = if tick == self.timestamp_tick {
-            self.timestamp_bytes
-        } else {
-            0
-        };
-        let timestamp_credit = if timestamp.is_some() {
-            self.config
-                .timestamp_bytes_per_tick
-                .saturating_sub(tick_bytes)
-        } else {
-            u32::MAX
-        };
-        // New data accompanying an upward probe retains the current MSS.
-        // Repair copies use the smaller search floor so a failed large
-        // probe can still be delivered and classified.
+        let (tick, tick_bytes, timestamp_credit) = self.timestamp_credit_at(now, timestamp.is_some());
         let repair_mss = self
-            .cold.pmtud
+            .cold
+            .pmtud
             .as_ref()
             .filter(|p| p.probe.is_some())
             .map_or(self.mss, |p| {
@@ -14575,21 +12419,12 @@ impl Connection {
                     p.info
                         .search_low
                         .saturating_sub(
-                            u32::from(self.ip_header_len)
-                                + 20
-                                + (option_len - sack_option_len) as u32,
+                            u32::from(self.ip_header_len) + 20 + (option_len - sack_option_len) as u32,
                         )
                         .max(1) as usize,
                 )
             });
-        // Shared output writes only headers, but the caller's complete-packet
-        // capacity still bounds the selected wire span. No header-only encoder
-        // error may silently bypass a backend's packet-size bound.
-        let output_limit = if shared {
-            out_len.min(packet_limit)
-        } else {
-            usize::MAX
-        };
+        let output_limit = if shared { out_len.min(packet_limit) } else { usize::MAX };
         let payload_mss = |mss: usize| {
             mss.saturating_sub(sack_option_len).min(
                 self.path_payload_limit()
@@ -14597,44 +12432,29 @@ impl Connection {
                     .saturating_sub(20 + option_len),
             )
         };
-        // A probe below the current estimate is validating an uncertain
-        // baseline: keep its surrounding packets at the safe lower bound.
-        // Larger ordinary packets could otherwise invalidate an isolated
-        // probe-loss inference. Upward probes need no such reduction.
-        let ordinary_mss = if self.cold.pmtud.as_ref().is_some_and(|p| {
-            p.probe
-                .is_some_and(|probe| probe.size <= p.info.current_mtu)
-        }) {
+        let ordinary_mss = if self
+            .cold
+            .pmtud
+            .as_ref()
+            .is_some_and(|p| p.probe.is_some_and(|probe| probe.size <= p.info.current_mtu))
+        {
             repair_mss
         } else {
             self.mss
         };
-        // A managed socket intersects its negotiated MSS with the complete
-        // path budget at SYN and on every change. The option-free or
-        // timestamp-only stream header is the one used for that calculation.
-        // A one-byte MSS can also represent a path whose residual budget
-        // rounded up to the minimum, so compute its actual available space.
         let wire_mss = if STREAM && self.cold.managed_path.is_some() && self.mss > 1 {
             debug_assert_eq!(self.mss, payload_mss(ordinary_mss));
             self.mss
         } else {
             payload_mss(ordinary_mss)
         };
-        // With zero credit, retain a plan so the transactional gate reports
-        // exhaustion instead of consuming the pending output obligation.
-        let timestamp_limit = if timestamp_credit == 0 {
-            usize::MAX
-        } else {
-            timestamp_credit as usize
-        };
+        let timestamp_limit = if timestamp_credit == 0 { usize::MAX } else { timestamp_credit as usize };
         let packet_mss = wire_mss.min(timestamp_limit);
         let repair_packet_mss = payload_mss(repair_mss).min(timestamp_limit);
         let mut burst_push = false;
         //= https://www.rfc-editor.org/rfc/rfc5681#section-4.3
         //= reason=Exact receiver-driven wire observations in half_flight_segment_output_observations: ten originals at SMSS1/13/128; NewReno emits one full-SMSS retry in each of the first two recovery RTTs; non-RACK/non-PRR SACK without duplex SACK output emits five full-SMSS retries. With an out-of-order duplex byte requiring a 12-byte outgoing SACK option, fixed path budget33/SMSS13 emits 53 one-byte retries in one poll burst before any retry RTT completes; budget148/SMSS128 emits nine packets (116-byte prefixes and 12-byte suffixes), while holes remain. RFC6675 section5(C) byte gating (cwnd-pipe>=SMSS) and actual-byte pipe increments prescribe these admissions but do not prove RFC5681 section4.3 literal half-flight packet count. Retain the concrete packetization/algorithm applicability gap: no compliant packet-count limiter is specified by the selected RFC6675 algorithm, and RFC8985 section9.3 does not waive congestion control. Do not infer a strict PRR defect: zero-entry credit and zero-window epoch cancellation are already fixed; historical initial-credit/uncounted-persist compatibility was removed. General small-flight/lost-copy multi-RTT packet-count proof remains unestablished.
         //# Second, until all lost segments in the window of data in question are repaired, the number of segments transmitted in each RTT MUST be no more than half the number of outstanding segments when the loss was detected.
-        // Partial evidence: byte credit and packet clipping at recovery admission;
-        // the existing wire witness demonstrates the literal packet-count gap.
         let mut sack_segment = None;
         if !STREAM
             && reset.is_none()
@@ -14658,10 +12478,6 @@ impl Connection {
                         .map(|(left, right)| (left, right, false, recovery.entry_pending));
                 }
             } else if recovery.entry_pending {
-                // SACK is advisory: RFC 6675 entry starts at HighACK+1.
-                // PRR replaces congestion control, not this selection:
-                // strict credit can clip the retransmission below SMSS.
-                // RACK uses RFC 8985 section 9.2 modified recovery instead.
                 let range = self.data_high().after(self.snd_una).then_some((
                     self.snd_una,
                     self.snd_una.wrapping_add(
@@ -14677,8 +12493,6 @@ impl Connection {
                 //= https://www.rfc-editor.org/rfc/rfc6675#section-4
                 //= reason=Negotiated non-RACK/non-PRR SACK; full-budget and piggybacked-SACK regressions exercise lost/new/speculative/rescue priority. IsLost uses SMSS independently of output clipping; markers commit only after encoding.
                 //# NextSeg () MUST return the sequence number range of the next segment that is to be transmitted, per the following rules:
-                // RFC 6675 NextSeg: lost hole, new data, speculative hole,
-                // then one tail rescue. New data is selected by the live branch.
                 let lost = self.next_seg_hole(recovery.high_rxt, self.mss as u32, true);
                 let unsent = self.send.len() > self.snd_nxt.distance_from(self.send_base) as usize;
                 let new_allowed = unsent
@@ -14706,8 +12520,6 @@ impl Connection {
                                 );
                                 (self.send_base.wrapping_add(offset as u32), right)
                             })
-                            // A clipped rescue would not contain the highest
-                            // outstanding byte but would consume RescueRxt.
                             .filter(|&(left, right)| {
                                 self.retry_limit(left, right.distance_from(left))
                                     == right.distance_from(left)
@@ -14717,8 +12529,6 @@ impl Connection {
                 }
             }
         }
-        // No-SACK PRR uses the same byte loss ledger for short-retry suffixes,
-        // without enabling SACK's speculative/rescue selection.
         if !STREAM
             && reset.is_none()
             && !syn
@@ -14735,9 +12545,6 @@ impl Connection {
                 .lowest_lost(repair_packet_mss as u32)
                 .map(|(left, right)| (left, right, false, false));
         }
-        // RFC 6675 §5.1 recommends filling the newly reported holes after an
-        // RTO, but forbids starting another recovery phase before its boundary
-        // is covered. The initial RTO retransmission still ignores all SACKs.
         let post_rto_segment = if !STREAM
             && reset.is_none()
             && !syn
@@ -14750,10 +12557,6 @@ impl Connection {
             && self.congestion.cwnd().saturating_sub(self.post_rto_pipe())
                 >= (self.mss as u32).min(self.congestion.cwnd())
         {
-            // A timeout whose black-hole reset raised the MSS keeps cwnd
-            // below one SMSS (limit_loss_window). Then the whole free window
-            // is the repair segment: waiting for a full SMSS of credit would
-            // leave go-back-N repair to another RTO.
             let credit = self.congestion.cwnd().saturating_sub(self.post_rto_pipe());
             let repair_packet_mss = if self.congestion.cwnd() < self.mss as u32 {
                 repair_packet_mss.min(credit as usize)
@@ -14763,10 +12566,6 @@ impl Connection {
             if self.rack_enabled() {
                 self.rack.lowest_lost(repair_packet_mss as u32)
             } else if !self.sack_recovery_enabled() || self.scoreboard.is_empty() {
-                // Without SACKed data above SND.UNA no hole is reported and
-                // every byte below the timeout's boundary is unacknowledged:
-                // resend it in order under slow start, as without SACK,
-                // instead of one segment per backed-off RTO.
                 let left = if high_rxt.after(self.snd_una) {
                     high_rxt
                 } else {
@@ -14787,8 +12586,6 @@ impl Connection {
         } else {
             None
         };
-        // Exact-range PTB repair: ahead of fresh data, behind control work and
-        // due ordinary recovery (RTO/NewReno head, SACK/RACK, post-RTO, TFO).
         let ptb_segment = if !STREAM
             && reset.is_none()
             && !syn
@@ -14825,8 +12622,6 @@ impl Connection {
                     || self.cold.fast_open_client_policy
                         == crate::FastOpenClientPolicy::ApplicationProtected)
             {
-                // fast_open_initial already fits the MSS SYN data was
-                // admitted for, less the whole option budget.
                 let limit = self
                     .cold.fast_open_initial
                     .min(packet_mss)
@@ -14851,7 +12646,6 @@ impl Connection {
             //= https://www.rfc-editor.org/rfc/rfc5961#section-4.2
             //= reason=Dedicated challenge output precedes sender work; SEQ=SND.NXT, ACK=RCV.NXT, no payload/FIN/RST/URG. Negotiated TS and ECE feedback remain; successful encode alone consumes the obligation. Missing-TS SYN challenge selection remains a separate TODO.
             //# <SEQ=SND.NXT><ACK=RCV.NXT><CTL=ACK>
-            // Pure ACK at SND.NXT, ahead of all stream/recovery/probe work.
         } else if let Some((left, right)) =
             post_rto_segment.or(sack_segment.map(|(left, right, _, _)| (left, right)))
         {
@@ -14884,7 +12678,6 @@ impl Connection {
             //= reason=Fresh-data branch saturates latest-window credit after flight subtraction; no new data after shrinking below flight; retransmit policy never sends unsent tail.
             //# 3)  The initial transmission MUST be within the window announced by
             //# the most recent <ACK>.
-            // New data needs fresh send space too; otherwise probe the tail.
             let credit = (self.snd_wnd.saturating_sub(self.flight()) as usize)
                 .min(self.fresh_send_allowance())
                 .min(self.fresh_entry_room());
@@ -14893,9 +12686,6 @@ impl Connection {
             } else if let Some(fin) = self.cold.fin_sequence.filter(|&fin| {
                 fin.at_or_after(self.snd_una) && (self.cold.fin_standalone || fin == self.snd_una)
             }) {
-                // RFC8985 section7.3 selects the highest-sequence *segment*,
-                // including a standalone FIN (RFC9293 section3.4). Keep FIN
-                // out of the payload ledger and require peer-window room.
                 if fin.distance_from(self.snd_una) < self.snd_wnd {
                     seq = fin;
                     flags |= FIN;
@@ -14919,9 +12709,6 @@ impl Connection {
             let (start, end) = self.fast_open_retry.unwrap();
             seq = start;
             let limit = end.distance_from(start) as usize;
-            // The SYN flight may exceed the newly negotiated cwnd. Bound the
-            // repair cursor relative to UNA, not the entire original flight:
-            // subtracting that flight would prevent even the first repair.
             let mut credit = self
                 .snd_wnd
                 .min(self.congestion.cwnd())
@@ -14937,12 +12724,6 @@ impl Connection {
             );
             retransmitted = count != 0;
         } else if probe && self.flight() == 0 {
-            // Empty-flight window discovery must not create an unacknowledged
-            // stream byte. An old-sequence ACK elicits the peer's current ACK
-            // and window, without advancing NXT or entering the loss ledger.
-            // This selects Linux-style control probing rather than RFC9293
-            // section3.8.6.1's data-octet description; ordinary outstanding
-            // data below retains its actual retransmission and RTO history.
             seq = if urgent_probe {
                 self.snd_una
             } else {
@@ -14965,12 +12746,10 @@ impl Connection {
                 //# retransmit old data beyond SND.UNA+SND.WND (MAY-7), but SHOULD NOT
                 //# time out the connection if data beyond the right window edge is not
                 //# acknowledged (SHLD-17).
-                // Scope: Scaled retry limits cannot be overridden by configuration.
                 //= https://www.rfc-editor.org/rfc/rfc7323#section-2.4
                 //= reason=Subsequent scaled retries clip to the current window unless original-valid sub-scale permission applies. retransmit_beyond_window applies only without scaling; missing scaled metadata falls back to the current window.
                 //# 5)  Subsequent retransmissions MAY only be sent if they are within
                 //# the window announced by the most recent <ACK>.
-                // Scope: Capacity-backed original identity and per-coverage successful retries implement first/sub-scale permission; normal retries share pure planning and post-encode commit, with persist separate.
                 //= https://www.rfc-editor.org/rfc/rfc7323#section-2.4
                 //= reason=Capacity-backed original identity and per-coverage successful retries implement first/sub-scale permission; all normal retry paths share pure planning and post-encode commit, while zero-window persist is separate.
                 //# 4)  On first retransmission, or if the sequence number is out of
@@ -15094,9 +12873,6 @@ impl Connection {
             let usable = if STREAM {
                 self.snd_wnd.min(cwnd).saturating_sub(self.flight()) as usize
             } else if early_response {
-                // RFC6928 section2 explicitly covers data during the handshake.
-                // Honor the endpoint-selected IW policy, including path fallback;
-                // current cwnd still bounds loss/retry reductions independently.
                 let initial = self.initial_window();
                 self.snd_wnd
                     .saturating_sub(self.flight())
@@ -15154,22 +12930,13 @@ impl Connection {
             //# However, a TCP implementation SHOULD send a maximum-sized segment
             //# whenever possible (SHLD-28) to improve performance (see Section
             //# 3.8.6.2.1).
-            // Plan FIN admission before Nagle so an admissible final short
-            // payload can close immediately, as in Linux's final-FIN exemption.
-            // FIN occupies sequence space, not data space (RFC 9293
-            // section 3.4). RFC 5681 section 2 and RFC 9937 section 3
-            // constrain data: a standalone FIN need not wait for cwnd.
-            // Keep peer-window admission and the existing PRR gate.
             let fin_admissible = !STREAM
                 && self.shutdown
                 && self.cold.fin_sequence.is_none()
                 && self.snd_wnd.saturating_sub(self.flight()) as usize > unsent
                 && (usable > unsent || unsent == 0 && self.prr.is_none())
                 && matches!(self.state, State::Established | State::CloseWait);
-            // FIN consumes no send space; payload, probes and GSO totals do.
             let allowance = if STREAM && self.cold.managed_path.is_some() {
-                // All selected sequence space is stream payload. The send
-                // head's offset already counts exactly the outstanding bytes.
                 debug_assert_eq!(self.data_flight() as usize, offset);
                 self.send_space().saturating_sub(offset)
             } else {
@@ -15178,21 +12945,13 @@ impl Connection {
             let usable = usable.min(allowance).min(self.fresh_entry_room());
             //= https://www.rfc-editor.org/rfc/rfc4821#section-7.4
             //# It has no outstanding probes or losses.
-            // Leading/trailing retransmissions are tracked through cumulative
-            // delivery, so an isolated loss is never inferred prematurely.
             //= https://www.rfc-editor.org/rfc/rfc4821#section-7.4
             //# Before sending a probe, the flow MUST meet at least the following conditions:
             //= https://www.rfc-editor.org/rfc/rfc4821#section-7.4
             //# o It has no outstanding probes or losses.
-            // The administrative target (armed once per administrative value)
-            // passes every existing admission condition; when it does not
-            // leave, the blocking precondition is recorded.
             let discovery = if STREAM { None } else { self.cold.pmtud.as_ref() };
             let admin_target = discovery.and_then(|p| p.administrative_target());
             let mut admin_deferral = None;
-            // A probe needs its payload and three trailing segments. When
-            // the queue or window cannot hold the trailing data, only an
-            // administrative search has a deferral reason to record.
             let trailing = self.mss.checked_mul(3);
             let probe_room = trailing.is_some_and(|n| usable.min(unsent) > n);
             let discovery = discovery.filter(|_| admin_target.is_some() || probe_room);
@@ -15239,10 +12998,7 @@ impl Connection {
                     && !self.cork
                     && !self.more
             });
-            // The targeted size is clipped (not dropped) by transport bounds:
-            // peer and user MSS, the configured payload limit, allocation.
             let candidate = candidate.and_then(|size| {
-                // Pmtud::target yields the armed administrative target first.
                 let targeted = admin_target.is_some()
                     && self.cold.pmtud.as_ref().and_then(|p| p.target()) == Some(size);
                 if !targeted {
@@ -15355,8 +13111,6 @@ impl Connection {
                 .cork_flush
                 .filter(|&end| end.after(self.snd_nxt))
                 .map_or(0, |end| end.distance_from(self.snd_nxt) as usize);
-            // Linux's non-tail EOR buffers can be emitted independently. This
-            // local coalescing constraint does not expose TCP record framing.
             let complete_record = record < unsent && count == record;
             let flushing = flush_credit != 0 || complete_record;
             let urgent = self.snd_up.is_some_and(|end| end.after(seq));
@@ -15369,24 +13123,12 @@ impl Connection {
                 //# algorithm and delayed acknowledgments, some implementations use minor
                 //# variations of the Nagle algorithm, such as the one described in
                 //# Appendix A.3.
-                // Minshall's variant, as Linux's tcp_nagle_check: a short
-                // segment waits only while an earlier short one is unacked,
-                // so a short tail after full segments leaves at once.
                 let final_fin =
                     fin_admissible && count == unsent && (count as u32) < timestamp_credit;
                 let nagle = !flushing && !final_fin && self.nagle && self.minshall_check();
                 //= https://www.rfc-editor.org/rfc/rfc9293#section-3.8.6.2.1
                 //# A TCP implementation MUST include a SWS avoidance algorithm in the
                 //# sender (MUST-38).
-                // A managed C below one segment is the largest payload this
-                // connection can ever send: a segment it alone shortens is
-                // not held, since waiting cannot enlarge it.
-                // A push (flush credit) does not lift it: RFC 9293 sends a
-                // pushed short segment early only when it takes all queued
-                // data (count == largest) or on the override timeout, and
-                // Linux's tcp_snd_wnd_test holds the window-clipped piece of
-                // a larger skb whatever the push (TCP_NAGLE_PUSH lifts only
-                // Nagle). A blocked write pushes on every wait.
                 let sws = !descriptor_limited
                     && !self.sws_override
                     && count < record
@@ -15404,8 +13146,6 @@ impl Connection {
                     count = 0;
                 }
             }
-            // Timestamp/credit clipping does not turn a partial frame into
-            // a full-MSS exception to CORK.
             if count < wire_mss
                 && (self.cork || self.more)
                 && !self.shutdown
@@ -15417,39 +13157,11 @@ impl Connection {
             if self.ecn_pause.is_some_and(|deadline| now < deadline) {
                 count = 0;
             }
-            // Startup retains the window-exhaustion flush boundary: ACK
-            // progress is needed to release the next flight. After congestion
-            // reduction, a singleton is not an extra aggregation group; avoid
-            // forcing its flush unless the application requested PUSH.
             let startup_flush = self.prr.is_none()
                 && !self.congestion.in_recovery()
                 && self.congestion.ecn_prr_end().is_none()
                 && cwnd < self.congestion.ssthresh();
-            // Extend only an already-admissible full-sized fresh segment.
-            // Recovery (PRR's packets, RFC 6675 pipe, RACK losses) admits new
-            // data from a credit each segment consumes, and sending new data
-            // marks no loss for a repair to take first, so a group within the
-            // credit is what scalar selection sends: Linux likewise sends TSO
-            // skbs within PRR's quota. Repairs retain their separate, immutable
-            // reservation/undo policy.
-            // Keep protocol scratch/MTU unchanged: only the first segment is
-            // encoded here; separately reserved storage retains the whole range.
-            // TX timestamp requests stay with their target bytes. Scheduled
-            // is recorded at this selection over the whole range, as for its
-            // segments selected one by one now, and Acknowledged by the ACK
-            // covering the target. A Transmit phase is completed by the
-            // backend for the packet whose token names its target, and the
-            // aggregate interface carries none (Linux's tcp_gso_tstamp moves
-            // the request to the one segment holding the byte instead), so
-            // a group ends before that segment, which leaves scalar.
-            let position = self.acknowledged + offset as u64;
-            let stamp_room = match self.cold.tx_timestamps.pending_transmit_from(position) {
-                Some(target) => {
-                    let before = usize::try_from(target - position).unwrap_or(usize::MAX);
-                    before / wire_mss.max(1) * wire_mss
-                }
-                None => usize::MAX,
-            };
+            let stamp_room = self.stamp_room_from(offset, wire_mss);
             let group_eligible = !STREAM
                 && count == wire_mss
                 && count != 0
@@ -15468,122 +13180,22 @@ impl Connection {
                 //= https://www.rfc-editor.org/rfc/rfc2883#section-4
                 //# (2) Each duplicate contiguous sequence of data received is reported
                 //# in at most one D-SACK block.
-                // Every segment of a range repeats its options, as Linux TSO
-                // repeats the skb's: ordinary SACK blocks may repeat, a
-                // D-SACK block may not.
                 && (sack_option_len == 0 || !self.receive.dsack_pending())
                 && gso.is_some();
-            if group_eligible {
-                let limits = gso.unwrap();
+            if let Some(limits) = gso.filter(|_| group_eligible) {
                 let bounded = unsent
                     .min(usable)
                     .min(timestamp_credit as usize)
                     .min(limits.max_bytes)
                     .min(stamp_room);
-                let group_limit = if let Some(pacing) = self.config.pacing {
-                    self.paced_gso_segment_cap(pacing, cwnd, wire_mss)
-                } else if self.config.output_group_flush {
-                    // Aim for at most 1ms of estimated send work per group.
-                    // Rate estimation sizes batches even when pacing is off;
-                    // it never marks this flight as paced or grants credit.
-                    // Two full segments are the minimum useful aggregation,
-                    // not an instruction to put PSH on every second packet.
-                    let rtt_us = self
-                        .config
-                        .timebase
-                        .us_from_ticks(self.rtt.srtt().unwrap_or(self.rtt.rto()))
-                        .max(1);
-                    let gain = if cwnd < self.congestion.ssthresh() {
-                        200u128
-                    } else {
-                        120
-                    };
-                    let bytes = u128::from(cwnd.max(self.data_flight())) * gain * 1000
-                        / (u128::from(rtt_us) * 100);
-                    let target = usize::try_from(bytes / wire_mss as u128)
-                        .unwrap_or(usize::MAX)
-                        .max(2);
-                    target.min((cwnd as usize / wire_mss / 2).max(1))
-                } else {
-                    limits.max_segments
-                };
-                let record = self.send.record_len_within(offset, bounded);
-                // Each segment of the group becomes its own ledger entry.
-                // PRR's credit is packets: one per segment, whatever SMSS
-                // its byte form allows past option space.
-                let limit = limits
-                    .max_segments
-                    .min(group_limit)
+                let limit = self
+                    .gso_segment_cap(cwnd, wire_mss, limits.max_segments)
                     .min(self.rack.fresh_room())
                     .min(self.prr.map_or(usize::MAX, |prr| prr.credit() as usize));
-                let full = (record / wire_mss).min(limit);
-                // A short last segment ends the group, as it may end a Linux
-                // TSO skb (tcp_mss_split_point), exactly when scalar selection
-                // sends it right after the full ones, which it sees in flight:
-                // it completes a record, or it ends the queue and neither
-                // Nagle, aggregation nor CORK holds it (SWS cannot: it is all
-                // there is). A window- or credit-clipped remainder stays.
-                // The group's full segments leave Minshall's test as it was,
-                // as in Linux's tcp_mss_split_point.
-                let tail = record - full * wire_mss;
-                let sent = full * wire_mss;
-                let flush = flush_credit > sent;
-                let tail_fin = fin_admissible && ((sent + tail) as u32) < timestamp_credit;
-                // SACK-based recovery admits a segment only with a full
-                // SMSS of credit left (RFC 6675 section 5, rule C).
-                let credit_left = !(self.sack_recovery.is_some()
-                    || self.sack_post_rto.is_some()
-                    || self.limited_pending)
-                    || usable.saturating_sub(sent) >= self.mss;
-                let tail_sendable = credit_left
-                    && (record < bounded
-                        || record == unsent
-                            && !(self.nagle
-                                && !flush
-                                && !tail_fin
-                                && self.minshall_check())
-                            && (flush
-                                || self.shutdown
-                                || self.sws_override
-                                || self.send.pushed(offset + sent, tail))
-                            && (!(self.cork || self.more)
-                                || self.shutdown
-                                || flush_credit.saturating_sub(sent) >= tail));
-                let tail = if full == record / wire_mss && full < limit && tail_sendable {
-                    tail
-                } else {
-                    0
-                };
-                let mut segments = full + usize::from(tail != 0);
-                let mut total = sent + tail;
-                // Scalar selection pushes the segment that fills the window
-                // or cwnd (burst_push below). PRR admits by its own credit, so
-                // that edge can fall inside the group, which then ends there.
-                let edge = (self.snd_wnd.min(cwnd).saturating_sub(self.flight())) as usize;
-                if (!self.config.output_group_flush || startup_flush)
-                    && edge < total
-                    && edge >= wire_mss
-                    && edge.is_multiple_of(wire_mss)
-                    && self
-                        .send
-                        .pushed(offset + edge - wire_mss, unsent - edge + wire_mss)
-                {
-                    segments = edge / wire_mss;
-                    total = edge;
-                }
-                // A PUSH in an intermediate physical segment must not migrate:
-                // the group ends with the first segment holding one, which
-                // takes PSH as its last segment, where scalar selection puts
-                // it (application_push below). The rest are selected after it.
-                if segments >= 2
-                    && let Some(first) =
-                        self.send
-                            .first_pushed_segment(offset, wire_mss, segments - 1)
-                {
-                    segments = first + 1;
-                    total = segments * wire_mss;
-                }
-                if segments >= 2 {
+                if let Some((_, total)) = self.plan_gso_range(
+                    offset, unsent, usable, wire_mss, cwnd, limit, bounded, flush_credit,
+                    fin_admissible, timestamp_credit, startup_flush, true,
+                ) {
                     debug_assert!(self.may_segment_gso());
                     count = total;
                     segmentation = Some(crate::TransmitSegmentation {
@@ -15652,8 +13264,6 @@ impl Connection {
         }
     }
 
-    // Encodes a planned output and, once it is encoded, commits it: the
-    // one commit every selection shares.
     #[allow(clippy::too_many_arguments)]
     #[cold]
     #[inline(never)]
@@ -15717,8 +13327,6 @@ impl Connection {
             retransmitted,
             ptb_repair,
         } = plan;
-        // A data turn blocked by cwnd/window/SWS is still a full-report ACK,
-        // never a budget-reduced empty packet that can perpetuate ACK work.
         if count == 0 && sack_limited && self.ack_pending {
             option_len -= sack_option_len;
             let available =
@@ -15731,8 +13339,6 @@ impl Connection {
             option_len += sack_option_len;
             sack_limited = false;
         }
-        // Data can fill the tick without room for FIN. Commit the data now and
-        // leave FIN queued (or outstanding on retransmission) for another tick.
         if flags & FIN != 0 && count != 0 && count as u32 >= timestamp_credit {
             flags &= !FIN;
             new_fin = false;
@@ -15756,8 +13362,6 @@ impl Connection {
             let offset = seq.distance_from(self.send_base) as usize;
             let end = seq.wrapping_add(count as u32);
             let queued_end = self.send_base.wrapping_add(self.send.len() as u32);
-            // Flush the final multi-segment recovery burst, analogous to Linux's
-            // GSO PUSH policy. Single-segment repairs retain their original marks.
             burst_push = self.scoreboard.unsacked_bytes(end, queued_end) == 0
                 && self.send.push_after(offset);
         }
@@ -15765,8 +13369,6 @@ impl Connection {
             .wrapping_add(u32::from(syn))
             .distance_from(self.send_base) as usize;
         let push_at_end = !keepalive && self.send.push_at_end(offset, count);
-        // A mark anywhere in the selected tail sets PSH. Its exact position
-        // still determines whether to collapse marks after a successful encode.
         let application_push = pushed_tail
             || push_at_end
             || count != 0 && !keepalive && self.send.pushed(offset, count);
@@ -15792,12 +13394,10 @@ impl Connection {
         {
             return Ok(());
         }
-        // Stream output is selected in ESTABLISHED alone.
         if !STREAM && self.state == State::Closed && reset.is_none() {
             return Ok(());
         }
         let mut urgent_pointer = 0;
-        // Single-tail selection already excluded an urgent endpoint.
         if !pushed_tail
             && !challenge
             && reset.is_none()
@@ -15831,8 +13431,6 @@ impl Connection {
             && !probe
             && !keepalive
             && count != 0;
-        // Only actual stream output can restart an idle data flight. An
-        // empty window probe preserves idle age and deferred ECN feedback.
         let idle_restart = !keepalive
             && count != 0
             && if STREAM {
@@ -15847,34 +13445,28 @@ impl Connection {
         //# of the CE codepoint, an ECT codepoint MUST NOT be set in a packet
         //# unless the loss of that packet in the network would be detected by
         //# the end nodes and interpreted as an indication of congestion.
-        // Actor/condition: TCP sender and IP adapter; all ECT outputs.
         //= https://www.rfc-editor.org/rfc/rfc3168#section-5.2
         //= reason=TCP output policy evidence: fresh ECT(0), setup and pure ACK Not-ECT are asserted at endpoint metadata boundary; external adapters must preserve that metadata. No router/AQM behavior is claimed.
         //# We believe that this aspect is still
         //# the subject of research, so this document specifies that at this
         //# time, "pure" ACK packets MUST NOT indicate ECN-Capability.
-        // Actor/condition: TCP sender; pure ACK output.
         //= https://www.rfc-editor.org/rfc/rfc3168#section-5
         //= reason=TCP output policy evidence: fresh ECT(0), setup and pure ACK Not-ECT are asserted at endpoint metadata boundary; external adapters must preserve that metadata. No router/AQM behavior is claimed.
         //# Protocols and senders that only require a single ECT codepoint SHOULD
         //# use ECT(0).
-        // Actor/condition: TCP sender; single ECT codepoint policy.
         //= https://www.rfc-editor.org/rfc/rfc3168#section-6.1.1.1
         //= reason=Optional timeout fallback selected; asserts plain setup after timeout and ECT suppression, retaining earlier receive commitment. No RST-triggered retry claim.
         //# A host that receives no reply to an ECN-setup SYN within the normal
         //# SYN retransmission timeout interval MAY resend the SYN and any
         //# subsequent SYN retransmissions with CWR and ECE cleared.
-        // Actor/condition: TCP setup initiator/responder; no setup reply before SYN retransmission timeout.
         //= https://www.rfc-editor.org/rfc/rfc3168#section-6.1.1
         //= reason=Responder ECN setup only after peer setup: endpoint asserts setup SYN yields ECE-only SYN-ACK; opt-out/plain SYN yields plain SYN-ACK. No ECT on handshake output.
         //# * If a host has received an ECN-setup SYN packet, then it MAY send
         //# an ECN-setup SYN-ACK packet.
-        // Actor/condition: TCP setup responder; received ECN-setup SYN.
         //= https://www.rfc-editor.org/rfc/rfc3168#section-6.1.1
         //= reason=Responder ECN setup only after peer setup: endpoint asserts setup SYN yields ECE-only SYN-ACK; opt-out/plain SYN yields plain SYN-ACK. No ECT on handshake output.
         //# Otherwise, it MUST NOT send an
         //# ECN-setup SYN-ACK packet.
-        // Actor/condition: TCP setup responder; no received ECN-setup SYN.
         //= https://www.rfc-editor.org/rfc/rfc3168#section-6.1.1
         //= reason=Setup/opt-out evidence: exact SYN/SYN-ACK flag interpretation, plain setup forbids ECT, all SYN-ACK ECE/CWR forms are asserted. Earlier receive commitment is separately retained.
         //# * A host MUST NOT set ECT on data packets unless it has sent at
@@ -15882,57 +13474,47 @@ impl Connection {
         //# received at least one ECN-setup SYN or ECN-setup SYN-ACK packet,
         //# and has sent no non-ECN-setup SYN or non-ECN-setup SYN-ACK
         //# packet.
-        // Actor/condition: TCP sender; ECT eligibility after bilateral setup with no local plain setup.
         //= https://www.rfc-editor.org/rfc/rfc3168#section-6.1.1
         //= reason=Setup/opt-out evidence: exact SYN/SYN-ACK flag interpretation, plain setup forbids ECT, all SYN-ACK ECE/CWR forms are asserted. Earlier receive commitment is separately retained.
         //# If a host has received at least one non-ECN-setup SYN
         //# or non-ECN-setup SYN-ACK packet, then it SHOULD NOT set ECT on
         //# data packets.
-        // Actor/condition: TCP sender; received any plain setup packet.
         //= https://www.rfc-editor.org/rfc/rfc3168#section-6.1.1
         //= reason=Shared fresh-data-only CWR predicate and transactional commit preserve signaling through failed outputs, pure ACK, persist, keepalive, FIN-only and retransmissions; tests assert first-fresh CWR and clearing after ECN, RTO, Reno/NewReno, SACK, RACK/PRR, TLP repaired loss and idle reduction.
         //# * If a host ever sets the ECT codepoint on a data packet, then
         //# that host MUST correctly set/clear the CWR TCP bit on all
         //# subsequent packets in the connection.
-        // Actor/condition: TCP sender; ever transmitted ECT within this connection.
         //= https://www.rfc-editor.org/rfc/rfc3168#section-6.1.1
         //= reason=Setup/opt-out evidence: exact SYN/SYN-ACK flag interpretation, plain setup forbids ECT, all SYN-ACK ECE/CWR forms are asserted. Earlier receive commitment is separately retained.
         //# * A host that is not willing to use ECN on a TCP connection SHOULD
         //# clear both the ECE and CWR flags in all non-ECN-setup SYN and/or
         //# SYN-ACK packets that it sends to indicate this unwillingness.
-        // Actor/condition: TCP setup sender; unwilling to use ECN.
         //= https://www.rfc-editor.org/rfc/rfc3168#section-6.1.1
         //= reason=Setup/opt-out evidence: exact SYN/SYN-ACK flag interpretation, plain setup forbids ECT, all SYN-ACK ECE/CWR forms are asserted. Earlier receive commitment is separately retained.
         //# Receivers MUST correctly handle all forms of the non-ECN-setup
         //# SYN and SYN-ACK packets.
-        // Actor/condition: TCP setup receiver; any non-ECN-setup SYN/SYN-ACK flag combination.
         //= https://www.rfc-editor.org/rfc/rfc3168#section-6.1.1
         //= reason=TCP output policy evidence: fresh ECT(0), setup and pure ACK Not-ECT are asserted at endpoint metadata boundary; external adapters must preserve that metadata. No router/AQM behavior is claimed.
         //# * A host MUST NOT set ECT on SYN or SYN-ACK packets.
-        // Actor/condition: TCP sender; SYN/SYN-ACK output.
         //= https://www.rfc-editor.org/rfc/rfc3168#section-6.1.2
         //= reason=TCP output policy evidence: fresh ECT(0), setup and pure ACK Not-ECT are asserted at endpoint metadata boundary; external adapters must preserve that metadata. No router/AQM behavior is claimed.
         //# When only one ECT codepoint
         //# is needed by a sender for all packets sent on a TCP connection,
         //# ECT(0) SHOULD be used.
-        // Actor/condition: TCP sender; one ECT codepoint for fresh data.
         //= https://www.rfc-editor.org/rfc/rfc3168#section-6.1.2
         //= reason=First committed fresh-data CWR; lost CWR data retransmits without CWR; next fresh data after subsequent reduction carries CWR. Failed encoding cannot consume pending signaling.
         //# Thus, the
         //# CWR bit in the TCP header SHOULD NOT be set on retransmitted packets.
-        // Actor/condition: TCP sender; retransmitted data output.
         //= https://www.rfc-editor.org/rfc/rfc3168#section-6.1.2
         //= reason=First committed fresh-data CWR; lost CWR data retransmits without CWR; next fresh data after subsequent reduction carries CWR. Failed encoding cannot consume pending signaling.
         //# When the TCP data sender is ready to set the CWR bit after reducing
         //# the congestion window, it SHOULD set the CWR bit only on the first
         //# new data packet that it transmits.
-        // Actor/condition: TCP sender; first fresh data after reduction.
         //= https://www.rfc-editor.org/rfc/rfc3168#section-6.1.4
         //= reason=TCP output policy evidence: fresh ECT(0), setup and pure ACK Not-ECT are asserted at endpoint metadata boundary; external adapters must preserve that metadata. No router/AQM behavior is claimed.
         //# For the current generation of TCP congestion control algorithms, pure
         //# acknowledgement packets (e.g., packets that do not contain any
         //# accompanying data) MUST be sent with the not-ECT codepoint.
-        // Actor/condition: TCP sender; pure ACK output.
         //= https://www.rfc-editor.org/rfc/rfc3168#section-6.1.5
         //= reason=Sender retransmission Not-ECT asserted at endpoint; receiver invalid/out-of-window CE rejection asserted at sequence/ACK boundaries. TCP roles only, no network marking behavior.
         //# This document specifies ECN-capable TCP implementations MUST NOT set
@@ -15940,35 +13522,28 @@ impl Connection {
         //# retransmitted data packets, and that the TCP data receiver SHOULD
         //# ignore the ECN field on arriving data packets that are outside of the
         //# receiver's current window.
-        // Actor/condition: TCP sender and receiver; retransmitted data output and out-of-window received data.
         //= https://www.rfc-editor.org/rfc/rfc3168#section-6.1.5
         //= reason=Sender retransmission Not-ECT asserted at endpoint; receiver invalid/out-of-window CE rejection asserted at sequence/ACK boundaries. TCP roles only, no network marking behavior.
         //# To prevent such a denial-of-service attack, we
         //# specify that a legitimate TCP data sender MUST NOT set an ECT
         //# codepoint on retransmitted data packets, and that the TCP data
         //# receiver SHOULD ignore the CE codepoint on out-of-window packets.
-        // Actor/condition: TCP sender and receiver; retransmitted data output and out-of-window received data.
         //= https://www.rfc-editor.org/rfc/rfc3168#section-6.1.6
         //= reason=Persist probe output explicitly excludes fresh data; assertions prove Not-ECT, no CWR, pending CWR preserved for later eligible data.
         //# Therefore, the TCP data sender MUST NOT set either an ECT codepoint
         //# or the CWR bit on window probe packets.
-        // Actor/condition: TCP sender; zero-window probe output.
         //= https://www.rfc-editor.org/rfc/rfc3168#section-6.1.2
         //= reason=First-fresh CWR tests cover RTO, Reno/NewReno fast retransmit, SACK and RACK/PRR reductions; TLP repaired-loss trace asserts CWR only after actual reduction. ECN and idle tests plus shared successful fresh-data commit cover other causes and failed encoding.
         //# When an ECN-Capable TCP sender reduces its congestion window for any reason (because of a retransmit timeout, a Fast Retransmit, or in response to an ECN Notification), the TCP sender sets the CWR flag in the TCP header of the first new data packet sent after the window reduction.
-        // Actor/condition: TCP endpoint; any reduction cause including timeout, fast retransmit and ECN.
         //= https://www.rfc-editor.org/rfc/rfc3168#section-21
         //= reason=Output defaults to Not-ECT unless eligible fresh data with bilateral ECN; setup, control ACK, retransmission and opted-out data metadata are asserted.
         //# the not-ECT codepoint should be the default.
-        // Actor/condition: TCP endpoint; default IP/TCP output ECN policy.
         //= https://www.rfc-editor.org/rfc/rfc3168#section-6.1.1
         //= reason=ECN-off CE/ECT receive tests now prove no implicit enablement or echo; negotiated exact-sequence probes explicitly honor section 6.1.6. Sender Not-ECT outputs are asserted. A receiver cannot recover an overwritten original Not-ECT from CE alone, so universal per-packet ignore applicability is not proven. Rejected errata 3636/3680 do not waive the original text; retain this unresolved interpretation/evidence obligation.
         //# If the TCP connection does not wish to use ECN notification for a particular packet, the sending TCP sets the ECN codepoint to not-ECT, and the TCP receiver ignores the CE codepoint in the received packet.
-        // Actor/condition: TCP endpoint; packet not sent as ECN-capable.
         //= https://www.rfc-editor.org/rfc/rfc3168#section-6.1.2
         //= reason=Bilateral setup gates fresh data ECT(0), with endpoint metadata assertions in both directions; no router marking claim.
         //# For a TCP connection using ECN, new data packets are transmitted with an ECT codepoint set in the IP header.
-        // Actor/condition: TCP endpoint; negotiated fresh data.
         let ecn = if fresh_data && self.ecn_send() { 2 } else { 0 };
         if setup {
             flags |= ECE | if flags & ACK == 0 { CWR } else { 0 };
@@ -15980,11 +13555,7 @@ impl Connection {
                 flags |= CWR;
             }
         }
-        // Reactive resets carry no receive credit or unused ACK value;
-        // local ABORT retains its existing default/opt-in wire format.
         let reset_reply = reset.is_some() && self.cold.reset_reply;
-        // After a refusal for memory, one segment offers a zero window,
-        // which moves no edge (the edge only moves forward).
         let window = if reset_reply || self.ack_nomem && !syn {
             0
         } else {
@@ -16003,7 +13574,6 @@ impl Connection {
             window,
             urgent_pointer,
         };
-        // Include TCP options on every output path, before committing any state.
         //= https://www.rfc-editor.org/rfc/rfc4821#section-10.1
         //= reason=Selected non-overlapping real-data probes; actual receiver-generated ACKs exercise multiple smaller gap repairs and prevent crossing the probe boundary.
         //# In the non-overlapping method, data is segmented such that the probe and any
@@ -16076,7 +13646,6 @@ impl Connection {
             //= https://www.rfc-editor.org/rfc/rfc9293#section-3.10.4
             //# Queue this until all preceding SENDs have been segmentized, then form a
             //# FIN segment and send it.
-            // FIN, like PSH, belongs to the range's last segment only.
             wire_header.flags &= !(PSH | FIN);
         }
         let shared_payload = if count != 0 && !keepalive {
@@ -16098,99 +13667,34 @@ impl Connection {
         if total_len > packet_limit || out.len() < required_out {
             return Err(Error::OutputTooSmall);
         }
-        let partial = self.config.tcp_checksum_offload;
-        let encoded = if STREAM {
+        let written_len = if STREAM {
             debug_assert!(!shared_payload && !keepalive_garbage && segmentation.is_none());
             debug_assert_eq!(option_len, 12 * usize::from(options.timestamps.is_some()));
-            let slice = if wire_count == 0 || (partial && !gather) {
-                Some(&[][..])
-            } else {
-                self.send.single_tx_slice(pool.arena(), offset, wire_count)
-            };
-            if let Some(slice) = slice {
-                wire::encode_stream_slice(
-                    self.pseudo_header,
-                    self.wire_ports,
-                    wire_header,
-                    options.timestamps,
-                    slice,
-                    wire_count,
-                    out,
-                    partial,
-                    gather,
-                )
-            } else {
-                self.encode_stream_multi_parts(
-                    pool.arena(),
-                    offset,
-                    wire_count,
-                    wire_header,
-                    options.timestamps,
-                    out,
-                    partial,
-                    gather,
-                )
-            }
+            self.encode_stream_tcp(
+                pool, offset, wire_count, wire_header, options.timestamps, out, gather,
+            )?
         } else {
+            let partial = self.config.tcp_checksum_offload;
             let ip = self.ip;
             let mut encoded_options = [0; 40];
             let written = wire::write_options(&options, &mut encoded_options);
             debug_assert_eq!(written, option_len);
-            let options = &encoded_options[..written];
-            if shared_payload {
-                wire::encode_shared_with(
-                    ip,
-                    wire_header,
-                    options,
-                    shared.as_deref().unwrap(),
-                    out,
-                    partial,
-                )
+            let opts = &encoded_options[..written];
+            let encoded = if shared_payload {
+                wire::encode_shared_with(ip, wire_header, opts, shared.as_deref().unwrap(), out, partial)
             } else if keepalive_garbage {
-                wire::encode_with(ip, wire_header, options, &[0u8], out, partial)
+                wire::encode_with(ip, wire_header, opts, &[0u8], out, partial)
             } else if wire_count == 0 || (partial && !gather) {
-                wire::encode_slice_with(
-                    ip,
-                    wire_header,
-                    options,
-                    &[],
-                    wire_count,
-                    out,
-                    partial,
-                    false,
-                )
-            } else if let Some(slice) = self.send.single_tx_slice(pool.arena(), offset, wire_count)
-            {
-                wire::encode_slice_with(
-                    ip,
-                    wire_header,
-                    options,
-                    slice,
-                    wire_count,
-                    out,
-                    partial,
-                    gather,
-                )
+                wire::encode_slice_with(ip, wire_header, opts, &[], wire_count, out, partial, false)
+            } else if let Some(slice) = self.send.single_tx_slice(pool.arena(), offset, wire_count) {
+                wire::encode_slice_with(ip, wire_header, opts, slice, wire_count, out, partial, gather)
             } else {
-                self.encode_multi_parts(
-                    pool.arena(),
-                    offset,
-                    wire_count,
-                    wire_header,
-                    options,
-                    out,
-                    partial,
-                    gather,
-                )
-            }
+                self.encode_multi_parts(pool.arena(), offset, wire_count, wire_header, opts, out, partial, gather)
+            };
+            encoded.map_err(|e| {
+                if e == wire::WireError::OutputTooSmall { Error::OutputTooSmall } else { Error::Wire(e) }
+            })?
         };
-        let written_len = encoded.map_err(|error| {
-            if error == wire::WireError::OutputTooSmall {
-                Error::OutputTooSmall
-            } else {
-                Error::Wire(error)
-            }
-        })?;
         *selected = Some(SelectedOutput {
             total_len,
             written_len,
@@ -16202,12 +13706,6 @@ impl Connection {
             payload_len: if keepalive_garbage { 0 } else { count },
             keepalive_garbage,
         });
-        // Only the first timer-entry repair has not charged PRR at selection.
-        // Fixed receive-report metadata is journaled along with sender state.
-        // FIN/URG outputs retain the existing immutable reservation contract.
-        // A reserved PTB repair charges nothing per byte before acceptance.
-        // Cleared in place and captured into the field: most outputs keep
-        // none, and an empty one built aside would still be copied in whole.
         self.cold.repair_undo = None;
         if reserve
             && retransmitted
@@ -16235,11 +13733,6 @@ impl Connection {
         {
             RepairUndo::capture_fresh(self);
         }
-        // A sequence-bearing control without payload (SYN, SYN-ACK, FIN)
-        // keeps its selection-time state, so a held attempt whose next hop
-        // never resolves can be withdrawn without a departure.
-        // Cleared in place: most outputs keep none, and an empty one built
-        // aside would still be copied in whole.
         if reserve
             && self.cold.repair_undo.is_none()
             && count == 0
@@ -16296,8 +13789,6 @@ impl Connection {
         );
         let offered_ack = ACK_ONLY;
         let compact = staged || offered_ack;
-        // A previous full selection can leave its metadata on the owner.
-        // Compact offers only need to clear it on the transition to None.
         if !compact || discovery.is_some() || self.cold.last_discovery.is_some() {
             self.cold.last_discovery = discovery;
         }
@@ -16355,8 +13846,6 @@ impl Connection {
         };
         if compact {
             let end = seq.wrapping_add(count as u32);
-            // Fresh stream selection bounds the payload by the peer window
-            // less flight. No input can change it during the offered borrow.
             debug_assert!(
                 !staged
                     || (seq.distance_from(self.snd_una) < self.snd_wnd
@@ -16384,7 +13873,6 @@ impl Connection {
         } else {
             self.cold.last_departure = departure;
         }
-        // Protocol payload/probes must not reopen an ordinary startup epoch.
         if !STREAM
             && count != 0
             && (!fresh_data || pmtu_probe.is_some() || !self.handshake_complete())
@@ -16408,8 +13896,6 @@ impl Connection {
                     self.ip_header_len,
                     retransmitted,
                 );
-                // A managed embedding may rewrite reserved bytes (DF) before
-                // submission: only the Host's receipt can prove their size.
                 if reserve && self.cold.managed_path.is_some() {
                     p.defer_proof_latest();
                 }
@@ -16418,9 +13904,6 @@ impl Connection {
         if !STREAM {
             self.resolve_probe_response();
         }
-        // A retained reservation records its copy only on accepted
-        // (Submitted or PossiblySubmitted) coverage; direct output is
-        // committed here, after successful encoding.
         if !reserve && retransmitted && !keepalive {
             self.record_retransmission(
                 seq.wrapping_add(u32::from(syn)),
@@ -16432,26 +13915,11 @@ impl Connection {
                 self.count_retransmitted_segment(timeout_recovery);
             }
         }
-        self.last_output_range = if count != 0 && !keepalive {
-            let data_seq = seq.wrapping_add(u32::from(syn));
-            let start = self.acknowledged + u64::from(data_seq.distance_from(self.send_base));
-            let range = TxStreamRange {
-                start,
-                end: start + count as u64,
-            };
-            if self.tx_timestamps_active() && !self.cold.tx_timestamps.is_empty() {
-                self.cold.tx_timestamps.observe(
-                    range,
-                    TxTimestampStage::Scheduled,
-                    TxTimestampSource::Software,
-                    now,
-                    TxTimestampClock::CallerTicks(self.config.timebase),
-                );
-            }
-            Some(range)
+        if count != 0 && !keepalive {
+            self.observe_tx_scheduled(seq.wrapping_add(u32::from(syn)), count, now);
         } else {
-            None
-        };
+            self.last_output_range = None;
+        }
         if syn && retransmitted {
             self.cold.syn_retransmissions = self.cold.syn_retransmissions.saturating_add(1);
             if self.cold.initial_window == InitialWindow::Iw10 && self.cold.syn_retransmissions > 1 {
@@ -16459,35 +13927,8 @@ impl Connection {
                 self.congestion.limit_restart(self.mss as u32);
             }
         }
-        if (self.iw_open || idle_restart)
-            && self.cold.initial_window == InitialWindow::Iw10
-            && fresh_data
-        {
-            if !self.cold.iw_started || idle_restart {
-                self.cold.iw_epoch = Some(IwEpoch {
-                    start: seq,
-                    end: seq,
-                    fresh_start: None,
-                    bytes: 0,
-                    open: true,
-                    lost: false,
-                });
-                self.cold.iw_started = true;
-                self.iw_open = true;
-            }
-            if let Some(epoch) = &mut self.cold.iw_epoch
-                && epoch.open
-            {
-                epoch.end = seq.wrapping_add(count as u32);
-                // Only unique new stream bytes contribute to the IW epoch.
-                epoch.bytes = epoch.bytes.saturating_add(count as u32);
-                if fresh_data {
-                    epoch.fresh_start.get_or_insert(seq);
-                }
-                if epoch.lost && epoch.bytes > 4_096 {
-                    self.cold.iw_fallback = true;
-                }
-            }
+        if fresh_data {
+            self.record_iw_epoch_fresh(seq, seq.wrapping_add(count as u32), count, idle_restart);
         }
         if timestamp.is_some() {
             self.timestamp_tick = tick;
@@ -16501,30 +13942,19 @@ impl Connection {
                 self.clear_retransmit_burst();
             }
         }
-        // Commit only the encoded (possibly clamped) urgent coverage, and only
-        // after successful output. Retransmissions must not move it backwards.
         if flags & URG != 0 {
             let end = seq.wrapping_add(urgent_pointer as u32);
             if self.advertised_snd_up.is_none_or(|old| end.after(old)) {
                 self.advertised_snd_up = Some(end);
             }
         }
-        // Commit the on-wire endpoint only after output succeeds. A partial ACK
-        // past an earlier collapsed mark must not lose PSH on retransmission.
-        // Opt-in batch-only hints are transient, not application PUSH requests.
         if (!push_at_end || syn)
             && !matches!(self.cold.repair_undo, Some(ReservationUndo::Data(_)))
             && flags & PSH != 0
             && (application_push || !group_push)
         {
-            self.send.collapse_push(
-                pool,
-                seq.distance_from(self.send_base) as usize,
-                count,
-            );
-            self.large_send_ring = self.send.entries_storage_bytes() > SEND_RING_RESERVE;
+            self.collapse_push_and_track(pool, seq.distance_from(self.send_base) as usize, count);
         }
-        // Selection validated the clock before planning any output.
         self.commit_checked_time(now);
         if !reserve {
             self.adaptive_departure(data_ack, fresh_data);
@@ -16536,8 +13966,6 @@ impl Connection {
             self.ecn_sent_plain |= !setup;
         }
         if idle_reduction {
-            // A probe cannot carry CWR. Retain this successful reduction for
-            // the next eligible new-data packet, even if the probe is ACKed.
             self.ecn_cwr_pending |= self.ecn_feedback();
         }
         if fresh_data && flags & CWR != 0 {
@@ -16561,28 +13989,18 @@ impl Connection {
         if flags & ACK != 0 {
             self.cold.sack_data_turn = count == 0 && sack_option_len >= self.mss;
             if !sack_limited {
-                // A report anchor taken frees its map entry: returned at
-                // the next refresh.
                 self.refresh_work |= self.receive.commit_report();
             }
             self.sack_omit = false;
         }
-        // A reserved PTB repair defers its per-coverage charges (PRR, RACK
-        // copy, SACK pipe and HighRxt, post-RTO frontier, retransmission
-        // marker and RTO restart) to acceptance: a racing decrease that splits
-        // it must charge exactly the accepted fragments.
         let deferred_ptb = reserve && ptb_repair;
         if count != 0 && !keepalive {
             let seq = seq.wrapping_add(u32::from(syn));
-            // Strict recovery exits before persist; legacy probes retain their
-            // separate policy. Record every real emission in the age ledger.
             if !STREAM
                 && !probe
                 && !deferred_ptb
                 && let Some(prr) = &mut self.prr
             {
-                // Timer-entry credit belongs to this lost-head repair only.
-                // Reservations account actual accepted fragments, not selection.
                 if !reserve || !prr.timer_repair() {
                     prr.sent(
                         segmentation
@@ -16643,8 +14061,6 @@ impl Connection {
                 && !self.rack_enabled()
                 && self.ptb_extends_frontier(recovery.high_rxt, seq)
             {
-                // Only a repair contiguous with HighRxt may advance it; an
-                // arbitrary non-head repair never skips unretransmitted holes.
                 recovery.high_rxt = seq.wrapping_add(count as u32);
             }
             recovery.pipe = if self.rack_enabled() {
@@ -16692,8 +14108,6 @@ impl Connection {
             if timestamp.is_some() {
                 self.last_timestamp_sent_at = Some(now);
             }
-            // The ACK satisfies receiver work, but must not re-arm, consume,
-            // or otherwise perturb sender work or any protocol timer.
             return Ok(());
         }
         //= https://www.rfc-editor.org/rfc/rfc7413#section-4.2.2
@@ -16718,16 +14132,9 @@ impl Connection {
                 //= reason=Sample invalidation here and accept_ack sampling integrate with recovery.rs RTT estimation.
                 //# The RTO MUST be computed according to the algorithm in [10],
                 //# including Karn's algorithm for taking RTT samples (MUST-18).
-                // Karn: invalidate every pending sample when retransmitting.
-                // Fresh sequence space sent afterwards may start a new sample;
-                // its ACK cannot predate its first transmission. With
-                // timestamps the repair's own ACK is timed by its echo.
                 self.sample = None;
                 self.karn_pending = self.timestamps;
             } else if self.sample.is_none() {
-                // A synchronously submitted original is sampled by its RACK
-                // interval. Only an offer that becomes a held reservation
-                // needs this provisional scalar sample.
                 if !staged {
                     self.sample = Some((if syn { seq.wrapping_add(1) } else { end }, now));
                 }
@@ -16737,10 +14144,6 @@ impl Connection {
                 self.send_deadline = None;
                 self.snd_nxt = end;
             }
-            // Linux tcp_minshall_update, for new data only (tcp_write_xmit,
-            // TLP included; not retransmissions, persist probes or PMTU
-            // probes): a segment shorter than the MSS, or a group whose
-            // last segment is (len < tcp_skb_pcount * mss_now).
             if fresh_data
                 && pmtu_probe.is_none()
                 && segmentation.map_or(count < wire_mss, |s| {
@@ -16749,9 +14152,6 @@ impl Connection {
             {
                 self.snd_sml = end;
             }
-            // A non-head PTB repair cannot postpone an older head's deadline;
-            // a head repair keeps RFC 6298's one-RTO protection, measured
-            // from acceptance when reserved.
             let restart = retransmitted && !(ptb_repair && (reserve || seq != self.snd_una));
             if !staged && (self.rto_deadline.is_none() || restart) && !probe {
                 self.rto_deadline = Some(now.saturating_add(self.rto()));
@@ -16765,8 +14165,6 @@ impl Connection {
                 self.cold.loss_events.loss_probes += 1;
                 self.refresh_work = true;
             }
-            // A probe is not Limited Transmit: it must neither earn its
-            // duplicate-ACK credit nor be excluded from congestion FlightSize.
             self.limited_pending = false;
             self.tlp_pending = false;
             self.slow_path = true;
@@ -16811,8 +14209,6 @@ impl Connection {
         if retransmit && length != 0 {
             self.retx_pending = false;
             if self.snd_wnd != 0 && self.flight() > self.snd_wnd {
-                // Commit only after encode succeeds; retries cannot postpone
-                // the deadline for the oldest still-unanswered retransmission.
                 self.cold.shrink_unanswered_since.get_or_insert(now);
                 self.has_shrink_unanswered = true;
             }
@@ -16851,8 +14247,6 @@ impl Connection {
             if !STREAM && self.limited_pending && !retransmit && !probe {
                 self.limited_sent = self.limited_sent.saturating_add(count as u32);
                 self.limited_end = Some(seq.wrapping_add(count as u32));
-                // RFC 6675 repeats SetPipe across output polls for this ACK.
-                // Reno and the RACK/PRR profiles retain one-packet credit.
                 self.limited_pending = self.sack_recovery_enabled()
                     && !self.rack_enabled()
                     && !self.config.prr
@@ -16884,47 +14278,32 @@ impl Connection {
         if !staged {
             self.arm_work_with_probe((fresh_data || new_fin) && !tlp);
         }
-        if !OFFERED
-            && count != 0
-            && !syn
-            && !keepalive
-            && let Some(pacing) = self.config.pacing
-        {
-            let interval = Pacer::interval(
-                self.rtt.srtt().unwrap_or(self.rtt.rto()),
-                self.congestion.cwnd(),
-                pacing.rate_gain_percent,
-                pacing.max_bytes_per_second,
-                self.config.timebase.units_per_second,
-            );
-            if let Some(departure) = &mut self.cold.last_departure {
-                departure.interval = Some(interval);
-            } else {
-                if initial_burst {
-                    self.cold.pacer.startup_sent(
-                        now,
-                        count,
-                        interval,
-                        pacing.max_burst_segments * self.mss as u32,
-                    );
+        if !OFFERED && count != 0 && !syn && !keepalive {
+            if let Some(pacing) = self.config.pacing {
+                let interval = Pacer::interval(
+                    self.rtt.srtt().unwrap_or(self.rtt.rto()),
+                    self.congestion.cwnd(),
+                    pacing.rate_gain_percent,
+                    pacing.max_bytes_per_second,
+                    self.config.timebase.units_per_second,
+                );
+                if let Some(departure) = &mut self.cold.last_departure {
+                    departure.interval = Some(interval);
                 } else {
-                    self.cold.pacer.sent(now, count, interval);
+                    self.record_pacer_sent(now, count, interval, initial_burst);
                 }
-                self.cold.pacing_deadline = self.general_pacing_deadline(now);
-                self.rare_timers.set(true);
-            }
-        } else if !OFFERED && count != 0 && !syn && !keepalive && self.pacing_enabled() {
-            // Commit after encode and congestion/idle accounting. Schedule from
-            // this output, never from an expired deadline (no catch-up bursts).
-            let rtt = self.rtt.srtt().unwrap_or(self.rtt.rto());
-            let spacing = (count as u128 * rtt as u128)
-                .div_ceil(self.congestion.cwnd().max(1) as u128)
-                .clamp(1, u64::MAX as u128) as u64;
-            if let Some(departure) = &mut self.cold.last_departure {
-                departure.legacy_rate = Some((rtt, self.congestion.cwnd().max(1)));
-            } else {
-                self.cold.pacing_deadline = Some(now.saturating_add(spacing));
-                self.rare_timers.set(true);
+            } else if self.pacing_enabled() {
+                let rtt = self.rtt.srtt().unwrap_or(self.rtt.rto());
+                let cwnd = self.congestion.cwnd().max(1);
+                if let Some(departure) = &mut self.cold.last_departure {
+                    departure.legacy_rate = Some((rtt, cwnd));
+                } else {
+                    let spacing = (count as u128 * rtt as u128)
+                        .div_ceil(cwnd as u128)
+                        .clamp(1, u64::MAX as u128) as u64;
+                    self.cold.pacing_deadline = Some(now.saturating_add(spacing));
+                    self.rare_timers.set(true);
+                }
             }
         }
         Ok(())
@@ -16966,16 +14345,12 @@ impl Connection {
     }
 
     fn account_data_flight(&mut self, stream: bool, now: Instant, unsent: usize) {
-        // Successful encode only: failed polls cannot start/advance CUBIC's
-        // clock or validate an application-limited flight for growth.
         let flight = if stream {
             debug_assert_eq!(self.flight(), self.data_flight());
             self.flight()
         } else {
             self.data_flight()
         };
-        // Sender SWS may leave <MSS credit in a fractional CUBIC window.
-        // Validate that case only with queued data and rwnd >= cwnd.
         let cwnd_limited = unsent != 0
             && self.snd_wnd >= self.congestion.cwnd()
             && flight.saturating_add(unsent.min(self.mss) as u32) > self.congestion.cwnd();
@@ -16983,9 +14358,6 @@ impl Connection {
             .on_data_sent(now, flight, self.data_high(), cwnd_limited);
     }
 
-    // The offer holds the live socket through encapsulation and submission.
-    // These effects depend only on this selection and need to be visible
-    // when the offer returns, including when it leaves a held reservation.
     fn settle_offered_stream(&mut self, r: &StreamRecord) {
         if self.rto_deadline.is_none() {
             self.rto_deadline = Some(self.now.saturating_add(self.rto()));
@@ -17007,8 +14379,6 @@ impl Connection {
         self.config.pacing.is_none() && self.config.prr && self.config.prr_pacing
     }
 
-    // Linux `tcp_tso_autosize`-style paced GSO cap: min(max_burst_segments,
-    // cwnd / (2 * wire_mss), ~1 ms pacing quantum).
     fn paced_gso_segment_cap(
         &self,
         pacing: crate::PacingConfig,
@@ -17056,8 +14426,6 @@ impl Connection {
         {
             return 0;
         }
-        // Before the first data ACK this serial distance is unique initial
-        // payload, including any already selected immutable reservation.
         self.initial_window()
             .min(self.congestion.cwnd())
             .saturating_sub(self.snd_nxt.distance_from(self.cold.iss.wrapping_add(1)))
@@ -17114,18 +14482,12 @@ impl Connection {
         self.congestion.initial_window()
     }
 
-    // Most timers store an absolute expiry. Pacing and timestamp credit
-    // can instead report a different expiry as the service clock advances.
     pub(crate) fn deadline_uses_clock(&self) -> bool {
         self.config.pacing.is_some()
             || self.timestamp_ambiguous
             || self.timestamp_bytes >= self.config.timestamp_bytes_per_tick
     }
 
-    // The send domain records its own arming result. ACK is independent:
-    // arming it can beat the send deadline and cancelling it exposes that
-    // deadline, including when the two were tied. Clock-dependent timers
-    // keep the rare mark, so errors and interposed queries use the live clock.
     #[inline]
     pub(crate) fn scheduled_deadline(&self) -> Option<Instant> {
         if !self.rare_timers.get()
@@ -17136,9 +14498,6 @@ impl Connection {
         self.next_deadline()
     }
 
-    // Without a rare timer, discovery, an application timeout or a timer
-    // that moves with the clock, only the loss, ACK, SWS (armed by every
-    // write that leaves data unsent) and user timers can be armed.
     pub(crate) fn next_deadline(&self) -> Option<Instant> {
         if !self.rare_timers.get()
             && !self.pmtud_active()
@@ -17177,9 +14536,6 @@ impl Connection {
     }
 
     fn every_deadline(&self) -> Option<Instant> {
-        // A successfully filled tick can leave stream/control output queued.
-        // Derive its wakeup from committed credit: failed encodes do not arm a
-        // timer, and timeout advancing to the next tick removes this deadline.
         let timestamp_wakeup = (self.timestamp_bytes >= self.config.timestamp_bytes_per_tick
             && self.timestamp_tick
                 == self
@@ -17201,8 +14557,6 @@ impl Connection {
                     .ticks_from_us(self.config.timestamp_granularity.tick_us()),
             )
         });
-        // At most one extra wakeup even if no data remains: timeout consumes
-        // eligibility and refresh rechecks admission, so idle cannot busy-loop.
         let mut earliest = self.loss_timer.map(|(_, at)| at);
         let mut include = |timer| {
             if let Some(at) = timer {
@@ -17210,8 +14564,6 @@ impl Connection {
             }
         };
         include(if self.config.pacing.is_some() {
-            // At Instant::MAX debt still blocks admission, but its saturated
-            // deadline cannot be serviced; do not rearm an already-due timer.
             self.general_pacing_deadline(self.now)
                 .filter(|&deadline| deadline > self.now)
         } else {
@@ -17219,8 +14571,6 @@ impl Connection {
         });
         include(timestamp_wakeup);
         include(self.timestamp_ambiguous.then_some(self.now));
-        // Unlike pacing, tick consumes even a saturated due deadline.
-        // Input may advance now before Endpoint services that timer.
         include(self.cold.pmtud.as_ref().and_then(|p| p.next_deadline()));
         include(self.ecn_pause);
         include(self.ack_deadline);
@@ -17323,14 +14673,12 @@ impl Connection {
     //= reason=Due RTO clears sample and PRR/SACK recovery, backs off, records exclusive snd_nxt recovery epoch, then sets SYN/head retransmission pending. Output commit re-arms; no emission on timeout alone.
     //# (5.6) Start the retransmission timer, such that it expires after RTO seconds (for the
     //# value of RTO after the doubling operation outlined in 5.5).
-    // Due RTO clears sample and PRR/SACK recovery, backs off, records exclusive snd_nxt recovery epoch, then sets SYN/head retransmission pending. Output commit re-arms; no emission on timeout alone.
     //= https://www.rfc-editor.org/rfc/rfc6582#section-3.1
     //= reason=No-SACK NewReno wire entry, partial-ACK continuation, full-ACK exit and active-recovery RTO exit are asserted by newreno_partial_ack_wire_timer_and_exit_boundaries. timeout_marker_boundaries_and_wrap asserts timeout marker replacement; initial guard and strict admission are asserted by newreno_initial_boundary_and_loss_epoch_are_distinct.
     //# The NewReno modification applies to the fast recovery procedure that begins when three
     //# duplicate ACKs are received and ends when either a retransmission timeout occurs or an
     //# ACK arrives that acknowledges all of the data up to and including the data that was
     //# outstanding when the fast recovery procedure began.
-    // Due RTO clears sample and PRR/SACK recovery, backs off, records exclusive snd_nxt recovery epoch, then sets SYN/head retransmission pending. Output commit re-arms; no emission on timeout alone.
     //= https://www.rfc-editor.org/rfc/rfc6582#section-3.2
     //= reason=on_timeout stores exclusive highest_sent and clears recovery; timeout_marker_boundaries_and_wrap directly asserts active flag clear and marker replacement. newreno_partial_ack_wire_timer_and_exit_boundaries asserts active wire RTO at exact expiry.
     //# After a retransmit timeout, record the highest sequence number transmitted in the
@@ -17401,15 +14749,9 @@ impl Connection {
             {
                 prr.admit_timer_repair();
                 self.prr = Some(prr);
-                // Timer entry has its own first-repair grant. Represent that
-                // allowance like ACK-driven PRR, without changing its fixed
-                // congestion target or inventing delivery. Later timers keep
-                // the active episode's window and accounting intact.
                 self.set_prr_window(self.prr_in_flight(), prr);
             }
         }
-        // PTO takes precedence at an RTO-capped tie. Attempts do not back off
-        // RTO or reduce cwnd; only successfully encoded probes consume state.
         if expired_loss == Some(LossTimer::Pto) {
             self.tlp_deadline = None;
             self.tlp_pending = self.tlp_eligible()
@@ -17430,8 +14772,6 @@ impl Connection {
                     .flatten()
             });
         if expired_loss == Some(LossTimer::Rto) && self.synchronized() && self.snd_wnd == 0 {
-            // Unacknowledged flight retains the post-PTO RTO. Its expiration
-            // probes the closed window without treating flow control as loss.
             self.rto_deadline = None;
             self.probe_pending = true;
             if self.persist_interval == 0 {
@@ -17446,7 +14786,6 @@ impl Connection {
             self.refresh_work = true;
             self.cold.growth_dupack_bytes = 0;
             self.congestion.disarm_initial_ack_heuristic();
-            // Explicit application give-up budget, not the default SYN R2 policy.
             if self.handshake_pending()
                 && self
                     .cold.handshake_retransmission_limit
@@ -17474,12 +14813,6 @@ impl Connection {
                 self.sack_post_rto = Some((self.snd_una, self.data_high()));
                 self.congestion.cancel_sack_recovery();
             } else if !early_response && !self.handshake_pending() {
-                // Without SACK the timed-out flight is resent in order from
-                // SND.UNA under slow start (go-back-N, RFC 6582 section 4):
-                // each cumulative ACK frees cwnd for the next segments below
-                // the timeout's data boundary instead of waiting for another
-                // backed-off RTO. recover = highest sent keeps the resulting
-                // duplicate ACKs from starting fast retransmit.
                 self.slow_path = true;
                 self.sack_post_rto = Some((self.snd_una, self.data_high()));
             }
@@ -17490,7 +14823,6 @@ impl Connection {
             self.initial_pacing_open = false;
             self.consecutive_timeouts = self.consecutive_timeouts.saturating_add(1);
             let cooldown = self.pmtu_cooldown();
-            // Byte window and segment size before this timeout's path step.
             let (window, mss) = (self.congestion.cwnd(), self.mss);
             if let Some(p) = &mut self.cold.pmtud {
                 p.timeout(now, self.snd_una, self.consecutive_timeouts, cooldown);
@@ -17516,8 +14848,6 @@ impl Connection {
             //# slow start, congestion avoidance, and exponential backoff of RTO to
             //# avoid creating congestion collapse conditions (MUST-19).
             if self.handshake_pending() {
-                // First SYN timeout may be spurious. More than one is the RFC6928
-                // conservative trigger, not proof of physical packet loss.
                 self.cold.syn_loss_detected = self.cold.initial_window != InitialWindow::Iw10
                     || self.cold.syn_retransmissions > 1;
                 if self.cold.syn_loss_detected {
@@ -17528,8 +14858,6 @@ impl Connection {
                 self.congestion.on_timeout(self.data_flight(), self.snd_nxt);
             }
             if self.mss > mss {
-                // A black-hole reset raised the MSS: the loss window stays
-                // within one SMSS and the byte window held before the raise.
                 self.congestion.limit_loss_window(window);
             }
             self.ecn_cwr_pending |= self.ecn_feedback();
@@ -17545,11 +14873,7 @@ impl Connection {
             }
         }
         if due(self.ack_deadline, now) {
-            if self.config.adaptive_ack {
-                self.ack_interactive = false;
-                self.ack_quick = self.adaptive_quick_budget();
-            }
-            self.immediate_ack();
+            self.expire_delayed_ack();
         }
         if expired_loss == Some(LossTimer::Zwp) {
             self.persist_deadline = None;
@@ -17557,8 +14881,6 @@ impl Connection {
         }
         if due(self.cork_deadline, now) {
             self.release_corked();
-            // Automatic flush supplies PUSH independently of EOR. Explicit
-            // NODELAY/uncork leave the application's existing PUSH unchanged.
             self.send.mark_push();
         }
         if due(self.sws_deadline, now) {
@@ -17584,239 +14906,45 @@ impl Connection {
         Ok(())
     }
 
-    // -------------------------------------------------------------------------
-    // Tier A/B 1-CL RPC fast-path eligibility and cold-state synchronization
-    // -------------------------------------------------------------------------
-
-    #[inline]
-    fn fast_path_common_eligible(&self) -> bool {
-        if self.state != State::Established
-            || !self.handshake_complete
-            || self.shutdown
-            || self.read_closed
-            || self.ip_header_len != 20
-            || !matches!(
-                (self.ip.source, self.ip.destination),
-                (core::net::IpAddr::V4(_), core::net::IpAddr::V4(_))
-            )
-            || self.send_base != self.snd_una
-            || self.receive.has_data()
-            || self.receive.has_held_frames()
-            || self.receive.eof()
-            || self.receive.has_sack_blocks()
-            || self.receive.dsack_pending()
-            || self.receive.has_pending_report()
-            || !self.scoreboard.is_empty()
-            || !self.stream_output_only()
-            || self.congestion.in_recovery()
-            || self.congestion.ecn_prr_end().is_some()
-            || self.ecn_send()
-            || self.ecn_feedback()
-            || self.ecn_echo
-            || self.ecn_cwr_pending
-            || self.consecutive_timeouts != 0
-            || self.snd_up.is_some()
-            || self.advertised_snd_up.is_some()
-            || self.pmtud_blocks_fast_path()
-            || self.keepalive_active()
-            || self.cork
-            || self.more
-            || self.tx_timestamps_active()
-            || self.has_rx_timestamps
-            || self.timestamp_ambiguous
-            || self.ack_nomem
-            || self.send_backpressured
-            || self.send_memory_waiting
-            || self.local_resource_active()
-            || self.memory_pressure
-            || self.unacked_segments > 1
-            || (self.ack_pending
-                && (self.config.delayed_ack_us == 0
-                    || self.last_ack_sent == self.receive.next()))
-        {
-            return false;
-        }
-        !(self.slow_path
-            && (self.cold.fin_sequence.is_some()
-                || self.cold.tlp_flight.is_some()
-                || self.cold.tlp_end.is_some()
-                || self.cold.ecn_backoff.is_some()
-                || self.cold.zone.is_some()
-                || self.cold.rcv_up.is_some()))
-    }
-
-    #[inline]
-    fn fast_path_eff_mss(&self) -> u16 {
-        let opt_len: usize = if self.timestamps { 12 } else { 0 };
-        let configured_limit = self
+    #[inline(always)]
+    fn fast_path_eff_mss(&self, path_mtu_payload: Option<u16>) -> u16 {
+        let opt_len = if self.timestamps { 12usize } else { 0 };
+        let configured = self
             .configured_path_payload_limit()
             .saturating_sub(20 + opt_len);
+        let path = path_mtu_payload.map_or(usize::MAX, |p| {
+            usize::from(p.saturating_sub(20 + opt_len as u16))
+        });
         self.mss
-            .min(configured_limit)
+            .min(configured)
+            .min(path)
             .min(usize::from(u16::MAX)) as u16
     }
 
-    #[inline]
-    fn fast_path_window_eligible(
+    #[inline(always)]
+    fn fast_path_check_core(
         &self,
-        eff_mss: u16,
-        min_cwnd: u32,
-        max_payload_per_flight: u16,
-    ) -> bool {
-        let peer_shift = if self.scaling { self.peer_scale } else { 0 };
-        let max_fast_window =
-            crate::fast_path::fast_path_max_window(eff_mss, max_payload_per_flight);
-        let eff_send_window = self
-            .congestion
-            .cwnd()
-            .min(self.snd_wnd)
-            .min(self.send.capacity().min(u32::MAX as usize) as u32);
-        eff_mss != 0
-            && max_payload_per_flight != 0
-            && self.snd_wnd >= u32::from(eff_mss)
-            && (self.snd_wnd >> peer_shift) <= u32::from(u16::MAX)
-            && self.congestion.cwnd() >= min_cwnd
-            && self.send.capacity() >= usize::from(eff_mss)
-            && eff_send_window <= max_fast_window
-    }
-
-    /// Fast O(1) hot-only TCP eligibility pre-check for RPC fast-path
-    /// graduation (`Endpoint::fast_path_candidate_quick`). Runs in a handful of
-    /// instructions before route/neighbor/egress preparation so ineligible or
-    /// mid-flight cold connections pay zero egress-lookup cost.
-    #[inline]
-    pub(crate) fn fast_path_eligible_quick(&self, max_payload_per_flight: u16) -> bool {
-        if !self.fast_path_common_eligible()
-            || self.send.len() != 0
-            || self.snd_una != self.snd_nxt
-            || self.rack.len() != 0
-            || !self.rack.valid()
-            || self.congestion.hystart_in_round_or_css()
-        {
-            return false;
-        }
-        let eff_mss = self.fast_path_eff_mss();
-        self.fast_path_window_eligible(eff_mss, u32::from(eff_mss), max_payload_per_flight)
-    }
-
-    /// Fast O(1)-first TCP eligibility pre-check allowing `0..=max_flights`
-    /// clean unacked single-segment original flights each `<= max_payload_per_flight`
-    /// bytes and totaling at most `max_payload_bytes` (for
-    /// `Endpoint::fast_path_fast_candidate_with_flights[_bounded]_quick`). Mirrors
-    /// every connection-side gate in `fast_path_prepare_graduate_with_cold_flights`
-    /// so ineligible connections (e.g. GSO super-segments, oversized coalesced
-    /// flights, partial-ACK splits, or post-RTO `sample_floor` flights) never
-    /// trigger wasted egress lookups or graduation attempts.
-    #[inline]
-    pub(crate) fn fast_path_eligible_with_flights_quick(
-        &self,
-        now: Instant,
-        max_flights: u16,
-        max_payload_per_flight: u16,
-        max_payload_bytes: u32,
-    ) -> bool {
-        if !self.fast_path_common_eligible() {
-            return false;
-        }
-        let flight_bytes = self.snd_nxt.distance_from(self.snd_una);
-        if flight_bytes > max_payload_bytes
-            || self.send.len() != flight_bytes as usize
-            || self.send.has_shared()
-            || self.send.has_ptb_marks()
-            || self.send.record_ends_after(0)
-            || self.persist_deadline.is_some()
-            || self.ecn_pause.is_some()
-            || self.config.rto_min_us > u64::from(u16::MAX) * 16
-        {
-            return false;
-        }
-        let timebase = self.config.timebase;
-        let ns_timebase = match timebase.units_per_second {
-            1_000_000 => false,
-            1_000_000_000 => true,
-            _ => return false,
-        };
-        let now_us = timebase.us_from_ticks(now);
-        let last_sent_us = timebase.us_from_ticks(self.last_sent);
-        if now_us.saturating_sub(last_sent_us) >= (1u64 << 31)
-            || timebase.us_from_ticks(self.rto()) > u64::from(u16::MAX) * 16
-        {
-            return false;
-        }
-        if let Some(srtt_t) = self.rtt.srtt() {
-            let max_t = if ns_timebase {
-                2_000_000_000u64
-            } else {
-                60_000_000u64
-            };
-            if srtt_t > max_t || self.rtt.variance() > max_t {
-                return false;
-            }
-        }
-        let eff_mss = self.fast_path_eff_mss();
-        let needs_cc_active = flight_bytes != 0 || self.congestion.hystart_in_round_or_css();
-        let min_cwnd = if !needs_cc_active && self.congestion.is_cubic() {
-            u32::from(eff_mss).saturating_add(1)
-        } else {
-            u32::from(eff_mss)
-        };
-        if !self.fast_path_window_eligible(eff_mss, min_cwnd, max_payload_per_flight)
-            || (self.timestamps
-                && self.config.timestamp_bytes_per_tick < u32::from(eff_mss).saturating_mul(2))
-        {
-            return false;
-        }
-        let local_shift = if self.scaling { self.local_scale } else { 0 };
-        let candidate =
-            (self.read_window_ceiling() >> local_shift).min(u32::from(u16::MAX)) as u16;
-        let candidate_bytes = u32::from(candidate) << local_shift;
-        let old_wnd = self.receive_window();
-        if old_wnd > candidate_bytes || old_wnd < u32::from(eff_mss) {
-            return false;
-        }
-        let allow_gso =
-            crate::fast_path::fast_path_allows_gso_flights(eff_mss, max_payload_per_flight);
-        self.rack.can_extract_clean_flights_quick(
-            self.snd_una,
-            self.snd_nxt,
-            max_flights,
-            eff_mss,
-            max_payload_per_flight,
-            allow_gso,
-        )
-    }
-
-    /// Cold classifier returning the exact [`crate::FastPathGraduateRejectReason`]
-    /// why this connection is currently ineligible for fast-path graduation.
-    #[cold]
-    #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn fast_path_diagnose_graduate_reject(
-        &self,
-        now: Instant,
-        max_flights: u16,
-        max_payload_per_flight: u16,
-        max_payload_bytes: u32,
         allow_live_flights: bool,
         defer_pending_ack: bool,
-    ) -> Option<crate::FastPathGraduateRejectReason> {
+        max_payload_per_flight: u16,
+        path_mtu_payload: Option<u16>,
+    ) -> Result<(core::net::Ipv4Addr, u16), crate::FastPathGraduateRejectReason> {
         use crate::FastPathGraduateRejectReason as R;
-
         if self.state != State::Established
             || !self.handshake_complete
             || self.shutdown
             || self.read_closed
             || (self.slow_path && self.cold.fin_sequence.is_some())
         {
-            return Some(R::NotEstablishedOrClosing);
+            return Err(R::NotEstablishedOrClosing);
         }
-        if self.ip_header_len != 20
-            || !matches!(
-                (self.ip.source, self.ip.destination),
-                (core::net::IpAddr::V4(_), core::net::IpAddr::V4(_))
-            )
-        {
-            return Some(R::NotPlainIpv4);
+        let (core::net::IpAddr::V4(_), core::net::IpAddr::V4(peer_v4)) =
+            (self.ip.source, self.ip.destination)
+        else {
+            return Err(R::NotPlainIpv4);
+        };
+        if self.ip_header_len != 20 {
+            return Err(R::NotPlainIpv4);
         }
         if self.memory_pressure
             || self.local_resource_active()
@@ -17824,19 +14952,12 @@ impl Connection {
             || self.send_backpressured
             || self.send_memory_waiting
         {
-            return Some(R::MemoryPressureOrResource);
+            return Err(R::MemoryPressureOrResource);
         }
         if !self.stream_output_only() || self.pending_rst.is_some() {
-            return Some(R::OutputReserved);
+            return Err(R::OutputReserved);
         }
-        let opt_len: usize = if self.timestamps { 12 } else { 0 };
-        let configured_limit = self
-            .configured_path_payload_limit()
-            .saturating_sub(20 + opt_len);
-        let eff_mss = self
-            .mss
-            .min(configured_limit)
-            .min(usize::from(u16::MAX)) as u16;
+        let eff_mss = self.fast_path_eff_mss(path_mtu_payload);
         let max_fast_window =
             crate::fast_path::fast_path_max_window(eff_mss, max_payload_per_flight);
         let eff_send_window = self
@@ -17845,7 +14966,7 @@ impl Connection {
             .min(self.snd_wnd)
             .min(self.send.capacity().min(u32::MAX as usize) as u32);
         if eff_mss != 0 && eff_send_window > max_fast_window {
-            return Some(R::WindowExceedsFastCap);
+            return Err(R::WindowExceedsFastCap);
         }
         if self.sack_recovery.is_some()
             || self.sack_post_rto.is_some()
@@ -17864,7 +14985,7 @@ impl Connection {
                     || self.cold.tlp_flight.is_some()
                     || self.cold.tlp_end.is_some()))
         {
-            return Some(R::RecoveryOrEcn);
+            return Err(R::RecoveryOrEcn);
         }
         if self.receive.has_data()
             || self.receive.has_held_frames()
@@ -17874,7 +14995,7 @@ impl Connection {
             || self.receive.has_pending_report()
             || !self.scoreboard.is_empty()
         {
-            return Some(R::ReceiveQueueOrSack);
+            return Err(R::ReceiveQueueOrSack);
         }
         if self.snd_up.is_some()
             || self.advertised_snd_up.is_some()
@@ -17892,32 +15013,55 @@ impl Connection {
                     || self.last_ack_sent == self.receive.next()))
             || (self.slow_path && (self.cold.zone.is_some() || self.cold.rcv_up.is_some()))
         {
-            return Some(R::SocketOrFeatureIneligible);
+            return Err(R::SocketOrFeatureIneligible);
         }
+        Ok((peer_v4, eff_mss))
+    }
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn fast_path_check_full(
+        &self,
+        now: Instant,
+        max_payload_per_flight: u16,
+        allow_live_flights: bool,
+        defer_pending_ack: bool,
+        path_mtu_payload: Option<u16>,
+        flight_bounds: Option<(u16, u32)>,
+    ) -> Result<FastPathEligible, crate::FastPathGraduateRejectReason> {
+        use crate::FastPathGraduateRejectReason as R;
+        let (peer_v4, eff_mss) = self.fast_path_check_core(
+            allow_live_flights,
+            defer_pending_ack,
+            max_payload_per_flight,
+            path_mtu_payload,
+        )?;
         let timebase = self.config.timebase;
         let ns_timebase = match timebase.units_per_second {
             1_000_000 => false,
             1_000_000_000 => true,
-            _ => return Some(R::TimebaseOrRttRange),
+            _ => return Err(R::TimebaseOrRttRange),
         };
         let now_us = timebase.us_from_ticks(now);
         let last_sent_us = timebase.us_from_ticks(self.last_sent);
+        let rto_us = timebase.us_from_ticks(self.rto());
         if self.config.rto_min_us > u64::from(u16::MAX) * 16
             || now_us.saturating_sub(last_sent_us) >= (1u64 << 31)
-            || timebase.us_from_ticks(self.rto()) > u64::from(u16::MAX) * 16
+            || rto_us > u64::from(u16::MAX) * 16
         {
-            return Some(R::TimebaseOrRttRange);
+            return Err(R::TimebaseOrRttRange);
         }
-        if let Some(srtt_t) = self.rtt.srtt() {
-            let max_t = if ns_timebase {
-                2_000_000_000u64
-            } else {
-                60_000_000u64
-            };
-            if srtt_t > max_t || self.rtt.variance() > max_t {
-                return Some(R::TimebaseOrRttRange);
+        let (has_srtt, srtt_ticks, rttvar_ticks) = match self.rtt.srtt() {
+            Some(srtt_t) => {
+                let var_t = self.rtt.variance();
+                let max_t = if ns_timebase { 2_000_000_000u64 } else { 60_000_000u64 };
+                if srtt_t > max_t || var_t > max_t {
+                    return Err(R::TimebaseOrRttRange);
+                }
+                (true, srtt_t as u32, var_t as u32)
             }
-        }
+            None => (false, 0, 0),
+        };
         let flight_bytes = self.snd_nxt.distance_from(self.snd_una);
         let needs_cc_active =
             allow_live_flights && (flight_bytes != 0 || self.congestion.hystart_in_round_or_css());
@@ -17928,17 +15072,18 @@ impl Connection {
         };
         let peer_shift = if self.scaling { self.peer_scale } else { 0 };
         if eff_mss == 0
+            || max_payload_per_flight == 0
             || self.snd_wnd < u32::from(eff_mss)
             || (self.snd_wnd >> peer_shift) > u32::from(u16::MAX)
             || self.congestion.cwnd() < min_cwnd
             || self.send.capacity() < usize::from(eff_mss)
         {
-            return Some(R::WindowOrCwndSmall);
+            return Err(R::WindowOrCwndSmall);
         }
         if self.timestamps
             && self.config.timestamp_bytes_per_tick < u32::from(eff_mss).saturating_mul(2)
         {
-            return Some(R::SocketOrFeatureIneligible);
+            return Err(R::SocketOrFeatureIneligible);
         }
         let local_shift = if self.scaling { self.local_scale } else { 0 };
         let candidate =
@@ -17946,11 +15091,10 @@ impl Connection {
         let candidate_bytes = u32::from(candidate) << local_shift;
         let old_wnd = self.receive_window();
         if old_wnd > candidate_bytes || old_wnd < u32::from(eff_mss) {
-            return Some(R::WindowOrCwndSmall);
+            return Err(R::WindowOrCwndSmall);
         }
         if allow_live_flights {
-            if flight_bytes > max_payload_bytes
-                || self.send.len() != flight_bytes as usize
+            if self.send.len() != flight_bytes as usize
                 || self.send_base != self.snd_una
                 || self.send.has_shared()
                 || self.send.has_ptb_marks()
@@ -17959,19 +15103,25 @@ impl Connection {
                 || !self.rack.valid()
                 || (flight_bytes == 0 && self.rack.len() != 0)
             {
-                return Some(R::SendOrFlightIneligible);
+                return Err(R::SendOrFlightIneligible);
             }
-            let allow_gso =
-                crate::fast_path::fast_path_allows_gso_flights(eff_mss, max_payload_per_flight);
-            if !self.rack.can_extract_clean_flights_quick(
-                self.snd_una,
-                self.snd_nxt,
-                max_flights,
-                eff_mss,
-                max_payload_per_flight,
-                allow_gso,
-            ) {
-                return Some(R::SendOrFlightIneligible);
+            if let Some((max_flights, max_payload_bytes)) = flight_bounds {
+                let allow_gso = crate::fast_path::fast_path_allows_gso_flights(
+                    eff_mss,
+                    max_payload_per_flight,
+                );
+                if flight_bytes > max_payload_bytes
+                    || !self.rack.can_extract_clean_flights_quick(
+                        self.snd_una,
+                        self.snd_nxt,
+                        max_flights,
+                        eff_mss,
+                        max_payload_per_flight,
+                        allow_gso,
+                    )
+                {
+                    return Err(R::SendOrFlightIneligible);
+                }
             }
         } else if self.send.len() != 0
             || self.snd_una != self.snd_nxt
@@ -17979,13 +15129,91 @@ impl Connection {
             || self.rack.len() != 0
             || !self.rack.valid()
         {
-            return Some(R::SendOrFlightIneligible);
+            return Err(R::SendOrFlightIneligible);
         }
-        None
+        let peer_wnd_wire = (self.snd_wnd >> peer_shift) as u16;
+        Ok(FastPathEligible {
+            peer_v4,
+            eff_mss,
+            ns_timebase,
+            last_sent_us,
+            rto_us,
+            has_srtt,
+            srtt_ticks,
+            rttvar_ticks,
+            needs_cc_active,
+            candidate,
+            deficit: candidate_bytes - old_wnd,
+            peer_wnd_wire,
+            snd_wnd_unscaled_rem: (self.snd_wnd - (u32::from(peer_wnd_wire) << peer_shift)) as u16,
+        })
     }
 
-    /// Evaluate all RPC fast-path eligibility invariants and build a 64-byte
-    /// [`crate::HotFastPathConn`] snapshot plus cold graduation metadata when eligible.
+    #[inline]
+    pub(crate) fn fast_path_eligible_quick(&self, max_payload_per_flight: u16) -> bool {
+        if self.send.len() != 0
+            || self.snd_una != self.snd_nxt
+            || self.send_base != self.snd_una
+            || self.rack.len() != 0
+            || !self.rack.valid()
+        {
+            return false;
+        }
+        let Ok((_, eff_mss)) = self.fast_path_check_core(false, true, max_payload_per_flight, None)
+        else {
+            return false;
+        };
+        let peer_shift = if self.scaling { self.peer_scale } else { 0 };
+        eff_mss != 0
+            && max_payload_per_flight != 0
+            && self.snd_wnd >= u32::from(eff_mss)
+            && (self.snd_wnd >> peer_shift) <= u32::from(u16::MAX)
+            && self.congestion.cwnd() >= u32::from(eff_mss)
+            && self.send.capacity() >= usize::from(eff_mss)
+    }
+
+    #[inline]
+    pub(crate) fn fast_path_eligible_with_flights_quick(
+        &self,
+        now: Instant,
+        max_flights: u16,
+        max_payload_per_flight: u16,
+        max_payload_bytes: u32,
+    ) -> bool {
+        self.fast_path_check_full(
+            now,
+            max_payload_per_flight,
+            true,
+            true,
+            None,
+            Some((max_flights, max_payload_bytes)),
+        )
+        .is_ok()
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn fast_path_diagnose_graduate_reject(
+        &self,
+        now: Instant,
+        max_flights: u16,
+        max_payload_per_flight: u16,
+        max_payload_bytes: u32,
+        allow_live_flights: bool,
+        defer_pending_ack: bool,
+    ) -> Option<crate::FastPathGraduateRejectReason> {
+        self.fast_path_check_full(
+            now,
+            max_payload_per_flight,
+            allow_live_flights,
+            defer_pending_ack,
+            None,
+            Some((max_flights, max_payload_bytes)),
+        )
+        .err()
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn fast_path_candidate(
         &self,
@@ -18022,248 +15250,70 @@ impl Connection {
         max_payload_per_flight: u16,
     ) -> Option<(crate::HotFastPathConn, crate::fast_path::FastPathCandidateMeta)> {
         use crate::fast_path::{
-            HotFastPathConn, FAST_PATH_OK, FAST_PATH_FLAG_ADAPTIVE_ACK, FAST_PATH_FLAG_ATO_AT_FLOOR,
-            FAST_PATH_FLAG_HAS_COLD, FAST_PATH_FLAG_HAS_SRTT, FAST_PATH_FLAG_HYSTART_ACTIVE, FAST_PATH_FLAG_NS_TIMEBASE,
-            FAST_PATH_FLAG_RCV_GROW_NEEDED, FAST_PATH_FLAG_RCV_TUNED, FAST_PATH_FLAG_RX_TIME_IN_META,
-            FAST_PATH_FLAG_SCALING, FAST_PATH_FLAG_TIMESTAMPS, FAST_PATH_FLAG_TX_CSUM_OFFLOAD,
-            FAST_PATH_FLAG_WND_THRESH_IS_MSS, FAST_PATH_FLAG_ZERO_RTT_BLOCKED, FAST_PATH_LOCAL_SCALE_SHIFT,
-            FAST_PATH_MIN_RTT_COLD, FAST_PATH_NONE_U16, FAST_PATH_PEER_SCALE_SHIFT, FAST_PATH_STATE_SHIFT,
-            FastPathCandidateMeta,
+            FAST_PATH_FLAG_ACK_DELAYED, FAST_PATH_FLAG_ACK_PENDING, FAST_PATH_FLAG_ADAPTIVE_ACK,
+            FAST_PATH_FLAG_ATO_AT_FLOOR, FAST_PATH_FLAG_HAS_COLD, FAST_PATH_FLAG_HAS_SRTT,
+            FAST_PATH_FLAG_HYSTART_ACTIVE, FAST_PATH_FLAG_NS_TIMEBASE,
+            FAST_PATH_FLAG_RCV_GROW_NEEDED, FAST_PATH_FLAG_RCV_TUNED,
+            FAST_PATH_FLAG_RX_TIME_IN_META, FAST_PATH_FLAG_SCALING, FAST_PATH_FLAG_TIMESTAMPS,
+            FAST_PATH_FLAG_TX_CSUM_OFFLOAD, FAST_PATH_FLAG_WND_THRESH_IS_MSS,
+            FAST_PATH_FLAG_ZERO_RTT_BLOCKED, FAST_PATH_LOCAL_SCALE_SHIFT, FAST_PATH_MIN_RTT_COLD,
+            FAST_PATH_NONE_U16, FAST_PATH_OK, FAST_PATH_PEER_SCALE_SHIFT, FAST_PATH_STATE_SHIFT,
+            FastPathCandidateMeta, HotFastPathConn, PIPE_SLOT_WND_REM,
         };
-
-        if neigh_id == FAST_PATH_NONE_U16
-            || self.state != State::Established
-            || !self.handshake_complete
-            || self.shutdown
-            || self.read_closed
-            || self.ip_header_len != 20
-        {
+        if neigh_id == FAST_PATH_NONE_U16 {
             return None;
         }
-        let (core::net::IpAddr::V4(_), core::net::IpAddr::V4(peer_v4)) =
-            (self.ip.source, self.ip.destination)
-        else {
-            return None;
-        };
-        let flight_bytes = self.snd_nxt.distance_from(self.snd_una);
-        if allow_live_flights {
-            if self.send.len() != flight_bytes as usize
-                || self.send_base != self.snd_una
-                || self.send.has_shared()
-                || self.send.has_ptb_marks()
-                || self.send.record_ends_after(0)
-                || self.persist_deadline.is_some()
-                || !self.rack.valid()
-                || (flight_bytes == 0 && self.rack.len() != 0)
-            {
-                return None;
-            }
-        } else if self.send.len() != 0
-            || self.snd_una != self.snd_nxt
-            || self.send_base != self.snd_una
-            || self.rack.len() != 0
-            || !self.rack.valid()
-            || self.congestion.hystart_in_round_or_css()
-        {
-            return None;
-        }
-        // Empty receive queue and no active recovery, SACK, OOO, URG, ECN,
-        // PMTUD, PTB, pacing, keepalive, cork, timestamps, or pending control work.
-        if self.receive.has_data()
-            || self.receive.has_held_frames()
-            || self.receive.eof()
-            || self.receive.has_sack_blocks()
-            || self.receive.dsack_pending()
-            || self.receive.has_pending_report()
-            || !self.scoreboard.is_empty()
-            || !self.stream_output_only()
-            || self.pending_rst.is_some()
-            || self.sack_recovery.is_some()
-            || self.sack_post_rto.is_some()
-            || self.prr.is_some()
-            || self.congestion.in_recovery()
-            || self.congestion.ecn_prr_end().is_some()
-            || self.ecn_pause.is_some()
-            || self.ecn_send()
-            || self.ecn_feedback()
-            || self.ecn_echo
-            || self.ecn_cwr_pending
-            || self.consecutive_timeouts != 0
-            || self.snd_up.is_some()
-            || self.advertised_snd_up.is_some()
-            || self.pmtud_blocks_fast_path()
-            || self.keepalive_active()
-            || self.cork
-            || self.more
-            || self.tx_timestamps_active()
-            || self.has_rx_timestamps
-            || self.timestamp_ambiguous
-            || self.ack_nomem
-            || self.send_backpressured
-            || self.send_memory_waiting
-            || self.local_resource_active()
-            || self.memory_pressure
-            || self.unacked_segments > 1
-            || (self.ack_pending
-                && (!defer_pending_ack
-                    || self.config.delayed_ack_us == 0
-                    || self.last_ack_sent == self.receive.next()))
-            || self.config.rto_min_us > u64::from(u16::MAX) * 16
-        {
-            return None;
-        }
-        if self.slow_path
-            && (self.cold.zone.is_some()
-                || self.cold.fin_sequence.is_some()
-                || self.cold.ecn_backoff.is_some()
-                || self.cold.tlp_flight.is_some()
-                || self.cold.tlp_end.is_some()
-                || self.cold.rcv_up.is_some())
-        {
-            return None;
-        }
-
+        let e = self
+            .fast_path_check_full(
+                now,
+                max_payload_per_flight,
+                allow_live_flights,
+                defer_pending_ack,
+                Some(path_mtu_payload),
+                None,
+            )
+            .ok()?;
         let timebase = self.config.timebase;
-        let ns_timebase = match timebase.units_per_second {
-            1_000_000 => false,
-            1_000_000_000 => true,
-            _ => return None,
-        };
-        let now_us = timebase.us_from_ticks(now);
-        let last_sent_us = timebase.us_from_ticks(self.last_sent);
-        if now_us.saturating_sub(last_sent_us) >= (1u64 << 31) {
-            return None;
-        }
-        let rto_us = timebase.us_from_ticks(self.rto());
-        if rto_us > u64::from(u16::MAX) * 16 {
-            return None;
-        }
-        let (has_srtt, srtt_ticks, rttvar_ticks) = match self.rtt.srtt() {
-            Some(srtt_t) => {
-                let var_t = self.rtt.variance();
-                let max_t = if ns_timebase { 2_000_000_000u64 } else { 60_000_000u64 };
-                if srtt_t > max_t || var_t > max_t {
-                    return None;
-                }
-                (true, srtt_t as u32, var_t as u32)
-            }
-            None => (false, 0, 0),
-        };
-        let rto_16us = ((rto_us / 16).max(u64::from(rto_min_16us)))
+        let rto_16us = ((e.rto_us / 16).max(u64::from(rto_min_16us)))
             .min(u64::from(u16::MAX))
             .max(1) as u16;
-
-        let opt_len: u16 = if self.timestamps { 12 } else { 0 };
-        let configured_limit = self
-            .configured_path_payload_limit()
-            .saturating_sub(20 + usize::from(opt_len));
-        let path_limit = usize::from(path_mtu_payload.saturating_sub(20 + opt_len));
-        let eff_mss = self
-            .mss
-            .min(configured_limit)
-            .min(path_limit)
-            .min(usize::from(u16::MAX)) as u16;
-        // Under CUBIC/HyStart++, require strictly `cwnd > eff_mss` on the pure
-        // 1-CL single-flight path so replies are never cwnd-limited without
-        // CC tracking; pipelined live-flight graduation runs full CC via
-        // `PIPE_SLOT_CC_ACTIVE` and only needs `cwnd >= eff_mss`.
-        let needs_cc_active =
-            allow_live_flights && (flight_bytes != 0 || self.congestion.hystart_in_round_or_css());
-        let min_cwnd = if !needs_cc_active && self.congestion.is_cubic() {
-            u32::from(eff_mss).saturating_add(1)
-        } else {
-            u32::from(eff_mss)
-        };
-        let max_fast_window =
-            crate::fast_path::fast_path_max_window(eff_mss, max_payload_per_flight);
-        let eff_send_window = self
-            .congestion
-            .cwnd()
-            .min(self.snd_wnd)
-            .min(self.send.capacity().min(u32::MAX as usize) as u32);
-        if eff_mss == 0
-            || max_payload_per_flight == 0
-            || self.snd_wnd < u32::from(eff_mss)
-            || self.congestion.cwnd() < min_cwnd
-            || self.send.capacity() < usize::from(eff_mss)
-            || eff_send_window > max_fast_window
-            || (self.timestamps
-                && self.config.timestamp_bytes_per_tick < u32::from(eff_mss).saturating_mul(2))
-        {
-            return None;
-        }
-
-        // Exact `select_receive_window` candidate and unopened deficit.
-        let local_shift = if self.scaling { self.local_scale } else { 0 };
-        let quota = self.read_window_ceiling();
-        let candidate = (quota >> local_shift).min(u32::from(u16::MAX)) as u16;
-        let candidate_bytes = u32::from(candidate) << local_shift;
-        let old_wnd = self.receive_window();
-        if old_wnd > candidate_bytes || old_wnd < u32::from(eff_mss) {
-            return None;
-        }
-        let deficit = candidate_bytes - old_wnd;
         let window_threshold = self.window_threshold();
-
-        let peer_shift = if self.scaling { self.peer_scale } else { 0 };
-        if (self.snd_wnd >> peer_shift) > u32::from(u16::MAX) {
-            return None;
-        }
-        let peer_wnd_wire = (self.snd_wnd >> peer_shift) as u16;
-        let snd_wnd_unscaled_rem =
-            (self.snd_wnd - (u32::from(peer_wnd_wire) << peer_shift)) as u16;
-
-        // Track only fresh fast-path RTT samples observed in the current fast
-        // window (<= 8.39s before rolling into `Rack`'s sliding window), so old
-        // cold `rack.min_rtt()` values are never re-injected as fresh samples.
-        let min_rtt_us = FAST_PATH_MIN_RTT_COLD;
-
-        let eff_local_scale = if self.scaling { self.local_scale } else { 0 };
-        let eff_peer_scale = if self.scaling { self.peer_scale } else { 0 };
+        let (eff_local_scale, eff_peer_scale) = if self.scaling {
+            (self.local_scale, self.peer_scale)
+        } else {
+            (0, 0)
+        };
         let mut hot_flags = FAST_PATH_OK
             | FAST_PATH_FLAG_HAS_COLD
             | ((4u32 & 0xF) << FAST_PATH_STATE_SHIFT)
             | ((u32::from(eff_local_scale) & 0xF) << FAST_PATH_LOCAL_SCALE_SHIFT)
             | ((u32::from(eff_peer_scale) & 0xF) << FAST_PATH_PEER_SCALE_SHIFT);
-        if self.timestamps {
-            hot_flags |= FAST_PATH_FLAG_TIMESTAMPS;
-        }
-        if self.scaling {
-            hot_flags |= FAST_PATH_FLAG_SCALING;
-        }
-        if self.config.tcp_checksum_offload {
-            hot_flags |= FAST_PATH_FLAG_TX_CSUM_OFFLOAD;
-        }
-        if has_srtt {
-            hot_flags |= FAST_PATH_FLAG_HAS_SRTT;
-        }
-        if self.rtt_sample_after > now {
-            hot_flags |= FAST_PATH_FLAG_ZERO_RTT_BLOCKED;
-        }
-        if self.receive_tuned {
-            hot_flags |= FAST_PATH_FLAG_RCV_TUNED;
-            if (self.rcv_ssthresh as usize) < self.receive_capacity {
-                hot_flags |= FAST_PATH_FLAG_RCV_GROW_NEEDED;
+        for (cond, bit) in [
+            (self.timestamps, FAST_PATH_FLAG_TIMESTAMPS),
+            (self.scaling, FAST_PATH_FLAG_SCALING),
+            (self.config.tcp_checksum_offload, FAST_PATH_FLAG_TX_CSUM_OFFLOAD),
+            (e.has_srtt, FAST_PATH_FLAG_HAS_SRTT),
+            (self.rtt_sample_after > now, FAST_PATH_FLAG_ZERO_RTT_BLOCKED),
+            (self.receive_tuned, FAST_PATH_FLAG_RCV_TUNED),
+            (
+                self.receive_tuned && (self.rcv_ssthresh as usize) < self.receive_capacity,
+                FAST_PATH_FLAG_RCV_GROW_NEEDED,
+            ),
+            (e.ns_timebase, FAST_PATH_FLAG_NS_TIMEBASE),
+            (self.congestion.hystart_active(), FAST_PATH_FLAG_HYSTART_ACTIVE),
+            (window_threshold == u32::from(e.eff_mss), FAST_PATH_FLAG_WND_THRESH_IS_MSS),
+        ] {
+            if cond {
+                hot_flags |= bit;
             }
         }
-        if ns_timebase {
-            hot_flags |= FAST_PATH_FLAG_NS_TIMEBASE;
-        }
-        if self.congestion.hystart_active() {
-            hot_flags |= FAST_PATH_FLAG_HYSTART_ACTIVE;
-        }
-        if window_threshold == u32::from(eff_mss) {
-            hot_flags |= FAST_PATH_FLAG_WND_THRESH_IS_MSS;
-        }
-
         let prev_rx_instant = self
             .ack_receive
-            .map(|(t, _)| t)
-            .unwrap_or(self.last_data_received);
+            .map_or(self.last_data_received, |(t, _)| t);
         let init_last_rx_us = timebase.us_from_ticks(prev_rx_instant) as u32;
         if self.config.adaptive_ack {
             hot_flags |= FAST_PATH_FLAG_ADAPTIVE_ACK | FAST_PATH_FLAG_RX_TIME_IN_META;
-            let gap_to_tx = last_sent_us.saturating_sub(timebase.us_from_ticks(prev_rx_instant));
+            let gap_to_tx = e.last_sent_us.saturating_sub(timebase.us_from_ticks(prev_rx_instant));
             if self.ack_engine_initialized
                 && self.ack_quick == 0
                 && self.ack_ato == u64::from(self.ack_floor)
@@ -18272,22 +15322,14 @@ impl Connection {
                 hot_flags |= FAST_PATH_FLAG_ATO_AT_FLOOR;
             }
         }
-
-        let has_pending_ack = self.ack_pending
-            || self.ack_deadline.is_some()
-            || self.last_ack_sent != self.receive.next();
-        if has_pending_ack {
-            hot_flags |= crate::fast_path::FAST_PATH_FLAG_ACK_PENDING | FAST_PATH_FLAG_RX_TIME_IN_META;
+        if self.ack_pending || self.ack_deadline.is_some() || self.last_ack_sent != self.receive.next()
+        {
+            hot_flags |= FAST_PATH_FLAG_ACK_PENDING | FAST_PATH_FLAG_RX_TIME_IN_META;
             if self.last_ack_sent != self.receive.next() {
-                hot_flags |= crate::fast_path::FAST_PATH_FLAG_ACK_DELAYED;
+                hot_flags |= FAST_PATH_FLAG_ACK_DELAYED;
             }
         }
-
-        let hot_deficit = if deficit >= u32::from(u16::MAX) {
-            u16::MAX
-        } else {
-            deficit as u16
-        };
+        let hot_deficit = e.deficit.min(u32::from(u16::MAX)) as u16;
         let candidate_meta = FastPathCandidateMeta {
             window_threshold,
             init_last_rx_us,
@@ -18299,8 +15341,8 @@ impl Connection {
             unacked_rx_bytes: self.unacked_bytes,
             last_ack_sent: self.last_ack_sent.0,
             rtt_sample_after: self.rtt_sample_after,
-            rcv_wnd_deficit_u32: if hot_deficit == u16::MAX { deficit } else { 0 },
-            needs_cc_active,
+            rcv_wnd_deficit_u32: if hot_deficit == u16::MAX { e.deficit } else { 0 },
+            needs_cc_active: e.needs_cc_active,
             snd_sml: self.snd_sml.0,
             max_snd_wnd: self.max_snd_wnd,
             pacing: self.config.pacing,
@@ -18313,14 +15355,13 @@ impl Connection {
                 && self.ack_engine_initialized
                 && !self.ack_interactive
                 && self.ack_receive.is_some(),
-            snd_wnd_unscaled_rem,
+            snd_wnd_unscaled_rem: e.snd_wnd_unscaled_rem,
         };
-
         Some((
             HotFastPathConn {
                 wire_ports: self.wire_ports,
-                ipv4_dst: u32::from_ne_bytes(peer_v4.octets()),
-                peer_wnd_wire,
+                ipv4_dst: u32::from_ne_bytes(e.peer_v4.octets()),
+                peer_wnd_wire: e.peer_wnd_wire,
                 last_rx_delta_us: u16::MAX,
                 hot_flags,
                 snd_una: self.snd_una.0,
@@ -18328,17 +15369,17 @@ impl Connection {
                 rcv_nxt: self.receive.next().0,
                 ts_recent: self.ts_recent,
                 ts_offset: self.timestamp_offset,
-                last_tx_us: last_sent_us as u32,
-                srtt_ticks,
-                rttvar_ticks,
+                last_tx_us: e.last_sent_us as u32,
+                srtt_ticks: e.srtt_ticks,
+                rttvar_ticks: e.rttvar_ticks,
                 rto_16us,
-                min_rtt_us,
-                mss: eff_mss,
-                rcv_wnd_wire: candidate,
+                min_rtt_us: FAST_PATH_MIN_RTT_COLD,
+                mss: e.eff_mss,
+                rcv_wnd_wire: e.candidate,
                 pseudo_sum: self.pseudo_header.address_protocol_sum(),
                 neigh_id,
-                tx_slot: if snd_wnd_unscaled_rem != 0 {
-                    crate::fast_path::PIPE_SLOT_WND_REM
+                tx_slot: if e.snd_wnd_unscaled_rem != 0 {
+                    PIPE_SLOT_WND_REM
                 } else {
                     FAST_PATH_NONE_U16
                 },
@@ -18348,10 +15389,6 @@ impl Connection {
         ))
     }
 
-    /// Read-only Phase 1 of live-flight RPC graduation: validate eligibility,
-    /// extract `0..=out_flights.len()` clean original single-segment flights
-    /// from `Rack`, and copy their exact contiguous payload bytes into
-    /// `payload_buf` with zero state mutation.
     #[cold]
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
@@ -18395,22 +15432,17 @@ impl Connection {
             payload_buf.len(),
             out_flights,
         )?;
-        if count == 0 || count > usize::from(crate::FAST_PATH_MAX_PIPE_FLIGHT) {
-            return None;
-        }
-        if !self
-            .send
-            .copy_exact_chunks(pool.arena(), 0, &mut payload_buf[..flight_bytes])
+        if count == 0
+            || count > usize::from(crate::FAST_PATH_MAX_PIPE_FLIGHT)
+            || !self
+                .send
+                .copy_exact_chunks(pool.arena(), 0, &mut payload_buf[..flight_bytes])
         {
             return None;
         }
         Some((hot, cand, count))
     }
 
-    /// Infallible Phase 2 of live-flight RPC graduation: release cold
-    /// `SendBuffer` chunks and `Rack` intervals now owned by the fast path,
-    /// rewind cold `snd_nxt` to `snd_una`, clear cold loss timers, and return
-    /// `(old_buffer_charge, new_buffer_charge, init_ack_progress_instant)`.
     #[cold]
     #[inline(never)]
     pub(crate) fn fast_path_commit_graduate_with_cold_flights(
@@ -18433,11 +15465,6 @@ impl Connection {
         (old_charge, self.buffer_charge(), init_ack_progress)
     }
 
-    /// In-place DRS receive window growth for pipelined fast-path segments
-    /// (`req_len >= 128` while `rcv_ssthresh < receive_capacity`), matching
-    /// `Connection::input_connected` (`measure_receive_scaling` -> `grow_window`
-    /// -> `received_mss.observe`) without demoting `FAST_PATH_OK`.
-    /// Returns `(new_candidate_wire, new_window_threshold, still_grow_needed)`.
     #[cold]
     #[inline(never)]
     pub(crate) fn fast_path_grow_window_in_place(
@@ -18454,13 +15481,13 @@ impl Connection {
         if self.receive_tuned && req_len >= 128 && !self.memory_pressure {
             let room = space.saturating_sub(self.rcv_ssthresh);
             if room != 0 {
-                let increment = if self.win_from_space(frame_truesize) <= req_len {
+                let inc = if self.win_from_space(frame_truesize) <= req_len {
                     2 * u32::from(self.advertised_payload_mss())
                 } else {
                     self.grow_window_slow(req_len, frame_truesize)
                 };
-                if increment != 0 {
-                    self.rcv_ssthresh += room.min(increment.max(2 * req_len as u32));
+                if inc != 0 {
+                    self.rcv_ssthresh += room.min(inc.max(2 * req_len as u32));
                     self.refresh_read_window_cutoff();
                 }
             }
@@ -18470,13 +15497,9 @@ impl Connection {
         let local_shift = if self.scaling { self.local_scale } else { 0 };
         let candidate =
             (self.read_window_ceiling() >> local_shift).min(u32::from(u16::MAX)) as u16;
-        let still_needed = self.receive_tuned && self.rcv_ssthresh < space;
-        (candidate, self.window_threshold(), still_needed)
+        (candidate, self.window_threshold(), self.receive_tuned && self.rcv_ssthresh < space)
     }
 
-    /// Exact `select_receive_window` calculation when unread fast-path RX
-    /// frames are queued in the caller's per-connection fast-RX buffer
-    /// (`unread_rmem = unread_rx_truesize + unread_rx_segs * RX_ENTRY_TRUESIZE`).
     #[inline]
     pub(crate) fn fast_path_select_window_with_unread(
         &self,
@@ -18503,9 +15526,15 @@ impl Connection {
         }
     }
 
-    /// Flush prior single-flight fast-path RTT / HyStart++ progress into cold
-    /// `Connection` when transitioning from 1-in-flight into multi-in-flight
-    /// pipelined mode (`1 -> 2` flights or partial ACK).
+    fn close_iw_epoch(&mut self) {
+        if self.iw_open
+            && let Some(ep) = &mut self.cold.iw_epoch
+        {
+            ep.open = false;
+            self.iw_open = false;
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn fast_path_flush_single_flight_cc(
         &mut self,
@@ -18534,18 +15563,11 @@ impl Connection {
                     rtt_ticks,
                 );
             }
-            if self.iw_open
-                && let Some(ep) = &mut self.cold.iw_epoch
-            {
-                ep.open = false;
-                self.iw_open = false;
-            }
+            self.close_iw_epoch();
         }
         self.congestion.cwnd()
     }
 
-    /// Mirror `Connection::account_data_flight` + `on_startup_sent` for one
-    /// multi-in-flight pipelined fast-path TX segment or GSO super-segment.
     #[inline]
     pub(crate) fn fast_path_on_pipelined_tx(
         &mut self,
@@ -18568,15 +15590,9 @@ impl Connection {
 
     #[inline]
     pub(crate) fn fast_path_min_single_flight_cwnd(&self, eff_mss: u16) -> u32 {
-        if self.congestion.is_cubic() {
-            u32::from(eff_mss).saturating_add(1)
-        } else {
-            u32::from(eff_mss)
-        }
+        u32::from(eff_mss).saturating_add(u32::from(self.congestion.is_cubic()))
     }
 
-    /// Mirror `Connection::accept_ack_inner` RTT + CUBIC + HyStart++ state
-    /// transitions for one multi-in-flight pipelined fast-path ACK.
     #[allow(clippy::too_many_arguments)]
     #[inline]
     pub(crate) fn fast_path_on_pipelined_ack(
@@ -18614,60 +15630,39 @@ impl Connection {
             });
         let flight_after = snd_nxt.distance_from(ack);
         if flight_after == 0 {
-            let _ = self
-                .congestion
-                .on_drained_ack(ack, acked_bytes, startup_ack);
+            let _ = self.congestion.on_drained_ack(ack, acked_bytes, startup_ack);
         } else {
             let _ = self
                 .congestion
                 .on_ack_with_ecn(ack, acked_bytes, flight_after, false, startup_ack);
         }
-        if acked_bytes > 0
-            && self.iw_open
-            && let Some(ep) = &mut self.cold.iw_epoch
-        {
-            ep.open = false;
-            self.iw_open = false;
+        if acked_bytes > 0 {
+            self.close_iw_epoch();
         }
         (self.congestion.cwnd(), self.congestion.ssthresh())
     }
 
-    /// Record a fast-path minimum RTT sample directly into RACK's sliding window
-    /// (used when flushing single-flight `HotFastPathConn::min_rtt_us` on transition
-    /// into pipelined mode so `Rack` becomes authoritative with tick precision).
     #[inline]
     pub(crate) fn fast_path_sample_rack_min_rtt(&mut self, rtt_ticks: u64, now: Instant) {
         self.rack.sample(rtt_ticks, now);
     }
 
-    /// Notify CUBIC of a peer window update that became receiver-limited
-    /// (`send_window < cwnd`) on a non-advancing pipelined fast-path segment.
     #[inline]
     pub(crate) fn fast_path_on_pipelined_window_update(&mut self, now: Instant, send_window: u32) {
         self.congestion.on_window_update(now, send_window);
     }
 
-    /// Exact normal-path delayed-ACK duration in caller ticks (`0` when disabled,
-    /// current adaptive `ack_ato` when `adaptive_ack` is enabled, else `ack_max`).
     #[inline]
     pub(crate) fn fast_path_delayed_ack_delay_ticks(&self) -> u64 {
         if self.config.delayed_ack_us == 0 {
             0
         } else if self.config.adaptive_ack {
-            if self.ack_ato != 0 {
-                self.ack_ato
-            } else {
-                u64::from(self.ack_floor)
-            }
+            if self.ack_ato != 0 { self.ack_ato } else { u64::from(self.ack_floor) }
         } else {
             u64::from(self.ack_max)
         }
     }
 
-    /// Evaluate `Connection::adaptive_receive` in-place for the pipelined RPC
-    /// fast path, including `gap > rto_ticks` (sets `ack_quick` & clears
-    /// `ack_interactive` directly without demoting `FAST_PATH_OK`). Returns
-    /// `(need_immediate_ack, ato_at_floor_and_no_quick)`.
     pub(crate) fn fast_path_adaptive_receive_pipelined_at(
         &mut self,
         prev_rx: Instant,
@@ -18676,44 +15671,33 @@ impl Connection {
         remaining_wnd: u32,
     ) -> (bool, bool) {
         let min = u64::from(self.ack_floor);
+        let max = u64::from(self.ack_max);
+        let quick = |w: u32, mss: u16| {
+            let b = w / (2 * u32::from(mss));
+            if b == 0 { 2 } else { b.min(16) as u8 }
+        };
         if !self.ack_engine_initialized {
-            self.ack_ato = min.clamp(min, u64::from(self.ack_max));
-            let budget = remaining_wnd / (2 * u32::from(self.receive_mss()));
-            self.ack_quick = if budget == 0 { 2 } else { budget.min(16) as u8 };
-            self.ack_receive = Some((at, true));
-            self.ack_engine_initialized = true;
-            let immediate_ack = self.ack_quick != 0 && !self.ack_interactive;
-            let at_floor = self.ack_ato == min && self.ack_quick == 0;
-            return (immediate_ack, at_floor);
-        }
-        let last = self
-            .ack_receive
-            .map(|(t, _)| t.max(prev_rx))
-            .unwrap_or(prev_rx);
-        let gap = at.saturating_sub(last);
-        if gap > rto_ticks {
-            let budget = remaining_wnd / (2 * u32::from(self.receive_mss()));
-            self.ack_quick = if budget == 0 { 2 } else { budget.min(16) as u8 };
-            self.ack_interactive = false;
-        } else if gap <= min / 2 {
-            if self.ack_ato != min {
-                self.ack_ato = (self.ack_ato / 2 + min / 2).clamp(min, u64::from(self.ack_max));
+            self.ack_ato = min.clamp(min, max);
+            self.ack_quick = quick(remaining_wnd, self.receive_mss());
+        } else {
+            let last = self.ack_receive.map_or(prev_rx, |(t, _)| t.max(prev_rx));
+            let gap = at.saturating_sub(last);
+            if gap > rto_ticks {
+                self.ack_quick = quick(remaining_wnd, self.receive_mss());
+                self.ack_interactive = false;
+            } else if gap <= min / 2 {
+                if self.ack_ato != min {
+                    self.ack_ato = (self.ack_ato / 2 + min / 2).clamp(min, max);
+                }
+            } else if gap < self.ack_ato {
+                self.ack_ato = (self.ack_ato / 2).saturating_add(gap).clamp(min, max);
             }
-        } else if gap < self.ack_ato {
-            self.ack_ato = (self.ack_ato / 2)
-                .saturating_add(gap)
-                .clamp(min, u64::from(self.ack_max));
         }
         self.ack_receive = Some((at, true));
         self.ack_engine_initialized = true;
-        let immediate_ack = self.ack_quick != 0 && !self.ack_interactive;
-        let at_floor = self.ack_ato == min && self.ack_quick == 0;
-        (immediate_ack, at_floor)
+        (self.ack_quick != 0 && !self.ack_interactive, self.ack_ato == min && self.ack_quick == 0)
     }
 
-    /// Mirror `Connection::adaptive_departure` in-place for pipelined fast-path
-    /// replies and pure ACKs (`ack_quick` decrement and `ack_interactive`
-    /// restoration). Returns `true` when `ack_ato == ack_floor && ack_quick == 0`.
     pub(crate) fn fast_path_adaptive_departure_pipelined_at(
         &mut self,
         rx_at: Instant,
@@ -18736,8 +15720,6 @@ impl Connection {
         self.ack_ato == u64::from(self.ack_floor) && self.ack_quick == 0
     }
 
-    /// Record exact adaptive-ACK reply timing when reply departure is separated
-    /// from request arrival (`adaptive_departure`).
     pub(crate) fn fast_path_note_adaptive_reply(&mut self, rx_at: Instant, tx_at: Instant) {
         self.ack_receive = Some((rx_at, true));
         if self.config.adaptive_ack
@@ -18749,11 +15731,6 @@ impl Connection {
         }
     }
 
-    /// Periodic DRS receive-autotuning tick on fast-path RX: updates receiver
-    /// RTT (`rcv_rtt_measure_ts` / `rcv_rtt_measure`) and runs `rcvbuf_grow` /
-    /// `raise_receive_clamp` directly when due (without evicting `FAST_PATH_OK`,
-    /// since raising `receive_capacity` leaves `rcv_ssthresh` and
-    /// `read_window_ceiling()` unchanged). Returns `(rcv_grow_needed, window_threshold)`.
     pub(crate) fn fast_path_check_rcv_autotune(
         &mut self,
         at: Instant,
@@ -18788,11 +15765,9 @@ impl Connection {
         if self.receive_space_adjust_due() {
             let live_read = self.received_read.saturating_add(rx_bytes_delta);
             let copied = live_read.saturating_sub(self.cold.rcvq_seq) as usize;
-            let target = if copied > self.cold.rcvq_space {
-                self.rcvbuf_grow(copied)
-            } else {
-                None
-            };
+            let target = (copied > self.cold.rcvq_space)
+                .then(|| self.rcvbuf_grow(copied))
+                .flatten();
             self.cold.rcvq_seq = live_read;
             self.rcvq_time = self.now;
             if let Some(target) = target {
@@ -18800,10 +15775,7 @@ impl Connection {
             }
         }
         self.now = prev_now;
-        (
-            (self.rcv_ssthresh as usize) < self.receive_capacity,
-            self.window_threshold(),
-        )
+        ((self.rcv_ssthresh as usize) < self.receive_capacity, self.window_threshold())
     }
 
     #[inline]
@@ -18822,16 +15794,12 @@ impl Connection {
             .max(10)
             .max(self.rack.reordering as usize + 1);
         let limit = segments.saturating_mul(2 * mss).min(self.cold.send_max);
-        if limit > self.send_capacity {
+        (limit > self.send_capacity).then(|| {
             self.set_send_limit(limit);
-            Some(self.send_space().min(u32::MAX as usize) as u32)
-        } else {
-            None
-        }
+            self.send_space().min(u32::MAX as usize) as u32
+        })
     }
 
-    /// Synchronize 1-CL / pipelined fast-path progress back into cold
-    /// `Connection` state.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn fast_path_sync_from_hot(
         &mut self,
@@ -18861,10 +15829,6 @@ impl Connection {
             FAST_PATH_FLAG_ACK_DELAYED, FAST_PATH_FLAG_ACK_PENDING, FAST_PATH_FLAG_TIMESTAMPS,
             FAST_PATH_FLAG_ZERO_RTT_BLOCKED, FAST_PATH_MIN_RTT_COLD,
         };
-
-        // Fail closed before mutating any cold receive/send state if the cold
-        // receive frontier is non-empty or already past `hot.rcv_nxt`: never
-        // rewind `receive.next()` or silently discard a refused `reset_start`.
         let hot_rcv_nxt = Seq(hot.rcv_nxt);
         if !hot_rcv_nxt.at_or_after(self.receive.next())
             || self.receive.reset_start(hot_rcv_nxt).is_err()
@@ -18873,7 +15837,6 @@ impl Connection {
             self.abort();
             return false;
         }
-
         let timebase = self.config.timebase;
         let mut active_now = self.now.max(endpoint_now);
         if rx_bytes_delta > 0 {
@@ -18882,30 +15845,15 @@ impl Connection {
         if last_tx_updated {
             active_now = active_now.max(last_tx_instant);
         }
-
         self.send_base = Seq(hot.snd_una);
         self.snd_una = Seq(hot.snd_una);
         self.snd_sml = Seq(hot.snd_una);
-        if !hot.has_flight() {
-            self.snd_nxt = Seq(hot.snd_nxt);
-        } else {
-            // Advance cold `snd_nxt` up to `hot.snd_una` (the end of any prior
-            // fast-path rounds already retired) so `fast_path_inject_fast_flight(s)`
-            // can append the live unacked span `[snd_una, snd_nxt)` cleanly.
-            self.snd_nxt = Seq(hot.snd_una);
-        }
+        self.snd_nxt = Seq(if hot.has_flight() { hot.snd_una } else { hot.snd_nxt });
         self.rto_deadline = None;
         self.tlp_deadline = None;
         self.sample = None;
-        // Advance cold `self.now` to `active_now` while `flight() == 0` so
-        // subsequent timer arming (e.g. `fast_path_inject_fast_flight(s)`) never
-        // anchors TLP/RTO deadlines to a stale pre-graduation timestamp.
         self.commit_checked_time(active_now);
 
-        // Sync RFC 6298 RTT estimator FIRST (matching normal `accept_ack` order,
-        // before CUBIC `prepare_ack` / HyStart++) ONLY when a real fast-path RTT
-        // sample was taken (so `karn_pending`/`tlp_fresh_rtt` are never falsely
-        // cleared on a 0-sample exit).
         if rtt_sampled {
             self.rtt
                 .sync_from_fast(u64::from(hot.srtt_ticks), u64::from(hot.rttvar_ticks));
@@ -18919,8 +15867,10 @@ impl Connection {
             self.rtt_sample_after = after;
         }
         if hot.min_rtt_us != FAST_PATH_MIN_RTT_COLD {
-            let min_ticks = timebase.ticks_from_us(u64::from(hot.min_rtt_us));
-            self.rack.sample(min_ticks, active_now.max(last_tx_instant));
+            self.rack.sample(
+                timebase.ticks_from_us(u64::from(hot.min_rtt_us)),
+                active_now.max(last_tx_instant),
+            );
         }
         if let Some(rtt_ticks) = last_flight_rtt_ticks {
             self.rack
@@ -18945,32 +15895,22 @@ impl Connection {
             self.initial_pacing_open = false;
             self.send_backpressured = false;
             self.consecutive_timeouts = 0;
-            if self.iw_open
-                && let Some(ep) = &mut self.cold.iw_epoch
-            {
-                ep.open = false;
-                self.iw_open = false;
-            }
+            self.close_iw_epoch();
             self.progress_at = self.progress_at.max(active_now);
             self.application_progress_at = self.application_progress_at.max(active_now);
         }
 
-        // Cold receive queue frontier was already advanced to `hot.rcv_nxt`
-        // above; update cumulative RX byte totals and restore exact
-        // `advertised_edge` (accounting for SWS deficit).
         self.received_read = self.received_read.saturating_add(rx_bytes_delta);
         self.received_total = self.received_total.saturating_add(rx_bytes_delta);
         let local_shift = if self.scaling { self.local_scale } else { 0 };
         let remaining_wnd =
             (u32::from(hot.rcv_wnd_wire) << local_shift).saturating_sub(rcv_wnd_deficit);
-        let adv_edge = Seq(hot.rcv_nxt).wrapping_add(remaining_wnd);
+        let adv_edge = hot_rcv_nxt.wrapping_add(remaining_wnd);
         if adv_edge.after(self.advertised_edge) {
             self.advertised_edge = adv_edge;
         }
 
-        // RFC 9293 §3.10.7.4: keep WL1 = RCV.NXT, WL2 = SND.UNA and sync the
-        // latest in-order peer send window observed on the fast path.
-        self.wl1 = Seq(hot.rcv_nxt);
+        self.wl1 = hot_rcv_nxt;
         self.wl2 = Seq(hot.snd_una);
         let peer_shift = if self.scaling { self.peer_scale } else { 0 };
         let synced_wnd = (u32::from(hot.peer_wnd_wire) << peer_shift)
@@ -18984,7 +15924,8 @@ impl Connection {
             self.rare_timers.set(true);
         }
 
-        if (hot.hot_flags & FAST_PATH_FLAG_TIMESTAMPS) != 0 {
+        let has_ts = (hot.hot_flags & FAST_PATH_FLAG_TIMESTAMPS) != 0;
+        if has_ts {
             self.ts_recent = hot.ts_recent;
             self.ts_latest = hot.ts_recent;
         }
@@ -19000,7 +15941,7 @@ impl Connection {
         }
         if last_tx_updated {
             self.last_sent = last_tx_instant;
-            if (hot.hot_flags & FAST_PATH_FLAG_TIMESTAMPS) != 0 {
+            if has_ts {
                 self.last_timestamp_sent_at = Some(last_tx_instant);
             }
             if self.config.adaptive_ack
@@ -19013,27 +15954,25 @@ impl Connection {
             }
         }
 
-        // Delayed-ACK parity: anchor deadline to exact `last_rx_instant + exact_ato`
-        // (never firing a premature ACK on early promotion/invalidation, and
-        // matching `Connection::on_timeout` adaptive-ACK reset on expiry) and
-        // immediately ACK when >=2 unacked segments or >=2*RMSS accumulated.
         if (hot.hot_flags & FAST_PATH_FLAG_ACK_PENDING) != 0 {
-            let eff_segs = unacked_rx_segs.max(1).min(u16::from(u8::MAX)) as u8;
-            self.unacked_segments = self.unacked_segments.max(eff_segs);
+            self.unacked_segments = self
+                .unacked_segments
+                .max(unacked_rx_segs.clamp(1, u16::from(u8::MAX)) as u8);
             self.unacked_bytes = self.unacked_bytes.max(unacked_rx_bytes);
-            self.last_ack_sent = if let Some(exact) = exact_last_ack_sent {
-                Seq(exact)
-            } else if (hot.hot_flags & FAST_PATH_FLAG_ACK_DELAYED) != 0 {
-                Seq(hot.rcv_nxt.wrapping_sub(1))
-            } else {
-                Seq(hot.rcv_nxt)
-            };
+            self.last_ack_sent = exact_last_ack_sent.map_or_else(
+                || {
+                    Seq(hot
+                        .rcv_nxt
+                        .wrapping_sub(u32::from((hot.hot_flags & FAST_PATH_FLAG_ACK_DELAYED) != 0)))
+                },
+                Seq,
+            );
             let delay = self.fast_path_delayed_ack_delay_ticks();
             let due_at = last_rx_instant.saturating_add(delay);
-            let multi_seg_immediate = self.unacked_segments >= 2
+            let multi_seg = self.unacked_segments >= 2
                 || self.unacked_bytes >= 2 * u32::from(self.receive_mss());
             if delay == 0
-                || multi_seg_immediate
+                || multi_seg
                 || active_now >= due_at
                 || (self.config.adaptive_ack && self.ack_quick != 0 && !self.ack_interactive)
             {
@@ -19047,11 +15986,8 @@ impl Connection {
                 self.ack_deadline = Some(due_at);
             }
         } else {
-            self.ack_pending = false;
-            self.ack_deadline = None;
-            self.unacked_segments = 0;
-            self.unacked_bytes = 0;
-            self.last_ack_sent = Seq(hot.rcv_nxt);
+            self.fast_path_clear_satisfied_ack_deadline();
+            self.last_ack_sent = hot_rcv_nxt;
         }
 
         if let Some(p) = &mut self.cold.pmtud {
@@ -19062,23 +15998,11 @@ impl Connection {
                 active_now,
             );
         }
-
         self.send_deadline = None;
         self.arm_work();
         true
     }
 
-    /// Phase 1 (fallible, strictly atomic on budget refusal) of cold handoff for
-    /// 1..=`FAST_PATH_MAX_PIPE_FLIGHT` unacknowledged fast-path replies.
-    ///
-    /// Pre-checks the combined `BufferMemory` budget (`TxPool` chunks +
-    /// `SendBuffer` entries + `Rack` + `Scoreboard` sized for both total bytes
-    /// and `flights.len() + SPARE`), allocates ledgers/entries, and copies all
-    /// flight payloads into `self.send` BEFORE any cold TCP state (`snd_una`,
-    /// `snd_nxt`, `rcv_nxt`, `rtt`, `Rack` entries) is mutated. On error, rolls
-    /// back `self.send` to empty and returns `Err((old_charge, current_charge))`
-    /// so `Endpoint` keeps buffer accounting exact and leaves cold TCP state
-    /// completely clean for a later retry.
     #[cold]
     #[inline(never)]
     pub(crate) fn fast_path_stage_flights(
@@ -19089,32 +16013,26 @@ impl Connection {
         expect_cold_aligned: bool,
     ) -> Result<(usize, usize), (usize, usize)> {
         let old_charge = self.buffer_charge();
-        let Some(first) = flights.first() else {
-            return Err((old_charge, old_charge));
-        };
+        let fail = || Err((old_charge, old_charge));
+        let Some(first) = flights.first() else { return fail() };
         let last = flights.last().unwrap();
-        let mut total_bytes = 0usize;
-        let mut total_wire_segs = 0usize;
-        let mut expect_seq = first.seq_start;
+        let (mut total_bytes, mut total_wire_segs, mut expect_seq) = (0usize, 0usize, first.seq_start);
         for f in flights {
-            let flen = f.payload.len();
-            let segs = f.wire_seg_count();
+            let (flen, segs) = (f.payload.len(), f.wire_seg_count());
             if flen == 0
                 || f.seq_start != expect_seq
                 || flen != Seq(f.seq_end).distance_from(Seq(f.seq_start)) as usize
                 || (f.gso_size() != 0 && segs > usize::from(u16::MAX))
             {
-                return Err((old_charge, old_charge));
+                return fail();
             }
             expect_seq = f.seq_end;
-            let Some(next_total) = total_bytes.checked_add(flen) else {
-                return Err((old_charge, old_charge));
+            let (Some(nb), Some(ns)) =
+                (total_bytes.checked_add(flen), total_wire_segs.checked_add(segs))
+            else {
+                return fail();
             };
-            let Some(next_segs) = total_wire_segs.checked_add(segs) else {
-                return Err((old_charge, old_charge));
-            };
-            total_bytes = next_total;
-            total_wire_segs = next_segs;
+            (total_bytes, total_wire_segs) = (nb, ns);
         }
         if total_bytes == 0
             || total_bytes > self.send.capacity()
@@ -19125,103 +16043,22 @@ impl Connection {
                     || self.snd_una != Seq(first.seq_start)
                     || self.snd_nxt != Seq(first.seq_start)))
         {
-            return Err((old_charge, old_charge));
+            return fail();
         }
-
-        // Combined ledger requirement: cover BOTH byte-based ledger growth AND
-        // every pre-reserved wire segment slot across all scalar + GSO flights
-        // (so `Rack::len() == intervals.len() + super_extra <= capacity`) + SPARE.
         let (byte_wanted, byte_target) = self.ledger_growth(total_bytes);
         let flight_needed = total_wire_segs.saturating_add(SPARE);
-        let wanted_ledgers = byte_wanted.max(flight_needed);
-        let target_ledgers = byte_target.max(
-            flight_needed
-                .checked_next_power_of_two()
-                .unwrap_or(flight_needed),
-        );
+        let wanted = byte_wanted.max(flight_needed);
+        let target = byte_target.max(flight_needed.checked_next_power_of_two().unwrap_or(flight_needed));
         let chunk_cost = pool.growth_bytes(total_bytes);
         let needed_entries = self.send.needed_entries_for_copy(pool, total_bytes);
-        let grow_entries = !self.send.has_entry_room(needed_entries);
-        let grow_rack = self.rack.capacity() < wanted_ledgers;
-        let grow_scoreboard = !self.scoreboard.admits_entries(wanted_ledgers);
-
-        if chunk_cost != 0 || grow_entries || grow_rack || grow_scoreboard {
-            let Some(entries_est) = (if grow_entries {
-                self.send.entry_growth_bytes(needed_entries)
-            } else {
-                Some(0)
-            }) else {
-                return Err((old_charge, old_charge));
-            };
-            let Some(rack_est) = (if grow_rack {
-                self.rack.growth_bytes(target_ledgers)
-            } else {
-                Some(0)
-            }) else {
-                return Err((old_charge, old_charge));
-            };
-            let Some(sb_est) = (if grow_scoreboard {
-                Scoreboard::allocation_bytes(target_ledgers)
-            } else {
-                Some(0)
-            }) else {
-                return Err((old_charge, old_charge));
-            };
-            let Some(staged) = chunk_cost
-                .checked_add(entries_est)
-                .and_then(|v| v.checked_add(rack_est))
-                .and_then(|v| v.checked_add(sb_est))
-            else {
-                return Err((old_charge, old_charge));
-            };
-            if staged > max_additional_budget {
-                return Err((old_charge, old_charge));
-            }
-            let rack_growth = if grow_rack {
-                let Ok(g) = self.rack.prepare_growth(target_ledgers) else {
-                    return Err((old_charge, old_charge));
-                };
-                Some(g)
-            } else {
-                None
-            };
-            let sb_growth = if grow_scoreboard {
-                let Ok(sb) = self.scoreboard.grown(target_ledgers) else {
-                    return Err((old_charge, old_charge));
-                };
-                Some(sb)
-            } else {
-                None
-            };
-            let actual = rack_growth
-                .as_ref()
-                .map_or(0, |g| g.allocation_bytes())
-                .saturating_add(sb_growth.as_ref().map_or(0, Scoreboard::storage_bytes))
-                .saturating_add(entries_est)
-                .saturating_add(chunk_cost);
-            if actual > max_additional_budget {
-                return Err((old_charge, old_charge));
-            }
-            if grow_entries {
-                if self.send.reserve_entries(needed_entries).is_err() {
-                    return Err((old_charge, old_charge));
-                }
-                self.send_entries_charged = self.send.entries_storage_bytes();
-                self.large_send_ring = self.send_entries_charged > SEND_RING_RESERVE;
-            }
-            if let Some(g) = rack_growth {
-                self.rack.commit_growth(g, target_ledgers);
-            }
-            if let Some(sb) = sb_growth {
-                self.scoreboard = sb;
-            }
-            self.large_ledgers =
-                self.rack.allocation_bytes() + self.scoreboard.storage_bytes() > LEDGER_RESERVE;
+        if self
+            .grow_ledgers_and_entries(needed_entries, wanted, target, chunk_cost, max_additional_budget)
+            .is_err()
+        {
+            return fail();
         }
-
         for f in flights {
-            let written = self.send.append(pool, f.payload);
-            if written != f.payload.len() {
+            if self.send.append(pool, f.payload) != f.payload.len() {
                 self.send.truncate(pool, 0);
                 return Err((old_charge, self.buffer_charge()));
             }
@@ -19229,9 +16066,6 @@ impl Connection {
         Ok((old_charge, self.buffer_charge()))
     }
 
-    /// Phase 2 (infallible) of cold handoff for fast-path replies previously
-    /// staged via [`Connection::fast_path_stage_flights`] after hot state has
-    /// been synchronized into cold `Connection`.
     #[cold]
     #[inline(never)]
     pub(crate) fn fast_path_commit_staged_fast_flights(
@@ -19240,51 +16074,36 @@ impl Connection {
         cc_already_recorded: bool,
         last_ack_progress: Instant,
     ) {
-        let first = flights.first().expect("staged flights non-empty");
-        let last = flights.last().expect("staged flights non-empty");
+        let (first, last) = (
+            flights.first().expect("staged flights non-empty"),
+            flights.last().expect("staged flights non-empty"),
+        );
         debug_assert_eq!(self.send_base, Seq(first.seq_start));
         debug_assert_eq!(self.snd_una, Seq(first.seq_start));
         debug_assert_eq!(self.snd_nxt, Seq(first.seq_start));
-
         self.send.finish_append(true, false);
-
         let tcp_hdr_len = if self.timestamps { 32u32 } else { 20u32 };
         let snd_wnd = self.snd_wnd;
         let mut rack_flight = 0u32;
         self.rack.record_submitted_flights_batch(flights.iter().map(|f| {
-            let flen = f.payload.len() as u32;
-            rack_flight = rack_flight.wrapping_add(flen);
-            let in_window = rack_flight <= snd_wnd;
-            (
-                Seq(f.seq_start),
-                Seq(f.seq_end),
-                f.gso_size(),
-                f.tx_instant,
-                in_window,
-            )
+            rack_flight = rack_flight.wrapping_add(f.payload.len() as u32);
+            (Seq(f.seq_start), Seq(f.seq_end), f.gso_size(), f.tx_instant, rack_flight <= snd_wnd)
         }));
         let mut running_flight = 0u32;
         for f in flights {
-            let flen = f.payload.len() as u32;
-            let gso_size = f.gso_size();
+            let (flen, gso_size) = (f.payload.len() as u32, f.gso_size());
             running_flight = running_flight.wrapping_add(flen);
             if let Some(p) = &mut self.cold.pmtud {
-                let wire_seg_len = if gso_size != 0 {
-                    u32::from(gso_size)
-                } else {
-                    flen
-                };
-                let ip_len = u32::from(self.ip_header_len) + tcp_hdr_len + wire_seg_len;
+                let wire_seg_len = if gso_size != 0 { u32::from(gso_size) } else { flen };
                 p.record_fast_flight_if_absent(
                     Seq(f.seq_start),
                     Seq(f.seq_end),
-                    ip_len,
+                    u32::from(self.ip_header_len) + tcp_hdr_len + wire_seg_len,
                     self.ip_header_len,
                 );
             }
             if !cc_already_recorded {
-                self.congestion
-                    .on_startup_sent(Seq(f.seq_end), self.pacing_enabled());
+                self.congestion.on_startup_sent(Seq(f.seq_end), self.pacing_enabled());
                 self.congestion.on_data_sent(
                     f.tx_instant,
                     running_flight,
@@ -19306,27 +16125,14 @@ impl Connection {
         self.last_sent = last.tx_instant;
         self.progress_at = self.progress_at.max(last.tx_instant);
         self.application_progress_at = self.application_progress_at.max(last.tx_instant);
-        if self.rack.valid() {
-            self.sample = None;
-        } else {
-            self.sample = Some((Seq(last.seq_end), last.tx_instant));
-        }
-        // RFC 6298 §5.3 & RFC 8985 §7.2: advancing cumulative ACKs restart both
-        // RTO (`ack_time + RTO`) and TLP (`ack_time + PTO`). Anchoring solely to
-        // `first.tx_instant` after later advancing ACKs would arm an already-
-        // expired or premature RTO and clamp TLP to it.
-        let rto_anchor = first.tx_instant.max(last_ack_progress);
-        let rto = rto_anchor.saturating_add(self.rto());
+        self.sample = (!self.rack.valid()).then_some((Seq(last.seq_end), last.tx_instant));
+        let rto = first.tx_instant.max(last_ack_progress).saturating_add(self.rto());
         self.rto_deadline = Some(rto);
         self.send_deadline = None;
         self.arm_work_with_probe(true);
-        let tlp_anchor = last.tx_instant.max(last_ack_progress);
-        self.fast_path_anchor_tlp_to(tlp_anchor, rto);
+        self.fast_path_anchor_tlp_to(last.tx_instant.max(last_ack_progress), rto);
     }
 
-    /// Advance cold `snd_nxt` up to `final_snd_nxt` immediately before `abort()`
-    /// so an active or OOM-blocked fast-path abort emits its RST with the live
-    /// sequence number (RFC 9293 §3.5.2).
     #[cold]
     #[inline(never)]
     pub(crate) fn fast_path_advance_snd_nxt_for_abort(&mut self, final_snd_nxt: Seq) {
@@ -19335,10 +16141,6 @@ impl Connection {
         }
     }
 
-    /// Rewind `receive` and `received_read` by the total length of `frames`
-    /// and append every unread fast-path RX `RxFrame` zero-copy in order into
-    /// `Connection::receive`. Atomic on refusal: leaves every `frames[i]`,
-    /// `receive`, and `received_read` untouched.
     #[cold]
     #[inline(never)]
     pub(crate) fn fast_path_inject_unread_rx_batch(
@@ -19360,38 +16162,27 @@ impl Connection {
         }
         let mut total_len = 0usize;
         for slot in frames.iter() {
-            let Some(f) = slot.as_ref() else {
-                return Err(());
-            };
-            if f.is_empty() {
-                return Err(());
-            }
+            let f = slot.as_ref().filter(|f| !f.is_empty()).ok_or(())?;
             total_len = total_len.checked_add(f.len()).ok_or(())?;
         }
-        if total_len == 0
-            || total_len > u32::MAX as usize
-            || self.received_read < total_len as u64
-        {
+        if total_len == 0 || total_len > u32::MAX as usize || self.received_read < total_len as u64 {
             return Err(());
         }
         let orig_rcv_nxt = self.receive.next();
-        let start = Seq(orig_rcv_nxt.0.wrapping_sub(total_len as u32));
-        self.receive.reset_start(start)?;
-        let Some(outcome) = self.receive.append_owned_frames(frames, false) else {
+        self.receive
+            .reset_start(Seq(orig_rcv_nxt.0.wrapping_sub(total_len as u32)))?;
+        let Some(outcome) = self
+            .receive
+            .append_owned_frames(frames, false)
+            .filter(|o| !o.refused)
+        else {
             let _ = self.receive.reset_start(orig_rcv_nxt);
             return Err(());
         };
-        if outcome.refused {
-            let _ = self.receive.reset_start(orig_rcv_nxt);
-            return Err(());
-        }
-        debug_assert_eq!(self.receive.next(), orig_rcv_nxt);
-        debug_assert_eq!(outcome.new_bytes, total_len);
+        debug_assert_eq!((self.receive.next(), outcome.new_bytes), (orig_rcv_nxt, total_len));
         self.receive_used = outcome.new_bytes;
         self.received_read -= outcome.new_bytes as u64;
-        if self.cold.rcvq_seq > self.received_read {
-            self.cold.rcvq_seq = self.received_read;
-        }
+        self.cold.rcvq_seq = self.cold.rcvq_seq.min(self.received_read);
         let offer = self.receive_mss();
         for i in 0..count {
             if let Some((len, truesize)) = self.receive.inorder_meta(i) {
@@ -19403,8 +16194,6 @@ impl Connection {
         Ok((count, self.settle_receive_charge()))
     }
 
-    /// Re-anchor an armed TLP deadline to `sent_at` capped by `rto`, matching
-    /// ordinary single-flight departure timing.
     fn fast_path_anchor_tlp_to(&mut self, sent_at: Instant, rto: Instant) {
         if self.tlp_deadline.is_some()
             && let Some(data_packets) = self.tlp_arm_packets::<false>()
@@ -19421,14 +16210,10 @@ impl Connection {
         }
     }
 
-    /// Feed a windowed fast-path RTT minimum directly into `Rack`'s 300-second
-    /// sliding `min_rtt` filter (RFC 8985 §6.2).
     pub(crate) fn fast_path_sample_min_rtt(&mut self, rtt_ticks: u64, now: Instant) {
         self.rack.sample(rtt_ticks, now);
     }
 
-    /// Arm cold loss/delayed-ACK timers when promoting a fast-path slot to the
-    /// general timer wheel.
     pub(crate) fn fast_path_arm_timeout_recovery(&mut self, now: Instant) {
         let _ = self.update_time(now);
         if self.flight() != 0 {
@@ -19445,23 +16230,16 @@ impl Connection {
                 self.fast_path_anchor_tlp_to(self.last_sent, rto);
             }
         } else if self.ack_deadline.is_some_and(|d| self.now >= d) {
-            if self.config.adaptive_ack {
-                self.ack_interactive = false;
-                self.ack_quick = self.adaptive_quick_budget();
-            }
-            self.immediate_ack();
+            self.expire_delayed_ack();
             self.arm_work();
         } else if self.ack_pending || self.ack_deadline.is_some() {
             if self.ack_deadline.is_none() && self.config.delayed_ack_us != 0 {
-                let delay = self.fast_path_delayed_ack_delay_ticks();
-                let anchor = self.last_data_received.min(self.now);
-                let due_at = anchor.saturating_add(delay);
+                let due_at = self
+                    .last_data_received
+                    .min(self.now)
+                    .saturating_add(self.fast_path_delayed_ack_delay_ticks());
                 if self.now >= due_at {
-                    if self.config.adaptive_ack {
-                        self.ack_interactive = false;
-                        self.ack_quick = self.adaptive_quick_budget();
-                    }
-                    self.immediate_ack();
+                    self.expire_delayed_ack();
                 } else {
                     self.ack_pending = false;
                     self.ack_deadline = Some(due_at);
@@ -19471,28 +16249,31 @@ impl Connection {
         }
     }
 
-    /// Convert a cold pending single-segment data ACK into a delayed-ACK
-    /// safety deadline when `HotFastPathConn` takes ownership of piggybacking the
-    /// ACK on the upcoming fast-path reply.
+    fn expire_delayed_ack(&mut self) {
+        if self.config.adaptive_ack {
+            self.ack_interactive = false;
+            self.ack_quick = self.adaptive_quick_budget();
+        }
+        self.immediate_ack();
+    }
+
     pub(crate) fn fast_path_defer_pending_ack_to_fast(&mut self, now: Instant) -> bool {
         if !self.ack_pending {
             return false;
         }
         self.ack_pending = false;
         if self.ack_deadline.is_none() && self.config.delayed_ack_us != 0 {
-            let delay = self.fast_path_delayed_ack_delay_ticks();
             let anchor = if self.last_data_received != 0 {
                 self.last_data_received.min(self.now.max(now))
             } else {
                 self.now.max(now)
             };
-            self.ack_deadline = Some(anchor.saturating_add(delay));
+            self.ack_deadline =
+                Some(anchor.saturating_add(self.fast_path_delayed_ack_delay_ticks()));
         }
         true
     }
 
-    /// Clear a stale cold delayed-ACK deadline after a fast-path `fast_path_tx_reply`
-    /// already piggybacked the ACK.
     pub(crate) fn fast_path_clear_satisfied_ack_deadline(&mut self) {
         self.ack_deadline = None;
         self.ack_pending = false;
@@ -19501,142 +16282,83 @@ impl Connection {
     }
 
     #[cfg(test)]
-    pub(crate) fn fast_path_test_rtt_state(
-        &self,
-    ) -> (Option<u64>, u64, u64, u64, Option<u64>, bool) {
-        (
-            self.rtt.srtt(),
-            self.rtt.variance(),
-            self.rtt.rto(),
-            self.rtt_sample_after,
-            self.rack.min_rtt(),
-            self.karn_pending,
-        )
+    pub(crate) fn fast_path_test_rtt_state(&self) -> (Option<u64>, u64, u64, u64, Option<u64>, bool) {
+        (self.rtt.srtt(), self.rtt.variance(), self.rtt.rto(), self.rtt_sample_after, self.rack.min_rtt(), self.karn_pending)
     }
-
     #[cfg(test)]
     pub(crate) fn fast_path_test_ack_state(&self) -> (bool, Option<Instant>, u64, u8, bool) {
-        (
-            self.ack_pending,
-            self.ack_deadline,
-            self.ack_ato,
-            self.ack_quick,
-            self.ack_interactive,
-        )
+        (self.ack_pending, self.ack_deadline, self.ack_ato, self.ack_quick, self.ack_interactive)
     }
-
     #[cfg(test)]
     pub(crate) fn fast_path_test_window_state(&self) -> (u16, Seq, usize, u32) {
-        (
-            self.advertised_window(false),
-            self.advertised_edge,
-            self.receive_capacity,
-            self.rcv_ssthresh,
-        )
+        (self.advertised_window(false), self.advertised_edge, self.receive_capacity, self.rcv_ssthresh)
     }
-
     #[cfg(test)]
     #[allow(clippy::type_complexity)]
     pub(crate) fn fast_path_test_hystart_full(
         &self,
-    ) -> Option<(
-        Option<Seq>,
-        Option<Seq>,
-        Option<u64>,
-        Option<u64>,
-        u8,
-        Option<u64>,
-        u8,
-        u8,
-    )> {
+    ) -> Option<(Option<Seq>, Option<Seq>, Option<u64>, Option<u64>, u8, Option<u64>, u8, u8)> {
         self.congestion.test_hystart_full()
     }
-
     #[cfg(test)]
     pub(crate) fn fast_path_test_pipe_state(
         &self,
     ) -> (u32, u32, usize, usize, Option<u64>, Seq, Seq, Seq, u16) {
         (
-            self.congestion.cwnd(),
-            self.congestion.ssthresh(),
-            self.send.len(),
-            self.rack.len(),
-            self.rack.min_rtt(),
-            self.snd_una,
-            self.snd_nxt,
-            self.receive.next(),
-            self.advertised_window(false),
+            self.congestion.cwnd(), self.congestion.ssthresh(), self.send.len(), self.rack.len(),
+            self.rack.min_rtt(), self.snd_una, self.snd_nxt, self.receive.next(), self.advertised_window(false),
         )
     }
-
     #[cfg(all(test, debug_assertions))]
-    pub(crate) fn audit_test_flight(
-        &self,
-        pool: &TxPool,
-        starts: &[(Seq, Seq, Instant)],
-        expected: &[u8],
-    ) {
+    pub(crate) fn audit_test_flight(&self, pool: &TxPool, starts: &[(Seq, Seq, Instant)], expected: &[u8]) {
         self.rack.audit_test_flight();
         let mut payload = alloc::vec![0; self.send.len()];
         assert!(self.send.copy_exact_chunks(pool.arena(), 0, &mut payload));
-        assert_eq!(payload.len(), expected.len());
-        assert_eq!(payload.iter().zip(expected).position(|(a, b)| a != b), None);
+        assert_eq!(payload, expected);
         assert_eq!(self.rack.packet_counts().unacked as usize, starts.len());
         assert_eq!(self.rack.pipe(), self.snd_nxt.distance_from(self.snd_una));
         for &(start, end, sent) in starts {
             assert_eq!(self.rack.head_transmission(start), Some((end, sent)));
         }
     }
-
     #[cfg(test)]
     pub(crate) fn fast_path_test_flight_timers(&self) -> (Option<Instant>, Option<(Seq, Instant)>) {
         (self.rto_deadline, self.rack.head_transmission(self.snd_una))
     }
-
     #[cfg(test)]
-    pub(crate) fn fast_path_test_snd_wnd(&self) -> u32 {
-        self.snd_wnd
-    }
-
+    pub(crate) fn fast_path_test_snd_wnd(&self) -> u32 { self.snd_wnd }
     #[cfg(test)]
-    pub(crate) fn fast_path_test_receive_next(&self) -> Seq {
-        self.receive.next()
-    }
-
+    pub(crate) fn fast_path_test_receive_next(&self) -> Seq { self.receive.next() }
     #[cfg(test)]
-    pub(crate) fn fast_path_test_received_counts(&self) -> (u64, u64) {
-        (self.received_read, self.received_total)
-    }
-
+    pub(crate) fn fast_path_test_received_counts(&self) -> (u64, u64) { (self.received_read, self.received_total) }
     #[cfg(test)]
-    pub(crate) fn fast_path_test_loss_deadlines(&self) -> (Option<Instant>, Option<Instant>) {
-        (self.tlp_deadline, self.rto_deadline)
-    }
-
+    pub(crate) fn fast_path_test_loss_deadlines(&self) -> (Option<Instant>, Option<Instant>) { (self.tlp_deadline, self.rto_deadline) }
     #[cfg(test)]
-    pub(crate) fn fast_path_test_ack_quick(&self) -> u8 {
-        self.ack_quick
-    }
-
+    pub(crate) fn fast_path_test_ack_quick(&self) -> u8 { self.ack_quick }
     #[cfg(test)]
     pub(crate) fn fast_path_test_rack_shape(&self) -> (usize, usize, u32, u32) {
-        (
-            self.rack.physical_len(),
-            self.rack.len(),
-            self.rack.pipe(),
-            self.rack.packet_counts().unacked,
-        )
+        (self.rack.physical_len(), self.rack.len(), self.rack.pipe(), self.rack.packet_counts().unacked)
     }
-
     #[cfg(test)]
-    pub(crate) fn fast_path_test_snd_sml(&self) -> Seq {
-        self.snd_sml
-    }
-
+    pub(crate) fn fast_path_test_snd_sml(&self) -> Seq { self.snd_sml }
     #[cfg(all(test, debug_assertions))]
-    pub(crate) fn fast_path_test_audit_rack(&self) {
-        self.rack.audit_test_flight();
-    }
+    pub(crate) fn fast_path_test_audit_rack(&self) { self.rack.audit_test_flight(); }
+}
+
+struct FastPathEligible {
+    peer_v4: core::net::Ipv4Addr,
+    eff_mss: u16,
+    ns_timebase: bool,
+    last_sent_us: u64,
+    rto_us: u64,
+    has_srtt: bool,
+    srtt_ticks: u32,
+    rttvar_ticks: u32,
+    needs_cc_active: bool,
+    candidate: u16,
+    deficit: u32,
+    peer_wnd_wire: u16,
+    snd_wnd_unscaled_rem: u16,
 }
 
 #[cfg(test)]
@@ -19703,7 +16425,6 @@ mod fast_path_regression_tests {
             receive_capacity: 65536,
             ..ConnectionConfig::default()
         });
-        // R6 regression: before any call to receive_limit(), sentinel must NOT match capacity == 0.
         c.receive_capacity = 0;
         assert_eq!(c.receive_limit(), SOCK_MIN_RCVBUF);
 
@@ -19721,7 +16442,6 @@ mod fast_path_regression_tests {
             };
             let mut buf = [0u8; 2048];
 
-            // Cancel helpers after an offered StreamRecord return false cleanly (no undo captured).
             let mut offered = established(cfg.clone());
             offered.write(b"deferred-after-offer").unwrap();
             let mut rec = None;
@@ -19731,7 +16451,6 @@ mod fast_path_regression_tests {
             assert!(!offered.cancel_reserved_repair());
             assert!(!offered.cancel_reserved_resource(3_010).unwrap());
 
-            // With local_refusals = true, transmit_offered falls back and captures fresh undo.
             let mut local_ref = established(cfg.clone());
             local_ref.local_refusals = true;
             local_ref.write(b"cancel-me").unwrap();
@@ -19741,7 +16460,6 @@ mod fast_path_regression_tests {
             assert!(local_ref.cancel_reserved_resource(3_110).unwrap());
             assert_eq!(local_ref.flight(), 0);
 
-            // Control FIN after shutdown captures ControlUndo and cancels back to Established.
             let mut fin_c = established(cfg);
             fin_c.shutdown().unwrap();
             let mut rec3 = None;
