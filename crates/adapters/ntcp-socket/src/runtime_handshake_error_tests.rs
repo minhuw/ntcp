@@ -74,7 +74,13 @@ struct Trace { completion: i32, so_error: i32, ready: i32, after_consume: i32, a
 
 fn start_open(a: &mut Owner, client: u64, mode: Open, remote: SocketAddr, blocking: bool) -> (Request, Receiver<Result<Reply>>) {
     let (reply, rx) = mpsc::sync_channel(1);
-    let mut req = Request { id: client, op: Op::Wait(Box::new(if blocking && mode.connect() { Op::BlockingConnect(remote) } else { mode.op(remote) }), None), reply, deadline: None, send: None, closing: None };
+    if blocking && mode.connect() {
+        assert_eq!(a.execute(client, Op::Connect(remote)).unwrap_err(), EINPROGRESS);
+        let mut req = Request { id: client, op: Op::Wait(Box::new(Op::FinishConnect), None), reply, deadline: None, send: None, closing: None };
+        assert!(!a.service(&mut req));
+        return (req, rx);
+    }
+    let mut req = Request { id: client, op: Op::Wait(Box::new(mode.op(remote)), None), reply, deadline: None, send: None, closing: None };
     if blocking { assert!(!a.service(&mut req)); if !mode.connect() { assert_eq!(req.send.as_ref().unwrap().accepted, if mode.warm() { 5 } else { 0 }); } }
     else if mode.warm() { assert_eq!(a.execute(client, mode.op(remote)).unwrap().value, 5); } else { assert_eq!(a.execute(client, mode.op(remote)).unwrap_err(), EINPROGRESS); }
     (req, rx)

@@ -250,7 +250,7 @@ fn native_runtime_pathctl_loop_held_output_and_config_parsing() {
             o.start_control(cfg.control.as_ref())?;
             let s = new(&mut o, if held.is_some() { 0 } else { SOCK_NONBLOCK });
             let _ = o.execute(s, Op::Connect(SocketAddr::new(peer, 8080))); if held.is_some() { o.service_egress()?; } Ok(o)
-        }), false).unwrap()
+        })).unwrap()
     };
     for v6 in [false, true] {
         let dir = TestDir::new(&format!("ntcp-socket-control-{}-{}", std::process::id(), v6 as u8));

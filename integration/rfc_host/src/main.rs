@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT AND GPL-2.0-or-later
-// Real Ethernet embedding only. The gate builds this binary in a separate
-// target directory without packet-test or packet-test-controls.
+// Real Ethernet embedding only.
 use libc::*;
 use ntcp_socket as api;
 use std::{

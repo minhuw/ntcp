@@ -150,13 +150,6 @@ pub fn close_epoll(fd: i32) -> Result<()> {
     Ok(())
 }
 
-#[cfg(feature = "packet-test")]
-pub(crate) fn stop_packet_backend() {
-    let mut epolls = EPOLLS.lock().unwrap_or_else(|e| e.into_inner());
-    epolls.epolls.clear();
-    epolls.watched.clear();
-}
-
 pub fn closed(id: u64) {
     if let Ok(mut map) = EPOLLS.lock() {
         let watchers: Vec<_> = map.watched.range(Registry::span(id)).copied().collect();
@@ -569,7 +562,7 @@ unsafe fn poll_virtual(
         for &(i, id) in &owned_fds {
             let req = original[i].events;
             if req & !ALLOWED_POLL != 0 {
-                return Err(if io_limit() < runtime::BYTES { runtime::unsupported_option("poll event mask") } else { EOPNOTSUPP });
+                return Err(EOPNOTSUPP);
             }
             let rev = if owned(original[i].fd)? != Some(id) { POLLNVAL } else { poll_events(call(id, Op::Ready)?.value, req) };
             original[i].revents = rev;

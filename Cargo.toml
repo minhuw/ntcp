@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/stacks/*", "crates/io/*", "crates/adapters/*", "integration/packetdrill", "integration/rfc_host", "crates/net/ntcp-egress", "crates/net/ntcp-buffer"]
+members = ["crates/stacks/*", "crates/io/*", "crates/adapters/*", "integration/rfc_host", "crates/net/ntcp-egress", "crates/net/ntcp-buffer"]
 resolver = "3"
 
 [workspace.package]
@@ -11,14 +11,6 @@ rust-version = "1.99"
 [profile.release]
 codegen-units = 1
 lto = "fat"
-
-# The packetdrill plugin (`--profile packetdrill`): optimized, since an unoptimized
-# build segments a large send too slowly for the scripts' packet timing, with the debug
-# cross-checks and overflow checks kept on.
-[profile.packetdrill]
-inherits = "release"
-debug-assertions = true
-overflow-checks = true
 
 # Fast optimized test profile (`--cargo-profile test-release` / `--profile test-release`):
 # matches release optimization with debug assertions and overflow checks disabled, while

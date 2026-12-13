@@ -39,10 +39,6 @@ pub use ntcp::LinuxSipHash24Key;
 pub use ntcp::wire::FastOpenCookie;
 pub use ntcp::{FastOpenClientPolicy, FastOpenCookiePolicy, FastOpenEarlyDataPolicy, RoutePolicy};
 mod file_transfer;
-#[cfg(feature = "packet-test")]
-pub mod packet_profile;
-#[cfg(feature = "packet-test")]
-pub mod packet_test;
 mod readiness;
 mod runtime;
 mod zerocopy;
@@ -56,11 +52,16 @@ use fd_table::FdTable;
 use runtime::{Op, Reply, Runtime};
 type Result<T> = std::result::Result<T, i32>;
 thread_local! {
-    static PACKET_SOCKET: Cell<bool> = const { Cell::new(false) };
+    #[cfg(test)]
+    static IN_MEMORY_SOCKET: Cell<bool> = const { Cell::new(false) };
     static INTERNAL: Cell<bool> = const { Cell::new(false) };
     static DEPTH: Cell<usize> = const { Cell::new(0) };
     static NATIVE_MUTATION: Cell<usize> = const { Cell::new(0) };
 }
+#[cfg(test)]
+fn in_memory_socket() -> bool { IN_MEMORY_SOCKET.with(Cell::get) }
+#[cfg(not(test))]
+const fn in_memory_socket() -> bool { false }
 unsafe extern "C" {
     fn ntcp_set_internal(value: i32);
     fn __chk_fail() -> !;
@@ -244,7 +245,6 @@ impl Drop for Token {
     }
 }
 fn errno() -> i32 { unsafe { *__errno_location() } }
-fn io_limit() -> usize { RUNTIME.get().and_then(|r| r.as_ref().ok()).map_or(runtime::BYTES, |r| r.io_limit) }
 static CONFIG: OnceLock<Result<Option<SocketConfig>>> = OnceLock::new();
 fn select_config(explicit: Option<SocketConfig>) -> Result<&'static Option<SocketConfig>> {
     select_config_backend(explicit, None)
@@ -711,7 +711,7 @@ pub unsafe extern "C" fn ntcp_managed_socket(domain: i32, kind: i32, protocol: i
         if INTERNAL.with(Cell::get)
             || ![AF_INET, AF_INET6].contains(&domain)
             || kind & 0xf != SOCK_STREAM
-            || !(PACKET_SOCKET.with(Cell::get) || configured()?)
+            || !(in_memory_socket() || configured()?)
         {
             return raw(unsafe { syscall(SYS_socket, domain, kind, protocol) });
         }
@@ -1495,7 +1495,6 @@ mod tests {
         if !run_child("tests::socket_buffer_abi_native_differential_and_shared_aliases", "NTCP_TEST_BUFFER_ABI_CHILD") { return; }
         assert!(RUNTIME.set(Ok(Runtime::in_memory_test())).is_ok());
         let (fd, _) = new_in_memory(SOCK_NONBLOCK);
-        #[cfg(not(feature = "packet-test"))]
         unsafe {
             let mut bytes = vec![0u8; 65536];
             let mut v = iovec { iov_base: bytes.as_mut_ptr().cast(), iov_len: bytes.len() };
@@ -1928,7 +1927,7 @@ mod tests {
     fn sockets_and_epolls_beyond_512_through_the_abi() {
         if !run_child("tests::sockets_and_epolls_beyond_512_through_the_abi", "NTCP_TEST_CAP_ABI_CHILD") { return; }
         assert!(raise_nofile(8192), "RLIMIT_NOFILE below 8192");
-        PACKET_SOCKET.with(|p| p.set(true));
+        IN_MEMORY_SOCKET.with(|p| p.set(true));
         assert!(RUNTIME.set(Ok(Runtime::in_memory_test())).is_ok());
         const SOCKETS: usize = 1500;
         const EPOLLS: usize = 600;
@@ -2019,7 +2018,7 @@ pub(crate) mod test_support;
 #[cfg(test)]
 mod abi_tests;
 
-#[cfg(all(test, any(feature = "linux", feature = "packet-test")))]
+#[cfg(all(test, feature = "linux"))]
 mod fast_open_abi_tests;
 
 #[cfg(all(test, feature = "linux"))]

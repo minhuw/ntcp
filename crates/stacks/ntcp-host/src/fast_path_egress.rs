@@ -713,7 +713,7 @@ pub fn validate_rx_eth_ipv4_tcp_sw_l4<'a>(
     }
 }
 
-/// Validate an incoming Layer-3 (`PacketLayer::Ip`, e.g., TUN or packetdrill) optionless IPv4/TCP datagram in one pass.
+/// Validate an incoming Layer-3 (`PacketLayer::Ip`, e.g., TUN) optionless IPv4/TCP datagram in one pass.
 #[inline]
 pub fn validate_rx_ipv4_tcp<'a>(
     datagram: &'a [u8],

@@ -1552,7 +1552,7 @@ pub(crate) use managed::ManagedResults;
 pub struct Endpoint {
     managed_context: Option<ntcp_path::ContextId>,
     factory_transaction: Option<crate::managed_path::FactoryTransaction>,
-    #[cfg(any(test, feature = "packet-test-controls"))]
+    #[cfg(test)]
     test_timestamp_default: Option<bool>,
     fast_open_cookie_policy: crate::fast_open::ServerCookieContext,
     fast_open_credentials: crate::fast_open::CredentialRegistry,
@@ -1821,7 +1821,7 @@ impl Endpoint {
         Ok(Self {
             managed_context: None,
             factory_transaction: None,
-            #[cfg(any(test, feature = "packet-test-controls"))]
+            #[cfg(test)]
             test_timestamp_default: None,
             fast_open: None,
             fast_open_cookie_policy: crate::fast_open::ServerCookieContext::new(
@@ -1996,18 +1996,13 @@ impl Endpoint {
             && self.address_policy.allows(AddressValidation::Route { source, destination, hop })
     }
 
-    #[cfg(feature = "packet-test-controls")]
-    pub fn packet_test_timestamp_default(&mut self, enabled: bool) {
-        self.test_timestamp_default = Some(enabled);
-    }
-
     #[cfg(test)]
     pub(crate) fn set_test_timestamp_default(&mut self, enabled: bool) {
         self.test_timestamp_default = Some(enabled);
     }
 
     fn new_connection_timestamps(&self) -> bool {
-        #[cfg(any(test, feature = "packet-test-controls"))]
+        #[cfg(test)]
         if let Some(enabled) = self.test_timestamp_default {
             return enabled;
         }
@@ -2015,7 +2010,7 @@ impl Endpoint {
     }
 
     fn timestamp_clock_required(&self) -> bool {
-        #[cfg(any(test, feature = "packet-test-controls"))]
+        #[cfg(test)]
         if self.test_timestamp_default.is_some() {
             return true;
         }

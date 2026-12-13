@@ -4,7 +4,7 @@
 # Non-paced L tuning selected by explicit transport policy.
 [[exception]]
 target = "https://www.rfc-editor.org/rfc/rfc9406#section-4.3"
-reason = "Deliberate recommendation departure: non-paced L=16 accepts more coalesced-ACK credit with a finite bound, under the same section's tuning permission. Published L=8 is not claimed. Larger bursts and loss are the explicit tradeoff; no performance improvement is asserted from packetdrill. RTT/CSS constants and genuine paced infinity are retained. Boundary/CSS/provenance and two-flight wire tests cover the selected policy."
+reason = "Deliberate recommendation departure: non-paced L=16 accepts more coalesced-ACK credit with a finite bound, under the same section's tuning permission. Published L=8 is not claimed. Larger bursts and loss are the explicit tradeoff; no general performance improvement is asserted. RTT/CSS constants and genuine paced infinity are retained. Boundary/CSS/provenance and two-flight wire tests cover the selected policy."
 quote = '''
 It is RECOMMENDED that a HyStart++ implementation use the following
 constants:

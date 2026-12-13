@@ -105,29 +105,6 @@ pub(crate) fn parse_tcp(ip_bytes: &[u8]) -> (ntcp::IpMetadata, wire::Segment<'_>
     let pkt = crate::ip::parse(ip_bytes).unwrap();
     (pkt.ip, wire::parse(pkt.ip, pkt.payload).unwrap())
 }
-#[cfg(feature = "packet-test")]
-pub(crate) fn upstream_profile(options: &str) -> crate::packet_profile::Profile {
-    let suffix = if options.is_empty() { String::new() } else { format!(",{options}") };
-    crate::packet_profile::profile(&format!("upstream,local=192.0.2.1{suffix}")).unwrap().1
-}
-#[cfg(feature = "packet-test")]
-pub(crate) fn pkt_capture() -> Vec<u8> {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-    loop {
-        match packet_test::try_capture(65535) {
-            Ok((bytes, _)) => return bytes,
-            Err(EAGAIN) if std::time::Instant::now() < deadline => std::thread::sleep(std::time::Duration::from_millis(2)),
-            Err(EAGAIN) => panic!("timed out waiting for packet_test::try_capture"),
-            Err(e) => panic!("try_capture failed: {e}"),
-        }
-    }
-}
-#[cfg(feature = "packet-test")]
-pub(crate) fn pkt_socket() -> i32 {
-    let fd = unsafe { packet_test::packet_socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, IPPROTO_TCP) };
-    assert!(fd >= 0, "packet_socket failed: {}", errno());
-    fd
-}
 
 #[derive(Default)]
 pub(crate) struct MockIoState {

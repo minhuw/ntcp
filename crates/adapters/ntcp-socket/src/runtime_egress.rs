@@ -206,8 +206,6 @@ impl Owner {
         ) {
             return false;
         }
-        #[cfg(feature = "packet-test")]
-        if matches!(op, Op::ListenerPresent(_)) { return false; }
         let op = if let Op::Wait(op, _) = op { &**op } else { op };
         if matches!(op, Op::Ready) { return false; }
         let held = |cid: ConnectionId| {
@@ -452,11 +450,7 @@ impl Owner {
                     if sources != (false, false) { return Err(EOPNOTSUPP); }
                     if !self.ethernet_ports() { return Err(EIO); }
                 }
-                let mut link = Link {
-                    ports: &mut self.ports,
-                    #[cfg(feature = "packet-test")]
-                    packets: &mut self.packets,
-                };
+                let mut link = Link { ports: &mut self.ports };
                 let host = self.host.as_mut().expect("host attached");
                 let prepared = entry
                     .context
@@ -536,7 +530,7 @@ impl Owner {
                             let now = self.clock()?;
                             if !self.endpoint.accept_transmit(now, entry.attempt).map_err(engine)? { return Err(EIO); }
                         }
-                        if entry.timestamp.is_some() && (self.ports.iter().any(|p| p.tun.is_some()) || self.packet_backend()) {
+                        if entry.timestamp.is_some() && self.ports.iter().any(|p| p.tun.is_some()) {
                             let rt = self.realtime_ns();
                             self.software_transmitted(entry.timestamp, rt);
                         }
@@ -746,18 +740,9 @@ impl Owner {
         let now = self.clock()?;
         if self.host().icmp_output_pending() == 0 && !self.host().adjunct_due(now) { return Ok(()); }
         self.set_backend_mark(0).map_err(|e| e.raw_os_error().unwrap_or(EIO))?;
-        let Self {
-            host, ports,
-            #[cfg(feature = "packet-test")]
-            packets,
-            icmp_packet, icmp_wire, ..
-        } = self;
+        let Self { host, ports, icmp_packet, icmp_wire, .. } = self;
         let host = host.as_mut().expect("host attached");
-        let mut link = Link {
-            ports,
-            #[cfg(feature = "packet-test")]
-            packets,
-        };
+        let mut link = Link { ports };
         for _ in 0..BUDGET {
             let result = host.icmp_output(now, icmp_packet, |egress, packet| {
                 let Ok(port) = link.attached(egress.link, egress.next_hop) else {
@@ -808,8 +793,6 @@ impl Owner {
 
 struct Link<'a> {
     ports: &'a mut [backend::Port],
-    #[cfg(feature = "packet-test")]
-    packets: &'a mut Option<PacketBackend>,
 }
 impl Link<'_> {
     fn attached(
@@ -850,8 +833,6 @@ impl Link<'_> {
         }
     }
     fn transmit_ip(&mut self, port: usize, bytes: &[u8]) -> Option<std::io::Result<TxOutcome>> {
-        #[cfg(feature = "packet-test")]
-        if let Some(packets) = self.packets { return Some(packets.transmit(bytes)); }
         self.ports[port].tun.as_mut().map(|tun| tun.transmit(bytes))
     }
     fn transmit(

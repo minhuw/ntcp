@@ -102,7 +102,7 @@ fn external_backend_is_created_used_and_dropped_on_owner_thread() {
         assert_ne!(orig, std::thread::current().id());
         let mut cfg = SocketConfig::new("external", Ipv4Addr::new(10, 73, 0, 2)); cfg.io.prefix = Some(24);
         Owner::external_backend(&cfg, crate::EthernetPacketIo { io: Box::new(LocalIo { thread: std::thread::current().id(), _local: std::rc::Rc::new(()), dropped, reclaims }), local_mac: [2; 6], next_hop_mac: Some([4; 6]) })
-    }, false).unwrap();
+    }).unwrap();
     assert!(rt.call(0, Op::New(SOCK_NONBLOCK)).unwrap().value > 0); rt.stop();
     obs.recv_timeout(std::time::Duration::from_secs(2)).unwrap(); assert!(rec.load(Ordering::Relaxed) > 0);
 }

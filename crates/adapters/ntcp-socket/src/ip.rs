@@ -33,11 +33,10 @@ pub(crate) fn network_or_broadcast(ip: IpAddr, prefix: u8) -> bool {
         _ => false,
     }
 }
-#[cfg(any(test, feature = "packet-test"))]
+#[cfg(test)]
 #[derive(Debug)]
 pub(crate) struct Packet<'a> {
     pub ip: ntcp::IpMetadata,
-    #[cfg(test)]
     pub traffic_class: u8,
     pub protocol: u8,
     pub payload: &'a [u8],

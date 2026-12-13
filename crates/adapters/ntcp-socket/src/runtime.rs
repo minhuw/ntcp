@@ -31,12 +31,6 @@ use std::{
 };
 use timestamps::{ClockPair, Completion, TimestampState};
 
-#[cfg(feature = "packet-test")]
-#[path = "runtime_memory.rs"]
-mod memory;
-#[cfg(feature = "packet-test")]
-use memory::PacketBackend;
-
 pub const REQUESTS: usize = 512;
 pub const BYTES: usize = 65536;
 pub(crate) const BUDGET: usize = 32;
@@ -73,8 +67,6 @@ pub enum Op {
     SetFastOpenServerCookie(Option<(SocketAddr, FastOpenCookie)>),
     SetListenerFastOpenEarlyDataPolicy(ntcp::FastOpenEarlyDataPolicy),
     SetDestinationRoute(IpAddr, Option<ntcp::RoutePolicy>),
-    #[cfg(test)]
-    BlockingConnect(SocketAddr),
     Bind(SocketAddr),
     Listen(i32),
     Accept(i32),
@@ -96,20 +88,6 @@ pub enum Op {
     ErrorQueueTo(usize),
     Transport(i32),
     TransportPrefix(i32, usize),
-    #[cfg(feature = "packet-test")]
-    Inject(Vec<u8>),
-    #[cfg(feature = "packet-test")]
-    InjectSegmented(Vec<u8>, core::num::NonZeroU16),
-    #[cfg(feature = "packet-test")]
-    Capture(usize),
-    #[cfg(feature = "packet-test")]
-    LocalResourceReject(bool),
-    #[cfg(feature = "packet-test")]
-    TimestampDefault(bool),
-    #[cfg(feature = "packet-test")]
-    ClearFastOpenClientCache,
-    #[cfg(feature = "packet-test")]
-    ListenerPresent(u16),
     Close,
     Shutdown(i32),
     Flags(i32, i32),
@@ -134,8 +112,6 @@ pub struct Reply {
     pub ready: Vec<(u64, i32, [u64; 5])>,
     pub bytes: Vec<u8>,
     pub addr: Option<SocketAddr>,
-    #[cfg(feature = "packet-test")]
-    pub stamp: i64,
 }
 #[cfg(not(test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -260,7 +236,6 @@ pub struct Runtime {
     tx: SyncSender<Request>,
     pub wake: i32,
     pub family: i32,
-    pub io_limit: usize,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     worker: Mutex<Option<std::thread::JoinHandle<()>>>,
     #[cfg(test)]
@@ -285,40 +260,29 @@ impl Runtime {
                 let _ = request.reply.send(owner.execute(request.id, request.op));
             }
         });
-        Self { tx, wake, family: AF_INET, io_limit: BYTES, stop: Default::default(), worker: Mutex::new(None), virtual_clocks: None }
+        Self { tx, wake, family: AF_INET, stop: Default::default(), worker: Mutex::new(None), virtual_clocks: None }
     }
 
     pub fn start(config: SocketConfig) -> Result<Self> {
         config.validate().map_err(|_| EINVAL)?;
         let factory = crate::PACKET_IO_FACTORY.lock().map_err(|_| EIO)?.take();
-        Self::spawn(
-            std::panic::AssertUnwindSafe(move || {
-                let mut owner = if let Some(factory) = factory {
-                    Owner::external_backends(&config, factory().map_err(|e| e.raw_os_error().unwrap_or(EIO))?)
-                } else {
-                    match config.io.backend {
-                        Backend::Tun => Owner::new(&config),
-                        Backend::AfPacket => Owner::af_packet(&config),
-                    }
-                }?;
-                owner.start_control(config.control.as_ref())?;
-                Ok(owner)
-            }),
-            false,
-        )
+        Self::spawn(std::panic::AssertUnwindSafe(move || {
+            let mut owner = if let Some(factory) = factory {
+                Owner::external_backends(&config, factory().map_err(|e| e.raw_os_error().unwrap_or(EIO))?)
+            } else {
+                match config.io.backend {
+                    Backend::Tun => Owner::new(&config),
+                    Backend::AfPacket => Owner::af_packet(&config),
+                }
+            }?;
+            owner.start_control(config.control.as_ref())?;
+            Ok(owner)
+        }))
     }
-    #[cfg(feature = "packet-test")]
-    pub fn packet_with_options(
-        settings: (impl Into<IpAddr>, crate::packet_profile::Profile),
-        options: crate::packet_test::Options,
-    ) -> Result<Self> {
-        let settings = (settings.0.into(), settings.1);
-        Self::spawn(move || Owner::packet_with_options(settings, options), true)
-    }
-    fn spawn(start: impl FnOnce() -> Result<Owner> + Send + 'static + std::panic::UnwindSafe, packet: bool) -> Result<Self> {
+    fn spawn(start: impl FnOnce() -> Result<Owner> + Send + 'static + std::panic::UnwindSafe) -> Result<Self> {
         let wake = unsafe { syscall(SYS_eventfd2, 0, EFD_NONBLOCK | EFD_CLOEXEC) as i32 };
         if wake < 0 { return Err(errno()); }
-        let (tx, rx) = mpsc::sync_channel(if packet { 128 } else { REQUESTS });
+        let (tx, rx) = mpsc::sync_channel(REQUESTS);
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stopping = stop.clone();
@@ -326,18 +290,13 @@ impl Runtime {
             .name("ntcp-socket".into())
             .spawn(move || {
                 set_internal(true);
-                let result = std::panic::catch_unwind(|| match start() {
+                let _ = std::panic::catch_unwind(|| match start() {
                     Ok(mut owner) => {
                         let _ = ready_tx.send(Ok(crate::ip::family(owner.local)));
                         owner.run(rx, wake, &stopping);
                     }
                     Err(e) => { let _ = ready_tx.send(Err(e)); }
                 });
-                #[cfg(feature = "packet-test")]
-                if packet && result.is_err() {
-                    crate::packet_profile::diagnostic("FAILURE", "shared socket owner panicked; adapter stopped");
-                }
-                let _ = result;
                 signal(wake);
             });
         let worker = match spawned {
@@ -349,7 +308,7 @@ impl Runtime {
             Err(e) => { close_failed_startup(worker, wake); return Err(e); }
         };
         Ok(Self {
-            tx, wake, family, io_limit: if packet { 65535 } else { BYTES }, stop, worker: Mutex::new(Some(worker)),
+            tx, wake, family, stop, worker: Mutex::new(Some(worker)),
             #[cfg(test)] virtual_clocks: None,
         })
     }
@@ -580,11 +539,8 @@ fn user_timeout_us(milliseconds: i32) -> Result<Option<u64>> {
 fn extends_completion(range: (u32, u32), next: u32) -> bool {
     range.1.wrapping_add(1) == next && u64::from(range.1.wrapping_sub(range.0)) + 2 < (1u64 << 32)
 }
-pub(crate) fn unsupported_option(reason: &str) -> i32 {
-    #[cfg(feature = "packet-test")]
-    return crate::packet_profile::unsupported(reason);
-    #[cfg(not(feature = "packet-test"))]
-    { let _ = reason; EOPNOTSUPP }
+pub(crate) fn unsupported_option(_reason: &str) -> i32 {
+    EOPNOTSUPP
 }
 
 type ConnectionOptions = (u8, i32, Option<bool>, SocketAddr, ports::Binding);
@@ -642,8 +598,6 @@ struct Owner {
     virtual_clocks: Option<std::sync::Arc<VirtualClocks>>,
     #[cfg(test)]
     mock_io: Option<std::sync::Arc<std::sync::Mutex<crate::test_support::MockIoState>>>,
-    #[cfg(feature = "packet-test")]
-    next_port: u16,
     port_index: ports::PortIndex,
     port_sockets: BTreeSet<(u16, u64)>,
     port_connections: HashMap<u16, HashSet<ConnectionId>>,
@@ -664,8 +618,6 @@ struct Owner {
     connection_options: HashMap<ConnectionId, ConnectionOptions>,
     options_reclaimed: u64,
     backend_mark_nonzero: bool,
-    #[cfg(feature = "packet-test")]
-    packets: Option<PacketBackend>,
 }
 
 fn unicast(ip: impl Into<IpAddr>) -> bool { crate::ip::unicast(ip.into()) }
@@ -917,7 +869,6 @@ impl Owner {
             #[cfg(test)] test_origin, #[cfg(test)] test_clock_failure: false,
             #[cfg(test)] virtual_clocks: None,
             #[cfg(test)] mock_io: None,
-            #[cfg(feature = "packet-test")] next_port: 40000,
             port_index: ports::PortIndex::new(), port_sockets: BTreeSet::new(),
             port_connections: HashMap::new(), ephemeral, ephemeral_ports: ports::RANGE,
             next_id: 1, detached: Vec::new(), detached_waiting: HashSet::new(), egress: None,
@@ -925,64 +876,7 @@ impl Owner {
             child_timestamps: HashMap::new(), rx_software_children: 0, pending: VecDeque::new(),
             child_timeouts: HashMap::new(), children_reclaimed: 0,
             connection_options: HashMap::new(), options_reclaimed: 0, backend_mark_nonzero: false,
-            #[cfg(feature = "packet-test")] packets: None,
         })
-    }
-    #[cfg(all(test, feature = "packet-test"))]
-    fn packet(settings: (impl Into<IpAddr>, crate::packet_profile::Profile)) -> Result<Self> {
-        Self::packet_with_options(settings, crate::packet_test::Options::default())
-    }
-    #[cfg(feature = "packet-test")]
-    fn packet_with_options(
-        (local, profile): (impl Into<IpAddr>, crate::packet_profile::Profile),
-        options: crate::packet_test::Options,
-    ) -> Result<Self> {
-        let local = local.into();
-        options.validate()?;
-        let mut owner = Self::with_ports(
-            vec![backend::Port::new(local, (local, if local.is_ipv4() { 32 } else { 128 }), None)],
-            [42; 32],
-            SocketConfig::new("test", local).tcp,
-        )?;
-        (owner.options_reclaimed, owner.children_reclaimed) = (0, 0);
-        let cfg = crate::packet_profile::config(profile);
-        owner.endpoint = Endpoint::new(cfg.clone(), [42; 32], owner.started, move |r| match r {
-            AddressValidation::Bind { local: a } => a.is_unspecified() || unicast(a),
-            AddressValidation::Open { local: a, .. } => a == local,
-            AddressValidation::Incoming { destination, .. } => destination == local,
-            AddressValidation::Route { .. } => false,
-        })
-        .map_err(engine)?;
-        match crate::packet_profile::cookie_policy(profile) {
-            #[cfg(feature = "tfo-linux-cookie")]
-            FastOpenCookiePolicy::LinuxSipHash24(key) => {
-                let lease = ntcp::FastOpenKeyLease::for_lifetime(owner.started, Default::default(), cfg.connection.timebase, false).map_err(|_| EINVAL)?;
-                owner.endpoint.install_fast_open_key(owner.started, ntcp::FastOpenServerKey::LinuxSipHash24(key.clone()), lease, false).map_err(engine)?;
-                owner.external_fast_open_keys.push(crate::ConfiguredFastOpenKey { key, lease });
-            }
-            policy => owner.endpoint.set_fast_open_cookie_policy(policy),
-        }
-        if matches!(profile, crate::packet_profile::Profile::Upstream(o) if o.tfo_listen) {
-            owner.endpoint.enable_fast_open().map_err(engine)?;
-        }
-        owner.defaults = cfg;
-        owner.socket_policy.notsent_lowat = crate::packet_profile::notsent_lowat(profile);
-        if matches!(profile, crate::packet_profile::Profile::Upstream(o) if o.application_protected_tfo_client) {
-            owner.socket_policy.fast_open_client_policy = FastOpenClientPolicy::ApplicationProtected;
-        }
-        owner.packets = Some(PacketBackend::new(profile, local, options.queue_capacity)?);
-        owner.attach_backend_host(1)?;
-        owner.enable_egress(options.egress_capacity, crate::packet_profile::gso(profile))?;
-        Ok(owner)
-    }
-    #[cfg(all(test, feature = "packet-test"))]
-    fn replace_packet_endpoint(&mut self, config: EndpointConfig) -> Result<()> {
-        assert!(self.packets.is_some() && self.host.as_ref().unwrap().binding_count() == 0);
-        self.endpoint = Endpoint::new(config.clone(), [42; 32], 0, |_| true).map_err(engine)?;
-        (self.options_reclaimed, self.children_reclaimed, self.defaults) = (0, 0, config);
-        let previous = self.host.take().map(|mut h| h.take_identifiers()).transpose().map_err(host_error)?;
-        for port in &mut self.ports { port.ingress = None; }
-        self.attach_backend_host_with(1, previous)
     }
     fn check_address(&self, addr: SocketAddr) -> Result<()> {
         if addr.is_ipv4() != self.local.is_ipv4() { return Err(EAFNOSUPPORT); }
@@ -1027,25 +921,11 @@ impl Owner {
         let Some(link) = self.endpoint.retained_scoped_tuple(cid).map_err(engine)?.zone() else { return Ok(None) };
         self.zones().find(|z| z.link == link).map(Some).ok_or(ENODEV)
     }
-    fn socket_limit(&self) -> Option<usize> {
-        #[cfg(feature = "packet-test")]
-        if self.packets.is_some() { return Some(crate::packet_profile::LIMIT); }
-        None
-    }
-    fn options_limit(&self) -> usize { self.socket_limit().unwrap_or(self.defaults.max_connections) }
-    fn request_limit(&self) -> usize { self.socket_limit().unwrap_or(REQUESTS) }
+    fn options_limit(&self) -> usize { self.defaults.max_connections }
+    fn request_limit(&self) -> usize { REQUESTS }
     fn fresh_socket(&self, flags: i32) -> Socket {
         let mut s = Socket::new(flags);
         (s.domain, s.v6only) = (crate::ip::family(self.local), self.local.is_ipv6());
-        #[cfg(feature = "packet-test")]
-        if let Some(packets) = &self.packets {
-            let cfg = crate::packet_profile::config(packets.profile);
-            (s.receive_capacity, s.send_capacity, s.user_mss) = (cfg.connection.receive_capacity, cfg.connection.send_capacity, cfg.connection.user_mss);
-            if matches!(packets.profile, crate::packet_profile::Profile::Upstream(o) if o.tfo_listen) {
-                s.fast_open_limit = cfg.max_connections as i32;
-            }
-            return s;
-        }
         let c = &self.defaults.connection;
         (s.send_capacity, s.receive_capacity, s.user_mss, s.nodelay) = (c.send_capacity, c.receive_capacity, c.user_mss, !c.nagle);
         (s.tos, s.ipv6_tclass) = (self.defaults.dscp << 2, self.defaults.dscp << 2);
@@ -1054,32 +934,8 @@ impl Owner {
         }
         s
     }
-    fn packet_backend(&self) -> bool {
-        #[cfg(feature = "packet-test")]
-        return self.packets.is_some();
-        #[cfg(not(feature = "packet-test"))]
-        false
-    }
-    fn unsupported_opt(&self, reason: &str, default_err: i32) -> i32 {
-        #[cfg(feature = "packet-test")]
-        if self.packets.is_some() { return unsupported_option(reason); }
-        let _ = reason;
-        default_err
-    }
     fn admission_command(&self, op: &Op) -> bool {
-        if matches!(op, Op::SetFastOpenClientEnabled(_) | Op::SetFastOpenClientDefaultPolicy(_) | Op::SetDestinationRoute(..)) {
-            return true;
-        }
-        #[cfg(feature = "packet-test")]
-        if self.packet_backend() && matches!(
-            op,
-            Op::Inject(_) | Op::InjectSegmented(..) | Op::Capture(_) | Op::LocalResourceReject(_)
-                | Op::TimestampDefault(_) | Op::ClearFastOpenClientCache | Op::ListenerPresent(_)
-        ) {
-            return true;
-        }
-        let _ = op;
-        false
+        matches!(op, Op::SetFastOpenClientEnabled(_) | Op::SetFastOpenClientDefaultPolicy(_) | Op::SetDestinationRoute(..))
     }
     fn admission_full(&self, request: &Request) -> bool {
         if self.admission_command(&request.op) { return false; }
@@ -1138,12 +994,6 @@ impl Owner {
         if let Some(vc) = &self.virtual_clocks { vc.advance_transport_us(micros); }
         else { self.test_origin = self.test_origin.wrapping_sub(micros); }
     }
-    fn packet_wait(&self, op: &Op) -> bool {
-        #[cfg(feature = "packet-test")]
-        if matches!(op, Op::Wait(op, _) if matches!(**op, Op::Capture(_))) { return true; }
-        let _ = op;
-        false
-    }
     fn service(&mut self, request: &mut Request) -> bool {
         if let Some((cid, linger)) = request.closing {
             if self.endpoint.is_output_reserved(cid) || self.endpoint.ready_connections().any(|id| id == cid) {
@@ -1195,7 +1045,7 @@ impl Owner {
             return false;
         }
         if matches!(result, Err(EAGAIN)) && wait
-            && (self.sockets.get(&request.id).is_some_and(|s| s.flags & SOCK_NONBLOCK == 0) || self.packet_wait(&request.op))
+            && self.sockets.get(&request.id).is_some_and(|s| s.flags & SOCK_NONBLOCK == 0)
             && request.deadline.is_none_or(|d| self.monotonic_now() < d)
         {
             return false;
@@ -1204,8 +1054,6 @@ impl Owner {
         true
     }
     fn output_packet_len(&self) -> usize {
-        #[cfg(feature = "packet-test")]
-        if self.packets.is_some() { return 65535; }
         crate::ip::header_len(self.local)
             + usize::from(self.defaults.connection.send_ip_payload_limit)
                 .min(usize::from(self.defaults.connection.mss) + 60)
@@ -1296,18 +1144,14 @@ impl Owner {
                 break 'run;
             }
             let wait = self.output_wait();
-            if !self.packet_backend() && self.pending.len() >= 2 * self.request_limit() && self.egress.as_ref().is_some_and(|e| e.has_held()) {
+            if self.pending.len() >= 2 * self.request_limit() && self.egress.as_ref().is_some_and(|e| e.has_held()) {
                 std::thread::sleep(wait);
                 continue;
             }
             match rx.recv_timeout(wait) {
                 Ok(r) => {
                     self.admit_request(r);
-                    #[cfg(feature = "packet-test")]
-                    let requests = if self.packets.is_some() { 1 } else { BUDGET };
-                    #[cfg(not(feature = "packet-test"))]
-                    let requests = BUDGET;
-                    for _ in 1..requests {
+                    for _ in 1..BUDGET {
                         let Ok(r) = rx.try_recv() else { break };
                         self.admit_request(r);
                     }
@@ -1584,7 +1428,7 @@ impl Owner {
         self.touch(id);
     }
     fn alloc(&mut self, s: Socket) -> Result<i32> {
-        if Some(self.sockets.len()) == self.socket_limit() || self.next_id > i32::MAX as u64 { return Err(EMFILE); }
+        if self.next_id > i32::MAX as u64 { return Err(EMFILE); }
         let id = self.next_id;
         self.next_id += 1;
         if let Some(local) = s.local {
@@ -1608,8 +1452,6 @@ impl Owner {
         remote: SocketAddr,
         zone: Option<address_policy::Zone>,
     ) -> Result<u16> {
-        #[cfg(feature = "packet-test")]
-        if self.packets.is_some() { return self.sequential_port(); }
         let now = self.clock()?;
         let (index, endpoint) = (&self.port_index, &self.endpoint);
         self.ephemeral
@@ -1624,22 +1466,10 @@ impl Owner {
     }
     fn bind_port(&mut self, reuse: bool) -> Result<u16> {
         self.collect_connection_options();
-        #[cfg(feature = "packet-test")]
-        if self.packets.is_some() { return self.sequential_port(); }
         let (index, endpoint) = (&self.port_index, &self.endpoint);
         self.ephemeral
             .select_unbound(self.ephemeral_ports.clone(), reuse, |port| !index.used(port) && !endpoint.time_wait_holds_port(port))
             .ok_or(EADDRINUSE)
-    }
-    #[cfg(feature = "packet-test")]
-    fn sequential_port(&mut self) -> Result<u16> {
-        if self.next_port >= 60000 { return Err(EADDRNOTAVAIL); }
-        for _ in 0..20000 {
-            let port = self.next_port;
-            self.next_port = if port == 59999 { 40000 } else { port + 1 };
-            if !self.port_index.used(port) && !self.endpoint.time_wait_holds_port(port) { return Ok(port); }
-        }
-        Err(EADDRNOTAVAIL)
     }
     fn set_local(&mut self, id: u64, local: SocketAddr, binding: ports::Binding) {
         let s = self.sockets.get_mut(&id).unwrap();
@@ -1829,10 +1659,6 @@ impl Owner {
             self.events();
             return Ok(Reply::default());
         }
-        #[cfg(feature = "packet-test")]
-        if let Op::ListenerPresent(port) = op {
-            return self.packet_listener_present(port).map(|p| Reply { value: i32::from(p), ..Reply::default() });
-        }
         if self.command_held(id, &op) { return Err(EAGAIN); }
         let now = self.clock()?;
         self.endpoint.advance_clock(now).map_err(engine)?;
@@ -1852,22 +1678,6 @@ impl Owner {
         match op {
             Op::SetFastOpenClientEnabled(e) => { self.socket_policy.fast_open_client_enabled = e; return Ok(out); }
             Op::SetFastOpenClientDefaultPolicy(p) => { self.socket_policy.fast_open_client_policy = p; return Ok(out); }
-            #[cfg(feature = "packet-test")]
-            Op::Inject(bytes) => return self.dispatch_packet_inject(bytes, None),
-            #[cfg(feature = "packet-test")]
-            Op::InjectSegmented(bytes, size) => return self.dispatch_packet_inject(bytes, Some(size)),
-            #[cfg(feature = "packet-test")]
-            Op::TimestampDefault(e) => { self.packets.as_ref().ok_or(EOPNOTSUPP)?; self.endpoint.packet_test_timestamp_default(e); return Ok(out); }
-            #[cfg(feature = "packet-test")]
-            Op::ClearFastOpenClientCache => { self.packets.as_ref().ok_or(EOPNOTSUPP)?; self.endpoint.clear_fast_open_client_cache(); return Ok(out); }
-            #[cfg(feature = "packet-test")]
-            Op::LocalResourceReject(e) => { self.packets.as_mut().ok_or(EOPNOTSUPP)?.local_reject = e; return Ok(out); }
-            #[cfg(feature = "packet-test")]
-            Op::Capture(cap) => {
-                let p = self.packets.as_mut().ok_or(EOPNOTSUPP)?;
-                if p.output.front().ok_or(EAGAIN)?.0.bytes.len() > cap { return Err(EMSGSIZE); }
-                return Ok(p.output.pop_front().unwrap().0);
-            }
             _ => {}
         }
         self.events();
@@ -1992,10 +1802,6 @@ impl Owner {
                     }
                     #[cfg(not(feature = "tfo-linux-cookie"))]
                     { let _ = cookie_lease; self.endpoint.set_listener_fast_open_cookie_policy(listener, cookie_policy).map_err(engine)?; }
-                    #[cfg(feature = "packet-test")]
-                    if self.packets.as_ref().is_some_and(|p| matches!(p.profile, crate::packet_profile::Profile::Upstream(o) if o.application_protected_tfo)) {
-                        self.endpoint.set_listener_fast_open_early_data_policy(listener, ntcp::FastOpenEarlyDataPolicy::ApplicationProtected).map_err(engine)?;
-                    }
                     Ok(())
                 })();
                 if let Err(e) = setup { let _ = self.endpoint.close_listener(listener); return Err(e); }
@@ -2007,7 +1813,6 @@ impl Owner {
                 self.set_handle(id, Handle::Listener(listener));
             }
             Op::Accept(flags) => {
-                if Some(self.sockets.len()) == self.socket_limit() { return Err(EMFILE); }
                 let Handle::Listener(listener) = s.handle else { return Err(EINVAL) };
                 let mut child = self.fresh_socket(flags);
                 let other = s.other_ip_policy(self.local);
@@ -2247,7 +2052,7 @@ impl Owner {
                     F_GETFL => out.value = O_RDWR | if s.flags & SOCK_NONBLOCK != 0 { O_NONBLOCK } else { 0 },
                     F_SETFL => {
                         if value & !(O_ACCMODE | O_NONBLOCK) != 0 {
-                            return Err(self.unsupported_opt("fcntl status flags", EOPNOTSUPP));
+                            return Err(EOPNOTSUPP);
                         }
                         self.sockets.get_mut(&id).unwrap().flags =
                             (self.sockets[&id].flags & !SOCK_NONBLOCK) | if value & O_NONBLOCK != 0 { SOCK_NONBLOCK } else { 0 };
@@ -2467,7 +2272,7 @@ impl Owner {
                         self.check_handle(handle)?;
                         self.sockets.get_mut(&id).unwrap().inq = value != 0;
                     }
-                    _ => return Err(self.unsupported_opt("socket option", ENOPROTOOPT)),
+                    _ => return Err(ENOPROTOOPT),
                 }
             }
             Op::Get(SOL_SOCKET, name @ (37 | 65)) => {
@@ -2531,7 +2336,7 @@ impl Owner {
                     (IPPROTO_TCP, TCP_KEEPIDLE) => s.idle,
                     (IPPROTO_TCP, TCP_KEEPINTVL) => s.interval,
                     (IPPROTO_TCP, TCP_KEEPCNT) => s.probes,
-                    _ => return Err(self.unsupported_opt("socket option", ENOPROTOOPT)),
+                    _ => return Err(ENOPROTOOPT),
                 };
             }
             Op::GetErrorTo(p, len_ptr, requested) => {
@@ -2584,32 +2389,10 @@ impl Owner {
                         .min(i32::MAX as usize) as i32;
                 }
             }
-            #[cfg(test)]
-            Op::BlockingConnect(remote) => {
-                if matches!(s.handle, Handle::Fresh) {
-                    return match self.dispatch(id, Op::Connect(remote)) { Err(EINPROGRESS) => Err(EAGAIN), other => other };
-                }
-                return self.dispatch(id, Op::FinishConnect);
-            }
             Op::FinishConnect => self.complete_connect(id)?,
             _ => unreachable!(),
         }
         Ok(out)
-    }
-    #[cfg(feature = "packet-test")]
-    fn dispatch_packet_inject(&mut self, bytes: Vec<u8>, size: Option<core::num::NonZeroU16>) -> Result<Reply> {
-        if self.packets.is_none() { return Err(EOPNOTSUPP); }
-        if bytes.len() > crate::packet_profile::BYTES { return Err(EMSGSIZE); }
-        crate::packet_profile::validate_injection(&bytes)?;
-        if let Some(size) = size {
-            let packet = crate::packet_profile::parse_frame(&bytes)?;
-            let segment = ntcp::wire::parse(packet.ip, packet.payload).map_err(|_| EINVAL)?;
-            ntcp::RxPacketMetadata { tcp_segment_size: Some(size), ..Default::default() }
-                .validate_segment(&segment)
-                .map_err(|_| EINVAL)?;
-        }
-        self.packets.as_mut().unwrap().inject_segmented(bytes, size)?;
-        Ok(Reply::default())
     }
 }
 
@@ -2624,10 +2407,6 @@ mod l2_contracts;
 #[cfg(test)]
 #[path = "runtime_tests.rs"]
 mod tests;
-
-#[cfg(all(test, feature = "packet-test"))]
-#[path = "packet_tests.rs"]
-mod packet_tests;
 
 #[cfg(test)]
 #[path = "runtime_admission_tests.rs"]

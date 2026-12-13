@@ -392,8 +392,7 @@ pub(super) fn established_pair(
     (a, b, c, srv, l)
 }
 
-/// Shared unconditional `Owner` + `MockIo` helpers for TFO, handshake-error, ICMP, and admission suites
-/// (zero `packet-test` or `packet_profile` dependency).
+/// Shared unconditional `Owner` + `MockIo` helpers for TFO, handshake-error, ICMP, and admission suites.
 pub(in crate::runtime) mod mock_net {
     use super::*;
     use crate::test_support::{MockIoState, eth_frame};

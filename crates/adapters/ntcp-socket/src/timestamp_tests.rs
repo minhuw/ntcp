@@ -141,7 +141,6 @@ fn timestamp_runtime_hw_rx_tx_listener_epochs_tsonly_and_alloc_limits() {
     assert_eq!((a.sockets[&c].completions.len(), a.sockets[&c].completions.back().unwrap().range()), (3, Some((1, 2))));
 }
 
-#[cfg(feature = "packet-test")]
 mod partial {
     use super::*;
     use ntcp::wire::{self, ACK, PSH, SYN};
@@ -149,7 +148,34 @@ mod partial {
     struct PartialFixture { owner: Owner, id: u64, cid: ConnectionId, ip: ntcp::IpMetadata, incoming: wire::Header, iss: u32 }
     impl PartialFixture {
         fn new(window: u16) -> Self {
-            let mut a = Owner::packet(crate::packet_profile::profile("upstream,local=192.168.0.1").unwrap()).unwrap(); a.test_now = Some(0);
+            let local = IpAddr::V4(Ipv4Addr::new(192, 168, 0, 1));
+            let mut sc = SocketConfig::new("mock-ts-partial", local);
+            sc.io.prefix = Some(32);
+            sc.io.egress_capacity = 2;
+            sc.io.gso = Some(ntcp::GsoLimits { max_bytes: 65536, max_segments: 16 });
+            let ep = &mut sc.tcp;
+            ep.max_connections = 128;
+            ep.max_listeners = 128;
+            ep.max_control_packets = 128;
+            ep.max_buffer_bytes = 32 * 1024 * 1024;
+            ep.reuse_time_wait = true;
+            ep.preallocate_connections = 1;
+            let c = &mut ep.connection;
+            (c.receive_capacity, c.mss, c.initial_window, c.congestion_algorithm) =
+                (8 * 1024 * 1024, 1460, ntcp::InitialWindow::Iw10, ntcp::CongestionAlgorithm::Cubic);
+            (c.cubic_hystart, c.cubic_fast_convergence, c.timestamps, c.sack, c.rack, c.tlp, c.prr, c.prr_pacing, c.ecn) =
+                (true, true, true, true, true, true, true, false, false);
+            (c.rto_min_us, c.abort_with_ack, c.output_group_flush, c.send_ip_payload_limit) =
+                (200_000, true, true, 65515);
+            (c.adaptive_ack, c.delayed_ack_us, c.time_wait_us, c.pmtud) = (true, 200_000, 60_000_000, None);
+            let st = std::sync::Arc::new(std::sync::Mutex::new(crate::test_support::MockIoState {
+                layer: Some(ntcp_io::PacketLayer::Ethernet),
+                mtu: Some(1500),
+                max_packet_len: Some(65549),
+                ..Default::default()
+            }));
+            let mut a = Owner::mock_owner(&sc, st, [2, 0, 0, 0, 0, 1], [2, 0, 0, 0, 0, 2], [42; 32]).unwrap();
+            a.test_now = Some(0);
             let id = new(&mut a, SOCK_NONBLOCK); assert_eq!(a.execute(id, Op::Connect("192.0.2.1:8080".parse().unwrap())).unwrap_err(), EINPROGRESS);
             let mut bytes = [0; 2048]; let tx = a.endpoint.poll_transmit(0, &mut bytes, BUDGET).unwrap().packet.unwrap();
             let syn = wire::parse(tx.ip, &bytes[..tx.len]).unwrap(); let (iss, syn_ts) = (syn.header.sequence, syn.options.timestamps.unwrap().0);

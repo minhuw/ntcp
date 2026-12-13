@@ -132,7 +132,7 @@ mod tests {
         let mut short = info;
         short.delivered_segments_valid = false; assert_eq!(transport_option(short, 1).unwrap().len(), 192);
         short.ledger_valid = false; assert_eq!(transport_option(short, 1).unwrap().len(), 24);
-        let unsupported = if cfg!(feature = "packet-test") { ENOSYS } else { EOPNOTSUPP };
+        let unsupported = EOPNOTSUPP;
         assert!(transport_option(info, 2).unwrap().is_empty());
         assert_eq!(transport_option(info, 99), Err(unsupported));
         let (mut bad, mut bad_ws) = (info, info);

@@ -3,7 +3,7 @@ use super::*;
 
 fn native_owner(cfg: EndpointConfig) -> Owner { let l = Ipv4Addr::new(10, 73, 0, 2); Owner::with_config(l, (l, 32), [2; 32], None, cfg).unwrap() }
 fn req(id: u64, op: Op) -> (Request, Receiver<Result<Reply>>) { let (reply, rx) = mpsc::sync_channel(1); (Request { id, op, reply, deadline: None, send: None, closing: None }, rx) }
-fn close_full_listener(start: impl FnOnce() -> Owner + Send + 'static + std::panic::UnwindSafe, packet: bool) {
+fn close_full_listener(start: impl FnOnce() -> Owner + Send + 'static + std::panic::UnwindSafe) {
     let (tx, rx) = mpsc::sync_channel(1);
     let rt = std::sync::Arc::new(Runtime::spawn(move || {
         let mut o = start();
@@ -11,7 +11,7 @@ fn close_full_listener(start: impl FnOnce() -> Owner + Send + 'static + std::pan
         (o.execute(l, Op::Bind(SocketAddr::new(o.local, 8080))).unwrap(), o.execute(l, Op::Listen(1)).unwrap());
         let ws: Vec<_> = (0..o.request_limit()).map(|_| { let (mut r, rx) = req(l, Op::Wait(Box::new(Op::Accept(0)), None)); assert!(!o.admission_full(&r) && !o.service(&mut r)); o.pending.push_back(r); rx }).collect();
         tx.send((l, ws)).unwrap(); Ok(o)
-    }, packet).unwrap());
+    }).unwrap());
     let ((l, ws), (dtx, drx)) = (rx.recv().unwrap(), mpsc::sync_channel(1));
     assert_eq!(rt.call(0, Op::New(0)).unwrap_err(), EAGAIN);
     let join = std::thread::spawn({ let w = rt.clone(); move || dtx.send(w.call(l, Op::Close)).unwrap() });
@@ -23,9 +23,7 @@ fn close_full_listener(start: impl FnOnce() -> Owner + Send + 'static + std::pan
 #[test]
 fn admission_bounds_full_queue_close_and_backlog_clamp() {
     let cfg = SocketConfig::new("test", Ipv4Addr::new(10, 73, 0, 2)).tcp;
-    close_full_listener({ let c = cfg.clone(); move || { let mut o = native_owner(c); o.enable_egress(1, None).unwrap(); o } }, false);
-    #[cfg(feature = "packet-test")]
-    close_full_listener(|| Owner::packet((Ipv4Addr::new(192, 0, 2, 1), crate::packet_profile::Profile::Pipeline)).unwrap(), true);
+    close_full_listener({ let c = cfg.clone(); move || { let mut o = native_owner(c); o.enable_egress(1, None).unwrap(); o } });
     let mut o = native_owner(cfg.clone());
     for op in [Op::Accept(0), Op::Close] { for _ in 0..o.request_limit() { let (r, _) = req(1, op.clone()); assert!(!o.admission_full(&r)); o.pending.push_back(r); } assert!(o.admission_full(&req(1, op).0)); }
     assert_eq!(o.pending.len(), 2 * o.request_limit());

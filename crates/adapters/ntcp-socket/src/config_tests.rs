@@ -179,16 +179,6 @@ fn selection_subprocess() {
     }
 }
 
-#[cfg(feature = "packet-test")]
-#[test]
-fn packet_profile_ignores_production_configuration() {
-    if !crate::test_support::run_child_env("config::tests::packet_profile_ignores_production_configuration", "NTCP_CONFIG_PACKET_CHILD", &[("NTCP_SOCKET_CONFIG", "/nonexistent/ntcp-config")]) { return; }
-    crate::packet_test::start(("192.0.2.1".parse::<IpAddr>().unwrap(), crate::packet_profile::Profile::Baseline)).unwrap();
-    let fd = unsafe { crate::packet_test::packet_socket(libc::AF_INET, libc::SOCK_STREAM, 0) };
-    assert!(fd >= 0 && crate::ntcp_boundary_fd(fd) == 1 && crate::CONFIG.get().is_none() && unsafe { crate::close(fd) } == 0);
-    crate::packet_test::stop();
-}
-
 #[test]
 fn destination_route_api_before_config_does_not_select_runtime() {
     if !run_child("config::tests::destination_route_api_before_config_does_not_select_runtime", "NTCP_ROUTE_NO_CONFIG_CHILD") { return; }

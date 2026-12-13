@@ -111,7 +111,7 @@ fn ipv6_tclass_fresh_ipv4_child_failed_tx_and_native_abi() {
 #[test]
 fn ipv6_tclass_native_abi_signed_values_and_faults_are_atomic() {
     if !run_child("runtime::ipv6_tests::tclass_tests::ipv6_tclass_native_abi_signed_values_and_faults_are_atomic", "NTCP_IPV6_TCLASS_ABI_CHILD") { return; }
-    assert!(RUNTIME.set(Ok(Runtime::spawn(|| Ok(owner(1).0), false).unwrap())).is_ok());
+    assert!(RUNTIME.set(Ok(Runtime::spawn(|| Ok(owner(1).0)).unwrap())).is_ok());
     let (id, (fd, t)) = (call(0, Op::New(SOCK_NONBLOCK)).unwrap().value as u64, token(SOCK_CLOEXEC).unwrap());
     install(fd, t, id).unwrap();
     unsafe {

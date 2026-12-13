@@ -113,12 +113,6 @@ pub(super) mod pacing_tests {
         a.execute(cl, Op::Write(vec![42; 3600])).unwrap(); pump(&mut a, &mut b);
         for _ in 0..20 { if a.endpoint.transport_info(cid).unwrap().send_used == 0 { break; } pacing_tick(&mut a, &mut b); }
         assert_eq!(b.execute(srv, Op::Read(3600)).unwrap().bytes, vec![42; 3600]);
-        #[cfg(feature = "packet-test")]
-        for profile in [crate::packet_profile::Profile::Baseline, crate::test_support::upstream_profile("ecn")] {
-            let mut o = Owner::packet((local, profile)).unwrap(); o.defaults.connection.nagle = false; o.defaults.dscp = 31;
-            let (s, exp) = (o.fresh_socket(0), crate::packet_profile::config(profile));
-            assert_eq!((s.send_capacity, s.receive_capacity, s.nodelay, s.tos), (exp.connection.send_capacity, exp.connection.receive_capacity, false, 0));
-        }
     }
 }
 
@@ -130,7 +124,7 @@ fn clock_routes_tfo_control_and_tcp_info_prefix() {
     let (b0, ticks) = (boot(), a.clock().unwrap()); assert!((b0..=boot()).contains(&ticks));
     let fd = new(&mut a, SOCK_NONBLOCK); a.test_clock_failure = true;
     assert_eq!((a.clock(), a.execute(fd, Op::Connect("10.73.0.3:8080".parse().unwrap())).err()), (Err(EIO), Some(EIO)));
-    let rt = Runtime::spawn(|| { let mut a = owner(2); a.test_clock_failure = true; Ok(a) }, false).unwrap();
+    let rt = Runtime::spawn(|| { let mut a = owner(2); a.test_clock_failure = true; Ok(a) }).unwrap();
     assert_eq!(rt.call(0, Op::New(SOCK_NONBLOCK)).err(), Some(EIO));
     let mut cfg = SocketConfig::new("test", Ipv4Addr::new(10, 73, 0, 2)).tcp; cfg.connection.timestamps = true;
     let mut a = owner_with_config(2, cfg); let start = a.clock().unwrap(); a.test_now = Some(start);
@@ -156,7 +150,6 @@ fn clock_routes_tfo_control_and_tcp_info_prefix() {
     let id = new(&mut o, SOCK_NONBLOCK);
     assert_eq!(o.execute(id, Op::Set(IPPROTO_TCP, TCP_FASTOPEN_CONNECT, 1)).unwrap_err(), EOPNOTSUPP);
     o.execute(0, Op::SetFastOpenClientEnabled(true)).unwrap(); assert_eq!(o.execute(id, Op::Set(IPPROTO_TCP, TCP_FASTOPEN_CONNECT, 1)).unwrap().value, 0);
-    #[cfg(feature = "packet-test")] for op in [Op::TimestampDefault(false), Op::ClearFastOpenClientCache, Op::ListenerPresent(8080)] { assert_eq!(o.execute(0, op).err(), Some(EOPNOTSUPP)); }
 
     let (mut a, _, c, _, _) = pair(); let full = a.execute(c, Op::Transport(1)).unwrap().bytes; assert_eq!(full.len(), 280);
     for req in [0, 1, 192, 280, 512] { assert_eq!(a.execute(c, Op::TransportPrefix(1, req)).unwrap().bytes, full[..req.min(280)]); }
@@ -286,7 +279,7 @@ fn close_queue_backpressure_and_startup_failure_join() {
     if !run_child("runtime::tests::close_queue_backpressure_and_startup_failure_join", "NTCP_TEST_STARTUP_CLOSE_CHILD") { return; }
     let (tx, rx) = mpsc::sync_channel(REQUESTS);
     for _ in 0..REQUESTS { let (reply, _) = mpsc::sync_channel(1); tx.send(Request { id: 1, op: Op::Ready, reply, deadline: None, send: None, closing: None }).unwrap(); }
-    let rt = Runtime { tx, wake: -1, family: AF_INET, io_limit: BYTES, stop: Default::default(), worker: Mutex::new(None), virtual_clocks: None };
+    let rt = Runtime { tx, wake: -1, family: AF_INET, stop: Default::default(), worker: Mutex::new(None), virtual_clocks: None };
     let caller = std::thread::spawn(move || rt.call(1, Op::Close));
     for _ in 0..REQUESTS { assert!(matches!(rx.recv().unwrap().op, Op::Ready)); }
     let req = rx.recv().unwrap(); assert!(matches!(req.op, Op::Close)); req.reply.send(Ok(Reply::default())).unwrap(); assert!(caller.join().unwrap().is_ok());
@@ -319,14 +312,30 @@ fn syncnt_maxseg_marks_and_time_wait_metadata() {
     b.execute(srv, Op::Set(IPPROTO_TCP, TCP_MAXSEG, 0)).unwrap(); assert!(b.execute(srv, Op::Get(IPPROTO_TCP, TCP_MAXSEG)).unwrap().value > 1000);
     assert_eq!((a.execute(c, Op::Set(SOL_SOCKET, SO_MARK, 666)).unwrap_err(), a.execute(c, Op::Get(SOL_SOCKET, SO_MARK)).unwrap().value), (EOPNOTSUPP, 0));
 
-    #[cfg(feature = "packet-test")] {
-        use crate::packet_profile::Profile; use ntcp::wire::{ACK, FIN, RST};
+    {
+        use super::l2::mock_net::{self, NetProfile};
+        use ntcp::wire::{ACK, FIN, RST};
         let xchg = |from: &mut Owner, to: &mut Owner| -> Vec<(ntcp::wire::Header, u32, Vec<u8>)> {
             from.service_egress().unwrap();
-            let res: Vec<_> = from.packets.as_mut().unwrap().output.drain(..).map(|(r, m)| { let p = crate::ip::parse(&r.bytes).unwrap(); (ntcp::wire::parse(p.ip, p.payload).unwrap().header, m, r.bytes) }).collect();
-            for (_, _, b) in &res { to.packets.as_mut().unwrap().inject(b.clone()).unwrap(); } to.receive_batch(&mut vec![0; 65535]).unwrap(); res
+            let res: Vec<_> = {
+                let mut st = mock_net::mock_io(from).lock().unwrap();
+                let frames: Vec<_> = st.sent.drain(..).collect();
+                let marks: Vec<_> = st.marks.drain(..).collect();
+                assert_eq!(frames.len(), marks.len());
+                frames.into_iter().zip(marks).map(|(frame, m)| {
+                    let raw = ntcp_ethernet::parse_ethernet(&frame).unwrap().payload;
+                    let len = u16::from_be_bytes([raw[2], raw[3]]) as usize;
+                    let ip = raw[..len].to_vec();
+                    let p = crate::ip::parse(&ip).unwrap();
+                    (ntcp::wire::parse(p.ip, p.payload).unwrap().header, m, ip)
+                }).collect()
+            };
+            for (_, _, ip) in &res { mock_net::deliver(to, ip.clone()); }
+            res
         };
-        let (mut a, mut b) = (Owner::packet((Ipv4Addr::new(192, 0, 2, 1), Profile::Baseline)).unwrap(), Owner::packet((Ipv4Addr::new(192, 0, 2, 2), Profile::Baseline)).unwrap());
+        let (mut a, mut b) = (mock_net::owner(1, NetProfile::Pipeline, 16), mock_net::owner(2, NetProfile::Pipeline, 16));
+        mock_net::mock_io(&a).lock().unwrap().mark_supported = true;
+        mock_net::mock_io(&b).lock().unwrap().mark_supported = true;
         let (l, cl) = (new(&mut b, SOCK_NONBLOCK), new(&mut a, SOCK_NONBLOCK));
         b.execute(l, Op::Set(SOL_SOCKET, SO_MARK, 7)).unwrap(); b.execute(l, Op::Bind("192.0.2.2:8080".parse().unwrap())).unwrap(); b.execute(l, Op::Listen(4)).unwrap();
         assert_eq!(a.execute(cl, Op::Connect("192.0.2.2:8080".parse().unwrap())).unwrap_err(), EINPROGRESS);
@@ -335,7 +344,7 @@ fn syncnt_maxseg_marks_and_time_wait_metadata() {
         b.execute(srv, Op::Set(SOL_SOCKET, SO_MARK, 9)).unwrap(); b.execute(srv, Op::Close).unwrap();
         assert_eq!(xchg(&mut b, &mut a)[0].0.flags & FIN, FIN); xchg(&mut a, &mut b);
         a.execute(cl, Op::Close).unwrap(); let pfin = xchg(&mut a, &mut b); assert_eq!(xchg(&mut b, &mut a)[0].1, 9);
-        b.endpoint.release(scid).unwrap(); b.packets.as_mut().unwrap().inject(pfin[0].2.clone()).unwrap(); b.receive_batch(&mut vec![0; 65535]).unwrap();
+        b.endpoint.release(scid).unwrap(); mock_net::deliver(&mut b, pfin[0].2.clone());
         assert_eq!(xchg(&mut b, &mut a).iter().map(|p| (p.0.flags, p.1)).collect::<Vec<_>>(), [(ACK, 9)]);
         let stray = new(&mut a, SOCK_NONBLOCK); assert_eq!(a.execute(stray, Op::Connect("192.0.2.2:9001".parse().unwrap())).unwrap_err(), EINPROGRESS);
         xchg(&mut a, &mut b); assert_eq!(xchg(&mut b, &mut a).iter().map(|p| (p.0.flags & RST, p.1)).collect::<Vec<_>>(), [(RST, 0)]);

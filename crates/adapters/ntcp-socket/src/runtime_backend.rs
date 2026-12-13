@@ -470,8 +470,6 @@ impl Owner {
         usize::from(!crate::ip::link_local(port.address)) + usize::from(port.address.is_ipv6()) + port.gateways.len()
     }
     pub(super) fn port_io(&self, i: usize) -> Option<&dyn PacketIo> {
-        #[cfg(feature = "packet-test")]
-        if i == 0 && let Some(packets) = &self.packets { return Some(packets); }
         self.ports[i].io()
     }
     fn port_routes(
@@ -614,20 +612,9 @@ impl Owner {
     pub(super) fn receive_backend(&mut self, port: usize, out: &mut [u8]) -> std::io::Result<Option<ReceivedPacket>> {
         let is_eth = self.ports[port].ethernet.is_some();
         let software = !is_eth && self.software_rx_enabled();
-        let packet = {
-            #[cfg(feature = "packet-test")]
-            if !is_eth && let Some(packets) = &mut self.packets {
-                packets.receive_with_metadata(out)?
-            } else if let Some(io) = self.ports[port].io_mut() {
-                io.receive_with_metadata(out)?
-            } else {
-                None
-            }
-            #[cfg(not(feature = "packet-test"))]
-            match self.ports[port].io_mut() {
-                Some(io) => io.receive_with_metadata(out)?,
-                None => None,
-            }
+        let packet = match self.ports[port].io_mut() {
+            Some(io) => io.receive_with_metadata(out)?,
+            None => None,
         };
         let Some(mut packet) = packet else { return Ok(None) };
         if !is_eth {
@@ -654,12 +641,6 @@ impl Owner {
         (0..self.ports.len()).all(|i| self.port_io(i).is_some_and(PacketIo::packet_mark_supported))
     }
     pub(super) fn set_backend_mark(&mut self, mark: u32) -> std::io::Result<()> {
-        #[cfg(feature = "packet-test")]
-        if let Some(packets) = &mut self.packets {
-            packets.set_packet_mark(mark)?;
-            self.backend_mark_nonzero = mark != 0;
-            return Ok(());
-        }
         for i in 0..self.ports.len() {
             let res = if let Some(io) = self.ports[i].io_mut() {
                 io.set_packet_mark(mark)

@@ -4,13 +4,6 @@
   # The nixpkgs revision xylem pins, so both repositories build one identical DPDK.
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/f9a75f41be3a74eab55d3a7679d34ad6cc0da977";
 
-  # The packetdrill revision integration/packetdrill/upstream.json pins; flake.lock holds
-  # its NAR hash, which run.py checks the source against.
-  inputs.packetdrill = {
-    url = "github:google/packetdrill/83f72d3f9085d0e26eb4d206fe4d7cfab5b6d872";
-    flake = false;
-  };
-
   # Miri needs a nightly toolchain, which nixpkgs does not package: the `miri` dev shell
   # takes one pinned nightly from rust-overlay (flake.lock pins the overlay, and with it
   # the nightly's hashes).
@@ -23,7 +16,6 @@
     {
       self,
       nixpkgs,
-      packetdrill,
       rust-overlay,
     }:
     let
@@ -121,62 +113,6 @@
         pkgs.zstd # libelf.pc
       ];
 
-      # The pinned packetdrill runner with the audited socket-data and ICMP repairs of
-      # code-sockopt.patch, as build_runner.py builds an operator checkout: the whole patched
-      # build tree, so test_patched_runner.py can compare its sources and link its objects.
-      # packetdrill.provenance.json beside the runner names the source revision and NAR
-      # hash, the patch, nix_system.c and the executable; run.py verifies them.
-      packetdrill-runner = pkgs.stdenv.mkDerivation {
-        pname = "ntcp-packetdrill-runner";
-        version = builtins.substring 0 12 packetdrill.rev;
-        src = packetdrill;
-        patches = [ ./integration/packetdrill/code-sockopt.patch ];
-        nativeBuildInputs = [
-          pkgs.bison
-          pkgs.flex
-        ];
-        # The Makefile's flags are -g -Wall -Werror without -O, so a distribution compiler
-        # applies no _FORTIFY_SOURCE; Nix's fortify would mark asprintf warn_unused_result.
-        # Nix's glibc 2.44 <netinet/tcp.h> defines the four TCP_ACCECN_*_FAIL_* flags that
-        # packetdrill's tcp.h defines again with the same values (0x1..0x8 as BIT(0..3)):
-        # build with -g -Wall, which leaves those redefinitions warnings.
-        hardeningDisable = [
-          "fortify"
-          "fortify3"
-        ];
-        dontConfigure = true;
-        # nix_system.c replaces glibc's system(), whose /bin/sh is the host's: the shell
-        # that runs script commands and code inherits the Nix-built plugin in LD_PRELOAD.
-        buildPhase = ''
-          runHook preBuild
-          cc -g -Wall -Werror -DNTCP_SHELL='"${pkgs.bash}/bin/sh"' \
-            -c ${./integration/packetdrill/nix_system.c} -o $NIX_BUILD_TOP/nix_system.o
-          make -C gtests/net/packetdrill -j$NIX_BUILD_CORES CC=cc CFLAGS="-g -Wall" \
-            packetdrill-extra-static-libs=$NIX_BUILD_TOP/nix_system.o \
-            packetdrill-ext-libs="-lpthread -lrt -ldl -Wl,--wrap=system" packetdrill
-          runHook postBuild
-        '';
-        installPhase = ''
-          runHook preInstall
-          cp -r . $out
-          runner=$out/gtests/net/packetdrill/packetdrill
-          cat > $out/gtests/net/packetdrill/packetdrill.provenance.json <<EOF
-          {
-            "source_revision": "${packetdrill.rev}",
-            "source_nar_hash": "${packetdrill.narHash}",
-            "patch_sha256": "$(sha256sum < ${./integration/packetdrill/code-sockopt.patch} | cut -d' ' -f1)",
-            "system_sha256": "$(sha256sum < ${./integration/packetdrill/nix_system.c} | cut -d' ' -f1)",
-            "builder": "nix",
-            "executable_sha256": "$(sha256sum < $runner | cut -d' ' -f1)"
-          }
-          EOF
-          runHook postInstall
-        '';
-        # Stripping would change the executable after its hash is recorded.
-        dontStrip = true;
-        dontPatchELF = true;
-      };
-
       # duvet/rfc-report.sh's pinned Duvet, with the crate's own Cargo.lock as
       # `cargo install --locked` used it.
       duvet = pkgs.rustPlatform.buildRustPackage rec {
@@ -224,7 +160,6 @@
         inherit
           dpdk-mlx5
           dpdk-mlx5-nehalem
-          packetdrill-runner
           duvet
           rfc-texts
           ;
@@ -265,9 +200,6 @@
           hardeningDisable = [ "all" ];
           NTCP_BPF_CLANG = "${pkgs.llvmPackages.clang-unwrapped}/bin/clang";
           NTCP_BPF_CFLAGS = "-isystem ${pkgs.linuxHeaders}/include";
-          # integration/packetdrill/run.py's default source and runner.
-          NTCP_PACKETDRILL_SOURCE = "${packetdrill}";
-          NTCP_PACKETDRILL_RUNNER = "${packetdrill-runner}/gtests/net/packetdrill/packetdrill";
           # The duvet scripts' RFC texts, read instead of fetching rfc-editor.org.
           NTCP_RFC_TEXTS = "${rfc-texts}";
           packages = [
@@ -280,11 +212,8 @@
             pkgs.cargo-nextest
             # duvet/, integration/ and the crates' Python tests; tomllib needs Python 3.11.
             pkgs.python3
-            # Source snapshots (rfc_host, check_mac_cost) and operator packetdrill checkouts.
+            # Source snapshots (rfc_host, check_mac_cost).
             pkgs.git
-            # integration/packetdrill/build_runner.py builds an operator checkout's runner.
-            pkgs.bison
-            pkgs.flex
             # Namespace tests: ip and tc (iproute2); unshare, nsenter, mount (util-linux);
             # offload control (ethtool); rfc_host's ICMP filters (nftables); the peer's
             # sysctls in linux_tun.py (procps); host_veth.py's ping (iputils).

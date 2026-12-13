@@ -38,7 +38,7 @@ fn public_paired_handshake_errors_alias_poll_epoll_and_consumption() {
             for (blocking, consumed) in [(false, false), (false, true), (true, false)] {
                 let mut baseline = None;
                 for mode in ["connect", "msg-cold", "msg-warm", "deferred-cold", "deferred-warm"] {
-                    // Distinct peer IP per iteration guarantees a fresh cold TFO client cache without packet-test hooks.
+                    // Distinct peer IP per iteration guarantees a fresh cold TFO client cache.
                     let peer_ip = Ipv4Addr::new(192, 0, 2, peer_octet);
                     peer_octet += 1;
                     let addr = sockaddr_v4(peer_ip, 8080);

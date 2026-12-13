@@ -695,9 +695,6 @@ def main():
     build = cargo_build_command(args.cargo_profile, target_root())
     p = subprocess.run(build, cwd=ROOT, env=env, timeout=600)
     assert p.returncode == 0, dict(command=build, exit=p.returncode)
-    features = subprocess.run(["cargo", "tree", "--locked", "-p", "ntcp-rfc-host", "-e", "features"],
-                              cwd=ROOT, env=env, capture_output=True, text=True, timeout=30)
-    assert features.returncode == 0 and "packet-test" not in features.stdout, features.stderr
     source = fingerprint()
     commit = command(["git", "rev-parse", "HEAD"]).strip()
     cases = matrix()

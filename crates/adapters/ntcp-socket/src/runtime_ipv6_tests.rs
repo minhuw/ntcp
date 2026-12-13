@@ -135,7 +135,7 @@ fn native_ipv6_core_icmp_sockaddr_freebind_and_srh() {
         assert_eq!(address(raw.as_ptr().cast(), n).unwrap_err(), EOPNOTSUPP);
     }
     assert!(SocketConfig::parse("io.interface=ntcp0\nio.address=2001:db8::1\nio.prefix=64\n").is_ok() && SocketConfig::parse("io.interface=ntcp0\nio.address=2001:db8::1\nio.prefix=129\n").is_err());
-    let rt = Runtime::spawn(|| Ok(owner(1).0), false).unwrap();
+    let rt = Runtime::spawn(|| Ok(owner(1).0)).unwrap();
     let rid = rt.call(0, Op::New(SOCK_NONBLOCK)).unwrap().value as u64;
     assert_eq!((rt.family, rt.call(rid, Op::Get(SOL_SOCKET, SO_DOMAIN)).unwrap().value), (AF_INET6, AF_INET6)); rt.stop();
 
@@ -177,7 +177,7 @@ fn native_ipv6_core_icmp_sockaddr_freebind_and_srh() {
 #[test]
 fn ipv6_freebind_native_abi_aliases_keep_option_widths_and_fd_aliases() {
     if !run_child("runtime::ipv6_tests::ipv6_freebind_native_abi_aliases_keep_option_widths_and_fd_aliases", "NTCP_IPV6_FREEBIND_ABI_CHILD") { return; }
-    assert!(RUNTIME.set(Ok(Runtime::spawn(|| Ok(owner(1).0), false).unwrap())).is_ok());
+    assert!(RUNTIME.set(Ok(Runtime::spawn(|| Ok(owner(1).0)).unwrap())).is_ok());
     let (id, (fd, t)) = (call(0, Op::New(SOCK_NONBLOCK)).unwrap().value as u64, token(SOCK_CLOEXEC).unwrap());
     install(fd, t, id).unwrap();
     unsafe {
