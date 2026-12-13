@@ -1,5 +1,5 @@
 extern crate std;
-use crate::test_support::{ip_meta, seg_hdr};
+use crate::test_support::{ip_meta, make_endpoint, seg_hdr};
 use crate::*;
 use core::net::SocketAddr;
 use std::{vec, vec::Vec};
@@ -13,334 +13,122 @@ mod server_cookie;
 #[path = "fast_open_client_policy_tests.rs"]
 mod client_policy;
 
-pub(super) fn addresses(v6: bool, port: u16) -> (SocketAddr, SocketAddr) {
-    let (a, b) = if v6 {
-        ("2001:db8::1", "2001:db8::2")
-    } else {
-        ("192.0.2.1", "192.0.2.2")
-    };
-    (
-        SocketAddr::new(a.parse().unwrap(), port),
-        SocketAddr::new(b.parse().unwrap(), 8080),
-    )
+pub(crate) type Pkt = (IpMetadata, Vec<u8>);
+pub(crate) fn addresses(v6: bool, port: u16) -> (SocketAddr, SocketAddr) {
+    let (a, b) = if v6 { ("2001:db8::1", "2001:db8::2") } else { ("192.0.2.1", "192.0.2.2") };
+    (SocketAddr::new(a.parse().unwrap(), port), SocketAddr::new(b.parse().unwrap(), 8080))
 }
-
-pub(super) fn config(v6: bool) -> EndpointConfig {
-    EndpointConfig {
-        max_connections: 16,
-        max_listeners: 2,
-        connection: ConnectionConfig {
-            mss: if v6 { 1220 } else { 536 },
-            nagle: false,
-            send_capacity: 8192,
-            receive_capacity: 8192,
-            ..ConnectionConfig::default()
-        },
-        ..EndpointConfig::default()
-    }
+pub(crate) fn config(v6: bool) -> EndpointConfig {
+    EndpointConfig { max_connections: 16, max_listeners: 2, connection: ConnectionConfig { mss: if v6 { 1220 } else { 536 }, nagle: false, send_capacity: 8192, receive_capacity: 8192, ..Default::default() }, ..Default::default() }
 }
-
-pub(super) fn endpoint(key: u8, v6: bool) -> Endpoint {
-    Endpoint::new(config(v6), [key; 32], 0, |_| true).unwrap()
+pub(crate) fn endpoint(key: u8, v6: bool) -> Endpoint { make_endpoint(config(v6), key, 0) }
+pub(crate) fn cookie(b: &[u8]) -> wire::FastOpenCookie { wire::FastOpenCookie::new(b).unwrap() }
+pub(crate) fn req_cookie() -> wire::FastOpenCookie { wire::FastOpenCookie::request() }
+pub(crate) fn tfo_endpoint(key: u8, mss: u16, timestamps: bool, scale: u64, reserved: bool) -> (Endpoint, ActiveOpenOptions) {
+    let c = EndpointConfig { max_connections: 32, max_listeners: 4, connection: ConnectionConfig {
+        mss, timestamps, nagle: false, send_capacity: 8192, receive_capacity: 8192,
+        timebase: CallerTimebase { units_per_second: 1_000_000 * scale, ..Default::default() }, ..Default::default()
+    }, ..Default::default() };
+    let (opts, mut ep) = (ActiveOpenOptions::from(&c.connection), make_endpoint(c, key, 0));
+    ep.enable_fast_open().unwrap(); if reserved { ep.enable_output_reservations().unwrap(); } (ep, opts)
 }
-
-pub(super) fn tfo_endpoint(
-    key: u8,
-    mss: u16,
-    timestamps: bool,
-    scale: u64,
-    reserved: bool,
-) -> (Endpoint, ActiveOpenOptions) {
-    let cfg = EndpointConfig {
-        max_connections: 32,
-        max_listeners: 4,
-        connection: ConnectionConfig {
-            mss,
-            timestamps,
-            nagle: false,
-            send_capacity: 8192,
-            receive_capacity: 8192,
-            timebase: CallerTimebase {
-                units_per_second: 1_000_000 * scale,
-                ..CallerTimebase::default()
-            },
-            ..ConnectionConfig::default()
-        },
-        ..EndpointConfig::default()
-    };
-    let opts = ActiveOpenOptions::from(&cfg.connection);
-    let mut ep = Endpoint::new(cfg, [key; 32], 0, |_| true).unwrap();
-    ep.enable_fast_open().unwrap();
-    if reserved {
-        ep.enable_output_reservations().unwrap();
-    }
-    (ep, opts)
-}
-
-pub(super) fn tfo_listener(b: &mut Endpoint, remote: SocketAddr, limit: usize) -> ListenerId {
-    let l = b.listen(remote, 16).unwrap();
-    b.set_listener_fast_open(l, limit).unwrap();
-    l
-}
-
-pub(super) fn packet(ep: &mut Endpoint, now: u64) -> (IpMetadata, Vec<u8>) {
-    for _ in 0..32 {
-        let mut bytes = [0; 2048];
-        if let Some(tx) = ep.poll_transmit(now, &mut bytes, 16).unwrap().packet {
-            return (tx.ip, bytes[..tx.len].to_vec());
-        }
-    }
+pub(crate) fn tfo_listener(b: &mut Endpoint, remote: SocketAddr, limit: usize) -> ListenerId { let l = b.listen(remote, 16).unwrap(); b.set_listener_fast_open(l, limit).unwrap(); l }
+pub(crate) fn packet_conn(ep: &mut Endpoint, now: u64) -> (Pkt, Option<ConnectionId>) {
+    for _ in 0..32 { let mut b = [0; 2048]; if let Some(tx) = ep.poll_transmit(now, &mut b, 16).unwrap().packet { return ((tx.ip, b[..tx.len].to_vec()), tx.connection); } }
     panic!("no packet");
 }
-
-pub(super) fn try_emit(
-    ep: &mut Endpoint,
-    now: u64,
-    id: ConnectionId,
-    reserved: bool,
-) -> Option<(IpMetadata, Vec<u8>)> {
-    let mut bytes = [0; 2048];
-    if !reserved {
-        let tx = ep.poll_transmit(now, &mut bytes, 64).unwrap().packet?;
-        return Some((tx.ip, bytes[..tx.len].to_vec()));
-    }
-    let (poll, token) = ep
-        .poll_reserved_transmit_for(now, id, &mut bytes, 64)
-        .unwrap();
-    let tx = poll.packet?;
-    let p = (tx.ip, bytes[..tx.len].to_vec());
-    assert!(ep.accept_transmit(now, token.unwrap()).unwrap());
-    Some(p)
+pub(crate) fn packet(ep: &mut Endpoint, now: u64) -> Pkt { packet_conn(ep, now).0 }
+pub(crate) fn res_poll(ep: &mut Endpoint, now: u64, id: Option<ConnectionId>) -> (Pkt, Option<ConnectionId>, TransmitAttempt) {
+    let mut b = [0; 2048];
+    let (out, tok) = match id { Some(c) => ep.poll_reserved_transmit_for(now, c, &mut b, 64), None => ep.poll_reserved_transmit(now, &mut b, 64) }.unwrap();
+    let tx = out.packet.unwrap(); ((tx.ip, b[..tx.len].to_vec()), tx.connection, tok.unwrap())
 }
-
-pub(super) fn emit(
-    ep: &mut Endpoint,
-    now: u64,
-    id: ConnectionId,
-    reserved: bool,
-) -> (IpMetadata, Vec<u8>) {
-    if !reserved {
-        return packet(ep, now);
-    }
-    try_emit(ep, now, id, true).expect("no reserved packet")
+pub(crate) fn res_reject_retry(ep: &mut Endpoint, now: u64, id: Option<ConnectionId>, accept_now: u64) -> (Pkt, Option<ConnectionId>) {
+    let (first, _, tok) = res_poll(ep, now, id); assert!(ep.reject_unsubmitted(tok).unwrap());
+    let (again, conn, next) = res_poll(ep, accept_now, id);
+    assert!(first.1 == again.1 && !ep.accept_transmit(accept_now, tok).unwrap() && ep.accept_transmit(accept_now, next).unwrap());
+    (again, conn)
 }
-
-pub(super) fn deliver(ep: &mut Endpoint, now: u64, p: &(IpMetadata, Vec<u8>)) {
-    ep.input(now, p.0, &p.1).unwrap();
+pub(crate) fn try_emit(ep: &mut Endpoint, now: u64, id: ConnectionId, reserved: bool) -> Option<Pkt> {
+    let mut b = [0; 2048];
+    let (out, tok) = if reserved { ep.poll_reserved_transmit_for(now, id, &mut b, 64).unwrap() } else { (ep.poll_transmit(now, &mut b, 64).unwrap(), None) };
+    let tx = out.packet?; if let Some(t) = tok { assert!(ep.accept_transmit(now, t).unwrap()); } Some((tx.ip, b[..tx.len].to_vec()))
 }
-
-pub(super) fn drain(ep: &mut Endpoint, now: u64) {
-    let mut bytes = [0; 2048];
-    while ep.poll_transmit(now, &mut bytes, 64).unwrap().packet.is_some() {}
-}
-
-pub(super) fn parse(p: &(IpMetadata, Vec<u8>)) -> wire::Segment<'_> {
-    wire::parse(p.0, &p.1).unwrap()
-}
-
-pub(super) fn repair_cache_checksum(ip: IpMetadata, bytes: &mut [u8]) {
-    bytes[16..18].fill(0);
-    let sum = wire::checksum(ip, bytes).unwrap();
-    bytes[16..18].copy_from_slice(&sum.to_be_bytes());
-}
-
+pub(crate) fn emit(ep: &mut Endpoint, now: u64, id: ConnectionId, reserved: bool) -> Pkt { if !reserved { packet(ep, now) } else { try_emit(ep, now, id, true).expect("no reserved packet") } }
+pub(crate) fn deliver(ep: &mut Endpoint, now: u64, p: &Pkt) { ep.input(now, p.0, &p.1).unwrap(); }
+pub(crate) fn xfer(src: &mut Endpoint, dst: &mut Endpoint, tx_t: u64, rx_t: u64) -> Pkt { let p = packet(src, tx_t); deliver(dst, rx_t, &p); p }
+pub(crate) fn fire_timeout(ep: &mut Endpoint) -> u64 { let dl = ep.next_deadline().unwrap(); ep.on_timeout(dl, 64).unwrap(); dl }
+pub(crate) fn drain(ep: &mut Endpoint, now: u64) { while ep.poll_transmit(now, &mut [0; 2048], 64).unwrap().packet.is_some() {} }
+pub(crate) fn parse(p: &Pkt) -> wire::Segment<'_> { wire::parse(p.0, &p.1).unwrap() }
+pub(crate) fn has_cookie(ep: &Endpoint, now: u64, l: SocketAddr, r: SocketAddr) -> bool { ep.has_fast_open_cookie(now, l.ip(), r.ip()).unwrap() }
+pub(crate) fn read_eq(ep: &mut Endpoint, id: ConnectionId, expected: &[u8]) { let mut b = vec![0; expected.len().max(64)]; assert_eq!((ep.read(id, &mut b), &b[..expected.len()]), (Ok(expected.len()), expected)); }
+pub(crate) fn repair_cache_checksum(ip: IpMetadata, b: &mut [u8]) { b[16..18].fill(0); let sum = wire::checksum(ip, b).unwrap().to_be_bytes(); b[16..18].copy_from_slice(&sum); }
 // Construct checksum-correct hostile input without relaxing the output codec.
-pub(super) fn raw_option_packet(
-    ip: IpMetadata,
-    header: wire::Header,
-    raw: &[u8],
-    payload: &[u8],
-) -> (IpMetadata, Vec<u8>) {
-    let pad = (4 - raw.len() % 4) % 4;
-    let mut bytes = vec![0; 60 + payload.len()];
-    let n = wire::encode(ip, header, &vec![1; pad + raw.len()], payload, &mut bytes).unwrap();
-    bytes[20 + pad..20 + pad + raw.len()].copy_from_slice(raw);
-    bytes.truncate(n);
-    repair_cache_checksum(ip, &mut bytes);
-    (ip, bytes)
+pub(crate) fn raw_option_packet(ip: IpMetadata, header: wire::Header, raw: &[u8], payload: &[u8]) -> Pkt {
+    let (pad, mut b) = ((4 - raw.len() % 4) % 4, vec![0; 60 + payload.len()]);
+    let n = wire::encode(ip, header, &vec![1; pad + raw.len()], payload, &mut b).unwrap();
+    b[20 + pad..20 + pad + raw.len()].copy_from_slice(raw); b.truncate(n); repair_cache_checksum(ip, &mut b); (ip, b)
 }
-
 // Build ingress bytes directly: the output encoder rightly rejects invalid FO lengths.
-pub(super) fn cache_reply_ack(
-    syn: &(IpMetadata, Vec<u8>),
-    mss: u16,
-    cookie: Option<&[u8]>,
-    acked_data: Option<u32>,
-) -> (IpMetadata, Vec<u8>) {
-    let sent = parse(syn);
-    let ip = ip_meta(syn.0.destination, syn.0.source);
-    let mut opts = vec![2, 4, (mss >> 8) as u8, mss as u8];
-    if let Some(c) = cookie {
-        opts.extend_from_slice(&[34, (c.len() + 2) as u8]);
-        opts.extend_from_slice(c);
-    }
-    let ack = sent
-        .header
-        .sequence
-        .wrapping_add(1 + acked_data.unwrap_or(sent.payload.len() as u32));
-    let hdr = seg_hdr(
-        sent.header.destination_port,
-        sent.header.source_port,
-        123,
-        ack,
-        wire::SYN | wire::ACK,
-        8192,
-    );
-    raw_option_packet(ip, hdr, &opts, &[])
+pub(crate) fn cache_reply_ack(syn: &Pkt, mss: u16, c: Option<&[u8]>, acked_data: Option<u32>) -> Pkt {
+    let (s, mut o) = (parse(syn), vec![2, 4, (mss >> 8) as u8, mss as u8]);
+    if let Some(c) = c { o.extend_from_slice(&[34, (c.len() + 2) as u8]); o.extend_from_slice(c); }
+    let ack = s.header.sequence.wrapping_add(1 + acked_data.unwrap_or(s.payload.len() as u32));
+    raw_option_packet(ip_meta(syn.0.destination, syn.0.source), seg_hdr(s.header.destination_port, s.header.source_port, 123, ack, wire::SYN | wire::ACK, 8192), &o, &[])
 }
-
-pub(super) fn cache_reply(
-    syn: &(IpMetadata, Vec<u8>),
-    mss: u16,
-    cookie: Option<&[u8]>,
-) -> (IpMetadata, Vec<u8>) {
-    cache_reply_ack(syn, mss, cookie, None)
-}
-
-pub(super) fn fo_opt(cookie: &[u8]) -> Vec<u8> {
-    let mut o = vec![34, (cookie.len() + 2) as u8];
-    o.extend_from_slice(cookie);
-    o.resize(o.len().next_multiple_of(4), 1);
-    o
-}
-
-pub(super) fn send_seg(
-    ep: &mut Endpoint,
-    now: u64,
-    ip: IpMetadata,
-    h: wire::Header,
-    opts: &[u8],
-    data: &[u8],
-) {
-    let mut bytes = [0; 256];
-    let n = wire::encode(ip, h, opts, data, &mut bytes).unwrap();
-    ep.input(now, ip, &bytes[..n]).unwrap();
-}
-
-pub(super) fn warm(v6: bool) -> (Endpoint, Endpoint, ListenerId) {
-    warm_with_server(v6, endpoint(2, v6))
-}
-
-pub(super) fn warm_with_server(v6: bool, b: Endpoint) -> (Endpoint, Endpoint, ListenerId) {
-    warm_pair(v6, endpoint(1, v6), b)
-}
-
-pub(super) fn warm_pair(
-    v6: bool,
-    mut a: Endpoint,
-    mut b: Endpoint,
-) -> (Endpoint, Endpoint, ListenerId) {
+pub(crate) fn cache_reply(syn: &Pkt, mss: u16, c: Option<&[u8]>) -> Pkt { cache_reply_ack(syn, mss, c, None) }
+pub(crate) fn fo_opt(c: &[u8]) -> Vec<u8> { let mut o = vec![34, (c.len() + 2) as u8]; o.extend_from_slice(c); o.resize(o.len().next_multiple_of(4), 1); o }
+pub(crate) fn issued_fo(key: u8, ip: IpMetadata, epoch: u64) -> Vec<u8> { fo_opt(crate::fast_open::issue(&[key; 32], ip.destination, ip.source, epoch).as_bytes()) }
+pub(crate) fn ts_opt(val: u32, echo: u32) -> [u8; 12] { let mut o = [1, 1, 8, 10, 0, 0, 0, 0, 0, 0, 0, 0]; o[4..8].copy_from_slice(&val.to_be_bytes()); o[8..12].copy_from_slice(&echo.to_be_bytes()); o }
+pub(crate) fn send_seg(ep: &mut Endpoint, now: u64, ip: IpMetadata, h: wire::Header, opts: &[u8], data: &[u8]) { let mut b = [0; 256]; let n = wire::encode(ip, h, opts, data, &mut b).unwrap(); ep.input(now, ip, &b[..n]).unwrap(); }
+pub(crate) fn warm(v6: bool) -> (Endpoint, Endpoint, ListenerId) { warm_with_server(v6, endpoint(2, v6)) }
+pub(crate) fn warm_with_server(v6: bool, b: Endpoint) -> (Endpoint, Endpoint, ListenerId) { warm_pair(v6, endpoint(1, v6), b) }
+pub(crate) fn warm_pair(v6: bool, mut a: Endpoint, mut b: Endpoint) -> (Endpoint, Endpoint, ListenerId) {
     let (local, remote) = addresses(v6, 40000);
-    a.enable_fast_open().unwrap();
-    b.enable_fast_open().unwrap();
-    let listener = tfo_listener(&mut b, remote, 1);
-    let (id, accepted) = a.connect_fast_open(0, local, remote, b"miss").unwrap();
-    assert_eq!(accepted, 0);
-    let p = packet(&mut a, 0);
-    assert_eq!(parse(&p).options.fast_open, Some(wire::FastOpenCookie::request()));
-    assert!(parse(&p).payload.is_empty());
-    deliver(&mut b, 10, &p);
-    assert!(b.accept(listener).is_err());
-    let p = packet(&mut b, 20);
-    assert_eq!(parse(&p).options.fast_open.unwrap().as_bytes().len(), 8);
-    deliver(&mut a, 30, &p);
-    assert!(a.has_fast_open_cookie(30, local.ip(), remote.ip()).unwrap());
-    deliver(&mut b, 40, &packet(&mut a, 30));
-    let child = b.accept(listener).unwrap();
-    a.abort(id).unwrap();
-    deliver(&mut b, 50, &packet(&mut a, 40));
-    a.release(id).unwrap();
-    b.release(child).unwrap();
-    (a, b, listener)
+    a.enable_fast_open().unwrap(); b.enable_fast_open().unwrap();
+    let l = tfo_listener(&mut b, remote, 1);
+    let (id, acc) = a.connect_fast_open(0, local, remote, b"miss").unwrap();
+    let p = xfer(&mut a, &mut b, 0, 10);
+    assert_eq!((acc, parse(&p).options.fast_open, parse(&p).payload.is_empty(), b.accept(l).is_err()), (0, Some(req_cookie()), true, true));
+    let sa = xfer(&mut b, &mut a, 20, 30);
+    assert_eq!((parse(&sa).options.fast_open.unwrap().as_bytes().len(), has_cookie(&a, 30, local, remote)), (8, true));
+    xfer(&mut a, &mut b, 30, 40); let child = b.accept(l).unwrap();
+    a.abort(id).unwrap(); xfer(&mut a, &mut b, 40, 50); a.release(id).unwrap(); b.release(child).unwrap();
+    (a, b, l)
 }
-
-pub(super) fn drive_stream(
-    a: &mut Endpoint,
-    b: &mut Endpoint,
-    client: ConnectionId,
-    child: ConnectionId,
-    reserved: bool,
-    start: u64,
-    step: u64,
-    steps: u64,
-    target_len: usize,
-) -> Vec<u8> {
-    let mut got = Vec::new();
-    let mut buf = [0; 2048];
-    if let Ok(n) = b.read(child, &mut buf) {
-        got.extend_from_slice(&buf[..n]);
-    }
+pub(crate) fn drive_stream(a: &mut Endpoint, b: &mut Endpoint, client: ConnectionId, child: ConnectionId, reserved: bool, start: u64, step: u64, steps: u64, target_len: usize) -> Vec<u8> {
+    let (mut got, mut buf) = (Vec::new(), [0; 2048]);
+    if let Ok(n) = b.read(child, &mut buf) { got.extend_from_slice(&buf[..n]); }
     for i in 0..steps {
         let now = start + i * step;
-        a.on_timeout(now, 64).unwrap();
-        b.on_timeout(now, 64).unwrap();
+        a.on_timeout(now, 64).unwrap(); b.on_timeout(now, 64).unwrap();
         for _ in 0..4 {
-            if let Some(p) = try_emit(a, now, client, reserved) {
-                deliver(b, now, &p);
-            }
-            if let Some(tx) = b.poll_transmit(now, &mut buf, 64).unwrap().packet {
-                a.input(now, tx.ip, &buf[..tx.len]).unwrap();
-            }
+            if let Some(p) = try_emit(a, now, client, reserved) { deliver(b, now, &p); }
+            if let Some(tx) = b.poll_transmit(now, &mut buf, 64).unwrap().packet { a.input(now, tx.ip, &buf[..tx.len]).unwrap(); }
         }
-        while let Ok(n) = b.read(child, &mut buf) {
-            got.extend_from_slice(&buf[..n]);
-        }
-        if got.len() >= target_len && a.transport_info(client).unwrap().send_used == 0 {
-            break;
-        }
+        while let Ok(n) = b.read(child, &mut buf) { got.extend_from_slice(&buf[..n]); }
+        if got.len() >= target_len && a.transport_info(client).unwrap().send_used == 0 { break; }
     }
     got
 }
-
-fn connect_caps(
-    a: &mut Endpoint,
-    now: Instant,
-    local: SocketAddr,
-    remote: SocketAddr,
-    initial: &[u8],
-    send_capacity: usize,
-    receive_capacity: usize,
-) -> Result<(ConnectionId, usize), EndpointError> {
-    let options = ActiveOpenOptions {
-        send_capacity,
-        receive_capacity,
-        ..ActiveOpenOptions::from(&a.config.connection)
-    };
-    a.connect_fast_open_with_server_cookie(now, local, remote, initial, options, None)
+fn connect_caps(a: &mut Endpoint, now: Instant, local: SocketAddr, remote: SocketAddr, initial: &[u8], send_capacity: usize, receive_capacity: usize) -> Result<(ConnectionId, usize), EndpointError> {
+    a.connect_fast_open_with_server_cookie(now, local, remote, initial, ActiveOpenOptions { send_capacity, receive_capacity, ..ActiveOpenOptions::from(&a.config.connection) }, None)
 }
-
-fn early_server(
-    v6: bool,
-    early_response: bool,
-    service: bool,
-) -> (Endpoint, ListenerId, IpMetadata, wire::Header) {
-    let (local, remote) = addresses(v6, 40001);
-    let mut cfg = config(v6);
-    cfg.connection.timestamps = false;
-    cfg.connection.mss = 1460;
-    cfg.connection.fast_open_early_response = early_response;
-    let mut b = Endpoint::new(cfg, [2; 32], 0, |_| true).unwrap();
-    if service {
-        b.enable_fast_open().unwrap();
-    }
-    let listener = b.listen(remote, 8).unwrap();
-    if service {
-        b.set_listener_fast_open(listener, 1).unwrap();
-    }
-    let ip = ip_meta(local.ip(), remote.ip());
-    let hdr = seg_hdr(local.port(), remote.port(), 100, 0, wire::SYN, 8192);
-    (b, listener, ip, hdr)
+fn learn_cache(a: &mut Endpoint, v6: bool, now: u64, port: u16, mss: u16, c: Option<&[u8]>) -> Pkt {
+    let (l, r) = addresses(v6, port); a.connect_fast_open(now, l, r, &[]).unwrap();
+    let syn = packet(a, now); deliver(a, now + 1, &cache_reply(&syn, mss, c)); packet(a, now + 1); syn
 }
-
-fn early_terminal_child(
-    payload: &[u8],
-) -> (Endpoint, ListenerId, ConnectionId, IpMetadata, wire::Header) {
-    let (mut b, listener, ip, hdr) = early_server(false, false, true);
-    let opts = fo_opt(crate::fast_open::issue(&[2; 32], ip.destination, ip.source, 0).as_bytes());
-    send_seg(&mut b, 0, ip, hdr, &opts, payload);
-    let child = b.accept(listener).unwrap();
-    assert_eq!(b.state(child).unwrap(), State::SynReceived);
-    (b, listener, child, ip, hdr)
+fn early_server(v6: bool, early_response: bool, service: bool) -> (Endpoint, ListenerId, IpMetadata, wire::Header) {
+    let ((l, r), mut cfg) = (addresses(v6, 40001), config(v6));
+    (cfg.connection.timestamps, cfg.connection.mss, cfg.connection.fast_open_early_response) = (false, 1460, early_response);
+    let mut b = make_endpoint(cfg, 2, 0); if service { b.enable_fast_open().unwrap(); }
+    let listener = b.listen(r, 8).unwrap(); if service { b.set_listener_fast_open(listener, 1).unwrap(); }
+    (b, listener, ip_meta(l.ip(), r.ip()), seg_hdr(l.port(), r.port(), 100, 0, wire::SYN, 8192))
+}
+fn early_terminal_child(payload: &[u8]) -> (Endpoint, ListenerId, ConnectionId, IpMetadata, wire::Header) {
+    let (mut b, l, ip, hdr) = early_server(false, false, true);
+    send_seg(&mut b, 0, ip, hdr, &issued_fo(2, ip, 0), payload);
+    let child = b.accept(l).unwrap(); assert_eq!(b.state(child).unwrap(), State::SynReceived); (b, l, child, ip, hdr)
 }
 
 //= https://www.rfc-editor.org/rfc/rfc7413#section-4.1.1
@@ -352,68 +140,41 @@ fn malformed_fast_open_preserves_timestamp_validation_and_ordinary_stream() {
     for (v6, reserved) in [(false, false), (true, true)] {
         for suffix in [&[34][..], &[34, 0], &[34, 1], &[34, 6, 2, 4, 0], &[34, 255]] {
             let mut cfg = EndpointConfig::default();
-            cfg.connection.timestamps = true;
-            cfg.connection.sack = true;
-            let (mut a, mut b, listener) =
-                warm_with_server(v6, Endpoint::new(cfg, [2; 32], 0, |_| true).unwrap());
-            if reserved {
-                b.enable_output_reservations().unwrap();
-            }
+            (cfg.connection.timestamps, cfg.connection.sack) = (true, true);
+            let (mut a, mut b, l) = warm_with_server(v6, make_endpoint(cfg, 2, 0));
+            if reserved { b.enable_output_reservations().unwrap(); }
             let (local, remote) = addresses(v6, 40001);
             a.connect_fast_open(100, local, remote, b"hello").unwrap();
             let orig = packet(&mut a, 100);
-            let orig_syn = parse(&orig);
-            let cookie = orig_syn.options.fast_open.unwrap();
-            let mut raw = vec![2, 4, 2, 24, 3, 3, 2, 4, 2, 8, 10, 0, 0, 0, 7, 0, 0, 0, 0];
-            raw.extend_from_slice(&[34, (cookie.as_bytes().len() + 2) as u8]);
-            raw.extend_from_slice(cookie.as_bytes());
-            raw.extend_from_slice(suffix);
-            let syn = raw_option_packet(orig.0, orig_syn.header, &raw, b"hello");
-            let parsed = parse(&syn);
-            assert!(parsed.options.fast_open.is_none() && parsed.options.sack_permitted);
-            assert_eq!(parsed.payload, b"hello");
+            let (osyn, c) = (parse(&orig), parse(&orig).options.fast_open.unwrap());
+            let mut raw = vec![2, 4, 2, 24, 3, 3, 2, 4, 2, 8, 10, 0, 0, 0, 7, 0, 0, 0, 0, 34, (c.as_bytes().len() + 2) as u8];
+            raw.extend_from_slice(c.as_bytes()); raw.extend_from_slice(suffix);
+            let syn = raw_option_packet(orig.0, osyn.header, &raw, b"hello");
+            let p = parse(&syn);
+            assert!(p.options.fast_open.is_none() && p.options.sack_permitted && p.payload == b"hello");
             deliver(&mut b, 110, &syn);
-            assert!(b.accept(listener).is_err());
-            let reply_pkt = if reserved {
-                let mut bytes = [0; 2048];
-                let (out, tok) = b.poll_reserved_transmit(120, &mut bytes, 64).unwrap();
-                let tx = out.packet.unwrap();
-                b.accept_transmit(120, tok.unwrap()).unwrap();
-                (tx.ip, bytes[..tx.len].to_vec())
-            } else {
-                packet(&mut b, 120)
-            };
+            assert!(b.accept(l).is_err());
+            let reply_pkt = if reserved { let (p, _, t) = res_poll(&mut b, 120, None); b.accept_transmit(120, t).unwrap(); p } else { packet(&mut b, 120) };
             let reply = parse(&reply_pkt);
-            assert_eq!(reply.header.acknowledgment, orig_syn.header.sequence.wrapping_add(1));
-            assert!(reply.options.fast_open.is_none() && reply.options.window_scale.is_some());
             let (ts, echo) = reply.options.timestamps.unwrap();
-            assert_eq!(echo, 7);
-            let mut hdr = wire::Header {
-                flags: wire::ACK,
-                sequence: orig_syn.header.sequence.wrapping_add(1),
-                acknowledgment: reply.header.sequence.wrapping_add(1),
-                ..orig_syn.header
-            };
+            assert_eq!((reply.header.acknowledgment, echo, reply.options.fast_open.is_none(), reply.options.window_scale.is_some()),
+                (osyn.header.sequence.wrapping_add(1), 7, true, true));
+            let mut hdr = wire::Header { flags: wire::ACK, sequence: osyn.header.sequence.wrapping_add(1), acknowledgment: reply.header.sequence.wrapping_add(1), ..osyn.header };
             let mut raw = vec![8, 10, 0, 0, 0, 8];
-            raw.extend_from_slice(&ts.to_be_bytes());
-            raw.extend_from_slice(suffix);
+            raw.extend_from_slice(&ts.to_be_bytes()); raw.extend_from_slice(suffix);
             let ack = raw_option_packet(orig.0, hdr, &raw, b"hello");
             deliver(&mut b, 130, &ack);
-            let child = b.accept(listener).unwrap();
-            let mut data = [0; 32];
-            assert_eq!(b.read(child, &mut data), Ok(5));
-            assert_eq!(&data[..5], b"hello");
+            let child = b.accept(l).unwrap();
+            read_eq(&mut b, child, b"hello");
             deliver(&mut b, 131, &ack);
             assert_eq!(b.readable_bytes(child), Ok(0));
             // Valid prefix TS still enforces PAWS on damaged non-SYN TFO.
-            hdr.sequence = hdr.sequence.wrapping_add(5);
-            raw[5] = 6;
+            hdr.sequence = hdr.sequence.wrapping_add(5); raw[5] = 6;
             deliver(&mut b, 140, &raw_option_packet(orig.0, hdr, &raw, b"next"));
             assert_eq!(b.readable_bytes(child), Ok(0));
             raw[5] = 9;
             deliver(&mut b, 150, &raw_option_packet(orig.0, hdr, &raw, b"next"));
-            assert_eq!(b.read(child, &mut data), Ok(4));
-            assert_eq!(&data[..4], b"next");
+            read_eq(&mut b, child, b"next");
         }
     }
 }
@@ -447,40 +208,25 @@ fn malformed_fast_open_preserves_timestamp_validation_and_ordinary_stream() {
 #[test]
 fn rfc7413_cookie_request_length_and_both_timeout_fallbacks() {
     for v6 in [false, true] {
-        let (local, remote) = addresses(v6, 40000);
-        let (mut a, mut b) = (endpoint(1, v6), endpoint(2, v6));
-        a.enable_fast_open().unwrap();
-        b.enable_fast_open().unwrap();
-        let _listener = tfo_listener(&mut b, remote, 1);
-        let (id, accepted) = a.connect_fast_open(0, local, remote, b"cold").unwrap();
-        assert_eq!(accepted, 0);
-        let req = packet(&mut a, 0);
+        let ((local, remote), mut a, mut b) = (addresses(v6, 40000), endpoint(1, v6), endpoint(2, v6));
+        a.enable_fast_open().unwrap(); b.enable_fast_open().unwrap(); tfo_listener(&mut b, remote, 1);
+        let (id, acc) = a.connect_fast_open(0, local, remote, b"cold").unwrap();
+        let req = xfer(&mut a, &mut b, 0, 10);
         let syn = parse(&req);
-        assert_eq!(syn.header.flags & wire::SYN, wire::SYN);
-        assert!(syn.payload.is_empty());
-        assert!(syn.raw_options.windows(2).any(|w| w == [34, 2])); // Erratum 4239
-        assert_eq!(syn.options.fast_open, Some(wire::FastOpenCookie::request()));
-        deliver(&mut b, 10, &req);
+        assert_eq!((acc, syn.header.flags & wire::SYN, syn.options.fast_open, syn.payload.is_empty(), syn.raw_options.windows(2).any(|w| w == [34, 2])),
+            (0, wire::SYN, Some(req_cookie()), true, true)); // Erratum 4239
         let resp = packet(&mut b, 20);
         let first = parse(&resp);
-        assert_eq!(first.header.flags & (wire::SYN | wire::ACK), wire::SYN | wire::ACK);
-        assert!(first.raw_options.windows(2).any(|w| w == [34, 10]));
-        assert_eq!(first.options.fast_open.unwrap().as_bytes().len(), 8);
-        assert_eq!(first.header.acknowledgment, syn.header.sequence.wrapping_add(1));
-        assert!(first.payload.is_empty());
-        let s_dl = b.next_deadline().unwrap();
-        b.on_timeout(s_dl, 64).unwrap();
-        let s_retry = packet(&mut b, s_dl);
-        let r = parse(&s_retry);
-        assert_eq!((r.header.sequence, r.header.acknowledgment), (first.header.sequence, first.header.acknowledgment));
-        assert!(r.options.fast_open.is_none() && r.payload.is_empty());
-        let c_dl = a.next_deadline().unwrap();
-        a.on_timeout(c_dl, 64).unwrap();
-        let c_retry = packet(&mut a, c_dl);
-        let r = parse(&c_retry);
-        assert_eq!(r.header.sequence, syn.header.sequence);
-        assert!(r.options.fast_open.is_none() && r.payload.is_empty());
-        assert_eq!(a.state(id).unwrap(), State::SynSent);
+        assert_eq!((first.header.flags & (wire::SYN | wire::ACK), first.header.acknowledgment, first.options.fast_open.unwrap().as_bytes().len(),
+            first.payload.is_empty(), first.raw_options.windows(2).any(|w| w == [34, 10])),
+            (wire::SYN | wire::ACK, syn.header.sequence.wrapping_add(1), 8, true, true));
+        let (s_dl, c_dl) = (fire_timeout(&mut b), fire_timeout(&mut a));
+        let (sr_p, cr_p) = (packet(&mut b, s_dl), packet(&mut a, c_dl));
+        let (sr, cr) = (parse(&sr_p), parse(&cr_p));
+        assert_eq!((sr.header.sequence, sr.header.acknowledgment, sr.options.fast_open.is_none(), sr.payload.is_empty()),
+            (first.header.sequence, first.header.acknowledgment, true, true));
+        assert_eq!((cr.header.sequence, cr.options.fast_open.is_none(), cr.payload.is_empty(), a.state(id).unwrap()),
+            (syn.header.sequence, true, true, State::SynSent));
     }
 }
 
@@ -488,62 +234,30 @@ fn rfc7413_cookie_request_length_and_both_timeout_fallbacks() {
 fn rfc7413_negative_responses_keep_cookie_and_fast_open() {
     for v6 in [false, true] {
         for cause in 0..if v6 { 5 } else { 6 } {
-            let mut client = config(v6);
-            client.connection.pmtud = Some(PmtudConfig::new(1500));
-            let (mut a, _, _) = warm_pair(
-                v6,
-                Endpoint::new(client, [1; 32], 0, |_| true).unwrap(),
-                endpoint(2, v6),
-            );
+            let mut c = config(v6); c.connection.pmtud = Some(PmtudConfig::new(1500));
+            let (mut a, _, _) = warm_pair(v6, make_endpoint(c, 1, 0), endpoint(2, v6));
             let (local, remote) = addresses(v6, 40001);
-            let tuple = Tuple { local, remote };
-            let (id, accepted) = a.connect_fast_open(100, local, remote, &[42; 200]).unwrap();
-            assert_eq!(accepted, 200);
+            let (tuple, (id, acc)) = (Tuple { local, remote }, a.connect_fast_open(100, local, remote, &[42; 200]).unwrap());
             let syn = packet(&mut a, 100);
             let seq = parse(&syn).header.sequence;
-            let failed_at = match cause {
-                0 => {
-                    deliver(&mut a, 110, &cache_reply_ack(&syn, 536, Some(&[9; 8]), Some(0)));
-                    let retry = packet(&mut a, 110);
-                    assert_eq!(parse(&retry).payload.len(), 200);
-                    assert_eq!(a.acknowledged(id).unwrap(), 0);
-                    110
-                }
-                1..=3 => {
-                    let err = [
-                        NetworkError::SoftUnreachable,
-                        NetworkError::HardUnreachable,
-                        NetworkError::TimeExceeded,
-                    ][cause - 1];
-                    assert!(a.network_error(110, tuple, seq, err).unwrap());
-                    110
-                }
-                4 => {
-                    let dl = a.next_deadline().unwrap();
-                    a.on_timeout(dl, 64).unwrap();
-                    let r = packet(&mut a, dl);
-                    assert!(parse(&r).options.fast_open.is_none() && parse(&r).payload.is_empty());
-                    dl
-                }
+            assert_eq!(acc, 200);
+            let at = match cause {
+                0 => { deliver(&mut a, 110, &cache_reply_ack(&syn, 536, Some(&[9; 8]), Some(0))); assert_eq!((parse(&packet(&mut a, 110)).payload.len(), a.acknowledged(id).unwrap()), (200, 0)); 110 }
+                1..=3 => { assert!(a.network_error(110, tuple, seq, [NetworkError::SoftUnreachable, NetworkError::HardUnreachable, NetworkError::TimeExceeded][cause - 1]).unwrap()); 110 }
+                4 => { let dl = fire_timeout(&mut a); let r = packet(&mut a, dl); assert!(parse(&r).options.fast_open.is_none() && parse(&r).payload.is_empty()); dl }
                 _ => {
                     assert!(a.pmtu_feedback(110, tuple, seq, syn.1.len() as u32 + 20, 20, 68).unwrap());
                     let r = packet(&mut a, 110);
-                    assert_eq!(parse(&r).header.sequence, seq);
-                    assert!(parse(&r).options.fast_open.is_none() && parse(&r).payload.is_empty());
+                    assert!(parse(&r).header.sequence == seq && parse(&r).options.fast_open.is_none() && parse(&r).payload.is_empty());
                     110
                 }
             };
-            assert!(a.has_fast_open_cookie(failed_at, local.ip(), remote.ip()).unwrap());
-            assert!(a.can_defer_fast_open(failed_at, local.ip(), remote).unwrap());
-            let (next_local, _) = addresses(v6, 40002);
-            let (_, accepted) = a.connect_fast_open(failed_at, next_local, remote, &[43; 200]).unwrap();
-            assert_eq!(accepted, 200);
-            let next = packet(&mut a, failed_at);
-            let next = parse(&next);
-            assert_eq!(next.payload, &[43; 200]);
-            if cause == 0 {
-                assert_eq!(next.options.fast_open, Some(wire::FastOpenCookie::new(&[9; 8]).unwrap()));
-            }
+            assert!(has_cookie(&a, at, local, remote) && a.can_defer_fast_open(at, local.ip(), remote).unwrap());
+            assert_eq!(a.connect_fast_open(at, addresses(v6, 40002).0, remote, &[43; 200]).unwrap().1, 200);
+            let next = packet(&mut a, at);
+            let n = parse(&next);
+            assert_eq!(n.payload, &[43; 200]);
+            if cause == 0 { assert_eq!(n.options.fast_open, Some(cookie(&[9; 8]))); }
         }
     }
 }
@@ -581,40 +295,27 @@ fn rfc7413_negative_responses_keep_cookie_and_fast_open() {
 #[test]
 fn fast_open_positive_early_read_delayed_write_quota_survives_accept() {
     for v6 in [false, true] {
-        let (mut a, mut b, listener) = warm(v6);
-        let (local, remote) = addresses(v6, 40001);
+        let ((mut a, mut b, l), (local, remote)) = (warm(v6), addresses(v6, 40001));
         let (client, n) = a.connect_fast_open(100, local, remote, b"hello").unwrap();
-        assert_eq!(n, 5);
-        let syn = packet(&mut a, 100);
-        deliver(&mut b, 110, &syn);
-        let child = b.accept(listener).unwrap();
-        assert_eq!(b.state(child).unwrap(), State::SynReceived);
-        let mut out = [0; 64];
-        assert_eq!(b.readable_bytes(child).unwrap(), 5);
-        assert_eq!(b.read(child, &mut out).unwrap(), 5);
-        assert_eq!(&out[..5], b"hello");
+        let syn = xfer(&mut a, &mut b, 100, 110);
+        let child = b.accept(l).unwrap();
+        assert_eq!((n, b.state(child).unwrap(), b.readable_bytes(child).unwrap()), (5, State::SynReceived, 5));
+        read_eq(&mut b, child, b"hello");
         assert_eq!(b.write(child, b"reply").unwrap(), 5);
         let resp = packet(&mut b, 120);
-        assert!(parse(&resp).payload.is_empty());
-        assert_eq!(parse(&resp).header.acknowledgment, parse(&syn).header.sequence.wrapping_add(6));
-        let (local2, _) = addresses(v6, 40002);
-        assert_eq!(a.connect_fast_open(130, local2, remote, b"quota").unwrap().1, 5);
-        let second = packet(&mut a, 130);
-        deliver(&mut b, 140, &second);
-        let fb = packet(&mut b, 140);
-        assert_eq!(parse(&fb).header.acknowledgment, parse(&second).header.sequence.wrapping_add(1));
-        assert!(b.accept(listener).is_err());
+        assert_eq!((parse(&resp).payload.is_empty(), parse(&resp).header.acknowledgment), (true, parse(&syn).header.sequence.wrapping_add(6)));
+        assert_eq!(a.connect_fast_open(130, addresses(v6, 40002).0, remote, b"quota").unwrap().1, 5);
+        let second = xfer(&mut a, &mut b, 130, 140);
+        assert_eq!((parse(&packet(&mut b, 140)).header.acknowledgment, b.accept(l).is_err()), (parse(&second).header.sequence.wrapping_add(1), true));
         deliver(&mut a, 150, &resp);
         assert_eq!(a.acknowledged(client).unwrap(), 5);
-        deliver(&mut b, 160, &packet(&mut a, 150));
+        xfer(&mut a, &mut b, 150, 160);
         assert_eq!(b.state(child).unwrap(), State::Established);
-        deliver(&mut a, 170, &packet(&mut b, 160));
-        assert_eq!(a.read(client, &mut out).unwrap(), 5);
-        assert_eq!(&out[..5], b"reply");
-        let (local3, _) = addresses(v6, 40003);
-        a.connect_fast_open(180, local3, remote, b"next").unwrap();
-        deliver(&mut b, 190, &packet(&mut a, 180));
-        assert!(b.accept(listener).is_ok());
+        xfer(&mut b, &mut a, 160, 170);
+        read_eq(&mut a, client, b"reply");
+        a.connect_fast_open(180, addresses(v6, 40003).0, remote, b"next").unwrap();
+        xfer(&mut a, &mut b, 180, 190);
+        assert!(b.accept(l).is_ok());
     }
 }
 
@@ -624,264 +325,129 @@ fn fast_open_positive_early_read_delayed_write_quota_survives_accept() {
 #[test]
 fn fast_open_default_off_invalid_cookie_and_endpoint_opt_in() {
     for (service, enabled) in [(false, false), (true, false), (true, true)] {
-        let (local, remote) = addresses(false, 40000);
-        let mut b = endpoint(2, false);
-        let listener = b.listen(remote, 8).unwrap();
-        assert!(b.set_listener_fast_open(listener, 1).is_err());
-        assert!(b.connect_fast_open(0, remote, local, b"x").is_err());
-        if service {
-            b.enable_fast_open().unwrap();
-        }
-        if enabled {
-            b.set_listener_fast_open(listener, 1).unwrap();
-        }
-        let ip = ip_meta(local.ip(), remote.ip());
-        let hdr = seg_hdr(local.port(), remote.port(), 100, 0, wire::SYN, 8192);
+        let ((local, remote), mut b) = (addresses(false, 40000), endpoint(2, false));
+        let l = b.listen(remote, 8).unwrap();
+        assert!(b.set_listener_fast_open(l, 1).is_err() && b.connect_fast_open(0, remote, local, b"x").is_err());
+        if service { b.enable_fast_open().unwrap(); }
+        if enabled { b.set_listener_fast_open(l, 1).unwrap(); }
+        let (ip, hdr) = (ip_meta(local.ip(), remote.ip()), seg_hdr(local.port(), remote.port(), 100, 0, wire::SYN, 8192));
         send_seg(&mut b, 0, ip, hdr, &[34, 10, 1, 2, 3, 4, 5, 6, 7, 8, 1, 1], b"abc");
-        assert!(b.accept(listener).is_err());
         let p = packet(&mut b, 10);
-        let synack = parse(&p);
-        assert_eq!(synack.header.acknowledgment, 101);
-        assert_eq!(synack.options.fast_open.is_some(), enabled);
-        let ack = wire::Header {
-            sequence: 101,
-            acknowledgment: synack.header.sequence.wrapping_add(1),
-            flags: wire::ACK,
-            ..hdr
-        };
-        let ts_opt = synack.options.timestamps.map(|(ts, _)| {
-            let mut o = [1, 1, 8, 10, 0, 0, 0, 1, 0, 0, 0, 0];
-            o[8..].copy_from_slice(&ts.to_be_bytes());
-            o
-        });
-        send_seg(&mut b, 20, ip, ack, ts_opt.as_ref().map_or(&[], |o| &o[..]), &[]);
-        let child = b.accept(listener).unwrap();
-        let mut buf = [0; 32];
+        let sa = parse(&p);
+        assert_eq!((b.accept(l).is_err(), sa.header.acknowledgment, sa.options.fast_open.is_some()), (true, 101, enabled));
+        let ack = wire::Header { sequence: 101, acknowledgment: sa.header.sequence.wrapping_add(1), flags: wire::ACK, ..hdr };
+        let ts = sa.options.timestamps.map(|(t, _)| ts_opt(1, t));
+        send_seg(&mut b, 20, ip, ack, ts.as_ref().map_or(&[], |o| &o[..]), &[]);
+        let (child, mut buf) = (b.accept(l).unwrap(), [0; 32]);
         assert_eq!(b.read(child, &mut buf), Err(Error::WouldBlock.into()));
-        send_seg(&mut b, 30, ip, ack, &[], b"abc");
-        assert_eq!(b.read(child, &mut buf).unwrap(), 3);
-        assert_eq!(&buf[..3], b"abc");
-        send_seg(&mut b, 40, ip, ack, &[], b"abc");
-        assert_eq!(b.read(child, &mut buf), Err(Error::WouldBlock.into()));
+        send_seg(&mut b, 30, ip, ack, &[], b"abc"); read_eq(&mut b, child, b"abc");
+        send_seg(&mut b, 40, ip, ack, &[], b"abc"); assert_eq!(b.read(child, &mut buf), Err(Error::WouldBlock.into()));
     }
 }
 
 #[test]
 fn fast_open_reserved_output_fragmentation_and_early_child_protection() {
-    for reject in [false, true] {
-        let (mut a, mut b, listener) = warm(false);
-        a.enable_output_reservations_with_gso(
-            2,
-            GsoLimits { max_bytes: 4096, max_segments: 8 },
-        )
-        .unwrap();
-        let (local, remote) = addresses(false, 40001);
-        let (client, n) = a.connect_fast_open(100, local, remote, &[9; 100]).unwrap();
-        assert_eq!(n, 100);
-        let mut bytes = [0; 2048];
-        let (out, att) = a.poll_reserved_transmit_for(100, client, &mut bytes, 16).unwrap();
-        let tx = out.packet.unwrap();
-        let att = att.unwrap();
-        assert!(a.transmit_segmentation(att).is_none());
-        assert!(a.poll_reserved_transmit_for(110, client, &mut bytes, 16).is_err());
-        assert_eq!(a.abort(client), Err(EndpointError::OutputReserved));
-        let orig = bytes[..tx.len].to_vec();
-        let (tx, att) = if reject {
-            assert!(a.reject_unsubmitted(att).unwrap());
-            assert!(!a.accept_transmit(120, att).unwrap());
-            let (out, att) = a.poll_reserved_transmit_for(120, client, &mut bytes, 16).unwrap();
-            let tx = out.packet.unwrap();
-            assert_eq!(wire::parse(tx.ip, &bytes[..tx.len]).unwrap().payload, &[9; 100]);
-            (tx, att.unwrap())
-        } else {
-            assert_eq!(&bytes[..tx.len], &orig);
-            (tx, att)
-        };
-        assert!(a.accept_transmit(10_000, att).unwrap());
-        b.input(10_010, tx.ip, &bytes[..tx.len]).unwrap();
-        let child = b.accept(listener).unwrap();
-        assert_eq!(b.readable_bytes(child).unwrap(), 100);
-        deliver(&mut a, 30_000, &packet(&mut b, 10_020));
-        assert_eq!(a.acknowledged(client).unwrap(), 100);
-        assert_eq!(a.transport_info(client).unwrap().rtt_us, Some(20_000));
-    }
-    // Reserved SYN is indivisible after path shrink.
-    let (mut a, _, _) = warm(false);
     let (local, remote) = addresses(false, 40001);
+    for reject in [false, true] {
+        let (mut a, mut b, l) = warm(false);
+        a.enable_output_reservations_with_gso(2, GsoLimits { max_bytes: 4096, max_segments: 8 }).unwrap();
+        let (client, n) = a.connect_fast_open(100, local, remote, &[9; 100]).unwrap();
+        let (mut pkt, _, mut att) = res_poll(&mut a, 100, Some(client));
+        assert!(a.transmit_segmentation(att).is_none() && a.poll_reserved_transmit_for(110, client, &mut [0; 2048], 16).is_err() && n == 100 && a.abort(client) == Err(EndpointError::OutputReserved));
+        if reject { assert!(a.reject_unsubmitted(att).unwrap() && !a.accept_transmit(120, att).unwrap()); (pkt, _, att) = res_poll(&mut a, 120, Some(client)); assert_eq!(parse(&pkt).payload, &[9; 100]); }
+        assert!(a.accept_transmit(10_000, att).unwrap()); deliver(&mut b, 10_010, &pkt);
+        let child = b.accept(l).unwrap(); xfer(&mut b, &mut a, 10_020, 30_000);
+        assert_eq!((b.readable_bytes(child).unwrap(), a.acknowledged(client).unwrap(), a.transport_info(client).unwrap().rtt_us), (100, 100, Some(20_000)));
+    }
+    let ((mut a, _, _), mut bytes) = (warm(false), [0; 2048]);
     a.connect_fast_open(100, local, remote, b"one handshake").unwrap();
-    let mut bytes = [0; 2048];
     let tx = a.poll_transmit(100, &mut bytes, 64).unwrap().packet.unwrap();
-    let mut res = crate::output_reservation::OutputReservation::new();
-    let mut pool = crate::tx_pool::TxPool::heap_default();
-    let att = res.token().unwrap();
-    res.capture_bytes_for_test(&mut pool, &tx, &bytes, att);
-    let tsval = wire::parse(tx.ip, &bytes[..tx.len])
-        .unwrap()
-        .options
-        .timestamps
-        .map_or(0, |(v, _)| v);
-    assert_eq!(
-        res.fragment(pool.arena(), tx.len - 1, &mut bytes, true, tsval),
-        Err(EndpointError::ReservationMtuTooSmall)
-    );
+    let (mut res, mut pool) = (crate::output_reservation::OutputReservation::new(), crate::tx_pool::TxPool::heap_default());
+    let att = res.token().unwrap(); res.capture_bytes_for_test(&mut pool, &tx, &bytes, att);
+    let tsval = wire::parse(tx.ip, &bytes[..tx.len]).unwrap().options.timestamps.map_or(0, |(v, _)| v);
+    assert_eq!(res.fragment(pool.arena(), tx.len - 1, &mut bytes, true, tsval), Err(EndpointError::ReservationMtuTooSmall));
     let retry = res.fragment(pool.arena(), tx.len, &mut bytes, true, tsval).unwrap();
     assert_eq!(wire::parse(retry.ip, &bytes[..retry.len]).unwrap().payload, b"one handshake");
-    // Early child reservation protects listener close, not accept.
     for payload in [&b""[..], &b"early"[..]] {
-        let (mut a, mut b, listener) = warm(false);
-        b.enable_output_reservations().unwrap();
-        a.connect_fast_open(100, local, remote, payload).unwrap();
-        deliver(&mut b, 110, &packet(&mut a, 100));
-        let (out, att) = b.poll_reserved_transmit(120, &mut bytes, 64).unwrap();
-        let child = out.packet.unwrap().connection.unwrap();
-        let att = att.unwrap();
-        assert_eq!(b.close_listener(listener), Err(EndpointError::OutputReserved));
-        assert_eq!(b.accept(listener).unwrap(), child);
-        assert!(b.reject_unsubmitted(att).unwrap());
-        let (_, next) = b.poll_reserved_transmit_for(130, child, &mut bytes, 64).unwrap();
-        assert!(!b.accept_transmit(140, att).unwrap());
-        assert!(b.accept_transmit(140, next.unwrap()).unwrap());
-        assert_eq!(b.readable_bytes(child).unwrap(), payload.len());
-        b.close_listener(listener).unwrap();
-        assert_eq!(b.state(child).unwrap(), State::SynReceived);
+        let (mut a, mut b, l) = warm(false); b.enable_output_reservations().unwrap();
+        a.connect_fast_open(100, local, remote, payload).unwrap(); xfer(&mut a, &mut b, 100, 110);
+        let (_, child, att) = res_poll(&mut b, 120, None); let child = child.unwrap();
+        assert!(b.close_listener(l) == Err(EndpointError::OutputReserved) && b.accept(l).unwrap() == child && b.reject_unsubmitted(att).unwrap());
+        let (_, _, next) = res_poll(&mut b, 130, Some(child));
+        assert!(!b.accept_transmit(140, att).unwrap() && b.accept_transmit(140, next).unwrap());
+        b.close_listener(l).unwrap(); assert_eq!((b.readable_bytes(child).unwrap(), b.state(child).unwrap()), (payload.len(), State::SynReceived));
     }
 }
 
 #[test]
 fn fast_open_mss_budget_expiry_duplicates_and_service_opt_in() {
     for v6 in [false, true] {
-        let (mut a, mut b, listener) = warm(v6);
-        let (local, remote) = addresses(v6, 40001);
+        let ((mut a, mut b, l), (local, remote)) = (warm(v6), addresses(v6, 40001));
         let (client, n) = a.connect_fast_open(100, local, remote, &vec![1; 4096]).unwrap();
-        assert_eq!(n, if v6 { 1180 } else { 496 });
         let syn = packet(&mut a, 100);
-        assert!(parse(&syn).raw_options.len() + n <= if v6 { 1220 } else { 536 });
-        assert!(a.connect_fast_open(100, local, remote, b"dup").is_err());
-        deliver(&mut b, 110, &syn);
-        let child = b.accept(listener).unwrap();
-        b.close_listener(listener).unwrap();
-        b.on_timeout(120, 64).unwrap();
-        assert_eq!(b.state(child).unwrap(), State::SynReceived);
-        b.abort(child).unwrap();
-        deliver(&mut a, 130, &packet(&mut b, 120));
-        assert_eq!(a.state(client).unwrap(), State::Closed);
-        let expired = 3_600_000_100;
-        assert!(!a.has_fast_open_cookie(expired, local.ip(), remote.ip()).unwrap());
-        let (l2, _) = addresses(v6, 40002);
-        assert_eq!(a.connect_fast_open(expired, l2, remote, b"stale").unwrap().1, 0);
+        assert!(n == if v6 { 1180 } else { 496 } && parse(&syn).raw_options.len() + n <= if v6 { 1220 } else { 536 } && a.connect_fast_open(100, local, remote, b"dup").is_err());
+        deliver(&mut b, 110, &syn); let child = b.accept(l).unwrap();
+        b.close_listener(l).unwrap(); b.on_timeout(120, 64).unwrap(); assert_eq!(b.state(child).unwrap(), State::SynReceived);
+        b.abort(child).unwrap(); xfer(&mut b, &mut a, 120, 130);
+        let exp = 3_600_000_100;
+        assert_eq!((a.state(client).unwrap(), has_cookie(&a, exp, local, remote), a.connect_fast_open(exp, addresses(v6, 40002).0, remote, b"stale").unwrap().1), (State::Closed, false, 0));
     }
-    // Duplicate SYN, timeout, abort quota release, and listener generation reuse.
-    let (mut a, mut b, listener) = warm(false);
-    let (local, remote) = addresses(false, 40001);
+    let ((mut a, mut b, l), (local, remote)) = (warm(false), addresses(false, 40001));
     a.connect_fast_open(100, local, remote, b"once").unwrap();
-    let syn = packet(&mut a, 100);
-    deliver(&mut b, 110, &syn);
-    let child = b.accept(listener).unwrap();
-    let first = packet(&mut b, 120);
+    let syn = xfer(&mut a, &mut b, 100, 110);
+    let (child, first) = (b.accept(l).unwrap(), packet(&mut b, 120));
     deliver(&mut b, 130, &syn);
-    let retry = packet(&mut b, 140);
-    assert!(parse(&first).options.fast_open.is_some() && parse(&retry).options.fast_open.is_none());
-    assert_eq!(b.readable_bytes(child).unwrap(), 4);
-    let dl = b.next_deadline().unwrap();
-    b.on_timeout(dl, 64).unwrap();
-    assert!(parse(&packet(&mut b, dl)).options.fast_open.is_none());
+    let (retry, dl) = (packet(&mut b, 140), fire_timeout(&mut b));
+    assert!(parse(&first).options.fast_open.is_some() && parse(&retry).options.fast_open.is_none() && parse(&packet(&mut b, dl)).options.fast_open.is_none() && b.readable_bytes(child).unwrap() == 4);
     b.abort(child).unwrap();
-    let (l2, _) = addresses(false, 40002);
-    a.connect_fast_open(dl, l2, remote, b"next").unwrap();
-    deliver(&mut b, dl, &packet(&mut a, dl));
-    let next = b.accept(listener).unwrap();
-    b.close_listener(listener).unwrap();
-    drain(&mut b, dl);
+    a.connect_fast_open(dl, addresses(false, 40002).0, remote, b"next").unwrap(); xfer(&mut a, &mut b, dl, dl);
+    let next = b.accept(l).unwrap(); b.close_listener(l).unwrap(); drain(&mut b, dl);
     let repl = tfo_listener(&mut b, remote, 1);
-    assert_ne!(repl, listener);
-    let (l3, _) = addresses(false, 40003);
-    a.connect_fast_open(dl, l3, remote, b"new").unwrap();
-    deliver(&mut b, dl, &packet(&mut a, dl));
-    assert!(b.accept(repl).is_ok());
-    drain(&mut b, dl);
-    assert_eq!(b.state(next).unwrap(), State::SynReceived);
-    // Ordinary connect / disabled listener send no TFO option.
-    b.set_listener_fast_open(repl, 0).unwrap();
-    let (l4, _) = addresses(false, 40004);
-    a.connect(dl + 1, l4, remote).unwrap();
-    let syn = packet(&mut a, dl + 1);
-    assert!(parse(&syn).options.fast_open.is_none());
-    deliver(&mut b, dl + 2, &syn);
-    assert!(parse(&packet(&mut b, dl + 3)).options.fast_open.is_none());
+    a.connect_fast_open(dl, addresses(false, 40003).0, remote, b"new").unwrap(); xfer(&mut a, &mut b, dl, dl);
+    assert!(repl != l && b.accept(repl).is_ok()); drain(&mut b, dl);
+    b.set_listener_fast_open(repl, 0).unwrap(); a.connect(dl + 1, addresses(false, 40004).0, remote).unwrap();
+    let syn = xfer(&mut a, &mut b, dl + 1, dl + 2);
+    assert!(b.state(next).unwrap() == State::SynReceived && parse(&syn).options.fast_open.is_none() && parse(&packet(&mut b, dl + 3)).options.fast_open.is_none());
 }
 
 #[test]
 fn fast_open_allocation_budget_and_explicit_capacities() {
     use crate::allocation_tests::fail_after;
-    let charge = crate::fast_open::FastOpen::allocation_bytes();
+    let (charge, (local, remote)) = (crate::fast_open::FastOpen::allocation_bytes(), addresses(false, 40001));
     assert_eq!(charge, 64 * core::mem::size_of::<crate::fast_open::CachedPeer>());
-    let (local, remote) = addresses(false, 40001);
     for budget in [0, charge - 1, charge] {
-        let mut a = Endpoint::new(
-            EndpointConfig { max_buffer_bytes: budget, ..EndpointConfig::default() },
-            [1; 32], 0, |_| true,
-        ).unwrap();
-        if budget < charge {
-            assert_eq!(a.enable_fast_open(), Err(EndpointError::Connection(Error::NoMemory)));
-            assert_eq!(a.buffer_bytes(), 0);
-        } else {
-            assert_eq!(fail_after(0, || a.enable_fast_open()), Err(EndpointError::Connection(Error::NoMemory)));
-            a.enable_fast_open().unwrap();
-            assert_eq!(a.buffer_bytes(), charge);
-            fail_after(0, || a.enable_fast_open()).unwrap(); // idempotent
-            assert_eq!(a.connect(0, local, remote), Err(EndpointError::Connection(Error::NoMemory)));
+        let mut a = make_endpoint(EndpointConfig { max_buffer_bytes: budget, ..Default::default() }, 1, 0);
+        if budget < charge { assert_eq!((a.enable_fast_open(), a.buffer_bytes()), (Err(Error::NoMemory.into()), 0)); }
+        else {
+            assert_eq!(fail_after(0, || a.enable_fast_open()), Err(Error::NoMemory.into()));
+            a.enable_fast_open().unwrap(); fail_after(0, || a.enable_fast_open()).unwrap();
+            assert_eq!((a.buffer_bytes(), a.connect(0, local, remote)), (charge, Err(Error::NoMemory.into())));
         }
     }
-    // Cache charge constrains subsequent connection admission.
     let conn = crate::connection::Connection::open_bytes(536).unwrap();
     for budget in [conn + charge - 1, conn + charge] {
-        let mut cfg = EndpointConfig { max_buffer_bytes: budget, ..EndpointConfig::default() };
-        cfg.connection.send_capacity = 64;
-        cfg.connection.receive_capacity = 257;
-        cfg.connection.mss = 536;
-        let mut a = Endpoint::new(cfg, [1; 32], 0, |_| true).unwrap();
-        a.enable_fast_open().unwrap();
-        let res = connect_caps(&mut a, 0, local, remote, b"miss", 64, 257);
-        assert_eq!(res.is_ok(), budget == conn + charge);
+        let mut cfg = EndpointConfig { max_buffer_bytes: budget, ..Default::default() };
+        (cfg.connection.send_capacity, cfg.connection.receive_capacity, cfg.connection.mss) = (64, 257, 536);
+        let mut a = make_endpoint(cfg, 1, 0); a.enable_fast_open().unwrap();
+        assert_eq!(connect_caps(&mut a, 0, local, remote, b"miss", 64, 257).is_ok(), budget == conn + charge);
     }
-    // Fallible TFO open is transactional (both default and explicit capacities).
     let mut ok = false;
-    for failure in 0..32 {
-        let (mut a, _, _) = warm(false);
-        let before = a.buffer_bytes();
-        match fail_after(failure, || connect_caps(&mut a, 100, local, remote, &[7; 128], 31, 257)) {
-            Ok((id, 0)) => { assert_eq!(a.buffer_capacities(id).unwrap(), (31, 257)); }
+    for f in 0..32 {
+        let ((mut a, _, _), _) = (warm(false), ()); let before = a.buffer_bytes();
+        match fail_after(f, || connect_caps(&mut a, 100, local, remote, &[7; 128], 31, 257)) {
+            Ok((id, 0)) => assert_eq!(a.buffer_capacities(id).unwrap(), (31, 257)),
             Ok((_, n)) => { assert_eq!(n, 31); ok = true; break; }
-            Err(_) => {
-                assert_eq!(a.buffer_bytes(), before);
-                assert_eq!(connect_caps(&mut a, 100, local, remote, &[7; 128], 31, 257).unwrap().1, 31);
-            }
+            Err(_) => assert_eq!((a.buffer_bytes(), connect_caps(&mut a, 100, local, remote, &[7; 128], 31, 257).unwrap().1), (before, 31)),
         }
     }
     assert!(ok);
-    // Explicit capacities bound initial data and reject invalid values transactionally.
     for v6 in [false, true] {
-        let (mut a, mut b, listener) = warm(v6);
-        let (local, remote) = addresses(v6, 40001);
-        for (send, recv) in [(0, 257), (31, 0), (1 << 30, 257), (31, (65535 << 14) + 1)] {
-            assert_eq!(
-                connect_caps(&mut a, 100, local, remote, &[7; 64], send, recv),
-                Err(EndpointError::Connection(Error::InvalidArgument))
-            );
-        }
-        let (id, accepted) = connect_caps(&mut a, 100, local, remote, &[7; 4096], 17, 257).unwrap();
-        assert_eq!(accepted, 17);
-        assert_eq!(a.write(id, b"full"), Err(EndpointError::Connection(Error::WouldBlock)));
-        let syn = packet(&mut a, 100);
-        assert_eq!(parse(&syn).header.window, 257);
-        deliver(&mut b, 110, &syn);
-        let child = b.accept(listener).unwrap();
-        assert_eq!(b.readable_bytes(child).unwrap(), 17);
-        // Large nominal send_capacity (512 MiB) charges only actual SYN data ring page.
-        let (l2, _) = addresses(v6, 40002);
-        let before = a.buffer_bytes();
-        let (_, n) = connect_caps(&mut a, 100, l2, remote, &[7; 128], 1 << 29, 257).unwrap();
-        assert_eq!(n, 128);
+        let ((mut a, mut b, l), (local, remote)) = (warm(v6), addresses(v6, 40001));
+        for (s, r) in [(0, 257), (31, 0), (1 << 30, 257), (31, (65535 << 14) + 1)] { assert_eq!(connect_caps(&mut a, 100, local, remote, &[7; 64], s, r), Err(Error::InvalidArgument.into())); }
+        let (id, acc) = connect_caps(&mut a, 100, local, remote, &[7; 4096], 17, 257).unwrap();
+        assert_eq!((acc, a.write(id, b"full")), (17, Err(Error::WouldBlock.into())));
+        let syn = xfer(&mut a, &mut b, 100, 110); let child = b.accept(l).unwrap(); let before = a.buffer_bytes();
+        assert_eq!((parse(&syn).header.window, b.readable_bytes(child).unwrap(), connect_caps(&mut a, 100, addresses(v6, 40002).0, remote, &[7; 128], 1 << 29, 257).unwrap().1), (257, 17, 128));
         assert!(a.buffer_bytes() - before < 1 << 20);
     }
 }
@@ -889,38 +455,17 @@ fn fast_open_allocation_budget_and_explicit_capacities() {
 #[test]
 fn fast_open_rejected_duplicate_syn_data_keeps_child() {
     for quota in [false, true] {
-        let (mut b, listener, ip, hdr) = early_server(false, false, true);
-        let cookie = if quota {
-            crate::fast_open::issue(&[2; 32], ip.destination, ip.source, 0)
-        } else {
-            wire::FastOpenCookie::new(&[7; 8]).unwrap()
-        };
-        let opts = fo_opt(cookie.as_bytes());
-        if quota {
-            send_seg(&mut b, 0, ip, wire::Header { source_port: 39999, sequence: 50, ..hdr }, &opts, b"hold");
-            let _ = b.accept(listener).unwrap();
-            packet(&mut b, 0);
-        }
+        let (mut b, l, ip, hdr) = early_server(false, false, true);
+        let opts = if quota { issued_fo(2, ip, 0) } else { fo_opt(&[7; 8]) };
+        if quota { send_seg(&mut b, 0, ip, wire::Header { source_port: 39999, sequence: 50, ..hdr }, &opts, b"hold"); b.accept(l).unwrap(); packet(&mut b, 0); }
         send_seg(&mut b, 10, ip, hdr, &opts, b"abc");
-        let mut bytes = [0; 2048];
-        let first = b.poll_transmit(20, &mut bytes, 64).unwrap().packet.unwrap();
-        let child = first.connection.unwrap();
-        let r1 = wire::parse(first.ip, &bytes[..first.len]).unwrap();
-        assert_eq!(r1.header.acknowledgment, 101);
-        let sseq = r1.header.sequence;
+        let (p1, child) = packet_conn(&mut b, 20); let (child, sseq) = (child.unwrap(), parse(&p1).header.sequence);
+        assert_eq!(parse(&p1).header.acknowledgment, 101);
         send_seg(&mut b, 30, ip, hdr, &opts, b"abc");
-        let second = b.poll_transmit(40, &mut bytes, 64).unwrap().packet.unwrap();
-        assert_eq!(second.connection, Some(child));
-        assert_eq!(wire::parse(second.ip, &bytes[..second.len]).unwrap().header.sequence, sseq);
-        assert!(b.accept(listener).is_err());
-        send_seg(
-            &mut b, 50, ip,
-            wire::Header { sequence: 101, acknowledgment: sseq.wrapping_add(1), flags: wire::ACK, ..hdr },
-            &[], b"abc",
-        );
-        assert_eq!(b.accept(listener).unwrap(), child);
-        assert_eq!(b.read(child, &mut bytes).unwrap(), 3);
-        assert_eq!(&bytes[..3], b"abc");
+        let (p2, c2) = packet_conn(&mut b, 40);
+        assert_eq!((c2, parse(&p2).header.sequence, b.accept(l).is_err()), (Some(child), sseq, true));
+        send_seg(&mut b, 50, ip, wire::Header { sequence: 101, acknowledgment: sseq.wrapping_add(1), flags: wire::ACK, ..hdr }, &[], b"abc");
+        assert_eq!(b.accept(l).unwrap(), child); read_eq(&mut b, child, b"abc");
     }
 }
 
@@ -933,85 +478,55 @@ fn fast_open_rejected_duplicate_syn_data_keeps_child() {
 #[test]
 fn fast_open_early_terminal_reset_event_and_quota() {
     for flags in [wire::RST, wire::SYN] {
-        let (mut b, listener, child, ip, hdr) = early_terminal_child(b"hello");
-        let mut bytes = [0; 128];
-        assert_eq!(b.read(child, &mut bytes).unwrap(), 5);
+        let (mut b, l, child, ip, hdr) = early_terminal_child(b"hello");
+        read_eq(&mut b, child, b"hello");
         while b.next_event().is_some() {}
         assert_eq!(parse(&packet(&mut b, 10)).header.acknowledgment, 106);
-        // Nonexact RST challenges rather than terminates.
         send_seg(&mut b, 20, ip, wire::Header { sequence: 107, flags: wire::RST, ..hdr }, &[], &[]);
-        assert_eq!(b.state(child).unwrap(), State::SynReceived);
-        assert_eq!(parse(&packet(&mut b, 20)).header.flags, wire::ACK);
+        assert_eq!((b.state(child).unwrap(), parse(&packet(&mut b, 20)).header.flags), (State::SynReceived, wire::ACK));
         send_seg(&mut b, 30, ip, wire::Header { sequence: 106, flags, ..hdr }, &[], &[]);
         assert_eq!(b.state(child).unwrap(), State::Closed);
-        assert!(matches!(
-            b.next_event(),
-            Some(Event::Connection(id, ev)) if id == child && ev.closed == Some(CloseReason::Reset)
-        ));
-        let opts = fo_opt(crate::fast_open::issue(&[2; 32], ip.destination, ip.source, 0).as_bytes());
+        assert!(matches!(b.next_event(), Some(Event::Connection(id, ev)) if id == child && ev.closed == Some(CloseReason::Reset)));
+        let opts = issued_fo(2, ip, 0);
         send_seg(&mut b, 40, ip, wire::Header { source_port: 40002, ..hdr }, &opts, b"next");
         if flags == wire::RST {
-            assert!(b.accept(listener).is_err());
-            assert_eq!(parse(&packet(&mut b, 40)).header.acknowledgment, 101);
+            assert!(b.accept(l).is_err() && parse(&packet(&mut b, 40)).header.acknowledgment == 101);
             send_seg(&mut b, 60_000_030, ip, wire::Header { source_port: 40003, ..hdr }, &opts, b"next");
         }
-        let next = b.accept(listener).unwrap();
-        assert_ne!(next, child);
-        assert_eq!(b.read(next, &mut bytes).unwrap(), 4);
+        let next = b.accept(l).unwrap();
+        assert_ne!(next, child); read_eq(&mut b, next, b"next");
     }
-    // Terminal drain on reset/timeout vs local close discard.
     for timeout in [true, false] {
-        let (mut b, _, child, ip, hdr) = early_terminal_child(b"abc");
-        let mut bytes = [0; 16];
-        assert_eq!(b.read(child, &mut bytes[..1]).unwrap(), 1);
-        packet(&mut b, 10);
-        while b.next_event().is_some() {}
-        let reason = if timeout {
-            b.on_timeout(400_000_000, 64).unwrap();
-            CloseReason::TimedOut
-        } else {
-            send_seg(&mut b, 20, ip, wire::Header { sequence: 104, flags: wire::RST, ..hdr }, &[], &[]);
-            CloseReason::Reset
-        };
-        assert_eq!(b.terminal_readable_bytes(child).unwrap(), 2);
-        assert_eq!(b.peek_terminal(child, &mut bytes).unwrap(), 2);
-        assert_eq!(b.read_terminal(child, &mut bytes).unwrap(), 2);
-        assert_eq!(&bytes[..2], b"bc");
-        assert_eq!(b.read_terminal(child, &mut bytes).unwrap(), 0);
-        assert!(matches!(
-            b.next_event(),
-            Some(Event::Connection(id, ev)) if id == child && ev.closed == Some(reason)
-        ));
+        let ((mut b, _, child, ip, hdr), mut buf) = (early_terminal_child(b"abc"), [0; 16]);
+        assert_eq!(b.read(child, &mut buf[..1]).unwrap(), 1);
+        packet(&mut b, 10); while b.next_event().is_some() {}
+        let reason = if timeout { b.on_timeout(400_000_000, 64).unwrap(); CloseReason::TimedOut }
+            else { send_seg(&mut b, 20, ip, wire::Header { sequence: 104, flags: wire::RST, ..hdr }, &[], &[]); CloseReason::Reset };
+        assert_eq!((b.terminal_readable_bytes(child).unwrap(), b.peek_terminal(child, &mut buf).unwrap(), b.read_terminal(child, &mut buf).unwrap()), (2, 2, 2));
+        let got = [buf[0], buf[1]]; assert_eq!((&got[..], b.read_terminal(child, &mut buf).unwrap()), (&b"bc"[..], 0));
+        assert!(matches!(b.next_event(), Some(Event::Connection(id, ev)) if id == child && ev.closed == Some(reason)));
     }
     let (mut b, _, child, _, _) = early_terminal_child(b"abc");
-    packet(&mut b, 10);
-    b.close(child).unwrap();
-    assert_eq!(b.terminal_readable_bytes(child).unwrap(), 0);
+    packet(&mut b, 10); b.close(child).unwrap();
     let rst = packet(&mut b, 20);
-    assert_eq!(parse(&rst).header.flags & (wire::RST | wire::ACK), wire::RST | wire::ACK);
-    assert_eq!(parse(&rst).header.acknowledgment, 104);
+    assert_eq!((b.terminal_readable_bytes(child).unwrap(), parse(&rst).header.flags & (wire::RST | wire::ACK), parse(&rst).header.acknowledgment), (0, wire::RST | wire::ACK, 104));
 }
 
 #[test]
 fn fast_open_syn_push_is_explicit_for_both_families_and_output_paths() {
     for (v6, reserved) in [(false, false), (true, true)] {
         for mark in 0..5 {
-            let (mut a, _, _) = warm(v6);
-            if reserved {
-                a.enable_output_reservations().unwrap();
-            }
-            let (local, remote) = addresses(v6, 40001);
+            let ((mut a, _, _), (local, remote)) = (warm(v6), addresses(v6, 40001));
+            if reserved { a.enable_output_reservations().unwrap(); }
             let (id, n) = a.connect_fast_open(100, local, remote, b"hello").unwrap();
-            assert_eq!(n, 5);
             match mark {
                 1..=3 => a.finish_send(id, 5, mark == 3, mark != 1, false).unwrap(),
                 4 => assert_eq!(a.write_with_push(id, b"", true).unwrap(), 0),
                 _ => {}
             }
             let syn = emit(&mut a, 100, id, reserved);
-            let syn = parse(&syn);
-            assert_eq!(syn.payload, b"hello");
-            assert_eq!(syn.header.flags & wire::PSH != 0, matches!(mark, 1 | 2 | 4));
+            let s = parse(&syn);
+            assert_eq!((n, s.payload, s.header.flags & wire::PSH != 0), (5, &b"hello"[..], matches!(mark, 1 | 2 | 4)));
         }
     }
 }
@@ -1029,46 +544,21 @@ fn fast_open_syn_push_is_explicit_for_both_families_and_output_paths() {
 #[test]
 fn fast_open_validated_mss_without_cookie_replacement() {
     for (v6, explicit) in [(false, false), (true, true)] {
-        for cookie in [
-            Some(&[0x11, 0x22][..]),
-            None,
-            Some(&[][..]),
-            Some(&[1; 3][..]),
-            Some(&[1; 18][..]),
-            Some(&[2; 16][..]),
-        ] {
-            let (mut a, _) = tfo_endpoint(1, 1460, true, 1, false);
-            let mut expected_cookie = wire::FastOpenCookie::new(&[0; 4]).unwrap();
+        for raw_c in [Some(&[0x11, 0x22][..]), None, Some(&[][..]), Some(&[1; 3][..]), Some(&[1; 18][..]), Some(&[2; 16][..])] {
+            let ((mut a, _), mut expected_c) = (tfo_endpoint(1, 1460, true, 1, false), cookie(&[0; 4]));
             for (round, expected) in [(0, 0), (1, 1000), (2, 900)] {
-                let now = round * 10;
-                let (local, remote) = addresses(v6, 40000 + round as u16);
-                let (id, accepted) = if explicit {
-                    connect_caps(&mut a, now, local, remote, &[7; 1000], 8192, 8192)
-                } else {
-                    a.connect_fast_open(now, local, remote, &[7; 1000])
-                }
-                .unwrap();
-                assert_eq!(accepted, expected);
+                let (now, (local, remote)) = (round * 10, addresses(v6, 40000 + round as u16));
+                let (id, acc) = if explicit { connect_caps(&mut a, now, local, remote, &[7; 1000], 8192, 8192) }
+                    else { a.connect_fast_open(now, local, remote, &[7; 1000]) }.unwrap();
                 let syn = packet(&mut a, now);
-                if round != 0 {
-                    assert_eq!(parse(&syn).options.fast_open, Some(expected_cookie));
-                }
-                let resp = cache_reply(
-                    &syn,
-                    if round == 1 { 940 } else { 1460 },
-                    if round == 1 { cookie } else { Some(&[0; 4]) },
-                );
+                assert_eq!(acc, expected);
+                if round != 0 { assert_eq!(parse(&syn).options.fast_open, Some(expected_c)); }
+                let resp = cache_reply(&syn, if round == 1 { 940 } else { 1460 }, if round == 1 { raw_c } else { Some(&[0; 4]) });
                 if round == 1 {
-                    if let Some(c) = cookie
-                        .and_then(|c| wire::FastOpenCookie::new(c).ok())
-                        .filter(|c| !c.as_bytes().is_empty())
-                    {
-                        expected_cookie = c;
-                    }
+                    if let Some(c) = raw_c.and_then(|c| wire::FastOpenCookie::new(c).ok()).filter(|c| !c.as_bytes().is_empty()) { expected_c = c; }
                 }
                 deliver(&mut a, now + 1, &resp);
-                assert_eq!(a.transport_info(id).unwrap().send_used, 0);
-                assert!(parse(&packet(&mut a, now + 1)).payload.is_empty());
+                assert_eq!((a.transport_info(id).unwrap().send_used, parse(&packet(&mut a, now + 1)).payload.is_empty()), (0, true));
             }
         }
     }
@@ -1076,74 +566,34 @@ fn fast_open_validated_mss_without_cookie_replacement() {
 
 #[test]
 fn fast_open_cache_learning_validation_and_mss_expiry() {
-    // Reject invalid/non-SYNACK/established cache updates.
+    let (local, remote) = addresses(false, 40000);
     for mode in 0..4 {
         let (mut a, _) = tfo_endpoint(1, 1460, true, 1, false);
-        let (local, remote) = addresses(false, 40000);
-        a.connect_fast_open(0, local, remote, &[]).unwrap();
-        let syn = packet(&mut a, 0);
-        deliver(&mut a, 1, &cache_reply(&syn, 1460, Some(&[0; 4])));
-        packet(&mut a, 1);
-        let (l1, _) = addresses(false, 40001);
-        let (id, n) = a.connect_fast_open(2, l1, remote, &[7; 1000]).unwrap();
-        assert_eq!(n, 1000);
+        learn_cache(&mut a, false, 0, 40000, 1460, Some(&[0; 4]));
+        let (id, n) = a.connect_fast_open(2, addresses(false, 40001).0, remote, &[7; 1000]).unwrap();
         let syn = packet(&mut a, 2);
         let mut reply = cache_reply(&syn, 940, Some(&[2; 8]));
         match mode {
-            0 => {
-                let ack = parse(&reply).header.acknowledgment.wrapping_add(1);
-                reply.1[8..12].copy_from_slice(&ack.to_be_bytes());
-            }
+            0 => { let ack = parse(&reply).header.acknowledgment.wrapping_add(1).to_be_bytes(); reply.1[8..12].copy_from_slice(&ack); }
             1 => reply.1[13] = wire::ACK,
             2 => reply.1[13] = wire::SYN,
-            _ => {
-                deliver(&mut a, 3, &cache_reply(&syn, 1460, None));
-                packet(&mut a, 3);
-                reply.1[13] = wire::ACK;
-                reply.1[4..8].copy_from_slice(&124u32.to_be_bytes());
-            }
+            _ => { deliver(&mut a, 3, &cache_reply(&syn, 1460, None)); packet(&mut a, 3); reply.1[13] = wire::ACK; reply.1[4..8].copy_from_slice(&124u32.to_be_bytes()); }
         }
         repair_cache_checksum(reply.0, &mut reply.1);
         deliver(&mut a, 4, &reply);
-        if mode < 2 {
-            assert_eq!(a.state(id).unwrap(), State::SynSent);
-        }
+        if mode < 2 { assert_eq!(a.state(id).unwrap(), State::SynSent); }
         drain(&mut a, 4);
-        let (l2, _) = addresses(false, 40002);
-        assert_eq!(a.connect_fast_open(5, l2, remote, &[7; 1000]).unwrap().1, 1000);
-        assert_eq!(
-            parse(&packet(&mut a, 5)).options.fast_open,
-            Some(wire::FastOpenCookie::new(&[0; 4]).unwrap())
-        );
+        assert_eq!((n, a.connect_fast_open(5, addresses(false, 40002).0, remote, &[7; 1000]).unwrap().1), (1000, 1000));
+        assert_eq!(parse(&packet(&mut a, 5)).options.fast_open, Some(cookie(&[0; 4])));
     }
-    // MSS-only learning neither creates nor extends credentials in either timebase.
-    for (scale, warm_cache, at_expiry, cookie) in [
-        (1, false, false, None),
-        (1, true, false, Some(&[1, 2][..])),
-        (1000, true, true, Some(&[][..])),
-        (1000, true, false, None),
-    ] {
+    for (scale, warm_c, at_exp, c) in [(1, false, false, None), (1, true, false, Some(&[1, 2][..])), (1000, true, true, Some(&[][..])), (1000, true, false, None)] {
         let (mut a, _) = tfo_endpoint(1, 1460, false, scale, false);
-        let lifetime = a.config.connection.timebase.ticks_from_us(crate::fast_open::LIFETIME_US);
-        let (local, remote) = addresses(false, 40000);
-        if warm_cache {
-            a.connect_fast_open(0, local, remote, &[]).unwrap();
-            let syn = packet(&mut a, 0);
-            deliver(&mut a, 1, &cache_reply(&syn, 1460, Some(&[0; 4])));
-            packet(&mut a, 1);
-        }
-        let expiry = lifetime + 1;
-        let now = if at_expiry { expiry } else { expiry - 1 };
-        let (l1, _) = addresses(false, 40001);
-        a.connect_fast_open(now - 1, l1, remote, &[]).unwrap();
-        let syn = packet(&mut a, now - 1);
-        deliver(&mut a, now, &cache_reply(&syn, 940, cookie));
-        packet(&mut a, now);
-        assert_eq!(a.has_fast_open_cookie(now, local.ip(), remote.ip()).unwrap(), warm_cache && !at_expiry);
-        assert!(!a.has_fast_open_cookie(expiry, local.ip(), remote.ip()).unwrap());
-        let (l2, _) = addresses(false, 40002);
-        assert_eq!(a.connect_fast_open(expiry, l2, remote, &[7; 1000]).unwrap().1, 0);
-        assert_eq!(parse(&packet(&mut a, expiry)).options.fast_open, Some(wire::FastOpenCookie::request()));
+        let expiry = a.config.connection.timebase.ticks_from_us(crate::fast_open::LIFETIME_US) + 1;
+        if warm_c { learn_cache(&mut a, false, 0, 40000, 1460, Some(&[0; 4])); }
+        let now = if at_exp { expiry } else { expiry - 1 };
+        learn_cache(&mut a, false, now - 1, 40001, 940, c);
+        assert_eq!((has_cookie(&a, now, local, remote), has_cookie(&a, expiry, local, remote)), (warm_c && !at_exp, false));
+        assert_eq!((a.connect_fast_open(expiry, addresses(false, 40002).0, remote, &[7; 1000]).unwrap().1, parse(&packet(&mut a, expiry)).options.fast_open), (0, Some(req_cookie())));
     }
 }
 
@@ -1151,375 +601,176 @@ fn fast_open_cache_learning_validation_and_mss_expiry() {
 fn fast_open_disabled_listener_and_ordinary_syn_data_fallback() {
     for (v6, service, seq) in [(false, false, 0u32), (true, true, u32::MAX)] {
         let (local, remote) = addresses(v6, 40000);
-        let valid = fo_opt(crate::fast_open::issue(&[2; 32], remote.ip(), local.ip(), 0).as_bytes());
+        let (ip, valid) = (ip_meta(local.ip(), remote.ip()), issued_fo(2, ip_meta(local.ip(), remote.ip()), 0));
         for (fo, recognized) in [
-            (valid.as_slice(), true),
-            (&[34, 2, 1, 1][..], true),
-            (&[][..], false),
-            (&[254, 4, 0xf9, 0x89][..], false),
-            (&[34, 3, 0, 1][..], false),
-            (&[34, 2, 34, 2][..], false),
+            (valid.as_slice(), true), (&[34, 2, 1, 1][..], true), (&[][..], false),
+            (&[254, 4, 0xf9, 0x89][..], false), (&[34, 3, 0, 1][..], false), (&[34, 2, 34, 2][..], false),
         ] {
-            let mut cfg = config(v6);
-            cfg.connection.sack = true;
-            cfg.connection.timestamps = true;
-            let mut b = Endpoint::new(cfg, [2; 32], 0, |_| true).unwrap();
-            let listener = b.listen(remote, 8).unwrap();
-            if service {
-                b.enable_fast_open().unwrap();
-            }
-            let ip = ip_meta(local.ip(), remote.ip());
-            let mut hdr = seg_hdr(
-                local.port(), remote.port(), seq, 0,
-                wire::SYN | if recognized { wire::FIN | wire::PSH | wire::URG } else { 0 },
-                8192,
-            );
+            let mut cfg = config(v6); (cfg.connection.sack, cfg.connection.timestamps) = (true, true);
+            let mut b = make_endpoint(cfg, 2, 0);
+            let l = b.listen(remote, 8).unwrap();
+            if service { b.enable_fast_open().unwrap(); }
+            let mut hdr = seg_hdr(local.port(), remote.port(), seq, 0, wire::SYN | if recognized { wire::FIN | wire::PSH | wire::URG } else { 0 }, 8192);
             hdr.urgent_pointer = if recognized { 3 } else { 0 };
             let mut raw = vec![2, 4, 2, 24, 3, 3, 2, 1, 4, 2, 1, 1, 8, 10, 0, 0, 0, 7, 0, 0, 0, 0, 1, 1];
             raw.extend_from_slice(fo);
             let syn = raw_option_packet(ip, hdr, &raw, b"abc");
             assert_eq!(parse(&syn).options.fast_open.is_some(), recognized);
             deliver(&mut b, 0, &syn);
-            assert!(b.accept(listener).is_err());
-            let mut bytes = [0; 2048];
-            let tx = b.poll_transmit(10, &mut bytes, 64).unwrap().packet.unwrap();
-            let child = tx.connection.unwrap();
-            let reply = wire::parse(tx.ip, &bytes[..tx.len]).unwrap();
-            let next = seq.wrapping_add(1);
-            assert_eq!(reply.header.acknowledgment, next);
-            assert!(reply.options.fast_open.is_none() && reply.options.sack_permitted);
+            let (pkt, child) = packet_conn(&mut b, 10);
+            let (child, reply, next) = (child.unwrap(), parse(&pkt), seq.wrapping_add(1));
             let (ts, echo) = reply.options.timestamps.unwrap();
-            assert_eq!(echo, 7);
-            assert_eq!(b.urgent_remaining(child).unwrap(), 0);
-            let ack = wire::Header {
-                sequence: next, acknowledgment: reply.header.sequence.wrapping_add(1),
-                flags: wire::ACK, urgent_pointer: 0, ..hdr
-            };
-            let mut ts_opt = [1, 1, 8, 10, 0, 0, 0, 8, 0, 0, 0, 0];
-            ts_opt[8..].copy_from_slice(&ts.to_be_bytes());
-            send_seg(&mut b, 20, ip, ack, &ts_opt, &[]);
-            assert_eq!(b.accept(listener).unwrap(), child);
-            assert_eq!(b.state(child).unwrap(), State::Established);
-            if recognized {
-                assert_eq!(b.read(child, &mut bytes), Err(Error::WouldBlock.into()));
-                send_seg(&mut b, 30, ip, ack, &ts_opt, b"abc");
-                assert_eq!(b.read(child, &mut bytes), Ok(3));
-                assert_eq!(&bytes[..3], b"abc");
-            } else {
-                assert_eq!(b.read(child, &mut bytes), Ok(3));
-                assert_eq!(&bytes[..3], b"abc");
-            }
+            assert_eq!((b.accept(l).is_err(), reply.header.acknowledgment, echo, b.urgent_remaining(child).unwrap(),
+                reply.options.fast_open.is_none(), reply.options.sack_permitted), (true, next, 7, 0, true, true));
+            let (ack, tso) = (wire::Header { sequence: next, acknowledgment: reply.header.sequence.wrapping_add(1), flags: wire::ACK, urgent_pointer: 0, ..hdr }, ts_opt(8, ts));
+            send_seg(&mut b, 20, ip, ack, &tso, &[]);
+            assert_eq!((b.accept(l).unwrap(), b.state(child).unwrap()), (child, State::Established));
+            if recognized { assert_eq!(b.read(child, &mut [0; 32]), Err(Error::WouldBlock.into())); send_seg(&mut b, 30, ip, ack, &tso, b"abc"); }
+            read_eq(&mut b, child, b"abc");
         }
     }
-    // Ordinary & FOEXP SYN text with reserved output and retransmission.
-    for (v6, reserved, opts, retx) in [
-        (false, false, &[][..], false),
-        (true, true, &[254, 4, 0xf9, 0x89][..], true),
-    ] {
-        let (local, remote) = addresses(v6, 40000);
-        let mut ep = Endpoint::new(EndpointConfig::default(), [2; 32], 0, |_| true).unwrap();
-        if reserved {
-            ep.enable_output_reservations().unwrap();
-        }
-        let listener = ep.listen(remote, 4).unwrap();
-        let ip = ip_meta(local.ip(), remote.ip());
-        let hdr = seg_hdr(local.port(), remote.port(), 0, 0, wire::SYN, 8192);
+    for (v6, reserved, opts, retx) in [(false, false, &[][..], false), (true, true, &[254, 4, 0xf9, 0x89][..], true)] {
+        let ((local, remote), mut ep) = (addresses(v6, 40000), make_endpoint(EndpointConfig::default(), 2, 0));
+        if reserved { ep.enable_output_reservations().unwrap(); }
+        let (l, ip, hdr) = (ep.listen(remote, 4).unwrap(), ip_meta(local.ip(), remote.ip()), seg_hdr(local.port(), remote.port(), 0, 0, wire::SYN, 8192));
         send_seg(&mut ep, 0, ip, hdr, opts, b"0123456789");
-        let mut bytes = [0; 2048];
-        let tx = if reserved {
-            let (out, att) = ep.poll_reserved_transmit(1, &mut bytes, 64).unwrap();
-            let orig = bytes[..out.packet.unwrap().len].to_vec();
-            assert!(ep.reject_unsubmitted(att.unwrap()).unwrap());
-            let (out, att) = ep.poll_reserved_transmit(1, &mut bytes, 64).unwrap();
-            let tx = out.packet.unwrap();
-            assert_eq!(&bytes[..tx.len], orig.as_slice());
-            ep.accept_transmit(1, att.unwrap()).unwrap();
-            tx
-        } else {
-            ep.poll_transmit(1, &mut bytes, 64).unwrap().packet.unwrap()
-        };
-        let child = tx.connection.unwrap();
-        let reply = wire::parse(tx.ip, &bytes[..tx.len]).unwrap();
+        let (pkt, child) = if reserved { res_reject_retry(&mut ep, 1, None, 1) } else { packet_conn(&mut ep, 1) };
+        let (child, reply) = (child.unwrap(), parse(&pkt));
+        let (ack, body) = (wire::Header { sequence: 1, acknowledgment: reply.header.sequence.wrapping_add(1), flags: wire::ACK, ..hdr }, if retx { &b"XXXXXXXXXX"[..] } else { &b""[..] });
         assert_eq!(reply.header.acknowledgment, 1);
-        let ack = wire::Header {
-            sequence: 1, acknowledgment: reply.header.sequence.wrapping_add(1), flags: wire::ACK, ..hdr
-        };
-        let body = if retx { &b"XXXXXXXXXX"[..] } else { &b""[..] };
         send_seg(&mut ep, 2, ip, ack, &[], body);
-        assert_eq!(ep.accept(listener).unwrap(), child);
+        assert_eq!(ep.accept(l).unwrap(), child);
         send_seg(&mut ep, 3, ip, ack, &[], body);
-        assert_eq!(ep.read(child, &mut bytes), Ok(10));
-        assert_eq!(&bytes[..10], b"0123456789");
+        read_eq(&mut ep, child, b"0123456789");
     }
 }
 
 #[test]
 fn clear_client_cache_and_reserved_or_local_deadlines_preserve_state() {
-    // Clearing cache preserves reserved open, server keys, and live streams; cold clear stays off.
     for v6 in [false, true] {
-        let mut cold = endpoint(1, v6);
-        let b0 = cold.buffer_bytes();
+        let mut cold = endpoint(1, v6); let b0 = cold.buffer_bytes();
         crate::allocation_tests::fail_after(0, || cold.clear_fast_open_client_cache());
         assert_eq!(cold.buffer_bytes(), b0);
-
-        let (mut a, mut b, listener) = warm(v6);
+        let ((mut a, mut b, l), (local, remote)) = (warm(v6), addresses(v6, 40001));
         a.enable_output_reservations().unwrap();
-        let (local, remote) = addresses(v6, 40001);
         let (client, _) = a.connect_fast_open(100, local, remote, b"held").unwrap();
-        let mut bytes = [0; 2048];
-        let (out, att) = a.poll_reserved_transmit(100, &mut bytes, 64).unwrap();
-        let tx = out.packet.unwrap();
-        let syn = (tx.ip, bytes[..tx.len].to_vec());
-        let budget = a.buffer_bytes();
+        let ((syn, _, att), budget) = (res_poll(&mut a, 100, None), a.buffer_bytes());
         crate::allocation_tests::fail_after(0, || a.clear_fast_open_client_cache());
-        assert_eq!(a.buffer_bytes(), budget);
-        assert!(!a.has_fast_open_cookie(100, local.ip(), remote.ip()).unwrap());
-        assert!(a.is_output_reserved(client));
-        assert!(a.accept_transmit(110, att.unwrap()).unwrap());
-        b.clear_fast_open_client_cache();
-        deliver(&mut b, 120, &syn);
-        let child = b.accept(listener).unwrap();
-        deliver(&mut a, 140, &packet(&mut b, 130));
-        assert!(a.has_fast_open_cookie(140, local.ip(), remote.ip()).unwrap());
+        assert_eq!((a.buffer_bytes(), has_cookie(&a, 100, local, remote), a.is_output_reserved(client)), (budget, false, true));
+        assert!(a.accept_transmit(110, att).unwrap());
+        b.clear_fast_open_client_cache(); deliver(&mut b, 120, &syn);
+        let child = b.accept(l).unwrap();
+        xfer(&mut b, &mut a, 130, 140);
+        assert!(has_cookie(&a, 140, local, remote));
         deliver(&mut b, 160, &emit(&mut a, 140, client, true));
-        a.clear_fast_open_client_cache();
-        assert_eq!(b.read(child, &mut bytes).unwrap(), 4);
-        assert_eq!(&bytes[..4], b"held");
-        let (l2, _) = addresses(v6, 40002);
-        assert_eq!(a.connect_fast_open(190, l2, remote, b"new").unwrap().1, 0);
+        a.clear_fast_open_client_cache(); read_eq(&mut b, child, b"held");
+        assert_eq!(a.connect_fast_open(190, addresses(v6, 40002).0, remote, b"new").unwrap().1, 0);
     }
-    // Reserved SYN timeout and local application deadlines keep Fast Open enabled.
-    let (mut a, _, _) = warm(false);
+    let ((mut a, _, _), (local, remote)) = (warm(false), addresses(false, 40001));
     a.enable_output_reservations().unwrap();
-    let (local, remote) = addresses(false, 40001);
     let (id, _) = a.connect_fast_open(100, local, remote, b"hello").unwrap();
-    let mut bytes = [0; 2048];
-    let (_, att) = a.poll_reserved_transmit_for(100, id, &mut bytes, 16).unwrap();
-    assert!(a.reject_unsubmitted(att.unwrap()).unwrap());
+    let (_, _, att) = res_poll(&mut a, 100, Some(id));
+    assert!(a.reject_unsubmitted(att).unwrap());
     a.on_timeout(2_000_000, 64).unwrap();
-    let (_, retry) = a.poll_reserved_transmit_for(2_000_000, id, &mut bytes, 16).unwrap();
-    assert!(a.accept_transmit(3_000_000, retry.unwrap()).unwrap());
-    let dl = a.next_deadline().unwrap();
-    a.on_timeout(dl, 64).unwrap();
+    let (_, _, retry) = res_poll(&mut a, 2_000_000, Some(id));
+    assert!(a.accept_transmit(3_000_000, retry).unwrap());
+    let dl = fire_timeout(&mut a);
     assert!(a.can_defer_fast_open(dl, local.ip(), remote).unwrap());
     for scale in [1, 1000] {
         let (mut a, _) = tfo_endpoint(1, 1460, false, scale, false);
-        let tb = a.config.connection.timebase;
-        let (l0, remote) = addresses(false, 40000);
-        a.connect_fast_open(0, l0, remote, &[]).unwrap();
-        let syn = packet(&mut a, 0);
-        deliver(&mut a, 1, &cache_reply(&syn, 536, Some(&[7; 8])));
-        packet(&mut a, 1);
-        let (l1, _) = addresses(false, 40001);
-        let (id, _) = a.connect_fast_open(2, l1, remote, b"hello").unwrap();
-        a.set_application_timeout(id, Some(100_000)).unwrap();
-        packet(&mut a, 2);
-        let now = 2 + tb.ticks_from_us(2_000_000);
+        learn_cache(&mut a, false, 0, 40000, 536, Some(&[7; 8]));
+        let (id, _) = a.connect_fast_open(2, addresses(false, 40001).0, remote, b"hello").unwrap();
+        a.set_application_timeout(id, Some(100_000)).unwrap(); packet(&mut a, 2);
+        let now = 2 + a.config.connection.timebase.ticks_from_us(2_000_000);
         a.on_timeout(now, 64).unwrap();
-        assert_eq!(a.state(id).unwrap(), State::Closed);
-        let (l2, _) = addresses(false, 40002);
-        assert_eq!(a.connect_fast_open(now, l2, remote, b"retry").unwrap().1, 5);
+        assert_eq!((a.state(id).unwrap(), a.connect_fast_open(now, addresses(false, 40002).0, remote, b"retry").unwrap().1), (State::Closed, 5));
     }
 }
 
-// --- Folded from fast_open_cookie_timeout_tests.rs ---
 #[test]
 fn cookie_request_timeout_icmp_and_local_failures_keep_fast_open() {
     let initial = [0x55; 10_000];
-    // Timeout / returned_cookie / family / timebase / reserved orthogonal sweep.
-    for (v6, scale, reserved, timeout, returned_cookie) in [
-        (false, 1, false, true, true),
-        (true, 1000, true, true, false),
-        (true, 1, true, false, true),
-        (false, 1000, false, false, false),
-    ] {
-        let (mut a, _) = tfo_endpoint(1, 1460, false, scale, reserved);
-        let (local, remote) = addresses(v6, 40000);
+    for (v6, scale, res, timeout, ret_c) in [(false, 1, false, true, true), (true, 1000, true, true, false), (true, 1, true, false, true), (false, 1000, false, false, false)] {
+        let ((mut a, _), (local, remote)) = (tfo_endpoint(1, 1460, false, scale, res), addresses(v6, 40000));
         let (id, n) = a.connect_fast_open(0, local, remote, &[]).unwrap();
-        assert_eq!(n, 0);
-        let syn = emit(&mut a, 0, id, reserved);
-        assert_eq!(parse(&syn).options.fast_open, Some(wire::FastOpenCookie::request()));
-        let dl = a.next_deadline().unwrap();
-        assert_eq!(dl, 1_000_000 * scale);
-        let hs_at = if timeout {
-            a.on_timeout(dl, 64).unwrap();
-            let retry = emit(&mut a, dl, id, reserved);
-            assert!(parse(&retry).options.fast_open.is_none() && parse(&retry).payload.is_empty());
-            dl + 10_000 * scale
-        } else {
-            10_000 * scale
-        };
-        let cookie = returned_cookie.then_some(&[0xaa, 0xaa, 0xbb, 0xbb, 0xcc, 0xcc][..]);
-        deliver(&mut a, hs_at, &cache_reply(&syn, 1240, cookie));
-        emit(&mut a, hs_at, id, reserved);
-        assert_eq!(a.has_fast_open_cookie(hs_at, local.ip(), remote.ip()).unwrap(), returned_cookie);
-        let learned = if !returned_cookie { 0 } else if v6 { 1180 } else { 1200 };
-        let (l1, _) = addresses(v6, 40001);
-        let next_at = hs_at + 70_000 * scale;
-        let (nid, nn) = a.connect_fast_open(next_at, l1, remote, &initial).unwrap();
-        assert_eq!(nn, learned);
-        assert!(parse(&emit(&mut a, next_at, nid, reserved)).options.fast_open.is_some());
+        let (syn, dl) = (emit(&mut a, 0, id, res), a.next_deadline().unwrap());
+        assert_eq!((n, parse(&syn).options.fast_open, dl), (0, Some(req_cookie()), 1_000_000 * scale));
+        let hs = if timeout {
+            a.on_timeout(dl, 64).unwrap(); let r = emit(&mut a, dl, id, res);
+            assert!(parse(&r).options.fast_open.is_none() && parse(&r).payload.is_empty()); dl + 10_000 * scale
+        } else { 10_000 * scale };
+        deliver(&mut a, hs, &cache_reply(&syn, 1240, ret_c.then_some(&[0xaa, 0xaa, 0xbb, 0xbb, 0xcc, 0xcc][..]))); emit(&mut a, hs, id, res);
+        let (next_at, learned) = (hs + 70_000 * scale, if !ret_c { 0 } else if v6 { 1180 } else { 1200 });
+        let (had, (nid, nn)) = (has_cookie(&a, hs, local, remote), a.connect_fast_open(next_at, addresses(v6, 40001).0, remote, &initial).unwrap());
+        assert_eq!((had, nn, parse(&emit(&mut a, next_at, nid, res)).options.fast_open.is_some()), (ret_c, learned, true));
     }
-    // Fallback trace with real server + spurious late original SYN-ACK + partial/full/0 acked SYN data.
-    for (v6, reserved) in [(false, false), (true, true)] {
-        let (mut a, opts) = tfo_endpoint(1, 1460, false, 1, reserved);
-        let mut b = endpoint(2, v6);
-        b.enable_fast_open().unwrap();
-        let (local, remote) = addresses(v6, 40000);
-        let listener = tfo_listener(&mut b, remote, 4);
+    for (v6, res) in [(false, false), (true, true)] {
+        let ((mut a, opts), mut b, (local, remote)) = (tfo_endpoint(1, 1460, false, 1, res), endpoint(2, v6), addresses(v6, 40000));
+        b.enable_fast_open().unwrap(); let l = tfo_listener(&mut b, remote, 4);
         let (id, _) = a.connect_fast_open(0, local, remote, &[]).unwrap();
-        let orig = emit(&mut a, 0, id, reserved);
-        let timeout = a.next_deadline().unwrap();
-        a.on_timeout(timeout, 64).unwrap();
-        let retry = emit(&mut a, timeout, id, reserved);
-        deliver(&mut b, timeout + 1, &retry);
-        let reply = packet(&mut b, timeout + 2);
-        assert!(parse(&reply).options.fast_open.is_none());
-        deliver(&mut a, timeout + 3, &reply);
-        deliver(&mut b, timeout + 4, &emit(&mut a, timeout + 3, id, reserved));
-        let child = b.accept(listener).unwrap();
-        a.write(id, b"fallback").unwrap();
-        deliver(&mut b, timeout + 6, &emit(&mut a, timeout + 5, id, reserved));
-        let mut buf = [0; 16];
-        assert_eq!(b.read(child, &mut buf), Ok(8));
-        deliver(&mut a, timeout + 7, &cache_reply(&orig, 940, Some(&[9; 8])));
-        assert!(!a.has_fast_open_cookie(timeout + 7, local.ip(), remote.ip()).unwrap());
-        // Supplied-cookie partial/zero/full SYN-ACK after timeout keeps Fast Open.
+        let (orig, t) = (emit(&mut a, 0, id, res), fire_timeout(&mut a));
+        deliver(&mut b, t + 1, &emit(&mut a, t, id, res));
+        assert!(parse(&xfer(&mut b, &mut a, t + 2, t + 3)).options.fast_open.is_none());
+        deliver(&mut b, t + 4, &emit(&mut a, t + 3, id, res)); let child = b.accept(l).unwrap();
+        a.write(id, b"fallback").unwrap(); deliver(&mut b, t + 6, &emit(&mut a, t + 5, id, res)); read_eq(&mut b, child, b"fallback");
+        deliver(&mut a, t + 7, &cache_reply(&orig, 940, Some(&[9; 8]))); assert!(!has_cookie(&a, t + 7, local, remote));
         for acked in [0u32, 2, 5] {
-            let (mut c, _) = tfo_endpoint(1, 1460, false, 1, reserved);
-            let (id, n) = c.connect_fast_open_with_server_cookie(
-                0, local, remote, b"hello", opts, Some(wire::FastOpenCookie::new(&[7; 8]).unwrap()),
-            ).unwrap();
-            assert_eq!(n, 5);
-            let syn = emit(&mut c, 0, id, reserved);
-            let dl = c.next_deadline().unwrap();
-            c.on_timeout(dl, 64).unwrap();
-            let _ = emit(&mut c, dl, id, reserved);
+            let (mut c, _) = tfo_endpoint(1, 1460, false, 1, res);
+            let (id, n) = c.connect_fast_open_with_server_cookie(0, local, remote, b"hello", opts, Some(cookie(&[7; 8]))).unwrap();
+            let (syn, dl) = (emit(&mut c, 0, id, res), fire_timeout(&mut c)); emit(&mut c, dl, id, res);
             deliver(&mut c, dl + 1, &cache_reply_ack(&syn, 940, Some(&[9; 8]), Some(acked)));
-            assert_eq!(c.acknowledged(id), Ok(u64::from(acked)));
-            assert!(c.has_fast_open_cookie(dl + 1, local.ip(), remote.ip()).unwrap());
+            assert_eq!((n, c.acknowledged(id), has_cookie(&c, dl + 1, local, remote)), (5, Ok(u64::from(acked)), true));
         }
     }
-    // ICMP, retry limit, local output failures, and backpressured reserved retry.
     for cause in 0..4 {
-        let (mut a, _) = tfo_endpoint(1, 1460, false, 1, true);
-        let (local, remote) = addresses(cause % 2 == 1, 40000);
+        let ((mut a, _), (local, remote)) = (tfo_endpoint(1, 1460, false, 1, true), addresses(cause % 2 == 1, 40000));
         let (id, _) = a.connect_fast_open(0, local, remote, &[]).unwrap();
-        if cause == 2 {
-            a.set_handshake_retransmission_limit(id, core::num::NonZeroU8::new(1)).unwrap();
-        }
-        let mut tiny = [0xa5; 1];
-        assert!(a.poll_reserved_transmit_for(0, id, &mut tiny, 64).is_err());
-        let syn = emit(&mut a, 0, id, true);
-        let seq = parse(&syn).header.sequence;
+        if cause == 2 { a.set_handshake_retransmission_limit(id, core::num::NonZeroU8::new(1)).unwrap(); }
+        assert!(a.poll_reserved_transmit_for(0, id, &mut [0xa5; 1], 64).is_err());
+        let seq = parse(&emit(&mut a, 0, id, true)).header.sequence;
         let now = match cause {
-            1 => {
-                assert!(a.network_error(1, Tuple { local, remote }, seq, NetworkError::SoftUnreachable).unwrap());
-                1
-            }
+            1 => { assert!(a.network_error(1, Tuple { local, remote }, seq, NetworkError::SoftUnreachable).unwrap()); 1 }
             _ => {
-                let first = a.next_deadline().unwrap();
-                a.on_timeout(first, 64).unwrap();
-                let mut bytes = [0; 2048];
-                let (_, tok) = a.poll_reserved_transmit_for(first, id, &mut bytes, 16).unwrap();
-                let tok = tok.unwrap();
-                if cause == 0 {
-                    // Held retry under local backpressure, then second RTO.
-                    a.on_timeout(4_000_000, 64).unwrap();
-                    assert!(a.accept_transmit(4_000_000, tok).unwrap());
-                    let second = a.next_deadline().unwrap();
-                    assert_eq!(second, 6_000_000);
-                    a.on_timeout(second, 64).unwrap();
-                    second
-                } else {
-                    a.accept_transmit(first, tok).unwrap();
-                    if cause == 3 {
-                        assert!(a.network_error(first + 1, Tuple { local, remote }, seq, NetworkError::SoftUnreachable).unwrap());
-                        first + 1
-                    } else {
-                        let second = a.next_deadline().unwrap();
-                        a.on_timeout(second, 64).unwrap();
-                        assert_eq!(a.state(id).unwrap(), State::Closed);
-                        second
-                    }
+                let first = fire_timeout(&mut a); let (_, _, tok) = res_poll(&mut a, first, Some(id));
+                match cause {
+                    0 => { a.on_timeout(4_000_000, 64).unwrap(); assert!(a.accept_transmit(4_000_000, tok).unwrap()); let s = fire_timeout(&mut a); assert_eq!(s, 6_000_000); s }
+                    3 => { a.accept_transmit(first, tok).unwrap(); assert!(a.network_error(first + 1, Tuple { local, remote }, seq, NetworkError::SoftUnreachable).unwrap()); first + 1 }
+                    _ => { a.accept_transmit(first, tok).unwrap(); let s = fire_timeout(&mut a); assert_eq!(a.state(id).unwrap(), State::Closed); s }
                 }
             }
         };
-        assert!(a.can_defer_scoped_fast_open(
-            now, local.ip(), remote, None, Some(wire::FastOpenCookie::request()), FastOpenClientPolicy::RequireCookie,
-        ).unwrap());
+        assert!(a.can_defer_scoped_fast_open(now, local.ip(), remote, None, Some(req_cookie()), FastOpenClientPolicy::RequireCookie).unwrap());
     }
 }
 
-// --- Folded from fast_open_active_options_tests.rs ---
 #[test]
 fn fast_open_active_options_validation_bounds_and_mtu_reduction() {
+    let expected: Vec<u8> = (0..2000).map(|n| (n % 251) as u8).collect();
     for v6 in [false, true] {
         let mut cfg = tfo_endpoint(3, 1460, false, 1, false).0.config.clone();
-        cfg.connection.user_mss = Some(400);
-        cfg.connection.pmtud = Some(PmtudConfig::new(1500));
-        let mut ep = Endpoint::new(cfg.clone(), [3; 32], 0, |_| true).unwrap();
+        (cfg.connection.user_mss, cfg.connection.pmtud) = (Some(400), Some(PmtudConfig::new(1500)));
+        let (dfl, mut ep, (local, remote)) = (ActiveOpenOptions::from(&cfg.connection), make_endpoint(cfg, 3, 0), addresses(v6, 49000));
         ep.enable_fast_open().unwrap();
-        let (local, remote) = addresses(v6, 49000);
-        let defaults = ActiveOpenOptions::from(&cfg.connection);
-        for invalid in [
-            ActiveOpenOptions { user_mss: Some(0), ..defaults },
-            ActiveOpenOptions { send_capacity: 0, ..defaults },
-            ActiveOpenOptions { receive_capacity: 0, ..defaults },
-        ] {
-            assert_eq!(
-                ep.connect_fast_open_with_server_cookie(100, local, remote, b"x", invalid, None),
-                Err(EndpointError::Connection(Error::InvalidArgument))
-            );
-            assert_eq!(
-                ep.connect_with_options(100, local, remote, invalid),
-                Err(EndpointError::Connection(Error::InvalidArgument))
-            );
+        for inv in [ActiveOpenOptions { user_mss: Some(0), ..dfl }, ActiveOpenOptions { send_capacity: 0, ..dfl }, ActiveOpenOptions { receive_capacity: 0, ..dfl }] {
+            assert_eq!((ep.connect_fast_open_with_server_cookie(100, local, remote, b"x", inv, None), ep.connect_with_options(100, local, remote, inv)),
+                (Err(Error::InvalidArgument.into()), Err(Error::InvalidArgument.into())));
         }
-        // Failed opens did not advance endpoint clock; legacy open keeps default user_mss=400.
         let (id, _) = ep.connect_fast_open(0, local, remote, b"x").unwrap();
-        assert_eq!(ep.transport_info(id).unwrap().advertised_mss, 400);
-        let syn = packet(&mut ep, 0);
-        deliver(&mut ep, 1, &cache_reply(&syn, 1460, Some(&[0xab, 0xcd, 0x12, 0x34])));
-        packet(&mut ep, 1);
-        // Per-open user_mss bounds SYN data & owns its copy without overwriting cached peer MSS.
-        let (l1, _) = addresses(v6, 49001);
-        let expected: Vec<u8> = (0..2000).map(|n| (n % 251) as u8).collect();
+        let syn = packet(&mut ep, 0); deliver(&mut ep, 1, &cache_reply(&syn, 1460, Some(&[0xab, 0xcd, 0x12, 0x34]))); packet(&mut ep, 1);
         let mut src = expected.clone();
-        let (id, n) = ep.connect_fast_open_with_server_cookie(
-            2, l1, remote, &src, ActiveOpenOptions { user_mss: Some(1040), ..defaults }, None,
-        ).unwrap();
-        assert_eq!(n, 1000);
-        src.fill(0);
-        let syn = packet(&mut ep, 2);
-        assert_eq!(parse(&syn).payload, &expected[..1000]);
-        deliver(&mut ep, 3, &cache_reply(&syn, 1340, None));
-        packet(&mut ep, 3);
-        assert_eq!(ep.transport_info(id).unwrap().advertised_mss, 1040);
-        let (l2, _) = addresses(v6, 49002);
-        let (_, n2) = ep.connect_fast_open_with_server_cookie(
-            4, l2, remote, &expected, ActiveOpenOptions { user_mss: None, ..defaults }, None,
-        ).unwrap();
-        assert_eq!(n2, 1300);
-        let _ = packet(&mut ep, 4);
-        // Later first-hop MTU reduction retains owned tail for post-handshake transmission.
-        let (l3, _) = addresses(v6, 49003);
-        let (id, acc) = ep.connect_fast_open_with_server_cookie(
-            5, l3, remote, &expected, ActiveOpenOptions { user_mss: Some(1440), ..defaults }, None,
-        ).unwrap();
-        assert_eq!(acc, 1300);
+        let (id1, n) = ep.connect_fast_open_with_server_cookie(2, addresses(v6, 49001).0, remote, &src, ActiveOpenOptions { user_mss: Some(1040), ..dfl }, None).unwrap();
+        src.fill(0); let syn = packet(&mut ep, 2);
+        assert_eq!((ep.transport_info(id).unwrap().advertised_mss, n, parse(&syn).payload), (400, 1000, &expected[..1000]));
+        deliver(&mut ep, 3, &cache_reply(&syn, 1340, None)); packet(&mut ep, 3);
+        let n2 = ep.connect_fast_open_with_server_cookie(4, addresses(v6, 49002).0, remote, &expected, ActiveOpenOptions { user_mss: None, ..dfl }, None).unwrap().1;
+        packet(&mut ep, 4);
+        let (id2, acc) = ep.connect_fast_open_with_server_cookie(5, addresses(v6, 49003).0, remote, &expected, ActiveOpenOptions { user_mss: Some(1440), ..dfl }, None).unwrap();
         let mtu = if v6 { 1280 } else { 800 };
-        ep.set_first_hop_mtu(6, id, mtu).unwrap();
-        let syn = packet(&mut ep, 6);
-        let sent = parse(&syn).payload.len();
-        assert!(sent > 0 && sent < acc);
-        assert!(syn.1.len() + if v6 { 40 } else { 20 } <= mtu as usize);
+        ep.set_first_hop_mtu(6, id2, mtu).unwrap(); let syn = packet(&mut ep, 6); let sent = parse(&syn).payload.len();
+        assert!(ep.transport_info(id1).unwrap().advertised_mss == 1040 && n2 == 1300 && acc == 1300 && sent > 0 && sent < acc && syn.1.len() + if v6 { 40 } else { 20 } <= mtu as usize);
         deliver(&mut ep, 7, &cache_reply(&syn, 1460, None));
-        let mut tail = Vec::new();
-        let mut buf = [0; 2048];
-        while let Some(tx) = ep.poll_transmit(7, &mut buf, 16).unwrap().packet {
-            tail.extend_from_slice(wire::parse(tx.ip, &buf[..tx.len]).unwrap().payload);
-        }
+        let (mut tail, mut buf) = (Vec::new(), [0; 2048]);
+        while let Some(tx) = ep.poll_transmit(7, &mut buf, 16).unwrap().packet { tail.extend_from_slice(wire::parse(tx.ip, &buf[..tx.len]).unwrap().payload); }
         assert_eq!(tail, expected[sent..acc]);
     }
 }
@@ -1529,188 +780,82 @@ fn fast_open_active_options_validation_bounds_and_mtu_reduction() {
 fn packet_test_timestamp_default_controls_active_passive_and_time_wait_reuse() {
     for v6 in [false, true] {
         let (mut client, _) = tfo_endpoint(3, 1460, true, 1, false);
-        let mut cfg = client.config.clone();
-        cfg.reuse_time_wait = true;
-        let mut server = Endpoint::new(cfg, [4; 32], 0, |_| true).unwrap();
-        let (local, remote) = addresses(v6, 49200);
-        let listener = server.listen(remote, 8).unwrap();
-        // Active: toggling timestamp default keeps established TS & cached MSS.
+        let mut cfg = client.config.clone(); cfg.reuse_time_wait = true;
+        let (mut server, (local, remote)) = (make_endpoint(cfg, 4, 0), addresses(v6, 49200));
+        let l = server.listen(remote, 8).unwrap();
         let (old, _) = client.connect_fast_open(0, local, remote, b"").unwrap();
-        let syn = packet(&mut client, 0);
-        let tsval = parse(&syn).options.timestamps.unwrap().0;
-        let mut opts = vec![2, 4, (940u16 >> 8) as u8, 940u16 as u8, 34, 6, 0xab, 0xcd, 0x12, 0x34, 1, 1, 8, 10];
-        opts.extend_from_slice(&2000u32.to_be_bytes());
-        opts.extend_from_slice(&tsval.to_be_bytes());
-        let syn_hdr = parse(&syn).header;
-        let reply = raw_option_packet(
-            ip_meta(remote.ip(), local.ip()),
-            seg_hdr(remote.port(), local.port(), 123, syn_hdr.sequence.wrapping_add(1), wire::SYN | wire::ACK, 8192),
-            &opts,
-            &[],
-        );
-        deliver(&mut client, 1000, &reply);
+        let syn = packet(&mut client, 0); let (sh, tsval) = (parse(&syn).header, parse(&syn).options.timestamps.unwrap().0);
+        let mut opts = vec![2, 4, (940u16 >> 8) as u8, 940u16 as u8, 34, 6, 0xab, 0xcd, 0x12, 0x34]; opts.extend_from_slice(&ts_opt(2000, tsval));
+        deliver(&mut client, 1000, &raw_option_packet(ip_meta(remote.ip(), local.ip()), seg_hdr(remote.port(), local.port(), 123, sh.sequence.wrapping_add(1), wire::SYN | wire::ACK, 8192), &opts, &[]));
         assert!(parse(&packet(&mut client, 1000)).options.timestamps.is_some());
-        client.packet_test_timestamp_default(false);
-        client.write(old, b"old").unwrap();
-        assert!(parse(&packet(&mut client, 1001)).options.timestamps.is_some());
-        let (l2, _) = addresses(v6, 49201);
-        assert_eq!(client.connect_fast_open(1002, l2, remote, &[7; 2000]).unwrap().1, 900);
-        assert!(parse(&packet(&mut client, 1002)).options.timestamps.is_none());
-        client.packet_test_timestamp_default(true);
-        // Passive + TIME-WAIT reuse follows current timestamp default.
-        let (l3, _) = addresses(v6, 49300);
-        server.packet_test_timestamp_default(false);
-        let _ = client.connect(1003, l3, remote).unwrap();
-        let syn = packet(&mut client, 1003);
-        deliver(&mut server, 1004, &syn);
+        client.packet_test_timestamp_default(false); client.write(old, b"old").unwrap();
+        assert_eq!((parse(&packet(&mut client, 1001)).options.timestamps.is_some(), client.connect_fast_open(1002, addresses(v6, 49201).0, remote, &[7; 2000]).unwrap().1, parse(&packet(&mut client, 1002)).options.timestamps.is_none()), (true, 900, true));
+        client.packet_test_timestamp_default(true); server.packet_test_timestamp_default(false);
+        client.connect(1003, addresses(v6, 49300).0, remote).unwrap(); xfer(&mut client, &mut server, 1003, 1004);
         assert!(parse(&packet(&mut server, 1004)).options.timestamps.is_none());
         server.packet_test_timestamp_default(true);
-        let (l4, _) = addresses(v6, 49400);
-        let cid = client.connect(1005, l4, remote).unwrap();
-        let first_syn = packet(&mut client, 1005);
+        let l4 = addresses(v6, 49400).0; let cid = client.connect(1005, l4, remote).unwrap();
+        let first_syn = xfer(&mut client, &mut server, 1005, 1010);
+        xfer(&mut server, &mut client, 1010, 1020); xfer(&mut client, &mut server, 1020, 1030);
+        let child = server.accept(l).unwrap();
+        server.shutdown(child).unwrap(); xfer(&mut server, &mut client, 1100, 1100); xfer(&mut client, &mut server, 1100, 1110);
+        client.shutdown(cid).unwrap(); xfer(&mut client, &mut server, 1200, 1200); xfer(&mut server, &mut client, 1200, 1210);
+        assert_eq!(server.state(child), Ok(State::TimeWait)); server.release(child).unwrap();
         let first = parse(&first_syn);
-        deliver(&mut server, 1010, &first_syn);
-        deliver(&mut client, 1020, &packet(&mut server, 1010));
-        deliver(&mut server, 1030, &packet(&mut client, 1020));
-        let child = server.accept(listener).unwrap();
-        server.shutdown(child).unwrap();
-        deliver(&mut client, 1100, &packet(&mut server, 1100));
-        deliver(&mut server, 1110, &packet(&mut client, 1100));
-        client.shutdown(cid).unwrap();
-        deliver(&mut server, 1200, &packet(&mut client, 1200));
-        deliver(&mut client, 1210, &packet(&mut server, 1200));
-        assert_eq!(server.state(child), Ok(State::TimeWait));
-        server.release(child).unwrap();
-        let mut ts_opts = vec![1, 1, 8, 10];
-        ts_opts.extend_from_slice(&first.options.timestamps.unwrap().0.wrapping_add(1000).to_be_bytes());
-        ts_opts.extend_from_slice(&0u32.to_be_bytes());
-        let reuse = raw_option_packet(
-            first_syn.0,
-            seg_hdr(l4.port(), remote.port(), first.header.sequence, 0, wire::SYN, 8192),
-            &ts_opts,
-            &[],
-        );
-        server.packet_test_timestamp_default(false);
-        deliver(&mut server, 1300, &reuse);
-        assert_eq!(server.time_wait_connections(), 1);
-        assert_eq!(parse(&packet(&mut server, 1300)).header.flags, wire::ACK);
-        server.packet_test_timestamp_default(true);
-        deliver(&mut server, 1301, &reuse);
-        assert_eq!(server.time_wait_connections(), 0);
-        assert!(parse(&packet(&mut server, 1301)).options.timestamps.is_some());
+        let reuse = raw_option_packet(first_syn.0, seg_hdr(l4.port(), remote.port(), first.header.sequence, 0, wire::SYN, 8192), &ts_opt(first.options.timestamps.unwrap().0.wrapping_add(1000), 0), &[]);
+        server.packet_test_timestamp_default(false); deliver(&mut server, 1300, &reuse);
+        assert_eq!((server.time_wait_connections(), parse(&packet(&mut server, 1300)).header.flags), (1, wire::ACK));
+        server.packet_test_timestamp_default(true); deliver(&mut server, 1301, &reuse);
+        assert_eq!((server.time_wait_connections(), parse(&packet(&mut server, 1301)).options.timestamps.is_some()), (0, true));
     }
 }
 
-// --- Folded from fast_open_empty_syn_tests.rs ---
 #[test]
 fn fast_open_empty_syn_authorization_quota_terminal_and_listener_close() {
-    for v6 in [false, true] {
-        for early_response in [false, true] {
-            let (mut ep, listener, ip, hdr) = early_server(v6, early_response, true);
-            let opts = fo_opt(crate::fast_open::issue(&[2; 32], ip.destination, ip.source, 0).as_bytes());
-            send_seg(&mut ep, 0, ip, hdr, &opts, &[]);
-            let child = ep.accept(listener).unwrap();
-            assert_eq!(ep.state(child).unwrap(), State::SynReceived);
-            assert_eq!(ep.readable_bytes(child).unwrap(), 0);
-            let synack = packet(&mut ep, 1);
-            assert_eq!(parse(&synack).header.acknowledgment, 101);
-            assert!(!ep.transport_info(child).unwrap().syn_data_fully_acked);
-            assert_eq!(ep.write(child, &[9; 100]).unwrap(), 100);
-            if early_response {
-                assert_eq!(parse(&packet(&mut ep, 2)).payload, &[9; 100]);
-            } else {
-                assert!(ep.poll_transmit(2, &mut [0; 2048], 32).unwrap().packet.is_none());
-            }
-            // Duplicate SYN & second client respect quota until final ACK.
-            send_seg(&mut ep, 2, ip, hdr, &opts, &[]);
-            let _ = packet(&mut ep, 2);
-            send_seg(&mut ep, 3, ip, wire::Header { source_port: 40002, ..hdr }, &opts, &[]);
-            let _ = packet(&mut ep, 3);
-            assert!(ep.accept(listener).is_err());
-            send_seg(
-                &mut ep, 4, ip,
-                wire::Header {
-                    sequence: 101, acknowledgment: parse(&synack).header.sequence.wrapping_add(1),
-                    flags: wire::ACK | wire::PSH, ..hdr
-                },
-                &[], b"peer",
-            );
-            assert_eq!(ep.state(child).unwrap(), State::Established);
-            let mut buf = [0; 16];
-            assert_eq!(ep.read(child, &mut buf).unwrap(), 4);
-            send_seg(&mut ep, 5, ip, wire::Header { source_port: 40003, ..hdr }, &opts, &[]);
-            assert_ne!(ep.accept(listener).unwrap(), child);
-        }
+    for (v6, er) in [(false, false), (false, true), (true, false), (true, true)] {
+        let (mut ep, l, ip, hdr) = early_server(v6, er, true); let opts = issued_fo(2, ip, 0);
+        send_seg(&mut ep, 0, ip, hdr, &opts, &[]);
+        let (child, synack) = (ep.accept(l).unwrap(), packet(&mut ep, 1));
+        assert_eq!((ep.state(child).unwrap(), ep.readable_bytes(child).unwrap(), parse(&synack).header.acknowledgment,
+            ep.transport_info(child).unwrap().syn_data_fully_acked, ep.write(child, &[9; 100]).unwrap()), (State::SynReceived, 0, 101, false, 100));
+        if er { assert_eq!(parse(&packet(&mut ep, 2)).payload, &[9; 100]); } else { assert!(ep.poll_transmit(2, &mut [0; 2048], 32).unwrap().packet.is_none()); }
+        send_seg(&mut ep, 2, ip, hdr, &opts, &[]); packet(&mut ep, 2);
+        send_seg(&mut ep, 3, ip, wire::Header { source_port: 40002, ..hdr }, &opts, &[]); packet(&mut ep, 3);
+        assert!(ep.accept(l).is_err());
+        send_seg(&mut ep, 4, ip, wire::Header { sequence: 101, acknowledgment: parse(&synack).header.sequence.wrapping_add(1), flags: wire::ACK | wire::PSH, ..hdr }, &[], b"peer");
+        assert_eq!(ep.state(child).unwrap(), State::Established); read_eq(&mut ep, child, b"peer");
+        send_seg(&mut ep, 5, ip, wire::Header { source_port: 40003, ..hdr }, &opts, &[]); assert_ne!(ep.accept(l).unwrap(), child);
     }
-    // Unauthorized / disabled empty SYNs do not early-accept.
     for mode in 0..5 {
-        let (mut ep, listener, ip, hdr) = early_server(mode % 2 == 1, true, mode != 4);
+        let (mut ep, l, ip, hdr) = early_server(mode % 2 == 1, true, mode != 4);
         let opts = match mode {
-            0 => vec![],
-            1 => vec![34, 2, 1, 1],
-            2 => {
-                let mut o = fo_opt(crate::fast_open::issue(&[2; 32], ip.destination, ip.source, 0).as_bytes());
-                o[2] ^= 1;
-                o
-            }
-            _ => {
-                if mode == 3 {
-                    ep.set_listener_fast_open(listener, 0).unwrap();
-                }
-                fo_opt(crate::fast_open::issue(&[2; 32], ip.destination, ip.source, 0).as_bytes())
-            }
+            0 => vec![], 1 => vec![34, 2, 1, 1], 2 => { let mut o = issued_fo(2, ip, 0); o[2] ^= 1; o }
+            _ => { if mode == 3 { ep.set_listener_fast_open(l, 0).unwrap(); } issued_fo(2, ip, 0) }
         };
-        send_seg(&mut ep, 0, ip, hdr, &opts, &[]);
-        let _ = packet(&mut ep, 1);
-        assert_eq!(ep.accept(listener), Err(Error::WouldBlock.into()));
+        send_seg(&mut ep, 0, ip, hdr, &opts, &[]); packet(&mut ep, 1); assert_eq!(ep.accept(l), Err(Error::WouldBlock.into()));
     }
-    // Terminal paths (RST cooldown vs abort/timeout release) and listener close generation reuse.
     for mode in 0..3 {
-        let (mut ep, listener, ip, hdr) = early_server(false, false, true);
-        let opts = fo_opt(crate::fast_open::issue(&[2; 32], ip.destination, ip.source, 0).as_bytes());
-        send_seg(&mut ep, 0, ip, hdr, &opts, &[]);
-        let child = ep.accept(listener).unwrap();
-        packet(&mut ep, 1);
+        let (mut ep, l, ip, hdr) = early_server(false, false, true);
+        send_seg(&mut ep, 0, ip, hdr, &issued_fo(2, ip, 0), &[]); let child = ep.accept(l).unwrap(); packet(&mut ep, 1);
         let now = match mode {
-            0 => {
-                send_seg(&mut ep, 2, ip, wire::Header { sequence: 102, flags: wire::RST, ..hdr }, &[], &[]);
-                assert_eq!(ep.state(child).unwrap(), State::SynReceived);
-                packet(&mut ep, 2);
-                send_seg(&mut ep, 3, ip, wire::Header { sequence: 101, flags: wire::RST, ..hdr }, &[], &[]);
-                4
-            }
+            0 => { send_seg(&mut ep, 2, ip, wire::Header { sequence: 102, flags: wire::RST, ..hdr }, &[], &[]); assert_eq!(ep.state(child).unwrap(), State::SynReceived); packet(&mut ep, 2); send_seg(&mut ep, 3, ip, wire::Header { sequence: 101, flags: wire::RST, ..hdr }, &[], &[]); 4 }
             1 => { ep.abort(child).unwrap(); packet(&mut ep, 3); 4 }
             _ => { ep.on_timeout(400_000_000, 64).unwrap(); 400_000_001 }
         };
+        let opts2 = issued_fo(2, ip, now / crate::fast_open::LIFETIME_US);
         assert_eq!(ep.terminal_readable_bytes(child).unwrap(), 0);
-        let opts2 = fo_opt(crate::fast_open::issue(&[2; 32], ip.destination, ip.source, now / crate::fast_open::LIFETIME_US).as_bytes());
         send_seg(&mut ep, now, ip, wire::Header { source_port: 40002, ..hdr }, &opts2, &[]);
-        if mode == 0 {
-            assert!(ep.accept(listener).is_err());
-            send_seg(&mut ep, 60_000_003, ip, wire::Header { source_port: 40003, ..hdr }, &opts2, &[]);
-        }
-        assert_ne!(ep.accept(listener).unwrap(), child);
+        if mode == 0 { assert!(ep.accept(l).is_err()); send_seg(&mut ep, 60_000_003, ip, wire::Header { source_port: 40003, ..hdr }, &opts2, &[]); }
+        assert_ne!(ep.accept(l).unwrap(), child);
     }
-    for accepted in [false, true] {
-        let (mut ep, listener, ip, hdr) = early_server(false, false, true);
-        let opts = fo_opt(crate::fast_open::issue(&[2; 32], ip.destination, ip.source, 0).as_bytes());
+    for acc in [false, true] {
+        let (mut ep, l, ip, hdr) = early_server(false, false, true); let opts = issued_fo(2, ip, 0);
         send_seg(&mut ep, 0, ip, hdr, &opts, &[]);
-        let child = ep.connection_id(Tuple {
-            local: SocketAddr::new(ip.destination, hdr.destination_port),
-            remote: SocketAddr::new(ip.source, hdr.source_port),
-        }).unwrap();
-        packet(&mut ep, 1);
-        if accepted {
-            assert_eq!(ep.accept(listener).unwrap(), child);
-        }
-        ep.close_listener(listener).unwrap();
-        drain(&mut ep, 2);
-        assert_eq!(
-            ep.state(child),
-            if accepted { Ok(State::SynReceived) } else { Err(EndpointError::InvalidHandle) }
-        );
+        let child = ep.connection_id(Tuple { local: SocketAddr::new(ip.destination, hdr.destination_port), remote: SocketAddr::new(ip.source, hdr.source_port) }).unwrap();
+        packet(&mut ep, 1); if acc { assert_eq!(ep.accept(l).unwrap(), child); }
+        ep.close_listener(l).unwrap(); drain(&mut ep, 2);
+        assert_eq!(ep.state(child), if acc { Ok(State::SynReceived) } else { Err(EndpointError::InvalidHandle) });
         let repl = tfo_listener(&mut ep, SocketAddr::new(ip.destination, hdr.destination_port), 1);
-        send_seg(&mut ep, 3, ip, wire::Header { source_port: 40002, ..hdr }, &opts, &[]);
-        assert_ne!(ep.accept(repl).unwrap(), child);
+        send_seg(&mut ep, 3, ip, wire::Header { source_port: 40002, ..hdr }, &opts, &[]); assert_ne!(ep.accept(repl).unwrap(), child);
     }
 }

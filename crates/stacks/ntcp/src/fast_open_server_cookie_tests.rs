@@ -1,12 +1,10 @@
 // SPDX-License-Identifier: MIT
 use super::*;
 
-fn client() -> (Endpoint, ActiveOpenOptions) {
-    tfo_endpoint(1, 1460, false, 1, false)
-}
-
-fn cold(v6: bool) -> usize {
-    if v6 { 1220 - 40 } else { 1460 - 40 }
+fn client() -> (Endpoint, ActiveOpenOptions) { tfo_endpoint(1, 1460, false, 1, false) }
+fn cold(v6: bool) -> usize { if v6 { 1220 - 40 } else { 1460 - 40 } }
+fn open_sc(a: &mut Endpoint, now: u64, v6: bool, port: u16, data: &[u8], opts: ActiveOpenOptions, c: wire::FastOpenCookie) -> (ConnectionId, usize) {
+    let (l, r) = addresses(v6, port); a.connect_fast_open_with_server_cookie(now, l, r, data, opts, Some(c)).unwrap()
 }
 
 //= https://www.rfc-editor.org/rfc/rfc7413#section-4.1.3
@@ -21,25 +19,14 @@ fn cold(v6: bool) -> usize {
 fn supplied_cookie_cold_limits_options_and_real_mss_learning() {
     for v6 in [false, true] {
         for token in [&[][..], &[7; 4][..], &[9; 16][..]] {
-            let (mut a, options) = client();
-            let cookie = wire::FastOpenCookie::new(token).unwrap();
-            let (local, remote) = addresses(v6, 49000);
-            assert!(a.can_defer_scoped_fast_open(0, local.ip(), remote, None, Some(cookie), FastOpenClientPolicy::RequireCookie).unwrap());
-            let (id, n) = a.connect_fast_open_with_server_cookie(0, local, remote, &[7; 1600], options, Some(cookie)).unwrap();
-            assert_eq!(n, cold(v6));
-            let syn = packet(&mut a, 0);
-            assert_eq!(parse(&syn).options.fast_open, Some(cookie));
-            assert_eq!(parse(&syn).payload, &[7; 1600][..n]);
-            deliver(&mut a, 10, &cache_reply(&syn, 940, None));
-            assert!(a.transport_info(id).unwrap().syn_data_acked);
-            packet(&mut a, 10);
-            assert!(!a.has_fast_open_cookie(10, local.ip(), remote.ip()).unwrap());
-            let (mut next, _) = addresses(v6, 49001);
-            let (_, n) = a.connect_fast_open_with_server_cookie(20, next, remote, &[8; 1600], options, Some(cookie)).unwrap();
-            assert_eq!(n, 900);
-            assert_eq!(parse(&packet(&mut a, 20)).payload, &[8; 900]);
-            next.set_port(49002);
-            assert_eq!(a.connect_fast_open(20, next, remote, b"no agreement").unwrap().1, 0);
+            let ((mut a, opts), c, (local, remote)) = (client(), cookie(token), addresses(v6, 49000));
+            assert!(a.can_defer_scoped_fast_open(0, local.ip(), remote, None, Some(c), FastOpenClientPolicy::RequireCookie).unwrap());
+            let (id, n) = open_sc(&mut a, 0, v6, 49000, &[7; 1600], opts, c); let syn = packet(&mut a, 0);
+            assert_eq!((n, parse(&syn).options.fast_open, parse(&syn).payload), (cold(v6), Some(c), &[7; 1600][..n]));
+            deliver(&mut a, 10, &cache_reply(&syn, 940, None)); packet(&mut a, 10);
+            let n2 = open_sc(&mut a, 20, v6, 49001, &[8; 1600], opts, c).1;
+            assert_eq!((a.transport_info(id).unwrap().syn_data_acked, has_cookie(&a, 20, local, remote), n2, parse(&packet(&mut a, 20)).payload, a.connect_fast_open(20, addresses(v6, 49002).0, remote, b"no agreement").unwrap().1),
+                (true, false, 900, &[8; 900][..], 0));
         }
     }
 }
@@ -55,44 +42,27 @@ fn supplied_cookie_cold_limits_options_and_real_mss_learning() {
 #[test]
 fn absent_synack_mss_keeps_cookie_supplied_and_protected_admission_cold() {
     let data: Vec<u8> = (0..3000).map(|i| (i % 251) as u8).collect();
-    for (v6, reserved) in [(false, false), (true, true)] {
+    for (v6, res) in [(false, false), (true, true)] {
         for mode in 0..3 {
-            let (mut a, options) = tfo_endpoint(1, 1460, false, 1, reserved);
-            let (_, remote) = addresses(v6, 49800);
-            let (mut b, _) = tfo_endpoint(2, 940, false, 1, false);
-            let listener = tfo_listener(&mut b, remote, 4);
-            if mode != 0 {
-                b.set_listener_fast_open_early_data_policy(listener, FastOpenEarlyDataPolicy::ApplicationProtected).unwrap();
-            }
-            for round in 0..3u64 {
-                let now = round * 4_000_000;
-                let (local, _) = addresses(v6, 49800 + round as u16);
+            let ((mut a, opts), (mut b, _), (_, remote)) = (tfo_endpoint(1, 1460, false, 1, res), tfo_endpoint(2, 940, false, 1, false), addresses(v6, 49800));
+            let l = tfo_listener(&mut b, remote, 4);
+            if mode != 0 { b.set_listener_fast_open_early_data_policy(l, FastOpenEarlyDataPolicy::ApplicationProtected).unwrap(); }
+            for r in 0..3u64 {
+                let (now, local) = (r * 4_000_000, addresses(v6, 49800 + r as u16).0);
                 let (id, n) = match mode {
                     0 => a.connect_fast_open(now, local, remote, &data),
-                    1 => a.connect_fast_open_with_server_cookie(now, local, remote, &data, options, Some(wire::FastOpenCookie::new(&[7; 16]).unwrap())),
-                    _ => a.connect_fast_open_with_policy(now, local, remote, &data, options, FastOpenClientPolicy::ApplicationProtected),
+                    1 => a.connect_fast_open_with_server_cookie(now, local, remote, &data, opts, Some(cookie(&[7; 16]))),
+                    _ => a.connect_fast_open_with_policy(now, local, remote, &data, opts, FastOpenClientPolicy::ApplicationProtected),
                 }.unwrap();
-                assert_eq!(n, if mode == 0 && round == 0 { 0 } else if round < 2 { cold(v6) } else { 900 });
-                let syn = emit(&mut a, now, id, reserved);
-                assert_eq!(parse(&syn).payload, &data[..n]);
-                deliver(&mut b, now + 1, &syn);
+                let syn = emit(&mut a, now, id, res); deliver(&mut b, now + 1, &syn);
+                assert_eq!((n, parse(&syn).payload), (if mode == 0 && r == 0 { 0 } else if r < 2 { cold(v6) } else { 900 }, &data[..n]));
                 let mut reply = packet(&mut b, now + 2);
-                if round == 0 {
-                    assert_eq!(&reply.1[20..22], &[2, 4]);
-                    reply.1[20..24].fill(1);
-                    repair_cache_checksum(reply.0, &mut reply.1);
-                }
-                deliver(&mut a, now + 3, &reply);
-                deliver(&mut b, now + 4, &emit(&mut a, now + 3, id, reserved));
-                let child = b.accept(listener).unwrap();
-                a.write(id, &data[n..]).unwrap();
-                let stream = emit(&mut a, now + 5, id, reserved);
-                if v6 && round == 0 {
-                    assert!(parse(&stream).payload.len() > 496);
-                }
+                if r == 0 { assert_eq!(&reply.1[20..22], &[2, 4]); reply.1[20..24].fill(1); repair_cache_checksum(reply.0, &mut reply.1); }
+                deliver(&mut a, now + 3, &reply); deliver(&mut b, now + 4, &emit(&mut a, now + 3, id, res));
+                let child = b.accept(l).unwrap(); a.write(id, &data[n..]).unwrap();
+                let stream = emit(&mut a, now + 5, id, res); if v6 && r == 0 { assert!(parse(&stream).payload.len() > 496); }
                 deliver(&mut b, now + 5, &stream);
-                let got = drive_stream(&mut a, &mut b, id, child, reserved, now + 10, 200_000, 16, data.len());
-                assert_eq!(got, data);
+                assert_eq!(drive_stream(&mut a, &mut b, id, child, res, now + 10, 200_000, 16, data.len()), data);
             }
         }
     }
@@ -100,81 +70,27 @@ fn absent_synack_mss_keeps_cookie_supplied_and_protected_admission_cold() {
 
 #[test]
 fn supplied_cookie_resource_bounds_reserved_and_transfer() {
-    // Resource / path bounds for cold & learned admission.
-    for (mss, user_mss, path, cap, exp) in [
-        (360, None, 1500, 8192, 320),
-        (1460, Some(100), 1500, 8192, 60),
-        (1460, None, 300, 8192, 240),
-        (1460, None, 1500, 31, 31),
-        (1460, Some(20), 1500, 8192, 0),
-    ] {
-        let mut cfg = EndpointConfig::default();
-        cfg.connection.mss = mss;
-        cfg.connection.timestamps = false;
-        cfg.connection.send_ip_payload_limit = path;
+    for (mss, user_mss, path, cap, exp) in [(360, None, 1500, 8192, 320), (1460, Some(100), 1500, 8192, 60), (1460, None, 300, 8192, 240), (1460, None, 1500, 31, 31), (1460, Some(20), 1500, 8192, 0)] {
+        let mut cfg = EndpointConfig::default(); (cfg.connection.mss, cfg.connection.timestamps, cfg.connection.send_ip_payload_limit) = (mss, false, path);
         let opts = ActiveOpenOptions { user_mss, send_capacity: cap, ..ActiveOpenOptions::from(&cfg.connection) };
-        let mut a = Endpoint::new(cfg, [1; 32], 0, |_| true).unwrap();
-        a.enable_fast_open().unwrap();
-        let (local, remote) = addresses(false, 49700);
-        let (_, n) = a.connect_fast_open_with_server_cookie(
-            0, local, remote, &[7; 1600], opts, Some(wire::FastOpenCookie::new(&[7; 16]).unwrap()),
-        ).unwrap();
-        assert_eq!(n, exp);
-        let syn = packet(&mut a, 0);
-        deliver(&mut a, 1, &cache_reply(&syn, 940, None));
-        packet(&mut a, 1);
-        let (l2, _) = addresses(false, 49701);
-        assert_eq!(a.connect_fast_open_with_policy(20, l2, remote, &[7; 1600], opts, FastOpenClientPolicy::ApplicationProtected).unwrap().1, exp);
+        let (mut a, (_, remote)) = (make_endpoint(cfg, 1, 0), addresses(false, 49700)); a.enable_fast_open().unwrap();
+        let n = open_sc(&mut a, 0, false, 49700, &[7; 1600], opts, cookie(&[7; 16])).1;
+        let syn = packet(&mut a, 0); deliver(&mut a, 1, &cache_reply(&syn, 940, None)); packet(&mut a, 1);
+        assert_eq!((n, a.connect_fast_open_with_policy(20, addresses(false, 49701).0, remote, &[7; 1600], opts, FastOpenClientPolicy::ApplicationProtected).unwrap().1), (exp, exp));
     }
-    // Invalid options are transactional; reserved reject/abandon preserve truthful progress.
-    let (mut a, defaults) = client();
-    a.enable_output_reservations().unwrap();
-    let (local, remote) = addresses(false, 49300);
-    let zero = wire::FastOpenCookie::request();
-    assert_eq!(
-        a.connect_fast_open_with_server_cookie(20, local, remote, b"x", ActiveOpenOptions { user_mss: Some(0), ..defaults }, Some(zero)),
-        Err(EndpointError::Connection(Error::InvalidArgument))
-    );
+    let ((mut a, dfl), (local, remote), zero) = (client(), addresses(false, 49300), req_cookie());
+    assert_eq!(a.connect_fast_open_with_server_cookie(20, local, remote, b"x", ActiveOpenOptions { user_mss: Some(0), ..dfl }, Some(zero)), Err(Error::InvalidArgument.into()));
     for abandon in [false, true] {
-        let (mut a, opts) = client();
-        a.enable_output_reservations().unwrap();
-        let (id, _) = a.connect_fast_open_with_server_cookie(0, local, remote, b"hello", opts, Some(zero)).unwrap();
-        let mut bytes = [0; 2048];
-        let (out, att) = a.poll_reserved_transmit_for(0, id, &mut bytes, 64).unwrap();
-        let tx = out.packet.unwrap();
-        let syn = (tx.ip, bytes[..tx.len].to_vec());
-        let att = att.unwrap();
-        if abandon {
-            a.abandon_transmit(att).unwrap();
-            assert!(!a.accept_transmit(0, att).unwrap());
-        } else {
-            a.reject_unsubmitted(att).unwrap();
-            let (out, retry) = a.poll_reserved_transmit_for(0, id, &mut bytes, 64).unwrap();
-            assert_eq!(&bytes[..out.packet.unwrap().len], syn.1.as_slice());
-            a.accept_transmit(0, retry.unwrap()).unwrap();
-            deliver(&mut a, 10, &cache_reply(&syn, 1460, None));
-            assert!(a.transport_info(id).unwrap().syn_data_acked);
-        }
+        let (mut a, opts) = client(); a.enable_output_reservations().unwrap();
+        let (id, _) = open_sc(&mut a, 0, false, 49300, b"hello", opts, zero);
+        if abandon { let (_, _, att) = res_poll(&mut a, 0, Some(id)); a.abandon_transmit(att).unwrap(); assert!(!a.accept_transmit(0, att).unwrap()); }
+        else { let (syn, _) = res_reject_retry(&mut a, 0, Some(id), 0); deliver(&mut a, 10, &cache_reply(&syn, 1460, None)); assert!(a.transport_info(id).unwrap().syn_data_acked); }
     }
-    // Real server cookie transferred to a cold client context.
     for v6 in [false, true] {
-        let (local, remote) = addresses(v6, 49500);
-        let (mut boot, _) = tfo_endpoint(1, 1460, false, 1, false);
-        let (mut b, _) = tfo_endpoint(2, 1460, false, 1, false);
-        let listener = tfo_listener(&mut b, remote, 4);
-        boot.connect_fast_open(0, local, remote, &[]).unwrap();
-        deliver(&mut b, 10, &packet(&mut boot, 0));
-        let resp = packet(&mut b, 20);
-        let obtained = parse(&resp).options.fast_open.unwrap();
-        let (mut a, opts) = client();
-        let (l2, _) = addresses(v6, 49501);
-        let (_, acc) = a.connect_fast_open_with_server_cookie(0, l2, remote, &[3; 1600], opts, Some(obtained)).unwrap();
-        assert_eq!(acc, cold(v6));
-        deliver(&mut b, 50, &packet(&mut a, 0));
-        let child = b.accept(listener).unwrap();
-        let mut got = [0; 1600];
-        assert_eq!(b.read(child, &mut got), Ok(acc));
-        assert_eq!(&got[..acc], &[3; 1600][..acc]);
+        let ((local, remote), (mut boot, _), (mut b, _), (mut a, opts)) = (addresses(v6, 49500), client(), tfo_endpoint(2, 1460, false, 1, false), client());
+        let l = tfo_listener(&mut b, remote, 4); boot.connect_fast_open(0, local, remote, &[]).unwrap(); xfer(&mut boot, &mut b, 0, 10);
+        let acc = open_sc(&mut a, 0, v6, 49501, &[3; 1600], opts, parse(&packet(&mut b, 20)).options.fast_open.unwrap()).1;
+        xfer(&mut a, &mut b, 0, 50); let child = b.accept(l).unwrap(); assert_eq!(acc, cold(v6)); read_eq(&mut b, child, &[3; 1600][..acc]);
     }
 }
 
@@ -185,23 +101,16 @@ fn supplied_cookie_resource_bounds_reserved_and_transfer() {
 #[test]
 fn supplied_cookie_timeout_retries_without_option_or_data_and_keeps_fast_open() {
     for v6 in [false, true] {
-        let (mut a, options) = client();
-        let (local, remote) = addresses(v6, 49200);
-        let zero = wire::FastOpenCookie::request();
-        let (id, n) = a.connect_fast_open_with_server_cookie(0, local, remote, b"hello", options, Some(zero)).unwrap();
-        assert_eq!(n, 5);
-        assert_eq!(parse(&packet(&mut a, 0)).payload, b"hello");
-        a.on_timeout(1_000_000, 64).unwrap();
-        let retry = packet(&mut a, 1_000_000);
-        assert!(parse(&retry).payload.is_empty() && parse(&retry).options.fast_open.is_none());
-        assert!(a.can_defer_scoped_fast_open(1_000_000, local.ip(), remote, None, Some(zero), FastOpenClientPolicy::RequireCookie).unwrap());
+        let ((mut a, opts), (local, remote), zero) = (client(), addresses(v6, 49200), req_cookie());
+        let (id, n) = open_sc(&mut a, 0, v6, 49200, b"hello", opts, zero);
+        assert_eq!((n, parse(&packet(&mut a, 0)).payload), (5, &b"hello"[..]));
+        a.on_timeout(1_000_000, 64).unwrap(); let retry = packet(&mut a, 1_000_000);
+        assert!(parse(&retry).payload.is_empty() && parse(&retry).options.fast_open.is_none()
+            && a.can_defer_scoped_fast_open(1_000_000, local.ip(), remote, None, Some(zero), FastOpenClientPolicy::RequireCookie).unwrap());
         deliver(&mut a, 1_000_010, &cache_reply(&retry, 1460, None));
-        assert!(!a.transport_info(id).unwrap().syn_data_acked);
-        assert_eq!(parse(&packet(&mut a, 1_000_010)).payload, b"hello");
-        let (next, _) = addresses(v6, 49201);
-        assert_eq!(a.connect_fast_open_with_server_cookie(1_000_020, next, remote, b"later", options, Some(zero)).unwrap().1, 5);
-        let p = packet(&mut a, 1_000_020);
-        assert_eq!((parse(&p).options.fast_open, parse(&p).payload), (Some(zero), &b"later"[..]));
+        let p1 = packet(&mut a, 1_000_010); let n2 = open_sc(&mut a, 1_000_020, v6, 49201, b"later", opts, zero).1; let p2 = packet(&mut a, 1_000_020);
+        assert_eq!((a.transport_info(id).unwrap().syn_data_acked, parse(&p1).payload, n2, parse(&p2).options.fast_open, parse(&p2).payload),
+            (false, &b"hello"[..], 5, Some(zero), &b"later"[..]));
     }
 }
 
@@ -212,28 +121,14 @@ fn supplied_cookie_timeout_retries_without_option_or_data_and_keeps_fast_open() 
 #[test]
 fn supplied_zero_cookie_interoperates_with_protected_server_and_delivers_once() {
     for v6 in [false, true] {
-        let (mut a, options) = client();
-        let (local, remote) = addresses(v6, 49400);
-        let mut b = endpoint(2, v6);
-        b.enable_fast_open().unwrap();
-        let listener = tfo_listener(&mut b, remote, 1);
-        b.set_listener_fast_open_early_data_policy(listener, FastOpenEarlyDataPolicy::ApplicationProtected).unwrap();
-        let (id, n) = a.connect_fast_open_with_server_cookie(
-            0, local, remote, b"request", options, Some(wire::FastOpenCookie::request()),
-        ).unwrap();
-        assert_eq!(n, 7);
-        let syn = packet(&mut a, 0);
-        deliver(&mut b, 10, &syn);
-        let child = b.accept(listener).unwrap();
-        assert_eq!(b.state(child), Ok(State::SynReceived));
-        let mut bytes = [0; 32];
-        assert_eq!(b.read(child, &mut bytes), Ok(7));
-        assert_eq!(&bytes[..7], b"request");
-        deliver(&mut b, 10, &syn);
-        assert_eq!(b.readable_bytes(child), Ok(0));
-        deliver(&mut a, 30, &packet(&mut b, 20));
-        assert_eq!(a.acknowledged(id).unwrap(), 7);
-        deliver(&mut b, 40, &packet(&mut a, 30));
-        assert_eq!(b.state(child), Ok(State::Established));
+        let ((mut a, opts), (_, remote), mut b) = (client(), addresses(v6, 49400), endpoint(2, v6));
+        b.enable_fast_open().unwrap(); let l = tfo_listener(&mut b, remote, 1);
+        b.set_listener_fast_open_early_data_policy(l, FastOpenEarlyDataPolicy::ApplicationProtected).unwrap();
+        let (id, n) = open_sc(&mut a, 0, v6, 49400, b"request", opts, req_cookie());
+        let syn = xfer(&mut a, &mut b, 0, 10); let child = b.accept(l).unwrap();
+        assert_eq!((n, b.state(child)), (7, Ok(State::SynReceived))); read_eq(&mut b, child, b"request");
+        deliver(&mut b, 10, &syn); assert_eq!(b.readable_bytes(child), Ok(0));
+        xfer(&mut b, &mut a, 20, 30); xfer(&mut a, &mut b, 30, 40);
+        assert_eq!((a.acknowledged(id).unwrap(), b.state(child)), (7, Ok(State::Established)));
     }
 }
