@@ -7,7 +7,7 @@ use ntcp_clock::TransportSample;
 #[path = "large_write_tests.rs"]
 mod large_write_tests;
 #[path = "timestamp_tests.rs"]
-mod timestamp_tests;
+pub(super) mod timestamp_tests;
 
 use large_write_tests::{advance, logical_request};
 use timestamp_tests::{timestamp_records, timestamp_set};
@@ -286,7 +286,7 @@ fn close_queue_backpressure_and_startup_failure_join() {
     if !run_child("runtime::tests::close_queue_backpressure_and_startup_failure_join", "NTCP_TEST_STARTUP_CLOSE_CHILD") { return; }
     let (tx, rx) = mpsc::sync_channel(REQUESTS);
     for _ in 0..REQUESTS { let (reply, _) = mpsc::sync_channel(1); tx.send(Request { id: 1, op: Op::Ready, reply, deadline: None, send: None, closing: None }).unwrap(); }
-    let rt = Runtime { tx, wake: -1, family: AF_INET, io_limit: BYTES, stop: Default::default(), worker: Mutex::new(None) };
+    let rt = Runtime { tx, wake: -1, family: AF_INET, io_limit: BYTES, stop: Default::default(), worker: Mutex::new(None), virtual_clocks: None };
     let caller = std::thread::spawn(move || rt.call(1, Op::Close));
     for _ in 0..REQUESTS { assert!(matches!(rx.recv().unwrap().op, Op::Ready)); }
     let req = rx.recv().unwrap(); assert!(matches!(req.op, Op::Close)); req.reply.send(Ok(Reply::default())).unwrap(); assert!(caller.join().unwrap().is_ok());

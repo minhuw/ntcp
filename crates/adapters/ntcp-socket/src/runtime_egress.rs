@@ -103,7 +103,7 @@ impl Egress {
     pub(super) fn retained_rx(&self, id: ConnectionId) -> bool {
         self.rx.iter().any(|slot| slot.owner == Some(id))
     }
-    #[cfg(all(test, feature = "packet-test"))]
+    #[cfg(test)]
     pub(super) fn replace_retained_rx(&mut self, id: ConnectionId, bytes: &[u8]) {
         let slot = self.rx.iter_mut().find(|slot| slot.owner == Some(id)).unwrap();
         slot.bytes.clear();
@@ -537,7 +537,8 @@ impl Owner {
                             if !self.endpoint.accept_transmit(now, entry.attempt).map_err(engine)? { return Err(EIO); }
                         }
                         if entry.timestamp.is_some() && (self.ports.iter().any(|p| p.tun.is_some()) || self.packet_backend()) {
-                            self.software_transmitted(entry.timestamp, timestamps::realtime());
+                            let rt = self.realtime_ns();
+                            self.software_transmitted(entry.timestamp, rt);
                         }
                         egress.scheduler.resolve(token, Outcome::Accepted).map_err(|_| EIO)?;
                         entry.packet = None;

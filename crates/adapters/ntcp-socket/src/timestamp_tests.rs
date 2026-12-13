@@ -4,7 +4,7 @@ use super::*;
 use crate::timestamping as ts;
 
 pub(super) fn timestamp_set(o: &mut Owner, id: u64, flags: u32) { o.execute(id, Op::Set(SOL_SOCKET, ts::OLD, flags as i32)).unwrap(); }
-pub(super) fn timestamp_records(o: &Owner, id: u64) -> Vec<(u32, u32, u64, u64, usize)> {
+pub(in crate::runtime) fn timestamp_records(o: &Owner, id: u64) -> Vec<(u32, u32, u64, u64, usize)> {
     o.sockets[&id].completions.iter().filter_map(|c| match c {
         Completion::Timestamp { stamp, error, payload, .. } => {
             let ns = |at| u64::from_ne_bytes(stamp[at..at + 8].try_into().unwrap()) * 1_000_000_000 + u64::from_ne_bytes(stamp[at + 8..at + 16].try_into().unwrap());

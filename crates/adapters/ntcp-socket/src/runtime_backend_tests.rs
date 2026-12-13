@@ -380,7 +380,6 @@ fn scheduled_refill_isolation_rx_retention_linger_gso_and_clock() {
     assert_eq!((reps[0].recv().unwrap().unwrap().bytes, reps[1].recv().unwrap().unwrap().value, b.clock_reads - before), (vec![1; 18], 71, 22));
 }
 
-#[cfg(feature = "packet-test")]
 #[test]
 fn local_repair_and_resource_rejection_retries_and_deadlines() {
     let ut_pair = |io_to: u64, reject: bool| {

@@ -73,7 +73,7 @@ pub enum Op {
     SetFastOpenServerCookie(Option<(SocketAddr, FastOpenCookie)>),
     SetListenerFastOpenEarlyDataPolicy(ntcp::FastOpenEarlyDataPolicy),
     SetDestinationRoute(IpAddr, Option<ntcp::RoutePolicy>),
-    #[cfg(all(test, feature = "packet-test"))]
+    #[cfg(test)]
     BlockingConnect(SocketAddr),
     Bind(SocketAddr),
     Listen(i32),
@@ -137,30 +137,123 @@ pub struct Reply {
     #[cfg(feature = "packet-test")]
     pub stamp: i64,
 }
+#[cfg(not(test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct MonotonicTime(Instant);
+
+#[cfg(not(test))]
+impl MonotonicTime {
+    #[inline(always)]
+    fn real_now() -> Self { Self(Instant::now()) }
+    #[inline(always)]
+    fn checked_add(self, d: std::time::Duration) -> Option<Self> { self.0.checked_add(d).map(Self) }
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum MonotonicTime {
+    Real(Instant),
+    Virtual(u64),
+}
+
+#[cfg(test)]
+impl MonotonicTime {
+    pub(super) fn real_now() -> Self { Self::Real(Instant::now()) }
+    pub(super) fn checked_add(self, d: std::time::Duration) -> Option<Self> {
+        match self {
+            Self::Real(t) => t.checked_add(d).map(Self::Real),
+            Self::Virtual(ns) => u64::try_from(d.as_nanos()).ok().and_then(|add| ns.checked_add(add)).map(Self::Virtual),
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct VirtualClocks {
+    monotonic_ns: std::sync::atomic::AtomicU64,
+    transport_us: std::sync::atomic::AtomicU64,
+    transport_suspended_us: std::sync::atomic::AtomicU64,
+    realtime_ns: std::sync::atomic::AtomicU64,
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+impl VirtualClocks {
+    pub(crate) fn new(monotonic_ns: u64, transport_us: u64, realtime_ns: u64) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            monotonic_ns: std::sync::atomic::AtomicU64::new(monotonic_ns),
+            transport_us: std::sync::atomic::AtomicU64::new(transport_us),
+            transport_suspended_us: std::sync::atomic::AtomicU64::new(0),
+            realtime_ns: std::sync::atomic::AtomicU64::new(realtime_ns),
+        })
+    }
+    pub(crate) fn default_virtual() -> std::sync::Arc<Self> {
+        Self::new(1_000_000_000, 1_000, 1_700_000_000_000_000_000)
+    }
+    pub(crate) fn monotonic_ns(&self) -> u64 { self.monotonic_ns.load(Ordering::SeqCst) }
+    pub(super) fn monotonic_now(&self) -> MonotonicTime { MonotonicTime::Virtual(self.monotonic_ns()) }
+    pub(crate) fn advance_monotonic(&self, d: std::time::Duration) {
+        let add = u64::try_from(d.as_nanos()).expect("duration fits u64 ns");
+        self.monotonic_ns.fetch_add(add, Ordering::SeqCst);
+    }
+    pub(crate) fn advance_monotonic_us(&self, us: u64) {
+        self.monotonic_ns.fetch_add(us.checked_mul(1_000).expect("monotonic overflow"), Ordering::SeqCst);
+    }
+    pub(crate) fn transport_us(&self) -> u64 { self.transport_us.load(Ordering::SeqCst) }
+    pub(crate) fn set_transport_us(&self, us: u64) { self.transport_us.store(us, Ordering::SeqCst); }
+    pub(crate) fn advance_transport_us(&self, us: u64) { self.transport_us.fetch_add(us, Ordering::SeqCst); }
+    pub(crate) fn suspend_transport_us(&self, us: u64) {
+        self.transport_us.fetch_add(us, Ordering::SeqCst);
+        self.transport_suspended_us.fetch_add(us, Ordering::SeqCst);
+    }
+    pub(crate) fn sample_transport(&self) -> (u64, u64) {
+        let suspended = self.transport_suspended_us.swap(0, Ordering::SeqCst);
+        let ticks = self.transport_us.load(Ordering::SeqCst);
+        (ticks, suspended)
+    }
+    pub(crate) fn realtime_ns(&self) -> u64 { self.realtime_ns.load(Ordering::SeqCst) }
+    pub(crate) fn set_realtime_ns(&self, ns: u64) { self.realtime_ns.store(ns, Ordering::SeqCst); }
+    pub(crate) fn advance_realtime_ns(&self, ns: u64) { self.realtime_ns.fetch_add(ns, Ordering::SeqCst); }
+    pub(crate) fn jump_realtime_ns(&self, delta_ns: i64) {
+        let cur = self.realtime_ns.load(Ordering::SeqCst);
+        let next = if delta_ns >= 0 {
+            cur.checked_add(delta_ns as u64).expect("realtime overflow")
+        } else {
+            cur.checked_sub(delta_ns.unsigned_abs()).expect("realtime underflow")
+        };
+        self.realtime_ns.store(next, Ordering::SeqCst);
+    }
+    pub(crate) fn advance_all_us(&self, us: u64) {
+        let ns = us.checked_mul(1_000).expect("ns overflow");
+        self.monotonic_ns.fetch_add(ns, Ordering::SeqCst);
+        self.transport_us.fetch_add(us, Ordering::SeqCst);
+        self.realtime_ns.fetch_add(ns, Ordering::SeqCst);
+    }
+}
+
 struct Request {
     id: u64,
     op: Op,
     reply: SyncSender<Result<Reply>>,
-    deadline: Option<Instant>,
+    deadline: Option<MonotonicTime>,
     send: Option<LogicalSend>,
     closing: Option<(ConnectionId, LingerWait)>,
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum LingerWait {
     Off,
-    Until(Instant),
+    Until(MonotonicTime),
     Unbounded,
 }
 impl LingerWait {
-    fn new(linger: Linger) -> Self {
+    fn new(linger: Linger, now: MonotonicTime) -> Self {
         match linger.seconds {
             _ if !linger.on || linger.aborts() => Self::Off,
-            Some(s) => Instant::now().checked_add(std::time::Duration::from_secs(s.into())).map_or(Self::Unbounded, Self::Until),
+            Some(s) => now.checked_add(std::time::Duration::from_secs(s.into())).map_or(Self::Unbounded, Self::Until),
             None => Self::Unbounded,
         }
     }
-    fn waiting(self) -> bool {
-        match self { Self::Off => false, Self::Until(d) => Instant::now() < d, Self::Unbounded => true }
+    fn waiting(self, now: MonotonicTime) -> bool {
+        match self { Self::Off => false, Self::Until(d) => now < d, Self::Unbounded => true }
     }
 }
 pub struct Runtime {
@@ -170,6 +263,8 @@ pub struct Runtime {
     pub io_limit: usize,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     worker: Mutex<Option<std::thread::JoinHandle<()>>>,
+    #[cfg(test)]
+    virtual_clocks: Option<std::sync::Arc<VirtualClocks>>,
 }
 impl Runtime {
     #[cfg(test)]
@@ -190,7 +285,7 @@ impl Runtime {
                 let _ = request.reply.send(owner.execute(request.id, request.op));
             }
         });
-        Self { tx, wake, family: AF_INET, io_limit: BYTES, stop: Default::default(), worker: Mutex::new(None) }
+        Self { tx, wake, family: AF_INET, io_limit: BYTES, stop: Default::default(), worker: Mutex::new(None), virtual_clocks: None }
     }
 
     pub fn start(config: SocketConfig) -> Result<Self> {
@@ -253,7 +348,16 @@ impl Runtime {
             Ok(f) => f,
             Err(e) => { close_failed_startup(worker, wake); return Err(e); }
         };
-        Ok(Self { tx, wake, family, io_limit: if packet { 65535 } else { BYTES }, stop, worker: Mutex::new(Some(worker)) })
+        Ok(Self {
+            tx, wake, family, io_limit: if packet { 65535 } else { BYTES }, stop, worker: Mutex::new(Some(worker)),
+            #[cfg(test)] virtual_clocks: None,
+        })
+    }
+    #[inline(always)]
+    fn monotonic_now(&self) -> MonotonicTime {
+        #[cfg(test)]
+        if let Some(vc) = &self.virtual_clocks { return vc.monotonic_now(); }
+        MonotonicTime::real_now()
     }
     pub fn stop(&self) {
         self.stop.store(true, Ordering::Release);
@@ -275,7 +379,7 @@ impl Runtime {
         if self.stop.load(Ordering::Acquire) { return Err(ECANCELED); }
         let (reply, rx) = mpsc::sync_channel(1);
         let closing = matches!(op, Op::Close);
-        let deadline = if let Op::Wait(_, Some(d)) = &op { Instant::now().checked_add(*d) } else { None };
+        let deadline = if let Op::Wait(_, Some(d)) = &op { self.monotonic_now().checked_add(*d) } else { None };
         let request = Request { id, op, reply, deadline, send: None, closing: None };
         if closing {
             self.tx.send(request).map_err(|_| EIO)?;
@@ -534,6 +638,10 @@ struct Owner {
     test_origin: u64,
     #[cfg(test)]
     test_clock_failure: bool,
+    #[cfg(test)]
+    virtual_clocks: Option<std::sync::Arc<VirtualClocks>>,
+    #[cfg(test)]
+    mock_io: Option<std::sync::Arc<std::sync::Mutex<crate::test_support::MockIoState>>>,
     #[cfg(feature = "packet-test")]
     next_port: u16,
     port_index: ports::PortIndex,
@@ -807,6 +915,8 @@ impl Owner {
             local, clock, started, control: None,
             #[cfg(test)] test_now: None, #[cfg(test)] clock_reads: 0,
             #[cfg(test)] test_origin, #[cfg(test)] test_clock_failure: false,
+            #[cfg(test)] virtual_clocks: None,
+            #[cfg(test)] mock_io: None,
             #[cfg(feature = "packet-test")] next_port: 40000,
             port_index: ports::PortIndex::new(), port_sockets: BTreeSet::new(),
             port_connections: HashMap::new(), ephemeral, ephemeral_ports: ports::RANGE,
@@ -980,11 +1090,27 @@ impl Owner {
         if self.admission_full(&r) { let _ = r.reply.send(Err(EAGAIN)); }
         else if !self.service(&mut r) { self.pending.push_back(r); }
     }
+    #[inline(always)]
+    pub(super) fn monotonic_now(&self) -> MonotonicTime {
+        #[cfg(test)]
+        if let Some(vc) = &self.virtual_clocks { return vc.monotonic_now(); }
+        MonotonicTime::real_now()
+    }
+    #[inline(always)]
+    pub(super) fn realtime_ns(&self) -> u64 {
+        #[cfg(test)]
+        if let Some(vc) = &self.virtual_clocks { return vc.realtime_ns(); }
+        timestamps::realtime()
+    }
     fn clock(&mut self) -> Result<u64> {
         #[cfg(test)]
         {
             self.clock_reads += 1;
             if self.test_clock_failure { return Err(EIO); }
+            if let Some(vc) = self.virtual_clocks.clone() {
+                let (ticks, suspended) = vc.sample_transport();
+                return self.accept_sample(ntcp_clock::TransportSample { ticks, suspended });
+            }
             if let Some(now) = self.test_now { return Ok(now); }
         }
         let sample = self.clock.sample().map_err(clock_failure)?;
@@ -1000,6 +1126,7 @@ impl Owner {
     }
     #[cfg(test)]
     fn now(&self) -> u64 {
+        if let Some(vc) = &self.virtual_clocks { return vc.transport_us(); }
         self.test_now.unwrap_or_else(|| {
             let mut time = libc::timespec { tv_sec: 0, tv_nsec: 0 };
             assert_eq!(unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut time) }, 0);
@@ -1007,7 +1134,10 @@ impl Owner {
         })
     }
     #[cfg(test)]
-    fn advance_clock(&mut self, micros: u64) { self.test_origin = self.test_origin.wrapping_sub(micros); }
+    fn advance_clock(&mut self, micros: u64) {
+        if let Some(vc) = &self.virtual_clocks { vc.advance_transport_us(micros); }
+        else { self.test_origin = self.test_origin.wrapping_sub(micros); }
+    }
     fn packet_wait(&self, op: &Op) -> bool {
         #[cfg(feature = "packet-test")]
         if matches!(op, Op::Wait(op, _) if matches!(**op, Op::Capture(_))) { return true; }
@@ -1019,7 +1149,7 @@ impl Owner {
             if self.endpoint.is_output_reserved(cid) || self.endpoint.ready_connections().any(|id| id == cid) {
                 return false;
             }
-            if linger.waiting() && matches!(
+            if linger.waiting(self.monotonic_now()) && matches!(
                 self.endpoint.state(cid),
                 Ok(State::SynReceived | State::Established | State::CloseWait | State::FinWait1 | State::Closing | State::LastAck)
             ) {
@@ -1052,9 +1182,10 @@ impl Owner {
             }
             return self.service_send(request, wait);
         }
+        let now_mono = self.monotonic_now();
         let closing = (self.egress.is_some() && matches!(op, Op::Close))
             .then(|| self.sockets.get(&request.id).and_then(|s| match s.handle {
-                Handle::Connection(cid) => Some((cid, LingerWait::new(s.linger))),
+                Handle::Connection(cid) => Some((cid, LingerWait::new(s.linger, now_mono))),
                 _ => None,
             }))
             .flatten();
@@ -1065,7 +1196,7 @@ impl Owner {
         }
         if matches!(result, Err(EAGAIN)) && wait
             && (self.sockets.get(&request.id).is_some_and(|s| s.flags & SOCK_NONBLOCK == 0) || self.packet_wait(&request.op))
-            && request.deadline.is_none_or(|d| Instant::now() < d)
+            && request.deadline.is_none_or(|d| self.monotonic_now() < d)
         {
             return false;
         }
@@ -1090,6 +1221,45 @@ impl Owner {
                 after_output.push((request, early));
             }
         }
+    }
+    #[cfg(test)]
+    fn step_once(&mut self) -> Result<()> {
+        assert!(self.egress.is_some());
+        let mut input = vec![0; 65535 + self.link_offset()];
+        let mut after_output = Vec::with_capacity(BUDGET);
+        self.poll_mtu_refresh();
+        let now = self.clock()?;
+        self.expire_egress(now)?;
+        let now = self.clock()?;
+        let _ = self.rotate_fast_open_keys(now);
+        self.endpoint.on_timeout(now, BUDGET).map_err(engine)?;
+        self.receive_batch(&mut input).map_err(|_| EIO)?;
+        self.poll_backend_timestamps().map_err(|_| EIO)?;
+        for p in &mut self.ports {
+            if let Some(b) = &mut p.ethernet {
+                b.io.reclaim_transmit(BUDGET).map_err(|_| EIO)?;
+            }
+        }
+        self.events();
+        self.collect_zero_copy();
+        self.service_before_output(&mut after_output);
+        self.service_discovery();
+        self.service_egress()?;
+        self.events();
+        self.collect_zero_copy();
+        for (mut req, retried) in after_output.drain(..) {
+            if retried || !self.service(&mut req) { self.pending.push_back(req); }
+        }
+        self.collect_connection_options();
+        self.release_detached();
+        self.collect_paths()?;
+        self.service_control();
+        for p in &mut self.ports {
+            if let Some(b) = &mut p.ethernet {
+                b.io.flush_transmit().map_err(|_| EIO)?;
+            }
+        }
+        Ok(())
     }
     fn run(&mut self, rx: Receiver<Request>, wake: i32, stop: &std::sync::atomic::AtomicBool) {
         assert!(self.egress.is_some());
@@ -1192,8 +1362,9 @@ impl Owner {
     }
     #[cfg(test)]
     fn input(&mut self, now: u64, ip: ntcp::IpMetadata, traffic_class: u8, bytes: &[u8]) -> std::result::Result<ntcp::InputDisposition, ntcp_host::Error> {
+        let rt = self.realtime_ns();
         let stamps = ntcp::RxPacketTimestamps {
-            software: self.software_rx_enabled().then(|| ntcp::RxTimestamp { value: timestamps::realtime(), clock: ntcp::TimestampClock::RealtimeNanoseconds }),
+            software: self.software_rx_enabled().then(|| ntcp::RxTimestamp { value: rt, clock: ntcp::TimestampClock::RealtimeNanoseconds }),
             hardware: None,
         };
         self.input_stamped(now, ip, traffic_class, bytes, stamps)
@@ -2413,7 +2584,7 @@ impl Owner {
                         .min(i32::MAX as usize) as i32;
                 }
             }
-            #[cfg(all(test, feature = "packet-test"))]
+            #[cfg(test)]
             Op::BlockingConnect(remote) => {
                 if matches!(s.handle, Handle::Fresh) {
                     return match self.dispatch(id, Op::Connect(remote)) { Err(EINPROGRESS) => Err(EAGAIN), other => other };
@@ -2443,6 +2614,14 @@ impl Owner {
 }
 
 #[cfg(test)]
+#[path = "l2_harness.rs"]
+mod l2;
+
+#[cfg(test)]
+#[path = "l2_contracts_tests.rs"]
+mod l2_contracts;
+
+#[cfg(test)]
 #[path = "runtime_tests.rs"]
 mod tests;
 
@@ -2462,15 +2641,15 @@ mod cookie_policy_tests;
 #[path = "runtime_ipv6_tests.rs"]
 mod ipv6_tests;
 
-#[cfg(all(test, feature = "packet-test"))]
+#[cfg(test)]
 #[path = "runtime_fast_open_tests.rs"]
 mod fast_open_tests;
 
-#[cfg(all(test, feature = "packet-test"))]
+#[cfg(test)]
 #[path = "runtime_handshake_error_tests.rs"]
 mod handshake_errors;
 
-#[cfg(all(test, feature = "packet-test"))]
+#[cfg(test)]
 #[path = "runtime_icmp_tests.rs"]
 mod icmp_tests;
 

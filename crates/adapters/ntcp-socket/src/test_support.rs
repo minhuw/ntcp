@@ -148,6 +148,7 @@ pub(crate) struct MockIoState {
     pub block_port: Option<u16>,
     pub block_after: Option<(u16, usize)>,
     pub max_tx_budget: Option<usize>,
+    pub queue_capacity: Option<usize>,
     pub mark_supported: bool,
     pub mark: u32,
     pub marks: Vec<u32>,
@@ -163,11 +164,16 @@ pub(crate) struct MockIoState {
     pub tx_ts_requests: Vec<TxTimestampRequest>,
     pub tx_ts_completions: VecDeque<TxTimestampCompletion>,
     pub tx_ts_cancelled: Vec<u64>,
+    pub auto_sw_tx_ts: bool,
     pub enforce_ts_capacity: bool,
     pub zero_copy: Option<ZeroCopyCapabilities>,
     pub zc_flatten_to_sent: bool,
     pub shared_offered: Vec<(usize, usize)>,
     pub held_zc: Vec<ntcp_io::OwnedPacket>,
+    pub flush_epoch: u64,
+    pub rx_popped: u64,
+    pub last_rx_flush_epoch: u64,
+    pub notify: Option<Arc<std::sync::Condvar>>,
 }
 impl MockIoState {
     pub(crate) fn push_rx(&mut self, bytes: Vec<u8>) {
@@ -181,6 +187,7 @@ impl MockIoState {
     }
     fn blocked(&mut self, bytes: &[u8]) -> bool {
         if self.interrupted || self.block
+            || self.queue_capacity.is_some_and(|cap| self.sent.len() >= cap)
             || self.block_after.is_some_and(|(p, l)| self.sent.len() >= l && Self::frame_port(bytes) == Some(p.to_be_bytes()))
             || self.block_port.is_some_and(|p| Self::frame_port(bytes) == Some(p.to_be_bytes()))
         {
@@ -246,6 +253,7 @@ impl PacketIo for MockIo {
         let mark = s.mark;
         s.marks.push(mark);
         s.sent.push_back(bytes.to_vec());
+        if let Some(cv) = &s.notify { cv.notify_all(); }
         Ok(TxOutcome::Submitted)
     }
     fn transmit_with_timestamp(&mut self, bytes: &[u8], request: TxTimestampRequest) -> std::io::Result<TxOutcome> {
@@ -260,7 +268,24 @@ impl PacketIo for MockIo {
             assert!(!s.tx_ts_requests.iter().any(|r| r.cookie == request.cookie));
         }
         s.tx_ts_requests.push(request);
+        if request.software && s.auto_sw_tx_ts {
+            s.tx_ts_completions.push_back(TxTimestampCompletion {
+                cookie: request.cookie,
+                timestamp: ntcp_io::PacketTimestamp {
+                    value: std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(1_000_000, |d| d.as_nanos() as u64),
+                    source: ntcp_io::TimestampSource::Software,
+                    point: ntcp_io::TimestampPoint::KernelTransmit,
+                    clock: ntcp_io::ClockDescriptor {
+                        domain: ntcp_io::ClockDomain::Realtime,
+                        unit: ntcp_io::TimestampUnit::Nanoseconds,
+                    },
+                },
+            });
+        }
         s.sent.push_back(bytes.to_vec());
+        if let Some(cv) = &s.notify { cv.notify_all(); }
         Ok(TxOutcome::Submitted)
     }
     fn transmit_zero_copy(&mut self, packet: &ntcp_io::OwnedPacket) -> std::io::Result<TxOutcome> {
@@ -310,6 +335,12 @@ impl PacketIo for MockIo {
         s.tx_ts_completions.retain(|c| c.cookie != cookie);
         Ok(old != s.tx_ts_requests.len())
     }
+    fn flush_transmit(&mut self) -> std::io::Result<usize> {
+        let mut s = self.0.lock().unwrap();
+        s.flush_epoch = s.flush_epoch.wrapping_add(1);
+        if let Some(cv) = &s.notify { cv.notify_all(); }
+        Ok(0)
+    }
     fn receive(&mut self, out: &mut [u8]) -> std::io::Result<Option<usize>> {
         Ok(self.receive_with_metadata(out)?.map(|r| r.len))
     }
@@ -317,9 +348,160 @@ impl PacketIo for MockIo {
         let mut s = self.0.lock().unwrap();
         s.receives += 1;
         let Some(entry) = s.incoming.pop_front() else { return Ok(None) };
+        s.rx_popped = s.rx_popped.wrapping_add(1);
+        s.last_rx_flush_epoch = s.flush_epoch;
         let (bytes, timestamps, tcp_segment_size) = entry?;
         if bytes.len() > out.len() { return Err(std::io::Error::from(std::io::ErrorKind::InvalidData)); }
         out[..bytes.len()].copy_from_slice(&bytes);
         Ok(Some(ReceivedPacket { len: bytes.len(), timestamps, tcp_segment_size, l4_checksum: Default::default() }))
+    }
+}
+
+#[cfg(feature = "linux")]
+pub(crate) mod mock_abi {
+    use super::*;
+    use std::sync::Condvar;
+    use std::time::{Duration, Instant};
+
+    pub(crate) const LOCAL_IP: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
+    pub(crate) const PEER_IP: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 2);
+    pub(crate) const LOCAL_MAC: [u8; 6] = [0x02, 0, 0, 0, 0, 1];
+    pub(crate) const PEER_MAC: [u8; 6] = [0x02, 0, 0, 0, 0, 2];
+
+    pub(crate) struct Wire {
+        pub state: Arc<Mutex<MockIoState>>,
+        pub cv: Arc<Condvar>,
+    }
+
+    impl Wire {
+        pub(crate) fn start(mut cfg: SocketConfig) -> Self {
+            if cfg.io.prefix.is_none() { cfg.io.prefix = Some(24); }
+            let cv = Arc::new(Condvar::new());
+            let state = Arc::new(Mutex::new(MockIoState {
+                layer: Some(PacketLayer::Ethernet),
+                mtu: Some(1500),
+                max_packet_len: Some(2048),
+                zc_flatten_to_sent: true,
+                notify: Some(cv.clone()),
+                ..Default::default()
+            }));
+            let st = state.clone();
+            crate::configure_with_packet_io(cfg, move || {
+                Ok(crate::EthernetPacketIo {
+                    io: Box::new(MockIo(st)),
+                    local_mac: LOCAL_MAC,
+                    next_hop_mac: Some(PEER_MAC),
+                })
+            })
+            .expect("configure_with_packet_io");
+            Self { state, cv }
+        }
+
+        pub(crate) fn start_default(notsent_lowat: u32, immediate_ack: bool, timestamps: bool) -> Self {
+            let mut cfg = SocketConfig::new("mock-abi", LOCAL_IP);
+            cfg.io.prefix = Some(24);
+            cfg.io.egress_capacity = 8;
+            cfg.socket.notsent_lowat = notsent_lowat;
+            cfg.tcp.connection.timestamps = timestamps;
+            cfg.tcp.connection.nagle = false;
+            cfg.tcp.connection.delayed_ack_us = if immediate_ack { 0 } else { 200_000 };
+            cfg.tcp.connection.adaptive_ack = !immediate_ack;
+            Self::start(cfg)
+        }
+
+        pub(crate) fn socket(&self) -> i32 {
+            let fd = unsafe { crate::ntcp_managed_socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, IPPROTO_TCP) };
+            assert!(fd >= 0, "ntcp_managed_socket failed: {}", errno());
+            fd
+        }
+
+        pub(crate) fn capture_ip(&self) -> Vec<u8> {
+            self.capture_ip_timeout(Duration::from_secs(3))
+                .expect("timed out waiting for MockIo TX frame")
+        }
+
+        pub(crate) fn capture_ip_timeout(&self, timeout: Duration) -> Option<Vec<u8>> {
+            let deadline = Instant::now() + timeout;
+            let mut g = self.state.lock().unwrap();
+            loop {
+                if let Some(frame) = g.sent.pop_front() {
+                    let payload = ntcp_ethernet::parse_ethernet(&frame).unwrap().payload;
+                    let total = if payload.len() >= 20 && payload[0] >> 4 == 4 {
+                        usize::from(u16::from_be_bytes([payload[2], payload[3]])).min(payload.len())
+                    } else {
+                        payload.len()
+                    };
+                    return Some(payload[..total].to_vec());
+                }
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() { return None; }
+                let (ng, _) = self.cv.wait_timeout(g, left).unwrap();
+                g = ng;
+            }
+        }
+
+        pub(crate) fn drain_sent(&self) {
+            self.state.lock().unwrap().sent.clear();
+        }
+
+        pub(crate) fn inject_ip(&self, ip_bytes: &[u8]) {
+            let mut frame = eth_frame(LOCAL_MAC, PEER_MAC, ntcp_ethernet::ETHERTYPE_IPV4, ip_bytes);
+            if frame.len() < 60 { frame.resize(60, 0); }
+            let mut g = self.state.lock().unwrap();
+            g.push_rx(frame);
+            self.cv.notify_all();
+        }
+
+        /// Injects an IP packet and waits until `Owner::run` completes a full loop iteration
+        /// (`receive_batch -> events -> service_egress -> events -> flush_transmit`) without calling `poll()`.
+        pub(crate) fn inject_ip_and_flush(&self, ip_bytes: &[u8]) {
+            let mut frame = eth_frame(LOCAL_MAC, PEER_MAC, ntcp_ethernet::ETHERTYPE_IPV4, ip_bytes);
+            if frame.len() < 60 { frame.resize(60, 0); }
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let mut g = self.state.lock().unwrap();
+            let target_rx = g.rx_popped.wrapping_add(g.incoming.len() as u64 + 1);
+            g.push_rx(frame);
+            loop {
+                let drained = g.rx_popped.wrapping_sub(target_rx) < (1u64 << 63);
+                let flushed = g.flush_epoch != g.last_rx_flush_epoch;
+                if drained && flushed {
+                    return;
+                }
+                let left = deadline.saturating_duration_since(Instant::now());
+                assert!(!left.is_zero(), "timed out waiting for Owner::run flush after inject");
+                let (ng, _) = self.cv.wait_timeout(g, left).unwrap();
+                g = ng;
+            }
+        }
+
+        pub(crate) fn inject_peer(&self, h: wire::Header, options: &[u8], payload: &[u8]) {
+            self.inject_ip(&ipv4_tcp(PEER_IP, LOCAL_IP, h, options, payload));
+        }
+
+        pub(crate) fn inject_peer_and_flush(&self, h: wire::Header, options: &[u8], payload: &[u8]) {
+            self.inject_ip_and_flush(&ipv4_tcp(PEER_IP, LOCAL_IP, h, options, payload));
+        }
+
+        pub(crate) fn connected_pair(&self, ts_opt: &[u8]) -> (i32, wire::Header) {
+            unsafe {
+                let (fd, addr) = (self.socket(), sockaddr_v4(PEER_IP, 8080));
+                assert_eq!((connect(fd, (&raw const addr).cast(), 16), errno()), (-1, EINPROGRESS));
+                let on = 1i32;
+                assert_eq!(setsockopt(fd, IPPROTO_TCP, TCP_INQ, (&raw const on).cast(), 4), 0);
+                let syn = parse_tcp(&self.capture_ip()).1.header;
+                let h = wire::Header {
+                    source_port: 8080,
+                    destination_port: syn.source_port,
+                    sequence: 100,
+                    acknowledgment: syn.sequence.wrapping_add(1),
+                    flags: wire::SYN | wire::ACK,
+                    window: 65535,
+                    urgent_pointer: 0,
+                };
+                self.inject_peer(h, ts_opt, &[]);
+                assert_eq!(parse_tcp(&self.capture_ip()).1.header.acknowledgment, 101);
+                (fd, wire::Header { sequence: 101, flags: wire::ACK, ..h })
+            }
+        }
     }
 }

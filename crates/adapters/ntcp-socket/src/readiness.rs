@@ -359,6 +359,33 @@ pub unsafe extern "C" fn ntcp_managed_epoll_ctl(epfd: i32, op: i32, fd: i32, p: 
     }) as i32
 }
 
+#[cfg(test)]
+type ReadyChangesHook = Box<dyn FnMut(u64, Vec<u64>) -> Result<Reply>>;
+
+#[cfg(test)]
+thread_local! {
+    static TEST_READY_CHANGES: std::cell::RefCell<Option<ReadyChangesHook>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_test_ready_changes(hook: Option<ReadyChangesHook>) {
+    TEST_READY_CHANGES.with(|h| *h.borrow_mut() = hook);
+}
+
+#[cfg(not(test))]
+#[inline(always)]
+fn ready_changes_call(since: u64, probe: Vec<u64>) -> Result<Reply> {
+    runtime().and_then(|rt| rt.call(0, Op::ReadyChanges(since, probe)))
+}
+
+#[cfg(test)]
+fn ready_changes_call(since: u64, probe: Vec<u64>) -> Result<Reply> {
+    if let Some(res) = TEST_READY_CHANGES.with(|h| h.borrow_mut().as_mut().map(|f| f(since, probe.clone()))) {
+        return res;
+    }
+    runtime().and_then(|rt| rt.call(0, Op::ReadyChanges(since, probe)))
+}
+
 unsafe fn epwait(epfd: i32, p: *mut epoll_event, max: i32, timeout: i32, mask: *const sigset_t) -> Result<i64> {
     if !is_epoll(epfd)? {
         return raw(unsafe { syscall(SYS_epoll_pwait, epfd, p, max, timeout, mask, 8) });
@@ -393,7 +420,7 @@ unsafe fn epwait(epfd: i32, p: *mut epoll_event, max: i32, timeout: i32, mask: *
         if native_count == cap {
             return Ok(native_count as i64);
         }
-        let reply = match runtime().and_then(|rt| rt.call(0, Op::ReadyChanges(since, probe))) {
+        let reply = match ready_changes_call(since, probe) {
             Ok(r) => r,
             Err(_) if native_count != 0 => return Ok(native_count as i64),
             Err(e) => return Err(e),

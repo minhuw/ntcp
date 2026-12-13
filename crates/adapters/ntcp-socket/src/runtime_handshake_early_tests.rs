@@ -7,7 +7,7 @@ fn paired_completion_preserves_authorized_terminal_prefix_for_every_start() {
     for mode in ["connect", "msg-cold", "msg-warm", "deferred-cold", "deferred-warm"] {
         for cause in ["reset", "hard-icmp", "application", "abort", "abandon"] {
             for consumed in [false, true] {
-                let (mut a, mut b, la, lb) = warm_pair(Profile::Pipeline, false);
+                let (mut a, mut b, la, lb) = warm_pair(NetProfile::Pipeline, false);
                 let (ca, cb) = (stage(&mut a, la, aa), stage(&mut b, lb, ba));
                 if mode.ends_with("cold") { a.endpoint.clear_fast_open_client_cache(); }
                 if cause == "application" { set(&mut a, ca, IPPROTO_TCP, TCP_USER_TIMEOUT, 100); }
@@ -29,8 +29,12 @@ fn paired_completion_preserves_authorized_terminal_prefix_for_every_start() {
                     "application" => { a.test_now = Some(a.now() + 100_000); a.endpoint.on_timeout(a.now(), BUDGET).unwrap(); ETIMEDOUT }
                     "abort" => { a.endpoint.abort(id).unwrap(); ECONNABORTED }
                     _ => {
-                        (a.execute(0, Op::LocalResourceReject(true)).unwrap(), a.service_egress().unwrap(), assert!(a.endpoint.is_output_reserved(id)));
-                        (a.test_now = Some(a.now() + a.reservation_timeout_us), a.expire_egress(a.now()).unwrap(), a.execute(0, Op::LocalResourceReject(false)).unwrap());
+                        mock_io(&a).lock().unwrap().reject = true;
+                        a.service_egress().unwrap();
+                        assert!(a.endpoint.is_output_reserved(id));
+                        a.test_now = Some(a.now() + a.reservation_timeout_us);
+                        a.expire_egress(a.now()).unwrap();
+                        mock_io(&a).lock().unwrap().reject = false;
                         ECONNABORTED
                     }
                 };

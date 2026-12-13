@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: MIT AND GPL-2.0-or-later
 // TCP Fast Open client and listener socket behavior over bounded in-memory
 // PacketIo and production Egress. The tfo_* helpers are shared across packet suites.
-use super::memory::tests::{cid, exchange, owner, receive, segment};
+use super::l2::mock_net::{
+    NetProfile, capture as mock_capture, cid, deliver as mock_deliver, exchange, mock_io,
+    no_output as mock_no_output, owner, profile_config, segment, try_capture,
+};
 use super::tests::new;
 use super::*;
-use crate::packet_profile::Profile;
 
 #[path = "runtime_handshake_early_tests.rs"]
 mod handshake_early;
@@ -18,7 +20,7 @@ fn accept_read(o: &mut Owner, l: u64, n: usize) -> Vec<u8> { let s = accept(o, l
 fn send_buf(b: &[u8], f: i32) -> Op { Op::Send(vec![(b.as_ptr() as usize, b.len())], f) }
 fn tfo_send(b: &[u8], f: i32) -> Op { Op::SendTo(vec![(b.as_ptr() as usize, b.len())], f, Some(remote()), None) }
 fn wait_req(id: u64, op: Op) -> (Request, Receiver<Result<Reply>>) { let (reply, rx) = mpsc::sync_channel(1); (Request { id, op: Op::Wait(Box::new(op), None), reply, deadline: None, send: None, closing: None }, rx) }
-fn drain_egress(a: &mut Owner) { a.service_egress().unwrap(); while a.execute(0, Op::Capture(65535)).is_ok() {} }
+fn drain_egress(a: &mut Owner) { a.service_egress().unwrap(); while try_capture(a).is_some() {} }
 fn defer_connect(a: &mut Owner, id: u64) { set(a, id, IPPROTO_TCP, TCP_FASTOPEN_CONNECT, 1); assert_eq!(a.execute(id, Op::Connect(remote())).unwrap().value, 0); }
 fn tfo_listener_at(b: &mut Owner, addr: SocketAddr, backlog: i32) -> u64 { let l = new(b, SOCK_NONBLOCK); (set(b, l, IPPROTO_TCP, TCP_FASTOPEN, 4), b.execute(l, Op::Bind(addr)).unwrap(), b.execute(l, Op::Listen(backlog)).unwrap()); l }
 fn warm_cookie(a: &mut Owner, b: &mut Owner, l: u64, iw10: bool) {
@@ -28,19 +30,20 @@ fn warm_cookie(a: &mut Owner, b: &mut Owner, l: u64, iw10: bool) {
     if iw10 { for (ep, id) in [(&a.endpoint, cid(a, c)), (&b.endpoint, cid(b, s))] { let i = ep.transport_info(id).unwrap(); assert_eq!(i.cwnd, 10 * i.mss); } }
     (a.execute(c, Op::Close).unwrap(), b.execute(s, Op::Close).unwrap(), exchange(a, b), assert!(!a.sockets.contains_key(&c)));
 }
-fn tfo_setup(warm: bool) -> (Owner, Owner, u64) { tfo_setup_profile(warm, false, 4, Profile::Pipeline) }
-fn tfo_setup_profile(warm: bool, linux: bool, backlog: i32, profile: Profile) -> (Owner, Owner, u64) {
+fn tfo_setup(warm: bool) -> (Owner, Owner, u64) { tfo_setup_profile(warm, false, 4, NetProfile::Pipeline) }
+fn tfo_setup_profile(warm: bool, linux: bool, backlog: i32, profile: NetProfile) -> (Owner, Owner, u64) {
     let (mut a, mut b) = (owner(1, profile, 8), owner(2, profile, 8));
     let l = tfo_listener_at(&mut b, remote(), backlog);
     #[cfg(feature = "tfo-linux-cookie")]
     if linux { crate::runtime::cookie_policy_tests::configure_key(&mut b, 7, Default::default()); b.execute(l, Op::SetFastOpenKey(LinuxSipHash24Key::new([7; 16]))).unwrap(); }
     let _ = linux;
-    if warm { warm_cookie(&mut a, &mut b, l, matches!(profile, Profile::Upstream(_))); assert!(a.endpoint.has_fast_open_cookie(a.now(), a.local, b.local).unwrap()); }
+    if warm { warm_cookie(&mut a, &mut b, l, matches!(profile, NetProfile::EarlyResponse { .. })); assert!(a.endpoint.has_fast_open_cookie(a.now(), a.local, b.local).unwrap()); }
     (a, b, l)
 }
-pub(super) fn tfo_capture(a: &mut Owner) -> Vec<u8> { a.service_egress().unwrap(); a.execute(0, Op::Capture(65535)).unwrap().bytes }
-pub(super) fn tfo_deliver(b: &mut Owner, bytes: Vec<u8>) { b.execute(0, Op::Inject(bytes)).unwrap(); receive(b); }
-pub(super) fn tfo_no_output(a: &mut Owner) { a.service_egress().unwrap(); assert_eq!(a.execute(0, Op::Capture(65535)).unwrap_err(), EAGAIN); }
+#[track_caller]
+pub(super) fn tfo_capture(a: &mut Owner) -> Vec<u8> { mock_capture(a) }
+pub(super) fn tfo_deliver(b: &mut Owner, bytes: Vec<u8>) { mock_deliver(b, bytes); }
+pub(super) fn tfo_no_output(a: &mut Owner) { mock_no_output(a); }
 fn pump_until_read(a: &mut Owner, b: &mut Owner, srv: u64, out: &mut Vec<u8>, target: usize, end_us: u64) {
     for now in (11000..end_us).step_by(10000) {
         (a.test_now, b.test_now) = (Some(now), Some(now));
@@ -62,8 +65,8 @@ fn tfo_early_terminal_input(b: &mut Owner, syn: &[u8], flags: u8) {
 #[test]
 fn native_upstream_early_rfc5681_and_complete_bidirectional_streams() {
     for (reno, no_gso) in [(false, false), (true, true)] {
-        let profile = Profile::Upstream(crate::packet_profile::UpstreamOptions { early_response: true, receive64k: true, immediate_ack: true, reno, no_gso, ..Default::default() });
-        let cfg = crate::packet_profile::config(profile);
+        let profile = NetProfile::EarlyResponse { reno, gso: !no_gso };
+        let cfg = profile_config(Ipv4Addr::new(192, 0, 2, 1).into(), profile, 128, 2).tcp;
         assert!(cfg.connection.initial_window == ntcp::InitialWindow::Iw10 && cfg.connection.fast_open_early_response);
         let (mut a, mut b, l) = tfo_setup_profile(true, false, 4, profile);
         let c = new(&mut a, SOCK_NONBLOCK);
@@ -86,7 +89,7 @@ fn native_upstream_early_rfc5681_and_complete_bidirectional_streams() {
         a.execute(c, send_buf(&stream, 0)).unwrap();
         for _ in 0..16 {
             a.service_egress().unwrap();
-            while let Ok(pkt) = a.execute(0, Op::Capture(65535)) { let len = segment(&pkt.bytes).payload.len(); assert!(len <= 1448); bytes += len; pkts.push(pkt.bytes); }
+            while let Some(pkt) = try_capture(&mut a) { let len = segment(&pkt).payload.len(); assert!(len <= 1448); bytes += len; pkts.push(pkt); }
             if bytes == stream.len() { break; }
         }
         assert!(bytes > 4344 && bytes <= 14480 && bytes <= stream.len());
@@ -141,7 +144,7 @@ fn native_fast_open_exact_pending_threshold_cookie_responses_and_recovery() {
         (syn, tfo_capture(b))
     };
     for linux in [false, #[cfg(feature = "tfo-linux-cookie")] true] {
-        let (mut a, mut b, l) = tfo_setup_profile(true, linux, 16, Profile::Pipeline);
+        let (mut a, mut b, l) = tfo_setup_profile(true, linux, 16, NetProfile::Pipeline);
         for (lvl, opt, val) in [(SOL_SOCKET, SO_SNDBUF, 4096), (SOL_SOCKET, SO_RCVBUF, 4096), (IPPROTO_TCP, TCP_FASTOPEN, 2)] { set(&mut b, l, lvl, opt, val); }
         assert_eq!(get(&mut b, l, IPPROTO_TCP, TCP_FASTOPEN), 2);
         let mut pending = Vec::new();
@@ -151,7 +154,7 @@ fn native_fast_open_exact_pending_threshold_cookie_responses_and_recovery() {
             if i < 2 { let s = accept(&mut b, l); assert_eq!((read_bytes(&mut b, s, 5).as_slice(), b.endpoint.state(cid(&b, s))), (&b"early"[..], Ok(State::SynReceived))); pending.push((s, syn, sa)); }
             else { assert_eq!(b.execute(l, Op::Accept(SOCK_NONBLOCK)).unwrap_err(), EAGAIN); }
         }
-        let mut cold = owner(1, Profile::Pipeline, 8);
+        let mut cold = owner(1, NetProfile::Pipeline, 8);
         let c = new(&mut cold, SOCK_NONBLOCK);
         (cold.execute(c, Op::Bind("192.0.2.1:49000".parse().unwrap())).unwrap(), assert_eq!(cold.execute(c, tfo_send(b"cold", MSG_FASTOPEN)).unwrap_err(), EINPROGRESS));
         let syn = tfo_capture(&mut cold);
@@ -259,7 +262,7 @@ fn fast_open_blocking_hit_and_miss_wait_handshake_and_complete_iovecs() {
 
 #[test]
 fn fast_open_options_mss_blocking_and_close_barrier() {
-    let mut a = owner(1, Profile::Pipeline, 8);
+    let mut a = owner(1, NetProfile::Pipeline, 8);
     let (id, plain) = (new(&mut a, SOCK_NONBLOCK), new(&mut a, SOCK_NONBLOCK));
     for opt in [TCP_FASTOPEN, TCP_FASTOPEN_CONNECT] { assert_eq!((get(&mut a, id, IPPROTO_TCP, opt), a.execute(id, Op::Set(IPPROTO_TCP, opt, -1)).unwrap_err()), (0, EINVAL)); set(&mut a, id, IPPROTO_TCP, opt, 1); assert_eq!(get(&mut a, id, IPPROTO_TCP, opt), 1); set(&mut a, id, IPPROTO_TCP, opt, 0); }
     assert_eq!(a.execute(id, Op::Set(IPPROTO_TCP, TCP_FASTOPEN_CONNECT, 2)).unwrap_err(), EINVAL);
@@ -290,9 +293,9 @@ fn fast_open_options_mss_blocking_and_close_barrier() {
         (assert_eq!((segment(&syn).options.mss, segment(&syn).payload), (Some(1040), &data[..1000])), tfo_deliver(&mut b, syn), exchange(&mut a, &mut b), assert!(a.service(&mut req) && rx.recv().unwrap().unwrap().value == 2000), exchange(&mut a, &mut b), assert_eq!(accept_read(&mut b, l, BYTES), data));
     }
     for disabled in [false, true] {
-        let (_, profile) = crate::packet_profile::profile("upstream,local=192.0.2.2,tfo-listen,budget224m,prealloc3").unwrap();
-        let (mut b, mut a) = (owner(2, profile, 32), owner(1, Profile::Pipeline, 32));
+        let (mut b, mut a) = (owner(2, NetProfile::Pipeline, 32), owner(1, NetProfile::Pipeline, 32));
         let l = new(&mut b, SOCK_NONBLOCK);
+        set(&mut b, l, IPPROTO_TCP, TCP_FASTOPEN, 128);
         assert_eq!(get(&mut b, l, IPPROTO_TCP, TCP_FASTOPEN), 128);
         if disabled { set(&mut b, l, IPPROTO_TCP, TCP_FASTOPEN, 0); }
         (b.execute(l, Op::Bind(remote())).unwrap(), b.execute(l, Op::Listen(4)).unwrap(), warm_cookie(&mut a, &mut b, l, false));
@@ -322,12 +325,12 @@ fn fast_open_options_mss_blocking_and_close_barrier() {
         }
     }
     let (mut a, _, _) = tfo_setup(true);
-    for _ in 0..8 { assert_eq!(a.packets.as_mut().unwrap().transmit(&[0]).unwrap(), TxOutcome::Submitted); }
+    mock_io(&a).lock().unwrap().block = true;
     let (c, (reply, rx)) = (new(&mut a, SOCK_NONBLOCK), mpsc::sync_channel(1));
     (assert_eq!(a.execute(c, tfo_send(b"held", MSG_FASTOPEN)).unwrap().value, 4), a.service_egress().unwrap(), assert!(a.endpoint.is_output_reserved(cid(&a, c))));
     let mut req = Request { id: c, op: Op::Close, reply, deadline: None, send: None, closing: None };
     assert!(!a.service(&mut req) && a.sockets.contains_key(&c) && rx.try_recv().is_err());
-    for _ in 0..8 { assert_eq!(a.execute(0, Op::Capture(65535)).unwrap().bytes, [0]); }
+    mock_io(&a).lock().unwrap().block = false;
     (a.test_now = Some(a.now() + 1000), assert_eq!(segment(&tfo_capture(&mut a)).payload, b"held"), assert!(!a.service(&mut req) && !a.sockets.contains_key(&c)), a.service_egress().unwrap(), assert!(a.service(&mut req)), rx.recv().unwrap().unwrap());
 }
 
@@ -491,7 +494,7 @@ fn copied_initial_tfo_zerocopy_lifecycle_and_edge_cases() {
         for cancelled in [false, true] {
             let mut f = Flight::new(deferred, warm, false, 500);
             if cancelled { let mut s = f.request.send.take().unwrap(); assert_eq!(f.a.finish_send(f.client, &mut s, Err(ECANCELED)).unwrap_err(), ECANCELED); }
-            else { f.request.deadline = Some(Instant::now() - std::time::Duration::from_millis(1)); assert!(f.a.service(&mut f.request) && f.result.try_recv().unwrap().unwrap_err() == EAGAIN); }
+            else { f.request.deadline = Some(MonotonicTime::Real(Instant::now() - std::time::Duration::from_millis(1))); assert!(f.a.service(&mut f.request) && f.result.try_recv().unwrap().unwrap_err() == EAGAIN); }
             f.assert_zc(0, 0, 0, None);
         }
         let (mut f, mut f2) = (Flight::new(deferred, warm, false, 500), Flight::new(deferred, warm, false, 500));
@@ -529,7 +532,7 @@ fn copied_initial_tfo_zerocopy_lifecycle_and_edge_cases() {
     }
 }
 
-fn warm_pair(profile: Profile, linux: bool) -> (Owner, Owner, u64, u64) {
+fn warm_pair(profile: NetProfile, linux: bool) -> (Owner, Owner, u64, u64) {
     let (mut a, mut b) = (owner(1, profile, 128), owner(2, profile, 128));
     let (la, lb) = (tfo_listener_at(&mut a, "192.0.2.1:9000".parse().unwrap(), 4), tfo_listener_at(&mut b, "192.0.2.2:9001".parse().unwrap(), 4));
     #[cfg(feature = "tfo-linux-cookie")]
@@ -554,7 +557,7 @@ fn start(o: &mut Owner, id: u64, peer: SocketAddr, mode: &str, data: &[u8]) {
 #[test]
 fn native_simultaneous_tfo_streams_drain_and_stale_authority() {
     let (aa, ba) = ("192.0.2.1:42000".parse().unwrap(), "192.0.2.2:42001".parse().unwrap());
-    for (mode, profile, linux) in [("msg", Profile::PipelineGso, false), ("deferred", Profile::Pipeline, false), ("ordinary", Profile::Pipeline, false), ("msg", Profile::Pipeline, cfg!(feature = "tfo-linux-cookie"))] {
+    for (mode, profile, linux) in [("msg", NetProfile::PipelineGso, false), ("deferred", NetProfile::Pipeline, false), ("ordinary", NetProfile::Pipeline, false), ("msg", NetProfile::Pipeline, cfg!(feature = "tfo-linux-cookie"))] {
         let (mut a, mut b, la, lb) = warm_pair(profile, linux);
         let (ca, cb) = (stage(&mut a, la, aa), stage(&mut b, lb, ba));
         (start(&mut a, ca, ba, mode, b"from-A"), start(&mut b, cb, aa, "msg", b"from-B"));
@@ -566,13 +569,13 @@ fn native_simultaneous_tfo_streams_drain_and_stale_authority() {
         if mode == "ordinary" { a.execute(ca, Op::Write(b"from-A".to_vec())).unwrap(); exchange(&mut a, &mut b); }
         (assert_eq!((read_bytes(&mut a, ca, 64).as_slice(), read_bytes(&mut b, cb, 64).as_slice()), (&b"om-B"[..], &b"from-A"[..])), a.execute(ca, Op::FinishConnect).unwrap(), b.execute(cb, Op::FinishConnect).unwrap());
     }
-    let (mut a, mut b, la, lb) = warm_pair(Profile::Pipeline, false);
+    let (mut a, mut b, la, lb) = warm_pair(NetProfile::Pipeline, false);
     let (ca, cb) = (stage(&mut a, la, aa), stage(&mut b, lb, ba));
     (start(&mut a, ca, ba, "msg", b"from-A"), start(&mut b, cb, aa, "msg", b"from-B"));
     let (sa, sb) = (tfo_capture(&mut a), tfo_capture(&mut b));
     (tfo_deliver(&mut a, sb), tfo_deliver(&mut b, sa), b.execute(cb, Op::Close).unwrap(), tfo_deliver(&mut a, tfo_capture(&mut b)));
     assert_eq!((read_bytes(&mut a, ca, 64).as_slice(), a.execute(ca, Op::Read(1)).unwrap_err(), get(&mut a, ca, SOL_SOCKET, SO_ERROR)), (&b"from-B"[..], ECONNREFUSED, 0));
-    let (mut a, _, la, _) = warm_pair(Profile::Pipeline, false);
+    let (mut a, _, la, _) = warm_pair(NetProfile::Pipeline, false);
     let fd = stage(&mut a, la, aa);
     (assert_eq!(a.execute(fd, Op::SetFastOpenReceiveAuthority(Some(fd))).unwrap_err(), EINVAL), a.execute(la, Op::Close).unwrap());
     let before = a.endpoint.buffer_bytes();

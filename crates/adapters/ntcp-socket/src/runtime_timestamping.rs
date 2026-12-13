@@ -132,7 +132,7 @@ pub(super) struct ClockPair {
 impl ClockPair {
     pub(super) fn sample(owner: &mut Owner) -> Result<Self> {
         let before = owner.clock()?;
-        let realtime = realtime();
+        let realtime = owner.realtime_ns();
         let after = owner.clock()?;
         Ok(Self { ticks: before + (after - before) / 2, realtime })
     }

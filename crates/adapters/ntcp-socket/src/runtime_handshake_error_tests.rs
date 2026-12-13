@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: MIT AND GPL-2.0-or-later
 // Compare completion stages, retaining each API's distinct admission result.
 use super::fast_open_tests::{tfo_capture, tfo_deliver, tfo_no_output};
-use super::memory::tests::{cid, exchange};
+use super::l2::mock_net::{LIMIT, NetProfile, cid, exchange, mock_io, owner_ip, try_capture};
 use super::tests::new;
 use super::*;
-use crate::packet_profile::Profile;
 use crate::test_support::{icmp4_error, icmp6_error, parse_tcp};
 
 #[path = "runtime_handshake_startup_tests.rs"]
@@ -24,13 +23,12 @@ fn segment(p: &[u8]) -> ntcp::wire::Segment<'_> { parse_tcp(p).1 }
 fn so_err(a: &mut Owner, id: u64) -> i32 { a.execute(id, Op::Get(SOL_SOCKET, SO_ERROR)).unwrap().value }
 fn tx_info(a: &mut Owner, id: u64) -> Vec<u8> { a.execute(id, Op::Transport(1)).unwrap().bytes }
 fn set_opt(a: &mut Owner, id: u64, l: i32, o: i32, v: i32) { a.execute(id, Op::Set(l, o, v)).unwrap(); }
-fn setup(v6: bool, warm: bool) -> (Owner, Owner, u64, SocketAddr) { setup_bounded(v6, warm, crate::packet_profile::LIMIT) }
+fn setup(v6: bool, warm: bool) -> (Owner, Owner, u64, SocketAddr) { setup_bounded(v6, warm, LIMIT) }
 fn setup_bounded(v6: bool, warm: bool, cap: usize) -> (Owner, Owner, u64, SocketAddr) {
     let addrs: [IpAddr; 2] = if v6 { ["2001:db8::1", "2001:db8::2"] } else { ["192.0.2.1", "192.0.2.2"] }.map(|s| s.parse().unwrap());
-    let [mut a, mut b] = addrs.map(|l| { let mut o = Owner::packet_with_options((l, Profile::Pipeline), crate::packet_test::Options { queue_capacity: 8, egress_capacity: 2 }).unwrap(); o.test_now = Some(1000); o });
-    let mut cfg = crate::packet_profile::config(Profile::Pipeline);
-    cfg.max_connections = cap;
-    (a.replace_packet_endpoint(cfg).unwrap(), a.endpoint.enable_fast_open().unwrap(), a.enable_egress(2, None).unwrap());
+    let mut a = owner_ip(addrs[0], NetProfile::Pipeline, 8, cap, 2);
+    let mut b = owner_ip(addrs[1], NetProfile::Pipeline, 8, LIMIT, 2);
+    a.endpoint.enable_fast_open().unwrap();
     let (remote, l) = (SocketAddr::new(b.local, 8080), new(&mut b, SOCK_NONBLOCK));
     (set_opt(&mut b, l, IPPROTO_TCP, TCP_FASTOPEN, 4), b.execute(l, Op::Bind(remote)).unwrap(), b.execute(l, Op::Listen(8)).unwrap());
     if warm {
@@ -88,19 +86,19 @@ fn fatal_case(v6: bool, mode: Open, failure: Failure, blocking: bool, consume: b
     if matches!(failure, Failure::Application | Failure::ApplicationHeld) { set_opt(&mut a, c, IPPROTO_TCP, TCP_USER_TIMEOUT, 100); }
     if matches!(failure, Failure::SynBudget) { set_opt(&mut a, c, IPPROTO_TCP, TCP_SYNCNT, 1); }
     if matches!(failure, Failure::ApplicationHeld) {
-        a.packets = Some(PacketBackend::new(Profile::Pipeline, a.local, 1).unwrap());
+        mock_io(&a).lock().unwrap().queue_capacity = Some(1);
         let h = new(&mut a, SOCK_NONBLOCK);
         (assert_eq!(a.execute(h, Op::Connect(SocketAddr::new(remote.ip(), 8090))).unwrap_err(), EINPROGRESS), a.service_egress().unwrap());
     }
-    if matches!(failure, Failure::Abandon) { a.execute(0, Op::LocalResourceReject(true)).unwrap(); }
+    if matches!(failure, Failure::Abandon) { mock_io(&a).lock().unwrap().reject = true; }
     let (mut req, rx) = start_open(&mut a, c, mode, remote, blocking);
     let (failed, started, before) = (cid(&a, c), a.now(), a.execute(c, Op::Ready).unwrap());
     assert!(a.endpoint.state(failed) == Ok(State::SynSent) && a.execute(c, Op::FinishConnect).unwrap_err() == EAGAIN && before.value & (EPOLLOUT | EPOLLERR | EPOLLHUP) == 0);
     if matches!(failure, Failure::SynBudget) { assert_eq!(a.endpoint.handshake_retransmission_limit(failed).unwrap(), NonZeroU8::new(1)); }
     let syn = if matches!(failure, Failure::Abandon | Failure::ApplicationHeld) {
         (a.service_egress().unwrap(), assert!(a.endpoint.is_output_reserved(failed)));
-        if matches!(failure, Failure::ApplicationHeld) { let h = a.execute(0, Op::Capture(65535)).unwrap().bytes; assert!(segment(&h).header.source_port != a.endpoint.tuple(failed).unwrap().local.port() && a.endpoint.transport_info(failed).unwrap().rto_backoff == 0); }
-        assert_eq!(a.execute(0, Op::Capture(65535)).unwrap_err(), EAGAIN); None
+        if matches!(failure, Failure::ApplicationHeld) { let h = try_capture(&mut a).unwrap(); assert!(segment(&h).header.source_port != a.endpoint.tuple(failed).unwrap().local.port() && a.endpoint.transport_info(failed).unwrap().rto_backoff == 0); }
+        assert!(try_capture(&mut a).is_none()); None
     } else {
         let syn = tfo_capture(&mut a);
         assert!(segment(&syn).header.flags & ntcp::wire::SYN != 0 && segment(&syn).payload == if mode.warm() { &b"hello"[..] } else { &[][..] });
@@ -111,7 +109,7 @@ fn fatal_case(v6: bool, mode: Open, failure: Failure, blocking: bool, consume: b
         Failure::Hard(code) => { let f = feedback(&syn.unwrap(), if v6 { 1 } else { 3 }, code); let d = ntcp_icmp::decode_icmp(&f).unwrap(); assert_eq!(if v6 { d.ipv6_network_error() } else { d.ipv4_network_error() }, Some(ntcp::NetworkError::HardUnreachable)); tfo_deliver(&mut a, f); }
         Failure::Abort => a.endpoint.abort(failed).unwrap(),
         Failure::Cancel => a.endpoint.shutdown(failed).unwrap(),
-        Failure::Abandon => { a.test_now = Some(started + a.reservation_timeout_us); a.expire_egress(a.now()).unwrap(); a.execute(0, Op::LocalResourceReject(false)).unwrap(); }
+        Failure::Abandon => { a.test_now = Some(started + a.reservation_timeout_us); a.expire_egress(a.now()).unwrap(); mock_io(&a).lock().unwrap().reject = false; }
         Failure::ApplicationHeld => { a.test_now = Some(started + 100_000); a.expire_egress(a.now()).unwrap(); assert!(!a.endpoint.is_output_reserved(failed)); }
         Failure::Application | Failure::R2 | Failure::SynBudget => {
             let mut retries = 0;
@@ -120,7 +118,7 @@ fn fatal_case(v6: bool, mode: Open, failure: Failure, blocking: bool, consume: b
                 (a.test_now = Some(now - 1), a.endpoint.on_timeout(now - 1, BUDGET).unwrap(), assert_eq!(a.endpoint.state(failed).unwrap(), State::SynSent), a.test_now = Some(now), a.endpoint.on_timeout(now, BUDGET).unwrap(), a.events());
                 if a.endpoint.state(failed).unwrap() == State::Closed { break; }
                 a.service_egress().unwrap();
-                while let Ok(r) = a.execute(0, Op::Capture(65535)) { assert_ne!(segment(&r.bytes).header.flags & ntcp::wire::SYN, 0); retries += 1; }
+                while let Some(bytes) = try_capture(&mut a) { assert_ne!(segment(&bytes).header.flags & ntcp::wire::SYN, 0); retries += 1; }
             }
             match failure { Failure::Application => assert_eq!((a.now() - started, retries), (100_000, 0)), Failure::SynBudget => assert_eq!((a.now() - started, retries), (3_000_000, 1)), _ => assert!(a.now() - started >= 180_000_000 && retries > 1) }
         }
@@ -138,7 +136,7 @@ fn fatal_case(v6: bool, mode: Open, failure: Failure, blocking: bool, consume: b
     if matches!(failure, Failure::SynBudget) { assert_eq!(a.execute(c, Op::Get(IPPROTO_TCP, TCP_SYNCNT)).unwrap().value, 1); }
     let after_complete = a.execute(c, Op::Ready).unwrap().value;
     (assert_eq!(after_complete, 0), a.service_egress().unwrap());
-    while a.execute(0, Op::Capture(65535)).is_ok() {}
+    while try_capture(&mut a).is_some() {}
     assert!(!a.endpoint.connection_exists(failed) && tx_info(&mut a, c) == terminal);
     for n in [0, 1, 7, 24, 148, 192, 193, 280, 512] { assert_eq!(a.execute(c, Op::TransportPrefix(1, n)).unwrap().bytes, terminal[..n.min(280)]); }
     assert_eq!((a.execute(c, Op::Connect(SocketAddr::new(remote.ip(), 0))).unwrap_err(), a.execute(c, Op::SendTo(vec![(0, 2)], MSG_FASTOPEN, Some(remote), None)).unwrap_err(), tx_info(&mut a, c)), (EINVAL, EFAULT, terminal));

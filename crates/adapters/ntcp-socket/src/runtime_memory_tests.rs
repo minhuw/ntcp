@@ -110,7 +110,7 @@ fn bounded_ip_backend_capacity_gso_pacing_and_admission_retries() {
 
     let (tx, reqs) = mpsc::sync_channel::<Request>(1);
     let wake = unsafe { syscall(SYS_eventfd2, 0, EFD_NONBLOCK | EFD_CLOEXEC) as i32 };
-    let rt = Runtime { tx, wake, family: AF_INET, io_limit: 65535, stop: Default::default(), worker: Mutex::new(None) };
+    let rt = Runtime { tx, wake, family: AF_INET, io_limit: 65535, stop: Default::default(), worker: Mutex::new(None), virtual_clocks: None };
     let w = std::thread::spawn(move || { for r in [Err(EAGAIN), Ok(Reply::default())] { let req = reqs.recv().unwrap(); assert!(req.id == 42 && matches!(req.op, Op::Close)); req.reply.send(r).unwrap(); } });
     rt.call(42, Op::Close).unwrap(); w.join().unwrap();
 }

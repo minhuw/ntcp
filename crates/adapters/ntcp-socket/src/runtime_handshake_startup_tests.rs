@@ -10,9 +10,9 @@ fn assert_unchanged(a: &mut Owner, c: u64, def: Option<SocketAddr>, bufs: usize,
 fn startup_capacity_is_real_transactional_admission_not_a_handshake_timeout() {
     for (v6, mode) in [false, true].into_iter().flat_map(|v| OPENS.into_iter().map(move |m| (v, m))) {
         let (mut a, _b, _, remote) = setup_bounded(v6, mode.warm(), 1);
+        let c = socket(&mut a, mode, remote, false);
         let holder = new(&mut a, SOCK_NONBLOCK);
         (assert_eq!(a.execute(holder, Op::Connect(SocketAddr::new(remote.ip(), 8090))).unwrap_err(), EINPROGRESS), tfo_capture(&mut a));
-        let c = socket(&mut a, mode, remote, false);
         let (bufs, opts, term, def) = (a.endpoint.buffer_bytes(), a.connection_options.clone(), tx_info(&mut a, c), a.sockets[&c].deferred_peer);
         (assert_eq!(a.execute(c, mode.op(remote)).unwrap_err(), ENOBUFS), assert_unchanged(&mut a, c, def, bufs, &opts, &term), tfo_no_output(&mut a));
         if mode.warm() { assert!(a.endpoint.can_defer_fast_open(a.now(), a.local, remote).unwrap()); }
@@ -35,10 +35,9 @@ fn startup_port_exhaustion_is_transactional_and_never_falls_back() {
             let op = if mode.connect() || mode.deferred() { Op::Connect(invalid) } else { Op::SendTo(vec![(b"hello".as_ptr() as usize, 5)], MSG_FASTOPEN, Some(invalid), None) };
             (assert_eq!(a.execute(c, op).unwrap_err(), EINVAL), assert_unchanged(&mut a, c, None, bufs, &opts, &term));
         }
-        let backend = a.packets.take();
         (a.execute(holder, Op::Bind(SocketAddr::new(a.local, 33000))).unwrap(), a.ephemeral_ports = 33000..=33000);
         let op = if mode.deferred() { Op::Connect(remote) } else { mode.op(remote) };
-        (assert!(a.execute(c, op).unwrap_err() == EADDRNOTAVAIL && a.sockets[&c].local.is_none()), assert_unchanged(&mut a, c, None, bufs, &opts, &term), a.packets = backend, tfo_no_output(&mut a));
+        (assert!(a.execute(c, op).unwrap_err() == EADDRNOTAVAIL && a.sockets[&c].local.is_none()), assert_unchanged(&mut a, c, None, bufs, &opts, &term), tfo_no_output(&mut a));
         if mode.warm() { assert!(a.endpoint.can_defer_fast_open(a.now(), a.local, remote).unwrap()); }
     }
 }
@@ -65,6 +64,6 @@ fn handshake_feedback_rejects_forged_checksums_tuples_and_unsubmitted_sequences(
         }
         let mut corrupt = hard.clone();
         corrupt[if v6 { 42 } else { 22 }] ^= 1;
-        (assert_eq!((a.execute(0, Op::Inject(corrupt)).unwrap_err(), a.endpoint.transport_info(id).unwrap()), (EINVAL, before)), tfo_deliver(&mut a, hard), assert_eq!((a.endpoint.state(id).unwrap(), so_err(&mut a, c)), (State::Closed, EHOSTUNREACH)));
+        (tfo_deliver(&mut a, corrupt), assert_eq!((a.endpoint.transport_info(id).unwrap(), so_err(&mut a, c)), (before, 0)), tfo_deliver(&mut a, hard), assert_eq!((a.endpoint.state(id).unwrap(), so_err(&mut a, c)), (State::Closed, EHOSTUNREACH)));
     }
 }

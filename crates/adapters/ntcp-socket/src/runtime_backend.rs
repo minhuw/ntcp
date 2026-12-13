@@ -299,6 +299,30 @@ fn join_groups(io: &AfPacket, index: u32, address: std::net::Ipv6Addr) -> Result
 }
 
 impl Owner {
+    #[cfg(test)]
+    pub(super) fn mock_owner(
+        config: &SocketConfig,
+        state: std::sync::Arc<std::sync::Mutex<crate::test_support::MockIoState>>,
+        local_mac: [u8; 6],
+        next_hop_mac: [u8; 6],
+        secret: [u8; 32],
+    ) -> Result<Self> {
+        let local = config.io.address;
+        let prefix = config.io.prefix.unwrap_or(if local.is_ipv6() { 64 } else { 24 });
+        let io = crate::test_support::MockIo(state.clone());
+        let tcp = backend_config_family(config.tcp.clone(), &io, local)?;
+        let backend = EthernetBackend::new(Box::new(io), local_mac, Some(next_hop_mac));
+        let mut ports = Vec::new();
+        ports.try_reserve_exact(1).map_err(|_| ENOMEM)?;
+        ports.push(Port::ethernet(local, (local, prefix), backend));
+        let mut owner = Self::with_ports(ports, secret, tcp)?;
+        owner.attach_backend_host(1)?;
+        owner.enable_egress(config.io.egress_capacity, config.io.gso)?;
+        owner.initialize_socket_config(config)?;
+        owner.mock_io = Some(state);
+        owner.test_now = Some(1000);
+        Ok(owner)
+    }
     pub(super) fn attach_backend_host(&mut self, interface: u64) -> Result<()> {
         self.attach_backend_host_with(interface, None)
     }
@@ -609,7 +633,7 @@ impl Owner {
         if !is_eth {
             packet.timestamps = PacketTimestamps {
                 software: software.then(|| PacketTimestamp {
-                    value: timestamps::realtime(),
+                    value: self.realtime_ns(),
                     source: TimestampSource::Software,
                     point: TimestampPoint::UserReceive,
                     clock: ntcp_io::ClockDescriptor { domain: ClockDomain::Realtime, unit: TimestampUnit::Nanoseconds },

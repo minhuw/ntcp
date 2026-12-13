@@ -339,7 +339,7 @@ impl Owner {
     pub(super) fn service_send(&mut self, request: &mut Request, wait: bool) -> bool {
         let mut send = request.send.take().unwrap();
         let blocking = wait && send.flags & MSG_DONTWAIT == 0 && self.sockets.get(&request.id).is_some_and(|s| s.flags & SOCK_NONBLOCK == 0);
-        let expired = request.deadline.is_some_and(|d| Instant::now() >= d);
+        let expired = request.deadline.is_some_and(|d| self.monotonic_now() >= d);
         let result = if expired {
             Err(EAGAIN)
         } else {

@@ -2021,3 +2021,6 @@ mod abi_tests;
 
 #[cfg(all(test, any(feature = "linux", feature = "packet-test")))]
 mod fast_open_abi_tests;
+
+#[cfg(all(test, feature = "linux"))]
+mod runtime_stress_tests;

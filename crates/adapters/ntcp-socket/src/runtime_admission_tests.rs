@@ -38,20 +38,23 @@ fn admission_bounds_full_queue_close_and_backlog_clamp() {
     }
 }
 
-#[cfg(feature = "packet-test")]
 mod packet_admission {
-    use super::super::memory::tests::{cid, exchange, owner, pair};
+    use super::super::l2::mock_net::{NetProfile, cid, exchange, mock_io, owner, pair};
     use super::super::tests::new;
     use super::*;
-    use crate::packet_profile::Profile;
 
     fn listen_at(o: &mut Owner, port: u16, backlog: i32) -> u64 { let fd = new(o, SOCK_NONBLOCK); (o.execute(fd, Op::Bind(SocketAddr::new(o.local, port))).unwrap(), o.execute(fd, Op::Listen(backlog)).unwrap()); fd }
-    fn present(o: &mut Owner, port: u16) -> bool { o.execute(0, Op::ListenerPresent(port)).unwrap().value != 0 }
+    fn present(o: &Owner, port: u16) -> bool {
+        o.sockets.values().any(|s| {
+            let Handle::Listener(l) = s.handle else { return false };
+            s.local.is_some_and(|a| a.port() == port) && o.endpoint.listener_queue_info(l).is_ok()
+        })
+    }
 
     #[test]
     fn established_reset_before_accept_preserves_socket_error_data_and_readiness() {
         for (size, mode) in [(0, 0), (10, 0), (10, 1), (10, 2)] {
-            let (mut a, mut b) = (owner(1, Profile::Pipeline, 16), owner(2, Profile::Pipeline, 16));
+            let (mut a, mut b) = (owner(1, NetProfile::Pipeline, 16), owner(2, NetProfile::Pipeline, 16));
             let (l, c) = (listen_at(&mut b, 8080, 2), new(&mut a, SOCK_NONBLOCK));
             (assert_eq!(a.execute(c, Op::Connect("192.0.2.2:8080".parse().unwrap())).unwrap_err(), EINPROGRESS), exchange(&mut a, &mut b));
             if size != 0 { assert_eq!(a.execute(c, Op::Write(vec![7; size])).unwrap().value as usize, size); exchange(&mut a, &mut b); }
@@ -73,20 +76,20 @@ mod packet_admission {
 
     #[test]
     fn listener_query_checks_state_generation_children_clock_and_held_output() {
-        let (mut a, addr) = (owner(1, Profile::Pipeline, 8), "192.0.2.1:8080".parse().unwrap());
+        let (mut a, addr) = (owner(1, NetProfile::Pipeline, 8), "192.0.2.1:8080".parse().unwrap());
         let fd = new(&mut a, SOCK_NONBLOCK);
-        (a.execute(fd, Op::Bind(addr)).unwrap(), assert!(!present(&mut a, 8080) && a.execute(0, Op::ListenerPresent(0)).unwrap_err() == EINVAL), a.execute(fd, Op::Listen(4)).unwrap());
+        (a.execute(fd, Op::Bind(addr)).unwrap(), assert!(!present(&a, 8080)), a.execute(fd, Op::Listen(4)).unwrap());
         let Handle::Listener(first) = a.sockets[&fd].handle else { panic!() };
-        (assert!(present(&mut a, 8080) && !present(&mut a, 8081)), a.endpoint.close_listener(first).unwrap(), assert!(a.execute(fd, Op::Get(SOL_SOCKET, SO_ACCEPTCONN)).unwrap().value == 1 && !present(&mut a, 8080)), a.endpoint.poll_transmit(a.now(), &mut [0; 2048], BUDGET).unwrap());
+        (assert!(present(&a, 8080) && !present(&a, 8081)), a.endpoint.close_listener(first).unwrap(), assert!(a.execute(fd, Op::Get(SOL_SOCKET, SO_ACCEPTCONN)).unwrap().value == 1 && !present(&a, 8080)), a.endpoint.poll_transmit(a.now(), &mut [0; 2048], BUDGET).unwrap());
         let next = a.endpoint.listen(addr, 4).unwrap();
-        (assert!(first != next && !present(&mut a, 8080)), a.set_handle(fd, Handle::Listener(next)), assert!(present(&mut a, 8080) && a.execute(fd, Op::Close).is_ok() && !present(&mut a, 8080)));
-        let (mut a, mut b, clients, servers) = pair(Profile::PipelineGso, 1);
+        (assert!(first != next && !present(&a, 8080)), a.set_handle(fd, Handle::Listener(next)), assert!(present(&a, 8080) && a.execute(fd, Op::Close).is_ok() && !present(&a, 8080)));
+        let (mut a, mut b, clients, servers) = pair(NetProfile::PipelineGso, 1);
         let l = b.sockets.iter().find_map(|(&id, s)| matches!(s.handle, Handle::Listener(_)).then_some(id)).unwrap();
-        (assert!(present(&mut b, 8080) && b.execute(l, Op::Close).is_ok() && !present(&mut b, 8080) && b.endpoint.state(cid(&b, servers[0])) == Ok(State::Established)), listen_at(&mut a, 8081, 4), a.execute(clients[0], Op::Write(vec![7; 4380])).unwrap(), a.service_egress().unwrap());
+        (assert!(present(&b, 8080) && b.execute(l, Op::Close).is_ok() && !present(&b, 8080) && b.endpoint.state(cid(&b, servers[0])) == Ok(State::Established)), listen_at(&mut a, 8081, 4), a.execute(clients[0], Op::Write(vec![7; 4380])).unwrap(), a.service_egress().unwrap());
         let held = cid(&a, clients[0]);
         let attempt = a.egress.as_ref().unwrap().attempt(held);
-        let before = (a.packets.as_ref().unwrap().output.front().unwrap().0.bytes.clone(), a.endpoint.transmit_segmentation(attempt).unwrap(), a.endpoint.next_deadline());
-        (a.test_now = Some(a.now() + 123_000), assert!(present(&mut a, 8081) && a.endpoint.is_output_reserved(held) && a.egress.as_ref().unwrap().attempt(held) == attempt));
-        assert_eq!((a.packets.as_ref().unwrap().output.front().unwrap().0.bytes.clone(), a.endpoint.transmit_segmentation(attempt).unwrap(), a.endpoint.next_deadline()), before);
+        let before = (mock_io(&a).lock().unwrap().sent.front().unwrap().clone(), a.endpoint.transmit_segmentation(attempt).unwrap(), a.endpoint.next_deadline());
+        (a.test_now = Some(a.now() + 123_000), assert!(present(&a, 8081) && a.endpoint.is_output_reserved(held) && a.egress.as_ref().unwrap().attempt(held) == attempt));
+        assert_eq!((mock_io(&a).lock().unwrap().sent.front().unwrap().clone(), a.endpoint.transmit_segmentation(attempt).unwrap(), a.endpoint.next_deadline()), before);
     }
 }

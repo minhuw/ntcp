@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: MIT AND GPL-2.0-or-later
 use super::fast_open_tests::{tfo_capture, tfo_deliver};
-use super::memory::tests::{cid, owner, path_mtu, ptb_checksums, ptb_pair, receive, segment};
+use super::l2::mock_net::{NetProfile, cid, owner, path_mtu, ptb_checksums, ptb_pair, receive, segment};
 use super::tests::new;
 use super::*;
-use crate::packet_profile::Profile;
 use crate::test_support::icmp4_error;
 
 fn icmp_err(p: &[u8], kind: u8, code: u8) -> Vec<u8> {
@@ -63,7 +62,8 @@ fn packet_icmp_source_quench_and_bad_correlation_do_not_change_transport() {
     }
     for off in [10, 22, 38] {
         let mut bad = valid.clone(); bad[off] ^= 1; if off == 38 { ptb_checksums(&mut bad); }
-        assert!(a.execute(0, Op::Inject(bad)).unwrap_err() == EINVAL && a.packets.as_ref().unwrap().input.is_empty());
+        tfo_deliver(&mut a, bad);
+        assert_eq!((a.endpoint.state(id).unwrap(), a.endpoint.transport_info(id).unwrap(), so_error(&mut a, cs[0])), (State::Established, snap, 0));
     }
 }
 
@@ -73,7 +73,7 @@ fn packet_icmp_reserved_retention_edges_and_passive_listener_reports() {
         let (mut a, mut b, cs, ss) = ptb_pair(1);
         let held = cid(&a, cs[0]); a.execute(cs[0], Op::Write(vec![7; 4380])).unwrap();
         let pkt = tfo_capture(&mut a); assert!(a.endpoint.is_output_reserved(held));
-        a.execute(0, Op::Inject(icmp_err(&pkt, kind, code))).unwrap(); receive(&mut a);
+        tfo_deliver(&mut a, icmp_err(&pkt, kind, code));
         assert_eq!(a.egress.as_ref().unwrap().retained_rx(held), !quench);
         if quench { continue; }
         b.execute(ss[1], Op::Write(b"ok".to_vec())).unwrap(); let o = tfo_capture(&mut b); tfo_deliver(&mut a, o);
@@ -85,7 +85,7 @@ fn packet_icmp_reserved_retention_edges_and_passive_listener_reports() {
     let (mut a, _, cs, _) = ptb_pair(1);
     let (old, tuple) = (cid(&a, cs[0]), a.endpoint.tuple(cid(&a, cs[0])).unwrap());
     a.execute(cs[0], Op::Write(vec![7; 4380])).unwrap(); let pkt = tfo_capture(&mut a);
-    a.execute(0, Op::Inject(icmp_err(&pkt, 3, 3))).unwrap(); receive(&mut a);
+    tfo_deliver(&mut a, icmp_err(&pkt, 3, 3));
     for _ in 0..2 { a.test_now = Some(a.now() + 1000); tfo_capture(&mut a); }
     assert!(a.endpoint.network_error(a.now(), tuple, segment(&pkt).header.sequence, ntcp::NetworkError::HardUnreachable).unwrap());
     a.endpoint.release(old).unwrap(); a.remove_socket(cs[0]);
@@ -96,7 +96,7 @@ fn packet_icmp_reserved_retention_edges_and_passive_listener_reports() {
     assert_eq!((a.endpoint.state(id).unwrap(), so_error(&mut a, repl)), (State::SynSent, 0));
 
     for code in [1, 3] {
-        let (mut a, mut b) = (owner(1, Profile::Pipeline, 8), owner(2, Profile::Pipeline, 8));
+        let (mut a, mut b) = (owner(1, NetProfile::Pipeline, 8), owner(2, NetProfile::Pipeline, 8));
         let (l, c) = (new(&mut b, SOCK_NONBLOCK), new(&mut a, SOCK_NONBLOCK));
         b.execute(l, Op::Bind("192.0.2.2:8080".parse().unwrap())).unwrap(); b.execute(l, Op::Listen(1)).unwrap();
         assert_eq!(a.execute(c, Op::Connect("192.0.2.2:8080".parse().unwrap())).unwrap_err(), EINPROGRESS);
