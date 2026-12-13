@@ -208,6 +208,7 @@ pub struct AfXdp {
     config: Config,
     frames: Vec<Frame>,
     free: Vec<u32>,
+    rx_posted: u32,
     poisoned: bool,
     rx_backlog: Option<Backlog>,
     completion_backlog: Option<Backlog>,
@@ -252,6 +253,7 @@ impl AfXdp {
         let mut adapter = Self {
             fd, rx, tx, fill, completion, umem, config, frames,
             free: (config.ring_size..config.frame_count).collect(),
+            rx_posted: config.ring_size,
             poisoned: false, rx_backlog: None, completion_backlog: None, _not_send_sync: PhantomData,
         };
         for index in 0..config.ring_size {
@@ -283,11 +285,24 @@ impl AfXdp {
 
     fn service(&mut self) -> io::Result<()> {
         if self.poisoned { return Err(corrupt("AF_XDP adapter poisoned")); }
-        if let Err(e) = self.take_returns().and_then(|()| self.reclaim()) {
+        if let Err(e) = self.take_returns().and_then(|()| self.reclaim()).and_then(|()| self.refill_rx()) {
             self.poisoned = true;
             return Err(e);
         }
         self.kick()
+    }
+
+    fn refill_rx(&mut self) -> io::Result<()> {
+        while self.rx_posted < self.config.ring_size {
+            let Some(&index) = self.free.last() else { break; };
+            if !self.fill.push(u64::from(index) * u64::from(self.config.frame_size))? {
+                break;
+            }
+            self.free.pop();
+            self.frames[index as usize] = Frame::Rx;
+            self.rx_posted += 1;
+        }
+        Ok(())
     }
 
     fn reclaim(&mut self) -> io::Result<()> {
@@ -399,9 +414,14 @@ impl AfXdp {
         let Some((desc, index, offset)) = self.next_rx()? else { return Ok(None); };
         self.consume_rx()?;
         self.frames[index] = Frame::Held;
-        if let Some(refill) = self.free.pop() {
-            self.fill.push(u64::from(refill) * u64::from(self.config.frame_size))?;
+        if let Some(&refill) = self.free.last()
+            && self.fill.push(u64::from(refill) * u64::from(self.config.frame_size))?
+        {
+            self.free.pop();
             self.frames[refill as usize] = Frame::Rx;
+        } else {
+            debug_assert!(self.rx_posted > 0);
+            self.rx_posted -= 1;
         }
         self.umem.taken += 1;
         Ok(Some(unsafe {
@@ -537,6 +557,7 @@ mod tests {
             umem, config,
             frames: (0..config.frame_count).map(|i| if i < config.ring_size { Frame::Rx } else { Frame::Free }).collect(),
             free: (config.ring_size..config.frame_count).collect(),
+            rx_posted: config.ring_size,
             poisoned: false, rx_backlog: None, completion_backlog: None, _not_send_sync: PhantomData,
         }
     }
@@ -588,14 +609,36 @@ mod tests {
             held.push(f);
             posted.extend(fill_frames(&mut a).into_iter().map(|f| f as u32));
         }
-        assert!(posted.is_empty() && a.free.is_empty() && a.frames.iter().all(|f| *f == Frame::Held));
+        assert!(posted.is_empty() && a.free.is_empty() && a.rx_posted == 0 && a.frames.iter().all(|f| *f == Frame::Held));
         assert_eq!((a.rx_frames_outstanding(), a.transmit_one(&[1; 64]).unwrap()), (Some(8), TxOutcome::WouldBlock));
         let last = held.pop().unwrap();
         std::thread::spawn(move || drop(held)).join().unwrap();
         assert_eq!(a.rx_frames_outstanding(), Some(1));
-        a.take_returns().unwrap();
         let still = (last.as_ptr() as usize - a.umem.ptr() as usize) / 4096;
-        assert!(a.free.len() == 7 && !a.free.contains(&(still as u32)) && a.frames[still] == Frame::Held && last.as_slice() == &[7; 64]);
+        let _peer = if !cfg!(miri) {
+            let peer = wakeup_peer(&mut a);
+            a.service().unwrap();
+            Some(peer)
+        } else {
+            a.take_returns().unwrap();
+            a.refill_rx().unwrap();
+            None
+        };
+        let refilled = fill_frames(&mut a);
+        assert_eq!((refilled.len(), a.rx_posted, a.free.len()), (2, 2, 5));
+        assert!(refilled.iter().all(|&idx| a.frames[idx as usize] == Frame::Rx));
+        assert!(!a.free.contains(&(still as u32)) && a.frames[still] == Frame::Held && last.as_slice() == &[7; 64]);
+        // Recovered fill ring must be able to receive fresh frames again.
+        inject(&mut a, refilled[0] as u32, &[0x55; 64]);
+        let recovered = if !cfg!(miri) {
+            let mut slot = None;
+            assert_eq!(a.receive_frame(&mut [], &mut slot).unwrap().unwrap().len, 64);
+            slot.unwrap()
+        } else {
+            a.receive_held().unwrap().unwrap()
+        };
+        assert_eq!(recovered.as_slice(), &[0x55; 64]);
+        drop(recovered);
 
         let mut a = frame_adapter();
         inject(&mut a, 1, &[9; 1500]);

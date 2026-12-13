@@ -190,15 +190,17 @@ impl Port {
             &format!("attach XDP program to {} ({:?})", config.interface, config.mode),
             unsafe { bpf_link_create(loaded.program.as_raw_fd(), ifindex as c_int, BPF_XDP, &opts) },
         )?;
+        let link = unsafe { OwnedFd::from_raw_fd(link) };
         let control = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
         if control < 0 { return Err(io::Error::last_os_error()); }
+        let control = unsafe { OwnedFd::from_raw_fd(control) };
         Ok(Port {
             inner: Arc::new(PortInner {
-                _link: unsafe { OwnedFd::from_raw_fd(link) },
+                _link: link,
                 addresses: loaded.addresses,
                 sockets: loaded.sockets,
                 unsteered: loaded.unsteered,
-                control: unsafe { OwnedFd::from_raw_fd(control) },
+                control,
                 ifindex,
                 mode: config.mode,
                 taken: (0..queues).map(|_| AtomicBool::new(false)).collect(),
