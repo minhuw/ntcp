@@ -7644,6 +7644,22 @@ impl Connection {
         self.receive.collapse_device()
     }
 
+    // Device frames collapse left behind, reneged as prune_ofo does; counted
+    // as its prunes are, which the endpoint turns into TcpOfoQueuePrune drops.
+    #[cold]
+    pub(crate) fn prune_device_frames(&mut self, goal: usize) -> usize {
+        let (pruned, freed) = self.receive.prune_ofo_device(goal);
+        if pruned.frames != 0 {
+            self.cold.receive_events.prune_called += 1;
+            self.cold.receive_events.ofo_pruned += 1;
+            self.cold.receive_events.pruned_frames += u64::from(pruned.frames);
+            self.cold.receive_events.pruned_bytes += pruned.bytes as u64;
+            self.has_receive_events = true;
+            self.refresh_work = true;
+        }
+        freed
+    }
+
     fn clamp_window(&mut self) {
         if self.receive_tuned
             && !self.memory_pressure

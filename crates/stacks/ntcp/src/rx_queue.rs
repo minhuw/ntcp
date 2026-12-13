@@ -1013,19 +1013,45 @@ impl RxQueue {
         while let Some((&start, seg)) = self.ofo.last_key_value() {
             if incoming > start { break; }
             goal -= (seg.frame.truesize() + RX_ENTRY_TRUESIZE) as isize;
-            let seg = self.ofo.remove(&start).unwrap();
-            pruned.frames += 1;
-            pruned.bytes += seg.frame.len();
-            self.ofo_bytes -= seg.frame.len();
-            self.release(seg.frame);
-            let (&run, _) = self.runs.range(..=start).next_back().unwrap();
-            if run == start { self.runs.remove(&run); } else { self.rooted = true; self.runs.insert(run, start); }
-            drop(self.anchors.split_off(&start));
+            self.prune_ofo_last(&mut pruned);
             if self.ofo.is_empty() || goal <= 0 {
                 if self.rmem() <= limit && !pressure { break; }
                 goal = (limit >> 3) as isize;
             }
         }
+        self.finish_prune(pruned)
+    }
+
+    // The same reneging when the device pool, not the receive limit, is what
+    // runs short and collapse could not copy every device frame out (the
+    // allocator refused): out-of-order frames go from the top, as above,
+    // until `goal` device frames are gone or none is left in the queue.
+    // Returns what went and how many of those were device frames.
+    pub(crate) fn prune_ofo_device(&mut self, goal: usize) -> (Pruned, usize) {
+        self.assert_lend_untaken();
+        let (mut pruned, mut freed) = (Pruned::default(), 0);
+        let mut left = self.ofo.values().filter(|s| !s.frame.is_heap()).count();
+        while freed < goal && left != 0 {
+            if !self.prune_ofo_last(&mut pruned) { (freed, left) = (freed + 1, left - 1); }
+        }
+        (self.finish_prune(pruned), freed)
+    }
+
+    // Drops the highest out-of-order segment; returns whether it was a heap frame.
+    fn prune_ofo_last(&mut self, pruned: &mut Pruned) -> bool {
+        let (start, seg) = self.ofo.pop_last().unwrap();
+        let heap = seg.frame.is_heap();
+        pruned.frames += 1;
+        pruned.bytes += seg.frame.len();
+        self.ofo_bytes -= seg.frame.len();
+        self.release(seg.frame);
+        let (&run, _) = self.runs.range(..=start).next_back().unwrap();
+        if run == start { self.runs.remove(&run); } else { self.rooted = true; self.runs.insert(run, start); }
+        drop(self.anchors.split_off(&start));
+        heap
+    }
+
+    fn finish_prune(&mut self, pruned: Pruned) -> Pruned {
         if pruned.frames != 0 {
             (self.reported, self.latest, self.dsack) = ([None; 4], None, None);
             self.pending_first = self.find_pending(self.read);

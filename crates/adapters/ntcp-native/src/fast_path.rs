@@ -4186,6 +4186,9 @@ impl<P: PacketIo> Network<P> {
         let payload_off = usize::from(slot.frame_payload_off);
         match self.io.promote_rx_slot(slot.slot_token) {
             Ok(Some(mut promoted)) => {
+                // Held past the burst like an arrival, so it spends slack
+                // too: a poll that drains the device then looks again.
+                self.frame_slack = self.frame_slack.saturating_sub(1);
                 if payload_off + payload_len <= promoted.len() {
                     promoted.advance(payload_off);
                     promoted.truncate(payload_len);
@@ -4213,6 +4216,26 @@ impl<P: PacketIo> Network<P> {
                 Err(self.stop_with_error(error))
             }
         }
+    }
+
+    /// Copy device frames parked unread in `pending_fast_rx` to the heap until
+    /// `goal` are released (the receive queues' collapse does not reach them).
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn collapse_pending_fast_rx(&mut self, goal: usize) -> usize {
+        let Some(fast_path) = self.fast_path.as_deref_mut() else {
+            return 0;
+        };
+        let mut freed = 0;
+        if fast_path.pending_fast_rx_count != 0 {
+            for queue in &mut fast_path.pending_fast_rx {
+                if freed == goal {
+                    break;
+                }
+                freed += queue.collapse_device(goal - freed);
+            }
+        }
+        freed
     }
 
     /// Internal: drain any active/queued fast-RX bytes for `id` into `out`,
@@ -4960,6 +4983,7 @@ impl<P: PacketIo> Network<P> {
         if self.io.rx_frame_truesize().is_some() {
             match self.io.promote_rx_slot(slot.slot_token) {
                 Ok(Some(mut frame)) => {
+                    self.frame_slack = self.frame_slack.saturating_sub(1);
                     if payload_off + payload_len <= frame.len() {
                         frame.advance(payload_off + consumed);
                         frame.truncate(payload_len - consumed);

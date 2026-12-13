@@ -257,19 +257,49 @@ impl PacketIo for Wire {
     fn tx_submissions_completed(&self) -> u64 { self.ctrl.lock().tx_completed }
 }
 
-// Ethernet fast-path burst backend.
-pub struct BurstWire { incoming: Queue, outgoing: Queue, active_burst: Vec<Option<Box<[u8]>>>, fast_tx_stage: Vec<Vec<u8>>, mtu: usize }
+// Ethernet fast-path burst backend. With a frame pool, as DPDK with its mbufs, a burst slot takes a pool
+// element (a packet finding none is dropped, as a NIC with an empty ring), promotion hands the element
+// over by reference, and only promoted or received frames count as outstanding, not the live raw burst.
+enum BurstSlot { Heap(Box<[u8]>), Pool(PoolElement, usize) }
+pub struct BurstWire { incoming: Queue, outgoing: Queue, active_burst: Vec<Option<BurstSlot>>, fast_tx_stage: Vec<Vec<u8>>, mtu: usize, pool: Option<Pool> }
 impl BurstWire {
-    pub fn new(incoming: Queue, outgoing: Queue, mtu: usize) -> Self { Self { incoming, outgoing, mtu, active_burst: Vec::with_capacity(RX_BURST_MAX), fast_tx_stage: Vec::with_capacity(256) } }
+    pub fn new(incoming: Queue, outgoing: Queue, mtu: usize) -> Self { Self { incoming, outgoing, mtu, active_burst: Vec::with_capacity(RX_BURST_MAX), fast_tx_stage: Vec::with_capacity(256), pool: None } }
+    pub fn with_frame_pool(mut self, elements: usize, budget: usize) -> Self { assert!(self.mtu + 14 <= POOL_ELEMENT - POOL_HEADROOM); self.pool = Some(Pool::new(elements, budget)); self }
+    fn give_back_burst(&mut self) {
+        for slot in self.active_burst.drain(..).flatten() {
+            if let (BurstSlot::Pool(el, _), Some(pool)) = (slot, &self.pool) { pool.shared.free.lock().unwrap().push(el); }
+        }
+    }
     fn finish(frame: &mut Vec<u8>, ipv4_csum: bool) {
         if ipv4_csum && frame.len() >= 34 && frame[12..14] == [0x08, 0x00] && frame[14] == 0x45 { frame[24..26].fill(0); let sum = checksum(&frame[14..34]); set_be16(frame, 24, sum); }
         if frame.len() < 60 { frame.resize(60, 0); }
     }
 }
+impl Drop for BurstWire { fn drop(&mut self) { self.give_back_burst(); } }
 impl PacketIo for BurstWire {
     fn layer(&self) -> PacketLayer { PacketLayer::Ethernet }
     fn max_packet_len(&self) -> Option<usize> { Some(self.mtu + 14) }
     fn receive(&mut self, out: &mut [u8]) -> io::Result<Option<usize>> { let Some(p) = self.incoming.pop() else { return Ok(None) }; out[..p.len()].copy_from_slice(&p); Ok(Some(p.len())) }
+    fn receive_frame(&mut self, scratch: &mut [u8], frame: &mut Option<RxFrame>) -> io::Result<Option<ReceivedPacket>> {
+        let incoming = self.incoming.clone();
+        let recv = |out: &mut [u8]| -> io::Result<Option<ReceivedPacket>> { Ok(incoming.pop().map(|p| { out[..p.len()].copy_from_slice(&p); ReceivedPacket { len: p.len(), ..Default::default() } })) };
+        let Some(pool) = &mut self.pool else {
+            let Some(meta) = recv(scratch)? else { return Ok(None) };
+            *frame = Some(RxFrame::copy_from_slice(&scratch[..meta.len]));
+            return Ok(Some(meta));
+        };
+        pool.receive_with(recv, frame)
+    }
+    fn rx_frame_budget(&self) -> Option<usize> { self.pool.as_ref().map(|p| p.budget) }
+    fn rx_frames_outstanding(&self) -> Option<usize> {
+        let burst = self.active_burst.iter().filter(|s| matches!(s, Some(BurstSlot::Pool(..)))).count();
+        self.pool.as_ref().map(|p| p.outstanding() - burst)
+    }
+    fn rx_frame_truesize(&self) -> Option<u32> { self.pool.as_ref().map(|_| POOL_ELEMENT as u32) }
+    fn device_counters(&self) -> io::Result<DeviceCounters> {
+        let pool = self.pool.as_ref().ok_or_else(|| io::Error::from(io::ErrorKind::Unsupported))?;
+        Ok(DeviceCounters { rx_missed: pool.missed, ..Default::default() })
+    }
     fn transmit(&mut self, packet: &[u8]) -> io::Result<TxOutcome> { let mut f = packet.to_vec(); Self::finish(&mut f, false); self.outgoing.push(f); Ok(TxOutcome::Submitted) }
     fn fast_path_burst_supported(&self) -> bool { true }
     fn rx_next_batch_hint(&mut self, max: usize) -> Option<usize> {
@@ -277,17 +307,37 @@ impl PacketIo for BurstWire {
         (n != 0).then_some(n)
     }
     fn receive_rx_burst(&mut self, out: &mut [RxBurstSlot]) -> io::Result<usize> {
-        self.active_burst.clear();
+        self.give_back_burst();
         let (cap, mut n) = (out.len().min(RX_BURST_MAX), 0);
         while n < cap && let Some(pkt) = self.incoming.pop() {
-            let b = pkt.into_boxed_slice();
-            out[n] = RxBurstSlot { data: b.as_ptr(), len: b.len() as u16, l3_good: true, l4_good: true, slot_token: n as u32, rss_hash: 0, fdir_mark: 0 };
-            self.active_burst.push(Some(b)); n += 1;
+            let len = pkt.len() as u16;
+            let (slot, data) = match &mut self.pool {
+                None => { let b = pkt.into_boxed_slice(); let data = b.as_ptr(); (BurstSlot::Heap(b), data) }
+                Some(pool) => {
+                    let Some(el) = pool.shared.free.lock().unwrap().pop() else { pool.missed += 1; continue };
+                    let data = unsafe { el.0.as_ptr().add(POOL_HEADROOM) };
+                    unsafe { std::ptr::copy_nonoverlapping(pkt.as_ptr(), data, pkt.len()) };
+                    (BurstSlot::Pool(el, pkt.len()), data.cast_const())
+                }
+            };
+            out[n] = RxBurstSlot { data, len, l3_good: true, l4_good: true, slot_token: n as u32, rss_hash: 0, fdir_mark: 0 };
+            self.active_burst.push(Some(slot)); n += 1;
         }
         Ok(n)
     }
-    fn release_rx_burst(&mut self, count: usize) { assert!(count <= self.active_burst.len()); self.active_burst.clear(); }
-    fn promote_rx_slot(&mut self, token: u32) -> io::Result<Option<RxFrame>> { Ok(self.active_burst.get_mut(token as usize).and_then(Option::take).map(|b| RxFrame::copy_from_slice(&b))) }
+    fn release_rx_burst(&mut self, count: usize) { assert!(count <= self.active_burst.len()); self.give_back_burst(); }
+    fn promote_rx_slot(&mut self, token: u32) -> io::Result<Option<RxFrame>> {
+        Ok(match self.active_burst.get_mut(token as usize).and_then(Option::take) {
+            None => None,
+            Some(BurstSlot::Heap(b)) => Some(RxFrame::copy_from_slice(&b)),
+            Some(BurstSlot::Pool(el, len)) => {
+                let shared = self.pool.as_ref().unwrap().shared.clone();
+                let data = NonNull::new(unsafe { el.0.as_ptr().add(POOL_HEADROOM) }).unwrap();
+                let ctx = Box::into_raw(Box::new((shared, el))).cast();
+                Some(unsafe { RxFrame::from_raw_parts(data, len as u32, POOL_ELEMENT as u32, &POOL_FRAME, ctx, 0) })
+            }
+        })
+    }
     fn transmit_fast_path_copy_staged(&mut self, hdr: &[u8], body: &[u8], flags: FastPathTxFlags) -> std::result::Result<TxOutcome, TransmitError> {
         if flags.tcp_checksum_offload { return Err(TransmitError::Unsupported); }
         let mut f = [hdr, body].concat(); Self::finish(&mut f, flags.ipv4_checksum_offload);

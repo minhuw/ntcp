@@ -2,7 +2,7 @@ mod common;
 
 use common::*;
 use ntcp_native::*;
-use std::{io::IoSlice, net::{IpAddr, Ipv4Addr}};
+use std::{io::IoSlice, net::{IpAddr, Ipv4Addr, SocketAddr}};
 
 fn pool_pair(pool: Option<(usize, usize)>) -> Pair {
     let mut pair = Pair::build(false, false, |_| {}, |_| {}, |w| w.with_max_packet_len(65535).with_record_sent(), |w| {
@@ -110,6 +110,85 @@ fn stalled_holders_collapse_at_three_quarters_and_active_arrivals_stay_held() {
         pair.step(); read.extend(read_all(&mut pair.server, stalled_id));
     }
     assert!(read == bulk && pair.server.stack_counters().rx_frames_held == 0);
+}
+
+// The c93 wedge. Connection A holds out-of-order frames behind a lost segment, admitted under the
+// threshold; connection B's in-order fast-path frames, unread until its whole request is in, are kept
+// past their burst with no arrival-time check and take the pool over the threshold and dry. The device
+// then posts no buffer, nothing arrives, the arrival-time check never runs again, and A's retransmitted
+// segment finds no buffer. Polls that find the device empty must release the held frames themselves.
+#[test]
+fn drained_polls_release_frames_held_behind_a_hole() {
+    const OOO: usize = 8;
+    const POOL: usize = OOO + 10;
+    const MTU: usize = 1500;
+    let (to_server, to_client) = (Queue::default(), Queue::default());
+    let cfg = |ip: [u8; 4], local_mac, peer_mac| {
+        let mut c = NetworkConfig::new(IpAddr::from(ip), MTU as u32);
+        (c.tcp.max_connections, c.tcp.max_listeners, c.tcp.max_buffer_bytes) = (4, 1, 64 << 20);
+        (c.tcp.connection.send_capacity, c.tcp.connection.receive_capacity) = (1 << 20, 1 << 20);
+        c.link = Link::Ethernet { local_mac, next_hop: EthernetNextHop::Fixed(peer_mac) };
+        c
+    };
+    let (elements, budget) = (POOL, POOL - 2);
+    let threshold = budget * 3 / 4;
+    let mut client = Network::new(cfg([10, 93, 0, 1], MAC_A, MAC_B), BurstWire::new(to_client.clone(), to_server.clone(), MTU), [93; 32], 0).unwrap();
+    let server_wire = BurstWire::new(to_server.clone(), to_client, MTU).with_frame_pool(elements, budget);
+    let mut server = Network::new(cfg([10, 93, 0, 2], MAC_B, MAC_A), server_wire, [94; 32], 0).unwrap();
+    let listener = server.listen(PORT, 2).unwrap();
+    let (mut now, mut ids) = (0, Vec::new());
+    for _ in 0..2 {
+        let c = client.connect(SocketAddr::from(([10, 93, 0, 2], PORT))).unwrap();
+        let s = loop {
+            now += MS; client.drive(now, BUDGET64).unwrap(); server.drive(now, BUDGET64).unwrap();
+            if let Ok(s) = server.accept(listener) { break s; }
+            assert!(now < SECOND, "handshake did not complete");
+        };
+        ids.push((c, s));
+    }
+    now += MS; client.drive(now, BUDGET64).unwrap(); server.drive(now, BUDGET64).unwrap();
+    let [(ca, sa), (cb, sb)] = ids[..] else { unreachable!() };
+    for c in [ca, cb] { client.set_nodelay(c, true).unwrap(); }
+    assert_eq!(server.fast_path_stats().active_flows, 2);
+    let seq = |f: &[u8]| u32::from_be_bytes(tcp_slice(&f[14..])[4..8].try_into().unwrap());
+    let data = |f: &[u8]| tcp_payload_len(&f[14..]) != 0;
+
+    // A's first segment is lost; the rest of its flight comes in out of order.
+    let (req_a, req_b) = (pattern(OOO * 1448 + 1448), pattern(256 << 10));
+    assert_eq!(write_all(&mut client, ca, &req_a), req_a.len());
+    now += MS; client.drive(now, BUDGET64).unwrap();
+    let flight = to_server.drain();
+    let hole = flight.iter().filter(|f| data(f)).map(|f| seq(f)).min().unwrap();
+    to_server.extend(flight.into_iter().filter(|f| seq(f) != hole));
+    server.drive(now, BUDGET64).unwrap();
+    let held_a = server.stack_counters().rx_frames_held;
+    assert!(held_a == OOO && held_a <= threshold, "{held_a}");
+
+    // B's initial window arrives in order and its reader waits for the rest: taken a packet a poll,
+    // so that no poll finds the device empty, every frame is kept past its burst and the pool runs dry.
+    let mut written_b = write_all(&mut client, cb, &req_b);
+    client.drive(now, BUDGET64).unwrap();
+    to_server.drain().into_iter().filter(|f| seq(f) != hole).for_each(|f| to_server.push(f));
+    while !to_server.is_empty() { now += MS; server.drive(now, WorkBudget::new(1, 64, 64, 64)).unwrap(); }
+    let over = server.stack_counters().rx_frames_held;
+    assert!(over > threshold, "B's window took {over} frames, not past {threshold}");
+
+    // Nothing arrives for many polls.
+    for _ in 0..64 { now += MS; server.drive(now, BUDGET64).unwrap(); }
+    let idle = server.stack_counters().rx_frames_held;
+    assert!(idle <= threshold, "{idle} frames still held after the device stayed empty");
+
+    // A's lost segment is retransmitted and now gets a buffer: both requests complete before either
+    // reader reads, and read back whole.
+    for _ in 0..20_000 {
+        if written_b == req_b.len() && [ca, cb].iter().all(|&c| client.transport_info(c).unwrap().unacked == 0) { break; }
+        if written_b < req_b.len() { written_b += write_all(&mut client, cb, &req_b[written_b..]); }
+        now += 10 * MS; client.drive(now, BUDGET64).unwrap(); server.drive(now, BUDGET64).unwrap();
+    }
+    assert_eq!(client.transport_info(ca).unwrap().unacked, 0, "no progress past A's hole");
+    assert_eq!((written_b, client.transport_info(cb).unwrap().unacked), (req_b.len(), 0));
+    assert_eq!((read_all(&mut server, sa), read_all(&mut server, sb)), (req_a, req_b));
+    assert_eq!(server.stack_counters().rx_frames_held, 0);
 }
 
 // 2. Vectored writes & TSO PSH placement.

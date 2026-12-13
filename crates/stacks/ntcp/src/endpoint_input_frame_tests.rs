@@ -182,6 +182,30 @@ fn frame_copy_equivalence_lifecycle_collapse_and_lent_refusals() {
     let back = a.end_ingress().unwrap(); assert_eq!(&back[..], &bytes[..]); drop(back); assert_eq!(LIVE.get(), live);
 }
 
+#[test]
+fn device_frames_collapse_cannot_copy_are_pruned_from_the_top_and_resent() {
+    let mode = Mode::Frame(2000);
+    let (mut a, mut b, l, c) = endpoints_with(16 * 2304); pump(&mut a, &mut b, mode, 0); let s = b.accept(l).unwrap();
+    let data: Vec<u8> = (0..640).map(|i| (i % 251) as u8).collect(); a.write(c, &data).unwrap();
+    let mut segs = packets(&mut a, 0); let first = segs.remove(0);
+    for (i, (ip, bytes)) in segs.iter().enumerate() { input(&mut b, if i == 0 { Mode::Heap(0) } else { mode }, 0, *ip, bytes).unwrap(); }
+    let device = segs.len() as isize - 1;
+    assert_eq!((LIVE.get(), crate::allocation_tests::fail_after(0, || b.collapse_device_frames(usize::MAX)), LIVE.get()), (device, 0, device));
+    let pruned = |b: &Endpoint| b.drop_counts()[DropReason::TcpOfoQueuePrune];
+    assert!(device >= 2);
+    assert_eq!((b.prune_device_frames(1), LIVE.get(), pruned(&b)), (1, device - 1, 1));
+    assert_eq!((b.prune_device_frames(usize::MAX), LIVE.get(), pruned(&b)), (device as usize - 1, 0, device as u64));
+    assert_eq!((b.prune_device_frames(usize::MAX), pruned(&b), b.slot(s).unwrap().connection.receive_queue().reset_start_predicates().1), (0, device as u64, 64));
+    input(&mut b, mode, 0, first.0, &first.1).unwrap();
+    let mut now = 0;
+    while a.acknowledged(c).unwrap() < data.len() as u64 {
+        now += 10_000; a.on_timeout(now, 32).unwrap(); b.on_timeout(now, 32).unwrap(); pump(&mut a, &mut b, mode, now);
+        assert!(now < 100_000_000, "reneged data was not resent");
+    }
+    let (mut out, mut read) = ([0; 640], 0); while let Ok(n) = b.read(s, &mut out[read..]) { if n == 0 { break; } read += n; }
+    assert_eq!((&out[..read], LIVE.get()), (&data[..], 0));
+}
+
 struct ManagedPair { a: Endpoint, b: Endpoint, paths: SimpleProvider, l: ListenerId, client: ConnectionId, mode: Mode }
 impl ManagedPair {
     fn new(mode: Mode, reuse_tw: bool) -> Self {

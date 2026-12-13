@@ -358,6 +358,28 @@ impl PendingFastRx {
         }
         copied
     }
+    /// Copy device-backed frames to the heap, oldest first, until `goal` are
+    /// released or the allocator refuses; returns how many were released.
+    #[cold]
+    pub(crate) fn collapse_device(&mut self, goal: usize) -> usize {
+        let mut freed = 0;
+        for frame in self.frames.iter_mut().filter(|f| !f.is_heap()) {
+            if freed == goal {
+                break;
+            }
+            let mut bytes = Vec::new();
+            if bytes.try_reserve_exact(frame.len()).is_err() {
+                break;
+            }
+            bytes.extend_from_slice(frame.as_slice());
+            let copy = RxFrame::from_vec(bytes);
+            self.truesize = self.truesize.saturating_sub(frame.truesize().min(u32::MAX as usize) as u32)
+                .saturating_add(copy.truesize().min(u32::MAX as usize) as u32);
+            *frame = copy;
+            freed += 1;
+        }
+        freed
+    }
     #[inline]
     pub(crate) fn clear(&mut self) -> bool {
         let had = !self.frames.is_empty();

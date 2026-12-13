@@ -1402,6 +1402,8 @@ impl<P: PacketIo> Network<P> {
             && self.io.fast_path_burst_supported()
             && self.config.rx_timestamp_ranges == 0;
         let mut rx_meta = ReceivedPacket::default();
+        // Set only where the device came up short, constant per exit.
+        let mut drained = false;
         while receive_work < budget.receive && !self.receive_free.is_empty() {
             if ETHERNET && use_burst_rx && !self.endpoint.has_output_reservations() {
                 let cap = (budget.receive - receive_work)
@@ -1419,18 +1421,24 @@ impl<P: PacketIo> Network<P> {
                         if received == cap {
                             report.more_work = true;
                         }
+                        drained = received < cap;
                         break;
                     }
                     if received < cap {
+                        drained = true;
                         break;
                     }
                     continue;
                 }
                 if cap >= 2 {
                     match self.io.rx_next_batch_hint(cap) {
-                        None => break,
+                        None => {
+                            drained = true;
+                            break;
+                        }
                         Some(run) if run >= 2 => {
                             if self.drive_rx_burst(now, run, &mut receive_work, report)? == 0 {
+                                drained = true;
                                 break;
                             }
                             continue;
@@ -1510,7 +1518,10 @@ impl<P: PacketIo> Network<P> {
                         false
                     });
                 match borrowed {
-                    BorrowedFrame::Empty => break,
+                    BorrowedFrame::Empty => {
+                        drained = true;
+                        break;
+                    }
                     BorrowedFrame::Consumed => {
                         receive_work += 1;
                         report.received += 1;
@@ -1522,8 +1533,14 @@ impl<P: PacketIo> Network<P> {
             let mut arrival = None;
             let packet = match self.receive_packet(rx, &mut arrival, &mut rx_meta) {
                 Ok(true) => &rx_meta,
-                Ok(false) => break,
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Ok(false) => {
+                    drained = true;
+                    break;
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    drained = true;
+                    break;
+                }
                 Err(e) if matches!(e.kind(), io::ErrorKind::InvalidData | io::ErrorKind::Unsupported) => {
                     self.drop_received(DropReason::DevHdr, &[]);
                     receive_work += 1;
@@ -1572,6 +1589,9 @@ impl<P: PacketIo> Network<P> {
             };
             self.deliver_ip_frame(frame, packet, &mut arrival);
             drop(arrival);
+        }
+        if drained && self.frame_slack == 0 {
+            self.release_held_frames();
         }
         if handoffs && receive_work < budget.receive {
             let (taken, more) = self.take_handoffs(budget.receive - receive_work);
@@ -2048,10 +2068,7 @@ impl<P: PacketIo> Network<P> {
             self.frame_slack -= 1;
         } else if let Some(mut out) = self.io.rx_frames_outstanding() {
             if out > threshold {
-                let collapsed = self
-                    .endpoint
-                    .collapse_device_frames(out - self.frame_target);
-                self.counters.rx_frames_collapsed += collapsed as u64;
+                self.collapse_held_frames(out - self.frame_target);
                 out = self.io.rx_frames_outstanding().unwrap_or(0);
                 if out > threshold {
                     *frame = RxFrame::copy_from_slice(frame);
@@ -2060,6 +2077,45 @@ impl<P: PacketIo> Network<P> {
             }
             self.frame_slack = threshold.saturating_sub(out);
         }
+    }
+
+    // Copies held device frames to the heap until `goal` are released: the
+    // connections' receive queues, then the fast path's unread frames.
+    #[cold]
+    #[inline(never)]
+    fn collapse_held_frames(&mut self, goal: usize) {
+        let mut freed = self.endpoint.collapse_device_frames(goal);
+        if freed < goal {
+            freed += self.collapse_pending_fast_rx(goal - freed);
+        }
+        self.counters.rx_frames_collapsed += freed as u64;
+    }
+
+    // The check above runs only as a frame arrives. Once held frames empty
+    // the pool, the device posts no descriptor, nothing arrives, and frames
+    // held behind a hole wait for a segment that cannot come in. So a poll
+    // that drains the device with no slack left releases them itself, in
+    // tcp_prune_queue's order: collapse down to the target, then, if still
+    // over the threshold, renege out-of-order frames collapse could not
+    // copy. It works again only once the held count has moved.
+    #[cold]
+    #[inline(never)]
+    fn release_held_frames(&mut self) {
+        let (Some(threshold), Some(mut out)) = (self.frame_threshold, self.io.rx_frames_outstanding())
+        else {
+            self.frame_slack = usize::MAX;
+            return;
+        };
+        if out > threshold && out != self.frame_release_seen {
+            self.collapse_held_frames(out - self.frame_target);
+            out = self.io.rx_frames_outstanding().unwrap_or(0);
+            if out > threshold {
+                self.endpoint.prune_device_frames(out - threshold);
+                out = self.io.rx_frames_outstanding().unwrap_or(0);
+            }
+            self.frame_release_seen = out;
+        }
+        self.frame_slack = threshold.saturating_sub(out);
     }
 
     #[inline(always)]
