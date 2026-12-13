@@ -505,11 +505,13 @@ fn quote(b: &[u8], fragments: bool, verify_sum: bool) -> Result<(IpMetadata, usi
         let kind = options[off];
         if kind == 0 { break; }
         if kind == 1 { off += 1; continue; }
-        let len = usize::from(*options.get(off + 1).ok_or(Error::Options)?);
+        if off + 1 >= opt_len { return Err(Error::Options); }
+        let len = usize::from(options[off + 1]);
         if len < 2 || len > opt_len - off { return Err(Error::Options); }
         if matches!(kind, 131 | 137) {
+            if len < 3 || (len - 3) % 4 != 0 { return Err(Error::Options); }
             let ptr = usize::from(options[off + 2]);
-            if len < 3 || (len - 3) % 4 != 0 || ptr < 4 || (ptr <= len && (ptr - 4) % 4 != 0) { return Err(Error::Options); }
+            if ptr < 4 || (ptr <= len && (ptr - 4) % 4 != 0) { return Err(Error::Options); }
             if ptr <= len { destination = v4(&options[off + len - 4..off + len]); }
             options[off + 2] = (len + 1) as u8;
         }
@@ -610,5 +612,23 @@ mod tests {
         buf[20..20 + body.len()].copy_from_slice(body);
         let n = encode_datagram(&mut buf, hdr, PROTOCOL_TCP, body.len(), 0).unwrap();
         assert_eq!((n, &buf[4..8], checksum(&buf[..20]), &buf[20..n]), (20 + body.len(), &[0, 0, 0x40, 0][..], 0, &body[..]));
+
+        // Truncated LSRR/SSRR (len == 2) at end of 40-byte options header must return Err(Error::Options), not panic.
+        for kind in [131u8, 137u8] {
+            let mut pkt = [0u8; 60];
+            pkt[0] = 0x4f; // IHL = 15 (60 bytes = 20 base + 40 options)
+            pkt[2..4].copy_from_slice(&60u16.to_be_bytes());
+            pkt[8] = 64;
+            pkt[9] = PROTOCOL_TCP;
+            pkt[12..16].copy_from_slice(&src.octets());
+            pkt[16..20].copy_from_slice(&dst.octets());
+            pkt[20..58].fill(1); // 38 NOPs
+            pkt[58] = kind;
+            pkt[59] = 2; // len == 2 at offset 38 -> off + 2 == 40
+            let csum = header_checksum(&pkt);
+            pkt[10..12].copy_from_slice(&csum.to_be_bytes());
+            assert_eq!(quote_header(&pkt), Err(Error::Options));
+            assert_eq!(egress_header(&pkt), Err(Error::Options));
+        }
     }
 }
