@@ -3,9 +3,9 @@
 
 #[cfg(target_os = "linux")]
 mod linux {
-    use ntcp::{AddressValidation, ConnectionConfig, ConnectionId, Endpoint, EndpointConfig, EndpointError, Error, Event, PmtudConfig, Tuple};
+    use ntcp::{AddressValidation, ConnectionConfig, ConnectionId, Endpoint, EndpointConfig, EndpointError, Error, Event, PmtudConfig, State, Tuple};
     #[cfg(test)]
-    use ntcp::{IpMetadata, Ipv4Options, State};
+    use ntcp::{IpMetadata, Ipv4Options};
     use ntcp_host::{BackendOutcome, Continuity, DeferredIcmp, EgressContext, Host, IcmpDispatch, IngressContext, Processed, ProcessedEnvelope, Received, Submission, SubmissionTicket, path};
     use ntcp_io::{PacketIo, TxOutcome};
     use ntcp_io_tun::Tun;
@@ -101,6 +101,26 @@ mod linux {
                 r.bytes.clear(); self.free.push(r.bytes);
             }
             Ok(())
+        }
+        fn icmp_output(&mut self, time: u64, output: &mut [u8], backend: &mut impl PacketIo) -> io::Result<bool> {
+            let (mut progress, port) = (false, self.ingress.link());
+            for _ in 0..BUDGET {
+                let mut failure = None;
+                match self.host.icmp_output(time, output, |egress, frame| {
+                    if egress.link != port || egress.next_hop != path::ResolvedNextHop::Forwarder(path::ForwarderId(1)) {
+                        return BackendOutcome::NotSubmitted;
+                    }
+                    tun_transmit(backend, frame, &mut failure)
+                }) {
+                    Ok(None) => break,
+                    Ok(Some(BackendOutcome::WouldBlock)) => return Ok(progress),
+                    Ok(Some(BackendOutcome::Unknown)) => return Err(failure.unwrap_or_else(|| io::Error::other("unknown TUN outcome"))),
+                    Ok(Some(_)) => {}
+                    Err(e) => eprintln!("ICMP output not sent: {e:?}"),
+                }
+                progress = true;
+            }
+            Ok(progress)
         }
     }
 
@@ -310,6 +330,31 @@ mod linux {
         }
     }
 
+    fn service_flows(flows: &mut Vec<Flow>, ep: &mut Endpoint) -> io::Result<bool> {
+        let (mut i, mut immediate) = (0, false);
+        while i < flows.len() {
+            let id = flows[i].id;
+            if ep.is_output_reserved(id) {
+                i += 1;
+                continue;
+            }
+            if matches!(ep.state(id).map_err(engine)?, State::Closed | State::TimeWait) {
+                ep.release(flows.swap_remove(i).id).map_err(engine)?;
+                continue;
+            }
+            let progressed = flows[i].drive(ep)?;
+            immediate |= progressed;
+            if !ep.is_output_reserved(id)
+                && matches!(ep.state(id).map_err(engine)?, State::Closed | State::TimeWait)
+            {
+                ep.release(flows.swap_remove(i).id).map_err(engine)?;
+            } else {
+                i += 1;
+            }
+        }
+        Ok(immediate)
+    }
+
     struct TransportTime(ntcp_clock::TransportClock);
     impl TransportTime {
         fn new() -> io::Result<Self> { ntcp_clock::TransportClock::new().map(Self).map_err(io::Error::other) }
@@ -418,30 +463,49 @@ mod linux {
         let mut time = TransportTime::new()?;
         let mut ep = Endpoint::new(cfg.clone(), acquire_secret()?, time.ticks()?, policy).map_err(engine)?;
         let mut net = TunHost::attach(&mut ep, &cfg, local)?;
-        let listener = ep.listen(SocketAddr::new(local, port), MAX_FLOWS).map_err(engine)?;
+        let listener = ep.listen_scoped(SocketAddr::new(local, port), zone(local, net.ingress.link()), MAX_FLOWS).map_err(engine)?;
         let (mut flows, mut pending, mut utc, mut input, mut output) = (Vec::<Flow>::new(), None, Utc::new(Instant::now()), [0u8; MAX_IP_PACKET], [0u8; MTU]);
+        let mut icmp_output = vec![0u8; if local.is_ipv4() { IPV4_DATAGRAM } else { IPV6_DATAGRAM } + MTU];
         loop {
             let mut immediate = false;
-            while net.can_receive() {
-                let Some(len) = tun.receive(&mut input)? else { break };
-                let now = time.now(&mut ep)?;
-                input_frame(&mut net, &mut ep, now, &input[..len], local, false, &mut utc)?;
-                immediate = true;
+            let now = time.now(&mut ep)?;
+            net.replay(&mut ep, now)?;
+            for _ in 0..BUDGET {
+                if !net.can_receive() { break; }
+                match tun.receive(&mut input) {
+                    Ok(Some(0)) => return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "TUN closed")),
+                    Ok(Some(len)) => {
+                        let now = time.now(&mut ep)?;
+                        input_frame(&mut net, &mut ep, now, &input[..len], local, false, &mut utc)?;
+                        immediate = true;
+                    }
+                    Ok(None) => break,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e),
+                }
             }
             let now = time.now(&mut ep)?;
-            ep.on_timeout(now, BUDGET).map_err(engine)?;
+            immediate |= ep.on_timeout(now, BUDGET).map_err(engine)?;
             while let Some(ev) = ep.next_event() {
                 if let Event::Acceptable(id) = ev && id == listener {
                     while let Ok(c) = ep.accept(listener) { flows.push(Flow::new(c)); }
                 }
             }
-            let mut i = 0;
-            while i < flows.len() { if flows[i].drive(&mut ep)? { ep.release(flows.swap_remove(i).id).map_err(engine)?; } else { i += 1; } }
+            immediate |= service_flows(&mut flows, &mut ep)?;
             let now = time.now(&mut ep)?;
             immediate |= transmit_frames(&mut net, &mut ep, now, &mut output, &mut pending, hdr, &mut utc, &mut tun)?;
             let now = time.now(&mut ep)?;
-            let delay = ep.next_deadline().map_or(TICK_US, |d| d.saturating_sub(now).min(TICK_US));
-            wait(&tun, if immediate { 0 } else { delay.div_ceil(1000) as i32 }, pending.is_some(), net.can_receive())?;
+            immediate |= net.icmp_output(now, &mut icmp_output, &mut tun)?;
+            net.host.collect(&ep).map_err(host_error)?;
+            immediate |= pending.is_none() && ep.has_pending_output();
+            let now = time.now(&mut ep)?;
+            let delay = ep.next_deadline()
+                .into_iter()
+                .chain(net.host.next_reassembly_deadline())
+                .chain(net.host.next_adjunct_deadline())
+                .min()
+                .map_or(TICK_US, |d| d.saturating_sub(now).min(TICK_US));
+            wait(&tun, if immediate { 0 } else { delay.div_ceil(1000) as i32 }, pending.is_some() || net.host.icmp_output_pending() != 0, net.can_receive())?;
         }
     }
 
@@ -884,6 +948,86 @@ mod linux {
                     assert!(parse_ipv4(&bad[..len], if off == 16 { Ipv4Addr::from(addr) } else { local }).is_none());
                 }
             }
+        }
+
+        #[test]
+        fn flow_drive_echoes_payload_handles_eof_releases_cleanly_and_scopes_link_local() {
+            let xfer = |from: &mut Endpoint, to: &mut Endpoint| {
+                let mut b = [0; MTU];
+                for _ in 0..32 {
+                    let out = from.poll_transmit(0, &mut b, 16).unwrap();
+                    if let Some(p) = out.packet {
+                        to.input(0, p.ip, &b[..p.len]).unwrap();
+                    }
+                    if !out.more_work { return; }
+                }
+                panic!("did not quiesce");
+            };
+            let mut cfg = EndpointConfig::default();
+            cfg.connection.nagle = false;
+            let mut cl = Endpoint::new(cfg.clone(), [1; 32], 0, test_policy(Ipv4Addr::new(10, 0, 0, 1))).unwrap();
+            let mut sv = Endpoint::new(cfg.clone(), [2; 32], 0, test_policy(Ipv4Addr::new(10, 0, 0, 2))).unwrap();
+            let (local, remote) = ("10.0.0.1:1234".parse().unwrap(), "10.0.0.2:8080".parse().unwrap());
+            let listener = sv.listen(remote, 1).unwrap();
+            let cid = cl.connect(0, local, remote).unwrap();
+            for _ in 0..3 { xfer(&mut cl, &mut sv); xfer(&mut sv, &mut cl); }
+            let sid = sv.accept(listener).unwrap();
+            let mut flows = vec![Flow::new(sid)];
+
+            for msg in [b"hello".as_slice(), b"world".as_slice()] {
+                cl.write(cid, msg).unwrap();
+                xfer(&mut cl, &mut sv);
+                assert!(service_flows(&mut flows, &mut sv).unwrap());
+                assert_eq!((flows.len(), sv.state(sid).unwrap()), (1, State::Established));
+                xfer(&mut sv, &mut cl);
+                let mut echoed = [0; 16];
+                let n = cl.read(cid, &mut echoed).unwrap();
+                assert_eq!(&echoed[..n], msg);
+            }
+
+            cl.shutdown(cid).unwrap();
+            xfer(&mut cl, &mut sv);
+            assert!(service_flows(&mut flows, &mut sv).unwrap());
+            assert!(flows.len() == 1 && flows[0].shutdown && sv.state(sid).unwrap() == State::CloseWait);
+            xfer(&mut sv, &mut cl);
+            assert!(!service_flows(&mut flows, &mut sv).unwrap());
+            assert_eq!((flows.len(), sv.state(sid).unwrap()), (1, State::LastAck));
+            xfer(&mut cl, &mut sv);
+            assert_eq!((sv.state(sid).unwrap(), cl.state(cid).unwrap()), (State::Closed, State::TimeWait));
+
+            assert!(!service_flows(&mut flows, &mut sv).unwrap());
+            xfer(&mut sv, &mut cl);
+            assert_eq!((flows.len(), sv.connection_exists(sid), sv.buffer_bytes()), (0, false, 0));
+
+            let ll: Ipv6Addr = "fe80::2".parse().unwrap();
+            let mut ll_ep = Endpoint::new(cfg.clone(), [3; 32], 0, tun_v6_policy(ll)).unwrap();
+            let mut ll_net = TunHost::attach(&mut ll_ep, &cfg, ll.into()).unwrap();
+            assert!(ll_ep.listen_scoped(SocketAddr::new(ll.into(), 8080), zone(ll.into(), ll_net.ingress.link()), MAX_FLOWS).is_ok());
+
+            // Verify Host ICMP output draining via TunHost::icmp_output on an IPv6 Echo Request.
+            let mut echo = [0u8; IPV6_HEADER + 8];
+            echo[0] = 0x60;
+            echo[4..6].copy_from_slice(&8u16.to_be_bytes());
+            echo[6] = 58;
+            echo[7] = 64;
+            echo[8..24].copy_from_slice(&"fe80::1".parse::<Ipv6Addr>().unwrap().octets());
+            echo[24..40].copy_from_slice(&ll.octets());
+            echo[IPV6_HEADER] = 128; // Echo Request
+            let mut sum = [0u8; 40 + 8];
+            sum[..16].copy_from_slice(&echo[8..24]);
+            sum[16..32].copy_from_slice(&echo[24..40]);
+            sum[32..36].copy_from_slice(&8u32.to_be_bytes());
+            sum[39] = 58;
+            sum[40..].copy_from_slice(&echo[IPV6_HEADER..]);
+            let csum = checksum(&sum);
+            echo[IPV6_HEADER + 2..IPV6_HEADER + 4].copy_from_slice(&csum.to_be_bytes());
+            input_frame(&mut ll_net, &mut ll_ep, 1, &echo, ll.into(), false, &mut Sample(0)).unwrap();
+            assert_eq!(ll_net.host.icmp_output_pending(), 1);
+            let (mut backend, mut icmp_buf) = (super::pmtu_tests::Backend::default(), vec![0u8; IPV6_DATAGRAM + MTU]);
+            assert!(ll_net.icmp_output(1, &mut icmp_buf, &mut backend).unwrap());
+            assert_eq!((ll_net.host.icmp_output_pending(), backend.frames.len()), (0, 1));
+            let rep = ntcp_ip6::parse(&backend.frames[0]).unwrap();
+            assert_eq!((rep.protocol, rep.payload[0]), (58, 129));
         }
     }
 }
