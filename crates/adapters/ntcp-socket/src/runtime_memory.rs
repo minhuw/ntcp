@@ -1,11 +1,9 @@
 // SPDX-License-Identifier: MIT AND GPL-2.0-or-later
-// Test-only IP backend. No offload capabilities: reservations emit software segments.
 use super::*;
 
 pub(super) struct PacketBackend {
     pub(super) profile: crate::packet_profile::Profile,
     pub(super) input: VecDeque<(Vec<u8>, Option<core::num::NonZeroU16>)>,
-    // Accepted output, each with the packet mark it was submitted under.
     pub(super) output: VecDeque<(Reply, u32)>,
     capacity: usize,
     mtu: u32,
@@ -13,47 +11,22 @@ pub(super) struct PacketBackend {
     mark: u32,
 }
 impl PacketBackend {
-    pub(super) fn new(
-        profile: crate::packet_profile::Profile,
-        local: IpAddr,
-        capacity: usize,
-    ) -> Result<Self> {
-        // The port stands for packetdrill's tun device: the runner's default
-        // 1500-octet MTU for IPv4 runs (IPv4-mapped ones included) and the
-        // 1520 octets its IPv6 variant pins, so 1460-octet segments fit in
-        // either family. Explicit packet-test link profiles override it. The
-        // port still accepts every complete IP packet up to BYTES, as a tun
-        // device does not drop inbound packets above its MTU.
+    pub(super) fn new(profile: crate::packet_profile::Profile, local: IpAddr, capacity: usize) -> Result<Self> {
         let mtu = match profile {
-            crate::packet_profile::Profile::Upstream(options) => {
-                options.link_mtu.or(options.pmtud1500.then_some(1500))
-            }
+            crate::packet_profile::Profile::Upstream(o) => o.link_mtu.or(o.pmtud1500.then_some(1500)),
             _ => None,
         }
         .unwrap_or(if local.is_ipv4() { 1500 } else { 1520 });
-        let mut input = VecDeque::new();
-        let mut output = VecDeque::new();
+        let (mut input, mut output) = (VecDeque::new(), VecDeque::new());
         input.try_reserve_exact(capacity).map_err(|_| ENOMEM)?;
         output.try_reserve_exact(capacity).map_err(|_| ENOMEM)?;
-        Ok(Self {
-            profile,
-            input,
-            output,
-            capacity,
-            mtu,
-            local_reject: false,
-            mark: 0,
-        })
+        Ok(Self { profile, input, output, capacity, mtu, local_reject: false, mark: 0 })
     }
     #[cfg(test)]
     pub(super) fn inject(&mut self, bytes: Vec<u8>) -> Result<()> {
         self.inject_segmented(bytes, None)
     }
-    pub(super) fn inject_segmented(
-        &mut self,
-        bytes: Vec<u8>,
-        size: Option<core::num::NonZeroU16>,
-    ) -> Result<()> {
+    pub(super) fn inject_segmented(&mut self, bytes: Vec<u8>, size: Option<core::num::NonZeroU16>) -> Result<()> {
         if self.input.len() == self.capacity {
             return Err(EAGAIN);
         }
@@ -62,32 +35,16 @@ impl PacketBackend {
     }
 }
 impl PacketIo for PacketBackend {
-    fn layer(&self) -> ntcp_io::PacketLayer {
-        ntcp_io::PacketLayer::Ip
-    }
-    fn local_ip_mtu(&self) -> std::io::Result<Option<u32>> {
-        Ok(Some(self.mtu))
-    }
-    fn max_packet_len(&self) -> Option<usize> {
-        Some(crate::packet_profile::BYTES)
-    }
-    fn packet_mark_supported(&self) -> bool {
-        true
-    }
-    fn set_packet_mark(&mut self, mark: u32) -> std::io::Result<()> {
-        self.mark = mark;
-        Ok(())
-    }
+    fn layer(&self) -> ntcp_io::PacketLayer { ntcp_io::PacketLayer::Ip }
+    fn local_ip_mtu(&self) -> std::io::Result<Option<u32>> { Ok(Some(self.mtu)) }
+    fn max_packet_len(&self) -> Option<usize> { Some(crate::packet_profile::BYTES) }
+    fn packet_mark_supported(&self) -> bool { true }
+    fn set_packet_mark(&mut self, mark: u32) -> std::io::Result<()> { self.mark = mark; Ok(()) }
     fn receive(&mut self, out: &mut [u8]) -> std::io::Result<Option<usize>> {
         self.receive_with_metadata(out).map(|r| r.map(|p| p.len))
     }
-    fn receive_with_metadata(
-        &mut self,
-        out: &mut [u8],
-    ) -> std::io::Result<Option<ntcp_io::ReceivedPacket>> {
-        let Some((packet, _)) = self.input.front() else {
-            return Ok(None);
-        };
+    fn receive_with_metadata(&mut self, out: &mut [u8]) -> std::io::Result<Option<ntcp_io::ReceivedPacket>> {
+        let Some((packet, _)) = self.input.front() else { return Ok(None) };
         if packet.len() > out.len() {
             return Err(std::io::Error::from_raw_os_error(EMSGSIZE));
         }
@@ -111,12 +68,8 @@ impl PacketIo for PacketBackend {
             return Ok(TxOutcome::WouldBlock);
         }
         let mut bytes = Vec::new();
-        bytes
-            .try_reserve_exact(packet.len())
-            .map_err(|_| std::io::Error::from_raw_os_error(ENOMEM))?;
+        bytes.try_reserve_exact(packet.len()).map_err(|_| std::io::Error::from_raw_os_error(ENOMEM))?;
         bytes.extend_from_slice(packet);
-        // ABI capture time is realtime epoch microseconds at backend acceptance,
-        // not capture dequeue. Protocol timers continue to use Owner::now().
         self.output.push_back((
             Reply {
                 value: bytes.len() as i32,
@@ -136,14 +89,9 @@ impl Owner {
         if port == 0 {
             return Err(EINVAL);
         }
-        // A socket label alone can outlive its core handle. Binding is immutable
-        // while a listener generation is live; resolve it in the core as well.
-        Ok(self.sockets.values().any(|socket| {
-            let Handle::Listener(listener) = socket.handle else {
-                return false;
-            };
-            socket.local.is_some_and(|address| address.port() == port)
-                && self.endpoint.listener_queue_info(listener).is_ok()
+        Ok(self.sockets.values().any(|s| {
+            let Handle::Listener(l) = s.handle else { return false };
+            s.local.is_some_and(|a| a.port() == port) && self.endpoint.listener_queue_info(l).is_ok()
         }))
     }
 }

@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: MIT AND GPL-2.0-or-later
 use super::*;
 
-// Registered private aliases pin the logical socket, not just its eventfd.
-// Native duplicates pin the open file description across close/dup replacement.
+// Registered private aliases pin the logical socket; native dups pin the file description.
 struct PinnedFd(i32, bool);
 impl PinnedFd {
     fn new(fd: i32) -> Result<Self> {
@@ -16,13 +15,11 @@ impl Drop for PinnedFd {
             unsafe { syscall(SYS_close, self.0) };
             return;
         }
-        let last = if let Ok(mut tokens) = TOKENS.lock() {
+        let last = TOKENS.lock().ok().and_then(|mut tokens| {
             let _mutation = Mutation::enter();
             unsafe { syscall(SYS_close, self.0) };
             remove_alias(&mut tokens, self.0)
-        } else {
-            None
-        };
+        });
         let _ = finish_close(last);
     }
 }
@@ -53,46 +50,30 @@ fn pipe_nonblock(fd: i32, write: bool, flags: u32) -> Result<bool> {
     }
     Ok(flags & SPLICE_F_NONBLOCK != 0 || status & O_NONBLOCK != 0)
 }
-fn pipe_events(fd: i32, events: i16) -> Result<i16> {
-    let mut p = pollfd {
-        fd,
-        events,
-        revents: 0,
-    };
-    raw(unsafe { syscall(SYS_poll, &mut p, 1, 0) })?;
+fn pipe_poll(fd: i32, events: i16, timeout: i32) -> Result<i16> {
+    let mut p = pollfd { fd, events, revents: 0 };
+    raw(unsafe { syscall(SYS_poll, &mut p, 1, timeout) })?;
     Ok(p.revents)
 }
 fn broken_pipe() -> Result<i64> {
-    unsafe {
-        syscall(
-            SYS_tgkill,
-            syscall(SYS_getpid),
-            syscall(SYS_gettid),
-            SIGPIPE,
-        )
-    };
+    unsafe { syscall(SYS_tgkill, syscall(SYS_getpid), syscall(SYS_gettid), SIGPIPE) };
     Err(EPIPE)
 }
 fn pipe_wait(fd: i32, events: i16, deadline: &mut Deadline) -> Result<()> {
-    let mut p = pollfd {
-        fd,
-        events,
-        revents: 0,
-    };
-    // Native pipe availability is independent of the socket timeout. Start
-    // a fresh socket budget only after the pipe has become ready.
-    raw(unsafe { syscall(SYS_poll, &mut p, 1, -1) })?;
+    // Native pipe availability is independent of socket timeout; reset budget after wake.
+    pipe_poll(fd, events, -1)?;
     deadline.start = std::time::Instant::now();
     Ok(())
 }
-fn send_source(id: u64, source: i32, offset: Option<usize>, n: usize, flags: u32) -> Result<i64> {
+fn send_source(id: u64, source: i32, offset: Option<usize>, count: usize, flags: u32) -> Result<i64> {
     let pipe_nonblock = offset.is_none() && pipe_nonblock(source, false, flags)?;
     let dontwait = !blocking(id)?;
     let mut deadline = Deadline::socket(id, true, false)?;
     let pipe = Pipe::new()?;
+    let msg_flags = if flags & SPLICE_F_MORE != 0 { MSG_MORE } else { 0 };
     loop {
         if offset.is_none() {
-            let events = pipe_events(source, POLLIN)?;
+            let events = pipe_poll(source, POLLIN, 0)?;
             if events & POLLIN == 0 {
                 if events & POLLHUP != 0 {
                     return Ok(0);
@@ -104,21 +85,7 @@ fn send_source(id: u64, source: i32, offset: Option<usize>, n: usize, flags: u32
                 continue;
             }
         }
-        let result = call(
-            id,
-            Op::Transfer {
-                source,
-                staging: pipe.0,
-                offset,
-                count: n,
-                flags: if flags & SPLICE_F_MORE != 0 {
-                    MSG_MORE
-                } else {
-                    0
-                },
-            },
-        );
-        match result {
+        match call(id, Op::Transfer { source, staging: pipe.0, offset, count, flags: msg_flags }) {
             Ok(reply) if reply.value == -EAGAIN => {
                 if pipe_nonblock || offset.is_some() {
                     return Err(EAGAIN);
@@ -135,13 +102,7 @@ fn receive_pipe(fd: i32, id: u64, output: i32, n: usize, flags: u32) -> Result<i
     let pipe_nonblock = pipe_nonblock(output, true, flags)?;
     let dontwait = !blocking(id)?;
     let mut deadline = Deadline::socket(id, false, false)?;
-    let input = TOKENS
-        .lock()
-        .map_err(|_| EIO)?
-        .get(&fd)
-        .ok_or(EBADF)?
-        .input
-        .clone();
+    let input = TOKENS.lock().map_err(|_| EIO)?.get(&fd).ok_or(EBADF)?.input.clone();
     let mut bytes = loop {
         match input.bytes.try_lock() {
             Ok(bytes) => break bytes,
@@ -154,7 +115,7 @@ fn receive_pipe(fd: i32, id: u64, output: i32, n: usize, flags: u32) -> Result<i
         }
     };
     loop {
-        let events = pipe_events(output, POLLOUT)?;
+        let events = pipe_poll(output, POLLOUT, 0)?;
         if events & POLLERR != 0 {
             return broken_pipe();
         }
@@ -166,78 +127,58 @@ fn receive_pipe(fd: i32, id: u64, output: i32, n: usize, flags: u32) -> Result<i
             continue;
         }
         let urgent = call(id, Op::UrgentRemaining)?.timeout_us;
-        // The retained urgent endpoint is the byte *after* the urgent octet.
-        // splice stops before that octet; ordinary reads remain unchanged.
+        // splice stops before the urgent octet; ordinary reads remain unchanged.
         if n != 0 && urgent == 1 {
             return Ok(0);
         }
-        let count = if urgent > 1 {
-            n.min((urgent - 1) as usize)
-        } else {
-            n
-        };
+        let count = if urgent > 1 { n.min((urgent - 1) as usize) } else { n };
         let mut pipe_blocked = false;
-        let result = read_prefix_locked(
-            &input,
-            &mut bytes,
-            id,
-            count,
-            MSG_DONTWAIT,
-            &deadline,
-            |bytes| {
-                if bytes.is_empty() {
-                    return Ok(0);
-                }
-                let pipe = Pipe::new()?;
-                let staged =
-                    raw(unsafe { syscall(SYS_write, pipe.0[1], bytes.as_ptr(), bytes.len()) })?
-                        as usize;
-                let result = raw(unsafe {
-                    syscall(
-                        SYS_splice,
-                        pipe.0[0],
-                        ptr::null_mut::<loff_t>(),
-                        output,
-                        ptr::null_mut::<loff_t>(),
-                        staged,
-                        flags | SPLICE_F_NONBLOCK,
-                    )
-                })
-                .map(|n| n as usize);
-                pipe_blocked = result == Err(EAGAIN);
-                result
-            },
-        );
-        match result {
-            Err(EAGAIN) if pipe_blocked && !pipe_nonblock => {
-                pipe_wait(output, POLLOUT, &mut deadline)?
+        let result = read_prefix_locked(&input, &mut bytes, id, count, MSG_DONTWAIT, &deadline, |buf| {
+            if buf.is_empty() {
+                return Ok(0);
             }
+            let pipe = Pipe::new()?;
+            let staged = raw(unsafe { syscall(SYS_write, pipe.0[1], buf.as_ptr(), buf.len()) })? as usize;
+            let res = raw(unsafe {
+                syscall(
+                    SYS_splice,
+                    pipe.0[0], ptr::null_mut::<loff_t>(),
+                    output, ptr::null_mut::<loff_t>(),
+                    staged, flags | SPLICE_F_NONBLOCK,
+                )
+            })
+            .map(|n| n as usize);
+            pipe_blocked = res == Err(EAGAIN);
+            res
+        });
+        match result {
+            Err(EAGAIN) if pipe_blocked && !pipe_nonblock => pipe_wait(output, POLLOUT, &mut deadline)?,
             Err(EAGAIN) if !pipe_blocked && !dontwait => wait_until(id, EPOLLIN, &deadline)?,
             other => return other,
         }
     }
 }
+fn reject_splice_offsets(pipe_off: *mut loff_t, sock_off: *mut loff_t) -> Result<()> {
+    if !pipe_off.is_null() {
+        return Err(ESPIPE);
+    }
+    if !sock_off.is_null() {
+        let _ = load(sock_off)?;
+        return Err(EINVAL);
+    }
+    Ok(())
+}
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ntcp_managed_sendfile(
-    out: i32,
-    input: i32,
-    offset: *mut off_t,
-    n: usize,
+    out: i32, input: i32, offset: *mut off_t, n: usize,
 ) -> ssize_t {
     ffi(|| {
-        if !offset.is_null() {
-            let _ = load(offset)?;
-        }
-        if n > isize::MAX as usize {
-            return Err(EINVAL);
-        }
-        let output = PinnedFd::new(out)?;
-        let input = PinnedFd::new(input)?;
+        if !offset.is_null() { let _ = load(offset)?; }
+        if n > isize::MAX as usize { return Err(EINVAL); }
+        let (output, input) = (PinnedFd::new(out)?, PinnedFd::new(input)?);
         match (owned(input.0)?, owned(output.0)?) {
             (None, Some(id)) => {
-                if !matches!(mode(input.0)?, S_IFREG | S_IFBLK) {
-                    return Err(EINVAL);
-                }
+                if !matches!(mode(input.0)?, S_IFREG | S_IFBLK) { return Err(EINVAL); }
                 send_source(id, input.0, Some(offset as usize), n, 0)
             }
             (None, None) => raw(unsafe { syscall(SYS_sendfile, output.0, input.0, offset, n) }),
@@ -247,19 +188,11 @@ pub unsafe extern "C" fn ntcp_managed_sendfile(
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ntcp_managed_splice(
-    input: i32,
-    inoff: *mut loff_t,
-    out: i32,
-    outoff: *mut loff_t,
-    n: usize,
-    flags: u32,
+    input: i32, inoff: *mut loff_t, out: i32, outoff: *mut loff_t, n: usize, flags: u32,
 ) -> ssize_t {
     ffi(|| {
-        if n == 0 {
-            return Ok(0);
-        }
-        let input = PinnedFd::new(input)?;
-        let output = PinnedFd::new(out)?;
+        if n == 0 { return Ok(0); }
+        let (input, output) = (PinnedFd::new(input)?, PinnedFd::new(out)?);
         let ids = (owned(input.0)?, owned(output.0)?);
         if ids == (None, None) {
             return raw(unsafe { syscall(SYS_splice, input.0, inoff, output.0, outoff, n, flags) });
@@ -269,23 +202,11 @@ pub unsafe extern "C" fn ntcp_managed_splice(
         }
         match ids {
             (None, Some(id)) if mode(input.0)? == S_IFIFO => {
-                if !inoff.is_null() {
-                    return Err(ESPIPE);
-                }
-                if !outoff.is_null() {
-                    let _ = load(outoff)?;
-                    return Err(EINVAL);
-                }
+                reject_splice_offsets(inoff, outoff)?;
                 send_source(id, input.0, None, n, flags)
             }
             (Some(id), None) if mode(output.0)? == S_IFIFO => {
-                if !outoff.is_null() {
-                    return Err(ESPIPE);
-                }
-                if !inoff.is_null() {
-                    let _ = load(inoff)?;
-                    return Err(EINVAL);
-                }
+                reject_splice_offsets(outoff, inoff)?;
                 receive_pipe(input.0, id, output.0, n, flags)
             }
             _ => Err(EINVAL),

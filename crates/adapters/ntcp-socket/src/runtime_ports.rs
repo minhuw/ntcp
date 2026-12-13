@@ -1,21 +1,14 @@
 // SPDX-License-Identifier: MIT AND GPL-2.0-or-later
 use super::*;
 
-// Direct syscall avoids libc symbol interposition by the socket adapter. Blocking
-// kernel entropy is required: neither startup secrets nor ports have a fallback.
+// Direct getrandom syscall avoids libc interposition; blocking kernel entropy is required.
 pub(super) fn fill(bytes: &mut [u8]) -> Result<()> {
-    fill_with(bytes, |remaining| {
-        let n = unsafe { syscall(SYS_getrandom, remaining.as_mut_ptr(), remaining.len(), 0) };
+    fill_with(bytes, |rem| {
+        let n = unsafe { syscall(SYS_getrandom, rem.as_mut_ptr(), rem.len(), 0) };
         if n < 0 { Err(errno()) } else { Ok(n as usize) }
     })
 }
-
-// The reader seam also exercises interrupted/partial syscalls without replacing
-// the completion and error-handling algorithm used in production.
-pub(super) fn fill_with(
-    mut bytes: &mut [u8],
-    mut read: impl FnMut(&mut [u8]) -> Result<usize>,
-) -> Result<()> {
+pub(super) fn fill_with(mut bytes: &mut [u8], mut read: impl FnMut(&mut [u8]) -> Result<usize>) -> Result<()> {
     while !bytes.is_empty() {
         match read(bytes) {
             Err(EINTR) => continue,
@@ -28,44 +21,23 @@ pub(super) fn fill_with(
     Ok(())
 }
 
-// The local ports an unbound socket's connect, bind(port 0) and listen
-// choose from: Linux's default ip_local_port_range, not RFC 6056's
-// 1024-65535 (an exception in duvet/rfc6056-todos.toml). Ports below it
-// are left to the services an application binds explicitly.
+// Linux default ip_local_port_range (exception in duvet/rfc6056-todos.toml).
 pub(super) const RANGE: std::ops::RangeInclusive<u16> = 32768..=60999;
 
-// How a socket or a connection came by its local port, as Linux's bind
-// bucket tells the owners bind() gave a port (fastreuse >= 0) from the
-// connections connect() chose it for (fastreuse -1).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Binding {
-    // bind(), listen, or a connection a listener accepted: no unbound
-    // socket's connect takes the port while it is there.
     Bound,
-    // The connect of an unbound socket: other connects share the port, to
-    // other destinations.
     Ephemeral,
 }
 
-// The users of each local port, so that choosing one is a lookup per
-// candidate rather than a pass over every socket: per port, the sockets
-// whose local address has it and the connections the owner tracks
-// (`connection_options`, which outlive their descriptors), each by
-// binding, and the tuples of deferred Fast Open connects, which hold their
-// port and destination before the endpoint has a connection of them.
-// Indexed by the port, allocated whole (512 KiB), as Linux keeps a bind
-// bucket per port.
+// Per-port user counts (sockets & connections by Binding) + deferred Fast Open tuples.
 pub(super) struct PortIndex {
     users: Vec<[u16; 4]>,
     deferred: std::collections::HashMap<(SocketAddr, SocketAddr), u32>,
 }
-
 impl PortIndex {
     pub(super) fn new() -> Self {
-        Self {
-            users: vec![[0; 4]; usize::from(u16::MAX) + 1],
-            deferred: Default::default(),
-        }
+        Self { users: vec![[0; 4]; usize::from(u16::MAX) + 1], deferred: Default::default() }
     }
     fn count(&mut self, port: u16, at: usize, add: bool) {
         let count = &mut self.users[usize::from(port)][at];
@@ -87,27 +59,16 @@ impl PortIndex {
             }
         }
     }
-    // A socket or connection bind() gave `port` holds it.
     pub(super) fn bound(&self, port: u16) -> bool {
-        let users = self.users[usize::from(port)];
-        users[Binding::Bound as usize] != 0 || users[2 + Binding::Bound as usize] != 0
+        let u = self.users[usize::from(port)];
+        u[Binding::Bound as usize] != 0 || u[2 + Binding::Bound as usize] != 0
     }
-    // Any socket or connection holds `port`.
-    pub(super) fn used(&self, port: u16) -> bool {
-        self.users[usize::from(port)] != [0; 4]
-    }
-    // A deferred connect holds the tuple.
-    pub(super) fn deferred(&self, tuple: (SocketAddr, SocketAddr)) -> bool {
-        self.deferred.contains_key(&tuple)
-    }
+    pub(super) fn used(&self, port: u16) -> bool { self.users[usize::from(port)] != [0; 4] }
+    pub(super) fn deferred(&self, tuple: (SocketAddr, SocketAddr)) -> bool { self.deferred.contains_key(&tuple) }
     #[cfg(test)]
-    pub(super) fn users(&self, port: u16) -> [u16; 4] {
-        self.users[usize::from(port)]
-    }
+    pub(super) fn users(&self, port: u16) -> [u16; 4] { self.users[usize::from(port)] }
     #[cfg(test)]
-    pub(super) fn deferred_tuples(&self) -> usize {
-        self.deferred.values().map(|&n| n as usize).sum()
-    }
+    pub(super) fn deferred_tuples(&self) -> usize { self.deferred.values().map(|&n| n as usize).sum() }
 }
 
 #[cfg(test)]
