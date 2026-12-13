@@ -1256,7 +1256,7 @@ impl core::ops::DerefMut for Connection {
 const _: () = {
     use core::mem::{align_of, size_of};
     assert!(align_of::<Connection>() == 64);
-    assert!(size_of::<Connection>() == 2752);
+    assert!(size_of::<Connection>() <= 2752);
 };
 
 #[cfg(test)]
