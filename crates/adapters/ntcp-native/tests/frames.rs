@@ -191,6 +191,36 @@ fn drained_polls_release_frames_held_behind_a_hole() {
     assert_eq!(server.stack_counters().rx_frames_held, 0);
 }
 
+// A network dropped while it holds unread and out-of-order frames, in the receive queues or the fast
+// path's, gives every one back (debug builds check it as the network drops).
+#[test]
+fn dropping_a_network_gives_back_the_frames_it_holds() {
+    let mut pair = pool_pair(Some((64, 48)));
+    let (client, _) = pair.connect();
+    write_ok(&mut pair.client, client, &pattern(6000)); pair.client.drive(pair.now, pair.budget).unwrap();
+    let _lost = pair.to_server.remove(1).unwrap();
+    pair.step();
+    assert!(pair.server.stack_counters().rx_frames_held >= 2);
+    drop(pair);
+
+    let (to_server, to_client) = (Queue::default(), Queue::default());
+    let cfg = |ip: [u8; 4], local_mac, peer_mac| {
+        let mut c = NetworkConfig::new(IpAddr::from(ip), 1500);
+        c.link = Link::Ethernet { local_mac, next_hop: EthernetNextHop::Fixed(peer_mac) };
+        c
+    };
+    let mut client = Network::new(cfg([10, 93, 1, 1], MAC_A, MAC_B), BurstWire::new(to_client.clone(), to_server.clone(), 1500), [95; 32], 0).unwrap();
+    let server_wire = BurstWire::new(to_server, to_client, 1500).with_frame_pool(64, 48);
+    let mut server = Network::new(cfg([10, 93, 1, 2], MAC_B, MAC_A), server_wire, [96; 32], 0).unwrap();
+    let (listener, c, mut now) = (server.listen(PORT, 1).unwrap(), client.connect(SocketAddr::from(([10, 93, 1, 2], PORT))).unwrap(), 0);
+    while server.accept(listener).is_err() { now += MS; client.drive(now, BUDGET64).unwrap(); server.drive(now, BUDGET64).unwrap(); }
+    now += MS; client.drive(now, BUDGET64).unwrap(); server.drive(now, BUDGET64).unwrap();
+    write_ok(&mut client, c, &pattern(6000));
+    for _ in 0..4 { now += MS; client.drive(now, BUDGET64).unwrap(); server.drive(now, BUDGET64).unwrap(); }
+    assert!(server.fast_path_stats().active_flows == 1 && server.stack_counters().rx_frames_held >= 2);
+    drop(server);
+}
+
 // 2. Vectored writes & TSO PSH placement.
 
 struct TsoPair { pair: Pair, id: ConnId, peer: ConnId }

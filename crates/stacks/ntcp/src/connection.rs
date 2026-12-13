@@ -7644,6 +7644,11 @@ impl Connection {
         self.receive.collapse_device()
     }
 
+    #[cfg(debug_assertions)]
+    pub(crate) fn release_receive_frames(&mut self) {
+        self.receive = RxQueue::new(Seq(0));
+    }
+
     // Device frames collapse left behind, reneged as prune_ofo does; counted
     // as its prunes are, which the endpoint turns into TcpOfoQueuePrune drops.
     #[cold]

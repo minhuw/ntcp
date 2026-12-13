@@ -4228,6 +4228,15 @@ impl Endpoint {
         freed
     }
 
+    // Drops every frame the connections received and still hold, for a
+    // holder about to go that checks its backend got its frames back.
+    #[cfg(debug_assertions)]
+    pub fn release_receive_frames(&mut self) {
+        for slot in self.slots.iter_mut().flatten() {
+            slot.connection.release_receive_frames();
+        }
+    }
+
     // After collapse, out-of-order device frames it could not copy are
     // reneged until `goal` are gone, as Linux's tcp_prune_queue prunes the
     // out-of-order queue once collapsing has not brought memory back: each

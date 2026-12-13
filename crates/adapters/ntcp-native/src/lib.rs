@@ -490,6 +490,10 @@ pub struct Network<P: PacketIo> {
     // alone: a count that returns to this value with other frames held is
     // not retried until an arrival or promotion moves it.
     frame_release_seen: usize,
+    // Device frames that left ntcp: read out by try_read_frames, handed to
+    // another member.
+    #[cfg(debug_assertions)]
+    frames_handed_out: usize,
     fast_path: Option<Box<fast_path::FastPathState>>,
     // Last: drop everything holding backend RxFrames before `io`.
     io: P,
@@ -720,6 +724,33 @@ impl<P: PacketIo> Drop for Network<P> {
         {
             flows.wake_memory_waiters();
         }
+        #[cfg(debug_assertions)]
+        self.check_frames_released();
+    }
+}
+
+impl<P: PacketIo> Network<P> {
+    // Every frame taken from a budgeted backend is back once ntcp's holders
+    // let go: the connections' receive queues, the fast path's unread
+    // frames, retained input. Only frames that left ntcp may still be out.
+    // Before this point, frames are held for good reasons, so the count is
+    // not checked: unread data, out-of-order data, a frame mid-input.
+    // The raw burst (at most RX_BURST_MAX slots) is the backend's own, not
+    // in the count, and drop_fast_path has released it.
+    #[cfg(debug_assertions)]
+    fn check_frames_released(&mut self) {
+        if std::thread::panicking() || self.frame_threshold.is_none() {
+            return;
+        }
+        self.fast_path = None;
+        self.retained.clear();
+        self.endpoint.release_receive_frames();
+        let held = self.io.rx_frames_outstanding().unwrap_or(0);
+        assert!(
+            held <= self.frames_handed_out,
+            "Network dropped with {held} RX frames held, {} handed out",
+            self.frames_handed_out
+        );
     }
 }
 
@@ -1076,6 +1107,8 @@ impl<P: PacketIo> Network<P> {
             frame_target,
             frame_slack: if frame_threshold.is_some() { 0 } else { usize::MAX },
             frame_release_seen: usize::MAX,
+            #[cfg(debug_assertions)]
+            frames_handed_out: 0,
             fast_path,
             io,
         })
@@ -2012,6 +2045,10 @@ impl<P: PacketIo> Network<P> {
     ) -> Result<ReadFramesOutcome> {
         let empty = out.is_empty();
         let (frames, bytes, end, _) = self.read_target(id, FrameReadTarget(out))?;
+        #[cfg(debug_assertions)]
+        {
+            self.frames_handed_out += out[..frames].iter().flatten().filter(|f| !f.is_heap()).count();
+        }
         Ok(if frames != 0 {
             ReadFramesOutcome::Data {
                 frames,

@@ -3069,8 +3069,16 @@ impl<P: PacketIo> Network<P> {
     }
     fn hand_off_frame(&mut self, owner: usize, frame: RxFrame, handoff: flows::Handoff) {
         let flows = self.flows.as_ref().expect("a member of shared flows");
+        #[cfg(debug_assertions)]
+        let device = !frame.is_heap();
         match flows.hand_off_frame(owner, frame, handoff) {
-            Ok(()) => self.counters.handed_off += 1,
+            Ok(()) => {
+                self.counters.handed_off += 1;
+                #[cfg(debug_assertions)]
+                {
+                    self.frames_handed_out += usize::from(device);
+                }
+            }
             Err(frame) => {
                 self.counters.handoffs_dropped += 1;
                 self.drop_ip(DropReason::CpuBacklog, &frame);
