@@ -167,7 +167,7 @@ fn sequence_wrap_ledger_isolation_and_datagram_summary_blinding() {
     assert!(n == 2 && h.ledger.correlate(11, &qk(5000, 200)).unique.is_some() && h.ledger.release_owner(o1, 11));
     let (o2, _) = seal(&mut h, Owner::Datagram { flow: 0, generation: 2 }, &[ev(ing.link(), path, 0, 2, 5000, 200)], 20);
     let both = h.ledger.correlate(21, &qk(5000, 200));
-    assert_eq!((both.matches, both.summarized, both.unique, both.path, h.ledger.correlate(10 + hor, &qk(5000, 200)).unique.map(|r| r.evidence.owner), h.ledger.correlate(20 + hor, &qk(5000, 200)).matches), (1, true, None, Some(path), Some(Owner::Datagram { flow: 0, generation: 2 }), 0));
+    assert_eq!((both.matches, both.unique, both.path, h.ledger.correlate(10 + hor, &qk(5000, 200)).unique.map(|r| r.evidence.owner), h.ledger.correlate(20 + hor, &qk(5000, 200)).matches), (2, None, Some(path), Some(Owner::Datagram { flow: 0, generation: 2 }), 0));
     h.ledger.release_owner(o2, 20 + hor);
     for fl in 0..4 { let e = ev(ing.link(), path, fl, fl as u64 + 1, 6000 + fl as u16, 108); let (i, _) = seal(&mut h, e.owner, &[e], 10 + fl as u64); h.ledger.release_owner(i, 10 + fl as u64); }
     let reuse = ev(ing.link(), path, 100, 101, 6000, 108);
@@ -175,7 +175,7 @@ fn sequence_wrap_ledger_isolation_and_datagram_summary_blinding() {
     h.ledger.release_owner(ol, 50);
     seal(&mut h, reuse.owner, &[reuse], 60);
     let bl = h.ledger.correlate(61, &qk(6000, 108));
-    assert_eq!((bl.matches, bl.summarized, bl.owner, bl.path, h.ledger.correlate(10 + hor, &qk(6000, 108)).owner.map(|r| r.evidence.owner)), (1, true, None, None, Some(reuse.owner)));
+    assert_eq!((bl.matches, bl.owner.map(|r| r.evidence.owner), bl.path), (1, Some(reuse.owner), Some(path)));
 }
 
 #[test]

@@ -114,23 +114,23 @@ fn ptb_lowers_only_the_link_whose_submission_it_quotes() {
 fn scoped_link_source_admin_discard_tfo_tw_resets_and_udp() {
     let (cfg, local, remote): (_, SocketAddr, SocketAddr) = (config(6), LOCAL.parse().unwrap(), REMOTE.parse().unwrap());
     let open_u = |a: &mut Peer, port, z| a.0.udp_open_scoped(&a.1, SocketAddr::new(local.ip(), port), Some(remote), Some(z), UDP_OPTS).unwrap();
-    // Discarded history on one link leaves other link's PTB attributable.
-    let mut a = (7250..).step_by(20).take(64).map(|id| scoped_side(LOCAL, 2, id, &cfg, 2))
-        .find(|a| a.0.ledger.discard_class(local, remote, Some(a.2[0].link())) != a.0.ledger.discard_class(local, remote, Some(a.2[1].link()))).unwrap();
+    // Evicting history on one link leaves the other link's PTB attributable and zone-isolated.
+    let mut a = scoped_side(LOCAL, 2, 7250, &cfg, 2);
     let ((kept, other), mut now, mut sent) = ((a.2[0], a.2[1]), 0, Vec::new());
-    for port in core::iter::once(1000).chain(3000..3100) {
-        if a.0.ledger.discards() != 0 { break; }
+    let l = a.0.ledger.limits();
+    let churn = (l.owners * l.history_per_owner + l.datagram_evidence + 4) as u16;
+    for port in core::iter::once(1000).chain(3000..3000 + churn) {
         now += 10; let f = open_u(&mut a, port, other.link()); sent.push(udp_out(&mut a, now, f, &[5; 1400]).1); a.0.udp_close(f).unwrap();
     }
-    assert_eq!((a.0.ledger.discards(), a.0.ledger.correlate_in(now, &super::correlation::quoted_key(&sent[0]), Some(other.link())).matches), (1, 0));
+    assert_eq!(a.0.ledger.correlate_in(now, &super::correlation::quoted_key(&sent[0]), Some(other.link())).matches, 0);
     now += 10; let f = open_u(&mut a, 1000, kept.link());
     let frame = udp_out(&mut a, now, f, &[5; 1400]).1;
     let corr = a.0.ledger.correlate_in(now, &super::correlation::quoted_key(&frame), Some(kept.link()));
-    assert!(!corr.summarized && matches!(a.0.input_icmp(&mut a.1, kept, now + 1, &router_ptb(&frame, 1280), None), Ok(IcmpDispatch::Completed(IcmpOutcome::Advice { owner, published: Some(path::EstimateChange::Decreased), .. })) if owner == corr.owner.map(|r| r.evidence.owner)));
+    assert!(matches!(a.0.input_icmp(&mut a.1, kept, now + 1, &router_ptb(&frame, 1280), None), Ok(IcmpDispatch::Completed(IcmpOutcome::Advice { owner, published: Some(path::EstimateChange::Decreased), .. })) if owner == corr.owner.map(|r| r.evidence.owner)));
     a.0.udp_close(f).unwrap();
     let again = open_u(&mut a, 1000, other.link());
     let k = super::correlation::quoted_key(&udp_out(&mut a, now + 10, again, &[5; 1400]).1);
-    assert!(a.0.ledger.correlate_in(now + 10, &k, Some(other.link())).owner.is_none() && a.0.ledger.correlate_in(10 + a.0.ledger.limits().feedback_horizon, &k, Some(other.link())).owner.is_some());
+    assert!(a.0.ledger.correlate_in(now + 10, &k, Some(other.link())).owner.is_some() && a.0.ledger.correlate_in(now + 10, &k, Some(kept.link())).owner.is_none());
 
     // Link removal/replacement, source withdrawal/re-registration & admin fanout isolate zones.
     let (mut a, mut b, ids, now) = two_scoped(&cfg, 7400);

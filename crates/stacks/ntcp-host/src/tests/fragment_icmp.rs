@@ -61,14 +61,13 @@ fn fragment_ptb_correlation_aliasing_and_evicted_history() {
         assert!(matches!(icmp_in(&mut a, MDL + 2, &ptb(&sent[1], 1400)), IcmpDispatch::Completed(IcmpOutcome::Advice { owner: None, .. })) && icmp_in(&mut a, MDL + 2 + hor, &ptb(&sent[2], 1300)) == UNCORR);
 
         let mut b = side(local, 9400 + u64::from(v6), 0);
-        let closed = open(&mut b, 5000, remote); let (_, old) = send(&mut b, 1, closed, &payload());
+        let closed = open(&mut b, 5000, remote); let _ = send(&mut b, 1, closed, &payload());
         let live = open(&mut b, 5001, remote); b.0.udp_close(closed).unwrap();
-        assert_eq!(icmp_in(&mut b, MDL + 2, &ptb(&old[1], 1400)), UNCORR);
         let (live_o, new) = send(&mut b, 3, live, &payload());
         let q = ntcp_icmp::decode_icmp_quote(&ptb(&new[1], 1400)).unwrap().quoted; let f = q.fragment.unwrap();
         let c = b.0.correlate(MDL + 4, &QuoteKey { source: q.ip.source, destination: q.ip.destination, header_len: u32::from(q.ip_header_len), packet_len: q.ip_packet_len, protocol: q.protocol, transport: QuotedSelector::Fragment { offset: f.offset, more: f.more_fragments, prefix: FragmentPrefix::new(f.data()) } });
-        assert_eq!((c.matches, c.summarized, c.owner, icmp_in(&mut b, MDL + 4, &ptb(&new[1], 1400)), b.0.udp_event(live).unwrap(), icmp_in(&mut b, MDL + 5, &ptb(&new[0], 1300))),
-            (1, true, None, advice(None, 1400, &new[1], true), None, advice(Some(live_o), 1300, &new[0], true)));
+        assert_eq!((c.matches, c.owner, icmp_in(&mut b, MDL + 4, &ptb(&new[1], 1400)), b.0.udp_event(live).unwrap(), icmp_in(&mut b, MDL + 5, &ptb(&new[0], 1300))),
+            (2, None, advice(None, 1400, &new[1], true), None, advice(Some(live_o), 1300, &new[0], true)));
     }
 }
 

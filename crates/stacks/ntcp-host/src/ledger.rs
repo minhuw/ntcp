@@ -520,10 +520,4 @@ impl Ledger {
     pub fn pending_count(&self) -> usize {
         self.pending_len
     }
-
-    // Temporary stubs until host-tests merges and scoped.rs is updated.
-    #[cfg(test)]
-    pub fn discards(&self) -> usize { 0 }
-    #[cfg(test)]
-    pub fn discard_class(&self, _: core::net::SocketAddr, _: core::net::SocketAddr, _: Option<LinkId>) -> usize { 0 }
 }
