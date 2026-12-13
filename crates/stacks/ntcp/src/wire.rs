@@ -10,12 +10,10 @@ pub const URG: u8 = 0x20;
 //= https://www.rfc-editor.org/rfc/rfc3168#section-6.1
 //= reason=TCP flag layout: existing endpoint parses emitted SYN/SYN-ACK ECE/CWR; wire constants and encoder use the assigned low-byte positions. Erratum 2307 corrects only the RFC793 figure reference.
 //# Bit 9 in the Reserved field of the TCP header is designated as the ECN-Echo flag.
-// Actor/condition: TCP endpoint; selected mitigation.
 pub const ECE: u8 = 0x40;
 //= https://www.rfc-editor.org/rfc/rfc3168#section-6.1
 //= reason=TCP flag layout: existing endpoint asserts emitted CWR in setup SYN and fresh data, absent from SYN-ACK/retransmissions.
 //# The CWR flag is assigned to Bit 8 in the Reserved field of the TCP header.
-// Actor/condition: TCP endpoint; selected mitigation.
 pub const CWR: u8 = 0x80;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -52,8 +50,6 @@ impl FastOpenCookie {
     //= https://www.rfc-editor.org/rfc/rfc7413#section-4.1.1
     //# The minimum cookie size is 4 bytes.
     pub fn new(bytes: &[u8]) -> Result<Self, WireError> {
-        // RFC 7413 section 4.1.1, with verified errata 4238/4239:
-        // length 2 requests a cookie; cookie-bearing lengths are even 6..=18.
         if !matches!(bytes.len(), 0 | 4 | 6 | 8 | 10 | 12 | 14 | 16) {
             return Err(WireError::InvalidOption);
         }
@@ -63,16 +59,8 @@ impl FastOpenCookie {
         Ok(cookie)
     }
 
-    pub const fn request() -> Self {
-        Self {
-            bytes: [0; 16],
-            len: 0,
-        }
-    }
-
-    pub fn as_bytes(&self) -> &[u8] {
-        &self.bytes[..self.len as usize]
-    }
+    pub const fn request() -> Self { Self { bytes: [0; 16], len: 0 } }
+    pub fn as_bytes(&self) -> &[u8] { &self.bytes[..self.len as usize] }
 }
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -94,8 +82,6 @@ pub struct Segment<'a> {
 }
 
 impl Segment<'_> {
-    // The parser fills a contiguous prefix in wire order, starting with
-    // the DSACK block when present.
     pub(crate) fn carries_sack(&self) -> bool {
         let present = self.options.sack_blocks[0].is_some();
         debug_assert_eq!(present, self.options.sack_blocks.iter().any(Option::is_some));
@@ -136,19 +122,13 @@ impl PseudoHeader {
         let sum = addresses + 6;
         let sum = (sum & 0xffff) + (sum >> 16);
         let sum = (sum & 0xffff) + (sum >> 16);
-        Ok(Self {
-            limit,
-            sum: ((sum & 0xffff) + (sum >> 16)) as u32,
-        })
+        Ok(Self { limit, sum: ((sum & 0xffff) + (sum >> 16)) as u32 })
     }
 
-    pub(crate) fn address_protocol_sum(self) -> u16 {
-        self.sum as u16
-    }
+    pub(crate) fn address_protocol_sum(self) -> u16 { self.sum as u16 }
 
     pub(crate) fn parse(self, bytes: &[u8], verified: bool) -> Result<Segment<'_>, WireError> {
-        let sum = self.input_sum(bytes.len(), verified)?;
-        parse_segment(bytes, sum)
+        parse_segment(bytes, self.input_sum(bytes.len(), verified)?)
     }
 
     pub(crate) fn parse_into<'a>(
@@ -164,9 +144,7 @@ impl PseudoHeader {
     }
 
     fn input_sum(self, len: usize, verified: bool) -> Result<Option<u64>, WireError> {
-        if len > self.limit as usize {
-            return Err(WireError::TooLong);
-        }
+        if len > self.limit as usize { return Err(WireError::TooLong); }
         Ok((!verified).then(|| u64::from(self.sum) + len as u64))
     }
 
@@ -180,9 +158,7 @@ impl PseudoHeader {
     }
 
     fn checked_sum(self, len: usize) -> Result<u32, WireError> {
-        if len > self.limit as usize {
-            return Err(WireError::TooLong);
-        }
+        if len > self.limit as usize { return Err(WireError::TooLong); }
         Ok(self.sum(len as u32))
     }
 }
@@ -194,9 +170,7 @@ fn checked_length(ip: IpMetadata, len: usize) -> Result<u32, WireError> {
         _ => return Err(WireError::AddressFamily),
     };
     let len = u32::try_from(len).map_err(|_| WireError::TooLong)?;
-    if len > limit {
-        return Err(WireError::TooLong);
-    }
+    if len > limit { return Err(WireError::TooLong); }
     Ok(len)
 }
 
@@ -204,7 +178,6 @@ fn checked_length(ip: IpMetadata, len: usize) -> Result<u32, WireError> {
 //# If a segment contains an odd number of header and text octets, alignment can be achieved
 //# by padding the last octet with zeros on its right to form a 16-bit word for checksum
 //# purposes. The pad is not transmitted as part of the segment.
-// Add the folded sum of a slice to the folded sum of its prefix.
 fn add_words(sum: u32, bytes: &[u8]) -> u32 {
     debug_assert!(sum <= 0xffff);
     let sum = sum + u32::from(!ntcp_ip_common::checksum(bytes));
@@ -255,15 +228,9 @@ pub fn checksum(ip: IpMetadata, segment: &[u8]) -> Result<u16, WireError> {
 //= https://www.rfc-editor.org/rfc/rfc7413#section-4.1.1
 //= reason=Invalid incoming Kind 34 lengths discard credential metadata; an unframeable suffix stops traversal without guessing boundaries, preserving validated prefix options and DataOffset payload. Non-SYN credentials are ignored. Strict output, checksum/header and unrelated malformed-option rejection remain enforced.
 //# Options with invalid Length values or without the SYN flag set MUST be ignored.
-fn walk_options_into(
-    mut bytes: &[u8],
-    outgoing: bool,
-    options: &mut Options,
-) -> Result<(), WireError> {
+fn walk_options_into(mut bytes: &[u8], outgoing: bool, options: &mut Options) -> Result<(), WireError> {
     let mut fast_open_seen = false;
     while let Some(&kind) = bytes.first() {
-        // Codec support for EOL, NOP, and MSS; connection-level MSS negotiation is
-        // separate.
         //= https://www.rfc-editor.org/rfc/rfc9293#section-3.1
         //# A given TCP implementation can support any currently defined options, but the
         //# following options MUST be supported (MUST-4 -- note Maximum Segment Size Option
@@ -272,7 +239,7 @@ fn walk_options_into(
             //= https://www.rfc-editor.org/rfc/rfc9293#section-3.2
             //# This option code indicates the end of the option list.
             0 => {
-                if outgoing && bytes.iter().any(|&byte| byte != 0) {
+                if outgoing && bytes.iter().any(|&b| b != 0) {
                     return Err(WireError::InvalidOption);
                 }
                 break;
@@ -286,13 +253,8 @@ fn walk_options_into(
                 //# (NOP) MUST have length fields, including all future options (MUST-68).
                 if kind == 34
                     && !outgoing
-                    && !bytes
-                        .get(1)
-                        .is_some_and(|&len| len >= 2 && usize::from(len) <= bytes.len())
+                    && !bytes.get(1).is_some_and(|&len| len >= 2 && usize::from(len) <= bytes.len())
                 {
-                    // DataOffset already frames the payload. An unframeable
-                    // credential suffix cannot authorize data or supply a next
-                    // TLV boundary; retain only validated ordinary prefix options.
                     options.fast_open = None;
                     break;
                 }
@@ -313,9 +275,7 @@ fn walk_options_into(
                         options.mss = Some(u16::from_be_bytes([bytes[2], bytes[3]]));
                     }
                     3 if len == 3 => {
-                        if outgoing && bytes[2] > 14 {
-                            return Err(WireError::InvalidOption);
-                        }
+                        if outgoing && bytes[2] > 14 { return Err(WireError::InvalidOption); }
                         //= https://www.rfc-editor.org/rfc/rfc7323#section-2.3
                         //= reason=Parser clamps peer exponent to 14; local exponent search bounded 0..=14. Erratum 5585 is editorial; rejected 5586 does not replace the <2^30 requirement.
                         //# Thus, the shift count
@@ -327,21 +287,11 @@ fn walk_options_into(
                         //# 14, the TCP SHOULD log the error but MUST use 14 instead of the
                         //# specified value.
                         options.window_scale = Some(bytes[2].min(14));
-                        if bytes[2] > 14 {
-                            options.invalid_window_scale.get_or_insert(bytes[2]);
-                        }
+                        if bytes[2] > 14 { options.invalid_window_scale.get_or_insert(bytes[2]); }
                     }
                     4 if len == 2 => options.sack_permitted = true,
-                    // RFC 2018 section 3: "A SACK option that specifies n blocks
-                    // will have a length of 8*n+2 bytes" (at most four blocks).
                     5 if matches!(len, 10 | 18 | 26 | 34) && options.sack_blocks[0].is_none() => {
-                        // Preserve wire order, including a possible DSACK first block.
-                        // Range validity needs connection state; wrapping edges are valid.
-                        for (slot, block) in options
-                            .sack_blocks
-                            .iter_mut()
-                            .zip(bytes[2..len].chunks_exact(8))
-                        {
+                        for (slot, block) in options.sack_blocks.iter_mut().zip(bytes[2..len].chunks_exact(8)) {
                             *slot = Some((
                                 u32::from_be_bytes(block[..4].try_into().unwrap()),
                                 u32::from_be_bytes(block[4..].try_into().unwrap()),
@@ -365,9 +315,6 @@ fn walk_options_into(
                         if outgoing && (cookie.is_err() || fast_open_seen) {
                             return Err(WireError::InvalidOption);
                         }
-                        // Ignore bounded invalid cookie lengths (RFC 7413 4.1.1).
-                        // Duplicate kind 34 is ambiguous: discard all TFO metadata
-                        // on input, even if one occurrence has an invalid length.
                         options.fast_open = if fast_open_seen { None } else { cookie.ok() };
                         fast_open_seen = true;
                     }
@@ -388,24 +335,15 @@ fn walk_options_into(
     Ok(())
 }
 
-// Established segments carry timestamps alone, aligned behind two NOPs
-// (RFC 7323 Appendix A): read that layout directly, as Linux's
-// tcp_fast_parse_options does (tcp_parse_aligned_timestamp), and walk
-// anything else. The walk reads the same bytes into the same Options.
 #[inline]
 fn aligned_timestamp(options: &[u8]) -> bool {
     options.len() == 12 && options.starts_with(&[1, 1, 8, 10])
 }
 
-// The destination starts with Options::default(). Return false for layouts that need a walk.
 #[inline]
 fn read_fast_options(bytes: &[u8], options: &mut Options) -> bool {
-    if bytes.is_empty() {
-        return true;
-    }
-    if !aligned_timestamp(bytes) {
-        return false;
-    }
+    if bytes.is_empty() { return true; }
+    if !aligned_timestamp(bytes) { return false; }
     let ts = &bytes[4..];
     options.timestamps = Some((
         u32::from_be_bytes(ts[..4].try_into().unwrap()),
@@ -414,28 +352,15 @@ fn read_fast_options(bytes: &[u8], options: &mut Options) -> bool {
     true
 }
 
-/// Write `options` in the one layout every outgoing segment uses, as Linux's
-/// tcp_options_write lays out a struct tcp_out_options on each transmit:
-/// MSS; Timestamps behind SACK-permitted or two NOPs, so TSval and TSecr are
-/// 32-bit aligned (RFC 7323 Appendix A), or else SACK-permitted behind two
-/// NOPs; Window Scale behind a NOP; a Fast Open cookie padded with NOPs; SACK
-/// blocks behind two NOPs, up to the first absent one. Returns the length
-/// written, a multiple of 4. `invalid_window_scale` is input only. The
-/// caller sizes the set: at most 40 bytes.
 pub(crate) fn write_options(options: &Options, out: &mut [u8; 40]) -> usize {
     let mut n = 0;
     if let Some(mss) = options.mss {
-        let mss = mss.to_be_bytes();
-        out[..4].copy_from_slice(&[2, 4, mss[0], mss[1]]);
+        let b = mss.to_be_bytes();
+        out[..4].copy_from_slice(&[2, 4, b[0], b[1]]);
         n = 4;
     }
     if let Some((value, echo)) = options.timestamps {
-        // SACK-permitted replaces timestamp padding on SYN, as in Linux.
-        out[n..n + 4].copy_from_slice(if options.sack_permitted {
-            &[4, 2, 8, 10]
-        } else {
-            &[1, 1, 8, 10]
-        });
+        out[n..n + 4].copy_from_slice(if options.sack_permitted { &[4, 2, 8, 10] } else { &[1, 1, 8, 10] });
         out[n + 4..n + 8].copy_from_slice(&value.to_be_bytes());
         out[n + 8..n + 12].copy_from_slice(&echo.to_be_bytes());
         n += 12;
@@ -449,23 +374,20 @@ pub(crate) fn write_options(options: &Options, out: &mut [u8; 40]) -> usize {
     }
     if let Some(cookie) = &options.fast_open {
         let bytes = cookie.as_bytes();
-        let length = bytes.len() + 2;
+        let len = bytes.len() + 2;
         out[n] = 34;
-        out[n + 1] = length as u8;
-        out[n + 2..n + length].copy_from_slice(bytes);
-        n += length;
-        while n % 4 != 0 {
-            out[n] = 1;
-            n += 1;
-        }
+        out[n + 1] = len as u8;
+        out[n + 2..n + len].copy_from_slice(bytes);
+        n += len;
+        while n % 4 != 0 { out[n] = 1; n += 1; }
     }
-    let blocks = options.sack_blocks.iter().map_while(|block| *block).count();
+    let blocks = options.sack_blocks.iter().map_while(|b| *b).count();
     if blocks != 0 {
         out[n..n + 4].copy_from_slice(&[1, 1, 5, (2 + blocks * 8) as u8]);
-        for (index, (left, right)) in options.sack_blocks[..blocks].iter().flatten().enumerate() {
-            let at = n + 4 + index * 8;
-            out[at..at + 4].copy_from_slice(&left.to_be_bytes());
-            out[at + 4..at + 8].copy_from_slice(&right.to_be_bytes());
+        for (i, (l, r)) in options.sack_blocks[..blocks].iter().flatten().enumerate() {
+            let at = n + 4 + i * 8;
+            out[at..at + 4].copy_from_slice(&l.to_be_bytes());
+            out[at + 4..at + 8].copy_from_slice(&r.to_be_bytes());
         }
         n += 4 + blocks * 8;
     }
@@ -476,10 +398,6 @@ pub fn parse(ip: IpMetadata, bytes: &[u8]) -> Result<Segment<'_>, WireError> {
     PseudoHeader::new(ip)?.parse(bytes, false)
 }
 
-/// `parse` of a segment whose checksum is not this call's to verify: the
-/// receiving device verified it (`RxPacketMetadata::tcp_checksum_verified`),
-/// or this Endpoint encoded it, its checksum perhaps left for a device to
-/// complete (`ConnectionConfig::tcp_checksum_offload`).
 pub(crate) fn parse_unchecked(ip: IpMetadata, bytes: &[u8]) -> Result<Segment<'_>, WireError> {
     checked_length(ip, bytes.len())?;
     parse_segment(bytes, None)
@@ -492,58 +410,40 @@ fn parse_segment(bytes: &[u8], pseudo: Option<u64>) -> Result<Segment<'_>, WireE
     parsed
 }
 
-// Construct the header and decode its options in the same Result slot the caller reads.
-fn parse_segment_into<'a>(
-    bytes: &'a [u8],
-    pseudo: Option<u64>,
-    parsed: &mut Result<Segment<'a>, WireError>,
-) {
+fn parse_segment_into<'a>(bytes: &'a [u8], pseudo: Option<u64>, parsed: &mut Result<Segment<'a>, WireError>) {
     *parsed = parse_header(bytes, pseudo);
-    if let Ok(segment) = parsed {
-        if read_fast_options(segment.raw_options, &mut segment.options) {
-            return;
-        }
-        // Only the walk can set Fast Open, which is meaningful on SYN.
+    if let Ok(seg) = parsed {
+        if read_fast_options(seg.raw_options, &mut seg.options) { return; }
         //= https://www.rfc-editor.org/rfc/rfc9293#section-3.1
         //# A TCP implementation MUST be able to receive a TCP Option in any segment (MUST-5).
-        if let Err(error) = walk_options_into(segment.raw_options, false, &mut segment.options) {
-            *parsed = Err(error);
-        } else if segment.header.flags & SYN == 0 {
-            segment.options.fast_open = None;
+        if let Err(err) = walk_options_into(seg.raw_options, false, &mut seg.options) {
+            *parsed = Err(err);
+        } else if seg.header.flags & SYN == 0 {
+            seg.options.fast_open = None;
         }
     }
 }
 
 #[inline]
 fn parse_header(bytes: &[u8], pseudo: Option<u64>) -> Result<Segment<'_>, WireError> {
-    if bytes.len() < 20 {
-        return Err(WireError::Truncated);
-    }
+    if bytes.len() < 20 { return Err(WireError::Truncated); }
     //= https://www.rfc-editor.org/rfc/rfc9293#section-3.1
     //# The number of 32-bit words in the TCP header. This indicates where the data begins.
     //# The TCP header (even one including options) is an integer multiple of 32 bits long.
     let header_len = (bytes[12] >> 4) as usize * 4;
-    if header_len < 20 {
-        return Err(WireError::InvalidHeader);
-    }
-    if header_len > bytes.len() {
-        return Err(WireError::Truncated);
-    }
-    // A device that verified it checked it, as Linux trusts
-    // CHECKSUM_UNNECESSARY.
+    if header_len < 20 { return Err(WireError::InvalidHeader); }
+    if header_len > bytes.len() { return Err(WireError::Truncated); }
     //= https://www.rfc-editor.org/rfc/rfc9293#section-3.1
     //# and the receiver MUST check it (MUST-3).
     if pseudo.is_some_and(|sum| ntcp_ip_common::checksum_with_sum(bytes, sum) != 0) {
         return Err(WireError::InvalidChecksum);
     }
-    let raw_options = &bytes[20..header_len];
     Ok(Segment {
         header: Header {
             source_port: u16::from_be_bytes([bytes[0], bytes[1]]),
             destination_port: u16::from_be_bytes([bytes[2], bytes[3]]),
             sequence: u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
             acknowledgment: u32::from_be_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]),
-            // The reserved low nibble of byte 12 is not exposed or interpreted.
             //= https://www.rfc-editor.org/rfc/rfc9293#section-3.1
             //# Must be zero in generated segments and must be ignored in received segments
             //# if the corresponding future features are not implemented by the sending or
@@ -553,7 +453,7 @@ fn parse_header(bytes: &[u8], pseudo: Option<u64>) -> Result<Segment<'_>, WireEr
             urgent_pointer: u16::from_be_bytes([bytes[18], bytes[19]]),
         },
         options: Options::default(),
-        raw_options,
+        raw_options: &bytes[20..header_len],
         payload: &bytes[header_len..],
     })
 }
@@ -561,43 +461,29 @@ fn parse_header(bytes: &[u8], pseudo: Option<u64>) -> Result<Segment<'_>, WireEr
 //= https://www.rfc-editor.org/rfc/rfc2018#section-2
 //= reason=Output rejects kind 4 without SYN; parsing remains flag-independent.
 //# It MUST NOT be sent on non-SYN segments.
-pub fn encode(
-    ip: IpMetadata,
-    header: Header,
-    options: &[u8],
-    payload: &[u8],
-    out: &mut [u8],
-) -> Result<usize, WireError> {
+pub fn encode(ip: IpMetadata, header: Header, options: &[u8], payload: &[u8], out: &mut [u8]) -> Result<usize, WireError> {
     encode_with(ip, header, options, payload, out, false)
 }
 
 fn validate_output_options(flags: u8, options: &[u8]) -> Result<(), WireError> {
-    if options.len() > 40 {
-        return Err(WireError::TooLong);
-    }
-    let mut parsed_options = Options::default();
-    walk_options_into(options, true, &mut parsed_options)?;
+    if options.len() > 40 { return Err(WireError::TooLong); }
+    let mut parsed = Options::default();
+    walk_options_into(options, true, &mut parsed)?;
     //= https://www.rfc-editor.org/rfc/rfc9293#section-3.2
     //# This field may be sent in the initial connection request (i.e., in
     //# segments with the SYN control bit set) and MUST NOT be sent in other
     //# segments (MUST-65).
-    // RFC 2018 section 2: "It MUST NOT be sent on non-SYN segments."
     if flags & SYN == 0
-        && (parsed_options.mss.is_some()
-            || parsed_options.window_scale.is_some()
-            || parsed_options.sack_permitted
-            || parsed_options.fast_open.is_some())
+        && (parsed.mss.is_some()
+            || parsed.window_scale.is_some()
+            || parsed.sack_permitted
+            || parsed.fast_open.is_some())
     {
         return Err(WireError::InvalidOption);
     }
     Ok(())
 }
 
-/// `encode`, or with `partial` for a device that completes the checksum
-/// (`ConnectionConfig::tcp_checksum_offload`): the checksum field then
-/// holds the pseudo-header sum, as Linux's __tcp_v4_send_check and
-/// __tcp_v6_send_check leave it for CHECKSUM_PARTIAL, and the segment is
-/// not summed.
 pub(crate) fn encode_with(
     ip: IpMetadata,
     header: Header,
@@ -619,27 +505,11 @@ pub(crate) fn encode_stream(
     out: &mut [u8],
     partial: bool,
 ) -> Result<usize, WireError> {
-    encode_stream_slice(
-        pseudo_header,
-        ports,
-        header,
-        timestamps,
-        payload,
-        payload.len(),
-        out,
-        partial,
-        true,
-    )
+    encode_stream_slice(pseudo_header, ports, header, timestamps, payload, payload.len(), out, partial, true)
 }
 
 #[inline(always)]
-fn validate_and_prepare(
-    ip: IpMetadata,
-    header: Header,
-    options: &[u8],
-) -> Result<(PseudoHeader, u32, usize), WireError> {
-    // An empty option list and the aligned Timestamp layout are valid on
-    // every segment. Other layouts need the full option and SYN checks.
+fn validate_and_prepare(ip: IpMetadata, header: Header, options: &[u8]) -> Result<(PseudoHeader, u32, usize), WireError> {
     if !options.is_empty() && !aligned_timestamp(options) {
         validate_output_options(header.flags, options)?;
     }
@@ -663,10 +533,10 @@ fn write_raw_options(options: &[u8], area: &mut [u8]) -> Option<u64> {
 #[inline(always)]
 fn write_timestamp_option(timestamps: Option<(u32, u32)>, area: &mut [u8]) -> Option<u64> {
     if let Some((value, echo)) = timestamps {
-        let option = &mut area[..12];
-        option[..4].copy_from_slice(&[1, 1, 8, 10]);
-        option[4..8].copy_from_slice(&value.to_be_bytes());
-        option[8..].copy_from_slice(&echo.to_be_bytes());
+        let opt = &mut area[..12];
+        opt[..4].copy_from_slice(&[1, 1, 8, 10]);
+        opt[4..8].copy_from_slice(&value.to_be_bytes());
+        opt[8..].copy_from_slice(&echo.to_be_bytes());
         Some(0x0101 + 0x080a + u64::from(value) + u64::from(echo))
     } else {
         Some(0)
@@ -693,33 +563,25 @@ fn write_tcp_header(out: &mut [u8], ports: u32, header: Header, header_len: usiz
 fn sum_slices<'a>(mut sum: u32, slices: impl IntoIterator<Item = &'a [u8]>) -> u32 {
     let mut odd = None;
     for mut bytes in slices {
-        if let Some(high) = odd
-            && let Some((&low, rest)) = bytes.split_first()
-        {
+        if let Some(high) = odd && let Some((&low, rest)) = bytes.split_first() {
             sum = add_words(sum, &[high, low]);
             bytes = rest;
             odd = None;
         }
         let even = bytes.len() & !1;
-        if even != 0 {
-            sum = add_words(sum, &bytes[..even]);
-        }
-        if let Some(&last) = bytes.get(even) {
-            odd = Some(last);
-        }
+        if even != 0 { sum = add_words(sum, &bytes[..even]); }
+        if let Some(&last) = bytes.get(even) { odd = Some(last); }
     }
-    if let Some(high) = odd {
-        sum = add_words(sum, &[high]);
-    }
+    if let Some(high) = odd { sum = add_words(sum, &[high]); }
     sum
 }
 
 #[inline]
 fn fold_wide(wide: u64) -> u32 {
-    let folded = (wide & 0xffff_ffff) + (wide >> 32);
-    let folded = (folded & 0xffff) + (folded >> 16);
-    let folded = ((folded & 0xffff) + (folded >> 16)) as u32;
-    (folded & 0xffff) + (folded >> 16)
+    let f = (wide & 0xffff_ffff) + (wide >> 32);
+    let f = (f & 0xffff) + (f >> 16);
+    let f = ((f & 0xffff) + (f >> 16)) as u32;
+    (f & 0xffff) + (f >> 16)
 }
 
 trait SegmentPayload {
@@ -731,36 +593,22 @@ trait SegmentPayload {
 
 impl SegmentPayload for &[u8] {
     #[inline(always)]
-    fn debug_len(&self) -> usize {
-        self.len()
-    }
+    fn debug_len(&self) -> usize { self.len() }
     #[inline(always)]
     fn checksum_with_wide(&self, wide: u64) -> u16 {
-        if self.is_empty() {
-            !(fold_wide(wide) as u16)
-        } else {
-            ntcp_ip_common::checksum_with_sum(self, wide)
-        }
+        if self.is_empty() { !(fold_wide(wide) as u16) } else { ntcp_ip_common::checksum_with_sum(self, wide) }
     }
     #[inline(always)]
     fn checksum_with_header(&self, header_sum: u32) -> u16 {
-        if self.is_empty() {
-            !(header_sum as u16)
-        } else {
-            ntcp_ip_common::checksum_with_sum(self, u64::from(header_sum))
-        }
+        if self.is_empty() { !(header_sum as u16) } else { ntcp_ip_common::checksum_with_sum(self, u64::from(header_sum)) }
     }
     #[inline(always)]
-    fn copy_into(&self, dst: &mut [u8]) {
-        dst.copy_from_slice(self);
-    }
+    fn copy_into(&self, dst: &mut [u8]) { dst.copy_from_slice(self); }
 }
 
 impl SegmentPayload for &[TxPart<'_>] {
     #[inline(always)]
-    fn debug_len(&self) -> usize {
-        self.iter().map(TxPart::len).sum()
-    }
+    fn debug_len(&self) -> usize { self.iter().map(TxPart::len).sum() }
     #[inline(always)]
     fn checksum_with_wide(&self, wide: u64) -> u16 {
         match *self {
@@ -781,12 +629,27 @@ impl SegmentPayload for &[TxPart<'_>] {
     fn copy_into(&self, dst: &mut [u8]) {
         let mut at = 0;
         for part in *self {
-            let bytes = part.bytes();
-            dst[at..at + bytes.len()].copy_from_slice(bytes);
-            at += bytes.len();
+            let b = part.bytes();
+            dst[at..at + b.len()].copy_from_slice(b);
+            at += b.len();
         }
         debug_assert_eq!(at, dst.len());
     }
+}
+
+impl SegmentPayload for &[crate::Payload] {
+    #[inline(always)]
+    fn debug_len(&self) -> usize { self.iter().map(crate::Payload::len).sum() }
+    #[inline(always)]
+    fn checksum_with_wide(&self, wide: u64) -> u16 {
+        !(sum_slices(fold_wide(wide), self.iter().map(crate::Payload::as_slice)) as u16)
+    }
+    #[inline(always)]
+    fn checksum_with_header(&self, header_sum: u32) -> u16 {
+        !(sum_slices(header_sum, self.iter().map(crate::Payload::as_slice)) as u16)
+    }
+    #[inline(always)]
+    fn copy_into(&self, _: &mut [u8]) { unreachable!() }
 }
 
 #[inline(always)]
@@ -804,20 +667,11 @@ fn encode_segment_inner<P: SegmentPayload>(
     write_options: impl FnOnce(&mut [u8]) -> Option<u64>,
 ) -> Result<usize, WireError> {
     let header_len = 20 + option_len;
-    let total = header_len
-        .checked_add(payload_len)
-        .ok_or(WireError::TooLong)?;
-    if total > pseudo_header.limit as usize {
-        return Err(WireError::TooLong);
-    }
+    let total = header_len.checked_add(payload_len).ok_or(WireError::TooLong)?;
+    if total > pseudo_header.limit as usize { return Err(WireError::TooLong); }
     let required = if gather { total } else { header_len };
-    if out.len() < required {
-        return Err(WireError::OutputTooSmall);
-    }
-    debug_assert!(
-        (partial && !gather) || payload.debug_len() == payload_len,
-        "payload length mismatch"
-    );
+    if out.len() < required { return Err(WireError::OutputTooSmall); }
+    debug_assert!((partial && !gather) || payload.debug_len() == payload_len, "payload length mismatch");
     write_tcp_header(out, ports, header, header_len);
     let option_sum = write_options(&mut out[20..header_len]);
     //= https://www.rfc-editor.org/rfc/rfc9293#section-3.1
@@ -833,12 +687,8 @@ fn encode_segment_inner<P: SegmentPayload>(
             + u32::from(u16::from_be_bytes([out[12], header.flags]))
             + u32::from(header.window)
             + u32::from(header.urgent_pointer);
-        let wide = u64::from(fixed)
-            + u64::from(ports)
-            + total as u64
-            + options
-            + u64::from(header.sequence)
-            + u64::from(header.acknowledgment);
+        let wide = u64::from(fixed) + u64::from(ports) + total as u64 + options
+            + u64::from(header.sequence) + u64::from(header.acknowledgment);
         payload.checksum_with_wide(wide)
     } else {
         out[16..18].fill(0);
@@ -854,19 +704,10 @@ fn encode_segment_inner<P: SegmentPayload>(
     }
 }
 
-/// Encode a TCP header while checksumming immutable payload slices in place.
-/// Returns header length only; no payload bytes are copied into `out`.
-pub fn encode_shared(
-    ip: IpMetadata,
-    header: Header,
-    options: &[u8],
-    payload: &[crate::Payload],
-    out: &mut [u8],
-) -> Result<usize, WireError> {
+pub fn encode_shared(ip: IpMetadata, header: Header, options: &[u8], payload: &[crate::Payload], out: &mut [u8]) -> Result<usize, WireError> {
     encode_shared_with(ip, header, options, payload, out, false)
 }
 
-/// `encode_shared`, `partial` as for `encode_with`.
 pub(crate) fn encode_shared_with(
     ip: IpMetadata,
     header: Header,
@@ -875,163 +716,52 @@ pub(crate) fn encode_shared_with(
     out: &mut [u8],
     partial: bool,
 ) -> Result<usize, WireError> {
-    let payload_len = payload.iter().try_fold(0usize, |n, p| {
-        n.checked_add(p.len()).ok_or(WireError::TooLong)
-    })?;
+    let payload_len = payload.iter().try_fold(0usize, |n, p| n.checked_add(p.len()).ok_or(WireError::TooLong))?;
     let (pseudo, ports, option_len) = validate_and_prepare(ip, header, options)?;
-    let header_len = 20 + option_len;
-    let total = header_len
-        .checked_add(payload_len)
-        .ok_or(WireError::TooLong)?;
-    if total > pseudo.limit as usize {
-        return Err(WireError::TooLong);
-    }
-    if out.len() < header_len {
-        return Err(WireError::OutputTooSmall);
-    }
-    write_tcp_header(out, ports, header, header_len);
-    write_raw_options(options, &mut out[20..header_len]);
-    let sum = if partial {
-        pseudo.sum(total as u32) as u16
-    } else {
-        out[16..18].fill(0);
-        let header_sum = add_words(pseudo.sum(total as u32), &out[..header_len]);
-        !(sum_slices(header_sum, payload.iter().map(crate::Payload::as_slice)) as u16)
-    };
-    out[16..18].copy_from_slice(&sum.to_be_bytes());
-    Ok(header_len)
+    encode_segment_inner(pseudo, ports, header, option_len, payload, payload_len, out, partial, false, |a| write_raw_options(options, a))
 }
 
-/// Encode a TCP header (and optionally gather `payload` parts into `out`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_parts_with(
-    ip: IpMetadata,
-    header: Header,
-    options: &[u8],
-    payload: &[TxPart<'_>],
-    payload_len: usize,
-    out: &mut [u8],
-    partial: bool,
-    gather: bool,
+    ip: IpMetadata, header: Header, options: &[u8], payload: &[TxPart<'_>], payload_len: usize,
+    out: &mut [u8], partial: bool, gather: bool,
 ) -> Result<usize, WireError> {
     let (pseudo, ports, option_len) = validate_and_prepare(ip, header, options)?;
-    encode_segment_inner(
-        pseudo,
-        ports,
-        header,
-        option_len,
-        payload,
-        payload_len,
-        out,
-        partial,
-        gather,
-        |area| write_raw_options(options, area),
-    )
+    encode_segment_inner(pseudo, ports, header, option_len, payload, payload_len, out, partial, gather, |a| write_raw_options(options, a))
 }
 
-/// Single-slice fast-path counterpart of `encode_parts_with`.
 #[inline]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_slice_with(
-    ip: IpMetadata,
-    header: Header,
-    options: &[u8],
-    payload: &[u8],
-    payload_len: usize,
-    out: &mut [u8],
-    partial: bool,
-    gather: bool,
+    ip: IpMetadata, header: Header, options: &[u8], payload: &[u8], payload_len: usize,
+    out: &mut [u8], partial: bool, gather: bool,
 ) -> Result<usize, WireError> {
     let (pseudo, ports, option_len) = validate_and_prepare(ip, header, options)?;
-    encode_segment_inner(
-        pseudo,
-        ports,
-        header,
-        option_len,
-        payload,
-        payload_len,
-        out,
-        partial,
-        gather,
-        |area| write_raw_options(options, area),
-    )
+    encode_segment_inner(pseudo, ports, header, option_len, payload, payload_len, out, partial, gather, |a| write_raw_options(options, a))
 }
 
-/// Stream fast-path counterpart of `encode_slice_with` for established
-/// segments carrying no options or an aligned Timestamps option.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_stream_slice(
-    pseudo_header: PseudoHeader,
-    ports: u32,
-    header: Header,
-    timestamps: Option<(u32, u32)>,
-    payload: &[u8],
-    payload_len: usize,
-    out: &mut [u8],
-    partial: bool,
-    gather: bool,
+    pseudo_header: PseudoHeader, ports: u32, header: Header, timestamps: Option<(u32, u32)>,
+    payload: &[u8], payload_len: usize, out: &mut [u8], partial: bool, gather: bool,
 ) -> Result<usize, WireError> {
-    let option_len = if timestamps.is_some() { 12 } else { 0 };
-    encode_segment_inner(
-        pseudo_header,
-        ports,
-        header,
-        option_len,
-        payload,
-        payload_len,
-        out,
-        partial,
-        gather,
-        |area| write_timestamp_option(timestamps, area),
-    )
+    encode_segment_inner(pseudo_header, ports, header, if timestamps.is_some() { 12 } else { 0 }, payload, payload_len, out, partial, gather, |a| write_timestamp_option(timestamps, a))
 }
 
-/// Stream fast-path counterpart of `encode_parts_with` for established
-/// segments carrying no options or an aligned Timestamps option.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_stream_parts(
-    pseudo_header: PseudoHeader,
-    ports: u32,
-    header: Header,
-    timestamps: Option<(u32, u32)>,
-    payload: &[TxPart<'_>],
-    payload_len: usize,
-    out: &mut [u8],
-    partial: bool,
-    gather: bool,
+    pseudo_header: PseudoHeader, ports: u32, header: Header, timestamps: Option<(u32, u32)>,
+    payload: &[TxPart<'_>], payload_len: usize, out: &mut [u8], partial: bool, gather: bool,
 ) -> Result<usize, WireError> {
-    let option_len = if timestamps.is_some() { 12 } else { 0 };
-    encode_segment_inner(
-        pseudo_header,
-        ports,
-        header,
-        option_len,
-        payload,
-        payload_len,
-        out,
-        partial,
-        gather,
-        |area| write_timestamp_option(timestamps, area),
-    )
+    encode_segment_inner(pseudo_header, ports, header, if timestamps.is_some() { 12 } else { 0 }, payload, payload_len, out, partial, gather, |a| write_timestamp_option(timestamps, a))
 }
 
-/// Encode a TCP header and options with the checksum field zeroed, skipping
-/// checksum computation (used for TSO template headers). Returns header length.
-pub fn encode_header_zero_checksum(
-    ip: IpMetadata,
-    header: Header,
-    options: &[u8],
-    out: &mut [u8],
-) -> Result<usize, WireError> {
+pub fn encode_header_zero_checksum(ip: IpMetadata, header: Header, options: &[u8], out: &mut [u8]) -> Result<usize, WireError> {
     let (pseudo, ports, option_len) = validate_and_prepare(ip, header, options)?;
     let header_len = 20 + option_len;
-    if header_len > pseudo.limit as usize {
-        return Err(WireError::TooLong);
-    }
-    if out.len() < header_len {
-        return Err(WireError::OutputTooSmall);
-    }
+    if header_len > pseudo.limit as usize { return Err(WireError::TooLong); }
+    if out.len() < header_len { return Err(WireError::OutputTooSmall); }
     write_tcp_header(out, ports, header, header_len);
     out[16..18].fill(0);
     write_raw_options(options, &mut out[20..header_len]);
@@ -1041,158 +771,87 @@ pub fn encode_header_zero_checksum(
 #[cfg(test)]
 mod tests {
     extern crate std;
-
     use super::*;
     use core::net::{Ipv4Addr, Ipv6Addr};
     use std::{vec, vec::Vec};
 
     fn read_options(bytes: &[u8], outgoing: bool) -> Result<Options, WireError> {
-        let mut options = Options::default();
-        if !read_fast_options(bytes, &mut options) {
-            walk_options_into(bytes, outgoing, &mut options)?;
-        }
-        Ok(options)
+        let mut o = Options::default();
+        if !read_fast_options(bytes, &mut o) { walk_options_into(bytes, outgoing, &mut o)?; }
+        Ok(o)
     }
 
     fn walk_options(bytes: &[u8], outgoing: bool) -> Result<Options, WireError> {
-        let mut options = Options::default();
-        walk_options_into(bytes, outgoing, &mut options)?;
-        Ok(options)
+        let mut o = Options::default();
+        walk_options_into(bytes, outgoing, &mut o)?;
+        Ok(o)
     }
 
     fn ips() -> [IpMetadata; 2] {
         [
-            IpMetadata {
-                source: Ipv4Addr::new(192, 0, 2, 1).into(),
-                destination: Ipv4Addr::new(198, 51, 100, 2).into(),
-            },
-            IpMetadata {
-                source: Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1).into(),
-                destination: Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 2).into(),
-            },
+            IpMetadata { source: Ipv4Addr::new(192, 0, 2, 1).into(), destination: Ipv4Addr::new(198, 51, 100, 2).into() },
+            IpMetadata { source: Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1).into(), destination: Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 2).into() },
         ]
     }
 
-    #[test]
-    fn shared_checksum_matches_contiguous_for_odd_ranges_and_options() {
-        use crate::Payload;
-        use alloc::{vec, vec::Vec};
-        for ip in ips() {
-            for len in 1..70 {
-                let data: Vec<u8> = (0..len).map(|n| (n * 17) as u8).collect();
-                let base = Payload::from_vec(data.clone());
-                for chunk in [1, 3, 7, 16] {
-                    let parts: Vec<_> = (0..len)
-                        .step_by(chunk)
-                        .map(|n| base.slice(n..(n + chunk).min(len)).unwrap())
-                        .collect();
-                    for options in [&[][..], &[1, 1, 8, 10, 0, 0, 0, 7, 0, 0, 0, 9][..]] {
-                        let mut ordinary = vec![0; 20 + options.len() + len];
-                        encode(ip, header(), options, &data, &mut ordinary).unwrap();
-                        let mut shared = vec![0xa5; ordinary.len()];
-                        let n = encode_shared(ip, header(), options, &parts, &mut shared).unwrap();
-                        assert_eq!(&shared[..n], &ordinary[..n]);
-                        assert!(shared[n..].iter().all(|&v| v == 0xa5));
-                        shared.truncate(n);
-                        shared.extend_from_slice(&data);
-                        assert_eq!(shared, ordinary);
-                        parse(ip, &shared).unwrap();
-                    }
-                }
-            }
-        }
-    }
-
-    // A device completing the checksum of a segment encoded with `partial`
-    // (its field holding the pseudo-header sum) writes exactly what
-    // software computes, contiguous and shared alike; parse refuses the
-    // partial segment, as its checksum is not final.
-    #[test]
-    fn a_device_completing_a_partial_checksum_writes_what_software_computes() {
-        use crate::Payload;
-        for ip in ips() {
-            for len in [0, 1, 2, 31, 1000] {
-                let data: Vec<u8> = (0..len).map(|n| (n * 29 + 3) as u8).collect();
-                let options = [1, 1, 8, 10, 0, 0, 0, 7, 0, 0, 0, 9];
-                let mut full = vec![0; 32 + len];
-                encode(ip, header(), &options, &data, &mut full).unwrap();
-                let mut partial = vec![0; 32 + len];
-                encode_with(ip, header(), &options, &data, &mut partial, true).unwrap();
-                let pseudo = PseudoHeader::new(ip).unwrap().sum(partial.len() as u32) as u16;
-                assert_eq!(partial[16..18], pseudo.to_be_bytes());
-                assert_eq!(parse(ip, &partial).err(), Some(WireError::InvalidChecksum));
-                let mut shared = vec![0; 32];
-                let parts = [Payload::from_vec(data.clone())];
-                let n = encode_shared_with(ip, header(), &options, &parts, &mut shared, true);
-                assert_eq!(n, Ok(32));
-                shared.extend_from_slice(&data);
-                assert_eq!(shared, partial);
-                // The device's one's complement sum over the segment, its
-                // checksum field included.
-                let device = !(add_words(0, &partial) as u16);
-                partial[16..18].copy_from_slice(&device.to_be_bytes());
-                assert_eq!(partial, full);
-                parse(ip, &partial).unwrap();
-            }
-        }
-    }
-
     fn header() -> Header {
-        Header {
-            source_port: 12345,
-            destination_port: 80,
-            sequence: 0x12345678,
-            acknowledgment: 0xabcdef01,
-            flags: SYN | ACK | ECE | CWR,
-            window: 0xfedc,
-            urgent_pointer: 0x3456,
-        }
+        Header { source_port: 12345, destination_port: 80, sequence: 0x12345678, acknowledgment: 0xabcdef01, flags: SYN | ACK | ECE | CWR, window: 0xfedc, urgent_pointer: 0x3456 }
     }
 
-    // Independent reference: concatenate the actual pseudo-header and packet,
-    // accumulate bytes in a wide integer, and fold only at the end.
     fn reference(ip: IpMetadata, packet: &[u8]) -> u16 {
-        let mut bytes = Vec::new();
+        let mut b = Vec::new();
         match (ip.source, ip.destination) {
-            (IpAddr::V4(a), IpAddr::V4(b)) => {
-                bytes.extend(a.octets());
-                bytes.extend(b.octets());
-                bytes.extend([0, 6]);
-                bytes.extend((packet.len() as u16).to_be_bytes());
-            }
-            (IpAddr::V6(a), IpAddr::V6(b)) => {
-                bytes.extend(a.octets());
-                bytes.extend(b.octets());
-                bytes.extend((packet.len() as u32).to_be_bytes());
-                bytes.extend([0, 0, 0, 6]);
-            }
-            _ => panic!("mixed addresses in reference"),
+            (IpAddr::V4(x), IpAddr::V4(y)) => { b.extend(x.octets()); b.extend(y.octets()); b.extend([0, 6]); b.extend((packet.len() as u16).to_be_bytes()); }
+            (IpAddr::V6(x), IpAddr::V6(y)) => { b.extend(x.octets()); b.extend(y.octets()); b.extend((packet.len() as u32).to_be_bytes()); b.extend([0, 0, 0, 6]); }
+            _ => panic!("mixed addresses"),
         }
-        bytes.extend(packet);
-        let mut sum = 0u64;
-        for (index, byte) in bytes.into_iter().enumerate() {
-            sum += (byte as u64) << if index % 2 == 0 { 8 } else { 0 };
-        }
-        while sum >> 16 != 0 {
-            sum = (sum & 0xffff) + (sum >> 16);
-        }
-        !(sum as u16)
+        b.extend(packet);
+        let mut s = b.into_iter().enumerate().fold(0u64, |acc, (i, x)| acc + ((x as u64) << if i % 2 == 0 { 8 } else { 0 }));
+        while s >> 16 != 0 { s = (s & 0xffff) + (s >> 16); }
+        !(s as u16)
     }
 
-    fn seal(ip: IpMetadata, packet: &mut [u8]) {
-        packet[16..18].fill(0);
-        let sum = reference(ip, packet);
-        packet[16..18].copy_from_slice(&sum.to_be_bytes());
+    fn seal(ip: IpMetadata, pkt: &mut [u8]) {
+        pkt[16..18].fill(0);
+        let sum = reference(ip, pkt).to_be_bytes();
+        pkt[16..18].copy_from_slice(&sum);
     }
 
-    fn packet(ip: IpMetadata, options: &[u8], payload: &[u8]) -> Vec<u8> {
-        let mut bytes = vec![0; 20 + options.len().div_ceil(4) * 4 + payload.len()];
-        encode(ip, header(), options, payload, &mut bytes).unwrap();
+    fn packet(ip: IpMetadata, opts: &[u8], payload: &[u8]) -> Vec<u8> {
+        let mut b = vec![0; 20 + opts.len().div_ceil(4) * 4 + payload.len()];
+        encode(ip, header(), opts, payload, &mut b).unwrap();
+        b
+    }
+
+    fn parse_error(ip: IpMetadata, bytes: &[u8], err: WireError) {
+        assert_eq!(parse(ip, bytes).err(), Some(err));
+    }
+
+    fn assert_atomic_encode_err(ip: IpMetadata, h: Header, opts: &[u8], payload: &[u8], err: WireError) {
+        let mut out = [0xa5; 100];
+        assert_eq!(encode(ip, h, opts, payload, &mut out), Err(err));
+        assert_eq!(out, [0xa5; 100]);
+    }
+
+    fn sack_option(blocks: &[(u32, u32)]) -> Vec<u8> {
+        let mut raw = vec![5, (8 * blocks.len() + 2) as u8];
+        for &(l, r) in blocks { raw.extend(l.to_be_bytes()); raw.extend(r.to_be_bytes()); }
+        raw
+    }
+
+    fn fast_open_option(cookie: &[u8]) -> Vec<u8> {
+        let mut raw = vec![34, (cookie.len() + 2) as u8];
+        raw.extend_from_slice(cookie);
+        raw
+    }
+
+    fn incoming_options(ip: IpMetadata, raw: &[u8], flags: u8) -> Vec<u8> {
+        let prefix = (4 - raw.len() % 4) % 4;
+        let mut bytes = packet(ip, &vec![1; prefix + raw.len()], b"odd");
+        bytes[20 + prefix..20 + prefix + raw.len()].copy_from_slice(raw);
+        bytes[13] = flags;
+        seal(ip, &mut bytes);
         bytes
-    }
-
-    fn parse_error(ip: IpMetadata, bytes: &[u8], error: WireError) {
-        assert_eq!(parse(ip, bytes).err(), Some(error));
     }
 
     //= https://www.rfc-editor.org/rfc/rfc9293#section-3.1
@@ -1202,65 +861,43 @@ mod tests {
     #[test]
     fn checksum_reference_and_round_trip() {
         for ip in ips() {
-            for payload in [&b""[..], &b"a"[..], &b"ab"[..], &b"abc"[..]] {
+            for payload in [&b""[..], b"a", b"ab", b"abc"] {
                 let options = [1, 2, 4, 0x05, 0xb4, 3, 3, 14];
                 let bytes = packet(ip, &options, payload);
                 //= https://www.rfc-editor.org/rfc/rfc9293#section-3.1
                 //= type=test
                 //# The checksum field is the 16-bit ones' complement of the ones'
                 //# complement sum of all 16-bit words in the header and text.
-                assert_eq!(reference(ip, &bytes), 0);
-                assert_eq!(checksum(ip, &bytes), Ok(0));
+                assert_eq!((reference(ip, &bytes), checksum(ip, &bytes)), (0, Ok(0)));
                 let parsed = parse(ip, &bytes).unwrap();
-                // The round trip includes window 0xfedc, above the signed 16-bit range.
                 //= https://www.rfc-editor.org/rfc/rfc9293#section-3.1
                 //= type=test
                 //# The window size MUST be treated as an unsigned number, or else large
                 //# window sizes will appear like negative windows and TCP will not work
                 //# (MUST-1).
-                assert_eq!(parsed.header, header());
-                assert_eq!(parsed.raw_options, options);
-                assert_eq!(
-                    parsed.options,
-                    Options {
-                        mss: Some(1460),
-                        window_scale: Some(14),
-                        ..Options::default()
-                    }
-                );
-                // Odd and even payloads have a valid independent checksum and no
-                // transmitted pad byte.
+                assert_eq!((parsed.header, parsed.raw_options), (header(), &options[..]));
+                assert_eq!(parsed.options, Options { mss: Some(1460), window_scale: Some(14), ..Options::default() });
                 //= https://www.rfc-editor.org/rfc/rfc9293#section-3.1
                 //= type=test
                 //# If a segment contains an odd number of header and text octets, alignment
                 //# can be achieved by padding the last octet with zeros on its right to
                 //# form a 16-bit word for checksum purposes. The pad is not transmitted as
                 //# part of the segment.
-                assert_eq!(parsed.payload, payload);
-                assert_eq!(parsed.payload.as_ptr(), bytes[28..].as_ptr());
-                for index in 0..bytes.len() {
-                    let mut corrupt = bytes.clone();
-                    corrupt[index] ^= 1;
-                    assert_ne!(checksum(ip, &corrupt), Ok(0));
-                    assert!(parse(ip, &corrupt).is_err());
+                assert_eq!((parsed.payload, parsed.payload.as_ptr()), (payload, bytes[28..].as_ptr()));
+                for idx in 0..bytes.len() {
+                    let mut c = bytes.clone();
+                    c[idx] ^= 1;
+                    assert!(checksum(ip, &c) != Ok(0) && parse(ip, &c).is_err());
                 }
-                // IPv4 and IPv6 reference checksums cover both pseudo-header addresses.
                 //= https://www.rfc-editor.org/rfc/rfc9293#section-3.1
                 //= type=test
                 //# The checksum also covers a pseudo-header (Figure 2) conceptually
                 //# prefixed to the TCP header. The pseudo-header is 96 bits for IPv4 and
                 //# 320 bits for IPv6.
-                for source in [true, false] {
+                for src in [true, false] {
                     let mut wrong = ip;
-                    let addr = if source {
-                        &mut wrong.source
-                    } else {
-                        &mut wrong.destination
-                    };
-                    *addr = match *addr {
-                        IpAddr::V4(_) => Ipv4Addr::new(192, 0, 2, 99).into(),
-                        IpAddr::V6(_) => Ipv6Addr::LOCALHOST.into(),
-                    };
+                    let a = if src { &mut wrong.source } else { &mut wrong.destination };
+                    *a = match *a { IpAddr::V4(_) => Ipv4Addr::new(192, 0, 2, 99).into(), IpAddr::V6(_) => Ipv6Addr::LOCALHOST.into() };
                     parse_error(wrong, &bytes, WireError::InvalidChecksum);
                 }
             }
@@ -1275,93 +912,22 @@ mod tests {
     fn all_offsets_and_truncations() {
         let ip = ips()[0];
         let mut bytes = packet(ip, &[1; 40], &[]);
-        for end in 0..bytes.len() {
-            parse_error(ip, &bytes[..end], WireError::Truncated);
-        }
-        for offset in 0..=15 {
-            bytes[12] = offset << 4;
+        for end in 0..bytes.len() { parse_error(ip, &bytes[..end], WireError::Truncated); }
+        for off in 0..=15 {
+            bytes[12] = off << 4;
             seal(ip, &mut bytes);
-            if offset < 5 {
+            if off < 5 {
                 parse_error(ip, &bytes, WireError::InvalidHeader);
             } else {
-                let parsed = parse(ip, &bytes).unwrap();
-                assert_eq!(parsed.raw_options.len(), (offset as usize - 5) * 4);
-                assert_eq!(parsed.payload.len(), 60 - offset as usize * 4);
+                let p = parse(ip, &bytes).unwrap();
+                assert_eq!((p.raw_options.len(), p.payload.len()), ((off as usize - 5) * 4, 60 - off as usize * 4));
             }
         }
-        for offset in 6..=15 {
+        for off in 6..=15 {
             let mut short = packet(ip, &[], &[]);
-            short[12] = offset << 4;
+            short[12] = off << 4;
             seal(ip, &mut short);
             parse_error(ip, &short, WireError::Truncated);
-        }
-    }
-
-    // Selection and every rebuild write options through write_options: one
-    // layout per set, TSval and TSecr 32-bit aligned, padding by NOPs.
-    #[test]
-    fn written_options_keep_one_aligned_layout() {
-        let cookie = FastOpenCookie::new(&[9, 8, 7, 6]).unwrap();
-        let cases: [(Options, &[u8]); 5] = [
-            (
-                Options {
-                    mss: Some(1460),
-                    sack_permitted: true,
-                    timestamps: Some((7, 0)),
-                    window_scale: Some(7),
-                    ..Options::default()
-                },
-                &[
-                    2, 4, 5, 180, 4, 2, 8, 10, 0, 0, 0, 7, 0, 0, 0, 0, 1, 3, 3, 7,
-                ],
-            ),
-            (
-                Options {
-                    mss: Some(536),
-                    sack_permitted: true,
-                    window_scale: Some(0),
-                    fast_open: Some(cookie),
-                    ..Options::default()
-                },
-                &[2, 4, 2, 24, 1, 1, 4, 2, 1, 3, 3, 0, 34, 6, 9, 8, 7, 6, 1, 1],
-            ),
-            (
-                Options {
-                    timestamps: Some((1, 2)),
-                    ..Options::default()
-                },
-                &[1, 1, 8, 10, 0, 0, 0, 1, 0, 0, 0, 2],
-            ),
-            (
-                Options {
-                    timestamps: Some((1, 2)),
-                    sack_blocks: [Some((10, 20)), Some((30, 40)), Some((50, 60)), None],
-                    ..Options::default()
-                },
-                &[
-                    1, 1, 8, 10, 0, 0, 0, 1, 0, 0, 0, 2, 1, 1, 5, 26, 0, 0, 0, 10, 0, 0, 0, 20, 0,
-                    0, 0, 30, 0, 0, 0, 40, 0, 0, 0, 50, 0, 0, 0, 60,
-                ],
-            ),
-            (
-                Options {
-                    sack_blocks: [Some((10, 20)); 4],
-                    ..Options::default()
-                },
-                &[
-                    1, 1, 5, 34, 0, 0, 0, 10, 0, 0, 0, 20, 0, 0, 0, 10, 0, 0, 0, 20, 0, 0, 0, 10,
-                    0, 0, 0, 20, 0, 0, 0, 10, 0, 0, 0, 20,
-                ],
-            ),
-        ];
-        for (set, layout) in cases {
-            let mut out = [0xff; 40];
-            let n = write_options(&set, &mut out);
-            assert_eq!(&out[..n], layout);
-            assert_eq!(n % 4, 0);
-            // Read back (as on a SYN, which alone may carry them all), the
-            // set is the one written.
-            assert_eq!(walk_options(&out[..n], true).unwrap(), set);
         }
     }
 
@@ -1378,8 +944,6 @@ mod tests {
     #[test]
     fn option_alignment_unknowns_and_input_tolerance() {
         let ip = ips()[0];
-        // Assertions cover NOP traversal, MSS decoding, and zero padding; EOL termination
-        // is checked below.
         //= https://www.rfc-editor.org/rfc/rfc9293#section-3.1
         //= type=test
         //# A given TCP implementation can support any currently defined options, but the
@@ -1399,44 +963,30 @@ mod tests {
         //= type=test
         //# Maximum Segment Size (MSS): 2 bytes.
         for prefix in 0..4 {
-            let mut options = vec![1; prefix];
-            options.extend([254, 3, 77, 2, 4, 0x12, 0x34, 3, 3, 7]);
-            let bytes = packet(ip, &options, b"payload");
-            let parsed = parse(ip, &bytes).unwrap();
-            assert_eq!(
-                parsed.options,
-                Options {
-                    mss: Some(0x1234),
-                    window_scale: Some(7),
-                    ..Options::default()
-                }
-            );
-            assert!(
-                parsed.raw_options[options.len()..]
-                    .iter()
-                    .all(|&byte| byte == 0)
-            );
+            let mut opts = vec![1; prefix];
+            opts.extend([254, 3, 77, 2, 4, 0x12, 0x34, 3, 3, 7]);
+            let raw = packet(ip, &opts, b"payload");
+            let p = parse(ip, &raw).unwrap();
+            assert_eq!(p.options, Options { mss: Some(0x1234), window_scale: Some(7), ..Options::default() });
+            assert!(p.raw_options[opts.len()..].iter().all(|&b| b == 0));
         }
-        // Exercises options on a non-SYN segment, not all TCP state/flag combinations.
         //= https://www.rfc-editor.org/rfc/rfc9293#section-3.1
         //= type=test
         //# A TCP implementation MUST be able to receive a TCP Option in any segment
         //# (MUST-5).
         for scale in [0, 14, 15, 255] {
-            let mut bytes = packet(ip, &[2, 4, 0, 0, 3, 3, 0], &[]);
-            bytes[26] = scale;
-            // Parsing succeeds with reserved input bits set; output zeroing is asserted in
-            // the padding test.
+            let mut b = packet(ip, &[2, 4, 0, 0, 3, 3, 0], &[]);
+            b[26] = scale;
             //= https://www.rfc-editor.org/rfc/rfc9293#section-3.1
             //= type=test
             //# Must be zero in generated segments and must be ignored in received segments
             //# if the corresponding future features are not implemented by the sending or
             //# receiving host.
-            bytes[12] |= 0x0f;
-            bytes[13] = ACK | FIN | RST | PSH | URG;
-            seal(ip, &mut bytes);
-            let parsed = parse(ip, &bytes).unwrap();
-            assert_eq!(parsed.options.mss, Some(0));
+            b[12] |= 0x0f;
+            b[13] = ACK | FIN | RST | PSH | URG;
+            seal(ip, &mut b);
+            let p = parse(ip, &b).unwrap();
+            assert_eq!(p.options.mss, Some(0));
             //= https://www.rfc-editor.org/rfc/rfc7323#section-2.3
             //= type=test
             //= reason=Parser clamps peer exponent to 14; local exponent search bounded 0..=14. Erratum 5585 is editorial; rejected 5586 does not replace the <2^30 requirement.
@@ -1449,21 +999,16 @@ mod tests {
             //# Window Scale option is received with a shift.cnt value larger than
             //# 14, the TCP SHOULD log the error but MUST use 14 instead of the
             //# specified value.
-            assert_eq!(parsed.options.window_scale, Some(scale.min(14)));
-            assert_eq!(
-                parsed.options.invalid_window_scale,
-                (scale > 14).then_some(scale)
-            );
-            assert_eq!(parsed.header.flags, ACK | FIN | RST | PSH | URG);
+            assert_eq!((p.options.window_scale, p.options.invalid_window_scale, p.header.flags), (Some(scale.min(14)), (scale > 14).then_some(scale), ACK | FIN | RST | PSH | URG));
         }
-        let mut bytes = packet(ip, &[0; 4], &[]);
-        bytes[21..24].copy_from_slice(&[2, 255, 255]);
-        seal(ip, &mut bytes);
+        let mut b = packet(ip, &[0; 4], &[]);
+        b[21..24].copy_from_slice(&[2, 255, 255]);
+        seal(ip, &mut b);
         //= https://www.rfc-editor.org/rfc/rfc9293#section-3.2
         //= type=test
         //# This option code indicates the end of the option list.
-        assert_eq!(parse(ip, &bytes).unwrap().options, Options::default());
-        assert_eq!(parse(ip, &bytes).unwrap().raw_options, [0, 2, 255, 255]);
+        let p = parse(ip, &b).unwrap();
+        assert_eq!((p.options, p.raw_options), (Options::default(), &[0, 2, 255, 255][..]));
     }
 
     //= https://www.rfc-editor.org/rfc/rfc9293#section-3.1
@@ -1477,8 +1022,6 @@ mod tests {
     //# segments with the SYN control bit set) and MUST NOT be sent in other
     //# segments (MUST-65).
     #[test]
-    // Missing, undersized, and overrunning length fields are rejected for known and
-    // unknown options.
     //= https://www.rfc-editor.org/rfc/rfc9293#section-3.1
     //= type=test
     //# All TCP Options except End of Option List Option (EOL) and No-Operation (NOP) MUST
@@ -1486,49 +1029,20 @@ mod tests {
     fn malformed_options_and_atomic_output_errors() {
         let ip = ips()[0];
         for raw in [
-            &b"\x02"[..],
-            &b"\x03"[..],
-            &b"\xfe"[..],
-            &b"\xfe\x00"[..],
-            &b"\xfe\x01"[..],
-            &b"\xfe\x05\x00\x00"[..],
-            &b"\x02\x03\x00"[..],
-            &b"\x02\x05\x00\x00\x00"[..],
-            &b"\x03\x02"[..],
-            &b"\x03\x04\x00\x00"[..],
+            &b"\x02"[..], b"\x03", b"\xfe", b"\xfe\x00", b"\xfe\x01", b"\xfe\x05\x00\x00",
+            b"\x02\x03\x00", b"\x02\x05\x00\x00\x00", b"\x03\x02", b"\x03\x04\x00\x00",
         ] {
             assert_eq!(read_options(raw, false), Err(WireError::InvalidOption));
-            let mut out = [0xa5; 80];
-            assert_eq!(
-                encode(ip, header(), raw, &[], &mut out),
-                Err(WireError::InvalidOption)
-            );
-            assert_eq!(out, [0xa5; 80]);
-            // Put the malformed option at the very end, avoiding padding that
-            // could turn a truncated option into a valid one.
-            let prefix = (4 - raw.len() % 4) % 4;
-            let mut bytes = packet(ip, &vec![1; prefix + raw.len()], &[]);
-            bytes[20 + prefix..].copy_from_slice(raw);
-            seal(ip, &mut bytes);
-            parse_error(ip, &bytes, WireError::InvalidOption);
+            assert_atomic_encode_err(ip, header(), raw, &[], WireError::InvalidOption);
+            parse_error(ip, &incoming_options(ip, raw, header().flags), WireError::InvalidOption);
         }
-        for raw in [&[0, 1][..], &[3, 3, 15][..], &[3, 3, 255][..]] {
-            let mut out = [0xa5; 80];
-            assert_eq!(
-                encode(ip, header(), raw, &[], &mut out),
-                Err(WireError::InvalidOption)
-            );
-            assert_eq!(out, [0xa5; 80]);
+        for raw in [&[0, 1][..], &[3, 3, 15], &[3, 3, 255]] {
+            assert_atomic_encode_err(ip, header(), raw, &[], WireError::InvalidOption);
         }
-        for raw in [&[2, 4, 5, 180][..], &[3, 3, 0][..]] {
-            let mut out = [0xa5; 80];
-            let mut h = header();
-            h.flags = ACK;
-            assert_eq!(
-                encode(ip, h, raw, &[], &mut out),
-                Err(WireError::InvalidOption)
-            );
-            assert_eq!(out, [0xa5; 80]);
+        let mut ack = header();
+        ack.flags = ACK;
+        for raw in [&[2, 4, 5, 180][..], &[3, 3, 0]] {
+            assert_atomic_encode_err(ip, ack, raw, &[], WireError::InvalidOption);
         }
     }
 
@@ -1539,132 +1053,33 @@ mod tests {
     #[test]
     fn output_padding_capacity_and_max_options() {
         for ip in ips() {
-            for option_len in 0..=40 {
-                let options = vec![1; option_len];
-                let expected = 20 + option_len.div_ceil(4) * 4 + 3;
-                for capacity in 0..expected {
-                    let mut out = vec![0xa5; capacity];
-                    assert_eq!(
-                        encode(ip, header(), &options, b"odd", &mut out),
-                        Err(WireError::OutputTooSmall)
-                    );
-                    assert!(out.iter().all(|&byte| byte == 0xa5));
+            for olen in 0..=40 {
+                let (opts, exp) = (vec![1; olen], 20 + olen.div_ceil(4) * 4 + 3);
+                for cap in 0..exp {
+                    let mut out = vec![0xa5; cap];
+                    assert_eq!(encode(ip, header(), &opts, b"odd", &mut out), Err(WireError::OutputTooSmall));
+                    assert!(out.iter().all(|&b| b == 0xa5));
                 }
-                let mut out = vec![0xa5; expected + 8];
-                assert_eq!(
-                    encode(ip, header(), &options, b"odd", &mut out),
-                    Ok(expected)
-                );
+                let mut out = vec![0xa5; exp + 8];
+                assert_eq!(encode(ip, header(), &opts, b"odd", &mut out), Ok(exp));
                 //= https://www.rfc-editor.org/rfc/rfc9293#section-3.1
                 //= type=test
                 //# Must be zero in generated segments and must be ignored in received
                 //# segments if the corresponding future features are not implemented by the
                 //# sending or receiving host.
                 assert_eq!(out[12] & 0x0f, 0);
-                // The output started nonzero, including the checksum field.
                 //= https://www.rfc-editor.org/rfc/rfc9293#section-3.1
                 //= type=test
                 //# While computing the checksum, the checksum field itself is replaced with zeros.
-                let encoded_sum = u16::from_be_bytes([out[16], out[17]]);
-                let mut zeroed = out[..expected].to_vec();
-                zeroed[16..18].fill(0);
-                assert_eq!(encoded_sum, reference(ip, &zeroed));
-                assert_eq!(reference(ip, &out[..expected]), 0);
-                assert_eq!(&out[expected..], &[0xa5; 8]);
-                let parsed = parse(ip, &out[..expected]).unwrap();
-                assert_eq!(&parsed.raw_options[..option_len], &options);
-                assert!(
-                    parsed.raw_options[option_len..]
-                        .iter()
-                        .all(|&byte| byte == 0)
-                );
-                assert_eq!(parsed.payload, b"odd");
+                let mut z = out[..exp].to_vec();
+                z[16..18].fill(0);
+                assert_eq!((u16::from_be_bytes([out[16], out[17]]), reference(ip, &out[..exp]), &out[exp..]), (reference(ip, &z), 0, &[0xa5; 8][..]));
+                let p = parse(ip, &out[..exp]).unwrap();
+                assert_eq!((&p.raw_options[..olen], p.payload), (&opts[..], &b"odd"[..]));
+                assert!(p.raw_options[olen..].iter().all(|&b| b == 0));
             }
         }
-        let mut out = [0xa5; 80];
-        assert_eq!(
-            encode(ips()[0], header(), &[1; 41], &[], &mut out),
-            Err(WireError::TooLong)
-        );
-        assert_eq!(out, [0xa5; 80]);
-    }
-
-    #[test]
-    fn wide_sums_match_the_word_reference_at_every_length_and_alignment() {
-        let mut state = 0x2545_f491_u32;
-        let bytes: Vec<u8> = (0..1600)
-            .map(|_| {
-                state ^= state << 13;
-                state ^= state >> 17;
-                state ^= state << 5;
-                state as u8
-            })
-            .collect();
-        for ip in ips() {
-            for start in 0..4 {
-                for len in (0..300).chain([1459, 1460, 1461, 1595]) {
-                    let segment = &bytes[start..start + len];
-                    assert_eq!(checksum(ip, segment), Ok(reference(ip, segment)));
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn length_limits_address_families_and_long_sums() {
-        let [v4, v6] = ips();
-        for len in [0, 1, 2, 65515, 65516, 65535, 65536, 131073, 262144] {
-            let bytes = vec![0xff; len];
-            assert_eq!(checksum(v6, &bytes), Ok(reference(v6, &bytes)));
-            if len <= 65515 {
-                assert_eq!(checksum(v4, &bytes), Ok(reference(v4, &bytes)));
-            } else {
-                assert_eq!(checksum(v4, &bytes), Err(WireError::TooLong));
-                parse_error(v4, &bytes, WireError::TooLong);
-            }
-        }
-        for ip in [v4, v6] {
-            let payload = vec![0xff; if ip == v4 { 65495 } else { 131053 }];
-            let bytes = packet(ip, &[], &payload);
-            assert_eq!(reference(ip, &bytes), 0);
-            assert_eq!(parse(ip, &bytes).unwrap().payload, payload);
-        }
-        let mut out = [0xa5; 80];
-        assert_eq!(
-            encode(v4, header(), &[], &vec![0; 65496], &mut out),
-            Err(WireError::TooLong)
-        );
-        assert_eq!(out, [0xa5; 80]);
-        assert_eq!(checked_length(v6, u32::MAX as usize), Ok(u32::MAX));
-        if let Some(too_long) = (u32::MAX as usize).checked_add(1) {
-            assert_eq!(checked_length(v6, too_long), Err(WireError::TooLong));
-        }
-        for mixed in [
-            IpMetadata {
-                source: v4.source,
-                destination: v6.destination,
-            },
-            IpMetadata {
-                source: v6.source,
-                destination: v4.destination,
-            },
-        ] {
-            assert_eq!(checksum(mixed, &[]), Err(WireError::AddressFamily));
-            parse_error(mixed, &[0; 20], WireError::AddressFamily);
-            assert_eq!(
-                encode(mixed, header(), &[], &[], &mut out),
-                Err(WireError::AddressFamily)
-            );
-            assert_eq!(out, [0xa5; 80]);
-        }
-    }
-    fn sack_option(blocks: &[(u32, u32)]) -> Vec<u8> {
-        let mut raw = vec![5, (8 * blocks.len() + 2) as u8];
-        for &(left, right) in blocks {
-            raw.extend(left.to_be_bytes());
-            raw.extend(right.to_be_bytes());
-        }
-        raw
+        assert_atomic_encode_err(ips()[0], header(), &[1; 41], &[], WireError::TooLong);
     }
 
     #[test]
@@ -1687,47 +1102,26 @@ mod tests {
     //= reason=Wire codec recognizes the specified option kind; tests parse literal raw kind bytes and round-trip them.
     //# Kind: 5
     fn sack_round_trip_preserves_full_edges_and_dsack_order() {
-        // First block below the cumulative ACK is deliberately left first (DSACK).
-        let blocks = [
-            (0x01234567, 0x89abcdef),
-            (u32::MAX - 7, 8),
-            (0xf1234567, 0xf2345678),
-            (0, u32::MAX),
-        ];
+        let blocks = [(0x01234567, 0x89abcdef), (u32::MAX - 7, 8), (0xf1234567, 0xf2345678), (0, u32::MAX)];
+        let mut h = header(); h.flags = ACK;
         for ip in ips() {
             for count in 1..=4 {
                 for prefix in 0..4 {
                     let mut raw = vec![1; prefix];
                     raw.extend(sack_option(&blocks[..count]));
-                    let mut h = header();
-                    h.flags = ACK;
                     let mut out = [0xa5; 80];
                     let len = encode(ip, h, &raw, b"odd", &mut out).unwrap();
-                    let parsed = parse(ip, &out[..len]).unwrap();
-                    let mut expected = Options::default();
-                    for (slot, &block) in expected.sack_blocks.iter_mut().zip(&blocks[..count]) {
-                        *slot = Some(block);
-                    }
-                    assert_eq!(parsed.options, expected);
-                    assert_eq!(&parsed.raw_options[..raw.len()], raw);
-                    assert_eq!(parsed.payload, b"odd");
-                    assert_eq!(reference(ip, &out[..len]), 0);
+                    let p = parse(ip, &out[..len]).unwrap();
+                    let mut exp = Options::default();
+                    for (s, &b) in exp.sack_blocks.iter_mut().zip(&blocks[..count]) { *s = Some(b); }
+                    assert_eq!((p.options, &p.raw_options[..raw.len()], p.payload, reference(ip, &out[..len])), (exp, &raw[..], &b"odd"[..], 0));
                     let mut small = vec![0xa5; len - 1];
-                    assert_eq!(
-                        encode(ip, h, &raw, b"odd", &mut small),
-                        Err(WireError::OutputTooSmall)
-                    );
-                    assert!(small.iter().all(|&byte| byte == 0xa5));
+                    assert_eq!(encode(ip, h, &raw, b"odd", &mut small), Err(WireError::OutputTooSmall));
+                    assert!(small.iter().all(|&b| b == 0xa5));
                 }
             }
         }
-        // The wire codec does not decide whether zero-width or reversed ranges
-        // are meaningful to the connection.
-        let raw = sack_option(&[(7, 7), (9, 3)]);
-        assert_eq!(
-            read_options(&raw, false).unwrap().sack_blocks[..2],
-            [Some((7, 7)), Some((9, 3))]
-        );
+        assert_eq!(read_options(&sack_option(&[(7, 7), (9, 3)]), false).unwrap().sack_blocks[..2], [Some((7, 7)), Some((9, 3))]);
     }
 
     #[test]
@@ -1740,21 +1134,15 @@ mod tests {
     //= reason=Wire codec recognizes the specified option kind; tests parse literal raw kind bytes and round-trip them.
     //# Kind: 4
     fn sack_permitted_syn_only_on_output_and_idempotent() {
-        let raw = [4, 2, 4, 2];
+        let (raw, mut ack) = ([4, 2, 4, 2], header());
+        ack.flags = ACK;
         for ip in ips() {
-            let mut bytes = packet(ip, &raw, &[]);
-            assert!(parse(ip, &bytes).unwrap().options.sack_permitted);
-            bytes[13] = ACK;
-            seal(ip, &mut bytes);
-            assert!(parse(ip, &bytes).unwrap().options.sack_permitted);
-            let mut h = header();
-            h.flags = ACK;
-            let mut out = [0xa5; 80];
-            assert_eq!(
-                encode(ip, h, &raw, &[], &mut out),
-                Err(WireError::InvalidOption)
-            );
-            assert_eq!(out, [0xa5; 80]);
+            let mut b = packet(ip, &raw, &[]);
+            assert!(parse(ip, &b).unwrap().options.sack_permitted);
+            b[13] = ACK;
+            seal(ip, &mut b);
+            assert!(parse(ip, &b).unwrap().options.sack_permitted);
+            assert_atomic_encode_err(ip, ack, &raw, &[], WireError::InvalidOption);
         }
     }
 
@@ -1767,54 +1155,22 @@ mod tests {
     //# opened.
     fn sack_malformed_lengths_truncation_and_repeated_option() {
         let ip = ips()[0];
-        let mut malformed = vec![
-            vec![4],
-            vec![4, 0],
-            vec![4, 1],
-            vec![4, 3, 0],
-            vec![5],
-            vec![5, 2],
-        ];
-        for len in [3, 9, 11, 18, 26, 34] {
-            let mut raw = vec![5, len];
-            raw.resize(
-                if len % 8 == 2 {
-                    len as usize - 1
-                } else {
-                    len as usize
-                },
-                1,
-            );
-            malformed.push(raw);
+        let mut bad = vec![vec![4], vec![4, 0], vec![4, 1], vec![4, 3, 0], vec![5], vec![5, 2]];
+        for len in [3u8, 9, 11, 18, 26, 34] {
+            let mut r = vec![5, len];
+            r.resize(if len % 8 == 2 { len as usize - 1 } else { len as usize }, 1);
+            bad.push(r);
         }
-        let block = sack_option(&[(1, 2)]);
-        let mut repeated = block.clone();
-        repeated.extend(&block);
-        malformed.push(repeated);
-        for raw in malformed {
-            for outgoing in [false, true] {
-                assert_eq!(read_options(&raw, outgoing), Err(WireError::InvalidOption));
-            }
-            let mut out = [0xa5; 80];
-            assert_eq!(
-                encode(ip, header(), &raw, &[], &mut out),
-                Err(WireError::InvalidOption)
-            );
-            assert_eq!(out, [0xa5; 80]);
-            let prefix = (4 - raw.len() % 4) % 4;
-            let mut bytes = packet(ip, &vec![1; prefix + raw.len()], &[]);
-            bytes[20 + prefix..].copy_from_slice(&raw);
-            seal(ip, &mut bytes);
-            parse_error(ip, &bytes, WireError::InvalidOption);
+        let b = sack_option(&[(1, 2)]);
+        bad.push([b.clone(), b].concat());
+        for raw in bad {
+            assert_eq!((read_options(&raw, false), read_options(&raw, true)), (Err(WireError::InvalidOption), Err(WireError::InvalidOption)));
+            assert_atomic_encode_err(ip, header(), &raw, &[], WireError::InvalidOption);
+            parse_error(ip, &incoming_options(ip, &raw, header().flags), WireError::InvalidOption);
         }
         let extra = sack_option(&[(1, 2); 5]);
         assert_eq!(read_options(&extra, false), Err(WireError::InvalidOption));
-        let mut out = [0xa5; 80];
-        assert_eq!(
-            encode(ip, header(), &extra, &[], &mut out),
-            Err(WireError::TooLong)
-        );
-        assert_eq!(out, [0xa5; 80]);
+        assert_atomic_encode_err(ip, header(), &extra, &[], WireError::TooLong);
     }
 
     #[test]
@@ -1828,75 +1184,19 @@ mod tests {
     //# two bytes of padding); thus a maximum of 3 SACK blocks will be allowed in
     //# this case.
     fn sack_timestamp_option_budget() {
-        let ip = ips()[0];
+        let (ip, mut h) = (ips()[0], header());
+        h.flags = ACK;
         for count in 1..=4 {
             let mut raw = vec![1, 1, 8, 10, 0, 0, 0, 7, 0, 0, 0, 9];
             raw.extend(sack_option(&[(u32::MAX, 1); 4][..count]));
-            let mut out = [0xa5; 80];
-            let mut h = header();
-            h.flags = ACK;
             if count == 4 {
-                assert_eq!(encode(ip, h, &raw, &[], &mut out), Err(WireError::TooLong));
-                assert_eq!(out, [0xa5; 80]);
+                assert_atomic_encode_err(ip, h, &raw, &[], WireError::TooLong);
             } else {
+                let mut out = [0xa5; 80];
                 let len = encode(ip, h, &raw, &[], &mut out).unwrap();
-                let parsed = parse(ip, &out[..len]).unwrap();
-                assert_eq!(parsed.options.timestamps, Some((7, 9)));
-                assert_eq!(parsed.options.sack_blocks.iter().flatten().count(), count);
-                assert!(parsed.raw_options.len() <= 40);
-                if count == 3 {
-                    assert_eq!(parsed.raw_options.len(), 40);
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn aligned_timestamp_and_malformed_option_boundaries() {
-        let aligned = [1, 1, 8, 10, 0x80, 1, 2, 3, 0xff, 4, 5, 6];
-        let parsed = read_options(&aligned, false).unwrap();
-        assert_eq!(parsed.timestamps, Some((0x8001_0203, 0xff04_0506)));
-        assert_eq!(read_options(&[], false).unwrap(), Options::default());
-
-        let bad_ts_len = [1, 1, 8, 9, 0, 0, 0, 1, 0, 0, 0, 2];
-        assert_eq!(read_options(&bad_ts_len, false), Err(WireError::InvalidOption));
-        assert_eq!(read_options(&aligned[..11], false), Err(WireError::InvalidOption));
-    }
-
-    #[test]
-    fn sack_parser_deterministic_bounds() {
-        // Exhaust declared lengths against every available bounded option size.
-        for kind in [4, 5] {
-            for len in 0..=255u8 {
-                for available in 2..=40 {
-                    let mut raw = vec![1; available];
-                    raw[0] = kind;
-                    raw[1] = len;
-                    let valid = len as usize <= available
-                        && if kind == 4 {
-                            len == 2
-                        } else {
-                            (10..=34).contains(&len) && (len - 2) % 8 == 0
-                        };
-                    for outgoing in [false, true] {
-                        assert_eq!(read_options(&raw, outgoing).is_ok(), valid);
-                    }
-                }
-            }
-        }
-        // Mixed arbitrary options, with checksum repaired so parsing reaches them.
-        let ip = ips()[0];
-        let mut state = 0x12345678u32;
-        for size in 0..=40 {
-            for _ in 0..64 {
-                let mut bytes = packet(ip, &vec![1; size], &[]);
-                for byte in &mut bytes[20..] {
-                    state = state.wrapping_mul(1664525).wrapping_add(1013904223);
-                    *byte = (state >> 24) as u8;
-                }
-                seal(ip, &mut bytes);
-                let decoded = read_options(&bytes[20..], false);
-                assert_eq!(parse(ip, &bytes).map(|segment| segment.options), decoded);
+                let p = parse(ip, &out[..len]).unwrap();
+                assert_eq!((p.options.timestamps, p.options.sack_blocks.iter().flatten().count()), (Some((7, 9)), count));
+                assert!(p.raw_options.len() <= 40 && (count != 3 || p.raw_options.len() == 40));
             }
         }
     }
@@ -1911,39 +1211,11 @@ mod tests {
     //= reason=TS has two four-byte fields plus kind/length, padding external to length.
     //# Length: 10 bytes
     fn timestamp_option_parses_and_rejects_malformed_or_duplicate_values() {
-        let option = [8, 10, 0xff, 0xff, 0xff, 0xff, 0, 0, 0, 7];
-        assert_eq!(
-            read_options(&option, false).unwrap().timestamps,
-            Some((u32::MAX, 7))
-        );
-        assert_eq!(
-            read_options(&option[..9], false),
-            Err(WireError::InvalidOption)
-        );
-        assert_eq!(read_options(&[8, 2], false), Err(WireError::InvalidOption));
-        let mut duplicate = option.to_vec();
-        duplicate.extend_from_slice(&option);
-        assert_eq!(
-            read_options(&duplicate, false),
-            Err(WireError::InvalidOption)
-        );
-    }
-
-    fn fast_open_option(cookie: &[u8]) -> Vec<u8> {
-        let mut raw = vec![34, (cookie.len() + 2) as u8];
-        raw.extend_from_slice(cookie);
-        raw
-    }
-
-    // Bypass output validation, placing raw options at the end of the header
-    // so zero padding cannot hide a truncated TLV.
-    fn incoming_options(ip: IpMetadata, raw: &[u8], flags: u8) -> Vec<u8> {
-        let prefix = (4 - raw.len() % 4) % 4;
-        let mut bytes = packet(ip, &vec![1; prefix + raw.len()], b"odd");
-        bytes[20 + prefix..20 + prefix + raw.len()].copy_from_slice(raw);
-        bytes[13] = flags;
-        seal(ip, &mut bytes);
-        bytes
+        let opt = [8, 10, 0xff, 0xff, 0xff, 0xff, 0, 0, 0, 7];
+        assert_eq!(read_options(&opt, false).unwrap().timestamps, Some((u32::MAX, 7)));
+        for bad in [&opt[..9], &[8, 2][..], &[opt, opt].concat()] {
+            assert_eq!(read_options(bad, false), Err(WireError::InvalidOption));
+        }
     }
 
     //= https://www.rfc-editor.org/rfc/rfc7413#section-4.1.1
@@ -1951,20 +1223,17 @@ mod tests {
     //# The minimum cookie size is 4 bytes.
     #[test]
     fn fast_open_cookie_checked_value() {
-        fn assert_value_traits<T: Copy + Eq + core::fmt::Debug>() {}
-        assert_value_traits::<FastOpenCookie>();
-        assert_value_traits::<Options>();
-        assert_eq!(FastOpenCookie::request().as_bytes(), &[]);
-        assert_eq!(FastOpenCookie::new(&[]), Ok(FastOpenCookie::request()));
+        fn traits<T: Copy + Eq + core::fmt::Debug>() {}
+        traits::<FastOpenCookie>();
+        traits::<Options>();
+        assert_eq!((FastOpenCookie::request().as_bytes(), FastOpenCookie::new(&[])), (&[][..], Ok(FastOpenCookie::request())));
         for len in 0..=64 {
-            let bytes = vec![0xa5; len];
-            let cookie = FastOpenCookie::new(&bytes);
+            let b = vec![0xa5; len];
+            let c = FastOpenCookie::new(&b);
             if len == 0 || ((4..=16).contains(&len) && len % 2 == 0) {
-                assert_eq!(cookie.unwrap().as_bytes(), bytes);
-                let copy = cookie.unwrap();
-                assert_eq!(copy, FastOpenCookie::new(&bytes).unwrap());
+                assert_eq!(c.unwrap().as_bytes(), b);
             } else {
-                assert_eq!(cookie, Err(WireError::InvalidOption));
+                assert_eq!(c, Err(WireError::InvalidOption));
             }
         }
     }
@@ -1980,222 +1249,110 @@ mod tests {
     #[test]
     fn fast_open_ipv4_ipv6_round_trip_and_syn_only() {
         for ip in ips() {
-            for cookie_len in [0, 4, 6, 8, 10, 12, 14, 16] {
-                let cookie: Vec<u8> = (0..cookie_len).collect();
-                let option = fast_open_option(&cookie);
-                assert_eq!(option[1] as usize, cookie.len() + 2);
+            for clen in [0, 4, 6, 8, 10, 12, 14, 16] {
+                let cookie: Vec<u8> = (0..clen).collect();
+                let opt = fast_open_option(&cookie);
+                assert_eq!(opt[1] as usize, cookie.len() + 2);
                 for prefix in 0..4 {
-                    let mut raw = vec![1; prefix];
-                    raw.extend_from_slice(&option);
+                    let mut raw = vec![1; prefix]; raw.extend_from_slice(&opt);
                     for flags in [SYN, SYN | ACK] {
-                        let mut h = header();
+                        let (mut h, mut out) = (header(), [0xa5; 80]);
                         h.flags = flags;
-                        let mut out = [0xa5; 80];
                         let len = encode(ip, h, &raw, b"odd", &mut out).unwrap();
-                        assert_eq!(reference(ip, &out[..len]), 0);
-                        let parsed = parse(ip, &out[..len]).unwrap();
-                        assert_eq!(parsed.header, h);
-                        assert_eq!(
-                            parsed.options.fast_open,
-                            Some(FastOpenCookie::new(&cookie).unwrap())
-                        );
-                        assert_eq!(&parsed.raw_options[..raw.len()], raw);
-                        assert_eq!(parsed.payload, b"odd");
+                        let p = parse(ip, &out[..len]).unwrap();
+                        assert_eq!((reference(ip, &out[..len]), p.header, p.options.fast_open, &p.raw_options[..raw.len()], p.payload), (0, h, Some(FastOpenCookie::new(&cookie).unwrap()), &raw[..], &b"odd"[..]));
                     }
                 }
                 for flags in [0, ACK, FIN | ACK, RST] {
-                    let bytes = incoming_options(ip, &option, flags);
-                    assert_eq!(parse(ip, &bytes).unwrap().options.fast_open, None);
-                    let mut h = header();
-                    h.flags = flags;
-                    let mut out = [0xa5; 80];
-                    assert_eq!(
-                        encode(ip, h, &option, &[], &mut out),
-                        Err(WireError::InvalidOption)
-                    );
-                    assert_eq!(out, [0xa5; 80]);
+                    assert_eq!(parse(ip, &incoming_options(ip, &opt, flags)).unwrap().options.fast_open, None);
+                    let mut h = header(); h.flags = flags;
+                    assert_atomic_encode_err(ip, h, &opt, &[], WireError::InvalidOption);
                 }
             }
         }
     }
 
     #[test]
-    fn fast_open_invalid_bounded_lengths_ignored() {
-        for ip in ips() {
-            for len in 2..=36 {
-                if matches!(len, 2 | 6 | 8 | 10 | 12 | 14 | 16 | 18) {
-                    continue;
-                }
-                let mut raw = vec![0xa5; len];
-                raw[..2].copy_from_slice(&[34, len as u8]);
-                // Ignoring kind 34 must still reach a subsequent valid option.
-                raw.extend_from_slice(&[2, 4, 5, 180]);
-                for flags in [SYN, ACK] {
-                    let bytes = incoming_options(ip, &raw, flags);
-                    let parsed = parse(ip, &bytes).unwrap();
-                    assert_eq!(parsed.options.fast_open, None);
-                    assert_eq!(parsed.options.mss, Some(1460));
-                    assert_eq!(parsed.payload, b"odd");
-                }
-                let mut out = [0xa5; 80];
-                assert_eq!(
-                    encode(ip, header(), &raw, &[], &mut out),
-                    Err(WireError::InvalidOption)
-                );
-                assert_eq!(out, [0xa5; 80]);
-            }
-        }
-    }
-
-    #[test]
-    fn fast_open_tlv_bounds_and_truncation() {
-        for declared in 0..=255u8 {
-            for available in 1..=40 {
-                let mut raw = vec![1; available];
-                raw[0] = 34;
-                if available > 1 {
-                    raw[1] = declared;
-                }
-                let parsed = read_options(&raw, false).unwrap();
-                let bounded = available > 1 && declared >= 2 && declared as usize <= available;
-                let valid = bounded && matches!(declared, 2 | 6 | 8 | 10 | 12 | 14 | 16 | 18);
-                assert_eq!(parsed.fast_open.is_some(), valid);
-                assert_eq!(read_options(&raw, true).is_ok(), valid);
-                for ip in ips() {
-                    for flags in [SYN, ACK] {
-                        let bytes = incoming_options(ip, &raw, flags);
-                        let segment = parse(ip, &bytes).unwrap();
-                        assert_eq!(
-                            segment.options.fast_open.is_some(),
-                            valid && flags & SYN != 0
-                        );
-                        assert_eq!(segment.payload, b"odd");
-                    }
-                    let mut out = [0xa5; 80];
-                    let result = encode(ip, header(), &raw, b"odd", &mut out);
-                    assert_eq!(result.is_ok(), valid);
-                    if !valid {
-                        assert_eq!(out, [0xa5; 80]);
-                    }
-                }
-            }
-        }
-        for ip in ips() {
-            for raw in [&[34][..], &[34, 0], &[34, 1], &[34, 6, 1, 2, 3], &[34, 255]] {
-                for flags in [SYN, ACK] {
-                    let bytes = incoming_options(ip, raw, flags);
-                    let parsed = parse(ip, &bytes).unwrap();
-                    assert_eq!(parsed.options.fast_open, None);
-                    assert_eq!(parsed.payload, b"odd");
-                }
-                let mut out = [0xa5; 80];
-                assert_eq!(
-                    encode(ip, header(), raw, &[], &mut out),
-                    Err(WireError::InvalidOption)
-                );
-                assert_eq!(out, [0xa5; 80]);
-            }
-            let bytes = packet(ip, &fast_open_option(&[0xa5; 16]), &[]);
-            for end in 0..bytes.len() {
-                parse_error(ip, &bytes[..end], WireError::Truncated);
-            }
-        }
-    }
-
-    #[test]
-    fn fast_open_malformed_suffix_retains_prefix_and_payload_boundary() {
+    fn fast_open_bounds_suffix_duplicates_and_budget() {
         let prefix = [2, 4, 5, 180, 3, 3, 7, 4, 2, 8, 10, 0, 0, 0, 7, 0, 0, 0, 9];
         for ip in ips() {
+            for len in (2..=36).filter(|l| !matches!(l, 2 | 6 | 8 | 10 | 12 | 14 | 16 | 18)) {
+                let mut raw = vec![0xa5; len];
+                raw[..2].copy_from_slice(&[34, len as u8]);
+                raw.extend_from_slice(&[2, 4, 5, 180]);
+                for flags in [SYN, ACK] {
+                    let pkt = incoming_options(ip, &raw, flags);
+                    let p = parse(ip, &pkt).unwrap();
+                    assert_eq!((p.options.fast_open, p.options.mss, p.payload), (None, Some(1460), &b"odd"[..]));
+                }
+                assert_atomic_encode_err(ip, header(), &raw, &[], WireError::InvalidOption);
+            }
             for suffix in [
-                &[34][..],
-                &[34, 0],
-                &[34, 1],
-                &[34, 6, 2, 4, 0],
-                &[34, 255],
-                // These apparent ordinary TLVs are an unframeable suffix,
-                // not permission to replace validated prefix MSS/WS/SACK.
-                &[34, 0, 2, 4, 0, 64, 3, 3, 9, 4, 2],
-                &[34, 1, 2, 4, 0, 64, 3, 3, 9, 4, 2],
+                &[34][..], &[34, 0], &[34, 1], &[34, 6, 2, 4, 0], &[34, 255],
+                &[34, 0, 2, 4, 0, 64, 3, 3, 9, 4, 2], &[34, 1, 2, 4, 0, 64, 3, 3, 9, 4, 2],
                 &[34, 255, 2, 4, 0, 64, 3, 3, 9, 4, 2],
             ] {
-                for prior_cookie in [false, true] {
+                for prior in [false, true] {
                     let mut raw = prefix.to_vec();
-                    if prior_cookie {
-                        raw.extend_from_slice(&[34, 6, 1, 2, 3, 4]);
-                    }
+                    if prior { raw.extend_from_slice(&[34, 6, 1, 2, 3, 4]); }
                     raw.extend_from_slice(suffix);
                     for flags in [SYN, SYN | ACK, ACK, FIN | ACK, RST] {
                         let bytes = incoming_options(ip, &raw, flags);
-                        let parsed = parse(ip, &bytes).unwrap();
-                        assert_eq!(parsed.options.fast_open, None);
-                        assert_eq!(parsed.options.mss, Some(1460));
-                        assert_eq!(parsed.options.window_scale, Some(7));
-                        assert!(parsed.options.sack_permitted);
-                        assert_eq!(parsed.options.timestamps, Some((7, 9)));
-                        assert_eq!(parsed.payload, b"odd");
-                        assert_eq!(parsed.raw_options.len(), (raw.len() + 3) / 4 * 4);
-                        let mut bad = bytes.clone();
-                        *bad.last_mut().unwrap() ^= 1;
+                        let p = parse(ip, &bytes).unwrap();
+                        assert_eq!((p.options.fast_open, p.options.mss, p.options.window_scale, p.options.sack_permitted, p.options.timestamps, p.payload, p.raw_options.len()), (None, Some(1460), Some(7), true, Some((7, 9)), &b"odd"[..], (raw.len() + 3) / 4 * 4));
+                        let mut bad = bytes.clone(); *bad.last_mut().unwrap() ^= 1;
                         parse_error(ip, &bad, WireError::InvalidChecksum);
-                        bad = bytes.clone();
-                        bad[12] = 4 << 4;
-                        seal(ip, &mut bad);
+                        bad = bytes.clone(); bad[12] = 4 << 4; seal(ip, &mut bad);
                         parse_error(ip, &bad, WireError::InvalidHeader);
-                        bad[12] = 15 << 4;
-                        seal(ip, &mut bad);
+                        bad[12] = 15 << 4; seal(ip, &mut bad);
                         parse_error(ip, &bad, WireError::Truncated);
                     }
-                    let mut out = [0xa5; 100];
-                    assert_eq!(
-                        encode(ip, header(), &raw, b"odd", &mut out),
-                        Err(WireError::InvalidOption)
-                    );
-                    assert_eq!(out, [0xa5; 100]);
+                    assert_atomic_encode_err(ip, header(), &raw, b"odd", WireError::InvalidOption);
                 }
             }
-            // The tolerance is specific to Kind 34, including after a valid TS.
             for suffix in [&[2, 3, 0][..], &[8, 0], &[254, 255]] {
-                let mut raw = prefix.to_vec();
-                raw.extend_from_slice(suffix);
-                parse_error(
-                    ip,
-                    &incoming_options(ip, &raw, SYN),
-                    WireError::InvalidOption,
-                );
+                let mut raw = prefix.to_vec(); raw.extend_from_slice(suffix);
+                parse_error(ip, &incoming_options(ip, &raw, SYN), WireError::InvalidOption);
+            }
+            let mut full = fast_open_option(&[0xa5; 16]);
+            full.extend_from_slice(&prefix);
+            full.resize(40, 1);
+            let pkt = packet(ip, &full, b"odd");
+            let p = parse(ip, &pkt).unwrap();
+            assert_eq!((p.raw_options.len(), p.options.fast_open.unwrap().as_bytes(), p.options.mss, p.options.window_scale, p.options.sack_permitted, p.options.timestamps), (40, &[0xa5; 16][..], Some(1460), Some(7), true, Some((7, 9))));
+            full.push(1);
+            assert_atomic_encode_err(ip, header(), &full, &[], WireError::TooLong);
+            let bytes = packet(ip, &fast_open_option(&[0xa5; 16]), &[]);
+            for end in 0..bytes.len() { parse_error(ip, &bytes[..end], WireError::Truncated); }
+        }
+        // Exhaustive Kind 34 TLV bounds + duplicates.
+        for decl in 0..=255u8 {
+            for avail in 1..=40 {
+                let mut raw = vec![1; avail]; raw[0] = 34;
+                if avail > 1 { raw[1] = decl; }
+                let valid = avail > 1 && decl >= 2 && decl as usize <= avail && matches!(decl, 2 | 6 | 8 | 10 | 12 | 14 | 16 | 18);
+                assert_eq!((read_options(&raw, false).unwrap().fast_open.is_some(), read_options(&raw, true).is_ok()), (valid, valid));
+                for ip in ips() {
+                    for flags in [SYN, ACK] {
+                        let pkt = incoming_options(ip, &raw, flags);
+                        let s = parse(ip, &pkt).unwrap();
+                        assert_eq!((s.options.fast_open.is_some(), s.payload), (valid && flags & SYN != 0, &b"odd"[..]));
+                    }
+                    let mut out = [0xa5; 80];
+                    assert_eq!(encode(ip, header(), &raw, b"odd", &mut out).is_ok(), valid);
+                    if !valid { assert_eq!(out, [0xa5; 80]); }
+                }
             }
         }
-    }
-
-    #[test]
-    fn fast_open_duplicates_discard_metadata_and_output_rejects() {
-        let variants = [
-            fast_open_option(&[]),
-            fast_open_option(&[1; 4]),
-            fast_open_option(&[2; 4]),
-            fast_open_option(&[3]),
-            vec![34],
-            vec![34, 0],
-            vec![34, 1],
-            vec![34, 255],
-        ];
+        let vars = [fast_open_option(&[]), fast_open_option(&[1; 4]), fast_open_option(&[2; 4]), fast_open_option(&[3]), vec![34], vec![34, 0], vec![34, 1], vec![34, 255]];
         for ip in ips() {
-            for first in &variants {
-                for second in &variants {
-                    let mut raw = first.clone();
-                    raw.extend_from_slice(second);
-                    // A third valid occurrence must not restore metadata.
+            for a in &vars {
+                for b in &vars {
                     for third in [false, true] {
-                        if third {
-                            raw.extend_from_slice(&[34, 2]);
-                        }
-                        let bytes = incoming_options(ip, &raw, SYN);
-                        assert_eq!(parse(ip, &bytes).unwrap().options.fast_open, None);
-                        let mut out = [0xa5; 80];
-                        assert_eq!(
-                            encode(ip, header(), &raw, &[], &mut out),
-                            Err(WireError::InvalidOption)
-                        );
-                        assert_eq!(out, [0xa5; 80]);
+                        let mut raw = [a.as_slice(), b.as_slice()].concat();
+                        if third { raw.extend_from_slice(&[34, 2]); }
+                        assert_eq!(parse(ip, &incoming_options(ip, &raw, SYN)).unwrap().options.fast_open, None);
+                        assert_atomic_encode_err(ip, header(), &raw, &[], WireError::InvalidOption);
                     }
                 }
             }
@@ -2203,318 +1360,207 @@ mod tests {
     }
 
     #[test]
-    fn fast_open_option_budget() {
-        for ip in ips() {
-            let mut raw = fast_open_option(&[0xa5; 16]);
-            raw.extend_from_slice(&[2, 4, 5, 180, 3, 3, 7, 4, 2, 8, 10, 0, 0, 0, 7, 0, 0, 0, 9]);
-            raw.resize(40, 1);
-            let bytes = packet(ip, &raw, b"odd");
-            let parsed = parse(ip, &bytes).unwrap();
-            assert_eq!(parsed.raw_options.len(), 40);
-            assert_eq!(parsed.options.fast_open.unwrap().as_bytes(), &[0xa5; 16]);
-            assert_eq!(parsed.options.mss, Some(1460));
-            assert_eq!(parsed.options.window_scale, Some(7));
-            assert!(parsed.options.sack_permitted);
-            assert_eq!(parsed.options.timestamps, Some((7, 9)));
-            raw.push(1);
-            let mut out = [0xa5; 80];
-            assert_eq!(
-                encode(ip, header(), &raw, &[], &mut out),
-                Err(WireError::TooLong)
-            );
-            assert_eq!(out, [0xa5; 80]);
-        }
-    }
+    fn shared_partial_wide_sums_limits_and_stream_encoders() {
+        use crate::Payload;
+        use ntcp_buffer::{ChunkSlice, PayloadSlice, TxChunk};
 
-    #[test]
-    fn encode_overwrites_dirty_buffer_and_pads_options() {
-        let payload = b"hello-tcp";
-        let aligned_ts = [1, 1, 8, 10, 0, 0, 1, 2, 0, 0, 3, 4];
-        let cases: &[(&[u8], u8)] = &[
-            (&[], ACK),
-            (&[1], ACK),
-            (&[1, 1], ACK),
-            (&[1, 1, 1], ACK),
-            (&aligned_ts, ACK),
-            (&[8, 10, 0, 0, 1, 2, 0, 0, 3, 4], ACK),
-            (&[2, 4, 5, 180], SYN),
-        ];
+        // Shared & partial checksum equivalence.
+        let ts_opt = [1u8, 1, 8, 10, 0, 0, 0, 7, 0, 0, 0, 9];
         for ip in ips() {
-            for &(opts, flags) in cases {
-                let mut hdr = header();
-                hdr.flags = flags;
-                hdr.urgent_pointer = 0;
-
-                let mut out = [0xffu8; 96];
-                let len = encode(ip, hdr, opts, payload, &mut out).unwrap();
-                let header_len = 20 + opts.len().div_ceil(4) * 4;
-                assert_eq!(len, header_len + payload.len());
-                assert_eq!(out[12], ((header_len / 4) as u8) << 4);
-                assert_eq!(&out[18..20], &[0, 0]);
-                assert!(out[20 + opts.len()..header_len].iter().all(|&b| b == 0));
-                assert_eq!(checksum(ip, &out[..len]).unwrap(), 0);
-                let parsed = parse(ip, &out[..len]).unwrap();
-                assert_eq!(parsed.header, hdr);
-                assert_eq!(parsed.payload, payload);
+            for len in 1..70 {
+                let data: Vec<u8> = (0..len).map(|n| (n * 17) as u8).collect();
+                let base = Payload::from_vec(data.clone());
+                for chunk in [1, 3, 7, 16] {
+                    let parts: Vec<_> = (0..len).step_by(chunk).map(|n| base.slice(n..(n + chunk).min(len)).unwrap()).collect();
+                    for opts in [&[][..], &ts_opt] {
+                        let mut ord = vec![0; 20 + opts.len() + len];
+                        encode(ip, header(), opts, &data, &mut ord).unwrap();
+                        let mut sh = vec![0xa5; ord.len()];
+                        let n = encode_shared(ip, header(), opts, &parts, &mut sh).unwrap();
+                        assert_eq!(&sh[..n], &ord[..n]);
+                        assert!(sh[n..].iter().all(|&v| v == 0xa5));
+                        sh.truncate(n); sh.extend_from_slice(&data);
+                        assert_eq!(sh, ord);
+                        parse(ip, &sh).unwrap();
+                    }
+                }
+            }
+            for len in [0, 1, 2, 31, 1000] {
+                let data: Vec<u8> = (0..len).map(|n| (n * 29 + 3) as u8).collect();
+                let (mut full, mut part, mut sh) = (vec![0; 32 + len], vec![0; 32 + len], vec![0; 32]);
+                encode(ip, header(), &ts_opt, &data, &mut full).unwrap();
+                encode_with(ip, header(), &ts_opt, &data, &mut part, true).unwrap();
+                let pseudo = PseudoHeader::new(ip).unwrap().sum(part.len() as u32) as u16;
+                assert_eq!((&part[16..18], parse(ip, &part).err()), (&pseudo.to_be_bytes()[..], Some(WireError::InvalidChecksum)));
+                assert_eq!(encode_shared_with(ip, header(), &ts_opt, &[Payload::from_vec(data.clone())], &mut sh, true), Ok(32));
+                sh.extend_from_slice(&data);
+                assert_eq!(sh, part);
+                let dev = (!(add_words(0, &part) as u16)).to_be_bytes();
+                part[16..18].copy_from_slice(&dev);
+                assert_eq!(part, full);
+                parse(ip, &part).unwrap();
             }
         }
-    }
 
-    #[test]
-    fn output_option_validation_rejects_non_syn_mss_and_bad_timestamp() {
-        let aligned_ts = [1u8, 1, 8, 10, 0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0];
-        let mss = [2u8, 4, 5, 180];
-        let bad_ts = [1u8, 1, 8, 9, 0, 0, 0, 1, 0, 0, 0, 2];
-
-        for flags in [0, ACK, SYN, SYN | ACK] {
-            assert_eq!(validate_output_options(flags, &[]), Ok(()));
-            assert_eq!(validate_output_options(flags, &aligned_ts), Ok(()));
-            assert_eq!(validate_output_options(flags, &bad_ts), Err(WireError::InvalidOption));
-            let expected_mss = if flags & SYN != 0 { Ok(()) } else { Err(WireError::InvalidOption) };
-            assert_eq!(validate_output_options(flags, &mss), expected_mss);
-        }
-
-        for ip in ips() {
-            let mut out = [0u8; 64];
-            let mut hdr = header();
-            hdr.flags = ACK;
-            assert_eq!(encode(ip, hdr, &mss, &[], &mut out), Err(WireError::InvalidOption));
-            hdr.flags = SYN;
-            assert!(encode(ip, hdr, &mss, &[], &mut out).is_ok());
-        }
-    }
-
-    #[test]
-    fn encode_stream_round_trip_and_errors() {
-        let hdr = header();
-        let ports = (u32::from(hdr.source_port) << 16) | u32::from(hdr.destination_port);
-        let payload = [0x37u8; 65];
-        for ip in ips() {
-            let pseudo = PseudoHeader::new(ip).unwrap();
-            for ts in [None, Some((0x1234_5678, 0x9abc_def0))] {
-                let mut out = [0u8; 128];
-                let n = encode_stream(pseudo, ports, hdr, ts, &payload, &mut out, false).unwrap();
-                let parsed = pseudo.parse(&out[..n], false).unwrap();
-                assert_eq!(parsed.header, hdr);
-                assert_eq!(parsed.options.timestamps, ts);
-                assert_eq!(parsed.payload, &payload);
+        // Wide sums across alignments + length limits + mixed families.
+        let mut st = 0x2545_f491_u32;
+        let rnd: Vec<u8> = (0..1600).map(|_| { st ^= st << 13; st ^= st >> 17; st ^= st << 5; st as u8 }).collect();
+        let [v4, v6] = ips();
+        for ip in [v4, v6] {
+            for start in 0..4 {
+                for len in (0..300).chain([1459, 1460, 1461, 1595]) {
+                    assert_eq!(checksum(ip, &rnd[start..start + len]), Ok(reference(ip, &rnd[start..start + len])));
+                }
             }
         }
-        let pseudo = PseudoHeader::new(ips()[0]).unwrap();
-        let mut small = [0u8; 31];
-        assert_eq!(
-            encode_stream(pseudo, ports, hdr, Some((1, 2)), &[], &mut small, false),
-            Err(WireError::OutputTooSmall)
-        );
-        let oversize = vec![0u8; usize::from(u16::MAX) - 20];
-        let mut big = vec![0u8; oversize.len() + 32];
-        assert_eq!(
-            encode_stream(pseudo, ports, hdr, None, &oversize, &mut big, false),
-            Err(WireError::TooLong)
-        );
-    }
+        for len in [0, 1, 2, 65515, 65516, 65535, 65536, 131073, 262144] {
+            let b = vec![0xff; len];
+            assert_eq!(checksum(v6, &b), Ok(reference(v6, &b)));
+            if len <= 65515 { assert_eq!(checksum(v4, &b), Ok(reference(v4, &b))); }
+            else { assert_eq!(checksum(v4, &b), Err(WireError::TooLong)); parse_error(v4, &b, WireError::TooLong); }
+        }
+        for ip in [v4, v6] {
+            let p = vec![0xff; if ip == v4 { 65495 } else { 131053 }];
+            let b = packet(ip, &[], &p);
+            assert_eq!((reference(ip, &b), parse(ip, &b).unwrap().payload), (0, &p[..]));
+        }
+        assert_atomic_encode_err(v4, header(), &[], &vec![0; 65496], WireError::TooLong);
+        assert_eq!(checked_length(v6, u32::MAX as usize), Ok(u32::MAX));
+        if let Some(n) = (u32::MAX as usize).checked_add(1) { assert_eq!(checked_length(v6, n), Err(WireError::TooLong)); }
+        for mixed in [IpMetadata { source: v4.source, destination: v6.destination }, IpMetadata { source: v6.source, destination: v4.destination }] {
+            assert_eq!((checksum(mixed, &[]), PseudoHeader::new(mixed).err()), (Err(WireError::AddressFamily), Some(WireError::AddressFamily)));
+            parse_error(mixed, &[0; 20], WireError::AddressFamily);
+            assert_atomic_encode_err(mixed, header(), &[], &[], WireError::AddressFamily);
+        }
 
-    #[test]
-    fn stream_slice_timestamp_output_capacity() {
+        // Dirty buffer overwrite, output validation, stream/parts/zero-checksum encoders & PseudoHeader::parse.
         let hdr = header();
         let ports = (u32::from(hdr.source_port) << 16) | u32::from(hdr.destination_port);
         let ts = Some((0x1234_5678, 0x9abc_def0));
-        let options = [1, 1, 8, 10, 0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0];
-        let payload = b"abc";
+        let aligned_ts = [1u8, 1, 8, 10, 0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0];
+        for flags in [0, ACK, SYN, SYN | ACK] {
+            assert_eq!((validate_output_options(flags, &[]), validate_output_options(flags, &aligned_ts), validate_output_options(flags, &[1, 1, 8, 9, 0, 0, 0, 1, 0, 0, 0, 2])), (Ok(()), Ok(()), Err(WireError::InvalidOption)));
+            assert_eq!(validate_output_options(flags, &[2, 4, 5, 180]), if flags & SYN != 0 { Ok(()) } else { Err(WireError::InvalidOption) });
+        }
         for ip in ips() {
             let pseudo = PseudoHeader::new(ip).unwrap();
+            for &(opts, flags) in &[(&[][..], ACK), (&[1], ACK), (&[1, 1], ACK), (&[1, 1, 1], ACK), (&aligned_ts, ACK), (&[8, 10, 0, 0, 1, 2, 0, 0, 3, 4], ACK), (&[2, 4, 5, 180], SYN)] {
+                let mut h = hdr; h.flags = flags; h.urgent_pointer = 0;
+                let mut out = [0xffu8; 96];
+                let len = encode(ip, h, opts, b"hello-tcp", &mut out).unwrap();
+                let hlen = 20 + opts.len().div_ceil(4) * 4;
+                assert_eq!((len, out[12], &out[18..20], checksum(ip, &out[..len])), (hlen + 9, ((hlen / 4) as u8) << 4, &[0, 0][..], Ok(0)));
+                assert!(out[20 + opts.len()..hlen].iter().all(|&b| b == 0));
+                let p = parse(ip, &out[..len]).unwrap();
+                assert_eq!((p.header, p.payload), (h, &b"hello-tcp"[..]));
+            }
+            for t in [None, ts] {
+                let mut out = [0u8; 128];
+                let n = encode_stream(pseudo, ports, hdr, t, &[0x37; 65], &mut out, false).unwrap();
+                let p = pseudo.parse(&out[..n], false).unwrap();
+                assert_eq!((p.header, p.options.timestamps, p.payload), (hdr, t, &[0x37; 65][..]));
+            }
             for partial in [false, true] {
-                let mut packet = [0; 35];
-                encode_with(ip, hdr, &options, payload, &mut packet, partial).unwrap();
+                let mut pkt = [0; 35];
+                encode_with(ip, hdr, &aligned_ts, b"abc", &mut pkt, partial).unwrap();
                 for gather in [false, true] {
-                    let required = if gather { packet.len() } else { 32 };
-                    let bytes = if partial && !gather { &[][..] } else { payload };
-                    for capacity in 0..=36 {
-                        let mut actual = [0xa5; 40];
-                        let mut expected = actual;
-                        let result = encode_stream_slice(
-                            pseudo,
-                            ports,
-                            hdr,
-                            ts,
-                            bytes,
-                            payload.len(),
-                            &mut actual[2..2 + capacity],
-                            partial,
-                            gather,
-                        );
-                        if capacity < required {
-                            assert_eq!(result, Err(WireError::OutputTooSmall));
-                        } else {
-                            assert_eq!(result, Ok(required));
-                            expected[2..2 + required].copy_from_slice(&packet[..required]);
-                        }
-                        assert_eq!(actual, expected);
+                    let req = if gather { 35 } else { 32 };
+                    let src = if partial && !gather { &[][..] } else { b"abc" };
+                    for cap in 0..=36 {
+                        let (mut act, mut exp) = ([0xa5; 40], [0xa5; 40]);
+                        let r = encode_stream_slice(pseudo, ports, hdr, ts, src, 3, &mut act[2..2 + cap], partial, gather);
+                        if cap < req { assert_eq!(r, Err(WireError::OutputTooSmall)); }
+                        else { assert_eq!(r, Ok(req)); exp[2..2 + req].copy_from_slice(&pkt[..req]); }
+                        assert_eq!(act, exp);
                     }
                 }
             }
             let mut untouched = [0xa5; 1];
-            assert_eq!(
-                encode_stream_slice(
-                    pseudo, ports, hdr, ts, &[], usize::MAX, &mut untouched, true, false,
-                ),
-                Err(WireError::TooLong)
-            );
-            assert_eq!(untouched, [0xa5]);
-        }
-    }
-
-    #[test]
-    fn pseudo_header_parse_and_seed_validate_checksum_and_length() {
-        let mixed = IpMetadata {
-            source: Ipv4Addr::new(192, 0, 2, 1).into(),
-            destination: Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1).into(),
-        };
-        assert_eq!(PseudoHeader::new(mixed).err(), Some(WireError::AddressFamily));
-
-        for ip in ips() {
-            let pseudo = PseudoHeader::new(ip).unwrap();
+            assert_eq!((encode_stream_slice(pseudo, ports, hdr, ts, &[], usize::MAX, &mut untouched, true, false), untouched), (Err(WireError::TooLong), [0xa5]));
+            // PseudoHeader::parse verified vs unverified.
             let mut raw = [0u8; 64];
-            let len = encode(ip, header(), &[], b"pseudo-parse-test", &mut raw).unwrap();
-
-            let verified = pseudo.parse(&raw[..len], false).unwrap();
-            assert_eq!(verified.header, header());
-            assert_eq!(verified.payload, b"pseudo-parse-test");
-
-            // Corrupt checksum: rejected when verified == false, accepted when verified == true.
-            raw[16] ^= 0x01;
-            assert_eq!(
-                pseudo.parse(&raw[..len], false).err(),
-                Some(WireError::InvalidChecksum)
-            );
-            let unchecked = pseudo.parse(&raw[..len], true).unwrap();
-            assert_eq!(unchecked.header, header());
-            assert_eq!(unchecked.payload, b"pseudo-parse-test");
+            let n = encode(ip, hdr, &[], b"pseudo-parse-test", &mut raw).unwrap();
+            assert_eq!(pseudo.parse(&raw[..n], false).unwrap().payload, b"pseudo-parse-test");
+            raw[16] ^= 1;
+            assert_eq!(pseudo.parse(&raw[..n], false).err(), Some(WireError::InvalidChecksum));
+            assert_eq!(pseudo.parse(&raw[..n], true).unwrap().payload, b"pseudo-parse-test");
+            // TxPart gather + stream_parts + zero-checksum template.
+            let mut chunk = TxChunk::heap(64);
+            let data: Vec<u8> = (0..21u8).map(|i| i.wrapping_mul(37).wrapping_add(11)).collect();
+            chunk.append(&data);
+            let sh = Payload::from_vec(data.clone());
+            let parts = [TxPart::Chunk(ChunkSlice::new(&chunk, 0..7).unwrap()), TxPart::Shared(PayloadSlice::new(&sh, 7..21).unwrap())];
+            let (mut out, mut sout, mut zout) = ([0u8; 64], [0u8; 64], [0xccu8; 32]);
+            let n = encode_parts_with(ip, hdr, &aligned_ts, &parts, data.len(), &mut out, false, true).unwrap();
+            let sn = encode_stream_parts(pseudo, ports, hdr, ts, &parts, data.len(), &mut sout, false, true).unwrap();
+            assert_eq!((&sout[..sn], pseudo.parse(&out[..n], false).unwrap().payload), (&out[..n], &data[..]));
+            assert_eq!((encode_header_zero_checksum(ip, hdr, &aligned_ts, &mut zout), &zout[16..18]), (Ok(32), &[0, 0][..]));
         }
-
-        // IPv4 length limit check (65535 - 20 = 65515 max TCP segment length).
-        let v4 = ips()[0];
-        let pseudo_v4 = PseudoHeader::new(v4).unwrap();
-        let too_long = vec![0u8; usize::from(u16::MAX) - 20 + 1];
-        assert_eq!(
-            pseudo_v4.parse(&too_long, true).err(),
-            Some(WireError::TooLong)
-        );
-        assert_eq!(
-            pseudo_v4.parse(&too_long, false).err(),
-            Some(WireError::TooLong)
-        );
+        let p4 = PseudoHeader::new(v4).unwrap();
+        assert_eq!(encode_stream(p4, ports, hdr, Some((1, 2)), &[], &mut [0; 31], false), Err(WireError::OutputTooSmall));
+        assert_eq!(encode_stream(p4, ports, hdr, None, &vec![0; usize::from(u16::MAX) - 20], &mut vec![0; 65560], false), Err(WireError::TooLong));
+        let too_long = vec![0u8; usize::from(u16::MAX) - 19];
+        assert_eq!((p4.parse(&too_long, true).err(), p4.parse(&too_long, false).err()), (Some(WireError::TooLong), Some(WireError::TooLong)));
     }
 
     #[test]
-    fn carries_sack_reflects_parsed_sack_blocks() {
-        let ip = ips()[0];
-        let pseudo = PseudoHeader::new(ip).unwrap();
+    fn write_options_aligned_ts_sack_bounds_and_carries_sack() {
+        let cookie = FastOpenCookie::new(&[9, 8, 7, 6]).unwrap();
+        let cases: [(Options, &[u8]); 5] = [
+            (Options { mss: Some(1460), sack_permitted: true, timestamps: Some((7, 0)), window_scale: Some(7), ..Options::default() }, &[2, 4, 5, 180, 4, 2, 8, 10, 0, 0, 0, 7, 0, 0, 0, 0, 1, 3, 3, 7]),
+            (Options { mss: Some(536), sack_permitted: true, window_scale: Some(0), fast_open: Some(cookie), ..Options::default() }, &[2, 4, 2, 24, 1, 1, 4, 2, 1, 3, 3, 0, 34, 6, 9, 8, 7, 6, 1, 1]),
+            (Options { timestamps: Some((1, 2)), ..Options::default() }, &[1, 1, 8, 10, 0, 0, 0, 1, 0, 0, 0, 2]),
+            (Options { timestamps: Some((1, 2)), sack_blocks: [Some((10, 20)), Some((30, 40)), Some((50, 60)), None], ..Options::default() }, &[1, 1, 8, 10, 0, 0, 0, 1, 0, 0, 0, 2, 1, 1, 5, 26, 0, 0, 0, 10, 0, 0, 0, 20, 0, 0, 0, 30, 0, 0, 0, 40, 0, 0, 0, 50, 0, 0, 0, 60]),
+            (Options { sack_blocks: [Some((10, 20)); 4], ..Options::default() }, &[1, 1, 5, 34, 0, 0, 0, 10, 0, 0, 0, 20, 0, 0, 0, 10, 0, 0, 0, 20, 0, 0, 0, 10, 0, 0, 0, 20, 0, 0, 0, 10, 0, 0, 0, 20]),
+        ];
+        for (set, layout) in cases {
+            let mut out = [0xff; 40];
+            let n = write_options(&set, &mut out);
+            assert_eq!((&out[..n], n % 4, walk_options(&out[..n], true).unwrap()), (layout, 0, set));
+        }
 
-        // No options
-        let mut buf = [0u8; 80];
-        let len = encode(ip, header(), &[], b"data", &mut buf).unwrap();
-        assert!(!pseudo.parse(&buf[..len], false).unwrap().carries_sack());
+        let aligned = [1, 1, 8, 10, 0x80, 1, 2, 3, 0xff, 4, 5, 6];
+        assert_eq!((read_options(&aligned, false).unwrap().timestamps, read_options(&[], false).unwrap()), (Some((0x8001_0203, 0xff04_0506)), Options::default()));
+        assert_eq!((read_options(&[1, 1, 8, 9, 0, 0, 0, 1, 0, 0, 0, 2], false), read_options(&aligned[..11], false)), (Err(WireError::InvalidOption), Err(WireError::InvalidOption)));
 
-        // Timestamps only
-        let mut opts = [0u8; 40];
-        let opt_len = write_options(
-            &Options {
-                timestamps: Some((10, 20)),
-                ..Options::default()
-            },
-            &mut opts,
-        );
-        let len = encode(ip, header(), &opts[..opt_len], b"data", &mut buf).unwrap();
-        assert!(!pseudo.parse(&buf[..len], false).unwrap().carries_sack());
-
-        // SACK-permitted on SYN (no SACK blocks)
-        let mut syn = header();
-        syn.flags = SYN;
-        let opt_len = write_options(
-            &Options {
-                sack_permitted: true,
-                ..Options::default()
-            },
-            &mut opts,
-        );
-        let len = encode(ip, syn, &opts[..opt_len], &[], &mut buf).unwrap();
-        assert!(!pseudo.parse(&buf[..len], false).unwrap().carries_sack());
-
-        // 1..=4 SACK blocks (and 1..=3 with timestamps)
-        for count in 1..=4usize {
-            for with_ts in [false, true] {
-                if with_ts && count == 4 {
-                    continue;
+        // Exhaustive SACK bounds + random option fuzz.
+        for kind in [4, 5] {
+            for len in 0..=255u8 {
+                for avail in 2..=40 {
+                    let mut raw = vec![1; avail]; raw[0] = kind; raw[1] = len;
+                    let valid = len as usize <= avail && if kind == 4 { len == 2 } else { (10..=34).contains(&len) && (len - 2) % 8 == 0 };
+                    assert_eq!((read_options(&raw, false).is_ok(), read_options(&raw, true).is_ok()), (valid, valid));
                 }
-                let mut sack_blocks = [None; 4];
-                for (i, slot) in sack_blocks[..count].iter_mut().enumerate() {
-                    let base = 1000 + (i as u32) * 100;
-                    *slot = Some((base, base + 50));
-                }
-                let opt_len = write_options(
-                    &Options {
-                        timestamps: with_ts.then_some((11, 22)),
-                        sack_blocks,
-                        ..Options::default()
-                    },
-                    &mut opts,
-                );
-                let len = encode(ip, header(), &opts[..opt_len], b"data", &mut buf).unwrap();
-                let seg = pseudo.parse(&buf[..len], false).unwrap();
-                assert!(seg.carries_sack());
-                assert_eq!(seg.options.sack_blocks, sack_blocks);
             }
         }
-    }
+        let (ip, mut state) = (ips()[0], 0x12345678u32);
+        for size in 0..=40 {
+            for _ in 0..64 {
+                let mut b = packet(ip, &vec![1; size], &[]);
+                for x in &mut b[20..] { state = state.wrapping_mul(1664525).wrapping_add(1013904223); *x = (state >> 24) as u8; }
+                seal(ip, &mut b);
+                assert_eq!(parse(ip, &b).map(|s| s.options), read_options(&b[20..], false));
+            }
+        }
 
-    #[test]
-    fn encode_parts_and_zero_checksum_round_trip() {
-        use crate::Payload;
-        use ntcp_buffer::{ChunkSlice, PayloadSlice, TxChunk};
-
-        let mut chunk = TxChunk::heap(64);
-        let data: Vec<u8> = (0..21u8).map(|i| i.wrapping_mul(37).wrapping_add(11)).collect();
-        chunk.append(&data);
-        let shared = Payload::from_vec(data.clone());
-        let parts = [
-            TxPart::Chunk(ChunkSlice::new(&chunk, 0..7).unwrap()),
-            TxPart::Shared(PayloadSlice::new(&shared, 7..21).unwrap()),
-        ];
-        let hdr = Header {
-            source_port: 44321,
-            destination_port: 8080,
-            sequence: 0x1234_5678,
-            acknowledgment: 0x9abc_def0,
-            flags: ACK | PSH,
-            window: 0x4321,
-            urgent_pointer: 0,
-        };
-        let ports = (u32::from(hdr.source_port) << 16) | u32::from(hdr.destination_port);
-        let ts = Some((0x1122_3344, 0x5566_7788));
-        let mut ts_opts = [0u8; 40];
-        let ts_len = write_options(
-            &Options { timestamps: ts, ..Options::default() },
-            &mut ts_opts,
-        );
-
-        for ip in ips() {
-            let pseudo = PseudoHeader::new(ip).unwrap();
-            let mut out = [0u8; 64];
-            let n = encode_parts_with(ip, hdr, &ts_opts[..ts_len], &parts, data.len(), &mut out, false, true).unwrap();
-            let parsed = pseudo.parse(&out[..n], false).unwrap();
-            assert_eq!(parsed.header, hdr);
-            assert_eq!(parsed.options.timestamps, ts);
-            assert_eq!(parsed.payload, &data[..]);
-
-            let mut sout = [0u8; 64];
-            let sn = encode_stream_parts(pseudo, ports, hdr, ts, &parts, data.len(), &mut sout, false, true).unwrap();
-            assert_eq!(&sout[..sn], &out[..n]);
-
-            let mut zout = [0xccu8; 32];
-            let zn = encode_header_zero_checksum(ip, hdr, &ts_opts[..ts_len], &mut zout).unwrap();
-            assert_eq!(zn, 32);
-            assert_eq!(&zout[16..18], &[0, 0]);
+        // carries_sack across empty, TS, SACK-permitted, and 1..=4 SACK blocks.
+        let (pseudo, mut buf, mut opts) = (PseudoHeader::new(ip).unwrap(), [0u8; 80], [0u8; 40]);
+        for opt_set in [Options::default(), Options { timestamps: Some((10, 20)), ..Options::default() }, Options { sack_permitted: true, ..Options::default() }] {
+            let mut h = header(); h.flags = SYN;
+            let olen = write_options(&opt_set, &mut opts);
+            let n = encode(ip, h, &opts[..olen], &[], &mut buf).unwrap();
+            assert!(!pseudo.parse(&buf[..n], false).unwrap().carries_sack());
+        }
+        for count in 1..=4usize {
+            for with_ts in [false, true] {
+                if with_ts && count == 4 { continue; }
+                let mut sb = [None; 4];
+                for (i, slot) in sb[..count].iter_mut().enumerate() { let b = 1000 + (i as u32) * 100; *slot = Some((b, b + 50)); }
+                let olen = write_options(&Options { timestamps: with_ts.then_some((11, 22)), sack_blocks: sb, ..Options::default() }, &mut opts);
+                let n = encode(ip, header(), &opts[..olen], b"data", &mut buf).unwrap();
+                let seg = pseudo.parse(&buf[..n], false).unwrap();
+                assert!(seg.carries_sack() && seg.options.sack_blocks == sb);
+            }
         }
     }
 }

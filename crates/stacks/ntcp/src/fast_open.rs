@@ -6,50 +6,35 @@ use sha2::Sha256;
 use crate::{Error, Instant, wire::FastOpenCookie};
 use ntcp_path::LinkId;
 
-/// Authorization for delivering SYN data before the handshake completes.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum FastOpenEarlyDataPolicy {
-    /// Authenticate using the listener's configured cookie algorithm.
     #[default]
     RequireCookie,
-    /// Linux-compatible cookie bypass for explicitly protected applications.
-    /// The application supplies independent resource/amplification protection
-    /// and accepts ordinary Fast Open replay semantics (RFC7413 section7.3).
     ApplicationProtected,
 }
 
-/// Client authorization for sending application data in the first SYN.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum FastOpenClientPolicy {
-    /// Require a learned or explicitly supplied server cookie.
     #[default]
     RequireCookie,
-    /// The target service has independently agreed to protected early data.
-    /// Omit the FO option; SYN data admission is the same as with a cookie.
     ApplicationProtected,
 }
 
-/// Server cookie authentication policy. Selecting a policy does not enable TFO.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum FastOpenCookiePolicy {
-    /// Address-bound HMAC with current and previous epoch acceptance.
     #[default]
     HmacSha256,
-    /// Linux v5.3+ raw address encoding. Server admission separately enforces leases.
     #[cfg(feature = "tfo-linux-cookie")]
     LinuxSipHash24(LinuxSipHash24Key),
 }
 
-/// Raw Linux socket key bytes, not textual sysctl words.
 #[cfg(feature = "tfo-linux-cookie")]
 #[derive(Clone, PartialEq, Eq)]
 pub struct LinuxSipHash24Key([u8; 16]);
 
 #[cfg(feature = "tfo-linux-cookie")]
 impl LinuxSipHash24Key {
-    pub const fn new(bytes: [u8; 16]) -> Self {
-        Self(bytes)
-    }
+    pub const fn new(bytes: [u8; 16]) -> Self { Self(bytes) }
 
     pub fn from_slice(bytes: &[u8]) -> Result<Self, Error> {
         Ok(Self(bytes.try_into().map_err(|_| Error::InvalidArgument)?))
@@ -58,18 +43,10 @@ impl LinuxSipHash24Key {
     fn cookie(&self, local: IpAddr, remote: IpAddr) -> Option<FastOpenCookie> {
         use core::hash::Hasher;
         use siphasher::sip::SipHasher24;
-
-        // new_with_key interprets each raw 8-byte key half as little endian.
         let mut hash = SipHasher24::new_with_key(&self.0);
         match (remote, local) {
-            (IpAddr::V4(remote), IpAddr::V4(local)) => {
-                hash.write(&remote.octets());
-                hash.write(&local.octets());
-            }
-            (IpAddr::V6(remote), IpAddr::V6(local)) => {
-                hash.write(&remote.octets());
-                hash.write(&local.octets());
-            }
+            (IpAddr::V4(r), IpAddr::V4(l)) => { hash.write(&r.octets()); hash.write(&l.octets()); }
+            (IpAddr::V6(r), IpAddr::V6(l)) => { hash.write(&r.octets()); hash.write(&l.octets()); }
             _ => return None,
         }
         Some(FastOpenCookie::new(&hash.finish().to_le_bytes()).unwrap())
@@ -89,22 +66,12 @@ impl FastOpenCookiePolicy {
     }
 
     #[cfg(test)]
-    pub(crate) fn issue(
-        &self,
-        secret: &[u8; 32],
-        local: IpAddr,
-        remote: IpAddr,
-        epoch: u64,
-    ) -> Option<FastOpenCookie> {
+    pub(crate) fn issue(&self, secret: &[u8; 32], local: IpAddr, remote: IpAddr, epoch: u64) -> Option<FastOpenCookie> {
         self.issue_in(secret, local, remote, None, epoch)
     }
 
     //= https://www.rfc-editor.org/rfc/rfc7413#section-4.1.2
     //# - GetCookie(IP_Address): returns a (new) cookie.
-    // `zone` scopes link-local addresses. HMAC credentials authenticate it;
-    // the raw Linux encoding hashes only the two addresses and cannot
-    // separate zones, so it issues nothing for a scoped peer, which then
-    // uses ordinary TCP.
     pub(crate) fn issue_in(
         &self,
         secret: &[u8; 32],
@@ -120,8 +87,6 @@ impl FastOpenCookiePolicy {
         }
     }
 
-    // Raw codecs authenticate bytes only. ServerCookieContext enforces admission
-    // deadlines; accepting a raw vector at u64::MAX does not authorize a SYN.
     //= https://www.rfc-editor.org/rfc/rfc7413#section-4.1.2
     //= reason=Endpoint admission enforces finite HMAC current/previous epochs and LinuxSipHash24 key leases with absolute issue/accept deadlines, including delayed service, retiring keys and same-key no-renewal through the endpoint-owned identity registry across arbitrary key cycles, policy clearing, listener generations, cross-listener reuse and native pre-listen staging. Raw Linux validation intentionally ignores epoch, including u64::MAX, to preserve wire bytes; that raw codec result is not server acceptance. External raw keys are accepted only with their original lease in CLOCK_BOOTTIME microseconds of the boot socket.fast_open_key_boot_id names: another boot's lease, an expired lease or an external key without one is refused at configuration, a restarted process reinstalling the same key keeps the original deadlines, and setsockopt(TCP_FASTOPEN_KEY) selects only a configured key under its lease. HMAC keys are per-process secrets whose epochs derive from transport time.
     //# 5. The cookie expires after a certain amount of time. The reason for cookie expiration is detailed
@@ -154,66 +119,44 @@ impl FastOpenCookiePolicy {
             #[cfg(feature = "tfo-linux-cookie")]
             Self::LinuxSipHash24(key) => {
                 use subtle::ConstantTimeEq;
-                if cookie.as_bytes().len() != 8 || zone.is_some() {
-                    return false;
-                }
-                key.cookie(local, remote).is_some_and(|expected| {
-                    bool::from(expected.as_bytes().ct_eq(cookie.as_bytes()))
-                })
+                cookie.as_bytes().len() == 8
+                    && zone.is_none()
+                    && key.cookie(local, remote).is_some_and(|e| bool::from(e.as_bytes().ct_eq(cookie.as_bytes())))
             }
         }
     }
 
     #[cfg(test)]
-    pub(crate) fn valid(
-        &self,
-        secret: &[u8; 32],
-        local: IpAddr,
-        remote: IpAddr,
-        epoch: u64,
-        cookie: FastOpenCookie,
-    ) -> bool {
+    pub(crate) fn valid(&self, secret: &[u8; 32], local: IpAddr, remote: IpAddr, epoch: u64, cookie: FastOpenCookie) -> bool {
         self.valid_in(secret, local, remote, None, epoch, cookie)
     }
 }
 
-/// Credential duration in microseconds, independent of the caller's tick unit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FastOpenCookieLifetime(u64);
 
 impl Default for FastOpenCookieLifetime {
-    fn default() -> Self {
-        Self(LIFETIME_US)
-    }
+    fn default() -> Self { Self(LIFETIME_US) }
 }
 
 impl FastOpenCookieLifetime {
     pub fn from_micros(us: u64) -> Result<Self, Error> {
-        // Both supported timebases must represent two HMAC epochs exactly.
         if us == 0 || us.checked_mul(2000).is_none() {
             return Err(Error::InvalidArgument);
         }
         Ok(Self(us))
     }
 
-    pub fn as_micros(self) -> u64 {
-        self.0
-    }
+    pub fn as_micros(self) -> u64 { self.0 }
 
     pub(crate) fn ticks(self, timebase: crate::CallerTimebase) -> Result<u64, Error> {
         if !timebase.valid() {
             return Err(Error::InvalidArgument);
         }
-        self.0
-            .checked_mul(timebase.units_per_second / 1_000_000)
-            .ok_or(Error::InvalidArgument)
+        self.0.checked_mul(timebase.units_per_second / 1_000_000).ok_or(Error::InvalidArgument)
     }
 }
 
-/// Absolute deadlines in the endpoint's caller timebase. The embedding must
-/// preserve these deadlines across reinstall/restart using a trusted clock
-/// mapping, or supply fresh key material. Raw cookies carry no installation ID.
-/// Issuance is [not_before, issue_until); acceptance is [not_before, accept_until).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FastOpenKeyLease {
     pub not_before: Instant,
@@ -244,22 +187,14 @@ impl FastOpenKeyLease {
         let ticks = lifetime.ticks(timebase)?;
         let issue_until = now.checked_add(ticks).ok_or(Error::InvalidArgument)?;
         let accept_until = if retiring {
-            issue_until
-                .checked_add(ticks)
-                .ok_or(Error::InvalidArgument)?
+            issue_until.checked_add(ticks).ok_or(Error::InvalidArgument)?
         } else {
             issue_until
         };
-        Ok(Self {
-            not_before: now,
-            issue_until,
-            accept_until,
-            units_per_second: timebase.units_per_second,
-        })
+        Ok(Self { not_before: now, issue_until, accept_until, units_per_second: timebase.units_per_second })
     }
 }
 
-/// Actual server key material. Linux bytes are never interpreted as a seed.
 #[derive(Clone)]
 pub enum FastOpenServerKey {
     HmacSha256([u8; 32]),
@@ -302,15 +237,9 @@ impl FastOpenServerKey {
         let mut hash = Sha256::new();
         hash.update(b"ntcp credential identity\0");
         match self {
-            Self::HmacSha256(key) => {
-                hash.update(b"hmac-sha256\0");
-                hash.update(key);
-            }
+            Self::HmacSha256(k) => { hash.update(b"hmac-sha256\0"); hash.update(k); }
             #[cfg(feature = "tfo-linux-cookie")]
-            Self::LinuxSipHash24(key) => {
-                hash.update(b"linux-siphash24\0");
-                hash.update(key.0);
-            }
+            Self::LinuxSipHash24(k) => { hash.update(b"linux-siphash24\0"); hash.update(k.0); }
         }
         hash.finalize().into()
     }
@@ -319,13 +248,11 @@ impl FastOpenServerKey {
         match self {
             Self::HmacSha256(secret) => secret,
             #[cfg(feature = "tfo-linux-cookie")]
-            Self::LinuxSipHash24(_) => &[0; 32], // Unused by the raw codec.
+            Self::LinuxSipHash24(_) => &[0; 32],
         }
     }
 }
 
-// Only selection contexts retain accepting material. Registry identities rely on
-// SHA-256 collision resistance, with codec domain separation; they are not keys.
 #[derive(Clone, Copy)]
 pub(crate) struct CredentialRecord {
     fingerprint: [u8; 32],
@@ -337,13 +264,11 @@ pub(crate) struct CredentialRecord {
 impl CredentialRecord {
     fn accepts(&self, now: Instant) -> bool {
         now >= self.registered_at
-            && self
-                .lease
-                .is_none_or(|lease| now >= lease.not_before && now < lease.accept_until)
+            && self.lease.is_none_or(|l| now >= l.not_before && now < l.accept_until)
     }
 
     fn issues(&self, now: Instant) -> bool {
-        self.accepts(now) && self.lease.is_none_or(|lease| now < lease.issue_until)
+        self.accepts(now) && self.lease.is_none_or(|l| now < l.issue_until)
     }
 
     fn constrain(&mut self, lease: FastOpenKeyLease) {
@@ -359,9 +284,6 @@ impl CredentialRecord {
     }
 }
 
-// Endpoint authority, independent of policy selection and listener generations.
-// The constructor credential is inline. Additional records never disappear;
-// administrative registration alone grows this storage, charged to buffer_bytes.
 pub(crate) struct CredentialRegistry {
     initial: CredentialRecord,
     records: Vec<CredentialRecord>,
@@ -380,40 +302,27 @@ impl CredentialRegistry {
         }
     }
 
-    pub fn len(&self) -> usize {
-        1 + self.records.len()
-    }
+    pub fn len(&self) -> usize { 1 + self.records.len() }
 
     pub fn allocation_bytes(&self) -> usize {
         self.records.capacity() * core::mem::size_of::<CredentialRecord>()
     }
 
     #[cfg(test)]
-    pub fn constraints(
-        &self,
-        key: &FastOpenServerKey,
-    ) -> Option<(u64, Instant, Option<FastOpenKeyLease>)> {
-        let fingerprint = key.fingerprint();
+    pub fn constraints(&self, key: &FastOpenServerKey) -> Option<(u64, Instant, Option<FastOpenKeyLease>)> {
+        let fp = key.fingerprint();
         core::iter::once(&self.initial)
             .chain(self.records.iter())
-            .find(|record| record.fingerprint == fingerprint)
-            .map(|record| (record.epoch_ticks, record.registered_at, record.lease))
+            .find(|r| r.fingerprint == fp)
+            .map(|r| (r.epoch_ticks, r.registered_at, r.lease))
     }
 
     fn get(&self, id: usize) -> &CredentialRecord {
-        if id == 0 {
-            &self.initial
-        } else {
-            &self.records[id - 1]
-        }
+        if id == 0 { &self.initial } else { &self.records[id - 1] }
     }
 
     fn get_mut(&mut self, id: usize) -> &mut CredentialRecord {
-        if id == 0 {
-            &mut self.initial
-        } else {
-            &mut self.records[id - 1]
-        }
+        if id == 0 { &mut self.initial } else { &mut self.records[id - 1] }
     }
 
     pub fn register(
@@ -432,7 +341,7 @@ impl CredentialRegistry {
         let fingerprint = key.fingerprint();
         if let Some(id) = core::iter::once(&self.initial)
             .chain(self.records.iter())
-            .position(|record| record.fingerprint == fingerprint)
+            .position(|r| r.fingerprint == fingerprint)
         {
             if let Some(lease) = lease {
                 self.get_mut(id).constrain(lease);
@@ -440,53 +349,41 @@ impl CredentialRegistry {
             return Ok(id);
         }
         let lease = match (lease, key) {
-            (Some(lease), _) => Some(lease),
+            (Some(l), _) => Some(l),
             (None, FastOpenServerKey::HmacSha256(_)) => None,
             #[cfg(feature = "tfo-linux-cookie")]
-            (None, FastOpenServerKey::LinuxSipHash24(_)) => Some(FastOpenKeyLease::for_lifetime(
-                now, lifetime, timebase, false,
-            )?),
+            (None, FastOpenServerKey::LinuxSipHash24(_)) => {
+                Some(FastOpenKeyLease::for_lifetime(now, lifetime, timebase, false)?)
+            }
         };
         if self.records.len() == self.records.capacity() {
-            // Stage bounded growth before touching canonical facts. Include both
-            // old and new allocations in the peak budget; allocator failure is
-            // atomic even when other listeners use the same registry.
-            let capacity = self.records.len().checked_add(1).ok_or(Error::NoMemory)?;
-            capacity
-                .checked_mul(core::mem::size_of::<CredentialRecord>())
-                .filter(|bytes| *bytes <= room)
+            let cap = self.records.len().checked_add(1).ok_or(Error::NoMemory)?;
+            cap.checked_mul(core::mem::size_of::<CredentialRecord>())
+                .filter(|&b| b <= room)
                 .ok_or(Error::NoMemory)?;
             let mut staged = Vec::new();
-            staged
-                .try_reserve_exact(capacity)
-                .map_err(|_| Error::NoMemory)?;
+            staged.try_reserve_exact(cap).map_err(|_| Error::NoMemory)?;
             if staged.capacity() * core::mem::size_of::<CredentialRecord>() > room {
                 return Err(Error::NoMemory);
             }
             staged.extend_from_slice(&self.records);
             self.records = staged;
         }
-        self.records.push(CredentialRecord {
-            fingerprint,
-            epoch_ticks,
-            registered_at: now,
-            lease,
-        });
+        self.records.push(CredentialRecord { fingerprint, epoch_ticks, registered_at: now, lease });
         Ok(self.records.len())
     }
 
     fn retire(&mut self, id: usize, now: Instant, timebase: crate::CallerTimebase) {
-        let record = self.get_mut(id);
-        if record.lease.is_none() {
-            // Last-issued epoch remains valid through its original next epoch.
-            let deadline = (now / record.epoch_ticks)
+        let r = self.get_mut(id);
+        if r.lease.is_none() {
+            let accept_until = (now / r.epoch_ticks)
                 .checked_add(2)
-                .and_then(|epoch| epoch.checked_mul(record.epoch_ticks))
+                .and_then(|e| e.checked_mul(r.epoch_ticks))
                 .unwrap_or(now);
-            record.constrain(FastOpenKeyLease {
-                not_before: record.registered_at,
+            r.constrain(FastOpenKeyLease {
+                not_before: r.registered_at,
                 issue_until: now,
-                accept_until: deadline,
+                accept_until,
                 units_per_second: timebase.units_per_second,
             });
         }
@@ -509,21 +406,11 @@ impl Credential {
         zone: Option<LinkId>,
         cookie: FastOpenCookie,
     ) -> bool {
-        let record = registry.get(self.id);
-        record.accepts(now)
-            && self.key.policy().valid_in(
-                self.key.secret(),
-                local,
-                remote,
-                zone,
-                now / record.epoch_ticks,
-                cookie,
-            )
+        let r = registry.get(self.id);
+        r.accepts(now) && self.key.policy().valid_in(self.key.secret(), local, remote, zone, now / r.epoch_ticks, cookie)
     }
 }
 
-// At most current + one retiring accepting credential per selection. Timing is
-// always queried from the endpoint authority, never copied with a selection.
 #[derive(Clone)]
 pub(crate) struct ServerCookieContext {
     current: Credential,
@@ -534,17 +421,10 @@ pub(crate) struct ServerCookieContext {
 
 impl ServerCookieContext {
     pub fn new(key: FastOpenServerKey) -> Self {
-        Self {
-            current: Credential { key, id: 0 },
-            retiring: None,
-            lifetime: Default::default(),
-            error: None,
-        }
+        Self { current: Credential { key, id: 0 }, retiring: None, lifetime: Default::default(), error: None }
     }
 
-    pub fn policy(&self) -> FastOpenCookiePolicy {
-        self.current.key.policy()
-    }
+    pub fn policy(&self) -> FastOpenCookiePolicy { self.current.key.policy() }
 
     pub fn replace(&mut self, key: FastOpenServerKey, id: usize) {
         if !self.current.key.same(&key) {
@@ -606,14 +486,7 @@ impl ServerCookieContext {
     }
 
     #[cfg(test)]
-    pub fn valid(
-        &self,
-        registry: &CredentialRegistry,
-        now: Instant,
-        local: IpAddr,
-        remote: IpAddr,
-        cookie: FastOpenCookie,
-    ) -> bool {
+    pub fn valid(&self, registry: &CredentialRegistry, now: Instant, local: IpAddr, remote: IpAddr, cookie: FastOpenCookie) -> bool {
         self.valid_in(registry, now, local, remote, None, cookie)
     }
 
@@ -630,20 +503,11 @@ impl ServerCookieContext {
         let _scope = crate::endpoint::mac_cost_tests::Scope::new(0);
         self.error.is_none()
             && (self.current.valid(registry, now, local, remote, zone, cookie)
-                | self
-                    .retiring
-                    .as_ref()
-                    .is_some_and(|old| old.valid(registry, now, local, remote, zone, cookie)))
+                | self.retiring.as_ref().is_some_and(|o| o.valid(registry, now, local, remote, zone, cookie)))
     }
 
     #[cfg(test)]
-    pub fn issue(
-        &self,
-        registry: &CredentialRegistry,
-        now: Instant,
-        local: IpAddr,
-        remote: IpAddr,
-    ) -> Option<FastOpenCookie> {
+    pub fn issue(&self, registry: &CredentialRegistry, now: Instant, local: IpAddr, remote: IpAddr) -> Option<FastOpenCookie> {
         self.issue_in(registry, now, local, remote, None)
     }
 
@@ -657,17 +521,11 @@ impl ServerCookieContext {
     ) -> Option<FastOpenCookie> {
         #[cfg(all(test, feature = "tfo-linux-cookie"))]
         let _scope = crate::endpoint::mac_cost_tests::Scope::new(1);
-        let record = registry.get(self.current.id);
-        if self.error.is_some() || !record.issues(now) {
+        let r = registry.get(self.current.id);
+        if self.error.is_some() || !r.issues(now) {
             return None;
         }
-        self.current.key.policy().issue_in(
-            self.current.key.secret(),
-            local,
-            remote,
-            zone,
-            now / record.epoch_ticks,
-        )
+        self.current.key.policy().issue_in(self.current.key.secret(), local, remote, zone, now / r.epoch_ticks)
     }
 }
 
@@ -686,8 +544,6 @@ pub(crate) struct CachedPeer {
     mss: Option<(u16, Instant)>,
     local: IpAddr,
     remote: IpAddr,
-    // The link scoping link-local addresses: the same pair on two links
-    // names two servers.
     zone: Option<LinkId>,
     learned: Instant,
 }
@@ -704,9 +560,7 @@ impl FastOpen {
 
     pub fn new() -> Result<Self, Error> {
         let mut entries = Vec::new();
-        entries
-            .try_reserve_exact(CAPACITY)
-            .map_err(|_| Error::NoMemory)?;
+        entries.try_reserve_exact(CAPACITY).map_err(|_| Error::NoMemory)?;
         Ok(Self { entries, next: 0 })
     }
 
@@ -716,24 +570,11 @@ impl FastOpen {
     }
 
     #[cfg(test)]
-    pub fn get(
-        &self,
-        now: Instant,
-        lifetime: u64,
-        local: IpAddr,
-        remote: IpAddr,
-    ) -> Option<CachedCookie> {
+    pub fn get(&self, now: Instant, lifetime: u64, local: IpAddr, remote: IpAddr) -> Option<CachedCookie> {
         self.get_in(now, lifetime, local, remote, None)
     }
 
-    pub fn get_in(
-        &self,
-        now: Instant,
-        lifetime: u64,
-        local: IpAddr,
-        remote: IpAddr,
-        zone: Option<LinkId>,
-    ) -> Option<CachedCookie> {
+    pub fn get_in(&self, now: Instant, lifetime: u64, local: IpAddr, remote: IpAddr, zone: Option<LinkId>) -> Option<CachedCookie> {
         let peer = self.peer(now, lifetime, local, remote, zone)?;
         let (cookie, learned) = peer.credential?;
         (now >= learned && now - learned < lifetime).then_some(CachedCookie {
@@ -742,66 +583,28 @@ impl FastOpen {
         })
     }
 
-    fn peer(
-        &self,
-        now: Instant,
-        lifetime: u64,
-        local: IpAddr,
-        remote: IpAddr,
-        zone: Option<LinkId>,
-    ) -> Option<&CachedPeer> {
+    fn peer(&self, now: Instant, lifetime: u64, local: IpAddr, remote: IpAddr, zone: Option<LinkId>) -> Option<&CachedPeer> {
         self.entries.iter().find(|e| {
-            e.local == local
-                && e.remote == remote
-                && e.zone == zone
-                && now >= e.learned
-                && now - e.learned < lifetime
+            e.local == local && e.remote == remote && e.zone == zone && now >= e.learned && now - e.learned < lifetime
         })
     }
 
-    pub fn peer_mss(
-        &self,
-        now: Instant,
-        lifetime: u64,
-        local: IpAddr,
-        remote: IpAddr,
-        zone: Option<LinkId>,
-    ) -> Option<u16> {
+    pub fn peer_mss(&self, now: Instant, lifetime: u64, local: IpAddr, remote: IpAddr, zone: Option<LinkId>) -> Option<u16> {
         let (mss, learned) = self.peer(now, lifetime, local, remote, zone)?.mss?;
         (now >= learned && now - learned < lifetime).then_some(mss)
     }
 
-    // Validated MSS observations have their own age. They neither create a
-    // credential nor refresh a credential's lifetime.
-    pub fn update_mss(
-        &mut self,
-        now: Instant,
-        local: IpAddr,
-        remote: IpAddr,
-        zone: Option<LinkId>,
-        mss: u16,
-    ) {
+    pub fn update_mss(&mut self, now: Instant, local: IpAddr, remote: IpAddr, zone: Option<LinkId>, mss: u16) {
         if mss == 0 {
             return;
         }
-        if let Some(entry) = self
-            .entries
-            .iter_mut()
-            .find(|e| e.local == local && e.remote == remote && e.zone == zone)
-        {
-            if now >= entry.learned {
-                entry.mss = Some((mss, now));
-                entry.learned = now;
+        if let Some(e) = self.entries.iter_mut().find(|e| e.local == local && e.remote == remote && e.zone == zone) {
+            if now >= e.learned {
+                e.mss = Some((mss, now));
+                e.learned = now;
             }
         } else {
-            self.insert_peer(CachedPeer {
-                credential: None,
-                mss: Some((mss, now)),
-                local,
-                remote,
-                zone,
-                learned: now,
-            });
+            self.insert_peer(CachedPeer { credential: None, mss: Some((mss, now)), local, remote, zone, learned: now });
         }
     }
 
@@ -827,29 +630,20 @@ impl FastOpen {
         cookie: FastOpenCookie,
         mss: Option<u16>,
     ) {
-        // Empty wire options do not by themselves establish a server agreement
-        // for a zero cookie. That authorization must be supplied explicitly.
         if cookie.as_bytes().is_empty() || mss == Some(0) {
             return;
         }
         let peer = CachedPeer {
             credential: Some((cookie, now)),
-            mss: mss.map(|mss| (mss, now)),
+            mss: mss.map(|m| (m, now)),
             local,
             remote,
             zone,
             learned: now,
         };
-        if let Some(old) = self
-            .entries
-            .iter_mut()
-            .find(|e| e.local == local && e.remote == remote && e.zone == zone)
-        {
+        if let Some(old) = self.entries.iter_mut().find(|e| e.local == local && e.remote == remote && e.zone == zone) {
             if now >= old.learned {
-                // Cookie-only replies must neither invent an MSS nor renew
-                // the age of an earlier advertised MSS.
-                let mss = peer.mss.or(old.mss);
-                *old = CachedPeer { mss, ..peer };
+                *old = CachedPeer { mss: peer.mss.or(old.mss), ..peer };
             }
         } else {
             self.insert_peer(peer);
@@ -857,38 +651,18 @@ impl FastOpen {
     }
 
     #[cfg(test)]
-    pub fn learn(
-        &mut self,
-        now: Instant,
-        local: IpAddr,
-        remote: IpAddr,
-        cookie: FastOpenCookie,
-        mss: Option<u16>,
-    ) {
+    pub fn learn(&mut self, now: Instant, local: IpAddr, remote: IpAddr, cookie: FastOpenCookie, mss: Option<u16>) {
         self.learn_in(now, local, remote, None, cookie, mss)
     }
 }
 
-// A scoped identity appends its complete link identity after the
-// addresses, so unscoped cookies keep their exact bytes.
-fn address_mac(
-    secret: &[u8; 32],
-    local: IpAddr,
-    remote: IpAddr,
-    zone: Option<LinkId>,
-) -> Hmac<Sha256> {
+fn address_mac(secret: &[u8; 32], local: IpAddr, remote: IpAddr, zone: Option<LinkId>) -> Hmac<Sha256> {
     let mut mac = Hmac::<Sha256>::new_from_slice(secret).expect("HMAC accepts a 32-byte key");
     mac.update(b"ntcp fast open cookie\0");
     for address in [local, remote] {
         match address {
-            IpAddr::V4(ip) => {
-                mac.update(&[4]);
-                mac.update(&ip.octets());
-            }
-            IpAddr::V6(ip) => {
-                mac.update(&[6]);
-                mac.update(&ip.octets());
-            }
+            IpAddr::V4(ip) => { mac.update(&[4]); mac.update(&ip.octets()); }
+            IpAddr::V6(ip) => { mac.update(&[6]); mac.update(&ip.octets()); }
         }
     }
     if let Some(zone) = zone {
@@ -898,37 +672,15 @@ fn address_mac(
     mac
 }
 
-fn mac(
-    secret: &[u8; 32],
-    local: IpAddr,
-    remote: IpAddr,
-    zone: Option<LinkId>,
-    epoch: u64,
-) -> Hmac<Sha256> {
-    let mut mac = address_mac(secret, local, remote, zone);
-    mac.update(&epoch.to_be_bytes());
-    mac
-}
-
 #[cfg(test)]
-pub(crate) fn issue(
-    secret: &[u8; 32],
-    local: IpAddr,
-    remote: IpAddr,
-    epoch: u64,
-) -> FastOpenCookie {
+pub(crate) fn issue(secret: &[u8; 32], local: IpAddr, remote: IpAddr, epoch: u64) -> FastOpenCookie {
     issue_in(secret, local, remote, None, epoch)
 }
 
-pub(crate) fn issue_in(
-    secret: &[u8; 32],
-    local: IpAddr,
-    remote: IpAddr,
-    zone: Option<LinkId>,
-    epoch: u64,
-) -> FastOpenCookie {
-    FastOpenCookie::new(&mac(secret, local, remote, zone, epoch).finalize().into_bytes()[..8])
-        .unwrap()
+pub(crate) fn issue_in(secret: &[u8; 32], local: IpAddr, remote: IpAddr, zone: Option<LinkId>, epoch: u64) -> FastOpenCookie {
+    let mut m = address_mac(secret, local, remote, zone);
+    m.update(&epoch.to_be_bytes());
+    FastOpenCookie::new(&m.finalize().into_bytes()[..8]).unwrap()
 }
 
 //= https://www.rfc-editor.org/rfc/rfc7413#section-4.1.2
@@ -945,37 +697,24 @@ pub(crate) fn valid_in(
     if cookie.as_bytes().len() != 8 {
         return false;
     }
-    // Both epochs authenticate the same key/domain/address prefix. Prepare it
-    // once per verification to avoid repeated key setup and serialization on
-    // every SYN. Only bounded stack state is cloned; no credential/cache state
-    // or allocation is added, and each epoch retains a complete MAC comparison.
     let base = address_mac(secret, local, remote, zone);
-    let mut current_mac = base.clone();
-    current_mac.update(&epoch.to_be_bytes());
-    let mut previous_mac = base;
-    previous_mac.update(&epoch.saturating_sub(1).to_be_bytes());
-    // Both comparisons use the crypto crate's constant-time truncated verifier.
-    let current = current_mac.verify_truncated_left(cookie.as_bytes()).is_ok();
-    let previous = previous_mac
-        .verify_truncated_left(cookie.as_bytes())
-        .is_ok();
-    current | previous
+    let (mut cur, mut prev) = (base.clone(), base);
+    cur.update(&epoch.to_be_bytes());
+    prev.update(&epoch.saturating_sub(1).to_be_bytes());
+    cur.verify_truncated_left(cookie.as_bytes()).is_ok()
+        | prev.verify_truncated_left(cookie.as_bytes()).is_ok()
 }
 
 #[cfg(test)]
-pub(crate) fn valid(
-    secret: &[u8; 32],
-    local: IpAddr,
-    remote: IpAddr,
-    epoch: u64,
-    cookie: FastOpenCookie,
-) -> bool {
+pub(crate) fn valid(secret: &[u8; 32], local: IpAddr, remote: IpAddr, epoch: u64, cookie: FastOpenCookie) -> bool {
     valid_in(secret, local, remote, None, epoch, cookie)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn ip(s: &str) -> IpAddr { s.parse().unwrap() }
 
     //= https://www.rfc-editor.org/rfc/rfc7413#section-4.1.3
     //= type=test
@@ -984,230 +723,128 @@ mod tests {
     //# most one (most recently received) cookie per client and server IP address pair.
     #[test]
     fn mss_only_update_preserves_credential_age_and_address_scope() {
-        for (local, remote, other) in [
-            ("192.0.2.1", "192.0.2.2", "192.0.2.3"),
-            ("2001:db8::1", "2001:db8::2", "2001:db8::3"),
-        ] {
-            let local = local.parse().unwrap();
-            let remote = remote.parse().unwrap();
-            let other = other.parse().unwrap();
-            let cookie = FastOpenCookie::new(&[0; 4]).unwrap();
-            let replacement = FastOpenCookie::new(&[2; 16]).unwrap();
-            let mut cache = FastOpen::new().unwrap();
-            cache.update_mss(9, local, remote, None, 940);
-            assert_eq!(cache.peer_mss(9, 100, local, remote, None), Some(940));
-            assert!(cache.get(9, 100, local, remote).is_none());
-            cache.learn(10, local, remote, cookie, Some(1460));
-            cache.learn(10, other, remote, cookie, Some(1220));
-            cache.learn(10, local, other, cookie, Some(536));
-            cache.update_mss(109, local, remote, None, 940);
-            let entry = cache.get(109, 100, local, remote).unwrap();
-            assert_eq!(entry.mss, Some(940));
-            assert_eq!(entry.cookie, cookie);
-            assert!(cache.get(110, 100, local, remote).is_none());
-            assert_eq!(cache.peer_mss(110, 100, local, remote, None), Some(940));
-            // Later observations update MSS while the credential stays expired.
-            cache.update_mss(111, local, remote, None, 1000);
-            assert!(cache.get(111, 100, local, remote).is_none());
-            assert_eq!(cache.peer_mss(111, 100, local, remote, None), Some(1000));
-            assert_eq!(cache.get(109, 100, other, remote).unwrap().mss, Some(1220));
-            assert_eq!(cache.get(109, 100, local, other).unwrap().mss, Some(536));
-            assert_eq!(cache.next, 0);
-            assert_eq!(cache.entries.len(), 3);
-            cache.learn(112, local, remote, replacement, Some(1000));
-            assert_eq!(
-                cache.get(211, 100, local, remote).unwrap().cookie,
-                replacement
-            );
-            assert!(cache.get(212, 100, local, remote).is_none());
-            assert_eq!(cache.peer_mss(212, 100, local, remote, None), None);
-            // Older observations and empty wire options cannot install a key.
-            cache.update_mss(1, local, remote, None, 400);
-            assert!(cache.get(212, 100, local, remote).is_none());
-            cache.learn(213, local, remote, FastOpenCookie::request(), Some(1000));
-            assert!(cache.get(213, 100, local, remote).is_none());
-            let mut cache = FastOpen::new().unwrap();
-            cache.learn(u64::MAX - 10, local, remote, cookie, Some(1460));
-            cache.update_mss(u64::MAX, local, remote, None, 940);
-            assert!(cache.get(u64::MAX, 10, local, remote).is_none());
-            assert_eq!(cache.peer_mss(u64::MAX, 10, local, remote, None), Some(940));
+        let (cookie, repl) = (FastOpenCookie::new(&[0; 4]).unwrap(), FastOpenCookie::new(&[2; 16]).unwrap());
+        for (l, r, o) in [("192.0.2.1", "192.0.2.2", "192.0.2.3"), ("2001:db8::1", "2001:db8::2", "2001:db8::3")] {
+            let (l, r, o) = (ip(l), ip(r), ip(o));
+            let mut c = FastOpen::new().unwrap();
+            c.update_mss(9, l, r, None, 940);
+            assert_eq!((c.peer_mss(9, 100, l, r, None), c.get(9, 100, l, r).is_none()), (Some(940), true));
+            c.learn(10, l, r, cookie, Some(1460));
+            c.learn(10, o, r, cookie, Some(1220));
+            c.learn(10, l, o, cookie, Some(536));
+            c.update_mss(109, l, r, None, 940);
+            let e = c.get(109, 100, l, r).unwrap();
+            assert_eq!((e.cookie, e.mss), (cookie, Some(940)));
+            assert!(c.get(110, 100, l, r).is_none());
+            assert_eq!(c.peer_mss(110, 100, l, r, None), Some(940));
+            c.update_mss(111, l, r, None, 1000);
+            assert!(c.get(111, 100, l, r).is_none());
+            assert_eq!((c.peer_mss(111, 100, l, r, None), c.get(109, 100, o, r).unwrap().mss, c.get(109, 100, l, o).unwrap().mss), (Some(1000), Some(1220), Some(536)));
+            assert_eq!((c.next, c.entries.len()), (0, 3));
+            c.learn(112, l, r, repl, Some(1000));
+            assert_eq!(c.get(211, 100, l, r).unwrap().cookie, repl);
+            assert!(c.get(212, 100, l, r).is_none() && c.peer_mss(212, 100, l, r, None).is_none());
+            c.update_mss(1, l, r, None, 400);
+            c.learn(213, l, r, FastOpenCookie::request(), Some(1000));
+            assert!(c.get(212, 100, l, r).is_none() && c.get(213, 100, l, r).is_none());
+            let mut c = FastOpen::new().unwrap();
+            c.learn(u64::MAX - 10, l, r, cookie, Some(1460));
+            c.update_mss(u64::MAX, l, r, None, 940);
+            assert!(c.get(u64::MAX, 10, l, r).is_none());
+            assert_eq!(c.peer_mss(u64::MAX, 10, l, r, None), Some(940));
         }
     }
 
-    // A link-local address pair on one link and the same pair on another
-    // (or unscoped) are different peers: neither the cookie nor the MSS
-    // observation of one is visible to the other.
     #[test]
-    fn client_cache_entries_are_scoped_by_zone() {
-        let local = "fe80::1".parse().unwrap();
-        let remote: IpAddr = "fe80::2".parse().unwrap();
+    fn zone_scoping_cookie_only_learning_eviction_and_clear() {
+        let (l, r) = (ip("fe80::1"), ip("fe80::2"));
         let [first, second, recycled] = crate::fast_open_policy_tests::zones();
-        let cookie = FastOpenCookie::new(&[5; 8]).unwrap();
+        let (c5, c7, c8) = (FastOpenCookie::new(&[5; 8]).unwrap(), FastOpenCookie::new(&[7; 8]).unwrap(), FastOpenCookie::new(&[8; 8]).unwrap());
         let mut cache = FastOpen::new().unwrap();
-        cache.update_mss(1, local, remote, Some(first), 940);
-        cache.learn_in(2, local, remote, Some(second), cookie, None);
-        assert_eq!(
-            cache.peer_mss(3, 100, local, remote, Some(first)),
-            Some(940)
-        );
-        assert!(cache.get_in(3, 100, local, remote, Some(first)).is_none());
-        for zone in [Some(second), Some(recycled), None] {
-            assert_eq!(cache.peer_mss(3, 100, local, remote, zone), None);
+        cache.update_mss(1, l, r, Some(first), 940);
+        cache.learn_in(2, l, r, Some(second), c5, None);
+        assert_eq!(cache.peer_mss(3, 100, l, r, Some(first)), Some(940));
+        assert!(cache.get_in(3, 100, l, r, Some(first)).is_none());
+        for z in [Some(second), Some(recycled), None] {
+            assert_eq!(cache.peer_mss(3, 100, l, r, z), None);
         }
-        let entry = cache.get_in(3, 100, local, remote, Some(second)).unwrap();
-        assert_eq!((entry.cookie, entry.mss), (cookie, None));
-        for zone in [Some(first), Some(recycled), None] {
-            assert!(cache.get_in(3, 100, local, remote, zone).is_none());
+        let e = cache.get_in(3, 100, l, r, Some(second)).unwrap();
+        assert_eq!((e.cookie, e.mss), (c5, None));
+        for z in [Some(first), Some(recycled), None] {
+            assert!(cache.get_in(3, 100, l, r, z).is_none());
         }
+
+        // Cookie-only learning preserves absent/aging MSS.
+        let (l, r) = (ip("2001:db8::1"), ip("2001:db8::2"));
+        let mut cache = FastOpen::new().unwrap();
+        cache.learn(1, l, r, c7, None);
+        assert_eq!((cache.get(1, 100, l, r).unwrap().cookie, cache.get(1, 100, l, r).unwrap().mss, cache.peer_mss(1, 100, l, r, None)), (c7, None, None));
+        cache.update_mss(2, l, r, None, 940);
+        cache.learn(101, l, r, c8, None);
+        assert_eq!(cache.get(101, 100, l, r).unwrap().mss, Some(940));
+        let e = cache.get(102, 100, l, r).unwrap();
+        assert_eq!((e.cookie, e.mss, cache.peer_mss(102, 100, l, r, None)), (c8, None, None));
+        cache.update_mss(103, l, r, None, 1000);
+        assert_eq!((cache.get(200, 100, l, r).unwrap().mss, cache.get(201, 100, l, r).is_none(), cache.peer_mss(201, 100, l, r, None)), (Some(1000), true, Some(1000)));
+
+        // Capacity eviction and zero-allocation clear_client_cache.
+        let l = IpAddr::from([192, 0, 2, 1]);
+        let mut cache = FastOpen::new().unwrap();
+        for n in 1..=65 { cache.learn(0, l, IpAddr::from([198, 51, 100, n]), c7, Some(536)); }
+        let cap = cache.entries.capacity();
+        assert_eq!((cache.entries.len(), cache.next), (CAPACITY, 1));
+        crate::allocation_tests::fail_after(0, || {
+            cache.clear_client_cache();
+            cache.clear_client_cache();
+            assert!((cache.entries.is_empty(), cache.next, cache.entries.capacity()) == (true, 0, cap));
+            let rem = IpAddr::from([203, 0, 113, 1]);
+            cache.learn(10, l, rem, c7, Some(940));
+            assert_eq!(cache.get(10, 100, l, rem).unwrap().mss, Some(940));
+            assert!(cache.get(10, 100, l, IpAddr::from([198, 51, 100, 65])).is_none());
+        });
     }
 
     #[test]
-    fn cookie_only_learning_preserves_absent_or_aging_advertised_mss() {
-        let local = "2001:db8::1".parse().unwrap();
-        let remote = "2001:db8::2".parse().unwrap();
-        let cookie = FastOpenCookie::new(&[7; 8]).unwrap();
-        let replacement = FastOpenCookie::new(&[8; 8]).unwrap();
-        let mut cache = FastOpen::new().unwrap();
-        cache.learn(1, local, remote, cookie, None);
-        assert_eq!(cache.get(1, 100, local, remote).unwrap().cookie, cookie);
-        assert_eq!(cache.get(1, 100, local, remote).unwrap().mss, None);
-        assert_eq!(cache.peer_mss(1, 100, local, remote, None), None);
-        cache.update_mss(2, local, remote, None, 940);
-        cache.learn(101, local, remote, replacement, None);
-        assert_eq!(cache.get(101, 100, local, remote).unwrap().mss, Some(940));
-        // A newly learned cookie remains useful after the old MSS expires,
-        // without converting its absent MSS into a TCP family default.
-        let entry = cache.get(102, 100, local, remote).unwrap();
-        assert_eq!(entry.cookie, replacement);
-        assert_eq!(entry.mss, None);
-        assert_eq!(cache.peer_mss(102, 100, local, remote, None), None);
-        cache.update_mss(103, local, remote, None, 1000);
-        assert_eq!(cache.get(200, 100, local, remote).unwrap().mss, Some(1000));
-        assert!(cache.get(201, 100, local, remote).is_none());
-        assert_eq!(cache.peer_mss(201, 100, local, remote, None), Some(1000));
-    }
-
-    #[test]
-    fn shared_prefix_matches_independent_t5_bytes_and_both_epoch_results() {
-        // Deliberately keep the old complete serialization independent of the
-        // shared-prefix helper, including family tags and epoch-zero saturation.
+    fn shared_prefix_mac_and_address_epoch_bounds() {
         fn old(secret: &[u8; 32], local: IpAddr, remote: IpAddr, epoch: u64) -> FastOpenCookie {
             let mut h = Hmac::<Sha256>::new_from_slice(secret).unwrap();
             h.update(b"ntcp fast open cookie\0");
-            for ip in [local, remote] {
-                match ip {
-                    IpAddr::V4(ip) => {
-                        h.update(&[4]);
-                        h.update(&ip.octets());
-                    }
-                    IpAddr::V6(ip) => {
-                        h.update(&[6]);
-                        h.update(&ip.octets());
-                    }
+            for a in [local, remote] {
+                match a {
+                    IpAddr::V4(v) => { h.update(&[4]); h.update(&v.octets()); }
+                    IpAddr::V6(v) => { h.update(&[6]); h.update(&v.octets()); }
                 }
             }
             h.update(&epoch.to_be_bytes());
             FastOpenCookie::new(&h.finalize().into_bytes()[..8]).unwrap()
         }
-        let addresses: [IpAddr; 4] = [
-            "192.0.2.1".parse().unwrap(),
-            "198.51.100.254".parse().unwrap(),
-            "2001:db8::1".parse().unwrap(),
-            "2001:db8:ffff::abcd".parse().unwrap(),
-        ];
+        let addrs = ["192.0.2.1", "198.51.100.254", "2001:db8::1", "2001:db8:ffff::abcd"].map(ip);
         for byte in [0, 1, 7, 8, 127, 255] {
-            let secret = [byte; 32];
-            for local in addresses {
-                for remote in addresses {
-                    for epoch in [0, 1, 2, 1 << 32, u64::MAX - 1, u64::MAX] {
-                        let current = old(&secret, local, remote, epoch);
-                        let previous = old(&secret, local, remote, epoch.saturating_sub(1));
-                        assert_eq!(issue(&secret, local, remote, epoch), current);
-                        assert!(valid(&secret, local, remote, epoch, current));
-                        assert!(valid(&secret, local, remote, epoch, previous));
-                        for offered in [
-                            old(&[byte ^ 128; 32], local, remote, epoch),
-                            FastOpenCookie::new(&[99; 8]).unwrap(),
-                            FastOpenCookie::new(&[99; 4]).unwrap(),
-                            FastOpenCookie::request(),
-                        ] {
-                            let expected = offered.as_bytes().len() == 8
-                                && (offered == current || offered == previous);
-                            assert_eq!(valid(&secret, local, remote, epoch, offered), expected);
+            let s = [byte; 32];
+            for l in addrs {
+                for r in addrs {
+                    for ep in [0, 1, 2, 1 << 32, u64::MAX - 1, u64::MAX] {
+                        let (cur, prev) = (old(&s, l, r, ep), old(&s, l, r, ep.saturating_sub(1)));
+                        assert_eq!(issue(&s, l, r, ep), cur);
+                        assert!(valid(&s, l, r, ep, cur) && valid(&s, l, r, ep, prev));
+                        for off in [old(&[byte ^ 128; 32], l, r, ep), FastOpenCookie::new(&[99; 8]).unwrap(), FastOpenCookie::new(&[99; 4]).unwrap(), FastOpenCookie::request()] {
+                            assert_eq!(valid(&s, l, r, ep, off), off.as_bytes().len() == 8 && (off == cur || off == prev));
                         }
                     }
                 }
             }
         }
-    }
-
-    #[test]
-    fn address_epoch_cache_bounds() {
-        for (local, remote, other) in [
-            ("192.0.2.1", "192.0.2.2", "192.0.2.3"),
-            ("2001:db8::1", "2001:db8::2", "2001:db8::3"),
-        ] {
-            let local = local.parse().unwrap();
-            let remote = remote.parse().unwrap();
-            let other = other.parse().unwrap();
-            let cookie = issue(&[1; 32], local, remote, 7);
-            assert!(valid(&[1; 32], local, remote, 7, cookie));
-            assert!(valid(&[1; 32], local, remote, 8, cookie));
-            assert!(!valid(&[1; 32], local, remote, 9, cookie));
-            assert!(!valid(&[1; 32], other, remote, 7, cookie));
-            assert!(!valid(&[1; 32], local, other, 7, cookie));
-            assert!(!valid(&[2; 32], local, remote, 7, cookie));
-            assert!(!valid(
-                &[1; 32],
-                local,
-                remote,
-                7,
-                FastOpenCookie::request()
-            ));
+        for (l, r, o) in [("192.0.2.1", "192.0.2.2", "192.0.2.3"), ("2001:db8::1", "2001:db8::2", "2001:db8::3")] {
+            let (l, r, o) = (ip(l), ip(r), ip(o));
+            let c = issue(&[1; 32], l, r, 7);
+            assert!(valid(&[1; 32], l, r, 7, c) && valid(&[1; 32], l, r, 8, c));
+            assert!(!valid(&[1; 32], l, r, 9, c) && !valid(&[1; 32], o, r, 7, c) && !valid(&[1; 32], l, o, 7, c) && !valid(&[2; 32], l, r, 7, c));
             let mut cache = FastOpen::new().unwrap();
-            cache.learn(10, local, remote, cookie, Some(536));
-            assert_eq!(cache.get(10, 100, local, remote).unwrap().mss, Some(536));
-            assert!(cache.get(110, 100, local, remote).is_none());
-            assert!(cache.get(9, 100, local, remote).is_none());
-            assert!(cache.get(10, 100, other, remote).is_none());
-            for n in 1..=65 {
-                cache.learn(10, local, IpAddr::from([198, 51, 100, n]), cookie, Some(1220));
-            }
-            assert_eq!(cache.entries.len(), CAPACITY);
-            assert!(cache.get(10, 100, local, remote).is_none());
+            cache.learn(10, l, r, c, Some(536));
+            assert_eq!(cache.get(10, 100, l, r).unwrap().mss, Some(536));
+            assert!(cache.get(110, 100, l, r).is_none() && cache.get(9, 100, l, r).is_none() && cache.get(10, 100, o, r).is_none());
+            for n in 1..=65 { cache.learn(10, l, IpAddr::from([198, 51, 100, n]), c, Some(1220)); }
+            assert!(cache.entries.len() == CAPACITY && cache.get(10, 100, l, r).is_none());
         }
-    }
-}
-
-#[cfg(test)]
-mod cache_management_tests {
-    use super::*;
-
-    #[test]
-    fn clear_client_cache_reuses_full_storage_and_resets_eviction_cursors() {
-        let local = IpAddr::from([192, 0, 2, 1]);
-        let cookie = FastOpenCookie::new(&[7; 8]).unwrap();
-        let mut cache = FastOpen::new().unwrap();
-        for n in 1..=65 {
-            let remote = IpAddr::from([198, 51, 100, n]);
-            cache.learn(0, local, remote, cookie, Some(536));
-        }
-        let capacity = cache.entries.capacity();
-        assert_eq!(cache.next, 1);
-        crate::allocation_tests::fail_after(0, || {
-            cache.clear_client_cache();
-            cache.clear_client_cache();
-            assert!(cache.entries.is_empty());
-            assert_eq!(cache.next, 0);
-            assert_eq!(cache.entries.capacity(), capacity);
-            let remote = IpAddr::from([203, 0, 113, 1]);
-            cache.learn(10, local, remote, cookie, Some(940));
-            assert_eq!(cache.get(10, 100, local, remote).unwrap().mss, Some(940));
-            assert!(
-                cache
-                    .get(10, 100, local, IpAddr::from([198, 51, 100, 65]))
-                    .is_none()
-            );
-        });
     }
 }
