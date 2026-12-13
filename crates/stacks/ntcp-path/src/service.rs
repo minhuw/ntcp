@@ -1,69 +1,37 @@
-use alloc::{boxed::Box, collections::VecDeque, vec::Vec};
-use core::{
-    cmp::Reverse,
-    mem::size_of,
-    net::{IpAddr, Ipv6Addr},
-    num::NonZeroU64,
-};
+use alloc::{boxed::Box, collections::{BTreeMap, BTreeSet, VecDeque}, vec::Vec};
+use core::{cmp::Reverse, mem::size_of, net::{IpAddr, Ipv6Addr}, num::NonZeroU64};
 
 use crate::{Error, Ipv4Plateaus};
 
-/// Supplied by the authoritative embedding.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub struct ContextId(u64);
-
 impl ContextId {
-    pub const fn new(value: u64) -> Self {
-        Self(value)
-    }
-    pub const fn value(self) -> u64 {
-        self.0
-    }
+    pub const fn new(value: u64) -> Self { Self(value) }
+    pub const fn value(self) -> u64 { self.0 }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
-struct Handle {
-    context: ContextId,
-    slot: usize,
-    // Service generations are allocated by checked increment from zero.
-    // Keep that invariant in the handle so optional links, routes and
-    // clients need no extra discriminant.
-    generation: NonZeroU64,
-}
+struct Handle { context: ContextId, slot: usize, generation: NonZeroU64 }
 
 macro_rules! handle {
-    ($name:ident) => {
+    ($($name:ident),+) => {$(
         #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
         pub struct $name(Handle);
-        impl $name {
-            pub const fn context(self) -> ContextId {
-                self.0.context
-            }
-        }
-    };
+        impl $name { pub const fn context(self) -> ContextId { self.0.context } }
+    )+};
 }
-handle!(LinkId);
-handle!(SourceId);
+handle!(LinkId, SourceId, RouteId);
 
 impl LinkId {
-    /// Index of this link in its path service's bounded link table.
-    /// Successive link generations can reuse the same index.
-    pub const fn index(self) -> usize {
-        self.0.slot
-    }
-
-    /// The complete identity (context, slot, generation) as fixed-width
-    /// big-endian octets: keyed digests of scoped identities include it, so
-    /// a recycled slot never names the same zone.
+    pub const fn index(self) -> usize { self.0.slot }
     pub fn to_bytes(self) -> [u8; 24] {
-        let mut bytes = [0; 24];
-        bytes[..8].copy_from_slice(&self.0.context.0.to_be_bytes());
-        bytes[8..16].copy_from_slice(&(self.0.slot as u64).to_be_bytes());
-        bytes[16..].copy_from_slice(&self.0.generation.get().to_be_bytes());
-        bytes
+        let mut b = [0; 24];
+        b[..8].copy_from_slice(&self.0.context.0.to_be_bytes());
+        b[8..16].copy_from_slice(&(self.0.slot as u64).to_be_bytes());
+        b[16..].copy_from_slice(&self.0.generation.get().to_be_bytes());
+        b
     }
 }
-handle!(RouteId);
 
 mod cache;
 mod redirect;
@@ -72,42 +40,22 @@ mod segment_route_tests;
 pub use cache::*;
 pub use redirect::NeighborLoss;
 
-/// Authoritative embedding interface key, independent of a source IP address.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub struct InterfaceKey(pub u64);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub struct Dscp(u8);
-
 impl Dscp {
-    pub fn new(value: u8) -> Result<Self, Error> {
-        if value <= 63 {
-            Ok(Self(value))
-        } else {
-            Err(Error::InvalidArgument)
-        }
-    }
-    /// IP traffic class, with the mutable ECN low two bits excluded.
-    pub const fn from_traffic_class(value: u8) -> Self {
-        Self(value >> 2)
-    }
-    pub const fn value(self) -> u8 {
-        self.0
-    }
+    pub fn new(value: u8) -> Result<Self, Error> { (value <= 63).then_some(Self(value)).ok_or(Error::InvalidArgument) }
+    pub const fn from_traffic_class(value: u8) -> Self { Self(value >> 2) }
+    pub const fn value(self) -> u8 { self.0 }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
-pub struct ScopedAddress {
-    address: IpAddr,
-    zone: Option<LinkId>,
-}
-
+pub struct ScopedAddress { address: IpAddr, zone: Option<LinkId> }
 impl ScopedAddress {
-    /// Link-local IPv6 requires an explicit zone. Other supported unicast
-    /// addresses must not carry one. The service checks zone liveness on use.
     pub fn new(address: IpAddr, zone: Option<LinkId>) -> Result<Self, Error> {
-        if address.is_unspecified()
-            || address.is_multicast()
+        if address.is_unspecified() || address.is_multicast()
             || (is_link_local(address) != zone.is_some())
             || address == IpAddr::V4(core::net::Ipv4Addr::BROADCAST)
         {
@@ -115,73 +63,45 @@ impl ScopedAddress {
         }
         Ok(Self { address, zone })
     }
-    pub const fn address(self) -> IpAddr {
-        self.address
-    }
-    pub const fn zone(self) -> Option<LinkId> {
-        self.zone
-    }
+    pub const fn address(self) -> IpAddr { self.address }
+    pub const fn zone(self) -> Option<LinkId> { self.zone }
 }
 
-/// Largest SR segment list: the Segment Routing Header carries the n segments and the final destination as 16-octet entries, and its 8-bit Hdr Ext Len counts 8-octet units after the first 8 (RFC 8200 4.4), so 2(n + 1) <= 255.
 pub(crate) const MAX_SEGMENTS: usize = 126;
 
-/// Whether `segments` S1..Sn may be configured for SR routes to `destination` (`PathService::add_segment_route`): an IPv6 prefix of final destinations beyond the link, and 1..=`MAX_SEGMENTS` segments each forwarded to beyond this link, so no scoped, multicast, loopback or unspecified address names an SR node.
 pub fn check_segment_route(destination: IpPrefix, segments: &[Ipv6Addr]) -> Result<(), Error> {
-    if segments.is_empty()
-        || segments.len() > MAX_SEGMENTS
-        || !destination.network.is_ipv6()
-        || destination.scoped()
-        || segments.iter().any(|s| {
-            s.is_unspecified() || s.is_multicast() || s.is_loopback() || s.is_unicast_link_local()
-        })
+    if segments.is_empty() || segments.len() > MAX_SEGMENTS || !destination.network.is_ipv6() || destination.scoped()
+        || segments.iter().any(|s| s.is_unspecified() || s.is_multicast() || s.is_loopback() || s.is_unicast_link_local())
     {
         return Err(Error::InvalidArgument);
     }
     Ok(())
 }
 
-// Validated and fallibly allocated before any route mutation.
 fn segment_list(route: Route, segments: &[Ipv6Addr]) -> Result<Box<[Ipv6Addr]>, Error> {
-    if segments.is_empty() {
-        return Ok(Box::default());
-    }
+    if segments.is_empty() { return Ok(Box::default()); }
     check_segment_route(route.destination, segments)?;
-    let mut list = Vec::new();
-    list.try_reserve_exact(segments.len())
-        .map_err(|_| Error::Allocation)?;
+    let mut list = vec_cap(segments.len())?;
     list.extend_from_slice(segments);
     Ok(list.into_boxed_slice())
 }
 
-const fn is_link_local(address: IpAddr) -> bool {
-    matches!(address, IpAddr::V6(v) if v.is_unicast_link_local())
-}
+const fn is_link_local(address: IpAddr) -> bool { matches!(address, IpAddr::V6(v) if v.is_unicast_link_local()) }
+fn mask4(l: u8) -> u32 { if l == 0 { 0 } else { !0u32 << (32 - l) } }
+fn mask6(l: u8) -> u128 { if l == 0 { 0 } else { !0u128 << (128 - l) } }
 
-/// A canonical network prefix; host bits must be zero, including /0.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct IpPrefix {
-    network: IpAddr,
-    length: u8,
-}
-
+pub struct IpPrefix { network: IpAddr, length: u8 }
 impl IpPrefix {
     pub fn new(network: IpAddr, length: u8) -> Result<Self, Error> {
         let valid = match network {
             IpAddr::V4(a) => length <= 32 && (u32::from(a) & mask4(length)) == u32::from(a),
             IpAddr::V6(a) => length <= 128 && (u128::from(a) & mask6(length)) == u128::from(a),
         };
-        if !valid {
-            return Err(Error::InvalidArgument);
-        }
-        Ok(Self { network, length })
+        valid.then_some(Self { network, length }).ok_or(Error::InvalidArgument)
     }
-    pub const fn network(self) -> IpAddr {
-        self.network
-    }
-    pub const fn length(self) -> u8 {
-        self.length
-    }
+    pub const fn network(self) -> IpAddr { self.network }
+    pub const fn length(self) -> u8 { self.length }
     pub fn contains(self, address: IpAddr) -> bool {
         match (self.network, address) {
             (IpAddr::V4(n), IpAddr::V4(a)) => u32::from(a) & mask4(self.length) == u32::from(n),
@@ -189,770 +109,290 @@ impl IpPrefix {
             _ => false,
         }
     }
-    fn scoped(self) -> bool {
-        self.length >= 10 && is_link_local(self.network)
-    }
+    fn scoped(self) -> bool { self.length >= 10 && is_link_local(self.network) }
 }
 
-/// `address/length` with a canonical network, as `IpPrefix::new`.
 impl core::str::FromStr for IpPrefix {
     type Err = Error;
     fn from_str(text: &str) -> Result<Self, Error> {
         let (network, length) = text.split_once('/').ok_or(Error::InvalidArgument)?;
-        if length.is_empty() || !length.bytes().all(|b| b.is_ascii_digit()) {
-            return Err(Error::InvalidArgument);
-        }
-        Self::new(
-            network.parse().map_err(|_| Error::InvalidArgument)?,
-            length.parse().map_err(|_| Error::InvalidArgument)?,
-        )
-    }
-}
-
-fn mask4(length: u8) -> u32 {
-    if length == 0 {
-        0
-    } else {
-        u32::MAX.checked_shl(u32::from(32 - length)).unwrap_or(0)
-    }
-}
-fn mask6(length: u8) -> u128 {
-    if length == 0 {
-        0
-    } else {
-        u128::MAX.checked_shl(u32::from(128 - length)).unwrap_or(0)
+        if length.is_empty() || !length.bytes().all(|b| b.is_ascii_digit()) { return Err(Error::InvalidArgument); }
+        Self::new(network.parse().map_err(|_| Error::InvalidArgument)?, length.parse().map_err(|_| Error::InvalidArgument)?)
     }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub struct ForwarderId(pub u64);
-
-/// Explicit embedding assignment, scoped by the canonical link. This does
-/// not assert that a peer is on-link or that an IP neighbor has been resolved.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
-pub enum ResolvedNextHop {
-    Address(ScopedAddress),
-    Forwarder(ForwarderId),
-}
-
+pub enum ResolvedNextHop { Address(ScopedAddress), Forwarder(ForwarderId) }
 impl PartialEq<ScopedAddress> for ResolvedNextHop {
-    fn eq(&self, other: &ScopedAddress) -> bool {
-        *self == Self::Address(*other)
-    }
+    fn eq(&self, other: &ScopedAddress) -> bool { *self == Self::Address(*other) }
 }
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum NextHop {
-    OnLink,
-    Gateway(ScopedAddress),
-    Forwarder(ForwarderId),
-}
+pub enum NextHop { OnLink, Gateway(ScopedAddress), Forwarder(ForwarderId) }
 
-/// Forwarding policy only.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Route {
-    pub destination: IpPrefix,
-    pub source: Option<IpPrefix>,
-    pub dscp: Option<Dscp>,
-    pub link: LinkId,
-    pub next_hop: NextHop,
-    pub metric: u32,
+    pub destination: IpPrefix, pub source: Option<IpPrefix>, pub dscp: Option<Dscp>,
+    pub link: LinkId, pub next_hop: NextHop, pub metric: u32,
 }
-
 impl Route {
     fn priority(self) -> (u8, Option<u8>, bool, Reverse<u32>) {
-        (
-            self.destination.length,
-            self.source.map(|s| s.length),
-            self.dscp.is_some(),
-            Reverse(self.metric),
-        )
+        (self.destination.length, self.source.map(|s| s.length), self.dscp.is_some(), Reverse(self.metric))
     }
     fn ambiguous(self, other: Self) -> bool {
-        self.destination == other.destination
-            && self.source == other.source
-            && self.dscp == other.dscp
-            && self.metric == other.metric
-            && !(self.destination.scoped() && self.link != other.link)
+        self.destination == other.destination && self.source == other.source && self.dscp == other.dscp
+            && self.metric == other.metric && !(self.destination.scoped() && self.link != other.link)
     }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Limits {
-    pub links: usize,
-    pub sources: usize,
-    pub source_owners: usize,
-    pub routes: usize,
-    pub paths: usize,
-    pub clients: usize,
-}
-
+pub struct Limits { pub links: usize, pub sources: usize, pub source_owners: usize, pub routes: usize, pub paths: usize, pub clients: usize }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Usage {
-    pub links: usize,
-    pub sources: usize,
-    pub source_owners: usize,
-    pub routes: usize,
-    pub paths: usize,
-    pub clients: usize,
-}
-
+pub struct Usage { pub links: usize, pub sources: usize, pub source_owners: usize, pub routes: usize, pub paths: usize, pub clients: usize }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct LinkInfo {
-    pub interface: InterfaceKey,
-    /// Physical fact, permitted to exceed ordinary IP wire representability.
-    pub mtu: u32,
-    pub version: u64,
-}
-
+pub struct LinkInfo { pub interface: InterfaceKey, pub mtu: u32, pub version: u64 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct PathRequest {
-    pub source: SourceId,
-    pub destination: ScopedAddress,
-    pub dscp: Dscp,
-}
+pub struct PathRequest { pub source: SourceId, pub destination: ScopedAddress, pub dscp: Dscp }
 
-// The route-selection checks require every link-local address in a key
-// (including a gateway or Redirect target) to be on its output link.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
-enum PathNextHop {
-    Address(IpAddr),
-    Forwarder(ForwarderId),
-}
+enum PathNextHop { Address(IpAddr), Forwarder(ForwarderId) }
 
-// Every selected handle in a path key belongs to its link's context.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
-struct KeyHandle {
-    slot: usize,
-    generation: NonZeroU64,
-}
-impl KeyHandle {
-    const fn new(handle: Handle) -> Self {
-        Self {
-            slot: handle.slot,
-            generation: handle.generation,
-        }
-    }
-    const fn in_context(self, context: ContextId) -> Handle {
-        Handle {
-            context,
-            slot: self.slot,
-            generation: self.generation,
-        }
-    }
-}
-
-/// Canonical immutable identity, minted only by authoritative route resolution.
-/// A key is provenance, not a perpetual output authorization: validate_selection
-/// must be checked at use. Link MTU and mutable ECN do not change identity.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub struct PathKey {
-    source: KeyHandle,
-    source_address: IpAddr,
-    destination: IpAddr,
-    forwarding_destination: IpAddr,
-    dscp: Dscp,
-    link: LinkId,
-    next_hop: PathNextHop,
-    route: KeyHandle,
-    // The forwarding generation of the Redirect override that chose
-    // `next_hop`; 0 for the route's own next hop.
-    forwarding: u64,
+    source: SourceId, source_address: IpAddr, destination: IpAddr, forwarding_destination: IpAddr,
+    dscp: Dscp, link: LinkId, next_hop: PathNextHop, route: RouteId, forwarding: u64,
 }
-
 impl PathKey {
     const fn scoped(&self, address: IpAddr) -> ScopedAddress {
-        ScopedAddress {
-            address,
-            zone: if is_link_local(address) {
-                Some(self.link)
-            } else {
-                None
-            },
-        }
+        ScopedAddress { address, zone: if is_link_local(address) { Some(self.link) } else { None } }
     }
-    pub const fn context(&self) -> ContextId {
-        self.link.context()
-    }
-    pub const fn source(&self) -> SourceId {
-        SourceId(self.source.in_context(self.context()))
-    }
-    pub const fn source_address(&self) -> ScopedAddress {
-        self.scoped(self.source_address)
-    }
-    pub const fn destination(&self) -> ScopedAddress {
-        self.scoped(self.destination)
-    }
-    /// Actual destination used for forwarding (the first source-route hop
-    /// when explicitly supplied), distinct from the transport destination.
-    pub const fn forwarding_destination(&self) -> ScopedAddress {
-        self.scoped(self.forwarding_destination)
-    }
-    pub const fn dscp(&self) -> Dscp {
-        self.dscp
-    }
-    pub const fn link(&self) -> LinkId {
-        self.link
-    }
+    pub const fn context(&self) -> ContextId { self.link.context() }
+    pub const fn source(&self) -> SourceId { self.source }
+    pub const fn source_address(&self) -> ScopedAddress { self.scoped(self.source_address) }
+    pub const fn destination(&self) -> ScopedAddress { self.scoped(self.destination) }
+    pub const fn forwarding_destination(&self) -> ScopedAddress { self.scoped(self.forwarding_destination) }
+    pub const fn dscp(&self) -> Dscp { self.dscp }
+    pub const fn link(&self) -> LinkId { self.link }
     pub const fn next_hop(&self) -> ResolvedNextHop {
         match self.next_hop {
             PathNextHop::Address(address) => ResolvedNextHop::Address(self.scoped(address)),
             PathNextHop::Forwarder(id) => ResolvedNextHop::Forwarder(id),
         }
     }
-    pub const fn route(&self) -> RouteId {
-        RouteId(self.route.in_context(self.context()))
-    }
-    pub const fn request(&self) -> PathRequest {
-        PathRequest {
-            source: self.source(),
-            destination: self.destination(),
-            dscp: self.dscp,
-        }
-    }
+    pub const fn route(&self) -> RouteId { self.route }
+    pub const fn request(&self) -> PathRequest { PathRequest { source: self.source, destination: self.destination(), dscp: self.dscp } }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct ResolvedPath {
-    key: PathKey,
-    first_hop_mtu: u32,
-    link_version: u64,
-    // The service revision the selection was made at: every change of what selection reads (routes and their segments, sources and their owners, links, Redirect overrides) commits a newer one, so a selection made at the current revision is the selection now (`acquire_resolved`).
-    revision: u64,
-}
-
+pub struct ResolvedPath { key: PathKey, first_hop_mtu: u32, link_version: u64, revision: u64 }
 impl ResolvedPath {
-    pub const fn key(&self) -> PathKey {
-        self.key
-    }
-    pub const fn first_hop_mtu(&self) -> u32 {
-        self.first_hop_mtu
-    }
-    pub const fn link_version(&self) -> u64 {
-        self.link_version
-    }
+    pub const fn key(&self) -> PathKey { self.key }
+    pub const fn first_hop_mtu(&self) -> u32 { self.first_hop_mtu }
+    pub const fn link_version(&self) -> u64 { self.link_version }
 }
 
 #[derive(Clone, Copy)]
-struct Slot<T> {
-    generation: NonZeroU64,
-    value: Option<T>,
-}
-
-struct Table<T> {
-    slots: Vec<Slot<T>>,
-}
-
+struct Slot<T> { generation: NonZeroU64, value: Option<T> }
+struct Table<T> { slots: Vec<Slot<T>> }
 impl<T: Copy> Table<T> {
     fn new(limit: usize) -> Result<Self, Error> {
-        let mut slots = Vec::new();
-        slots
-            .try_reserve_exact(limit)
-            .map_err(|_| Error::Allocation)?;
-        slots.resize(
-            limit,
-            Slot {
-                generation: NonZeroU64::MIN,
-                value: None,
-            },
-        );
-        Ok(Self { slots })
+        Ok(Self { slots: vec_filled(limit, Slot { generation: NonZeroU64::MIN, value: None })? })
     }
-    fn free(&self) -> Result<usize, Error> {
-        self.slots
-            .iter()
-            .position(|s| s.value.is_none())
-            .ok_or(Error::Capacity)
-    }
-    fn get(&self, context: ContextId, handle: Handle) -> Result<T, Error> {
-        self.get_ref(context, handle).copied()
-    }
-    // Readers of one field of a large record (a cached path) borrow it.
+    fn free(&self) -> Result<usize, Error> { self.slots.iter().position(|s| s.value.is_none()).ok_or(Error::Capacity) }
+    fn get(&self, context: ContextId, handle: Handle) -> Result<T, Error> { self.get_ref(context, handle).copied() }
     fn get_ref(&self, context: ContextId, handle: Handle) -> Result<&T, Error> {
-        if handle.context != context {
-            return Err(Error::ForeignContext);
-        }
-        self.slots
-            .get(handle.slot)
-            .filter(|s| s.generation == handle.generation)
-            .and_then(|s| s.value.as_ref())
-            .ok_or(Error::StaleHandle)
+        if handle.context != context { return Err(Error::ForeignContext); }
+        self.slots.get(handle.slot).filter(|s| s.generation == handle.generation).and_then(|s| s.value.as_ref()).ok_or(Error::StaleHandle)
     }
     fn insert(&mut self, context: ContextId, slot: usize, generation: u64, value: T) -> Handle {
         let generation = NonZeroU64::new(generation).expect("a live path-service generation");
-        self.slots[slot] = Slot {
-            generation,
-            value: Some(value),
-        };
-        Handle {
-            context,
-            slot,
-            generation,
+        self.slots[slot] = Slot { generation, value: Some(value) };
+        Handle { context, slot, generation }
+    }
+    fn iter_live(&self, context: ContextId) -> impl Iterator<Item = (Handle, T)> + '_ {
+        self.slots.iter().enumerate().filter_map(move |(slot, s)| s.value.map(|v| (Handle { context, slot, generation: s.generation }, v)))
+    }
+    fn any(&self, mut pred: impl FnMut(T) -> bool) -> bool { self.slots.iter().any(|s| s.value.is_some_and(&mut pred)) }
+    fn clear_if(&mut self, mut pred: impl FnMut(usize, T) -> bool) {
+        for (slot, s) in self.slots.iter_mut().enumerate() {
+            if s.value.is_some_and(|v| pred(slot, v)) { s.value = None; }
         }
     }
-    fn used(&self) -> usize {
-        self.slots.iter().filter(|s| s.value.is_some()).count()
-    }
+    fn used(&self) -> usize { self.slots.iter().filter(|s| s.value.is_some()).count() }
 }
 
-#[derive(Clone, Copy)]
-struct Source {
-    address: ScopedAddress,
-}
-#[derive(Clone, Copy)]
-struct Owner {
-    source: SourceId,
-    link: LinkId,
-}
+fn vec_cap<T>(n: usize) -> Result<Vec<T>, Error> { let mut v = Vec::new(); v.try_reserve_exact(n).map_err(|_| Error::Allocation)?; Ok(v) }
+fn vec_filled<T: Clone>(n: usize, val: T) -> Result<Vec<T>, Error> { let mut v = vec_cap(n)?; v.resize(n, val); Ok(v) }
+fn vec_default<T: Default>(n: usize) -> Result<Vec<T>, Error> { let mut v = vec_cap(n)?; v.resize_with(n, T::default); Ok(v) }
 
-/// Trusted serialized IP authority. All storage is bounded and allocated
-/// fallibly at construction. Resolution and mutations allocate nothing.
-/// There is no transport or discovery state in route selection.
 pub struct PathService {
     context: ContextId,
-    links: Table<LinkInfo>,
-    sources: Table<Source>,
-    owners: Table<Owner>,
-    routes: Table<Route>,
-    paths: Table<CachedPath>,
-    clients: Table<Client>,
-    // The unoccupied `clients` slots, taken from the end: room for every
-    // slot is allocated with the table, so acquiring and releasing a client
-    // never allocates nor passes over the clients.
-    free_clients: Vec<usize>,
-    // The client slots dirtied since they were last taken (`take_dirty`), oldest first, and per slot whether it is queued, so that a slot is queued once however often it is dirtied: room for every slot is allocated with the table.
-    dirty_queue: VecDeque<usize>,
-    queued: Vec<bool>,
-    // Owner policy per route slot, preallocated beside the route table.
-    route_admin: Vec<RouteAdmin>,
-    // Immutable SR segment list S1..Sn of the route in the same slot and
-    // generation; empty for an ordinary route. Cleared with the route.
-    route_segments: Vec<Box<[Ipv6Addr]>>,
-    // Redirect overrides, one slot per cached path: the population of
-    // destinations whose first hop a Redirect can change.
-    redirects: Vec<Option<redirect::Redirect>>,
-    // Slots of `redirects` holding an override, ascending: what every
-    // selection consults (`set_redirect`).
-    installed: Vec<usize>,
-    // A shared nonwrapping generation domain prevents reuse after deletion.
-    generation: u64,
-    revision: u64,
-    admin_revision: u64,
-    plateaus: Ipv4Plateaus,
-    // Each flow's cached incarnations, the free and the idle path slots.
-    index: cache::PathIndex,
-    // The clients of each cached path.
-    members: cache::PathClients,
+    links: Table<LinkInfo>, sources: Table<ScopedAddress>, owners: Table<(SourceId, LinkId)>,
+    routes: Table<Route>, paths: Table<CachedPath>, clients: Table<Client>,
+    free_clients: Vec<usize>, dirty_queue: VecDeque<usize>, queued: Vec<bool>,
+    route_admin: Vec<RouteAdmin>, route_segments: Vec<Box<[Ipv6Addr]>>, redirects: Vec<redirect::Redirect>,
+    generation: u64, revision: u64, admin_revision: u64, plateaus: Ipv4Plateaus,
+    flow_slots: BTreeMap<FlowKey, Vec<usize>>, used_paths: usize, idle_paths: BTreeSet<usize>,
+    path_clients: Vec<Vec<usize>>,
 }
 
 impl PathService {
-    /// The caller must supply a confidential, unpredictable `lookup_key`
-    /// from an initialized CSPRNG: it keys the hash that finds a flow's
-    /// cached paths, whose destinations peers choose.
-    pub fn new(context: ContextId, limits: Limits, lookup_key: [u8; 16]) -> Result<Self, Error> {
-        // Validate total accounting before attempting any allocation, including
-        // Vec's isize bound. Later operations only fill already reserved slots.
+    pub fn new(context: ContextId, limits: Limits, _lookup_key: [u8; 16]) -> Result<Self, Error> {
         let mut bytes = 0usize;
         for (count, size) in [
             (limits.links, size_of::<Slot<LinkInfo>>()),
-            (limits.sources, size_of::<Slot<Source>>()),
-            (limits.source_owners, size_of::<Slot<Owner>>()),
-            (limits.routes, size_of::<Slot<Route>>()),
-            (limits.paths, size_of::<Slot<CachedPath>>()),
-            (limits.clients, size_of::<Slot<Client>>()),
-            (limits.clients, size_of::<usize>()),
-            (limits.clients, size_of::<usize>()),
-            (limits.clients, size_of::<bool>()),
-            (limits.routes, size_of::<RouteAdmin>()),
-            (limits.routes, size_of::<Box<[Ipv6Addr]>>()),
-            (limits.paths, size_of::<Option<redirect::Redirect>>()),
-            (limits.paths, size_of::<usize>()),
-        ]
-        .into_iter()
-        .chain(cache::PathIndex::accounting(limits.paths)?)
-        .chain(cache::PathClients::accounting(
-            limits.paths,
-            limits.clients,
-        )?) {
-            bytes = bytes
-                .checked_add(count.checked_mul(size).ok_or(Error::Capacity)?)
-                .filter(|v| *v <= isize::MAX as usize)
-                .ok_or(Error::Capacity)?;
+            (limits.sources, size_of::<Slot<ScopedAddress>>()),
+            (limits.source_owners, size_of::<Slot<(SourceId, LinkId)>>()),
+            (limits.routes, size_of::<Slot<Route>>() + size_of::<RouteAdmin>() + size_of::<Box<[Ipv6Addr]>>()),
+            (limits.paths, size_of::<Slot<CachedPath>>() + size_of::<redirect::Redirect>() + size_of::<Vec<usize>>()),
+            (limits.clients, size_of::<Slot<Client>>() + 2 * size_of::<usize>() + size_of::<bool>()),
+        ] {
+            bytes = bytes.checked_add(count.checked_mul(size).ok_or(Error::Capacity)?)
+                .filter(|v| *v <= isize::MAX as usize).ok_or(Error::Capacity)?;
         }
+        let mut free_clients = vec_cap(limits.clients)?;
+        free_clients.extend((0..limits.clients).rev());
+        let mut dirty_queue = VecDeque::new();
+        dirty_queue.try_reserve_exact(limits.clients).map_err(|_| Error::Allocation)?;
         Ok(Self {
             context,
-            links: Table::new(limits.links)?,
-            sources: Table::new(limits.sources)?,
-            owners: Table::new(limits.source_owners)?,
-            routes: Table::new(limits.routes)?,
-            paths: Table::new(limits.paths)?,
-            clients: Table::new(limits.clients)?,
-            // Descending, so that a new service hands out slot 0 first.
-            free_clients: {
-                let mut slots = Vec::new();
-                slots
-                    .try_reserve_exact(limits.clients)
-                    .map_err(|_| Error::Allocation)?;
-                slots.extend((0..limits.clients).rev());
-                slots
-            },
-            dirty_queue: {
-                let mut slots = VecDeque::new();
-                slots
-                    .try_reserve_exact(limits.clients)
-                    .map_err(|_| Error::Allocation)?;
-                slots
-            },
-            queued: {
-                let mut queued = Vec::new();
-                queued
-                    .try_reserve_exact(limits.clients)
-                    .map_err(|_| Error::Allocation)?;
-                queued.resize(limits.clients, false);
-                queued
-            },
-            route_admin: {
-                let mut records = Vec::new();
-                records
-                    .try_reserve_exact(limits.routes)
-                    .map_err(|_| Error::Allocation)?;
-                records.resize(limits.routes, RouteAdmin::default());
-                records
-            },
-            route_segments: {
-                let mut records = Vec::new();
-                records
-                    .try_reserve_exact(limits.routes)
-                    .map_err(|_| Error::Allocation)?;
-                // Empty boxed slices do not allocate.
-                records.resize_with(limits.routes, Box::default);
-                records
-            },
-            redirects: {
-                let mut records = Vec::new();
-                records
-                    .try_reserve_exact(limits.paths)
-                    .map_err(|_| Error::Allocation)?;
-                records.resize(limits.paths, None);
-                records
-            },
-            installed: {
-                let mut slots = Vec::new();
-                slots
-                    .try_reserve_exact(limits.paths)
-                    .map_err(|_| Error::Allocation)?;
-                slots
-            },
-            generation: 0,
-            revision: 0,
-            admin_revision: 0,
-            plateaus: Ipv4Plateaus::CONTEMPORARY,
-            index: cache::PathIndex::new(limits.paths, lookup_key)?,
-            members: cache::PathClients::new(limits.paths, limits.clients)?,
+            links: Table::new(limits.links)?, sources: Table::new(limits.sources)?,
+            owners: Table::new(limits.source_owners)?, routes: Table::new(limits.routes)?,
+            paths: Table::new(limits.paths)?, clients: Table::new(limits.clients)?,
+            free_clients, dirty_queue, queued: vec_filled(limits.clients, false)?,
+            route_admin: vec_filled(limits.routes, RouteAdmin::default())?,
+            route_segments: vec_default(limits.routes)?, redirects: vec_cap(limits.paths)?,
+            generation: 0, revision: 0, admin_revision: 0, plateaus: Ipv4Plateaus::CONTEMPORARY,
+            flow_slots: BTreeMap::new(), used_paths: 0, idle_paths: BTreeSet::new(),
+            path_clients: vec_default(limits.paths)?,
         })
     }
 
-    pub const fn context(&self) -> ContextId {
-        self.context
-    }
-    /// Service-wide nonwrapping change clock. Each snapshot retains its last
-    /// relevant value; unrelated changes can advance this without dirtying it.
-    pub const fn revision(&self) -> u64 {
-        self.revision
-    }
+    pub const fn context(&self) -> ContextId { self.context }
+    pub const fn revision(&self) -> u64 { self.revision }
     pub fn usage(&self) -> Usage {
-        Usage {
-            links: self.links.used(),
-            sources: self.sources.used(),
-            source_owners: self.owners.used(),
-            routes: self.routes.used(),
-            paths: self.paths.used(),
-            clients: self.clients.used(),
-        }
+        Usage { links: self.links.used(), sources: self.sources.used(), source_owners: self.owners.used(),
+            routes: self.routes.used(), paths: self.paths.used(), clients: self.clients.used() }
     }
-    fn next_revision(&self) -> Result<u64, Error> {
-        self.revision.checked_add(1).ok_or(Error::Exhausted)
-    }
-    fn next_generation(&self) -> Result<u64, Error> {
-        self.generation.checked_add(1).ok_or(Error::Exhausted)
-    }
+    fn next_revision(&self) -> Result<u64, Error> { self.revision.checked_add(1).ok_or(Error::Exhausted) }
+    fn next_generation(&self) -> Result<u64, Error> { self.generation.checked_add(1).ok_or(Error::Exhausted) }
+    fn check_address(&self, a: ScopedAddress) -> Result<(), Error> { a.zone.map_or(Ok(()), |l| self.link(l).map(|_| ())) }
 
     pub fn register_link(&mut self, interface: InterfaceKey, mtu: u32) -> Result<LinkId, Error> {
-        if mtu < 68 {
-            return Err(Error::InvalidArgument);
-        }
-        if self
-            .links
-            .slots
-            .iter()
-            .any(|s| s.value.is_some_and(|l| l.interface == interface))
-        {
-            return Err(Error::Duplicate);
-        }
-        let slot = self.links.free()?;
-        let generation = self.next_generation()?;
-        let revision = self.next_revision()?;
-        let handle = self.links.insert(
-            self.context,
-            slot,
-            generation,
-            LinkInfo {
-                interface,
-                mtu,
-                version: revision,
-            },
-        );
+        if mtu < 68 { return Err(Error::InvalidArgument); }
+        if self.links.any(|l| l.interface == interface) { return Err(Error::Duplicate); }
+        let (slot, generation, revision) = (self.links.free()?, self.next_generation()?, self.next_revision()?);
+        let handle = self.links.insert(self.context, slot, generation, LinkInfo { interface, mtu, version: revision });
         self.generation = generation;
         self.commit_revision(revision);
         Ok(LinkId(handle))
     }
 
-    pub fn link(&self, link: LinkId) -> Result<LinkInfo, Error> {
-        self.links.get(self.context, link.0)
-    }
+    pub fn link(&self, link: LinkId) -> Result<LinkInfo, Error> { self.links.get(self.context, link.0) }
 
-    /// Administrative physical MTU change retains link identity. IPv6 users
-    /// require at least1280; reject a change that would strand such authority.
     pub fn set_link_mtu(&mut self, link: LinkId, mtu: u32) -> Result<(), Error> {
         let old = self.link(link)?;
-        if mtu < 68 || (mtu < 1280 && self.link_uses_ipv6(link)) {
-            return Err(Error::InvalidArgument);
-        }
-        if old.mtu == mtu {
-            return Ok(());
-        }
+        let v6 = self.owners.any(|(s, l)| l == link && self.source_address(s).is_ok_and(|a| a.address.is_ipv6()))
+            || self.routes.any(|r| r.link == link && r.destination.network.is_ipv6());
+        if mtu < 68 || (mtu < 1280 && v6) { return Err(Error::InvalidArgument); }
+        if old.mtu == mtu { return Ok(()); }
         let revision = self.next_revision()?;
-        self.links.slots[link.0.slot].value = Some(LinkInfo {
-            mtu,
-            version: revision,
-            ..old
-        });
+        self.links.slots[link.0.slot].value = Some(LinkInfo { mtu, version: revision, ..old });
         self.commit_revision(revision);
         Ok(())
     }
 
-    fn link_uses_ipv6(&self, link: LinkId) -> bool {
-        self.owners.slots.iter().filter_map(|s| s.value).any(|o| {
-            o.link == link
-                && self
-                    .source_address(o.source)
-                    .is_ok_and(|s| s.address.is_ipv6())
-        }) || self
-            .routes
-            .slots
-            .iter()
-            .filter_map(|s| s.value)
-            .any(|r| r.link == link && r.destination.network.is_ipv6())
-    }
-
-    /// Cascades route and ownership revocation. A globally scoped source with
-    /// another live owner retains its identity and authority.
     pub fn remove_link(&mut self, link: LinkId) -> Result<(), Error> {
         self.link(link)?;
         let revision = self.next_revision()?;
         self.links.slots[link.0.slot].value = None;
-        for (slot, record) in self.routes.slots.iter_mut().enumerate() {
-            if record.value.is_some_and(|r| r.link == link) {
-                record.value = None;
-                self.route_segments[slot] = Box::default();
-            }
-        }
-        for slot in &mut self.owners.slots {
-            if slot.value.is_some_and(|o| o.link == link) {
-                slot.value = None;
-            }
-        }
+        let segs = &mut self.route_segments;
+        self.routes.clear_if(|slot, r| { let rm = r.link == link; if rm { segs[slot] = Box::default(); } rm });
+        self.owners.clear_if(|_, (_, l)| l == link);
         self.prune_sources();
         self.commit_revision(revision);
         Ok(())
     }
 
-    fn check_address(&self, address: ScopedAddress) -> Result<(), Error> {
-        if let Some(link) = address.zone {
-            self.link(link)?;
-        }
-        Ok(())
-    }
-
-    /// Adds an owner claim; a global address registered on another link returns
-    /// the same source identity. Repeating the same claim is idempotent.
-    pub fn register_source(
-        &mut self,
-        address: ScopedAddress,
-        link: LinkId,
-    ) -> Result<SourceId, Error> {
+    pub fn register_source(&mut self, address: ScopedAddress, link: LinkId) -> Result<SourceId, Error> {
         let info = self.link(link)?;
         self.check_address(address)?;
-        if address.zone.is_some_and(|zone| zone != link)
-            || (address.address.is_ipv6() && info.mtu < 1280)
-        {
+        if address.zone.is_some_and(|z| z != link) || (address.address.is_ipv6() && info.mtu < 1280) {
             return Err(Error::InvalidArgument);
         }
-        let existing = self.sources.slots.iter().enumerate().find_map(|(slot, s)| {
-            s.value.filter(|s| s.address == address).map(|_| {
-                SourceId(Handle {
-                    context: self.context,
-                    slot,
-                    generation: s.generation,
-                })
-            })
-        });
-        if let Some(source) = existing {
-            if self.owners.slots.iter().any(|s| {
-                s.value
-                    .is_some_and(|o| o.source == source && o.link == link)
-            }) {
-                return Ok(source);
-            }
-        }
+        let existing = self.sources.iter_live(self.context).find_map(|(h, a)| (a == address).then_some(SourceId(h)));
+        if let Some(source) = existing && self.owners.any(|o| o == (source, link)) { return Ok(source); }
         let owner_slot = self.owners.free()?;
-        let source_slot = if existing.is_none() {
-            Some(self.sources.free()?)
-        } else {
-            None
-        };
-        let generation = if source_slot.is_some() {
-            self.next_generation()?
-        } else {
-            self.generation
-        };
+        let source_slot = if existing.is_none() { Some(self.sources.free()?) } else { None };
+        let generation = if source_slot.is_some() { self.next_generation()? } else { self.generation };
         let revision = self.next_revision()?;
-        let source = match (existing, source_slot) {
-            (Some(source), _) => source,
-            (_, Some(slot)) => {
-                SourceId(
-                    self.sources
-                        .insert(self.context, slot, generation, Source { address }),
-                )
-            }
-            _ => unreachable!(),
-        };
-        self.owners
-            .insert(self.context, owner_slot, generation, Owner { source, link });
+        let source = existing.unwrap_or_else(|| SourceId(self.sources.insert(self.context, source_slot.unwrap(), generation, address)));
+        self.owners.insert(self.context, owner_slot, generation, (source, link));
         self.generation = generation;
         self.commit_revision(revision);
         Ok(source)
     }
 
-    /// Canonical source lookup; ownership is checked against the live link.
-    /// No separate address registry is needed by the serialized host.
     pub fn local_source(&self, address: ScopedAddress, link: LinkId) -> Result<SourceId, Error> {
         self.link(link)?;
-        self.sources.slots.iter().enumerate().find_map(|(slot, record)| {
-            let source = record.value?;
-            if source.address != address {
-                return None;
-            }
-            let id = SourceId(Handle { context: self.context, slot, generation: record.generation });
-            self.owns_source(id, link).ok().filter(|owned| *owned).map(|_| id)
-        }).ok_or(Error::NoRoute)
+        self.sources.iter_live(self.context)
+            .find_map(|(h, a)| (a == address && self.owners.any(|o| o == (SourceId(h), link))).then_some(SourceId(h)))
+            .ok_or(Error::NoRoute)
     }
 
     pub fn sources(&self) -> impl Iterator<Item = (SourceId, ScopedAddress)> + '_ {
-        self.sources.slots.iter().enumerate().filter_map(|(slot, record)| {
-            record.value.map(|source| (SourceId(Handle {
-                context: self.context, slot, generation: record.generation,
-            }), source.address))
-        })
+        self.sources.iter_live(self.context).map(|(h, a)| (SourceId(h), a))
     }
-
-    pub fn source_address(&self, source: SourceId) -> Result<ScopedAddress, Error> {
-        Ok(self.sources.get(self.context, source.0)?.address)
-    }
-
+    pub fn source_address(&self, source: SourceId) -> Result<ScopedAddress, Error> { self.sources.get(self.context, source.0) }
     pub fn owns_source(&self, source: SourceId, link: LinkId) -> Result<bool, Error> {
-        self.source_address(source)?;
-        self.link(link)?;
-        Ok(self.owners.slots.iter().any(|s| {
-            s.value
-                .is_some_and(|o| o.source == source && o.link == link)
-        }))
+        self.source_address(source)?; self.link(link)?;
+        Ok(self.owners.any(|o| o == (source, link)))
     }
 
     pub fn remove_source_owner(&mut self, source: SourceId, link: LinkId) -> Result<(), Error> {
-        if !self.owns_source(source, link)? {
-            return Err(Error::SourceNotOwned);
-        }
+        if !self.owns_source(source, link)? { return Err(Error::SourceNotOwned); }
         let revision = self.next_revision()?;
-        for slot in &mut self.owners.slots {
-            if slot
-                .value
-                .is_some_and(|o| o.source == source && o.link == link)
-            {
-                slot.value = None;
-            }
-        }
+        self.owners.clear_if(|_, o| o == (source, link));
         self.prune_sources();
         self.commit_revision(revision);
         Ok(())
     }
 
     fn prune_sources(&mut self) {
+        let (ctx, owners) = (self.context, &self.owners);
         for (slot, record) in self.sources.slots.iter_mut().enumerate() {
-            let source = SourceId(Handle {
-                context: self.context,
-                slot,
-                generation: record.generation,
-            });
-            if !self
-                .owners
-                .slots
-                .iter()
-                .any(|s| s.value.is_some_and(|o| o.source == source))
-            {
-                record.value = None;
-            }
+            let source = SourceId(Handle { context: ctx, slot, generation: record.generation });
+            if !owners.any(|(s, _)| s == source) { record.value = None; }
         }
     }
 
-    fn validate_route(&self, route: Route) -> Result<(), Error> {
+    fn validate_route(&self, route: Route, except: Option<RouteId>) -> Result<(), Error> {
         let link = self.link(route.link)?;
-        if route
-            .source
-            .is_some_and(|s| s.network.is_ipv4() != route.destination.network.is_ipv4())
+        if route.source.is_some_and(|s| s.network.is_ipv4() != route.destination.network.is_ipv4())
             || (route.destination.network.is_ipv6() && link.mtu < 1280)
         {
             return Err(Error::InvalidArgument);
         }
-        if let NextHop::Gateway(gateway) = route.next_hop {
-            self.check_address(gateway)?;
-            if gateway.address.is_ipv4() != route.destination.network.is_ipv4()
-                || gateway.zone.is_some_and(|zone| zone != route.link)
-            {
+        if let NextHop::Gateway(gw) = route.next_hop {
+            self.check_address(gw)?;
+            if gw.address.is_ipv4() != route.destination.network.is_ipv4() || gw.zone.is_some_and(|z| z != route.link) {
                 return Err(Error::InvalidArgument);
             }
         }
-        Ok(())
-    }
-
-    fn check_duplicate(&self, route: Route, except: Option<RouteId>) -> Result<(), Error> {
         for (slot, record) in self.routes.slots.iter().enumerate() {
-            if except.is_some_and(|id| id.0.slot == slot) {
-                continue;
-            }
-            if record.value.is_some_and(|r| r.ambiguous(route)) {
+            if except.is_none_or(|id| id.0.slot != slot) && record.value.is_some_and(|r| r.ambiguous(route)) {
                 return Err(Error::Duplicate);
             }
         }
         Ok(())
     }
 
-    pub fn add_route(&mut self, route: Route) -> Result<RouteId, Error> {
-        self.add_segment_route(route, &[])
-    }
-
-    /// A Segment Routing route (RFC 8754 4.1, an SR source node, as Linux seg6 inline encapsulation): a packet whose final destination D the route selects carries a Segment Routing Header listing `segments` S1..Sn and D, and is forwarded towards S1 over the route's link and next hop.
-    pub fn add_segment_route(
-        &mut self,
-        route: Route,
-        segments: &[Ipv6Addr],
-    ) -> Result<RouteId, Error> {
-        self.validate_route(route)?;
+    pub fn add_route(&mut self, route: Route) -> Result<RouteId, Error> { self.add_segment_route(route, &[]) }
+    pub fn add_segment_route(&mut self, route: Route, segments: &[Ipv6Addr]) -> Result<RouteId, Error> {
         let list = segment_list(route, segments)?;
-        self.check_duplicate(route, None)?;
-        let slot = self.routes.free()?;
-        let generation = self.next_generation()?;
-        let revision = self.next_revision()?;
+        self.validate_route(route, None)?;
+        let (slot, generation, revision) = (self.routes.free()?, self.next_generation()?, self.next_revision()?);
         let id = RouteId(self.routes.insert(self.context, slot, generation, route));
         self.route_segments[slot] = list;
         self.generation = generation;
@@ -960,31 +400,16 @@ impl PathService {
         Ok(id)
     }
 
-    pub fn route(&self, route: RouteId) -> Result<Route, Error> {
-        self.routes.get(self.context, route.0)
-    }
+    pub fn route(&self, route: RouteId) -> Result<Route, Error> { self.routes.get(self.context, route.0) }
+    pub fn route_segments(&self, route: RouteId) -> Result<&[Ipv6Addr], Error> { self.route(route)?; Ok(&self.route_segments[route.0.slot]) }
 
-    /// The segment list S1..Sn of a live route generation; empty for an
-    /// ordinary route.
-    pub fn route_segments(&self, route: RouteId) -> Result<&[Ipv6Addr], Error> {
-        self.route(route)?;
-        Ok(&self.route_segments[route.0.slot])
-    }
-
-    /// Replacement always creates fresh authority, even for identical text.
     pub fn replace_route(&mut self, old: RouteId, route: Route) -> Result<RouteId, Error> {
         self.route(old)?;
-        self.validate_route(route)?;
-        let list = segment_list(route, &[])?;
-        self.check_duplicate(route, Some(old))?;
-        let generation = self.next_generation()?;
-        let revision = self.next_revision()?;
+        self.validate_route(route, Some(old))?;
+        let (generation, revision) = (self.next_generation()?, self.next_revision()?);
         self.transfer_route_admin(old, generation, route);
-        let id = RouteId(
-            self.routes
-                .insert(self.context, old.0.slot, generation, route),
-        );
-        self.route_segments[old.0.slot] = list;
+        let id = RouteId(self.routes.insert(self.context, old.0.slot, generation, route));
+        self.route_segments[old.0.slot] = Box::default();
         self.generation = generation;
         self.commit_revision(revision);
         Ok(id)
@@ -999,18 +424,9 @@ impl PathService {
         Ok(())
     }
 
-    /// Selects by the final destination. A selected SR route derives the
-    /// forwarding destination S1 from its segment list.
-    pub fn resolve(&self, request: PathRequest) -> Result<ResolvedPath, Error> {
-        self.select(request, None)
-    }
-
-    /// Explicit originating source-route context, never inferred from ingress.
+    pub fn resolve(&self, request: PathRequest) -> Result<ResolvedPath, Error> { self.select(request, None) }
     pub fn resolve_via(&self, request: PathRequest, forwarding_destination: ScopedAddress) -> Result<ResolvedPath, Error> {
-        self.select(
-            request,
-            (forwarding_destination != request.destination).then_some(forwarding_destination),
-        )
+        self.select(request, (forwarding_destination != request.destination).then_some(forwarding_destination))
     }
 
     //= https://www.rfc-editor.org/rfc/rfc8201#section-3
@@ -1019,139 +435,66 @@ impl PathService {
     fn select(&self, request: PathRequest, explicit: Option<ScopedAddress>) -> Result<ResolvedPath, Error> {
         let matched = explicit.unwrap_or(request.destination);
         let source = self.source_address(request.source)?;
-        self.check_address(matched)?;
-        if matched.address.is_ipv4() != request.destination.address.is_ipv4() {
-            return Err(Error::InvalidArgument);
-        }
-        self.check_address(source)?;
-        self.check_address(request.destination)?;
-        if source.address.is_ipv4() != request.destination.address.is_ipv4()
-            || (source.zone.is_some()
-                && request.destination.zone.is_some()
-                && source.zone != request.destination.zone)
+        self.check_address(matched)?; self.check_address(source)?; self.check_address(request.destination)?;
+        if matched.address.is_ipv4() != request.destination.address.is_ipv4()
+            || source.address.is_ipv4() != request.destination.address.is_ipv4()
+            || (source.zone.is_some() && request.destination.zone.is_some() && source.zone != request.destination.zone)
         {
             return Err(Error::InvalidArgument);
         }
-        // Owner records only reference live links and are pruned on deletion.
-        if !self
-            .owners
-            .slots
-            .iter()
-            .any(|s| s.value.is_some_and(|o| o.source == request.source))
-        {
-            return Err(Error::SourceNotOwned);
-        }
+        if !self.owners.any(|(s, _)| s == request.source) { return Err(Error::SourceNotOwned); }
         let mut selected: Option<(RouteId, Route)> = None;
-        for (slot, record) in self.routes.slots.iter().enumerate() {
-            let Some(route) = record.value else {
-                continue;
-            };
-            let segment_route = !self.route_segments[slot].is_empty();
+        for (h, route) in self.routes.iter_live(self.context) {
+            let sr = !self.route_segments[h.slot].is_empty();
             if !route.destination.contains(matched.address)
-                // An SR route carries final destinations of its prefix; a
-                // scoped destination's scope ends at its own link.
-                || (segment_route && (explicit.is_some() || request.destination.zone.is_some()))
+                || (sr && (explicit.is_some() || request.destination.zone.is_some()))
                 || route.source.is_some_and(|p| !p.contains(source.address))
                 || route.dscp.is_some_and(|d| d != request.dscp)
-                // A scoped source may reach an unscoped destination, but only
-                // through its authoritative link, irrespective of precedence.
-                || source.zone.is_some_and(|zone| zone != route.link)
-                || matched.zone.is_some_and(|zone| zone != route.link)
-                || request
-                    .destination
-                    .zone
-                    .is_some_and(|zone| zone != route.link)
+                || [source.zone, matched.zone, request.destination.zone].into_iter().any(|z| z.is_some_and(|l| l != route.link))
             {
                 continue;
             }
-            if selected.is_none_or(|(_, old)| route.priority() > old.priority()) {
-                selected = Some((
-                    RouteId(Handle {
-                        context: self.context,
-                        slot,
-                        generation: record.generation,
-                    }),
-                    route,
-                ));
-            }
+            if selected.is_none_or(|(_, old)| route.priority() > old.priority()) { selected = Some((RouteId(h), route)); }
         }
         let (id, route) = selected.ok_or(Error::NoRoute)?;
         let link = self.link(route.link)?;
-        let forwarding_destination = match self.route_segments[id.0.slot].first() {
-            // Segments are unscoped unicast (`segment_list`).
-            Some(&first) => ScopedAddress {
-                address: IpAddr::V6(first),
-                zone: None,
-            },
-            None => matched,
+        let fwd = self.route_segments[id.0.slot].first()
+            .map_or(matched, |&first| ScopedAddress { address: IpAddr::V6(first), zone: None });
+        let (next_hop, forwarding) = match self.redirect_for(id, fwd, request.dscp) {
+            Some(r) => (PathNextHop::Address(r.target().address), r.generation()),
+            None => (match route.next_hop {
+                NextHop::OnLink => PathNextHop::Address(fwd.address),
+                NextHop::Gateway(g) => PathNextHop::Address(g.address),
+                NextHop::Forwarder(id) => PathNextHop::Forwarder(id),
+            }, 0),
         };
-        let (next_hop, forwarding) =
-            match self.redirect_for(id, forwarding_destination, request.dscp) {
-                Some(redirect) => (
-                    PathNextHop::Address(redirect.target().address),
-                    redirect.generation(),
-                ),
-                None => (
-                    match route.next_hop {
-                        NextHop::OnLink => PathNextHop::Address(forwarding_destination.address),
-                        NextHop::Gateway(g) => PathNextHop::Address(g.address),
-                        NextHop::Forwarder(id) => PathNextHop::Forwarder(id),
-                    },
-                    0,
-                ),
-            };
         Ok(ResolvedPath {
-            revision: self.revision,
+            revision: self.revision, first_hop_mtu: link.mtu, link_version: link.version,
             key: PathKey {
-                source: KeyHandle::new(request.source.0),
-                source_address: source.address,
-                destination: request.destination.address,
-                forwarding_destination: forwarding_destination.address,
-                dscp: request.dscp,
-                link: route.link,
-                next_hop,
-                route: KeyHandle::new(id.0),
-                forwarding,
+                source: request.source, source_address: source.address, destination: request.destination.address,
+                forwarding_destination: fwd.address, dscp: request.dscp, link: route.link, next_hop, route: id, forwarding,
             },
-            first_hop_mtu: link.mtu,
-            link_version: link.version,
         })
     }
 
-    /// Reconsider the entire route table, including newly shadowing entries.
-    /// Returns current physical facts only if the exact original selection is
-    /// still authoritative. A superseded key never silently migrates.
     pub fn validate_selection(&self, key: PathKey) -> Result<ResolvedPath, Error> {
-        if key.context() != self.context {
-            return Err(Error::ForeignContext);
-        }
+        if key.context() != self.context { return Err(Error::ForeignContext); }
         self.link(key.link)?;
-        // An SR route generation's segments are immutable: reselect by the
-        // final destination and compare the derived S1 with the rest of the
-        // key, never matching S1 against the route's destination prefix.
-        let current = if self.route_segments(key.route())?.is_empty() {
+        let current = if self.route_segments(key.route)?.is_empty() {
             self.resolve_via(key.request(), key.forwarding_destination())?
         } else {
             self.resolve(key.request())?
         };
-        if current.key != key {
-            return Err(Error::SelectionChanged);
-        }
-        Ok(current)
+        (current.key == key).then_some(current).ok_or(Error::SelectionChanged)
     }
 
-    pub const fn ipv4_plateaus(&self) -> Ipv4Plateaus {
-        self.plateaus
-    }
+    pub const fn ipv4_plateaus(&self) -> Ipv4Plateaus { self.plateaus }
 
-    /// Source-free live policy update, independent of forwarding identity.
     //= https://www.rfc-editor.org/rfc/rfc1191#section-7
     //= reason=T7 canonical bounded16 IPv4 policy selects nine contemporary values from AWS EC2 and Google VPC MTU documentation, RFC2516 PPPoE and RFC791 wire/fallback/floor limits. PathService defaults to this compact policy and atomically replaces validated tables at runtime without source changes; public tests exercise historical/custom/contemporary replacement and fallback. The low-level ntcp adapter preserves historical defaults and Error compatibility. The Host owner also replaces the table at runtime through Host::admin_set_ipv4_plateaus (the Administration capability, the same validated PathService replacement), which the ntcp-pathctl utility's plateaus command reaches through the opt-in local control socket of the native runtime and tun_echo, the counterpart of the suggested ioctl (ntcp-path-control tests/control.rs).
     //# We do not expect that the values in the table, especially for higher MTU levels, are going to be valid forever. The values given here are an implementation suggestion, NOT a specification or requirement. Implementors should use up-to-date references to pick a set of plateaus; it is important that the table not contain too many entries or the process of searching for a PMTU might waste Internet resources. Implementors should also make it convenient for customers without source code to update the table values in their systems (for example, the table in a BSD-derived Unix kernel could be changed using a new "ioctl" command).
     pub fn set_ipv4_plateaus(&mut self, table: Ipv4Plateaus) -> Result<(), Error> {
-        if self.plateaus == table {
-            return Ok(());
-        }
+        if self.plateaus == table { return Ok(()); }
         let revision = self.next_revision()?;
         self.plateaus = table;
         self.commit_revision(revision);
@@ -1163,101 +506,30 @@ impl PathService {
 mod tests {
     use super::*;
 
-    fn service() -> PathService {
-        PathService::new(
-            ContextId::new(1),
-            Limits {
-                links: 1,
-                sources: 1,
-                source_owners: 1,
-                routes: 1,
-                paths: 2,
-                clients: 2,
-            },
-            [1; 16],
-        )
-        .unwrap()
-    }
-
     #[test]
-    fn exhausted_counters_fail_before_mutation() {
-        let mut service = service();
-        service.generation = u64::MAX;
-        assert_eq!(
-            service.register_link(InterfaceKey(1), 1500),
-            Err(Error::Exhausted)
-        );
-        assert_eq!(service.usage().links, 0);
-        assert_eq!(service.revision(), 0);
-        service.generation = 0;
-        let link = service.register_link(InterfaceKey(1), 1500).unwrap();
-        service.revision = u64::MAX;
-        assert_eq!(service.set_link_mtu(link, 1492), Err(Error::Exhausted));
-        assert_eq!(service.remove_link(link), Err(Error::Exhausted));
-        assert_eq!(service.link(link).unwrap().mtu, 1500);
-        let policy = service.ipv4_plateaus();
-        assert_eq!(
-            service.set_ipv4_plateaus(Ipv4Plateaus::RFC1191),
-            Err(Error::Exhausted)
-        );
-        assert_eq!(service.ipv4_plateaus(), policy);
-        assert_eq!(service.revision(), u64::MAX);
-    }
-
-    #[test]
-    fn exhausted_admin_revision_fails_before_change() {
-        let mut service = service();
-        let link = service.register_link(InterfaceKey(1), 1500).unwrap();
-        let id = service
-            .add_route(Route {
-                destination: IpPrefix::new("0.0.0.0".parse().unwrap(), 0).unwrap(),
-                source: None,
-                dscp: None,
-                link,
-                next_hop: NextHop::OnLink,
-                metric: 0,
-            })
-            .unwrap();
-        service.admin_revision = u64::MAX;
-        let change = AdminChange {
-            target: AdminTarget::Route(id),
-            expected: 0,
-            policy: AdminPolicy {
-                discovery_disabled: true,
-                estimate: None,
-            },
-        };
-        assert_eq!(service.prepare_admin(change, 0, 600), Err(Error::Exhausted));
-        assert_eq!(service.route_administration(id).unwrap().policy, AdminPolicy::default());
-        // An identical (empty) policy needs no generation and still succeeds.
-        let noop = service
-            .prepare_admin(AdminChange {
-                policy: AdminPolicy::default(),
-                ..change
-            }, 0, 600)
-            .unwrap();
+    fn exhausted_counters_and_revisions_fail_before_mutation() {
+        let mut s = PathService::new(ContextId::new(1), Limits { links: 1, sources: 1, source_owners: 1, routes: 1, paths: 2, clients: 2 }, [1; 16]).unwrap();
+        s.generation = u64::MAX;
+        assert_eq!((s.register_link(InterfaceKey(1), 1500), s.usage().links, s.revision()), (Err(Error::Exhausted), 0, 0));
+        s.generation = 0;
+        let link = s.register_link(InterfaceKey(1), 1500).unwrap();
+        let rt = Route { destination: IpPrefix::new("0.0.0.0".parse().unwrap(), 0).unwrap(), source: None, dscp: None, link, next_hop: NextHop::OnLink, metric: 0 };
+        let id = s.add_route(rt).unwrap();
+        let rev = s.revision();
+        s.generation = u64::MAX;
+        assert_eq!((s.replace_route(id, rt), s.route(id), s.revision()), (Err(Error::Exhausted), Ok(rt), rev));
+        s.generation = 10;
+        s.revision = u64::MAX;
+        let policy = s.ipv4_plateaus();
+        assert_eq!((s.set_link_mtu(link, 1492), s.remove_link(link), s.set_ipv4_plateaus(Ipv4Plateaus::RFC1191), s.link(link).unwrap().mtu, s.ipv4_plateaus(), s.revision()),
+            (Err(Error::Exhausted), Err(Error::Exhausted), Err(Error::Exhausted), 1500, policy, u64::MAX));
+        s.revision = rev;
+        s.admin_revision = u64::MAX;
+        let change = AdminChange { target: AdminTarget::Route(id), expected: 0, policy: AdminPolicy { discovery_disabled: true, estimate: None } };
+        assert_eq!((s.prepare_admin(change, 0, 600), s.route_administration(id).unwrap().policy), (Err(Error::Exhausted), AdminPolicy::default()));
+        let noop = s.prepare_admin(AdminChange { policy: AdminPolicy::default(), ..change }, 0, 600).unwrap();
         assert!(noop.is_noop());
-        service.commit_admin(noop).unwrap();
-        assert_eq!(service.admin_revision(), u64::MAX);
-    }
-
-    #[test]
-    fn batch_generation_exhaustion_preserves_old_routes() {
-        let mut service = service();
-        let link = service.register_link(InterfaceKey(1), 1500).unwrap();
-        let route = Route {
-            destination: IpPrefix::new("0.0.0.0".parse().unwrap(), 0).unwrap(),
-            source: None,
-            dscp: None,
-            link,
-            next_hop: NextHop::OnLink,
-            metric: 0,
-        };
-        let id = service.add_route(route).unwrap();
-        let revision = service.revision();
-        service.generation = u64::MAX;
-        assert_eq!(service.replace_route(id, route), Err(Error::Exhausted));
-        assert_eq!(service.route(id), Ok(route));
-        assert_eq!(service.revision(), revision);
+        s.commit_admin(noop).unwrap();
+        assert_eq!(s.admin_revision(), u64::MAX);
     }
 }

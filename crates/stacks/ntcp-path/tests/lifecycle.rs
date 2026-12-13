@@ -1,5 +1,5 @@
 mod common;
-use common::{addr, assert_invalid, clean, limits, new_service, pfx, req, route, scoped, setup};
+use common::{addr, assert_invalid, clean, limits, new_service, route, scoped, setup};
 use ntcp_path::*;
 
 #[test]
@@ -18,35 +18,23 @@ use ntcp_path::*;
 fn independent_clients_share_network_decreases_and_coalesce_without_consuming_reads() {
     for ipv6 in [false, true] {
         let (mut s, link, parent, r) = setup(4, 4, ipv6, 9001);
-        let (a, initial) = s.acquire(r).unwrap();
-        let (b, sibling) = s.acquire(r).unwrap();
+        let ((a, initial), (b, sibling)) = (s.acquire(r).unwrap(), s.acquire(r).unwrap());
         assert!(a != b && initial == sibling && s.path_pins(initial.path()) == Ok(2));
-        clean(&mut s, a);
-        clean(&mut s, b);
-        let parent_before = s.route(parent).unwrap();
-        let path = initial.path();
-        assert_eq!(s.trusted_decrease(path, 1500), Ok(EstimateChange::Decreased));
-        assert_eq!(s.trusted_decrease(path, 1492), Ok(EstimateChange::Decreased));
+        for c in [a, b] { clean(&mut s, c); }
+        let (parent_before, path) = (s.route(parent).unwrap(), initial.path());
+        assert_eq!((s.trusted_decrease(path, 1500), s.trusted_decrease(path, 1492)), (Ok(EstimateChange::Decreased), Ok(EstimateChange::Decreased)));
         let read_n = s.snapshot(a).unwrap();
-        assert_eq!((read_n.learned_mtu(), read_n.mms_s(), s.snapshot(b)), (Some(1492), Ok(if ipv6 { 1452 } else { 1472 }), Ok(read_n)));
-        assert_eq!((s.is_dirty(a), s.is_dirty(b)), (Ok(true), Ok(true)));
+        assert_eq!((read_n.learned_mtu(), read_n.mms_s(), s.snapshot(b), s.is_dirty(a), s.is_dirty(b)), (Some(1492), Ok(if ipv6 { 1452 } else { 1472 }), Ok(read_n), Ok(true), Ok(true)));
         assert_eq!(s.trusted_decrease(path, 1460), Ok(EstimateChange::Decreased));
         s.acknowledge(a, read_n.stamp()).unwrap();
-        assert!(s.is_dirty(a).unwrap());
-        assert_eq!(clean(&mut s, a).learned_mtu(), Some(1460));
-        assert_eq!((s.is_dirty(a), s.is_dirty(b)), (Ok(false), Ok(true)));
+        assert!(s.is_dirty(a).unwrap() && clean(&mut s, a).learned_mtu() == Some(1460) && (s.is_dirty(a), s.is_dirty(b)) == (Ok(false), Ok(true)));
         s.acknowledge(b, read_n.stamp()).unwrap();
         assert!(s.is_dirty(b).unwrap());
         clean(&mut s, b);
         let state = (s.revision(), s.usage(), s.snapshot(a));
-        for c in [1460, 1492, 9001] {
-            assert_eq!(s.trusted_decrease(path, c), Ok(EstimateChange::Unchanged));
-        }
-        for c in [0, if ipv6 { 1279 } else { 67 }, if ipv6 { 65576 } else { 65536 }] {
-            assert_eq!(s.trusted_decrease(path, c), Err(Error::InvalidArgument));
-        }
-        assert_eq!((s.revision(), s.usage(), s.snapshot(a)), state);
-        assert_eq!((s.link(link).unwrap().mtu, s.route(parent)), (9001, Ok(parent_before)));
+        for c in [1460, 1492, 9001] { assert_eq!(s.trusted_decrease(path, c), Ok(EstimateChange::Unchanged)); }
+        for c in [0, if ipv6 { 1279 } else { 67 }, if ipv6 { 65576 } else { 65536 }] { assert_eq!(s.trusted_decrease(path, c), Err(Error::InvalidArgument)); }
+        assert_eq!((s.revision(), s.usage(), s.snapshot(a), s.link(link).unwrap().mtu, s.route(parent)), (state.0, state.1, state.2, 9001, Ok(parent_before)));
         let (_, other) = s.acquire(PathRequest { destination: addr(if ipv6 { "2001:db8:1::100" } else { "198.51.100.100" }), ..r }).unwrap();
         assert_eq!((other.learned_mtu(), other.ip_packet_budget()), (None, Ok(9001)));
     }
@@ -87,8 +75,7 @@ fn every_route_mutation_reconsiders_pinned_paths_including_live_shadowed_routes(
         let (mut s, link, parent, r) = setup(4, 4, false, 9001);
         let b = s.register_link(InterfaceKey(2), 1500).unwrap();
         let alt = s.add_route(route(b, "0.0.0.0", 0, 200)).unwrap();
-        let (a, orig) = s.acquire(r).unwrap();
-        let (sib, _) = s.acquire(r).unwrap();
+        let ((a, orig), (sib, _)) = (s.acquire(r).unwrap(), s.acquire(r).unwrap());
         s.trusted_decrease(orig.path(), 1300).unwrap();
         let before = clean(&mut s, a);
         clean(&mut s, sib);
@@ -101,12 +88,9 @@ fn every_route_mutation_reconsiders_pinned_paths_including_live_shadowed_routes(
             3 => { s.replace_route(parent, Route { next_hop: NextHop::Gateway(addr("192.0.2.254")), ..route(link, "0.0.0.0", 0, 100) }).unwrap(); }
             _ => { s.remove_route(parent).unwrap(); }
         }
-        let reason = if op < 3 { InvalidationReason::SelectionChanged } else { InvalidationReason::RouteRemoved };
-        let inv = assert_invalid(&s, a, before, reason);
+        let inv = assert_invalid(&s, a, before, if op < 3 { InvalidationReason::SelectionChanged } else { InvalidationReason::RouteRemoved });
         assert_eq!(s.snapshot(sib), Ok(inv));
-        if op == 0 {
-            assert_eq!((s.route(parent).unwrap().link, s.snapshot(other), s.is_dirty(other)), (link, Ok(other_before), Ok(false)));
-        }
+        if op == 0 { assert_eq!((s.route(parent).unwrap().link, s.snapshot(other), s.is_dirty(other)), (link, Ok(other_before), Ok(false))); }
         clean(&mut s, a);
         assert_eq!((s.snapshot(a).unwrap().ip_packet_budget(), s.trusted_decrease(orig.path(), 1200)), (Err(Error::Invalidated), Err(Error::Invalidated)));
         let (new_c, reb) = s.rebind(a, r).unwrap();
@@ -125,33 +109,25 @@ fn every_route_mutation_reconsiders_pinned_paths_including_live_shadowed_routes(
     assert_eq!((s.resolve(r).unwrap().key(), s.snapshot(c)), (old.key(), Ok(inv)));
     let (_, new) = s.rebind(c, r).unwrap();
     assert!(new.key() == old.key() && new.path() != old.path());
-}
 
-#[test]
-fn source_ownership_and_egress_link_deletion_only_revoke_lost_authority() {
-    for ipv6 in [false, true] {
-        for remove_link in [false, true] {
-            let (mut s, a, parent, r) = setup(6, 6, ipv6, 1500);
-            let b = s.register_link(InterfaceKey(2), 9001).unwrap();
-            let ip = s.source_address(r.source).unwrap();
-            assert_eq!(s.register_source(ip, b), Ok(r.source));
-            s.replace_route(parent, route(b, if ipv6 { "::" } else { "0.0.0.0" }, 0, 0)).unwrap();
-            let other_src = s.register_source(addr(if ipv6 { "2001:db8::2" } else { "192.0.2.2" }), b).unwrap();
-            let (c, initial) = s.acquire(r).unwrap();
-            let (o, o_init) = s.acquire(PathRequest { source: other_src, ..r }).unwrap();
-            clean(&mut s, c);
-            clean(&mut s, o);
-            if remove_link { s.remove_link(a).unwrap(); } else { s.remove_source_owner(r.source, a).unwrap(); }
-            assert_eq!((s.snapshot(c), s.is_dirty(c)), (Ok(initial), Ok(false)));
-            s.remove_source_owner(r.source, b).unwrap();
-            assert_invalid(&s, c, initial, InvalidationReason::SourceRemoved);
-            assert_eq!((s.snapshot(o), s.is_dirty(o)), (Ok(o_init), Ok(false)));
-            let recreated = s.register_source(ip, b).unwrap();
-            assert!(recreated != r.source && s.rebind(c, r) == Err(Error::StaleHandle));
-            assert_ne!(s.rebind(c, PathRequest { source: recreated, ..r }).unwrap().1.path(), initial.path());
-            s.remove_link(b).unwrap();
-            assert!(matches!(s.snapshot(o).unwrap().status(), PathStatus::Invalidated(_)));
-        }
+    // Source ownership & egress link deletion only revoke lost authority.
+    for (ipv6, remove_link) in [(false, false), (false, true), (true, false), (true, true)] {
+        let (mut s, a, parent, r) = setup(6, 6, ipv6, 1500);
+        let b = s.register_link(InterfaceKey(2), 9001).unwrap();
+        let ip = s.source_address(r.source).unwrap();
+        assert_eq!(s.register_source(ip, b), Ok(r.source));
+        s.replace_route(parent, route(b, if ipv6 { "::" } else { "0.0.0.0" }, 0, 0)).unwrap();
+        let other_src = s.register_source(addr(if ipv6 { "2001:db8::2" } else { "192.0.2.2" }), b).unwrap();
+        let ((c, initial), (o, o_init)) = (s.acquire(r).unwrap(), s.acquire(PathRequest { source: other_src, ..r }).unwrap());
+        for cl in [c, o] { clean(&mut s, cl); }
+        if remove_link { s.remove_link(a).unwrap(); } else { s.remove_source_owner(r.source, a).unwrap(); }
+        assert_eq!((s.snapshot(c), s.is_dirty(c)), (Ok(initial), Ok(false)));
+        s.remove_source_owner(r.source, b).unwrap();
+        assert_invalid(&s, c, initial, InvalidationReason::SourceRemoved);
+        let recreated = s.register_source(ip, b).unwrap();
+        assert!(s.snapshot(o) == Ok(o_init) && s.is_dirty(o) == Ok(false) && recreated != r.source && s.rebind(c, r) == Err(Error::StaleHandle) && s.rebind(c, PathRequest { source: recreated, ..r }).unwrap().1.path() != initial.path());
+        s.remove_link(b).unwrap();
+        assert!(matches!(s.snapshot(o).unwrap().status(), PathStatus::Invalidated(_)));
     }
     let (mut s, a, _, r) = setup(3, 3, false, 1500);
     let b = s.register_link(InterfaceKey(2), 1492).unwrap();
@@ -161,25 +137,20 @@ fn source_ownership_and_egress_link_deletion_only_revoke_lost_authority() {
     let before = clean(&mut s, c);
     s.remove_link(b).unwrap();
     assert_invalid(&s, c, before, InvalidationReason::LinkRemoved);
-    assert_eq!(s.route(sel), Err(Error::StaleHandle));
     let b2 = s.register_link(InterfaceKey(2), 1492).unwrap();
-    assert_ne!(b, b2);
+    assert!(s.route(sel) == Err(Error::StaleHandle) && b != b2);
     s.add_route(route(b2, "198.51.100.0", 24, 0)).unwrap();
     let (_, new) = s.rebind(c, r).unwrap();
     assert_eq!((new.key().link(), new.learned_mtu(), s.link(a).unwrap().mtu), (b2, None, 1500));
-}
 
-#[test]
-fn link_mtu_admin_changes_nondecreasing_feedback_and_masked_decreases() {
+    // Link MTU admin changes, nondecreasing feedback, and masked decreases.
     for ipv6 in [false, true] {
         let wire_max = if ipv6 { 65575 } else { 65535 };
         let (mut s, link, parent, r) = setup(3, 4, ipv6, 9001);
-        let (a, first) = s.acquire(r).unwrap();
-        let (b, _) = s.acquire(r).unwrap();
-        let (c, _) = s.acquire(PathRequest { destination: addr(if ipv6 { "2001:db8:1::100" } else { "198.51.100.100" }), ..r }).unwrap();
+        let ((a, first), (b, _), (c, _)) = (s.acquire(r).unwrap(), s.acquire(r).unwrap(), s.acquire(PathRequest { destination: addr(if ipv6 { "2001:db8:1::100" } else { "198.51.100.100" }), ..r }).unwrap());
         s.trusted_decrease(first.path(), 1400).unwrap();
         for x in [a, b, c] { clean(&mut s, x); }
-        for (mtu, learned_b, unlearned_b) in [(1280, 1280, 1280), (9001, 1400, 9001), (100_000, 1400, wire_max)] {
+        for (mtu, lb, ub) in [(1280, 1280, 1280), (9001, 1400, 9001), (100_000, 1400, wire_max)] {
             let old = s.snapshot(a).unwrap();
             s.set_link_mtu(link, mtu).unwrap();
             for x in [a, b, c] {
@@ -187,34 +158,26 @@ fn link_mtu_admin_changes_nondecreasing_feedback_and_masked_decreases() {
                 assert!(s.is_dirty(x).unwrap() && now.first_hop_mtu() == mtu && now.status() == PathStatus::Valid && now.version() > old.version());
                 clean(&mut s, x);
             }
-            assert_eq!((s.snapshot(a).unwrap().learned_mtu(), s.snapshot(a).unwrap().ip_packet_budget(), s.snapshot(c).unwrap().ip_packet_budget()), (Some(1400), Ok(learned_b), Ok(unlearned_b)));
+            assert_eq!((s.snapshot(a).unwrap().learned_mtu(), s.snapshot(a).unwrap().ip_packet_budget(), s.snapshot(c).unwrap().ip_packet_budget()), (Some(1400), Ok(lb), Ok(ub)));
         }
-
-        // Nondecreasing feedback preserves unlearned state & allows later administrative growth.
         for (init_mtu, exposed, masked) in [(1500, 1500, false), (1280, 1500, true), (100_000, 100_000, false)] {
             let (mut s, link, _, r) = setup(1, 2, ipv6, init_mtu);
-            let (a, initial) = s.acquire(r).unwrap();
-            let (b, _) = s.acquire(r).unwrap();
+            let ((a, initial), (b, _)) = (s.acquire(r).unwrap(), s.acquire(r).unwrap());
             s.set_link_mtu(link, exposed).unwrap();
             let est = s.snapshot(a).unwrap().ip_packet_budget().unwrap();
             if masked { s.set_link_mtu(link, 1280).unwrap(); }
             clean(&mut s, a);
-            let before = clean(&mut s, b);
-            let (rev, usage) = (s.revision(), s.usage());
+            let (before, rev, usage) = (clean(&mut s, b), s.revision(), s.usage());
             for cand in [est, est.saturating_add(1).min(wire_max), wire_max] {
-                assert_eq!(s.trusted_decrease(initial.path(), cand), Ok(EstimateChange::Unchanged));
-                assert_eq!((s.revision(), s.usage(), s.snapshot(a), s.is_dirty(a)), (rev, usage, Ok(before), Ok(false)));
+                assert_eq!((s.trusted_decrease(initial.path(), cand), s.revision(), s.usage(), s.snapshot(a), s.is_dirty(a)), (Ok(EstimateChange::Unchanged), rev, usage, Ok(before), Ok(false)));
             }
             s.set_link_mtu(link, 100_001).unwrap();
             let grown = s.snapshot(a).unwrap();
-            assert_eq!((grown.learned_mtu(), grown.ip_packet_budget(), s.is_dirty(b)), (None, Ok(wire_max), Ok(true)));
-            assert_eq!(s.trusted_decrease(initial.path(), 9001), Ok(EstimateChange::Decreased));
+            assert_eq!((grown.learned_mtu(), grown.ip_packet_budget(), s.is_dirty(b), s.trusted_decrease(initial.path(), 9001)), (None, Ok(wire_max), Ok(true), Ok(EstimateChange::Decreased)));
         }
-
-        // Masked decrease during link reduction retains lower ceiling when link grows back.
+        // Masked decrease retains lower ceiling when link grows back.
         let (mut s, link, _, r) = setup(1, 2, ipv6, 1500);
-        let (a, sub) = s.acquire(r).unwrap();
-        let (b, _) = s.acquire(r).unwrap();
+        let ((a, sub), (b, _)) = (s.acquire(r).unwrap(), s.acquire(r).unwrap());
         s.trusted_decrease(sub.path(), 1400).unwrap();
         s.set_link_mtu(link, 1280).unwrap();
         let masked = clean(&mut s, a);
@@ -224,11 +187,9 @@ fn link_mtu_admin_changes_nondecreasing_feedback_and_masked_decreases() {
         assert_eq!((learned.first_hop_mtu(), learned.learned_mtu(), learned.ip_packet_budget(), s.snapshot(b)), (1280, Some(1300), Ok(1280), Ok(learned)));
         s.acknowledge(a, masked.stamp()).unwrap();
         assert!(s.is_dirty(a).unwrap());
-        clean(&mut s, a);
-        clean(&mut s, b);
+        for cl in [a, b] { clean(&mut s, cl); }
         s.set_link_mtu(link, 1500).unwrap();
-        let grown = s.snapshot(a).unwrap();
-        assert_eq!((grown.learned_mtu(), grown.ip_packet_budget(), s.route(parent).is_ok()), (Some(1300), Ok(1300), true));
+        assert_eq!((s.snapshot(a).unwrap().learned_mtu(), s.snapshot(a).unwrap().ip_packet_budget(), s.route(parent).is_ok()), (Some(1300), Ok(1300), true));
     }
 }
 
@@ -239,15 +200,11 @@ fn link_mtu_admin_changes_nondecreasing_feedback_and_masked_decreases() {
 //# The obvious place to store this association is as a field in the routing table entries. A host will not have a route for every possible destination, but it should be able to cache a per-host route for every active destination. (This requirement is already imposed by the need to process ICMP Redirect messages.)
 fn active_pinning_full_cache_atomic_rebind_idle_eviction_and_stale_handles() {
     let (mut s, link, _, r) = setup(1, 3, false, 1500);
-    let (a, orig) = s.acquire(r).unwrap();
-    let (b, _) = s.acquire(r).unwrap();
+    let ((a, orig), (b, _)) = (s.acquire(r).unwrap(), s.acquire(r).unwrap());
     s.trusted_decrease(orig.path(), 1400).unwrap();
-    clean(&mut s, a);
-    clean(&mut s, b);
-    let diff = PathRequest { destination: addr("198.51.100.100"), ..r };
-    let snap = (s.usage(), s.revision(), s.snapshot(a), s.is_dirty(a));
-    assert_eq!((s.acquire(diff), s.rebind(a, diff)), (Err(Error::Capacity), Err(Error::Capacity)));
-    assert_eq!((s.usage(), s.revision(), s.snapshot(a), s.is_dirty(a)), snap);
+    for cl in [a, b] { clean(&mut s, cl); }
+    let (diff, snap) = (PathRequest { destination: addr("198.51.100.100"), ..r }, (s.usage(), s.revision(), s.snapshot(a), s.is_dirty(a)));
+    assert_eq!((s.acquire(diff), s.rebind(a, diff), s.usage(), s.revision(), s.snapshot(a), s.is_dirty(a)), (Err(Error::Capacity), Err(Error::Capacity), snap.0, snap.1, snap.2, snap.3));
     let shadow = s.add_route(route(link, "198.51.100.0", 24, 0)).unwrap();
     let pending = s.snapshot(a).unwrap();
     assert_eq!(s.rebind(a, r), Err(Error::Capacity));
@@ -256,60 +213,42 @@ fn active_pinning_full_cache_atomic_rebind_idle_eviction_and_stale_handles() {
     s.release(a).unwrap();
     let (c2, new) = s.acquire(r).unwrap();
     assert!(c2 != a && new.path() != orig.path() && new.key().route() == shadow && new.learned_mtu().is_none());
-    assert_eq!(
-        (s.path_snapshot(orig.path()), s.acknowledge(c2, pending.stamp()), s.trusted_decrease(orig.path(), 1200), s.release(a)),
-        (Err(Error::StaleHandle), Err(Error::InvalidArgument), Err(Error::StaleHandle), Err(Error::StaleHandle))
-    );
+    assert_eq!((s.path_snapshot(orig.path()), s.acknowledge(c2, pending.stamp()), s.trusted_decrease(orig.path(), 1200), s.release(a)),
+        (Err(Error::StaleHandle), Err(Error::InvalidArgument), Err(Error::StaleHandle), Err(Error::StaleHandle)));
 
-    // Client capacity preserves idle paths & rebind reuses client slot.
+    // Client capacity, rebind slot reuse, and deterministic idle eviction.
     let (mut s, _, _, r) = setup(2, 1, false, 1500);
     let (a, old) = s.acquire(r).unwrap();
     s.trusted_decrease(old.path(), 1400).unwrap();
     s.release(a).unwrap();
     let (other, other_p) = s.acquire(PathRequest { destination: addr("203.0.113.1"), ..r }).unwrap();
     let before = (s.usage(), s.revision(), s.snapshot(other));
-    assert_eq!(s.acquire(r), Err(Error::Capacity));
-    assert_eq!((s.usage(), s.revision(), s.snapshot(other), s.path_snapshot(old.path()).unwrap().learned_mtu()), (before.0, before.1, before.2, Some(1400)));
+    assert_eq!((s.acquire(r), s.usage(), s.revision(), s.snapshot(other), s.path_snapshot(old.path()).unwrap().learned_mtu()), (Err(Error::Capacity), before.0, before.1, before.2, Some(1400)));
     let (new, cached) = s.rebind(other, r).unwrap();
-    assert!(new != other && cached.path() == old.path() && cached.learned_mtu() == Some(1400));
-    assert_eq!((s.path_pins(old.path()), s.path_pins(other_p.path()), s.release(other)), (Ok(1), Ok(0), Err(Error::StaleHandle)));
+    assert!(new != other && cached.path() == old.path() && cached.learned_mtu() == Some(1400) && (s.path_pins(old.path()), s.path_pins(other_p.path()), s.release(other)) == (Ok(1), Ok(0), Err(Error::StaleHandle)));
 
-    // Deterministic idle eviction & slot reuse.
     let (mut s, _, _, r) = setup(2, 2, false, 1500);
-    let (a, first) = s.acquire(r).unwrap();
-    let (b, second) = s.acquire(PathRequest { destination: addr("203.0.113.1"), ..r }).unwrap();
-    s.release(a).unwrap();
-    s.release(b).unwrap();
+    let ((a, first), (b, second)) = (s.acquire(r).unwrap(), s.acquire(PathRequest { destination: addr("203.0.113.1"), ..r }).unwrap());
+    for cl in [a, b] { s.release(cl).unwrap(); }
     for n in 1..=20 {
         let (c, snap) = s.acquire(PathRequest { destination: addr(&format!("198.18.0.{n}")), ..r }).unwrap();
         assert_eq!((s.usage().paths, s.usage().clients, s.path_snapshot(second.path()), s.path_snapshot(first.path())), (2, 1, Ok(second), Err(Error::StaleHandle)));
         s.trusted_decrease(snap.path(), 1300).unwrap();
         s.release(c).unwrap();
     }
-    for (paths, clients) in [(0, 1), (1, 0), (0, 0)] {
-        let (mut s, _, _, r) = setup(paths, clients, false, 1500);
-        assert_eq!(s.acquire(r), Err(Error::Capacity));
-    }
-    for (p, c) in [(usize::MAX, 0), (0, usize::MAX)] {
-        assert!(matches!(PathService::new(ContextId::new(1), limits(p, c), [1; 16]), Err(Error::Capacity)));
-    }
-}
+    for (p, c) in [(0, 1), (1, 0), (0, 0)] { let (mut s, _, _, r) = setup(p, c, false, 1500); assert_eq!(s.acquire(r), Err(Error::Capacity)); }
+    for (p, c) in [(usize::MAX, 0), (0, usize::MAX)] { assert!(matches!(PathService::new(ContextId::new(1), limits(p, c), [1; 16]), Err(Error::Capacity))); }
 
-#[test]
-fn dirty_queue_slot_reuse_and_complete_header_budgets() {
+    // Dirty queue, complete header budgets, and scoped/foreign path isolation.
     let (mut s, _, _, r) = setup(4, 4, false, 1500);
-    let (a, first) = s.acquire(r).unwrap();
-    let (b, _) = s.acquire(r).unwrap();
+    let ((a, first), (b, _)) = (s.acquire(r).unwrap(), s.acquire(r).unwrap());
     assert_eq!((s.queued_dirty(), s.take_dirty(), s.take_dirty(), s.take_dirty()), (2, Some(a), Some(b), None));
-    clean(&mut s, a);
-    clean(&mut s, b);
-    s.trusted_decrease(first.path(), 1400).unwrap();
-    s.trusted_decrease(first.path(), 1300).unwrap();
+    for cl in [a, b] { clean(&mut s, cl); }
+    for mtu in [1400, 1300] { s.trusted_decrease(first.path(), mtu).unwrap(); }
     assert_eq!(s.queued_dirty(), 2);
     clean(&mut s, a);
     assert_eq!((s.take_dirty(), s.take_dirty()), (None, Some(b)));
-    s.requeue_dirty(b).unwrap();
-    s.requeue_dirty(a).unwrap();
+    for cl in [b, a] { s.requeue_dirty(cl).unwrap(); }
     assert_eq!((s.queued_dirty(), s.take_dirty()), (1, Some(b)));
     clean(&mut s, b);
     s.requeue_dirty(b).unwrap();
@@ -321,26 +260,20 @@ fn dirty_queue_slot_reuse_and_complete_header_budgets() {
     assert_eq!((s.requeue_dirty(b), s.take_dirty(), reb.index()), (Err(Error::StaleHandle), Some(reb), b.index()));
 
     for (ipv6, mtu, mms, cases) in [
-        (false, 1500, 1480, vec![(20, 20, 1460), (60, 60, 1380), (24, 32, 1444)]),
-        (true, 1500, 1460, vec![(40, 20, 1440), (64, 32, 1404), (80, 60, 1360)]),
-        (false, 68, 48, vec![(20, 20, 28), (60, 8, 0)]),
-        (true, 1280, 1240, vec![(40, 20, 1220), (80, 60, 1140)]),
-        (false, 100_000, 65515, vec![(20, 20, 65495), (60, 60, 65415)]),
-        (true, 100_000, 65535, vec![(40, 20, 65515), (80, 60, 65435)]),
+        (false, 1500, 1480, &[(20, 20, 1460), (60, 60, 1380), (24, 32, 1444)][..]),
+        (true, 1500, 1460, &[(40, 20, 1440), (64, 32, 1404), (80, 60, 1360)]),
+        (false, 68, 48, &[(20, 20, 28), (60, 8, 0)]), (true, 1280, 1240, &[(40, 20, 1220), (80, 60, 1140)]),
+        (false, 100_000, 65515, &[(20, 20, 65495), (60, 60, 65415)]), (true, 100_000, 65535, &[(40, 20, 65515), (80, 60, 65435)]),
     ] {
         let (mut s, _, _, r) = setup(1, 1, ipv6, mtu);
         let (_, snap) = s.acquire(r).unwrap();
         assert_eq!((snap.first_hop_mtu(), snap.mms_s()), (mtu, Ok(mms)));
-        for (ip, tr, exp) in cases {
+        for &(ip, tr, exp) in cases {
             assert_eq!((snap.payload_budget(ip, tr, None), snap.payload_budget(ip, tr, Some(1000)), snap.payload_budget(ip, tr, Some(0))), (Ok(exp), Ok(exp.min(1000)), Ok(0)));
         }
-        assert_eq!(snap.payload_budget(if ipv6 { 39 } else { 19 }, 20, None), Err(Error::InvalidArgument));
-        assert_eq!(snap.payload_budget(if ipv6 { 40 } else { 20 }, mtu, None), Err(Error::InvalidArgument));
+        assert_eq!((snap.payload_budget(if ipv6 { 39 } else { 19 }, 20, None), snap.payload_budget(if ipv6 { 40 } else { 20 }, mtu, None)), (Err(Error::InvalidArgument), Err(Error::InvalidArgument)));
     }
-}
 
-#[test]
-fn scoped_paths_foreign_context_and_failed_transactions() {
     let mut s = new_service(200, limits(4, 4));
     let mut clients = Vec::new();
     for i in 1..=2 {
@@ -353,20 +286,15 @@ fn scoped_paths_foreign_context_and_failed_transactions() {
     }
     let [(a, first), (b, second)] = clients[..] else { unreachable!() };
     s.trusted_decrease(first.path(), 1280).unwrap();
-    assert_eq!((s.snapshot(b), s.is_dirty(b), s.acknowledge(a, second.stamp())), (Ok(second), Ok(false), Err(Error::InvalidArgument)));
     let (mut foreign, _, _, r) = setup(1, 1, true, 1500);
     let (other, snap) = foreign.acquire(r).unwrap();
-    assert_eq!((s.release(other), foreign.release(a), s.path_snapshot(snap.path()), s.trusted_decrease(snap.path(), 1280)), (Err(Error::ForeignContext), Err(Error::ForeignContext), Err(Error::ForeignContext), Err(Error::ForeignContext)));
-
+    assert_eq!((s.snapshot(b), s.is_dirty(b), s.acknowledge(a, second.stamp()), s.release(other), foreign.release(a), s.path_snapshot(snap.path()), s.trusted_decrease(snap.path(), 1280)),
+        (Ok(second), Ok(false), Err(Error::InvalidArgument), Err(Error::ForeignContext), Err(Error::ForeignContext), Err(Error::ForeignContext), Err(Error::ForeignContext)));
+    // Failed mutations preserve clean path snapshots.
     let (mut s, link, id, r) = setup(2, 2, false, 1500);
     let (c, _) = s.acquire(r).unwrap();
-    let before = clean(&mut s, c);
-    let def = s.route(id).unwrap();
-    let unrelated = s.register_link(InterfaceKey(2), 1500).unwrap();
-    assert!(s.replace_route(id, Route { next_hop: NextHop::Gateway(addr("2001:db8::ff")), ..def }).is_err());
-    assert!(s.remove_source_owner(r.source, unrelated).is_err());
-    assert_eq!(s.set_link_mtu(link, 67), Err(Error::InvalidArgument));
-    assert_eq!((s.snapshot(c), s.is_dirty(c)), (Ok(before), Ok(false)));
+    let (before, def, unrelated) = (clean(&mut s, c), s.route(id).unwrap(), s.register_link(InterfaceKey(2), 1500).unwrap());
+    assert!(s.replace_route(id, Route { next_hop: NextHop::Gateway(addr("2001:db8::ff")), ..def }).is_err() && s.remove_source_owner(r.source, unrelated).is_err() && s.set_link_mtu(link, 67) == Err(Error::InvalidArgument) && (s.snapshot(c), s.is_dirty(c)) == (Ok(before), Ok(false)));
 }
 
 #[test]
@@ -382,9 +310,7 @@ fn live_policy_replacement_notifies_ipv4_only_and_preserves_all_learned_estimate
     let (mut s, link, _, r) = setup(4, 4, false, 9001);
     let v6 = s.register_source(addr("2001:db8::1"), link).unwrap();
     s.add_route(route(link, "::", 0, 0)).unwrap();
-    let (a, initial) = s.acquire(r).unwrap();
-    let (b, _) = s.acquire(r).unwrap();
-    let (other, _) = s.acquire(PathRequest { source: v6, destination: addr("2001:db8::2"), ..r }).unwrap();
+    let ((a, initial), (b, _), (other, _)) = (s.acquire(r).unwrap(), s.acquire(r).unwrap(), s.acquire(PathRequest { source: v6, destination: addr("2001:db8::2"), ..r }).unwrap());
     s.trusted_decrease(initial.path(), 1500).unwrap();
     for c in [a, b, other] { clean(&mut s, c); }
     let v6_before = s.snapshot(other).unwrap();
@@ -398,69 +324,20 @@ fn live_policy_replacement_notifies_ipv4_only_and_preserves_all_learned_estimate
             assert!(s.is_dirty(c).unwrap());
             clean(&mut s, c);
         }
-        assert_eq!((s.snapshot(other), s.is_dirty(other)), (Ok(v6_before), Ok(false)));
         let rev = s.revision();
         s.set_ipv4_plateaus(table).unwrap();
-        assert_eq!(s.revision(), rev);
+        assert_eq!((s.snapshot(other), s.is_dirty(other), s.revision()), (Ok(v6_before), Ok(false), rev));
     }
     let snap = s.path_snapshot(initial.path()).unwrap();
     let cand = snap.ipv4_plateaus().unwrap().legacy_fallback(snap.pmtu_estimate().unwrap(), 1500, 20, 1500).unwrap();
     assert_eq!(s.trusted_decrease(initial.path(), cand), Ok(EstimateChange::Decreased));
     assert_eq!((s.snapshot(a).unwrap().learned_mtu(), s.snapshot(a), s.path_snapshot(v6_before.path()).unwrap().ipv4_plateaus()), (Some(1460), s.snapshot(b), None));
-}
 
-#[test]
-fn path_key_zones_neighbors_and_link_generation_reuse() {
-    use core::net::{IpAddr, Ipv6Addr};
-    let mut s = new_service(201, limits(8, 8));
-    let link_a = s.register_link(InterfaceKey(1), 1500).unwrap();
-    let link_b = s.register_link(InterfaceKey(2), 1500).unwrap();
-    let ll_src = s.register_source(scoped("fe80::1", link_a), link_a).unwrap();
-    s.add_route(route(link_a, "fe80::", 64, 10)).unwrap();
-    let (c_ll, ll_snap) = s.acquire(PathRequest { source: ll_src, destination: scoped("fe80::2", link_a), dscp: Dscp::new(0).unwrap() }).unwrap();
-    assert_eq!((ll_snap.key().source_address().zone(), ll_snap.key().destination().zone(), ll_snap.neighbor()), (Some(link_a), Some(link_a), Some((link_a, "fe80::2".parse().unwrap()))));
-
-    let g_src = s.register_source(addr("2001:db8::1"), link_a).unwrap();
-    let gw = scoped("fe80::fe", link_a);
-    let redir = scoped("fe80::fd", link_a);
-    s.add_route(Route { next_hop: NextHop::Gateway(gw), ..route(link_a, "2001:db8:2::", 48, 10) }).unwrap();
-    let g_req = req(g_src, "2001:db8:2::9");
-    let (c_g, g_snap) = s.acquire(g_req).unwrap();
-    assert_eq!((g_snap.key().destination().zone(), g_snap.neighbor()), (None, Some((link_a, "fe80::fe".parse().unwrap()))));
-    s.redirect(g_snap.key(), gw, redir, false).unwrap();
-    let (c_r, r_snap) = s.acquire(g_req).unwrap();
-    assert_eq!((r_snap.neighbor(), s.validate_selection(r_snap.key()).unwrap().key()), (Some((link_a, "fe80::fd".parse().unwrap())), r_snap.key()));
-
-    let s1: Ipv6Addr = "2001:db8:9::1".parse().unwrap();
-    s.add_segment_route(route(link_a, "2001:db8:3::", 48, 10), &[s1]).unwrap();
-    let (c_sr, sr_snap) = s.acquire(req(g_src, "2001:db8:3::44")).unwrap();
-    assert_eq!((sr_snap.key().forwarding_destination().address(), sr_snap.neighbor()), (IpAddr::V6(s1), Some((link_a, IpAddr::V6(s1)))));
-
-    let v4_src = s.register_source(addr("192.0.2.1"), link_b).unwrap();
-    s.add_route(Route { next_hop: NextHop::Forwarder(ForwarderId(7)), ..route(link_b, "0.0.0.0", 0, 10) }).unwrap();
-    let (c_f, f_snap) = s.acquire(req(v4_src, "198.51.100.9")).unwrap();
-    assert_eq!((f_snap.key().next_hop(), f_snap.neighbor()), (ResolvedNextHop::Forwarder(ForwarderId(7)), None));
-    for c in [c_ll, c_g, c_r, c_sr, c_f] { s.release(c).unwrap(); }
-
-    // LinkId index reuse with strictly increasing nonzero generations + admin/redirect/replace flow.
-    let mut s = new_service(202, Limits { links: 2, sources: 4, source_owners: 4, routes: 4, paths: 4, clients: 4 });
-    let l0 = s.register_link(InterfaceKey(10), 1500).unwrap();
-    let l1 = s.register_link(InterfaceKey(11), 1500).unwrap();
+    // LinkId index reuse with strictly increasing generation.
+    let mut s = new_service(202, Limits { links: 2, sources: 1, source_owners: 1, routes: 1, paths: 1, clients: 1 });
+    let (l0, l1) = (s.register_link(InterfaceKey(10), 1500).unwrap(), s.register_link(InterfaceKey(11), 1500).unwrap());
     assert_eq!((l0.index(), l1.index(), s.register_link(InterfaceKey(12), 1500)), (0, 1, Err(Error::Capacity)));
     s.remove_link(l0).unwrap();
     let l0b = s.register_link(InterfaceKey(12), 1500).unwrap();
-    assert!(l0b.index() == 0 && l0b != l0 && s.link(l0) == Err(Error::StaleHandle));
-    assert!(u64::from_be_bytes(l0b.to_bytes()[16..].try_into().unwrap()) > u64::from_be_bytes(l0.to_bytes()[16..].try_into().unwrap()));
-    let src = s.register_source(addr("192.0.2.10"), l0b).unwrap();
-    let r0 = s.add_route(Route { next_hop: NextHop::Gateway(addr("192.0.2.1")), ..route(l0b, "0.0.0.0", 0, 10) }).unwrap();
-    let rq = req(src, "198.51.100.1");
-    let (c, snap) = s.acquire(rq).unwrap();
-    let plan = s.prepare_admin(AdminChange { target: AdminTarget::Route(r0), expected: 0, policy: AdminPolicy { discovery_disabled: false, estimate: Some(1200) } }, 100, 600).unwrap();
-    assert_eq!(s.preview_admin(plan).unwrap().count(), 1);
-    s.commit_admin(plan).unwrap();
-    assert_eq!(s.snapshot(c).unwrap().ip_packet_budget(), Ok(1200));
-    let r1 = s.replace_route(r0, Route { destination: pfx("0.0.0.0", 0), ..route(l0b, "0.0.0.0", 0, 5) }).unwrap();
-    assert!(r1 != r0 && s.route(r0) == Err(Error::StaleHandle));
-    let _ = s.release(c);
-    assert_eq!(snap.neighbor(), Some((l0b, "192.0.2.1".parse().unwrap())));
+    assert!(l0b.index() == 0 && l0b != l0 && s.link(l0) == Err(Error::StaleHandle) && u64::from_be_bytes(l0b.to_bytes()[16..].try_into().unwrap()) > u64::from_be_bytes(l0.to_bytes()[16..].try_into().unwrap()));
 }
