@@ -6,10 +6,10 @@
 mod linux {
     use ntcp::{
         AddressValidation, ConnectionConfig, ConnectionId, Endpoint, EndpointConfig, EndpointError,
-        Error, Event, PmtudConfig, State, Tuple,
+        Error, Event, PmtudConfig, Tuple,
     };
     #[cfg(test)]
-    use ntcp::{IpMetadata, Ipv4Options};
+    use ntcp::{IpMetadata, Ipv4Options, State};
     use ntcp_host::{
         BackendOutcome, Continuity, DatagramError, DeferredIcmp, EgressContext, Host,
         IcmpDispatch, IngressContext, Processed, ProcessedEnvelope, Received, Submission,
@@ -249,7 +249,6 @@ mod linux {
             endpoint.connect_scoped_with_path_provider(now, scoped, options, &mut self.host)
         }
 
-        #[cfg(test)]
         fn attach(
             endpoint: &mut Endpoint,
             config: &EndpointConfig,
@@ -258,7 +257,6 @@ mod linux {
             Self::attach_with(endpoint, config, local, &DatagramSettings::default())
         }
 
-        #[cfg(test)]
         fn attach_with(
             endpoint: &mut Endpoint,
             config: &EndpointConfig,
