@@ -279,274 +279,113 @@ fn fit(samples: &VecDeque<(u64, u64)>) -> Option<ClockFit> {
 mod tests {
     use super::*;
 
-    // Deterministic noise in [-amplitude, amplitude] (SplitMix64).
-    fn noise(state: &mut u64, amplitude: f64) -> f64 {
+    fn noise(state: &mut u64, amp: f64) -> f64 {
         *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = *state;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        let mut z = (*state ^ (*state >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
         z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
         z ^= z >> 31;
-        ((z >> 11) as f64 / (1u64 << 53) as f64 * 2.0 - 1.0) * amplitude
+        ((z >> 11) as f64 / (1u64 << 53) as f64 * 2.0 - 1.0) * amp
     }
 
-    // caller = caller0 + rate * (device - device0) + noise
-    fn feed(
-        calibration: &mut ClockCalibration,
-        (caller0, device0): (u64, u64),
-        rate: f64,
-        step: u64,
-        range: std::ops::Range<u64>,
-        amplitude: f64,
-        state: &mut u64,
-    ) {
+    fn feed(cal: &mut ClockCalibration, (c0, d0): (u64, u64), rate: f64, step: u64, range: std::ops::Range<u64>, amp: f64, state: &mut u64) {
         for i in range {
-            let device = device0 + i * step;
-            let caller = caller0 as f64 + rate * (i * step) as f64 + noise(state, amplitude);
-            calibration.push(caller.round() as u64, device).unwrap();
+            let caller = c0 as f64 + rate * (i * step) as f64 + noise(state, amp);
+            cal.push(caller.round() as u64, d0 + i * step).unwrap();
         }
     }
 
     #[test]
     fn recovers_rate_and_offset_under_noise() {
-        // A 156.25 MHz device counter against a nanosecond caller clock: 6.4 ns/tick.
-        let mut calibration = ClockCalibration::new(32).unwrap();
-        let mut state = 1;
-        let (caller0, device0) = (5_000_000_000, 1_234_567_890_123);
-        feed(
-            &mut calibration,
-            (caller0, device0),
-            6.4,
-            1_562_500,
-            0..32,
-            50.0,
-            &mut state,
-        );
-        let fit = *calibration.fit().unwrap();
-        assert!((fit.rate() - 6.4).abs() < 3e-6, "{}", fit.rate());
-        assert_eq!(fit.outliers(), 0);
-        assert!(fit.residual_rms() > 0.0 && fit.residual_rms() < 50.0);
-        assert!(fit.max_residual() <= 60.0);
-        assert!(fit.rate_stderr() > 0.0 && fit.rate_stderr() < 1e-6);
-        // A device timestamp between samples maps within the noise bound.
-        let device = device0 + 10 * 1_562_500 + 777;
-        let expected = caller0 as f64 + 6.4 * (device - device0) as f64;
-        let caller = calibration.to_caller(device).unwrap() as f64;
-        assert!((caller - expected).abs() < 50.0, "{caller} vs {expected}");
+        let (mut cal, mut state, (c0, d0)) = (ClockCalibration::new(32).unwrap(), 1, (5_000_000_000, 1_234_567_890_123));
+        feed(&mut cal, (c0, d0), 6.4, 1_562_500, 0..32, 50.0, &mut state);
+        let fit = *cal.fit().unwrap();
+        assert!((fit.rate() - 6.4).abs() < 3e-6 && fit.outliers() == 0 && fit.residual_rms() > 0.0 && fit.residual_rms() < 50.0 && fit.max_residual() <= 60.0 && fit.rate_stderr() > 0.0 && fit.rate_stderr() < 1e-6);
+        let dev = d0 + 10 * 1_562_500 + 777;
+        assert!((cal.to_caller(dev).unwrap() as f64 - (c0 as f64 + 6.4 * (dev - d0) as f64)).abs() < 50.0);
     }
 
     #[test]
-    fn exact_samples_convert_exactly() {
-        let mut calibration = ClockCalibration::new(3).unwrap();
-        for i in 0..3 {
-            calibration.push(1_000 + 3 * i, 10 + i).unwrap();
-        }
-        let fit = calibration.fit().unwrap();
-        assert_eq!(fit.rate(), 3.0);
-        assert_eq!(fit.residual_rms(), 0.0);
-        assert_eq!(calibration.to_caller(20), Some(1_030));
-        assert_eq!(calibration.to_caller(10), Some(1_000));
-    }
-
-    #[test]
-    fn the_narrowest_bracket_dates_the_reading() {
-        // Caller reads 0,10 | 20,90 (preempted) | 100,104 | 110,130.
-        let mut times = [0, 10, 20, 90, 100, 104, 110, 130].into_iter();
-        let mut ticks = 0..;
-        let reading =
-            bracketed_reading::<()>(4, || times.next().unwrap(), || Ok(ticks.next().unwrap()));
-        assert_eq!(reading, Ok((102, 2)));
-        assert_eq!(
-            bracketed_reading(3, || 0, || Err::<u64, _>("unreadable")),
-            Err("unreadable")
-        );
-        let mut calls = 0;
-        assert_eq!(
-            bracketed_reading::<()>(
-                0,
-                || 5,
-                || {
-                    calls += 1;
-                    Ok(9)
-                }
-            ),
-            Ok((5, 9))
-        );
+    fn exact_samples_and_narrowest_bracket() {
+        let mut cal = ClockCalibration::new(3).unwrap();
+        for i in 0..3 { cal.push(1_000 + 3 * i, 10 + i).unwrap(); }
+        let fit = cal.fit().unwrap();
+        assert_eq!((fit.rate(), fit.residual_rms(), cal.to_caller(20), cal.to_caller(10)), (3.0, 0.0, Some(1_030), Some(1_000)));
+        let (mut times, mut ticks, mut calls) = ([0, 10, 20, 90, 100, 104, 110, 130].into_iter(), 0.., 0);
+        assert_eq!(bracketed_reading::<()>(4, || times.next().unwrap(), || Ok(ticks.next().unwrap())), Ok((102, 2)));
+        assert_eq!(bracketed_reading(3, || 0, || Err::<u64, _>("unreadable")), Err("unreadable"));
+        assert_eq!(bracketed_reading::<()>(0, || 5, || { calls += 1; Ok(9) }), Ok((5, 9)));
         assert_eq!(calls, 1);
     }
 
-    // Too few samples to tell an outlier from noise: every sample is fitted.
     #[test]
-    fn three_noisy_samples_fit_without_rejection() {
-        let mut calibration = ClockCalibration::new(3).unwrap();
-        // 12.8 ns per tick, caller readings off the line by tens of ns.
-        for (caller, device) in [(0, 0), (100_000_020, 7_812_500), (199_999_970, 15_625_000)] {
-            calibration.push(caller, device).unwrap();
-        }
-        let fit = calibration.fit().unwrap();
-        assert_eq!((fit.inliers(), fit.outliers()), (3, 0));
-        assert!((fit.rate() - 12.8).abs() < 1e-5, "{}", fit.rate());
-        assert!(fit.max_residual() > 1.0 && fit.max_residual() < 50.0);
-        // From four samples on the filter applies, and always leaves a fit.
-        calibration = ClockCalibration::new(4).unwrap();
-        for (caller, device) in [
-            (0, 0),
-            (100_000_020, 7_812_500),
-            (199_999_970, 15_625_000),
-            (300_400_000, 23_437_500),
-        ] {
-            calibration.push(caller, device).unwrap();
-        }
-        let fit = calibration.fit().unwrap();
-        assert!(fit.inliers() >= 3, "{}", fit.inliers());
+    fn outlier_rejection_and_small_windows() {
+        let mut cal = ClockCalibration::new(3).unwrap();
+        for (c, d) in [(0, 0), (100_000_020, 7_812_500), (199_999_970, 15_625_000)] { cal.push(c, d).unwrap(); }
+        let fit = cal.fit().unwrap();
+        assert!((fit.inliers(), fit.outliers()) == (3, 0) && (fit.rate() - 12.8).abs() < 1e-5 && fit.max_residual() > 1.0 && fit.max_residual() < 50.0);
+        cal = ClockCalibration::new(4).unwrap();
+        for (c, d) in [(0, 0), (100_000_020, 7_812_500), (199_999_970, 15_625_000), (300_400_000, 23_437_500)] { cal.push(c, d).unwrap(); }
+        assert!(cal.fit().unwrap().inliers() >= 3);
+
+        let (mut cal, mut state, origin) = (ClockCalibration::new(16).unwrap(), 7, (1_000_000, 1_000));
+        feed(&mut cal, origin, 2.5, 1_000_000, 0..8, 2.0, &mut state);
+        cal.push(1_000_000 + 20_000_000 + 400_000, 1_000 + 8_000_000).unwrap();
+        feed(&mut cal, origin, 2.5, 1_000_000, 9..16, 2.0, &mut state);
+        let fit = cal.fit().unwrap();
+        assert!((fit.outliers(), fit.inliers()) == (1, 15) && (fit.rate() - 2.5).abs() < 1e-6 && fit.max_residual() < 3.0);
+        assert!(cal.to_caller(1_000 + 8_000_000).unwrap().abs_diff(21_000_000) <= 3);
     }
 
     #[test]
-    fn rejects_an_outlier_sample() {
-        let mut calibration = ClockCalibration::new(16).unwrap();
-        let mut state = 7;
-        let origin = (1_000_000, 1_000);
-        feed(
-            &mut calibration,
-            origin,
-            2.5,
-            1_000_000,
-            0..8,
-            2.0,
-            &mut state,
-        );
-        // Preemption between the device read and the caller read: the caller
-        // reading is late (still earlier than the next sample's).
-        calibration
-            .push(1_000_000 + 20_000_000 + 400_000, 1_000 + 8_000_000)
-            .unwrap();
-        feed(
-            &mut calibration,
-            origin,
-            2.5,
-            1_000_000,
-            9..16,
-            2.0,
-            &mut state,
-        );
-        let fit = calibration.fit().unwrap();
-        assert_eq!(fit.outliers(), 1);
-        assert_eq!(fit.inliers(), 15);
-        assert!((fit.rate() - 2.5).abs() < 1e-6, "{}", fit.rate());
-        assert!(fit.max_residual() < 3.0);
-        let caller = calibration.to_caller(1_000 + 8_000_000).unwrap();
-        assert!(caller.abs_diff(21_000_000) <= 3, "{caller}");
-    }
-
-    #[test]
-    fn refits_after_drift() {
-        let mut calibration = ClockCalibration::new(8).unwrap();
-        let mut state = 3;
-        let step = 1_000_000_000;
-        feed(&mut calibration, (0, 0), 1.0, step, 0..8, 0.0, &mut state);
-        assert!((calibration.fit().unwrap().rate() - 1.0).abs() < 1e-12);
-        // The device oscillator drifts +100 ppm (rate seen by the caller drops).
+    fn refits_after_drift_and_rejects_non_monotonic_or_degenerate() {
+        let (mut cal, mut state, step) = (ClockCalibration::new(8).unwrap(), 3, 1_000_000_000);
+        feed(&mut cal, (0, 0), 1.0, step, 0..8, 0.0, &mut state);
+        assert!((cal.fit().unwrap().rate() - 1.0).abs() < 1e-12);
         let rate = 1.0 / 1.0001;
-        let anchor = (7 * step, 7 * step);
-        feed(&mut calibration, anchor, rate, step, 1..9, 0.0, &mut state);
-        let fit = calibration.fit().unwrap();
-        assert_eq!(fit.inliers(), 8); // Old samples have left the window.
-        assert!((fit.rate() - rate).abs() < 1e-9, "{}", fit.rate());
-        let device = 7 * step + 8 * step + step / 2;
-        let expected = (7 * step) as f64 + rate * (8 * step + step / 2) as f64;
-        let caller = calibration.to_caller(device).unwrap() as f64;
-        assert!((caller - expected).abs() <= 2.0, "{caller} vs {expected}");
-    }
+        feed(&mut cal, (7 * step, 7 * step), rate, step, 1..9, 0.0, &mut state);
+        let fit = cal.fit().unwrap();
+        assert!(fit.inliers() == 8 && (fit.rate() - rate).abs() < 1e-9);
+        let (dev, exp) = (7 * step + 8 * step + step / 2, (7 * step) as f64 + rate * (8 * step + step / 2) as f64);
+        assert!((cal.to_caller(dev).unwrap() as f64 - exp).abs() <= 2.0);
 
-    #[test]
-    fn rejects_non_monotonic_samples() {
-        let mut calibration = ClockCalibration::new(4).unwrap();
-        calibration.push(100, 1_000).unwrap();
-        calibration.push(200, 2_000).unwrap();
-        calibration.push(300, 3_000).unwrap();
-        let before = *calibration.fit().unwrap();
-        for (caller, device) in [(400, 3_000), (400, 2_999), (299, 4_000), (400, 0)] {
-            assert_eq!(
-                calibration.push(caller, device),
-                Err(CalibrationError::NonMonotonic)
-            );
+        let mut mono = ClockCalibration::new(4).unwrap();
+        for i in 1..=3 { mono.push(100 * i, 1_000 * i).unwrap(); }
+        let before = *mono.fit().unwrap();
+        for (c, d) in [(400, 3_000), (400, 2_999), (299, 4_000), (400, 0)] {
+            assert_eq!(mono.push(c, d), Err(CalibrationError::NonMonotonic));
         }
-        assert_eq!(calibration.len(), 3);
-        assert_eq!(calibration.fit(), Some(&before));
-        // Equal caller readings are permitted (coarse caller clock).
-        calibration.push(300, 3_001).unwrap();
-    }
+        assert_eq!((mono.len(), mono.fit()), (3, Some(&before)));
+        mono.push(300, 3_001).unwrap();
 
-    #[test]
-    fn degenerate_input_has_no_fit() {
-        assert_eq!(
-            ClockCalibration::new(2).unwrap_err(),
-            CalibrationError::InvalidWindow
-        );
-        assert_eq!(
-            ClockCalibration::new(MAX_CALIBRATION_WINDOW + 1).unwrap_err(),
-            CalibrationError::InvalidWindow
-        );
-        let mut calibration = ClockCalibration::new(MAX_CALIBRATION_WINDOW).unwrap();
-        assert!(calibration.is_empty());
-        assert_eq!(calibration.to_caller(0), None);
-        calibration.push(10, 10).unwrap();
-        calibration.push(20, 20).unwrap();
-        assert_eq!(calibration.fit(), None); // Two points: no residual estimate.
-        assert_eq!(calibration.to_caller(15), None);
-        // Caller clock stuck while the device advances: zero rate.
+        assert_eq!((ClockCalibration::new(2).unwrap_err(), ClockCalibration::new(MAX_CALIBRATION_WINDOW + 1).unwrap_err()),
+            (CalibrationError::InvalidWindow, CalibrationError::InvalidWindow));
+        let mut deg = ClockCalibration::new(MAX_CALIBRATION_WINDOW).unwrap();
+        assert!(deg.is_empty() && deg.to_caller(0).is_none());
+        deg.push(10, 10).unwrap();
+        deg.push(20, 20).unwrap();
+        assert!(deg.fit().is_none() && deg.to_caller(15).is_none());
         let mut stuck = ClockCalibration::new(4).unwrap();
-        for device in 1..=4 {
-            stuck.push(500, device).unwrap();
-        }
-        assert_eq!(stuck.fit(), None);
-        assert_eq!(stuck.to_caller(2), None);
+        for d in 1..=4 { stuck.push(500, d).unwrap(); }
+        assert!(stuck.fit().is_none() && stuck.to_caller(2).is_none());
         stuck.reset();
-        assert!(stuck.is_empty());
-        assert_eq!(stuck.fit(), None);
+        assert!(stuck.is_empty() && stuck.fit().is_none());
     }
 
     #[test]
     fn u64_edges() {
-        // Device counter near u64::MAX, caller clock near zero.
-        let mut calibration = ClockCalibration::new(4).unwrap();
-        let top = u64::MAX - 4_000;
-        for i in 0..4 {
-            calibration
-                .push(10 + 2 * i * 1_000, top + i * 1_000)
-                .unwrap();
-        }
-        assert_eq!(calibration.fit().unwrap().rate(), 2.0);
-        assert_eq!(calibration.to_caller(top), Some(10));
-        assert_eq!(calibration.to_caller(top + 3_000), Some(6_010));
-        assert_eq!(calibration.to_caller(u64::MAX), Some(8_010));
-        assert_eq!(calibration.to_caller(top - 5), Some(0));
-        assert_eq!(calibration.to_caller(top - 6), None); // Before caller zero.
-        assert_eq!(calibration.to_caller(0), None);
-        // A wrapping counter is non-monotonic, not a huge forward step.
-        assert_eq!(
-            calibration.push(9_000, 5),
-            Err(CalibrationError::NonMonotonic)
-        );
+        let (mut cal, top) = (ClockCalibration::new(4).unwrap(), u64::MAX - 4_000);
+        for i in 0..4 { cal.push(10 + 2 * i * 1_000, top + i * 1_000).unwrap(); }
+        assert_eq!((cal.fit().unwrap().rate(), cal.to_caller(top), cal.to_caller(top + 3_000), cal.to_caller(u64::MAX), cal.to_caller(top - 5), cal.to_caller(top - 6), cal.to_caller(0)),
+            (2.0, Some(10), Some(6_010), Some(8_010), Some(0), None, None));
+        assert_eq!(cal.push(9_000, 5), Err(CalibrationError::NonMonotonic));
 
-        // Caller clock near u64::MAX: conversion past it does not wrap.
-        let mut high = ClockCalibration::new(3).unwrap();
-        let caller_top = u64::MAX - 300;
-        for i in 0..3 {
-            high.push(caller_top + 100 * i, 7 + i).unwrap();
-        }
-        assert_eq!(high.to_caller(9), Some(u64::MAX - 100));
-        assert_eq!(high.to_caller(10), Some(u64::MAX));
-        assert_eq!(high.to_caller(11), None);
-        assert_eq!(high.to_caller(u64::MAX), None);
+        let (mut high, ctop) = (ClockCalibration::new(3).unwrap(), u64::MAX - 300);
+        for i in 0..3 { high.push(ctop + 100 * i, 7 + i).unwrap(); }
+        assert_eq!((high.to_caller(9), high.to_caller(10), high.to_caller(11), high.to_caller(u64::MAX)), (Some(u64::MAX - 100), Some(u64::MAX), None, None));
 
-        // Device ticks spanning the whole u64 range in one window.
         let mut wide = ClockCalibration::new(3).unwrap();
-        wide.push(0, 0).unwrap();
-        wide.push(1, u64::MAX / 2).unwrap();
-        wide.push(2, u64::MAX - 1).unwrap();
+        for (c, d) in [(0, 0), (1, u64::MAX / 2), (2, u64::MAX - 1)] { wide.push(c, d).unwrap(); }
         let fit = wide.fit().unwrap();
-        assert!(fit.rate() > 0.0 && fit.rate().is_finite());
-        assert_eq!(wide.to_caller(u64::MAX - 1), Some(2));
-        assert_eq!(wide.to_caller(0), Some(0));
+        assert!(fit.rate() > 0.0 && fit.rate().is_finite() && wide.to_caller(u64::MAX - 1) == Some(2) && wide.to_caller(0) == Some(0));
     }
 }

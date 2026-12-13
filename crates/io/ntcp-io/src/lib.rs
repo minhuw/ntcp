@@ -8,9 +8,10 @@ pub use calibration::{
     CalibrationError, ClockCalibration, ClockFit, MAX_CALIBRATION_WINDOW, bracketed_reading,
 };
 pub use helpers::{
-    Rss, RssAlgorithm, frames_same_tcp_flow, ipv4_frame_l3, normalize_pci_addr, parse_mac_address,
-    tcp_frame_l3, transmit_error_to_io, transmit_error_to_seg, validate_tso_header,
-    validate_tso_tcp_options,
+    Rss, RssAlgorithm, build_default_reta, fnv1a64, frames_same_tcp_flow, ipv4_frame_l3,
+    lock_unpoisoned, normalize_pci_addr, parse_mac_address, read_hex_u16, read_numa_node,
+    read_trimmed, take_queue_slot, tcp_frame_l3, transmit_error_to_io, transmit_error_to_seg,
+    validate_reta, validate_tso_header, validate_tso_tcp_options,
 };
 #[cfg(target_os = "linux")]
 pub use linux::monotonic_ns;
@@ -985,301 +986,82 @@ pub trait PacketIo {
 #[macro_export]
 macro_rules! __delegate_packet_io_core {
     ($field:ident) => {
-        #[inline]
-        fn layer(&self) -> $crate::PacketLayer {
-            self.$field.layer()
-        }
-        fn zero_copy_capabilities(&self) -> ::core::option::Option<$crate::ZeroCopyCapabilities> {
-            self.$field.zero_copy_capabilities()
-        }
-        fn reclaim_transmit(&mut self, budget: usize) -> ::std::io::Result<usize> {
-            self.$field.reclaim_transmit(budget)
-        }
-        fn flush_transmit(&mut self) -> ::std::io::Result<usize> {
-            self.$field.flush_transmit()
-        }
-        fn zero_copy_payload_supported(&self, payload: &$crate::Payload) -> bool {
-            self.$field.zero_copy_payload_supported(payload)
-        }
-        fn transmit_zero_copy(
-            &mut self,
-            packet: &$crate::OwnedPacket,
-        ) -> ::std::io::Result<$crate::TxOutcome> {
-            self.$field.transmit_zero_copy(packet)
-        }
-        fn local_ip_mtu(&self) -> ::std::io::Result<::core::option::Option<u32>> {
-            self.$field.local_ip_mtu()
-        }
-        fn max_packet_len(&self) -> ::core::option::Option<usize> {
-            self.$field.max_packet_len()
-        }
-        fn packet_mark_supported(&self) -> bool {
-            self.$field.packet_mark_supported()
-        }
-        fn set_packet_mark(&mut self, mark: u32) -> ::std::io::Result<()> {
-            self.$field.set_packet_mark(mark)
-        }
-        fn take_rx_poll_window(&self) -> ::core::option::Option<$crate::RxPollWindow> {
-            self.$field.take_rx_poll_window()
-        }
-        #[inline]
-        fn tx_completion(&self) -> $crate::TxCompletion {
-            self.$field.tx_completion()
-        }
-        #[inline]
-        fn tx_submissions_completed(&self) -> u64 {
-            self.$field.tx_submissions_completed()
-        }
-        fn receive(&mut self, out: &mut [u8]) -> ::std::io::Result<::core::option::Option<usize>> {
-            self.$field.receive(out)
-        }
-        fn transmit(&mut self, packet: &[u8]) -> ::std::io::Result<$crate::TxOutcome> {
-            self.$field.transmit(packet)
-        }
-        fn tcp_segmentation_capabilities(
-            &self,
-        ) -> ::core::option::Option<$crate::TcpSegmentationCapabilities> {
-            self.$field.tcp_segmentation_capabilities()
-        }
-        fn tcp_checksum_offload(&self) -> bool {
-            self.$field.tcp_checksum_offload()
-        }
-        fn transmit_tcp_checksum_offload(
-            &mut self,
-            packet: &[u8],
-        ) -> ::std::io::Result<$crate::TxOutcome> {
-            self.$field.transmit_tcp_checksum_offload(packet)
-        }
-        fn transmit_segmented(
-            &mut self,
-            packet: &[u8],
-            request: $crate::TcpSegmentationRequest,
-        ) -> ::core::result::Result<$crate::TxOutcome, $crate::TcpSegmentationError> {
-            self.$field.transmit_segmented(packet, request)
-        }
-        fn tx_scheduling_capabilities(
-            &self,
-        ) -> ::core::option::Option<$crate::TxSchedulingCapabilities> {
-            self.$field.tx_scheduling_capabilities()
-        }
-        fn transmit_at(
-            &mut self,
-            packet: &[u8],
-            when: $crate::TransmitTime,
-            timestamp: ::core::option::Option<$crate::TxTimestampRequest>,
-        ) -> ::std::io::Result<$crate::TxOutcome> {
-            self.$field.transmit_at(packet, when, timestamp)
-        }
-        fn poll_tx_scheduling_error(
-            &mut self,
-        ) -> ::std::io::Result<::core::option::Option<$crate::TxSchedulingError>> {
-            self.$field.poll_tx_scheduling_error()
-        }
-        fn timestamp_capabilities(&self) -> $crate::TimestampCapabilities {
-            self.$field.timestamp_capabilities()
-        }
-        fn receive_with_metadata(
-            &mut self,
-            out: &mut [u8],
-        ) -> ::std::io::Result<::core::option::Option<$crate::ReceivedPacket>> {
-            self.$field.receive_with_metadata(out)
-        }
-        fn transmit_with_timestamp(
-            &mut self,
-            packet: &[u8],
-            request: $crate::TxTimestampRequest,
-        ) -> ::std::io::Result<$crate::TxOutcome> {
-            self.$field.transmit_with_timestamp(packet, request)
-        }
-        fn cancel_tx_timestamp(&mut self, cookie: u64) -> ::std::io::Result<bool> {
-            self.$field.cancel_tx_timestamp(cookie)
-        }
-        fn poll_tx_timestamp(
-            &mut self,
-        ) -> ::std::io::Result<::core::option::Option<$crate::TxTimestampCompletion>> {
-            self.$field.poll_tx_timestamp()
-        }
-        fn receive_frame(
-            &mut self,
-            scratch: &mut [u8],
-            frame: &mut ::core::option::Option<$crate::RxFrame>,
-        ) -> ::std::io::Result<::core::option::Option<$crate::ReceivedPacket>> {
-            self.$field.receive_frame(scratch, frame)
-        }
-        fn receive_frame_into(
-            &mut self,
-            scratch: &mut [u8],
-            frame: &mut ::core::option::Option<$crate::RxFrame>,
-            metadata: &mut $crate::ReceivedPacket,
-        ) -> ::std::io::Result<bool> {
-            self.$field.receive_frame_into(scratch, frame, metadata)
-        }
-        fn consume_unannotated_frame(
-            &mut self,
-            consume: impl ::core::ops::FnOnce(&[u8], $crate::RxChecksum) -> bool,
-        ) -> $crate::BorrowedFrame {
-            self.$field.consume_unannotated_frame(consume)
-        }
-        fn consume_unannotated_frame_with_rss(
-            &mut self,
-            consume: impl ::core::ops::FnOnce(
-                &[u8],
-                $crate::RxChecksum,
-                ::core::option::Option<u32>,
-            ) -> bool,
-        ) -> $crate::BorrowedFrame {
-            self.$field.consume_unannotated_frame_with_rss(consume)
-        }
-        #[inline]
-        fn last_rx_rss_hash(&self) -> ::core::option::Option<u32> {
-            self.$field.last_rx_rss_hash()
-        }
-        #[inline]
-        fn rx_rss_toeplitz_key(&self) -> ::core::option::Option<&[u8]> {
-            self.$field.rx_rss_toeplitz_key()
-        }
-        #[inline]
-        fn rx_lro_enabled(&self) -> bool {
-            self.$field.rx_lro_enabled()
-        }
-        #[inline]
-        fn rx_frame_budget(&self) -> ::core::option::Option<usize> {
-            self.$field.rx_frame_budget()
-        }
-        #[inline]
-        fn rx_frames_outstanding(&self) -> ::core::option::Option<usize> {
-            self.$field.rx_frames_outstanding()
-        }
-        fn transmit_packet(
-            &mut self,
-            packet: &$crate::TxPacket<'_>,
-            request: $crate::TransmitRequest,
-        ) -> ::core::result::Result<$crate::TxOutcome, $crate::TransmitError> {
-            self.$field.transmit_packet(packet, request)
-        }
-        fn tx_chunk_source(&self) -> ::std::boxed::Box<dyn $crate::TxChunkSource> {
-            self.$field.tx_chunk_source()
-        }
-        #[inline]
-        fn fast_path_burst_supported(&self) -> bool {
-            self.$field.fast_path_burst_supported()
-        }
-        #[inline]
-        fn receive_rx_burst(
-            &mut self,
-            out: &mut [$crate::RxBurstSlot],
-        ) -> ::std::io::Result<usize> {
-            self.$field.receive_rx_burst(out)
-        }
-        #[inline]
-        fn release_rx_burst(&mut self, count: usize) {
-            self.$field.release_rx_burst(count)
-        }
-        #[inline]
-        fn promote_rx_slot(
-            &mut self,
-            slot_token: u32,
-        ) -> ::std::io::Result<::core::option::Option<$crate::RxFrame>> {
-            self.$field.promote_rx_slot(slot_token)
-        }
-        fn promote_rx_slot_with_metadata(
-            &mut self,
-            slot_token: u32,
-        ) -> ::std::io::Result<::core::option::Option<($crate::RxFrame, $crate::ReceivedPacket)>>
-        {
-            self.$field.promote_rx_slot_with_metadata(slot_token)
-        }
-        #[inline]
-        fn transmit_fast_path_copy_staged(
-            &mut self,
-            header: &[u8],
-            payload: &[u8],
-            flags: $crate::FastPathTxFlags,
-        ) -> ::core::result::Result<$crate::TxOutcome, $crate::TransmitError> {
-            self.$field
-                .transmit_fast_path_copy_staged(header, payload, flags)
-        }
-        #[inline]
-        fn fast_path_in_place_tx_supported(&self) -> bool {
-            self.$field.fast_path_in_place_tx_supported()
-        }
-        #[inline]
-        fn transmit_fast_path_in_place_staged(
-            &mut self,
-            len: usize,
-            flags: $crate::FastPathTxFlags,
-            write: impl ::core::ops::FnOnce(&mut [u8]),
-        ) -> ::core::result::Result<$crate::TxOutcome, $crate::TransmitError> {
-            self.$field
-                .transmit_fast_path_in_place_staged(len, flags, write)
-        }
-        #[inline]
-        fn flush_fast_path_staged(&mut self) -> ::std::io::Result<usize> {
-            self.$field.flush_fast_path_staged()
-        }
-        #[inline]
-        fn rx_next_batch_hint(&mut self, max: usize) -> ::core::option::Option<usize> {
-            self.$field.rx_next_batch_hint(max)
-        }
-        #[inline]
-        fn rx_frame_truesize(&self) -> ::core::option::Option<u32> {
-            self.$field.rx_frame_truesize()
-        }
+        #[inline] fn layer(&self) -> $crate::PacketLayer { self.$field.layer() }
+        fn zero_copy_capabilities(&self) -> ::core::option::Option<$crate::ZeroCopyCapabilities> { self.$field.zero_copy_capabilities() }
+        fn reclaim_transmit(&mut self, budget: usize) -> ::std::io::Result<usize> { self.$field.reclaim_transmit(budget) }
+        fn flush_transmit(&mut self) -> ::std::io::Result<usize> { self.$field.flush_transmit() }
+        fn zero_copy_payload_supported(&self, payload: &$crate::Payload) -> bool { self.$field.zero_copy_payload_supported(payload) }
+        fn transmit_zero_copy(&mut self, packet: &$crate::OwnedPacket) -> ::std::io::Result<$crate::TxOutcome> { self.$field.transmit_zero_copy(packet) }
+        fn local_ip_mtu(&self) -> ::std::io::Result<::core::option::Option<u32>> { self.$field.local_ip_mtu() }
+        fn max_packet_len(&self) -> ::core::option::Option<usize> { self.$field.max_packet_len() }
+        fn packet_mark_supported(&self) -> bool { self.$field.packet_mark_supported() }
+        fn set_packet_mark(&mut self, mark: u32) -> ::std::io::Result<()> { self.$field.set_packet_mark(mark) }
+        fn take_rx_poll_window(&self) -> ::core::option::Option<$crate::RxPollWindow> { self.$field.take_rx_poll_window() }
+        #[inline] fn tx_completion(&self) -> $crate::TxCompletion { self.$field.tx_completion() }
+        #[inline] fn tx_submissions_completed(&self) -> u64 { self.$field.tx_submissions_completed() }
+        fn receive(&mut self, out: &mut [u8]) -> ::std::io::Result<::core::option::Option<usize>> { self.$field.receive(out) }
+        fn transmit(&mut self, packet: &[u8]) -> ::std::io::Result<$crate::TxOutcome> { self.$field.transmit(packet) }
+        fn tcp_segmentation_capabilities(&self) -> ::core::option::Option<$crate::TcpSegmentationCapabilities> { self.$field.tcp_segmentation_capabilities() }
+        fn tcp_checksum_offload(&self) -> bool { self.$field.tcp_checksum_offload() }
+        fn transmit_tcp_checksum_offload(&mut self, packet: &[u8]) -> ::std::io::Result<$crate::TxOutcome> { self.$field.transmit_tcp_checksum_offload(packet) }
+        fn transmit_segmented(&mut self, packet: &[u8], request: $crate::TcpSegmentationRequest) -> ::core::result::Result<$crate::TxOutcome, $crate::TcpSegmentationError> { self.$field.transmit_segmented(packet, request) }
+        fn tx_scheduling_capabilities(&self) -> ::core::option::Option<$crate::TxSchedulingCapabilities> { self.$field.tx_scheduling_capabilities() }
+        fn transmit_at(&mut self, packet: &[u8], when: $crate::TransmitTime, timestamp: ::core::option::Option<$crate::TxTimestampRequest>) -> ::std::io::Result<$crate::TxOutcome> { self.$field.transmit_at(packet, when, timestamp) }
+        fn poll_tx_scheduling_error(&mut self) -> ::std::io::Result<::core::option::Option<$crate::TxSchedulingError>> { self.$field.poll_tx_scheduling_error() }
+        fn timestamp_capabilities(&self) -> $crate::TimestampCapabilities { self.$field.timestamp_capabilities() }
+        fn receive_with_metadata(&mut self, out: &mut [u8]) -> ::std::io::Result<::core::option::Option<$crate::ReceivedPacket>> { self.$field.receive_with_metadata(out) }
+        fn transmit_with_timestamp(&mut self, packet: &[u8], request: $crate::TxTimestampRequest) -> ::std::io::Result<$crate::TxOutcome> { self.$field.transmit_with_timestamp(packet, request) }
+        fn cancel_tx_timestamp(&mut self, cookie: u64) -> ::std::io::Result<bool> { self.$field.cancel_tx_timestamp(cookie) }
+        fn poll_tx_timestamp(&mut self) -> ::std::io::Result<::core::option::Option<$crate::TxTimestampCompletion>> { self.$field.poll_tx_timestamp() }
+        fn receive_frame(&mut self, scratch: &mut [u8], frame: &mut ::core::option::Option<$crate::RxFrame>) -> ::std::io::Result<::core::option::Option<$crate::ReceivedPacket>> { self.$field.receive_frame(scratch, frame) }
+        fn receive_frame_into(&mut self, scratch: &mut [u8], frame: &mut ::core::option::Option<$crate::RxFrame>, metadata: &mut $crate::ReceivedPacket) -> ::std::io::Result<bool> { self.$field.receive_frame_into(scratch, frame, metadata) }
+        fn consume_unannotated_frame(&mut self, consume: impl ::core::ops::FnOnce(&[u8], $crate::RxChecksum) -> bool) -> $crate::BorrowedFrame { self.$field.consume_unannotated_frame(consume) }
+        fn consume_unannotated_frame_with_rss(&mut self, consume: impl ::core::ops::FnOnce(&[u8], $crate::RxChecksum, ::core::option::Option<u32>) -> bool) -> $crate::BorrowedFrame { self.$field.consume_unannotated_frame_with_rss(consume) }
+        #[inline] fn last_rx_rss_hash(&self) -> ::core::option::Option<u32> { self.$field.last_rx_rss_hash() }
+        #[inline] fn rx_rss_toeplitz_key(&self) -> ::core::option::Option<&[u8]> { self.$field.rx_rss_toeplitz_key() }
+        #[inline] fn rx_lro_enabled(&self) -> bool { self.$field.rx_lro_enabled() }
+        #[inline] fn rx_frame_budget(&self) -> ::core::option::Option<usize> { self.$field.rx_frame_budget() }
+        #[inline] fn rx_frames_outstanding(&self) -> ::core::option::Option<usize> { self.$field.rx_frames_outstanding() }
+        fn transmit_packet(&mut self, packet: &$crate::TxPacket<'_>, request: $crate::TransmitRequest) -> ::core::result::Result<$crate::TxOutcome, $crate::TransmitError> { self.$field.transmit_packet(packet, request) }
+        fn tx_chunk_source(&self) -> ::std::boxed::Box<dyn $crate::TxChunkSource> { self.$field.tx_chunk_source() }
+        #[inline] fn fast_path_burst_supported(&self) -> bool { self.$field.fast_path_burst_supported() }
+        #[inline] fn receive_rx_burst(&mut self, out: &mut [$crate::RxBurstSlot]) -> ::std::io::Result<usize> { self.$field.receive_rx_burst(out) }
+        #[inline] fn release_rx_burst(&mut self, count: usize) { self.$field.release_rx_burst(count) }
+        #[inline] fn promote_rx_slot(&mut self, slot_token: u32) -> ::std::io::Result<::core::option::Option<$crate::RxFrame>> { self.$field.promote_rx_slot(slot_token) }
+        fn promote_rx_slot_with_metadata(&mut self, slot_token: u32) -> ::std::io::Result<::core::option::Option<($crate::RxFrame, $crate::ReceivedPacket)>> { self.$field.promote_rx_slot_with_metadata(slot_token) }
+        #[inline] fn transmit_fast_path_copy_staged(&mut self, header: &[u8], payload: &[u8], flags: $crate::FastPathTxFlags) -> ::core::result::Result<$crate::TxOutcome, $crate::TransmitError> { self.$field.transmit_fast_path_copy_staged(header, payload, flags) }
+        #[inline] fn fast_path_in_place_tx_supported(&self) -> bool { self.$field.fast_path_in_place_tx_supported() }
+        #[inline] fn transmit_fast_path_in_place_staged(&mut self, len: usize, flags: $crate::FastPathTxFlags, write: impl ::core::ops::FnOnce(&mut [u8])) -> ::core::result::Result<$crate::TxOutcome, $crate::TransmitError> { self.$field.transmit_fast_path_in_place_staged(len, flags, write) }
+        #[inline] fn flush_fast_path_staged(&mut self) -> ::std::io::Result<usize> { self.$field.flush_fast_path_staged() }
+        #[inline] fn rx_next_batch_hint(&mut self, max: usize) -> ::core::option::Option<usize> { self.$field.rx_next_batch_hint(max) }
+        #[inline] fn rx_frame_truesize(&self) -> ::core::option::Option<u32> { self.$field.rx_frame_truesize() }
     };
 }
 
 /// Implement [`PacketIo`] for a wrapper struct by delegating to `self.$field`,
-/// with optional overrides for `device_counters` and `install_fast_path_flow_mark`
-/// / `remove_fast_path_flow_mark`.
+/// with optional overrides for `device_counters` and flow marks.
 #[macro_export]
 macro_rules! delegate_packet_io {
-    (
-        $(#[$meta:meta])*
-        impl $(<$($gen:ident $(: $bound:path)?),* $(,)?>)? PacketIo for $ty:ty => $field:ident
-    ) => {
+    ($(#[$meta:meta])* impl $(<$($gen:ident $(: $bound:path)?),* $(,)?>)? PacketIo for $ty:ty => $field:ident) => {
         $(#[$meta])*
         impl $(<$($gen $(: $bound)?),*>)? $crate::PacketIo for $ty {
             $crate::__delegate_packet_io_core!($field);
-            fn device_counters(&self) -> $crate::DeviceCounters {
-                self.$field.device_counters()
+            fn device_counters(&self) -> $crate::DeviceCounters { self.$field.device_counters() }
+            fn install_fast_path_flow_mark(&mut self, local_ip: ::std::net::Ipv4Addr, remote_ip: ::std::net::Ipv4Addr, local_port: u16, remote_port: u16, mark: u32) -> ::core::option::Option<u64> {
+                self.$field.install_fast_path_flow_mark(local_ip, remote_ip, local_port, remote_port, mark)
             }
-            fn install_fast_path_flow_mark(
-                &mut self,
-                local_ip: ::std::net::Ipv4Addr,
-                remote_ip: ::std::net::Ipv4Addr,
-                local_port: u16,
-                remote_port: u16,
-                mark: u32,
-            ) -> ::core::option::Option<u64> {
-                self.$field.install_fast_path_flow_mark(
-                    local_ip, remote_ip, local_port, remote_port, mark,
-                )
-            }
-            fn remove_fast_path_flow_mark(&mut self, handle: u64) {
-                self.$field.remove_fast_path_flow_mark(handle);
-            }
+            fn remove_fast_path_flow_mark(&mut self, handle: u64) { self.$field.remove_fast_path_flow_mark(handle); }
         }
     };
-    (
-        $(#[$meta:meta])*
-        impl $(<$($gen:ident $(: $bound:path)?),* $(,)?>)? PacketIo for $ty:ty => $field:ident;
-        flow_marks: { $($flow_items:tt)* }
-    ) => {
+    ($(#[$meta:meta])* impl $(<$($gen:ident $(: $bound:path)?),* $(,)?>)? PacketIo for $ty:ty => $field:ident; flow_marks: { $($flow_items:tt)* }) => {
         $(#[$meta])*
         impl $(<$($gen $(: $bound)?),*>)? $crate::PacketIo for $ty {
             $crate::__delegate_packet_io_core!($field);
-            fn device_counters(&self) -> $crate::DeviceCounters {
-                self.$field.device_counters()
-            }
+            fn device_counters(&self) -> $crate::DeviceCounters { self.$field.device_counters() }
             $($flow_items)*
         }
     };
-    (
-        $(#[$meta:meta])*
-        impl $(<$($gen:ident $(: $bound:path)?),* $(,)?>)? PacketIo for $ty:ty => $field:ident;
-        device_counters: { $($dc_items:tt)* }
-        flow_marks: { $($flow_items:tt)* }
-    ) => {
+    ($(#[$meta:meta])* impl $(<$($gen:ident $(: $bound:path)?),* $(,)?>)? PacketIo for $ty:ty => $field:ident; device_counters: { $($dc_items:tt)* } flow_marks: { $($flow_items:tt)* }) => {
         $(#[$meta])*
         impl $(<$($gen $(: $bound)?),*>)? $crate::PacketIo for $ty {
             $crate::__delegate_packet_io_core!($field);
@@ -1297,264 +1079,103 @@ mod tests {
     fn default_rss_and_lro_hooks_fail_closed() {
         struct Plain;
         impl PacketIo for Plain {
-            fn layer(&self) -> PacketLayer {
-                PacketLayer::Ethernet
-            }
-            fn receive(&mut self, _out: &mut [u8]) -> io::Result<Option<usize>> {
-                Ok(None)
-            }
-            fn transmit(&mut self, _packet: &[u8]) -> io::Result<TxOutcome> {
-                Ok(TxOutcome::Submitted)
-            }
+            fn layer(&self) -> PacketLayer { PacketLayer::Ethernet }
+            fn receive(&mut self, _: &mut [u8]) -> io::Result<Option<usize>> { Ok(None) }
+            fn transmit(&mut self, _: &[u8]) -> io::Result<TxOutcome> { Ok(TxOutcome::Submitted) }
         }
         let mut io = Plain;
-        assert_eq!(io.last_rx_rss_hash(), None);
-        assert_eq!(io.rx_rss_toeplitz_key(), None);
-        assert!(!io.rx_lro_enabled());
-        assert!(!io.fast_path_in_place_tx_supported());
-        assert!(matches!(
-            io.transmit_fast_path_in_place_staged(
-                64,
-                FastPathTxFlags::default(),
-                |_| unreachable!("default in-place TX must not invoke write closure"),
-            ),
-            Err(TransmitError::Unsupported)
-        ));
+        assert!(io.last_rx_rss_hash().is_none() && io.rx_rss_toeplitz_key().is_none() && !io.rx_lro_enabled() && !io.fast_path_in_place_tx_supported());
+        assert!(matches!(io.transmit_fast_path_in_place_staged(64, FastPathTxFlags::default(), |_| unreachable!()), Err(TransmitError::Unsupported)));
         let dyn_io: &dyn PacketIo = &io;
         assert!(!dyn_io.fast_path_in_place_tx_supported());
-        assert_eq!(
-            io.consume_unannotated_frame_with_rss(|_, _, _| unreachable!()),
-            BorrowedFrame::Deferred
-        );
+        assert_eq!(io.consume_unannotated_frame_with_rss(|_, _, _| unreachable!()), BorrowedFrame::Deferred);
     }
 
     #[test]
     fn legacy_defaults_never_submit_timestamp_requests() {
-        struct Mock {
-            transmitted: usize,
-            received: bool,
-        }
+        struct Mock { transmitted: usize, received: bool }
         impl PacketIo for Mock {
-            fn layer(&self) -> PacketLayer {
-                PacketLayer::Ip
-            }
+            fn layer(&self) -> PacketLayer { PacketLayer::Ip }
             fn receive(&mut self, out: &mut [u8]) -> io::Result<Option<usize>> {
-                if self.received {
-                    return Ok(None);
-                }
-                if out.is_empty() {
-                    return Err(io::ErrorKind::InvalidInput.into());
-                }
+                if self.received { return Ok(None); }
+                if out.is_empty() { return Err(io::ErrorKind::InvalidInput.into()); }
                 out[0] = 7;
                 self.received = true;
                 Ok(Some(1))
             }
-            fn transmit(&mut self, _: &[u8]) -> io::Result<TxOutcome> {
-                self.transmitted += 1;
-                Ok(TxOutcome::Submitted)
-            }
+            fn transmit(&mut self, _: &[u8]) -> io::Result<TxOutcome> { self.transmitted += 1; Ok(TxOutcome::Submitted) }
         }
-        let mut mock = Mock {
-            transmitted: 0,
-            received: false,
-        };
+        let mut mock = Mock { transmitted: 0, received: false };
         let io: &mut dyn PacketIo = &mut mock;
-        assert_eq!(io.reclaim_transmit(0).unwrap(), 0);
-        assert_eq!(io.reclaim_transmit(1).unwrap(), 0);
-        assert_eq!(io.flush_transmit().unwrap(), 0);
-        assert_eq!(io.local_ip_mtu().unwrap(), None);
-        assert_eq!(io.max_packet_len(), None);
-        assert_eq!(io.tcp_segmentation_capabilities(), None);
-        assert!(!io.tcp_checksum_offload());
-        assert_eq!(
-            io.transmit_tcp_checksum_offload(&[1]).unwrap_err().kind(),
-            io::ErrorKind::Unsupported
-        );
-        assert!(matches!(
-            io.transmit_segmented(
-                &[],
-                TcpSegmentationRequest {
-                    segment_payload_len: 0,
-                }
-            ),
-            Err(TcpSegmentationError::Unsupported)
-        ));
-        assert_eq!(
-            io.timestamp_capabilities(),
-            TimestampCapabilities::default()
-        );
+        assert_eq!((io.reclaim_transmit(0).unwrap(), io.reclaim_transmit(1).unwrap(), io.flush_transmit().unwrap()), (0, 0, 0));
+        assert!(io.local_ip_mtu().unwrap().is_none() && io.max_packet_len().is_none() && io.tcp_segmentation_capabilities().is_none() && !io.tcp_checksum_offload());
+        assert_eq!(io.transmit_tcp_checksum_offload(&[1]).unwrap_err().kind(), io::ErrorKind::Unsupported);
+        assert!(matches!(io.transmit_segmented(&[], TcpSegmentationRequest { segment_payload_len: 0 }), Err(TcpSegmentationError::Unsupported)));
+        assert_eq!(io.timestamp_capabilities(), TimestampCapabilities::default());
         assert!(io.receive_with_metadata(&mut []).is_err());
         let mut out = [0];
-        assert_eq!(
-            io.receive_with_metadata(&mut out).unwrap(),
-            Some(ReceivedPacket {
-                len: 1,
-                timestamps: PacketTimestamps::default(),
-                tcp_segment_size: None,
-                l4_checksum: RxChecksum::Unknown,
-            })
-        );
+        assert_eq!(io.receive_with_metadata(&mut out).unwrap(), Some(ReceivedPacket { len: 1, ..Default::default() }));
         assert_eq!(out, [7]);
         assert_eq!(io.receive_with_metadata(&mut out).unwrap(), None);
         for (software, hardware) in [(true, false), (false, true), (true, true), (false, false)] {
-            let error = io
-                .transmit_with_timestamp(
-                    &[1],
-                    TxTimestampRequest {
-                        cookie: u64::MAX,
-                        software,
-                        hardware,
-                    },
-                )
-                .unwrap_err();
-            assert_eq!(
-                error.kind(),
-                if software || hardware {
-                    io::ErrorKind::Unsupported
-                } else {
-                    io::ErrorKind::InvalidInput
-                }
-            );
+            let err = io.transmit_with_timestamp(&[1], TxTimestampRequest { cookie: u64::MAX, software, hardware }).unwrap_err();
+            assert_eq!(err.kind(), if software || hardware { io::ErrorKind::Unsupported } else { io::ErrorKind::InvalidInput });
         }
-        assert_eq!(
-            io.poll_tx_timestamp().unwrap_err().kind(),
-            io::ErrorKind::Unsupported
-        );
-        assert_eq!(
-            io.cancel_tx_timestamp(u64::MAX).unwrap_err().kind(),
-            io::ErrorKind::Unsupported
-        );
+        assert_eq!((io.poll_tx_timestamp().unwrap_err().kind(), io.cancel_tx_timestamp(u64::MAX).unwrap_err().kind()), (io::ErrorKind::Unsupported, io::ErrorKind::Unsupported));
         assert_eq!(io.tx_scheduling_capabilities(), None);
-        assert_eq!(
-            io.transmit_at(
-                &[1],
-                TransmitTime {
-                    value: 123,
-                    clock: ClockDescriptor {
-                        domain: ClockDomain::Monotonic,
-                        unit: TimestampUnit::Nanoseconds
-                    }
-                },
-                None
-            )
-            .unwrap_err()
-            .kind(),
-            io::ErrorKind::Unsupported
-        );
-        assert_eq!(
-            io.poll_tx_scheduling_error().unwrap_err().kind(),
-            io::ErrorKind::Unsupported
-        );
-        assert!(!io.packet_mark_supported());
-        io.set_packet_mark(0).unwrap();
-        assert_eq!(
-            io.set_packet_mark(1).unwrap_err().kind(),
-            io::ErrorKind::Unsupported
-        );
-        assert_eq!(mock.transmitted, 0);
-        assert_eq!(mock.transmit(&[1]).unwrap(), TxOutcome::Submitted);
-        assert_eq!(mock.transmitted, 1);
+        let when = TransmitTime { value: 123, clock: ClockDescriptor { domain: ClockDomain::Monotonic, unit: TimestampUnit::Nanoseconds } };
+        assert_eq!((io.transmit_at(&[1], when, None).unwrap_err().kind(), io.poll_tx_scheduling_error().unwrap_err().kind()), (io::ErrorKind::Unsupported, io::ErrorKind::Unsupported));
+        assert!(!io.packet_mark_supported() && io.set_packet_mark(0).is_ok() && io.set_packet_mark(1).unwrap_err().kind() == io::ErrorKind::Unsupported);
+        assert_eq!((mock.transmitted, mock.transmit(&[1]).unwrap(), mock.transmitted), (0, TxOutcome::Submitted, 1));
     }
 
-    // Records which transmit method each call reached, and with what bytes.
     #[derive(Default)]
     struct Recorder {
         calls: Vec<(&'static str, Vec<u8>)>,
         inbound: Vec<Vec<u8>>,
-        // A length to report instead of the packet's.
         lie: Option<usize>,
         segmented: Option<fn() -> TcpSegmentationError>,
         timestamp: Option<io::ErrorKind>,
     }
     impl PacketIo for Recorder {
-        fn layer(&self) -> PacketLayer {
-            PacketLayer::Ip
-        }
+        fn layer(&self) -> PacketLayer { PacketLayer::Ip }
         fn receive(&mut self, out: &mut [u8]) -> io::Result<Option<usize>> {
-            let Some(packet) = self.inbound.pop() else {
-                return Ok(None);
-            };
+            let Some(packet) = self.inbound.pop() else { return Ok(None); };
             out[..packet.len()].copy_from_slice(&packet);
             Ok(Some(self.lie.unwrap_or(packet.len())))
         }
-        fn transmit(&mut self, packet: &[u8]) -> io::Result<TxOutcome> {
-            self.calls.push(("transmit", packet.to_vec()));
-            Ok(TxOutcome::Submitted)
-        }
-        fn transmit_tcp_checksum_offload(&mut self, packet: &[u8]) -> io::Result<TxOutcome> {
-            self.calls.push(("offload", packet.to_vec()));
-            Ok(TxOutcome::WouldBlock)
-        }
-        fn transmit_segmented(
-            &mut self,
-            packet: &[u8],
-            request: TcpSegmentationRequest,
-        ) -> Result<TxOutcome, TcpSegmentationError> {
+        fn transmit(&mut self, packet: &[u8]) -> io::Result<TxOutcome> { self.calls.push(("transmit", packet.to_vec())); Ok(TxOutcome::Submitted) }
+        fn transmit_tcp_checksum_offload(&mut self, packet: &[u8]) -> io::Result<TxOutcome> { self.calls.push(("offload", packet.to_vec())); Ok(TxOutcome::WouldBlock) }
+        fn transmit_segmented(&mut self, packet: &[u8], request: TcpSegmentationRequest) -> Result<TxOutcome, TcpSegmentationError> {
             assert_eq!(request.segment_payload_len, 3);
             self.calls.push(("segmented", packet.to_vec()));
-            self.segmented
-                .map_or(Ok(TxOutcome::Submitted), |e| Err(e()))
+            self.segmented.map_or(Ok(TxOutcome::Submitted), |e| Err(e()))
         }
-        fn transmit_with_timestamp(
-            &mut self,
-            packet: &[u8],
-            request: TxTimestampRequest,
-        ) -> io::Result<TxOutcome> {
+        fn transmit_with_timestamp(&mut self, packet: &[u8], request: TxTimestampRequest) -> io::Result<TxOutcome> {
             assert_eq!(request.cookie, 9);
             self.calls.push(("timestamp", packet.to_vec()));
-            match self.timestamp {
-                Some(kind) => Err(kind.into()),
-                None => Ok(TxOutcome::Submitted),
-            }
+            self.timestamp.map_or(Ok(TxOutcome::Submitted), |k| Err(k.into()))
         }
-        fn transmit_at(
-            &mut self,
-            packet: &[u8],
-            when: TransmitTime,
-            timestamp: Option<TxTimestampRequest>,
-        ) -> io::Result<TxOutcome> {
+        fn transmit_at(&mut self, packet: &[u8], when: TransmitTime, ts: Option<TxTimestampRequest>) -> io::Result<TxOutcome> {
             assert_eq!(when.value, 77);
-            self.calls.push((
-                if timestamp.is_some() {
-                    "at+timestamp"
-                } else {
-                    "at"
-                },
-                packet.to_vec(),
-            ));
+            self.calls.push((if ts.is_some() { "at+timestamp" } else { "at" }, packet.to_vec()));
             Ok(TxOutcome::Rejected)
         }
     }
 
     #[test]
     fn receive_frame_copies_into_a_heap_frame_of_the_packets_length() {
-        let mut io = Recorder {
-            inbound: vec![vec![1, 2, 3], vec![]],
-            ..Default::default()
-        };
-        let mut scratch = [0; 64];
-        let mut frame = None;
+        let mut io = Recorder { inbound: vec![vec![1, 2, 3], vec![]], ..Default::default() };
+        let (mut scratch, mut frame) = ([0; 64], None);
         io.receive_frame(&mut scratch, &mut frame).unwrap().unwrap();
         assert!(frame.take().unwrap().is_empty());
-        let metadata = io.receive_frame(&mut scratch, &mut frame).unwrap().unwrap();
-        let received = frame.take().unwrap();
-        assert_eq!(received.as_slice(), &[1, 2, 3]);
-        assert_eq!(received.truesize(), 3);
-        assert_eq!(metadata.len, 3);
-        assert_eq!(metadata.l4_checksum, RxChecksum::Unknown);
-        assert_ne!(received.as_ptr(), scratch.as_ptr());
-        assert!(
-            io.receive_frame(&mut scratch, &mut frame)
-                .unwrap()
-                .is_none()
-        );
-        assert!(frame.is_none());
-
-        // A backend reporting more than the scratch holds is refused.
+        let meta = io.receive_frame(&mut scratch, &mut frame).unwrap().unwrap();
+        let rx = frame.take().unwrap();
+        assert_eq!((rx.as_slice(), rx.truesize(), meta.len, meta.l4_checksum), (&[1, 2, 3][..], 3, 3, RxChecksum::Unknown));
+        assert!(rx.as_ptr() != scratch.as_ptr() && io.receive_frame(&mut scratch, &mut frame).unwrap().is_none() && frame.is_none());
         io.inbound.push(vec![5; 4]);
         io.lie = Some(65);
-        let error = io.receive_frame(&mut scratch, &mut frame).unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(io.receive_frame(&mut scratch, &mut frame).unwrap_err().kind(), io::ErrorKind::InvalidData);
         assert!(frame.is_none());
     }
 
@@ -1568,143 +1189,45 @@ mod tests {
             TxPart::Shared(PayloadSlice::new(&shared, 0..2).unwrap()),
             TxPart::Chunk(ChunkSlice::new(&chunk, 3..4).unwrap()),
         ];
-        let packet = TxPacket {
-            header: &[1, 2],
-            payload: &parts,
-        };
+        let packet = TxPacket { header: &[1, 2], payload: &parts };
         assert_eq!(packet.checked_len(), Some(7));
         let wire = vec![1, 2, 11, 12, 20, 21, 13];
-        let segmentation = Some(TcpSegmentationRequest {
-            segment_payload_len: 3,
-        });
-        let timestamp = Some(TxTimestampRequest {
-            cookie: 9,
-            software: true,
-            hardware: false,
-        });
-        let when = Some(TransmitTime {
-            value: 77,
-            clock: ClockDescriptor {
-                domain: ClockDomain::Monotonic,
-                unit: TimestampUnit::Nanoseconds,
-            },
-        });
+        let segmentation = Some(TcpSegmentationRequest { segment_payload_len: 3 });
+        let timestamp = Some(TxTimestampRequest { cookie: 9, software: true, hardware: false });
+        let when = Some(TransmitTime { value: 77, clock: ClockDescriptor { domain: ClockDomain::Monotonic, unit: TimestampUnit::Nanoseconds } });
         let mut io = Recorder::default();
-        let send = |io: &mut Recorder, request| io.transmit_packet(&packet, request);
-        let routes = [
+        for (req, method, outcome) in [
             (TransmitRequest::default(), "transmit", TxOutcome::Submitted),
-            (
-                TransmitRequest {
-                    tcp_checksum_offload: true,
-                    ..Default::default()
-                },
-                "offload",
-                TxOutcome::WouldBlock,
-            ),
-            (
-                TransmitRequest {
-                    tcp_checksum_offload: true,
-                    segmentation,
-                    ..Default::default()
-                },
-                "segmented",
-                TxOutcome::Submitted,
-            ),
-            (
-                TransmitRequest {
-                    timestamp,
-                    ..Default::default()
-                },
-                "timestamp",
-                TxOutcome::Submitted,
-            ),
-            (
-                TransmitRequest {
-                    when,
-                    ..Default::default()
-                },
-                "at",
-                TxOutcome::Rejected,
-            ),
-            (
-                TransmitRequest {
-                    when,
-                    timestamp,
-                    ..Default::default()
-                },
-                "at+timestamp",
-                TxOutcome::Rejected,
-            ),
-        ];
-        for (request, method, outcome) in routes {
-            assert_eq!(send(&mut io, request).unwrap(), outcome, "{method}");
+            (TransmitRequest { tcp_checksum_offload: true, ..Default::default() }, "offload", TxOutcome::WouldBlock),
+            (TransmitRequest { tcp_checksum_offload: true, segmentation, ..Default::default() }, "segmented", TxOutcome::Submitted),
+            (TransmitRequest { timestamp, ..Default::default() }, "timestamp", TxOutcome::Submitted),
+            (TransmitRequest { when, ..Default::default() }, "at", TxOutcome::Rejected),
+            (TransmitRequest { when, timestamp, ..Default::default() }, "at+timestamp", TxOutcome::Rejected),
+        ] {
+            assert_eq!(io.transmit_packet(&packet, req).unwrap(), outcome, "{method}");
             assert_eq!(io.calls.pop().unwrap(), (method, wire.clone()));
             assert!(io.calls.is_empty());
         }
-
-        // Combinations no separate method takes submit nothing.
-        for request in [
-            TransmitRequest {
-                segmentation,
-                timestamp,
-                ..Default::default()
-            },
-            TransmitRequest {
-                segmentation,
-                when,
-                ..Default::default()
-            },
-            TransmitRequest {
-                tcp_checksum_offload: true,
-                timestamp,
-                ..Default::default()
-            },
-            TransmitRequest {
-                tcp_checksum_offload: true,
-                when,
-                ..Default::default()
-            },
+        for req in [
+            TransmitRequest { segmentation, timestamp, ..Default::default() },
+            TransmitRequest { segmentation, when, ..Default::default() },
+            TransmitRequest { tcp_checksum_offload: true, timestamp, ..Default::default() },
+            TransmitRequest { tcp_checksum_offload: true, when, ..Default::default() },
         ] {
-            assert!(matches!(
-                send(&mut io, request),
-                Err(TransmitError::Unsupported)
-            ));
+            assert!(matches!(io.transmit_packet(&packet, req), Err(TransmitError::Unsupported)));
         }
         assert!(io.calls.is_empty());
-
-        // Typed rejections stay typed; other failures stay uncertain.
+        let seg_req = TransmitRequest { segmentation, ..Default::default() };
         io.segmented = Some(|| TcpSegmentationError::InvalidInput);
-        let request = TransmitRequest {
-            segmentation,
-            ..Default::default()
-        };
-        assert!(matches!(
-            send(&mut io, request),
-            Err(TransmitError::InvalidInput)
-        ));
+        assert!(matches!(io.transmit_packet(&packet, seg_req), Err(TransmitError::InvalidInput)));
         io.segmented = Some(|| TcpSegmentationError::Other(io::ErrorKind::Unsupported.into()));
-        assert!(matches!(
-            send(&mut io, request),
-            Err(TransmitError::Other(_))
-        ));
-        let request = TransmitRequest {
-            timestamp,
-            ..Default::default()
-        };
-        for (kind, certified) in [
-            (io::ErrorKind::Unsupported, true),
-            (io::ErrorKind::InvalidInput, true),
-            (io::ErrorKind::Other, false),
-        ] {
+        assert!(matches!(io.transmit_packet(&packet, seg_req), Err(TransmitError::Other(_))));
+        let ts_req = TransmitRequest { timestamp, ..Default::default() };
+        for (kind, certified) in [(io::ErrorKind::Unsupported, true), (io::ErrorKind::InvalidInput, true), (io::ErrorKind::Other, false)] {
             io.timestamp = Some(kind);
-            match send(&mut io, request) {
-                Err(TransmitError::Other(error)) => {
-                    assert!(!certified);
-                    assert_eq!(error.kind(), kind);
-                }
-                Err(TransmitError::Unsupported | TransmitError::InvalidInput) => {
-                    assert!(certified)
-                }
+            match io.transmit_packet(&packet, ts_req) {
+                Err(TransmitError::Other(e)) => assert!(!certified && e.kind() == kind),
+                Err(TransmitError::Unsupported | TransmitError::InvalidInput) => assert!(certified),
                 Ok(_) => panic!("{kind:?} reported as sent"),
             }
         }
@@ -1712,128 +1235,50 @@ mod tests {
 
     #[test]
     fn transmit_packet_defaults_reach_the_legacy_defaults_and_chunks_come_from_the_heap() {
-        // Only the required methods, as Stackbench's and Xylem's wires.
         struct Minimal(Vec<Vec<u8>>);
         impl PacketIo for Minimal {
-            fn layer(&self) -> PacketLayer {
-                PacketLayer::Ethernet
-            }
-            fn receive(&mut self, _: &mut [u8]) -> io::Result<Option<usize>> {
-                Ok(None)
-            }
-            fn transmit(&mut self, packet: &[u8]) -> io::Result<TxOutcome> {
-                self.0.push(packet.to_vec());
-                Ok(TxOutcome::Submitted)
-            }
+            fn layer(&self) -> PacketLayer { PacketLayer::Ethernet }
+            fn receive(&mut self, _: &mut [u8]) -> io::Result<Option<usize>> { Ok(None) }
+            fn transmit(&mut self, p: &[u8]) -> io::Result<TxOutcome> { self.0.push(p.to_vec()); Ok(TxOutcome::Submitted) }
         }
         let mut minimal = Minimal(Vec::new());
         let io: &mut dyn PacketIo = &mut minimal;
-        let packet = TxPacket {
-            header: &[1, 2, 3],
-            payload: &[],
-        };
-        assert_eq!(
-            io.transmit_packet(&packet, TransmitRequest::default())
-                .unwrap(),
-            TxOutcome::Submitted
-        );
-        for request in [
-            TransmitRequest {
-                tcp_checksum_offload: true,
-                ..Default::default()
-            },
-            TransmitRequest {
-                segmentation: Some(TcpSegmentationRequest {
-                    segment_payload_len: 1,
-                }),
-                ..Default::default()
-            },
-            TransmitRequest {
-                timestamp: Some(TxTimestampRequest {
-                    cookie: 1,
-                    software: true,
-                    hardware: false,
-                }),
-                ..Default::default()
-            },
+        let packet = TxPacket { header: &[1, 2, 3], payload: &[] };
+        assert_eq!(io.transmit_packet(&packet, TransmitRequest::default()).unwrap(), TxOutcome::Submitted);
+        for req in [
+            TransmitRequest { tcp_checksum_offload: true, ..Default::default() },
+            TransmitRequest { segmentation: Some(TcpSegmentationRequest { segment_payload_len: 1 }), ..Default::default() },
+            TransmitRequest { timestamp: Some(TxTimestampRequest { cookie: 1, software: true, hardware: false }), ..Default::default() },
         ] {
-            assert!(matches!(
-                io.transmit_packet(&packet, request),
-                Err(TransmitError::Unsupported)
-            ));
+            assert!(matches!(io.transmit_packet(&packet, req), Err(TransmitError::Unsupported)));
         }
-        // An empty timestamp request is refused before anything is sent.
-        let empty = TransmitRequest {
-            timestamp: Some(TxTimestampRequest {
-                cookie: 1,
-                software: false,
-                hardware: false,
-            }),
-            ..Default::default()
-        };
-        assert!(matches!(
-            io.transmit_packet(&packet, empty),
-            Err(TransmitError::InvalidInput)
-        ));
-        assert!(io.receive_frame(&mut [0; 16], &mut None).unwrap().is_none());
-        // A copying backend has no frame budget: its consumer copies.
-        assert_eq!(io.rx_frame_budget(), None);
-        assert_eq!(io.rx_frames_outstanding(), None);
+        let empty = TransmitRequest { timestamp: Some(TxTimestampRequest { cookie: 1, software: false, hardware: false }), ..Default::default() };
+        assert!(matches!(io.transmit_packet(&packet, empty), Err(TransmitError::InvalidInput)));
+        assert!(io.receive_frame(&mut [0; 16], &mut None).unwrap().is_none() && io.rx_frame_budget().is_none() && io.rx_frames_outstanding().is_none());
         let mut source = io.tx_chunk_source();
-        assert_eq!(source.chunk_size(), HeapChunkSource::DEFAULT_CHUNK_SIZE);
-        assert_eq!(source.allocate().unwrap().capacity(), 16 * 1024);
+        assert_eq!((source.chunk_size(), source.allocate().unwrap().capacity()), (HeapChunkSource::DEFAULT_CHUNK_SIZE, 16 * 1024));
         assert_eq!(minimal.0, vec![vec![1, 2, 3]]);
     }
 
     #[test]
     fn receive_frame_into_and_consume_unannotated_frame_defaults() {
-        struct Queue {
-            packets: std::collections::VecDeque<(Vec<u8>, RxChecksum)>,
-        }
+        struct Queue(std::collections::VecDeque<(Vec<u8>, RxChecksum)>);
         impl PacketIo for Queue {
-            fn layer(&self) -> PacketLayer {
-                PacketLayer::Ethernet
-            }
-            fn receive(&mut self, _: &mut [u8]) -> io::Result<Option<usize>> {
-                unreachable!()
-            }
-            fn receive_with_metadata(
-                &mut self,
-                out: &mut [u8],
-            ) -> io::Result<Option<ReceivedPacket>> {
-                let Some((bytes, l4_checksum)) = self.packets.pop_front() else {
-                    return Ok(None);
-                };
+            fn layer(&self) -> PacketLayer { PacketLayer::Ethernet }
+            fn receive(&mut self, _: &mut [u8]) -> io::Result<Option<usize>> { unreachable!() }
+            fn receive_with_metadata(&mut self, out: &mut [u8]) -> io::Result<Option<ReceivedPacket>> {
+                let Some((bytes, l4_checksum)) = self.0.pop_front() else { return Ok(None); };
                 out[..bytes.len()].copy_from_slice(&bytes);
-                Ok(Some(ReceivedPacket {
-                    len: bytes.len(),
-                    l4_checksum,
-                    ..Default::default()
-                }))
+                Ok(Some(ReceivedPacket { len: bytes.len(), l4_checksum, ..Default::default() }))
             }
-            fn transmit(&mut self, _: &[u8]) -> io::Result<TxOutcome> {
-                Ok(TxOutcome::Submitted)
-            }
+            fn transmit(&mut self, _: &[u8]) -> io::Result<TxOutcome> { Ok(TxOutcome::Submitted) }
         }
-        let mut io = Queue {
-            packets: std::collections::VecDeque::from([(vec![1, 2, 3, 4], RxChecksum::Good)]),
-        };
-        assert_eq!(
-            io.consume_unannotated_frame(|_, _| unreachable!("default defers without polling")),
-            BorrowedFrame::Deferred
-        );
-        let mut scratch = [0u8; 16];
-        let mut frame = None;
-        let mut meta = ReceivedPacket {
-            len: 99,
-            l4_checksum: RxChecksum::Bad,
-            ..Default::default()
-        };
+        let mut io = Queue(std::collections::VecDeque::from([(vec![1, 2, 3, 4], RxChecksum::Good)]));
+        assert_eq!(io.consume_unannotated_frame(|_, _| unreachable!()), BorrowedFrame::Deferred);
+        let (mut scratch, mut frame) = ([0u8; 16], None);
+        let mut meta = ReceivedPacket { len: 99, l4_checksum: RxChecksum::Bad, ..Default::default() };
         assert!(io.receive_frame_into(&mut scratch, &mut frame, &mut meta).unwrap());
-        assert_eq!(meta.len, 4);
-        assert_eq!(meta.l4_checksum, RxChecksum::Good);
-        assert_eq!(frame.take().unwrap().as_slice(), &[1, 2, 3, 4]);
-        assert!(!io.receive_frame_into(&mut scratch, &mut frame, &mut meta).unwrap());
-        assert!(frame.is_none());
+        assert_eq!((meta.len, meta.l4_checksum, frame.take().unwrap().as_slice()), (4, RxChecksum::Good, &[1, 2, 3, 4][..]));
+        assert!(!io.receive_frame_into(&mut scratch, &mut frame, &mut meta).unwrap() && frame.is_none());
     }
 }

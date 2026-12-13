@@ -323,86 +323,34 @@ mod tests {
     use super::*;
 
     #[test]
-    fn align_up_handles_powers_of_two_and_overflow() {
-        assert_eq!(align_up(0, 4096), Some(0));
-        assert_eq!(align_up(1, 4096), Some(4096));
-        assert_eq!(align_up(4096, 4096), Some(4096));
-        assert_eq!(align_up(4097, 4096), Some(8192));
-        assert_eq!(align_up(1, HUGEPAGE_SIZE_2M), Some(HUGEPAGE_SIZE_2M));
-        assert_eq!(align_up(usize::MAX, 4096), None);
-        assert_eq!(align_up(16, 3), None);
-        assert_eq!(
-            align_up_u64(1, HUGEPAGE_SIZE_2M as u64),
-            Some(HUGEPAGE_SIZE_2M as u64)
-        );
-        assert_eq!(align_up_u64(u64::MAX, 4096), None);
-    }
+    fn align_up_and_region_allocations() {
+        assert_eq!((align_up(0, 4096), align_up(1, 4096), align_up(4096, 4096), align_up(4097, 4096)), (Some(0), Some(4096), Some(4096), Some(8192)));
+        assert_eq!((align_up(1, HUGEPAGE_SIZE_2M), align_up(usize::MAX, 4096), align_up(16, 3)), (Some(HUGEPAGE_SIZE_2M), None, None));
+        assert_eq!((align_up_u64(1, HUGEPAGE_SIZE_2M as u64), align_up_u64(u64::MAX, 4096)), (Some(HUGEPAGE_SIZE_2M as u64), None));
 
-    #[test]
-    fn elastic_allocation_succeeds_zeroed_and_page_aligned() {
         let mut region = AlignedRegion::allocate(64 * 1024, HugepagePolicy::Elastic).unwrap();
-        assert_eq!(region.len(), 64 * 1024);
-        assert!(region.mapped_len() >= 64 * 1024);
-        assert_eq!(region.addr() as usize % PAGE_SIZE_4K, 0);
+        assert!(region.len() == 64 * 1024 && region.mapped_len() >= 64 * 1024 && region.addr() as usize % PAGE_SIZE_4K == 0);
         if region.backing() == PageBacking::Huge2M {
-            assert_eq!(region.mapped_len(), HUGEPAGE_SIZE_2M);
-            assert_eq!(region.addr() as usize % HUGEPAGE_SIZE_2M, 0);
+            assert!(region.mapped_len() == HUGEPAGE_SIZE_2M && region.addr() as usize % HUGEPAGE_SIZE_2M == 0);
         } else {
             assert_eq!(region.mapped_len(), 64 * 1024);
         }
         assert!(region.as_slice().iter().all(|&b| b == 0));
         region.touch_pages();
-        region.as_mut_slice()[0] = 0x5a;
-        region.as_mut_slice()[64 * 1024 - 1] = 0xa5;
-        assert_eq!(region.as_slice()[0], 0x5a);
-        assert_eq!(region.as_slice()[64 * 1024 - 1], 0xa5);
-    }
+        (region.as_mut_slice()[0], region.as_mut_slice()[64 * 1024 - 1]) = (0x5a, 0xa5);
+        assert_eq!((region.as_slice()[0], region.as_slice()[64 * 1024 - 1]), (0x5a, 0xa5));
 
-    #[test]
-    fn regular_only_and_ring_allocations_are_4k_aligned() {
         let ring = AlignedRegion::allocate_ring(8192, HugepagePolicy::Elastic).unwrap();
-        assert_eq!(ring.mapped_len(), 8192);
-        assert_eq!(ring.addr() as usize % PAGE_SIZE_4K, 0);
-        assert_ne!(ring.backing(), PageBacking::Huge2M);
-
+        assert!(ring.mapped_len() == 8192 && ring.addr() as usize % PAGE_SIZE_4K == 0 && ring.backing() != PageBacking::Huge2M);
         let reg = AlignedRegion::allocate(128, HugepagePolicy::RegularOnly).unwrap();
-        assert_eq!(reg.mapped_len(), PAGE_SIZE_4K);
-        assert_eq!(reg.backing(), PageBacking::Regular);
-    }
+        assert_eq!((reg.mapped_len(), reg.backing()), (PAGE_SIZE_4K, PageBacking::Regular));
 
-    #[test]
-    fn zero_length_allocation_rejected() {
-        assert_eq!(
-            AlignedRegion::allocate(0, HugepagePolicy::Elastic)
-                .unwrap_err()
-                .kind(),
-            io::ErrorKind::InvalidInput
-        );
-        assert_eq!(
-            AlignedRegion::allocate_ring(0, HugepagePolicy::RegularOnly)
-                .unwrap_err()
-                .kind(),
-            io::ErrorKind::InvalidInput
-        );
-    }
+        assert_eq!(AlignedRegion::allocate(0, HugepagePolicy::Elastic).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(AlignedRegion::allocate_ring(0, HugepagePolicy::RegularOnly).unwrap_err().kind(), io::ErrorKind::InvalidInput);
 
-    #[test]
-    fn strict_hugepage_policy_either_returns_huge2m_or_fails_closed() {
         match AlignedRegion::allocate(HUGEPAGE_SIZE_2M, HugepagePolicy::RequireHugepages) {
-            Ok(region) => {
-                assert_eq!(region.backing(), PageBacking::Huge2M);
-                assert_eq!(region.mapped_len(), HUGEPAGE_SIZE_2M);
-                assert_eq!(region.addr() as usize % HUGEPAGE_SIZE_2M, 0);
-            }
-            Err(err) => {
-                assert!(
-                    matches!(
-                        err.raw_os_error(),
-                        Some(libc::ENOMEM | libc::EINVAL | libc::EPERM)
-                    ),
-                    "unexpected strict hugepage error: {err:?}"
-                );
-            }
+            Ok(r) => assert!(r.backing() == PageBacking::Huge2M && r.mapped_len() == HUGEPAGE_SIZE_2M && r.addr() as usize % HUGEPAGE_SIZE_2M == 0),
+            Err(e) => assert!(matches!(e.raw_os_error(), Some(libc::ENOMEM | libc::EINVAL | libc::EPERM)), "unexpected: {e:?}"),
         }
     }
 }
