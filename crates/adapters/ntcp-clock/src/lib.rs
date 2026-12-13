@@ -23,6 +23,12 @@ pub enum Clock { Boottime, Monotonic, Realtime }
 pub struct Timespec { pub seconds: i64, pub nanoseconds: i64 }
 
 impl Timespec {
+    pub(crate) fn checked_nanos(self) -> Option<i128> {
+        (0..NANOS_PER_SECOND)
+            .contains(&i128::from(self.nanoseconds))
+            .then(|| i128::from(self.seconds) * NANOS_PER_SECOND + i128::from(self.nanoseconds))
+    }
+
     pub(crate) fn nanos(self) -> i128 { i128::from(self.seconds) * NANOS_PER_SECOND + i128::from(self.nanoseconds) }
 }
 
@@ -76,10 +82,12 @@ impl Continuity {
         let unit_ns = if k.status & libc::STA_NANO != 0 { 1 } else { 1_000 };
         let returned_ns = returned_nanos(&k)?;
         let (before, _, realtime, after) = (
-            facts.boottime_before.ok()?, facts.monotonic_before.ok()?,
-            facts.realtime_after.ok()?, facts.boottime_after.ok()?,
+            facts.boottime_before.ok()?.checked_nanos()?,
+            facts.monotonic_before.ok()?.checked_nanos()?,
+            facts.realtime_after.ok()?.checked_nanos()?,
+            facts.boottime_after.ok()?.checked_nanos()?,
         );
-        let (width_ns, lag_ns) = (after.nanos() - before.nanos(), realtime.nanos() - returned_ns);
+        let (width_ns, lag_ns) = (after - before, realtime - returned_ns);
         if !(0..=ACQUISITION_LIMIT_NS).contains(&width_ns)
             || !(0..=width_ns + unit_ns - 1).contains(&lag_ns)
             || self.awaiting_write
@@ -98,9 +106,13 @@ impl Continuity {
             (self.previous_maxerror, maxerror),
             (Some(prev), Some(cur)) if (0..=MAX_ERROR_LIMIT_US).contains(&prev) && cur < prev
         );
-        let slept = match (facts.boottime_before.ok(), facts.monotonic_before.ok(), facts.boottime_after.ok()) {
-            (Some(b), Some(m), Some(a)) if (0..=ACQUISITION_LIMIT_NS).contains(&(a.nanos() - b.nanos())) => {
-                let (off, width) = (b.nanos() - m.nanos(), a.nanos() - b.nanos());
+        let slept = match (
+            facts.boottime_before.ok().and_then(Timespec::checked_nanos),
+            facts.monotonic_before.ok().and_then(Timespec::checked_nanos),
+            facts.boottime_after.ok().and_then(Timespec::checked_nanos),
+        ) {
+            (Some(b), Some(m), Some(a)) if (0..=ACQUISITION_LIMIT_NS).contains(&(a - b)) => {
+                let (off, width) = (b - m, a - b);
                 let slept = off > self.sleep_offset_bound_ns;
                 self.sleep_offset_bound_ns = off + width;
                 slept
@@ -149,4 +161,4 @@ fn acquire_utc() -> Facts {
     }
 }
 
-fn errno() -> i32 { std::io::Error::last_os_error().raw_os_error().unwrap_or(0) }
+pub(crate) fn errno() -> i32 { std::io::Error::last_os_error().raw_os_error().unwrap_or(0) }

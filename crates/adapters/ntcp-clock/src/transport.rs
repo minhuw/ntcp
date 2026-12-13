@@ -79,9 +79,8 @@ pub struct TransportClock { characterization: Characterization, reference: Optio
 
 impl TransportClock {
     pub fn new() -> Result<Self, TransportError> {
-        let raw = std::fs::read(BOOT_ID_PATH)
-            .map_err(|e| TransportError::BootIdRead { errno: e.raw_os_error().unwrap_or(libc::EIO) })?;
-        let boot_id = parse_boot_id(&raw).ok_or(TransportError::BootIdMalformed)?;
+        // Direct Linux syscalls so LD_PRELOAD socket interposition never re-enters libc I/O.
+        let boot_id = read_boot_id()?;
         Ok(Self { characterization: Characterization { boot_id }, reference: None })
     }
 
@@ -127,6 +126,53 @@ impl TransportClock {
         self.reference = Some(Reference { boottime_ns: boottime, monotonic_ns: after, offset_ns: boottime - before });
         Ok(TransportSample { ticks, suspended })
     }
+}
+
+fn read_boot_id() -> Result<BootId, TransportError> {
+    struct RawFd(libc::c_int);
+    impl Drop for RawFd {
+        fn drop(&mut self) {
+            unsafe { libc::syscall(libc::SYS_close, self.0) };
+        }
+    }
+    let last_errno = || match crate::errno() { 0 => libc::EIO, e => e };
+    let fd = loop {
+        let r = unsafe {
+            libc::syscall(
+                libc::SYS_openat,
+                libc::AT_FDCWD,
+                c"/proc/sys/kernel/random/boot_id".as_ptr(),
+                libc::O_RDONLY | libc::O_CLOEXEC,
+                0,
+            )
+        };
+        if r >= 0 {
+            break RawFd(r as libc::c_int);
+        }
+        let err = last_errno();
+        if err != libc::EINTR {
+            return Err(TransportError::BootIdRead { errno: err });
+        }
+    };
+    let mut buf = [0u8; 64];
+    let mut len = 0;
+    while len < buf.len() {
+        let n = unsafe {
+            libc::syscall(libc::SYS_read, fd.0, buf[len..].as_mut_ptr(), buf.len() - len)
+        };
+        if n < 0 {
+            let err = last_errno();
+            if err == libc::EINTR {
+                continue;
+            }
+            return Err(TransportError::BootIdRead { errno: err });
+        }
+        if n == 0 {
+            break;
+        }
+        len += n as usize;
+    }
+    parse_boot_id(&buf[..len]).ok_or(TransportError::BootIdMalformed)
 }
 
 fn parse_boot_id(text: &[u8]) -> Option<BootId> {

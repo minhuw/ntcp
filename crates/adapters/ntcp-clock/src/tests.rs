@@ -66,7 +66,16 @@ fn clock_states_errors_and_decoding() {
     let reads: [fn(&mut Facts) -> &mut Result<Timespec, i32>; 4] = [
         |f| &mut f.boottime_before, |f| &mut f.monotonic_before, |f| &mut f.realtime_after, |f| &mut f.boottime_after,
     ];
-    for field in reads { let mut f = ok.facts(); *field(&mut f) = Err(libc::EINVAL); assert_eq!(Continuity::default().classify(&f), None); }
+    for field in reads {
+        let mut f = ok.facts();
+        *field(&mut f) = Err(libc::EINVAL);
+        assert_eq!(Continuity::default().classify(&f), None);
+        for bad_ns in [-1, 1_000_000_000] {
+            let mut f = ok.facts();
+            *field(&mut f) = Ok(Timespec { seconds: 100, nanoseconds: bad_ns });
+            assert_eq!(Continuity::default().classify(&f), None);
+        }
+    }
 
     let micro = ok.k(|k| { k.status &= !STA_NANO; k.fraction = 789_123; });
     assert_eq!(first(micro), STANDARD);
