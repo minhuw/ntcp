@@ -16,7 +16,7 @@ use std::{
     slice,
     sync::{
         Arc,
-        atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicU32, AtomicUsize, Ordering},
     },
 };
 
@@ -284,10 +284,7 @@ impl<M: SlabMemory> FixedRxSlab<M> {
 // 2. Pre-Registered TX Chunk Slab (`TxChunkSlab<M>`)
 // ============================================================================
 
-static NEXT_TX_CHUNK_SLAB_ID: AtomicU64 = AtomicU64::new(1);
-
 struct TxChunkSlabInner<M: SlabMemory> {
-    slab_id: u64,
     core: SlabCore<M>,
     chunk_refs: Box<[AtomicU32]>,
     vtable: &'static TxChunkVtable,
@@ -342,7 +339,6 @@ pub struct TxChunkDmaRef<M: SlabMemory> {
 impl<M: SlabMemory> fmt::Debug for TxChunkDmaRef<M> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TxChunkDmaRef")
-            .field("slab_id", &self.inner.slab_id)
             .field("chunk_idx", &self.chunk_idx)
             .finish()
     }
@@ -368,7 +364,6 @@ impl<M: SlabMemory> Clone for TxChunkSlab<M> {
 impl<M: SlabMemory> fmt::Debug for TxChunkSlab<M> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TxChunkSlab")
-            .field("slab_id", &self.inner.slab_id)
             .field("dma_base", &format_args!("{:#x}", self.inner.core.memory.dma_base()))
             .field("chunk_count", &self.chunk_count())
             .field("chunk_size", &self.chunk_size())
@@ -392,7 +387,6 @@ impl<M: SlabMemory> TxChunkSlab<M> {
         let chunk_refs = (0..chunk_count).map(|_| AtomicU32::new(0)).collect();
         Ok(Self {
             inner: Arc::new(TxChunkSlabInner {
-                slab_id: NEXT_TX_CHUNK_SLAB_ID.fetch_add(1, Ordering::Relaxed),
                 core,
                 chunk_refs,
                 vtable: &vtable.raw,
@@ -414,10 +408,7 @@ impl<M: SlabMemory> TxChunkSlab<M> {
             return None;
         }
         let chunk_inner = chunk.context().cast::<TxChunkSlabInner<M>>();
-        if !ptr::eq(chunk_inner, Arc::as_ptr(&self.inner))
-            // SAFETY: `chunk` carries `self.inner.vtable`, so `chunk_inner` is live.
-            && unsafe { (*chunk_inner).slab_id } != self.inner.slab_id
-        {
+        if !ptr::eq(chunk_inner, Arc::as_ptr(&self.inner)) {
             return None;
         }
         if len == 0 || offset.checked_add(len)? > chunk.len() {
@@ -436,8 +427,12 @@ impl<M: SlabMemory> TxChunkSlab<M> {
         len: usize,
     ) -> Option<(u64, TxChunkDmaRef<M>)> {
         let (chunk_idx, dma_addr) = self.validate_chunk_slice(chunk, offset, len)?;
-        let prev = self.inner.chunk_refs[chunk_idx as usize].fetch_add(1, Ordering::Relaxed);
-        debug_assert!(prev >= 1, "live TxChunk must have refcnt >= 1");
+        self.inner.chunk_refs[chunk_idx as usize]
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                debug_assert!(cur >= 1, "live TxChunk must have refcnt >= 1");
+                (cur != 0).then(|| cur.checked_add(1)).flatten()
+            })
+            .ok()?;
         Some((dma_addr, TxChunkDmaRef { inner: Arc::clone(&self.inner), chunk_idx }))
     }
 
@@ -456,6 +451,10 @@ impl<M: SlabMemory> TxChunkSlab<M> {
             return None;
         }
         let chunk_idx = self.inner.core.free_slots.try_pop()?;
+        let Some(dma_addr) = self.inner.core.dma_addr_at(chunk_idx, 0) else {
+            self.inner.core.release(chunk_idx, "TxChunkSlab");
+            return None;
+        };
         let prev = self.inner.chunk_refs[chunk_idx as usize].swap(1, Ordering::Release);
         debug_assert_eq!(prev, 0, "popped TxChunk {chunk_idx} had nonzero refs");
         let base = self.inner.core.slot_mut_ptr(chunk_idx);
@@ -472,7 +471,6 @@ impl<M: SlabMemory> TxChunkSlab<M> {
             self.inner.release_chunk_ref(chunk_idx);
             return None;
         }
-        let dma_addr = self.inner.core.dma_addr_at(chunk_idx, 0)?;
         Some((dma_addr, total, TxChunkDmaRef { inner: Arc::clone(&self.inner), chunk_idx }))
     }
 }
@@ -490,9 +488,12 @@ impl<M: SlabMemory> TxChunkSource for TxChunkSlabSource<M> {
     fn allocate(&mut self) -> Option<TxChunk> {
         let inner = &self.slab.inner;
         let chunk_idx = inner.core.free_slots.try_pop()?;
+        let Some(data) = NonNull::new(inner.core.slot_mut_ptr(chunk_idx)) else {
+            inner.core.release(chunk_idx, "TxChunkSlab");
+            return None;
+        };
         let prev = inner.chunk_refs[chunk_idx as usize].swap(1, Ordering::Release);
         debug_assert_eq!(prev, 0, "popped TxChunk {chunk_idx} had nonzero refs");
-        let data = NonNull::new(inner.core.slot_mut_ptr(chunk_idx))?;
         let ctx = Arc::into_raw(Arc::clone(inner)).cast_mut().cast();
         Some(unsafe {
             TxChunk::from_raw_parts(
@@ -612,6 +613,29 @@ impl<M: SlabMemory> TxBounceSlab<M> {
             TxBounceLease { core: Arc::clone(&self.core), slot_idx },
         ))
     }
+
+    #[inline]
+    pub fn copy_slices_in(&self, slices: &[&[u8]]) -> Option<(u64, usize, TxBounceLease<M>)> {
+        let total = slices.iter().try_fold(0usize, |acc, s| acc.checked_add(s.len()))?;
+        if total == 0 || total > self.core.slot_size {
+            return None;
+        }
+        let slot_idx = self.try_alloc_slot()?;
+        let base = self.slot_mut_ptr(slot_idx);
+        let mut off = 0usize;
+        for s in slices {
+            if !s.is_empty() {
+                // SAFETY: `slot_idx` is uniquely owned and `off + s.len() <= slot_size`.
+                unsafe { ptr::copy_nonoverlapping(s.as_ptr(), base.add(off), s.len()) };
+                off += s.len();
+            }
+        }
+        Some((
+            self.slot_dma_addr(slot_idx),
+            total,
+            TxBounceLease { core: Arc::clone(&self.core), slot_idx },
+        ))
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -668,6 +692,17 @@ mod tests {
         assert_eq!(len, 4);
         drop(lease);
         assert_eq!(slab_a.free_count(), 2);
+
+        // Refcount overflow guard: `retain_chunk_slice` must reject `u32::MAX` without wrapping.
+        let mut chunk = src_a.allocate().unwrap();
+        chunk.append(&[0x55; 32]);
+        let id = chunk.token() as u32;
+        slab_a.inner.chunk_refs[id as usize].store(u32::MAX, Ordering::Relaxed);
+        assert!(slab_a.retain_chunk_slice(&chunk, 0, 16).is_none());
+        assert_eq!(slab_a.chunk_refcnt(id), u32::MAX);
+        slab_a.inner.chunk_refs[id as usize].store(1, Ordering::Relaxed);
+        drop(chunk);
+        assert_eq!(slab_a.free_count(), 2);
     }
 
     #[test]
@@ -682,6 +717,18 @@ mod tests {
         assert!(slab.copy_in_slot(b"x").is_none());
         slab.release_slot(slot);
         drop(lease);
+        assert_eq!(slab.free_count(), 2);
+
+        // Multi-slice bounce copy without intermediate allocation.
+        assert!(slab.copy_slices_in(&[]).is_none());
+        assert!(slab.copy_slices_in(&[&[], &[]]).is_none());
+        assert!(slab.copy_slices_in(&[&[0u8; 200], &[1u8; 57]]).is_none());
+        assert_eq!(slab.free_count(), 2);
+        let (s_addr, s_len, s_lease) = slab.copy_slices_in(&[b"foo", &[], b"bar!"]).unwrap();
+        assert_eq!(s_len, 7);
+        assert_eq!(s_addr, slab.slot_dma_addr(s_lease.slot_idx));
+        assert_eq!(unsafe { slab.slot_bytes(s_lease.slot_idx, 7) }, b"foobar!");
+        drop(s_lease);
         assert_eq!(slab.free_count(), 2);
     }
 }

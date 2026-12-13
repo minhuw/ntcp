@@ -25,7 +25,10 @@ unsafe impl Sync for FreeIndexRing {}
 
 impl FreeIndexRing {
     pub fn new(min_capacity: usize) -> Self {
-        let cap = min_capacity.max(2).next_power_of_two();
+        let cap = min_capacity
+            .max(2)
+            .checked_next_power_of_two()
+            .expect("FreeIndexRing capacity overflow");
         let slots: Box<[IndexSlot]> = (0..cap)
             .map(|i| IndexSlot {
                 seq: AtomicUsize::new(i),
@@ -111,9 +114,14 @@ impl FreeIndexRing {
 
     #[inline]
     pub fn approx_len(&self) -> usize {
-        let tail = self.tail.load(Ordering::Acquire);
         let head = self.head.load(Ordering::Acquire);
-        tail.wrapping_sub(head).min(self.mask + 1)
+        let tail = self.tail.load(Ordering::Acquire);
+        let delta = tail.wrapping_sub(head) as isize;
+        if delta <= 0 {
+            0
+        } else {
+            (delta as usize).min(self.mask + 1)
+        }
     }
 }
 
@@ -133,5 +141,21 @@ mod tests {
         }
         assert_eq!(ring.try_pop(), None);
         assert_eq!(ring.approx_len(), 0);
+
+        // Simulated concurrent snapshot where `head` slightly leads `tail` must clamp to 0, not full.
+        ring.head.store(11, Ordering::Relaxed);
+        ring.tail.store(10, Ordering::Relaxed);
+        assert_eq!(ring.approx_len(), 0);
+
+        // Counter wraparound across `usize::MAX`.
+        ring.head.store(usize::MAX - 1, Ordering::Relaxed);
+        ring.tail.store(1, Ordering::Relaxed);
+        assert_eq!(ring.approx_len(), 3);
+    }
+
+    #[test]
+    #[should_panic(expected = "FreeIndexRing capacity overflow")]
+    fn free_index_ring_capacity_overflow_panics() {
+        let _ = FreeIndexRing::new(usize::MAX);
     }
 }
