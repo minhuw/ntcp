@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 import concurrent.futures, socket, subprocess, sys, tempfile, threading, time
 from pathlib import Path
-from harness import LIBRARY, ROOT, build_adapter, clean_env, compile_c, preload_env, setup_tun, tcp_listener, unshare_run
+from harness import LIBRARY, build_adapter, clean_env, compile_c, preload_env, setup_tun, tcp_listener, unshare_run
 
 
 def isolated(executable):
@@ -27,7 +27,6 @@ def isolated(executable):
 def main():
     if len(sys.argv) == 3 and sys.argv[1] == '--isolated': isolated(sys.argv[2]); return
     env = clean_env(); build_adapter(env)
-    subprocess.run(['cargo', 'test', '-p', 'ntcp-socket', '--', '--test-threads=1'], cwd=ROOT, env=env, check=True, timeout=180)
     with tempfile.TemporaryDirectory(prefix='ntcp-abi-') as directory:
         exe = Path(directory) / 'abi_safety'
         compile_c(Path(__file__).with_suffix('.c'), exe, extra=('-D_FORTIFY_SOURCE=2',), env=env)

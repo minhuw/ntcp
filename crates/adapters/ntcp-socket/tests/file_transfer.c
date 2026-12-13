@@ -8,6 +8,11 @@
 static unsigned char data[150000];
 static volatile sig_atomic_t broken_pipes;
 static void broken_pipe(int sig) { (void)sig; ++broken_pipes; }
+static unsigned char stream_byte(uint64_t pos) {
+    uint32_t w = (uint32_t)(pos >> 2) ^ 0x9e3779b9u;
+    w ^= w >> 16; w *= 0x85ebca6bu; w ^= w >> 13;
+    return (unsigned char)(w >> ((pos & 3) * 8));
+}
 static void close2(int p[2]) { close(p[0]); close(p[1]); }
 static void check5(int fd) { unsigned char b[5]; CHECK(read(fd, b, 5) == 5 && !memcmp(b, data, 5)); }
 
@@ -169,14 +174,31 @@ int main(int argc, char **argv) {
             drain_pipe(p[0], 4096); CHECK(!pthread_join(th, NULL) && b.result == 5);
             drain_pipe(p[0], fill - 4096); check5(p[0]); CHECK(fcntl(p[1], F_GETFL) == O_WRONLY); close2(p);
         } else if (test == 15 || test == 16) {
-            unsigned char ready, zeros[4096] = {0}; CHECK(read(fd, &ready, 1) == 1); set_opt_int(fd, SOL_SOCKET, SO_SNDBUF, 4096);
+            unsigned char ready, buf[4096]; CHECK(read(fd, &ready, 1) == 1); set_opt_int(fd, SOL_SOCKET, SO_SNDBUF, 4096);
+            uint64_t total_sent = 0, filled_at = UINT64_MAX;
             double begin = now_sec();
-            do { ssize_t n = send(fd, zeros, sizeof(zeros), MSG_DONTWAIT); if (n < 0) { CHECK(errno == EAGAIN); usleep(1000); } } while (now_sec() - begin < .3);
-            CHECK_ERRNO(send(fd, zeros, sizeof(zeros), MSG_DONTWAIT), EAGAIN);
+            do {
+                if (filled_at != total_sent) {
+                    for (size_t i = 0; i < sizeof(buf); ++i) buf[i] = stream_byte(total_sent + i);
+                    filled_at = total_sent;
+                }
+                ssize_t n = send(fd, buf, sizeof(buf), MSG_DONTWAIT);
+                if (n < 0) { CHECK(errno == EAGAIN); usleep(1000); }
+                else { CHECK(n > 0); total_sent += (uint64_t)n; }
+            } while (now_sec() - begin < .3);
+            CHECK(total_sent > 0);
+            if (filled_at != total_sent) {
+                for (size_t i = 0; i < sizeof(buf); ++i) buf[i] = stream_byte(total_sent + i);
+            }
+            CHECK_ERRNO(send(fd, buf, sizeof(buf), MSG_DONTWAIT), EAGAIN);
             int p[2]; CHECK(!pipe2(p, test == 16 ? O_NONBLOCK : 0) && write(p[1], data, 5) == 5);
             begin = now_sec(); ssize_t sent = splice(p[0], NULL, fd, NULL, 5, test == 15 ? SPLICE_F_NONBLOCK : 0);
-            fprintf(stderr, "saturated case %d: result %zd errno %d elapsed %.3f\n", test, sent, errno, now_sec() - begin);
+            fprintf(stderr, "saturated case %d: total_sent=%llu result %zd errno %d elapsed %.3f\n",
+                    test, (unsigned long long)total_sent, sent, errno, now_sec() - begin);
             CHECK(sent == 5 && now_sec() - begin >= .1); close2(p);
+            unsigned char trailer[8];
+            for (int i = 0; i < 8; ++i) trailer[i] = (unsigned char)(total_sent >> (i * 8));
+            send_all(fd, trailer, sizeof(trailer));
         } else if (test == 17) {
             int p[2]; size_t fill = fill_pipe(p, 0); set_nonblock(p[1], 0); set_timeo_us(fd, SO_RCVTIMEO, 120000);
             struct release_pipe rel = {p[0], 1}; pthread_t th; CHECK(!pthread_create(&th, NULL, release_pipe, &rel));

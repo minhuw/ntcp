@@ -30,16 +30,52 @@ from linux_peer import fnv, pattern
 
 ROOT = Path(__file__).resolve().parents[2]
 HERE = Path(__file__).resolve().parent
-BINARY = ROOT / "workbench/network-target/debug/ntcp-rfc-host"
-TUN_ECHO = ROOT / "workbench/network-target/debug/tun_echo"
-# Harness-only staged sender for the PTB attribution cases (same build).
-STAGED = ROOT / "workbench/network-target/debug/ptb_stage"
-# Harness-only datagram driver for the driven Host UDP cases (same build).
-DRIVER = ROOT / "workbench/network-target/debug/datagram_drive"
-# The real path administration utility (separate process per request).
-PATHCTL = ROOT / "workbench/network-target/debug/ntcp-pathctl"
-# Harness-only two-TUN driver for the receive-MSS and send-space cases.
-TWO_LINK = ROOT / "workbench/network-target/debug/two_link"
+VALID_PROFILES = ("debug", "test-release", "release")
+GROUP_ALIASES = {"ndproxy": "nd-proxy"}
+VALID_GROUPS = (
+    "all",
+    "icmp",
+    "admin",
+    "ip-options",
+    "mss",
+    "srh",
+    "scoped",
+    "nd-proxy",
+    "redirect",
+    "rejected-syn",
+    "tfo",
+    "tfo-fast",
+)
+
+
+def resolve_profile(profile=None):
+    chosen = profile or os.environ.get("NTCP_CARGO_PROFILE", "debug")
+    if chosen not in VALID_PROFILES:
+        raise ValueError(f"unsupported cargo profile {chosen!r}; expected one of {VALID_PROFILES}")
+    return chosen
+
+
+def target_root():
+    raw = os.environ.get("CARGO_TARGET_DIR")
+    return Path(raw) if raw else (ROOT / "target")
+
+
+def set_profile(profile):
+    global BINARY, TUN_ECHO, STAGED, DRIVER, PATHCTL, TWO_LINK
+    out = target_root() / resolve_profile(profile)
+    BINARY = out / "ntcp-rfc-host"
+    TUN_ECHO = out / "tun_echo"
+    # Harness-only staged sender for the PTB attribution cases (same build).
+    STAGED = out / "ptb_stage"
+    # Harness-only datagram driver for the driven Host UDP cases (same build).
+    DRIVER = out / "datagram_drive"
+    # The real path administration utility (separate process per request).
+    PATHCTL = out / "ntcp-pathctl"
+    # Harness-only two-TUN driver for the receive-MSS and send-space cases.
+    TWO_LINK = out / "two_link"
+
+
+set_profile(resolve_profile())
 
 
 # The native runtime's physical receive bound on an AF_PACKET port (no fixed
@@ -598,35 +634,70 @@ def fingerprint():
     return h.hexdigest()
 
 
+def parse_groups(raw_groups):
+    if not raw_groups:
+        return ["all"]
+    selected = []
+    for entry in raw_groups:
+        for token in entry.split(","):
+            name = token.strip()
+            if not name:
+                continue
+            name = GROUP_ALIASES.get(name, name)
+            if name not in VALID_GROUPS:
+                raise SystemExit(f"unknown --group {token!r}; valid groups: {', '.join(VALID_GROUPS)} (alias: ndproxy)")
+            if name not in selected:
+                selected.append(name)
+    if not selected:
+        return ["all"]
+    return ["all"] if "all" in selected else selected
+
+
+def is_fast_tfo(case):
+    if case["scenario"] in ("expiry", "expiry-no-issuer"):
+        return False
+    if case["scenario"] == "stale" and case["role"] == "client":
+        return False
+    return True
+
+
+def cargo_build_command(profile, target_dir):
+    cmd = ["cargo", "build", "--locked"]
+    if profile == "test-release":
+        cmd += ["--profile", "test-release"]
+    elif profile == "release":
+        cmd += ["--release"]
+    cmd += ["--target-dir", str(target_dir), "-p", "ntcp-rfc-host", "-p", "ntcp-path-control", "--bins"]
+    return cmd
+
+
 def main():
     if not __debug__:
         raise RuntimeError("the required network gate cannot run with Python assertions disabled")
     parser = argparse.ArgumentParser()
     parser.add_argument("--require-netns", action="store_true", required=True)
+    parser.add_argument("--cargo-profile", choices=VALID_PROFILES, default=resolve_profile(),
+                        help="Cargo profile for rfc_host and ntcp-pathctl binaries (default: debug)")
+    parser.add_argument("--group", action="append", default=[],
+                        help="Case group to run (repeatable or comma-separated; default: all). "
+                             f"Choices: {', '.join(VALID_GROUPS)} (alias: ndproxy)")
     parser.add_argument("--in-namespace", help=argparse.SUPPRESS)
     args = parser.parse_args()
+    set_profile(args.cargo_profile)
     if args.in_namespace:
         child(json.loads(args.in_namespace))
         return
+    selected_groups = parse_groups(args.group)
     started = time.monotonic()
     command([sys.executable, "-B", "-m", "unittest", "discover", "-s", "integration/rfc_host", "-p", "test_*.py"])
     env = dict(os.environ)
-    env["CARGO_HOME"] = str(ROOT / "workbench/cargo-home")
-    build = ["cargo", "build", "--locked", "-p", "ntcp-rfc-host", "--target-dir", str(BINARY.parents[1])]
+    env["NTCP_CARGO_PROFILE"] = args.cargo_profile
+    build = cargo_build_command(args.cargo_profile, target_root())
     p = subprocess.run(build, cwd=ROOT, env=env, timeout=600)
     assert p.returncode == 0, dict(command=build, exit=p.returncode)
     features = subprocess.run(["cargo", "tree", "--locked", "-p", "ntcp-rfc-host", "-e", "features"],
                               cwd=ROOT, env=env, capture_output=True, text=True, timeout=30)
     assert features.returncode == 0 and "packet-test" not in features.stdout, features.stderr
-    # The ICMP cases run the rfc_host tun_echo binary: real TUN, one Host.
-    echo_build = ["cargo", "build", "--locked", "-p", "ntcp-rfc-host", "--bin", "tun_echo",
-                  "--target-dir", str(BINARY.parents[1])]
-    p = subprocess.run(echo_build, cwd=ROOT, env=env, timeout=600)
-    assert p.returncode == 0, dict(command=echo_build, exit=p.returncode)
-    pathctl_build = ["cargo", "build", "--locked", "-p", "ntcp-path-control", "--bin", "ntcp-pathctl",
-                     "--target-dir", str(BINARY.parents[1])]
-    p = subprocess.run(pathctl_build, cwd=ROOT, env=env, timeout=600)
-    assert p.returncode == 0, dict(command=pathctl_build, exit=p.returncode)
     source = fingerprint()
     commit = command(["git", "rev-parse", "HEAD"]).strip()
     cases = matrix()
@@ -639,13 +710,32 @@ def main():
     ndproxy_cases = ndproxy.cases()
     redirect_cases = redirect.cases()
     rejected_cases = rejected.cases()
-    emit("T5_NETWORK_BUILD", dict(schema_version=1, command=build, commit=commit,
+
+    full_run = selected_groups == ["all"]
+    selected_icmp = icmp_cases if (full_run or "icmp" in selected_groups) else []
+    selected_admin = admin_cases if (full_run or "admin" in selected_groups) else []
+    selected_option = option_cases if (full_run or "ip-options" in selected_groups) else []
+    selected_mss = mss_cases if (full_run or "mss" in selected_groups) else []
+    selected_srh = srh_cases if (full_run or "srh" in selected_groups) else []
+    selected_scoped = scoped_cases if (full_run or "scoped" in selected_groups) else []
+    selected_ndproxy = ndproxy_cases if (full_run or "nd-proxy" in selected_groups) else []
+    selected_redirect = redirect_cases if (full_run or "redirect" in selected_groups) else []
+    selected_rejected = rejected_cases if (full_run or "rejected-syn" in selected_groups) else []
+    if full_run or "tfo" in selected_groups:
+        selected_tfo = cases
+    elif "tfo-fast" in selected_groups:
+        selected_tfo = [c for c in cases if is_fast_tfo(c)]
+    else:
+        selected_tfo = []
+
+    emit("T5_NETWORK_BUILD", dict(schema_version=1, profile=args.cargo_profile, selected_groups=selected_groups,
+                                  command=build, commit=commit,
                                   source_sha256=source, binary_sha256=hashlib.sha256(BINARY.read_bytes()).hexdigest(),
-                                  icmp_command=echo_build, icmp_cases=icmp_cases,
-                                  admin_command=pathctl_build, admin_cases=admin_cases, option_cases=option_cases,
-                                  mss_cases=mss_cases, srh_cases=srh_cases, scoped_cases=scoped_cases,
-                                  ndproxy_cases=ndproxy_cases, redirect_cases=redirect_cases,
-                                  rejected_cases=rejected_cases,
+                                  icmp_cases=selected_icmp,
+                                  admin_cases=selected_admin, option_cases=selected_option,
+                                  mss_cases=selected_mss, srh_cases=selected_srh, scoped_cases=selected_scoped,
+                                  ndproxy_cases=selected_ndproxy, redirect_cases=selected_redirect,
+                                  rejected_cases=selected_rejected,
                                   pathctl_sha256=hashlib.sha256(PATHCTL.read_bytes()).hexdigest(),
                                   tun_echo_sha256=hashlib.sha256(TUN_ECHO.read_bytes()).hexdigest(),
                                   ptb_stage_sha256=hashlib.sha256(STAGED.read_bytes()).hexdigest(),
@@ -661,7 +751,7 @@ def main():
                                                      router_ptb="The N-R-P cases' Packet Too Big messages are generated by the Linux router namespace's kernel (its Icmp6OutPktTooBigs counter rises by the PTBs captured at N), never injected",
                                                      router_redirect="The bridge/R1/R2/P cases' Redirects are generated by the Linux router namespace R1's kernel (its OutRedirects or Icmp6OutRedirects counter rises by the Redirects captured at N), never injected; ntcp only receives them",
                                                      rejected_syn="The rejected-SYN cases' SYNs are harness-built, checksummed IP packets transmitted on tun_echo's TUN through AF_PACKET (no kernel routing or source validation), labelled as injected; the live stream and the accepted link-local connection are real Linux TCP"),
-                                  declared_cases=cases))
+                                  declared_cases=selected_tfo))
     completed = 0
     stream_count = 0
     refusal_count = 0
@@ -678,14 +768,16 @@ def main():
     router_redirects = []
     injected_ptbs = []
     router_ptbs = []
-    for case in icmp_cases + admin_cases + option_cases + mss_cases + srh_cases + scoped_cases + ndproxy_cases + redirect_cases + rejected_cases + cases:
+    selected_all = (selected_icmp + selected_admin + selected_option + selected_mss + selected_srh
+                    + selected_scoped + selected_ndproxy + selected_redirect + selected_rejected + selected_tfo)
+    for case in selected_all:
         assert time.monotonic() - started < 1740, "30 minute total gate budget"
         fds = [os.open("/proc/self/ns/" + kind, os.O_RDONLY) for kind in ("net", "user")]
         try:
             child_env = dict(env, T5_PARENT_NET_FD=str(fds[0]), T5_PARENT_USER_FD=str(fds[1]),
                              T5_SOURCE_SHA256=source, T5_BUILD_COMMIT=commit)
             cmd = ["unshare", "--user", "--map-root-user", "--net", sys.executable, str(HERE / "run.py"),
-                   "--require-netns", "--in-namespace", json.dumps(case)]
+                   "--require-netns", "--cargo-profile", args.cargo_profile, "--in-namespace", json.dumps(case)]
             # One process group owns the namespace, peers and bridge. The outer
             # deadline kills every remaining member, including on SIGINT/TERM.
             p = subprocess.Popen(cmd, cwd=ROOT, env=child_env, pass_fds=fds, start_new_session=True,
@@ -773,23 +865,35 @@ def main():
         finally:
             for fd in fds:
                 os.close(fd)
-    assert completed == len(cases) and stream_count > 0 and refusal_count == 12
-    assert icmp_completed == len(icmp_cases) == 23
-    assert admin_completed == len(admin_cases) == 7
-    assert option_completed == len(option_cases) == 5
-    assert mss_completed == len(mss_cases) == 4
-    assert srh_completed == len(srh_cases) == 2
-    assert scoped_completed == len(scoped_cases) == 2 and len(injected_ptbs) == 1
-    assert ndproxy_completed == len(ndproxy_cases) == 4
-    assert redirect_completed == len(redirect_cases) == 2
-    assert rejected_completed == len(rejected_cases) == 2
-    emit("T5_NETWORK_SUMMARY", dict(exit=0, cases=completed, streams=stream_count, refusals=refusal_count,
+    expected_refusals = 6 * sum(1 for c in selected_tfo if c["scenario"] == "refused")
+    assert completed == len(selected_tfo) and refusal_count == expected_refusals
+    if any(c["scenario"] != "refused" for c in selected_tfo):
+        assert stream_count > 0
+    assert icmp_completed == len(selected_icmp)
+    assert admin_completed == len(selected_admin)
+    assert option_completed == len(selected_option)
+    assert mss_completed == len(selected_mss)
+    assert srh_completed == len(selected_srh)
+    assert scoped_completed == len(selected_scoped)
+    if selected_scoped:
+        assert len(injected_ptbs) == 1
+    assert ndproxy_completed == len(selected_ndproxy)
+    assert redirect_completed == len(selected_redirect)
+    assert rejected_completed == len(selected_rejected)
+    if full_run:
+        assert completed == 60 and refusal_count == 12
+        assert icmp_completed == 23 and admin_completed == 7 and option_completed == 5
+        assert mss_completed == 4 and srh_completed == 2 and scoped_completed == 2
+        assert ndproxy_completed == 4 and redirect_completed == 2 and rejected_completed == 2
+    emit("T5_NETWORK_SUMMARY", dict(exit=0, profile=args.cargo_profile, groups=selected_groups,
+                                    cases=completed, streams=stream_count, refusals=refusal_count,
                                     icmp_cases=icmp_completed, admin_cases=admin_completed,
                                     option_cases=option_completed, mss_cases=mss_completed,
                                     srh_cases=srh_completed, scoped_cases=scoped_completed,
                                     injected_ptbs=injected_ptbs, ndproxy_cases=ndproxy_completed,
                                     router_ptbs=router_ptbs, redirect_cases=redirect_completed,
-                                    router_redirects=router_redirects, rejected_syn_cases=rejected_completed, namespaces=namespace_ids, kernel=os.uname().release,
+                                    router_redirects=router_redirects, rejected_syn_cases=rejected_completed,
+                                    namespaces=namespace_ids, kernel=os.uname().release,
                                     stream_sha256={name: hashlib.sha256(pattern(n, salt)).hexdigest()
                                                    for name, n, salt in (("request", 8192, 7), ("response", 6144, 11),
                                                                          ("second_request", 3072, 19), ("second_response", 1024, 23))},

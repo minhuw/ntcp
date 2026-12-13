@@ -66,7 +66,14 @@ static void virtual_socket(void) {
     FAULT(getsockname(fd, bad, &len)); FAULT(getsockname(fd, (void *)&addr, bad));
     FAULT(setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, bad, 4));
     FAULT(ioctl(fd, FIONBIO, bad)); FAULT(ioctl(fd, FIONREAD, bad));
-    FAULT(write(fd, bad, 1)); FAULT(writev(fd, bad, 1)); FAULT(readv(fd, bad, 1));
+    /* Unconnected TCP send matches Linux EPIPE + SIGPIPE precedence over EFAULT. */
+    void (*old_pipe)(int) = signal(SIGPIPE, SIG_DFL); CHECK(old_pipe != SIG_ERR);
+    sigset_t pipe_mask, old_mask; struct timespec zero_ts = {0};
+    CHECK(!sigemptyset(&pipe_mask) && !sigaddset(&pipe_mask, SIGPIPE) && !sigprocmask(SIG_BLOCK, &pipe_mask, &old_mask));
+    CHECK_ERRNO(write(fd, bad, 1), EPIPE); CHECK(sigtimedwait(&pipe_mask, NULL, &zero_ts) == SIGPIPE);
+    CHECK_ERRNO(send(fd, bad, 1, MSG_NOSIGNAL), EPIPE); CHECK_ERRNO(sigtimedwait(&pipe_mask, NULL, &zero_ts), EAGAIN);
+    CHECK(!sigprocmask(SIG_SETMASK, &old_mask, NULL) && signal(SIGPIPE, old_pipe) != SIG_ERR);
+    FAULT(writev(fd, bad, 1)); FAULT(readv(fd, bad, 1));
     FAULT(sendmsg(fd, bad, 0)); FAULT(recvmsg(fd, bad, 0)); FAULT(poll(bad, 1, 0));
     FAULT(select(fd + 1, bad, NULL, NULL, NULL)); FAULT(pselect(fd + 1, bad, NULL, NULL, NULL, NULL));
     FAULT(epoll_ctl(ep, EPOLL_CTL_ADD, fd, bad));
@@ -81,6 +88,9 @@ static void virtual_socket(void) {
     CHECK(!mprotect(mem, page, PROT_READ | PROT_WRITE));
 
     addr = addr4("10.73.0.1", 16380); CHECK(!connect(fd, (void *)&addr, sizeof(addr)) && poll(&pf, 1, 5000) == 1);
+    FAULT(write(fd, bad, 1)); FAULT(send(fd, bad, 1, MSG_NOSIGNAL)); FAULT(write(fd, mem + page - 2, 6));
+    struct iovec bad_wv = {bad, 1}; struct msghdr bad_wmsg = {.msg_iov = &bad_wv, .msg_iovlen = 1};
+    FAULT(writev(fd, &bad_wv, 1)); FAULT(sendmsg(fd, &bad_wmsg, MSG_NOSIGNAL));
     epoll_ctl_u64(ep, EPOLL_CTL_ADD, fd, EPOLLIN, 123); FAULT(epoll_wait(ep, bad, 1, 0));
     volatile size_t valid = 0; CHECK(!checked_recv(fd, valid) && !checked_recvfrom(fd, valid) && !checked_read(fd, valid));
     valid = 1; CHECK(checked_poll(fd, valid) == 1); CHECK_ERRNO(checked_ppoll(fd, valid), EOPNOTSUPP);

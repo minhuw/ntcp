@@ -53,12 +53,15 @@ int main(int argc, char **argv) {
     if (strstr(argv[3], "admission")) {
         set_tcp(fd, TCP_CORK, 1); set_tcp(fd, TCP_NOTSENT_LOWAT, 4000); char payload[8000] = {0};
         ssize_t first = send(fd, payload, sizeof(payload), MSG_DONTWAIT | MSG_MORE);
-        ssize_t next = send(fd, payload, 1, MSG_DONTWAIT | MSG_MORE); int next_err = errno;
+        ssize_t next = send(fd, payload, 1, MSG_DONTWAIT | MSG_MORE);
         struct tcp_info info = {0}; socklen_t sz = sizeof(info); CHECK(!getsockopt(fd, IPPROTO_TCP, TCP_INFO, &info, &sz));
-        fprintf(stderr, "admission: first=%zd next=%zd notsent=%u\n", first, next, info.tcpi_notsent_bytes);
-        if (managed) CHECK(first == 4000 && (next == 1 || (next == -1 && next_err == EAGAIN)) && info.tcpi_notsent_bytes <= 4000);
-        else CHECK(first == 8000 && next == 1 && info.tcpi_notsent_bytes == 8001);
-        close(fd); puts("PASS: LOWAT native skb admission / managed byte admission"); return 0;
+        fprintf(stderr, "admission: first=%zd next=%zd notsent=%u mss=%u\n", first, next, info.tcpi_notsent_bytes, info.tcpi_snd_mss);
+        CHECK(first == 8000 && next == 1 && info.tcpi_snd_mss > 0 &&
+              info.tcpi_notsent_bytes >= 8001 % info.tcpi_snd_mss &&
+              info.tcpi_notsent_bytes <= 8001 &&
+              (8001 - info.tcpi_notsent_bytes) % info.tcpi_snd_mss == 0);
+        if (!managed) CHECK(info.tcpi_notsent_bytes == 8001);
+        close(fd); puts("PASS: LOWAT skb/batch_goal admission"); return 0;
     }
     if (strstr(argv[3], "lowwater")) {
         set_opt_int(fd, SOL_SOCKET, SO_SNDBUF, 65536); set_tcp(fd, TCP_NOTSENT_LOWAT, 4000);

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-import concurrent.futures, socket, struct, subprocess, threading, time
+import concurrent.futures, socket, struct, subprocess, sys, threading, time
 from pathlib import Path
 from harness import clean_env, preload_env, run_matrix_main, tcp_listener  # noqa: F401
 
@@ -35,5 +35,6 @@ def run_case(executable, virtual=False, preload=False):
 
 if __name__ == '__main__':
     run_matrix_main(__file__, run_case, prefix='ntcp-controls-', extra=('-pthread',), timeout=30)
-    print('PASS: native TCP vs TUN peek, faults, vectors, EOF/reset, timeout options, '
-          'receive/mutex/accept/connect/send deadlines and inheritance')
+    if not (len(sys.argv) == 3 and sys.argv[1] == '--isolated'):
+        print('PASS: native TCP vs TUN peek, faults, vectors, EOF/reset, timeout options, '
+              'receive/mutex/accept/connect/send deadlines and inheritance')
