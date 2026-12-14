@@ -56,6 +56,8 @@ unsafe extern "C" {
         double_prepares: *mut u32,
     );
     fn ntcp_test_tx_prepare_spy_remove(port: u16);
+    fn ntcp_test_inject_indirect(frame: *const u8, length: u32, rss_hash: u32, rss_valid: i32) -> i32;
+    fn ntcp_test_inject_ol_flags(frame: *const u8, length: u32, ol_flags: u64, tso_segsz: u16) -> i32;
 }
 
 const RING_SLOTS: usize = 7;
@@ -401,6 +403,8 @@ fn scheduled_mbuf_encoding_and_rejection_not_live_launch() {
         fast_path_burst_io_and_ipv4_offload(new_io());
         assert_eq!(ntcp_test_available(), 1023);
         tx_prepare_batching_and_rejection(new_io());
+        assert_eq!(ntcp_test_available(), 1023);
+        promote_rx_slot_direct_and_fallback_matrix(new_io());
         assert_eq!(ntcp_test_available(), 1023);
         rx_lro_and_rss_forwarding(new_io());
         assert_eq!(ntcp_test_available(), 1023);
@@ -1601,4 +1605,121 @@ unsafe fn later_burst_network(mut io: Dpdk, hold: bool) -> usize {
     }
     for step in 0..4 { exchange(&mut net, 60_000_000 + step, None); }
     charge
+}
+
+unsafe fn promote_rx_slot_direct_and_fallback_matrix(mut io: Dpdk) {
+    const RTE_MBUF_F_RX_VLAN_STRIPPED: u64 = 1u64 << 6;
+    const RTE_MBUF_F_RX_LRO: u64 = 1u64 << 16;
+
+    // 1. Direct fast-path burst (`cap = 8` -> `fast_path_rx_views_valid == false`):
+    // direct w/ RSS, direct w/o RSS, multi-seg, indirect w/ RSS, VLAN-stripped invalid, LRO invalid.
+    let direct_rss = vec![0x11u8; 72];
+    let direct_plain = vec![0x22u8; 64];
+    let multiseg: Vec<u8> = (0..160u8).map(|i| i.wrapping_mul(5).wrapping_add(3)).collect();
+    let indirect_pkt: Vec<u8> = (0..80u8).map(|i| i.wrapping_mul(7).wrapping_add(1)).collect();
+    let vlan_pkt = vec![0x55u8; 64];
+    let lro_pkt = vec![0x66u8; 64];
+    let tail_pkt = vec![0x77u8; 60];
+
+    assert_eq!(unsafe { ntcp_test_inject_lro_rss(direct_rss.as_ptr(), direct_rss.len() as u32, 0, 0x1122_3344, 1, 0) }, 0);
+    assert_eq!(unsafe { ntcp_test_inject_lro_rss(direct_plain.as_ptr(), direct_plain.len() as u32, 0, 0xdead_beef, 0, 0) }, 0);
+    assert_eq!(unsafe { ntcp_test_inject(multiseg.as_ptr(), multiseg.len() as u32) }, 0);
+    assert_eq!(unsafe { ntcp_test_inject_indirect(indirect_pkt.as_ptr(), indirect_pkt.len() as u32, 0x5566_7788, 1) }, 0);
+    assert_eq!(unsafe { ntcp_test_inject_ol_flags(vlan_pkt.as_ptr(), vlan_pkt.len() as u32, RTE_MBUF_F_RX_VLAN_STRIPPED, 0) }, 0);
+    assert_eq!(unsafe { ntcp_test_inject_ol_flags(lro_pkt.as_ptr(), lro_pkt.len() as u32, RTE_MBUF_F_RX_LRO, 32) }, 0);
+    assert_eq!(unsafe { ntcp_test_inject(tail_pkt.as_ptr(), tail_pkt.len() as u32) }, 0);
+
+    let mut slots = [RxBurstSlot::default(); 8];
+    let n = io.receive_rx_burst(&mut slots).unwrap();
+    assert_eq!(n, 7);
+    assert!(!io.fast_path_rx_views_valid);
+
+    let f0 = io.promote_rx_slot(slots[0].slot_token).unwrap().unwrap();
+    assert!(!f0.is_heap() && f0.as_slice() == direct_rss.as_slice());
+    assert_eq!(io.last_rx_rss_hash(), Some(0x1122_3344));
+    // Double-promote and out-of-range tokens return Ok(None) without clobbering RSS hash.
+    assert!(io.promote_rx_slot(slots[0].slot_token).unwrap().is_none());
+    assert!(io.promote_rx_slot(n as u32).unwrap().is_none());
+    assert!(io.promote_rx_slot(64).unwrap().is_none());
+    assert!(io.promote_rx_slot(u32::MAX).unwrap().is_none());
+    assert_eq!(io.last_rx_rss_hash(), Some(0x1122_3344));
+
+    let f1 = io.promote_rx_slot(slots[1].slot_token).unwrap().unwrap();
+    assert!(!f1.is_heap() && f1.as_slice() == direct_plain.as_slice());
+    assert_eq!(io.last_rx_rss_hash(), None);
+
+    let f2 = io.promote_rx_slot(slots[2].slot_token).unwrap().unwrap();
+    assert!(f2.is_heap() && f2.as_slice() == multiseg.as_slice());
+
+    let f3 = io.promote_rx_slot(slots[3].slot_token).unwrap().unwrap();
+    assert!(f3.is_heap() && f3.as_slice() == indirect_pkt.as_slice());
+    assert_eq!(io.last_rx_rss_hash(), Some(0x5566_7788));
+
+    let err4 = io.promote_rx_slot(slots[4].slot_token).unwrap_err();
+    assert_eq!(err4.raw_os_error(), Some(libc::ENOTSUP));
+    assert!(io.promote_rx_slot(slots[4].slot_token).unwrap().is_none());
+
+    let err5 = io.promote_rx_slot(slots[5].slot_token).unwrap_err();
+    assert_eq!(err5.raw_os_error(), Some(libc::ENOTSUP));
+    assert!(io.promote_rx_slot(slots[5].slot_token).unwrap().is_none());
+
+    // Leave slot 6 unpromoted for release_rx_burst; post-release promote must return None.
+    io.release_rx_burst(n);
+    assert!(io.promote_rx_slot(slots[6].slot_token).unwrap().is_none());
+    drop((f0, f1, f2, f3));
+    assert_eq!(unsafe { ntcp_test_available() }, 1023);
+
+    // 2. Direct single-seg LRO when rx_lro == true (valid tso_segsz > 0 vs invalid tso_segsz == 0).
+    io.rx_lro = true;
+    io.invalidate_rx_views();
+    let lro_good = vec![0x88u8; 96];
+    let lro_zero_mss = vec![0x99u8; 64];
+    assert_eq!(unsafe { ntcp_test_inject_lro_rss(lro_good.as_ptr(), lro_good.len() as u32, 32, 0x99aa_bbcc, 1, 1) }, 0);
+    assert_eq!(unsafe { ntcp_test_inject_ol_flags(lro_zero_mss.as_ptr(), lro_zero_mss.len() as u32, RTE_MBUF_F_RX_LRO, 0) }, 0);
+    let n = io.receive_rx_burst(&mut slots).unwrap();
+    assert_eq!(n, 2);
+    assert!(!io.fast_path_rx_views_valid);
+    let fg = io.promote_rx_slot(slots[0].slot_token).unwrap().unwrap();
+    assert!(!fg.is_heap() && fg.as_slice() == lro_good.as_slice());
+    assert_eq!(io.last_rx_rss_hash(), Some(0x99aa_bbcc));
+    let err_zero = io.promote_rx_slot(slots[1].slot_token).unwrap_err();
+    assert_eq!(err_zero.raw_os_error(), Some(libc::ENOTSUP));
+    io.release_rx_burst(n);
+    drop(fg);
+    assert_eq!(unsafe { ntcp_test_available() }, 1023);
+
+    // 3. Prefetched views path (`cap = 4 < 8` -> `fast_path_rx_views_valid == true`):
+    // direct w/ RSS, direct w/o RSS, multi-seg fallback, indirect fallback.
+    io.rx_lro = false;
+    io.rx_views = Some([RxView::default(); RX_BURST_LEN]);
+    assert_eq!(unsafe { ntcp_test_inject_lro_rss(direct_rss.as_ptr(), direct_rss.len() as u32, 0, 0xaabb_ccdd, 1, 0) }, 0);
+    assert_eq!(unsafe { ntcp_test_inject_lro_rss(direct_plain.as_ptr(), direct_plain.len() as u32, 0, 0x1234_5678, 0, 0) }, 0);
+    assert_eq!(unsafe { ntcp_test_inject(multiseg.as_ptr(), multiseg.len() as u32) }, 0);
+    assert_eq!(unsafe { ntcp_test_inject_indirect(indirect_pkt.as_ptr(), indirect_pkt.len() as u32, 0xfeed_face, 1) }, 0);
+    let mut small = [RxBurstSlot::default(); 4];
+    let n = io.receive_rx_burst(&mut small).unwrap();
+    assert_eq!(n, 4);
+    assert!(io.fast_path_rx_views_valid);
+
+    let v0 = io.promote_rx_slot(small[0].slot_token).unwrap().unwrap();
+    assert!(!v0.is_heap() && v0.as_slice() == direct_rss.as_slice());
+    assert_eq!(io.last_rx_rss_hash(), Some(0xaabb_ccdd));
+    assert!(io.promote_rx_slot(small[0].slot_token).unwrap().is_none());
+    assert!(io.promote_rx_slot(4).unwrap().is_none());
+    assert_eq!(io.last_rx_rss_hash(), Some(0xaabb_ccdd));
+
+    let v1 = io.promote_rx_slot(small[1].slot_token).unwrap().unwrap();
+    assert!(!v1.is_heap() && v1.as_slice() == direct_plain.as_slice());
+    assert_eq!(io.last_rx_rss_hash(), None);
+
+    let v2 = io.promote_rx_slot(small[2].slot_token).unwrap().unwrap();
+    assert!(v2.is_heap() && v2.as_slice() == multiseg.as_slice());
+
+    let v3 = io.promote_rx_slot(small[3].slot_token).unwrap().unwrap();
+    assert!(v3.is_heap() && v3.as_slice() == indirect_pkt.as_slice());
+    assert_eq!(io.last_rx_rss_hash(), Some(0xfeed_face));
+
+    io.release_rx_burst(n);
+    drop((v0, v1, v2, v3));
+    assert_eq!(unsafe { ntcp_test_available() }, 1023);
 }

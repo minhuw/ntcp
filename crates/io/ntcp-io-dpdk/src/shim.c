@@ -26,7 +26,12 @@ _Static_assert(NTCP_DPDK_MAX_PACKET_LEN == UINT16_MAX, "max packet len must matc
 _Static_assert((RTE_MBUF_F_RX_IP_CKSUM_MASK | RTE_MBUF_F_RX_L4_CKSUM_MASK |
                 RTE_MBUF_F_RX_RSS_HASH | RTE_MBUF_F_RX_FDIR_ID) <= UINT32_MAX,
                "RX offload flags must fit in uint32_t");
-_Static_assert(NTCP_TX_ALLOC_CACHE >= 3, "alloc cache must support refill lookahead prefetches");
+_Static_assert(sizeof(struct ntcp_rx_direct) == 16, "RxDirect size mismatch");
+_Static_assert(offsetof(struct ntcp_rx_direct, data) == 0, "RxDirect data offset");
+_Static_assert(offsetof(struct ntcp_rx_direct, rss_hash) == 8, "RxDirect rss_hash offset");
+_Static_assert(offsetof(struct ntcp_rx_direct, length) == 12, "RxDirect length offset");
+_Static_assert(offsetof(struct ntcp_rx_direct, rss_valid) == 14, "RxDirect rss_valid offset");
+_Static_assert(NTCP_TX_ALLOC_CACHE >= 4, "alloc cache must support refill lookahead prefetches");
 _Static_assert(offsetof(struct ntcp_tx_stage, count) == 0, "TxStage count offset");
 _Static_assert(offsetof(struct ntcp_tx_stage, alloc_count) == 2, "TxStage alloc_count offset");
 _Static_assert(offsetof(struct ntcp_tx_stage, prepared) == 4, "TxStage prepared offset");
@@ -423,6 +428,38 @@ int ntcp_dpdk_receive(void *packet, uint8_t *out,
     return result;
 }
 
+struct ntcp_rx_direct ntcp_dpdk_receive_direct(void *packet, const void *pool, int rx_lro) {
+    struct rte_mbuf *m = packet;
+    struct ntcp_rx_direct out = { 0 };
+    uint64_t ol = m->ol_flags;
+    uint64_t forbidden =
+        RTE_MBUF_F_INDIRECT | RTE_MBUF_F_EXTERNAL |
+        RTE_MBUF_F_RX_VLAN_STRIPPED | RTE_MBUF_F_RX_QINQ_STRIPPED |
+        (rx_lro ? 0 : RTE_MBUF_F_RX_LRO);
+    uint32_t data_len = m->data_len;
+    uint32_t end = (uint32_t)m->data_off + data_len;
+    uint32_t bad_lro = (uint32_t)((ol & RTE_MBUF_F_RX_LRO) != 0) & (uint32_t)(m->tso_segsz == 0);
+    uint32_t bad32 =
+        (m->pkt_len ^ data_len) |
+        ((uint32_t)m->nb_segs ^ 1u) |
+        ((uint32_t)rte_mbuf_refcnt_read(m) ^ 1u) |
+        (((uint32_t)m->buf_len - end) >> 31) |
+        bad_lro;
+    uint64_t bad =
+        (ol & forbidden) |
+        ((uintptr_t)m->pool ^ (uintptr_t)pool) |
+        (uintptr_t)m->next |
+        (uint64_t)bad32;
+    if (likely(bad == 0)) {
+        out.data = rte_pktmbuf_mtod(m, void *);
+        out.length = (uint16_t)data_len;
+        uint32_t rss_valid = (uint32_t)((ol & RTE_MBUF_F_RX_RSS_HASH) != 0);
+        out.rss_valid = (uint8_t)rss_valid;
+        out.rss_hash = (-rss_valid) & m->hash.rss;
+    }
+    return out;
+}
+
 int ntcp_dpdk_receive_meta(void *packet, const void *pool, int timestamp_offset,
                            uint64_t timestamp_flag, int l4_checksum, int rx_lro,
                            struct ntcp_rx_meta *out) {
@@ -537,19 +574,53 @@ void ntcp_dpdk_tx_stage_free(struct ntcp_tx_stage *stage) {
     }
 }
 
-__attribute__((noinline, cold))
+static inline void reset_tx_mbuf(struct rte_mbuf *m, uint64_t ol_flags, uint16_t data_off) {
+    m->pkt_len = 0;
+    m->tx_offload = 0;
+    m->vlan_tci = 0;
+    m->vlan_tci_outer = 0;
+    m->port = RTE_MBUF_PORT_INVALID;
+    m->ol_flags = ol_flags;
+    m->packet_type = 0;
+    m->data_off = data_off;
+    m->data_len = 0;
+    __rte_mbuf_sanity_check(m, 1);
+}
+
+__attribute__((noinline))
 static struct rte_mbuf *alloc_fast_path_mbuf_refill(struct ntcp_tx_stage *stage, void *pool) {
-    if (likely(rte_pktmbuf_alloc_bulk((struct rte_mempool *)pool,
-                                      (struct rte_mbuf **)stage->alloc_cache,
-                                      NTCP_TX_ALLOC_CACHE) == 0)) {
+    struct rte_mempool *mp = (struct rte_mempool *)pool;
+    struct rte_mbuf **cache = (struct rte_mbuf **)stage->alloc_cache;
+    if (likely(rte_mbuf_raw_alloc_bulk(mp, cache, NTCP_TX_ALLOC_CACHE) == 0)) {
+        const uint64_t ol_flags =
+            (rte_pktmbuf_priv_flags(mp) & RTE_PKTMBUF_POOL_F_PINNED_EXT_BUF)
+                ? RTE_MBUF_F_EXTERNAL
+                : 0;
+        const uint16_t data_room = rte_pktmbuf_data_room_size(mp);
+        const uint16_t data_off =
+            data_room < RTE_PKTMBUF_HEADROOM ? data_room : (uint16_t)RTE_PKTMBUF_HEADROOM;
+        for (unsigned int k = 0; k < 4; ++k) {
+            uint8_t *pf = (uint8_t *)cache[k];
+            __builtin_prefetch(pf, 1, 3);
+            __builtin_prefetch(pf + 64, 1, 3);
+        }
+        for (unsigned int k = 0; k < NTCP_TX_ALLOC_CACHE - 4; ++k) {
+            uint8_t *pf = (uint8_t *)cache[k + 4];
+            __builtin_prefetch(pf, 1, 3);
+            __builtin_prefetch(pf + 64, 1, 3);
+            reset_tx_mbuf(cache[k], ol_flags, data_off);
+        }
+        for (unsigned int k = NTCP_TX_ALLOC_CACHE - 4; k < NTCP_TX_ALLOC_CACHE; ++k) {
+            reset_tx_mbuf(cache[k], ol_flags, data_off);
+        }
         stage->alloc_count = NTCP_TX_ALLOC_CACHE - 1;
-        struct rte_mbuf *m = (struct rte_mbuf *)stage->alloc_cache[NTCP_TX_ALLOC_CACHE - 1];
-        struct rte_mbuf *next = (struct rte_mbuf *)stage->alloc_cache[NTCP_TX_ALLOC_CACHE - 2];
+        struct rte_mbuf *m = cache[NTCP_TX_ALLOC_CACHE - 1];
+        struct rte_mbuf *next = cache[NTCP_TX_ALLOC_CACHE - 2];
         __builtin_prefetch(rte_pktmbuf_mtod(next, void *), 1, 3);
-        __builtin_prefetch(stage->alloc_cache[NTCP_TX_ALLOC_CACHE - 3], 1, 3);
+        __builtin_prefetch(cache[NTCP_TX_ALLOC_CACHE - 3], 1, 3);
         return m;
     }
-    return rte_pktmbuf_alloc((struct rte_mempool *)pool);
+    return rte_pktmbuf_alloc(mp);
 }
 
 static inline struct rte_mbuf *alloc_fast_path_mbuf(struct ntcp_tx_stage *stage, void *pool) {

@@ -905,3 +905,53 @@ void ntcp_test_tx_prepare_spy_remove(uint16_t port_id) {
     rte_eth_fp_ops[port_id].tx_pkt_prepare = saved_tx_prepare;
     saved_tx_prepare = NULL;
 }
+
+int ntcp_test_inject_indirect(const uint8_t *frame, unsigned length,
+                              uint32_t rss_hash, int rss_valid) {
+    struct rte_mbuf *direct = rte_pktmbuf_alloc(pool);
+    struct rte_mbuf *ind = rte_pktmbuf_alloc(pool);
+    if (!direct || !ind) {
+        rte_pktmbuf_free(direct);
+        rte_pktmbuf_free(ind);
+        return -1;
+    }
+    if (length > rte_pktmbuf_tailroom(direct)) {
+        rte_pktmbuf_free(ind);
+        rte_pktmbuf_free(direct);
+        return -2;
+    }
+    memcpy(rte_pktmbuf_mtod(direct, void *), frame, length);
+    direct->data_len = (uint16_t)length;
+    direct->pkt_len = length;
+    rte_pktmbuf_attach(ind, direct);
+    rte_pktmbuf_free(direct);
+    if (rss_valid) {
+        ind->ol_flags |= RTE_MBUF_F_RX_RSS_HASH;
+        ind->hash.rss = rss_hash;
+    }
+    if (rte_ring_enqueue(rx, ind) != 0) {
+        rte_pktmbuf_free(ind);
+        return -3;
+    }
+    return 0;
+}
+
+int ntcp_test_inject_ol_flags(const uint8_t *frame, unsigned length,
+                              uint64_t ol_flags, uint16_t tso_segsz) {
+    struct rte_mbuf *m = rte_pktmbuf_alloc(pool);
+    if (!m) return -1;
+    if (length > rte_pktmbuf_tailroom(m)) {
+        rte_pktmbuf_free(m);
+        return -2;
+    }
+    memcpy(rte_pktmbuf_mtod(m, void *), frame, length);
+    m->data_len = (uint16_t)length;
+    m->pkt_len = length;
+    m->ol_flags |= ol_flags;
+    m->tso_segsz = tso_segsz;
+    if (rte_ring_enqueue(rx, m) != 0) {
+        rte_pktmbuf_free(m);
+        return -3;
+    }
+    return 0;
+}

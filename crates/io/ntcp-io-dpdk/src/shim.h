@@ -99,6 +99,14 @@ int ntcp_dpdk_receive(void *packet, uint8_t *out,
                       uint64_t timestamp_flag, uint64_t *timestamp, int *timestamp_valid,
                       int l4_checksum, int rx_lro, int *l4_status,
                       uint16_t *tcp_segment_size, uint32_t *rss_hash, uint8_t *rss_valid);
+struct ntcp_rx_direct {
+    void *data;
+    uint32_t rss_hash;
+    uint16_t length;
+    uint8_t rss_valid;
+    uint8_t pad_;
+};
+struct ntcp_rx_direct ntcp_dpdk_receive_direct(void *packet, const void *pool, int rx_lro);
 struct ntcp_rx_meta {
     void *data;
     uint64_t timestamp;

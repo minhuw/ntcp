@@ -127,6 +127,23 @@ struct RxView {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
+struct RxDirect {
+    data: *mut u8,
+    rss_hash: u32,
+    length: u16,
+    rss_valid: u8,
+    pad_: u8,
+}
+
+const _: () = {
+    use core::mem::{offset_of, size_of};
+    assert!(size_of::<RxDirect>() == 16);
+    assert!(offset_of!(RxDirect, data) == 0 && offset_of!(RxDirect, rss_hash) == 8);
+    assert!(offset_of!(RxDirect, length) == 12 && offset_of!(RxDirect, rss_valid) == 14);
+};
+
+#[repr(C)]
 #[derive(Default)]
 struct RxMeta {
     data: *mut u8,
@@ -286,6 +303,7 @@ unsafe extern "C" {
     fn ntcp_dpdk_flow_destroy(port: u16, flow: *mut c_void) -> i32;
     fn ntcp_dpdk_packet_free(packet: *mut c_void);
     fn ntcp_dpdk_frame_free(packet: *mut c_void);
+    fn ntcp_dpdk_receive_direct(packet: *mut c_void, pool: *const c_void, rx_lro: i32) -> RxDirect;
     fn ntcp_dpdk_receive_meta(
         packet: *mut c_void, pool: *const c_void, timestamp_offset: i32, timestamp_flag: u64,
         l4_checksum: i32, rx_lro: i32, out: *mut RxMeta,
@@ -619,6 +637,12 @@ impl Dpdk {
             COPY => self.copy_packet_into_frame(packet, max_copy_len, usize::from(rec.length)),
             error => Err(io::Error::from_raw_os_error(-error)),
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn promote_rx_slot_slow(&mut self, packet: *mut c_void) -> io::Result<Option<RxFrame>> {
+        self.take_meta_frame(packet, MAX_PACKET_LEN, false).map(|(frame, _)| Some(frame))
     }
 
     pub fn enable_tx_scheduling(&mut self, clock: ClockDescriptor) -> io::Result<()> {
@@ -1114,8 +1138,27 @@ impl PacketIo for Dpdk {
         (self.fast_path_rx_views_valid, self.fast_path_rx_count) = (false, 0);
     }
 
+    #[inline]
     fn promote_rx_slot(&mut self, slot_token: u32) -> io::Result<Option<RxFrame>> {
-        Ok(self.promote_rx_slot_with_metadata(slot_token)?.map(|(f, _)| f))
+        let idx = slot_token as usize;
+        if idx >= self.fast_path_rx_count || self.fast_path_rx_packets[idx].is_null() {
+            return Ok(None);
+        }
+        let packet = std::mem::replace(&mut self.fast_path_rx_packets[idx], ptr::null_mut());
+        if self.fast_path_rx_views_valid {
+            let v = self.fast_path_rx_views[idx];
+            if let Some(data) = NonNull::new(v.data) {
+                self.last_rx_rss_hash = (v.rss_valid != 0).then_some(v.rss_hash);
+                return Ok(Some(unsafe { self.wrap_direct_frame(packet, data, v.length) }));
+            }
+        } else {
+            let d = unsafe { ntcp_dpdk_receive_direct(packet, self.pool.as_ptr(), i32::from(self.rx_lro)) };
+            if let Some(data) = NonNull::new(d.data) {
+                self.last_rx_rss_hash = (d.rss_valid != 0).then_some(d.rss_hash);
+                return Ok(Some(unsafe { self.wrap_direct_frame(packet, data, d.length) }));
+            }
+        }
+        self.promote_rx_slot_slow(packet)
     }
 
     fn promote_rx_slot_with_metadata(&mut self, slot_token: u32) -> io::Result<Option<(RxFrame, ReceivedPacket)>> {
