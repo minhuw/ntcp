@@ -4471,72 +4471,81 @@ impl<P: PacketIo> Network<P> {
         freed
     }
 
-    /// Internal: drain any active/queued fast-RX bytes for `id` into `out`,
-    /// returning the number of bytes copied (0 if none). Called by `read_into`
+    /// Internal: drain any active/queued fast-RX bytes for `(conn_slot, generation)`
+    /// into `out`, returning the number of bytes copied (0 if none). Called by `read_into`
     /// so `try_read` / `try_read_len` stay 100% consistent with fast RX.
     #[inline(always)]
-    pub(crate) fn read_fast_path_rx_prefix(&mut self, id: ConnId, out: &mut [u8]) -> usize {
+    pub(crate) fn read_fast_path_rx_prefix(
+        &mut self,
+        conn_slot: usize,
+        generation: u64,
+        out: &mut [u8],
+    ) -> usize {
         if !self.has_any_fast_path_rx() || out.is_empty() {
             return 0;
         }
-        self.try_read_fast_rx(id, out).unwrap_or(0)
+        self.try_read_fast_rx_slot(conn_slot, generation, out).unwrap_or(0)
     }
 
     /// Internal: pop one owned payload-trimmed [`RxFrame`] from `pending_fast_rx`
-    /// or promote the active `fast_rx_slots[id.slot]` without copying its payload
+    /// or promote the active `fast_rx_slots[conn_slot]` without copying its payload
     /// into a user buffer (used by [`Network::try_read_frames`]).
     #[inline(always)]
-    pub(crate) fn take_fast_path_rx_frame(&mut self, id: ConnId) -> Result<Option<RxFrame>> {
+    pub(crate) fn take_fast_path_rx_frame(
+        &mut self,
+        conn_slot: usize,
+        generation: u64,
+    ) -> Result<Option<RxFrame>> {
         if !self.has_any_fast_path_rx() {
             return Ok(None);
         }
         let Some(fast_path) = self.fast_path.as_deref_mut() else {
             return Ok(None);
         };
-        let Some(meta) = fast_path.native_to_core.get_mut(id.slot) else {
+        let Some(meta) = fast_path.native_to_core.get_mut(conn_slot) else {
             return Ok(None);
         };
-        if !meta.active || meta.generation != id.generation {
+        if !meta.active || meta.generation != generation {
             return Ok(None);
         }
         if fast_path.pending_fast_rx_count != 0 {
-            let small = fast_path.small_rx[id.slot];
+            let small = fast_path.small_rx[conn_slot];
             if small.is_active() {
                 let frame = RxFrame::copy_from_slice(
                     fast_path.small_rx_pool.slice(small.pool_slot, small.off, small.end),
                 );
-                fast_path.small_rx[id.slot] = SmallRxEntry::default();
+                fast_path.small_rx[conn_slot] = SmallRxEntry::default();
                 fast_path.small_rx_pool.push(small.pool_slot);
-                if fast_path.pending_fast_rx[id.slot].is_empty() {
+                if fast_path.pending_fast_rx[conn_slot].is_empty() {
                     fast_path.pending_fast_rx_count -= 1;
                 }
                 meta.read_cursor_delta += frame.len() as u64;
-                self.clear_empty_reader_slot(id.slot);
+                self.clear_empty_reader_slot(conn_slot);
                 return Ok(Some(frame));
             }
-            if let Some(frame) = fast_path.pending_fast_rx[id.slot].pop_front() {
-                if fast_path.pending_fast_rx[id.slot].is_empty() {
+            if let Some(frame) = fast_path.pending_fast_rx[conn_slot].pop_front() {
+                if fast_path.pending_fast_rx[conn_slot].is_empty() {
                     fast_path.pending_fast_rx_count -= 1;
                 }
                 meta.read_cursor_delta += frame.len() as u64;
-                self.clear_empty_reader_slot(id.slot);
+                self.clear_empty_reader_slot(conn_slot);
                 return Ok(Some(frame));
             }
         }
-        let slot = fast_path.fast_rx_slots[id.slot];
-        if !slot.is_active() || slot.generation != id.generation {
+        let slot = fast_path.fast_rx_slots[conn_slot];
+        if !slot.is_active() || slot.generation != generation {
             return Ok(None);
         }
-        fast_path.fast_rx_slots[id.slot].clear();
+        fast_path.fast_rx_slots[conn_slot].clear();
         fast_path.active_fast_rx_live -= 1;
         let frame = self.promote_fast_rx_slot_frame(slot)?;
         // `#263` §3.3: release active RX burst mbufs immediately once the last
         // borrowed slot is promoted/copied out of the burst.
         self.maybe_release_empty_fast_path_rx_burst();
         if let Some(fast_path) = self.fast_path.as_deref_mut() {
-            fast_path.native_to_core[id.slot].read_cursor_delta += frame.len() as u64;
+            fast_path.native_to_core[conn_slot].read_cursor_delta += frame.len() as u64;
         }
-        self.clear_empty_reader_slot(id.slot);
+        self.clear_empty_reader_slot(conn_slot);
         Ok(Some(frame))
     }
 
@@ -4999,52 +5008,68 @@ impl<P: PacketIo> Network<P> {
     }
 
     /// Read fast-path RX bytes straight from `fast_rx_slots[id.slot]` and/or `pending_fast_rx`.
+    #[cfg(test)]
     #[inline(always)]
     pub(crate) fn try_read_fast_rx(&mut self, id: ConnId, out: &mut [u8]) -> Option<usize> {
-        if self.stopped || id.instance != self.instance || out.is_empty() {
+        if id.instance != self.instance {
+            return None;
+        }
+        self.try_read_fast_rx_slot(id.slot, id.generation, out)
+    }
+
+    /// Read fast-path RX bytes straight from `fast_rx_slots[conn_slot]` and/or `pending_fast_rx`.
+    #[inline(always)]
+    pub(crate) fn try_read_fast_rx_slot(
+        &mut self,
+        conn_slot: usize,
+        generation: u64,
+        out: &mut [u8],
+    ) -> Option<usize> {
+        if self.stopped || out.is_empty() {
             return None;
         }
         let fast_path = self.fast_path.as_deref_mut()?;
         if fast_path.active_fast_rx_live == 0 && fast_path.pending_fast_rx_count == 0 {
             return None;
         }
-        let meta = fast_path.native_to_core.get_mut(id.slot)?;
-        if !meta.active || meta.generation != id.generation {
+        let meta = fast_path.native_to_core.get_mut(conn_slot)?;
+        if !meta.active || meta.generation != generation {
             return None;
         }
 
         if fast_path.pending_fast_rx_count != 0 {
-            let small = fast_path.small_rx[id.slot];
+            let small = fast_path.small_rx[conn_slot];
             if small.is_active() {
                 let avail = small.len();
                 if out.len() >= avail
-                    && fast_path.pending_fast_rx[id.slot].is_empty()
-                    && (fast_path.active_fast_rx_live == 0 || !fast_path.fast_rx_slots[id.slot].is_active())
+                    && fast_path.pending_fast_rx[conn_slot].is_empty()
+                    && (fast_path.active_fast_rx_live == 0
+                        || !fast_path.fast_rx_slots[conn_slot].is_active())
                 {
                     let src = fast_path.small_rx_pool.slice(small.pool_slot, small.off, small.end);
                     copy_small_slice(&mut out[..avail], src);
-                    fast_path.small_rx[id.slot] = SmallRxEntry::default();
+                    fast_path.small_rx[conn_slot] = SmallRxEntry::default();
                     fast_path.small_rx_pool.push(small.pool_slot);
                     fast_path.pending_fast_rx_count -= 1;
                     meta.read_cursor_delta += avail as u64;
-                    if let Some(conn) = self.connections[id.slot].value.as_mut() {
+                    if let Some(conn) = self.connections[conn_slot].value.as_mut() {
                         conn.pending_events &= !READABLE;
                     }
-                    self.clear_empty_reader_slot(id.slot);
+                    self.clear_empty_reader_slot(conn_slot);
                     return Some(avail);
                 }
-                return self.try_read_fast_rx_queued(id.slot, id.generation, out);
+                return self.try_read_fast_rx_queued(conn_slot, generation, out);
             }
-            if !fast_path.pending_fast_rx[id.slot].is_empty() {
+            if !fast_path.pending_fast_rx[conn_slot].is_empty() {
                 core::hint::cold_path();
-                return self.try_read_fast_rx_queued(id.slot, id.generation, out);
+                return self.try_read_fast_rx_queued(conn_slot, generation, out);
             }
         }
 
         // Hot closed-loop path: copy straight out of the active burst's borrowed
-        // mbuf without touching cold `self.connections[id.slot]` (A1).
-        let slot = &mut fast_path.fast_rx_slots[id.slot];
-        if !slot.is_active() || slot.generation != id.generation {
+        // mbuf without touching cold `self.connections[conn_slot]` (A1).
+        let slot = &mut fast_path.fast_rx_slots[conn_slot];
+        if !slot.is_active() || slot.generation != generation {
             return None;
         }
         let payload_len = usize::from(slot.payload_len);
@@ -5061,13 +5086,13 @@ impl<P: PacketIo> Network<P> {
             // `#263` §3.3: release active RX burst mbufs immediately once the
             // last borrowed slot is copied out.
             self.maybe_release_empty_fast_path_rx_burst();
-            self.clear_empty_reader_slot(id.slot);
+            self.clear_empty_reader_slot(conn_slot);
             return Some(payload_len);
         }
 
         // Partial read of active burst slot: outline to keep hot path tiny.
         core::hint::cold_path();
-        Some(self.try_read_fast_rx_partial_slot(id, out))
+        Some(self.try_read_fast_rx_partial_slot(conn_slot, out))
     }
 
     /// Spill the unread tail `[consumed..]` of an active burst `FastRxSlot` into
@@ -5120,25 +5145,25 @@ impl<P: PacketIo> Network<P> {
 
     #[cold]
     #[inline(never)]
-    fn try_read_fast_rx_partial_slot(&mut self, id: ConnId, out: &mut [u8]) -> usize {
+    fn try_read_fast_rx_partial_slot(&mut self, conn_slot: usize, out: &mut [u8]) -> usize {
         let take = out.len();
         let slot = {
             let fast_path = self.fast_path.as_deref_mut().unwrap();
-            let s = fast_path.fast_rx_slots[id.slot];
+            let s = fast_path.fast_rx_slots[conn_slot];
             #[allow(unsafe_code)]
             // SAFETY: `s` is active inside the current RX burst and `take < s.payload_len`.
             let src = unsafe { core::slice::from_raw_parts(s.payload_ptr, usize::from(s.payload_len)) };
             out.copy_from_slice(&src[..take]);
-            fast_path.native_to_core[id.slot].read_cursor_delta += take as u64;
+            fast_path.native_to_core[conn_slot].read_cursor_delta += take as u64;
             s
         };
-        if self.spill_active_fast_rx_tail(id.slot, slot, take)
-            && let Some(conn) = self.connections[id.slot].value.as_mut()
+        if self.spill_active_fast_rx_tail(conn_slot, slot, take)
+            && let Some(conn) = self.connections[conn_slot].value.as_mut()
         {
             conn.pending_events |= READABLE;
-            self.ready.push(id.slot);
+            self.ready.push(conn_slot);
         }
-        self.clear_empty_reader_slot(id.slot);
+        self.clear_empty_reader_slot(conn_slot);
         take
     }
 
