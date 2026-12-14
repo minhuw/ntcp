@@ -1176,7 +1176,7 @@ impl PacketIo for Dpdk {
         self.take_meta_frame(packet, MAX_PACKET_LEN, false).map(Some)
     }
 
-    #[inline]
+    #[inline(always)]
     fn transmit_fast_path_copy_staged(&mut self, header: &[u8], payload: &[u8], flags: FastPathTxFlags) -> Result<TxOutcome, TransmitError> {
         if (flags.ipv4_checksum_offload && !self.tx_ipv4_checksum) || (flags.tcp_checksum_offload && !self.tx_checksum) {
             return Err(TransmitError::Unsupported);
