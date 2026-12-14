@@ -197,6 +197,53 @@ pub(crate) enum FastTxEmit {
     FallbackToCold,
 }
 
+/// Compact 16-byte register-pair return (`rax`, `rdx`) for
+/// `emit_fast_path_tx_compact`, eliminating the 32-byte `sret` pointer on
+/// fast-path TX emission.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CompactTxEmit {
+    tag: u64,
+    value: u64,
+}
+
+const _: () = assert!(core::mem::size_of::<CompactTxEmit>() == 16);
+
+impl CompactTxEmit {
+    const TAG_SUBMITTED: u64 = 0;
+    const TAG_FALLBACK: u64 = 1;
+    const TAG_QUEUED_UNSENT: u64 = 2;
+    const TAG_HANDED_OFF_UNSYNCED: u64 = 3;
+    const TAG_HANDED_OFF_SYNCED: u64 = 4;
+    const TAG_ERR_STORED: u64 = 5;
+
+    const SUBMITTED: Self = Self { tag: Self::TAG_SUBMITTED, value: 0 };
+    const FALLBACK: Self = Self { tag: Self::TAG_FALLBACK, value: 0 };
+    const ERR_STORED: Self = Self { tag: Self::TAG_ERR_STORED, value: 0 };
+
+    #[inline(always)]
+    const fn is_submitted(self) -> bool {
+        self.tag == Self::TAG_SUBMITTED
+    }
+
+    #[inline(always)]
+    const fn from_fast_tx_emit(emit: FastTxEmit) -> Self {
+        match emit {
+            FastTxEmit::Submitted => Self::SUBMITTED,
+            FastTxEmit::FallbackToCold => Self::FALLBACK,
+            FastTxEmit::QueuedUnsent(n) => Self { tag: Self::TAG_QUEUED_UNSENT, value: n as u64 },
+            FastTxEmit::HandedOffToCold { emitted, synced } => Self {
+                tag: if synced {
+                    Self::TAG_HANDED_OFF_SYNCED
+                } else {
+                    Self::TAG_HANDED_OFF_UNSYNCED
+                },
+                value: emitted as u64,
+            },
+        }
+    }
+}
+
 /// Cumulative diagnostic counters for the fast path (updated on rare/cold branches).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct FastPathStats {
@@ -592,6 +639,11 @@ impl FastWriteOutcome {
     }
 
     #[inline(always)]
+    pub(crate) const fn fast_push_ok_1(t: Instant, more_work: bool) -> Self {
+        Self { meta: 1u64 | ((more_work as u64) << 34), value: t }
+    }
+
+    #[inline(always)]
     pub(crate) const fn accepted_no_push(accepted: usize) -> Self {
         Self { meta: Self::TAG_ACCEPTED_NO_PUSH, value: accepted as u64 }
     }
@@ -834,6 +886,7 @@ pub(crate) struct FastPathState {
     /// fast-path entrypoints return in 16-byte register pairs without `sret`.
     pub(crate) cold_write_result: Option<Result<(usize, Option<TimedPush>)>>,
     pub(crate) cold_read_result: Option<Result<ReadTargetTuple>>,
+    pub(crate) cold_tx_error: Option<Error>,
 }
 
 fn try_vec_clone<T: Clone>(len: usize, val: T) -> Result<Vec<T>> {
@@ -928,6 +981,7 @@ impl FastPathState {
             clock_cache: FastPathClockCache::new(),
             cold_write_result: None,
             cold_read_result: None,
+            cold_tx_error: None,
         })
     }
 
@@ -2156,16 +2210,32 @@ impl<P: PacketIo> Network<P> {
     /// async immediate ACK (`#328` §1.2).
     #[inline(always)]
     pub(crate) fn has_staged_fast_path_tx(&self) -> bool {
-        self.fast_path_active_flag
-            && self.fast_path.as_ref().is_some_and(|r| {
-                r.tx_staged_since_flush != 0
-                    || r.tx_packet_staged != 0
-                    || r.pending_tx_live != 0
-                    || !r.pending_imm_acks.is_empty()
-                    || (r.burst_immediate_ack_mask & !r.burst_replied_mask) != 0
-                    || (!r.handoff.is_empty() && self.handoff_retry_ready(r))
-                    || (!r.unsent_tx_conns.is_empty() && self.has_runnable_fast_path_unsent_tx(r))
-            })
+        if !self.fast_path_active_flag {
+            return false;
+        }
+        let Some(r) = self.fast_path.as_deref() else {
+            return false;
+        };
+        if r.tx_staged_since_flush != 0
+            || r.tx_packet_staged != 0
+            || r.pending_tx_live != 0
+            || !r.pending_imm_acks.is_empty()
+            || (r.burst_immediate_ack_mask & !r.burst_replied_mask) != 0
+        {
+            return true;
+        }
+        if !r.handoff.is_empty() || !r.unsent_tx_conns.is_empty() {
+            core::hint::cold_path();
+            return self.has_staged_fast_path_tx_slow(r);
+        }
+        false
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn has_staged_fast_path_tx_slow(&self, r: &FastPathState) -> bool {
+        (!r.handoff.is_empty() && self.handoff_retry_ready(r))
+            || (!r.unsent_tx_conns.is_empty() && self.has_runnable_fast_path_unsent_tx(r))
     }
 
     #[inline]
@@ -4963,11 +5033,11 @@ impl<P: PacketIo> Network<P> {
                     self.clear_empty_reader_slot(id.slot);
                     return Some(avail);
                 }
-                return self.try_read_fast_rx_queued(id, out);
+                return self.try_read_fast_rx_queued(id.slot, id.generation, out);
             }
             if !fast_path.pending_fast_rx[id.slot].is_empty() {
                 core::hint::cold_path();
-                return self.try_read_fast_rx_queued(id, out);
+                return self.try_read_fast_rx_queued(id.slot, id.generation, out);
             }
         }
 
@@ -5072,16 +5142,21 @@ impl<P: PacketIo> Network<P> {
         take
     }
 
-    /// Greedy full-fill read across copybreak `small_rx[id.slot]`,
-    /// `pending_fast_rx[id.slot]`, and `fast_rx_slots[id.slot]` in strict TCP
+    /// Greedy full-fill read across copybreak `small_rx[conn_slot]`,
+    /// `pending_fast_rx[conn_slot]`, and `fast_rx_slots[conn_slot]` in strict TCP
     /// stream order.
     #[inline(never)]
-    fn try_read_fast_rx_queued(&mut self, id: ConnId, out: &mut [u8]) -> Option<usize> {
+    fn try_read_fast_rx_queued(
+        &mut self,
+        conn_slot: usize,
+        generation: u64,
+        out: &mut [u8],
+    ) -> Option<usize> {
         let mut copied = 0usize;
         {
             let fast_path = self.fast_path.as_deref_mut().unwrap();
-            let had_pending = fast_path.conn_has_pending_rx(id.slot);
-            let small = &mut fast_path.small_rx[id.slot];
+            let had_pending = fast_path.conn_has_pending_rx(conn_slot);
+            let small = &mut fast_path.small_rx[conn_slot];
             if small.is_active() {
                 let avail = small.len();
                 let take = avail.min(out.len());
@@ -5100,21 +5175,21 @@ impl<P: PacketIo> Network<P> {
                 }
             }
             if copied < out.len() {
-                copied += fast_path.pending_fast_rx[id.slot].read_into(&mut out[copied..]);
+                copied += fast_path.pending_fast_rx[conn_slot].read_into(&mut out[copied..]);
             }
-            if had_pending && !fast_path.conn_has_pending_rx(id.slot) {
+            if had_pending && !fast_path.conn_has_pending_rx(conn_slot) {
                 fast_path.pending_fast_rx_count -= 1;
             }
         }
 
-        // If `out` still has room and the active burst slot belongs to `id`,
+        // If `out` still has room and the active burst slot belongs to `conn_slot`,
         // continue filling seamlessly so `copied == out.len()` whenever any
         // unread fast-RX bytes remain.
         if copied < out.len() {
             let slot_opt = {
                 let fast_path = self.fast_path.as_ref().unwrap();
-                let s = fast_path.fast_rx_slots[id.slot];
-                (s.is_active() && s.generation == id.generation).then_some(s)
+                let s = fast_path.fast_rx_slots[conn_slot];
+                (s.is_active() && s.generation == generation).then_some(s)
             };
             if let Some(slot) = slot_opt {
                 let rem = out.len() - copied;
@@ -5127,14 +5202,14 @@ impl<P: PacketIo> Network<P> {
                     copied += payload_len;
                     {
                         let fast_path = self.fast_path.as_deref_mut().unwrap();
-                        fast_path.fast_rx_slots[id.slot].clear();
+                        fast_path.fast_rx_slots[conn_slot].clear();
                         fast_path.active_fast_rx_live -= 1;
                     }
                     self.maybe_release_empty_fast_path_rx_burst();
                 } else {
                     out[copied..copied + rem].copy_from_slice(&src[..rem]);
                     copied += rem;
-                    let _ = self.spill_active_fast_rx_tail(id.slot, slot, rem);
+                    let _ = self.spill_active_fast_rx_tail(conn_slot, slot, rem);
                 }
             }
         }
@@ -5144,20 +5219,20 @@ impl<P: PacketIo> Network<P> {
         }
         let still_unread = {
             let fast_path = self.fast_path.as_deref_mut().unwrap();
-            fast_path.native_to_core[id.slot].read_cursor_delta += copied as u64;
-            fast_path.conn_has_pending_rx(id.slot)
-                || (fast_path.fast_rx_slots[id.slot].is_active()
-                    && fast_path.fast_rx_slots[id.slot].generation == id.generation)
+            fast_path.native_to_core[conn_slot].read_cursor_delta += copied as u64;
+            fast_path.conn_has_pending_rx(conn_slot)
+                || (fast_path.fast_rx_slots[conn_slot].is_active()
+                    && fast_path.fast_rx_slots[conn_slot].generation == generation)
         };
-        if let Some(conn) = self.connections[id.slot].value.as_mut() {
+        if let Some(conn) = self.connections[conn_slot].value.as_mut() {
             if still_unread {
                 conn.pending_events |= READABLE;
-                self.ready.push(id.slot);
+                self.ready.push(conn_slot);
             } else {
                 conn.pending_events &= !READABLE;
             }
         }
-        self.clear_empty_reader_slot(id.slot);
+        self.clear_empty_reader_slot(conn_slot);
         Some(copied)
     }
 
@@ -5497,52 +5572,122 @@ impl<P: PacketIo> Network<P> {
         })
     }
 
-    /// Core 2-step fast-TX emitter (`#270` #1): prepares the TCP header read-only
-    /// via `fast_path_tx_reply_prepare_pipelined`, validates the egress prefix, and calls
-    /// `transmit_fast_path_frame_staged` BEFORE mutating `HotFastPathConn` or `FastPathRetxRing`.
-    fn emit_fast_path_tx_outcome(
+    #[cold]
+    #[inline(never)]
+    fn store_cold_tx_error(&mut self, err: Error) -> CompactTxEmit {
+        self.fast_path.as_deref_mut().unwrap().cold_tx_error = Some(err);
+        CompactTxEmit::ERR_STORED
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn unpack_compact_tx_emit_cold(&mut self, compact: CompactTxEmit) -> Result<FastTxEmit> {
+        match compact.tag {
+            CompactTxEmit::TAG_FALLBACK => Ok(FastTxEmit::FallbackToCold),
+            CompactTxEmit::TAG_QUEUED_UNSENT => {
+                Ok(FastTxEmit::QueuedUnsent(compact.value as usize))
+            }
+            CompactTxEmit::TAG_HANDED_OFF_UNSYNCED => Ok(FastTxEmit::HandedOffToCold {
+                emitted: compact.value as usize,
+                synced: false,
+            }),
+            CompactTxEmit::TAG_HANDED_OFF_SYNCED => Ok(FastTxEmit::HandedOffToCold {
+                emitted: compact.value as usize,
+                synced: true,
+            }),
+            CompactTxEmit::TAG_ERR_STORED => Err(self
+                .fast_path
+                .as_deref_mut()
+                .unwrap()
+                .cold_tx_error
+                .take()
+                .expect("cold_tx_error populated for TAG_ERR_STORED")),
+            _ => Ok(FastTxEmit::Submitted),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn queue_cwnd_limited_fast_tx_compact(
         &mut self,
-        id: ConnId,
+        conn_slot: usize,
+        generation: u64,
         core_slot: u32,
         data: &[u8],
         now: Instant,
-    ) -> Result<FastTxEmit> {
+    ) -> CompactTxEmit {
+        let id = ConnId { instance: self.instance, slot: conn_slot, generation };
+        match self.queue_cwnd_limited_fast_tx(id, core_slot, data, now) {
+            Ok(emit) => CompactTxEmit::from_fast_tx_emit(emit),
+            Err(err) => self.store_cold_tx_error(err),
+        }
+    }
+
+    /// Core 2-step fast-TX emitter (`#270` #1): prepares the TCP header read-only
+    /// via `fast_path_tx_reply_prepare_pipelined`, validates the egress prefix, and calls
+    /// `transmit_fast_path_frame_staged` BEFORE mutating `HotFastPathConn` or `FastPathRetxRing`.
+    ///
+    /// When `RING_READY` is `true`, the caller (`write_turn_fast_path`) already
+    /// verified `egress_valid`, initialized `retx_ring`, and confirmed
+    /// `next_slot_occupied().is_none()`.
+    #[inline(always)]
+    fn emit_fast_path_tx_compact<const RING_READY: bool>(
+        &mut self,
+        conn_slot: usize,
+        generation: u64,
+        core_slot: u32,
+        data: &[u8],
+        now: Instant,
+    ) -> CompactTxEmit {
         debug_assert!(!self.fast_path.as_ref().unwrap().conn_has_chunk_retx(core_slot));
-        if !self.flush_opposite_staged_tx::<true>()? {
-            return Ok(FastTxEmit::FallbackToCold);
+        match self.flush_opposite_staged_tx::<true>() {
+            Ok(true) => {}
+            Ok(false) => {
+                core::hint::cold_path();
+                return CompactTxEmit::FALLBACK;
+            }
+            Err(err) => {
+                core::hint::cold_path();
+                return self.store_cold_tx_error(err);
+            }
         }
-        if !self.ensure_fast_path_egress_valid::<true>() {
-            return Ok(FastTxEmit::FallbackToCold);
-        }
-        // Ensure `FastPathRetxRing` is allocated BEFORE mutating `HotFastPathConn`.
-        if self
-            .fast_path
-            .as_deref_mut()
-            .unwrap()
-            .retx_ring
-            .get_or_init()
-            .is_err()
-        {
-            core::hint::cold_path();
-            return Ok(FastTxEmit::FallbackToCold);
-        }
-        // Pre-check `FastPathRetxRing` wrap collision BEFORE mutating `HotFastPathConn`.
-        if let Some(evicted_core_slot) = self
-            .fast_path
-            .as_ref()
-            .unwrap()
-            .retx_ring
-            .as_ref()
-            .and_then(|r| r.next_slot_occupied())
-        {
-            core::hint::cold_path();
-            if !self.handle_retx_ring_wrap_eviction(evicted_core_slot, core_slot) {
-                return Ok(FastTxEmit::FallbackToCold);
+        if RING_READY {
+            debug_assert!(self.fast_path.as_ref().unwrap().egress_valid);
+            debug_assert!(self.fast_path.as_ref().unwrap().retx_ring.as_ref().is_some());
+            debug_assert!(
+                self.fast_path
+                    .as_ref()
+                    .unwrap()
+                    .retx_ring
+                    .as_ref()
+                    .unwrap()
+                    .next_slot_occupied()
+                    .is_none()
+            );
+        } else {
+            if !self.ensure_fast_path_egress_valid::<true>() {
+                return CompactTxEmit::FALLBACK;
+            }
+            // Ensure `FastPathRetxRing` is allocated BEFORE mutating `HotFastPathConn`.
+            if self.fast_path.as_ref().unwrap().retx_ring.as_ref().is_none() {
+                core::hint::cold_path();
+                if self.fast_path.as_deref_mut().unwrap().retx_ring.get_or_init().is_err() {
+                    return CompactTxEmit::FALLBACK;
+                }
+            }
+            // Pre-check `FastPathRetxRing` wrap collision BEFORE mutating `HotFastPathConn`.
+            if let Some(ring) = self.fast_path.as_ref().unwrap().retx_ring.as_ref()
+                && let Some(evicted_core_slot) = ring.next_slot_occupied()
+            {
+                core::hint::cold_path();
+                if !self.handle_retx_ring_wrap_eviction(evicted_core_slot, core_slot) {
+                    return CompactTxEmit::FALLBACK;
+                }
             }
         }
 
         let (unread_rx_truesize, unread_rx_segs) =
-            self.fast_path_unread_rx_accounting(id.slot, id.generation);
+            self.fast_path_unread_rx_accounting(conn_slot, generation);
 
         let timebase = self.config.tcp.connection.timebase;
         let granularity = self.config.tcp.connection.timestamp_granularity;
@@ -5573,12 +5718,14 @@ impl<P: PacketIo> Network<P> {
                 Ok(p) => p,
                 Err(FastPathTxFallbackReason::CwndOrWindowLimited) => {
                     core::hint::cold_path();
-                    return self.queue_cwnd_limited_fast_tx(id, core_slot, data, now);
+                    return self.queue_cwnd_limited_fast_tx_compact(
+                        conn_slot, generation, core_slot, data, now,
+                    );
                 }
                 Err(reason) => {
                     core::hint::cold_path();
                     self.fast_path.as_deref_mut().unwrap().stats.tx_fallbacks[reason.index()] += 1;
-                    return Ok(FastTxEmit::FallbackToCold);
+                    return CompactTxEmit::FALLBACK;
                 }
             }
         };
@@ -5588,7 +5735,7 @@ impl<P: PacketIo> Network<P> {
         let Some(prefix) = self.host.fast_path_egress_table_unchecked().get(prepared.neigh_id) else {
             core::hint::cold_path();
             self.fast_path.as_deref_mut().unwrap().stats.tx_egress_not_ready += 1;
-            return Ok(FastTxEmit::FallbackToCold);
+            return CompactTxEmit::FALLBACK;
         };
 
         let tcp_csum_offload = self.config.tcp.connection.tcp_checksum_offload;
@@ -5622,8 +5769,13 @@ impl<P: PacketIo> Network<P> {
                         data,
                     );
                 }
-                self.record_fast_path_tx_submitted::<false>(id.slot, core_slot, 1, false, 0)?;
-                Ok(FastTxEmit::Submitted)
+                if let Err(err) =
+                    self.record_fast_path_tx_submitted::<false>(conn_slot, core_slot, 1, false, 0)
+                {
+                    core::hint::cold_path();
+                    return self.store_cold_tx_error(err);
+                }
+                CompactTxEmit::SUBMITTED
             }
             Ok(TxOutcome::WouldBlock | TxOutcome::Rejected)
             | Err(TransmitError::Unsupported | TransmitError::InvalidInput) => {
@@ -5632,13 +5784,34 @@ impl<P: PacketIo> Network<P> {
                 // armed. Cold path handles `tx_pending` / `reject_local_output`.
                 core::hint::cold_path();
                 self.fast_path.as_deref_mut().unwrap().stats.tx_ring_would_block += 1;
-                Ok(FastTxEmit::FallbackToCold)
+                CompactTxEmit::FALLBACK
             }
             Err(TransmitError::Other(io_err)) => {
                 core::hint::cold_path();
-                Err(self.stop_with_error(io_err))
+                let err = self.stop_with_error(io_err);
+                self.store_cold_tx_error(err)
             }
         }
+    }
+
+    fn emit_fast_path_tx_outcome(
+        &mut self,
+        id: ConnId,
+        core_slot: u32,
+        data: &[u8],
+        now: Instant,
+    ) -> Result<FastTxEmit> {
+        let compact = self.emit_fast_path_tx_compact::<false>(
+            id.slot,
+            id.generation,
+            core_slot,
+            data,
+            now,
+        );
+        if compact.is_submitted() {
+            return Ok(FastTxEmit::Submitted);
+        }
+        self.unpack_compact_tx_emit_cold(compact)
     }
 
     /// Cold handler for `CwndOrWindowLimited` in single-segment fast-path TX:
@@ -7269,6 +7442,154 @@ impl<P: PacketIo> Network<P> {
         FastWriteOutcome::COLD_STORED
     }
 
+    #[inline(always)]
+    fn pack_fast_write_push_res(
+        &mut self,
+        data_len: usize,
+        t: Instant,
+        push_res: Result<PushReport>,
+    ) -> FastWriteOutcome {
+        match push_res {
+            Ok(report) => match FastWriteOutcome::fast_push_ok(t, report) {
+                Some(outcome) => outcome,
+                None => self.store_cold_write_result(Ok((data_len, Some((t, Ok(report)))))),
+            },
+            Err(err) => self.store_cold_write_result(Ok((data_len, Some((t, Err(err)))))),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn write_turn_fast_clock_err_cold(
+        &mut self,
+        id: ConnId,
+        core_slot: u32,
+        data: &[u8],
+        max_coalesce: usize,
+        t: Instant,
+        error: Error,
+    ) -> FastWriteOutcome {
+        self.buffer_fast_or_cold_after_clock_err(id, core_slot, data, max_coalesce);
+        self.store_cold_write_result(Ok((data.len(), Some((t, Err(error))))))
+    }
+
+    #[inline(never)]
+    fn write_turn_fast_autocork(
+        &mut self,
+        id: ConnId,
+        core_slot: u32,
+        pending_idx: u8,
+        data: &[u8],
+        max_coalesce: usize,
+        t: Instant,
+    ) -> FastWriteOutcome {
+        {
+            let fast_path = self.fast_path.as_deref_mut().unwrap();
+            if pending_idx != u8::MAX {
+                fast_path.append_pending_tx_slot(usize::from(pending_idx), data, max_coalesce, t);
+            } else {
+                fast_path
+                    .try_alloc_and_store_pending_tx(id, core_slot, data, max_coalesce, t)
+                    .expect("checked pending_tx_live < FAST_PATH_PENDING_TX_SLOTS above");
+            }
+            fast_path.stats.tx_fast_writes += 1;
+        }
+        self.mark_fast_path_autocork_held(id.slot);
+        FastWriteOutcome::fast_push_ok(
+            t,
+            PushReport {
+                transmitted: 0,
+                tx_blocked: false,
+                more: false,
+                more_work: true,
+            },
+        )
+        .expect("transmitted == 0 fits u32")
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn write_turn_fast_pending_tx(
+        &mut self,
+        id: ConnId,
+        core_slot: u32,
+        pending_idx: u8,
+        data: &[u8],
+        max_coalesce: usize,
+        hot_mss: usize,
+        nodelay: bool,
+        had_nodelay_push: bool,
+        was_in_rx_burst: bool,
+        wrap_pending: bool,
+        t: Instant,
+    ) -> FastWriteOutcome {
+        let slot_idx = usize::from(pending_idx);
+        let push_res = if wrap_pending {
+            self.write_turn_wrap_pending(
+                id,
+                core_slot,
+                slot_idx,
+                data,
+                max_coalesce,
+                hot_mss,
+                nodelay,
+                had_nodelay_push,
+                was_in_rx_burst,
+                t,
+            )
+        } else {
+            self.fast_path
+                .as_deref_mut()
+                .unwrap()
+                .append_pending_tx_slot(slot_idx, data, max_coalesce, t);
+            match self.flush_pending_fast_path_tx_slot_outcome(slot_idx) {
+                Ok(emit_res) => self.finish_write_turn_emit(
+                    id,
+                    core_slot,
+                    None,
+                    0,
+                    emit_res,
+                    had_nodelay_push,
+                    was_in_rx_burst,
+                    false,
+                    t,
+                ),
+                Err(err) => Err(err),
+            }
+        };
+        self.pack_fast_write_push_res(data.len(), t, push_res)
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn write_turn_fast_emit_non_submitted_cold(
+        &mut self,
+        id: ConnId,
+        core_slot: u32,
+        data: &[u8],
+        emit_res: CompactTxEmit,
+        had_nodelay_push: bool,
+        was_in_rx_burst: bool,
+        t: Instant,
+    ) -> FastWriteOutcome {
+        let push_res = match self.unpack_compact_tx_emit_cold(emit_res) {
+            Ok(emit) => self.finish_write_turn_emit(
+                id,
+                core_slot,
+                Some(data),
+                0,
+                emit,
+                had_nodelay_push,
+                was_in_rx_burst,
+                false,
+                t,
+            ),
+            Err(err) => Err(err),
+        };
+        self.pack_fast_write_push_res(data.len(), t, push_res)
+    }
+
     /// Transparent fast-path [`Network::write_turn`] for unmodified callers
     /// (e.g. `stackbench main` mux).
     ///
@@ -7279,14 +7600,15 @@ impl<P: PacketIo> Network<P> {
     #[inline(always)]
     pub(crate) fn write_turn_fast_path<F: FnOnce() -> Instant>(
         &mut self,
-        id: ConnId,
+        slot_and_push: usize,
+        generation: u64,
         data: &[u8],
-        push_short: bool,
         now: &mut Option<F>,
     ) -> FastWriteOutcome {
+        const PUSH_SHORT_BIT: usize = 1usize << (usize::BITS - 1);
+        let conn_slot = slot_and_push & !PUSH_SHORT_BIT;
+        debug_assert!(!data.is_empty());
         if self.stopped
-            || data.is_empty()
-            || id.instance != self.instance
             || self.tx_pending != 0
             || self.host.output_changes_pending()
         {
@@ -7296,10 +7618,10 @@ impl<P: PacketIo> Network<P> {
             let Some(fast_path) = self.fast_path.as_ref() else {
                 return FastWriteOutcome::FALLBACK;
             };
-            let Some(meta) = fast_path.native_to_core.get(id.slot) else {
+            let Some(meta) = fast_path.native_to_core.get(conn_slot) else {
                 return FastWriteOutcome::FALLBACK;
             };
-            if !meta.active || meta.generation != id.generation {
+            if !meta.active || meta.generation != generation {
                 return FastWriteOutcome::FALLBACK;
             }
             (
@@ -7315,9 +7637,12 @@ impl<P: PacketIo> Network<P> {
             || self.endpoint.fast_path_has_pacing()
         {
             core::hint::cold_path();
+            let id = ConnId { instance: self.instance, slot: conn_slot, generation };
+            let push_short = (slot_and_push & PUSH_SHORT_BIT) != 0;
             return self.write_turn_fast_path_general(id, core_slot, data, push_short, now);
         }
         let (hot_flags, hot_neigh_id, hot_mss, hot_tx_slot, hot_peer_wnd_wire, hot_flight_bytes) = {
+            let id = ConnId { instance: self.instance, slot: conn_slot, generation };
             let Some(hot) = self.resolve_or_graduate_fast_path_hot(id, core_slot) else {
                 return FastWriteOutcome::FALLBACK;
             };
@@ -7348,6 +7673,8 @@ impl<P: PacketIo> Network<P> {
         let max_coalesce = usize::from(hot_mss).min(FAST_PATH_RETX_SLOT_BYTES);
         if data.len() > max_coalesce {
             core::hint::cold_path();
+            let id = ConnId { instance: self.instance, slot: conn_slot, generation };
+            let push_short = (slot_and_push & PUSH_SHORT_BIT) != 0;
             return self.write_turn_fast_path_general(id, core_slot, data, push_short, now);
         }
         let pend_len = if pending_idx != u8::MAX {
@@ -7392,38 +7719,33 @@ impl<P: PacketIo> Network<P> {
                 || (hot_has_flight && flight_bytes.saturating_add(new_len) > snd_wnd)
             {
                 core::hint::cold_path();
+                let id = ConnId { instance: self.instance, slot: conn_slot, generation };
+                let push_short = (slot_and_push & PUSH_SHORT_BIT) != 0;
                 return self.write_turn_fast_path_general(id, core_slot, data, push_short, now);
             }
         }
-        if self
-            .fast_path
-            .as_deref_mut()
-            .unwrap()
-            .retx_ring
-            .get_or_init()
-            .is_err()
-        {
-            return FastWriteOutcome::FALLBACK;
+        if self.fast_path.as_ref().unwrap().retx_ring.as_ref().is_none() {
+            core::hint::cold_path();
+            if self.fast_path.as_deref_mut().unwrap().retx_ring.get_or_init().is_err() {
+                return FastWriteOutcome::FALLBACK;
+            }
         }
-        if let Some(evicted_core_slot) = self
-            .fast_path
-            .as_ref()
-            .unwrap()
-            .retx_ring
-            .as_ref()
-            .and_then(|r| r.next_slot_occupied())
-            && !self.handle_retx_ring_wrap_eviction(evicted_core_slot, core_slot)
+        if let Some(ring) = self.fast_path.as_ref().unwrap().retx_ring.as_ref()
+            && let Some(evicted_core_slot) = ring.next_slot_occupied()
         {
-            return FastWriteOutcome::FALLBACK;
+            core::hint::cold_path();
+            if !self.handle_retx_ring_wrap_eviction(evicted_core_slot, core_slot) {
+                return FastWriteOutcome::FALLBACK;
+            }
         }
 
         let had_nodelay_push = (flags & FAST_PATH_CONN_NODELAY_PUSH) != 0;
         let should_autocork = !wrap_pending
+            && hot_has_flight
             && self.config.tcp.autocorking
             && !had_nodelay_push
-            && self.fast_path_conn_in_device(id.slot)
-            && hot_has_flight
-            && new_len < max_coalesce;
+            && new_len < max_coalesce
+            && self.fast_path_conn_in_device(conn_slot);
         if should_autocork
             && pending_idx == u8::MAX
             && usize::from(self.fast_path.as_ref().unwrap().pending_tx_live)
@@ -7434,90 +7756,67 @@ impl<P: PacketIo> Network<P> {
 
         // All pre-write gates passed: sample `now()` once and never return `FALLBACK`.
         let t = (now.take().expect("clock closure available"))();
-        let push_res: Result<PushReport> = (|| {
-            if let Err(error) = self.advance_fast_path_clock_if_needed(t) {
-                core::hint::cold_path();
-                self.buffer_fast_or_cold_after_clock_err(id, core_slot, data, max_coalesce);
-                return Err(error);
-            }
+        if let Err(error) = self.advance_fast_path_clock_if_needed(t) {
+            core::hint::cold_path();
+            let id = ConnId { instance: self.instance, slot: conn_slot, generation };
+            return self.write_turn_fast_clock_err_cold(id, core_slot, data, max_coalesce, t, error);
+        }
 
-            if should_autocork {
-                {
-                    let fast_path = self.fast_path.as_deref_mut().unwrap();
-                    if pending_idx != u8::MAX {
-                        fast_path.append_pending_tx_slot(
-                            usize::from(pending_idx),
-                            data,
-                            max_coalesce,
-                            t,
-                        );
-                    } else {
-                        fast_path
-                            .try_alloc_and_store_pending_tx(id, core_slot, data, max_coalesce, t)
-                            .expect("checked pending_tx_live < FAST_PATH_PENDING_TX_SLOTS above");
-                    }
-                    fast_path.stats.tx_fast_writes += 1;
-                }
-                self.mark_fast_path_autocork_held(id.slot);
-                return Ok(PushReport {
-                    transmitted: 0,
-                    tx_blocked: false,
-                    more: false,
-                    more_work: true,
-                });
-            }
+        if should_autocork {
+            let id = ConnId { instance: self.instance, slot: conn_slot, generation };
+            return self.write_turn_fast_autocork(id, core_slot, pending_idx, data, max_coalesce, t);
+        }
 
-            if had_nodelay_push {
-                self.fast_path.as_deref_mut().unwrap().conn_fast_path_flags[core_slot as usize] &=
-                    !FAST_PATH_CONN_NODELAY_PUSH;
-            }
+        if had_nodelay_push {
+            self.fast_path.as_deref_mut().unwrap().conn_fast_path_flags[core_slot as usize] &=
+                !FAST_PATH_CONN_NODELAY_PUSH;
+        }
 
-            let was_in_rx_burst =
-                self.fast_path.as_ref().unwrap().native_to_core[id.slot].burst_idx != u8::MAX;
-            if wrap_pending {
-                return self.write_turn_wrap_pending(
-                    id,
-                    core_slot,
-                    usize::from(pending_idx),
-                    data,
-                    max_coalesce,
-                    usize::from(hot_mss),
-                    nodelay,
-                    had_nodelay_push,
-                    was_in_rx_burst,
-                    t,
-                );
-            }
-
-            let emit_res = if pending_idx == u8::MAX {
-                self.emit_fast_path_tx_outcome(id, core_slot, data, t)?
-            } else {
-                let slot_idx = usize::from(pending_idx);
-                self.fast_path
-                    .as_deref_mut()
-                    .unwrap()
-                    .append_pending_tx_slot(slot_idx, data, max_coalesce, t);
-                self.flush_pending_fast_path_tx_slot_outcome(slot_idx)?
-            };
-            self.finish_write_turn_emit(
+        let was_in_rx_burst =
+            self.fast_path.as_ref().unwrap().native_to_core[conn_slot].burst_idx != u8::MAX;
+        if pending_idx != u8::MAX {
+            let id = ConnId { instance: self.instance, slot: conn_slot, generation };
+            return self.write_turn_fast_pending_tx(
                 id,
                 core_slot,
-                if pending_idx == u8::MAX { Some(data) } else { None },
-                0,
-                emit_res,
+                pending_idx,
+                data,
+                max_coalesce,
+                usize::from(hot_mss),
+                nodelay,
                 had_nodelay_push,
                 was_in_rx_burst,
-                false,
+                wrap_pending,
                 t,
-            )
-        })();
-        match push_res {
-            Ok(report) => match FastWriteOutcome::fast_push_ok(t, report) {
-                Some(outcome) => outcome,
-                None => self.store_cold_write_result(Ok((data.len(), Some((t, Ok(report)))))),
-            },
-            Err(err) => self.store_cold_write_result(Ok((data.len(), Some((t, Err(err)))))),
+            );
         }
+
+        let emit_res =
+            self.emit_fast_path_tx_compact::<true>(conn_slot, generation, core_slot, data, t);
+        if emit_res.is_submitted() {
+            self.fast_path.as_deref_mut().unwrap().stats.tx_fast_writes += 1;
+            if self.should_defer_fast_path_tx_flush(was_in_rx_burst) {
+                return FastWriteOutcome::fast_push_ok_1(t, true);
+            }
+            return match self.flush_fast_path_staged_only() {
+                Ok(rem) => {
+                    let more_work =
+                        rem != 0 || self.tx_staged != 0 || self.has_staged_fast_path_tx();
+                    FastWriteOutcome::fast_push_ok_1(t, more_work)
+                }
+                Err(err) => self.store_cold_write_result(Ok((data.len(), Some((t, Err(err)))))),
+            };
+        }
+        let id = ConnId { instance: self.instance, slot: conn_slot, generation };
+        self.write_turn_fast_emit_non_submitted_cold(
+            id,
+            core_slot,
+            data,
+            emit_res,
+            had_nodelay_push,
+            was_in_rx_burst,
+            t,
+        )
     }
 
     #[inline(always)]

@@ -1906,9 +1906,12 @@ impl<P: PacketIo> Network<P> {
         push_short: bool,
         now: impl FnOnce() -> Instant,
     ) -> Result<(usize, Option<TimedPush>)> {
-        if self.has_fast_path_write_work() {
+        if self.has_fast_path_write_work() && id.instance == self.instance {
             let mut now = Some(now);
-            let fast = self.write_turn_fast_enabled(id, data, push_short, &mut now);
+            debug_assert!(id.slot < (1usize << (usize::BITS - 1)));
+            let slot_and_push = id.slot | (usize::from(push_short) << (usize::BITS - 1));
+            let fast =
+                self.write_turn_fast_enabled(slot_and_push, id.generation, data, &mut now);
             if fast.is_fast_push_ok() {
                 return Ok((data.len(), Some((fast.instant(), Ok(fast.push_report())))));
             }
@@ -1929,9 +1932,9 @@ impl<P: PacketIo> Network<P> {
     #[inline(never)]
     fn write_turn_fast_enabled<F: FnOnce() -> Instant>(
         &mut self,
-        id: ConnId,
+        slot_and_push: usize,
+        generation: u64,
         data: &[u8],
-        push_short: bool,
         now: &mut Option<F>,
     ) -> fast_path::FastWriteOutcome {
         if self.fast_path_drive_mode == FAST_PATH_DRIVE_QUIESCED {
@@ -1941,7 +1944,7 @@ impl<P: PacketIo> Network<P> {
         if data.is_empty() {
             return fast_path::FastWriteOutcome::FALLBACK;
         }
-        self.write_turn_fast_path(id, data, push_short, now)
+        self.write_turn_fast_path(slot_and_push, generation, data, now)
     }
 
     #[cold]
@@ -2150,8 +2153,8 @@ impl<P: PacketIo> Network<P> {
             c.read_waiting = true;
             return Err(Error::WouldBlock(BlockReason::Receive));
         }
-        if self.fast_path.is_some() {
-            let fast = self.read_target_fast_enabled(id, target);
+        if self.fast_path.is_some() && id.instance == self.instance {
+            let fast = self.read_target_fast_enabled(id.slot, id.generation, target);
             if fast.is_fast_bytes() {
                 return Ok((0, fast.bytes(), fast.cursor, None));
             }
@@ -2218,9 +2221,15 @@ impl<P: PacketIo> Network<P> {
     #[inline(never)]
     fn read_target_fast_enabled<T: NativeReadTarget>(
         &mut self,
-        id: ConnId,
+        slot: usize,
+        generation: u64,
         mut target: T,
     ) -> fast_path::FastReadOutcome {
+        let id = ConnId {
+            instance: self.instance,
+            slot,
+            generation,
+        };
         if self.has_any_fast_path_rx() {
             let fast = self.read_target_fast_path(id, &mut target);
             if !fast.is_no_fast_rx() {

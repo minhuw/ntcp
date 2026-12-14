@@ -91,6 +91,13 @@ fn fast_tcp_hdr_len(hot_flags: u32) -> u8 {
     if (hot_flags & FAST_PATH_FLAG_TIMESTAMPS) != 0 { 32 } else { 20 }
 }
 
+/// Bit-exact unsigned division `x / 16_000` for all `x: u32` using a 64-bit
+/// reciprocal multiply-shift (`ceil(2^45 / 16_000) = 2_199_023_256`).
+#[inline(always)]
+const fn div_16000(x: u32) -> u32 {
+    ((x as u64).wrapping_mul(2_199_023_256) >> 45) as u32
+}
+
 #[inline(always)]
 fn update_fast_rtt(hot: &mut HotFastPathConn, flags: &mut u32, rtt_ticks: u32, rto_min_16us: u16) {
     let (srtt, var) = if (*flags & FAST_PATH_FLAG_HAS_SRTT) != 0 {
@@ -103,9 +110,11 @@ fn update_fast_rtt(hot: &mut HotFastPathConn, flags: &mut u32, rtt_ticks: u32, r
     hot.rttvar_ticks = var;
     *flags |= FAST_PATH_FLAG_HAS_SRTT | FAST_PATH_FLAG_RTT_SAMPLED;
     if rtt_ticks == 0 { *flags |= FAST_PATH_FLAG_ZERO_RTT_BLOCKED; } else { *flags &= !FAST_PATH_FLAG_ZERO_RTT_BLOCKED; }
-    let (res, div) = if (*flags & FAST_PATH_FLAG_NS_TIMEBASE) != 0 { (1_000_000u32, 16_000u32) } else { (1_000, 16) };
+    let is_ns = (*flags & FAST_PATH_FLAG_NS_TIMEBASE) != 0;
+    let res = if is_ns { 1_000_000u32 } else { 1_000u32 };
     let rto_ticks = srtt.saturating_add(var.saturating_mul(4).max(res));
-    hot.rto_16us = (rto_ticks / div).max(u32::from(rto_min_16us)).clamp(1, u32::from(u16::MAX)) as u16;
+    let rto_16us = if is_ns { div_16000(rto_ticks) } else { rto_ticks >> 4 };
+    hot.rto_16us = rto_16us.max(u32::from(rto_min_16us)).clamp(1, u32::from(u16::MAX)) as u16;
 }
 
 /// 1-cache-line (64 B) established fast-path connection state.
@@ -4799,5 +4808,22 @@ mod tests {
         let (p0, p1) = (vec![0x41u8; usize::from(mss)], vec![0x42u8; 472]);
         assert!(fx.srv.fast_path_inject_flights(fx.slot, &[flight(f0_s, f0_e, t_tx, &p0, 0), flight(f1_s, f1_e, t_tx, &p1, 0)]));
         assert_eq!(fx.conn().fast_path_test_loss_deadlines(), (Some(t_tx + u64::from(exp_pto)), Some(t_tx + 200_000)));
+    }
+
+    #[test]
+    fn div_16000_exact_across_all_u32_quotient_boundaries() {
+        // Because `div_16000` is monotone non-decreasing, verifying the minimum
+        // and maximum input of every quotient bucket `k in 0..=(u32::MAX / 16_000)`
+        // proves bit-exact equality with `x / 16_000` across all 2^32 `u32` inputs.
+        let max_q = u32::MAX / 16_000;
+        for q in 0..=max_q {
+            let lo = q * 16_000;
+            let hi = lo.saturating_add(15_999);
+            assert_eq!(div_16000(lo), q, "bucket start mismatch at {lo}");
+            assert_eq!(div_16000(hi), hi / 16_000, "bucket end mismatch at {hi}");
+        }
+        for edge in [0u32, 1, 15_999, 16_000, 16_001, u32::MAX - 1, u32::MAX] {
+            assert_eq!(div_16000(edge), edge / 16_000, "edge mismatch at {edge}");
+        }
     }
 }
