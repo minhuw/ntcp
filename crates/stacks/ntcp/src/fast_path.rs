@@ -99,22 +99,34 @@ const fn div_16000(x: u32) -> u32 {
 }
 
 #[inline(always)]
-fn update_fast_rtt(hot: &mut HotFastPathConn, flags: &mut u32, rtt_ticks: u32, rto_min_16us: u16) {
+fn update_fast_rtt_inner<const IS_NS: bool, const CLEAR_ZERO_RTT_BLOCK: bool>(
+    hot: &mut HotFastPathConn,
+    flags: &mut u32,
+    rtt_ticks: u32,
+    rto_min_16us: u16,
+) {
+    debug_assert_eq!((*flags & FAST_PATH_FLAG_NS_TIMEBASE) != 0, IS_NS);
+    debug_assert!(rto_min_16us >= 1);
+    debug_assert!(CLEAR_ZERO_RTT_BLOCK || (*flags & FAST_PATH_FLAG_ZERO_RTT_BLOCKED) == 0);
     let (srtt, var) = if (*flags & FAST_PATH_FLAG_HAS_SRTT) != 0 {
         let old = hot.srtt_ticks;
         (smooth_u32::<3>(old, rtt_ticks), smooth_u32::<2>(hot.rttvar_ticks, old.abs_diff(rtt_ticks)))
     } else {
+        core::hint::cold_path();
         (rtt_ticks, rtt_ticks >> 1)
     };
     hot.srtt_ticks = srtt;
     hot.rttvar_ticks = var;
     *flags |= FAST_PATH_FLAG_HAS_SRTT | FAST_PATH_FLAG_RTT_SAMPLED;
-    if rtt_ticks == 0 { *flags |= FAST_PATH_FLAG_ZERO_RTT_BLOCKED; } else { *flags &= !FAST_PATH_FLAG_ZERO_RTT_BLOCKED; }
-    let is_ns = (*flags & FAST_PATH_FLAG_NS_TIMEBASE) != 0;
-    let res = if is_ns { 1_000_000u32 } else { 1_000u32 };
+    if rtt_ticks == 0 {
+        *flags |= FAST_PATH_FLAG_ZERO_RTT_BLOCKED;
+    } else if CLEAR_ZERO_RTT_BLOCK {
+        *flags &= !FAST_PATH_FLAG_ZERO_RTT_BLOCKED;
+    }
+    let res = if IS_NS { 1_000_000u32 } else { 1_000u32 };
     let rto_ticks = srtt.saturating_add(var.saturating_mul(4).max(res));
-    let rto_16us = if is_ns { div_16000(rto_ticks) } else { rto_ticks >> 4 };
-    hot.rto_16us = rto_16us.max(u32::from(rto_min_16us)).clamp(1, u32::from(u16::MAX)) as u16;
+    let rto_16us = if IS_NS { div_16000(rto_ticks) } else { rto_ticks >> 4 };
+    hot.rto_16us = rto_16us.max(u32::from(rto_min_16us)).min(u32::from(u16::MAX)) as u16;
 }
 
 /// 1-cache-line (64 B) established fast-path connection state.
@@ -710,6 +722,11 @@ impl Endpoint {
     }
 
     #[inline(always)]
+    pub fn fast_path_demux_lookup_sw(&self, key: FastPathDemuxKey) -> Option<u32> {
+        self.fast_path_demux.lookup(0, key)
+    }
+
+    #[inline(always)]
     fn fast_path_deficit(&self, idx: usize, hot: &HotFastPathConn) -> u32 {
         if hot.rcv_wnd_deficit == u16::MAX {
             self.fast_path_cold_meta[idx].rcv_wnd_deficit_u32
@@ -773,8 +790,8 @@ impl Endpoint {
         };
         let hdr_len = if has_ts { 32usize } else { 20usize };
         let req_len = tcp_bytes.len() - hdr_len;
-        let (pkt_ports, seq, ack, word3) = (
-            be_u32(hdr20, 0).rotate_left(16),
+        debug_assert_eq!(key.wire_ports, be_u32(hdr20, 0).rotate_left(16));
+        let (seq, ack, word3) = (
             be_u32(hdr20, 4),
             be_u32(hdr20, 8),
             be_u32(hdr20, 12),
@@ -795,7 +812,6 @@ impl Endpoint {
         };
         let mut bad = (hot.ipv4_dst ^ key.peer_ipv4_be)
             | (hot.wire_ports ^ key.wire_ports)
-            | (hot.wire_ports ^ pkt_ports)
             | ((word3 ^ expected_hdr) & PRED_HDR_MASK)
             | (seq ^ hot.rcv_nxt)
             | u32::from(acked_bytes > flight_bytes)
@@ -814,13 +830,19 @@ impl Endpoint {
         }
 
         let candidate_bytes = u32::from(hot.rcv_wnd_wire) << ((hot_flags >> FAST_PATH_LOCAL_SCALE_SHIFT) & 0xF);
-        let cur_deficit = if hot.rcv_wnd_deficit == u16::MAX { self.fast_path_cold_meta[idx].rcv_wnd_deficit_u32 } else { u32::from(hot.rcv_wnd_deficit) };
+        let cur_deficit = if hot.rcv_wnd_deficit == u16::MAX {
+            core::hint::cold_path();
+            self.fast_path_cold_meta[idx].rcv_wnd_deficit_u32
+        } else {
+            u32::from(hot.rcv_wnd_deficit)
+        };
         let new_deficit = cur_deficit.saturating_add(req_len as u32);
         let rcv_wnd_exhausted = req_len != 0 && new_deficit >= candidate_bytes;
         let drs_grow_needed = req_len >= 128 && (hot_flags & FAST_PATH_FLAG_RCV_GROW_NEEDED) != 0;
         bad |= u32::from(rcv_wnd_exhausted);
 
         if bad != 0 {
+            core::hint::cold_path();
             if let Some(opt12) = ts_opt
                 && ts_hdr_wire != ALIGNED_TSOPT_WIRE
                 && let Some((alt_val, alt_ecr)) = parse_alt_12b_tsopt(opt12)
@@ -838,7 +860,13 @@ impl Endpoint {
 
         let use_pipe_ack = acked_bytes != 0 && (cc_active || ack != hot.snd_nxt);
         if use_pipe_ack
-            && let Err(reason) = self.fast_path_pipe_check_ack_rtt_range(idx, burst_now_us, ack, max_fast_rtt_us)
+            && let Err(reason) = Self::fast_path_pipe_check_ack_rtt_range(
+                &self.fast_path_cold_meta[idx],
+                self.config.connection.timebase,
+                burst_now_us,
+                ack,
+                max_fast_rtt_us,
+            )
         {
             return FastPathPipeRxOutcome::SlowPath(reason);
         }
@@ -851,14 +879,20 @@ impl Endpoint {
                 || rx_delta > self.fast_path_ack_floor_quarter_us)
         {
             let rem_wnd = candidate_bytes.saturating_sub(new_deficit);
-            let (imm, at_floor) = self.fast_path_adaptive_receive_pipelined_slow(idx, burst_now_us, rem_wnd);
+            let (imm, at_floor) = Self::fast_path_adaptive_receive_pipelined_slow(
+                hot,
+                &mut self.fast_path_cold_meta[idx],
+                self.slots.get_mut(idx).and_then(Option::as_mut),
+                &self.config.connection,
+                burst_now_us,
+                rem_wnd,
+            );
             if imm { (adaptive_immediate_ack, clear_ato_floor, adaptive_rx_in_meta) = (true, true, true); }
             else if at_floor { set_ato_floor = true; }
             else { (clear_ato_floor, adaptive_rx_in_meta) = (true, true); }
         }
 
-        let hot = &mut self.hot_fast_path[idx];
-        let mut updated_flags = hot.hot_flags;
+        let mut updated_flags = hot_flags;
         if set_ato_floor { updated_flags |= FAST_PATH_FLAG_ATO_AT_FLOOR; }
         else if clear_ato_floor { updated_flags &= !FAST_PATH_FLAG_ATO_AT_FLOOR; }
         if adaptive_rx_in_meta { updated_flags |= FAST_PATH_FLAG_RX_TIME_IN_META; }
@@ -879,15 +913,31 @@ impl Endpoint {
             let old_snd_una = core::mem::replace(&mut hot.snd_una, hot.snd_nxt);
             tx_wrapped = hot.snd_nxt < old_snd_una;
             if (hot_flags & FAST_PATH_FLAG_ZERO_RTT_BLOCKED) == 0 {
-                let rtt_ticks = if (hot_flags & FAST_PATH_FLAG_NS_TIMEBASE) != 0 { rx_delta.wrapping_mul(1_000) } else { rx_delta };
-                update_fast_rtt(hot, &mut updated_flags, rtt_ticks, self.fast_path_rto_min_16us);
+                if (hot_flags & FAST_PATH_FLAG_NS_TIMEBASE) != 0 {
+                    update_fast_rtt_inner::<true, false>(
+                        hot,
+                        &mut updated_flags,
+                        rx_delta.wrapping_mul(1_000),
+                        self.fast_path_rto_min_16us,
+                    );
+                } else {
+                    update_fast_rtt_inner::<false, false>(
+                        hot,
+                        &mut updated_flags,
+                        rx_delta,
+                        self.fast_path_rto_min_16us,
+                    );
+                }
             }
-            if rx_delta < u32::from(hot.min_rtt_us) { hot.min_rtt_us = rx_delta as u16; }
-            else if rx_delta >= u32::from(FAST_PATH_MIN_RTT_COLD) { cold_rtt_us = rx_delta; }
+            const _: () = assert!(FAST_PATH_MIN_RTT_COLD == u16::MAX);
             if rx_delta < u32::from(u16::MAX) {
-                hot.last_rx_delta_us = rx_delta as u16;
+                let rx_delta_u16 = rx_delta as u16;
+                if rx_delta_u16 < hot.min_rtt_us { hot.min_rtt_us = rx_delta_u16; }
+                hot.last_rx_delta_us = rx_delta_u16;
                 updated_flags &= !(FAST_PATH_FLAG_LAST_RTT_IN_META | FAST_PATH_FLAG_RX_TIME_IN_META);
             } else {
+                core::hint::cold_path();
+                cold_rtt_us = rx_delta;
                 hot.last_rx_delta_us = u16::MAX;
                 updated_flags |= FAST_PATH_FLAG_LAST_RTT_IN_META | FAST_PATH_FLAG_RX_TIME_IN_META;
                 store_cold_rx_rtt = true;
@@ -916,8 +966,13 @@ impl Endpoint {
             let old_rcv_nxt = hot.rcv_nxt;
             let new_rcv_nxt = old_rcv_nxt.wrapping_add(req_len as u32);
             hot.rcv_nxt = new_rcv_nxt;
-            if new_deficit < u32::from(u16::MAX) { hot.rcv_wnd_deficit = new_deficit as u16; }
-            else { hot.rcv_wnd_deficit = u16::MAX; deficit_spilled = true; }
+            if new_deficit < u32::from(u16::MAX) {
+                hot.rcv_wnd_deficit = new_deficit as u16;
+            } else {
+                core::hint::cold_path();
+                hot.rcv_wnd_deficit = u16::MAX;
+                deficit_spilled = true;
+            }
             updated_flags |= FAST_PATH_FLAG_ACK_PENDING | FAST_PATH_FLAG_ACK_DELAYED;
             rx_wrapped = new_rcv_nxt < old_rcv_nxt;
             if prev_ack_delayed {
@@ -981,6 +1036,7 @@ impl Endpoint {
         }
 
         if tx_wrapped | rx_wrapped | (cold_rtt_us != 0) | store_cold_rx_rtt | spill_prev_rtt.is_some() | drs_grow_needed | rcv_autotune_check {
+            core::hint::cold_path();
             if tx_wrapped | rx_wrapped { self.fast_path_record_wrap_hi(idx, tx_wrapped, rx_wrapped); }
             if spill_prev_rtt.is_some() | store_cold_rx_rtt {
                 self.fast_path_record_cold_rx_rtt_meta(idx, burst_now_us, !use_pipe_ack && acked_bytes != 0, rx_delta, spill_prev_rtt);
@@ -1881,8 +1937,7 @@ impl Endpoint {
     }
 
     #[inline]
-    fn fast_path_rto_ticks_for(&self, hot: &HotFastPathConn) -> u64 {
-        let cfg = &self.config.connection;
+    fn fast_path_rto_ticks_with_cfg(cfg: &crate::ConnectionConfig, hot: &HotFastPathConn) -> u64 {
         let tb = cfg.timebase;
         if (hot.hot_flags & FAST_PATH_FLAG_HAS_SRTT) != 0 {
             u64::from(hot.srtt_ticks)
@@ -1893,6 +1948,11 @@ impl Endpoint {
         } else {
             tb.ticks_from_us(cfg.rto_min_us.max(1_000))
         }
+    }
+
+    #[inline]
+    fn fast_path_rto_ticks_for(&self, hot: &HotFastPathConn) -> u64 {
+        Self::fast_path_rto_ticks_with_cfg(&self.config.connection, hot)
     }
 
     #[inline]
@@ -2229,14 +2289,12 @@ impl Endpoint {
     #[cold]
     #[inline(never)]
     fn fast_path_pipe_check_ack_rtt_range(
-        &self,
-        idx: usize,
+        meta: &FastPathSlotMeta,
+        tb: crate::CallerTimebase,
         burst_now_us: u32,
         ack: u32,
         max_fast_rtt_us: u32,
     ) -> Result<(), FastPathRxFallbackReason> {
-        let tb = self.config.connection.timebase;
-        let meta = &self.fast_path_cold_meta[idx];
         let now_instant = meta.instant_from_us32(burst_now_us, tb);
         let ack_seq = crate::seq::Seq(ack);
         let mut newest = None;
@@ -2442,7 +2500,12 @@ impl Endpoint {
             let rtt_ticks_u64 = now_inst.saturating_sub(retired_tx_inst);
             raw_rtt_ticks = Some(rtt_ticks_u64);
             if retired_tx_inst >= meta.rtt_sample_after {
-                update_fast_rtt(hot, &mut updated_flags, rtt_ticks_u64.min(u64::from(u32::MAX)) as u32, self.fast_path_rto_min_16us);
+                let rtt_ticks = rtt_ticks_u64.min(u64::from(u32::MAX)) as u32;
+                if (updated_flags & FAST_PATH_FLAG_NS_TIMEBASE) != 0 {
+                    update_fast_rtt_inner::<true, true>(hot, &mut updated_flags, rtt_ticks, self.fast_path_rto_min_16us);
+                } else {
+                    update_fast_rtt_inner::<false, true>(hot, &mut updated_flags, rtt_ticks, self.fast_path_rto_min_16us);
+                }
                 meta.rtt_sample_after = now_inst.saturating_add(u64::from(rtt_ticks_u64 == 0));
                 rtt_updated = true;
             }
@@ -2559,18 +2622,24 @@ impl Endpoint {
 
     #[cold]
     #[inline(never)]
-    fn fast_path_adaptive_receive_pipelined_slow(&mut self, idx: usize, burst_now_us: u32, remaining_wnd: u32) -> (bool, bool) {
-        let tb = self.config.connection.timebase;
-        let hot = self.hot_fast_path[idx];
-        let prev_rx_us = self.fast_path_cold_meta[idx].resolve_last_rx_us(&hot);
+    fn fast_path_adaptive_receive_pipelined_slow(
+        hot: &HotFastPathConn,
+        meta: &mut FastPathSlotMeta,
+        slot: Option<&mut crate::endpoint::Slot>,
+        cfg: &crate::ConnectionConfig,
+        burst_now_us: u32,
+        remaining_wnd: u32,
+    ) -> (bool, bool) {
+        let tb = cfg.timebase;
+        let prev_rx_us = meta.resolve_last_rx_us(hot);
         let (prev_rx_inst, now_inst) = (
-            self.fast_path_cold_meta[idx].instant_from_us32(prev_rx_us, tb),
-            self.fast_path_cold_meta[idx].instant_from_us32(burst_now_us, tb),
+            meta.instant_from_us32(prev_rx_us, tb),
+            meta.instant_from_us32(burst_now_us, tb),
         );
-        let rto_ticks = self.fast_path_rto_ticks_for(&hot);
-        let Some(s) = self.slots.get_mut(idx).and_then(Option::as_mut) else { return (true, false); };
+        let rto_ticks = Self::fast_path_rto_ticks_with_cfg(cfg, hot);
+        let Some(s) = slot else { return (true, false); };
         let res = s.connection.fast_path_adaptive_receive_pipelined_at(prev_rx_inst, now_inst, rto_ticks, remaining_wnd);
-        self.fast_path_cold_meta[idx].last_rx_us = burst_now_us;
+        meta.last_rx_us = burst_now_us;
         res
     }
 
@@ -4978,6 +5047,185 @@ mod tests {
                 assert_eq!(fx.conn().fast_path_delayed_ack_delay_ticks(), 45_000_500);
                 assert_eq!(check_parity(&fx, "ns-adaptive-sub-us-tail"), 45_000_000);
             }
+        }
+    }
+
+    #[test]
+    fn update_fast_rtt_inner_exact_parity_across_us_and_ns_timebases() {
+        fn ref_update_fast_rtt(
+            hot: &mut HotFastPathConn,
+            flags: &mut u32,
+            rtt_ticks: u32,
+            rto_min_16us: u16,
+        ) {
+            let (srtt, var) = if (*flags & FAST_PATH_FLAG_HAS_SRTT) != 0 {
+                let old = hot.srtt_ticks;
+                (
+                    smooth_u32::<3>(old, rtt_ticks),
+                    smooth_u32::<2>(hot.rttvar_ticks, old.abs_diff(rtt_ticks)),
+                )
+            } else {
+                (rtt_ticks, rtt_ticks >> 1)
+            };
+            hot.srtt_ticks = srtt;
+            hot.rttvar_ticks = var;
+            *flags |= FAST_PATH_FLAG_HAS_SRTT | FAST_PATH_FLAG_RTT_SAMPLED;
+            if rtt_ticks == 0 {
+                *flags |= FAST_PATH_FLAG_ZERO_RTT_BLOCKED;
+            } else {
+                *flags &= !FAST_PATH_FLAG_ZERO_RTT_BLOCKED;
+            }
+            let is_ns = (*flags & FAST_PATH_FLAG_NS_TIMEBASE) != 0;
+            let res = if is_ns { 1_000_000u32 } else { 1_000u32 };
+            let rto_ticks = srtt.saturating_add(var.saturating_mul(4).max(res));
+            let rto_16us = if is_ns { div_16000(rto_ticks) } else { rto_ticks >> 4 };
+            hot.rto_16us = rto_16us.max(u32::from(rto_min_16us)).clamp(1, u32::from(u16::MAX)) as u16;
+        }
+
+        let samples = [
+            0u32, 1, 15, 16, 17, 120, 999, 1_000, 15_999, 16_000, 65_534, 65_535, 65_536,
+            200_000, 1_000_000, 2_000_000, 60_000_000, 2_000_000_000, u32::MAX,
+        ];
+        for is_ns in [false, true] {
+            let base_flags = FAST_PATH_OK | if is_ns { FAST_PATH_FLAG_NS_TIMEBASE } else { 0 };
+            for rto_min_16us in [1u16, 12_500, u16::MAX] {
+                // 1. First sample (`!HAS_SRTT`) + steady-state sequence with `CLEAR_ZERO_RTT_BLOCK = true`.
+                let mut ref_hot = HotFastPathConn::default();
+                let mut got_hot = HotFastPathConn::default();
+                let mut ref_flags = base_flags;
+                let mut got_flags = base_flags;
+                for &sample in &samples {
+                    ref_update_fast_rtt(&mut ref_hot, &mut ref_flags, sample, rto_min_16us);
+                    if is_ns {
+                        update_fast_rtt_inner::<true, true>(&mut got_hot, &mut got_flags, sample, rto_min_16us);
+                    } else {
+                        update_fast_rtt_inner::<false, true>(&mut got_hot, &mut got_flags, sample, rto_min_16us);
+                    }
+                    assert_eq!(
+                        (got_hot.srtt_ticks, got_hot.rttvar_ticks, got_hot.rto_16us, got_flags),
+                        (ref_hot.srtt_ticks, ref_hot.rttvar_ticks, ref_hot.rto_16us, ref_flags),
+                        "clear=true mismatch is_ns={is_ns} rto_min={rto_min_16us} sample={sample}",
+                    );
+                }
+
+                // 2. Explicit `ZERO_RTT_BLOCKED` set on 0, then cleared on >0 when `CLEAR_ZERO_RTT_BLOCK = true`.
+                let mut h_clear = HotFastPathConn::default();
+                let mut f_clear = base_flags;
+                if is_ns {
+                    update_fast_rtt_inner::<true, true>(&mut h_clear, &mut f_clear, 0, rto_min_16us);
+                    assert_ne!(f_clear & FAST_PATH_FLAG_ZERO_RTT_BLOCKED, 0);
+                    update_fast_rtt_inner::<true, true>(&mut h_clear, &mut f_clear, 500_000, rto_min_16us);
+                    assert_eq!(f_clear & FAST_PATH_FLAG_ZERO_RTT_BLOCKED, 0);
+                } else {
+                    update_fast_rtt_inner::<false, true>(&mut h_clear, &mut f_clear, 0, rto_min_16us);
+                    assert_ne!(f_clear & FAST_PATH_FLAG_ZERO_RTT_BLOCKED, 0);
+                    update_fast_rtt_inner::<false, true>(&mut h_clear, &mut f_clear, 500, rto_min_16us);
+                    assert_eq!(f_clear & FAST_PATH_FLAG_ZERO_RTT_BLOCKED, 0);
+                }
+
+                // 3. `CLEAR_ZERO_RTT_BLOCK = false` (caller guarantees `ZERO_RTT_BLOCKED == 0`).
+                let mut ref_hot2 = HotFastPathConn::default();
+                let mut got_hot2 = HotFastPathConn::default();
+                let mut ref_flags2 = base_flags;
+                let mut got_flags2 = base_flags;
+                for &sample in &samples {
+                    if (ref_flags2 & FAST_PATH_FLAG_ZERO_RTT_BLOCKED) != 0 {
+                        // Reset the gate the way a fresh non-blocked caller state is entered.
+                        ref_flags2 &= !FAST_PATH_FLAG_ZERO_RTT_BLOCKED;
+                        got_flags2 &= !FAST_PATH_FLAG_ZERO_RTT_BLOCKED;
+                    }
+                    ref_update_fast_rtt(&mut ref_hot2, &mut ref_flags2, sample, rto_min_16us);
+                    if is_ns {
+                        update_fast_rtt_inner::<true, false>(&mut got_hot2, &mut got_flags2, sample, rto_min_16us);
+                    } else {
+                        update_fast_rtt_inner::<false, false>(&mut got_hot2, &mut got_flags2, sample, rto_min_16us);
+                    }
+                    assert_eq!(
+                        (got_hot2.srtt_ticks, got_hot2.rttvar_ticks, got_hot2.rto_16us, got_flags2),
+                        (ref_hot2.srtt_ticks, ref_hot2.rttvar_ticks, ref_hot2.rto_16us, ref_flags2),
+                        "clear=false mismatch is_ns={is_ns} rto_min={rto_min_16us} sample={sample}",
+                    );
+                }
+            }
+        }
+
+        // 4. End-to-end `fast_path_rx_accept_pipelined` parity on both `us` and `ns` timebases:
+        //    zero-RTT block set on single-flight, skipped while blocked, cleared via pipelined retirement,
+        //    and merged `rx_delta < u16::MAX` (`min_rtt_us` / `FAST_PATH_MIN_RTT_COLD`) boundary.
+        let us_tb = crate::CallerTimebase { units_per_second: 1_000_000, ..Default::default() };
+        let ns_tb = crate::CallerTimebase { units_per_second: 1_000_000_000, ..Default::default() };
+        for tb in [us_tb, ns_tb] {
+            let is_ns = tb.units_per_second == 1_000_000_000;
+            let scale = if is_ns { 1_000u32 } else { 1u32 };
+            let mut c_cfg = fp_cfg(true, false);
+            let mut s_cfg = fp_cfg(true, false);
+            c_cfg.connection.timebase = tb;
+            s_cfg.connection.timebase = tb;
+            let mut fx = Fx::new(c_cfg, s_cfg);
+            fx.arm(1, 1480);
+
+            let mut now_us: u32 = 100_000;
+            let mut hdr = [0u8; 32];
+            let tx_at = |fx: &mut Fx, t_us: u32, len: u16, hdr: &mut [u8; 32]| -> u32 {
+                let FastPathPipeTxOutcome::Fast { seq_end, .. } =
+                    fx.srv.fast_path_tx_reply_pipelined(fx.slot, t_us, t_us / 1000, len, 0, 0, hdr)
+                else {
+                    panic!("expected Fast TX at {t_us}");
+                };
+                seq_end
+            };
+            let ack_at = |fx: &mut Fx, t_us: u32, ack: u32| {
+                let ts = fx.ts_opt();
+                let pkt = build_cli_seg(fx.c_seq, ack, ACK, fx.peer_wnd, ts, &[]);
+                let out = fx.srv.fast_path_rx_accept_pipelined(fx.slot, t_us, fx.key, &pkt);
+                assert!(matches!(out, FastPathPipeRxOutcome::FastPureAck { .. }), "ack_at {t_us}: {out:?}");
+                fx.c_ack = ack;
+            };
+
+            // Merged `rx_delta < u16::MAX` boundary: 65_534 us stays in hot `min_rtt_us` & `last_rx_delta_us`.
+            let s1 = tx_at(&mut fx, now_us, 16, &mut hdr);
+            now_us += 65_534;
+            ack_at(&mut fx, now_us, s1);
+            assert_eq!(fx.hot().min_rtt_us, 65_534);
+            assert_eq!(fx.hot().last_rx_delta_us, 65_534);
+            assert_eq!(fx.hot().hot_flags & (FAST_PATH_FLAG_LAST_RTT_IN_META | FAST_PATH_FLAG_RX_TIME_IN_META), 0);
+
+            // `rx_delta == 65_535` (`FAST_PATH_MIN_RTT_COLD`) spills to cold meta without overwriting hot `min_rtt_us`.
+            let s2 = tx_at(&mut fx, now_us, 16, &mut hdr);
+            now_us += 65_535;
+            ack_at(&mut fx, now_us, s2);
+            assert_eq!(fx.hot().min_rtt_us, 65_534);
+            assert_eq!(fx.hot().last_rx_delta_us, u16::MAX);
+            assert_ne!(fx.hot().hot_flags & FAST_PATH_FLAG_LAST_RTT_IN_META, 0);
+            assert_ne!(fx.hot().hot_flags & FAST_PATH_FLAG_RX_TIME_IN_META, 0);
+            assert_eq!(fx.meta().last_rtt_us, 65_535);
+
+            // Zero-RTT sample (`rx_delta == 0`) sets `ZERO_RTT_BLOCKED` and updates `min_rtt_us` to 0.
+            let s3 = tx_at(&mut fx, now_us, 16, &mut hdr);
+            ack_at(&mut fx, now_us, s3);
+            assert_ne!(fx.hot().hot_flags & FAST_PATH_FLAG_ZERO_RTT_BLOCKED, 0);
+            assert_eq!(fx.hot().min_rtt_us, 0);
+            let srtt_after_zero = fx.hot().srtt_ticks;
+
+            // Next single-flight ACK skips `update_fast_rtt_inner` while `ZERO_RTT_BLOCKED` is set.
+            let s4 = tx_at(&mut fx, now_us, 16, &mut hdr);
+            now_us += 500;
+            ack_at(&mut fx, now_us, s4);
+            assert_ne!(fx.hot().hot_flags & FAST_PATH_FLAG_ZERO_RTT_BLOCKED, 0);
+            assert_eq!(fx.hot().srtt_ticks, srtt_after_zero);
+
+            // Pipelined 2-flight retirement (`fast_path_pipe_retire_ack` -> `CLEAR_ZERO_RTT_BLOCK = true`)
+            // clears `ZERO_RTT_BLOCKED` and smooths SRTT using the exact timebase scale.
+            now_us += 100;
+            let p1 = tx_at(&mut fx, now_us, 16, &mut hdr);
+            let p2 = tx_at(&mut fx, now_us, 16, &mut hdr);
+            let expected_srtt = smooth_u32::<3>(srtt_after_zero, 250 * scale);
+            now_us += 250;
+            ack_at(&mut fx, now_us, p1);
+            assert_eq!(fx.hot().hot_flags & FAST_PATH_FLAG_ZERO_RTT_BLOCKED, 0);
+            assert_eq!(fx.hot().srtt_ticks, expected_srtt);
+            ack_at(&mut fx, now_us, p2);
+            assert_eq!(fx.hot().hot_flags & FAST_PATH_FLAG_ZERO_RTT_BLOCKED, 0);
         }
     }
 }

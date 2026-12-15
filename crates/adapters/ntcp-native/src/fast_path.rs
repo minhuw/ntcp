@@ -12,8 +12,8 @@ use ntcp::{
     FastPathPipeRxOutcome, FastPathRxFallbackReason, FastPathTxFallbackReason,
 };
 use ntcp_host::{
-    EgressPrefix, FAST_PATH_ETH_IPV4_LEN, emit_tx_eth_ipv4_34b, emit_tx_eth_ipv4_34b_with_csum,
-    validate_rx_eth_ipv4_tcp, validate_rx_eth_ipv4_tcp_sw_l4,
+    EgressPrefix, FAST_PATH_ETH_IPV4_LEN, FastPathRxL2L3, emit_tx_eth_ipv4_34b,
+    emit_tx_eth_ipv4_34b_with_csum, validate_rx_eth_ipv4_tcp, validate_rx_eth_ipv4_tcp_sw_l4,
 };
 use ntcp_io::{
     FastPathTxFlags, PacketLayer, RX_BURST_MAX, RxBurstSlot, RxChecksum, RxFrame,
@@ -4549,34 +4549,90 @@ impl<P: PacketIo> Network<P> {
         Ok(Some(frame))
     }
 
+    #[cold]
+    #[inline(never)]
+    fn validate_rx_eth_ipv4_tcp_sw_l4_cold<'a>(
+        frame: &'a [u8],
+        local_mac: [u8; 6],
+        local_ipv4_be: u32,
+        l3_good: bool,
+    ) -> Option<FastPathRxL2L3<'a>> {
+        validate_rx_eth_ipv4_tcp_sw_l4(frame, local_mac, local_ipv4_be, l3_good, false)
+    }
+
     #[inline(always)]
-    fn retire_fast_path_acked(
-        &mut self,
+    #[allow(clippy::too_many_arguments)]
+    fn write_active_fast_rx_slot(
+        fp: &mut FastPathState,
         conn_slot: usize,
-        accepted_slot: u32,
-        acked_to: u32,
-        acked_bytes: u32,
-        in_flight_segs: u16,
+        core_slot: u32,
+        generation: u64,
+        slot: RxBurstSlot,
+        payload_offset: u16,
+        payload_len: u16,
+        need_immediate_ack: bool,
     ) {
-        if acked_bytes == 0 {
-            return;
+        let frame_payload_off = FAST_PATH_ETH_IPV4_LEN + usize::from(payload_offset);
+        debug_assert!(frame_payload_off + usize::from(payload_len) <= usize::from(slot.len));
+        if fp.delack_ring.live_count() != 0 {
+            fp.clear_delack_slot(core_slot);
         }
-        let wake_writer = {
-            let fast_path = self.fast_path.as_deref_mut().unwrap();
-            let fifo = &mut fast_path.conn_tx_fifo[accepted_slot as usize];
-            if let Some(ring) = fast_path.retx_ring.as_mut() {
-                ring.retire_conn_acked(fifo, acked_to, in_flight_segs);
-            }
-            if fast_path.chunk_retx.live_count() != 0 {
-                core::hint::cold_path();
-                fast_path.retire_conn_chunk_acked(accepted_slot, acked_to, in_flight_segs);
-            }
-            fast_path.write_waiting_live != 0
+        fp.fast_rx_slots[conn_slot] = FastRxSlot {
+            payload_ptr: slot.data.wrapping_add(frame_payload_off),
+            generation,
+            slot_token: slot.slot_token,
+            payload_len,
+            frame_payload_off: frame_payload_off as u16,
         };
-        if wake_writer {
-            core::hint::cold_path();
-            self.on_fast_path_ack_write_waiting(conn_slot, accepted_slot);
+        fp.active_fast_rx_live += 1;
+        let existing_bidx = fp.native_to_core[conn_slot].burst_idx;
+        let bidx = if existing_bidx == u8::MAX {
+            let b = fp.active_fast_rx_count;
+            fp.active_fast_rx[b] = ActiveFastRx {
+                conn_slot: conn_slot as u32,
+                core_slot,
+            };
+            fp.native_to_core[conn_slot].burst_idx = b as u8;
+            fp.active_fast_rx_count = b + 1;
+            b
+        } else {
+            usize::from(existing_bidx)
+        };
+        if need_immediate_ack {
+            fp.burst_immediate_ack_mask |= 1u64 << bidx;
         }
+    }
+
+    /// Out-of-line RX fast-path fallback handler (`queue_full` and
+    /// `FastPathPipeRxOutcome::SlowPath`), preserving `T0-1` (`625be82d`)
+    /// `SlotNotFast` noise suppression. Returns `Ok(true)` when the packet
+    /// must be skipped because fast state remains unsynced (aborted sync),
+    /// or `Ok(false)` to fall through to slow ingress.
+    #[cold]
+    #[inline(never)]
+    fn handle_rx_fast_fallback_cold(
+        &mut self,
+        core_slot: u32,
+        reason: FastPathRxFallbackReason,
+        now: Instant,
+    ) -> Result<bool> {
+        let needs_sync = reason != FastPathRxFallbackReason::SlotNotFast
+            || self.fast_path_state_unsynced(core_slot)
+            || self.fast_path.as_ref().is_some_and(|r| {
+                r.is_handoff_pending(core_slot) || r.conn_has_unsent_tx(core_slot)
+            });
+        if needs_sync {
+            self.fast_path.as_deref_mut().unwrap().stats.rx_fallbacks[reason.index()] += 1;
+            let synced = self.sync_conn_fast_state_to_cold_with_reason(
+                core_slot,
+                now,
+                FastPathExitReason::RxFallback,
+            )?;
+            if !synced && self.fast_path_state_unsynced(core_slot) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     #[inline(always)]
@@ -4609,9 +4665,7 @@ impl<P: PacketIo> Network<P> {
         slots: &[RxBurstSlot],
         now: Instant,
         now_us: u32,
-        receive_work: &mut usize,
-        report: &mut DriveReport,
-    ) -> Result<()> {
+    ) -> (usize, Result<()>) {
         let received = slots.len();
         let Link::Ethernet { local_mac, .. } = self.config.link else {
             unreachable!("fast path requires Ethernet link")
@@ -4622,10 +4676,24 @@ impl<P: PacketIo> Network<P> {
         let local_ipv4_be = u32::from_ne_bytes(local_ipv4.octets());
 
         // Prefetch CL1 (data+64) and CL2 (data+128) for the leading slots so
-        // 1..2-packet bursts also have payload lines resident before `try_read`.
+        // 1..2-packet bursts also have payload lines resident before `try_read`,
+        // plus `HotFastPathConn` + `core_to_native` for FDIR-tagged `slots[0]`.
         if let Some(s0) = slots.first()
             && !s0.data.is_null()
         {
+            if s0.fdir_mark != 0 {
+                let s0_slot = s0.fdir_mark - 1;
+                self.endpoint.fast_path_prefetch_hot(s0_slot);
+                if let Some(meta) = self
+                    .fast_path
+                    .as_ref()
+                    .unwrap()
+                    .core_to_native
+                    .get(s0_slot as usize)
+                {
+                    prefetch_t0(meta);
+                }
+            }
             let len = usize::from(s0.len);
             if len > 64 {
                 prefetch_t0(s0.data.wrapping_add(64));
@@ -4646,8 +4714,14 @@ impl<P: PacketIo> Network<P> {
             }
         }
 
+        let mut staged_idx: usize = usize::MAX;
+        let mut staged_key = FastPathDemuxKey::default();
+        let mut staged_core_slot: Option<u32> = None;
+        let mut empty_reader_slot = self.empty_reader.map_or(usize::MAX, |id| id.slot);
+
         let mut i = 0usize;
         while i < received {
+            // Stage 2 (`i + 2`): non-blocking prefetch of packet header + payload lines.
             if i + 2 < received {
                 let ahead = slots[i + 2];
                 if !ahead.data.is_null() {
@@ -4661,26 +4735,9 @@ impl<P: PacketIo> Network<P> {
                     }
                 }
             }
-            if i + 1 < received {
-                let next = slots[i + 1];
-                if next.fdir_mark != 0 {
-                    let next_slot = next.fdir_mark - 1;
-                    self.endpoint.fast_path_prefetch_hot(next_slot);
-                    if let Some(meta) = self.fast_path.as_ref().unwrap().core_to_native.get(next_slot as usize) {
-                        prefetch_t0(meta);
-                    }
-                } else if !next.data.is_null() && next.len >= (FAST_PATH_ETH_IPV4_LEN + 20) as u16 {
-                    #[allow(unsafe_code)]
-                    // SAFETY: `receive_rx_burst` guarantees `next.data` has `next.len >= 54` initialized bytes.
-                    let nh = unsafe { core::slice::from_raw_parts(next.data, FAST_PATH_ETH_IPV4_LEN + 4) };
-                    let next_key = FastPathDemuxKey {
-                        peer_ipv4_be: u32::from_ne_bytes(nh[26..30].try_into().unwrap()),
-                        wire_ports: u32::from_be_bytes(nh[34..38].try_into().unwrap()).rotate_left(16),
-                    };
-                    self.endpoint.fast_path_prefetch_demux(next_key, next.rss_hash, 0);
-                }
-            }
 
+            // Stage 0 (`i`): validate L2/L3/L4 first, then reuse staged SW demux
+            // result when `staged_idx == i` (eliminates duplicate `mix128` hash).
             let slot = slots[i];
             let mut rx_classified = false;
             if !slot.data.is_null() && slot.len >= (FAST_PATH_ETH_IPV4_LEN + 20) as u16 {
@@ -4690,15 +4747,104 @@ impl<P: PacketIo> Network<P> {
                 let l2l3_opt = if slot.l4_good {
                     validate_rx_eth_ipv4_tcp(frame, local_mac, local_ipv4_be, slot.l3_good, true)
                 } else {
-                    validate_rx_eth_ipv4_tcp_sw_l4(frame, local_mac, local_ipv4_be, slot.l3_good, false)
+                    Self::validate_rx_eth_ipv4_tcp_sw_l4_cold(
+                        frame,
+                        local_mac,
+                        local_ipv4_be,
+                        slot.l3_good,
+                    )
                 };
-                if let Some(l2l3) = l2l3_opt && l2l3.tcp_bytes.len() >= 20 {
-                    let wire_ports =
-                        u32::from_be_bytes(l2l3.tcp_bytes[0..4].try_into().unwrap()).rotate_left(16);
-                    let key = FastPathDemuxKey { peer_ipv4_be: l2l3.peer_ipv4_be, wire_ports };
-                    if let Some(core_slot) = self.endpoint.fast_path_demux_lookup(slot.fdir_mark, slot.rss_hash, key) {
+                if let Some(l2l3) = l2l3_opt {
+                    debug_assert!(l2l3.tcp_bytes.len() >= 20);
+                    let (key, core_slot_opt) = if staged_idx == i {
+                        #[cfg(debug_assertions)]
+                        {
+                            debug_assert_eq!(slot.fdir_mark, 0);
+                            let expected_key = FastPathDemuxKey {
+                                peer_ipv4_be: l2l3.peer_ipv4_be,
+                                wire_ports: u32::from_be_bytes(
+                                    l2l3.tcp_bytes[0..4].try_into().unwrap(),
+                                )
+                                .rotate_left(16),
+                            };
+                            debug_assert_eq!(staged_key, expected_key);
+                            let expected_cs = self.endpoint.fast_path_demux_lookup(
+                                slot.fdir_mark,
+                                slot.rss_hash,
+                                expected_key,
+                            );
+                            debug_assert_eq!(staged_core_slot, expected_cs);
+                        }
+                        (staged_key, staged_core_slot)
+                    } else {
+                        let wire_ports =
+                            u32::from_be_bytes(l2l3.tcp_bytes[0..4].try_into().unwrap())
+                                .rotate_left(16);
+                        let key = FastPathDemuxKey { peer_ipv4_be: l2l3.peer_ipv4_be, wire_ports };
+                        let cs = self
+                            .endpoint
+                            .fast_path_demux_lookup(slot.fdir_mark, slot.rss_hash, key);
+                        (key, cs)
+                    };
+                    if let Some(core_slot) = core_slot_opt {
+                        // Stage 1 (`i + 1`): 1-ahead FDIR or single-hash SW demux +
+                        // `HotFastPathConn` / `core_to_native` prefetch.
+                        if i + 1 < received {
+                            let next = slots[i + 1];
+                            if next.fdir_mark != 0 {
+                                let next_slot = next.fdir_mark - 1;
+                                self.endpoint.fast_path_prefetch_hot(next_slot);
+                                if let Some(meta) = self
+                                    .fast_path
+                                    .as_ref()
+                                    .unwrap()
+                                    .core_to_native
+                                    .get(next_slot as usize)
+                                {
+                                    prefetch_t0(meta);
+                                }
+                            } else if !next.data.is_null()
+                                && next.len >= (FAST_PATH_ETH_IPV4_LEN + 20) as u16
+                            {
+                                #[allow(unsafe_code)]
+                                // SAFETY: `receive_rx_burst` guarantees `next.data` has `next.len >= 54` initialized bytes.
+                                let nh = unsafe {
+                                    core::slice::from_raw_parts(
+                                        next.data,
+                                        FAST_PATH_ETH_IPV4_LEN + 4,
+                                    )
+                                };
+                                let next_key = FastPathDemuxKey {
+                                    peer_ipv4_be: u32::from_ne_bytes(
+                                        nh[26..30].try_into().unwrap(),
+                                    ),
+                                    wire_ports: u32::from_be_bytes(
+                                        nh[34..38].try_into().unwrap(),
+                                    )
+                                    .rotate_left(16),
+                                };
+                                let next_cs = self.endpoint.fast_path_demux_lookup_sw(next_key);
+                                staged_idx = i + 1;
+                                staged_key = next_key;
+                                staged_core_slot = next_cs;
+                                if let Some(cs) = next_cs {
+                                    self.endpoint.fast_path_prefetch_hot(cs);
+                                    if let Some(meta) = self
+                                        .fast_path
+                                        .as_ref()
+                                        .unwrap()
+                                        .core_to_native
+                                        .get(cs as usize)
+                                    {
+                                        prefetch_t0(meta);
+                                    }
+                                }
+                            }
+                        }
+
                         rx_classified = true;
-                        let core_meta = self.fast_path.as_ref().unwrap().core_to_native[core_slot as usize];
+                        let core_meta =
+                            self.fast_path.as_ref().unwrap().core_to_native[core_slot as usize];
                         if !core_meta.active {
                             core::hint::cold_path();
                             self.fast_path.as_deref_mut().unwrap().stats.rx_slot_fallback += 1;
@@ -4707,25 +4853,35 @@ impl<P: PacketIo> Network<P> {
                             let queue_full = {
                                 let fp = self.fast_path.as_ref().unwrap();
                                 fp.pending_fast_rx_count != 0
-                                    && fp.conn_pending_rx_segs(conn_slot) >= usize::from(FAST_PATH_MAX_PIPE_FLIGHT)
+                                    && fp.conn_pending_rx_segs(conn_slot)
+                                        >= usize::from(FAST_PATH_MAX_PIPE_FLIGHT)
                             };
                             if queue_full {
                                 core::hint::cold_path();
-                                self.fast_path.as_deref_mut().unwrap().stats.rx_fallbacks
-                                    [FastPathRxFallbackReason::RxQueueDepthLimit.index()] += 1;
-                                if !self.sync_conn_fast_state_to_cold_with_reason(
+                                let skip = match self.handle_rx_fast_fallback_cold(
                                     core_slot,
+                                    FastPathRxFallbackReason::RxQueueDepthLimit,
                                     now,
-                                    FastPathExitReason::RxFallback,
-                                )? && self.fast_path_state_unsynced(core_slot)
-                                {
-                                    *receive_work += 1;
-                                    report.received += 1;
+                                ) {
+                                    Ok(skip) => skip,
+                                    Err(err) => return (i, Err(err)),
+                                };
+                                if skip {
+                                    staged_idx = usize::MAX;
+                                    empty_reader_slot =
+                                        self.empty_reader.map_or(usize::MAX, |id| id.slot);
                                     i += 1;
                                     continue;
                                 }
                             } else {
-                                match self.endpoint.fast_path_rx_accept_pipelined(core_slot, now_us, key, l2l3.tcp_bytes) {
+                                let fast_accepted = match self
+                                    .endpoint
+                                    .fast_path_rx_accept_pipelined(
+                                        core_slot,
+                                        now_us,
+                                        key,
+                                        l2l3.tcp_bytes,
+                                    ) {
                                     FastPathPipeRxOutcome::FastData {
                                         slot: accepted_slot,
                                         payload_offset,
@@ -4736,58 +4892,13 @@ impl<P: PacketIo> Network<P> {
                                         need_immediate_ack,
                                         ..
                                     } => {
-                                        let frame_payload_off = FAST_PATH_ETH_IPV4_LEN + usize::from(payload_offset);
-                                        debug_assert!(frame_payload_off + usize::from(payload_len) <= usize::from(slot.len));
-                                        self.retire_fast_path_acked(
-                                            conn_slot,
-                                            accepted_slot,
+                                        debug_assert_eq!(accepted_slot, core_slot);
+                                        Some((
                                             acked_to,
                                             acked_bytes,
                                             in_flight_segs,
-                                        );
-                                        if self.fast_path.as_ref().unwrap().fast_rx_slots[conn_slot].is_active() {
-                                            core::hint::cold_path();
-                                            self.move_active_fast_rx_to_pending(conn_slot)?;
-                                        }
-                                        {
-                                            let fp = self.fast_path.as_deref_mut().unwrap();
-                                            if fp.delack_ring.live_count() != 0 {
-                                                fp.clear_delack_slot(accepted_slot);
-                                            }
-                                            fp.fast_rx_slots[conn_slot] = FastRxSlot {
-                                                payload_ptr: slot.data.wrapping_add(frame_payload_off),
-                                                generation: core_meta.generation,
-                                                slot_token: slot.slot_token,
-                                                payload_len,
-                                                frame_payload_off: frame_payload_off as u16,
-                                            };
-                                            fp.active_fast_rx_live += 1;
-                                            let existing_bidx = fp.native_to_core[conn_slot].burst_idx;
-                                            let bidx = if existing_bidx == u8::MAX {
-                                                let b = fp.active_fast_rx_count;
-                                                fp.active_fast_rx[b] = ActiveFastRx {
-                                                    conn_slot: conn_slot as u32,
-                                                    core_slot: accepted_slot,
-                                                };
-                                                fp.native_to_core[conn_slot].burst_idx = b as u8;
-                                                fp.active_fast_rx_count = b + 1;
-                                                b
-                                            } else {
-                                                usize::from(existing_bidx)
-                                            };
-                                            if need_immediate_ack {
-                                                fp.burst_immediate_ack_mask |= 1u64 << bidx;
-                                            }
-                                        }
-                                        if let Some(conn) = self.connections[conn_slot].value.as_mut() {
-                                            conn.pending_events |= READABLE;
-                                            self.ready.push(conn_slot);
-                                        }
-                                        self.clear_empty_reader_slot(conn_slot);
-                                        *receive_work += 1;
-                                        report.received += 1;
-                                        i += 1;
-                                        continue;
+                                            Some((payload_offset, payload_len, need_immediate_ack)),
+                                        ))
                                     }
                                     FastPathPipeRxOutcome::FastPureAck {
                                         slot: accepted_slot,
@@ -4796,41 +4907,92 @@ impl<P: PacketIo> Network<P> {
                                         in_flight_segs,
                                         ..
                                     } => {
-                                        self.retire_fast_path_acked(
-                                            conn_slot,
-                                            accepted_slot,
-                                            acked_to,
-                                            acked_bytes,
-                                            in_flight_segs,
-                                        );
-                                        *receive_work += 1;
-                                        report.received += 1;
-                                        i += 1;
-                                        continue;
+                                        debug_assert_eq!(accepted_slot, core_slot);
+                                        Some((acked_to, acked_bytes, in_flight_segs, None))
                                     }
                                     FastPathPipeRxOutcome::SlowPath(reason) => {
                                         core::hint::cold_path();
-                                        let needs_sync = reason != FastPathRxFallbackReason::SlotNotFast
-                                            || self.fast_path_state_unsynced(core_slot)
-                                            || self.fast_path.as_ref().is_some_and(|r| {
-                                                r.is_handoff_pending(core_slot)
-                                                    || r.conn_has_unsent_tx(core_slot)
-                                            });
-                                        if needs_sync {
-                                            self.fast_path.as_deref_mut().unwrap().stats.rx_fallbacks[reason.index()] += 1;
-                                            if !self.sync_conn_fast_state_to_cold_with_reason(
+                                        let skip = match self
+                                            .handle_rx_fast_fallback_cold(core_slot, reason, now)
+                                        {
+                                            Ok(skip) => skip,
+                                            Err(err) => return (i, Err(err)),
+                                        };
+                                        if skip {
+                                            staged_idx = usize::MAX;
+                                            empty_reader_slot =
+                                                self.empty_reader.map_or(usize::MAX, |id| id.slot);
+                                            i += 1;
+                                            continue;
+                                        }
+                                        None
+                                    }
+                                };
+                                if let Some((acked_to, acked_bytes, in_flight_segs, data_fields)) =
+                                    fast_accepted
+                                {
+                                    let wake_writer = if acked_bytes != 0 {
+                                        let fp = self.fast_path.as_deref_mut().unwrap();
+                                        let fifo = &mut fp.conn_tx_fifo[core_slot as usize];
+                                        if let Some(ring) = fp.retx_ring.as_mut() {
+                                            ring.retire_conn_acked(
+                                                fifo,
+                                                acked_to,
+                                                in_flight_segs,
+                                            );
+                                        }
+                                        if fp.chunk_retx.live_count() != 0 {
+                                            core::hint::cold_path();
+                                            fp.retire_conn_chunk_acked(
                                                 core_slot,
-                                                now,
-                                                FastPathExitReason::RxFallback,
-                                            )? && self.fast_path_state_unsynced(core_slot)
-                                            {
-                                                *receive_work += 1;
-                                                report.received += 1;
-                                                i += 1;
-                                                continue;
-                                            }
+                                                acked_to,
+                                                in_flight_segs,
+                                            );
+                                        }
+                                        fp.write_waiting_live != 0
+                                    } else {
+                                        false
+                                    };
+                                    if wake_writer {
+                                        core::hint::cold_path();
+                                        self.on_fast_path_ack_write_waiting(conn_slot, core_slot);
+                                    }
+                                    if let Some((payload_offset, payload_len, need_immediate_ack)) =
+                                        data_fields
+                                    {
+                                        if self
+                                            .fast_path
+                                            .as_ref()
+                                            .unwrap()
+                                            .fast_rx_slots[conn_slot]
+                                            .is_active()
+                                            && let Err(err) =
+                                                self.move_active_fast_rx_to_pending(conn_slot)
+                                        {
+                                            return (i, Err(err));
+                                        }
+                                        Self::write_active_fast_rx_slot(
+                                            self.fast_path.as_deref_mut().unwrap(),
+                                            conn_slot,
+                                            core_slot,
+                                            core_meta.generation,
+                                            slot,
+                                            payload_offset,
+                                            payload_len,
+                                            need_immediate_ack,
+                                        );
+                                        if let Some(conn) = self.connections[conn_slot].value.as_mut()
+                                        {
+                                            conn.pending_events |= READABLE;
+                                            self.ready.push(conn_slot);
+                                        }
+                                        if empty_reader_slot == conn_slot {
+                                            empty_reader_slot = usize::MAX;
+                                            self.empty_reader = None;
                                         }
                                     }
+                                    i += 1;
+                                    continue;
                                 }
                             }
                         }
@@ -4839,15 +5001,18 @@ impl<P: PacketIo> Network<P> {
             }
 
             core::hint::cold_path();
+            staged_idx = usize::MAX;
             if !rx_classified {
                 self.fast_path.as_deref_mut().unwrap().stats.rx_native_non_fast += 1;
             }
-            let consumed = self.drive_fast_path_slow_from_burst_inner(slots, i, now)?;
-            *receive_work += consumed;
-            report.received += consumed;
+            let consumed = match self.drive_fast_path_slow_from_burst_inner(slots, i, now) {
+                Ok(consumed) => consumed,
+                Err(err) => return (i, Err(err)),
+            };
+            empty_reader_slot = self.empty_reader.map_or(usize::MAX, |id| id.slot);
             i += consumed;
         }
-        Ok(())
+        (i, Ok(()))
     }
 
     /// Out-of-line slow/bulk RX fallback: tries consecutive same-flow batching
@@ -6923,9 +7088,10 @@ impl<P: PacketIo> Network<P> {
         let slots = self.rx_burst_slots.take().unwrap();
 
         let result: Result<()> = (|| {
-            let core_res =
-                self.drive_rx_burst_core(&slots[..received], now, now_us, receive_work, report);
+            let (processed, core_res) = self.drive_rx_burst_core(&slots[..received], now, now_us);
             self.rx_burst_slots = Some(slots);
+            *receive_work += processed;
+            report.received += processed;
             core_res?;
 
             // All slots[..received] have been processed: clear `in_rx_burst_loop`
@@ -13845,6 +14011,288 @@ mod tests {
             h.server.drive(rx_subus + 45_000_500, BUDGET).unwrap();
             h.client.drive(rx_subus + 45_000_500, BUDGET).unwrap();
             assert_eq!(h.client.transport_info(h.c).unwrap().unacked, 0);
+        }
+    }
+
+    #[test]
+    fn rx_burst_single_hash_stale_stage_invalidation_and_mixed_burst_parity() {
+        // Part A: Full `RX_BURST_MAX = 64` non-FDIR (`fdir_mark == 0`) mixed burst combining
+        // FastData, mid-burst RST closing a graduated flow followed immediately by a packet with
+        // the closed flow's exact 4-tuple (proves `staged_idx = usize::MAX` invalidation), ARP,
+        // `SlotNotFast` cold flow (`T0-1` noise suppression), `FastPureAck`, and back-to-back
+        // same-flow `FastData` (`slot_busy` -> `move_active_fast_rx_to_pending`).
+        {
+            let mut h = FastPathHarness::builder().connect(false).port(7085).build_with(
+                |cfg| {
+                    cfg.tcp.max_connections = 128;
+                    cfg.tcp.connection.delayed_ack_us = 0;
+                    cfg.tcp.connection.adaptive_ack = false;
+                },
+                |cfg| {
+                    cfg.tcp.max_connections = 128;
+                    cfg.tcp.connection.delayed_ack_us = 10_000;
+                    cfg.tcp.connection.adaptive_ack = false;
+                },
+            );
+            let pairs = h.connect_n(5, true);
+            let ((c0, s0), (c1, s1), (c2, s2), (c3, s3), (c4, s4)) =
+                (pairs[0], pairs[1], pairs[2], pairs[3], pairs[4]);
+            let s1_core = h.server.connections[s1.slot()].value.as_ref().unwrap().core.index() as u32;
+            let s3_core = h.server.connections[s3.slot()].value.as_ref().unwrap().core.index() as u32;
+            let s4_core = h.server.connections[s4.slot()].value.as_ref().unwrap().core.index() as u32;
+
+            // Demote `s4` to cold so it arrives as `SlotNotFast` inside the mixed burst.
+            assert!(
+                h.server
+                    .sync_conn_fast_state_to_cold_with_reason(
+                        s4_core,
+                        h.now,
+                        FastPathExitReason::ApiControl,
+                    )
+                    .unwrap()
+            );
+            assert!(!h.server.endpoint.fast_path_slot_hot(s4_core).unwrap().fast_ok());
+
+            // Arm a single in-flight reply on `s3` and capture `c3`'s pure-ACK frame for the burst.
+            let now = h.tick(500);
+            h.server.write_turn(s3, b"s3-reply", true, || now).unwrap();
+            assert!(h.server.endpoint.fast_path_slot_hot(s3_core).unwrap().has_flight());
+            h.client.drive(now, BUDGET).unwrap();
+            assert_eq!(read_all_len(&mut h.client, c3), b"s3-reply");
+            let s3_pure_ack: Vec<u8> = h.to_server.borrow_mut().pop_front().unwrap();
+            assert!(h.to_server.borrow().is_empty());
+
+            // Capture a valid data packet on `c1` BEFORE aborting `c1`, then abort `c1` to get RST.
+            let now = h.tick(100);
+            h.client.write_turn(c1, b"stale-after-rst", true, || now).unwrap();
+            let c1_post_rst_pkt = h.to_server.borrow_mut().pop_front().unwrap();
+            h.client.abort(c1).unwrap();
+            h.client.drive(now, BUDGET).unwrap();
+            let c1_rst_pkt = h.to_server.borrow_mut().pop_front().unwrap();
+            assert!(h.to_server.borrow().is_empty());
+
+            // Build exact `RX_BURST_MAX = 64` mixed burst frames in order.
+            let mut burst_frames: Vec<Vec<u8>> = Vec::with_capacity(RX_BURST_MAX);
+            let mut exp_s0 = Vec::new();
+            let mut exp_s2 = Vec::new();
+            let mut exp_s3 = Vec::new();
+            let mut exp_s4 = Vec::new();
+
+            // Slot 0: fast data on `s0` (Stage 1 pre-hashes slot 1 `c1_rst_pkt` -> `Some(s1_core)`).
+            h.client.write_turn(c0, b"lead0", true, || now).unwrap();
+            exp_s0.extend_from_slice(b"lead0");
+            burst_frames.push(h.to_server.borrow_mut().pop_front().unwrap());
+
+            // Slot 1: `RST` on `s1` (Stage 1 pre-hashes slot 2 `c1_post_rst_pkt` -> `Some(s1_core)`,
+            // then `SlowPath` resets `staged_idx = usize::MAX` and closes `s1`).
+            burst_frames.push(c1_rst_pkt);
+
+            // Slot 2: packet with `s1`'s exact 4-tuple immediately after `RST` in the SAME burst.
+            burst_frames.push(c1_post_rst_pkt);
+
+            // Slot 3: non-IPv4 ARP frame (hits `!rx_classified` slow path).
+            let mut arp = vec![0u8; 60];
+            arp[0..6].copy_from_slice(&[0xff; 6]);
+            arp[6..12].copy_from_slice(&CLIENT_MAC);
+            arp[12..14].copy_from_slice(&[0x08, 0x06]);
+            burst_frames.push(arp);
+
+            // Slot 4: cold flow `s4` data (`SlotNotFast`, T0-1 suppresses noise).
+            h.client.write_turn(c4, b"cold4", true, || now).unwrap();
+            exp_s4.extend_from_slice(b"cold4");
+            burst_frames.push(h.to_server.borrow_mut().pop_front().unwrap());
+
+            // Slot 5: `FastPureAck` on `s3` retiring `s3-reply`.
+            burst_frames.push(s3_pure_ack);
+
+            // Slots 6..64: 58 fast data packets interleaved across `s0`, `s2`, `s3`
+            // (including back-to-back frames on `s2`/`s3` hitting `slot_busy`).
+            let targets = [(c0, 0usize), (c2, 2), (c2, 2), (c3, 3), (c3, 3)];
+            for k in 0..(RX_BURST_MAX - burst_frames.len()) {
+                let (cid, which) = targets[k % targets.len()];
+                let msg = format!("m{k:02}");
+                h.client.write_turn(cid, msg.as_bytes(), true, || now).unwrap();
+                match which {
+                    0 => exp_s0.extend_from_slice(msg.as_bytes()),
+                    2 => exp_s2.extend_from_slice(msg.as_bytes()),
+                    3 => exp_s3.extend_from_slice(msg.as_bytes()),
+                    _ => unreachable!(),
+                }
+                burst_frames.push(h.to_server.borrow_mut().pop_front().unwrap());
+            }
+            assert_eq!(burst_frames.len(), RX_BURST_MAX);
+            h.to_server.borrow_mut().extend(burst_frames);
+
+            let snf0 = h.server.fast_path_stats().rx_fallback_count(FastPathRxFallbackReason::SlotNotFast);
+            let b0 = h.server_stats.rx_burst_calls.get();
+            let now = h.tick(200);
+            let rep = h.server.drive(now, WorkBudget::new(RX_BURST_MAX, 128, 128, 128)).unwrap();
+            assert_eq!(h.server_stats.rx_burst_calls.get(), b0 + 1);
+            assert_eq!(rep.received, RX_BURST_MAX);
+            assert!(!h.server.endpoint.fast_path_slot_hot(s1_core).unwrap().fast_ok());
+            assert!(!h.server.endpoint.fast_path_slot_hot(s3_core).unwrap().has_flight());
+            assert_eq!(
+                h.server.fast_path_stats().rx_fallback_count(FastPathRxFallbackReason::SlotNotFast),
+                snf0,
+                "T0-1 must suppress SlotNotFast noise on already-cold s4",
+            );
+            assert_eq!(read_all_len(&mut h.server, s0), exp_s0);
+            assert_eq!(read_all_len(&mut h.server, s2), exp_s2);
+            assert_eq!(read_all_len(&mut h.server, s3), exp_s3);
+            assert_eq!(read_all_len(&mut h.server, s4), exp_s4);
+        }
+
+        // Part B: Mid-burst pure-ACK graduation immediately followed by data for the newly
+        // graduated flow in the SAME burst (also exercises SW L4 checksum path `l4_good = false`).
+        for sw_l4 in [false, true] {
+            let mut builder = FastPathHarness::builder().connect(false).port(7086 + u16::from(sw_l4));
+            if sw_l4 {
+                builder = builder.server_af_packet_sw();
+            }
+            let mut h = builder.build_with(
+                |cfg| {
+                    cfg.tcp.max_connections = 8;
+                    cfg.tcp.connection.delayed_ack_us = 0;
+                    cfg.tcp.connection.adaptive_ack = false;
+                },
+                |cfg| {
+                    cfg.tcp.max_connections = 8;
+                    cfg.tcp.connection.delayed_ack_us = 10_000;
+                    cfg.tcp.connection.adaptive_ack = false;
+                },
+            );
+            let pairs = h.connect_n(2, true);
+            let ((c0, s0), (c1, s1)) = (pairs[0], pairs[1]);
+            let s0_core = h.server.connections[s0.slot()].value.as_ref().unwrap().core.index() as u32;
+            let s1_core = h.server.connections[s1.slot()].value.as_ref().unwrap().core.index() as u32;
+            assert!(h.server.endpoint.fast_path_slot_hot(s0_core).unwrap().fast_ok());
+
+            // Send a reply on `s1`, then demote `s1` to cold (`!fast_ok()`) so `c1`'s pure ACK
+            // hits `SlotNotFast` and re-graduates `s1` back onto `FAST_PATH_OK` mid-burst.
+            let now = h.tick(500);
+            h.server.write_turn(s1, b"cold-rep", true, || now).unwrap();
+            assert!(
+                h.server
+                    .sync_conn_fast_state_to_cold_with_reason(
+                        s1_core,
+                        now,
+                        FastPathExitReason::ApiControl,
+                    )
+                    .unwrap()
+            );
+            assert!(!h.server.endpoint.fast_path_slot_hot(s1_core).unwrap().fast_ok());
+            h.client.drive(now, BUDGET).unwrap();
+            assert_eq!(read_all_len(&mut h.client, c1), b"cold-rep");
+            let c1_pure_ack = h.to_server.borrow_mut().pop_front().unwrap();
+            // Client sends a follow-up data frame for `s1` and two fast frames for `s0`.
+            h.client.write_turn(c1, b"post-grad-fast", true, || now).unwrap();
+            let c1_data = h.to_server.borrow_mut().pop_front().unwrap();
+            h.client.write_turn(c0, b"lead0", true, || now).unwrap();
+            let c0_data_0 = h.to_server.borrow_mut().pop_front().unwrap();
+            h.client.write_turn(c0, b"lead1", true, || now).unwrap();
+            let c0_data_1 = h.to_server.borrow_mut().pop_front().unwrap();
+            assert!(h.to_server.borrow().is_empty());
+
+            // Queue `[c0_data_0 (fast), c1_pure_ack (SlotNotFast -> re-graduates s1 mid-burst),
+            // c0_data_1 (fast -> fresh lookup after staged_idx invalidation), c1_data (hits fast path!)]`.
+            h.to_server.borrow_mut().extend([c0_data_0, c1_pure_ack, c0_data_1, c1_data]);
+            let now = h.tick(200);
+            let rep = h.server.drive(now, BUDGET).unwrap();
+            assert_eq!(rep.received, 4);
+            assert!(
+                h.server.endpoint.fast_path_slot_hot(s1_core).unwrap().fast_ok(),
+                "s1 must graduate mid-burst on pure ACK (sw_l4={sw_l4})",
+            );
+            assert_eq!(
+                h.server.fast_path.as_ref().unwrap().active_fast_rx_live,
+                2,
+                "both c0 and newly graduated s1 must land on active fast RX slots (sw_l4={sw_l4})",
+            );
+            assert_eq!(read_all_len(&mut h.server, s0), b"lead0lead1");
+            assert_eq!(read_all_len(&mut h.server, s1), b"post-grad-fast");
+        }
+
+        // Part C: Hoisted `empty_reader` invalidation + exact `receive_work` / `report.received`
+        // parity on mid-burst backend error inside `drive_rx_burst_core`.
+        {
+            let mut h = FastPathHarness::builder().connect(false).port(7088).build_with(
+                |cfg| {
+                    cfg.tcp.max_connections = 8;
+                    cfg.tcp.connection.delayed_ack_us = 0;
+                    cfg.tcp.connection.adaptive_ack = false;
+                },
+                |cfg| {
+                    cfg.tcp.max_connections = 8;
+                    cfg.tcp.connection.delayed_ack_us = 10_000;
+                    cfg.tcp.connection.adaptive_ack = false;
+                },
+            );
+            let pairs = h.connect_n(2, true);
+            let ((c0, s0), (c1, s1)) = (pairs[0], pairs[1]);
+
+            // Prime `empty_reader` on `s0` via the cold `try_read` path, then re-graduate `s0`
+            // on the exact same clock so `empty_reader == Some(s0)` enters `drive_rx_burst_core`.
+            let s0_core = h.server.connections[s0.slot()].value.as_ref().unwrap().core;
+            let s0_slot = s0_core.index() as u32;
+            let same_now = h.now;
+            assert!(
+                h.server
+                    .sync_conn_fast_state_to_cold_with_reason(
+                        s0_slot,
+                        same_now,
+                        FastPathExitReason::ApiControl,
+                    )
+                    .unwrap()
+            );
+            let mut scratch = [0u8; 16];
+            for _ in 0..2 {
+                assert!(matches!(
+                    h.server.try_read(s0, &mut scratch),
+                    Err(Error::WouldBlock(BlockReason::Receive))
+                ));
+                if h.server.empty_reader == Some(s0) {
+                    break;
+                }
+            }
+            assert_eq!(h.server.empty_reader, Some(s0));
+            h.server.maybe_graduate_fast_path(s0_core);
+            assert!(h.server.endpoint.fast_path_slot_hot(s0_slot).unwrap().fast_ok());
+            assert_eq!(h.server.empty_reader, Some(s0));
+
+            // FastData only on `s1` inside `drive_rx_burst_fast_path` must NOT clear `empty_reader` for `s0`.
+            h.client.write_turn(c1, b"only-s1", true, || same_now).unwrap();
+            let (mut rw1, mut rep1) = (0usize, DriveReport::default());
+            h.server.drive_rx_burst_fast_path(same_now, 64, 64, &mut rw1, &mut rep1).unwrap();
+            assert_eq!((rw1, rep1.received), (1, 1));
+            assert_eq!(h.server.empty_reader, Some(s0));
+            assert_eq!(read_all_len(&mut h.server, s1), b"only-s1");
+
+            // Multi-packet burst hitting `s1` then `s0` inside `drive_rx_burst_fast_path` MUST clear `empty_reader` for `s0`.
+            h.client.write_turn(c1, b"m-s1", true, || same_now).unwrap();
+            h.client.write_turn(c0, b"m-s0", true, || same_now).unwrap();
+            let (mut rw2, mut rep2) = (0usize, DriveReport::default());
+            h.server.drive_rx_burst_fast_path(same_now, 64, 64, &mut rw2, &mut rep2).unwrap();
+            assert_eq!((rw2, rep2.received), (2, 2));
+            assert_eq!(h.server.empty_reader, None);
+            assert_eq!(read_all_len(&mut h.server, s0), b"m-s0");
+            assert_eq!(read_all_len(&mut h.server, s1), b"m-s1");
+
+            // Mid-burst backend error at slot index 2 (back-to-back >256B frames on `s1` force
+            // `promote_rx_slot(1)` inside `move_active_fast_rx_to_pending` -> injected failure):
+            // `receive_work` and `report.received` must both advance by exactly 2.
+            let big = [0x5Au8; 300];
+            let now = h.tick(100);
+            h.client.write_turn(c0, b"slot0-ok", true, || now).unwrap();
+            h.client.write_turn(c1, &big, true, || now).unwrap();
+            h.client.write_turn(c1, &big, true, || now).unwrap();
+            h.client.write_turn(c0, b"slot3-unreached", true, || now).unwrap();
+            assert_eq!(h.to_server.borrow().len(), 4);
+            h.server_stats.fail_promote_slot.set(Some(1));
+            let mut receive_work = 0usize;
+            let mut report = DriveReport::default();
+            let res = h.server.drive_rx_burst_fast_path(now, 64, 64, &mut receive_work, &mut report);
+            assert!(matches!(res, Err(Error::Backend(_))), "expected backend error, got {res:?}");
+            assert_eq!((receive_work, report.received), (2, 2));
         }
     }
 }
