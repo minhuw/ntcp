@@ -1033,17 +1033,17 @@ macro_rules! __delegate_packet_io_core {
         #[inline] fn rx_frames_outstanding(&self) -> ::core::option::Option<usize> { self.$field.rx_frames_outstanding() }
         fn transmit_packet(&mut self, packet: &$crate::TxPacket<'_>, request: $crate::TransmitRequest) -> ::core::result::Result<$crate::TxOutcome, $crate::TransmitError> { self.$field.transmit_packet(packet, request) }
         fn tx_chunk_source(&self) -> ::std::boxed::Box<dyn $crate::TxChunkSource> { self.$field.tx_chunk_source() }
-        #[inline] fn fast_path_burst_supported(&self) -> bool { self.$field.fast_path_burst_supported() }
-        #[inline] fn receive_rx_burst(&mut self, out: &mut [$crate::RxBurstSlot]) -> ::std::io::Result<usize> { self.$field.receive_rx_burst(out) }
-        #[inline] fn release_rx_burst(&mut self, count: usize) { self.$field.release_rx_burst(count) }
-        #[inline] fn promote_rx_slot(&mut self, slot_token: u32) -> ::std::io::Result<::core::option::Option<$crate::RxFrame>> { self.$field.promote_rx_slot(slot_token) }
+        #[inline(always)] fn fast_path_burst_supported(&self) -> bool { self.$field.fast_path_burst_supported() }
+        #[inline(always)] fn receive_rx_burst(&mut self, out: &mut [$crate::RxBurstSlot]) -> ::std::io::Result<usize> { self.$field.receive_rx_burst(out) }
+        #[inline(always)] fn release_rx_burst(&mut self, count: usize) { self.$field.release_rx_burst(count) }
+        #[inline(always)] fn promote_rx_slot(&mut self, slot_token: u32) -> ::std::io::Result<::core::option::Option<$crate::RxFrame>> { self.$field.promote_rx_slot(slot_token) }
         fn promote_rx_slot_with_metadata(&mut self, slot_token: u32) -> ::std::io::Result<::core::option::Option<($crate::RxFrame, $crate::ReceivedPacket)>> { self.$field.promote_rx_slot_with_metadata(slot_token) }
-        #[inline] fn transmit_fast_path_copy_staged(&mut self, header: &[u8], payload: &[u8], flags: $crate::FastPathTxFlags) -> ::core::result::Result<$crate::TxOutcome, $crate::TransmitError> { self.$field.transmit_fast_path_copy_staged(header, payload, flags) }
-        #[inline] fn fast_path_in_place_tx_supported(&self) -> bool { self.$field.fast_path_in_place_tx_supported() }
-        #[inline] fn transmit_fast_path_in_place_staged(&mut self, len: usize, flags: $crate::FastPathTxFlags, write: impl ::core::ops::FnOnce(&mut [u8])) -> ::core::result::Result<$crate::TxOutcome, $crate::TransmitError> { self.$field.transmit_fast_path_in_place_staged(len, flags, write) }
-        #[inline] fn flush_fast_path_staged(&mut self) -> ::std::io::Result<usize> { self.$field.flush_fast_path_staged() }
-        #[inline] fn rx_next_batch_hint(&mut self, max: usize) -> ::core::option::Option<usize> { self.$field.rx_next_batch_hint(max) }
-        #[inline] fn rx_frame_truesize(&self) -> ::core::option::Option<u32> { self.$field.rx_frame_truesize() }
+        #[inline(always)] fn transmit_fast_path_copy_staged(&mut self, header: &[u8], payload: &[u8], flags: $crate::FastPathTxFlags) -> ::core::result::Result<$crate::TxOutcome, $crate::TransmitError> { self.$field.transmit_fast_path_copy_staged(header, payload, flags) }
+        #[inline(always)] fn fast_path_in_place_tx_supported(&self) -> bool { self.$field.fast_path_in_place_tx_supported() }
+        #[inline(always)] fn transmit_fast_path_in_place_staged(&mut self, len: usize, flags: $crate::FastPathTxFlags, write: impl ::core::ops::FnOnce(&mut [u8])) -> ::core::result::Result<$crate::TxOutcome, $crate::TransmitError> { self.$field.transmit_fast_path_in_place_staged(len, flags, write) }
+        #[inline(always)] fn flush_fast_path_staged(&mut self) -> ::std::io::Result<usize> { self.$field.flush_fast_path_staged() }
+        #[inline(always)] fn rx_next_batch_hint(&mut self, max: usize) -> ::core::option::Option<usize> { self.$field.rx_next_batch_hint(max) }
+        #[inline(always)] fn rx_frame_truesize(&self) -> ::core::option::Option<u32> { self.$field.rx_frame_truesize() }
     };
 }
 
