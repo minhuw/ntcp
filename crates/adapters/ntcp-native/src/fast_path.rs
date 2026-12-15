@@ -96,8 +96,127 @@ fn write_eth_ipv4_hdr(
     emit_tx_eth_ipv4_34b_with_csum(prefix, ipv4_dst_be, ip_total_len, ipv4_csum_offload, l2l3);
 }
 
+#[cold]
+#[inline(never)]
+fn in_place_tx_bounds_mismatch_cold() -> ! {
+    panic!("fast-path in-place TX slice bounds mismatch")
+}
+
+/// Write Eth+IPv4 (34B) + TCP (`tcp_len` in `{20, 32}`) + `payload` directly into an
+/// in-place TX slot `dst` of exact length `total_len == 34 + tcp_len + payload.len()`.
+///
+/// # Safety
+/// Caller must guarantee `tcp_len == 20 || tcp_len == 32` and
+/// `total_len == 34 + tcp_len + payload.len()`.
 #[inline(always)]
+#[allow(clippy::too_many_arguments, unsafe_code)]
+unsafe fn write_fast_path_in_place_frame(
+    dst: &mut [u8],
+    total_len: usize,
+    prefix: &EgressPrefix,
+    ipv4_dst_be: u32,
+    ip_total_len: u16,
+    ipv4_csum_offload: bool,
+    tcp_hdr_full: &[u8; 32],
+    tcp_len: usize,
+    payload: &[u8],
+) {
+    if dst.len() != total_len {
+        core::hint::cold_path();
+        in_place_tx_bounds_mismatch_cold();
+    }
+    let dst_ptr = dst.as_mut_ptr();
+    // SAFETY: Caller guarantees `tcp_len` is 20 or 32 and `total_len == 34 + tcp_len + payload.len()`.
+    // Checked above that `dst.len() == total_len`. `dst` is uniquely borrowed (`&mut [u8]`),
+    // so it cannot overlap `prefix`, `tcp_hdr_full`, or `payload`.
+    unsafe {
+        let l2l3 = &mut *(dst_ptr.cast::<[u8; FAST_PATH_ETH_IPV4_LEN]>());
+        emit_tx_eth_ipv4_34b_with_csum(prefix, ipv4_dst_be, ip_total_len, ipv4_csum_offload, l2l3);
+        let tdst = dst_ptr.add(FAST_PATH_ETH_IPV4_LEN);
+        if tcp_len == 32 {
+            core::ptr::copy_nonoverlapping(tcp_hdr_full.as_ptr(), tdst, 32);
+        } else {
+            core::ptr::copy_nonoverlapping(tcp_hdr_full.as_ptr(), tdst, 20);
+        }
+        let plen = payload.len();
+        if plen != 0 {
+            let d = tdst.add(tcp_len);
+            let s = payload.as_ptr();
+            if plen.wrapping_sub(8) <= 120 {
+                if plen >= 64 {
+                    core::ptr::copy_nonoverlapping(s, d, 64);
+                    core::ptr::copy_nonoverlapping(s.add(plen - 64), d.add(plen - 64), 64);
+                } else if plen >= 32 {
+                    core::ptr::copy_nonoverlapping(s, d, 32);
+                    core::ptr::copy_nonoverlapping(s.add(plen - 32), d.add(plen - 32), 32);
+                } else if plen >= 16 {
+                    core::ptr::copy_nonoverlapping(s, d, 16);
+                    core::ptr::copy_nonoverlapping(s.add(plen - 16), d.add(plen - 16), 16);
+                } else {
+                    core::ptr::copy_nonoverlapping(s, d, 8);
+                    core::ptr::copy_nonoverlapping(s.add(plen - 8), d.add(plen - 8), 8);
+                }
+            } else {
+                core::ptr::copy_nonoverlapping(s, d, plen);
+            }
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
+fn transmit_fast_path_in_place_unsupported_cold<P: PacketIo>(
+    io: &mut P,
+    tx_ipv4_offload: &mut bool,
+    prefix: &EgressPrefix,
+    ipv4_dst_be: u32,
+    ip_total_len: u16,
+    frame_hdr: &mut [u8; FAST_PATH_ETH_IPV4_LEN + 32],
+    hdr_len: usize,
+    payload: &[u8],
+    ipv4_csum_offload: bool,
+    tcp_csum_offload: bool,
+) -> core::result::Result<TxOutcome, TransmitError> {
+    let flags = |ipv4_checksum_offload| FastPathTxFlags {
+        ipv4_checksum_offload,
+        tcp_checksum_offload: tcp_csum_offload,
+    };
+    // Fallback #1: preserve hardware IPv4 checksum offload when in-place
+    // declined this specific frame (e.g., exceeds inline WQE limit).
+    write_eth_ipv4_hdr(frame_hdr, prefix, ipv4_dst_be, ip_total_len, ipv4_csum_offload);
+    let mut result = io.transmit_fast_path_copy_staged(
+        &frame_hdr[..hdr_len],
+        payload,
+        flags(ipv4_csum_offload),
+    );
+    // Fallback #2: latch IPv4 offload off, fill SW IPv4 checksum, retry.
+    if matches!(result, Err(TransmitError::Unsupported)) && ipv4_csum_offload {
+        *tx_ipv4_offload = false;
+        write_eth_ipv4_hdr(frame_hdr, prefix, ipv4_dst_be, ip_total_len, false);
+        let hdr_slice = &frame_hdr[..hdr_len];
+        let total_len = hdr_len + payload.len();
+        result = io.transmit_fast_path_in_place_staged(
+            total_len,
+            flags(false),
+            #[inline(always)]
+            move |dst| {
+                debug_assert_eq!(dst.len(), total_len);
+                dst[..hdr_len].copy_from_slice(hdr_slice);
+                if !payload.is_empty() {
+                    copy_small_slice(&mut dst[hdr_len..total_len], payload);
+                }
+            },
+        );
+        if matches!(result, Err(TransmitError::Unsupported)) {
+            result = io.transmit_fast_path_copy_staged(hdr_slice, payload, flags(false));
+        }
+    }
+    result
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments, unsafe_code)]
 fn transmit_fast_path_frame_staged<P: PacketIo>(
     io: &mut P,
     tx_ipv4_offload: &mut bool,
@@ -121,56 +240,49 @@ fn transmit_fast_path_frame_staged<P: PacketIo>(
     };
 
     if io.fast_path_in_place_tx_supported() {
+        if tcp_len != 32 && tcp_len != 20 {
+            core::hint::cold_path();
+            in_place_tx_bounds_mismatch_cold();
+        }
         let total_len = hdr_len + payload.len();
         let tcp_hdr_full: &[u8; 32] = (&frame_hdr[FAST_PATH_ETH_IPV4_LEN..])
             .try_into()
             .expect("exact 32 B TCP header region");
-        let mut result = io.transmit_fast_path_in_place_staged(
+        let result = io.transmit_fast_path_in_place_staged(
             total_len,
             flags(ipv4_csum_offload),
-            |dst| {
-                debug_assert_eq!(dst.len(), total_len);
-                write_eth_ipv4_hdr(dst, prefix, ipv4_dst_be, ip_total_len, ipv4_csum_offload);
-                if tcp_len == 32 {
-                    dst[FAST_PATH_ETH_IPV4_LEN..FAST_PATH_ETH_IPV4_LEN + 32]
-                        .copy_from_slice(tcp_hdr_full);
-                } else if tcp_len == 20 {
-                    dst[FAST_PATH_ETH_IPV4_LEN..FAST_PATH_ETH_IPV4_LEN + 20]
-                        .copy_from_slice(&tcp_hdr_full[..20]);
-                } else {
-                    dst[FAST_PATH_ETH_IPV4_LEN..hdr_len].copy_from_slice(&tcp_hdr_full[..tcp_len]);
-                }
-                if !payload.is_empty() {
-                    copy_small_slice(&mut dst[hdr_len..total_len], payload);
+            #[inline(always)]
+            move |dst| {
+                // SAFETY: `tcp_len` is 20 or 32 (checked above) and `total_len == 34 + tcp_len + payload.len()`.
+                unsafe {
+                    write_fast_path_in_place_frame(
+                        dst,
+                        total_len,
+                        prefix,
+                        ipv4_dst_be,
+                        ip_total_len,
+                        ipv4_csum_offload,
+                        tcp_hdr_full,
+                        tcp_len,
+                        payload,
+                    );
                 }
             },
         );
         if matches!(result, Err(TransmitError::Unsupported)) {
             core::hint::cold_path();
-            // Fallback #1: preserve hardware IPv4 checksum offload when in-place
-            // declined this specific frame (e.g., exceeds inline WQE limit).
-            write_eth_ipv4_hdr(frame_hdr, prefix, ipv4_dst_be, ip_total_len, ipv4_csum_offload);
-            result = io.transmit_fast_path_copy_staged(
-                &frame_hdr[..hdr_len],
+            return transmit_fast_path_in_place_unsupported_cold(
+                io,
+                tx_ipv4_offload,
+                prefix,
+                ipv4_dst_be,
+                ip_total_len,
+                frame_hdr,
+                hdr_len,
                 payload,
-                flags(ipv4_csum_offload),
+                ipv4_csum_offload,
+                tcp_csum_offload,
             );
-            // Fallback #2: latch IPv4 offload off, fill SW IPv4 checksum, retry.
-            if matches!(result, Err(TransmitError::Unsupported)) && ipv4_csum_offload {
-                *tx_ipv4_offload = false;
-                write_eth_ipv4_hdr(frame_hdr, prefix, ipv4_dst_be, ip_total_len, false);
-                let hdr_slice = &frame_hdr[..hdr_len];
-                result = io.transmit_fast_path_in_place_staged(total_len, flags(false), |dst| {
-                    debug_assert_eq!(dst.len(), total_len);
-                    dst[..hdr_len].copy_from_slice(hdr_slice);
-                    if !payload.is_empty() {
-                        copy_small_slice(&mut dst[hdr_len..total_len], payload);
-                    }
-                });
-                if matches!(result, Err(TransmitError::Unsupported)) {
-                    result = io.transmit_fast_path_copy_staged(hdr_slice, payload, flags(false));
-                }
-            }
         }
         return result;
     }
