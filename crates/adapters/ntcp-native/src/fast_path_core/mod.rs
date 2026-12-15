@@ -117,14 +117,15 @@ pub(crate) fn burst_ts_tick(
     tick as u32
 }
 
-/// Cached `[base, next)` windows for `burst_now_us` and `burst_ts_tick`.
+/// Cached `[base, base + step)` windows for `burst_now_us` and `burst_ts_tick`
+/// using a single unsigned subtraction check (`now.wrapping_sub(base) < step`).
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct FastPathClockCache {
     cached_ts_base: Instant,
-    cached_ts_next: Instant,
+    cached_ts_step: u64,
     cached_ts_tick: u32,
     cached_us_base: Instant,
-    cached_us_next: Instant,
+    cached_us_step: u64,
     cached_now_us: u32,
 }
 
@@ -133,17 +134,17 @@ impl FastPathClockCache {
     pub(crate) const fn new() -> Self {
         Self {
             cached_ts_base: 0,
-            cached_ts_next: 0,
+            cached_ts_step: 0,
             cached_ts_tick: 0,
             cached_us_base: 0,
-            cached_us_next: 0,
+            cached_us_step: 0,
             cached_now_us: 0,
         }
     }
 
     #[inline(always)]
     pub(crate) fn now_us(&mut self, now: Instant, timebase: CallerTimebase) -> u32 {
-        if now >= self.cached_us_base && now < self.cached_us_next {
+        if now.wrapping_sub(self.cached_us_base) < self.cached_us_step {
             return self.cached_now_us;
         }
         self.refresh_now_us(now, timebase)
@@ -160,7 +161,7 @@ impl FastPathClockCache {
         let us = burst_now_us(now, timebase);
         let base = (now / step).saturating_mul(step);
         self.cached_us_base = base;
-        self.cached_us_next = base.saturating_add(step);
+        self.cached_us_step = base.saturating_add(step).wrapping_sub(base);
         self.cached_now_us = us;
         us
     }
@@ -172,7 +173,7 @@ impl FastPathClockCache {
         timebase: CallerTimebase,
         granularity: TimestampGranularity,
     ) -> u32 {
-        if now >= self.cached_ts_base && now < self.cached_ts_next {
+        if now.wrapping_sub(self.cached_ts_base) < self.cached_ts_step {
             return self.cached_ts_tick;
         }
         self.refresh_ts_tick(now, timebase, granularity)
@@ -197,7 +198,7 @@ impl FastPathClockCache {
         let tick = burst_ts_tick(now, timebase, granularity);
         let base = (now / step).saturating_mul(step);
         self.cached_ts_base = base;
-        self.cached_ts_next = base.saturating_add(step);
+        self.cached_ts_step = base.saturating_add(step).wrapping_sub(base);
         self.cached_ts_tick = tick;
         tick
     }
@@ -474,6 +475,85 @@ mod tests {
                     assert!(
                         dst_backing[dst_start + len..].iter().all(|&b| b == 0xA5),
                         "suffix clobbered for len={len} src_align={src_align} dst_align={dst_align}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fast_path_clock_cache_single_branch_boundaries_wrap_and_backwards_parity() {
+        use super::{FastPathClockCache, burst_now_us, burst_ts_tick};
+        use ntcp::{CallerTimebase, TimestampGranularity};
+
+        let timebases = [
+            CallerTimebase { units_per_second: 1_000_000, ..CallerTimebase::default() },
+            CallerTimebase { units_per_second: 1_000_000_000, ..CallerTimebase::default() },
+            CallerTimebase { units_per_second: 500_000_000, ..CallerTimebase::default() },
+        ];
+        let grans = [TimestampGranularity::Microseconds, TimestampGranularity::Milliseconds];
+
+        for tb in timebases {
+            for gran in grans {
+                let mut cache = FastPathClockCache::new();
+                let us_step = match tb.units_per_second {
+                    1_000_000 => 1u64,
+                    1_000_000_000 => 1_000u64,
+                    units => (units / 1_000_000).max(1),
+                };
+                let ts_step = match (tb.units_per_second, gran) {
+                    (1_000_000, TimestampGranularity::Microseconds) => 1u64,
+                    (1_000_000_000, TimestampGranularity::Milliseconds) => 1_000_000u64,
+                    (1_000_000, TimestampGranularity::Milliseconds)
+                    | (1_000_000_000, TimestampGranularity::Microseconds) => 1_000u64,
+                    (units, TimestampGranularity::Milliseconds) => (units / 1_000).max(1),
+                    (units, TimestampGranularity::Microseconds) => (units / 1_000_000).max(1),
+                };
+                let max_us_base = (u64::MAX / us_step).saturating_mul(us_step);
+                let max_ts_base = (u64::MAX / ts_step).saturating_mul(ts_step);
+
+                // Exercise zero init, forward boundaries, backwards jumps, and u64::MAX saturation.
+                let probes = [
+                    0u64,
+                    0,
+                    1,
+                    us_step.saturating_sub(1),
+                    us_step,
+                    us_step + 1,
+                    ts_step.saturating_sub(1),
+                    ts_step,
+                    ts_step + 1,
+                    // Backwards jumps below cached base:
+                    0,
+                    ts_step.saturating_sub(1),
+                    us_step.saturating_mul(500) + us_step / 2,
+                    us_step.saturating_mul(500),
+                    us_step.saturating_mul(500).saturating_sub(1),
+                    // Near u64::MAX saturation (where base + step overflows u64::MAX):
+                    max_us_base.saturating_sub(1),
+                    max_us_base,
+                    u64::MAX - 1,
+                    u64::MAX,
+                    u64::MAX - 1,
+                    max_ts_base.saturating_sub(1),
+                    max_ts_base,
+                    u64::MAX,
+                    // Jump back to 0 from u64::MAX window:
+                    0,
+                    1,
+                ];
+                for &now in &probes {
+                    assert_eq!(
+                        cache.now_us(now, tb),
+                        burst_now_us(now, tb),
+                        "now_us mismatch for units={} now={now}",
+                        tb.units_per_second
+                    );
+                    assert_eq!(
+                        cache.ts_tick(now, tb, gran),
+                        burst_ts_tick(now, tb, gran),
+                        "ts_tick mismatch for units={} gran={gran:?} now={now}",
+                        tb.units_per_second
                     );
                 }
             }

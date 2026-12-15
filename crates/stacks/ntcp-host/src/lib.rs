@@ -1264,6 +1264,7 @@ impl Host {
         Ok(report)
     }
 
+    #[inline(always)]
     pub fn output_changes_pending(&self) -> bool {
         self.paths.queued_dirty() != 0 || self.unaged.len() != 0 || self.unpublished.len() != 0
     }

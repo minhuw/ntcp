@@ -395,6 +395,15 @@ pub enum FastPathPipeTxOutcome {
     SlowPath(FastPathTxFallbackReason),
 }
 
+/// Outcome of fused single-borrow `Endpoint::fast_path_tx_reply_with`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FastPathPipeTxWithOutcome<E> {
+    Committed { seq_start: u32, seq_end: u32 },
+    EmitAborted,
+    Fallback(FastPathTxFallbackReason),
+    EmitErr(E),
+}
+
 /// Read-only prepared fast-path TX reply token for two-phase submission.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct FastPathPipeTxPrepared {
@@ -653,6 +662,71 @@ fn fold_pseudo_with_len(pseudo_sum: u16, tcp_len: u16) -> u16 {
     ((sum & 0xffff) + (sum >> 16)) as u16
 }
 
+/// Register-resident prepared fast-path TCP header (20 B base or 32 B with timestamps).
+///
+/// Allows zero-bounce direct serialization into in-place TX descriptors/mbufs
+/// without zeroing or copying through a stack frame header buffer on the hot path.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FastPathTcpHdr {
+    pub wire_ports: u32,
+    pub seq: u32,
+    pub ack: u32,
+    pub word3: u32,
+    pub csum_word: u32,
+    pub ts_val: u32,
+    pub ts_ecr: u32,
+    pub header_len: u8,
+}
+
+impl FastPathTcpHdr {
+    #[inline(always)]
+    pub fn from_hot(
+        hot: &HotFastPathConn,
+        seq: u32,
+        flags: u8,
+        adv_wnd: u16,
+        csum: u16,
+        burst_ts_tick: u32,
+    ) -> Self {
+        let has_ts = (hot.hot_flags & FAST_PATH_FLAG_TIMESTAMPS) != 0;
+        let word3 = ((if has_ts { 0x80u32 } else { 0x50u32 }) << 24)
+            | (u32::from(flags) << 16)
+            | u32::from(adv_wnd);
+        Self {
+            wire_ports: hot.wire_ports,
+            seq,
+            ack: hot.rcv_nxt,
+            word3,
+            csum_word: u32::from(csum) << 16,
+            ts_val: burst_ts_tick.wrapping_add(hot.ts_offset),
+            ts_ecr: hot.ts_recent,
+            header_len: if has_ts { 32 } else { 20 },
+        }
+    }
+
+    /// Serialize the 20 B base header (or 32 B header with aligned timestamps)
+    /// directly into `dst`.
+    ///
+    /// Safe when `dst.len() == 20` for non-timestamp headers (including empty payloads).
+    #[inline(always)]
+    pub fn write_into(&self, dst: &mut [u8]) {
+        debug_assert!(self.header_len == 20 || self.header_len == 32);
+        debug_assert_eq!(dst.len(), usize::from(self.header_len));
+        let base: &mut [u8; 20] = (&mut dst[..20]).try_into().expect("TCP header >= 20 B");
+        base[0..4].copy_from_slice(&self.wire_ports.to_be_bytes());
+        base[4..8].copy_from_slice(&self.seq.to_be_bytes());
+        base[8..12].copy_from_slice(&self.ack.to_be_bytes());
+        base[12..16].copy_from_slice(&self.word3.to_be_bytes());
+        base[16..20].copy_from_slice(&self.csum_word.to_be_bytes());
+        if self.header_len == 32 {
+            let ts: &mut [u8; 12] = (&mut dst[20..32]).try_into().expect("TCP TS header == 32 B");
+            ts[0..4].copy_from_slice(&ALIGNED_TSOPT_WORD.to_be_bytes());
+            ts[4..8].copy_from_slice(&self.ts_val.to_be_bytes());
+            ts[8..12].copy_from_slice(&self.ts_ecr.to_be_bytes());
+        }
+    }
+}
+
 #[inline(always)]
 fn encode_fast_tcp_hdr(
     hot: &HotFastPathConn,
@@ -663,21 +737,9 @@ fn encode_fast_tcp_hdr(
     burst_ts_tick: u32,
     out: &mut [u8; 32],
 ) -> u8 {
-    let has_ts = (hot.hot_flags & FAST_PATH_FLAG_TIMESTAMPS) != 0;
-    let word3 = ((if has_ts { 0x80u32 } else { 0x50u32 }) << 24) | (u32::from(flags) << 16) | u32::from(adv_wnd);
-    out[0..4].copy_from_slice(&hot.wire_ports.to_be_bytes());
-    out[4..8].copy_from_slice(&seq.to_be_bytes());
-    out[8..12].copy_from_slice(&hot.rcv_nxt.to_be_bytes());
-    out[12..16].copy_from_slice(&word3.to_be_bytes());
-    out[16..20].copy_from_slice(&(u32::from(csum) << 16).to_be_bytes());
-    if has_ts {
-        out[20..24].copy_from_slice(&ALIGNED_TSOPT_WORD.to_be_bytes());
-        out[24..28].copy_from_slice(&burst_ts_tick.wrapping_add(hot.ts_offset).to_be_bytes());
-        out[28..32].copy_from_slice(&hot.ts_recent.to_be_bytes());
-        32
-    } else {
-        20
-    }
+    let hdr = FastPathTcpHdr::from_hot(hot, seq, flags, adv_wnd, csum, burst_ts_tick);
+    hdr.write_into(&mut out[..usize::from(hdr.header_len)]);
+    hdr.header_len
 }
 
 #[inline(always)]
@@ -1163,20 +1225,25 @@ impl Endpoint {
         let wnd_rem_bit = if pipe_slot_wnd_rem(hot) { PIPE_SLOT_WND_REM } else { 0 };
         hot.tx_slot = wnd_rem_bit | if entering_or_in_pipe { PIPE_SLOT_CC_ACTIVE | in_flight_segs } else { 1 };
 
-        let max_seg_ip_len = 20u16.saturating_add(u16::from(tcp_header_len)).saturating_add(first_seg_len);
-        if self.fast_path_has_pmtud {
+        let has_pmtud = self.fast_path_has_pmtud;
+        let reset_multi = multi_rx_was_set || entering_or_in_pipe;
+        if has_pmtud || deficit_spilled || reset_multi {
             let meta = &mut self.fast_path_cold_meta[idx];
-            meta.max_sent_ip_len = meta.max_sent_ip_len.max(max_seg_ip_len);
-            if !entering_or_in_pipe { meta.last_single_flight_ip_len = max_seg_ip_len; }
-        }
-        if deficit_spilled {
-            self.fast_path_cold_meta[idx].rcv_wnd_deficit_u32 = next_deficit_u32;
-        } else if multi_rx_was_set || entering_or_in_pipe {
-            self.fast_path_cold_meta[idx].rcv_wnd_deficit_u32 = 0;
-        }
-        if multi_rx_was_set || entering_or_in_pipe {
-            let meta = &mut self.fast_path_cold_meta[idx];
-            (meta.unacked_rx_segs, meta.unacked_rx_bytes, meta.last_ack_sent) = (0, 0, ack);
+            if has_pmtud {
+                core::hint::cold_path();
+                let max_seg_ip_len = 20u16.saturating_add(u16::from(tcp_header_len)).saturating_add(first_seg_len);
+                meta.max_sent_ip_len = meta.max_sent_ip_len.max(max_seg_ip_len);
+                if !entering_or_in_pipe { meta.last_single_flight_ip_len = max_seg_ip_len; }
+            }
+            if deficit_spilled {
+                core::hint::cold_path();
+                meta.rcv_wnd_deficit_u32 = next_deficit_u32;
+            } else if reset_multi {
+                meta.rcv_wnd_deficit_u32 = 0;
+            }
+            if reset_multi {
+                (meta.unacked_rx_segs, meta.unacked_rx_bytes, meta.last_ack_sent) = (0, 0, ack);
+            }
         }
         if entering_or_in_pipe {
             if let Some(m) = multi {
@@ -1186,10 +1253,9 @@ impl Endpoint {
                     m.pacing_interval.is_some() && !m.initial_burst,
                 );
             } else {
-                let now_inst = self.fast_path_cold_meta[idx].instant_from_us32(burst_now_us, self.config.connection.timebase);
-                self.fast_path_pipe_record_flight(
-                    idx, cc_active, prev_tx_us, now_inst, seq_start, seq_end, tcp_header_len,
-                    u32::from(first_seg_len), 0, 1, eff_mss, false, false,
+                self.fast_path_pipe_record_single_flight(
+                    idx, cc_active, prev_tx_us, burst_now_us, seq_start, seq_end, tcp_header_len,
+                    first_seg_len, eff_mss,
                 );
             }
         }
@@ -1202,16 +1268,122 @@ impl Endpoint {
             self.fast_path_tx_commit_pacing(idx, burst_now_us, seq_start, usize::from(first_seg_len));
         }
         if update_adaptive_departure {
+            core::hint::cold_path();
             self.fast_path_note_adaptive_departure_pipelined(
                 idx, (hot_flags & FAST_PATH_FLAG_ACK_PENDING) != 0, true, prev_tx_us, prev_rx_delta, burst_now_us,
             );
         } else if save_adaptive_rx {
+            core::hint::cold_path();
             self.fast_path_save_adaptive_rx_time(idx, adaptive_last_rx_us, burst_now_us);
         }
         if ((burst_now_us ^ prev_tx_us) >> 23) != 0 {
+            core::hint::cold_path();
             self.fast_path_roll_min_rtt_window(idx, burst_now_us);
         }
         FastPathPipeTxOutcome::Fast { tcp_header_len, neigh_id, ipv4_dst_be, seq_start, seq_end, in_flight_segs }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    pub fn fast_path_tx_reply_with<E>(
+        &mut self,
+        slot: u32,
+        burst_now_us: u32,
+        burst_ts_tick: u32,
+        reply_len: u16,
+        unread_rx_truesize: u32,
+        unread_rx_segs: u16,
+        emit: impl FnOnce(u16, u32, &FastPathTcpHdr) -> Result<bool, E>,
+    ) -> FastPathPipeTxWithOutcome<E> {
+        let idx = slot as usize;
+        let (neigh_id, ipv4_dst_be, seq_start, seq_end, in_flight_segs, next_deficit_u32, tcp_hdr) = {
+            let Some(hot) = self.hot_fast_path.get(idx) else {
+                return FastPathPipeTxWithOutcome::Fallback(FastPathTxFallbackReason::SlotNotFast);
+            };
+            if !hot.fast_ok() {
+                return FastPathPipeTxWithOutcome::Fallback(FastPathTxFallbackReason::SlotNotFast);
+            }
+            if reply_len == 0 || reply_len > hot.mss {
+                return FastPathPipeTxWithOutcome::Fallback(FastPathTxFallbackReason::PayloadLenInvalid);
+            }
+            if hot.neigh_id == FAST_PATH_NONE_U16 {
+                return FastPathPipeTxWithOutcome::Fallback(FastPathTxFallbackReason::NoEgress);
+            }
+            if fast_idle_restart_due(hot, burst_now_us) {
+                return FastPathPipeTxWithOutcome::Fallback(FastPathTxFallbackReason::IdleRestart);
+            }
+
+            let (in_flight, cc_active) = (pipe_slot_in_flight(hot), pipe_slot_cc_active(hot));
+            if in_flight != 0 || cc_active {
+                if in_flight >= FAST_PATH_MAX_PIPE_FLIGHT {
+                    return FastPathPipeTxWithOutcome::Fallback(FastPathTxFallbackReason::FlightQueueFull);
+                }
+                let new_flight = hot.flight_bytes().wrapping_add(u32::from(reply_len));
+                let meta = &self.fast_path_cold_meta[idx];
+                if new_flight > fast_snd_wnd(hot, meta)
+                    || new_flight > meta.cwnd
+                    || new_flight > meta.send_capacity
+                {
+                    return FastPathPipeTxWithOutcome::Fallback(FastPathTxFallbackReason::CwndOrWindowLimited);
+                }
+            }
+            if self.fast_path_has_pacing {
+                core::hint::cold_path();
+                if self.fast_path_tx_pacing_blocked(idx, burst_now_us) {
+                    return FastPathPipeTxWithOutcome::Fallback(FastPathTxFallbackReason::PacingBlocked);
+                }
+            }
+
+            let (adv_wnd, next_deficit_u32) =
+                self.fast_path_adv_window(idx, hot, unread_rx_truesize, unread_rx_segs);
+            let tcp_header_len = fast_tcp_hdr_len(hot.hot_flags);
+            let csum = fold_pseudo_with_len(hot.pseudo_sum, u16::from(tcp_header_len) + reply_len);
+            let seq_start = hot.snd_nxt;
+            let tcp_hdr = FastPathTcpHdr::from_hot(
+                hot,
+                seq_start,
+                wire::ACK | wire::PSH,
+                adv_wnd,
+                csum,
+                burst_ts_tick,
+            );
+            (
+                hot.neigh_id,
+                hot.ipv4_dst,
+                seq_start,
+                seq_start.wrapping_add(u32::from(reply_len)),
+                in_flight + 1,
+                next_deficit_u32,
+                tcp_hdr,
+            )
+        };
+
+        match emit(neigh_id, ipv4_dst_be, &tcp_hdr) {
+            Ok(true) => {
+                let _ = self.fast_path_tx_data_commit_inner(
+                    slot,
+                    tcp_hdr.header_len,
+                    neigh_id,
+                    ipv4_dst_be,
+                    seq_start,
+                    seq_end,
+                    in_flight_segs,
+                    burst_now_us,
+                    next_deficit_u32,
+                    reply_len,
+                    None,
+                );
+                FastPathPipeTxWithOutcome::Committed { seq_start, seq_end }
+            }
+            Ok(false) => {
+                core::hint::cold_path();
+                FastPathPipeTxWithOutcome::EmitAborted
+            }
+            Err(err) => {
+                core::hint::cold_path();
+                FastPathPipeTxWithOutcome::EmitErr(err)
+            }
+        }
     }
 
     #[inline]
@@ -1915,6 +2087,11 @@ impl Endpoint {
     }
 
     #[inline(always)]
+    pub fn fast_path_slot_hot_if_ok(&self, slot: u32) -> Option<&HotFastPathConn> {
+        self.hot_fast_path.get(slot as usize).filter(|h| h.fast_ok())
+    }
+
+    #[inline(always)]
     pub fn fast_path_slot_hot(&self, slot: u32) -> Option<&HotFastPathConn> {
         let idx = slot as usize;
         let hot = self.hot_fast_path.get(idx)?;
@@ -2380,6 +2557,27 @@ impl Endpoint {
                 );
             }
         }
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn fast_path_pipe_record_single_flight(
+        &mut self,
+        idx: usize,
+        cc_active: bool,
+        prev_tx_us: u32,
+        burst_now_us: u32,
+        seq_start: u32,
+        seq_end: u32,
+        tcp_header_len: u8,
+        first_seg_len: u16,
+        eff_mss: u16,
+    ) {
+        let now_inst = self.fast_path_cold_meta[idx].instant_from_us32(burst_now_us, self.config.connection.timebase);
+        self.fast_path_pipe_record_flight(
+            idx, cc_active, prev_tx_us, now_inst, seq_start, seq_end, tcp_header_len,
+            u32::from(first_seg_len), 0, 1, eff_mss, false, false,
+        );
     }
 
     #[cold]
@@ -5226,6 +5424,169 @@ mod tests {
             assert_eq!(fx.hot().srtt_ticks, expected_srtt);
             ack_at(&mut fx, now_us, p2);
             assert_eq!(fx.hot().hot_flags & FAST_PATH_FLAG_ZERO_RTT_BLOCKED, 0);
+        }
+    }
+
+    #[test]
+    fn fast_path_tcp_hdr_write_into_matches_encode_fast_tcp_hdr_20b_and_32b() {
+        for has_ts in [false, true] {
+            let mut hot = HotFastPathConn::default();
+            hot.wire_ports = 0x1F90_C351;
+            hot.rcv_nxt = 0xDEAD_BEEF;
+            hot.ts_offset = 0xFFFF_FF10;
+            hot.ts_recent = 0x1234_5678;
+            hot.pseudo_sum = 0x4A2B;
+            hot.hot_flags = FAST_PATH_OK | if has_ts { FAST_PATH_FLAG_TIMESTAMPS } else { 0 };
+
+            let exp_len: usize = if has_ts { 32 } else { 20 };
+            for payload_len in [0u16, 1, 64, 1448] {
+                let csum = fold_pseudo_with_len(hot.pseudo_sum, exp_len as u16 + payload_len);
+                for (seq, flags, adv_wnd, ts_tick) in [
+                    (0x0102_0304u32, wire::ACK | wire::PSH, 0x7FFF_u16, 0x0000_0200u32),
+                    (0xFFFF_FFF0u32, wire::ACK, 0x0001_u16, 0x0000_00F5u32),
+                ] {
+                    let hdr = FastPathTcpHdr::from_hot(&hot, seq, flags, adv_wnd, csum, ts_tick);
+                    assert_eq!(usize::from(hdr.header_len), exp_len);
+
+                    let mut ref_buf = [0xA5u8; 32];
+                    let ref_len = encode_fast_tcp_hdr(&hot, seq, flags, adv_wnd, csum, ts_tick, &mut ref_buf);
+                    assert_eq!(usize::from(ref_len), exp_len);
+
+                    // Write into exact-sized slice (proves 20 B write never touches past byte 20).
+                    let mut exact_buf = vec![0x5Au8; exp_len];
+                    hdr.write_into(&mut exact_buf);
+                    assert_eq!(exact_buf.as_slice(), &ref_buf[..exp_len]);
+                    if !has_ts {
+                        assert!(ref_buf[20..].iter().all(|&b| b == 0xA5));
+                    }
+                    // Verify big-endian fields explicitly.
+                    assert_eq!(&exact_buf[0..4], &hot.wire_ports.to_be_bytes());
+                    assert_eq!(&exact_buf[4..8], &seq.to_be_bytes());
+                    assert_eq!(&exact_buf[8..12], &hot.rcv_nxt.to_be_bytes());
+                    assert_eq!(exact_buf[12], if has_ts { 0x80 } else { 0x50 });
+                    assert_eq!(exact_buf[13], flags);
+                    assert_eq!(&exact_buf[14..16], &adv_wnd.to_be_bytes());
+                    assert_eq!(&exact_buf[16..18], &csum.to_be_bytes());
+                    assert_eq!(&exact_buf[18..20], &[0, 0]);
+                    if has_ts {
+                        assert_eq!(&exact_buf[20..24], &[1, 1, 8, 10]);
+                        assert_eq!(&exact_buf[24..28], &ts_tick.wrapping_add(hot.ts_offset).to_be_bytes());
+                        assert_eq!(&exact_buf[28..32], &hot.ts_recent.to_be_bytes());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fast_path_tx_reply_with_rollback_safety_and_parity() {
+        fn hot_bytes(h: HotFastPathConn) -> [u8; core::mem::size_of::<HotFastPathConn>()] {
+            // Compare all HotFastPathConn fields bit-for-bit via byte snapshot.
+            let mut out = [0u8; core::mem::size_of::<HotFastPathConn>()];
+            // SAFETY: HotFastPathConn is #[repr(C, align(64))] of integer fields with no padding.
+            #[allow(unsafe_code)]
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    (&h as *const HotFastPathConn).cast::<u8>(),
+                    out.as_mut_ptr(),
+                    out.len(),
+                );
+            }
+            out
+        }
+
+        for timestamps in [true, false] {
+            let mut fx = Fx::new(fp_cfg(timestamps, false), fp_cfg(timestamps, false));
+            fx.arm(1, 1480);
+            assert!(fx.srv.fast_path_slot_hot_if_ok(fx.slot).is_some());
+            fx.t += 5_000;
+            assert!(matches!(fx.rx_data(b"ping"), FastPathPipeRxOutcome::FastData { payload_len: 4, .. }));
+            fx.t += 50;
+
+            let hot_before = hot_bytes(fx.hot());
+            let stream_end_before = fx.srv.fast_path_tx_stream_end(fx.slot).unwrap();
+            let now_us = fx.t as u32;
+            let ts_tick = (fx.t / 1000) as u32;
+            let reply_len = 64u16;
+
+            // Capture reference prepared header via `fast_path_tx_reply_prepare_pipelined`.
+            let mut ref_hdr = [0u8; 32];
+            let ref_prep = fx.srv
+                .fast_path_tx_reply_prepare_pipelined(fx.slot, now_us, ts_tick, reply_len, 0, 0, &mut ref_hdr)
+                .unwrap();
+
+            // 1. Emit returning Ok(false) -> EmitAborted, HotFastPathConn bit-for-bit untouched.
+            let mut got_hdr = [0u8; 32];
+            let res_abort: FastPathPipeTxWithOutcome<u32> = fx.srv.fast_path_tx_reply_with(
+                fx.slot, now_us, ts_tick, reply_len, 0, 0,
+                |neigh_id, ipv4_dst_be, tcp_hdr| {
+                    assert_eq!(neigh_id, ref_prep.neigh_id);
+                    assert_eq!(ipv4_dst_be, ref_prep.ipv4_dst_be);
+                    assert_eq!(tcp_hdr.header_len, ref_prep.tcp_header_len);
+                    tcp_hdr.write_into(&mut got_hdr[..usize::from(tcp_hdr.header_len)]);
+                    Ok(false)
+                },
+            );
+            assert_eq!(res_abort, FastPathPipeTxWithOutcome::EmitAborted);
+            assert_eq!(&got_hdr[..usize::from(ref_prep.tcp_header_len)], &ref_hdr[..usize::from(ref_prep.tcp_header_len)]);
+            assert_eq!(hot_bytes(fx.hot()), hot_before, "HotFastPathConn mutated on EmitAborted (ts={timestamps})");
+            assert_eq!(fx.srv.fast_path_tx_stream_end(fx.slot), Some(stream_end_before));
+
+            // 2. Emit returning Err(e) -> EmitErr(e), HotFastPathConn bit-for-bit untouched.
+            let res_err: FastPathPipeTxWithOutcome<u32> = fx.srv.fast_path_tx_reply_with(
+                fx.slot, now_us, ts_tick, reply_len, 0, 0,
+                |_, _, _| Err(0xBAD_u32),
+            );
+            assert_eq!(res_err, FastPathPipeTxWithOutcome::EmitErr(0xBAD_u32));
+            assert_eq!(hot_bytes(fx.hot()), hot_before, "HotFastPathConn mutated on EmitErr (ts={timestamps})");
+            assert_eq!(fx.srv.fast_path_tx_stream_end(fx.slot), Some(stream_end_before));
+
+            // 3. Fallback checks must NOT invoke emit and must leave HotFastPathConn untouched.
+            let mut invoked = false;
+            let res_len: FastPathPipeTxWithOutcome<()> = fx.srv.fast_path_tx_reply_with(
+                fx.slot, now_us, ts_tick, 0, 0, 0,
+                |_, _, _| { invoked = true; Ok(true) },
+            );
+            assert_eq!(res_len, FastPathPipeTxWithOutcome::Fallback(FastPathTxFallbackReason::PayloadLenInvalid));
+            assert!(!invoked && hot_bytes(fx.hot()) == hot_before);
+
+            let res_idle: FastPathPipeTxWithOutcome<()> = fx.srv.fast_path_tx_reply_with(
+                fx.slot, now_us.wrapping_add(10_000_000), ts_tick, reply_len, 0, 0,
+                |_, _, _| { invoked = true; Ok(true) },
+            );
+            assert_eq!(res_idle, FastPathPipeTxWithOutcome::Fallback(FastPathTxFallbackReason::IdleRestart));
+            assert!(!invoked && hot_bytes(fx.hot()) == hot_before);
+
+            // 4. Emit returning Ok(true) -> Committed, advances snd_nxt/flight identically.
+            let res_ok: FastPathPipeTxWithOutcome<()> = fx.srv.fast_path_tx_reply_with(
+                fx.slot, now_us, ts_tick, reply_len, 0, 0,
+                |_, _, _| Ok(true),
+            );
+            assert_eq!(res_ok, FastPathPipeTxWithOutcome::Committed { seq_start: ref_prep.seq_start, seq_end: ref_prep.seq_end });
+            assert!(fx.hot().has_flight());
+            assert_eq!(fx.hot().snd_nxt, ref_prep.seq_end);
+            assert_eq!(fx.hot().tx_slot, 1);
+            assert_eq!(fx.srv.fast_path_tx_stream_end(fx.slot), Some(stream_end_before + u64::from(reply_len)));
+
+            // 5. Second pipelined flight commit + SlotNotFast check after invalidation.
+            let res_pipe: FastPathPipeTxWithOutcome<()> = fx.srv.fast_path_tx_reply_with(
+                fx.slot, now_us + 10, ts_tick, 32, 0, 0,
+                |_, _, _| Ok(true),
+            );
+            assert_eq!(res_pipe, FastPathPipeTxWithOutcome::Committed {
+                seq_start: ref_prep.seq_end,
+                seq_end: ref_prep.seq_end.wrapping_add(32),
+            });
+            assert_eq!(fx.hot().tx_slot & PIPE_SLOT_COUNT_MASK, 2);
+
+            let _ = fx.srv.fast_path_invalidate_slot(fx.slot);
+            assert!(fx.srv.fast_path_slot_hot_if_ok(fx.slot).is_none());
+            let res_not_fast: FastPathPipeTxWithOutcome<()> = fx.srv.fast_path_tx_reply_with(
+                fx.slot, now_us + 20, ts_tick, 16, 0, 0,
+                |_, _, _| { invoked = true; Ok(true) },
+            );
+            assert_eq!(res_not_fast, FastPathPipeTxWithOutcome::Fallback(FastPathTxFallbackReason::SlotNotFast));
+            assert!(!invoked);
         }
     }
 }

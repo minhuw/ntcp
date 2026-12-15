@@ -1466,7 +1466,8 @@ impl<P: PacketIo> Network<P> {
         }
         Ok(c)
     }
-    #[inline]
+    #[cold]
+    #[inline(never)]
     pub(crate) fn rearm_fast_path_if_active(&mut self) -> bool {
         if self.endpoint.fast_path_active_count() != 0
             || self.endpoint.fast_path_sync_pending_count() != 0

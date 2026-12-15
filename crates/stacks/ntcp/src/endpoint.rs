@@ -2025,7 +2025,7 @@ impl Endpoint {
     //= reason=Native transport ticks come from the characterized CLOCK_BOOTTIME provider, which rejects decreasing samples. Endpoint::check_clock refuses earlier input and timestamp half-range jumps, every TSval is the selected tick plus one constant per-connection offset, and TIME-WAIT reuse inherits the old incarnation's offset, so a reincarnation continues its predecessor's timestamp clock. Embedders supplying their own clock own its monotonicity.
     //# For the purpose of PAWS, the timestamps sent on a connection are
     //# required to be monotonically increasing.
-    #[inline]
+    #[inline(always)]
     fn check_clock(&self, now: Instant) -> Result<(), EndpointError> {
         let Some(elapsed) = now.checked_sub(self.now) else {
             return Err(Error::TimeWentBackwards.into());
