@@ -52,16 +52,55 @@ use shared::TxRelease;
 pub(crate) struct TsoConfig { mtu: u16, room: u16, max_descriptors: u16 }
 
 #[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct MbufTxLayout {
+    pkt_len_off: u16,
+    data_len_off: u16,
+    ol_flags_off: u16,
+    tx_offload_off: u16,
+    tx_ipv4_flag: u64,
+    tx_ip_cksum_flag: u64,
+    tx_tcp_cksum_flag: u64,
+    l2_l3_offload_14_20: u64,
+}
+
+impl MbufTxLayout {
+    fn query() -> Self {
+        let mut layout = Self::default();
+        unsafe { ntcp_dpdk_mbuf_tx_layout(&mut layout) };
+        layout
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct AllocSlot {
+    mbuf: *mut c_void,
+    data: *mut u8,
+}
+
+#[repr(C)]
 struct TxStage {
     count: u16,
     alloc_count: u16,
     prepared: u16,
     port: u16,
     queue: u16,
-    pad_: [u16; 3],
+    default_data_off: u16,
+    pkt_len_off: u16,
+    data_len_off: u16,
     pool: *mut c_void,
+    pool_base_ol_flags: u64,
+    default_fast_ol_flags: u64,
+    default_tx_offload: u64,
+    default_tx_flags: u8,
+    pad0_: u8,
+    ol_flags_off: u16,
+    tx_offload_off: u16,
+    pad1_: u16,
+    pad2_: u64,
     mbufs: [*mut c_void; TX_STAGE_LEN],
-    alloc_cache: [*mut c_void; TX_ALLOC_CACHE_LEN],
+    alloc_slots: [AllocSlot; TX_ALLOC_CACHE_LEN],
     stats: TxQueueStats,
 }
 
@@ -70,20 +109,72 @@ const FAST_TX_TCP_CSUM: u32 = 1 << 1;
 const FAST_TX_FAST_FREE: u32 = 1 << 2;
 
 const _: () = {
-    use core::mem::offset_of;
+    use core::mem::{offset_of, size_of};
+    assert!(u16::MAX as usize == MAX_PACKET_LEN);
+    assert!(size_of::<MbufTxLayout>() == 40);
+    assert!(offset_of!(MbufTxLayout, pkt_len_off) == 0 && offset_of!(MbufTxLayout, data_len_off) == 2);
+    assert!(offset_of!(MbufTxLayout, ol_flags_off) == 4 && offset_of!(MbufTxLayout, tx_offload_off) == 6);
+    assert!(offset_of!(MbufTxLayout, tx_ipv4_flag) == 8 && offset_of!(MbufTxLayout, tx_ip_cksum_flag) == 16);
+    assert!(offset_of!(MbufTxLayout, tx_tcp_cksum_flag) == 24 && offset_of!(MbufTxLayout, l2_l3_offload_14_20) == 32);
+    assert!(size_of::<AllocSlot>() == 16);
+    assert!(offset_of!(AllocSlot, mbuf) == 0 && offset_of!(AllocSlot, data) == 8);
     assert!(offset_of!(TxStage, count) == 0 && offset_of!(TxStage, alloc_count) == 2);
     assert!(offset_of!(TxStage, prepared) == 4 && offset_of!(TxStage, port) == 6);
-    assert!(offset_of!(TxStage, queue) == 8 && offset_of!(TxStage, pool) == 16);
-    assert!(offset_of!(TxStage, mbufs) == 24);
-    assert!(offset_of!(TxStage, alloc_cache) == 24 + 8 * TX_STAGE_LEN);
+    assert!(offset_of!(TxStage, queue) == 8 && offset_of!(TxStage, default_data_off) == 10);
+    assert!(offset_of!(TxStage, pkt_len_off) == 12 && offset_of!(TxStage, data_len_off) == 14);
+    assert!(offset_of!(TxStage, pool) == 16 && offset_of!(TxStage, pool_base_ol_flags) == 24);
+    assert!(offset_of!(TxStage, default_fast_ol_flags) == 32 && offset_of!(TxStage, default_tx_offload) == 40);
+    assert!(offset_of!(TxStage, default_tx_flags) == 48 && offset_of!(TxStage, ol_flags_off) == 50);
+    assert!(offset_of!(TxStage, tx_offload_off) == 52);
+    assert!(offset_of!(TxStage, mbufs) == 64);
+    assert!(offset_of!(TxStage, alloc_slots) == 64 + 8 * TX_STAGE_LEN);
+    assert!(offset_of!(TxStage, stats) == 64 + 8 * TX_STAGE_LEN + 16 * TX_ALLOC_CACHE_LEN);
 };
 
 impl TxStage {
     fn new(port: u16, queue: u16, pool: *mut c_void) -> Self {
-        Self {
-            count: 0, alloc_count: 0, prepared: 0, port, queue, pad_: [0; 3], pool,
-            mbufs: [ptr::null_mut(); TX_STAGE_LEN],
-            alloc_cache: [ptr::null_mut(); TX_ALLOC_CACHE_LEN], stats: TxQueueStats::default(),
+        let mut stage = MaybeUninit::<Self>::uninit();
+        unsafe {
+            ntcp_dpdk_tx_stage_init(stage.as_mut_ptr(), port, queue, pool);
+            stage.assume_init()
+        }
+    }
+}
+
+#[inline(always)]
+fn prefetch_write_t0(ptr: *const u8) {
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        core::arch::x86_64::_mm_prefetch::<{ core::arch::x86_64::_MM_HINT_ET0 }>(ptr.cast::<i8>());
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = ptr;
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn zero_eth_pad(dst: *mut u8, pad_len: usize) {
+    debug_assert!((1..60).contains(&pad_len));
+    // SAFETY: caller verified `dst..dst.add(pad_len)` is writable mbuf tailroom.
+    unsafe {
+        if pad_len >= 16 {
+            ptr::write_unaligned(dst.cast::<u128>(), 0);
+            if pad_len > 32 {
+                ptr::write_unaligned(dst.add(16).cast::<u128>(), 0);
+                ptr::write_unaligned(dst.add(pad_len - 32).cast::<u128>(), 0);
+            }
+            ptr::write_unaligned(dst.add(pad_len - 16).cast::<u128>(), 0);
+        } else if pad_len >= 8 {
+            ptr::write_unaligned(dst.cast::<u64>(), 0);
+            ptr::write_unaligned(dst.add(pad_len - 8).cast::<u64>(), 0);
+        } else if pad_len >= 4 {
+            ptr::write_unaligned(dst.cast::<u32>(), 0);
+            ptr::write_unaligned(dst.add(pad_len - 4).cast::<u32>(), 0);
+        } else if pad_len >= 2 {
+            ptr::write_unaligned(dst.cast::<u16>(), 0);
+            *dst.add(pad_len - 1) = 0;
+        } else {
+            *dst = 0;
         }
     }
 }
@@ -328,6 +419,9 @@ unsafe extern "C" {
         l4_checksum: i32, rx_lro: i32, l4_status: *mut i32, tcp_segment_size: *mut u16,
         rss_hash: *mut u32, rss_valid: *mut u8,
     ) -> i32;
+    fn ntcp_dpdk_mbuf_tx_layout(out: *mut MbufTxLayout);
+    fn ntcp_dpdk_tx_stage_init(stage: *mut TxStage, port: u16, queue: u16, pool: *mut c_void);
+    fn ntcp_dpdk_refill_fast_path_tx_alloc(stage: *mut TxStage, csum_flags: u8) -> i32;
     fn ntcp_dpdk_tx_flush(port: u16, queue: u16, stage: *mut TxStage) -> u16;
     fn ntcp_dpdk_tx_stage_free(stage: *mut TxStage);
 }
@@ -364,6 +458,7 @@ pub struct Dpdk {
     fast_path_rx_views_valid: bool,
     fast_path_rx_count: usize,
     tx_stage: TxStage,
+    mbuf_tx_layout: MbufTxLayout,
     tso: Option<TsoConfig>,
     tso_psh: bool,
     shared_limit: Option<u16>,
@@ -452,7 +547,9 @@ impl Dpdk {
             fast_path_rx_packets: [ptr::null_mut(); RX_BURST_MAX],
             fast_path_rx_views: [RxView::default(); RX_BURST_MAX],
             fast_path_rx_views_valid: false, fast_path_rx_count: 0,
-            tx_stage: TxStage::new(port, tx_queue, pool.as_ptr()), tso: None, tso_psh: false,
+            tx_stage: TxStage::new(port, tx_queue, pool.as_ptr()),
+            mbuf_tx_layout: MbufTxLayout::query(),
+            tso: None, tso_psh: false,
             shared_limit: None, tx_release: TxRelease::Cleanup, lease_zero_copy: None,
             rx_timestamp: None, tx_scheduling: None, rx_checksum: false, rx_ipv4_checksum: false,
             rx_lro: false, last_rx_rss_hash: None, rx_rss_toeplitz_key: None,
@@ -709,6 +806,50 @@ impl Dpdk {
 
     #[cold]
     fn pool_empty(&mut self) -> TxOutcome { self.tx_nombuf += 1; TxOutcome::WouldBlock }
+
+    #[cold]
+    #[inline(never)]
+    fn ensure_tx_stage_room_cold(&mut self) -> bool {
+        usize::from(unsafe { ntcp_dpdk_tx_flush(self.port, self.tx_queue, &mut self.tx_stage) })
+            < TX_STAGE_LEN
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn refill_fast_path_tx_alloc_cold(&mut self, csum_flags: u8) -> bool {
+        unsafe { ntcp_dpdk_refill_fast_path_tx_alloc(&mut self.tx_stage, csum_flags) != 0 }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn flush_tx_stage_cold(&mut self) {
+        unsafe {
+            ntcp_dpdk_tx_flush(self.port, self.tx_queue, &mut self.tx_stage);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn apply_mbuf_offload_mismatch_cold(&self, mbuf_bytes: *mut u8, csum_flags: u8) {
+        let (ol_flags, tx_offload) = if csum_flags == 0 {
+            (self.tx_stage.pool_base_ol_flags, 0u64)
+        } else {
+            let mut ol = self.tx_stage.pool_base_ol_flags | self.mbuf_tx_layout.tx_ipv4_flag;
+            if (csum_flags & FAST_TX_IPV4_CSUM as u8) != 0 {
+                ol |= self.mbuf_tx_layout.tx_ip_cksum_flag;
+            }
+            if (csum_flags & FAST_TX_TCP_CSUM as u8) != 0 {
+                ol |= self.mbuf_tx_layout.tx_tcp_cksum_flag;
+            }
+            (ol, self.mbuf_tx_layout.l2_l3_offload_14_20)
+        };
+        // SAFETY: `ol_flags_off` and `tx_offload_off` come from `offsetof(struct rte_mbuf, ...)`
+        // and are statically asserted 8-byte aligned on 64-byte-aligned `mbuf_bytes`.
+        unsafe {
+            mbuf_bytes.add(usize::from(self.tx_stage.ol_flags_off)).cast::<u64>().write(ol_flags);
+            mbuf_bytes.add(usize::from(self.tx_stage.tx_offload_off)).cast::<u64>().write(tx_offload);
+        }
+    }
 
     #[inline]
     fn map_tx_outcome(&mut self, result: i32) -> Result<TxOutcome, TransmitError> {
@@ -1174,6 +1315,98 @@ impl PacketIo for Dpdk {
             }
         }
         self.take_meta_frame(packet, MAX_PACKET_LEN, false).map(Some)
+    }
+
+    #[inline(always)]
+    fn fast_path_in_place_tx_supported(&self) -> bool {
+        true
+    }
+
+    #[inline(always)]
+    fn transmit_fast_path_in_place_staged(
+        &mut self,
+        len: usize,
+        flags: FastPathTxFlags,
+        write: impl FnOnce(&mut [u8]),
+    ) -> Result<TxOutcome, TransmitError> {
+        if (flags.ipv4_checksum_offload && !self.tx_ipv4_checksum)
+            || (flags.tcp_checksum_offload && !self.tx_checksum)
+        {
+            return Err(TransmitError::Unsupported);
+        }
+        let csum_flags =
+            u8::from(flags.ipv4_checksum_offload) | (u8::from(flags.tcp_checksum_offload) << 1);
+        if len == 0 || (csum_flags != 0 && len < 54) {
+            return Err(TransmitError::InvalidInput);
+        }
+        let wire_len = len.max(60);
+        if wire_len > usize::from(self.pool_room) {
+            return Err(TransmitError::Unsupported);
+        }
+        let mut stage_n = usize::from(self.tx_stage.count);
+        if stage_n >= TX_STAGE_LEN {
+            core::hint::cold_path();
+            if !self.ensure_tx_stage_room_cold() {
+                return Ok(TxOutcome::WouldBlock);
+            }
+            stage_n = usize::from(self.tx_stage.count);
+        }
+        let mut n = usize::from(self.tx_stage.alloc_count);
+        if n == 0 {
+            core::hint::cold_path();
+            if !self.refill_fast_path_tx_alloc_cold(csum_flags) {
+                return Ok(self.pool_empty());
+            }
+            n = usize::from(self.tx_stage.alloc_count);
+        }
+        debug_assert!((1..=TX_ALLOC_CACHE_LEN).contains(&n));
+        let idx = n - 1;
+        // SAFETY: `idx < TX_ALLOC_CACHE_LEN` and `alloc_slots[..n]` hold
+        // exclusively owned pre-initialized direct mbufs paired with their data pointers.
+        let slot = unsafe { *self.tx_stage.alloc_slots.get_unchecked(idx) };
+        let (m, dst) = (slot.mbuf, slot.data);
+        if idx > 0 {
+            prefetch_write_t0(unsafe { self.tx_stage.alloc_slots.get_unchecked(idx - 1).data });
+            if idx > 1 {
+                prefetch_write_t0(
+                    unsafe { self.tx_stage.alloc_slots.get_unchecked(idx - 2).mbuf }.cast(),
+                );
+            }
+        }
+        // SAFETY: `wire_len <= pool_room` guarantees `dst` has at least `wire_len >= len`
+        // writable bytes. `alloc_count` is updated only after `write` returns, so an unwind
+        // leaves `m` owned by `alloc_slots` and frees it cleanly on Drop.
+        write(unsafe { std::slice::from_raw_parts_mut(dst, len) });
+        self.tx_stage.alloc_count = idx as u16;
+        if len < 60 {
+            core::hint::cold_path();
+            // SAFETY: `wire_len == 60 <= pool_room`, so `dst[len..60]` is writable tailroom.
+            unsafe { zero_eth_pad(dst.add(len), 60 - len) };
+        }
+        let mbuf_bytes = m.cast::<u8>();
+        // SAFETY: `pkt_len_off` and `data_len_off` come from `offsetof(struct rte_mbuf, ...)`
+        // and are statically asserted aligned for `u32`/`u16` on 64-byte-aligned `m`.
+        unsafe {
+            mbuf_bytes.add(usize::from(self.tx_stage.pkt_len_off)).cast::<u32>().write(wire_len as u32);
+            mbuf_bytes.add(usize::from(self.tx_stage.data_len_off)).cast::<u16>().write(wire_len as u16);
+        }
+        if csum_flags != self.tx_stage.default_tx_flags {
+            core::hint::cold_path();
+            self.apply_mbuf_offload_mismatch_cold(mbuf_bytes, csum_flags);
+        }
+        debug_assert!(stage_n < TX_STAGE_LEN);
+        if (csum_flags == 0 || self.fast_free_tx) && usize::from(self.tx_stage.prepared) == stage_n {
+            self.tx_stage.prepared = (stage_n + 1) as u16;
+        }
+        // SAFETY: `stage_n < TX_STAGE_LEN` ensured above.
+        unsafe { *self.tx_stage.mbufs.get_unchecked_mut(stage_n) = m };
+        let next_count = stage_n + 1;
+        self.tx_stage.count = next_count as u16;
+        if next_count == TX_STAGE_LEN {
+            core::hint::cold_path();
+            self.flush_tx_stage_cold();
+        }
+        Ok(TxOutcome::Submitted)
     }
 
     #[inline(always)]

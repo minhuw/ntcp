@@ -21,18 +21,47 @@ struct ntcp_tx_queue_stats {
     uint64_t partial_bursts, unaccepted_packets, cleanup_polls, descriptor_status_polls;
     uint64_t accepted_per_burst[NTCP_TX_STAGE + 1];
 };
+struct ntcp_mbuf_tx_layout {
+    uint16_t pkt_len_off;
+    uint16_t data_len_off;
+    uint16_t ol_flags_off;
+    uint16_t tx_offload_off;
+    uint64_t tx_ipv4_flag;
+    uint64_t tx_ip_cksum_flag;
+    uint64_t tx_tcp_cksum_flag;
+    uint64_t l2_l3_offload_14_20;
+};
+struct ntcp_tx_alloc_slot {
+    void *mbuf;
+    uint8_t *data;
+};
 struct ntcp_tx_stage {
     uint16_t count;
     uint16_t alloc_count;
     uint16_t prepared;
     uint16_t port;
     uint16_t queue;
-    uint16_t pad_[3];
+    uint16_t default_data_off;
+    uint16_t pkt_len_off;
+    uint16_t data_len_off;
     void *pool;
+    uint64_t pool_base_ol_flags;
+    uint64_t default_fast_ol_flags;
+    uint64_t default_tx_offload;
+    uint8_t default_tx_flags;
+    uint8_t pad0_;
+    uint16_t ol_flags_off;
+    uint16_t tx_offload_off;
+    uint16_t pad1_;
+    uint64_t pad2_;
     void *mbufs[NTCP_TX_STAGE];
-    void *alloc_cache[NTCP_TX_ALLOC_CACHE];
+    struct ntcp_tx_alloc_slot alloc_slots[NTCP_TX_ALLOC_CACHE];
     struct ntcp_tx_queue_stats stats;
 };
+void ntcp_dpdk_mbuf_tx_layout(struct ntcp_mbuf_tx_layout *out);
+void ntcp_dpdk_tx_stage_init(struct ntcp_tx_stage *stage, uint16_t port,
+                             uint16_t queue, void *pool);
+int ntcp_dpdk_refill_fast_path_tx_alloc(struct ntcp_tx_stage *stage, uint8_t csum_flags);
 uint16_t ntcp_dpdk_tx_flush(uint16_t port, uint16_t queue, struct ntcp_tx_stage *stage);
 void ntcp_dpdk_tx_stage_free(struct ntcp_tx_stage *stage);
 // ntcp_dpdk_receive_meta: the mbuf is to be copied, not held.

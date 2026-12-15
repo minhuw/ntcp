@@ -402,6 +402,8 @@ fn scheduled_mbuf_encoding_and_rejection_not_live_launch() {
         assert_eq!(ntcp_test_available(), 1023);
         fast_path_burst_io_and_ipv4_offload(new_io());
         assert_eq!(ntcp_test_available(), 1023);
+        fast_path_in_place_tx_matrix(new_io);
+        assert_eq!(ntcp_test_available(), 1023);
         tx_prepare_batching_and_rejection(new_io());
         assert_eq!(ntcp_test_available(), 1023);
         promote_rx_slot_direct_and_fallback_matrix(new_io());
@@ -467,6 +469,455 @@ unsafe fn fast_path_burst_io_and_ipv4_offload(mut io: Dpdk) {
     assert_eq!((tx.info.l2_len, tx.info.l3_len, tx.info.ol_flags), (14, 20, expected_ol));
     drop((tx, io));
     assert_eq!(unsafe { ntcp_test_available() }, 1023);
+}
+
+unsafe fn fast_path_in_place_tx_matrix(new_io: impl Fn() -> Dpdk) {
+    let expected_ol = |layout: MbufTxLayout, flags: FastPathTxFlags| -> (u64, u16, u16) {
+        if !flags.ipv4_checksum_offload && !flags.tcp_checksum_offload {
+            return (0, 0, 0);
+        }
+        let mut ol = layout.tx_ipv4_flag;
+        if flags.ipv4_checksum_offload {
+            ol |= layout.tx_ip_cksum_flag;
+        }
+        if flags.tcp_checksum_offload {
+            ol |= layout.tx_tcp_cksum_flag;
+        }
+        (ol, 14, 20)
+    };
+
+    // 1. Support check + wire-byte exactness for < 60B (zero-padded over poisoned mbufs) and >= 60B.
+    {
+        let mut io = new_io();
+        assert!(io.fast_path_in_place_tx_supported());
+        let no_offload = FastPathTxFlags::default();
+
+        // Poison 32 mbuf payloads with 0xa5 and return them to the mempool so recycled
+        // mbufs prove zero-padding actually writes zeros over stale tail bytes.
+        for _ in 0..32 {
+            assert_eq!(
+                io.transmit_fast_path_in_place_staged(128, no_offload, |dst| dst.fill(0xa5)).unwrap(),
+                TxOutcome::Submitted,
+            );
+            assert_eq!(io.flush_fast_path_staged().unwrap(), 0);
+            drop(unsafe { TestTx::dequeue_one() });
+        }
+
+        let lengths = [
+            1usize, 2, 3, 4, 7, 8, 15, 16, 27, 28, 31, 32, 33, 44, 53, 54, 55, 58, 59, 60, 61, 64,
+            66, 96, 127, 128,
+        ];
+        for (idx, &len) in lengths.iter().enumerate() {
+            let seed = (idx as u8).wrapping_mul(19).wrapping_add(1);
+            let mut written = false;
+            let outcome = io
+                .transmit_fast_path_in_place_staged(len, no_offload, |dst| {
+                    written = true;
+                    assert_eq!(dst.len(), len);
+                    for (j, byte) in dst.iter_mut().enumerate() {
+                        *byte = seed.wrapping_add(j as u8);
+                    }
+                })
+                .unwrap();
+            assert_eq!((outcome, written), (TxOutcome::Submitted, true));
+            assert_eq!(io.flush_fast_path_staged().unwrap(), 0);
+            let tx = unsafe { TestTx::dequeue_one() };
+            let wire_len = len.max(60);
+            assert_eq!(
+                (tx.info.pkt_len as usize, tx.info.nb_segs, tx.info.ol_flags, tx.info.l2_len, tx.info.l3_len),
+                (wire_len, 1, 0, 0, 0),
+                "len={len}"
+            );
+            let wire = tx.read();
+            for (j, &byte) in wire[..len].iter().enumerate() {
+                assert_eq!(byte, seed.wrapping_add(j as u8), "byte mismatch at len={len} off={j}");
+            }
+            assert!(
+                wire[len..wire_len].iter().all(|&b| b == 0),
+                "non-zero Ethernet padding for len={len}: {:?}",
+                &wire[len..wire_len]
+            );
+        }
+        drop(io);
+        assert_eq!(unsafe { ntcp_test_available() }, 1023);
+    }
+
+    // 2. Offload capability enforcement, all 4 (ipv4, tcp) combinations in steady-state AND
+    //    all 16 mid-cache transitions (including interleaved copy_staged), plus tx_prepare spy.
+    {
+        let mut io = new_io();
+        let all_flags = [
+            FastPathTxFlags { ipv4_checksum_offload: false, tcp_checksum_offload: false },
+            FastPathTxFlags { ipv4_checksum_offload: true, tcp_checksum_offload: false },
+            FastPathTxFlags { ipv4_checksum_offload: false, tcp_checksum_offload: true },
+            FastPathTxFlags { ipv4_checksum_offload: true, tcp_checksum_offload: true },
+        ];
+        for (cap_v4, cap_tcp) in [(false, false), (true, false), (false, true)] {
+            (io.tx_ipv4_checksum, io.tx_checksum) = (cap_v4, cap_tcp);
+            for flags in all_flags {
+                let unsupported =
+                    (flags.ipv4_checksum_offload && !cap_v4) || (flags.tcp_checksum_offload && !cap_tcp);
+                if unsupported {
+                    let mut called = false;
+                    let res = io.transmit_fast_path_in_place_staged(64, flags, |_| called = true);
+                    assert!(matches!(res, Err(TransmitError::Unsupported)));
+                    assert!(!called && io.tx_staged() == 0 && io.tx_stage.alloc_count == 0);
+                }
+            }
+        }
+        drop(io);
+        assert_eq!(unsafe { ntcp_test_available() }, 1023);
+
+        // Steady-state refill check for each of the 4 flag combinations on a fresh adapter.
+        let hdr = build_tcp_header(false, 20, 10, true);
+        for (mode_idx, &flags) in all_flags.iter().enumerate() {
+            let mut io = new_io();
+            (io.tx_ipv4_checksum, io.tx_checksum) = (true, true);
+            let layout = io.mbuf_tx_layout;
+            for pkt_i in 0..4u8 {
+                let outcome = io
+                    .transmit_fast_path_in_place_staged(64, flags, |dst| {
+                        dst[..hdr.len()].copy_from_slice(&hdr);
+                        dst[hdr.len()..64].fill(0x30 + pkt_i);
+                    })
+                    .unwrap();
+                assert_eq!(outcome, TxOutcome::Submitted);
+            }
+            assert_eq!(io.tx_stage.default_tx_flags, mode_idx as u8);
+            assert_eq!(io.flush_fast_path_staged().unwrap(), 0);
+            let exp = expected_ol(layout, flags);
+            for pkt_i in 0..4u8 {
+                let tx = unsafe { TestTx::dequeue_one() };
+                assert_eq!(
+                    (tx.info.pkt_len, tx.info.nb_segs, tx.info.ol_flags, tx.info.l2_len, tx.info.l3_len, tx.info.l4_len, tx.info.tso_segsz),
+                    (64, 1, exp.0, exp.1, exp.2, 0, 0),
+                );
+                let wire = tx.read();
+                assert_eq!((&wire[..hdr.len()], &wire[hdr.len()..64]), (hdr.as_slice(), &[0x30 + pkt_i; 10][..]));
+            }
+            drop(io);
+            assert_eq!(unsafe { ntcp_test_available() }, 1023);
+        }
+
+        // Mid-cache flag-switching matrix: refill with `start`, then while `alloc_count > 0`
+        // emit every `next` via both `in_place_staged` and `copy_staged`.
+        for (start_idx, &start) in all_flags.iter().enumerate() {
+            let mut io = new_io();
+            (io.tx_ipv4_checksum, io.tx_checksum) = (true, true);
+            let layout = io.mbuf_tx_layout;
+            assert_eq!(
+                io.transmit_fast_path_in_place_staged(64, start, |dst| {
+                    dst[..hdr.len()].copy_from_slice(&hdr);
+                    dst[hdr.len()..64].fill(0x77);
+                })
+                .unwrap(),
+                TxOutcome::Submitted,
+            );
+            assert_eq!((io.tx_stage.default_tx_flags, io.tx_stage.alloc_count), (start_idx as u8, (TX_ALLOC_CACHE_LEN - 1) as u16));
+            assert_eq!(io.flush_fast_path_staged().unwrap(), 0);
+            let tx0 = unsafe { TestTx::dequeue_one() };
+            let exp0 = expected_ol(layout, start);
+            assert_eq!((tx0.info.ol_flags, tx0.info.l2_len, tx0.info.l3_len), exp0);
+            drop(tx0);
+
+            for &next in &all_flags {
+                let exp = expected_ol(layout, next);
+                // In-place with possibly mismatched flags (same cached alloc batch).
+                assert_eq!(
+                    io.transmit_fast_path_in_place_staged(64, next, |dst| {
+                        dst[..hdr.len()].copy_from_slice(&hdr);
+                        dst[hdr.len()..64].fill(0x88);
+                    })
+                    .unwrap(),
+                    TxOutcome::Submitted,
+                );
+                // Interleaved copy_staged with possibly mismatched flags from same alloc_slots.
+                assert_eq!(
+                    io.transmit_fast_path_copy_staged(&hdr, &[0x99; 10], next).unwrap(),
+                    TxOutcome::Submitted,
+                );
+                assert_eq!(io.flush_fast_path_staged().unwrap(), 0);
+                for fill in [0x88u8, 0x99u8] {
+                    let tx = unsafe { TestTx::dequeue_one() };
+                    assert_eq!(
+                        (tx.info.pkt_len, tx.info.ol_flags, tx.info.l2_len, tx.info.l3_len),
+                        (64, exp.0, exp.1, exp.2),
+                    );
+                    assert_eq!(&tx.read()[hdr.len()..64], &[fill; 10]);
+                }
+            }
+            assert!(io.tx_stage.alloc_count > 0, "all switches must have occurred inside one cache fill");
+            drop(io);
+            assert_eq!(unsafe { ntcp_test_available() }, 1023);
+        }
+
+        // Verify rte_eth_tx_prepare batching and fast_free_tx skip on in-place TX.
+        let mut io = new_io();
+        let port = io.port;
+        struct SpyGuard(u16);
+        impl Drop for SpyGuard {
+            fn drop(&mut self) {
+                unsafe { ntcp_test_tx_prepare_spy_remove(self.0) };
+            }
+        }
+        unsafe { ntcp_test_tx_prepare_spy_install(port) };
+        let _guard = SpyGuard(port);
+        let spy_stats = || {
+            let (mut calls, mut pkts, mut max_burst, mut doubles) = (0u32, 0u32, 0u32, 0u32);
+            unsafe { ntcp_test_tx_prepare_spy_stats(&mut calls, &mut pkts, &mut max_burst, &mut doubles) };
+            (calls, pkts, max_burst, doubles)
+        };
+        (io.tx_ipv4_checksum, io.tx_checksum) = (true, true);
+        let both = FastPathTxFlags { ipv4_checksum_offload: true, tcp_checksum_offload: true };
+
+        io.fast_free_tx = false;
+        unsafe { ntcp_test_tx_prepare_spy_reset() };
+        for _ in 0..7 {
+            assert_eq!(io.transmit_fast_path_in_place_staged(64, both, |d| d.fill(0x21)).unwrap(), TxOutcome::Submitted);
+        }
+        assert_eq!(spy_stats(), (0, 0, 0, 0));
+        assert_eq!(io.flush_fast_path_staged().unwrap(), 0);
+        assert_eq!(spy_stats(), (1, 7, 7, 0));
+        for _ in 0..7 {
+            drop(unsafe { TestTx::dequeue_one() });
+        }
+
+        io.fast_free_tx = true;
+        unsafe { ntcp_test_tx_prepare_spy_reset() };
+        for _ in 0..5 {
+            assert_eq!(io.transmit_fast_path_in_place_staged(64, both, |d| d.fill(0x22)).unwrap(), TxOutcome::Submitted);
+        }
+        assert_eq!(io.flush_fast_path_staged().unwrap(), 0);
+        assert_eq!(spy_stats(), (0, 0, 0, 0));
+        for _ in 0..5 {
+            drop(unsafe { TestTx::dequeue_one() });
+        }
+
+        io.fast_free_tx = false;
+        unsafe { ntcp_test_tx_prepare_spy_reset() };
+        for _ in 0..5 {
+            assert_eq!(
+                io.transmit_fast_path_in_place_staged(64, FastPathTxFlags::default(), |d| d.fill(0x23)).unwrap(),
+                TxOutcome::Submitted,
+            );
+        }
+        assert_eq!(io.flush_fast_path_staged().unwrap(), 0);
+        assert_eq!(spy_stats(), (0, 0, 0, 0));
+        for _ in 0..5 {
+            drop(unsafe { TestTx::dequeue_one() });
+        }
+        drop(_guard);
+        drop(io);
+        assert_eq!(unsafe { ntcp_test_available() }, 1023);
+    }
+
+    // 3. Error cases & backpressure (ring full, pool exhausted, single-mbuf low-pool fallback).
+    {
+        let mut io = new_io();
+        (io.tx_ipv4_checksum, io.tx_checksum) = (true, true);
+        let no_offload = FastPathTxFlags::default();
+        let offload_cases = [
+            FastPathTxFlags { ipv4_checksum_offload: true, tcp_checksum_offload: false },
+            FastPathTxFlags { ipv4_checksum_offload: false, tcp_checksum_offload: true },
+            FastPathTxFlags { ipv4_checksum_offload: true, tcp_checksum_offload: true },
+        ];
+        assert!(matches!(io.transmit_fast_path_in_place_staged(0, no_offload, |_| unreachable!()), Err(TransmitError::InvalidInput)));
+        for flags in offload_cases {
+            assert!(matches!(io.transmit_fast_path_in_place_staged(0, flags, |_| unreachable!()), Err(TransmitError::InvalidInput)));
+            assert!(matches!(io.transmit_fast_path_in_place_staged(1, flags, |_| unreachable!()), Err(TransmitError::InvalidInput)));
+            assert!(matches!(io.transmit_fast_path_in_place_staged(53, flags, |_| unreachable!()), Err(TransmitError::InvalidInput)));
+        }
+        let over_room = usize::from(io.pool_room) + 1;
+        for bad_len in [over_room, MAX_PACKET_LEN, MAX_PACKET_LEN + 1] {
+            assert!(matches!(io.transmit_fast_path_in_place_staged(bad_len, no_offload, |_| unreachable!()), Err(TransmitError::Unsupported)));
+            assert!(matches!(io.transmit_fast_path_in_place_staged(bad_len, offload_cases[2], |_| unreachable!()), Err(TransmitError::Unsupported)));
+        }
+        assert_eq!((io.tx_staged(), io.tx_stage.alloc_count, unsafe { ntcp_test_available() }), (0, 0, 1023));
+
+        // Exact 54B frame with offload is valid and zero-padded to 60B.
+        assert_eq!(
+            io.transmit_fast_path_in_place_staged(54, offload_cases[2], |d| d.fill(0x54)).unwrap(),
+            TxOutcome::Submitted,
+        );
+        assert_eq!(io.flush_fast_path_staged().unwrap(), 0);
+        let tx54 = unsafe { TestTx::dequeue_one() };
+        let exp_both = expected_ol(io.mbuf_tx_layout, offload_cases[2]);
+        assert_eq!((tx54.info.pkt_len, tx54.info.ol_flags, tx54.info.l2_len, tx54.info.l3_len), (60, exp_both.0, 14, 20));
+        let wire54 = tx54.read();
+        assert_eq!((&wire54[..54], &wire54[54..60]), (&[0x54; 54][..], &[0u8; 6][..]));
+        drop(tx54);
+        drop(io);
+        assert_eq!(unsafe { ntcp_test_available() }, 1023);
+
+        // Pool exhaustion (0 mbufs) -> WouldBlock without calling write, tx_nombuf incremented.
+        // Low-pool (1 mbuf) -> single-mbuf fallback succeeds with exact offload metadata.
+        let mut io = new_io();
+        (io.tx_ipv4_checksum, io.tx_checksum) = (true, true);
+        let nombuf0 = io.tx_nombuf();
+        unsafe { ntcp_test_hold(0) };
+        assert_eq!(
+            io.transmit_fast_path_in_place_staged(64, offload_cases[2], |_| unreachable!("write must not run on nombuf")).unwrap(),
+            TxOutcome::WouldBlock,
+        );
+        assert_eq!((io.tx_nombuf(), io.tx_staged(), unsafe { ntcp_test_available() }), (nombuf0 + 1, 0, 0));
+        unsafe { ntcp_test_release() };
+
+        unsafe { ntcp_test_hold(1) };
+        assert_eq!(
+            io.transmit_fast_path_in_place_staged(64, offload_cases[2], |d| d.fill(0x61)).unwrap(),
+            TxOutcome::Submitted,
+        );
+        assert_eq!((io.tx_stage.alloc_count, io.tx_staged(), unsafe { ntcp_test_available() }), (0, 1, 0));
+        assert_eq!(io.flush_fast_path_staged().unwrap(), 0);
+        let tx_low = unsafe { TestTx::dequeue_one() };
+        assert_eq!((tx_low.info.pkt_len, tx_low.info.ol_flags, tx_low.info.l2_len, tx_low.info.l3_len), (64, exp_both.0, 14, 20));
+        assert_eq!(tx_low.read(), vec![0x61; 64]);
+        drop(tx_low);
+        unsafe { ntcp_test_release() };
+        drop(io);
+        assert_eq!(unsafe { ntcp_test_available() }, 1023);
+
+        // Ring + stage full -> WouldBlock without invoking write or incrementing tx_nombuf.
+        let mut io = new_io();
+        (io.tx_ipv4_checksum, io.tx_checksum) = (true, true);
+        let nombuf_before = io.tx_nombuf();
+        let frames = unsafe {
+            fill_ring(&mut io, |io| {
+                io.transmit_fast_path_in_place_staged(64, offload_cases[2], |d| d.fill(0x44)).unwrap()
+            })
+        };
+        assert_eq!(
+            io.transmit_fast_path_in_place_staged(64, offload_cases[2], |_| unreachable!("write must not run when full")).unwrap(),
+            TxOutcome::WouldBlock,
+        );
+        assert_eq!(io.tx_nombuf(), nombuf_before);
+        unsafe {
+            drain_ring(&mut io, frames, |_| {
+                let tx = TestTx::dequeue_one();
+                assert_eq!((tx.info.pkt_len, tx.read().as_slice()), (64, &[0x44; 64][..]));
+            });
+        }
+        drop(io);
+        assert_eq!(unsafe { ntcp_test_available() }, 1023);
+    }
+
+    // 4. > 64 consecutive frames (80 frames) auto-flushing across stage (32) + alloc-cache (32) boundaries.
+    {
+        let mut io = new_io();
+        (io.tx_ipv4_checksum, io.tx_checksum, io.fast_free_tx) = (true, true, true);
+        let flags = FastPathTxFlags { ipv4_checksum_offload: true, tcp_checksum_offload: true };
+        let exp = expected_ol(io.mbuf_tx_layout, flags);
+        let total_frames = 80usize;
+        let mut received = Vec::with_capacity(total_frames);
+        let stats_before = io.tx_queue_stats().clone();
+
+        for seq in 0..total_frames {
+            let len = 54 + (seq % 75); // 54..=128
+            loop {
+                match io
+                    .transmit_fast_path_in_place_staged(len, flags, |dst| {
+                        dst[0] = seq as u8;
+                        dst[1] = len as u8;
+                        for (j, b) in dst[2..].iter_mut().enumerate() {
+                            *b = (seq as u8).wrapping_mul(7).wrapping_add(j as u8);
+                        }
+                    })
+                    .unwrap()
+                {
+                    TxOutcome::Submitted => break,
+                    TxOutcome::WouldBlock => {
+                        while let Some(tx) = unsafe { TestTx::dequeue() } {
+                            received.push((tx.info, tx.read()));
+                        }
+                    }
+                    TxOutcome::Rejected => panic!("unexpected Rejected"),
+                }
+            }
+            // Drain ring opportunistically once auto-flush pushes a burst into the 7-slot ring.
+            while let Some(tx) = unsafe { TestTx::dequeue() } {
+                received.push((tx.info, tx.read()));
+            }
+        }
+        // Only auto-flushes occurred so far: nonempty_flushes must still equal baseline.
+        assert_eq!(io.tx_queue_stats().nonempty_flushes, stats_before.nonempty_flushes);
+        assert!(io.tx_bursts() >= 2, "expected at least 2 auto-flushes across 80 frames");
+
+        while io.tx_staged() > 0 || unsafe { ntcp_test_tx_count() } > 0 {
+            while let Some(tx) = unsafe { TestTx::dequeue() } {
+                received.push((tx.info, tx.read()));
+            }
+            if io.tx_staged() > 0 {
+                io.flush_fast_path_staged().unwrap();
+            }
+        }
+        assert_eq!(received.len(), total_frames);
+        for (seq, (info, wire)) in received.iter().enumerate() {
+            let len = 54 + (seq % 75);
+            let wire_len = len.max(60);
+            assert_eq!(
+                (info.pkt_len as usize, info.nb_segs, info.ol_flags, info.l2_len, info.l3_len),
+                (wire_len, 1, exp.0, 14, 20),
+                "seq={seq}"
+            );
+            assert_eq!((wire[0], wire[1]), (seq as u8, len as u8), "order mismatch at seq={seq}");
+            for (j, &b) in wire[2..len].iter().enumerate() {
+                assert_eq!(b, (seq as u8).wrapping_mul(7).wrapping_add(j as u8));
+            }
+            assert!(wire[len..wire_len].iter().all(|&b| b == 0));
+        }
+        drop(io);
+        assert_eq!(unsafe { ntcp_test_available() }, 1023);
+    }
+
+    // 5. Panic safety inside `write` closure: zero mbufs leaked on unwind (both warm cache and cold refill).
+    {
+        // Case A: warm cache (`alloc_count > 0`) before panic.
+        let mut io = new_io();
+        let no_offload = FastPathTxFlags::default();
+        assert_eq!(
+            io.transmit_fast_path_in_place_staged(64, no_offload, |d| d.fill(0x11)).unwrap(),
+            TxOutcome::Submitted,
+        );
+        let alloc_before = io.tx_stage.alloc_count;
+        let staged_before = io.tx_staged();
+        assert_eq!((alloc_before, staged_before), ((TX_ALLOC_CACHE_LEN - 1) as u16, 1));
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = io.transmit_fast_path_in_place_staged(64, no_offload, |d| {
+                d.fill(0xee);
+                panic!("simulated writer panic (warm cache)");
+            });
+        }));
+        assert!(unwound.is_err());
+        assert_eq!((io.tx_stage.alloc_count, io.tx_staged()), (alloc_before, staged_before));
+
+        // Subsequent <60B transmit reuses the same mbuf cleanly and zero-pads over the 0xee bytes.
+        assert_eq!(
+            io.transmit_fast_path_in_place_staged(54, no_offload, |d| d.fill(0x22)).unwrap(),
+            TxOutcome::Submitted,
+        );
+        assert_eq!(io.flush_fast_path_staged().unwrap(), 0);
+        let tx0 = unsafe { TestTx::dequeue_one() };
+        let tx1 = unsafe { TestTx::dequeue_one() };
+        assert_eq!(tx0.read(), vec![0x11; 64]);
+        let w1 = tx1.read();
+        assert_eq!((w1.len(), &w1[..54], &w1[54..60]), (60, &[0x22; 54][..], &[0u8; 6][..]));
+        drop((tx0, tx1, io));
+        assert_eq!(unsafe { ntcp_test_available() }, 1023);
+
+        // Case B: cold cache (`alloc_count == 0`) triggers refill, then `write` panics.
+        let mut io = new_io();
+        assert_eq!(io.tx_stage.alloc_count, 0);
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = io.transmit_fast_path_in_place_staged(64, no_offload, |d| {
+                d.fill(0xdd);
+                panic!("simulated writer panic (post-refill)");
+            });
+        }));
+        assert!(unwound.is_err());
+        assert_eq!((io.tx_stage.alloc_count, io.tx_staged()), (TX_ALLOC_CACHE_LEN as u16, 0));
+        drop(io);
+        assert_eq!(unsafe { ntcp_test_available() }, 1023);
+    }
 }
 
 unsafe fn tx_prepare_batching_and_rejection(mut io: Dpdk) {

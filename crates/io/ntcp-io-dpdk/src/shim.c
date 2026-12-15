@@ -32,15 +32,61 @@ _Static_assert(offsetof(struct ntcp_rx_direct, rss_hash) == 8, "RxDirect rss_has
 _Static_assert(offsetof(struct ntcp_rx_direct, length) == 12, "RxDirect length offset");
 _Static_assert(offsetof(struct ntcp_rx_direct, rss_valid) == 14, "RxDirect rss_valid offset");
 _Static_assert(NTCP_TX_ALLOC_CACHE >= 4, "alloc cache must support refill lookahead prefetches");
+_Static_assert(_Alignof(struct rte_mbuf) >= 8, "rte_mbuf must be at least 8-byte aligned");
+_Static_assert(sizeof(((struct rte_mbuf *)0)->pkt_len) == sizeof(uint32_t),
+               "rte_mbuf.pkt_len must be uint32_t");
+_Static_assert(sizeof(((struct rte_mbuf *)0)->data_len) == sizeof(uint16_t),
+               "rte_mbuf.data_len must be uint16_t");
+_Static_assert(sizeof(((struct rte_mbuf *)0)->ol_flags) == sizeof(uint64_t),
+               "rte_mbuf.ol_flags must be uint64_t");
+_Static_assert(sizeof(((struct rte_mbuf *)0)->tx_offload) == sizeof(uint64_t),
+               "rte_mbuf.tx_offload must be uint64_t");
+_Static_assert(offsetof(struct rte_mbuf, pkt_len) <= UINT16_MAX &&
+               offsetof(struct rte_mbuf, pkt_len) % _Alignof(uint32_t) == 0,
+               "rte_mbuf.pkt_len offset/alignment");
+_Static_assert(offsetof(struct rte_mbuf, data_len) <= UINT16_MAX &&
+               offsetof(struct rte_mbuf, data_len) % _Alignof(uint16_t) == 0,
+               "rte_mbuf.data_len offset/alignment");
+_Static_assert(offsetof(struct rte_mbuf, ol_flags) <= UINT16_MAX &&
+               offsetof(struct rte_mbuf, ol_flags) % _Alignof(uint64_t) == 0,
+               "rte_mbuf.ol_flags offset/alignment");
+_Static_assert(offsetof(struct rte_mbuf, tx_offload) <= UINT16_MAX &&
+               offsetof(struct rte_mbuf, tx_offload) % _Alignof(uint64_t) == 0,
+               "rte_mbuf.tx_offload offset/alignment");
+_Static_assert(sizeof(struct ntcp_mbuf_tx_layout) == 40, "MbufTxLayout size mismatch");
+_Static_assert(offsetof(struct ntcp_mbuf_tx_layout, pkt_len_off) == 0, "MbufTxLayout pkt_len_off");
+_Static_assert(offsetof(struct ntcp_mbuf_tx_layout, data_len_off) == 2, "MbufTxLayout data_len_off");
+_Static_assert(offsetof(struct ntcp_mbuf_tx_layout, ol_flags_off) == 4, "MbufTxLayout ol_flags_off");
+_Static_assert(offsetof(struct ntcp_mbuf_tx_layout, tx_offload_off) == 6, "MbufTxLayout tx_offload_off");
+_Static_assert(offsetof(struct ntcp_mbuf_tx_layout, tx_ipv4_flag) == 8, "MbufTxLayout tx_ipv4_flag");
+_Static_assert(offsetof(struct ntcp_mbuf_tx_layout, tx_ip_cksum_flag) == 16, "MbufTxLayout tx_ip_cksum_flag");
+_Static_assert(offsetof(struct ntcp_mbuf_tx_layout, tx_tcp_cksum_flag) == 24, "MbufTxLayout tx_tcp_cksum_flag");
+_Static_assert(offsetof(struct ntcp_mbuf_tx_layout, l2_l3_offload_14_20) == 32, "MbufTxLayout l2_l3_offload_14_20");
 _Static_assert(offsetof(struct ntcp_tx_stage, count) == 0, "TxStage count offset");
 _Static_assert(offsetof(struct ntcp_tx_stage, alloc_count) == 2, "TxStage alloc_count offset");
 _Static_assert(offsetof(struct ntcp_tx_stage, prepared) == 4, "TxStage prepared offset");
 _Static_assert(offsetof(struct ntcp_tx_stage, port) == 6, "TxStage port offset");
 _Static_assert(offsetof(struct ntcp_tx_stage, queue) == 8, "TxStage queue offset");
+_Static_assert(offsetof(struct ntcp_tx_stage, default_data_off) == 10, "TxStage default_data_off offset");
+_Static_assert(offsetof(struct ntcp_tx_stage, pkt_len_off) == 12, "TxStage pkt_len_off offset");
+_Static_assert(offsetof(struct ntcp_tx_stage, data_len_off) == 14, "TxStage data_len_off offset");
 _Static_assert(offsetof(struct ntcp_tx_stage, pool) == 16, "TxStage pool offset");
-_Static_assert(offsetof(struct ntcp_tx_stage, mbufs) == 24, "TxStage mbufs offset");
-_Static_assert(offsetof(struct ntcp_tx_stage, alloc_cache) == 24 + sizeof(void *) * NTCP_TX_STAGE,
-               "TxStage alloc_cache offset");
+_Static_assert(offsetof(struct ntcp_tx_stage, pool_base_ol_flags) == 24, "TxStage pool_base_ol_flags offset");
+_Static_assert(offsetof(struct ntcp_tx_stage, default_fast_ol_flags) == 32, "TxStage default_fast_ol_flags offset");
+_Static_assert(offsetof(struct ntcp_tx_stage, default_tx_offload) == 40, "TxStage default_tx_offload offset");
+_Static_assert(offsetof(struct ntcp_tx_stage, default_tx_flags) == 48, "TxStage default_tx_flags offset");
+_Static_assert(offsetof(struct ntcp_tx_stage, ol_flags_off) == 50, "TxStage ol_flags_off offset");
+_Static_assert(offsetof(struct ntcp_tx_stage, tx_offload_off) == 52, "TxStage tx_offload_off offset");
+_Static_assert(sizeof(struct ntcp_tx_alloc_slot) == 16, "TxAllocSlot size mismatch");
+_Static_assert(offsetof(struct ntcp_tx_alloc_slot, mbuf) == 0, "TxAllocSlot mbuf offset");
+_Static_assert(offsetof(struct ntcp_tx_alloc_slot, data) == 8, "TxAllocSlot data offset");
+_Static_assert(offsetof(struct ntcp_tx_stage, mbufs) == 64, "TxStage mbufs offset");
+_Static_assert(offsetof(struct ntcp_tx_stage, alloc_slots) == 64 + sizeof(void *) * NTCP_TX_STAGE,
+               "TxStage alloc_slots offset");
+_Static_assert(offsetof(struct ntcp_tx_stage, stats) ==
+               64 + sizeof(void *) * NTCP_TX_STAGE +
+                   sizeof(struct ntcp_tx_alloc_slot) * NTCP_TX_ALLOC_CACHE,
+               "TxStage stats offset");
 
 int ntcp_dpdk_get_mtu(uint16_t port, uint16_t *mtu) {
     return rte_eth_dev_get_mtu(port, mtu);
@@ -569,14 +615,73 @@ void ntcp_dpdk_tx_stage_free(struct ntcp_tx_stage *stage) {
     }
     stage->prepared = 0;
     if (stage->alloc_count) {
-        rte_pktmbuf_free_bulk((struct rte_mbuf **)stage->alloc_cache, stage->alloc_count);
+        struct rte_mbuf *tmp[NTCP_TX_ALLOC_CACHE];
+        uint16_t n = stage->alloc_count;
+        for (uint16_t k = 0; k < n; ++k) {
+            tmp[k] = (struct rte_mbuf *)stage->alloc_slots[k].mbuf;
+        }
+        rte_pktmbuf_free_bulk(tmp, n);
         stage->alloc_count = 0;
     }
 }
 
-static inline void reset_tx_mbuf(struct rte_mbuf *m, uint64_t ol_flags, uint16_t data_off) {
+void ntcp_dpdk_mbuf_tx_layout(struct ntcp_mbuf_tx_layout *out) {
+    out->pkt_len_off = (uint16_t)offsetof(struct rte_mbuf, pkt_len);
+    out->data_len_off = (uint16_t)offsetof(struct rte_mbuf, data_len);
+    out->ol_flags_off = (uint16_t)offsetof(struct rte_mbuf, ol_flags);
+    out->tx_offload_off = (uint16_t)offsetof(struct rte_mbuf, tx_offload);
+    out->tx_ipv4_flag = RTE_MBUF_F_TX_IPV4;
+    out->tx_ip_cksum_flag = RTE_MBUF_F_TX_IP_CKSUM;
+    out->tx_tcp_cksum_flag = RTE_MBUF_F_TX_TCP_CKSUM;
+    out->l2_l3_offload_14_20 =
+        ((uint64_t)14u << RTE_MBUF_L2_LEN_OFS) | ((uint64_t)20u << RTE_MBUF_L3_LEN_OFS);
+}
+
+void ntcp_dpdk_tx_stage_init(struct ntcp_tx_stage *stage, uint16_t port,
+                             uint16_t queue, void *pool) {
+    memset(stage, 0, sizeof(*stage));
+    struct rte_mempool *mp = (struct rte_mempool *)pool;
+    const uint16_t data_room = rte_pktmbuf_data_room_size(mp);
+    const uint16_t data_off =
+        data_room < RTE_PKTMBUF_HEADROOM ? data_room : (uint16_t)RTE_PKTMBUF_HEADROOM;
+    const uint64_t base_ol =
+        (rte_pktmbuf_priv_flags(mp) & RTE_PKTMBUF_POOL_F_PINNED_EXT_BUF)
+            ? RTE_MBUF_F_EXTERNAL
+            : 0;
+    stage->port = port;
+    stage->queue = queue;
+    stage->default_data_off = data_off;
+    stage->pkt_len_off = (uint16_t)offsetof(struct rte_mbuf, pkt_len);
+    stage->data_len_off = (uint16_t)offsetof(struct rte_mbuf, data_len);
+    stage->pool = pool;
+    stage->pool_base_ol_flags = base_ol;
+    stage->default_fast_ol_flags = base_ol;
+    stage->default_tx_offload = 0;
+    stage->default_tx_flags = 0;
+    stage->ol_flags_off = (uint16_t)offsetof(struct rte_mbuf, ol_flags);
+    stage->tx_offload_off = (uint16_t)offsetof(struct rte_mbuf, tx_offload);
+}
+
+static inline uint64_t fast_tx_ol_flags(uint64_t base_ol, uint8_t csum_flags) {
+    if (!csum_flags) {
+        return base_ol;
+    }
+    uint64_t ol = base_ol | RTE_MBUF_F_TX_IPV4;
+    if (csum_flags & NTCP_FAST_TX_IPV4_CSUM) ol |= RTE_MBUF_F_TX_IP_CKSUM;
+    if (csum_flags & NTCP_FAST_TX_TCP_CSUM) ol |= RTE_MBUF_F_TX_TCP_CKSUM;
+    return ol;
+}
+
+static inline uint64_t fast_tx_offload_val(uint8_t csum_flags) {
+    return csum_flags
+        ? (((uint64_t)14u << RTE_MBUF_L2_LEN_OFS) | ((uint64_t)20u << RTE_MBUF_L3_LEN_OFS))
+        : 0;
+}
+
+static inline uint8_t *reset_tx_mbuf(struct rte_mbuf *m, uint64_t ol_flags,
+                                     uint64_t tx_offload, uint16_t data_off) {
     m->pkt_len = 0;
-    m->tx_offload = 0;
+    m->tx_offload = tx_offload;
     m->vlan_tci = 0;
     m->vlan_tci_outer = 0;
     m->port = RTE_MBUF_PORT_INVALID;
@@ -585,60 +690,61 @@ static inline void reset_tx_mbuf(struct rte_mbuf *m, uint64_t ol_flags, uint16_t
     m->data_off = data_off;
     m->data_len = 0;
     __rte_mbuf_sanity_check(m, 1);
+    return (uint8_t *)m->buf_addr + data_off;
 }
 
-__attribute__((noinline))
-static struct rte_mbuf *alloc_fast_path_mbuf_refill(struct ntcp_tx_stage *stage, void *pool) {
-    struct rte_mempool *mp = (struct rte_mempool *)pool;
-    struct rte_mbuf **cache = (struct rte_mbuf **)stage->alloc_cache;
-    if (likely(rte_mbuf_raw_alloc_bulk(mp, cache, NTCP_TX_ALLOC_CACHE) == 0)) {
-        const uint64_t ol_flags =
-            (rte_pktmbuf_priv_flags(mp) & RTE_PKTMBUF_POOL_F_PINNED_EXT_BUF)
-                ? RTE_MBUF_F_EXTERNAL
-                : 0;
-        const uint16_t data_room = rte_pktmbuf_data_room_size(mp);
-        const uint16_t data_off =
-            data_room < RTE_PKTMBUF_HEADROOM ? data_room : (uint16_t)RTE_PKTMBUF_HEADROOM;
+int ntcp_dpdk_refill_fast_path_tx_alloc(struct ntcp_tx_stage *stage, uint8_t csum_flags) {
+    if (unlikely(stage->alloc_count != 0)) {
+        return 1;
+    }
+    struct rte_mempool *mp = (struct rte_mempool *)stage->pool;
+    struct ntcp_tx_alloc_slot *slots = stage->alloc_slots;
+    const uint8_t want = csum_flags & (NTCP_FAST_TX_IPV4_CSUM | NTCP_FAST_TX_TCP_CSUM);
+    const uint64_t ol_flags = fast_tx_ol_flags(stage->pool_base_ol_flags, want);
+    const uint64_t tx_offload = fast_tx_offload_val(want);
+    const uint16_t data_off = stage->default_data_off;
+    struct rte_mbuf *tmp[NTCP_TX_ALLOC_CACHE];
+    if (likely(rte_mbuf_raw_alloc_bulk(mp, tmp, NTCP_TX_ALLOC_CACHE) == 0)) {
         for (unsigned int k = 0; k < 4; ++k) {
-            uint8_t *pf = (uint8_t *)cache[k];
+            uint8_t *pf = (uint8_t *)tmp[k];
             __builtin_prefetch(pf, 1, 3);
             __builtin_prefetch(pf + 64, 1, 3);
         }
         for (unsigned int k = 0; k < NTCP_TX_ALLOC_CACHE - 4; ++k) {
-            uint8_t *pf = (uint8_t *)cache[k + 4];
+            uint8_t *pf = (uint8_t *)tmp[k + 4];
             __builtin_prefetch(pf, 1, 3);
             __builtin_prefetch(pf + 64, 1, 3);
-            reset_tx_mbuf(cache[k], ol_flags, data_off);
+            struct rte_mbuf *m = tmp[k];
+            slots[k].mbuf = m;
+            slots[k].data = reset_tx_mbuf(m, ol_flags, tx_offload, data_off);
         }
         for (unsigned int k = NTCP_TX_ALLOC_CACHE - 4; k < NTCP_TX_ALLOC_CACHE; ++k) {
-            reset_tx_mbuf(cache[k], ol_flags, data_off);
+            struct rte_mbuf *m = tmp[k];
+            slots[k].mbuf = m;
+            slots[k].data = reset_tx_mbuf(m, ol_flags, tx_offload, data_off);
         }
-        stage->alloc_count = NTCP_TX_ALLOC_CACHE - 1;
-        struct rte_mbuf *m = cache[NTCP_TX_ALLOC_CACHE - 1];
-        struct rte_mbuf *next = cache[NTCP_TX_ALLOC_CACHE - 2];
-        __builtin_prefetch(rte_pktmbuf_mtod(next, void *), 1, 3);
-        __builtin_prefetch(cache[NTCP_TX_ALLOC_CACHE - 3], 1, 3);
-        return m;
+        stage->default_tx_flags = want;
+        stage->default_fast_ol_flags = ol_flags;
+        stage->default_tx_offload = tx_offload;
+        stage->alloc_count = NTCP_TX_ALLOC_CACHE;
+        __builtin_prefetch(slots[NTCP_TX_ALLOC_CACHE - 1].data, 1, 3);
+        __builtin_prefetch(slots[NTCP_TX_ALLOC_CACHE - 2].data, 1, 3);
+        return 1;
     }
-    return rte_pktmbuf_alloc(mp);
-}
-
-static inline struct rte_mbuf *alloc_fast_path_mbuf(struct ntcp_tx_stage *stage, void *pool) {
-    uint16_t n = stage->alloc_count;
-    if (unlikely(n == 0)) {
-        return alloc_fast_path_mbuf_refill(stage, pool);
+    struct rte_mbuf *m = rte_pktmbuf_alloc(mp);
+    if (unlikely(!m)) {
+        return 0;
     }
-    n--;
-    stage->alloc_count = n;
-    struct rte_mbuf *m = (struct rte_mbuf *)stage->alloc_cache[n];
-    if (likely(n > 0)) {
-        struct rte_mbuf *next = (struct rte_mbuf *)stage->alloc_cache[n - 1];
-        __builtin_prefetch(rte_pktmbuf_mtod(next, void *), 1, 3);
-        if (likely(n > 1)) {
-            __builtin_prefetch(stage->alloc_cache[n - 2], 1, 3);
-        }
-    }
-    return m;
+    m->ol_flags = ol_flags;
+    m->tx_offload = tx_offload;
+    slots[0].mbuf = m;
+    slots[0].data = (uint8_t *)m->buf_addr + m->data_off;
+    stage->default_tx_flags = want;
+    stage->default_fast_ol_flags = ol_flags;
+    stage->default_tx_offload = tx_offload;
+    stage->alloc_count = 1;
+    __builtin_prefetch(slots[0].data, 1, 3);
+    return 1;
 }
 
 static inline void copy_small_tx_inline(uint8_t * restrict dst, const uint8_t * restrict src,
@@ -732,7 +838,6 @@ static int transmit_fast_path_copy_staged_slow(struct ntcp_tx_stage *stage,
                                                uint32_t flags) {
     uint16_t port = stage->port;
     uint16_t queue = stage->queue;
-    void *pool = stage->pool;
     if (unlikely(header_length > NTCP_DPDK_MAX_PACKET_LEN ||
                  payload_length > NTCP_DPDK_MAX_PACKET_LEN))
         return -EMSGSIZE;
@@ -744,19 +849,28 @@ static int transmit_fast_path_copy_staged_slow(struct ntcp_tx_stage *stage,
     size_t wire_len = total < 60 ? 60 : total;
     if (unlikely(!stage_room(port, queue, stage)))
         return 0;
-    struct rte_mbuf *m = alloc_fast_path_mbuf(stage, pool);
-    if (unlikely(!m))
-        return NTCP_DPDK_NOMBUF;
+    const uint8_t csum_flags =
+        (uint8_t)(flags & (NTCP_FAST_TX_IPV4_CSUM | NTCP_FAST_TX_TCP_CSUM));
+    if (stage->alloc_count == 0) {
+        if (unlikely(!ntcp_dpdk_refill_fast_path_tx_alloc(stage, csum_flags))) {
+            return NTCP_DPDK_NOMBUF;
+        }
+    }
+    uint32_t rem = (uint32_t)stage->alloc_count - 1u;
+    struct ntcp_tx_alloc_slot slot = stage->alloc_slots[rem];
+    struct rte_mbuf *m = (struct rte_mbuf *)slot.mbuf;
     size_t room = rte_pktmbuf_tailroom(m);
     if (unlikely(wire_len > room)) {
-        if (stage->alloc_count < NTCP_TX_ALLOC_CACHE) {
-            stage->alloc_cache[stage->alloc_count++] = m;
-        } else {
-            rte_pktmbuf_free(m);
-        }
         return -ENOTSUP;
     }
-    uint8_t *dst = rte_pktmbuf_mtod(m, uint8_t *);
+    stage->alloc_count = (uint16_t)rem;
+    uint8_t *dst = slot.data;
+    if (likely(rem > 0)) {
+        __builtin_prefetch(stage->alloc_slots[rem - 1].data, 1, 3);
+        if (likely(rem > 1)) {
+            __builtin_prefetch(stage->alloc_slots[rem - 2].mbuf, 1, 3);
+        }
+    }
     if (header_length) {
         if (likely(header_length <= 128)) {
             copy_small_tx_inline(dst, header, header_length);
@@ -776,18 +890,13 @@ static int transmit_fast_path_copy_staged_slow(struct ntcp_tx_stage *stage,
     }
     m->data_len = (uint16_t)wire_len;
     m->pkt_len = (uint32_t)wire_len;
+    if (unlikely(csum_flags != stage->default_tx_flags)) {
+        m->tx_offload = fast_tx_offload_val(csum_flags);
+        m->ol_flags = fast_tx_ol_flags(stage->pool_base_ol_flags, csum_flags);
+    }
     uint16_t idx = stage->count;
-    if (flags & (NTCP_FAST_TX_IPV4_CSUM | NTCP_FAST_TX_TCP_CSUM)) {
-        m->tx_offload = ((uint64_t)14u << RTE_MBUF_L2_LEN_OFS) |
-                        ((uint64_t)20u << RTE_MBUF_L3_LEN_OFS);
-        uint64_t ol = RTE_MBUF_F_TX_IPV4;
-        if (flags & NTCP_FAST_TX_IPV4_CSUM) ol |= RTE_MBUF_F_TX_IP_CKSUM;
-        if (flags & NTCP_FAST_TX_TCP_CSUM) ol |= RTE_MBUF_F_TX_TCP_CKSUM;
-        m->ol_flags = ol;
-        if ((flags & NTCP_FAST_TX_FAST_FREE) && stage->prepared == idx) {
-            stage->prepared = idx + 1;
-        }
-    } else if (stage->prepared == idx) {
+    if ((csum_flags == 0 || (flags & NTCP_FAST_TX_FAST_FREE)) &&
+        stage->prepared == idx) {
         stage->prepared = idx + 1;
     }
     stage->mbufs[idx] = m;
@@ -813,13 +922,15 @@ int ntcp_dpdk_transmit_fast_path_copy_staged(struct ntcp_tx_stage *stage,
     if (unlikely(total == 0)) {
         return -EINVAL;
     }
-    struct rte_mbuf *m = (struct rte_mbuf *)stage->alloc_cache[alloc_n - 1];
+    uint32_t rem = alloc_n - 1u;
+    struct ntcp_tx_alloc_slot slot = stage->alloc_slots[rem];
+    struct rte_mbuf *m = (struct rte_mbuf *)slot.mbuf;
     uint16_t room = rte_pktmbuf_tailroom(m);
     if (unlikely((total < 60 ? 60u : total) > room)) {
         return -ENOTSUP;
     }
-    stage->alloc_count = (uint16_t)(alloc_n - 1);
-    uint8_t *dst = rte_pktmbuf_mtod(m, uint8_t *);
+    stage->alloc_count = (uint16_t)rem;
+    uint8_t *dst = slot.data;
     if (likely(header_length)) {
         copy_small_tx_inline(dst, header, header_length);
     }
@@ -831,28 +942,23 @@ int ntcp_dpdk_transmit_fast_path_copy_staged(struct ntcp_tx_stage *stage,
         zero_small_pad(dst + total, 60 - total);
         wire_len = 60;
     }
-    uint32_t rem = stage->alloc_count;
     if (likely(rem > 0)) {
-        struct rte_mbuf *next = (struct rte_mbuf *)stage->alloc_cache[rem - 1];
-        __builtin_prefetch(rte_pktmbuf_mtod(next, void *), 1, 3);
+        __builtin_prefetch(stage->alloc_slots[rem - 1].data, 1, 3);
         if (likely(rem > 1)) {
-            __builtin_prefetch(stage->alloc_cache[rem - 2], 1, 3);
+            __builtin_prefetch(stage->alloc_slots[rem - 2].mbuf, 1, 3);
         }
     }
     m->data_len = (uint16_t)wire_len;
     m->pkt_len = wire_len;
+    const uint8_t csum_flags =
+        (uint8_t)(flags & (NTCP_FAST_TX_IPV4_CSUM | NTCP_FAST_TX_TCP_CSUM));
+    if (unlikely(csum_flags != stage->default_tx_flags)) {
+        m->tx_offload = fast_tx_offload_val(csum_flags);
+        m->ol_flags = fast_tx_ol_flags(stage->pool_base_ol_flags, csum_flags);
+    }
     uint16_t stage_n = stage->count;
-    if (flags & (NTCP_FAST_TX_IPV4_CSUM | NTCP_FAST_TX_TCP_CSUM)) {
-        m->tx_offload = ((uint64_t)14u << RTE_MBUF_L2_LEN_OFS) |
-                        ((uint64_t)20u << RTE_MBUF_L3_LEN_OFS);
-        uint64_t ol = RTE_MBUF_F_TX_IPV4;
-        if (flags & NTCP_FAST_TX_IPV4_CSUM) ol |= RTE_MBUF_F_TX_IP_CKSUM;
-        if (flags & NTCP_FAST_TX_TCP_CSUM) ol |= RTE_MBUF_F_TX_TCP_CKSUM;
-        m->ol_flags = ol;
-        if ((flags & NTCP_FAST_TX_FAST_FREE) && stage->prepared == stage_n) {
-            stage->prepared = stage_n + 1;
-        }
-    } else if (stage->prepared == stage_n) {
+    if ((csum_flags == 0 || (flags & NTCP_FAST_TX_FAST_FREE)) &&
+        stage->prepared == stage_n) {
         stage->prepared = stage_n + 1;
     }
     stage->mbufs[stage_n] = m;
