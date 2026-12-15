@@ -591,32 +591,47 @@ impl SendBuffer {
         offset
     }
 
+    #[inline]
+    fn settle_ptb(&mut self) {
+        if self.ptb.is_empty() {
+            debug_assert_eq!(self.ptb, PtbMarks::default());
+            self.has_ptb = false;
+        }
+    }
+
     pub(crate) fn mark_ptb(&mut self, offset: usize, count: usize) -> usize {
         if count == 0 || offset >= self.len { return 0; }
-        self.has_ptb = true;
-        self.ptb.mark_ptb(offset, count, self.len)
+        let added = self.ptb.mark_ptb(offset, count, self.len);
+        self.has_ptb = !self.ptb.is_empty();
+        added
     }
 
     pub(crate) fn release_ptb(&mut self, offset: usize, count: usize) -> (usize, usize) {
         if !self.has_ptb { debug_assert_eq!(self.ptb, PtbMarks::default()); return (0, 0); }
-        self.ptb.release_ptb(offset, count, self.len)
+        let res = self.ptb.release_ptb(offset, count, self.len);
+        self.settle_ptb();
+        res
     }
 
     pub(crate) fn mark_ptb_copy(&mut self, offset: usize, count: usize) -> usize {
         if count == 0 || offset >= self.len { return 0; }
-        self.has_ptb = true;
-        self.ptb.mark_ptb_copy(offset, count, self.len)
+        let added = self.ptb.mark_ptb_copy(offset, count, self.len);
+        self.has_ptb = !self.ptb.is_empty();
+        added
     }
 
     pub(crate) fn clear_ptb_copy(&mut self, offset: usize, count: usize) -> usize {
         if !self.has_ptb { debug_assert_eq!(self.ptb, PtbMarks::default()); return 0; }
-        self.ptb.clear_ptb_copy(offset, count, self.len)
+        let cleared = self.ptb.clear_ptb_copy(offset, count, self.len);
+        self.settle_ptb();
+        cleared
     }
 
     pub(crate) fn mark_retransmitted(&mut self, offset: usize, count: usize) -> usize {
         if count == 0 || offset >= self.len { return 0; }
-        self.has_ptb = true;
-        self.ptb.mark_retransmitted(offset, count, self.len)
+        let cleared = self.ptb.mark_retransmitted(offset, count, self.len);
+        self.has_ptb = !self.ptb.is_empty();
+        cleared
     }
 
     pub(crate) fn next_ptb(&self, offset: usize, end: usize, limit: usize) -> Option<(usize, usize)> {
@@ -678,7 +693,10 @@ impl SendBuffer {
             }
         }
         self.len = len;
-        if self.has_ptb { self.ptb.truncate(len); }
+        if self.has_ptb {
+            self.ptb.truncate(len);
+            self.settle_ptb();
+        }
         if self.push_end > len { self.find_last_push(); }
         if self.eor_end > len { self.eor_end = self.find_last_flag(FLAG_EOR); }
     }
@@ -734,7 +752,10 @@ impl SendBuffer {
         }
         self.len -= count;
         self.head = self.head.wrapping_add(count as u32);
-        if self.has_ptb { self.ptb.drop_prefix(count); }
+        if self.has_ptb {
+            self.ptb.drop_prefix(count);
+            self.settle_ptb();
+        }
         self.push_end = self.push_end.saturating_sub(count);
         self.eor_end = self.eor_end.saturating_sub(count);
     }
@@ -1008,6 +1029,10 @@ impl SendBuffer {
 
     #[cfg(test)]
     fn debug_check_invariants(&self) {
+        assert_eq!(self.has_ptb, !self.ptb.is_empty());
+        if !self.has_ptb {
+            assert_eq!(self.ptb, PtbMarks::default());
+        }
         if matches!(self.mode, EntryMode::Copied { .. }) {
             assert!(self.len > 0 && self.entries.is_empty() && self.entries.capacity() >= SEND_ENTRY_RESERVE);
             assert!((self.push_end == 0 || self.push_end == self.len) && (self.eor_end == 0 || self.eor_end == self.len));
@@ -1226,6 +1251,98 @@ mod tests {
         send.truncate(&mut pool, 3);
         send.debug_check_invariants();
         send.clear_chunks(&mut pool);
+        pool.release_tail();
+        assert_eq!(pool.live(), 0);
+    }
+
+    #[test]
+    fn ptb_marks_clear_has_ptb_across_inline_and_heap_partial_removals() {
+        let (mut pool, mut send) = (TxPool::heap(64), SendBuffer::new(256).unwrap());
+
+        for heap_spilled in [false, true] {
+            let runs = if heap_spilled { 6 } else { 3 };
+            assert_eq!(send.write(&mut pool, &[0xAB; 200]), 200);
+            assert!(!send.has_ptb_marks());
+            // Empty/out-of-range marks must never set `has_ptb`.
+            assert_eq!((send.mark_ptb(0, 0), send.mark_ptb(200, 8), send.mark_ptb_copy(0, 0), send.mark_retransmitted(200, 4)), (0, 0, 0, 0));
+            assert!(!send.has_ptb_marks());
+            send.debug_check_invariants();
+
+            // 1. `acknowledge_partial`: retires retransmitted prefix while `send.len() > 0` (never empties buffer).
+            for k in 0..runs {
+                assert_eq!(send.mark_retransmitted(k * 16, 8), 0);
+            }
+            assert!(send.has_ptb_marks());
+            assert_eq!(send.ptb_storage_bytes() > 0, heap_spilled);
+            send.debug_check_invariants();
+            send.acknowledge(&mut pool, 16).unwrap();
+            assert!(send.len() > 0 && send.has_ptb_marks());
+            send.debug_check_invariants();
+            let prefix_end = (runs - 1) * 16;
+            send.acknowledge(&mut pool, prefix_end).unwrap();
+            assert!(send.len() > 0 && !send.has_ptb_marks() && send.ptb_storage_bytes() == 0);
+            assert_eq!(send.ptb, PtbMarks::default());
+            assert_eq!((send.next_ptb(0, send.len(), 64), send.next_ptb_copy(0, send.len()), send.count_ptb(0, send.len())), (None, None, 0));
+            send.debug_check_invariants();
+
+            // 2. `truncate`: drops marked tail while `send.len() > 0`.
+            send.clear_chunks(&mut pool);
+            assert_eq!(send.write(&mut pool, &[0xCD; 200]), 200);
+            for k in 0..runs {
+                let off = 40 + k * 16;
+                assert_eq!(send.mark_ptb(off, 8), 8);
+                assert_eq!(send.mark_ptb_copy(off, 4), 4);
+                assert_eq!(send.mark_retransmitted(off + 8, 4), 0);
+            }
+            assert!(send.has_ptb_marks() && (send.ptb_storage_bytes() > 0) == heap_spilled);
+            send.truncate(&mut pool, 40);
+            assert!(send.len() == 40 && !send.has_ptb_marks() && send.ptb_storage_bytes() == 0);
+            assert_eq!(send.ptb, PtbMarks::default());
+            assert_eq!(send.release_ptb(0, 40), (0, 0));
+            send.debug_check_invariants();
+
+            // 3. `release_ptb`: clears all pending + copy marks while `send.len() > 0`.
+            send.clear_chunks(&mut pool);
+            assert_eq!(send.write(&mut pool, &[0xEF; 200]), 200);
+            for k in 0..runs {
+                let off = 10 + k * 16;
+                assert_eq!(send.mark_ptb(off, 8), 8);
+                assert_eq!(send.mark_ptb_copy(off, 8), 8);
+            }
+            assert!(send.has_ptb_marks() && (send.ptb_storage_bytes() > 0) == heap_spilled);
+            assert_eq!(send.release_ptb(10, 8), (8, 8));
+            assert!(send.has_ptb_marks());
+            send.debug_check_invariants();
+            let rem_bytes = (runs - 1) * 8;
+            assert_eq!(send.release_ptb(0, 200), (rem_bytes, rem_bytes));
+            assert!(!send.has_ptb_marks() && send.ptb_storage_bytes() == 0 && send.ptb == PtbMarks::default());
+            assert_eq!(send.clear_ptb_copy(0, 200), 0);
+            send.debug_check_invariants();
+
+            // `release_ptb` must keep `has_ptb == true` while `retransmitted` remains, then partial ACK clears it.
+            assert_eq!(send.mark_ptb(0, 8), 8);
+            assert_eq!(send.mark_retransmitted(0, 4), 4);
+            assert_eq!(send.release_ptb(0, 8), (4, 0));
+            assert!(send.has_ptb_marks());
+            send.debug_check_invariants();
+            send.acknowledge(&mut pool, 4).unwrap();
+            assert!(send.len() > 0 && !send.has_ptb_marks() && send.ptb == PtbMarks::default());
+            send.debug_check_invariants();
+
+            // 4. `clear_ptb_copy`: clears copy-only marks while `send.len() > 0`.
+            for k in 0..runs {
+                assert_eq!(send.mark_ptb_copy(k * 16, 8), 8);
+            }
+            assert!(send.has_ptb_marks() && (send.ptb_storage_bytes() > 0) == heap_spilled);
+            assert_eq!(send.clear_ptb_copy(0, 16), 8);
+            assert!(send.has_ptb_marks());
+            send.debug_check_invariants();
+            assert_eq!(send.clear_ptb_copy(0, send.len()), (runs - 1) * 8);
+            assert!(!send.has_ptb_marks() && send.ptb_storage_bytes() == 0 && send.ptb == PtbMarks::default());
+            send.debug_check_invariants();
+
+            send.clear_chunks(&mut pool);
+        }
         pool.release_tail();
         assert_eq!(pool.live(), 0);
     }

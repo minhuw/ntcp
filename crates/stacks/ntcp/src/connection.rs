@@ -15168,12 +15168,7 @@ impl Connection {
                     return Err(R::SendOrFlightIneligible);
                 }
             }
-        } else if self.send.len() != 0
-            || self.snd_una != self.snd_nxt
-            || self.send_base != self.snd_una
-            || self.rack.len() != 0
-            || !self.rack.valid()
-        {
+        } else if !self.fast_path_zero_flight_idle() || !self.rack.valid() {
             return Err(R::SendOrFlightIneligible);
         }
         let peer_wnd_wire = (self.snd_wnd >> peer_shift) as u16;
@@ -15195,13 +15190,16 @@ impl Connection {
     }
 
     #[inline]
+    pub(crate) fn fast_path_zero_flight_idle(&self) -> bool {
+        self.send.len() == 0
+            && self.snd_una == self.snd_nxt
+            && self.send_base == self.snd_una
+            && self.rack.len() == 0
+    }
+
+    #[inline]
     pub(crate) fn fast_path_eligible_quick(&self, max_payload_per_flight: u16) -> bool {
-        if self.send.len() != 0
-            || self.snd_una != self.snd_nxt
-            || self.send_base != self.snd_una
-            || self.rack.len() != 0
-            || !self.rack.valid()
-        {
+        if !self.fast_path_zero_flight_idle() || !self.rack.valid() {
             return false;
         }
         let Ok((_, eff_mss)) = self.fast_path_check_core(false, true, max_payload_per_flight, None)

@@ -4810,17 +4810,25 @@ impl<P: PacketIo> Network<P> {
                                     }
                                     FastPathPipeRxOutcome::SlowPath(reason) => {
                                         core::hint::cold_path();
-                                        self.fast_path.as_deref_mut().unwrap().stats.rx_fallbacks[reason.index()] += 1;
-                                        if !self.sync_conn_fast_state_to_cold_with_reason(
-                                            core_slot,
-                                            now,
-                                            FastPathExitReason::RxFallback,
-                                        )? && self.fast_path_state_unsynced(core_slot)
-                                        {
-                                            *receive_work += 1;
-                                            report.received += 1;
-                                            i += 1;
-                                            continue;
+                                        let needs_sync = reason != FastPathRxFallbackReason::SlotNotFast
+                                            || self.fast_path_state_unsynced(core_slot)
+                                            || self.fast_path.as_ref().is_some_and(|r| {
+                                                r.is_handoff_pending(core_slot)
+                                                    || r.conn_has_unsent_tx(core_slot)
+                                            });
+                                        if needs_sync {
+                                            self.fast_path.as_deref_mut().unwrap().stats.rx_fallbacks[reason.index()] += 1;
+                                            if !self.sync_conn_fast_state_to_cold_with_reason(
+                                                core_slot,
+                                                now,
+                                                FastPathExitReason::RxFallback,
+                                            )? && self.fast_path_state_unsynced(core_slot)
+                                            {
+                                                *receive_work += 1;
+                                                report.received += 1;
+                                                i += 1;
+                                                continue;
+                                            }
                                         }
                                     }
                                 }
@@ -13498,5 +13506,172 @@ mod tests {
             assert!(res.is_err() && h.server.is_stopped());
             h.server.io.release_rx_burst(1);
         }
+    }
+
+    #[test]
+    fn pipelined_pto_tlp_partial_ack_regraduates_live_flights_without_cold_noise() {
+        let mut h = FastPathHarness::builder().connect(false).port(7596).build_with(
+            |cfg| {
+                cfg.tcp.connection.delayed_ack_us = 0;
+                cfg.tcp.connection.adaptive_ack = false;
+            },
+            |cfg| {
+                cfg.tcp.connection.delayed_ack_us = 0;
+                cfg.tcp.connection.adaptive_ack = false;
+            },
+        );
+        let pairs = h.connect_n(2, true);
+        let ((c1, s1), (c2, s2)) = (pairs[0], pairs[1]);
+        let s1_core = h.server.connections[s1.slot()].value.as_ref().unwrap().core;
+        let s1_slot = s1_core.index() as u32;
+        let s2_slot = h.server.connections[s2.slot()].value.as_ref().unwrap().core.index() as u32;
+
+        // Warm both flows with short ~500us RTT rounds so `s1` and `s2` are graduated with
+        // small SRTT (~500us -> `pto_us ≈ 3ms`) and `s2` stays `FAST_PATH_OK` as an active sibling.
+        for _ in 0..4 {
+            let now = h.tick(500);
+            h.client.write_turn(c1, b"warm-req-1", true, || now).unwrap();
+            h.client.write_turn(c2, b"warm-req-2", true, || now).unwrap();
+            h.server.drive(now, BUDGET).unwrap();
+            assert_eq!(read_all_len(&mut h.server, s1), b"warm-req-1");
+            assert_eq!(read_all_len(&mut h.server, s2), b"warm-req-2");
+            h.server.write_turn(s1, b"warm-rep-1", true, || now).unwrap();
+            h.server.write_turn(s2, b"warm-rep-2", true, || now).unwrap();
+            let now = h.tick(500);
+            h.client.drive(now, BUDGET).unwrap();
+            assert_eq!(read_all_len(&mut h.client, c1), b"warm-rep-1");
+            assert_eq!(read_all_len(&mut h.client, c2), b"warm-rep-2");
+            h.server.drive(now, BUDGET).unwrap();
+        }
+        assert!(h.server.endpoint.fast_path_slot_hot(s1_slot).is_some_and(|hot| hot.fast_ok()));
+        assert!(h.server.endpoint.fast_path_slot_hot(s2_slot).is_some_and(|hot| hot.fast_ok()));
+        assert_eq!(h.server.fast_path_active_flows(), 2);
+
+        // Pipeline depth=4 replies on `s1` while on fast path, holding wire frames so PTO fires.
+        let mut expected_c1 = Vec::new();
+        for i in 0..4u8 {
+            let now = h.tick(20);
+            let msg = [0x30u8 + i; 64];
+            expected_c1.extend_from_slice(&msg);
+            assert_eq!(h.server.write_turn(s1, &msg, true, || now).unwrap().0, msg.len());
+        }
+        assert!(h.server.endpoint.fast_path_slot_hot(s1_slot).is_some_and(|hot| hot.fast_ok() && hot.has_flight()));
+        let held_d4: Vec<_> = h.to_client.borrow_mut().drain(..).collect();
+        assert_eq!(held_d4.len(), 4);
+
+        let pto_us = h.server.endpoint.fast_path_effective_pto_us(s1_slot);
+        assert!(pto_us < 20_000, "expected short d4 PTO, got {pto_us}us");
+        let st0 = h.server.fast_path_stats();
+        let probes0 = h.server.stack_counters().loss_probes;
+        let timeouts0 = h.server.endpoint.loss_counters().timeouts;
+
+        // Advance past PTO (far below 200ms RTO): triggers `PtoPromotion` -> cold TLP probe (`mark_retransmitted`).
+        let now = h.tick(u64::from(pto_us) + 500);
+        h.server.drive(now, BUDGET).unwrap();
+        let st1 = h.server.fast_path_stats();
+        assert!(!h.server.endpoint.fast_path_slot_hot(s1_slot).is_some_and(|hot| hot.fast_ok()));
+        assert!(h.server.endpoint.fast_path_slot_hot(s2_slot).is_some_and(|hot| hot.fast_ok()));
+        assert_eq!(st1.pto_promotions, st0.pto_promotions + 1);
+        assert_eq!(st1.exit_count(FastPathExitReason::PtoPromotion), st0.exit_count(FastPathExitReason::PtoPromotion) + 1);
+        assert_eq!(h.server.stack_counters().loss_probes, probes0 + 1);
+        assert_eq!(h.server.endpoint.loss_counters().timeouts, timeouts0);
+        assert_eq!(h.server.transport_info(s1).unwrap().unacked, 4);
+
+        // Capture the cold TLP probe, and keep `s1` continuously pipelined (`send.len() > 0` at ALL times)
+        // by holding the newest flight one step behind on the wire so `SendBuffer` NEVER drains to empty.
+        let tlp_frames: Vec<_> = h.to_client.borrow_mut().drain(..).collect();
+        assert!(!tlp_frames.is_empty());
+        let tail_flight = [0x99u8; 64];
+        expected_c1.extend_from_slice(&tail_flight);
+        assert_eq!(h.server.write_turn(s1, &tail_flight, true, || now).unwrap().0, tail_flight.len());
+        let mut held_next: Vec<_> = h.to_client.borrow_mut().drain(..).collect();
+        assert!(!held_next.is_empty());
+        assert_eq!(h.server.transport_info(s1).unwrap().unacked, 5);
+
+        let snf0 = h.server.fast_path_stats().rx_fallback_count(FastPathRxFallbackReason::SlotNotFast);
+        let rx_exit0 = h.server.fast_path_stats().exit_count(FastPathExitReason::RxFallback);
+        let rec_rej0 = h.server.fast_path_stats().graduate_reject_count(FastPathGraduateRejectReason::RecoveryOrEcn);
+
+        // Deliver the original 4 frames + TLP probe to client (NOT `held_next` yet!) so client's
+        // cumulative ACK retires the TLP-marked prefix while `s1` STILL has `held_next` unacked in flight!
+        h.to_client.borrow_mut().extend(held_d4);
+        h.to_client.borrow_mut().extend(tlp_frames);
+        let now = h.tick(500);
+        h.client.drive(now, BUDGET).unwrap();
+        let mut got_c1 = read_all_len(&mut h.client, c1);
+        assert_eq!(got_c1.len(), 256);
+
+        // Send a request from `c1` -> `s1` so `s1` processes cold RX + read while `s2` stays fast.
+        h.client.write_turn(c1, b"pipe-req-after-tlp", true, || now).unwrap();
+        let now = h.tick(500);
+        h.server.drive(now, BUDGET).unwrap();
+        assert_eq!(read_all_len(&mut h.server, s1), b"pipe-req-after-tlp");
+        // Verify `SendBuffer` NEVER emptied (`held_next` is still unacked in flight!).
+        assert_eq!(h.server.transport_info(s1).unwrap().unacked, 1);
+
+        // Keep pipelining one flight ahead (`unacked >= 1` at every step, NEVER emptying `SendBuffer`)
+        // until `s1` re-graduates back onto `FAST_PATH_OK` with live flights.
+        for k in 0..4u8 {
+            if h.server.endpoint.fast_path_slot_hot(s1_slot).is_some_and(|hot| hot.fast_ok()) {
+                break;
+            }
+            let next_msg = [0xA0u8 + k; 64];
+            expected_c1.extend_from_slice(&next_msg);
+            let now = h.tick(200);
+            assert_eq!(h.server.write_turn(s1, &next_msg, true, || now).unwrap().0, next_msg.len());
+            let new_held: Vec<_> = h.to_client.borrow_mut().drain(..).collect();
+            assert!(!new_held.is_empty());
+            // Deliver ONLY the previous `held_next`, keeping `new_held` unacked on the wire.
+            h.to_client.borrow_mut().extend(core::mem::replace(&mut held_next, new_held));
+            let now = h.tick(500);
+            h.client.drive(now, BUDGET).unwrap();
+            got_c1.extend_from_slice(&read_all_len(&mut h.client, c1));
+            assert!(h.server.transport_info(s1).unwrap().unacked >= 1, "send buffer must remain non-empty");
+            h.client.write_turn(c1, b"pipe-req", true, || now).unwrap();
+            let now = h.tick(500);
+            h.server.drive(now, BUDGET).unwrap();
+            assert_eq!(read_all_len(&mut h.server, s1), b"pipe-req");
+            assert!(
+                h.server.transport_info(s1).unwrap().unacked >= 1
+                    || h.server.endpoint.fast_path_slot_hot(s1_slot).is_some_and(|hot| hot.has_flight()),
+                "send/fast flight must remain non-empty across re-graduation",
+            );
+        }
+
+        // Core P0 assertion: `s1` MUST cleanly re-graduate back onto `FAST_PATH_OK` with live flights!
+        assert!(
+            h.server.endpoint.fast_path_slot_hot(s1_slot).is_some_and(|hot| hot.fast_ok() && hot.has_flight()),
+            "d4 flow must re-graduate onto FAST_PATH_OK with live flights after partial ACK retires TLP prefix; state={:?}",
+            h.server.endpoint.fast_path_conn_state(s1_core),
+        );
+        // Core P1 assertions: cold RX on `s1` while `s2` was fast did NOT inflate `SlotNotFast`,
+        // did NOT overwrite `pending_exit_reason` / log spurious `RxFallback` exits, and did NOT spam `RecoveryOrEcn`.
+        let st2 = h.server.fast_path_stats();
+        assert_eq!(st2.rx_fallback_count(FastPathRxFallbackReason::SlotNotFast), snf0);
+        assert_eq!(st2.exit_count(FastPathExitReason::RxFallback), rx_exit0);
+        assert_eq!(st2.graduate_reject_count(FastPathGraduateRejectReason::RecoveryOrEcn), rec_rej0);
+
+        // Release final held flight and drain remaining replies, confirming byte-exact delivery.
+        h.to_client.borrow_mut().extend(held_next);
+        for _ in 0..16 {
+            h.step(500);
+            got_c1.extend_from_slice(&read_all_len(&mut h.client, c1));
+            if got_c1.len() == expected_c1.len() && h.server.transport_info(s1).unwrap().unacked == 0 {
+                break;
+            }
+        }
+        assert_eq!(got_c1, expected_c1);
+        assert!(h.server.endpoint.fast_path_slot_hot(s1_slot).is_some_and(|hot| hot.fast_ok()));
+
+        // Verify `fast_path_note_next_exit_reason` preserves first reason on `fast_ok` and ignores cold slots.
+        h.server.endpoint.fast_path_note_next_exit_reason(s1_slot, FastPathExitReason::TxFallback);
+        h.server.endpoint.fast_path_note_next_exit_reason(s1_slot, FastPathExitReason::RxFallback);
+        assert!(h.server.sync_conn_fast_state_to_cold_with_reason(s1_slot, h.now, FastPathExitReason::ApiControl).unwrap());
+        assert_eq!(h.server.endpoint.fast_path_conn_state(s1_core).unwrap().last_exit_reason, Some(FastPathExitReason::TxFallback));
+        h.server.endpoint.fast_path_note_next_exit_reason(s1_slot, FastPathExitReason::ApiControl);
+        h.server.maybe_graduate_fast_path(s1_core);
+        assert!(h.server.endpoint.fast_path_slot_hot(s1_slot).is_some_and(|hot| hot.fast_ok()));
+        assert!(h.server.sync_conn_fast_state_to_cold_with_reason(s1_slot, h.now, FastPathExitReason::EgressInvalidated).unwrap());
+        assert_eq!(h.server.endpoint.fast_path_conn_state(s1_core).unwrap().last_exit_reason, Some(FastPathExitReason::EgressInvalidated));
     }
 }

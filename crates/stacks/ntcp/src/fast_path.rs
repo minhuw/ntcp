@@ -1717,7 +1717,13 @@ impl Endpoint {
     #[inline] pub fn fast_path_graduate_rejects(&self) -> [u64; FastPathGraduateRejectReason::COUNT] { self.fast_path_diag.graduate_rejects }
     #[inline]
     pub fn fast_path_note_next_exit_reason(&mut self, slot: u32, reason: FastPathExitReason) {
-        if let Some(meta) = self.fast_path_cold_meta.get_mut(slot as usize) { meta.pending_exit_reason = Some(reason); }
+        let idx = slot as usize;
+        if self.hot_fast_path.get(idx).is_some_and(HotFastPathConn::fast_ok)
+            && let Some(meta) = self.fast_path_cold_meta.get_mut(idx)
+            && meta.pending_exit_reason.is_none()
+        {
+            meta.pending_exit_reason = Some(reason);
+        }
     }
 
     #[cold]
@@ -2662,7 +2668,10 @@ impl Endpoint {
     #[cold]
     #[inline(never)]
     pub(crate) fn fast_path_try_arm_slot_if_armed(&mut self, index: usize, from_read: bool) {
-        if self.fast_path_cold_meta[index].neigh_id.is_some() && !self.hot_fast_path[index].fast_ok() {
+        if self.fast_path_cold_meta[index].neigh_id.is_some()
+            && !self.hot_fast_path[index].fast_ok()
+            && self.slots.get(index).and_then(Option::as_ref).is_some_and(|s| s.connection.fast_path_zero_flight_idle())
+        {
             self.fast_path_try_arm_slot_inner(index, from_read, true);
         }
     }

@@ -44,6 +44,7 @@ impl RangeSet {
     #[cfg(debug_assertions)]
     fn debug_check(&self) {
         let s = self.as_slice();
+        if s.is_empty() { debug_assert_eq!(*self, Self::default()); }
         for w in s { debug_assert!(w.0 < w.1, "empty or inverted range {w:?}"); }
         for p in s.windows(2) { debug_assert!(p[0].1 < p[1].0, "unsorted/adjacent: {p:?}"); }
     }
@@ -53,7 +54,9 @@ impl RangeSet {
         match self {
             Self::Inline { len, items } => {
                 let (old_len, new_len) = (*len as usize, *len as usize - old_span + rep_len);
-                if new_len <= INLINE_CAP {
+                if new_len == 0 {
+                    *self = Self::default();
+                } else if new_len <= INLINE_CAP {
                     if j < old_len && i + rep_len != j { items.copy_within(j..old_len, i + rep_len); }
                     items[i..i + rep_len].copy_from_slice(rep);
                     *len = new_len as u8;
@@ -149,7 +152,7 @@ impl RangeSet {
                     let (a, b) = items[src];
                     if b > count { items[dst] = (a.saturating_sub(count), b - count); dst += 1; }
                 }
-                *len = dst as u8;
+                if dst == 0 { *self = Self::default(); } else { *len = dst as u8; }
             }
             Self::Heap(v) => {
                 let first = v.partition_point(|&(_, e)| e <= count);
@@ -169,7 +172,7 @@ impl RangeSet {
                 let mut n = *len as usize;
                 while n > 0 && items[n - 1].0 >= limit { n -= 1; }
                 if n > 0 && items[n - 1].1 > limit { items[n - 1].1 = limit; }
-                *len = n as u8;
+                if n == 0 { *self = Self::default(); } else { *len = n as u8; }
             }
             Self::Heap(v) => {
                 while v.last().is_some_and(|&(a, _)| a >= limit) { v.pop(); }
@@ -204,6 +207,11 @@ fn clamp_bounds(offset: usize, end: usize, buf_len: usize) -> (u32, u32) {
 }
 
 impl PtbMarks {
+    #[inline]
+    pub(super) fn is_empty(&self) -> bool {
+        self.pending.is_empty() && self.copy.is_empty() && self.retransmitted.is_empty()
+    }
+
     pub(super) fn storage_bytes(&self) -> usize {
         self.pending.storage_bytes() + self.copy.storage_bytes() + self.retransmitted.storage_bytes()
     }
