@@ -4115,7 +4115,6 @@ impl<P: PacketIo> Network<P> {
         if unreplied == 0 {
             return None;
         }
-        let timebase = self.config.tcp.connection.timebase;
         let rx_instant = fast_path.burst_now_instant;
         let mut best: Option<Instant> = None;
         while unreplied != 0 {
@@ -4125,15 +4124,16 @@ impl<P: PacketIo> Network<P> {
             if !fast_path.core_to_native[core_slot as usize].active {
                 continue;
             }
-            if !self
-                .endpoint
-                .fast_path_slot_hot(core_slot)
-                .is_some_and(|h| h.fast_ok())
-            {
+            let Some(hot) = self.endpoint.fast_path_slot_hot(core_slot) else {
+                continue;
+            };
+            if !hot.fast_ok() {
                 continue;
             }
-            let delay_us = self.endpoint.fast_path_delayed_ack_us(core_slot);
-            let due_at = rx_instant.saturating_add(ticks_from_us(timebase, u64::from(delay_us)));
+            let delay_ticks = self
+                .endpoint
+                .fast_path_delayed_ack_ticks_for_hot(core_slot, hot.hot_flags);
+            let due_at = rx_instant.saturating_add(delay_ticks);
             best = Some(best.map_or(due_at, |b| b.min(due_at)));
         }
         best
@@ -6421,10 +6421,10 @@ impl<P: PacketIo> Network<P> {
                 }
             }
             if unreplied != 0 {
-                core::hint::cold_path();
                 let imm_mask = unreplied & burst_imm_mask;
                 let delack_mask = unreplied & !imm_mask;
                 if imm_mask != 0 {
+                    core::hint::cold_path();
                     subs += self.emit_immediate_burst_acks_budgeted(imm_mask, rem_tx)?;
                 }
                 if delack_mask != 0 {
@@ -6680,59 +6680,86 @@ impl<P: PacketIo> Network<P> {
         }
     }
 
-    #[cold]
     #[inline(never)]
     fn arm_unreplied_burst_delacks(&mut self, mut unreplied: u64) {
-        let mut evicted_slots = [0u32; RX_BURST_MAX];
+        let mut evicted_slots = [const { core::mem::MaybeUninit::<u32>::uninit() }; RX_BURST_MAX];
         let mut evicted_len = 0usize;
-        let timebase = self.config.tcp.connection.timebase;
         {
             let fast_path = self.fast_path.as_deref_mut().unwrap();
             let rx_instant = fast_path.burst_now_instant;
-            while unreplied != 0 {
-                let idx = unreplied.trailing_zeros() as usize;
-                unreplied &= unreplied - 1;
-                let active = fast_path.active_fast_rx[idx];
-                let conn_slot = active.conn_slot as usize;
-                let core_slot = active.core_slot;
-                if fast_path.native_to_core[conn_slot].burst_idx == idx as u8 {
-                    fast_path.native_to_core[conn_slot].burst_idx = u8::MAX;
-                }
-                if fast_path.core_to_native[core_slot as usize].active
-                    && self
-                        .endpoint
-                        .fast_path_slot_hot(core_slot)
-                        .is_some_and(|h| h.fast_ok())
-                {
-                    if fast_path.delack_ring.live_count() != 0 {
-                        fast_path.clear_delack_slot(core_slot);
+            let active_fast_rx = &fast_path.active_fast_rx;
+            let native_to_core = &mut fast_path.native_to_core;
+            let core_to_native = &fast_path.core_to_native;
+            let conn_delack_slot = &mut fast_path.conn_delack_slot;
+            match fast_path.delack_ring.get_or_init() {
+                Ok(ring) => {
+                    while unreplied != 0 {
+                        let idx = unreplied.trailing_zeros() as usize;
+                        unreplied &= unreplied - 1;
+                        let active = active_fast_rx[idx];
+                        let conn_slot = active.conn_slot as usize;
+                        let core_slot = active.core_slot;
+                        if native_to_core[conn_slot].burst_idx == idx as u8 {
+                            native_to_core[conn_slot].burst_idx = u8::MAX;
+                        }
+                        if core_to_native[core_slot as usize].active
+                            && let Some(hot) = self.endpoint.fast_path_slot_hot(core_slot)
+                            && hot.fast_ok()
+                        {
+                            let prev_dslot = conn_delack_slot[core_slot as usize];
+                            if prev_dslot != FAST_PATH_NONE_U16 {
+                                conn_delack_slot[core_slot as usize] = FAST_PATH_NONE_U16;
+                                ring.retire(prev_dslot);
+                            }
+                            let delay_ticks = self
+                                .endpoint
+                                .fast_path_delayed_ack_ticks_for_hot(core_slot, hot.hot_flags);
+                            let due_at = rx_instant.saturating_add(delay_ticks);
+                            let dslot = ring.arm(core_slot, due_at, |evicted_slot| {
+                                if let Some(e) = conn_delack_slot.get_mut(evicted_slot as usize) {
+                                    *e = FAST_PATH_NONE_U16;
+                                }
+                                if evicted_len < evicted_slots.len() {
+                                    evicted_slots[evicted_len].write(evicted_slot);
+                                    evicted_len += 1;
+                                }
+                            });
+                            conn_delack_slot[core_slot as usize] = dslot;
+                        }
                     }
-                    let Ok(ring) = fast_path.delack_ring.get_or_init() else {
-                        if evicted_len < evicted_slots.len() {
-                            evicted_slots[evicted_len] = core_slot;
+                }
+                Err(_) => {
+                    core::hint::cold_path();
+                    while unreplied != 0 {
+                        let idx = unreplied.trailing_zeros() as usize;
+                        unreplied &= unreplied - 1;
+                        let active = active_fast_rx[idx];
+                        let conn_slot = active.conn_slot as usize;
+                        let core_slot = active.core_slot;
+                        if native_to_core[conn_slot].burst_idx == idx as u8 {
+                            native_to_core[conn_slot].burst_idx = u8::MAX;
+                        }
+                        if core_to_native[core_slot as usize].active
+                            && let Some(hot) = self.endpoint.fast_path_slot_hot(core_slot)
+                            && hot.fast_ok()
+                            && evicted_len < evicted_slots.len()
+                        {
+                            evicted_slots[evicted_len].write(core_slot);
                             evicted_len += 1;
                         }
-                        continue;
-                    };
-                    let delay_us = self.endpoint.fast_path_delayed_ack_us(core_slot);
-                    let due_at =
-                        rx_instant.saturating_add(ticks_from_us(timebase, u64::from(delay_us)));
-                    let conn_delack_slot = &mut fast_path.conn_delack_slot;
-                    let dslot = ring.arm(core_slot, due_at, |evicted_slot| {
-                        if let Some(e) = conn_delack_slot.get_mut(evicted_slot as usize) {
-                            *e = FAST_PATH_NONE_U16;
-                        }
-                        if evicted_len < evicted_slots.len() {
-                            evicted_slots[evicted_len] = evicted_slot;
-                            evicted_len += 1;
-                        }
-                    });
-                    conn_delack_slot[core_slot as usize] = dslot;
+                    }
                 }
             }
         }
-        for &evicted_slot in &evicted_slots[..evicted_len] {
-            let _ = self.sync_conn_fast_state_and_promote_timeout(evicted_slot, self.now, true);
+        if evicted_len != 0 {
+            core::hint::cold_path();
+            for slot in &evicted_slots[..evicted_len] {
+                #[allow(unsafe_code)]
+                // SAFETY: `evicted_slots[..evicted_len]` were initialized sequentially via `.write(...)`.
+                let evicted_slot = unsafe { slot.assume_init() };
+                let _ =
+                    self.sync_conn_fast_state_and_promote_timeout(evicted_slot, self.now, true);
+            }
         }
     }
 
@@ -13673,5 +13700,151 @@ mod tests {
         assert!(h.server.endpoint.fast_path_slot_hot(s1_slot).is_some_and(|hot| hot.fast_ok()));
         assert!(h.server.sync_conn_fast_state_to_cold_with_reason(s1_slot, h.now, FastPathExitReason::EgressInvalidated).unwrap());
         assert_eq!(h.server.endpoint.fast_path_conn_state(s1_core).unwrap().last_exit_reason, Some(FastPathExitReason::EgressInvalidated));
+    }
+
+    #[test]
+    fn delack_burst_deadline_and_arm_ring_match_across_fast_and_ns_sub_us_adaptive_regimes() {
+        let ns_tb = CallerTimebase { units_per_second: 1_000_000_000, ..CallerTimebase::default() };
+
+        // 1. Fixed non-adaptive regime on nanosecond timebase.
+        {
+            let mut h = FastPathHarness::builder().connect(false).port(7081).build_with(
+                |cfg| {
+                    cfg.tcp.connection.timebase = ns_tb;
+                    cfg.tcp.connection.adaptive_ack = false;
+                    cfg.tcp.connection.delayed_ack_us = 0;
+                },
+                |cfg| {
+                    cfg.tcp.connection.timebase = ns_tb;
+                    cfg.tcp.connection.adaptive_ack = false;
+                    cfg.tcp.connection.delayed_ack_us = 60_000;
+                },
+            );
+            (h.c, h.s) = h.connect_extra();
+            h.graduate_adaptive_ack();
+            let cs = h.server_core_slot();
+            let hot = *h.server.endpoint.fast_path_slot_hot(cs).unwrap();
+            assert_eq!(h.server.endpoint.fast_path_delayed_ack_ticks_for_hot(cs, hot.hot_flags), 60_000_000);
+
+            let rx_at = h.tick(1_000);
+            h.client.write_turn(h.c, b"fixed-ns", true, || rx_at).unwrap();
+            h.server.drive(rx_at, BUDGET).unwrap();
+            assert_eq!(h.read_server_str(), b"fixed-ns");
+            let fp = h.server.fast_path.as_ref().unwrap();
+            assert_eq!((fp.active_fast_rx_count, fp.delack_ring.live_count()), (1, 0));
+            let active_due = h.server.next_deadline();
+            assert_eq!(active_due, Some(rx_at + 60_000_000));
+
+            // Next drive finishes the unreplied burst and arms `delack_ring` via `arm_unreplied_burst_delacks`.
+            let arm_at = h.tick(100);
+            h.server.drive(arm_at, BUDGET).unwrap();
+            let fp = h.server.fast_path.as_ref().unwrap();
+            assert_eq!((fp.active_fast_rx_count, fp.delack_ring.live_count()), (0, 1));
+            assert_eq!(fp.delack_ring.earliest_deadline(), active_due);
+            assert_eq!(h.server.next_deadline(), active_due);
+        }
+
+        // 2. Adaptive regime on nanosecond timebase: both fast `ATO_AT_FLOOR` (40 ms) and slow
+        //    above-floor sub-µs ns-tail (`40ms -> 30,001us -> 1,000us -> 45,000,500ns` -> `45,000,000ns`).
+        {
+            let mut h = FastPathHarness::builder().connect(false).port(7082).build_with(
+                |cfg| {
+                    cfg.tcp.connection.timebase = ns_tb;
+                    cfg.tcp.connection.adaptive_ack = false;
+                    cfg.tcp.connection.delayed_ack_us = 0;
+                },
+                |cfg| {
+                    cfg.tcp.connection.timebase = ns_tb;
+                    cfg.tcp.connection.adaptive_ack = true;
+                    cfg.tcp.connection.delayed_ack_us = 200_000;
+                },
+            );
+            (h.c, h.s) = h.connect_extra();
+            h.graduate_adaptive_ack();
+            let cs = h.server_core_slot();
+            for _ in 0..16 {
+                let now = h.tick(1_000);
+                h.client.write_turn(h.c, b"ping", true, || now).unwrap();
+                h.server.drive(now, BUDGET).unwrap();
+                assert_eq!(h.read_server_str(), b"ping");
+                h.server.write_turn(h.s, b"pong", true, || now).unwrap();
+                h.client.drive(now, BUDGET).unwrap();
+                assert_eq!(h.read_client_str(), b"pong");
+                h.server.drive(now, BUDGET).unwrap();
+            }
+            let hot = *h.server.endpoint.fast_path_slot_hot(cs).unwrap();
+            assert_eq!(h.server.endpoint.fast_path_delayed_ack_ticks_for_hot(cs, hot.hot_flags), 40_000_000);
+
+            // Fast `ATO_AT_FLOOR` unreplied burst: `fast_path_active_burst_delack_deadline` == `arm_unreplied_burst_delacks`.
+            let rx_floor = h.tick(1_000);
+            h.client.write_turn(h.c, b"at-floor", true, || rx_floor).unwrap();
+            h.server.drive(rx_floor, BUDGET).unwrap();
+            assert_eq!(h.read_server_str(), b"at-floor");
+            let fp = h.server.fast_path.as_ref().unwrap();
+            assert_eq!((fp.active_fast_rx_count, fp.delack_ring.live_count()), (1, 0));
+            let floor_due = h.server.next_deadline();
+            assert_eq!(floor_due, Some(rx_floor + 40_000_000));
+
+            let arm_floor = h.tick(100);
+            h.server.drive(arm_floor, BUDGET).unwrap();
+            let fp = h.server.fast_path.as_ref().unwrap();
+            assert_eq!((fp.active_fast_rx_count, fp.delack_ring.live_count()), (0, 1));
+            assert_eq!(fp.delack_ring.earliest_deadline(), floor_due);
+            assert_eq!(h.server.next_deadline(), floor_due);
+
+            // Reply clears delack ring and keeps server on fast path at floor before sub-us tail sequence.
+            h.server.write_turn(h.s, b"ok!!", true, || arm_floor).unwrap();
+            h.client.drive(arm_floor, BUDGET).unwrap();
+            assert_eq!(h.read_client_str(), b"ok!!");
+            h.server.drive(arm_floor, BUDGET).unwrap();
+            assert_eq!(h.server.fast_path.as_ref().unwrap().delack_ring.live_count(), 0);
+            assert!(h.server_fast_ok());
+
+            // Slow above-floor sub-µs ns-tail sequence (`40ms -> 30,001us -> 1,000us -> 45,000,500ns` -> `45,000,000ns`).
+            let t_gap30 = h.tick(30_001);
+            assert_eq!(t_gap30 - arm_floor, 30_001_000);
+            h.client.write_turn(h.c, b"gap30", true, || t_gap30).unwrap();
+            h.server.drive(t_gap30, BUDGET).unwrap();
+            assert_eq!(h.read_server_str(), b"gap30");
+            assert_eq!(h.server.endpoint.fast_path_delayed_ack_us(cs), 50_001);
+            h.server.write_turn(h.s, b"ack30", true, || t_gap30).unwrap();
+            h.client.drive(t_gap30, BUDGET).unwrap();
+            assert_eq!(h.read_client_str(), b"ack30");
+            h.server.drive(t_gap30, BUDGET).unwrap();
+
+            let rx_subus = h.tick(1_000);
+            assert_eq!(rx_subus - t_gap30, 1_000_000);
+            h.client.write_turn(h.c, b"subus", true, || rx_subus).unwrap();
+            h.server.drive(rx_subus, BUDGET).unwrap();
+            assert_eq!(h.read_server_str(), b"subus");
+            let hot = *h.server.endpoint.fast_path_slot_hot(cs).unwrap();
+            assert!(hot.fast_ok());
+            assert_eq!(h.server.endpoint.fast_path_delayed_ack_us(cs), 45_000);
+            assert_eq!(h.server.endpoint.fast_path_delayed_ack_ticks_for_hot(cs, hot.hot_flags), 45_000_000);
+
+            let fp = h.server.fast_path.as_ref().unwrap();
+            assert_eq!((fp.active_fast_rx_count, fp.delack_ring.live_count()), (1, 0));
+            let active_subus_due = h.server.next_deadline();
+            assert_eq!(active_subus_due, Some(rx_subus + 45_000_000));
+
+            let arm_subus = h.tick(100);
+            h.server.drive(arm_subus, BUDGET).unwrap();
+            let fp = h.server.fast_path.as_ref().unwrap();
+            assert_eq!((fp.active_fast_rx_count, fp.delack_ring.live_count()), (0, 1));
+            assert_eq!(fp.delack_ring.earliest_deadline(), active_subus_due);
+            assert_eq!(h.server.next_deadline(), active_subus_due);
+
+            // Confirm `delack_ring` promotes strictly at truncated `rx_subus + 45,000,000 ns`, and
+            // cold `Endpoint` then fires the exact sub-µs `45,000,500 ns` ATO deadline cleanly.
+            let prom0 = h.server.fast_path_stats().delack_promotions;
+            h.server.drive(rx_subus + 45_000_000 - 1, BUDGET).unwrap();
+            assert_eq!(h.server.fast_path_stats().delack_promotions, prom0);
+            h.server.drive(rx_subus + 45_000_000, BUDGET).unwrap();
+            assert_eq!(h.server.fast_path_stats().delack_promotions, prom0 + 1);
+            assert_eq!(h.server.next_deadline(), Some(rx_subus + 45_000_500));
+            h.server.drive(rx_subus + 45_000_500, BUDGET).unwrap();
+            h.client.drive(rx_subus + 45_000_500, BUDGET).unwrap();
+            assert_eq!(h.client.transport_info(h.c).unwrap().unacked, 0);
+        }
     }
 }

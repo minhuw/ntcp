@@ -1939,6 +1939,48 @@ impl Endpoint {
     }
 
     #[inline]
+    pub(crate) fn compute_fast_path_default_delayed_ack_ticks(c: &crate::ConnectionConfig) -> u64 {
+        let raw_ticks = if c.delayed_ack_us == 0 {
+            0
+        } else if c.adaptive_ack {
+            u64::from(c.ack_timeout_floor() as u32)
+        } else {
+            u64::from(c.timebase.ticks_from_us(c.delayed_ack_us) as u32)
+        };
+        c.timebase
+            .ticks_from_us(c.timebase.us_from_ticks(raw_ticks).min(u64::from(u32::MAX)))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn fast_path_delayed_ack_ticks_slow(&self, slot: u32) -> u64 {
+        let Some(s) = self.slots.get(slot as usize).and_then(Option::as_ref) else {
+            return self.fast_path_default_delayed_ack_ticks;
+        };
+        let tb = self.config.connection.timebase;
+        tb.ticks_from_us(
+            tb.us_from_ticks(s.connection.fast_path_delayed_ack_delay_ticks())
+                .min(u64::from(u32::MAX)),
+        )
+    }
+
+    #[inline]
+    pub fn fast_path_delayed_ack_ticks_for_hot(&self, slot: u32, hot_flags: u32) -> u64 {
+        if (hot_flags & (FAST_PATH_FLAG_ADAPTIVE_ACK | FAST_PATH_FLAG_ATO_AT_FLOOR))
+            != FAST_PATH_FLAG_ADAPTIVE_ACK
+        {
+            let ticks = self.fast_path_default_delayed_ack_ticks;
+            debug_assert_eq!(
+                ticks,
+                self.fast_path_delayed_ack_ticks_slow(slot),
+                "fast_path_delayed_ack_ticks_for_hot fast path diverged from slow path"
+            );
+            return ticks;
+        }
+        self.fast_path_delayed_ack_ticks_slow(slot)
+    }
+
+    #[inline]
     pub fn fast_path_delayed_ack_us(&self, slot: u32) -> u32 {
         let Some(s) = self.slots.get(slot as usize).and_then(Option::as_ref) else {
             return self.fast_path_default_delayed_ack_us();
@@ -4833,6 +4875,109 @@ mod tests {
         }
         for edge in [0u32, 1, 15_999, 16_000, 16_001, u32::MAX - 1, u32::MAX] {
             assert_eq!(div_16000(edge), edge / 16_000, "edge mismatch at {edge}");
+        }
+    }
+
+    #[test]
+    fn fast_path_delayed_ack_ticks_for_hot_matches_reference_across_regimes_and_ns_sub_us_tail() {
+        let us_tb = crate::CallerTimebase { units_per_second: 1_000_000, ..Default::default() };
+        let ns_tb = crate::CallerTimebase { units_per_second: 1_000_000_000, ..Default::default() };
+
+        let check_parity = |fx: &Fx, label: &str| {
+            let hot = fx.hot();
+            let tb = fx.srv.config.connection.timebase;
+            let got = fx.srv.fast_path_delayed_ack_ticks_for_hot(fx.slot, hot.hot_flags);
+            let ref_via_us = tb.ticks_from_us(u64::from(fx.srv.fast_path_delayed_ack_us(fx.slot)));
+            let ref_direct = tb.ticks_from_us(
+                tb.us_from_ticks(fx.conn().fast_path_delayed_ack_delay_ticks())
+                    .min(u64::from(u32::MAX)),
+            );
+            assert_eq!(got, ref_via_us, "{label}: fast_path_delayed_ack_us parity");
+            assert_eq!(got, ref_direct, "{label}: direct reference parity");
+            got
+        };
+
+        // 1. `delayed_ack_us == 0` and fixed non-adaptive delays on both us and ns timebases.
+        for tb in [us_tb, ns_tb] {
+            for delay_us in [0u64, 40_000, 60_000, 200_000] {
+                let mut c_cfg = fp_cfg(true, false);
+                let mut s_cfg = fp_cfg(true, false);
+                c_cfg.connection.timebase = tb;
+                s_cfg.connection.timebase = tb;
+                s_cfg.connection.adaptive_ack = false;
+                s_cfg.connection.delayed_ack_us = delay_us;
+                let mut fx = Fx::new(c_cfg, s_cfg);
+                fx.arm(1, 1480);
+                assert_eq!(fx.hot().hot_flags & FAST_PATH_FLAG_ADAPTIVE_ACK, 0);
+                let got = check_parity(&fx, "fixed");
+                assert_eq!(got, tb.ticks_from_us(delay_us));
+            }
+        }
+
+        // 2. Adaptive ACK at `ATO_AT_FLOOR` on both us and ns timebases, plus ns sub-us tail
+        //    above floor (`40ms -> 30,001us -> 1,000us -> 45,000,500ns` truncating to `45,000,000ns`).
+        for tb in [us_tb, ns_tb] {
+            let mut c_cfg = fp_cfg(true, false);
+            let mut s_cfg = fp_cfg(true, false);
+            c_cfg.connection.timebase = tb;
+            s_cfg.connection.timebase = tb;
+            s_cfg.connection.adaptive_ack = true;
+            s_cfg.connection.delayed_ack_us = 200_000;
+            let mut fx = Fx::new(c_cfg, s_cfg);
+            fx.arm(1, 1480);
+
+            let mut now_us: u32 = 10_000;
+            let rx_at = |fx: &mut Fx, t_us: u32, payload: &[u8]| {
+                let ts = fx.ts_opt();
+                let pkt = build_cli_seg(fx.c_seq, fx.c_ack, ACK | PSH, fx.peer_wnd, ts, payload);
+                let out = fx.srv.fast_path_rx_accept_pipelined(fx.slot, t_us, fx.key, &pkt);
+                assert!(matches!(out, FastPathPipeRxOutcome::FastData { .. }), "rx_at {t_us}: {out:?}");
+                fx.c_seq = fx.c_seq.wrapping_add(payload.len() as u32);
+            };
+            let tx_ack_at = |fx: &mut Fx, t_us: u32| {
+                let mut hdr = [0u8; 32];
+                let FastPathPipeTxOutcome::Fast { seq_end, .. } =
+                    fx.srv.fast_path_tx_reply_pipelined(fx.slot, t_us, t_us / 1000, 3, 0, 0, &mut hdr)
+                else {
+                    panic!("expected Fast TX at {t_us}");
+                };
+                let ts = fx.ts_opt();
+                let pkt = build_cli_seg(fx.c_seq, seq_end, ACK, fx.peer_wnd, ts, &[]);
+                let out = fx.srv.fast_path_rx_accept_pipelined(fx.slot, t_us, fx.key, &pkt);
+                assert!(matches!(out, FastPathPipeRxOutcome::FastPureAck { in_flight_segs: 0, .. }), "ack_at {t_us}: {out:?}");
+                fx.c_ack = seq_end;
+            };
+
+            // Warm up quick-ACK budget until `FAST_PATH_FLAG_ATO_AT_FLOOR` latches at 40 ms.
+            for _ in 0..24 {
+                now_us += 1_000;
+                rx_at(&mut fx, now_us, b"req");
+                tx_ack_at(&mut fx, now_us);
+                if (fx.hot().hot_flags & FAST_PATH_FLAG_ATO_AT_FLOOR) != 0 {
+                    break;
+                }
+            }
+            assert_ne!(fx.hot().hot_flags & FAST_PATH_FLAG_ADAPTIVE_ACK, 0);
+            assert_ne!(fx.hot().hot_flags & FAST_PATH_FLAG_ATO_AT_FLOOR, 0);
+            assert_eq!(check_parity(&fx, "adaptive-at-floor"), tb.ticks_from_us(40_000));
+
+            if tb.units_per_second == 1_000_000_000 {
+                // Step 1: 30,001 us gap lifts ATO from 40,000,000 ns to 50,001,000 ns (above floor).
+                now_us += 30_001;
+                rx_at(&mut fx, now_us, b"g30");
+                assert_eq!(fx.hot().hot_flags & FAST_PATH_FLAG_ATO_AT_FLOOR, 0);
+                assert_eq!(fx.conn().fast_path_delayed_ack_delay_ticks(), 50_001_000);
+                assert_eq!(check_parity(&fx, "ns-adaptive-50001us"), 50_001_000);
+                tx_ack_at(&mut fx, now_us);
+
+                // Step 2: 1,000 us gap decays ATO to `50,001,000/2 + 40,000,000/2 = 45,000,500 ns`,
+                // which MUST truncate via `us_from_ticks` -> `ticks_from_us` to `45,000,000 ns`.
+                now_us += 1_000;
+                rx_at(&mut fx, now_us, b"g01");
+                assert_eq!(fx.hot().hot_flags & FAST_PATH_FLAG_ATO_AT_FLOOR, 0);
+                assert_eq!(fx.conn().fast_path_delayed_ack_delay_ticks(), 45_000_500);
+                assert_eq!(check_parity(&fx, "ns-adaptive-sub-us-tail"), 45_000_000);
+            }
         }
     }
 }

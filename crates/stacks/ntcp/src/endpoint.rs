@@ -1643,6 +1643,7 @@ pub struct Endpoint {
     pub(crate) fast_path_has_pmtud: bool,
     pub(crate) fast_path_has_pacing: bool,
     pub(crate) fast_path_ack_floor_quarter_us: u32,
+    pub(crate) fast_path_default_delayed_ack_ticks: u64,
     pub(crate) fast_path_rx_frame_truesize: u32,
     pub(crate) fast_path_diag: crate::fast_path::FastPathEndpointDiag,
 }
@@ -1802,6 +1803,8 @@ impl Endpoint {
         } else {
             0
         };
+        let fast_path_default_delayed_ack_ticks =
+            Self::compute_fast_path_default_delayed_ack_ticks(&config.connection);
         let fast_path_has_pmtud = config.connection.pmtud.is_some();
         let fast_path_has_pacing = config.connection.pacing.is_some();
         let mut free = reserved_vec(count)?;
@@ -1902,6 +1905,7 @@ impl Endpoint {
             fast_path_has_pmtud,
             fast_path_has_pacing,
             fast_path_ack_floor_quarter_us,
+            fast_path_default_delayed_ack_ticks,
             fast_path_rx_frame_truesize: 0,
             fast_path_diag: crate::fast_path::FastPathEndpointDiag::default(),
             free,
@@ -2713,6 +2717,13 @@ impl Endpoint {
         let fresh = crate::connection::SharedConfig::try_new(config.clone())?;
         if *config == self.config.connection {
             self.shared_connection_config = fresh.clone();
+            self.fast_path_ack_floor_quarter_us = if config.adaptive_ack {
+                (config.delayed_ack_us.min(40_000) / 4) as u32
+            } else {
+                0
+            };
+            self.fast_path_default_delayed_ack_ticks =
+                Self::compute_fast_path_default_delayed_ack_ticks(config);
         }
         Ok(fresh)
     }
