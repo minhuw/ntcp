@@ -87,7 +87,7 @@ fn register_link_reused_slot_rejects_stale_handle_and_guards_occupancy_and_capac
     host.remove_link(c0).unwrap();
     let (c2, stale) = (host.register_link(InterfaceKey(3), 1500, recv, Forwarding::IpNextHop).unwrap(), Error::Path(path::Error::StaleHandle));
     assert!(c2.link().index() == c0.link().index() && c2.link() != c0.link() && (host.receive_capabilities(c0), host.ingress_context(c0.link()), host.port_slot(c0.link()), host.remove_link(c0)) == (Err(stale), Err(stale), Err(stale), Err(stale)) && (host.port_slot(c2.link()), host.receive_capabilities(c2)) == (Ok(c2.link().index()), Ok(recv)));
-    let (slot, sentinel) = (c2.link().index(), Port { link: c1.link(), receive: recv, forwarding: Forwarding::IpNextHop, fast_path_encap: crate::FastPathLinkEncap::None });
+    let (slot, sentinel) = (c2.link().index(), Port { link: c1.link(), receive: recv, forwarding: Forwarding::IpNextHop, fast_path_encap: crate::FastPathLinkEncap::None, ipv4_subnet: None });
     host.remove_link(c2).unwrap(); let saved = host.ports[1].take(); host.ports[slot] = Some(sentinel);
     assert_eq!((host.register_link(InterfaceKey(4), 1500, recv, Forwarding::IpNextHop), host.ports[slot].unwrap().link, host.paths().usage().links), (Err(Error::InvalidContext), sentinel.link, 1));
     (host.ports[slot], host.ports[1]) = (None, saved);

@@ -350,6 +350,7 @@ impl<'a> Datagram<'a> {
     pub const fn bytes(&self) -> &'a [u8] { self.bytes }
     pub const fn envelope(&self) -> Envelope { self.envelope }
     pub const fn context(&self) -> IngressContext { self.envelope.context }
+    pub(crate) const fn link_multicast(&self) -> bool { self.envelope.link_multicast }
 }
 
 /// Metadata of a complete datagram after `Host::process`.
@@ -487,7 +488,7 @@ impl Host {
         let whole = physical_datagram(context, frame, link_multicast);
         let piece = match frame.first().ok_or(ntcp_ip::Error::Truncated)? >> 4 {
             4 => {
-                let packet = self.receive_ipv4(now, frame, caps.ipv4)?;
+                let packet = self.receive_ipv4(context, now, frame, link_multicast, caps.ipv4)?;
                 if packet.fragmentation.is_complete() {
                     return Ok(Received::Datagram(whole));
                 }
@@ -533,7 +534,7 @@ impl Host {
         fragment_offset: usize,
         validate_chain: bool,
     ) -> Result<Received<'o>, Error> {
-        let Self { reassembly, errors, icmp_output, drops, paths, .. } = self;
+        let Self { reassembly, errors, icmp_output, drops, paths, ports, .. } = self;
         let (len, done_arrival, reassembled) = match reassembly.input(now, arrival, piece) {
             Input::Whole => {
                 let prefix = piece.header.len() - ntcp_ip6::FRAGMENT_HEADER;
@@ -557,7 +558,7 @@ impl Host {
             }
             Input::Discarded(discard) => {
                 if let Some(err) = ReassemblyError::for_discard(ipv6, discard, fragment_offset) {
-                    queue_error(errors, icmp_output, drops, paths, now, err, arrival, frame);
+                    queue_error(errors, icmp_output, drops, paths, ports, now, err, arrival, frame);
                 }
                 self.drop_fragment(now, discard, frame);
                 return Ok(Received::Discarded);
@@ -601,15 +602,22 @@ impl Host {
 
     fn receive_ipv4<'a>(
         &mut self,
+        context: IngressContext,
         now: Instant,
         frame: &'a [u8],
+        link_multicast: bool,
         capability: crate::Ipv4Receive,
     ) -> Result<ntcp_ip::FragmentPacket<'a>, Error> {
         let Some(source_routes) = capability.source_routes() else {
             return Err(self.version_refused(now, frame, DropReason::UnhandledProto));
         };
-        Ok(ntcp_ip::parse_fragment(frame, source_routes)
-            .inspect_err(|&error| self.count_header_error(frame, error))?)
+        match ntcp_ip::parse_fragment(frame, source_routes) {
+            Ok(packet) => Ok(packet),
+            Err(error) => {
+                self.on_ipv4_header_error(context, now, frame, link_multicast, source_routes, error);
+                Err(error.into())
+            }
+        }
     }
 
     /// Deliver a complete, optionless physical IPv4/TCP or extension-free IPv6/TCP datagram directly.
@@ -853,7 +861,7 @@ impl Host {
             if frame.len() > caps.max_ip_packet {
                 return Err(Error::Unsupported);
             }
-            let p = self.receive_ipv4(now, frame, caps.ipv4)?;
+            let p = self.receive_ipv4(context, now, frame, link_multicast, caps.ipv4)?;
             let dgram = physical_datagram(context, frame, link_multicast);
             let pkt = crate::IngressPacket {
                 ip: p.ip,
@@ -863,15 +871,28 @@ impl Host {
                 payload: p.payload,
             };
             let clock = timestamps.map_or(Clock::Asserted(None), Clock::Provider);
-            return self.process_header(dgram, pkt, caps.ipv4, clock)?.map(Some).ok_or(ntcp_ip::Error::Options.into());
+            return match self.process_header(dgram, pkt, caps.ipv4, clock)? {
+                Some(processed) => Ok(Some(processed)),
+                None => {
+                    self.maybe_queue_ipv4_timestamp_overflow(context, now, frame, link_multicast);
+                    Err(ntcp_ip::Error::Options.into())
+                }
+            };
         }
         if let Some(processed) =
             self.try_receive_plain_ipv6_processed(context, now, frame, link_multicast, false)?
         {
             return Ok(Some(processed));
         }
+        let clock = timestamps.map_or(Clock::Asserted(None), Clock::Provider);
         match self.receive(context, now, frame, link_multicast, out)? {
-            Received::Datagram(dgram) => self.process(dgram, timestamps).map(Some),
+            Received::Datagram(dgram) => match self.process_clock(dgram, clock)? {
+                Some(processed) => Ok(Some(processed)),
+                None => {
+                    self.maybe_queue_ipv4_timestamp_overflow(dgram.context(), now, dgram.bytes(), dgram.link_multicast());
+                    Err(ntcp_ip::Error::Options.into())
+                }
+            },
             _ => Ok(None),
         }
     }
@@ -968,6 +989,78 @@ impl Host {
         self.ipv4_header_errors += u64::from(ntcp_ip::header_error(frame, error));
     }
 
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn on_ipv4_header_error(
+        &mut self,
+        context: IngressContext,
+        now: Instant,
+        frame: &[u8],
+        link_multicast: bool,
+        source_routes: bool,
+        error: ntcp_ip::Error,
+    ) {
+        self.count_header_error(frame, error);
+        if !matches!(error, ntcp_ip::Error::Invalid | ntcp_ip::Error::Options) {
+            return;
+        }
+        if let Some(pointer) = ntcp_ip::parameter_problem_pointer(frame, source_routes) {
+            self.queue_ipv4_parameter_problem(context, now, frame, link_multicast, pointer);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn maybe_queue_ipv4_timestamp_overflow(
+        &mut self,
+        context: IngressContext,
+        now: Instant,
+        frame: &[u8],
+        link_multicast: bool,
+    ) {
+        let Some(&vihl) = frame.first() else { return; };
+        if vihl >> 4 != 4 {
+            return;
+        }
+        let ihl = usize::from(vihl & 15) * 4;
+        if ihl <= ntcp_ip::IPV4_HEADER || frame.len() < ihl {
+            return;
+        }
+        if let Some(pointer) = ntcp::Ipv4Options::timestamp_overflow_pointer(&frame[ntcp_ip::IPV4_HEADER..ihl]) {
+            self.queue_ipv4_parameter_problem(context, now, frame, link_multicast, pointer);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn queue_ipv4_parameter_problem(
+        &mut self,
+        context: IngressContext,
+        now: Instant,
+        frame: &[u8],
+        link_multicast: bool,
+        pointer: u8,
+    ) {
+        let Some(dst_bytes) = frame.get(16..20) else { return; };
+        let dst = IpAddr::from(core::net::Ipv4Addr::new(dst_bytes[0], dst_bytes[1], dst_bytes[2], dst_bytes[3]));
+        let Ok(local) = self.local_on_link(context.link, dst) else { return; };
+        let error = Originated {
+            kind: ErrorMessage::Ipv4ParameterProblem { code: 0, pointer },
+            multicast_exception: false,
+            arrival: Arrival { link: context.link, local, link_multicast },
+        };
+        queue_originated(
+            &mut self.errors,
+            &mut self.icmp_output,
+            &mut self.drops,
+            &self.paths,
+            &self.ports,
+            now,
+            error,
+            frame,
+        );
+    }
+
     fn receive_extensions<'o>(
         &mut self,
         context: IngressContext,
@@ -1025,7 +1118,7 @@ impl Host {
             Err(fault) => (ReassemblyError::for_fault(fault), fault.into()),
         };
         if let Some(err) = error {
-            queue_error(&mut self.errors, &mut self.icmp_output, &mut self.drops, &self.paths, now, err, arrival, packet);
+            queue_error(&mut self.errors, &mut self.icmp_output, &mut self.drops, &self.paths, &self.ports, now, err, arrival, packet);
         }
         Err(refused.into())
     }
@@ -1052,7 +1145,7 @@ impl Host {
             },
             |expired| {
                 queue_error(
-                    errors, icmp_output, drops, paths, now,
+                    errors, icmp_output, drops, paths, ports, now,
                     ReassemblyError::TimeExceeded, expired.arrival, expired.first_fragment,
                 );
             },
@@ -1263,9 +1356,23 @@ impl Host {
         context: IngressContext,
         packet: &crate::IngressPacket,
     ) -> Result<EchoDisposition, Error> {
-        self.owned_on_link(context, packet.ip.destination)?;
+        let local_id = self.local_on_link(context.link, packet.ip.destination)?;
         if !admissible_source(packet.ip.source) {
             return Err(ntcp_ip::Error::Invalid.into());
+        }
+        if let (IpAddr::V4(local), IpAddr::V4(src)) = (packet.ip.destination, packet.ip.source) {
+            if ipv4_subnet_broadcast_on_link(&self.paths, &self.ports, context.link, IpAddr::V4(local), [src, local]) {
+                return Err(ntcp_ip::Error::Invalid.into());
+            }
+            if !source_routed(packet.options.as_bytes())
+                && ipv4_reply_egress_link(&self.paths, local_id, src, src)
+                    .filter(|&egress| egress != context.link)
+                    .is_some_and(|egress| {
+                        ipv4_subnet_broadcast_on_link(&self.paths, &self.ports, egress, IpAddr::V4(local), [src])
+                    })
+            {
+                return Err(ntcp_ip::Error::Invalid.into());
+            }
         }
         let request = ntcp_icmp::decode_echo(packet.ip, packet.payload)?;
         if request.kind != EchoKind::Request {
@@ -1275,7 +1382,6 @@ impl Host {
             return Ok(EchoDisposition::Dropped);
         }
         let interp = self.port(context.link)?.receive.ipv4.interpretation();
-        let output = &mut self.icmp_output;
         let options = match (packet.ip.destination, packet.ip.source) {
             (IpAddr::V4(local), IpAddr::V4(remote)) => {
                 let received = packet.options.as_bytes();
@@ -1283,7 +1389,7 @@ impl Host {
                     match packet.options.return_route(remote) {
                         Some(r) if endpoint.admits_return_route(local.into(), remote.into(), &r) => Some(r),
                         _ => {
-                            output.counters.unauthorized_routes += 1;
+                            self.icmp_output.counters.unauthorized_routes += 1;
                             return Ok(EchoDisposition::UnauthorizedRoute);
                         }
                     }
@@ -1295,19 +1401,46 @@ impl Host {
                 match EncodedIpv4Options::new(route.as_ref(), remote, carried) {
                     Ok(opts) => Some(opts).filter(|o| !o.as_bytes().is_empty()),
                     Err(_) => {
-                        output.counters.dropped += 1;
+                        self.icmp_output.counters.dropped += 1;
                         return Ok(EchoDisposition::Dropped);
                     }
                 }
             }
             _ => None,
         };
+        if let (IpAddr::V4(local), IpAddr::V4(remote)) = (packet.ip.destination, packet.ip.source)
+            && source_routed(packet.options.as_bytes())
+        {
+            let first_hop = options.map_or(remote, |o| o.destination());
+            let egress = ipv4_reply_egress_link(&self.paths, local_id, remote, first_hop);
+            if (first_hop != remote
+                && ipv4_subnet_broadcast_on_link(&self.paths, &self.ports, context.link, IpAddr::V4(local), [first_hop]))
+                || egress
+                    .filter(|&egress| egress != context.link)
+                    .is_some_and(|egress| {
+                        ipv4_subnet_broadcast_on_link(
+                            &self.paths,
+                            &self.ports,
+                            egress,
+                            IpAddr::V4(local),
+                            [remote, first_hop],
+                        )
+                    })
+            {
+                return Err(ntcp_ip::Error::Invalid.into());
+            }
+        }
         let len = packet.payload.len();
-        if len > output.limits.message_bytes {
-            output.counters.dropped += 1;
+        if len > self.icmp_output.limits.message_bytes {
+            self.icmp_output.counters.dropped += 1;
             return Ok(EchoDisposition::Dropped);
         }
-        if !output.room() {
+        let first_hop = options.map_or(packet.ip.source, |o| IpAddr::V4(o.destination()));
+        let arrival = Arrival { link: context.link, local: local_id, link_multicast: false };
+        if !icmp_reply_routable(&self.paths, &self.ports, arrival, packet.ip.source, first_hop) {
+            return Ok(EchoDisposition::Dropped);
+        }
+        if !self.icmp_output.room() {
             return Ok(EchoDisposition::Dropped);
         }
         let reply = IpMetadata { source: packet.ip.destination, destination: packet.ip.source };
@@ -1486,6 +1619,25 @@ impl Host {
         let (req, via) = self.icmp_route(queued)?;
         let resolved = self.paths.resolve_via(req, via)?;
         self.forwarding_resolved(resolved.key())?;
+        if let (IpAddr::V4(local), IpAddr::V4(remote), IpAddr::V4(first_hop)) =
+            (ip.source, ip.destination, via.address())
+            && (ipv4_subnet_broadcast_on_link(
+                &self.paths,
+                &self.ports,
+                queued.link,
+                IpAddr::V4(local),
+                [remote, first_hop, local],
+            ) || (resolved.key().link() != queued.link
+                && ipv4_subnet_broadcast_on_link(
+                    &self.paths,
+                    &self.ports,
+                    resolved.key().link(),
+                    IpAddr::V4(local),
+                    [remote, first_hop],
+                )))
+        {
+            return Err(Error::Obsolete);
+        }
         let (client, snapshot) = self.paths.acquire_resolved(req, via, resolved)?;
         self.paths.release(client)?;
         if snapshot.status() != PathStatus::Valid || (is_link_local(ip.destination) && snapshot.key().link() != queued.link) {
@@ -1570,13 +1722,22 @@ impl Host {
         kind: ErrorMessage,
     ) {
         let link = processed.context().link;
-        let Ok(local) = self.source(processed.packet().ip.destination, Some(link)) else { return; };
+        let Ok(local) = self.local_on_link(link, processed.packet().ip.destination) else { return; };
         let error = Originated {
             kind,
             multicast_exception: false,
             arrival: Arrival { link, local, link_multicast: processed.link_multicast() },
         };
-        queue_originated(&mut self.errors, &mut self.icmp_output, &mut self.drops, &self.paths, now, error, processed.bytes());
+        queue_originated(
+            &mut self.errors,
+            &mut self.icmp_output,
+            &mut self.drops,
+            &self.paths,
+            &self.ports,
+            now,
+            error,
+            processed.bytes(),
+        );
     }
 
     #[cfg(test)]
@@ -1610,13 +1771,14 @@ fn queue_error(
     icmp_output: &mut IcmpOutput,
     drops: &mut ntcp::DropRecorder,
     paths: &ntcp_path::PathService,
+    ports: &[Option<crate::Port>],
     now: Instant,
     error: ReassemblyError,
     arrival: Arrival,
     invoking: &[u8],
 ) {
     let (kind, multicast_exception) = error.message();
-    queue_originated(errors, icmp_output, drops, paths, now, Originated { kind, multicast_exception, arrival }, invoking);
+    queue_originated(errors, icmp_output, drops, paths, ports, now, Originated { kind, multicast_exception, arrival }, invoking);
 }
 
 #[derive(Clone, Copy)]
@@ -1626,11 +1788,255 @@ pub(crate) struct Originated {
     pub arrival: Arrival,
 }
 
+#[derive(Clone, Copy)]
+struct SubnetMatch {
+    ip: IpAddr,
+    bits: u32,
+    matched_len: u8,
+    broadcast: bool,
+}
+
+impl SubnetMatch {
+    fn new(addr: core::net::Ipv4Addr) -> Self {
+        Self { ip: IpAddr::V4(addr), bits: u32::from(addr), matched_len: 0, broadcast: false }
+    }
+
+    fn consider(&mut self, prefix: ntcp_path::IpPrefix) {
+        let IpAddr::V4(network) = prefix.network() else {
+            return;
+        };
+        let len = prefix.length();
+        if len == 0 || !prefix.contains(self.ip) {
+            return;
+        }
+        // RFC 3021: /31 point-to-point links and /32 host routes have no
+        // directed-broadcast or subnet-zero address, and override coarser prefixes.
+        if len >= 31 {
+            if len > self.matched_len {
+                self.matched_len = len;
+                self.broadcast = false;
+            }
+            return;
+        }
+        if len >= self.matched_len {
+            let net = u32::from(network);
+            let host_mask = !0u32 >> len;
+            let is_bcast = self.bits == (net | host_mask) || self.bits == net;
+            if len > self.matched_len {
+                self.matched_len = len;
+                self.broadcast = is_bcast;
+            } else {
+                self.broadcast |= is_bcast;
+            }
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn ipv4_subnet_broadcast_on_link<const N: usize>(
+    paths: &ntcp_path::PathService,
+    ports: &[Option<crate::Port>],
+    link: LinkId,
+    local_ip: IpAddr,
+    addrs: [core::net::Ipv4Addr; N],
+) -> bool {
+    let mut matches = addrs.map(SubnetMatch::new);
+    let configured_subnet = ports
+        .get(link.index())
+        .and_then(|p| p.filter(|p| p.link == link))
+        .and_then(|p| p.ipv4_subnet)
+        .filter(|p| p.length() > 0);
+    if let Some(subnet) = configured_subnet {
+        for m in &mut matches {
+            m.consider(subnet);
+        }
+    }
+    let covered_by_configured = matches.map(|m| m.matched_len != 0);
+    let matches_link_route = |route: ntcp_path::Route| {
+        route.link == link
+            && route.destination.length() > 0
+            && route.destination.network().is_ipv4()
+            && route.source.is_none_or(|p| p.contains(local_ip))
+            && route.dscp.is_none_or(|d| d.value() == 0)
+    };
+    for entry in paths.route_administrations() {
+        let route = entry.definition;
+        if !matches_link_route(route) || !matches!(route.next_hop, ntcp_path::NextHop::OnLink) {
+            continue;
+        }
+        let host_override = route.destination.length() >= 31;
+        for (m, &in_configured) in matches.iter_mut().zip(&covered_by_configured) {
+            // An explicit `link_ipv4_subnet` defines directed-broadcast and
+            // subnet-zero addresses for every address it covers; narrower
+            // <= /30 `OnLink` routes inside it must not invent sub-broadcasts,
+            // while RFC 3021 /31 and /32 `OnLink` routes can still override
+            // broadcast -> unicast.
+            if !in_configured || host_override {
+                m.consider(route.destination);
+            }
+        }
+    }
+    // Explicit `link_ipv4_subnet` and `OnLink` routes (including RFC 3021 /31
+    // and /32 host overrides) define connected-subnet broadcast classification
+    // on this link; only fall back to `Forwarder` subnet prefixes (<= /30) for
+    // addresses and link-owned local sources not already covered by an explicit
+    // connected subnet or `OnLink` route.
+    let connected = matches.map(|m| m.matched_len != 0);
+    if connected.iter().any(|&c| !c) {
+        let covered_by_connected = |addr: IpAddr| {
+            configured_subnet.is_some_and(|s| s.contains(addr))
+                || paths.route_administrations().any(|e| {
+                    let r = e.definition;
+                    matches_link_route(r)
+                        && matches!(r.next_hop, ntcp_path::NextHop::OnLink)
+                        && r.destination.contains(addr)
+                })
+        };
+        for entry in paths.route_administrations() {
+            let route = entry.definition;
+            if !matches_link_route(route)
+                || !matches!(route.next_hop, ntcp_path::NextHop::Forwarder(_))
+                || route.destination.length() > 30
+            {
+                continue;
+            }
+            let owns_uncovered_local = paths.sources().any(|(id, addr)| {
+                let ip = addr.address();
+                route.destination.contains(ip)
+                    && paths.owns_source(id, link).unwrap_or(false)
+                    && !covered_by_connected(ip)
+            });
+            if !owns_uncovered_local {
+                continue;
+            }
+            for (m, &is_connected) in matches.iter_mut().zip(&connected) {
+                if !is_connected {
+                    m.consider(route.destination);
+                }
+            }
+        }
+    }
+    matches.into_iter().any(|m| m.broadcast)
+}
+
+#[cold]
+#[inline(never)]
+fn invoking_source_address(invoking: &[u8]) -> Option<IpAddr> {
+    match invoking.first()? >> 4 {
+        4 => {
+            let src = invoking.get(12..16)?;
+            Some(IpAddr::V4(core::net::Ipv4Addr::new(src[0], src[1], src[2], src[3])))
+        }
+        6 => {
+            let src: [u8; 16] = invoking.get(8..24)?.try_into().ok()?;
+            Some(IpAddr::V6(core::net::Ipv6Addr::from(src)))
+        }
+        _ => None,
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn icmp_reply_routable(
+    paths: &ntcp_path::PathService,
+    ports: &[Option<crate::Port>],
+    arrival: Arrival,
+    destination: IpAddr,
+    first_hop: IpAddr,
+) -> bool {
+    let Ok(dst) = crate::scoped(destination, Some(arrival.link)) else {
+        return false;
+    };
+    let Ok(via) = crate::scoped(first_hop, Some(arrival.link)) else {
+        return false;
+    };
+    let Ok(dscp) = Dscp::new(0) else {
+        return false;
+    };
+    let Ok(resolved) =
+        paths.resolve_via(ntcp_path::PathRequest { source: arrival.local, destination: dst, dscp }, via)
+    else {
+        return false;
+    };
+    let key = resolved.key();
+    if is_link_local(destination) && key.link() != arrival.link {
+        return false;
+    }
+    if destination.is_ipv6() && !paths.link(key.link()).is_ok_and(|l| l.mtu >= 1280) {
+        return false;
+    }
+    ports
+        .get(key.link().index())
+        .and_then(|p| p.filter(|p| p.link == key.link()))
+        .is_some_and(|port| match (port.forwarding, key.next_hop()) {
+            (crate::Forwarding::Forwarder(a), ntcp_path::ResolvedNextHop::Forwarder(b)) => a == b,
+            (crate::Forwarding::IpNextHop, ntcp_path::ResolvedNextHop::Address(_)) => true,
+            _ => false,
+        })
+}
+
+#[cold]
+#[inline(never)]
+fn ipv4_reply_egress_link(
+    paths: &ntcp_path::PathService,
+    source: SourceId,
+    destination: core::net::Ipv4Addr,
+    first_hop: core::net::Ipv4Addr,
+) -> Option<LinkId> {
+    let dst = ScopedAddress::new(IpAddr::V4(destination), None).ok()?;
+    let via = ScopedAddress::new(IpAddr::V4(first_hop), None).ok()?;
+    let dscp = Dscp::new(0).ok()?;
+    paths
+        .resolve_via(ntcp_path::PathRequest { source, destination: dst, dscp }, via)
+        .ok()
+        .map(|resolved| resolved.key().link())
+}
+
+fn ipv4_subnet_broadcast_invoking(
+    paths: &ntcp_path::PathService,
+    ports: &[Option<crate::Port>],
+    arrival: Arrival,
+    invoking: &[u8],
+) -> bool {
+    if invoking.first().is_none_or(|b| b >> 4 != 4) {
+        return false;
+    }
+    let (Some(flags), Some(&proto), Some(src), Some(dst)) =
+        (invoking.get(6..8), invoking.get(9), invoking.get(12..16), invoking.get(16..20))
+    else {
+        return false;
+    };
+    let header = usize::from(invoking[0] & 15) * 4;
+    let src = core::net::Ipv4Addr::new(src[0], src[1], src[2], src[3]);
+    let dst = core::net::Ipv4Addr::new(dst[0], dst[1], dst[2], dst[3]);
+    if u16::from_be_bytes([flags[0], flags[1]]) & 0x1fff != 0
+        || dst.is_multicast()
+        || dst.is_broadcast()
+        || dst.is_unspecified()
+        || !admissible_source(IpAddr::V4(src))
+        || (proto == 1 && !invoking.get(header).is_some_and(|&k| matches!(k, 0 | 8 | 13..=18)))
+    {
+        return true;
+    }
+    let local_ip = paths
+        .source_address(arrival.local)
+        .map_or(IpAddr::V4(dst), |s| s.address());
+    if ipv4_subnet_broadcast_on_link(paths, ports, arrival.link, local_ip, [src, dst]) {
+        return true;
+    }
+    ipv4_reply_egress_link(paths, arrival.local, src, src)
+        .filter(|&egress| egress != arrival.link)
+        .is_some_and(|egress| ipv4_subnet_broadcast_on_link(paths, ports, egress, local_ip, [src]))
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn queue_originated(
     errors: &mut RateLimiter,
     icmp_output: &mut IcmpOutput,
     drops: &mut ntcp::DropRecorder,
     paths: &ntcp_path::PathService,
+    ports: &[Option<crate::Port>],
     now: Instant,
     error: Originated,
     invoking: &[u8],
@@ -1638,11 +2044,22 @@ pub(crate) fn queue_originated(
     if icmp_output.limits.messages == 0 {
         return;
     }
+    let Originated { kind, multicast_exception, arrival } = error;
+    if (arrival.link_multicast && !multicast_exception)
+        || ipv4_subnet_broadcast_invoking(paths, ports, arrival, invoking)
+    {
+        return;
+    }
+    let Some(invoking_src) = invoking_source_address(invoking) else {
+        return;
+    };
+    if !icmp_reply_routable(paths, ports, arrival, invoking_src, invoking_src) {
+        return;
+    }
     if !icmp_output.room() {
         drops.record(DropReason::IcmpOutputDropped, now, 0, || ntcp::DropSubject::of_ip_packet(invoking));
         return;
     }
-    let Originated { kind, multicast_exception, arrival } = error;
     let Some(sent) = originate(errors, now, kind, multicast_exception, arrival, invoking, |r| route_prefix(paths, r, arrival.link)) else {
         return;
     };

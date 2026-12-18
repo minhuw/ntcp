@@ -194,6 +194,116 @@ impl Ipv4Options {
         Ok(result)
     }
 
+    /// Cold-path RFC 1122 §3.2.2.5 pointer diagnosis for malformed IPv4 options.
+    ///
+    /// Takes the raw wire option area (`&ip_header[20..ihl]`) and returns the
+    /// byte offset from the start of the IPv4 header (`20..60`) for option
+    /// syntax/value errors. Returns `None` for valid options, capacity
+    /// violations, disabled source routes, and incomplete source routes.
+    #[cold]
+    #[inline(never)]
+    pub fn parameter_problem_pointer(bytes: &[u8], source_routes_enabled: bool) -> Option<u8> {
+        if bytes.len() > 40 {
+            return None;
+        }
+        let (mut off, mut seen) = (0usize, [false; 3]);
+        while off < bytes.len() {
+            let kind = bytes[off];
+            if kind == 0 {
+                break;
+            }
+            if kind == 1 {
+                off += 1;
+                continue;
+            }
+            let Some(&raw_len) = bytes.get(off + 1) else {
+                return Some((20 + off) as u8);
+            };
+            let len = usize::from(raw_len);
+            if len < 2 || len > bytes.len() - off {
+                return Some((20 + off + 1) as u8);
+            }
+            let opt = &bytes[off..off + len];
+            if let Some(idx) = match kind {
+                131 | 137 => Some(0),
+                7 => Some(1),
+                68 => Some(2),
+                _ => None,
+            } {
+                if seen[idx] {
+                    return Some((20 + off) as u8);
+                }
+                seen[idx] = true;
+                if idx == 0 && !source_routes_enabled {
+                    return None;
+                }
+                let (base, stride) = if kind == 68 {
+                    if len < 4 {
+                        return Some((20 + off + 1) as u8);
+                    }
+                    match opt[3] & 15 {
+                        0 => (4, 4),
+                        1 | 3 => (4, 8),
+                        _ => return Some((20 + off + 3) as u8),
+                    }
+                } else {
+                    (3, 4)
+                };
+                if len < base || (len - base) % stride != 0 {
+                    return Some((20 + off + 1) as u8);
+                }
+                let ptr = usize::from(opt[2]);
+                if ptr < base + 1 || (ptr <= len && (ptr - base - 1) % stride != 0) {
+                    return Some((20 + off + 2) as u8);
+                }
+                if idx == 0 && ptr <= len {
+                    return None;
+                }
+                if idx == 0
+                    && let Some(bad_hop) = opt[3..].chunks_exact(4).position(|b| !unicast(address(b)))
+                {
+                    return Some((20 + off + 3 + 4 * bad_hop) as u8);
+                }
+            }
+            off += len;
+        }
+        None
+    }
+
+    /// Cold-path RFC 791 §3.1 pointer diagnosis when recording into a full
+    /// IPv4 Timestamp option whose 4-bit overflow counter is already 15.
+    ///
+    /// Scans the raw wire option area (`&ip_header[20..ihl]`) so leading NOP
+    /// bytes are reflected in the returned offset (`20 + off + 3`).
+    #[cold]
+    #[inline(never)]
+    pub fn timestamp_overflow_pointer(bytes: &[u8]) -> Option<u8> {
+        if bytes.len() > 40 {
+            return None;
+        }
+        let mut off = 0usize;
+        while off < bytes.len() {
+            match bytes[off] {
+                0 => break,
+                1 => off += 1,
+                kind => {
+                    let len = usize::from(*bytes.get(off + 1)?);
+                    if len < 2 || len > bytes.len() - off {
+                        return None;
+                    }
+                    if kind == 68 && len >= 4 {
+                        let opt = &bytes[off..off + len];
+                        if usize::from(opt[2]).saturating_sub(1) >= len && (opt[3] >> 4) == 15 {
+                            return Some((20 + off + 3) as u8);
+                        }
+                    }
+                    off += len;
+                }
+            }
+        }
+        None
+    }
+
     //= https://www.rfc-editor.org/rfc/rfc1122#section-3.2.1.8
     //# If host receives a datagram containing a completed source route (i.e.,
     //# the pointer points beyond the last field), the datagram has reached
@@ -1258,5 +1368,48 @@ mod tests {
         let mut enc = [0; 40];
         let (_, len) = pl.options().encode_with(ip(1), ip(2), &mut provider(Some(7)), &mut enc).unwrap();
         assert_eq!((len, copied_fragment_options(&enc[..len], &mut [])), (32, Ok(0)));
+    }
+
+    #[test]
+    fn parameter_problem_and_timestamp_overflow_pointers() {
+        // Missing length octet at end of options (after 2 NOPs -> off 2 -> ptr 22).
+        assert_eq!(Ipv4Options::parameter_problem_pointer(&[1, 1, 7], false), Some(22));
+        // Invalid option lengths: len < 2, len > rem, TS len < 4, misaligned stride.
+        assert_eq!(Ipv4Options::parameter_problem_pointer(&[1, 7, 1, 0], false), Some(22));
+        assert_eq!(Ipv4Options::parameter_problem_pointer(&[7, 11, 4, 0], false), Some(21));
+        assert_eq!(Ipv4Options::parameter_problem_pointer(&[1, 68, 3, 5], false), Some(22));
+        assert_eq!(Ipv4Options::parameter_problem_pointer(&[7, 6, 4, 0, 0, 0, 0, 0], false), Some(21));
+        assert_eq!(Ipv4Options::parameter_problem_pointer(&[68, 8, 5, 1, 0, 0, 0, 0], false), Some(21));
+        // Duplicate RR / TS / LSRR+SSRR points to second option type byte.
+        assert_eq!(Ipv4Options::parameter_problem_pointer(&[7, 3, 4, 1, 7, 3, 4, 0], false), Some(24));
+        assert_eq!(Ipv4Options::parameter_problem_pointer(&[68, 4, 5, 0, 68, 4, 5, 0], false), Some(24));
+        assert_eq!(Ipv4Options::parameter_problem_pointer(&[131, 7, 8, 192, 0, 2, 1, 137, 7, 8, 192, 0, 2, 2, 0, 0], true), Some(27));
+        // Bad Timestamp flags nibble (2 or 4) -> oflw/flg byte (20 + off + 3).
+        assert_eq!(Ipv4Options::parameter_problem_pointer(&[1, 68, 8, 5, 2, 0, 0, 0, 0, 0, 0, 0], false), Some(24));
+        assert_eq!(Ipv4Options::parameter_problem_pointer(&[68, 8, 5, 4, 0, 0, 0, 0], false), Some(23));
+        // Bad pointer (< base + 1 or misaligned within length) -> pointer byte (20 + off + 2).
+        assert_eq!(Ipv4Options::parameter_problem_pointer(&[1, 7, 7, 3, 0, 0, 0, 0], false), Some(23));
+        assert_eq!(Ipv4Options::parameter_problem_pointer(&[7, 7, 5, 0, 0, 0, 0, 0], false), Some(22));
+        assert_eq!(Ipv4Options::parameter_problem_pointer(&[68, 8, 4, 0, 0, 0, 0, 0], false), Some(22));
+        assert_eq!(Ipv4Options::parameter_problem_pointer(&[68, 12, 9, 1, 0, 0, 0, 0, 0, 0, 0, 0], false), Some(22));
+        // Non-unicast hop in LSRR/SSRR -> first octet of offending hop.
+        assert_eq!(
+            Ipv4Options::parameter_problem_pointer(&[1, 131, 11, 12, 192, 0, 2, 1, 224, 0, 0, 1], true),
+            Some(28)
+        );
+        assert_eq!(
+            Ipv4Options::parameter_problem_pointer(&[137, 7, 8, 0, 0, 0, 1, 0], true),
+            Some(23)
+        );
+        // Silent drops: SourceRouteDisabled, IncompleteRoute, valid options, >40B.
+        assert_eq!(Ipv4Options::parameter_problem_pointer(&[131, 7, 8, 192, 0, 2, 1, 0], false), None);
+        assert_eq!(Ipv4Options::parameter_problem_pointer(&[131, 7, 4, 192, 0, 2, 1, 0], true), None);
+        assert_eq!(Ipv4Options::parameter_problem_pointer(&[1, 7, 7, 4, 0, 0, 0, 0], false), None);
+        assert_eq!(Ipv4Options::parameter_problem_pointer(&[0u8; 41], false), None);
+        // Timestamp overflow == 15 on full TS option (with leading NOPs -> 20 + 2 + 3 = 25).
+        assert_eq!(Ipv4Options::timestamp_overflow_pointer(&[1, 1, 68, 8, 9, 0xf0, 0, 0, 0, 1, 0, 0]), Some(25));
+        // Overflow < 15 or non-full TS option -> None.
+        assert_eq!(Ipv4Options::timestamp_overflow_pointer(&[1, 1, 68, 8, 9, 0xe0, 0, 0, 0, 1, 0, 0]), None);
+        assert_eq!(Ipv4Options::timestamp_overflow_pointer(&[1, 1, 68, 8, 5, 0xf0, 0, 0, 0, 0, 0, 0]), None);
     }
 }

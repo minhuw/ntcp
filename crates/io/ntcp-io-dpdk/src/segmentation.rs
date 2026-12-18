@@ -47,9 +47,19 @@ mod tests {
         assert!(validate(&small, 1, TcpSegmentationCapabilities { max_wire_bytes: 120, ..CAPS }).is_ok());
         assert!(validate(&packet(false, 0), 1, CAPS).is_err() && validate(&packet(false, 65535 - 54), 1400, CAPS).is_ok() && validate(&packet(false, 65536 - 54), 1400, CAPS).is_err());
         let mut flags = packet(false, 3000);
-        for f in [0x01, 0x02, 0x04, 0x08, 0x20, 0x40, 0x80] {
+        for f in [0x01, 0x02, 0x04, 0x08, 0x20, 0x80] {
             flags[47] = 0x10 | f;
             assert!(matches!(validate(&flags, 1400, CAPS), Err(Error::Unsupported)));
+        }
+        flags[47] = 0x10 | 0x40;
+        assert_eq!(validate(&flags, 1400, CAPS).unwrap(), (20, 20));
+        for ecn in [1u8, 2] {
+            let mut ect4 = packet(false, 3000);
+            ect4[15] = ecn;
+            assert_eq!(validate(&ect4, 1400, CAPS).unwrap(), (20, 20));
+            let mut ect6 = packet(true, 3000);
+            ect6[15] = ecn << 4;
+            assert_eq!(validate(&ect6, 1400, CAPS).unwrap(), (40, 20));
         }
         for (off, val) in [(14, 0x46), (15, 3), (20, 0x20), (21, 1), (24, 1)] {
             let mut bad = packet(false, 3000);
@@ -64,6 +74,9 @@ mod tests {
         for v6 in [false, true] {
             let (p, tcp) = (packet(v6, 3000), if v6 { 54 } else { 34 });
             assert_eq!(validate(&p, 1400, CAPS).unwrap(), (if v6 { 40 } else { 20 }, 20));
+            let mut ae = p.clone();
+            ae[tcp + 12] = 0x51;
+            assert_eq!(validate(&ae, 1400, CAPS).unwrap(), (if v6 { 40 } else { 20 }, 20));
             for mss in [0, usize::MAX, 1500, 1] { assert!(validate(&p, mss, CAPS).is_err()); }
             for c in [
                 TcpSegmentationCapabilities { max_segments: 2, ..CAPS },
@@ -71,7 +84,7 @@ mod tests {
                 TcpSegmentationCapabilities { max_aggregate_len: 3000, ..CAPS },
             ] { assert!(validate(&p, 1400, c).is_err()); }
             for len in 0..p.len() { assert!(validate(&p[..len], 1400, CAPS).is_err()); }
-            for (off, val) in [(tcp + 12, 0x40), (tcp + 12, 0x51), (tcp + 12, 0x58), (tcp + 13, 0x18), (tcp + 16, 1), (tcp + 18, 1), (14, 0)] {
+            for (off, val) in [(tcp + 12, 0x40), (tcp + 12, 0x52), (tcp + 12, 0x54), (tcp + 12, 0x58), (tcp + 13, 0x18), (tcp + 16, 1), (tcp + 18, 1), (14, 0)] {
                 let mut bad = p.clone();
                 bad[off] = val;
                 assert!(validate(&bad, 1400, CAPS).is_err());
@@ -88,14 +101,15 @@ mod tests {
         let cwr = TcpSegmentationCapabilities { allow_cwr: true, ..psh };
         for v6 in [false, true] {
             let (tcp, mut p) = (if v6 { 54 } else { 34 }, with_options(v6, &TIMESTAMPS, 3000));
-            for (flags, allowed) in [
-                (0x10, true), (0x18, true), (0x11, true), (0x19, true),
-                (0x00, false), (0x01, false), (0x08, false), (0x09, false),
-                (0x12, false), (0x14, false), (0x1b, false), (0x30, false), (0x50, false), (0x90, false), (0x99, false),
+            for (flags, ok_base, ok_psh, ok_cwr) in [
+                (0x10, true, true, true), (0x50, true, true, true),
+                (0x18, false, true, true), (0x11, false, true, true), (0x19, false, true, true), (0x59, false, true, true),
+                (0x90, false, false, true), (0x99, false, false, true), (0xd0, false, false, true), (0xd9, false, false, true),
+                (0x00, false, false, false), (0x01, false, false, false), (0x08, false, false, false), (0x09, false, false, false),
+                (0x12, false, false, false), (0x14, false, false, false), (0x1b, false, false, false), (0x30, false, false, false), (0x80, false, false, false),
             ] {
                 p[tcp + 13] = flags;
-                assert_eq!(validate(&p, 1400, CAPS).is_ok(), flags == 0x10);
-                for caps in [psh, cwr] {
+                for (caps, allowed) in [(CAPS, ok_base), (psh, ok_psh), (cwr, ok_cwr)] {
                     match validate(&p, 1400, caps) {
                         Ok(lens) => assert!(allowed && lens == (if v6 { 40 } else { 20 }, 32)),
                         Err(Error::Unsupported) => assert!(!allowed),
@@ -121,11 +135,14 @@ mod tests {
                 assert_eq!((p[tcp + 12] >> 4, validate(&p, 1400, CAPS).unwrap()), (l4 as u8 / 4, (l3 as u16, l4 as u16)));
                 let mss = 1500 - l3 - l4;
                 assert!(validate(&p, mss, CAPS).is_ok() && matches!(validate(&p, mss + 1, CAPS), Err(Error::InvalidInput)));
-                for f in [0x01, 0x02, 0x04, 0x08, 0x20, 0x40, 0x80] {
+                for f in [0x01, 0x02, 0x04, 0x08, 0x20, 0x80] {
                     let mut bad = p.clone();
                     bad[tcp + 13] |= f;
                     assert!(matches!(validate(&bad, 1400, CAPS), Err(Error::Unsupported)));
                 }
+                let mut ece = p.clone();
+                ece[tcp + 13] |= 0x40;
+                assert_eq!(validate(&ece, 1400, CAPS).unwrap(), (l3 as u16, l4 as u16));
             }
             let small = with_options(v6, &TIMESTAMPS, 2);
             let wire = 2 * (small.len() - 1);

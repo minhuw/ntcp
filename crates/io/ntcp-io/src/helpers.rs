@@ -157,6 +157,8 @@ pub fn frames_same_tcp_flow(fa: &[u8], fb: &[u8], allow_ipv6: bool) -> bool {
 const TCP_FIN: u8 = 0x01;
 const TCP_PSH: u8 = 0x08;
 const TCP_ACK: u8 = 0x10;
+const TCP_ECE: u8 = 0x40;
+const TCP_CWR: u8 = 0x80;
 
 /// Validate an Ethernet TCP aggregate header prefix against `total_len`, `mss`,
 /// and `caps`, returning `(l3_len, l4_len)`.
@@ -179,7 +181,7 @@ pub fn validate_tso_header(
     let word = |i: usize| u16::from_be_bytes([p[i], p[i + 1]]);
     let l3 = match word(12) {
         0x0800 => {
-            if p[14] != 0x45 || p[23] != 6 || (word(20) & !0x4000) != 0 || (p[15] & 3) != 0 {
+            if p[14] != 0x45 || p[23] != 6 || (word(20) & !0x4000) != 0 || (p[15] & 3) == 3 {
                 return Err(TcpSegmentationError::Unsupported);
             }
             if usize::from(word(16)) != total_len - 14 || word(24) != 0 {
@@ -191,7 +193,7 @@ pub fn validate_tso_header(
             if total_len < 74 || p.len() < 74 {
                 return Err(TcpSegmentationError::InvalidInput);
             }
-            if (p[14] >> 4) != 6 || p[20] != 6 || (p[15] & 0x30) != 0 {
+            if (p[14] >> 4) != 6 || p[20] != 6 || (p[15] & 0x30) == 0x30 {
                 return Err(TcpSegmentationError::Unsupported);
             }
             if usize::from(word(18)) != total_len - 54 {
@@ -207,8 +209,11 @@ pub fn validate_tso_header(
         return Err(TcpSegmentationError::InvalidInput);
     }
     let flags = p[tcp + 13];
-    let allowed = TCP_ACK | if caps.allow_psh { TCP_PSH | TCP_FIN } else { 0 };
-    if (p[tcp + 12] & 0x0f) != 0
+    let allowed = TCP_ACK
+        | TCP_ECE
+        | if caps.allow_psh { TCP_PSH | TCP_FIN } else { 0 }
+        | if caps.allow_cwr { TCP_CWR } else { 0 };
+    if (p[tcp + 12] & 0x0e) != 0
         || (flags & TCP_ACK) == 0
         || (flags & !allowed) != 0
         || word(tcp + 18) != 0
@@ -339,5 +344,87 @@ mod tests {
         assert!(matches!(validate_tso_header(&v6, v6.len(), 1440, caps, false), Err(TcpSegmentationError::Unsupported)));
         assert!(matches!(validate_tso_header(&v6, v6.len(), 1440, caps, true), Ok((40, 20))));
         assert!(frames_same_tcp_flow(&v6, &v6, true) && !frames_same_tcp_flow(&v6, &v6, false));
+    }
+
+    #[test]
+    fn tso_ecn_ece_ae_and_cwr_validation() {
+        let base_caps = TcpSegmentationCapabilities {
+            max_aggregate_len: 65535, max_segments: 64, max_wire_bytes: 100_000,
+            local_ip_mtu: 1500, allow_psh: false, allow_cwr: false,
+        };
+        let psh_caps = TcpSegmentationCapabilities { allow_psh: true, ..base_caps };
+        let cwr_caps = TcpSegmentationCapabilities { allow_cwr: true, ..base_caps };
+        let psh_cwr_caps = TcpSegmentationCapabilities { allow_psh: true, allow_cwr: true, ..base_caps };
+
+        for v6 in [false, true] {
+            let (l3, tcp) = if v6 { (40usize, 54usize) } else { (20, 34) };
+            let make = || {
+                let mut p = vec![0u8; tcp + 20 + 3000];
+                p[12..14].copy_from_slice(&(if v6 { 0x86ddu16 } else { 0x0800 }).to_be_bytes());
+                if v6 {
+                    (p[14], p[20]) = (0x60, 6);
+                    p[18..20].copy_from_slice(&3020u16.to_be_bytes());
+                } else {
+                    (p[14], p[23]) = (0x45, 6);
+                    p[16..18].copy_from_slice(&3040u16.to_be_bytes());
+                }
+                (p[tcp + 12], p[tcp + 13]) = (0x50, TCP_ACK);
+                p
+            };
+
+            // IP ECN codepoints: Not-ECT (0), ECT(1) (1), ECT(0) (2) allowed; CE (3) rejected.
+            for (ecn, ok) in [(0u8, true), (1, true), (2, true), (3, false)] {
+                let mut p = make();
+                if v6 {
+                    let tc = (46u8 << 2) | ecn; // include non-zero DSCP
+                    p[14] = 0x60 | (tc >> 4);
+                    p[15] = (tc << 4) | 0x0a; // include non-zero flow label nibble
+                } else {
+                    p[15] = (46u8 << 2) | ecn;
+                }
+                let res = validate_tso_header(&p, p.len(), 1400, base_caps, true);
+                if ok {
+                    assert_eq!(res.unwrap(), (l3 as u16, 20));
+                } else {
+                    assert!(matches!(res, Err(TcpSegmentationError::Unsupported)));
+                }
+            }
+
+            // TCP ECE is unconditionally allowed alongside ACK.
+            let mut ece = make();
+            ece[tcp + 13] = TCP_ACK | TCP_ECE;
+            assert_eq!(validate_tso_header(&ece, ece.len(), 1400, base_caps, true).unwrap(), (l3 as u16, 20));
+
+            // TCP byte 12 bit 0 (AccECN AE) is allowed; reserved bits 3..1 are rejected.
+            let mut ae = make();
+            ae[tcp + 12] = 0x51;
+            ae[tcp + 13] = TCP_ACK | TCP_ECE;
+            assert_eq!(validate_tso_header(&ae, ae.len(), 1400, base_caps, true).unwrap(), (l3 as u16, 20));
+            for res_bit in [0x02u8, 0x04, 0x08, 0x03, 0x0f] {
+                let mut bad = make();
+                bad[tcp + 12] = 0x50 | res_bit;
+                assert!(matches!(validate_tso_header(&bad, bad.len(), 1400, psh_cwr_caps, true), Err(TcpSegmentationError::Unsupported)));
+            }
+
+            // TCP CWR is gated strictly by caps.allow_cwr (keeping allow_cwr: false safe for AccECN).
+            for flags in [TCP_ACK | TCP_CWR, TCP_ACK | TCP_ECE | TCP_CWR] {
+                let mut p = make();
+                p[tcp + 13] = flags;
+                assert!(matches!(validate_tso_header(&p, p.len(), 1400, base_caps, true), Err(TcpSegmentationError::Unsupported)));
+                assert!(matches!(validate_tso_header(&p, p.len(), 1400, psh_caps, true), Err(TcpSegmentationError::Unsupported)));
+                assert_eq!(validate_tso_header(&p, p.len(), 1400, cwr_caps, true).unwrap(), (l3 as u16, 20));
+                assert_eq!(validate_tso_header(&p, p.len(), 1400, psh_cwr_caps, true).unwrap(), (l3 as u16, 20));
+            }
+            let mut cwr_psh = make();
+            cwr_psh[tcp + 13] = TCP_ACK | TCP_PSH | TCP_FIN | TCP_ECE | TCP_CWR;
+            assert!(matches!(validate_tso_header(&cwr_psh, cwr_psh.len(), 1400, psh_caps, true), Err(TcpSegmentationError::Unsupported)));
+            assert!(matches!(validate_tso_header(&cwr_psh, cwr_psh.len(), 1400, cwr_caps, true), Err(TcpSegmentationError::Unsupported)));
+            assert_eq!(validate_tso_header(&cwr_psh, cwr_psh.len(), 1400, psh_cwr_caps, true).unwrap(), (l3 as u16, 20));
+
+            // CWR without ACK is still rejected even when allow_cwr is true.
+            let mut no_ack = make();
+            no_ack[tcp + 13] = TCP_CWR | TCP_ECE;
+            assert!(matches!(validate_tso_header(&no_ack, no_ack.len(), 1400, psh_cwr_caps, true), Err(TcpSegmentationError::Unsupported)));
+        }
     }
 }

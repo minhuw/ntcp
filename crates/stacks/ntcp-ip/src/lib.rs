@@ -104,6 +104,21 @@ fn addresses(h: &[u8]) -> IpMetadata { IpMetadata { source: v4(&h[12..16]).into(
 //= https://www.rfc-editor.org/rfc/rfc1122#section-3.2.1.2
 //# A host MUST verify the IP header checksum on every received datagram and
 //# silently discard every datagram that has a bad checksum.
+/// Structural IPv4 header and total packet bounds for link-layer frame delimiting.
+///
+/// Defers header checksum, reserved flag bit (`0x8000`), fragmentation, and
+/// option validation to IP ingress so checksum precedence and ICMPv4 Parameter
+/// Problem origination match raw IP delivery.
+pub fn ipv4_frame_bounds(b: &[u8]) -> Result<(usize, usize), Error> {
+    if b.len() < IPV4_HEADER { return Err(Error::Truncated); }
+    if b[0] >> 4 != 4 { return Err(Error::Version); }
+    let header = usize::from(b[0] & 15) * 4;
+    let total = usize::from(u16::from_be_bytes([b[2], b[3]]));
+    if header < IPV4_HEADER || total < header { return Err(Error::Length); }
+    if b.len() < header { return Err(Error::Truncated); }
+    Ok((header, total))
+}
+
 pub fn ipv4_bounds(b: &[u8]) -> Result<(usize, usize), Error> {
     let (h, t, _) = bounds(b, false, true)?;
     Ok((h, t))
@@ -121,22 +136,42 @@ pub fn header_error(b: &[u8], error: Error) -> bool {
 }
 
 fn bounds(b: &[u8], fragments: bool, verify_sum: bool) -> Result<(usize, usize, Fragmentation), Error> {
-    if b.len() < IPV4_HEADER { return Err(Error::Truncated); }
-    if b[0] >> 4 != 4 { return Err(Error::Version); }
-    let header = usize::from(b[0] & 15) * 4;
-    let total = usize::from(u16::from_be_bytes([b[2], b[3]]));
-    if header < IPV4_HEADER || total < header { return Err(Error::Length); }
-    if b.len() < header { return Err(Error::Truncated); }
-    let flags = u16::from_be_bytes([b[6], b[7]]);
-    if !fragments && flags & !0x4000 != 0 { return Err(Error::FragmentationUnsupported); }
-    if flags & 0x8000 != 0 { return Err(Error::Invalid); }
+    let (header, total) = ipv4_frame_bounds(b)?;
     if verify_sum && header_checksum(&b[..header]) != 0 { return Err(Error::Checksum); }
+    let flags = u16::from_be_bytes([b[6], b[7]]);
+    if flags & 0x8000 != 0 { return Err(Error::Invalid); }
+    if !fragments && flags & 0x3fff != 0 { return Err(Error::FragmentationUnsupported); }
     Ok((header, total, Fragmentation {
         identification: u16::from_be_bytes([b[4], b[5]]),
         dont_fragment: flags & 0x4000 != 0,
         more_fragments: flags & 0x2000 != 0,
         offset: (flags & 0x1fff) * 8,
     }))
+}
+
+/// Cold-path RFC 1122 §3.2.2.5 ICMPv4 Parameter Problem (Type 12 Code 0)
+/// pointer diagnosis for an IPv4 packet rejected for a header or option defect.
+///
+/// Validates structural bounds and header checksum first so corrupted,
+/// truncated, wrong-version, or length-invalid headers stay silent drops.
+#[cold]
+#[inline(never)]
+pub fn parameter_problem_pointer(bytes: &[u8], source_routes_enabled: bool) -> Option<u8> {
+    if bytes.len() < IPV4_HEADER || bytes[0] >> 4 != 4 {
+        return None;
+    }
+    let header = usize::from(bytes[0] & 15) * 4;
+    let total = usize::from(u16::from_be_bytes([bytes[2], bytes[3]]));
+    if header < IPV4_HEADER || total < header || bytes.len() != total {
+        return None;
+    }
+    if header_checksum(&bytes[..header]) != 0 {
+        return None;
+    }
+    if u16::from_be_bytes([bytes[6], bytes[7]]) & 0x8000 != 0 {
+        return Some(6);
+    }
+    Ipv4Options::parameter_problem_pointer(&bytes[IPV4_HEADER..header], source_routes_enabled)
 }
 
 #[inline]
@@ -739,5 +774,66 @@ mod tests {
             assert_eq!((reparsed.ip, reparsed.traffic_class, reparsed.hop_limit, reparsed.protocol), (ip, (dscp << 2) | ecn, 64, PROTOCOL_TCP));
             assert!(ntcp::wire::parse(reparsed.ip, reparsed.payload).is_ok());
         }
+    }
+
+    #[test]
+    fn checksum_precedes_reserved_flag_and_parameter_problem_pointer() {
+        let mut pkt = [0u8; 40];
+        pkt[0] = 0x45;
+        pkt[2..4].copy_from_slice(&40u16.to_be_bytes());
+        pkt[6..8].copy_from_slice(&0xc000u16.to_be_bytes()); // reserved 0x8000 | DF
+        pkt[8] = 64;
+        pkt[9] = PROTOCOL_TCP;
+        pkt[12..16].copy_from_slice(&[192, 0, 2, 10]);
+        pkt[16..20].copy_from_slice(&[198, 51, 100, 20]);
+
+        // Unsealed (bad checksum) with reserved bit 0x8000 MUST fail with Checksum and return None;
+        // frame delimiting still succeeds so Ethernet paths defer validation to IP ingress.
+        assert_eq!(ipv4_frame_bounds(&pkt), Ok((20, 40)));
+        assert_eq!(parse_fragment(&pkt, false).unwrap_err(), Error::Checksum);
+        assert_eq!(parse(&pkt, false).unwrap_err(), Error::Checksum);
+        assert_eq!(ipv4_bounds(&pkt).unwrap_err(), Error::Checksum);
+        assert_eq!(parameter_problem_pointer(&pkt, false), None);
+
+        // Sealed (valid checksum) with reserved bit 0x8000 fails with Invalid consistently across
+        // fragment and atomic parsers and points to byte 6.
+        let sum = header_checksum(&pkt[..20]);
+        pkt[10..12].copy_from_slice(&sum.to_be_bytes());
+        assert_eq!(ipv4_frame_bounds(&pkt), Ok((20, 40)));
+        assert_eq!(parse_fragment(&pkt, false).unwrap_err(), Error::Invalid);
+        assert_eq!(parse(&pkt, false).unwrap_err(), Error::Invalid);
+        assert_eq!(ipv4_bounds(&pkt).unwrap_err(), Error::Invalid);
+        assert_eq!(parameter_problem_pointer(&pkt, false), Some(6));
+
+        // Truncated / trailing / wrong-version / bad-IHL packets return None.
+        assert_eq!(parameter_problem_pointer(&pkt[..39], false), None);
+        assert_eq!(parameter_problem_pointer(&pkt[..19], false), None);
+        let mut ver = pkt;
+        ver[0] = 0x65;
+        assert_eq!(parameter_problem_pointer(&ver, false), None);
+        let mut low_ihl = pkt;
+        low_ihl[0] = 0x44;
+        assert_eq!(parameter_problem_pointer(&low_ihl, false), None);
+
+        // Valid checksum + malformed option (TS bad flags nibble after 1 NOP -> 20 + 1 + 3 = 24).
+        let mut opt_pkt = [0u8; 40];
+        opt_pkt[0] = 0x48; // IHL = 8 (32 bytes: 20 base + 12 options)
+        opt_pkt[2..4].copy_from_slice(&40u16.to_be_bytes());
+        opt_pkt[6..8].copy_from_slice(&0x4000u16.to_be_bytes());
+        opt_pkt[8] = 64;
+        opt_pkt[9] = PROTOCOL_UDP;
+        opt_pkt[12..16].copy_from_slice(&[192, 0, 2, 10]);
+        opt_pkt[16..20].copy_from_slice(&[198, 51, 100, 20]);
+        opt_pkt[20..29].copy_from_slice(&[1, 68, 8, 5, 2, 0, 0, 0, 0]);
+        let sum = header_checksum(&opt_pkt[..32]);
+        opt_pkt[10..12].copy_from_slice(&sum.to_be_bytes());
+        assert_eq!(parse_fragment(&opt_pkt, false).unwrap_err(), Error::Options);
+        assert_eq!(parameter_problem_pointer(&opt_pkt, false), Some(24));
+
+        // Corrupt checksum on malformed option packet -> silent drop (Checksum + None).
+        let mut bad_opt = opt_pkt;
+        bad_opt[10] ^= 1;
+        assert_eq!(parse_fragment(&bad_opt, false).unwrap_err(), Error::Checksum);
+        assert_eq!(parameter_problem_pointer(&bad_opt, false), None);
     }
 }

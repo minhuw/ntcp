@@ -147,3 +147,37 @@ fn ethernet_fragment_multicast_and_arp_frames() {
         assert_eq!(parse_ethernet_arp(&tagged[..60]).unwrap_err(), err);
     }
 }
+
+#[cfg(feature = "ipv4")]
+#[test]
+fn ipv4_reserved_flag_defers_to_ingress_on_fragment_frame_and_validates_checksum_first() {
+    let h = ntcp_ip::Header { ip: tx(false, 0).ip, hop_limit: 64, dscp: 0, ecn: 0, ipv4_options: Default::default() };
+    let mut pkt = [0u8; 64];
+    let len = ntcp_ip::encode_datagram(&mut pkt, h, 17, 8, 0).unwrap();
+    assert!(14 + len < 60, "exercise 60-byte Ethernet trailer padding trim");
+
+    // Set reserved flag bit 0x8000 without recomputing checksum -> bad checksum first.
+    let mut bad_csum = pkt[..len].to_vec();
+    bad_csum[6] |= 0x80;
+    let bad_frame = wrap(ETHERTYPE_IPV4, &bad_csum);
+    assert_eq!(bad_frame.len(), 60);
+    let parsed_bad = parse_ethernet_fragment(&bad_frame).unwrap();
+    assert_eq!(parsed_bad.payload, bad_csum.as_slice());
+    assert_eq!(ntcp_ip::parse_fragment(parsed_bad.payload, false).unwrap_err(), Error::Checksum);
+    assert_eq!(parse_ethernet(&bad_frame).unwrap_err(), Error::Checksum);
+
+    // Recompute header checksum with reserved bit 0x8000 set -> valid checksum, Invalid flag.
+    let mut evil = bad_csum;
+    evil[10..12].fill(0);
+    let sum = ntcp_ip::checksum(&evil[..IPV4_HEADER]);
+    evil[10..12].copy_from_slice(&sum.to_be_bytes());
+    let evil_frame = wrap(ETHERTYPE_IPV4, &evil);
+    let parsed_evil = parse_ethernet_fragment(&evil_frame).unwrap();
+    assert_eq!(parsed_evil.payload, evil.as_slice());
+    assert_eq!(ntcp_ip::parse_fragment(parsed_evil.payload, false).unwrap_err(), Error::Invalid);
+    assert_eq!(ntcp_ip::parameter_problem_pointer(parsed_evil.payload, false), Some(6));
+    assert_eq!(parse_ethernet(&evil_frame).unwrap_err(), Error::Invalid);
+
+    let mut enc = [0u8; 64];
+    assert_eq!(encode_ethernet(&mut enc, [1; 6], [2; 6], ETHERTYPE_IPV4, &evil), Err(Error::Invalid));
+}

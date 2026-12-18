@@ -64,7 +64,7 @@ fn received_egress_bounds_and_wrong_family() {
     let (p, q) = (ntcp_ip::parse_received(&b[..len], false).unwrap(), parse(&good[..len], false).unwrap());
     assert_eq!((p.ip, p.protocol, p.payload, ntcp_ip::ipv4_received_bounds(&b[..len]).unwrap(), ntcp_ip::egress_header(&b[..len]).unwrap(), ntcp_ip::parse_received(&b[..len + 1], false).unwrap_err()), (q.ip, q.protocol, q.payload, ntcp_ip::ipv4_fragment_bounds(&good[..len]).unwrap(), quote_header(&good[..len]).unwrap(), Error::Length));
     let frag = Error::FragmentationUnsupported;
-    for (at, val, atomic, rec) in [(0, 0x65, Error::Version, Some(Error::Version)), (0, 0x44, Error::Length, Some(Error::Length)), (6, 0xc0, frag, Some(Error::Invalid)), (6, 0x20, frag, None)] {
+    for (at, val, atomic, rec) in [(0, 0x65, Error::Version, Some(Error::Version)), (0, 0x44, Error::Length, Some(Error::Length)), (6, 0xc0, Error::Invalid, Some(Error::Invalid)), (6, 0x20, frag, None)] {
         let mut bad = b;
         bad[at] = val;
         assert_eq!((ntcp_ip::parse_received(&bad[..len], false).unwrap_err(), ntcp_ip::egress_header(&bad[..len]).unwrap_err(), ntcp_ip::ipv4_received_bounds(&bad[..len]).err()), (atomic, atomic, rec));
@@ -125,7 +125,13 @@ fn fragmentation_options_flags_and_errors() {
         b[6..8].copy_from_slice(&(u16::from(res) << 15 | u16::from(df) << 14 | u16::from(mf) << 13 | units).to_be_bytes());
         seal(&mut b);
         let frag = mf || units != 0;
-        if res || frag { assert_eq!(parse(&b, false).unwrap_err(), Error::FragmentationUnsupported); } else { assert_eq!(parse(&b, false).unwrap().payload.len(), 16); }
+        if res {
+            assert_eq!(parse(&b, false).unwrap_err(), Error::Invalid);
+        } else if frag {
+            assert_eq!(parse(&b, false).unwrap_err(), Error::FragmentationUnsupported);
+        } else {
+            assert_eq!(parse(&b, false).unwrap().payload.len(), 16);
+        }
         if res { assert_eq!(parse_fragment(&b, false).unwrap_err(), Error::Invalid); } else {
             let p = parse_fragment(&b, false).unwrap();
             assert_eq!((p.fragmentation, p.fragmentation.is_complete(), p.payload), (ntcp_ip::Fragmentation { identification: 0x1234, dont_fragment: df, more_fragments: mf, offset: units * 8 }, !frag, &b[20..]));
@@ -245,9 +251,9 @@ fn fullwidth_and_malformed_frames() {
     }
     let mut b = [0; 60];
     let len = encode(&mut b, tx(false, 20), 0).unwrap();
-    for flags in [0x8000u16, 0x2000, 1, 0x4001] {
+    for (flags, expected) in [(0x8000u16, Error::Invalid), (0x2000, Error::FragmentationUnsupported), (1, Error::FragmentationUnsupported), (0x4001, Error::FragmentationUnsupported)] {
         b[6..8].copy_from_slice(&flags.to_be_bytes()); seal(&mut b);
-        assert_eq!(parse(&b[..len], false).unwrap_err(), Error::FragmentationUnsupported);
+        assert_eq!(parse(&b[..len], false).unwrap_err(), expected);
     }
     encode(&mut b, tx(false, 20), 0).unwrap();
     b[8] ^= 1;
@@ -368,9 +374,9 @@ fn atomic_identification_is_arbitrary_and_ignored() {
         let a = parse(&c[..len], false).unwrap();
         assert_eq!((a.ip, a.traffic_class, a.hop_limit, a.protocol, a.ipv4_options, a.payload, quote_header(&c[..header]).unwrap()), (exp.ip, exp.traffic_class, exp.hop_limit, exp.protocol, exp.ipv4_options, exp.payload, q));
     }
-    for flags in [0x8000u16, 0x2000, 1, 0x4001] {
+    for (flags, expected) in [(0x8000u16, Error::Invalid), (0x2000, Error::FragmentationUnsupported), (1, Error::FragmentationUnsupported), (0x4001, Error::FragmentationUnsupported)] {
         let mut c = b; c[6..8].copy_from_slice(&flags.to_be_bytes()); seal(&mut c);
-        assert_eq!(parse(&c[..len], false).unwrap_err(), Error::FragmentationUnsupported);
+        assert_eq!(parse(&c[..len], false).unwrap_err(), expected);
     }
 }
 

@@ -473,11 +473,12 @@ pub(crate) enum FastPathLinkEncap {
 }
 
 #[derive(Clone, Copy)]
-struct Port {
+pub(crate) struct Port {
     link: LinkId,
     receive: ReceiveCapabilities,
     forwarding: Forwarding,
     fast_path_encap: FastPathLinkEncap,
+    pub(crate) ipv4_subnet: Option<path::IpPrefix>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -890,9 +891,26 @@ impl Host {
             let _ = self.paths.remove_link(link);
             return Err(Error::InvalidContext);
         }
-        self.ports[slot] = Some(Port { link, receive, forwarding, fast_path_encap: FastPathLinkEncap::None });
+        self.ports[slot] = Some(Port {
+            link,
+            receive,
+            forwarding,
+            fast_path_encap: FastPathLinkEncap::None,
+            ipv4_subnet: None,
+        });
         self.invalidate_fast_path_egress();
         Ok(IngressContext { link })
+    }
+    /// Record the connected IPv4 subnet prefix of `link` so RFC 1122 §3.2.2
+    /// subnet/directed-broadcast suppression applies even when the link routes
+    /// through a single default route.
+    pub fn set_link_ipv4_subnet(&mut self, link: LinkId, subnet: path::IpPrefix) -> Result<(), Error> {
+        if !subnet.network().is_ipv4() {
+            return Err(Error::Path(path::Error::InvalidArgument));
+        }
+        let slot = self.port_slot(link)?;
+        self.ports[slot].as_mut().unwrap().ipv4_subnet = Some(subnet);
+        Ok(())
     }
     pub fn set_link_ethernet_macs(&mut self, link: LinkId, local_mac: [u8; 6], fixed_peer_mac: Option<[u8; 6]>) -> Result<(), Error> {
         let slot = self.port_slot(link)?;
@@ -1501,10 +1519,9 @@ impl Host {
         self.local.set(Some(local));
         Ok(())
     }
-    fn local_on_link(&self, link: LinkId, destination: IpAddr) -> Result<(), Error> {
+    pub(crate) fn local_on_link(&self, link: LinkId, destination: IpAddr) -> Result<path::SourceId, Error> {
         let zone = matches!(destination, IpAddr::V6(v) if v.is_unicast_link_local()).then_some(link);
-        self.paths.local_source(ScopedAddress::new(destination, zone)?, link)?;
-        Ok(())
+        Ok(self.paths.local_source(ScopedAddress::new(destination, zone)?, link)?)
     }
     fn owned_in_context(&self, context: IngressContext, destination: IpAddr) -> Result<(), Error> {
         if matches!(destination, IpAddr::V6(v) if v.is_unicast_link_local()) {
@@ -1581,6 +1598,7 @@ impl Host {
             Ok(Received::Datagram(dgram)) => match self.process_clock(dgram, ingress::Clock::Asserted(timestamp)) {
                 Ok(Some(processed)) => self.input_datagram(endpoint, now, processed, metadata, outgoing_dscp),
                 Ok(None) => {
+                    self.maybe_queue_ipv4_timestamp_overflow(dgram.context(), now, dgram.bytes(), dgram.link_multicast());
                     self.drops.record(ntcp::DropReason::IpInhdr, now, frame.len(), || ntcp::DropSubject::of_ip_packet(frame));
                     Ok(ntcp::InputDisposition::Dropped)
                 }
@@ -1680,11 +1698,24 @@ impl Host {
         timestamps: Option<&mut dyn ntcp::Ipv4TimestampProvider>,
     ) -> Result<IcmpDispatch, Error> {
         let datagram = Envelope::physical(context, frame.len(), false).datagram(frame).ok_or(Error::Obsolete)?;
-        let processed = self.process(datagram, timestamps).inspect_err(|err| {
-            if let Error::Codec(e) = *err && frame.first().is_some_and(|b| b >> 4 == 4) {
-                self.count_header_error(frame, e);
+        let clock = timestamps.map_or(ingress::Clock::Asserted(None), ingress::Clock::Provider);
+        let processed = match self.process_clock(datagram, clock) {
+            Ok(Some(processed)) => processed,
+            Ok(None) => {
+                if frame.first().is_some_and(|b| b >> 4 == 4) {
+                    self.count_header_error(frame, ntcp_ip::Error::Options);
+                    self.maybe_queue_ipv4_timestamp_overflow(context, now, frame, false);
+                }
+                return Err(ntcp_ip::Error::Options.into());
             }
-        })?;
+            Err(err) => {
+                if let Error::Codec(e) = err && frame.first().is_some_and(|b| b >> 4 == 4) {
+                    let sr = self.port(context.link).ok().and_then(|p| p.receive.ipv4.source_routes()).unwrap_or(false);
+                    self.on_ipv4_header_error(context, now, frame, false, sr, e);
+                }
+                return Err(err);
+            }
+        };
         self.input_icmp_datagram(endpoint, now, processed)
     }
 

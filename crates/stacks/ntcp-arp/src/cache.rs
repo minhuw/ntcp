@@ -221,8 +221,11 @@ impl<L: Copy + Eq, T: Copy + PartialEq> ArpCache<L, T> {
     fn address(&self, link: L, address: Ipv4Addr) -> Option<usize> {
         self.addresses.iter().position(|a| a.is_some_and(|a| a.link == link && a.address == address))
     }
-    fn answered(&self, address: Ipv4Addr) -> Option<AddressKind> {
-        self.addresses.iter().flatten().find(|a| a.address == address).map(|a| a.kind)
+    fn answered(&self, link: L, address: Ipv4Addr) -> Option<AddressKind> {
+        self.address(link, address).map(|s| self.addresses[s].unwrap().kind)
+    }
+    fn own_mac(&self, mac: [u8; 6]) -> bool {
+        self.interfaces.iter().flatten().any(|i| i.mac == mac)
     }
     fn source(&self, link: L) -> Option<Ipv4Addr> {
         self.addresses.iter().flatten().find(|a| a.link == link && a.kind == AddressKind::Local).map(|a| a.address)
@@ -230,19 +233,19 @@ impl<L: Copy + Eq, T: Copy + PartialEq> ArpCache<L, T> {
 
     pub fn connected(&self, link: L, address: Ipv4Addr) -> Option<[u8; 6]> {
         self.interface(link)?;
-        if unresolvable(address) || self.answered(address).is_some() { return None; }
+        if unresolvable(address) || self.answered(link, address).is_some() { return None; }
         self.nud.connected(link, address)
     }
 
     pub fn connected_confirm_after(&self, link: L, address: Ipv4Addr) -> Option<([u8; 6], u64)> {
         self.interface(link)?;
-        if unresolvable(address) || self.answered(address).is_some() { return None; }
+        if unresolvable(address) || self.answered(link, address).is_some() { return None; }
         self.nud.connected_confirm_after(link, address)
     }
 
     pub fn add_permanent(&mut self, link: L, address: Ipv4Addr, mac: [u8; 6], now: u64) -> Result<(), Error> {
         self.interface(link).ok_or(Error::UnknownLink)?;
-        if unresolvable(address) || self.answered(address).is_some() || group_mac(mac) {
+        if unresolvable(address) || self.answered(link, address).is_some() || group_mac(mac) {
             return Err(Error::Address);
         }
         let (slot, id) = match self.nud.find(link, address) {
@@ -297,7 +300,7 @@ impl<L: Copy + Eq, T: Copy + PartialEq> ArpCache<L, T> {
 
     pub fn resolve(&mut self, link: L, address: Ipv4Addr, now: u64, tag: T) -> Result<Resolution, Error> {
         self.interface(link).ok_or(Error::UnknownLink)?;
-        if unresolvable(address) || self.answered(address).is_some() {
+        if unresolvable(address) || self.answered(link, address).is_some() {
             return Err(Error::Address);
         }
         let has_src = self.source(link).is_some();
@@ -326,7 +329,7 @@ impl<L: Copy + Eq, T: Copy + PartialEq> ArpCache<L, T> {
     ) -> Result<(), Error> {
         let interface = *self.interface(link).ok_or(Error::UnknownLink)?;
         if arp.sender_mac == interface.mac || group_mac(arp.sender_mac) { return Ok(()); }
-        let target = self.address(link, arp.target_ip).map(|s| self.addresses[s].unwrap().kind);
+        let target = self.answered(link, arp.target_ip);
         let sender = arp.sender_ip;
         if sender.is_unspecified() {
             if arp.operation == Operation::Request && target == Some(AddressKind::Local) {
@@ -335,8 +338,13 @@ impl<L: Copy + Eq, T: Copy + PartialEq> ArpCache<L, T> {
             return Ok(());
         }
         if unresolvable(sender) { return Ok(()); }
-        match self.answered(sender) {
-            Some(AddressKind::Local) => { self.counters.conflicts += 1; return Ok(()); }
+        match self.answered(link, sender) {
+            Some(AddressKind::Local) => {
+                if !self.own_mac(arp.sender_mac) {
+                    self.counters.conflicts += 1;
+                }
+                return Ok(());
+            }
             Some(AddressKind::Published(_)) => return Ok(()),
             None => {}
         }

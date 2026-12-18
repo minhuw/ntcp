@@ -274,6 +274,40 @@ fn merge_learning_conflicts_and_replies() {
     recv(&mut c, req_from(PEER, LOCAL, LOCAL), 0);
     recv(&mut c, reply_from(PEER, LOCAL), 0);
     assert_eq!((c.counters().conflicts, c.entry(0, OTHER_IP), c.next_control(0, 0)), (2, None, None));
+
+    // Multi-interface RFC 5227 conflict detection: check receiving-link local IP and exclude all own MACs.
+    let link1_ip = Ipv4Addr::new(198, 51, 100, 1);
+    let mut c = cache();
+    c.add_link(1, OTHER, &mut half).unwrap();
+    c.add_address(1, link1_ip, AddressKind::Local).unwrap();
+    c.add_address(1, LOCAL, AddressKind::Published(PUBLISHED)).unwrap();
+    // (a) ARP Request & Reply on link 0 claiming link 0's local IP with a foreign MAC -> conflict (2).
+    recv(&mut c, req_from(PEER, LOCAL, LOCAL), 0);
+    recv(&mut c, reply_from(PEER, LOCAL), 0);
+    assert_eq!((c.counters().conflicts, c.entry(0, LOCAL), c.next_control(0, 0)), (2, None, None));
+    // (b) ARP Request & Reply on link 0 claiming link 0's local IP with another local interface's MAC -> no conflict.
+    recv(&mut c, req_from(OTHER, LOCAL, LOCAL), 0);
+    recv(&mut c, reply_from(OTHER, LOCAL), 0);
+    assert_eq!((c.counters().conflicts, c.entry(0, LOCAL), c.next_control(0, 0)), (2, None, None));
+    // (c) ARP Request & Reply on link 0 carrying link 1's local IP (not owned on link 0) -> no cross-link conflict;
+    //     link 0 learns and answers normally, while link 1 still rejects resolving its own local IP.
+    recv(&mut c, reply_from(PEER, link1_ip), 0);
+    assert_eq!((c.counters().conflicts, c.entry(0, link1_ip)), (2, None));
+    recv(&mut c, req_from(PEER, link1_ip, LOCAL), 0);
+    assert_eq!(
+        (c.counters().conflicts, c.entry(0, link1_ip), submit(&mut c, 0).unwrap().arp),
+        (2, Some((ArpState::Stale, Some(PEER))), arp(Operation::Reply, (MAC, LOCAL), (PEER, link1_ip)))
+    );
+    assert_eq!((c.resolve(0, link1_ip, 0, 7), c.resolve(1, link1_ip, 0, 8)), (Ok(Resolution::Ready(PEER)), Err(Error::Address)));
+    // Link 1 published LOCAL does not trigger conflict on link 1, whereas link 1 local IP with foreign MAC does.
+    c.receive(1, &req_from(PEER, LOCAL, link1_ip), 0, &mut half).unwrap();
+    assert_eq!((c.counters().conflicts, c.next_control(1, 0)), (2, None));
+    c.receive(1, &req_from(PEER, link1_ip, link1_ip), 0, &mut half).unwrap();
+    assert_eq!(c.counters().conflicts, 3);
+    // Once link 1 is removed, its former MAC is no longer an own interface MAC and now conflicts on link 0.
+    c.remove_link(1);
+    recv(&mut c, req_from(OTHER, LOCAL, LOCAL), 0);
+    assert_eq!(c.counters().conflicts, 4);
 }
 
 //= https://www.rfc-editor.org/rfc/rfc1122#section-2.3.2.2

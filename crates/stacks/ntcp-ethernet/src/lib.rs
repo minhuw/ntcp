@@ -32,7 +32,7 @@ fn ip_payload(ether_type: u16, payload: &[u8], fragments: bool) -> Result<usize,
     let _ = (payload, fragments);
     match ether_type {
         #[cfg(feature = "ipv4")]
-        ETHERTYPE_IPV4 if fragments => Ok(ntcp_ip::ipv4_received_bounds(payload)?.1),
+        ETHERTYPE_IPV4 if fragments => Ok(ntcp_ip::ipv4_frame_bounds(payload)?.1),
         #[cfg(feature = "ipv4")]
         ETHERTYPE_IPV4 => Ok(ntcp_ip::ipv4_bounds(payload)?.1),
         #[cfg(feature = "ipv6")]

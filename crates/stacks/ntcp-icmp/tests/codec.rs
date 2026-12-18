@@ -312,6 +312,24 @@ fn fragment_quotes_echo_and_error_encoding() {
         assert_eq!((&msg[..2], &msg[4..8], icmpv6_checksum(rep6, &msg[..n]).unwrap(), fb.kind, fb.code, fb.ipv6_network_error()), (&[4, code][..], &ptr.to_be_bytes()[..], 0, FeedbackKind::ParameterProblem, code, Some(ntcp::NetworkError::ParameterProblem)));
     }
     assert_eq!((encode_error(rep6, ErrorMessage::Ipv6ParameterProblem { code: 4, pointer: 0 }, first6, 40, &mut [0; 100]), encode_error(IpMetadata { source: ip(false).destination, destination: ip(false).source }, ErrorMessage::Ipv6ParameterProblem { code: 0, pointer: 4 }, &[0x45; 28], 20, &mut [0; 100])), (Err(Error::Invalid), Err(Error::Version)));
+    let (first4, rep4, mut msg4) = (&mk_udp(false, Default::default())[0], IpMetadata { source: ip(false).destination, destination: ip(false).source }, vec![0; 600]);
+    for (code, ptr) in [(0u8, 6u8), (0, 21), (0, 59), (1, 0), (2, 0)] {
+        let n = encode_error(rep4, ErrorMessage::Ipv4ParameterProblem { code, pointer: ptr }, first4, 20, &mut msg4).unwrap();
+        let fb = decode_icmp_quote(&wrap_icmp(rep4, &msg4[..n])).unwrap();
+        assert_eq!(
+            (n, &msg4[..2], &msg4[4..8], checksum(&msg4[..n]), &msg4[8..n], fb.kind, fb.code, fb.ipv4_network_error()),
+            (ICMPV4_ERROR_LIMIT, &[12, code][..], &[ptr, 0, 0, 0][..], 0, &first4[..n - 8], FeedbackKind::ParameterProblem, code, Some(ntcp::NetworkError::ParameterProblem))
+        );
+    }
+    assert_eq!(
+        (
+            encode_error(rep4, ErrorMessage::Ipv4ParameterProblem { code: 1, pointer: 4 }, first4, 20, &mut [0; 100]),
+            encode_error(rep4, ErrorMessage::Ipv4ParameterProblem { code: 2, pointer: 6 }, first4, 20, &mut [0; 100]),
+            encode_error(rep4, ErrorMessage::Ipv4ParameterProblem { code: 3, pointer: 0 }, first4, 20, &mut [0; 100]),
+            encode_error(rep6, ErrorMessage::Ipv4ParameterProblem { code: 0, pointer: 6 }, first6, 40, &mut [0; 100]),
+        ),
+        (Err(Error::Invalid), Err(Error::Invalid), Err(Error::Invalid), Err(Error::Version))
+    );
 }
 
 #[test]

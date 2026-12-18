@@ -294,6 +294,7 @@ pub fn encode_echo(ip: IpMetadata, kind: EchoKind, identifier: u16, sequence: u1
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ErrorMessage {
     ReassemblyTimeExceeded,
+    Ipv4ParameterProblem { code: u8, pointer: u8 },
     Ipv6ParameterProblem { code: u8, pointer: u32 },
     PortUnreachable,
     ProtocolUnreachable,
@@ -304,6 +305,9 @@ impl ErrorMessage {
         Some(match (self, ipv6) {
             (Self::ReassemblyTimeExceeded, false) => (11, 1, 0),
             (Self::ReassemblyTimeExceeded, true) => (3, 1, 0),
+            (Self::Ipv4ParameterProblem { code, pointer }, false) if code == 0 || (code <= 2 && pointer == 0) => {
+                (12, code, u32::from(pointer) << 24)
+            }
             (Self::Ipv6ParameterProblem { code, pointer }, true) if code <= 3 => (4, code, pointer),
             (Self::PortUnreachable, false) => (3, 3, 0),
             (Self::PortUnreachable, true) => (1, 4, 0),
@@ -322,6 +326,7 @@ pub fn encode_error(ip: IpMetadata, error: ErrorMessage, invoking: &[u8], outer_
     message_checksum(ip, &[])?;
     let ipv6 = ip.source.is_ipv6();
     let (kind, code, word) = error.header(ipv6).ok_or(match error {
+        ErrorMessage::Ipv4ParameterProblem { .. } if !ipv6 => Error::Invalid,
         ErrorMessage::Ipv6ParameterProblem { .. } if ipv6 => Error::Invalid,
         _ => Error::Version,
     })?;
