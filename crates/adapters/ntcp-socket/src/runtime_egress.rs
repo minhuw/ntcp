@@ -16,6 +16,10 @@ struct Entry {
     ip_len: usize,
     blocked: Option<ntcp_host::Error>,
     ticket: Option<ntcp_host::SubmissionTicket>,
+    header_plan_applied: bool,
+    tx_meta: ntcp::Transmit,
+    tcp_offset: usize,
+    present_len: usize,
 }
 struct TxSlot {
     bytes: Vec<u8>,
@@ -35,12 +39,39 @@ pub(super) struct Egress {
     tx: Vec<TxSlot>,
     pub(super) rx: Vec<RxSlot>,
     received: VecDeque<usize>,
+    deferred: Vec<usize>,
+    blocked_owners: std::collections::HashSet<ConnectionId>,
     candidates: Vec<ConnectionId>,
     packet_capacity: usize,
     rx_capacity: usize,
     cursor: usize,
     shared_segments: usize,
 }
+fn is_fresh_tcp_syn(datagram: ntcp_host::Processed<'_>) -> bool {
+    let packet = datagram.packet();
+    packet.protocol == 6
+        && packet.payload.len() >= 20
+        && (packet.payload[13] & (ntcp::wire::SYN | ntcp::wire::ACK | ntcp::wire::RST))
+            == ntcp::wire::SYN
+}
+fn stateless_unroutable_drop_reason(error: &ntcp_host::Error) -> Option<ntcp::DropReason> {
+    use ntcp_host::path::Error as PathError;
+    match error {
+        ntcp_host::Error::Path(PathError::NoRoute) => Some(ntcp::DropReason::IpOutnoroutes),
+        ntcp_host::Error::Path(
+            PathError::SourceNotOwned
+            | PathError::InvalidArgument
+            | PathError::Ambiguous
+            | PathError::Invalidated
+            | PathError::StaleHandle
+            | PathError::SelectionChanged
+            | PathError::StaleGeneration,
+        )
+        | ntcp_host::Error::Unsupported => Some(ntcp::DropReason::StaleEgress),
+        _ => None,
+    }
+}
+
 fn buffer(size: usize) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     bytes.try_reserve_exact(size).map_err(|_| ENOMEM)?;
@@ -57,11 +88,21 @@ impl Egress {
             ntcp_egress::Config { max_flows: capacity, max_packets: capacity, max_retained_bytes: retained, quantum: 1514 },
         )
         .map_err(|_| ENOMEM)?;
-        let (mut tx, mut rx, mut received, mut candidates) =
-            (Vec::new(), Vec::new(), VecDeque::new(), Vec::new());
+        let (mut tx, mut rx, mut received, mut deferred, mut blocked_owners, mut candidates) = (
+            Vec::new(),
+            Vec::new(),
+            VecDeque::new(),
+            Vec::new(),
+            std::collections::HashSet::new(),
+            Vec::new(),
+        );
         tx.try_reserve_exact(capacity).map_err(|_| ENOMEM)?;
         rx.try_reserve_exact(capacity).map_err(|_| ENOMEM)?;
         received.try_reserve_exact(capacity).map_err(|_| ENOMEM)?;
+        deferred.try_reserve_exact(capacity).map_err(|_| ENOMEM)?;
+        blocked_owners
+            .try_reserve(capacity.checked_mul(2).ok_or(ENOMEM)?)
+            .map_err(|_| ENOMEM)?;
         candidates.try_reserve_exact(connections).map_err(|_| ENOMEM)?;
         for _ in 0..capacity {
             tx.push(TxSlot { bytes: buffer(packet_capacity)?, entry: None, shared: Default::default() });
@@ -70,7 +111,19 @@ impl Egress {
                 stamps: Default::default(), segment_size: None,
             });
         }
-        Ok(Self { scheduler, tx, rx, received, candidates, packet_capacity, rx_capacity, cursor: 0, shared_segments: 0 })
+        Ok(Self {
+            scheduler,
+            tx,
+            rx,
+            received,
+            deferred,
+            blocked_owners,
+            candidates,
+            packet_capacity,
+            rx_capacity,
+            cursor: 0,
+            shared_segments: 0,
+        })
     }
     #[cfg(test)]
     fn entry_of(&self, owner: ConnectionId) -> Option<&Entry> {
@@ -102,6 +155,29 @@ impl Egress {
     }
     pub(super) fn retained_rx(&self, id: ConnectionId) -> bool {
         self.rx.iter().any(|slot| slot.owner == Some(id))
+    }
+    /// Finish a single-pass O(N) retained replay deferral: move any remaining
+    /// untouched slots belonging to a blocked owner behind already-deferred
+    /// slots for that owner in strict FIFO while keeping ready siblings ahead.
+    fn finish_deferred_pass(&mut self, remaining: usize) {
+        if self.blocked_owners.is_empty() {
+            return;
+        }
+        for _ in 0..remaining {
+            let idx = self.received.pop_front().unwrap();
+            let owner = self.rx[idx].owner.unwrap();
+            if self.blocked_owners.contains(&owner) {
+                self.deferred.push(idx);
+            } else {
+                self.received.push_back(idx);
+            }
+        }
+        self.received.extend(self.deferred.drain(..));
+        self.blocked_owners.clear();
+    }
+    #[cfg(test)]
+    pub(super) fn has_stateless_tx(&self) -> bool {
+        self.tx.iter().any(|slot| slot.entry.as_ref().is_some_and(|e| e.owner.is_none()))
     }
     #[cfg(test)]
     pub(super) fn replace_retained_rx(&mut self, id: ConnectionId, bytes: &[u8]) {
@@ -220,11 +296,35 @@ impl Owner {
             _ => false,
         })
     }
+    pub(super) fn find_listener_stateless_egress(&self, listener: ListenerId) -> Option<usize> {
+        let egress = self.egress.as_ref()?;
+        egress.tx.iter().position(|slot| {
+            slot.entry.as_ref().is_some_and(|e| {
+                e.owner.is_none()
+                    && self.endpoint.transmit_attempt_listener(e.attempt) == Some(listener)
+            })
+        })
+    }
+    pub(super) fn clear_listener_stateless_egress(&mut self, index: Option<usize>) -> Result<()> {
+        let Some(index) = index else { return Ok(()) };
+        let Some(mut egress) = self.egress.take() else { return Ok(()) };
+        let result = (|| {
+            if egress.tx[index].entry.is_some() {
+                egress.clear(index, self.host.as_mut().expect("host attached"))?;
+                let _ = self.host.as_mut().expect("host attached").collect(&self.endpoint);
+            }
+            Ok(())
+        })();
+        self.egress = Some(egress);
+        result
+    }
     pub(super) fn expire_egress(&mut self, now: u64) -> Result<()> {
         let mut egress = self.egress.take().unwrap();
         let result = (|| {
+            let mut stateless_expired = false;
             for index in 0..egress.tx.len() {
                 if let Some(entry) = &egress.tx[index].entry {
+                    let stateless = entry.owner.is_none();
                     let app = self.endpoint.reserved_application_deadline(entry.attempt).map_err(engine)?;
                     let app_first = app.is_some_and(|at| at <= now && entry.deadline.is_none_or(|io| at <= io));
                     let expired = if app_first {
@@ -236,7 +336,11 @@ impl Owner {
                     };
                     if !expired { return Err(EIO); }
                     egress.clear(index, self.host.as_mut().expect("host attached"))?;
+                    stateless_expired |= stateless;
                 }
+            }
+            if stateless_expired {
+                let _ = self.host.as_mut().expect("host attached").collect(&self.endpoint);
             }
             self.drain_timestamps_if_active()?;
             self.cancel_unused_backend_timestamps();
@@ -246,9 +350,19 @@ impl Owner {
         result
     }
     pub(super) fn dont_identified(&self, owner: Option<ConnectionId>, attempt: Option<ntcp::TransmitAttempt>) -> bool {
-        self.local.is_ipv4()
-            && owner.and_then(|cid| self.connection_options.get(&cid)).is_some_and(|p| p.1 == IP_PMTUDISC_DONT)
-            && attempt.is_none_or(|a| self.endpoint.transmit_discovery_intent(a).is_none())
+        if !self.local.is_ipv4()
+            || attempt.is_some_and(|a| self.endpoint.transmit_discovery_intent(a).is_some())
+        {
+            return false;
+        }
+        match owner {
+            Some(cid) => self.connection_options.get(&cid).is_some_and(|p| p.1 == IP_PMTUDISC_DONT),
+            None => attempt
+                .and_then(|a| self.endpoint.transmit_attempt_listener(a))
+                .and_then(|lid| self.listener_socket(lid))
+                .and_then(|id| self.sockets.get(&id))
+                .is_some_and(|s| s.wire_discover(self.local) == IP_PMTUDISC_DONT),
+        }
     }
     pub(super) fn df_cleared(
         &self,
@@ -335,6 +449,19 @@ impl Owner {
         let attempt = attempt.ok_or(EIO)?;
         let (context, blocked) = match self.host.as_mut().expect("host attached").egress_context(&mut self.endpoint, attempt) {
             Ok(context) => (Some(context), None),
+            Err(error)
+                if owner.is_none()
+                    && let Some(reason) = stateless_unroutable_drop_reason(&error) =>
+            {
+                if !self.endpoint.discard_unsubmitted(now, attempt, None, reason).map_err(engine)? {
+                    return Err(EIO);
+                }
+                let _ = self.host.as_mut().expect("host attached").collect(&self.endpoint);
+                if existing.is_some() {
+                    egress.clear(index, self.host.as_mut().expect("host attached"))?;
+                }
+                return Ok(());
+            }
             Err(error) => (None, Some(error)),
         };
         let shared_len: usize = slot.shared.payload.iter().map(ntcp_io::Payload::len).sum();
@@ -343,26 +470,37 @@ impl Owner {
         let key = context
             .and_then(|c| self.host().egress_snapshot(&c).ok().map(|s| s.key()))
             .or(bound.map(|s| s.key()));
-        let plan = key.and_then(|k| self.host().header_plan(k).ok());
-        let (segments, placed) = plan.map_or((&[][..], header), |p| (p.segments, p.len));
-        if tx.ip.source.is_ipv6() && placed != header {
-            bytes.resize(bytes.len().max(offset + placed + present), 0);
-            bytes.copy_within(offset + header..offset + header + present, offset + placed);
-        }
-        let ip_len = crate::ip::encode(&mut bytes[offset..], tx, segments, timestamp, present).map_err(|_| EIO)?;
-        if shared_len == 0 && !self.df_cleared(owner, attempt, context) {
-            self.timestamp_packet(tx.tx_timestamp, &bytes[offset..offset + ip_len]);
-        }
-        bytes.truncate(offset + ip_len);
-        if ethernet {
-            let port = context.and_then(|c| self.port_of(c.link)).unwrap_or(0);
-            self.ports[port].frame_header(bytes, None);
-            if shared_len == 0 { bytes.resize(bytes.len().max(60), 0); }
-        }
+        let (ip_len, tcp_offset, header_plan_applied) = if tx.ip.source.is_ipv6() && key.is_none() {
+            // Defer IPv6 header/SRH encoding until `entry.context` resolves so a stateless
+            // reply queued while the stateless path lease is busy never loses its SRH.
+            bytes.truncate(offset + header + present);
+            (header + present, header, false)
+        } else {
+            let plan = key.and_then(|k| self.host().header_plan(k).ok());
+            let (segments, placed) = plan.map_or((&[][..], header), |p| (p.segments, p.len));
+            if tx.ip.source.is_ipv6() && placed != header {
+                bytes.resize(bytes.len().max(offset + placed + present), 0);
+                bytes.copy_within(offset + header..offset + header + present, offset + placed);
+            }
+            let ip_len = crate::ip::encode(&mut bytes[offset..], tx, segments, timestamp, present).map_err(|_| EIO)?;
+            if shared_len == 0 && !self.df_cleared(owner, attempt, context) {
+                self.timestamp_packet(tx.tx_timestamp, &bytes[offset..offset + ip_len]);
+            }
+            bytes.truncate(offset + ip_len);
+            if ethernet {
+                let port = context.and_then(|c| self.port_of(c.link)).unwrap_or(0);
+                self.ports[port].frame_header(bytes, None);
+                if shared_len == 0 { bytes.resize(bytes.len().max(60), 0); }
+            }
+            (ip_len, placed, true)
+        };
         slot.shared.header.clear();
-        if shared_len != 0 {
+        if shared_len != 0 && header_plan_applied {
             if slot.shared.header.try_reserve_exact(bytes.len()).is_err() {
                 if !self.endpoint.reject_unsubmitted(attempt).map_err(engine)? { return Err(EIO); }
+                if owner.is_none() {
+                    let _ = self.host.as_mut().expect("host attached").collect(&self.endpoint);
+                }
                 return Ok(());
             }
             slot.shared.header.extend_from_slice(bytes);
@@ -374,11 +512,33 @@ impl Owner {
             egress.tx[index].entry = Some(Entry {
                 owner, flow, attempt, timestamp: tx.tx_timestamp, packet: None, deadline: None,
                 not_before: now, waiting_mtu: false, mark: tx.mark, context, ip_len, blocked, ticket: None,
+                header_plan_applied, tx_meta: tx, tcp_offset, present_len: present,
             });
         }
         let entry = egress.tx[index].entry.as_mut().unwrap();
-        (entry.attempt, entry.timestamp, entry.context, entry.ip_len, entry.blocked, entry.not_before) =
-            (attempt, tx.tx_timestamp, context, ip_len, blocked, now);
+        (
+            entry.attempt,
+            entry.timestamp,
+            entry.context,
+            entry.ip_len,
+            entry.blocked,
+            entry.not_before,
+            entry.header_plan_applied,
+            entry.tx_meta,
+            entry.tcp_offset,
+            entry.present_len,
+        ) = (
+            attempt,
+            tx.tx_timestamp,
+            context,
+            ip_len,
+            blocked,
+            now,
+            header_plan_applied,
+            tx,
+            tcp_offset,
+            present,
+        );
         entry.packet = Some(
             egress
                 .scheduler
@@ -397,6 +557,7 @@ impl Owner {
             let now = self.clock()?;
             let _ = self.host.as_mut().expect("host attached").service_changes(&mut self.endpoint, now);
             self.retry_pending_dscp_rebinds();
+            self.endpoint.poll_listener_cleanup(BUDGET);
             self.drain_icmp_output()?;
             self.release_unresolved(&mut egress, now)?;
             egress.candidates.clear();
@@ -430,27 +591,92 @@ impl Owner {
                 let entry = slot.entry.as_mut().ok_or(EIO)?;
                 let offset = self.link_offset();
                 let shared_len: usize = slot.shared.payload.iter().map(ntcp_io::Payload::len).sum();
+                let mut ctx_error = None;
                 if entry.context.is_none() {
-                    entry.context = self.host.as_mut().expect("host attached").egress_context(&mut self.endpoint, entry.attempt).ok();
+                    match self.host.as_mut().expect("host attached").egress_context(&mut self.endpoint, entry.attempt) {
+                        Ok(context) => entry.context = Some(context),
+                        Err(error) => ctx_error = Some(error),
+                    }
                 }
-                let mut rewritten = false;
-                if self.df_cleared(entry.owner, entry.attempt, entry.context) {
-                    match self.lease_dont_identification(now, &mut slot.bytes[offset..offset + entry.ip_len]) {
-                        Ok(()) => rewritten = true,
-                        Err(bp) => {
-                            let not_before = match bp {
-                                ntcp_host::IdentifierBackpressure::Exhausted { retry_at } => retry_at.max(now.saturating_add(1)),
-                                _ => now.saturating_add(1000),
-                            };
-                            schedule_retry(
-                                &mut egress.scheduler, token, entry,
-                                Some((now, self.reservation_timeout_us)), not_before, Some(Some(ntcp_host::Error::Capacity)),
-                            )?;
-                            continue;
+                if !entry.header_plan_applied
+                    && let Some(context) = entry.context
+                {
+                    let key = self.host().egress_snapshot(&context).ok().map(|s| s.key());
+                    let plan = key.and_then(|k| self.host().header_plan(k).ok());
+                    let (segments, placed) = plan.map_or((&[][..], entry.tcp_offset), |p| (p.segments, p.len));
+                    let needed = offset + placed + entry.present_len;
+                    if needed > egress.packet_capacity {
+                        return Err(EIO);
+                    }
+                    if slot.bytes.len() < needed {
+                        slot.bytes.resize(needed, 0);
+                    }
+                    if placed != entry.tcp_offset {
+                        slot.bytes.copy_within(
+                            offset + entry.tcp_offset..offset + entry.tcp_offset + entry.present_len,
+                            offset + placed,
+                        );
+                    }
+                    let timestamp = ntcp::Ipv4Timestamp::nonstandard((now / 1000) as u32).wire_value();
+                    let ip_len = crate::ip::encode(
+                        &mut slot.bytes[offset..],
+                        entry.tx_meta,
+                        segments,
+                        timestamp,
+                        entry.present_len,
+                    )
+                    .map_err(|_| EIO)?;
+                    slot.bytes.truncate(offset + ip_len);
+                    if self.ethernet_ports() {
+                        let port = self.port_of(context.link).unwrap_or(0);
+                        self.ports[port].frame_header(&mut slot.bytes, None);
+                        if shared_len == 0 {
+                            slot.bytes.resize(slot.bytes.len().max(60), 0);
                         }
                     }
-                } else if ntcp_host::Host::restore_atomic_header(&mut slot.bytes[offset..offset + entry.ip_len]) {
-                    rewritten = true;
+                    if shared_len != 0 {
+                        slot.shared.header.clear();
+                        if slot.shared.header.try_reserve_exact(slot.bytes.len()).is_err() {
+                            let stateless = entry.owner.is_none();
+                            if !self.endpoint.reject_unsubmitted(entry.attempt).map_err(engine)? {
+                                return Err(EIO);
+                            }
+                            egress.scheduler.resolve(token, Outcome::Dropped).map_err(|_| EIO)?;
+                            (entry.packet, entry.context) = (None, None);
+                            if stateless {
+                                egress.clear(index, self.host.as_mut().expect("host attached"))?;
+                                let _ = self.host.as_mut().expect("host attached").collect(&self.endpoint);
+                            }
+                            continue;
+                        }
+                        slot.shared.header.extend_from_slice(&slot.bytes);
+                    } else if !self.df_cleared(entry.owner, entry.attempt, Some(context)) {
+                        self.timestamp_packet(entry.timestamp, &slot.bytes[offset..offset + ip_len]);
+                    }
+                    entry.ip_len = ip_len;
+                    entry.tcp_offset = placed;
+                    entry.header_plan_applied = true;
+                }
+                let mut rewritten = false;
+                if entry.header_plan_applied {
+                    if self.df_cleared(entry.owner, entry.attempt, entry.context) {
+                        match self.lease_dont_identification(now, &mut slot.bytes[offset..offset + entry.ip_len]) {
+                            Ok(()) => rewritten = true,
+                            Err(bp) => {
+                                let not_before = match bp {
+                                    ntcp_host::IdentifierBackpressure::Exhausted { retry_at } => retry_at.max(now.saturating_add(1)),
+                                    _ => now.saturating_add(1000),
+                                };
+                                schedule_retry(
+                                    &mut egress.scheduler, token, entry,
+                                    Some((now, self.reservation_timeout_us)), not_before, Some(Some(ntcp_host::Error::Capacity)),
+                                )?;
+                                continue;
+                            }
+                        }
+                    } else if ntcp_host::Host::restore_atomic_header(&mut slot.bytes[offset..offset + entry.ip_len]) {
+                        rewritten = true;
+                    }
                 }
                 if rewritten {
                     if shared_len != 0 {
@@ -468,10 +694,12 @@ impl Owner {
                 }
                 let mut link = Link { ports: &mut self.ports };
                 let host = self.host.as_mut().expect("host attached");
-                let prepared = entry
-                    .context
-                    .map_or_else(|| host.egress_context(&mut self.endpoint, entry.attempt), Ok)
-                    .and_then(|context| {
+                let prepared = match (entry.context, ctx_error) {
+                    (Some(context), _) => Ok(context),
+                    (None, Some(error)) => Err(error),
+                    (None, None) => host.egress_context(&mut self.endpoint, entry.attempt),
+                }
+                .and_then(|context| {
                         let port = link.attached(context.link, context.next_hop)?;
                         let owner = entry.owner.map_or(ntcp_host::Owner::Stateless, ntcp_host::Owner::Tcp);
                         let Some(destination) = link.destination(port, host, context, owner, now)? else {
@@ -524,12 +752,28 @@ impl Owner {
                 let submitted = match called {
                     Ok(submitted) => submitted,
                     Err(ntcp_host::Error::Obsolete) => {
-                        if !self.endpoint.reject_unsubmitted(entry.attempt).map_err(engine)? { return Err(EIO); }
+                        let stateless = entry.owner.is_none();
+                        let rejected = self.endpoint.reject_unsubmitted(entry.attempt).map_err(engine)?;
+                        if !rejected && !stateless { return Err(EIO); }
                         egress.scheduler.resolve(token, Outcome::Dropped).map_err(|_| EIO)?;
                         (entry.packet, entry.context) = (None, None);
-                        if entry.owner.is_none() {
+                        if stateless {
                             egress.clear(index, self.host.as_mut().expect("host attached"))?;
+                            let _ = self.host.as_mut().expect("host attached").collect(&self.endpoint);
                         }
+                        continue;
+                    }
+                    Err(error)
+                        if entry.owner.is_none()
+                            && let Some(reason) = stateless_unroutable_drop_reason(&error) =>
+                    {
+                        if !self.endpoint.discard_unsubmitted(now, entry.attempt, None, reason).map_err(engine)? {
+                            return Err(EIO);
+                        }
+                        egress.scheduler.resolve(token, Outcome::Dropped).map_err(|_| EIO)?;
+                        (entry.packet, entry.context) = (None, None);
+                        egress.clear(index, self.host.as_mut().expect("host attached"))?;
+                        let _ = self.host.as_mut().expect("host attached").collect(&self.endpoint);
                         continue;
                     }
                     Err(error) => {
@@ -552,17 +796,25 @@ impl Owner {
                         }
                         egress.scheduler.resolve(token, Outcome::Accepted).map_err(|_| EIO)?;
                         entry.packet = None;
+                        let stateless = entry.owner.is_none();
                         if entry.owner.is_none_or(|id| !self.endpoint.is_output_reserved(id)) {
                             egress.clear(index, self.host.as_mut().expect("host attached"))?;
+                            if stateless {
+                                let _ = self.host.as_mut().expect("host attached").collect(&self.endpoint);
+                            }
                         }
                     }
                     Ok(TxOutcome::Rejected) if {
                         let now = self.clock()?;
                         self.endpoint.reject_local_output(now, entry.attempt).map_err(engine)?
                     } => {
+                        let stateless = entry.owner.is_none();
                         egress.scheduler.resolve(token, Outcome::Dropped).map_err(|_| EIO)?;
                         entry.packet = None;
                         egress.clear(index, self.host.as_mut().expect("host attached"))?;
+                        if stateless {
+                            let _ = self.host.as_mut().expect("host attached").collect(&self.endpoint);
+                        }
                         break;
                     }
                     Ok(TxOutcome::WouldBlock | TxOutcome::Rejected) => {
@@ -574,13 +826,16 @@ impl Owner {
                     }
                     Err(error) if error.raw_os_error() == Some(EMSGSIZE) => {
                         let now = self.clock()?;
+                        let stateless = entry.owner.is_none();
                         entry.deadline.get_or_insert(now.saturating_add(self.reservation_timeout_us));
                         if !self.endpoint.reject_unsubmitted(entry.attempt).map_err(engine)? { return Err(EIO); }
                         egress.scheduler.resolve(token, Outcome::Dropped).map_err(|_| EIO)?;
-                        (entry.packet, entry.waiting_mtu) = (None, true);
+                        (entry.packet, entry.context) = (None, None);
+                        entry.waiting_mtu = true;
                         self.request_mtu_refresh();
-                        if entry.owner.is_none() {
+                        if stateless {
                             egress.clear(index, self.host.as_mut().expect("host attached"))?;
+                            let _ = self.host.as_mut().expect("host attached").collect(&self.endpoint);
                         }
                     }
                     Err(error) => {
@@ -663,32 +918,81 @@ impl Owner {
     pub(super) fn receive_scheduled(&mut self, input: &mut [u8]) -> std::io::Result<()> {
         let mut egress = self.egress.take().unwrap();
         let result = (|| {
-            for _ in 0..egress.received.len() {
+            egress.blocked_owners.clear();
+            egress.deferred.clear();
+            let remaining = egress.received.len();
+            for _ in 0..remaining {
                 let index = egress.received.pop_front().unwrap();
-                let slot = &mut egress.rx[index];
-                let owner = slot.owner.unwrap();
-                if self.endpoint.is_output_reserved(owner) {
-                    egress.received.push_back(index);
+                let owner = egress.rx[index].owner.unwrap();
+                if egress.blocked_owners.contains(&owner) {
+                    egress.deferred.push(index);
                     continue;
                 }
-                if let Some(deferred) = slot.icmp.take() {
+                if self.endpoint.is_output_reserved(owner) {
+                    egress.blocked_owners.insert(owner);
+                    egress.deferred.push(index);
+                    continue;
+                }
+                if let Some(deferred) = egress.rx[index].icmp.take() {
                     let now = self.clock().map_err(std::io::Error::from_raw_os_error)?;
                     if let Ok(ntcp_host::IcmpDispatch::Deferred(again)) =
                         self.host.as_mut().expect("host attached").replay_icmp(&mut self.endpoint, deferred, now)
                     {
-                        (slot.icmp, slot.owner) = (Some(again), Some(again.owner()));
-                        egress.received.push_back(index);
+                        let new_owner = again.owner();
+                        (egress.rx[index].icmp, egress.rx[index].owner) = (Some(again), Some(new_owner));
+                        egress.blocked_owners.insert(new_owner);
+                        egress.deferred.push(index);
                         continue;
                     }
-                } else if let Some(envelope) = slot.envelope
-                    && let Some(datagram) = envelope.datagram(&slot.bytes)
-                    && self.processed_owner(datagram) == Some(owner)
-                {
-                    self.input_datagram(datagram, slot.stamps, slot.segment_size);
+                } else {
+                    let mut redeferred = None;
+                    {
+                        let slot = &egress.rx[index];
+                        if let Some(envelope) = slot.envelope
+                            && let Some(datagram) = envelope.datagram(&slot.bytes)
+                        {
+                            let stamps = slot.stamps;
+                            let segment_size = slot.segment_size;
+                            if self.endpoint.connection_owns_tuple(owner)
+                                && self.processed_owner(datagram) == Some(owner)
+                            {
+                                let cookies_before = self.endpoint.cookie_opens();
+                                self.input_datagram(datagram, stamps, segment_size);
+                                if self.endpoint.cookie_opens() != cookies_before
+                                    && let Some((Some(superseded), replacement)) = self.endpoint.last_cookie_open()
+                                    && superseded == owner
+                                    && replacement != owner
+                                {
+                                    for &queued in &egress.received {
+                                        let qslot = &mut egress.rx[queued];
+                                        if qslot.owner == Some(owner) && qslot.icmp.is_none() {
+                                            qslot.owner = Some(replacement);
+                                        }
+                                    }
+                                }
+                            } else if is_fresh_tcp_syn(datagram) {
+                                if let Some(current_owner) = self.processed_owner(datagram)
+                                    && self.endpoint.is_output_reserved(current_owner)
+                                {
+                                    redeferred = Some(current_owner);
+                                } else {
+                                    self.input_datagram(datagram, stamps, segment_size);
+                                }
+                            }
+                        }
+                    }
+                    if let Some(current_owner) = redeferred {
+                        egress.rx[index].owner = Some(current_owner);
+                        egress.blocked_owners.insert(current_owner);
+                        egress.deferred.push(index);
+                        continue;
+                    }
                 }
+                let slot = &mut egress.rx[index];
                 (slot.owner, slot.envelope) = (None, None);
                 slot.bytes.clear();
             }
+            egress.finish_deferred_pass(0);
             for _ in 0..BUDGET {
                 let Some(index) = egress.rx.iter().position(|slot| slot.owner.is_none()) else { break };
                 match self.receive_ip_packet(input)? {
@@ -715,10 +1019,14 @@ impl Owner {
                 ntcp_host::Advice::NetworkError(error) => Some(error),
                 ntcp_host::Advice::PacketTooBig { .. } => None,
             };
+            let stateless = egress.tx[index].entry.as_ref().is_some_and(|e| e.owner.is_none());
             if !self.endpoint.discard_unsubmitted(now, attempt, error, ntcp::DropReason::NeighFailed).map_err(engine)? {
                 return Err(EIO);
             }
             egress.clear(index, self.host.as_mut().expect("host attached"))?;
+            if stateless {
+                let _ = self.host.as_mut().expect("host attached").collect(&self.endpoint);
+            }
         }
         Ok(())
     }
@@ -883,6 +1191,7 @@ fn backend_outcome(result: &std::io::Result<TxOutcome>) -> ntcp_host::BackendOut
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::{Ipv6Addr, SocketAddrV4};
 
     #[test]
     fn software_gso_pool_storage_is_separate_and_budgeted() {
@@ -945,5 +1254,669 @@ mod tests {
         assert!(egress.scheduler.resolve(token, Outcome::Accepted).is_err());
         assert_eq!((egress.tx[0].entry.as_ref().unwrap().attempt, egress.scheduler.usage().packets), (current, 1));
         assert!(owner.endpoint.is_output_reserved(two));
+    }
+
+    fn build_test_eth_tcp4(
+        src: SocketAddrV4,
+        dst: SocketAddrV4,
+        seq: u32,
+        ack: u32,
+        flags: u8,
+        window: u16,
+        mss: Option<u16>,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let ip_meta = ntcp::IpMetadata { source: IpAddr::V4(*src.ip()), destination: IpAddr::V4(*dst.ip()) };
+        let mut opt_buf = Vec::new();
+        if let Some(m) = mss {
+            opt_buf.extend_from_slice(&[2, 4, (m >> 8) as u8, m as u8]);
+        }
+        let mut tcp = vec![0u8; 20 + opt_buf.len() + payload.len()];
+        let tcp_len = ntcp::wire::encode(
+            ip_meta,
+            ntcp::wire::Header {
+                source_port: src.port(),
+                destination_port: dst.port(),
+                sequence: seq,
+                acknowledgment: ack,
+                flags,
+                ae: false,
+                window,
+                urgent_pointer: 0,
+            },
+            &opt_buf,
+            payload,
+            &mut tcp,
+        )
+        .unwrap();
+        tcp.truncate(tcp_len);
+        let ip = crate::test_support::ipv4_packet(*src.ip(), *dst.ip(), 6, 0, true, 64, &tcp);
+        let mut frame = crate::test_support::eth_frame([2; 6], [4; 6], ntcp_ethernet::ETHERTYPE_IPV4, &ip);
+        frame.resize(frame.len().max(60), 0);
+        frame
+    }
+
+    fn make_socket_cookie_server(mode: ntcp::SynCookies) -> (Owner, Arc<Mutex<crate::test_support::MockIoState>>) {
+        let local = IpAddr::V4(Ipv4Addr::new(10, 73, 0, 2));
+        let mut cfg = SocketConfig::new("external", local);
+        cfg.io.prefix = Some(24);
+        cfg.io.egress_capacity = 8;
+        cfg.tcp.max_connections = 16;
+        cfg.tcp.syn_cookies = mode;
+        cfg.tcp.connection.timestamps = false;
+        cfg.tcp.connection.delayed_ack_us = 0;
+        cfg.tcp.connection.adaptive_ack = false;
+        let st = Arc::new(Mutex::new(crate::test_support::MockIoState {
+            layer: Some(ntcp_io::PacketLayer::Ethernet),
+            mtu: Some(1500),
+            max_packet_len: Some(2048),
+            ..Default::default()
+        }));
+        let mut o = Owner::external_backend(
+            &cfg,
+            crate::EthernetPacketIo {
+                io: Box::new(crate::test_support::MockIo(st.clone())),
+                local_mac: [2; 6],
+                next_hop_mac: Some([4; 6]),
+            },
+        )
+        .unwrap();
+        o.test_now = Some(1000);
+        (o, st)
+    }
+
+    #[test]
+    fn socket_retained_cookie_supersede_remaps_followup_data_and_rst() {
+        let server_ip = Ipv4Addr::new(10, 73, 0, 2);
+        let client_ip = Ipv4Addr::new(10, 73, 0, 9);
+        let dst = SocketAddrV4::new(server_ip, 8080);
+
+        for (client_port, send_rst) in [(45_002u16, false), (45_004u16, true)] {
+            let (mut srv, wire) = make_socket_cookie_server(ntcp::SynCookies::Overflow);
+            let l = srv.execute(0, Op::New(SOCK_NONBLOCK)).unwrap().value as u64;
+            srv.execute(l, Op::Bind(SocketAddr::V4(dst))).unwrap();
+            // backlog = 0 -> 1 stateful SYN-RCVD fills the SYN queue so next SYN emits an overflow cookie.
+            srv.execute(l, Op::Listen(0)).unwrap();
+
+            let filler_src = SocketAddrV4::new(client_ip, client_port - 1);
+            let client_src = SocketAddrV4::new(client_ip, client_port);
+            let mut rx_buf = vec![0u8; 4096];
+            let mut now = 1000u64;
+            let tick = |o: &mut Owner, now: &mut u64| {
+                *now += 2000;
+                o.test_now = Some(*now);
+            };
+
+            // 1) Fill SYN queue with filler SYN.
+            wire.lock().unwrap().push_rx(build_test_eth_tcp4(
+                filler_src, dst, 10_000, 0, ntcp::wire::SYN, 65535, Some(1460), &[],
+            ));
+            srv.receive_batch(&mut rx_buf).unwrap();
+            srv.service_egress().unwrap();
+            assert_eq!(wire.lock().unwrap().sent.drain(..).count(), 1);
+
+            // 2) Overflow SYN1 -> stateless cookie SYN-ACK1.
+            let syn1 = build_test_eth_tcp4(
+                client_src, dst, 200_000, 0, ntcp::wire::SYN, 65535, Some(1460), &[],
+            );
+            wire.lock().unwrap().push_rx(syn1.clone());
+            tick(&mut srv, &mut now);
+            srv.receive_batch(&mut rx_buf).unwrap();
+            srv.service_egress().unwrap();
+            let sa1_frame = wire.lock().unwrap().sent.drain(..).next().expect("cookie SYN-ACK1");
+            let sa1_ip = ntcp_ethernet::parse_ethernet(&sa1_frame).unwrap().payload;
+            let sa1_p = crate::ip::parse(sa1_ip).unwrap();
+            let sa1 = ntcp::wire::parse(sa1_p.ip, sa1_p.payload).unwrap();
+            let cookie_ack_num = sa1.header.sequence.wrapping_add(1);
+
+            // 3) Reset filler SYN so SYN queue drains.
+            wire.lock().unwrap().push_rx(build_test_eth_tcp4(
+                filler_src, dst, 10_001, 0, ntcp::wire::RST, 0, None, &[],
+            ));
+            tick(&mut srv, &mut now);
+            srv.receive_batch(&mut rx_buf).unwrap();
+            srv.service_egress().unwrap();
+            wire.lock().unwrap().sent.clear();
+
+            // 4) Block TX and deliver retried SYN1 -> stateful SYN_RCVD (`old` generation) with active output reservation!
+            wire.lock().unwrap().block = true;
+            wire.lock().unwrap().push_rx(syn1);
+            tick(&mut srv, &mut now);
+            srv.receive_batch(&mut rx_buf).unwrap();
+            srv.service_egress().unwrap();
+            let old_cid = srv
+                .arrival_connection(
+                    ntcp::Tuple { local: SocketAddr::V4(dst), remote: SocketAddr::V4(client_src) },
+                    srv.ports[0].link().unwrap(),
+                )
+                .expect("stateful SYN_RCVD child");
+            assert!(srv.endpoint.is_output_reserved(old_cid));
+
+            // 5) While `old_cid` is output-reserved, queue cookie ACK + follow-up DATA (or RST + dup cookie ACK)!
+            let cookie_ack = build_test_eth_tcp4(
+                client_src, dst, 200_001, cookie_ack_num, ntcp::wire::ACK, 65535, None, &[],
+            );
+            wire.lock().unwrap().push_rx(cookie_ack.clone());
+            if send_rst {
+                wire.lock().unwrap().push_rx(build_test_eth_tcp4(
+                    client_src, dst, 200_001, cookie_ack_num, ntcp::wire::RST | ntcp::wire::ACK, 0, None, &[],
+                ));
+                wire.lock().unwrap().push_rx(cookie_ack);
+            } else {
+                wire.lock().unwrap().push_rx(build_test_eth_tcp4(
+                    client_src, dst, 200_001, cookie_ack_num, ntcp::wire::ACK | ntcp::wire::PSH, 65535, None,
+                    b"socket-retained-after-supersede",
+                ));
+            }
+            tick(&mut srv, &mut now);
+            srv.receive_batch(&mut rx_buf).unwrap();
+            assert!(srv.egress.as_ref().unwrap().retained_rx(old_cid));
+            assert_eq!(srv.execute(l, Op::Accept(SOCK_NONBLOCK)).unwrap_err(), EAGAIN);
+
+            // 6) Unblock TX, flush stateful SYN-ACK2, then replay retained packets!
+            wire.lock().unwrap().block = false;
+            tick(&mut srv, &mut now);
+            srv.service_egress().unwrap();
+            assert!(!srv.endpoint.is_output_reserved(old_cid));
+            tick(&mut srv, &mut now);
+            srv.receive_batch(&mut rx_buf).unwrap();
+            srv.events();
+
+            let acc = srv
+                .execute(l, Op::Accept(SOCK_NONBLOCK))
+                .expect("superseded cookie child must be accepted")
+                .value as u64;
+            let Handle::Connection(cid) = srv.sockets[&acc].handle else { panic!() };
+            assert_ne!(cid, old_cid);
+            if send_rst {
+                assert_eq!(srv.endpoint.state(cid), Ok(State::Closed));
+                assert_eq!(srv.endpoint.close_reason(cid), Ok(Some(ntcp::CloseReason::Reset)));
+                assert_eq!(
+                    srv.execute(l, Op::Accept(SOCK_NONBLOCK)).unwrap_err(),
+                    EAGAIN,
+                    "retained duplicate cookie ACK after RST must not create a second accept entry"
+                );
+            } else {
+                assert_eq!(srv.endpoint.state(cid), Ok(State::Established));
+                let got = srv.execute(acc, Op::Read(128)).unwrap().bytes;
+                assert_eq!(got, b"socket-retained-after-supersede");
+            }
+        }
+    }
+
+    #[test]
+    fn socket_stateless_reply_no_route_discards_without_stalling() {
+        let server_ip = Ipv4Addr::new(10, 73, 0, 2);
+        let on_link_ip = Ipv4Addr::new(10, 73, 0, 9);
+        let unroutable_ip = Ipv4Addr::new(198, 51, 100, 99);
+        let dst = SocketAddrV4::new(server_ip, 8080);
+
+        let (mut srv, wire) = make_socket_cookie_server(ntcp::SynCookies::Always);
+        // Restrict routing to on-link 10.73.0.0/24 so off-subnet sources hit Path(NoRoute).
+        {
+            let h = srv.host.as_mut().unwrap();
+            let cap = h.administration();
+            let default_prefix = ntcp_host::path::IpPrefix::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0).unwrap();
+            let default_id = h.admin_select_route(&cap, default_prefix).unwrap();
+            let mut on_link = h.paths().route(default_id).unwrap();
+            on_link.destination =
+                ntcp_host::path::IpPrefix::new(IpAddr::V4(Ipv4Addr::new(10, 73, 0, 0)), 24).unwrap();
+            h.replace_route(default_id, on_link).unwrap();
+        }
+        let l = srv.execute(0, Op::New(SOCK_NONBLOCK)).unwrap().value as u64;
+        srv.execute(l, Op::Bind(SocketAddr::V4(dst))).unwrap();
+        srv.execute(l, Op::Listen(8)).unwrap();
+
+        let mut rx_buf = vec![0u8; 4096];
+        // Unroutable off-subnet SYN triggers stateless cookie SYN-ACK that hits Path(NoRoute).
+        wire.lock().unwrap().push_rx(build_test_eth_tcp4(
+            SocketAddrV4::new(unroutable_ip, 50_001), dst, 1000, 0, ntcp::wire::SYN, 65535, Some(1460), &[],
+        ));
+        srv.receive_batch(&mut rx_buf).unwrap();
+        srv.service_egress().unwrap();
+        assert!(wire.lock().unwrap().sent.is_empty());
+        assert_eq!(srv.endpoint.drop_counts().get(ntcp::DropReason::IpOutnoroutes), 1);
+        assert!(
+            !srv.egress.as_ref().unwrap().has_held(),
+            "unroutable stateless reply must be discarded immediately without holding the stateless slot"
+        );
+
+        // Immediately afterwards, an on-link SYN receives its cookie SYN-ACK cleanly.
+        wire.lock().unwrap().push_rx(build_test_eth_tcp4(
+            SocketAddrV4::new(on_link_ip, 50_002), dst, 2000, 0, ntcp::wire::SYN, 65535, Some(1460), &[],
+        ));
+        srv.test_now = Some(3000);
+        srv.receive_batch(&mut rx_buf).unwrap();
+        srv.service_egress().unwrap();
+        assert_eq!(wire.lock().unwrap().sent.len(), 1, "subsequent routable cookie SYN-ACK must transmit immediately");
+    }
+
+    #[test]
+    fn socket_retained_queue_defers_blocked_owner_in_fifo_without_starving_siblings() {
+        let local = Ipv4Addr::new(10, 73, 0, 2);
+        let mut owner = Owner::with_config(local, (local, 24), [9; 32], None, SocketConfig::new("test", local).tcp).unwrap();
+        owner.test_now = Some(1000);
+        owner.enable_egress(8, None).unwrap();
+        let open = ntcp::ManagedOpenOptions {
+            transport: ntcp::ActiveOpenOptions {
+                send_capacity: owner.defaults.connection.send_capacity,
+                receive_capacity: owner.defaults.connection.receive_capacity,
+                user_mss: owner.defaults.connection.user_mss,
+            },
+            dscp: 0, ipv4_options: Default::default(), registration: None, receive_authority: None,
+        };
+        let a = owner.endpoint.connect_with_path_provider(
+            1000, "10.73.0.2:1001".parse().unwrap(), "10.73.0.3:80".parse().unwrap(),
+            open.clone(), owner.host.as_mut().unwrap(),
+        ).unwrap();
+        let b = owner.endpoint.connect_with_path_provider(
+            1000, "10.73.0.2:1002".parse().unwrap(), "10.73.0.3:80".parse().unwrap(),
+            open.clone(), owner.host.as_mut().unwrap(),
+        ).unwrap();
+        let c = owner.endpoint.connect_with_path_provider(
+            1000, "10.73.0.2:1003".parse().unwrap(), "10.73.0.3:80".parse().unwrap(),
+            open, owner.host.as_mut().unwrap(),
+        ).unwrap();
+        let mut egress = owner.egress.take().unwrap();
+        // Enqueue [A1(slot 0), B1(slot 1), A2(slot 2), C1(slot 3), A3(slot 4), B2(slot 5)].
+        for (slot, cid) in [(0, a), (1, b), (2, a), (3, c), (4, a), (5, b)] {
+            egress.rx[slot].owner = Some(cid);
+            egress.received.push_back(slot);
+        }
+        let remaining = egress.received.len() - 1;
+        let first = egress.received.pop_front().unwrap();
+        egress.blocked_owners.insert(a);
+        egress.deferred.push(first);
+        egress.finish_deferred_pass(remaining);
+        assert_eq!(
+            egress.received.iter().copied().collect::<Vec<_>>(),
+            vec![1, 3, 5, 0, 2, 4],
+            "deferring A must keep [B1, C1, B2] ahead in order and move [A1, A2, A3] to the tail in strict FIFO"
+        );
+        owner.egress = Some(egress);
+    }
+
+    #[test]
+    fn socket_retained_reconnect_syn_after_rst_produces_syn_ack() {
+        let server_ip = Ipv4Addr::new(10, 73, 0, 2);
+        let client_ip = Ipv4Addr::new(10, 73, 0, 9);
+        let dst = SocketAddrV4::new(server_ip, 8080);
+        let client_src = SocketAddrV4::new(client_ip, 51_001);
+
+        let (mut srv, wire) = make_socket_cookie_server(ntcp::SynCookies::Off);
+        let l = srv.execute(0, Op::New(SOCK_NONBLOCK)).unwrap().value as u64;
+        srv.execute(l, Op::Bind(SocketAddr::V4(dst))).unwrap();
+        srv.execute(l, Op::Listen(8)).unwrap();
+
+        let mut rx_buf = vec![0u8; 4096];
+        let mut now = 1000u64;
+        let tick = |o: &mut Owner, now: &mut u64| {
+            *now += 2000;
+            o.test_now = Some(*now);
+        };
+
+        // 1) Complete normal 3-way handshake -> Established.
+        wire.lock().unwrap().push_rx(build_test_eth_tcp4(
+            client_src, dst, 100_000, 0, ntcp::wire::SYN, 65535, Some(1460), &[],
+        ));
+        srv.receive_batch(&mut rx_buf).unwrap();
+        srv.service_egress().unwrap();
+        let sa_frame = wire.lock().unwrap().sent.drain(..).next().expect("SYN-ACK");
+        let sa_ip = ntcp_ethernet::parse_ethernet(&sa_frame).unwrap().payload;
+        let sa_p = crate::ip::parse(sa_ip).unwrap();
+        let sa = ntcp::wire::parse(sa_p.ip, sa_p.payload).unwrap();
+        let srv_ack = sa.header.sequence.wrapping_add(1);
+
+        wire.lock().unwrap().push_rx(build_test_eth_tcp4(
+            client_src, dst, 100_001, srv_ack, ntcp::wire::ACK, 65535, None, &[],
+        ));
+        tick(&mut srv, &mut now);
+        srv.receive_batch(&mut rx_buf).unwrap();
+        srv.events();
+        let acc = srv.execute(l, Op::Accept(SOCK_NONBLOCK)).unwrap().value as u64;
+        let Handle::Connection(cid) = srv.sockets[&acc].handle else { panic!() };
+
+        // 2) Block TX and send data so `cid` holds an output reservation.
+        wire.lock().unwrap().block = true;
+        srv.endpoint.write(cid, b"hold-socket-tx").unwrap();
+        tick(&mut srv, &mut now);
+        srv.service_egress().unwrap();
+        assert!(srv.endpoint.is_output_reserved(cid));
+
+        // 3) While output-reserved, queue [RST, fresh reconnect SYN (new ISN)] into retained rx!
+        let new_isn = 500_000u32;
+        wire.lock().unwrap().push_rx(build_test_eth_tcp4(
+            client_src, dst, 100_001, srv_ack, ntcp::wire::RST | ntcp::wire::ACK, 0, None, &[],
+        ));
+        wire.lock().unwrap().push_rx(build_test_eth_tcp4(
+            client_src, dst, new_isn, 0, ntcp::wire::SYN, 65535, Some(1460), &[],
+        ));
+        tick(&mut srv, &mut now);
+        srv.receive_batch(&mut rx_buf).unwrap();
+        assert!(srv.egress.as_ref().unwrap().retained_rx(cid));
+
+        // 4) Unblock TX, drain reservation, and replay retained [RST, reconnect SYN]!
+        wire.lock().unwrap().block = false;
+        wire.lock().unwrap().sent.clear();
+        tick(&mut srv, &mut now);
+        srv.service_egress().unwrap();
+        wire.lock().unwrap().sent.clear();
+        tick(&mut srv, &mut now);
+        srv.receive_batch(&mut rx_buf).unwrap();
+        srv.service_egress().unwrap();
+
+        assert_eq!(srv.endpoint.state(cid), Ok(State::Closed));
+        assert_eq!(srv.endpoint.close_reason(cid), Ok(Some(ntcp::CloseReason::Reset)));
+        let sent = wire.lock().unwrap().sent.drain(..).collect::<Vec<_>>();
+        let has_synack = sent.iter().any(|frame| {
+            let ip = ntcp_ethernet::parse_ethernet(frame).unwrap().payload;
+            let p = crate::ip::parse(ip).unwrap();
+            let seg = ntcp::wire::parse(p.ip, p.payload).unwrap();
+            (seg.header.flags & (ntcp::wire::SYN | ntcp::wire::ACK)) == (ntcp::wire::SYN | ntcp::wire::ACK)
+                && seg.header.acknowledgment == new_isn.wrapping_add(1)
+        });
+        assert!(has_synack, "retained reconnect SYN after RST must immediately produce SYN-ACK");
+    }
+
+    #[test]
+    fn socket_retained_queue_single_pass_is_linear_across_many_blocked_owners() {
+        const N: usize = 64;
+        let local = Ipv4Addr::new(10, 73, 0, 2);
+        let mut cfg = SocketConfig::new("test", local).tcp;
+        cfg.max_connections = N * 2 + 8;
+        let mut owner = Owner::with_config(local, (local, 24), [11; 32], None, cfg).unwrap();
+        owner.test_now = Some(1000);
+        owner.enable_egress(N * 2 + 4, None).unwrap();
+        let open = ntcp::ManagedOpenOptions {
+            transport: ntcp::ActiveOpenOptions {
+                send_capacity: owner.defaults.connection.send_capacity,
+                receive_capacity: owner.defaults.connection.receive_capacity,
+                user_mss: owner.defaults.connection.user_mss,
+            },
+            dscp: 0, ipv4_options: Default::default(), registration: None, receive_authority: None,
+        };
+        let mut cids = Vec::with_capacity(N + 1);
+        for i in 0..=N {
+            let src = SocketAddr::V4(SocketAddrV4::new(local, 2000 + i as u16));
+            let dst = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(10, 73, 0, 3), 80));
+            cids.push(
+                owner
+                    .endpoint
+                    .connect_with_path_provider(1000, src, dst, open.clone(), owner.host.as_mut().unwrap())
+                    .unwrap(),
+            );
+        }
+        let ready = cids.pop().unwrap();
+        let mut egress = owner.egress.take().unwrap();
+        // Enqueue [C0_a, C1, ..., C63, C0_b, READY] where all C0..C63 are blocked.
+        let mut slot = 0usize;
+        for &cid in &cids {
+            egress.rx[slot].owner = Some(cid);
+            egress.received.push_back(slot);
+            slot += 1;
+        }
+        let c0_second_slot = slot;
+        egress.rx[slot].owner = Some(cids[0]);
+        egress.received.push_back(slot);
+        slot += 1;
+        let ready_slot = slot;
+        egress.rx[slot].owner = Some(ready);
+        egress.received.push_back(slot);
+
+        // Single-pass deferral across all N distinct blocked owners: READY ends up first,
+        // C0's two slots remain in strict FIFO [0, c0_second_slot], and all N+2 slots are preserved.
+        let total = egress.received.len();
+        for _ in 0..total {
+            let idx = egress.received.pop_front().unwrap();
+            let cid = egress.rx[idx].owner.unwrap();
+            if cid != ready {
+                egress.blocked_owners.insert(cid);
+                egress.deferred.push(idx);
+            } else {
+                egress.received.push_back(idx);
+            }
+        }
+        egress.finish_deferred_pass(0);
+        let order: Vec<usize> = egress.received.iter().copied().collect();
+        assert_eq!(order.len(), N + 2);
+        assert_eq!(order[0], ready_slot);
+        let pos_c0_a = order.iter().position(|&s| s == 0).unwrap();
+        let pos_c0_b = order.iter().position(|&s| s == c0_second_slot).unwrap();
+        assert!(pos_c0_a < pos_c0_b, "per-connection FIFO must hold across N distinct blocked owners");
+        owner.egress = Some(egress);
+    }
+
+    #[test]
+    fn socket_ipv6_same_batch_stateless_cookie_syn_acks_preserve_srh_and_first_hop() {
+        let local_ip: Ipv6Addr = "2001:db8::1".parse().unwrap();
+        let peer_ip: Ipv6Addr = "2001:db8::2".parse().unwrap();
+        let hop1: Ipv6Addr = "2001:db8:5::1".parse().unwrap();
+        let hop2: Ipv6Addr = "2001:db8:6::1".parse().unwrap();
+        let dst = SocketAddr::new(IpAddr::V6(local_ip), 8080);
+
+        let build_eth_syn6 = |src_port: u16, seq: u32| {
+            let ip6 = crate::test_support::ipv6_tcp(
+                peer_ip,
+                local_ip,
+                ntcp::wire::Header {
+                    source_port: src_port,
+                    destination_port: 8080,
+                    sequence: seq,
+                    acknowledgment: 0,
+                    flags: ntcp::wire::SYN,
+                    ae: false,
+                    window: 65535,
+                    urgent_pointer: 0,
+                },
+                &[2, 4, (1440u16 >> 8) as u8, (1440u16 & 0xff) as u8],
+                &[],
+            );
+            crate::test_support::eth_frame([2; 6], [4; 6], ntcp_ethernet::ETHERTYPE_IPV6, &ip6)
+        };
+
+        let assert_srh_synack = |frame: &[u8], label: &str| {
+            assert_eq!(frame.len(), 134, "{label}: 14B Eth + 96B IPv6/SRH + 24B TCP SYN-ACK");
+            assert_eq!(&frame[12..14], &ntcp_ethernet::ETHERTYPE_IPV6.to_be_bytes());
+            let ip6 = &frame[14..];
+            assert_eq!(ip6[6], 0x2b, "{label}: IPv6 Next Header must be Routing Header (0x2b)");
+            let outer_dst = Ipv6Addr::from(<[u8; 16]>::try_from(&ip6[24..40]).unwrap());
+            assert_eq!(outer_dst, hop1, "{label}: outer IPv6 destination must be first SRH hop");
+            // SRH starts at byte 40: next_hdr=6 (TCP), hdr_ext_len=6 ((6+1)*8 = 56B),
+            // routing_type=4 (SRH), segments_left=2, last_entry=2.
+            assert_eq!(ip6[40], 6, "{label}: SRH Next Header must be TCP (6)");
+            assert_eq!(ip6[41], 6, "{label}: SRH Hdr Ext Len must be 6 (56B)");
+            assert_eq!(ip6[42], 4, "{label}: Routing Type must be 4 (SRH)");
+            assert_eq!(ip6[43], 2, "{label}: Segments Left must be 2");
+            assert_eq!(ip6[44], 2, "{label}: Last Entry must be 2");
+            let seg0 = Ipv6Addr::from(<[u8; 16]>::try_from(&ip6[48..64]).unwrap());
+            let seg1 = Ipv6Addr::from(<[u8; 16]>::try_from(&ip6[64..80]).unwrap());
+            let seg2 = Ipv6Addr::from(<[u8; 16]>::try_from(&ip6[80..96]).unwrap());
+            assert_eq!((seg0, seg1, seg2), (peer_ip, hop2, hop1), "{label}: SRH segment list");
+            assert_eq!(ip6.len(), 120, "{label}: 96B IPv6+SRH header + 24B TCP SYN-ACK");
+            let tcp = ntcp::wire::parse(
+                ntcp::IpMetadata { source: IpAddr::V6(local_ip), destination: IpAddr::V6(peer_ip) },
+                &ip6[96..],
+            )
+            .unwrap();
+            assert_eq!(tcp.header.flags & (ntcp::wire::SYN | ntcp::wire::ACK), ntcp::wire::SYN | ntcp::wire::ACK);
+        };
+
+        // Subcase 1: Exact Astra reproducer — 2 IPv6 cookie SYN-ACKs triggered in the SAME RX batch!
+        {
+            let mut cfg = SocketConfig::new("external", IpAddr::V6(local_ip));
+            cfg.io.prefix = Some(64);
+            cfg.io.egress_capacity = 8;
+            cfg.tcp.max_connections = 16;
+            cfg.tcp.syn_cookies = ntcp::SynCookies::Always;
+            cfg.tcp.connection.timestamps = false;
+            cfg.segment_routes.push(crate::SegmentRoute {
+                destination: "2001:db8::2/128".parse().unwrap(),
+                segments: vec![hop1, hop2],
+            });
+            let st = Arc::new(Mutex::new(crate::test_support::MockIoState {
+                layer: Some(ntcp_io::PacketLayer::Ethernet),
+                mtu: Some(1500),
+                max_packet_len: Some(2048),
+                ..Default::default()
+            }));
+            let mut srv = Owner::external_backend(
+                &cfg,
+                crate::EthernetPacketIo {
+                    io: Box::new(crate::test_support::MockIo(st.clone())),
+                    local_mac: [2; 6],
+                    next_hop_mac: Some([4; 6]),
+                },
+            )
+            .unwrap();
+            srv.test_now = Some(1000);
+            let l = srv.execute(0, Op::New(SOCK_NONBLOCK)).unwrap().value as u64;
+            srv.execute(l, Op::Bind(dst)).unwrap();
+            srv.execute(l, Op::Listen(8)).unwrap();
+
+            let mut rx_buf = vec![0u8; 4096];
+            st.lock().unwrap().push_rx(build_eth_syn6(42_001, 10_000));
+            st.lock().unwrap().push_rx(build_eth_syn6(42_002, 20_000));
+            srv.receive_batch(&mut rx_buf).unwrap();
+            srv.service_egress().unwrap();
+            let sent = st.lock().unwrap().sent.drain(..).collect::<Vec<_>>();
+            assert_eq!(sent.len(), 2, "both same-batch IPv6 cookie SYN-ACKs must transmit");
+            assert_srh_synack(&sent[0], "same-batch SYN-ACK #1");
+            assert_srh_synack(&sent[1], "same-batch SYN-ACK #2");
+        }
+
+        // Subcase 2: Forced deferred `egress_context` (`Capacity` during `select_egress` -> retry):
+        // even when `select_egress` runs while the previous stateless lease is still uncollected,
+        // the retry MUST encode the full 96B IPv6+SRH header once `entry.context` resolves!
+        {
+            let mut cfg = SocketConfig::new("external", IpAddr::V6(local_ip));
+            cfg.io.prefix = Some(64);
+            cfg.io.egress_capacity = 8;
+            cfg.tcp.max_connections = 16;
+            cfg.tcp.syn_cookies = ntcp::SynCookies::Always;
+            cfg.tcp.connection.timestamps = false;
+            cfg.segment_routes.push(crate::SegmentRoute {
+                destination: "2001:db8::2/128".parse().unwrap(),
+                segments: vec![hop1, hop2],
+            });
+            let st = Arc::new(Mutex::new(crate::test_support::MockIoState {
+                layer: Some(ntcp_io::PacketLayer::Ethernet),
+                mtu: Some(1500),
+                max_packet_len: Some(2048),
+                ..Default::default()
+            }));
+            let mut srv = Owner::external_backend(
+                &cfg,
+                crate::EthernetPacketIo {
+                    io: Box::new(crate::test_support::MockIo(st.clone())),
+                    local_mac: [2; 6],
+                    next_hop_mac: Some([4; 6]),
+                },
+            )
+            .unwrap();
+            srv.test_now = Some(1000);
+            let l = srv.execute(0, Op::New(SOCK_NONBLOCK)).unwrap().value as u64;
+            srv.execute(l, Op::Bind(dst)).unwrap();
+            srv.execute(l, Op::Listen(8)).unwrap();
+
+            let mut rx_buf = vec![0u8; 4096];
+            st.lock().unwrap().push_rx(build_eth_syn6(42_011, 30_000));
+            st.lock().unwrap().push_rx(build_eth_syn6(42_012, 40_000));
+            srv.receive_batch(&mut rx_buf).unwrap();
+
+            // Select SYN-ACK #1 and accept it WITHOUT calling `host.collect()`, leaving its
+            // stateless lease occupied when SYN-ACK #2 runs `select_egress` -> `context == None`!
+            let mut egress = srv.egress.take().unwrap();
+            srv.select_egress(&mut egress, None).unwrap();
+            let att1 = egress.tx[0].entry.as_ref().unwrap().attempt;
+            assert!(egress.tx[0].entry.as_ref().unwrap().context.is_some());
+            assert!(srv.endpoint.accept_transmit(1000, att1).unwrap());
+            egress.clear(0, srv.host.as_mut().unwrap()).unwrap();
+
+            // Select SYN-ACK #2 while SYN-ACK #1's stateless lease is still live in Host!
+            srv.select_egress(&mut egress, None).unwrap();
+            let e2 = egress.tx[0].entry.as_ref().unwrap();
+            assert!(e2.context.is_none(), "stateless lease busy -> context must be None");
+            assert!(!e2.header_plan_applied, "IPv6 header/SRH encoding must be deferred");
+
+            // Now collect SYN-ACK #1's lease and let `service_egress` finalize and transmit SYN-ACK #2!
+            srv.host.as_mut().unwrap().collect(&srv.endpoint).unwrap();
+            srv.egress = Some(egress);
+            srv.service_egress().unwrap();
+            let sent = st.lock().unwrap().sent.drain(..).collect::<Vec<_>>();
+            assert_eq!(sent.len(), 1);
+            assert_srh_synack(&sent[0], "deferred-context retry SYN-ACK #2");
+        }
+    }
+
+    #[test]
+    fn socket_unreachable_stateless_discard_collects_lease_before_next_reachable_reply() {
+        let server_ip = Ipv4Addr::new(10, 73, 0, 2);
+        let unreachable_peer = Ipv4Addr::new(10, 73, 0, 8);
+        let reachable_peer = Ipv4Addr::new(10, 73, 0, 9);
+        let dst = SocketAddrV4::new(server_ip, 8080);
+
+        let mut cfg = SocketConfig::new("external", IpAddr::V4(server_ip));
+        cfg.io.prefix = Some(24);
+        cfg.io.egress_capacity = 8;
+        cfg.io.output_reservation_timeout_ms = 1; // 1000 us
+        // Static resolution with neighbor ONLY for `reachable_peer`, NO neighbor for `unreachable_peer`!
+        cfg.io.neighbors.push((IpAddr::V4(reachable_peer), [6; 6]));
+        cfg.tcp.max_connections = 16;
+        cfg.tcp.syn_cookies = ntcp::SynCookies::Always;
+        cfg.tcp.connection.timestamps = false;
+
+        let st = Arc::new(Mutex::new(crate::test_support::MockIoState {
+            layer: Some(ntcp_io::PacketLayer::Ethernet),
+            mtu: Some(1500),
+            max_packet_len: Some(2048),
+            ..Default::default()
+        }));
+        let mut srv = Owner::external_backend(
+            &cfg,
+            crate::EthernetPacketIo {
+                io: Box::new(crate::test_support::MockIo(st.clone())),
+                local_mac: [2; 6],
+                next_hop_mac: None,
+            },
+        )
+        .unwrap();
+        srv.test_now = Some(1000);
+        let l = srv.execute(0, Op::New(SOCK_NONBLOCK)).unwrap().value as u64;
+        srv.execute(l, Op::Bind(SocketAddr::V4(dst))).unwrap();
+        srv.execute(l, Op::Listen(8)).unwrap();
+
+        // Same-batch 2 IPv4 SYNs at t = 1000 us:
+        // 1st has NO static neighbor -> discarded; 2nd has valid static neighbor -> MUST transmit immediately at 1000 us!
+        st.lock().unwrap().push_rx(build_test_eth_tcp4(
+            SocketAddrV4::new(unreachable_peer, 53_001), dst, 1000, 0, ntcp::wire::SYN, 65535, Some(1460), &[],
+        ));
+        st.lock().unwrap().push_rx(build_test_eth_tcp4(
+            SocketAddrV4::new(reachable_peer, 53_002), dst, 2000, 0, ntcp::wire::SYN, 65535, Some(1460), &[],
+        ));
+
+        let mut rx_buf = vec![0u8; 4096];
+        srv.receive_batch(&mut rx_buf).unwrap();
+        srv.service_egress().unwrap();
+
+        assert_eq!(srv.endpoint.drop_counts().get(ntcp::DropReason::StaleEgress), 1);
+        let sent = st.lock().unwrap().sent.drain(..).collect::<Vec<_>>();
+        assert_eq!(
+            sent.len(),
+            1,
+            "reachable stateless SYN-ACK must transmit immediately at 1000 us instead of hitting Capacity and expiring at 2000 us"
+        );
+        let eth = ntcp_ethernet::parse_ethernet(&sent[0]).unwrap();
+        assert_eq!(eth.destination, [6; 6]);
+        let ip = crate::ip::parse(eth.payload).unwrap();
+        assert_eq!(ip.ip.destination, IpAddr::V4(reachable_peer));
+        let seg = ntcp::wire::parse(ip.ip, ip.payload).unwrap();
+        assert_eq!(seg.header.flags & (ntcp::wire::SYN | ntcp::wire::ACK), ntcp::wire::SYN | ntcp::wire::ACK);
+        assert_eq!(seg.header.acknowledgment, 2001);
+        assert!(!srv.egress.as_ref().unwrap().has_held());
+
+        // Advancing to 2000 us (`expire_egress(2000)`) has nothing stranded to expire.
+        srv.test_now = Some(2000);
+        srv.expire_egress(2000).unwrap();
+        assert!(!srv.egress.as_ref().unwrap().has_held());
     }
 }

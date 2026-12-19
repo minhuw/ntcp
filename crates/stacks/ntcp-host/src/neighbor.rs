@@ -150,6 +150,13 @@ impl<T: Copy + PartialEq> NdTables<T> {
         self.next.set(None);
         Ok(Some(after))
     }
+    pub(crate) fn cancel_held_where(&mut self, filter: impl Fn(&T) -> bool) -> usize {
+        let removed = self.tables.cancel_held_where(filter);
+        if removed != 0 {
+            self.next.set(None);
+        }
+        removed
+    }
 }
 impl<T> Deref for NdTables<T> {
     type Target = Neighbors<T>;
@@ -473,6 +480,8 @@ impl<T: Copy + PartialEq> Neighbors<T> {
     pub(crate) fn pending_slots(&self) -> usize { self.nud.pending_slots() }
     pub(crate) fn pending_at(&self, slot: usize) -> Option<(T, Option<Option<[u8; 6]>>)> { self.nud.pending_at(slot) }
     pub(crate) fn release(&mut self, slot: usize) { self.nud.release_slot(slot); }
+    pub(crate) fn has_held_where(&self, filter: impl Fn(&T) -> bool) -> bool { self.nud.has_held_where(filter) }
+    pub(crate) fn cancel_held_where(&mut self, filter: impl Fn(&T) -> bool) -> usize { self.nud.cancel_held_where(filter) }
 
     pub(crate) fn next_control(&self, link: LinkId, now: Instant) -> Option<(Control, ControlToken)> {
         for (slot, a) in self.answers.iter().enumerate() {

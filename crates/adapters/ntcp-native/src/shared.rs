@@ -532,6 +532,19 @@ impl Ipv4NeighborTable for Member {
             ntcp_arp::Wake::Unreachable(tag) => Some((tag.hold, false)),
         }
     }
+    fn has_held_where(&self, filter: &dyn Fn(&NeighborHold) -> bool) -> bool {
+        let me = self.index;
+        self.shared.lock().cache.has_held_where(|t| t.member == me && filter(&t.hold))
+    }
+    fn cancel_held_where(&mut self, filter: &dyn Fn(&NeighborHold) -> bool) -> usize {
+        let me = self.index;
+        let mut table = self.shared.lock();
+        let removed = table.cache.cancel_held_where(|tag| tag.member == me && filter(&tag.hold));
+        if removed != 0 {
+            self.generation = self.shared.finish(&table, &self.local, me, true);
+        }
+        removed
+    }
     fn receive(&mut self, link: LinkId, arp: &Arp, now: Instant, entropy: Option<&mut Entropy>) -> HostResult<()> {
         self.check(link)?;
         self.locked(now, true, |t, now, _| t.cache.receive((), arp, now, &mut draw(entropy))).map_err(host_error)

@@ -317,8 +317,11 @@ impl<L: Copy + Eq, T: Copy + PartialEq> ArpCache<L, T> {
     }
 
     pub fn ended(&self, visit: impl FnMut(&T)) { self.nud.ended(visit); }
+    pub fn has_held(&self) -> bool { self.nud.has_held() }
+    pub fn has_held_where(&self, filter: impl Fn(&T) -> bool) -> bool { self.nud.has_held_where(filter) }
     pub fn release(&mut self, tag: T) -> bool { self.nud.release_matching(|h| *h == tag) != 0 }
     pub fn release_matching(&mut self, filter: impl Fn(&T) -> bool) -> usize { self.nud.release_matching(filter) }
+    pub fn cancel_held_where(&mut self, filter: impl Fn(&T) -> bool) -> usize { self.nud.cancel_held_where(filter) }
 
     pub fn receive(
         &mut self,

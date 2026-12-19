@@ -406,6 +406,10 @@ impl PathProvider for SimpleProvider {
     fn cancel(&mut self, prepared: PreparedPath) {
         let _ = self.service.release(prepared.client);
     }
+
+    fn receive_capability(&self, ipv6: bool) -> Option<ReceiveIpCapability> {
+        (!ipv6).then(|| ReceiveIpCapability::new(self.service.context(), false, 1500).unwrap())
+    }
 }
 
 pub(crate) fn setup_managed_pair(

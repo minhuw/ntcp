@@ -104,6 +104,24 @@ fn service_push_changes(host: &mut Host, endpoint: &mut Endpoint, now: Instant) 
 }
 
 #[inline]
+fn stateless_unroutable_drop_reason(error: &ntcp_host::Error) -> Option<DropReason> {
+    match error {
+        ntcp_host::Error::Path(path::Error::NoRoute) => Some(DropReason::IpOutnoroutes),
+        ntcp_host::Error::Path(
+            path::Error::SourceNotOwned
+            | path::Error::InvalidArgument
+            | path::Error::Ambiguous
+            | path::Error::Invalidated
+            | path::Error::StaleHandle
+            | path::Error::SelectionChanged
+            | path::Error::StaleGeneration,
+        )
+        | ntcp_host::Error::Unsupported => Some(DropReason::StaleEgress),
+        _ => None,
+    }
+}
+
+#[inline]
 fn plain_tcp_owned_by_member(
     flows: Option<&flows::Member>,
     rss_hash_trusted: bool,
@@ -405,15 +423,241 @@ enum FreshResult {
     // Continue with an already selected attempt, or poll for a reservation.
     Reservation(Option<(bool, ntcp::TransmitAttempt)>),
 }
+const MAX_COOKIE_RETARGET_HOPS: u8 = 8;
+
 // A SYN a member takes in itself (`take_syn`): its flow, whether the member
-// holds that for its owner, and what a handoff of it carries.
+// holds a redirect slot for its owner, whether it was already redirected to a
+// listener worker, and what a handoff of it carries.
 struct Syn {
     local: SocketAddrV4,
     remote: SocketAddrV4,
     held: bool,
+    redirected: bool,
+    from_pending: bool,
+    cookie_hops: u8,
     packet: ReceivedPacket,
     reassembled: Option<ntcp_host::Envelope>,
 }
+const RETAINED_NONE: u32 = u32::MAX;
+
+struct RetainedNode {
+    item: RetainedInput,
+    next: u32,
+}
+
+struct OwnerChain {
+    head: u32,
+    tail: u32,
+    in_order: bool,
+}
+
+/// Strictly O(1) per-owner FIFO retained receive queue with preallocated node
+/// storage: rotating a blocked multi-packet owner to the back moves one owner
+/// ID in O(1) without scanning or disturbing per-owner packet order.
+pub(crate) struct RetainedQueue {
+    nodes: Vec<Option<RetainedNode>>,
+    free: Vec<u32>,
+    order: VecDeque<ntcp::ConnectionId>,
+    chains: HashMap<ntcp::ConnectionId, OwnerChain>,
+    total: usize,
+}
+
+impl RetainedQueue {
+    pub(crate) fn with_capacity(cap: usize) -> Result<Self> {
+        if u32::try_from(cap).is_err() || cap == RETAINED_NONE as usize {
+            return Err(Error::Capacity);
+        }
+        let mut nodes = Vec::new();
+        nodes.try_reserve_exact(cap).map_err(|_| Error::Capacity)?;
+        nodes.resize_with(cap, || None);
+        let mut free = Vec::new();
+        free.try_reserve_exact(cap).map_err(|_| Error::Capacity)?;
+        free.extend((0..cap as u32).rev());
+        let mut order = VecDeque::new();
+        order.try_reserve_exact(cap).map_err(|_| Error::Capacity)?;
+        let mut chains = HashMap::new();
+        chains
+            .try_reserve(cap.checked_mul(2).ok_or(Error::Capacity)?)
+            .map_err(|_| Error::Capacity)?;
+        Ok(Self { nodes, free, order, chains, total: 0 })
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.total == 0
+    }
+
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.total
+    }
+
+    #[inline]
+    fn owner_count(&self) -> usize {
+        self.order.len()
+    }
+
+    #[inline]
+    fn has_owner(&self, owner: ntcp::ConnectionId) -> bool {
+        self.chains.contains_key(&owner)
+    }
+
+    #[cfg(debug_assertions)]
+    pub(crate) fn clear(&mut self) {
+        self.order.clear();
+        self.chains.clear();
+        for slot in &mut self.nodes {
+            *slot = None;
+        }
+        self.free.clear();
+        self.free.extend((0..self.nodes.len() as u32).rev());
+        self.total = 0;
+    }
+
+    fn push(
+        &mut self,
+        owner: ntcp::ConnectionId,
+        item: RetainedInput,
+    ) -> Option<RetainedInput> {
+        let Some(idx) = self.free.pop() else {
+            return Some(item);
+        };
+        self.nodes[idx as usize] = Some(RetainedNode { item, next: RETAINED_NONE });
+        self.total += 1;
+        match self.chains.entry(owner) {
+            std::collections::hash_map::Entry::Occupied(mut entry) => {
+                let chain = entry.get_mut();
+                self.nodes[chain.tail as usize].as_mut().unwrap().next = idx;
+                chain.tail = idx;
+                if !chain.in_order {
+                    chain.in_order = true;
+                    self.order.push_back(owner);
+                }
+            }
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(OwnerChain { head: idx, tail: idx, in_order: true });
+                self.order.push_back(owner);
+            }
+        }
+        None
+    }
+
+    fn push_front(&mut self, owner: ntcp::ConnectionId, item: RetainedInput) {
+        let idx = self.free.pop().expect("popped retained node returns free slot");
+        self.total += 1;
+        match self.chains.entry(owner) {
+            std::collections::hash_map::Entry::Occupied(mut entry) => {
+                let chain = entry.get_mut();
+                let old_head = chain.head;
+                self.nodes[idx as usize] = Some(RetainedNode { item, next: old_head });
+                chain.head = idx;
+                if !chain.in_order {
+                    chain.in_order = true;
+                    self.order.push_back(owner);
+                }
+            }
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                self.nodes[idx as usize] = Some(RetainedNode { item, next: RETAINED_NONE });
+                entry.insert(OwnerChain { head: idx, tail: idx, in_order: true });
+                self.order.push_back(owner);
+            }
+        }
+    }
+
+    fn pop_front_owner(&mut self) -> Option<ntcp::ConnectionId> {
+        while let Some(owner) = self.order.pop_front() {
+            if let Some(chain) = self.chains.get_mut(&owner) {
+                chain.in_order = false;
+                return Some(owner);
+            }
+        }
+        None
+    }
+
+    fn push_back_owner(&mut self, owner: ntcp::ConnectionId) {
+        if let Some(chain) = self.chains.get_mut(&owner)
+            && !chain.in_order
+        {
+            chain.in_order = true;
+            self.order.push_back(owner);
+        }
+    }
+
+    fn pop_front_for_owner(&mut self, owner: ntcp::ConnectionId) -> Option<RetainedInput> {
+        let head = self.chains.get(&owner)?.head;
+        let node = self.nodes[head as usize].take().unwrap();
+        self.free.push(head);
+        self.total -= 1;
+        if node.next == RETAINED_NONE {
+            self.chains.remove(&owner);
+        } else {
+            self.chains.get_mut(&owner).unwrap().head = node.next;
+        }
+        Some(node.item)
+    }
+
+    fn rekey_non_icmp(
+        &mut self,
+        old_owner: ntcp::ConnectionId,
+        replacement: ntcp::ConnectionId,
+    ) {
+        if old_owner == replacement {
+            return;
+        }
+        let Some(old_chain) = self.chains.remove(&old_owner) else {
+            return;
+        };
+        let (mut kept_head, mut kept_tail) = (RETAINED_NONE, RETAINED_NONE);
+        let (mut moved_head, mut moved_tail) = (RETAINED_NONE, RETAINED_NONE);
+        let mut cur = old_chain.head;
+        while cur != RETAINED_NONE {
+            let node = self.nodes[cur as usize].as_mut().unwrap();
+            let next = node.next;
+            node.next = RETAINED_NONE;
+            if node.item.icmp.is_some() {
+                if kept_head == RETAINED_NONE {
+                    kept_head = cur;
+                } else {
+                    self.nodes[kept_tail as usize].as_mut().unwrap().next = cur;
+                }
+                kept_tail = cur;
+            } else {
+                node.item.owner = replacement;
+                if moved_head == RETAINED_NONE {
+                    moved_head = cur;
+                } else {
+                    self.nodes[moved_tail as usize].as_mut().unwrap().next = cur;
+                }
+                moved_tail = cur;
+            }
+            cur = next;
+        }
+        if kept_head != RETAINED_NONE {
+            self.chains.insert(
+                old_owner,
+                OwnerChain { head: kept_head, tail: kept_tail, in_order: old_chain.in_order },
+            );
+        }
+        if moved_head != RETAINED_NONE {
+            match self.chains.entry(replacement) {
+                std::collections::hash_map::Entry::Occupied(mut entry) => {
+                    let chain = entry.get_mut();
+                    self.nodes[chain.tail as usize].as_mut().unwrap().next = moved_head;
+                    chain.tail = moved_tail;
+                    if !chain.in_order {
+                        chain.in_order = true;
+                        self.order.push_back(replacement);
+                    }
+                }
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    entry.insert(OwnerChain { head: moved_head, tail: moved_tail, in_order: true });
+                    self.order.push_back(replacement);
+                }
+            }
+        }
+    }
+}
+
 pub(super) struct RetainedInput {
     // A receive buffer, holding the datagram's copy unless `frame` holds it.
     bytes: Vec<u8>,
@@ -1154,6 +1398,7 @@ impl<P: PacketIo> Network<P> {
     ) -> Result<()> {
         begin_member(&mut self.host, &mut self.member_probe);
         self.maintain_connections()?;
+        self.sync_listener_cookie_state();
         if FAST_PATH {
             self.drive_promote_due_fast_path_delacks(now);
         }
@@ -1278,6 +1523,7 @@ impl<P: PacketIo> Network<P> {
             let _ = self.retry_pending_fast_path_handoffs(now);
         }
         self.maintain_connections()?;
+        self.sync_listener_cookie_state();
         self.host.collect(&self.endpoint)?;
         self.check_live();
         debug_assert_eq!(self.tx_pending, self.tx.iter().filter(|s| s.pending.as_ref().is_some_and(|p| !p.held)).count());
@@ -1305,27 +1551,52 @@ impl<P: PacketIo> Network<P> {
     /// Replay up to `limit` packets retained while their owning connection's
     /// output was reserved. Returns `(attempts, delivered)`. Only syncs each
     /// replayed item's own connection if needed, never perturbing unrelated
-    /// `FAST_PATH_OK` connections.
+    /// `FAST_PATH_OK` connections. Per-owner FIFO chains rotate blocked
+    /// multi-packet owners in strictly O(1) while preserving per-owner FIFO
+    /// and avoiding cross-connection starvation even when `limit == 1`.
     #[cold]
     #[inline(never)]
     pub(crate) fn replay_retained_inputs(&mut self, now: Instant, limit: usize) -> (usize, usize) {
-        let retained = self.retained.len().min(limit);
+        #[inline]
+        fn is_fresh_tcp_syn(processed: Processed<'_>) -> bool {
+            let packet = processed.packet();
+            packet.protocol == 6
+                && packet.payload.len() >= 20
+                && (packet.payload[13] & (ntcp::wire::SYN | ntcp::wire::ACK | ntcp::wire::RST))
+                    == ntcp::wire::SYN
+        }
+
+        let mut owners_left = self.retained.owner_count();
+        let mut attempts = 0usize;
         let mut delivered = 0usize;
-        for _ in 0..retained {
-            let mut item = self.retained.pop_front().unwrap();
-            if self.endpoint.is_output_reserved(item.owner) {
-                self.retained.push_back(item);
+        while attempts < limit && owners_left != 0 {
+            let Some(owner) = self.retained.pop_front_owner() else {
+                break;
+            };
+            owners_left -= 1;
+            attempts += 1;
+            if self.endpoint.is_output_reserved(owner) {
+                self.retained.push_back_owner(owner);
                 continue;
             }
-            if self.has_fast_path_drive_work() && !self.sync_fast_path_conn_to_cold(item.owner) {
-                self.retained.push_back(item);
+            if self.has_fast_path_drive_work() && !self.sync_fast_path_conn_to_cold(owner) {
+                self.retained.push_back_owner(owner);
                 continue;
             }
+            let owners_before = self.retained.owner_count();
+            let Some(mut item) = self.retained.pop_front_for_owner(owner) else {
+                continue;
+            };
             if let Some(icmp) = item.icmp {
                 match self.host.replay_icmp(&mut self.endpoint, icmp, now) {
                     Ok(IcmpDispatch::Deferred(again)) => {
+                        let new_owner = again.owner();
+                        item.owner = new_owner;
                         item.icmp = Some(again);
-                        self.retained.push_back(item);
+                        self.retained.push_front(new_owner, item);
+                        if new_owner != owner {
+                            self.retained.push_back_owner(owner);
+                        }
                         continue;
                     }
                     Ok(IcmpDispatch::Completed(_)) => {}
@@ -1349,21 +1620,74 @@ impl<P: PacketIo> Network<P> {
                     _ => &item.bytes[..item.len],
                 };
                 if let Some(processed) = item.envelope.and_then(|e| e.datagram(bytes)) {
-                    // Its connection went away while it waited.
-                    if !self.endpoint.connection_exists(item.owner) {
-                        self.drop_ip(DropReason::NoSocket, processed.bytes());
-                    } else if let Err(error) =
-                        self.input_datagram(processed, item.metadata, &mut held)
-                    {
-                        self.input_failed(&Error::Host(error), processed.bytes());
+                    // Its connection went away or lost its 4-tuple mapping while it waited
+                    // (for example, closed while still queued for accept).
+                    if !self.endpoint.connection_owns_tuple(item.owner) {
+                        if is_fresh_tcp_syn(processed) {
+                            // A fresh initial SYN queued behind a closing RST belongs to a new
+                            // connection attempt on the listener, not the closed socket.
+                            let redispatch = if self.flows.is_some()
+                                && let flows::Key::Flow { local, remote, syn: true, .. } =
+                                    flows::key(processed.bytes())
+                            {
+                                let is_non_owner =
+                                    self.flows.as_ref().unwrap().held(local, remote).is_some();
+                                let syn = Syn {
+                                    local,
+                                    remote,
+                                    held: false,
+                                    redirected: is_non_owner,
+                                    from_pending: false,
+                                    cookie_hops: 0,
+                                    packet: ReceivedPacket {
+                                        len: processed.bytes().len(),
+                                        timestamps: Default::default(),
+                                        tcp_segment_size: item.metadata.tcp_segment_size,
+                                        l4_checksum: if item.metadata.tcp_checksum_verified {
+                                            RxChecksum::Good
+                                        } else {
+                                            RxChecksum::Unknown
+                                        },
+                                    },
+                                    reassembled: None,
+                                };
+                                self.take_syn(syn, processed.bytes(), |n| {
+                                    n.dispatch_processed(processed, item.metadata, &mut held)
+                                })
+                            } else {
+                                self.dispatch_processed(processed, item.metadata, &mut held)
+                            };
+                            if let Err(error) = redispatch {
+                                self.input_failed(&error, processed.bytes());
+                            }
+                        } else {
+                            self.drop_ip(DropReason::NoSocket, processed.bytes());
+                        }
+                    } else {
+                        let cookies_before = self.endpoint.cookie_opens();
+                        let failed = match self.input_datagram(processed, item.metadata, &mut held) {
+                            Ok(_) => false,
+                            Err(error) => {
+                                self.input_failed(&Error::Host(error), processed.bytes());
+                                true
+                            }
+                        };
+                        if self.endpoint.cookie_opens() != cookies_before {
+                            self.on_retained_cookie_open_cold(item.owner, processed.bytes(), failed);
+                        }
                     }
                 }
                 drop(held);
             }
             delivered += 1;
             self.receive_free.push(item.bytes);
+            if self.retained.has_owner(owner) {
+                self.retained.push_back_owner(owner);
+            }
+            owners_left = owners_left
+                .saturating_add(self.retained.owner_count().saturating_sub(owners_before));
         }
-        (retained, delivered)
+        (attempts, delivered)
     }
 
     #[inline(always)]
@@ -1479,9 +1803,10 @@ impl<P: PacketIo> Network<P> {
                             {
                                 return false;
                             }
-                            Self::deliver_plain_tcp_parts(
+                            return Self::deliver_plain_tcp_parts(
                                 &mut self.endpoint,
                                 &mut self.host,
+                                self.flows.as_ref(),
                                 self.ingress,
                                 self.config.tcp.dscp,
                                 &mut self.rx_recorded,
@@ -1493,7 +1818,6 @@ impl<P: PacketIo> Network<P> {
                                 metadata,
                                 rss_hash.unwrap_or(0),
                             );
-                            return true;
                         }
                         if !has_inlet
                             && header[12..] == ntcp_ethernet::ETHERTYPE_IPV6.to_be_bytes()
@@ -1954,6 +2278,9 @@ impl<P: PacketIo> Network<P> {
                         Advice::PacketTooBig { .. } => None,
                     };
                     self.endpoint.discard_unsubmitted(self.now, attempt, error, DropReason::NeighFailed)?;
+                    if owner.is_none() {
+                        let _ = self.host.collect(&self.endpoint);
+                    }
                 }
             }
         }
@@ -2123,6 +2450,7 @@ impl<P: PacketIo> Network<P> {
     fn deliver_plain_tcp_parts(
         endpoint: &mut ntcp::Endpoint,
         host: &mut ntcp_host::Host,
+        flows: Option<&flows::Member>,
         ingress: IngressContext,
         dscp: u8,
         rx_recorded: &mut bool,
@@ -2130,31 +2458,62 @@ impl<P: PacketIo> Network<P> {
         recorded_now: Instant,
         now: Instant,
         tcp: ntcp_ip::PlainTcp<'_>,
-        arrival: Option<&mut Option<RxFrame>>,
+        mut arrival: Option<&mut Option<RxFrame>>,
         metadata: ntcp::RxPacketMetadata,
         rss_hash: u32,
-    ) {
+    ) -> bool {
         let tp = tcp.payload();
-        let result = if rss_hash != 0 && dscp == 0 && tp.len() >= 20 && (tp[13] & 0x02) == 0 {
-            host.admit_plain_tcp(endpoint, ingress, now, tcp, metadata)
-                .and_then(|()| {
+        let result = if tp.len() >= 20 && (tp[13] & 0x02) == 0 {
+            match host.admit_plain_tcp(endpoint, ingress, now, tcp, metadata) {
+                Ok(()) => {
                     let (src, dst) = tcp.addresses();
-                    let disp = endpoint
-                        .input_ipv4_tcp_with_hash(
+                    match endpoint
+                        .try_input_predicted_ipv4_tcp_with_hash(
                             now,
+                            ingress.link(),
                             src,
                             dst,
                             tcp.traffic_class(),
                             rss_hash,
                             tp,
-                            arrival,
+                            arrival.as_deref_mut(),
                             metadata,
                         )
-                        .map_err(ntcp_host::Error::from)?;
-                    host.take_endpoint_progress(endpoint);
-                    Ok(disp)
-                })
+                        .map_err(ntcp_host::Error::from)
+                    {
+                        Ok(Some(disp)) => {
+                            host.take_endpoint_progress(endpoint);
+                            Ok(disp)
+                        }
+                        Ok(None) => {
+                            if let Some(flows) = flows {
+                                core::hint::cold_path();
+                                if flows.has_steered_flows()
+                                    || (flows.has_cookie_listeners() && {
+                                        let dst_port = u16::from_be_bytes([tp[2], tp[3]]);
+                                        flows.cookie_listened(dst_port)
+                                            && !flows.locally_cookie_listening(dst_port)
+                                    })
+                                {
+                                    return false;
+                                }
+                            }
+                            let mut none = None;
+                            let slot = arrival.unwrap_or(&mut none);
+                            host.receive_plain_tcp(endpoint, ingress, now, tcp, slot, metadata, dscp)
+                        }
+                        Err(error) => Err(error),
+                    }
+                }
+                Err(error) => Err(error),
+            }
         } else {
+            if let Some(flows) = flows
+                && flows.has_steered_flows()
+            {
+                core::hint::cold_path();
+                return false;
+            }
             let mut none = None;
             let slot = arrival.unwrap_or(&mut none);
             host.receive_plain_tcp(endpoint, ingress, now, tcp, slot, metadata, dscp)
@@ -2170,6 +2529,7 @@ impl<P: PacketIo> Network<P> {
                 tcp.bytes(),
             );
         }
+        true
     }
 
     #[inline(always)]
@@ -2253,9 +2613,10 @@ impl<P: PacketIo> Network<P> {
                 }
             }
             let metadata = make_metadata(self);
-            Self::deliver_plain_tcp_parts(
+            return Self::deliver_plain_tcp_parts(
                 &mut self.endpoint,
                 &mut self.host,
+                self.flows.as_ref(),
                 self.ingress,
                 self.config.tcp.dscp,
                 &mut self.rx_recorded,
@@ -2267,7 +2628,6 @@ impl<P: PacketIo> Network<P> {
                 metadata,
                 rss_hash,
             );
-            return true;
         }
         if !has_inlet && header[12..] == ntcp_ethernet::ETHERTYPE_IPV6.to_be_bytes() {
             let parsed = if HEADER_ONLY {
@@ -2396,8 +2756,23 @@ impl<P: PacketIo> Network<P> {
         if batch.is_empty() {
             return;
         }
-        if let Err(error) = self.endpoint.input_batch(now, batch) {
-            self.input_failed(&Error::Tcp(error), &[]);
+        if self.endpoint.reclaimed() != self.reclaimed {
+            let _ = self.host.collect(&self.endpoint);
+        }
+        match self.endpoint.input_batch_with_path_provider(
+            now,
+            self.ingress.link(),
+            batch,
+            self.config.tcp.dscp,
+            &mut self.host,
+        ) {
+            Ok(_) => {}
+            Err(ntcp::ManagedError::Endpoint(error)) => {
+                self.input_failed(&Error::Tcp(error), &[]);
+            }
+            Err(ntcp::ManagedError::Provider(error)) => {
+                self.input_failed(&Error::Host(error), &[]);
+            }
         }
         self.host.take_endpoint_progress(&mut self.endpoint);
     }
@@ -2539,6 +2914,18 @@ impl<P: PacketIo> Network<P> {
                 if check_fast_path && self.fast_path_flow_is_fast_or_live(src0, ports0, slot0) {
                     return Ok(0);
                 }
+                if has_inlet
+                    && self.flows.as_ref().is_some_and(|f| {
+                        f.has_steered_flows()
+                            || (f.has_cookie_listeners() && {
+                                let dst_port = u16::from_be_bytes([ports0[2], ports0[3]]);
+                                f.cookie_listened(dst_port) && !f.locally_cookie_listening(dst_port)
+                            })
+                    })
+                    && !self.endpoint.has_predicted_ipv4_tcp(dst0, src0, ports0)
+                {
+                    return Ok(0);
+                }
                 let mut batch = BatchSegments::new();
                 for &slot in &slots[start..] {
                     if slot.data.is_null() {
@@ -2600,6 +2987,18 @@ impl<P: PacketIo> Network<P> {
             }
             let ports0 = [ip0[20], ip0[21], ip0[22], ip0[23]];
             if check_fast_path && self.fast_path_flow_is_fast_or_live(seg0.flow.src_ip, ports0, slot0) {
+                return Ok(0);
+            }
+            if has_inlet
+                && self.flows.as_ref().is_some_and(|f| {
+                    f.has_steered_flows()
+                        || (f.has_cookie_listeners() && {
+                            let dst_port = u16::from_be_bytes([ports0[2], ports0[3]]);
+                            f.cookie_listened(dst_port) && !f.locally_cookie_listening(dst_port)
+                        })
+                })
+                && !self.endpoint.has_predicted_ipv4_tcp(seg0.flow.dst_ip, seg0.flow.src_ip, ports0)
+            {
                 return Ok(0);
             }
             let (mut run_len, mut next_seq, mut prev_ts, mut total_bytes) = (
@@ -2856,29 +3255,50 @@ impl<P: PacketIo> Network<P> {
         // keyed by their addresses alone; it is keyed once, here.
         if let Some(flows) = &self.flows {
             let key = flows::key(datagram.bytes());
-            let route = flows.elsewhere(key);
-            if let Some(owner) = route.to {
-                let handoff = flows::Handoff {
-                    timestamps: packet.timestamps,
-                    tcp_segment_size: packet.tcp_segment_size,
-                    fragment: false,
-                    reassembled: Some(datagram.envelope()),
-                    syn: matches!(key, flows::Key::Flow { syn: true, .. }),
-                    held: route.held,
-                };
-                self.hand_off(owner, datagram.bytes(), handoff);
-                return Ok(());
-            }
-            if let flows::Key::Flow {
-                local,
-                remote,
-                syn: true,
-            } = key
-            {
+            let link = self.ingress.link();
+            let route = flows.route_for_handoff_with_local(key, |local, remote| {
+                let tuple = scoped_tuple(Tuple { local: local.into(), remote: remote.into() }, link);
+                self.endpoint.scoped_connection_id(tuple).is_some()
+            });
+            let route_held = match route {
+                flows::IngressRoute::HandOff { target: owner, held, pending, cookie_hops } => {
+                    let handoff = flows::Handoff {
+                        timestamps: packet.timestamps,
+                        tcp_segment_size: packet.tcp_segment_size,
+                        fragment: false,
+                        reassembled: Some(datagram.envelope()),
+                        syn: matches!(key, flows::Key::Flow { syn: true, .. }),
+                        ack: matches!(key, flows::Key::Flow { ack: true, .. }),
+                        rst: matches!(key, flows::Key::Flow { rst: true, .. }),
+                        held,
+                        redirected: pending,
+                        pending_cookie: pending,
+                        cookie_hops,
+                    };
+                    let handed = self.hand_off(owner, datagram.bytes(), handoff);
+                    if !handed
+                        && pending
+                        && let flows::Key::Flow { local, remote, .. } = key
+                    {
+                        self.flows.as_ref().unwrap().release_pending_cookie_for(local, remote, owner);
+                    }
+                    return Ok(());
+                }
+                flows::IngressRoute::Drop => {
+                    self.counters.handoffs_dropped += 1;
+                    self.drop_ip(DropReason::CpuBacklog, datagram.bytes());
+                    return Ok(());
+                }
+                flows::IngressRoute::Local { held } => held,
+            };
+            if let flows::Key::Flow { local, remote, syn: true, .. } = key {
                 let syn = Syn {
                     local,
                     remote,
-                    held: route.held,
+                    held: route_held,
+                    redirected: false,
+                    from_pending: false,
+                    cookie_hops: 0,
                     packet: *packet,
                     reassembled: Some(datagram.envelope()),
                 };
@@ -2886,8 +3306,263 @@ impl<P: PacketIo> Network<P> {
                     network.dispatch(datagram, metadata, held)
                 });
             }
+            if !route_held
+                && flows.has_cookie_listeners()
+                && let flows::Key::Flow { local, remote, ack, rst, .. } = key
+                && (ack || rst)
+                && self.try_hand_off_unmatched_cookie_segment(
+                    local,
+                    remote,
+                    ack,
+                    rst,
+                    packet,
+                    Some(datagram.envelope()),
+                    datagram.bytes(),
+                    None,
+                )
+            {
+                return Ok(());
+            }
+            let bytes = datagram.bytes();
+            let cookies_before = self.endpoint.cookie_opens();
+            let result = self.dispatch(datagram, metadata, held);
+            if self.endpoint.cookie_opens() != cookies_before {
+                self.on_cookie_open_cold(bytes, result.is_err(), false);
+            }
+            return result;
         }
         self.dispatch(datagram, metadata, held)
+    }
+    #[inline(always)]
+    fn sync_listener_cookie_state(&mut self) {
+        if self.flows.is_none() || !self.endpoint.has_listener_cookie_updates() {
+            return;
+        }
+        self.sync_listener_cookie_state_cold();
+    }
+    #[cold]
+    #[inline(never)]
+    fn sync_listener_cookie_state_cold(&mut self) {
+        let mode = self.config.tcp.syn_cookies;
+        while let Some((core, port, syn_queue_full)) = self.endpoint.next_listener_cookie_update() {
+            let is_open = self
+                .listener_map
+                .get(&core)
+                .and_then(|&slot| self.listeners[slot].value.as_ref())
+                .is_some_and(|l| !l.closing);
+            if !is_open {
+                continue;
+            }
+            let Some(flows) = &mut self.flows else { continue };
+            if let Some((epoch, shared_last_cookie_us)) = flows.take_listener_cookie_sync(port) {
+                let _ = self.endpoint.set_listener_cookie_epoch(core, epoch);
+                let _ = self.endpoint.set_listener_shared_cookie_time(core, shared_last_cookie_us);
+            }
+            let flags = match mode {
+                ntcp::SynCookies::Off => 0,
+                ntcp::SynCookies::Always => {
+                    flows::LISTENER_COOKIES_ENABLED | flows::LISTENER_STATELESS_SYN
+                }
+                ntcp::SynCookies::Overflow => {
+                    if syn_queue_full {
+                        flows::LISTENER_COOKIES_ENABLED | flows::LISTENER_STATELESS_SYN
+                    } else {
+                        flows::LISTENER_COOKIES_ENABLED
+                    }
+                }
+            };
+            flows.set_listener_cookie_flags(port, flags);
+        }
+    }
+    fn has_open_cookie_listener(&self, port: u16) -> bool {
+        let Some(flows) = self.flows.as_ref() else {
+            return false;
+        };
+        if !flows.locally_cookie_listening(port) {
+            return false;
+        }
+        self.live_listeners.iter().any(|&slot| {
+            self.listeners[slot]
+                .value
+                .as_ref()
+                .is_some_and(|l| l.port == port && !l.closing)
+        })
+    }
+    fn has_open_stateless_syn_listener(&self, port: u16) -> bool {
+        if !self.has_open_cookie_listener(port) {
+            return false;
+        }
+        match self.config.tcp.syn_cookies {
+            ntcp::SynCookies::Off => false,
+            ntcp::SynCookies::Always => true,
+            ntcp::SynCookies::Overflow => self.live_listeners.iter().any(|&slot| {
+                self.listeners[slot].value.as_ref().is_some_and(|l| {
+                    l.port == port
+                        && !l.closing
+                        && self.endpoint.listener_syn_queue_full(l.core) == Ok(true)
+                })
+            }),
+        }
+    }
+    fn claim_redirect(
+        &mut self,
+        local: SocketAddrV4,
+        remote: SocketAddrV4,
+        core: ntcp::ConnectionId,
+        bytes: &[u8],
+        from_pending: bool,
+    ) -> bool {
+        let flows = self.flows.as_ref().expect("a member of shared flows");
+        let already_held = flows
+            .held(local, remote)
+            .is_some_and(|held| self.time_wait_flows.holds(held));
+        let (decision, held) = flows.claim_on_open(local, remote, from_pending, already_held);
+        match decision {
+            flows::ClaimDecision::Accepted { hold_redirect } => {
+                if hold_redirect && let Some(held) = held {
+                    self.hold(core, held);
+                }
+                true
+            }
+            flows::ClaimDecision::Rejected => {
+                let _ = self.endpoint.abort(core);
+                let _ = self.endpoint.release(core);
+                self.counters.redirects_dropped += 1;
+                self.drop_ip(DropReason::RedirectTableFull, bytes);
+                false
+            }
+        }
+    }
+    #[cold]
+    #[inline(never)]
+    fn on_cookie_open_cold(&mut self, bytes: &[u8], failed: bool, from_pending: bool) {
+        if self.flows.is_none() {
+            return;
+        }
+        let Some((superseded, core)) = self.endpoint.last_cookie_open() else {
+            return;
+        };
+        if let Some(old) = superseded
+            && old != core
+            && let Some(entry) = self.held_flows.get_mut(old.index())
+            && entry.is_some_and(|(id, _)| id == old)
+        {
+            let (_, held) = entry.take().unwrap();
+            self.holding -= 1;
+            if self.endpoint.connection_exists(core) {
+                self.hold(core, held);
+            } else {
+                self.reclaimed_flow(held);
+            }
+            if let flows::Key::Flow { local, remote, .. } = flows::key(bytes) {
+                self.flows.as_ref().unwrap().clear_pending_cookie(local, remote);
+            }
+            self.sync_listener_cookie_state();
+            return;
+        }
+        if self.endpoint.connection_exists(core)
+            && let Ok(tuple) = self.endpoint.tuple(core)
+            && let (SocketAddr::V4(local), SocketAddr::V4(remote)) = (tuple.local, tuple.remote)
+        {
+            if !self.claim_redirect(local, remote, core, bytes, from_pending) && failed {
+                self.rx_recorded = true;
+            }
+        } else if from_pending && let flows::Key::Flow { local, remote, .. } = flows::key(bytes) {
+            self.flows.as_ref().unwrap().release_pending_cookie(local, remote);
+        }
+        self.sync_listener_cookie_state();
+    }
+    #[cold]
+    #[inline(never)]
+    fn on_retained_cookie_open_cold(
+        &mut self,
+        old_owner: ntcp::ConnectionId,
+        bytes: &[u8],
+        failed: bool,
+    ) {
+        if let Some((Some(superseded), replacement)) = self.endpoint.last_cookie_open()
+            && superseded == old_owner
+            && replacement != old_owner
+        {
+            self.retained.rekey_non_icmp(old_owner, replacement);
+        }
+        if self.flows.is_some() {
+            self.on_cookie_open_cold(bytes, failed, false);
+        }
+    }
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn try_hand_off_unmatched_cookie_segment(
+        &mut self,
+        local: SocketAddrV4,
+        remote: SocketAddrV4,
+        is_ack: bool,
+        is_rst: bool,
+        packet: &ReceivedPacket,
+        reassembled: Option<ntcp_host::Envelope>,
+        frame: &[u8],
+        arrival: Option<&mut Option<RxFrame>>,
+    ) -> bool {
+        let Some(flows) = self.flows.as_ref() else {
+            return false;
+        };
+        if !flows.has_cookie_listeners() || !flows.cookie_listened(local.port()) {
+            return false;
+        }
+        let tuple = self.scoped(Tuple { local: local.into(), remote: remote.into() });
+        if self.endpoint.scoped_connection_id(tuple).is_some()
+            || self.endpoint.time_wait_deadline(tuple).is_some()
+        {
+            return false;
+        }
+        if self.has_open_cookie_listener(local.port()) {
+            return false;
+        }
+        let (member, held, pending_cookie, redirected, cookie_hops) = if is_ack {
+            match self.flows.as_ref().unwrap().reserve_pending_cookie(local, remote) {
+                flows::CookieReserve::Pending { target, cookie_hops } => {
+                    (target, false, true, true, cookie_hops)
+                }
+                flows::CookieReserve::Redirected(member) => (member, true, false, false, 0),
+                flows::CookieReserve::Full => {
+                    self.counters.handoffs_dropped += 1;
+                    self.drop_ip(DropReason::CpuBacklog, frame);
+                    return true;
+                }
+                flows::CookieReserve::Local | flows::CookieReserve::None => return false,
+            }
+        } else {
+            let Some(member) = self.flows.as_ref().unwrap().listener_for_cookie_target(local, remote) else {
+                return false;
+            };
+            (member, false, false, true, 0)
+        };
+        let handoff = flows::Handoff {
+            timestamps: packet.timestamps,
+            tcp_segment_size: packet.tcp_segment_size,
+            fragment: false,
+            reassembled,
+            syn: false,
+            ack: is_ack,
+            rst: is_rst,
+            held,
+            redirected,
+            pending_cookie,
+            cookie_hops,
+        };
+        let handed = match arrival.and_then(Option::take) {
+            Some(mut moved) => {
+                moved.advance(frame.as_ptr() as usize - moved.as_ptr() as usize);
+                moved.truncate(frame.len());
+                self.hand_off_frame(member, moved, handoff)
+            }
+            None => self.hand_off(member, frame, handoff),
+        };
+        if !handed && pending_cookie {
+            self.flows.as_ref().unwrap().release_pending_cookie_for(local, remote, member);
+        }
+        true
     }
     fn take_syn(
         &mut self,
@@ -2897,18 +3572,34 @@ impl<P: PacketIo> Network<P> {
     ) -> Result<()> {
         let Syn { local, remote, .. } = syn;
         let flows = self.flows.as_ref().expect("a member of shared flows");
-        if !syn.held && !flows.unheard(local.port()) {
-            return take(self);
-        }
         let tuple = self.scoped(Tuple { local: local.into(), remote: remote.into() });
-        if !syn.held {
+        if !syn.redirected && !syn.held && !flows.unheard(local.port()) {
+            let before = self.endpoint.scoped_connection_id(tuple);
+            let result = take(self);
+            if before.is_none()
+                && self.flows.as_ref().is_some_and(|f| f.has_steered_flows())
+                && let Some(core) = self.endpoint.scoped_connection_id(tuple)
+                && !self.claim_redirect(local, remote, core, bytes, syn.from_pending)
+                && result.is_err()
+            {
+                self.rx_recorded = true;
+            }
+            self.sync_listener_cookie_state();
+            return result;
+        }
+        if !syn.redirected && !syn.held {
             if self.endpoint.scoped_connection_id(tuple).is_some() {
                 return take(self);
             }
-            return match flows.redirect(local, remote) {
-                flows::Redirect::To(member) => {
+            if syn.cookie_hops >= MAX_COOKIE_RETARGET_HOPS {
+                self.counters.handoffs_dropped += 1;
+                self.drop_ip(DropReason::CpuBacklog, bytes);
+                return Ok(());
+            }
+            return match flows.redirect_syn(local, remote) {
+                flows::SynRedirectDecision::To { holder: member, inserted } => {
                     self.counters.redirected += 1;
-                    self.hand_off(
+                    let handed = self.hand_off(
                         member,
                         bytes,
                         flows::Handoff {
@@ -2917,55 +3608,169 @@ impl<P: PacketIo> Network<P> {
                             fragment: false,
                             reassembled: syn.reassembled,
                             syn: true,
+                            ack: false,
+                            rst: false,
                             held: true,
+                            redirected: true,
+                            pending_cookie: false,
+                            cookie_hops: syn.cookie_hops,
+                        },
+                    );
+                    if !handed && inserted {
+                        self.flows.as_ref().unwrap().release_for(local, remote, member);
+                    }
+                    Ok(())
+                }
+                flows::SynRedirectDecision::Stateless(member) => {
+                    self.counters.redirected += 1;
+                    let _ = self.hand_off(
+                        member,
+                        bytes,
+                        flows::Handoff {
+                            timestamps: syn.packet.timestamps,
+                            tcp_segment_size: syn.packet.tcp_segment_size,
+                            fragment: false,
+                            reassembled: syn.reassembled,
+                            syn: true,
+                            ack: false,
+                            rst: false,
+                            held: false,
+                            redirected: true,
+                            pending_cookie: false,
+                            cookie_hops: syn.cookie_hops,
                         },
                     );
                     Ok(())
                 }
-                flows::Redirect::Full => {
+                flows::SynRedirectDecision::Full => {
                     self.counters.redirects_dropped += 1;
                     self.drop_ip(DropReason::RedirectTableFull, bytes);
                     self.rx_recorded = true;
                     Err(Error::Capacity)
                 }
-                flows::Redirect::Nobody => take(self),
+                flows::SynRedirectDecision::Nobody => take(self),
             };
         }
         let before = self.endpoint.scoped_connection_id(tuple);
         let result = take(self);
         let after = self.endpoint.scoped_connection_id(tuple);
-        let flows = self.flows.as_ref().expect("a member of shared flows");
-        if let Some(held) = flows.held(local, remote)
-            && !self.time_wait_flows.holds(held)
-        {
-            match (before, after) {
-                (None, Some(core)) => self.hold(core, held),
-                (Some(old), Some(core)) if old != core => {
-                    if let Some(entry) = self.held_flows.get_mut(old.index())
-                        && entry.is_some_and(|(id, _)| id == old)
-                    {
-                        *entry = None;
-                        self.holding -= 1;
+        if syn.held {
+            let flows = self.flows.as_ref().expect("a member of shared flows");
+            if let Some(held) = flows.held(local, remote) {
+                let tw_holds = self.time_wait_flows.holds(held);
+                if flows::ownership_kernel::decide_syn_held_release(
+                    tw_holds,
+                    before.is_some(),
+                    after.is_some(),
+                ) {
+                    flows.release(held);
+                } else if !tw_holds {
+                    match (before, after) {
+                        (None, Some(core)) => self.hold(core, held),
+                        (Some(old), Some(core)) if old != core => {
+                            if let Some(entry) = self.held_flows.get_mut(old.index())
+                                && entry.is_some_and(|(id, _)| id == old)
+                            {
+                                *entry = None;
+                                self.holding -= 1;
+                            }
+                            self.hold(core, held);
+                        }
+                        _ => {}
                     }
-                    self.hold(core, held);
                 }
-                (None, None) => flows.release(held),
-                _ => {}
             }
+        } else if before.is_none()
+            && let Some(core) = after
+            && !self.claim_redirect(local, remote, core, bytes, syn.from_pending)
+            && result.is_err()
+        {
+            self.rx_recorded = true;
         }
+        self.sync_listener_cookie_state();
         result
     }
     fn hold(&mut self, core: ntcp::ConnectionId, held: flows::Held) {
-        match self.held_flows[core.index()].replace((core, held)) {
-            Some((_, earlier)) if earlier != held => self.reclaimed_flow(earlier),
+        Self::hold_in(
+            &self.endpoint,
+            self.flows.as_ref().unwrap(),
+            &mut self.time_wait_flows,
+            &mut self.held_flows,
+            &mut self.holding,
+            self.ingress.link(),
+            self.now,
+            core,
+            held,
+        );
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn hold_in(
+        endpoint: &ntcp::Endpoint,
+        flows: &flows::Member,
+        time_wait_flows: &mut TimeWaitFlows,
+        held_flows: &mut [Option<(ntcp::ConnectionId, flows::Held)>],
+        holding: &mut usize,
+        link: ntcp_host::path::LinkId,
+        now: Instant,
+        core: ntcp::ConnectionId,
+        held: flows::Held,
+    ) {
+        match held_flows[core.index()].replace((core, held)) {
+            Some((_, earlier)) if earlier != held => {
+                Self::reclaimed_flow_in(
+                    endpoint,
+                    flows,
+                    time_wait_flows,
+                    held_flows,
+                    holding,
+                    link,
+                    now,
+                    earlier,
+                );
+            }
             Some(_) => {}
-            None => self.holding += 1,
+            None => *holding += 1,
         }
     }
     fn reclaimed_flow(&mut self, held: flows::Held) {
-        let tuple = self.held_tuple(held);
-        if !self.time_wait_flows.reclaimed(&self.endpoint, self.now, tuple, held) {
-            self.flows.as_ref().unwrap().release(held);
+        Self::reclaimed_flow_in(
+            &self.endpoint,
+            self.flows.as_ref().unwrap(),
+            &mut self.time_wait_flows,
+            &mut self.held_flows,
+            &mut self.holding,
+            self.ingress.link(),
+            self.now,
+            held,
+        );
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn reclaimed_flow_in(
+        endpoint: &ntcp::Endpoint,
+        flows: &flows::Member,
+        time_wait_flows: &mut TimeWaitFlows,
+        held_flows: &mut [Option<(ntcp::ConnectionId, flows::Held)>],
+        holding: &mut usize,
+        link: ntcp_host::path::LinkId,
+        now: Instant,
+        held: flows::Held,
+    ) {
+        let (local, remote) = flows.tuple(held);
+        let tuple = scoped_tuple(Tuple { local: local.into(), remote: remote.into() }, link);
+        if let Some(live) = endpoint.scoped_connection_id(tuple) {
+            Self::hold_in(
+                endpoint,
+                flows,
+                time_wait_flows,
+                held_flows,
+                holding,
+                link,
+                now,
+                live,
+                held,
+            );
+        } else if !time_wait_flows.reclaimed(endpoint, now, tuple, held) {
+            flows.release(held);
         }
     }
     fn held_tuple(&self, held: flows::Held) -> ntcp::ScopedTuple {
@@ -2992,33 +3797,15 @@ impl<P: PacketIo> Network<P> {
             }
         }
     }
-    fn take_handoff(
+    fn deliver_handoff_body(
         &mut self,
         bytes: &[u8],
         handoff: flows::Handoff,
+        packet: &ReceivedPacket,
         held: &mut Option<RxFrame>,
     ) -> Result<()> {
-        let packet = ReceivedPacket {
-            len: bytes.len(),
-            timestamps: handoff.timestamps,
-            tcp_segment_size: handoff.tcp_segment_size,
-            l4_checksum: RxChecksum::Unknown,
-        };
-        let syn = match handoff.syn.then(|| flows::key(bytes)) {
-            Some(flows::Key::Flow { local, remote, .. }) => Some(Syn {
-                local,
-                remote,
-                held: handoff.held,
-                packet,
-                reassembled: handoff.reassembled,
-            }),
-            _ => None,
-        };
         let Some(envelope) = handoff.reassembled else {
-            return match syn {
-                Some(syn) => self.take_syn(syn, bytes, |n| n.input(bytes, &packet, false, held)),
-                None => self.input(bytes, &packet, handoff.fragment, held),
-            };
+            return self.input(bytes, packet, handoff.fragment, held);
         };
         if self.fast_path_burst_active() {
             core::hint::cold_path();
@@ -3027,15 +3814,285 @@ impl<P: PacketIo> Network<P> {
                 return Ok(());
             }
         }
-        let metadata = self.receive_metadata(&packet);
+        let metadata = self.receive_metadata(packet);
         let datagram = envelope
             .datagram(bytes)
             .ok_or(Error::Unsupported("a handed-over datagram of another length"))?;
         let datagram = self.host.adopt_datagram(self.ingress, datagram)?;
-        match syn {
-            Some(syn) => self.take_syn(syn, bytes, |n| n.dispatch(datagram, metadata, held)),
-            None => self.dispatch(datagram, metadata, held),
+        self.dispatch(datagram, metadata, held)
+    }
+    #[cold]
+    #[inline(never)]
+    fn forward_handoff(
+        &mut self,
+        target: usize,
+        bytes: &[u8],
+        handoff: flows::Handoff,
+        held: &mut Option<RxFrame>,
+    ) -> bool {
+        match held.take() {
+            Some(mut moved) => {
+                let offset = bytes.as_ptr() as usize - moved.as_ptr() as usize;
+                let len = bytes.len();
+                moved.advance(offset);
+                moved.truncate(len);
+                self.hand_off_frame(target, moved, handoff)
+            }
+            None => self.hand_off(target, bytes, handoff),
         }
+    }
+    #[cold]
+    #[inline(never)]
+    fn take_pending_cookie_handoff(
+        &mut self,
+        bytes: &[u8],
+        handoff: flows::Handoff,
+        packet: &ReceivedPacket,
+        held: &mut Option<RxFrame>,
+    ) -> Result<()> {
+        let flows::Key::Flow { local, remote, .. } = flows::key(bytes) else {
+            return self.deliver_handoff_body(bytes, handoff, packet, held);
+        };
+        let tuple = self.scoped(Tuple { local: local.into(), remote: remote.into() });
+        let local_exists = self.endpoint.scoped_connection_id(tuple).is_some()
+            || self.endpoint.time_wait_deadline(tuple).is_some();
+        let mut holds_pending_ref = true;
+        if !local_exists {
+            let has_local_cookie_listener = self.has_open_cookie_listener(local.port());
+            let allow_retarget = handoff.cookie_hops < MAX_COOKIE_RETARGET_HOPS;
+            match self.flows.as_ref().unwrap().resolve_pending_cookie(
+                local,
+                remote,
+                handoff.cookie_hops,
+                has_local_cookie_listener,
+                allow_retarget,
+            ) {
+                flows::PendingDecision::DeliverLocal { holds_pending_ref: decision_holds } => {
+                    holds_pending_ref = decision_holds;
+                }
+                flows::PendingDecision::RequeueSelf { target_gen } => {
+                    let me = self.flows.as_ref().unwrap().index();
+                    let forwarded = flows::Handoff {
+                        held: false,
+                        redirected: true,
+                        pending_cookie: true,
+                        cookie_hops: target_gen,
+                        ..handoff
+                    };
+                    if !self.forward_handoff(me, bytes, forwarded, held) {
+                        self.flows.as_ref().unwrap().release_pending_cookie(local, remote);
+                    }
+                    return Ok(());
+                }
+                flows::PendingDecision::Pending { target, to_claimed_owner, next_hops } => {
+                    let forwarded = flows::Handoff {
+                        held: false,
+                        redirected: true,
+                        pending_cookie: true,
+                        cookie_hops: if to_claimed_owner { 0 } else { next_hops },
+                        ..handoff
+                    };
+                    if !self.forward_handoff(target, bytes, forwarded, held) {
+                        self.flows.as_ref().unwrap().release_pending_cookie_for(local, remote, target);
+                    }
+                    return Ok(());
+                }
+                flows::PendingDecision::Redirected(holder) => {
+                    let forwarded = flows::Handoff {
+                        held: true,
+                        redirected: false,
+                        pending_cookie: false,
+                        cookie_hops: 0,
+                        ..handoff
+                    };
+                    let _ = self.forward_handoff(holder, bytes, forwarded, held);
+                    return Ok(());
+                }
+                flows::PendingDecision::ForwardToOwner(owner) => {
+                    let forwarded = flows::Handoff {
+                        held: false,
+                        redirected: false,
+                        pending_cookie: false,
+                        cookie_hops: handoff.cookie_hops.saturating_add(1),
+                        ..handoff
+                    };
+                    let _ = self.forward_handoff(owner, bytes, forwarded, held);
+                    return Ok(());
+                }
+                flows::PendingDecision::Drop => {
+                    self.counters.handoffs_dropped += 1;
+                    self.drop_ip(DropReason::CpuBacklog, bytes);
+                    return Ok(());
+                }
+                flows::PendingDecision::None => {
+                    holds_pending_ref = false;
+                }
+            }
+        }
+        if handoff.syn {
+            let before = self.endpoint.scoped_connection_id(tuple);
+            let syn = Syn {
+                local,
+                remote,
+                held: false,
+                redirected: true,
+                from_pending: holds_pending_ref,
+                cookie_hops: handoff.cookie_hops,
+                packet: *packet,
+                reassembled: handoff.reassembled,
+            };
+            let result = self.take_syn(syn, bytes, |n| {
+                n.deliver_handoff_body(bytes, handoff, packet, held)
+            });
+            if holds_pending_ref
+                && (before.is_some() || self.endpoint.scoped_connection_id(tuple).is_none())
+            {
+                self.flows.as_ref().unwrap().release_pending_cookie(local, remote);
+            }
+            return result;
+        }
+        let cookies_before = self.endpoint.cookie_opens();
+        let result = self.deliver_handoff_body(bytes, handoff, packet, held);
+        if self.endpoint.cookie_opens() != cookies_before {
+            self.on_cookie_open_cold(bytes, result.is_err(), holds_pending_ref);
+        } else if holds_pending_ref {
+            self.flows.as_ref().unwrap().release_pending_cookie(local, remote);
+        }
+        result
+    }
+    fn take_handoff(
+        &mut self,
+        bytes: &[u8],
+        mut handoff: flows::Handoff,
+        held: &mut Option<RxFrame>,
+    ) -> Result<()> {
+        let packet = ReceivedPacket {
+            len: bytes.len(),
+            timestamps: handoff.timestamps,
+            tcp_segment_size: handoff.tcp_segment_size,
+            l4_checksum: RxChecksum::Unknown,
+        };
+        if handoff.pending_cookie {
+            return self.take_pending_cookie_handoff(bytes, handoff, &packet, held);
+        }
+        let flow_key = flows::key(bytes);
+        if let flows::Key::Flow { local, remote, .. } = flow_key
+            && self.flows.is_some()
+        {
+            let tuple = self.scoped(Tuple { local: local.into(), remote: remote.into() });
+            let local_exists = self.endpoint.scoped_connection_id(tuple).is_some()
+                || self.endpoint.time_wait_deadline(tuple).is_some();
+            if !local_exists {
+                let has_local_cookie_listener = self.has_open_cookie_listener(local.port());
+                let has_local_stateless_syn_listener =
+                    handoff.syn && self.has_open_stateless_syn_listener(local.port());
+                let allow_retarget = handoff.cookie_hops < MAX_COOKIE_RETARGET_HOPS;
+                let decision = self.flows.as_ref().unwrap().resolve_non_pending_handoff(
+                    local,
+                    remote,
+                    handoff.held,
+                    handoff.syn,
+                    handoff.redirected,
+                    handoff.rst,
+                    has_local_cookie_listener,
+                    has_local_stateless_syn_listener,
+                    allow_retarget,
+                );
+                match decision {
+                    flows::NonPendingHandoffDecision::DeliverLocal { still_held } => {
+                        handoff.held = still_held;
+                    }
+                    flows::NonPendingHandoffDecision::ForwardHeld { holder } => {
+                        let forwarded = flows::Handoff {
+                            held: true,
+                            redirected: false,
+                            pending_cookie: false,
+                            cookie_hops: 0,
+                            ..handoff
+                        };
+                        let _ = self.forward_handoff(holder, bytes, forwarded, held);
+                        return Ok(());
+                    }
+                    flows::NonPendingHandoffDecision::ForwardPending {
+                        target,
+                        to_claimed_owner,
+                        next_hops,
+                    } => {
+                        let forwarded = flows::Handoff {
+                            held: false,
+                            redirected: true,
+                            pending_cookie: true,
+                            cookie_hops: if to_claimed_owner { 0 } else { next_hops },
+                            ..handoff
+                        };
+                        if !self.forward_handoff(target, bytes, forwarded, held) {
+                            self.flows
+                                .as_ref()
+                                .unwrap()
+                                .release_pending_cookie_for(local, remote, target);
+                        }
+                        return Ok(());
+                    }
+                    flows::NonPendingHandoffDecision::ForwardToOwner { owner } => {
+                        let forwarded = flows::Handoff {
+                            held: false,
+                            redirected: false,
+                            pending_cookie: false,
+                            cookie_hops: handoff.cookie_hops.saturating_add(1),
+                            ..handoff
+                        };
+                        let _ = self.forward_handoff(owner, bytes, forwarded, held);
+                        return Ok(());
+                    }
+                    flows::NonPendingHandoffDecision::Drop => {
+                        self.counters.handoffs_dropped += 1;
+                        self.drop_ip(DropReason::CpuBacklog, bytes);
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        if handoff.syn
+            && let flows::Key::Flow { local, remote, .. } = flow_key
+        {
+            let syn = Syn {
+                local,
+                remote,
+                held: handoff.held,
+                redirected: handoff.redirected,
+                from_pending: false,
+                cookie_hops: handoff.cookie_hops,
+                packet,
+                reassembled: handoff.reassembled,
+            };
+            return self.take_syn(syn, bytes, |n| {
+                n.deliver_handoff_body(bytes, handoff, &packet, held)
+            });
+        }
+        if !handoff.held
+            && !handoff.redirected
+            && (handoff.ack || handoff.rst)
+            && self.flows.as_ref().is_some_and(|f| f.has_cookie_listeners())
+            && let flows::Key::Flow { local, remote, .. } = flow_key
+            && self.try_hand_off_unmatched_cookie_segment(
+                local,
+                remote,
+                handoff.ack,
+                handoff.rst,
+                &packet,
+                handoff.reassembled,
+                bytes,
+                None,
+            )
+        {
+            return Ok(());
+        }
+        let cookies_before = self.endpoint.cookie_opens();
+        let result = self.deliver_handoff_body(bytes, handoff, &packet, held);
+        if self.endpoint.cookie_opens() != cookies_before {
+            self.on_cookie_open_cold(bytes, result.is_err(), false);
+        }
+        result
     }
     fn take_handoffs(&mut self, limit: usize) -> (usize, bool) {
         let Some(inlet) = self.inlet.take() else {
@@ -3066,16 +4123,18 @@ impl<P: PacketIo> Network<P> {
         self.counters.handoffs_received += taken as u64;
         (taken, taken == limit)
     }
-    fn hand_off(&mut self, owner: usize, packet: &[u8], handoff: flows::Handoff) {
+    fn hand_off(&mut self, owner: usize, packet: &[u8], handoff: flows::Handoff) -> bool {
         let flows = self.flows.as_ref().expect("a member of shared flows");
         if flows.hand_off(owner, packet, handoff) {
             self.counters.handed_off += 1;
+            true
         } else {
             self.counters.handoffs_dropped += 1;
             self.drop_ip(DropReason::CpuBacklog, packet);
+            false
         }
     }
-    fn hand_off_frame(&mut self, owner: usize, frame: RxFrame, handoff: flows::Handoff) {
+    fn hand_off_frame(&mut self, owner: usize, frame: RxFrame, handoff: flows::Handoff) -> bool {
         let flows = self.flows.as_ref().expect("a member of shared flows");
         #[cfg(debug_assertions)]
         let device = !frame.is_heap();
@@ -3086,10 +4145,12 @@ impl<P: PacketIo> Network<P> {
                 {
                     self.frames_handed_out += usize::from(device);
                 }
+                true
             }
             Err(frame) => {
                 self.counters.handoffs_dropped += 1;
                 self.drop_ip(DropReason::CpuBacklog, &frame);
+                false
             }
         }
     }
@@ -3128,42 +4189,118 @@ impl<P: PacketIo> Network<P> {
     ) {
         let mut fragment = false;
         let mut syn = None;
+        let mut ack = None;
+        let mut rst = None;
         if self.inlet.is_some()
             && let Some(flows) = &self.flows
         {
             let key = flows::key(frame);
             fragment = matches!(key, flows::Key::Fragment { .. });
-            let route = flows.elsewhere(key);
-            if let Some(owner) = route.to {
-                let handoff = flows::Handoff {
-                    timestamps: packet.timestamps,
-                    tcp_segment_size: packet.tcp_segment_size,
-                    fragment,
-                    reassembled: None,
-                    syn: matches!(key, flows::Key::Flow { syn: true, .. }),
-                    held: route.held,
-                };
-                match arrival.take() {
-                    Some(mut moved) => {
-                        moved.advance(frame.as_ptr() as usize - moved.as_ptr() as usize);
-                        moved.truncate(frame.len());
-                        self.hand_off_frame(owner, moved, handoff);
+            let link = self.ingress.link();
+            let route = flows.route_for_handoff_with_local(key, |local, remote| {
+                let tuple = scoped_tuple(Tuple { local: local.into(), remote: remote.into() }, link);
+                self.endpoint.scoped_connection_id(tuple).is_some()
+            });
+            let route_held = match route {
+                flows::IngressRoute::HandOff { target: owner, held, pending, cookie_hops } => {
+                    let handoff = flows::Handoff {
+                        timestamps: packet.timestamps,
+                        tcp_segment_size: packet.tcp_segment_size,
+                        fragment,
+                        reassembled: None,
+                        syn: matches!(key, flows::Key::Flow { syn: true, .. }),
+                        ack: matches!(key, flows::Key::Flow { ack: true, .. }),
+                        rst: matches!(key, flows::Key::Flow { rst: true, .. }),
+                        held,
+                        redirected: pending,
+                        pending_cookie: pending,
+                        cookie_hops,
+                    };
+                    let handed = match arrival.take() {
+                        Some(mut moved) => {
+                            moved.advance(frame.as_ptr() as usize - moved.as_ptr() as usize);
+                            moved.truncate(frame.len());
+                            self.hand_off_frame(owner, moved, handoff)
+                        }
+                        None => self.hand_off(owner, frame, handoff),
+                    };
+                    if !handed
+                        && pending
+                        && let flows::Key::Flow { local, remote, .. } = key
+                    {
+                        self.flows.as_ref().unwrap().release_pending_cookie_for(local, remote, owner);
                     }
-                    None => self.hand_off(owner, frame, handoff),
+                    return;
                 }
-                return;
-            }
-            if let flows::Key::Flow { local, remote, syn: true } = key {
-                syn = Some((local, remote, route.held));
+                flows::IngressRoute::Drop => {
+                    self.counters.handoffs_dropped += 1;
+                    self.drop_ip(DropReason::CpuBacklog, frame);
+                    return;
+                }
+                flows::IngressRoute::Local { held } => held,
+            };
+            if let flows::Key::Flow { local, remote, syn: true, .. } = key {
+                syn = Some((local, remote, route_held));
+            } else if let flows::Key::Flow { local, remote, ack: true, .. } = key {
+                if !route_held {
+                    ack = Some((local, remote));
+                }
+            } else if let flows::Key::Flow { local, remote, rst: true, .. } = key
+                && !route_held
+            {
+                rst = Some((local, remote));
             }
         }
-        let result = match syn {
-            Some((local, remote, held)) => self.take_syn(
-                Syn { local, remote, held, packet: *packet, reassembled: None },
+        let result = if let Some((local, remote, held)) = syn {
+            self.take_syn(
+                Syn {
+                    local,
+                    remote,
+                    held,
+                    redirected: false,
+                    from_pending: false,
+                    cookie_hops: 0,
+                    packet: *packet,
+                    reassembled: None,
+                },
                 frame,
                 |network| network.input(frame, packet, false, arrival),
-            ),
-            None => self.input(frame, packet, fragment, arrival),
+            )
+        } else if let Some((local, remote)) = ack
+            && self.flows.as_ref().is_some_and(|f| f.has_cookie_listeners())
+            && self.try_hand_off_unmatched_cookie_segment(
+                local,
+                remote,
+                true,
+                false,
+                packet,
+                None,
+                frame,
+                Some(arrival),
+            )
+        {
+            Ok(())
+        } else if let Some((local, remote)) = rst
+            && self.flows.as_ref().is_some_and(|f| f.has_cookie_listeners())
+            && self.try_hand_off_unmatched_cookie_segment(
+                local,
+                remote,
+                false,
+                true,
+                packet,
+                None,
+                frame,
+                Some(arrival),
+            )
+        {
+            Ok(())
+        } else {
+            let cookies_before = self.endpoint.cookie_opens();
+            let res = self.input(frame, packet, fragment, arrival);
+            if self.endpoint.cookie_opens() != cookies_before {
+                self.on_cookie_open_cold(frame, res.is_err(), false);
+            }
+            res
         };
         if let Err(error) = result {
             self.input_failed(&error, frame);
@@ -3401,7 +4538,7 @@ impl<P: PacketIo> Network<P> {
                 bytes[..len].copy_from_slice(datagram);
             }
         }
-        self.retained.push_back(RetainedInput {
+        let item = RetainedInput {
             bytes,
             len,
             frame,
@@ -3409,7 +4546,11 @@ impl<P: PacketIo> Network<P> {
             envelope: processed.map(|p| p.envelope()),
             icmp,
             metadata,
-        });
+        };
+        if let Some(returned) = self.retained.push(owner, item) {
+            self.receive_free.push(returned.bytes);
+            return Err(Error::Capacity);
+        }
         Ok(())
     }
     fn transmit_slot(
@@ -3650,15 +4791,33 @@ impl<P: PacketIo> Network<P> {
                 Err(
                     ntcp_host::Error::Capacity
                     | ntcp_host::Error::Allocation
-                    | ntcp_host::Error::Path(path::Error::Capacity),
+                    | ntcp_host::Error::Path(path::Error::Capacity | path::Error::Allocation),
                 ) => {
                     report.tx_blocked = true;
                     return Ok(None);
                 }
                 Err(ntcp_host::Error::Obsolete) => {
+                    let stateless = pending.owner.is_none();
                     self.endpoint.reject_unsubmitted(pending.attempt)?;
                     slot.pending = None;
+                    if stateless {
+                        let _ = self.host.collect(&self.endpoint);
+                    }
                     report.more_work = true;
+                    return Ok(None);
+                }
+                Err(error)
+                    if pending.owner.is_none()
+                        && let Some(reason) = stateless_unroutable_drop_reason(&error) =>
+                {
+                    self.endpoint.discard_unsubmitted(
+                        self.now,
+                        pending.attempt,
+                        None,
+                        reason,
+                    )?;
+                    slot.pending = None;
+                    let _ = self.host.collect(&self.endpoint);
                     return Ok(None);
                 }
                 Err(error) => return Err(error.into()),
@@ -3689,6 +4848,7 @@ impl<P: PacketIo> Network<P> {
                 // be allocated: the attempt is withdrawn unsubmitted,
                 // retried on TCP's own clock.
                 Err(ntcp_host::Error::Capacity | ntcp_host::Error::Allocation) => {
+                    let stateless = pending.owner.is_none();
                     self.endpoint.discard_unsubmitted(
                         self.now,
                         pending.attempt,
@@ -3696,6 +4856,23 @@ impl<P: PacketIo> Network<P> {
                         DropReason::NeighQueueFull,
                     )?;
                     slot.pending = None;
+                    if stateless {
+                        let _ = self.host.collect(&self.endpoint);
+                    }
+                    return Ok(None);
+                }
+                Err(error)
+                    if pending.owner.is_none()
+                        && let Some(reason) = stateless_unroutable_drop_reason(&error) =>
+                {
+                    self.endpoint.discard_unsubmitted(
+                        self.now,
+                        pending.attempt,
+                        None,
+                        reason,
+                    )?;
+                    slot.pending = None;
+                    let _ = self.host.collect(&self.endpoint);
                     return Ok(None);
                 }
                 Err(error) => return Err(error.into()),
@@ -3760,12 +4937,20 @@ impl<P: PacketIo> Network<P> {
                 })));
             }
             Ok(Submission::Cancelled) => {
+                let stateless = pending.owner.is_none();
                 slot.pending = None;
+                if stateless {
+                    let _ = self.host.collect(&self.endpoint);
+                }
             }
             Err(refused) if refused.error == ntcp_host::Error::Obsolete => {
+                let stateless = pending.owner.is_none();
                 self.host.cancel_submission(refused.ticket);
                 self.endpoint.reject_unsubmitted(pending.attempt)?;
                 slot.pending = None;
+                if stateless {
+                    let _ = self.host.collect(&self.endpoint);
+                }
                 report.more_work = true;
             }
             Err(refused) => {
@@ -3787,10 +4972,12 @@ impl<P: PacketIo> Network<P> {
         debug_assert!(slot.pending.is_some());
         if let Some(pending) = slot.pending.take() {
             note_submitted(report, &mut self.tcp_delta, &mut self.tx_submitted);
-            if let Some(owner) = pending.owner
-                && pending.data
-            {
-                self.mark_in_device(owner);
+            if let Some(owner) = pending.owner {
+                if pending.data {
+                    self.mark_in_device(owner);
+                }
+            } else {
+                let _ = self.host.collect(&self.endpoint);
             }
         }
     }
@@ -3937,6 +5124,65 @@ impl<P: PacketIo> Network<P> {
         }
         self.maintain_pass()
     }
+    pub(crate) fn cancel_listener_tx(&mut self, core: ntcp::ListenerId) -> Result<()> {
+        if self.tx_pending == 0 && self.tx_held == 0 {
+            return Ok(());
+        }
+        let mut cancelled = false;
+        let mut next = 0;
+        while let Some(frame) = next_live(&self.tx_frames, next) {
+            next = frame + 1;
+            let matches = self.tx[frame].pending.as_ref().is_some_and(|p| match p.owner {
+                None => self.endpoint.transmit_attempt_listener(p.attempt) == Some(core),
+                Some(child) => self.endpoint.connection_listener(child) == Some(core),
+            });
+            if matches {
+                let pending = self.tx[frame].pending.take().unwrap();
+                vacate(&mut self.tx_frames, frame);
+                if pending.held {
+                    self.tx_held -= 1;
+                } else {
+                    self.tx_pending -= 1;
+                }
+                if let Some(ticket) = pending.ticket {
+                    self.host.cancel_submission(ticket);
+                }
+                if let Some(child) = pending.owner {
+                    let attempt = match pending.group {
+                        None => Some(pending.attempt),
+                        Some(group) => {
+                            self.endpoint.reject_unsubmitted_group(group)?;
+                            match self.endpoint.poll_transmit_attempt(
+                                self.now,
+                                &mut self.tx[frame].bytes,
+                                1,
+                                Some(child),
+                            ) {
+                                Ok((_, attempt)) => attempt,
+                                Err(EndpointError::ReservationMtuTooSmall) => None,
+                                Err(e) => return Err(e.into()),
+                            }
+                        }
+                    };
+                    if let Some(attempt) = attempt {
+                        self.endpoint.discard_unsubmitted(
+                            self.now,
+                            attempt,
+                            None,
+                            DropReason::SocketClose,
+                        )?;
+                    }
+                } else {
+                    let _ = self.endpoint.abandon_transmit(pending.attempt);
+                }
+                cancelled = true;
+            }
+        }
+        if cancelled {
+            let _ = self.host.collect(&self.endpoint);
+        }
+        Ok(())
+    }
     #[inline(never)]
     fn maintain_pass(&mut self) -> Result<()> {
         let connections = self.connections.len();
@@ -3949,20 +5195,37 @@ impl<P: PacketIo> Network<P> {
                 let Some(listener) = self.listeners[index].value.as_ref() else {
                     continue;
                 };
-                let (core, port) = (listener.core, listener.port);
-                match self.endpoint.close_listener(core) {
-                    Ok(()) => {
-                        self.listener_map.remove(&core);
-                        self.listeners[index].value = None;
-                        vacate(&mut self.live_listeners, index);
-                        give_back(&mut self.free_listeners, &self.listeners, index);
-                        self.ports.give(port, Binding::Bound);
-                        if let Some(flows) = &mut self.flows {
-                            flows.unlisten(port);
+                let (core, port, core_closed, flows_registered) = (
+                    listener.core,
+                    listener.port,
+                    listener.core_closed,
+                    listener.flows_registered,
+                );
+                let closed = if core_closed {
+                    true
+                } else {
+                    self.cancel_listener_tx(core)?;
+                    match self.endpoint.close_listener(core) {
+                        Ok(()) => {
+                            self.listeners[index].value.as_mut().unwrap().core_closed = true;
+                            let _ = self.host.collect(&self.endpoint);
+                            true
                         }
+                        Err(EndpointError::OutputReserved) => false,
+                        Err(e) => return Err(e.into()),
                     }
-                    Err(EndpointError::OutputReserved) => self.maintain.push(connections + index),
-                    Err(e) => return Err(e.into()),
+                };
+                if closed {
+                    self.listener_map.remove(&core);
+                    self.listeners[index].value = None;
+                    vacate(&mut self.live_listeners, index);
+                    give_back(&mut self.free_listeners, &self.listeners, index);
+                    self.ports.give(port, Binding::Bound);
+                    if flows_registered && let Some(flows) = &mut self.flows {
+                        flows.unlisten(port);
+                    }
+                } else {
+                    self.maintain.push(connections + index);
                 }
                 continue;
             }
@@ -4096,15 +5359,16 @@ impl<P: PacketIo> Network<P> {
                 {
                     let (_, held) = entry.take().unwrap();
                     self.holding -= 1;
-                    let flows = self.flows.as_ref().unwrap();
-                    let (local, remote) = flows.tuple(held);
-                    let tuple = scoped_tuple(
-                        Tuple { local: local.into(), remote: remote.into() },
+                    Self::reclaimed_flow_in(
+                        &self.endpoint,
+                        self.flows.as_ref().unwrap(),
+                        &mut self.time_wait_flows,
+                        &mut self.held_flows,
+                        &mut self.holding,
                         self.ingress.link(),
+                        self.now,
+                        held,
                     );
-                    if !self.time_wait_flows.reclaimed(&self.endpoint, self.now, tuple, held) {
-                        flows.release(held);
-                    }
                 }
                 if let Some(index) = self.core_slots.forget(core, &self.live_connections, &self.connections) {
                     let c = self.connections[index].value.take().unwrap();

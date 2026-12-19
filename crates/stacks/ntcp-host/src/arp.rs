@@ -51,6 +51,8 @@ pub trait Ipv4NeighborTable: Any + Send {
     }
     fn generation(&self) -> Option<u64> { None }
     fn connected(&self, _link: LinkId, _address: Ipv4Addr) -> Option<[u8; 6]> { None }
+    fn has_held_where(&self, _filter: &dyn Fn(&NeighborHold) -> bool) -> bool { false }
+    fn cancel_held_where(&mut self, _filter: &dyn Fn(&NeighborHold) -> bool) -> usize { 0 }
 }
 
 pub(crate) struct Ipv4Neighbors {
@@ -112,6 +114,23 @@ impl Ipv4Backend {
     }
     pub(crate) fn own_confirm_after(&self, link: LinkId, address: Ipv4Addr) -> Option<Instant> {
         self.installed.is_none().then(|| self.own.cache.connected_confirm_after(link, address).map(|(_, a)| a)).flatten()
+    }
+    pub(crate) fn has_held_where(&self, filter: &dyn Fn(&NeighborHold) -> bool) -> bool {
+        match &self.installed {
+            Some(table) => table.has_held_where(filter),
+            None => self.own.cache.has_held_where(filter),
+        }
+    }
+    pub(crate) fn cancel_held_where(&mut self, filter: &dyn Fn(&NeighborHold) -> bool) -> usize {
+        if let Some(table) = &mut self.installed {
+            table.cancel_held_where(filter)
+        } else {
+            let removed = self.own.cache.cancel_held_where(filter);
+            if removed != 0 {
+                self.next.set(None);
+            }
+            removed
+        }
     }
     pub(crate) fn confirm(
         &mut self,
@@ -217,4 +236,6 @@ impl Ipv4NeighborTable for Ipv4Neighbors {
     fn entry(&self, link: LinkId, address: Ipv4Addr) -> Option<(ArpState, Option<[u8; 6]>)> { self.cache.entry(link, address) }
     fn generation(&self) -> Option<u64> { Some(self.cache.neighbor_generation()) }
     fn connected(&self, link: LinkId, address: Ipv4Addr) -> Option<[u8; 6]> { self.cache.connected(link, address) }
+    fn has_held_where(&self, filter: &dyn Fn(&NeighborHold) -> bool) -> bool { self.cache.has_held_where(filter) }
+    fn cancel_held_where(&mut self, filter: &dyn Fn(&NeighborHold) -> bool) -> usize { self.cache.cancel_held_where(filter) }
 }

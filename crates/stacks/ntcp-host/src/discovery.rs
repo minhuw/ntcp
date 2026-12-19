@@ -202,6 +202,9 @@ impl Host {
             IpAddr::V6(nh) => self.neighbor_hop(context.link, nh, now, held),
             IpAddr::V4(nh) => self.ipv4_hop(context.link, nh, now, held),
         }?;
+        if matches!(hop, NeighborHop::Held) {
+            self.has_transport_neighbor_holds = true;
+        }
         if let (Some(index), NeighborHop::Resolved(mac)) = (binding, hop)
             && self.connected_neighbor(context.link, next_hop.address()) == Some(mac)
             && let Some(generation) = self.neighbor_generation(next_hop.address())
@@ -282,12 +285,29 @@ impl Host {
                 (h.0, ok)
             }
         };
+        self.has_transport_neighbor_holds = self.has_any_transport_neighbor_holds();
         let HeldOutput::Transport { owner, attempt } = held else { return None };
         Some(if resolved {
             NeighborWake::Retry { owner, attempt }
         } else {
             NeighborWake::Unreachable { owner, attempt, advice: Advice::NetworkError(ntcp::NetworkError::SoftUnreachable) }
         })
+    }
+
+    fn has_any_transport_neighbor_holds(&self) -> bool {
+        let is_tx = |h: &HeldOutput| matches!(h, HeldOutput::Transport { .. });
+        self.neighbors.has_held_where(is_tx)
+            || self.ipv4_neighbors.has_held_where(&|h| is_tx(&h.0))
+    }
+
+    pub(crate) fn cancel_abandoned_neighbor_holds(&mut self, endpoint: &ntcp::Endpoint) {
+        let abandoned = |h: &HeldOutput| match *h {
+            HeldOutput::Transport { attempt, .. } => endpoint.transmit_attempt_packet(attempt).is_none(),
+            HeldOutput::Icmp(_) | HeldOutput::Probe(_) => false,
+        };
+        let _ = self.neighbors.cancel_held_where(abandoned);
+        let _ = self.ipv4_neighbors.cancel_held_where(&|h| abandoned(&h.0));
+        self.has_transport_neighbor_holds = self.has_any_transport_neighbor_holds();
     }
 
     pub(crate) fn host_output_neighbor(
@@ -489,5 +509,416 @@ fn apply(paths: &mut PathService, event: NdEvent, report: &mut NeighborReport) {
 fn lost(paths: &mut PathService, link: LinkId, addr: IpAddr, zone: Option<LinkId>, loss: ntcp_path::NeighborLoss, report: &mut NeighborReport) {
     if let Err(e) = ScopedAddress::new(addr, zone).and_then(|n| paths.end_redirects(link, n, loss)) {
         report.first_error.get_or_insert(e.into());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::common::{
+        SECOND, Side, input_plain, make_endpoint, na_frame, nb_host, nd_in, nd_out, nd_recv_caps,
+        plain_v4_recv_caps,
+    };
+    use crate::{IcmpOutputLimits, NeighborLimits, NeighborState};
+    use alloc::vec::Vec;
+    use core::net::SocketAddr;
+    use ntcp::{
+        ActiveOpenOptions, ConnectionConfig, Endpoint, EndpointConfig, ManagedOpenOptions,
+        OutgoingIpv4Options, PmtudConfig, SynCookies, Transmit,
+    };
+    use ntcp_arp::{Arp, Operation};
+    use ntcp_icmp::NeighborAdvertisement;
+
+    const OWN_MAC: [u8; 6] = [2, 0, 0, 0, 0, 1];
+    const PEER2_MAC: [u8; 6] = [2, 0, 0, 0, 0, 0x22];
+
+    fn cookie_cfg() -> EndpointConfig {
+        EndpointConfig {
+            max_connections: 2,
+            max_listeners: 2,
+            max_control_packets: 4,
+            syn_cookies: SynCookies::Always,
+            connection: ConnectionConfig {
+                mss: 1460,
+                send_capacity: 65536,
+                receive_capacity: 65536,
+                nagle: false,
+                delayed_ack_us: 0,
+                timestamps: true,
+                pmtud: Some(PmtudConfig::new(1500)),
+                ..ConnectionConfig::default()
+            },
+            ..EndpointConfig::default()
+        }
+    }
+
+    fn open_opts(cfg: &EndpointConfig) -> ManagedOpenOptions {
+        ManagedOpenOptions {
+            transport: ActiveOpenOptions::from(&cfg.connection),
+            dscp: 0,
+            ipv4_options: OutgoingIpv4Options::default(),
+            registration: None,
+            receive_authority: None,
+        }
+    }
+
+    fn poll_reserved(ep: &mut Endpoint, now: u64) -> Option<(TransmitAttempt, Transmit)> {
+        let mut tcp = [0u8; 2048];
+        let (poll, att) = ep.poll_reserved_transmit(now, &mut tcp, 32).unwrap();
+        Some((att?, poll.packet?))
+    }
+
+    fn arp_out(h: &mut Host, link: LinkId, now: u64) -> Option<([u8; 6], Arp, NeighborTicket)> {
+        let mut out = [0; 64];
+        let tx = h.neighbor_output(link, now, &mut out).unwrap()?;
+        assert_eq!((tx.ethertype, tx.len), (ntcp_ethernet::ETHERTYPE_ARP, ntcp_arp::ARP_LEN));
+        Some((tx.destination, ntcp_arp::parse(&out[..tx.len]).unwrap(), tx.ticket))
+    }
+
+    fn arp_body(arp: Arp) -> [u8; 28] {
+        let mut out = [0; 28];
+        ntcp_arp::encode(&mut out, &arp).unwrap();
+        out
+    }
+
+    fn syn_frame_v6(src: SocketAddr, dst: SocketAddr, seq: u32) -> Vec<u8> {
+        let ip = IpMetadata { source: src.ip(), destination: dst.ip() };
+        let header = ntcp::wire::Header {
+            source_port: src.port(),
+            destination_port: dst.port(),
+            sequence: seq,
+            acknowledgment: 0,
+            flags: ntcp::wire::SYN,
+            ae: false,
+            window: 65535,
+            urgent_pointer: 0,
+        };
+        let mss_opt = [2u8, 4, (1440u16 >> 8) as u8, (1440u16 & 0xff) as u8];
+        let mut tcp = [0u8; 64];
+        let tcp_len = ntcp::wire::encode(ip, header, &mss_opt, &[], &mut tcp).unwrap();
+        let mut pkt = alloc::vec![0u8; ntcp_ip6::IPV6_HEADER + tcp_len];
+        pkt[ntcp_ip6::IPV6_HEADER..].copy_from_slice(&tcp[..tcp_len]);
+        let ip_len = ntcp_ip6::encode_datagram(
+            &mut pkt,
+            ntcp_ip6::Header { ip, hop_limit: 64, dscp: 0, ecn: 0, flow_label: 0 },
+            ntcp_ip::PROTOCOL_TCP,
+            tcp_len,
+        )
+        .unwrap();
+        pkt.truncate(ip_len);
+        pkt
+    }
+
+    fn syn_frame_v4(src: SocketAddr, dst: SocketAddr, seq: u32) -> Vec<u8> {
+        let ip = IpMetadata { source: src.ip(), destination: dst.ip() };
+        let header = ntcp::wire::Header {
+            source_port: src.port(),
+            destination_port: dst.port(),
+            sequence: seq,
+            acknowledgment: 0,
+            flags: ntcp::wire::SYN,
+            ae: false,
+            window: 65535,
+            urgent_pointer: 0,
+        };
+        let mss_opt = [2u8, 4, (1460u16 >> 8) as u8, (1460u16 & 0xff) as u8];
+        let mut tcp = [0u8; 64];
+        let tcp_len = ntcp::wire::encode(ip, header, &mss_opt, &[], &mut tcp).unwrap();
+        let mut pkt = alloc::vec![0u8; ntcp_ip::IPV4_HEADER + tcp_len];
+        pkt[ntcp_ip::IPV4_HEADER..].copy_from_slice(&tcp[..tcp_len]);
+        let ip_len = ntcp_ip::encode_datagram(
+            &mut pkt,
+            ntcp_ip::Header {
+                ip,
+                hop_limit: 64,
+                dscp: 0,
+                ecn: 0,
+                ipv4_options: Default::default(),
+            },
+            ntcp_ip::PROTOCOL_TCP,
+            tcp_len,
+            0,
+        )
+        .unwrap();
+        pkt.truncate(ip_len);
+        pkt
+    }
+
+    fn on_link_v6_side(
+        local: SocketAddr,
+        nlim: NeighborLimits,
+        cfg: &EndpointConfig,
+    ) -> Side {
+        let mut h = nb_host(
+            824,
+            cfg,
+            1,
+            nlim,
+            NeighborLimits::default(),
+            false,
+            IcmpOutputLimits::default(),
+        );
+        let ctx = h
+            .register_neighbor_port(
+                InterfaceKey(1),
+                1500,
+                nd_recv_caps(65575),
+                NdPort { dad_transmits: 0, ..NdPort::new(OWN_MAC) },
+            )
+            .unwrap();
+        let IpAddr::V6(v6_local) = local.ip() else { unreachable!() };
+        h.add_neighbor_address(ctx.link(), v6_local).unwrap();
+        h.add_route(ntcp_path::Route {
+            destination: ntcp_path::IpPrefix::new("2001:db8::".parse().unwrap(), 64).unwrap(),
+            source: None,
+            dscp: None,
+            link: ctx.link(),
+            next_hop: ntcp_path::NextHop::OnLink,
+            metric: 0,
+        })
+        .unwrap();
+        let mut ep = make_endpoint(cfg.clone(), 824, local.ip());
+        h.attach(&mut ep).unwrap();
+        ep.enable_output_reservations_with_capacity(2).unwrap();
+        (h, ep, ctx)
+    }
+
+    fn on_link_v4_side(
+        local: SocketAddr,
+        v4_nlim: NeighborLimits,
+        cfg: &EndpointConfig,
+    ) -> Side {
+        let mut h = nb_host(
+            825,
+            cfg,
+            1,
+            NeighborLimits::default(),
+            v4_nlim,
+            false,
+            IcmpOutputLimits::default(),
+        );
+        let ctx = h
+            .register_neighbor_port(
+                InterfaceKey(1),
+                1500,
+                plain_v4_recv_caps(),
+                NdPort::new(OWN_MAC),
+            )
+            .unwrap();
+        let IpAddr::V4(v4_local) = local.ip() else { unreachable!() };
+        h.add_neighbor_address(ctx.link(), v4_local).unwrap();
+        h.add_route(ntcp_path::Route {
+            destination: ntcp_path::IpPrefix::new("192.0.2.0".parse().unwrap(), 24).unwrap(),
+            source: None,
+            dscp: None,
+            link: ctx.link(),
+            next_hop: ntcp_path::NextHop::OnLink,
+            metric: 0,
+        })
+        .unwrap();
+        let mut ep = make_endpoint(cfg.clone(), 825, local.ip());
+        h.attach(&mut ep).unwrap();
+        ep.enable_output_reservations_with_capacity(2).unwrap();
+        (h, ep, ctx)
+    }
+
+    #[test]
+    fn abandoned_stateless_synack_clears_ipv6_nd_hold_and_capacity() {
+        let cfg = cookie_cfg();
+        let local: SocketAddr = "[2001:db8::1]:80".parse().unwrap();
+        let peer1: SocketAddr = "[2001:db8::10]:40001".parse().unwrap();
+        let peer2: SocketAddr = "[2001:db8::20]:40002".parse().unwrap();
+        let (IpAddr::V6(local6), IpAddr::V6(peer1_6), IpAddr::V6(peer2_6)) =
+            (local.ip(), peer1.ip(), peer2.ip())
+        else {
+            unreachable!()
+        };
+
+        // Tiny neighbor capacity (1 entry, 1 held output) so a leaked hold would starve peer2.
+        let nlim = NeighborLimits { entries: 1, pending_packets: 1, addresses: 1, answers: 1 };
+        let mut side = on_link_v6_side(local, nlim, &cfg);
+        let link = side.2.link();
+        let listener = side.1.listen(local, 2).unwrap();
+
+        // Peer 1 SYN triggers a stateless cookie SYN-ACK held on IPv6 ND.
+        input_plain(&mut side, 10, &syn_frame_v6(peer1, local, 1000)).unwrap();
+        let (att1, pkt1) = poll_reserved(&mut side.1, 10).unwrap();
+        assert!(pkt1.connection.is_none());
+        let ctx1 = side.0.egress_context(&mut side.1, att1).unwrap();
+        assert_eq!(side.0.resolve_neighbor(ctx1, Owner::Stateless, 10), Ok(NeighborHop::Held));
+        assert_eq!(side.0.neighbor(link, peer1_6).map(|n| n.0), Some(NeighborState::Incomplete));
+        assert!(side.0.has_transport_neighbor_holds);
+
+        // Listener closes: stateless SYN-ACK attempt is abandoned and host.collect runs.
+        assert!(side.1.abandon_transmit(att1).unwrap());
+        side.1.close_listener(listener).unwrap();
+        side.0.collect(&side.1).unwrap();
+
+        // Zero post-close NSes, zero stale Unreachable events, zero pending deadlines, O(1) collect flag reset.
+        assert_eq!(side.0.neighbor(link, peer1_6), None);
+        assert_eq!(side.0.lease_count(), 0);
+        assert!(!side.0.has_transport_neighbor_holds);
+        assert_eq!(side.0.next_neighbor_deadline(), None);
+        for step in 0..=5 {
+            let t = 10 + step * SECOND;
+            assert!(nd_out(&mut side.0, link, t).is_none(), "unexpected post-close NS at step {step}");
+        }
+        let report = side.0.service_neighbors(10 + 10 * SECOND);
+        assert_eq!((report.assigned, report.duplicates, report.first_error), (0, 0, None));
+        assert_eq!(side.0.neighbor_wake(), None);
+
+        // New listener & peer 2 immediately resolve under the 1-entry / 1-held limit.
+        let _listener2 = side.1.listen(local, 2).unwrap();
+        let now = 20 * SECOND;
+        input_plain(&mut side, now, &syn_frame_v6(peer2, local, 2000)).unwrap();
+        let (att2, pkt2) = poll_reserved(&mut side.1, now).unwrap();
+        assert!(pkt2.connection.is_none());
+        let ctx2 = side.0.egress_context(&mut side.1, att2).unwrap();
+        assert_eq!(side.0.resolve_neighbor(ctx2, Owner::Stateless, now), Ok(NeighborHop::Held));
+        let (_, _, _, tok) = nd_out(&mut side.0, link, now).unwrap();
+        side.0.complete_neighbor_output(tok, BackendOutcome::Submitted, now).unwrap();
+        nd_in(
+            &mut side.0,
+            link,
+            now + 10,
+            &na_frame(
+                peer2_6,
+                local6,
+                NeighborAdvertisement {
+                    router: false,
+                    solicited: true,
+                    override_: true,
+                    target: peer2_6,
+                    target_link_layer: Some(PEER2_MAC),
+                },
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            side.0.neighbor_wake(),
+            Some(NeighborWake::Retry { owner: Owner::Stateless, attempt: att2 })
+        );
+        assert!(!side.0.has_transport_neighbor_holds);
+        assert_eq!(
+            side.0.resolve_neighbor(ctx2, Owner::Stateless, now + 20),
+            Ok(NeighborHop::Resolved(PEER2_MAC))
+        );
+    }
+
+    #[test]
+    fn abandoned_stateless_synack_clears_ipv4_arp_hold_and_capacity() {
+        let cfg = cookie_cfg();
+        let local: SocketAddr = "192.0.2.1:80".parse().unwrap();
+        let peer1: SocketAddr = "192.0.2.10:40001".parse().unwrap();
+        let peer2: SocketAddr = "192.0.2.20:40002".parse().unwrap();
+        let (IpAddr::V4(local4), IpAddr::V4(peer1_4), IpAddr::V4(peer2_4)) =
+            (local.ip(), peer1.ip(), peer2.ip())
+        else {
+            unreachable!()
+        };
+
+        let nlim = NeighborLimits { entries: 1, pending_packets: 1, addresses: 1, answers: 1 };
+        let mut side = on_link_v4_side(local, nlim, &cfg);
+        let link = side.2.link();
+        let listener = side.1.listen(local, 2).unwrap();
+
+        input_plain(&mut side, 10, &syn_frame_v4(peer1, local, 1000)).unwrap();
+        let (att1, pkt1) = poll_reserved(&mut side.1, 10).unwrap();
+        assert!(pkt1.connection.is_none());
+        let ctx1 = side.0.egress_context(&mut side.1, att1).unwrap();
+        assert_eq!(side.0.resolve_neighbor(ctx1, Owner::Stateless, 10), Ok(NeighborHop::Held));
+        assert_eq!(side.0.ipv4_neighbor(link, peer1_4), Some((ArpState::Incomplete, None)));
+
+        assert!(side.1.abandon_transmit(att1).unwrap());
+        side.1.close_listener(listener).unwrap();
+        side.0.collect(&side.1).unwrap();
+
+        assert_eq!(side.0.ipv4_neighbor(link, peer1_4), None);
+        assert!(!side.0.has_transport_neighbor_holds);
+        assert_eq!(side.0.next_neighbor_deadline(), None);
+        for step in 0..=5 {
+            assert!(arp_out(&mut side.0, link, 10 + step * SECOND).is_none());
+        }
+        side.0.service_neighbors(10 + 10 * SECOND);
+        assert_eq!(side.0.arp_counters().resolution_failures, 0);
+        assert_eq!(side.0.arp_counters().requests_sent, 0);
+        assert_eq!(side.0.neighbor_wake(), None);
+
+        // Peer 2 immediately resolves under 1-entry / 1-held ARP capacity.
+        let _listener2 = side.1.listen(local, 2).unwrap();
+        let now = 20 * SECOND;
+        input_plain(&mut side, now, &syn_frame_v4(peer2, local, 2000)).unwrap();
+        let (att2, _) = poll_reserved(&mut side.1, now).unwrap();
+        let ctx2 = side.0.egress_context(&mut side.1, att2).unwrap();
+        assert_eq!(side.0.resolve_neighbor(ctx2, Owner::Stateless, now), Ok(NeighborHop::Held));
+        let (_, _, tok) = arp_out(&mut side.0, link, now).unwrap();
+        side.0.complete_neighbor_output(tok, BackendOutcome::Submitted, now).unwrap();
+        let reply = arp_body(Arp {
+            operation: Operation::Reply,
+            sender_mac: PEER2_MAC,
+            sender_ip: peer2_4,
+            target_mac: OWN_MAC,
+            target_ip: local4,
+        });
+        side.0.receive_arp(side.2, now + 10, &reply).unwrap();
+        assert_eq!(
+            side.0.neighbor_wake(),
+            Some(NeighborWake::Retry { owner: Owner::Stateless, attempt: att2 })
+        );
+        assert_eq!(
+            side.0.resolve_neighbor(ctx2, Owner::Stateless, now + 20),
+            Ok(NeighborHop::Resolved(PEER2_MAC))
+        );
+    }
+
+    #[test]
+    fn abandoned_connected_attempt_cleans_hold_without_reclaim_and_shared_entry_survives() {
+        let cfg = cookie_cfg();
+        let local: SocketAddr = "[2001:db8::1]:80".parse().unwrap();
+        let peer: SocketAddr = "[2001:db8::10]:40001".parse().unwrap();
+        let IpAddr::V6(peer6) = peer.ip() else { unreachable!() };
+
+        // Shared Incomplete entry: stateless SYN-ACK + live TCP SYN for the same peer.
+        let nlim = NeighborLimits { entries: 1, pending_packets: 2, addresses: 1, answers: 1 };
+        let mut side = on_link_v6_side(local, nlim, &cfg);
+        let link = side.2.link();
+        let listener = side.1.listen(local, 2).unwrap();
+
+        input_plain(&mut side, 10, &syn_frame_v6(peer, local, 1000)).unwrap();
+        let (att_s, _) = poll_reserved(&mut side.1, 10).unwrap();
+        let ctx_s = side.0.egress_context(&mut side.1, att_s).unwrap();
+        assert_eq!(side.0.resolve_neighbor(ctx_s, Owner::Stateless, 10), Ok(NeighborHop::Held));
+
+        let cid = side
+            .1
+            .connect_with_path_provider(
+                10,
+                SocketAddr::new(local.ip(), 50000),
+                peer,
+                open_opts(&cfg),
+                &mut side.0,
+            )
+            .unwrap();
+        let (att_c, _) = poll_reserved(&mut side.1, 10).unwrap();
+        let ctx_c = side.0.egress_context(&mut side.1, att_c).unwrap();
+        assert_eq!(side.0.resolve_neighbor(ctx_c, Owner::Tcp(cid), 10), Ok(NeighborHop::Held));
+
+        // Abandon stateless SYN-ACK only: Incomplete entry stays alive for live TCP SYN.
+        assert!(side.1.abandon_transmit(att_s).unwrap());
+        side.1.close_listener(listener).unwrap();
+        side.0.collect(&side.1).unwrap();
+        assert_eq!(side.0.neighbor(link, peer6).map(|n| n.0), Some(NeighborState::Incomplete));
+        assert!(side.0.has_transport_neighbor_holds);
+        assert!(nd_out(&mut side.0, link, 10).is_some());
+
+        // Now abandon connected TCP attempt WITHOUT reclaiming the connection (reclaimed unchanged, lease_count == 0).
+        assert_eq!(side.0.lease_count(), 0);
+        let reclaimed_before = side.1.reclaimed();
+        assert!(side.1.abandon_transmit(att_c).unwrap());
+        assert_eq!(side.1.reclaimed(), reclaimed_before);
+        side.0.collect(&side.1).unwrap();
+        assert_eq!(side.0.neighbor(link, peer6), None);
+        assert!(!side.0.has_transport_neighbor_holds);
+        assert!(nd_out(&mut side.0, link, 10).is_none());
     }
 }

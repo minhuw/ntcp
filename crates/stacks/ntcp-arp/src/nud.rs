@@ -419,6 +419,49 @@ impl<L: Copy + Eq, A: Copy + Eq, T: Copy + PartialEq> NudTable<L, A, T> {
         found
     }
 
+    pub fn has_held(&self) -> bool {
+        !self.holding.as_slice().is_empty()
+    }
+
+    pub fn has_held_where(&self, filter: impl Fn(&T) -> bool) -> bool {
+        self.holding
+            .iter()
+            .any(|slot| self.pending[slot].is_some_and(|p| filter(&p.tag)))
+    }
+
+    /// Release held outputs matching `filter`; if an `Incomplete` neighbor entry
+    /// loses its last held output, remove it so no further solicitations or
+    /// `Unreachable` notifications fire and entry capacity is immediately freed.
+    pub fn cancel_held_where(&mut self, filter: impl Fn(&T) -> bool) -> usize {
+        if self.holding.as_slice().is_empty() {
+            return 0;
+        }
+        let (mut found, mut next) = (0, 0);
+        while let Some(slot) = self.holding.next(next) {
+            next = slot + 1;
+            let Some(p) = self.pending[slot].filter(|p| filter(&p.tag)) else {
+                continue;
+            };
+            self.release_slot(slot);
+            found += 1;
+            let still_held = self
+                .holding
+                .iter()
+                .any(|s| self.pending[s].is_some_and(|q| q.entry == p.entry));
+            if !still_held {
+                let entry_slot = self.occupied.iter().find(|&s| {
+                    self.entries[s]
+                        .is_some_and(|e| e.id == p.entry && e.state == NudState::Incomplete)
+                });
+                if let Some(entry_slot) = entry_slot {
+                    self.set_entry(entry_slot, None);
+                    self.bump_epoch();
+                }
+            }
+        }
+        found
+    }
+
     pub fn next_solicit(&self, link: L, now: u64) -> Option<(usize, NudEntry<L, A>)> {
         for slot in self.occupied.iter() {
             let Some(e) = self.entries[slot].filter(|e| e.link == link) else { continue };
@@ -524,5 +567,61 @@ mod tests {
         assert_eq!(t.pending_at(0), Some((42, Some(None))));
         assert_eq!(t.next_pending(|_| true), Some((0, 42, None)));
         assert_eq!(t.next_wake(|_| true), Some(Wake::Unreachable(42)));
+    }
+
+    #[test]
+    fn cancel_held_where_drops_orphan_incomplete_entry_and_preserves_shared_or_resolved() {
+        let timers = NudTimers {
+            base_reachable: 30_000,
+            retrans: 1_000,
+            delay_first_probe: 5_000,
+            mcast_solicit: 3,
+            ucast_solicit: 3,
+        };
+        // 1. Single held output on Incomplete entry -> cancelling drops both held slot and entry.
+        let mut t = NudTable::<u8, u32, u32>::new(1, 1, timers).unwrap();
+        assert!(!t.has_held());
+        assert_eq!(t.resolve(0, 1, 0, 10, false, || Ok(())), Ok(Resolution::Held));
+        assert!(t.has_held() && t.has_held_where(|&tag| tag == 10));
+        let (slot, entry) = t.next_solicit(0, 0).unwrap();
+        let epoch_before = t.epoch();
+        let gen_before = t.generation();
+        assert_eq!(t.cancel_held_where(|&tag| tag == 10), 1);
+        assert!(!t.has_held());
+        assert!(t.find(0, 1).is_none());
+        assert!(t.next_solicit(0, 0).is_none());
+        assert!(t.next_deadline().is_none());
+        assert_ne!(t.epoch(), epoch_before);
+        assert_eq!(t.generation(), gen_before);
+        // Stale ControlOutcome completion for the removed entry is ignored.
+        assert!(!t.complete_entry(slot, entry.id, entry.sent, ControlOutcome::Submitted, 100));
+        let mut unreach = 0;
+        t.service(10_000, |_| true, |_, _| unreach += 1);
+        assert_eq!(unreach, 0);
+        assert_eq!(t.next_wake(|_| true), None);
+        // Capacity is immediately free for a new peer.
+        assert_eq!(t.resolve(0, 2, 100, 20, false, || Ok(())), Ok(Resolution::Held));
+
+        // 2. Two held outputs on the same Incomplete entry -> cancelling one keeps entry alive.
+        let mut t = NudTable::<u8, u32, u32>::new(1, 2, timers).unwrap();
+        assert_eq!(t.resolve(0, 1, 0, 11, false, || Ok(())), Ok(Resolution::Held));
+        assert_eq!(t.resolve(0, 1, 0, 12, false, || Ok(())), Ok(Resolution::Held));
+        assert_eq!(t.cancel_held_where(|&tag| tag == 11), 1);
+        assert!(t.has_held() && t.find(0, 1).is_some() && t.next_solicit(0, 0).is_some());
+        assert_eq!(t.cancel_held_where(|&tag| tag == 12), 1);
+        assert!(!t.has_held() && t.find(0, 1).is_none() && t.next_solicit(0, 0).is_none());
+
+        // 3. Resolved entry is preserved when its pending wake is cancelled.
+        let mut t = NudTable::<u8, u32, u32>::new(1, 1, timers).unwrap();
+        assert_eq!(t.resolve(0, 1, 0, 30, false, || Ok(())), Ok(Resolution::Held));
+        let s = t.find(0, 1).unwrap();
+        let mut e = t.get(s).unwrap();
+        e.state = NudState::Reachable;
+        e.mac = Some([2, 0, 0, 0, 0, 9]);
+        t.update(s, e);
+        assert_eq!(t.cancel_held_where(|&tag| tag == 30), 1);
+        assert!(!t.has_held());
+        assert_eq!(t.connected(0, 1), Some([2, 0, 0, 0, 0, 9]));
+        assert_eq!(t.next_wake(|_| true), None);
     }
 }

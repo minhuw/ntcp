@@ -479,6 +479,7 @@ fn config(local: IpAddr) -> EndpointConfig {
         ipv4_options_enabled: false,
         error_reports: true,
         reuse_time_wait: false,
+        syn_cookies: ntcp::SynCookies::Off,
         max_time_wait: EndpointConfig::default().max_time_wait,
         timer_wheel: ntcp::TimerWheel::Internet,
         connection: ConnectionConfig {

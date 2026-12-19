@@ -77,7 +77,11 @@ impl NetworkConfig {
     /// Network configuration with Linux TCP defaults (SACK, RACK/TLP, timestamps, CUBIC+HyStart,
     /// PRR, IW10, 200 ms RTO min, adaptive delayed ACK, 60 s TIME-WAIT reuse, and autotuned buffers).
     pub fn new(local_address: IpAddr, mtu: u32) -> Self {
-        let mut tcp = EndpointConfig { reuse_time_wait: true, ..EndpointConfig::default() };
+        let mut tcp = EndpointConfig {
+            reuse_time_wait: true,
+            syn_cookies: ntcp::SynCookies::Overflow,
+            ..EndpointConfig::default()
+        };
         let (header, mss_max) = if local_address.is_ipv4() { (40, 65495) } else { (60, 65515) };
         let c = &mut tcp.connection;
         c.mss = mtu.saturating_sub(header).clamp(1, mss_max) as u16;

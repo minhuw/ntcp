@@ -8908,6 +8908,99 @@ fn shared_output_repair_repeats_normal_sack_across_all_fragments() {
 }
 
 #[test]
+fn syn_cookie_set_window_pins_local_scale_and_advertised_edge() {
+    // Coordination helper for SYN-cookie adoption (Astra P1 #5): pin negotiated local_scale
+    // and advertised SYN-ACK window directly without inflating receive_capacity.
+    let cfg = ConnectionConfig { receive_capacity: 65_535, ..config(65_535, 1000) };
+    let mut cli = Connection::active(tuple(), cfg.clone(), 1000, 0).unwrap();
+    let syn_raw = packet(&mut cli, 0);
+    let syn = wire::parse(ip(tuple()), &syn_raw).unwrap();
+    let mut srv = Connection::passive(reverse(tuple()), cfg.clone(), 5000, 1, &syn).unwrap();
+    assert!(srv.scaling);
+    assert_eq!(srv.local_scale, 0);
+    assert_eq!(srv.buffer_capacities().1, 65_535);
+
+    srv.set_syn_cookie_window(Some(7), 512);
+    assert_eq!(srv.local_scale, 7);
+    assert_eq!(srv.cold.syn_window, 512);
+    assert_eq!(srv.buffer_capacities().1, 65_535, "receive_capacity MUST NOT be inflated");
+    assert_eq!(srv.advertised_edge, srv.receive.next().wrapping_add(512));
+
+    // Scale above RFC 7323 max (14) clamps cleanly to 14.
+    srv.set_syn_cookie_window(Some(20), 1024);
+    assert_eq!(srv.local_scale, 14);
+    assert_eq!(srv.cold.syn_window, 1024);
+    assert_eq!(srv.advertised_edge, srv.receive.next().wrapping_add(1024));
+
+    // When peer did not negotiate window scaling, local_scale stays 0 while syn_window still updates.
+    let noscale_syn_raw = {
+        let mut b = [0u8; 64];
+        let n = wire::encode(
+            ip(tuple()),
+            Header {
+                source_port: tuple().local.port(), destination_port: tuple().remote.port(),
+                sequence: 2000, acknowledgment: 0, flags: SYN, ae: false, window: 32_768, urgent_pointer: 0,
+            },
+            &[], &[], &mut b,
+        ).unwrap();
+        b[..n].to_vec()
+    };
+    let noscale_syn = wire::parse(ip(tuple()), &noscale_syn_raw).unwrap();
+    let mut srv_noscale = Connection::passive(reverse(tuple()), cfg, 6000, 1, &noscale_syn).unwrap();
+    assert!(!srv_noscale.scaling);
+    srv_noscale.set_syn_cookie_window(Some(7), 2048);
+    assert_eq!(srv_noscale.local_scale, 0);
+    assert_eq!(srv_noscale.cold.syn_window, 2048);
+    assert_eq!(srv_noscale.advertised_edge, srv_noscale.receive.next().wrapping_add(2048));
+}
+
+#[test]
+fn syn_cookie_set_rcv_mss_updates_receive_mss_and_delayed_ack_threshold() {
+    // Regression [Astra P2 #8]: cookie SYN-ACK advertising 536 MUST pin reconstructed
+    // child's receive_mss / received_mss / rcvq_space and delayed-ACK 2*RMSS threshold
+    // rather than retaining the provider's 1460 MSS.
+    let cfg = ConnectionConfig {
+        receive_capacity: 65_535,
+        delayed_ack_us: 200_000,
+        adaptive_ack: false,
+        timestamps: false,
+        ..config(65_535, 1460)
+    };
+    let mut cli = Connection::active(tuple(), cfg.clone(), 1000, 0).unwrap();
+    let syn_raw = packet(&mut cli, 0);
+    let syn = wire::parse(ip(tuple()), &syn_raw).unwrap();
+    let mut srv = Connection::passive(reverse(tuple()), cfg, 5000, 1, &syn).unwrap();
+    deliver(&mut srv, &mut cli, 2);
+    deliver(&mut cli, &mut srv, 3);
+    assert_eq!(srv.receive_mss(), 1460);
+
+    // Pin cookie-advertised receive MSS of 536.
+    srv.set_syn_cookie_rcv_mss(536);
+    assert_eq!(srv.receive_mss(), 536);
+    assert_eq!(srv.received_mss.value(srv.receive_mss()), 536);
+    assert_eq!(srv.cold.rcvq_space, srv.receive_capacity.min(10 * 536));
+
+    // A single 1072-byte (= 2 * 536) segment MUST trigger immediate delayed ACK
+    // (whereas 2 * 1460 = 2920 would have withheld the ACK).
+    let nx = srv.receive.next();
+    let ak = srv.snd_nxt;
+    inject(&mut srv, 10, nx, ak, ACK, 65_535, &vec![0x5a; 1072]);
+    assert!(
+        srv.ack_pending,
+        "2*536=1072 bytes MUST trigger immediate ACK after set_syn_cookie_rcv_mss(536)"
+    );
+    packet(&mut srv, 10);
+
+    // Preserves the wire-advertised MSS even when above current receive_mss_offer
+    // (e.g. mid-handshake receive-capability shrink); 0 clamps to 1.
+    srv.set_syn_cookie_rcv_mss(9000);
+    assert_eq!(srv.receive_mss(), 9000);
+    srv.set_syn_cookie_rcv_mss(0);
+    assert_eq!(srv.receive_mss(), 1);
+    assert_eq!(srv.received_mss.value(srv.receive_mss()), 1);
+}
+
+#[test]
 fn gso_packet_limit_matches_prediction_and_segments_cleanly() {
     // Regression [Astra P1 #1]: negotiated MSS=1000, timestamps=false, reservation
     // packet_limit=520, write=1000 -> effective payload MSS = 500 -> prediction and

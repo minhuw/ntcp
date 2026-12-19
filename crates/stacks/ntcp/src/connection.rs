@@ -629,7 +629,23 @@ fn due(deadline: Option<Instant>, now: Instant) -> bool {
     deadline.is_some_and(|deadline| now >= deadline)
 }
 
-fn window_scale(space: usize) -> u8 {
+/// Decoded RFC 4987 SYN cookie parameters carried from `Endpoint` into
+/// `Connection::from_syn_cookie_in_endpoint`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct SynCookieParams {
+    pub(crate) iss: u32,
+    pub(crate) irs: u32,
+    pub(crate) peer_mss: u16,
+    pub(crate) timestamps: bool,
+    pub(crate) timestamp_offset: Option<u32>,
+    pub(crate) peer_tsval: u32,
+    pub(crate) scaling: bool,
+    pub(crate) peer_scale: u8,
+    pub(crate) sack_ok: bool,
+    pub(crate) ecn_ok: bool,
+}
+
+pub(crate) fn window_scale(space: usize) -> u8 {
     (0..=14)
         .find(|&shift| space <= (65535usize << shift))
         .unwrap_or(14)
@@ -2154,6 +2170,213 @@ impl Connection {
         connection.receive_settled_storage = connection.receive.storage();
         connection.receive_charged = connection.receive_settled_storage;
         Ok(connection)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_syn_cookie_in_endpoint(
+        tuple: Tuple,
+        config: SharedConfig,
+        cookie: SynCookieParams,
+        now: Instant,
+        ack: &Segment<'_>,
+        rx_timestamps: RxTimestamps,
+        managed_path: Option<crate::PreparedPath>,
+        receive_capability: Option<crate::ReceiveIpCapability>,
+        initial_ip_header_len: Option<u16>,
+    ) -> Result<Box<Self>, Error> {
+        Self::from_syn_cookie_inner(
+            tuple,
+            config,
+            cookie,
+            now,
+            ack,
+            rx_timestamps,
+            managed_path,
+            receive_capability,
+            initial_ip_header_len,
+            false,
+        )
+    }
+
+    /// Materialize a passive connection directly into `State::Established` from a
+    /// verified RFC 4987 SYN cookie and the client's 3rd-leg ACK segment.
+    #[allow(clippy::too_many_arguments)]
+    fn from_syn_cookie_inner(
+        tuple: Tuple,
+        config: SharedConfig,
+        cookie: SynCookieParams,
+        now: Instant,
+        ack: &Segment<'_>,
+        rx_timestamps: RxTimestamps,
+        managed_path: Option<crate::PreparedPath>,
+        receive_capability: Option<crate::ReceiveIpCapability>,
+        initial_ip_header_len: Option<u16>,
+        with_local_tx: bool,
+    ) -> Result<Box<Self>, Error> {
+        if ack.header.flags & (SYN | ACK | RST) != ACK {
+            return Err(Error::InvalidArgument);
+        }
+        let mut connection = Self::active_with_path_inner(
+            tuple,
+            config,
+            None,
+            cookie.iss,
+            now,
+            managed_path,
+            receive_capability,
+            initial_ip_header_len,
+            with_local_tx,
+        )?;
+        connection.has_rx_timestamps = rx_timestamps.enabled();
+        connection.cold.rx_timestamps = rx_timestamps;
+        connection.cold.passive_open = true;
+
+        // The stateless SYN-ACK consumed cookie.iss and was acknowledged by this ACK.
+        let iss_plus_one = Seq(cookie.iss).wrapping_add(1);
+        let rcv_start = Seq(cookie.irs).wrapping_add(1);
+        connection.cold.irs = Some(Seq(cookie.irs));
+        connection
+            .receive
+            .reset_start(rcv_start)
+            .expect("handshake receive buffer is empty");
+        connection.advertised_edge = rcv_start.wrapping_add(u32::from(connection.cold.syn_window));
+        connection.last_ack_sent = rcv_start;
+        connection.snd_una = iss_plus_one;
+        connection.snd_nxt = iss_plus_one;
+        connection.snd_sml = iss_plus_one;
+        connection.send_base = iss_plus_one;
+        connection.cold.syn_delivered = true;
+        connection.cold.syn_committed = true;
+
+        // Timestamps & PAWS: seed timestamp_offset from client's echoed TSecr so
+        // outgoing TSval values remain monotonic and PAWS-safe.
+        connection.timestamps = cookie.timestamps && connection.config.timestamps;
+        if connection.timestamps {
+            connection.ts_recent = cookie.peer_tsval;
+            connection.ts_latest = cookie.peer_tsval;
+            connection.ts_recent_at = now;
+            if let Some(offset) = cookie.timestamp_offset {
+                connection.timestamp_offset = offset;
+            }
+            connection.last_timestamp_sent_at = Some(now);
+        }
+
+        // Window scaling (RFC 7323): local_scale already matches the stateless SYN-ACK.
+        connection.scaling = cookie.scaling && connection.timestamps;
+        connection.peer_scale = if connection.scaling {
+            cookie.peer_scale.min(14)
+        } else {
+            0
+        };
+        connection.refresh_read_window_cutoff();
+
+        // SACK (RFC 2018): bidirectional permission carried in the TSval cookie bit.
+        let sack = cookie.sack_ok && connection.timestamps && connection.config.sack;
+        connection.sack_send = sack;
+        connection.sack_receive = sack;
+
+        // ECN: Classic ECN (RFC 3168) only under SYN cookies; AccECN falls back cleanly.
+        let ecn = cookie.ecn_ok && connection.timestamps && connection.config.ecn;
+        connection.accecn = false;
+        connection.cold.accecn = AccEcnState::default();
+        if ecn {
+            connection.ecn_sent_setup = true;
+            connection.ecn_sent_plain = false;
+            connection.ecn_peer_setup = true;
+            connection.ecn_peer_plain = false;
+        } else {
+            connection.ecn_sent_setup = false;
+            connection.ecn_sent_plain = true;
+            connection.ecn_peer_setup = false;
+            connection.ecn_peer_plain = true;
+        }
+
+        // Effective send MSS and initial congestion window.
+        let peer_mss = cookie.peer_mss.max(1);
+        connection.cold.peer_mss = peer_mss;
+        let ts_bytes = if connection.timestamps { 12 } else { 0 };
+        connection.mss = peer_mss
+            .min(connection.cold.config_mss)
+            .min(connection.cold.user_mss.unwrap_or(u16::MAX))
+            .saturating_sub(ts_bytes)
+            .max(1)
+            .min(connection.send_ip_payload_limit - 20 - ts_bytes) as usize;
+        connection.refresh_send_space();
+        connection.refresh_path_mss();
+        connection
+            .congestion
+            .set_initial_mss(connection.mss as u32, false);
+        connection
+            .congestion
+            .observe_ack_advance(Seq(cookie.iss), iss_plus_one);
+        connection.scoreboard.acknowledge_empty(iss_plus_one);
+
+        // Initial peer window from the 3rd-leg ACK (scaled if WS negotiated).
+        let scaled_wnd = u32::from(ack.header.window)
+            << if connection.scaling {
+                connection.peer_scale
+            } else {
+                0
+            };
+        connection.snd_wnd = scaled_wnd;
+        connection.max_snd_wnd = scaled_wnd;
+        connection.wl1 = Seq(ack.header.sequence);
+        connection.wl2 = Seq(ack.header.acknowledgment);
+        connection
+            .congestion
+            .on_window_update(now, connection.snd_wnd);
+
+        // Enter ESTABLISHED directly.
+        if connection.send_tuned {
+            connection.sndbuf_expand();
+        }
+        connection.rcvq_time = now;
+        connection.cold.rcvq_seq = connection.received_read;
+        connection.cold.rcvq_space = connection
+            .receive_capacity
+            .min(10 * usize::from(connection.advertised_payload_mss()));
+        connection.handshake_complete = true;
+        connection.ack_engine_initialized = false;
+        if connection.config.adaptive_ack {
+            connection.ack_receive = Some((now, false));
+        }
+        connection.last_data_received = now;
+        connection.state = State::Established;
+        connection.syn_pending = false;
+        connection.events.raise(Signal::Connected);
+        connection.events.set(
+            Signal::Writable,
+            !connection.shutdown && connection.stream_writable(None),
+        );
+        connection.receive_settled_storage = connection.receive.storage();
+        connection.receive_charged = connection.receive_settled_storage;
+        Ok(connection)
+    }
+
+    /// Pin the SYN-ACK's negotiated local window scale and unscaled initial
+    /// receive window on a SYN-cookie-materialized connection without needing
+    /// temporary `receive_capacity` inflation in `Endpoint`.
+    pub(crate) fn set_syn_cookie_window(&mut self, local_scale: Option<u8>, syn_window: u16) {
+        if let Some(scale) = local_scale
+            && self.scaling
+        {
+            self.local_scale = scale.min(14);
+        }
+        self.cold.syn_window = syn_window;
+        self.advertised_edge = self.receive.next().wrapping_add(u32::from(syn_window));
+        self.refresh_read_window_cutoff();
+    }
+
+    /// Pin the SYN-ACK's advertised receive MSS on a SYN-cookie-materialized
+    /// connection so delayed-ACK thresholds, receive-MSS estimation, and
+    /// receive autotuning match the MSS actually offered on the wire.
+    pub(crate) fn set_syn_cookie_rcv_mss(&mut self, rcv_mss: u16) {
+        let pinned = rcv_mss.max(1);
+        self.receive_mss_offer = pinned;
+        self.received_mss = crate::receive_metadata::ReceiveMss::new(pinned);
+        self.cold.rcvq_space = self
+            .receive_capacity
+            .min(10 * usize::from(self.advertised_payload_mss()));
     }
 
     pub(crate) fn validate_buffer_capacities(send: usize, receive: usize) -> Result<(), Error> {

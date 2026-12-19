@@ -16,6 +16,9 @@ pub(crate) struct Inbox<M> {
     packet_bytes: usize,
     tail: Line<AtomicUsize>,
     head: Line<AtomicUsize>,
+    // Consumer-only scratch buffer for `Handed::Bytes` so the front ring slot is
+    // released BEFORE invoking the consumer callback (zero per-packet heap allocation).
+    scratch: Mutex<Vec<u8>>,
 }
 
 // Separate producer tail from consumer head by two cache lines (x86 pair prefetch).
@@ -56,12 +59,15 @@ impl<M: Copy + Send> Inbox<M> {
                 packet: Mutex::new(Packet { bytes, frame: None, meta: None }),
             });
         }
+        let mut scratch = Vec::new();
+        scratch.try_reserve_exact(packet_bytes).map_err(|_| Error::Capacity)?;
         Ok(Self {
             slots,
             lap,
             packet_bytes,
             tail: Line(AtomicUsize::new(0)),
             head: Line(AtomicUsize::new(0)),
+            scratch: Mutex::new(scratch),
         })
     }
     #[inline]
@@ -145,19 +151,46 @@ impl<M: Copy + Send> Inbox<M> {
             }
             let free = Free { inbox: self, head };
             let mut held = slot.packet.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some(meta) = held.meta.take() {
-                match held.frame.take() {
-                    Some(frame) => f(Handed::Frame(frame), meta),
-                    None => f(Handed::Bytes(&held.bytes), meta),
+            let meta = held.meta.take();
+            let frame = held.frame.take();
+            if let Some(meta) = meta {
+                if let Some(frame) = frame {
+                    if held.bytes.capacity() > self.packet_bytes {
+                        held.bytes.clear();
+                        held.bytes.shrink_to(self.packet_bytes);
+                    }
+                    // Release the ring slot BEFORE running the callback so re-entrant
+                    // self-requeue (`PendingDecision::RequeueSelf`) succeeds even on a
+                    // full inbox.
+                    drop(held);
+                    drop(free);
+                    f(Handed::Frame(frame), meta);
+                } else {
+                    let mut scratch = ScratchGuard {
+                        buf: self.scratch.lock().unwrap_or_else(PoisonError::into_inner),
+                        limit: self.packet_bytes,
+                    };
+                    // Zero-copy swap of the pre-allocated slot buffer with the consumer's
+                    // scratch buffer so the ring slot is released BEFORE running the callback
+                    // with zero per-packet copy and zero per-packet heap allocation.
+                    core::mem::swap(&mut held.bytes, &mut *scratch.buf);
+                    held.bytes.clear();
+                    if held.bytes.capacity() > self.packet_bytes {
+                        held.bytes.shrink_to(self.packet_bytes);
+                    }
+                    drop(held);
+                    drop(free);
+                    f(Handed::Bytes(&scratch.buf), meta);
                 }
                 handed += 1;
+            } else {
+                if held.bytes.capacity() > self.packet_bytes {
+                    held.bytes.clear();
+                    held.bytes.shrink_to(self.packet_bytes);
+                }
+                drop(held);
+                drop(free);
             }
-            if held.bytes.capacity() > self.packet_bytes {
-                held.bytes.clear();
-                held.bytes.shrink_to(self.packet_bytes);
-            }
-            drop(held);
-            drop(free);
         }
         handed
     }
@@ -193,6 +226,20 @@ impl<M> Drop for Free<'_, M> {
         let inbox = self.inbox;
         inbox.slot(self.head).stamp.store(self.head.wrapping_add(inbox.lap), Ordering::Release);
         inbox.head.0.store(inbox.next(self.head), Ordering::Release);
+    }
+}
+
+struct ScratchGuard<'a> {
+    buf: std::sync::MutexGuard<'a, Vec<u8>>,
+    limit: usize,
+}
+
+impl Drop for ScratchGuard<'_> {
+    fn drop(&mut self) {
+        self.buf.clear();
+        if self.buf.capacity() > self.limit {
+            self.buf.shrink_to(self.limit);
+        }
     }
 }
 
@@ -261,15 +308,44 @@ mod tests {
         assert!(inbox.is_empty());
     }
 
+    fn all_buffers<M>(inbox: &Inbox<M>) -> Vec<(usize, *const u8)> {
+        let mut out: Vec<_> = inbox
+            .slots
+            .iter()
+            .map(|s| {
+                let h = s.packet.lock().unwrap();
+                (h.bytes.capacity(), h.bytes.as_ptr())
+            })
+            .collect();
+        let scratch = inbox.scratch.lock().unwrap();
+        out.push((scratch.capacity(), scratch.as_ptr()));
+        out.sort_unstable();
+        out
+    }
+
     #[test]
     fn inbox_buffers_reuse_and_shrink_oversized_packets() {
         let inbox = Inbox::new(4, 1500).unwrap();
         let before = capacities(&inbox);
         let long: Vec<u8> = (0..65535u32).map(|i| (i % 251) as u8).collect();
         assert!(inbox.push(&[], 0u8) && inbox.push(&long, 1) && inbox.push(&long[..1500], 2));
-        assert_eq!(drained(&inbox, usize::MAX), [(Vec::new(), 0), (long.clone(), 1), (long[..1500].to_vec(), 2)]);
+        let slot1_ptr = inbox.slots[1].packet.lock().unwrap().bytes.as_ptr();
+        let mut seen = Vec::new();
+        let mut saw_slot1_ptr = false;
+        assert_eq!(
+            inbox.drain(usize::MAX, |b, m| {
+                if m == 1 {
+                    saw_slot1_ptr = b.as_ptr() == slot1_ptr;
+                }
+                seen.push((b.to_vec(), m));
+            }),
+            3
+        );
+        assert!(saw_slot1_ptr, "drain_handed must swap Vec<u8> with zero copy");
+        assert_eq!(seen, [(Vec::new(), 0), (long.clone(), 1), (long[..1500].to_vec(), 2)]);
         let after = capacities(&inbox);
-        assert!(after.iter().all(|&(c, _)| c == 1500) && after[0] == before[0] && after[2..] == before[2..]);
+        assert!(after.iter().all(|&(c, _)| c == 1500) && after[3] == before[3]);
+        assert_eq!(inbox.scratch.lock().unwrap().capacity(), 1500);
 
         let reuse = Inbox::new(8, 256).unwrap();
         let packet = [7u8; 256];
@@ -282,12 +358,12 @@ mod tests {
         for count in 1..=8 {
             round(count);
         }
-        let warm = capacities(&reuse);
+        let warm = all_buffers(&reuse);
         assert!(warm.iter().all(|&(c, _)| c == 256));
         for count in (1..=8).cycle().take(200) {
             round(count);
         }
-        assert_eq!(capacities(&reuse), warm);
+        assert_eq!(all_buffers(&reuse), warm);
     }
 
     #[test]
@@ -306,12 +382,37 @@ mod tests {
         assert!(inbox.push_frame(RxFrame::copy_from_slice(b"kept"), 4).is_ok());
         drop(inbox);
 
+        // Full 2-slot inbox releases the front slot BEFORE invoking the callback so
+        // re-entrant self-requeue (`RequeueSelf`) succeeds on the very first item (`m == 1`).
         let (inbox, other) = (Inbox::new(2, 64).unwrap(), Inbox::new(2, 64).unwrap());
         assert!(inbox.push(b"a", 1) && inbox.push(b"b", 2));
-        assert_eq!(inbox.drain(2, |b, m| { assert!(other.push(b, m)); assert_eq!(inbox.push(b"c", 3), m == 2); }), 2);
+        assert_eq!(
+            inbox.drain(2, |b, m| {
+                assert!(other.push(b, m));
+                assert!(inbox.push(if m == 1 { b"c" } else { b"d" }, m + 2));
+            }),
+            2
+        );
         assert_eq!(drained(&other, usize::MAX).len(), 2);
-        assert!(inbox.push(b"d", 4));
         assert_eq!(drained(&inbox, usize::MAX), [(b"c".to_vec(), 3), (b"d".to_vec(), 4)]);
+
+        // Same full-inbox slot-release-before-callback invariant for zero-copy `Handed::Frame`.
+        assert!(
+            inbox.push_frame(RxFrame::copy_from_slice(b"f1"), 1).is_ok()
+                && inbox.push_frame(RxFrame::copy_from_slice(b"f2"), 2).is_ok()
+        );
+        let mut requeued = 0usize;
+        assert_eq!(
+            inbox.drain_handed(1, |pkt, m| {
+                if let Handed::Frame(f) = pkt {
+                    assert!(inbox.push_frame(f, m + 10).is_ok());
+                    requeued += 1;
+                }
+            }),
+            1
+        );
+        assert_eq!(requeued, 1);
+        assert_eq!(drained(&inbox, usize::MAX), [(b"f2".to_vec(), 2), (b"f1".to_vec(), 11)]);
 
         assert!(inbox.push(b"a", 1) && inbox.push(b"b", 2));
         assert!(panic::catch_unwind(AssertUnwindSafe(|| inbox.drain(usize::MAX, |_, _| panic!("cb")))).is_err());

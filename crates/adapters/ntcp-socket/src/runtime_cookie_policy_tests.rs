@@ -70,6 +70,8 @@ fn typed_default_staging_rotation_isolation_and_failed_handles() {
     (syn(&mut o, 8081, 40004), assert_ne!(response(&mut o).unwrap(), old), cfg.fast_open_cookie_policy = policy(2), o.apply_socket_config(&cfg).unwrap(), syn(&mut o, 8081, 40005), assert_eq!(response(&mut o), Some(old)));
     let (Handle::Listener(ha), Handle::Listener(hb)) = (o.sockets[&a].handle, o.sockets[&b].handle) else { panic!() };
     (o.endpoint.close_listener(ha).unwrap(), assert_eq!(set(&mut o, a, 9).unwrap_err(), EBADF));
+    let mut buf = [0; 2048];
+    while o.endpoint.poll_transmit(o.now(), &mut buf, 64).unwrap().packet.is_some() {}
     let retained = o.sockets[&a].fast_open_cookie_policy.clone();
     (o.endpoint.set_listener_fast_open_cookie_policy(hb, retained).unwrap(), syn(&mut o, 8081, 40006), assert_eq!((response(&mut o), set(&mut o, u64::MAX, 9).unwrap_err()), (Some(old), EBADF)));
     let active = listener(&mut o, 8082);

@@ -29,13 +29,18 @@ fn defaults_follow_linux_and_stay_configurable() {
             && c.prr
             && !c.prr_pacing
             && cfg.tcp.reuse_time_wait
+            && cfg.tcp.syn_cookies == ntcp::SynCookies::Overflow
     );
     assert_eq!((c.initial_window, c.congestion_algorithm, c.rto_min_us, c.delayed_ack_us, c.time_wait_us), (ntcp::InitialWindow::Iw10, ntcp::CongestionAlgorithm::Cubic, 200_000, 200_000, 60_000_000));
     let sizes = |min, initial, max| ntcp::BufferSizes { min, initial, max };
     let b = cfg.tcp.buffers();
     assert_eq!((b.receive, b.send, b.memory.low, b.memory.pressure, b.memory.high), (sizes(4096, 65536, 32 << 20), sizes(4096, 65536, 4 << 20), 128 << 20, (256 << 20) * 2 / 3, 256 << 20));
 
-    (cfg.tcp.connection, cfg.tcp.reuse_time_wait) = (ntcp::ConnectionConfig::default(), ntcp::EndpointConfig::default().reuse_time_wait);
+    (cfg.tcp.connection, cfg.tcp.reuse_time_wait, cfg.tcp.syn_cookies) = (
+        ntcp::ConnectionConfig::default(),
+        ntcp::EndpointConfig::default().reuse_time_wait,
+        ntcp::EndpointConfig::default().syn_cookies,
+    );
     assert_eq!((cfg.tcp.buffers().receive, cfg.tcp.buffers().send), (sizes(4096, 65536, 65536), sizes(4096, 65536, 65536)));
     let wire = || Wire::ip(Queue::default(), Queue::default());
     assert!(Network::new(cfg.clone(), wire(), [1; 32], 0).is_ok());

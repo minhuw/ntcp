@@ -587,7 +587,7 @@ impl Endpoint {
             remote: SocketAddr::new(ip.source, segment.header.source_port),
         };
         let scoped = ScopedTuple { tuple, zone };
-        let target = self.lookup(scoped);
+        let target = self.unmap_listener_closed_for_syn(self.lookup(scoped), scoped, &segment);
         let replacement = self.config.reuse_time_wait
             && match target {
                 Some(super::Target::Connection(i)) => {
@@ -596,24 +596,53 @@ impl Endpoint {
                 Some(super::Target::TimeWait(_)) => true,
                 None => false,
             };
-        let listener = ((target.is_none() || replacement)
+        let syn_listener = ((target.is_none() || replacement)
             && segment.header.flags & (SYN | ACK | RST) == SYN)
             .then(|| self.match_listener(tuple.local, zone))
             .flatten();
-        let queued = self.control.len();
-        let result = if let Some(id) = listener
+        let cookie_listener = (segment.header.flags & (SYN | ACK | RST) == ACK
+            && self.config.syn_cookies != SynCookies::Off)
+            .then(|| match target {
+                None => self.match_listener(tuple.local, zone).map(|id| (id, None)),
+                Some(super::Target::Connection(index)) => {
+                    self.syn_rcvd_cookie_listener(now, index, scoped, &segment)
+                        .map(|id| (id, Some(index)))
+                }
+                Some(super::Target::TimeWait(_)) => None,
+            })
+            .flatten()
+            .filter(|&(id, replaces_syn_rcvd)| {
+                self.can_materialize_syn_cookie(now, id, scoped, &segment, replaces_syn_rcvd)
+            })
+            .map(|(id, _)| id);
+        let has_return_route = route.as_ref().is_some_and(|r| !r.hops().is_empty());
+        let factory_listener = if let Some(id) = syn_listener
+            && (replacement || self.config.syn_cookies != SynCookies::Always || has_return_route)
             && self.passive_room(now, target.filter(|_| replacement), id, scoped, &segment)
         {
-            let request = PathFactoryRequest {
-                tuple,
-                zone,
-                role: if replacement {
+            Some((
+                id,
+                if replacement {
                     FactoryRole::TimeWaitReplacement
                 } else {
                     FactoryRole::Passive
                 },
-                listener,
-                dscp: ntcp_path::Dscp::new(outgoing_dscp)
+            ))
+        } else {
+            cookie_listener.map(|id| (id, FactoryRole::Passive))
+        };
+        let queued = self.control.len();
+        let result = if let Some((id, role)) = factory_listener {
+            let effective_dscp = self.listeners[id.slot]
+                .as_ref()
+                .and_then(|l| l.dscp)
+                .unwrap_or(outgoing_dscp);
+            let request = PathFactoryRequest {
+                tuple,
+                zone,
+                role,
+                listener: Some(id),
+                dscp: ntcp_path::Dscp::new(effective_dscp)
                     .map_err(|_| EndpointError::Connection(Error::InvalidArgument))?,
                 ipv4_options: OutgoingIpv4Options {
                     source_route: route,
@@ -633,6 +662,8 @@ impl Endpoint {
                     route,
                     &segment,
                     metadata,
+                    None,
+                    effective_dscp,
                 )
             });
             if matches!(result, Err(ManagedError::Provider(_))) {
@@ -647,6 +678,20 @@ impl Endpoint {
             }
             result
         } else {
+            let receive_capability_mss =
+                if syn_listener.is_some() && self.config.syn_cookies != SynCookies::Off {
+                    let ipv6 = ip.destination.is_ipv6();
+                    if let Some(cap) = provider.receive_capability(ipv6) {
+                        if self.managed_context != Some(cap.context()) || cap.ipv6() != ipv6 {
+                            return Err(EndpointError::Connection(Error::InvalidArgument).into());
+                        }
+                        Some(cap.mss())
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
             self.input_admitted(
                 now,
                 ip,
@@ -658,13 +703,14 @@ impl Endpoint {
                 route,
                 &segment,
                 metadata,
+                receive_capability_mss,
+                outgoing_dscp,
             )
             .map_err(ManagedError::Endpoint)
         };
-        let dscp = self.config.dscp;
         for entry in self.control.iter_mut().skip(queued) {
-            if entry.0.destination.is_ipv6() {
-                entry.4 = provider.reply_header_len(entry.0, entry.5, dscp);
+            if entry.ip.destination.is_ipv6() {
+                entry.path_header = provider.reply_header_len(entry.ip, entry.zone, entry.dscp);
             }
         }
         if let Some(super::Target::TimeWait(index)) = target
@@ -839,6 +885,112 @@ impl Endpoint {
         result
     }
 
+    /// Fast-path RSS-hashed IPv4/TCP input for an already-established managed connection.
+    /// Returns `Ok(Some(disp))` on a hit (zero factory cost), or `Ok(None)` on a miss so
+    /// the caller can route the packet through managed factory ingress (e.g., SYN cookies).
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_input_predicted_ipv4_tcp_with_hash(
+        &mut self,
+        now: Instant,
+        arrival: ntcp_path::LinkId,
+        source: core::net::Ipv4Addr,
+        destination: core::net::Ipv4Addr,
+        traffic_class: u8,
+        rss_hash: u32,
+        bytes: &[u8],
+        frame: Option<&mut Option<RxFrame>>,
+        metadata: crate::RxPacketMetadata,
+    ) -> Result<Option<InputDisposition>, EndpointError> {
+        if self.managed_context != Some(arrival.context()) {
+            return Err(Error::InvalidState.into());
+        }
+        if bytes.len() >= 20 && bytes.len() <= u16::MAX as usize && bytes[13] & SYN == 0 {
+            let wire_ports = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+            let hit = if rss_hash != 0 {
+                self.tuples.predicted_ipv4_with_hash(destination, source, wire_ports, rss_hash)
+            } else {
+                self.tuples.predicted_ipv4(destination, source, wire_ports)
+            };
+            if let Some(index) = hit
+                && !self.predicted_needs_cookie_supersede_check(index)
+            {
+                return self
+                    .input_predicted_backed(
+                        now,
+                        index,
+                        Some(arrival),
+                        traffic_class,
+                        bytes,
+                        &metadata,
+                        frame,
+                    )
+                    .map(Some);
+            }
+        }
+        Ok(None)
+    }
+
+    /// Managed batch TCP ingress with pure-ACK compression and SW GRO for established
+    /// flows, routing any unpredicted segment (such as a 3rd-leg SYN-cookie ACK) through
+    /// the `PathProvider` factory transaction.
+    #[allow(clippy::too_many_arguments)]
+    pub fn input_batch_with_path_provider<P: PathProvider>(
+        &mut self,
+        now: Instant,
+        arrival: ntcp_path::LinkId,
+        segments: &mut [BatchSegment<'_>],
+        outgoing_dscp: u8,
+        provider: &mut P,
+    ) -> Result<BatchInputSummary, ManagedError<P::Error>> {
+        if self.managed_context != Some(arrival.context()) {
+            return Err(EndpointError::Connection(Error::InvalidState).into());
+        }
+        self.input_batch_inner(now, Some(arrival), segments, |ep, now, predicted, seg| {
+            if let Some(index) = predicted
+                && !ep.predicted_needs_cookie_supersede_check(index)
+            {
+                return ep
+                    .input_predicted_backed(
+                        now,
+                        index,
+                        Some(arrival),
+                        seg.traffic_class,
+                        seg.tcp,
+                        &seg.metadata,
+                        Some(&mut seg.backing),
+                    )
+                    .map_err(ManagedError::Endpoint);
+            }
+            if let (IpAddr::V4(src), IpAddr::V4(dst)) = (seg.ip.source, seg.ip.destination) {
+                return ep.input_plain_ipv4_tcp_backed(
+                    now,
+                    arrival,
+                    src,
+                    dst,
+                    seg.traffic_class,
+                    seg.tcp,
+                    &mut seg.backing,
+                    seg.metadata,
+                    outgoing_dscp,
+                    provider,
+                );
+            }
+            ep.input_backed_with_path_provider(
+                now,
+                arrival,
+                seg.ip,
+                seg.traffic_class,
+                None,
+                seg.tcp,
+                &mut seg.backing,
+                seg.metadata,
+                outgoing_dscp,
+                provider,
+            )
+        })
+    }
+
     pub fn matching_listener(&self, local: SocketAddr) -> Option<ListenerId> {
         self.match_listener(local, None)
     }
@@ -959,8 +1111,7 @@ impl Endpoint {
         budget: usize,
         provider: &mut P,
     ) -> Result<(PollTransmit, Option<crate::TransmitAttempt>), EndpointError> {
-        let dscp = self.config.dscp;
-        let mut reply = |ip, zone| provider.reply_header_len(ip, zone, dscp);
+        let mut reply = |ip, zone, dscp| provider.reply_header_len(ip, zone, dscp);
         let polled = self.poll_reserved_any(now, out, budget, true, Some(&mut reply))?;
         self.polled(polled)
     }
@@ -972,8 +1123,7 @@ impl Endpoint {
         budget: usize,
         provider: &mut P,
     ) -> Result<(PollTransmit, Option<crate::TransmitAttempt>), EndpointError> {
-        let dscp = self.config.dscp;
-        let mut reply = |ip, zone| provider.reply_header_len(ip, zone, dscp);
+        let mut reply = |ip, zone, dscp| provider.reply_header_len(ip, zone, dscp);
         let polled =
             self.poll_reserved_selected(now, out, budget, None, true, None, Some(&mut reply))?;
         self.polled(polled)

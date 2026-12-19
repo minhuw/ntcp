@@ -115,6 +115,12 @@ pub trait PathProvider {
         let _ = (ip, zone, dscp);
         None
     }
+    /// The family's receive capability for stateless replies (such as SYN-cookie
+    /// SYN-ACKs) that do not open a `prepare()`/`commit()` factory transaction.
+    fn receive_capability(&self, ipv6: bool) -> Option<ReceiveIpCapability> {
+        let _ = ipv6;
+        None
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

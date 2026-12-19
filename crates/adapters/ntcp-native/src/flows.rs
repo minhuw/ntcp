@@ -11,10 +11,899 @@ use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4},
     num::NonZeroU16, ops::{Range, RangeInclusive},
     sync::{
-        Arc, Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, fence},
+        Arc, Mutex, MutexGuard, OnceLock, PoisonError,
+        atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering, fence},
     },
 };
+
+/// Pure, deterministic 4-tuple ownership, redirect, and pending-cookie state
+/// machine kernel shared directly by [`SharedFlows`]/`driver` and formal
+/// `stateright` BFS verification (zero spec-to-code gap).
+pub mod ownership_kernel {
+    /// Snapshot of a single 4-tuple's in-flight pending-cookie state as seen by
+    /// worker `me`.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+    pub struct PendingSnapshot {
+        pub target: Option<usize>,
+        pub target_gen: u8,
+        pub owner_claimed: bool,
+        pub total_refs: u32,
+        pub me_refs: u32,
+    }
+
+    /// Snapshot of a single 4-tuple's authoritative ownership entry in its RSS
+    /// owner's slot.
+    #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
+    pub struct FlowRecord {
+        pub holder: Option<usize>,
+        pub pending: Option<PendingSnapshot>,
+    }
+
+    /// Exact mutation to apply to the RSS owner's 4-tuple entry.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+    pub enum FlowMutation {
+        None,
+        InsertHolder { holder: usize },
+        InsertHolderAndClearPending { holder: usize },
+        RemoveHolder { holder: usize },
+        InsertPending { target: usize },
+        AddPendingRef { member: usize },
+        AddPendingRefAndSetTarget { member: usize, target: usize, target_gen: u8 },
+        SetPendingTarget { target: usize },
+        SubPendingRef { member: usize },
+        TransferPendingRef { from: usize, to: usize },
+        TransferPendingRefAndSetTarget { from: usize, to: usize, target: usize, target_gen: u8 },
+        ClearPending,
+        PromoteOwnerPending { owner: usize, release_self_ref: bool },
+    }
+
+    /// Direct-RX routing decision for an arriving TCP flow packet.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+    pub enum IngressRoute {
+        Local { held: bool },
+        HandOff { target: usize, held: bool, pending: bool, cookie_hops: u8 },
+        Drop,
+    }
+
+    /// Pending-cookie reservation decision for an unmatched ACK on a worker
+    /// without a local open cookie listener.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+    pub enum CookieReserve {
+        Pending { target: usize, cookie_hops: u8 },
+        Redirected(usize),
+        Local,
+        Full,
+        None,
+    }
+
+    /// Resolution decision for a queued `pending_cookie` handoff packet.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+    pub enum PendingDecision {
+        DeliverLocal { holds_pending_ref: bool },
+        /// Re-enqueue a stale-generation packet behind newer-generation packets
+        /// already queued in `me`'s own inbox (preserves FIFO across B->A->B
+        /// listener ping-pong migrations).
+        RequeueSelf { target_gen: u8 },
+        Pending { target: usize, to_claimed_owner: bool, next_hops: u8 },
+        Redirected(usize),
+        ForwardToOwner(usize),
+        Drop,
+        None,
+    }
+
+    /// Resolution decision for a queued non-`pending_cookie` handoff packet
+    /// (`held`, `Redirect::Stateless`, or RSS-owner-forwarded segment).
+    #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+    pub enum NonPendingHandoffDecision {
+        DeliverLocal { still_held: bool },
+        ForwardHeld { holder: usize },
+        ForwardPending { target: usize, to_claimed_owner: bool, next_hops: u8 },
+        ForwardToOwner { owner: usize },
+        Drop,
+    }
+
+    /// Redirect decision when the RSS owner receives a SYN for an unheard port.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+    pub enum SynRedirectDecision {
+        To { holder: usize, inserted: bool },
+        Stateless(usize),
+        Full,
+        Nobody,
+    }
+
+    /// Ownership claim decision when a worker materializes a local connection.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+    pub enum ClaimDecision {
+        Accepted { hold_redirect: bool },
+        Rejected,
+    }
+
+    /// Canonical `Clone + Eq + Hash` per-flow ownership state for model
+    /// checking (`stateright`), executing the exact [`FlowMutation`]s produced
+    /// by the kernel decision functions.
+    #[derive(Clone, Debug, Default, Eq, PartialEq, Hash)]
+    pub struct KernelPending {
+        pub target: Option<usize>,
+        pub target_gen: u8,
+        pub owner_claimed: bool,
+        /// Sorted `(member, count)` refcount table (`count > 0`).
+        pub holders: Vec<(usize, u32)>,
+    }
+
+    impl KernelPending {
+        pub fn total_refs(&self) -> u32 {
+            self.holders.iter().map(|&(_, c)| c).sum()
+        }
+
+        pub fn member_refs(&self, member: usize) -> u32 {
+            self.holders
+                .binary_search_by_key(&member, |&(m, _)| m)
+                .map_or(0, |pos| self.holders[pos].1)
+        }
+
+        fn add_ref(&mut self, member: usize) {
+            match self.holders.binary_search_by_key(&member, |&(m, _)| m) {
+                Ok(pos) => self.holders[pos].1 = self.holders[pos].1.saturating_add(1),
+                Err(pos) => self.holders.insert(pos, (member, 1)),
+            }
+        }
+
+        fn sub_ref(&mut self, member: usize) -> bool {
+            if let Ok(pos) = self.holders.binary_search_by_key(&member, |&(m, _)| m) {
+                if self.holders[pos].1 <= 1 {
+                    self.holders.remove(pos);
+                } else {
+                    self.holders[pos].1 -= 1;
+                }
+                true
+            } else {
+                false
+            }
+        }
+    }
+
+    /// Canonical `Clone + Eq + Hash` per-4-tuple ownership record in the RSS
+    /// owner's slot.
+    #[derive(Clone, Debug, Default, Eq, PartialEq, Hash)]
+    pub struct KernelFlow {
+        pub holder: Option<usize>,
+        pub pending: Option<KernelPending>,
+    }
+
+    impl KernelFlow {
+        pub fn snapshot(&self, me: usize) -> FlowRecord {
+            FlowRecord {
+                holder: self.holder,
+                pending: self.pending.as_ref().map(|p| PendingSnapshot {
+                    target: p.target,
+                    target_gen: p.target_gen,
+                    owner_claimed: p.owner_claimed,
+                    total_refs: p.total_refs(),
+                    me_refs: p.member_refs(me),
+                }),
+            }
+        }
+
+        pub fn pending_total(&self) -> u32 {
+            self.pending.as_ref().map_or(0, KernelPending::total_refs)
+        }
+
+        pub fn apply(&mut self, mutation: FlowMutation) {
+            match mutation {
+                FlowMutation::None => {}
+                FlowMutation::InsertHolder { holder } => {
+                    if self.holder.is_none() {
+                        self.holder = Some(holder);
+                    }
+                }
+                FlowMutation::InsertHolderAndClearPending { holder } => {
+                    if self.holder.is_none() {
+                        self.holder = Some(holder);
+                    }
+                    if self.holder == Some(holder) {
+                        self.pending = None;
+                    }
+                }
+                FlowMutation::RemoveHolder { holder } => {
+                    if self.holder == Some(holder) {
+                        self.holder = None;
+                    }
+                }
+                FlowMutation::InsertPending { target } => {
+                    self.pending = Some(KernelPending {
+                        target: Some(target),
+                        target_gen: 0,
+                        owner_claimed: false,
+                        holders: vec![(target, 1)],
+                    });
+                }
+                FlowMutation::AddPendingRef { member } => {
+                    if let Some(p) = &mut self.pending {
+                        p.add_ref(member);
+                    }
+                }
+                FlowMutation::AddPendingRefAndSetTarget { member, target, target_gen } => {
+                    if let Some(p) = &mut self.pending {
+                        p.add_ref(member);
+                        p.target = Some(target);
+                        p.target_gen = target_gen;
+                    }
+                }
+                FlowMutation::SetPendingTarget { target } => {
+                    if let Some(p) = &mut self.pending {
+                        p.target = Some(target);
+                    }
+                }
+                FlowMutation::SubPendingRef { member } => {
+                    if let Some(p) = &mut self.pending {
+                        let _ = p.sub_ref(member);
+                        if p.holders.is_empty() {
+                            self.pending = None;
+                        }
+                    }
+                }
+                FlowMutation::TransferPendingRef { from, to } => {
+                    if from != to
+                        && let Some(p) = &mut self.pending
+                    {
+                        p.add_ref(to);
+                        let _ = p.sub_ref(from);
+                        if p.holders.is_empty() {
+                            self.pending = None;
+                        }
+                    }
+                }
+                FlowMutation::TransferPendingRefAndSetTarget { from, to, target, target_gen } => {
+                    if let Some(p) = &mut self.pending {
+                        if from != to {
+                            p.add_ref(to);
+                            let _ = p.sub_ref(from);
+                        }
+                        if p.holders.is_empty() {
+                            self.pending = None;
+                        } else {
+                            p.target = Some(target);
+                            p.target_gen = target_gen;
+                        }
+                    }
+                }
+                FlowMutation::ClearPending => {
+                    self.pending = None;
+                }
+                FlowMutation::PromoteOwnerPending { owner, release_self_ref } => {
+                    if let Some(p) = &mut self.pending {
+                        if release_self_ref {
+                            let _ = p.sub_ref(owner);
+                        }
+                        if p.holders.is_empty() {
+                            self.pending = None;
+                        } else {
+                            p.target = Some(owner);
+                            p.owner_claimed = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        pub fn purge_member(&mut self, member: usize) {
+            if self.holder == Some(member) {
+                self.holder = None;
+            }
+            if let Some(p) = &mut self.pending {
+                if let Ok(pos) = p.holders.binary_search_by_key(&member, |&(m, _)| m) {
+                    p.holders.remove(pos);
+                }
+                if p.holders.is_empty() {
+                    self.pending = None;
+                } else if p.target == Some(member) {
+                    if p.owner_claimed {
+                        self.pending = None;
+                    } else {
+                        p.target = None;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Direct-RX routing decision for a TCP segment arriving on worker `me`.
+    #[inline]
+    pub fn decide_ingress_route(
+        me: usize,
+        rss_owner: usize,
+        local_exists: bool,
+        inlet_pending: bool,
+        record: FlowRecord,
+        can_add_pending_ref: impl FnOnce(usize) -> bool,
+    ) -> (FlowMutation, IngressRoute) {
+        if let Some(holder) = record.holder {
+            if holder != me {
+                return (
+                    FlowMutation::None,
+                    IngressRoute::HandOff {
+                        target: holder,
+                        held: true,
+                        pending: false,
+                        cookie_hops: 0,
+                    },
+                );
+            }
+            if !local_exists && inlet_pending {
+                return (
+                    FlowMutation::None,
+                    IngressRoute::HandOff {
+                        target: me,
+                        held: true,
+                        pending: false,
+                        cookie_hops: 0,
+                    },
+                );
+            }
+            return (FlowMutation::None, IngressRoute::Local { held: true });
+        }
+        if let Some(p) = record.pending {
+            if p.owner_claimed {
+                if rss_owner != me {
+                    return if can_add_pending_ref(rss_owner) {
+                        (
+                            FlowMutation::AddPendingRef { member: rss_owner },
+                            IngressRoute::HandOff {
+                                target: rss_owner,
+                                held: false,
+                                pending: true,
+                                cookie_hops: 0,
+                            },
+                        )
+                    } else {
+                        (FlowMutation::None, IngressRoute::Drop)
+                    };
+                }
+                if !local_exists && p.me_refs > 0 {
+                    return if can_add_pending_ref(me) {
+                        (
+                            FlowMutation::AddPendingRef { member: me },
+                            IngressRoute::HandOff {
+                                target: me,
+                                held: false,
+                                pending: true,
+                                cookie_hops: 0,
+                            },
+                        )
+                    } else {
+                        (FlowMutation::None, IngressRoute::Drop)
+                    };
+                }
+                return (FlowMutation::None, IngressRoute::Local { held: false });
+            }
+            if let Some(target) = p.target {
+                if target != me {
+                    return if can_add_pending_ref(target) {
+                        (
+                            FlowMutation::AddPendingRef { member: target },
+                            IngressRoute::HandOff {
+                                target,
+                                held: false,
+                                pending: true,
+                                cookie_hops: p.target_gen,
+                            },
+                        )
+                    } else {
+                        (FlowMutation::None, IngressRoute::Drop)
+                    };
+                }
+                // Earlier pending-cookie packets for this 4-tuple are already queued in
+                // `me`'s inbox; self-enqueue behind them so direct-RX Data/ACK cannot
+                // overtake the queued 3rd-leg CookieAck or trigger a closed-listener RST.
+                if !local_exists && p.me_refs > 0 {
+                    return if can_add_pending_ref(me) {
+                        (
+                            FlowMutation::AddPendingRef { member: me },
+                            IngressRoute::HandOff {
+                                target: me,
+                                held: false,
+                                pending: true,
+                                cookie_hops: p.target_gen,
+                            },
+                        )
+                    } else {
+                        (FlowMutation::None, IngressRoute::Drop)
+                    };
+                }
+                return (FlowMutation::None, IngressRoute::Local { held: false });
+            }
+            if rss_owner != me {
+                return (
+                    FlowMutation::None,
+                    IngressRoute::HandOff {
+                        target: rss_owner,
+                        held: false,
+                        pending: false,
+                        cookie_hops: 0,
+                    },
+                );
+            }
+            if !local_exists && p.me_refs > 0 {
+                return if can_add_pending_ref(me) {
+                    (
+                        FlowMutation::AddPendingRef { member: me },
+                        IngressRoute::HandOff {
+                            target: me,
+                            held: false,
+                            pending: true,
+                            cookie_hops: p.target_gen,
+                        },
+                    )
+                } else {
+                    (FlowMutation::None, IngressRoute::Drop)
+                };
+            }
+            return (FlowMutation::None, IngressRoute::Local { held: false });
+        }
+        if rss_owner != me {
+            (
+                FlowMutation::None,
+                IngressRoute::HandOff {
+                    target: rss_owner,
+                    held: false,
+                    pending: false,
+                    cookie_hops: 0,
+                },
+            )
+        } else {
+            (FlowMutation::None, IngressRoute::Local { held: false })
+        }
+    }
+
+    /// Pending-cookie reservation decision when an unmatched ACK arrives on
+    /// worker `me` which has NO local connection and NO open cookie listener.
+    #[inline]
+    pub fn decide_unmatched_cookie_reserve(
+        me: usize,
+        rss_owner: usize,
+        candidate: Option<usize>,
+        target_is_cookie_listener: impl FnOnce(usize) -> bool,
+        record: FlowRecord,
+        can_insert_pending: bool,
+        can_add_pending_ref: impl FnOnce(usize) -> bool,
+    ) -> (FlowMutation, CookieReserve) {
+        if let Some(holder) = record.holder {
+            return if holder == me {
+                (FlowMutation::None, CookieReserve::Local)
+            } else {
+                (FlowMutation::None, CookieReserve::Redirected(holder))
+            };
+        }
+        if let Some(p) = record.pending {
+            if p.owner_claimed {
+                if rss_owner == me {
+                    return (FlowMutation::None, CookieReserve::Local);
+                }
+                return if can_add_pending_ref(rss_owner) {
+                    (
+                        FlowMutation::AddPendingRef { member: rss_owner },
+                        CookieReserve::Pending { target: rss_owner, cookie_hops: 0 },
+                    )
+                } else {
+                    (FlowMutation::None, CookieReserve::Full)
+                };
+            }
+            if let Some(target) = p.target
+                && target != me
+                && target_is_cookie_listener(target)
+            {
+                return if can_add_pending_ref(target) {
+                    (
+                        FlowMutation::AddPendingRef { member: target },
+                        CookieReserve::Pending { target, cookie_hops: p.target_gen },
+                    )
+                } else {
+                    (FlowMutation::None, CookieReserve::Full)
+                };
+            }
+            // `me` has no open cookie listener (so even if `p.target == Some(me)` from
+            // before a listener close, NEVER return `Local`), or `p.target` is unassigned
+            // or closed its listener: retarget cleanly to a live cookie listener.
+            let Some(next) = candidate else {
+                return (FlowMutation::None, CookieReserve::None);
+            };
+            let next_gen = p.target_gen.saturating_add(1);
+            return if can_add_pending_ref(next) {
+                (
+                    FlowMutation::AddPendingRefAndSetTarget {
+                        member: next,
+                        target: next,
+                        target_gen: next_gen,
+                    },
+                    CookieReserve::Pending { target: next, cookie_hops: next_gen },
+                )
+            } else {
+                (FlowMutation::None, CookieReserve::Full)
+            };
+        }
+        let Some(target) = candidate else {
+            return (FlowMutation::None, CookieReserve::None);
+        };
+        if !can_insert_pending {
+            return (FlowMutation::None, CookieReserve::Full);
+        }
+        (FlowMutation::InsertPending { target }, CookieReserve::Pending { target, cookie_hops: 0 })
+    }
+
+    /// Resolution decision for a queued `pending_cookie == true` handoff packet
+    /// drained on worker `me` when `!local_exists`.
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub fn decide_pending_handoff(
+        me: usize,
+        rss_owner: usize,
+        handoff_hops: u8,
+        has_local_cookie_listener: bool,
+        allow_retarget: bool,
+        candidate: Option<usize>,
+        record: FlowRecord,
+        can_insert_pending: bool,
+        can_add_pending_ref: impl FnOnce(usize) -> bool,
+    ) -> (FlowMutation, PendingDecision) {
+        if let Some(holder) = record.holder {
+            return if holder != me {
+                (FlowMutation::SubPendingRef { member: me }, PendingDecision::Redirected(holder))
+            } else {
+                (FlowMutation::None, PendingDecision::DeliverLocal { holds_pending_ref: true })
+            };
+        }
+        if let Some(p) = record.pending {
+            if p.owner_claimed {
+                if rss_owner != me {
+                    return if can_add_pending_ref(rss_owner) {
+                        (
+                            FlowMutation::TransferPendingRef { from: me, to: rss_owner },
+                            PendingDecision::Pending {
+                                target: rss_owner,
+                                to_claimed_owner: true,
+                                next_hops: 0,
+                            },
+                        )
+                    } else {
+                        (FlowMutation::SubPendingRef { member: me }, PendingDecision::Drop)
+                    };
+                }
+                return (
+                    FlowMutation::None,
+                    PendingDecision::DeliverLocal { holds_pending_ref: true },
+                );
+            }
+            if let Some(target) = p.target
+                && target != me
+            {
+                let next_hops = p.target_gen.max(handoff_hops.saturating_add(1));
+                return if allow_retarget && can_add_pending_ref(target) {
+                    (
+                        FlowMutation::TransferPendingRef { from: me, to: target },
+                        PendingDecision::Pending { target, to_claimed_owner: false, next_hops },
+                    )
+                } else {
+                    (FlowMutation::SubPendingRef { member: me }, PendingDecision::Drop)
+                };
+            }
+            // If `me` was re-targeted BACK after a ping-pong listener migration
+            // (e.g. B -> A -> B), an older-generation packet still sitting in `me`'s
+            // inbox (`handoff_hops < p.target_gen`) must move behind the newer-generation
+            // leading packet (`CookieAck`) already queued in `me`'s inbox!
+            if p.target == Some(me) && handoff_hops < p.target_gen && p.me_refs > 1 {
+                return (
+                    FlowMutation::None,
+                    PendingDecision::RequeueSelf { target_gen: p.target_gen },
+                );
+            }
+            if has_local_cookie_listener {
+                let mutation = if p.target.is_none() {
+                    FlowMutation::SetPendingTarget { target: me }
+                } else {
+                    FlowMutation::None
+                };
+                return (mutation, PendingDecision::DeliverLocal { holds_pending_ref: true });
+            }
+            if allow_retarget
+                && let Some(next) = candidate
+                && can_add_pending_ref(next)
+            {
+                let next_gen = p.target_gen.max(handoff_hops).saturating_add(1);
+                return (
+                    FlowMutation::TransferPendingRefAndSetTarget {
+                        from: me,
+                        to: next,
+                        target: next,
+                        target_gen: next_gen,
+                    },
+                    PendingDecision::Pending {
+                        target: next,
+                        to_claimed_owner: false,
+                        next_hops: next_gen,
+                    },
+                );
+            }
+            return (FlowMutation::SubPendingRef { member: me }, PendingDecision::None);
+        }
+        // Neither active redirect nor pending record remains.
+        if me != rss_owner {
+            // Re-verify with the authoritative RSS owner before a non-owner can
+            // materialize a connection from an orphaned pending packet.
+            return if allow_retarget {
+                (FlowMutation::None, PendingDecision::ForwardToOwner(rss_owner))
+            } else {
+                (FlowMutation::None, PendingDecision::Drop)
+            };
+        }
+        if has_local_cookie_listener {
+            return (
+                FlowMutation::None,
+                PendingDecision::DeliverLocal { holds_pending_ref: false },
+            );
+        }
+        if allow_retarget
+            && let Some(next) = candidate
+            && can_insert_pending
+        {
+            return (
+                FlowMutation::InsertPending { target: next },
+                PendingDecision::Pending {
+                    target: next,
+                    to_claimed_owner: false,
+                    next_hops: handoff_hops.saturating_add(1),
+                },
+            );
+        }
+        (FlowMutation::None, PendingDecision::None)
+    }
+
+    /// Resolution decision for a queued non-`pending_cookie` handoff packet
+    /// drained on worker `me` when `!local_exists`.
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub fn decide_non_pending_handoff(
+        me: usize,
+        rss_owner: usize,
+        handoff_held: bool,
+        handoff_syn: bool,
+        handoff_redirected: bool,
+        handoff_rst: bool,
+        has_local_cookie_listener: bool,
+        has_local_stateless_syn_listener: bool,
+        allow_retarget: bool,
+        candidate: Option<usize>,
+        record: FlowRecord,
+        can_add_pending_ref: impl FnOnce(usize) -> bool,
+    ) -> (FlowMutation, NonPendingHandoffDecision) {
+        if let Some(holder) = record.holder {
+            return if holder != me {
+                (FlowMutation::None, NonPendingHandoffDecision::ForwardHeld { holder })
+            } else {
+                (FlowMutation::None, NonPendingHandoffDecision::DeliverLocal { still_held: true })
+            };
+        }
+        if !handoff_syn
+            && let Some(p) = record.pending
+        {
+            if p.owner_claimed {
+                if rss_owner != me {
+                    return if can_add_pending_ref(rss_owner) {
+                        (
+                            FlowMutation::AddPendingRef { member: rss_owner },
+                            NonPendingHandoffDecision::ForwardPending {
+                                target: rss_owner,
+                                to_claimed_owner: true,
+                                next_hops: 0,
+                            },
+                        )
+                    } else {
+                        (FlowMutation::None, NonPendingHandoffDecision::Drop)
+                    };
+                }
+                return (
+                    FlowMutation::None,
+                    NonPendingHandoffDecision::DeliverLocal { still_held: false },
+                );
+            }
+            if let Some(target) = p.target
+                && target != me
+            {
+                return if can_add_pending_ref(target) {
+                    (
+                        FlowMutation::AddPendingRef { member: target },
+                        NonPendingHandoffDecision::ForwardPending {
+                            target,
+                            to_claimed_owner: false,
+                            next_hops: p.target_gen,
+                        },
+                    )
+                } else {
+                    (FlowMutation::None, NonPendingHandoffDecision::Drop)
+                };
+            }
+            if me == rss_owner {
+                return (
+                    FlowMutation::None,
+                    NonPendingHandoffDecision::DeliverLocal { still_held: false },
+                );
+            }
+            if p.target == Some(me) && has_local_cookie_listener {
+                return (
+                    FlowMutation::None,
+                    NonPendingHandoffDecision::DeliverLocal { still_held: false },
+                );
+            }
+            if allow_retarget {
+                if !handoff_rst
+                    && let Some(next) = candidate
+                    && can_add_pending_ref(next)
+                {
+                    let next_gen = p.target_gen.saturating_add(1);
+                    return (
+                        FlowMutation::AddPendingRefAndSetTarget {
+                            member: next,
+                            target: next,
+                            target_gen: next_gen,
+                        },
+                        NonPendingHandoffDecision::ForwardPending {
+                            target: next,
+                            to_claimed_owner: false,
+                            next_hops: next_gen,
+                        },
+                    );
+                }
+                return (
+                    FlowMutation::None,
+                    NonPendingHandoffDecision::ForwardToOwner { owner: rss_owner },
+                );
+            }
+            return (FlowMutation::None, NonPendingHandoffDecision::Drop);
+        }
+        // Neither active redirect nor pending record exists.
+        if me == rss_owner {
+            return (
+                FlowMutation::None,
+                NonPendingHandoffDecision::DeliverLocal { still_held: false },
+            );
+        }
+        // Non-owner has no local connection and no authoritative redirect/pending
+        // entry. Only stateless SYN-ACKs (while still in stateless-SYN mode) and
+        // unmatched cookie RSTs may run locally; every other stale `held` or
+        // drained-Overflow packet MUST return to the RSS owner for arbitration.
+        if handoff_syn && handoff_redirected && !handoff_held && has_local_stateless_syn_listener {
+            return (
+                FlowMutation::None,
+                NonPendingHandoffDecision::DeliverLocal { still_held: false },
+            );
+        }
+        if handoff_rst && handoff_redirected && !handoff_held && has_local_cookie_listener {
+            return (
+                FlowMutation::None,
+                NonPendingHandoffDecision::DeliverLocal { still_held: false },
+            );
+        }
+        if allow_retarget {
+            (FlowMutation::None, NonPendingHandoffDecision::ForwardToOwner { owner: rss_owner })
+        } else {
+            (FlowMutation::None, NonPendingHandoffDecision::Drop)
+        }
+    }
+
+    /// Redirect decision when RSS owner `me` receives a SYN for an unheard port.
+    #[inline]
+    pub fn decide_syn_redirect(
+        selected_listener: Option<(usize, bool)>,
+        record: FlowRecord,
+        can_insert_redirect: bool,
+    ) -> (FlowMutation, SynRedirectDecision) {
+        if let Some(holder) = record.holder {
+            return (
+                FlowMutation::None,
+                SynRedirectDecision::To { holder, inserted: false },
+            );
+        }
+        let Some((listener, stateless_syn)) = selected_listener else {
+            return (FlowMutation::None, SynRedirectDecision::Nobody);
+        };
+        if let Some(p) = record.pending {
+            if p.owner_claimed {
+                return (FlowMutation::None, SynRedirectDecision::Nobody);
+            }
+            if stateless_syn {
+                return (FlowMutation::None, SynRedirectDecision::Stateless(listener));
+            }
+            if p.target.is_some_and(|t| t != listener) {
+                return (FlowMutation::None, SynRedirectDecision::Nobody);
+            }
+        }
+        if stateless_syn {
+            return (FlowMutation::None, SynRedirectDecision::Stateless(listener));
+        }
+        if !can_insert_redirect {
+            return (FlowMutation::None, SynRedirectDecision::Full);
+        }
+        (
+            FlowMutation::InsertHolder { holder: listener },
+            SynRedirectDecision::To { holder: listener, inserted: true },
+        )
+    }
+
+    /// Ownership claim decision when worker `me` materializes a connection for
+    /// a 4-tuple whose RSS owner is `rss_owner`.
+    #[inline]
+    pub fn decide_claim_on_open(
+        me: usize,
+        rss_owner: usize,
+        from_pending: bool,
+        already_held_in_time_wait: bool,
+        record: FlowRecord,
+        can_insert_redirect: bool,
+    ) -> (FlowMutation, ClaimDecision) {
+        if me != rss_owner {
+            if already_held_in_time_wait {
+                return (
+                    FlowMutation::ClearPending,
+                    ClaimDecision::Accepted { hold_redirect: false },
+                );
+            }
+            if let Some(holder) = record.holder {
+                return if holder == me {
+                    (FlowMutation::ClearPending, ClaimDecision::Accepted { hold_redirect: true })
+                } else {
+                    let m = if from_pending {
+                        FlowMutation::SubPendingRef { member: me }
+                    } else {
+                        FlowMutation::None
+                    };
+                    (m, ClaimDecision::Rejected)
+                };
+            }
+            if record.pending.is_some_and(|p| p.owner_claimed) {
+                let m = if from_pending {
+                    FlowMutation::SubPendingRef { member: me }
+                } else {
+                    FlowMutation::None
+                };
+                return (m, ClaimDecision::Rejected);
+            }
+            if can_insert_redirect {
+                return (
+                    FlowMutation::InsertHolderAndClearPending { holder: me },
+                    ClaimDecision::Accepted { hold_redirect: true },
+                );
+            }
+            let m = if from_pending {
+                FlowMutation::SubPendingRef { member: me }
+            } else {
+                FlowMutation::None
+            };
+            return (m, ClaimDecision::Rejected);
+        }
+        if record.holder.is_some_and(|h| h != me) {
+            let m = if from_pending {
+                FlowMutation::SubPendingRef { member: me }
+            } else {
+                FlowMutation::None
+            };
+            return (m, ClaimDecision::Rejected);
+        }
+        (
+            FlowMutation::PromoteOwnerPending { owner: me, release_self_ref: from_pending },
+            ClaimDecision::Accepted { hold_redirect: false },
+        )
+    }
+
+    /// Whether a non-owner worker finishing a `held` SYN without a connection
+    /// (e.g., Overflow stateless cookie SYN-ACK) should release its redirect.
+    #[inline]
+    pub const fn decide_syn_held_release(
+        time_wait_holds: bool,
+        before_exists: bool,
+        after_exists: bool,
+    ) -> bool {
+        !time_wait_holds && !before_exists && !after_exists
+    }
+}
 
 pub use crate::toeplitz::DEFAULT_KEY as DEFAULT_FLOW_KEY;
 
@@ -74,6 +963,9 @@ struct Shared {
     slots: Box<[Slot]>,
     registry: Mutex<Registry>,
     listened: Box<[AtomicU64]>,
+    cookie_listened: Box<[AtomicU64]>,
+    cookie_listeners: AtomicUsize,
+    syn_cookie_keys: OnceLock<[[u8; 16]; 2]>,
     memory: Option<ntcp::SharedBufferMemory>,
 }
 
@@ -167,9 +1059,31 @@ fn select(table: &[usize], toeplitz: &Toeplitz, hash: impl FnOnce(&Toeplitz) -> 
     }
 }
 
+const HELD_MASK: u64 = u32::MAX as u64;
+
+#[inline]
+fn pack_counts(held: usize, pending: usize) -> u64 {
+    debug_assert!(held <= u32::MAX as usize && pending <= u32::MAX as usize);
+    ((pending as u64) << 32) | (held as u64)
+}
+
+#[inline]
+fn unpack_held(counts: u64) -> usize {
+    (counts & HELD_MASK) as usize
+}
+
+#[inline]
+fn unpack_pending(counts: u64) -> usize {
+    (counts >> 32) as usize
+}
+
 struct Slot {
     address: AtomicU64,
-    held: AtomicUsize,
+    // Low 32 bits: active redirected flows in `redirected.map`.
+    // High 32 bits: in-flight pending cookie handoffs in `redirected.pending`.
+    // Packed in one atomic so `claim()` promoting pending -> held never exposes
+    // a tear window where a lock-free reader sees both counts as zero.
+    counts: AtomicU64,
     redirected: Mutex<Redirected>,
     inbox: Inbox<Handoff>,
     wake: Wake,
@@ -177,18 +1091,96 @@ struct Slot {
     handoff_memory_woken: AtomicBool,
 }
 
-// Pre-reserved SipHash map bounded to `bound` flows; reserving 2*bound keeps load < 0.5
-// so hashbrown rehashes in place without allocating on the packet path.
+impl Slot {
+    #[inline]
+    fn publish_counts(&self, redirected: &Redirected) {
+        self.counts.store(
+            pack_counts(redirected.map.len(), redirected.pending.len()),
+            Ordering::Release,
+        );
+    }
+}
+
+const PENDING_UNASSIGNED: usize = usize::MAX;
+const INLINE_PENDING_HOLDERS: usize = 8;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct PendingEntry {
+    target: usize,
+    owner_claimed: bool,
+    target_gen: u8,
+    total: u32,
+    holders: [(u32, u32); INLINE_PENDING_HOLDERS],
+    holder_len: u8,
+}
+
+impl PendingEntry {
+    fn single(target: usize) -> Self {
+        let mut holders = [(0u32, 0u32); INLINE_PENDING_HOLDERS];
+        holders[0] = (target as u32, 1);
+        Self {
+            target,
+            owner_claimed: false,
+            target_gen: 0,
+            total: 1,
+            holders,
+            holder_len: 1,
+        }
+    }
+
+    fn inline_pos(&self, member: u32) -> Option<usize> {
+        let len = usize::from(self.holder_len);
+        self.holders[..len].iter().position(|&(m, _)| m == member)
+    }
+
+    fn remove_inline_at(&mut self, pos: usize) -> u32 {
+        let count = self.holders[pos].1;
+        let last = usize::from(self.holder_len) - 1;
+        self.holders[pos] = self.holders[last];
+        self.holders[last] = (0, 0);
+        self.holder_len -= 1;
+        count
+    }
+
+    fn inline_count(&self, member: u32) -> u32 {
+        self.inline_pos(member).map_or(0, |pos| self.holders[pos].1)
+    }
+}
+
+// Pre-reserved SipHash maps bounded to `bound` active redirects and `pending_bound`
+// in-flight cookie handoffs; reserving 2*bound keeps load < 0.5 so hashbrown
+// rehashes in place without allocating on the packet path.
 struct Redirected {
     map: HashMap<u64, usize>,
     bound: usize,
+    pending: HashMap<u64, PendingEntry>,
+    pending_bound: usize,
+    pending_overflow: HashMap<(u64, usize), u32>,
+    pending_overflow_bound: usize,
 }
 
 impl Redirected {
-    fn new(bound: usize) -> Result<Self> {
+    fn new(bound: usize, pending_bound: usize, members: usize) -> Result<Self> {
+        if u32::try_from(bound).is_err()
+            || u32::try_from(pending_bound).is_err()
+            || u32::try_from(members).is_err()
+        {
+            return Err(Error::Capacity);
+        }
         let mut map = HashMap::new();
         map.try_reserve(bound.checked_mul(2).ok_or(Error::Capacity)?).map_err(|_| Error::Capacity)?;
-        Ok(Self { map, bound })
+        let mut pending = HashMap::new();
+        pending
+            .try_reserve(pending_bound.checked_mul(2).ok_or(Error::Capacity)?)
+            .map_err(|_| Error::Capacity)?;
+        let pending_overflow_bound = if members > INLINE_PENDING_HOLDERS { pending_bound } else { 0 };
+        let mut pending_overflow = HashMap::new();
+        if pending_overflow_bound != 0 {
+            pending_overflow
+                .try_reserve(pending_overflow_bound.checked_mul(2).ok_or(Error::Capacity)?)
+                .map_err(|_| Error::Capacity)?;
+        }
+        Ok(Self { map, bound, pending, pending_bound, pending_overflow, pending_overflow_bound })
     }
     fn get(&self, key: u64) -> Option<usize> { self.map.get(&key).copied() }
     fn insert(&mut self, key: u64, member: usize) -> Result<usize> {
@@ -207,7 +1199,244 @@ impl Redirected {
             _ => false,
         }
     }
-    fn purge(&mut self, member: usize) { self.map.retain(|_, &mut m| m != member); }
+    fn insert_pending(&mut self, key: u64, target: usize) -> bool {
+        if self.pending.len() >= self.pending_bound {
+            return false;
+        }
+        self.pending.insert(key, PendingEntry::single(target));
+        true
+    }
+    fn add_pending_ref(&mut self, key: u64, member: usize) -> bool {
+        let Some(entry) = self.pending.get_mut(&key) else {
+            return false;
+        };
+        let member_u32 = member as u32;
+        if let Some(pos) = entry.inline_pos(member_u32) {
+            entry.holders[pos].1 = entry.holders[pos].1.saturating_add(1);
+            entry.total = entry.total.saturating_add(1);
+            return true;
+        }
+        if usize::from(entry.holder_len) < INLINE_PENDING_HOLDERS {
+            let pos = usize::from(entry.holder_len);
+            entry.holders[pos] = (member_u32, 1);
+            entry.holder_len += 1;
+            entry.total = entry.total.saturating_add(1);
+            return true;
+        }
+        if let Some(count) = self.pending_overflow.get_mut(&(key, member)) {
+            *count = count.saturating_add(1);
+            entry.total = entry.total.saturating_add(1);
+            return true;
+        }
+        if self.pending_overflow.len() >= self.pending_overflow_bound {
+            return false;
+        }
+        self.pending_overflow.insert((key, member), 1);
+        entry.total = entry.total.saturating_add(1);
+        true
+    }
+    fn sub_pending_ref(&mut self, key: u64, member: usize) -> bool {
+        let Entry::Occupied(mut occupied) = self.pending.entry(key) else {
+            return false;
+        };
+        let member_u32 = member as u32;
+        let decremented = {
+            let entry = occupied.get_mut();
+            if let Some(pos) = entry.inline_pos(member_u32) {
+                if entry.holders[pos].1 <= 1 {
+                    let _ = entry.remove_inline_at(pos);
+                } else {
+                    entry.holders[pos].1 -= 1;
+                }
+                entry.total = entry.total.saturating_sub(1);
+                true
+            } else if let Entry::Occupied(mut ov) = self.pending_overflow.entry((key, member)) {
+                if *ov.get() <= 1 {
+                    ov.remove();
+                } else {
+                    *ov.get_mut() -= 1;
+                }
+                entry.total = entry.total.saturating_sub(1);
+                true
+            } else {
+                false
+            }
+        };
+        if !decremented {
+            return false;
+        }
+        if occupied.get().total == 0 {
+            occupied.remove();
+            if !self.pending_overflow.is_empty() {
+                self.pending_overflow.retain(|&(k, _), _| k != key);
+            }
+        }
+        true
+    }
+    fn transfer_pending_ref(&mut self, key: u64, from: usize, to: usize) -> bool {
+        if from == to {
+            return self.pending.contains_key(&key);
+        }
+        if !self.add_pending_ref(key, to) {
+            return false;
+        }
+        let _ = self.sub_pending_ref(key, from);
+        true
+    }
+    fn remove_pending(&mut self, key: u64) -> bool {
+        let removed = self.pending.remove(&key).is_some();
+        if removed && !self.pending_overflow.is_empty() {
+            self.pending_overflow.retain(|&(k, _), _| k != key);
+        }
+        removed
+    }
+    fn snapshot(&self, key: u64, me: usize) -> ownership_kernel::FlowRecord {
+        ownership_kernel::FlowRecord {
+            holder: self.map.get(&key).copied(),
+            pending: self.pending.get(&key).map(|entry| {
+                let inline = entry.inline_count(me as u32);
+                let me_refs = if inline != 0 {
+                    inline
+                } else if !self.pending_overflow.is_empty() {
+                    self.pending_overflow.get(&(key, me)).copied().unwrap_or(0)
+                } else {
+                    0
+                };
+                ownership_kernel::PendingSnapshot {
+                    target: (entry.target != PENDING_UNASSIGNED).then_some(entry.target),
+                    target_gen: entry.target_gen,
+                    owner_claimed: entry.owner_claimed,
+                    total_refs: entry.total,
+                    me_refs,
+                }
+            }),
+        }
+    }
+    fn can_insert_redirect(&self, key: u64) -> bool {
+        self.map.contains_key(&key) || self.map.len() < self.bound
+    }
+    fn can_insert_pending(&self) -> bool {
+        self.pending.len() < self.pending_bound
+    }
+    fn can_add_pending_ref(&self, key: u64, member: usize) -> bool {
+        let Some(entry) = self.pending.get(&key) else {
+            return false;
+        };
+        let member_u32 = member as u32;
+        if entry.inline_pos(member_u32).is_some()
+            || usize::from(entry.holder_len) < INLINE_PENDING_HOLDERS
+        {
+            return true;
+        }
+        self.pending_overflow.contains_key(&(key, member))
+            || self.pending_overflow.len() < self.pending_overflow_bound
+    }
+    fn apply(&mut self, key: u64, mutation: ownership_kernel::FlowMutation) -> bool {
+        use ownership_kernel::FlowMutation;
+        match mutation {
+            FlowMutation::None => false,
+            FlowMutation::InsertHolder { holder } => {
+                let inserted = self.insert(key, holder).is_ok();
+                debug_assert!(inserted);
+                inserted
+            }
+            FlowMutation::InsertHolderAndClearPending { holder } => {
+                let ok = self.insert(key, holder).ok() == Some(holder);
+                debug_assert!(ok);
+                if ok {
+                    self.remove_pending(key);
+                }
+                true
+            }
+            FlowMutation::RemoveHolder { holder } => self.remove(key, holder),
+            FlowMutation::InsertPending { target } => {
+                let ok = self.insert_pending(key, target);
+                debug_assert!(ok);
+                ok
+            }
+            FlowMutation::AddPendingRef { member } => {
+                let ok = self.add_pending_ref(key, member);
+                debug_assert!(ok);
+                ok
+            }
+            FlowMutation::AddPendingRefAndSetTarget { member, target, target_gen } => {
+                let ok = self.add_pending_ref(key, member);
+                debug_assert!(ok);
+                if ok && let Some(entry) = self.pending.get_mut(&key) {
+                    entry.target = target;
+                    entry.target_gen = target_gen;
+                }
+                ok
+            }
+            FlowMutation::SetPendingTarget { target } => {
+                if let Some(entry) = self.pending.get_mut(&key) {
+                    entry.target = target;
+                }
+                false
+            }
+            FlowMutation::SubPendingRef { member } => self.sub_pending_ref(key, member),
+            FlowMutation::TransferPendingRef { from, to } => {
+                let ok = self.transfer_pending_ref(key, from, to);
+                debug_assert!(ok);
+                ok
+            }
+            FlowMutation::TransferPendingRefAndSetTarget { from, to, target, target_gen } => {
+                let ok = self.transfer_pending_ref(key, from, to);
+                debug_assert!(ok);
+                if ok && let Some(entry) = self.pending.get_mut(&key) {
+                    entry.target = target;
+                    entry.target_gen = target_gen;
+                }
+                ok
+            }
+            FlowMutation::ClearPending => self.remove_pending(key),
+            FlowMutation::PromoteOwnerPending { owner, release_self_ref } => {
+                let mut changed = false;
+                if release_self_ref {
+                    changed |= self.sub_pending_ref(key, owner);
+                }
+                if let Some(entry) = self.pending.get_mut(&key) {
+                    entry.target = owner;
+                    entry.owner_claimed = true;
+                    changed = true;
+                }
+                changed
+            }
+        }
+    }
+    fn purge(&mut self, member: usize) {
+        self.map.retain(|_, &mut m| m != member);
+        let member_u32 = member as u32;
+        let overflow = &mut self.pending_overflow;
+        self.pending.retain(|&key, entry| {
+            let mut dropped = 0u32;
+            if let Some(pos) = entry.inline_pos(member_u32) {
+                dropped = dropped.saturating_add(entry.remove_inline_at(pos));
+            }
+            if !overflow.is_empty()
+                && let Some(ov_count) = overflow.remove(&(key, member))
+            {
+                dropped = dropped.saturating_add(ov_count);
+            }
+            entry.total = entry.total.saturating_sub(dropped);
+            if entry.total == 0 {
+                if !overflow.is_empty() {
+                    overflow.retain(|&(k, _), _| k != key);
+                }
+                return false;
+            }
+            if entry.target == member {
+                if entry.owner_claimed {
+                    if !overflow.is_empty() {
+                        overflow.retain(|&(k, _), _| k != key);
+                    }
+                    return false;
+                }
+                entry.target = PENDING_UNASSIGNED;
+            }
+            true
+        });
+    }
 }
 
 #[inline]
@@ -237,27 +1466,117 @@ impl Wake {
     }
 }
 
+pub(crate) const LISTENER_STATELESS_SYN: u8 = 1 << 0;
+pub(crate) const LISTENER_COOKIES_ENABLED: u8 = 1 << 1;
+
 struct Registry {
-    listening: Vec<(u16, usize)>,
+    listening: Vec<(u16, usize, u8)>,
+    next_cookie_epoch: u64,
+    port_epochs: HashMap<u16, (u64, Arc<AtomicU64>)>,
     reserved: usize,
     reassembly: Vec<Option<Option<usize>>>,
 }
 
 impl Registry {
     fn listeners(&self, port: u16) -> Range<usize> {
-        let start = self.listening.partition_point(|&(p, _)| p < port);
-        start..self.listening.partition_point(|&(p, _)| p <= port)
+        let start = self.listening.partition_point(|&(p, _, _)| p < port);
+        start..self.listening.partition_point(|&(p, _, _)| p <= port)
     }
-    fn listen(&mut self, port: u16, member: usize, listened: &[AtomicU64]) {
-        let at = self.listening.partition_point(|&entry| entry < (port, member));
-        self.listening.insert(at, (port, member));
-        listened[usize::from(port) / 64].fetch_or(1 << (port % 64), Ordering::Release);
+    fn is_cookie_listener(&self, port: u16, member: usize) -> bool {
+        self.listening
+            .binary_search_by_key(&(port, member), |&(p, m, _)| (p, m))
+            .is_ok_and(|at| (self.listening[at].2 & LISTENER_COOKIES_ENABLED) != 0)
     }
-    fn unlisten(&mut self, port: u16, member: usize, listened: &[AtomicU64]) {
-        if let Ok(at) = self.listening.binary_search(&(port, member)) {
-            self.listening.remove(at);
-            if self.listeners(port).is_empty() {
-                listened[usize::from(port) / 64].fetch_and(!(1 << (port % 64)), Ordering::Release);
+    fn listen(
+        &mut self,
+        port: u16,
+        member: usize,
+        flags: u8,
+        listened: &[AtomicU64],
+        cookie_listened: &[AtomicU64],
+        cookie_listeners: &AtomicUsize,
+    ) -> (u64, Arc<AtomicU64>) {
+        let was_empty = self.listeners(port).is_empty();
+        let at = self.listening.partition_point(|&(p, m, _)| (p, m) < (port, member));
+        self.listening.insert(at, (port, member, flags));
+        let word = usize::from(port) / 64;
+        let bit = 1u64 << (port % 64);
+        listened[word].fetch_or(bit, Ordering::Release);
+        if (flags & LISTENER_COOKIES_ENABLED) != 0 {
+            cookie_listened[word].fetch_or(bit, Ordering::Release);
+            cookie_listeners.fetch_add(1, Ordering::Release);
+        }
+        if was_empty {
+            self.next_cookie_epoch = self.next_cookie_epoch.wrapping_add(1).max(1);
+            let epoch = self.next_cookie_epoch;
+            let last_cookie_us = Arc::new(AtomicU64::new(0));
+            self.port_epochs.insert(port, (epoch, last_cookie_us.clone()));
+            (epoch, last_cookie_us)
+        } else {
+            let (epoch, last_cookie_us) = self
+                .port_epochs
+                .get(&port)
+                .expect("active port has cookie epoch");
+            (*epoch, last_cookie_us.clone())
+        }
+    }
+    fn set_cookie_flags(
+        &mut self,
+        port: u16,
+        member: usize,
+        flags: u8,
+        cookie_listened: &[AtomicU64],
+        cookie_listeners: &AtomicUsize,
+    ) {
+        if let Ok(at) = self.listening.binary_search_by_key(&(port, member), |&(p, m, _)| (p, m)) {
+            let old = self.listening[at].2;
+            self.listening[at].2 = flags;
+            let old_en = (old & LISTENER_COOKIES_ENABLED) != 0;
+            let new_en = (flags & LISTENER_COOKIES_ENABLED) != 0;
+            if old_en != new_en {
+                let word = usize::from(port) / 64;
+                let bit = 1u64 << (port % 64);
+                if new_en {
+                    cookie_listened[word].fetch_or(bit, Ordering::Release);
+                    cookie_listeners.fetch_add(1, Ordering::Release);
+                } else {
+                    cookie_listeners.fetch_sub(1, Ordering::Release);
+                    let range = self.listeners(port);
+                    if !self.listening[range]
+                        .iter()
+                        .any(|&(_, _, f)| (f & LISTENER_COOKIES_ENABLED) != 0)
+                    {
+                        cookie_listened[word].fetch_and(!bit, Ordering::Release);
+                    }
+                }
+            }
+        }
+    }
+    fn unlisten(
+        &mut self,
+        port: u16,
+        member: usize,
+        listened: &[AtomicU64],
+        cookie_listened: &[AtomicU64],
+        cookie_listeners: &AtomicUsize,
+    ) {
+        if let Ok(at) = self.listening.binary_search_by_key(&(port, member), |&(p, m, _)| (p, m)) {
+            let (_, _, old) = self.listening.remove(at);
+            let range = self.listeners(port);
+            let word = usize::from(port) / 64;
+            let bit = 1u64 << (port % 64);
+            if range.is_empty() {
+                listened[word].fetch_and(!bit, Ordering::Release);
+                self.port_epochs.remove(&port);
+            }
+            if (old & LISTENER_COOKIES_ENABLED) != 0 {
+                cookie_listeners.fetch_sub(1, Ordering::Release);
+                if !self.listening[range]
+                    .iter()
+                    .any(|&(_, _, f)| (f & LISTENER_COOKIES_ENABLED) != 0)
+                {
+                    cookie_listened[word].fetch_and(!bit, Ordering::Release);
+                }
             }
         }
     }
@@ -285,12 +1604,13 @@ impl SharedFlows {
                 hashed_ownership(key, table, Some((prefix, prefix_mask)), limits.members)?
             }
         };
+        let pending_bound = limits.inbox_packets.max(limits.redirected_flows);
         let mut slots = reserve_vec(limits.members)?;
         for _ in 0..limits.members {
             slots.push(Slot {
                 address: AtomicU64::new(0),
-                held: AtomicUsize::new(0),
-                redirected: Mutex::new(Redirected::new(limits.redirected_flows)?),
+                counts: AtomicU64::new(0),
+                redirected: Mutex::new(Redirected::new(limits.redirected_flows, pending_bound, limits.members)?),
                 inbox: Inbox::new(limits.inbox_packets, limits.packet_bytes)?,
                 wake: Wake::default(),
                 handoff_memory_waiting: AtomicBool::new(false),
@@ -299,6 +1619,7 @@ impl SharedFlows {
         }
         let reassembly = reserve_with(limits.members, || None)?;
         let listened = reserve_with(1 << 10, AtomicU64::default)?;
+        let cookie_listened = reserve_with(1 << 10, AtomicU64::default)?;
         let memory = match limits.memory_batch_bytes {
             0 => None,
             batch => Some(
@@ -311,8 +1632,17 @@ impl SharedFlows {
                 ownership,
                 limits,
                 slots: slots.into_boxed_slice(),
-                registry: Mutex::new(Registry { listening: Vec::new(), reserved: 0, reassembly }),
+                registry: Mutex::new(Registry {
+                    listening: Vec::new(),
+                    next_cookie_epoch: 0,
+                    port_epochs: HashMap::new(),
+                    reserved: 0,
+                    reassembly,
+                }),
                 listened: listened.into_boxed_slice(),
+                cookie_listened: cookie_listened.into_boxed_slice(),
+                cookie_listeners: AtomicUsize::new(0),
+                syn_cookie_keys: OnceLock::new(),
                 memory,
             }),
         })
@@ -322,11 +1652,14 @@ impl SharedFlows {
     pub fn buffer_memory(&self) -> Option<&ntcp::SharedBufferMemory> { self.shared.memory.as_ref() }
     /// Member currently owning the IPv4 TCP flow between `local` and `remote` (including redirects).
     pub fn owner(&self, local: SocketAddrV4, remote: SocketAddrV4) -> Option<usize> {
-        self.shared.flow(local, remote, None).map(|(member, _)| member)
+        self.shared.flow(local, remote, None).map(|(member, _, _)| member)
     }
     /// Count of flows in `member`'s share currently held by other members via SYN redirect.
     pub fn redirected(&self, member: usize) -> usize {
-        self.shared.slots.get(member).map_or(0, |slot| slot.held.load(Ordering::Acquire))
+        self.shared
+            .slots
+            .get(member)
+            .map_or(0, |slot| unpack_held(slot.counts.load(Ordering::Acquire)))
     }
     /// Member responsible for reassembling IPv4 fragments from `source` to `destination`.
     pub fn reassembler(&self, source: Ipv4Addr, destination: Ipv4Addr) -> Option<usize> {
@@ -368,15 +1701,30 @@ impl SharedFlows {
             }
             _ => {}
         }
-        let listening = reserve_vec(listeners)?;
+        let mut listening = HashMap::new();
+        listening
+            .try_reserve(listeners.checked_mul(2).ok_or(Error::Capacity)?)
+            .map_err(|_| Error::Capacity)?;
         let reserved = registry.reserved.checked_add(listeners).ok_or(Error::Capacity)?;
         let len = registry.listening.len();
         registry.listening.try_reserve_exact(reserved - len).map_err(|_| Error::Capacity)?;
+        let epoch_cap = reserved.checked_mul(2).ok_or(Error::Capacity)?;
+        let epoch_len = registry.port_epochs.len();
+        if epoch_cap > epoch_len {
+            registry.port_epochs.try_reserve(epoch_cap - epoch_len).map_err(|_| Error::Capacity)?;
+        }
         registry.reserved = reserved;
         slot.inbox.drain_handed(shared.limits.inbox_packets, |_, _| {});
         slot.wake.woken.store(false, Ordering::Relaxed);
         slot.address.store(word, Ordering::Release);
-        Ok(Member { shared: shared.clone(), index, address, listeners, listening })
+        Ok(Member {
+            shared: shared.clone(),
+            index,
+            address,
+            listeners,
+            listening,
+            initial_cookie_flags: AtomicU8::new(0),
+        })
     }
 }
 
@@ -386,16 +1734,71 @@ impl Shared {
             hash.ipv4_ports(*remote.ip(), *local.ip(), remote.port(), local.port())
         })
     }
-    fn flow(&self, local: SocketAddrV4, remote: SocketAddrV4, me: Option<(usize, Ipv4Addr)>) -> Option<(usize, bool)> {
+    fn flow(&self, local: SocketAddrV4, remote: SocketAddrV4, me: Option<(usize, Ipv4Addr)>) -> Option<(usize, bool, bool)> {
         let owner = self.flow_owner(local, remote, me)?;
         let slot = &self.slots[owner];
-        if slot.held.load(Ordering::Acquire) == 0 {
-            return Some((owner, false));
+        if slot.counts.load(Ordering::Acquire) == 0 {
+            return Some((owner, false, false));
         }
-        Some(match lock(&slot.redirected).get(flow_key(local, remote)) {
-            Some(holder) => (holder, true),
-            None => (owner, false),
-        })
+        let key = flow_key(local, remote);
+        let redirected = lock(&slot.redirected);
+        if let Some(holder) = redirected.get(key) {
+            Some((holder, true, false))
+        } else if let Some(entry) = redirected.pending.get(&key) {
+            if entry.target == PENDING_UNASSIGNED {
+                Some((owner, false, false))
+            } else {
+                Some((entry.target, false, !entry.owner_claimed))
+            }
+        } else {
+            Some((owner, false, false))
+        }
+    }
+    fn flow_for_handoff_with_local(
+        &self,
+        local: SocketAddrV4,
+        remote: SocketAddrV4,
+        me: (usize, Ipv4Addr),
+        inlet_pending: bool,
+        is_local_connection: impl FnOnce(SocketAddrV4, SocketAddrV4) -> bool,
+    ) -> Option<ownership_kernel::IngressRoute> {
+        let owner = self.flow_owner(local, remote, Some(me))?;
+        let slot = &self.slots[owner];
+        let counts = slot.counts.load(Ordering::Acquire);
+        if counts == 0 {
+            return Some(if owner != me.0 {
+                ownership_kernel::IngressRoute::HandOff {
+                    target: owner,
+                    held: false,
+                    pending: false,
+                    cookie_hops: 0,
+                }
+            } else {
+                ownership_kernel::IngressRoute::Local { held: false }
+            });
+        }
+        // When no active redirects exist (`held == 0`), an established local
+        // connection on the RSS owner cannot collide with any in-flight pending
+        // cookie handoff for another 4-tuple; bypass the mutex/map path.
+        let local_exists = is_local_connection(local, remote);
+        if owner == me.0 && unpack_held(counts) == 0 && local_exists {
+            return Some(ownership_kernel::IngressRoute::Local { held: false });
+        }
+        let key = flow_key(local, remote);
+        let mut redirected = lock(&slot.redirected);
+        let record = redirected.snapshot(key, me.0);
+        let (mutation, route) = ownership_kernel::decide_ingress_route(
+            me.0,
+            owner,
+            local_exists,
+            inlet_pending,
+            record,
+            |member| redirected.can_add_pending_ref(key, member),
+        );
+        if redirected.apply(key, mutation) {
+            slot.publish_counts(&redirected);
+        }
+        Some(route)
     }
     fn route(
         &self,
@@ -440,18 +1843,35 @@ impl Shared {
 pub(crate) enum Key {
     Local,
     Fragment { source: Ipv4Addr, destination: Ipv4Addr },
-    Flow { local: SocketAddrV4, remote: SocketAddrV4, syn: bool },
+    Flow { local: SocketAddrV4, remote: SocketAddrV4, syn: bool, ack: bool, rst: bool },
 }
 
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct Route {
     pub(crate) to: Option<usize>,
     pub(crate) held: bool,
+    pub(crate) pending: bool,
 }
 
+pub(crate) use ownership_kernel::{
+    ClaimDecision, CookieReserve, IngressRoute, NonPendingHandoffDecision, PendingDecision,
+    SynRedirectDecision,
+};
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum CookieRetarget {
+    Pending(usize),
+    Redirected(usize),
+    None,
+}
+
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Redirect {
     To(usize),
+    Stateless(usize),
     Full,
     Nobody,
 }
@@ -469,6 +1889,8 @@ impl Held {
 const ICMP: u8 = 1;
 const TCP: u8 = 6;
 const SYN: u8 = 0x02;
+const RST: u8 = 0x04;
+const ACK: u8 = 0x10;
 const SYN_ACK_RST: u8 = 0x16;
 const MORE: u16 = 0x2000;
 const OFFSET: u16 = 0x1fff;
@@ -515,11 +1937,16 @@ pub(crate) fn key(packet: &[u8]) -> Key {
     }
     match header.protocol {
         TCP => match ports(payload) {
-            Some((source, destination)) => Key::Flow {
-                local: SocketAddrV4::new(header.destination, destination),
-                remote: SocketAddrV4::new(header.source, source),
-                syn: payload.get(13).is_some_and(|f| f & SYN_ACK_RST == SYN),
-            },
+            Some((source, destination)) => {
+                let flags = payload.get(13).copied().unwrap_or(0) & SYN_ACK_RST;
+                Key::Flow {
+                    local: SocketAddrV4::new(header.destination, destination),
+                    remote: SocketAddrV4::new(header.source, source),
+                    syn: flags == SYN,
+                    ack: flags == ACK,
+                    rst: (flags & RST) != 0,
+                }
+            }
             None => Key::Local,
         },
         ICMP => quoted(payload).unwrap_or(Key::Local),
@@ -541,6 +1968,8 @@ fn quoted(message: &[u8]) -> Option<Key> {
         local: SocketAddrV4::new(header.source, source),
         remote: SocketAddrV4::new(header.destination, destination),
         syn: false,
+        ack: false,
+        rst: false,
     })
 }
 
@@ -551,7 +1980,12 @@ pub(crate) struct Handoff {
     pub(crate) fragment: bool,
     pub(crate) reassembled: Option<ntcp_host::Envelope>,
     pub(crate) syn: bool,
+    pub(crate) ack: bool,
+    pub(crate) rst: bool,
     pub(crate) held: bool,
+    pub(crate) redirected: bool,
+    pub(crate) pending_cookie: bool,
+    pub(crate) cookie_hops: u8,
 }
 
 pub(crate) struct Member {
@@ -559,7 +1993,8 @@ pub(crate) struct Member {
     index: usize,
     address: Ipv4Addr,
     listeners: usize,
-    listening: Vec<u16>,
+    listening: HashMap<u16, (u8, u64, Arc<AtomicU64>, bool)>,
+    initial_cookie_flags: AtomicU8,
 }
 
 pub(crate) struct Inlet {
@@ -586,24 +2021,72 @@ impl Inlet {
 
 impl Member {
     fn me(&self) -> Option<(usize, Ipv4Addr)> { Some((self.index, self.address)) }
+    #[cfg(test)]
     pub(crate) fn elsewhere(&self, key: Key) -> Route {
-        let (to, held) = match key {
-            Key::Local => (None, false),
-            Key::Fragment { source, destination } => {
-                (self.shared.route(destination, self.me(), None, |h| h.ipv4(source, destination)), false)
-            }
+        let (to, held, pending) = match key {
+            Key::Local => (None, false, false),
+            Key::Fragment { source, destination } => (
+                self.shared.route(destination, self.me(), None, |h| h.ipv4(source, destination)),
+                false,
+                false,
+            ),
             Key::Flow { local, remote, .. } => self
                 .shared
                 .flow(local, remote, self.me())
-                .map_or((None, false), |(to, held)| (Some(to), held)),
+                .map_or((None, false, false), |(to, held, pending)| (Some(to), held, pending)),
         };
-        Route { to: to.filter(|&m| m != self.index), held }
+        let to = to.filter(|&m| m != self.index);
+        Route { to, held, pending: to.is_some() && pending }
+    }
+    #[cfg(test)]
+    pub(crate) fn route_for_handoff(&self, key: Key) -> Route {
+        match self.route_for_handoff_with_local(key, |_, _| false) {
+            IngressRoute::Local { held } => Route { to: None, held, pending: false },
+            IngressRoute::HandOff { target, held, pending, .. } => {
+                Route { to: Some(target), held, pending }
+            }
+            IngressRoute::Drop => Route { to: None, held: false, pending: false },
+        }
+    }
+    pub(crate) fn route_for_handoff_with_local(
+        &self,
+        key: Key,
+        is_local_connection: impl FnOnce(SocketAddrV4, SocketAddrV4) -> bool,
+    ) -> IngressRoute {
+        match key {
+            Key::Local => IngressRoute::Local { held: false },
+            Key::Fragment { source, destination } => match self
+                .shared
+                .route(destination, self.me(), None, |h| h.ipv4(source, destination))
+                .filter(|&m| m != self.index)
+            {
+                Some(target) => {
+                    IngressRoute::HandOff { target, held: false, pending: false, cookie_hops: 0 }
+                }
+                None => IngressRoute::Local { held: false },
+            },
+            Key::Flow { local, remote, .. } => {
+                let inlet_pending = !self.shared.slots[self.index].inbox.is_empty();
+                self.shared
+                    .flow_for_handoff_with_local(
+                        local,
+                        remote,
+                        (self.index, self.address),
+                        inlet_pending,
+                        is_local_connection,
+                    )
+                    .unwrap_or(IngressRoute::Local { held: false })
+            }
+        }
     }
     pub(crate) fn rss_key_matches(&self, nic_key: &[u8]) -> bool {
         matches!(&self.shared.ownership, Ownership::Hashed { key, .. } if key.as_ref() == nic_key)
     }
     /// Fast-path ownership check for an unfragmented, optionless IPv4/TCP segment;
-    /// defers bare SYNs and shares with active redirects (`slot.held != 0`).
+    /// defers bare SYNs and shares with active redirects (`held != 0`).
+    /// Pending cookie handoffs do NOT disable this check: established local flows
+    /// hit local endpoint lookup lock-free, while local misses check
+    /// [`Self::has_steered_flows`].
     #[inline]
     pub(crate) fn fast_owns_plain_tcp(
         &self,
@@ -629,35 +2112,359 @@ impl Member {
                 }
             }
         };
-        owner == self.index && self.shared.slots[self.index].held.load(Ordering::Acquire) == 0
+        owner == self.index
+            && unpack_held(self.shared.slots[self.index].counts.load(Ordering::Acquire)) == 0
+    }
+    /// Whether this member's RSS share has any active redirects or in-flight
+    /// pending cookie handoffs. Checked only on cold local-lookup misses.
+    #[inline]
+    pub(crate) fn has_steered_flows(&self) -> bool {
+        self.shared.slots[self.index].counts.load(Ordering::Acquire) != 0
     }
     pub(crate) fn owns(&self, port: u16, peer: SocketAddr) -> bool {
         let SocketAddr::V4(peer) = peer else { return true };
         self.shared
             .flow(SocketAddrV4::new(self.address, port), peer, self.me())
-            .is_none_or(|(m, _)| m == self.index)
+            .is_none_or(|(m, _, _)| m == self.index)
     }
     #[inline]
-    pub(crate) fn unheard(&self, port: u16) -> bool { !self.listening.contains(&port) && self.listened(port) }
-    pub(crate) fn redirect(&self, local: SocketAddrV4, remote: SocketAddrV4) -> Redirect {
+    pub(crate) fn has_cookie_listeners(&self) -> bool {
+        self.shared.cookie_listeners.load(Ordering::Acquire) != 0
+    }
+    #[inline]
+    pub(crate) fn cookie_listened(&self, port: u16) -> bool {
+        self.shared.cookie_listened[usize::from(port) / 64].load(Ordering::Acquire) & 1 << (port % 64) != 0
+    }
+    #[inline]
+    pub(crate) fn locally_cookie_listening(&self, port: u16) -> bool {
+        self.listening
+            .get(&port)
+            .is_some_and(|&(flags, _, _, _)| (flags & LISTENER_COOKIES_ENABLED) != 0)
+    }
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn listener_cookie_epoch(&self, port: u16) -> Option<u64> {
+        self.listening.get(&port).map(|&(_, epoch, _, _)| epoch)
+    }
+    #[inline]
+    pub(crate) fn take_listener_cookie_sync(&mut self, port: u16) -> Option<(u64, Arc<AtomicU64>)> {
+        let (_, epoch, last_cookie_us, synced) = self.listening.get_mut(&port)?;
+        if *synced {
+            return None;
+        }
+        *synced = true;
+        Some((*epoch, last_cookie_us.clone()))
+    }
+    #[inline]
+    pub(crate) fn unheard(&self, port: u16) -> bool {
+        !self.listening.contains_key(&port) && self.listened(port)
+    }
+    fn select_cookie_listener(
+        &self,
+        registry: &Registry,
+        local: SocketAddrV4,
+        remote: SocketAddrV4,
+    ) -> Option<usize> {
+        let listeners = &registry.listening[registry.listeners(local.port())];
+        let Ownership::Hashed { hash, .. } = &self.shared.ownership else { return None };
+        if listeners.is_empty() {
+            return None;
+        }
+        let h = hash.ipv4_ports(*remote.ip(), *local.ip(), remote.port(), local.port());
+        let start = ((u64::from(h) * listeners.len() as u64) >> 32) as usize;
+        let (_, listener, flags) = listeners[start];
+        if listener != self.index && (flags & LISTENER_COOKIES_ENABLED) != 0 {
+            return Some(listener);
+        }
+        for offset in 1..listeners.len() {
+            let (_, candidate, cflags) = listeners[(start + offset) % listeners.len()];
+            if candidate != self.index && (cflags & LISTENER_COOKIES_ENABLED) != 0 {
+                return Some(candidate);
+            }
+        }
+        None
+    }
+    pub(crate) fn listener_for_cookie_target(
+        &self,
+        local: SocketAddrV4,
+        remote: SocketAddrV4,
+    ) -> Option<usize> {
+        let registry = lock(&self.shared.registry);
+        self.select_cookie_listener(&registry, local, remote)
+    }
+    pub(crate) fn reserve_pending_cookie(
+        &self,
+        local: SocketAddrV4,
+        remote: SocketAddrV4,
+    ) -> CookieReserve {
+        let Some(owner) = self.shared.flow_owner(local, remote, self.me()) else {
+            return CookieReserve::None;
+        };
+        let registry = lock(&self.shared.registry);
+        let candidate = self.select_cookie_listener(&registry, local, remote);
+        let slot = &self.shared.slots[owner];
+        let mut redirected = lock(&slot.redirected);
+        let key = flow_key(local, remote);
+        let record = redirected.snapshot(key, self.index);
+        let can_insert = redirected.can_insert_pending();
+        let (mutation, decision) = ownership_kernel::decide_unmatched_cookie_reserve(
+            self.index,
+            owner,
+            candidate,
+            |target| registry.is_cookie_listener(local.port(), target),
+            record,
+            can_insert,
+            |member| redirected.can_add_pending_ref(key, member),
+        );
+        if redirected.apply(key, mutation) {
+            slot.publish_counts(&redirected);
+        }
+        decision
+    }
+    pub(crate) fn resolve_pending_cookie(
+        &self,
+        local: SocketAddrV4,
+        remote: SocketAddrV4,
+        handoff_hops: u8,
+        has_local_cookie_listener: bool,
+        allow_retarget: bool,
+    ) -> PendingDecision {
+        let Some(owner) = self.shared.flow_owner(local, remote, self.me()) else {
+            return PendingDecision::None;
+        };
+        let registry = lock(&self.shared.registry);
+        let candidate = if !has_local_cookie_listener && allow_retarget {
+            self.select_cookie_listener(&registry, local, remote)
+        } else {
+            None
+        };
+        let slot = &self.shared.slots[owner];
+        let mut redirected = lock(&slot.redirected);
+        let key = flow_key(local, remote);
+        let record = redirected.snapshot(key, self.index);
+        let can_insert = redirected.can_insert_pending();
+        let (mutation, decision) = ownership_kernel::decide_pending_handoff(
+            self.index,
+            owner,
+            handoff_hops,
+            has_local_cookie_listener,
+            allow_retarget,
+            candidate,
+            record,
+            can_insert,
+            |member| redirected.can_add_pending_ref(key, member),
+        );
+        if redirected.apply(key, mutation) {
+            slot.publish_counts(&redirected);
+        }
+        decision
+    }
+    #[cfg(test)]
+    pub(crate) fn retarget_pending_cookie(
+        &self,
+        local: SocketAddrV4,
+        remote: SocketAddrV4,
+        allow_retarget: bool,
+    ) -> CookieRetarget {
+        match self.resolve_pending_cookie(local, remote, 0, false, allow_retarget) {
+            PendingDecision::Pending { target, .. } => CookieRetarget::Pending(target),
+            PendingDecision::Redirected(holder) => CookieRetarget::Redirected(holder),
+            PendingDecision::DeliverLocal { .. }
+            | PendingDecision::RequeueSelf { .. }
+            | PendingDecision::ForwardToOwner(_)
+            | PendingDecision::Drop
+            | PendingDecision::None => CookieRetarget::None,
+        }
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn resolve_non_pending_handoff(
+        &self,
+        local: SocketAddrV4,
+        remote: SocketAddrV4,
+        handoff_held: bool,
+        handoff_syn: bool,
+        handoff_redirected: bool,
+        handoff_rst: bool,
+        has_local_cookie_listener: bool,
+        has_local_stateless_syn_listener: bool,
+        allow_retarget: bool,
+    ) -> NonPendingHandoffDecision {
+        let Some(owner) = self.shared.flow_owner(local, remote, self.me()) else {
+            return NonPendingHandoffDecision::DeliverLocal { still_held: handoff_held };
+        };
+        let slot = &self.shared.slots[owner];
+        if owner == self.index && slot.counts.load(Ordering::Acquire) == 0 {
+            return NonPendingHandoffDecision::DeliverLocal { still_held: false };
+        }
+        let registry = lock(&self.shared.registry);
+        let candidate = if !has_local_cookie_listener && allow_retarget {
+            self.select_cookie_listener(&registry, local, remote)
+        } else {
+            None
+        };
+        let mut redirected = lock(&slot.redirected);
+        let key = flow_key(local, remote);
+        let record = redirected.snapshot(key, self.index);
+        let (mutation, decision) = ownership_kernel::decide_non_pending_handoff(
+            self.index,
+            owner,
+            handoff_held,
+            handoff_syn,
+            handoff_redirected,
+            handoff_rst,
+            has_local_cookie_listener,
+            has_local_stateless_syn_listener,
+            allow_retarget,
+            candidate,
+            record,
+            |member| redirected.can_add_pending_ref(key, member),
+        );
+        if redirected.apply(key, mutation) {
+            slot.publish_counts(&redirected);
+        }
+        decision
+    }
+    pub(crate) fn release_pending_cookie(&self, local: SocketAddrV4, remote: SocketAddrV4) {
+        self.release_pending_cookie_for(local, remote, self.index);
+    }
+    pub(crate) fn release_pending_cookie_for(
+        &self,
+        local: SocketAddrV4,
+        remote: SocketAddrV4,
+        member: usize,
+    ) {
+        let Some(owner) = self.shared.flow_owner(local, remote, self.me()) else {
+            return;
+        };
+        let slot = &self.shared.slots[owner];
+        if unpack_pending(slot.counts.load(Ordering::Acquire)) == 0 {
+            return;
+        }
+        let mut redirected = lock(&slot.redirected);
+        if redirected.sub_pending_ref(flow_key(local, remote), member) {
+            slot.publish_counts(&redirected);
+        }
+    }
+    pub(crate) fn claim_on_open(
+        &self,
+        local: SocketAddrV4,
+        remote: SocketAddrV4,
+        from_pending: bool,
+        already_held_in_time_wait: bool,
+    ) -> (ClaimDecision, Option<Held>) {
+        let Some(owner) = self.shared.flow_owner(local, remote, self.me()) else {
+            return (ClaimDecision::Accepted { hold_redirect: false }, None);
+        };
+        let slot = &self.shared.slots[owner];
+        if owner == self.index && slot.counts.load(Ordering::Acquire) == 0 {
+            return (ClaimDecision::Accepted { hold_redirect: false }, None);
+        }
+        let key = flow_key(local, remote);
+        let mut redirected = lock(&slot.redirected);
+        let record = redirected.snapshot(key, self.index);
+        let can_insert = redirected.can_insert_redirect(key);
+        let (mutation, decision) = ownership_kernel::decide_claim_on_open(
+            self.index,
+            owner,
+            from_pending,
+            already_held_in_time_wait,
+            record,
+            can_insert,
+        );
+        if redirected.apply(key, mutation) {
+            slot.publish_counts(&redirected);
+        }
+        let held = (owner != self.index).then_some(Held { owner, key });
+        (decision, held)
+    }
+    pub(crate) fn clear_pending_cookie(&self, local: SocketAddrV4, remote: SocketAddrV4) {
+        let Some(owner) = self.shared.flow_owner(local, remote, self.me()) else {
+            return;
+        };
+        let slot = &self.shared.slots[owner];
+        if unpack_pending(slot.counts.load(Ordering::Acquire)) == 0 {
+            return;
+        }
+        let mut redirected = lock(&slot.redirected);
+        if redirected.remove_pending(flow_key(local, remote)) {
+            slot.publish_counts(&redirected);
+        }
+    }
+    pub(crate) fn redirect_syn(
+        &self,
+        local: SocketAddrV4,
+        remote: SocketAddrV4,
+    ) -> SynRedirectDecision {
         let shared = &*self.shared;
         let registry = lock(&shared.registry);
         let listeners = &registry.listening[registry.listeners(local.port())];
-        let Ownership::Hashed { hash, .. } = &shared.ownership else { return Redirect::Nobody };
-        if listeners.is_empty() {
-            return Redirect::Nobody;
-        }
-        let h = hash.ipv4_ports(*remote.ip(), *local.ip(), remote.port(), local.port());
-        let (_, listener) = listeners[((u64::from(h) * listeners.len() as u64) >> 32) as usize];
-        debug_assert_ne!(listener, self.index);
+        let Ownership::Hashed { hash, .. } = &shared.ownership else {
+            return SynRedirectDecision::Nobody;
+        };
+        let selected = (!listeners.is_empty()).then(|| {
+            let h = hash.ipv4_ports(*remote.ip(), *local.ip(), remote.port(), local.port());
+            let (_, listener, flags) =
+                listeners[((u64::from(h) * listeners.len() as u64) >> 32) as usize];
+            debug_assert_ne!(listener, self.index);
+            (listener, (flags & LISTENER_STATELESS_SYN) != 0)
+        });
         let slot = &shared.slots[self.index];
         let mut redirected = lock(&slot.redirected);
-        match redirected.insert(flow_key(local, remote), listener) {
-            Ok(holder) => {
-                slot.held.store(redirected.map.len(), Ordering::Release);
-                Redirect::To(holder)
+        let key = flow_key(local, remote);
+        let record = redirected.snapshot(key, self.index);
+        let can_insert = redirected.can_insert_redirect(key);
+        let (mutation, decision) =
+            ownership_kernel::decide_syn_redirect(selected, record, can_insert);
+        if redirected.apply(key, mutation) {
+            slot.publish_counts(&redirected);
+        }
+        decision
+    }
+    #[cfg(test)]
+    pub(crate) fn redirect(&self, local: SocketAddrV4, remote: SocketAddrV4) -> Redirect {
+        match self.redirect_syn(local, remote) {
+            SynRedirectDecision::To { holder, .. } => Redirect::To(holder),
+            SynRedirectDecision::Stateless(listener) => Redirect::Stateless(listener),
+            SynRedirectDecision::Full => Redirect::Full,
+            SynRedirectDecision::Nobody => Redirect::Nobody,
+        }
+    }
+    #[cfg(test)]
+    pub(crate) fn claim(&self, held: Held) -> Result<bool> {
+        let slot = &self.shared.slots[held.owner];
+        let mut redirected = lock(&slot.redirected);
+        let record = redirected.snapshot(held.key, self.index);
+        let can_insert = redirected.can_insert_redirect(held.key);
+        let (mutation, decision) = ownership_kernel::decide_claim_on_open(
+            self.index,
+            held.owner,
+            true,
+            false,
+            record,
+            can_insert,
+        );
+        if redirected.apply(held.key, mutation) {
+            slot.publish_counts(&redirected);
+        }
+        match decision {
+            ClaimDecision::Accepted { .. } => Ok(true),
+            ClaimDecision::Rejected => {
+                if record.holder.is_none() && !record.pending.is_some_and(|p| p.owner_claimed) {
+                    Err(Error::Capacity)
+                } else {
+                    Ok(false)
+                }
             }
-            Err(_) => Redirect::Full,
+        }
+    }
+    pub(crate) fn release_for(&self, local: SocketAddrV4, remote: SocketAddrV4, holder: usize) {
+        let Some(owner) = self.shared.flow_owner(local, remote, self.me()) else {
+            return;
+        };
+        let slot = &self.shared.slots[owner];
+        let mut redirected = lock(&slot.redirected);
+        if redirected.remove(flow_key(local, remote), holder) {
+            slot.publish_counts(&redirected);
         }
     }
     pub(crate) fn held(&self, local: SocketAddrV4, remote: SocketAddrV4) -> Option<Held> {
@@ -674,9 +2481,10 @@ impl Member {
         let slot = &self.shared.slots[held.owner];
         let mut redirected = lock(&slot.redirected);
         if redirected.remove(held.key, self.index) {
-            slot.held.store(redirected.map.len(), Ordering::Release);
+            slot.publish_counts(&redirected);
         }
     }
+    pub(crate) fn index(&self) -> usize { self.index }
     pub(crate) fn tagged(&self) -> Option<PortRule> { self.shared.tagged(self.index) }
     pub(crate) fn may_listen(&self, port: u16) -> bool {
         match &self.shared.ownership {
@@ -711,6 +2519,16 @@ impl Member {
     pub(crate) fn share_buffer_memory(&self, endpoint: &mut ntcp::Endpoint) -> Result<()> {
         if let Some(memory) = &self.shared.memory {
             endpoint.share_buffer_memory(memory, self.index)?;
+        }
+        let initial_flags = match endpoint.syn_cookies() {
+            ntcp::SynCookies::Off => 0,
+            ntcp::SynCookies::Overflow => LISTENER_COOKIES_ENABLED,
+            ntcp::SynCookies::Always => LISTENER_COOKIES_ENABLED | LISTENER_STATELESS_SYN,
+        };
+        self.initial_cookie_flags.store(initial_flags, Ordering::Relaxed);
+        if self.shared.registers() {
+            let keys = *self.shared.syn_cookie_keys.get_or_init(|| endpoint.syn_cookie_keys());
+            endpoint.set_syn_cookie_keys(keys);
         }
         Ok(())
     }
@@ -779,13 +2597,43 @@ impl Member {
     pub(crate) fn listen(&mut self, port: u16) {
         if !self.shared.registers() { return; }
         debug_assert!(self.listening.len() < self.listeners);
-        lock(&self.shared.registry).listen(port, self.index, &self.shared.listened);
-        self.listening.push(port);
+        let flags = self.initial_cookie_flags.load(Ordering::Relaxed);
+        let (epoch, last_cookie_us) = lock(&self.shared.registry).listen(
+            port,
+            self.index,
+            flags,
+            &self.shared.listened,
+            &self.shared.cookie_listened,
+            &self.shared.cookie_listeners,
+        );
+        self.listening.insert(port, (flags, epoch, last_cookie_us, false));
+    }
+    #[inline]
+    pub(crate) fn set_listener_cookie_flags(&mut self, port: u16, flags: u8) {
+        if let Some((cur, _, _, _)) = self.listening.get_mut(&port)
+            && *cur != flags
+        {
+            *cur = flags;
+            lock(&self.shared.registry).set_cookie_flags(
+                port,
+                self.index,
+                flags,
+                &self.shared.cookie_listened,
+                &self.shared.cookie_listeners,
+            );
+        }
     }
     pub(crate) fn unlisten(&mut self, port: u16) {
-        let Some(at) = self.listening.iter().position(|&p| p == port) else { return };
-        self.listening.swap_remove(at);
-        lock(&self.shared.registry).unlisten(port, self.index, &self.shared.listened);
+        if self.listening.remove(&port).is_none() {
+            return;
+        }
+        lock(&self.shared.registry).unlisten(
+            port,
+            self.index,
+            &self.shared.listened,
+            &self.shared.cookie_listened,
+            &self.shared.cookie_listeners,
+        );
     }
 }
 
@@ -793,14 +2641,20 @@ impl Drop for Member {
     fn drop(&mut self) {
         let slot = &self.shared.slots[self.index];
         let mut registry = lock(&self.shared.registry);
-        for &port in &self.listening {
-            registry.unlisten(port, self.index, &self.shared.listened);
+        for &port in self.listening.keys() {
+            registry.unlisten(
+                port,
+                self.index,
+                &self.shared.listened,
+                &self.shared.cookie_listened,
+                &self.shared.cookie_listeners,
+            );
         }
         for other in &self.shared.slots {
             let mut redirected = lock(&other.redirected);
-            if other.held.load(Ordering::Relaxed) != 0 {
+            if other.counts.load(Ordering::Relaxed) != 0 {
                 redirected.purge(self.index);
-                other.held.store(redirected.map.len(), Ordering::Release);
+                other.publish_counts(&redirected);
             }
         }
         registry.reserved -= self.listeners;
@@ -860,7 +2714,7 @@ mod tests {
         q
     }
     fn flow(local: (Ipv4Addr, u16), remote: (Ipv4Addr, u16)) -> Key {
-        Key::Flow { local: SocketAddrV4::new(local.0, local.1), remote: SocketAddrV4::new(remote.0, remote.1), syn: false }
+        Key::Flow { local: SocketAddrV4::new(local.0, local.1), remote: SocketAddrV4::new(remote.0, remote.1), syn: false, ack: false, rst: false }
     }
     fn limits(members: usize) -> SharedFlowLimits { SharedFlowLimits::new(members, 2, MTU, 2) }
     fn hashed(members: usize, table: Vec<usize>) -> SharedFlows {
@@ -873,7 +2727,7 @@ mod tests {
         (0..n).map(|k| flows.join(k, LOCAL.into(), MTU, listeners).unwrap()).collect()
     }
     fn handoff() -> Handoff {
-        Handoff { timestamps: Default::default(), tcp_segment_size: None, fragment: false, reassembled: None, syn: false, held: false }
+        Handoff { timestamps: Default::default(), tcp_segment_size: None, fragment: false, reassembled: None, syn: false, ack: false, rst: false, held: false, redirected: false, pending_cookie: false, cookie_hops: 0 }
     }
     fn assert_invalid<T>(res: Result<T>) { assert!(matches!(res, Err(Error::InvalidConfig(_)))); }
     fn assert_owner(members: &[Member], port: u16, remote: SocketAddrV4, owner: usize) {
@@ -946,7 +2800,7 @@ mod tests {
             assert_eq!(m.to(Key::Local), None);
         }
         let other = SocketAddrV4::new(ROUTER, 80);
-        assert_eq!((flows.owner(other, remote), members[0].to(Key::Flow { local: other, remote, syn: false })), (None, None));
+        assert_eq!((flows.owner(other, remote), members[0].to(Key::Flow { local: other, remote, syn: false, ack: false, rst: false })), (None, None));
         let c = hashed(3, vec![0, 1, 2, 0]);
         let _c0 = c.join(0, LOCAL.into(), MTU, 0).unwrap();
         assert_invalid(c.join(1, REMOTE.into(), MTU, 0));
@@ -1032,13 +2886,13 @@ mod tests {
 
     #[test]
     fn redirected_flows_table_and_syn_redirect_lifecycle() {
-        let mut table = Redirected::new(4).unwrap();
+        let mut table = Redirected::new(4, 4, 2).unwrap();
         for k in 0..4 { assert_eq!(table.insert(k, k as usize % 2).unwrap(), k as usize % 2); }
         assert!(table.insert(0, 9).unwrap() == 0 && table.insert(99, 0).is_err());
         assert!(!table.remove(0, 1) && table.remove(0, 0) && table.get(0).is_none());
         table.purge(1);
         assert_eq!((table.get(1), table.get(2), table.get(3)), (None, Some(0), None));
-        let mut none = Redirected::new(0).unwrap();
+        let mut none = Redirected::new(0, 0, 2).unwrap();
         assert!(none.insert(1, 0).is_err() && none.get(1).is_none() && !none.remove(1, 0));
         none.purge(0);
 
@@ -1063,7 +2917,7 @@ mod tests {
             assert_eq!(members[0].redirect(local, remote), Redirect::To(expected));
             members[3 - expected].listen(80);
             assert_eq!(flows.owner(local, remote), Some(expected));
-            assert_eq!(members[0].elsewhere(Key::Flow { local, remote, syn: false }), Route { to: Some(expected), held: true });
+            assert_eq!(members[0].elsewhere(Key::Flow { local, remote, syn: false, ack: false, rst: false }), Route { to: Some(expected), held: true, pending: false });
             assert!(members[expected].owns(80, remote.into()) && !members[0].owns(80, remote.into()));
             holders.push(expected);
         }
@@ -1220,5 +3074,242 @@ mod tests {
         let tmembers = join_all(&tflows, 4, 0);
         assert!(tmembers[2].fast_owns_plain_tcp(LOCAL, REMOTE, 0xc002, 40000, false, Some(0)));
         assert!(!tmembers[0].fast_owns_plain_tcp(LOCAL, REMOTE, 0xc002, 40000, false, Some(0)));
+    }
+
+    #[test]
+    fn cookie_flags_epochs_rst_key_and_fast_owns_without_unheard() {
+        let flows = hashed(3, vec![0, 1, 2, 0]);
+        let mut members = join_all(&flows, 3, 4);
+        let local = SocketAddrV4::new(LOCAL, 8080);
+        let remote = (40_000..)
+            .map(|p| SocketAddrV4::new(REMOTE, p))
+            .find(|&r| flows.owner(local, r) == Some(1))
+            .unwrap();
+        let h = Toeplitz::new(&DEFAULT_FLOW_KEY)
+            .unwrap()
+            .ipv4_ports(*remote.ip(), LOCAL, remote.port(), 8080);
+
+        // Configure member 0 and 2 with immediate Always flags.
+        members[0]
+            .initial_cookie_flags
+            .store(LISTENER_COOKIES_ENABLED | LISTENER_STATELESS_SYN, Ordering::Relaxed);
+        members[2]
+            .initial_cookie_flags
+            .store(LISTENER_COOKIES_ENABLED | LISTENER_STATELESS_SYN, Ordering::Relaxed);
+
+        assert!(!members[1].has_cookie_listeners());
+        assert!(!members[1].cookie_listened(8080));
+
+        // Immediate flags published on listen() (P2 #6g) + bind-group cookie epoch assigned.
+        members[0].listen(8080);
+        let epoch1 = members[0].listener_cookie_epoch(8080).unwrap();
+        assert!(epoch1 >= 1);
+        assert!(members[1].has_cookie_listeners());
+        assert!(members[1].cookie_listened(8080));
+        assert_eq!(members[1].redirect(local, remote), Redirect::Stateless(0));
+        assert_eq!(members[1].listener_for_cookie_target(local, remote), Some(0));
+
+        // fast_owns_plain_tcp does NOT reject on unheard(8080): established fast path pays zero listener cost!
+        assert!(members[1].fast_owns_plain_tcp(LOCAL, *remote.ip(), 8080, remote.port(), false, Some(h)));
+
+        // Sibling listener joining active bind group shares the exact same cookie_epoch.
+        members[2].listen(8080);
+        assert_eq!(members[2].listener_cookie_epoch(8080), Some(epoch1));
+        // Closing member 0 while member 2 stays open preserves the bind group epoch.
+        members[0].unlisten(8080);
+        assert!(members[1].has_cookie_listeners() && members[1].cookie_listened(8080));
+        assert_eq!(members[1].listener_for_cookie_target(local, remote), Some(2));
+        // Closing the last listener clears cookie_listened and bumps epoch on next bind group.
+        members[2].unlisten(8080);
+        assert!(!members[1].has_cookie_listeners() && !members[1].cookie_listened(8080));
+        members[0].listen(8080);
+        let epoch2 = members[0].listener_cookie_epoch(8080).unwrap();
+        assert!(epoch2 > epoch1, "new bind group after full close must get a fresh cookie epoch");
+
+        // Verify Key::Flow classifies bare RST and RST|ACK as rst=true, ack=false.
+        let mut rst_pkt = seg(remote, 8080);
+        rst_pkt[20 + 13] = RST;
+        assert_eq!(
+            key(&rst_pkt),
+            Key::Flow { local, remote, syn: false, ack: false, rst: true }
+        );
+        rst_pkt[20 + 13] = RST | ACK;
+        assert_eq!(
+            key(&rst_pkt),
+            Key::Flow { local, remote, syn: false, ack: false, rst: true }
+        );
+    }
+
+    #[test]
+    fn pending_cookie_reserve_retarget_promote_release_and_drop_purge() {
+        let flows = hashed(3, vec![0, 1, 2, 0]);
+        let mut members = join_all(&flows, 3, 4);
+        let local = SocketAddrV4::new(LOCAL, 8080);
+        let remotes: Vec<_> = (41_000..)
+            .map(|p| SocketAddrV4::new(REMOTE, p))
+            .filter(|&r| flows.owner(local, r) == Some(1))
+            .take(3)
+            .collect();
+        let h0 = Toeplitz::new(&DEFAULT_FLOW_KEY)
+            .unwrap()
+            .ipv4_ports(*remotes[0].ip(), LOCAL, remotes[0].port(), 8080);
+
+        for idx in [0, 2] {
+            members[idx]
+                .initial_cookie_flags
+                .store(LISTENER_COOKIES_ENABLED | LISTENER_STATELESS_SYN, Ordering::Relaxed);
+        }
+        members[0].listen(8080);
+        members[2].listen(8080);
+
+        // Reserve pending cookie handoff from RSS owner (member 1).
+        let CookieReserve::Pending { target: first_target, .. } =
+            members[1].reserve_pending_cookie(local, remotes[0])
+        else {
+            panic!("expected pending cookie reservation");
+        };
+        assert!(first_target == 0 || first_target == 2);
+        let other_target = 2 - first_target;
+        assert_eq!(flows.redirected(1), 0, "pending reservation must not inflate active redirect count");
+        assert_eq!(flows.owner(local, remotes[0]), Some(first_target));
+        assert!(
+            members[1].fast_owns_plain_tcp(LOCAL, *remotes[0].ip(), 8080, remotes[0].port(), false, Some(h0)),
+            "pending cookie handoff must keep RSS owner plain-TCP fast path enabled for established flows"
+        );
+        assert!(
+            members[1].has_steered_flows(),
+            "local-miss check must still observe pending cookie handoffs"
+        );
+
+        // Unrelated established local flow bypasses pending mutex/map path on RSS owner when held == 0.
+        let k_other = Key::Flow { local, remote: remotes[1], syn: false, ack: true, rst: false };
+        assert_eq!(
+            members[1].route_for_handoff_with_local(k_other, |_, _| true),
+            IngressRoute::Local { held: false }
+        );
+
+        // Follow-up packet for pending flow misses local lookup and attaches to the same target (count 1 -> 2).
+        let k0 = Key::Flow { local, remote: remotes[0], syn: false, ack: true, rst: false };
+        assert_eq!(
+            members[1].route_for_handoff(k0),
+            Route { to: Some(first_target), held: false, pending: true }
+        );
+
+        // Target closes its listener -> retargets to sibling listener, preserving refcount.
+        members[first_target].unlisten(8080);
+        assert_eq!(
+            members[first_target].retarget_pending_cookie(local, remotes[0], true),
+            CookieRetarget::Pending(other_target)
+        );
+        // Second packet still in old target's inbox sees updated target immediately.
+        assert_eq!(
+            members[first_target].retarget_pending_cookie(local, remotes[0], true),
+            CookieRetarget::Pending(other_target)
+        );
+        assert_eq!(flows.owner(local, remotes[0]), Some(other_target));
+
+        // New target materializes connection and atomically promotes pending -> active redirect.
+        let held = members[other_target].held(local, remotes[0]).unwrap();
+        assert!(matches!(members[other_target].claim(held), Ok(true)));
+        assert_eq!(flows.redirected(1), 1);
+        assert!(
+            !members[1].fast_owns_plain_tcp(LOCAL, *remotes[0].ip(), 8080, remotes[0].port(), false, Some(h0)),
+            "active redirect (held > 0) must disable plain-TCP fast path on RSS owner"
+        );
+        assert!(members[1].has_steered_flows());
+        assert_eq!(
+            members[1].route_for_handoff(k0),
+            Route { to: Some(other_target), held: true, pending: false }
+        );
+
+        // Invalid cookie path: reserve, attach, release twice -> cleanly returns to RSS owner.
+        assert_eq!(
+            members[1].reserve_pending_cookie(local, remotes[1]),
+            CookieReserve::Pending { target: other_target, cookie_hops: 0 }
+        );
+        let k1 = Key::Flow { local, remote: remotes[1], syn: false, ack: true, rst: false };
+        assert_eq!(
+            members[1].route_for_handoff(k1),
+            Route { to: Some(other_target), held: false, pending: true }
+        );
+        members[other_target].release_pending_cookie(local, remotes[1]);
+        assert_eq!(flows.owner(local, remotes[1]), Some(other_target), "1 ref still pending");
+        members[other_target].release_pending_cookie(local, remotes[1]);
+        assert_eq!(flows.owner(local, remotes[1]), Some(1), "all refs released -> back to RSS owner");
+
+        // Hop limit reached -> decrements pending and returns None (no livelock).
+        assert_eq!(
+            members[1].reserve_pending_cookie(local, remotes[2]),
+            CookieReserve::Pending { target: other_target, cookie_hops: 0 }
+        );
+        assert_eq!(
+            members[other_target].retarget_pending_cookie(local, remotes[2], false),
+            CookieRetarget::None
+        );
+        assert_eq!(flows.owner(local, remotes[2]), Some(1));
+
+        // Member drop purges pending entries targeting the dropped member.
+        assert_eq!(
+            members[1].reserve_pending_cookie(local, remotes[2]),
+            CookieReserve::Pending { target: other_target, cookie_hops: 0 }
+        );
+        assert_eq!(flows.owner(local, remotes[2]), Some(other_target));
+        drop(members.remove(other_target));
+        assert_eq!(flows.owner(local, remotes[2]), Some(1));
+        assert_eq!(flows.redirected(1), 0);
+    }
+
+    #[test]
+    fn retargeted_old_worker_drop_cleans_unconsumed_pending_refcounts() {
+        let flows = hashed(3, vec![0, 1, 2, 0]);
+        let mut members: Vec<Option<Member>> = join_all(&flows, 3, 4).into_iter().map(Some).collect();
+        let local = SocketAddrV4::new(LOCAL, 8080);
+        let remote = (42_000..)
+            .map(|p| SocketAddrV4::new(REMOTE, p))
+            .find(|&r| flows.owner(local, r) == Some(1))
+            .unwrap();
+        for idx in [0, 2] {
+            members[idx]
+                .as_ref()
+                .unwrap()
+                .initial_cookie_flags
+                .store(LISTENER_COOKIES_ENABLED | LISTENER_STATELESS_SYN, Ordering::Relaxed);
+            members[idx].as_mut().unwrap().listen(8080);
+        }
+
+        // RSS owner (1) queues 2 pending packets to `first` (per-worker count: first=2).
+        let CookieReserve::Pending { target: first, .. } =
+            members[1].as_ref().unwrap().reserve_pending_cookie(local, remote)
+        else {
+            panic!("expected pending reserve");
+        };
+        let other = 2 - first;
+        let k = Key::Flow { local, remote, syn: false, ack: true, rst: false };
+        assert_eq!(
+            members[1].as_ref().unwrap().route_for_handoff(k),
+            Route { to: Some(first), held: false, pending: true }
+        );
+
+        // `first` unlistens and retargets packet 1 to `other` (per-worker counts: first=1, other=1).
+        members[first].as_mut().unwrap().unlisten(8080);
+        assert_eq!(
+            members[first].as_ref().unwrap().retarget_pending_cookie(local, remote, true),
+            CookieRetarget::Pending(other)
+        );
+        assert_eq!(flows.owner(local, remote), Some(other));
+
+        // `first` drops while its 2nd queued packet is still unconsumed!
+        // `Member::drop` MUST subtract `first`'s dangling ref (total 2 -> 1) without clearing `other`.
+        drop(members[first].take());
+        assert_eq!(flows.owner(local, remote), Some(other));
+        assert!(members[1].as_ref().unwrap().has_steered_flows());
+
+        // When `other` finishes its 1 packet and releases, total drops 1 -> 0 with ZERO leak!
+        members[other].as_ref().unwrap().release_pending_cookie(local, remote);
+        assert_eq!(flows.owner(local, remote), Some(1));
+        assert!(
+            !members[1].as_ref().unwrap().has_steered_flows(),
+            "dropping retargeted old worker must not leak dangling pending refcount"
+        );
     }
 }

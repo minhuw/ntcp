@@ -112,6 +112,7 @@ impl SocketConfig {
             max_control_packets: DEFAULT_CONNECTIONS,
             max_buffer_bytes: 128 * 1024 * 1024,
             reuse_time_wait: true,
+            syn_cookies: ntcp::SynCookies::Overflow,
             ..ntcp::EndpointConfig::default()
         };
         let c = &mut tcp.connection;
@@ -485,6 +486,12 @@ impl SocketConfig {
                 "tcp.rto_min_us" => config.tcp.connection.rto_min_us = number(value)?,
                 "tcp.time_wait_us" => config.tcp.connection.time_wait_us = number(value)?,
                 "tcp.reuse_time_wait" => config.tcp.reuse_time_wait = parse_bool(value)?,
+                "tcp.syn_cookies" => config.tcp.syn_cookies = match value {
+                    "off" => ntcp::SynCookies::Off,
+                    "overflow" => ntcp::SynCookies::Overflow,
+                    "always" => ntcp::SynCookies::Always,
+                    _ => return Err(invalid()),
+                },
                 "tcp.hop_limit" => config.tcp.hop_limit = number(value)?,
                 "tcp.pacing" => pacing_enabled = parse_bool(value)?,
                 "tcp.pacing_gain_percent" => { pacing.rate_gain_percent = number(value)?; tuned = true; }

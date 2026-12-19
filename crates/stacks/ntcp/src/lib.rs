@@ -119,7 +119,8 @@ pub use endpoint::{
     ConnectedIpHeader, ConnectionId, CorrelatedPmtu, CorrelatedSegment, Endpoint, EndpointConfig,
     EndpointError, Event, FreshGroupPoll, FreshPoll, FreshTransmit, FreshTransmitGroup,
     InputDisposition, IpHeader, ListenerId, ManagedProgress, PendingPmtuApplied, PhysicalReceipt,
-    PollTransmit, PreparedTransmit, StreamIo, StreamRead, StreamReadFrames, StreamState, Transmit,
+    PollTransmit, PreparedTransmit, StreamIo, StreamRead, StreamReadFrames, StreamState,
+    SynCookies, Transmit,
 };
 pub use ipv4_options::{
     EncodedIpv4Options, ExpectedRegistrations, ExpectedTimestamps, Ipv4Options, Ipv4OptionsError,
@@ -144,3 +145,5 @@ pub use rx_timestamp::{
 mod accecn_tests;
 #[cfg(test)]
 mod destination_route_tests;
+#[cfg(test)]
+mod syn_cookie_tests;

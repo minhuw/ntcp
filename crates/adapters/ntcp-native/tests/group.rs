@@ -366,7 +366,10 @@ fn event_driven_exchanges_complete_under_backpressure_and_partial_reads() {
 #[test]
 fn listen_overflows_drops_and_retransmission_counters() {
     for full_syn in [true, false] {
-        let mut pair = Pair::build(false, false, |_| {}, |c| if !full_syn { c.tcp.max_connections = 2; }, |w| w, |w| w);
+        let mut pair = Pair::build(false, false, |_| {}, |c| {
+            c.tcp.syn_cookies = ntcp::SynCookies::Off;
+            if !full_syn { c.tcp.max_connections = 2; }
+        }, |w| w, |w| w);
         pair.server.close_listener(pair.listener).unwrap(); pair.step(); pair.step_us = 10_000;
         let listener = pair.server.listen(PORT, if full_syn { 0 } else { 2 }).unwrap();
         let mut accepted = Vec::new();

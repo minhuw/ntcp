@@ -298,3 +298,70 @@ fn ipv6_managed_tcp_fresh_and_gso_carry_constant_flow_label() {
     let bad = ntcp::IpHeader { flow_label: 0x0010_0000, ..desc.header };
     assert!(write_tcp_gso_ip_header(&mut pfx[14..], bad, 1432).is_err());
 }
+
+#[test]
+fn stateless_syn_cookie_synack_clamps_mss_to_host_receive_capability() {
+    // Clamped MSS (1060 v4, 1300 v6) quantizes down to SYN_COOKIE_RCV_MSSTAB_V4/V6 entries.
+    for (v6, recv_max, expected_mss) in [(false, 1100u32, 1000u16), (true, 1360u32, 1220u16)] {
+        let (local, remote) = addresses(v6);
+        let mut srv_cfg = config(4);
+        srv_cfg.syn_cookies = ntcp::SynCookies::Always;
+        srv_cfg.connection.mss = 4096;
+        srv_cfg.connection.receive_ip_payload_limit = 65515;
+        srv_cfg.connection.send_ip_payload_limit = 65515;
+        srv_cfg.connection.pmtud = Some(PmtudConfig::new(1500));
+
+        let (paths, limits) = managed_limits(&srv_cfg, 1, 1, 1, 4, 1).unwrap();
+        let mut srv_host = Host::new(ContextId::new(1100 + u64::from(v6)), paths, limits, srv_cfg.connection.timebase, [1; 16]).unwrap();
+        let recv_caps = ReceiveCapabilities {
+            max_ip_packet: recv_max as usize,
+            ipv4: if v6 { Ipv4Receive::Disabled } else { Ipv4Receive::Enabled { interpretation: true, source_routes: false } },
+            ipv6: if v6 { Ipv6Receive::BaseHeader } else { Ipv6Receive::Disabled },
+            gro: false,
+        };
+        let srv_ctx = srv_host.register_link(InterfaceKey(1), 1500, recv_caps, Forwarding::Forwarder(ForwarderId(9))).unwrap();
+        srv_host.register_source(common::unscoped(remote.ip()), srv_ctx.link()).unwrap();
+        srv_host.add_route(path::Route {
+            destination: path::IpPrefix::new(if v6 { "::" } else { "0.0.0.0" }.parse().unwrap(), 0).unwrap(),
+            source: None, dscp: None, link: srv_ctx.link(), next_hop: path::NextHop::Forwarder(ForwarderId(9)), metric: 0,
+        }).unwrap();
+        let mut srv_ep = common::make_endpoint(srv_cfg.clone(), 1100 + u64::from(v6), remote.ip());
+        srv_host.attach(&mut srv_ep).unwrap();
+        srv_ep.enable_output_reservations_with_capacity(2).unwrap();
+        let listener = srv_ep.listen(remote, 4).unwrap();
+
+        let cap = <Host as ntcp::PathProvider>::receive_capability(&srv_host, v6).unwrap();
+        assert_eq!(cap.ip_packet(), recv_max);
+
+        let mut cli_cfg = config(4);
+        cli_cfg.connection.mss = 4096;
+        cli_cfg.connection.send_ip_payload_limit = 65515;
+        let mut cli = managed(local, 1110 + u64::from(v6), cli_cfg.clone());
+        cli.1.connect_with_path_provider(0, local, remote, options(&cli_cfg, 0), &mut cli.0).unwrap();
+        let syn = send(&mut cli, 1).unwrap();
+
+        input(&mut srv_host, &mut srv_ep, srv_ctx, 2, &syn, 0);
+        assert!(
+            srv_ep.connection_id(ntcp::Tuple { local: remote, remote: local }).is_none(),
+            "stateless SYN cookie must not allocate TCB on SYN"
+        );
+
+        let synack = emit(&mut srv_host, &mut srv_ep, 3).expect("stateless SYN-ACK");
+        let (ip, payload) = if v6 {
+            let p = ntcp_ip6::parse(&synack).unwrap();
+            (p.ip, p.payload)
+        } else {
+            let p = ntcp_ip::parse(&synack, false).unwrap();
+            (p.ip, p.payload)
+        };
+        let seg = ntcp::wire::parse(ip, payload).unwrap();
+        assert_eq!(seg.header.flags & (ntcp::wire::SYN | ntcp::wire::ACK), ntcp::wire::SYN | ntcp::wire::ACK);
+        assert_eq!(seg.options.mss, Some(expected_mss));
+
+        // Completing the 3WHS via the cookie materializes the child on the listener.
+        input(&mut cli.0, &mut cli.1, cli.2, 4, &synack, 0);
+        let ack = send(&mut cli, 5).unwrap();
+        input(&mut srv_host, &mut srv_ep, srv_ctx, 6, &ack, 0);
+        assert!(srv_ep.accept(listener).is_ok());
+    }
+}

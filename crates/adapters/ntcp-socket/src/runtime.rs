@@ -1277,7 +1277,21 @@ impl Owner {
             let s = &self.sockets[&id];
             (s.wire_tos(self.local), s.wire_discover(self.local), s.zerocopy, s.mark, s.reuse)
         });
+        let time_wait_reuse = self.defaults.reuse_time_wait
+            && (before_state == Some(State::TimeWait)
+                || tuple.is_some_and(|t| {
+                    ntcp::ScopedTuple::new(t, Self::arrival_zone(t, arrival))
+                        .is_some_and(|scoped| self.endpoint.time_wait_deadline(scoped).is_some())
+                }));
+        let stateless_cookie_syn = before.is_none()
+            && !time_wait_reuse
+            && listener.is_some_and(|lid| match self.endpoint.syn_cookies() {
+                ntcp::SynCookies::Always => true,
+                ntcp::SynCookies::Overflow => self.endpoint.listener_syn_queue_full(lid) == Ok(true),
+                ntcp::SynCookies::Off => false,
+            });
         if listener_options.is_some()
+            && !stateless_cookie_syn
             && before.is_none_or(|id| matches!(self.endpoint.state(id), Ok(State::TimeWait) | Err(_)))
             && ntcp::wire::parse(ip, bytes).is_ok_and(|seg| seg.header.flags & (ntcp::wire::SYN | ntcp::wire::ACK | ntcp::wire::RST) == ntcp::wire::SYN)
         {
@@ -1298,9 +1312,17 @@ impl Owner {
             .map_err(ntcp_host::Error::from);
         if let Some(pair) = pair { self.drain_timestamps(pair); }
         self.prune_child_timeouts();
+        self.collect_connection_options();
         let new_child = tuple
             .and_then(|t| self.arrival_connection(t, arrival))
             .filter(|cid| Some(*cid) != before && !self.connection_options.contains_key(cid));
+        if let Some(cid) = new_child
+            && listener_options.is_some()
+            && self.connection_options.len() >= self.options_limit()
+        {
+            self.rollback_connection(cid);
+            return Err(EndpointError::LimitReached.into());
+        }
         if let Some(cid) = new_child && let Some(listener) = listener.and_then(|l| self.listener_socket(l)) {
             let s = &self.sockets[&listener];
             self.child_timestamps.insert(cid, s.timestamps.options);
@@ -1913,7 +1935,7 @@ impl Owner {
             Op::Listen(backlog) => {
                 if !matches!(s.handle, Handle::Fresh) || s.deferred_peer.is_some() { return Err(EOPNOTSUPP); }
                 let (fast_open_limit, cookie_policy, cookie_lease) = (s.fast_open_limit, s.fast_open_cookie_policy.clone(), s.fast_open_key_lease);
-                let (capacities, locks, app_to, syn_retries, user_mss, hop_limit) = ((s.send_capacity, s.receive_capacity), (s.send_locked, s.receive_locked), user_timeout_us(s.user_timeout_ms)?, s.syn_retries, s.user_mss, s.wire_hop_limit(self.local, self.defaults.hop_limit));
+                let (capacities, locks, app_to, syn_retries, user_mss, hop_limit, dscp, mark) = ((s.send_capacity, s.receive_capacity), (s.send_locked, s.receive_locked), user_timeout_us(s.user_timeout_ms)?, s.syn_retries, s.user_mss, s.wire_hop_limit(self.local, self.defaults.hop_limit), s.wire_tos(self.local) >> 2, s.mark);
                 let zone = s.zone.map(|z| z.link);
                 let local = match s.local {
                     Some(a) => a,
@@ -1929,6 +1951,8 @@ impl Owner {
                 let setup = (|| -> Result<()> {
                     self.endpoint.set_listener_user_mss(listener, user_mss).map_err(engine)?;
                     self.endpoint.set_listener_hop_limit(listener, hop_limit).map_err(engine)?;
+                    self.endpoint.set_listener_dscp(listener, dscp).map_err(engine)?;
+                    self.endpoint.set_listener_mark(listener, mark).map_err(engine)?;
                     if locks.0 { self.endpoint.set_listener_send_buffer(listener, capacities.0).map_err(engine)?; }
                     if locks.1 { self.endpoint.set_listener_receive_buffer(listener, capacities.1).map_err(engine)?; }
                     self.endpoint.set_listener_application_timeout(listener, app_to).map_err(engine)?;
@@ -2161,7 +2185,9 @@ impl Owner {
                 match s.handle {
                     Handle::Fresh => (),
                     Handle::Listener(l) => {
+                        let stateless_slot = self.find_listener_stateless_egress(l);
                         self.endpoint.close_listener(l).map_err(engine)?;
+                        self.clear_listener_stateless_egress(stateless_slot)?;
                         if !self.pending_dscp_rebinds.is_empty() {
                             self.pending_dscp_rebinds.retain(|&cid, _| {
                                 !matches!(
@@ -2299,7 +2325,11 @@ impl Owner {
                         if value != 0 && !self.packet_mark_supported() { return Err(EOPNOTSUPP); }
                         self.check_handle(handle)?;
                         self.set_backend_mark(value as u32).map_err(|e| e.raw_os_error().unwrap_or(EOPNOTSUPP))?;
-                        self.apply_handle_opt(handle, |ep, cid| ep.set_mark(cid, value as u32))?;
+                        match handle {
+                            Handle::Connection(cid) => self.endpoint.set_mark(cid, value as u32).map_err(engine)?,
+                            Handle::Listener(l) => self.endpoint.set_listener_mark(l, value as u32).map_err(engine)?,
+                            Handle::Fresh => (),
+                        }
                         self.sockets.get_mut(&id).unwrap().mark = value as u32;
                     }
                     (SOL_SOCKET, SO_REUSEADDR) => {
@@ -2357,7 +2387,7 @@ impl Owner {
                                     self.pending_dscp_rebinds.remove(&cid);
                                     if let Some(p) = self.connection_options.get_mut(&cid) { p.0 = wire_tos; }
                                 }
-                                Handle::Listener(l) => { self.endpoint.listener_queue_info(l).map_err(engine)?; }
+                                Handle::Listener(l) => { self.endpoint.set_listener_dscp(l, wire_tos >> 2).map_err(engine)?; }
                                 Handle::Fresh => (),
                             }
                         } else {
@@ -2696,6 +2726,227 @@ mod icmp_tests;
 #[cfg(test)]
 #[path = "runtime_stateright_tests.rs"]
 mod stateright_tests;
+
+#[cfg(test)]
+mod syn_cookie_options_limit_tests {
+    use super::*;
+
+    fn enc_tcp(ip: ntcp::IpMetadata, sport: u16, dport: u16, seq: u32, ack: u32, flags: u8) -> Vec<u8> {
+        let mut buf = vec![0u8; 128];
+        let n = ntcp::wire::encode(
+            ip,
+            ntcp::wire::Header {
+                source_port: sport,
+                destination_port: dport,
+                sequence: seq,
+                acknowledgment: ack,
+                flags,
+                ae: false,
+                window: 65535,
+                urgent_pointer: 0,
+            },
+            &[],
+            &[],
+            &mut buf,
+        )
+        .unwrap();
+        buf.truncate(n);
+        buf
+    }
+
+    fn drain_tx(owner: &mut Owner, now: u64) -> Vec<(ntcp::Transmit, ntcp::wire::Header)> {
+        let mut out = Vec::new();
+        let mut buf = [0u8; 256];
+        loop {
+            let polled = owner.endpoint.poll_transmit(now, &mut buf, BUDGET).unwrap();
+            let Some(tx) = polled.packet else { break };
+            let hdr = ntcp::wire::parse(tx.ip, &buf[..tx.len]).unwrap().header;
+            out.push((tx, hdr));
+            if !polled.more_work {
+                break;
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn syn_cookie_emits_at_full_connection_options_limit_and_enforces_cap() {
+        let local = Ipv4Addr::new(10, 73, 0, 9);
+        let peer = Ipv4Addr::new(10, 73, 0, 2);
+        let ip = ntcp::IpMetadata { source: IpAddr::V4(peer), destination: IpAddr::V4(local) };
+
+        // --- Subcase 1: SynCookies::Always at full connection_options capacity ---
+        {
+            let mut cfg = SocketConfig::new("test", local).tcp;
+            cfg.max_connections = 2;
+            cfg.syn_cookies = ntcp::SynCookies::Always;
+            cfg.connection.timestamps = false;
+            let mut o = Owner::with_config(local, (local, 24), [7; 32], None, cfg).unwrap();
+            o.test_now = Some(1_000);
+            let l = o.execute(0, Op::New(SOCK_NONBLOCK)).unwrap().value as u64;
+            o.execute(l, Op::Bind(SocketAddr::new(IpAddr::V4(local), 8080))).unwrap();
+            o.execute(l, Op::Listen(4)).unwrap();
+
+            // Complete 2 connections to fill `connection_options` to `options_limit() == 2`.
+            let mut active = Vec::new();
+            for i in 0..2u16 {
+                let sport = 40_000 + i;
+                let t_syn = 1_000 + u64::from(i) * 200;
+                let t_ack = t_syn + 100;
+                let syn = enc_tcp(ip, sport, 8080, 1_000 + u32::from(i) * 100, 0, ntcp::wire::SYN);
+                assert_eq!(
+                    o.input_stamped(t_syn, ip, 0, &syn, Default::default()).unwrap(),
+                    ntcp::InputDisposition::Processed
+                );
+                let sa = drain_tx(&mut o, t_syn);
+                assert_eq!(sa.len(), 1);
+                assert!(sa[0].0.connection.is_none());
+                let ack = enc_tcp(
+                    ip,
+                    sport,
+                    8080,
+                    1_001 + u32::from(i) * 100,
+                    sa[0].1.sequence.wrapping_add(1),
+                    ntcp::wire::ACK,
+                );
+                assert_eq!(
+                    o.input_stamped(t_ack, ip, 0, &ack, Default::default()).unwrap(),
+                    ntcp::InputDisposition::Processed
+                );
+                o.test_now = Some(t_ack);
+                let fd = o.execute(l, Op::Accept(SOCK_NONBLOCK)).unwrap().value as u64;
+                active.push(fd);
+            }
+            assert_eq!(o.connection_options.len(), o.options_limit());
+
+            // 3rd SYN at full connection_options capacity MUST emit stateless cookie SYN-ACK!
+            let syn3 = enc_tcp(ip, 40_002, 8080, 3_000, 0, ntcp::wire::SYN);
+            assert_eq!(
+                o.input_stamped(2_000, ip, 0, &syn3, Default::default()).unwrap(),
+                ntcp::InputDisposition::Processed
+            );
+            let sa3 = drain_tx(&mut o, 2_000);
+            assert_eq!(sa3.len(), 1, "Always mode must emit stateless cookie SYN-ACK at full options_limit");
+            assert!(sa3[0].0.connection.is_none());
+            assert_eq!(sa3[0].1.flags & (ntcp::wire::SYN | ntcp::wire::ACK), ntcp::wire::SYN | ntcp::wire::ACK);
+            assert_eq!(o.connection_options.len(), o.options_limit());
+
+            // 3rd-leg cookie ACK while table is still full must NOT exceed options_limit().
+            let ack3 = enc_tcp(ip, 40_002, 8080, 3_001, sa3[0].1.sequence.wrapping_add(1), ntcp::wire::ACK);
+            assert_eq!(
+                o.input_stamped(2_100, ip, 0, &ack3, Default::default()).unwrap(),
+                ntcp::InputDisposition::Dropped
+            );
+            assert_eq!(o.connection_options.len(), o.options_limit());
+
+            // Reset & close one active connection -> slot frees up -> retried cookie ACK succeeds!
+            let Handle::Connection(cid0) = o.sockets[&active[0]].handle else { panic!() };
+            o.endpoint.abort(cid0).unwrap();
+            let _ = drain_tx(&mut o, 2_200);
+            o.test_now = Some(2_200);
+            o.execute(active[0], Op::Close).unwrap();
+            o.release_detached();
+            o.collect_connection_options();
+            assert_eq!(o.connection_options.len(), 1);
+
+            assert_eq!(
+                o.input_stamped(2_300, ip, 0, &ack3, Default::default()).unwrap(),
+                ntcp::InputDisposition::Processed
+            );
+            assert_eq!(o.connection_options.len(), o.options_limit());
+            o.test_now = Some(2_300);
+            let fd3 = o.execute(l, Op::Accept(SOCK_NONBLOCK)).unwrap().value as u64;
+            let Handle::Connection(cid3) = o.sockets[&fd3].handle else { panic!() };
+            assert_eq!(o.endpoint.state(cid3), Ok(State::Established));
+        }
+
+        // --- Subcase 2: SynCookies::Overflow at full SYN queue + full connection_options ---
+        {
+            let mut cfg = SocketConfig::new("test", local).tcp;
+            cfg.max_connections = 2;
+            cfg.syn_cookies = ntcp::SynCookies::Overflow;
+            cfg.connection.timestamps = false;
+            let mut o = Owner::with_config(local, (local, 24), [8; 32], None, cfg).unwrap();
+            o.test_now = Some(1_000);
+            let l = o.execute(0, Op::New(SOCK_NONBLOCK)).unwrap().value as u64;
+            o.execute(l, Op::Bind(SocketAddr::new(IpAddr::V4(local), 8080))).unwrap();
+            // backlog = 1 -> SYN queue holds backlog + 1 = 2 SYN-RCVD children == max_connections!
+            o.execute(l, Op::Listen(1)).unwrap();
+
+            for i in 0..2u16 {
+                let syn = enc_tcp(ip, 41_000 + i, 8080, 5_000 + u32::from(i) * 100, 0, ntcp::wire::SYN);
+                assert_eq!(
+                    o.input_stamped(1_000, ip, 0, &syn, Default::default()).unwrap(),
+                    ntcp::InputDisposition::Processed
+                );
+                let sa = drain_tx(&mut o, 1_000);
+                assert_eq!(sa.len(), 1);
+                assert!(sa[0].0.connection.is_some());
+            }
+            assert_eq!(o.connection_options.len(), o.options_limit());
+
+            // 3rd SYN overflows SYN queue at full options_limit -> MUST emit stateless cookie SYN-ACK!
+            let syn3 = enc_tcp(ip, 41_002, 8080, 7_000, 0, ntcp::wire::SYN);
+            assert_eq!(
+                o.input_stamped(2_000, ip, 0, &syn3, Default::default()).unwrap(),
+                ntcp::InputDisposition::Processed
+            );
+            let sa3 = drain_tx(&mut o, 2_000);
+            assert_eq!(sa3.len(), 1, "Overflow mode must emit stateless cookie SYN-ACK at full options_limit");
+            assert!(sa3[0].0.connection.is_none());
+            assert_eq!(o.connection_options.len(), o.options_limit());
+
+            // Also verify cookie supersede at full options_limit never exceeds options_limit():
+            // reset filler 0, send retried syn3 -> fills slot 0 with stateful SYN-RCVD (2/2 full),
+            // then deliver delayed cookie ACK for syn3 -> supersedes slot 0 while keeping len == 2!
+            let rst0 = enc_tcp(ip, 41_000, 8080, 5_001, 0, ntcp::wire::RST);
+            o.input_stamped(2_100, ip, 0, &rst0, Default::default()).unwrap();
+            let _ = drain_tx(&mut o, 2_100);
+            assert_eq!(
+                o.input_stamped(2_200, ip, 0, &syn3, Default::default()).unwrap(),
+                ntcp::InputDisposition::Processed
+            );
+            let sa3_stateful = drain_tx(&mut o, 2_200);
+            assert!(sa3_stateful[0].0.connection.is_some());
+            assert_eq!(o.connection_options.len(), o.options_limit());
+
+            let ack3 = enc_tcp(ip, 41_002, 8080, 7_001, sa3[0].1.sequence.wrapping_add(1), ntcp::wire::ACK);
+            assert_eq!(
+                o.input_stamped(2_300, ip, 0, &ack3, Default::default()).unwrap(),
+                ntcp::InputDisposition::Processed
+            );
+            assert_eq!(o.connection_options.len(), o.options_limit());
+            o.test_now = Some(2_300);
+            let fd3 = o.execute(l, Op::Accept(SOCK_NONBLOCK)).unwrap().value as u64;
+            let Handle::Connection(cid3) = o.sockets[&fd3].handle else { panic!() };
+            assert_eq!(o.endpoint.state(cid3), Ok(State::Established));
+        }
+
+        // --- Subcase 3: SynCookies::Off at full options_limit still returns LimitReached ---
+        {
+            let mut cfg = SocketConfig::new("test", local).tcp;
+            cfg.max_connections = 1;
+            cfg.syn_cookies = ntcp::SynCookies::Off;
+            cfg.connection.timestamps = false;
+            let mut o = Owner::with_config(local, (local, 24), [9; 32], None, cfg).unwrap();
+            o.test_now = Some(1_000);
+            let l = o.execute(0, Op::New(SOCK_NONBLOCK)).unwrap().value as u64;
+            o.execute(l, Op::Bind(SocketAddr::new(IpAddr::V4(local), 8080))).unwrap();
+            o.execute(l, Op::Listen(1)).unwrap();
+
+            let syn1 = enc_tcp(ip, 42_000, 8080, 1_000, 0, ntcp::wire::SYN);
+            o.input_stamped(1_000, ip, 0, &syn1, Default::default()).unwrap();
+            let _ = drain_tx(&mut o, 1_000);
+            assert_eq!(o.connection_options.len(), o.options_limit());
+
+            let syn2 = enc_tcp(ip, 42_001, 8080, 2_000, 0, ntcp::wire::SYN);
+            assert_eq!(
+                o.input_stamped(2_000, ip, 0, &syn2, Default::default()),
+                Err(EndpointError::LimitReached.into())
+            );
+        }
+    }
+}
 
 #[path = "runtime_address.rs"]
 mod address_policy;

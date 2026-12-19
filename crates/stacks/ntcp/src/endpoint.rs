@@ -8,11 +8,12 @@ use timer_turn::TimerTurn;
 #[path = "mac_cost_tests.rs"]
 pub(crate) mod mac_cost_tests;
 
-use alloc::{boxed::Box, collections::VecDeque, vec::Vec};
+use alloc::{boxed::Box, collections::VecDeque, sync::Arc, vec::Vec};
 use core::{
     cell::{Cell, OnceCell},
     net::{IpAddr, SocketAddr},
     num::NonZeroU8,
+    sync::atomic::{AtomicU64, Ordering},
 };
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
@@ -37,7 +38,7 @@ use crate::{
 use ntcp_buffer::{TxPacket, TxPart};
 
 pub(crate) type ReplyHeader<'a> =
-    Option<&'a mut dyn FnMut(IpMetadata, Option<ntcp_path::LinkId>) -> Option<u16>>;
+    Option<&'a mut dyn FnMut(IpMetadata, Option<ntcp_path::LinkId>, u8) -> Option<u16>>;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ActiveOpenOptions {
@@ -726,7 +727,7 @@ impl FreshOffer<'_> {
         }
         let tcp = &self.bytes[self.offset..self.offset + selected.written_len];
         self.endpoint
-            .capture_selection(attempt.reservation, attempt, &packet, tcp, selected, None, None)
+            .capture_selection(attempt.reservation, attempt, &packet, tcp, selected, None, None, None)
             .expect("live scalar transmit owner");
         FreshPoll::Reserved { more_work: true, attempt }
     }
@@ -770,6 +771,20 @@ pub enum AddressValidation {
     Route { source: IpAddr, destination: IpAddr, hop: IpAddr },
 }
 
+/// RFC 4987 SYN cookie policy (matching Linux `net.ipv4.tcp_syncookies` 0/1/2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SynCookies {
+    /// Disabled (`tcp_syncookies = 0`).
+    #[default]
+    Off,
+    /// Issue stateless SYN cookies on SYN queue overflow unless the accept
+    /// queue is full (`tcp_syncookies = 1`).
+    Overflow,
+    /// Always issue stateless SYN cookies on fresh passive SYNs unless the
+    /// accept queue is full (`tcp_syncookies = 2`).
+    Always,
+}
+
 #[derive(Clone, Debug)]
 pub struct EndpointConfig {
     pub max_connections: usize,
@@ -777,6 +792,7 @@ pub struct EndpointConfig {
     pub ipv4_options_enabled: bool,
     pub error_reports: bool,
     pub reuse_time_wait: bool,
+    pub syn_cookies: SynCookies,
     pub max_time_wait: usize,
     pub max_listeners: usize,
     pub max_control_packets: usize,
@@ -820,6 +836,7 @@ impl EndpointConfig {
             || self.max_connections == 0
             || self.max_time_wait > 1 << 30
             || c.send_ip_payload_limit < c.minimum_send_budget()
+            || c.receive_ip_payload_limit < 21
             || self.max_listeners == 0
             || self.hop_limit == 0
             || self.dscp > 63
@@ -906,6 +923,7 @@ impl Default for EndpointConfig {
             ipv4_options_enabled: false,
             error_reports: true,
             reuse_time_wait: false,
+            syn_cookies: SynCookies::Off,
             max_time_wait: 65_536,
             max_listeners: 64,
             max_control_packets: 64,
@@ -1225,6 +1243,7 @@ pub(crate) struct Slot {
     pub(crate) ipv4_options: OutgoingIpv4Options,
     accepted_ready: bool,
     pub(crate) released: bool,
+    pub(crate) listener_closed: bool,
     closed_output_drained: bool,
     output_checked: bool,
     pub(crate) mapped: bool,
@@ -1234,6 +1253,12 @@ pub(crate) struct Slot {
     received_ipv4_options: Option<Ipv4Options>,
     reuse_address: bool,
     explicit_route: bool,
+    cookie_ts_override: bool,
+    cookie_iss: Option<u32>,
+    pending_cookie_bucket: u32,
+    pending_cookie_next: u32,
+    cookie_min_send_budget: u16,
+    passive_irs: u32,
     receive_authority: Option<ListenerId>,
 }
 
@@ -1549,6 +1574,12 @@ struct Listener {
     handshake_retransmission_limit: Option<NonZeroU8>,
     user_mss: Option<u16>,
     hop_limit: Option<u8>,
+    dscp: Option<u8>,
+    mark: u32,
+    cookie_epoch: u64,
+    last_cookie_us: Option<u64>,
+    shared_last_cookie_us: Option<Arc<AtomicU64>>,
+    syn_queue_was_full: bool,
     address: SocketAddr,
     zone: Option<ntcp_path::LinkId>,
     backlog: usize,
@@ -1557,9 +1588,35 @@ struct Listener {
     closing: bool,
 }
 
+#[inline]
+fn encode_cookie_us(now_us: u64) -> u64 {
+    now_us.saturating_add(1)
+}
+
+#[inline]
+fn decode_cookie_us(raw: u64) -> Option<u64> {
+    raw.checked_sub(1)
+}
+
 impl Listener {
     fn syn_queue_full(&self) -> bool { self.children.len() - self.pending.len() > self.backlog }
     fn accept_queue_full(&self) -> bool { self.pending.len() > self.backlog }
+    fn record_cookie(&mut self, now_us: u64) {
+        self.last_cookie_us = Some(now_us);
+        if let Some(shared) = &self.shared_last_cookie_us {
+            shared.fetch_max(encode_cookie_us(now_us), Ordering::Release);
+        }
+    }
+    fn has_recent_cookie(&self, now_us: u64) -> bool {
+        let window = u64::from(MAX_SYN_COOKIE_AGE) * 60_000_000;
+        if self.last_cookie_us.is_some_and(|at| now_us.abs_diff(at) < window) {
+            return true;
+        }
+        self.shared_last_cookie_us
+            .as_ref()
+            .and_then(|shared| decode_cookie_us(shared.load(Ordering::Acquire)))
+            .is_some_and(|at| now_us.abs_diff(at) < window)
+    }
     fn reset_debt(&mut self, now: Instant) -> usize {
         if self.reset_debt_expiry.is_some_and(|expiry| now >= expiry) {
             self.reset_debt = 0;
@@ -1577,6 +1634,186 @@ pub use managed::{
 };
 pub(crate) use managed::ManagedResults;
 
+const SYN_COOKIE_COUNT_BITS: u32 = 4;
+const SYN_COOKIE_COUNT_SHIFT: u32 = 32 - SYN_COOKIE_COUNT_BITS;
+const SYN_COOKIE_COUNT_MASK: u8 = (1 << SYN_COOKIE_COUNT_BITS) - 1;
+const SYN_COOKIE_MSS_BITS: u32 = 3;
+const SYN_COOKIE_MSS_SHIFT: u32 = SYN_COOKIE_COUNT_SHIFT - SYN_COOKIE_MSS_BITS;
+const SYN_COOKIE_MSS_MASK: u32 = (1 << SYN_COOKIE_MSS_BITS) - 1;
+const SYN_COOKIE_WND_BITS: u32 = 3;
+const SYN_COOKIE_WND_SHIFT: u32 = SYN_COOKIE_MSS_SHIFT - SYN_COOKIE_WND_BITS;
+const SYN_COOKIE_WND_MASK: u32 = (1 << SYN_COOKIE_WND_BITS) - 1;
+const SYN_COOKIE_RCV_MSS_BITS: u32 = 3;
+const SYN_COOKIE_RCV_MSS_SHIFT: u32 = SYN_COOKIE_WND_SHIFT - SYN_COOKIE_RCV_MSS_BITS;
+const SYN_COOKIE_RCV_MSS_MASK: u32 = (1 << SYN_COOKIE_RCV_MSS_BITS) - 1;
+const SYN_COOKIE_HASH_MASK: u32 = (1 << SYN_COOKIE_RCV_MSS_SHIFT) - 1;
+const MAX_SYN_COOKIE_AGE: u32 = 2;
+const SYN_COOKIE_TS_BITS: u32 = 10;
+const SYN_COOKIE_TS_MASK: u32 = (1 << SYN_COOKIE_TS_BITS) - 1;
+const SYN_COOKIE_WSCALE_DISABLED: u8 = 15;
+const SYN_COOKIE_TS_SACK: u32 = 1 << 4;
+const SYN_COOKIE_TS_ECN: u32 = 1 << 5;
+const SYN_COOKIE_TS_RCV_WSCALE_SHIFT: u32 = 6;
+const SYN_COOKIE_MSSTAB_V4: [u16; 8] = [1, 64, 256, 536, 1300, 1440, 1460, 8960];
+const SYN_COOKIE_MSSTAB_V6: [u16; 8] = [1, 256, 536, 1000, 1220, 1420, 1440, 8940];
+const SYN_COOKIE_WNDTAB: [u16; 8] = [1, 256, 1024, 4096, 8192, 16384, 32768, 65535];
+const SYN_COOKIE_RCV_MSSTAB_V4: [u16; 8] = [1, 536, 1000, 1240, 1400, 1440, 1460, 8960];
+const SYN_COOKIE_RCV_MSSTAB_V6: [u16; 8] = [1, 536, 1000, 1220, 1400, 1420, 1440, 8940];
+const CONSUMED_NONE: u32 = u32::MAX;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct ConsumedCookieKey {
+    scoped: ScopedTuple,
+    cookie_epoch: u64,
+    iss: u32,
+    irs: u32,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ConsumedCookieEntry {
+    key: ConsumedCookieKey,
+    hash: u64,
+    expires_min: u64,
+    next: u32,
+}
+
+/// Bounded best-effort O(1) hash-indexed replay cache of recently consumed SYN
+/// cookies, with zero heap allocation when capacity is 0 (`SynCookies::Off`).
+///
+/// On insertion, expired entries are purged first; if the cache is still full,
+/// the oldest FIFO entry is evicted rather than refusing new handshakes so
+/// RFC 4987 stateless SYN-flood DoS resistance is preserved.
+struct ConsumedCookieSet {
+    entries: Vec<Option<ConsumedCookieEntry>>,
+    buckets: Vec<u32>,
+    fifo: VecDeque<u32>,
+    free: Vec<u32>,
+}
+
+impl ConsumedCookieSet {
+    fn new(cap: usize) -> Result<Self, EndpointError> {
+        if cap == 0 {
+            return Ok(Self {
+                entries: Vec::new(),
+                buckets: Vec::new(),
+                fifo: VecDeque::new(),
+                free: Vec::new(),
+            });
+        }
+        let bucket_count = cap
+            .checked_mul(2)
+            .and_then(usize::checked_next_power_of_two)
+            .ok_or(Error::NoMemory)?;
+        let mut entries = reserved_vec(cap)?;
+        entries.resize(cap, None);
+        let buckets = reserved_filled(bucket_count, CONSUMED_NONE)?;
+        let fifo = reserved_deque(cap)?;
+        let mut free = reserved_vec(cap)?;
+        free.extend((0..cap as u32).rev());
+        Ok(Self { entries, buckets, fifo, free })
+    }
+
+    fn contains(&self, now_min: u64, hash: u64, key: ConsumedCookieKey) -> bool {
+        if self.buckets.is_empty() {
+            return false;
+        }
+        let mask = self.buckets.len() - 1;
+        let mut idx = self.buckets[hash as usize & mask];
+        while idx != CONSUMED_NONE {
+            let entry = self.entries[idx as usize].as_ref().unwrap();
+            if entry.hash == hash && entry.key == key {
+                return entry.expires_min > now_min;
+            }
+            idx = entry.next;
+        }
+        false
+    }
+
+    fn remove_slot(&mut self, slot: u32) {
+        let entry = self.entries[slot as usize].take().unwrap();
+        let bucket = entry.hash as usize & (self.buckets.len() - 1);
+        let mut cur = self.buckets[bucket];
+        if cur == slot {
+            self.buckets[bucket] = entry.next;
+        } else {
+            while cur != CONSUMED_NONE {
+                let next = self.entries[cur as usize].as_ref().unwrap().next;
+                if next == slot {
+                    self.entries[cur as usize].as_mut().unwrap().next = entry.next;
+                    break;
+                }
+                cur = next;
+            }
+        }
+        self.free.push(slot);
+    }
+
+    /// Record a consumed cookie in this bounded best-effort replay cache,
+    /// purging expired entries first and evicting the oldest FIFO entry if full
+    /// so new handshakes are never refused under RFC 4987 flood load.
+    fn insert(&mut self, now_min: u64, hash: u64, key: ConsumedCookieKey) {
+        if self.buckets.is_empty() {
+            return;
+        }
+        while let Some(&front) = self.fifo.front() {
+            if self.entries[front as usize].as_ref().unwrap().expires_min <= now_min {
+                self.fifo.pop_front();
+                self.remove_slot(front);
+            } else {
+                break;
+            }
+        }
+        let mask = self.buckets.len() - 1;
+        let bucket = hash as usize & mask;
+        let mut cur = self.buckets[bucket];
+        while cur != CONSUMED_NONE {
+            let entry = self.entries[cur as usize].as_ref().unwrap();
+            if entry.hash == hash && entry.key == key {
+                return;
+            }
+            cur = entry.next;
+        }
+        if self.free.is_empty() {
+            let oldest = self.fifo.pop_front().unwrap();
+            self.remove_slot(oldest);
+        }
+        let slot = self.free.pop().unwrap();
+        let next = self.buckets[bucket];
+        self.buckets[bucket] = slot;
+        self.entries[slot as usize] = Some(ConsumedCookieEntry {
+            key,
+            hash,
+            expires_min: now_min.saturating_add(u64::from(MAX_SYN_COOKIE_AGE)),
+            next,
+        });
+        self.fifo.push_back(slot);
+    }
+}
+
+#[derive(Clone, Copy)]
+struct VerifiedSynCookie {
+    params: crate::connection::SynCookieParams,
+    rcv_wscale: Option<u8>,
+    syn_window: u16,
+    rcv_mss: u16,
+    min_send_budget: u16,
+}
+
+#[derive(Clone, Copy)]
+struct ControlPacket {
+    ip: IpMetadata,
+    header: Header,
+    ipv4_options: OutgoingIpv4Options,
+    options: wire::Options,
+    is_reset: bool,
+    hop_limit: u8,
+    dscp: u8,
+    mark: u32,
+    path_header: Option<u16>,
+    zone: Option<ntcp_path::LinkId>,
+    listener: Option<ListenerId>,
+}
+
 pub struct Endpoint {
     managed_context: Option<ntcp_path::ContextId>,
     factory_transaction: Option<crate::managed_path::FactoryTransaction>,
@@ -1590,6 +1827,7 @@ pub struct Endpoint {
     reservations: Vec<crate::output_reservation::OutputReservation>,
     reservation_owners: Vec<Option<usize>>,
     stateless_reservation: Option<usize>,
+    stateless_reservation_listener: Option<ListenerId>,
     free_reservations: usize,
     unattempted_reservations: ReadyQueue,
     address_policy: AddressPolicy,
@@ -1598,6 +1836,13 @@ pub struct Endpoint {
     routes: Vec<(IpAddr, crate::RoutePolicy)>,
     keyed: Hmac<Sha256>,
     lookup_key: [u8; 16],
+    syn_cookie_keys: [[u8; 16]; 2],
+    cookie_ts_connections: usize,
+    tw_ts_connections: usize,
+    cookie_opens: u64,
+    last_cookie_open: Option<(Option<ConnectionId>, ConnectionId)>,
+    consumed_cookies: ConsumedCookieSet,
+    pending_cookie_buckets: Vec<u32>,
     flow_label_nonce: u64,
     pub(crate) now: Instant,
     pub(crate) fast_path_active: usize,
@@ -1612,6 +1857,8 @@ pub struct Endpoint {
     free: Vec<ConnectionId>,
     listeners: Vec<Option<Listener>>,
     listener_generations: Vec<u64>,
+    next_listener_cookie_epoch: u64,
+    listener_cookie_dirty: ReadyQueue,
     tuples: TupleTable,
     pub(crate) output: ReadyQueue,
     events: ReadyQueue,
@@ -1638,15 +1885,7 @@ pub struct Endpoint {
     time_wait: crate::time_wait::TimeWaitTable,
     time_wait_overflows: u64,
     loss_counters: crate::LossCounters,
-    #[allow(clippy::type_complexity)]
-    control: VecDeque<(
-        IpMetadata,
-        Header,
-        OutgoingIpv4Options,
-        Option<u32>,
-        Option<u16>,
-        Option<ntcp_path::LinkId>,
-    )>,
+    control: VecDeque<ControlPacket>,
     oversized_control: u64,
     undeliverable_control: u64,
     drops: crate::DropRecorder,
@@ -1813,6 +2052,20 @@ impl Endpoint {
                 .ok_or(Error::InvalidArgument)?;
         }
         let setup_loss_cache = reserved_deque(config.max_setup_cache_entries)?;
+        let consumed_cookies_cap = if config.syn_cookies == SynCookies::Off {
+            0
+        } else {
+            config.max_connections.clamp(64, 1024)
+        };
+        let consumed_cookies = ConsumedCookieSet::new(consumed_cookies_cap)?;
+        let pending_cookie_buckets = if config.syn_cookies == SynCookies::Off {
+            Vec::new()
+        } else {
+            reserved_filled(
+                config.max_connections.clamp(16, 16384).next_power_of_two(),
+                CONSUMED_NONE,
+            )?
+        };
         let (count, listeners_count) = (config.max_connections, config.max_listeners);
         let event_capacity = count.checked_add(listeners_count).ok_or(EndpointError::LimitReached)?;
         config.validate_preallocation()?;
@@ -1822,6 +2075,11 @@ impl Endpoint {
         let fast_path_cold_meta = reserved_filled(count, crate::fast_path::FastPathSlotMeta::default())?;
         let lookup_key: [u8; 16] =
             keyed_mac(&secret, b"ntcp lookup key").finalize().into_bytes()[..16].try_into().unwrap();
+        let cookie_material = keyed_mac(&secret, b"ntcp syn cookie key").finalize().into_bytes();
+        let syn_cookie_keys = [
+            cookie_material[..16].try_into().unwrap(),
+            cookie_material[16..32].try_into().unwrap(),
+        ];
         let fast_path_demux_seed = u64::from_ne_bytes(lookup_key[..8].try_into().unwrap());
         let fast_path_demux =
             crate::FastPathDemuxTable::try_new(count.saturating_mul(2), fast_path_demux_seed)?;
@@ -1869,6 +2127,7 @@ impl Endpoint {
             reservations: Vec::new(),
             reservation_owners: Vec::new(),
             stateless_reservation: None,
+            stateless_reservation_listener: None,
             free_reservations: 0,
             unattempted_reservations: rq(0)?,
             address_policy,
@@ -1883,6 +2142,12 @@ impl Endpoint {
             advice: rq(count)?,
             events: rq(event_capacity)?,
             cleanup: rq(listeners_count)?,
+            listener_cookie_dirty: rq(if config.syn_cookies == SynCookies::Off {
+                0
+            } else {
+                listeners_count
+            })?,
+            next_listener_cookie_epoch: 0,
             progress: rq(count)?,
             memory_waiters: rq(count)?,
             memory_retry_draws: 0,
@@ -1917,6 +2182,13 @@ impl Endpoint {
             config,
             routes: Vec::new(),
             lookup_key,
+            syn_cookie_keys,
+            cookie_ts_connections: 0,
+            tw_ts_connections: 0,
+            cookie_opens: 0,
+            last_cookie_open: None,
+            consumed_cookies,
+            pending_cookie_buckets,
             flow_label_nonce: 0,
             keyed: Hmac::<Sha256>::new_from_slice(&secret).expect("HMAC accepts a 32-byte key"),
             setup_loss_cache,
@@ -2049,6 +2321,8 @@ impl Endpoint {
             return true;
         }
         self.config.connection.timestamps
+            || self.cookie_ts_connections != 0
+            || self.tw_ts_connections != 0
     }
 
     //= https://www.rfc-editor.org/rfc/rfc6191#section-1
@@ -2149,7 +2423,12 @@ impl Endpoint {
         incarnation: Option<u64>,
     ) -> u32 {
         use core::hash::Hasher;
-        let mut hash = siphasher::sip::SipHasher13::new_with_key(&self.lookup_key);
+        let key = if incarnation.is_none() {
+            &self.syn_cookie_keys[0]
+        } else {
+            &self.lookup_key
+        };
+        let mut hash = siphasher::sip::SipHasher13::new_with_key(key);
         hash.write(b"ntcp ipv6 flow label");
         hash.write(&source.octets());
         hash.write(&destination.octets());
@@ -2193,6 +2472,591 @@ impl Endpoint {
     fn timestamp_offset(&self, tuple: ScopedTuple) -> u32 {
         let tag = self.digest(b"ntcp timestamp offset", tuple);
         u32::from_be_bytes(tag[..4].try_into().unwrap())
+    }
+
+    #[inline]
+    pub fn syn_cookies(&self) -> SynCookies {
+        self.config.syn_cookies
+    }
+
+    #[inline]
+    pub fn syn_cookie_keys(&self) -> [[u8; 16]; 2] {
+        self.syn_cookie_keys
+    }
+
+    #[inline]
+    pub fn set_syn_cookie_keys(&mut self, keys: [[u8; 16]; 2]) {
+        self.syn_cookie_keys = keys;
+    }
+
+    pub fn set_listener_cookie_epoch(
+        &mut self,
+        id: ListenerId,
+        epoch: u64,
+    ) -> Result<(), EndpointError> {
+        self.listener_mut(id)?.cookie_epoch = epoch;
+        Ok(())
+    }
+
+    pub fn set_listener_shared_cookie_time(
+        &mut self,
+        id: ListenerId,
+        shared: Arc<AtomicU64>,
+    ) -> Result<(), EndpointError> {
+        let listener = self.listener_mut(id)?;
+        if let Some(local_us) = listener.last_cookie_us {
+            shared.fetch_max(encode_cookie_us(local_us), Ordering::Release);
+        }
+        listener.shared_last_cookie_us = Some(shared);
+        Ok(())
+    }
+
+    #[inline(always)]
+    pub fn has_listener_cookie_updates(&self) -> bool {
+        !self.listener_cookie_dirty.is_empty()
+    }
+
+    #[inline(always)]
+    pub fn cookie_opens(&self) -> u64 {
+        self.cookie_opens
+    }
+
+    #[inline(always)]
+    pub fn last_cookie_open(&self) -> Option<(Option<ConnectionId>, ConnectionId)> {
+        self.last_cookie_open
+    }
+
+    pub fn next_listener_cookie_update(&mut self) -> Option<(ListenerId, u16, bool)> {
+        while let Some(slot) = self.listener_cookie_dirty.pop() {
+            if let Some(l) = self.listeners[slot].as_ref()
+                && !l.closing
+            {
+                let id = ListenerId { slot, generation: self.listener_generations[slot] };
+                return Some((id, l.address.port(), l.syn_queue_full()));
+            }
+        }
+        None
+    }
+
+    #[inline]
+    pub fn has_predicted_ipv4_tcp(
+        &self,
+        local: core::net::Ipv4Addr,
+        remote: core::net::Ipv4Addr,
+        wire_ports_be: [u8; 4],
+    ) -> bool {
+        let wire_ports = u32::from_be_bytes(wire_ports_be);
+        self.tuples.predicted_ipv4(local, remote, wire_ports).is_some()
+    }
+
+    #[inline]
+    fn note_listener_syn_queue_change(&mut self, slot: usize) {
+        if self.config.syn_cookies != SynCookies::Overflow {
+            return;
+        }
+        if let Some(l) = self.listeners[slot].as_mut()
+            && !l.closing
+        {
+            let full = l.syn_queue_full();
+            if full != l.syn_queue_was_full {
+                l.syn_queue_was_full = full;
+                self.listener_cookie_dirty.push(slot);
+            }
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn predicted_needs_cookie_supersede_check(&self, index: usize) -> bool {
+        self.config.syn_cookies != SynCookies::Off
+            && self.slots[index]
+                .as_ref()
+                .is_some_and(|s| s.connection.state() == State::SynReceived)
+    }
+
+    fn syn_cookie_minute(&self, now: Instant) -> u64 {
+        self.config.connection.timebase.us_from_ticks(now) / 60_000_000
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn syn_cookie_hash(
+        &self,
+        key_index: usize,
+        scoped: ScopedTuple,
+        cookie_epoch: u64,
+        client_isn: u32,
+        count: u64,
+        indices: (u8, u8, u8),
+        ts_options: Option<u16>,
+    ) -> u32 {
+        use core::hash::Hasher;
+        let mut hash = siphasher::sip::SipHasher24::new_with_key(&self.syn_cookie_keys[key_index]);
+        hash.write(b"ntcp syn cookie");
+        hash.write(&cookie_epoch.to_be_bytes());
+        encode_tuple(scoped, |bytes| hash.write(bytes));
+        hash.write(&client_isn.to_be_bytes());
+        hash.write(&count.to_be_bytes());
+        hash.write(&[indices.0, indices.1, indices.2]);
+        match ts_options {
+            Some(bits) => {
+                hash.write(&[1]);
+                hash.write(&bits.to_be_bytes());
+            }
+            None => hash.write(&[0]),
+        }
+        hash.finish() as u32
+    }
+
+    fn cookie_consumption_hash(&self, scoped: ScopedTuple, iss: u32, irs: u32) -> u64 {
+        use core::hash::Hasher;
+        let mut hash = siphasher::sip::SipHasher13::new_with_key(&self.lookup_key);
+        encode_tuple(scoped, |bytes| hash.write(bytes));
+        hash.write(&iss.to_be_bytes());
+        hash.write(&irs.to_be_bytes());
+        hash.finish()
+    }
+
+    fn link_pending_cookie(&mut self, index: usize, hash: u64) {
+        if self.pending_cookie_buckets.is_empty() {
+            return;
+        }
+        let bucket = hash as usize & (self.pending_cookie_buckets.len() - 1);
+        let head = self.pending_cookie_buckets[bucket];
+        let slot = self.slots[index].as_mut().unwrap();
+        debug_assert_eq!(slot.pending_cookie_bucket, CONSUMED_NONE);
+        slot.pending_cookie_bucket = bucket as u32;
+        slot.pending_cookie_next = head;
+        self.pending_cookie_buckets[bucket] = index as u32;
+    }
+
+    fn unlink_pending_cookie(&mut self, index: usize) {
+        let Some(slot_ref) = self.slots.get(index).and_then(Option::as_ref) else {
+            return;
+        };
+        let bucket = slot_ref.pending_cookie_bucket;
+        if bucket == CONSUMED_NONE {
+            return;
+        }
+        let next_after = slot_ref.pending_cookie_next;
+        let target = index as u32;
+        let mut cur = self.pending_cookie_buckets[bucket as usize];
+        if cur == target {
+            self.pending_cookie_buckets[bucket as usize] = next_after;
+        } else {
+            while cur != CONSUMED_NONE {
+                let next = self.slots[cur as usize].as_ref().unwrap().pending_cookie_next;
+                if next == target {
+                    self.slots[cur as usize].as_mut().unwrap().pending_cookie_next = next_after;
+                    break;
+                }
+                cur = next;
+            }
+        }
+        let slot = self.slots[index].as_mut().unwrap();
+        slot.pending_cookie_bucket = CONSUMED_NONE;
+        slot.pending_cookie_next = CONSUMED_NONE;
+    }
+
+    fn is_cookie_consumed(
+        &self,
+        now_min: u64,
+        listener: ListenerId,
+        scoped: ScopedTuple,
+        cookie_epoch: u64,
+        iss: u32,
+        irs: u32,
+    ) -> bool {
+        let hash = self.cookie_consumption_hash(scoped, iss, irs);
+        let key = ConsumedCookieKey { scoped, cookie_epoch, iss, irs };
+        if self.consumed_cookies.contains(now_min, hash, key) {
+            return true;
+        }
+        if !self.pending_cookie_buckets.is_empty() {
+            let mask = self.pending_cookie_buckets.len() - 1;
+            let mut idx = self.pending_cookie_buckets[hash as usize & mask];
+            while idx != CONSUMED_NONE {
+                let slot = self.slots[idx as usize].as_ref().unwrap();
+                if slot.listener == Some(listener)
+                    && slot.cookie_iss == Some(iss)
+                    && slot.passive_irs == irs
+                    && slot.connection.scoped_tuple() == scoped
+                {
+                    return true;
+                }
+                idx = slot.pending_cookie_next;
+            }
+        }
+        false
+    }
+
+    fn record_consumed_cookie(
+        &mut self,
+        now_min: u64,
+        hash: u64,
+        scoped: ScopedTuple,
+        cookie_epoch: u64,
+        iss: u32,
+        irs: u32,
+    ) {
+        self.consumed_cookies.insert(
+            now_min,
+            hash,
+            ConsumedCookieKey { scoped, cookie_epoch, iss, irs },
+        );
+    }
+
+    fn syn_cookie_base_receive_mss(
+        &self,
+        ipv4: bool,
+        receive_capability_mss: Option<u16>,
+    ) -> Option<u16> {
+        let base_mss = match receive_capability_mss {
+            Some(cap_mss) => cap_mss,
+            None if self.managed_context.is_some() => return None,
+            None => {
+                let family_limit = if ipv4 { 65515 } else { 65535 };
+                let receive_ip_payload_limit =
+                    self.config.connection.receive_ip_payload_limit.min(family_limit);
+                self.config
+                    .connection
+                    .mss
+                    .min(receive_ip_payload_limit.saturating_sub(20))
+            }
+        };
+        Some(base_mss.max(1))
+    }
+
+    fn syn_cookie_rcv_msstab(ipv4: bool) -> &'static [u16; 8] {
+        if ipv4 {
+            &SYN_COOKIE_RCV_MSSTAB_V4
+        } else {
+            &SYN_COOKIE_RCV_MSSTAB_V6
+        }
+    }
+
+    fn syn_cookie_receive_mss_encoded(
+        &self,
+        ipv4: bool,
+        remote_ip: IpAddr,
+        listener_user_mss: Option<u16>,
+        receive_capability_mss: Option<u16>,
+    ) -> Option<(u32, u16)> {
+        let base_mss = self.syn_cookie_base_receive_mss(ipv4, receive_capability_mss)?;
+        let route_adv = self.destination_route(remote_ip).and_then(|p| p.advertised_mss);
+        let adv_mss = match (self.config.connection.advertised_mss, route_adv) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        let policy_limit = match (listener_user_mss, adv_mss) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        // Always quantize down to an authenticated table entry BEFORE writing
+        // the wire SYN-ACK MSS option (matching Linux `cookie_v4_init_sequence`)
+        // so wire SYN-ACK MSS == reconstructed child `advertised_mss` for every
+        // receive capability and policy cap, including cross-endpoint and
+        // mid-handshake capability growth.
+        let effective = policy_limit.map_or(base_mss, |limit| base_mss.min(limit)).max(1);
+        let table = Self::syn_cookie_rcv_msstab(ipv4);
+        for idx in (0..table.len()).rev() {
+            if effective >= table[idx] {
+                return Some((idx as u32, table[idx]));
+            }
+        }
+        Some((0, table[0]))
+    }
+
+    fn syn_cookie_window_index(rcv_cap: usize) -> u32 {
+        let clamped = rcv_cap.min(65535) as u16;
+        for idx in (1..SYN_COOKIE_WNDTAB.len()).rev() {
+            if clamped >= SYN_COOKIE_WNDTAB[idx] {
+                return idx as u32;
+            }
+        }
+        0
+    }
+
+    fn syn_cookie_mss_index(ipv4: bool, peer_mss: Option<u16>) -> u32 {
+        let (table, default_mss) = if ipv4 {
+            (&SYN_COOKIE_MSSTAB_V4, 536u16)
+        } else {
+            (&SYN_COOKIE_MSSTAB_V6, 1220u16)
+        };
+        let peer = peer_mss.unwrap_or(default_mss).max(1);
+        for idx in (1..table.len()).rev() {
+            if peer >= table[idx] {
+                return idx as u32;
+            }
+        }
+        0
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_syn_cookie(
+        &self,
+        now: Instant,
+        scoped: ScopedTuple,
+        cookie_epoch: u64,
+        client_isn: u32,
+        peer_mss: Option<u16>,
+        wndind: u32,
+        rcv_mssind: u32,
+        ts_options: Option<u16>,
+    ) -> u32 {
+        let full_count = self.syn_cookie_minute(now);
+        let wire_count = (full_count as u32) & u32::from(SYN_COOKIE_COUNT_MASK);
+        let mssind = Self::syn_cookie_mss_index(scoped.tuple.local.is_ipv4(), peer_mss);
+        let hash1 = self.syn_cookie_hash(0, scoped, cookie_epoch, client_isn, 0, (0, 0, 0), None);
+        let hash2 = self.syn_cookie_hash(
+            1,
+            scoped,
+            cookie_epoch,
+            client_isn,
+            full_count,
+            (mssind as u8, wndind as u8, rcv_mssind as u8),
+            ts_options,
+        );
+        ((wire_count << SYN_COOKIE_COUNT_SHIFT)
+            | ((mssind & SYN_COOKIE_MSS_MASK) << SYN_COOKIE_MSS_SHIFT)
+            | ((wndind & SYN_COOKIE_WND_MASK) << SYN_COOKIE_WND_SHIFT)
+            | ((rcv_mssind & SYN_COOKIE_RCV_MSS_MASK) << SYN_COOKIE_RCV_MSS_SHIFT)
+            | (hash2 & SYN_COOKIE_HASH_MASK))
+            .wrapping_add(hash1)
+            .wrapping_add(client_isn)
+    }
+
+    fn verify_syn_cookie(
+        &self,
+        now: Instant,
+        listener: ListenerId,
+        scoped: ScopedTuple,
+        ack: &wire::Segment<'_>,
+    ) -> Option<VerifiedSynCookie> {
+        self.verify_syn_cookie_inner(now, listener, scoped, ack, true)
+    }
+
+    fn verify_syn_cookie_inner(
+        &self,
+        now: Instant,
+        listener: ListenerId,
+        scoped: ScopedTuple,
+        ack: &wire::Segment<'_>,
+        check_consumed: bool,
+    ) -> Option<VerifiedSynCookie> {
+        if ack.header.flags & (SYN | ACK | RST) != ACK {
+            return None;
+        }
+        let record = self.listeners[listener.slot].as_ref()?;
+        let cookie_epoch = record.cookie_epoch;
+        let client_isn = ack.header.sequence.wrapping_sub(1);
+        let cookie = ack.header.acknowledgment.wrapping_sub(1);
+        let hash1 = self.syn_cookie_hash(0, scoped, cookie_epoch, client_isn, 0, (0, 0, 0), None);
+        let data = cookie.wrapping_sub(hash1).wrapping_sub(client_isn);
+        let wire_count = ((data >> SYN_COOKIE_COUNT_SHIFT) as u8) & SYN_COOKIE_COUNT_MASK;
+        let now_min = self.syn_cookie_minute(now);
+        let age = (now_min as u8).wrapping_sub(wire_count) & SYN_COOKIE_COUNT_MASK;
+        if u32::from(age) >= MAX_SYN_COOKIE_AGE {
+            return None;
+        }
+        let candidate_full = now_min.checked_sub(u64::from(age))?;
+        let mssind = (data >> SYN_COOKIE_MSS_SHIFT) & SYN_COOKIE_MSS_MASK;
+        let wndind = (data >> SYN_COOKIE_WND_SHIFT) & SYN_COOKIE_WND_MASK;
+        let rcv_mssind = (data >> SYN_COOKIE_RCV_MSS_SHIFT) & SYN_COOKIE_RCV_MSS_MASK;
+        let ipv4 = scoped.tuple.local.is_ipv4();
+        let table = if ipv4 {
+            &SYN_COOKIE_MSSTAB_V4
+        } else {
+            &SYN_COOKIE_MSSTAB_V6
+        };
+        let rcv_table = Self::syn_cookie_rcv_msstab(ipv4);
+        if mssind >= table.len() as u32
+            || wndind >= SYN_COOKIE_WNDTAB.len() as u32
+            || rcv_mssind >= rcv_table.len() as u32
+        {
+            return None;
+        }
+        let ts_options = ack.options.timestamps.map(|(_, tsecr)| (tsecr & SYN_COOKIE_TS_MASK) as u16);
+        let tag = data & SYN_COOKIE_HASH_MASK;
+        if (self.syn_cookie_hash(
+            1,
+            scoped,
+            cookie_epoch,
+            client_isn,
+            candidate_full,
+            (mssind as u8, wndind as u8, rcv_mssind as u8),
+            ts_options,
+        ) & SYN_COOKIE_HASH_MASK)
+            != tag
+        {
+            return None;
+        }
+        if check_consumed {
+            if self.is_cookie_consumed(now_min, listener, scoped, cookie_epoch, cookie, client_isn) {
+                return None;
+            }
+        } else {
+            debug_assert!(
+                !self.is_cookie_consumed(now_min, listener, scoped, cookie_epoch, cookie, client_isn)
+            );
+        }
+        let peer_mss = table[mssind as usize];
+        let syn_window = SYN_COOKIE_WNDTAB[wndind as usize];
+        let rcv_mss = rcv_table[rcv_mssind as usize];
+        // `ts_options` is MAC-authenticated by `tag`, so cross-worker reconstruction
+        // faithfully restores the exact options negotiated in the issuing SYN-ACK even when
+        // this worker's default `timestamps`/`sack`/`ecn` config differs.
+        let (timestamps, timestamp_offset, peer_tsval, scaling, peer_scale, rcv_wscale, sack_ok, ecn_ok) =
+            if let Some((tsval, tsecr)) = ack.options.timestamps {
+                let tick = self
+                    .config
+                    .connection
+                    .timestamp_granularity
+                    .tick_in(now, self.config.connection.timebase);
+                let raw_wscale = (tsecr & 0x0F) as u8;
+                let scaling = raw_wscale <= 14;
+                let peer_scale = if scaling { raw_wscale } else { 0 };
+                let rcv_wscale = scaling
+                    .then(|| (((tsecr >> SYN_COOKIE_TS_RCV_WSCALE_SHIFT) & 0x0F) as u8).min(14));
+                let sack_ok = (tsecr & SYN_COOKIE_TS_SACK) != 0;
+                let ecn_ok = (tsecr & SYN_COOKIE_TS_ECN) != 0;
+                (
+                    true,
+                    Some(tsecr.wrapping_sub(tick as u32)),
+                    tsval,
+                    scaling,
+                    peer_scale,
+                    rcv_wscale,
+                    sack_ok,
+                    ecn_ok,
+                )
+            } else {
+                (false, None, 0, false, 0, None, false, false)
+            };
+        let effective_sack = sack_ok || self.config.connection.sack;
+        let min_budget: u16 = if timestamps && effective_sack {
+            44
+        } else if timestamps {
+            40
+        } else if effective_sack {
+            32
+        } else {
+            28
+        };
+        // `self.config.connection.send_ip_payload_limit` already deducts the
+        // 40-byte IPv4 options reserve during Endpoint initialization. Also check
+        // any active output-reservation `packet_bytes` cap so cross-worker TS/SACK
+        // cookies are never materialized onto an endpoint whose reservation slot
+        // cannot hold their minimum pure-ACK header.
+        let reservation_cap = self
+            .reservations
+            .first()
+            .map_or(usize::MAX, |slot| slot.packet_bytes);
+        let effective_send_limit = usize::from(self.config.connection.send_ip_payload_limit)
+            .min(reservation_cap);
+        if effective_send_limit < usize::from(min_budget) {
+            return None;
+        }
+        Some(VerifiedSynCookie {
+            params: crate::connection::SynCookieParams {
+                iss: cookie,
+                irs: client_isn,
+                peer_mss,
+                timestamps,
+                timestamp_offset,
+                peer_tsval,
+                scaling,
+                peer_scale,
+                sack_ok,
+                ecn_ok,
+            },
+            rcv_wscale,
+            syn_window,
+            rcv_mss,
+            min_send_budget: min_budget,
+        })
+    }
+
+    fn syn_rcvd_cookie_eligible(
+        &self,
+        now: Instant,
+        index: usize,
+        ack: &wire::Segment<'_>,
+    ) -> Option<ListenerId> {
+        if self.config.syn_cookies == SynCookies::Off
+            || ack.header.flags & (SYN | ACK | RST) != ACK
+            || self.slot_output_reserved(index)
+        {
+            return None;
+        }
+        let slot = self.slots[index].as_ref()?;
+        if slot.connection.state() != State::SynReceived
+            || slot.accepted_ready
+            || slot.connection.reset_pending()
+            || slot.generation == u64::MAX
+        {
+            return None;
+        }
+        let listener = slot.listener?;
+        let client_isn = ack.header.sequence.wrapping_sub(1);
+        if client_isn != slot.passive_irs {
+            return None;
+        }
+        let record = self.listener(listener).ok()?;
+        let now_us = self.config.connection.timebase.us_from_ticks(now);
+        if !record.has_recent_cookie(now_us) {
+            return None;
+        }
+        let expected_stateful_ack = slot.connection.unacknowledged().wrapping_add(1);
+        if ack.header.acknowledgment == expected_stateful_ack {
+            return None;
+        }
+        Some(listener)
+    }
+
+    pub(crate) fn syn_rcvd_cookie_listener(
+        &self,
+        now: Instant,
+        index: usize,
+        _scoped: ScopedTuple,
+        ack: &wire::Segment<'_>,
+    ) -> Option<ListenerId> {
+        self.syn_rcvd_cookie_eligible(now, index, ack)
+    }
+
+    fn syn_rcvd_cookie_supersede(
+        &self,
+        now: Instant,
+        index: usize,
+        scoped: ScopedTuple,
+        ack: &wire::Segment<'_>,
+        check_consumed: bool,
+    ) -> Option<(ListenerId, VerifiedSynCookie)> {
+        let listener = self.syn_rcvd_cookie_eligible(now, index, ack)?;
+        let verified = self.verify_syn_cookie_inner(now, listener, scoped, ack, check_consumed)?;
+        Some((listener, verified))
+    }
+
+    pub(crate) fn can_materialize_syn_cookie(
+        &self,
+        now: Instant,
+        listener: ListenerId,
+        scoped: ScopedTuple,
+        ack: &wire::Segment<'_>,
+        replaces_syn_rcvd: Option<usize>,
+    ) -> bool {
+        if self.config.syn_cookies == SynCookies::Off || self.check_clock(now).is_err() {
+            return false;
+        }
+        let Some(record) = self.listeners[listener.slot].as_ref() else {
+            return false;
+        };
+        let room_ok = match replaces_syn_rcvd {
+            Some(old_index) => self.room_for_replacement(old_index).is_ok(),
+            None => self.resource_admission(scoped).is_ok(),
+        };
+        if record.accept_queue_full() || !room_ok {
+            return false;
+        }
+        self.verify_syn_cookie(now, listener, scoped, ack).is_some()
     }
 
     pub(crate) fn id(&self, slot: usize) -> ConnectionId {
@@ -2343,7 +3207,12 @@ impl Endpoint {
         //# MUST provide an OPEN call that will functionally allow an application
         //# to LISTEN on a port while a connection block with the same local port
         //# is in SYN-SENT or SYN-RECEIVED state (MUST-42).
-        if self.listeners.iter().flatten().any(|l| l.address == address && l.zone == zone) {
+        if self
+            .listeners
+            .iter()
+            .flatten()
+            .any(|l| !l.closing && l.address == address && l.zone == zone)
+        {
             return Err(EndpointError::AddressInUse);
         }
         let slot = self
@@ -2354,6 +3223,8 @@ impl Endpoint {
             .ok_or(EndpointError::LimitReached)?;
         let children = reserved_vec((2 * (backlog + 1)).min(self.config.max_connections))?;
         let pending = reserved_deque(backlog + 1)?;
+        self.next_listener_cookie_epoch = self.next_listener_cookie_epoch.wrapping_add(1).max(1);
+        let cookie_epoch = self.next_listener_cookie_epoch;
         //= https://www.rfc-editor.org/rfc/rfc9293#section-3.10.1
         //# If passive, enter the LISTEN state and return.
         self.listeners[slot] = Some(Listener {
@@ -2372,6 +3243,12 @@ impl Endpoint {
             handshake_retransmission_limit: None,
             user_mss: self.config.connection.user_mss,
             hop_limit: None,
+            dscp: None,
+            mark: 0,
+            cookie_epoch,
+            last_cookie_us: None,
+            shared_last_cookie_us: None,
+            syn_queue_was_full: false,
             address,
             zone,
             backlog,
@@ -2379,17 +3256,72 @@ impl Endpoint {
             pending,
             closing: false,
         });
+        if self.config.syn_cookies != SynCookies::Off {
+            self.listener_cookie_dirty.push(slot);
+        }
         Ok(ListenerId { slot, generation: self.listener_generations[slot] })
     }
 
     pub fn close_listener(&mut self, id: ListenerId) -> Result<(), EndpointError> {
-        if self.listener(id)?.children.iter().any(|&child| self.is_output_reserved(child)) {
+        let has_reserved_child = self
+            .listener(id)?
+            .children
+            .iter()
+            .any(|&child| self.is_output_reserved(child));
+        // Drop any queued or already-reserved stateless SYN-cookie replies
+        // originated by this listener BEFORE checking child reservations so
+        // even an Err(OutputReserved) close attempt can never leave stale
+        // pre-close stateless SYN-ACKs queued or reserved for transmission.
+        self.control.retain(|c| c.listener != Some(id));
+        if self.stateless_reservation_listener == Some(id)
+            && let Some(index) = self.stateless_reservation
+        {
+            self.drop_reserved(index, DropReason::SocketClose);
+            self.clear_reservation(index);
+        }
+        if has_reserved_child {
             return Err(EndpointError::OutputReserved);
         }
-        self.listeners[id.slot].as_mut().unwrap().closing = true;
         self.events.remove(self.config.max_connections + id.slot);
-        self.cleanup.push(id.slot);
+        if self.config.syn_cookies != SynCookies::Off {
+            self.listener_cookie_dirty.remove(id.slot);
+        }
+        // Immediately detach and abort every unaccepted child before returning
+        // Ok(()): no pre-close half-open child may ever remain in SYN-RECEIVED
+        // to emit a stale SYN-ACK or hijack a freshly rebound listener on the
+        // same 4-tuple. Keep each aborted child mapped while its RST is pending
+        // so non-SYN peer packets (e.g. FIN/ACK) are silently dropped instead
+        // of triggering duplicate stateless RSTs; a fresh pure SYN for a newly
+        // rebound listener unmaps the closed-listener child on demand.
+        let mut listener = self.listeners[id.slot].take().unwrap();
+        self.listener_generations[id.slot] =
+            self.listener_generations[id.slot].saturating_add(1);
+        while let Some(child) = listener.children.pop() {
+            if self.retained_slot(child).is_ok() {
+                self.unlink_pending_cookie(child.slot);
+                self.fast_path_sync_for_abort(child.slot);
+                let slot = self.slots[child.slot].as_mut().unwrap();
+                slot.listener = None;
+                slot.listener_closed = true;
+                slot.connection.abort();
+                slot.released = true;
+                self.refresh(child.slot);
+            }
+        }
         Ok(())
+    }
+
+    pub fn connection_listener(&self, id: ConnectionId) -> Option<ListenerId> {
+        self.retained_slot(id).ok()?.listener
+    }
+
+    pub fn poll_listener_cleanup(&mut self, budget: usize) {
+        for _ in 0..budget {
+            if self.cleanup.is_empty() {
+                break;
+            }
+            self.cleanup_one();
+        }
     }
 
     pub fn is_fast_open_early(&self, id: ConnectionId) -> bool {
@@ -2410,6 +3342,7 @@ impl Endpoint {
         }
         if let Some(id) = self.listeners[index].as_mut().unwrap().children.pop() {
             if self.retained_slot(id).is_ok() {
+                self.unlink_pending_cookie(id.slot);
                 let slot = self.slots[id.slot].as_mut().unwrap();
                 slot.listener = None;
                 slot.connection.abort();
@@ -2483,6 +3416,22 @@ impl Endpoint {
         }
         if Connection::open_bytes(usize::from(self.config.connection.mss))
             .is_none_or(|charge| charge > self.buffer_room())
+        {
+            return Err(Error::NoMemory.into());
+        }
+        Ok(())
+    }
+
+    fn room_for_replacement(&self, old_index: usize) -> Result<(), EndpointError> {
+        let Some(slot) = self.slots.get(old_index).and_then(Option::as_ref) else {
+            return Err(EndpointError::LimitReached);
+        };
+        if slot.generation == u64::MAX {
+            return Err(EndpointError::LimitReached);
+        }
+        let available = self.buffer_room().saturating_add(slot.connection.buffer_charge());
+        if Connection::open_bytes(usize::from(self.config.connection.mss))
+            .is_none_or(|charge| charge > available)
         {
             return Err(Error::NoMemory.into());
         }
@@ -2889,11 +3838,158 @@ impl Endpoint {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn construct_cookie_connection(
+        &mut self,
+        listener: ListenerId,
+        scoped: ScopedTuple,
+        verified: VerifiedSynCookie,
+        ack: &wire::Segment<'_>,
+        capacities: (usize, usize),
+        locks: (bool, bool),
+        rx_ranges: usize,
+        reclaimable_bytes: usize,
+    ) -> Result<Box<Connection>, Error> {
+        let VerifiedSynCookie {
+            params: cookie,
+            rcv_wscale: cookie_rcv_wscale,
+            syn_window: cookie_syn_window,
+            rcv_mss: cookie_rcv_mss,
+            ..
+        } = verified;
+        let tuple = scoped.tuple;
+        let (managed_path, receive_capability) = match self.managed_context {
+            Some(context) => {
+                let tx = self.factory_transaction.ok_or(Error::InvalidState)?;
+                if tx.request.tuple != tuple
+                    || tx.inserted.is_some()
+                    || !crate::managed_path::valid_prepared(context, tx.request, tx.prepared)
+                    || !crate::managed_path::valid_receive(context, tx.request, tx.receive)
+                {
+                    return Err(Error::InvalidState);
+                }
+                (Some(tx.prepared), Some(tx.receive))
+            }
+            None => (None, None),
+        };
+        let initial_ip_header_len = if let Some(tx) = self.factory_transaction {
+            if let (IpAddr::V4(src), IpAddr::V4(dst)) = (tuple.local.ip(), tuple.remote.ip()) {
+                Some(
+                    20 + tx
+                        .request
+                        .ipv4_options
+                        .encode(src, dst, 0, &mut [0; 40])
+                        .map_err(|_| Error::InvalidArgument)?
+                        .1 as u16,
+                )
+            } else {
+                Some(tx.prepared.snapshot.ip_header_len() as u16)
+            }
+        } else {
+            None
+        };
+        let charge =
+            Connection::open_bytes(usize::from(self.config.connection.mss)).ok_or(Error::NoMemory)?;
+        let available = self.buffer_room().saturating_add(reclaimable_bytes);
+        if charge
+            .checked_add(RxTimestamps::allocation_bytes(rx_ranges).ok_or(Error::NoMemory)?)
+            .is_none_or(|total| total > available)
+        {
+            return Err(Error::NoMemory);
+        }
+        let mut rx_timestamps = RxTimestamps::default();
+        rx_timestamps.resize(rx_ranges, available - charge)?;
+        let mut cc = self.config.connection.clone();
+        cc.timestamps = cookie.timestamps;
+        if cookie.sack_ok {
+            cc.sack = true;
+        }
+        if cookie.ecn_ok {
+            cc.ecn = true;
+        }
+        if locks.0 || capacities.0 != cc.send_capacity {
+            cc.send_capacity_max = capacities.0;
+        }
+        // Floor receive capacity to at least one window-scale unit
+        // (`1 << rcv_wscale`) so a shrunk listener buffer never produces a
+        // permanent zero window (`rcv_buf >> rcv_wscale == 0`).
+        let min_post_rcv = cookie_rcv_wscale.map_or(1, |s| 1usize << s);
+        let desired_rcv = capacities.1.max(min_post_rcv);
+        let locked = locks.1 || capacities.1 != cc.receive_capacity;
+        let current_rcv_max = if locked {
+            desired_rcv
+        } else {
+            cc.receive_capacity_max.max(desired_rcv)
+        };
+        cc.receive_capacity = desired_rcv;
+        cc.receive_capacity_max = current_rcv_max;
+        cc.send_capacity = capacities.0;
+        let listener_user_mss = self.listener(listener).map_err(|_| Error::InvalidArgument)?.user_mss;
+        if cc.initial_window == crate::InitialWindow::Iw10
+            && self
+                .setup_loss_cache
+                .contains(&(tuple.local.ip(), tuple.remote.ip(), scoped.zone))
+        {
+            cc.initial_window = crate::InitialWindow::Rfc5681;
+        }
+        if let Some(route) = self.destination_route(tuple.remote.ip()) {
+            route.apply(&mut cc)?;
+        }
+        let advertised_rcv_mss = cookie_rcv_mss;
+        let deferred_downward_user_mss =
+            listener_user_mss.is_some_and(|u| u < advertised_rcv_mss);
+        cc.user_mss = if deferred_downward_user_mss { None } else { listener_user_mss };
+        cc.advertised_mss = Some(advertised_rcv_mss);
+        if let Some(path) = managed_path
+            && let Some(pmtud) = &mut cc.pmtud
+        {
+            pmtud.first_hop_mtu = path
+                .snapshot
+                .first_hop_mtu()
+                .min(if tuple.local.is_ipv4() { 65535 } else { 65575 });
+        }
+        let shared_config = self.shared_config_for(&cc)?;
+        let mut connection = Connection::from_syn_cookie_in_endpoint(
+            tuple,
+            shared_config,
+            cookie,
+            self.now,
+            ack,
+            rx_timestamps,
+            managed_path,
+            receive_capability,
+            initial_ip_header_len,
+        )?;
+        if connection.buffer_charge() > available {
+            return Err(Error::NoMemory);
+        }
+        connection.set_syn_cookie_window(cookie_rcv_wscale, cookie_syn_window);
+        connection.set_syn_cookie_rcv_mss(advertised_rcv_mss);
+        if deferred_downward_user_mss {
+            connection.set_user_mss(listener_user_mss)?;
+        }
+        connection.set_zone(scoped.zone);
+        if !cookie.timestamps {
+            connection.set_timestamp_offset(self.timestamp_offset(scoped));
+        }
+        Ok(connection)
+    }
+
     fn insert(
+        &mut self,
+        connection: Box<Connection>,
+        listener: Option<ListenerId>,
+        replaces: Option<Target>,
+    ) -> Result<ConnectionId, EndpointError> {
+        self.insert_inner(connection, listener, replaces, false)
+    }
+
+    fn insert_inner(
         &mut self,
         mut connection: Box<Connection>,
         listener: Option<ListenerId>,
         replaces: Option<Target>,
+        stateless_flow_label: bool,
     ) -> Result<ConnectionId, EndpointError> {
         connection.local_refusals = self.local_refusals;
         let tuple = connection.scoped_tuple();
@@ -2947,13 +4043,18 @@ impl Endpoint {
         let fast_open_owner = connection.cold.fast_open_early.then_some(listener).flatten();
         let flow_label = match (tuple.tuple.local, tuple.tuple.remote) {
             (SocketAddr::V6(local), SocketAddr::V6(remote)) => {
-                self.flow_label_nonce = self.flow_label_nonce.wrapping_add(1);
+                let incarnation = if stateless_flow_label {
+                    None
+                } else {
+                    self.flow_label_nonce = self.flow_label_nonce.wrapping_add(1);
+                    Some(self.flow_label_nonce)
+                };
                 self.ipv6_flow_label(
                     *local.ip(),
                     *remote.ip(),
                     local.port(),
                     remote.port(),
-                    Some(self.flow_label_nonce),
+                    incarnation,
                 )
             }
             _ => 0,
@@ -2966,6 +4067,7 @@ impl Endpoint {
             listener,
             accepted_ready: false,
             released: false,
+            listener_closed: false,
             closed_output_drained: false,
             output_checked: false,
             mapped: true,
@@ -2980,6 +4082,12 @@ impl Endpoint {
             received_link: None,
             ipv4_options: OutgoingIpv4Options::default(),
             explicit_route: false,
+            cookie_ts_override: false,
+            cookie_iss: None,
+            pending_cookie_bucket: CONSUMED_NONE,
+            pending_cookie_next: CONSUMED_NONE,
+            cookie_min_send_budget: 0,
+            passive_irs: 0,
             received_ipv4_options: None,
         });
         if let Some(tx) = &mut self.factory_transaction {
@@ -2998,6 +4106,9 @@ impl Endpoint {
             children.push(id);
         }
         self.refresh(index);
+        if let Some(parent) = listener {
+            self.note_listener_syn_queue_change(parent.slot);
+        }
         if let Some(Target::Connection(old)) = replaces {
             self.refresh(old);
         }
@@ -3620,6 +4731,10 @@ impl Endpoint {
         Ok((l.pending.len(), l.backlog))
     }
 
+    pub fn listener_syn_queue_full(&self, id: ListenerId) -> Result<bool, EndpointError> {
+        Ok(self.listener(id)?.syn_queue_full())
+    }
+
     pub fn listener_buffer_capacities(&self, id: ListenerId) -> Result<(usize, usize), EndpointError> {
         Ok(self.listener(id)?.buffer_capacities)
     }
@@ -3737,6 +4852,7 @@ impl Endpoint {
     }
 
     fn unlink_child(&mut self, parent: ListenerId, id: ConnectionId) {
+        self.unlink_pending_cookie(id.slot);
         if self.listener_generations[parent.slot] != parent.generation {
             return;
         }
@@ -3746,13 +4862,16 @@ impl Endpoint {
             }
             listener.pending.retain(|child| *child != id);
         }
+        self.note_listener_syn_queue_change(parent.slot);
     }
 
     fn reclaim(&mut self, index: usize) {
         let id = self.id(index);
         debug_assert!(!self.is_output_reserved(id));
+        self.unlink_pending_cookie(index);
         self.fast_path_clear_slot(index);
         let slot = self.slots[index].take().unwrap();
+        debug_assert_eq!(slot.pending_cookie_bucket, CONSUMED_NONE);
         #[cfg(debug_assertions)]
         if let Some(bytes) = &self.ingress_bytes {
             assert!(
@@ -3780,6 +4899,9 @@ impl Endpoint {
         self.deadlines.reclaim(index);
         if slot.time_wait {
             self.time_wait_slots -= 1;
+        }
+        if slot.cookie_ts_override {
+            self.cookie_ts_connections -= 1;
         }
         self.loss_counters.add(slot.connection.cold.loss_events);
         self.ledger_split_refusals += slot.connection.split_refusals();
@@ -3812,16 +4934,26 @@ impl Endpoint {
             return false;
         };
         debug_assert!(slot.mapped);
+        let timestamps = record.timestamps;
         let hash = self.hash(record.tuple);
         self.reclaim(index);
         self.wheel.forward(self.now);
-        if !self.time_wait.insert(hash as u64, record, flow_label, &mut self.wheel) {
+        if self.time_wait.insert(hash as u64, record, flow_label, &mut self.wheel) {
+            if timestamps {
+                self.tw_ts_connections += 1;
+            }
+        } else {
             self.time_wait_overflows += 1;
         }
         true
     }
 
-    fn remove_time_wait(&mut self, index: u32) { self.time_wait.remove(index, &mut self.wheel); }
+    fn remove_time_wait(&mut self, index: u32) {
+        let record = self.time_wait.remove(index, &mut self.wheel);
+        if record.timestamps {
+            self.tw_ts_connections -= 1;
+        }
+    }
     pub fn time_wait_overflows(&self) -> u64 { self.time_wait_overflows }
 
     pub fn loss_counters(&self) -> crate::LossCounters {
@@ -4098,6 +5230,7 @@ impl Endpoint {
                 l.pending.push_back(id);
                 self.events.push(self.config.max_connections + parent.slot);
             }
+            self.note_listener_syn_queue_change(parent.slot);
         }
         let slot = self.slots[index].as_ref().unwrap();
         self.timer_turn.refresh(&mut self.deadlines, index, slot, false, finish);
@@ -4221,10 +5354,15 @@ impl Endpoint {
             window: 0,
             urgent_pointer: 0,
         };
-        self.control.push_back((
-            IpMetadata { source: ip.destination, destination: ip.source },
+        let echo = segment
+            .options
+            .timestamps
+            .map(|ts| ts.0)
+            .filter(|_| self.config.connection.send_ip_payload_limit >= 32);
+        self.control.push_back(ControlPacket {
+            ip: IpMetadata { source: ip.destination, destination: ip.source },
             header,
-            OutgoingIpv4Options { source_route: route, ..OutgoingIpv4Options::default() },
+            ipv4_options: OutgoingIpv4Options { source_route: route, ..OutgoingIpv4Options::default() },
             //= https://www.rfc-editor.org/rfc/rfc7323#section-5.2
             //= reason=Reactive RST uses (0,incoming TSval) independently of local TS configuration/negotiation when the IP payload budget permits 32 TCP bytes. At budgets 28..31 the optional TS is omitted rather than exceeding the path bound; this bounded SHOULD departure is tested for ACK/no-ACK resets. SYN-SENT and synchronized handshake rejection preserve the same echo policy.
             //# While still under discussion, to enable research into this area it is
@@ -4236,15 +5374,149 @@ impl Endpoint {
             //# In the <RST> segment,
             //# SEG.TSecr SHOULD be set to SEG.TSval from the incoming segment and
             //# SEG.TSval SHOULD be set to zero.
-            segment
-                .options
-                .timestamps
-                .map(|ts| ts.0)
-                .filter(|_| self.config.connection.send_ip_payload_limit >= 32),
-            None,
+            options: wire::Options {
+                timestamps: echo.map(|e| (0, e)),
+                ..wire::Options::default()
+            },
+            is_reset: true,
+            hop_limit: self.config.hop_limit,
+            dscp: self.config.dscp,
+            mark: 0,
+            path_header: None,
             zone,
-        ));
+            listener: None,
+        });
         self.control_count += 1;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn send_syn_cookie(
+        &mut self,
+        listener: ListenerId,
+        ip: IpMetadata,
+        scoped: ScopedTuple,
+        route: Option<SourceRoute>,
+        syn: &wire::Segment<'_>,
+        receive_capability_mss: Option<u16>,
+        default_dscp: u8,
+    ) -> Result<InputDisposition, EndpointError> {
+        if self.control.len() >= self.config.max_control_packets {
+            self.count_listen_drop(false);
+            self.drop_segment(DropReason::TcpSynQueueOverflow, scoped, syn);
+            return Ok(InputDisposition::Dropped);
+        }
+        let r = self.listeners[listener.slot].as_ref().unwrap();
+        let (rcv_cap, rcv_locked, listener_user_mss, listener_hop_limit, listener_dscp, listener_mark, cookie_epoch) = (
+            r.buffer_capacities.1,
+            r.buffer_locks.1,
+            r.user_mss,
+            r.hop_limit,
+            r.dscp,
+            r.mark,
+            r.cookie_epoch,
+        );
+        let Some((rcv_mssind, receive_mss)) = self.syn_cookie_receive_mss_encoded(
+            ip.destination.is_ipv4(),
+            ip.source,
+            listener_user_mss,
+            receive_capability_mss,
+        ) else {
+            self.count_listen_drop(false);
+            self.drop_segment(DropReason::IpOutnoroutes, scoped, syn);
+            return Ok(InputDisposition::Dropped);
+        };
+        let wndind = Self::syn_cookie_window_index(rcv_cap);
+        let syn_window = SYN_COOKIE_WNDTAB[wndind as usize];
+
+        let ts_ok = self.new_connection_timestamps() && syn.options.timestamps.is_some();
+        let (ts_options, timestamps, window_scale, sack_permitted, ecn_ok) = if ts_ok {
+            let peer_tsval = syn.options.timestamps.unwrap().0;
+            let peer_ws = syn.options.window_scale;
+            let snd_wscale = peer_ws.map_or(SYN_COOKIE_WSCALE_DISABLED, |s| s.min(14));
+            let local_ws = peer_ws.map(|_| {
+                let rcv_max = if rcv_locked || rcv_cap != self.config.connection.receive_capacity {
+                    rcv_cap
+                } else {
+                    self.config.connection.receive_capacity_max.max(rcv_cap)
+                };
+                crate::connection::window_scale(rcv_max)
+            });
+            let rcv_wscale = local_ws.unwrap_or(0).min(14);
+            let sack_ok = self.config.connection.sack && syn.options.sack_permitted;
+            // Classic ECN only under SYN cookies: both Classic ECN (0b011) and AccECN (0b111)
+            // client SYNs receive a Classic ECN SYN-ACK (ECE only; RFC 9768 §3.1 Table 2).
+            let ecn_ok = self.config.connection.ecn
+                && (syn.header.flags & (wire::ECE | wire::CWR) == (wire::ECE | wire::CWR));
+            let options_bits = u32::from(snd_wscale & 0x0F)
+                | if sack_ok { SYN_COOKIE_TS_SACK } else { 0 }
+                | if ecn_ok { SYN_COOKIE_TS_ECN } else { 0 }
+                | (u32::from(rcv_wscale & 0x0F) << SYN_COOKIE_TS_RCV_WSCALE_SHIFT);
+            let tick = self
+                .config
+                .connection
+                .timestamp_granularity
+                .tick_in(self.now, self.config.connection.timebase);
+            let base_tsval = (tick as u32).wrapping_add(self.timestamp_offset(scoped));
+            let delta = base_tsval.wrapping_sub(options_bits) & SYN_COOKIE_TS_MASK;
+            let cookie_tsval = base_tsval.wrapping_sub(delta);
+            (
+                Some(options_bits as u16),
+                Some((cookie_tsval, peer_tsval)),
+                local_ws,
+                sack_ok,
+                ecn_ok,
+            )
+        } else {
+            (None, None, None, false, false)
+        };
+        let cookie = self.encode_syn_cookie(
+            self.now,
+            scoped,
+            cookie_epoch,
+            syn.header.sequence,
+            syn.options.mss,
+            wndind,
+            rcv_mssind,
+            ts_options,
+        );
+
+        let now_us = self.config.connection.timebase.us_from_ticks(self.now);
+        if let Some(l) = self.listeners[listener.slot].as_mut() {
+            l.record_cookie(now_us);
+        }
+
+        // Stateless SYN-ACK declines TFO early data (acknowledges SYN + 1 only, no TFO option).
+        let header = Header {
+            source_port: syn.header.destination_port,
+            destination_port: syn.header.source_port,
+            sequence: cookie,
+            acknowledgment: syn.header.sequence.wrapping_add(1),
+            flags: SYN | ACK | if ecn_ok { wire::ECE } else { 0 },
+            ae: false,
+            window: syn_window,
+            urgent_pointer: 0,
+        };
+        let options = wire::Options {
+            mss: Some(receive_mss),
+            window_scale,
+            timestamps,
+            sack_permitted,
+            ..wire::Options::default()
+        };
+        self.control.push_back(ControlPacket {
+            ip: IpMetadata { source: ip.destination, destination: ip.source },
+            header,
+            ipv4_options: OutgoingIpv4Options { source_route: route, ..OutgoingIpv4Options::default() },
+            options,
+            is_reset: false,
+            hop_limit: listener_hop_limit.unwrap_or(self.config.hop_limit),
+            dscp: listener_dscp.unwrap_or(default_dscp),
+            mark: listener_mark,
+            path_header: None,
+            zone: scoped.zone,
+            listener: Some(listener),
+        });
+        Ok(InputDisposition::Processed)
     }
 
     pub fn input(&mut self, now: Instant, ip: IpMetadata, bytes: &[u8]) -> Result<InputDisposition, EndpointError> {
@@ -4472,6 +5744,7 @@ impl Endpoint {
             let wire_ports = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
             if let Some(index) =
                 self.tuples.predicted_ipv4_with_hash(destination, source, wire_ports, rss_hash)
+                && !self.predicted_needs_cookie_supersede_check(index)
             {
                 return self.input_predicted_backed(now, index, None, traffic_class, bytes, &metadata, frame);
             }
@@ -4496,6 +5769,21 @@ impl Endpoint {
         now: Instant,
         segments: &mut [BatchSegment<'_>],
     ) -> Result<BatchInputSummary, EndpointError> {
+        self.input_batch_inner(now, None, segments, |ep, now, predicted, seg| {
+            ep.input_batch_segment(now, predicted, seg)
+        })
+    }
+
+    pub(crate) fn input_batch_inner<E>(
+        &mut self,
+        now: Instant,
+        arrival_link: Option<ntcp_path::LinkId>,
+        segments: &mut [BatchSegment<'_>],
+        mut fallback: impl FnMut(&mut Self, Instant, Option<usize>, &mut BatchSegment<'_>) -> Result<InputDisposition, E>,
+    ) -> Result<BatchInputSummary, E>
+    where
+        E: From<EndpointError>,
+    {
         let mut summary = BatchInputSummary::default();
         let len = segments.len();
         let mut i = 0usize;
@@ -4612,12 +5900,12 @@ impl Endpoint {
                             if run_end - i >= 2 {
                                 let may_sample = conn.batch_pure_ack_may_sample_rtt();
                                 if may_sample {
-                                    let d0 = self.input_batch_segment(now, Some(index), &mut segments[i])?;
+                                    let d0 = fallback(self, now, Some(index), &mut segments[i])?;
                                     summary.processed += usize::from(d0 == InputDisposition::Processed);
                                     summary.dropped += usize::from(d0 == InputDisposition::Dropped);
                                 }
                                 let compressed = (run_end - i - usize::from(may_sample)).saturating_sub(1);
-                                let d = self.input_batch_segment(now, Some(index), &mut segments[run_end - 1])?;
+                                let d = fallback(self, now, Some(index), &mut segments[run_end - 1])?;
                                 summary.acks_compressed += compressed;
                                 summary.processed += compressed + usize::from(d == InputDisposition::Processed);
                                 summary.dropped += usize::from(d == InputDisposition::Dropped);
@@ -4709,7 +5997,7 @@ impl Endpoint {
                                 let ts_first_last = ts0.zip(prev_ts).map(|((first, _), last)| (first, last));
                                 let tc = segments[i + run_segs - 1].traffic_class;
                                 if self.input_gro_run(
-                                    now, index, None, tc, &seg0, seg_size, &payloads[..run_segs],
+                                    now, index, arrival_link, tc, &seg0, seg_size, &payloads[..run_segs],
                                     total_bytes, ts_first_last, last_push, &mut segments[i..i + run_segs],
                                 )? {
                                     summary.processed += run_segs;
@@ -4723,7 +6011,7 @@ impl Endpoint {
                 }
             }
 
-            let disp = self.input_batch_segment(now, predicted, &mut segments[i])?;
+            let disp = fallback(self, now, predicted, &mut segments[i])?;
             summary.processed += usize::from(disp == InputDisposition::Processed);
             summary.dropped += usize::from(disp == InputDisposition::Dropped);
             i += 1;
@@ -4836,7 +6124,9 @@ impl Endpoint {
         predicted: Option<usize>,
         seg: &mut BatchSegment<'_>,
     ) -> Result<InputDisposition, EndpointError> {
-        if let Some(index) = predicted {
+        if let Some(index) = predicted
+            && !self.predicted_needs_cookie_supersede_check(index)
+        {
             return self.input_predicted_backed(
                 now, index, None, seg.traffic_class, seg.tcp, &seg.metadata, Some(&mut seg.backing),
             );
@@ -4894,8 +6184,21 @@ impl Endpoint {
             },
             zone,
         };
-        let target = self.lookup(tuple);
-        self.input_admitted(now, ip, tuple, None, target, traffic_class, options, route, &segment, metadata)
+        let target = self.unmap_listener_closed_for_syn(self.lookup(tuple), tuple, &segment);
+        self.input_admitted(
+            now,
+            ip,
+            tuple,
+            zone,
+            target,
+            traffic_class,
+            options,
+            route,
+            &segment,
+            metadata,
+            None,
+            self.config.dscp,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4918,7 +6221,15 @@ impl Endpoint {
             #[inline(always)]
             |endpoint, finish| {
                 endpoint.input_connection_turn::<PREDICTED>(
-                    now, index, arrival_link, traffic_class, received_options, segment, metadata, backing, finish,
+                    now,
+                    index,
+                    arrival_link,
+                    traffic_class,
+                    received_options,
+                    segment,
+                    metadata,
+                    backing,
+                    finish,
                 )
             },
         )
@@ -5087,6 +6398,31 @@ impl Endpoint {
         Ok(if held { InputDisposition::Dropped } else { InputDisposition::Processed })
     }
 
+    pub(crate) fn unmap_listener_closed_for_syn(
+        &mut self,
+        target: Option<Target>,
+        tuple: ScopedTuple,
+        segment: &wire::Segment<'_>,
+    ) -> Option<Target> {
+        if let Some(Target::Connection(index)) = target
+            && segment.header.flags & (SYN | ACK | RST) == SYN
+            && self.slots[index]
+                .as_ref()
+                .is_some_and(|s| s.listener_closed && s.connection.reset_pending())
+            && self.match_listener(tuple.tuple.local, tuple.zone).is_some()
+        {
+            let old_tuple = {
+                let slot = self.slots[index].as_mut().unwrap();
+                slot.mapped = false;
+                slot.connection.scoped_tuple()
+            };
+            let hash = self.hash(old_tuple);
+            self.tuples.remove(hash, old_tuple, index);
+            return None;
+        }
+        target
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn input_admitted(
         &mut self,
@@ -5100,10 +6436,30 @@ impl Endpoint {
         route: Option<SourceRoute>,
         segment: &wire::Segment<'_>,
         metadata: crate::RxPacketMetadata,
+        receive_capability_mss: Option<u16>,
+        default_dscp: u8,
     ) -> Result<InputDisposition, EndpointError> {
         let timestamps = metadata.timestamps;
         let zone = tuple.zone;
+        let check_consumed = self.factory_transaction.is_none();
         if let Some(Target::Connection(index)) = target {
+            if let Some((listener, verified)) =
+                self.syn_rcvd_cookie_supersede(now, index, tuple, segment, check_consumed)
+            {
+                self.clock(now)?;
+                return self.open_cookie_child(
+                    listener,
+                    Some(index),
+                    tuple,
+                    arrival_link,
+                    verified,
+                    traffic_class,
+                    options,
+                    route,
+                    segment,
+                    metadata,
+                );
+            }
             return self.input_connection::<false>(
                 now,
                 index,
@@ -5160,6 +6516,29 @@ impl Endpoint {
             //# in the LISTEN state.  An acceptable reset segment should be
             //# formed for any arriving ACK-bearing segment.
             if segment.header.flags & ACK != 0 {
+                if segment.header.flags & SYN == 0
+                    && self.config.syn_cookies != SynCookies::Off
+                    && let Some(verified) = self.verify_syn_cookie_inner(
+                        now,
+                        listener,
+                        tuple,
+                        segment,
+                        check_consumed,
+                    )
+                {
+                    return self.open_cookie_child(
+                        listener,
+                        None,
+                        tuple,
+                        arrival_link,
+                        verified,
+                        traffic_class,
+                        options,
+                        route,
+                        segment,
+                        metadata,
+                    );
+                }
                 self.reset_for(ip, zone, segment, route);
                 self.drop_segment(DropReason::TcpFlags, tuple, segment);
                 return Ok(InputDisposition::Processed);
@@ -5170,7 +6549,35 @@ impl Endpoint {
                 self.drop_segment(DropReason::TcpFlags, tuple, segment);
                 return Ok(InputDisposition::Dropped);
             }
+            // RFC 9293 §3.9.2.1 MUST-53: a 32-bit stateless SYN cookie cannot
+            // preserve a variable-length IPv4 LSRR/SSRR return route across the
+            // handshake, so source-routed SYNs stay on the stateful SYN path
+            // (dropping on SYN queue overflow rather than stripping the route).
+            let has_return_route = route.as_ref().is_some_and(|r| !r.hops().is_empty());
+            if self.config.syn_cookies == SynCookies::Always && !has_return_route {
+                if self.listeners[listener.slot].as_ref().unwrap().accept_queue_full() {
+                    self.count_listen_drop(true);
+                    self.drop_segment(DropReason::TcpListenOverflow, tuple, segment);
+                    return Ok(InputDisposition::Dropped);
+                }
+                return self.send_syn_cookie(
+                    listener, ip, tuple, route, segment, receive_capability_mss, default_dscp,
+                );
+            }
             if let Some(refusal) = self.passive_refusal(now, None, listener, tuple, segment) {
+                if refusal == PassiveRefusal::SynQueue
+                    && self.config.syn_cookies == SynCookies::Overflow
+                    && !has_return_route
+                {
+                    if self.listeners[listener.slot].as_ref().unwrap().accept_queue_full() {
+                        self.count_listen_drop(true);
+                        self.drop_segment(DropReason::TcpListenOverflow, tuple, segment);
+                        return Ok(InputDisposition::Dropped);
+                    }
+                    return self.send_syn_cookie(
+                        listener, ip, tuple, route, segment, receive_capability_mss, default_dscp,
+                    );
+                }
                 if refusal != PassiveRefusal::Invalid {
                     self.count_listen_drop(refusal == PassiveRefusal::AcceptQueue);
                     self.memory_refused_opens += u64::from(refusal == PassiveRefusal::Memory);
@@ -5204,13 +6611,15 @@ impl Endpoint {
         timestamps: RxPacketTimestamps,
     ) -> Result<InputDisposition, EndpointError> {
         let r = self.listeners[listener.slot].as_ref().unwrap();
-        let (app_timeout, hs_limit, caps, locks, rx_ranges, hop_limit) = (
+        let (app_timeout, hs_limit, caps, locks, rx_ranges, hop_limit, listener_dscp, listener_mark) = (
             r.application_timeout_us,
             r.handshake_retransmission_limit,
             r.buffer_capacities,
             r.buffer_locks,
             r.rx_timestamp_capacity,
             r.hop_limit,
+            r.dscp,
+            r.mark,
         );
         let mut connection = match self.new_connection_with_buffers(
             scoped.tuple, iss, Some((syn, traffic_class)), caps, locks, rx_ranges, timestamps,
@@ -5233,10 +6642,16 @@ impl Endpoint {
         }
         match self.insert(connection, Some(listener), replaces) {
             Ok(id) => {
+                let managed = self.managed_context.is_some();
                 let slot = self.slots[id.slot].as_mut().unwrap();
+                slot.passive_irs = syn.header.sequence;
                 if let Some(hop_limit) = hop_limit {
                     slot.hop_limit = hop_limit;
                 }
+                if !managed && let Some(dscp) = listener_dscp {
+                    slot.dscp = dscp;
+                }
+                slot.mark = listener_mark;
                 slot.received_traffic_class = Some(traffic_class);
                 slot.received_link = arrival_link;
                 Self::save_ipv4_options(slot, options, route);
@@ -5245,6 +6660,166 @@ impl Endpoint {
             Err(EndpointError::LimitReached) if replaces.is_none() => {
                 self.count_listen_drop(false);
                 self.drop_segment(DropReason::TcpConnectionLimit, scoped, syn);
+                Ok(InputDisposition::Dropped)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open_cookie_child(
+        &mut self,
+        listener: ListenerId,
+        replaces_syn_rcvd: Option<usize>,
+        scoped: ScopedTuple,
+        arrival_link: Option<ntcp_path::LinkId>,
+        verified: VerifiedSynCookie,
+        traffic_class: u8,
+        options: Ipv4Options,
+        route: Option<SourceRoute>,
+        ack: &wire::Segment<'_>,
+        metadata: crate::RxPacketMetadata,
+    ) -> Result<InputDisposition, EndpointError> {
+        let cookie = verified.params;
+        if self.listeners[listener.slot].as_ref().unwrap().accept_queue_full() {
+            self.count_listen_drop(true);
+            self.drop_segment(DropReason::TcpListenOverflow, scoped, ack);
+            return Ok(InputDisposition::Dropped);
+        }
+        let admission = match replaces_syn_rcvd {
+            Some(old_index) => self.room_for_replacement(old_index),
+            None => self.resource_admission(scoped),
+        };
+        if let Err(err) = admission {
+            let reason = match err {
+                EndpointError::LimitReached => DropReason::TcpConnectionLimit,
+                EndpointError::Connection(Error::NoMemory) => {
+                    self.memory_refused_opens += 1;
+                    DropReason::MemoryRefused
+                }
+                _ => DropReason::NotSpecified,
+            };
+            if reason != DropReason::NotSpecified {
+                self.count_listen_drop(false);
+            }
+            self.drop_segment(reason, scoped, ack);
+            return Ok(InputDisposition::Dropped);
+        }
+        if replaces_syn_rcvd.is_none()
+            && self.listeners[listener.slot]
+                .as_mut()
+                .unwrap()
+                .children
+                .try_reserve(1)
+                .is_err()
+        {
+            self.count_listen_drop(false);
+            self.memory_refused_opens += 1;
+            self.drop_segment(DropReason::MemoryRefused, scoped, ack);
+            return Ok(InputDisposition::Dropped);
+        }
+        let reclaimable_bytes = replaces_syn_rcvd
+            .and_then(|old_index| self.slots[old_index].as_ref())
+            .map_or(0, |slot| slot.connection.buffer_charge());
+        let r = self.listeners[listener.slot].as_ref().unwrap();
+        let (
+            app_timeout,
+            hs_limit,
+            caps,
+            locks,
+            rx_ranges,
+            hop_limit,
+            listener_dscp,
+            listener_mark,
+            cookie_epoch,
+        ) = (
+            r.application_timeout_us,
+            r.handshake_retransmission_limit,
+            r.buffer_capacities,
+            r.buffer_locks,
+            r.rx_timestamp_capacity,
+            r.hop_limit,
+            r.dscp,
+            r.mark,
+            r.cookie_epoch,
+        );
+        let mut connection = match self.construct_cookie_connection(
+            listener,
+            scoped,
+            verified,
+            ack,
+            caps,
+            locks,
+            rx_ranges,
+            reclaimable_bytes,
+        ) {
+            Ok(c) => c,
+            Err(Error::NoMemory) => {
+                self.memory_refused_opens += 1;
+                self.count_listen_drop(false);
+                self.drop_segment(DropReason::MemoryRefused, scoped, ack);
+                return Ok(InputDisposition::Dropped);
+            }
+            Err(e) => return Err(e.into()),
+        };
+        connection.set_handshake_retransmission_limit(hs_limit);
+        if let Err(e) = connection.set_application_timeout(app_timeout) {
+            return Err(e.into());
+        }
+        let superseded = replaces_syn_rcvd.map(|old_index| self.id(old_index));
+        if let Some(old_index) = replaces_syn_rcvd {
+            self.reclaim(old_index);
+        }
+        self.charge(connection.buffer_charge());
+        match self.insert_inner(connection, Some(listener), None, true) {
+            Ok(id) => {
+                self.cookie_opens += 1;
+                self.last_cookie_open = Some((superseded, id));
+                let now_min = self.syn_cookie_minute(self.now);
+                let consume_hash = self.cookie_consumption_hash(scoped, cookie.iss, cookie.irs);
+                self.record_consumed_cookie(
+                    now_min,
+                    consume_hash,
+                    scoped,
+                    cookie_epoch,
+                    cookie.iss,
+                    cookie.irs,
+                );
+                let managed = self.managed_context.is_some();
+                let cookie_ts_override = !self.config.connection.timestamps && cookie.timestamps;
+                if cookie_ts_override {
+                    self.cookie_ts_connections += 1;
+                }
+                let slot = self.slots[id.slot].as_mut().unwrap();
+                slot.cookie_ts_override = cookie_ts_override;
+                slot.cookie_iss = Some(cookie.iss);
+                slot.cookie_min_send_budget = verified.min_send_budget;
+                slot.passive_irs = cookie.irs;
+                if let Some(hop_limit) = hop_limit {
+                    slot.hop_limit = hop_limit;
+                }
+                if !managed && let Some(dscp) = listener_dscp {
+                    slot.dscp = dscp;
+                }
+                slot.mark = listener_mark;
+                slot.received_traffic_class = Some(traffic_class);
+                slot.received_link = arrival_link;
+                Self::save_ipv4_options(slot, options, route);
+                self.link_pending_cookie(id.slot, consume_hash);
+                self.input_connection::<false>(
+                    self.now,
+                    id.slot,
+                    arrival_link,
+                    traffic_class,
+                    Some((&options, route.as_ref())),
+                    ack,
+                    Some(&metadata),
+                    None,
+                )
+            }
+            Err(EndpointError::LimitReached) => {
+                self.count_listen_drop(false);
+                self.drop_segment(DropReason::TcpConnectionLimit, scoped, ack);
                 Ok(InputDisposition::Dropped)
             }
             Err(e) => Err(e),
@@ -5320,7 +6895,9 @@ impl Endpoint {
             return None;
         }
         let wire_ports = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-        self.tuples.predicted_ipv4(local, remote, wire_ports)
+        self.tuples
+            .predicted_ipv4(local, remote, wire_ports)
+            .filter(|&index| !self.predicted_needs_cookie_supersede_check(index))
     }
 
     fn predicted_addresses(&self, index: usize) -> IpMetadata {
@@ -5329,7 +6906,7 @@ impl Endpoint {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn input_predicted(
+    fn input_predicted(
         &mut self,
         now: Instant,
         index: usize,
@@ -6907,10 +8484,10 @@ impl Endpoint {
             || !(68..=65575).contains(&mtu)
             || mtu > 65535
                 && (self.listeners.iter().flatten().any(|l| l.address.is_ipv4())
-                    || self.control.iter().any(|(ip, ..)| ip.source.is_ipv4()))
+                    || self.control.iter().any(|c| c.ip.source.is_ipv4()))
             || mtu < 1280
                 && (self.listeners.iter().flatten().any(|l| l.address.is_ipv6())
-                    || self.control.iter().any(|(ip, ..)| ip.source.is_ipv6()))
+                    || self.control.iter().any(|c| c.ip.source.is_ipv6()))
         {
             return Err(Error::InvalidArgument.into());
         }
@@ -7145,6 +8722,26 @@ impl Endpoint {
         }
         Ok(())
     }
+    pub fn set_listener_dscp(
+        &mut self,
+        id: ListenerId,
+        dscp: u8,
+    ) -> Result<(), EndpointError> {
+        let l = self.listener_mut(id)?;
+        if dscp > 63 {
+            return Err(Error::InvalidArgument.into());
+        }
+        l.dscp = Some(dscp);
+        Ok(())
+    }
+    pub fn set_listener_mark(
+        &mut self,
+        id: ListenerId,
+        mark: u32,
+    ) -> Result<(), EndpointError> {
+        self.listener_mut(id)?.mark = mark;
+        Ok(())
+    }
     //= https://www.rfc-editor.org/rfc/rfc9293#section-3.9.1.9
     //# TCP implementations MAY pass the most recently received
     //# Differentiated Services field up to the application (MAY-9).
@@ -7246,6 +8843,15 @@ impl Endpoint {
         self.retained_slot(id).is_ok()
     }
 
+    /// Whether `id` still exists and currently owns its 4-tuple mapping in the
+    /// endpoint. Returns `false` for reclaimed connections, TIME-WAIT slots
+    /// superseded by reuse, and closed connections unmapped while waiting in an
+    /// accept queue or pending release.
+    #[inline]
+    pub fn connection_owns_tuple(&self, id: ConnectionId) -> bool {
+        self.retained_slot(id).is_ok_and(|slot| slot.mapped)
+    }
+
     pub fn state(&self, id: ConnectionId) -> Result<State, EndpointError> {
         Ok(self.slot(id)?.connection.state())
     }
@@ -7294,11 +8900,15 @@ impl Endpoint {
         if state == State::Closed {
             slot.connection.discard_receive();
         }
+        let parent = slot.listener.take();
         slot.released = true;
         self.events.remove(id.slot);
         // A released connection writes no more.
         self.stop_memory_wait(id.slot);
         self.uncharge(charge);
+        if let Some(parent) = parent {
+            self.unlink_child(parent, id);
+        }
         //= https://www.rfc-editor.org/rfc/rfc9293#section-3.10.5
         //# Delete the
         //# TCB, enter CLOSED state, and return.
@@ -7796,12 +9406,23 @@ impl Endpoint {
         packet_bytes: usize,
         gso: Option<crate::GsoLimits>,
     ) -> Result<(), EndpointError> {
+        let mut min_send_budget = self
+            .slots
+            .iter()
+            .flatten()
+            .map(|slot| slot.cookie_min_send_budget)
+            .fold(self.config.connection.minimum_send_budget(), u16::max);
+        if self.tw_ts_connections > 0 {
+            min_send_budget = min_send_budget.max(32);
+        } else if self.time_wait.len() != 0 {
+            min_send_budget = min_send_budget.max(20);
+        }
         if gso.is_some_and(|limits| {
             limits.max_bytes == 0
                 || limits.max_bytes > u32::MAX as usize / 2
                 || limits.max_segments < 2
                 || limits.max_segments > limits.max_bytes
-        }) || packet_bytes < usize::from(self.config.connection.minimum_send_budget())
+        }) || packet_bytes < usize::from(min_send_budget)
         {
             return Err(Error::InvalidArgument.into());
         }
@@ -7845,6 +9466,7 @@ impl Endpoint {
         self.reservations = slots;
         self.reservation_owners = owners;
         self.stateless_reservation = None;
+        self.stateless_reservation_listener = None;
         self.free_reservations = count;
         self.unattempted_reservations = unattempted;
         self.charge(charge);
@@ -8261,12 +9883,24 @@ impl Endpoint {
         if let Some(r) = &self.reservations[index].current {
             let owner = r.packet.connection;
             *self.reservation_owner_mut(owner) = None;
+            if owner.is_none() {
+                self.stateless_reservation_listener = None;
+            }
             self.free_reservations += 1;
             self.unattempted_reservations.remove(index);
         }
         self.reservations[index].clear(&mut self.tx_pool);
         self.maybe_shrink_and_settle_tx_pool();
         self.check_reservation_index();
+    }
+
+    pub fn transmit_attempt_listener(&self, attempt: crate::TransmitAttempt) -> Option<ListenerId> {
+        let r = self.abandon_reservation_for(attempt)?;
+        if r.packet.connection.is_none() && self.stateless_reservation == Some(attempt.reservation) {
+            self.stateless_reservation_listener
+        } else {
+            None
+        }
     }
 
     fn set_reservation_attempt(&mut self, index: usize, attempt: Option<crate::TransmitAttempt>) {
@@ -8995,7 +10629,7 @@ impl Endpoint {
             };
             let more_work = self.has_pending_output();
             if let Some((packet, selected)) = &polled {
-                self.capture_selection(index, attempt, packet, out, *selected, None, None)?;
+                self.capture_selection(index, attempt, packet, out, *selected, None, None, None)?;
             }
             return Ok(Polled {
                 more_work,
@@ -9003,7 +10637,7 @@ impl Endpoint {
             });
         }
         let gso = self.reservations[index].gso.filter(|_| shared.is_none());
-        let (output, selected_out, zone) = self.poll_transmit_inner(
+        let (output, selected_out, zone, stateless_listener) = self.poll_transmit_inner(
             now,
             out,
             budget,
@@ -9024,6 +10658,7 @@ impl Endpoint {
                 selected_out.unwrap(),
                 shared,
                 zone,
+                stateless_listener,
             )?;
         }
         Ok(Polled {
@@ -9042,6 +10677,7 @@ impl Endpoint {
         selected: SelectedOutput,
         shared: Option<&mut Vec<crate::Payload>>,
         zone: Option<ntcp_path::LinkId>,
+        stateless_listener: Option<ListenerId>,
     ) -> Result<(), EndpointError> {
         if let Some(parts) = shared.filter(|p| !p.is_empty()) {
             self.reservations[index].capture_shared(&mut self.tx_pool, packet, out, parts, attempt)?;
@@ -9123,6 +10759,7 @@ impl Endpoint {
             self.refresh(id.slot);
         } else {
             self.reservations[index].current.as_mut().unwrap().zone = zone;
+            self.stateless_reservation_listener = stateless_listener;
         }
         Ok(())
     }
@@ -9147,6 +10784,10 @@ impl Endpoint {
             } else {
                 owner.check_time(now)?;
             }
+        } else if self.stateless_reservation == Some(attempt.reservation)
+            && self.stateless_reservation_listener.is_some_and(|lid| self.listener(lid).is_err())
+        {
+            return Ok(false);
         }
         self.check_clock(now)?;
         Ok(true)
@@ -9569,7 +11210,7 @@ impl Endpoint {
         &mut self,
         now: Instant,
         out: &mut [u8],
-        reply: Option<&mut &mut dyn FnMut(IpMetadata, Option<ntcp_path::LinkId>) -> Option<u16>>,
+        reply: Option<&mut &mut dyn FnMut(IpMetadata, Option<ntcp_path::LinkId>, u8) -> Option<u16>>,
     ) -> Result<Option<(PollTransmit, Option<ntcp_path::LinkId>)>, EndpointError> {
         let index = self.time_wait.first_output().unwrap();
         let flow_label = self.time_wait.flow_label(index);
@@ -9590,7 +11231,7 @@ impl Endpoint {
         if ip.destination.is_ipv6()
             && let Some(resize) = reply
         {
-            path_header = resize(ip, tuple.zone);
+            path_header = resize(ip, tuple.zone, dscp);
         }
         if self
             .stateless_tcp_budget(ip, ipv4_options, path_header)?
@@ -9650,7 +11291,7 @@ impl Endpoint {
             None,
             None,
         )
-        .map(|(output, _, _)| output)
+        .map(|(output, _, _, _)| output)
     }
 
     // Select data or control from one ready socket. The caller has checked
@@ -9761,7 +11402,7 @@ impl Endpoint {
         gso: Option<crate::GsoLimits>,
         mut shared: Option<&mut Vec<crate::Payload>>,
         mut reply: ReplyHeader<'_>,
-    ) -> Result<(PollTransmit, Option<SelectedOutput>, Option<ntcp_path::LinkId>), EndpointError> {
+    ) -> Result<(PollTransmit, Option<SelectedOutput>, Option<ntcp_path::LinkId>, Option<ListenerId>), EndpointError> {
         self.clock(now)?;
         for _ in 0..budget {
             if !self.cleanup.is_empty() {
@@ -9806,43 +11447,60 @@ impl Endpoint {
                                 payload_len: 0,
                                 keepalive_garbage: false,
                             };
-                            return Ok((output, Some(sel), zone));
+                            return Ok((output, Some(sel), zone, None));
                         }
                         None => continue,
                     }
                 }
-                let (ip, header, ipv4_options, mut echo, mut path_header, zone) =
-                    *self.control.front().unwrap();
+                let mut entry = *self.control.front().unwrap();
                 // A managed drain sizes an IPv6 reply with the header of the
                 // path its provider selects for it now: routes replaced since
                 // queueing must neither refuse a reply that fits nor shrink
                 // one that no longer does.
-                if ip.destination.is_ipv6()
+                if entry.ip.destination.is_ipv6()
                     && let Some(resize) = reply.as_mut()
                 {
-                    path_header = resize(ip, zone);
+                    entry.path_header = resize(entry.ip, entry.zone, entry.dscp);
                 }
-                if let Some(budget) = self.stateless_tcp_budget(ip, ipv4_options, path_header)? {
+                let mut option_bytes = [0u8; 40];
+                let mut option_len = wire::write_options(&entry.options, &mut option_bytes);
+                if let Some(budget) =
+                    self.stateless_tcp_budget(entry.ip, entry.ipv4_options, entry.path_header)?
+                {
                     if budget < 20 {
                         self.control.pop_front();
                         self.oversized_control += 1;
-                        self.drop_reply(DropReason::PktTooBig, ip, header);
+                        self.drop_reply(DropReason::PktTooBig, entry.ip, entry.header);
                         continue;
                     }
-                    if budget < 32 {
-                        echo = None;
+                    if budget < 20 + option_len as u32 {
+                        if entry.is_reset {
+                            entry.options.timestamps = None;
+                            option_len = 0;
+                        } else {
+                            self.control.pop_front();
+                            self.oversized_control += 1;
+                            self.drop_reply(DropReason::PktTooBig, entry.ip, entry.header);
+                            continue;
+                        }
                     }
                 }
-                let mut options = [1, 1, 8, 10, 0, 0, 0, 0, 0, 0, 0, 0];
-                if let Some(echo) = echo {
-                    options[8..].copy_from_slice(&echo.to_be_bytes());
+                if packet_limit < 20 + option_len {
+                    if entry.is_reset && packet_limit >= 20 {
+                        entry.options.timestamps = None;
+                        option_len = 0;
+                    } else {
+                        self.control.pop_front();
+                        self.oversized_control += 1;
+                        self.drop_reply(DropReason::PktTooBig, entry.ip, entry.header);
+                        continue;
+                    }
                 }
-                let options = if echo.is_some() { &options[..] } else { &[] };
                 let partial = self.config.connection.tcp_checksum_offload;
                 let len = wire::encode_with(
-                    ip,
-                    header,
-                    options,
+                    entry.ip,
+                    entry.header,
+                    &option_bytes[..option_len],
                     &[],
                     &mut out[..stateless_cap],
                     partial,
@@ -9857,10 +11515,14 @@ impl Endpoint {
                     payload_len: 0,
                     keepalive_garbage: false,
                 };
-                let flow_label = match (ip.source, ip.destination) {
-                    (IpAddr::V6(src), IpAddr::V6(dst)) => {
-                        self.ipv6_flow_label(src, dst, header.source_port, header.destination_port, None)
-                    }
+                let flow_label = match (entry.ip.source, entry.ip.destination) {
+                    (IpAddr::V6(src), IpAddr::V6(dst)) => self.ipv6_flow_label(
+                        src,
+                        dst,
+                        entry.header.source_port,
+                        entry.header.destination_port,
+                        None,
+                    ),
                     _ => 0,
                 };
                 return Ok((
@@ -9869,18 +11531,19 @@ impl Endpoint {
                             connection: None,
                             tx_timestamp: None,
                             ecn: 0,
-                            ipv4_options,
-                            ip,
+                            ipv4_options: entry.ipv4_options,
+                            ip: entry.ip,
                             len,
-                            hop_limit: self.config.hop_limit,
-                            dscp: self.config.dscp,
+                            hop_limit: entry.hop_limit,
+                            dscp: entry.dscp,
                             flow_label,
-                            mark: 0,
+                            mark: entry.mark,
                         }),
                         more_work: self.has_pending_output(),
                     },
                     Some(sel),
-                    zone,
+                    entry.zone,
+                    entry.listener,
                 ));
             }
             let Some(index) = next else {
@@ -9904,6 +11567,7 @@ impl Endpoint {
                     },
                     Some(sel),
                     None,
+                    None,
                 ));
             }
         }
@@ -9912,6 +11576,7 @@ impl Endpoint {
                 packet: None,
                 more_work: self.has_pending_output(),
             },
+            None,
             None,
             None,
         ))
@@ -10542,12 +12207,19 @@ mod endpoint_mtu_update_tests {
     }
 
     fn push_rr_rst(e: &mut Endpoint, echo: Option<u32>) {
-        e.control.push_back((
-            IpMetadata { source: "192.0.2.1".parse().unwrap(), destination: "192.0.2.2".parse().unwrap() },
-            Header { source_port: 1, destination_port: 2, sequence: 0, acknowledgment: 0, flags: RST, ae: false, window: 0, urgent_pointer: 0 },
-            OutgoingIpv4Options { record_route_slots: Some(9), ..Default::default() },
-            echo, None, None,
-        ));
+        e.control.push_back(ControlPacket {
+            ip: IpMetadata { source: "192.0.2.1".parse().unwrap(), destination: "192.0.2.2".parse().unwrap() },
+            header: Header { source_port: 1, destination_port: 2, sequence: 0, acknowledgment: 0, flags: RST, ae: false, window: 0, urgent_pointer: 0 },
+            ipv4_options: OutgoingIpv4Options { record_route_slots: Some(9), ..Default::default() },
+            options: wire::Options { timestamps: echo.map(|ts| (0, ts)), ..wire::Options::default() },
+            is_reset: true,
+            hop_limit: e.config.hop_limit,
+            dscp: e.config.dscp,
+            mark: 0,
+            path_header: None,
+            zone: None,
+            listener: None,
+        });
     }
 
     #[test]

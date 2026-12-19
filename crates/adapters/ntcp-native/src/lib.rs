@@ -20,6 +20,8 @@ mod shared;
 mod toeplitz;
 mod types;
 pub use config::{EthernetNextHop, Link, NetworkConfig};
+#[doc(hidden)]
+pub use flows::ownership_kernel;
 pub use flows::{DEFAULT_FLOW_KEY, FlowOwnership, SharedFlowLimits, SharedFlows};
 pub use ntcp::{
     FAST_PATH_MAX_PIPE_FLIGHT, FastPathCoreConnState, FastPathExitReason,
@@ -422,7 +424,9 @@ struct Listener {
     core: ntcp::ListenerId,
     port: u16,
     closing: bool,
+    core_closed: bool,
     acceptable: bool,
+    flows_registered: bool,
 }
 
 /// A single-threaded TCP/IP network over one `PacketIo` backend.
@@ -482,7 +486,7 @@ pub struct Network<P: PacketIo> {
     icmp_charge: usize,
     rx: Vec<u8>,
     completed: Vec<u8>,
-    retained: VecDeque<driver::RetainedInput>,
+    retained: driver::RetainedQueue,
     receive_free: Vec<Vec<u8>>,
     counters: Counters,
     drops: ntcp::DropRecorder,
@@ -990,8 +994,7 @@ impl<P: PacketIo> Network<P> {
         for _ in 0..retained {
             receive_free.push(bytes(datagram_capacity)?);
         }
-        let mut retained_input = VecDeque::new();
-        retained_input.try_reserve_exact(retained).map_err(|_| Error::Capacity)?;
+        let retained_input = driver::RetainedQueue::with_capacity(retained)?;
         let event_capacity = config
             .tcp
             .max_connections
@@ -1736,7 +1739,14 @@ impl<P: PacketIo> Network<P> {
             return Err(e.into());
         }
         self.listeners[slot].generation += 1;
-        self.listeners[slot].value = Some(Listener { core, port, closing: false, acceptable: false });
+        self.listeners[slot].value = Some(Listener {
+            core,
+            port,
+            closing: false,
+            core_closed: false,
+            acceptable: false,
+            flows_registered: self.flows.is_some(),
+        });
         let taken = self.free_listeners.pop();
         debug_assert_eq!(taken, Some(slot));
         occupy(&mut self.live_listeners, slot);
@@ -1771,8 +1781,29 @@ impl<P: PacketIo> Network<P> {
     }
     pub fn close_listener(&mut self, listener: ListenerId) -> Result<()> {
         self.running()?;
-        self.listener(listener)?;
-        self.listeners[listener.slot].value.as_mut().unwrap().closing = true;
+        if self.listener(listener)?.closing {
+            return Err(Error::InvalidHandle);
+        }
+        let (core, port, core_closed, unregister_flows) = {
+            let l = self.listeners[listener.slot].value.as_mut().unwrap();
+            l.closing = true;
+            let unregister_flows = std::mem::replace(&mut l.flows_registered, false);
+            (l.core, l.port, l.core_closed, unregister_flows)
+        };
+        if unregister_flows && let Some(flows) = &mut self.flows {
+            flows.unlisten(port);
+        }
+        if !core_closed {
+            self.cancel_listener_tx(core)?;
+            match self.endpoint.close_listener(core) {
+                Ok(()) => {
+                    self.listeners[listener.slot].value.as_mut().unwrap().core_closed = true;
+                    let _ = self.host.collect(&self.endpoint);
+                }
+                Err(EndpointError::OutputReserved) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
         self.maintain.push(self.connections.len() + listener.slot);
         Ok(())
     }

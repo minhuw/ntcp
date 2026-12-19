@@ -159,7 +159,8 @@ fn silent_peer_fails_resolution_and_aborted_held_records_drain() {
     };
     a.drive(now); a.network.abort(late).unwrap();
     while now < 5 * SECOND { now += SECOND / 4; a.drive(now); }
-    assert!(a.network.stack_counters().resolution_failures >= 1);
+    // Aborting all holders immediately cancels the orphaned Incomplete neighbor hold.
+    assert_eq!(a.network.stack_counters().resolution_failures, 0);
     a.sent();
     let c = a.network.connect(SocketAddr::new(IP_B.into(), 80)).unwrap();
     let s = established(&mut a, &mut b, &mut now, listener);

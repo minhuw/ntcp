@@ -677,6 +677,85 @@ fn ipv6_pktinfo_reports_ingress_ifindex_under_asymmetric_multi_interface_routing
 }
 
 #[test]
+fn syn_cookie_stateless_synack_propagates_listener_tclass_tos_and_mark() {
+    for ipv6 in [true, false] {
+        let srv_ip: IpAddr = if ipv6 { "2001:db8::2" } else { "192.0.2.2" }.parse().unwrap();
+        let cli_ip: IpAddr = if ipv6 { "2001:db8::1" } else { "192.0.2.1" }.parse().unwrap();
+        let mut cfg = SocketConfig::new("external", srv_ip);
+        cfg.io.prefix = Some(if ipv6 { 64 } else { 24 });
+        cfg.tcp.syn_cookies = ntcp::SynCookies::Always;
+        cfg.tcp.connection.timestamps = true;
+        cfg.tcp.connection.delayed_ack_us = 0;
+        cfg.tcp.connection.adaptive_ack = false;
+        let (io, st) = mock_io(1520, false);
+        st.lock().unwrap().mark_supported = true;
+        let mut srv = Owner::external_backend(&cfg, eth_io(io, [2; 6], Some([4; 6]))).unwrap();
+        srv.test_now = Some(1000);
+
+        let (lvl, opt, bind_addr): (i32, i32, SocketAddr) = if ipv6 {
+            (IPPROTO_IPV6, IPV6_TCLASS, "[::]:8080".parse().unwrap())
+        } else {
+            (IPPROTO_IP, IP_TOS, "0.0.0.0:8080".parse().unwrap())
+        };
+
+        let l = new(&mut srv);
+        // Configure DSCP and SO_MARK BEFORE listen().
+        set(&mut srv, l, lvl, opt, 0x28); // DSCP 10 (0x0a << 2 = 0x28)
+        set(&mut srv, l, SOL_SOCKET, SO_MARK, 0x1234);
+        srv.execute(l, Op::Bind(bind_addr)).unwrap();
+        srv.execute(l, Op::Listen(4)).unwrap();
+
+        let send_syn = |srv: &mut Owner, sport: u16, seq: u32| -> (u8, u32) {
+            let mut tcp = [0u8; 64];
+            let n = ntcp::wire::encode(
+                ntcp::IpMetadata { source: cli_ip, destination: srv_ip },
+                ntcp::wire::Header {
+                    source_port: sport, destination_port: 8080, sequence: seq, acknowledgment: 0,
+                    flags: ntcp::wire::SYN, ae: false, window: 65535, urgent_pointer: 0,
+                },
+                &[2, 4, 0x05, 0xa0],
+                &[],
+                &mut tcp,
+            )
+            .unwrap();
+            let pkt = match (cli_ip, srv_ip) {
+                (IpAddr::V6(s), IpAddr::V6(d)) => ipv6_packet(s, d, 6, 0, 64, &tcp[..n]),
+                (IpAddr::V4(s), IpAddr::V4(d)) => ipv4_packet(s, d, 6, 0, true, 64, &tcp[..n]),
+                _ => unreachable!(),
+            };
+            st.lock().unwrap().marks.clear();
+            srv.input_ip_metadata(&pkt, Default::default(), None);
+            assert!(
+                srv.endpoint
+                    .connection_id(ntcp::Tuple {
+                        local: SocketAddr::new(srv_ip, 8080),
+                        remote: SocketAddr::new(cli_ip, sport),
+                    })
+                    .is_none(),
+                "SYN cookie must stay stateless"
+            );
+            srv.service_egress().unwrap();
+            let frame = st.lock().unwrap().sent.pop_front().expect("stateless SYN-ACK");
+            let mark = *st.lock().unwrap().marks.last().expect("recorded tx mark");
+            let wire_dscp = if ipv6 {
+                ntcp_ip6::parse(&frame[14..]).unwrap().traffic_class >> 2
+            } else {
+                let len = u16::from_be_bytes([frame[16], frame[17]]) as usize;
+                ntcp_ip::parse(&frame[14..14 + len], false).unwrap().traffic_class >> 2
+            };
+            (wire_dscp, mark)
+        };
+
+        assert_eq!(send_syn(&mut srv, 41001, 1000), (0x0a, 0x1234));
+
+        // Update DSCP and SO_MARK AFTER listen() on live listener and verify new stateless SYN-ACK updates.
+        set(&mut srv, l, lvl, opt, 0x6c); // DSCP 27 (0x1b << 2 = 0x6c)
+        set(&mut srv, l, SOL_SOCKET, SO_MARK, 0x5678);
+        assert_eq!(send_syn(&mut srv, 41002, 2000), (0x1b, 0x5678));
+    }
+}
+
+#[test]
 fn ip_ttl_short_optlen_and_ipv6_null_optval_c_abi() {
     if !run_child(
         "runtime::ipv6_tests::tclass_tests::ip_ttl_short_optlen_and_ipv6_null_optval_c_abi",
@@ -1023,6 +1102,110 @@ fn ipv6_listener_option_inheritance_matches_third_leg_ack_clone_timing() {
 }
 
 #[test]
+fn blocked_stateless_cookie_synack_does_not_block_listener_close_rebind_and_drops_stale_reply() {
+    // Fix #20 (both IPv4 and IPv6):
+    // Under tcp.syn_cookies=always, when backend returns WouldBlock on a stateless cookie SYN-ACK:
+    //   1) close(listener) succeeds immediately (0),
+    //   2) bind() + listen() on the exact same address succeed immediately without EADDRINUSE,
+    //   3) when backend unblocks, the stale pre-close SYN-ACK is NOT transmitted on the wire,
+    //   4) a fresh SYN against the replacement listener succeeds cleanly.
+    for ipv6 in [false, true] {
+        let srv_ip: IpAddr = if ipv6 { "2001:db8::2" } else { "192.0.2.2" }.parse().unwrap();
+        let cli_ip: IpAddr = if ipv6 { "2001:db8::1" } else { "192.0.2.1" }.parse().unwrap();
+        let bind_addr: SocketAddr = if ipv6 { "[::]:8080" } else { "0.0.0.0:8080" }.parse().unwrap();
+        let domain = if ipv6 { AF_INET6 } else { AF_INET };
+
+        let mut cfg = SocketConfig::new("external", srv_ip);
+        cfg.io.prefix = Some(if ipv6 { 64 } else { 24 });
+        cfg.tcp.syn_cookies = ntcp::SynCookies::Always;
+        cfg.tcp.connection.timestamps = true;
+        cfg.tcp.connection.delayed_ack_us = 0;
+        cfg.tcp.connection.adaptive_ack = false;
+        let (io, st) = mock_io(1520, false);
+        let mut srv = Owner::external_backend(&cfg, eth_io(io, [2; 6], Some([4; 6]))).unwrap();
+        srv.test_now = Some(1000);
+
+        let l1 = sock(&mut srv, domain);
+        srv.execute(l1, Op::Bind(bind_addr)).unwrap();
+        srv.execute(l1, Op::Listen(4)).unwrap();
+
+        let make_syn = |sport: u16, seq: u32| -> Vec<u8> {
+            let mut tcp = [0u8; 64];
+            let n = ntcp::wire::encode(
+                ntcp::IpMetadata { source: cli_ip, destination: srv_ip },
+                ntcp::wire::Header {
+                    source_port: sport,
+                    destination_port: 8080,
+                    sequence: seq,
+                    acknowledgment: 0,
+                    flags: ntcp::wire::SYN,
+                    ae: false,
+                    window: 65535,
+                    urgent_pointer: 0,
+                },
+                &[2, 4, 0x05, 0xa0],
+                &[],
+                &mut tcp,
+            )
+            .unwrap();
+            match (cli_ip, srv_ip) {
+                (IpAddr::V6(s), IpAddr::V6(d)) => ipv6_packet(s, d, 6, 0, 64, &tcp[..n]),
+                (IpAddr::V4(s), IpAddr::V4(d)) => ipv4_packet(s, d, 6, 0, true, 64, &tcp[..n]),
+                _ => unreachable!(),
+            }
+        };
+
+        // Backend returns WouldBlock -> stateless SYN-ACK gets stalled in egress reservation.
+        st.lock().unwrap().block = true;
+        srv.input_ip_metadata(&make_syn(44_100, 10_000), Default::default(), None);
+        srv.service_egress().unwrap();
+        assert!(st.lock().unwrap().sent.is_empty(), "backend is blocked");
+        assert!(
+            srv.egress.as_ref().unwrap().has_stateless_tx(),
+            "stateless cookie SYN-ACK must be held in blocked egress slot (ipv6={ipv6})"
+        );
+
+        // Close old listener while stateless SYN-ACK is blocked -> MUST succeed immediately!
+        assert!(!srv.command_held(l1, &Op::Close));
+        srv.execute(l1, Op::Close).unwrap();
+
+        // Immediately bind & listen on the exact same address -> MUST succeed with 0 (no EADDRINUSE)!
+        let l2 = sock(&mut srv, domain);
+        srv.execute(l2, Op::Bind(bind_addr)).unwrap();
+        srv.execute(l2, Op::Listen(4)).unwrap();
+
+        // Unblock backend and advance clock -> stale pre-close SYN-ACK MUST NOT be emitted!
+        st.lock().unwrap().block = false;
+        for step in 1..=5u64 {
+            srv.test_now = Some(1000 + step * 50_000);
+            srv.service_egress().unwrap();
+        }
+        assert!(
+            st.lock().unwrap().sent.is_empty(),
+            "stale pre-close stateless cookie SYN-ACK must never be transmitted after unblock (ipv6={ipv6})"
+        );
+
+        // Fresh SYN on replacement listener l2 emits a fresh stateless SYN-ACK cleanly.
+        srv.input_ip_metadata(&make_syn(44_101, 20_000), Default::default(), None);
+        srv.service_egress().unwrap();
+        let frame = st.lock().unwrap().sent.pop_front().expect("fresh SYN-ACK from l2");
+        let tcp_payload = if ipv6 {
+            ntcp_ip6::parse(&frame[14..]).unwrap().payload
+        } else {
+            let len = u16::from_be_bytes([frame[16], frame[17]]) as usize;
+            ntcp_ip::parse(&frame[14..14 + len], false).unwrap().payload
+        };
+        let seg = ntcp::wire::parse(
+            ntcp::IpMetadata { source: srv_ip, destination: cli_ip },
+            tcp_payload,
+        )
+        .unwrap();
+        assert_eq!(seg.header.destination_port, 44_101);
+        assert_eq!(seg.header.flags & (ntcp::wire::SYN | ntcp::wire::ACK), ntcp::wire::SYN | ntcp::wire::ACK);
+    }
+}
+
+#[test]
 fn ipv6_tfo_child_option_inheritance_independent_of_accept_timing() {
     // Fix #21: TFO child is materialized and readable on SYN (matching Linux tcp_v6_syn_recv_sock),
     // so mutating the listener after TFO SYN must yield identical inherited options (33, 0, 0)
@@ -1200,6 +1383,83 @@ fn ipv4_listener_option_inheritance_matches_third_leg_ack_clone_timing() {
         let d4_ip = ntcp_ip::parse(&d4[14..14 + d4_len], false).unwrap();
         assert_eq!((d4_ip.hop_limit, d4_ip.traffic_class >> 2), (expected_ttl as u8, (expected_tos >> 2) as u8));
     }
+}
+
+#[test]
+fn ipv4_syn_cookie_synack_respects_listener_ip_pmtudisc_dont() {
+    // Round-8 P2 #26:
+    // IPv4 stateless cookie SYN-ACK must honor the originating listener's `IP_PMTUDISC_DONT`
+    // setting: clearing DF (`flags & 0x40 == 0`) and leasing a nonzero IPv4 Identification,
+    // and restoring DF=1 when toggled back to `IP_PMTUDISC_DO`.
+    let srv_ip = Ipv4Addr::new(192, 0, 2, 2);
+    let cli_ip = Ipv4Addr::new(192, 0, 2, 1);
+    let mut cfg = SocketConfig::new("external", IpAddr::V4(srv_ip));
+    cfg.io.prefix = Some(24);
+    cfg.tcp.syn_cookies = ntcp::SynCookies::Always;
+    cfg.tcp.connection.timestamps = true;
+    cfg.tcp.connection.delayed_ack_us = 0;
+    cfg.tcp.connection.adaptive_ack = false;
+    let (io, st) = mock_io(1520, false);
+    let mut srv = Owner::external_backend(&cfg, eth_io(io, [2; 6], Some([4; 6]))).unwrap();
+    srv.test_now = Some(1000);
+
+    let l = sock(&mut srv, AF_INET);
+    set(&mut srv, l, IPPROTO_IP, IP_MTU_DISCOVER, IP_PMTUDISC_DONT);
+    srv.execute(l, Op::Bind("0.0.0.0:8080".parse().unwrap())).unwrap();
+    srv.execute(l, Op::Listen(4)).unwrap();
+
+    let send_syn = |srv: &mut Owner, sport: u16, seq: u32| -> (bool, u16) {
+        let mut tcp = [0u8; 64];
+        let n = ntcp::wire::encode(
+            ntcp::IpMetadata { source: IpAddr::V4(cli_ip), destination: IpAddr::V4(srv_ip) },
+            ntcp::wire::Header {
+                source_port: sport,
+                destination_port: 8080,
+                sequence: seq,
+                acknowledgment: 0,
+                flags: ntcp::wire::SYN,
+                ae: false,
+                window: 65535,
+                urgent_pointer: 0,
+            },
+            &[2, 4, 0x05, 0xb4],
+            &[],
+            &mut tcp,
+        )
+        .unwrap();
+        let pkt = ipv4_packet(cli_ip, srv_ip, 6, 0, true, 64, &tcp[..n]);
+        srv.input_ip_metadata(&pkt, Default::default(), None);
+        assert!(
+            srv.endpoint
+                .connection_id(ntcp::Tuple {
+                    local: SocketAddr::new(IpAddr::V4(srv_ip), 8080),
+                    remote: SocketAddr::new(IpAddr::V4(cli_ip), sport),
+                })
+                .is_none(),
+            "SYN cookie must stay stateless"
+        );
+        srv.service_egress().unwrap();
+        let frame = st.lock().unwrap().sent.pop_front().expect("stateless IPv4 cookie SYN-ACK");
+        let ip_len = u16::from_be_bytes([frame[16], frame[17]]) as usize;
+        let ip = &frame[14..14 + ip_len];
+        let parsed = ntcp_ip::parse(ip, false).unwrap();
+        let seg = ntcp::wire::parse(parsed.ip, parsed.payload).unwrap();
+        assert_eq!(seg.header.flags & (ntcp::wire::SYN | ntcp::wire::ACK), ntcp::wire::SYN | ntcp::wire::ACK);
+        let df = (ip[6] & 0x40) != 0;
+        let id = u16::from_be_bytes([ip[4], ip[5]]);
+        (df, id)
+    };
+
+    let (df_dont, id_dont) = send_syn(&mut srv, 46_001, 10_000);
+    assert!(
+        !df_dont && id_dont != 0,
+        "P2 #26: IPv4 cookie SYN-ACK under IP_PMTUDISC_DONT must clear DF and lease nonzero ID (got df={df_dont}, id={id_dont})"
+    );
+
+    // Toggle listener to IP_PMTUDISC_DO -> next stateless cookie SYN-ACK must set DF=1.
+    set(&mut srv, l, IPPROTO_IP, IP_MTU_DISCOVER, IP_PMTUDISC_DO);
+    let (df_do, _id_do) = send_syn(&mut srv, 46_002, 20_000);
+    assert!(df_do, "IPv4 cookie SYN-ACK under IP_PMTUDISC_DO must set DF=1");
 }
 
 #[test]

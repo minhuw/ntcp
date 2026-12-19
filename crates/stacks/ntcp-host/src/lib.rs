@@ -602,6 +602,7 @@ pub struct Host {
     holders: Vec<Holder>,
     leases: Vec<Option<Lease>>,
     live_leases: usize,
+    has_transport_neighbor_holds: bool,
     ledger: Ledger,
     udp: Udp,
     reassembly: Reassembly,
@@ -718,6 +719,7 @@ impl Host {
             holders: table(path_limits.clients, Holder::None)?,
             leases: table(limits.output_leases, None)?,
             live_leases: 0,
+            has_transport_neighbor_holds: false,
             ledger: Ledger::new_keyed(limits.ledger, lookup_key)?,
             udp: Udp::new(limits.udp)?,
             reassembly: Reassembly::new(limits.reassembly, ups)?,
@@ -1370,7 +1372,11 @@ impl Host {
 
     #[inline(always)]
     pub fn collect(&mut self, endpoint: &Endpoint) -> Result<(), Error> {
-        if endpoint.reclaimed() == self.reclaimed && self.lease_count() == 0 && !self.ledger.due(self.now) {
+        if endpoint.reclaimed() == self.reclaimed
+            && self.lease_count() == 0
+            && !self.has_transport_neighbor_holds
+            && !self.ledger.due(self.now)
+        {
             return self.check_endpoint(endpoint);
         }
         self.collect_pass(endpoint)
@@ -1408,6 +1414,9 @@ impl Host {
                 self.live_leases -= 1;
                 self.paths.release(lease.take().unwrap().prepared.client)?;
             }
+        }
+        if self.has_transport_neighbor_holds {
+            self.cancel_abandoned_neighbor_holds(endpoint);
         }
         self.reclaimed = reclaimed;
         if self.ledger.due(self.now) {
@@ -2837,6 +2846,9 @@ impl PathProvider for Host {
         let req = self.request(ip.source, ip.destination, zone, Dscp::new(dscp).ok()?).ok()?;
         let resolved = self.paths.resolve_via(req, scoped(ip.destination, zone).ok()?).ok()?;
         u16::try_from(self.header_plan(resolved.key()).ok()?.len).ok()
+    }
+    fn receive_capability(&self, ipv6: bool) -> Option<ntcp::ReceiveIpCapability> {
+        self.receive_ip_capability(ipv6).ok()
     }
 }
 
