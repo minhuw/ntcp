@@ -257,6 +257,7 @@ dependencies = [
  "ntcp-path-control",
  "sha2",
  "siphasher",
+ "stateright",
  "subtle",
 ]
 

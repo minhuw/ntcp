@@ -11,10 +11,12 @@
 /// `Endpoint::accept_transmit_group`. Output certainly not submitted counts
 /// nothing.
 ///
-/// ntcp never undoes a congestion response on evidence that its
-/// retransmissions were spurious (RFC 3708, Eifel or F-RTO), so Linux's
-/// TCPDSACKUndo, TCPSpuriousRTOs and their kin have no counterpart;
-/// `dsack_received` reports the evidence itself.
+/// When F-RTO (RFC 5682) or D-SACK spurious retransmission detection
+/// (RFC 3708) is enabled and confirms a spurious timeout or fast
+/// retransmission, ntcp performs RFC 4015 congestion control undo and
+/// increments `spurious_rto_undos` (Linux's TCPSpuriousRTOs) or
+/// `dsack_undos` (Linux's TCPDSACKUndo); `dsack_received` reports every
+/// received D-SACK block regardless of whether undo is enabled.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct LossCounters {
     /// Segments sent that carry a retransmitted copy of sequence space (a
@@ -68,6 +70,16 @@ pub struct LossCounters {
     /// LINUX_MIB_TCPDSACKOFORECV). A D-SACK after a retransmission shows
     /// the retransmission, or its original, spurious.
     pub dsack_received: u64,
+    /// Congestion control undos performed after F-RTO (RFC 5682 §2/§3)
+    /// detected a spurious retransmission timeout and RFC 4015 §3 Step 9
+    /// restored congestion state: Linux's TCPSpuriousRTOs
+    /// (LINUX_MIB_TCPSPURIOUSRTOS).
+    pub spurious_rto_undos: u64,
+    /// Congestion control undos performed after D-SACK evidence (RFC 3708 §3)
+    /// confirmed every retransmission in a recovery window was spurious and
+    /// RFC 4015 §3 Step 9 restored congestion state: Linux's TCPDSACKUndo
+    /// (LINUX_MIB_TCPDSACKUNDO).
+    pub dsack_undos: u64,
 }
 
 impl LossCounters {
@@ -80,5 +92,7 @@ impl LossCounters {
         self.sack_recoveries += other.sack_recoveries;
         self.reno_recoveries += other.reno_recoveries;
         self.dsack_received += other.dsack_received;
+        self.spurious_rto_undos += other.spurious_rto_undos;
+        self.dsack_undos += other.dsack_undos;
     }
 }

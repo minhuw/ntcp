@@ -109,6 +109,8 @@ pub use connection::{
     CallerTimebase, CloseReason, ConnectionConfig, ConnectionEvents, Error, Instant,
     KeepaliveConfig, NetworkError, PacingConfig, State, TimestampGranularity, ScopedTuple, TransportInfo, Tuple,
 };
+#[doc(hidden)]
+pub use connection::stateright_support;
 pub use endpoint::{
     ActiveOpenOptions, AddressValidation, BatchInputSummary, BatchSegment, ConfirmedProbe,
     ConnectedIpHeader, ConnectionId, CorrelatedPmtu, CorrelatedSegment, Endpoint, EndpointConfig,

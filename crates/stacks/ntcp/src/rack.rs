@@ -2794,6 +2794,28 @@ impl Rack {
         self.verify();
     }
 
+    /// Clear RTO/loss retransmission marks after F-RTO (RFC 5682) or D-SACK
+    /// (RFC 3708) confirms a spurious timeout or recovery, preventing needless
+    /// retransmission of still-in-flight original segments.
+    pub(crate) fn unmark_rto_losses(&mut self) {
+        if self.intervals.is_empty() {
+            self.deadline = None;
+            return;
+        }
+        for r in self.intervals.iter_mut() {
+            if !r.sacked && r.needs_retransmit {
+                r.original_lost = false;
+                r.needs_retransmit = false;
+                r.set_stats_flag(DIAGNOSTIC_LOST, false);
+            }
+        }
+        let len = self.intervals.len();
+        self.tally = self.contribution(Hull { items: (0, len), packets: (0, len), units: (0, len) });
+        self.deadline = None;
+        self.rescan = true;
+        self.verify();
+    }
+
     pub(crate) fn mark_head_lost(&mut self) {
         self.settle();
         if let Some(head) = self.intervals.first() && head.is_super() {

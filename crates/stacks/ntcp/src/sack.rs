@@ -15,6 +15,7 @@ pub(crate) const FRESH: usize = 8;
 pub(crate) struct UpdateOutcome {
     pub(crate) newly_sacked: u32,
     pub(crate) dsack: bool,
+    pub(crate) dsack_range: Option<(Seq, Seq)>,
     pub(crate) overflow: bool,
 }
 
@@ -219,6 +220,9 @@ impl Scoreboard {
                         && b.distance_from(packet_ack) <= d.distance_from(packet_ack)
             );
             outcome.dsack = below || contained;
+            if outcome.dsack {
+                outcome.dsack_range = Some((left, right));
+            }
         }
         let old = count;
         for (index, &block) in blocks.iter().enumerate() {
@@ -680,7 +684,7 @@ mod tests {
         let mut s = Scoreboard::new();
         for i in 0..64 { assert_eq!(update(&mut s, 0, 1000, &[(2 * i + 1, 2 * i + 2)]).newly_sacked, 1); }
         let out = update(&mut s, 0, 1000, &[(200, 201)]);
-        assert_eq!((out, s.len, s.pipe(Seq(0), Seq(1000), Seq(0), 10)), (UpdateOutcome { newly_sacked: 0, dsack: false, overflow: true }, 0, 1000));
+        assert_eq!((out, s.len, s.pipe(Seq(0), Seq(1000), Seq(0), 10)), (UpdateOutcome { newly_sacked: 0, dsack: false, dsack_range: None, overflow: true }, 0, 1000));
         assert_eq!((s.lowest_hole(Seq(0), Seq(1000), 10, false), s.tail_hole(Seq(0), Seq(1000), 10)), (None, Some((Seq(990), Seq(1000)))));
         update(&mut s, 0, 1000, &[(100, 200), (300, 400), (500, 600)]);
         assert!(s.is_lost(Seq(0), 100));

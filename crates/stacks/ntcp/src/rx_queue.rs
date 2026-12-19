@@ -216,6 +216,42 @@ impl RxQueue {
         inorder + map_bytes(self.ofo.len(), OFO_PAIR) + map_bytes(self.runs.len(), RUN_PAIR) + map_bytes(self.anchors.len(), ANCHOR_PAIR)
     }
 
+    /// Additional container overhead (`storage()` increase excluding frame bytes)
+    /// that pushing `extra_frames` in-order frames (plus any OOO frames they may
+    /// promote, and an anchor entry when OOO holes exist) can incur.
+    #[inline]
+    pub(crate) fn inorder_insert_overhead_bytes(&self, extra_frames: usize) -> usize {
+        let len = self.inorder.rest.len();
+        let cap = self.inorder.rest.capacity();
+        let needed = len + extra_frames + self.ofo.len();
+        let deque_growth = if needed <= cap {
+            0
+        } else {
+            // `VecDeque` grows its power-of-two ring capacity (minimum 4 for `RxFrame`).
+            let new_cap = (cap * 2).max(needed.next_power_of_two()).max(4);
+            (new_cap - cap) * size_of::<RxFrame>()
+        };
+        let anchor_growth = if self.runs.is_empty() {
+            0
+        } else {
+            map_bytes(self.anchors.len() + 1, ANCHOR_PAIR)
+                - map_bytes(self.anchors.len(), ANCHOR_PAIR)
+        };
+        deque_growth + anchor_growth
+    }
+
+    /// Additional container overhead (`storage()` increase excluding frame bytes)
+    /// that inserting one new out-of-order segment can incur across `ofo`, `runs`,
+    /// and `anchors` — covering both `0 -> 1` map rooting and `5k - 1 -> 5k`
+    /// BTreeMap node split steps.
+    #[inline]
+    pub(crate) fn ofo_insert_overhead_bytes(&self) -> usize {
+        let step = |len: usize, pair: usize| map_bytes(len + 1, pair) - map_bytes(len, pair);
+        step(self.ofo.len(), OFO_PAIR)
+            + step(self.runs.len(), RUN_PAIR)
+            + step(self.anchors.len(), ANCHOR_PAIR)
+    }
+
     fn hold(&mut self, frame: &RxFrame) { self.frames += frame.truesize(); self.entries += 1; }
     fn release(&mut self, frame: RxFrame) { self.frames -= frame.truesize(); self.entries -= 1; self.discard(frame); }
 

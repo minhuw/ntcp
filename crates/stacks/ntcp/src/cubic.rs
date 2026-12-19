@@ -15,6 +15,7 @@ const RECIP_NS: (u64, u8) = (4_951_760_157_141_521_100, 65);
 const FLAG_EPOCH: u8 = 1 << 0;
 const FLAG_ACTIVE: u8 = 1 << 1;
 const FLAG_CACHE_VALID: u8 = 1 << 2;
+const FLAG_LAST_ECN_ABE: u8 = 1 << 3;
 
 const CBRT_TABLE: [u8; 64] = [
     0, 32, 40, 46, 51, 55, 58, 61, 64, 67, 69, 71, 73, 75, 77, 79, 81, 82, 84, 85, 87, 88, 90, 91,
@@ -202,6 +203,7 @@ impl Cubic {
     //# is set to the congestion window size at the beginning of the current
     //# congestion avoidance stage.
     pub(crate) fn startup_exit(&mut self, cwnd: u32, mss: u32) {
+        self.set_flag(FLAG_LAST_ECN_ABE, false);
         self.cwnd_prior = cwnd;
         self.w_max = cwnd;
         self.start_epoch(cwnd, mss);
@@ -245,9 +247,37 @@ impl Cubic {
     //# bandwidth release by existing flows, the following fast convergence
     //# mechanism SHOULD be implemented.
     pub(crate) fn congestion(&mut self, cwnd: u32) {
-        self.w_max = if self.fast_convergence && cwnd < self.w_max { (u64::from(cwnd) * 17 / 20) as u32 } else { cwnd };
+        self.congestion_with_abe(cwnd, false);
+    }
+
+    pub(crate) fn congestion_with_abe(&mut self, cwnd: u32, abe_ecn: bool) {
+        self.w_max = if self.fast_convergence && cwnd < self.w_max {
+            // Fast convergence: (1 + beta) / 2.
+            // beta_loss = 0.7 -> 17/20; RFC 8511 ABE beta_ecn = 0.85 -> 37/40.
+            let (num, den) = if abe_ecn { (37u64, 40u64) } else { (17u64, 20u64) };
+            (u64::from(cwnd) * num / den) as u32
+        } else {
+            cwnd
+        };
         self.cwnd_prior = cwnd;
+        self.set_flag(FLAG_LAST_ECN_ABE, abe_ecn);
         self.restart();
+    }
+
+    pub(crate) fn w_max(&self) -> u32 { self.w_max }
+    pub(crate) fn set_w_max(&mut self, w_max: u32) { self.w_max = w_max; }
+
+    pub(crate) fn sync_clock_after_undo(&mut self, now: u64, restored_cwnd: u32) {
+        self.last_clock = now;
+        self.set_flag(FLAG_ACTIVE, false);
+        self.limited_end = None;
+        self.acked = 0;
+        let cwnd_q32 = u64::from(restored_cwnd.min(MAX_WINDOW)) << WINDOW_SHIFT;
+        if self.w_est > cwnd_q32 {
+            self.w_est = cwnd_q32;
+            self.fraction = 0;
+        }
+        self.invalidate_cache();
     }
 
     //= https://www.rfc-editor.org/rfc/rfc9438#section-4.8
@@ -257,7 +287,11 @@ impl Cubic {
     //# elapsed time since the beginning of the current congestion avoidance
     //# stage, _K_ is set to 0, and _W_max_ is set to the congestion window
     //# size at the beginning of the current congestion avoidance stage.
-    pub(crate) fn timeout(&mut self) { self.w_max = 0; self.restart(); }
+    pub(crate) fn timeout(&mut self) {
+        self.w_max = 0;
+        self.set_flag(FLAG_LAST_ECN_ABE, false);
+        self.restart();
+    }
 
     pub(crate) fn mss_changed(&mut self, old: u32, new: u32) {
         if new < old {
@@ -346,7 +380,7 @@ impl Cubic {
     //# current    epoch
     //#
     //# and where _t_epoch_ is the time at which the current congestion
-    //# avoidance stage started.  _K_ is the time period that the above
+    //# avoidance stage starts.  _K_ is the time period that the above
     //# function takes to increase the congestion window size at the
     //# beginning of the current congestion avoidance stage to _W_max_ if
     //# there are no further congestion events.  _K_ is calculated using the
@@ -394,7 +428,15 @@ impl Cubic {
         let cwnd_clamped = cwnd.min(MAX_WINDOW);
         let current = u64::from(cwnd_clamped) << WINDOW_SHIFT;
         let cwnd_prior_q32 = u64::from(self.cwnd_prior.min(MAX_WINDOW)) << WINDOW_SHIFT;
-        let (alpha, denominator) = if self.w_est >= cwnd_prior_q32 { (1u64, 1u64) } else { (9u64, 17u64) };
+        // RFC 9438 §4.3: alpha_cubic = 3 * (1 - beta) / (1 + beta).
+        // beta_loss = 0.7 -> 9/17; RFC 8511 ABE beta_ecn = 0.85 -> 9/37.
+        let (alpha, denominator) = if self.w_est >= cwnd_prior_q32 {
+            (1u64, 1u64)
+        } else if self.flag(FLAG_LAST_ECN_ABE) {
+            (9u64, 37u64)
+        } else {
+            (9u64, 17u64)
+        };
 
         //= https://www.rfc-editor.org/rfc/rfc9438#section-4.3
         //= reason=Beta=0.7 yields alpha=9/17; switches to one at W_est >= saved cwnd_prior.

@@ -50,8 +50,13 @@ pub(crate) struct Departure {
     pub shrink: bool,
     pub unanswered: bool,
     pub retransmission: bool,
+    pub track_retrans_undo: bool,
+    pub track_tlp_undo: bool,
     pub fin_retransmission: bool,
     pub ptb_repair: bool,
+    pub repaired_fragment: bool,
+    pub frto_probe: bool,
+    pub tcp_header_len: u8,
     pub bypass: bool,
     pub interval: Option<u128>,
     pub initial_burst: bool,
@@ -60,9 +65,14 @@ pub(crate) struct Departure {
 
 impl Departure {
     pub(crate) fn submitted_range(&self, offset: usize, count: usize) -> (Seq, Seq) {
-        if self.segmentation.is_some() || self.deferred_fresh {
-            let start = Seq(self.start).wrapping_add(u32::from(self.syn) + offset as u32);
-            (start, start.wrapping_add(count as u32))
+        if self.segmentation.is_some() || self.deferred_fresh || self.frto_probe {
+            let carries_syn = self.syn && offset == 0;
+            let start = if carries_syn {
+                Seq(self.start)
+            } else {
+                Seq(self.start).wrapping_add(u32::from(self.syn) + offset as u32)
+            };
+            (start, start.wrapping_add(u32::from(carries_syn) + count as u32))
         } else {
             let start = Seq(self.start);
             let len = self.payload as u32 + u32::from(self.syn) + u32::from(self.fin);
@@ -304,6 +314,10 @@ impl OutputReservation {
         if limit <= header_len || out.len() < header_len || payload.capacity() == 0 {
             return Err(EndpointError::ReservationMtuTooSmall);
         }
+        if let Some(d) = &mut r.departure {
+            d.tcp_header_len = header_len as u8;
+            d.repaired_fragment = true;
+        }
         let (total, max, mut count, mut skip) = (self.shared.iter().map(crate::Payload::len).sum::<usize>(), limit - header_len, 0, r.offset);
         for part in &self.shared {
             if skip >= part.len() { skip -= part.len(); continue; }
@@ -371,11 +385,14 @@ impl OutputReservation {
         if limit < 20 { return Err(EndpointError::ReservationMtuTooSmall); }
         let r = self.current.as_mut().unwrap();
         let original = wire::parse_unchecked(r.packet.ip, &self.header[..self.header_len]).map_err(Error::Wire)?;
-        if original.header.flags & wire::SYN != 0 && r.packet.len > limit {
-            return Err(EndpointError::ReservationMtuTooSmall);
-        }
         let segmentation = r.departure.and_then(|d| d.segmentation);
         let total_payload = if self.inline_payload_len != 0 { self.inline_payload_len } else { parts_len(&self.parts) };
+        if original.header.flags & wire::SYN != 0
+            && r.packet.len > limit
+            && (total_payload != 0 || original.options.fast_open.is_none())
+        {
+            return Err(EndpointError::ReservationMtuTooSmall);
+        }
         let mut header = original.header;
         if let Some(s) = segmentation { header.flags = s.terminal_flags; }
         let (option_budget, mut options) = (limit.saturating_sub(20).min(40) & !3, [0; 40]);
@@ -413,7 +430,15 @@ impl OutputReservation {
                 }
                 set.sack_blocks[..emitted_sacks].copy_from_slice(&sacks[first..first + emitted_sacks]);
             }
-            let u = wire::write_options(&set, &mut options);
+            let mut u = wire::write_options(&set, &mut options);
+            if u > option_budget
+                && original.header.flags & wire::SYN != 0
+                && total_payload == 0
+                && set.fast_open.is_some()
+            {
+                set.fast_open = None;
+                u = wire::write_options(&set, &mut options);
+            }
             if u > option_budget || (remaining_sacks != omitted_sacks && emitted_sacks == 0) {
                 return Err(EndpointError::ReservationMtuTooSmall);
             }
@@ -442,6 +467,10 @@ impl OutputReservation {
         };
         debug_assert_eq!(written, if gather || self.inline_payload_len != 0 { header_len + count } else { header_len });
         if rewritten { self.header[20..20 + used].copy_from_slice(&options[..used]); }
+        if let Some(d) = &mut r.departure {
+            d.tcp_header_len = header_len as u8;
+            d.repaired_fragment = true;
+        }
         let ts = segmentation.and(r.packet.tx_timestamp).map(|t| t.part(r.offset, count));
         let eh = header_len + if self.inline_payload_len != 0 { count } else { 0 };
         Ok(r.finish_fragment(count, eh, omitted_sacks + emitted_sacks, finished, header_len + count, ts))

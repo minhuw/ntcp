@@ -23,7 +23,7 @@ pub enum AdministrativeSearch {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct Sent { start: Seq, end: Seq, size: u32, header: u16, ambiguous: bool, proven: bool, policy: u64 }
+struct Sent { start: Seq, end: Seq, size: u32, header: u16, retry: bool, ambiguous: bool, proven: bool, policy: u64 }
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Probe {
@@ -448,7 +448,7 @@ impl DiscoveryState {
             let c = if retry { lost } else { sent };
             *c = c.saturating_add(1);
         }
-        self.sent[self.next] = Some(Sent { start, end, size, header, ambiguous: retry, proven: true, policy: self.policy });
+        self.sent[self.next] = Some(Sent { start, end, size, header, retry, ambiguous: retry, proven: true, policy: self.policy });
         self.next = (self.next + 1) % self.sent.len();
     }
 
@@ -456,6 +456,7 @@ impl DiscoveryState {
         let i = self.latest_idx(1);
         let Some(pkt) = self.sent[i].filter(|p| p.start == start && p.end == end) else { return false; };
         self.sent[i] = None;
+        self.next = i;
         self.probe = None;
         if let Some((_, _, sent, lost)) = &mut self.verification {
             let c = if pkt.ambiguous { lost } else { sent };
@@ -692,12 +693,43 @@ impl DiscoveryState {
         self.known(seq, size, header, candidate).map(|p| (p.start, p.end))
     }
 
+    pub(crate) fn quoted_span_original(&self, seq: Seq, size: u32, header: u16, candidate: u32) -> Option<(Seq, Seq)> {
+        self.known_matching(seq, size, header, candidate, true).map(|p| (p.start, p.end))
+    }
+
     fn known(&self, seq: Seq, size: u32, header: u16, candidate: u32) -> Option<Sent> {
+        self.known_matching(seq, size, header, candidate, false)
+    }
+
+    fn known_matching(&self, seq: Seq, size: u32, header: u16, candidate: u32, original_only: bool) -> Option<Sent> {
         if !self.plausible_quote(size, header) { return None; }
-        self.sent.iter().flatten().copied().find(|p| {
-            p.start == seq && p.header == header
-                && (p.size == size || self.ipv4 && candidate == 0 && p.size.checked_add(u32::from(header)) == Some(size))
-        })
+        let exact = |retry_filter: bool| {
+            self.sent
+                .iter()
+                .flatten()
+                .copied()
+                .find(|p| p.retry == retry_filter && p.start == seq && p.header == header && p.size == size)
+        };
+        let legacy = |retry_filter: bool| {
+            (self.ipv4 && candidate == 0)
+                .then(|| {
+                    self.sent.iter().flatten().copied().find(|p| {
+                        p.retry == retry_filter
+                            && p.start == seq
+                            && p.header == header
+                            && p.size.checked_add(u32::from(header)) == Some(size)
+                    })
+                })
+                .flatten()
+        };
+        if original_only {
+            exact(false).or_else(|| legacy(false))
+        } else {
+            exact(false)
+                .or_else(|| exact(true))
+                .or_else(|| legacy(false))
+                .or_else(|| legacy(true))
+        }
     }
 
     fn plausible_quote(&self, size: u32, header: u16) -> bool {
@@ -712,7 +744,7 @@ impl DiscoveryState {
         quoted_size: u32, candidate: u32, current_path: bool, path_estimate: Option<u32>,
     ) -> PmtuReport {
         if !self.plausible_quote(quoted_size, header) { return PmtuReport::REJECTED; }
-        let known = Sent { start, end, size: sent_size, header, ambiguous: false, proven: true, policy: self.policy };
+        let known = Sent { start, end, size: sent_size, header, retry: false, ambiguous: false, proven: true, policy: self.policy };
         let reference = path_estimate.filter(|_| current_path).unwrap_or(sent_size);
         self.report(now, known, quoted_size, header, candidate, Some(current_path), reference)
     }

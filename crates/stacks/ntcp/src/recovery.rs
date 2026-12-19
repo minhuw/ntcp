@@ -1,3 +1,4 @@
+use alloc::{boxed::Box, vec::Vec};
 use core::cmp::Ordering;
 use crate::{connection::CallerTimebase, cubic::Cubic, hystart::{HyStart, StartupAck}, seq::Seq};
 
@@ -138,13 +139,13 @@ impl RttEstimator {
 //# algorithms provided that the algorithms are conformant with the TCP
 //# specifications from the IETF Standards Track as described in RFC
 //# 2914, RFC 5033 [7], and RFC 8961 [15] (MAY-18).
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub enum RecoveryAlgorithm { Reno, #[default] NewReno }
 
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub enum CongestionAlgorithm { #[default] Reno, Cubic }
 
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub enum InitialWindow { #[default] Rfc5681, Iw10 }
 
 impl InitialWindow {
@@ -174,8 +175,1395 @@ impl InitialWindow {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-struct ProbeResponse { start: Seq, window: u32, target: u32 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ProbeResponse { start: Seq, window: u32, target: u32, abe_override: bool }
+
+impl core::hash::Hash for ProbeResponse {
+    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+        self.start.0.hash(state);
+        self.window.hash(state);
+        self.target.hash(state);
+        self.abe_override.hash(state);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct AbePending { pre_cwnd: u32, pre_basis: u32, pre_w_max: u32 }
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub(crate) enum DsackCheck {
+    Matched,
+    AlreadyMatched,
+    RetransmittedMultiple,
+    NeverRetransmitted,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct RetransmittedRange {
+    pub(crate) start: Seq,
+    pub(crate) end: Seq,
+    pub(crate) count: u8,
+    pub(crate) dsacked: bool,
+}
+
+impl core::hash::Hash for RetransmittedRange {
+    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+        self.start.0.hash(state);
+        self.end.0.hash(state);
+        self.count.hash(state);
+        self.dsacked.hash(state);
+    }
+}
+
+const EMPTY_RETRANS_RANGE: RetransmittedRange = RetransmittedRange {
+    start: Seq(0),
+    end: Seq(0),
+    count: 0,
+    dsacked: false,
+};
+
+/// Cold snapshot of pre-congestion state for RFC 5682 F-RTO, RFC 3708 D-SACK undo,
+/// and RFC 4015 §3 Step 9 congestion control undo. Heap-boxed (`Option<Box<CongestionUndo>>`)
+/// inside `ConnectionCold` so healthy connections pay 8 bytes with zero steady-state
+/// memory overhead and `HotFastPathConn` remains 64 bytes.
+#[derive(Debug)]
+pub(crate) struct CongestionUndo {
+    pub(crate) prior_cwnd: u32,
+    pub(crate) prior_ssthresh: u32,
+    pub(crate) prior_ca: bool,
+    pub(crate) prior_max_flight_size: u32,
+    pub(crate) pipe_prev: u32,
+    pub(crate) cubic: Option<Cubic>,
+    pub(crate) undo_start: Seq,
+    pub(crate) undo_marker: Seq,
+    pub(crate) undo_expire: Seq,
+    pub(crate) undo_retrans: u32,
+    pub(crate) undo_eligible: bool,
+    pub(crate) ecn_seen_in_recovery: bool,
+    pub(crate) dsack_aborted: bool,
+    pub(crate) ranges_truncated: bool,
+    pub(crate) from_rto: bool,
+    pub(crate) has_episode_retrans: bool,
+    retransmitted_ranges: Vec<RetransmittedRange>,
+    pre_rto_sacked: Vec<(Seq, Seq)>,
+}
+
+impl Clone for CongestionUndo {
+    fn clone(&self) -> Self {
+        let mut retransmitted_ranges = Vec::new();
+        let cap = self.retransmitted_ranges.capacity().min(MAX_UNDO_RANGES);
+        if cap != 0 && retransmitted_ranges.try_reserve_exact(cap).is_ok() {
+            retransmitted_ranges.extend_from_slice(&self.retransmitted_ranges);
+        } else {
+            retransmitted_ranges = self.retransmitted_ranges.clone();
+        }
+        Self {
+            prior_cwnd: self.prior_cwnd,
+            prior_ssthresh: self.prior_ssthresh,
+            prior_ca: self.prior_ca,
+            prior_max_flight_size: self.prior_max_flight_size,
+            pipe_prev: self.pipe_prev,
+            cubic: self.cubic.clone(),
+            undo_start: self.undo_start,
+            undo_marker: self.undo_marker,
+            undo_expire: self.undo_expire,
+            undo_retrans: self.undo_retrans,
+            undo_eligible: self.undo_eligible,
+            ecn_seen_in_recovery: self.ecn_seen_in_recovery,
+            dsack_aborted: self.dsack_aborted,
+            ranges_truncated: self.ranges_truncated,
+            from_rto: self.from_rto,
+            has_episode_retrans: self.has_episode_retrans,
+            retransmitted_ranges,
+            pre_rto_sacked: self.pre_rto_sacked.clone(),
+        }
+    }
+}
+
+impl PartialEq for CongestionUndo {
+    fn eq(&self, other: &Self) -> bool {
+        self.prior_cwnd == other.prior_cwnd
+            && self.prior_ssthresh == other.prior_ssthresh
+            && self.prior_ca == other.prior_ca
+            && self.prior_max_flight_size == other.prior_max_flight_size
+            && self.pipe_prev == other.pipe_prev
+            && self.cubic.as_ref().map(Cubic::w_max) == other.cubic.as_ref().map(Cubic::w_max)
+            && self.undo_start == other.undo_start
+            && self.undo_marker == other.undo_marker
+            && self.undo_expire == other.undo_expire
+            && self.undo_retrans == other.undo_retrans
+            && self.undo_eligible == other.undo_eligible
+            && self.ecn_seen_in_recovery == other.ecn_seen_in_recovery
+            && self.dsack_aborted == other.dsack_aborted
+            && self.ranges_truncated == other.ranges_truncated
+            && self.from_rto == other.from_rto
+            && self.has_episode_retrans == other.has_episode_retrans
+            && self.retransmitted_ranges == other.retransmitted_ranges
+            && self.pre_rto_sacked == other.pre_rto_sacked
+    }
+}
+
+impl Eq for CongestionUndo {}
+
+impl core::hash::Hash for CongestionUndo {
+    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+        self.prior_cwnd.hash(state);
+        self.prior_ssthresh.hash(state);
+        self.prior_ca.hash(state);
+        self.prior_max_flight_size.hash(state);
+        self.pipe_prev.hash(state);
+        self.cubic.as_ref().map(Cubic::w_max).hash(state);
+        self.undo_start.0.hash(state);
+        self.undo_marker.0.hash(state);
+        self.undo_expire.0.hash(state);
+        self.undo_retrans.hash(state);
+        self.undo_eligible.hash(state);
+        self.ecn_seen_in_recovery.hash(state);
+        self.dsack_aborted.hash(state);
+        self.ranges_truncated.hash(state);
+        self.from_rto.hash(state);
+        self.has_episode_retrans.hash(state);
+        self.retransmitted_ranges.hash(state);
+        self.pre_rto_sacked.len().hash(state);
+        for &(l, r) in &self.pre_rto_sacked {
+            l.0.hash(state);
+            r.0.hash(state);
+        }
+    }
+}
+
+const MAX_UNDO_RANGES: usize = 64;
+const MAX_TLP_UNDO_RANGES: usize = 4;
+const MAX_PRIOR_RETRANS_RANGES: usize = 8;
+
+#[inline]
+fn push_merged_range(
+    buf: &mut [RetransmittedRange],
+    len: &mut usize,
+    cap: usize,
+    item: RetransmittedRange,
+) -> bool {
+    if !item.end.after(item.start) {
+        return true;
+    }
+    if *len > 0 {
+        let last = &mut buf[*len - 1];
+        if last.end == item.start && last.count == item.count && last.dsacked == item.dsacked {
+            last.end = item.end;
+            return true;
+        }
+    }
+    if *len >= cap {
+        return false;
+    }
+    buf[*len] = item;
+    *len += 1;
+    true
+}
+
+/// Shared RFC 3708 exact byte-interval D-SACK matcher for both active recovery
+/// windows (`CongestionUndo`) and out-of-recovery TLP retransmits (`TlpUndoRange`).
+fn apply_dsack_to_ranges(
+    ranges: &[RetransmittedRange],
+    left: Seq,
+    right: Seq,
+    next: &mut [RetransmittedRange],
+    cap: usize,
+    prior: Option<(&PriorRetransHistory, Seq)>,
+) -> (DsackCheck, usize, bool) {
+    if !right.after(left) {
+        return (DsackCheck::NeverRetransmitted, 0, false);
+    }
+    let mut next_len = 0usize;
+    let mut matched_any = false;
+    let mut multi = false;
+    let mut newly_confirmed = false;
+    let mut already_dsacked = false;
+    let mut covered_bytes = 0u32;
+    let mut overflowed = false;
+
+    for &r in ranges {
+        if r.end.after(left) && right.after(r.start) {
+            matched_any = true;
+            let ov_start = if left.after(r.start) { left } else { r.start };
+            let ov_end = if r.end.after(right) { right } else { r.end };
+            covered_bytes = covered_bytes.saturating_add(ov_end.distance_from(ov_start));
+            if r.count > 1 {
+                multi = true;
+                overflowed |= !push_merged_range(next, &mut next_len, cap, r);
+            } else if r.dsacked {
+                already_dsacked = true;
+                overflowed |= !push_merged_range(next, &mut next_len, cap, r);
+            } else {
+                newly_confirmed = true;
+                if ov_start.after(r.start) {
+                    overflowed |= !push_merged_range(
+                        next,
+                        &mut next_len,
+                        cap,
+                        RetransmittedRange {
+                            start: r.start,
+                            end: ov_start,
+                            count: 1,
+                            dsacked: false,
+                        },
+                    );
+                }
+                overflowed |= !push_merged_range(
+                    next,
+                    &mut next_len,
+                    cap,
+                    RetransmittedRange {
+                        start: ov_start,
+                        end: ov_end,
+                        count: 1,
+                        dsacked: true,
+                    },
+                );
+                if r.end.after(ov_end) {
+                    overflowed |= !push_merged_range(
+                        next,
+                        &mut next_len,
+                        cap,
+                        RetransmittedRange {
+                            start: ov_end,
+                            end: r.end,
+                            count: 1,
+                            dsacked: false,
+                        },
+                    );
+                }
+            }
+        } else {
+            overflowed |= !push_merged_range(next, &mut next_len, cap, r);
+        }
+    }
+    if !matched_any {
+        return (DsackCheck::NeverRetransmitted, 0, false);
+    }
+    if covered_bytes < right.distance_from(left)
+        && !prior.is_some_and(|(p, snd_una)| p.covers_with_ranges(left, right, snd_una, None, ranges))
+    {
+        return (DsackCheck::NeverRetransmitted, 0, false);
+    }
+    if multi {
+        return (DsackCheck::RetransmittedMultiple, 0, false);
+    }
+    if !newly_confirmed {
+        return (DsackCheck::AlreadyMatched, 0, false);
+    }
+    let _ = already_dsacked;
+    (DsackCheck::Matched, next_len, overflowed)
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct CompactTlpSubRange {
+    start: Seq,
+    len_and_dsacked: u32,
+}
+
+impl core::hash::Hash for CompactTlpSubRange {
+    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+        self.start.0.hash(state);
+        self.len_and_dsacked.hash(state);
+    }
+}
+
+impl CompactTlpSubRange {
+    const EMPTY: Self = Self { start: Seq(0), len_and_dsacked: 0 };
+    const DSACKED_BIT: u32 = 1u32 << 31;
+    const LEN_MASK: u32 = !Self::DSACKED_BIT;
+
+    #[inline]
+    fn from_range(r: RetransmittedRange) -> Self {
+        let len = r.end.distance_from(r.start) & Self::LEN_MASK;
+        Self {
+            start: r.start,
+            len_and_dsacked: len | if r.dsacked { Self::DSACKED_BIT } else { 0 },
+        }
+    }
+
+    #[inline]
+    fn to_range(self) -> RetransmittedRange {
+        let len = self.len_and_dsacked & Self::LEN_MASK;
+        RetransmittedRange {
+            start: self.start,
+            end: self.start.wrapping_add(len),
+            count: 1,
+            dsacked: (self.len_and_dsacked & Self::DSACKED_BIT) != 0,
+        }
+    }
+
+    #[inline]
+    fn end(self) -> Seq {
+        self.start.wrapping_add(self.len_and_dsacked & Self::LEN_MASK)
+    }
+
+    #[inline]
+    fn dsacked(self) -> bool {
+        (self.len_and_dsacked & Self::DSACKED_BIT) != 0
+    }
+}
+
+/// Exact byte-interval tracker for an out-of-recovery TLP retransmission so
+/// partial D-SACK overlap splits the interval instead of marking the full
+/// segment confirmed duplicate before recovery begins.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub(crate) struct TlpUndoRange {
+    ranges: [CompactTlpSubRange; MAX_TLP_UNDO_RANGES],
+    len: core::num::NonZeroU8,
+    pub(crate) truncated: bool,
+    pub(crate) seeded: bool,
+}
+
+impl TlpUndoRange {
+    pub(crate) fn new(start: Seq, end: Seq) -> Self {
+        let mut ranges = [CompactTlpSubRange::EMPTY; MAX_TLP_UNDO_RANGES];
+        ranges[0] = CompactTlpSubRange::from_range(RetransmittedRange {
+            start,
+            end,
+            count: 1,
+            dsacked: false,
+        });
+        Self {
+            ranges,
+            len: core::num::NonZeroU8::new(1).unwrap(),
+            truncated: false,
+            seeded: false,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn start(&self) -> Seq {
+        self.ranges[0].start
+    }
+
+    #[inline]
+    pub(crate) fn end(&self) -> Seq {
+        self.ranges[usize::from(self.len.get()) - 1].end()
+    }
+
+    pub(crate) fn extend_contiguous(&mut self, seq: Seq, end: Seq) -> bool {
+        if self.end() == seq
+            && !self.truncated
+            && !self.seeded
+            && self.len.get() == 1
+            && !self.ranges[0].dsacked()
+        {
+            self.ranges[0] = CompactTlpSubRange::from_range(RetransmittedRange {
+                start: self.ranges[0].start,
+                end,
+                count: 1,
+                dsacked: false,
+            });
+            true
+        } else {
+            false
+        }
+    }
+
+    #[inline]
+    pub(crate) fn ranges(&self) -> ([RetransmittedRange; MAX_TLP_UNDO_RANGES], usize) {
+        let len = usize::from(self.len.get());
+        let mut out = [EMPTY_RETRANS_RANGE; MAX_TLP_UNDO_RANGES];
+        for (dst, &src) in out[..len].iter_mut().zip(&self.ranges[..len]) {
+            *dst = src.to_range();
+        }
+        (out, len)
+    }
+
+    #[inline]
+    pub(crate) fn overlaps(&self, left: Seq, right: Seq) -> bool {
+        self.end().after(left) && right.after(self.start())
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn fully_dsacked(&self) -> bool {
+        !self.truncated
+            && self.ranges[..usize::from(self.len.get())]
+                .iter()
+                .all(|r| r.dsacked())
+    }
+
+    pub(crate) fn process_dsack_with_prior(
+        &mut self,
+        left: Seq,
+        right: Seq,
+        snd_una: Seq,
+        prior: &PriorRetransHistory,
+    ) -> DsackCheck {
+        if !right.after(left) {
+            return DsackCheck::NeverRetransmitted;
+        }
+        if self.truncated {
+            return if prior.covers_with_ranges(left, right, snd_una, Some((self.start(), self.end())), &[]) {
+                DsackCheck::Matched
+            } else {
+                DsackCheck::NeverRetransmitted
+            };
+        }
+        let (cur, cur_len) = self.ranges();
+        let mut next = [EMPTY_RETRANS_RANGE; MAX_TLP_UNDO_RANGES];
+        let (res, next_len, overflowed) = apply_dsack_to_ranges(
+            &cur[..cur_len],
+            left,
+            right,
+            &mut next,
+            MAX_TLP_UNDO_RANGES,
+            Some((prior, snd_una)),
+        );
+        if res == DsackCheck::Matched {
+            if overflowed || next_len == 0 {
+                self.truncated = true;
+            } else {
+                for (dst, &src) in self.ranges[..next_len].iter_mut().zip(&next[..next_len]) {
+                    *dst = CompactTlpSubRange::from_range(src);
+                }
+                self.len = core::num::NonZeroU8::new(next_len as u8).unwrap();
+            }
+        }
+        res
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct PriorPiece {
+    start: Seq,
+    end: Seq,
+    count: u8,
+}
+
+impl PriorPiece {
+    const EMPTY: Self = Self { start: Seq(0), end: Seq(0), count: 0 };
+}
+
+/// Exact non-bridging archive of retransmitted sequence intervals with per-byte
+/// retransmit counts. Packs a 2-bit saturating count (`1..=4`, exact for RFC 3708
+/// Rule A.2 `count == 1` vs Rule A.3 `count > 1`) into the unused top 2 bits of
+/// each niche-optimized `(Seq, NonZeroU32)` entry (8 bytes each, zero struct growth).
+/// Splits cleanly on partial overlaps so no count is ever downgraded, and coalesces
+/// ONLY directly contiguous intervals with identical counts so un-retransmitted
+/// gap bytes never falsely match.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct PriorRetransHistory {
+    ranges: [Option<(Seq, core::num::NonZeroU32)>; MAX_PRIOR_RETRANS_RANGES],
+    truncated_span: Option<(Seq, core::num::NonZeroU32)>,
+    next_evict: u8,
+    truncated: bool,
+}
+
+impl core::hash::Hash for PriorRetransHistory {
+    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+        for slot in self.ranges {
+            slot.map(|(s, len)| (s.0, len)).hash(state);
+        }
+        self.truncated_span.map(|(s, len)| (s.0, len)).hash(state);
+        self.next_evict.hash(state);
+        self.truncated.hash(state);
+    }
+}
+
+impl PriorRetransHistory {
+    const LEN_MASK: u32 = (1u32 << 30) - 1;
+    const COUNT_SHIFT: u32 = 30;
+    const MAX_STORED_COUNT: u8 = 4;
+
+    #[inline]
+    fn encode(start: Seq, end: Seq) -> Option<(Seq, core::num::NonZeroU32)> {
+        if !end.after(start) {
+            return None;
+        }
+        let len = end.distance_from(start);
+        (len < (1u32 << 30))
+            .then(|| core::num::NonZeroU32::new(len).map(|nz| (start, nz)))
+            .flatten()
+    }
+
+    #[inline]
+    fn decode((start, len): (Seq, core::num::NonZeroU32)) -> (Seq, Seq) {
+        (start, start.wrapping_add(len.get()))
+    }
+
+    #[inline]
+    fn encode_entry(start: Seq, end: Seq, count: u8) -> Option<(Seq, core::num::NonZeroU32)> {
+        if !end.after(start) || count == 0 {
+            return None;
+        }
+        let len = end.distance_from(start);
+        if len == 0 || len > Self::LEN_MASK {
+            return None;
+        }
+        let tag = u32::from(count.min(Self::MAX_STORED_COUNT) - 1);
+        core::num::NonZeroU32::new(len | (tag << Self::COUNT_SHIFT)).map(|nz| (start, nz))
+    }
+
+    #[inline]
+    fn decode_entry((start, packed): (Seq, core::num::NonZeroU32)) -> (Seq, Seq, u8) {
+        let raw = packed.get();
+        let len = raw & Self::LEN_MASK;
+        let count = ((raw >> Self::COUNT_SHIFT) as u8) + 1;
+        (start, start.wrapping_add(len), count)
+    }
+
+    pub(crate) fn record_range(&mut self, start: Seq, end: Seq) {
+        self.record_range_with_count(start, end, 1);
+    }
+
+    pub(crate) fn record_range_with_count(&mut self, start: Seq, end: Seq, add_count: u8) {
+        if !end.after(start) || end.distance_from(start) >= (1u32 << 30) || add_count == 0 {
+            return;
+        }
+        let add_count = add_count.min(Self::MAX_STORED_COUNT);
+        // Extract all existing entries that strictly overlap `[start, end)` within 1 GiB.
+        let mut ov = [PriorPiece::EMPTY; MAX_PRIOR_RETRANS_RANGES];
+        let mut ov_len = 0usize;
+        for slot in &mut self.ranges {
+            if let Some(entry) = *slot {
+                let (os, oe, cnt) = Self::decode_entry(entry);
+                let near = start.distance_from(os) < (1u32 << 30)
+                    || os.distance_from(start) < (1u32 << 30);
+                if near && oe.after(start) && end.after(os) {
+                    ov[ov_len] = PriorPiece { start: os, end: oe, count: cnt };
+                    ov_len += 1;
+                    *slot = None;
+                }
+            }
+        }
+        // Because stored entries are pairwise disjoint, at most one overlapping entry
+        // starts strictly before `start`; all others satisfy `start <= os < end`.
+        let key = |e: PriorPiece| -> u32 {
+            if start.after(e.start) {
+                0
+            } else {
+                e.start.distance_from(start).wrapping_add(1)
+            }
+        };
+        for i in 1..ov_len {
+            let item = ov[i];
+            let k = key(item);
+            let mut j = i;
+            while j > 0 && key(ov[j - 1]) > k {
+                ov[j] = ov[j - 1];
+                j -= 1;
+            }
+            ov[j] = item;
+        }
+        let mut pieces = [PriorPiece::EMPTY; 2 * MAX_PRIOR_RETRANS_RANGES + 4];
+        let mut pieces_len = 0usize;
+        let mut push_piece = |ps: Seq, pe: Seq, cnt: u8| {
+            let cnt = cnt.min(Self::MAX_STORED_COUNT);
+            if !pe.after(ps) || cnt == 0 {
+                return;
+            }
+            if pieces_len > 0 {
+                let last = &mut pieces[pieces_len - 1];
+                if last.end == ps
+                    && last.count == cnt
+                    && pe.distance_from(last.start) < (1u32 << 30)
+                {
+                    last.end = pe;
+                    return;
+                }
+            }
+            pieces[pieces_len] = PriorPiece { start: ps, end: pe, count: cnt };
+            pieces_len += 1;
+        };
+        let mut cur = start;
+        for &e in &ov[..ov_len] {
+            if cur.after(e.start) {
+                push_piece(e.start, cur, e.count);
+            }
+            if e.start.after(cur) {
+                push_piece(cur, e.start, add_count);
+            }
+            let ov_s = if cur.after(e.start) { cur } else { e.start };
+            let ov_e = if e.end.after(end) { end } else { e.end };
+            push_piece(ov_s, ov_e, e.count.saturating_add(add_count));
+            if e.end.after(end) {
+                push_piece(end, e.end, e.count);
+            }
+            cur = ov_e;
+        }
+        if end.after(cur) {
+            push_piece(cur, end, add_count);
+        }
+        for &piece in &pieces[..pieces_len] {
+            let (mut ps, mut pe, cnt) = (piece.start, piece.end, piece.count);
+            // Coalesce ONLY directly contiguous intervals with identical counts.
+            loop {
+                let mut merged = false;
+                for slot in &mut self.ranges {
+                    if let Some(existing) = *slot {
+                        let (os, oe, ocnt) = Self::decode_entry(existing);
+                        if ocnt == cnt && (oe == ps || pe == os) {
+                            let ns = if oe == ps { os } else { ps };
+                            let ne = if pe == os { oe } else { pe };
+                            if ne.after(ns) && ne.distance_from(ns) < (1u32 << 30) {
+                                ps = ns;
+                                pe = ne;
+                                *slot = None;
+                                merged = true;
+                            }
+                        }
+                    }
+                }
+                if !merged {
+                    break;
+                }
+            }
+            let Some(encoded) = Self::encode_entry(ps, pe, cnt) else {
+                continue;
+            };
+            if let Some(slot) = self.ranges.iter_mut().find(|s| s.is_none()) {
+                *slot = Some(encoded);
+            } else {
+                let idx = usize::from(self.next_evict) % MAX_PRIOR_RETRANS_RANGES;
+                if let Some(evicted) = self.ranges[idx] {
+                    let (ev_s, ev_e, _) = Self::decode_entry(evicted);
+                    self.record_truncated_span(ev_s, ev_e);
+                }
+                self.ranges[idx] = Some(encoded);
+                self.next_evict = self.next_evict.wrapping_add(1);
+            }
+        }
+    }
+
+    pub(crate) fn record_truncated_span(&mut self, start: Seq, end: Seq) {
+        if !end.after(start) {
+            return;
+        }
+        self.truncated = true;
+        let next = match self.truncated_span.map(Self::decode) {
+            Some((old_s, old_e)) => {
+                let ns = if old_s.after(start) { start } else { old_s };
+                let ne = if end.after(old_e) { end } else { old_e };
+                Self::encode(ns, ne).or_else(|| Self::encode(start, end))
+            }
+            None => Self::encode(start, end),
+        };
+        if next.is_some() {
+            self.truncated_span = next;
+        }
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn is_truncated(&self) -> bool {
+        self.truncated
+    }
+
+    pub(crate) fn record_undo(&mut self, undo: &CongestionUndo) {
+        if undo.ranges_truncated {
+            self.record_truncated_span(undo.undo_start, undo.undo_expire);
+        } else {
+            for r in undo.retransmitted_ranges() {
+                self.record_range_with_count(r.start, r.end, r.count);
+            }
+        }
+    }
+
+    #[inline]
+    fn near_una(s: Seq, snd_una: Seq) -> bool {
+        snd_una.distance_from(s) < (1u32 << 30) || s.distance_from(snd_una) < (1u32 << 30)
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        !self.truncated && self.ranges.iter().all(Option::is_none)
+    }
+
+    /// Prune archived intervals that have aged out of the +/- 1 GiB neighborhood
+    /// of `snd_una` so they cannot survive a 32-bit sequence wraparound and
+    /// falsely match brand-new sequence space.
+    pub(crate) fn prune(&mut self, snd_una: Seq, crossed: bool) {
+        if crossed {
+            *self = Self::default();
+            return;
+        }
+        for slot in &mut self.ranges {
+            if let Some(entry) = *slot {
+                let (s, e, _) = Self::decode_entry(entry);
+                if !e.after(s)
+                    || e.distance_from(s) >= (1u32 << 30)
+                    || !Self::near_una(s, snd_una)
+                    || !Self::near_una(e, snd_una)
+                {
+                    *slot = None;
+                }
+            }
+        }
+        if self.truncated {
+            match self.truncated_span.map(Self::decode) {
+                Some((s, e))
+                    if e.after(s)
+                        && e.distance_from(s) < (1u32 << 30)
+                        && Self::near_una(e, snd_una) =>
+                {
+                    if !Self::near_una(s, snd_una) {
+                        let floor = Seq(snd_una.0.wrapping_sub((1u32 << 30) - 1));
+                        self.truncated_span = Self::encode(floor, e);
+                        if self.truncated_span.is_none() {
+                            self.truncated = false;
+                        }
+                    }
+                }
+                _ => {
+                    self.truncated_span = None;
+                    self.truncated = false;
+                }
+            }
+        }
+    }
+
+    /// Move any still-unacked archived retransmit ranges overlapping
+    /// `[snd_una, snd_nxt)` (such as prior persist probes or unacked retransmits
+    /// committed outside an active undo tracker) into `undo` with their exact
+    /// retransmit counts while retaining any already-acknowledged prefix
+    /// (`< snd_una`) in `self` for delayed D-SACKs.
+    pub(crate) fn seed_unacked_into(
+        &mut self,
+        undo: &mut CongestionUndo,
+        snd_una: Seq,
+        snd_nxt: Seq,
+    ) {
+        if !snd_nxt.after(snd_una) {
+            return;
+        }
+        if self.is_incomplete_for(snd_una, snd_nxt, snd_una) {
+            undo.dsack_aborted = true;
+            undo.ranges_truncated = true;
+        }
+        for slot in &mut self.ranges {
+            let Some(entry) = *slot else { continue };
+            let (s, e, count) = Self::decode_entry(entry);
+            if !e.after(s)
+                || e.distance_from(s) >= (1u32 << 30)
+                || !Self::near_una(s, snd_una)
+                || !Self::near_una(e, snd_una)
+            {
+                continue;
+            }
+            if !e.after(snd_una) || !snd_nxt.after(s) {
+                continue;
+            }
+            let ov_start = if snd_una.after(s) { snd_una } else { s };
+            let ov_end = if e.after(snd_nxt) { snd_nxt } else { e };
+            *slot = if ov_start.after(s) {
+                Self::encode_entry(s, ov_start, count)
+            } else {
+                None
+            };
+            undo.seed_prior_retransmit(ov_start, ov_end, count, snd_nxt);
+        }
+    }
+
+    /// Returns `true` only if EVERY byte in `[left, right)` is covered by actual
+    /// retained prior/recent/TLP retransmitted intervals without bridging discontiguous gaps.
+    pub(crate) fn covers_with_extra(
+        &self,
+        left: Seq,
+        right: Seq,
+        snd_una: Seq,
+        extra: Option<(Seq, Seq)>,
+    ) -> bool {
+        self.covers_with_ranges(left, right, snd_una, extra, &[])
+    }
+
+    /// Returns `true` only if EVERY byte in `[left, right)` is covered by the
+    /// union of retained prior/recent/TLP intervals and `live` undo ranges
+    /// without bridging discontiguous gaps.
+    pub(crate) fn covers_with_ranges(
+        &self,
+        left: Seq,
+        right: Seq,
+        snd_una: Seq,
+        extra: Option<(Seq, Seq)>,
+        live: &[RetransmittedRange],
+    ) -> bool {
+        if !right.after(left) {
+            return false;
+        }
+        let mut cur = left;
+        while right.after(cur) {
+            let mut best: Option<Seq> = None;
+            let mut consider = |s: Seq, e: Seq| {
+                if e.after(s)
+                    && e.distance_from(s) < (1u32 << 30)
+                    && Self::near_una(s, snd_una)
+                    && Self::near_una(e, snd_una)
+                    && cur.at_or_after(s)
+                    && e.after(cur)
+                    && best.is_none_or(|b| e.after(b))
+                {
+                    best = Some(e);
+                }
+            };
+            for &entry in self.ranges.iter().flatten() {
+                let (s, e, _) = Self::decode_entry(entry);
+                consider(s, e);
+            }
+            if let Some((s, e)) = extra {
+                consider(s, e);
+            }
+            for &r in live {
+                consider(r.start, r.end);
+            }
+            let Some(next_cur) = best else {
+                return false;
+            };
+            cur = next_cur;
+        }
+        true
+    }
+
+    /// Returns `true` when archive history is incomplete (due to >64 active-window
+    /// truncation or 8-slot archive eviction) across a span overlapping `[left, right)`.
+    /// Callers must conservatively skip undo rather than permanently disabling RFC 3708
+    /// via Rule A.4 when an unmatched D-SACK falls in an incomplete archive span.
+    pub(crate) fn is_incomplete_for(&self, left: Seq, right: Seq, snd_una: Seq) -> bool {
+        if !self.truncated || !right.after(left) {
+            return false;
+        }
+        match self.truncated_span.map(Self::decode) {
+            Some((s, e)) => {
+                e.after(s)
+                    && e.distance_from(s) < (1u32 << 30)
+                    && Self::near_una(s, snd_una)
+                    && Self::near_una(e, snd_una)
+                    && e.after(left)
+                    && right.after(s)
+            }
+            None => true,
+        }
+    }
+}
+
+impl CongestionUndo {
+    #[inline]
+    pub(crate) fn retransmitted_ranges(&self) -> &[RetransmittedRange] {
+        &self.retransmitted_ranges
+    }
+
+    #[inline]
+    pub(crate) fn has_retransmitted_ranges(&self) -> bool {
+        !self.retransmitted_ranges.is_empty()
+    }
+
+    #[inline]
+    pub(crate) fn has_unacked_retrans(&self, snd_una: Seq) -> bool {
+        if self.ranges_truncated {
+            self.undo_expire.after(snd_una)
+        } else {
+            self.retransmitted_ranges.iter().any(|r| r.end.after(snd_una))
+        }
+    }
+
+    /// End undo eligibility for the current recovery window while retaining exact
+    /// per-range retransmit counts for any bytes still unacknowledged past `snd_una`.
+    /// Returns `true` if still-unacked retransmitted ranges remain and should stay
+    /// tracked until `snd_una` acknowledges them; returns `false` once all ranges
+    /// have been archived into `prior` and the heap snapshot can be dropped.
+    pub(crate) fn retire_to_unacked_tracking(
+        &mut self,
+        snd_una: Seq,
+        prior: &mut PriorRetransHistory,
+    ) -> bool {
+        self.undo_eligible = false;
+        self.has_episode_retrans = false;
+        self.dsack_aborted = true;
+        self.cubic = None;
+        self.pre_rto_sacked = Vec::new();
+        if self.ranges_truncated {
+            if self.undo_expire.after(snd_una) {
+                if snd_una.after(self.undo_start) {
+                    prior.record_truncated_span(self.undo_start, snd_una);
+                    self.undo_start = snd_una;
+                }
+                self.undo_marker = snd_una;
+                return true;
+            }
+            prior.record_truncated_span(self.undo_start, self.undo_expire);
+            self.retransmitted_ranges.clear();
+            self.undo_retrans = 0;
+            return false;
+        }
+
+        let mut write = 0usize;
+        for read in 0..self.retransmitted_ranges.len() {
+            let mut r = self.retransmitted_ranges[read];
+            if !r.end.after(snd_una) {
+                prior.record_range_with_count(r.start, r.end, r.count);
+                continue;
+            }
+            if snd_una.after(r.start) {
+                prior.record_range_with_count(r.start, snd_una, r.count);
+                r.start = snd_una;
+            }
+            self.retransmitted_ranges[write] = r;
+            write += 1;
+        }
+        self.retransmitted_ranges.truncate(write);
+        if self.retransmitted_ranges.is_empty() {
+            self.undo_retrans = 0;
+            return false;
+        }
+        self.undo_start = self.retransmitted_ranges[0].start;
+        self.undo_marker = snd_una;
+        self.undo_expire = self.retransmitted_ranges[write - 1].end;
+        self.undo_retrans = self
+            .retransmitted_ranges
+            .iter()
+            .filter(|r| !r.dsacked)
+            .count() as u32;
+        true
+    }
+
+    /// Returns `true` if `[start, end)` contains at least one byte that was NOT
+    /// already covered by the pre-RTO SACK scoreboard snapshot (RFC 5682 §3.1).
+    pub(crate) fn has_uncovered_by_pre_rto(&self, start: Seq, end: Seq) -> bool {
+        if !end.after(start) {
+            return false;
+        }
+        let mut cur = start;
+        for &(sl, sr) in &self.pre_rto_sacked {
+            if !sr.after(cur) {
+                continue;
+            }
+            if sl.after(cur) {
+                return true;
+            }
+            cur = sr;
+            if !end.after(cur) {
+                return false;
+            }
+        }
+        end.after(cur)
+    }
+
+    /// Inherit retransmitted-range history from a prior `CongestionUndo` across
+    /// recovery boundaries:
+    /// - If `prev.undo_marker > snd_una` (same recovery window escalated, e.g.,
+    ///   fast recovery -> RTO), inherit the full active window and its flags.
+    /// - Otherwise (`snd_una >= prev.undo_marker`), archive acknowledged ranges
+    ///   strictly below `snd_una` into `prior`, and inherit every unacked range
+    ///   extending past `snd_una` (including data newly sent and retransmitted
+    ///   beyond `prev.undo_marker`) so RFC 3708 Rule A.3 never loses repeat counts.
+    pub(crate) fn inherit_from_previous(
+        &mut self,
+        prev: &Self,
+        snd_una: Seq,
+        prior: &mut PriorRetransHistory,
+    ) {
+        if prev.undo_eligible && prev.undo_marker.after(snd_una) {
+            // Same recovery window escalated (e.g., fast recovery -> RTO):
+            // preserve the original pre-fast-recovery congestion snapshot so a
+            // subsequent undo restores pre-recovery state instead of the
+            // already-halved post-fast-recovery state.
+            self.prior_cwnd = prev.prior_cwnd;
+            self.prior_ssthresh = prev.prior_ssthresh;
+            self.prior_ca = prev.prior_ca;
+            self.prior_max_flight_size = prev.prior_max_flight_size;
+            self.pipe_prev = prev.pipe_prev;
+            self.cubic = prev.cubic.clone();
+            if self.undo_start.after(prev.undo_start) {
+                self.undo_start = prev.undo_start;
+            }
+            if prev.undo_marker.after(self.undo_marker) {
+                self.undo_marker = prev.undo_marker;
+            }
+            if prev.undo_expire.after(self.undo_expire) {
+                self.undo_expire = prev.undo_expire;
+            }
+            self.ecn_seen_in_recovery |= prev.ecn_seen_in_recovery;
+            self.dsack_aborted |= prev.dsack_aborted;
+            self.ranges_truncated |= prev.ranges_truncated;
+            if prev.retransmitted_ranges.len() > self.retransmitted_ranges.capacity() {
+                self.dsack_aborted = true;
+                self.ranges_truncated = true;
+                return;
+            }
+            self.retransmitted_ranges.clear();
+            self.retransmitted_ranges
+                .extend_from_slice(&prev.retransmitted_ranges);
+            self.undo_retrans = self
+                .retransmitted_ranges
+                .iter()
+                .filter(|r| !r.dsacked)
+                .count() as u32;
+            return;
+        }
+
+        if prev.ranges_truncated {
+            if prev.undo_expire.after(snd_una) {
+                if snd_una.after(prev.undo_start) {
+                    prior.record_truncated_span(prev.undo_start, snd_una);
+                }
+                if prev.undo_expire.after(self.undo_expire) {
+                    self.undo_expire = prev.undo_expire;
+                }
+                self.dsack_aborted = true;
+                self.ranges_truncated = true;
+            } else {
+                prior.record_truncated_span(prev.undo_start, prev.undo_expire);
+            }
+            return;
+        }
+
+        let cap = self.retransmitted_ranges.capacity().min(MAX_UNDO_RANGES);
+        for &r in &prev.retransmitted_ranges {
+            if !r.end.after(snd_una) {
+                prior.record_range_with_count(r.start, r.end, r.count);
+                continue;
+            }
+            let start = if snd_una.after(r.start) {
+                prior.record_range_with_count(r.start, snd_una, r.count);
+                snd_una
+            } else {
+                r.start
+            };
+            if self.retransmitted_ranges.len() >= cap {
+                self.dsack_aborted = true;
+                self.ranges_truncated = true;
+                prior.record_range_with_count(start, r.end, r.count);
+                continue;
+            }
+            if r.end.after(self.undo_expire) {
+                self.undo_expire = r.end;
+            }
+            self.retransmitted_ranges.push(RetransmittedRange {
+                start,
+                end: r.end,
+                count: r.count,
+                dsacked: r.dsacked,
+            });
+        }
+        self.undo_retrans = self
+            .retransmitted_ranges
+            .iter()
+            .filter(|r| !r.dsacked)
+            .count() as u32;
+    }
+
+    fn insert_range(&mut self, start: Seq, end: Seq, add_count: u8, init_dsacked: bool) {
+        let cap = self.retransmitted_ranges.capacity().min(MAX_UNDO_RANGES);
+        if cap == 0 || add_count == 0 {
+            self.dsack_aborted = true;
+            self.ranges_truncated = true;
+            return;
+        }
+        let mut next = [EMPTY_RETRANS_RANGE; MAX_UNDO_RANGES];
+        let mut next_len = 0usize;
+        let mut cur = start;
+        for &r in &self.retransmitted_ranges {
+            if !r.end.after(cur) {
+                if !push_merged_range(&mut next, &mut next_len, cap, r) {
+                    self.dsack_aborted = true;
+                    self.ranges_truncated = true;
+                    return;
+                }
+            } else if !end.after(r.start) {
+                if end.after(cur) {
+                    if !push_merged_range(
+                        &mut next,
+                        &mut next_len,
+                        cap,
+                        RetransmittedRange {
+                            start: cur,
+                            end,
+                            count: add_count,
+                            dsacked: init_dsacked,
+                        },
+                    ) {
+                        self.dsack_aborted = true;
+                        self.ranges_truncated = true;
+                        return;
+                    }
+                    cur = end;
+                }
+                if !push_merged_range(&mut next, &mut next_len, cap, r) {
+                    self.dsack_aborted = true;
+                    self.ranges_truncated = true;
+                    return;
+                }
+            } else {
+                if r.start.after(cur)
+                    && !push_merged_range(
+                        &mut next,
+                        &mut next_len,
+                        cap,
+                        RetransmittedRange {
+                            start: cur,
+                            end: r.start,
+                            count: add_count,
+                            dsacked: init_dsacked,
+                        },
+                    )
+                {
+                    self.dsack_aborted = true;
+                    self.ranges_truncated = true;
+                    return;
+                }
+                if cur.after(r.start)
+                    && !push_merged_range(
+                        &mut next,
+                        &mut next_len,
+                        cap,
+                        RetransmittedRange {
+                            start: r.start,
+                            end: cur,
+                            count: r.count,
+                            dsacked: r.dsacked,
+                        },
+                    )
+                {
+                    self.dsack_aborted = true;
+                    self.ranges_truncated = true;
+                    return;
+                }
+                let ov_start = if cur.after(r.start) { cur } else { r.start };
+                let ov_end = if r.end.after(end) { end } else { r.end };
+                if !push_merged_range(
+                    &mut next,
+                    &mut next_len,
+                    cap,
+                    RetransmittedRange {
+                        start: ov_start,
+                        end: ov_end,
+                        count: r.count.saturating_add(add_count),
+                        dsacked: false,
+                    },
+                ) {
+                    self.dsack_aborted = true;
+                    self.ranges_truncated = true;
+                    return;
+                }
+                if r.end.after(end)
+                    && !push_merged_range(
+                        &mut next,
+                        &mut next_len,
+                        cap,
+                        RetransmittedRange {
+                            start: end,
+                            end: r.end,
+                            count: r.count,
+                            dsacked: r.dsacked,
+                        },
+                    )
+                {
+                    self.dsack_aborted = true;
+                    self.ranges_truncated = true;
+                    return;
+                }
+                cur = ov_end;
+            }
+        }
+        if end.after(cur)
+            && !push_merged_range(
+                &mut next,
+                &mut next_len,
+                cap,
+                RetransmittedRange {
+                    start: cur,
+                    end,
+                    count: add_count,
+                    dsacked: init_dsacked,
+                },
+            )
+        {
+            self.dsack_aborted = true;
+            self.ranges_truncated = true;
+            return;
+        }
+        self.retransmitted_ranges.clear();
+        self.retransmitted_ranges.extend_from_slice(&next[..next_len]);
+        self.undo_retrans = self
+            .retransmitted_ranges
+            .iter()
+            .filter(|r| !r.dsacked)
+            .count() as u32;
+    }
+
+    pub(crate) fn seed_tlp_retransmit(&mut self, start: Seq, end: Seq, dsacked: bool, snd_nxt: Seq) {
+        if !end.after(start) {
+            return;
+        }
+        if self.undo_start.after(start) {
+            self.undo_start = start;
+        }
+        if snd_nxt.after(self.undo_expire) {
+            self.undo_expire = snd_nxt;
+        }
+        self.insert_range(start, end, 1, dsacked);
+    }
+
+    pub(crate) fn seed_prior_retransmit(
+        &mut self,
+        start: Seq,
+        end: Seq,
+        count: u8,
+        snd_nxt: Seq,
+    ) {
+        if !end.after(start) || count == 0 {
+            return;
+        }
+        if self.undo_start.after(start) {
+            self.undo_start = start;
+        }
+        if snd_nxt.after(self.undo_expire) {
+            self.undo_expire = snd_nxt;
+        }
+        self.insert_range(start, end, count, false);
+    }
+
+    pub(crate) fn record_non_episode_retransmit(&mut self, start: Seq, end: Seq, snd_nxt: Seq) {
+        self.seed_prior_retransmit(start, end, 1, snd_nxt);
+    }
+
+    pub(crate) fn record_retransmit(&mut self, start: Seq, end: Seq, snd_nxt: Seq) {
+        self.record_retransmit_with_count(start, end, 1, snd_nxt);
+    }
+
+    pub(crate) fn record_retransmit_with_count(
+        &mut self,
+        start: Seq,
+        end: Seq,
+        count: u8,
+        snd_nxt: Seq,
+    ) {
+        if !end.after(start) || count == 0 {
+            return;
+        }
+        self.has_episode_retrans = true;
+        self.seed_prior_retransmit(start, end, count, snd_nxt);
+    }
+
+    /// Evaluate a received D-SACK range against RFC 3708 §3 Rules A.2, A.3, and A.4.
+    /// Tracks exact uncovered/covered byte sub-intervals so partial D-SACK overlap
+    /// splits ranges instead of marking the entire retransmitted range duplicate.
+    #[cfg(test)]
+    pub(crate) fn process_dsack(&mut self, left: Seq, right: Seq) -> DsackCheck {
+        self.process_dsack_inner(left, right, None)
+    }
+
+    pub(crate) fn process_dsack_with_prior(
+        &mut self,
+        left: Seq,
+        right: Seq,
+        snd_una: Seq,
+        prior: &PriorRetransHistory,
+    ) -> DsackCheck {
+        self.process_dsack_inner(left, right, Some((prior, snd_una)))
+    }
+
+    fn process_dsack_inner(
+        &mut self,
+        left: Seq,
+        right: Seq,
+        prior: Option<(&PriorRetransHistory, Seq)>,
+    ) -> DsackCheck {
+        let cap = self.retransmitted_ranges.capacity().min(MAX_UNDO_RANGES);
+        let mut next = [EMPTY_RETRANS_RANGE; MAX_UNDO_RANGES];
+        let (res, next_len, overflowed) =
+            apply_dsack_to_ranges(&self.retransmitted_ranges, left, right, &mut next, cap, prior);
+        match res {
+            DsackCheck::NeverRetransmitted => DsackCheck::NeverRetransmitted,
+            DsackCheck::AlreadyMatched => DsackCheck::AlreadyMatched,
+            DsackCheck::RetransmittedMultiple => {
+                self.dsack_aborted = true;
+                DsackCheck::RetransmittedMultiple
+            }
+            DsackCheck::Matched => {
+                if overflowed {
+                    self.dsack_aborted = true;
+                    self.ranges_truncated = true;
+                    return DsackCheck::Matched;
+                }
+                self.retransmitted_ranges.clear();
+                self.retransmitted_ranges.extend_from_slice(&next[..next_len]);
+                self.undo_retrans = self
+                    .retransmitted_ranges
+                    .iter()
+                    .filter(|r| !r.dsacked)
+                    .count() as u32;
+                DsackCheck::Matched
+            }
+        }
+    }
+
+    /// RFC 3708 §3 Rule B: undo only when every retransmission byte in the window
+    /// is confirmed duplicate and neither ECN nor an abort rule fired.
+    pub(crate) fn can_undo_dsack(&self) -> bool {
+        self.undo_eligible
+            && self.has_episode_retrans
+            && !self.dsack_aborted
+            && !self.ecn_seen_in_recovery
+            && !self.retransmitted_ranges.is_empty()
+            && self.undo_retrans == 0
+            && self
+                .retransmitted_ranges
+                .iter()
+                .all(|r| r.count == 1 && r.dsacked)
+    }
+
+    /// Rescale the saved pre-recovery undo snapshot when SMSS changes while
+    /// recovery is active, mirroring `Congestion::set_mss` / `set_path_mss`
+    /// so a later F-RTO or D-SACK undo restores `ssthresh`, `cwnd`, and CUBIC
+    /// `W_max`/`W_est` at the current MSS scale rather than the stale old scale.
+    pub(crate) fn on_mss_changed(&mut self, old: u32, new: u32, path_mss: bool) {
+        let new = new.min(MAX_WINDOW);
+        if new == old {
+            return;
+        }
+        if new < old {
+            let scale = |v: u32| (u64::from(v) * u64::from(new) / u64::from(old)) as u32;
+            self.prior_cwnd = scale(self.prior_cwnd).max(new).min(MAX_WINDOW);
+            self.prior_max_flight_size = scale(self.prior_max_flight_size);
+            if self.cubic.is_some() {
+                if self.prior_ssthresh != MAX_WINDOW {
+                    self.prior_ssthresh = scale(self.prior_ssthresh)
+                        .max(new.saturating_mul(2))
+                        .min(MAX_WINDOW);
+                }
+                if self.pipe_prev != MAX_WINDOW {
+                    self.pipe_prev = scale(self.pipe_prev)
+                        .max(new.saturating_mul(2))
+                        .min(MAX_WINDOW);
+                }
+            }
+        } else if !path_mss {
+            self.prior_cwnd = self.prior_cwnd.max(new).min(MAX_WINDOW);
+            self.prior_ssthresh = self.prior_ssthresh.max(new.saturating_mul(2)).min(MAX_WINDOW);
+            self.pipe_prev = self.pipe_prev.max(new.saturating_mul(2)).min(MAX_WINDOW);
+        }
+        if let Some(cubic) = &mut self.cubic {
+            cubic.mss_changed(old, new);
+        }
+    }
+}
+
+/// Fallibly heap-allocated `CongestionUndo` (exact pointer size, niche-optimized in `Option`).
+#[derive(Clone, Debug)]
+pub(crate) struct BoxedUndo(Box<[CongestionUndo; 1]>);
+
+const _: () = {
+    assert!(core::mem::size_of::<Option<BoxedUndo>>() == core::mem::size_of::<usize>());
+};
+
+impl core::ops::Deref for BoxedUndo {
+    type Target = CongestionUndo;
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.0[0]
+    }
+}
+
+impl core::ops::DerefMut for BoxedUndo {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0[0]
+    }
+}
 
 // Hot congestion state first so established ACK/output checks avoid cold fields.
 #[derive(Clone, Debug)]
@@ -184,6 +1572,8 @@ pub(crate) struct Congestion {
     ssthresh: u32,
     mss: u32,
     acknowledged: u64,
+    max_flight_size: u32,
+    ack_growth_bytes: u32,
     algorithm: RecoveryAlgorithm,
     initial_window: InitialWindow,
     initial_ack_heuristic: bool,
@@ -191,7 +1581,11 @@ pub(crate) struct Congestion {
     fast_recovery: bool,
     sack_recovery: bool,
     timeout_retransmitted: bool,
+    abe: bool,
+    ratelimited_increase: bool,
+    rwnd_limited: bool,
     duplicate_acks: u8,
+    limited_end: Option<Seq>,
     recover: Option<Seq>,
     initial_recover: Option<Seq>,
     ecn_end: Option<Seq>,
@@ -200,8 +1594,79 @@ pub(crate) struct Congestion {
     ack_history: Option<(Seq, Seq)>,
     ecn_prr: Option<(Seq, u32)>,
     probe_response: Option<ProbeResponse>,
+    abe_ecn_pending: Option<AbePending>,
     cubic: Option<Cubic>,
     hystart: Option<HyStart>,
+}
+
+impl PartialEq for Congestion {
+    fn eq(&self, other: &Self) -> bool {
+        self.cwnd == other.cwnd
+            && self.ssthresh == other.ssthresh
+            && self.mss == other.mss
+            && self.acknowledged == other.acknowledged
+            && self.max_flight_size == other.max_flight_size
+            && self.ack_growth_bytes == other.ack_growth_bytes
+            && self.algorithm == other.algorithm
+            && self.initial_window == other.initial_window
+            && self.initial_ack_heuristic == other.initial_ack_heuristic
+            && self.congestion_avoidance == other.congestion_avoidance
+            && self.fast_recovery == other.fast_recovery
+            && self.sack_recovery == other.sack_recovery
+            && self.timeout_retransmitted == other.timeout_retransmitted
+            && self.abe == other.abe
+            && self.ratelimited_increase == other.ratelimited_increase
+            && self.rwnd_limited == other.rwnd_limited
+            && self.duplicate_acks == other.duplicate_acks
+            && self.limited_end == other.limited_end
+            && self.recover == other.recover
+            && self.initial_recover == other.initial_recover
+            && self.ecn_end == other.ecn_end
+            && self.tlp_reduction_end == other.tlp_reduction_end
+            && self.retransmitted_end == other.retransmitted_end
+            && self.ack_history == other.ack_history
+            && self.ecn_prr == other.ecn_prr
+            && self.probe_response == other.probe_response
+            && self.abe_ecn_pending == other.abe_ecn_pending
+            && self.cubic.as_ref().map(Cubic::w_max) == other.cubic.as_ref().map(Cubic::w_max)
+            && self.hystart.is_some() == other.hystart.is_some()
+    }
+}
+
+impl Eq for Congestion {}
+
+impl core::hash::Hash for Congestion {
+    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+        self.cwnd.hash(state);
+        self.ssthresh.hash(state);
+        self.mss.hash(state);
+        self.acknowledged.hash(state);
+        self.max_flight_size.hash(state);
+        self.ack_growth_bytes.hash(state);
+        self.algorithm.hash(state);
+        self.initial_window.hash(state);
+        self.initial_ack_heuristic.hash(state);
+        self.congestion_avoidance.hash(state);
+        self.fast_recovery.hash(state);
+        self.sack_recovery.hash(state);
+        self.timeout_retransmitted.hash(state);
+        self.abe.hash(state);
+        self.ratelimited_increase.hash(state);
+        self.rwnd_limited.hash(state);
+        self.duplicate_acks.hash(state);
+        self.limited_end.map(|s| s.0).hash(state);
+        self.recover.map(|s| s.0).hash(state);
+        self.initial_recover.map(|s| s.0).hash(state);
+        self.ecn_end.map(|s| s.0).hash(state);
+        self.tlp_reduction_end.map(|s| s.0).hash(state);
+        self.retransmitted_end.map(|s| s.0).hash(state);
+        self.ack_history.map(|(a, b)| (a.0, b.0)).hash(state);
+        self.ecn_prr.map(|(a, b)| (a.0, b)).hash(state);
+        self.probe_response.hash(state);
+        self.abe_ecn_pending.hash(state);
+        self.cubic.as_ref().map(Cubic::w_max).hash(state);
+        self.hystart.is_some().hash(state);
+    }
 }
 
 impl Congestion {
@@ -216,13 +1681,15 @@ impl Congestion {
     pub(crate) fn new(mss: u32, algorithm: RecoveryAlgorithm, initial_window: InitialWindow, iss: Seq) -> Self {
         assert!(mss > 0);
         let mss = mss.min(MAX_WINDOW);
+        let cwnd = initial_window.bytes(mss);
         Self {
-            algorithm, cubic: None, hystart: None, initial_window, mss, cwnd: initial_window.bytes(mss),
-            ssthresh: MAX_WINDOW, acknowledged: 0, duplicate_acks: 0, recover: None,
+            algorithm, cubic: None, hystart: None, initial_window, mss, cwnd,
+            ssthresh: MAX_WINDOW, acknowledged: 0, max_flight_size: cwnd, ack_growth_bytes: 0,
+            duplicate_acks: 0, limited_end: None, recover: None,
             initial_recover: Some(iss.wrapping_add(1)), ack_history: None, initial_ack_heuristic: true,
             congestion_avoidance: false, fast_recovery: false, sack_recovery: false, ecn_end: None,
-            ecn_prr: None, tlp_reduction_end: None, timeout_retransmitted: false, retransmitted_end: None,
-            probe_response: None,
+            ecn_prr: None, tlp_reduction_end: None, timeout_retransmitted: false, abe: false,
+            ratelimited_increase: false, rwnd_limited: false, retransmitted_end: None, probe_response: None, abe_ecn_pending: None,
         }
     }
 
@@ -255,10 +1722,161 @@ impl Congestion {
     }
     pub(crate) fn with_cubic_hystart(mut self, enabled: bool) -> Self { if !enabled { self.hystart = None; } self }
     pub(crate) fn with_cubic_fast_convergence(mut self, enabled: bool) -> Self { if let Some(c) = &mut self.cubic { c.fast_convergence = enabled; } self }
+    pub(crate) fn with_abe(mut self, enabled: bool) -> Self { self.abe = enabled; self }
+    pub(crate) fn with_ratelimited_increase(mut self, enabled: bool) -> Self { self.ratelimited_increase = enabled; self }
+    #[cfg(test)]
+    pub(crate) fn save_undo(&self, flight: u32, undo_marker: Seq, from_rto: bool) -> CongestionUndo {
+        self.build_undo(flight, undo_marker.wrapping_add(0u32.wrapping_sub(flight)), undo_marker, from_rto, true, Vec::new())
+    }
+
+    pub(crate) fn build_undo_unboxed(
+        &self,
+        flight: u32,
+        undo_start: Seq,
+        undo_marker: Seq,
+        from_rto: bool,
+        reserve_dsack: bool,
+        pre_rto_sacked: Vec<(Seq, Seq)>,
+    ) -> CongestionUndo {
+        self.build_undo(flight, undo_start, undo_marker, from_rto, reserve_dsack, pre_rto_sacked)
+    }
+
+    fn build_undo(
+        &self,
+        flight: u32,
+        undo_start: Seq,
+        undo_marker: Seq,
+        from_rto: bool,
+        reserve_dsack: bool,
+        pre_rto_sacked: Vec<(Seq, Seq)>,
+    ) -> CongestionUndo {
+        let prior_cwnd = self.unsuppressed_cwnd();
+        let mut retransmitted_ranges = Vec::new();
+        let mut dsack_aborted = false;
+        let mut ranges_truncated = false;
+        if reserve_dsack && retransmitted_ranges.try_reserve_exact(MAX_UNDO_RANGES).is_err() {
+            dsack_aborted = true;
+            ranges_truncated = true;
+        }
+        CongestionUndo {
+            prior_cwnd,
+            prior_ssthresh: self.ssthresh,
+            prior_ca: self.congestion_avoidance,
+            prior_max_flight_size: self.max_flight_size,
+            pipe_prev: flight.max(self.ssthresh),
+            cubic: self.cubic.clone(),
+            undo_start,
+            undo_marker,
+            undo_expire: undo_marker,
+            undo_retrans: 0,
+            undo_eligible: true,
+            ecn_seen_in_recovery: false,
+            dsack_aborted,
+            ranges_truncated,
+            from_rto,
+            has_episode_retrans: false,
+            retransmitted_ranges,
+            pre_rto_sacked,
+        }
+    }
+
+    pub(crate) fn save_undo_boxed(
+        &self,
+        flight: u32,
+        undo_start: Seq,
+        undo_marker: Seq,
+        from_rto: bool,
+        reserve_dsack: bool,
+        pre_rto_sacked: Vec<(Seq, Seq)>,
+    ) -> Option<BoxedUndo> {
+        let mut slot = Vec::new();
+        slot.try_reserve_exact(1).ok()?;
+        slot.push(self.build_undo(
+            flight,
+            undo_start,
+            undo_marker,
+            from_rto,
+            reserve_dsack,
+            pre_rto_sacked,
+        ));
+        let arr: Box<[CongestionUndo; 1]> = slot.into_boxed_slice().try_into().ok().unwrap();
+        Some(BoxedUndo(arr))
+    }
+
+    /// RFC 4015 §3 Step 9 congestion control undo (used by F-RTO §2/§3 and RFC 3708 D-SACK undo).
+    #[cfg(test)]
+    pub(crate) fn undo_congestion(
+        &mut self,
+        mut undo: CongestionUndo,
+        flight_after: u32,
+        bytes_acked: u32,
+        snd_una: Seq,
+        now: u64,
+        allow_zero_floor_keep: bool,
+    ) {
+        self.undo_congestion_in_place(
+            &mut undo,
+            flight_after,
+            bytes_acked,
+            snd_una,
+            now,
+            allow_zero_floor_keep,
+        );
+    }
+
+    pub(crate) fn undo_congestion_in_place(
+        &mut self,
+        undo: &mut CongestionUndo,
+        flight_after: u32,
+        bytes_acked: u32,
+        _snd_una: Seq,
+        now: u64,
+        allow_zero_floor_keep: bool,
+    ) {
+        let iw = self.initial_window();
+        let mut new_cwnd = flight_after
+            .saturating_add(bytes_acked.min(iw))
+            .max(self.mss)
+            .min(MAX_WINDOW);
+        if allow_zero_floor_keep && flight_after == 0 && bytes_acked == 0 {
+            new_cwnd = self.cwnd.max(undo.prior_cwnd.min(iw)).min(MAX_WINDOW);
+        }
+        self.cwnd = new_cwnd;
+        self.ssthresh = undo
+            .pipe_prev
+            .max(undo.prior_ssthresh)
+            .max(self.mss.saturating_mul(2))
+            .min(MAX_WINDOW);
+        self.congestion_avoidance = undo.prior_ca && self.cwnd > self.ssthresh;
+        self.max_flight_size = undo.prior_max_flight_size;
+        self.ecn_prr = None;
+        self.abe_ecn_pending = None;
+        self.acknowledged = 0;
+        self.limited_end = None;
+        self.ack_growth_bytes = 0;
+        self.clear_spurious_rto_recovery();
+        if let Some(mut cubic) = undo.cubic.take() {
+            cubic.sync_clock_after_undo(now, self.cwnd);
+            self.cubic = Some(cubic);
+        }
+    }
+
+    /// RFC 5682 §2.1/§3.1 Step 3b: exit RTO recovery and clear the exclusive
+    /// `recover` boundary so subsequent real losses right at `SND.UNA` can
+    /// immediately trigger fast/SACK recovery, even when RFC 4015 §3.4 skips
+    /// `cwnd`/`ssthresh` restoration due to ECN.
+    pub(crate) fn clear_spurious_rto_recovery(&mut self) {
+        self.timeout_retransmitted = false;
+        self.fast_recovery = false;
+        self.sack_recovery = false;
+        self.recover = None;
+        self.reset_duplicate_acks();
+    }
     #[cfg(test)] pub(crate) fn startup_state(&self) -> Option<(u8, Option<u64>, u8, Option<Seq>)> { self.hystart.as_ref().map(HyStart::test_state) }
     pub(crate) fn on_startup_sent(&mut self, end: Seq, paced: bool) { if let Some(h) = &mut self.hystart { h.sent(end, paced); } }
     pub(crate) fn has_hystart(&self) -> bool { self.hystart.is_some() }
     #[inline] pub(crate) fn is_cubic(&self) -> bool { self.cubic.is_some() }
+    #[inline] pub(crate) fn cubic_w_max(&self) -> Option<u32> { self.cubic.as_ref().map(Cubic::w_max) }
     #[inline] pub(crate) fn hystart_in_round_or_css(&self) -> bool { self.hystart.as_ref().is_some_and(HyStart::in_round_or_css) }
 
     pub(crate) fn fast_path_sync_hystart_single_round(&mut self, now: u64, srtt: Option<u64>, ack: Seq, rtt_ticks: u64) {
@@ -280,20 +1898,46 @@ impl Congestion {
 
     pub(crate) fn on_data_sent(&mut self, now: u64, flight: u32, end: Seq, cwnd_limited: bool) {
         let recovery = self.in_recovery() || self.ecn_prr.is_some();
+        if !recovery {
+            self.max_flight_size = self.max_flight_size.max(flight);
+            if (flight >= self.cwnd || cwnd_limited) && self.cwnd != 0 {
+                self.limited_end = Some(end);
+            }
+        }
         if let Some(cubic) = &mut self.cubic { cubic.sent(now, flight, self.cwnd, end, recovery, cwnd_limited); }
     }
 
     pub(crate) fn prepare_ack(&mut self, now: u64, rtt: Option<u64>, ack: Seq, acked: u32, send_window: u32) {
-        if let Some(cubic) = &mut self.cubic { cubic.prepare_ack(now, rtt, ack, acked, send_window >= self.cwnd); }
+        let growth_allowed = send_window >= self.cwnd;
+        self.rwnd_limited = !growth_allowed;
+        let start = ack.wrapping_add(0u32.wrapping_sub(acked));
+        self.ack_growth_bytes = self.shared_growth_prefix(start, acked);
+        if self.limited_end.is_some_and(|end| ack.at_or_after(end)) {
+            self.limited_end = None;
+        }
+        if !growth_allowed {
+            self.limited_end = None;
+            self.ack_growth_bytes = 0;
+        }
+        if let Some(cubic) = &mut self.cubic { cubic.prepare_ack(now, rtt, ack, acked, growth_allowed); }
     }
 
-    pub(crate) fn growth_prefix(&self, start: Seq, bytes: u32) -> u32 { self.cubic.as_ref().map_or(0, |c| c.growth_prefix(start, bytes)) }
+    fn shared_growth_prefix(&self, start: Seq, bytes: u32) -> u32 {
+        self.limited_end.map_or(0, |end| if end.after(start) { bytes.min(end.distance_from(start)) } else { 0 })
+    }
+
+    pub(crate) fn growth_prefix(&self, start: Seq, bytes: u32) -> u32 {
+        self.cubic.as_ref().map_or_else(|| self.shared_growth_prefix(start, bytes), |c| c.growth_prefix(start, bytes))
+    }
     //= https://www.rfc-editor.org/rfc/rfc5681#section-3
     //= reason=Limited Transmit reordering controls preserve cwnd on duplicate ACKs and reduce only subsequent CUBIC growth credit; ordinary delayed ACKs retain their full byte credit. No retransmission/admission allowance is increased.
     //# In some situations, it may be
     //# beneficial for a TCP sender to be more conservative than the
     //# algorithms allow;
-    pub(crate) fn discount_ack_growth(&mut self, bytes: u32) { if let Some(c) = &mut self.cubic { c.discount_ack_growth(bytes); } }
+    pub(crate) fn discount_ack_growth(&mut self, bytes: u32) {
+        self.ack_growth_bytes = self.ack_growth_bytes.saturating_sub(bytes);
+        if let Some(c) = &mut self.cubic { c.discount_ack_growth(bytes); }
+    }
 
     pub(crate) fn observe_startup_ack(&mut self, ack: Seq, context: StartupAck) {
         if !self.congestion_avoidance && self.cwnd <= self.ssthresh && let (Some(h), Some(c)) = (&mut self.hystart, &self.cubic) {
@@ -302,7 +1946,14 @@ impl Congestion {
     }
 
     pub(crate) fn on_window_update(&mut self, now: u64, window: u32) {
-        if window < self.cwnd && let Some(c) = &mut self.cubic { c.receiver_limited(now); }
+        if window < self.cwnd {
+            self.rwnd_limited = true;
+            self.limited_end = None;
+            self.ack_growth_bytes = 0;
+            if let Some(c) = &mut self.cubic { c.receiver_limited(now); }
+        } else {
+            self.rwnd_limited = false;
+        }
     }
 
     pub(crate) fn initial_window(&self) -> u32 { self.initial_window.bytes(self.mss) }
@@ -313,6 +1964,7 @@ impl Congestion {
     pub(crate) fn set_initial_mss(&mut self, mss: u32, syn_timed_out: bool) {
         self.set_mss(mss);
         self.cwnd = if syn_timed_out { self.mss } else { self.initial_window() };
+        self.max_flight_size = self.cwnd;
     }
 
     pub(crate) fn prr_window(&mut self, window: u32) {
@@ -327,19 +1979,65 @@ impl Congestion {
     pub(crate) fn pending_probe_response(&self) -> Option<Seq> { self.probe_response.map(|p| p.start) }
 
     fn begin_probe_response(&mut self, start: Seq, flight: u32) {
-        self.probe_response = Some(ProbeResponse { start, window: self.cwnd, target: self.loss_target(flight) });
+        self.probe_response = Some(ProbeResponse {
+            start,
+            window: self.cwnd,
+            target: self.loss_target(flight, false),
+            abe_override: false,
+        });
+    }
+
+    fn begin_abe_probe_response(&mut self, start: Seq, eligible_flight: u32) {
+        if let Some(pending) = self.abe_ecn_pending {
+            let basis = pending.pre_basis.min(eligible_flight);
+            let target = self.ssthresh.min(self.loss_target(basis, false));
+            self.probe_response = Some(ProbeResponse {
+                start,
+                window: self.cwnd,
+                target,
+                abe_override: true,
+            });
+        }
     }
 
     pub(crate) fn commit_probe_response(&mut self) {
         if let Some(r) = self.probe_response.take() {
             self.hystart = None;
-            if let Some(c) = &mut self.cubic { c.congestion(self.cwnd); }
-            (self.congestion_avoidance, self.ssthresh, self.cwnd, self.acknowledged) = (true, r.target, r.window, 0);
+            self.max_flight_size = 0;
+            self.limited_end = None;
+            self.ack_growth_bytes = 0;
+            if r.abe_override {
+                if let Some(pending) = self.abe_ecn_pending.take()
+                    && let Some(cubic) = &mut self.cubic
+                {
+                    cubic.set_w_max(pending.pre_w_max);
+                    cubic.congestion_with_abe(pending.pre_cwnd, false);
+                }
+                self.congestion_avoidance = true;
+                self.ssthresh = self.ssthresh.min(r.target);
+                self.cwnd = r.window;
+                self.acknowledged = 0;
+            } else {
+                self.abe_ecn_pending = None;
+                if let Some(c) = &mut self.cubic { c.congestion(self.cwnd); }
+                (self.congestion_avoidance, self.ssthresh, self.cwnd, self.acknowledged) = (true, r.target, r.window, 0);
+            }
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn suppress_probe_response(&mut self, start: Seq) {
         if self.pending_probe_response() == Some(start) { self.probe_response = None; }
+    }
+
+    pub(crate) fn suppress_probe_response_at(&mut self, start: Seq, ack: Seq) {
+        if self.pending_probe_response() == Some(start) {
+            self.probe_response = None;
+            if self.ecn_end.is_some_and(|end| ack.after(end)) {
+                self.ecn_end = None;
+                self.abe_ecn_pending = None;
+            }
+        }
     }
 
     pub(crate) fn start_ecn_prr(&mut self, end: Seq, flight: u32, target: u32, target_mss: u32) -> bool {
@@ -365,6 +2063,8 @@ impl Congestion {
         self.prr_window(self.recovery_target());
         if self.probe_response.is_none() { self.congestion_avoidance = true; }
         self.acknowledged = 0;
+        self.max_flight_size = 0;
+        self.limited_end = None;
     }
 
     pub(crate) fn cwnd(&self) -> u32 {
@@ -393,9 +2093,9 @@ impl Congestion {
     //# as not to raise the window size in bytes (or data rate in bytes per seconds).
 
     pub(crate) fn set_path_mss(&mut self, mss: u32) {
-        let (inc, saved) = (mss > self.mss, (self.cwnd, self.ssthresh, self.probe_response, self.ecn_prr));
+        let (inc, saved) = (mss > self.mss, (self.cwnd, self.ssthresh, self.probe_response, self.ecn_prr, self.max_flight_size));
         self.set_mss(mss);
-        if inc { (self.cwnd, self.ssthresh, self.probe_response, self.ecn_prr) = saved; }
+        if inc { (self.cwnd, self.ssthresh, self.probe_response, self.ecn_prr, self.max_flight_size) = saved; }
     }
 
     pub(crate) fn set_mss(&mut self, mss: u32) {
@@ -408,7 +2108,15 @@ impl Congestion {
             r.target = r.target.max(mss.saturating_mul(2));
         }
         if let Some((_, w)) = &mut self.ecn_prr && mss < old { *w = scale(*w); }
-        if mss < old { self.cwnd = scale(self.cwnd); }
+        if let Some(pending) = &mut self.abe_ecn_pending && mss < old {
+            pending.pre_cwnd = scale(pending.pre_cwnd).max(mss);
+            pending.pre_w_max = scale(pending.pre_w_max);
+            pending.pre_basis = scale(pending.pre_basis);
+        }
+        if mss < old {
+            self.cwnd = scale(self.cwnd);
+            self.max_flight_size = scale(self.max_flight_size);
+        }
         if mss != old && let Some(cubic) = &mut self.cubic {
             if mss < old && self.ssthresh != MAX_WINDOW { self.ssthresh = scale(self.ssthresh); }
             cubic.mss_changed(old, mss);
@@ -629,6 +2337,8 @@ impl Congestion {
         self.fast_recovery = false;
         if self.probe_response.is_none() { self.congestion_avoidance = true; }
         self.acknowledged = 0;
+        self.max_flight_size = 0;
+        self.limited_end = None;
     }
 
     #[inline]
@@ -678,24 +2388,43 @@ impl Congestion {
             return false;
         }
         if self.probe_response.is_some() { return false; }
-        if self.ecn_end.is_some_and(|end| ack.after(end)) { self.ecn_end = None; }
+        if self.ecn_end.is_some_and(|end| ack.after(end)) {
+            self.ecn_end = None;
+            self.abe_ecn_pending = None;
+        }
+        let cwnd_limited_bytes = self.ack_growth_bytes.min(acked);
+        let rwnd_limited = self.rwnd_limited;
+        self.ack_growth_bytes = 0;
+        self.rwnd_limited = false;
         if !DRAINED && (ece || self.ecn_prr.is_some()) {
             if let Some(cubic) = &mut self.cubic { cubic.ack_flight(flight_after_ack, self.cwnd); }
             return false;
         }
+        let flight_before = flight_after_ack.saturating_add(acked);
+        self.max_flight_size = self.max_flight_size.max(flight_before);
+        let (unbounded_bytes, limited_bytes) = if rwnd_limited {
+            (0, acked)
+        } else if flight_before >= self.cwnd {
+            (acked, 0)
+        } else {
+            (cwnd_limited_bytes, acked - cwnd_limited_bytes)
+        };
         if let Some(cubic) = &mut self.cubic {
+            let rate_limited = rwnd_limited || (flight_before < self.cwnd && cwnd_limited_bytes == 0);
             //= https://www.rfc-editor.org/rfc/rfc9438#section-4.10
             //= reason=Slow start includes equality until explicit CSS exit/congestion/recovery makes CA authoritative; this authority prevents restarting startup at exit equality.
             //# When _cwnd_ is no more than _ssthresh_, CUBIC MUST employ a slow
             //# start algorithm.
             if !self.congestion_avoidance && self.cwnd <= self.ssthresh {
+                let cap = self.max_flight_size.saturating_mul(2).min(MAX_WINDOW);
                 if let (Some(hystart), Some(context)) = (&mut self.hystart, startup_ack) {
                     if DRAINED && !cubic.can_grow() && hystart.finish_single_ack_round(ack, context.rtt) {
                         cubic.ack_flight(0, self.cwnd);
                         return false;
                     }
                     let (increase, exit) = hystart.ack(ack, context, cubic.slow_start_acked(), self.mss, cubic.timebase());
-                    self.cwnd = self.cwnd.saturating_add(increase).min(MAX_WINDOW);
+                    let cwnd_new = self.cwnd.saturating_add(increase).min(MAX_WINDOW);
+                    self.cwnd = if rate_limited { self.cwnd.max(cwnd_new.min(cap)) } else { cwnd_new };
                     if exit {
                         //= https://www.rfc-editor.org/rfc/rfc9406#section-4.2
                         //= reason=CSS completion sets threshold to grown cwnd and makes CA authoritative at equality.
@@ -709,20 +2438,68 @@ impl Congestion {
                         cubic.startup_exit(self.cwnd, self.mss);
                     }
                 } else if cubic.can_grow() {
-                    self.cwnd = self.cwnd.saturating_add(acked.min(self.mss)).min(MAX_WINDOW);
+                    // Apply cwnd-limited growth strictly to the cwnd-limited prefix;
+                    // any rate-limited remainder beyond limited_end stays capped by 2*maxFS.
+                    let budget = acked.min(self.mss);
+                    let uncapped = cubic.slow_start_acked().min(budget);
+                    let after_uncapped = self.cwnd.saturating_add(uncapped).min(MAX_WINDOW);
+                    self.cwnd = if flight_before < self.cwnd && uncapped < budget {
+                        let rem = budget - uncapped;
+                        after_uncapped.max(after_uncapped.saturating_add(rem).min(MAX_WINDOW).min(cap))
+                    } else if rate_limited {
+                        self.cwnd.max(after_uncapped.min(cap))
+                    } else {
+                        after_uncapped
+                    };
                 }
             } else {
                 self.hystart = None;
-                self.cwnd = cubic.grow(self.cwnd, self.mss);
+                let cwnd_new = cubic.grow(self.cwnd, self.mss);
+                let cap = self.max_flight_size.saturating_add(self.mss).min(MAX_WINDOW);
+                self.cwnd = if rate_limited { self.cwnd.max(cwnd_new.min(cap)) } else { cwnd_new };
             }
             cubic.ack_flight(flight_after_ack, self.cwnd);
             return false;
         }
+        // draft-ietf-ccwg-ratelimited-increase (-11): cap Reno cwnd growth when
+        // ratelimited_increase is enabled and FlightSize < cwnd (app-limited or rwnd-limited):
+        //   Slow Start: min(cwnd + min(N, SMSS), 2 * maxFS)
+        //   Congestion Avoidance: min(cwnd_new, maxFS + SMSS)
+        // Apply uncapped cwnd-limited growth strictly to the cwnd-limited prefix and
+        // enforce the rate-limited cap on any remaining bytes of the ACK.
+        let apply_limit = self.ratelimited_increase && limited_bytes != 0;
         if !self.congestion_avoidance && self.cwnd < self.ssthresh {
-            self.cwnd = self.cwnd.saturating_add(acked.min(self.mss)).min(MAX_WINDOW);
+            let budget = acked.min(self.mss);
+            if apply_limit {
+                let cap = self.max_flight_size.saturating_mul(2).min(MAX_WINDOW);
+                let uncapped = unbounded_bytes.min(budget);
+                let after_uncapped = self.cwnd.saturating_add(uncapped).min(MAX_WINDOW);
+                let rem = budget.saturating_sub(uncapped);
+                self.cwnd = after_uncapped.max(after_uncapped.saturating_add(rem).min(MAX_WINDOW).min(cap));
+            } else {
+                self.cwnd = self.cwnd.saturating_add(budget).min(MAX_WINDOW);
+            }
+        } else if apply_limit {
+            let mut grew = false;
+            if unbounded_bytes != 0 {
+                self.acknowledged += u64::from(unbounded_bytes);
+                if self.acknowledged >= u64::from(self.cwnd) {
+                    self.acknowledged = 0;
+                    self.cwnd = self.cwnd.saturating_add(self.mss).min(MAX_WINDOW);
+                    grew = true;
+                }
+            }
+            let cap = self.max_flight_size.saturating_add(self.mss).min(MAX_WINDOW);
+            if !grew && self.cwnd < cap {
+                self.acknowledged += u64::from(limited_bytes);
+                if self.acknowledged >= u64::from(self.cwnd) {
+                    self.acknowledged = 0;
+                    self.cwnd = self.cwnd.saturating_add(self.mss).min(cap);
+                }
+            }
         } else {
-            self.acknowledged += acked as u64;
-            if self.acknowledged >= self.cwnd as u64 {
+            self.acknowledged += u64::from(acked);
+            if self.acknowledged >= u64::from(self.cwnd) {
                 self.acknowledged = 0;
                 self.cwnd = self.cwnd.saturating_add(self.mss).min(MAX_WINDOW);
             }
@@ -746,8 +2523,16 @@ impl Congestion {
         if self.in_recovery() || self.recover.is_some_and(|e| !ack.after(e)) || self.tlp_reduction_end.is_some_and(|e| !ack.after(e)) {
             return false;
         }
-        if self.ecn_end.is_some_and(|end| ack.after(end)) { self.ecn_end = None; }
-        if self.ecn_end.is_none() { self.reduce_threshold(flight); }
+        if self.ecn_end.is_some_and(|end| ack.after(end)) {
+            self.ecn_end = None;
+            self.abe_ecn_pending = None;
+        }
+        if self.ecn_end.is_none() {
+            self.reduce_threshold(flight);
+        } else if self.abe_ecn_pending.is_some() {
+            self.override_abe_to_loss(flight);
+        }
+        self.end_ecn_prr();
         self.tlp_reduction_end = Some(highest_sent);
         self.cwnd = self.cwnd.min(self.ssthresh);
         self.acknowledged = 0;
@@ -774,12 +2559,25 @@ impl Congestion {
         self.on_sack_recovery_with_probe(ack, flight, highest_sent, None)
     }
 
+    pub(crate) fn can_enter_sack_recovery(&self, ack: Seq) -> bool {
+        !self.in_recovery() && self.recover.is_none_or(|end| ack.at_or_after(end))
+    }
+
     pub(crate) fn on_sack_recovery_with_probe(&mut self, ack: Seq, flight: u32, highest_sent: Seq, probe: Option<Seq>) -> bool {
         if self.in_recovery() || self.recover.is_some_and(|end| !ack.at_or_after(end)) { return false; }
         self.end_ecn_prr();
-        if self.ecn_end.is_some_and(|end| ack.after(end)) { self.ecn_end = None; }
+        if self.ecn_end.is_some_and(|end| ack.after(end)) {
+            self.ecn_end = None;
+            self.abe_ecn_pending = None;
+        }
         if self.ecn_end.is_none() && self.tlp_reduction_end.is_none_or(|end| ack.after(end)) {
             if let Some(start) = probe { self.begin_probe_response(start, flight); } else { self.reduce_threshold(flight); }
+        } else if self.ecn_end.is_some() && self.abe_ecn_pending.is_some() {
+            if let Some(start) = probe {
+                self.begin_abe_probe_response(start, flight);
+            } else {
+                self.override_abe_to_loss(flight);
+            }
         }
         (self.recover, self.sack_recovery, self.fast_recovery, self.acknowledged) = (Some(highest_sent), true, false, 0);
         self.prr_window(self.recovery_target());
@@ -789,6 +2587,7 @@ impl Congestion {
 
     pub(crate) fn in_fast_recovery(&self) -> bool { self.fast_recovery }
     pub(crate) fn in_ecn_response(&self, snd_una: Seq) -> bool { self.ecn_end.is_some_and(|end| !snd_una.after(end)) }
+    pub(crate) fn has_abe_ecn_pending(&self) -> bool { self.abe_ecn_pending.is_some() }
     pub(crate) fn in_recovery(&self) -> bool { self.sack_recovery || self.fast_recovery }
 
     //= https://www.rfc-editor.org/rfc/rfc8985#section-9.3
@@ -800,7 +2599,7 @@ impl Congestion {
         self.commit_probe_response();
         self.reduce_threshold(flight.min(self.cwnd).min(self.ssthresh));
         self.cwnd = self.cwnd.min(self.ssthresh);
-        (self.ecn_end, self.tlp_reduction_end) = (None, None);
+        (self.ecn_end, self.tlp_reduction_end, self.abe_ecn_pending) = (None, None, None);
     }
 
     pub(crate) fn cancel_prr_recovery(&mut self) { self.fast_recovery = false; self.cancel_sack_recovery(); }
@@ -935,6 +2734,13 @@ impl Congestion {
         }
         if self.ecn_end.is_some_and(|end| crossed || ack.after(end)) {
             self.ecn_end = None;
+            self.abe_ecn_pending = None;
+        }
+        if self
+            .limited_end
+            .is_some_and(|end| crossed || ack.at_or_after(end))
+        {
+            self.limited_end = None;
         }
         if self
             .retransmitted_end
@@ -984,6 +2790,15 @@ impl Congestion {
         self.on_duplicate_ack_with_probe(ack, flight, highest_sent, ece, None)
     }
 
+    pub(crate) fn will_enter_fast_recovery(&self, ack: Seq) -> bool {
+        if self.sack_recovery || self.fast_recovery || self.duplicate_acks != 2 || self.recover.is_some() {
+            return false;
+        }
+        !(self.algorithm == RecoveryAlgorithm::NewReno
+            && self.initial_recover.is_some_and(|end| !ack.after(end))
+            && !self.initial_ack_heuristic_allows(ack))
+    }
+
     pub(crate) fn on_duplicate_ack_with_probe(&mut self, ack: Seq, flight: u32, highest_sent: Seq, ece: bool, probe: Option<Seq>) -> bool {
         self.observe_ack(ack);
         if self.sack_recovery { return false; }
@@ -998,6 +2813,10 @@ impl Congestion {
             return false;
         }
         self.end_ecn_prr();
+        if self.ecn_end.is_some_and(|end| ack.after(end)) {
+            self.ecn_end = None;
+            self.abe_ecn_pending = None;
+        }
         if self.ecn_end.is_none() && self.tlp_reduction_end.is_none() {
             //= https://www.rfc-editor.org/rfc/rfc9438#section-4.6
             //= reason=CUBIC startup/avoidance retain their committed-flight and receiver-window growth guards; cubic_no_sack_cwnd_basis_keeps_app_and_receiver_growth_guards tests both gates before this reduction. Normal/deferred PMTU paths share this basis and MSS-scaled commit invariants.
@@ -1008,6 +2827,13 @@ impl Congestion {
             let basis = if self.cubic.is_some() { self.cwnd } else { flight };
             if let Some(start) = probe.filter(|_| !ece) { self.begin_probe_response(start, basis); }
             else { self.reduce_threshold(basis); }
+        } else if self.ecn_end.is_some() && self.abe_ecn_pending.is_some() {
+            let eligible_flight = if self.cubic.is_some() { u32::MAX } else { flight };
+            if let Some(start) = probe {
+                self.begin_abe_probe_response(start, eligible_flight);
+            } else {
+                self.override_abe_to_loss(eligible_flight);
+            }
         }
         let inflated = self.recovery_target().saturating_add(self.mss.saturating_mul(3)).min(MAX_WINDOW);
         self.prr_window(if ece { self.cwnd().min(inflated) } else { inflated });
@@ -1040,15 +2866,28 @@ impl Congestion {
     //# congestion events detected by ECN-Echo ACKs until it reaches a value
     //# of 1 SMSS.
     pub(crate) fn on_ecn(&mut self, ack: Seq, flight: u32, highest_sent: Seq) -> bool {
-        self.commit_probe_response();
+        if self.probe_response.is_some_and(|r| !r.abe_override) {
+            self.commit_probe_response();
+        }
         if self.tlp_reduction_end.is_some_and(|e| !ack.after(e)) || self.ecn_end.is_some_and(|e| !ack.after(e)) || self.recover.is_some_and(|e| !ack.after(e)) {
             return false;
         }
+        self.commit_probe_response();
         if self.cubic.is_some() && self.in_recovery() { self.cwnd = self.recovery_target(); }
+        let pre_cwnd = self.cwnd;
+        let pre_w_max = self.cubic.as_ref().map_or(0, Cubic::w_max);
         let basis = if self.cubic.is_some() { self.cwnd } else { flight };
-        self.reduce_threshold(basis);
-        let reduced = if self.cubic.is_some() { (u64::from(basis) * 7 / 10) as u32 } else { self.cwnd / 2 };
+        self.reduce_threshold_with_ecn(basis, true);
+        let reduced = if self.abe {
+            // RFC 8511 ABE: beta_ecn = 0.85 for CUBIC, 0.8 for Reno.
+            if self.cubic.is_some() { (u64::from(basis) * 17 / 20) as u32 } else { (u64::from(self.cwnd) * 4 / 5) as u32 }
+        } else if self.cubic.is_some() {
+            (u64::from(basis) * 7 / 10) as u32
+        } else {
+            self.cwnd / 2
+        };
         (self.cwnd, self.acknowledged, self.ecn_end) = (reduced.max(self.mss).min(self.ssthresh), 0, Some(highest_sent));
+        self.abe_ecn_pending = self.abe.then_some(AbePending { pre_cwnd, pre_basis: basis, pre_w_max });
         true
     }
 
@@ -1088,16 +2927,54 @@ impl Congestion {
     //# the multiplicative decrease factor used in [RFC5681] (and [RFC6675])
     //# during fast recovery.
     fn reduce_threshold(&mut self, flight: u32) {
+        self.reduce_threshold_with_ecn(flight, false);
+    }
+
+    fn reduce_threshold_with_ecn(&mut self, flight: u32, is_ecn: bool) {
         self.hystart = None;
-        if let Some(cubic) = &mut self.cubic { self.congestion_avoidance = true; cubic.congestion(self.cwnd); }
+        self.max_flight_size = 0;
+        self.limited_end = None;
+        self.ack_growth_bytes = 0;
+        let abe_ecn = is_ecn && self.abe;
+        if !abe_ecn {
+            self.abe_ecn_pending = None;
+        }
+        if let Some(cubic) = &mut self.cubic {
+            self.congestion_avoidance = true;
+            cubic.congestion_with_abe(self.cwnd, abe_ecn);
+        }
         //= https://www.rfc-editor.org/rfc/rfc9438#section-4.1.2
         //= reason=Threshold is in bytes with two-SMSS floor; selector changes beta, not the segment unit.
         //# *  _ssthresh_: Current slow start threshold in segments.
-        self.ssthresh = self.loss_target(flight);
+        self.ssthresh = self.loss_target(flight, is_ecn);
     }
 
-    fn loss_target(&self, flight: u32) -> u32 {
-        let reduced = if self.cubic.is_some() { (u64::from(flight) * 7 / 10) as u32 } else { flight / 2 };
+    /// RFC 8511 §3: if packet loss occurs within the same recovery window after
+    /// an ABE ECN reduction, override the gentler `beta_ecn` cut with `beta_loss`.
+    fn override_abe_to_loss(&mut self, eligible_flight: u32) {
+        if let Some(pending) = self.abe_ecn_pending.take() {
+            self.hystart = None;
+            self.max_flight_size = 0;
+            self.limited_end = None;
+            self.ack_growth_bytes = 0;
+            let basis = pending.pre_basis.min(eligible_flight);
+            if let Some(cubic) = &mut self.cubic {
+                cubic.set_w_max(pending.pre_w_max);
+                self.congestion_avoidance = true;
+                cubic.congestion_with_abe(pending.pre_cwnd, false);
+            }
+            self.ssthresh = self.ssthresh.min(self.loss_target(basis, false));
+        }
+    }
+
+    fn loss_target(&self, flight: u32, is_ecn: bool) -> u32 {
+        let reduced = if is_ecn && self.abe {
+            if self.cubic.is_some() { (u64::from(flight) * 17 / 20) as u32 } else { (u64::from(flight) * 4 / 5) as u32 }
+        } else if self.cubic.is_some() {
+            (u64::from(flight) * 7 / 10) as u32
+        } else {
+            flight / 2
+        };
         reduced.max(self.mss.saturating_mul(2)).min(MAX_WINDOW)
     }
 
@@ -1175,12 +3052,19 @@ impl Congestion {
         self.end_ecn_prr();
         self.commit_probe_response();
         self.hystart = None;
-        if !self.timeout_retransmitted && ((self.ecn_end.is_none() && self.tlp_reduction_end.is_none()) || self.retransmitted_end.is_some()) {
-            let basis = if self.retransmitted_end.is_some() { flight.min(self.cwnd).min(self.ssthresh) } else { flight };
-            self.reduce_threshold(basis);
+        if !self.timeout_retransmitted {
+            if (self.ecn_end.is_none() && self.tlp_reduction_end.is_none()) || self.retransmitted_end.is_some() {
+                let basis = if self.retransmitted_end.is_some() { flight.min(self.cwnd).min(self.ssthresh) } else { flight };
+                self.reduce_threshold(basis);
+            } else if self.ecn_end.is_some() && self.abe_ecn_pending.is_some() {
+                self.override_abe_to_loss(flight);
+            }
         }
+        self.max_flight_size = 0;
+        self.limited_end = None;
+        self.ack_growth_bytes = 0;
         if let Some(cubic) = &mut self.cubic { cubic.timeout(); }
-        (self.ecn_end, self.tlp_reduction_end, self.timeout_retransmitted, self.recover) = (None, None, true, Some(highest_sent));
+        (self.ecn_end, self.tlp_reduction_end, self.abe_ecn_pending, self.timeout_retransmitted, self.recover) = (None, None, None, true, Some(highest_sent));
         (self.fast_recovery, self.sack_recovery, self.cwnd, self.congestion_avoidance, self.acknowledged) = (false, false, self.mss, false, 0);
         self.reset_duplicate_acks();
     }
@@ -1212,8 +3096,13 @@ impl Congestion {
         let before = self.cwnd;
         if let Some(cubic) = &mut self.cubic { cubic.restart(); }
         self.cwnd = self.cwnd.min(self.initial_window()).min(window);
-        if self.cwnd < before && self.cwnd <= self.ssthresh && !self.in_recovery() && self.ecn_prr.is_none() && self.probe_response.is_none() {
-            self.congestion_avoidance = false;
+        if self.cwnd < before {
+            self.max_flight_size = 0;
+            self.limited_end = None;
+            self.ack_growth_bytes = 0;
+            if self.cwnd <= self.ssthresh && !self.in_recovery() && self.ecn_prr.is_none() && self.probe_response.is_none() {
+                self.congestion_avoidance = false;
+            }
         }
         self.acknowledged = 0;
         self.reset_duplicate_acks();

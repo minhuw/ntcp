@@ -476,6 +476,9 @@ mod syn_deferral;
 #[path = "connection_ecn_prr_tests.rs"]
 mod ecn_prr;
 
+#[path = "connection_tier1_standards_tests.rs"]
+mod tier1_standards;
+
 #[test]
 fn transport_info_ecn_epochs_and_fin_completion() {
     for (enabled, timeout) in [(false, false), (true, false), (true, true)] {
@@ -5888,18 +5891,29 @@ fn ip_limits_bound_receive_offer_send_payload_options_and_allocations() {
 fn rfc5961_ack_bounds_are_inclusive_and_reject_all_incoming_side_effects() {
     for iss in [100, u32::MAX - 4] {
         for bnd in 0..4 {
-            let (mut a, _) = pair(config(64, 8), iss); send_w(&mut a, 40, b"retained");
+            let (mut a, _) = pair(config(64, 8), iss);
+            // Advance SND.UNA past ISS + 1 + MAX.SND.WND so draft-ietf-tcpm-tcp-ghost-acks
+            // transitions NO.ISS.CHECK to true and classic RFC 5961 §5.2 lower bound applies.
+            let mut t = 35u64;
+            while a.snd_una.distance_from(s_add(Seq(iss), 1)) < a.max_snd_wnd {
+                send_w(&mut a, t, b"12345678");
+                let high = a.snd_nxt;
+                ack_a(&mut a, t + 1, high, 64);
+                t += 2;
+            }
+            a.take_events();
+            send_w(&mut a, t + 10, b"retained");
             let (old, high, nx) = (s_add(a.snd_una, 0u32.wrapping_sub(a.max_snd_wnd)), a.snd_nxt, a.receive.next());
             let ak = [old, high, s_add(old, u32::MAX), s_add(high, 1)][bnd];
             let bef = (a.snd_una, a.snd_wnd, a.wl1, a.wl2, a.progress_at, a.last_received, a.rto_deadline);
-            inject(&mut a, 50, s_add(nx, 1), ak, ACK | URG | FIN, 1, b"bad");
+            inject(&mut a, t + 20, s_add(nx, 1), ak, ACK | URG | FIN, 1, b"bad");
             if bnd < 2 {
                 assert_eq!((a.urgent_remaining(), a.send.len()), (1, if bnd == 0 { 8 } else { 0 }));
-                inject(&mut a, 60, nx, high, ACK, 64, b"x"); read_eq(&mut a, b"xbad"); assert_eq!(a.state(), State::CloseWait);
+                inject(&mut a, t + 30, nx, high, ACK, 64, b"x"); read_eq(&mut a, b"xbad"); assert_eq!(a.state(), State::CloseWait);
             } else {
                 assert_eq!(((a.snd_una, a.snd_wnd, a.wl1, a.wl2, a.progress_at, a.last_received, a.rto_deadline), (a.urgent_remaining(), a.send.len(), a.receive.next(), a.state(), a.events_pending())), (bef, (0, 8, nx, State::Established, false)));
-                let r = tx(&mut a, 50); assert_eq!((r.flags(), r.seq(), r.ack()), (ACK, high.0, nx.0));
-                inject(&mut a, 60, nx, high, ACK, 64, b"x"); assert_eq!((a.read(&mut [0; 8]), a.state()), (Ok(1), State::Established));
+                let r = tx(&mut a, t + 20); assert_eq!((r.flags(), r.seq(), r.ack()), (ACK, high.0, nx.0));
+                inject(&mut a, t + 30, nx, high, ACK, 64, b"x"); assert_eq!((a.read(&mut [0; 8]), a.state()), (Ok(1), State::Established));
             }
         }
     }
@@ -6139,11 +6153,24 @@ fn rfc5961_max_sender_window_scaled_history() {
     let (mut a, _) = pair(config(262144, 1000), u32::MAX - 4);
     assert!(a.scaling && a.peer_scale > 0 && (a.snd_wnd, a.max_snd_wnd) == (65535, 65535));
     let mut max_w = a.max_snd_wnd;
-    for (i, w) in [10000, 60000, 1000, 0].into_iter().enumerate() { ack_una(&mut a, 40 + i as u64, w); max_w = max_w.max(a.snd_wnd); assert_eq!((a.snd_wnd, a.max_snd_wnd), ((w as u32) << a.peer_scale, max_w)); }
+    for (i, w) in [10000, 60000].into_iter().enumerate() { ack_una(&mut a, 40 + i as u64, w); max_w = max_w.max(a.snd_wnd); assert_eq!((a.snd_wnd, a.max_snd_wnd), ((w as u32) << a.peer_scale, max_w)); }
     assert!(max_w > 65535);
+    // Advance SND.UNA past ISS + 1 + max_w so draft-ietf-tcpm-tcp-ghost-acks
+    // transitions NO.ISS.CHECK to true before testing the classic RFC 5961 §5.2 lower bound.
+    let mut t = 45u64;
+    let iss_plus_one = s_add(Seq(u32::MAX - 4), 1);
+    while a.snd_una.distance_from(iss_plus_one) < max_w {
+        let chunk = (a.congestion.cwnd() as usize).min(a.send.remaining()).min(max_w as usize);
+        if chunk != 0 { a.write(&vec![1; chunk]).unwrap(); }
+        while a.transmit(t, &mut [0; 1500]).unwrap().is_some() {}
+        let high = a.snd_nxt;
+        ack_a(&mut a, t + 1, high, 60000);
+        t += 2;
+    }
+    for (i, w) in [1000, 0].into_iter().enumerate() { ack_una(&mut a, t + i as u64, w); max_w = max_w.max(a.snd_wnd); assert_eq!((a.snd_wnd, a.max_snd_wnd), ((w as u32) << a.peer_scale, max_w)); }
     let (nx, old) = (a.receive.next(), s_add(a.snd_una, 0u32.wrapping_sub(max_w)));
-    inject(&mut a, 50, nx, old, ACK, 0, b"accepted"); assert_eq!(a.receive.readable(), 8);
-    let nx = a.receive.next(); inject(&mut a, 51, nx, s_add(old, u32::MAX), ACK, 0, b"bad"); assert_eq!((a.receive.readable(), a.max_snd_wnd), (8, max_w));
+    inject(&mut a, t + 10, nx, old, ACK, 0, b"accepted"); assert_eq!(a.receive.readable(), 8);
+    let nx = a.receive.next(); inject(&mut a, t + 11, nx, s_add(old, u32::MAX), ACK, 0, b"bad"); assert_eq!((a.receive.readable(), a.max_snd_wnd), (8, max_w));
 }
 
 #[test]
@@ -8557,5 +8584,431 @@ fn active_fin_and_abort_with_ack_carry_fresh_tsval() {
             }
         }
     }
+}
+
+#[test]
+fn set_user_mss_deducts_ipv6_extension_headers_when_pmtud_off() {
+    // Regression [Astra R7 P2 #14]: `set_user_mss()` MUST deduct IPv6 extension headers
+    // (RFC 6691 §2) even when PMTUD is off, matching initial connection construction!
+    use core::net::{IpAddr, Ipv6Addr, SocketAddr};
+
+    let tuple_v6 = Tuple {
+        local: SocketAddr::new(IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1)), 41_014),
+        remote: SocketAddr::new(IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 2)), 80),
+    };
+    let ext_hdr_bytes = 56u16;
+    let ip_hdr_len = 40u16 + ext_hdr_bytes; // 96B total IPv6 header (base 40 + 56B ext headers)
+
+    for timestamps in [false, true] {
+        let ts = if timestamps { 12u16 } else { 0u16 };
+        let base_cfg = ConnectionConfig {
+            pmtud: None,
+            mss: 1220,
+            timestamps,
+            user_mss: None,
+            ..Default::default()
+        };
+        let init_user_cfg = ConnectionConfig {
+            user_mss: Some(1000),
+            ..base_cfg.clone()
+        };
+
+        let c_init = Connection::active_in_endpoint(
+            tuple_v6,
+            SharedConfig::try_new(init_user_cfg).unwrap(),
+            1000,
+            0,
+            None,
+            None,
+            Some(ip_hdr_len),
+        )
+        .unwrap();
+        let mut c_dyn = Connection::active_in_endpoint(
+            tuple_v6,
+            SharedConfig::try_new(base_cfg).unwrap(),
+            1000,
+            0,
+            None,
+            None,
+            Some(ip_hdr_len),
+        )
+        .unwrap();
+
+        // Pre-handshake (SynSent, before peer negotiates timestamps): ts = 0.
+        let expected_pre_default = usize::from(1280 - 40 - ext_hdr_bytes - 20); // 1164
+        let expected_pre_user = usize::from(1000 - ext_hdr_bytes); // 944
+        assert_eq!(c_dyn.mss, expected_pre_default, "initial SynSent default MSS (ts={timestamps})");
+        assert_eq!(c_init.mss, expected_pre_user, "initial SynSent user_mss=1000 MSS (ts={timestamps})");
+
+        c_dyn.set_user_mss(Some(1000)).unwrap();
+        assert_eq!(
+            c_dyn.mss, c_init.mss,
+            "SynSent set_user_mss(Some(1000)) with PMTUD off MUST deduct 56B IPv6 extension headers"
+        );
+        c_dyn.set_user_mss(None).unwrap();
+        assert_eq!(c_dyn.mss, expected_pre_default);
+
+        // Post-handshake with negotiated timestamps: MUST deduct BOTH 56B IPv6 ext headers AND 12B TS!
+        c_dyn.timestamps = timestamps;
+        let expected_est_default = usize::from(1280 - 40 - ext_hdr_bytes - 20 - ts); // 1164 / 1152
+        let expected_est_user = usize::from(1000 - ext_hdr_bytes - ts); // 944 / 932
+        c_dyn.set_user_mss(Some(1000)).unwrap();
+        assert_eq!(
+            c_dyn.mss, expected_est_user,
+            "established set_user_mss(Some(1000)) MUST deduct 56B IPv6 ext headers + {ts}B TS"
+        );
+        c_dyn.set_user_mss(None).unwrap();
+        assert_eq!(
+            c_dyn.mss, expected_est_default,
+            "established set_user_mss(None) MUST keep deducting 56B IPv6 ext headers + {ts}B TS"
+        );
+    }
+}
+
+#[test]
+fn set_receive_buffer_same_capacity_preserves_ack_nomem_under_global_pressure() {
+    // Regression [Round-8 P2 #3]: calling `set_receive_buffer(same_capacity)` while global
+    // `max_buffer_bytes` memory exhaustion is ongoing MUST NOT clear `ack_nomem`, whereas
+    // raising capacity above an exceeded per-socket limit with global pressure off DOES clear it.
+    use crate::test_support::{addr4, exchange_endpoints};
+
+    let cfg = ConnectionConfig {
+        mss: 1000,
+        timestamps: false,
+        sack: true,
+        nagle: false,
+        delayed_ack_us: 0,
+        adaptive_ack: false,
+        receive_capacity: 4096,
+        receive_capacity_min: 1024,
+        receive_capacity_max: 16384,
+        send_capacity: 65536,
+        ..Default::default()
+    };
+    let mut cli = crate::Endpoint::new(
+        crate::EndpointConfig { max_connections: 4, max_listeners: 2, connection: cfg.clone(), ..Default::default() },
+        [131u8; 32],
+        0,
+        |_| true,
+    )
+    .unwrap();
+    let mut srv = crate::Endpoint::new(
+        crate::EndpointConfig { max_connections: 4, max_listeners: 2, connection: cfg, ..Default::default() },
+        [132u8; 32],
+        0,
+        |_| true,
+    )
+    .unwrap();
+    let (local, remote) = (addr4(1, 43_100), addr4(2, 8080));
+    let l = srv.listen(remote, 4).unwrap();
+    let cid = cli.connect(0, local, remote).unwrap();
+    exchange_endpoints(&mut cli, &mut srv, 1);
+    let sid = srv.accept(l).unwrap();
+
+    // Deliver 1000B in-order, then clamp global `max_buffer_bytes` so the next segment drops with
+    // ProtoMem while socket queue is still within its own per-socket limit (`ack_nomem = true`).
+    let mut b = [0u8; 2048];
+    cli.write(cid, &[0x61; 1000]).unwrap();
+    let p0 = cli.poll_transmit(10, &mut b, 8).unwrap().packet.unwrap();
+    srv.input_with_traffic_class(11, p0.ip, p0.ecn, &b[..p0.len]).unwrap();
+    let _ = srv.poll_transmit(12, &mut b, 8).unwrap();
+
+    srv.config.max_buffer_bytes = srv.buffer_bytes();
+    cli.write(cid, &[0x62; 500]).unwrap();
+    let p1 = cli.poll_transmit(14, &mut b, 8).unwrap().packet.unwrap();
+    srv.input_with_traffic_class(15, p1.ip, p1.ecn, &b[..p1.len]).unwrap();
+    let conn = &mut srv.slots[sid.index()].as_mut().unwrap().connection;
+    assert!(conn.ack_nomem, "global ProtoMem drop must latch ack_nomem");
+    assert!(conn.receive_queue_within_limit(), "per-socket queue is still within limit");
+
+    // Calling `set_receive_buffer(same_capacity)` MUST preserve `ack_nomem = true`!
+    let cur_cap = conn.receive_capacity;
+    conn.set_receive_buffer(cur_cap);
+    assert!(
+        conn.ack_nomem,
+        "set_receive_buffer(same_capacity) under global exhaustion MUST NOT clear ack_nomem"
+    );
+
+    // Subcase B: per-socket limit exceeded with global pressure off -> raising capacity DOES clear it!
+    srv.config.max_buffer_bytes = usize::MAX;
+    srv.slots[sid.index()].as_mut().unwrap().connection.memory_pressure = false;
+    srv.slots[sid.index()].as_mut().unwrap().connection.set_receive_buffer(16384);
+    cli.write(cid, &[0x63; 5000]).unwrap();
+    for step in 0..8u64 {
+        let Some(p) = cli.poll_transmit(20 + step, &mut b, 8).unwrap().packet else { break };
+        srv.input_with_traffic_class(21 + step, p.ip, p.ecn, &b[..p.len]).unwrap();
+    }
+    let conn = &mut srv.slots[sid.index()].as_mut().unwrap().connection;
+    conn.memory_pressure = false;
+    conn.set_receive_buffer(1024);
+    assert!(!conn.receive_queue_within_limit(), "5000B+ queued must exceed 1024B/SOCK_MIN_RCVBUF limit");
+    conn.ack_nomem = true;
+    conn.set_receive_buffer(16384);
+    assert!(conn.receive_queue_within_limit());
+    assert!(
+        !conn.ack_nomem,
+        "raising receive_buffer above exceeded per-socket limit without global pressure MUST clear ack_nomem"
+    );
+}
+
+#[test]
+fn consecutive_rto_during_frto_step2_does_not_cancel_second_rto_head_on_first_dsack() {
+    // Regression [Round-8 P1 #5]: when a 2nd RTO fires during active F-RTO Step 2, installing a
+    // fresh `CongestionUndo` resets `has_episode_retrans = false` so 1st RTO's late D-SACK cannot
+    // cancel the 2nd RTO's pending head retransmit.
+    let cfg = ConnectionConfig {
+        mss: 1000,
+        timestamps: false,
+        sack: true,
+        rack: false,
+        frto: true,
+        dsack_undo: true,
+        tlp: false,
+        nagle: false,
+        delayed_ack_us: 0,
+        adaptive_ack: false,
+        initial_window: InitialWindow::Iw10,
+        ..Default::default()
+    };
+    let (mut a, _) = pair(cfg, 100);
+    let base = a.snd_una;
+    a.write(&[0x71; 6000]).unwrap();
+    for step in 0..6u64 {
+        let _ = packet(&mut a, 200 + step);
+    }
+    // 1st RTO -> F-RTO Step 1 -> commit RTO head Seg 0 `[0, 1000)`.
+    let rto1 = a.next_deadline().expect("1st RTO");
+    a.timeout(rto1).unwrap();
+    let rto1_pkt = packet(&mut a, rto1);
+    assert_eq!(wire::parse(a.ip, &rto1_pkt).unwrap().header.sequence, base.0);
+    // Feed ACK advancing `snd_una` to `base+1000` -> enters F-RTO Step 2!
+    a.write(&[0x72; 2000]).unwrap();
+    ack_a(&mut a, rto1 + 5, base.wrapping_add(1000), 65_535);
+    assert!(a.cold.frto_in_step2(), "must enter F-RTO Step 2");
+    // Send 1 F-RTO Step 2 probe so F-RTO stays active in Step 2.
+    let _ = packet(&mut a, rto1 + 6);
+    assert!(a.cold.frto_active(), "must remain in F-RTO Step 2");
+
+    // 2nd RTO fires while F-RTO Step 2 is STILL active (head is now `base+1000`)!
+    let rto2 = a.rto_deadline.expect("2nd RTO");
+    a.timeout(rto2).unwrap();
+    if !a.retx_pending {
+        let rto2b = a.rto_deadline.expect("2nd RTO after head_sent adjust");
+        a.timeout(rto2b).unwrap();
+    }
+    let rto2 = a.now;
+    assert!(a.retx_pending, "2nd RTO must schedule head repair at base+1000");
+    assert!(
+        !a.cold.congestion_undo.as_ref().unwrap().has_episode_retrans,
+        "2nd RTO during active F-RTO MUST install fresh undo episode with has_episode_retrans=false"
+    );
+
+    // 1st RTO's D-SACK `(base, base+1000)` arrives BEFORE 2nd RTO commits Seg 1!
+    let peer_ip = IpMetadata { source: a.tuple.remote.ip(), destination: a.tuple.local.ip() };
+    let mut buf = [0u8; 128];
+    let n = wire::encode(
+        peer_ip,
+        Header {
+            source_port: a.tuple.remote.port(),
+            destination_port: a.tuple.local.port(),
+            sequence: a.receive.next().0,
+            acknowledgment: base.wrapping_add(1000).0,
+            flags: ACK,
+            window: 65_535,
+            urgent_pointer: 0,
+        },
+        &[
+            1, 1, 5, 10,
+            (base.0 >> 24) as u8, (base.0 >> 16) as u8, (base.0 >> 8) as u8, base.0 as u8,
+            (base.wrapping_add(1000).0 >> 24) as u8, (base.wrapping_add(1000).0 >> 16) as u8,
+            (base.wrapping_add(1000).0 >> 8) as u8, base.wrapping_add(1000).0 as u8,
+        ],
+        &[],
+        &mut buf,
+    )
+    .unwrap();
+    let parsed = wire::parse(peer_ip, &buf[..n]).unwrap();
+    a.input(rto2 + 1, &parsed).unwrap();
+    assert!(
+        a.retx_pending,
+        "P1 #5: 1st RTO D-SACK MUST NOT cancel 2nd RTO pending head repair at base+1000"
+    );
+    let rto2_pkt = packet(&mut a, rto2 + 2);
+    assert_eq!(
+        wire::parse(a.ip, &rto2_pkt).unwrap().header.sequence,
+        base.wrapping_add(1000).0,
+        "2nd RTO head Seg 1 must still be transmitted immediately"
+    );
+}
+
+#[test]
+fn mixed_spanning_dsack_with_multi_retx_and_never_retx_disables_undo() {
+    // Regression [Round-8 P2 #6]: a single D-SACK spanning BOTH a multi-retransmitted segment
+    // (`count >= 2`) AND an adjacent never-retransmitted segment (`count == 0`) MUST classify as
+    // `NeverRetransmitted` (RFC 3708 Rule A.4) and permanently disable D-SACK undo!
+    let cfg = ConnectionConfig {
+        mss: 1000,
+        timestamps: false,
+        sack: true,
+        rack: false,
+        frto: false,
+        dsack_undo: true,
+        tlp: false,
+        nagle: false,
+        delayed_ack_us: 0,
+        adaptive_ack: false,
+        initial_window: InitialWindow::Iw10,
+        ..Default::default()
+    };
+    let (mut a, _) = pair(cfg, 100);
+    let base = a.snd_una;
+    a.write(&[0x81; 3000]).unwrap();
+    for step in 0..3u64 {
+        let _ = packet(&mut a, 200 + step);
+    }
+    // 1st RTO retransmits Seg 0 `[0, 1000)`.
+    let rto1 = a.next_deadline().unwrap();
+    a.timeout(rto1).unwrap();
+    let _ = packet(&mut a, rto1);
+    // 2nd RTO retransmits Seg 0 `[0, 1000)` a SECOND time (`count == 2`), while Seg 1 `[1000, 2000)`
+    // was NEVER retransmitted (`count == 0`).
+    let rto2 = a.next_deadline().unwrap();
+    a.timeout(rto2).unwrap();
+    let _ = packet(&mut a, rto2);
+    assert!(!a.cold.dsack_undo_disabled);
+
+    // Deliver cumulative ACK 2000 with spanning D-SACK `[base, base+2000)` covering BOTH Seg 0
+    // (retransmitted 2x) AND Seg 1 (never retransmitted)!
+    let peer_ip = IpMetadata { source: a.tuple.remote.ip(), destination: a.tuple.local.ip() };
+    let mut buf = [0u8; 128];
+    let left = base.0;
+    let right = base.wrapping_add(2000).0;
+    let n = wire::encode(
+        peer_ip,
+        Header {
+            source_port: a.tuple.remote.port(),
+            destination_port: a.tuple.local.port(),
+            sequence: a.receive.next().0,
+            acknowledgment: right,
+            flags: ACK,
+            window: 65_535,
+            urgent_pointer: 0,
+        },
+        &[
+            1, 1, 5, 10,
+            (left >> 24) as u8, (left >> 16) as u8, (left >> 8) as u8, left as u8,
+            (right >> 24) as u8, (right >> 16) as u8, (right >> 8) as u8, right as u8,
+        ],
+        &[],
+        &mut buf,
+    )
+    .unwrap();
+    let parsed = wire::parse(peer_ip, &buf[..n]).unwrap();
+    a.input(rto2 + 5, &parsed).unwrap();
+    assert!(
+        a.cold.dsack_undo_disabled,
+        "P2 #6: spanning D-SACK covering multi-retransmitted + never-retransmitted bytes MUST trigger RFC 3708 Rule A.4"
+    );
+}
+
+#[test]
+fn cubic_lower_mss_during_rto_recovery_rescales_undo_snapshot() {
+    // Regression [Round-8 P2 #7]: lowering MSS via `lower_mss()` during active CUBIC recovery
+    // MUST rescale the saved `CongestionUndo` snapshot (`prior_cwnd`, `prior_ssthresh`,
+    // `pipe_prev`, and saved `Cubic::w_max`) so a subsequent spurious RTO undo restores at the
+    // lowered MSS scale rather than the stale pre-decrease 2x scale.
+    let cfg = ConnectionConfig {
+        mss: 1000,
+        timestamps: false,
+        sack: true,
+        rack: false,
+        frto: false,
+        dsack_undo: true,
+        tlp: false,
+        nagle: false,
+        delayed_ack_us: 0,
+        adaptive_ack: false,
+        congestion_algorithm: crate::CongestionAlgorithm::Cubic,
+        initial_window: InitialWindow::Iw10,
+        ..Default::default()
+    };
+    let (mut a, _) = pair(cfg, 100);
+    // Put CUBIC into congestion avoidance with finite `ssthresh = 7000`, `W_max = 10000`.
+    let base = a.snd_una;
+    let pre_end = Seq(base.0.wrapping_sub(1));
+    let _ = a.congestion.on_ecn(pre_end, 10_000, pre_end);
+    a.congestion.prepare_ack(100_000, Some(50_000), base, 0, 0x7fff_ffff);
+    let _ = a.congestion.on_ack_with_ecn(base, 1000, 0, false, None);
+    let pre_ss = a.congestion.ssthresh();
+    let pre_wmax = a.congestion.cubic_w_max().expect("CUBIC active");
+    assert_eq!((pre_ss, pre_wmax), (7000, 10_000));
+
+    // Write & send 4 segments (4000B < pre_ss=7000 -> pipe_prev = 7000), trigger RTO!
+    a.write(&[0x91; 4000]).unwrap();
+    for step in 0..4u64 {
+        let _ = packet(&mut a, 200 + step);
+    }
+    let rto = a.next_deadline().unwrap();
+    a.timeout(rto).unwrap();
+    let _ = packet(&mut a, rto);
+
+    // Lower MSS 1000 -> 500 WHILE recovery & undo snapshot are live!
+    a.lower_mss(500).unwrap();
+    assert_eq!(a.mss, 500);
+    let undo = a.cold.congestion_undo.as_ref().expect("live undo snapshot");
+    assert_eq!(undo.prior_ssthresh, 3500, "saved prior_ssthresh must scale 7000 -> 3500");
+    assert_eq!(undo.pipe_prev, 3500, "saved pipe_prev must scale 7000 -> 3500");
+    assert_eq!(
+        undo.cubic.as_ref().map(|c| c.w_max()),
+        Some(5000),
+        "saved CUBIC W_max must scale 10000 -> 5000"
+    );
+
+    // Advance `snd_una` past Seg 0 first (avoiding RFC 3708 Rule A.1 on empty scoreboard when
+    // `d_left == pre_ack_snd_una`), then trigger spurious D-SACK undo for Seg 0 `[base, base+1000)`
+    // with full ACK of 4000B!
+    ack_a(&mut a, rto + 2, base.wrapping_add(1000), 65_535);
+    assert_ne!(
+        a.congestion.ssthresh(),
+        3500,
+        "pre-undo ssthresh after RTO + lower_mss must differ from 3500 so undo restoration is proved"
+    );
+    let peer_ip = IpMetadata { source: a.tuple.remote.ip(), destination: a.tuple.local.ip() };
+    let left = base.0;
+    let right = base.wrapping_add(1000).0;
+    let ack = base.wrapping_add(4000).0;
+    let mut buf = [0u8; 128];
+    let n = wire::encode(
+        peer_ip,
+        Header {
+            source_port: a.tuple.remote.port(),
+            destination_port: a.tuple.local.port(),
+            sequence: a.receive.next().0,
+            acknowledgment: ack,
+            flags: ACK,
+            window: 65_535,
+            urgent_pointer: 0,
+        },
+        &[
+            1, 1, 5, 10,
+            (left >> 24) as u8, (left >> 16) as u8, (left >> 8) as u8, left as u8,
+            (right >> 24) as u8, (right >> 16) as u8, (right >> 8) as u8, right as u8,
+        ],
+        &[],
+        &mut buf,
+    )
+    .unwrap();
+    let parsed = wire::parse(peer_ip, &buf[..n]).unwrap();
+    a.input(rto + 5, &parsed).unwrap();
+    assert_eq!(
+        a.congestion.ssthresh(),
+        3500,
+        "P2 #7: post-undo ssthresh MUST match lowered MSS scale (3500, NOT stale 7000)"
+    );
+    assert_eq!(
+        a.congestion.cubic_w_max(),
+        Some(5000),
+        "P2 #7: post-undo CUBIC W_max MUST match lowered MSS scale (5000, NOT stale 10000)"
+    );
 }
 

@@ -388,6 +388,7 @@ struct ReadUpdate {
     charge: Option<(usize, usize)>,
     settled: bool,
     output_checked: bool,
+    check_nomem: bool,
 }
 
 impl ReadUpdate {
@@ -415,6 +416,21 @@ impl ReadUpdate {
         let settled = self.settled && endpoint.memory_waiters.is_empty();
         if let Some((old, new)) = self.charge {
             endpoint.recharge(old, new);
+        }
+        if self.check_nomem {
+            let pressure = endpoint.budget.under_pressure();
+            let (room, _) = Endpoint::receive_budget(
+                &endpoint.budget,
+                &endpoint.config,
+                &endpoint.slots[index].as_ref().unwrap().connection,
+                pressure,
+                1,
+            );
+            endpoint.slots[index]
+                .as_mut()
+                .unwrap()
+                .connection
+                .clear_ack_nomem_after_read(room);
         }
         if settled {
             if finish {
@@ -1262,15 +1278,18 @@ impl Slot {
         update: bool,
         storage: usize,
         reserved: bool,
+        consumed: bool,
     ) -> ReadUpdate {
         self.connection.adjust_receive_space_if_due();
         let charge = self.connection.settle_receive_storage(storage);
+        let check_nomem = consumed && self.connection.ack_nomem();
         let settled = quiet_clock
             && !update
             && !reserved
+            && !check_nomem
             && self.steady()
             && !self.connection.refresh_work();
-        ReadUpdate { charge, settled, output_checked: self.output_checked }
+        ReadUpdate { charge, settled, output_checked: self.output_checked, check_nomem }
     }
 
     #[inline(always)]
@@ -1323,7 +1342,7 @@ impl Slot {
         } else {
             self.connection.read_stream(out)?
         };
-        Ok(((count, waiting), self.finalize_read_open(quiet_clock, update, storage, reserved)))
+        Ok(((count, waiting), self.finalize_read_open(quiet_clock, update, storage, reserved, count != 0)))
     }
 
     fn read_terminal(
@@ -1389,7 +1408,7 @@ impl Slot {
             self.connection.read_frames_stream(out)?
         };
         let waiting = !reserved && self.connection.would_wait_after_read(available, count);
-        Ok(((frames, count, waiting), self.finalize_read_open(quiet_clock, update, storage, reserved)))
+        Ok(((frames, count, waiting), self.finalize_read_open(quiet_clock, update, storage, reserved, count != 0)))
     }
 
     fn read_frames_terminal(
@@ -4598,6 +4617,8 @@ impl Endpoint {
                         // Case B: per-flow software TCP GRO data coalescing.
                         let max_segs = conn.batch_gro_max_segments();
                         let max_run_bytes = conn.batch_receive_window().min(65_535) as usize;
+                        let max_ack_back = u64::from(max_snd_wnd).min(conn.acknowledged()) as u32;
+                        let ack_min = snd_una.wrapping_add(0u32.wrapping_sub(max_ack_back));
                         if max_segs >= 2
                             && !seg0.payload.is_empty()
                             && seg0.payload.len() <= u16::MAX as usize
@@ -4611,7 +4632,7 @@ impl Endpoint {
                             && seg0.options.fast_open.is_none()
                             && Seq(seg0.header.sequence) == rcv_nxt
                             && snd_nxt.at_or_after(ack0)
-                            && ack0.at_or_after(snd_una.wrapping_add(0u32.wrapping_sub(max_snd_wnd)))
+                            && ack0.at_or_after(ack_min)
                             && let Some(ts0) = conn.batch_timestamps_ok(&seg0.options)
                         {
                             let seg_size = seg0.payload.len();
@@ -4719,6 +4740,12 @@ impl Endpoint {
         self.with_owner_turn_cold(self.id(index), |endpoint, finish| {
             endpoint.clock(now)?;
             let pressure = endpoint.budget.under_pressure();
+            let insert_overhead = endpoint.slots[index]
+                .as_ref()
+                .unwrap()
+                .connection
+                .receive_inorder_insert_overhead(if all_backed { run_segs } else { 1 })
+                as u64;
             let total_frame_charge: u64 = if all_backed {
                 run_segments
                     .iter()
@@ -4726,7 +4753,8 @@ impl Endpoint {
                     .saturating_add((run_segs as u64) * (crate::rx_queue::RX_ENTRY_TRUESIZE as u64))
             } else {
                 (total_bytes as u64) + (crate::rx_queue::RX_ENTRY_TRUESIZE as u64)
-            };
+            }
+            .saturating_add(insert_overhead);
             let own_low = || endpoint.config.buffer_memory().low;
             if pressure || total_frame_charge > endpoint.budget.local_low_room(own_low) as u64 {
                 return Ok(false);
@@ -4955,7 +4983,9 @@ impl Endpoint {
         let backing = backing.unwrap_or(&mut self.ingress);
         if !segment.payload.is_empty() {
             let frame_size = backing.as_ref().map_or(segment.payload.len(), RxFrame::truesize);
-            let frame_charge = frame_size as u64 + crate::rx_queue::RX_ENTRY_TRUESIZE as u64;
+            let frame_charge = frame_size as u64
+                + crate::rx_queue::RX_ENTRY_TRUESIZE as u64
+                + slot.connection.receive_max_insert_overhead() as u64;
             let own_low = || self.config.buffer_memory().low;
             let (room, low) = if !pressure && frame_charge <= self.budget.local_low_room(own_low) as u64 {
                 (usize::MAX, true)
@@ -5752,10 +5782,12 @@ impl Endpoint {
         frame_size: usize,
     ) -> (usize, bool) {
         let forward = connection.receive_forward();
-        if Connection::receive_frame_fits(forward, frame_size)
-            && (pressure
-                || connection.state() == State::Established
-                    && connection.receive_queue_within_limit())
+        if Connection::receive_frame_fits(
+            forward.saturating_sub(connection.receive_max_insert_overhead()),
+            frame_size,
+        ) && (pressure
+            || connection.state() == State::Established
+                && connection.receive_queue_within_limit())
         {
             return (usize::MAX, false);
         }
@@ -8835,13 +8867,22 @@ impl Endpoint {
                     tsval,
                 )
             } else {
-                self.reservations[index].fragment(
+                let is_shared_call = shared.is_some();
+                let effective_limit = if is_shared_call { limit.min(out.len()) } else { limit };
+                match self.reservations[index].fragment(
                     self.tx_pool.arena(),
-                    limit,
+                    effective_limit,
                     out,
                     gather,
                     tsval,
-                )
+                ) {
+                    Err(EndpointError::ReservationMtuTooSmall)
+                        if is_shared_call && out.len() < limit =>
+                    {
+                        Err(Error::OutputTooSmall.into())
+                    }
+                    res => res,
+                }
             };
             let packet = match packet {
                 Ok(packet) => packet,
@@ -12670,5 +12711,85 @@ mod route2_bulk_tests {
         let cid6 = a.connect(now, SocketAddr::new(v6_a, 41001), SocketAddr::new(v6_b, 9001)).unwrap();
         a.set_hop_limit(cid6, 0).unwrap();
         assert_eq!(a.hop_limit(cid6), Ok(0));
+    }
+
+    #[test]
+    fn batch_gro_rejects_ghost_ack_and_preserves_received_traffic_class() {
+        let (now, ip) = (1_000_000, ip_meta(v4(1), v4(2)));
+        let (a, mut b, cid, sid) = establish_pair(bulk_config(false, None), bulk_config(false, None), now);
+        let mss = a.transport_info(cid).unwrap().mss as usize;
+        // Right after handshake: b.acknowledged() == 0, snd_una == ISS + 1, max_snd_wnd >= 65535.
+        // A Ghost ACK with ack = snd_una - 10 (< ISS + 1, but >= snd_una - max_snd_wnd)
+        // MUST NOT be coalesced or accepted by batch GRO!
+        let (snd_una_b, _, rcv_nxt_b, _, _, _) = b.slots[sid.slot].as_ref().unwrap().connection.batch_test_snapshot(now + 100);
+        let ghost_ack = snd_una_b.wrapping_sub(10);
+        // Seed a known accepted traffic class first.
+        let init_seg = encode_seg(
+            ip,
+            seg_hdr(41000, 9000, rcv_nxt_b, snd_una_b, wire::ACK, 65_535),
+            wire::Options::default(),
+            b"seed",
+        );
+        b.input_with_traffic_class(now + 50, ip, 0x28, &init_seg).unwrap();
+        assert_eq!(b.received_traffic_class(sid), Ok(Some(0x28)));
+        assert_eq!(b.read(sid, &mut [0u8; 16]), Ok(4));
+        let rcv_after = rcv_nxt_b.wrapping_add(4);
+
+        let ghost_pkts: Vec<Vec<u8>> = (0..3)
+            .map(|k| {
+                encode_seg(
+                    ip,
+                    seg_hdr(41000, 9000, rcv_after.wrapping_add((k * mss) as u32), ghost_ack, wire::ACK, 65_535),
+                    wire::Options::default(),
+                    &vec![0xCCu8; mss],
+                )
+            })
+            .collect();
+        let mut batch: Vec<BatchSegment<'_>> = ghost_pkts
+            .iter()
+            .map(|p| BatchSegment {
+                ip,
+                traffic_class: 0xFC,
+                tcp: p,
+                metadata: crate::RxPacketMetadata { tcp_checksum_verified: true, ..Default::default() },
+                backing: None,
+                rss_hash: 0x1234_5678,
+            })
+            .collect();
+        let summary = b.input_batch(now + 100, &mut batch).unwrap();
+        assert_eq!(summary.gro_coalesced, 0, "Ghost ACK must never coalesce in batch GRO");
+        assert_eq!(b.readable_bytes(sid), Ok(0), "Ghost ACK payload must not be delivered");
+        assert_eq!(
+            b.received_traffic_class(sid),
+            Ok(Some(0x28)),
+            "rejected Ghost ACK batch must not overwrite received_traffic_class"
+        );
+
+        // Valid batch GRO run with real ACK >= ISS+1 DOES coalesce and updates received_traffic_class.
+        let valid_pkts: Vec<Vec<u8>> = (0..3)
+            .map(|k| {
+                encode_seg(
+                    ip,
+                    seg_hdr(41000, 9000, rcv_after.wrapping_add((k * mss) as u32), snd_una_b, wire::ACK, 65_535),
+                    wire::Options::default(),
+                    &vec![0x55u8; mss],
+                )
+            })
+            .collect();
+        let mut valid_batch: Vec<BatchSegment<'_>> = valid_pkts
+            .iter()
+            .map(|p| BatchSegment {
+                ip,
+                traffic_class: 0x48,
+                tcp: p,
+                metadata: crate::RxPacketMetadata { tcp_checksum_verified: true, ..Default::default() },
+                backing: None,
+                rss_hash: 0x1234_5678,
+            })
+            .collect();
+        let ok_sum = b.input_batch(now + 200, &mut valid_batch).unwrap();
+        assert_eq!((ok_sum.processed, ok_sum.gro_coalesced), (3, 2));
+        assert_eq!(b.readable_bytes(sid), Ok(3 * mss));
+        assert_eq!(b.received_traffic_class(sid), Ok(Some(0x48)));
     }
 }
