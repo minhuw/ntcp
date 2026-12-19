@@ -2227,6 +2227,170 @@ fn close_in_syn_sent_elicits_rst_on_delayed_syn_ack() {
     }
 }
 
+#[test]
+fn proto_mem_drop_does_not_update_received_traffic_class_or_link() {
+    // 1) Unmanaged Endpoint: both in-order rcv_queue ProtoMem drop and OOO ProtoMem drop
+    //    must leave received_traffic_class unchanged.
+    {
+        let mut cfg = EndpointConfig {
+            max_connections: 8,
+            max_listeners: 1,
+            connection: ConnectionConfig {
+                nagle: false,
+                sack: false,
+                timestamps: false,
+                delayed_ack_us: 0,
+                receive_capacity: 65_536,
+                ..ConnectionConfig::default()
+            },
+            ..EndpointConfig::default()
+        };
+        let (mut a, mut b, _, client, server) = est_cfg(cfg.clone());
+        b.config.max_buffer_bytes = b.buffer_bytes();
+
+        a.write(client, &[0x11; 100]).unwrap();
+        let seg1 = packets(&mut a, 100);
+        assert_eq!(seg1.len(), 1);
+        a.write(client, &[0x22; 100]).unwrap();
+        let seg2 = packets(&mut a, 200);
+        assert_eq!(seg2.len(), 1);
+
+        // First segment is force-admitted into empty queue -> updates received_traffic_class to 0x28.
+        assert_eq!(
+            b.input_with_traffic_class(300, seg1[0].0, 0x28, &seg1[0].1),
+            Ok(InputDisposition::Processed)
+        );
+        assert_eq!(b.received_traffic_class(server), Ok(Some(0x28)));
+        assert_eq!(b.drop_counts()[DropReason::ProtoMem], 0);
+
+        // Second segment arrives while readable != 0 and buffer budget is exhausted -> ProtoMem drop!
+        // received_traffic_class MUST remain 0x28 (not overwritten with 0xB8).
+        assert_eq!(
+            b.input_with_traffic_class(400, seg2[0].0, 0xB8, &seg2[0].1),
+            Ok(InputDisposition::Processed)
+        );
+        assert_eq!(b.drop_counts()[DropReason::ProtoMem], 1);
+        assert_eq!(b.received_traffic_class(server), Ok(Some(0x28)));
+
+        // Drain unread data so memory frees up; re-delivery of seg2 succeeds and updates metadata.
+        let mut buf = [0u8; 256];
+        assert_eq!(b.read(server, &mut buf), Ok(100));
+        assert_eq!(
+            b.input_with_traffic_class(500, seg2[0].0, 0x48, &seg2[0].1),
+            Ok(InputDisposition::Processed)
+        );
+        assert_eq!(b.received_traffic_class(server), Ok(Some(0x48)));
+
+        // Also check OOO ProtoMem drop preserves received_traffic_class.
+        cfg.connection.sack = true;
+        cfg.connection.receive_capacity = 2048;
+        let (mut a2, mut b2, _, c2, s2) = est_cfg(cfg);
+        // Deliver initial segment with TC 0x34.
+        a2.write(c2, b"seed").unwrap();
+        let seed_pkt = packets(&mut a2, 10);
+        b2.input_with_traffic_class(20, seed_pkt[0].0, 0x34, &seed_pkt[0].1).unwrap();
+        assert_eq!(b2.received_traffic_class(s2), Ok(Some(0x34)));
+        let _ = b2.read(s2, &mut buf);
+        // Generate 60 tiny 1-byte segments and deliver odd ones OOO with TC 0xE0 until ProtoMem drops occur.
+        let mut tiny = Vec::new();
+        for k in 0..60u8 {
+            a2.write(c2, &[k]).unwrap();
+            let p = packets(&mut a2, 30 + u64::from(k));
+            tiny.push(p[0].clone());
+        }
+        // First deliver 22 OOO segments with TC 0x34 to fill the OOO receive memory limit.
+        for (idx, (ip, bytes)) in tiny.iter().skip(1).step_by(2).take(22).enumerate() {
+            b2.input_with_traffic_class(100 + idx as u64, *ip, 0x34, bytes).unwrap();
+            let _ = packets(&mut b2, 100 + idx as u64);
+        }
+        assert_eq!(b2.drop_counts()[DropReason::ProtoMem], 0);
+        assert_eq!(b2.received_traffic_class(s2), Ok(Some(0x34)));
+        // Next OOO segment overflows OOO receive memory -> ProtoMem drop MUST NOT overwrite TC!
+        let (ooo_ip, ooo_bytes) = &tiny[1 + 22 * 2];
+        b2.input_with_traffic_class(200, *ooo_ip, 0xE0, ooo_bytes).unwrap();
+        assert_eq!(b2.drop_counts()[DropReason::ProtoMem], 1);
+        assert_eq!(b2.received_traffic_class(s2), Ok(Some(0x34)));
+    }
+
+    // 2) Managed Endpoint: ProtoMem drop must preserve BOTH received_traffic_class AND received_link.
+    {
+        use core::net::{IpAddr, Ipv4Addr, SocketAddr};
+        let client_ip = Ipv4Addr::new(10, 0, 0, 1);
+        let server_ip = Ipv4Addr::new(10, 0, 0, 2);
+        let client_addr = SocketAddr::new(IpAddr::V4(client_ip), 49_001);
+        let server_addr = SocketAddr::new(IpAddr::V4(server_ip), 8080);
+
+        let mut provider = crate::test_support::SimpleProvider::new(1, server_ip);
+        let link_a = provider.link;
+        let link_b = provider
+            .service
+            .register_link(ntcp_path::InterfaceKey(2), 1500)
+            .unwrap();
+
+        let scfg = EndpointConfig {
+            max_connections: 8,
+            max_listeners: 2,
+            connection: ConnectionConfig {
+                nagle: false,
+                sack: false,
+                timestamps: false,
+                delayed_ack_us: 0,
+                receive_capacity: 65_536,
+                ..ConnectionConfig::default()
+            },
+            ..EndpointConfig::default()
+        };
+        let mut srv = crate::test_support::make_endpoint(scfg.clone(), 41, 0);
+        srv.enable_managed_paths(provider.service.context()).unwrap();
+        srv.enable_output_reservations().unwrap();
+        let listener = srv.listen(server_addr, 4).unwrap();
+
+        let mut cli = crate::test_support::make_endpoint(scfg, 42, 0);
+        let cid = cli.connect(0, client_addr, server_addr).unwrap();
+        let syn = crate::test_support::drain_endpoint(&mut cli, 0);
+        srv.input_with_path_provider(
+            10, link_a, syn[0].0.ip, 0, Ipv4Options::default(), &syn[0].1,
+            RxPacketMetadata::default(), 0, &mut provider,
+        ).unwrap();
+        let mut out = [0u8; 2048];
+        let (polled, att) = srv.poll_reserved_transmit_with_path_provider(10, &mut out, 32, &mut provider).unwrap();
+        let sa_tx = polled.packet.unwrap();
+        let sa_bytes = out[..sa_tx.len].to_vec();
+        srv.accept_transmit(10, att.unwrap()).unwrap();
+        cli.input(20, sa_tx.ip, &sa_bytes).unwrap();
+        let ack = crate::test_support::drain_endpoint(&mut cli, 20);
+        srv.input_with_path_provider(
+            30, link_a, ack[0].0.ip, 0, Ipv4Options::default(), &ack[0].1,
+            RxPacketMetadata::default(), 0, &mut provider,
+        ).unwrap();
+        let sid = srv.accept(listener).unwrap();
+
+        srv.config.max_buffer_bytes = srv.buffer_bytes();
+        cli.write(cid, &[0xAA; 100]).unwrap();
+        let seg1 = crate::test_support::drain_endpoint(&mut cli, 40);
+        cli.write(cid, &[0xBB; 100]).unwrap();
+        let seg2 = crate::test_support::drain_endpoint(&mut cli, 50);
+
+        srv.input_with_path_provider(
+            60, link_a, seg1[0].0.ip, 0x24, Ipv4Options::default(), &seg1[0].1,
+            RxPacketMetadata::default(), 0, &mut provider,
+        ).unwrap();
+        assert_eq!(srv.received_traffic_class(sid), Ok(Some(0x24)));
+        assert_eq!(srv.received_link(sid), Ok(Some(link_a)));
+        assert_eq!(srv.drop_counts()[DropReason::ProtoMem], 0);
+
+        // Second segment arrives on link_b with TC 0x9C and is dropped via ProtoMem ->
+        // BOTH received_traffic_class AND received_link MUST stay unchanged!
+        srv.input_with_path_provider(
+            70, link_b, seg2[0].0.ip, 0x9C, Ipv4Options::default(), &seg2[0].1,
+            RxPacketMetadata::default(), 0, &mut provider,
+        ).unwrap();
+        assert_eq!(srv.drop_counts()[DropReason::ProtoMem], 1);
+        assert_eq!(srv.received_traffic_class(sid), Ok(Some(0x24)));
+        assert_eq!(srv.received_link(sid), Ok(Some(link_a)));
+    }
+}
+
 #[path = "endpoint_time_wait_tests.rs"]
 mod time_wait;
 #[path = "endpoint_timer_wheel_tests.rs"]

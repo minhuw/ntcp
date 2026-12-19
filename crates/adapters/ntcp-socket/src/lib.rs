@@ -969,11 +969,20 @@ fn copy_completion_family(p: *mut msghdr, mut m: msghdr, (lo, hi): (u32, u32), c
     (m.msg_namelen, m.msg_controllen) = (0, used);
     store(p, &m)
 }
-fn copy_recvmsg_timestamp(p: *mut msghdr, mut m: msghdr, inq: Option<i32>, stamp: Option<(i32, &[u8])>) -> Result<()> {
+fn copy_recvmsg_control(
+    p: *mut msghdr,
+    mut m: msghdr,
+    inq: Option<i32>,
+    stamp: Option<(i32, &[u8])>,
+    tclass: Option<i32>,
+    pktinfo: Option<&[u8]>,
+) -> Result<()> {
     let mut used = 0;
     m.msg_flags = 0;
     if let Some(inq) = inq { push_cmsg(&mut m, &mut used, 6, 36, &inq.to_ne_bytes())?; }
     if let Some((kind, stamp)) = stamp { push_cmsg(&mut m, &mut used, SOL_SOCKET, kind, stamp)?; }
+    if let Some(tc) = tclass { push_cmsg(&mut m, &mut used, IPPROTO_IPV6, IPV6_TCLASS, &tc.to_ne_bytes())?; }
+    if let Some(pkt) = pktinfo { push_cmsg(&mut m, &mut used, IPPROTO_IPV6, IPV6_PKTINFO, pkt)?; }
     m.msg_controllen = used;
     copy_out((p as usize + std::mem::offset_of!(msghdr, msg_namelen)) as *mut u8, &m.msg_namelen.to_ne_bytes())?;
     copy_out((p as usize + std::mem::offset_of!(msghdr, msg_controllen)) as *mut u8, &m.msg_controllen.to_ne_bytes())?;
@@ -1070,10 +1079,13 @@ pub unsafe extern "C" fn ntcp_managed_recvmsg(fd: i32, p: *mut msghdr, flags: i3
             }
             let inq = call(id, Op::Inq(if flags & MSG_PEEK != 0 { 0 } else { bytes.len() }))?;
             let stamp = call(id, Op::RxTimestamp(bytes.len()))?;
-            copy_recvmsg_timestamp(
+            let ipv6 = call(id, Op::RxIpv6Control)?;
+            copy_recvmsg_control(
                 p, m,
                 (inq.timeout_us != 0).then_some(inq.value),
                 (!stamp.bytes.is_empty()).then_some((stamp.value, &stamp.bytes)),
+                (ipv6.value >= 0).then_some(ipv6.value),
+                (!ipv6.bytes.is_empty()).then_some(&ipv6.bytes),
             )
         })
     }) as ssize_t
@@ -1169,6 +1181,15 @@ pub unsafe extern "C" fn ntcp_managed_setsockopt(
             call(id, Op::SetLinger(onoff, linger))?;
             return Ok(0);
         }
+        if level == IPPROTO_IPV6 {
+            if len < 4 { return Err(EINVAL); }
+            let value = if p.is_null() { 0 } else { load(p.cast::<i32>())? };
+            call(id, Op::Set(level, name, value))?;
+            return Ok(0);
+        }
+        if level == IPPROTO_IP && matches!(name, IP_TTL | IP_FREEBIND) && len == 0 {
+            return Err(EINVAL);
+        }
         if p.is_null() { return Err(EFAULT); }
         if let Some(send) = timeout_option(level, name) {
             if len < 16 { return Err(EINVAL); }
@@ -1179,8 +1200,7 @@ pub unsafe extern "C" fn ntcp_managed_setsockopt(
             let _ = load(p.cast::<[i32; 2]>())?;
         }
         let value = match (level, name) {
-            (IPPROTO_IP, IP_FREEBIND) if len == 0 => return Err(EINVAL),
-            (IPPROTO_IP, IP_FREEBIND) if len < 4 => load(p.cast::<u8>())? as i32,
+            (IPPROTO_IP, IP_FREEBIND | IP_TTL) if len < 4 => load(p.cast::<u8>())? as i32,
             (IPPROTO_IP, IP_TOS | IP_MTU_DISCOVER) if len == 1 => load(p.cast::<u8>())? as i32,
             (IPPROTO_IP, IP_TOS | IP_MTU_DISCOVER) if len != 4 => return Err(EINVAL),
             _ if len < 4 => return Err(EINVAL),
@@ -1241,10 +1261,16 @@ pub unsafe extern "C" fn ntcp_managed_getsockopt(
             let op = if option == 1 { Op::TransportPrefix(option, req) } else { Op::Transport(option) };
             return write_opt(p, len, &call(id, op)?.bytes, req);
         }
-        let value = call(id, Op::Get(level, name))?.value.to_ne_bytes();
+        let raw = call(id, Op::Get(level, name))?.value;
         let req = requested as usize;
-        let cap = if level == IPPROTO_IP && matches!(name, IP_TOS | IP_MTU_DISCOVER) && (1..4).contains(&req) { 1 } else { req };
-        write_opt(p, len, &value, cap)
+        if level == IPPROTO_IP
+            && matches!(name, IP_TOS | IP_TTL | IP_MTU_DISCOVER | IP_FREEBIND)
+            && (1..4).contains(&req)
+            && (0..=255).contains(&raw)
+        {
+            return write_opt(p, len, &[raw as u8], 1);
+        }
+        write_opt(p, len, &raw.to_ne_bytes(), req)
     }) as i32
 }
 #[unsafe(no_mangle)]

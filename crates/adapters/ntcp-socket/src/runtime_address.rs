@@ -97,6 +97,9 @@ impl Socket {
     pub(super) fn wire_discover(&self, wire: IpAddr) -> i32 {
         if wire.is_ipv4() { self.discover } else { self.ipv6_discover }
     }
+    pub(super) fn wire_hop_limit(&self, wire: IpAddr, default: u8) -> u8 {
+        if wire.is_ipv4() { self.ttl } else { self.ipv6_unicast_hops }.unwrap_or(default)
+    }
     pub(super) fn set_wire_ip_policy(&mut self, wire: IpAddr, tos: u8, discover: i32) {
         if wire.is_ipv4() { (self.tos, self.discover) = (tos, discover); }
         else { (self.ipv6_tclass, self.ipv6_discover) = (tos, discover); }

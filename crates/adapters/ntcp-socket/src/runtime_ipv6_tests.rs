@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT AND GPL-2.0-or-later
 use super::*;
-use crate::test_support::{MockIo, MockIoState, icmp6_error, ipv4_packet, ipv6_packet, ipv6_tcp, run_child};
+use crate::test_support::{MockIo, MockIoState, icmp6_error, ipv4_packet, ipv6_packet, ipv6_tcp};
+#[cfg(feature = "linux")]
+use crate::test_support::run_child;
 use ntcp_io::{Payload, ZeroCopyCapabilities};
 use std::net::Ipv6Addr;
 use std::sync::{Arc, Mutex};
@@ -24,7 +26,8 @@ fn owner_at(local: IpAddr, ecn: bool, dscp: u8, segment_routes: Vec<crate::Segme
     let mut cfg = SocketConfig::new("external", local);
     (cfg.segment_routes, cfg.io.prefix, cfg.tcp.dscp) = (segment_routes, Some(if local.is_ipv6() { 64 } else { 24 }), dscp);
     let c = &mut cfg.tcp.connection;
-    (c.ecn, c.timestamps, c.delayed_ack_us, c.mss, c.send_ip_payload_limit, c.rto_min_us) = (ecn, timestamps, 0, 1460, 65515, 200_000);
+    (c.ecn, c.ecn_initiate, c.timestamps, c.delayed_ack_us, c.adaptive_ack, c.mss, c.send_ip_payload_limit, c.rto_min_us) =
+        (ecn, ecn, timestamps, 0, false, 1460, 65515, 200_000);
     let (io, st) = mock_io(1520, false);
     let mut o = Owner::external_backend(&cfg, eth_io(io, [2; 6], Some([4; 6]))).unwrap(); o.test_now = Some(0); (o, st)
 }
@@ -192,7 +195,7 @@ fn link_local_peers() -> [(Owner, Wire); 2] { [owner_at("fe80::2".parse().unwrap
 fn two_port_owner(first: &str, second: &str) -> (Owner, [Wire; 2]) {
     let mut cfg = SocketConfig::new("external", first.parse::<IpAddr>().unwrap()); cfg.io.prefix = Some(64);
     cfg.ports.push(crate::PortConfig { name: "b".into(), interface: "external-b".into(), address: second.parse().unwrap(), prefix: Some(64), next_hop_mac: None, gateways: Vec::new(), neighbors: Vec::new() });
-    let c = &mut cfg.tcp.connection; (c.timestamps, c.delayed_ack_us, c.mss, c.send_ip_payload_limit) = (false, 0, 1460, 65515);
+    let c = &mut cfg.tcp.connection; (c.timestamps, c.delayed_ack_us, c.adaptive_ack, c.mss, c.send_ip_payload_limit) = (false, 0, false, 1460, 65515);
     let pairs = [mock_io(1520, false), mock_io(1520, false)]; let states = [pairs[0].1.clone(), pairs[1].1.clone()];
     let mut o = Owner::external_backends(&cfg, pairs.into_iter().enumerate().map(|(i, (io, _))| eth_io(io, [2 + i as u8; 6], Some([8 + i as u8; 6]))).collect()).unwrap();
     o.test_now = Some(0); (o, states)
@@ -285,7 +288,7 @@ fn passive_link_local_inherits_listener_options_and_bumps_epollet_generation() {
 
 fn nd_owner_gso(mtus: [Option<u32>; 2], gso: Option<ntcp::GsoLimits>) -> (Owner, [Wire; 3]) {
     let mut cfg = SocketConfig::new("external", "fe80::9".parse::<IpAddr>().unwrap());
-    (cfg.io.prefix, cfg.io.gso, cfg.tcp.connection.timestamps, cfg.tcp.connection.delayed_ack_us) = (Some(64), gso, false, 0);
+    (cfg.io.prefix, cfg.io.gso, cfg.tcp.connection.timestamps, cfg.tcp.connection.delayed_ack_us, cfg.tcp.connection.adaptive_ack) = (Some(64), gso, false, 0, false);
     for name in ["b", "c"] { cfg.ports.push(crate::PortConfig { name: name.into(), interface: format!("external-{name}"), address: "fe80::1".parse().unwrap(), prefix: Some(64), next_hop_mac: None, gateways: Vec::new(), neighbors: Vec::new() }); }
     let pairs = [mock_io(1520, gso.is_some()), mock_io(mtus[0].unwrap_or(1520), gso.is_some()), mock_io(mtus[1].unwrap_or(1520), gso.is_some())];
     let states = [pairs[0].1.clone(), pairs[1].1.clone(), pairs[2].1.clone()];
@@ -377,7 +380,8 @@ fn neighbor_discovery_dad_ipv4_static_and_blocked_gso_zc() {
         if zc { send_zc(&mut a, s, reg.as_slice().as_ptr(), data.len()); } else { a.execute(s, Op::Write(data.clone())).unwrap(); }
         tick(&mut a, 1000); assert!(a.endpoint.is_output_reserved(id)); sa[1].lock().unwrap().sent.clear();
         a.input_link(1, &nd_na_pkt(peer_ip, own, peer_ip, MOVED), Default::default(), None, false);
-        for _ in 0..4 { tick(&mut a, 1000); }
+        tick(&mut a, 1000);
+        for _ in 0..3 { tick(&mut a, 100); }
         let frames: Vec<_> = { let mut st = sa[1].lock().unwrap(); let mut out: Vec<_> = st.sent.drain(..).collect(); for p in &st.held_zc { let mut f = p.header.clone(); for part in &p.payload { f.extend_from_slice(part.as_slice()); } out.push(f); } out };
         assert_eq!(frames.len(), 3);
         for f in &frames { let eth = ntcp_ethernet::parse_ethernet(f).unwrap(); assert_eq!(eth.destination, MOVED); peers[0].0.input_ip_metadata(eth.payload, Default::default(), None); }

@@ -151,7 +151,7 @@ fn receive_errors_tx_timestamp_eviction_fallback_and_output_error() {
     let bytes = vec![7u8; 150000]; let (mut r, res) = req(c, Op::Wait(Box::new(Op::Send(vec![(bytes.as_ptr() as usize, 150000)], MSG_ZEROCOPY)), None));
     assert!(!a.service(&mut r)); a.pending.push_back(r); st.lock().unwrap().output_error = Some(io::ErrorKind::BrokenPipe);
     let (_tx, rx) = mpsc::sync_channel(1); a.run(rx, -1, &std::sync::atomic::AtomicBool::new(false));
-    assert_eq!((res.recv().unwrap().unwrap().value, a.sockets[&c].zc_reserved), (4380, 0));
+    assert_eq!((res.recv().unwrap().unwrap().value, a.sockets[&c].zc_reserved), (4344, 0));
 }
 
 #[test]
@@ -343,7 +343,7 @@ fn scheduled_refill_isolation_rx_retention_linger_gso_and_clock() {
     st.lock().unwrap().block_port = None; advance(&mut a, 1000); a.service_egress().unwrap(); rx_batch(&mut a);
     assert_eq!((tinfo(&a, held).received_mss, a.endpoint.peek_rx_timestamps(held, 10037).unwrap().unwrap().timestamps.software.unwrap().value, rd(&mut a, cs[0], 10037)), (1000, 123456, vec![0x51; 10037]));
 
-    // Zero-linger RST vs lingering close + software GSO midrange MTU shrink + backend_config + clock_reads == 22.
+    // Zero-linger RST vs lingering close + software GSO midrange MTU shrink + backend_config + clock_reads == 25.
     let (mut a, mut b, cs, srvs, st) = scheduled_pair(2); let cids = cs.map(|id| connection(&a, id));
     a.execute(cs[0], Op::SetLinger(1, 0)).unwrap(); wr(&mut a, cs[0], vec![5; 20]);
     let (mut cl0, rx0) = req(cs[0], Op::Close); assert!(!a.service(&mut cl0)); a.service_egress().unwrap();
@@ -352,6 +352,7 @@ fn scheduled_refill_isolation_rx_retention_linger_gso_and_clock() {
     a.execute(cs[1], Op::SetLinger(1, 30)).unwrap(); wr(&mut a, cs[1], vec![5; 20]);
     let (mut cl1, rx1) = req(cs[1], Op::Close); assert!(!a.service(&mut cl1)); a.service_egress().unwrap(); assert!(!a.service(&mut cl1));
     deliver_scheduled(&mut a, &mut b, &st);
+    advance(&mut b, 250_000); b.endpoint.on_timeout(b.now(), BUDGET).unwrap(); deliver_scheduled(&mut a, &mut b, &st);
     assert!(a.endpoint.state(cids[1]) == Ok(ntcp::State::FinWait2) && a.service(&mut cl1) && rx1.recv().unwrap().unwrap().value == 0 && rd(&mut b, srvs[1], 20) == vec![5; 20]);
 
     let (mut a, mut b, cs, srvs, st) = scheduled_pair_gso(2, Some(SOFTWARE_GSO));
@@ -377,7 +378,7 @@ fn scheduled_refill_isolation_rx_retention_linger_gso_and_clock() {
     let (tx, rx) = mpsc::sync_channel(2);
     let reps: Vec<_> = [Op::Read(100), Op::Write(vec![2; 71])].into_iter().map(|op| { let (r, res) = req(srv, op); tx.send(r).unwrap(); res }).collect();
     drop(tx); let before = b.clock_reads; b.run(rx, -1, &std::sync::atomic::AtomicBool::new(false));
-    assert_eq!((reps[0].recv().unwrap().unwrap().bytes, reps[1].recv().unwrap().unwrap().value, b.clock_reads - before), (vec![1; 18], 71, 22));
+    assert_eq!((reps[0].recv().unwrap().unwrap().bytes, reps[1].recv().unwrap().unwrap().value, b.clock_reads - before), (vec![1; 18], 71, 24));
 }
 
 #[test]

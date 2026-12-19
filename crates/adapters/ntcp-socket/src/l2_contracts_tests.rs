@@ -255,6 +255,7 @@ fn ipv4_established_socket_upward_mtu_probe_after_route_increase() {
     sc.tcp.connection.pmtud = Some(ntcp::PmtudConfig::new(1500));
     sc.tcp.connection.timestamps = false;
     sc.tcp.connection.delayed_ack_us = 0;
+    sc.tcp.connection.adaptive_ack = false;
     sc.tcp.connection.initial_window = ntcp::InitialWindow::Iw10;
     let peer_ip: IpAddr = "10.73.0.3".parse().unwrap();
     sc.routes.push((
@@ -486,10 +487,12 @@ fn transfer_splice_and_sendfile_partial_under_16k_tx_chunk_slab() {
         ca.io.prefix = Some(24);
         ca.io.egress_capacity = 8;
         ca.tcp.connection.delayed_ack_us = 0;
+        ca.tcp.connection.adaptive_ack = false;
         let mut cb = SocketConfig::new("l2b-16k", Ipv4Addr::new(10, 73, 0, 3));
         cb.io.prefix = Some(24);
         cb.io.egress_capacity = 8;
         cb.tcp.connection.delayed_ack_us = 0;
+        cb.tcp.connection.adaptive_ack = false;
         let mut a = Node::new(ca, 1500, clocks.clone(), [2, 0, 0, 0, 0, 2], [2, 0, 0, 0, 0, 3], |_| {});
         let mem = ntcp_io::mem::AlignedRegion::allocate(16 * 1024, ntcp_io::mem::HugepagePolicy::RegularOnly).unwrap();
         let slab = ntcp_io::slab::TxChunkSlab::from_memory(mem, 1, 16 * 1024, &VTABLE).unwrap();
@@ -638,6 +641,7 @@ fn epollet_multi_alias_notsent_lowat_hysteresis_and_ack_drain_edges() {
     cfg.io.prefix = Some(24);
     cfg.io.egress_capacity = 8;
     cfg.tcp.connection.delayed_ack_us = 0;
+    cfg.tcp.connection.adaptive_ack = false;
     cfg.tcp.connection.timestamps = false;
     cfg.tcp.connection.nagle = false;
     cfg.tcp.connection.initial_window = ntcp::InitialWindow::Iw10;

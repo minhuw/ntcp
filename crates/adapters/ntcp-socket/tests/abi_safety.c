@@ -9,6 +9,78 @@
 #include <sys/wait.h>
 
 static void *bad = (void *)4096;
+#ifndef IPV6_UNICAST_HOPS
+#define IPV6_UNICAST_HOPS 16
+#endif
+#ifndef IPV6_V6ONLY
+#define IPV6_V6ONLY 26
+#endif
+#ifndef IPV6_RECVPKTINFO
+#define IPV6_RECVPKTINFO 49
+#endif
+#ifndef IPV6_RECVTCLASS
+#define IPV6_RECVTCLASS 66
+#endif
+#ifndef IPV6_TCLASS
+#define IPV6_TCLASS 67
+#endif
+
+static void check_sockopt_abi(int fd4, int fd6) {
+    const void *null_opt = NULL;
+    int def_ttl = get_opt_int(fd4, IPPROTO_IP, IP_TTL);
+    CHECK(def_ttl >= 1 && def_ttl <= 255);
+
+    unsigned char zero4[4] = {0, 0, 0, 0}, ff4[4] = {0xff, 0xff, 0xff, 0xff};
+    CHECK_ERRNO(setsockopt(fd4, IPPROTO_IP, IP_TTL, ff4, 0), EINVAL);
+    CHECK_ERRNO(setsockopt(fd4, IPPROTO_IP, IP_TTL, null_opt, 0), EINVAL);
+    for (socklen_t ol = 1; ol <= 3; ++ol) {
+        CHECK_ERRNO(setsockopt(fd4, IPPROTO_IP, IP_TTL, zero4, ol), EINVAL);
+        FAULT(setsockopt(fd4, IPPROTO_IP, IP_TTL, null_opt, ol));
+        FAULT(setsockopt(fd4, IPPROTO_IP, IP_TTL, bad, ol));
+        unsigned char ttl[4] = {(unsigned char)(40 + ol), 0xaa, 0xbb, 0xcc};
+        CHECK(!setsockopt(fd4, IPPROTO_IP, IP_TTL, ttl, ol));
+        CHECK(get_opt_int(fd4, IPPROTO_IP, IP_TTL) == (int)(40 + ol));
+        CHECK(!setsockopt(fd4, IPPROTO_IP, IP_TTL, ff4, ol));
+        CHECK(get_opt_int(fd4, IPPROTO_IP, IP_TTL) == 255);
+    }
+    FAULT(setsockopt(fd4, IPPROTO_IP, IP_TTL, null_opt, 4));
+    int bad_ttls[3] = {-2, 0, 256};
+    for (int i = 0; i < 3; ++i) CHECK_ERRNO(setsockopt(fd4, IPPROTO_IP, IP_TTL, &bad_ttls[i], 4), EINVAL);
+    int neg1 = -1, v77 = 77;
+    CHECK(!setsockopt(fd4, IPPROTO_IP, IP_TTL, &neg1, 4) && get_opt_int(fd4, IPPROTO_IP, IP_TTL) == def_ttl);
+    CHECK(!setsockopt(fd4, IPPROTO_IP, IP_TTL, &v77, 4));
+
+    socklen_t reqs[6] = {0, 1, 2, 3, 4, 8};
+    for (int i = 0; i < 6; ++i) {
+        unsigned char buf[8]; memset(buf, 0xa5, sizeof(buf));
+        socklen_t olen = reqs[i];
+        CHECK(!getsockopt(fd4, IPPROTO_IP, IP_TTL, buf, &olen));
+        if (reqs[i] == 0) {
+            CHECK(olen == 0 && buf[0] == 0xa5);
+        } else if (reqs[i] < 4) {
+            CHECK(olen == 1 && buf[0] == 77 && buf[1] == 0xa5 && buf[2] == 0xa5);
+        } else {
+            int out = 0; memcpy(&out, buf, 4);
+            CHECK(olen == 4 && out == 77 && buf[4] == 0xa5);
+        }
+    }
+
+    int v6_opts[5][2] = {
+        {IPV6_UNICAST_HOPS, 37},
+        {IPV6_RECVTCLASS, 1},
+        {IPV6_RECVPKTINFO, 1},
+        {IPV6_TCLASS, 0x28},
+        {IPV6_V6ONLY, 1},
+    };
+    for (int i = 0; i < 5; ++i) {
+        int opt = v6_opts[i][0], nz = v6_opts[i][1];
+        CHECK(!setsockopt(fd6, IPPROTO_IPV6, opt, &nz, 4) && get_opt_int(fd6, IPPROTO_IPV6, opt) == nz);
+        CHECK_ERRNO(setsockopt(fd6, IPPROTO_IPV6, opt, null_opt, 3), EINVAL);
+        FAULT(setsockopt(fd6, IPPROTO_IPV6, opt, bad, 4));
+        CHECK(!setsockopt(fd6, IPPROTO_IPV6, opt, null_opt, 4) && get_opt_int(fd6, IPPROTO_IPV6, opt) == 0);
+    }
+    CHECK(!setsockopt(fd4, IPPROTO_IP, IP_TTL, &neg1, 4) && get_opt_int(fd4, IPPROTO_IP, IP_TTL) == def_ttl);
+}
 /* Runtime lengths and visible local object sizes really emit the fortify ABI. */
 __attribute__((noinline)) static ssize_t checked_recv(int fd, size_t n) { char b[8]; return recv(fd, b, n, MSG_DONTWAIT); }
 __attribute__((noinline)) static ssize_t checked_recvfrom(int fd, size_t n) { char b[8]; return recvfrom(fd, b, n, MSG_DONTWAIT, NULL, NULL); }
@@ -52,6 +124,10 @@ static void native(void) {
     CHECK_ERRNO(epoll_wait(ep, bad, 0, 0), EINVAL);
     CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, pair) && write(pair[1], "x", 1) == 1);
     fortify(pair[0]);
+    int n4 = socket(AF_INET, SOCK_STREAM, 0), n6 = socket(AF_INET6, SOCK_STREAM, 0);
+    CHECK(n4 >= 0 && n6 >= 0);
+    check_sockopt_abi(n4, n6);
+    close(n6); close(n4);
     close(pair[0]); close(pair[1]); close(ep); close(pipes[0]); close(pipes[1]);
 }
 
@@ -60,7 +136,9 @@ static int descriptors(void) {
 }
 
 static void virtual_socket(void) {
-    int fd = socket(AF_INET, SOCK_STREAM, 0), ep = epoll_create1(0), one = 1, avail = 0; CHECK(fd >= 0 && ep >= 0);
+    int fd = socket(AF_INET, SOCK_STREAM, 0), fd6 = socket(AF_INET6, SOCK_STREAM, 0), ep = epoll_create1(0), one = 1, avail = 0; CHECK(fd >= 0 && fd6 >= 0 && ep >= 0);
+    check_sockopt_abi(fd, fd6);
+    CHECK(!close(fd6));
     socklen_t len = sizeof(struct sockaddr_in); struct sockaddr_in addr = {0};
     FAULT(bind(fd, bad, sizeof(addr))); FAULT(connect(fd, bad, sizeof(addr)));
     FAULT(getsockname(fd, bad, &len)); FAULT(getsockname(fd, (void *)&addr, bad));

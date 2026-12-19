@@ -8,7 +8,7 @@ type Wire = Arc<Mutex<MockIoState>>;
 fn remote(v6: bool, last: u8, port: u16) -> SocketAddr { SocketAddr::new(if v6 { format!("2001:db8::{last}") } else { format!("10.73.0.{last}") }.parse().unwrap(), port) }
 fn external(v6: bool, last: u8) -> (Owner, Wire) {
     let mut cfg = SocketConfig::new("external", remote(v6, last, 0).ip());
-    (cfg.io.prefix, cfg.tcp.connection.timestamps, cfg.tcp.connection.delayed_ack_us) = (Some(if v6 { 64 } else { 24 }), false, 0);
+    (cfg.io.prefix, cfg.tcp.connection.timestamps, cfg.tcp.connection.delayed_ack_us, cfg.tcp.connection.adaptive_ack) = (Some(if v6 { 64 } else { 24 }), false, 0, false);
     let (io, wire) = MockIo::new(ntcp_io::PacketLayer::Ethernet, 1500); wire.lock().unwrap().max_packet_len = Some(2048);
     let mut o = Owner::external_backend(&cfg, crate::EthernetPacketIo { io: Box::new(io), local_mac: [2; 6], next_hop_mac: Some([4; 6]) }).unwrap();
     o.test_now = Some(0); (o, wire)

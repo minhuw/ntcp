@@ -184,6 +184,8 @@ fn groups_and_gso_header_validation_and_encapsulation() {
     let mut buf = [0xaa; 40];
     assert_eq!((write_tcp_gso_ip_header(&mut buf[..20], v4_hdr, 3000), buf[0], buf[1], u16::from_be_bytes([buf[2], buf[3]])), (Ok(20), 0x45, 72, 3020));
     assert!(write_tcp_gso_ip_header(&mut buf[..19], v4_hdr, 3000).is_err() && write_tcp_gso_ip_header(&mut buf[..20], v4_hdr, 0).is_err() && write_tcp_gso_ip_header(&mut buf[..20], ntcp::IpHeader { hop_limit: 0, ..v4_hdr }, 100).is_err());
+    let v6_hdr = ntcp::IpHeader { ip: ip_meta("2001:db8::1".parse().unwrap(), "2001:db8::2".parse().unwrap()), hop_limit: 0, dscp: 18, ecn: 0 };
+    assert_eq!((write_tcp_gso_ip_header(&mut buf[..40], v6_hdr, 3000), buf[7]), (Ok(40), 0));
 
     for v6 in [false, true] {
         let (cfg, (local, remote)) = (gso_cfg(4), addresses(v6));

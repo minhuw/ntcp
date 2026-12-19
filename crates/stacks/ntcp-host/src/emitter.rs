@@ -179,7 +179,7 @@ pub fn write_tcp_gso_ip_header(
     header: ntcp::IpHeader,
     tcp_total_len: usize,
 ) -> Result<usize, Error> {
-    if tcp_total_len == 0 || header.hop_limit == 0 || header.dscp > 63 || header.ecn > 3 {
+    if tcp_total_len == 0 || (header.hop_limit == 0 && header.ip.source.is_ipv4()) || header.dscp > 63 || header.ecn > 3 {
         return Err(ntcp_ip::Error::Invalid.into());
     }
     match (header.ip.source, header.ip.destination) {

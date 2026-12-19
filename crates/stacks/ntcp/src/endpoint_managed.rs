@@ -549,7 +549,7 @@ impl Endpoint {
         }
         if let Some(index) = self.predicted_plain_input(ip, Some(&options), bytes) {
             return self
-                .input_predicted(now, index, traffic_class, bytes, &metadata, None)
+                .input_predicted(now, index, Some(arrival), traffic_class, bytes, &metadata, None)
                 .map_err(ManagedError::Endpoint);
         }
         self.input_with_factory(
@@ -618,7 +618,18 @@ impl Endpoint {
                 registration: None,
             };
             let result = self.path_factory(provider, request, |ep| {
-                ep.input_scoped(now, ip, zone, traffic_class, options, bytes, metadata)
+                ep.input_admitted(
+                    now,
+                    ip,
+                    scoped,
+                    Some(arrival),
+                    target,
+                    traffic_class,
+                    options,
+                    route,
+                    &segment,
+                    metadata,
+                )
             });
             if matches!(result, Err(ManagedError::Provider(_))) {
                 self.count_listen_drop(false);
@@ -633,7 +644,16 @@ impl Endpoint {
             result
         } else {
             self.input_admitted(
-                now, ip, scoped, target, traffic_class, options, route, &segment, metadata,
+                now,
+                ip,
+                scoped,
+                Some(arrival),
+                target,
+                traffic_class,
+                options,
+                route,
+                &segment,
+                metadata,
             )
             .map_err(ManagedError::Endpoint)
         };
@@ -739,6 +759,7 @@ impl Endpoint {
             let result = self.input_predicted(
                 now,
                 index,
+                Some(arrival),
                 traffic_class,
                 bytes,
                 &metadata,

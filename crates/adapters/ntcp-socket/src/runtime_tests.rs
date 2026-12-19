@@ -119,9 +119,10 @@ pub(super) mod pacing_tests {
 #[test]
 fn clock_routes_tfo_control_and_tcp_info_prefix() {
     const HALF: u64 = (1 << 31) * 1_000;
-    let mut a = owner(2); a.test_origin = 0;
+    let mut a = owner(2); let origin = a.test_origin; a.test_origin = 0;
     let boot = || { let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 }; assert_eq!(unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut t) }, 0); t.tv_sec as u64 * 1_000_000 + t.tv_nsec as u64 / 1_000 };
     let (b0, ticks) = (boot(), a.clock().unwrap()); assert!((b0..=boot()).contains(&ticks));
+    a.test_origin = origin;
     let fd = new(&mut a, SOCK_NONBLOCK); a.test_clock_failure = true;
     assert_eq!((a.clock(), a.execute(fd, Op::Connect("10.73.0.3:8080".parse().unwrap())).err()), (Err(EIO), Some(EIO)));
     let rt = Runtime::spawn(|| { let mut a = owner(2); a.test_clock_failure = true; Ok(a) }).unwrap();
@@ -441,14 +442,16 @@ fn short_write_single_tx_chunk_nonblocking_and_blocking() {
 fn send_advances_endpoint_clock_before_user_timeout_anchor() {
     let (mut a, mut b, c, srv, _) = pair();
     let cid = cid_of(&a, c);
-    a.test_now = Some(20_000);
-    b.test_now = Some(20_000);
-    a.endpoint.advance_clock(20_000).unwrap();
+    let base = a.now().max(b.now()).saturating_add(20_000);
+    let later = base.saturating_add(800);
+    a.test_now = Some(base);
+    b.test_now = Some(base);
+    a.endpoint.advance_clock(base).unwrap();
     a.endpoint.set_application_timeout(cid, Some(500)).unwrap();
 
     // Idle forward past the 500us user timeout without running on_timeout first.
-    a.test_now = Some(20_800);
-    b.test_now = Some(20_800);
+    a.test_now = Some(later);
+    b.test_now = Some(later);
     let data = b"fresh-clock";
     let (reply, rx) = mpsc::sync_channel(1);
     let mut req = Request {
@@ -462,8 +465,8 @@ fn send_advances_endpoint_clock_before_user_timeout_anchor() {
     assert!(a.service(&mut req));
     assert_eq!(rx.recv().unwrap().unwrap().value, data.len() as i32);
 
-    // Timeout check at 20_800 must NOT abort immediately since deadline is anchored to 20_800 + 500 = 21_300.
-    a.endpoint.on_timeout(20_800, BUDGET).unwrap();
+    // Timeout check at `later` must NOT abort immediately since deadline is anchored to `later + 500`.
+    a.endpoint.on_timeout(later, BUDGET).unwrap();
     assert_eq!(a.endpoint.state(cid), Ok(State::Established));
     pump(&mut a, &mut b);
     assert_eq!(b.execute(srv, Op::Read(64)).unwrap().bytes, data);

@@ -84,6 +84,7 @@ impl Node {
         cfg.io.prefix = Some(24);
         cfg.io.egress_capacity = 8;
         cfg.tcp.connection.delayed_ack_us = 0;
+        cfg.tcp.connection.adaptive_ack = false;
         let mac = [0x02, 0, 0, 0, 0, last];
         let peer_mac = [0x02, 0, 0, 0, 0, last ^ 1];
         Self::new(cfg, 1500, clocks, mac, peer_mac, |_| {})
@@ -373,11 +374,13 @@ pub(super) fn established_pair(
     ca.io.prefix = Some(24);
     ca.io.egress_capacity = 8;
     ca.tcp.connection.delayed_ack_us = 0;
+    ca.tcp.connection.adaptive_ack = false;
     cfg_a(&mut ca);
     let mut cb = SocketConfig::new("l2b", Ipv4Addr::new(10, 73, 0, 3));
     cb.io.prefix = Some(24);
     cb.io.egress_capacity = 8;
     cb.tcp.connection.delayed_ack_us = 0;
+    cb.tcp.connection.adaptive_ack = false;
     cfg_b(&mut cb);
 
     let mut a = Node::new(ca, 1500, clocks.clone(), [2, 0, 0, 0, 0, 2], [2, 0, 0, 0, 0, 3], |_| {});
@@ -427,8 +430,17 @@ pub(in crate::runtime) mod mock_net {
         c.initial_window = ntcp::InitialWindow::Rfc5681;
         c.congestion_algorithm = ntcp::CongestionAlgorithm::Reno;
         c.pacing = None;
+        c.timestamps = false;
         c.sack = false;
+        c.rack = false;
+        c.tlp = false;
+        c.prr = false;
         c.ecn = false;
+        c.ecn_initiate = false;
+        c.adaptive_ack = false;
+        c.rto_min_us = 1_000_000;
+        c.time_wait_us = 120_000_000;
+        ep.reuse_time_wait = false;
         c.coalesce_read_window_updates = false;
         c.send_ip_payload_limit = 65515;
         c.pmtud = Some(ntcp::PmtudConfig::new(1500));

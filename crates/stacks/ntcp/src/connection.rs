@@ -8413,6 +8413,7 @@ impl Connection {
                 );
             } else if self.learn_syn(segment, early) {
                 self.dropped = Some(DropReason::ProtoMem);
+                self.accepted_metadata = false;
             }
             if !valid_ack {
                 self.cold.fast_open_response = response;
@@ -10443,6 +10444,7 @@ impl Connection {
                 if offset != 0 {
                     self.cold.receive_events.ofo_drops += 1;
                     self.dropped = Some(DropReason::ProtoMem);
+                    self.accepted_metadata = false;
                     return;
                 }
                 self.ack_nomem = true;
@@ -10450,6 +10452,7 @@ impl Connection {
                 if self.receive.readable() != 0 {
                     self.cold.receive_events.rcv_queue_drops += 1;
                     self.dropped = Some(DropReason::ProtoMem);
+                    self.accepted_metadata = false;
                     return;
                 }
             }
@@ -10587,7 +10590,8 @@ impl Connection {
                     });
                 self.unacked_segments = self.unacked_segments.saturating_add(segments);
             } else if !payload.is_empty() {
-                self.dropped = Some(if IN_ORDER || outcome.refused {
+                let reason = if IN_ORDER || outcome.refused {
+                    self.accepted_metadata = false;
                     DropReason::ProtoMem
                 } else if skip == payload.len() {
                     DropReason::TcpOldData
@@ -10601,7 +10605,8 @@ impl Connection {
                     DropReason::TcpOverWindow
                 } else {
                     DropReason::TcpOfoMerge
-                });
+                };
+                self.dropped = Some(reason);
             }
             //= https://www.rfc-editor.org/rfc/rfc9293#section-3.10.7.4
             //# o A TCP implementation MAY send an ACK segment acknowledging RCV.NXT

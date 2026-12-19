@@ -51,7 +51,7 @@ fn fullwidth_shared_bounds_and_malformed_frames() {
     for cut in [0, 1, 39, 40, len - 1] { assert!(parse(&b[..cut]).is_err()); }
     let before = b.clone();
     for size in [65536, usize::MAX] { assert!(encode(&mut b, tx(true, size)).is_err() && b == before); }
-    for (dscp, ecn, hop) in [(64, 0, 1), (0, 4, 1), (0, 0, 0)] {
+    for (dscp, ecn, hop) in [(64, 0, 1), (0, 4, 1)] {
         let mut t = tx(true, 20); (t.dscp, t.ecn, t.hop_limit) = (dscp, ecn, hop);
         assert!(encode(&mut b, t).is_err() && b == before);
     }
@@ -193,7 +193,10 @@ fn fragmentation_opacity_and_srh() {
     assert_eq!(f1.encode(&mut pkt, 104, &d100[104..]), Ok(52));
     for next in [0, 43, 44, 50, 51, 60, 135, 139, 140] { assert_eq!(Fragmenter::new(h, next, 1, 100).unwrap_err(), Error::Invalid); }
     let mixed = Header { ip: IpMetadata { source: "192.0.2.1".parse().unwrap(), destination: h.ip.destination }, ..h };
-    assert_eq!((Fragmenter::new(h, 17, 1, 65536).unwrap_err(), Fragmenter::new(mixed, 17, 1, 100).unwrap_err(), Fragmenter::new(Header { hop_limit: 0, ..h }, 17, 1, 100).unwrap_err(), FRAGMENT_HEADER), (Error::Length, Error::Version, Error::Invalid, 8));
+    let f0 = Fragmenter::new(Header { hop_limit: 0, ..h }, 17, 1, d100.len()).unwrap();
+    let mut pkt0 = [0u8; 64];
+    let n0 = f0.encode(&mut pkt0, 0, &d100[..8]).unwrap();
+    assert_eq!((Fragmenter::new(h, 17, 1, 65536).unwrap_err(), Fragmenter::new(mixed, 17, 1, 100).unwrap_err(), parse_fragment(&pkt0[..n0]).unwrap().hop_limit, FRAGMENT_HEADER), (Error::Length, Error::Version, 0, 8));
 
     // Segment Routing Header
     let (src, fin) = (v6("2001:db8:1::1"), v6("2001:db8:d::9"));
@@ -322,10 +325,7 @@ fn destination_hop_limit_zero_is_processed_normally() {
         let p = parse(&b).unwrap();
         assert_eq!((p.hop_limit, p.ip, p.traffic_class, p.protocol, p.payload, quote_header(&b[..40]).unwrap(), parse(&b[..39]).unwrap_err(), parse(&b[..59]).unwrap_err()), (hop, t.ip, 0x97, 6, &[0xa5; 20][..], (t.ip, 40, 60, 6), Error::Truncated, Error::Length));
     }
-    for hop in [1, 64, 255] { t.hop_limit = hop; encode(&mut b, t).unwrap(); assert_eq!((b[7], parse(&b).unwrap().hop_limit), (hop, hop)); }
-    t.hop_limit = 0; let before = b;
-    assert_eq!(encode(&mut b, t), Err(Error::Invalid));
-    assert_eq!(b, before);
+    for hop in [0, 1, 64, 255] { t.hop_limit = hop; encode(&mut b, t).unwrap(); assert_eq!((b[7], parse(&b).unwrap().hop_limit), (hop, hop)); }
 }
 
 //= https://www.rfc-editor.org/rfc/rfc8200#section-3

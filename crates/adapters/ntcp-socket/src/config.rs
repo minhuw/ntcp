@@ -111,14 +111,32 @@ impl SocketConfig {
             max_listeners: DEFAULT_CONNECTIONS,
             max_control_packets: DEFAULT_CONNECTIONS,
             max_buffer_bytes: 128 * 1024 * 1024,
+            reuse_time_wait: true,
             ..ntcp::EndpointConfig::default()
         };
-        tcp.connection.receive_capacity = crate::runtime::BYTES;
-        tcp.connection.send_capacity = crate::runtime::BYTES;
-        tcp.connection.receive_capacity_max = 32 << 20;
-        tcp.connection.send_capacity_max = 4 << 20;
-        tcp.connection.mss = MSS;
-        tcp.connection.send_ip_payload_limit = if address.is_ipv4() { 1480 } else { 1460 };
+        let c = &mut tcp.connection;
+        c.receive_capacity = crate::runtime::BYTES;
+        c.send_capacity = crate::runtime::BYTES;
+        c.receive_capacity_max = 32 << 20;
+        c.send_capacity_max = 4 << 20;
+        c.mss = MSS;
+        c.send_ip_payload_limit = if address.is_ipv4() { 1480 } else { 1460 };
+        c.sack = true;
+        c.rack = true;
+        c.tlp = true;
+        c.timestamps = true;
+        c.ecn = true;
+        c.ecn_initiate = false;
+        c.initial_window = ntcp::InitialWindow::Iw10;
+        c.congestion_algorithm = ntcp::CongestionAlgorithm::Cubic;
+        c.cubic_hystart = true;
+        c.cubic_fast_convergence = true;
+        c.prr = true;
+        c.prr_pacing = false;
+        c.rto_min_us = 200_000;
+        c.adaptive_ack = true;
+        c.delayed_ack_us = 200_000;
+        c.time_wait_us = 60_000_000;
         Self {
             tcp,
             socket: SocketPolicy::default(),
@@ -418,6 +436,44 @@ impl SocketConfig {
                 }
                 "tcp.timer_wheel" => config.tcp.timer_wheel = timer_wheel(value)?,
                 "tcp.advertised_mss" => config.tcp.connection.advertised_mss = Some(number(value)?),
+                "tcp.congestion" => config.tcp.connection.congestion_algorithm = match value {
+                    "reno" => ntcp::CongestionAlgorithm::Reno,
+                    "cubic" => ntcp::CongestionAlgorithm::Cubic,
+                    _ => return Err(invalid()),
+                },
+                "tcp.cubic_hystart" => config.tcp.connection.cubic_hystart = parse_bool(value)?,
+                "tcp.cubic_fast_convergence" => config.tcp.connection.cubic_fast_convergence = parse_bool(value)?,
+                "tcp.recovery" => config.tcp.connection.recovery_algorithm = match value {
+                    "reno" => ntcp::RecoveryAlgorithm::Reno,
+                    "newreno" => ntcp::RecoveryAlgorithm::NewReno,
+                    _ => return Err(invalid()),
+                },
+                "tcp.initial_window" => config.tcp.connection.initial_window = match value {
+                    "rfc5681" => ntcp::InitialWindow::Rfc5681,
+                    "iw10" => ntcp::InitialWindow::Iw10,
+                    _ => return Err(invalid()),
+                },
+                "tcp.sack" => config.tcp.connection.sack = parse_bool(value)?,
+                "tcp.rack" => config.tcp.connection.rack = parse_bool(value)?,
+                "tcp.tlp" => config.tcp.connection.tlp = parse_bool(value)?,
+                "tcp.prr" => config.tcp.connection.prr = parse_bool(value)?,
+                "tcp.timestamps" => config.tcp.connection.timestamps = parse_bool(value)?,
+                "tcp.adaptive_ack" => config.tcp.connection.adaptive_ack = parse_bool(value)?,
+                "tcp.delayed_ack_us" => config.tcp.connection.delayed_ack_us = number(value)?,
+                "tcp.ecn" => {
+                    let (ecn, initiate) = match value {
+                        "off" => (false, false),
+                        "passive" => (true, false),
+                        "active" => (true, true),
+                        _ => return Err(invalid()),
+                    };
+                    config.tcp.connection.ecn = ecn;
+                    config.tcp.connection.ecn_initiate = initiate;
+                }
+                "tcp.rto_min_us" => config.tcp.connection.rto_min_us = number(value)?,
+                "tcp.time_wait_us" => config.tcp.connection.time_wait_us = number(value)?,
+                "tcp.reuse_time_wait" => config.tcp.reuse_time_wait = parse_bool(value)?,
+                "tcp.hop_limit" => config.tcp.hop_limit = number(value)?,
                 "tcp.pacing" => pacing_enabled = parse_bool(value)?,
                 "tcp.pacing_gain_percent" => { pacing.rate_gain_percent = number(value)?; tuned = true; }
                 "tcp.pacing_max_bytes_per_second" => { pacing.max_bytes_per_second = Some(number(value)?); tuned = true; }

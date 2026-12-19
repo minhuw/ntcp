@@ -39,9 +39,9 @@ fn logical_large_iov_partial_timeout_and_nonblock_override() {
     timestamp_set(&mut a, c, rep | ts::TX_SCHED | ts::TX_SOFTWARE | ts::TX_ACK);
     let (mut req, rx) = logical_request(&mut a, c, Op::Send(vec![(bytes.as_ptr() as usize, bytes.len())], MSG_EOR | MSG_ZEROCOPY));
     let dl = MonotonicTime::Real(Instant::now() + std::time::Duration::from_secs(1)); req.deadline = Some(dl);
-    assert!(!a.service(&mut req) && req.send.as_ref().unwrap().accepted == 4380); advance(&mut a, &mut b);
+    assert!(!a.service(&mut req) && req.send.as_ref().unwrap().accepted == 4344); advance(&mut a, &mut b);
     let before = timestamps::realtime(); timestamp_set(&mut a, c, 0); req.deadline = Some(MonotonicTime::Real(Instant::now()));
-    assert!(a.service(&mut req) && rx.recv().unwrap().unwrap().value == 4380 && zc_ranges(&a, c) == [(0, 0)] && timestamp_records(&a, c).iter().all(|r| r.1 == 4379 && r.2 > 0 && r.2 <= before));
+    assert!(a.service(&mut req) && rx.recv().unwrap().unwrap().value == 4344 && zc_ranges(&a, c) == [(0, 0)] && timestamp_records(&a, c).iter().all(|r| r.1 == 4343 && r.2 > 0 && r.2 <= before));
 
     let (mut a, mut b, c, srv, _) = pair(); timestamp_set(&mut a, c, rep | ts::TX_ACK);
     let (mut req, rx) = logical_request(&mut a, c, Op::SendTo(vec![(bytes.as_ptr() as usize, bytes.len())], 0, None, Some(ts::TX_SCHED | ts::TX_SOFTWARE)));
@@ -53,7 +53,7 @@ fn logical_large_iov_partial_timeout_and_nonblock_override() {
 
 #[test]
 fn logical_faults_max_count_close_later_page_fault_and_lowat() {
-    const SPACE: usize = 44 * 1460;
+    const SPACE: usize = 45 * 1448;
     let (page, bytes) = (unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize, vec![9u8; 150000]);
     assert_eq!(send::max_rw_count(), (i32::MAX as usize) & !(page - 1));
     for mode in 0..3 {
@@ -93,14 +93,14 @@ fn logical_faults_max_count_close_later_page_fault_and_lowat() {
     timestamp_allocator::failing(|| a.execute(c, Op::Set(IPPROTO_TCP, TCP_INQ, 1))).unwrap();
     assert!(a.sockets[&c].completions.capacity() == cap && a.timestamp_charge() == charge); advance(&mut a, &mut b);
     let mut send = req.send.take().unwrap();
-    assert!(timestamp_allocator::failing(|| a.finish_send(c, &mut send, Err(EAGAIN))).unwrap().value == 4380 && timestamp_records(&a, c).len() == 3 && a.sockets[&c].zc_reserved == 0);
+    assert!(timestamp_allocator::failing(|| a.finish_send(c, &mut send, Err(EAGAIN))).unwrap().value == 4344 && timestamp_records(&a, c).len() == 3 && a.sockets[&c].zc_reserved == 0);
 
     for lowat in [false, true] {
         let (mut a, mut b, c, srv, _) = pair(); a.execute(c, Op::Write(vec![0; 20000])).unwrap(); advance(&mut a, &mut b); advance(&mut a, &mut b);
         b.execute(srv, Op::Read(BYTES)).unwrap(); advance(&mut a, &mut b);
         a.execute(c, Op::Set(SOL_SOCKET, SO_SNDBUF, if lowat { 4608 } else { 1000 })).unwrap(); a.execute(c, Op::Set(IPPROTO_TCP, TCP_NODELAY, 1)).unwrap();
-        if lowat { a.execute(c, Op::Set(IPPROTO_TCP, TCP_NOTSENT_LOWAT, 4380)).unwrap(); }
-        assert!(a.execute(c, Op::Send(vec![(bytes.as_ptr() as usize, 4380)], MSG_EOR)).unwrap().value == 4380 && a.execute(c, Op::Send(vec![(1, 1)], MSG_MORE | MSG_EOR)).unwrap_err() == EAGAIN);
+        if lowat { a.execute(c, Op::Set(IPPROTO_TCP, TCP_NOTSENT_LOWAT, 4344)).unwrap(); }
+        assert!(a.execute(c, Op::Send(vec![(bytes.as_ptr() as usize, 4344)], MSG_EOR)).unwrap().value == 4344 && a.execute(c, Op::Send(vec![(1, 1)], MSG_MORE | MSG_EOR)).unwrap_err() == EAGAIN);
         let Handle::Connection(cid) = a.sockets[&c].handle else { unreachable!() };
         let mut pkt = [0; 1480]; while a.endpoint.poll_transmit(a.now(), &mut pkt, 32).unwrap().packet.is_some() {}
         a.advance_clock(20_000); a.endpoint.on_timeout(a.now(), BUDGET).unwrap();

@@ -1199,7 +1199,8 @@ pub(crate) struct Slot {
     pub(crate) connection: Box<Connection>,
     pub(crate) generation: u64,
     mark: u32,
-    received_dscp: Option<u8>,
+    received_traffic_class: Option<u8>,
+    received_link: Option<ntcp_path::LinkId>,
     pub(crate) ipv4_options: OutgoingIpv4Options,
     accepted_ready: bool,
     pub(crate) released: bool,
@@ -1521,6 +1522,7 @@ struct Listener {
     application_timeout_us: Option<u64>,
     handshake_retransmission_limit: Option<NonZeroU8>,
     user_mss: Option<u16>,
+    hop_limit: Option<u8>,
     address: SocketAddr,
     zone: Option<ntcp_path::LinkId>,
     backlog: usize,
@@ -2313,6 +2315,7 @@ impl Endpoint {
             application_timeout_us: None,
             handshake_retransmission_limit: None,
             user_mss: self.config.connection.user_mss,
+            hop_limit: None,
             address,
             zone,
             backlog,
@@ -2331,6 +2334,10 @@ impl Endpoint {
         self.events.remove(self.config.max_connections + id.slot);
         self.cleanup.push(id.slot);
         Ok(())
+    }
+
+    pub fn is_fast_open_early(&self, id: ConnectionId) -> bool {
+        self.retained_slot(id).is_ok_and(|s| s.fast_open_owner.is_some())
     }
 
     fn cleanup_one(&mut self) {
@@ -2895,7 +2902,8 @@ impl Endpoint {
             dscp: self.config.dscp,
             mark: 0,
             reuse_address: false,
-            received_dscp: None,
+            received_traffic_class: None,
+            received_link: None,
             ipv4_options: OutgoingIpv4Options::default(),
             explicit_route: false,
             received_ipv4_options: None,
@@ -4320,10 +4328,12 @@ impl Endpoint {
     }
 
     #[inline(always)]
-    fn input_predicted_backed(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn input_predicted_backed(
         &mut self,
         now: Instant,
         index: usize,
+        arrival_link: Option<ntcp_path::LinkId>,
         traffic_class: u8,
         bytes: &[u8],
         metadata: &crate::RxPacketMetadata,
@@ -4337,7 +4347,7 @@ impl Endpoint {
             let at = bytes.as_ptr() as usize;
             self.ingress_bytes = backing.is_some().then_some(at..at + bytes.len());
         }
-        let result = self.input_predicted(now, index, traffic_class, bytes, metadata, backing);
+        let result = self.input_predicted(now, index, arrival_link, traffic_class, bytes, metadata, backing);
         #[cfg(debug_assertions)]
         {
             self.ingress_bytes = None;
@@ -4387,7 +4397,7 @@ impl Endpoint {
             if let Some(index) =
                 self.tuples.predicted_ipv4_with_hash(destination, source, wire_ports, rss_hash)
             {
-                return self.input_predicted_backed(now, index, traffic_class, bytes, &metadata, frame);
+                return self.input_predicted_backed(now, index, None, traffic_class, bytes, &metadata, frame);
             }
         }
         let ip = IpMetadata { source: IpAddr::V4(source), destination: IpAddr::V4(destination) };
@@ -4610,7 +4620,7 @@ impl Endpoint {
                                 let ts_first_last = ts0.zip(prev_ts).map(|((first, _), last)| (first, last));
                                 let tc = segments[i + run_segs - 1].traffic_class;
                                 if self.input_gro_run(
-                                    now, index, tc, &seg0, seg_size, &payloads[..run_segs],
+                                    now, index, None, tc, &seg0, seg_size, &payloads[..run_segs],
                                     total_bytes, ts_first_last, last_push, &mut segments[i..i + run_segs],
                                 )? {
                                     summary.processed += run_segs;
@@ -4637,6 +4647,7 @@ impl Endpoint {
         &mut self,
         now: Instant,
         index: usize,
+        arrival_link: Option<ntcp_path::LinkId>,
         traffic_class: u8,
         first_segment: &wire::Segment<'_>,
         seg_size: usize,
@@ -4674,7 +4685,6 @@ impl Endpoint {
             slot.connection.receive_memory_low = true;
             slot.connection.hold_establishment = false;
             slot.connection.memory_pressure = false;
-            slot.received_dscp = Some(traffic_class >> 2);
 
             let mut scratch: [Option<RxFrame>; 32] = core::array::from_fn(|_| None);
             let backed = all_backed.then(|| {
@@ -4706,10 +4716,14 @@ impl Endpoint {
                 }
                 return Ok(false);
             }
-            if slot.connection.accepted_metadata
-                && slot.received_ipv4_options.as_ref().is_none_or(|o| !o.is_empty())
-            {
-                Self::save_ipv4_options(slot, Ipv4Options::default(), None);
+            if slot.connection.accepted_metadata {
+                slot.received_traffic_class = Some(traffic_class);
+                if let Some(link) = arrival_link {
+                    slot.received_link = Some(link);
+                }
+                if slot.received_ipv4_options.as_ref().is_none_or(|o| !o.is_empty()) {
+                    Self::save_ipv4_options(slot, Ipv4Options::default(), None);
+                }
             }
             if let Some((old, new)) = slot.connection.settle_receive_charge() {
                 endpoint.recharge(old, new);
@@ -4728,7 +4742,7 @@ impl Endpoint {
     ) -> Result<InputDisposition, EndpointError> {
         if let Some(index) = predicted {
             return self.input_predicted_backed(
-                now, index, seg.traffic_class, seg.tcp, &seg.metadata, Some(&mut seg.backing),
+                now, index, None, seg.traffic_class, seg.tcp, &seg.metadata, Some(&mut seg.backing),
             );
         }
         if let (IpAddr::V4(src), IpAddr::V4(dst)) = (seg.ip.source, seg.ip.destination) {
@@ -4766,7 +4780,7 @@ impl Endpoint {
         if zone.is_none()
             && let Some(index) = self.predicted_plain_input(ip, Some(&options), bytes)
         {
-            return self.input_predicted(now, index, traffic_class, bytes, &metadata, None);
+            return self.input_predicted(now, index, None, traffic_class, bytes, &metadata, None);
         }
         let Some((route, segment)) = self.ingress_admission(ip, zone, options, bytes, metadata)? else {
             return Ok(InputDisposition::Dropped);
@@ -4785,7 +4799,7 @@ impl Endpoint {
             zone,
         };
         let target = self.lookup(tuple);
-        self.input_admitted(now, ip, tuple, target, traffic_class, options, route, &segment, metadata)
+        self.input_admitted(now, ip, tuple, None, target, traffic_class, options, route, &segment, metadata)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4793,6 +4807,7 @@ impl Endpoint {
         &mut self,
         now: Instant,
         index: usize,
+        arrival_link: Option<ntcp_path::LinkId>,
         traffic_class: u8,
         received_options: Option<(&Ipv4Options, Option<&SourceRoute>)>,
         segment: &wire::Segment<'_>,
@@ -4807,7 +4822,7 @@ impl Endpoint {
             #[inline(always)]
             |endpoint, finish| {
                 endpoint.input_connection_turn::<PREDICTED>(
-                    now, index, traffic_class, received_options, segment, metadata, backing, finish,
+                    now, index, arrival_link, traffic_class, received_options, segment, metadata, backing, finish,
                 )
             },
         )
@@ -4819,6 +4834,7 @@ impl Endpoint {
         &mut self,
         now: Instant,
         index: usize,
+        arrival_link: Option<ntcp_path::LinkId>,
         traffic_class: u8,
         received_options: Option<(&Ipv4Options, Option<&SourceRoute>)>,
         segment: &wire::Segment<'_>,
@@ -4864,6 +4880,7 @@ impl Endpoint {
             && let Some(disposition) = self.reopen_time_wait(
                 Target::Connection(index),
                 slot.connection.scoped_tuple(),
+                arrival_link,
                 traffic_class,
                 received_options.map_or_else(Ipv4Options::default, |(options, _)| *options),
                 segment,
@@ -4899,7 +4916,6 @@ impl Endpoint {
         }
         slot.connection.hold_establishment = hold;
         slot.connection.memory_pressure = pressure;
-        slot.received_dscp = Some(traffic_class >> 2);
         let backing = (!segment.payload.is_empty() && backing.is_some()).then_some(backing);
         let admitted = if let Some(metadata) = metadata {
             if authorization.is_none()
@@ -4939,7 +4955,11 @@ impl Endpoint {
         if !PREDICTED && admitted {
             slot.fast_open_owner = authority;
         }
-        if slot.connection.accepted_metadata {
+        if slot.connection.accepted_metadata && dropped != Some(DropReason::ProtoMem) {
+            slot.received_traffic_class = Some(traffic_class);
+            if let Some(link) = arrival_link {
+                slot.received_link = Some(link);
+            }
             if let Some((options, route)) = received_options {
                 Self::save_ipv4_options(slot, *options, route.copied());
             } else if slot.received_ipv4_options.as_ref().is_none_or(|o| !o.is_empty()) {
@@ -4975,6 +4995,7 @@ impl Endpoint {
         now: Instant,
         ip: IpMetadata,
         tuple: ScopedTuple,
+        arrival_link: Option<ntcp_path::LinkId>,
         target: Option<Target>,
         traffic_class: u8,
         options: Ipv4Options,
@@ -4986,7 +5007,14 @@ impl Endpoint {
         let zone = tuple.zone;
         if let Some(Target::Connection(index)) = target {
             return self.input_connection::<false>(
-                now, index, traffic_class, Some((&options, route.as_ref())), segment, Some(&metadata), None,
+                now,
+                index,
+                arrival_link,
+                traffic_class,
+                Some((&options, route.as_ref())),
+                segment,
+                Some(&metadata),
+                None,
             );
         }
         self.clock(now)?;
@@ -5002,7 +5030,7 @@ impl Endpoint {
             if self.config.reuse_time_wait
                 && segment.header.flags & (SYN | ACK | RST) == SYN
                 && let Some(disposition) = self.reopen_time_wait(
-                    Target::TimeWait(index), tuple, traffic_class, options, segment, timestamps,
+                    Target::TimeWait(index), tuple, arrival_link, traffic_class, options, segment, timestamps,
                 )?
             {
                 return Ok(disposition);
@@ -5054,7 +5082,7 @@ impl Endpoint {
             }
             let iss = self.isn(tuple);
             return self.open_passive_child(
-                listener, None, tuple, iss, None, traffic_class, options, route, segment, timestamps,
+                listener, None, tuple, arrival_link, iss, None, traffic_class, options, route, segment, timestamps,
             );
         }
         self.reset_for(ip, zone, segment, route);
@@ -5068,6 +5096,7 @@ impl Endpoint {
         listener: ListenerId,
         replaces: Option<Target>,
         scoped: ScopedTuple,
+        arrival_link: Option<ntcp_path::LinkId>,
         iss: u32,
         ts_offset: Option<u32>,
         traffic_class: u8,
@@ -5077,12 +5106,13 @@ impl Endpoint {
         timestamps: RxPacketTimestamps,
     ) -> Result<InputDisposition, EndpointError> {
         let r = self.listeners[listener.slot].as_ref().unwrap();
-        let (app_timeout, hs_limit, caps, locks, rx_ranges) = (
+        let (app_timeout, hs_limit, caps, locks, rx_ranges, hop_limit) = (
             r.application_timeout_us,
             r.handshake_retransmission_limit,
             r.buffer_capacities,
             r.buffer_locks,
             r.rx_timestamp_capacity,
+            r.hop_limit,
         );
         let mut connection = match self.new_connection_with_buffers(
             scoped.tuple, iss, Some(syn), caps, locks, rx_ranges, timestamps,
@@ -5106,7 +5136,11 @@ impl Endpoint {
         match self.insert(connection, Some(listener), replaces) {
             Ok(id) => {
                 let slot = self.slots[id.slot].as_mut().unwrap();
-                slot.received_dscp = Some(traffic_class >> 2);
+                if let Some(hop_limit) = hop_limit {
+                    slot.hop_limit = hop_limit;
+                }
+                slot.received_traffic_class = Some(traffic_class);
+                slot.received_link = arrival_link;
                 Self::save_ipv4_options(slot, options, route);
                 Ok(InputDisposition::Processed)
             }
@@ -5196,10 +5230,12 @@ impl Endpoint {
         IpMetadata { source: ip.destination, destination: ip.source }
     }
 
-    fn input_predicted(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn input_predicted(
         &mut self,
         now: Instant,
         index: usize,
+        arrival_link: Option<ntcp_path::LinkId>,
         traffic_class: u8,
         bytes: &[u8],
         metadata: &crate::RxPacketMetadata,
@@ -5236,7 +5272,7 @@ impl Endpoint {
         )? else {
             return Ok(InputDisposition::Dropped);
         };
-        self.input_connection::<true>(now, index, traffic_class, None, segment, ancillary, backing)
+        self.input_connection::<true>(now, index, arrival_link, traffic_class, None, segment, ancillary, backing)
     }
 
     #[inline]
@@ -5426,10 +5462,12 @@ impl Endpoint {
     //# the timestamp contained in the incoming SYN is equal to the last
     //# timestamp seen on the connection in the TIME-WAIT state (for that
     //# direction of the data transfer).
+    #[allow(clippy::too_many_arguments)]
     fn reopen_time_wait(
         &mut self,
         target: Target,
         scoped: ScopedTuple,
+        arrival_link: Option<ntcp_path::LinkId>,
         traffic_class: u8,
         options: Ipv4Options,
         syn: &wire::Segment<'_>,
@@ -5469,7 +5507,7 @@ impl Endpoint {
             _ => None,
         };
         self.open_passive_child(
-            listener, Some(target), scoped, iss, Some(offset), traffic_class, options, route, syn, timestamps,
+            listener, Some(target), scoped, arrival_link, iss, Some(offset), traffic_class, options, route, syn, timestamps,
         )
         .map(Some)
     }
@@ -6970,18 +7008,54 @@ impl Endpoint {
     //# Time to Live (TTL):  The TTL value used to send TCP segments MUST be
     //# configurable (MUST-49).
     pub fn set_hop_limit(&mut self, id: ConnectionId, hop_limit: u8) -> Result<(), EndpointError> {
-        if hop_limit == 0 {
+        let is_ipv4 = self.slot(id)?.connection.tuple().local.is_ipv4();
+        if hop_limit == 0 && is_ipv4 {
             return Err(Error::InvalidArgument.into());
         }
         self.fast_path_drop_slot_egress(id.slot);
         self.slot_mut(id)?.hop_limit = hop_limit;
         Ok(())
     }
+    pub fn hop_limit(&self, id: ConnectionId) -> Result<u8, EndpointError> {
+        Ok(self.slot(id)?.hop_limit)
+    }
+    pub fn set_listener_hop_limit(
+        &mut self,
+        id: ListenerId,
+        hop_limit: u8,
+    ) -> Result<(), EndpointError> {
+        let l = self.listener_mut(id)?;
+        if hop_limit == 0 && l.address.is_ipv4() {
+            return Err(Error::InvalidArgument.into());
+        }
+        l.hop_limit = Some(hop_limit);
+        // Match Linux `tcp_v6_send_synack` / `tcp_v4_send_synack`: non-TFO half-open
+        // children still in `SynReceived` inherit the listener's current hop limit on
+        // subsequent SYN-ACK retransmissions (leaving TFO and already-established
+        // unaccepted children untouched).
+        let child_count = self.listeners[id.slot].as_ref().unwrap().children.len();
+        for idx in 0..child_count {
+            let child = self.listeners[id.slot].as_ref().unwrap().children[idx];
+            if let Ok(slot) = child.retained_slot_mut(&mut self.slots)
+                && slot.fast_open_owner.is_none()
+                && slot.connection.state() == State::SynReceived
+            {
+                slot.hop_limit = hop_limit;
+            }
+        }
+        Ok(())
+    }
     //= https://www.rfc-editor.org/rfc/rfc9293#section-3.9.1.9
     //# TCP implementations MAY pass the most recently received
     //# Differentiated Services field up to the application (MAY-9).
     pub fn received_dscp(&self, id: ConnectionId) -> Result<Option<u8>, EndpointError> {
-        Ok(self.slot(id)?.received_dscp)
+        Ok(self.slot(id)?.received_traffic_class.map(|tc| tc >> 2))
+    }
+    pub fn received_traffic_class(&self, id: ConnectionId) -> Result<Option<u8>, EndpointError> {
+        Ok(self.slot(id)?.received_traffic_class)
+    }
+    pub fn received_link(&self, id: ConnectionId) -> Result<Option<ntcp_path::LinkId>, EndpointError> {
+        Ok(self.slot(id)?.received_link)
     }
 
     //= https://www.rfc-editor.org/rfc/rfc9293#section-3.9.1.9
@@ -12461,5 +12535,80 @@ mod route2_bulk_tests {
             assert_eq!((a.write_urgent(bad, b"u"), a.write_shared(bad, crate::Payload::from_vec(Vec::new()), false, false, None)),
                 (Err(EndpointError::InvalidHandle), Err(EndpointError::InvalidHandle)));
         }
+    }
+
+    #[test]
+    fn listener_hop_limit_and_received_traffic_class() {
+        let now = 1_000_000;
+        let (mut a, mut b) = (
+            Endpoint::new(bulk_config(false, None), [1; 32], now, |_| true).unwrap(),
+            Endpoint::new(bulk_config(false, None), [2; 32], now, |_| true).unwrap(),
+        );
+        let l = b.listen(SocketAddr::new(v4(2), 9000), 4).unwrap();
+        assert_eq!(b.set_listener_hop_limit(l, 0), Err(EndpointError::Connection(Error::InvalidArgument)));
+        let bad_l = ListenerId { slot: l.slot, generation: l.generation.wrapping_add(1) };
+        assert_eq!(b.set_listener_hop_limit(bad_l, 0), Err(EndpointError::InvalidHandle));
+        assert_eq!(b.set_listener_hop_limit(bad_l, 42), Err(EndpointError::InvalidHandle));
+        b.set_listener_hop_limit(l, 42).unwrap();
+
+        let cid = a.connect(now, SocketAddr::new(v4(1), 41000), SocketAddr::new(v4(2), 9000)).unwrap();
+        assert_eq!((a.hop_limit(cid), a.received_traffic_class(cid), a.received_dscp(cid)), (Ok(64), Ok(None), Ok(None)));
+        a.set_hop_limit(cid, 37).unwrap();
+        assert_eq!(a.hop_limit(cid), Ok(37));
+
+        let mut buf = [0u8; 2048];
+        let syn = a.poll_transmit(now, &mut buf, 16).unwrap().packet.unwrap();
+        assert_eq!(syn.hop_limit, 37);
+        b.input_with_traffic_class(now, syn.ip, (0x2a << 2) | 0x02, &buf[..syn.len]).unwrap();
+
+        let synack = b.poll_transmit(now, &mut buf, 16).unwrap().packet.unwrap();
+        assert_eq!(synack.hop_limit, 42);
+        a.input_with_traffic_class(now, synack.ip, (0x14 << 2) | 0x03, &buf[..synack.len]).unwrap();
+        assert_eq!(a.received_traffic_class(cid), Ok(Some((0x14 << 2) | 0x03)));
+        assert_eq!(a.received_dscp(cid), Ok(Some(0x14)));
+
+        let ack = a.poll_transmit(now, &mut buf, 16).unwrap().packet.unwrap();
+        b.input_with_traffic_class(now, ack.ip, (0x0b << 2) | 0x01, &buf[..ack.len]).unwrap();
+        let sid = b.accept(l).unwrap();
+        assert_eq!(b.hop_limit(sid), Ok(42));
+        assert_eq!(b.received_traffic_class(sid), Ok(Some((0x0b << 2) | 0x01)));
+        assert_eq!(b.received_dscp(sid), Ok(Some(0x0b)));
+
+        // Out-of-window / bad-sequence rejected segment MUST NOT overwrite received_traffic_class!
+        let (_, _, rcv_nxt, _, _, _) = b.slots[sid.slot].as_ref().unwrap().connection.batch_test_snapshot(now);
+        let (una_b, _, _, _, _, _) = b.slots[sid.slot].as_ref().unwrap().connection.batch_test_snapshot(now);
+        let bad_seq_seg = encode_seg(
+            ip_meta(v4(1), v4(2)),
+            seg_hdr(41000, 9000, rcv_nxt.wrapping_add(1_000_000), una_b, wire::ACK, 65_535),
+            wire::Options::default(),
+            b"bad-oob",
+        );
+        b.input_with_traffic_class(now + 100, ip_meta(v4(1), v4(2)), (0x3f << 2) | 0x03, &bad_seq_seg)
+            .unwrap();
+        assert_eq!(
+            b.received_traffic_class(sid),
+            Ok(Some((0x0b << 2) | 0x01)),
+            "rejected out-of-window segment must not overwrite received_traffic_class"
+        );
+        // Valid in-window segment DOES update received_traffic_class.
+        let good_seg = encode_seg(
+            ip_meta(v4(1), v4(2)),
+            seg_hdr(41000, 9000, rcv_nxt, una_b, wire::ACK, 65_535),
+            wire::Options::default(),
+            b"good-in-window",
+        );
+        b.input_with_traffic_class(now + 200, ip_meta(v4(1), v4(2)), (0x1c << 2) | 0x02, &good_seg)
+            .unwrap();
+        assert_eq!(b.received_traffic_class(sid), Ok(Some((0x1c << 2) | 0x02)));
+
+        // IPv6 allows hop_limit == 0 (RFC 3493 §5.1) while IPv4 rejects it.
+        assert_eq!(a.set_hop_limit(cid, 0), Err(EndpointError::Connection(Error::InvalidArgument)));
+        let v6_a = IpAddr::V6("2001:db8::1".parse().unwrap());
+        let v6_b = IpAddr::V6("2001:db8::2".parse().unwrap());
+        let l6 = b.listen(SocketAddr::new(v6_b, 9001), 4).unwrap();
+        b.set_listener_hop_limit(l6, 0).unwrap();
+        let cid6 = a.connect(now, SocketAddr::new(v6_a, 41001), SocketAddr::new(v6_b, 9001)).unwrap();
+        a.set_hop_limit(cid6, 0).unwrap();
+        assert_eq!(a.hop_limit(cid6), Ok(0));
     }
 }

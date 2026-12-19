@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MIT AND GPL-2.0-or-later
 use super::*;
 use crate::TestDir;
-use crate::test_support::{MockIo, MockIoState, eth_frame, ipv4_packet, ipv6_packet, run_child, sockaddr_v4};
+use crate::test_support::{MockIo, MockIoState, eth_frame, ipv4_packet, ipv6_packet};
+#[cfg(feature = "linux")]
+use crate::test_support::{run_child, sockaddr_v4};
 use ntcp_host::path;
 
 #[path = "runtime_managed_io_tests.rs"]
@@ -13,7 +15,7 @@ fn native_output(v6: bool, last: u8, slots: usize, mtu: u32, gso: bool, shared: 
     let mut cfg = SocketConfig::new("external", local);
     (cfg.io.prefix, cfg.tcp.max_connections, cfg.tcp.reuse_time_wait, cfg.io.egress_capacity) = (Some(if v6 { 64 } else { 24 }), slots, true, slots.min(2));
     cfg.io.gso = gso.then_some(ntcp::GsoLimits { max_bytes: 8192, max_segments: 8 });
-    (cfg.tcp.connection.timestamps, cfg.tcp.connection.delayed_ack_us) = (false, 0);
+    (cfg.tcp.connection.timestamps, cfg.tcp.connection.delayed_ack_us, cfg.tcp.connection.adaptive_ack) = (false, 0, false);
     let st = Arc::new(Mutex::new(MockIoState {
         layer: Some(ntcp_io::PacketLayer::Ethernet), mtu: Some(mtu), max_packet_len: Some(2048),
         zero_copy: shared.then_some(ntcp_io::ZeroCopyCapabilities { max_payload_segments: 8, max_packet_len: 2048 }),

@@ -103,6 +103,7 @@ pub enum Op {
     ReadyChanges(u64, Vec<u64>),
     Available,
     Inq(usize),
+    RxIpv6Control,
 }
 #[derive(Default, Debug)]
 pub struct Reply {
@@ -408,6 +409,10 @@ struct Socket {
     bound_addr: Option<SocketAddr>,
     ipv6_tclass: u8,
     ipv6_discover: i32,
+    ttl: Option<u8>,
+    ipv6_unicast_hops: Option<u8>,
+    recv_tclass: bool,
+    recv_pktinfo: bool,
     send_capacity: usize,
     receive_capacity: usize,
     send_locked: bool,
@@ -486,6 +491,10 @@ impl Socket {
             //# The outgoing traffic class is normally set to 0.
             ipv6_tclass: 0,
             ipv6_discover: IP_PMTUDISC_WANT,
+            ttl: None,
+            ipv6_unicast_hops: None,
+            recv_tclass: false,
+            recv_pktinfo: false,
             send_capacity: BYTES, receive_capacity: BYTES, send_locked: false, receive_locked: false,
             handle: Handle::Fresh, terminal_transport: None, local: None, binding: ports::Binding::Bound,
             flags, reuse: false, freebind: false, nodelay: false, cork: false, inq: false,
@@ -544,7 +553,23 @@ pub(crate) fn unsupported_option(_reason: &str) -> i32 {
 }
 
 type ConnectionOptions = (u8, i32, Option<bool>, SocketAddr, ports::Binding);
-type ChildOptionsSnapshot = (u64, u64, u64, (bool, bool, bool, u32, bool, u8, i32, Linger));
+#[derive(Clone, Copy)]
+struct ChildSocketFlags {
+    nodelay: bool,
+    cork: bool,
+    inq: bool,
+    notsent_lowat: u32,
+    freebind: bool,
+    other_tos: u8,
+    other_discover: i32,
+    linger: Linger,
+    ttl: Option<u8>,
+    ipv6_unicast_hops: Option<u8>,
+    recv_tclass: bool,
+    recv_pktinfo: bool,
+    fast_open: bool,
+}
+type ChildOptionsSnapshot = (u64, u64, u64, ChildSocketFlags);
 
 struct ManagedFastOpenKeys {
     policy: FastOpenCookiePolicy,
@@ -616,6 +641,7 @@ struct Owner {
     child_timeouts: HashMap<ConnectionId, ChildOptionsSnapshot>,
     children_reclaimed: u64,
     connection_options: HashMap<ConnectionId, ConnectionOptions>,
+    pending_dscp_rebinds: HashMap<ConnectionId, u8>,
     options_reclaimed: u64,
     backend_mark_nonzero: bool,
 }
@@ -671,11 +697,12 @@ fn lock_buffers(endpoint: &mut Endpoint, cid: ConnectionId, s: &Socket) -> Resul
     if s.receive_locked { endpoint.set_receive_buffer(cid, s.receive_capacity).map_err(engine)?; }
     Ok(())
 }
-fn apply_options(endpoint: &mut Endpoint, local: IpAddr, cid: ConnectionId, s: &Socket) -> Result<()> {
+fn apply_options(endpoint: &mut Endpoint, local: IpAddr, default_hop_limit: u8, cid: ConnectionId, s: &Socket) -> Result<()> {
     endpoint.set_keepalive(cid, s.keepalive_config()).map_err(engine)?;
     endpoint.set_application_timeout(cid, user_timeout_us(s.user_timeout_ms)?).map_err(engine)?;
     endpoint.set_handshake_retransmission_limit(cid, s.syn_retries).map_err(engine)?;
     endpoint.set_user_mss(cid, s.user_mss).map_err(engine)?;
+    endpoint.set_hop_limit(cid, s.wire_hop_limit(local, default_hop_limit)).map_err(engine)?;
     endpoint.set_dscp(cid, s.wire_tos(local) >> 2).map_err(engine)?;
     endpoint.set_mark(cid, s.mark).map_err(engine)?;
     endpoint.set_reuse_address(cid, s.reuse).map_err(engine)?;
@@ -875,7 +902,7 @@ impl Owner {
             reservation_timeout_us: 1_000_000, timestamp_cookie: 1, timestamp_total: 0,
             child_timestamps: HashMap::new(), rx_software_children: 0, pending: VecDeque::new(),
             child_timeouts: HashMap::new(), children_reclaimed: 0,
-            connection_options: HashMap::new(), options_reclaimed: 0, backend_mark_nonzero: false,
+            connection_options: HashMap::new(), pending_dscp_rebinds: HashMap::new(), options_reclaimed: 0, backend_mark_nonzero: false,
         })
     }
     fn check_address(&self, addr: SocketAddr) -> Result<()> {
@@ -1279,20 +1306,49 @@ impl Owner {
             self.child_timestamps.insert(cid, s.timestamps.options);
             self.rx_software_children += usize::from(s.timestamps.options.flags & crate::timestamping::RX_SOFTWARE != 0);
             let other = s.other_ip_policy(self.local);
+            let fast_open = self.endpoint.is_fast_open_early(cid);
             self.child_timeouts.insert(cid, (
                 listener, s.receive_timeout_us, s.send_timeout_us,
-                (s.nodelay, s.cork, s.inq, s.notsent_lowat, s.freebind, other.0, other.1, s.linger),
+                ChildSocketFlags {
+                    nodelay: s.nodelay, cork: s.cork, inq: s.inq, notsent_lowat: s.notsent_lowat,
+                    freebind: s.freebind, other_tos: other.0, other_discover: other.1, linger: s.linger,
+                    ttl: s.ttl, ipv6_unicast_hops: s.ipv6_unicast_hops,
+                    recv_tclass: s.recv_tclass, recv_pktinfo: s.recv_pktinfo,
+                    fast_open,
+                },
             ));
         }
         if let Some(tuple) = tuple && let Some(cid) = self.arrival_connection(tuple, arrival) {
             if before_state == Some(State::SynReceived)
                 && matches!(self.endpoint.state(cid), Ok(State::Established | State::CloseWait))
-                && let Some(&(listener, _, _, _)) = self.child_timeouts.get(&cid)
-                && let Some(s) = self.sockets.get_mut(&listener)
-                && s.acceptable
+                && let Some((listener, _, _, flags)) = self.child_timeouts.get_mut(&cid)
+                && !flags.fast_open
             {
-                s.readiness_generations[0] = s.readiness_generations[0].wrapping_add(1);
-                self.touch(listener);
+                let listener = *listener;
+                if let Some(s) = self.sockets.get_mut(&listener) {
+                    let other = s.other_ip_policy(self.local);
+                    flags.ttl = s.ttl;
+                    flags.ipv6_unicast_hops = s.ipv6_unicast_hops;
+                    flags.recv_tclass = s.recv_tclass;
+                    flags.recv_pktinfo = s.recv_pktinfo;
+                    flags.other_tos = other.0;
+                    flags.other_discover = other.1;
+                    let hop_limit = s.wire_hop_limit(self.local, self.defaults.hop_limit);
+                    let wire_tos = s.wire_tos(self.local);
+                    let acceptable = s.acceptable;
+                    if acceptable {
+                        s.readiness_generations[0] = s.readiness_generations[0].wrapping_add(1);
+                    }
+                    let _ = self.endpoint.set_hop_limit(cid, hop_limit);
+                    if self.connection_options.get(&cid).is_some_and(|p| p.0 != wire_tos)
+                        && self.try_rebind_inherited_dscp(cid, wire_tos).is_err()
+                    {
+                        self.pending_dscp_rebinds.insert(cid, wire_tos);
+                    }
+                    if acceptable {
+                        self.touch(listener);
+                    }
+                }
             }
             if Some(cid) == new_child && let Some((tos, discover, _, mark, reuse)) = listener_options {
                 self.endpoint.set_dscp(cid, tos >> 2)?;
@@ -1372,6 +1428,7 @@ impl Owner {
         self.queue_transmitting();
     }
     fn release_detached(&mut self) {
+        let before = self.detached.len();
         let (endpoint, waiting) = (&mut self.endpoint, &mut self.detached_waiting);
         self.detached.retain(|&id| {
             let terminal = matches!(endpoint.state(id), Ok(State::Closed | State::TimeWait));
@@ -1379,6 +1436,86 @@ impl Owner {
             else if terminal || endpoint.state(id).is_err() { true }
             else { waiting.insert(id); false }
         });
+        if self.detached.len() < before && !self.pending_dscp_rebinds.is_empty() {
+            if let Some(host) = self.host.as_mut() {
+                let _ = host.collect(&self.endpoint);
+            }
+            self.retry_pending_dscp_rebinds();
+        }
+    }
+    pub(super) fn try_rebind_inherited_dscp(
+        &mut self,
+        cid: ConnectionId,
+        wire_tos: u8,
+    ) -> std::result::Result<(), ntcp_host::Error> {
+        let dscp = wire_tos >> 2;
+        let mut result = self
+            .host
+            .as_mut()
+            .expect("host attached")
+            .rebind_dscp(&mut self.endpoint, cid, dscp);
+        if matches!(result, Err(ntcp_host::Error::Path(ntcp_host::path::Error::Capacity))) {
+            let (endpoint, waiting) = (&mut self.endpoint, &mut self.detached_waiting);
+            self.detached.retain(|&id| {
+                let terminal = matches!(endpoint.state(id), Ok(State::Closed | State::TimeWait));
+                if terminal && !endpoint.is_output_reserved(id) { let _ = endpoint.release(id); false }
+                else if terminal || endpoint.state(id).is_err() { true }
+                else { waiting.insert(id); false }
+            });
+            let _ = self.host.as_mut().expect("host attached").collect(&self.endpoint);
+            result = self
+                .host
+                .as_mut()
+                .expect("host attached")
+                .rebind_dscp(&mut self.endpoint, cid, dscp);
+        }
+        match result {
+            Ok(()) => {
+                self.pending_dscp_rebinds.remove(&cid);
+                if let Some(p) = self.connection_options.get_mut(&cid) {
+                    p.0 = wire_tos;
+                }
+                if let Some(id) = self.connection_socket(cid)
+                    && let Some(s) = self.sockets.get_mut(&id)
+                {
+                    if self.local.is_ipv4() {
+                        s.tos = wire_tos & !3;
+                    } else {
+                        s.ipv6_tclass = wire_tos;
+                    }
+                }
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
+    }
+    pub(super) fn is_tearing_down(&self, cid: ConnectionId) -> bool {
+        self.detached.contains(&cid)
+            || self.detached_waiting.contains(&cid)
+            || self.connection_socket(cid)
+                .and_then(|id| self.sockets.get(&id))
+                .is_some_and(|s| s.write_shutdown)
+            || matches!(
+                self.endpoint.state(cid),
+                Ok(State::FinWait1 | State::Closing | State::LastAck)
+            )
+    }
+    pub(super) fn retry_pending_dscp_rebinds(&mut self) {
+        if self.pending_dscp_rebinds.is_empty() {
+            return;
+        }
+        let pending: Vec<(ConnectionId, u8)> =
+            self.pending_dscp_rebinds.iter().map(|(&cid, &tos)| (cid, tos)).collect();
+        for (cid, wire_tos) in pending {
+            if matches!(
+                self.endpoint.state(cid),
+                Ok(State::Closed | State::TimeWait) | Err(_)
+            ) {
+                self.pending_dscp_rebinds.remove(&cid);
+                continue;
+            }
+            let _ = self.try_rebind_inherited_dscp(cid, wire_tos);
+        }
     }
     fn queue_transmitting(&mut self) {
         let held = self.egress.iter().flat_map(|e| e.held_owners());
@@ -1492,8 +1629,15 @@ impl Owner {
     }
     fn collect_connection_options(&mut self) {
         let since = self.options_reclaimed;
-        let (index, endpoint, options, ports) = (&mut self.port_index, &self.endpoint, &mut self.connection_options, &mut self.port_connections);
+        let (index, endpoint, options, pending_dscp, ports) = (
+            &mut self.port_index,
+            &self.endpoint,
+            &mut self.connection_options,
+            &mut self.pending_dscp_rebinds,
+            &mut self.port_connections,
+        );
         let mut forget = |cid: ConnectionId, p: &ConnectionOptions| {
+            pending_dscp.remove(&cid);
             index.connection(p.3.port(), p.4, false);
             if let Some(users) = ports.get_mut(&p.3.port()) {
                 users.remove(&cid);
@@ -1548,6 +1692,7 @@ impl Owner {
             .map_err(engine)
     }
     fn rollback_connection(&mut self, cid: ConnectionId) {
+        self.pending_dscp_rebinds.remove(&cid);
         let _ = self.endpoint.abort(cid);
         let _ = self.endpoint.release(cid);
         let _ = self.collect_paths();
@@ -1768,7 +1913,7 @@ impl Owner {
             Op::Listen(backlog) => {
                 if !matches!(s.handle, Handle::Fresh) || s.deferred_peer.is_some() { return Err(EOPNOTSUPP); }
                 let (fast_open_limit, cookie_policy, cookie_lease) = (s.fast_open_limit, s.fast_open_cookie_policy.clone(), s.fast_open_key_lease);
-                let (capacities, locks, app_to, syn_retries, user_mss) = ((s.send_capacity, s.receive_capacity), (s.send_locked, s.receive_locked), user_timeout_us(s.user_timeout_ms)?, s.syn_retries, s.user_mss);
+                let (capacities, locks, app_to, syn_retries, user_mss, hop_limit) = ((s.send_capacity, s.receive_capacity), (s.send_locked, s.receive_locked), user_timeout_us(s.user_timeout_ms)?, s.syn_retries, s.user_mss, s.wire_hop_limit(self.local, self.defaults.hop_limit));
                 let zone = s.zone.map(|z| z.link);
                 let local = match s.local {
                     Some(a) => a,
@@ -1783,6 +1928,7 @@ impl Owner {
                 let listener = self.endpoint.listen_scoped(local, zone, backlog as usize).map_err(engine)?;
                 let setup = (|| -> Result<()> {
                     self.endpoint.set_listener_user_mss(listener, user_mss).map_err(engine)?;
+                    self.endpoint.set_listener_hop_limit(listener, hop_limit).map_err(engine)?;
                     if locks.0 { self.endpoint.set_listener_send_buffer(listener, capacities.0).map_err(engine)?; }
                     if locks.1 { self.endpoint.set_listener_receive_buffer(listener, capacities.1).map_err(engine)?; }
                     self.endpoint.set_listener_application_timeout(listener, app_to).map_err(engine)?;
@@ -1819,21 +1965,26 @@ impl Owner {
                 child.set_other_ip_policy(self.local, other.0, other.1);
                 (child.domain, child.v6only, child.reuse, child.send_locked, child.receive_locked, child.freebind,
                  child.nodelay, child.cork, child.inq, child.notsent_lowat, child.keepalive, child.idle, child.interval,
-                 child.probes, child.user_timeout_ms, child.linger) =
+                 child.probes, child.user_timeout_ms, child.linger, child.ttl, child.ipv6_unicast_hops,
+                 child.recv_tclass, child.recv_pktinfo) =
                     (s.domain, s.v6only, s.reuse, s.send_locked, s.receive_locked, s.freebind, s.nodelay, s.cork, s.inq,
-                     s.notsent_lowat, s.keepalive, s.idle, s.interval, s.probes, s.user_timeout_ms, s.linger);
+                     s.notsent_lowat, s.keepalive, s.idle, s.interval, s.probes, s.user_timeout_ms, s.linger,
+                     s.ttl, s.ipv6_unicast_hops, s.recv_tclass, s.recv_pktinfo);
                 let accepted = self.endpoint.accept(listener);
                 if matches!(accepted, Err(EndpointError::Connection(Error::WouldBlock))) {
                     self.sockets.get_mut(&id).unwrap().acceptable = false;
                     return Err(EAGAIN);
                 }
                 let cid = accepted.map_err(engine)?;
+                if let Some(wire_tos) = self.pending_dscp_rebinds.get(&cid).copied() {
+                    let _ = self.try_rebind_inherited_dscp(cid, wire_tos);
+                }
                 let setup = (|| -> Result<(i32, SocketAddr)> {
                     (child.send_capacity, child.receive_capacity) = self.endpoint.buffer_capacities(cid).map_err(engine)?;
-                    if let Some((_, recv_t, send_t, (nodelay, cork, inq, lowat, freebind, otos, odisc, linger))) = self.child_timeouts.remove(&cid) {
-                        (child.receive_timeout_us, child.send_timeout_us, child.nodelay, child.cork, child.inq, child.notsent_lowat, child.freebind, child.linger) =
-                            (recv_t, send_t, nodelay, cork, inq, lowat, freebind, linger);
-                        child.set_other_ip_policy(self.local, otos, odisc);
+                    if let Some((_, recv_t, send_t, f)) = self.child_timeouts.remove(&cid) {
+                        (child.receive_timeout_us, child.send_timeout_us, child.nodelay, child.cork, child.inq, child.notsent_lowat, child.freebind, child.linger, child.ttl, child.ipv6_unicast_hops, child.recv_tclass, child.recv_pktinfo) =
+                            (recv_t, send_t, f.nodelay, f.cork, f.inq, f.notsent_lowat, f.freebind, f.linger, f.ttl, f.ipv6_unicast_hops, f.recv_tclass, f.recv_pktinfo);
+                        child.set_other_ip_policy(self.local, f.other_tos, f.other_discover);
                     }
                     let tuple = self.endpoint.tuple(cid).map_err(engine)?;
                     child.user_mss = self.endpoint.user_mss(cid).map_err(engine)?;
@@ -1852,7 +2003,7 @@ impl Owner {
                     let peer = address_policy::scoped(child.api_address(tuple.remote), child.zone);
                     (child.handle, child.local, child.connected) = (Handle::Connection(cid), Some(tuple.local), true);
                     child.peer_fin = matches!(self.endpoint.state(cid), Ok(State::CloseWait | State::Closing | State::LastAck | State::TimeWait));
-                    apply_options(&mut self.endpoint, self.local, cid, &child)?;
+                    apply_options(&mut self.endpoint, self.local, self.defaults.hop_limit, cid, &child)?;
                     Ok((self.alloc(child)?, peer))
                 })();
                 match setup {
@@ -2009,20 +2160,41 @@ impl Owner {
             Op::Close => {
                 match s.handle {
                     Handle::Fresh => (),
-                    Handle::Listener(l) => self.endpoint.close_listener(l).map_err(engine)?,
+                    Handle::Listener(l) => {
+                        self.endpoint.close_listener(l).map_err(engine)?;
+                        if !self.pending_dscp_rebinds.is_empty() {
+                            self.pending_dscp_rebinds.retain(|&cid, _| {
+                                !matches!(
+                                    self.endpoint.state(cid),
+                                    Ok(State::Closed | State::TimeWait) | Err(_)
+                                )
+                            });
+                        }
+                    }
                     Handle::Connection(cid) => {
                         let aborts = s.linger.aborts();
+                        let terminal = matches!(self.endpoint.state(cid), Ok(State::Closed | State::TimeWait));
+                        if terminal {
+                            self.pending_dscp_rebinds.remove(&cid);
+                        } else {
+                            if let Some(wire_tos) = self.pending_dscp_rebinds.get(&cid).copied() {
+                                let _ = self.try_rebind_inherited_dscp(cid, wire_tos);
+                            }
+                            if aborts {
+                                self.pending_dscp_rebinds.remove(&cid);
+                            }
+                        }
                         let _ = self.endpoint.set_fast_open_write_pending(cid, false);
                         let _ = self.endpoint.cancel_tx_timestamps(cid);
                         while matches!(self.endpoint.next_tx_timestamp(cid), Ok(Some(_))) {}
                         let _ = self.endpoint.set_tx_timestamp_capacity(cid, 0);
-                        if !matches!(self.endpoint.state(cid), Ok(State::Closed | State::TimeWait)) {
+                        if !terminal {
                             if aborts { let _ = self.endpoint.abort(cid); } else { let _ = self.endpoint.close(cid); }
                         }
                         self.detached.push(cid);
                     }
                 }
-                self.child_timeouts.retain(|_, &mut (listener, _, _, _)| listener != id);
+                self.child_timeouts.retain(|_, (listener, _, _, _)| *listener != id);
                 self.pending.retain(|r| {
                     if r.id != id { return true; }
                     let res = r.send.as_ref().filter(|s| s.accepted != 0)
@@ -2041,7 +2213,15 @@ impl Owner {
                 let Handle::Connection(cid) = s.handle else { return Err(ENOTCONN) };
                 if matches!(self.endpoint.state(cid), Ok(State::Closed | State::TimeWait)) { return Err(ENOTCONN); }
                 if !(SHUT_RD..=SHUT_RDWR).contains(&how) { return Err(EINVAL); }
-                if how != SHUT_RD && !s.write_shutdown { self.endpoint.shutdown(cid).map_err(engine)?; }
+                let write_shutdown = s.write_shutdown;
+                if how != SHUT_RD {
+                    if let Some(wire_tos) = self.pending_dscp_rebinds.get(&cid).copied() {
+                        let _ = self.try_rebind_inherited_dscp(cid, wire_tos);
+                    }
+                    if !write_shutdown {
+                        self.endpoint.shutdown(cid).map_err(engine)?;
+                    }
+                }
                 let s = self.sockets.get_mut(&id).unwrap();
                 s.read_shutdown |= how != SHUT_WR;
                 s.write_shutdown |= how != SHUT_RD;
@@ -2167,23 +2347,53 @@ impl Owner {
                     //# retransmitting segments that were originally sent
                     //# when the old sticky options were in effect.
                     (IPPROTO_IP, IP_TOS) | (IPPROTO_IPV6, IPV6_TCLASS) => {
-                        let wire_tos = match (self.local.is_ipv4(), level) {
-                            (true, IPPROTO_IP) => value as u8 & !3,
-                            (true, _) => s.tos,
-                            (false, IPPROTO_IPV6) => value as u8,
-                            (false, _) => s.ipv6_tclass,
-                        };
-                        match handle {
-                            Handle::Connection(cid) => {
-                                self.endpoint.state(cid).map_err(engine)?;
-                                self.host.as_mut().expect("host attached").rebind_dscp(&mut self.endpoint, cid, wire_tos >> 2).map_err(host_error)?;
-                                if let Some(p) = self.connection_options.get_mut(&cid) { p.0 = wire_tos; }
+                        let applies_to_wire = (level == IPPROTO_IP) == self.local.is_ipv4();
+                        if applies_to_wire {
+                            let wire_tos = if level == IPPROTO_IP { value as u8 & !3 } else { value as u8 };
+                            match handle {
+                                Handle::Connection(cid) => {
+                                    self.endpoint.state(cid).map_err(engine)?;
+                                    self.host.as_mut().expect("host attached").rebind_dscp(&mut self.endpoint, cid, wire_tos >> 2).map_err(host_error)?;
+                                    self.pending_dscp_rebinds.remove(&cid);
+                                    if let Some(p) = self.connection_options.get_mut(&cid) { p.0 = wire_tos; }
+                                }
+                                Handle::Listener(l) => { self.endpoint.listener_queue_info(l).map_err(engine)?; }
+                                Handle::Fresh => (),
                             }
-                            Handle::Listener(l) => { self.endpoint.listener_queue_info(l).map_err(engine)?; }
-                            Handle::Fresh => (),
+                        } else {
+                            self.check_handle(handle)?;
                         }
                         let s = self.sockets.get_mut(&id).unwrap();
                         if level == IPPROTO_IP { s.tos = value as u8 & !3; } else { s.ipv6_tclass = value as u8; }
+                    }
+                    (IPPROTO_IP, IP_TTL) | (IPPROTO_IPV6, IPV6_UNICAST_HOPS) => {
+                        let min = if level == IPPROTO_IPV6 { 0 } else { 1 };
+                        let parsed = match value {
+                            -1 => None,
+                            v if (min..=255).contains(&v) => Some(v as u8),
+                            _ => return Err(EINVAL),
+                        };
+                        let applies_to_wire = (level == IPPROTO_IP) == self.local.is_ipv4();
+                        let effective = parsed.unwrap_or(self.defaults.hop_limit);
+                        if applies_to_wire {
+                            match handle {
+                                Handle::Connection(cid) => self.endpoint.set_hop_limit(cid, effective).map_err(engine)?,
+                                Handle::Listener(l) => self.endpoint.set_listener_hop_limit(l, effective).map_err(engine)?,
+                                Handle::Fresh => (),
+                            }
+                        } else {
+                            self.check_handle(handle)?;
+                        }
+                        let s = self.sockets.get_mut(&id).unwrap();
+                        if level == IPPROTO_IP { s.ttl = parsed; } else { s.ipv6_unicast_hops = parsed; }
+                    }
+                    (IPPROTO_IPV6, IPV6_RECVTCLASS) => {
+                        self.check_handle(handle)?;
+                        self.sockets.get_mut(&id).unwrap().recv_tclass = value != 0;
+                    }
+                    (IPPROTO_IPV6, IPV6_RECVPKTINFO) => {
+                        self.check_handle(handle)?;
+                        self.sockets.get_mut(&id).unwrap().recv_pktinfo = value != 0;
                     }
                     (IPPROTO_IP, IP_MTU_DISCOVER) | (IPPROTO_IPV6, IPV6_MTU_DISCOVER) => {
                         match value {
@@ -2317,14 +2527,32 @@ impl Owner {
                     (IPPROTO_TCP, TCP_SYNCNT) => s.syn_retries.map_or(0, |n| i32::from(n.get())),
                     (IPPROTO_TCP, TCP_USER_TIMEOUT) => s.user_timeout_ms,
                     (IPPROTO_IP, IP_FREEBIND) | (IPPROTO_IPV6, IPV6_FREEBIND) => s.freebind as i32,
-                    (IPPROTO_IP, IP_TOS) => s.tos as i32,
+                    (IPPROTO_IP, IP_TOS) => {
+                        if let Handle::Connection(cid) = s.handle
+                            && let Some(wire_tos) = self.pending_dscp_rebinds.get(&cid).copied()
+                        {
+                            let _ = self.try_rebind_inherited_dscp(cid, wire_tos);
+                        }
+                        self.sockets[&id].tos as i32
+                    }
                     //= https://www.rfc-editor.org/rfc/rfc3542#section-4
                     //# Issuing getsockopt() for the above options will return the
                     //# sticky option value i.e., the value set with setsockopt().
                     //= https://www.rfc-editor.org/rfc/rfc3542#section-4
                     //# For the IPV6_TCLASS option, it will return the kernel default
                     //# value.
-                    (IPPROTO_IPV6, IPV6_TCLASS) => s.ipv6_tclass as i32,
+                    (IPPROTO_IPV6, IPV6_TCLASS) => {
+                        if let Handle::Connection(cid) = s.handle
+                            && let Some(wire_tos) = self.pending_dscp_rebinds.get(&cid).copied()
+                        {
+                            let _ = self.try_rebind_inherited_dscp(cid, wire_tos);
+                        }
+                        self.sockets[&id].ipv6_tclass as i32
+                    }
+                    (IPPROTO_IP, IP_TTL) => i32::from(s.ttl.unwrap_or(self.defaults.hop_limit)),
+                    (IPPROTO_IPV6, IPV6_UNICAST_HOPS) => i32::from(s.ipv6_unicast_hops.unwrap_or(self.defaults.hop_limit)),
+                    (IPPROTO_IPV6, IPV6_RECVTCLASS) => i32::from(s.recv_tclass),
+                    (IPPROTO_IPV6, IPV6_RECVPKTINFO) => i32::from(s.recv_pktinfo),
                     (IPPROTO_IP, IP_MTU_DISCOVER) => s.discover,
                     (IPPROTO_IPV6, IPV6_MTU_DISCOVER) => s.ipv6_discover,
                     (IPPROTO_IP, IP_MTU) | (IPPROTO_IPV6, IPV6_MTU) => {
@@ -2389,6 +2617,39 @@ impl Owner {
                         .min(i32::MAX as usize) as i32;
                 }
             }
+            Op::RxIpv6Control => {
+                let Handle::Connection(cid) = s.handle else { return Err(ENOTCONN) };
+                out.value = -1;
+                if s.domain == AF_INET6 {
+                    let received_tc = self.endpoint.received_traffic_class(cid).map_err(engine)?;
+                    if s.recv_tclass
+                        && let Some(tc) = received_tc
+                    {
+                        out.value = i32::from(tc);
+                    }
+                    if s.recv_pktinfo && received_tc.is_some() {
+                        const _: () = assert!(std::mem::size_of::<libc::in6_pktinfo>() == 20);
+                        let tuple = self.endpoint.tuple(cid).map_err(engine)?;
+                        let addr = match tuple.local.ip() {
+                            IpAddr::V6(v6) => v6.octets(),
+                            IpAddr::V4(v4) => v4.to_ipv6_mapped().octets(),
+                        };
+                        let ifindex = self.endpoint.received_link(cid).map_err(engine)?
+                            .and_then(|link| self.ports.iter().find(|p| p.link() == Some(link)).map(|p| p.index))
+                            .or_else(|| s.zone.map(|z| z.index))
+                            .or_else(|| {
+                                let link = self.endpoint.managed_path(cid).ok()?.binding.snapshot.key().link();
+                                self.ports.iter().find(|p| p.link() == Some(link)).map(|p| p.index)
+                            })
+                            .or_else(|| self.ports.iter().find(|p| p.address == tuple.local.ip()).map(|p| p.index))
+                            .unwrap_or_else(|| self.ports.first().map_or(0, |p| p.index));
+                        let mut pkt = [0u8; 20];
+                        pkt[..16].copy_from_slice(&addr);
+                        pkt[16..20].copy_from_slice(&ifindex.to_ne_bytes());
+                        out.bytes = pkt.to_vec();
+                    }
+                }
+            }
             Op::FinishConnect => self.complete_connect(id)?,
             _ => unreachable!(),
         }
@@ -2431,6 +2692,10 @@ mod handshake_errors;
 #[cfg(test)]
 #[path = "runtime_icmp_tests.rs"]
 mod icmp_tests;
+
+#[cfg(test)]
+#[path = "runtime_stateright_tests.rs"]
+mod stateright_tests;
 
 #[path = "runtime_address.rs"]
 mod address_policy;

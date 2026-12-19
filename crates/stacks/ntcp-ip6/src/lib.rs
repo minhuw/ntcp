@@ -195,7 +195,6 @@ fn encode_present(packet: &mut [u8], params: Header, next_header: u8, len: usize
     if len > usize::from(u16::MAX)
         || present > len
         || present.checked_add(IPV6_HEADER).is_none_or(|n| n > packet.len())
-        || params.hop_limit == 0
         || params.dscp > 63
         || params.ecn > 3
     {
@@ -287,7 +286,7 @@ impl<'a> Fragmenter<'a> {
     pub fn routed(header: Header, segments: &'a [Ipv6Addr], next_header: u8, identification: u32, data_len: usize) -> Result<Self, Error> {
         if !header.ip.source.is_ipv6() || !header.ip.destination.is_ipv6() { return Err(Error::Version); }
         upper_layer(next_header).map_err(|_| Error::Invalid)?;
-        if header.hop_limit == 0 || header.dscp > 63 || header.ecn > 3 { return Err(Error::Invalid); }
+        if header.dscp > 63 || header.ecn > 3 { return Err(Error::Invalid); }
         let srh = header_len(segments)? - IPV6_HEADER;
         data_len.checked_add(srh).filter(|&n| n <= usize::from(u16::MAX)).ok_or(Error::Length)?;
         Ok(Self { header, segments, next_header, identification, data_len: u16::try_from(data_len).map_err(|_| Error::Length)? })
@@ -334,7 +333,7 @@ mod tests {
         let (src, dst) = (Ipv6Addr::new(0x2001, 0xdb8, 1, 2, 3, 4, 5, 6), Ipv6Addr::new(0x2001, 0xdb8, 9, 0xa, 0xb, 0xc, 0xd, 0xe));
         let ip = IpMetadata { source: src.into(), destination: dst.into() };
         let header: Header = ntcp::IpHeader { ip, hop_limit: 64, dscp: 18, ecn: 2 };
-        for (dscp, ecn, hop_limit, tcp_len) in [(0u8, 0u8, 64u8, 20usize), (46, 2, 1, 1440), (63, 3, 255, 65535)] {
+        for (dscp, ecn, hop_limit, tcp_len) in [(0u8, 0u8, 0u8, 20usize), (0, 0, 64, 20), (46, 2, 1, 1440), (63, 3, 255, 65535)] {
             let mut h = [0x55u8; 44];
             let w = write_plain_tcp_header(&mut h, Header { ip, hop_limit, dscp, ecn }, tcp_len).unwrap();
             let class = (dscp << 2) | ecn;
@@ -342,7 +341,7 @@ mod tests {
         }
         let mut h = [0x55u8; 40];
         let v4 = Header { ip: IpMetadata { source: Ipv4Addr::new(192, 0, 2, 1).into(), destination: Ipv4Addr::new(198, 51, 100, 2).into() }, ..header };
-        for (bad_h, len, err) in [(header, 0, Error::Invalid), (header, 65536, Error::Invalid), (Header { hop_limit: 0, ..header }, 20, Error::Invalid), (Header { dscp: 64, ..header }, 20, Error::Invalid), (Header { ecn: 4, ..header }, 20, Error::Invalid), (v4, 20, Error::Version)] {
+        for (bad_h, len, err) in [(header, 0, Error::Invalid), (header, 65536, Error::Invalid), (Header { dscp: 64, ..header }, 20, Error::Invalid), (Header { ecn: 4, ..header }, 20, Error::Invalid), (v4, 20, Error::Version)] {
             assert_eq!(write_plain_tcp_header(&mut h, bad_h, len), Err(err));
         }
         assert_eq!(write_plain_tcp_header(&mut [0u8; 39], header, 20), Err(Error::Invalid));

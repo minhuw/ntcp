@@ -168,7 +168,7 @@ impl Owner {
         let apply = {
             let s = &self.sockets[&id];
             lock_buffers(&mut self.endpoint, cid, s)
-                .and_then(|()| apply_options(&mut self.endpoint, self.local, cid, s))
+                .and_then(|()| apply_options(&mut self.endpoint, self.local, self.defaults.hop_limit, cid, s))
         };
         if let Err(e) = apply {
             self.endpoint.cancel_unsubmitted_open(cid).map_err(engine)?;

@@ -282,11 +282,26 @@ impl Owner {
         if owner.is_some_and(|id| !self.endpoint.is_output_reserved(id) && egress.retained_rx(id)) {
             return Ok(());
         }
-        if let Some(owner) = owner
-            && let Err(error) = self.host.as_mut().expect("host attached").refresh(&mut self.endpoint, owner)
-        {
-            if let Some(i) = existing { egress.tx[i].entry.as_mut().unwrap().blocked = Some(error); }
-            return Ok(());
+        if let Some(owner) = owner {
+            if !self.pending_dscp_rebinds.is_empty()
+                && let Some(wire_tos) = self.pending_dscp_rebinds.get(&owner).copied()
+            {
+                if matches!(
+                    self.endpoint.state(owner),
+                    Ok(State::Closed | State::TimeWait) | Err(_)
+                ) {
+                    self.pending_dscp_rebinds.remove(&owner);
+                } else if let Err(error) = self.try_rebind_inherited_dscp(owner, wire_tos)
+                    && !self.is_tearing_down(owner)
+                {
+                    if let Some(i) = existing { egress.tx[i].entry.as_mut().unwrap().blocked = Some(error); }
+                    return Ok(());
+                }
+            }
+            if let Err(error) = self.host.as_mut().expect("host attached").refresh(&mut self.endpoint, owner) {
+                if let Some(i) = existing { egress.tx[i].entry.as_mut().unwrap().blocked = Some(error); }
+                return Ok(());
+            }
         }
         let (ethernet, offset) = (self.ethernet_ports(), self.link_offset());
         let bound = owner.and_then(|id| Some(self.host().binding(id).ok()?.snapshot));
@@ -381,6 +396,7 @@ impl Owner {
         let result = (|| {
             let now = self.clock()?;
             let _ = self.host.as_mut().expect("host attached").service_changes(&mut self.endpoint, now);
+            self.retry_pending_dscp_rebinds();
             self.drain_icmp_output()?;
             self.release_unresolved(&mut egress, now)?;
             egress.candidates.clear();
@@ -616,8 +632,7 @@ impl Owner {
     ) -> std::io::Result<()> {
         let mut completed = std::mem::take(&mut self.completed);
         let outcome = (|| {
-            let Some(datagram) = self.receive_datagram(port, bytes, link_multicast, &mut completed) else { return Ok(()) };
-            let Some(datagram) = self.process_datagram(datagram) else { return Ok(()) };
+            let Some(datagram) = self.receive_processed_datagram(port, bytes, link_multicast, &mut completed) else { return Ok(()) };
             let packet = datagram.packet();
             let owner = self.processed_owner(datagram);
             let retained = if let Some(owner) = owner && self.endpoint.is_output_reserved(owner) {

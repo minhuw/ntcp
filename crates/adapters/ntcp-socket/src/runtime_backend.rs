@@ -433,6 +433,12 @@ impl Owner {
             }
             .map_err(host_error)?;
             self.ports[i].ingress = Some(ingress);
+            if let (IpAddr::V4(net), prefix) = self.ports[i].subnet
+                && let Some(network) = crate::ip::network(IpAddr::V4(net), prefix)
+                && let Ok(subnet) = path::IpPrefix::new(network, prefix)
+            {
+                host.set_link_ipv4_subnet(ingress.link(), subnet).map_err(host_error)?;
+            }
             match (self.ports[i].resolution == Resolution::Discovery, self.ports[i].address) {
                 (true, IpAddr::V6(address)) => {
                     host.add_neighbor_address(ingress.link(), address).map_err(host_error)?;
@@ -763,32 +769,27 @@ impl Owner {
         link_multicast: bool,
     ) {
         let mut completed = std::mem::take(&mut self.completed);
-        if let Some(d) = self.receive_datagram(port, bytes, link_multicast, &mut completed)
-            && let Some(d) = self.process_datagram(d)
-        {
+        if let Some(d) = self.receive_processed_datagram(port, bytes, link_multicast, &mut completed) {
             self.input_datagram(d, stamps, segment_size);
         }
         self.completed = completed;
     }
-    pub(super) fn receive_datagram<'a>(
+    pub(super) fn receive_processed_datagram<'a>(
         &mut self,
         port: usize,
         bytes: &'a [u8],
         link_multicast: bool,
         out: &'a mut [u8],
-    ) -> Option<ntcp_host::Datagram<'a>> {
+    ) -> Option<ntcp_host::Processed<'a>> {
         let now = self.clock().ok()?;
         let ingress = self.ports.get(port)?.ingress?;
-        match self.host.as_mut().expect("host attached").receive(ingress, now, bytes, link_multicast, out) {
-            Ok(ntcp_host::Received::Datagram(d)) => Some(d),
-            _ => None,
-        }
-    }
-    pub(super) fn process_datagram<'a>(&mut self, datagram: ntcp_host::Datagram<'a>) -> Option<ntcp_host::Processed<'a>> {
-        let now = self.clock().ok()?;
         let Self { host, ipv4_clock, .. } = self;
         let mut recording = Recording { clock: ipv4_clock, now };
-        host.as_ref().expect("host attached").process(datagram, Some(&mut recording)).ok()
+        host.as_mut()
+            .expect("host attached")
+            .receive_processed(ingress, now, bytes, link_multicast, out, Some(&mut recording))
+            .ok()
+            .flatten()
     }
     pub(super) fn input_datagram(
         &mut self,

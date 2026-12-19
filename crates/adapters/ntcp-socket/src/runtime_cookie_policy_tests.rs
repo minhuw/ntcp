@@ -47,6 +47,7 @@ fn native_exchange(o: &mut Owner, socket: u64, port: u16, cookie: Option<FastOpe
     if adm == 0 { cli.write(cid, b"hello").unwrap(); let tx = cli.poll_transmit(now, &mut buf, 64).unwrap().packet.unwrap(); o.input(now, tx.ip, 0, &buf[..tx.len]).unwrap(); }
     let mut data = [0; 5];
     assert_eq!((o.endpoint.read(child, &mut data), &data, cli.state(cid)), (Ok(5), b"hello", Ok(State::Established)));
+    while o.endpoint.poll_transmit(now, &mut buf, 64).unwrap().packet.is_some() {}
     (issued, child)
 }
 fn ex(o: &mut Owner, id: u64, now: u64, port: u16, cookie: Option<FastOpenCookie>, early: bool) -> Option<FastOpenCookie> { o.test_now = Some(now); native_exchange(o, id, port, cookie, early).0 }

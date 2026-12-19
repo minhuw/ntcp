@@ -85,14 +85,65 @@ fn parser_defaults_options_limits_and_typed_validation() {
     assert_eq!(format!("{base_v6:?}"), format!("{:?}", SocketConfig::new("ntcp0", "2001:db8::1".parse::<IpAddr>().unwrap())));
     assert_eq!(SocketConfig::parse(&format!(" # comment\n\n {BASE}io.prefix = 24\n")).unwrap().io.prefix, Some(24));
     assert_eq!((base.tcp.max_connections, base.tcp.max_listeners, base.tcp.max_buffer_bytes, base.io.egress_capacity, base.io.output_reservation_timeout_ms, base.socket.notsent_lowat, base.socket.fast_open_client_enabled, base.socket.fast_open_client_policy), (512, 512, 128 * 1024 * 1024, 32, 1000, u32::MAX, true, ntcp::FastOpenClientPolicy::RequireCookie));
+    assert_eq!(
+        (
+            base.tcp.reuse_time_wait, base.tcp.hop_limit,
+            base.tcp.connection.congestion_algorithm, base.tcp.connection.cubic_hystart, base.tcp.connection.cubic_fast_convergence,
+            base.tcp.connection.recovery_algorithm, base.tcp.connection.initial_window,
+            base.tcp.connection.sack, base.tcp.connection.rack, base.tcp.connection.tlp,
+        ),
+        (
+            true, 64,
+            ntcp::CongestionAlgorithm::Cubic, true, true,
+            ntcp::RecoveryAlgorithm::NewReno, ntcp::InitialWindow::Iw10,
+            true, true, true,
+        ),
+    );
+    assert_eq!(
+        (
+            base.tcp.connection.prr, base.tcp.connection.prr_pacing, base.tcp.connection.timestamps,
+            base.tcp.connection.ecn, base.tcp.connection.ecn_initiate,
+            base.tcp.connection.rto_min_us, base.tcp.connection.adaptive_ack, base.tcp.connection.delayed_ack_us,
+            base.tcp.connection.time_wait_us,
+        ),
+        (true, false, true, true, false, 200_000, true, 200_000, 60_000_000),
+    );
+    let custom_tcp = ok("tcp.congestion=reno\ntcp.cubic_hystart=false\ntcp.cubic_fast_convergence=false\ntcp.recovery=reno\ntcp.initial_window=rfc5681\ntcp.sack=false\ntcp.rack=false\ntcp.tlp=false\ntcp.prr=false\ntcp.timestamps=false\ntcp.adaptive_ack=false\ntcp.delayed_ack_us=0\ntcp.ecn=active\ntcp.rto_min_us=1000000\ntcp.time_wait_us=120000000\ntcp.reuse_time_wait=false\ntcp.hop_limit=42\n");
+    assert_eq!(
+        (
+            custom_tcp.tcp.reuse_time_wait, custom_tcp.tcp.hop_limit,
+            custom_tcp.tcp.connection.congestion_algorithm, custom_tcp.tcp.connection.cubic_hystart, custom_tcp.tcp.connection.cubic_fast_convergence,
+            custom_tcp.tcp.connection.recovery_algorithm, custom_tcp.tcp.connection.initial_window,
+            custom_tcp.tcp.connection.sack, custom_tcp.tcp.connection.rack, custom_tcp.tcp.connection.tlp,
+        ),
+        (
+            false, 42,
+            ntcp::CongestionAlgorithm::Reno, false, false,
+            ntcp::RecoveryAlgorithm::Reno, ntcp::InitialWindow::Rfc5681,
+            false, false, false,
+        ),
+    );
+    assert_eq!(
+        (
+            custom_tcp.tcp.connection.prr, custom_tcp.tcp.connection.timestamps,
+            custom_tcp.tcp.connection.ecn, custom_tcp.tcp.connection.ecn_initiate,
+            custom_tcp.tcp.connection.rto_min_us, custom_tcp.tcp.connection.adaptive_ack, custom_tcp.tcp.connection.delayed_ack_us,
+            custom_tcp.tcp.connection.time_wait_us,
+        ),
+        (false, false, true, true, 1_000_000, false, 0, 120_000_000),
+    );
+    let ecn_off = ok("tcp.ecn=off\n");
+    assert_eq!((ecn_off.tcp.connection.ecn, ecn_off.tcp.connection.ecn_initiate), (false, false));
+    let ecn_passive = ok("tcp.ecn=passive\n");
+    assert_eq!((ecn_passive.tcp.connection.ecn, ecn_passive.tcp.connection.ecn_initiate), (true, false));
     let paced = ok("io.backend=af-packet\nio.next_hop_mac=02:00:00:00:00:01\nio.receive_aggregation=true\nio.gso_max_bytes=65536\nio.gso_max_segments=16\ntcp.pacing=true\ntcp.pacing_gain_percent=150\ntcp.pacing_max_bytes_per_second=18446744073709551615\ntcp.pacing_burst_segments=3\ntcp.pacing_initial_window_burst=false\ntcp.max_connections=20000\ntcp.max_listeners=1024\ntcp.timer_wheel=custom:2000,128,10\ntcp.wmem=4096 16384 4194304\ntcp.rmem=4096\t131072  33554432\ntcp.mem=1000 2000 3000000\ntcp.advertised_mss=600\nsocket.notsent_lowat=4000\nsocket.fast_open_client_enabled=false\nsocket.fast_open_client_policy=application-protected\n");
     assert_eq!(paced.tcp.connection.pacing.unwrap(), ntcp::PacingConfig { rate_gain_percent: 150, max_bytes_per_second: Some(u64::MAX), max_burst_segments: 3, initial_window_burst: false });
     assert_eq!((paced.io.gso, paced.tcp.max_connections, paced.tcp.max_listeners, paced.tcp.timer_wheel, paced.tcp.connection.advertised_mss, paced.socket.notsent_lowat, paced.socket.fast_open_client_enabled, paced.socket.fast_open_client_policy, paced.tcp.buffers().to_string().as_str()), (Some(ntcp::GsoLimits { max_bytes: 65536, max_segments: 16 }), 20000, 1024, ntcp::TimerWheel::Custom { tick_ns: 2000, slots: 128, levels: 10 }, Some(600), 4000, false, ntcp::FastOpenClientPolicy::ApplicationProtected, "wmem=4096 16384 4194304 rmem=4096 131072 33554432 mem=1000 2000 3000000"));
     for en in ["true", "false"] { for s in [format!("tcp.pacing_gain_percent=150\ntcp.pacing={en}"), format!("tcp.pacing={en}\ntcp.pacing_gain_percent=150")] { assert_eq!(SocketConfig::parse(&format!("{BASE}{s}")).is_ok(), en == "true"); } }
-    reject(BASE, &["unknown=x", "io.interface=other", "io.prefix=33", "tcp.pacing=1", "tcp.pacing_initial_window_burst=false", "tcp.pacing=true # inline", "[section]", "io.backend=native", "io.next_hop_mac=02:00:00:00:00:01", "io.backend=af-packet\nio.next_hop_mac=00:00:00:00:00:00", "io.backend=af-packet\nio.next_hop_mac=01:00:00:00:00:01", "tcp.pacing=true\ntcp.pacing_gain_percent=0", "tcp.pacing=true\ntcp.pacing_burst_segments=4294967295", "io.gso_max_bytes=65536", "io.gso_max_bytes=2\nio.gso_max_segments=3", "io.gso_max_bytes=65536\nio.gso_max_segments=1", "io.receive_aggregation=true", "backend=1", "notsent_lowat=4000", "socket.unknown=1"]);
-    for (k, vs) in [("io.output_reservation_timeout_ms", &["0", "-1", "4294967296", "1\nio.output_reservation_timeout_ms=2"][..]), ("io.egress_capacity", &["0", "-1", "18446744073709551615"]), ("socket.notsent_lowat", &["-1", "4294967296", "0\nsocket.notsent_lowat=1"]), ("socket.fast_open_client_enabled", &["1", "TRUE"]), ("socket.fast_open_client_policy", &["cookie-less", "unknown"]), ("tcp.timer_wheel", &["linux", "custom:1000,64", "custom:1000,48,12"]), ("tcp.wmem", &["4096 65536", "8192 4096 65536", "4096 65536 1073741824"]), ("tcp.rmem", &["4096 65536 1073725441"]), ("tcp.mem", &["1 2", "2000 2000 3000"]), ("tcp.advertised_mss", &["0", "65536", "600\ntcp.advertised_mss=700"])] { reject_vals(BASE, k, vs); }
+    reject(BASE, &["unknown=x", "io.interface=other", "io.prefix=33", "tcp.pacing=1", "tcp.pacing_initial_window_burst=false", "tcp.pacing=true # inline", "[section]", "io.backend=native", "io.next_hop_mac=02:00:00:00:00:01", "io.backend=af-packet\nio.next_hop_mac=00:00:00:00:00:00", "io.backend=af-packet\nio.next_hop_mac=01:00:00:00:00:01", "tcp.pacing=true\ntcp.pacing_gain_percent=0", "tcp.pacing=true\ntcp.pacing_burst_segments=4294967295", "io.gso_max_bytes=65536", "io.gso_max_bytes=2\nio.gso_max_segments=3", "io.gso_max_bytes=65536\nio.gso_max_segments=1", "io.receive_aggregation=true", "backend=1", "notsent_lowat=4000", "socket.unknown=1", "tcp.rack=false", "tcp.sack=false", "tcp.delayed_ack_us=0"]);
+    for (k, vs) in [("io.output_reservation_timeout_ms", &["0", "-1", "4294967296", "1\nio.output_reservation_timeout_ms=2"][..]), ("io.egress_capacity", &["0", "-1", "18446744073709551615"]), ("socket.notsent_lowat", &["-1", "4294967296", "0\nsocket.notsent_lowat=1"]), ("socket.fast_open_client_enabled", &["1", "TRUE"]), ("socket.fast_open_client_policy", &["cookie-less", "unknown"]), ("tcp.timer_wheel", &["linux", "custom:1000,64", "custom:1000,48,12"]), ("tcp.wmem", &["4096 65536", "8192 4096 65536", "4096 65536 1073741824"]), ("tcp.rmem", &["4096 65536 1073725441"]), ("tcp.mem", &["1 2", "2000 2000 3000"]), ("tcp.advertised_mss", &["0", "65536", "600\ntcp.advertised_mss=700"]), ("tcp.congestion", &["bbr", "CUBIC"]), ("tcp.cubic_hystart", &["1"]), ("tcp.cubic_fast_convergence", &["yes"]), ("tcp.recovery", &["sack", "NewReno"]), ("tcp.initial_window", &["iw4", "10"]), ("tcp.sack", &["0"]), ("tcp.rack", &["1"]), ("tcp.tlp", &["0"]), ("tcp.prr", &["1"]), ("tcp.timestamps", &["1"]), ("tcp.adaptive_ack", &["1"]), ("tcp.delayed_ack_us", &["500000", "-1"]), ("tcp.ecn", &["true", "accecn", "none"]), ("tcp.rto_min_us", &["0", "60000001"]), ("tcp.time_wait_us", &["0", "-1"]), ("tcp.reuse_time_wait", &["1"]), ("tcp.hop_limit", &["0", "256", "-1"])] { reject_vals(BASE, k, vs); }
     reject("", &["io.interface=ntcp0", "io.address=10.73.0.2", "io.interface=ntcp0\nio.address=127.0.0.1", "io.interface=ntcp0\nio.address=224.0.0.1"]);
-    let invalid: &[fn(&mut SocketConfig)] = &[|c| c.tcp.connection.pacing = Some(ntcp::PacingConfig { max_burst_segments: u32::MAX, ..Default::default() }), |c| c.tcp.connection.timebase.units_per_second = 1_000_000_000, |c| c.tcp.connection.send_ip_payload_limit = 65516, |c| c.tcp.ipv4_options_enabled = true, |c| c.tcp.max_connections = 0, |c| c.tcp.max_listeners = 0, |c| c.tcp.preallocate_connections = 513, |c| { c.tcp.preallocate_connections = 1; c.tcp.max_buffer_bytes = 1; }, |c| c.tcp.connection.send_capacity = 0, |c| c.tcp.connection.rto_min_us = 0, |c| c.tcp.connection.tlp = true, |c| c.tcp.dscp = 64, |c| c.tcp.connection.keepalive = Some(ntcp::KeepaliveConfig { idle_us: 1, ..Default::default() }), |c| c.tcp.connection.keepalive = Some(ntcp::KeepaliveConfig { send_garbage: true, ..Default::default() }), |c| c.io.output_reservation_timeout_ms = 0, |c| c.io.egress_capacity = 0, |c| c.io.gso = Some(ntcp::GsoLimits { max_bytes: 2, max_segments: 3 }), |c| c.tcp.connection.advertised_mss = Some(0)];
+    let invalid: &[fn(&mut SocketConfig)] = &[|c| c.tcp.connection.pacing = Some(ntcp::PacingConfig { max_burst_segments: u32::MAX, ..Default::default() }), |c| c.tcp.connection.timebase.units_per_second = 1_000_000_000, |c| c.tcp.connection.send_ip_payload_limit = 65516, |c| c.tcp.ipv4_options_enabled = true, |c| c.tcp.max_connections = 0, |c| c.tcp.max_listeners = 0, |c| c.tcp.preallocate_connections = 513, |c| { c.tcp.preallocate_connections = 1; c.tcp.max_buffer_bytes = 1; }, |c| c.tcp.connection.send_capacity = 0, |c| c.tcp.connection.rto_min_us = 0, |c| { c.tcp.connection.rack = false; c.tcp.connection.tlp = true; }, |c| c.tcp.dscp = 64, |c| c.tcp.hop_limit = 0, |c| c.tcp.connection.keepalive = Some(ntcp::KeepaliveConfig { idle_us: 1, ..Default::default() }), |c| c.tcp.connection.keepalive = Some(ntcp::KeepaliveConfig { send_garbage: true, ..Default::default() }), |c| c.io.output_reservation_timeout_ms = 0, |c| c.io.egress_capacity = 0, |c| c.io.gso = Some(ntcp::GsoLimits { max_bytes: 2, max_segments: 3 }), |c| c.tcp.connection.advertised_mss = Some(0)];
     for mutate in invalid { let mut c = base.clone(); mutate(&mut c); assert!(c.validate().is_err(), "{c:?}"); }
 }
 
