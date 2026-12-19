@@ -1,27 +1,11 @@
 [[spec]]
 target = "https://www.rfc-editor.org/rfc/rfc8961#section-4"
-quote = "In the absence of any knowledge about the latency of a path, the initial RTO MUST be conservatively set to no less than 1 second."
-
-[[spec]]
-target = "https://www.rfc-editor.org/rfc/rfc8961#section-4"
-quote = "The RTO SHOULD be set based on multiple observations of the FT when available."
-
-[[spec]]
-target = "https://www.rfc-editor.org/rfc/rfc8961#section-4"
-quote = "FT observations SHOULD be taken and incorporated into the RTO at least once per RTT or as frequently as data is exchanged in cases where that happens less frequently than once per RTT."
-
-[[spec]]
-target = "https://www.rfc-editor.org/rfc/rfc8961#section-4"
-quote = "An RTO mechanism MUST NOT use ambiguous FT samples."
-
-[[spec]]
-target = "https://www.rfc-editor.org/rfc/rfc8961#section-4"
-quote = "Loss detected by the RTO mechanism MUST be taken as an indication of network congestion and the sending rate adapted using a standard mechanism (e.g., TCP collapses the congestion window to one packet [RFC5681])."
-
-[[spec]]
-target = "https://www.rfc-editor.org/rfc/rfc8961#section-4"
-quote = "Each time the RTO is used to detect a loss, the value of the RTO MUST be exponentially backed off such that the next firing requires a longer interval. The backoff SHOULD be removed after either (a) the subsequent successful transmission of non-retransmitted data, or (b) an RTO passes without detecting additional losses."
-
-[[spec]]
-target = "https://www.rfc-editor.org/rfc/rfc8961#section-4"
-quote = "A maximum value MAY be placed on the RTO. The maximum RTO MUST NOT be less than 60 seconds (as specified in [RFC6298])."
+quote = '''
+There are cases where two copies of some data are
+transmitted in a way whereby the sender can tell which is
+being acknowledged by an incoming ACK.  For example, TCP's
+timestamp option [RFC7323] allows for packets to be
+uniquely identified and hence avoid the ambiguity.  In such
+cases, there is no ambiguity and the resulting samples can
+update the RTO.
+'''

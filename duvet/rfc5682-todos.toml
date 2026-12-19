@@ -1,0 +1,8 @@
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc5682#section-4"
+reason = "Conditional fallback when no specific spurious-timeout response algorithm is implemented does not apply: ntcp implements the RFC 4015 Eifel Response Algorithm (section 3 Step 9 congestion control reversal in Connection::handle_frto_and_dsack_undo and Congestion::undo_congestion_in_place), and when ECN-Echo blocks reversal per RFC 4015 section 3.4, retains conservative RFC 5681 congestion control while clearing recover."
+quote = '''
+If no specific response algorithm is implemented, the
+TCP SHOULD respond to spurious timeout conservatively, applying the
+TCP congestion control specification [APB09].
+'''

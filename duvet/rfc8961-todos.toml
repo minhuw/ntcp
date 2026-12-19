@@ -1,0 +1,16 @@
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc8961#section-2"
+reason = "IETF specification-author scope guidance governing future time-based loss detection specifications rather than an endpoint protocol requirement. ntcp implements TCP RTO (RFC 6298) and RACK-TLP (RFC 8985); every Section 4 runtime requirement is audited individually under rfc8961#section-4."
+quote = '''
+*  The requirements in this document are meant to provide for network
+safety and, as such, SHOULD be used by all future time-based loss
+detection mechanisms.
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc8961#section-2"
+reason = "IETF standards-process requirement on specification authors to document and gather consensus for protocol deviations, not an implementable TCP endpoint behavior."
+quote = '''
+However,
+inconsistencies MUST be (a) explained and (b) gather consensus.
+'''

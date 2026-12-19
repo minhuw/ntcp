@@ -449,17 +449,17 @@ inventory = "duvet/rfc6437-additions.toml"
 [[rfc]]
 id = 5682
 document_status = "Standards Track"
-scope_kind = "selected-requirements"
-scope = "SELECTED: Basic F-RTO (section 2.1) and SACK-Enhanced F-RTO (section 3.1) three-step spurious retransmission timeout detection in ntcp::connection: RTO Step 1 entry (snapshotting pre-RTO SACKed ranges so Step 3b ignores previously SACKed data), Step 2a conventional RTO fallback, Step 2b up to two new unsent segments, Step 3a fallback with cwnd capped at 3*MSS, and Step 3b spurious RTO confirmation. Appendix A window-limited alternatives are outside this inventory."
-extraction = "manual"
+scope_kind = "extracted-requirements"
+scope = "Document keyword requirements plus manual supplements; no full operative audit"
+extraction = "all"
 inventory = "duvet/rfc5682-additions.toml"
 
 [[rfc]]
 id = 3708
 document_status = "Experimental"
-scope_kind = "selected-requirements"
-scope = "SELECTED: TCP D-SACK spurious retransmission disambiguation algorithm (section 3 Rules A.1-A.4 and Rule B) in ntcp::sack, ntcp::recovery, and ntcp::connection: lazy pointer-sized Option<BoxedUndo> retransmit history (exact byte-interval subtraction/splitting plus committed TLP tracking), aborting undo on empty scoreboard with DSACK left edge equal to SND.UNA or on segments retransmitted more than once, gating undo on zero pending known losses, permanently disabling undo upon detecting network duplication of non-retransmitted segments on non-truncated active recovery windows, and concluding spurious recovery when all retransmitted segments are confirmed duplicate. SCTP duplicate TSNs and section 2 monitoring are outside this inventory."
-extraction = "manual"
+scope_kind = "extracted-requirements"
+scope = "Document keyword requirements plus manual supplements; no full operative audit"
+extraction = "all"
 inventory = "duvet/rfc3708-additions.toml"
 
 [[rfc]]
@@ -489,7 +489,7 @@ inventory = "duvet/rfc4987-additions.toml"
 [[rfc]]
 id = 8961
 document_status = "Best Current Practice"
-scope_kind = "selected-requirements"
-scope = "SELECTED: Time-based loss detection requirements (section 4) in ntcp::recovery, ntcp::rack, and ntcp::connection: initial RTO of at least 1 second, multi-sample feedback-time (RTT) estimation updated at least once per RTT, Karn's prohibition on ambiguous retransmission samples, congestion control reduction upon RTO loss detection, and exponential RTO backoff with a maximum RTO of at least 60 seconds cleared on valid progress. Non-TCP protocols are outside this inventory."
-extraction = "manual"
+scope_kind = "extracted-requirements"
+scope = "Document keyword requirements plus manual supplements; no full operative audit"
+extraction = "all"
 inventory = "duvet/rfc8961-additions.toml"

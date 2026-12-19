@@ -11560,9 +11560,24 @@ impl Connection {
 
     /// Evaluate incoming D-SACK block against RFC 3708 §3 Rules A.1–A.4.
     //= https://www.rfc-editor.org/rfc/rfc3708#section-3
-    //# (A.1) If the SACK scoreboard is empty (i.e., the TCP sender has received no SACK information from the receiver) and the left edge of the incoming DSACK is equal to SND.UNA, processing of this DSACK MUST be terminated and the congestion control state MUST NOT be reverted during the current window of data.
+    //= reason=TCP D-SACK disambiguation in observe_dsack_for_undo and handle_frto_and_dsack_undo; ntcp is a TCP endpoint (SCTP duplicate TSN does not apply).
+    //# The following steps MUST be taken upon the receipt
+    //# of each DSACK or duplicate TSN notification:
     //= https://www.rfc-editor.org/rfc/rfc3708#section-3
-    //# (A.4) If the segment was not retransmitted the incoming DSACK indicates that the network duplicated the segment in question. Processing of this DSACK MUST be terminated. In addition, the algorithm specified in this document MUST NOT be used for the remainder of the connection, as future DSACK reports may be indicating network duplication rather than unnecessary retransmission.
+    //# (A.1) If the SACK scoreboard is empty (i.e., the TCP sender has
+    //# received no SACK information from the receiver) and the
+    //# left edge of the incoming DSACK is equal to SND.UNA,
+    //# processing of this DSACK MUST be terminated and the
+    //# congestion control state MUST NOT be reverted during the
+    //# current window of data.
+    //= https://www.rfc-editor.org/rfc/rfc3708#section-3
+    //# Processing of this DSACK MUST be terminated.
+    //= https://www.rfc-editor.org/rfc/rfc3708#section-3
+    //# In
+    //# addition, the algorithm specified in this document MUST NOT
+    //# be used for the remainder of the connection, as future
+    //# DSACK reports may be indicating network duplication rather
+    //# than unnecessary retransmission.
     fn observe_dsack_for_undo(
         &mut self,
         dsack_range: Option<(Seq, Seq)>,
@@ -11784,22 +11799,6 @@ impl Connection {
         false
     }
 
-    //= https://www.rfc-editor.org/rfc/rfc5682#section-2.1
-    //# b) Else, if the acknowledgment advances the window AND the Acknowledgment field does not cover "recover", transmit up to two new (previously unsent) segments and enter step 3 of this algorithm.
-    //= https://www.rfc-editor.org/rfc/rfc5682#section-2.1
-    //# a) If the acknowledgment is a duplicate ACK, set the congestion window to no more than 3 * MSS (where MSS indicates Maximum Segment Size), and continue with the slow-start algorithm retransmitting unacknowledged segments.
-    //= https://www.rfc-editor.org/rfc/rfc5682#section-2.1
-    //# b) If the acknowledgment advances the window (i.e., if it acknowledges data that was not retransmitted after the timeout), declare the timeout spurious, set SpuriousRecovery to SPUR_TO, and set the value of the "recover" variable to SND.UNA (the oldest unacknowledged sequence number [Pos81]).
-    //= https://www.rfc-editor.org/rfc/rfc5682#section-3.1
-    //# If duplicate ACKs arrive before the cumulative acknowledgment for retransmitted data, adjust the scoreboard according to the incoming SACK information. Stay in step 2 and wait for the next new acknowledgment.
-    //= https://www.rfc-editor.org/rfc/rfc5682#section-3.1
-    //# b) If the Cumulative Acknowledgment field or a SACK information in the ACK does not cover more than "RecoveryPoint" AND it acknowledges data that was not acknowledged earlier (either with cumulative acknowledgment or using SACK information), declare the timeout spurious and set SpuriousRecovery to SPUR_TO.
-    //= https://www.rfc-editor.org/rfc/rfc3708#section-3
-    //# (B.1) If all segments or chunks marked as retransmitted have also been marked as acknowledged and duplicated, we conclude that all retransmissions in the previous window of data were spurious and no loss occurred.
-    //= https://www.rfc-editor.org/rfc/rfc4015#section-3.1
-    //# (9) Reverse the congestion control state: If the acceptable ACK has the ECN-Echo flag [RFC3168] set, then proceed to step (DONE); else set cwnd <- FlightSize + min (bytes_acked, IW) ssthresh <- pipe_prev Proceed to step (DONE).
-    //= https://www.rfc-editor.org/rfc/rfc4015#section-3.4
-    //# This is unless the acceptable ACK signals congestion through the ECN-Echo flag [RFC3168]. In that case, the TCP sender MUST refrain from reversing congestion control state.
     fn expire_congestion_undo(&mut self, snd_una: Seq, dsack_possible: bool) {
         if self.cold.frto_active()
             || self.congestion.in_recovery()
@@ -11824,6 +11823,32 @@ impl Connection {
         }
     }
 
+    //= https://www.rfc-editor.org/rfc/rfc5682#section-2.1
+    //# A TCP sender implementing the basic F-RTO algorithm MUST take the
+    //# following steps after the retransmission timer expires.
+    //= https://www.rfc-editor.org/rfc/rfc5682#section-2.1
+    //# The TCP sender SHOULD ignore
+    //# such segments and wait for a segment that either acknowledges new
+    //# data or is a duplicate acknowledgment.
+    //= https://www.rfc-editor.org/rfc/rfc5682#section-2.1
+    //# b) Else, if the acknowledgment advances the window AND the Acknowledgment field does not cover "recover", transmit up to two new (previously unsent) segments and enter step 3 of this algorithm.
+    //= https://www.rfc-editor.org/rfc/rfc5682#section-2.1
+    //# a) If the acknowledgment is a duplicate ACK, set the congestion window to no more than 3 * MSS (where MSS indicates Maximum Segment Size), and continue with the slow-start algorithm retransmitting unacknowledged segments.
+    //= https://www.rfc-editor.org/rfc/rfc5682#section-2.1
+    //# b) If the acknowledgment advances the window (i.e., if it acknowledges data that was not retransmitted after the timeout), declare the timeout spurious, set SpuriousRecovery to SPUR_TO, and set the value of the "recover" variable to SND.UNA (the oldest unacknowledged sequence number [Pos81]).
+    //= https://www.rfc-editor.org/rfc/rfc5682#section-3.1
+    //# If the sender applies the SACK-enhanced
+    //# F-RTO algorithm, it MUST follow the steps below.
+    //= https://www.rfc-editor.org/rfc/rfc5682#section-3.1
+    //# If duplicate ACKs arrive before the cumulative acknowledgment for retransmitted data, adjust the scoreboard according to the incoming SACK information. Stay in step 2 and wait for the next new acknowledgment.
+    //= https://www.rfc-editor.org/rfc/rfc5682#section-3.1
+    //# b) If the Cumulative Acknowledgment field or a SACK information in the ACK does not cover more than "RecoveryPoint" AND it acknowledges data that was not acknowledged earlier (either with cumulative acknowledgment or using SACK information), declare the timeout spurious and set SpuriousRecovery to SPUR_TO.
+    //= https://www.rfc-editor.org/rfc/rfc3708#section-3
+    //# (B.1) If all segments or chunks marked as retransmitted have also been marked as acknowledged and duplicated, we conclude that all retransmissions in the previous window of data were spurious and no loss occurred.
+    //= https://www.rfc-editor.org/rfc/rfc4015#section-3.1
+    //# (9) Reverse the congestion control state: If the acceptable ACK has the ECN-Echo flag [RFC3168] set, then proceed to step (DONE); else set cwnd <- FlightSize + min (bytes_acked, IW) ssthresh <- pipe_prev Proceed to step (DONE).
+    //= https://www.rfc-editor.org/rfc/rfc4015#section-3.4
+    //# This is unless the acceptable ACK signals congestion through the ECN-Echo flag [RFC3168]. In that case, the TCP sender MUST refrain from reversing congestion control state.
     #[allow(clippy::too_many_arguments)]
     fn handle_frto_and_dsack_undo(
         &mut self,
@@ -11874,6 +11899,9 @@ impl Connection {
                         if !ack.at_or_after(retrans_end) || ack.at_or_after(recover) || !can_send_new {
                             // Step 2a (or Step 2b with no unsent data / window / local transmit capacity / ECN pause):
                             // fall back cleanly to conventional RTO slow start.
+                            if sack && ack.at_or_after(recover) {
+                                self.congestion.limit_loss_window(2 * self.mss as u32);
+                            }
                             self.cold.frto = FrtoState::Inactive;
                             frto_fallback = true;
                             if !self.config.dsack_undo {
@@ -12915,7 +12943,10 @@ impl Connection {
     }
 
     //= https://www.rfc-editor.org/rfc/rfc8961#section-4
-    //# FT observations SHOULD be taken and incorporated into the RTO at least once per RTT or as frequently as data is exchanged in cases where that happens less frequently than once per RTT.
+    //# (b)  FT observations SHOULD be taken and incorporated into the
+    //# RTO at least once per RTT or as frequently as data is
+    //# exchanged in cases where that happens less frequently than
+    //# once per RTT.
     fn take_rtt(&mut self, sample: u64) {
         self.rtt.sample(sample);
         self.rtt_sample_after = self.now.saturating_add(u64::from(sample == 0));
@@ -13262,6 +13293,13 @@ impl Connection {
             //= reason=Ordinary RTTM and local-clock RACK delivery share a causal-round gate: next eligible original must be sent at or after the prior sampling ACK. Continuous sliding, delayed/stretched and same-tick flights count actual updates; dense SACK and mixed cumulative delivery retain exact RFC6298 history. Conservative one-per-RTT sampling avoids fixed-weight history truncation; Appendix G and many-per-window sampling are suggestions, not mandatory formulas.
             //# to update the RTT estimator, an implementation SHOULD try to adhere
             //# to the spirit of the history specified in [RFC6298].
+            //= https://www.rfc-editor.org/rfc/rfc8961#section-4
+            //# (c)  FT observations MAY be taken from non-data exchanges.
+            //= https://www.rfc-editor.org/rfc/rfc8961#section-4
+            //# The backoff SHOULD be removed after
+            //# either (a) the subsequent successful transmission of non-
+            //# retransmitted data, or (b) an RTO passes without detecting
+            //# additional losses.
             if (!response_handshake || syn_ack)
                 && (!self.timestamps || echo == Some(self.timestamp_value(sent)))
             {
@@ -13296,7 +13334,15 @@ impl Connection {
                 //# removes the ambiguity regarding which instance of the data segment triggered the
                 //# acknowledgment.
                 //= https://www.rfc-editor.org/rfc/rfc8961#section-4
-                //# An RTO mechanism MUST NOT use ambiguous FT samples.
+                //# (d)  An RTO mechanism MUST NOT use ambiguous FT samples.
+                //= https://www.rfc-editor.org/rfc/rfc8961#section-4
+                //# There are cases where two copies of some data are
+                //# transmitted in a way whereby the sender can tell which is
+                //# being acknowledged by an incoming ACK.  For example, TCP's
+                //# timestamp option [RFC7323] allows for packets to be
+                //# uniquely identified and hence avoid the ambiguity.  In such
+                //# cases, there is no ambiguity and the resulting samples can
+                //# update the RTO.
                 self.take_rtt(sample);
                 self.syn_timed_out = false;
             }
@@ -16736,6 +16782,10 @@ impl Connection {
             let complete_record = record < unsent && count == record;
             let flushing = flush_credit != 0 || complete_record;
             let urgent = self.snd_up.is_some_and(|end| end.after(seq));
+            //= https://www.rfc-editor.org/rfc/rfc5682#section-2.1
+            //# In addition, the TCP sender MAY
+            //# override the Nagle algorithm [Nag84] and immediately send a
+            //# segment if needed.
             if count < packet_mss && !urgent && self.sack_recovery.is_none() && !frto_probe {
                 //= https://www.rfc-editor.org/rfc/rfc9293#section-3.7.4
                 //# A TCP implementation SHOULD implement the Nagle algorithm to
@@ -17971,6 +18021,12 @@ impl Connection {
                 //= reason=Sample invalidation here and accept_ack sampling integrate with recovery.rs RTT estimation.
                 //# The RTO MUST be computed according to the algorithm in [10],
                 //# including Karn's algorithm for taking RTT samples (MUST-18).
+                //= https://www.rfc-editor.org/rfc/rfc8961#section-4
+                //# (d)  An RTO mechanism MUST NOT use ambiguous FT samples.
+                //= https://www.rfc-editor.org/rfc/rfc8961#section-4
+                //# Therefore, in this situation, an implementation
+                //# MUST NOT use either version of the FT sample and hence not
+                //# update the RTO (as discussed in [KP87] and [RFC6298]).
                 self.sample = None;
                 self.karn_pending = self.timestamps;
             } else if self.sample.is_none() {
@@ -18675,22 +18731,58 @@ impl Connection {
             }
             self.ptb_timeout();
             let first_timeout = self.consecutive_timeouts == 0;
+            let frto_step1_same_seg = matches!(
+                self.cold.frto,
+                FrtoState::Step1 { rto_una, .. } if rto_una == self.snd_una
+            );
+            let was_in_loss_recovery = self.congestion.in_recovery()
+                || self.sack_recovery.is_some()
+                || self.sack_post_rto.is_some();
+            let frto_step1_eligible =
+                (first_timeout && !was_in_loss_recovery) || frto_step1_same_seg;
             let mut pre_rto_sacked = alloc::vec::Vec::new();
             let mut frto_pre_sack_oom = false;
-            if first_timeout
+            if frto_step1_eligible
                 && !early_response
                 && !self.handshake_pending()
                 && self.data_flight() != 0
-                && !self.cold.frto_active()
                 && self.config.frto
                 && self.sack_recovery_enabled()
-                && !self.scoreboard.is_empty()
             {
-                let ranges = self.scoreboard.ranges();
-                if pre_rto_sacked.try_reserve_exact(ranges.len()).is_ok() {
-                    pre_rto_sacked.extend_from_slice(ranges);
+                let prior_sacked: &[(Seq, Seq)] = if frto_step1_same_seg {
+                    self.cold
+                        .congestion_undo
+                        .as_deref()
+                        .map_or(&[], |u| u.pre_rto_sacked())
                 } else {
-                    frto_pre_sack_oom = true;
+                    &[]
+                };
+                let ranges = self.scoreboard.ranges();
+                let total = prior_sacked.len().saturating_add(ranges.len());
+                if total != 0 {
+                    if pre_rto_sacked.try_reserve_exact(total).is_ok() {
+                        pre_rto_sacked.extend_from_slice(prior_sacked);
+                        pre_rto_sacked.extend_from_slice(ranges);
+                        if !prior_sacked.is_empty() && !ranges.is_empty() {
+                            let una = self.snd_una;
+                            pre_rto_sacked.sort_unstable_by_key(|&(l, _)| l.distance_from(una));
+                            let mut merged = 0usize;
+                            for idx in 0..pre_rto_sacked.len() {
+                                let (l, r) = pre_rto_sacked[idx];
+                                if merged > 0 && !l.after(pre_rto_sacked[merged - 1].1) {
+                                    if r.after(pre_rto_sacked[merged - 1].1) {
+                                        pre_rto_sacked[merged - 1].1 = r;
+                                    }
+                                } else {
+                                    pre_rto_sacked[merged] = (l, r);
+                                    merged += 1;
+                                }
+                            }
+                            pre_rto_sacked.truncate(merged);
+                        }
+                    } else {
+                        frto_pre_sack_oom = true;
+                    }
                 }
             }
             //= https://www.rfc-editor.org/rfc/rfc6675#section-5.1
@@ -18712,9 +18804,15 @@ impl Connection {
             }
             self.reset_limited_transmit();
             self.rto_deadline = None;
+            //= https://www.rfc-editor.org/rfc/rfc8961#section-4
+            //# Therefore, in this situation, an implementation
+            //# MUST NOT use either version of the FT sample and hence not
+            //# update the RTO (as discussed in [KP87] and [RFC6298]).
             self.sample = None;
             //= https://www.rfc-editor.org/rfc/rfc8961#section-4
-            //# Each time the RTO is used to detect a loss, the value of the RTO MUST be exponentially backed off such that the next firing requires a longer interval. The backoff SHOULD be removed after either (a) the subsequent successful transmission of non-retransmitted data, or (b) an RTO passes without detecting additional losses.
+            //# (4)  Each time the RTO is used to detect a loss, the value of the RTO
+            //# MUST be exponentially backed off such that the next firing
+            //# requires a longer interval.
             self.rtt.backoff();
             self.initial_pacing_open = false;
             self.consecutive_timeouts = self.consecutive_timeouts.saturating_add(1);
@@ -18751,16 +18849,41 @@ impl Connection {
                     self.congestion.on_timeout(self.data_flight(), self.snd_nxt);
                 }
             } else {
-                // RFC 5682 §2/§3 Step 1 & RFC 4015 §3 Step 0: on the first
-                // non-handshake data RTO, capture CongestionUndo before
-                // reducing congestion state and arm F-RTO Step 1 if enabled.
+                // RFC 5682 §2/§3 Step 1 & RFC 4015 §3 Step 0: on a non-handshake
+                // data RTO outside prior loss recovery (or a consecutive RTO for
+                // the same unacked segment during F-RTO Step 1), capture
+                // CongestionUndo before reducing congestion state and arm F-RTO
+                // Step 1 if enabled.
+                //= https://www.rfc-editor.org/rfc/rfc5682#section-2.1
+                //# If the
+                //# retransmission timer expires again during the execution of the F-RTO
+                //# algorithm, the TCP sender MUST re-start the algorithm processing from
+                //# step 1.
+                //= https://www.rfc-editor.org/rfc/rfc5682#section-2.1
+                //# If the sender implements some loss recovery algorithm other
+                //# than Reno or NewReno [FHG04], the F-RTO algorithm SHOULD NOT be
+                //# entered when earlier fast recovery is underway.
                 //= https://www.rfc-editor.org/rfc/rfc5682#section-2.1
                 //# 1) When the retransmission timer expires, retransmit the first unacknowledged segment and set SpuriousRecovery to FALSE.
+                //= https://www.rfc-editor.org/rfc/rfc5682#section-3.1
+                //# Given that the TCP Selective Acknowledgment Option [MMFR96] is
+                //# enabled for a TCP connection, a TCP sender MAY apply the SACK-
+                //# enhanced F-RTO algorithm.
+                //= https://www.rfc-editor.org/rfc/rfc5682#section-3.1
+                //# This algorithm
+                //# SHOULD NOT be applied if the TCP sender is already in loss recovery
+                //# when a retransmission timeout occurs.
+                //= https://www.rfc-editor.org/rfc/rfc5682#section-3.1
+                //# If the retransmission timer expires again during the
+                //# execution of the SACK-enhanced F-RTO algorithm, the TCP sender MUST
+                //# re-start the algorithm processing from step 1.
                 //= https://www.rfc-editor.org/rfc/rfc8961#section-4
-                //# Loss detected by the RTO mechanism MUST be taken as an indication of network congestion and the sending rate adapted using a standard mechanism (e.g., TCP collapses the congestion window to one packet [RFC5681]).
-                let frto_was_active = self.cold.frto_active();
+                //# (3)  Loss detected by the RTO mechanism MUST be taken as an
+                //# indication of network congestion and the sending rate adapted
+                //# using a standard mechanism (e.g., TCP collapses the congestion
+                //# window to one packet [RFC5681]).
                 let allow_frto_step1 =
-                    first_timeout && !frto_was_active && self.config.frto && !frto_pre_sack_oom;
+                    frto_step1_eligible && self.config.frto && !frto_pre_sack_oom;
                 let reserve_dsack =
                     self.config.dsack_undo && !self.cold.dsack_undo_disabled;
                 if should_install_rto_undo(reserve_dsack, allow_frto_step1)
@@ -18787,7 +18910,7 @@ impl Connection {
                         // retransmission ranges so RFC 3708 Rule A.3 detects segments
                         // retransmitted >1 time even beyond the original undo_marker.
                         self.install_congestion_undo(undo, reserve_dsack);
-                        if allow_frto_step1 && !escalated_from_recovery {
+                        if allow_frto_step1 && (frto_step1_same_seg || !escalated_from_recovery) {
                             self.cold.frto = FrtoState::Step1 {
                                 rto_una: self.snd_una,
                                 rto_retrans_end: None,
@@ -20991,9 +21114,44 @@ pub mod stateright_support {
                 return;
             }
             let first_timeout = self.consecutive_timeouts == 0;
-            let frto_was_active = self.frto_is_active();
-            let pre_rto_sacked: Vec<(Seq, Seq)> = if first_timeout && !frto_was_active {
-                self.build_scoreboard().ranges().to_vec()
+            let frto_step1_same_seg = matches!(
+                self.frto,
+                FrtoState::Step1 { rto_una, .. } if rto_una == Seq(self.snd_una)
+            );
+            let was_in_loss_recovery = self.congestion.in_recovery()
+                || self.sack_recovery.is_some()
+                || self.sack_post_rto.is_some();
+            let frto_step1_eligible =
+                (first_timeout && !was_in_loss_recovery) || frto_step1_same_seg;
+            let pre_rto_sacked: Vec<(Seq, Seq)> = if frto_step1_eligible {
+                let mut combined = if frto_step1_same_seg {
+                    self.undo
+                        .as_ref()
+                        .map_or_else(Vec::new, |u| u.pre_rto_sacked().to_vec())
+                } else {
+                    Vec::new()
+                };
+                let cur = self.build_scoreboard().ranges().to_vec();
+                let had_prior = !combined.is_empty();
+                combined.extend_from_slice(&cur);
+                if had_prior && !cur.is_empty() {
+                    let una = Seq(self.snd_una);
+                    combined.sort_unstable_by_key(|&(l, _)| l.distance_from(una));
+                    let mut merged = 0usize;
+                    for idx in 0..combined.len() {
+                        let (l, r) = combined[idx];
+                        if merged > 0 && !l.after(combined[merged - 1].1) {
+                            if r.after(combined[merged - 1].1) {
+                                combined[merged - 1].1 = r;
+                            }
+                        } else {
+                            combined[merged] = (l, r);
+                            merged += 1;
+                        }
+                    }
+                    combined.truncate(merged);
+                }
+                combined
             } else {
                 Vec::new()
             };
@@ -21005,7 +21163,7 @@ pub mod stateright_support {
             self.consecutive_timeouts = self.consecutive_timeouts.saturating_add(1);
             let flight = self.snd_nxt - self.snd_una;
             let reserve_dsack = !self.dsack_undo_disabled;
-            let allow_frto_step1 = enable_frto && first_timeout && !frto_was_active;
+            let allow_frto_step1 = enable_frto && frto_step1_eligible;
             if should_install_rto_undo(reserve_dsack, allow_frto_step1) {
                 let escalated_from_recovery = self
                     .undo
@@ -21031,7 +21189,7 @@ pub mod stateright_support {
                     &mut self.prior_retrans,
                 );
                 self.undo = Some(new_undo);
-                if allow_frto_step1 && !escalated_from_recovery {
+                if allow_frto_step1 && (frto_step1_same_seg || !escalated_from_recovery) {
                     self.frto = FrtoState::Step1 {
                         rto_una: Seq(self.snd_una),
                         rto_retrans_end: None,

@@ -2377,6 +2377,133 @@
           "quote": "[RFC1812] further states that routers SHOULD NOT send ICMPv4 Source\nQuench messages in response to congestion.\n"
         }
       ]
+    },
+    "5682": {
+      "text_sha256": "9c8a54a1bf0b6fcec456778cf75182af78ffd9daa1dce0bab79143fcc3912484",
+      "requirements": [
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc5682#section-2.1",
+          "quote": "A TCP sender implementing the basic F-RTO algorithm MUST take the\nfollowing steps after the retransmission timer expires.\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc5682#section-2.1",
+          "quote": "If the\nretransmission timer expires again during the execution of the F-RTO\nalgorithm, the TCP sender MUST re-start the algorithm processing from\nstep 1.\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc5682#section-2.1",
+          "quote": "If the sender implements some loss recovery algorithm other\nthan Reno or NewReno [FHG04], the F-RTO algorithm SHOULD NOT be\nentered when earlier fast recovery is underway.\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc5682#section-2.1",
+          "quote": "The TCP sender SHOULD ignore\nsuch segments and wait for a segment that either acknowledges new\ndata or is a duplicate acknowledgment.\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc5682#section-2.1",
+          "quote": "In addition, the TCP sender MAY\noverride the Nagle algorithm [Nag84] and immediately send a\nsegment if needed.\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc5682#section-3.1",
+          "quote": "Given that the TCP Selective Acknowledgment Option [MMFR96] is\nenabled for a TCP connection, a TCP sender MAY apply the SACK-\nenhanced F-RTO algorithm.\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc5682#section-3.1",
+          "quote": "If the sender applies the SACK-enhanced\nF-RTO algorithm, it MUST follow the steps below.\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc5682#section-3.1",
+          "quote": "This algorithm\nSHOULD NOT be applied if the TCP sender is already in loss recovery\nwhen a retransmission timeout occurs.\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc5682#section-3.1",
+          "quote": "If the retransmission timer expires again during the\nexecution of the SACK-enhanced F-RTO algorithm, the TCP sender MUST\nre-start the algorithm processing from step 1.\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc5682#section-4",
+          "quote": "If no specific response algorithm is implemented, the\nTCP SHOULD respond to spurious timeout conservatively, applying the\nTCP congestion control specification [APB09].\n"
+        }
+      ]
+    },
+    "3708": {
+      "text_sha256": "cf69b16fe0798a236e41e9bc6ce625da21395f96ec6bd22fbccb56487e4ec89f",
+      "requirements": [
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc3708#section-3",
+          "quote": "The following steps MUST be taken upon the receipt\nof each DSACK or duplicate TSN notification:\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc3708#section-3",
+          "quote": "(A.1) If the SACK scoreboard is empty (i.e., the TCP sender has\nreceived no SACK information from the receiver) and the\nleft edge of the incoming DSACK is equal to SND.UNA,\nprocessing of this DSACK MUST be terminated and the\ncongestion control state MUST NOT be reverted during the\ncurrent window of data.\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc3708#section-3",
+          "quote": "(A.3) If the segment was retransmitted more than once processing\nof this DSACK MUST be terminated and the congestion control\nstate MUST NOT be reverted to its previous state during the\ncurrent window of data.\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc3708#section-3",
+          "quote": "Processing of this DSACK MUST be terminated.\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc3708#section-3",
+          "quote": "In\naddition, the algorithm specified in this document MUST NOT\nbe used for the remainder of the connection, as future\nDSACK reports may be indicating network duplication rather\nthan unnecessary retransmission.\n"
+        }
+      ]
+    },
+    "8961": {
+      "text_sha256": "f3143fc52f90dfd51855d69d488d6378f92b833c86aabd9cfc55aeb35544c4e2",
+      "requirements": [
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc8961#section-2",
+          "quote": "*  The requirements in this document are meant to provide for network\nsafety and, as such, SHOULD be used by all future time-based loss\ndetection mechanisms.\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc8961#section-2",
+          "quote": "However,\ninconsistencies MUST be (a) explained and (b) gather consensus.\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc8961#section-4",
+          "quote": "In the absence of any knowledge about the latency of a\npath, the initial RTO MUST be conservatively set to no less than\n1 second.\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc8961#section-4",
+          "quote": "(a)  The RTO SHOULD be set based on multiple observations of the\nFT when available.\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc8961#section-4",
+          "quote": "(b)  FT observations SHOULD be taken and incorporated into the\nRTO at least once per RTT or as frequently as data is\nexchanged in cases where that happens less frequently than\nonce per RTT.\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc8961#section-4",
+          "quote": "(c)  FT observations MAY be taken from non-data exchanges.\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc8961#section-4",
+          "quote": "(d)  An RTO mechanism MUST NOT use ambiguous FT samples.\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc8961#section-4",
+          "quote": "Therefore, in this situation, an implementation\nMUST NOT use either version of the FT sample and hence not\nupdate the RTO (as discussed in [KP87] and [RFC6298]).\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc8961#section-4",
+          "quote": "(3)  Loss detected by the RTO mechanism MUST be taken as an\nindication of network congestion and the sending rate adapted\nusing a standard mechanism (e.g., TCP collapses the congestion\nwindow to one packet [RFC5681]).\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc8961#section-4",
+          "quote": "(4)  Each time the RTO is used to detect a loss, the value of the RTO\nMUST be exponentially backed off such that the next firing\nrequires a longer interval.\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc8961#section-4",
+          "quote": "The backoff SHOULD be removed after\neither (a) the subsequent successful transmission of non-\nretransmitted data, or (b) an RTO passes without detecting\nadditional losses.\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc8961#section-4",
+          "quote": "A maximum value MAY be placed on the RTO.\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc8961#section-4",
+          "quote": "The maximum RTO MUST\nNOT be less than 60 seconds (as specified in [RFC6298]).\n"
+        }
+      ]
     }
   }
 }

@@ -53,6 +53,15 @@ pattern = "workbench/duvet/requirements/**/rfc9406/*.toml"
 pattern = "workbench/duvet/requirements/**/rfc9438/*.toml"
 
 [[requirement]]
+pattern = "workbench/duvet/requirements/**/rfc5682/*.toml"
+
+[[requirement]]
+pattern = "workbench/duvet/requirements/**/rfc3708/*.toml"
+
+[[requirement]]
+pattern = "workbench/duvet/requirements/**/rfc8961/*.toml"
+
+[[requirement]]
 pattern = "duvet/rfc*-additions.toml"
 
 [[requirement]]

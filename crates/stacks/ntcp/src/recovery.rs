@@ -107,9 +107,18 @@ impl RttEstimator {
     //# "collapsing" RTO back down after it has been subject to exponential back off (rule
     //# 5.5).
     //= https://www.rfc-editor.org/rfc/rfc8961#section-4
-    //# The RTO SHOULD be set based on multiple observations of the FT when available.
+    //# (a)  The RTO SHOULD be set based on multiple observations of the
+    //# FT when available.
     //= https://www.rfc-editor.org/rfc/rfc8961#section-4
-    //# FT observations SHOULD be taken and incorporated into the RTO at least once per RTT or as frequently as data is exchanged in cases where that happens less frequently than once per RTT.
+    //# (b)  FT observations SHOULD be taken and incorporated into the
+    //# RTO at least once per RTT or as frequently as data is
+    //# exchanged in cases where that happens less frequently than
+    //# once per RTT.
+    //= https://www.rfc-editor.org/rfc/rfc8961#section-4
+    //# The backoff SHOULD be removed after
+    //# either (a) the subsequent successful transmission of non-
+    //# retransmitted data, or (b) an RTO passes without detecting
+    //# additional losses.
     pub(crate) fn sample(&mut self, rtt_ticks: u64) {
         let srtt = match self.srtt {
             None => { self.variance = rtt_ticks / 2; rtt_ticks }
@@ -133,9 +142,14 @@ impl RttEstimator {
     //= reason=Estimator exponential doubling capped at 60 seconds; timeout caller invokes this before successful output commits the timer.
     //# (5.5) The host MUST set RTO <- RTO * 2 ("back off the timer").
     //= https://www.rfc-editor.org/rfc/rfc8961#section-4
-    //# Each time the RTO is used to detect a loss, the value of the RTO MUST be exponentially backed off such that the next firing requires a longer interval. The backoff SHOULD be removed after either (a) the subsequent successful transmission of non-retransmitted data, or (b) an RTO passes without detecting additional losses.
+    //# (4)  Each time the RTO is used to detect a loss, the value of the RTO
+    //# MUST be exponentially backed off such that the next firing
+    //# requires a longer interval.
     //= https://www.rfc-editor.org/rfc/rfc8961#section-4
-    //# A maximum value MAY be placed on the RTO. The maximum RTO MUST NOT be less than 60 seconds (as specified in [RFC6298]).
+    //# A maximum value MAY be placed on the RTO.
+    //= https://www.rfc-editor.org/rfc/rfc8961#section-4
+    //# The maximum RTO MUST
+    //# NOT be less than 60 seconds (as specified in [RFC6298]).
     pub(crate) fn backoff(&mut self) { self.rto = self.rto.saturating_mul(2).min(self.maximum); }
 
     pub(crate) fn sync_from_fast(&mut self, srtt_ticks: u64, variance_ticks: u64) {
@@ -1127,6 +1141,11 @@ impl CongestionUndo {
             .filter(|r| !r.dsacked)
             .count() as u32;
         true
+    }
+
+    /// Pre-RTO SACK scoreboard snapshot retained for SACK-enhanced F-RTO (RFC 5682 §3.1).
+    pub(crate) fn pre_rto_sacked(&self) -> &[(Seq, Seq)] {
+        &self.pre_rto_sacked
     }
 
     /// Returns `true` if `[start, end)` contains at least one byte that was NOT
@@ -3075,6 +3094,11 @@ impl Congestion {
     //# In the case of a timeout, CUBIC follows Reno to reduce _cwnd_
     //# [RFC5681] but sets _ssthresh_ using β__cubic_ (same as in
     //# Section 4.6) in a way that is different from Reno TCP [RFC5681].
+    //= https://www.rfc-editor.org/rfc/rfc8961#section-4
+    //# (3)  Loss detected by the RTO mechanism MUST be taken as an
+    //# indication of network congestion and the sending rate adapted
+    //# using a standard mechanism (e.g., TCP collapses the congestion
+    //# window to one packet [RFC5681]).
     pub(crate) fn on_timeout(&mut self, flight: u32, highest_sent: Seq) {
         self.disarm_initial_ack_heuristic();
         self.end_ecn_prr();
