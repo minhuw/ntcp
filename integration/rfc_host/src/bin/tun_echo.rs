@@ -44,7 +44,7 @@ mod linux {
     };
     use ntcp_host::{
         BackendOutcome, Continuity, DatagramError, DeferredIcmp, EgressContext, Host,
-        IcmpDispatch, IngressContext, Processed, ProcessedEnvelope, Received, Submission,
+        IcmpDispatch, IngressContext, Processed, ProcessedEnvelope, Submission,
         SubmissionTicket, UdpEvent, UdpFlowId, UdpSend, UdpSendError, UdpSendMode, UdpSent, path,
     };
     use ntcp_io::{PacketIo, TxOutcome};
@@ -1069,16 +1069,16 @@ mod linux {
         timestamps: &mut dyn ntcp::Ipv4TimestampProvider,
     ) -> io::Result<()> {
         // A TUN carries IP packets only: no link-layer multicast arrival.
-        let Ok(Received::Datagram(datagram)) =
-            network
-                .host
-                .receive(network.ingress, time, packet, false, completed)
-        else {
-            return Ok(());
-        };
         // Destination processing happens once, here; retention and replay
         // keep its result.
-        let Ok(datagram) = network.host.process(datagram, Some(timestamps)) else {
+        let Ok(Some(datagram)) = network.host.receive_processed(
+            network.ingress,
+            time,
+            packet,
+            false,
+            completed,
+            Some(timestamps),
+        ) else {
             return Ok(());
         };
         let Ok(decoded) = network.host.decode_datagram(datagram) else {
@@ -2385,11 +2385,17 @@ mod linux {
         let secret = acquire_secret()?;
         let mut utc = Utc::new(Instant::now());
         let mut time = TransportTime::new()?;
-        let address_policy: Box<dyn Fn(AddressValidation) -> bool> = match local {
-            IpAddr::V4(ip) => Box::new(tun_address_policy(ip, interface_subnet(&tun, ip)?)),
+        let (ipv4_subnet, address_policy): (
+            Option<(Ipv4Addr, u8)>,
+            Box<dyn Fn(AddressValidation) -> bool>,
+        ) = match local {
+            IpAddr::V4(ip) => {
+                let subnet = interface_subnet(&tun, ip)?;
+                (Some(subnet), Box::new(tun_address_policy(ip, subnet)))
+            }
             IpAddr::V6(ip) => {
                 interface_ipv6(&tun, ip, interface)?;
-                Box::new(tun_v6_policy(ip))
+                (None, Box::new(tun_v6_policy(ip)))
             }
         };
         let config = runtime_config(&tun, local, timestamps, sack, ipv4_options_enabled)?;
@@ -2412,6 +2418,18 @@ mod linux {
                 &segment_routes,
                 interface,
             )?;
+        if let Some((addr, prefix)) = ipv4_subnet {
+            let mask = u32::MAX.checked_shl(32 - u32::from(prefix)).unwrap_or(0);
+            let subnet = path::IpPrefix::new(
+                IpAddr::V4(Ipv4Addr::from(u32::from(addr) & mask)),
+                prefix,
+            )
+            .map_err(|e| host_error(e.into()))?;
+            network
+                .host
+                .set_link_ipv4_subnet(network.ingress.link(), subnet)
+                .map_err(host_error)?;
+        }
         let mut control = control_server(
             &mut network.host,
             &endpoint,
@@ -2669,7 +2687,156 @@ mod linux {
         Ok(Some(server))
     }
 
+    #[cfg(test)]
+    mod tests {
+        use super::*;
 
+        struct NoTimestamp;
+        impl ntcp::Ipv4TimestampProvider for NoTimestamp {
+            fn ipv4_timestamp(&mut self) -> Option<ntcp::Ipv4Timestamp> {
+                None
+            }
+        }
+
+        fn build_ipv4(
+            src: Ipv4Addr,
+            dst: Ipv4Addr,
+            id: u16,
+            flags: u16,
+            opts: &[u8],
+            payload: &[u8],
+        ) -> Vec<u8> {
+            let padded = opts.len().div_ceil(4) * 4;
+            let ihl = 20 + padded;
+            let total = ihl + payload.len();
+            let mut p = vec![0u8; total];
+            p[0] = 0x40 | (ihl / 4) as u8;
+            p[2..4].copy_from_slice(&(total as u16).to_be_bytes());
+            p[4..6].copy_from_slice(&id.to_be_bytes());
+            p[6..8].copy_from_slice(&flags.to_be_bytes());
+            p[8] = 64;
+            p[9] = 17;
+            p[12..16].copy_from_slice(&src.octets());
+            p[16..20].copy_from_slice(&dst.octets());
+            p[20..20 + opts.len()].copy_from_slice(opts);
+            let sum = ntcp_ip::checksum(&p[..ihl]);
+            p[10..12].copy_from_slice(&sum.to_be_bytes());
+            p[ihl..].copy_from_slice(payload);
+            p
+        }
+
+        fn drain_icmp_one(host: &mut Host, now: u64) -> Vec<u8> {
+            let mut scratch = vec![0u8; 8192];
+            let mut sent = Vec::new();
+            let out = host
+                .icmp_output(now, &mut scratch, |_, bytes| {
+                    sent.push(bytes.to_vec());
+                    BackendOutcome::Submitted
+                })
+                .unwrap();
+            assert_eq!(out, Some(BackendOutcome::Submitted));
+            assert_eq!(sent.len(), 1);
+            sent.pop().unwrap()
+        }
+
+        #[test]
+        fn input_frame_originates_icmpv4_param_problem_on_ts_overflow_and_suppresses_broadcast() {
+            let local = Ipv4Addr::new(192, 0, 2, 1);
+            let peer = Ipv4Addr::new(192, 0, 2, 2);
+            let bcast = Ipv4Addr::new(192, 0, 2, 255);
+            let mut config = EndpointConfig {
+                max_connections: 4,
+                max_listeners: 1,
+                ipv4_options_enabled: true,
+                connection: ConnectionConfig {
+                    mss: 1460,
+                    pmtud: Some(PmtudConfig::new(MTU as u32)),
+                    ..ConnectionConfig::default()
+                },
+                ..EndpointConfig::default()
+            };
+            config.connection.send_ip_payload_limit = (MTU - IP_HEADER) as u16;
+            let mut endpoint =
+                Endpoint::new(config.clone(), [7; 32], 0, tun_address_policy(local, (local, 24)))
+                    .unwrap();
+            let settings = DatagramSettings::default();
+            let mut network =
+                TunHost::attach_routed(&mut endpoint, &config, local.into(), &settings, &[], 1)
+                    .unwrap();
+            network
+                .host
+                .set_link_ipv4_subnet(
+                    network.ingress.link(),
+                    path::IpPrefix::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 0)), 24).unwrap(),
+                )
+                .unwrap();
+
+            // 1. Unfragmented Timestamp overflow == 15 -> Type 12 Code 0 pointer 25.
+            let ts_opts = [1u8, 1, 68, 8, 9, 0xf0, 0, 0, 0, 1];
+            let unfrag = build_ipv4(peer, local, 1, 0x4000, &ts_opts, &[0xaa; 16]);
+            input_frame(
+                &mut network,
+                &mut endpoint,
+                1_000_000,
+                &unfrag,
+                local.into(),
+                true,
+                &mut NoTimestamp,
+            )
+            .unwrap();
+            let reply = drain_icmp_one(&mut network.host, 1_000_000);
+            let parsed = ntcp_ip::parse(&reply, false).unwrap();
+            assert_eq!(
+                (parsed.ip.destination, parsed.protocol, &parsed.payload[..2], parsed.payload[4]),
+                (peer.into(), 1, &[12, 0][..], 25)
+            );
+
+            // 2. Post-reassembly Timestamp overflow == 15 -> Type 12 Code 0 pointer 25.
+            let frag0 = build_ipv4(peer, local, 77, 0x2000, &ts_opts, &[0x11; 16]);
+            let frag1 = build_ipv4(peer, local, 77, 0x0002, &[], &[0x22; 16]);
+            input_frame(
+                &mut network,
+                &mut endpoint,
+                3_000_000,
+                &frag0,
+                local.into(),
+                true,
+                &mut NoTimestamp,
+            )
+            .unwrap();
+            assert_eq!(network.host.icmp_output_pending(), 0);
+            input_frame(
+                &mut network,
+                &mut endpoint,
+                3_000_000,
+                &frag1,
+                local.into(),
+                true,
+                &mut NoTimestamp,
+            )
+            .unwrap();
+            let reply2 = drain_icmp_one(&mut network.host, 3_000_000);
+            let parsed2 = ntcp_ip::parse(&reply2, false).unwrap();
+            assert_eq!(
+                (parsed2.ip.destination, parsed2.protocol, &parsed2.payload[..2], parsed2.payload[4]),
+                (peer.into(), 1, &[12, 0][..], 25)
+            );
+
+            // 3. Directed-broadcast source (192.0.2.255) is suppressed (zero ICMP queued).
+            let bcast_ovf = build_ipv4(bcast, local, 88, 0x4000, &ts_opts, &[0xbb; 16]);
+            input_frame(
+                &mut network,
+                &mut endpoint,
+                5_000_000,
+                &bcast_ovf,
+                local.into(),
+                true,
+                &mut NoTimestamp,
+            )
+            .unwrap();
+            assert_eq!(network.host.icmp_output_pending(), 0);
+        }
+    }
 }
 
 

@@ -2,9 +2,11 @@
 import ipaddress
 import json
 import os
+import socket
 import struct
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import patch
@@ -778,6 +780,600 @@ class ScopedScenario(unittest.TestCase):
         self.assertEqual((scoped.lengths(out), scoped.lengths(back)), ([1500], []))
         self.assertTrue(scoped.scoped_name("[fe80::2%3]:40000", "fe80::2", 40000, 3))
         self.assertFalse(scoped.scoped_name("[fe80::2%4]:40000", "fe80::2", 40000, 3))
+        self.assertEqual(scoped.header_overhead(dict(tcp_options=0)), 60)
+        self.assertEqual(scoped.header_overhead(dict(tcp_options=1)), 72)
+        self.assertEqual(scoped.header_overhead(dict(tcp_options=7)), 72)
+        self.assertEqual(scoped.header_overhead({}), 60)
+        dropped = dict(seq=0xffffff00, payload=1428)
+        repaired = [dict(seq=0xffffff00, payload=1208), dict(seq=(0xffffff00 + 1208) & 0xffffffff, payload=220)]
+        self.assertTrue(scoped.covered(dropped, repaired))
+        self.assertFalse(scoped.covered(dropped, repaired[:1]))
+
+    def make_tcp_segments(self, direction, sport, dport, start_seq, total, ip_length, payload_cap):
+        segments, offset = [], 0
+        while offset < total:
+            chunk = min(payload_cap, total - offset)
+            length = ip_length if chunk == payload_cap else 60 + chunk
+            segments.append(dict(
+                protocol=6, direction=direction, sport=sport, dport=dport,
+                seq=(start_seq + offset) & 0xffffffff, flags=0x10,
+                payload=chunk, ip_length=length, checksum_valid=True,
+            ))
+            offset += chunk
+        return segments
+
+    def test_prime_1500_does_not_mask_smaller_bulk_segments(self):
+        link = scoped.LINKS[0]
+        for out_isn, in_isn in ((1000, 5000), (0xfffffa00, 0xfffffc00)):
+            syn_out = dict(protocol=6, direction="out", sport=40000, dport=18080,
+                           seq=out_isn, flags=0x02, payload=0, ip_length=80, checksum_valid=True)
+            syn_in = dict(protocol=6, direction="in", sport=18080, dport=40000,
+                          seq=in_isn, flags=0x12, payload=0, ip_length=80, checksum_valid=True)
+            prime_out = self.make_tcp_segments("out", 40000, 18080, (out_isn + 1) & 0xffffffff, 2048, 1500, 1440)
+            prime_in = self.make_tcp_segments("in", 18080, 40000, (in_isn + 1) & 0xffffffff, 1024, 1084, 1024)
+            bulk_out_seq = (out_isn + 1 + 2048) & 0xffffffff
+            bulk_in_seq = (in_isn + 1 + 1024) & 0xffffffff
+
+            # Passing case: bulk itself achieves full 1500-octet MTU in both directions.
+            bulk_out_full = self.make_tcp_segments("out", 40000, 18080, bulk_out_seq, 16384, 1500, 1440)
+            bulk_in_full = self.make_tcp_segments("in", 18080, 40000, bulk_in_seq, 16384, 1500, 1440)
+            full_events = [syn_out, syn_in, *prime_out, *prime_in, *bulk_out_full, *bulk_in_full]
+            bulk_events = [*bulk_out_full, *bulk_in_full]
+            res = scoped.bulk_stream("native-client", link, full_events, bulk_events,
+                                     40000, 18080, (2048, 1024), (16384, 16384), 1500)
+            self.assertEqual((res["native_max"], res["peer_max"]), (1500, 1500))
+
+            # Regression guard: 1500B prime packets (even a delayed prime packet
+            # captured after bulk_mark) must NOT mask 1280B bulk packets!
+            bulk_out_small = self.make_tcp_segments("out", 40000, 18080, bulk_out_seq, 16384, 1280, 1220)
+            leaked_bulk_events = [prime_out[0], *bulk_out_small, *bulk_in_full]
+            full_small = [syn_out, syn_in, *prime_out, *prime_in, *leaked_bulk_events]
+            with self.assertRaises(AssertionError):
+                scoped.bulk_stream("native-client", link, full_small, leaked_bulk_events,
+                                   40000, 18080, (2048, 1024), (16384, 16384), 1500)
+
+            # Peer direction too: a 1500B peer prime must not mask 1280B peer bulk.
+            prime_in_big = self.make_tcp_segments("in", 18080, 40000, (in_isn + 1) & 0xffffffff, 2048, 1500, 1440)
+            bulk_in_seq_big = (in_isn + 1 + 2048) & 0xffffffff
+            bulk_in_small = self.make_tcp_segments("in", 18080, 40000, bulk_in_seq_big, 16384, 1280, 1220)
+            leaked_peer_bulk = [prime_in_big[0], *bulk_out_full, *bulk_in_small]
+            full_peer_small = [syn_out, syn_in, *prime_out, *prime_in_big, *leaked_peer_bulk]
+            with self.assertRaises(AssertionError):
+                scoped.bulk_stream("native-client", link, full_peer_small, leaked_peer_bulk,
+                                   40000, 18080, (2048, 2048), (16384, 16384), 1500)
+
+            # Incomplete bulk capture must fail coverage check.
+            truncated_bulk = [*bulk_out_full[:-1], *bulk_in_full]
+            with self.assertRaises(AssertionError):
+                scoped.bulk_stream("native-client", link, [syn_out, syn_in, *prime_out, *prime_in, *truncated_bulk],
+                                   truncated_bulk, 40000, 18080, (2048, 1024), (16384, 16384), 1500)
+
+            # bulk_out_segments excludes prime packets even if present in bulk_events.
+            seq, segs = scoped.bulk_out_segments(full_small, leaked_bulk_events, 40000, 18080, 2048, 16384)
+            self.assertEqual(seq, bulk_out_seq)
+            self.assertEqual(max(scoped.lengths(segs)), 1280)
+
+    def test_full_mtu_acknowledged_wraparound_and_overlap_edges(self):
+        for start in (50001, 0xfffffc00):
+            seg = lambda direction, seq, ack, payload, ip_len, flags=0x10: dict(
+                protocol=6, direction=direction,
+                sport=40002 if direction == "out" else 18080,
+                dport=18080 if direction == "out" else 40002,
+                seq=seq & 0xffffffff, ack=ack & 0xffffffff,
+                flags=flags, payload=payload, ip_length=ip_len, checksum_valid=True,
+            )
+            full_1500 = seg("out", start, 1, 1440, 1500)
+            tail = seg("out", start + 1440, 1, 608, 668)
+            ack_done = seg("in", 100, start + 2048, 0, 60)
+            # Normal delivery: 1500B + disjoint 668B tail acknowledged by peer ACK >= start + 1440.
+            self.assertEqual(
+                scoped.full_mtu_acknowledged([full_1500, tail, ack_done], 40002, 18080, start, 2048, 1500),
+                [full_1500],
+            )
+            # Lost 1500B replaced by smaller retransmissions before peer ACK advances past 1440 -> rejected.
+            retx_1 = seg("out", start, 1, 1220, 1280)
+            retx_2 = seg("out", start + 1220, 1, 220, 280)
+            self.assertEqual(
+                scoped.full_mtu_acknowledged([full_1500, tail, retx_1, retx_2, ack_done], 40002, 18080, start, 2048, 1500),
+                [],
+            )
+            # Smaller segments sent first, followed by a spurious 1500B -> rejected.
+            self.assertEqual(
+                scoped.full_mtu_acknowledged([retx_1, retx_2, tail, full_1500, ack_done], 40002, 18080, start, 2048, 1500),
+                [],
+            )
+            # Partial peer ACK (does not reach start + 1440) -> rejected.
+            ack_partial = seg("in", 100, start + 1220, 0, 60)
+            self.assertEqual(
+                scoped.full_mtu_acknowledged([full_1500, tail, ack_partial], 40002, 18080, start, 2048, 1500),
+                [],
+            )
+
+
+class ScopedTwoLinkWorld:
+    """Fakes of every process, capture, and command for scoped.two_link(),
+    isolating prime and bulk phases on both links."""
+
+    def __init__(self):
+        self.native_bulk_mtu = {0: scoped.LINKS[0]["mtu"], 1: scoped.LINKS[1]["mtu"]}
+        self.linux_bulk_mtu = {0: scoped.LINKS[0]["mtu"], 1: scoped.LINKS[1]["mtu"]}
+        self.ptb_prime_mtu = {0: scoped.LINKS[0]["mtu"], 1: scoped.LINKS[1]["mtu"]}
+        self.ptb_prime_lost_retransmit_smaller = {0: False, 1: False}
+        self.ptb_prime_peer_ack_override = {0: None, 1: None}
+        self.later_bulk_mtu = {0: scoped.PTB_MTU, 1: scoped.LINKS[1]["mtu"]}
+        self.leak_prime_into_native_bulk = False
+        self.leak_prime_into_linux_bulk = False
+        self.leak_prime_into_ptb_bulk = False
+        self.leak_prime_into_later_bulk = False
+        self.ptb_oversized_count = 1
+        self.ptb_after_arrival_oversized = 0
+        self.drop_ptb_repair_index = None
+        self.peer_neighbors_flushed = False
+        self.drop_rule_called = False
+        self.drop_count = 0
+        self.processes, self.captures = [], []
+        self.ptb_quoted = None
+        self.ptb_bulk_seq = None
+        self.ptb_pre_oversized = []
+        self.ptb_post_oversized = []
+        self.ptb_omitted_repair = None
+
+    @staticmethod
+    def ipv6_tcp_frame(link, direction, sport, dport, seq, payload_len, ip_length, flags=0x10, ack=1):
+        src_addr, dst_addr = (scoped.NATIVE, scoped.PEER) if direction == "out" else (scoped.PEER, scoped.NATIVE)
+        eth_src, eth_dst = ((link["native_mac"], link["peer_mac"]) if direction == "out"
+                            else (link["peer_mac"], link["native_mac"]))
+        src = ipaddress.ip_address(src_addr).packed
+        dst = ipaddress.ip_address(dst_addr).packed
+        header_pad = max(0, ip_length - 60 - payload_len)
+        data_offset = (20 + header_pad) // 4
+        tcp_body = bytearray(struct.pack("!HHIIBBHHH", sport, dport, seq & 0xffffffff, ack & 0xffffffff,
+                                         data_offset << 4, flags, 65535, 0, 0)
+                             + bytes(header_pad) + bytes((i * 13) % 256 for i in range(payload_len)))
+        pseudo = src + dst + struct.pack("!I", len(tcp_body)) + bytes([0, 0, 0, 6])
+        struct.pack_into("!H", tcp_body, 16, checksum(pseudo + bytes(tcp_body)))
+        ipv6 = struct.pack("!IHBB", 6 << 28, len(tcp_body), 6, 64) + src + dst + bytes(tcp_body)
+        raw = (bytes.fromhex(eth_dst.replace(":", "")) + bytes.fromhex(eth_src.replace(":", ""))
+               + b"\x86\xdd" + ipv6)
+        ev = scoped.frame(raw)
+        ev.update(direction=direction, raw=raw)
+        return ev
+
+    def stream_segments(self, link, direction, sport, dport, start_seq, total, mtu, ack=1):
+        payload_cap = mtu - 60
+        segments, offset = [], 0
+        while offset < total:
+            chunk = min(payload_cap, total - offset)
+            ip_len = mtu if chunk == payload_cap else 60 + chunk
+            segments.append(self.ipv6_tcp_frame(link, direction, sport, dport,
+                                                (start_seq + offset) & 0xffffffff, chunk, ip_len, ack=ack))
+            offset += chunk
+        return segments
+
+    def build_link_stages(self, idx):
+        link = scoped.LINKS[idx]
+        dad_time = time.monotonic_ns() - 1_500_000_000
+        common_nd = dict(checksum_valid=True, hop_limit=255, icmp_code=0, extensions=[], router=False)
+        initial = [
+            dict(common_nd, direction="out", source="::", destination=scoped.solicited_node(scoped.NATIVE),
+                 eth_src=link["native_mac"], eth_dst="33:33:ff:00:00:02", icmp_type=135,
+                 target=scoped.NATIVE, options=[], solicited=False, override=False, time_ns=dad_time),
+            dict(direction="out", source="::", destination="ff02::16", eth_src=link["native_mac"],
+                 eth_dst="33:33:00:00:00:16", icmp_type=143, icmp_code=0, hop_limit=1, checksum_valid=True,
+                 extensions=[0], records=[dict(type=4, group=scoped.solicited_node(scoped.NATIVE))],
+                 time_ns=dad_time + 1),
+        ]
+
+        # Stage 1 (mark #1): native-client ND + handshake + prime (2048 out, 1024 in)
+        out_isn1, in_isn1 = 10000 + idx * 100, 20000 + idx * 100
+        nc_ns = dict(common_nd, direction="out", source=scoped.NATIVE, destination=scoped.solicited_node(scoped.PEER),
+                     eth_src=link["native_mac"], eth_dst="33:33:ff:00:00:01", icmp_type=135, target=scoped.PEER,
+                     options=[dict(type=1, length=8, value=link["native_mac"])], solicited=False, override=False)
+        nc_na = dict(common_nd, direction="in", source=scoped.PEER, destination=scoped.NATIVE,
+                     eth_src=link["peer_mac"], eth_dst=link["native_mac"], icmp_type=136, target=scoped.PEER,
+                     options=[dict(type=2, length=8, value=link["peer_mac"])], solicited=True, override=False)
+        nc_prime_out = self.stream_segments(link, "out", 40000, 18080, out_isn1 + 1, 2048, link["mtu"])
+        nc_prime_in = self.stream_segments(link, "in", 18080, 40000, in_isn1 + 1, 1024, link["mtu"])
+        s1_prime = [
+            nc_ns, nc_na,
+            self.ipv6_tcp_frame(link, "out", 40000, 18080, out_isn1, 0, 60, flags=0x02),
+            self.ipv6_tcp_frame(link, "in", 18080, 40000, in_isn1, 0, 60, flags=0x12),
+            *nc_prime_out, *nc_prime_in,
+        ]
+        # Stage 2 (mark #2): native-client bulk (16384 out, 16384 in)
+        s2_bulk = ([dict(nc_prime_out[0])] if self.leak_prime_into_native_bulk else []) + [
+            *self.stream_segments(link, "out", 40000, 18080, out_isn1 + 1 + 2048, 16384, self.native_bulk_mtu[idx]),
+            *self.stream_segments(link, "in", 18080, 40000, in_isn1 + 1 + 1024, 16384, link["mtu"]),
+        ]
+
+        # Stage 3 (mark #3): linux-client ND + handshake + prime (2048 out, 1024 in)
+        out_isn2, in_isn2 = 30000 + idx * 100, 40000 + idx * 100
+        lc_ns = dict(common_nd, direction="in", source=scoped.PEER, destination=scoped.solicited_node(scoped.NATIVE),
+                     eth_src=link["peer_mac"], eth_dst="33:33:ff:00:00:02", icmp_type=135, target=scoped.NATIVE,
+                     options=[dict(type=1, length=8, value=link["peer_mac"])], solicited=False, override=False)
+        lc_na = dict(common_nd, direction="out", source=scoped.NATIVE, destination=scoped.PEER,
+                     eth_src=link["native_mac"], eth_dst=link["peer_mac"], icmp_type=136, target=scoped.NATIVE,
+                     options=[dict(type=2, length=8, value=link["native_mac"])], solicited=True, override=True)
+        lc_prime_out = self.stream_segments(link, "out", 18081, 40001, out_isn2 + 1, 2048, link["mtu"])
+        lc_prime_in = self.stream_segments(link, "in", 40001, 18081, in_isn2 + 1, 1024, link["mtu"])
+        s3_prime = [
+            lc_ns, lc_na,
+            self.ipv6_tcp_frame(link, "in", 40001, 18081, in_isn2, 0, 60, flags=0x02),
+            self.ipv6_tcp_frame(link, "out", 18081, 40001, out_isn2, 0, 60, flags=0x12),
+            *lc_prime_in, *lc_prime_out,
+        ]
+        # Stage 4 (mark #4): linux-client bulk (16384 out, 16384 in)
+        s4_bulk = ([dict(lc_prime_out[0])] if self.leak_prime_into_linux_bulk else []) + [
+            *self.stream_segments(link, "in", 40001, 18081, in_isn2 + 1 + 1024, 16384, link["mtu"]),
+            *self.stream_segments(link, "out", 18081, 40001, out_isn2 + 1 + 2048, 16384, self.linux_bulk_mtu[idx]),
+        ]
+
+        # Stage 5 (mark #5): PTB connection handshake + prime (2048 out, 1024 in)
+        out_isn3, in_isn3 = 50000 + idx * 100, 60000 + idx * 100
+        ptb_prime_out = self.stream_segments(link, "out", 40002, 18080, out_isn3 + 1, 2048, self.ptb_prime_mtu[idx])
+        if self.ptb_prime_lost_retransmit_smaller[idx]:
+            lost = ptb_prime_out[0]
+            ptb_prime_out = ptb_prime_out + self.stream_segments(
+                link, "out", 40002, 18080, lost["seq"], lost["payload"], scoped.PTB_MTU
+            )
+        peer_ack = (out_isn3 + 1 + 2048) if self.ptb_prime_peer_ack_override[idx] is None else self.ptb_prime_peer_ack_override[idx]
+        ptb_prime_in = self.stream_segments(link, "in", 18080, 40002, in_isn3 + 1, 1024, link["mtu"], ack=peer_ack)
+        s5_prime = [
+            self.ipv6_tcp_frame(link, "out", 40002, 18080, out_isn3, 0, 60, flags=0x02),
+            self.ipv6_tcp_frame(link, "in", 18080, 40002, in_isn3, 0, 60, flags=0x12, ack=out_isn3 + 1),
+            *ptb_prime_out, *ptb_prime_in,
+        ]
+        # Stage 6 (mark #6): PTB bulk (32768 out)
+        ptb_bulk_seq = out_isn3 + 1 + 2048
+        if idx == 0:
+            self.ptb_bulk_seq = ptb_bulk_seq
+            oversized = [
+                self.ipv6_tcp_frame(
+                    link, "out", 40002, 18080, (ptb_bulk_seq + i * 1440) & 0xffffffff, 1440, 1500
+                )
+                for i in range(self.ptb_oversized_count)
+            ]
+            self.ptb_pre_oversized = list(oversized)
+            self.ptb_quoted = oversized[0]
+            after_oversized = [
+                self.ipv6_tcp_frame(
+                    link,
+                    "out",
+                    40002,
+                    18080,
+                    (ptb_bulk_seq + (self.ptb_oversized_count + i) * 1440) & 0xffffffff,
+                    1440,
+                    1500,
+                )
+                for i in range(self.ptb_after_arrival_oversized)
+            ]
+            self.ptb_post_oversized = list(after_oversized)
+            repair = self.stream_segments(link, "out", 40002, 18080, ptb_bulk_seq, 32768, scoped.PTB_MTU)
+            if self.drop_ptb_repair_index is not None:
+                self.ptb_omitted_repair = repair.pop(self.drop_ptb_repair_index)
+            self.ptb_repair = after_oversized + repair
+            s6_bulk = ([dict(ptb_prime_out[0])] if self.leak_prime_into_ptb_bulk else []) + oversized
+        else:
+            s6_bulk = self.stream_segments(link, "out", 40002, 18080, ptb_bulk_seq, 32768, link["mtu"])
+
+        # Stage 7 (mark #7): later connection handshake + prime (2048 out, 1024 in)
+        out_isn4, in_isn4 = 70000 + idx * 100, 80000 + idx * 100
+        later_prime_mtu = scoped.PTB_MTU if idx == 0 else link["mtu"]
+        later_prime_out = self.stream_segments(link, "out", 40003, 18080, out_isn4 + 1, 2048, later_prime_mtu)
+        later_prime_in = self.stream_segments(link, "in", 18080, 40003, in_isn4 + 1, 1024, link["mtu"])
+        s7_prime = [
+            self.ipv6_tcp_frame(link, "out", 40003, 18080, out_isn4, 0, 60, flags=0x02),
+            self.ipv6_tcp_frame(link, "in", 18080, 40003, in_isn4, 0, 60, flags=0x12),
+            *later_prime_out, *later_prime_in,
+        ]
+        # Stage 8 (mark #8): later connection bulk (16384 out)
+        s8_bulk = ([dict(later_prime_out[0])] if self.leak_prime_into_later_bulk else []) + self.stream_segments(
+            link, "out", 40003, 18080, out_isn4 + 1 + 2048, 16384, self.later_bulk_mtu[idx])
+
+        return initial, (s1_prime, s2_bulk, s3_prime, s4_bulk, s5_prime, s6_bulk, s7_prime, s8_bulk)
+
+    def peer_factory(self, args):
+        is_driver = str(args[0]) == "/fake/binary"
+        world = self
+        state = dict(open_port=None)
+
+        def native_conn(idx, lport, rport, pmtu, snd_mss):
+            ni = idx + 10
+            return dict(index=ni, local=f"[{scoped.NATIVE}%{ni}]:{lport}",
+                        peer=f"[{scoped.PEER}%{ni}]:{rport}", path_mtu=pmtu, snd_mss=snd_mss, tcp_options=0)
+
+        def peer_conn(idx, lport, rport):
+            pi = idx + 20
+            return dict(index=pi, local=dict(address=scoped.PEER, port=lport, scope_id=pi),
+                        peer=dict(address=scoped.NATIVE, port=rport, scope_id=pi))
+
+        def answer(fields):
+            verb = fields[0]
+            if verb == "listen":
+                port = int(fields[1])
+                if is_driver:
+                    return dict(event="listening", sockets=[
+                        dict(index=i + 10, local=f"[{scoped.NATIVE}%{i + 10}]:{port}", bind_attempts=2)
+                        for i in range(2)
+                    ])
+                return dict(event="listening", sockets=[])
+            if verb == "accept_serve":
+                return dict(event="accepted", connections=[])
+            if verb == "open_pair":
+                state["open_port"] = int(fields[1])
+                if not is_driver and state["open_port"] == 40001:
+                    world.peer_neighbors_flushed = False
+                return dict(event="opened", connections=[])
+            if verb == "serve_phase":
+                return dict(event="phase", connections=[])
+            if verb == "exchange_pair":
+                return dict(event="exchanged", connections=[])
+            if verb == "finish_serve":
+                n, m, salts = int(fields[1]), int(fields[2]), list(map(int, fields[3:]))
+                if is_driver:
+                    return dict(event="served", connections=[
+                        dict(accepted=native_conn(i, 18081, 40001, l["mtu"], l["mtu"] - 60),
+                             done=native_conn(i, 18081, 40001, l["mtu"], l["mtu"] - 60),
+                             request_hash=fnv(pattern(n, salt)))
+                        for i, (l, salt) in enumerate(zip(scoped.LINKS, salts))
+                    ])
+                port = 40000 if salts[0] == 41 else 40002 if salts[0] == 61 else 40003
+                return dict(event="served", connections=[
+                    dict(accepted=peer_conn(i, 18080, port), request_hash=fnv(pattern(n, salt)))
+                    for i, salt in enumerate(salts)
+                ])
+            if verb == "finish_pair":
+                n, m, salts = int(fields[1]), int(fields[2]), list(map(int, fields[3:]))
+                port = state["open_port"]
+                if is_driver:
+                    conns = []
+                    for i, (l, salt) in enumerate(zip(scoped.LINKS, salts)):
+                        if port == 40002:
+                            est_mtu = l["mtu"]
+                            done_mtu = scoped.PTB_MTU if i == 0 else l["mtu"]
+                        elif port == 40003:
+                            est_mtu = done_mtu = scoped.PTB_MTU if i == 0 else l["mtu"]
+                        else:
+                            est_mtu = done_mtu = l["mtu"]
+                        conns.append(dict(
+                            established=native_conn(i, port, 18080, est_mtu, est_mtu - 60),
+                            done=native_conn(i, port, 18080, done_mtu, done_mtu - 60),
+                            response_hash=fnv(pattern(m, salt + 100)),
+                        ))
+                    return dict(event="paired", connections=conns)
+                return dict(event="paired", connections=[
+                    dict(established=peer_conn(i, 40001, 18081), response_hash=fnv(pattern(m, salt + 100)))
+                    for i, salt in enumerate(salts)
+                ])
+            raise ValueError(fields)
+
+        p = FakeProcess(args, answer)
+        if is_driver:
+            p.ready = dict(event="ready", links=[dict(name=l["native"], index=i + 10)
+                                                 for i, l in enumerate(scoped.LINKS)])
+        else:
+            p.ready = dict(event="ready", namespace=30)
+            p.p = type("Proc", (), dict(pid=os.getpid()))()
+        self.processes.append(p)
+        return p
+
+    def command(self, args):
+        args = list(map(str, args))
+        if "inject" in args:
+            raw = bytes.fromhex(args[-1])
+            ev = scoped.frame(raw)
+            ev.update(direction="in", raw=raw, time_ns=time.monotonic_ns())
+            self.captures[0].events.append(ev)
+            for seg in self.ptb_repair:
+                s = dict(seg)
+                s.setdefault("time_ns", time.monotonic_ns())
+                self.captures[0].events.append(s)
+            self.drop_count = 1
+            return json.dumps(dict(event="injected", namespace=30, sha256="0" * 64))
+        if "flush" in args:
+            self.peer_neighbors_flushed = True
+            return ""
+        if args[-3:] == ["ip", "-j", "link"] or (len(args) >= 4 and args[-4:] == ["ip", "-j", "link", "show"]):
+            if "nsenter" in args:
+                return json.dumps([dict(ifname=l["peer"], mtu=l["mtu"]) for l in scoped.LINKS])
+            return json.dumps([dict(ifname=l["native"], mtu=l["mtu"]) for l in scoped.LINKS])
+        if args == ["ip", "-j", "addr", "show"]:
+            return json.dumps([dict(ifname=l["native"], addr_info=[]) for l in scoped.LINKS])
+        return ""
+
+    def run(self):
+        interfaces = [
+            dict(link=l["name"], native=dict(name=l["native"], index=i + 10, mac=l["native_mac"], mtu=l["mtu"]),
+                 peer=dict(name=l["peer"], index=i + 20, mac=l["peer_mac"], mtu=l["mtu"], address=scoped.PEER))
+            for i, l in enumerate(scoped.LINKS)
+        ]
+
+        def capture_factory(name):
+            idx = 0 if name == scoped.LINKS[0]["native"] else 1
+            initial, stages = self.build_link_stages(idx)
+            c = FakeCapture(initial, *stages)
+            self.captures.append(c)
+            return c
+
+        def neighbors_fn(command, peer_pid=None, permanent=False):
+            if permanent or self.peer_neighbors_flushed:
+                return []
+            return [dict(dst=scoped.NATIVE, dev=l["peer"], lladdr=l["native_mac"], state=["REACHABLE"])
+                    for l in scoped.LINKS]
+
+        def record_drop_rule(cmd, pid):
+            self.drop_rule_called = True
+
+        proof = dict(net=dict(parent=10, current=20))
+        case = dict(kind="scoped", family=6, embedding="native", scenario="two-link")
+        with patch.object(scoped, "setup", lambda cmd, pid: interfaces), \
+                patch.object(scoped, "neighbors", neighbors_fn), \
+                patch.object(scoped, "group_joins", lambda names: {
+                    l["native"]: ["ff02::1", scoped.solicited_node(scoped.NATIVE)] for l in scoped.LINKS
+                }), \
+                patch.object(scoped, "drop_rule", record_drop_rule), \
+                patch.object(scoped, "dropped", lambda cmd, pid: self.drop_count), \
+                patch.object(scoped, "Capture", capture_factory), \
+                patch("sys.stderr"):
+            return scoped.two_link(case, proof, "/fake/binary", self.peer_factory, self.command)
+
+
+class ScopedTwoLinkChecks(unittest.TestCase):
+    """End-to-end checks on scoped.two_link() proving prime traffic never masks
+    smaller bulk segments across any of its exchanges."""
+
+    def test_two_link_passes_when_prime_and_bulk_reach_link_mtus(self):
+        world = ScopedTwoLinkWorld()
+        evidence = world.run()
+        self.assertEqual([p["native_max"] for p in evidence["native_client"]["per_link"]], [1500, 1400])
+        self.assertEqual([p["native_max"] for p in evidence["linux_client"]["per_link"]], [1500, 1400])
+        self.assertEqual(max(evidence["ptb"]["link_a_prime"]), 1500)
+        self.assertEqual(max(evidence["ptb"]["link_b_prime"]), 1400)
+        self.assertTrue(world.drop_rule_called)
+        self.assertEqual(max(evidence["ptb"]["later"]["link_a"]), scoped.PTB_MTU)
+        self.assertEqual(max(evidence["ptb"]["later"]["link_b"]), 1400)
+        self.assertTrue(all(c.closed for c in world.captures))
+        self.assertTrue(all(p.closed for p in world.processes))
+
+    def test_ptb_prime_must_deliver_full_mtu_before_constriction(self):
+        # Negative guard: if link A's prime phase fails to deliver a full 1500B
+        # packet (even if post-drop_rule bulk attempts 1500B), scoped.two_link()
+        # MUST fail before installing the constriction drop rule.
+        for link_idx in (0, 1):
+            world = ScopedTwoLinkWorld()
+            world.ptb_prime_mtu[link_idx] = scoped.PTB_MTU
+            with self.assertRaisesRegex(AssertionError, "ptb prime did not deliver full first-hop MTU"):
+                world.run()
+            self.assertFalse(world.drop_rule_called, link_idx)
+            self.assertTrue(all(c.closed for c in world.captures))
+            self.assertTrue(all(p.closed for p in world.processes))
+
+    def test_ptb_prime_lost_full_mtu_retransmitted_smaller_fails(self):
+        # Negative guard: if a full-MTU (1500B on link A / 1400B on link B)
+        # prime packet is sent, lost, and replaced by smaller (1280B)
+        # retransmissions before peer ACK advances past it, scoped.two_link()
+        # MUST fail before installing the constriction drop rule.
+        for link_idx in (0, 1):
+            world = ScopedTwoLinkWorld()
+            world.ptb_prime_lost_retransmit_smaller[link_idx] = True
+            with self.assertRaisesRegex(
+                AssertionError, "ptb prime did not deliver and acknowledge full first-hop MTU"
+            ):
+                world.run()
+            self.assertFalse(world.drop_rule_called, link_idx)
+            self.assertTrue(all(c.closed for c in world.captures))
+            self.assertTrue(all(p.closed for p in world.processes))
+
+    def test_ptb_prime_unacknowledged_full_mtu_fails(self):
+        # Negative guard: if the peer's ACK never advances past the full-MTU
+        # prime packet's end, scoped.two_link() MUST fail before drop_rule.
+        for link_idx in (0, 1):
+            world = ScopedTwoLinkWorld()
+            world.ptb_prime_peer_ack_override[link_idx] = 50000 + link_idx * 100 + 1
+            with self.assertRaisesRegex(
+                AssertionError, "ptb prime did not deliver and acknowledge full first-hop MTU"
+            ):
+                world.run()
+            self.assertFalse(world.drop_rule_called, link_idx)
+            self.assertTrue(all(c.closed for c in world.captures))
+            self.assertTrue(all(p.closed for p in world.processes))
+
+    def test_prime_1500_does_not_mask_smaller_native_client_bulk(self):
+        world = ScopedTwoLinkWorld()
+        world.native_bulk_mtu[0] = scoped.PTB_MTU
+        world.leak_prime_into_native_bulk = True
+        with self.assertRaises(AssertionError):
+            world.run()
+        self.assertTrue(all(c.closed for c in world.captures))
+
+    def test_prime_1500_does_not_mask_smaller_linux_client_bulk(self):
+        world = ScopedTwoLinkWorld()
+        world.linux_bulk_mtu[0] = scoped.PTB_MTU
+        world.leak_prime_into_linux_bulk = True
+        with self.assertRaises(AssertionError):
+            world.run()
+        self.assertTrue(all(c.closed for c in world.captures))
+
+    def test_prime_1400_does_not_mask_smaller_later_bulk(self):
+        world = ScopedTwoLinkWorld()
+        world.later_bulk_mtu[1] = scoped.PTB_MTU
+        world.leak_prime_into_later_bulk = True
+        with self.assertRaises(AssertionError):
+            world.run()
+        self.assertTrue(all(c.closed for c in world.captures))
+
+    def test_ptb_ignores_delayed_prime_packet_and_quotes_bulk_segment(self):
+        world = ScopedTwoLinkWorld()
+        world.leak_prime_into_ptb_bulk = True
+        evidence = world.run()
+        self.assertEqual(evidence["ptb"]["quoted"]["seq"], world.ptb_quoted["seq"])
+        self.assertTrue(all(c.closed for c in world.captures))
+
+    def test_dropped_oversized_originals_do_not_mask_missing_ptb_repair(self):
+        # Pre-PTB oversized packets only: link_a_after starts at PTB arrival and
+        # has no oversized packets when repair starts immediately.
+        ok_pre = ScopedTwoLinkWorld()
+        ok_pre.ptb_oversized_count = 3
+        ok_pre.ptb_after_arrival_oversized = 0
+        ev_pre = ok_pre.run()
+        self.assertEqual(ev_pre["ptb"]["link_a_before"], [1500])
+        self.assertEqual(max(ev_pre["ptb"]["link_a_after"]), scoped.PTB_MTU)
+        self.assertNotIn(1500, ev_pre["ptb"]["link_a_after"])
+        self.assertEqual(max(ev_pre["ptb"]["link_a_repaired"]), scoped.PTB_MTU)
+        self.assertTrue(all(c.closed for c in ok_pre.captures))
+
+        # Oversized packets emitted after PTB arrival (before the first <= PTB_MTU
+        # repair) pass when post-PTB repair covers the entire bulk range, AND
+        # link_a_after accurately reports those post-PTB oversized packet sizes
+        # while link_a_repaired stays bounded by PTB_MTU.
+        ok_post = ScopedTwoLinkWorld()
+        ok_post.ptb_oversized_count = 3
+        ok_post.ptb_after_arrival_oversized = 2
+        ev_post = ok_post.run()
+        self.assertEqual(ev_post["ptb"]["link_a_before"], [1500])
+        self.assertIn(1500, ev_post["ptb"]["link_a_after"])
+        self.assertIn(scoped.PTB_MTU, ev_post["ptb"]["link_a_after"])
+        self.assertEqual(max(ev_post["ptb"]["link_a_repaired"]), scoped.PTB_MTU)
+        self.assertNotIn(1500, ev_post["ptb"]["link_a_repaired"])
+        self.assertTrue(all(c.closed for c in ok_post.captures))
+
+        # Regression guard (pre-PTB dropped originals): 3 oversized packets cover
+        # [0..4320); omitted repair segment #2 covers [2440..3660), which is beyond
+        # quoted [0..1440) and 100% covered by the pre-PTB dropped oversized
+        # originals. Counting dropped originals would falsely pass, while the
+        # fixed check MUST FAIL.
+        missing_pre = ScopedTwoLinkWorld()
+        missing_pre.ptb_oversized_count = 3
+        missing_pre.ptb_after_arrival_oversized = 0
+        missing_pre.drop_ptb_repair_index = 2
+        with self.assertRaises(AssertionError):
+            missing_pre.run()
+        self.assertTrue(scoped.covered(missing_pre.ptb_omitted_repair, missing_pre.ptb_pre_oversized))
+        self.assertTrue(scoped.range_covered(
+            missing_pre.ptb_pre_oversized + missing_pre.ptb_repair, missing_pre.ptb_bulk_seq, 32768))
+        self.assertTrue(scoped.covered(missing_pre.ptb_quoted, missing_pre.ptb_repair))
+        self.assertTrue(all(c.closed for c in missing_pre.captures))
+
+        # Regression guard (post-PTB-before-first-repair dropped originals):
+        # 3 pre-PTB oversized packets cover [0..4320) and 2 post-PTB oversized
+        # packets cover [4320..7200). Omitted repair segment #4 covers [4880..6100),
+        # so EVERY SINGLE BYTE is covered by the post-PTB dropped oversized
+        # originals alone (and disjoint from pre-PTB oversized and quoted).
+        # Counting dropped originals would falsely pass, while the fixed check
+        # MUST FAIL.
+        missing_post = ScopedTwoLinkWorld()
+        missing_post.ptb_oversized_count = 3
+        missing_post.ptb_after_arrival_oversized = 2
+        missing_post.drop_ptb_repair_index = 4
+        with self.assertRaises(AssertionError):
+            missing_post.run()
+        self.assertFalse(scoped.covered(missing_post.ptb_omitted_repair, missing_post.ptb_pre_oversized))
+        self.assertTrue(scoped.covered(missing_post.ptb_omitted_repair, missing_post.ptb_post_oversized))
+        self.assertTrue(scoped.range_covered(
+            missing_post.ptb_pre_oversized + missing_post.ptb_repair, missing_post.ptb_bulk_seq, 32768))
+        repaired_only = [s for s in missing_post.ptb_repair if s["ip_length"] <= scoped.PTB_MTU]
+        self.assertTrue(scoped.covered(missing_post.ptb_quoted, repaired_only))
+        self.assertTrue(all(c.closed for c in missing_post.captures))
 
 
 class NdProxyScenario(unittest.TestCase):
@@ -964,23 +1560,27 @@ class FakeHolder:
 
 class FakeCapture:
     """A capture whose INITIAL frames are present from the start and whose
-    LATER frames arrive after the first mark (each timestamped when first
+    subsequent STAGES arrive one per mark() (each timestamped when first
     read, so they follow the case's own clock readings)."""
 
-    def __init__(self, initial, later):
-        self.events, self.later, self.marked, self.closed = list(initial), list(later), False, False
+    def __init__(self, initial, *stages):
+        self.events = list(initial)
+        self.stages = [list(stage) for stage in stages]
+        self.pending = []
+        self.closed = False
 
     def mark(self):
-        self.marked = True
+        if self.stages:
+            self.pending.extend(self.stages.pop(0))
         return len(self.events)
 
     def since(self, start):
-        if self.marked and self.later:
+        if self.pending:
             base = time.monotonic_ns() + 10 ** 9
-            for i, e in enumerate(self.later):
+            for i, e in enumerate(self.pending):
                 e.setdefault("time_ns", base + i * 1000)
-            self.events.extend(self.later)
-            self.later = []
+            self.events.extend(self.pending)
+            self.pending = []
         return list(self.events[start:])
 
     def close(self):
@@ -1056,6 +1656,7 @@ class NdProxyWorld:
             protocol=6, direction="out", flags=flags, eth_src=n, eth_dst=r, source=ndproxy.NATIVE, destination=d,
             ip_length=length, payload=payload, seq=seq, sport=sport, checksum_valid=True, time_ns=t,
             raw=raw or bytes(14) + ipv6_bytes(length, seq, sport))
+        self.tcp = tcp
         self.native_initial = [
             dict(common, icmp_type=135, direction="out", target=d, source=ndproxy.NATIVE, destination="ff02::1:ff00:d",
                  eth_src=n, eth_dst="33:33:ff:00:00:0d", options=[dict(type=1, value=n)], solicited=False,
@@ -1066,19 +1667,59 @@ class NdProxyWorld:
             tcp(3, 0x02, 80, 0, 1000),
             tcp(4, 0x10, 1500, 1440, 1001),
         ]
-        self.original = tcp(None, 0x10, 1500, 1440, 0x10000)
+        self.native_first = self.first_segments()
+        self.native_capture_factory = None
+        self.upstream_capture_factory = None
+        self.downstream_capture_factory = None
+        second_seq = (1001 + ndproxy.PRIME[0][0] + ndproxy.FIRST[0][0]) & 0xffffffff
+        self.second_seq = second_seq
+        self.original = tcp(None, 0x10, 1500, 1440, second_seq)
         self.original.pop("time_ns")
         self.ptb = dict(icmp_type=2, direction="in", checksum_valid=True, mtu=ndproxy.DOWNSTREAM, eth_src=r, eth_dst=n,
                         source=ndproxy.ROUTER, destination=ndproxy.NATIVE, quote=self.original["raw"][14:14 + 1232],
                         raw=bytes(200))
-        self.repair = [tcp(None, 0x10, 1280, 1220, 0x10000), tcp(None, 0x10, 280, 220, 0x10000 + 1220)]
-        self.later = [tcp(None, 0x10, 1280, 1220, 5000, sport=40001)]
+        self.repair = [
+            tcp(None, 0x10, 1280, 1220, second_seq),
+            tcp(None, 0x10, 280, 220, (second_seq + 1220) & 0xffffffff),
+            *self.range_segments(second_seq + 1440, ndproxy.SECOND[0][0] - 1440,
+                                 ip_length=ndproxy.DOWNSTREAM, payload=1220, sport=40000, timed=False),
+        ]
+        self.later = [
+            tcp(None, 0x02, 80, 0, 5000, sport=40001),
+            *self.range_segments(5001, ndproxy.LATER[0],
+                                 ip_length=ndproxy.DOWNSTREAM, payload=1220, sport=40001, timed=False),
+        ]
         for e in self.repair + self.later:
-            e.pop("time_ns")
-        self.upstream_later = [dict(protocol=6, direction="in", source=ndproxy.NATIVE, ip_length=1500),
-                               dict(icmp_type=2, direction="out", source=ndproxy.ROUTER)]
-        self.downstream_later = [dict(protocol=6, direction="out", source=ndproxy.NATIVE, ip_length=1280)]
+            e.pop("time_ns", None)
+        self.upstream_first = [dict(e, direction="in") for e in self.native_first]
+        self.downstream_first = [dict(e) for e in self.native_first]
+        self.upstream_later = [
+            dict(self.original, direction="in"),
+            dict(icmp_type=2, direction="out", source=ndproxy.ROUTER),
+            *(dict(e, direction="in") for e in self.repair + self.later),
+        ]
+        self.downstream_later = [dict(e) for e in self.repair + self.later]
         self.holders, self.processes, self.captures, self.commands = [], [], [], []
+
+    def range_segments(self, base, total, ip_length=ndproxy.FIRST_HOP, payload=1440, sport=40000, timed=True):
+        """Outbound TCP segments covering TOTAL octets starting at BASE."""
+        segments, offset = [], 0
+        while offset < total:
+            chunk = min(payload, total - offset)
+            length = ip_length if chunk == payload else 60 + chunk
+            seg = self.tcp(5 + len(segments) if timed else None, 0x10, length, chunk,
+                           (base + offset) & 0xffffffff, sport=sport)
+            if not timed:
+                seg.pop("time_ns", None)
+            segments.append(seg)
+            offset += chunk
+        return segments
+
+    def first_segments(self, ip_length=ndproxy.FIRST_HOP, payload=1440, start_offset=0, byte_count=None):
+        """Outbound TCP segments covering BYTE_COUNT octets of FIRST starting at START_OFFSET."""
+        total = ndproxy.FIRST[0][0] - start_offset if byte_count is None else byte_count
+        base = (1001 + ndproxy.PRIME[0][0] + start_offset) & 0xffffffff
+        return self.range_segments(base, total, ip_length=ip_length, payload=payload, sport=40000, timed=True)
 
     def native_later(self):
         return [self.original, self.ptb, *self.repair, *self.later]
@@ -1104,20 +1745,31 @@ class NdProxyWorld:
         self.processes.append(p)
         return p
 
-    def capture(self, initial, later):
-        c = FakeCapture(initial, later)
+    def capture(self, initial, *stages):
+        c = FakeCapture(initial, *stages)
         self.captures.append(c)
         return c
 
     def run(self, case=None):
         case = case or dict(kind="nd-proxy", family=6, scenario="proxy-ptb", direction="native-client")
         settings = dict(namespaces=dict(peer=1, router=2))
+        native_capture = self.native_capture_factory or (
+            lambda name: self.capture(self.native_initial, self.native_first, self.native_later())
+        )
+
+        def router_capture(pid, name):
+            if name == ndproxy.ROUTER_UP:
+                if self.upstream_capture_factory:
+                    return self.upstream_capture_factory(pid, name)
+                return self.capture(self.upstream_first, self.upstream_later)
+            if self.downstream_capture_factory:
+                return self.downstream_capture_factory(pid, name)
+            return self.capture(self.downstream_first, self.downstream_later)
+
         with patch.object(ndproxy, "held_namespace", self.holder), \
                 patch.object(ndproxy, "setup", lambda *a: settings), \
-                patch.object(ndproxy.scoped, "Capture", lambda name: self.capture(self.native_initial,
-                                                                                  self.native_later())), \
-                patch.object(ndproxy, "Capture", lambda pid, name: self.capture(
-                    [], self.upstream_later if name == ndproxy.ROUTER_UP else self.downstream_later)), \
+                patch.object(ndproxy.scoped, "Capture", native_capture), \
+                patch.object(ndproxy, "Capture", router_capture), \
                 patch("builtins.print"):
             return ndproxy.child(case, {}, "/fake/binary", self.peer, self.command)
 
@@ -1151,9 +1803,10 @@ class NdProxyChildChecks(unittest.TestCase):
 
     def test_a_ptb_absent_from_the_router_upstream_fails(self):
         world = NdProxyWorld()
-        world.upstream_later = world.upstream_later[:1]
-        with self.assertRaises(AssertionError):
-            world.run()
+        world.upstream_later = [e for e in world.upstream_later if e.get("icmp_type") != 2]
+        with patch.object(ndproxy, "CAPTURE_WAIT_LIMIT", 0.02), patch.object(ndproxy, "CAPTURE_WAIT_POLL", 0.002):
+            with self.assertRaises(AssertionError):
+                world.run()
         self.assert_cleaned(world)
 
     def test_a_ptb_from_another_sender_fails(self):
@@ -1186,6 +1839,252 @@ class NdProxyChildChecks(unittest.TestCase):
         with self.assertRaises(AssertionError):
             world.run()
         self.assert_cleaned(world)
+
+    def test_prime_1500_does_not_mask_smaller_first_phase(self):
+        world = NdProxyWorld()
+        # PRIME carries 1500-octet frames, including a delayed PRIME frame captured after first_mark,
+        # while Phase 1 (FIRST) bulk traffic only reaches 1280 octets.
+        world.native_first = [
+            dict(world.native_initial[3], time_ns=5),
+            *world.first_segments(ip_length=ndproxy.DOWNSTREAM, payload=1220),
+        ]
+        with self.assertRaises(AssertionError):
+            world.run()
+        self.assert_cleaned(world)
+
+    def test_delayed_first_phase_capture_waits_for_full_publication(self):
+        world = NdProxyWorld()
+        prefix = world.first_segments(ip_length=ndproxy.DOWNSTREAM, payload=1220, start_offset=0, byte_count=1220)
+        rest = world.first_segments(ip_length=ndproxy.FIRST_HOP, payload=1440, start_offset=1220)
+
+        class DelayedFirstCapture(FakeCapture):
+            """Publishes FIRST asynchronously across successive since() polls:
+            empty on the first poll, only a partial 1280-octet prefix on the
+            second, and the remaining 1500-octet segments on the third."""
+
+            def __init__(self, initial, batches, later):
+                super().__init__(initial)
+                self.first_batches = [list(b) for b in batches]
+                self.later_stage = list(later)
+                self.mark_calls = 0
+                self.first_polls = 0
+
+            def mark(self):
+                self.mark_calls += 1
+                if self.mark_calls == 2:
+                    self.pending.extend(self.later_stage)
+                    self.later_stage = []
+                return len(self.events)
+
+            def since(self, start):
+                if self.mark_calls == 1 and self.first_batches:
+                    self.first_polls += 1
+                    self.pending.extend(self.first_batches.pop(0))
+                return super().since(start)
+
+        delayed = DelayedFirstCapture(world.native_initial, ([], prefix, rest), world.native_later())
+        world.captures.append(delayed)
+        world.native_capture_factory = lambda name: delayed
+        with patch.object(ndproxy, "CAPTURE_WAIT_POLL", 0.001):
+            evidence = world.run()
+        self.assertEqual(delayed.first_polls, 3)
+        self.assertIn(ndproxy.FIRST_HOP, evidence["first_phase_lengths"])
+        self.assertIn(ndproxy.DOWNSTREAM, evidence["first_phase_lengths"])
+        self.assert_cleaned(world)
+
+    def test_incomplete_first_phase_capture_fails_after_wait(self):
+        world = NdProxyWorld()
+        world.native_first = world.first_segments()[:-1]
+        with patch.object(ndproxy, "CAPTURE_WAIT_LIMIT", 0.02), patch.object(ndproxy, "CAPTURE_WAIT_POLL", 0.002):
+            with self.assertRaises(AssertionError):
+                world.run()
+        self.assert_cleaned(world)
+
+    def test_delayed_second_phase_capture_waits_for_full_publication(self):
+        world = NdProxyWorld()
+        up_head = [e for e in world.upstream_later if e.get("icmp_type") != 2]
+        up_ptb = [e for e in world.upstream_later if e.get("icmp_type") == 2]
+
+        class DelayedRouterCapture(FakeCapture):
+            """Publishes the router PTB only on the third post-mark poll."""
+
+            def __init__(self, initial, batches):
+                super().__init__(initial)
+                self.batches = [list(b) for b in batches]
+                self.marked = False
+                self.polls = 0
+
+            def mark(self):
+                self.marked = True
+                return len(self.events)
+
+            def since(self, start):
+                if self.marked and self.batches:
+                    self.polls += 1
+                    self.pending.extend(self.batches.pop(0))
+                return super().since(start)
+
+        delayed_up = DelayedRouterCapture(world.upstream_first, ([], up_head, up_ptb))
+        world.captures.append(delayed_up)
+        world.upstream_capture_factory = lambda pid, name: delayed_up
+        with patch.object(ndproxy, "CAPTURE_WAIT_POLL", 0.001):
+            evidence = world.run()
+        self.assertEqual(delayed_up.polls, 3)
+        self.assertEqual(evidence["ptb"]["router_ptbs_upstream"], 1)
+        self.assert_cleaned(world)
+
+    def test_incomplete_second_phase_capture_fails_on_timeout(self):
+        world = NdProxyWorld()
+        world.downstream_later = world.downstream_later[:-1]
+        with patch.object(ndproxy, "CAPTURE_WAIT_LIMIT", 0.02), patch.object(ndproxy, "CAPTURE_WAIT_POLL", 0.002):
+            with self.assertRaises(AssertionError):
+                world.run()
+        self.assert_cleaned(world)
+
+    def _ethernet_ipv6_tcp(self, seq, payload_len):
+        src = ipaddress.ip_address(ndproxy.NATIVE).packed
+        dst = ipaddress.ip_address(ndproxy.DESTINATIONS["proxy-ptb"]).packed
+        tcp = bytearray(struct.pack("!HHIIBBHHH", 40000, ndproxy.PEER_LISTEN, seq, 1, 5 << 4, 0x10, 65535, 0, 0)
+                        + bytes((i * 5) % 256 for i in range(payload_len)))
+        pseudo = src + dst + struct.pack("!I", len(tcp)) + bytes([0, 0, 0, 6])
+        struct.pack_into("!H", tcp, 16, checksum(pseudo + bytes(tcp)))
+        ipv6 = struct.pack("!IHBB", 6 << 28, len(tcp), 6, 64) + src + dst + bytes(tcp)
+        return (bytes.fromhex(ndproxy.MACS[ndproxy.ROUTER_UP].replace(":", ""))
+                + bytes.fromhex(ndproxy.MACS[ndproxy.NATIVE_PORT].replace(":", ""))
+                + b"\x86\xdd" + ipv6)
+
+    def test_drain_captures_waits_for_active_delayed_publisher_before_join(self):
+        tx, rx = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
+        frame1 = self._ethernet_ipv6_tcp(100, 120)
+        frame2 = self._ethernet_ipv6_tcp(220, 120)
+        drain_entered = threading.Event()
+        frame2_sending = threading.Event()
+        publish_errors = []
+        cap = scoped.Capture("test", sock=rx)
+
+        def delayed_publish():
+            # Guaranteed not to transmit frame2 until drain_captures() is actively running.
+            if not drain_entered.wait(2.0):
+                publish_errors.append("drain_entered timed out")
+                return
+            frame2_sending.set()
+            tx.send(frame2)
+
+        thread = threading.Thread(target=delayed_publish, daemon=True)
+        try:
+            tx.send(frame1)
+            thread.start()
+            # Skipping drain_captures must fail the completion check because frame2
+            # has not even been published yet.
+            self.assertFalse(frame2_sending.is_set())
+            self.assertFalse(ndproxy.range_covered(cap.since(0), 100, 240))
+
+            def ready():
+                drain_entered.set()
+                return ndproxy.range_covered(cap.since(0), 100, 240)
+
+            ndproxy.drain_captures([cap], ready=ready, limit=2.0, poll=0.005)
+            # Verify BEFORE joining the publisher thread: drain_captures() itself
+            # waited for the frame published AFTER drain_captures() started.
+            self.assertTrue(drain_entered.is_set())
+            self.assertTrue(frame2_sending.is_set())
+            events = cap.since(0)
+            self.assertEqual([(e["seq"], e["payload"]) for e in events], [(100, 120), (220, 120)])
+            self.assertTrue(ndproxy.range_covered(events, 100, 240))
+        finally:
+            drain_entered.set()
+            thread.join(2)
+            cap.close()
+            tx.close()
+        self.assertEqual(publish_errors, [])
+
+    def test_capture_sync_barrier_waits_for_mid_parse_publication(self):
+        tx, rx = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
+        raw_frame = self._ethernet_ipv6_tcp(500, 100)
+        parse_started = threading.Event()
+        release_parse = threading.Event()
+        drain_finished = threading.Event()
+        drain_error = []
+        real_frame = scoped.frame
+
+        def blocking_frame(raw):
+            parse_started.set()
+            release_parse.wait(2.0)
+            return real_frame(raw)
+
+        with patch.object(scoped, "frame", blocking_frame):
+            cap = scoped.Capture("test", sock=rx)
+            drain_thread = None
+            try:
+                tx.send(raw_frame)
+                self.assertTrue(parse_started.wait(2.0))
+                # The socket is already empty while the capture thread is still
+                # decoding: skipping drain misses the packet.
+                self.assertEqual(cap.since(0), [])
+
+                def run_drain():
+                    try:
+                        ndproxy.drain_captures([cap], limit=2.0)
+                    except BaseException as exc:
+                        drain_error.append(exc)
+                    finally:
+                        drain_finished.set()
+
+                drain_thread = threading.Thread(target=run_drain, daemon=True)
+                drain_thread.start()
+                deadline = time.monotonic() + 1.0
+                while cap._sync_requested < 1 and time.monotonic() < deadline:
+                    time.sleep(0.002)
+                self.assertGreaterEqual(cap._sync_requested, 1)
+                # Exceeds the old 50 ms idle heuristic: the barrier must stay blocked
+                # until the capture thread finishes publishing the mid-parse frame.
+                time.sleep(0.07)
+                self.assertFalse(drain_finished.is_set())
+                release_parse.set()
+                self.assertTrue(drain_finished.wait(2.0))
+                self.assertEqual(drain_error, [])
+                events = cap.since(0)
+                self.assertEqual(len(events), 1)
+                self.assertEqual((events[0]["seq"], events[0]["payload"]), (500, 100))
+            finally:
+                release_parse.set()
+                if drain_thread is not None:
+                    drain_thread.join(2)
+                cap.close()
+                tx.close()
+
+    def test_drain_captures_timeout_raises_assertion_error(self):
+        tx, rx = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
+        cap = scoped.Capture("test", sock=rx)
+        try:
+            with self.assertRaises(AssertionError):
+                ndproxy.drain_captures([cap], ready=lambda: False, limit=0.03, poll=0.005)
+        finally:
+            cap.close()
+            tx.close()
+
+        tx2, rx2 = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
+        raw_frame = self._ethernet_ipv6_tcp(700, 100)
+        parse_started = threading.Event()
+        release_parse = threading.Event()
+        real_frame = scoped.frame
+
+        def stuck_frame(raw):
+            parse_started.set()
+            release_parse.wait(2.0)
+            return real_frame(raw)
+
+        with patch.object(scoped, "frame", stuck_frame):
+            cap2 = scoped.Capture("test", sock=rx2)
+            try:
+                tx2.send(raw_frame)
+                self.assertTrue(parse_started.wait(2.0))
+                with self.assertRaises(AssertionError):
+                    ndproxy.drain_captures([cap2], limit=0.03, poll=0.005)
+            finally:
+                release_parse.set()
+                cap2.close()
+                tx2.close()
 
     def test_failed_setup_is_raised_and_releases_both_namespaces(self):
         world = NdProxyWorld()

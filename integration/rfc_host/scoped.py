@@ -153,32 +153,106 @@ class Capture:
     namespace (the native runtime, or its kernel's MLD); every other frame
     ("in") arrived from the peer end."""
 
-    def __init__(self, interface):
-        self.socket = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(3))
-        self.socket.bind((interface, 0))
+    def __init__(self, interface, sock=None):
+        if sock is None:
+            self.socket = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(3))
+            self.socket.bind((interface, 0))
+        else:
+            self.socket = sock
+        self._wake_r, self._wake_w = os.pipe()
+        os.set_blocking(self._wake_r, False)
+        os.set_blocking(self._wake_w, False)
         self.events, self.error, self.bytes = [], None, 0
         self.lock = threading.Lock()
+        self.cond = threading.Condition(self.lock)
+        self._sync_requested = 0
+        self._sync_completed = 0
+        self._done = False
         self.stop = threading.Event()
         self.thread = threading.Thread(target=self.run, daemon=True)
         self.thread.start()
 
+    def _wake(self):
+        if self._wake_w is None:
+            return
+        try:
+            os.write(self._wake_w, b"\x01")
+        except (BlockingIOError, OSError):
+            pass
+
+    def _clear_wake(self):
+        try:
+            while os.read(self._wake_r, 64):
+                pass
+        except BlockingIOError:
+            pass
+
+    def _drain_ready(self):
+        while not self.stop.is_set() and select.select([self.socket], [], [], 0)[0]:
+            raw, address = self.socket.recvfrom(65536)
+            if not raw:
+                break
+            event = frame(raw)
+            if event is None:
+                continue
+            outgoing = isinstance(address, tuple) and len(address) > 2 and address[2] == socket.PACKET_OUTGOING
+            event.update(direction="out" if outgoing else "in",
+                         time_ns=time.monotonic_ns(), raw=raw)
+            with self.lock:
+                self.bytes += len(raw)
+                assert len(self.events) < 40000 and self.bytes < 96 * 1024 * 1024, "capture limit"
+                self.events.append(event)
+
     def run(self):
         try:
             while not self.stop.is_set():
-                if not select.select([self.socket], [], [], 0.1)[0]:
-                    continue
-                raw, address = self.socket.recvfrom(65536)
-                event = frame(raw)
-                if event is None:
-                    continue
-                event.update(direction="out" if address[2] == socket.PACKET_OUTGOING else "in",
-                             time_ns=time.monotonic_ns(), raw=raw)
-                with self.lock:
-                    self.bytes += len(raw)
-                    assert len(self.events) < 40000 and self.bytes < 96 * 1024 * 1024, "capture limit"
-                    self.events.append(event)
+                readable, _, _ = select.select([self.socket, self._wake_r], [], [], 0.1)
+                if self._wake_r in readable:
+                    self._clear_wake()
+                if self.socket in readable:
+                    self._drain_ready()
+                while not self.stop.is_set():
+                    with self.cond:
+                        requested = self._sync_requested
+                        if requested <= self._sync_completed:
+                            break
+                    self._drain_ready()
+                    with self.cond:
+                        if self._sync_completed < requested:
+                            self._sync_completed = requested
+                            self.cond.notify_all()
+                        if self._sync_requested <= self._sync_completed:
+                            break
         except Exception as e:
-            self.error = f"{type(e).__name__}: {e}"
+            with self.cond:
+                self.error = f"{type(e).__name__}: {e}"
+                self.cond.notify_all()
+        finally:
+            with self.cond:
+                self._done = True
+                self.cond.notify_all()
+
+    def sync(self, timeout=5.0):
+        """Barrier with the capture thread: drain every frame currently queued
+        on the capture socket and wait until all of them are published in
+        self.events. Raises on capture error, stopped thread, or timeout."""
+        deadline = time.monotonic() + timeout
+        with self.cond:
+            if self.error:
+                raise RuntimeError(self.error)
+            assert not self._done, "capture thread is not running"
+            self._sync_requested += 1
+            target = self._sync_requested
+            self._wake()
+            while self._sync_completed < target:
+                if self.error:
+                    raise RuntimeError(self.error)
+                assert not self._done, "capture thread stopped during sync"
+                remaining = deadline - time.monotonic()
+                assert remaining > 0, f"capture sync timed out after {timeout}s"
+                self.cond.wait(remaining)
+            if self.error:
+                raise RuntimeError(self.error)
 
     def mark(self):
         with self.lock:
@@ -192,8 +266,17 @@ class Capture:
 
     def close(self):
         self.stop.set()
+        self._wake()
         self.thread.join(2)
         self.socket.close()
+        for attr in ("_wake_r", "_wake_w"):
+            fd = getattr(self, attr, None)
+            if fd is not None:
+                setattr(self, attr, None)
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
 
 
 def nd(events, kind, **match):
@@ -235,6 +318,155 @@ def lengths(segments):
 def scoped_name(name, address, port, index):
     """A Rust-formatted scoped socket address the driver reports."""
     return name == f"[{address}%{index}]:{port}"
+
+
+def header_overhead(conn):
+    """IPv6 (40) + TCP (20) + RFC 7323 Timestamps (12 when negotiated)."""
+    return 60 + (12 if conn.get("tcp_options", 0) & 1 else 0)
+
+
+def range_covered(segments, start_seq, byte_count):
+    """Whether SEGMENTS cover every octet in [start_seq, start_seq + byte_count)."""
+    if byte_count <= 0:
+        return True
+    intervals = []
+    for e in segments:
+        start = (e["seq"] - start_seq) & 0xffffffff
+        payload = e["payload"]
+        if start < 1 << 31:
+            if start < byte_count:
+                intervals.append((start, min(start + payload, byte_count)))
+        else:
+            end = start + payload - (1 << 32)
+            if end > 0:
+                intervals.append((0, min(end, byte_count)))
+    intervals.sort()
+    reached = 0
+    for lo, hi in intervals:
+        if lo > reached:
+            return False
+        if hi > reached:
+            reached = hi
+            if reached >= byte_count:
+                return True
+    return reached >= byte_count
+
+
+def covered(dropped, segments):
+    """Whether SEGMENTS resend every octet of the DROPPED segment."""
+    return range_covered(segments, dropped["seq"], dropped["payload"])
+
+
+def flow_syn_seq(segments):
+    """Sequence number of the handshake SYN/SYN-ACK segment in SEGMENTS."""
+    syn = next((e for e in segments if e.get("flags", 0) & 0x02), None)
+    assert syn is not None, "missing TCP handshake SYN segment"
+    return syn["seq"]
+
+
+def phase_segments(segments, start_seq, byte_count):
+    """Data-bearing TCP segments belonging strictly to [start_seq, start_seq + byte_count)."""
+    return [
+        e for e in segments
+        if e.get("payload")
+        and ((e["seq"] - start_seq) & 0xffffffff) < byte_count
+    ]
+
+
+def full_mtu_acknowledged(events, native_port, peer_port, start_seq, byte_count, mtu):
+    """Return full-MTU outbound segments in [start_seq, start_seq + byte_count)
+    whose exact sequence range was acknowledged by a subsequent peer ACK with
+    no prior or intervening smaller (< mtu) outbound segment overlapping that
+    range."""
+    flow = [
+        e for e in events
+        if e.get("protocol") == 6 and (
+            (e["direction"] == "out" and (e["sport"], e["dport"]) == (native_port, peer_port))
+            or (e["direction"] == "in" and (e["sport"], e["dport"]) == (peer_port, native_port))
+        )
+    ]
+    delivered = []
+    for idx, seg in enumerate(flow):
+        if seg["direction"] != "out" or seg["ip_length"] != mtu:
+            continue
+        payload = seg.get("payload", 0)
+        if not payload:
+            continue
+        start = (seg["seq"] - start_seq) & 0xffffffff
+        if start >= byte_count:
+            continue
+        lo, hi = start, start + payload
+        ack_idx = next(
+            (
+                i for i in range(idx + 1, len(flow))
+                if flow[i]["direction"] == "in"
+                and (flow[i].get("flags", 0) & 0x10)
+                and hi <= ((flow[i]["ack"] - start_seq) & 0xffffffff) < (1 << 31)
+            ),
+            None,
+        )
+        if ack_idx is None:
+            continue
+        smaller_overlap = False
+        for prior in flow[:ack_idx]:
+            if prior["direction"] != "out" or prior["ip_length"] >= mtu:
+                continue
+            other_payload = prior.get("payload", 0)
+            if not other_payload:
+                continue
+            p_start = (prior["seq"] - start_seq) & 0xffffffff
+            p_lo = p_start if p_start < (1 << 31) else p_start - (1 << 32)
+            p_hi = p_lo + other_payload
+            if p_lo < hi and lo < p_hi:
+                smaller_overlap = True
+                break
+        if not smaller_overlap:
+            delivered.append(seg)
+    return delivered
+
+
+def sync_captures(captures, timeout=5.0):
+    """Synchronize every capture with its capture thread (if supported)."""
+    for capture in captures:
+        sync = getattr(capture, "sync", None)
+        if sync is not None:
+            sync(timeout=timeout)
+
+
+def bulk_out_segments(full_events, bulk_events, native_port, peer_port, prime_out, bulk_out):
+    """Outbound native TCP payload segments strictly within the bulk sequence
+    range [ISN + 1 + prime_out, ISN + 1 + prime_out + bulk_out), sliced from
+    BULK_EVENTS (captured after the prime phase)."""
+    all_out, _ = tcp_flow(full_events, native_port, peer_port)
+    bulk_out_seq = (flow_syn_seq(all_out) + 1 + prime_out) & 0xffffffff
+    post_out, _ = tcp_flow(bulk_events, native_port, peer_port)
+    return bulk_out_seq, phase_segments(post_out, bulk_out_seq, bulk_out)
+
+
+def bulk_stream(name, link, full_events, bulk_events, native_port, peer_port, prime_sizes, bulk_sizes, mtu):
+    """Verify one link's bulk transfer isolated from the preceding prime phase:
+    FULL_EVENTS checks checksums and locates both SYN sequence numbers, while
+    BULK_EVENTS (post-prime) is filtered strictly to each direction's bulk TCP
+    sequence range [bulk_seq, bulk_seq + bulk_len)."""
+    prime_out, prime_in = prime_sizes
+    bulk_out, bulk_in = bulk_sizes
+    all_out, all_back = tcp_flow(full_events, native_port, peer_port)
+    assert all_out and all_back and all(e["checksum_valid"] for e in all_out + all_back), name
+    bulk_out_seq = (flow_syn_seq(all_out) + 1 + prime_out) & 0xffffffff
+    bulk_in_seq = (flow_syn_seq(all_back) + 1 + prime_in) & 0xffffffff
+    post_out, post_back = tcp_flow(bulk_events, native_port, peer_port)
+    out_segs = phase_segments(post_out, bulk_out_seq, bulk_out)
+    back_segs = phase_segments(post_back, bulk_in_seq, bulk_in)
+    assert range_covered(out_segs, bulk_out_seq, bulk_out), (
+        name, link["name"], "incomplete native bulk capture", len(out_segs))
+    assert range_covered(back_segs, bulk_in_seq, bulk_in), (
+        name, link["name"], "incomplete peer bulk capture", len(back_segs))
+    sent, received = lengths(out_segs), lengths(back_segs)
+    assert sent and received, (name, link["name"])
+    assert max(sent) == mtu and max(received) == min(mtu, link["mtu"]), (name, link["name"], sent, received)
+    return dict(link=link["name"], native_lengths=sorted(set(sent)),
+                peer_lengths=sorted(set(received)), native_packets=len(out_segs),
+                peer_packets=len(back_segs), native_max=max(sent), peer_max=max(received))
 
 
 def setup(command, peer_pid):
@@ -344,6 +576,7 @@ def two_link(case, proof, binary, Peer, command):
         # refused while the address is tentative and succeeds once DAD ends.
         listening = call(driver, "listen 18081", "listening")
         assigned = time.monotonic_ns()
+        sync_captures(captures)
         assert listening["sockets"][0]["bind_attempts"] > 1, ("tentative address refused first", listening)
         for s, i in zip(listening["sockets"], index):
             assert s["index"] == i and scoped_name(s["local"], NATIVE, 18081, i), listening
@@ -379,19 +612,14 @@ def two_link(case, proof, binary, Peer, command):
         evidence.update(dad=dad, kernel_group_joins=joins, listening=listening,
                         dad_wait_ms=round((assigned - started) / 1e6, 1))
 
-        def streams(name, marks, native_port, peer_port, results, mtus):
-            """Per-link packet lengths of one connection per link."""
-            per_link = []
-            for link, capture, mark, mtu in zip(LINKS, captures, marks, mtus):
-                out, back = tcp_flow(capture.since(mark), native_port, peer_port)
-                assert out and back and all(e["checksum_valid"] for e in out + back), name
-                sent, received = lengths(out), lengths(back)
-                assert sent and received, (name, link["name"])
-                assert max(sent) == mtu and max(received) == min(mtu, link["mtu"]), (name, link["name"], sent, received)
-                per_link.append(dict(link=link["name"], native_lengths=sorted(set(sent)),
-                                     peer_lengths=sorted(set(received)), native_packets=len(out),
-                                     peer_packets=len(back), native_max=max(sent), peer_max=max(received)))
-            return per_link
+        def streams(name, open_marks, bulk_marks, native_port, peer_port, prime_sizes, bulk_sizes, mtus):
+            """Per-link bulk packet lengths isolated from the prime phase."""
+            return [
+                bulk_stream(name, link, capture.since(open_mark), capture.since(bulk_mark),
+                            native_port, peer_port, prime_sizes, bulk_sizes, mtu)
+                for link, capture, open_mark, bulk_mark, mtu
+                in zip(LINKS, captures, open_marks, bulk_marks, mtus)
+            ]
 
         def identical(connections, local, lport, remote, rport, key):
             """One identical address and port pair on every link, each named
@@ -407,17 +635,30 @@ def two_link(case, proof, binary, Peer, command):
 
         # Native clients first: the native runtime resolves fe80::1 on each
         # link (multicast NS with its SLLAO; the kernel's solicited NA).
+        # Each exchange primes with a < 3*MSS turn so under Linux IW10 defaults
+        # RFC 4821 section 7.1 implicit probing confirms the full link MTU
+        # deterministically before bulk transfers run.
         call(peer, "listen 18080", "listening")
         marks = [c.mark() for c in captures]
-        peer.send("serve 16384 16384 41 42")
-        paired = call(driver, "pair 40000 fe80::1 18080 16384 16384 41 42", "paired")
+        peer.send("accept_serve")
+        call(driver, "open_pair 40000 fe80::1 18080", "opened")
+        assert peer.read()["event"] == "accepted"
+        peer.send("serve_phase 2048 1024 31 32")
+        call(driver, "exchange_pair 2048 1024 31 32", "exchanged")
+        assert peer.read()["event"] == "phase"
+        sync_captures(captures)
+        bulk_marks = [c.mark() for c in captures]
+        peer.send("finish_serve 16384 16384 41 42")
+        paired = call(driver, "finish_pair 16384 16384 41 42", "paired")
         served = peer.read()
         assert served["event"] == "served", served
+        sync_captures(captures)
         identical(paired["connections"], NATIVE, 40000, PEER, 18080, "established")
         linux_names(served["connections"], "accepted", 18080, 40000)
         for c, s, salt in zip(paired["connections"], served["connections"], (41, 42)):
             assert c["response_hash"] == fnv(pattern(16384, salt + 100)) and s["request_hash"] == fnv(pattern(16384, salt))
-        native_open = streams("native-client", marks, 40000, 18080, paired, [l["mtu"] for l in LINKS])
+        native_open = streams("native-client", marks, bulk_marks, 40000, 18080,
+                              (2048, 1024), (16384, 16384), [l["mtu"] for l in LINKS])
         resolution = []
         for link, capture, mark in zip(LINKS, captures, marks):
             events = capture.since(mark)
@@ -448,15 +689,25 @@ def two_link(case, proof, binary, Peer, command):
                    and "FAILED" not in n.get("state", [])]
         assert not flushed, flushed
         marks = [c.mark() for c in captures]
-        driver.send("serve 16384 16384 51 52")
-        linux_pair = call(peer, "pair 40001 fe80::2 18081 16384 16384 51 52", "paired")
+        driver.send("accept_serve")
+        call(peer, "open_pair 40001 fe80::2 18081", "opened")
+        assert driver.read()["event"] == "accepted"
+        driver.send("serve_phase 1024 2048 33 34")
+        call(peer, "exchange_pair 1024 2048 33 34", "exchanged")
+        assert driver.read()["event"] == "phase"
+        sync_captures(captures)
+        bulk_marks = [c.mark() for c in captures]
+        driver.send("finish_serve 16384 16384 51 52")
+        linux_pair = call(peer, "finish_pair 16384 16384 51 52", "paired")
         native_served = driver.read()
         assert native_served["event"] == "served", native_served
+        sync_captures(captures)
         identical(native_served["connections"], NATIVE, 18081, PEER, 40001, "accepted")
         linux_names(linux_pair["connections"], "established", 40001, 18081)
         for c, s, salt in zip(linux_pair["connections"], native_served["connections"], (51, 52)):
             assert c["response_hash"] == fnv(pattern(16384, salt + 100)) and s["request_hash"] == fnv(pattern(16384, salt))
-        linux_open = streams("linux-client", marks, 18081, 40001, native_served, [l["mtu"] for l in LINKS])
+        linux_open = streams("linux-client", marks, bulk_marks, 18081, 40001,
+                             (2048, 1024), (16384, 16384), [l["mtu"] for l in LINKS])
         for link, capture, mark, item in zip(LINKS, captures, marks, resolution):
             events = capture.since(mark)
             solicitations = [checked_nd(m) for m in nd(events, 135, direction="in", source=PEER, target=NATIVE,
@@ -478,18 +729,52 @@ def two_link(case, proof, binary, Peer, command):
                         resolution=resolution, peer_neighbors=dict(after_native_client=peer_learned,
                                                                     after_linux_client=peer_relearned))
 
-        # The injected Packet Too Big on link A.
+        # The injected Packet Too Big on link A: establish and prove full
+        # first-hop delivery on both links first (so under Linux IW10 defaults
+        # link A sends full 1500-octet segments into the constriction rather
+        # than triggering connection-local PLPMTUD probe loss before the
+        # injected PTB can arrive), then install the constriction and transfer.
+        ptb_open_marks = [c.mark() for c in captures]
+        peer.send("accept_serve")
+        call(driver, "open_pair 40002 fe80::1 18080", "opened")
+        assert peer.read()["event"] == "accepted"
+        peer.send("serve_phase 2048 1024 35 36")
+        call(driver, "exchange_pair 2048 1024 35 36", "exchanged")
+        assert peer.read()["event"] == "phase"
+        sync_captures(captures)
+        ptb_prime_lengths = []
+        ptb_bulk_seqs = []
+        for link, c, m in zip(LINKS, captures, ptb_open_marks):
+            prime_events = c.since(m)
+            prime_out, prime_back = tcp_flow(prime_events, 40002, 18080)
+            assert prime_out and prime_back and all(e["checksum_valid"] for e in prime_out + prime_back), (
+                "ptb prime", link["name"])
+            prime_start = (flow_syn_seq(prime_out) + 1) & 0xffffffff
+            prime_segs = phase_segments(prime_out, prime_start, 2048)
+            assert range_covered(prime_segs, prime_start, 2048), (
+                "incomplete ptb prime capture", link["name"], len(prime_segs))
+            prime_lens = lengths(prime_segs)
+            assert prime_lens and max(prime_lens) == link["mtu"], (
+                "ptb prime did not deliver full first-hop MTU before constriction", link["name"], prime_lens)
+            prime_acked = full_mtu_acknowledged(prime_events, 40002, 18080, prime_start, 2048, link["mtu"])
+            assert prime_acked, (
+                "ptb prime did not deliver and acknowledge full first-hop MTU before constriction",
+                link["name"], prime_lens)
+            ptb_prime_lengths.append(sorted(set(prime_lens)))
+            ptb_bulk_seqs.append((prime_start + 2048) & 0xffffffff)
         drop_rule(command, peer.p.pid)
         marks = [c.mark() for c in captures]
-        peer.send("serve 32768 8192 61 62")
-        driver.send("pair 40002 fe80::1 18080 32768 8192 61 62")
+        peer.send("finish_serve 32768 8192 61 62")
+        driver.send("finish_pair 32768 8192 61 62")
         deadline = time.monotonic() + 20
         quoted = None
         while quoted is None:
             assert time.monotonic() < deadline, "no oversized native packet on link A"
             out, _ = tcp_flow(captures[0].since(marks[0]), 40002, 18080)
-            quoted = next((e for e in out if e["payload"] and e["ip_length"] > PTB_MTU), None)
-            time.sleep(0.01)
+            bulk_a = phase_segments(out, ptb_bulk_seqs[0], 32768)
+            quoted = next((e for e in bulk_a if e["ip_length"] > PTB_MTU), None)
+            if quoted is None:
+                time.sleep(0.01)
         a = LINKS[0]
         report = packet_too_big(quoted["raw"][14:14 + quoted["ip_length"]], PTB_MTU, PEER, NATIVE, a["peer_mac"],
                                 a["native_mac"])
@@ -501,6 +786,7 @@ def two_link(case, proof, binary, Peer, command):
         assert ptb_paired["event"] == "paired", ptb_paired
         ptb_served = peer.read()
         assert ptb_served["event"] == "served", ptb_served
+        sync_captures(captures)
         identical(ptb_paired["connections"], NATIVE, 40002, PEER, 18080, "established")
         for c, s, salt in zip(ptb_paired["connections"], ptb_served["connections"], (61, 62)):
             assert c["response_hash"] == fnv(pattern(8192, salt + 100)) and s["request_hash"] == fnv(pattern(32768, salt))
@@ -512,14 +798,42 @@ def two_link(case, proof, binary, Peer, command):
             [public(e) for e in arrival]
         assert arrival[0]["mtu"] == PTB_MTU and arrival[0]["quote"] == quoted["raw"][14:14 + 1232], "complete quote"
         # Capture order on link A: before and after the report's arrival.
+        # Below proven 1500-octet delivery the PTB is deferred (RFC 5927
+        # section 7.2) until the quoted data times out; once applied, the
+        # dropped range is repaired at the reported MTU and nothing after
+        # exceeds it.
         boundary = next(i for i, e in enumerate(events_a) if e is arrival[0])
-        before, _ = tcp_flow(events_a[:boundary], 40002, 18080)
-        after, _ = tcp_flow(events_a[boundary + 1:], 40002, 18080)
-        before, after = lengths(before), lengths(after)
+        before_segs, _ = tcp_flow(events_a[:boundary], 40002, 18080)
+        after_segs, _ = tcp_flow(events_a[boundary + 1:], 40002, 18080)
+        before_bulk = phase_segments(before_segs, ptb_bulk_seqs[0], 32768)
+        after_data = phase_segments(after_segs, ptb_bulk_seqs[0], 32768)
+        before = lengths(before_bulk)
+        after = lengths(after_data)
+        first_small = next(
+            i for i, e in enumerate(after_data)
+            if e["ip_length"] <= PTB_MTU and ((e["seq"] - quoted["seq"]) & 0xffffffff) < quoted["payload"]
+        )
+        repaired = after_data[first_small:]
+        repaired_lengths = lengths(repaired)
         assert before and max(before) == a["mtu"], before
-        assert after and max(after) == PTB_MTU, ("link A repaired at the reported MTU", after)
+        assert after, "no link A bulk segments after PTB arrival"
+        assert repaired_lengths and max(repaired_lengths) == PTB_MTU, (
+            "link A repaired at the reported MTU", repaired_lengths)
+        # Every segment above PTB_MTU was dropped by the peer constriction, so
+        # only <= PTB_MTU packets count toward bulk delivery coverage, and
+        # post-PTB repaired packets must cover every dropped oversized segment.
+        delivered = [e for e in before_bulk + after_data if e["ip_length"] <= PTB_MTU]
+        assert range_covered(delivered, ptb_bulk_seqs[0], 32768), "incomplete link A bulk capture"
+        dropped_oversized = [e for e in before_bulk + after_data if e["ip_length"] > PTB_MTU]
+        assert all(covered(seg, repaired) for seg in dropped_oversized), (
+            "dropped oversized range not repaired",
+            [public(s) for s in dropped_oversized if not covered(s, repaired)],
+        )
+        assert covered(quoted, repaired), ("dropped range not repaired", public(quoted))
         out_b, _ = tcp_flow(captures[1].since(marks[1]), 40002, 18080)
-        sizes_b = lengths(out_b)
+        bulk_b = phase_segments(out_b, ptb_bulk_seqs[1], 32768)
+        assert range_covered(bulk_b, ptb_bulk_seqs[1], 32768), "incomplete link B bulk capture"
+        sizes_b = lengths(bulk_b)
         assert sizes_b and max(sizes_b) == LINKS[1]["mtu"] > PTB_MTU, sizes_b
         connection_a, connection_b = ptb_paired["connections"]
         assert connection_a["established"]["path_mtu"] == a["mtu"], connection_a
@@ -530,20 +844,37 @@ def two_link(case, proof, binary, Peer, command):
 
         # A later connection on each link: link A starts at the learned PMTU,
         # link B at its own first-hop MTU.
+        later_open_marks = [c.mark() for c in captures]
+        peer.send("accept_serve")
+        call(driver, "open_pair 40003 fe80::1 18080", "opened")
+        assert peer.read()["event"] == "accepted"
+        peer.send("serve_phase 2048 1024 37 38")
+        call(driver, "exchange_pair 2048 1024 37 38", "exchanged")
+        assert peer.read()["event"] == "phase"
+        sync_captures(captures)
         marks = [c.mark() for c in captures]
-        peer.send("serve 16384 8192 71 72")
-        later = call(driver, "pair 40003 fe80::1 18080 16384 8192 71 72", "paired")
+        peer.send("finish_serve 16384 8192 71 72")
+        later = call(driver, "finish_pair 16384 8192 71 72", "paired")
         later_served = peer.read()
         assert later_served["event"] == "served", later_served
+        sync_captures(captures)
         for c, s, salt in zip(later["connections"], later_served["connections"], (71, 72)):
             assert c["response_hash"] == fnv(pattern(8192, salt + 100)) and s["request_hash"] == fnv(pattern(16384, salt))
-        later_a = lengths(tcp_flow(captures[0].since(marks[0]), 40003, 18080)[0])
-        later_b = lengths(tcp_flow(captures[1].since(marks[1]), 40003, 18080)[0])
+        later_a_seq, later_a_segs = bulk_out_segments(
+            captures[0].since(later_open_marks[0]), captures[0].since(marks[0]), 40003, 18080, 2048, 16384)
+        later_b_seq, later_b_segs = bulk_out_segments(
+            captures[1].since(later_open_marks[1]), captures[1].since(marks[1]), 40003, 18080, 2048, 16384)
+        assert range_covered(later_a_segs, later_a_seq, 16384), "incomplete later link A bulk capture"
+        assert range_covered(later_b_segs, later_b_seq, 16384), "incomplete later link B bulk capture"
+        later_a = lengths(later_a_segs)
+        later_b = lengths(later_b_segs)
         # Its send MSS follows link A's learned PMTU (the connection's own
         # IPV6_MTU estimate is recorded as reported), link B's its MTU.
-        later_mss = [c["established"]["snd_mss"] for c in later["connections"]]
-        assert later_a and max(later_a) == PTB_MTU and later_mss[0] == PTB_MTU - 60, (later_a, later["connections"])
-        assert later_b and max(later_b) == LINKS[1]["mtu"] and later_mss[1] == LINKS[1]["mtu"] - 60, later_b
+        later_a_est, later_b_est = (c["established"] for c in later["connections"])
+        assert later_a and max(later_a) == PTB_MTU and later_a_est["snd_mss"] == PTB_MTU - header_overhead(later_a_est), (
+            later_a, later["connections"])
+        assert later_b and max(later_b) == LINKS[1]["mtu"] and later_b_est["snd_mss"] == LINKS[1]["mtu"] - header_overhead(later_b_est), (
+            later_b, later["connections"])
         assert dropped(command, peer.p.pid) == drops, "nothing above the reported MTU after the report"
         # Both first-hop MTUs are unchanged.
         mtus = {l["ifname"]: l["mtu"] for l in json.loads(command(["ip", "-j", "link", "show"]))
@@ -554,8 +885,11 @@ def two_link(case, proof, binary, Peer, command):
                    "a Packet Too Big; kernel PTBs are the routed topology's", link="A", interface=a["peer"],
                    source=PEER, destination=NATIVE, mtu=PTB_MTU, frame_sha256=injected["sha256"],
                    ptb_hex=report[:14 + 48 + 64].hex(), quoted=dict(public(quoted), raw_hex=quoted["raw"][:96].hex()),
-                   constriction=dict(table=DROP_TABLE, dropped=drops, above=PTB_MTU), link_a_before=sorted(set(before)),
-                   link_a_after=sorted(set(after)), link_b=sorted(set(sizes_b)), connections=ptb_paired,
+                   constriction=dict(table=DROP_TABLE, dropped=drops, above=PTB_MTU),
+                   link_a_prime=ptb_prime_lengths[0], link_b_prime=ptb_prime_lengths[1],
+                   link_a_before=sorted(set(before)),
+                   link_a_after=sorted(set(after)), link_a_repaired=sorted(set(repaired_lengths)),
+                   link_b=sorted(set(sizes_b)), connections=ptb_paired,
                    peer=ptb_served, later=dict(native=later, linux=later_served, link_a=sorted(set(later_a)),
                                                link_b=sorted(set(later_b))),
                    first_hop_mtus={link["name"]: mtus[link["native"]] for link in LINKS})

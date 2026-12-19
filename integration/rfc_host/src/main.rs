@@ -609,9 +609,10 @@ fn connection(fd: i32, index: u32) -> io::Result<String> {
         )
     })?;
     Ok(format!(
-        "\"index\":{index},\"local\":\"{local}\",\"peer\":\"{}\",\"tcp_state\":{},\"snd_mss\":{mss},\"path_mtu\":{mtu}",
+        "\"index\":{index},\"local\":\"{local}\",\"peer\":\"{}\",\"tcp_state\":{},\"tcp_options\":{},\"snd_mss\":{mss},\"path_mtu\":{mtu}",
         name(fd, true)?,
-        bytes[0]
+        bytes[0],
+        bytes[5]
     ))
 }
 fn accept_one(listener: i32, deadline: Instant) -> io::Result<i32> {
@@ -682,6 +683,8 @@ fn scoped(args: &[String]) -> io::Result<()> {
             .join(",")
     ));
     let mut listeners = Vec::new();
+    let mut open_pair: Option<Vec<(i32, String)>> = None;
+    let mut open_serve: Option<Vec<(i32, String)>> = None;
     for line in io::stdin().lock().lines() {
         let line = line?;
         let fields: Vec<&str> = line.split_whitespace().collect();
@@ -742,6 +745,127 @@ fn scoped(args: &[String]) -> io::Result<()> {
                     ));
                 }
                 emit(format!("{{\"event\":\"served\",\"connections\":[{}]}}", results.join(",")));
+            }
+            Some("accept_serve") => {
+                if listeners.len() != links.len() {
+                    return Err(io::Error::other("accept_serve needs listen"));
+                }
+                let mut children = Vec::new();
+                for &listener in &listeners {
+                    children.push(accept_one(listener, deadline)?);
+                }
+                let mut saved = Vec::new();
+                let mut accepted_list = Vec::new();
+                for (&fd, &(_, index)) in children.iter().zip(&links) {
+                    let accepted = connection(fd, index)?;
+                    accepted_list.push(format!("{{{accepted}}}"));
+                    saved.push((fd, accepted));
+                }
+                open_serve = Some(saved);
+                emit(format!("{{\"event\":\"accepted\",\"connections\":[{}]}}", accepted_list.join(",")));
+            }
+            Some("serve_phase") => {
+                let (n, m, salts) = (number(1)?, number(2)?, salts(3)?);
+                let saved = open_serve.as_ref().ok_or_else(|| io::Error::other("serve_phase needs accept_serve"))?;
+                let mut results = Vec::new();
+                for (&(fd, _), salt) in saved.iter().zip(salts) {
+                    let request = read_exact(fd, n, deadline)?;
+                    verify(&request, salt)?;
+                    write_all(fd, &pattern(m, salt + 100), deadline)?;
+                    results.push(format!(
+                        "{{\"rx\":{n},\"tx\":{m},\"request_hash\":{:?},\"salt\":{salt}}}",
+                        hash(&request)
+                    ));
+                }
+                emit(format!("{{\"event\":\"phase\",\"connections\":[{}]}}", results.join(",")));
+            }
+            Some("finish_serve") => {
+                let (n, m, salts) = (number(1)?, number(2)?, salts(3)?);
+                let saved = open_serve.take().ok_or_else(|| io::Error::other("finish_serve needs accept_serve"))?;
+                let mut results = Vec::new();
+                for (((fd, accepted), &(_, index)), salt) in saved.into_iter().zip(&links).zip(salts) {
+                    let request = read_exact(fd, n, deadline)?;
+                    verify(&request, salt)?;
+                    write_all(fd, &pattern(m, salt + 100), deadline)?;
+                    eof(fd, deadline)?;
+                    let done = connection(fd, index)?;
+                    check(unsafe { api::shutdown(fd, SHUT_WR) })?;
+                    check(unsafe { api::close(fd) })?;
+                    results.push(format!(
+                        "{{\"accepted\":{{{accepted}}},\"done\":{{{done}}},\"rx\":{n},\"tx\":{m},\"request_hash\":{:?},\"salt\":{salt}}}",
+                        hash(&request)
+                    ));
+                }
+                emit(format!("{{\"event\":\"served\",\"connections\":[{}]}}", results.join(",")));
+            }
+            Some("open_pair") => {
+                let lport = number(1)? as u16;
+                let peer: IpAddr = fields
+                    .get(2)
+                    .and_then(|f| f.parse().ok())
+                    .ok_or_else(|| io::Error::other("invalid peer"))?;
+                let rport = number(3)? as u16;
+                let mut sockets = Vec::new();
+                for &(_, index) in &links {
+                    let fd = check(unsafe { api::socket(family, SOCK_STREAM | SOCK_NONBLOCK, 0) })?;
+                    bind_tentative(fd, at(local, lport, index), deadline)?;
+                    let (addr, len) = address(at(peer, rport, index));
+                    if unsafe { api::connect(fd, (&addr as *const sockaddr_storage).cast(), len) } < 0
+                        && io::Error::last_os_error().raw_os_error() != Some(EINPROGRESS)
+                    {
+                        return Err(io::Error::last_os_error());
+                    }
+                    sockets.push(fd);
+                }
+                let mut saved = Vec::new();
+                let mut established_list = Vec::new();
+                for (&fd, &(_, index)) in sockets.iter().zip(&links) {
+                    wait(fd, POLLOUT, deadline)?;
+                    match so_error(fd)? {
+                        0 => {
+                            let established = connection(fd, index)?;
+                            established_list.push(format!("{{{established}}}"));
+                            saved.push((fd, established));
+                        }
+                        error => return Err(io::Error::from_raw_os_error(error)),
+                    }
+                }
+                open_pair = Some(saved);
+                emit(format!("{{\"event\":\"opened\",\"connections\":[{}]}}", established_list.join(",")));
+            }
+            Some("exchange_pair") => {
+                let (n, m, salts) = (number(1)?, number(2)?, salts(3)?);
+                let saved = open_pair.as_ref().ok_or_else(|| io::Error::other("exchange_pair needs open_pair"))?;
+                let mut results = Vec::new();
+                for (&(fd, _), salt) in saved.iter().zip(salts) {
+                    write_all(fd, &pattern(n, salt), deadline)?;
+                    let response = read_exact(fd, m, deadline)?;
+                    verify(&response, salt + 100)?;
+                    results.push(format!(
+                        "{{\"tx\":{n},\"rx\":{m},\"response_hash\":{:?},\"salt\":{salt}}}",
+                        hash(&response)
+                    ));
+                }
+                emit(format!("{{\"event\":\"exchanged\",\"connections\":[{}]}}", results.join(",")));
+            }
+            Some("finish_pair") => {
+                let (n, m, salts) = (number(1)?, number(2)?, salts(3)?);
+                let saved = open_pair.take().ok_or_else(|| io::Error::other("finish_pair needs open_pair"))?;
+                let mut results = Vec::new();
+                for (((fd, established), &(_, index)), salt) in saved.into_iter().zip(&links).zip(salts) {
+                    write_all(fd, &pattern(n, salt), deadline)?;
+                    let response = read_exact(fd, m, deadline)?;
+                    verify(&response, salt + 100)?;
+                    check(unsafe { api::shutdown(fd, SHUT_WR) })?;
+                    eof(fd, deadline)?;
+                    let done = connection(fd, index)?;
+                    check(unsafe { api::close(fd) })?;
+                    results.push(format!(
+                        "{{\"established\":{{{established}}},\"done\":{{{done}}},\"tx\":{n},\"rx\":{m},\"response_hash\":{:?},\"salt\":{salt}}}",
+                        hash(&response)
+                    ));
+                }
+                emit(format!("{{\"event\":\"paired\",\"connections\":[{}]}}", results.join(",")));
             }
             Some("pair") => {
                 let lport = number(1)? as u16;

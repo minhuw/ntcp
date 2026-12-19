@@ -102,6 +102,19 @@ def main():
     local, interfaces = sys.argv[1], sys.argv[2:]
     emit(event="ready", namespace=os.stat("/proc/self/ns/net").st_ino, preload=os.environ.get("LD_PRELOAD", ""))
     listeners = []
+    open_serve = []
+    open_pair = []
+    try:
+        serve_loop(local, interfaces, listeners, open_serve, open_pair)
+    finally:
+        for group in (open_serve, open_pair):
+            for s, _, _ in group:
+                s.close()
+        for s, _ in listeners:
+            s.close()
+
+
+def serve_loop(local, interfaces, listeners, open_serve, open_pair):
     for line in sys.stdin:
         fields = line.split()
         if not fields:
@@ -118,6 +131,85 @@ def main():
                 s.settimeout(TIMEOUT)
                 listeners.append((s, index))
             emit(event="listening", sockets=[dict(index=i, local=name(s.getsockname())) for s, i in listeners])
+        elif fields[0] == "accept_serve":
+            def accept_one(item):
+                listener, index = item
+                s, _ = listener.accept()
+                s.settimeout(TIMEOUT)
+                return (s, index, describe(s, index))
+            open_serve[:] = threaded(accept_one, listeners)
+            emit(event="accepted", connections=[d for _, _, d in open_serve])
+        elif fields[0] == "serve_phase":
+            n, m, salts = int(fields[1]), int(fields[2]), list(map(int, fields[3:]))
+            assert len(salts) == len(open_serve), "one salt per connection"
+
+            def run_phase(item):
+                (s, _, _), salt = item
+                request = receive(s, n)
+                assert request == pattern(n, salt), "request mismatch"
+                s.sendall(pattern(m, salt + 100))
+                return dict(rx=n, tx=m, request_hash=fnv(request), salt=salt)
+            emit(event="phase", connections=threaded(run_phase, list(zip(open_serve, salts))))
+        elif fields[0] == "finish_serve":
+            n, m, salts = int(fields[1]), int(fields[2]), list(map(int, fields[3:]))
+            assert len(salts) == len(open_serve), "one salt per connection"
+            conns = list(open_serve)
+            open_serve.clear()
+
+            def run_finish(item):
+                (s, index, accepted), salt = item
+                with s:
+                    request = receive(s, n)
+                    assert request == pattern(n, salt), "request mismatch"
+                    s.sendall(pattern(m, salt + 100))
+                    assert s.recv(1) == b"", "unexpected request bytes"
+                    done = describe(s, index)
+                return dict(accepted=accepted, done=done, rx=n, tx=m, request_hash=fnv(request), salt=salt)
+            emit(event="served", connections=threaded(run_finish, list(zip(conns, salts))))
+        elif fields[0] == "open_pair":
+            lport, remote, rport = int(fields[1]), fields[2], int(fields[3])
+            sockets = []
+            try:
+                for index in indexes:
+                    s = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+                    sockets.append(s)
+                    s.settimeout(TIMEOUT)
+                    s.bind((local, lport, 0, index))
+                    s.connect((remote, rport, 0, index))
+                open_pair[:] = [(s, i, describe(s, i)) for s, i in zip(sockets, indexes)]
+            except BaseException:
+                for s in sockets:
+                    s.close()
+                raise
+            emit(event="opened", connections=[d for _, _, d in open_pair])
+        elif fields[0] == "exchange_pair":
+            n, m, salts = int(fields[1]), int(fields[2]), list(map(int, fields[3:]))
+            assert len(salts) == len(open_pair), "one salt per connection"
+
+            def run_exchange(item):
+                (s, _, _), salt = item
+                s.sendall(pattern(n, salt))
+                response = receive(s, m)
+                assert response == pattern(m, salt + 100), "response mismatch"
+                return dict(tx=n, rx=m, response_hash=fnv(response), salt=salt)
+            emit(event="exchanged", connections=threaded(run_exchange, list(zip(open_pair, salts))))
+        elif fields[0] == "finish_pair":
+            n, m, salts = int(fields[1]), int(fields[2]), list(map(int, fields[3:]))
+            assert len(salts) == len(open_pair), "one salt per connection"
+            conns = list(open_pair)
+            open_pair.clear()
+
+            def run_finish_pair(item):
+                (s, index, established), salt = item
+                with s:
+                    s.sendall(pattern(n, salt))
+                    response = receive(s, m)
+                    assert response == pattern(m, salt + 100), "response mismatch"
+                    done = describe(s, index)
+                    s.shutdown(socket.SHUT_WR)
+                    assert s.recv(1) == b"", "unexpected response bytes"
+                return dict(established=established, done=done, tx=n, rx=m, response_hash=fnv(response), salt=salt)
+            emit(event="paired", connections=threaded(run_finish_pair, list(zip(conns, salts))))
         elif fields[0] == "serve":
             n, m, salts = int(fields[1]), int(fields[2]), list(map(int, fields[3:]))
             assert len(salts) == len(listeners), "one salt per listener"

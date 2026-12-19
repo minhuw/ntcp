@@ -49,11 +49,16 @@ FIRST_HOP, DOWNSTREAM = 1500, 1280
 PEER_LISTEN, NATIVE_LISTEN = 18190, 18191
 BLACK_HOLE_TABLE = "t19blackhole"
 # (bytes, salt) of the native-to-peer and peer-to-native halves of each phase.
+# PRIME stays below 3*MSS so under Linux IW10 defaults RFC 4821 section 7.1
+# implicit probing confirms the 1500-octet eff_pmtu before bulk transfers run.
+PRIME = ((2048, 3), (1024, 5))
 FIRST = ((32768, 7), (6144, 11))
 SECOND = ((65536, 19), (4096, 23))
 LATER = (8192, 29)
 SCENARIOS = (("proxy-ptb", "native-client"), ("proxy-ptb", "native-server"),
              ("black-hole", "native-client"), ("gateway-ptb", "native-client"))
+CAPTURE_WAIT_LIMIT = 5.0
+CAPTURE_WAIT_POLL = 0.01
 
 
 def cases():
@@ -103,13 +108,7 @@ class Capture(scoped.Capture):
     left that namespace through it."""
 
     def __init__(self, pid, interface):
-        import threading
-        self.socket = namespace_socket(pid, interface)
-        self.events, self.error, self.bytes = [], None, 0
-        self.lock = threading.Lock()
-        self.stop = threading.Event()
-        self.thread = threading.Thread(target=self.run, daemon=True)
-        self.thread.start()
+        super().__init__(interface, sock=namespace_socket(pid, interface))
 
 
 def sysctl(run, path, value=None):
@@ -201,17 +200,147 @@ def black_hole_drops(command, r_pid):
                if "counter" in e)
 
 
+def range_covered(segments, start_seq, byte_count):
+    """Whether SEGMENTS cover every octet in [start_seq, start_seq + byte_count)."""
+    return scoped.range_covered(segments, start_seq, byte_count)
+
+
 def covered(dropped, segments):
     """Whether SEGMENTS resend every octet of the DROPPED segment."""
-    octets = set()
-    for e in segments:
-        start = (e["seq"] - dropped["seq"]) & 0xffffffff
-        if start < 1 << 31:
-            octets.update(range(start, min(start + e["payload"], dropped["payload"])))
-        else:
-            end = start + e["payload"] - (1 << 32)
-            octets.update(range(0, max(0, min(end, dropped["payload"]))))
-    return octets == set(range(dropped["payload"]))
+    return range_covered(segments, dropped["seq"], dropped["payload"])
+
+
+def phase_out_segments(events, start_seq, byte_count):
+    """Outbound native TCP payload segments belonging strictly to [start_seq, start_seq + byte_count)."""
+    return [
+        e for e in events
+        if e.get("protocol") == 6
+        and e.get("direction") == "out"
+        and e.get("payload")
+        and ((e["seq"] - start_seq) & 0xffffffff) < byte_count
+    ]
+
+
+def flow_segments(events, direction, source, start_seq, byte_count, sport=None):
+    """TCP payload segments matching DIRECTION, SOURCE (and optional SPORT)
+    belonging strictly to [start_seq, start_seq + byte_count)."""
+    return [
+        e for e in events
+        if e.get("protocol") == 6
+        and e.get("direction") == direction
+        and e.get("source") == source
+        and (sport is None or e.get("sport") == sport)
+        and e.get("payload")
+        and ((e["seq"] - start_seq) & 0xffffffff) < byte_count
+    ]
+
+
+def first_phase_ready(initial, first_mark, target, prime_bytes, first_bytes):
+    """Whether INITIAL includes ND discovery, the handshake segment, and
+    every outbound FIRST octet after FIRST_MARK."""
+    if not (scoped.nd(initial, 135, direction="out", target=target)
+            and scoped.nd(initial, 136, direction="in", target=target)):
+        return False
+    syn = next((e for e in initial if e.get("protocol") == 6 and e.get("direction") == "out"
+                and e.get("flags", 0) & 0x12 in (0x02, 0x12)), None)
+    if syn is None:
+        return False
+    prime_seq = (syn["seq"] + 1) & 0xffffffff
+    first_seq = (prime_seq + prime_bytes) & 0xffffffff
+    first_out = phase_out_segments(initial[first_mark:], first_seq, first_bytes)
+    return range_covered(first_out, first_seq, first_bytes)
+
+
+def router_first_ready(upstream, downstream, first_seq, first_bytes, port):
+    """Whether R's upstream and downstream captures have published every
+    native FIRST octet before the downstream MTU change."""
+    return (
+        range_covered(flow_segments(upstream, "in", NATIVE, first_seq, first_bytes, sport=port),
+                      first_seq, first_bytes)
+        and range_covered(flow_segments(downstream, "out", NATIVE, first_seq, first_bytes, sport=port),
+                          first_seq, first_bytes)
+    )
+
+
+def second_phase_ready(events, upstream, downstream, port, second_seq, second_bytes,
+                       later_port, later_bytes, expected_ptbs):
+    """Whether post-change captures on N and R have published every delivered
+    (<= DOWNSTREAM) SECOND octet, the LATER handshake and payload, and every
+    expected router PTB."""
+    later_syn = next(
+        (e for e in events if e.get("protocol") == 6 and e.get("direction") == "out"
+         and e.get("sport") == later_port and e.get("flags", 0) & 0x02),
+        None,
+    )
+    if later_syn is None:
+        return False
+    later_seq = (later_syn["seq"] + 1) & 0xffffffff
+    native_s = [e for e in flow_segments(events, "out", NATIVE, second_seq, second_bytes, sport=port)
+                if e["ip_length"] <= DOWNSTREAM]
+    up_s = [e for e in flow_segments(upstream, "in", NATIVE, second_seq, second_bytes, sport=port)
+            if e["ip_length"] <= DOWNSTREAM]
+    down_s = [e for e in flow_segments(downstream, "out", NATIVE, second_seq, second_bytes, sport=port)
+              if e["ip_length"] <= DOWNSTREAM]
+    if not (range_covered(native_s, second_seq, second_bytes)
+            and range_covered(up_s, second_seq, second_bytes)
+            and range_covered(down_s, second_seq, second_bytes)):
+        return False
+    if not (range_covered(flow_segments(events, "out", NATIVE, later_seq, later_bytes, sport=later_port),
+                          later_seq, later_bytes)
+            and range_covered(flow_segments(upstream, "in", NATIVE, later_seq, later_bytes, sport=later_port),
+                              later_seq, later_bytes)
+            and range_covered(flow_segments(downstream, "out", NATIVE, later_seq, later_bytes, sport=later_port),
+                              later_seq, later_bytes)):
+        return False
+    if expected_ptbs:
+        ptbs_in = sum(1 for e in events if e.get("icmp_type") == 2 and e.get("direction") == "in")
+        ptbs_up = sum(1 for e in upstream if e.get("icmp_type") == 2 and e.get("direction") == "out")
+        if ptbs_in < expected_ptbs or ptbs_up < expected_ptbs:
+            return False
+    return True
+
+
+def drain_captures(captures, ready=None, limit=None, poll=None, description="capture synchronization"):
+    """Synchronize every capture thread via its barrier (if available) and,
+    when READY is provided, wait until READY() holds. Raises AssertionError
+    on timeout rather than treating timeout or idle silence as completion."""
+    items = list(captures)
+    limit = CAPTURE_WAIT_LIMIT if limit is None else limit
+    poll = CAPTURE_WAIT_POLL if poll is None else poll
+    deadline = time.monotonic() + limit
+
+    def sync_all():
+        for capture in items:
+            sync = getattr(capture, "sync", None)
+            if sync is not None:
+                remaining = deadline - time.monotonic()
+                assert remaining > 0, f"{description} timed out after {limit}s"
+                sync(timeout=remaining)
+
+    while True:
+        sync_all()
+        if ready is None or ready():
+            return
+        remaining = deadline - time.monotonic()
+        assert remaining > 0, f"{description} timed out after {limit}s"
+        time.sleep(min(poll, remaining))
+
+
+def wait_first_phase(capture, first_mark, target, prime_bytes, first_bytes, limit=None, poll=None):
+    """Wait until CAPTURE's background thread has published ND discovery,
+    the handshake segment, and the complete outbound FIRST range after
+    FIRST_MARK (up to LIMIT seconds). Raises AssertionError on timeout."""
+    snapshot = {}
+
+    def ready():
+        initial = capture.since(0)
+        snapshot["initial"] = initial
+        return first_phase_ready(initial, first_mark, target, prime_bytes, first_bytes)
+
+    drain_captures([capture], ready=ready, limit=limit, poll=poll,
+                   description="first phase native capture")
+    initial = snapshot["initial"]
+    return initial, initial[first_mark:]
 
 
 def summary(e):
@@ -271,13 +400,16 @@ def child(case, proof, binary, Peer, command):
             assert back_received["hash"] == fnv(pattern(back_n, back_salt)), back_received
             return dict(native_sent=sent, peer_received=received, peer_sent=back_sent, native_received=back_received)
 
+        native = captures["native"]
+        prime = phase(PRIME)
+        drain_captures([native], description="prime phase capture")
+        first_mark = native.mark()
         first = phase(FIRST)
         before = call(driver, "query s", "query")
-        native = captures["native"]
-        initial = native.since(0)
 
         # Discovery: R's NA (proxy or gateway) precedes every native TCP segment.
         target = ROUTER_LL if scenario == "gateway-ptb" else destination
+        initial, first_events = wait_first_phase(native, first_mark, target, PRIME[0][0], FIRST[0][0])
         solicitations = scoped.nd(initial, 135, direction="out", target=target)
         advertisements = scoped.nd(initial, 136, direction="in", target=target)
         assert solicitations and advertisements, [summary(e) for e in initial[:20]]
@@ -290,15 +422,30 @@ def child(case, proof, binary, Peer, command):
         syn = next(e for e in out if e["flags"] & 0x12 in (0x02, 0x12))
         assert all(e["eth_dst"] == MACS[ROUTER_UP] and e["destination"] == destination for e in out), \
             [summary(e) for e in out[:4]]
-        first_lengths = [e["ip_length"] for e in out if e["payload"]]
-        assert max(first_lengths) == FIRST_HOP, sorted(set(first_lengths))
-        evidence.update(established=established, peer_established=peer_side, first_phase=first, first_query=before,
-                        solicitation=ns, advertisement=na, solicitations=len(solicitations),
-                        first_segment=summary(syn), first_phase_lengths=sorted(set(first_lengths)))
+        prime_seq = (syn["seq"] + 1) & 0xffffffff
+        first_seq = (prime_seq + PRIME[0][0]) & 0xffffffff
+        prime_lengths = [e["ip_length"] for e in phase_out_segments(initial, prime_seq, PRIME[0][0])]
+        first_out = phase_out_segments(first_events, first_seq, FIRST[0][0])
+        first_lengths = [e["ip_length"] for e in first_out]
+        assert range_covered(first_out, first_seq, FIRST[0][0]), (len(first_out), sorted(set(first_lengths)))
+        assert first_lengths and max(first_lengths) == FIRST_HOP, sorted(set(first_lengths))
+        evidence.update(established=established, peer_established=peer_side, prime_phase=prime, first_phase=first,
+                        first_query=before, solicitation=ns, advertisement=na, solicitations=len(solicitations),
+                        first_segment=summary(syn), prime_phase_lengths=sorted(set(prime_lengths)),
+                        first_phase_lengths=sorted(set(first_lengths)))
 
         # The path change: R's downstream link (both ends) drops to 1280.
         if scenario == "black-hole":
             black_hole(command, router.pid)
+        port = int(established["local"].rsplit(":", 1)[1])
+        drain_captures(
+            captures.values(),
+            ready=lambda: router_first_ready(
+                captures["upstream"].since(0), captures["downstream"].since(0),
+                first_seq, FIRST[0][0], port,
+            ),
+            description="first phase router capture",
+        )
         marks = {name: c.mark() for name, c in captures.items()}
         counter_mid = router_counter(command, router.pid)
         for pid, name in ((router.pid, ROUTER_DOWN), (peer_holder.pid, PEER_PORT)):
@@ -330,10 +477,22 @@ def child(case, proof, binary, Peer, command):
             for name in ("s", "n"):
                 call(process, f"close {name}", "closed")
         counter_after = router_counter(command, router.pid)
+        second_seq = (first_seq + FIRST[0][0]) & 0xffffffff
+        later_port = int(later["local"].rsplit(":", 1)[1])
+        expected_ptbs = 0 if scenario == "black-hole" else max(0, counter_after - counter_mid)
+        drain_captures(
+            captures.values(),
+            ready=lambda: second_phase_ready(
+                native.since(marks["native"]),
+                captures["upstream"].since(marks["upstream"]),
+                captures["downstream"].since(marks["downstream"]),
+                port, second_seq, SECOND[0][0], later_port, LATER[0], expected_ptbs,
+            ),
+            description="second phase capture",
+        )
 
         events = native.since(marks["native"])
         out = [e for e in events if e.get("protocol") == 6 and e["direction"] == "out" and e["payload"]]
-        port = int(established["local"].rsplit(":", 1)[1])
         stream = [e for e in out if e["sport"] == port]
         assert all(e["eth_dst"] == MACS[ROUTER_UP] and e["destination"] == destination and e["checksum_valid"]
                    for e in out), [summary(e) for e in out[:4]]
@@ -388,7 +547,6 @@ def child(case, proof, binary, Peer, command):
         reduced = stream[first_small:]
         assert all(e["ip_length"] <= DOWNSTREAM for e in reduced), sorted({e["ip_length"] for e in reduced})
         assert covered(dropped, reduced), ("dropped range not repaired", summary(dropped))
-        later_port = int(later["local"].rsplit(":", 1)[1])
         later_data = [e for e in out if e["sport"] == later_port]
         assert later_data and max(e["ip_length"] for e in later_data) <= DOWNSTREAM, \
             sorted({e["ip_length"] for e in later_data})

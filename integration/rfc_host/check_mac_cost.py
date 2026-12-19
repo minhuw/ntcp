@@ -257,7 +257,7 @@ def report(rows, stdout):
               "scope_to_observed_outside_ratio": [s / o for s, o in zip(scope, outside)]})
     for key, records in sorted(codecs.items()):
         emit({"type": "codec_rounds", **dict(zip(("linux", "v6", "mode", "kind"), key)), "iterations_per_round": 1024, "ns": [r["ns"] for r in records]})
-    emit({"type": "assessment", "measurement_check": "pass", "rfc_status": "TODO pending complete relative-cost review; no numeric compliance rule",
+    emit({"type": "assessment", "measurement_check": "pass", "rfc_status": "exception (7413-mac-cost): deliberate policy trade-off retaining fast-relative LinuxSipHash24 and higher-cost HMAC-SHA256 without a numeric compliance rule",
           "scope_to_outside_median_ratio_ranges_by_policy_load": {f"{'linux' if k[0] else 'hmac'}_{'loaded' if k[1] else 'small'}": [min(v), max(v)] for k, v in ratios.items()},
           "limits": "Inclusive credential scope includes registry/lease/error authority. Small and loaded, pooled and allocating cases remain separate. Scope timers perturb execution; signed paired differences and all round distributions retained. A passing harness establishes executable evidence, not universal fast-relative compliance."})
 
