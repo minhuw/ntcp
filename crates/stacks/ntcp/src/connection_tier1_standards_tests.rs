@@ -1905,6 +1905,7 @@ fn batch_gro_latches_no_iss_check_across_2gib_wrap_and_protomem_clears_metadata(
         sequence: rcv_nxt.0,
         acknowledgment: Seq(1001).wrapping_add(max_wnd + 1000).0,
         flags: ACK,
+        ae: false,
         window: (max_wnd >> peer_scale) as u16,
         urgent_pointer: 0,
     };
@@ -1969,6 +1970,7 @@ fn batch_gro_latches_no_iss_check_across_2gib_wrap_and_protomem_clears_metadata(
             sequence: b_next.0,
             acknowledgment: b_una.0,
             flags: ACK,
+            ae: false,
             window: 65_535,
             urgent_pointer: 0,
         },
@@ -2604,7 +2606,7 @@ fn batch_ack_and_gro_match_scalar_max_snd_wnd_no_iss_check_order() {
             peer_ip,
             Header {
                 source_port: 80, destination_port: 12345, sequence: 5000,
-                acknowledgment: iss.wrapping_add(1), flags: SYN | ACK,
+                acknowledgment: iss.wrapping_add(1), flags: SYN | ACK, ae: false,
                 window: 65_535, urgent_pointer: 0,
             },
             &opts[..olen],
@@ -2625,7 +2627,7 @@ fn batch_ack_and_gro_match_scalar_max_snd_wnd_no_iss_check_order() {
             peer_ip,
             Header {
                 source_port: 80, destination_port: 12345, sequence: 5001,
-                acknowledgment: iss.wrapping_add(1 + 1000), flags: ACK,
+                acknowledgment: iss.wrapping_add(1 + 1000), flags: ACK, ae: false,
                 window: 32_767, urgent_pointer: 0, // 32_767 << 1 = 65_534 <= max_snd_wnd (65_535)
             },
             &[], &[], &mut warm_buf, false,
@@ -2646,7 +2648,7 @@ fn batch_ack_and_gro_match_scalar_max_snd_wnd_no_iss_check_order() {
             peer_ip,
             Header {
                 source_port: 80, destination_port: 12345, sequence: 5001,
-                acknowledgment: ack, flags: ACK, window, urgent_pointer: 0,
+                acknowledgment: ack, flags: ACK, ae: false, window, urgent_pointer: 0,
             },
             &[],
             &[],
@@ -2723,6 +2725,7 @@ fn batch_ack_and_gro_match_scalar_max_snd_wnd_no_iss_check_order() {
         sequence: g_conn.receive.next().0,
         acknowledgment: Seq(1001).wrapping_add(70_000).0,
         flags: ACK,
+        ae: false,
         window: 65_535, // scaled << 1 = 131_070 > 70_000!
         urgent_pointer: 0,
     };
@@ -3433,6 +3436,7 @@ fn dsack_boxed_undo_defers_reno_alloc_and_releases_at_undo_expire() {
                 sequence: a.receive.next().0,
                 acknowledgment: base.0,
                 flags: ACK,
+                ae: false,
                 window: w,
                 urgent_pointer: 0,
             },

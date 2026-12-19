@@ -15,6 +15,12 @@ pub const ECE: u8 = 0x40;
 //= reason=TCP flag layout: existing endpoint asserts emitted CWR in setup SYN and fresh data, absent from SYN-ACK/retransmissions.
 //# The CWR flag is assigned to Bit 8 in the Reserved field of the TCP header.
 pub const CWR: u8 = 0x80;
+/// TCP byte 12 bit 0: Accurate ECN (AE) flag (RFC 9768 §3.1; 0x0100 in 16-bit flags word).
+pub const AE_BIT: u8 = 0x01;
+/// TCP Option Kind 172: AccECN0 (Order 0: EE0B, ECEB, EE1B; RFC 9768 §3.2.3).
+pub const ACCECN0_KIND: u8 = 172;
+/// TCP Option Kind 174: AccECN1 (Order 1: EE1B, ECEB, EE0B; RFC 9768 §3.2.3).
+pub const ACCECN1_KIND: u8 = 174;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct IpMetadata {
@@ -22,18 +28,132 @@ pub struct IpMetadata {
     pub destination: IpAddr,
 }
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct Header {
     pub source_port: u16,
     pub destination_port: u16,
     pub sequence: u32,
     pub acknowledgment: u32,
     pub flags: u8,
+    /// Accurate ECN (AE) flag, TCP byte 12 bit 0 (RFC 9768 §3.1).
+    pub ae: bool,
     //= https://www.rfc-editor.org/rfc/rfc9293#section-3.1
     //# The window size MUST be treated as an unsigned number, or else large window sizes
     //# will appear like negative windows and TCP will not work (MUST-1).
     pub window: u16,
     pub urgent_pointer: u16,
+}
+
+impl Header {
+    /// 3-bit Accurate ECN field `(AE, CWR, ECE)` (RFC 9768 §3.1).
+    #[inline]
+    pub const fn ace(&self) -> u8 {
+        ((self.ae as u8) << 2)
+            | ((((self.flags & CWR) != 0) as u8) << 1)
+            | (((self.flags & ECE) != 0) as u8)
+    }
+
+    /// Set the 3-bit Accurate ECN field `(AE, CWR, ECE)` (RFC 9768 §3.1).
+    #[inline]
+    pub fn set_ace(&mut self, ace: u8) {
+        self.ae = (ace & 0b100) != 0;
+        self.flags = (self.flags & !(CWR | ECE))
+            | if (ace & 0b010) != 0 { CWR } else { 0 }
+            | if (ace & 0b001) != 0 { ECE } else { 0 };
+    }
+}
+
+/// Wire order of the 24-bit byte counters inside an RFC 9768 AccECN TCP Option.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum AccEcnOrder {
+    /// Kind 172 (`AccECN0`): EE0B, ECEB, EE1B.
+    Order0,
+    /// Kind 174 (`AccECN1`): EE1B, ECEB, EE0B.
+    Order1,
+}
+
+/// Decoded or outgoing RFC 9768 §3.2.3 AccECN TCP Option (Kind 172 or 174).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct AccEcnOption {
+    order: AccEcnOrder,
+    fields: u8,
+    counters: [u32; 3],
+}
+
+impl AccEcnOption {
+    pub const fn empty(order: AccEcnOrder) -> Self {
+        Self { order, fields: 0, counters: [0; 3] }
+    }
+
+    pub const fn new(
+        order: AccEcnOrder,
+        fields: u8,
+        ee0b: u32,
+        eceb: u32,
+        ee1b: u32,
+    ) -> Option<Self> {
+        if fields > 3 {
+            return None;
+        }
+        let (e0, ce, e1) = (ee0b & 0x00ff_ffff, eceb & 0x00ff_ffff, ee1b & 0x00ff_ffff);
+        let all = match order {
+            AccEcnOrder::Order0 => [e0, ce, e1],
+            AccEcnOrder::Order1 => [e1, ce, e0],
+        };
+        let counters = [
+            if fields >= 1 { all[0] } else { 0 },
+            if fields >= 2 { all[1] } else { 0 },
+            if fields >= 3 { all[2] } else { 0 },
+        ];
+        Some(Self { order, fields, counters })
+    }
+
+    pub const fn from_wire_fields(order: AccEcnOrder, fields: u8, counters: [u32; 3]) -> Option<Self> {
+        if fields > 3 {
+            return None;
+        }
+        Some(Self {
+            order,
+            fields,
+            counters: [
+                if fields >= 1 { counters[0] & 0x00ff_ffff } else { 0 },
+                if fields >= 2 { counters[1] & 0x00ff_ffff } else { 0 },
+                if fields >= 3 { counters[2] & 0x00ff_ffff } else { 0 },
+            ],
+        })
+    }
+
+    pub const fn kind(self) -> u8 {
+        match self.order {
+            AccEcnOrder::Order0 => ACCECN0_KIND,
+            AccEcnOrder::Order1 => ACCECN1_KIND,
+        }
+    }
+
+    pub const fn order(self) -> AccEcnOrder { self.order }
+    pub const fn fields(self) -> u8 { self.fields }
+    pub const fn wire_len(self) -> usize { 2 + (self.fields as usize) * 3 }
+    pub const fn padded_len(self) -> usize { (self.wire_len() + 3) & !3 }
+
+    pub const fn ee0b(self) -> Option<u32> {
+        match self.order {
+            AccEcnOrder::Order0 if self.fields >= 1 => Some(self.counters[0]),
+            AccEcnOrder::Order1 if self.fields >= 3 => Some(self.counters[2]),
+            _ => None,
+        }
+    }
+
+    pub const fn eceb(self) -> Option<u32> {
+        if self.fields >= 2 { Some(self.counters[1]) } else { None }
+    }
+
+    pub const fn ee1b(self) -> Option<u32> {
+        match self.order {
+            AccEcnOrder::Order0 if self.fields >= 3 => Some(self.counters[2]),
+            AccEcnOrder::Order1 if self.fields >= 1 => Some(self.counters[0]),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -70,6 +190,7 @@ pub struct Options {
     pub invalid_window_scale: Option<u8>,
     pub timestamps: Option<(u32, u32)>,
     pub fast_open: Option<FastOpenCookie>,
+    pub accecn: Option<AccEcnOption>,
     pub sack_permitted: bool,
     pub sack_blocks: [Option<(u32, u32)>; 4],
 }
@@ -318,6 +439,27 @@ fn walk_options_into(mut bytes: &[u8], outgoing: bool, options: &mut Options) ->
                         options.fast_open = if fast_open_seen { None } else { cookie.ok() };
                         fast_open_seen = true;
                     }
+                    ACCECN0_KIND | ACCECN1_KIND => {
+                        let order = if kind == ACCECN0_KIND {
+                            AccEcnOrder::Order0
+                        } else {
+                            AccEcnOrder::Order1
+                        };
+                        if outgoing && (!matches!(len, 2 | 5 | 8 | 11) || options.accecn.is_some()) {
+                            return Err(WireError::InvalidOption);
+                        }
+                        // RFC 9768 §3.2.3: parse min(3, (len - 2) / 3) complete 3-byte
+                        // big-endian fields and ignore any trailing extra bytes on RX.
+                        let fields = ((len - 2) / 3).min(3) as u8;
+                        if options.accecn.is_none() {
+                            let mut counters = [0u32; 3];
+                            for (i, slot) in counters.iter_mut().take(usize::from(fields)).enumerate() {
+                                let at = 2 + i * 3;
+                                *slot = u32::from_be_bytes([0, bytes[at], bytes[at + 1], bytes[at + 2]]);
+                            }
+                            options.accecn = AccEcnOption::from_wire_fields(order, fields, counters);
+                        }
+                    }
                     2 | 3 | 4 | 5 | 8 => return Err(WireError::InvalidOption),
                     //= https://www.rfc-editor.org/rfc/rfc9293#section-3.1
                     //# A TCP implementation MUST (MUST-6) ignore without error any TCP
@@ -391,6 +533,19 @@ pub(crate) fn write_options(options: &Options, out: &mut [u8; 40]) -> usize {
         }
         n += 4 + blocks * 8;
     }
+    if let Some(accecn) = options.accecn {
+        let len = accecn.wire_len();
+        out[n] = accecn.kind();
+        out[n + 1] = len as u8;
+        let mut at = n + 2;
+        for i in 0..usize::from(accecn.fields()) {
+            let b = accecn.counters[i].to_be_bytes();
+            out[at..at + 3].copy_from_slice(&b[1..4]);
+            at += 3;
+        }
+        n += len;
+        while n % 4 != 0 { out[n] = 1; n += 1; }
+    }
     n
 }
 
@@ -418,8 +573,13 @@ fn parse_segment_into<'a>(bytes: &'a [u8], pseudo: Option<u64>, parsed: &mut Res
         //# A TCP implementation MUST be able to receive a TCP Option in any segment (MUST-5).
         if let Err(err) = walk_options_into(seg.raw_options, false, &mut seg.options) {
             *parsed = Err(err);
-        } else if seg.header.flags & SYN == 0 {
-            seg.options.fast_open = None;
+        } else {
+            if seg.header.flags & SYN == 0 {
+                seg.options.fast_open = None;
+            }
+            if seg.header.flags & (SYN | ACK) == SYN {
+                seg.options.accecn = None;
+            }
         }
     }
 }
@@ -449,6 +609,7 @@ fn parse_header(bytes: &[u8], pseudo: Option<u64>) -> Result<Segment<'_>, WireEr
             //# if the corresponding future features are not implemented by the sending or
             //# receiving host.
             flags: bytes[13],
+            ae: (bytes[12] & AE_BIT) != 0,
             window: u16::from_be_bytes([bytes[14], bytes[15]]),
             urgent_pointer: u16::from_be_bytes([bytes[18], bytes[19]]),
         },
@@ -479,6 +640,9 @@ fn validate_output_options(flags: u8, options: &[u8]) -> Result<(), WireError> {
             || parsed.sack_permitted
             || parsed.fast_open.is_some())
     {
+        return Err(WireError::InvalidOption);
+    }
+    if flags & (SYN | ACK) == SYN && parsed.accecn.is_some() {
         return Err(WireError::InvalidOption);
     }
     Ok(())
@@ -554,7 +718,7 @@ fn write_tcp_header(out: &mut [u8], ports: u32, header: Header, header_len: usiz
     //= https://www.rfc-editor.org/rfc/rfc9293#section-3.1
     //# Must be zero in generated segments and must be ignored in received segments if the
     //# corresponding future features are not implemented by the sending or receiving host.
-    out[12] = ((header_len / 4) as u8) << 4;
+    out[12] = (((header_len / 4) as u8) << 4) | u8::from(header.ae);
     out[13] = header.flags;
     out[14..16].copy_from_slice(&header.window.to_be_bytes());
     out[18..20].copy_from_slice(&header.urgent_pointer.to_be_bytes());
@@ -795,7 +959,7 @@ mod tests {
     }
 
     fn header() -> Header {
-        Header { source_port: 12345, destination_port: 80, sequence: 0x12345678, acknowledgment: 0xabcdef01, flags: SYN | ACK | ECE | CWR, window: 0xfedc, urgent_pointer: 0x3456 }
+        Header { source_port: 12345, destination_port: 80, sequence: 0x12345678, acknowledgment: 0xabcdef01, flags: SYN | ACK | ECE | CWR, ae: false, window: 0xfedc, urgent_pointer: 0x3456 }
     }
 
     fn reference(ip: IpMetadata, packet: &[u8]) -> u16 {
@@ -1657,6 +1821,7 @@ mod tests {
                     sequence: 0x90ab_cdef,
                     acknowledgment: 0,
                     flags: SYN | ECE | CWR,
+                    ae: false,
                     window: 64240,
                     urgent_pointer: 0,
                 },
@@ -1678,6 +1843,7 @@ mod tests {
                     sequence: 0x2000_1000,
                     acknowledgment: 0x90ab_cdf0,
                     flags: SYN | ACK | ECE,
+                    ae: false,
                     window: 65535,
                     urgent_pointer: 0,
                 },
@@ -1699,6 +1865,7 @@ mod tests {
                     sequence: 0x90ab_cdf0,
                     acknowledgment: 500,
                     flags: ACK | CWR,
+                    ae: false,
                     window: 32768,
                     urgent_pointer: 0,
                 },
@@ -1717,6 +1884,7 @@ mod tests {
                     sequence: 0x90ab_cdf0,
                     acknowledgment: 5000,
                     flags: ACK,
+                    ae: false,
                     window: 32768,
                     urgent_pointer: 0,
                 },
@@ -1735,6 +1903,7 @@ mod tests {
                     sequence: 0x90ab_cdf0,
                     acknowledgment: 0xffff_fe00,
                     flags: ACK,
+                    ae: false,
                     window: 32768,
                     urgent_pointer: 0,
                 },
@@ -1777,6 +1946,121 @@ mod tests {
                 (reparsed.header, reparsed.options, reparsed.payload.is_empty()),
                 (expected_hdr, expected_opts, true)
             );
+        }
+    }
+
+    #[test]
+    fn accecn_ae_flag_ace_helper_and_options_codec() {
+        for ip in ips() {
+            // AE flag round-trip across all 8 ACE values; reserved bits 3..1 always zero on TX.
+            for ace in 0u8..8 {
+                let mut h = Header {
+                    source_port: 12345,
+                    destination_port: 443,
+                    sequence: 100,
+                    acknowledgment: 200,
+                    flags: ACK,
+                    ae: false,
+                    window: 32768,
+                    urgent_pointer: 0,
+                };
+                h.set_ace(ace);
+                assert_eq!(h.ace(), ace);
+                assert_eq!(h.ae, (ace & 4) != 0);
+                assert_eq!(h.flags & CWR != 0, (ace & 2) != 0);
+                assert_eq!(h.flags & ECE != 0, (ace & 1) != 0);
+                let mut out = [0u8; 64];
+                let n = encode(ip, h, &[], b"hi", &mut out).unwrap();
+                assert_eq!(out[12] & 0x0e, 0, "reserved bits 3..1 must be zero on TX");
+                assert_eq!(out[12] & AE_BIT, u8::from((ace & 4) != 0));
+                assert_eq!(reference(ip, &out[..n]), 0);
+                let p = parse(ip, &out[..n]).unwrap();
+                assert_eq!((p.header, p.header.ace(), p.payload), (h, ace, &b"hi"[..]));
+            }
+
+            // AccECN0 (Kind 172) and AccECN1 (Kind 174) for all valid lengths: 2, 5, 8, 11.
+            for order in [AccEcnOrder::Order0, AccEcnOrder::Order1] {
+                for fields in 0u8..=3 {
+                    let opt = AccEcnOption::new(order, fields, 0x12_3456, 0xab_cdef, 0x78_9abc).unwrap();
+                    assert_eq!(opt.wire_len(), 2 + usize::from(fields) * 3);
+                    let opts = Options { accecn: Some(opt), ..Options::default() };
+                    let mut raw_opts = [0u8; 40];
+                    let olen = write_options(&opts, &mut raw_opts);
+                    assert_eq!(olen, opt.padded_len());
+                    assert_eq!((raw_opts[0], raw_opts[1]), (opt.kind(), opt.wire_len() as u8));
+
+                    // Valid on ACK and SYN|ACK.
+                    for flags in [ACK, SYN | ACK] {
+                        let h = Header {
+                            source_port: 1000, destination_port: 2000, sequence: 1, acknowledgment: 2,
+                            flags, ae: true, window: 1024, urgent_pointer: 0,
+                        };
+                        let mut out = [0u8; 80];
+                        let n = encode(ip, h, &raw_opts[..olen], b"ok", &mut out).unwrap();
+                        assert_eq!(reference(ip, &out[..n]), 0);
+                        let parsed = parse(ip, &out[..n]).unwrap();
+                        assert_eq!(parsed.options.accecn, Some(opt));
+                        let dec = parsed.options.accecn.unwrap();
+                        match (order, fields) {
+                            (_, 0) => assert_eq!((dec.ee0b(), dec.eceb(), dec.ee1b()), (None, None, None)),
+                            (AccEcnOrder::Order0, 1) => assert_eq!((dec.ee0b(), dec.eceb(), dec.ee1b()), (Some(0x12_3456), None, None)),
+                            (AccEcnOrder::Order0, 2) => assert_eq!((dec.ee0b(), dec.eceb(), dec.ee1b()), (Some(0x12_3456), Some(0xab_cdef), None)),
+                            (AccEcnOrder::Order0, 3) => assert_eq!((dec.ee0b(), dec.eceb(), dec.ee1b()), (Some(0x12_3456), Some(0xab_cdef), Some(0x78_9abc))),
+                            (AccEcnOrder::Order1, 1) => assert_eq!((dec.ee0b(), dec.eceb(), dec.ee1b()), (None, None, Some(0x78_9abc))),
+                            (AccEcnOrder::Order1, 2) => assert_eq!((dec.ee0b(), dec.eceb(), dec.ee1b()), (None, Some(0xab_cdef), Some(0x78_9abc))),
+                            (AccEcnOrder::Order1, 3) => assert_eq!((dec.ee0b(), dec.eceb(), dec.ee1b()), (Some(0x12_3456), Some(0xab_cdef), Some(0x78_9abc))),
+                            _ => unreachable!(),
+                        }
+                    }
+
+                    // NEVER emitted on SYN (SYN=1, ACK=0).
+                    let syn_h = Header {
+                        source_port: 1000, destination_port: 2000, sequence: 1, acknowledgment: 0,
+                        flags: SYN | CWR | ECE, ae: true, window: 1024, urgent_pointer: 0,
+                    };
+                    assert_atomic_encode_err(ip, syn_h, &raw_opts[..olen], &[], WireError::InvalidOption);
+
+                    // Incoming AccECN option on SYN (SYN=1, ACK=0) is ignored.
+                    let raw_syn = incoming_options(ip, &raw_opts[..opt.wire_len()], SYN | CWR | ECE);
+                    let parsed_syn = parse(ip, &raw_syn).unwrap();
+                    assert_eq!(parsed_syn.options.accecn, None);
+                }
+            }
+
+            // RFC 9768 §3.2.3: non-standard lengths (3, 4, 6, 7, 9, 10, 12, 15) MUST parse
+            // min(3, (len - 2) / 3) complete 3-byte big-endian fields on RX, ignoring trailing
+            // bytes (and preserving following options), while TX still rejects them.
+            let payload_bytes: [u8; 13] = [
+                0x12, 0x34, 0x56, // field 0
+                0xab, 0xcd, 0xef, // field 1
+                0x78, 0x9a, 0xbc, // field 2
+                0xde, 0xf0, 0x11, 0x22, // trailing extra bytes ignored
+            ];
+            for (kind, order) in [(ACCECN0_KIND, AccEcnOrder::Order0), (ACCECN1_KIND, AccEcnOrder::Order1)] {
+                for nonstd_len in [3usize, 4, 6, 7, 9, 10, 12, 15] {
+                    let mut raw = vec![kind, nonstd_len as u8];
+                    raw.extend_from_slice(&payload_bytes[..nonstd_len - 2]);
+                    raw.extend_from_slice(&[8, 10, 0, 0, 0, 7, 0, 0, 0, 9]);
+                    let pkt = incoming_options(ip, &raw, ACK);
+                    let parsed = parse(ip, &pkt).unwrap();
+                    let exp_fields = ((nonstd_len - 2) / 3).min(3) as u8;
+                    let exp_opt = AccEcnOption::from_wire_fields(
+                        order,
+                        exp_fields,
+                        [0x12_3456, 0xab_cdef, 0x78_9abc],
+                    );
+                    assert_eq!(
+                        parsed.options.accecn, exp_opt,
+                        "kind={kind} len={nonstd_len} must parse {exp_fields} complete 3B fields"
+                    );
+                    assert_eq!(parsed.options.timestamps, Some((7, 9)));
+                    let ack_h = Header {
+                        source_port: 1000, destination_port: 2000, sequence: 1, acknowledgment: 2,
+                        flags: ACK, ae: false, window: 1024, urgent_pointer: 0,
+                    };
+                    assert_atomic_encode_err(ip, ack_h, &raw, &[], WireError::InvalidOption);
+                }
+            }
         }
     }
 }

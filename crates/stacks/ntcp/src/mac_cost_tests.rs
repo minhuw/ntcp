@@ -266,7 +266,7 @@ impl Fixture {
                 sequence: 1000 + u32::from(self.ordinal) * 100,
                 acknowledgment: 0,
                 flags: SYN,
-                window: 8192,
+                ae: false, window: 8192,
                 urgent_pointer: 0,
             },
             cookie,

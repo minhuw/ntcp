@@ -38,7 +38,7 @@ fn ack(a: &mut Connection, now: Instant, ack: Seq, sack: Option<(Seq, Seq)>) {
     }
     let n = wire::encode(ip(t), Header {
         source_port: t.local.port(), destination_port: t.remote.port(), sequence: a.receive.next().0,
-        acknowledgment: ack.0, flags: ACK, window: (65_535u32 >> a.peer_scale) as u16, urgent_pointer: 0,
+        acknowledgment: ack.0, flags: ACK, ae: false, window: (65_535u32 >> a.peer_scale) as u16, urgent_pointer: 0,
     }, &opts, &[], &mut out).unwrap();
     a.input(now, &wire::parse(ip(t), &out[..n]).unwrap()).unwrap();
 }

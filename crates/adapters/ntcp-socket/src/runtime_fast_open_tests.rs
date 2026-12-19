@@ -422,7 +422,7 @@ fn fast_open_completion_retry_permission_and_policy_scoping() {
     assert_eq!((o.execute(l, Op::SetListenerFastOpenEarlyDataPolicy(FastOpenEarlyDataPolicy::ApplicationProtected)).unwrap_err(), o.execute(u64::MAX, Op::SetListenerFastOpenEarlyDataPolicy(FastOpenEarlyDataPolicy::RequireCookie)).unwrap_err()), (EOPNOTSUPP, EBADF));
     (o.execute(l, Op::Bind(SocketAddr::new(lip.into(), 8080))).unwrap(), o.execute(l, Op::Listen(4)).unwrap(), set(&mut o, l, IPPROTO_TCP, TCP_FASTOPEN, 1), o.execute(l, Op::SetListenerFastOpenEarlyDataPolicy(FastOpenEarlyDataPolicy::ApplicationProtected)).unwrap());
     let (ip, mut buf) = (ntcp::IpMetadata { source: Ipv4Addr::new(10, 73, 0, 3).into(), destination: lip.into() }, [0; 2048]);
-    let n = wire::encode(ip, wire::Header { source_port: 40000, destination_port: 8080, sequence: 0, acknowledgment: 0, flags: wire::SYN, window: 10000, urgent_pointer: 0 }, &[], &[9; 1000], &mut buf).unwrap();
+    let n = wire::encode(ip, wire::Header { source_port: 40000, destination_port: 8080, sequence: 0, acknowledgment: 0, flags: wire::SYN, ae: false, window: 10000, urgent_pointer: 0 }, &[], &[9; 1000], &mut buf).unwrap();
     (o.input(0, ip, 0, &buf[..n]).unwrap(), assert_eq!(poll_seg(&mut o).2, 1001));
     for mode in 0..4 {
         let mut o = make();

@@ -697,6 +697,15 @@ impl DiscoveryState {
         self.known_matching(seq, size, header, candidate, true).map(|p| (p.start, p.end))
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn sent_records(&self) -> Vec<(u32, u32, u32, u16)> {
+        self.sent
+            .iter()
+            .flatten()
+            .map(|p| (p.start.0, p.end.0, p.size, p.header))
+            .collect()
+    }
+
     fn known(&self, seq: Seq, size: u32, header: u16, candidate: u32) -> Option<Sent> {
         self.known_matching(seq, size, header, candidate, false)
     }

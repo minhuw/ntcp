@@ -352,7 +352,7 @@ fn syncnt_maxseg_marks_and_time_wait_metadata() {
     }
 
     let enc = |ip: ntcp::IpMetadata, port: u16, seq: u32, ack: u32, flags: u8, data: &[u8]| {
-        let mut buf = vec![0; 128]; let n = ntcp::wire::encode(ip, ntcp::wire::Header { source_port: port, destination_port: 8080, sequence: seq, acknowledgment: ack, flags, window: 1024, urgent_pointer: 0 }, &[], data, &mut buf).unwrap(); buf.truncate(n); buf
+        let mut buf = vec![0; 128]; let n = ntcp::wire::encode(ip, ntcp::wire::Header { source_port: port, destination_port: 8080, sequence: seq, acknowledgment: ack, flags, ae: false, window: 1024, urgent_pointer: 0 }, &[], data, &mut buf).unwrap(); buf.truncate(n); buf
     };
     let out = |b: &mut Owner, now: u64| { let mut buf = [0; 128]; let tx = b.endpoint.poll_transmit(now, &mut buf, BUDGET).unwrap().packet.unwrap(); ntcp::wire::parse(tx.ip, &buf[..tx.len]).unwrap().header };
     let mut cfg = SocketConfig::new("test", Ipv4Addr::new(10, 73, 0, 3)).tcp;

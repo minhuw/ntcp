@@ -29,7 +29,7 @@ fn parse_ip(bytes: &[u8], sr: bool) -> Result<(IpMetadata, ntcp::Ipv4Options, u8
 fn tcp_pkt(v6: bool, opts: OutgoingIpv4Options) -> Vec<u8> {
     let mut b = vec![0; 200];
     let mut t = Transmit { connection: None, tx_timestamp: None, ip: ip(v6), len: 0, hop_limit: 64, dscp: 37, ecn: 3, flow_label: 0, ipv4_options: opts, mark: 0 };
-    t.len = ntcp::wire::encode(t.ip, ntcp::wire::Header { source_port: 1234, destination_port: 8080, sequence: 0x12345678, acknowledgment: 0, flags: ntcp::wire::SYN, window: 1024, urgent_pointer: 0 }, &[], &[], &mut b[hl(v6)..]).unwrap();
+    t.len = ntcp::wire::encode(t.ip, ntcp::wire::Header { source_port: 1234, destination_port: 8080, sequence: 0x12345678, acknowledgment: 0, flags: ntcp::wire::SYN, ae: false, window: 1024, urgent_pointer: 0 }, &[], &[], &mut b[hl(v6)..]).unwrap();
     let n = if v6 { ntcp_ip6::encode(&mut b, t) } else { ntcp_ip::encode(&mut b, t, 0) }.unwrap();
     b.truncate(n);
     b

@@ -1729,6 +1729,7 @@ impl Congestion {
         self.build_undo(flight, undo_marker.wrapping_add(0u32.wrapping_sub(flight)), undo_marker, from_rto, true, Vec::new())
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn build_undo_unboxed(
         &self,
         flight: u32,
@@ -1876,6 +1877,7 @@ impl Congestion {
     pub(crate) fn on_startup_sent(&mut self, end: Seq, paced: bool) { if let Some(h) = &mut self.hystart { h.sent(end, paced); } }
     pub(crate) fn has_hystart(&self) -> bool { self.hystart.is_some() }
     #[inline] pub(crate) fn is_cubic(&self) -> bool { self.cubic.is_some() }
+    #[cfg(any(test, feature = "test-support"))]
     #[inline] pub(crate) fn cubic_w_max(&self) -> Option<u32> { self.cubic.as_ref().map(Cubic::w_max) }
     #[inline] pub(crate) fn hystart_in_round_or_css(&self) -> bool { self.hystart.as_ref().is_some_and(HyStart::in_round_or_css) }
 

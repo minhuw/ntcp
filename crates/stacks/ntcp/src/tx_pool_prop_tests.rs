@@ -292,7 +292,7 @@ fn try_inject_rst(sender: &Side, sid: ConnectionId, dst: &mut Side, did: Connect
     let (Some(seq), Ok(st), Ok(t)) = (seq, dst.ep.state(did), sender.ep.tuple(sid)) else { return false };
     if matches!(st, State::Closed) { return false; }
     let ip = IpMetadata { source: t.local.ip(), destination: t.remote.ip() };
-    let hdr = wire::Header { source_port: t.local.port(), destination_port: t.remote.port(), sequence: seq, acknowledgment: 0, flags: wire::RST, window: 0, urgent_pointer: 0 };
+    let hdr = wire::Header { source_port: t.local.port(), destination_port: t.remote.port(), sequence: seq, acknowledgment: 0, flags: wire::RST, ae: false, window: 0, urgent_pointer: 0 };
     let mut seg = [0u8; 64];
     let n = wire::encode(ip, hdr, &[], &[], &mut seg).unwrap();
     dst.ep.input(now, ip, &seg[..n]).is_ok()

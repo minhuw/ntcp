@@ -95,7 +95,7 @@ fn deliver_scheduled(a: &mut Owner, b: &mut Owner, st: &Wire) {
 }
 fn input_unbound_ack(a: &mut Owner) {
     let (ip, mut tcp) = (ntcp::IpMetadata { source: "10.73.0.3".parse().unwrap(), destination: "10.73.0.2".parse().unwrap() }, [0; 64]);
-    let n = ntcp::wire::encode(ip, ntcp::wire::Header { source_port: 6550, destination_port: 6551, sequence: 1, acknowledgment: 1, flags: ntcp::wire::ACK, window: 100, urgent_pointer: 0 }, &[], &[], &mut tcp).unwrap();
+    let n = ntcp::wire::encode(ip, ntcp::wire::Header { source_port: 6550, destination_port: 6551, sequence: 1, acknowledgment: 1, flags: ntcp::wire::ACK, ae: false, window: 100, urgent_pointer: 0 }, &[], &[], &mut tcp).unwrap();
     a.input(a.now(), ip, 0, &tcp[..n]).unwrap();
 }
 fn sent_segments(st: &Wire) -> Vec<(u8, usize)> {
@@ -338,7 +338,7 @@ fn scheduled_refill_isolation_rx_retention_linger_gso_and_clock() {
     let (tup, peer) = (a.endpoint.tuple(held).unwrap(), connection(&b, srvs[0]));
     let (IpAddr::V4(src), IpAddr::V4(dst)) = (tup.remote.ip(), tup.local.ip()) else { panic!() };
     let opts: &[u8] = if tinfo(&a, held).timestamps_negotiated { &[1, 1, 8, 10, 0, 0, 0, 2, 0, 0, 0, 0] } else { &[] };
-    let gro = ipv4_tcp(src, dst, ntcp::wire::Header { source_port: tup.remote.port(), destination_port: tup.local.port(), sequence: b.endpoint.send_progress(peer).unwrap().next_write_sequence, acknowledgment: a.endpoint.send_progress(held).unwrap().unacknowledged_sequence, flags: ntcp::wire::ACK, window: 32000, urgent_pointer: 0 }, opts, &vec![0x51; 10037]);
+    let gro = ipv4_tcp(src, dst, ntcp::wire::Header { source_port: tup.remote.port(), destination_port: tup.local.port(), sequence: b.endpoint.send_progress(peer).unwrap().next_write_sequence, acknowledgment: a.endpoint.send_progress(held).unwrap().unacknowledged_sequence, flags: ntcp::wire::ACK, ae: false, window: 32000, urgent_pointer: 0 }, opts, &vec![0x51; 10037]);
     st.lock().unwrap().rx_segment_size = core::num::NonZeroU16::new(1000); ingress(&mut a, &st, &gro); assert_eq!(a.endpoint.readable_bytes(held), Ok(0));
     st.lock().unwrap().block_port = None; advance(&mut a, 1000); a.service_egress().unwrap(); rx_batch(&mut a);
     assert_eq!((tinfo(&a, held).received_mss, a.endpoint.peek_rx_timestamps(held, 10037).unwrap().unwrap().timestamps.software.unwrap().value, rd(&mut a, cs[0], 10037)), (1000, 123456, vec![0x51; 10037]));

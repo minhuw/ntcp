@@ -34,7 +34,7 @@ fn ethernet_padding_bounds_types_and_disabled_families() {
     for v6 in families() {
         let h = if v6 { IPV6_HEADER } else { IPV4_HEADER };
         let (mut ip, mut t) = ([0; 60], tx(v6, 0));
-        t.len = ntcp::wire::encode(t.ip, ntcp::wire::Header { source_port: 1234, destination_port: 8080, sequence: 1, acknowledgment: 2, flags: ntcp::wire::ACK, window: 1024, urgent_pointer: 0 }, &[], &[], &mut ip[h..]).unwrap();
+        t.len = ntcp::wire::encode(t.ip, ntcp::wire::Header { source_port: 1234, destination_port: 8080, sequence: 1, acknowledgment: 2, flags: ntcp::wire::ACK, ae: false, window: 1024, urgent_pointer: 0 }, &[], &[], &mut ip[h..]).unwrap();
         let len = encode_ip(&mut ip, t).unwrap();
         let (et, wrong, ip_end) = (if v6 { ETHERTYPE_IPV6 } else { ETHERTYPE_IPV4 }, if v6 { ETHERTYPE_IPV4 } else { ETHERTYPE_IPV6 }, 14 + len);
         let mut frame = [0xa5; 75];

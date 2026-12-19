@@ -31,7 +31,7 @@ fn rthdr(kind: u8, left: u8, last: u8, list: &[&str]) -> Vec<u8> {
 }
 fn tcp(dst: &str) -> Vec<u8> {
     let mut b = vec![0; 60];
-    let n = ntcp::wire::encode(ip_pair(SOURCE, dst), ntcp::wire::Header { source_port: 1234, destination_port: 8080, sequence: 0x89ab_cdef, acknowledgment: 0, flags: ntcp::wire::SYN, window: 1024, urgent_pointer: 0 }, &[], &[], &mut b).unwrap();
+    let n = ntcp::wire::encode(ip_pair(SOURCE, dst), ntcp::wire::Header { source_port: 1234, destination_port: 8080, sequence: 0x89ab_cdef, acknowledgment: 0, flags: ntcp::wire::SYN, ae: false, window: 1024, urgent_pointer: 0 }, &[], &[], &mut b).unwrap();
     b.truncate(n);
     b
 }

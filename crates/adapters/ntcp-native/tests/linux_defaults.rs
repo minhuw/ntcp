@@ -13,7 +13,23 @@ fn make_pair(configure: impl Fn(&mut NetworkConfig)) -> Pair {
 fn defaults_follow_linux_and_stay_configurable() {
     let mut cfg = NetworkConfig::new(IpAddr::from([10, 75, 0, 1]), 1500);
     let c = &cfg.tcp.connection;
-    assert!(c.sack && c.rack && c.tlp && c.adaptive_ack && c.timestamps && c.ecn && !c.ecn_initiate && c.prr && !c.prr_pacing && cfg.tcp.reuse_time_wait);
+    assert!(
+        c.sack
+            && c.rack
+            && c.tlp
+            && c.adaptive_ack
+            && c.timestamps
+            && c.ecn
+            && !c.ecn_initiate
+            && !c.accecn
+            && !c.abe
+            && c.frto
+            && c.dsack_undo
+            && c.ratelimited_increase
+            && c.prr
+            && !c.prr_pacing
+            && cfg.tcp.reuse_time_wait
+    );
     assert_eq!((c.initial_window, c.congestion_algorithm, c.rto_min_us, c.delayed_ack_us, c.time_wait_us), (ntcp::InitialWindow::Iw10, ntcp::CongestionAlgorithm::Cubic, 200_000, 200_000, 60_000_000));
     let sizes = |min, initial, max| ntcp::BufferSizes { min, initial, max };
     let b = cfg.tcp.buffers();

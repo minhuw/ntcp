@@ -54,7 +54,7 @@ mod tests {
         pkt[12..14].copy_from_slice(&[8, 0]);
         ntcp::wire::encode(
             ip,
-            ntcp::wire::Header { source_port: 1, destination_port: 2, sequence: 1, acknowledgment: 1, flags: ntcp::wire::ACK, window: 32000, urgent_pointer: 0 },
+            ntcp::wire::Header { source_port: 1, destination_port: 2, sequence: 1, acknowledgment: 1, flags: ntcp::wire::ACK, ae: false, window: 32000, urgent_pointer: 0 },
             &[], &vec![0x68; len], &mut pkt[34..],
         ).unwrap();
         ntcp_ip::encode(

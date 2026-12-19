@@ -238,7 +238,7 @@ fn fragmentation_opacity_and_srh() {
     assert!(sf.fragment_len(0, sh + 15).is_err() && Fragmenter::routed(sr_hdr, &segs, 17, 1, 65535 - 72).is_ok() && Fragmenter::routed(sr_hdr, &segs, 17, 1, 65535 - 71).is_err());
 
     let mut tcp = [0u8; 60];
-    let tlen = ntcp::wire::encode(sr_hdr.ip, ntcp::wire::Header { source_port: 1000, destination_port: 80, sequence: 7, acknowledgment: 9, flags: ntcp::wire::ACK, window: 512, urgent_pointer: 0 }, &[], b"routed tcp", &mut tcp).unwrap();
+    let tlen = ntcp::wire::encode(sr_hdr.ip, ntcp::wire::Header { source_port: 1000, destination_port: 80, sequence: 7, acknowledgment: 9, flags: ntcp::wire::ACK, ae: false, window: 512, urgent_pointer: 0 }, &[], b"routed tcp", &mut tcp).unwrap();
     let ttx = Transmit { connection: None, tx_timestamp: None, ip: sr_hdr.ip, len: tlen, hop_limit: 64, dscp: 10, ecn: 0, flow_label: 0, ipv4_options: Default::default(), mark: 0 };
     let (mut tp, mut shared, mut base, mut plain) = (vec![0; sh + tlen], vec![0; sh + 20], vec![0; 40 + tlen], vec![0; 40 + tlen]);
     tp[sh..].copy_from_slice(&tcp[..tlen]); shared[sh..].copy_from_slice(&tcp[..20]); base[40..].copy_from_slice(&tcp[..tlen]); plain[40..].copy_from_slice(&tcp[..tlen]);
@@ -484,6 +484,7 @@ fn rfc7112_tcp_fragmentation_keeps_full_tcp_header_in_first_fragment() {
                 sequence: 0x1020_3040,
                 acknowledgment: 0x5060_7080,
                 flags: ntcp::wire::ACK | ntcp::wire::PSH,
+                ae: false,
                 window: 32768,
                 urgent_pointer: 0,
             },

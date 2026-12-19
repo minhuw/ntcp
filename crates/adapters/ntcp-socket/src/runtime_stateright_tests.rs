@@ -317,6 +317,7 @@ impl SaturatedOwnerEnv {
                     sequence: seq,
                     acknowledgment: ack,
                     flags,
+                    ae: false,
                     window: 65535,
                     urgent_pointer: 0,
                 },

@@ -685,7 +685,7 @@ mod linux {
             ep.listen(SocketAddr::new(local.into(), 8080), 1).unwrap();
             for (src, dst) in [(bcast, local), (host, bcast), (host, local)] {
                 let (ip, mut pkt) = (IpMetadata { source: src.into(), destination: dst.into() }, [0; MTU]);
-                let tlen = ntcp::wire::encode(ip, ntcp::wire::Header { source_port: 40000, destination_port: 8080, sequence: 1, acknowledgment: 0, flags: ntcp::wire::SYN, window: 1024, urgent_pointer: 0 }, &[], &[], &mut pkt[IP_HEADER..]).unwrap();
+                let tlen = ntcp::wire::encode(ip, ntcp::wire::Header { source_port: 40000, destination_port: 8080, sequence: 1, acknowledgment: 0, flags: ntcp::wire::SYN, ae: false, window: 1024, urgent_pointer: 0 }, &[], &[], &mut pkt[IP_HEADER..]).unwrap();
                 let len = build_ipv4(&mut pkt, ip, tlen, 64, 0, 0).unwrap();
                 if dst == bcast { assert!(parse_ipv4_options(&pkt[..len], local, false, 0).is_none()); } else {
                     let (ip, tcp, opts) = parse_ipv4_options(&pkt[..len], local, false, 0).unwrap();

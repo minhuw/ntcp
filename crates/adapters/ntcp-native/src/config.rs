@@ -87,6 +87,11 @@ impl NetworkConfig {
         c.timestamps = true;
         c.ecn = true;
         c.ecn_initiate = false;
+        c.accecn = false;
+        c.abe = false;
+        c.frto = true;
+        c.dsack_undo = true;
+        c.ratelimited_increase = true;
         c.initial_window = ntcp::InitialWindow::Iw10;
         c.congestion_algorithm = ntcp::CongestionAlgorithm::Cubic;
         c.cubic_hystart = true;

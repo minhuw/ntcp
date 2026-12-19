@@ -21,12 +21,12 @@ fn destination_policy_active_passive_atomic_update_and_validation() {
         let (p, b) = transmit(&mut e, 0);
         assert_eq!((wire::parse(p.ip, &b).unwrap().options.mss, e.path_mtu_info(active).unwrap().unwrap().current_mtu), (Some(600), mtu));
         let (listener, ip, mut buf) = (e.listen(SocketAddr::new(local, 8080), 4).unwrap(), IpMetadata { source: other, destination: local }, [0; 128]);
-        let n = wire::encode(ip, wire::Header { source_port: 40001, destination_port: 8080, sequence: 100, acknowledgment: 0, flags: wire::SYN, window: 50000, urgent_pointer: 0 }, &[2, 4, 5, 180], &[], &mut buf).unwrap();
+        let n = wire::encode(ip, wire::Header { source_port: 40001, destination_port: 8080, sequence: 100, acknowledgment: 0, flags: wire::SYN, ae: false, window: 50000, urgent_pointer: 0 }, &[2, 4, 5, 180], &[], &mut buf).unwrap();
         e.input(1, ip, &buf[..n]).unwrap();
         let (p, b) = transmit(&mut e, 1);
         let synack = wire::parse(p.ip, &b).unwrap();
         assert_eq!(synack.options.mss, Some(900));
-        let n = wire::encode(ip, wire::Header { source_port: 40001, destination_port: 8080, sequence: 101, acknowledgment: synack.header.sequence.wrapping_add(1), flags: wire::ACK, window: 50000, urgent_pointer: 0 }, &[], &[], &mut buf).unwrap();
+        let n = wire::encode(ip, wire::Header { source_port: 40001, destination_port: 8080, sequence: 101, acknowledgment: synack.header.sequence.wrapping_add(1), flags: wire::ACK, ae: false, window: 50000, urgent_pointer: 0 }, &[], &[], &mut buf).unwrap();
         e.input(2, ip, &buf[..n]).unwrap();
         let accepted = e.accept(listener).unwrap();
         let info = e.path_mtu_info(accepted).unwrap().unwrap();

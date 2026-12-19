@@ -254,8 +254,12 @@ impl Endpoint {
         ip_header_len: u16,
     ) -> Option<(ConnectionId, Option<CorrelatedSegment>)> {
         let id = self.scoped_connection_id(tuple)?;
-        let payload = ip_packet_len.checked_sub(u32::from(ip_header_len))?;
-        let span = self.slot(id).ok()?.connection.quoted_span(sequence, payload);
+        ip_packet_len.checked_sub(u32::from(ip_header_len))?;
+        let span = self
+            .slot(id)
+            .ok()?
+            .connection
+            .quoted_span_for_packet(sequence, ip_packet_len, ip_header_len);
         Some((
             id,
             span.map(|(start, end)| CorrelatedSegment { start, end, ip_packet_len, ip_header_len }),

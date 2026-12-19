@@ -472,7 +472,7 @@ pub(crate) mod mock_abi {
                     sequence: 100,
                     acknowledgment: syn.sequence.wrapping_add(1),
                     flags: wire::SYN | wire::ACK,
-                    window: 65535,
+                    ae: false, window: 65535,
                     urgent_pointer: 0,
                 };
                 self.inject_peer(h, ts_opt, &[]);

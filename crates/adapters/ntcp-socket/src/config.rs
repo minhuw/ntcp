@@ -127,6 +127,11 @@ impl SocketConfig {
         c.timestamps = true;
         c.ecn = true;
         c.ecn_initiate = false;
+        c.accecn = false;
+        c.abe = false;
+        c.frto = true;
+        c.dsack_undo = true;
+        c.ratelimited_increase = true;
         c.initial_window = ntcp::InitialWindow::Iw10;
         c.congestion_algorithm = ntcp::CongestionAlgorithm::Cubic;
         c.cubic_hystart = true;
@@ -461,15 +466,22 @@ impl SocketConfig {
                 "tcp.adaptive_ack" => config.tcp.connection.adaptive_ack = parse_bool(value)?,
                 "tcp.delayed_ack_us" => config.tcp.connection.delayed_ack_us = number(value)?,
                 "tcp.ecn" => {
-                    let (ecn, initiate) = match value {
-                        "off" => (false, false),
-                        "passive" => (true, false),
-                        "active" => (true, true),
+                    let (ecn, initiate, accecn) = match value {
+                        "off" => (false, false, false),
+                        "passive" => (true, false, false),
+                        "active" => (true, true, false),
+                        "accecn" => (true, true, true),
+                        "accecn-passive" => (true, false, true),
                         _ => return Err(invalid()),
                     };
                     config.tcp.connection.ecn = ecn;
                     config.tcp.connection.ecn_initiate = initiate;
+                    config.tcp.connection.accecn = accecn;
                 }
+                "tcp.abe" => config.tcp.connection.abe = parse_bool(value)?,
+                "tcp.frto" => config.tcp.connection.frto = parse_bool(value)?,
+                "tcp.dsack_undo" => config.tcp.connection.dsack_undo = parse_bool(value)?,
+                "tcp.ratelimited_increase" => config.tcp.connection.ratelimited_increase = parse_bool(value)?,
                 "tcp.rto_min_us" => config.tcp.connection.rto_min_us = number(value)?,
                 "tcp.time_wait_us" => config.tcp.connection.time_wait_us = number(value)?,
                 "tcp.reuse_time_wait" => config.tcp.reuse_time_wait = parse_bool(value)?,

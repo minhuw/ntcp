@@ -150,7 +150,7 @@ fn native_ipv6_core_icmp_sockaddr_freebind_and_srh() {
     let (s1, s2, peer): (Ipv6Addr, Ipv6Addr, Ipv6Addr) = ("2001:db8:5::1".parse().unwrap(), "2001:db8:6::1".parse().unwrap(), "2001:db8::2".parse().unwrap());
     let (mut a, sa) = owner_at("2001:db8::1".parse().unwrap(), false, 0, vec![crate::SegmentRoute { destination: "2001:db8::2/128".parse().unwrap(), segments: vec![s1, s2] }], true);
     let (mut b, sb) = owner_at(peer.into(), false, 0, Vec::new(), true);
-    a.input_ip_metadata(&ipv6_tcp(peer, "2001:db8::1".parse().unwrap(), ntcp::wire::Header { source_port: 40000, destination_port: 9, sequence: 1, acknowledgment: 0, flags: ntcp::wire::SYN, window: 1024, urgent_pointer: 0 }, &[], &[]), Default::default(), None);
+    a.input_ip_metadata(&ipv6_tcp(peer, "2001:db8::1".parse().unwrap(), ntcp::wire::Header { source_port: 40000, destination_port: 9, sequence: 1, acknowledgment: 0, flags: ntcp::wire::SYN, ae: false, window: 1024, urgent_pointer: 0 }, &[], &[]), Default::default(), None);
     a.service_egress().unwrap();
     let rst = sa.lock().unwrap().sent.pop_front().unwrap(); assert_eq!((rst[20], &rst[38..54], rst[57]), (43, &s1.octets()[..], 2));
     let (l, c) = (listen_at(&mut b, "[::]:8080".parse().unwrap(), None), new(&mut a));

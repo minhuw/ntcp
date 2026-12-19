@@ -402,7 +402,7 @@ fn ipv6_recvtclass_and_recvpktinfo_recvmsg_cmsgs_and_abi() {
             ntcp::wire::Header {
                 source_port: 8080, destination_port: sport, sequence: server_iss,
                 acknowledgment: client_iss.wrapping_add(1), flags: ntcp::wire::SYN | ntcp::wire::ACK,
-                window: 65535, urgent_pointer: 0,
+                ae: false, window: 65535, urgent_pointer: 0,
             },
             &[],
         );
@@ -414,7 +414,7 @@ fn ipv6_recvtclass_and_recvpktinfo_recvmsg_cmsgs_and_abi() {
             ntcp::wire::Header {
                 source_port: 8080, destination_port: sport, sequence: server_iss.wrapping_add(1),
                 acknowledgment: client_iss.wrapping_add(1), flags: ntcp::wire::ACK | ntcp::wire::PSH,
-                window: 65535, urgent_pointer: 0,
+                ae: false, window: 65535, urgent_pointer: 0,
             },
             b"hello-world",
         );
@@ -481,7 +481,7 @@ fn ipv6_recvtclass_and_recvpktinfo_recvmsg_cmsgs_and_abi() {
             ntcp::wire::Header {
                 source_port: 8080, destination_port: sport, sequence: server_iss.wrapping_add(12),
                 acknowledgment: client_iss.wrapping_add(1), flags: ntcp::wire::ACK | ntcp::wire::PSH,
-                window: 65535, urgent_pointer: 0,
+                ae: false, window: 65535, urgent_pointer: 0,
             },
             b"!",
         );
@@ -519,7 +519,7 @@ fn ipv6_recvtclass_and_recvpktinfo_recvmsg_cmsgs_and_abi() {
             ntcp::wire::Header {
                 source_port: 8080, destination_port: sport, sequence: server_iss.wrapping_add(13),
                 acknowledgment: client_iss.wrapping_add(1), flags: ntcp::wire::ACK | ntcp::wire::PSH,
-                window: 65535, urgent_pointer: 0,
+                ae: false, window: 65535, urgent_pointer: 0,
             },
             b"z",
         );
@@ -614,6 +614,7 @@ fn ipv6_pktinfo_reports_ingress_ifindex_under_asymmetric_multi_interface_routing
             sequence: 1,
             acknowledgment: 1,
             flags: ntcp::wire::ACK,
+            ae: false,
             window: 65535,
             urgent_pointer: 0,
         },
@@ -636,6 +637,7 @@ fn ipv6_pktinfo_reports_ingress_ifindex_under_asymmetric_multi_interface_routing
             sequence: 0x7fff_0000,
             acknowledgment: 0x7fff_0000,
             flags: ntcp::wire::ACK,
+            ae: false,
             window: 65535,
             urgent_pointer: 0,
         },
@@ -876,6 +878,7 @@ fn ipv6_recvmsg_emits_no_pktinfo_before_first_accepted_packet() {
                 sequence: 9000,
                 acknowledgment: syn_seg.header.sequence.wrapping_add(1),
                 flags: ntcp::wire::SYN | ntcp::wire::ACK,
+                ae: false,
                 window: 65535,
                 urgent_pointer: 0,
             },
@@ -897,6 +900,7 @@ fn ipv6_recvmsg_emits_no_pktinfo_before_first_accepted_packet() {
                 sequence: 9000,
                 acknowledgment: syn_seg.header.sequence.wrapping_add(1),
                 flags: ntcp::wire::SYN | ntcp::wire::ACK,
+                ae: false,
                 window: 65535,
                 urgent_pointer: 0,
             },
@@ -1316,6 +1320,7 @@ fn listener_dscp_inheritance_retries_after_four_pinned_managed_paths_capacity() 
                         sequence: seq,
                         acknowledgment: ack,
                         flags,
+                        ae: false,
                         window: 65535,
                         urgent_pointer: 0,
                     },
@@ -1617,6 +1622,7 @@ impl FourPathPressureEnv {
                     sequence: seq,
                     acknowledgment: ack,
                     flags,
+                    ae: false,
                     window: 65535,
                     urgent_pointer: 0,
                 },

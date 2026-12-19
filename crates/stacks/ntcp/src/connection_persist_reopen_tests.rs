@@ -12,7 +12,7 @@ fn persist_sender(iss: u32, scale: u64, nagle: bool) -> Connection {
     };
     let mut a = Connection::active(tuple(), cfg, iss, 0).unwrap(); packet(&mut a, 0);
     let (meta, mut bytes) = (ip(reverse(tuple())), [0; 28]);
-    let n = wire::encode(meta, Header { source_port: tuple().remote.port(), destination_port: tuple().local.port(), sequence: 900, acknowledgment: iss.wrapping_add(1), flags: SYN | ACK, window: 0, urgent_pointer: 0 }, &[2, 4, 3, 232, 1, 1, 4, 2], &[], &mut bytes).unwrap();
+    let n = wire::encode(meta, Header { source_port: tuple().remote.port(), destination_port: tuple().local.port(), sequence: 900, acknowledgment: iss.wrapping_add(1), flags: SYN | ACK, ae: false, window: 0, urgent_pointer: 0 }, &[2, 4, 3, 232, 1, 1, 4, 2], &[], &mut bytes).unwrap();
     a.input(10_000 * scale, &wire::parse(meta, &bytes[..n]).unwrap()).unwrap(); packet(&mut a, 10_000 * scale);
     assert!(!a.timestamps && !a.scaling && a.mss == 1000 && a.congestion.cwnd() == 10_000);
     a.write(&[0x55; 1000]).unwrap(); assert_eq!(a.loss_timer, Some((LossTimer::Zwp, 210_000 * scale))); a

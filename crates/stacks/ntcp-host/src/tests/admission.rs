@@ -10,7 +10,7 @@ impl PathProvider for Counting<'_> {
 }
 fn syn(ip: IpMetadata, port: u16) -> Vec<u8> {
     let mut tcp = vec![0; 20];
-    let n = ntcp::wire::encode(ip, ntcp::wire::Header { source_port: port, destination_port: 8080, sequence: 1, acknowledgment: 0, flags: ntcp::wire::SYN, window: 1024, urgent_pointer: 0 }, &[], &[], &mut tcp).unwrap();
+    let n = ntcp::wire::encode(ip, ntcp::wire::Header { source_port: port, destination_port: 8080, sequence: 1, acknowledgment: 0, flags: ntcp::wire::SYN, ae: false, window: 1024, urgent_pointer: 0 }, &[], &[], &mut tcp).unwrap();
     tcp.truncate(n); tcp
 }
 fn raw_v4(ip: IpMetadata, tcp: &[u8]) -> Vec<u8> {

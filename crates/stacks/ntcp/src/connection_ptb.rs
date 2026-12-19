@@ -43,14 +43,67 @@ impl Connection {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn quoted_span(&self, sequence: u32, ip_payload: u32) -> Option<(u32, u32)> {
+        self.quoted_span_for_packet(
+            sequence,
+            ip_payload.saturating_add(u32::from(self.ip_header_len)),
+            self.ip_header_len,
+        )
+    }
+
+    pub(crate) fn quoted_span_for_packet(
+        &self,
+        sequence: u32,
+        ip_packet_len: u32,
+        ip_header_len: u16,
+    ) -> Option<(u32, u32)> {
+        self.quoted_span_for_packet_with_candidate(sequence, ip_packet_len, ip_header_len, None)
+    }
+
+    pub(crate) fn quoted_span_for_packet_with_candidate(
+        &self,
+        sequence: u32,
+        ip_packet_len: u32,
+        ip_header_len: u16,
+        candidate: Option<u32>,
+    ) -> Option<(u32, u32)> {
         let ignored = matches!(self.state, State::Closed | State::TimeWait)
             || self.state == State::SynSent && self.flight() == 0;
         if !ignored && !self.quote_in_window(Seq(sequence)) {
             return None;
         }
-        let header = 20 + if self.timestamps { 12 } else { 0 };
-        Some((sequence, sequence.wrapping_add(ip_payload.saturating_sub(header))))
+        // Only allow RFC 1191 legacy IPv4 +header length matching when the PTB
+        // explicitly reported a zero next-hop MTU; otherwise require exact IP length.
+        let pmtud_candidate = candidate.unwrap_or(u32::MAX);
+        if !ignored
+            && let Some((start, end)) = self.cold.pmtud.as_ref().and_then(|p| {
+                p.quoted_span(Seq(sequence), ip_packet_len, ip_header_len, pmtud_candidate)
+            })
+        {
+            return Some((start.0, end.0));
+        }
+        let ip_payload = ip_packet_len.saturating_sub(u32::from(ip_header_len));
+        let min_header = 20 + if self.timestamps { 12 } else { 0 };
+        let seq = Seq(sequence);
+        let tcp_hdr = if !ignored {
+            self.rack
+                .original_tcp_hdr_len(seq)
+                .map(u32::from)
+                .filter(|&hdr| (min_header..=60).contains(&hdr) && hdr.is_multiple_of(4))
+                .unwrap_or(min_header)
+        } else {
+            min_header
+        };
+        let payload_len = ip_payload.saturating_sub(tcp_hdr);
+        let end = seq.wrapping_add(payload_len);
+        let fin = u32::from(
+            !ignored
+                && payload_len != 0
+                && self.cold.fin_sequence == Some(end)
+                && !self.cold.fin_standalone,
+        );
+        Some((sequence, end.wrapping_add(fin).0))
     }
 
     pub(crate) fn delivered_sent_at(&self) -> Option<Instant> {

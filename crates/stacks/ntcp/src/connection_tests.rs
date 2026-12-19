@@ -406,7 +406,7 @@ fn no_tx(c: &mut Connection, now: Instant) { assert_eq!(c.transmit(now, &mut [0;
 fn small_tx(c: &mut Connection, now: Instant, n: usize) { assert_eq!(c.transmit(now, &mut vec![0; n]), Err(Error::OutputTooSmall)); }
 fn retries_at(c: &Connection, seq: Seq) -> u32 { c.rack.original_retry_span(seq, c.snd_nxt).unwrap().successful_retries }
 fn read_eq(c: &mut Connection, expected: &[u8]) { let mut out = vec![0; expected.len().max(1)]; assert_eq!(c.read(&mut out), Ok(expected.len())); assert_eq!(&out[..expected.len()], expected); }
-fn hdr_b(seq: u32, ack: u32, flags: u8, window: u16) -> Header { Header { source_port: 2000, destination_port: 1000, sequence: seq, acknowledgment: ack, flags, window, urgent_pointer: 0 } }
+fn hdr_b(seq: u32, ack: u32, flags: u8, window: u16) -> Header { Header { source_port: 2000, destination_port: 1000, sequence: seq, acknowledgment: ack, flags, ae: false, window, urgent_pointer: 0 } }
 fn raw_in(to: &mut Connection, now: Instant, h: Header, opts: &[u8], data: &[u8]) { let (m, mut buf) = (ip(reverse(to.tuple())), vec![0; 64 + data.len()]); let n = wire::encode(m, h, opts, data, &mut buf).unwrap(); to.input(now, &wire::parse(m, &buf[..n]).unwrap()).unwrap(); }
 fn pair_cfg(a_cfg: ConnectionConfig, b_cfg: ConnectionConfig, iss: u32, t1: u64, t2: u64) -> (Connection, Connection) {
     let mut a = Connection::active(tuple(), a_cfg, iss, 0).unwrap(); let syn = packet(&mut a, 0);
@@ -1639,7 +1639,7 @@ fn iw10_transmit_idle_restart_and_data_rto() {
 
 fn inject(to: &mut Connection, now: Instant, seq: Seq, ack: Seq, flags: u8, window: u16, payload: &[u8]) {
     let (m, mut b) = (ip(reverse(to.tuple())), vec![0; 20 + payload.len()]);
-    let n = wire::encode(m, Header { source_port: to.tuple.remote.port(), destination_port: to.tuple.local.port(), sequence: seq.0, acknowledgment: ack.0, flags, window, urgent_pointer: 0 }, &[], payload, &mut b).unwrap();
+    let n = wire::encode(m, Header { source_port: to.tuple.remote.port(), destination_port: to.tuple.local.port(), sequence: seq.0, acknowledgment: ack.0, flags, ae: false, window, urgent_pointer: 0 }, &[], payload, &mut b).unwrap();
     to.input(now, &wire::parse(m, &b[..n]).unwrap()).unwrap();
 }
 
@@ -1648,7 +1648,7 @@ fn inject_sack(to: &mut Connection, now: Instant, seq: Seq, ack: Seq, flags: u8,
     let mut opts = vec![];
     if to.timestamps { opts.extend_from_slice(&[1, 1, 8, 10]); opts.extend_from_slice(&((now / 1_000) as u32).to_be_bytes()); opts.extend_from_slice(&to.ts_recent.to_be_bytes()); }
     if !blocks.is_empty() { opts.extend_from_slice(&[1, 1, 5, (2 + 8 * blocks.len()) as u8]); for &(l, r) in blocks { opts.extend_from_slice(&l.to_be_bytes()); opts.extend_from_slice(&r.to_be_bytes()); } }
-    raw_in(to, now, Header { source_port: to.tuple.remote.port(), destination_port: to.tuple.local.port(), sequence: seq.0, acknowledgment: ack.0, flags, window, urgent_pointer: 0 }, &opts, payload);
+    raw_in(to, now, Header { source_port: to.tuple.remote.port(), destination_port: to.tuple.local.port(), sequence: seq.0, acknowledgment: ack.0, flags, ae: false, window, urgent_pointer: 0 }, &opts, payload);
 }
 
 fn rack_flight(iss: u32) -> Connection {
@@ -2894,7 +2894,7 @@ fn sack_negotiation_directional_and_disabled_layout() {
                     let (perm, next, m) = (r.sack_send, r.receive.next(), ip(reverse(r.tuple())));
                     let mut opts = vec![1; 4]; if ts { opts.extend_from_slice(&[1, 1, 8, 10, 0, 0, 0, 0]); opts.extend_from_slice(&r.ts_recent.to_be_bytes()); }
                     let mut buf = [0; 128];
-                    let len = wire::encode(m, Header { source_port: r.tuple.remote.port(), destination_port: r.tuple.local.port(), sequence: s_u(next, 10), acknowledgment: r.snd_una.0, flags: ACK, window: 1024, urgent_pointer: 0 }, &opts, b"ooo", &mut buf).unwrap();
+                    let len = wire::encode(m, Header { source_port: r.tuple.remote.port(), destination_port: r.tuple.local.port(), sequence: s_u(next, 10), acknowledgment: r.snd_una.0, flags: ACK, ae: false, window: 1024, urgent_pointer: 0 }, &opts, b"ooo", &mut buf).unwrap();
                     buf[20..24].copy_from_slice(&[4, 2, 1, 1]); buf[16..18].fill(0);
                     let c = wire::checksum(m, &buf[..len]).unwrap(); buf[16..18].copy_from_slice(&c.to_be_bytes());
                     let inj = wire::parse(m, &buf[..len]).unwrap(); assert!(inj.options.sack_permitted && inj.header.flags & SYN == 0);
@@ -2910,7 +2910,7 @@ fn sack_negotiation_directional_and_disabled_layout() {
 #[test]
 fn sack_passive_budget_disabled_and_simultaneous_open() {
     let (m, mut buf) = (ip(tuple()), [0; 64]);
-    let len = wire::encode(m, Header { source_port: 1000, destination_port: 2000, sequence: 100, acknowledgment: 0, flags: SYN, window: 1024, urgent_pointer: 0 }, &[2, 4, 0, 128, 1, 1, 4, 2], &[], &mut buf).unwrap();
+    let len = wire::encode(m, Header { source_port: 1000, destination_port: 2000, sequence: 100, acknowledgment: 0, flags: SYN, ae: false, window: 1024, urgent_pointer: 0 }, &[2, 4, 0, 128, 1, 1, 4, 2], &[], &mut buf).unwrap();
     let syn = wire::parse(m, &buf[..len]).unwrap();
     let mut b = Connection::passive(reverse(tuple()), ConnectionConfig { sack: true, ..config(1024, 128) }, 900, 10, &syn).unwrap();
     let reply = packet(&mut b, 20); assert_eq!(&reply[20..], &[2, 4, 0, 128, 1, 1, 4, 2]);
@@ -4834,7 +4834,7 @@ fn window_scaling_is_negotiated_but_syn_windows_are_unscaled() {
 //# possibility of false connections).
 fn syn_text_is_retained_but_not_readable_before_establishment() {
     let (m, mut buf) = (ip(tuple()), [0; 64]);
-    let sz = wire::encode(m, Header { source_port: 1000, destination_port: 2000, sequence: u32::MAX - 1, acknowledgment: 0, flags: SYN | URG | PSH, window: 64, urgent_pointer: 4 }, &[], b"abc", &mut buf).unwrap();
+    let sz = wire::encode(m, Header { source_port: 1000, destination_port: 2000, sequence: u32::MAX - 1, acknowledgment: 0, flags: SYN | URG | PSH, ae: false, window: 64, urgent_pointer: 4 }, &[], b"abc", &mut buf).unwrap();
     let syn = wire::parse(m, &buf[..sz]).unwrap();
     let mut unc = Connection::passive(reverse(tuple()), config(64, 8), 900, 0, &syn).unwrap(); unc.abort();
     assert_eq!((unc.receive.readable(), unc.terminal_readable_bytes(), unc.peek_terminal(&mut [0; 8]), unc.read_terminal(&mut [0; 8]), unc.receive_used), (0, 0, Ok(0), Ok(0), 0));
@@ -4854,7 +4854,7 @@ fn receive_credit_readable_bytes_peek_and_terminal_drain() {
     inject(&mut b, 60, next, ack, ACK, 4, b"X"); assert_eq!(b.receive.readable(), 0);
     packet(&mut b, 70); inject(&mut b, 80, next, ack, ACK, 4, b"X"); assert_eq!(b.receive.readable(), 1);
     let (m, mut buf) = (ip(tuple()), [0; 64]);
-    let n = wire::encode(m, Header { source_port: 1000, destination_port: 2000, sequence: 100, acknowledgment: 0, flags: SYN | URG, window: 64, urgent_pointer: 4 }, &[], b"abc", &mut buf).unwrap();
+    let n = wire::encode(m, Header { source_port: 1000, destination_port: 2000, sequence: 100, acknowledgment: 0, flags: SYN | URG, ae: false, window: 64, urgent_pointer: 4 }, &[], b"abc", &mut buf).unwrap();
     let mut b = Connection::passive(reverse(tuple()), config(64, 8), 900, 0, &wire::parse(m, &buf[..n]).unwrap()).unwrap();
     assert_eq!(b.readable_bytes(), 0); packet(&mut b, 10); inject(&mut b, 20, Seq(104), Seq(901), ACK, 64, b"");
     assert_eq!((b.readable_bytes(), b.read(&mut [0; 1]), b.readable_bytes()), (3, Ok(1), 2)); b.abort(); assert_eq!(b.readable_bytes(), 0);
@@ -4890,7 +4890,7 @@ fn zero_window_still_processes_reset_and_urgent_controls_with_text() {
     let (mut a, mut b) = pair(config(4, 4), 100);
     a.write(b"abcd").unwrap(); deliver(&mut a, &mut b, 40); deliver(&mut b, &mut a, 50); assert_eq!(b.receive_window(), 0);
     let (bs, ba) = (b.receive.next().0, b.snd_nxt.0);
-    raw_in(&mut b, 60, Header { source_port: 1000, destination_port: 2000, sequence: bs, acknowledgment: ba, flags: ACK | URG, window: 4, urgent_pointer: 1 }, &[], b"x");
+    raw_in(&mut b, 60, Header { source_port: 1000, destination_port: 2000, sequence: bs, acknowledgment: ba, flags: ACK | URG, ae: false, window: 4, urgent_pointer: 1 }, &[], b"x");
     assert_eq!((b.receive.readable(), b.take_events().urgent, b.urgent_remaining()), (4, Some(5), 5));
     let (next, ack) = (b.receive.next(), s_add(b.snd_nxt, 999)); inject(&mut b, 70, next, ack, RST | ACK, 4, b"ignored");
     assert_eq!(b.close_reason(), Some(CloseReason::Reset));
@@ -5088,7 +5088,7 @@ fn invalid_configuration_and_unscaled_peer_defaults() {
     assert!(Connection::active(tuple(), config(64, 65495), 100, 0).is_ok());
     assert!(matches!(Connection::active(tuple(), config(64, 65496), 100, 0), Err(Error::InvalidArgument)));
     assert!(matches!(Connection::active(tuple(), cfg_with(64, 8, |c| c.delayed_ack_us = 500_000), 100, 0), Err(Error::InvalidArgument)));
-    let syn = Segment { header: Header { source_port: 1000, destination_port: 2000, sequence: 100, acknowledgment: 0, flags: SYN, window: 65535, urgent_pointer: 0 }, options: wire::Options::default(), raw_options: &[], payload: &[] };
+    let syn = Segment { header: Header { source_port: 1000, destination_port: 2000, sequence: 100, acknowledgment: 0, flags: SYN, ae: false, window: 65535, urgent_pointer: 0 }, options: wire::Options::default(), raw_options: &[], payload: &[] };
     let mut b = Connection::passive(reverse(tuple()), ConnectionConfig::default(), 900, 0, &syn).unwrap();
     assert_eq!((b.mss, b.scaling, tx(&mut b, 10).o.window_scale), (536, false, None));
     let v6 = Tuple { local: "[2001:db8::1]:1000".parse().unwrap(), remote: "[2001:db8::2]:2000".parse().unwrap() };
@@ -5141,7 +5141,7 @@ fn read_credit_unscaled_scaled_and_coalesced_window_updates() {
     assert!(ConnectionConfig::default().coalesce_read_window_updates);
     let feed = |b: &mut Connection, t, n, v| { let (nx, ak) = (b.receive.next(), b.snd_una); inject(b, t, nx, ak, ACK, 20000, &vec![v; n]); };
     let mut raw = [0; 64];
-    let n = wire::encode(ip(tuple()), Header { source_port: 1000, destination_port: 2000, sequence: 0, acknowledgment: 0, flags: SYN, window: 20000, urgent_pointer: 0 }, &[2, 4, 3, 232], b"", &mut raw).unwrap();
+    let n = wire::encode(ip(tuple()), Header { source_port: 1000, destination_port: 2000, sequence: 0, acknowledgment: 0, flags: SYN, ae: false, window: 20000, urgent_pointer: 0 }, &[2, 4, 3, 232], b"", &mut raw).unwrap();
     let mut b = Connection::passive(reverse(tuple()), ConnectionConfig { delayed_ack_us: 0, ..config(8 << 20, 1460) }, 900, 0, &seg_a(&raw[..n])).unwrap();
     packet(&mut b, 10); let ak = b.snd_nxt; inject(&mut b, 20, Seq(1), ak, ACK, 20000, b"");
     assert_eq!((b.scaling, b.window_threshold()), (false, 1000));
@@ -5206,7 +5206,7 @@ fn read_credit_unscaled_scaled_and_coalesced_window_updates() {
     for iss in [100, u32::MAX - 32] {
         for coalesce in [false, true] {
             let cfg = ConnectionConfig { delayed_ack_us: 0, coalesce_read_window_updates: coalesce, ..config(262144, 40000) };
-            let n = wire::encode(ip(tuple()), Header { source_port: 1000, destination_port: 2000, sequence: iss, acknowledgment: 0, flags: SYN, window: u16::MAX, urgent_pointer: 0 }, &[2, 4, 156, 64], b"", &mut raw).unwrap();
+            let n = wire::encode(ip(tuple()), Header { source_port: 1000, destination_port: 2000, sequence: iss, acknowledgment: 0, flags: SYN, ae: false, window: u16::MAX, urgent_pointer: 0 }, &[2, 4, 156, 64], b"", &mut raw).unwrap();
             let mut b = Connection::passive(reverse(tuple()), cfg, 900, 0, &seg_a(&raw[..n])).unwrap();
             let sa = tx(&mut b, 10); assert_eq!((sa.o.window_scale, sa.h.window), (None, u16::MAX));
             let ak = b.snd_nxt; inject(&mut b, 20, Seq(iss).wrapping_add(1), ak, ACK, u16::MAX, b"");
@@ -5523,7 +5523,7 @@ fn abort_with_ack_is_scoped_and_byte_exact() {
                 let mut opts = Vec::new();
                 if ts { opts.extend_from_slice(&[1, 1, 8, 10]); opts.extend_from_slice(&1u32.to_be_bytes()); opts.extend_from_slice(&(if wa { u32::MAX } else { 0 }).to_be_bytes()); }
                 let mut exp = vec![0; sz];
-                let h = Header { source_port: c.tuple.local.port(), destination_port: c.tuple.remote.port(), sequence: seq.0, acknowledgment: ack.0, flags: RST | if wa { ACK } else { 0 }, window, urgent_pointer: 0 };
+                let h = Header { source_port: c.tuple.local.port(), destination_port: c.tuple.remote.port(), sequence: seq.0, acknowledgment: ack.0, flags: RST | if wa { ACK } else { 0 }, ae: false, window, urgent_pointer: 0 };
                 assert_eq!((wire::encode(ip(c.tuple()), h, &opts, &[], &mut exp).unwrap(), &raw, c.transmit(3_000, &mut [])), (sz, &exp, Ok(None)));
             }
         }
@@ -6094,7 +6094,7 @@ fn rfc5961_rst_challenge_preserves_pending_handshake_output() {
                 let (mut a, _) = pair(ConnectionConfig { timestamps: true, ..config(64, 8) }, 100);
                 (a.ts_recent, a.ts_latest, a.ecn_echo, a.ecn_cwr_pending) = (100, 100, true, true); a.write(b"queued").unwrap();
                 let (nx, high, bef) = (a.receive.next(), a.snd_nxt, (a.ts_recent, a.ts_latest, a.ts_recent_at, a.last_received, a.snd_wnd, a.rcv_up));
-                let seg = Segment { header: Header { source_port: 2000, destination_port: 1000, sequence: s_u(nx, off), acknowledgment: high.0, flags: ctl | ACK | FIN | URG | CWR, window: 0, urgent_pointer: 9 }, options: wire::Options { timestamps: ts, ..wire::Options::default() }, raw_options: &[], payload: b"rejected" };
+                let seg = Segment { header: Header { source_port: 2000, destination_port: 1000, sequence: s_u(nx, off), acknowledgment: high.0, flags: ctl | ACK | FIN | URG | CWR, ae: false, window: 0, urgent_pointer: 9 }, options: wire::Options { timestamps: ts, ..wire::Options::default() }, raw_options: &[], payload: b"rejected" };
                 a.input_with_traffic_class(1000, 3, &seg).unwrap();
                 let exp = ctl == SYN || (ctl == RST && off == 1);
                 assert_eq!(((a.ts_recent, a.ts_latest, a.ts_recent_at, a.last_received, a.snd_wnd, a.rcv_up), a.accepted_metadata, a.receive.next(), a.challenge_ack_pending), (bef, false, nx, exp));
@@ -7500,7 +7500,7 @@ fn timestamp_input(c: &mut Connection, now: u64, sequence: Seq, acknowledgment: 
     let mut o = [1, 1, 8, 10, 0, 0, 0, 0, 0, 0, 0, 0];
     if let Some((v, e)) = ts { o[4..8].copy_from_slice(&v.to_be_bytes()); o[8..].copy_from_slice(&e.to_be_bytes()); }
     let (mut b, m) = (vec![0; 32 + payload.len()], ip(reverse(c.tuple)));
-    let n = wire::encode(m, Header { source_port: c.tuple.remote.port(), destination_port: c.tuple.local.port(), sequence: sequence.0, acknowledgment: acknowledgment.0, flags, window: 1024, urgent_pointer: 0 }, if ts.is_some() { &o } else { &[] }, payload, &mut b).unwrap();
+    let n = wire::encode(m, Header { source_port: c.tuple.remote.port(), destination_port: c.tuple.local.port(), sequence: sequence.0, acknowledgment: acknowledgment.0, flags, ae: false, window: 1024, urgent_pointer: 0 }, if ts.is_some() { &o } else { &[] }, payload, &mut b).unwrap();
     c.input(now, &wire::parse(m, &b[..n]).unwrap()).unwrap();
 }
 
@@ -8418,7 +8418,7 @@ fn active_fin_and_abort_with_ack_carry_fresh_tsval() {
                     sequence: 1000,
                     acknowledgment: 0,
                     flags: SYN,
-                    window: 20_000,
+                    ae: false, window: 20_000,
                     urgent_pointer: 0,
                 },
                 wire::Options { mss: Some(1000), sack_permitted: true, timestamps: Some((100, 0)), ..Default::default() },
@@ -8439,7 +8439,7 @@ fn active_fin_and_abort_with_ack_carry_fresh_tsval() {
                     sequence: 1001,
                     acknowledgment: iss.wrapping_add(1),
                     flags: ACK,
-                    window: 20_000,
+                    ae: false, window: 20_000,
                     urgent_pointer: 0,
                 },
                 wire::Options { timestamps: Some((200, offset)), ..Default::default() },
@@ -8483,7 +8483,7 @@ fn active_fin_and_abort_with_ack_carry_fresh_tsval() {
                     sequence: 1001,
                     acknowledgment: iss.wrapping_add(1),
                     flags: ACK,
-                    window: 20_000,
+                    ae: false, window: 20_000,
                     urgent_pointer: 0,
                 },
                 wire::Options { timestamps: Some((201, offset)), ..Default::default() },
@@ -8533,7 +8533,7 @@ fn active_fin_and_abort_with_ack_carry_fresh_tsval() {
 
             let syn_raw = build_seg(
                 peer_ip,
-                wire::Header { source_port: cli.port(), destination_port: srv.port(), sequence: 5000, acknowledgment: 0, flags: SYN, window: 20_000, urgent_pointer: 0 },
+                wire::Header { source_port: cli.port(), destination_port: srv.port(), sequence: 5000, acknowledgment: 0, flags: SYN, ae: false, window: 20_000, urgent_pointer: 0 },
                 wire::Options { mss: Some(1000), sack_permitted: true, timestamps: Some((100, 0)), ..Default::default() },
                 &[],
             );
@@ -8546,7 +8546,7 @@ fn active_fin_and_abort_with_ack_carry_fresh_tsval() {
 
             let ack_raw = build_seg(
                 peer_ip,
-                wire::Header { source_port: cli.port(), destination_port: srv.port(), sequence: 5001, acknowledgment: srv_iss.wrapping_add(1), flags: ACK, window: 20_000, urgent_pointer: 0 },
+                wire::Header { source_port: cli.port(), destination_port: srv.port(), sequence: 5001, acknowledgment: srv_iss.wrapping_add(1), flags: ACK, ae: false, window: 20_000, urgent_pointer: 0 },
                 wire::Options { timestamps: Some((200, base_ts)), ..Default::default() },
                 &[],
             );
@@ -8557,7 +8557,7 @@ fn active_fin_and_abort_with_ack_carry_fresh_tsval() {
             if unread_abort {
                 let data_raw = build_seg(
                     peer_ip,
-                    wire::Header { source_port: cli.port(), destination_port: srv.port(), sequence: 5001, acknowledgment: srv_iss.wrapping_add(1), flags: ACK, window: 20_000, urgent_pointer: 0 },
+                    wire::Header { source_port: cli.port(), destination_port: srv.port(), sequence: 5001, acknowledgment: srv_iss.wrapping_add(1), flags: ACK, ae: false, window: 20_000, urgent_pointer: 0 },
                     wire::Options { timestamps: Some((201, base_ts)), ..Default::default() },
                     &[0x33u8; 1000],
                 );
@@ -8584,6 +8584,2063 @@ fn active_fin_and_abort_with_ack_carry_fresh_tsval() {
             }
         }
     }
+}
+
+#[test]
+fn gso_repair_restamp_preserves_monotonic_tsval_across_all_segments_without_paws_drops() {
+    // Regression [Astra P1 #6]: GSO repair MUST persist the updated TSval from restamp() back
+    // into the template header before segmenting so ALL segments of a retried GSO train carry
+    // monotonic TSval across a millisecond tick without triggering PAWS drops on a real receiver.
+    use crate::{Endpoint, EndpointConfig, GsoLimits, InputDisposition, PmtudConfig};
+
+    for (shrink_mtu, expect_trimmed) in [(80u32, true), (600u32, false)] {
+        let cfg = ConnectionConfig {
+            timestamps: true,
+            timestamp_granularity: TimestampGranularity::Milliseconds,
+            sack: true,
+            nagle: false,
+            delayed_ack_us: 0,
+            initial_window: InitialWindow::Iw10,
+            pmtud: Some(PmtudConfig::new(1500)),
+            ..config(65_536, 500)
+        };
+        let mut cli = Endpoint::new(
+            EndpointConfig { max_connections: 2, connection: cfg.clone(), ..EndpointConfig::default() },
+            [1; 32], 0, |_| true,
+        ).unwrap();
+        let mut srv = Endpoint::new(
+            EndpointConfig { max_connections: 2, connection: cfg, ..EndpointConfig::default() },
+            [2; 32], 0, |_| true,
+        ).unwrap();
+        srv.enable_output_reservations_with_gso(
+            2,
+            GsoLimits { max_bytes: 16_384, max_segments: 16 },
+        ).unwrap();
+
+        let l = srv.listen(tuple().remote, 1).unwrap();
+        let cid = cli.connect(0, tuple().local, tuple().remote).unwrap();
+        let mut buf = [0u8; 4096];
+        let p = cli.poll_transmit(0, &mut buf, 8).unwrap().packet.unwrap();
+        srv.input(1, p.ip, &buf[..p.len]).unwrap();
+        let (p_sa, att_sa) = srv.poll_reserved_transmit(2, &mut buf, 8).unwrap();
+        let p_sa = p_sa.packet.unwrap();
+        cli.input(3, p_sa.ip, &buf[..p_sa.len]).unwrap();
+        srv.accept_transmit(3, att_sa.unwrap()).unwrap();
+        let p_ack = cli.poll_transmit(4, &mut buf, 8).unwrap().packet.unwrap();
+        srv.input(5, p_ack.ip, &buf[..p_ack.len]).unwrap();
+        let sid = srv.accept(l).unwrap();
+
+        // Deliver 3 OOO segments from cli -> srv so srv carries TS (12B) + 3 SACK blocks (28B) = 40B options (60B header).
+        cli.write(cid, &vec![0xaa; 3000]).unwrap();
+        let mut cli_pkts = Vec::new();
+        for k in 0..6u64 {
+            let pkt = cli.poll_transmit(10 + k, &mut buf, 8).unwrap().packet.unwrap();
+            cli_pkts.push((pkt.ip, buf[..pkt.len].to_vec()));
+        }
+        for idx in [1usize, 3, 5] {
+            srv.input(20 + idx as u64, cli_pkts[idx].0, &cli_pkts[idx].1).unwrap();
+        }
+        // Drain pending ACK on srv before queuing GSO data.
+        while let (p, Some(att)) = srv.poll_reserved_transmit_for(30, sid, &mut buf, 8).unwrap() {
+            let pkt = p.packet.unwrap();
+            cli.input(30, pkt.ip, &buf[..pkt.len]).unwrap();
+            srv.accept_transmit(30, att).unwrap();
+        }
+
+        // Build a GSO reservation at t = 1_000 us (1 ms tick).
+        let payload: Vec<u8> = (0..1000usize).map(|i| (i.wrapping_mul(37) ^ 0x5a) as u8).collect();
+        srv.write(sid, &payload).unwrap();
+        let (gso_poll, gso_att) = srv.poll_reserved_transmit_for(1_000, sid, &mut buf, 8).unwrap();
+        let gso_att = gso_att.unwrap();
+        assert!(srv.transmit_segmentation(gso_att).is_some(), "must build GSO reservation");
+        let gso_pkt = gso_poll.packet.unwrap();
+        let gso_seg = wire::parse(gso_pkt.ip, &buf[..gso_pkt.len]).unwrap();
+        let ts_initial = gso_seg.options.timestamps.unwrap().0;
+        assert_eq!(gso_seg.raw_options.len(), 40);
+
+        // Advance clock across 24 ms ticks to t = 25_000 us, shrink first-hop MTU, and reject GSO!
+        srv.set_first_hop_mtu(25_000, sid, shrink_mtu).unwrap();
+        srv.reject_unsubmitted(gso_att).unwrap();
+
+        let expected_ts = ts_initial.wrapping_add(24);
+        let mut seg_count = 0usize;
+        let mut prev_ts = ts_initial;
+        let mut saw_trimmed = false;
+        while srv.is_output_reserved(sid) {
+            let (fp, fa) = srv.poll_reserved_transmit_for(25_000, sid, &mut buf, 8).unwrap();
+            let pkt = fp.packet.unwrap();
+            assert!(pkt.len + 20 <= shrink_mtu as usize);
+            let seg = wire::parse(pkt.ip, &buf[..pkt.len]).unwrap();
+            let ts = seg.options.timestamps.unwrap().0;
+            assert_eq!(
+                ts, expected_ts,
+                "shrink_mtu={shrink_mtu} seg#{seg_count}: every repaired GSO segment MUST carry restamped TSval {expected_ts}, not stale {ts_initial}"
+            );
+            assert!(Seq(ts).at_or_after(Seq(prev_ts)));
+            prev_ts = ts;
+            if seg.raw_options.len() < 40 {
+                saw_trimmed = true;
+            }
+            let rcv_before = cli.slots[cid.index()].as_ref().unwrap().connection.receive.next();
+            let disp = cli.input(25_000, pkt.ip, &buf[..pkt.len]).unwrap();
+            assert_eq!(disp, InputDisposition::Processed, "receiver MUST NOT PAWS-drop segment #{seg_count}");
+            let rcv_after = cli.slots[cid.index()].as_ref().unwrap().connection.receive.next();
+            assert_eq!(
+                rcv_after.distance_from(rcv_before) as usize,
+                seg.payload.len(),
+                "receiver RCV.NXT MUST advance by full segment payload on segment #{seg_count} (0 PAWS drops)"
+            );
+            srv.accept_transmit(25_000, fa.unwrap()).unwrap();
+            seg_count += 1;
+        }
+        assert!(seg_count >= 2, "must emit multiple repaired segments");
+        assert_eq!(saw_trimmed, expect_trimmed);
+
+        let mut received = vec![0u8; payload.len()];
+        assert_eq!(cli.read(cid, &mut received).unwrap(), payload.len());
+        assert_eq!(received, payload, "full in-order delivery after GSO restamp repair");
+    }
+}
+
+#[test]
+fn pmtu_feedback_matches_trimmed_ipv4_gso_repair_wire_header_length() {
+    // Regression [Astra P1 #7]: GSO MTU-shrink repair MUST record the actual trimmed TCP header
+    // length into pmtud flight tracking so an ICMP PTB quoting the exact 80B IPv4 wire packet
+    // matches (while the stale untrimmed header length is rejected).
+    use crate::{Endpoint, EndpointConfig, GsoLimits, PmtudConfig};
+
+    let cfg = ConnectionConfig {
+        timestamps: true,
+        sack: true,
+        nagle: false,
+        delayed_ack_us: 0,
+        initial_window: InitialWindow::Iw10,
+        pmtud: Some(PmtudConfig::new(1500)),
+        ..config(65_536, 500)
+    };
+    let mut cli = Endpoint::new(
+        EndpointConfig { max_connections: 2, connection: cfg.clone(), ..EndpointConfig::default() },
+        [1; 32], 0, |_| true,
+    ).unwrap();
+    let mut srv = Endpoint::new(
+        EndpointConfig { max_connections: 2, connection: cfg, ..EndpointConfig::default() },
+        [2; 32], 0, |_| true,
+    ).unwrap();
+    srv.enable_output_reservations_with_gso(
+        2,
+        GsoLimits { max_bytes: 16_384, max_segments: 16 },
+    ).unwrap();
+
+    let l = srv.listen(tuple().remote, 1).unwrap();
+    let cid = cli.connect(0, tuple().local, tuple().remote).unwrap();
+    let mut buf = [0u8; 4096];
+    let p = cli.poll_transmit(0, &mut buf, 8).unwrap().packet.unwrap();
+    srv.input(1, p.ip, &buf[..p.len]).unwrap();
+    let (p_sa, att_sa) = srv.poll_reserved_transmit(2, &mut buf, 8).unwrap();
+    let p_sa = p_sa.packet.unwrap();
+    cli.input(3, p_sa.ip, &buf[..p_sa.len]).unwrap();
+    srv.accept_transmit(3, att_sa.unwrap()).unwrap();
+    let p_ack = cli.poll_transmit(4, &mut buf, 8).unwrap().packet.unwrap();
+    srv.input(5, p_ack.ip, &buf[..p_ack.len]).unwrap();
+    let sid = srv.accept(l).unwrap();
+
+    // Create 3 OOO SACK blocks on srv so GSO template has 60B TCP header (20 + 12 TS + 28 SACK).
+    cli.write(cid, &vec![0xaa; 3000]).unwrap();
+    let mut cli_pkts = Vec::new();
+    for k in 0..6u64 {
+        let pkt = cli.poll_transmit(10 + k, &mut buf, 8).unwrap().packet.unwrap();
+        cli_pkts.push((pkt.ip, buf[..pkt.len].to_vec()));
+    }
+    for idx in [1usize, 3, 5] {
+        srv.input(20 + idx as u64, cli_pkts[idx].0, &cli_pkts[idx].1).unwrap();
+    }
+    while let (_, Some(att)) = srv.poll_reserved_transmit_for(30, sid, &mut buf, 8).unwrap() {
+        srv.accept_transmit(30, att).unwrap();
+    }
+
+    // Build GSO reservation with 1000B payload (60B template header), shrink first-hop MTU to 80B,
+    // reject, and repair all fragments (tracking exact wire IP size = 20 + pkt.len == 80B).
+    srv.write(sid, &vec![0x33; 1000]).unwrap();
+    let (gso_poll, gso_att) = srv.poll_reserved_transmit_for(40, sid, &mut buf, 8).unwrap();
+    let gso_att = gso_att.unwrap();
+    assert!(srv.transmit_segmentation(gso_att).is_some());
+    assert_eq!(wire::parse(gso_poll.packet.unwrap().ip, &buf[..gso_poll.packet.unwrap().len]).unwrap().raw_options.len(), 40);
+
+    srv.set_first_hop_mtu(45, sid, 80).unwrap();
+    srv.reject_unsubmitted(gso_att).unwrap();
+    let mut last_full_80: Option<(u32, u32, usize)> = None;
+    while srv.is_output_reserved(sid) {
+        let (fp, fa) = srv.poll_reserved_transmit_for(45, sid, &mut buf, 8).unwrap();
+        let pkt = fp.packet.unwrap();
+        let seg = wire::parse(pkt.ip, &buf[..pkt.len]).unwrap();
+        let hdr_len = 20 + seg.raw_options.len();
+        if 20 + pkt.len == 80 && hdr_len < 60 {
+            last_full_80 = Some((seg.header.sequence, (20 + pkt.len) as u32, seg.payload.len()));
+        }
+        srv.accept_transmit(45, fa.unwrap()).unwrap();
+    }
+    let (seq, wire_ip_len, payload_len) = last_full_80.expect("must emit trimmed 80B IPv4 GSO repair segment");
+    assert_eq!(wire_ip_len, 80);
+    let stale_untrimmed_ip_len = (20 + 60 + payload_len) as u32;
+    assert!(stale_untrimmed_ip_len > 80);
+
+    // Stale untrimmed IP length MUST NOT match pmtud flight tracking; exact 80B wire length MUST match!
+    assert!(
+        !srv.pmtu_feedback(50, reverse(tuple()), seq, stale_untrimmed_ip_len, 20, 68).unwrap(),
+        "stale untrimmed GSO header length ({stale_untrimmed_ip_len}B) MUST NOT match"
+    );
+    assert!(
+        srv.pmtu_feedback(51, reverse(tuple()), seq, wire_ip_len, 20, 68).unwrap(),
+        "exact trimmed 80B IPv4 GSO repair wire length MUST match ICMP PTB feedback"
+    );
+    assert_eq!(srv.path_mtu_info(sid).unwrap().unwrap().current_mtu, 68);
+}
+
+#[test]
+fn shared_output_repair_repeats_normal_sack_across_all_fragments() {
+    // Regression [Astra P2 #12]: shared output repair (`fragment_shared`) MUST repeat normal
+    // template SACK blocks on every subsequent fragment that has room (even after an earlier
+    // constrained fragment trimmed SACK), while omitting only a leading one-shot D-SACK block
+    // after fragment 0.
+    use crate::output_reservation::OutputReservation;
+
+    let build_shared = |ack: u32, sacks: [Option<(u32, u32)>; 4], data: &[u8]| {
+        let mut res = OutputReservation::new();
+        res.shared = Vec::with_capacity(4);
+        let tok = res.token().unwrap();
+        let opts = wire::Options {
+            timestamps: Some((100, 50)),
+            sack_blocks: sacks,
+            ..Default::default()
+        };
+        let mut raw_opts = [0u8; 40];
+        let olen = wire::write_options(&opts, &mut raw_opts);
+        let h = Header {
+            source_port: tuple().local.port(),
+            destination_port: tuple().remote.port(),
+            sequence: 10_000,
+            acknowledgment: ack,
+            flags: ACK | PSH,
+            ae: false,
+            window: 32_768,
+            urgent_pointer: 0,
+        };
+        let mut hdr_buf = [0u8; 60];
+        let payload = [crate::Payload::new(data.to_vec())];
+        let hlen = wire::encode_shared_with(ip(tuple()), h, &raw_opts[..olen], &payload, &mut hdr_buf, false).unwrap();
+        let tx = crate::Transmit {
+            connection: None, tx_timestamp: None, ipv4_options: Default::default(), ecn: 0,
+            ip: ip(tuple()), len: hlen + data.len(), hop_limit: 64, dscp: 0, flow_label: 0, mark: 0,
+        };
+        let mut pool = crate::tx_pool::TxPool::heap_default();
+        res.capture_shared(&mut pool, &tx, &hdr_buf[..hlen], &payload, tok).unwrap();
+        res
+    };
+
+    let parse_shared = |pkt: crate::Transmit, hdr_out: &[u8], parts: &[crate::Payload]| {
+        let plen: usize = parts.iter().map(crate::Payload::len).sum();
+        let mut wire_bytes = hdr_out[..pkt.len - plen].to_vec();
+        for p in parts {
+            wire_bytes.extend_from_slice(p.as_slice());
+        }
+        let seg = wire::parse(pkt.ip, &wire_bytes).unwrap();
+        (seg.options.sack_blocks, seg.payload.len())
+    };
+
+    // Subcase A: 3 normal SACK blocks; fragment 0 is tight (limit=48 -> trims to 1 SACK + 4B),
+    // fragments 1 & 2 have room (limit=80 / 120) -> MUST repeat ALL 3 normal SACK blocks!
+    let normal_sacks = [Some((2000, 3000)), Some((4000, 5000)), Some((6000, 7000)), None];
+    let mut res = build_shared(1000, normal_sacks, &[0x55; 64]);
+    let mut out = [0u8; 128];
+    let mut parts = Vec::with_capacity(4);
+
+    let p0 = res.fragment_shared(48, &mut out, &mut parts, 100, false).unwrap();
+    let (s0_sacks, s0_len) = parse_shared(p0, &out, &parts);
+    assert_eq!(s0_sacks, [Some((2000, 3000)), None, None, None]);
+    assert_eq!(s0_len, 4);
+    {
+        let r = res.current.as_mut().unwrap();
+        assert_eq!(r.emitted_sacks, 0, "fragment_shared must not consume normal template SACKs");
+        assert!(!r.finished);
+        r.offset += r.emitted_bytes;
+        r.sacks += r.emitted_sacks;
+    }
+
+    let p1 = res.fragment_shared(80, &mut out, &mut parts, 101, false).unwrap();
+    let (s1_sacks, s1_len) = parse_shared(p1, &out, &parts);
+    assert_eq!(
+        s1_sacks, normal_sacks,
+        "fragment 1 MUST restore and repeat all 3 normal SACK blocks when room permits"
+    );
+    assert_eq!(s1_len, 20);
+    {
+        let r = res.current.as_mut().unwrap();
+        assert!(!r.finished);
+        r.offset += r.emitted_bytes;
+        r.sacks += r.emitted_sacks;
+    }
+
+    let p2 = res.fragment_shared(120, &mut out, &mut parts, 102, false).unwrap();
+    let (s2_sacks, s2_len) = parse_shared(p2, &out, &parts);
+    assert_eq!(s2_sacks, normal_sacks, "fragment 2 MUST also repeat all 3 normal SACK blocks");
+    assert_eq!(s2_len, 40);
+    assert!(res.current.as_ref().unwrap().finished);
+
+    // Subcase B: leading one-shot D-SACK (below ack=1000) + 2 normal SACK blocks ->
+    // fragment 0 emits D-SACK + 2 normal; fragments 1+ omit D-SACK but keep both normal SACK blocks!
+    let dsack_plus_normal = [Some((500, 900)), Some((2000, 3000)), Some((4000, 5000)), None];
+    let mut res_d = build_shared(1000, dsack_plus_normal, &[0x66; 64]);
+    let pd0 = res_d.fragment_shared(80, &mut out, &mut parts, 100, false).unwrap();
+    let (sd0_sacks, _) = parse_shared(pd0, &out, &parts);
+    assert_eq!(sd0_sacks, dsack_plus_normal);
+    {
+        let r = res_d.current.as_mut().unwrap();
+        r.offset += r.emitted_bytes;
+        r.sacks += r.emitted_sacks;
+    }
+    let pd1 = res_d.fragment_shared(80, &mut out, &mut parts, 101, false).unwrap();
+    let (sd1_sacks, _) = parse_shared(pd1, &out, &parts);
+    assert_eq!(
+        sd1_sacks,
+        [Some((2000, 3000)), Some((4000, 5000)), None, None],
+        "fragment 1 MUST omit one-shot leading D-SACK while repeating normal SACK blocks"
+    );
+}
+
+#[test]
+fn gso_packet_limit_matches_prediction_and_segments_cleanly() {
+    // Regression [Astra P1 #1]: negotiated MSS=1000, timestamps=false, reservation
+    // packet_limit=520, write=1000 -> effective payload MSS = 500 -> prediction and
+    // output planning MUST agree and emit 2x520B wire segments (500B payload each)
+    // without triggering debug_assert!(may_segment_gso...) panic.
+    use crate::test_support::{addr4, exchange_endpoints};
+    let mk = || {
+        let c = ConnectionConfig {
+            mss: 1000,
+            timestamps: false,
+            sack: true,
+            rack: true,
+            nagle: false,
+            delayed_ack_us: 0,
+            initial_window: InitialWindow::Iw10,
+            send_capacity: 16_384,
+            receive_capacity: 16_384,
+            ..Default::default()
+        };
+        crate::Endpoint::new(
+            crate::EndpointConfig { max_connections: 4, max_listeners: 2, connection: c, ..Default::default() },
+            [1; 32],
+            0,
+            |_| true,
+        )
+        .unwrap()
+    };
+    let (mut a, mut b) = (mk(), mk());
+    let (local, remote) = (addr4(1, 41_000), addr4(2, 8080));
+    let listener = b.listen(remote, 4).unwrap();
+    let client = a.connect(0, local, remote).unwrap();
+    exchange_endpoints(&mut a, &mut b, 1);
+    let server = b.accept(listener).unwrap();
+
+    a.enable_output_reservations_with_packet_bytes(
+        2,
+        520,
+        Some(crate::GsoLimits { max_bytes: 4096, max_segments: 4 }),
+    )
+    .unwrap();
+    let payload: Vec<u8> = (0..1000).map(|i| (i & 0xff) as u8).collect();
+    assert_eq!(a.write(client, &payload).unwrap(), 1000);
+
+    // Prediction MUST factor in packet_limit=520 (effective payload MSS=500 < 1000).
+    let conn = &a.slots[client.index()].as_ref().unwrap().connection;
+    assert_eq!(conn.mss, 1000);
+    assert!(!conn.timestamps);
+    assert!(
+        conn.may_segment_gso_with_packet_limit(520),
+        "packet_limit=520 shrinks effective payload MSS to 500 so 1000B write MUST predict GSO"
+    );
+
+    // Poll reserved GSO transmit -> must NOT panic in debug builds!
+    let mut out = [0u8; 2048];
+    let (poll, att) = a.poll_reserved_transmit_for(2, client, &mut out, 1).unwrap();
+    assert!(poll.packet.is_some());
+    let att = att.unwrap();
+    let limits = crate::TransmitGroupLimits {
+        max_bytes: 4096,
+        max_segments: 4,
+        allow_psh: true,
+        allow_cwr: true,
+        allow_options: true,
+    };
+    let grp = a.prepare_transmit_group(att, limits).unwrap().unwrap();
+    let view = a.transmit_group(grp).unwrap();
+    assert_eq!(view.segment_count, 2);
+    assert_eq!(view.segment_payload_len, 500);
+    assert_eq!(view.payload_len, 1000);
+    assert_eq!(view.options.len(), 0);
+    let grp_bytes: Vec<u8> = a
+        .with_transmit_group_parts(grp, |parts| {
+            parts.iter().flat_map(|p| p.bytes().iter().copied()).collect()
+        })
+        .unwrap();
+    assert_eq!(grp_bytes, payload);
+
+    // Slice into 2 x 520B wire segments (20B TCP header + 500B payload each) and deliver.
+    let mut segs = Vec::new();
+    for n in 0..view.segment_count {
+        let mut h = view.header;
+        h.sequence = h.sequence.wrapping_add((n * 500) as u32);
+        if n + 1 != view.segment_count {
+            h.flags &= !(PSH | FIN);
+        }
+        let mut seg_buf = [0u8; 600];
+        let seg_len = wire::encode(
+            view.packet.ip,
+            h,
+            view.options,
+            &grp_bytes[n * 500..(n + 1) * 500],
+            &mut seg_buf,
+        )
+        .unwrap();
+        assert_eq!(seg_len, 520);
+        segs.push(seg_buf[..seg_len].to_vec());
+    }
+    let pkt_ip = view.packet.ip;
+    assert!(a.accept_transmit_group(2, grp).unwrap());
+    for seg in &segs {
+        b.input(3, pkt_ip, seg).unwrap();
+    }
+    let mut recv = [0u8; 1024];
+    assert_eq!(b.read(server, &mut recv).unwrap(), 1000);
+    assert_eq!(&recv[..1000], payload.as_slice());
+}
+
+#[test]
+fn managed_pmtu_certify_matches_scalar_split_and_gso_final_fin() {
+    // Regression [Astra P1 #6]:
+    // (a) Scalar reservation split (`repaired_fragment`): `pmtud.sent()` and
+    //     `certify_submission()` MUST share the exact fragment sequence range so
+    //     repaired scalar fragments certify and advance `search_low` on ACK.
+    // (b) GSO final segment with `FIN`: `pmtud.sent()` and `certify_submission()`
+    //     MUST both include the FIN sequence octet so the final FIN-bearing GSO
+    //     segment certifies and advances `search_low` when ACK covers data+FIN.
+    use crate::test_support::{addr4, drain_endpoint, exchange_endpoints, SimpleProvider};
+    use ntcp_path::ContextId;
+
+    let make_managed_pair = |with_gso: bool, mss: u16| {
+        let local = addr4(1, 42_000);
+        let remote = addr4(2, 8080);
+        let ctx = ContextId::new(202);
+        let local_v4 = match local.ip() {
+            core::net::IpAddr::V4(v4) => v4,
+            _ => unreachable!(),
+        };
+        let mut provider = SimpleProvider::new(202, local_v4);
+        let c_a = ConnectionConfig {
+            pmtud: Some(crate::PmtudConfig {
+                initial_search_low: Some(576),
+                ..crate::PmtudConfig::new(1500)
+            }),
+            mss,
+            timestamps: false,
+            sack: true,
+            rack: true,
+            nagle: false,
+            delayed_ack_us: 0,
+            initial_window: InitialWindow::Iw10,
+            send_capacity: 16_384,
+            receive_capacity: 16_384,
+            ..Default::default()
+        };
+        let c_b = ConnectionConfig { pmtud: None, ..c_a.clone() };
+        let open_transport = crate::ActiveOpenOptions::from(&c_a);
+        let mut a = crate::Endpoint::new(
+            crate::EndpointConfig { max_connections: 4, max_listeners: 2, connection: c_a, ..Default::default() },
+            [3; 32],
+            0,
+            |_| true,
+        )
+        .unwrap();
+        a.enable_managed_paths(ctx).unwrap();
+        let mut b = crate::Endpoint::new(
+            crate::EndpointConfig { max_connections: 4, max_listeners: 2, connection: c_b, ..Default::default() },
+            [4; 32],
+            0,
+            |_| true,
+        )
+        .unwrap();
+        let listener = b.listen(remote, 4).unwrap();
+        let client = a
+            .connect_with_path_provider(
+                0,
+                local,
+                remote,
+                crate::ManagedOpenOptions {
+                    transport: open_transport,
+                    dscp: 0,
+                    ipv4_options: crate::OutgoingIpv4Options::default(),
+                    registration: None,
+                    receive_authority: None,
+                },
+                &mut provider,
+            )
+            .unwrap();
+        exchange_endpoints(&mut a, &mut b, 1);
+        let server = b.accept(listener).unwrap();
+        if with_gso {
+            a.enable_output_reservations_with_gso(
+                2,
+                crate::GsoLimits { max_bytes: 4096, max_segments: 4 },
+            )
+            .unwrap();
+        } else {
+            a.enable_output_reservations_with_capacity(2).unwrap();
+        }
+        (a, b, client, server)
+    };
+
+    // (a) Scalar reservation split (`repaired_fragment`) certifies each fragment cleanly.
+    {
+        let (mut a, mut b, client, _server) = make_managed_pair(false, 1460);
+        assert_eq!(a.path_mtu_info(client).unwrap().unwrap().search_low, 576);
+        a.write(client, &[0x42; 1400]).unwrap();
+        let mut out = [0u8; 2048];
+        let (poll, att) = a.poll_reserved_transmit_for(10, client, &mut out, 1).unwrap();
+        assert_eq!(poll.packet.unwrap().len, 1420);
+        // Shrink endpoint MTU to 900 and reject unsubmitted so the reservation splits into fragments.
+        a.set_endpoint_first_hop_mtu(11, 900).unwrap();
+        assert!(a.reject_unsubmitted(att.unwrap()).unwrap());
+
+        let mut fragments = Vec::new();
+        while let (p, Some(tok)) = a.poll_reserved_transmit_for(11, client, &mut out, 1).unwrap() {
+            let pkt = p.packet.unwrap();
+            assert!(pkt.len + 20 <= 900, "repaired scalar fragment must fit 900B IP MTU");
+            let wire_bytes = out[..pkt.len].to_vec();
+            let receipt = crate::PhysicalReceipt {
+                ip_packet_len: (pkt.len + 20) as u32,
+                dont_fragment: true,
+            };
+            assert!(a.accept_transmit_submitted(11, tok, receipt).unwrap());
+            fragments.push((pkt.ip, wire_bytes));
+            if !a.is_output_reserved(client) {
+                break;
+            }
+        }
+        assert!(fragments.len() >= 2, "1400B scalar reservation must split into >=2 fragments");
+        for (pkt_ip, raw) in &fragments {
+            b.input(12, *pkt_ip, raw).unwrap();
+        }
+        for (ack_pkt, ack_raw) in drain_endpoint(&mut b, 12) {
+            a.input(13, ack_pkt.ip, &ack_raw).unwrap();
+        }
+        let info = a.path_mtu_info(client).unwrap().unwrap();
+        assert_eq!(
+            info.search_low, 900,
+            "certified scalar split fragment (900B IP) MUST raise search_low from 576 to 900"
+        );
+    }
+
+    // (b) GSO final segment with FIN certifies with FIN included in sequence range.
+    {
+        let (mut a, mut b, client, _server) = make_managed_pair(true, 1000);
+        assert_eq!(a.path_mtu_info(client).unwrap().unwrap().search_low, 576);
+        a.write(client, &[0x77; 1800]).unwrap();
+        a.shutdown(client).unwrap();
+        let mut out = [0u8; 2048];
+        let (poll, att) = a.poll_reserved_transmit_for(10, client, &mut out, 1).unwrap();
+        assert!(poll.packet.is_some());
+        let limits = crate::TransmitGroupLimits {
+            max_bytes: 4096,
+            max_segments: 4,
+            allow_psh: true,
+            allow_cwr: true,
+            allow_options: true,
+        };
+        let grp = a.prepare_transmit_group(att.unwrap(), limits).unwrap().unwrap();
+        let view = a.transmit_group(grp).unwrap();
+        assert_eq!(view.segment_count, 2);
+        assert_eq!(view.segment_payload_len, 1000);
+        assert_eq!(view.payload_len, 1800);
+        assert_ne!(view.header.flags & FIN, 0, "final GSO segment MUST carry FIN");
+        let grp_bytes: Vec<u8> = a
+            .with_transmit_group_parts(grp, |parts| {
+                parts.iter().flat_map(|p| p.bytes().iter().copied()).collect()
+            })
+            .unwrap();
+        let mut segs = Vec::new();
+        for n in 0..view.segment_count {
+            let mut h = view.header;
+            let start = n * view.segment_payload_len;
+            let end = (start + view.segment_payload_len).min(grp_bytes.len());
+            h.sequence = h.sequence.wrapping_add(start as u32);
+            if n + 1 != view.segment_count {
+                h.flags &= !(PSH | FIN);
+            }
+            let mut buf = [0u8; 1200];
+            let len = wire::encode(view.packet.ip, h, view.options, &grp_bytes[start..end], &mut buf).unwrap();
+            segs.push(buf[..len].to_vec());
+        }
+        let pkt_ip = view.packet.ip;
+        // Accept GSO group with receipt for full segment size (1040B IP; tail segment is 840B IP).
+        assert!(
+            a.accept_transmit_group_submitted(
+                10,
+                grp,
+                crate::PhysicalReceipt { ip_packet_len: 1040, dont_fragment: true },
+            )
+            .unwrap()
+        );
+        // Drop Seg 0 (1040B) so ONLY Seg 1 (840B + FIN) is delivered cleanly without ambiguity;
+        // retransmit Seg 0 after RTO so Seg 0 becomes ambiguous and ONLY Seg 1 can prove search_low=840!
+        b.input(11, pkt_ip, &segs[1]).unwrap();
+        for (ack_pkt, ack_raw) in drain_endpoint(&mut b, 11) {
+            a.input(12, ack_pkt.ip, &ack_raw).unwrap();
+        }
+        let rto = a.next_deadline().unwrap();
+        a.on_timeout(rto, 16).unwrap();
+        let (r_poll, r_att) = a.poll_reserved_transmit_for(rto, client, &mut out, 1).unwrap();
+        let r_pkt = r_poll.packet.unwrap();
+        let r_wire = out[..r_pkt.len].to_vec();
+        assert!(
+            a.accept_transmit_submitted(
+                rto,
+                r_att.unwrap(),
+                crate::PhysicalReceipt { ip_packet_len: (r_pkt.len + 20) as u32, dont_fragment: true },
+            )
+            .unwrap()
+        );
+        b.input(rto + 1, r_pkt.ip, &r_wire).unwrap();
+        for (ack_pkt, ack_raw) in drain_endpoint(&mut b, rto + 1) {
+            a.input(rto + 2, ack_pkt.ip, &ack_raw).unwrap();
+        }
+        let info = a.path_mtu_info(client).unwrap().unwrap();
+        assert_eq!(
+            info.search_low, 840,
+            "certified final GSO segment with FIN (840B IP) MUST raise search_low from 576 to 840"
+        );
+    }
+}
+
+#[test]
+fn managed_pmtu_gso_retry_after_scalar_repoll_certifies_final_fin() {
+    // Regression [Astra3 P2 #8]: after rejecting an initial GSO attempt, re-polling the
+    // first scalar fragment (which sets `repaired_fragment = true, fragment_fin = false`),
+    // and then reassembling a GSO group including the final FIN-bearing segment,
+    // `Departure::submitted_range` MUST still include FIN for the tail GSO segment so
+    // `certify_submission()` matches `Pmtud::sent()` and advances `search_low`.
+    use crate::test_support::{addr4, drain_endpoint, exchange_endpoints, SimpleProvider};
+    use ntcp_path::ContextId;
+
+    let local = addr4(1, 42_100);
+    let remote = addr4(2, 8081);
+    let ctx = ContextId::new(203);
+    let local_v4 = match local.ip() {
+        core::net::IpAddr::V4(v4) => v4,
+        _ => unreachable!(),
+    };
+    let mut provider = SimpleProvider::new(203, local_v4);
+    let c_a = ConnectionConfig {
+        pmtud: Some(crate::PmtudConfig {
+            initial_search_low: Some(576),
+            ..crate::PmtudConfig::new(1500)
+        }),
+        mss: 1000,
+        timestamps: false,
+        sack: true,
+        rack: true,
+        nagle: false,
+        delayed_ack_us: 0,
+        initial_window: InitialWindow::Iw10,
+        send_capacity: 16_384,
+        receive_capacity: 16_384,
+        ..Default::default()
+    };
+    let c_b = ConnectionConfig { pmtud: None, ..c_a.clone() };
+    let open_transport = crate::ActiveOpenOptions::from(&c_a);
+    let mut a = crate::Endpoint::new(
+        crate::EndpointConfig { max_connections: 4, max_listeners: 2, connection: c_a, ..Default::default() },
+        [5; 32],
+        0,
+        |_| true,
+    )
+    .unwrap();
+    a.enable_managed_paths(ctx).unwrap();
+    let mut b = crate::Endpoint::new(
+        crate::EndpointConfig { max_connections: 4, max_listeners: 2, connection: c_b, ..Default::default() },
+        [6; 32],
+        0,
+        |_| true,
+    )
+    .unwrap();
+    let listener = b.listen(remote, 4).unwrap();
+    let client = a
+        .connect_with_path_provider(
+            0,
+            local,
+            remote,
+            crate::ManagedOpenOptions {
+                transport: open_transport,
+                dscp: 0,
+                ipv4_options: crate::OutgoingIpv4Options::default(),
+                registration: None,
+                receive_authority: None,
+            },
+            &mut provider,
+        )
+        .unwrap();
+    exchange_endpoints(&mut a, &mut b, 1);
+    let _server = b.accept(listener).unwrap();
+    a.enable_output_reservations_with_gso(
+        2,
+        crate::GsoLimits { max_bytes: 4096, max_segments: 4 },
+    )
+    .unwrap();
+
+    assert_eq!(a.path_mtu_info(client).unwrap().unwrap().search_low, 576);
+    a.write(client, &[0x78; 1800]).unwrap();
+    a.shutdown(client).unwrap();
+
+    // Poll initial GSO attempt, reject unsubmitted, then re-poll scalar fragment 0
+    // (sets `repaired_fragment = true, fragment_fin = false`) before preparing GSO group!
+    let mut out = [0u8; 2048];
+    let (poll1, att1) = a.poll_reserved_transmit_for(10, client, &mut out, 1).unwrap();
+    assert!(poll1.packet.is_some());
+    assert!(a.reject_unsubmitted(att1.unwrap()).unwrap());
+    let (poll2, att2) = a.poll_reserved_transmit_for(10, client, &mut out, 1).unwrap();
+    assert!(poll2.packet.is_some());
+
+    let limits = crate::TransmitGroupLimits {
+        max_bytes: 4096,
+        max_segments: 4,
+        allow_psh: true,
+        allow_cwr: true,
+        allow_options: true,
+    };
+    let grp = a.prepare_transmit_group(att2.unwrap(), limits).unwrap().unwrap();
+    let view = a.transmit_group(grp).unwrap();
+    assert_eq!(view.segment_count, 2);
+    assert_eq!(view.payload_len, 1800);
+    assert_ne!(view.header.flags & FIN, 0);
+    let grp_bytes: Vec<u8> = a
+        .with_transmit_group_parts(grp, |parts| {
+            parts.iter().flat_map(|p| p.bytes().iter().copied()).collect()
+        })
+        .unwrap();
+    let mut segs = Vec::new();
+    for n in 0..view.segment_count {
+        let mut h = view.header;
+        let start = n * view.segment_payload_len;
+        let end = (start + view.segment_payload_len).min(grp_bytes.len());
+        h.sequence = h.sequence.wrapping_add(start as u32);
+        if n + 1 != view.segment_count {
+            h.flags &= !(PSH | FIN);
+        }
+        let mut buf = [0u8; 1200];
+        let len = wire::encode(view.packet.ip, h, view.options, &grp_bytes[start..end], &mut buf).unwrap();
+        segs.push(buf[..len].to_vec());
+    }
+    let pkt_ip = view.packet.ip;
+    assert!(
+        a.accept_transmit_group_submitted(
+            10,
+            grp,
+            crate::PhysicalReceipt { ip_packet_len: 1040, dont_fragment: true },
+        )
+        .unwrap()
+    );
+    // Drop Seg 0 (1040B) and deliver only Seg 1 (840B + FIN) cleanly so Seg 0 becomes
+    // ambiguous upon RTO retransmission and ONLY Seg 1 (+FIN) can advance search_low to 840!
+    b.input(11, pkt_ip, &segs[1]).unwrap();
+    for (ack_pkt, ack_raw) in drain_endpoint(&mut b, 11) {
+        a.input(12, ack_pkt.ip, &ack_raw).unwrap();
+    }
+    let rto = a.next_deadline().unwrap();
+    a.on_timeout(rto, 16).unwrap();
+    let (r_poll, r_att) = a.poll_reserved_transmit_for(rto, client, &mut out, 1).unwrap();
+    let r_pkt = r_poll.packet.unwrap();
+    let r_wire = out[..r_pkt.len].to_vec();
+    assert!(
+        a.accept_transmit_submitted(
+            rto,
+            r_att.unwrap(),
+            crate::PhysicalReceipt { ip_packet_len: (r_pkt.len + 20) as u32, dont_fragment: true },
+        )
+        .unwrap()
+    );
+    b.input(rto + 1, r_pkt.ip, &r_wire).unwrap();
+    for (ack_pkt, ack_raw) in drain_endpoint(&mut b, rto + 1) {
+        a.input(rto + 2, ack_pkt.ip, &ack_raw).unwrap();
+    }
+    let info = a.path_mtu_info(client).unwrap().unwrap();
+    assert_eq!(
+        info.search_low, 840,
+        "GSO group after scalar re-poll MUST still certify final FIN-bearing segment (840B IP)"
+    );
+}
+
+#[test]
+fn ptb_quoted_span_with_8_byte_accecn_option_does_not_mark_next_segment() {
+    // Regression [Astra3 P2 #9]: when a quoted IP packet carries an 8-byte AccECN
+    // option, `Endpoint::quoted_segment` / `Connection::quoted_span_for_packet` MUST
+    // account for the actual TCP header length (28B, not 20B) so PTB repair never
+    // treats option bytes as TCP payload or marks the first 8 bytes of the next segment.
+    use crate::test_support::{addr4, drain_endpoint, exchange_endpoints, SimpleProvider};
+    use ntcp_path::ContextId;
+
+    for with_pmtud in [true, false] {
+        let local = addr4(1, 42_200 + u16::from(with_pmtud));
+        let remote = addr4(2, 8082);
+        let ctx = ContextId::new(204 + u64::from(with_pmtud));
+        let local_v4 = match local.ip() {
+            core::net::IpAddr::V4(v4) => v4,
+            _ => unreachable!(),
+        };
+        let mut provider = SimpleProvider::new(204 + u64::from(with_pmtud), local_v4);
+        let c_a = ConnectionConfig {
+            pmtud: with_pmtud.then(|| crate::PmtudConfig::new(1500)),
+            accecn: true,
+            ecn: true,
+            mss: 1460,
+            timestamps: false,
+            sack: true,
+            rack: false,
+            nagle: false,
+            delayed_ack_us: 0,
+            initial_window: InitialWindow::Iw10,
+            send_capacity: 16_384,
+            receive_capacity: 16_384,
+            ..Default::default()
+        };
+        let c_b = ConnectionConfig { pmtud: None, ..c_a.clone() };
+        let open_transport = crate::ActiveOpenOptions::from(&c_a);
+        let mut a = crate::Endpoint::new(
+            crate::EndpointConfig { max_connections: 4, max_listeners: 2, connection: c_a, ..Default::default() },
+            [9; 32],
+            0,
+            |_| true,
+        )
+        .unwrap();
+        a.enable_managed_paths(ctx).unwrap();
+        let mut b = crate::Endpoint::new(
+            crate::EndpointConfig { max_connections: 4, max_listeners: 2, connection: c_b, ..Default::default() },
+            [10; 32],
+            0,
+            |_| true,
+        )
+        .unwrap();
+        let listener = b.listen(remote, 4).unwrap();
+        let client = a
+            .connect_with_path_provider(
+                0,
+                local,
+                remote,
+                crate::ManagedOpenOptions {
+                    transport: open_transport,
+                    dscp: 0,
+                    ipv4_options: crate::OutgoingIpv4Options::default(),
+                    registration: None,
+                    receive_authority: None,
+                },
+                &mut provider,
+            )
+            .unwrap();
+        exchange_endpoints(&mut a, &mut b, 1);
+        let server = b.accept(listener).unwrap();
+
+        // Have server send 1 small ECT(0) segment so client's r_e0b changes and its very
+        // next data packet emits a 1-field (8-byte padded) AccECN option (28B TCP header).
+        b.write(server, b"ping").unwrap();
+        for (pkt, raw) in drain_endpoint(&mut b, 5) {
+            a.input_with_traffic_class(6, pkt.ip, pkt.ecn, &raw).unwrap();
+        }
+
+        // Client writes 2 full segments: Seg 1 has 8-byte AccECN option (1452B payload, 28B TCP,
+        // 1500B IP), Seg 2 has plain 20B TCP header (1460B payload, 1500B IP).
+        a.write(client, &[0xAB; 2912]).unwrap();
+        let out_pkts = drain_endpoint(&mut a, 10);
+        assert_eq!(out_pkts.len(), 2);
+        let seg1 = wire::parse(out_pkts[0].0.ip, &out_pkts[0].1).unwrap();
+        let seg2 = wire::parse(out_pkts[1].0.ip, &out_pkts[1].1).unwrap();
+        assert!(seg1.options.accecn.is_some(), "Seg 1 must carry an AccECN option");
+        assert_eq!(seg1.raw_options.len(), 8, "Seg 1 must carry an 8-byte AccECN option");
+        assert_eq!(seg1.payload.len(), 1452);
+        assert_eq!(out_pkts[0].1.len() + 20, 1500);
+        assert_eq!(seg2.header.sequence, seg1.header.sequence.wrapping_add(1452));
+        assert_eq!(seg2.payload.len(), 1460);
+
+        let scoped = crate::ScopedTuple::new(
+            crate::Tuple { local, remote },
+            None,
+        )
+        .unwrap();
+        let (owner, correlated) = a.quoted_segment(scoped, seg1.header.sequence, 1500, 20).unwrap();
+        assert_eq!(owner, client);
+        let correlated = correlated.expect("in-window Seg 1 quote must correlate");
+        assert_eq!(
+            (correlated.start, correlated.end),
+            (seg1.header.sequence, seg1.header.sequence.wrapping_add(1452)),
+            "with_pmtud={with_pmtud}: quoted_segment MUST exclude 8-byte AccECN option from TCP payload span"
+        );
+
+        if with_pmtud {
+            let report = crate::CorrelatedPmtu {
+                segment: correlated,
+                quoted_packet_len: 1500,
+                candidate_mtu: 1200,
+                current_path: true,
+                path_estimate: Some(1500),
+            };
+            let outcome = a.correlated_pmtu_feedback(12, client, report).unwrap();
+            assert_eq!(outcome.feedback, crate::PmtuFeedback::Decreased { mtu: 1200 });
+
+            // Emit first PTB repair fragment, deliver to peer + return ACK so remaining
+            // PTB work drains, and verify EVERY repaired byte stays strictly inside Seg 1
+            // ([seq1 .. seq1 + 1452)) — ZERO bytes of Seg 2 are ever marked or retransmitted!
+            let seg1_end = Seq(seg1.header.sequence.wrapping_add(1452));
+            let mut repaired_end = Seq(seg1.header.sequence);
+            let mut t = 13u64;
+            for _ in 0..4 {
+                let mut progressed = false;
+                for (pkt, raw) in drain_endpoint(&mut a, t) {
+                    let parsed = wire::parse(pkt.ip, &raw).unwrap();
+                    let end = Seq(parsed.header.sequence).wrapping_add(parsed.payload.len() as u32);
+                    assert!(
+                        !end.after(seg1_end),
+                        "PTB repair must NEVER spill into Seg 2 (got end={}, seg1_end={})",
+                        end.0,
+                        seg1_end.0
+                    );
+                    if end.after(repaired_end) {
+                        repaired_end = end;
+                    }
+                    b.input(t + 1, pkt.ip, &raw).unwrap();
+                    for (ack_pkt, ack_raw) in drain_endpoint(&mut b, t + 1) {
+                        a.input(t + 2, ack_pkt.ip, &ack_raw).unwrap();
+                    }
+                    progressed = true;
+                    t += 5;
+                }
+                if !progressed {
+                    break;
+                }
+            }
+            assert_eq!(
+                repaired_end, seg1_end,
+                "PTB repair must cover exact Seg 1 payload [seq1 .. seq1+1452) and nothing of Seg 2"
+            );
+        }
+    }
+}
+
+#[test]
+fn ptb_explicit_mtu_prefers_exact_ip_len_over_shorter_retransmit_plus_20() {
+    // Regression [Astra4 P2 #8]: when PMTU history holds a 1,500B original AND a 1,480B
+    // retransmit at the same start seq (1480 + 20 == 1500), an explicit non-zero MTU PTB
+    // MUST match the 1,500B original (and MUST NOT apply legacy IPv4 +20 matching even if
+    // the 1,500B original was evicted), preserving the final 20 bytes of the 1,500B original.
+    let cfg = ConnectionConfig {
+        pmtud: Some(crate::PmtudConfig {
+            initial_search_low: Some(1500),
+            ..crate::PmtudConfig::new(1500)
+        }),
+        mss: 1460,
+        timestamps: false,
+        sack: true,
+        rack: true,
+        nagle: false,
+        delayed_ack_us: 0,
+        initial_window: InitialWindow::Iw10,
+        send_capacity: 131_072,
+        receive_capacity: 131_072,
+        ..Default::default()
+    };
+
+    // Subcase A: 1,480B retransmit sits at an EARLIER ring slot than the 1,500B original
+    // (after ring wrap) -> exact 1,500B match MUST win over 1,480 + 20 for BOTH explicit MTU
+    // and legacy candidate=0!
+    {
+        let (mut a, _) = pair(cfg.clone(), 100);
+        // Advance ring cursor `next` to 63 by sending & acking 63 packets first so the next
+        // 1,500B original lands in slot 63 and the following 1,480B retransmit wraps to slot 0!
+        for step in 0..63u64 {
+            let s = a.snd_una;
+            a.write(&[0x31; 1460]).unwrap();
+            let raw = packet(&mut a, 40 + step);
+            assert_eq!(raw.len() + 20, 1500);
+            ack_a(&mut a, 40 + step, s.wrapping_add(1460), 65_535);
+        }
+        let seq1 = a.snd_una;
+        a.write(&[0x32; 1460]).unwrap();
+        let orig = packet(&mut a, 200);
+        assert_eq!(orig.len() + 20, 1500);
+        // Record a 1,480B retransmit at the same seq1 (lands in slot 0, BEFORE slot 63!).
+        a.cold
+            .pmtud
+            .as_mut()
+            .unwrap()
+            .sent(seq1, seq1.wrapping_add(1440), 1480, 20, true);
+
+        // Explicit MTU and unknown-candidate `quoted_span_for_packet` MUST return full 1460B span!
+        assert_eq!(
+            a.quoted_span_for_packet(seq1.0, 1500, 20),
+            Some((seq1.0, seq1.wrapping_add(1460).0)),
+            "quoted_span_for_packet MUST prefer exact 1500B match over slot-0 1480B+20"
+        );
+        assert_eq!(
+            a.quoted_span_for_packet_with_candidate(seq1.0, 1500, 20, Some(1400)),
+            Some((seq1.0, seq1.wrapping_add(1460).0)),
+            "explicit non-zero candidate MUST match exact 1500B original"
+        );
+        // Even legacy candidate=0 MUST prefer exact 1500B match before considering +20!
+        assert_eq!(
+            a.quoted_span_for_packet_with_candidate(seq1.0, 1500, 20, Some(0)),
+            Some((seq1.0, seq1.wrapping_add(1460).0)),
+            "candidate=0 MUST still prefer exact 1500B match over 1480B+20"
+        );
+        // Legacy candidate=0 with buggy 4.2BSD +20 length (1520) STILL matches 1500B original!
+        assert_eq!(
+            a.quoted_span_for_packet_with_candidate(seq1.0, 1520, 20, Some(0)),
+            Some((seq1.0, seq1.wrapping_add(1460).0)),
+            "legacy zero-MTU PTB with 1520B (+20) MUST still match 1500B original"
+        );
+
+        // `pmtu_feedback` with explicit MTU 1400 MUST mark all 1460 payload bytes (not 1440)!
+        assert!(a.pmtu_feedback(210, seq1.0, 1500, 20, 1400).unwrap());
+        assert_eq!(
+            a.cold.ptb.pending, 1460,
+            "PTB with explicit MTU MUST mark all 1,460 payload bytes of the 1,500B original"
+        );
+    }
+
+    // Subcase B: 1,500B original evicted from PMTU ring while 1,480B retransmit remains ->
+    // explicit non-zero MTU PTB MUST NOT match 1,480B via legacy +20 and miss final 20 bytes!
+    {
+        let (mut a, _) = pair(cfg, 200);
+        let seq1 = a.snd_una;
+        a.write(&[0x33; 1460]).unwrap();
+        let orig = packet(&mut a, 40);
+        assert_eq!(orig.len() + 20, 1500);
+        // Evict seq1's 1,500B entry from the 64-slot PMTU ring by recording 64 later sends.
+        for k in 1..=64u32 {
+            let s = seq1.wrapping_add(k * 1460);
+            a.cold
+                .pmtud
+                .as_mut()
+                .unwrap()
+                .sent(s, s.wrapping_add(1460), 1500, 20, false);
+        }
+        // Record a 1,480B retransmit at seq1 (1480 + 20 == 1500).
+        a.cold
+            .pmtud
+            .as_mut()
+            .unwrap()
+            .sent(seq1, seq1.wrapping_add(1440), 1480, 20, true);
+
+        assert_eq!(
+            a.quoted_span_for_packet(seq1.0, 1500, 20),
+            Some((seq1.0, seq1.wrapping_add(1460).0)),
+            "quoted_span_for_packet MUST NOT match evicted original against 1480B retransmit via +20"
+        );
+        assert_eq!(
+            a.quoted_span_for_packet_with_candidate(seq1.0, 1500, 20, Some(1400)),
+            Some((seq1.0, seq1.wrapping_add(1460).0)),
+            "explicit MTU=1400 MUST NOT match 1480B retransmit via legacy +20"
+        );
+    }
+}
+
+#[test]
+fn ptb_rack_fallback_does_not_shrink_original_span_after_shorter_retransmit() {
+    // Regression [Astra4 P2 #9]: when a 1,500B original packet is evicted from the PMTU ring
+    // and a shorter prefix was retransmitted at MTU 1,492 (1,452B payload), `quoted_span_for_packet`
+    // MUST NOT invert `rack.head_transmission()` against 1,500B to invent a bogus 28B TCP header
+    // and miss the final 8 bytes of the 1,500B original.
+    let cfg = ConnectionConfig {
+        pmtud: Some(crate::PmtudConfig {
+            initial_search_low: Some(1500),
+            ..crate::PmtudConfig::new(1500)
+        }),
+        mss: 1460,
+        timestamps: false,
+        sack: true,
+        rack: true,
+        prr: false,
+        tlp: false,
+        frto: false,
+        nagle: false,
+        delayed_ack_us: 0,
+        initial_window: InitialWindow::Iw10,
+        send_capacity: 131_072,
+        receive_capacity: 131_072,
+        ..Default::default()
+    };
+    let (mut a, _) = pair(cfg, 300);
+    let seq1 = a.snd_una;
+    a.write(&[0x44; 4 * 1460]).unwrap();
+    for step in 0..4u64 {
+        let raw = packet(&mut a, 40 + step);
+        assert_eq!(raw.len() + 20, 1500);
+    }
+
+    // Evict seq1's 1,500B original entry from the 64-slot PMTU ring.
+    for k in 4..68u32 {
+        let s = seq1.wrapping_add(k * 1460);
+        a.cold
+            .pmtud
+            .as_mut()
+            .unwrap()
+            .sent(s, s.wrapping_add(1460), 1500, 20, false);
+    }
+
+    // Shrink first-hop MTU to 1,492 (1,452B payload) and trigger a shorter prefix retransmit
+    // of seq1 via SACK fast recovery so `rack.head_transmission(seq1)` returns `seq1 + 1452`!
+    a.set_first_hop_mtu(100, 1492).unwrap();
+    let rcv_nxt = a.receive.next();
+    inject_sack(
+        &mut a,
+        110,
+        rcv_nxt,
+        seq1,
+        ACK,
+        65_535,
+        &[],
+        &[(seq1.wrapping_add(1460).0, seq1.wrapping_add(4 * 1460).0)],
+    );
+    assert!(a.sack_recovery.is_some());
+    let retx = packet(&mut a, 110);
+    let retx_seg = wire::parse(ip(a.tuple()), &retx).unwrap();
+    assert_eq!(retx_seg.header.sequence, seq1.0);
+    assert_eq!(retx_seg.payload.len(), 1452);
+    assert_eq!(retx.len() + 20, 1492);
+    assert_eq!(
+        a.rack.head_transmission(seq1).map(|(end, _)| end),
+        Some(seq1.wrapping_add(1452)),
+        "test setup: RACK head_transmission must point to shorter 1452B retransmit"
+    );
+
+    // Delayed PTB for the original 1,500B packet arrives: MUST return full 1,460B span
+    // (NOT shrink to 1,452B by inventing a bogus 28B TCP header)!
+    assert_eq!(
+        a.quoted_span_for_packet(seq1.0, 1500, 20),
+        Some((seq1.0, seq1.wrapping_add(1460).0)),
+        "PTB RACK fallback MUST NOT invert shorter 1492B retransmit to under-mark final 8 bytes of 1500B original"
+    );
+    // And marking that quoted span via `note_ptb_drop` MUST include the final 8 bytes [1452..1460)
+    // (which were not yet retransmitted), whereas a shrunk 1,452B span would mark 0 remaining bytes!
+    let (start, end) = a.quoted_span_for_packet(seq1.0, 1500, 20).unwrap();
+    assert!(a.note_ptb_drop(Seq(start), Seq(end)));
+    assert_eq!(
+        a.cold.ptb.pending, 8,
+        "final 8 never-retransmitted bytes [seq1+1452..seq1+1460) MUST be marked for PTB repair (not 0)"
+    );
+}
+
+#[test]
+fn ptb_gso_rack_fallback_preserves_exact_segment_boundary_after_route_rebind() {
+    // Regression [Astra5 P2 #14]: 2-segment GSO (2 x 1448B payload, 1500B IPv4, 32B TCP
+    // header with 12B SACK option) after managed route rebind clears the PMTU flight ring.
+    // `orig.original_end` is the GSO aggregate end (+2896), whereas `rack.head_transmission`
+    // is the authentic physical segment end (+1448) when `orig.successful_retries == 0`.
+    // PTB fallback MUST mark exact `[seq1, seq1 + 1448)` and NEVER leak 12 bytes from seg 2!
+    use crate::test_support::{addr4, drain_endpoint, SimpleProvider};
+    use ntcp_path::{ContextId, IpPrefix, NextHop, Route};
+
+    let ctx = ContextId::new(142);
+    let local = addr4(1, 46_014);
+    let remote = addr4(2, 8014);
+    let local_v4 = match local.ip() {
+        core::net::IpAddr::V4(v4) => v4,
+        _ => unreachable!(),
+    };
+    let mut provider = SimpleProvider::new(142, local_v4);
+
+    let c_a = ConnectionConfig {
+        pmtud: Some(crate::PmtudConfig {
+            initial_search_low: Some(1500),
+            ..crate::PmtudConfig::new(1500)
+        }),
+        mss: 1460,
+        timestamps: false,
+        sack: true,
+        rack: true,
+        prr: false,
+        tlp: false,
+        frto: false,
+        nagle: false,
+        delayed_ack_us: 0,
+        initial_window: InitialWindow::Iw10,
+        send_capacity: 65_536,
+        receive_capacity: 65_536,
+        ..Default::default()
+    };
+    let c_b = ConnectionConfig { pmtud: None, ..c_a.clone() };
+    let open_transport = crate::ActiveOpenOptions::from(&c_a);
+    let mut a = crate::Endpoint::new(
+        crate::EndpointConfig { max_connections: 4, max_listeners: 2, connection: c_a, ..Default::default() },
+        [15; 32],
+        0,
+        |_| true,
+    )
+    .unwrap();
+    a.enable_managed_paths(ctx).unwrap();
+    let mut b = crate::Endpoint::new(
+        crate::EndpointConfig { max_connections: 4, max_listeners: 2, connection: c_b, ..Default::default() },
+        [16; 32],
+        0,
+        |_| true,
+    )
+    .unwrap();
+    let listener = b.listen(remote, 4).unwrap();
+    let client = a
+        .connect_with_path_provider(
+            0,
+            local,
+            remote,
+            crate::ManagedOpenOptions {
+                transport: open_transport,
+                dscp: 0,
+                ipv4_options: crate::OutgoingIpv4Options::default(),
+                registration: None,
+                receive_authority: None,
+            },
+            &mut provider,
+        )
+        .unwrap();
+    // Complete 3-way handshake with a 100ms RTT so `RACK.min_rtt = 100ms` (reo_wnd = 25ms)
+    // and unrelated RACK recovery does not fire on Seg 2 during the microseconds-apart PTB steps.
+    for (pkt, raw) in drain_endpoint(&mut a, 0) {
+        b.input(50_000, pkt.ip, &raw).unwrap();
+    }
+    for (pkt, raw) in drain_endpoint(&mut b, 50_000) {
+        a.input(100_000, pkt.ip, &raw).unwrap();
+    }
+    for (pkt, raw) in drain_endpoint(&mut a, 100_000) {
+        b.input(150_000, pkt.ip, &raw).unwrap();
+    }
+    let server = b.accept(listener).unwrap();
+    a.enable_output_reservations_with_gso(
+        2,
+        crate::GsoLimits { max_bytes: 8192, max_segments: 4 },
+    )
+    .unwrap();
+
+    let mut out = [0u8; 4096];
+
+    // Deliver an out-of-order segment from `b` to `a` (drop seg 1, deliver seg 2) so `a`
+    // attaches a 12-byte SACK option (32-byte TCP header) on every outgoing GSO segment!
+    b.write(server, &[0x51; 2 * 1460]).unwrap();
+    let b_pkts = drain_endpoint(&mut b, 200_005);
+    assert_eq!(b_pkts.len(), 2);
+    a.input(200_006, b_pkts[1].0.ip, &b_pkts[1].1).unwrap();
+    // Drain the immediate SACK ACK first so the subsequent write emits clean 2x1448B GSO.
+    let (ack_p, ack_att) = a.poll_reserved_transmit_for(200_007, client, &mut out, 1).unwrap();
+    assert!(ack_p.packet.is_some());
+    assert!(a.accept_transmit(200_007, ack_att.unwrap()).unwrap());
+
+    // Emit 2-segment GSO (2 x 1448B payload, 32B TCP header with 12B SACK option, 1500B IPv4).
+    a.write(client, &[0x52; 2 * 1448]).unwrap();
+    let (gso_p, gso_att) = a.poll_reserved_transmit_for(300_000, client, &mut out, 1).unwrap();
+    assert!(gso_p.packet.is_some());
+    let limits = crate::TransmitGroupLimits {
+        max_bytes: 8192,
+        max_segments: 4,
+        allow_psh: true,
+        allow_cwr: true,
+        allow_options: true,
+    };
+    let grp = a.prepare_transmit_group(gso_att.unwrap(), limits).unwrap().unwrap();
+    let view = a.transmit_group(grp).unwrap();
+    assert_eq!(view.segment_count, 2);
+    assert_eq!(view.segment_payload_len, 1448);
+    assert_eq!(view.options.len(), 12, "GSO segments must carry 12-byte SACK option (32B TCP header)");
+    assert_eq!(view.payload_len, 2 * 1448);
+    let seq1 = Seq(view.header.sequence);
+    let seq2 = seq1.wrapping_add(1448);
+    let seq_end = seq1.wrapping_add(2 * 1448);
+    assert!(
+        a.accept_transmit_group_submitted(
+            300_000,
+            grp,
+            crate::PhysicalReceipt { ip_packet_len: 1500, dont_fragment: true },
+        )
+        .unwrap()
+    );
+
+    // Trigger a real managed route rebind to clear the PMTU flight ring while RACK retains
+    // the 2-segment GSO aggregate with `successful_retries == 0`.
+    let old = a.managed_path(client).unwrap().binding;
+    let replacement = Route {
+        destination: IpPrefix::new(core::net::Ipv4Addr::UNSPECIFIED.into(), 0).unwrap(),
+        source: None,
+        dscp: None,
+        link: provider.link,
+        next_hop: NextHop::OnLink,
+        metric: 1,
+    };
+    provider
+        .service
+        .replace_route(old.snapshot.key().route(), replacement)
+        .unwrap();
+    let (new_client, new_snapshot) = provider
+        .service
+        .rebind(old.client, old.snapshot.key().request())
+        .unwrap();
+    assert_ne!(new_snapshot.path(), old.snapshot.path());
+    a.apply_path_budget(
+        client,
+        crate::PreparedPath { client: new_client, snapshot: new_snapshot },
+    )
+    .unwrap();
+
+    let scoped = crate::ScopedTuple::new(crate::Tuple { local, remote }, None).unwrap();
+
+    // PTB quoting Segment 1 (1500B IPv4, 20B IP header): MUST return exact [seq1, seq1 + 1448)
+    // and NEVER spill 12 bytes into unquoted Segment 2!
+    let (owner1, seg1_corr) = a.quoted_segment(scoped, seq1.0, 1500, 20).unwrap();
+    assert_eq!(owner1, client);
+    let seg1_corr = seg1_corr.expect("in-window GSO segment 1 quote must correlate");
+    assert_eq!(
+        (seg1_corr.start, seg1_corr.end),
+        (seq1.0, seq2.0),
+        "GSO RACK fallback MUST return exact 1448B boundary for segment 1 (NOT 1460B)"
+    );
+
+    // PTB quoting Segment 2 (1500B IPv4, 20B IP header): MUST return exact [seq2, seq_end)!
+    let (owner2, seg2_corr) = a.quoted_segment(scoped, seq2.0, 1500, 20).unwrap();
+    assert_eq!(owner2, client);
+    let seg2_corr = seg2_corr.expect("in-window GSO segment 2 quote must correlate");
+    assert_eq!(
+        (seg2_corr.start, seg2_corr.end),
+        (seq2.0, seq_end.0),
+        "GSO RACK fallback MUST return exact 1448B boundary for segment 2"
+    );
+
+    // Feed correlated PTB feedback (MTU=1200) for Segment 1 and verify EVERY repaired byte
+    // stays strictly inside [seq1, seq1 + 1448) — ZERO bytes of Segment 2 retransmitted!
+    let report = crate::CorrelatedPmtu {
+        segment: seg1_corr,
+        quoted_packet_len: 1500,
+        candidate_mtu: 1200,
+        current_path: true,
+        path_estimate: Some(1500),
+    };
+    let outcome = a.correlated_pmtu_feedback(300_012, client, report).unwrap();
+    assert_eq!(outcome.feedback, crate::PmtuFeedback::Decreased { mtu: 1200 });
+
+    // First PTB repair fragment (under PTB restart gate: 1 fragment before ACK progress).
+    let (p1, att1) = a.poll_reserved_transmit_for(300_013, client, &mut out, 1).unwrap();
+    let pkt1 = p1.packet.expect("first PTB repair fragment must emit");
+    let seg1_f1 = wire::parse(pkt1.ip, &out[..pkt1.len]).unwrap();
+    let f1_len = seg1_f1.payload.len();
+    let f1_end = Seq(seg1_f1.header.sequence).wrapping_add(f1_len as u32);
+    assert_eq!(seg1_f1.header.sequence, seq1.0);
+    assert!(!f1_end.after(seq2));
+    let raw1 = out[..pkt1.len].to_vec();
+    assert!(a.accept_transmit(300_013, att1.unwrap()).unwrap());
+    b.input(300_014, pkt1.ip, &raw1).unwrap();
+    for (ack_pkt, ack_raw) in drain_endpoint(&mut b, 300_014) {
+        a.input(300_015, ack_pkt.ip, &ack_raw).unwrap();
+    }
+
+    // Second PTB repair fragment MUST finish at exact `seq2` (1448 total bytes, NEVER 1460),
+    // and NO further PTB bytes may remain pending!
+    let (p2, att2) = a.poll_reserved_transmit_for(300_016, client, &mut out, 1).unwrap();
+    let pkt2 = p2.packet.expect("second PTB repair fragment must emit");
+    let seg1_f2 = wire::parse(pkt2.ip, &out[..pkt2.len]).unwrap();
+    let f2_len = seg1_f2.payload.len();
+    let f2_end = Seq(seg1_f2.header.sequence).wrapping_add(f2_len as u32);
+    assert_eq!(seg1_f2.header.sequence, f1_end.0);
+    assert_eq!(
+        f2_end, seq2,
+        "PTB repair MUST end at exact seg 1 boundary {} (never spilling 12 bytes into seg 2!)",
+        seq2.0
+    );
+    assert_eq!(
+        f1_len + f2_len,
+        1448,
+        "PTB repair for GSO segment 1 MUST retransmit exact 1448 bytes (never 1460)"
+    );
+    assert!(a.accept_transmit(300_016, att2.unwrap()).unwrap());
+    let (p3, att3) = a.poll_reserved_transmit_for(300_016, client, &mut out, 1).unwrap();
+    assert!(
+        p3.packet.is_none() && att3.is_none(),
+        "ZERO bytes of unquoted GSO segment 2 may be queued for PTB repair"
+    );
+}
+
+#[test]
+fn ptb_gso_rack_fallback_committed_1us_apart_and_duplicate_ptb_after_partial_repair() {
+    // Regression [Astra6 P2 #13]: immutable `original_tcp_hdr_len` in RACK MUST preserve
+    // the exact 32-byte TCP header (1448B payload) of GSO segments after route rebind clears
+    // `pmtud.sent`, both when:
+    //   (A) the 2x1448B GSO segments are committed 1 us apart (distinct `sent` timestamps), and
+    //   (B) a duplicate 1500B PTB arrives after the first `[0, 1148)` repair fragment is accepted
+    //       (`successful_retries == 1`), so ONLY `[1148, 1448)` is repaired (0 bytes from seg 2).
+    use crate::test_support::{addr4, drain_endpoint, SimpleProvider};
+    use ntcp_path::{ContextId, IpPrefix, NextHop, Route};
+
+    for subcase in ["1us_apart", "duplicate_ptb_after_partial_repair"] {
+        let idx = u64::from(subcase == "duplicate_ptb_after_partial_repair");
+        let ctx = ContextId::new(143 + idx);
+        let local = addr4(1, 46_020 + idx as u16);
+        let remote = addr4(2, 8020 + idx as u16);
+        let local_v4 = match local.ip() {
+            core::net::IpAddr::V4(v4) => v4,
+            _ => unreachable!(),
+        };
+        let mut provider = SimpleProvider::new(143 + idx, local_v4);
+        let c_a = ConnectionConfig {
+            pmtud: Some(crate::PmtudConfig {
+                initial_search_low: Some(1500),
+                ..crate::PmtudConfig::new(1500)
+            }),
+            mss: 1460,
+            timestamps: false,
+            sack: true,
+            rack: true,
+            prr: false,
+            tlp: false,
+            frto: false,
+            nagle: false,
+            delayed_ack_us: 0,
+            initial_window: InitialWindow::Iw10,
+            send_capacity: 65_536,
+            receive_capacity: 65_536,
+            ..Default::default()
+        };
+        let c_b = ConnectionConfig { pmtud: None, ..c_a.clone() };
+        let open_transport = crate::ActiveOpenOptions::from(&c_a);
+        let mut a = crate::Endpoint::new(
+            crate::EndpointConfig { max_connections: 4, max_listeners: 2, connection: c_a, ..Default::default() },
+            [17 + idx as u8; 32],
+            0,
+            |_| true,
+        )
+        .unwrap();
+        a.enable_managed_paths(ctx).unwrap();
+        let mut b = crate::Endpoint::new(
+            crate::EndpointConfig { max_connections: 4, max_listeners: 2, connection: c_b, ..Default::default() },
+            [19 + idx as u8; 32],
+            0,
+            |_| true,
+        )
+        .unwrap();
+        let listener = b.listen(remote, 4).unwrap();
+        let client = a
+            .connect_with_path_provider(
+                0,
+                local,
+                remote,
+                crate::ManagedOpenOptions {
+                    transport: open_transport,
+                    dscp: 0,
+                    ipv4_options: crate::OutgoingIpv4Options::default(),
+                    registration: None,
+                    receive_authority: None,
+                },
+                &mut provider,
+            )
+            .unwrap();
+        for (pkt, raw) in drain_endpoint(&mut a, 0) {
+            b.input(50_000, pkt.ip, &raw).unwrap();
+        }
+        for (pkt, raw) in drain_endpoint(&mut b, 50_000) {
+            a.input(100_000, pkt.ip, &raw).unwrap();
+        }
+        for (pkt, raw) in drain_endpoint(&mut a, 100_000) {
+            b.input(150_000, pkt.ip, &raw).unwrap();
+        }
+        let server = b.accept(listener).unwrap();
+        a.enable_output_reservations_with_gso(
+            2,
+            crate::GsoLimits { max_bytes: 8192, max_segments: 4 },
+        )
+        .unwrap();
+
+        let mut out = [0u8; 4096];
+        // Deliver OOO segment from `b` to `a` so `a` carries a 12B SACK option (32B TCP header).
+        b.write(server, &[0x61; 2 * 1460]).unwrap();
+        let b_pkts = drain_endpoint(&mut b, 200_005);
+        assert_eq!(b_pkts.len(), 2);
+        a.input(200_006, b_pkts[1].0.ip, &b_pkts[1].1).unwrap();
+        let (ack_p, ack_att) = a.poll_reserved_transmit_for(200_007, client, &mut out, 1).unwrap();
+        assert!(ack_p.packet.is_some());
+        assert!(a.accept_transmit(200_007, ack_att.unwrap()).unwrap());
+
+        // Emit 2-segment GSO (2 x 1448B payload, 32B TCP header, 1500B IPv4).
+        a.write(client, &[0x62; 2 * 1448]).unwrap();
+        let (gso_p1, gso_att1) = a.poll_reserved_transmit_for(300_000, client, &mut out, 1).unwrap();
+        let pkt_g1 = gso_p1.packet.expect("GSO reservation must emit");
+        let (seq1, seq2) = if subcase == "1us_apart" {
+            // Commit segment 1 at t = 300_000 and segment 2 at t = 300_001 (1 us apart!).
+            let s1 = {
+                let parsed1 = wire::parse(pkt_g1.ip, &out[..pkt_g1.len]).unwrap();
+                assert_eq!((parsed1.raw_options.len(), parsed1.payload.len()), (12, 1448));
+                parsed1.header.sequence
+            };
+            assert!(a.accept_transmit(300_000, gso_att1.unwrap()).unwrap());
+            let (gso_p2, gso_att2) = a.poll_reserved_transmit_for(300_001, client, &mut out, 1).unwrap();
+            let pkt_g2 = gso_p2.packet.expect("GSO segment 2 must emit");
+            let s2 = {
+                let parsed2 = wire::parse(pkt_g2.ip, &out[..pkt_g2.len]).unwrap();
+                assert_eq!((parsed2.raw_options.len(), parsed2.payload.len()), (12, 1448));
+                assert_eq!(parsed2.header.sequence, s1.wrapping_add(1448));
+                parsed2.header.sequence
+            };
+            assert!(a.accept_transmit(300_001, gso_att2.unwrap()).unwrap());
+            (Seq(s1), Seq(s2))
+        } else {
+            let limits = crate::TransmitGroupLimits {
+                max_bytes: 8192,
+                max_segments: 4,
+                allow_psh: true,
+                allow_cwr: true,
+                allow_options: true,
+            };
+            let grp = a.prepare_transmit_group(gso_att1.unwrap(), limits).unwrap().unwrap();
+            let view = a.transmit_group(grp).unwrap();
+            assert_eq!((view.segment_count, view.segment_payload_len, view.options.len()), (2, 1448, 12));
+            let s1 = Seq(view.header.sequence);
+            let s2 = s1.wrapping_add(1448);
+            assert!(
+                a.accept_transmit_group_submitted(
+                    300_000,
+                    grp,
+                    crate::PhysicalReceipt { ip_packet_len: 1500, dont_fragment: true },
+                )
+                .unwrap()
+            );
+            (s1, s2)
+        };
+
+        // Trigger real managed route rebind to clear `pmtud.sent`.
+        let old = a.managed_path(client).unwrap().binding;
+        let replacement = Route {
+            destination: IpPrefix::new(core::net::Ipv4Addr::UNSPECIFIED.into(), 0).unwrap(),
+            source: None,
+            dscp: None,
+            link: provider.link,
+            next_hop: NextHop::OnLink,
+            metric: 1,
+        };
+        provider.service.replace_route(old.snapshot.key().route(), replacement).unwrap();
+        let (new_client, new_snapshot) =
+            provider.service.rebind(old.client, old.snapshot.key().request()).unwrap();
+        a.apply_path_budget(
+            client,
+            crate::PreparedPath { client: new_client, snapshot: new_snapshot },
+        )
+        .unwrap();
+
+        let scoped = crate::ScopedTuple::new(crate::Tuple { local, remote }, None).unwrap();
+        let (owner1, corr1) = a.quoted_segment(scoped, seq1.0, 1500, 20).unwrap();
+        assert_eq!(owner1, client);
+        let corr1 = corr1.expect("segment 1 quote must correlate");
+        assert_eq!(
+            (corr1.start, corr1.end),
+            (seq1.0, seq2.0),
+            "{subcase}: quoted_segment MUST return exact 1448B boundary (0 bytes from seg 2)"
+        );
+
+        let report1 = crate::CorrelatedPmtu {
+            segment: corr1,
+            quoted_packet_len: 1500,
+            candidate_mtu: 1200,
+            current_path: true,
+            path_estimate: Some(1500),
+        };
+        let outcome1 = a.correlated_pmtu_feedback(300_012, client, report1).unwrap();
+        assert_eq!(outcome1.feedback, crate::PmtuFeedback::Decreased { mtu: 1200 });
+
+        // Emit and accept 1st PTB repair fragment [seq1, seq1 + 1148).
+        let (p1, att1) = a.poll_reserved_transmit_for(300_013, client, &mut out, 1).unwrap();
+        let pkt1 = p1.packet.expect("first PTB repair fragment must emit");
+        let seg1_f1 = wire::parse(pkt1.ip, &out[..pkt1.len]).unwrap();
+        assert_eq!((seg1_f1.header.sequence, seg1_f1.payload.len()), (seq1.0, 1148));
+        let raw1 = out[..pkt1.len].to_vec();
+        assert!(a.accept_transmit(300_013, att1.unwrap()).unwrap());
+
+        if subcase == "duplicate_ptb_after_partial_repair" {
+            // Duplicate 1500B PTB arrives AFTER [seq1, seq1 + 1148) was accepted (`successful_retries == 1`)!
+            let (_, dup_corr) = a.quoted_segment(scoped, seq1.0, 1500, 20).unwrap();
+            let dup_corr = dup_corr.expect("duplicate PTB quote must correlate");
+            assert_eq!(
+                (dup_corr.start, dup_corr.end),
+                (seq1.0, seq2.0),
+                "duplicate PTB after [0, 1148) repair MUST still resolve exact [seq1, seq1+1448) (0 bytes from seg 2)"
+            );
+            let dup_report = crate::CorrelatedPmtu {
+                segment: dup_corr,
+                quoted_packet_len: 1500,
+                candidate_mtu: 1200,
+                current_path: true,
+                path_estimate: Some(1200),
+            };
+            let _ = a.correlated_pmtu_feedback(300_014, client, dup_report).unwrap();
+        }
+
+        // Deliver fragment 1 to `b` and return ACK -> remaining PTB repair MUST be exact [seq1+1148, seq1+1448)!
+        b.input(300_015, pkt1.ip, &raw1).unwrap();
+        for (ack_pkt, ack_raw) in drain_endpoint(&mut b, 300_015) {
+            a.input(300_016, ack_pkt.ip, &ack_raw).unwrap();
+        }
+        let (p2, att2) = a.poll_reserved_transmit_for(300_017, client, &mut out, 1).unwrap();
+        let pkt2 = p2.packet.expect("second PTB repair fragment must emit");
+        let seg1_f2 = wire::parse(pkt2.ip, &out[..pkt2.len]).unwrap();
+        assert_eq!(
+            (seg1_f2.header.sequence, seg1_f2.payload.len()),
+            (seq1.wrapping_add(1148).0, 300),
+            "{subcase}: remaining PTB repair MUST be exact [1148, 1448) (0 bytes from seg 2)"
+        );
+        assert!(a.accept_transmit(300_017, att2.unwrap()).unwrap());
+        let (p3, att3) = a.poll_reserved_transmit_for(300_017, client, &mut out, 1).unwrap();
+        assert!(
+            p3.packet.is_none() && att3.is_none(),
+            "{subcase}: ZERO bytes of seg 2 may be retransmitted"
+        );
+    }
+}
+
+#[test]
+fn ptb_rack_fallback_after_tlp_and_route_rebind_repairs_full_1460_tail() {
+    // Regression [Astra6 P2 #14]: 1460B original segment (20B TCP hdr, 1500B IPv4) +
+    // interior TLP `[1420, 1440)` + route rebind clearing `pmtud.sent` + delayed 1500B PTB:
+    // immutable `original_tcp_hdr_len == 20` MUST resolve exact `[0, 1460)` so the tail
+    // `[1440, 1460)` is marked and repaired immediately (NOT stranded for a 1.2s RTO)!
+    let cfg = ConnectionConfig {
+        pmtud: Some(crate::PmtudConfig {
+            initial_search_low: Some(1500),
+            ..crate::PmtudConfig::new(1500)
+        }),
+        mss: 1460,
+        timestamps: false,
+        sack: true,
+        rack: true,
+        tlp: true,
+        prr: false,
+        frto: false,
+        nagle: false,
+        delayed_ack_us: 0,
+        initial_window: InitialWindow::Iw10,
+        send_capacity: 65_536,
+        receive_capacity: 65_536,
+        ..Default::default()
+    };
+    let (mut a, _) = pair(cfg, 414);
+    let seq1 = a.snd_una;
+
+    // Send 1460B original segment [0, 1460) with 20B TCP header (1500B IPv4).
+    a.write(&[0x74; 1460]).unwrap();
+    let orig = packet(&mut a, 40);
+    let orig_seg = wire::parse(ip(a.tuple()), &orig).unwrap();
+    assert_eq!((orig_seg.header.sequence, orig_seg.payload.len(), orig.len() + 20), (seq1.0, 1460, 1500));
+    assert_eq!(a.rack.original_tcp_hdr_len(seq1), Some(20));
+
+    // Record interior TLP retransmit [1420, 1440) (splitting RACK into [0, 1420), [1420, 1440), [1440, 1460)).
+    let tlp_start = seq1.wrapping_add(1420);
+    let tlp_end = seq1.wrapping_add(1440);
+    a.rack.transmit(tlp_start, tlp_end, 100_000, true);
+    a.rack.commit_retry_span(tlp_start, tlp_end);
+    if let Some(sel) = a.rack.departure_selection() {
+        let ok = a.rack.commit_departure(sel, tlp_start, tlp_end, 100_000);
+        assert!(ok);
+    }
+    assert_eq!(a.rack.original_tcp_hdr_len(seq1), Some(20));
+    assert_eq!(a.rack.original_tcp_hdr_len(tlp_start), Some(20));
+    assert_eq!(a.rack.original_tcp_hdr_len(tlp_end), Some(20));
+
+    // Simulate route rebind clearing `pmtud.sent`.
+    a.cold.pmtud.as_mut().unwrap().replace_network_authority();
+
+    // Delayed 1500B PTB quotes [seq1, 1500, 20]: MUST return exact [0, 1460) (NOT truncated to 1420)!
+    assert_eq!(
+        a.quoted_span_for_packet(seq1.0, 1500, 20),
+        Some((seq1.0, seq1.wrapping_add(1460).0)),
+        "PTB fallback after TLP [1420, 1440) + route rebind MUST return exact [0, 1460)"
+    );
+
+    // Mark PTB drop for [0, 1460) and shrink MTU to 1400 (1360B payload):
+    // MUST immediately mark [0, 1420) + [1440, 1460) (or all 1460B un-retransmitted/pending)
+    // and emit PTB repair covering the tail [1440, 1460) without waiting for RTO!
+    a.set_first_hop_mtu(100_010, 1400).unwrap();
+    let (start, end) = a.quoted_span_for_packet(seq1.0, 1500, 20).unwrap();
+    assert!(a.note_ptb_drop(Seq(start), Seq(end)));
+    let mut repaired_end = seq1;
+    let mut t = 100_020u64;
+    for _ in 0..4 {
+        let mut out = [0u8; 2048];
+        let Some(len) = a.transmit(t, &mut out).unwrap() else {
+            break;
+        };
+        let seg = wire::parse(ip(a.tuple()), &out[..len]).unwrap();
+        let seg_end = Seq(seg.header.sequence).wrapping_add(seg.payload.len() as u32);
+        if seg_end.after(repaired_end) {
+            repaired_end = seg_end;
+        }
+        // Peer ACKs each repaired prefix so PTB restart gate releases the remaining tail immediately.
+        ack_a(&mut a, t + 5, seg_end, 65_535);
+        t += 10;
+    }
+    assert_eq!(
+        repaired_end,
+        seq1.wrapping_add(1460),
+        "tail [1440, 1460) MUST be repaired immediately by PTB (NOT stranded until 1.2s RTO)"
+    );
+}
+
+#[test]
+fn fast_path_gso_ptb_repairs_only_quoted_wire_segment_and_short_tail() {
+    // Regression [Astra R7 P1 #12]: flushing fast-path GSO into `Connection` MUST record ONE
+    // `pmtud.sent` entry per actual physical wire segment (with that segment's exact IP length,
+    // including a shorter trailing segment) — NOT one batch-wide span!
+    // Subcase A: 2x1448B fast-path GSO, MTU 1200 PTB quoting seg 1 -> repairs ONLY `[0, 1448)`
+    // = 1448B, ZERO bytes from `[1448, 2896)`.
+    // Subcase B: 2x1448B + 500B trailing short segment -> PTB quoting the trailing 500B segment
+    // (IP len 552) matches exact `[2896, 3396)` and repairs ONLY those 500B!
+    let cfg = ConnectionConfig {
+        pmtud: Some(crate::PmtudConfig {
+            initial_search_low: Some(1500),
+            ..crate::PmtudConfig::new(1500)
+        }),
+        mss: 1460,
+        timestamps: true,
+        sack: true,
+        rack: true,
+        tlp: false,
+        prr: false,
+        frto: false,
+        nagle: false,
+        delayed_ack_us: 0,
+        initial_window: InitialWindow::Iw10,
+        send_capacity: 65_536,
+        receive_capacity: 65_536,
+        ..Default::default()
+    };
+
+    // Subcase A: 2x1448B fast-path GSO batch.
+    {
+        let (mut a, _) = pair(cfg.clone(), 712);
+        let seq1 = a.snd_una;
+        let payload = vec![0xA2u8; 2 * 1448];
+        let flights = [crate::FastPathFlightSlice {
+            seq_start: seq1.0,
+            seq_end: seq1.wrapping_add(payload.len() as u32).0,
+            tx_instant: 40,
+            payload: &payload,
+            seg_mss: 1448,
+        }];
+        let mut pool = a.local_tx.take().unwrap();
+        a.fast_path_stage_flights(&mut pool, usize::MAX, &flights, true)
+            .unwrap();
+        a.local_tx = Some(pool);
+        a.fast_path_commit_staged_fast_flights(&flights, false, 40);
+
+        // Quoted segment 1 (1500B IPv4 = 20B IP + 32B TCP + 1448B payload) MUST resolve exact [0, 1448).
+        assert_eq!(
+            a.quoted_span_for_packet(seq1.0, 1500, 20),
+            Some((seq1.0, seq1.wrapping_add(1448).0)),
+            "fast-path 2x1448B GSO PTB quoting seg 1 MUST return exact [0, 1448)"
+        );
+        assert_eq!(
+            a.quoted_span_for_packet(seq1.wrapping_add(1448).0, 1500, 20),
+            Some((seq1.wrapping_add(1448).0, seq1.wrapping_add(2896).0)),
+            "fast-path 2x1448B GSO PTB quoting seg 2 MUST return exact [1448, 2896)"
+        );
+
+        a.set_first_hop_mtu(100, 1200).unwrap();
+        let (start, end) = a.quoted_span_for_packet(seq1.0, 1500, 20).unwrap();
+        assert!(a.note_ptb_drop(Seq(start), Seq(end)));
+
+        let mut repaired = 0usize;
+        let mut max_end = seq1;
+        let mut t = 110u64;
+        for _ in 0..8 {
+            let mut out = [0u8; 2048];
+            let Some(len) = a.transmit(t, &mut out).unwrap() else {
+                break;
+            };
+            let seg = wire::parse(ip(a.tuple()), &out[..len]).unwrap();
+            let s = Seq(seg.header.sequence);
+            let e = s.wrapping_add(seg.payload.len() as u32);
+            assert!(
+                !e.after(seq1.wrapping_add(1448)),
+                "PTB repair MUST NOT transmit any byte from seg 2 [1448, 2896); got [{:?}, {:?})",
+                s,
+                e
+            );
+            repaired += seg.payload.len();
+            if e.after(max_end) {
+                max_end = e;
+            }
+            ack_a(&mut a, t + 5, e, 65_535);
+            t += 10;
+        }
+        assert_eq!(repaired, 1448, "MTU 1200 PTB quoting seg 1 MUST repair exact 1448B");
+        assert_eq!(max_end, seq1.wrapping_add(1448));
+    }
+
+    // Subcase B: 2x1448B + 500B trailing short wire segment (IPv4 len = 20 + 32 + 500 = 552).
+    {
+        let (mut a, _) = pair(cfg, 713);
+        let seq1 = a.snd_una;
+        let payload = vec![0xB3u8; 2 * 1448 + 500];
+        let flights = [crate::FastPathFlightSlice {
+            seq_start: seq1.0,
+            seq_end: seq1.wrapping_add(payload.len() as u32).0,
+            tx_instant: 40,
+            payload: &payload,
+            seg_mss: 1448,
+        }];
+        let mut pool = a.local_tx.take().unwrap();
+        a.fast_path_stage_flights(&mut pool, usize::MAX, &flights, true)
+            .unwrap();
+        a.local_tx = Some(pool);
+        a.fast_path_commit_staged_fast_flights(&flights, false, 40);
+
+        let tail_start = seq1.wrapping_add(2 * 1448);
+        let tail_end = tail_start.wrapping_add(500);
+        assert_eq!(
+            a.quoted_span_for_packet(tail_start.0, 552, 20),
+            Some((tail_start.0, tail_end.0)),
+            "shorter trailing GSO segment MUST be recorded with its exact 552B wire IP length"
+        );
+        // Directly verify `pmtud.sent` recorded 3 exact wire segments (1500B, 1500B, 552B).
+        let pmtud = a.cold.pmtud.as_ref().unwrap();
+        assert_eq!(pmtud.quoted_span(seq1, 1500, 20, 1200), Some((seq1, seq1.wrapping_add(1448))));
+        assert_eq!(
+            pmtud.quoted_span(seq1.wrapping_add(1448), 1500, 20, 1200),
+            Some((seq1.wrapping_add(1448), tail_start))
+        );
+        assert_eq!(pmtud.quoted_span(tail_start, 552, 20, 400), Some((tail_start, tail_end)));
+        assert_eq!(
+            pmtud.quoted_span(tail_start, 1500, 20, 1200),
+            None,
+            "pmtud.sent entry for trailing 500B wire segment must have exact 552B IP length (NOT 1500B)"
+        );
+    }
+}
+
+#[test]
+fn uncommitted_reserved_retransmit_does_not_corrupt_original_ptb_span() {
+    // Regression [Astra R7 P2 #13]: 1460B original segment (20B TCP hdr -> 1500B IPv4),
+    // route rebind clears `pmtud.sent`, sender reserves an UNCOMMITTED 1448B SACK-option
+    // retransmit (32B TCP hdr -> 1500B IPv4), and 1500B PTB for the original 1460B packet
+    // arrives while that reservation is still uncommitted.
+    // Recording `pmtud.sent` strictly at physical commit MUST leave the original `[0, 1460)`
+    // unshadowed so PTB reconstructs & repairs the exact full 1460B!
+    use crate::test_support::{addr4, drain_endpoint, exchange_endpoints, SimpleProvider};
+    use ntcp_path::ContextId;
+
+    let local = addr4(1, 44_013);
+    let remote = addr4(2, 8080);
+    let ctx = ContextId::new(713);
+    let local_v4 = match local.ip() {
+        core::net::IpAddr::V4(v4) => v4,
+        _ => unreachable!(),
+    };
+    let mut provider = SimpleProvider::new(713, local_v4);
+    let c_a = ConnectionConfig {
+        pmtud: Some(crate::PmtudConfig {
+            initial_search_low: Some(1500),
+            ..crate::PmtudConfig::new(1500)
+        }),
+        mss: 1460,
+        timestamps: false,
+        sack: true,
+        rack: true,
+        tlp: false,
+        prr: false,
+        frto: false,
+        nagle: false,
+        delayed_ack_us: 0,
+        initial_window: InitialWindow::Iw10,
+        send_capacity: 65_536,
+        receive_capacity: 65_536,
+        ..Default::default()
+    };
+    let c_b = ConnectionConfig { pmtud: None, ..c_a.clone() };
+    let open_transport = crate::ActiveOpenOptions::from(&c_a);
+    let mut a = crate::Endpoint::new(
+        crate::EndpointConfig { max_connections: 4, max_listeners: 2, connection: c_a, ..Default::default() },
+        [13; 32],
+        0,
+        |_| true,
+    )
+    .unwrap();
+    a.enable_managed_paths(ctx).unwrap();
+    let mut b = crate::Endpoint::new(
+        crate::EndpointConfig { max_connections: 4, max_listeners: 2, connection: c_b, ..Default::default() },
+        [14; 32],
+        0,
+        |_| true,
+    )
+    .unwrap();
+    let listener = b.listen(remote, 4).unwrap();
+    let client = a
+        .connect_with_path_provider(
+            0,
+            local,
+            remote,
+            crate::ManagedOpenOptions {
+                transport: open_transport,
+                dscp: 0,
+                ipv4_options: crate::OutgoingIpv4Options::default(),
+                registration: None,
+                receive_authority: None,
+            },
+            &mut provider,
+        )
+        .unwrap();
+    exchange_endpoints(&mut a, &mut b, 1);
+    let server = b.accept(listener).unwrap();
+    a.enable_output_reservations_with_capacity(2).unwrap();
+    a.slots[client.index()].as_mut().unwrap().connection.local_refusals = true;
+
+    // Send 4 x 1460B segments; drop seg 1 `[seq1, seq1+1460)`, deliver segs 2..4 to `b`.
+    let seq1 = a.slots[client.index()].as_ref().unwrap().connection.snd_una;
+    a.write(client, &[0xD1; 4 * 1460]).unwrap();
+    let mut out = [0u8; 2048];
+    let mut pkts = Vec::new();
+    for _ in 0..4 {
+        let (poll, att) = a.poll_reserved_transmit_for(100, client, &mut out, 1).unwrap();
+        let p = poll.packet.expect("data packet");
+        let seg = wire::parse(p.ip, &out[..p.len]).unwrap();
+        assert_eq!((seg.payload.len(), p.len + 20), (1460, 1500));
+        pkts.push((p.ip, out[..p.len].to_vec()));
+        assert!(a.accept_transmit(100, att.unwrap()).unwrap());
+    }
+
+    // Deliver segs 2..4 to `b` (creating SACK hole for seg 1), and inject one tiny OOO segment
+    // from `b` into `a` so `a`'s reserved retransmit carries a 12B SACK option (1448B payload!).
+    for (p_ip, raw) in &pkts[1..] {
+        b.input(110, *p_ip, raw).unwrap();
+    }
+    let b_acks = drain_endpoint(&mut b, 110);
+    // Inject a 10B OOO segment from `b` into `a` so `a` has a SACK block to emit on its retx.
+    let (b_nxt, b_ack) = {
+        let bc = &b.slots[server.index()].as_ref().unwrap().connection;
+        (bc.snd_nxt, bc.receive.next())
+    };
+    let mut ooo_buf = [0u8; 128];
+    let ooo_len = wire::encode(
+        IpMetadata { source: remote.ip(), destination: local.ip() },
+        Header {
+            source_port: remote.port(),
+            destination_port: local.port(),
+            sequence: b_nxt.wrapping_add(100).0,
+            acknowledgment: b_ack.0,
+            flags: ACK,
+            ae: false,
+            window: 65_535,
+            urgent_pointer: 0,
+        },
+        &[],
+        &[0xEE; 10],
+        &mut ooo_buf,
+    )
+    .unwrap();
+    a.input(115, IpMetadata { source: remote.ip(), destination: local.ip() }, &ooo_buf[..ooo_len])
+        .unwrap();
+
+    // Route rebind clears `pmtud.sent` (forcing RACK-based PTB fallback for the 1460B original).
+    let old = a.managed_path(client).unwrap().binding;
+    let replacement = ntcp_path::Route {
+        destination: ntcp_path::IpPrefix::new(core::net::Ipv4Addr::UNSPECIFIED.into(), 0).unwrap(),
+        source: None,
+        dscp: None,
+        link: provider.link,
+        next_hop: ntcp_path::NextHop::OnLink,
+        metric: 1,
+    };
+    provider.service.replace_route(old.snapshot.key().route(), replacement).unwrap();
+    let (new_client, new_snapshot) =
+        provider.service.rebind(old.client, old.snapshot.key().request()).unwrap();
+    a.apply_path_budget(
+        client,
+        crate::PreparedPath { client: new_client, snapshot: new_snapshot },
+    )
+    .unwrap();
+
+    // Feed `b`'s SACK ACKs into `a` -> enters recovery, arms retransmit of seg 1.
+    for (ack_pkt, ack_raw) in &b_acks {
+        a.input(120, ack_pkt.ip, ack_raw).unwrap();
+    }
+    // Poll UNCOMMITTED reserved retransmit -> carries 12B SACK option -> 1448B payload, 1500B IPv4!
+    let (r_poll, r_att) = a.poll_reserved_transmit_for(125, client, &mut out, 1).unwrap();
+    let r_pkt = r_poll.packet.expect("reserved SACK-option retransmit");
+    let r_seg = wire::parse(r_pkt.ip, &out[..r_pkt.len]).unwrap();
+    assert_eq!(
+        (r_seg.header.sequence, r_seg.payload.len(), r_pkt.len + 20),
+        (seq1.0, 1448, 1500),
+        "reserved retransmit with SACK option must be 1448B payload / 1500B IPv4"
+    );
+
+    // While the 1448B retransmit is STILL UNCOMMITTED, 1500B PTB for the original 1460B arrives!
+    let scoped = crate::ScopedTuple::new(crate::Tuple { local, remote }, None).unwrap();
+    let (owner, corr) = a.quoted_segment(scoped, seq1.0, 1500, 20).unwrap();
+    assert_eq!(owner, client);
+    let corr = corr.expect("PTB for original 1460B packet must correlate");
+    assert_eq!(
+        (corr.start, corr.end),
+        (seq1.0, seq1.wrapping_add(1460).0),
+        "uncommitted 1448B SACK-option retx MUST NOT shadow original 1460B PTB span"
+    );
+
+    // Discard the uncommitted 1448B reservation, apply MTU 1200 PTB with the uncorrupted
+    // `[0, 1460)` span, and verify the FULL `[0, 1460)` repairs cleanly!
+    assert!(
+        a.discard_unsubmitted(126, r_att.unwrap(), None, crate::DropReason::NeighQueueFull)
+            .unwrap()
+    );
+    let report = crate::CorrelatedPmtu {
+        segment: corr,
+        quoted_packet_len: 1500,
+        candidate_mtu: 1200,
+        current_path: true,
+        path_estimate: Some(1500),
+    };
+    let outcome = a.correlated_pmtu_feedback(126, client, report).unwrap();
+    assert_eq!(outcome.feedback, crate::PmtuFeedback::Decreased { mtu: 1200 });
+
+    let mut repaired_spans = Vec::new();
+    let mut max_repaired = seq1;
+    let mut t = 130u64;
+    for _ in 0..12 {
+        let (p, tok) = a.poll_reserved_transmit_for(t, client, &mut out, 1).unwrap();
+        let Some(pkt) = p.packet else {
+            if let Some(dl) = a.next_deadline()
+                && dl > t
+            {
+                t = dl;
+                a.on_timeout(t, 8).unwrap();
+                continue;
+            }
+            break;
+        };
+        let seg = wire::parse(pkt.ip, &out[..pkt.len]).unwrap();
+        let raw = out[..pkt.len].to_vec();
+        assert!(a.accept_transmit(t, tok.unwrap()).unwrap());
+        if !seg.payload.is_empty() {
+            let s = Seq(seg.header.sequence);
+            let e = s.wrapping_add(seg.payload.len() as u32);
+            repaired_spans.push((s.distance_from(seq1), e.distance_from(seq1)));
+            if e.after(max_repaired) {
+                max_repaired = e;
+            }
+        }
+        b.input(t + 1, pkt.ip, &raw).unwrap();
+        for (ap, ar) in drain_endpoint(&mut b, t + 1) {
+            a.input(t + 2, ap.ip, &ar).unwrap();
+        }
+        t += 5;
+        if max_repaired.at_or_after(seq1.wrapping_add(1460)) {
+            break;
+        }
+    }
+    assert!(
+        max_repaired.at_or_after(seq1.wrapping_add(1460)),
+        "full original [0, 1460) span must be repaired after PTB during uncommitted retx (repaired={repaired_spans:?})"
+    );
 }
 
 #[test]
@@ -8661,6 +10718,277 @@ fn set_user_mss_deducts_ipv6_extension_headers_when_pmtud_off() {
         assert_eq!(
             c_dyn.mss, expected_est_default,
             "established set_user_mss(None) MUST keep deducting 56B IPv6 ext headers + {ts}B TS"
+        );
+    }
+}
+
+#[test]
+fn partial_read_during_reserved_zero_window_ack_discard_does_not_relatch_ack_nomem() {
+    // Regression [Astra R7 P2 #17]: 1500B receive cap with 1100B already readable -> rmem drop
+    // reserves a zero-window ACK -> pressure lifts -> app does a PARTIAL read of 1000B (leaving
+    // 100B still readable!) -> reserved zero-window ACK is discarded (`discard_unsubmitted`).
+    // Rollback MUST NOT re-latch `ack_nomem = true`: next ACK MUST advertise positive reopened
+    // window (`> 0`, matching `advertised_window(false)`) and peer MUST transmit immediately!
+    use crate::test_support::{addr4, exchange_endpoints};
+
+    let make_pair = || {
+        let cli_cfg = ConnectionConfig {
+            timestamps: false,
+            ecn: true,
+            ecn_initiate: true,
+            accecn: true,
+            sack: true,
+            nagle: false,
+            delayed_ack_us: 0,
+            ..Default::default()
+        };
+        let srv_cfg = ConnectionConfig {
+            receive_capacity: 1500,
+            receive_capacity_min: 1500,
+            receive_capacity_max: 1500,
+            ..cli_cfg.clone()
+        };
+        let mut cli = crate::Endpoint::new(
+            crate::EndpointConfig { max_connections: 4, max_listeners: 2, connection: cli_cfg, ..Default::default() },
+            [17; 32],
+            0,
+            |_| true,
+        )
+        .unwrap();
+        let mut srv = crate::Endpoint::new(
+            crate::EndpointConfig { max_connections: 4, max_listeners: 2, connection: srv_cfg, ..Default::default() },
+            [18; 32],
+            0,
+            |_| true,
+        )
+        .unwrap();
+        let (local, remote) = (addr4(1, 41_017), addr4(2, 8080));
+        let listener = srv.listen(remote, 4).unwrap();
+        let cid = cli.connect(0, local, remote).unwrap();
+        exchange_endpoints(&mut cli, &mut srv, 1);
+        let sid = srv.accept(listener).unwrap();
+        srv.enable_output_reservations().unwrap();
+        (cli, srv, cid, sid)
+    };
+
+    // Subcase A: exact Astra reproducer — partial read of 1000/1100B during reserved zero-window ACK + discard.
+    {
+        let (mut cli, mut srv, cid, sid) = make_pair();
+        let mut b = [0u8; 2048];
+        // Deliver 1100B as two segments (1000B + 100B) into server's 1500B receive buffer
+        // so reading 1000B frees the first RxQueue frame while leaving 100B still readable!
+        cli.write(cid, &[0x41; 1000]).unwrap();
+        let p_init1 = cli.poll_transmit(10, &mut b, 8).unwrap().packet.unwrap();
+        srv.input_with_traffic_class(11, p_init1.ip, p_init1.ecn, &b[..p_init1.len]).unwrap();
+        cli.write(cid, &[0x41; 100]).unwrap();
+        let p_init2 = cli.poll_transmit(11, &mut b, 8).unwrap().packet.unwrap();
+        srv.input_with_traffic_class(12, p_init2.ip, p_init2.ecn, &b[..p_init2.len]).unwrap();
+        assert_eq!(srv.readable_bytes(sid), Ok(1100));
+        // Drain ACK of initial 1100B.
+        let (p_a0, att0) = srv.poll_reserved_transmit_for(12, sid, &mut b, 8).unwrap();
+        let pkt_a0 = p_a0.packet.unwrap();
+        assert!(srv.accept_transmit(12, att0.unwrap()).unwrap());
+        cli.input_with_traffic_class(13, pkt_a0.ip, pkt_a0.ecn, &b[..pkt_a0.len]).unwrap();
+
+        // Induce rmem pressure; client sends 300B -> server drops on ProtoMem & latches `ack_nomem`.
+        srv.config.max_buffer_bytes = srv.buffer_bytes();
+        cli.write(cid, &[0x42; 300]).unwrap();
+        let p_drop = cli.poll_transmit(14, &mut b, 8).unwrap().packet.unwrap();
+        srv.input_with_traffic_class(15, p_drop.ip, p_drop.ecn, &b[..p_drop.len]).unwrap();
+        assert_eq!(srv.readable_bytes(sid), Ok(1100));
+
+        // Poll reserved zero-window ACK (do NOT accept yet!).
+        let mut ack_buf = [0u8; 2048];
+        let (poll_zw, att_zw) = srv.poll_reserved_transmit_for(16, sid, &mut ack_buf, 8).unwrap();
+        let p_zw = poll_zw.packet.expect("rmem drop must reserve zero-window ACK");
+        assert_eq!(wire::parse(p_zw.ip, &ack_buf[..p_zw.len]).unwrap().header.window, 0);
+
+        // Pressure lifts, and app performs a PARTIAL read of 1000B (100B still readable!).
+        srv.config.max_buffer_bytes = usize::MAX;
+        let mut out = [0u8; 1000];
+        assert_eq!(srv.read(sid, &mut out), Ok(1000));
+        assert_eq!(srv.readable_bytes(sid), Ok(100));
+
+        // Now permanently discard the older reserved zero-window ACK!
+        assert!(
+            srv.discard_unsubmitted(17, att_zw.unwrap(), None, crate::DropReason::NeighQueueFull)
+                .unwrap()
+        );
+        let expected_win = srv.slots[sid.index()]
+            .as_ref()
+            .unwrap()
+            .connection
+            .advertised_window(false) as u16;
+        assert!(
+            expected_win >= 1000,
+            "after partial read of 1000/1100B in 1500B buffer, reopened window must be >= 1000 (got {expected_win})"
+        );
+        assert!(
+            !srv.slots[sid.index()].as_ref().unwrap().connection.ack_nomem,
+            "discarding older zero-window ACK after partial read MUST NOT re-latch ack_nomem"
+        );
+
+        // Next ACK MUST advertise reopened positive window (NOT 0), allowing peer to transmit immediately!
+        let (poll_open, att_open) = srv.poll_reserved_transmit_for(18, sid, &mut ack_buf, 8).unwrap();
+        let p_open = poll_open
+            .packet
+            .expect("reopened window must schedule immediate ACK after discard");
+        let open_win = wire::parse(p_open.ip, &ack_buf[..p_open.len]).unwrap().header.window;
+        assert_eq!(
+            open_win, expected_win,
+            "next advertised window MUST match reopened buffer space (NOT 0)"
+        );
+        assert!(srv.accept_transmit(18, att_open.unwrap()).unwrap());
+
+        cli.input_with_traffic_class(19, p_open.ip, p_open.ecn, &ack_buf[..p_open.len]).unwrap();
+        cli.write(cid, &[0x43; 800]).unwrap();
+        let p_peer = cli
+            .poll_transmit(20, &mut b, 8)
+            .unwrap()
+            .packet
+            .expect("peer MUST transmit immediately once window reopens");
+        assert!(wire::parse(p_peer.ip, &b[..p_peer.len]).unwrap().payload.len() >= 800);
+    }
+
+    // Subcase B (Model #5 proof witness): raising `set_receive_buffer` during reserved zero-window
+    // ACK + discard ALSO MUST NOT re-latch `ack_nomem = true`.
+    {
+        let (mut cli, mut srv, cid, sid) = make_pair();
+        let mut b = [0u8; 2048];
+        cli.write(cid, &[0x51; 1100]).unwrap();
+        let p_init = cli.poll_transmit(10, &mut b, 8).unwrap().packet.unwrap();
+        srv.input_with_traffic_class(11, p_init.ip, p_init.ecn, &b[..p_init.len]).unwrap();
+        let (_, att0) = srv.poll_reserved_transmit_for(12, sid, &mut b, 8).unwrap();
+        assert!(srv.accept_transmit(12, att0.unwrap()).unwrap());
+
+        srv.config.max_buffer_bytes = srv.buffer_bytes();
+        cli.write(cid, &[0x52; 300]).unwrap();
+        let p_drop = cli.poll_transmit(14, &mut b, 8).unwrap().packet.unwrap();
+        srv.input_with_traffic_class(15, p_drop.ip, p_drop.ecn, &b[..p_drop.len]).unwrap();
+
+        let mut ack_buf = [0u8; 2048];
+        let (poll_zw, att_zw) = srv.poll_reserved_transmit_for(16, sid, &mut ack_buf, 8).unwrap();
+        assert_eq!(
+            wire::parse(poll_zw.packet.unwrap().ip, &ack_buf[..poll_zw.packet.unwrap().len])
+                .unwrap()
+                .header
+                .window,
+            0
+        );
+        srv.config.max_buffer_bytes = usize::MAX;
+        srv.slots[sid.index()]
+            .as_mut()
+            .unwrap()
+            .connection
+            .set_receive_buffer(4096);
+        assert!(
+            srv.discard_unsubmitted(17, att_zw.unwrap(), None, crate::DropReason::NeighQueueFull)
+                .unwrap()
+        );
+        assert!(
+            !srv.slots[sid.index()].as_ref().unwrap().connection.ack_nomem,
+            "raising receive_buffer during reserved zero-window ACK + discard MUST NOT re-latch ack_nomem"
+        );
+    }
+}
+
+#[test]
+fn compressed_time_wait_record_preserves_accecn_ace_on_retransmitted_fin() {
+    // Regression [Astra R7 P2 #18]: releasing a full AccECN connection in `TimeWait` into a
+    // compressed `time_wait::Record` (`time_wait_connections() == 1`) MUST preserve receiver
+    // `ACE` (`r_cep & 7`) on retransmitted peer `FIN` ACKs (e.g., `ACE == 5` or `6`, NOT `0`),
+    // while non-AccECN compressed TIME-WAIT records continue emitting `ACE == 0`!
+    use crate::test_support::{addr4, exchange_endpoints};
+
+    for (accecn, inject_ce, expected_ace, seed) in [
+        (true, false, 5u8, 118u8),
+        (true, true, 6u8, 119u8),
+        (false, false, 0u8, 120u8),
+    ] {
+        let cfg = ConnectionConfig {
+            timestamps: false,
+            ecn: accecn,
+            ecn_initiate: accecn,
+            accecn,
+            sack: true,
+            nagle: false,
+            delayed_ack_us: 0,
+            ..Default::default()
+        };
+        let mut cli = crate::Endpoint::new(
+            crate::EndpointConfig { max_connections: 4, max_listeners: 2, connection: cfg.clone(), ..Default::default() },
+            [seed; 32],
+            0,
+            |_| true,
+        )
+        .unwrap();
+        let mut srv = crate::Endpoint::new(
+            crate::EndpointConfig { max_connections: 4, max_listeners: 2, connection: cfg, ..Default::default() },
+            [seed.wrapping_add(1); 32],
+            0,
+            |_| true,
+        )
+        .unwrap();
+        let (local, remote) = (addr4(1, 41_100 + u16::from(seed)), addr4(2, 8080));
+        let listener = srv.listen(remote, 4).unwrap();
+        let cid = cli.connect(0, local, remote).unwrap();
+        exchange_endpoints(&mut cli, &mut srv, 1);
+        let sid = srv.accept(listener).unwrap();
+
+        let mut b = [0u8; 2048];
+        if inject_ce {
+            // Deliver one CE-marked data segment from server to client so client's r_cep advances 5 -> 6!
+            srv.write(sid, &[0xCE; 100]).unwrap();
+            let p_ce = srv.poll_transmit(5, &mut b, 8).unwrap().packet.unwrap();
+            cli.input_with_traffic_class(6, p_ce.ip, 3, &b[..p_ce.len]).unwrap();
+            let p_ack = cli.poll_transmit(7, &mut b, 8).unwrap().packet.unwrap();
+            assert_eq!(wire::parse(p_ack.ip, &b[..p_ack.len]).unwrap().header.ace(), 6);
+            srv.input_with_traffic_class(8, p_ack.ip, p_ack.ecn, &b[..p_ack.len]).unwrap();
+        }
+
+        // Orderly close: client sends FIN -> server ACKs -> server sends FIN -> client enters TimeWait!
+        cli.shutdown(cid).unwrap();
+        let p_cfin = cli.poll_transmit(10, &mut b, 8).unwrap().packet.unwrap();
+        srv.input_with_traffic_class(11, p_cfin.ip, p_cfin.ecn, &b[..p_cfin.len]).unwrap();
+        let p_sack = srv.poll_transmit(12, &mut b, 8).unwrap().packet.unwrap();
+        cli.input_with_traffic_class(13, p_sack.ip, p_sack.ecn, &b[..p_sack.len]).unwrap();
+        assert_eq!(cli.state(cid), Ok(crate::State::FinWait2));
+
+        srv.shutdown(sid).unwrap();
+        let mut fin_buf = [0u8; 2048];
+        let p_sfin = srv.poll_transmit(14, &mut fin_buf, 8).unwrap().packet.unwrap();
+        cli.input_with_traffic_class(15, p_sfin.ip, p_sfin.ecn, &fin_buf[..p_sfin.len]).unwrap();
+        assert_eq!(cli.state(cid), Ok(crate::State::TimeWait));
+
+        // Emit final TimeWait ACK, then release the full connection into compressed TIME-WAIT!
+        let p_tw_ack = cli.poll_transmit(16, &mut b, 8).unwrap().packet.unwrap();
+        assert_eq!(
+            wire::parse(p_tw_ack.ip, &b[..p_tw_ack.len]).unwrap().header.ace(),
+            expected_ace
+        );
+        cli.release(cid).unwrap();
+        assert_eq!(
+            cli.time_wait_connections(),
+            1,
+            "releasing TimeWait connection after final ACK MUST compress into time_wait::Record"
+        );
+        assert!(
+            cli.slots[cid.index()].is_none(),
+            "full connection slot must be released once compressed into TIME-WAIT"
+        );
+
+        // Send retransmitted peer FIN to the compressed TIME-WAIT record!
+        cli.input_with_traffic_class(20, p_sfin.ip, p_sfin.ecn, &fin_buf[..p_sfin.len]).unwrap();
+        let p_re_ack = cli
+            .poll_transmit(21, &mut b, 8)
+            .unwrap()
+            .packet
+            .expect("compressed TIME-WAIT record must reply to retransmitted FIN");
+        let re_seg = wire::parse(p_re_ack.ip, &b[..p_re_ack.len]).unwrap();
+        assert_eq!(
+            re_seg.header.ace(),
+            expected_ace,
+            "accecn={accecn} inject_ce={inject_ce}: compressed TIME-WAIT reply ACK MUST carry ACE=={expected_ace} (NOT 0)"
         );
     }
 }
@@ -8814,6 +11142,7 @@ fn consecutive_rto_during_frto_step2_does_not_cancel_second_rto_head_on_first_ds
             sequence: a.receive.next().0,
             acknowledgment: base.wrapping_add(1000).0,
             flags: ACK,
+            ae: false,
             window: 65_535,
             urgent_pointer: 0,
         },
@@ -8891,6 +11220,7 @@ fn mixed_spanning_dsack_with_multi_retx_and_never_retx_disables_undo() {
             sequence: a.receive.next().0,
             acknowledgment: right,
             flags: ACK,
+            ae: false,
             window: 65_535,
             urgent_pointer: 0,
         },
@@ -8986,6 +11316,7 @@ fn cubic_lower_mss_during_rto_recovery_rescales_undo_snapshot() {
             sequence: a.receive.next().0,
             acknowledgment: ack,
             flags: ACK,
+            ae: false,
             window: 65_535,
             urgent_pointer: 0,
         },

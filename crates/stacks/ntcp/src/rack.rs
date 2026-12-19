@@ -92,6 +92,8 @@ const META_TIMESTAMP_ELIGIBLE: u8 = 1 << 1;
 const META_DEPARTURE_COMMITTED: u8 = 1 << 2;
 const META_ORIGINAL_RETRANSMITTED: u8 = 1 << 3;
 const META_LOSS_RESPONSE_PENDING: u8 = 1 << 4;
+const META_PTB_SHIFT: u8 = 6;
+const META_PTB_MASK: u8 = 0b11 << META_PTB_SHIFT;
 
 const PACKET_DELIVERED: u8 = 1 << 0;
 const PACKET_INCLUDES_FIN: u8 = 1 << 1;
@@ -125,9 +127,9 @@ struct Interval {
     sacked: bool,
     original_lost: bool,
     needs_retransmit: bool,
+    original_tcp_hdr_len: u8,
     meta_flags: u8,
     stats_flags: u8,
-    ptb: Ptb,
 }
 
 const _: () = {
@@ -152,6 +154,23 @@ impl Interval {
     #[inline(always)] fn set_original_retransmitted(&mut self, v: bool) { self.set_meta_flag(META_ORIGINAL_RETRANSMITTED, v); }
     #[inline(always)] fn loss_response_pending(&self) -> bool { self.meta_flag(META_LOSS_RESPONSE_PENDING) }
     #[inline(always)] fn set_loss_response_pending(&mut self, v: bool) { self.set_meta_flag(META_LOSS_RESPONSE_PENDING, v); }
+    #[inline(always)]
+    fn ptb(&self) -> Ptb {
+        match (self.meta_flags & META_PTB_MASK) >> META_PTB_SHIFT {
+            1 => Ptb::All,
+            2 => Ptb::Some,
+            _ => Ptb::None,
+        }
+    }
+    #[inline(always)]
+    fn set_ptb(&mut self, ptb: Ptb) {
+        let bits = match ptb {
+            Ptb::None => 0,
+            Ptb::All => 1,
+            Ptb::Some => 2,
+        };
+        self.meta_flags = (self.meta_flags & !META_PTB_MASK) | (bits << META_PTB_SHIFT);
+    }
     #[inline(always)] fn stats_flag(&self, bit: u8) -> bool { self.stats_flags & bit != 0 }
     #[inline(always)] fn set_stats_flag(&mut self, bit: u8, v: bool) { set_bit(&mut self.stats_flags, bit, v); }
     #[inline(always)] fn is_super(&self) -> bool { self.gso_segs > 1 }
@@ -193,13 +212,22 @@ impl Interval {
         }
     }
 
+    #[cfg(test)]
     fn original(start: Seq, end: Seq, now: u64, originally_in_window: bool, committed: bool) -> Self {
-        Self::original_group(start, end, 1, 0, now, originally_in_window, committed)
+        Self::original_group(start, end, 1, 0, now, originally_in_window, 0, committed)
     }
 
+    fn original_with_hdr(
+        start: Seq, end: Seq, now: u64, originally_in_window: bool,
+        original_tcp_hdr_len: u8, committed: bool,
+    ) -> Self {
+        Self::original_group(start, end, 1, 0, now, originally_in_window, original_tcp_hdr_len, committed)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn original_group(
         start: Seq, end: Seq, gso_segs: u16, gso_size: u16,
-        now: u64, originally_in_window: bool, committed: bool,
+        now: u64, originally_in_window: bool, original_tcp_hdr_len: u8, committed: bool,
     ) -> Self {
         let mut meta_flags = META_TIMESTAMP_ELIGIBLE;
         if originally_in_window { meta_flags |= META_ORIGINALLY_IN_WINDOW; }
@@ -213,9 +241,8 @@ impl Interval {
             sent: now, gso_segs,
             gso_size: if gso_segs > 1 { gso_size } else { 0 },
             retransmitted: false, delivered: false, sacked: false,
-            original_lost: false, needs_retransmit: false,
+            original_lost: false, needs_retransmit: false, original_tcp_hdr_len,
             meta_flags, stats_flags: if committed { DELIVERY_END } else { 0 },
-            ptb: Ptb::None,
         }
     }
 }
@@ -234,7 +261,7 @@ enum DepartureKind {
     Absent,
     Original,
     Retransmit,
-    Single { originally_in_window: bool, gso_segs: u16, gso_size: u16 },
+    Single { originally_in_window: bool, original_tcp_hdr_len: u8, gso_segs: u16, gso_size: u16 },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -426,6 +453,7 @@ pub(crate) struct Single {
     end: Seq,
     sent: u64,
     originally_in_window: bool,
+    original_tcp_hdr_len: u8,
     gso_segs: u16,
     gso_size: u16,
 }
@@ -545,8 +573,8 @@ impl Rack {
     }
 
     fn single(&self) -> Option<Single> {
-        let DepartureKind::Single { originally_in_window, gso_segs, gso_size } = self.departure.kind else { return None };
-        Some(Single { start: self.departure.start, end: self.departure.end, sent: self.departure.selected, originally_in_window, gso_segs, gso_size })
+        let DepartureKind::Single { originally_in_window, original_tcp_hdr_len, gso_segs, gso_size } = self.departure.kind else { return None };
+        Some(Single { start: self.departure.start, end: self.departure.end, sent: self.departure.selected, originally_in_window, original_tcp_hdr_len, gso_segs, gso_size })
     }
 
     #[inline]
@@ -559,7 +587,7 @@ impl Rack {
         debug_assert!(self.intervals.is_empty() && self.valid());
         self.departure.kind = DepartureKind::Original;
         self.tally_original_group(s.end.distance_from(s.start), s.gso_segs);
-        self.intervals.push(Interval::original_group(s.start, s.end, s.gso_segs, s.gso_size, s.sent, s.originally_in_window, true));
+        self.intervals.push(Interval::original_group(s.start, s.end, s.gso_segs, s.gso_size, s.sent, s.originally_in_window, s.original_tcp_hdr_len, true));
         self.super_extra = u32::from(s.gso_segs - 1);
         self.intervals.originals = 1;
         self.verify();
@@ -631,6 +659,25 @@ impl Rack {
             if !start.after(r.start) && !r.end.after(end) { r.successful_retries = r.successful_retries.saturating_add(1); }
         }
         self.verify();
+    }
+
+    /// Return the immutable wire TCP header length (20..=60) recorded at initial
+    /// physical transmission of the original segment containing `seq`, preserved
+    /// unchanged across splits, GSO expansion, TLP probes, and retransmissions.
+    pub(crate) fn original_tcp_hdr_len(&self, seq: Seq) -> Option<u8> {
+        if !self.valid() {
+            return None;
+        }
+        if let Some(s) = self.single() {
+            return (!s.start.after(seq) && s.end.after(seq) && s.original_tcp_hdr_len != 0)
+                .then_some(s.original_tcp_hdr_len);
+        }
+        let index = self.locate(seq);
+        if index == self.intervals.len() || self.intervals[index].start.after(seq) {
+            return None;
+        }
+        let hdr = self.intervals[index].original_tcp_hdr_len;
+        (hdr != 0).then_some(hdr)
     }
 
     pub(crate) fn head_transmission(&self, start: Seq) -> Option<(Seq, u64)> {
@@ -823,7 +870,7 @@ impl Rack {
             || r.retransmitted || r.sacked || r.original_lost || r.needs_retransmit || r.delivered
             || r.original_retransmitted() || r.loss_response_pending()
             || !r.departure_committed() || !r.timestamp_eligible()
-            || r.ptb != Ptb::None
+            || r.ptb() != Ptb::None
             || r.successful_retries != 0
             || r.stats_flags & (PACKET_DELIVERED | PACKET_INCLUDES_FIN | SYN_PAYLOAD | DIAGNOSTIC_RETRY | DIAGNOSTIC_LOST) != 0
             || r.start != r.original_wire_start || r.end != r.original_wire_end
@@ -1121,7 +1168,7 @@ impl Rack {
         Tally {
             pipe: if !r.sacked && !r.needs_retransmit { len } else { 0 },
             lost: if lost { u32::from(r.gso_segs) } else { 0 },
-            ptb_lost: if lost && r.ptb == Ptb::All { len } else { 0 },
+            ptb_lost: if lost && r.ptb() == Ptb::All { len } else { 0 },
             ..Tally::default()
         }
     }
@@ -1393,7 +1440,8 @@ impl Rack {
                 || r.retransmitted != head.retransmitted
                 || r.successful_retries != head.successful_retries
                 || r.sacked || !r.needs_retransmit
-                || r.meta_flags & !META_ORIGINALLY_IN_WINDOW != head.meta_flags & !META_ORIGINALLY_IN_WINDOW
+                || r.meta_flags & !(META_ORIGINALLY_IN_WINDOW | META_PTB_MASK)
+                    != head.meta_flags & !(META_ORIGINALLY_IN_WINDOW | META_PTB_MASK)
                 || r.stats_flag(SYN_PAYLOAD) != head.stats_flag(SYN_PAYLOAD)
             {
                 return None;
@@ -1511,7 +1559,7 @@ impl Rack {
         }
         let r = &self.intervals[first];
         !r.sacked && !r.original_lost && !r.retransmitted && !r.original_retransmitted()
-            && !r.delivered && !r.needs_retransmit && r.stats_flags == 0 && r.ptb == Ptb::None
+            && !r.delivered && !r.needs_retransmit && r.stats_flags == 0 && r.ptb() == Ptb::None
             && (first == 0 || start.after(r.start) || self.intervals[first - 1].stats_flag(DELIVERY_END) || self.intervals[first - 1].end == start)
     }
 
@@ -1545,9 +1593,10 @@ impl Rack {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn commit_tail_original(
         &mut self, index: usize, selection: DepartureSelection,
-        start: Seq, end: Seq, gso_segs: u16, gso_size: u16, now: u64, extend: bool,
+        start: Seq, end: Seq, gso_segs: u16, gso_size: u16, now: u64, tcp_hdr_len: u8, extend: bool,
     ) {
         let prev_from = index
             .checked_sub(1)
@@ -1555,7 +1604,7 @@ impl Rack {
             .filter(|r| r.end == start)
             .map_or(start, Interval::last_seg_start);
         let tail = &mut self.intervals[index];
-        Self::depart(tail, selection, start, end, now);
+        Self::depart(tail, selection, start, end, now, tcp_hdr_len);
         if gso_segs > 1 {
             tail.gso_segs = gso_segs;
             tail.gso_size = gso_size;
@@ -1592,15 +1641,21 @@ impl Rack {
         };
         let prior = index.checked_sub(1).map(|i| &self.intervals[i]);
         if self.intervals.originals == index && prior.is_none_or(|r| r.end == start && r.sent <= now) {
-            self.commit_tail_original(index, selection, start, end, 1, 0, now, true);
+            self.commit_tail_original(index, selection, start, end, 1, 0, now, 0, true);
             true
         } else {
-            self.commit_validated_departure(selection, start, end, now)
+            self.commit_validated_departure_with_hdr(selection, start, end, now, 0)
         }
     }
 
     pub(crate) fn commit_validated_departure(
         &mut self, selection: DepartureSelection, start: Seq, end: Seq, now: u64,
+    ) -> bool {
+        self.commit_validated_departure_with_hdr(selection, start, end, now, 0)
+    }
+
+    pub(crate) fn commit_validated_departure_with_hdr(
+        &mut self, selection: DepartureSelection, start: Seq, end: Seq, now: u64, tcp_hdr_len: u8,
     ) -> bool {
         debug_assert!(self.validate_departure(selection, start, end, now));
         if !selection.retransmit
@@ -1618,8 +1673,8 @@ impl Rack {
                     && (selection.start, selection.end) == (start, end)
                     && previous.is_none_or(|r| r.end == start && r.sent <= now)
                     && !tail.delivered && !tail.retransmitted && !tail.original_retransmitted()
-                    && !tail.needs_retransmit && tail.stats_flags == 0 && tail.ptb == Ptb::None;
-                self.commit_tail_original(index, selection, start, end, 1, 0, now, extend);
+                    && !tail.needs_retransmit && tail.stats_flags == 0 && tail.ptb() == Ptb::None;
+                self.commit_tail_original(index, selection, start, end, 1, 0, now, tcp_hdr_len, extend);
                 return true;
             }
         }
@@ -1653,7 +1708,7 @@ impl Rack {
             };
             let unit_before = unit(r);
             let r = &mut self.intervals[first];
-            Self::depart(r, selection, start, end, now);
+            Self::depart(r, selection, start, end, now, tcp_hdr_len);
             self.tally.units.apply(unit_before, unit(r));
         } else {
             self.retally(from, last, |s| {
@@ -1661,7 +1716,7 @@ impl Rack {
                 for r in s.intervals.range_mut(first, last) {
                     if !r.end.after(end) {
                         let from = if start.after(r.start) { r.start } else { start };
-                        Self::depart(r, selection, from, end, now);
+                        Self::depart(r, selection, from, end, now, tcp_hdr_len);
                     }
                 }
             });
@@ -1690,7 +1745,10 @@ impl Rack {
             })
     }
 
-    fn depart(r: &mut Interval, selection: DepartureSelection, start: Seq, end: Seq, now: u64) {
+    fn depart(
+        r: &mut Interval, selection: DepartureSelection, start: Seq, end: Seq, now: u64,
+        tcp_hdr_len: u8,
+    ) {
         r.set_stats_flag(DELIVERY_END, r.end == end);
         if selection.retransmit { r.set_stats_flag(SYN_PAYLOAD, false); }
         r.set_stats_flag(DIAGNOSTIC_RETRY, selection.retransmit);
@@ -1702,20 +1760,31 @@ impl Rack {
         r.set_departure_committed(true);
         if !selection.retransmit {
             (r.original_wire_start, r.original_wire_end, r.original_sent) = (start, end, now);
+            if tcp_hdr_len != 0 {
+                r.original_tcp_hdr_len = tcp_hdr_len;
+            }
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn commit_validated_group(
         &mut self, selection: DepartureSelection, start: Seq, size: u32, bytes: usize, now: u64,
+    ) {
+        self.commit_validated_group_with_hdr(selection, start, size, bytes, now, 0);
+    }
+
+    pub(crate) fn commit_validated_group_with_hdr(
+        &mut self, selection: DepartureSelection, start: Seq, size: u32, bytes: usize, now: u64,
+        tcp_hdr_len: u8,
     ) {
         debug_assert!(self.validate_departure_group(selection, start, size, bytes, now));
         let end = start.wrapping_add(bytes as u32);
         if bytes <= size as usize {
-            self.commit_validated_departure(selection, start, end, now);
+            self.commit_validated_departure_with_hdr(selection, start, end, now, tcp_hdr_len);
             return;
         }
         if self.can_commit_as_super_segment(selection, start, size, bytes) {
-            self.commit_validated_super_segment(selection, start, end, size as u16, bytes, now);
+            self.commit_validated_super_segment(selection, start, end, size as u16, bytes, now, tcp_hdr_len);
             return;
         }
         let edge = |k: usize| start.wrapping_add((k * size as usize).min(bytes) as u32);
@@ -1734,12 +1803,12 @@ impl Rack {
             let (a, b) = (edge(k), edge(k + 1));
             let dirty_start = self.intervals[previous.unwrap_or(i)].start;
             while i < self.intervals.len() && !self.intervals[i].end.after(b) {
-                Self::depart(&mut self.intervals[i], selection, a, b, now);
+                Self::depart(&mut self.intervals[i], selection, a, b, now, tcp_hdr_len);
                 i += 1;
             }
             if i < self.intervals.len() && b.after(self.intervals[i].start) {
                 self.divide(i, b);
-                Self::depart(&mut self.intervals[i], selection, a, b, now);
+                Self::depart(&mut self.intervals[i], selection, a, b, now, tcp_hdr_len);
                 i += 1;
             }
             let dirty_end = self.intervals.range(i, self.intervals.len()).next().map_or(b, |r| r.end);
@@ -1761,8 +1830,10 @@ impl Rack {
         self.verify();
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn commit_validated_super_segment(
         &mut self, selection: DepartureSelection, start: Seq, end: Seq, gso_size: u16, bytes: usize, now: u64,
+        tcp_hdr_len: u8,
     ) {
         let gso_segs = bytes.div_ceil(usize::from(gso_size)) as u16;
         let index = self.locate(start);
@@ -1774,7 +1845,7 @@ impl Rack {
             if previous.is_none_or(|r| r.stats_flag(DELIVERY_END)) {
                 let extend = self.intervals.originals == index
                     && previous.is_none_or(|r| r.end == start && r.sent <= now);
-                self.commit_tail_original(index, selection, start, end, gso_segs, gso_size, now, extend);
+                self.commit_tail_original(index, selection, start, end, gso_segs, gso_size, now, tcp_hdr_len, extend);
                 return;
             }
         }
@@ -1792,7 +1863,7 @@ impl Rack {
         }
         let previous = self.close_previous_unit(first, start);
         let r = &mut self.intervals[first];
-        Self::depart(r, selection, start, end, now);
+        Self::depart(r, selection, start, end, now, tcp_hdr_len);
         (r.gso_segs, r.gso_size) = (gso_segs, gso_size);
         self.super_extra += u32::from(gso_segs - 1);
         if self.can_extend_originals(first) {
@@ -1830,19 +1901,36 @@ impl Rack {
     pub(crate) fn record_transmission(
         &mut self, start: Seq, end: Seq, now: u64, retransmit: bool, originally_in_window: bool,
     ) {
-        self.record::<false, false>(start, end, now, retransmit, originally_in_window, 1, 0);
+        self.record_transmission_with_hdr(start, end, now, retransmit, originally_in_window, 0);
     }
 
+    pub(crate) fn record_transmission_with_hdr(
+        &mut self, start: Seq, end: Seq, now: u64, retransmit: bool, originally_in_window: bool,
+        original_tcp_hdr_len: u8,
+    ) {
+        self.record::<false, false>(start, end, now, retransmit, originally_in_window, original_tcp_hdr_len, 1, 0);
+    }
+
+    #[cfg(test)]
     #[inline(always)]
     pub(crate) fn record_submitted_original(
         &mut self, start: Seq, end: Seq, now: u64, originally_in_window: bool,
     ) -> bool {
-        self.record_submitted_original_inner::<false>(start, end, now, originally_in_window)
+        self.record_submitted_original_inner::<false>(start, end, now, originally_in_window, 0)
+    }
+
+    #[inline(always)]
+    pub(crate) fn record_submitted_original_with_hdr(
+        &mut self, start: Seq, end: Seq, now: u64, originally_in_window: bool,
+        original_tcp_hdr_len: u8,
+    ) -> bool {
+        self.record_submitted_original_inner::<false>(start, end, now, originally_in_window, original_tcp_hdr_len)
     }
 
     #[inline(always)]
     fn record_submitted_original_inner<const STAGED: bool>(
         &mut self, start: Seq, end: Seq, now: u64, originally_in_window: bool,
+        original_tcp_hdr_len: u8,
     ) -> bool {
         if !self.departure.is_single()
             && self.intervals.is_empty()
@@ -1852,57 +1940,66 @@ impl Rack {
         {
             self.departure = RecordedDeparture {
                 generation, start, end, selected: now,
-                kind: DepartureKind::Single { originally_in_window, gso_segs: 1, gso_size: 0 },
+                kind: DepartureKind::Single { originally_in_window, original_tcp_hdr_len, gso_segs: 1, gso_size: 0 },
             };
             self.mark_dirty(start, end);
             if !STAGED { self.verify(); }
             return true;
         }
-        self.record::<true, STAGED>(start, end, now, false, originally_in_window, 1, 0)
+        self.record::<true, STAGED>(start, end, now, false, originally_in_window, original_tcp_hdr_len, 1, 0)
     }
 
     #[cold]
     #[inline(never)]
     pub(crate) fn record_submitted_flights_batch<I>(&mut self, items: I)
     where
-        I: IntoIterator<Item = (Seq, Seq, u16, u64, bool)>,
+        I: IntoIterator<Item = (Seq, Seq, u16, u64, bool, u8)>,
     {
-        for (start, end, gso_size, now, originally_in_window) in items {
+        for (start, end, gso_size, now, originally_in_window, tcp_hdr_len) in items {
             if gso_size == 0 || end.distance_from(start) <= u32::from(gso_size) {
-                self.record_submitted_original_inner::<true>(start, end, now, originally_in_window);
+                self.record_submitted_original_inner::<true>(start, end, now, originally_in_window, tcp_hdr_len);
             } else {
-                self.record_submitted_group_inner::<true>(start, end, u32::from(gso_size), now, originally_in_window);
+                self.record_submitted_group_inner::<true>(start, end, u32::from(gso_size), now, originally_in_window, tcp_hdr_len);
             }
         }
         self.verify();
     }
 
+    #[cfg(test)]
     pub(crate) fn record_submitted_group(
         &mut self, start: Seq, end: Seq, gso_size: u32, now: u64, originally_in_window: bool,
     ) -> bool {
-        self.record_submitted_group_inner::<false>(start, end, gso_size, now, originally_in_window)
+        self.record_submitted_group_inner::<false>(start, end, gso_size, now, originally_in_window, 0)
+    }
+
+    pub(crate) fn record_submitted_group_with_hdr(
+        &mut self, start: Seq, end: Seq, gso_size: u32, now: u64, originally_in_window: bool,
+        original_tcp_hdr_len: u8,
+    ) -> bool {
+        self.record_submitted_group_inner::<false>(start, end, gso_size, now, originally_in_window, original_tcp_hdr_len)
     }
 
     fn record_submitted_group_inner<const STAGED: bool>(
         &mut self, start: Seq, end: Seq, gso_size: u32, now: u64, originally_in_window: bool,
+        original_tcp_hdr_len: u8,
     ) -> bool {
         let bytes = end.distance_from(start);
         if gso_size == 0 || bytes <= gso_size {
-            return self.record_submitted_original_inner::<STAGED>(start, end, now, originally_in_window);
+            return self.record_submitted_original_inner::<STAGED>(start, end, now, originally_in_window, original_tcp_hdr_len);
         }
         let segs = bytes.div_ceil(gso_size);
         if gso_size > u32::from(u16::MAX) || segs > u32::from(u16::MAX) {
-            self.record_transmission(start, end, now, false, originally_in_window);
+            self.record_transmission_with_hdr(start, end, now, false, originally_in_window, original_tcp_hdr_len);
             if let Some(sel) = self.departure_selection() {
                 if self.validate_departure_group(sel, start, gso_size, bytes as usize, now) {
-                    self.commit_validated_group(sel, start, gso_size, bytes as usize, now);
+                    self.commit_validated_group_with_hdr(sel, start, gso_size, bytes as usize, now, original_tcp_hdr_len);
                 } else {
                     self.abandon(end);
                 }
             }
             return false;
         }
-        self.record::<true, STAGED>(start, end, now, false, originally_in_window, segs as u16, gso_size as u16)
+        self.record::<true, STAGED>(start, end, now, false, originally_in_window, original_tcp_hdr_len, segs as u16, gso_size as u16)
     }
 
     fn expand_supers_in(&mut self, start: Seq, end: Seq, whole_only: bool) {
@@ -1924,7 +2021,7 @@ impl Rack {
     #[allow(clippy::too_many_arguments)]
     fn record<const SUBMITTED: bool, const STAGED: bool>(
         &mut self, start: Seq, end: Seq, now: u64, retransmit: bool,
-        originally_in_window: bool, gso_segs: u16, gso_size: u16,
+        originally_in_window: bool, original_tcp_hdr_len: u8, gso_segs: u16, gso_size: u16,
     ) -> bool {
         self.settle();
         if let Some(generation) = self.departure.generation.checked_add(1) {
@@ -1985,7 +2082,7 @@ impl Rack {
             && previous.is_none_or(|r| r.end == start && r.sent <= now);
         if committed {
             let Some(previous) = previous else {
-                self.departure.kind = DepartureKind::Single { originally_in_window, gso_segs, gso_size };
+                self.departure.kind = DepartureKind::Single { originally_in_window, original_tcp_hdr_len, gso_segs, gso_size };
                 self.mark_dirty(start, end);
                 if !STAGED { self.verify(); }
                 return true;
@@ -1994,7 +2091,7 @@ impl Rack {
             let bytes = end.distance_from(start);
             self.tally_original_group(bytes, gso_segs);
             self.intervals.push(Interval::original_group(
-                start, end, gso_segs, gso_size, now, originally_in_window, true,
+                start, end, gso_segs, gso_size, now, originally_in_window, original_tcp_hdr_len, true,
             ));
             self.super_extra += u32::from(gso_segs - 1);
             self.intervals.originals = self.intervals.len();
@@ -2003,12 +2100,12 @@ impl Rack {
             if !STAGED { self.verify_boundary(self.intervals.len() - 1); }
             return true;
         }
-        self.push(Interval::original(start, end, now, originally_in_window, false));
+        self.push(Interval::original_with_hdr(start, end, now, originally_in_window, original_tcp_hdr_len, false));
         if SUBMITTED && let Some(selection) = self.departure_selection() {
             if gso_segs > 1 {
                 let bytes = end.distance_from(start) as usize;
                 if self.validate_departure_group(selection, start, u32::from(gso_size), bytes, now) {
-                    self.commit_validated_group(selection, start, u32::from(gso_size), bytes, now);
+                    self.commit_validated_group_with_hdr(selection, start, u32::from(gso_size), bytes, now, original_tcp_hdr_len);
                 } else {
                     self.abandon(end);
                 }
@@ -2912,7 +3009,7 @@ impl Rack {
         for &(start, end) in &self.ptb_some[..self.ptb_some_len] {
             let (first, last) = self.overlapping(start, end);
             for r in self.intervals.range(first, last) {
-                if r.ptb == Ptb::Some && !r.sacked && r.needs_retransmit {
+                if r.ptb() == Ptb::Some && !r.sacked && r.needs_retransmit {
                     lost += count(r.start, r.end);
                 }
             }
@@ -2939,10 +3036,10 @@ impl Rack {
         if ptb == Ptb::Some { self.note_ptb_some(r.start, r.end); }
         let r = &mut self.intervals[i];
         if !r.sacked && r.needs_retransmit {
-            if r.ptb == Ptb::All { self.tally.ptb_lost -= len; }
+            if r.ptb() == Ptb::All { self.tally.ptb_lost -= len; }
             if ptb == Ptb::All { self.tally.ptb_lost += len; }
         }
-        r.ptb = ptb;
+        r.set_ptb(ptb);
     }
 
     pub(crate) fn settle_ptb(&mut self, mut count: impl FnMut(Seq, Seq) -> u32) {
@@ -2960,7 +3057,7 @@ impl Rack {
         for &(start, end) in &spans[..len] {
             let (first, last) = self.overlapping(start, end);
             for i in first..last {
-                if self.intervals[i].ptb == Ptb::Some { self.restate_one(i, &mut count); }
+                if self.intervals[i].ptb() == Ptb::Some { self.restate_one(i, &mut count); }
             }
         }
         self.verify();

@@ -814,6 +814,7 @@ impl EndpointConfig {
             || c.time_wait_us == 0
             || c.timestamp_bytes_per_tick == 0
             || c.timestamp_bytes_per_tick >= 1 << 31
+            || (c.accecn && !c.ecn)
             || c.challenge_ack_limit == 0
             || c.challenge_ack_interval_us == 0
             || self.max_connections == 0
@@ -2562,7 +2563,7 @@ impl Endpoint {
         &mut self,
         tuple: Tuple,
         iss: u32,
-        syn: Option<&wire::Segment<'_>>,
+        syn: Option<(&wire::Segment<'_>, u8)>,
     ) -> Result<Box<Connection>, Error> {
         self.new_connection_with_buffers(
             tuple,
@@ -2580,7 +2581,7 @@ impl Endpoint {
         &mut self,
         tuple: Tuple,
         iss: u32,
-        syn: Option<&wire::Segment<'_>>,
+        syn: Option<(&wire::Segment<'_>, u8)>,
         capacities: (usize, usize),
         locks: (bool, bool),
         rx_ranges: usize,
@@ -2641,13 +2642,17 @@ impl Endpoint {
         &mut self,
         tuple: Tuple,
         iss: u32,
-        syn: Option<&wire::Segment<'_>>,
+        syn_with_tc: Option<(&wire::Segment<'_>, u8)>,
         options: ActiveOpenOptions,
         locks: (bool, bool),
         rx_ranges: usize,
         timestamps: RxPacketTimestamps,
         receive_authority: Option<ListenerId>,
     ) -> Result<Box<Connection>, Error> {
+        let (syn, syn_tc) = match syn_with_tc {
+            Some((s, tc)) => (Some(s), tc),
+            None => (None, 0),
+        };
         options.validate()?;
         let (managed_path, receive_capability) = match self.managed_context {
             Some(context) => {
@@ -2754,7 +2759,7 @@ impl Endpoint {
         let shared_config = self.shared_config_for(&cc)?;
         let mut connection = match syn {
             Some(syn) => Connection::passive_in_endpoint(
-                tuple, shared_config, iss, self.now, syn, early, rx_timestamps, timestamps,
+                tuple, shared_config, iss, self.now, syn, syn_tc, early, rx_timestamps, timestamps,
                 managed_path, receive_capability, initial_ip_header_len,
             )?,
             None => Connection::active_in_endpoint(
@@ -2795,7 +2800,7 @@ impl Endpoint {
         &mut self,
         tuple: Tuple,
         iss: u32,
-        syn: Option<&wire::Segment<'_>>,
+        syn: Option<(&wire::Segment<'_>, u8)>,
         options: ActiveOpenOptions,
         locks: (bool, bool),
         rx_ranges: usize,
@@ -4212,6 +4217,7 @@ impl Endpoint {
                     .wrapping_add(u32::from(incoming.flags & wire::FIN != 0))
             },
             flags: if ack { RST } else { RST | ACK },
+            ae: false,
             window: 0,
             urgent_pointer: 0,
         };
@@ -4479,6 +4485,7 @@ impl Endpoint {
         seg.ip == ip
             && seg.tcp.len() >= 20
             && seg.tcp[..4] == ports
+            && (seg.tcp[12] & 0x0f) == 0
             && seg.metadata.timestamps == Default::default()
             && seg.metadata.tcp_segment_size.is_none()
             && seg.traffic_class & 3 != 3
@@ -4556,6 +4563,9 @@ impl Endpoint {
                         let ack0 = Seq(seg0.header.acknowledgment);
                         if seg0.payload.is_empty()
                             && seg0.header.flags == wire::ACK
+                            && !seg0.header.ae
+                            && (segments[i].tcp[12] & 0x0f) == 0
+                            && seg0.options.accecn.is_none()
                             && !seg0.carries_sack()
                             && segments[i].traffic_class & 3 != 3
                             && seg0.header.window != 0
@@ -4579,6 +4589,8 @@ impl Endpoint {
                                 let ack_j = Seq(seg_j.header.acknowledgment);
                                 if !seg_j.payload.is_empty()
                                     || seg_j.header.flags != wire::ACK
+                                    || seg_j.header.ae
+                                    || seg_j.options.accecn.is_some()
                                     || seg_j.carries_sack()
                                     || Seq(seg_j.header.sequence) != rcv_nxt
                                     || seg_j.header.window != seg0.header.window
@@ -4624,6 +4636,9 @@ impl Endpoint {
                             && seg0.payload.len() <= u16::MAX as usize
                             && seg0.payload.len() <= max_run_bytes
                             && seg0.header.flags == wire::ACK
+                            && !seg0.header.ae
+                            && (segments[i].tcp[12] & 0x0f) == 0
+                            && seg0.options.accecn.is_none()
                             && segments[i].traffic_class & 3 != 3
                             && !seg0.carries_sack()
                             && seg0.options.mss.is_none()
@@ -4660,6 +4675,8 @@ impl Endpoint {
                                     || total_bytes + p_len > max_run_bytes
                                     || seg_j.header.flags & !(wire::ACK | wire::PSH) != 0
                                     || seg_j.header.flags & wire::ACK == 0
+                                    || seg_j.header.ae
+                                    || seg_j.options.accecn.is_some()
                                     || seg_j.carries_sack()
                                     || seg_j.options.mss.is_some()
                                     || seg_j.options.window_scale.is_some()
@@ -5196,7 +5213,7 @@ impl Endpoint {
             r.hop_limit,
         );
         let mut connection = match self.new_connection_with_buffers(
-            scoped.tuple, iss, Some(syn), caps, locks, rx_ranges, timestamps,
+            scoped.tuple, iss, Some((syn, traffic_class)), caps, locks, rx_ranges, timestamps,
         ) {
             Ok(c) => c,
             Err(Error::NoMemory) => {
@@ -7911,7 +7928,7 @@ impl Endpoint {
             || r.emitted_bytes != s.segment_payload_len
             || r.offset % s.segment_payload_len != 0
             || owner.path_payload_limit() < s.tcp_header_len + s.segment_payload_len
-            || !limits.allow_cwr && r.offset == 0 && flags & wire::CWR != 0
+            || (owner.is_accecn() || (!limits.allow_cwr && r.offset == 0)) && flags & wire::CWR != 0
             || !limits.allow_options && !original.raw_options.is_empty()
         {
             return Ok(None);
@@ -7970,7 +7987,10 @@ impl Endpoint {
         if r.offset + group.bytes != s.payload_len {
             header.flags &= !(wire::PSH | wire::FIN);
         }
-        if r.offset != 0 {
+        let preserve_cwr = r.packet.connection
+            .and_then(|id| self.retained_slot(id).ok())
+            .is_some_and(|slot| slot.connection.is_accecn());
+        if r.offset != 0 && !preserve_cwr {
             header.flags &= !wire::CWR;
         }
         Some(crate::TransmitGroupView {
@@ -8615,7 +8635,12 @@ impl Endpoint {
             return Ok(FreshPoll::Unavailable);
         }
         let ready = ep.output.contains(index);
-        if ready && ep.reservations[0].gso.is_some() && slot.connection.may_segment_gso() {
+        if ready
+            && ep.reservations[0].gso.is_some()
+            && slot
+                .connection
+                .may_segment_gso_with_packet_limit(ep.reservations[0].packet_bytes)
+        {
             return Ok(FreshPoll::Unavailable);
         }
         let reservation_index = if held {
@@ -8857,7 +8882,8 @@ impl Endpoint {
             let owner = &self
                 .retained_slot(connection.ok_or(EndpointError::InvalidHandle)?)?
                 .connection;
-            let (limit, tsval) = (owner.path_payload_limit(), owner.timestamp_value(now));
+            let (limit, tsval, preserve_cwr) =
+                (owner.path_payload_limit(), owner.timestamp_value(now), owner.is_accecn());
             self.clock(now)?;
             let packet = if self.reservations[index].is_shared() {
                 self.reservations[index].fragment_shared(
@@ -8865,16 +8891,18 @@ impl Endpoint {
                     out,
                     shared.as_deref_mut().ok_or(Error::InvalidArgument)?,
                     tsval,
+                    preserve_cwr,
                 )
             } else {
                 let is_shared_call = shared.is_some();
                 let effective_limit = if is_shared_call { limit.min(out.len()) } else { limit };
-                match self.reservations[index].fragment(
+                match self.reservations[index].fragment_with(
                     self.tx_pool.arena(),
                     effective_limit,
                     out,
                     gather,
                     tsval,
+                    preserve_cwr,
                 ) {
                     Err(EndpointError::ReservationMtuTooSmall)
                         if is_shared_call && out.len() < limit =>
@@ -9169,6 +9197,16 @@ impl Endpoint {
         index: usize,
         receipt: Option<crate::PhysicalReceipt>,
     ) {
+        self.commit_validated_transmit_receipt_inner(now, index, receipt, false);
+    }
+
+    fn commit_validated_transmit_receipt_inner(
+        &mut self,
+        now: Instant,
+        index: usize,
+        receipt: Option<crate::PhysicalReceipt>,
+        synthetic_discard: bool,
+    ) {
         let Some(r) = self.reservations.get(index).and_then(|s| s.current.as_ref()) else {
             debug_assert!(false, "validated reservation missing");
             return;
@@ -9189,14 +9227,25 @@ impl Endpoint {
                     } else {
                         d.payload
                     };
-                    withdrawn = owner.accept_validated_output_in(
-                        &mut self.tx_pool,
-                        now,
-                        d,
-                        r.offset,
-                        count,
-                        finished,
-                    );
+                    withdrawn = if synthetic_discard {
+                        owner.accept_synthetically_discarded_output_in(
+                            &mut self.tx_pool,
+                            now,
+                            d,
+                            r.offset,
+                            count,
+                            finished,
+                        )
+                    } else {
+                        owner.accept_validated_output_in(
+                            &mut self.tx_pool,
+                            now,
+                            d,
+                            r.offset,
+                            count,
+                            finished,
+                        )
+                    };
                     if let Some(receipt) = receipt {
                         owner.certify_submission(d, r.offset, count, receipt);
                         if r.probe
@@ -9367,6 +9416,8 @@ impl Endpoint {
         let r = self.reservations[index].current.as_mut().unwrap();
         if let Some(d) = &mut r.departure {
             d.deferred_fresh = false;
+            d.accecn_option = None;
+            d.accecn_third_ack = false;
         }
         let (id, timestamp, attempt) = (
             r.packet.connection.unwrap(),
@@ -9376,8 +9427,11 @@ impl Endpoint {
         let owner = &mut self.retained_slot_mut(id)?.connection;
         owner.reject_reserved_output();
         Self::cancel_reserved_tx_timestamp(owner, timestamp);
-        let accepted = self.accept_transmit(now, attempt)?;
-        debug_assert!(accepted);
+        let valid = self.validate_transmit_submission(now, attempt)?;
+        debug_assert!(valid);
+        if valid {
+            self.commit_validated_transmit_receipt_inner(now, attempt.reservation, None, true);
+        }
         Ok(())
     }
 
@@ -10365,7 +10419,7 @@ mod recovery_observation_tests {
         let mut syn = [0; 128];
         let n = wire::encode(
             ip,
-            Header { source_port: 40000, destination_port: 8080, sequence: 100, acknowledgment: 0, flags: SYN, window: 64, urgent_pointer: 0 },
+            Header { source_port: 40000, destination_port: 8080, sequence: 100, acknowledgment: 0, flags: SYN, ae: false, window: 64, urgent_pointer: 0 },
             &[], b"abc", &mut syn,
         ).unwrap();
         let establish = |e: &mut Endpoint, child: ConnectionId| {
@@ -10375,7 +10429,7 @@ mod recovery_observation_tests {
             assert_eq!(reply.header.acknowledgment, 101);
             let n = wire::encode(
                 ip,
-                Header { source_port: 40000, destination_port: 8080, sequence: 101, acknowledgment: reply.header.sequence.wrapping_add(1), flags: ACK, window: 64, urgent_pointer: 0 },
+                Header { source_port: 40000, destination_port: 8080, sequence: 101, acknowledgment: reply.header.sequence.wrapping_add(1), flags: ACK, ae: false, window: 64, urgent_pointer: 0 },
                 &[], &[], &mut out,
             ).unwrap();
             e.input(5, ip, &out[..n]).unwrap();
@@ -10490,7 +10544,7 @@ mod endpoint_mtu_update_tests {
     fn push_rr_rst(e: &mut Endpoint, echo: Option<u32>) {
         e.control.push_back((
             IpMetadata { source: "192.0.2.1".parse().unwrap(), destination: "192.0.2.2".parse().unwrap() },
-            Header { source_port: 1, destination_port: 2, sequence: 0, acknowledgment: 0, flags: RST, window: 0, urgent_pointer: 0 },
+            Header { source_port: 1, destination_port: 2, sequence: 0, acknowledgment: 0, flags: RST, ae: false, window: 0, urgent_pointer: 0 },
             OutgoingIpv4Options { record_route_slots: Some(9), ..Default::default() },
             echo, None, None,
         ));

@@ -110,7 +110,7 @@ pub(super) mod packets {
                 let syn = wire.capture_ip();
                 let (_, s) = parse_tcp(&syn);
                 assert_eq!(s.payload, b"hi");
-                wire.inject_ip(&ipv4_tcp(PEER_IP, LOCAL_IP, wire::Header { source_port: u16::from_be(target.sin_port), destination_port: s.header.source_port, sequence: 0, acknowledgment: s.header.sequence.wrapping_add(1), flags: wire::RST | wire::ACK, window: 0, urgent_pointer: 0 }, &[], &[]));
+                wire.inject_ip(&ipv4_tcp(PEER_IP, LOCAL_IP, wire::Header { source_port: u16::from_be(target.sin_port), destination_port: s.header.source_port, sequence: 0, acknowledgment: s.header.sequence.wrapping_add(1), flags: wire::RST | wire::ACK, ae: false, window: 0, urgent_pointer: 0 }, &[], &[]));
                 assert_eq!(h.join().unwrap(), (-1, ECONNREFUSED));
                 let (mut full, mut again, mut len, mut alen) = ([0u8; 280], [0u8; 280], 280u32, 280u32);
                 assert!(getsockopt(fd, IPPROTO_TCP, TCP_INFO, full.as_mut_ptr().cast(), &mut len) == 0 && (len, full[0], full[5] & 32) == (280, 7, 0));

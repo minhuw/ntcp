@@ -22,7 +22,7 @@ fn set(o: &mut Owner, id: u64, byte: u8) -> Result<Reply> { set_key(o, id, byte,
 #[cfg(feature = "tfo-linux-cookie")]
 fn set_short(o: &mut Owner, id: u64, byte: u8) -> Result<Reply> { set_key(o, id, byte, ntcp::FastOpenCookieLifetime::from_micros(100).unwrap()) }
 #[cfg(feature = "tfo-linux-cookie")]
-fn syn(o: &mut Owner, port: u16, rport: u16) { let (ip, mut buf) = (ntcp::IpMetadata { source: "192.0.2.1".parse().unwrap(), destination: o.local }, [0; 128]); let n = wire::encode(ip, wire::Header { source_port: rport, destination_port: port, sequence: 100, acknowledgment: 0, flags: wire::SYN, window: 8192, urgent_pointer: 0 }, &[34, 2, 1, 1], &[], &mut buf).unwrap(); o.input(o.now(), ip, 0, &buf[..n]).unwrap(); }
+fn syn(o: &mut Owner, port: u16, rport: u16) { let (ip, mut buf) = (ntcp::IpMetadata { source: "192.0.2.1".parse().unwrap(), destination: o.local }, [0; 128]); let n = wire::encode(ip, wire::Header { source_port: rport, destination_port: port, sequence: 100, acknowledgment: 0, flags: wire::SYN, ae: false, window: 8192, urgent_pointer: 0 }, &[34, 2, 1, 1], &[], &mut buf).unwrap(); o.input(o.now(), ip, 0, &buf[..n]).unwrap(); }
 #[cfg(feature = "tfo-linux-cookie")]
 fn response(o: &mut Owner) -> Option<FastOpenCookie> { let mut buf = [0; 2048]; let tx = o.endpoint.poll_transmit(o.now(), &mut buf, 64).unwrap().packet.unwrap(); wire::parse(tx.ip, &buf[..tx.len]).unwrap().options.fast_open }
 

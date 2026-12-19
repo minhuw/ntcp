@@ -22,7 +22,7 @@ fn cubic_passive_pair(iss: u32) -> Connection {
 fn hw_ack_ew(a: &mut Connection, now: u64, ack: Seq, flags: u8, echo: u32, window: u16) {
     let mut opts = [1, 1, 8, 10, 0, 0, 0, 0, 0, 0, 0, 0]; opts[4..8].copy_from_slice(&(a.ts_recent.wrapping_add(1)).to_be_bytes()); opts[8..].copy_from_slice(&echo.to_be_bytes());
     let (meta, mut b) = (ip(reverse(a.tuple())), [0; 64]);
-    let h = Header { source_port: a.tuple.remote.port(), destination_port: a.tuple.local.port(), sequence: a.receive.next().0, acknowledgment: ack.0, flags, window, urgent_pointer: 0 };
+    let h = Header { source_port: a.tuple.remote.port(), destination_port: a.tuple.local.port(), sequence: a.receive.next().0, acknowledgment: ack.0, flags, ae: false, window, urgent_pointer: 0 };
     let n = wire::encode(meta, h, if a.timestamps { &opts } else { &[] }, &[], &mut b).unwrap(); a.input(now, &wire::parse(meta, &b[..n]).unwrap()).unwrap();
 }
 fn hw_ack(a: &mut Connection, now: u64, ack: Seq, flags: u8) { hw_ack_ew(a, now, ack, flags, u32::MAX, (a.snd_wnd >> a.peer_scale) as u16); }

@@ -179,7 +179,7 @@ mod partial {
             let id = new(&mut a, SOCK_NONBLOCK); assert_eq!(a.execute(id, Op::Connect("192.0.2.1:8080".parse().unwrap())).unwrap_err(), EINPROGRESS);
             let mut bytes = [0; 2048]; let tx = a.endpoint.poll_transmit(0, &mut bytes, BUDGET).unwrap().packet.unwrap();
             let syn = wire::parse(tx.ip, &bytes[..tx.len]).unwrap(); let (iss, syn_ts) = (syn.header.sequence, syn.options.timestamps.unwrap().0);
-            let incoming = wire::Header { source_port: 8080, destination_port: syn.header.source_port, sequence: 0, acknowledgment: iss.wrapping_add(1), flags: SYN | ACK, window, urgent_pointer: 0 };
+            let incoming = wire::Header { source_port: 8080, destination_port: syn.header.source_port, sequence: 0, acknowledgment: iss.wrapping_add(1), flags: SYN | ACK, ae: false, window, urgent_pointer: 0 };
             let (ip, mut opts) = (ntcp::IpMetadata { source: tx.ip.destination, destination: tx.ip.source }, [2, 4, 3, 232, 4, 2, 8, 10, 0, 0, 2, 188, 0, 0, 0, 0, 1, 3, 3, 7]);
             opts[12..16].copy_from_slice(&syn_ts.to_be_bytes()); let n = wire::encode(ip, incoming, &opts, &[], &mut bytes).unwrap();
             a.test_now = Some(10000); a.input(10000, ip, 0, &bytes[..n]).unwrap(); a.events();

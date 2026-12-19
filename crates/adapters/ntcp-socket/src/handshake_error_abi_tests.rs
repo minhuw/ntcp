@@ -25,7 +25,7 @@ unsafe fn info(fd: i32) -> [u8; 280] {
     bytes
 }
 fn rst_pkt(peer_ip: Ipv4Addr, sport: u16, dport: u16, seq: u32, ack: u32, flags: u8) -> Vec<u8> {
-    ipv4_tcp(peer_ip, LOCAL_IP, wire::Header { source_port: sport, destination_port: dport, sequence: seq, acknowledgment: ack, flags, window: 0, urgent_pointer: 0 }, &[], &[])
+    ipv4_tcp(peer_ip, LOCAL_IP, wire::Header { source_port: sport, destination_port: dport, sequence: seq, acknowledgment: ack, flags, ae: false, window: 0, urgent_pointer: 0 }, &[], &[])
 }
 
 #[test]

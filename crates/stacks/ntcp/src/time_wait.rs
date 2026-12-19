@@ -7,7 +7,7 @@ use crate::{
     connection::{ConnectionConfig, Instant, PAWS_RECENT_EXPIRY_US, PEER_TS_RECENT_IDLE_US, ScopedTuple},
     seq::Seq,
     wheel::{TimerLink, TimerLinks, Wheel},
-    wire::{ACK, FIN, Header, RST, SYN, Segment, URG},
+    wire::{ACK, CWR, ECE, FIN, Header, RST, SYN, Segment, URG},
 };
 
 const NONE: u32 = u32::MAX;
@@ -35,6 +35,7 @@ pub(crate) struct Record {
     pub(crate) challenge_pending: bool,
     pub(crate) hop_limit: u8,
     pub(crate) dscp: u8,
+    pub(crate) accecn_ace: u8,
     pub(crate) mark: u32,
     pub(crate) reuse_address: bool,
     pub(crate) ipv4_options: OutgoingIpv4Options,
@@ -156,12 +157,21 @@ impl Record {
     //# A TCP receiver SHOULD NOT shrink the window, i.e., move the right window
     //# edge to the left (SHLD-14).
     pub(crate) fn ack(&self, now: Instant, config: &ConnectionConfig) -> (Header, [u8; 12], usize) {
+        let mut flags = ACK;
+        let mut ae = false;
+        if self.accecn_ace != 0 {
+            let ace = self.accecn_ace & 7;
+            ae = (ace & 0b100) != 0;
+            if ace & 0b010 != 0 { flags |= CWR; }
+            if ace & 0b001 != 0 { flags |= ECE; }
+        }
         let header = Header {
             source_port: self.tuple.tuple.local.port(),
             destination_port: self.tuple.tuple.remote.port(),
             sequence: self.snd_nxt.0,
             acknowledgment: self.rcv_nxt.0,
-            flags: ACK,
+            flags,
+            ae,
             window: self.window,
             urgent_pointer: 0,
         };
@@ -441,8 +451,8 @@ mod tests {
             snd_nxt: Seq(1), rcv_nxt: Seq(1), window: 0, ack_floor: Seq(1),
             timestamps: false, timestamp_offset: 0, ts_recent: 0, ts_latest: 0, ts_recent_at: 0,
             last_timestamp_sent_at: None, deadline, challenge_start: None, challenge_sent: 0,
-            ack_pending: false, challenge_pending: false, hop_limit: 64, dscp: 0, mark: 0,
-            reuse_address: false, ipv4_options: OutgoingIpv4Options::default(), reply_header: None,
+            ack_pending: false, challenge_pending: false, hop_limit: 64, dscp: 0, accecn_ace: 0,
+            mark: 0, reuse_address: false, ipv4_options: OutgoingIpv4Options::default(), reply_header: None,
         }
     }
 

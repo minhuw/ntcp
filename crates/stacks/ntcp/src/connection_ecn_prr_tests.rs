@@ -19,7 +19,7 @@ fn advance(a: &mut Connection, now: u64) -> Vec<(u64, u32, usize)> {
 }
 fn syn_bytes(flags: u8, options: &[u8]) -> Vec<u8> {
     let mut b = vec![0; 64];
-    let n = wire::encode(ip(reverse(tuple())), Header { source_port: tuple().remote.port(), destination_port: tuple().local.port(), sequence: 0, acknowledgment: 0, flags, window: 32792, urgent_pointer: 0 }, options, &[], &mut b).unwrap();
+    let n = wire::encode(ip(reverse(tuple())), Header { source_port: tuple().remote.port(), destination_port: tuple().local.port(), sequence: 0, acknowledgment: 0, flags, ae: false, window: 32792, urgent_pointer: 0 }, options, &[], &mut b).unwrap();
     b.truncate(n); b
 }
 fn p_open(cfg: ConnectionConfig, iss: u32, syn_at: u64, ack_at: u64, mss: u16, sack: bool, ws: u8, ack_wnd: u16) -> Connection {
@@ -108,7 +108,7 @@ fn cubic_ecn_prr_lifecycle_limits_loss_exit_pacing_and_pmtu() {
     let mut a = Connection::passive(tuple(), ConnectionConfig { ecn: true, ..upstream_config() }, 0, 100_000, &wire::parse(inc, &syn).unwrap()).unwrap();
     let sa_raw = packet(&mut a, 100_000); let sa = wire::parse(ip(tuple()), &sa_raw).unwrap();
     assert_eq!((sa.header.flags, sa.options.mss, sa.options.window_scale, sa.options.sack_permitted), (SYN | ACK | ECE, Some(1460), Some(8), true));
-    let mut raw = [0; 40]; let n = wire::encode(inc, Header { source_port: tuple().remote.port(), destination_port: tuple().local.port(), sequence: 1, acknowledgment: 1, flags: ACK, window: 320, urgent_pointer: 0 }, &[], &[], &mut raw).unwrap();
+    let mut raw = [0; 40]; let n = wire::encode(inc, Header { source_port: tuple().remote.port(), destination_port: tuple().local.port(), sequence: 1, acknowledgment: 1, flags: ACK, ae: false, window: 320, urgent_pointer: 0 }, &[], &[], &mut raw).unwrap();
     a.input_with_traffic_class(200_000, 1, &wire::parse(inc, &raw[..n]).unwrap()).unwrap();
     assert!(a.state() == State::Established && a.ecn_send() && a.ecn_feedback() && a.mss == 1000 && a.ack_ato == 40_000);
     a.write(&[1; 4000]).unwrap(); for _ in 0..4 { packet(&mut a, 200_000); } inject(&mut a, 300_000, Seq(1), Seq(1001), ACK | ECE, 320, &[]);

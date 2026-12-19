@@ -5,7 +5,7 @@ fn out(c: &mut Connection, now: u64, res: bool) -> Vec<u8> { let mut b = vec![0;
 fn stamps(value: u64) -> RxPacketTimestamps { RxPacketTimestamps { software: Some(crate::RxTimestamp { value, clock: crate::TimestampClock::RealtimeNanoseconds }), hardware: None } }
 fn rx_meta(cap: usize) -> RxTimestamps { let mut m = RxTimestamps::default(); m.resize(cap, usize::MAX).unwrap(); m }
 fn syn(sequence: u32, fin: bool) -> Segment<'static> {
-    Segment { header: Header { source_port: 2000, destination_port: 1000, sequence, acknowledgment: 0, flags: SYN | PSH | URG | if fin { FIN } else { 0 }, window: 64, urgent_pointer: 11 },
+    Segment { header: Header { source_port: 2000, destination_port: 1000, sequence, acknowledgment: 0, flags: SYN | PSH | URG | if fin { FIN } else { 0 }, ae: false, window: 64, urgent_pointer: 11 },
         options: wire::Options { sack_permitted: true, ..Default::default() }, raw_options: &[], payload: b"abcdefghij" }
 }
 

@@ -9,7 +9,7 @@ fn tuple() -> Tuple {
 }
 fn local_ip() -> IpMetadata { IpMetadata { source: tuple().local.ip(), destination: tuple().remote.ip() } }
 fn peer_seg(seq: u32, ack: u32, flags: u8, window: u16, options: wire::Options) -> Segment<'static> {
-    Segment { header: Header { source_port: 80, destination_port: 40001, sequence: seq, acknowledgment: ack, flags, window, urgent_pointer: 0 },
+    Segment { header: Header { source_port: 80, destination_port: 40001, sequence: seq, acknowledgment: ack, flags, ae: false, window, urgent_pointer: 0 },
         options, raw_options: &[], payload: &[] }
 }
 fn established(config: &ConnectionConfig) -> Connection {

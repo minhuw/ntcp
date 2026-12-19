@@ -18,7 +18,7 @@ fn peer_hdr(src_port: u16, dst_port: u16, seq: u32, ack: u32, flags: u8, win: u1
         sequence: seq,
         acknowledgment: ack,
         flags,
-        window: win,
+        ae: false, window: win,
         urgent_pointer: 0,
     }
 }

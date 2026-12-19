@@ -349,7 +349,7 @@ fn reserved_syn_reset_timestamp_cancellation_and_rebuild_tsval() {
 fn reserved_option_splitting_dsack_and_ecn_cwr_deferral() {
     // 4-block SACK option splitting across fragments + URG/FIN/wrap + ordinal exhaustion.
     let (mut a, _, id, _) = pair();
-    let hdr = Header { source_port: 1, destination_port: 2, sequence: u32::MAX - 4, acknowledgment: 100, flags: ACK | wire::FIN | wire::URG, window: 512, urgent_pointer: 9 };
+    let hdr = Header { source_port: 1, destination_port: 2, sequence: u32::MAX - 4, acknowledgment: 100, flags: ACK | wire::FIN | wire::URG, ae: false, window: 512, urgent_pointer: 9 };
     let mut opts = [0; 36];
     opts[..4].copy_from_slice(&[1, 1, 5, 34]);
     for i in 0..4 {
@@ -395,7 +395,7 @@ fn reserved_option_splitting_dsack_and_ecn_cwr_deferral() {
 
     // Above-ACK D-SACK pair without room beside TS reports containing block only.
     let (mut a, _, id, _) = pair();
-    let hdr = Header { source_port: 1, destination_port: 2, sequence: 100, acknowledgment: 100, flags: ACK, window: 512, urgent_pointer: 0 };
+    let hdr = Header { source_port: 1, destination_port: 2, sequence: 100, acknowledgment: 100, flags: ACK, ae: false, window: 512, urgent_pointer: 0 };
     let mut opts = [0; 32];
     opts[..16].copy_from_slice(&[1, 1, 8, 10, 0, 0, 0, 1, 0, 0, 0, 1, 1, 1, 5, 18]);
     for (i, seq) in [110u32, 120, 105, 130].into_iter().enumerate() { opts[16 + i * 4..20 + i * 4].copy_from_slice(&seq.to_be_bytes()); }
@@ -414,7 +414,7 @@ fn reserved_option_splitting_dsack_and_ecn_cwr_deferral() {
     // Options-only fragment defers ECN/CWR until first accepted data fragment.
     let (mut a, _, id, _) = pair();
     let t = a.tuple(id).unwrap();
-    let hdr = Header { source_port: t.local.port(), destination_port: t.remote.port(), sequence: u32::MAX - 4, acknowledgment: 100, flags: ACK | wire::CWR, window: 512, urgent_pointer: 0 };
+    let hdr = Header { source_port: t.local.port(), destination_port: t.remote.port(), sequence: u32::MAX - 4, acknowledgment: 100, flags: ACK | wire::CWR, ae: false, window: 512, urgent_pointer: 0 };
     let mut opts = [0; 36];
     opts[..4].copy_from_slice(&[1, 1, 5, 34]);
     for (i, seq) in [110u32, 120, 105, 130, 140, 150, 160, 170].into_iter().enumerate() { opts[4 + i * 4..8 + i * 4].copy_from_slice(&seq.to_be_bytes()); }
@@ -764,7 +764,7 @@ fn pool_two_flows_full_budget_timers_repair_stateless_and_listener() {
     let late = b.poll_transmit(1, &mut bytes, 16).unwrap().packet.unwrap();
     assert_eq!(a.input(1, late.ip, &bytes[..late.len]), Err(EndpointError::OutputReserved));
     let ip = IpMetadata { source: "192.0.2.3".parse().unwrap(), destination: addr4(1, 0).ip() };
-    let len = wire::encode(ip, Header { source_port: 999, destination_port: 999, sequence: 1, acknowledgment: 2, flags: ACK, window: 100, urgent_pointer: 0 }, &[], &[], &mut bytes).unwrap();
+    let len = wire::encode(ip, Header { source_port: 999, destination_port: 999, sequence: 1, acknowledgment: 2, flags: ACK, ae: false, window: 100, urgent_pointer: 0 }, &[], &[], &mut bytes).unwrap();
     assert_eq!(a.input(2, ip, &bytes[..len]), Ok(InputDisposition::Dropped));
     let (out, stateless) = a.poll_reserved_stateless_transmit(2, &mut bytes, 1).unwrap();
     assert!(out.packet.unwrap().connection.is_none() && a.connection_exists(one));

@@ -276,7 +276,7 @@ pub(crate) const fn seg_hdr(
         sequence,
         acknowledgment,
         flags,
-        window,
+        ae: false, window,
         urgent_pointer: 0,
     }
 }

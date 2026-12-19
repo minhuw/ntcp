@@ -59,7 +59,7 @@ fn wire_seg(frame: &[u8]) -> wire::Segment<'_> { let p = parse_ip_test(frame, fa
 fn ack(a: &mut Connection, now: u64, end: Seq) {
     let (t, mut out, mut ts) = (reverse(a.tuple), [0; 64], [1, 1, 8, 10, 0, 0, 0, 0, 0, 0, 0, 0]);
     let opts: &[u8] = if a.timestamps { ts[4..8].copy_from_slice(&(now as u32).to_be_bytes()); ts[8..12].copy_from_slice(&a.timestamp_value(a.last_sent).to_be_bytes()); &ts } else { &[] };
-    let n = wire::encode(ip(t), Header { source_port: t.local.port(), destination_port: t.remote.port(), sequence: a.receive.next().0, acknowledgment: end.0, flags: ACK, window: (65_535u32 >> a.peer_scale) as u16, urgent_pointer: 0 }, opts, &[], &mut out).unwrap();
+    let n = wire::encode(ip(t), Header { source_port: t.local.port(), destination_port: t.remote.port(), sequence: a.receive.next().0, acknowledgment: end.0, flags: ACK, ae: false, window: (65_535u32 >> a.peer_scale) as u16, urgent_pointer: 0 }, opts, &[], &mut out).unwrap();
     a.input(now, &wire::parse(ip(t), &out[..n]).unwrap()).unwrap();
 }
 fn inject_ooo_sack(a: &mut Connection, b: &mut Connection, now: u64) {
@@ -731,7 +731,7 @@ fn pmtud_missing_peer_mss_and_small_allocation_remain_independent() {
         let mut bytes = [0; 64];
         let n = wire::encode(ip(reverse(t)), Header {
             source_port: t.remote.port(), destination_port: t.local.port(),
-            sequence: 100, acknowledgment: 1, flags: SYN | ACK, window: 65_535, urgent_pointer: 0,
+            sequence: 100, acknowledgment: 1, flags: SYN | ACK, ae: false, window: 65_535, urgent_pointer: 0,
         }, &[], &[], &mut bytes).unwrap();
         a.input(10, &wire::parse(ip(reverse(t)), &bytes[..n]).unwrap()).unwrap();
         let def = if ipv4 { 536 } else { 1220 };

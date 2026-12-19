@@ -64,7 +64,7 @@ fn seg(p: &(IpMetadata, Vec<u8>)) -> wire::Segment<'_> { wire::parse(p.0, &p.1).
 fn hdr(p: &(IpMetadata, Vec<u8>)) -> wire::Header { seg(p).header }
 fn tx_seg(p: &(Transmit, Vec<u8>)) -> wire::Segment<'_> { wire::parse(p.0.ip, &p.1).unwrap() }
 fn raw_hdr(src: u16, dst: u16, seq: u32, ack: u32, flags: u8) -> wire::Header {
-    wire::Header { source_port: src, destination_port: dst, sequence: seq, acknowledgment: ack, flags, window: 1024, urgent_pointer: 0 }
+    wire::Header { source_port: src, destination_port: dst, sequence: seq, acknowledgment: ack, flags, ae: false, window: 1024, urgent_pointer: 0 }
 }
 fn enc(ip: IpMetadata, header: wire::Header, opts: &[u8], payload: &[u8]) -> Vec<u8> {
     let mut buf = vec![0; 64 + opts.len() + payload.len()]; let len = wire::encode(ip, header, opts, payload, &mut buf).unwrap(); buf.truncate(len); buf
@@ -2184,7 +2184,7 @@ fn close_in_syn_sent_elicits_rst_on_delayed_syn_ack() {
                             sequence: 0x55aa_0001,
                             acknowledgment: iss.wrapping_add(1),
                             flags: wire::SYN | wire::ACK,
-                            window: 32_000,
+                            ae: false, window: 32_000,
                             urgent_pointer: 0,
                         },
                         &opts,

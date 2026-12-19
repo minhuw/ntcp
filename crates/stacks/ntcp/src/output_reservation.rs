@@ -55,29 +55,69 @@ pub(crate) struct Departure {
     pub fin_retransmission: bool,
     pub ptb_repair: bool,
     pub repaired_fragment: bool,
+    pub fragment_fin: bool,
     pub frto_probe: bool,
     pub tcp_header_len: u8,
     pub bypass: bool,
     pub interval: Option<u128>,
     pub initial_burst: bool,
     pub legacy_rate: Option<(u64, u32)>,
+    pub accecn_option: Option<wire::AccEcnOption>,
+    pub accecn_third_ack: bool,
+    pub accecn_ce_acked: u8,
+}
+
+/// Compute the TCP sequence range `[start, end)` for a committed wire segment,
+/// shared by both `Pmtud::sent()` recording and `certify_submission()` ACK auth.
+#[inline]
+pub(crate) fn segment_seq_range(
+    fragment_seq: Seq,
+    payload_len: usize,
+    final_tcp_flags: u8,
+) -> (Seq, Seq) {
+    let seq_len = payload_len as u32
+        + u32::from(final_tcp_flags & wire::SYN != 0)
+        + u32::from(final_tcp_flags & wire::FIN != 0);
+    (fragment_seq, fragment_seq.wrapping_add(seq_len))
 }
 
 impl Departure {
-    pub(crate) fn submitted_range(&self, offset: usize, count: usize) -> (Seq, Seq) {
-        if self.segmentation.is_some() || self.deferred_fresh || self.frto_probe {
+    #[inline]
+    pub(crate) fn segment_range(
+        &self,
+        offset: usize,
+        count: usize,
+        carries_fin: bool,
+    ) -> (Seq, Seq) {
+        if self.segmentation.is_some()
+            || self.deferred_fresh
+            || self.repaired_fragment
+            || self.frto_probe
+        {
             let carries_syn = self.syn && offset == 0;
-            let start = if carries_syn {
+            let fragment_seq = if carries_syn {
                 Seq(self.start)
             } else {
                 Seq(self.start).wrapping_add(u32::from(self.syn) + offset as u32)
             };
-            (start, start.wrapping_add(u32::from(carries_syn) + count as u32))
+            let final_flags = (if carries_syn { wire::SYN } else { 0 })
+                | (if carries_fin { wire::FIN } else { 0 });
+            segment_seq_range(fragment_seq, count, final_flags)
         } else {
-            let start = Seq(self.start);
-            let len = self.payload as u32 + u32::from(self.syn) + u32::from(self.fin);
-            (start, start.wrapping_add(len))
+            let final_flags =
+                (if self.syn { wire::SYN } else { 0 }) | (if self.fin { wire::FIN } else { 0 });
+            segment_seq_range(Seq(self.start), self.payload, final_flags)
         }
+    }
+
+    #[inline]
+    pub(crate) fn submitted_range(&self, offset: usize, count: usize) -> (Seq, Seq) {
+        let carries_fin = if self.repaired_fragment && self.segmentation.is_none() {
+            self.fragment_fin
+        } else {
+            self.fin && offset.saturating_add(count) == self.payload
+        };
+        self.segment_range(offset, count, carries_fin)
     }
 }
 
@@ -228,10 +268,71 @@ fn collect_parts_from<'a>(parts: &'a [OwnedTxPart], arena: &'a ChunkArena, offse
     debug_assert_eq!(rem, 0);
 }
 
-fn adjust_fragment_header(header: &mut wire::Header, offset: usize, count: usize, finished: bool) {
+fn is_dsack_first(sacks: &[Option<(u32, u32)>; 4], blocks: usize, ack_num: u32) -> bool {
+    if blocks == 0 {
+        return false;
+    }
+    let Some((l, rt)) = sacks[0] else {
+        return false;
+    };
+    if Seq(ack_num).after(Seq(l)) {
+        return true;
+    }
+    if blocks >= 2
+        && let Some((ol, or)) = sacks[1]
+    {
+        let contained =
+            l.wrapping_sub(ol) < or.wrapping_sub(ol) && rt.wrapping_sub(ol) <= or.wrapping_sub(ol);
+        if contained && l.wrapping_sub(ack_num) < 1 << 31 {
+            return true;
+        }
+    }
+    false
+}
+
+fn pack_sack_options(
+    set: &mut wire::Options,
+    options: &mut [u8; 40],
+    sacks: &[Option<(u32, u32)>; 4],
+    blocks: usize,
+    already_sent_sacks: usize,
+    option_budget: usize,
+    ack_num: u32,
+) -> (usize, usize, usize) {
+    let remaining_sacks = blocks - already_sent_sacks;
+    set.sack_blocks = [None; 4];
+    let mut emit = 0usize;
+    let mut omit = 0usize;
+    let mut first = already_sent_sacks;
+    if remaining_sacks != 0 {
+        let base_used = wire::write_options(set, options);
+        let room = option_budget.saturating_sub(base_used + 4) / 8;
+        emit = remaining_sacks.min(room);
+        if already_sent_sacks == 0 && blocks >= 2 && emit < 2 {
+            let ((l, rt), (ol, or)) = (sacks[0].unwrap(), sacks[1].unwrap());
+            let contained = l.wrapping_sub(ol) < or.wrapping_sub(ol)
+                && rt.wrapping_sub(ol) <= or.wrapping_sub(ol);
+            if contained && l.wrapping_sub(ack_num) < 1 << 31 {
+                (omit, first, emit) = (1, 1, (remaining_sacks - 1).min(room));
+            }
+        }
+        set.sack_blocks[..emit].copy_from_slice(&sacks[first..first + emit]);
+    }
+    (wire::write_options(set, options), emit, omit)
+}
+
+fn adjust_fragment_header(
+    header: &mut wire::Header,
+    offset: usize,
+    count: usize,
+    finished: bool,
+    preserve_cwr: bool,
+) {
     header.sequence = header.sequence.wrapping_add(offset as u32);
     if !finished { header.flags &= !(wire::FIN | wire::PSH); }
-    if (count == 0 && header.flags & wire::SYN == 0) || offset != 0 { header.flags &= !wire::CWR; }
+    if !preserve_cwr && ((count == 0 && header.flags & wire::SYN == 0) || offset != 0) {
+        header.flags &= !wire::CWR;
+    }
     if header.flags & wire::URG != 0 {
         header.urgent_pointer = header.urgent_pointer.saturating_sub(offset.min(u16::MAX as usize) as u16);
         if header.urgent_pointer == 0 { header.flags &= !wire::URG; }
@@ -293,7 +394,7 @@ impl OutputReservation {
         let seq = |at| u32::from_be_bytes(header[at..at + 4].try_into().unwrap());
         self.shared_header = Some(wire::Header {
             source_port: word(0), destination_port: word(2), sequence: seq(4), acknowledgment: seq(8),
-            flags: header[13], window: word(14), urgent_pointer: word(18),
+            flags: header[13], ae: (header[12] & wire::AE_BIT) != 0, window: word(14), urgent_pointer: word(18),
         });
         self.shared_option_len = n - 20;
         self.current = Some(ReservedOutput::captured(*packet, attempt, length, n));
@@ -306,19 +407,75 @@ impl OutputReservation {
         out: &mut [u8],
         payload: &mut Vec<crate::Payload>,
         tsval: u32,
+        preserve_cwr: bool,
     ) -> Result<Transmit, EndpointError> {
         payload.clear();
         let r = self.current.as_mut().ok_or(Error::InvalidState)?;
         let mut header = self.shared_header.ok_or(Error::InvalidState)?;
-        let (header_len, limit) = (20 + self.shared_option_len, limit.min(out.len()));
-        if limit <= header_len || out.len() < header_len || payload.capacity() == 0 {
+        let limit = limit.min(out.len());
+        if limit < 21 || payload.capacity() == 0 {
+            return Err(EndpointError::ReservationMtuTooSmall);
+        }
+        let orig_header_len = 20 + self.shared_option_len;
+        let mut set = wire::parse_unchecked(r.packet.ip, &self.header[..orig_header_len])
+            .map_err(Error::Wire)?
+            .options;
+        restamp(r, header.flags, &mut set, tsval);
+        if r.offset != 0 || r.sacks != 0 {
+            set.accecn = None;
+        }
+        let sacks = core::mem::take(&mut set.sack_blocks);
+        let blocks = sacks.iter().map_while(|b| *b).count();
+        // Repeat normal template SACK blocks on every shared fragment that has room;
+        // omit only a leading one-shot D-SACK block after the first fragment (RFC 2883 §3).
+        let start_sack = usize::from(r.offset != 0 && is_dsack_first(&sacks, blocks, header.acknowledgment));
+        let remaining_sacks = blocks - start_sack;
+        let payload_option_budget = limit.saturating_sub(21).min(40) & !3;
+        let mut options = [0; 40];
+        let (mut used, mut emitted_sacks, _) = pack_sack_options(
+            &mut set,
+            &mut options,
+            &sacks,
+            blocks,
+            start_sack,
+            payload_option_budget,
+            header.acknowledgment,
+        );
+        // AccECN option is optional (RFC 9768 §3.2.3.3): drop it first under MTU
+        // shrink so SACK blocks and payload fit instead of aborting.
+        if set.accecn.is_some()
+            && (used > payload_option_budget
+                || (remaining_sacks != 0 && emitted_sacks < remaining_sacks.min(2)))
+        {
+            set.accecn = None;
+            (used, emitted_sacks, _) = pack_sack_options(
+                &mut set,
+                &mut options,
+                &sacks,
+                blocks,
+                start_sack,
+                payload_option_budget,
+                header.acknowledgment,
+            );
+        }
+        let _ = emitted_sacks;
+        let header_len = 20 + used;
+        if limit <= header_len || out.len() < header_len {
             return Err(EndpointError::ReservationMtuTooSmall);
         }
         if let Some(d) = &mut r.departure {
+            if r.offset == 0 && r.sacks == 0 {
+                d.accecn_option = set.accecn;
+            }
             d.tcp_header_len = header_len as u8;
             d.repaired_fragment = true;
         }
-        let (total, max, mut count, mut skip) = (self.shared.iter().map(crate::Payload::len).sum::<usize>(), limit - header_len, 0, r.offset);
+        let (total, max, mut count, mut skip) = (
+            self.shared.iter().map(crate::Payload::len).sum::<usize>(),
+            limit - header_len,
+            0,
+            r.offset,
+        );
         for part in &self.shared {
             if skip >= part.len() { skip -= part.len(); continue; }
             let n = (part.len() - skip).min(max - count);
@@ -328,12 +485,10 @@ impl OutputReservation {
             if count == max || payload.len() == payload.capacity() { break; }
         }
         let finished = r.offset + count == total;
-        adjust_fragment_header(&mut header, r.offset, count, finished);
-        let mut set = wire::parse_unchecked(r.packet.ip, &self.header[..header_len]).map_err(Error::Wire)?.options;
-        restamp(r, header.flags, &mut set, tsval);
-        let mut options = [0; 40];
-        let used = wire::write_options(&set, &mut options);
-        debug_assert_eq!(used, self.shared_option_len);
+        if let Some(d) = &mut r.departure {
+            d.fragment_fin = d.fin && finished;
+        }
+        adjust_fragment_header(&mut header, r.offset, count, finished, preserve_cwr);
         let n = wire::encode_shared_with(r.packet.ip, header, &options[..used], payload, out, self.checksum_partial)
             .map_err(Error::Wire)?;
         Ok(r.finish_fragment(count, n, 0, finished, n + count, None))
@@ -372,6 +527,7 @@ impl OutputReservation {
         });
     }
 
+    #[cfg(test)]
     pub fn fragment(
         &mut self,
         arena: &ChunkArena,
@@ -379,6 +535,18 @@ impl OutputReservation {
         out: &mut [u8],
         gather: bool,
         tsval: u32,
+    ) -> Result<Transmit, EndpointError> {
+        self.fragment_with(arena, limit, out, gather, tsval, false)
+    }
+
+    pub fn fragment_with(
+        &mut self,
+        arena: &ChunkArena,
+        limit: usize,
+        out: &mut [u8],
+        gather: bool,
+        tsval: u32,
+        preserve_cwr: bool,
     ) -> Result<Transmit, EndpointError> {
         if self.is_shared() { return Err(Error::InvalidArgument.into()); }
         let limit = limit.min(self.packet_bytes);
@@ -389,7 +557,8 @@ impl OutputReservation {
         let total_payload = if self.inline_payload_len != 0 { self.inline_payload_len } else { parts_len(&self.parts) };
         if original.header.flags & wire::SYN != 0
             && r.packet.len > limit
-            && (total_payload != 0 || original.options.fast_open.is_none())
+            && (total_payload != 0
+                || (original.options.accecn.is_none() && original.options.fast_open.is_none()))
         {
             return Err(EndpointError::ReservationMtuTooSmall);
         }
@@ -397,48 +566,133 @@ impl OutputReservation {
         if let Some(s) = segmentation { header.flags = s.terminal_flags; }
         let (option_budget, mut options) = (limit.saturating_sub(20).min(40) & !3, [0; 40]);
         let (mut emitted_sacks, mut omitted_sacks, mut remaining_sacks, mut rewritten) = (0, 0, 0, false);
+        let mut restamped_template = [0u8; 40];
+        let mut restamped_template_len = 0usize;
         let used = if segmentation.is_some() {
-            let u = if r.offset == 0 {
-                let mut set = original.options;
-                rewritten = restamp(r, header.flags, &mut set, tsval);
-                let u = wire::write_options(&set, &mut options);
-                debug_assert_eq!(u, original.raw_options.len());
-                u
+            let needs_payload = r.offset < total_payload;
+            let orig_len = original.raw_options.len();
+            let orig_fits = orig_len <= option_budget && (!needs_payload || limit > 20 + orig_len);
+            if orig_fits && (r.offset == 0 || original.options.accecn.is_none()) {
+                if r.offset == 0 {
+                    let mut set = original.options;
+                    rewritten = restamp(r, header.flags, &mut set, tsval);
+                    let u = wire::write_options(&set, &mut options);
+                    debug_assert_eq!(u, orig_len);
+                    if rewritten {
+                        restamped_template[..u].copy_from_slice(&options[..u]);
+                        restamped_template_len = u;
+                    }
+                    if let Some(d) = &mut r.departure {
+                        d.accecn_option = set.accecn;
+                    }
+                    u
+                } else {
+                    options[..orig_len].copy_from_slice(original.raw_options);
+                    orig_len
+                }
             } else {
-                let u = original.raw_options.len();
-                options[..u].copy_from_slice(original.raw_options);
+                // GSO MTU-shrink repair: drop optional AccECN first, then trim SACK blocks
+                // so payload always makes progress instead of returning ReservationMtuTooSmall.
+                let mut set = original.options;
+                if r.offset == 0 {
+                    rewritten = restamp(r, header.flags, &mut set, tsval);
+                    if rewritten {
+                        // Persist updated TSval into the full template options (before
+                        // trimming AccECN/SACK) so every subsequent GSO segment carries
+                        // the exact monotonic TSval and valid template length.
+                        restamped_template_len = wire::write_options(&set, &mut restamped_template);
+                        debug_assert_eq!(restamped_template_len, orig_len);
+                    }
+                }
+                if r.offset != 0 || !orig_fits {
+                    set.accecn = None;
+                }
+                let sacks = core::mem::take(&mut set.sack_blocks);
+                let blocks = sacks.iter().map_while(|b| *b).count();
+                let gso_opt_budget = if needs_payload {
+                    limit.saturating_sub(21).min(40) & !3
+                } else {
+                    option_budget
+                };
+                let (u, _, _) = pack_sack_options(
+                    &mut set,
+                    &mut options,
+                    &sacks,
+                    blocks,
+                    0,
+                    gso_opt_budget,
+                    header.acknowledgment,
+                );
+                if r.offset == 0
+                    && let Some(d) = &mut r.departure
+                {
+                    d.accecn_option = set.accecn;
+                }
+                if u > option_budget {
+                    return Err(EndpointError::ReservationMtuTooSmall);
+                }
                 u
-            };
-            if u > option_budget { return Err(EndpointError::ReservationMtuTooSmall); }
-            u
+            }
         } else {
             let mut set = original.options;
             restamp(r, header.flags, &mut set, tsval);
+            if r.offset != 0 || r.sacks != 0 {
+                set.accecn = None;
+            }
             let sacks = core::mem::take(&mut set.sack_blocks);
             let blocks = sacks.iter().map_while(|b| *b).count();
             remaining_sacks = blocks - r.sacks;
-            let mut first = r.sacks;
-            if remaining_sacks != 0 {
-                let room = option_budget.saturating_sub(wire::write_options(&set, &mut options) + 4) / 8;
-                emitted_sacks = remaining_sacks.min(room);
-                if r.sacks == 0 && blocks >= 2 && emitted_sacks < 2 {
-                    let ((l, rt), (ol, or)) = (sacks[0].unwrap(), sacks[1].unwrap());
-                    let contained = l.wrapping_sub(ol) < or.wrapping_sub(ol) && rt.wrapping_sub(ol) <= or.wrapping_sub(ol);
-                    if contained && l.wrapping_sub(header.acknowledgment) < 1 << 31 {
-                        (omitted_sacks, first, emitted_sacks) = (1, 1, (remaining_sacks - 1).min(room));
-                    }
-                }
-                set.sack_blocks[..emitted_sacks].copy_from_slice(&sacks[first..first + emitted_sacks]);
+            let (mut u, mut emit, mut omit) = pack_sack_options(
+                &mut set,
+                &mut options,
+                &sacks,
+                blocks,
+                r.sacks,
+                option_budget,
+                header.acknowledgment,
+            );
+            // AccECN option is optional (RFC 9768 §3.2.3.3): drop it first under MTU
+            // shrink so SACK blocks and minimum payload fit instead of aborting.
+            let needs_payload = r.offset < total_payload;
+            if set.accecn.is_some()
+                && (u > option_budget
+                    || (remaining_sacks != 0 && emit < remaining_sacks.min(2))
+                    || (needs_payload && limit.saturating_sub(20 + u) == 0))
+            {
+                set.accecn = None;
+                (u, emit, omit) = pack_sack_options(
+                    &mut set,
+                    &mut options,
+                    &sacks,
+                    blocks,
+                    r.sacks,
+                    option_budget,
+                    header.acknowledgment,
+                );
             }
-            let mut u = wire::write_options(&set, &mut options);
             if u > option_budget
                 && original.header.flags & wire::SYN != 0
                 && total_payload == 0
                 && set.fast_open.is_some()
             {
                 set.fast_open = None;
-                u = wire::write_options(&set, &mut options);
+                (u, emit, omit) = pack_sack_options(
+                    &mut set,
+                    &mut options,
+                    &sacks,
+                    blocks,
+                    r.sacks,
+                    option_budget,
+                    header.acknowledgment,
+                );
             }
+            if r.offset == 0 && r.sacks == 0
+                && let Some(d) = &mut r.departure
+            {
+                d.accecn_option = set.accecn;
+            }
+            emitted_sacks = emit;
+            omitted_sacks = omit;
             if u > option_budget || (remaining_sacks != omitted_sacks && emitted_sacks == 0) {
                 return Err(EndpointError::ReservationMtuTooSmall);
             }
@@ -451,7 +705,7 @@ impl OutputReservation {
             return Err(EndpointError::ReservationMtuTooSmall);
         }
         let finished = r.offset + count == total_payload && omitted_sacks + emitted_sacks == remaining_sacks;
-        adjust_fragment_header(&mut header, r.offset, count, finished);
+        adjust_fragment_header(&mut header, r.offset, count, finished, preserve_cwr);
         let header_len = 20 + used;
         let written = if self.inline_payload_len != 0 {
             let inline = &self.header[self.header_len + r.offset..self.header_len + r.offset + count];
@@ -466,10 +720,14 @@ impl OutputReservation {
                 .map_err(Error::Wire)?
         };
         debug_assert_eq!(written, if gather || self.inline_payload_len != 0 { header_len + count } else { header_len });
-        if rewritten { self.header[20..20 + used].copy_from_slice(&options[..used]); }
+        if rewritten {
+            self.header[20..20 + restamped_template_len]
+                .copy_from_slice(&restamped_template[..restamped_template_len]);
+        }
         if let Some(d) = &mut r.departure {
             d.tcp_header_len = header_len as u8;
             d.repaired_fragment = true;
+            d.fragment_fin = d.fin && finished;
         }
         let ts = segmentation.and(r.packet.tx_timestamp).map(|t| t.part(r.offset, count));
         let eh = header_len + if self.inline_payload_len != 0 { count } else { 0 };

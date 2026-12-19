@@ -19,6 +19,8 @@ mod buffer;
 mod buffer_sizes;
 mod rx_queue;
 pub use buffer_sizes::{BufferSizes, Buffers};
+#[doc(hidden)]
+pub mod accecn;
 mod connection;
 mod connection_events;
 mod cubic;
@@ -110,6 +112,7 @@ pub use connection::{
     KeepaliveConfig, NetworkError, PacingConfig, State, TimestampGranularity, ScopedTuple, TransportInfo, Tuple,
 };
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-support"))]
 pub use connection::stateright_support;
 pub use endpoint::{
     ActiveOpenOptions, AddressValidation, BatchInputSummary, BatchSegment, ConfirmedProbe,
@@ -137,5 +140,7 @@ pub use rx_timestamp::{
     TimestampClock,
 };
 
+#[cfg(test)]
+mod accecn_tests;
 #[cfg(test)]
 mod destination_route_tests;
