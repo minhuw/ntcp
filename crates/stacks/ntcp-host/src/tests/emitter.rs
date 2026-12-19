@@ -169,3 +169,99 @@ fn modes_discovery_disable_partial_outcomes_and_identifier_allocation() {
     for t in 5..=7 { assert!(ids.insert(send(&mut b, t, fb, Some(frag(Some(4000))), &[1; 3000], |_| BackendOutcome::Submitted).0.unwrap().identification.unwrap())); }
     assert_eq!(b.0.start_identifiers(Continuity::Transfer(raw_side(local, 89, 1280).0.take_identifiers().unwrap())), Err(Error::InvalidContext));
 }
+
+#[test]
+fn ipv6_flow_labels_for_udp_fragments_unconnected_icmp_and_ndp() {
+    use super::common::{
+        STD_ICMP_OUT, STD_REASSEMBLY, STD_UDP, echo_packet, half_entropy, input_plain, ip_meta,
+        nb_host, nd_recv_caps, udp_datagram,
+    };
+    let wire_fl = |pkt: &[u8]| (u32::from(pkt[1] & 0x0f) << 16) | (u32::from(pkt[2]) << 8) | u32::from(pkt[3]);
+    let valid_fl = |fl: u32| (1..=0x000F_FFFF).contains(&fl);
+
+    let (local, remote_a) = addresses(true);
+    let remote_b: SocketAddr = "[2001:db8::3]:9090".parse().unwrap();
+    let local_2: SocketAddr = "[2001:db8::1]:1001".parse().unwrap();
+    let mut dlim = std_datagrams(1280, false, 3);
+    dlim.peer_reassembly_ipv6 = Some(4000);
+    let mut a = make_side_ex(
+        local, 91, config(2),
+        dlim,
+        STD_UDP, STD_ICMP_OUT, STD_REASSEMBLY, true,
+    );
+
+    // Connected IPv6 UDP flow: non-zero constant flow label across whole datagrams & fragments.
+    let f1 = open_udp(&mut a, local, Some(remote_a), 0);
+    let (_, w1) = udp_send_dgram(&mut a, MDL + 1, f1, None, None, b"first", |_| BackendOutcome::Submitted);
+    let (_, w2) = udp_send_dgram(&mut a, MDL + 2, f1, None, None, b"second", |_| BackendOutcome::Submitted);
+    let (rep, frags) = udp_send_dgram(&mut a, MDL + 3, f1, None, Some(frag(Some(4000))), &[0x7a; 3000], |_| BackendOutcome::Submitted);
+    let fl1 = wire_fl(&w1[0]);
+    assert!(valid_fl(fl1));
+    assert_eq!(wire_fl(&w2[0]), fl1);
+    assert!(rep.unwrap().fragments == 3 && frags.len() == 3);
+    assert!(frags.iter().all(|f| wire_fl(f) == fl1));
+
+    // Different connected IPv6 UDP 5-tuple gets a distinct non-zero flow label.
+    let f2 = open_udp(&mut a, local_2, Some(remote_a), 0);
+    let (_, w_other) = udp_send_dgram(&mut a, MDL + 4, f2, None, None, b"other", |_| BackendOutcome::Submitted);
+    let fl2 = wire_fl(&w_other[0]);
+    assert!(valid_fl(fl2) && fl2 != fl1);
+
+    // Unconnected IPv6 UDP flow: Peer A -> Peer B -> Peer A (whole + fragments) keeps per-5-tuple constant label.
+    let local_u: SocketAddr = "[2001:db8::1]:1002".parse().unwrap();
+    let fu = open_udp(&mut a, local_u, None, 0);
+    let (_, ua1) = udp_send_dgram(&mut a, MDL + 5, fu, Some(remote_a), None, b"to-a-1", |_| BackendOutcome::Submitted);
+    let (_, ub1) = udp_send_dgram(&mut a, MDL + 6, fu, Some(remote_b), None, b"to-b-1", |_| BackendOutcome::Submitted);
+    let (_, ua2) = udp_send_dgram(&mut a, MDL + 7, fu, Some(remote_a), None, b"to-a-2", |_| BackendOutcome::Submitted);
+    let (urep, ufrags) = udp_send_dgram(&mut a, MDL + 8, fu, Some(remote_a), Some(frag(Some(4000))), &[0x3c; 3000], |_| BackendOutcome::Submitted);
+    let (_, ub2) = udp_send_dgram(&mut a, MDL + 9, fu, Some(remote_b), None, b"to-b-2", |_| BackendOutcome::Submitted);
+    let (fl_ua, fl_ub) = (wire_fl(&ua1[0]), wire_fl(&ub1[0]));
+    assert!(valid_fl(fl_ua) && valid_fl(fl_ub) && fl_ua != fl_ub);
+    assert_eq!((wire_fl(&ua2[0]), wire_fl(&ub2[0])), (fl_ua, fl_ub));
+    assert!(urep.unwrap().fragments == 3 && ufrags.iter().all(|f| wire_fl(f) == fl_ua));
+
+    // ICMPv6 Echo Reply, Port Unreachable, and unlabeled Echo-driven adjunct probe keep flow_label == 0,
+    // while labeled UDP-driven adjunct probes carry their respective UDP flow's matching Flow Label.
+    input_plain(&mut a, MDL + 10, &echo_packet(ip_meta(remote_a.ip(), local.ip()), ntcp_icmp::EchoKind::Request, 0x1234, 1, b"ping")).unwrap();
+    input_plain(&mut a, MDL + 11, &udp_datagram(ip_meta(remote_a.ip(), local.ip()), (9999, 9998), b"closed")).unwrap();
+    let big_echo = echo_packet(ip_meta(remote_a.ip(), local.ip()), ntcp_icmp::EchoKind::Request, 0x1235, 2, &[0x55; 2000]);
+    for f in super::common::fragment_packet(&big_echo, 41, 1280) {
+        input_plain(&mut a, MDL + 11, &f).unwrap();
+    }
+    let mut icmp_pkts = Vec::new();
+    let mut buf = vec![0u8; 4096];
+    let probe_t = a.0.next_adjunct_deadline().unwrap_or(MDL + 12).max(MDL + 12);
+    while a.0.icmp_output(probe_t, &mut buf, |_, b| { icmp_pkts.push(b.to_vec()); BackendOutcome::Submitted }).unwrap().is_some() {}
+    let mut probe_fls = Vec::new();
+    for p in &icmp_pkts {
+        let parsed = ntcp_ip6::parse_fragment(p).unwrap();
+        if parsed.fragment.is_none() && parsed.protocol == 58 && parsed.payload[0] == 128 {
+            probe_fls.push(wire_fl(p));
+        } else {
+            // Echo Reply (whole & fragmented) and Port Unreachable stay unlabeled (flow_label == 0).
+            assert_eq!(wire_fl(p), 0);
+        }
+    }
+    assert_eq!(a.0.adjunct_counters().probes, 3);
+    assert_eq!(probe_fls.len(), 3);
+    assert!(probe_fls.contains(&fl1) && probe_fls.contains(&fl_ua) && probe_fls.contains(&0));
+
+    // NDP Neighbor Solicitation (DAD NS) and Neighbor Advertisement (NA) keep flow_label == 0.
+    let cfg = config(1);
+    let own: core::net::Ipv6Addr = "fe80::1".parse().unwrap();
+    let peer: core::net::Ipv6Addr = "fe80::a".parse().unwrap();
+    let mut nh = nb_host(92, &cfg, 1, NeighborLimits { entries: 2, pending_packets: 2, addresses: 2, answers: 2 }, NeighborLimits::default(), false, IcmpOutputLimits::default());
+    nh.set_entropy(half_entropy());
+    let ctx = nh.register_neighbor_port(InterfaceKey(1), 1500, nd_recv_caps(1500), NdPort { dad_transmits: 1, ..NdPort::new([2, 0, 0, 0, 0, 1]) }).unwrap();
+    nh.add_neighbor_address(ctx.link(), own).unwrap();
+    nh.neighbor_membership_ready(ctx.link(), own, 0).unwrap();
+    let mut nd_buf = [0u8; 128];
+    let tx = nh.neighbor_output(ctx.link(), 1_000_000, &mut nd_buf).unwrap().expect("DAD NS");
+    assert_eq!((nd_buf[0] >> 4, wire_fl(&nd_buf[..tx.len])), (6, 0));
+    nh.complete_neighbor_output(tx.ticket, BackendOutcome::Submitted, 1_000_000).unwrap();
+    assert_eq!(nh.service_neighbors(2_000_000).assigned, 1);
+    let ns = super::common::ns_frame(peer, own, Some([2, 0, 0, 0, 0, 0xa]));
+    assert!(super::common::nd_in(&mut nh, ctx.link(), 2_000_000, &ns).unwrap());
+    let tx_na = nh.neighbor_output(ctx.link(), 2_000_000, &mut nd_buf).unwrap().expect("NDP NA");
+    assert_eq!((nd_buf[0] >> 4, wire_fl(&nd_buf[..tx_na.len])), (6, 0));
+}

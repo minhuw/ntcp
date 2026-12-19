@@ -59,7 +59,7 @@ mod tests {
         ).unwrap();
         ntcp_ip::encode(
             &mut pkt[14..],
-            ntcp::Transmit { connection: None, tx_timestamp: None, ip, len: 20 + len, hop_limit: 64, dscp: 0, ecn: 0, ipv4_options: Default::default(), mark: 0 },
+            ntcp::Transmit { connection: None, tx_timestamp: None, ip, len: 20 + len, hop_limit: 64, dscp: 0, ecn: 0, flow_label: 0, ipv4_options: Default::default(), mark: 0 },
             0,
         ).unwrap();
         pkt

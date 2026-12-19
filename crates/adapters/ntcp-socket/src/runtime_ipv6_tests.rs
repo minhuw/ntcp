@@ -469,3 +469,105 @@ fn mapped_native_socket_abi_preserves_domain_bind_names_and_fd_alias() {
         assert_eq!((setsockopt(alias, IPPROTO_IPV6, IPV6_V6ONLY, (&on as *const i32).cast(), 4), errno(), close(alias), close(fd)), (-1, EINVAL, 0, 0));
     }
 }
+
+#[test]
+fn ipv6_tcp_wire_flow_label_rx_ignore_and_tso_validation() {
+    let wire_fl = |ip: &[u8]| (u32::from(ip[1] & 0x0f) << 16) | (u32::from(ip[2]) << 8) | u32::from(ip[3]);
+    let valid_fl = |fl: u32| (1..=0x000F_FFFF).contains(&fl);
+    let ((mut a, sa), (mut b, sb)) = (owner_with_policy(1, true, 0), owner_with_policy(2, true, 0));
+    let (l, c) = (listen_at(&mut b, "[::]:8080".parse().unwrap(), None), new(&mut a));
+    assert_eq!(a.execute(c, Op::Connect("[2001:db8::2]:8080".parse().unwrap())).unwrap_err(), EINPROGRESS);
+
+    let (mut cli_labels, mut srv_labels) = (Vec::new(), Vec::new());
+    let mut rx_flip = 0usize;
+    let mut pump_collecting = |a: &mut Owner, b: &mut Owner| {
+        let mutates = [0u32, 0x5_4321, 0x000F_FFFF];
+        for _ in 0..32 {
+            let mut prog = false;
+            for rev in [false, true] {
+                let (from, to, st, out_labels) = if rev {
+                    (&mut *b, &mut *a, &sb, &mut srv_labels)
+                } else {
+                    (&mut *a, &mut *b, &sa, &mut cli_labels)
+                };
+                from.service_egress().unwrap();
+                while let Some(f) = st.lock().unwrap().sent.pop_front() {
+                    let eth = ntcp_ethernet::parse_ethernet(&f).unwrap();
+                    assert_eq!(eth.ether_type, ntcp_ethernet::ETHERTYPE_IPV6);
+                    out_labels.push(wire_fl(eth.payload));
+                    // Mutate incoming peer flow label bits to prove RX ignores peer Flow Label (RFC 6437 §3).
+                    let mut ip = eth.payload.to_vec();
+                    let fl = mutates[rx_flip % mutates.len()];
+                    rx_flip += 1;
+                    ip[1] = (ip[1] & 0xf0) | ((fl >> 16) as u8 & 0x0f);
+                    ip[2] = (fl >> 8) as u8;
+                    ip[3] = fl as u8;
+                    to.input_ip_metadata(&ip, Default::default(), None);
+                    prog = true;
+                }
+                from.events(); to.events();
+            }
+            if !prog { return; }
+        }
+        panic!("exchange did not quiesce");
+    };
+
+    pump_collecting(&mut a, &mut b);
+    let srv = b.execute(l, Op::Accept(0)).unwrap().value as u64;
+    a.execute(c, Op::Write(vec![0x61; 2000])).unwrap();
+    pump_collecting(&mut a, &mut b);
+    assert_eq!(b.execute(srv, Op::Read(4000)).unwrap().bytes, vec![0x61; 2000]);
+    b.execute(srv, Op::Write(vec![0x62; 500])).unwrap();
+    pump_collecting(&mut a, &mut b);
+    assert_eq!(a.execute(c, Op::Read(1000)).unwrap().bytes, vec![0x62; 500]);
+    a.execute(c, Op::Shutdown(SHUT_WR)).unwrap();
+    b.execute(srv, Op::Shutdown(SHUT_WR)).unwrap();
+    pump_collecting(&mut a, &mut b);
+
+    assert!(cli_labels.len() >= 4 && srv_labels.len() >= 3);
+    let (c_fl, s_fl) = (cli_labels[0], srv_labels[0]);
+    assert!(valid_fl(c_fl) && cli_labels.iter().all(|&fl| fl == c_fl));
+    assert!(valid_fl(s_fl) && srv_labels.iter().all(|&fl| fl == s_fl));
+
+    // Distinct 5-tuples produce valid non-zero 20-bit flow labels that are not constant
+    // (across 9 distinct tuples, accidental all-equal collision probability is < 2^-159).
+    let mut distinct_labels = vec![c_fl];
+    let mut distinct_ports = std::collections::HashSet::new();
+    for _ in 0..8 {
+        let cn = new(&mut a);
+        assert_eq!(a.execute(cn, Op::Connect("[2001:db8::2]:8080".parse().unwrap())).unwrap_err(), EINPROGRESS);
+        a.service_egress().unwrap();
+        let syn_n = sa.lock().unwrap().sent.pop_front().unwrap();
+        let sport = u16::from_be_bytes([syn_n[14 + 40], syn_n[14 + 41]]);
+        assert!(distinct_ports.insert(sport), "expected distinct ephemeral ports across 5-tuples");
+        let fl_n = wire_fl(&syn_n[14..]);
+        assert!(valid_fl(fl_n));
+        distinct_labels.push(fl_n);
+    }
+    assert!(
+        distinct_labels.iter().any(|&fl| fl != c_fl),
+        "expected non-constant flow labels across {} distinct 5-tuples, got all {c_fl:#x}",
+        distinct_labels.len(),
+    );
+
+    // Non-zero IPv6 flow label (with and without ECT(0)) passes ntcp_io::validate_tso_header.
+    let mut tso = [0u8; 14 + 40 + 20];
+    tso[12..14].copy_from_slice(&ntcp_ethernet::ETHERTYPE_IPV6.to_be_bytes());
+    let caps = ntcp_io::TcpSegmentationCapabilities {
+        max_aggregate_len: 65_535, max_segments: 16, max_wire_bytes: 65_535,
+        local_ip_mtu: 1500, allow_psh: true, allow_cwr: false,
+    };
+    for ecn in [0u8, 2u8] {
+        let hdr = ntcp::IpHeader {
+            ip: ntcp::IpMetadata { source: "2001:db8::1".parse().unwrap(), destination: "2001:db8::2".parse().unwrap() },
+            hop_limit: 64, dscp: 18, ecn, flow_label: c_fl,
+        };
+        let agg_tcp = 20 + 4 * 1440;
+        assert_eq!(ntcp_host::write_tcp_gso_ip_header(&mut tso[14..54], hdr, agg_tcp), Ok(40));
+        tso[54..74].fill(0);
+        tso[54 + 12] = 5 << 4;
+        tso[54 + 13] = ntcp::wire::ACK;
+        assert_eq!(wire_fl(&tso[14..54]), c_fl);
+        assert_eq!(ntcp_io::validate_tso_header(&tso, 14 + 40 + agg_tcp, 1440, caps, true).unwrap(), (40, 20));
+    }
+}

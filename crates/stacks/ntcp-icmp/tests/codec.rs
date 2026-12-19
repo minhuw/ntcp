@@ -11,7 +11,7 @@ fn ip(v6: bool) -> IpMetadata { if v6 { ip_pair("2001:db8::1", "2001:db8::2") } 
 fn v4_hdr(ip: IpMetadata, ipv4_options: OutgoingIpv4Options) -> ntcp_ip::Header {
     ntcp_ip::Header { ip, hop_limit: 64, dscp: 0, ecn: 0, ipv4_options }
 }
-fn v6_hdr(ip: IpMetadata) -> ntcp_ip6::Header { ntcp_ip6::Header { ip, hop_limit: 64, dscp: 0, ecn: 0 } }
+fn v6_hdr(ip: IpMetadata) -> ntcp_ip6::Header { ntcp_ip6::Header { ip, hop_limit: 64, dscp: 0, ecn: 0, flow_label: 0 } }
 fn seal_v4(b: &mut [u8]) {
     b[10..12].fill(0);
     let sum = checksum(&b[..usize::from(b[0] & 15) * 4]);
@@ -28,7 +28,7 @@ fn parse_ip(bytes: &[u8], sr: bool) -> Result<(IpMetadata, ntcp::Ipv4Options, u8
 }
 fn tcp_pkt(v6: bool, opts: OutgoingIpv4Options) -> Vec<u8> {
     let mut b = vec![0; 200];
-    let mut t = Transmit { connection: None, tx_timestamp: None, ip: ip(v6), len: 0, hop_limit: 64, dscp: 37, ecn: 3, ipv4_options: opts, mark: 0 };
+    let mut t = Transmit { connection: None, tx_timestamp: None, ip: ip(v6), len: 0, hop_limit: 64, dscp: 37, ecn: 3, flow_label: 0, ipv4_options: opts, mark: 0 };
     t.len = ntcp::wire::encode(t.ip, ntcp::wire::Header { source_port: 1234, destination_port: 8080, sequence: 0x12345678, acknowledgment: 0, flags: ntcp::wire::SYN, window: 1024, urgent_pointer: 0 }, &[], &[], &mut b[hl(v6)..]).unwrap();
     let n = if v6 { ntcp_ip6::encode(&mut b, t) } else { ntcp_ip::encode(&mut b, t, 0) }.unwrap();
     b.truncate(n);

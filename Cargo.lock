@@ -305,6 +305,7 @@ dependencies = [
  "ntcp-ip6",
  "ntcp-path",
  "siphasher",
+ "stateright",
 ]
 
 [[package]]

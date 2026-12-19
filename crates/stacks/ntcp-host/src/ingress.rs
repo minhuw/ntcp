@@ -1693,7 +1693,7 @@ impl Host {
                 } else if ipv4 {
                     ntcp_ip::encode_datagram(packet, h4, protocol, data_len, 0)
                 } else {
-                    let h6 = ntcp_ip6::Header { ip, hop_limit, dscp: 0, ecn: 0 };
+                    let h6 = ntcp_ip6::Header { ip, hop_limit, dscp: 0, ecn: 0, flow_label: 0 };
                     ntcp_ip6::encode_routed(packet, h6, self.header_plan(snapshot.key())?.segments, protocol, data_len)
                 };
                 if encoded? != len {
@@ -1701,7 +1701,7 @@ impl Host {
                 }
             }
         }
-        Ok(Plan { ip, protocol, dscp: 0, hop_limit, data_len, fragment_size, snapshot, client: None, options })
+        Ok(Plan { ip, protocol, dscp: 0, hop_limit, flow_label: 0, data_len, fragment_size, snapshot, client: None, options })
     }
 
     //= https://www.rfc-editor.org/rfc/rfc1122#section-3.2.2.1

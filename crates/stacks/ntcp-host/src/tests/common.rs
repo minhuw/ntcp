@@ -207,7 +207,7 @@ pub fn ip_datagram(ip: IpMetadata, protocol: u8, data: &[u8]) -> Vec<u8> {
     let (v6, h) = (ip.source.is_ipv6(), if ip.source.is_ipv6() { 40 } else { 20 });
     let mut pkt = vec![0; h + data.len()];
     pkt[h..].copy_from_slice(data);
-    let n = if v6 { ntcp_ip6::encode_datagram(&mut pkt, ntcp_ip6::Header { ip, hop_limit: 64, dscp: 0, ecn: 0 }, protocol, data.len()).unwrap() }
+    let n = if v6 { ntcp_ip6::encode_datagram(&mut pkt, ntcp_ip6::Header { ip, hop_limit: 64, dscp: 0, ecn: 0, flow_label: 0 }, protocol, data.len()).unwrap() }
         else { ntcp_ip::encode_datagram(&mut pkt, ntcp_ip::Header { ip, hop_limit: 64, dscp: 0, ecn: 0, ipv4_options: Default::default() }, protocol, data.len(), 0).unwrap() };
     assert_eq!(n, pkt.len());
     pkt
@@ -231,7 +231,7 @@ pub fn fragment_packet(packet: &[u8], identification: u32, chunk: usize) -> Vec<
     (0..data.len()).step_by(chunk).map(|off| {
         let piece = &data[off..data.len().min(off + chunk)];
         let mut buf = vec![0; 128 + piece.len()];
-        let n = if v6 { ntcp_ip6::Fragmenter::new(ntcp_ip6::Header { ip, hop_limit: 64, dscp: 0, ecn: 0 }, proto, identification, data.len()).unwrap().encode(&mut buf, off, piece).unwrap() }
+        let n = if v6 { ntcp_ip6::Fragmenter::new(ntcp_ip6::Header { ip, hop_limit: 64, dscp: 0, ecn: 0, flow_label: 0 }, proto, identification, data.len()).unwrap().encode(&mut buf, off, piece).unwrap() }
             else { ntcp_ip::Fragmenter::new(ntcp_ip::Header { ip, hop_limit: 64, dscp: 0, ecn: 0, ipv4_options: Default::default() }, proto, identification as u16, data.len(), 0).unwrap().encode(&mut buf, off, piece).unwrap() };
         buf.truncate(n); buf
     }).collect()
@@ -325,7 +325,7 @@ pub fn admin_set_path(side: &mut Side, now: u64, path: path::PathId, policy: Adm
 
 pub fn nd_packet(src: Ipv6Addr, dst: Ipv6Addr, hl: u8, msg: &[u8]) -> Vec<u8> {
     let mut out = vec![0; 40 + msg.len()]; out[40..].copy_from_slice(msg);
-    ntcp_ip6::encode_datagram(&mut out, ntcp_ip6::Header { ip: ip_meta(IpAddr::V6(src), IpAddr::V6(dst)), hop_limit: hl, dscp: 0, ecn: 0 }, 58, msg.len()).unwrap();
+    ntcp_ip6::encode_datagram(&mut out, ntcp_ip6::Header { ip: ip_meta(IpAddr::V6(src), IpAddr::V6(dst)), hop_limit: hl, dscp: 0, ecn: 0, flow_label: 0 }, 58, msg.len()).unwrap();
     out
 }
 pub fn ns_frame(src: Ipv6Addr, target: Ipv6Addr, sll: Option<[u8; 6]>) -> Vec<u8> {

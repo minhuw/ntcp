@@ -10,7 +10,7 @@ fn tx(v6: bool, len: usize) -> Transmit {
             source: if v6 { "2001:db8::1" } else { "192.0.2.1" }.parse().unwrap(),
             destination: if v6 { "2001:db8::2" } else { "192.0.2.2" }.parse().unwrap(),
         },
-        len, hop_limit: 64, dscp: 37, ecn: 3, ipv4_options: OutgoingIpv4Options::default(), mark: 0,
+        len, hop_limit: 64, dscp: 37, ecn: 3, flow_label: 0, ipv4_options: OutgoingIpv4Options::default(), mark: 0,
     }
 }
 fn encode_ip(b: &mut [u8], t: Transmit) -> Result<usize, Error> {
@@ -97,7 +97,7 @@ fn ethernet_fragment_multicast_and_arp_frames() {
     for v6 in families() {
         let (ip, mut pkt, mut whole, et) = (tx(v6, 0).ip, [0u8; 128], [0u8; 128], if v6 { ETHERTYPE_IPV6 } else { ETHERTYPE_IPV4 });
         let (len, n) = if v6 {
-            let h = ntcp_ip6::Header { ip, hop_limit: 64, dscp: 0, ecn: 0 };
+            let h = ntcp_ip6::Header { ip, hop_limit: 64, dscp: 0, ecn: 0, flow_label: 0 };
             (ntcp_ip6::Fragmenter::new(h, 17, 7, 24).unwrap().encode(&mut pkt, 0, &[9; 8]).unwrap(), ntcp_ip6::encode_datagram(&mut whole, h, 17, 8).unwrap())
         } else {
             let h = ntcp_ip::Header { ip, hop_limit: 64, dscp: 0, ecn: 0, ipv4_options: Default::default() };

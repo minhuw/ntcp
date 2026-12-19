@@ -211,7 +211,7 @@ pub(crate) fn reincarnation_iss(snd_nxt: Seq, candidate: u32) -> u32 {
 struct Links { previous: u32, next: u32 }
 const UNLINKED: Links = Links { previous: NONE, next: NONE };
 
-struct Entry { record: Record, hash: u64, next: u32, timer: TimerLink, output: Links, queued: bool }
+struct Entry { record: Record, hash: u64, flow_label: u32, next: u32, timer: TimerLink, output: Links, queued: bool }
 type Stored = Option<Box<[Entry; 1]>>;
 
 fn allocate(entry: Entry) -> Stored {
@@ -348,7 +348,7 @@ impl TimeWaitTable {
         &mut self.ports[p / PORT_PAGE][p % PORT_PAGE]
     }
 
-    pub(crate) fn insert(&mut self, hash: u64, record: Record, wheel: &mut Wheel) -> bool {
+    pub(crate) fn insert(&mut self, hash: u64, record: Record, flow_label: u32, wheel: &mut Wheel) -> bool {
         let port = record.tuple.tuple.local.port();
         if self.len >= self.limit || !self.grow() || !self.page(port) { return false; }
         self.migrate();
@@ -363,7 +363,7 @@ impl TimeWaitTable {
         }
         let deadline = record.deadline;
         let Some(stored) = allocate(Entry {
-            record, hash, next: self.buckets[bucket], timer: TimerLink::UNLINKED, output: UNLINKED, queued: false,
+            record, hash, flow_label, next: self.buckets[bucket], timer: TimerLink::UNLINKED, output: UNLINKED, queued: false,
         }) else { return false };
         let index = self.free.pop().unwrap_or_else(|| { self.entries.push(None); (self.entries.len() - 1) as u32 });
         self.entries[index as usize] = Some(stored);
@@ -388,6 +388,7 @@ impl TimeWaitTable {
     pub(crate) fn contains(&self, index: u32) -> bool { self.entries.get(index as usize).is_some_and(Option::is_some) }
     pub(crate) fn record(&self, index: u32) -> &Record { &self.entry(index).record }
     pub(crate) fn record_mut(&mut self, index: u32) -> &mut Record { &mut at(&mut self.entries, index).record }
+    pub(crate) fn flow_label(&self, index: u32) -> u32 { self.entry(index).flow_label }
 
     pub(crate) fn update(&mut self, index: u32, restarted: bool, wheel: &mut Wheel) {
         if restarted {
@@ -498,7 +499,7 @@ mod tests {
                 } else {
                     let hash = if roll & 3 == 0 && colliding < 32 { colliding += 1; (roll >> 40) << 20 | 5 } else { mix(u64::from(peer)) | 0x8_0000 };
                     let rec = record(peer, 1000 + (peer % 8) as u16, roll >> 48);
-                    assert_eq!(t.insert(hash, rec, &mut w), model.len() < limit, "limit {limit} step {step}");
+                    assert_eq!(t.insert(hash, rec, 0, &mut w), model.len() < limit, "limit {limit} step {step}");
                     if let Some(idx) = t.find(hash, rec.tuple) { model.insert(peer, (hash, idx)); } else { colliding -= usize::from(hash & 0xf_ffff == 5); }
                 }
                 peak = peak.max(model.len());
@@ -514,15 +515,15 @@ mod tests {
         let (mut w, mut t, mut model) = (wheel(), TimeWaitTable::new(1000), BTreeMap::new());
         for peer in 0..CHAIN as u32 {
             let rec = record(peer, 1000, 1);
-            assert!(t.insert(9, rec, &mut w));
+            assert!(t.insert(9, rec, 0, &mut w));
             model.insert(peer, (9, t.find(9, rec.tuple).unwrap()));
         }
         let (r500, r501) = (record(500, 1000, 1), record(501, 1001, 1));
-        assert!(!t.insert(9, r500, &mut w) && t.insert(10, r501, &mut w));
+        assert!(!t.insert(9, r500, 0, &mut w) && t.insert(10, r501, 0, &mut w));
         model.insert(501, (10, t.find(10, r501.tuple).unwrap()));
         check(&mut t, &w, &model);
         t.remove(model.remove(&3).unwrap().1, &mut w);
-        assert!(t.insert(9, r500, &mut w));
+        assert!(t.insert(9, r500, 0, &mut w));
         model.insert(500, (9, t.find(9, r500.tuple).unwrap()));
         check(&mut t, &w, &model);
     }
@@ -533,7 +534,7 @@ mod tests {
         for peer in 0..200u32 {
             let (hash, rec) = (mix(u64::from(peer)), record(peer, 1000 + (peer % 8) as u16, u64::from(peer)));
             let mut fail = 0;
-            while !crate::allocation_tests::fail_after(fail, || t.insert(hash, rec, &mut w)) { check(&mut t, &w, &model); fail += 1; }
+            while !crate::allocation_tests::fail_after(fail, || t.insert(hash, rec, 0, &mut w)) { check(&mut t, &w, &model); fail += 1; }
             model.insert(peer, (hash, t.find(hash, rec.tuple).unwrap()));
             check(&mut t, &w, &model);
         }

@@ -86,6 +86,7 @@ pub(super) struct Receipt {
     serial: u64,
     path: PathId,
     key: PathKey,
+    flow_label: u32,
     negative_revision: u64,
     discovery_revision: u64,
     size: u32,
@@ -114,8 +115,8 @@ impl Udp {
 }
 
 impl Host {
-    pub(super) fn flow_size(&self, snapshot: PathSnapshot, bounds: UdpProbeBounds) -> Result<u32, Error> {
-        let shared = self.connectionless_size(snapshot)?;
+    pub(super) fn flow_size(&self, snapshot: PathSnapshot, bounds: UdpProbeBounds, flow_label: Option<u32>) -> Result<u32, Error> {
+        let shared = self.connectionless_size_for(snapshot, flow_label)?;
         let budget = snapshot.ip_packet_budget()?;
         let raised = bounds.confirmed.map_or(shared, |c| shared.max(c.min(budget)));
         Ok(bounds.upper.map_or(raised, |u| raised.min(u)))
@@ -123,7 +124,9 @@ impl Host {
 
     pub(crate) fn udp_flow_size(&self, id: UdpFlowId, snapshot: PathSnapshot) -> Result<u32, Error> {
         let flow = self.udp.flow(id)?;
-        self.flow_size(snapshot, flow.bounds.on(snapshot.path()))
+        let dst = snapshot.key().destination().address();
+        let fl = flow.known_flow_label(dst);
+        self.flow_size(snapshot, flow.bounds_for(snapshot, dst.is_ipv4(), fl, self.now), fl)
     }
 
     pub(super) fn reserve_receipt(&mut self, id: UdpFlowId, now: Instant, live: PathSnapshot) -> Result<usize, crate::DatagramError> {
@@ -137,12 +140,12 @@ impl Host {
         free.ok_or(crate::DatagramError::ReceiptsExhausted)
     }
 
-    pub(super) fn issue_receipt(&mut self, id: UdpFlowId, index: usize, snapshot: PathSnapshot, size: u32, now: Instant) -> ProbeReceipt {
+    pub(super) fn issue_receipt(&mut self, id: UdpFlowId, index: usize, snapshot: PathSnapshot, flow_label: u32, size: u32, now: Instant) -> ProbeReceipt {
         self.udp.receipt_serial += 1;
         let serial = self.udp.receipt_serial;
         let expires_at = now.saturating_add(self.ledger.feedback_horizon());
         self.udp.receipts[index] = Some(Receipt {
-            serial, path: snapshot.path(), key: snapshot.key(),
+            serial, path: snapshot.path(), key: snapshot.key(), flow_label,
             negative_revision: snapshot.negative_revision(), discovery_revision: snapshot.discovery_revision(),
             size, submitted_at: now, expires_at,
         });
@@ -201,10 +204,12 @@ impl Host {
             else { None };
         self.udp.receipts[receipt.index] = None;
         if let Some(rej) = rejection { return Err(rej); }
+        let live = live.unwrap();
         self.now = self.now.max(now);
-        let floor = if ret.key.destination().address().is_ipv4() { 68 } else { 1280 };
+        let ipv4 = ret.key.destination().address().is_ipv4();
+        let floor = if ipv4 { 68 } else { 1280 };
         let size = ret.size;
-        let mut bounds = flow.bounds.on(ret.path);
+        let mut bounds = flow.bounds_for(live, ipv4, Some(ret.flow_label), now);
         bounds.path = Some(ret.path);
         match outcome {
             UdpProbeOutcome::Success => {
@@ -225,7 +230,8 @@ impl Host {
             }
             UdpProbeOutcome::Inconclusive => {}
         }
-        self.udp.slots[id.slot].flow.as_mut().unwrap().bounds = bounds;
+        let rec = self.udp.slots[id.slot].flow.as_mut().unwrap();
+        rec.record_bounds(live, ipv4, ret.flow_label, bounds, now);
         let shared = match (outcome, writer) {
             (UdpProbeOutcome::Success, Some(_)) => match self.paths.confirm_delivery_as(
                 ret.path, size, ret.negative_revision, ret.submitted_at, now, DeliveryEvidence::OwnerTrustedApplication,

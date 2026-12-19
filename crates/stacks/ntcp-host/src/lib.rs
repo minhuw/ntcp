@@ -614,6 +614,7 @@ pub struct Host {
     neighbors: NdTables<discovery::HeldOutput>,
     unreported_duplicates: usize,
     entropy: Option<Entropy>,
+    lookup_key: [u8; 16],
     timebase: ntcp::CallerTimebase,
     attached: bool,
     ipv4_header_errors: u64,
@@ -730,6 +731,7 @@ impl Host {
             ipv4_neighbors: arp::Ipv4Backend::new(limits.ipv4_neighbors, path_limits.links, ups)?,
             unreported_duplicates: 0,
             entropy: None,
+            lookup_key,
             now: 0,
             timebase,
             attached: false,
@@ -1049,7 +1051,11 @@ impl Host {
         let not_before = now.checked_add(self.decrease_hold()?).ok_or(Error::Capacity)?;
         let before = self.paths.revision();
         let change = self.paths.trusted_decrease_with_hold(path, mtu, not_before)?;
-        if self.paths.revision() != before { self.invalidate_fast_path_egress(); }
+        if self.paths.revision() != before {
+            self.invalidate_fast_path_egress();
+            self.adjunct_observe();
+            self.udp_observe_bounds();
+        }
         Ok(change)
     }
 
@@ -3197,7 +3203,7 @@ mod commit7_cache_tests {
         };
         let make_v6_pkt = |plen: usize| {
             let mut pkt = vec![0u8; ntcp_ip6::IPV6_HEADER + 20 + plen];
-            let hdr = ntcp_ip6::Header { ip: IpMetadata { source: IpAddr::V6(V6_A), destination: IpAddr::V6(V6_B) }, hop_limit: 64, dscp: 0, ecn: 0 };
+            let hdr = ntcp_ip6::Header { ip: IpMetadata { source: IpAddr::V6(V6_A), destination: IpAddr::V6(V6_B) }, hop_limit: 64, dscp: 0, ecn: 0, flow_label: 0 };
             ntcp_ip6::write_plain_tcp_header(&mut pkt[..40], hdr, 20 + plen).unwrap();
             pkt[40 + 12] = 5 << 4;
             pkt

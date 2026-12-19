@@ -6,7 +6,7 @@ mod linux {
     use ntcp::{AddressValidation, ConnectionConfig, ConnectionId, Endpoint, EndpointConfig, EndpointError, Error, Event, PmtudConfig, State, Tuple};
     #[cfg(test)]
     use ntcp::{IpMetadata, Ipv4Options};
-    use ntcp_host::{BackendOutcome, Continuity, DeferredIcmp, EgressContext, Host, IcmpDispatch, IngressContext, Processed, ProcessedEnvelope, Received, Submission, SubmissionTicket, path};
+    use ntcp_host::{BackendOutcome, Continuity, DeferredIcmp, EgressContext, Host, IcmpDispatch, IngressContext, Processed, ProcessedEnvelope, Submission, SubmissionTicket, path};
     use ntcp_io::{PacketIo, TxOutcome};
     use ntcp_io_tun::Tun;
     use std::{collections::VecDeque, io, net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket}, os::fd::AsRawFd, time::Instant};
@@ -72,6 +72,12 @@ mod linux {
             endpoint.enable_output_reservations_with_capacity(config.max_connections.saturating_add(1)).map_err(engine)?;
             host.attach(endpoint).map_err(host_error)?;
             Ok(Self { host, ingress, local, dscp: config.dscp, options_enabled: config.ipv4_options_enabled, received: VecDeque::with_capacity(BUDGET), free: (0..BUDGET).map(|_| Vec::with_capacity(MAX_IP_PACKET)).collect(), completed: vec![0; MAX_IP_PACKET] })
+        }
+        fn set_ipv4_subnet(&mut self, (addr, prefix): (Ipv4Addr, u8)) -> io::Result<()> {
+            let mask = u32::MAX.checked_shl(32 - u32::from(prefix)).unwrap_or(0);
+            let subnet = path::IpPrefix::new(IpAddr::V4(Ipv4Addr::from(u32::from(addr) & mask)), prefix)
+                .map_err(|e| host_error(e.into()))?;
+            self.host.set_link_ipv4_subnet(self.ingress.link(), subnet).map_err(host_error)
         }
         fn owner(&self, ep: &Endpoint, d: Processed) -> Option<ConnectionId> {
             let p = self.host.decode_datagram(d).ok()?;
@@ -223,8 +229,7 @@ mod linux {
         } else { pkt };
         let mut completed = std::mem::take(&mut net.completed);
         let res = (|| -> io::Result<()> {
-            let Ok(Received::Datagram(d)) = net.host.receive(net.ingress, time, pkt, false, &mut completed) else { return Ok(()) };
-            let Ok(d) = net.host.process(d, Some(ts)) else { return Ok(()) };
+            let Ok(Some(d)) = net.host.receive_processed(net.ingress, time, pkt, false, &mut completed, Some(ts)) else { return Ok(()) };
             let Ok(dec) = net.host.decode_datagram(d) else { return Ok(()) };
             if dec.protocol == if dec.ip.source.is_ipv4() { 1 } else { 58 } {
                 if let Some(IcmpDispatch::Deferred(def)) = silent(net.host.input_icmp_datagram(ep, time, d))? { net.retain(Retained::Icmp(def), None)?; }
@@ -456,13 +461,19 @@ mod linux {
         if !match local { IpAddr::V4(ip) => unicast(ip), IpAddr::V6(ip) => unicast_v6(ip) } || port == 0 { return Err(invalid("expected unicast IP and nonzero port")); }
         let (mut tun, hdr) = (Tun::open(&args[1])?, if local.is_ipv4() { IP_HEADER } else { IPV6_HEADER });
         let cfg = runtime_config(&tun, local, true, true, false)?;
-        let policy: Box<dyn Fn(AddressValidation) -> bool> = match local {
-            IpAddr::V4(ip) => Box::new(tun_address_policy(ip, interface_subnet(&tun, ip)?)),
-            IpAddr::V6(ip) => { interface_ipv6(&tun, ip)?; Box::new(tun_v6_policy(ip)) }
+        let (ipv4_subnet, policy): (Option<(Ipv4Addr, u8)>, Box<dyn Fn(AddressValidation) -> bool>) = match local {
+            IpAddr::V4(ip) => {
+                let subnet = interface_subnet(&tun, ip)?;
+                (Some(subnet), Box::new(tun_address_policy(ip, subnet)))
+            }
+            IpAddr::V6(ip) => { interface_ipv6(&tun, ip)?; (None, Box::new(tun_v6_policy(ip))) }
         };
         let mut time = TransportTime::new()?;
         let mut ep = Endpoint::new(cfg.clone(), acquire_secret()?, time.ticks()?, policy).map_err(engine)?;
         let mut net = TunHost::attach(&mut ep, &cfg, local)?;
+        if let Some(subnet) = ipv4_subnet {
+            net.set_ipv4_subnet(subnet)?;
+        }
         let listener = ep.listen_scoped(SocketAddr::new(local, port), zone(local, net.ingress.link()), MAX_FLOWS).map_err(engine)?;
         let (mut flows, mut pending, mut utc, mut input, mut output) = (Vec::<Flow>::new(), None, Utc::new(Instant::now()), [0u8; MAX_IP_PACKET], [0u8; MTU]);
         let mut icmp_output = vec![0u8; if local.is_ipv4() { IPV4_DATAGRAM } else { IPV6_DATAGRAM } + MTU];
@@ -521,7 +532,7 @@ mod linux {
         use ntcp_ip_common::checksum;
 
         fn build_ipv4(pkt: &mut [u8], ip: IpMetadata, len: usize, hop_limit: u8, dscp: u8, ecn: u8) -> io::Result<usize> {
-            build_ipv4_options(pkt, ntcp::Transmit { connection: None, tx_timestamp: None, ip, len, hop_limit, dscp, ecn, ipv4_options: Default::default(), mark: 0 }, &mut Sample(0))
+            build_ipv4_options(pkt, ntcp::Transmit { connection: None, tx_timestamp: None, ip, len, hop_limit, dscp, ecn, flow_label: 0, ipv4_options: Default::default(), mark: 0 }, &mut Sample(0))
         }
         fn parse_ipv6(pkt: &[u8], local: Ipv6Addr) -> Option<(IpMetadata, u8, &[u8])> {
             let p = ntcp_ip6::parse(pkt).ok()?;
@@ -543,7 +554,7 @@ mod linux {
             true
         }
         fn v6_tx(len: usize) -> ntcp::Transmit {
-            ntcp::Transmit { connection: None, tx_timestamp: None, ip: IpMetadata { source: "2001:db8::1".parse().unwrap(), destination: "2001:db8::2".parse().unwrap() }, len, hop_limit: 64, dscp: 0, ecn: 0, ipv4_options: Default::default(), mark: 0 }
+            ntcp::Transmit { connection: None, tx_timestamp: None, ip: IpMetadata { source: "2001:db8::1".parse().unwrap(), destination: "2001:db8::2".parse().unwrap() }, len, hop_limit: 64, dscp: 0, ecn: 0, flow_label: 0, ipv4_options: Default::default(), mark: 0 }
         }
         fn test_policy(local: Ipv4Addr) -> impl Fn(AddressValidation) -> bool { tun_address_policy(local, checked_interface_subnet(local, local, 0xffff_ff00).unwrap()) }
         fn open_v4(cfg: &EndpointConfig, seed: u8, local: Ipv4Addr) -> (Endpoint, TunHost) {
@@ -616,7 +627,8 @@ mod linux {
             let before = b;
             for pay in [0, MTU - IPV6_HEADER + 1, usize::MAX] { assert!(build_frame(&mut b, v6_tx(pay), &mut Sample(0)).is_err() && b == before); }
             assert!(build_frame(&mut b[..59], v6_tx(20), &mut Sample(0)).is_err());
-            for (d, e, h) in [(64, 0, 64), (0, 4, 64), (0, 0, 0)] { let mut tx = v6_tx(20); (tx.dscp, tx.ecn, tx.hop_limit) = (d, e, h); assert!(build_frame(&mut b, tx, &mut Sample(0)).is_err()); }
+            { let mut tx = v6_tx(20); tx.hop_limit = 0; assert_eq!((build_frame(&mut b, tx, &mut Sample(0)).unwrap(), b[7]), (60, 0)); }
+            for (d, e, fl) in [(64, 0, 0), (0, 4, 0), (0, 0, ntcp_ip6::MAX_FLOW_LABEL + 1)] { let mut tx = v6_tx(20); (tx.dscp, tx.ecn, tx.flow_label) = (d, e, fl); assert!(build_frame(&mut b, tx, &mut Sample(0)).is_err()); }
             let (mut tx1, mut tx2, (v4, v4_len, _)) = (v6_tx(20), v6_tx(20), packet());
             tx1.ip.destination = "192.0.2.2".parse().unwrap(); tx2.ipv4_options.record_route_slots = Some(1);
             assert!(build_frame(&mut b, tx1, &mut Sample(0)).is_err() && build_frame(&mut b, tx2, &mut Sample(0)).is_err() && parse_ipv6(&v4[..v4_len], local).is_none() && parse_ipv4(&b[..60], Ipv4Addr::new(192, 0, 2, 2)).is_none());
@@ -1028,6 +1040,80 @@ mod linux {
             assert_eq!((ll_net.host.icmp_output_pending(), backend.frames.len()), (0, 1));
             let rep = ntcp_ip6::parse(&backend.frames[0]).unwrap();
             assert_eq!((rep.protocol, rep.payload[0]), (58, 129));
+        }
+
+        #[test]
+        fn ipv4_subnet_registration_suppresses_broadcast_icmp_and_uses_receive_processed() {
+            let local = Ipv4Addr::new(192, 0, 2, 2);
+            let cfg = EndpointConfig { ipv4_options_enabled: true, ..Default::default() };
+            let (mut ep, mut net) = open_v4(&cfg, 9, local);
+            net.set_ipv4_subnet(checked_interface_subnet(local, Ipv4Addr::new(192, 0, 2, 1), 0xffff_ff00).unwrap()).unwrap();
+
+            let make_evil = |src: Ipv4Addr| -> Vec<u8> {
+                let mut pkt = [0u8; 40];
+                pkt[20..40].fill(0x5a);
+                let len = build_ipv4(&mut pkt, IpMetadata { source: src.into(), destination: local.into() }, 20, 64, 0, 0).unwrap();
+                pkt[6] |= 0x80;
+                reseal(&mut pkt);
+                pkt[..len].to_vec()
+            };
+            let make_ts_overflow = |src: Ipv4Addr| -> Vec<u8> {
+                let mut pkt = [0u8; 52];
+                pkt[20..40].fill(0x5a);
+                let mut len = build_ipv4(&mut pkt, IpMetadata { source: src.into(), destination: local.into() }, 20, 64, 0, 0).unwrap();
+                let raw = [1u8, 1, 68, 8, 9, 0xf0, 0, 0, 0, 1, 0, 0];
+                pkt.copy_within(20..len, 20 + raw.len());
+                pkt[20..20 + raw.len()].copy_from_slice(&raw);
+                pkt[0] += (raw.len() / 4) as u8;
+                len += raw.len();
+                pkt[2..4].copy_from_slice(&(len as u16).to_be_bytes());
+                reseal(&mut pkt);
+                pkt[..len].to_vec()
+            };
+            let make_echo = |src: Ipv4Addr| -> Vec<u8> {
+                let mut pkt = vec![0u8; 28];
+                pkt[0] = 0x45;
+                pkt[2..4].copy_from_slice(&28u16.to_be_bytes());
+                pkt[6..8].copy_from_slice(&0x4000u16.to_be_bytes());
+                pkt[8] = 64;
+                pkt[9] = 1;
+                pkt[12..16].copy_from_slice(&src.octets());
+                pkt[16..20].copy_from_slice(&local.octets());
+                pkt[20] = 8; // Echo Request
+                let csum = checksum(&pkt[20..]);
+                pkt[22..24].copy_from_slice(&csum.to_be_bytes());
+                reseal(&mut pkt);
+                pkt
+            };
+
+            // Directed broadcast & subnet-zero sources are suppressed on the registered /24 subnet.
+            for bad_src in [Ipv4Addr::new(192, 0, 2, 255), Ipv4Addr::new(192, 0, 2, 0)] {
+                for pkt in [make_evil(bad_src), make_ts_overflow(bad_src), make_echo(bad_src)] {
+                    input_frame(&mut net, &mut ep, 1_000_000, &pkt, local.into(), true, &mut Sample(1)).unwrap();
+                }
+            }
+            assert_eq!(net.host.icmp_output_pending(), 0);
+
+            // Unicast peer receives ICMPv4 Parameter Problem for both evil bit and TS overflow (via receive_processed) plus Echo Reply.
+            let peer = Ipv4Addr::new(192, 0, 2, 1);
+            let mut icmp_buf = vec![0u8; IPV4_DATAGRAM + MTU];
+            for (idx, (pkt, exp_type, exp_ptr)) in [
+                (make_evil(peer), 12u8, Some(6u8)),
+                (make_ts_overflow(peer), 12u8, Some(25u8)),
+                (make_echo(peer), 0u8, None),
+            ].into_iter().enumerate() {
+                let t = (3 + idx as u64 * 2) * 1_000_000;
+                input_frame(&mut net, &mut ep, t, &pkt, local.into(), true, &mut Sample(1)).unwrap();
+                assert_eq!(net.host.icmp_output_pending(), 1);
+                let mut backend = super::pmtu_tests::Backend::default();
+                assert!(net.icmp_output(t, &mut icmp_buf, &mut backend).unwrap());
+                assert_eq!((net.host.icmp_output_pending(), backend.frames.len()), (0, 1));
+                let parsed = ntcp_ip::parse(&backend.frames[0], false).unwrap();
+                assert_eq!((parsed.protocol, parsed.ip.destination, parsed.payload[0]), (1, IpAddr::V4(peer), exp_type));
+                if let Some(ptr) = exp_ptr {
+                    assert_eq!((parsed.payload[1], parsed.payload[4]), (0, ptr));
+                }
+            }
         }
     }
 }

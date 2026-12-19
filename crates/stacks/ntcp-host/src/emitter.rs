@@ -84,6 +84,9 @@ pub struct UdpDatagramLimits {
     pub send: UdpSend,
     pub unfragmented_payload: usize,
     pub effective_size: u32,
+    pub(crate) fragment_scratch: u32,
+    pub(crate) fragment_min_payload: usize,
+    pub(crate) fragment_max_payload: usize,
     pub effective_payload: usize,
     pub fragmentable_payload: usize,
     pub max_payload: usize,
@@ -103,8 +106,11 @@ impl UdpDatagramLimits {
     /// Required `packet` buffer length for `udp_send_datagram`.
     pub fn buffer_len(&self, payload_len: usize) -> usize {
         let transport = ntcp_ip::UDP_HEADER + payload_len;
-        if self.fragments(payload_len) {
-            self.effective_size as usize + transport
+        let may_fragment = self.send.mode == UdpSendMode::Fragment
+            && payload_len > self.fragment_min_payload
+            && payload_len <= self.fragment_max_payload;
+        if may_fragment {
+            self.fragment_scratch.max(self.effective_size) as usize + transport
         } else {
             self.path.header_len + transport
         }
@@ -235,6 +241,7 @@ pub fn encode_tcp_gso_header(
         hop_limit: view.packet.hop_limit,
         dscp: view.packet.dscp,
         ecn: view.packet.ecn,
+        flow_label: view.packet.flow_label,
     };
     let written_ip =
         write_tcp_gso_ip_header(&mut buf[link_header..tcp_offset], ip_header, view.packet.len)?;
@@ -257,6 +264,7 @@ pub(crate) struct Plan {
     pub protocol: u8,
     pub dscp: u8,
     pub hop_limit: u8,
+    pub flow_label: u32,
     pub data_len: usize,
     pub fragment_size: Option<usize>,
     pub snapshot: PathSnapshot,
@@ -303,6 +311,7 @@ fn cutter<'a>(
     protocol: u8,
     dscp: u8,
     hop_limit: u8,
+    flow_label: u32,
     identification: u32,
     data_len: usize,
 ) -> Result<Cutter<'a>, Error> {
@@ -316,7 +325,7 @@ fn cutter<'a>(
     } else if options.is_some() {
         Err(Error::Unsupported)
     } else {
-        let header = ntcp_ip6::Header { ip, hop_limit, dscp, ecn: 0 };
+        let header = ntcp_ip6::Header { ip, hop_limit, dscp, ecn: 0, flow_label };
         Ok(Cutter::V6(ntcp_ip6::Fragmenter::routed(header, segments, protocol, identification, data_len)?))
     }
 }
@@ -359,7 +368,7 @@ impl Host {
         data_len: usize,
         size: usize,
     ) -> Result<usize, Error> {
-        self.plan_pieces(&cutter(ip, options, segments, 17, 0, 1, 0, data_len)?, data_len, size, |_, _| ())
+        self.plan_pieces(&cutter(ip, options, segments, 17, 0, 1, 0, 0, data_len)?, data_len, size, |_, _| ())
     }
 
     fn plan_header(&self, plan: &Plan) -> Result<(usize, &[Ipv6Addr]), Error> {
@@ -375,6 +384,7 @@ impl Host {
             plan.protocol,
             plan.dscp,
             plan.hop_limit,
+            plan.flow_label,
             identification,
             plan.data_len,
         )
@@ -537,7 +547,7 @@ impl Host {
             self.ledger.cancel(t);
         }
         if attempted_ok != 0 && !plan.source_routed() {
-            self.adjunct_demand(now, plan.snapshot, plan.ip, plan.dscp, report.ip_len as u32);
+            self.adjunct_demand(now, plan.snapshot, plan.ip, plan.dscp, plan.flow_label, report.ip_len as u32);
         }
         if attempted_ok == 0 {
             return Err(DatagramError::NotSubmitted(

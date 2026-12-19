@@ -97,7 +97,7 @@ fn capture_raw(a: &mut Endpoint, id: ConnectionId, header: Header, options: &[u8
     let len = wire::encode(ip, header, options, payload, &mut bytes).unwrap();
     let packet = Transmit {
         connection: Some(id), tx_timestamp: None, ipv4_options: Default::default(),
-        ecn, ip, len, hop_limit: 64, dscp: 0, mark: 0,
+        ecn, ip, len, hop_limit: 64, dscp: 0, flow_label: 0, mark: 0,
     };
     let token = a.reservations[0].token().unwrap();
     a.reservations[0].capture_bytes_for_test(&mut a.tx_pool, &packet, &bytes, token);

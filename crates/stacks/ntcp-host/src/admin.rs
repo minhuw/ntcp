@@ -104,8 +104,8 @@ impl Host {
                 .then(|| report(AdminClient::OutputLease(l.attempt), l.prepared.snapshot.ip_packet_budget().ok(), None, None))
         });
         let snap = self.paths.path_snapshot(path).ok();
-        let adjunct = self.adjunct.administrative_search(path).map(|s| {
-            report(AdminClient::Adjunct, snap.and_then(|s| self.connectionless_size(s).ok()), None, s)
+        let adjunct = self.adjunct.administrative_searches(path).map(move |(fl, s)| {
+            report(AdminClient::Adjunct, snap.and_then(|snap| self.connectionless_size_for(snap, Some(fl)).ok()), None, s)
         });
         let key = self.paths.path_snapshot(path)?.key();
         let echo = self.icmp_output_on(key).map(|queued| {
@@ -235,6 +235,7 @@ impl Host {
         }
         for slot in 0..self.udp.limits.flows { let _ = self.udp_service(slot); }
         self.adjunct_observe();
+        self.udp_observe_bounds();
     }
 
     fn admin_check_clients(&self, endpoint: &Endpoint, next: PathSnapshot) -> Result<(), Error> {

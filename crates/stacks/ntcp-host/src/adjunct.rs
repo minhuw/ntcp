@@ -73,7 +73,9 @@ struct Entry {
     path: PathId,
     ip: IpMetadata,
     dscp: u8,
+    flow_label: u32,
     confirmed: u32,
+    confirmed_neg_rev: u64,
     demand: u32,
     demand_at: Instant,
     used_at: Instant,
@@ -93,6 +95,16 @@ impl Entry {
     fn observe(&mut self, snap: PathSnapshot) {
         self.disabled = snap.discovery_disabled();
         if self.disabled && let Some(p) = &mut self.probe { p.eligible = false; }
+        if snap.negative_revision() != self.confirmed_neg_rev {
+            let budget = snap.ip_packet_budget().unwrap_or(0);
+            if budget < self.confirmed {
+                self.confirmed = 0;
+                if let Search::Active { high, .. } = self.search {
+                    self.search = Search::Active { low: 0, high: high.min(budget) };
+                }
+            }
+            self.confirmed_neg_rev = snap.negative_revision();
+        }
         let val = snap.administrative_estimate();
         if val == self.admin { return; }
         (self.admin, self.admin_target) = (val, val);
@@ -135,11 +147,22 @@ impl Adjunct {
         Ok(Self { limits, entries: crate::table(limits.paths, None)?, timeout, restart, counters: AdjunctCounters::default() })
     }
     pub fn enabled(&self) -> bool { self.limits.paths != 0 }
-    pub fn confirmed(&self, path: PathId) -> u32 {
-        self.entries.iter().flatten().find(|e| e.path == path).map_or(0, |e| e.confirmed)
+    pub fn confirmed(&self, path: PathId, flow_label: u32, negative_revision: u64) -> u32 {
+        self.entries
+            .iter()
+            .flatten()
+            .find(|e| e.path == path && e.flow_label == flow_label && e.confirmed_neg_rev == negative_revision)
+            .map_or(0, |e| e.confirmed)
     }
-    pub fn administrative_search(&self, path: PathId) -> Option<Option<AdministrativeSearch>> {
-        self.entries.iter().flatten().find(|e| e.path == path).map(|e| e.admin_search)
+    pub fn administrative_searches(
+        &self,
+        path: PathId,
+    ) -> impl Iterator<Item = (u32, Option<AdministrativeSearch>)> + '_ {
+        self.entries
+            .iter()
+            .flatten()
+            .filter(move |e| e.path == path)
+            .map(|e| (e.flow_label, e.admin_search))
     }
     fn deadline(&self, p: &Probe) -> Instant { p.sent_at.saturating_add(self.timeout) }
     fn deferral(&self, e: &Entry, snap: PathSnapshot, now: Instant) -> Option<AdministrativeDeferral> {
@@ -166,7 +189,23 @@ impl Host {
     pub fn adjunct_counters(&self) -> AdjunctCounters { self.adjunct.counters }
 
     pub(crate) fn connectionless_size(&self, snap: PathSnapshot) -> Result<u32, Error> {
-        Ok(snap.ip_packet_budget()?.min(self.connectionless_initial(snap).max(self.adjunct.confirmed(snap.path()))))
+        self.connectionless_size_for(snap, Some(0))
+    }
+
+    /// Effective connectionless fragmentation size for a sender carrying `flow_label`.
+    ///
+    /// On IPv6, RFC 8201 §5.2 / RFC 6437 ECMP hashes on Flow Label, so positive
+    /// adjunct PLPMTUD confirmations are isolated per `(PathId, flow_label)` and
+    /// never shared across different Flow Labels (including unlabeled `0` vs
+    /// labeled non-zero UDP flows). Negative PTB decreases remain shared through
+    /// `snap.ip_packet_budget()` and invalidate prior confirmations above the
+    /// reduced budget via `snap.negative_revision()`.
+    pub(crate) fn connectionless_size_for(&self, snap: PathSnapshot, flow_label: Option<u32>) -> Result<u32, Error> {
+        let confirmed = flow_label.map_or(0, |fl| {
+            let fl = if snap.key().destination().address().is_ipv4() { 0 } else { fl };
+            self.adjunct.confirmed(snap.path(), fl, snap.negative_revision())
+        });
+        Ok(snap.ip_packet_budget()?.min(self.connectionless_initial(snap).max(confirmed)))
     }
 
     pub(crate) fn connectionless_unconfirmed_size(&self, snap: PathSnapshot) -> Result<u32, Error> {
@@ -178,11 +217,12 @@ impl Host {
         else { self.datagram_limits.connectionless.ipv6 }
     }
 
-    pub(crate) fn adjunct_demand(&mut self, now: Instant, snap: PathSnapshot, ip: IpMetadata, dscp: u8, ip_len: u32) {
+    pub(crate) fn adjunct_demand(&mut self, now: Instant, snap: PathSnapshot, ip: IpMetadata, dscp: u8, flow_label: u32, ip_len: u32) {
         if !self.adjunct.enabled() { return; }
         let path = snap.path();
+        let flow_label = if ip.source.is_ipv4() { 0 } else { flow_label };
         let adj = &mut self.adjunct;
-        let index = match adj.entries.iter().position(|e| e.is_some_and(|e| e.path == path)) {
+        let index = match adj.entries.iter().position(|e| e.is_some_and(|e| e.path == path && e.flow_label == flow_label)) {
             Some(i) => i,
             None => {
                 let Some(slot) = adj.entries.iter().position(Option::is_none).or_else(|| {
@@ -192,7 +232,8 @@ impl Host {
                         .map(|(i, _)| i)
                 }) else { adj.counters.demand_dropped += 1; return; };
                 adj.entries[slot] = Some(Entry {
-                    path, ip, dscp, confirmed: 0, demand: 0, demand_at: now, used_at: now,
+                    path, ip, dscp, flow_label, confirmed: 0, confirmed_neg_rev: snap.negative_revision(),
+                    demand: 0, demand_at: now, used_at: now,
                     search: Search::Pending, probe: None, not_before: now, negative: None,
                     admin: None, admin_target: None, admin_search: None, disabled: false,
                 });
@@ -290,7 +331,7 @@ impl Host {
             return Ok(None);
         }
         let ipv4 = e.ip.source.is_ipv4();
-        let effective = self.connectionless_size(snap)?;
+        let effective = self.connectionless_size_for(snap, Some(e.flow_label))?;
         let ceiling = e.ceiling(snap.first_hop_mtu());
         let (low, high) = match e.search {
             Search::Pending => { e.negative = None; (effective, ceiling) }
@@ -342,10 +383,10 @@ impl Host {
         let encoded = if ipv4 {
             ntcp_ip::encode_datagram(packet, ntcp_ip::Header { ip: e.ip, hop_limit, dscp: e.dscp, ecn: 0, ipv4_options: Default::default() }, protocol, msg, 0)?
         } else {
-            ntcp_ip6::encode_routed(packet, ntcp_ip6::Header { ip: e.ip, hop_limit, dscp: e.dscp, ecn: 0 }, self.header_plan(snap.key())?.segments, protocol, msg)?
+            ntcp_ip6::encode_routed(packet, ntcp_ip6::Header { ip: e.ip, hop_limit, dscp: e.dscp, ecn: 0, flow_label: e.flow_label }, self.header_plan(snap.key())?.segments, protocol, msg)?
         };
         if encoded != len { return Err(Error::Obsolete); }
-        let plan = Plan { ip: e.ip, protocol, dscp: e.dscp, hop_limit, data_len: msg, fragment_size: None, snapshot: snap, client: None, options: None };
+        let plan = Plan { ip: e.ip, protocol, dscp: e.dscp, hop_limit, flow_label: e.flow_label, data_len: msg, fragment_size: None, snapshot: snap, client: None, options: None };
         let mut resolved = |eg: UdpEgress, b: &[u8]| submit(UdpEgress { link_layer, ..eg }, b);
         let outcome = match self.transmit(now, plan, packet, |_, _| None, None, None, &mut resolved) {
             Ok(rep) => {
@@ -372,13 +413,16 @@ impl Host {
 
     pub(crate) fn adjunct_settle(&mut self, path: PathId, resolved: Option<bool>, now: Instant) -> bool {
         let timeout = self.adjunct.timeout;
-        let Some(e) = self.adjunct.entries.iter_mut().flatten().find(|e| e.path == path && e.not_before == Instant::MAX) else { return false };
-        match resolved {
-            None => {}
-            Some(true) => e.not_before = now,
-            Some(false) => { e.not_before = now.saturating_add(timeout); self.adjunct.counters.not_sent += 1; }
+        let mut found = false;
+        for e in self.adjunct.entries.iter_mut().flatten().filter(|e| e.path == path && e.not_before == Instant::MAX) {
+            found = true;
+            match resolved {
+                None => {}
+                Some(true) => e.not_before = now,
+                Some(false) => { e.not_before = now.saturating_add(timeout); self.adjunct.counters.not_sent += 1; }
+            }
         }
-        true
+        found
     }
 
     fn probe_path(&mut self, e: &Entry) -> Result<PathSnapshot, Error> {
@@ -422,14 +466,20 @@ impl Host {
             self.adjunct.counters.unmatched_replies += 1;
             return Ok(ProbeOutcome::Unmatched);
         }
-        if !self.paths.path_snapshot(e.path).is_ok_and(|s| s.status() == PathStatus::Valid) {
+        let Some(snap) = self.paths.path_snapshot(e.path).ok().filter(|s| s.status() == PathStatus::Valid) else {
             self.adjunct.entries[index] = None;
             self.adjunct.counters.unmatched_replies += 1;
             return Ok(ProbeOutcome::Unmatched);
-        }
+        };
+        e.observe(snap);
         self.adjunct.counters.confirmed += 1;
-        e.confirmed = e.confirmed.max(p.size);
-        if let Search::Active { low, high } = e.search { e.search = Search::Active { low: low.max(p.size), high }; }
+        let confirmed = if snap.negative_revision() == p.negative_revision {
+            p.size
+        } else {
+            0
+        };
+        e.confirmed = e.confirmed.max(confirmed);
+        if let Search::Active { low, high } = e.search { e.search = Search::Active { low: low.max(confirmed), high }; }
         (e.probe, e.not_before, e.used_at) = (None, now, now);
         self.adjunct.entries[index] = Some(e);
         let published = match self.paths.confirm_delivery(e.path, p.size, p.negative_revision, p.sent_at, now) {
@@ -485,7 +535,19 @@ impl Host {
     }
 
     #[cfg(test)]
-    pub(crate) fn adjunct_confirmed(&self, path: PathId) -> u32 { self.adjunct.confirmed(path) }
+    pub(crate) fn adjunct_confirmed(&self, path: PathId) -> u32 {
+        let Ok(snap) = self.paths.path_snapshot(path) else { return 0 };
+        self.adjunct.entries.iter().flatten()
+            .filter(|e| e.path == path && e.confirmed_neg_rev == snap.negative_revision())
+            .map(|e| e.confirmed)
+            .max()
+            .unwrap_or(0)
+    }
+    #[cfg(test)]
+    pub(crate) fn adjunct_confirmed_for(&self, path: PathId, flow_label: u32) -> u32 {
+        let Ok(snap) = self.paths.path_snapshot(path) else { return 0 };
+        self.adjunct.confirmed(path, flow_label, snap.negative_revision())
+    }
     #[cfg(test)]
     pub(crate) fn adjunct_outstanding(&self) -> usize { self.adjunct.entries.iter().flatten().filter(|e| e.probe.is_some()).count() }
     #[cfg(test)]

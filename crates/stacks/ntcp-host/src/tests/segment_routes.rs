@@ -42,7 +42,7 @@ fn refused_udp(m: IpMetadata, pay: usize) -> Vec<u8> {
     let mut u = vec![0x5c; 8 + pay];
     let n = ntcp_ip_common::encode_udp(m.source, m.destination, 9, 1000, &mut u, pay).unwrap();
     let mut f = vec![0; 48 + n]; f[48..].copy_from_slice(&u[..n]);
-    ntcp_ip6::encode_datagram(&mut f, ntcp_ip6::Header { ip: m, hop_limit: 64, dscp: 0, ecn: 0 }, 17, 8 + n).unwrap();
+    ntcp_ip6::encode_datagram(&mut f, ntcp_ip6::Header { ip: m, hop_limit: 64, dscp: 0, ecn: 0, flow_label: 0 }, 17, 8 + n).unwrap();
     f[6] = 60; f[40..48].copy_from_slice(&[17, 0, 0x9e, 0, 1, 2, 0, 0]); f
 }
 fn lower(a: &mut Side, now: u64, path: path::PathId, kind: u8) {

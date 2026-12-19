@@ -8,7 +8,7 @@ use crate::ident::IdentifierBackpressure;
 use crate::ledger::{Evidence, FragmentPrefix, Owner, Selector};
 use crate::{BackendOutcome, Error, Host, IngressPacket};
 use alloc::vec::Vec;
-use core::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
+use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4};
 use ntcp::{AddressValidation, Endpoint, EndpointError, InputDisposition, Instant, IpMetadata, NetworkError, PreparedPath};
 use ntcp_path::{Dscp, LinkId, PathStatus, ResolvedNextHop};
 
@@ -92,6 +92,44 @@ pub enum UdpSendError {
 }
 impl From<Error> for UdpSendError { fn from(e: Error) -> Self { Self::Host(e) } }
 
+const FLOW_BOUNDS_SLOTS: usize = 8;
+
+#[derive(Clone, Copy, Default)]
+struct FlowBoundEntry {
+    flow_label: u32,
+    negative_revision: u64,
+    discovery_revision: u64,
+    bounds: UdpProbeBounds,
+}
+
+impl FlowBoundEntry {
+    fn observe(&mut self, snap: ntcp_path::PathSnapshot) {
+        let neg_rev = snap.negative_revision();
+        let disc_rev = snap.discovery_revision();
+        if self.discovery_revision != disc_rev {
+            self.bounds.confirmed = None;
+            self.bounds.upper = None;
+            self.discovery_revision = disc_rev;
+            self.negative_revision = neg_rev;
+        } else if self.negative_revision != neg_rev {
+            let budget = snap.ip_packet_budget().unwrap_or(0);
+            if self.bounds.confirmed.is_some_and(|c| c > budget) {
+                self.bounds.confirmed = None;
+            }
+            if self.bounds.upper.is_some_and(|u| u > budget) {
+                self.bounds.upper = None;
+            }
+            self.negative_revision = neg_rev;
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.bounds.confirmed.is_none()
+            && self.bounds.upper.is_none()
+            && self.bounds.suppressed.is_none()
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Flow {
     local: SocketAddr,
@@ -103,8 +141,259 @@ struct Flow {
     change: Option<UdpPathLimits>,
     received: Ring,
     events: Ring,
-    bounds: UdpProbeBounds,
+    bounds: [FlowBoundEntry; FLOW_BOUNDS_SLOTS],
+    bounds_len: u8,
+    /// Fixed-size per-label overflow suppression slots used only if all
+    /// `FLOW_BOUNDS_SLOTS` entries simultaneously hold unexpired retry
+    /// suppressions and another label also records an unexpired suppression.
+    /// Keyed by `(flow_label, path)` so unrelated/never-probed Flow Labels never
+    /// inherit another label's suppression window.
+    suppressed_overflow: [Option<(u32, ntcp_path::PathId, RetrySuppression)>; FLOW_BOUNDS_SLOTS],
     writer: Option<u64>,
+    flow_label: u32,
+    cached_remote: Option<SocketAddr>,
+}
+impl Flow {
+    /// Flow Label known solely from the flow's binding and destination IP.
+    ///
+    /// For unconnected IPv6 flows the destination port is unknown here, so this
+    /// returns `None` rather than reusing an arbitrary previously sent port's
+    /// cached Flow Label.
+    pub(super) fn known_flow_label(&self, remote: IpAddr) -> Option<u32> {
+        if remote.is_ipv4() {
+            Some(0)
+        } else if self.remote.is_some() {
+            Some(self.flow_label)
+        } else {
+            None
+        }
+    }
+
+    /// Application probe bounds scoped to `(path, flow_label)` and validated
+    /// against `snap`'s `negative_revision` and `discovery_revision`.
+    ///
+    /// On IPv6, ECMP hashes on Flow Label (RFC 6437 / RFC 8201 §5.2), so
+    /// application probe bounds recorded for one Flow Label never apply to a
+    /// different Flow Label or an unknown destination port (`flow_label = None`).
+    /// Pre-discovery-toggle `confirmed`/`upper` bounds are cleared unconditionally;
+    /// on a `negative_revision` advance, `confirmed`/`upper` bounds strictly above
+    /// `snap.ip_packet_budget()` are invalidated while bounds at or below the
+    /// reduced budget and any unexpired `RetrySuppression` window remain enforced.
+    pub(super) fn bounds_for(
+        &self,
+        snap: ntcp_path::PathSnapshot,
+        ipv4: bool,
+        flow_label: Option<u32>,
+        now: Instant,
+    ) -> UdpProbeBounds {
+        let Some(fl) = (if ipv4 { Some(0) } else { flow_label }) else {
+            return UdpProbeBounds::default();
+        };
+        let path = snap.path();
+        for entry in &self.bounds[..self.bounds_len as usize] {
+            if entry.flow_label == fl && entry.bounds.path == Some(path) {
+                let mut observed = *entry;
+                observed.observe(snap);
+                let mut bounds = observed.bounds;
+                bounds.suppressed = bounds.suppressed.filter(|s| now < s.until);
+                if bounds.confirmed.is_none()
+                    && bounds.upper.is_none()
+                    && bounds.suppressed.is_none()
+                {
+                    return UdpProbeBounds::default();
+                }
+                return bounds;
+            }
+        }
+        for slot in &self.suppressed_overflow {
+            if let Some((ov_fl, ov_path, ov_sup)) = *slot
+                && ov_fl == fl
+                && ov_path == path
+                && now < ov_sup.until
+            {
+                return UdpProbeBounds {
+                    path: Some(path),
+                    confirmed: None,
+                    upper: None,
+                    suppressed: Some(ov_sup),
+                };
+            }
+        }
+        UdpProbeBounds::default()
+    }
+
+    /// Observe `snap`'s current `discovery_revision`, `negative_revision`, and
+    /// `ip_packet_budget()` on every bound entry matching `snap.path()`, pruning
+    /// entries whose bounds all become empty while preserving unexpired
+    /// `RetrySuppression` entries.
+    pub(super) fn observe_bounds(&mut self, snap: ntcp_path::PathSnapshot) {
+        if self.bounds_len == 0 {
+            return;
+        }
+        let path = snap.path();
+        let mut live = 0usize;
+        for i in 0..self.bounds_len as usize {
+            let mut entry = self.bounds[i];
+            if entry.bounds.path == Some(path) {
+                entry.observe(snap);
+                if entry.is_empty() {
+                    continue;
+                }
+            }
+            self.bounds[live] = entry;
+            live += 1;
+        }
+        self.bounds_len = live as u8;
+    }
+
+    /// Store per-`(path, flow_label)` probe bounds without clobbering other
+    /// IPv6 Flow Labels active on the same unconnected flow or evicting any
+    /// unexpired `RetrySuppression`.
+    pub(super) fn record_bounds(
+        &mut self,
+        snap: ntcp_path::PathSnapshot,
+        ipv4: bool,
+        flow_label: u32,
+        mut bounds: UdpProbeBounds,
+        now: Instant,
+    ) {
+        let path = snap.path();
+        let neg_rev = snap.negative_revision();
+        let disc_rev = snap.discovery_revision();
+        let fl = if ipv4 { 0 } else { flow_label };
+
+        for slot in &mut self.suppressed_overflow {
+            if let Some((ov_fl, ov_path, ov_sup)) = *slot
+                && (ov_path != path || now >= ov_sup.until || ov_fl == fl)
+            {
+                *slot = None;
+            }
+        }
+        bounds.suppressed = bounds.suppressed.filter(|s| now < s.until);
+
+        // Prune stale bounds from prior path incarnations, apply revision /
+        // drop-floor observation to `confirmed` & `upper` bounds, and drop
+        // expired suppressions so slots stay available for live Flow Labels.
+        let mut live = 0usize;
+        for i in 0..self.bounds_len as usize {
+            let mut entry = self.bounds[i];
+            if entry.bounds.path != Some(path) {
+                continue;
+            }
+            entry.observe(snap);
+            entry.bounds.suppressed = entry.bounds.suppressed.filter(|s| now < s.until);
+            if entry.is_empty() {
+                continue;
+            }
+            self.bounds[live] = entry;
+            live += 1;
+        }
+        self.bounds_len = live as u8;
+
+        let empty = bounds.confirmed.is_none()
+            && bounds.upper.is_none()
+            && bounds.suppressed.is_none();
+
+        if let Some(pos) = self.bounds[..live].iter().position(|e| e.flow_label == fl) {
+            if empty {
+                self.bounds.copy_within(pos + 1..live, pos);
+                self.bounds_len = (live - 1) as u8;
+            } else {
+                if pos > 0 {
+                    self.bounds[..=pos].rotate_right(1);
+                }
+                self.bounds[0] = FlowBoundEntry {
+                    flow_label: fl,
+                    negative_revision: neg_rev,
+                    discovery_revision: disc_rev,
+                    bounds,
+                };
+            }
+            return;
+        }
+        // Do not consume a slot when an Inconclusive report leaves bounds empty.
+        if empty {
+            return;
+        }
+
+        let new_entry = FlowBoundEntry {
+            flow_label: fl,
+            negative_revision: neg_rev,
+            discovery_revision: disc_rev,
+            bounds,
+        };
+
+        if live < FLOW_BOUNDS_SLOTS {
+            if live > 0 {
+                self.bounds.copy_within(0..live, 1);
+            }
+            self.bounds[0] = new_entry;
+            self.bounds_len = (live + 1) as u8;
+            return;
+        }
+
+        // Table is full: evict the least-recently-used entry that does NOT hold
+        // an unexpired retry suppression.
+        if let Some(victim) = self.bounds[..live]
+            .iter()
+            .rposition(|e| e.bounds.suppressed.is_none())
+        {
+            if victim > 0 {
+                self.bounds.copy_within(0..victim, 1);
+            }
+            self.bounds[0] = new_entry;
+            return;
+        }
+
+        // All slots hold unexpired suppressions. Only evict the LRU suppressed
+        // slot when the incoming entry itself carries an unexpired suppression,
+        // spilling the evicted label into the per-label overflow array so its
+        // active retry suppression stays enforced without leaking to other labels.
+        if bounds.suppressed.is_some() {
+            let evicted = self.bounds[live - 1];
+            if let Some(evicted_sup) = evicted.bounds.suppressed {
+                self.insert_suppressed_overflow(evicted.flow_label, path, evicted_sup);
+            }
+            self.bounds.copy_within(0..live - 1, 1);
+            self.bounds[0] = new_entry;
+        }
+    }
+
+    fn insert_suppressed_overflow(
+        &mut self,
+        flow_label: u32,
+        path: ntcp_path::PathId,
+        sup: RetrySuppression,
+    ) {
+        if let Some(slot) = self
+            .suppressed_overflow
+            .iter_mut()
+            .find(|s| s.is_some_and(|(fl, p, _)| fl == flow_label && p == path))
+        {
+            let (_, _, cur) = slot.unwrap();
+            *slot = Some((
+                flow_label,
+                path,
+                RetrySuppression {
+                    size: cur.size.min(sup.size),
+                    until: cur.until.max(sup.until),
+                },
+            ));
+            return;
+        }
+        if let Some(empty) = self.suppressed_overflow.iter_mut().find(|s| s.is_none()) {
+            *empty = Some((flow_label, path, sup));
+            return;
+        }
+        let victim = self
+            .suppressed_overflow
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, s)| s.map_or(0, |(_, _, cur)| cur.until))
+            .map(|(i, _)| i)
+            .unwrap_or(0);
+        self.suppressed_overflow[victim] = Some((flow_label, path, sup));
+    }
 }
 #[derive(Clone, Copy, Default)]
 struct Ring { head: usize, len: usize }
@@ -182,6 +471,29 @@ fn select_remote<T: Copy + Eq>(fixed: Option<T>, arg: Option<T>) -> Result<T, Er
     match (fixed, arg) { (Some(f), None) => Ok(f), (Some(f), Some(r)) if f == r => Ok(f), (None, Some(r)) => Ok(r), _ => Err(Error::InvalidContext) }
 }
 
+// RFC 6437 section 3: uniform, unpredictable non-zero 20-bit IPv6 Flow Label
+// derived via keyed SipHash-1-3 over the 5-tuple and flow generation.
+fn ipv6_flow_label(
+    key: &[u8; 16],
+    source: Ipv6Addr,
+    destination: Ipv6Addr,
+    source_port: u16,
+    destination_port: u16,
+    generation: u64,
+) -> u32 {
+    use core::hash::Hasher;
+    let mut hash = siphasher::sip::SipHasher13::new_with_key(key);
+    hash.write(b"ntcp ipv6 flow label");
+    hash.write(&source.octets());
+    hash.write(&destination.octets());
+    hash.write(&[ntcp_ip::PROTOCOL_UDP]);
+    hash.write(&source_port.to_be_bytes());
+    hash.write(&destination_port.to_be_bytes());
+    hash.write(&[1]);
+    hash.write(&generation.to_be_bytes());
+    ((hash.finish() % 0x000F_FFFF) as u32) + 1
+}
+
 impl Host {
     pub fn udp_open(&mut self, ep: &Endpoint, local: SocketAddr, remote: Option<SocketAddr>, opts: UdpOptions) -> Result<UdpFlowId, Error> {
         self.udp_open_scoped(ep, local, remote, None, opts)
@@ -215,12 +527,21 @@ impl Host {
             }
             None => None,
         };
+        let flow_label = match (local, remote) {
+            (SocketAddr::V6(l), Some(SocketAddr::V6(r))) => {
+                ipv6_flow_label(&self.lookup_key, *l.ip(), *r.ip(), l.port(), r.port(), generation)
+            }
+            _ => 0,
+        };
         self.udp.generation = generation;
         self.udp.slots[slot] = Slot {
             generation,
             flow: Some(Flow {
                 local, remote, zone, options: opts, send: UdpSend::default(), path, change: None,
-                received: Ring::default(), events: Ring::default(), bounds: UdpProbeBounds::default(), writer: None,
+                received: Ring::default(), events: Ring::default(),
+                bounds: [FlowBoundEntry::default(); FLOW_BOUNDS_SLOTS], bounds_len: 0,
+                suppressed_overflow: [None; FLOW_BOUNDS_SLOTS],
+                writer: None, flow_label, cached_remote: None,
             }),
         };
         self.udp.clear_receipts(slot);
@@ -282,6 +603,33 @@ impl Host {
         Ok(self.udp.slots[id.slot].flow.as_mut().unwrap().change.take())
     }
 
+    pub(crate) fn udp_observe_bounds(&mut self) {
+        for slot in 0..self.udp.slots.len() {
+            let Some(flow) = self.udp.slots[slot].flow.as_mut() else {
+                continue;
+            };
+            if flow.bounds_len == 0 {
+                continue;
+            }
+            let mut live = 0usize;
+            for i in 0..flow.bounds_len as usize {
+                let mut entry = flow.bounds[i];
+                if let Some(path) = entry.bounds.path
+                    && let Ok(snap) = self.paths.path_snapshot(path)
+                    && snap.status() == PathStatus::Valid
+                {
+                    entry.observe(snap);
+                    if entry.is_empty() {
+                        continue;
+                    }
+                }
+                flow.bounds[live] = entry;
+                live += 1;
+            }
+            flow.bounds_len = live as u8;
+        }
+    }
+
     pub(crate) fn udp_service(&mut self, slot: usize) -> Result<bool, Error> {
         let Some(flow) = self.udp.slots[slot].flow else { return Ok(false) };
         let Some(p) = flow.path else { return Ok(false) };
@@ -332,6 +680,7 @@ impl Host {
         let rec = self.udp.slots[slot].flow.as_mut().unwrap();
         rec.path = Some(prepared);
         if change.is_some() { rec.change = change; }
+        rec.observe_bounds(prepared.snapshot);
         self.paths.acknowledge(prepared.client, prepared.snapshot.stamp())?;
         Ok((prepared, limits))
     }
@@ -424,23 +773,50 @@ impl Host {
         check_capability(send)?;
         let remote = select_remote(flow.remote.map(|r| r.ip()), remote)?;
         let (prepared, limits) = self.udp_path(id.slot, flow, remote)?;
-        self.datagram_limits(prepared.snapshot, limits, send, flow.bounds)
+        let flow_label = flow.known_flow_label(remote);
+        let bounds = flow.bounds_for(prepared.snapshot, remote.is_ipv4(), flow_label, self.now);
+        self.datagram_limits(prepared.snapshot, limits, send, bounds, flow_label)
     }
 
-    fn datagram_limits(&self, snap: ntcp_path::PathSnapshot, path: UdpPathLimits, send: UdpSend, bounds: UdpProbeBounds) -> Result<UdpDatagramLimits, Error> {
+    fn datagram_limits(&self, snap: ntcp_path::PathSnapshot, path: UdpPathLimits, send: UdpSend, bounds: UdpProbeBounds, flow_label: Option<u32>) -> Result<UdpDatagramLimits, Error> {
         let ipv4 = path.destination.is_ipv4();
         let (header, overhead, udp_max) = (path.header_len, path.header_len + ntcp_ip::UDP_HEADER, usize::from(u16::MAX) - ntcp_ip::UDP_HEADER);
         let floor = if ipv4 { IPV4_PEER_REASSEMBLY } else { IPV6_PEER_REASSEMBLY };
         let guarantee = send.peer_capability.map_or(floor, |c| c.max(floor));
         let probe = bounds.on(snap.path());
-        let effective_size = self.flow_size(snap, probe)?;
+        let effective_size = self.flow_size(snap, probe, flow_label)?;
+        // When an unconnected IPv6 caller queries limits without a destination port,
+        // `effective_size` is the conservative unconfirmed floor (e.g. 1280) so any
+        // unconfirmed port fragments safely, while `fragment_scratch` and the
+        // `[fragment_min_payload, fragment_max_payload]` range cover BOTH a port
+        // lowered by `IsolatedLoss` (down to family min) and a port confirmed up to
+        // `snap.ip_packet_budget()` so `buffer_len()` never underestimates.
+        let fragment_scratch = if flow_label.is_none() {
+            snap.ip_packet_budget()?
+        } else {
+            effective_size
+        };
         let effective_payload = (effective_size as usize).saturating_sub(overhead).min(udp_max);
-        let fragmentable_payload = if send.mode == UdpSendMode::Fragment {
-            let room = (effective_size as usize).saturating_sub(header + if ipv4 { 0 } else { ntcp_ip6::FRAGMENT_HEADER });
+        let calc_fragmentable = |size: u32| -> usize {
+            if send.mode != UdpSendMode::Fragment {
+                return 0;
+            }
+            let room = (size as usize).saturating_sub(header + if ipv4 { 0 } else { ntcp_ip6::FRAGMENT_HEADER });
             let n = self.datagram_limits.max_fragments;
             let data = if n == 0 || room < 8 { 0 } else { (n - 1) * (room & !7) + room };
             (header + data).min(guarantee as usize).min(family_max(ipv4)).saturating_sub(overhead).min(udp_max)
-        } else { 0 };
+        };
+        let fragmentable_payload = calc_fragmentable(effective_size);
+        let (fragment_min_payload, fragment_max_payload) =
+            if flow_label.is_none() && send.mode == UdpSendMode::Fragment && self.datagram_limits.max_fragments >= 2 {
+                let min_size = effective_size.min(if ipv4 { 68 } else { 1280 });
+                (
+                    (min_size as usize).saturating_sub(overhead).min(udp_max),
+                    calc_fragmentable(fragment_scratch.max(effective_size)),
+                )
+            } else {
+                (effective_payload, fragmentable_payload)
+            };
         let max_payload = match send.mode {
             UdpSendMode::Refuse => path.max_payload,
             UdpSendMode::Probe if snap.discovery_disabled() => 0,
@@ -448,7 +824,8 @@ impl Host {
             UdpSendMode::Fragment => fragmentable_payload.max(path.max_payload),
         };
         Ok(UdpDatagramLimits {
-            path, send, unfragmented_payload: path.max_payload, effective_size, effective_payload,
+            path, send, unfragmented_payload: path.max_payload, effective_size, fragment_scratch,
+            fragment_min_payload, fragment_max_payload, effective_payload,
             fragmentable_payload, max_payload, guarantee, guarantee_stated: send.peer_capability.is_some(), probe,
         })
     }
@@ -495,6 +872,16 @@ impl Host {
         let (ipv4, header, data_len) = (remote.is_ipv4(), path.header_len, ntcp_ip::UDP_HEADER + payload.len());
         let complete = header + data_len;
         let ip = IpMetadata { source: flow.local.ip(), destination: remote.ip() };
+        let flow_label = if ipv4 {
+            0
+        } else if flow.remote.is_some() || flow.cached_remote == Some(remote) {
+            flow.flow_label
+        } else {
+            let (SocketAddr::V6(l), SocketAddr::V6(r)) = (flow.local, remote) else {
+                unreachable!()
+            };
+            ipv6_flow_label(&self.lookup_key, *l.ip(), *r.ip(), l.port(), r.port(), id.generation)
+        };
         let mut receipt = None;
         let fragment_size = match send.mode {
             UdpSendMode::Refuse => {
@@ -503,7 +890,8 @@ impl Host {
             }
             UdpSendMode::Probe => {
                 if snap.discovery_disabled() { return Err(DatagramError::DiscoveryDisabled); }
-                let limits = self.datagram_limits(snap, path, send, flow.bounds)?;
+                let bounds = flow.bounds_for(snap, ipv4, Some(flow_label), now);
+                let limits = self.datagram_limits(snap, path, send, bounds, Some(flow_label))?;
                 if payload.len() > limits.max_payload { return Err(DatagramError::TooBig { max_payload: limits.max_payload }); }
                 if let Some(s) = limits.probe.suppressed && complete as u32 >= s.size && now < s.until {
                     return Err(DatagramError::RetrySuppressed { size: s.size, until: s.until });
@@ -512,7 +900,8 @@ impl Host {
                 None
             }
             UdpSendMode::Fragment => {
-                let limits = self.datagram_limits(snap, path, send, flow.bounds)?;
+                let bounds = flow.bounds_for(snap, ipv4, Some(flow_label), now);
+                let limits = self.datagram_limits(snap, path, send, bounds, Some(flow_label))?;
                 if limits.fragments(payload.len()) { Some(limits.effective_size as usize) }
                 else if payload.len() <= limits.effective_payload || payload.len() <= path.max_payload { None }
                 else if complete > limits.guarantee as usize { return Err(DatagramError::PeerLimit { max_payload: limits.max_payload, guarantee: limits.guarantee }); }
@@ -520,6 +909,11 @@ impl Host {
             }
         };
         let (dscp, hop_limit, sp, dp) = (flow.options.dscp, flow.options.hop_limit, flow.local.port(), remote.port());
+        if !ipv4 && flow.remote.is_none() && flow.cached_remote != Some(remote) {
+            let rec = self.udp.slots[id.slot].flow.as_mut().unwrap();
+            rec.cached_remote = Some(remote);
+            rec.flow_label = flow_label;
+        }
         match fragment_size {
             None => {
                 let pkt = packet.get_mut(..complete).ok_or(Error::Capacity)?;
@@ -527,7 +921,7 @@ impl Host {
                 let enc = if ipv4 {
                     ntcp_ip::encode_udp(pkt, ntcp_ip::Header { ip, hop_limit, dscp, ecn: 0, ipv4_options: Default::default() }, sp, dp, payload.len(), 0)
                 } else {
-                    ntcp_ip6::encode_udp_routed(pkt, ntcp_ip6::Header { ip, hop_limit, dscp, ecn: 0 }, self.header_plan(snap.key())?.segments, sp, dp, payload.len())
+                    ntcp_ip6::encode_udp_routed(pkt, ntcp_ip6::Header { ip, hop_limit, dscp, ecn: 0, flow_label }, self.header_plan(snap.key())?.segments, sp, dp, payload.len())
                 };
                 if enc.map_err(Error::Codec)? != complete { return Err(Error::Obsolete.into()); }
             }
@@ -552,12 +946,12 @@ impl Host {
                 header_len: piece.header_len as u32, packet_len: piece.packet_len as u32, protocol: ntcp_ip::PROTOCOL_UDP, transport,
             })
         };
-        let plan = Plan { ip, protocol: ntcp_ip::PROTOCOL_UDP, dscp, hop_limit, data_len, fragment_size, snapshot: snap, client: Some(prepared.client), options: None };
+        let plan = Plan { ip, protocol: ntcp_ip::PROTOCOL_UDP, dscp, hop_limit, flow_label, data_len, fragment_size, snapshot: snap, client: Some(prepared.client), options: None };
         let mut report = self.transmit(now, plan, packet, evidence, Some(owner), Some(ep), submit)?;
         if send.mode == UdpSendMode::Probe {
             let budget = snap.ip_packet_budget().map_err(Error::from)? as usize;
             let definite = report.submitted == 1;
-            let receipt = receipt.filter(|_| definite).map(|idx| self.issue_receipt(id, idx, snap, complete as u32, now));
+            let receipt = receipt.filter(|_| definite).map(|idx| self.issue_receipt(id, idx, snap, flow_label, complete as u32, now));
             report.probe = Some(ProbeRecord {
                 definite, flow_generation: id.generation, path: snap.path(), version: snap.version(),
                 negative_revision: snap.negative_revision(), size: complete as u32,
@@ -565,6 +959,25 @@ impl Host {
             });
         }
         Ok(report)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn udp_debug_bounds_table(
+        &self,
+        id: UdpFlowId,
+    ) -> (
+        Vec<(u32, u64, u64, UdpProbeBounds)>,
+        Vec<(u32, ntcp_path::PathId, RetrySuppression)>,
+    ) {
+        let Ok(flow) = self.udp.flow(id) else {
+            return (Vec::new(), Vec::new());
+        };
+        let entries = flow.bounds[..flow.bounds_len as usize]
+            .iter()
+            .map(|e| (e.flow_label, e.negative_revision, e.discovery_revision, e.bounds))
+            .collect();
+        let overflow = flow.suppressed_overflow.into_iter().flatten().collect();
+        (entries, overflow)
     }
 }
 

@@ -15,7 +15,7 @@ fn tx(v6: bool, len: usize) -> Transmit {
             source: if v6 { "2001:db8::1" } else { "192.0.2.1" }.parse().unwrap(),
             destination: if v6 { "2001:db8::2" } else { "192.0.2.2" }.parse().unwrap(),
         },
-        len, hop_limit: 64, dscp: 37, ecn: 3, ipv4_options: OutgoingIpv4Options::default(), mark: 0,
+        len, hop_limit: 64, dscp: 37, ecn: 3, flow_label: 0, ipv4_options: OutgoingIpv4Options::default(), mark: 0,
     }
 }
 fn hdr(opts: OutgoingIpv4Options) -> Header { Header { ip: tx(false, 0).ip, hop_limit: 9, dscp: 46, ecn: 2, ipv4_options: opts } }

@@ -64,7 +64,7 @@ fn opaque_options_on_non_tcp_packets_and_malformed_frame_lengths() {
     let tx = ntcp::Transmit {
         connection: None, tx_timestamp: None,
         ip: IpMetadata { source: "192.0.2.1".parse().unwrap(), destination: "192.0.2.2".parse().unwrap() },
-        len: 20, hop_limit: 64, dscp: 0, ecn: 0, ipv4_options: OutgoingIpv4Options::default(), mark: 0,
+        len: 20, hop_limit: 64, dscp: 0, ecn: 0, flow_label: 0, ipv4_options: OutgoingIpv4Options::default(), mark: 0,
     };
     encode(&mut frame, tx, 0).unwrap();
     seal_with_options(&mut frame, &[30, 2, 158, 3, 0, 1, 0, 255]);

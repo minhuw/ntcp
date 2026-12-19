@@ -20,3 +20,6 @@ ntcp-icmp = { path = "../ntcp-icmp", version = "0.0.1" }
 ntcp-ethernet = { path = "../ntcp-ethernet", version = "0.0.1" }
 ntcp-arp = { path = "../ntcp-arp", version = "0.0.1" }
 siphasher = { version = "1", default-features = false }
+
+[dev-dependencies]
+stateright = "0.31"

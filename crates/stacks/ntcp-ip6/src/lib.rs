@@ -8,6 +8,7 @@ pub use ntcp_ip_common::ipv6::{
 };
 pub use ntcp_ip_common::{Error, PROTOCOL_TCP, PROTOCOL_UDP, UDP_HEADER};
 pub const IPV6_HEADER: usize = 40;
+pub const MAX_FLOW_LABEL: u32 = 0x000F_FFFF;
 const MAX_SEGMENTS: usize = 126;
 const NEXT_HEADER_FRAGMENT: u8 = 44;
 
@@ -152,6 +153,8 @@ pub fn encode_udp(packet: &mut [u8], header: Header, source_port: u16, destinati
 }
 
 pub fn encode_udp_routed(packet: &mut [u8], header: Header, segments: &[Ipv6Addr], source_port: u16, destination_port: u16, payload_len: usize) -> Result<usize, Error> {
+    if !header.ip.source.is_ipv6() || !header.ip.destination.is_ipv6() { return Err(Error::Version); }
+    if header.dscp > 63 || header.ecn > 3 || header.flow_label > MAX_FLOW_LABEL { return Err(Error::Invalid); }
     let len = ntcp_ip_common::encode_udp(header.ip.source, header.ip.destination, source_port, destination_port, packet.get_mut(header_len(segments)?..).ok_or(Error::Length)?, payload_len)?;
     encode_routed(packet, header, segments, PROTOCOL_UDP, len)
 }
@@ -160,7 +163,7 @@ fn encode_tcp(packet: &mut [u8], transmit: ntcp::Transmit, segments: &[Ipv6Addr]
     if !transmit.ip.source.is_ipv6() || !transmit.ip.destination.is_ipv6() { return Err(Error::Version); }
     transmit.len.checked_add(IPV6_HEADER).ok_or(Error::Length)?;
     if transmit.len == 0 || !transmit.ipv4_options.is_empty() { return Err(Error::Invalid); }
-    let header = Header { ip: transmit.ip, hop_limit: transmit.hop_limit, dscp: transmit.dscp, ecn: transmit.ecn };
+    let header = Header { ip: transmit.ip, hop_limit: transmit.hop_limit, dscp: transmit.dscp, ecn: transmit.ecn, flow_label: transmit.flow_label };
     encode_unfragmentable(packet, header, segments, PROTOCOL_TCP, transmit.len, present)
 }
 
@@ -197,11 +200,19 @@ fn encode_present(packet: &mut [u8], params: Header, next_header: u8, len: usize
         || present.checked_add(IPV6_HEADER).is_none_or(|n| n > packet.len())
         || params.dscp > 63
         || params.ecn > 3
+        || params.flow_label > MAX_FLOW_LABEL
     {
         return Err(Error::Invalid);
     }
-    let (header, class) = (&mut packet[..IPV6_HEADER], (params.dscp << 2) | params.ecn);
-    (header[0], header[1], header[2], header[3], header[6], header[7]) = (0x60 | (class >> 4), class << 4, 0, 0, next_header, params.hop_limit);
+    let (header, class, fl) = (&mut packet[..IPV6_HEADER], (params.dscp << 2) | params.ecn, params.flow_label);
+    (header[0], header[1], header[2], header[3], header[6], header[7]) = (
+        0x60 | (class >> 4),
+        (class << 4) | (((fl >> 16) as u8) & 0x0f),
+        (fl >> 8) as u8,
+        fl as u8,
+        next_header,
+        params.hop_limit,
+    );
     header[4..6].copy_from_slice(&(len as u16).to_be_bytes());
     header[8..24].copy_from_slice(&source.octets());
     header[24..40].copy_from_slice(&destination.octets());
@@ -286,7 +297,7 @@ impl<'a> Fragmenter<'a> {
     pub fn routed(header: Header, segments: &'a [Ipv6Addr], next_header: u8, identification: u32, data_len: usize) -> Result<Self, Error> {
         if !header.ip.source.is_ipv6() || !header.ip.destination.is_ipv6() { return Err(Error::Version); }
         upper_layer(next_header).map_err(|_| Error::Invalid)?;
-        if header.dscp > 63 || header.ecn > 3 { return Err(Error::Invalid); }
+        if header.dscp > 63 || header.ecn > 3 || header.flow_label > MAX_FLOW_LABEL { return Err(Error::Invalid); }
         let srh = header_len(segments)? - IPV6_HEADER;
         data_len.checked_add(srh).filter(|&n| n <= usize::from(u16::MAX)).ok_or(Error::Length)?;
         Ok(Self { header, segments, next_header, identification, data_len: u16::try_from(data_len).map_err(|_| Error::Length)? })
@@ -294,11 +305,24 @@ impl<'a> Fragmenter<'a> {
 
     pub fn header_len(&self) -> usize { header_len(self.segments).unwrap_or(IPV6_HEADER) + FRAGMENT_HEADER }
 
+    /// Return the payload length for the fragment at `offset` under `packet_limit`.
+    ///
+    /// Rejects non-fragmenting first calls (`offset == 0` where all remaining data fits in one
+    /// packet) with `Error::Invalid` to match [`Self::encode`], and enforces the minimum
+    /// upper-layer header length in the first fragment (`Error::Length`). For TCP with
+    /// variable-length options (>20B), [`Self::encode`] validates the actual TCP header length
+    /// from `data`.
     pub fn fragment_len(&self, offset: usize, packet_limit: usize) -> Result<usize, Error> {
         let rem = usize::from(self.data_len).checked_sub(offset).filter(|n| *n != 0 && offset.is_multiple_of(8)).ok_or(Error::Invalid)?;
         let room = packet_limit.checked_sub(self.header_len()).ok_or(Error::Length)?;
-        if rem <= room { return Ok(rem); }
-        match room & !7 { 0 => Err(Error::Length), len => Ok(len) }
+        if rem <= room {
+            return if offset == 0 { Err(Error::Invalid) } else { Ok(rem) };
+        }
+        let len = room & !7;
+        if len == 0 || (offset == 0 && len < min_upper_header_len(self.next_header)) {
+            return Err(Error::Length);
+        }
+        Ok(len)
     }
 
     pub fn encode(&self, packet: &mut [u8], offset: usize, data: &[u8]) -> Result<usize, Error> {
@@ -307,6 +331,12 @@ impl<'a> Fragmenter<'a> {
         let more = end < total;
         if data.is_empty() || end > total || !offset.is_multiple_of(8) || (more && !data.len().is_multiple_of(8)) || (offset == 0 && !more) {
             return Err(Error::Invalid);
+        }
+        if offset == 0 {
+            let upper_header = first_fragment_upper_header_len(self.next_header, data)?;
+            if data.len() < upper_header {
+                return Err(Error::Length);
+            }
         }
         let header = self.header_len();
         let len = header + data.len();
@@ -321,6 +351,28 @@ impl<'a> Fragmenter<'a> {
     }
 }
 
+fn min_upper_header_len(next_header: u8) -> usize {
+    match next_header {
+        PROTOCOL_TCP => 20,
+        PROTOCOL_UDP | 58 => 8,
+        _ => 0,
+    }
+}
+
+fn first_fragment_upper_header_len(next_header: u8, data: &[u8]) -> Result<usize, Error> {
+    match next_header {
+        PROTOCOL_TCP => {
+            let words = usize::from(*data.get(12).ok_or(Error::Length)? >> 4);
+            if words < 5 {
+                return Err(Error::Invalid);
+            }
+            Ok(words * 4)
+        }
+        PROTOCOL_UDP | 58 => Ok(8),
+        _ => Ok(0),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -332,10 +384,10 @@ mod tests {
         assert_eq!(TypeId::of::<Header>(), TypeId::of::<ntcp::IpHeader>());
         let (src, dst) = (Ipv6Addr::new(0x2001, 0xdb8, 1, 2, 3, 4, 5, 6), Ipv6Addr::new(0x2001, 0xdb8, 9, 0xa, 0xb, 0xc, 0xd, 0xe));
         let ip = IpMetadata { source: src.into(), destination: dst.into() };
-        let header: Header = ntcp::IpHeader { ip, hop_limit: 64, dscp: 18, ecn: 2 };
+        let header: Header = ntcp::IpHeader { ip, hop_limit: 64, dscp: 18, ecn: 2, flow_label: 0 };
         for (dscp, ecn, hop_limit, tcp_len) in [(0u8, 0u8, 0u8, 20usize), (0, 0, 64, 20), (46, 2, 1, 1440), (63, 3, 255, 65535)] {
             let mut h = [0x55u8; 44];
-            let w = write_plain_tcp_header(&mut h, Header { ip, hop_limit, dscp, ecn }, tcp_len).unwrap();
+            let w = write_plain_tcp_header(&mut h, Header { ip, hop_limit, dscp, ecn, flow_label: 0 }, tcp_len).unwrap();
             let class = (dscp << 2) | ecn;
             assert_eq!((w, h[0], h[1], &h[2..4], u16::from_be_bytes([h[4], h[5]]), h[6], h[7], &h[40..]), (40, 0x60 | (class >> 4), class << 4, &[0, 0][..], tcp_len as u16, 6, hop_limit, &[0x55; 4][..]));
         }
@@ -367,7 +419,7 @@ mod tests {
         v4p[0] = 0x45; extra[..88].copy_from_slice(&pkt);
         for bad in [&v4p[..], &pkt[..39], &pkt[..87], &extra[..]] { assert!(PlainTcp6::parse(bad).is_none()); }
 
-        let h2 = Header { ip, hop_limit: 55, dscp: 10, ecn: 1 };
+        let h2 = Header { ip, hop_limit: 55, dscp: 10, ecn: 1, flow_label: 0 };
         for next in [PROTOCOL_TCP, PROTOCOL_UDP, 58, ntcp_ip_common::ipv6::NO_NEXT_HEADER] {
             let mut buf = [0u8; 64]; buf[40..].fill(0x5a);
             encode_datagram(&mut buf, h2, next, 24).unwrap();
@@ -459,6 +511,7 @@ mod tests {
                 hop_limit: 64,
                 dscp,
                 ecn,
+                flow_label: 0,
                 ipv4_options: Default::default(),
                 tx_timestamp: None,
                 connection: None,

@@ -15,10 +15,10 @@ fn tx(v6_flag: bool, len: usize) -> Transmit {
             source: if v6_flag { "2001:db8::1" } else { "192.0.2.1" }.parse().unwrap(),
             destination: if v6_flag { "2001:db8::2" } else { "192.0.2.2" }.parse().unwrap(),
         },
-        len, hop_limit: 64, dscp: 37, ecn: 3, ipv4_options: OutgoingIpv4Options::default(), mark: 0,
+        len, hop_limit: 64, dscp: 37, ecn: 3, flow_label: 0, ipv4_options: OutgoingIpv4Options::default(), mark: 0,
     }
 }
-fn hdr(hop_limit: u8, dscp: u8, ecn: u8) -> Header { Header { ip: tx(true, 0).ip, hop_limit, dscp, ecn } }
+fn hdr(hop_limit: u8, dscp: u8, ecn: u8) -> Header { Header { ip: tx(true, 0).ip, hop_limit, dscp, ecn, flow_label: 0 } }
 fn filled(len: usize) -> Vec<u8> { (0..len).map(|i| (i * 7 + 3) as u8).collect() }
 fn udp_payload(ip: IpMetadata, plen: usize) -> Vec<u8> {
     let mut b = vec![0; 8 + plen];
@@ -187,7 +187,7 @@ fn fragmentation_opacity_and_srh() {
 
     let (d100, mut pkt) = (udp_payload(h.ip, 100), [0; 200]);
     let f1 = Fragmenter::new(h, 17, 1, d100.len()).unwrap();
-    assert_eq!((f1.fragment_len(0, 200), f1.fragment_len(0, 55), f1.fragment_len(0, 56), f1.fragment_len(4, 100)), (Ok(108), Err(Error::Length), Ok(8), Err(Error::Invalid)));
+    assert_eq!((f1.fragment_len(0, 200), f1.fragment_len(104, 200), f1.fragment_len(0, 55), f1.fragment_len(0, 56), f1.fragment_len(4, 100)), (Err(Error::Invalid), Ok(4), Err(Error::Length), Ok(8), Err(Error::Invalid)));
     for (off, s) in [(0, &d100[..]), (0, &d100[..0]), (0, &d100[..12]), (4, &d100[4..12]), (104, &d100[96..104])] { assert_eq!(f1.encode(&mut pkt, off, s), Err(Error::Invalid)); }
     assert_eq!(f1.encode(&mut pkt[..55], 0, &d100[..8]), Err(Error::Length));
     assert_eq!(f1.encode(&mut pkt, 104, &d100[104..]), Ok(52));
@@ -200,7 +200,7 @@ fn fragmentation_opacity_and_srh() {
 
     // Segment Routing Header
     let (src, fin) = (v6("2001:db8:1::1"), v6("2001:db8:d::9"));
-    let sr_hdr = Header { ip: IpMetadata { source: src.into(), destination: fin.into() }, hop_limit: 64, dscp: 10, ecn: 0 };
+    let sr_hdr = Header { ip: IpMetadata { source: src.into(), destination: fin.into() }, hop_limit: 64, dscp: 10, ecn: 0, flow_label: 0 };
     let segs = [v6("2001:db8:5::1"), v6("2001:db8:6::1"), v6("2001:db8:7::1")];
     let exp_srh = |next: u8| {
         let mut s = vec![next, 8, 4, 3, 3, 0, 0, 0];
@@ -239,7 +239,7 @@ fn fragmentation_opacity_and_srh() {
 
     let mut tcp = [0u8; 60];
     let tlen = ntcp::wire::encode(sr_hdr.ip, ntcp::wire::Header { source_port: 1000, destination_port: 80, sequence: 7, acknowledgment: 9, flags: ntcp::wire::ACK, window: 512, urgent_pointer: 0 }, &[], b"routed tcp", &mut tcp).unwrap();
-    let ttx = Transmit { connection: None, tx_timestamp: None, ip: sr_hdr.ip, len: tlen, hop_limit: 64, dscp: 10, ecn: 0, ipv4_options: Default::default(), mark: 0 };
+    let ttx = Transmit { connection: None, tx_timestamp: None, ip: sr_hdr.ip, len: tlen, hop_limit: 64, dscp: 10, ecn: 0, flow_label: 0, ipv4_options: Default::default(), mark: 0 };
     let (mut tp, mut shared, mut base, mut plain) = (vec![0; sh + tlen], vec![0; sh + 20], vec![0; 40 + tlen], vec![0; 40 + tlen]);
     tp[sh..].copy_from_slice(&tcp[..tlen]); shared[sh..].copy_from_slice(&tcp[..20]); base[40..].copy_from_slice(&tcp[..tlen]); plain[40..].copy_from_slice(&tcp[..tlen]);
     assert_eq!(ntcp_ip6::encode_tcp_routed(&mut tp, ttx, &segs, tlen), Ok(sh + tlen));
@@ -371,4 +371,216 @@ fn payload_length_zero_and_no_next_header_boundaries() {
     assert_eq!((parse(&jumbo).unwrap_err(), quote_header(&jumbo[..48]).unwrap_err()), (Error::Length, Error::Length));
     jumbo[4..6].copy_from_slice(&8u16.to_be_bytes());
     assert_eq!((parse(&jumbo[..48]).unwrap_err(), Chain::receive(&jumbo[..48]).unwrap_err(), encode(&mut b, tx(true, 0))), (Error::Options, ntcp_ip6::Fault::Option { pointer: 42, action: ntcp_ip6::OptionAction::ReportUnlessMulticast }, Err(Error::Invalid)));
+}
+
+#[test]
+fn ipv6_flow_label_encoding_bounds_fragments_srh_and_rx_ignore() {
+    let wire_fl = |b: &[u8]| (u32::from(b[1] & 0x0f) << 16) | (u32::from(b[2]) << 8) | u32::from(b[3]);
+    let (src, dst) = (v6("2001:db8:1::1"), v6("2001:db8:2::2"));
+    let ip = IpMetadata { source: src.into(), destination: dst.into() };
+    let segs = [v6("2001:db8:5::1"), v6("2001:db8:6::1")];
+    let sh = header_len(&segs).unwrap();
+
+    for (dscp, ecn) in [(0u8, 0u8), (18, 2), (46, 1), (63, 3)] {
+        let class = (dscp << 2) | ecn;
+        for fl in [0u32, 1, 0x0_0001, 0x1_2345, 0xa_bcde, 0xf_0000, ntcp_ip6::MAX_FLOW_LABEL] {
+            let h = Header { ip, hop_limit: 64, dscp, ecn, flow_label: fl };
+            let mut t = tx(true, 20);
+            (t.ip, t.dscp, t.ecn, t.flow_label) = (ip, dscp, ecn, fl);
+
+            // Plain TCP encode + write_plain_tcp_header + encode_datagram + encode_udp
+            let mut pkt = [0x5au8; 60];
+            assert_eq!(encode(&mut pkt, t), Ok(60));
+            assert_eq!((pkt[0] >> 4, (pkt[0] << 4) | (pkt[1] >> 4), wire_fl(&pkt)), (6, class, fl));
+            let p = parse(&pkt).unwrap();
+            assert_eq!((p.traffic_class, p.ip, p.hop_limit, p.protocol), (class, ip, 64, PROTOCOL_TCP));
+
+            let mut hdr_buf = [0xa5u8; 40];
+            assert_eq!(ntcp_ip6::write_plain_tcp_header(&mut hdr_buf, h, 20), Ok(40));
+            assert_eq!(&hdr_buf[..40], &pkt[..40]);
+
+            let mut dg = [0x33u8; 56];
+            assert_eq!(encode_datagram(&mut dg, h, 58, 16), Ok(56));
+            assert_eq!((wire_fl(&dg), parse(&dg).unwrap().traffic_class), (fl, class));
+
+            let mut upkt = [0u8; 64];
+            assert_eq!(encode_udp(&mut upkt, h, 4000, 53, 16), Ok(64));
+            assert_eq!((wire_fl(&upkt), parse(&upkt).unwrap().traffic_class), (fl, class));
+
+            // SRH-routed TCP & datagram preserve flow label
+            let mut rtcp = vec![0x5au8; sh + 20];
+            assert_eq!(ntcp_ip6::encode_tcp_routed(&mut rtcp, t, &segs, 20), Ok(sh + 20));
+            assert_eq!((wire_fl(&rtcp), (rtcp[0] << 4) | (rtcp[1] >> 4)), (fl, class));
+
+            let mut rdg = vec![0x33u8; sh + 16];
+            assert_eq!(encode_routed(&mut rdg, h, &segs, 58, 16), Ok(sh + 16));
+            assert_eq!((wire_fl(&rdg), (rdg[0] << 4) | (rdg[1] >> 4)), (fl, class));
+
+            // Plain & SRH fragments all carry identical 20-bit flow label
+            let data = udp_payload(ip, 128);
+            for use_srh in [false, true] {
+                let s = if use_srh { &segs[..] } else { &[] };
+                let f = Fragmenter::routed(h, s, PROTOCOL_UDP, 0x1357_9bdf, data.len()).unwrap();
+                let limit = f.header_len() + 48;
+                let frags = fragment_and_reassemble(&f, &data, limit, |_, _, _, fp| {
+                    assert_eq!((wire_fl(fp), (fp[0] << 4) | (fp[1] >> 4)), (fl, class));
+                });
+                assert!(frags.len() >= 3);
+            }
+
+            // RX parsers ignore arbitrary peer flow label bits
+            for rx_fl in [0u32, 0x5_4321, ntcp_ip6::MAX_FLOW_LABEL] {
+                let mut rx = pkt;
+                rx[1] = (rx[1] & 0xf0) | ((rx_fl >> 16) as u8 & 0x0f);
+                rx[2] = (rx_fl >> 8) as u8;
+                rx[3] = rx_fl as u8;
+                let parsed = parse(&rx).unwrap();
+                let plain = ntcp_ip6::PlainTcp6::parse(&rx).unwrap();
+                assert_eq!((parsed.traffic_class, parsed.ip, parsed.payload), (class, ip, &pkt[40..]));
+                assert_eq!((plain.traffic_class(), plain.ip(), plain.payload()), (class, ip, &pkt[40..]));
+            }
+        }
+    }
+
+    // Values > 0x000F_FFFF are rejected everywhere without mutating output buffers.
+    for bad_fl in [0x0010_0000u32, 0x001f_ffff, u32::MAX] {
+        let bad_h = Header { ip, hop_limit: 64, dscp: 10, ecn: 1, flow_label: bad_fl };
+        let mut bad_t = tx(true, 20);
+        (bad_t.ip, bad_t.flow_label) = (ip, bad_fl);
+        let mut buf = [0xeeu8; 256];
+        let before = buf;
+        assert_eq!(encode(&mut buf, bad_t), Err(Error::Invalid));
+        assert_eq!(ntcp_ip6::write_plain_tcp_header(&mut buf, bad_h, 20), Err(Error::Invalid));
+        assert_eq!(encode_datagram(&mut buf, bad_h, 58, 16), Err(Error::Invalid));
+        assert_eq!(encode_udp(&mut buf, bad_h, 4000, 53, 16), Err(Error::Invalid));
+        assert_eq!(encode_routed(&mut buf, bad_h, &segs, 58, 16), Err(Error::Invalid));
+        assert_eq!(ntcp_ip6::encode_tcp_routed(&mut buf, bad_t, &segs, 20), Err(Error::Invalid));
+        assert_eq!(Fragmenter::new(bad_h, PROTOCOL_UDP, 1, 100).unwrap_err(), Error::Invalid);
+        assert_eq!(Fragmenter::routed(bad_h, &segs, PROTOCOL_UDP, 1, 100).unwrap_err(), Error::Invalid);
+        assert_eq!(buf, before);
+    }
+}
+
+#[test]
+fn rfc7112_tcp_fragmentation_keeps_full_tcp_header_in_first_fragment() {
+    let (src, dst) = (v6("2001:db8:1::1"), v6("2001:db8:2::2"));
+    let segs = [v6("2001:db8:5::1"), v6("2001:db8:6::1")];
+    let ip = IpMetadata { source: src.into(), destination: dst.into() };
+    let h = Header { ip, hop_limit: 64, dscp: 12, ecn: 2, flow_label: 0x1_2345 };
+
+    // Build real TCP segments with 20B (no options), 32B (12B options), and 60B (max 40B options) headers.
+    let opts_12 = [1u8, 1, 8, 10, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+    let mut opts_40 = [1u8; 40];
+    opts_40[..12].copy_from_slice(&opts_12);
+    let payload = filled(1500);
+
+    for (opts, expected_tcp_hdr) in [(&[][..], 20usize), (&opts_12[..], 32), (&opts_40[..], 60)] {
+        let mut tcp = vec![0u8; expected_tcp_hdr + payload.len()];
+        let tlen = ntcp::wire::encode(
+            ip,
+            ntcp::wire::Header {
+                source_port: 44321,
+                destination_port: 443,
+                sequence: 0x1020_3040,
+                acknowledgment: 0x5060_7080,
+                flags: ntcp::wire::ACK | ntcp::wire::PSH,
+                window: 32768,
+                urgent_pointer: 0,
+            },
+            opts,
+            &payload,
+            &mut tcp,
+        )
+        .unwrap();
+        tcp.truncate(tlen);
+        assert_eq!(usize::from(tcp[12] >> 4) * 4, expected_tcp_hdr);
+
+        for use_srh in [false, true] {
+            let s = if use_srh { &segs[..] } else { &[] };
+            let f = Fragmenter::routed(h, s, PROTOCOL_TCP, 0xdead_beef, tcp.len()).unwrap();
+            let hl = f.header_len();
+
+            // (a) Normal MTU (1280) and tight valid MTU put the entire unfragmentable header chain
+            // plus the complete TCP header (including options) in fragment 1.
+            let tight_first_data = expected_tcp_hdr.next_multiple_of(8);
+            for limit in [1280usize, hl + tight_first_data] {
+                let mut frags = Vec::new();
+                let mut reassembled = Vec::new();
+                let mut off = 0;
+                while off < tcp.len() {
+                    let len = f.fragment_len(off, limit).unwrap();
+                    let mut p = vec![0xee; limit];
+                    let n = f.encode(&mut p, off, &tcp[off..off + len]).unwrap();
+                    p.truncate(n);
+                    let quoted = Chain::quote(&p).unwrap();
+                    assert_eq!(quoted.final_destination(), Some(dst));
+                    assert_eq!(quoted.fragment().unwrap().fragment_offset as usize, off);
+                    let mut arrived = p.clone();
+                    if use_srh {
+                        arrived[43] = 0;
+                        arrived[24..40].copy_from_slice(&dst.octets());
+                    }
+                    let parsed = parse_fragment(&arrived).unwrap();
+                    let fr = parsed.fragment.unwrap();
+                    assert_eq!(fr.next_header, PROTOCOL_TCP);
+                    if off == 0 {
+                        assert!(fr.more_fragments);
+                        assert!(parsed.payload.len() >= expected_tcp_hdr);
+                        assert_eq!(usize::from(parsed.payload[12] >> 4) * 4, expected_tcp_hdr);
+                        assert_eq!(&parsed.payload[..expected_tcp_hdr], &tcp[..expected_tcp_hdr]);
+                    }
+                    reassembled.extend_from_slice(parsed.payload);
+                    frags.push(p);
+                    off += len;
+                }
+                assert!(frags.len() >= 2);
+                assert_eq!(reassembled, tcp);
+                let parsed_tcp = ntcp::wire::parse(ip, &reassembled).unwrap();
+                assert_eq!(parsed_tcp.payload, payload.as_slice());
+            }
+
+            // (b) Tiny MTU that would split the base 20B TCP header is rejected by fragment_len,
+            // while non-initial fragments still allow 8-byte chunks.
+            for tiny in [hl, hl + 7, hl + 8, hl + 16, hl + 23] {
+                assert_eq!(f.fragment_len(0, tiny), Err(Error::Length));
+            }
+            assert_eq!(f.fragment_len(0, hl + 24), Ok(24));
+            assert_eq!(f.fragment_len(24, hl + 8), Ok(8));
+
+            // (c) Any first fragment shorter than the actual TCP header (including options) is rejected
+            // by encode without mutating the output buffer.
+            let mut pkt = vec![0xa5u8; hl + 64];
+            let untouched = pkt.clone();
+            let mut cut = 8;
+            while cut < expected_tcp_hdr {
+                assert_eq!(f.encode(&mut pkt, 0, &tcp[..cut]), Err(Error::Length));
+                assert_eq!(pkt, untouched);
+                cut += 8;
+            }
+        }
+    }
+
+    // Malformed TCP data offset (< 5) in first fragment is rejected as Invalid.
+    let mut bad_tcp = vec![0u8; 64];
+    bad_tcp[12] = 4 << 4;
+    let f_bad = Fragmenter::new(h, PROTOCOL_TCP, 7, bad_tcp.len()).unwrap();
+    let mut out = [0xa5u8; 128];
+    assert_eq!(f_bad.encode(&mut out, 0, &bad_tcp[..24]), Err(Error::Invalid));
+    assert_eq!(out, [0xa5u8; 128]);
+}
+
+#[test]
+fn fragment_len_rejects_non_fragmenting_first_fragment() {
+    let h = hdr(64, 0, 0);
+    let f_short = Fragmenter::new(h, PROTOCOL_UDP, 1, 4).unwrap();
+    let hl = f_short.header_len();
+    assert_eq!(f_short.fragment_len(0, hl + 4), Err(Error::Invalid));
+    assert_eq!(f_short.fragment_len(0, hl + 128), Err(Error::Invalid));
+
+    // A non-zero offset whose remainder fits in `room` is a valid final fragment.
+    let f_multi = Fragmenter::new(h, PROTOCOL_UDP, 2, 16).unwrap();
+    assert_eq!(f_multi.fragment_len(0, hl + 16), Err(Error::Invalid));
+    assert_eq!(f_multi.fragment_len(0, hl + 8), Ok(8));
+    assert_eq!(f_multi.fragment_len(8, hl + 8), Ok(8));
+    assert_eq!(f_multi.fragment_len(8, hl + 64), Ok(8));
 }

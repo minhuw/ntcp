@@ -563,7 +563,7 @@ mod tests {
     fn sample_tx(len: usize) -> ntcp::Transmit {
         ntcp::Transmit {
             ip: IpMetadata { source: Ipv4Addr::new(192, 0, 2, 30).into(), destination: Ipv4Addr::new(198, 51, 100, 71).into() },
-            hop_limit: 64, dscp: 0, ecn: 0, ipv4_options: Default::default(), tx_timestamp: None, connection: None, len, mark: 0,
+            hop_limit: 64, dscp: 0, ecn: 0, flow_label: 0, ipv4_options: Default::default(), tx_timestamp: None, connection: None, len, mark: 0,
         }
     }
 
@@ -598,16 +598,16 @@ mod tests {
         let (seed, ip) = (((sum & 0xffff) + (sum >> 16)) as u16, IpMetadata { source: src.into(), destination: dst.into() });
         for (dscp, ecn, hop_limit, tcp_len) in [(0u8, 0u8, 64u8, 20usize), (46, 2, 1, 1480), (63, 3, 255, 65515)] {
             let mut h = [0x55u8; 24];
-            let w = write_connected_header_fields(&mut h, ntcp::IpHeader { ip, hop_limit, dscp, ecn }, tcp_len, seed).unwrap();
+            let w = write_connected_header_fields(&mut h, ntcp::IpHeader { ip, hop_limit, dscp, ecn, flow_label: 0 }, tcp_len, seed).unwrap();
             assert_eq!((w, h[0], h[1], u16::from_be_bytes([h[2], h[3]]), &h[4..10], &h[12..20], checksum(&h[..20]), &h[20..]), (20, 0x45, (dscp << 2) | ecn, (20 + tcp_len) as u16, &[0, 0, 0x40, 0, hop_limit, 6][..], &[192, 0, 2, 30, 198, 51, 100, 71][..], 0, &[0x55; 4][..]));
         }
         let mut h = [0u8; 20];
-        let v6 = ntcp::IpHeader { ip: IpMetadata { source: core::net::Ipv6Addr::LOCALHOST.into(), destination: core::net::Ipv6Addr::LOCALHOST.into() }, hop_limit: 64, dscp: 0, ecn: 0 };
+        let v6 = ntcp::IpHeader { ip: IpMetadata { source: core::net::Ipv6Addr::LOCALHOST.into(), destination: core::net::Ipv6Addr::LOCALHOST.into() }, hop_limit: 64, dscp: 0, ecn: 0, flow_label: 0 };
         assert_eq!(write_connected_header_fields(&mut h, v6, 20, 0), Err(Error::Version));
-        for bad in [ntcp::IpHeader { ip, hop_limit: 0, dscp: 0, ecn: 0 }, ntcp::IpHeader { ip, hop_limit: 64, dscp: 64, ecn: 0 }, ntcp::IpHeader { ip, hop_limit: 64, dscp: 0, ecn: 4 }] {
+        for bad in [ntcp::IpHeader { ip, hop_limit: 0, dscp: 0, ecn: 0, flow_label: 0 }, ntcp::IpHeader { ip, hop_limit: 64, dscp: 64, ecn: 0, flow_label: 0 }, ntcp::IpHeader { ip, hop_limit: 64, dscp: 0, ecn: 4, flow_label: 0 }] {
             assert_eq!(write_connected_header_fields(&mut h, bad, 20, seed), Err(Error::Invalid));
         }
-        let good = ntcp::IpHeader { ip, hop_limit: 64, dscp: 0, ecn: 0 };
+        let good = ntcp::IpHeader { ip, hop_limit: 64, dscp: 0, ecn: 0, flow_label: 0 };
         assert_eq!(write_connected_header_fields(&mut h, good, 65516, seed), Err(Error::Length));
         assert_eq!(write_connected_header_fields(&mut h, good, usize::MAX, seed), Err(Error::Length));
         assert_eq!(write_connected_header_fields(&mut [0u8; 19], good, 20, seed), Err(Error::Length));
@@ -754,6 +754,7 @@ mod tests {
                 hop_limit: 64,
                 dscp,
                 ecn,
+                flow_label: 0,
                 ipv4_options: Default::default(),
                 tx_timestamp: None,
                 connection: None,

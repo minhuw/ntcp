@@ -180,11 +180,11 @@ fn sequence_wrap_ledger_isolation_and_datagram_summary_blinding() {
 
 #[test]
 fn groups_and_gso_header_validation_and_encapsulation() {
-    let v4_hdr = ntcp::IpHeader { ip: ip_meta("192.0.2.1".parse().unwrap(), "198.51.100.2".parse().unwrap()), hop_limit: 64, dscp: 18, ecn: 0 };
+    let v4_hdr = ntcp::IpHeader { ip: ip_meta("192.0.2.1".parse().unwrap(), "198.51.100.2".parse().unwrap()), hop_limit: 64, dscp: 18, ecn: 0, flow_label: 0 };
     let mut buf = [0xaa; 40];
     assert_eq!((write_tcp_gso_ip_header(&mut buf[..20], v4_hdr, 3000), buf[0], buf[1], u16::from_be_bytes([buf[2], buf[3]])), (Ok(20), 0x45, 72, 3020));
     assert!(write_tcp_gso_ip_header(&mut buf[..19], v4_hdr, 3000).is_err() && write_tcp_gso_ip_header(&mut buf[..20], v4_hdr, 0).is_err() && write_tcp_gso_ip_header(&mut buf[..20], ntcp::IpHeader { hop_limit: 0, ..v4_hdr }, 100).is_err());
-    let v6_hdr = ntcp::IpHeader { ip: ip_meta("2001:db8::1".parse().unwrap(), "2001:db8::2".parse().unwrap()), hop_limit: 0, dscp: 18, ecn: 0 };
+    let v6_hdr = ntcp::IpHeader { ip: ip_meta("2001:db8::1".parse().unwrap(), "2001:db8::2".parse().unwrap()), hop_limit: 0, dscp: 18, ecn: 0, flow_label: 0x1_2345 };
     assert_eq!((write_tcp_gso_ip_header(&mut buf[..40], v6_hdr, 3000), buf[7]), (Ok(40), 0));
 
     for v6 in [false, true] {
@@ -225,7 +225,7 @@ fn groups_and_gso_header_validation_and_encapsulation() {
         let (mut a, _b, id, _, now) = pair_with(managed_configured(local, 1052, cfg.clone(), true, None), managed(remote, 1053, cfg.clone()), &cfg, 0, local, remote);
         a.0.refresh(&mut a.1, id).unwrap();
         let (ip_len, mut pfx) = (if v6 { 40 } else { 20 }, vec![0u8; 14 + if v6 { 40 } else { 20 }]);
-        let desc = TcpGsoDescriptor { owner: id, header: ntcp::IpHeader { ip: ip_meta(local.ip(), remote.ip()), hop_limit: 64, dscp: 0, ecn: 0 }, aggregate_tcp_len: 32 + 4 * 1400, tcp_header_len: 32, segment_payload_len: 1400 };
+        let desc = TcpGsoDescriptor { owner: id, header: ntcp::IpHeader { ip: ip_meta(local.ip(), remote.ip()), hop_limit: 64, dscp: 0, ecn: 0, flow_label: 0 }, aggregate_tcp_len: 32 + 4 * 1400, tcp_header_len: 32, segment_payload_len: 1400 };
         let g = a.0.encapsulate_connected_tcp_gso(now + 1, desc, &mut pfx, 14, false, |_| true, |_| None).unwrap();
         assert!(g.ip_header_len == ip_len && g.segment_ip_len as usize == ip_len + 1432 && g.receipt.dont_fragment && (v6 || &pfx[24..26] == &[0, 0]));
         assert!(a.0.encapsulate_connected_tcp_gso(now + 2, TcpGsoDescriptor { segment_payload_len: 1480, ..desc }, &mut pfx, 14, false, |_| true, |_| None).is_none());
@@ -235,4 +235,66 @@ fn groups_and_gso_header_validation_and_encapsulation() {
             assert!(a.0.encapsulate_connected_tcp_gso(now + 3, desc, &mut pfx, 14, false, |_| true, |_| None).is_none());
         }
     }
+}
+
+#[test]
+fn ipv6_managed_tcp_fresh_and_gso_carry_constant_flow_label() {
+    let wire_fl = |ip: &[u8]| (u32::from(ip[1] & 0x0f) << 16) | (u32::from(ip[2]) << 8) | u32::from(ip[3]);
+    let (cfg, (local, remote)) = (gso_cfg(4), addresses(true));
+    let (mut a, _b, id, _child, now) = pair_with(
+        managed_configured(local, 1060, cfg.clone(), true, None),
+        managed(remote, 1061, cfg.clone()),
+        &cfg,
+        0,
+        local,
+        remote,
+    );
+    a.0.refresh(&mut a.1, id).unwrap();
+
+    // 1) Host::submit_fresh_tcp path via ConnectedIpHeader::fields()
+    a.1.write(id, &[0x42u8; 512]).unwrap();
+    let mut buf = [0u8; 2048];
+    let mut fresh_fl = None;
+    let res = a.1.offer_fresh_transmit(now + 10, id, &mut buf, 14 + 40, false, |fresh| {
+        let fl = fresh.plain_encapsulation().unwrap().0.flow_label();
+        assert!((1..=0x000F_FFFF).contains(&fl));
+        match a.0.submit_fresh_tcp(fresh, now + 10, 14, 0, false, |pkt| {
+            let wire = wire_fl(&pkt.header[14..]);
+            assert_eq!(wire, fl);
+            fresh_fl = Some(wire);
+            BackendOutcome::Submitted
+        }) {
+            Some(FreshSubmission::Submitted(r)) => Some(r),
+            _ => None,
+        }
+    });
+    assert!(res.is_ok());
+    let fl = fresh_fl.expect("fresh IPv6 TCP packet submitted");
+
+    // 2) encode_tcp_gso_header via TransmitGroupView carries the same flow label
+    let glim = ntcp::TransmitGroupLimits { max_bytes: usize::MAX, max_segments: usize::MAX, allow_psh: false, allow_cwr: false, allow_options: true };
+    a.1.write(id, &[0x55u8; 8000]).unwrap();
+    let att = selected(&mut a.1, now + 20).unwrap().0;
+    let g = a.1.prepare_transmit_group(att, glim).unwrap().unwrap();
+    let view = a.1.transmit_group(g).unwrap();
+    assert_eq!(view.packet.flow_label, fl);
+    let mut hbuf = [0u8; 144];
+    let rlen = encode_tcp_gso_header(&mut hbuf, 14, &view).unwrap();
+    assert!(rlen >= 60 && wire_fl(&hbuf[14..]) == fl);
+
+    // 3) Host::encapsulate_connected_tcp_gso with ConnectedIpHeader fields carries the same flow label
+    let mut pfx = [0u8; 14 + 40];
+    let desc = TcpGsoDescriptor {
+        owner: id,
+        header: ntcp::IpHeader { ip: ip_meta(local.ip(), remote.ip()), hop_limit: 64, dscp: 0, ecn: 0, flow_label: fl },
+        aggregate_tcp_len: 32 + 4 * 1400,
+        tcp_header_len: 32,
+        segment_payload_len: 1400,
+    };
+    assert!(a.0.encapsulate_connected_tcp_gso(now + 21, desc, &mut pfx, 14, false, |_| true, |_| None).is_some());
+    assert_eq!(wire_fl(&pfx[14..]), fl);
+
+    // 4) Out-of-range flow_label (> 0xFFFFF) is rejected by write_tcp_gso_ip_header
+    let bad = ntcp::IpHeader { flow_label: 0x0010_0000, ..desc.header };
+    assert!(write_tcp_gso_ip_header(&mut pfx[14..], bad, 1432).is_err());
 }

@@ -4,7 +4,7 @@ mod adjunct; mod admin; mod admission; mod arp; mod black_hole_reset; mod correl
 mod destination; mod discovery; mod dispatch; mod egress_dst; mod emitter; mod extensions;
 mod fanout; mod fragment_icmp; mod frame_input; mod ingress; mod ipv4_policy; mod neighbor;
 mod probe_receipts; mod reassembly; mod receive_capability; mod redirect; mod registration;
-mod repair; mod scoped; mod segment_routes; mod source_routes; mod submission;
+mod repair; mod scoped; mod segment_routes; mod source_routes; mod stateright_udp; mod submission; mod udp;
 use super::*;
 use crate::reassembly::DESCRIPTOR;
 use core::net::SocketAddr;

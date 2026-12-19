@@ -942,6 +942,7 @@ pub struct IpHeader {
     pub hop_limit: u8,
     pub dscp: u8,
     pub ecn: u8,
+    pub flow_label: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -957,6 +958,7 @@ impl<'a> ConnectedIpHeader<'a> {
     pub fn hop_limit(self) -> u8 { self.slot.hop_limit }
     pub fn dscp(self) -> u8 { self.slot.dscp }
     pub fn ecn(self) -> u8 { self.ecn }
+    pub fn flow_label(self) -> u32 { self.slot.flow_label }
     pub fn tcp_len(self) -> usize { self.len }
     pub fn address_protocol_sum(self) -> u16 { self.slot.connection.pseudo_header().address_protocol_sum() }
     pub fn matches_route(self, route: &crate::ManagedRoute) -> bool {
@@ -974,6 +976,7 @@ pub struct Transmit {
     pub len: usize,
     pub hop_limit: u8,
     pub dscp: u8,
+    pub flow_label: u32,
     pub mark: u32,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1199,6 +1202,7 @@ pub(crate) struct Slot {
     pub(crate) connection: Box<Connection>,
     pub(crate) generation: u64,
     mark: u32,
+    flow_label: u32,
     received_traffic_class: Option<u8>,
     received_link: Option<ntcp_path::LinkId>,
     pub(crate) ipv4_options: OutgoingIpv4Options,
@@ -1426,6 +1430,7 @@ impl Slot {
             hop_limit: self.hop_limit,
             dscp: self.dscp,
             ecn: self.connection.last_output_ecn(),
+            flow_label: self.flow_label,
         }
     }
 
@@ -1450,6 +1455,7 @@ impl Slot {
             //# (SHLD-22).
             hop_limit: header.hop_limit,
             dscp: header.dscp,
+            flow_label: header.flow_label,
             mark: self.mark,
         }
     }
@@ -1572,6 +1578,7 @@ pub struct Endpoint {
     routes: Vec<(IpAddr, crate::RoutePolicy)>,
     keyed: Hmac<Sha256>,
     lookup_key: [u8; 16],
+    flow_label_nonce: u64,
     pub(crate) now: Instant,
     pub(crate) fast_path_active: usize,
     pub(crate) fast_path_egress_armed: usize,
@@ -1890,6 +1897,7 @@ impl Endpoint {
             config,
             routes: Vec::new(),
             lookup_key,
+            flow_label_nonce: 0,
             keyed: Hmac::<Sha256>::new_from_slice(&secret).expect("HMAC accepts a 32-byte key"),
             setup_loss_cache,
             now,
@@ -2107,6 +2115,34 @@ impl Endpoint {
         let mut hash = siphasher::sip::SipHasher13::new_with_key(&self.lookup_key);
         hash.write(&encoded[..len]);
         hash.finish() as usize
+    }
+
+    // RFC 6437 section 3: uniform, unpredictable non-zero 20-bit IPv6 Flow Label
+    // derived via keyed SipHash-1-3 over the 5-tuple (plus optional incarnation nonce
+    // for stateful connections so reopened tuples avoid reusing recent labels).
+    fn ipv6_flow_label(
+        &self,
+        source: core::net::Ipv6Addr,
+        destination: core::net::Ipv6Addr,
+        source_port: u16,
+        destination_port: u16,
+        incarnation: Option<u64>,
+    ) -> u32 {
+        use core::hash::Hasher;
+        let mut hash = siphasher::sip::SipHasher13::new_with_key(&self.lookup_key);
+        hash.write(b"ntcp ipv6 flow label");
+        hash.write(&source.octets());
+        hash.write(&destination.octets());
+        hash.write(&[ntcp_ip_common::PROTOCOL_TCP]);
+        hash.write(&source_port.to_be_bytes());
+        hash.write(&destination_port.to_be_bytes());
+        if let Some(nonce) = incarnation {
+            hash.write(&[1]);
+            hash.write(&nonce.to_be_bytes());
+        } else {
+            hash.write(&[0]);
+        }
+        ((hash.finish() % 0x000F_FFFF) as u32) + 1
     }
     //= https://www.rfc-editor.org/rfc/rfc9293#section-3.4.1
     //= reason=isn adds the four-microsecond clock to the tuple-and-secret HMAC below.
@@ -2885,6 +2921,19 @@ impl Endpoint {
         self.occupied.push(index);
         self.budget.open_socket();
         let fast_open_owner = connection.cold.fast_open_early.then_some(listener).flatten();
+        let flow_label = match (tuple.tuple.local, tuple.tuple.remote) {
+            (SocketAddr::V6(local), SocketAddr::V6(remote)) => {
+                self.flow_label_nonce = self.flow_label_nonce.wrapping_add(1);
+                self.ipv6_flow_label(
+                    *local.ip(),
+                    *remote.ip(),
+                    local.port(),
+                    remote.port(),
+                    Some(self.flow_label_nonce),
+                )
+            }
+            _ => 0,
+        };
         self.slots[index] = Some(Slot {
             generation: id.generation,
             fast_open_owner,
@@ -2901,6 +2950,7 @@ impl Endpoint {
             hop_limit: self.config.hop_limit,
             dscp: self.config.dscp,
             mark: 0,
+            flow_label,
             reuse_address: false,
             received_traffic_class: None,
             received_link: None,
@@ -3731,6 +3781,7 @@ impl Endpoint {
 
     fn enter_time_wait(&mut self, index: usize) -> bool {
         let slot = self.slots[index].as_ref().unwrap();
+        let flow_label = slot.flow_label;
         let Some(record) = slot.connection.time_wait_record(
             slot.hop_limit, slot.dscp, slot.mark, slot.reuse_address, slot.ipv4_options,
         ) else {
@@ -3740,7 +3791,7 @@ impl Endpoint {
         let hash = self.hash(record.tuple);
         self.reclaim(index);
         self.wheel.forward(self.now);
-        if !self.time_wait.insert(hash as u64, record, &mut self.wheel) {
+        if !self.time_wait.insert(hash as u64, record, flow_label, &mut self.wheel) {
             self.time_wait_overflows += 1;
         }
         true
@@ -9426,6 +9477,7 @@ impl Endpoint {
         reply: Option<&mut &mut dyn FnMut(IpMetadata, Option<ntcp_path::LinkId>) -> Option<u16>>,
     ) -> Result<Option<(PollTransmit, Option<ntcp_path::LinkId>)>, EndpointError> {
         let index = self.time_wait.first_output().unwrap();
+        let flow_label = self.time_wait.flow_label(index);
         let record = self.time_wait.record(index);
         let tuple = record.tuple;
         let ip = IpMetadata {
@@ -9476,6 +9528,7 @@ impl Endpoint {
                     len,
                     hop_limit,
                     dscp,
+                    flow_label,
                     mark,
                 }),
                 more_work: self.has_pending_output(),
@@ -9709,6 +9762,12 @@ impl Endpoint {
                     payload_len: 0,
                     keepalive_garbage: false,
                 };
+                let flow_label = match (ip.source, ip.destination) {
+                    (IpAddr::V6(src), IpAddr::V6(dst)) => {
+                        self.ipv6_flow_label(src, dst, header.source_port, header.destination_port, None)
+                    }
+                    _ => 0,
+                };
                 return Ok((
                     PollTransmit {
                         packet: Some(Transmit {
@@ -9720,6 +9779,7 @@ impl Endpoint {
                             len,
                             hop_limit: self.config.hop_limit,
                             dscp: self.config.dscp,
+                            flow_label,
                             mark: 0,
                         }),
                         more_work: self.has_pending_output(),

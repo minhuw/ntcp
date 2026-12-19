@@ -2228,6 +2228,153 @@ fn close_in_syn_sent_elicits_rst_on_delayed_syn_ack() {
 }
 
 #[test]
+fn ipv6_tcp_flow_label_lifecycle_time_wait_stateless_and_distinct_tuples() {
+    let valid_fl = |fl: u32| (1..=0x000F_FFFF).contains(&fl);
+    let drain_tx = |e: &mut Endpoint, now: u64| -> Vec<(Transmit, Vec<u8>)> {
+        let mut out = Vec::new();
+        while let Some(p) = poll_one(e, now) { out.push(p); }
+        out
+    };
+    let (cli, srv) = (sa("[2001:db8::1]:40000"), sa("[2001:db8::2]:8080"));
+    let cfg = cfg_with(|c| {
+        c.max_connections = 32;
+        c.connection.timestamps = true;
+        c.reuse_time_wait = true;
+    });
+    let (mut a, mut b) = (ep(cfg.clone(), 11), ep(cfg.clone(), 22));
+    let l = b.listen(srv, 16).unwrap();
+    let c = a.connect(0, cli, srv).unwrap();
+
+    // SYN -> SYN-ACK -> ACK handshake
+    let syn = drain_tx(&mut a, 0);
+    assert_eq!(syn.len(), 1);
+    let client_fl = syn[0].0.flow_label;
+    assert!(valid_fl(client_fl));
+    in_ok(&mut b, 0, syn[0].0.ip, &syn[0].1);
+
+    let synack = drain_tx(&mut b, 0);
+    assert_eq!(synack.len(), 1);
+    let server_fl = synack[0].0.flow_label;
+    assert!(valid_fl(server_fl));
+    in_ok(&mut a, 0, synack[0].0.ip, &synack[0].1);
+
+    let ack = drain_tx(&mut a, 0);
+    assert_eq!((ack.len(), ack[0].0.flow_label), (1, client_fl));
+    in_ok(&mut b, 0, ack[0].0.ip, &ack[0].1);
+    let s = b.accept(l).unwrap();
+
+    // Data, retransmission, reply, and FIN all preserve constant flow labels.
+    a.write(c, b"flow-label-payload-data").unwrap();
+    let data1 = drain_tx(&mut a, 10_000);
+    assert!(!data1.is_empty() && data1.iter().all(|(t, _)| t.flow_label == client_fl));
+    // Drop first data segment to trigger RTO retransmission; retransmit must keep client_fl.
+    a.on_timeout(2_000_000, 64).unwrap();
+    let retx = drain_tx(&mut a, 2_000_000);
+    assert!(!retx.is_empty() && retx.iter().all(|(t, _)| t.flow_label == client_fl));
+    for (t, bytes) in retx { in_ok(&mut b, 2_000_000, t.ip, &bytes); }
+
+    b.write(s, b"server-reply").unwrap();
+    let srv_out = drain_tx(&mut b, 2_000_000);
+    assert!(!srv_out.is_empty() && srv_out.iter().all(|(t, _)| t.flow_label == server_fl));
+    for (t, bytes) in srv_out { in_ok(&mut a, 2_000_000, t.ip, &bytes); }
+
+    // Active close: client enters TIME-WAIT; capture server's FIN so we can replay it in TIME-WAIT.
+    a.shutdown(c).unwrap();
+    let cli_fin = drain_tx(&mut a, 2_100_000);
+    assert!(!cli_fin.is_empty() && cli_fin.iter().all(|(t, _)| t.flow_label == client_fl));
+    for (t, bytes) in cli_fin { in_ok(&mut b, 2_100_000, t.ip, &bytes); }
+
+    b.shutdown(s).unwrap();
+    let srv_fin = drain_tx(&mut b, 2_100_000);
+    assert!(!srv_fin.is_empty() && srv_fin.iter().all(|(t, _)| t.flow_label == server_fl));
+    let saved_srv_fin = srv_fin.last().unwrap().clone();
+    for (t, bytes) in srv_fin { in_ok(&mut a, 2_100_000, t.ip, &bytes); }
+
+    // Client ACK of server's FIN keeps client_fl and enters TIME-WAIT.
+    let fin_ack = drain_tx(&mut a, 2_100_000);
+    assert!(!fin_ack.is_empty() && fin_ack.iter().all(|(t, _)| t.flow_label == client_fl));
+    assert_eq!(a.state(c), Ok(State::TimeWait));
+
+    // Release client handle -> demotes Slot into TimeWaitTable.
+    a.release(c).unwrap();
+    assert_eq!(a.time_wait_connections(), 1);
+
+    // Replay server FIN while connection lives in TimeWaitTable -> TIME-WAIT ACK keeps client_fl!
+    in_ok(&mut a, 2_200_000, saved_srv_fin.0.ip, &saved_srv_fin.1);
+    let tw_ack = drain_tx(&mut a, 2_200_000);
+    assert_eq!((tw_ack.len(), tw_ack[0].0.flow_label, tx_seg(&tw_ack[0]).header.flags & wire::ACK), (1, client_fl, wire::ACK));
+
+    // Replay a bare SYN during TIME-WAIT -> challenge ACK from TimeWaitTable also keeps client_fl!
+    let fin_hdr = tx_seg(&saved_srv_fin).header;
+    let bare_syn = enc(
+        saved_srv_fin.0.ip,
+        raw_hdr(srv.port(), cli.port(), fin_hdr.sequence, 0, wire::SYN),
+        &[],
+        &[],
+    );
+    in_ok(&mut a, 2_250_000, saved_srv_fin.0.ip, &bare_syn);
+    let tw_challenge = drain_tx(&mut a, 2_250_000);
+    assert_eq!((tw_challenge.len(), tw_challenge[0].0.flow_label, tx_seg(&tw_challenge[0]).header.flags & wire::ACK), (1, client_fl, wire::ACK));
+
+    // After TIME-WAIT expires, reopening the same 5-tuple yields a fresh non-zero flow label.
+    a.on_timeout(300_000_000, 64).unwrap();
+    assert_eq!(a.time_wait_connections(), 0);
+    let c2 = a.connect(300_000_000, cli, srv).unwrap();
+    let syn2 = drain_tx(&mut a, 300_000_000);
+    assert_eq!(syn2.len(), 1);
+    assert!(valid_fl(syn2[0].0.flow_label) && syn2[0].0.flow_label != client_fl);
+    a.abort(c2).unwrap(); a.release(c2).unwrap(); drain_tx(&mut a, 300_000_000);
+
+    // Distinct 5-tuples produce distinct non-zero 20-bit flow labels.
+    let mut labels = std::collections::HashSet::new();
+    for port in 41_000..41_016u16 {
+        let cid = a.connect(300_000_000, sa(&std::format!("[2001:db8::1]:{port}")), srv).unwrap();
+        let out = drain_tx(&mut a, 300_000_000);
+        assert_eq!(out.len(), 1);
+        assert!(valid_fl(out[0].0.flow_label));
+        labels.insert(out[0].0.flow_label);
+        a.abort(cid).unwrap(); a.release(cid).unwrap(); drain_tx(&mut a, 300_000_000);
+    }
+    assert!(labels.len() >= 15, "expected distinct flow labels across 16 5-tuples, got {}", labels.len());
+
+    // Stateless IPv6 RST replies carry deterministic non-zero 20-bit flow labels per 5-tuple.
+    let closed_ip = ip_meta(sa("[2001:db8::1]:50000"), sa("[2001:db8::2]:9"));
+    let syn_closed1 = enc(closed_ip, raw_hdr(50000, 9, 100, 0, wire::SYN), &[], &[]);
+    in_drop(&mut b, 3_000_000, closed_ip, &syn_closed1);
+    let rst1 = drain_tx(&mut b, 3_000_000);
+    in_drop(&mut b, 3_001_000, closed_ip, &syn_closed1);
+    let rst2 = drain_tx(&mut b, 3_001_000);
+    let syn_closed2 = enc(closed_ip, raw_hdr(50001, 9, 100, 0, wire::SYN), &[], &[]);
+    in_drop(&mut b, 3_002_000, closed_ip, &syn_closed2);
+    let rst3 = drain_tx(&mut b, 3_002_000);
+    assert_eq!((rst1.len(), rst2.len(), rst3.len()), (1, 1, 1));
+    assert!(valid_fl(rst1[0].0.flow_label) && rst1[0].0.flow_label == rst2[0].0.flow_label);
+    assert!(valid_fl(rst3[0].0.flow_label) && rst3[0].0.flow_label != rst1[0].0.flow_label);
+
+    // IPv4 connections, TIME-WAIT ACKs, and stateless RSTs keep flow_label == 0.
+    let (mut a4, mut b4, _, c4, s4) = est();
+    a4.write(c4, b"v4").unwrap();
+    let v4_tx = drain_tx(&mut a4, 0);
+    assert!(!v4_tx.is_empty() && v4_tx.iter().all(|(t, _)| t.flow_label == 0));
+    for (t, bytes) in v4_tx { in_ok(&mut b4, 0, t.ip, &bytes); }
+    a4.shutdown(c4).unwrap();
+    for (t, bytes) in drain_tx(&mut a4, 1000) { assert_eq!(t.flow_label, 0); in_ok(&mut b4, 1000, t.ip, &bytes); }
+    b4.shutdown(s4).unwrap();
+    let v4_fin = drain_tx(&mut b4, 1000);
+    let saved_v4_fin = v4_fin.last().unwrap().clone();
+    for (t, bytes) in v4_fin { assert_eq!(t.flow_label, 0); in_ok(&mut a4, 1000, t.ip, &bytes); }
+    for (t, _) in drain_tx(&mut a4, 1000) { assert_eq!(t.flow_label, 0); }
+    a4.release(c4).unwrap();
+    in_ok(&mut a4, 2000, saved_v4_fin.0.ip, &saved_v4_fin.1);
+    let v4_tw = drain_tx(&mut a4, 2000);
+    assert_eq!((v4_tw.len(), v4_tw[0].0.flow_label), (1, 0));
+    let v4_closed = ip_meta(sa("192.0.2.1:50000"), sa("192.0.2.2:9"));
+    in_drop(&mut b4, 3000, v4_closed, &enc(v4_closed, raw_hdr(50000, 9, 1, 0, wire::SYN), &[], &[]));
+    let v4_rst = drain_tx(&mut b4, 3000);
+    assert_eq!((v4_rst.len(), v4_rst[0].0.flow_label), (1, 0));
+}
+
+#[test]
 fn proto_mem_drop_does_not_update_received_traffic_class_or_link() {
     // 1) Unmanaged Endpoint: both in-order rcv_queue ProtoMem drop and OOO ProtoMem drop
     //    must leave received_traffic_class unchanged.

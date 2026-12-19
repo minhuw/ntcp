@@ -20,7 +20,7 @@ fn capture_gso(a: &mut Connection, sel: crate::connection::SelectedOutput, bytes
     a.with_local_tx(|c, pool| {
         let tx = crate::Transmit {
             connection: None, tx_timestamp: None, ipv4_options: Default::default(), ecn,
-            ip: ip(tuple()), len: sel.total_len, hop_limit: 64, dscp: 0, mark: 0,
+            ip: ip(tuple()), len: sel.total_len, hop_limit: 64, dscp: 0, flow_label: 0, mark: 0,
         };
         res.capture_parts(pool, &tx, &bytes[..hdr_len], &[], sel.payload_len, tok, |pool, parts| {
             c.dup_send_tx_parts(pool, sel.payload_offset, sel.payload_len, parts);
@@ -52,7 +52,7 @@ fn reserved_nonhead_sack_retry_pmtu_rejection_and_departure_timers() {
         let mut res = OutputReservation::new();
         let tok = res.token().unwrap();
         let mut scratch = crate::tx_pool::TxPool::heap_default();
-        let tx = crate::Transmit { connection: None, tx_timestamp: None, ipv4_options: Default::default(), ecn: 0, ip: ip(tuple()), len: last, hop_limit: 64, dscp: 0, mark: 0 };
+        let tx = crate::Transmit { connection: None, tx_timestamp: None, ipv4_options: Default::default(), ecn: 0, ip: ip(tuple()), len: last, hop_limit: 64, dscp: 0, flow_label: 0, mark: 0 };
         res.capture_bytes_for_test(&mut scratch, &tx, &bytes, tok);
         a.lower_mss(64).unwrap();
         let counters = a.prr.unwrap().counters();

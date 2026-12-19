@@ -444,7 +444,7 @@ impl Host {
             NeighborMessage::Solicitation(ns) => ntcp_icmp::encode_solicitation(ip, ns, body),
             NeighborMessage::Advertisement(na) => ntcp_icmp::encode_advertisement(ip, na, body),
         }.map_err(|_| Error::Capacity)?;
-        let len = ntcp_ip6::encode_datagram(out, ntcp_ip6::Header { ip, hop_limit: ND_HOP_LIMIT, dscp: 0, ecn: 0 }, ICMPV6, len)?;
+        let len = ntcp_ip6::encode_datagram(out, ntcp_ip6::Header { ip, hop_limit: ND_HOP_LIMIT, dscp: 0, ecn: 0, flow_label: 0 }, ICMPV6, len)?;
         Ok(Some(NeighborTransmit {
             link, destination: mac, ethertype: ntcp_ethernet::ETHERTYPE_IPV6, len,
             ticket: NeighborTicket { context: self.paths.context(), token: Token::Nd(token) },

@@ -166,7 +166,7 @@ fn native_ethernet_ingress_reassembly_echo_options_and_srh() {
         let (v6, p) = (packet[0] >> 4 == 6, crate::ip::parse(packet).unwrap());
         (0..p.payload.len()).step_by(chunk).map(|off| {
             let (piece, mut out) = (&p.payload[off..p.payload.len().min(off + chunk)], vec![0; 64 + chunk]);
-            let n = if v6 { ntcp_ip6::Fragmenter::new(ntcp_ip6::Header { ip: p.ip, hop_limit: 64, dscp: 0, ecn: 0 }, p.protocol, id, p.payload.len()).unwrap().encode(&mut out, off, piece).unwrap() }
+            let n = if v6 { ntcp_ip6::Fragmenter::new(ntcp_ip6::Header { ip: p.ip, hop_limit: 64, dscp: 0, ecn: 0, flow_label: 0 }, p.protocol, id, p.payload.len()).unwrap().encode(&mut out, off, piece).unwrap() }
             else { ntcp_ip::Fragmenter::new(ntcp_ip::Header { ip: p.ip, hop_limit: 64, dscp: 0, ecn: 0, ipv4_options: Default::default() }, p.protocol, id as u16, p.payload.len(), 0).unwrap().encode(&mut out, off, piece).unwrap() };
             out.truncate(n); out
         }).collect()
