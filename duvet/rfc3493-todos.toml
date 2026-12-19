@@ -1,0 +1,4 @@
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc3493#section-5.3"
+reason = "Backend-dependent IPV6_V6ONLY default in ntcp-socket (Runtime::dispatch_op): new AF_INET6 sockets default IPV6_V6ONLY to 0 (off) on IPv4/dual-stack local backends and to 1 (on) on IPv6-only local backends (where IPv4-mapped dual-stack is inapplicable); explicit setsockopt(IPPROTO_IPV6, IPV6_V6ONLY, 0|1) before bind/connect remains supported."
+quote = "By default this option is turned off."

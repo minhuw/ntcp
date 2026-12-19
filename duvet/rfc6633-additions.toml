@@ -1,0 +1,7 @@
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc6633#section-3"
+quote = "A host MUST NOT send ICMP Source Quench messages. If a Source Quench message is received, the IP layer MAY silently discard it."
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc6633#section-3"
+quote = "TCP MUST silently discard any received ICMP Source Quench messages."

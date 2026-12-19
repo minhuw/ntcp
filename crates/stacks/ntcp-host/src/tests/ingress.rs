@@ -79,6 +79,15 @@ fn reply_opts(hop: Option<IpAddr>, dst: IpAddr, mark: u8) -> ntcp::EncodedIpv4Op
     ntcp::EncodedIpv4Options::new(r.as_ref(), v4(dst), &[7, 7, 8, 10, 0, 0, mark, 158, 4, mark, 1]).unwrap()
 }
 
+//= https://www.rfc-editor.org/rfc/rfc4443#section-4.2
+//= type=test
+//# Every node MUST implement an ICMPv6 Echo responder function that receives
+//# Echo Requests and originates corresponding Echo Replies.
+//= https://www.rfc-editor.org/rfc/rfc4443#section-4.2
+//= type=test
+//# The source address of an Echo Reply sent in response to a unicast Echo
+//# Request message MUST be the same as the destination address of that Echo
+//# Request message.
 #[test]
 fn fragmented_udp_tcp_and_echo_ingress() {
     for v6 in [false, true] {
@@ -252,6 +261,12 @@ fn header_checksums_base_profile_retention_retirement_and_reassembly_errors() {
     assert_eq!(probs(&mut a, 2 + 60 * SECOND), [(4, 0, 4), (4, 0, 42), (4, 3, 0)]);
 }
 
+//= https://www.rfc-editor.org/rfc/rfc792#section-8
+//= type=test
+//# The address of the source in an echo message will be the destination of the
+//# echo reply message. To form an echo reply message, the source and
+//# destination addresses are simply reversed, the type code changed to 0, and
+//# the checksum recomputed.
 #[test]
 fn fragmented_echo_replies_restrictions_and_held_displacement() {
     for v6 in [false, true] {
@@ -496,6 +511,37 @@ fn option_bearing_and_source_routed_icmp_output_and_echo_replies() {
     assert!(!df && id != 0 && &h[20..] == &[&RR_REC[..], &TS_REC, &[0]].concat()[..] && clk.calls == 1);
 }
 
+//= https://www.rfc-editor.org/rfc/rfc1122#section-3.2.2
+//= type=test
+//# An ICMP error message MUST NOT be sent as the result of
+//# receiving:
+//#
+//# *    an ICMP error message, or
+//#
+//# *    a datagram destined to an IP broadcast or IP multicast
+//#      address, or
+//#
+//# *    a datagram sent as a link-layer broadcast, or
+//#
+//# *    a non-initial fragment, or
+//#
+//# *    a datagram whose source address does not define a single
+//#      host -- e.g., a zero address, a loopback address, a
+//#      broadcast address, a multicast address, or a Class E
+//#      address.
+//= https://www.rfc-editor.org/rfc/rfc792#section-1
+//= type=test
+//= reason=Verifies RFC 1122 section 3.2.2 refinement of RFC 792 section 1: malformed ICMPv4 error messages (Destination Unreachable Type 3, Time Exceeded Type 11, Parameter Problem Type 12) and non-initial fragments emit zero ICMPv4 errors, while malformed ICMPv4 query messages (Echo Request Type 8) remain eligible for ICMPv4 Parameter Problem origination.
+//# To avoid the infinite regress of messages about messages etc., no ICMP
+//# messages are sent about ICMP messages. Also ICMP messages are only sent
+//# about errors in handling fragment zero of fragemented datagrams. (Fragment
+//# zero has the fragment offeset equal zero).
+//= https://www.rfc-editor.org/rfc/rfc1122#section-3.2.2.5
+//= type=test
+//# A host SHOULD generate Parameter Problem messages.
+//= https://www.rfc-editor.org/rfc/rfc792#section-5
+//= type=test
+//# If code = 0, identifies the octet where an error was detected.
 #[test]
 fn ipv4_parameter_problem_origination_suppression_and_rate_limit() {
     let (cfg, (local, remote)) = (config(2), addresses(false));
@@ -644,17 +690,32 @@ fn ipv4_parameter_problem_origination_suppression_and_rate_limit() {
         assert!(b.0.receive(b.2, SECOND, &bad_src, false, &mut out).is_err());
     }
 
-    // Invoking ICMPv4 error (Type 3 Code 3) with malformed IPv4 option -> suppressed.
-    let mut icmp_err_body = vec![0u8; 36];
-    let n = ntcp_icmp::encode_error(to_us, ntcp_icmp::ErrorMessage::PortUnreachable, &base[..28], 20, &mut icmp_err_body).unwrap();
-    icmp_err_body.truncate(n);
-    let mut icmp_err_pkt = vec![0u8; 20 + icmp_err_body.len()];
-    icmp_err_pkt[20..].copy_from_slice(&icmp_err_body);
-    ntcp_ip::encode_datagram(&mut icmp_err_pkt, ntcp_ip::Header { ip: to_us, hop_limit: 64, dscp: 0, ecn: 0, ipv4_options: Default::default() }, 1, icmp_err_body.len(), 0).unwrap();
-    let icmp_err_bad_opt = pad(&icmp_err_pkt, &[1, 68, 8, 5, 2, 0, 0, 0, 0]);
-    assert!(b.0.receive(b.2, SECOND, &icmp_err_bad_opt, false, &mut out).is_err());
+    // Invoking ICMPv4 error messages (Destination Unreachable Type 3, Time Exceeded Type 11,
+    // Parameter Problem Type 12) with either malformed IPv4 options or reserved IPv4 flag bit
+    // MUST be suppressed -> zero ICMP errors emitted (RFC 1122 §3.2.2 / RFC 792 §1).
+    for err_kind in [
+        ntcp_icmp::ErrorMessage::PortUnreachable,
+        ntcp_icmp::ErrorMessage::ReassemblyTimeExceeded,
+        ntcp_icmp::ErrorMessage::Ipv4ParameterProblem { code: 0, pointer: 6 },
+    ] {
+        let mut icmp_err_body = vec![0u8; 36];
+        let n = ntcp_icmp::encode_error(to_us, err_kind, &base[..28], 20, &mut icmp_err_body).unwrap();
+        icmp_err_body.truncate(n);
+        let mut icmp_err_pkt = vec![0u8; 20 + icmp_err_body.len()];
+        icmp_err_pkt[20..].copy_from_slice(&icmp_err_body);
+        ntcp_ip::encode_datagram(&mut icmp_err_pkt, ntcp_ip::Header { ip: to_us, hop_limit: 64, dscp: 0, ecn: 0, ipv4_options: Default::default() }, 1, icmp_err_body.len(), 0).unwrap();
+
+        let icmp_err_bad_opt = pad(&icmp_err_pkt, &[1, 68, 8, 5, 2, 0, 0, 0, 0]);
+        assert!(b.0.receive(b.2, SECOND, &icmp_err_bad_opt, false, &mut out).is_err());
+
+        let mut icmp_err_evil_bit = icmp_err_pkt;
+        icmp_err_evil_bit[6] |= 0x80;
+        seal_ipv4(&mut icmp_err_evil_bit);
+        assert!(b.0.receive(b.2, SECOND, &icmp_err_evil_bit, false, &mut out).is_err());
+    }
 
     assert_eq!((a.0.icmp_output_pending(), b.0.icmp_output_pending()), (0, 0));
+    assert!(drain(&mut b, SECOND).is_empty());
 
     // 3. Rate limiting via default IcmpRateLimits (ipv4_mask bit 12).
     let mut c = side(local, 11_003, &cfg, STD_ICMP_OUT);
@@ -670,6 +731,9 @@ fn ipv4_parameter_problem_origination_suppression_and_rate_limit() {
     assert_eq!(take_param_problem(&mut c, 3 * SECOND, &evil), 6);
 }
 
+//= https://www.rfc-editor.org/rfc/rfc1122#section-3.2.2.5
+//= type=test
+//# A host SHOULD generate Parameter Problem messages.
 #[test]
 fn ipv4_reserved_flag_consistent_across_raw_ethernet_and_icmp_entrypoints() {
     let (cfg, (local, remote)) = (config(2), addresses(false));
@@ -782,6 +846,27 @@ fn ipv4_reserved_flag_consistent_across_raw_ethernet_and_icmp_entrypoints() {
     assert!(drain(&mut b, SECOND).is_empty());
 }
 
+//= https://www.rfc-editor.org/rfc/rfc1122#section-3.2.2
+//= type=test
+//# An ICMP error message MUST NOT be sent as the result of
+//# receiving:
+//#
+//# *    an ICMP error message, or
+//#
+//# *    a datagram destined to an IP broadcast or IP multicast
+//#      address, or
+//#
+//# *    a datagram sent as a link-layer broadcast, or
+//#
+//# *    a non-initial fragment, or
+//#
+//# *    a datagram whose source address does not define a single
+//#      host -- e.g., a zero address, a loopback address, a
+//#      broadcast address, a multicast address, or a Class E
+//#      address.
+//= https://www.rfc-editor.org/rfc/rfc1122#section-3.2.2.5
+//= type=test
+//# A host SHOULD generate Parameter Problem messages.
 #[test]
 fn ipv4_parameter_problem_and_originated_icmp_suppress_subnet_directed_broadcast_sources() {
     let (cfg, (local, remote)) = (config(2), addresses(false));

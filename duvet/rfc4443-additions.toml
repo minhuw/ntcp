@@ -1,0 +1,27 @@
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc4443#section-2.3"
+quote = "The checksum is the 16-bit one's complement of the one's complement sum of the entire ICMPv6 message, starting with the ICMPv6 message type field, and prepended with a \"pseudo-header\" of IPv6 header fields, as specified in [IPv6, Section 8.1]. The Next Header value used in the pseudo-header is 58."
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc4443#section-2.4"
+quote = "(c) Every ICMPv6 error message (type < 128) MUST include as much of the IPv6 offending (invoking) packet (the packet that caused the error) as possible without making the error message packet exceed the minimum IPv6 MTU [IPv6]."
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc4443#section-2.4"
+quote = "(e) An ICMPv6 error message MUST NOT be originated as a result of receiving the following: (e.1) An ICMPv6 error message. (e.2) An ICMPv6 redirect message [IPv6-DISC]. (e.3) A packet destined to an IPv6 multicast address. (There are two exceptions to this rule: (1) the Packet Too Big Message (Section 3.2) to allow Path MTU discovery to work for IPv6 multicast, and (2) the Parameter Problem Message, Code 2 (Section 3.4) reporting an unrecognized IPv6 option (see Section 4.2 of [IPv6]) that has the Option Type highest-order two bits set to 10). (e.4) A packet sent as a link-layer multicast (the exceptions from e.3 apply to this case, too). (e.5) A packet sent as a link-layer broadcast (the exceptions from e.3 apply to this case, too). (e.6) A packet whose source address does not uniquely identify a single node -- e.g., the IPv6 Unspecified Address, an IPv6 multicast address, or an address known by the ICMP message originator to be an IPv6 anycast address."
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc4443#section-2.4"
+quote = "(f) Finally, in order to limit the bandwidth and forwarding costs incurred by originating ICMPv6 error messages, an IPv6 node MUST limit the rate of ICMPv6 error messages it originates."
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc4443#section-3.4"
+quote = "If an IPv6 node processing a packet finds a problem with a field in the IPv6 header or extension headers such that it cannot complete processing the packet, it MUST discard the packet and SHOULD originate an ICMPv6 Parameter Problem message to the packet's source"
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc4443#section-4.2"
+quote = "Every node MUST implement an ICMPv6 Echo responder function that receives Echo Requests and originates corresponding Echo Replies."
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc4443#section-4.2"
+quote = "The source address of an Echo Reply sent in response to a unicast Echo Request message MUST be the same as the destination address of that Echo Request message."

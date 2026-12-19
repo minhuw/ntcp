@@ -1,0 +1,15 @@
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc8085#section-3.2"
+quote = "Due to these issues, an application SHOULD NOT send UDP datagrams that result in IP packets that exceed the Maximum Transmission Unit (MTU) along the path to the destination. Consequently, an application SHOULD either use the path MTU information provided by the IP layer or implement Path MTU Discovery (PMTUD) itself [RFC1191] [RFC1981] [RFC4821] to determine whether the path to a destination will support its desired message size without fragmentation."
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc8085#section-3.4"
+quote = "Applications SHOULD enable UDP checksums [RFC1122]."
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc8085#section-3.4"
+quote = "When UDP is used over IPv6, the UDP checksum is relied upon to protect both the IPv6 and UDP headers from corruption (because IPv6 lacks a checksum) and MUST be used as specified in [RFC2460]."
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc8085#section-5.2"
+quote = "Applications SHOULD appropriately validate the payload of ICMP messages to ensure these are received in response to transmitted traffic (i.e., a reported error condition that corresponds to a UDP datagram actually sent by the application)."

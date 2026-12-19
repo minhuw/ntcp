@@ -288,6 +288,34 @@ impl Reassembly {
         self.slots.iter().flatten().any(|s| s.rejected && s.key == key && now < s.deadline)
     }
 
+    //= https://www.rfc-editor.org/rfc/rfc791#section-3.2
+    //# The internet identification field (ID) is used together with the source
+    //# and destination address, and the protocol fields, to identify datagram
+    //# fragments for reassembly. The More Fragments flag bit (MF) is set if the
+    //# datagram is not the last fragment. The Fragment Offset field identifies
+    //# the fragment location, relative to the beginning of the original
+    //# unfragmented datagram. Fragments are counted in units of 8 octets.
+    //= https://www.rfc-editor.org/rfc/rfc8200#section-4.5
+    //# If the length and offset of a fragment are such that the Payload Length
+    //# of the packet reassembled from that fragment would exceed 65,535 octets,
+    //# then that fragment must be discarded
+    //= https://www.rfc-editor.org/rfc/rfc8200#section-4.5
+    //# If any of the fragments being reassembled overlap with any other
+    //# fragments being reassembled for the same packet, reassembly of that
+    //# packet must be abandoned and all the fragments that have been received
+    //# for that packet must be discarded, and no ICMP error messages should be
+    //# sent.
+    //= https://www.rfc-editor.org/rfc/rfc5722#section-4
+    //# When reassembling an IPv6 datagram, if one or more its constituent
+    //# fragments is determined to be an overlapping fragment, the entire
+    //# datagram (and any constituent fragments, including those not yet
+    //# received) MUST be silently discarded.
+    //= https://www.rfc-editor.org/rfc/rfc6946#section-4
+    //# A host that receives an IPv6 packet that includes a Fragment Header with
+    //# the "Fragment Offset" equal to 0 and the "M" flag equal to 0 MUST process
+    //# that packet in isolation from any other packets/fragments, even if such
+    //# packets/fragments contain the same set {IPv6 Source Address, IPv6
+    //# Destination Address, Fragment Identification}.
     fn admit(&mut self, now: Instant, arrival: Arrival, p: Piece<'_>) -> Result<Admitted, Discard> {
         let ipv6 = p.source.is_ipv6();
         if p.offset == 0 && !p.more { return Ok(Admitted::Whole); }
@@ -461,6 +489,14 @@ impl Reassembly {
         if !slot.rejected { self.slots[index] = None; self.occupied -= 1; }
     }
 
+    //= https://www.rfc-editor.org/rfc/rfc8200#section-4.5
+    //# If insufficient fragments are received to complete reassembly of a
+    //# packet within 60 seconds of the reception of the first-arriving fragment
+    //# of that packet, reassembly of that packet must be abandoned and all the
+    //# fragments that have been received for that packet must be discarded. If
+    //# the first fragment (i.e., the one with a Fragment Offset of zero) has
+    //# been received, an ICMP Time Exceeded -- Fragment Reassembly Time
+    //# Exceeded message should be sent to the source of that fragment.
     pub fn expire(&mut self, now: Instant, mut live: impl FnMut(LinkId, SourceId) -> bool, mut expired: impl FnMut(Expired<'_>)) -> (usize, usize) {
         let (mut timed_out, mut retired) = (0, 0);
         if self.occupied == 0 { return (0, 0); }
@@ -540,6 +576,9 @@ fn upper_layer_complete(proto: u8, data: &[u8]) -> bool {
     }
 }
 
+//= https://www.rfc-editor.org/rfc/rfc4291#section-2.5.2
+//# The address 0:0:0:0:0:0:0:0 is called the unspecified address. It must
+//# never be assigned to any node. It indicates the absence of an address.
 pub(crate) fn admissible_source(source: IpAddr) -> bool {
     match source {
         IpAddr::V4(a) => !(a.is_unspecified() || a.is_broadcast() || a.is_multicast() || a.is_loopback() || a.octets()[0] == 0 || a.octets()[0] >= 240),

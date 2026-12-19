@@ -129,6 +129,14 @@ pub fn header_len(segments: &[Ipv6Addr]) -> Result<usize, Error> {
     }
 }
 
+//= https://www.rfc-editor.org/rfc/rfc8754#section-4.1
+//# The Next Header and Hdr Ext Len fields are set as specified in [RFC8200].
+//# The Routing Type field is set to 4. The DA of the packet is set with the
+//# value of the first segment. The first element of the SRH Segment List is
+//# the ultimate segment. The second element is the penultimate segment, and so
+//# on. The Segments Left field is set to n-1, where n is the number of
+//# elements in the SR Policy. The Last Entry field is set to n-1, where n is
+//# the number of elements in the SR Policy.
 pub fn encode_routed(packet: &mut [u8], header: Header, segments: &[Ipv6Addr], next_header: u8, len: usize) -> Result<usize, Error> {
     upper_layer(next_header).map_err(|_| Error::Invalid)?;
     encode_unfragmentable(packet, header, segments, next_header, len, len)
@@ -193,6 +201,10 @@ fn shared_header(transmit: ntcp::Transmit, present_tcp_len: usize) -> Result<(),
 //# Destination Address 128-bit address of the intended recipient of the
 //# packet (possibly not the ultimate recipient, if a Routing header is
 //# present). See [RFC4291] and Section 4.4.
+//= https://www.rfc-editor.org/rfc/rfc6437#section-2
+//# The 20-bit Flow Label field in the IPv6 header [RFC2460] is used by a node to label packets of a flow. A Flow Label of zero is used to indicate packets that have not been labeled.
+//= https://www.rfc-editor.org/rfc/rfc6437#section-3
+//# A source node that does not otherwise set the flow label MUST set its value to zero.
 fn encode_present(packet: &mut [u8], params: Header, next_header: u8, len: usize, present: usize) -> Result<usize, Error> {
     let (IpAddr::V6(source), IpAddr::V6(destination)) = (params.ip.source, params.ip.destination) else { return Err(Error::Version); };
     if len > usize::from(u16::MAX)
@@ -279,6 +291,16 @@ pub fn quote_fragment_header(b: &[u8]) -> Result<(IpMetadata, Chain<'_>), Error>
 }
 
 #[derive(Clone, Copy, Debug)]
+//= https://www.rfc-editor.org/rfc/rfc8200#section-4.5
+//# The Fragment header is used by an IPv6 source to send a packet larger than
+//# would fit in the path MTU to its destination.
+//= https://www.rfc-editor.org/rfc/rfc5722#section-4
+//# IPv6 nodes transmitting datagrams that need to be fragmented MUST NOT
+//# create overlapping fragments.
+//= https://www.rfc-editor.org/rfc/rfc7112#section-5
+//= reason=Fragmenter places all unfragmentable headers (IPv6 base + optional SRH) before the Fragment Header and rejects extension-header next_header values, while fragment_len and encode enforce the full upper-layer header in the first fragment for TCP (20..=60B via TCP data offset), UDP (8B), and ICMPv6 (8B).
+//# When a host fragments an IPv6 datagram, it MUST include the entire IPv6
+//# Header Chain in the First Fragment.
 pub struct Fragmenter<'a> {
     header: Header,
     segments: &'a [Ipv6Addr],

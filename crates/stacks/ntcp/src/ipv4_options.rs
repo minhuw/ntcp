@@ -410,6 +410,12 @@ impl Ipv4Options {
     }
 }
 
+//= https://www.rfc-editor.org/rfc/rfc791#section-3.1
+//# The copied flag indicates that this option is copied into all fragments on
+//# fragmentation.
+//#
+//#   0 = not copied
+//#   1 = copied
 pub fn copied_fragment_options(encoded: &[u8], out: &mut [u8]) -> Result<usize, Ipv4OptionsError> {
     use Ipv4OptionsError::*;
     if encoded.len() > 40 { return Err(Capacity); }

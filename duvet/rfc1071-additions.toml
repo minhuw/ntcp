@@ -1,0 +1,11 @@
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc1071#section-1"
+quote = "(1) Adjacent octets to be checksummed are paired to form 16-bit integers, and the 1's complement sum of these 16-bit integers is formed. (2) To generate a checksum, the checksum field itself is cleared, the 16-bit 1's complement sum is computed over the octets concerned, and the 1's complement of this sum is placed in the checksum field. (3) To check a checksum, the 1's complement sum is computed over the same set of octets, including the checksum field. If the result is all 1 bits (-0 in 1's complement arithmetic), the check succeeds."
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc1071#section-2"
+quote = "As long as the even/odd assignment of bytes is respected, the sum can be done in any order, and it can be arbitrarily split into groups."
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc1071#section-1"
+quote = "On a 2's complement machine, the 1's complement sum must be computed by means of an \"end around carry\", i.e., any overflows from the most significant bits are added into the least significant bits."

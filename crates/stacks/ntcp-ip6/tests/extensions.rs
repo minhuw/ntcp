@@ -87,6 +87,19 @@ fn both_destination_options_positions_unusual_order_repetition_and_no_next_heade
     }
 }
 
+//= https://www.rfc-editor.org/rfc/rfc8200#section-4
+//= type=test
+//# The Hop-by-Hop Options header, when present, must immediately follow the
+//# IPv6 header. Its presence is indicated by the value zero in the Next Header
+//# field of the IPv6 header.
+//= https://www.rfc-editor.org/rfc/rfc8754#section-4.3.2
+//= type=test
+//# If Segments Left is zero, the node must ignore the routing header and
+//# proceed to process the next header in the packet, whose type is identified
+//# by the Next Header field in the routing header. If Segments Left is
+//# non-zero, the node must discard the packet and send an ICMP Parameter
+//# Problem, Code 0, message to the packet's Source Address, pointing to the
+//# unrecognized Routing Type.
 #[test]
 fn options_misplaced_hbh_routing_truncation_and_fragment_locate() {
     let long_pad: Vec<u8> = [1, 253, 0].into_iter().chain([0; 252]).collect();

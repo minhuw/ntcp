@@ -23,12 +23,30 @@ esac
 
 mkdir -p workbench/duvet
 cp duvet/duvet.toml workbench/duvet/config.toml
-# Duvet downloads a specification that has no copy here; place the pinned download.
+# Duvet downloads a specification that has no copy here; place the pinned download,
+# preparing legacy layouts when historical_rfc.py is alongside this script.
 specifications=workbench/duvet/specifications/www.rfc-editor.org/rfc
 mkdir -p "$specifications"
-for text in "$NTCP_RFC_TEXTS"/rfc*.txt; do
-    [ -e "$specifications/${text##*/}" ] || cp --no-preserve=mode "$text" "$specifications/"
-done
+if [ -f duvet/historical_rfc.py ]; then
+    python3 -c '
+import os, pathlib, sys
+sys.path.insert(0, "duvet")
+from historical_rfc import prepare
+src = pathlib.Path(os.environ["NTCP_RFC_TEXTS"])
+dst = pathlib.Path("workbench/duvet/specifications/www.rfc-editor.org/rfc")
+for p in sorted(src.glob("rfc*.txt")):
+    target = dst / p.name
+    prepared = prepare(p.read_bytes())
+    if not target.exists() or target.read_bytes() != prepared:
+        if target.exists():
+            target.unlink()
+        target.write_bytes(prepared)
+'
+else
+    for text in "$NTCP_RFC_TEXTS"/rfc*.txt; do
+        [ -e "$specifications/${text##*/}" ] || cp --no-preserve=mode "$text" "$specifications/"
+    done
+fi
 # Duvet 0.4.3 ignores CI when snapshots are disabled; select its gate explicitly.
 has_ci=0
 for argument do

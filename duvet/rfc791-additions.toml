@@ -73,3 +73,19 @@ quote = "The originating host must compose this option with a large enough times
 [[spec]]
 target = "https://www.rfc-editor.org/rfc/rfc791#section-3.1"
 quote = "The internet header padding is used to ensure that the internet header ends on a 32 bit boundary. The padding is zero."
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc791#section-3.1"
+quote = "This field indicates where in the datagram this fragment belongs. The fragment offset is measured in units of 8 octets (64 bits). The first fragment has offset zero."
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc791#section-3.1"
+quote = "The copied flag indicates that this option is copied into all fragments on fragmentation. 0 = not copied 1 = copied"
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc791#section-3.2"
+quote = "The internet identification field (ID) is used together with the source and destination address, and the protocol fields, to identify datagram fragments for reassembly. The More Fragments flag bit (MF) is set if the datagram is not the last fragment. The Fragment Offset field identifies the fragment location, relative to the beginning of the original unfragmented datagram. Fragments are counted in units of 8 octets."
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc791#section-2.3"
+quote = "An internet datagram can be marked \"don't fragment.\" Any internet datagram so marked is not to be internet fragmented under any circumstances."

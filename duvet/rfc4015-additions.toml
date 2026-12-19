@@ -1,0 +1,7 @@
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc4015#section-3.1"
+quote = "(9) Reverse the congestion control state: If the acceptable ACK has the ECN-Echo flag [RFC3168] set, then proceed to step (DONE); else set cwnd <- FlightSize + min (bytes_acked, IW) ssthresh <- pipe_prev Proceed to step (DONE)."
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc4015#section-3.4"
+quote = "This is unless the acceptable ACK signals congestion through the ECN-Echo flag [RFC3168]. In that case, the TCP sender MUST refrain from reversing congestion control state."

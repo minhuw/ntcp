@@ -46,6 +46,9 @@ pub struct Header {
 
 impl Header {
     /// 3-bit Accurate ECN field `(AE, CWR, ECE)` (RFC 9768 §3.1).
+    //= https://www.rfc-editor.org/rfc/rfc9768#section-3.1.1
+    //= reason=Wire codec helper for the 3-bit ACE field (AE, CWR, ECE); handshake negotiation is implemented in Connection::learn_ecn_handshake.
+    //# During the TCP three-way handshake at the start of a connection, to request more Accurate ECN feedback the TCP Client (host A) MUST set the TCP flags (AE,CWR,ECE) = (1,1,1) in the initial SYN segment. If a TCP Server (host B) that is AccECN-enabled receives a SYN with the above three flags set, it MUST set both its half-connections into AccECN mode. Then it MUST set the AE, CWR, and ECE TCP flags on the SYN/ACK to the combination in the top block of Table 2 that feeds back the IP-ECN field that arrived on the SYN.
     #[inline]
     pub const fn ace(&self) -> u8 {
         ((self.ae as u8) << 2)
@@ -123,6 +126,8 @@ impl AccEcnOption {
         })
     }
 
+    //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3
+    //# When a Data Receiver sends an AccECN Option, it MUST set the Kind field to 172 if using Order 0, or to 174 if using Order 1.
     pub const fn kind(self) -> u8 {
         match self.order {
             AccEcnOrder::Order0 => ACCECN0_KIND,
@@ -577,6 +582,8 @@ fn parse_segment_into<'a>(bytes: &'a [u8], pseudo: Option<u64>, parsed: &mut Res
             if seg.header.flags & SYN == 0 {
                 seg.options.fast_open = None;
             }
+            //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.2.1
+            //# If there is somehow an AccECN Option on a SYN, it MUST be ignored when forwarded or received.
             if seg.header.flags & (SYN | ACK) == SYN {
                 seg.options.accecn = None;
             }
@@ -1950,6 +1957,17 @@ mod tests {
     }
 
     #[test]
+    //= https://www.rfc-editor.org/rfc/rfc9768#section-3.1.1
+    //= type=test
+    //= reason=Wire codec round-trip for the 3-bit ACE field (AE, CWR, ECE); full Table 2 handshake negotiation is verified in accecn_tests::table2_syn_synack_negotiation_matrix_and_syn_ce_non_increment.
+    //# During the TCP three-way handshake at the start of a connection, to request more Accurate ECN feedback the TCP Client (host A) MUST set the TCP flags (AE,CWR,ECE) = (1,1,1) in the initial SYN segment. If a TCP Server (host B) that is AccECN-enabled receives a SYN with the above three flags set, it MUST set both its half-connections into AccECN mode. Then it MUST set the AE, CWR, and ECE TCP flags on the SYN/ACK to the combination in the top block of Table 2 that feeds back the IP-ECN field that arrived on the SYN.
+    //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3
+    //= type=test
+    //= reason=Verifies Kind 172 (Order 0) and Kind 174 (Order 1) across standard lengths 2/5/8/11 on TX/RX plus non-standard RX lengths >= 2 parsing min(3, (len - 2) / 3) complete 3-byte fields while ignoring trailing bytes.
+    //# When a Data Receiver sends an AccECN Option, it MUST set the Kind field to 172 if using Order 0, or to 174 if using Order 1.
+    //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.2.1
+    //= type=test
+    //# If there is somehow an AccECN Option on a SYN, it MUST be ignored when forwarded or received.
     fn accecn_ae_flag_ace_helper_and_options_codec() {
         for ip in ips() {
             // AE flag round-trip across all 8 ACE values; reserved bits 3..1 always zero on TX.

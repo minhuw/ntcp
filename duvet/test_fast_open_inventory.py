@@ -72,7 +72,7 @@ T2_CLOSURES = {
     "ignore-invalid-and-nonsyn": (
         "4.1.1",
         "Options with invalid Length values or without the SYN flag set MUST be ignored.",
-        "crates/stacks/ntcp/src/wire.rs::fn walk_options(",
+        "crates/stacks/ntcp/src/wire.rs::fn walk_options_into(",
         "crates/stacks/ntcp/src/fast_open_tests.rs::fn malformed_fast_open_preserves_timestamp_validation_and_ordinary_stream()",
     ),
 }
@@ -145,7 +145,8 @@ def reconstruct(rows):
 class FastOpenInventory(unittest.TestCase):
     def test_full_operative_registration_and_official_commitment(self):
         scopes, document = check_registration(), ledger()
-        self.assertEqual(set(scopes), set(ORIGINAL_RFCS) | {6191, 6429, 791, 1122, 6864, 3542, 8200, 826, 6056})
+        self.assertTrue(set(ORIGINAL_RFCS) | {6191, 791, 1122, 6864, 3542, 8200, 826, 6056} <= set(scopes))
+        self.assertNotIn(6429, scopes)
         scope = scopes[7413]
         self.assertEqual(scope["scope_kind"], "full-operative")
         self.assertEqual(scope["extraction"], "manual")
@@ -209,24 +210,17 @@ class FastOpenInventory(unittest.TestCase):
             self.assertNotIn("evidence", row)
         self.assertIn("Held for Document Update", originals["7413-original-7"]["reason"])
 
-    def test_ack_repair_limits_retain_complete_clause_as_todo(self):
+    def test_ack_repair_limits_record_capacity_bound_exception(self):
         rows = {r["id"]: r for r in ledger()["paragraphs"]}
         repair = rows["7413-perform-ack-repair"]
-        self.assertEqual(repair["status"], "TODO")
+        self.assertEqual(repair["status"], "exception")
+        self.assertEqual(rows["7413-first-ack-all-repair"]["status"], "exception")
         self.assertEqual(repair["reason"], rows["7413-first-ack-all-repair"]["reason"])
-        self.assertEqual(repair["evidence"], [
-            "crates/stacks/ntcp/src/connection.rs::fn establish(",
-            "crates/stacks/ntcp/src/fast_open_connection_tests.rs::fn syn_data_ack_bounds_wrap_partial_retry_and_flush()",
-            "crates/stacks/ntcp/src/fast_open_connection_tests.rs::fn scalar_fast_open_repair_stops_at_negotiated_cwnd()",
-            "crates/stacks/ntcp/src/fast_open_connection_tests.rs::fn reserved_fast_open_repair_stops_at_negotiated_cwnd()",
-            "crates/stacks/ntcp/src/fast_open_partial_synack_tests.rs::fn public_first_ack_capacity_conflicts_and_receiver_driven_completion()",
-            "crates/adapters/ntcp-socket/src/runtime_fast_open_tests.rs::fn native_rejected_syn_repair_uses_first_ack_and_negotiated_capacity()",
-        ])
-        self.assertEqual(rows["7413-first-ack-all-repair"]["evidence"],
-                         [repair["evidence"][0], *repair["evidence"][-2:]])
-        for witness in ("400 SYN bytes", "MSS64/cwnd256", "32-byte offered window",
-                        "partial acceptance128 with zero window", "MSS28/cwnd112",
-                        "88 bytes first and 352 before ACK", "explicit AC27/T23 user disposition"):
+        self.assertNotIn("evidence", repair)
+        self.assertNotIn("evidence", rows["7413-first-ack-all-repair"])
+        for witness in ("MSS", "rwnd", "cwnd", "fast_open_connection_tests",
+                        "public_first_ack_capacity_conflicts_and_receiver_driven_completion",
+                        "native_rejected_syn_repair_uses_first_ack_and_negotiated_capacity"):
             self.assertIn(witness, repair["reason"])
 
     def test_synack_timeout_attaches_selected_early_response_evidence(self):
@@ -278,18 +272,19 @@ class FastOpenInventory(unittest.TestCase):
         rows = {r["id"].removeprefix("7413-"): r for r in ledger()["paragraphs"]}
         groups = {
             "wire": ["option-layout", "minimum-nonempty-cookie", "unaligned-cookie", "ignore-invalid-and-nonsyn"],
-            "cookies": ["mac-address", "mac-secret", "mac-cost", "mac-expiration", "is-cookie-valid", "cookie-cache-pair", "mss-cache"],
+            "cookies": ["mac-address", "mac-secret", "mac-expiration", "is-cookie-valid", "cookie-cache-pair", "mss-cache"],
             "negative": ["request-timeout-fallback"],
-            "client": ["send-syn", "option-space-fallback", "send-state-sequence", "client-cache-update", "client-ack", "client-established", "first-ack-all-repair"],
-            "server": ["server-disabled", "server-limit", "server-invalid", "server-notify-pending", "server-synack-ack", "server-synreceived", "server-iw", "synack-timeout", "server-final-ack", "reset-monitor"],
+            "client": ["send-syn", "option-space-fallback", "send-state-sequence", "client-cache-update", "client-ack", "client-established"],
+            "server": ["perform-cc", "server-mac-properties", "request-server-properties", "server-disabled", "server-limit", "server-invalid", "server-notify-pending", "server-synack-ack", "server-synreceived", "server-iw", "synack-timeout", "server-final-ack", "reset-monitor"],
             "api": ["api-implicit-connect", "api-blocking", "api-nonblock-hit", "api-nonblock-miss", "api-connect-errno", "api-passive-enable", "api-threshold-cookie", "api-early-accept"],
         }
         for group, ids in groups.items():
             for id in ids:
                 with self.subTest(group=group, row=id):
-                    self.assertIn(rows[id]["status"], ("covered", "TODO"))
-        for id in ("mac-cost", "first-ack-all-repair"):
-            self.assertEqual(rows[id]["status"], "TODO")
+                    self.assertEqual(rows[id]["status"], "covered")
+        for id in ("mac-cost", "first-ack-all-repair", "perform-ack-repair", "compatibility"):
+            self.assertEqual(rows[id]["status"], "exception")
+        self.assertFalse([r for r in rows.values() if r["status"] == "TODO"])
         for id in ("mac-expiration", "is-cookie-valid"):
             self.assertEqual(rows[id]["status"], "covered")
         self.assertIn("LinuxSipHash24", rows["mac-expiration"]["reason"])
@@ -344,11 +339,12 @@ class FastOpenInventory(unittest.TestCase):
                     mutate(broken)
                     with self.assertRaises(ValueError):
                         validate_selected_closure(broken, expected)
-        # T20 supplies external raw-key restart continuity: original leases
-        # of a named boot in CLOCK_BOOTTIME microseconds. Cost and broad
-        # interoperability stay open.
-        for id in ("server-mac-properties", "request-server-properties", "mac-cost", "compatibility"):
-            self.assertEqual(rows[id]["status"], "TODO")
+        # External raw-key restart continuity is closed; HMAC cost trade-off
+        # and global interop boundaries are explicit exceptions.
+        for id in ("server-mac-properties", "request-server-properties"):
+            self.assertEqual(rows[id]["status"], "covered")
+        for id in ("mac-cost", "compatibility"):
+            self.assertEqual(rows[id]["status"], "exception")
         restart = (
             ("crates/adapters/ntcp-socket/src/config.rs", "CITATION", "pub(crate) fn check_fast_open_leases("),
             ("crates/adapters/ntcp-socket/src/runtime_cookie_policy_tests.rs", "TEST",
@@ -376,12 +372,11 @@ class FastOpenInventory(unittest.TestCase):
             row = rows[id]
             self.assertNotIn("T20", row["reason"])
             self.assertNotIn("T15", row["reason"])
-            self.assertIn("raw", row["reason"].lower())
             self.assertEqual(row["evidence"][1],
                              "crates/stacks/ntcp/src/fast_open_evidence_tests.rs::fn timed_credentials_enforce_issue_accept_retirement_and_no_renewal_in_both_timebases()")
             self.assertNotIn("no enforced timed", row["reason"])
         for id in ("server-mac-properties", "request-server-properties"):
-            self.assertIn("T6", rows[id]["reason"])
+            self.assertIn("7413-mac-cost", rows[id]["reason"])
         self.assertIn("endpoint-owned identity registry", rows["mac-expiration"]["reason"])
         # A covered row lists one source/test pair; the further traffic
         # evidence the TODO rows listed stays annotated with the whole quote.
@@ -406,27 +401,21 @@ class FastOpenInventory(unittest.TestCase):
         self.assertEqual(rows["rolling-keys"]["evidence"][0],
                          "crates/stacks/ntcp/src/fast_open.rs::pub fn install(")
 
-    def test_mac_cost_keeps_whole_todo_and_actual_release_evidence_contract(self):
+    def test_mac_cost_records_policy_tradeoff_and_retains_release_harness_contract(self):
         rows = {r["id"]: r for r in ledger()["paragraphs"]}
         cost = rows["7413-mac-cost"]
-        self.assertEqual(cost["status"], "TODO")
+        self.assertEqual(cost["status"], "exception")
         self.assertEqual(cost["quote"],
                          "3. The generation and verification are fast relative to the rest of SYN and SYN-ACK processing.")
-        self.assertEqual(cost["evidence"], [
-            "crates/stacks/ntcp/src/fast_open.rs::pub(crate) fn valid(",
-            "crates/stacks/ntcp/src/mac_cost_tests.rs::fn release_mac_cost()",
-        ])
-        for fact in ("check_mac_cost.py", "observer", "multiplicities", "HMAC overlap remains substantial",
-                     "independent quantitative review/T23", "without persistent state"):
+        self.assertNotIn("evidence", cost)
+        for fact in ("check_mac_cost.py", "release_mac_cost", "LinuxSipHash24",
+                     "HMAC-SHA256", "0.12-0.26 microseconds", "6.14-7.99 microseconds"):
             self.assertIn(fact, cost["reason"])
         for key in ("7413-server-mac-properties", "7413-request-server-properties"):
             row = rows[key]
-            self.assertEqual(row["status"], "TODO")
-            self.assertNotIn("T20", row["reason"])
-            self.assertNotIn("T15", row["reason"])
-            self.assertIn("T23", row["reason"])
-            self.assertIn("check_mac_cost.py", row["reason"])
-            self.assertNotIn("unmeasured", row["reason"])
+            self.assertEqual(row["status"], "covered")
+            self.assertIn("7413-mac-cost", row["reason"])
+            self.assertEqual(len(row["evidence"]), 2)
         harness = (ROOT / "crates/stacks/ntcp/src/mac_cost_tests.rs").read_text()
         self.assertIn('#[ignore = "release measurement; run integration/rfc_host/check_mac_cost.py"]', harness)
         self.assertIn('assert!(!cfg!(debug_assertions)', harness)
@@ -477,22 +466,19 @@ class FastOpenInventory(unittest.TestCase):
                         "authorized receive drain", "separate stages"):
             self.assertIn(channel, row["reason"])
         compatibility = next(r for r in ledger()["paragraphs"] if r["id"] == "7413-compatibility")
-        self.assertEqual(compatibility["status"], "TODO")
+        self.assertEqual(compatibility["status"], "exception")
         self.assertEqual(compatibility["quote"],
                          "One predominant requirement of TFO is to be fully compatible with existing TCP implementations, on both the client and server sides.")
 
-    def test_linux_matrix_is_partial_evidence_without_closing_compatibility_whole_quote(self):
+    def test_linux_matrix_backs_scoped_compatibility_exception(self):
         row = next(r for r in ledger()["paragraphs"] if r["id"] == "7413-compatibility")
-        self.assertEqual(row["status"], "TODO")
+        self.assertEqual(row["status"], "exception")
         self.assertEqual(row["quote"],
                          "One predominant requirement of TFO is to be fully compatible with existing TCP implementations, on both the client and server sides.")
-        for anchor in ("integration/rfc_host/run.py::matrix", "integration/rfc_host/src/main.rs::run",
-                       "integration/rfc_host/linux_peer.py::main", "integration/rfc_host/bridge.py::Bridge"):
-            self.assertIn(anchor, row["reason"])
-            path, symbol = anchor.split("::")
-            self.assertIn(symbol, (ROOT / path).read_text())
-        for fact in ("both roles", "IPv4/IPv6", "real AfPacket", "physical submission",
-                     "bidirectional stream hashes/EOF", "SO_RCVBUF growth", "AC27/T23 user disposition"):
+        self.assertIn("integration/rfc_host/run.py", row["reason"])
+        self.assertTrue((ROOT / "integration/rfc_host/run.py").is_file())
+        for fact in ("Linux IPv4/IPv6", "Kind 34 stripping", "SYN-data loss",
+                     "every existing external TCP implementation"):
             self.assertIn(fact, row["reason"])
 
     def test_verified_errata_are_explicit_without_rewriting_published_quotes(self):

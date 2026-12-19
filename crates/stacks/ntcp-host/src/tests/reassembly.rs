@@ -66,6 +66,41 @@ fn err_for(l: &mut RateLimiter, now: Instant, e: ReassemblyError, arr: Arrival, 
     let (k, ex) = e.message(); build(originate(l, now, k, ex, arr, inv, |_| 128)?, inv)
 }
 
+//= https://www.rfc-editor.org/rfc/rfc791#section-3.1
+//= type=test
+//# The copied flag indicates that this option is copied into all fragments on
+//# fragmentation.
+//#
+//#   0 = not copied
+//#   1 = copied
+//= https://www.rfc-editor.org/rfc/rfc791#section-3.2
+//= type=test
+//# The internet identification field (ID) is used together with the source
+//# and destination address, and the protocol fields, to identify datagram
+//# fragments for reassembly. The More Fragments flag bit (MF) is set if the
+//# datagram is not the last fragment. The Fragment Offset field identifies
+//# the fragment location, relative to the beginning of the original
+//# unfragmented datagram. Fragments are counted in units of 8 octets.
+//= https://www.rfc-editor.org/rfc/rfc8200#section-4.5
+//= type=test
+//# If any of the fragments being reassembled overlap with any other
+//# fragments being reassembled for the same packet, reassembly of that
+//# packet must be abandoned and all the fragments that have been received
+//# for that packet must be discarded, and no ICMP error messages should be
+//# sent.
+//= https://www.rfc-editor.org/rfc/rfc5722#section-4
+//= type=test
+//# When reassembling an IPv6 datagram, if one or more its constituent
+//# fragments is determined to be an overlapping fragment, the entire
+//# datagram (and any constituent fragments, including those not yet
+//# received) MUST be silently discarded.
+//= https://www.rfc-editor.org/rfc/rfc6946#section-4
+//= type=test
+//# A host that receives an IPv6 packet that includes a Fragment Header with
+//# the "Fragment Offset" equal to 0 and the "M" flag equal to 0 MUST process
+//# that packet in isolation from any other packets/fragments, even if such
+//# packets/fragments contain the same set {IPv6 Source Address, IPv6
+//# Destination Address, Fragment Identification}.
 #[test]
 fn limits_orders_validation_overlap_options_and_bounds() {
     let f = fixture();
@@ -193,6 +228,20 @@ fn every_ecn_combination_follows_the_published_table() {
     }
 }
 
+//= https://www.rfc-editor.org/rfc/rfc8200#section-4.5
+//= type=test
+//# If insufficient fragments are received to complete reassembly of a
+//# packet within 60 seconds of the reception of the first-arriving fragment
+//# of that packet, reassembly of that packet must be abandoned and all the
+//# fragments that have been received for that packet must be discarded. If
+//# the first fragment (i.e., the one with a Fragment Offset of zero) has
+//# been received, an ICMP Time Exceeded -- Fragment Reassembly Time
+//# Exceeded message should be sent to the source of that fragment.
+//= https://www.rfc-editor.org/rfc/rfc4443#section-2.4
+//= type=test
+//# (f) Finally, in order to limit the bandwidth and forwarding costs
+//# incurred by originating ICMPv6 error messages, an IPv6 node MUST limit
+//# the rate of ICMPv6 error messages it originates.
 #[test]
 fn expiry_retirement_scoped_keys_bounds_and_rate_limiting() {
     let (mut f, d) = (fixture(), data(1600, 15));
@@ -254,6 +303,38 @@ fn expiry_retirement_scoped_keys_bounds_and_rate_limiting() {
 //#      host -- e.g., a zero address, a loopback address, a
 //#      broadcast address, a multicast address, or a Class E
 //#      address.
+//= https://www.rfc-editor.org/rfc/rfc792#section-1
+//= type=test
+//# To avoid the infinite regress of messages about messages etc., no ICMP
+//# messages are sent about ICMP messages. Also ICMP messages are only sent
+//# about errors in handling fragment zero of fragemented datagrams. (Fragment
+//# zero has the fragment offeset equal zero).
+//= https://www.rfc-editor.org/rfc/rfc4443#section-2.4
+//= type=test
+//# (e) An ICMPv6 error message MUST NOT be originated as a result of
+//# receiving the following:
+//#
+//# (e.1) An ICMPv6 error message.
+//#
+//# (e.2) An ICMPv6 redirect message [IPv6-DISC].
+//#
+//# (e.3) A packet destined to an IPv6 multicast address. (There are two
+//# exceptions to this rule: (1) the Packet Too Big Message (Section 3.2) to
+//# allow Path MTU discovery to work for IPv6 multicast, and (2) the Parameter
+//# Problem Message, Code 2 (Section 3.4) reporting an unrecognized IPv6 option
+//# (see Section 4.2 of [IPv6]) that has the Option Type highest-order two bits
+//# set to 10).
+//#
+//# (e.4) A packet sent as a link-layer multicast (the exceptions from e.3
+//# apply to this case, too).
+//#
+//# (e.5) A packet sent as a link-layer broadcast (the exceptions from e.3
+//# apply to this case, too).
+//#
+//# (e.6) A packet whose source address does not uniquely identify a single
+//# node -- e.g., the IPv6 Unspecified Address, an IPv6 multicast address, or
+//# an address known by the ICMP message originator to be an IPv6 anycast
+//# address.
 #[test]
 fn error_suppression_is_family_specific() {
     let (f, mut lim, time, prob) = (fixture(), rl(unlimited()), ReassemblyError::TimeExceeded, ReassemblyError::ParameterProblem { code: 0, pointer: 4 });

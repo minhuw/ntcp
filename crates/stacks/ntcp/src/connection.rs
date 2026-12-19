@@ -2172,6 +2172,8 @@ impl Connection {
         Ok(connection)
     }
 
+    //= https://www.rfc-editor.org/rfc/rfc4987#section-3.6
+    //# If the SYN was not spoofed, then the acknowledgement number (along with several other fields) in the ACK that completes the handshake can be used to reconstruct the state to be put into the TCB.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn from_syn_cookie_in_endpoint(
         tuple: Tuple,

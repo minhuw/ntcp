@@ -522,6 +522,13 @@ impl Host {
         self.finish_reassembly(now, arrival, piece, frame, out, ipv6, ntcp_ip6::IPV6_HEADER, false)
     }
 
+    //= https://www.rfc-editor.org/rfc/rfc6946#section-4
+    //# Additionally, if any fragments with the same set {IPv6 Source Address,
+    //# IPv6 Destination Address, Fragment Identification} are present in the
+    //# fragment reassembly queue when the atomic fragment is received, such
+    //# fragments MUST NOT be discarded upon receipt of the "colliding" IPv6
+    //# atomic fragment, since IPv6 atomic fragments MUST NOT interfere with
+    //# "normal" fragmented traffic.
     #[allow(clippy::too_many_arguments)]
     fn finish_reassembly<'o>(
         &mut self,
@@ -989,6 +996,10 @@ impl Host {
         self.ipv4_header_errors += u64::from(ntcp_ip::header_error(frame, error));
     }
 
+    //= https://www.rfc-editor.org/rfc/rfc1122#section-3.2.2.5
+    //# A host SHOULD generate Parameter Problem messages.
+    //= https://www.rfc-editor.org/rfc/rfc792#section-5
+    //# If code = 0, identifies the octet where an error was detected.
     #[cold]
     #[inline(never)]
     pub(crate) fn on_ipv4_header_error(
@@ -1349,6 +1360,13 @@ impl Host {
     //= https://www.rfc-editor.org/rfc/rfc1122#section-3.2.2.6
     //# Every host MUST implement an ICMP Echo server function that
     //# receives Echo Requests and sends corresponding Echo Replies.
+    //= https://www.rfc-editor.org/rfc/rfc4443#section-4.2
+    //# Every node MUST implement an ICMPv6 Echo responder function that receives
+    //# Echo Requests and originates corresponding Echo Replies.
+    //= https://www.rfc-editor.org/rfc/rfc4443#section-4.2
+    //# The source address of an Echo Reply sent in response to a unicast Echo
+    //# Request message MUST be the same as the destination address of that Echo
+    //# Request message.
     fn echo(
         &mut self,
         endpoint: &ntcp::Endpoint,
@@ -1993,6 +2011,23 @@ fn ipv4_reply_egress_link(
         .map(|resolved| resolved.key().link())
 }
 
+//= https://www.rfc-editor.org/rfc/rfc1122#section-3.2.2
+//# An ICMP error message MUST NOT be sent as the result of
+//# receiving:
+//#
+//# *    an ICMP error message, or
+//#
+//# *    a datagram destined to an IP broadcast or IP multicast
+//#      address, or
+//#
+//# *    a datagram sent as a link-layer broadcast, or
+//#
+//# *    a non-initial fragment, or
+//#
+//# *    a datagram whose source address does not define a single
+//#      host -- e.g., a zero address, a loopback address, a
+//#      broadcast address, a multicast address, or a Class E
+//#      address.
 fn ipv4_subnet_broadcast_invoking(
     paths: &ntcp_path::PathService,
     ports: &[Option<crate::Port>],

@@ -4,6 +4,16 @@ use ntcp_path::*;
 
 fn svc(ctx: u64) -> PathService { new_service(ctx, limits(8, 12)) }
 
+//= https://www.rfc-editor.org/rfc/rfc2474#section-3
+//= type=test
+//# Six bits of the DS field are used as a codepoint (DSCP) to select the PHB a
+//# packet experiences at each node. A two-bit currently unused (CU) field is
+//# reserved and its definition and interpretation are outside the scope of
+//# this document.
+//= https://www.rfc-editor.org/rfc/rfc2474#section-4.1
+//= type=test
+//# The RECOMMENDED codepoint for the Default PHB is the bit pattern ' 000000';
+//# the value '000000' MUST map to a PHB that meets these specifications.
 #[test]
 fn route_specificity_metrics_shadowing_and_resolved_selection() {
     let mut s = svc(1);
@@ -68,6 +78,9 @@ fn route_specificity_metrics_shadowing_and_resolved_selection() {
     for x in [c, other, third] { let _ = s.release(x); }
 }
 
+//= https://www.rfc-editor.org/rfc/rfc4291#section-2.5.6
+//= type=test
+//# Link-Local addresses are for use on a single link.
 #[test]
 fn source_ownership_scoped_ipv6_foreign_handles_and_capacity() {
     let mut s = svc(4);

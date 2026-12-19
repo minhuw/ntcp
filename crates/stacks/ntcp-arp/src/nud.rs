@@ -262,6 +262,11 @@ impl<L: Copy + Eq, A: Copy + Eq, T: Copy + PartialEq> NudTable<L, A, T> {
     }
 
     /// Upper-layer confirmation: returns `(confirmed, rearmed_confirm_after)`.
+    //= https://www.rfc-editor.org/rfc/rfc4861#section-7.3.1
+    //# Positive confirmation can be gathered in two ways: hints from upper-layer
+    //# protocols that indicate a connection is making "forward progress", or
+    //# receipt of a Neighbor Advertisement message that is a response to a
+    //# Neighbor Solicitation message.
     pub fn confirm(
         &mut self,
         link: L,

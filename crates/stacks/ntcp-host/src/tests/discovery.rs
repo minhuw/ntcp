@@ -43,6 +43,53 @@ fn emit_res(a: &mut Side, now: u64, held: &mut Option<Vec<u8>>) -> Option<([u8; 
     submit_ok(a, now, att, &frame, 0); a.0.collect(&a.1).unwrap(); Some((mac, frame))
 }
 
+//= https://www.rfc-editor.org/rfc/rfc6980#section-5
+//= type=test
+//# Nodes MUST NOT employ IPv6 fragmentation for sending any of the
+//# following Neighbor Discovery and SEcure Neighbor Discovery messages:
+//#
+//# o Neighbor Solicitation
+//# o Neighbor Advertisement
+//# o Router Solicitation
+//# o Router Advertisement
+//# o Redirect
+//# o Certification Path Solicitation
+//= https://www.rfc-editor.org/rfc/rfc6980#section-5
+//= type=test
+//# Nodes MUST silently ignore the following Neighbor Discovery and SEcure
+//# Neighbor Discovery messages if the packets carrying them include an IPv6
+//# Fragmentation Header:
+//#
+//# o Neighbor Solicitation
+//# o Neighbor Advertisement
+//# o Router Solicitation
+//# o Router Advertisement
+//# o Redirect
+//# o Certification Path Solicitation
+//= https://www.rfc-editor.org/rfc/rfc4862#section-5.4
+//= type=test
+//# Duplicate Address Detection MUST be performed on all unicast addresses
+//# prior to assigning them to an interface, regardless of whether they are
+//# obtained through stateless autoconfiguration, DHCPv6, or manual
+//# configuration, with the following exceptions:
+//#
+//# - An interface whose DupAddrDetectTransmits variable is set to zero does
+//#   not perform Duplicate Address Detection.
+//= https://www.rfc-editor.org/rfc/rfc4862#section-5.4.2
+//= type=test
+//# To check an address, a node sends DupAddrDetectTransmits Neighbor
+//# Solicitations, each separated by RetransTimer milliseconds. The
+//# solicitation's Target Address is set to the address being checked, the IP
+//# source is set to the unspecified address, and the IP destination is set
+//# to the solicited-node multicast address of the target address.
+//= https://www.rfc-editor.org/rfc/rfc4862#section-5.4.3
+//= type=test
+//# In all cases, a node MUST NOT respond to a Neighbor Solicitation for a
+//# tentative address. If the source address of the Neighbor Solicitation is
+//# the unspecified address, the solicitation is from a node performing
+//# Duplicate Address Detection. If the solicitation is from another node,
+//# the tentative address is a duplicate and should not be used (by either
+//# node).
 #[test]
 fn dad_answers_validation_and_resolution_cache() {
     let (mut h, link) = nd_host_with(NdPort { dad_transmits: 1, ..NdPort::new(OWN) });
@@ -111,6 +158,12 @@ fn dad_answers_validation_and_resolution_cache() {
 //= type=test
 //= reason=No same-link bypass: PathService::select resolves an on-link route's next hop to the destination itself and keys, estimates and correlates that path exactly as a gateway path, so on-link destinations get the same shared estimate, Packet Too Big processing and PLPMTUD; the Host resolves the next hop by bounded host Neighbor Discovery (Host::resolve_neighbor holds output until an NS/NA exchange maps it), which changes no Path MTU state. Host test on_link_route_resolves_by_neighbor_discovery_and_keeps_pmtud: an on-link route is resolved by NS/NA before the SYN leaves and a downstream PTB correlated with a definitely submitted data segment lowers the path estimate to 1280 while the 1500 first-hop fact stays; core wire test ipv6_same_prefix_proxy_wire_path_does_not_bypass_downstream_ptb: 1500-to-1280 feedback, bounded repair and real receiver progress for a same-/64 peer. Namespace evidence (T19, AC-22; integration/rfc_host nd-proxy cases): the native runtime selects a destination inside its /64 through its on-link route, and a Linux router answers its Neighbor Solicitation for that destination, which lies behind it, as an NDP proxy (proxy_ndp with ip -6 neigh add proxy); no native segment precedes the solicited proxy NA and every segment carries the router's MAC with the destination's IPv6 address. After the router's downstream link falls from 1500 to 1280 its kernel-generated PTB (MTU 1280, valid checksum, Icmp6OutPktTooBigs rising by the PTBs captured) quotes a captured native packet larger than 1280, the dropped range is repaired in packets of at most 1280 octets, complete bidirectional hashed streams reach EOF with the native runtime as client and as server, the 1500-octet first-hop MTU stays, and existing and new sockets report 1280 through IPV6_MTU. The black-hole variant (the router's outgoing PTBs dropped by an owned nft rule) still delivers the stream through connection-local PLPMTUD fallback without a shared-estimate change, and the gateway variant shows the same PTB processing through an io.gateway route resolved by NS/NA.
 //# Note that Path MTU Discovery must be performed even in cases where a node "thinks" a destination is attached to the same link as itself, as it might have a PMTU lower than the link MTU. In a situation such as when a neighboring router acts as proxy [ND] for some destination, the destination can appear to be directly connected, but it is in fact more than one hop away.
+//= https://www.rfc-editor.org/rfc/rfc4861#section-7.3.1
+//= type=test
+//# Positive confirmation can be gathered in two ways: hints from upper-layer
+//# protocols that indicate a connection is making "forward progress", or
+//# receipt of a Neighbor Advertisement message that is a response to a
+//# Neighbor Solicitation message.
 fn on_link_route_resolves_by_neighbor_discovery_and_keeps_pmtud() {
     let (cfg, (local, remote)) = (config(2), addresses(true));
     let (target, own6) = (v6_addr(remote.ip()), v6_addr(local.ip()));
@@ -177,4 +230,39 @@ fn icmp_output_neighbor_resolution_and_failure() {
     input_plain(&mut a, 1, &req(unres, 1)).unwrap(); assert_eq!(drain(&mut a, 1), None);
     for _ in 0..3 { let (.., t) = nd_out(&mut a.0, link, now).unwrap(); a.0.complete_neighbor_output(t, BackendOutcome::Submitted, now).unwrap(); now += SECOND; a.0.service_neighbors(now); }
     assert_eq!((a.0.neighbor(link, unres), a.0.icmp_output_pending(), a.0.icmp_output_counters().unsent), (None, 0, 1));
+}
+
+//= https://www.rfc-editor.org/rfc/rfc4291#section-2.5.2
+//= type=test
+//# The address 0:0:0:0:0:0:0:0 is called the unspecified address. It must
+//# never be assigned to any node. It indicates the absence of an address.
+#[test]
+fn unspecified_ipv6_address_cannot_be_assigned_to_host() {
+    // Neighbor-enabled link: Host::add_neighbor_address rejects `::` with DAD off or on,
+    // registering neither a neighbor address nor a local source, and emitting no DAD probe.
+    for dad_transmits in [0, 1] {
+        let (mut h, link) = nd_host_with(NdPort { dad_transmits, ..NdPort::new(OWN) });
+        assert_eq!(
+            h.add_neighbor_address(link, Ipv6Addr::UNSPECIFIED),
+            Err(Error::Path(path::Error::InvalidArgument))
+        );
+        assert_eq!(h.neighbor_address_state(link, Ipv6Addr::UNSPECIFIED), None);
+        assert!(h.paths().sources().next().is_none());
+        assert!(nd_out(&mut h, link, SECOND).is_none());
+    }
+
+    // Non-neighbor link: ScopedAddress rejects `::` (unscoped and link-scoped), preventing
+    // Host::register_source from ever assigning `::` to a node, while a unicast source succeeds.
+    let cfg = config(1);
+    let (p, l) = managed_limits(&cfg, 1, 2, 2, 2, 0).unwrap();
+    let mut plain = Host::new(ContextId::new(42), p, l, cfg.connection.timebase, [2; 16]).unwrap();
+    let link = plain
+        .register_link(InterfaceKey(1), 1500, nd_recv_caps(1500), Forwarding::Forwarder(ForwarderId(1)))
+        .unwrap()
+        .link();
+    assert_eq!(ScopedAddress::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), None), Err(path::Error::InvalidArgument));
+    assert_eq!(ScopedAddress::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), Some(link)), Err(path::Error::InvalidArgument));
+    plain.register_source(unscoped(IpAddr::V6("2001:db8::1".parse().unwrap())), link).unwrap();
+    assert_eq!(plain.paths().sources().count(), 1);
+    assert!(!crate::reassembly::admissible_source(IpAddr::V6(Ipv6Addr::UNSPECIFIED)));
 }

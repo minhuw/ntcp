@@ -1,0 +1,11 @@
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc4291#section-2.5.2"
+quote = "The address 0:0:0:0:0:0:0:0 is called the unspecified address. It must never be assigned to any node. It indicates the absence of an address."
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc4291#section-2.5.6"
+quote = "Link-Local addresses are for use on a single link."
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc4291#section-2.7.1"
+quote = "A Solicited-Node multicast address is formed by taking the low-order 24 bits of an address (unicast or anycast) and appending those bits to the prefix FF02:0:0:0:0:1:FF00::/104"

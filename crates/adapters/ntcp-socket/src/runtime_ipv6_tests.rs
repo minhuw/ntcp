@@ -425,6 +425,17 @@ fn neighbor_discovery_ports_keep_path_mtu_per_link() {
     assert!(lens[0].iter().all(|&n| n <= 1300) && lens[0].contains(&1300) && lens[1].contains(&1400));
 }
 
+//= https://www.rfc-editor.org/rfc/rfc3493#section-3.7
+//= type=test
+//# The IPv4 address is encoded into the low-order 32 bits of the IPv6
+//# address, and the high-order 96 bits hold the fixed prefix
+//# 0:0:0:0:0:FFFF.
+//= https://www.rfc-editor.org/rfc/rfc3493#section-5.3
+//= type=test
+//# When this option is turned on, the socket can be used to send and
+//# receive IPv6 packets only. This is an IPPROTO_IPV6 level option.
+//# This option takes an int value. This is a boolean option. By
+//# default this option is turned off.
 #[test]
 fn mapped_ipv6_stream_v6only_options_child_inheritance_and_zero_copy() {
     let owner4 = |last: u8| owner_at(Ipv4Addr::new(192, 0, 2, last).into(), true, 0, Vec::new(), false);

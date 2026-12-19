@@ -96,6 +96,19 @@ fn routed_pair(id: u64, cfg: EndpointConfig, gso: bool) -> (Side, Side, Connecti
 }
 fn srh_seq(f: &[u8]) -> u32 { u32::from_be_bytes(f[H + 4..H + 8].try_into().unwrap()) }
 
+//= https://www.rfc-editor.org/rfc/rfc7112#section-5
+//= type=test
+//# When a host fragments an IPv6 datagram, it MUST include the entire IPv6
+//# Header Chain in the First Fragment.
+//= https://www.rfc-editor.org/rfc/rfc8754#section-4.1
+//= type=test
+//# The Next Header and Hdr Ext Len fields are set as specified in [RFC8200].
+//# The Routing Type field is set to 4. The DA of the packet is set with the
+//# value of the first segment. The first element of the SRH Segment List is
+//# the ultimate segment. The second element is the penultimate segment, and so
+//# on. The Segments Left field is set to n-1, where n is the number of
+//# elements in the SR Policy. The Last Entry field is set to n-1, where n is
+//# the number of elements in the SR Policy.
 #[test]
 fn udp_refuse_probe_fragment_and_quote_validation_over_srh() {
     let (local, remote) = addresses(true);

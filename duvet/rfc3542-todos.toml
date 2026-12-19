@@ -1,1 +1,6 @@
-# All selected RFC 3542 obligations have source and executable test evidence.
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc3542#section-4.1"
+reason = "Per RFC 3542 section 4.1 and Linux TCP, sendmsg() per-datagram ancillary outgoing options are not supported on TCP sockets; applications configure outgoing IPv6 parameters via sticky setsockopt() options (IPV6_TCLASS, IPV6_UNICAST_HOPS). Distinct from Linux-compatible TCP recvmsg() cmsg delivery for IPV6_RECVTCLASS and IPV6_RECVPKTINFO (3542-recvtclass, 3542-recvpktinfo)."
+quote = '''
+It is not possible to use ancillary data to transmit the above options for TCP since there is not a one-to-one mapping between send operations and the TCP segments being transmitted.
+'''

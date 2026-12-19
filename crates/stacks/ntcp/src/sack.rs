@@ -221,6 +221,8 @@ impl Scoreboard {
             );
             outcome.dsack = below || contained;
             if outcome.dsack {
+                //= https://www.rfc-editor.org/rfc/rfc3708#section-3
+                //# (A.1) If the SACK scoreboard is empty (i.e., the TCP sender has received no SACK information from the receiver) and the left edge of the incoming DSACK is equal to SND.UNA, processing of this DSACK MUST be terminated and the congestion control state MUST NOT be reverted during the current window of data.
                 outcome.dsack_range = Some((left, right));
             }
         }

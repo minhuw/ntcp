@@ -30,6 +30,17 @@ pub enum Error {
 //# The checksum field is the 16 bit one's complement of the one's complement
 //# sum of all 16 bit words in the header. For purposes of computing the
 //# checksum, the value of the checksum field is zero.
+//= https://www.rfc-editor.org/rfc/rfc1071#section-1
+//# (1) Adjacent octets to be checksummed are paired to form 16-bit integers,
+//# and the 1's complement sum of these 16-bit integers is formed.
+//#
+//# (2) To generate a checksum, the checksum field itself is cleared, the
+//# 16-bit 1's complement sum is computed over the octets concerned, and the
+//# 1's complement of this sum is placed in the checksum field.
+//#
+//# (3) To check a checksum, the 1's complement sum is computed over the same
+//# set of octets, including the checksum field. If the result is all 1 bits
+//# (-0 in 1's complement arithmetic), the check succeeds.
 #[inline]
 pub fn checksum(bytes: &[u8]) -> u16 {
     checksum_with_sum(bytes, 0)
@@ -37,6 +48,9 @@ pub fn checksum(bytes: &[u8]) -> u16 {
 
 /// The Internet checksum with the sum of an even-length prefix. The prefix
 /// may still contain carries (e.g. addresses and TCP header fields).
+//= https://www.rfc-editor.org/rfc/rfc1071#section-2
+//# As long as the even/odd assignment of bytes is respected, the sum can be
+//# done in any order, and it can be arbitrarily split into groups.
 #[inline]
 pub fn checksum_with_sum(bytes: &[u8], prefix: u64) -> u16 {
     // Even a slice larger than the IPv6 jumbogram limit has a bounded sum.
@@ -74,6 +88,10 @@ fn checksum_block(bytes: &[u8], prefix: u64) -> u16 {
     checksum_scalar(bytes, prefix)
 }
 
+//= https://www.rfc-editor.org/rfc/rfc1071#section-1
+//# On a 2's complement machine, the 1's complement sum must be computed by
+//# means of an "end around carry", i.e., any overflows from the most
+//# significant bits are added into the least significant bits.
 #[inline]
 fn checksum_scalar(bytes: &[u8], prefix: u64) -> u16 {
     // Sum native words with end-around carry. Two independent chains
@@ -131,6 +149,8 @@ fn checksum_scalar(bytes: &[u8], prefix: u64) -> u16 {
 }
 
 pub const PROTOCOL_TCP: u8 = 6;
+//= https://www.rfc-editor.org/rfc/rfc768#section-7
+//# This is protocol 17 (21 octal) when used in the Internet Protocol.
 pub const PROTOCOL_UDP: u8 = 17;
 pub const UDP_HEADER: usize = 8;
 
@@ -140,6 +160,11 @@ pub const UDP_HEADER: usize = 8;
 // source route or an IPv6 Routing header places an intermediate hop in the
 // header (`ipv6::Chain::final_destination`). A correctly sealed
 // `upper` yields zero.
+//= https://www.rfc-editor.org/rfc/rfc768#section-3
+//# Checksum is the 16-bit one's complement of the one's complement sum of a
+//# pseudo header of information from the IP header, the UDP header, and the
+//# data, padded with zero octets at the end (if necessary) to make a multiple
+//# of two octets.
 pub fn pseudo_header_checksum(
     source: IpAddr,
     destination: IpAddr,
@@ -190,6 +215,13 @@ pub struct Udp<'a> {
 // transmitted zero means "no checksum" to IPv4 receivers. Source port zero is
 // RFC 768's "not used" value; destination port zero names no receiver. The
 // payload is never modified; on error only the header bytes may be.
+//= https://www.rfc-editor.org/rfc/rfc768#section-3
+//# If the computed checksum is zero, it is transmitted as all ones (the
+//# equivalent in one's complement arithmetic). An all zero transmitted
+//# checksum value means that the transmitter generated no checksum (for
+//# debugging or for higher level protocols that don't care).
+//= https://www.rfc-editor.org/rfc/rfc8085#section-3.4
+//# Applications SHOULD enable UDP checksums [RFC1122].
 pub fn encode_udp(
     source: IpAddr,
     destination: IpAddr,
@@ -227,6 +259,13 @@ pub fn encode_udp(
 // octets beyond it are not datagram data. A received zero checksum means the
 // IPv4 sender computed none; IPv6 forbids it (RFC 8200 section 8.1), so it is
 // rejected there like any other checksum failure.
+//= https://www.rfc-editor.org/rfc/rfc768#section-3
+//# Length is the length in octets of this user datagram including this header
+//# and the data. (This means the minimum value of the length is eight.)
+//= https://www.rfc-editor.org/rfc/rfc8085#section-3.4
+//# When UDP is used over IPv6, the UDP checksum is relied upon to protect both
+//# the IPv6 and UDP headers from corruption (because IPv6 lacks a checksum)
+//# and MUST be used as specified in [RFC2460].
 pub fn parse_udp(source: IpAddr, destination: IpAddr, payload: &[u8]) -> Result<Udp<'_>, Error> {
     let header = payload.get(..UDP_HEADER).ok_or(Error::Truncated)?;
     let len = usize::from(u16::from_be_bytes([header[4], header[5]]));
@@ -266,6 +305,18 @@ mod tests {
         !(sum as u16)
     }
 
+    //= https://www.rfc-editor.org/rfc/rfc1071#section-1
+    //= type=test
+    //# (1) Adjacent octets to be checksummed are paired to form 16-bit integers,
+    //# and the 1's complement sum of these 16-bit integers is formed.
+    //#
+    //# (2) To generate a checksum, the checksum field itself is cleared, the
+    //# 16-bit 1's complement sum is computed over the octets concerned, and the
+    //# 1's complement of this sum is placed in the checksum field.
+    //#
+    //# (3) To check a checksum, the 1's complement sum is computed over the same
+    //# set of octets, including the checksum field. If the result is all 1 bits
+    //# (-0 in 1's complement arithmetic), the check succeeds.
     #[test]
     fn wide_sum_matches_the_word_reference() {
         let mut state = 0x2545_f491_u32;
@@ -323,6 +374,11 @@ mod tests {
         }
     }
 
+    //= https://www.rfc-editor.org/rfc/rfc1071#section-1
+    //= type=test
+    //# On a 2's complement machine, the 1's complement sum must be computed by
+    //# means of an "end around carry", i.e., any overflows from the most
+    //# significant bits are added into the least significant bits.
     #[test]
     fn checksum_keeps_carries_across_vector_runs() {
         let mut storage = [0u8; 2 * 65536 + 100];
@@ -359,6 +415,10 @@ mod tests {
         }
     }
 
+    //= https://www.rfc-editor.org/rfc/rfc1071#section-2
+    //= type=test
+    //# As long as the even/odd assignment of bytes is respected, the sum can be
+    //# done in any order, and it can be arbitrarily split into groups.
     #[test]
     fn chunked_prefix_checksum_matches_reference() {
         let mut state = 0x9e37_79b9_u32;

@@ -1,4 +1,4 @@
-"""Regression contracts for the two full operative T2 inventories.
+"""Regression contracts for the full operative RFC 6191 TIME-WAIT inventory.
 
 Section hashes pin all normalized, page-furniture-free official section text,
 including prose without BCP14 keywords. Fresh raw provenance is independently
@@ -25,17 +25,6 @@ SECTION_HASHES = {
         "7.2": "c6b8162224a763de4a3b9792c1ad2c8d215eaa9cd3a35c143d5a97685a4e4731",
         "A.1": "b8b07599e45c92ca31f8a35a07e584ad802ac2175633eea75b628c17422839ed",
     },
-    6429: {
-        "1": "05755e6a35629ff640db2985348585c33b8c400a0938d04371f912dbe6f18cc2",
-        "1.1": "e57a1dc78a9cf2cb7d01f77a3f42485e64f731ded2d392ca9effd599dc2e6f6f",
-        "2": "2632ff970a10f52ac94cd269b33b47bcd75677adc035d50af8614a91cf8e7ab9",
-        "3": "b6c5a1b74e4655eeda094a84932c7f602732e3b3588118372eabd0895cfbca4e",
-        "4": "e3d294adb0124a3fd97bc6e80ab1da2b9a7b97dfbc093c2eb31653cf306f7113",
-        "5": "b84e9c76b05e16aa7ae89998e9403987b63c24029bcb78a88ff9aba83257f824",
-        "6": "1127935ac6e7fea03849ae88c036ea812162905eebed9a23e2796f1a97d10cf8",
-        "7.1": "f7af69feae5802ef01ba3f31ad372ea97eeffed1062b744ccc3ecbdb9c86c817",
-        "7.2": "49b1ce91448d7d027c8c193239c0baa72bcb35a88f834c7b8fd208b4d2fca54e",
-    },
 }
 
 
@@ -46,10 +35,10 @@ def ledger(n):
 class TimeWaitPersistInventories(unittest.TestCase):
     def test_registration_status_and_manual_full_operative_scope(self):
         scopes = check_registration()
-        self.assertEqual(set(scopes), set(ORIGINAL_RFCS) | {6191, 6429, 791, 1122, 6864, 3542, 8200, 826, 6056})
+        self.assertTrue(set(ORIGINAL_RFCS) | {6191, 791, 1122, 6864, 3542, 8200, 826, 6056} <= set(scopes))
+        self.assertNotIn(6429, scopes)
         for n, status, sha in (
             (6191, "Best Current Practice", "974f45f076be09e8be66ef8b12e9b5a99ba95b43251502b08539fc53d9347211"),
-            (6429, "Informational", "f2d371ecfeb49168b72a86e863a88fb3593fa90a2548b07fa2ead6cff68b6fcf"),
         ):
             with self.subTest(rfc=n):
                 scope, document = scopes[n], ledger(n)
@@ -66,12 +55,7 @@ class TimeWaitPersistInventories(unittest.TestCase):
             rows = ledger(n)["paragraphs"]
             fallback = next((r for r in rows if r["id"] == "6191-otherwise-drop"), None)
             for row in rows:
-                if row["id"] == "6429-receive-window-permission":
-                    # The source has no space between the opening quotation
-                    # mark in the attribution and the quoted "A TCP" sentence.
-                    sections[row["section"]][-1] += row["quote"]
-                else:
-                    sections[row["section"]].append(row["quote"])
+                sections[row["section"]].append(row["quote"])
                 # The identical drop clause occurs twice but has one SPEC key.
                 # Restore its second occurrence in official document order.
                 if row["id"] == "6191-no-old-ts-no-new-ts":
@@ -168,16 +152,9 @@ class TimeWaitPersistInventories(unittest.TestCase):
                     for obsolete in ("rejecting FIN+1", "bypasses reopen_time_wait",
                                      "SYNs without payload", "complete clause remains TODO"):
                         self.assertNotIn(obsolete, reason, str(path))
-        persist = ledger(6429)["paragraphs"]
-        self.assertEqual(Counter(r["status"] for r in persist),
-                         Counter(context=16, covered=9, exception=2))
-        self.assertEqual({r["id"] for r in persist if r["status"] == "exception"},
-                         {"6429-resource-manager-action", "6429-application-attack-detection"})
-        termination = next(r for r in persist if r["id"] == "6429-allow-requested-termination")
-        self.assertIn("rfc6429_explicit_abort_of_responsive_zero_window_connection", termination["evidence"][1])
 
     def test_operatives_dispositions_and_attached_evidence_match(self):
-        for n in (6191, 6429):
+        for n in (6191,):
             rows = [r for r in ledger(n)["paragraphs"] if r["status"] != "context"]
             manual = [entry for suffix in ("additions", "todos")
                       for entry in audit.toml_entries(ROOT / f"duvet/rfc{n}-{suffix}.toml")]

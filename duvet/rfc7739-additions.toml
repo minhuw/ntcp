@@ -1,0 +1,7 @@
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc7739#section-4"
+quote = "From a security standpoint, unpredictable Identification values are desirable. However, this is somewhat at odds with the \"reuse\" requirements specified in [RFC2460], that specifies that an Identification value must be different than that employed for any other fragmented packet sent recently with the same Source Address and Destination Address."
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc7739#section-5.2"
+quote = "With such a scheme, the Identification of each fragmented datagram would be selected as: Identification = random() where \"random()\" is the PRNG."

@@ -39,6 +39,60 @@ fn problem(s: &mut Side, now: u64, local: IpAddr, remote: IpAddr, inv: &[u8]) ->
     (m[1], u32::from_be_bytes(m[4..8].try_into().unwrap()))
 }
 
+//= https://www.rfc-editor.org/rfc/rfc8200#section-4
+//= type=test
+//# If, as a result of processing a header, the destination node is required
+//# to proceed to the next header but the Next Header value in the current
+//# header is unrecognized by the node, it should discard the packet and
+//# send an ICMP Parameter Problem message to the source of the packet, with
+//# an ICMP Code value of 1 ("unrecognized Next Header type encountered")
+//# and the ICMP Pointer field containing the offset of the unrecognized
+//# value within the original packet.
+//= https://www.rfc-editor.org/rfc/rfc8200#section-4.2
+//= type=test
+//# The Option Type identifiers are internally encoded such that their
+//# highest-order 2 bits specify the action that must be taken if the processing
+//# IPv6 node does not recognize the Option Type:
+//#
+//#    00 - skip over this option and continue processing the header.
+//#
+//#    01 - discard the packet.
+//= https://www.rfc-editor.org/rfc/rfc8200#section-4.2
+//= type=test
+//#    11 - discard the packet and, only if the packet's Destination
+//#         Address was not a multicast address, send an ICMP Parameter
+//#         Problem, Code 2, message to the packet's Source Address,
+//#         pointing to the unrecognized Option Type.
+//= https://www.rfc-editor.org/rfc/rfc8200#section-4.4
+//= type=test
+//# If Segments Left is zero, the node must ignore the Routing header and
+//# proceed to process the next header in the packet, whose type is identified
+//# by the Next Header field in the Routing header. If Segments Left is
+//# non-zero, the node must discard the packet and send an ICMP Parameter
+//# Problem, Code 0, message to the packet's Source Address, pointing to the
+//# unrecognized Routing Type.
+//= https://www.rfc-editor.org/rfc/rfc4443#section-3.4
+//= type=test
+//# If an IPv6 node processing a packet finds a problem with a field in the
+//# IPv6 header or extension headers such that it cannot complete processing
+//# the packet, it MUST discard the packet and SHOULD originate an ICMPv6
+//# Parameter Problem message to the packet's source
+//= https://www.rfc-editor.org/rfc/rfc5095#section-3
+//= type=test
+//# An IPv6 node that receives a packet with a destination address assigned to
+//# it and that contains an RH0 extension header MUST NOT execute the algorithm
+//# specified in the latter part of Section 4.4 of [RFC2460] for RH0. Instead,
+//# such packets MUST be processed according to the behaviour specified in
+//# Section 4.4 of [RFC2460] for a datagram that includes an unrecognised
+//# Routing Type value, namely:
+//#
+//#    If Segments Left is zero, the node must ignore the Routing header and
+//#    proceed to process the next header in the packet, whose type is
+//#    identified by the Next Header field in the Routing header.
+//#
+//#    If Segments Left is non-zero, the node must discard the packet and
+//#    send an ICMP Parameter Problem, Code 0, message to the packet's Source
+//#    Address, pointing to the unrecognized Routing Type.
 #[test]
 fn extension_dispatch_refusals_suppression_and_port_unreachable() {
     let (cfg, (local, remote)) = (config(4), addresses(true));
@@ -84,6 +138,9 @@ fn extension_dispatch_refusals_suppression_and_port_unreachable() {
     assert!(input_plain(&mut a, 21 * sec, &req).is_err() && problem(&mut a, 21 * sec, local.ip(), remote.ip(), &req) == (1, 40));
     let mut mcast = chain(&base, &[(60, ext(&[0x9e, 0]))]); mcast[8] = 0xff;
     assert!(input_plain(&mut a, 22 * sec, &mcast).is_err() && drain_icmp(&mut a, 22 * sec).is_empty());
+    // Unicast-only host scope: IPv6 multicast Destination Address (ff00::/8) with action 10 is rejected silently.
+    let mut mcast_dst = chain(&base, &[(60, ext(&[0x9e, 0]))]); mcast_dst[24] = 0xff;
+    assert!(input_plain(&mut a, 23 * sec, &mcast_dst).is_err() && drain_icmp(&mut a, 23 * sec).is_empty());
 
     let (mut a, mut out) = (side(local, 84, &cfg, REASM), vec![0; 8192]);
     let (rep_f, unl_f, rtd_f) = (chain(&base, &[(60, ext(&[0x9e, 0]))]), chain(&base, &[(60, ext(&[0xde, 0]))]), chain(&base, &[(43, rth(0, 1, 2))]));
@@ -100,6 +157,34 @@ fn extension_dispatch_refusals_suppression_and_port_unreachable() {
     assert!(proc.link_multicast() && a.0.input_datagram(&mut a.1, 2, proc, RxPacketMetadata::default(), 0) == Ok(ntcp::InputDisposition::Dropped) && drain_icmp(&mut a, 2).is_empty());
 }
 
+//= https://www.rfc-editor.org/rfc/rfc8200#section-4.5
+//= type=test
+//# If the length of a fragment, as derived from the fragment packet's
+//# Payload Length field, is not a multiple of 8 octets and the M flag of
+//# that fragment is 1, then that fragment must be discarded and an ICMP
+//# Parameter Problem, Code 0, message should be sent to the source of the
+//# fragment, pointing to the Payload Length field of the fragment packet.
+//= https://www.rfc-editor.org/rfc/rfc8200#section-4.5
+//= type=test
+//# If the length and offset of a fragment are such that the Payload Length
+//# of the packet reassembled from that fragment would exceed 65,535 octets,
+//# then that fragment must be discarded
+//= https://www.rfc-editor.org/rfc/rfc6946#section-4
+//= type=test
+//# Additionally, if any fragments with the same set {IPv6 Source Address,
+//# IPv6 Destination Address, Fragment Identification} are present in the
+//# fragment reassembly queue when the atomic fragment is received, such
+//# fragments MUST NOT be discarded upon receipt of the "colliding" IPv6
+//# atomic fragment, since IPv6 atomic fragments MUST NOT interfere with
+//# "normal" fragmented traffic.
+//= https://www.rfc-editor.org/rfc/rfc7112#section-5
+//= type=test
+//# If a host or intermediate system discards a First Fragment because it
+//# does not satisfy the above-stated requirement and sends an ICMPv6 error
+//# message due to the discard, then the ICMPv6 error message MUST be Type 4
+//# ("Parameter Problem") and MUST use Code 3 ("First Fragment has incomplete
+//# IPv6 Header Chain"). The Pointer field contained by the ICMPv6 Parameter
+//# Problem message MUST be set to zero.
 #[test]
 fn extension_reassembly_and_fragment_errors() {
     let (cfg, (local, remote)) = (config(2), addresses(true));

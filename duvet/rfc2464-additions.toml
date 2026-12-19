@@ -1,0 +1,7 @@
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc2464#section-3"
+quote = "IPv6 packets are transmitted in standard Ethernet frames. The Ethernet header contains the Destination and Source Ethernet addresses and the Ethernet type code, which must contain the value 86DD hexadecimal. The data field contains the IPv6 header followed immediately by the payload, and possibly padding octets to meet the minimum frame size for the Ethernet link."
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc2464#section-7"
+quote = "An IPv6 packet with a multicast destination address DST, consisting of the sixteen octets DST[1] through DST[16], is transmitted to the Ethernet multicast address whose first two octets are the value 3333 hexadecimal and whose last four octets are the last four octets of DST."

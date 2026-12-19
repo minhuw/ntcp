@@ -55,6 +55,8 @@ pub fn parse_gro_candidate(frame: &[u8], local_mac: [u8; 6]) -> Option<GroSegmen
     let flags = tcp[13];
     // RFC 9768 §3.3.4: reject segments with AE (byte 12 bit 0) or reserved bits set,
     // CWR/ECE flags, or IP-ECN CE codepoint so AccECN counters and flags are never merged.
+    //= https://www.rfc-editor.org/rfc/rfc9768#section-3.3.4
+    //# Current offload hardware ejects a segment from the coalescing process whenever the TCP-ECN flags change.
     if tcp_hdr_len < 20
         || payload_len == 0
         || (tcp[12] & 0x0f) != 0
@@ -134,6 +136,9 @@ mod tests {
     }
 
     #[test]
+    //= https://www.rfc-editor.org/rfc/rfc9768#section-3.3.4
+    //= type=test
+    //# Current offload hardware ejects a segment from the coalescing process whenever the TCP-ECN flags change.
     fn gro_rejects_ae_reserved_ecn_flags_and_ce() {
         // Normal ACK / ACK|PSH with Not-ECT, ECT(1), ECT(0) are accepted (20B and 32B TS).
         for with_ts in [false, true] {

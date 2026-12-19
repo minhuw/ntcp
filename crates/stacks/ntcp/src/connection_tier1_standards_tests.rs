@@ -164,6 +164,12 @@ fn cubic_ratelimited_increase_bounds_ss_and_ca_without_knob() {
 }
 
 #[test]
+//= https://www.rfc-editor.org/rfc/rfc8511#section-3
+//= type=test
+//# As permitted by RFC 8311, this document specifies a sender-side change to TCP where receipt of a packet with the ECN-Echo flag SHOULD trigger the TCP source to set the slow start threshold (ssthresh) to 0.8 times the FlightSize, with a lower bound of 2 * SMSS applied to the result (where SMSS stands for Sender Maximum Segment Size)). As in [RFC5681], the TCP sender also reduces the cwnd value to no more than the new ssthresh value.
+//= https://www.rfc-editor.org/rfc/rfc8511#section-3.1
+//= type=test
+//# ABE does not change the value of beta_{loss} used by current TCP implementations.
 fn abe_reno_pure_ecn_vs_loss_and_ecn_then_loss_override() {
     // 1) Pure ECN-CE on Reno: abe=true uses beta_ecn=0.8 (8000), abe=false uses beta_loss=0.5 (5000).
     for (abe, expected) in [(false, 5000u32), (true, 8000u32)] {
@@ -317,6 +323,9 @@ fn abe_reno_pure_ecn_vs_loss_and_ecn_then_loss_override() {
 }
 
 #[test]
+//= https://www.rfc-editor.org/rfc/rfc8511#section-3.1
+//= type=test
+//# The results of these tests indicate that CUBIC connections benefit from beta_{ecn} of 0.85 (cf. beta_{loss} = 0.7), and NewReno connections see improvements with beta_{ecn} in the range 0.7 to 0.85 (cf. beta_{loss} = 0.5).
 fn abe_cubic_pure_ecn_fast_convergence_west_prr_and_loss_override() {
     // 1) Pure ECN-CE on CUBIC with PRR: abe=false -> 0.7 (7000); abe=true -> 0.85 (8500), ecn_prr aligned.
     for (abe, expected) in [(false, 7000u32), (true, 8500u32)] {
@@ -437,6 +446,18 @@ fn abe_cubic_pure_ecn_fast_convergence_west_prr_and_loss_override() {
 }
 
 #[test]
+//= https://www.rfc-editor.org/rfc/rfc5682#section-2.1
+//= type=test
+//# 1) When the retransmission timer expires, retransmit the first unacknowledged segment and set SpuriousRecovery to FALSE.
+//= https://www.rfc-editor.org/rfc/rfc5682#section-2.1
+//= type=test
+//# b) Else, if the acknowledgment advances the window AND the Acknowledgment field does not cover "recover", transmit up to two new (previously unsent) segments and enter step 3 of this algorithm.
+//= https://www.rfc-editor.org/rfc/rfc5682#section-2.1
+//= type=test
+//# b) If the acknowledgment advances the window (i.e., if it acknowledges data that was not retransmitted after the timeout), declare the timeout spurious, set SpuriousRecovery to SPUR_TO, and set the value of the "recover" variable to SND.UNA (the oldest unacknowledged sequence number [Pos81]).
+//= https://www.rfc-editor.org/rfc/rfc4015#section-3.1
+//= type=test
+//# (9) Reverse the congestion control state: If the acceptable ACK has the ECN-Echo flag [RFC3168] set, then proceed to step (DONE); else set cwnd <- FlightSize + min (bytes_acked, IW) ssthresh <- pipe_prev Proceed to step (DONE).
 fn frto_basic_spurious_rto_sends_two_new_segments_and_undoes_cc() {
     for alg in [CongestionAlgorithm::Reno, CongestionAlgorithm::Cubic] {
         for iss in [100u32, u32::MAX - 2500] {
@@ -492,6 +513,9 @@ fn frto_basic_spurious_rto_sends_two_new_segments_and_undoes_cc() {
 }
 
 #[test]
+//= https://www.rfc-editor.org/rfc/rfc5682#section-2.1
+//= type=test
+//# a) If the acknowledgment is a duplicate ACK, set the congestion window to no more than 3 * MSS (where MSS indicates Maximum Segment Size), and continue with the slow-start algorithm retransmitting unacknowledged segments.
 fn frto_basic_step2a_and_step3a_fallback_to_conventional_rto() {
     let base_cfg = ConnectionConfig {
         frto: true,
@@ -569,6 +593,12 @@ fn frto_basic_step2a_and_step3a_fallback_to_conventional_rto() {
 }
 
 #[test]
+//= https://www.rfc-editor.org/rfc/rfc5682#section-3.1
+//= type=test
+//# If duplicate ACKs arrive before the cumulative acknowledgment for retransmitted data, adjust the scoreboard according to the incoming SACK information. Stay in step 2 and wait for the next new acknowledgment.
+//= https://www.rfc-editor.org/rfc/rfc5682#section-3.1
+//= type=test
+//# b) If the Cumulative Acknowledgment field or a SACK information in the ACK does not cover more than "RecoveryPoint" AND it acknowledges data that was not acknowledged earlier (either with cumulative acknowledgment or using SACK information), declare the timeout spurious and set SpuriousRecovery to SPUR_TO.
 fn frto_sack_enhanced_spurious_fallback_and_rack_unmark() {
     let make = |alg: CongestionAlgorithm, iss: u32| {
         let cfg = ConnectionConfig {
@@ -660,6 +690,9 @@ fn frto_sack_enhanced_spurious_fallback_and_rack_unmark() {
 }
 
 #[test]
+//= https://www.rfc-editor.org/rfc/rfc4015#section-3.4
+//= type=test
+//# This is unless the acceptable ACK signals congestion through the ECN-Echo flag [RFC3168]. In that case, the TCP sender MUST refrain from reversing congestion control state.
 fn frto_ecn_in_recovery_blocks_cc_undo() {
     for sack in [false, true] {
         // 1) Step 3 ACK carries ECE -> RFC 4015 §3.4 MUST NOT undo CC.
@@ -722,6 +755,21 @@ fn frto_ecn_in_recovery_blocks_cc_undo() {
 }
 
 #[test]
+//= https://www.rfc-editor.org/rfc/rfc3708#section-3
+//= type=test
+//# (A.1) If the SACK scoreboard is empty (i.e., the TCP sender has received no SACK information from the receiver) and the left edge of the incoming DSACK is equal to SND.UNA, processing of this DSACK MUST be terminated and the congestion control state MUST NOT be reverted during the current window of data.
+//= https://www.rfc-editor.org/rfc/rfc3708#section-3
+//= type=test
+//# (A.2) If the segment was retransmitted exactly one time, mark it as a duplicate.
+//= https://www.rfc-editor.org/rfc/rfc3708#section-3
+//= type=test
+//# (A.3) If the segment was retransmitted more than once processing of this DSACK MUST be terminated and the congestion control state MUST NOT be reverted to its previous state during the current window of data.
+//= https://www.rfc-editor.org/rfc/rfc3708#section-3
+//= type=test
+//# (A.4) If the segment was not retransmitted the incoming DSACK indicates that the network duplicated the segment in question. Processing of this DSACK MUST be terminated. In addition, the algorithm specified in this document MUST NOT be used for the remainder of the connection, as future DSACK reports may be indicating network duplication rather than unnecessary retransmission.
+//= https://www.rfc-editor.org/rfc/rfc3708#section-3
+//= type=test
+//# (B.1) If all segments or chunks marked as retransmitted have also been marked as acknowledged and duplicated, we conclude that all retransmissions in the previous window of data were spurious and no loss occurred.
 fn dsack_undo_rfc3708_rules_a1_a2_a3_a4_b_ecn_cubic_and_rack_interaction() {
     let base_cfg = |alg: CongestionAlgorithm| ConnectionConfig {
         congestion_algorithm: alg,
@@ -1033,6 +1081,27 @@ fn ghost_acks_early_connection_zero_window_wraparound_and_rate_limit() {
 }
 
 #[test]
+//= https://www.rfc-editor.org/rfc/rfc8961#section-4
+//= type=test
+//# In the absence of any knowledge about the latency of a path, the initial RTO MUST be conservatively set to no less than 1 second.
+//= https://www.rfc-editor.org/rfc/rfc8961#section-4
+//= type=test
+//# The RTO SHOULD be set based on multiple observations of the FT when available.
+//= https://www.rfc-editor.org/rfc/rfc8961#section-4
+//= type=test
+//# FT observations SHOULD be taken and incorporated into the RTO at least once per RTT or as frequently as data is exchanged in cases where that happens less frequently than once per RTT.
+//= https://www.rfc-editor.org/rfc/rfc8961#section-4
+//= type=test
+//# An RTO mechanism MUST NOT use ambiguous FT samples.
+//= https://www.rfc-editor.org/rfc/rfc8961#section-4
+//= type=test
+//# Loss detected by the RTO mechanism MUST be taken as an indication of network congestion and the sending rate adapted using a standard mechanism (e.g., TCP collapses the congestion window to one packet [RFC5681]).
+//= https://www.rfc-editor.org/rfc/rfc8961#section-4
+//= type=test
+//# Each time the RTO is used to detect a loss, the value of the RTO MUST be exponentially backed off such that the next firing requires a longer interval. The backoff SHOULD be removed after either (a) the subsequent successful transmission of non-retransmitted data, or (b) an RTO passes without detecting additional losses.
+//= https://www.rfc-editor.org/rfc/rfc8961#section-4
+//= type=test
+//# A maximum value MAY be placed on the RTO. The maximum RTO MUST NOT be less than 60 seconds (as specified in [RFC6298]).
 fn rfc8961_all_seven_section4_invariants() {
     // Invariant 1 & 4: Initial RTO >= 1s and conservative pre-sample default, even when rto_min_us < 1s.
     let subsec_cfg = ConnectionConfig {
@@ -1184,6 +1253,12 @@ fn rfc8961_all_seven_section4_invariants() {
 }
 
 #[test]
+//= https://www.rfc-editor.org/rfc/rfc5682#section-2.1
+//= type=test
+//# b) If the acknowledgment advances the window (i.e., if it acknowledges data that was not retransmitted after the timeout), declare the timeout spurious, set SpuriousRecovery to SPUR_TO, and set the value of the "recover" variable to SND.UNA (the oldest unacknowledged sequence number [Pos81]).
+//= https://www.rfc-editor.org/rfc/rfc4015#section-3.4
+//= type=test
+//# This is unless the acceptable ACK signals congestion through the ECN-Echo flag [RFC3168]. In that case, the TCP sender MUST refrain from reversing congestion control state.
 fn frto_ecn_spurious_rto_still_updates_recover_for_next_real_loss() {
     // Regression: when F-RTO confirms spurious RTO but ECN blocks CC window undo,
     // recover MUST still be lowered to SND.UNA and RTO recovery exited so a real loss
@@ -1315,6 +1390,12 @@ fn cubic_sync_clock_after_undo_reanchors_stale_w_est() {
 }
 
 #[test]
+//= https://www.rfc-editor.org/rfc/rfc3708#section-3
+//= type=test
+//# (A.2) If the segment was retransmitted exactly one time, mark it as a duplicate.
+//= https://www.rfc-editor.org/rfc/rfc3708#section-3
+//= type=test
+//# (A.3) If the segment was retransmitted more than once processing of this DSACK MUST be terminated and the congestion control state MUST NOT be reverted to its previous state during the current window of data.
 fn dsack_undo_cancelled_reserved_retransmit_not_counted_twice() {
     // Regression: cancelling and retrying a reserved retransmission MUST NOT record
     // retransmit history twice in CongestionUndo (which would falsely trigger Rule A.3).
@@ -1501,6 +1582,9 @@ fn ratelimited_increase_small_cwnd_limited_prefix_does_not_bypass_cap() {
 }
 
 #[test]
+//= https://www.rfc-editor.org/rfc/rfc8511#section-3.1
+//= type=test
+//# ABE does not change the value of beta_{loss} used by current TCP implementations.
 fn cubic_abe_simultaneous_ece_and_sack_loss_underfilled_window_uses_flight() {
     // Regression: when flight < cwnd and ECE + SACK loss occur simultaneously under
     // CUBIC + ABE, override_abe_to_loss MUST use min(pre_ecn_basis, eligible_flight),

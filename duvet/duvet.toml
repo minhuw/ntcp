@@ -159,13 +159,9 @@ format = "ietf"
 source = "https://www.rfc-editor.org/rfc/rfc7413"
 format = "ietf"
 
-# Full operative BCP159/Informational ledgers; manual prose avoids keyword duplication.
+# Full operative BCP159 ledger; manual prose avoids keyword duplication.
 [[specification]]
 source = "https://www.rfc-editor.org/rfc/rfc6191"
-format = "ietf"
-
-[[specification]]
-source = "https://www.rfc-editor.org/rfc/rfc6429"
 format = "ietf"
 
 # Scoped IPv4 codec/options and atomic Identification inventories.
@@ -198,6 +194,137 @@ format = "ietf"
 # Selected ephemeral port selection clauses (BCP 156).
 [[specification]]
 source = "https://www.rfc-editor.org/rfc/rfc6056"
+format = "ietf"
+
+
+# Selected host-stack RFCs (L2, checksum, QoS, addressing, ICMP, UDP, IPv6 extensions/hardening, NDP/DAD/ACD, basic IPv6 socket API).
+[[specification]]
+source = "https://www.rfc-editor.org/rfc/rfc894"
+format = "ietf"
+
+[[specification]]
+source = "https://www.rfc-editor.org/rfc/rfc2464"
+format = "ietf"
+
+[[specification]]
+source = "https://www.rfc-editor.org/rfc/rfc1071"
+format = "ietf"
+
+[[specification]]
+source = "https://www.rfc-editor.org/rfc/rfc2474"
+format = "ietf"
+
+[[specification]]
+source = "https://www.rfc-editor.org/rfc/rfc3021"
+format = "ietf"
+
+[[specification]]
+source = "https://www.rfc-editor.org/rfc/rfc4007"
+format = "ietf"
+
+[[specification]]
+source = "https://www.rfc-editor.org/rfc/rfc4291"
+format = "ietf"
+
+[[specification]]
+source = "https://www.rfc-editor.org/rfc/rfc792"
+format = "ietf"
+
+[[specification]]
+source = "https://www.rfc-editor.org/rfc/rfc4443"
+format = "ietf"
+
+[[specification]]
+source = "https://www.rfc-editor.org/rfc/rfc6633"
+format = "ietf"
+
+[[specification]]
+source = "https://www.rfc-editor.org/rfc/rfc6918"
+format = "ietf"
+
+[[specification]]
+source = "https://www.rfc-editor.org/rfc/rfc768"
+format = "ietf"
+
+[[specification]]
+source = "https://www.rfc-editor.org/rfc/rfc8085"
+format = "ietf"
+
+[[specification]]
+source = "https://www.rfc-editor.org/rfc/rfc5095"
+format = "ietf"
+
+[[specification]]
+source = "https://www.rfc-editor.org/rfc/rfc5722"
+format = "ietf"
+
+[[specification]]
+source = "https://www.rfc-editor.org/rfc/rfc6946"
+format = "ietf"
+
+[[specification]]
+source = "https://www.rfc-editor.org/rfc/rfc6980"
+format = "ietf"
+
+[[specification]]
+source = "https://www.rfc-editor.org/rfc/rfc7112"
+format = "ietf"
+
+[[specification]]
+source = "https://www.rfc-editor.org/rfc/rfc7739"
+format = "ietf"
+
+[[specification]]
+source = "https://www.rfc-editor.org/rfc/rfc8754"
+format = "ietf"
+
+[[specification]]
+source = "https://www.rfc-editor.org/rfc/rfc4861"
+format = "ietf"
+
+[[specification]]
+source = "https://www.rfc-editor.org/rfc/rfc4862"
+format = "ietf"
+
+[[specification]]
+source = "https://www.rfc-editor.org/rfc/rfc5227"
+format = "ietf"
+
+[[specification]]
+source = "https://www.rfc-editor.org/rfc/rfc3493"
+format = "ietf"
+
+# Selected Tier-1 TCP/IPv6 standards (AccECN, IPv6 Flow Label, F-RTO, D-SACK undo, Eifel Step 9 undo, ABE, SYN cookies, Time-Based Loss Detection).
+[[specification]]
+source = "https://www.rfc-editor.org/rfc/rfc9768"
+format = "ietf"
+
+[[specification]]
+source = "https://www.rfc-editor.org/rfc/rfc6437"
+format = "ietf"
+
+[[specification]]
+source = "https://www.rfc-editor.org/rfc/rfc5682"
+format = "ietf"
+
+[[specification]]
+source = "https://www.rfc-editor.org/rfc/rfc3708"
+format = "ietf"
+
+[[specification]]
+source = "https://www.rfc-editor.org/rfc/rfc4015"
+format = "ietf"
+
+[[specification]]
+source = "https://www.rfc-editor.org/rfc/rfc8511"
+format = "ietf"
+
+[[specification]]
+source = "https://www.rfc-editor.org/rfc/rfc4987"
+format = "ietf"
+
+[[specification]]
+source = "https://www.rfc-editor.org/rfc/rfc8961"
 format = "ietf"
 
 [report.html]

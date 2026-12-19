@@ -1,0 +1,11 @@
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc4862#section-5.4"
+quote = "Duplicate Address Detection MUST be performed on all unicast addresses prior to assigning them to an interface, regardless of whether they are obtained through stateless autoconfiguration, DHCPv6, or manual configuration, with the following exceptions: - An interface whose DupAddrDetectTransmits variable is set to zero does not perform Duplicate Address Detection."
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc4862#section-5.4.2"
+quote = "To check an address, a node sends DupAddrDetectTransmits Neighbor Solicitations, each separated by RetransTimer milliseconds. The solicitation's Target Address is set to the address being checked, the IP source is set to the unspecified address, and the IP destination is set to the solicited-node multicast address of the target address."
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc4862#section-5.4.3"
+quote = "In all cases, a node MUST NOT respond to a Neighbor Solicitation for a tentative address. If the source address of the Neighbor Solicitation is the unspecified address, the solicitation is from a node performing Duplicate Address Detection. If the solicitation is from another node, the tentative address is a duplicate and should not be used (by either node)."

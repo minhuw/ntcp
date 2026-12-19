@@ -33,6 +33,19 @@ fn send(a: &mut Side, now: u64, flow: UdpFlowId, m: Option<UdpSend>, pl: &[u8], 
 //= type=test
 //= reason=Host::udp_send_datagram's Fragment mode (crates/stacks/ntcp-host/src/udp.rs) fragments, in the host IP layer, an application datagram larger than the connectionless effective Path MTU E = min(shared ordinary budget, max(connectionless initial eff_pmtu, adjunct-confirmed lower bound)), which the probe outcomes a flow's application reports (4821-160) raise or bound for that flow only, to E even when it is smaller than the first-hop MTU, within the receiver reassembly guarantee (IPv4 576, IPv6 1500) or a capability the application states; a datagram the guarantee forbids fragmenting still goes whole within the shared budget. Every IPv4 fragment carries DF (except on an owner-disabled IPv4 route, the user's recorded decision B under RFC 1191 section 6.6, where every packet leaves DF clear) and a leased Identification, and IPv6 uses the same emitter, so the behavior is the same in both families. Host tests cut a 3000-octet datagram at E = 1280 below a 1500 first hop into 1276-octet IPv4 and 1280-octet IPv6 fragments with DF on each IPv4 fragment and one complete-datagram checksum; the integration/rfc_host fragment case captures tun_echo replies cut to E below the 1500 first hop, and fragment-ptb shows a real router PTB for an oversized DF first fragment lowering the path so the next datagram is refragmented at 1280. Section 9's exception is Probe mode (4821-158).
 //# It is RECOMMENDED that IPv4 implementations use a strategy that mimics IPv6 functionality. When an application sends datagrams that are larger than the effective Path MTU, they SHOULD be fragmented to the Path MTU in the host IP layer even if they are smaller than the MTU of the first link, directly attached to the host. The DF bit SHOULD be set on the fragments, so they will not be fragmented again in the network. This technique will minimize the likelihood that applications will rely on IPv4 fragmentation in a way that cannot be implemented in IPv6. At least one major operating system already uses this strategy. Section 9 describes some exceptions to this rule when the application is sending oversized packets for probing or diagnostic purposes.
+//= https://www.rfc-editor.org/rfc/rfc791#section-3.1
+//= type=test
+//# This field indicates where in the datagram this fragment belongs. The
+//# fragment offset is measured in units of 8 octets (64 bits). The first
+//# fragment has offset zero.
+//= https://www.rfc-editor.org/rfc/rfc8200#section-4.5
+//= type=test
+//# The Fragment header is used by an IPv6 source to send a packet larger than
+//# would fit in the path MTU to its destination.
+//= https://www.rfc-editor.org/rfc/rfc5722#section-4
+//= type=test
+//# IPv6 nodes transmitting datagrams that need to be fragmented MUST NOT
+//# create overlapping fragments.
 fn fragment_mode_cuts_to_the_effective_size_with_df_and_one_checksum() {
     for v6 in [false, true] {
         let ((local, remote), oh) = (addresses(v6), if v6 { 48 } else { 28 });
@@ -113,6 +126,27 @@ fn reported_limits_and_buffer_follow_the_send_decision_between_the_two_sizes() {
     }
 }
 
+//= https://www.rfc-editor.org/rfc/rfc791#section-2.3
+//= type=test
+//# An internet datagram can be marked "don't fragment." Any internet
+//# datagram so marked is not to be internet fragmented under any
+//# circumstances.
+//= https://www.rfc-editor.org/rfc/rfc7739#section-4
+//= type=test
+//# From a security standpoint, unpredictable Identification values are
+//# desirable. However, this is somewhat at odds with the "reuse"
+//# requirements specified in [RFC2460], that specifies that an
+//# Identification value must be different than that employed for any other
+//# fragmented packet sent recently with the same Source Address and
+//# Destination Address.
+//= https://www.rfc-editor.org/rfc/rfc7739#section-5.2
+//= type=test
+//# With such a scheme, the Identification of each fragmented datagram would
+//# be selected as:
+//#
+//#    Identification = random()
+//#
+//# where "random()" is the PRNG.
 #[test]
 fn modes_discovery_disable_partial_outcomes_and_identifier_allocation() {
     let (probe, refuse) = (UdpSend { mode: UdpSendMode::Probe, peer_capability: None }, UdpSend { mode: UdpSendMode::Refuse, peer_capability: None });
@@ -171,6 +205,18 @@ fn modes_discovery_disable_partial_outcomes_and_identifier_allocation() {
 }
 
 #[test]
+//= https://www.rfc-editor.org/rfc/rfc6437#section-2
+//= type=test
+//# The 20-bit Flow Label field in the IPv6 header [RFC2460] is used by a node to label packets of a flow. A Flow Label of zero is used to indicate packets that have not been labeled.
+//= https://www.rfc-editor.org/rfc/rfc6437#section-3
+//= type=test
+//# To enable Flow-Label-based classification, source nodes SHOULD assign each unrelated transport connection and application data stream to a new flow. A typical definition of a flow for this purpose is any set of packets carrying the same 5-tuple {dest addr, source addr, protocol, dest port, source port}.
+//= https://www.rfc-editor.org/rfc/rfc6437#section-3
+//= type=test
+//# It is therefore RECOMMENDED that source hosts support the flow label by setting the flow label field for all packets of a given flow to the same value chosen from an approximation to a discrete uniform distribution.
+//= https://www.rfc-editor.org/rfc/rfc6437#section-3
+//= type=test
+//# A source node that does not otherwise set the flow label MUST set its value to zero.
 fn ipv6_flow_labels_for_udp_fragments_unconnected_icmp_and_ndp() {
     use super::common::{
         STD_ICMP_OUT, STD_REASSEMBLY, STD_UDP, echo_packet, half_entropy, input_plain, ip_meta,

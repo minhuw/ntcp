@@ -3,98 +3,292 @@
   "document_status": "Standards Track",
   "scope_kind": "scoped-operative",
   "extraction": "manual",
-  "scope": "SCOPED: RFC8200 (STD 86) base IPv6 header encoder, parser and checked quoted-header codec: field widths, lengths, addresses and protocol selector, including Hop Limit zero and zero Payload Length differences. No full-document or full IPv6 host conformance: extension headers, fragmentation/reassembly, jumbograms, routing/forwarding, flow assignment, address administration and other full-host facilities are outside this inventory.",
+  "scope": "SCOPED: RFC8200 (STD 86) base IPv6 header encoder, parser and checked quoted-header codec, bounded extension header chain traversal (Hop-by-Hop first placement, unrecognized Next Header Parameter Problem Code 1, section 4.2 option actions 00/01/11 and explicit exception for action 10 on IPv6 multicast destinations ff00::/8 under our unicast-only host scope, Routing header Segments Left checks, No Next Header 59), and IPv6 source fragmentation and reassembly (60-second timeout, 8-octet non-final alignment, 65535-octet discard limit with explicit exception for silent drop without ICMPv6 Parameter Problem when a late-arriving first fragment's unfragmentable extension headers push buffered fragments past 65535 octets, overlap discard). No full-document or full IPv6 host conformance: IPsec AH/ESP headers, jumbograms, multicast destination groups, routing/forwarding, RFC 6437 flow-label assignment policy (inventoried separately under RFC 6437), address administration and other full-host facilities are outside this inventory.",
   "text_sha256": "371ae3f133d562db5d6385e6def4ca9914c4f831be228ea7779fd28799c2f490",
   "paragraphs": [
     {
-      "id": "8200-version", "section": "3",
+      "id": "8200-version",
+      "section": "3",
       "quote": "Version 4-bit Internet Protocol version number = 6.",
       "status": "covered",
       "reason": "The encoder writes version 6; live and checked quote parsers reject every other four-bit version, independently of traffic-class bits.",
       "target": "https://www.rfc-editor.org/rfc/rfc8200#section-3",
-      "evidence": ["crates/stacks/ntcp-ip6/src/lib.rs::pub fn ipv6_bounds(", "crates/stacks/ntcp-ip6/tests/codec.rs::fn base_header_fields_and_checked_quotes()"]
+      "evidence": [
+        "crates/stacks/ntcp-ip6/src/lib.rs::pub fn ipv6_bounds(",
+        "crates/stacks/ntcp-ip6/tests/codec.rs::fn base_header_fields_and_checked_quotes()"
+      ]
     },
     {
-      "id": "8200-class", "section": "3",
+      "id": "8200-class",
+      "section": "3",
       "quote": "Traffic Class 8-bit Traffic Class field. See Section 7.",
       "status": "covered",
       "reason": "All 256 wire values round-trip without affecting version or flow-label bits. This traces field transport, not a complete traffic-management or DiffServ policy.",
       "target": "https://www.rfc-editor.org/rfc/rfc8200#section-3",
-      "evidence": ["crates/stacks/ntcp-ip6/src/lib.rs::fn encode_present(", "crates/stacks/ntcp-ip6/tests/codec.rs::fn base_header_fields_and_checked_quotes()"]
+      "evidence": [
+        "crates/stacks/ntcp-ip6/src/lib.rs::fn encode_present(",
+        "crates/stacks/ntcp-ip6/tests/codec.rs::fn base_header_fields_and_checked_quotes()"
+      ]
     },
     {
-      "id": "8200-flow", "section": "3",
+      "id": "8200-flow",
+      "section": "3",
       "quote": "Flow Label 20-bit flow label. See Section 6.",
       "status": "covered",
-      "reason": "The encoder initializes the 20-bit field to zero and the parser ignores it without contaminating the adjacent traffic-class field. Flow-label assignment and network flow treatment are not selected capabilities.",
+      "reason": "The encoder validates and writes the caller-supplied 20-bit flow_label (0..=0x000F_FFFF, emitting 0 for unlabeled packets and rejecting out-of-range values with Error::Invalid) into the 20-bit wire field without contaminating the adjacent Version or Traffic Class bits, and the parser ignores received flow-label bits without contaminating Traffic Class. Host per-5-tuple RFC 6437 Flow Label assignment (TCP connections, UDP flows, and IPv6 fragments) and full non-zero encoding/bounds coverage (codec.rs::ipv6_flow_label_encoding_bounds_fragments_srh_and_rx_ignore) are separately inventoried under RFC 6437; network/router flow treatment remains outside scope.",
       "target": "https://www.rfc-editor.org/rfc/rfc8200#section-3",
-      "evidence": ["crates/stacks/ntcp-ip6/src/lib.rs::fn encode_present(", "crates/stacks/ntcp-ip6/tests/codec.rs::fn base_header_fields_and_checked_quotes()"]
+      "evidence": [
+        "crates/stacks/ntcp-ip6/src/lib.rs::fn encode_present(",
+        "crates/stacks/ntcp-ip6/tests/codec.rs::fn base_header_fields_and_checked_quotes()"
+      ]
     },
     {
-      "id": "8200-length", "section": "3",
+      "id": "8200-length",
+      "section": "3",
       "quote": "Payload Length 16-bit unsigned integer. Length of the IPv6 payload, i.e., the rest of the packet following this IPv6 header, in octets. (Note that any extension headers (see Section 4) present are considered part of the payload, i.e., included in the length count.)",
       "status": "covered",
       "reason": "Declared packet length is 40 plus the full unsigned 16-bit field, including zero, and bounds every extension header, which is counted inside it; complete frames require exact bounds and checked quotes retain the original length when truncated. Jumbo Payload options remain unsupported and are refused as unrecognized options.",
       "target": "https://www.rfc-editor.org/rfc/rfc8200#section-3",
-      "evidence": ["crates/stacks/ntcp-ip6/src/lib.rs::pub fn ipv6_bounds(", "crates/stacks/ntcp-ip6/tests/codec.rs::fn payload_length_zero_and_no_next_header_boundaries()"]
+      "evidence": [
+        "crates/stacks/ntcp-ip6/src/lib.rs::pub fn ipv6_bounds(",
+        "crates/stacks/ntcp-ip6/tests/codec.rs::fn payload_length_zero_and_no_next_header_boundaries()"
+      ]
     },
     {
-      "id": "8200-next", "section": "3",
+      "id": "8200-next",
+      "section": "3",
       "quote": "Next Header 8-bit selector. Identifies the type of header immediately following the IPv6 header. Uses the same values as the IPv4 Protocol field [IANA-PN].",
       "status": "covered",
       "reason": "Encoder emits TCP protocol 6; parser and checked quotes expose the exact selector for non-extension protocols. Hop-by-Hop, Routing, Fragment and Destination Options selectors are traversed by one bounded chain walker that reports the terminal selector and the offset of the Next Header octet holding it; the extension receive profile that both supplied embeddings select answers an unrecognized terminal selector with Parameter Problem code 1 at that octet, while the explicit base-header profile still refuses extension-bearing layouts. Beyond that code 1 answer, this field-format evidence does not claim full host demultiplexing; No Next Header processing is separately traced.",
       "target": "https://www.rfc-editor.org/rfc/rfc8200#section-3",
-      "evidence": ["crates/stacks/ntcp-ip6/src/lib.rs::pub fn quote_header(", "crates/stacks/ntcp-ip6/tests/codec.rs::fn base_header_fields_and_checked_quotes()"]
+      "evidence": [
+        "crates/stacks/ntcp-ip6/src/lib.rs::pub fn quote_header(",
+        "crates/stacks/ntcp-ip6/tests/codec.rs::fn base_header_fields_and_checked_quotes()"
+      ]
     },
     {
-      "id": "8200-hop", "section": "3",
+      "id": "8200-hop",
+      "section": "3",
       "quote": "Hop Limit 8-bit unsigned integer. Decremented by 1 by each node that forwards the packet. When forwarding, the packet is discarded if Hop Limit was zero when received or is decremented to zero. A node that is the destination of a packet should not discard a packet with Hop Limit equal to zero; it should process the packet normally.",
       "status": "covered",
       "reason": "This destination codec preserves all Hop Limit values, including zero, while checking structure and declared length. Forwarding and decrement rules remain outside the existing endpoint scope; originating parameter policy is unchanged.",
       "target": "https://www.rfc-editor.org/rfc/rfc8200#section-3",
-      "evidence": ["crates/stacks/ntcp-ip6/src/lib.rs::pub fn parse(", "crates/stacks/ntcp-ip6/tests/codec.rs::fn destination_hop_limit_zero_is_processed_normally()"]
+      "evidence": [
+        "crates/stacks/ntcp-ip6/src/lib.rs::pub fn parse(",
+        "crates/stacks/ntcp-ip6/tests/codec.rs::fn destination_hop_limit_zero_is_processed_normally()"
+      ]
     },
     {
-      "id": "8200-source", "section": "3",
+      "id": "8200-source",
+      "section": "3",
       "quote": "Source Address 128-bit address of the originator of the packet. See [RFC4291].",
       "status": "covered",
       "reason": "Distinct full-width address octets are encoded and decoded in network order, including checked quotes. Address assignment and RFC4291 host semantics are not claimed.",
       "target": "https://www.rfc-editor.org/rfc/rfc8200#section-3",
-      "evidence": ["crates/stacks/ntcp-ip6/src/lib.rs::fn encode_present(", "crates/stacks/ntcp-ip6/tests/codec.rs::fn base_header_fields_and_checked_quotes()"]
+      "evidence": [
+        "crates/stacks/ntcp-ip6/src/lib.rs::fn encode_present(",
+        "crates/stacks/ntcp-ip6/tests/codec.rs::fn base_header_fields_and_checked_quotes()"
+      ]
     },
     {
-      "id": "8200-destination", "section": "3",
+      "id": "8200-destination",
+      "section": "3",
       "quote": "Destination Address 128-bit address of the intended recipient of the packet (possibly not the ultimate recipient, if a Routing header is present). See [RFC4291] and Section 4.4.",
       "status": "covered",
       "reason": "The complete base-header address field is preserved by encode, parse and checked quotes. The routing qualification is retained in the quotation: received packets with Segments Left above zero are refused, and checked quotes derive the final destination separately from this field by Routing type (Type 0 last address, Segment Routing Header Segment List[0], unknown types unresolved). Intermediate-node routing is not claimed by this direct base-field codec evidence.",
       "target": "https://www.rfc-editor.org/rfc/rfc8200#section-3",
-      "evidence": ["crates/stacks/ntcp-ip6/src/lib.rs::fn encode_present(", "crates/stacks/ntcp-ip6/tests/codec.rs::fn base_header_fields_and_checked_quotes()"]
+      "evidence": [
+        "crates/stacks/ntcp-ip6/src/lib.rs::fn encode_present(",
+        "crates/stacks/ntcp-ip6/tests/codec.rs::fn base_header_fields_and_checked_quotes()"
+      ]
     },
     {
-      "id": "8200-no-next", "section": "4.7",
+      "id": "8200-no-next",
+      "section": "4.7",
       "quote": "The value 59 in the Next Header field of an IPv6 header or any extension header indicates that there is nothing following that header. If the Payload Length field of the IPv6 header indicates the presence of octets past the end of a header whose Next Header field contains 59, those octets must be ignored and passed on unchanged if the packet is forwarded.",
       "status": "covered",
       "reason": "Selector 59 in the base header or any traversed extension header ends the chain after exact declared-bound checks: no transport payload is exposed and the borrowed input bytes and quoted length/protocol remain intact. Forwarding remains outside the existing endpoint scope.",
       "target": "https://www.rfc-editor.org/rfc/rfc8200#section-4.7",
-      "evidence": ["crates/stacks/ntcp-ip6/src/lib.rs::pub fn parse(", "crates/stacks/ntcp-ip6/tests/codec.rs::fn payload_length_zero_and_no_next_header_boundaries()"]
+      "evidence": [
+        "crates/stacks/ntcp-ip6/src/lib.rs::pub fn parse(",
+        "crates/stacks/ntcp-ip6/tests/codec.rs::fn payload_length_zero_and_no_next_header_boundaries()"
+      ]
     },
     {
-      "id": "8200-extension-boundary", "section": "4",
+      "id": "8200-extension-boundary",
+      "section": "4",
       "quote": "A full implementation of IPv6 includes implementation of the following extension headers: Hop-by-Hop Options Fragment Destination Options Routing Authentication Encapsulating Security Payload",
       "status": "context",
       "reason": "Explicit full-host boundary: one bounded chain walker frames Hop-by-Hop Options, Routing, Fragment and Destination Options headers, applies unknown-option actions and refuses Routing headers with Segments Left above zero on receive, while Authentication and Encapsulating Security Payload end the chain as unsupported selectors that the Host's extension receive profile answers with Parameter Problem code 1; that profile, selected by both supplied embeddings, processes these headers before reassembly and after it, and the explicit base-header profile still refuses extension-bearing packets. It does not claim a full IPv6 implementation. This context is not an exception closing a selected base-header defect. Security headers, forwarding and jumbograms remain unsupported."
     },
     {
-      "id": "8200-traffic-context", "section": "7",
+      "id": "8200-traffic-context",
+      "section": "7",
       "quote": "The current use of the Traffic Class field for Differentiated Services and Explicit Congestion Notification is specified in [RFC2474] and [RFC3168].",
       "status": "context",
       "reason": "Section 3's field-format evidence does not establish these complete external policies; the selected sticky TCP ECN override is traced under RFC3542."
     },
     {
-      "id": "8200-flow-context", "section": "6",
+      "id": "8200-flow-context",
+      "section": "6",
       "quote": "The current definition of the IPv6 Flow Label can be found in [RFC6437].",
       "status": "context",
-      "reason": "Only the base field's width, zero emission and isolation are selected; flow-label assignment and network treatment are outside this inventory."
+      "reason": "This RFC 8200 base-header inventory tracks the 20-bit wire field's width, bounds validation, unlabeled-zero and non-zero encoding, and Traffic Class isolation; host RFC 6437 Flow Label assignment (uniform non-zero pseudo-random per-5-tuple labels for TCP/UDP and zero for unlabeled/ICMPv6/NDP) is inventoried separately under RFC 6437, while router/network flow treatment remains outside scope."
+    },
+    {
+      "id": "8200-hbh-first",
+      "section": "4",
+      "quote": "The Hop-by-Hop Options header, when present, must immediately follow the IPv6 header. Its presence is indicated by the value zero in the Next Header field of the IPv6 header.",
+      "status": "covered",
+      "reason": "ntcp_ip_common::ipv6::walk rejects any Hop-by-Hop Options selector (0) that does not immediately follow the 40-byte base IPv6 header with Fault::MisplacedHopByHop pointing to the offending Next Header octet.",
+      "target": "https://www.rfc-editor.org/rfc/rfc8200#section-4",
+      "evidence": [
+        "crates/stacks/ntcp-ip-common/src/ipv6.rs::fn walk(",
+        "crates/stacks/ntcp-ip6/tests/extensions.rs::fn options_misplaced_hbh_routing_truncation_and_fragment_locate()"
+      ]
+    },
+    {
+      "id": "8200-unrecognized-next-header",
+      "section": "4",
+      "quote": "If, as a result of processing a header, the destination node is required to proceed to the next header but the Next Header value in the current header is unrecognized by the node, it should discard the packet and send an ICMP Parameter Problem message to the source of the packet, with an ICMP Code value of 1 (\"unrecognized Next Header type encountered\") and the ICMP Pointer field containing the offset of the unrecognized value within the original packet.",
+      "status": "covered",
+      "reason": "ReassemblyError::unrecognized maps an unrecognized terminal Next Header selector to ICMPv6 Parameter Problem Code 1 pointing at the selector's exact octet offset, gated by RFC 4443 suppression and rate limits.",
+      "target": "https://www.rfc-editor.org/rfc/rfc8200#section-4",
+      "evidence": [
+        "crates/stacks/ntcp-host/src/icmp_error.rs::pub fn unrecognized(",
+        "crates/stacks/ntcp-host/src/tests/extensions.rs::fn extension_dispatch_refusals_suppression_and_port_unreachable()"
+      ]
+    },
+    {
+      "id": "8200-option-actions-parent",
+      "section": "4.2",
+      "quote": "The Option Type identifiers are internally encoded such that their highest-order 2 bits specify the action that must be taken if the processing IPv6 node does not recognize the Option Type: 00 - skip over this option and continue processing the header. 01 - discard the packet. 10 - discard the packet and, regardless of whether or not the packet's Destination Address was a multicast address, send an ICMP Parameter Problem, Code 2, message to the packet's Source Address, pointing to the unrecognized Option Type. 11 - discard the packet and, only if the packet's Destination Address was not a multicast address, send an ICMP Parameter Problem, Code 2, message to the packet's Source Address, pointing to the unrecognized Option Type.",
+      "status": "context",
+      "reason": "Mixed unicast/multicast option-action paragraph split below: actions 00/01 (8200-option-actions-00-01) and 11 (8200-option-action-11) are covered, while action 10 (8200-option-action-10) is an explicit exception for IPv6 multicast Destination Addresses (ff00::/8) because ntcp-host is a unicast-only IPv6 host stack."
+    },
+    {
+      "id": "8200-option-actions-00-01",
+      "section": "4.2",
+      "parent": "8200-option-actions-parent",
+      "quote": "The Option Type identifiers are internally encoded such that their highest-order 2 bits specify the action that must be taken if the processing IPv6 node does not recognize the Option Type: 00 - skip over this option and continue processing the header. 01 - discard the packet.",
+      "status": "covered",
+      "reason": "ntcp_ip_common::ipv6::options decodes the top 2 bits of every unrecognized Hop-by-Hop or Destination Option Type into skip (00) or silent discard (01).",
+      "target": "https://www.rfc-editor.org/rfc/rfc8200#section-4.2",
+      "evidence": [
+        "crates/stacks/ntcp-ip-common/src/ipv6.rs::fn options(",
+        "crates/stacks/ntcp-host/src/tests/extensions.rs::fn extension_dispatch_refusals_suppression_and_port_unreachable()"
+      ]
+    },
+    {
+      "id": "8200-option-action-10",
+      "section": "4.2",
+      "parent": "8200-option-actions-parent",
+      "quote": "10 - discard the packet and, regardless of whether or not the packet's Destination Address was a multicast address, send an ICMP Parameter Problem, Code 2, message to the packet's Source Address, pointing to the unrecognized Option Type.",
+      "status": "exception",
+      "reason": "Unicast-only host scope: ntcp_ip_common::ipv6::options decodes action 10 as OptionAction::Report and ntcp-host emits ICMPv6 Parameter Problem Code 2 pointing to the unrecognized Option Type for owned unicast IPv6 destinations, including over link-layer multicast frames (multicast_exception = true). However, ntcp-host intentionally rejects IPv6 multicast Destination Addresses (ff00::/8, except solicited-node Neighbor Solicitation) during destination ownership validation before extension header processing, so packets addressed to IPv6 multicast destinations do not receive Code 2 replies.",
+      "target": "https://www.rfc-editor.org/rfc/rfc8200#section-4.2"
+    },
+    {
+      "id": "8200-option-action-11",
+      "section": "4.2",
+      "parent": "8200-option-actions-parent",
+      "quote": "11 - discard the packet and, only if the packet's Destination Address was not a multicast address, send an ICMP Parameter Problem, Code 2, message to the packet's Source Address, pointing to the unrecognized Option Type.",
+      "status": "covered",
+      "reason": "ntcp_ip_common::ipv6::options decodes top-2-bit action 11 as OptionAction::ReportUnlessMulticast; ntcp-host discards the packet and emits ICMPv6 Parameter Problem Code 2 pointing to the unrecognized Option Type for owned unicast IPv6 destinations on unicast link frames while suppressing replies on link-layer multicast arrivals and silently rejecting IPv6 multicast destinations (ff00::/8).",
+      "target": "https://www.rfc-editor.org/rfc/rfc8200#section-4.2",
+      "evidence": [
+        "crates/stacks/ntcp-ip-common/src/ipv6.rs::fn options(",
+        "crates/stacks/ntcp-host/src/tests/extensions.rs::fn extension_dispatch_refusals_suppression_and_port_unreachable()"
+      ]
+    },
+    {
+      "id": "8200-routing-unrecognized",
+      "section": "4.4",
+      "quote": "If Segments Left is zero, the node must ignore the Routing header and proceed to process the next header in the packet, whose type is identified by the Next Header field in the Routing header. If Segments Left is non-zero, the node must discard the packet and send an ICMP Parameter Problem, Code 0, message to the packet's Source Address, pointing to the unrecognized Routing Type.",
+      "status": "covered",
+      "reason": "ntcp_ip_common::ipv6::walk ignores any Routing header with Segments Left equal to zero and refuses any Routing header with non-zero Segments Left with Fault::SegmentsLeft pointing to the Routing Type octet (offset + 2), which the Host reports as Parameter Problem Code 0.",
+      "target": "https://www.rfc-editor.org/rfc/rfc8200#section-4.4",
+      "evidence": [
+        "crates/stacks/ntcp-ip-common/src/ipv6.rs::fn walk(",
+        "crates/stacks/ntcp-host/src/tests/extensions.rs::fn extension_dispatch_refusals_suppression_and_port_unreachable()"
+      ]
+    },
+    {
+      "id": "8200-fragment-source-only",
+      "section": "4.5",
+      "quote": "The Fragment header is used by an IPv6 source to send a packet larger than would fit in the path MTU to its destination.",
+      "status": "covered",
+      "reason": "ntcp_ip6::Fragmenter inserts the 8-octet Fragment header (Next Header 44) after the unfragmentable part for host-originated IPv6 UDP datagrams and Echo replies exceeding the effective path MTU.",
+      "target": "https://www.rfc-editor.org/rfc/rfc8200#section-4.5",
+      "evidence": [
+        "crates/stacks/ntcp-ip6/src/lib.rs::pub struct Fragmenter<'a> {",
+        "crates/stacks/ntcp-host/src/tests/emitter.rs::fn fragment_mode_cuts_to_the_effective_size_with_df_and_one_checksum()"
+      ]
+    },
+    {
+      "id": "8200-reassembly-timeout",
+      "section": "4.5",
+      "quote": "If insufficient fragments are received to complete reassembly of a packet within 60 seconds of the reception of the first-arriving fragment of that packet, reassembly of that packet must be abandoned and all the fragments that have been received for that packet must be discarded. If the first fragment (i.e., the one with a Fragment Offset of zero) has been received, an ICMP Time Exceeded -- Fragment Reassembly Time Exceeded message should be sent to the source of that fragment.",
+      "status": "covered",
+      "reason": "Reassembly uses a fixed 60-second IPv6 timeout (IPV6_TIMEOUT_SECONDS = 60), abandons and frees incomplete assemblies upon expiry, and invokes the Time Exceeded Code 1 callback only when fragment offset zero was received.",
+      "target": "https://www.rfc-editor.org/rfc/rfc8200#section-4.5",
+      "evidence": [
+        "crates/stacks/ntcp-host/src/reassembly.rs::pub fn expire(",
+        "crates/stacks/ntcp-host/src/tests/reassembly.rs::fn expiry_retirement_scoped_keys_bounds_and_rate_limiting()"
+      ]
+    },
+    {
+      "id": "8200-fragment-nonmultiple-8",
+      "section": "4.5",
+      "quote": "If the length of a fragment, as derived from the fragment packet's Payload Length field, is not a multiple of 8 octets and the M flag of that fragment is 1, then that fragment must be discarded and an ICMP Parameter Problem, Code 0, message should be sent to the source of the fragment, pointing to the Payload Length field of the fragment packet.",
+      "status": "covered",
+      "reason": "Reassembly::admit discards non-final IPv6 fragments whose fragment payload length is not a multiple of 8 with Discard::Misaligned, which ReassemblyError::for_discard maps to Parameter Problem Code 0 with pointer 4 (Payload Length).",
+      "target": "https://www.rfc-editor.org/rfc/rfc8200#section-4.5",
+      "evidence": [
+        "crates/stacks/ntcp-host/src/icmp_error.rs::pub fn for_discard(",
+        "crates/stacks/ntcp-host/src/tests/extensions.rs::fn extension_reassembly_and_fragment_errors()"
+      ]
+    },
+    {
+      "id": "8200-fragment-oversize-parent",
+      "section": "4.5",
+      "quote": "If the length and offset of a fragment are such that the Payload Length of the packet reassembled from that fragment would exceed 65,535 octets, then that fragment must be discarded and an ICMP Parameter Problem, Code 0, message should be sent to the source of the fragment, pointing to the Fragment Offset field of the fragment packet.",
+      "status": "context",
+      "reason": "Split below into the mandatory 65,535-octet discard rule (8200-fragment-oversize-discard, covered across all fragment arrival orders) and the ICMPv6 Parameter Problem Code 0 recommendation (8200-fragment-oversize-icmp, explicit exception for first-fragment-last extension-header overflow where Reassembly::add intentionally abandons and silently drops as Discard::Contradiction)."
+    },
+    {
+      "id": "8200-fragment-oversize-discard",
+      "section": "4.5",
+      "parent": "8200-fragment-oversize-parent",
+      "quote": "If the length and offset of a fragment are such that the Payload Length of the packet reassembled from that fragment would exceed 65,535 octets, then that fragment must be discarded",
+      "status": "covered",
+      "reason": "Reassembly::admit discards any IPv6 fragment whose offset plus length plus the known unfragmentable extension headers exceeds 65,535 octets with Discard::Oversize, and Reassembly::add abandons the assembly as Discard::Contradiction when a late-arriving first fragment's unfragmentable extension headers push the already-buffered extent past 65,535 octets; no reassembled IPv6 packet ever exceeds 65,535 octets of payload.",
+      "target": "https://www.rfc-editor.org/rfc/rfc8200#section-4.5",
+      "evidence": [
+        "crates/stacks/ntcp-host/src/reassembly.rs::fn admit(",
+        "crates/stacks/ntcp-host/src/tests/extensions.rs::fn extension_reassembly_and_fragment_errors()"
+      ]
+    },
+    {
+      "id": "8200-fragment-oversize-icmp",
+      "section": "4.5",
+      "parent": "8200-fragment-oversize-parent",
+      "quote": "an ICMP Parameter Problem, Code 0, message should be sent to the source of the fragment, pointing to the Fragment Offset field of the fragment packet.",
+      "status": "exception",
+      "reason": "First-fragment-last extension-header overflow exception: when an arriving IPv6 fragment exceeds 65,535 octets against the buffered first fragment's unfragmentable header length (or its own header length before fragment 0 arrives), Reassembly::admit returns Discard::Oversize and ReassemblyError::for_discard originates ICMPv6 Parameter Problem Code 0 pointing to fragment_header_offset + 2 (Fragment Offset), verified in crates/stacks/ntcp-host/src/tests/extensions.rs::extension_reassembly_and_fragment_errors. However, when a non-first fragment is already buffered within 65,535 octets and the first fragment (Fragment Offset 0) arrives last carrying unfragmentable extension headers whose combined length with the buffered extent exceeds 65,535 octets, Reassembly::add intentionally abandons the assembly as Discard::Contradiction and silently discards it without sending an ICMPv6 Parameter Problem (because the late first fragment's own Fragment Offset is 0).",
+      "target": "https://www.rfc-editor.org/rfc/rfc8200#section-4.5"
+    },
+    {
+      "id": "8200-fragment-overlap",
+      "section": "4.5",
+      "quote": "If any of the fragments being reassembled overlap with any other fragments being reassembled for the same packet, reassembly of that packet must be abandoned and all the fragments that have been received for that packet must be discarded, and no ICMP error messages should be sent.",
+      "status": "covered",
+      "reason": "Reassembly::admit rejects overlapping IPv6 fragments by abandoning the entire assembly, discarding all buffered fragments, marking the key rejected, and sending no ICMP error.",
+      "target": "https://www.rfc-editor.org/rfc/rfc8200#section-4.5",
+      "evidence": [
+        "crates/stacks/ntcp-host/src/reassembly.rs::fn admit(",
+        "crates/stacks/ntcp-host/src/tests/reassembly.rs::fn limits_orders_validation_overlap_options_and_bounds()"
+      ]
     }
   ]
 }

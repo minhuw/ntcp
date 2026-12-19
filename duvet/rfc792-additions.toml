@@ -1,0 +1,23 @@
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc792#section-1"
+quote = "To avoid the infinite regress of messages about messages etc., no ICMP messages are sent about ICMP messages. Also ICMP messages are only sent about errors in handling fragment zero of fragemented datagrams. (Fragment zero has the fragment offeset equal zero)."
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc792#section-2"
+quote = "Any field labeled \"unused\" is reserved for later extensions and must be zero when sent, but receivers should not use these fields (except to include them in the checksum)."
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc792#section-3"
+quote = "The internet header plus the first 64 bits of the original datagram's data. This data is used by the host to match the message to the appropriate process."
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc792#section-5"
+quote = "If code = 0, identifies the octet where an error was detected."
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc792#section-7"
+quote = "Gateway Internet Address Address of the gateway to which traffic for the network specified in the internet destination network field of the original datagram's data should be sent."
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc792#section-8"
+quote = "The address of the source in an echo message will be the destination of the echo reply message. To form an echo reply message, the source and destination addresses are simply reversed, the type code changed to 0, and the checksum recomputed."

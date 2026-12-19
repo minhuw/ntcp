@@ -1,0 +1,19 @@
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc3708#section-3"
+quote = "(A.1) If the SACK scoreboard is empty (i.e., the TCP sender has received no SACK information from the receiver) and the left edge of the incoming DSACK is equal to SND.UNA, processing of this DSACK MUST be terminated and the congestion control state MUST NOT be reverted during the current window of data."
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc3708#section-3"
+quote = "(A.2) If the segment was retransmitted exactly one time, mark it as a duplicate."
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc3708#section-3"
+quote = "(A.3) If the segment was retransmitted more than once processing of this DSACK MUST be terminated and the congestion control state MUST NOT be reverted to its previous state during the current window of data."
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc3708#section-3"
+quote = "(A.4) If the segment was not retransmitted the incoming DSACK indicates that the network duplicated the segment in question. Processing of this DSACK MUST be terminated. In addition, the algorithm specified in this document MUST NOT be used for the remainder of the connection, as future DSACK reports may be indicating network duplication rather than unnecessary retransmission."
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc3708#section-3"
+quote = "(B.1) If all segments or chunks marked as retransmitted have also been marked as acknowledged and duplicated, we conclude that all retransmissions in the previous window of data were spurious and no loss occurred."

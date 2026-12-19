@@ -2414,6 +2414,10 @@ impl Endpoint {
     // RFC 6437 section 3: uniform, unpredictable non-zero 20-bit IPv6 Flow Label
     // derived via keyed SipHash-1-3 over the 5-tuple (plus optional incarnation nonce
     // for stateful connections so reopened tuples avoid reusing recent labels).
+    //= https://www.rfc-editor.org/rfc/rfc6437#section-3
+    //# To enable Flow-Label-based classification, source nodes SHOULD assign each unrelated transport connection and application data stream to a new flow. A typical definition of a flow for this purpose is any set of packets carrying the same 5-tuple {dest addr, source addr, protocol, dest port, source port}.
+    //= https://www.rfc-editor.org/rfc/rfc6437#section-3
+    //# It is therefore RECOMMENDED that source hosts support the flow label by setting the flow label field for all packets of a given flow to the same value chosen from an approximation to a discrete uniform distribution.
     fn ipv6_flow_label(
         &self,
         source: core::net::Ipv6Addr,
@@ -2775,6 +2779,9 @@ impl Endpoint {
         0
     }
 
+    //= https://www.rfc-editor.org/rfc/rfc4987#section-3.6
+    //= reason=Generalized from RFC 4987's 2-bit/4-entry example to a 3-bit/8-entry MAC-authenticated MSS table starting at 1 so selected_mss <= peer_mss always holds per RFC 9293 section 3.7.1.
+    //# For example, an encoding of the Maximum Segment Size (MSS) advertised on the SYN has been accommodated by using 2 sequence number bits to represent 4 predefined common MSS values.
     fn syn_cookie_mss_index(ipv4: bool, peer_mss: Option<u16>) -> u32 {
         let (table, default_mss) = if ipv4 {
             (&SYN_COOKIE_MSSTAB_V4, 536u16)
@@ -2790,6 +2797,9 @@ impl Endpoint {
         0
     }
 
+    //= https://www.rfc-editor.org/rfc/rfc4987#section-3.6
+    //= reason=Full 64-bit minute counter feeds SipHasher24 (with low 4 bits carried on wire and verified for age < 2) so cookies expire after 60-120s and never become valid again across 16-minute or 256-minute wire wrap.
+    //# A common consideration is that to prevent replay, some time-dependent random bits must be embedded in the sequence number.
     #[allow(clippy::too_many_arguments)]
     fn encode_syn_cookie(
         &self,
@@ -2824,6 +2834,8 @@ impl Endpoint {
             .wrapping_add(client_isn)
     }
 
+    //= https://www.rfc-editor.org/rfc/rfc4987#section-3.6
+    //# If the SYN was not spoofed, then the acknowledgement number (along with several other fields) in the ACK that completes the handshake can be used to reconstruct the state to be put into the TCB.
     fn verify_syn_cookie(
         &self,
         now: Instant,
@@ -5389,6 +5401,10 @@ impl Endpoint {
         self.control_count += 1;
     }
 
+    //= https://www.rfc-editor.org/rfc/rfc4987#section-3.6
+    //# Since the Timestamp value is echoed back in the Timestamp Echo field of the ACK packet, any state stored in the Timestamp option can be restored similarly to the way that it is from the sequence number / acknowledgement in a basic SYN cookie.
+    //= https://www.rfc-editor.org/rfc/rfc4987#section-3.6
+    //# Similarly to SYN caches, SYN cookies do not handle application data piggybacked on the SYN segment.
     #[allow(clippy::too_many_arguments)]
     fn send_syn_cookie(
         &mut self,
@@ -8206,21 +8222,10 @@ impl Endpoint {
         self.refresh(id.slot);
         Ok(())
     }
-    //= https://www.rfc-editor.org/rfc/rfc6429#section-1
-    //# This guidance is not intended to preclude resource management by the
-    //# operating system or application, which may request that connections be
-    //# aborted regardless of whether or not they are in the persist condition.
-    //# The TCP implementation needs to, of course, comply by aborting such
-    //# connections.
-    //= https://www.rfc-editor.org/rfc/rfc6429#section-2
-    //# Clearly, a system needs to be robust to such attacks and allow
-    //# connections in the persist condition to be aborted in the same way as
-    //# any other connection.
-    //= https://www.rfc-editor.org/rfc/rfc6429#section-4
-    //# Though unstated in RFC 1122, but implicit for system robustness, a TCP
-    //# implementation needs to allow connections in the ZWP or persist
-    //# condition to be closed or aborted by their applications or other
-    //# resource management routines in the operating system.
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.8.6.1
+    //# The behavior
+    //# is subject to the implementation's resource management concerns, as
+    //# noted in [41].
     pub fn abort(&mut self, id: ConnectionId) -> Result<(), EndpointError> {
         self.reject_if_output_reserved(id)?;
         let _ = self.retained_slot(id)?;
@@ -9545,6 +9550,8 @@ impl Endpoint {
         // SYN and URG have per-segment meaning a header template cannot
         // carry; GSO selection never sets them. FIN, like PSH, belongs to the
         // last segment.
+        //= https://www.rfc-editor.org/rfc/rfc9768#section-3.3.4
+        //# Another way could be to allow TSO only as long as the CWR flag in the TCP header is not set -- at the cost of more processing overhead while the ACE field has this bit set.
         if d.syn
             || flags & (wire::SYN | wire::RST | wire::URG) != 0
             || r.emitted_bytes != s.segment_payload_len

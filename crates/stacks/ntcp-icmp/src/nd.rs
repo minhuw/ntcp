@@ -73,6 +73,34 @@ fn solicited_node_group(a: Ipv6Addr) -> bool {
     a.octets()[..13] == [0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0xff]
 }
 
+//= https://www.rfc-editor.org/rfc/rfc4861#section-7.1.1
+//# A node MUST silently discard any received Neighbor Solicitation messages
+//# that do not satisfy all of the following validity checks:
+//#
+//# - The IP Hop Limit field has a value of 255, i.e., the packet could not
+//#   possibly have been forwarded by a router.
+//# - ICMP Checksum is valid.
+//# - ICMP Code is 0.
+//# - ICMP length (derived from the IP length) is 24 or more octets.
+//# - Target Address is not a multicast address.
+//# - All included options have a length that is greater than zero.
+//# - If the IP source address is the unspecified address, the IP destination
+//#   address is a solicited-node multicast address.
+//# - If the IP source address is the unspecified address, there is no source
+//#   link-layer address option in the message.
+//= https://www.rfc-editor.org/rfc/rfc4861#section-7.1.2
+//# A node MUST silently discard any received Neighbor Advertisement messages
+//# that do not satisfy all of the following validity checks:
+//#
+//# - The IP Hop Limit field has a value of 255, i.e., the packet could not
+//#   possibly have been forwarded by a router.
+//# - ICMP Checksum is valid.
+//# - ICMP Code is 0.
+//# - ICMP length (derived from the IP length) is 24 or more octets.
+//# - Target Address is not a multicast address.
+//# - If the IP Destination Address is a multicast address the Solicited flag
+//#   is zero.
+//# - All included options have a length that is greater than zero.
 pub fn decode_neighbor(ip: IpMetadata, hop_limit: u8, message: &[u8]) -> Result<NeighborMessage, Error> {
     let (source, destination, kind) = check_nd_header(ip, hop_limit, message, FIXED, false, |k| k == SOLICITATION || k == ADVERTISEMENT)?;
     let target = addr6(&message[8..FIXED]);

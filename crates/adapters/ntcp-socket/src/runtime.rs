@@ -519,6 +519,8 @@ impl Socket {
     //= https://www.rfc-editor.org/rfc/rfc9293#section-3.9.2.2
     //= reason=IPv4 core network-error events now reach application-visible notifications; a listening socket's failed child does not make accept return a network error.
     //# SHOULD make the information available to the application (SHLD-25).
+    //= https://www.rfc-editor.org/rfc/rfc6633#section-3
+    //# TCP MUST silently discard any received ICMP Source Quench messages.
     fn report_network_error(&mut self, error: ntcp::NetworkError) {
         self.soft_error = match error {
             ntcp::NetworkError::SoftUnreachable | ntcp::NetworkError::HardUnreachable => EHOSTUNREACH,
@@ -2281,6 +2283,11 @@ impl Owner {
                 out.bytes = s.linger.get().iter().flat_map(|v| v.to_ne_bytes()).collect();
             }
             Op::Set(SOL_SOCKET, name @ (37 | 65), value) => self.timestamp_options(id, name, value as u32)?,
+            //= https://www.rfc-editor.org/rfc/rfc3493#section-5.3
+            //# When this option is turned on, the socket can be used to send and
+            //# receive IPv6 packets only. This is an IPPROTO_IPV6 level option.
+            //# This option takes an int value. This is a boolean option. By
+            //# default this option is turned off.
             Op::Set(IPPROTO_IPV6, IPV6_V6ONLY, value) if s.domain == AF_INET6 => {
                 if !matches!(s.handle, Handle::Fresh) || s.local.is_some() { return Err(EINVAL); }
                 self.sockets.get_mut(&id).unwrap().v6only = value != 0;
@@ -2396,6 +2403,15 @@ impl Owner {
                         let s = self.sockets.get_mut(&id).unwrap();
                         if level == IPPROTO_IP { s.tos = value as u8 & !3; } else { s.ipv6_tclass = value as u8; }
                     }
+                    //= https://www.rfc-editor.org/rfc/rfc3542#section-6.3
+                    //# The outgoing hop limit is normally specified with either the
+                    //# IPV6_UNICAST_HOPS socket option or the IPV6_MULTICAST_HOPS
+                    //# socket option, both of which are described in [RFC-3493].
+                    //= https://www.rfc-editor.org/rfc/rfc3493#section-5.1
+                    //# When the IPV6_UNICAST_HOPS option is set with setsockopt(), the
+                    //# option value given is used as the hop limit for all subsequent
+                    //# unicast packets sent via that socket. If the option is not set,
+                    //# the system selects a default value.
                     (IPPROTO_IP, IP_TTL) | (IPPROTO_IPV6, IPV6_UNICAST_HOPS) => {
                         let min = if level == IPPROTO_IPV6 { 0 } else { 1 };
                         let parsed = match value {
@@ -2417,10 +2433,27 @@ impl Owner {
                         let s = self.sockets.get_mut(&id).unwrap();
                         if level == IPPROTO_IP { s.ttl = parsed; } else { s.ipv6_unicast_hops = parsed; }
                     }
+                    //= https://www.rfc-editor.org/rfc/rfc3542#section-6.5
+                    //# The received traffic class is returned as ancillary data by
+                    //# recvmsg() only if the application has enabled the
+                    //# IPV6_RECVTCLASS socket option:
+                    //#
+                    //#     int on = 1;
+                    //#     setsockopt(fd, IPPROTO_IPV6, IPV6_RECVTCLASS,
+                    //#                &on, sizeof(on));
+                    //#
+                    //# In the cmsghdr structure containing this ancillary data, the
+                    //# cmsg_level member will be IPPROTO_IPV6, the cmsg_type member
+                    //# will be IPV6_TCLASS, and the first byte of cmsg_data[] will be
+                    //# the first byte of the integer traffic class.
                     (IPPROTO_IPV6, IPV6_RECVTCLASS) => {
                         self.check_handle(handle)?;
                         self.sockets.get_mut(&id).unwrap().recv_tclass = value != 0;
                     }
+                    //= https://www.rfc-editor.org/rfc/rfc3542#section-6.1
+                    //# When the IPV6_RECVPKTINFO socket option is enabled, the
+                    //# received interface index is always returned as the ipi6_ifindex
+                    //# member of the in6_pktinfo structure.
                     (IPPROTO_IPV6, IPV6_RECVPKTINFO) => {
                         self.check_handle(handle)?;
                         self.sockets.get_mut(&id).unwrap().recv_pktinfo = value != 0;

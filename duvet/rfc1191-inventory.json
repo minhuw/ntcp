@@ -374,7 +374,7 @@
       "reason": "The receive offer is captured without routing-locality input: a managed connection's from its Host's per-family receive capability, a raw Endpoint's from configured receive ceilings, both intersected with user/advertised caps. Public Endpoint tests use authoritative single-address policies and equivalent /24 local/routed topologies, compare actual codec SYN/SYNACK offers above536 under four identical configurations, and retain receive capability after validated lower send-PMTU feedback in both directions. The continuation's host receive sizing and the connected-network note are covered separately at1191-024/025.",
       "target": "https://www.rfc-editor.org/rfc/rfc1191#section-3.1",
       "evidence": [
-        "crates/stacks/ntcp/src/connection.rs::    fn receive_mss_offer(",
+        "crates/stacks/ntcp/src/connection.rs::    fn compute_receive_mss_offer(",
         "crates/stacks/ntcp-ip/tests/receive_mss_locality.rs::fn equivalent_local_and_routed_peers_keep_active_and_passive_receive_mss()"
       ]
     },
@@ -914,8 +914,8 @@
       "id": "1191-082",
       "section": "6.4",
       "quote": "Modern TCP implementations incorporate \"congestion advoidance\" and \"slow-start\" algorithms to improve performance [4]. Unlike a retransmission caused by a TCP retransmission timeout, a retransmission caused by a Datagram Too Big message should not change the congestion window. It should, however, trigger the slow-start mechanism (i.e., only one segment should be retransmitted until acknowledgements begin to arrive again).",
-      "status": "TODO",
-      "reason": "Implemented operative behavior: a DTB-caused retransmission never reduces cwnd or ssthresh, enters or extends recovery, starts PRR or manufactures delivery credit, and it triggers slow start: a notification adding new repair work admits one accepted physical repair packet until acknowledgements show useful progress (a cumulative advance or newly SACKed bytes), then ordinary congestion admission; probe attribution invalidates a quoted probe's size in every accepted class without a congestion response. Dual-family real-receiver scheduler, SACK/RACK/PRR, NewReno and Host reservation tests verify it. Remaining (T23, AC-27): only the standards decision whether the RFC 5681/RFC 4821 rescaling of the byte congestion window by segment count on an MSS decrease (Congestion::set_mss, kept) conflicts with \"should not change the congestion window\".",
+      "status": "exception",
+      "reason": "Implemented non-congestion behavior with deliberate segment-count cwnd scaling: a Datagram Too Big retransmission never reduces cwnd or ssthresh for congestion, never enters or extends recovery or starts PRR, and triggers slow-start single-packet repair gating until useful ACK progress. When an accepted lower PMTU reduces SMSS, Congestion::set_mss rescales the byte-represented congestion window proportionally to the new MSS (per RFC 5681/RFC 4821 segment-count invariance) rather than leaving the larger pre-decrease byte count unchanged.",
       "target": "https://www.rfc-editor.org/rfc/rfc1191#section-6.4"
     },
     {

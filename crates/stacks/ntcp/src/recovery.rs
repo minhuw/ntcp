@@ -33,6 +33,8 @@ impl RttEstimator {
     #[cfg(test)]
     pub(crate) fn new(minimum: u64) -> Self { Self::with_timebase(minimum, CallerTimebase::default()) }
 
+    //= https://www.rfc-editor.org/rfc/rfc8961#section-4
+    //# In the absence of any knowledge about the latency of a path, the initial RTO MUST be conservatively set to no less than 1 second.
     pub(crate) fn with_timebase(minimum: u64, timebase: CallerTimebase) -> Self {
         assert!((1..=MAX_RTO).contains(&minimum));
         Self {
@@ -104,6 +106,10 @@ impl RttEstimator {
     //# Section 2 are performed, including the computation of RTO, which may result in
     //# "collapsing" RTO back down after it has been subject to exponential back off (rule
     //# 5.5).
+    //= https://www.rfc-editor.org/rfc/rfc8961#section-4
+    //# The RTO SHOULD be set based on multiple observations of the FT when available.
+    //= https://www.rfc-editor.org/rfc/rfc8961#section-4
+    //# FT observations SHOULD be taken and incorporated into the RTO at least once per RTT or as frequently as data is exchanged in cases where that happens less frequently than once per RTT.
     pub(crate) fn sample(&mut self, rtt_ticks: u64) {
         let srtt = match self.srtt {
             None => { self.variance = rtt_ticks / 2; rtt_ticks }
@@ -126,6 +132,10 @@ impl RttEstimator {
     //= https://www.rfc-editor.org/rfc/rfc6298#section-5
     //= reason=Estimator exponential doubling capped at 60 seconds; timeout caller invokes this before successful output commits the timer.
     //# (5.5) The host MUST set RTO <- RTO * 2 ("back off the timer").
+    //= https://www.rfc-editor.org/rfc/rfc8961#section-4
+    //# Each time the RTO is used to detect a loss, the value of the RTO MUST be exponentially backed off such that the next firing requires a longer interval. The backoff SHOULD be removed after either (a) the subsequent successful transmission of non-retransmitted data, or (b) an RTO passes without detecting additional losses.
+    //= https://www.rfc-editor.org/rfc/rfc8961#section-4
+    //# A maximum value MAY be placed on the RTO. The maximum RTO MUST NOT be less than 60 seconds (as specified in [RFC6298]).
     pub(crate) fn backoff(&mut self) { self.rto = self.rto.saturating_mul(2).min(self.maximum); }
 
     pub(crate) fn sync_from_fast(&mut self, srtt_ticks: u64, variance_ticks: u64) {
@@ -1441,6 +1451,10 @@ impl CongestionUndo {
     /// Evaluate a received D-SACK range against RFC 3708 §3 Rules A.2, A.3, and A.4.
     /// Tracks exact uncovered/covered byte sub-intervals so partial D-SACK overlap
     /// splits ranges instead of marking the entire retransmitted range duplicate.
+    //= https://www.rfc-editor.org/rfc/rfc3708#section-3
+    //# (A.2) If the segment was retransmitted exactly one time, mark it as a duplicate.
+    //= https://www.rfc-editor.org/rfc/rfc3708#section-3
+    //# (A.3) If the segment was retransmitted more than once processing of this DSACK MUST be terminated and the congestion control state MUST NOT be reverted to its previous state during the current window of data.
     #[cfg(test)]
     pub(crate) fn process_dsack(&mut self, left: Seq, right: Seq) -> DsackCheck {
         self.process_dsack_inner(left, right, None)
@@ -1493,6 +1507,10 @@ impl CongestionUndo {
 
     /// RFC 3708 §3 Rule B: undo only when every retransmission byte in the window
     /// is confirmed duplicate and neither ECN nor an abort rule fired.
+    //= https://www.rfc-editor.org/rfc/rfc3708#section-3
+    //# (B.1) If all segments or chunks marked as retransmitted have also been marked as acknowledged and duplicated, we conclude that all retransmissions in the previous window of data were spurious and no loss occurred.
+    //= https://www.rfc-editor.org/rfc/rfc4015#section-3.4
+    //# This is unless the acceptable ACK signals congestion through the ECN-Echo flag [RFC3168]. In that case, the TCP sender MUST refrain from reversing congestion control state.
     pub(crate) fn can_undo_dsack(&self) -> bool {
         self.undo_eligible
             && self.has_episode_retrans
@@ -1805,6 +1823,8 @@ impl Congestion {
     }
 
     /// RFC 4015 §3 Step 9 congestion control undo (used by F-RTO §2/§3 and RFC 3708 D-SACK undo).
+    //= https://www.rfc-editor.org/rfc/rfc4015#section-3.1
+    //# (9) Reverse the congestion control state: If the acceptable ACK has the ECN-Echo flag [RFC3168] set, then proceed to step (DONE); else set cwnd <- FlightSize + min (bytes_acked, IW) ssthresh <- pipe_prev Proceed to step (DONE).
     #[cfg(test)]
     pub(crate) fn undo_congestion(
         &mut self,
@@ -2867,6 +2887,8 @@ impl Congestion {
     //# Note that CUBIC MUST continue to reduce _cwnd_ in response to
     //# congestion events detected by ECN-Echo ACKs until it reaches a value
     //# of 1 SMSS.
+    //= https://www.rfc-editor.org/rfc/rfc8511#section-3
+    //# As permitted by RFC 8311, this document specifies a sender-side change to TCP where receipt of a packet with the ECN-Echo flag SHOULD trigger the TCP source to set the slow start threshold (ssthresh) to 0.8 times the FlightSize, with a lower bound of 2 * SMSS applied to the result (where SMSS stands for Sender Maximum Segment Size)). As in [RFC5681], the TCP sender also reduces the cwnd value to no more than the new ssthresh value.
     pub(crate) fn on_ecn(&mut self, ack: Seq, flight: u32, highest_sent: Seq) -> bool {
         if self.probe_response.is_some_and(|r| !r.abe_override) {
             self.commit_probe_response();
@@ -2953,6 +2975,8 @@ impl Congestion {
 
     /// RFC 8511 §3: if packet loss occurs within the same recovery window after
     /// an ABE ECN reduction, override the gentler `beta_ecn` cut with `beta_loss`.
+    //= https://www.rfc-editor.org/rfc/rfc8511#section-3.1
+    //# ABE does not change the value of beta_{loss} used by current TCP implementations.
     fn override_abe_to_loss(&mut self, eligible_flight: u32) {
         if let Some(pending) = self.abe_ecn_pending.take() {
             self.hystart = None;
@@ -2969,6 +2993,8 @@ impl Congestion {
         }
     }
 
+    //= https://www.rfc-editor.org/rfc/rfc8511#section-3.1
+    //# The results of these tests indicate that CUBIC connections benefit from beta_{ecn} of 0.85 (cf. beta_{loss} = 0.7), and NewReno connections see improvements with beta_{ecn} in the range 0.7 to 0.85 (cf. beta_{loss} = 0.5).
     fn loss_target(&self, flight: u32, is_ecn: bool) -> u32 {
         let reduced = if is_ecn && self.abe {
             if self.cubic.is_some() { (u64::from(flight) * 17 / 20) as u32 } else { (u64::from(flight) * 4 / 5) as u32 }
@@ -3147,7 +3173,7 @@ impl Prr {
         delivered.min(self.recover_fs.saturating_sub(self.delivered.min(u64::from(u32::MAX)) as u32))
     }
 
-    //= https://www.rfc-editor.org/rfc/rfc9937#section-6.2
+    // RFC 9937 §6.2 non-SACK inflight (Linux packet-unit deviation; see duvet/rfc9937-todos.toml).
     pub(crate) fn non_sack_pipe(&self, pipe_without_delivery_estimates: u32) -> u32 {
         pipe_without_delivery_estimates.saturating_sub(self.dupacks.min(self.recover_fs))
     }

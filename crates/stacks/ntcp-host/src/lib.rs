@@ -1755,6 +1755,17 @@ impl Host {
     //# latter should be done as soon as practical (i.e., asynchronously from the
     //# point of view of the packetization layer instance), while the former may be
     //# delayed until a packetization layer instance wants to create a packet.
+    //= https://www.rfc-editor.org/rfc/rfc6633#section-3
+    //# A host MUST NOT send ICMP Source Quench messages. If a Source Quench
+    //# message is received, the IP layer MAY silently discard it.
+    //= https://www.rfc-editor.org/rfc/rfc8085#section-5.2
+    //# Applications SHOULD appropriately validate the payload of ICMP messages
+    //# to ensure these are received in response to transmitted traffic (i.e., a
+    //# reported error condition that corresponds to a UDP datagram actually sent
+    //# by the application).
+    //= https://www.rfc-editor.org/rfc/rfc1122#section-3.2.2.5
+    //# An incoming Parameter Problem message MUST be passed to the transport
+    //# layer, and it MAY be reported to the user.
     fn dispatch_icmp(
         &mut self,
         endpoint: &mut Endpoint,

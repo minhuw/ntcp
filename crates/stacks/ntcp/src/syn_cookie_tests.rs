@@ -199,6 +199,12 @@ fn overflow_triggers_only_on_syn_queue_and_never_on_accept_queue_full() {
 }
 
 #[test]
+//= https://www.rfc-editor.org/rfc/rfc4987#section-3.6
+//= type=test
+//# If the SYN was not spoofed, then the acknowledgement number (along with several other fields) in the ACK that completes the handshake can be used to reconstruct the state to be put into the TCB.
+//= https://www.rfc-editor.org/rfc/rfc4987#section-3.6
+//= type=test
+//# Since the Timestamp value is echoed back in the Timestamp Echo field of the ACK packet, any state stored in the Timestamp option can be restored similarly to the way that it is from the sequence number / acknowledgement in a basic SYN cookie.
 fn always_mode_roundtrip_v4_v6_ts_options_and_piggybacked_ack() {
     for &ipv6 in &[false, true] {
         for &timestamps in &[true, false] {
@@ -339,6 +345,10 @@ fn always_mode_roundtrip_v4_v6_ts_options_and_piggybacked_ack() {
 }
 
 #[test]
+//= https://www.rfc-editor.org/rfc/rfc4987#section-3.6
+//= type=test
+//= reason=Verifies the generalized 3-bit/8-entry MAC-authenticated MSS tables starting at 1 across IPv4 and IPv6 so selected_mss <= peer_mss always holds per RFC 9293 section 3.7.1.
+//# For example, an encoding of the Maximum Segment Size (MSS) advertised on the SYN has been accommodated by using 2 sequence number bits to represent 4 predefined common MSS values.
 fn cookie_msstab_quantization_no_wscale_and_piggybacked_fin() {
     // 1) IPv4 and IPv6 msstab quantization: strictly <= peer_mss (RFC 9293 §3.7.1),
     //    never rounding UP above peer's advertised MSS (e.g. IPv4 400 -> 256, IPv6 1000 -> 1000).
@@ -502,6 +512,9 @@ fn cookie_msstab_quantization_no_wscale_and_piggybacked_fin() {
 }
 
 #[test]
+//= https://www.rfc-editor.org/rfc/rfc4987#section-3.6
+//= type=test
+//# A common consideration is that to prevent replay, some time-dependent random bits must be embedded in the sequence number.
 fn invalid_tampered_and_expired_cookies_emit_rst_without_allocating() {
     let server_addr = addr4(2, 8080);
     let client_addr = addr4(1, 43000);
@@ -607,6 +620,9 @@ fn invalid_tampered_and_expired_cookies_emit_rst_without_allocating() {
 }
 
 #[test]
+//= https://www.rfc-editor.org/rfc/rfc4987#section-3.6
+//= type=test
+//# Similarly to SYN caches, SYN cookies do not handle application data piggybacked on the SYN segment.
 fn tfo_declined_accecn_fallback_time_wait_reuse_flow_label_and_paws() {
     // 1) TFO SYN payload MUST be declined on stateless cookie SYN-ACK; data retransmitted cleanly.
     {
@@ -1176,6 +1192,10 @@ fn stateless_syn_ack_carries_listener_dscp_mark_and_ipv6_zero_hop_limit() {
 }
 
 #[test]
+//= https://www.rfc-editor.org/rfc/rfc4987#section-3.6
+//= type=test
+//= reason=Verifies local rcv_wscale encoded in TSval survives listener receive-buffer grow/shrink between stateless cookie SYN-ACK and 3rd-leg ACK materialization.
+//# Since the Timestamp value is echoed back in the Timestamp Echo field of the ACK packet, any state stored in the Timestamp option can be restored similarly to the way that it is from the sequence number / acknowledgement in a basic SYN cookie.
 fn listener_rcvbuf_change_after_cookie_syn_ack_preserves_rcv_wscale() {
     for &(before_buf, after_buf, expected_ws) in &[
         (32_768usize, 1usize << 20, 0u8), // grow: 32 KiB (ws=0) -> 1 MiB (would be ws=5)

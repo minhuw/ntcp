@@ -473,6 +473,10 @@ fn select_remote<T: Copy + Eq>(fixed: Option<T>, arg: Option<T>) -> Result<T, Er
 
 // RFC 6437 section 3: uniform, unpredictable non-zero 20-bit IPv6 Flow Label
 // derived via keyed SipHash-1-3 over the 5-tuple and flow generation.
+//= https://www.rfc-editor.org/rfc/rfc6437#section-3
+//# To enable Flow-Label-based classification, source nodes SHOULD assign each unrelated transport connection and application data stream to a new flow. A typical definition of a flow for this purpose is any set of packets carrying the same 5-tuple {dest addr, source addr, protocol, dest port, source port}.
+//= https://www.rfc-editor.org/rfc/rfc6437#section-3
+//# It is therefore RECOMMENDED that source hosts support the flow label by setting the flow label field for all packets of a given flow to the same value chosen from an approximation to a discrete uniform distribution.
 fn ipv6_flow_label(
     key: &[u8; 16],
     source: Ipv6Addr,
@@ -845,6 +849,14 @@ impl Host {
     //= https://www.rfc-editor.org/rfc/rfc4821#section-10.4
     //= reason=Host::udp_send_datagram's Probe mode (UdpSendMode::Probe, crates/stacks/ntcp-host/src/udp.rs), selected per send or as a flow default beside Fragment (fragments a datagram that is too large) and Refuse (rejects it; udp_send's contract), sends one application datagram larger than the current estimate (the shared learned budget, eff_pmtu) and up to the first-hop link MTU unfragmented: IPv4 with DF, IPv6 without a Fragment header. It bypasses only the learned-size admission and keeps first-hop, path-generation and exact-byte validation. Its ProbeRecord states definite or uncertain submission, flow generation, path incarnation, version and negative revision, size, the estimate it exceeded and the submission time; it proves submission, not delivery, and writes no shared state (the application reports the outcome through Host::udp_report_probe, 4821-160). Host tests send a probe above a learned 1280 estimate within the 1500 first hop and assert one unfragmented packet (DF on IPv4), the record, an uncertain record for an unknown backend outcome, refusal beyond the first hop and an unchanged shared limit; the integration/rfc_host probe-mode case sends 1400- and 1500-octet probes above a router-taught 1280 estimate in both families and captures each as one unfragmented packet (DF on IPv4) drawing a real router PTB.
     //# All application probing techniques require the ability to send messages that are larger than the current eff_pmtu described in Section 9.
+    //= https://www.rfc-editor.org/rfc/rfc8085#section-3.2
+    //# Due to these issues, an application SHOULD NOT send UDP datagrams that
+    //# result in IP packets that exceed the Maximum Transmission Unit (MTU)
+    //# along the path to the destination. Consequently, an application SHOULD
+    //# either use the path MTU information provided by the IP layer or implement
+    //# Path MTU Discovery (PMTUD) itself [RFC1191] [RFC1981] [RFC4821] to
+    //# determine whether the path to a destination will support its desired
+    //# message size without fragmentation.
     #[allow(clippy::too_many_arguments)]
     pub fn udp_send_datagram(
         &mut self,

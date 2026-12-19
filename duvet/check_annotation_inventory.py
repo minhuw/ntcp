@@ -48,7 +48,7 @@ from urllib.request import Request
 
 from check_rfc_coverage import check
 from rfc_scopes import PREFIX, ROOT, check_registration
-from historical_rfc import early_memo, identity, legacy_layout, prepare
+from historical_rfc import early_memo, identity, legacy_layout, needs_legacy_metadata, prepare
 
 ARTIFACTS = Path("workbench/rfc-annotation-gap")
 REPORT = Path("workbench/duvet/report.json")
@@ -135,7 +135,7 @@ def fetch_official(n, directory, opener=store_opener):
                             "last_modified": response.headers.get("Last-Modified")}
             directory.mkdir(parents=True, exist_ok=True)
             (directory / f"rfc{n}.txt").write_bytes(raw)
-            if legacy_layout(raw) and not re.search(rb"^Category:", raw, re.M):
+            if needs_legacy_metadata(raw, n):
                 metadata_url = f"{PREFIX}{n}.json"
                 with opener(Request(metadata_url, headers={"User-Agent": "ntcp-annotation-inventory/1"}), timeout=30) as response:
                     require(response.geturl() == metadata_url, f"RFC{n}: unexpected official metadata URL")
@@ -152,12 +152,19 @@ def fetch_official(n, directory, opener=store_opener):
     raise ValueError(f"RFC{n}: official fetch failed after 3 bounded requests: {error}")
 
 
+LEGACY_STATUSES = {
+    ("INTERNET STANDARD", "INTERNET STANDARD"): "Internet Standard",
+    ("UNKNOWN", "INFORMATIONAL"): "Informational",
+    ("INFORMATIONAL", "INFORMATIONAL"): "Informational",
+}
+
+
 def validate_legacy_metadata(n, raw, metadata):
+    status = LEGACY_STATUSES.get((metadata.get("pub_status"), metadata.get("status")))
     require(identity(raw, n) and metadata.get("doc_id") == f"RFC{n}"
             and metadata.get("source") == "Legacy"
             and metadata.get("doi") == f"10.17487/RFC{n}"
-            and metadata.get("pub_status") == "INTERNET STANDARD"
-            and metadata.get("status") == "INTERNET STANDARD"
+            and status is not None
             and bool(metadata.get("pub_date"))
             and metadata["pub_date"] in raw.decode("utf-8-sig")[:4000],
             f"RFC{n}: invalid official legacy publication metadata")
@@ -165,12 +172,12 @@ def validate_legacy_metadata(n, raw, metadata):
     title = re.sub(r"[^a-z0-9]+", " ", metadata.get("title", "").lower()).strip()
     preamble = re.sub(r"[^a-z0-9]+", " ", raw.decode("utf-8-sig")[:4000].lower())
     require(title and title in preamble, f"RFC{n}: official metadata title mismatch")
-    return "Internet Standard"
+    return status
 
 
 def publication_metadata(root, texts):
     return {n: json.loads((root / ARTIFACTS / "official" / f"rfc{n}.json").read_text())
-            for n, raw in texts.items() if legacy_layout(raw) and not re.search(rb"^Category:", raw, re.M)}
+            for n, raw in texts.items() if needs_legacy_metadata(raw, n)}
 
 
 def local_path(root, relative):
@@ -237,7 +244,7 @@ def validate_inventories(root, scopes, texts, metadata=None):
         if n == 1191:
             require(scope["document_status"] == "Standards Track" and "IAB Standards Track" in raw.decode(),
                     "RFC1191: official document status mismatch")
-        elif legacy_layout(raw) and not re.search(rb"^Category:", raw, re.M):
+        elif needs_legacy_metadata(raw, n):
             require(scope["document_status"] == validate_legacy_metadata(n, raw, (metadata or {}).get(n, {})),
                     f"RFC{n}: official document status mismatch")
         else:
@@ -613,7 +620,11 @@ def generate(root, texts, runner=subprocess.run):
     cache = root / "workbench/duvet/specifications/www.rfc-editor.org/rfc"
     cache.mkdir(parents=True, exist_ok=True)
     for n, raw in texts.items():
-        (cache / f"rfc{n}.txt").write_bytes(prepare(raw))
+        target = cache / f"rfc{n}.txt"
+        prepared = prepare(raw)
+        if not target.exists() or target.read_bytes() != prepared:
+            target.unlink(missing_ok=True)
+            target.write_bytes(prepared)
     output = root / ARTIFACTS / "current"
     output.mkdir(parents=True, exist_ok=True)
     started = time.time_ns()

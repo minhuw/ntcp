@@ -1,0 +1,3 @@
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc4007#section-6"
+quote = "This is accomplished by assigning, within the node, a distinct \"zone index\" to each zone of the same scope to which that node is attached, and by allowing all internal uses of an address to be qualified by a zone index."

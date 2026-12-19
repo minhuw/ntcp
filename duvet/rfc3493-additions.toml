@@ -1,0 +1,15 @@
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc3493#section-3.7"
+quote = "The IPv4 address is encoded into the low-order 32 bits of the IPv6 address, and the high-order 96 bits hold the fixed prefix 0:0:0:0:0:FFFF."
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc3493#section-5.1"
+quote = "When the IPV6_UNICAST_HOPS option is set with setsockopt(), the option value given is used as the hop limit for all subsequent unicast packets sent via that socket. If the option is not set, the system selects a default value."
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc3493#section-5.3"
+quote = "When this option is turned on, the socket can be used to send and receive IPv6 packets only. This is an IPPROTO_IPV6 level option. This option takes an int value. This is a boolean option."
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc3493#section-5.3"
+quote = "By default this option is turned off."

@@ -1,0 +1,7 @@
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc6946#section-4"
+quote = "A host that receives an IPv6 packet that includes a Fragment Header with the \"Fragment Offset\" equal to 0 and the \"M\" flag equal to 0 MUST process that packet in isolation from any other packets/fragments, even if such packets/fragments contain the same set {IPv6 Source Address, IPv6 Destination Address, Fragment Identification}."
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc6946#section-4"
+quote = "Additionally, if any fragments with the same set {IPv6 Source Address, IPv6 Destination Address, Fragment Identification} are present in the fragment reassembly queue when the atomic fragment is received, such fragments MUST NOT be discarded upon receipt of the \"colliding\" IPv6 atomic fragment, since IPv6 atomic fragments MUST NOT interfere with \"normal\" fragmented traffic."

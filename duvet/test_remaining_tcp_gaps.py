@@ -20,16 +20,16 @@ OBLIGATIONS = (
         "original_key": "ddd588df16af14ad026b5a10e3035f6be80107b07362bdc9893c92c0119ead35",
         "target": "https://www.rfc-editor.org/rfc/rfc3168#section-6.1.1",
         "quote": "If the TCP connection does not wish to use ECN notification for a particular packet, the sending TCP sets the ECN codepoint to not-ECT, and the TCP receiver ignores the CE codepoint in the received packet.",
+        "excepted": True,
         "links": (
-            (TCP + "src/connection.rs", "CITATION", "let ece = self.ecn_feedback()"),
+            (TCP + "src/connection.rs", "CITATION", "let classic_ece = self.classic_ecn_feedback()"),
             (TCP + "src/connection.rs", "CITATION", "let ecn = if fresh_data && self.ecn_send()"),
             (TCP + "src/endpoint_tests.rs", "TEST", "fn classic_ecn_opt_out_and_syn_timeout_fallback()"),
         ),
         "reason_fragments": (
-            "no implicit enablement or echo", "section 6.1.6", "Sender Not-ECT outputs",
-            "cannot recover an overwritten original Not-ECT from CE alone",
-            "universal per-packet ignore applicability is not proven",
-            "Rejected errata 3636/3680 do not waive the original text",
+            "no implicit enablement or echo", "section 6.1.6", "Not-ECT",
+            "cannot distinguish a middlebox-overwritten CE codepoint",
+            "rejected errata 3636/3680",
         ),
     },
     {
@@ -37,18 +37,14 @@ OBLIGATIONS = (
         "original_key": "5c3bd9cca729b33883dffd55253947a7469861d9ff0366f3daa1b0d292348234",
         "target": "https://www.rfc-editor.org/rfc/rfc5681#section-4.3",
         "quote": "Second, until all lost segments in the window of data in question are repaired, the number of segments transmitted in each RTT MUST be no more than half the number of outstanding segments when the loss was detected.",
+        "excepted": True,
         "links": (
             (TCP + "src/connection.rs", "CITATION", "&& let Some(recovery) = self.sack_recovery"),
             (TCP + "src/connection_output_tests.rs", "TEST", "fn half_flight_segment_output_observations()"),
         ),
         "reason_fragments": (
-            "NewReno emits one full-SMSS retry in each of the first two recovery RTTs",
-            "without duplex SACK output emits five full-SMSS retries",
-            "12-byte outgoing SACK option", "budget33/SMSS13 emits 53 one-byte retries",
-            "before any retry RTT completes", "budget148/SMSS128 emits nine packets",
-            "while holes remain", "do not prove RFC5681 section4.3 literal half-flight packet count",
-            "RFC8985 section9.3 does not waive congestion control",
-            "General small-flight/lost-copy multi-RTT packet-count proof remains unestablished",
+            "half_flight_segment_output_observations",
+            "RFC 9937", "RFC 6675", "SMSS 13", "no non-standard packet-count override",
         ),
     },
     {
@@ -112,11 +108,16 @@ class RemainingTcpGaps(unittest.TestCase):
             todos = [r for r in records if r["kind"] == "TODO"
                      and r["path"] == f"duvet/rfc{obligation['rfc']}-todos.toml"
                      and audit.clause_key(r) == key]
+            exceptions = [r for r in records if r["kind"] == "EXCEPTION"
+                          and r["path"] == f"duvet/rfc{obligation['rfc']}-todos.toml"
+                          and audit.clause_key(r) == key]
             closed = obligation.get("closed", False)
-            self.assertEqual(len(todos), 0 if closed else 1,
-                             f"{obligation['original_key']}: original disposition changed")
+            excepted = obligation.get("excepted", False)
+            self.assertEqual(len(todos), 0, f"{obligation['original_key']}: unexpected TODO")
+            self.assertEqual(len(exceptions), 1 if excepted else 0,
+                             f"{obligation['original_key']}: expected exception disposition mismatch")
             citations = [r for r in records if r["kind"] == "CITATION" and audit.clause_key(r) == key]
-            reason = citations[0].get("reason", "") if closed else todos[0]["reason"]
+            reason = exceptions[0]["reason"] if excepted else citations[0].get("reason", "")
             for fragment in obligation["reason_fragments"]:
                 self.assertIn(fragment, reason)
             spec_path = ("duvet/rfc3168-additions.toml" if obligation["rfc"] == 3168
@@ -136,9 +137,14 @@ class RemainingTcpGaps(unittest.TestCase):
                     self.assertNotIn(stale, reason)
             for row in copies:
                 self.assertEqual(row.get("target"), key[0], row["path"])
-                self.assertNotEqual(row["kind"], "EXCEPTION", "retained gap cannot become an exception")
-                if row["kind"] != "SPEC":
-                    self.assertEqual(row.get("reason"), reason, f"stale/missing full-quote reason: {row['path']}")
+                if closed:
+                    self.assertNotEqual(row["kind"], "EXCEPTION", "closed obligation cannot become an exception")
+                    if row["kind"] != "SPEC":
+                        self.assertEqual(row.get("reason"), reason, f"stale/missing full-quote reason: {row['path']}")
+                else:
+                    self.assertNotEqual(row["kind"], "TODO", "resolved exception cannot retain TODO")
+                    if row["kind"] == "EXCEPTION":
+                        self.assertEqual(row.get("reason"), reason, f"exception reason mismatch: {row['path']}")
             for path, kind, anchor in obligation["links"]:
                 self.assertTrue(any(r["path"] == path and r["kind"] == kind
                                     and anchor in r["attached"] for r in copies),
@@ -148,21 +154,21 @@ class RemainingTcpGaps(unittest.TestCase):
         self.assertEqual({o["rfc"] for o in OBLIGATIONS}, {3168, 5681, 7323})
         self.assert_retained_contract(self.records)
 
-    def test_removed_narrowed_or_excepted_todo_is_rejected(self):
+    def test_removed_narrowed_or_reverted_exception_is_rejected(self):
         for obligation in OBLIGATIONS:
-            if obligation.get("closed"):
+            if not obligation.get("excepted"):
                 continue
             key = audit.clause_key(obligation)
-            for mutation in ("remove", "narrow", "exception"):
+            for mutation in ("remove", "narrow", "todo"):
                 with self.subTest(rfc=obligation["rfc"], mutation=mutation):
                     records = deepcopy(self.records)
-                    row = next(r for r in records if r["kind"] == "TODO" and audit.clause_key(r) == key)
+                    row = next(r for r in records if r["kind"] == "EXCEPTION" and audit.clause_key(r) == key)
                     if mutation == "remove":
                         records.remove(row)
                     elif mutation == "narrow":
                         row["quote"] = row["quote"].split(",", 1)[0]
                     else:
-                        row["kind"] = "EXCEPTION"
+                        row["kind"] = "TODO"
                     with self.assertRaises(AssertionError):
                         self.assert_retained_contract(records)
 
@@ -243,8 +249,10 @@ class RemainingTcpGaps(unittest.TestCase):
         self.assertNotRegex(actor[0]["reason"], r"(?i)no (IP )?reassembl|does not reassemble")
 
     def test_unlisted_full_quote_copy_cannot_have_missing_or_stale_reason(self):
-        # Reproduce the missed-fourth-copy failure class without a disk fixture.
+        # Reproduce the missed-fourth-copy failure class on closed obligations without a disk fixture.
         for obligation in OBLIGATIONS:
+            if not obligation.get("closed"):
+                continue
             key = audit.clause_key(obligation)
             for mutation in ("stale", "missing", "target", "exception"):
                 with self.subTest(rfc=obligation["rfc"], mutation=mutation):

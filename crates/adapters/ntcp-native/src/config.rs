@@ -264,6 +264,15 @@ fn is_unicast_host(address: IpAddr) -> bool {
 }
 
 // On-link station address within `local`/`prefix_len` (RFC 3021 allows /31 and /32).
+//= https://www.rfc-editor.org/rfc/rfc3021#section-2.1
+//# In a point-to-point link with a 31-bit subnet mask, the two addresses above
+//# MUST be interpreted as host addresses.
+//= https://www.rfc-editor.org/rfc/rfc3021#section-3.1
+//# (e) { <Network-number>, <Subnet-number>, -1 }
+//#
+//#     Directed broadcast to the specified subnet. It MUST NOT be used as a
+//#     source address, except when the originator is one of the endpoints of a
+//#     point-to-point link with a 31-bit mask.
 fn station(address: Ipv4Addr, local: Ipv4Addr, prefix_len: u8) -> bool {
     let mask = u32::MAX.checked_shl(32 - u32::from(prefix_len)).unwrap_or(0);
     let host = u32::from(address) & !mask;
@@ -292,5 +301,27 @@ mod tests {
         let mut custom = NetworkConfig::new(v4, 9000);
         custom.tcp.connection.mss = 1200;
         assert_eq!(custom.tcp.connection.mss, 1200);
+    }
+
+    //= https://www.rfc-editor.org/rfc/rfc3021#section-2.1
+    //= type=test
+    //# In a point-to-point link with a 31-bit subnet mask, the two addresses above
+    //# MUST be interpreted as host addresses.
+    //= https://www.rfc-editor.org/rfc/rfc3021#section-3.1
+    //= type=test
+    //# (e) { <Network-number>, <Subnet-number>, -1 }
+    //#
+    //#     Directed broadcast to the specified subnet. It MUST NOT be used as a
+    //#     source address, except when the originator is one of the endpoints of a
+    //#     point-to-point link with a 31-bit mask.
+    #[test]
+    fn rfc3021_slash_31_accepts_both_endpoints_as_host_addresses() {
+        let low = Ipv4Addr::new(192, 0, 2, 0);
+        let high = Ipv4Addr::new(192, 0, 2, 1);
+        let outside = Ipv4Addr::new(192, 0, 2, 2);
+        assert!(station(low, low, 31) && station(high, low, 31) && station(low, high, 31));
+        assert!(!station(outside, low, 31));
+        assert!(!station(low, Ipv4Addr::new(192, 0, 2, 10), 24));
+        assert!(!station(Ipv4Addr::new(192, 0, 2, 255), Ipv4Addr::new(192, 0, 2, 10), 24));
     }
 }

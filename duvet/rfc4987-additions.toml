@@ -1,0 +1,19 @@
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc4987#section-3.6"
+quote = "If the SYN was not spoofed, then the acknowledgement number (along with several other fields) in the ACK that completes the handshake can be used to reconstruct the state to be put into the TCB."
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc4987#section-3.6"
+quote = "A common consideration is that to prevent replay, some time-dependent random bits must be embedded in the sequence number."
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc4987#section-3.6"
+quote = "For example, an encoding of the Maximum Segment Size (MSS) advertised on the SYN has been accommodated by using 2 sequence number bits to represent 4 predefined common MSS values."
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc4987#section-3.6"
+quote = "Since the Timestamp value is echoed back in the Timestamp Echo field of the ACK packet, any state stored in the Timestamp option can be restored similarly to the way that it is from the sequence number / acknowledgement in a basic SYN cookie."
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc4987#section-3.6"
+quote = "Similarly to SYN caches, SYN cookies do not handle application data piggybacked on the SYN segment."

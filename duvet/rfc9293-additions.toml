@@ -610,3 +610,12 @@ The sending TCP peer must regularly transmit at least one octet of
 new data (if available), or retransmit to the receiving TCP peer even
 if the send window is zero, in order to "probe" the window.
 '''
+
+# Resource-management clarification folded from obsoleted RFC 6429 into RFC 9293 section 3.8.6.1.
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc9293#section-3.8.6.1"
+quote = '''
+The behavior
+is subject to the implementation's resource management concerns, as
+noted in [41].
+'''

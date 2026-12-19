@@ -1,0 +1,23 @@
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc5682#section-2.1"
+quote = "1) When the retransmission timer expires, retransmit the first unacknowledged segment and set SpuriousRecovery to FALSE."
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc5682#section-2.1"
+quote = 'b) Else, if the acknowledgment advances the window AND the Acknowledgment field does not cover "recover", transmit up to two new (previously unsent) segments and enter step 3 of this algorithm.'
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc5682#section-2.1"
+quote = "a) If the acknowledgment is a duplicate ACK, set the congestion window to no more than 3 * MSS (where MSS indicates Maximum Segment Size), and continue with the slow-start algorithm retransmitting unacknowledged segments."
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc5682#section-2.1"
+quote = 'b) If the acknowledgment advances the window (i.e., if it acknowledges data that was not retransmitted after the timeout), declare the timeout spurious, set SpuriousRecovery to SPUR_TO, and set the value of the "recover" variable to SND.UNA (the oldest unacknowledged sequence number [Pos81]).'
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc5682#section-3.1"
+quote = "If duplicate ACKs arrive before the cumulative acknowledgment for retransmitted data, adjust the scoreboard according to the incoming SACK information. Stay in step 2 and wait for the next new acknowledgment."
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc5682#section-3.1"
+quote = 'b) If the Cumulative Acknowledgment field or a SACK information in the ACK does not cover more than "RecoveryPoint" AND it acknowledges data that was not acknowledged earlier (either with cumulative acknowledgment or using SACK information), declare the timeout spurious and set SpuriousRecovery to SPUR_TO.'

@@ -323,6 +323,16 @@ impl<L: Copy + Eq, T: Copy + PartialEq> ArpCache<L, T> {
     pub fn release_matching(&mut self, filter: impl Fn(&T) -> bool) -> usize { self.nud.release_matching(filter) }
     pub fn cancel_held_where(&mut self, filter: impl Fn(&T) -> bool) -> usize { self.nud.cancel_held_where(filter) }
 
+    //= https://www.rfc-editor.org/rfc/rfc5227#section-2.1.1
+    //# An ARP Request constructed this way, with an all-zero 'sender IP address',
+    //# is referred to as an 'ARP Probe'.
+    //= https://www.rfc-editor.org/rfc/rfc5227#section-2.4
+    //# At any time, if a host receives an ARP packet (Request *or* Reply) where
+    //# the 'sender IP address' is (one of) the host's own IP address(es)
+    //# configured on that interface, but the 'sender hardware address' does not
+    //# match any of the host's own interface addresses, then this is a
+    //# conflicting ARP packet, indicating some other host also thinks it is
+    //# validly using this address.
     pub fn receive(
         &mut self,
         link: L,

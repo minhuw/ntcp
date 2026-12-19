@@ -1,0 +1,3 @@
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc6918#section-3"
+quote = "This document formally deprecates the following ICMP message Types and requests IANA to mark them as such in the corresponding registry [IANA-ICMP]: o Alternate Host Address (Type 6) o Information Request (Type 15) o Information Reply (Type 16) o Address Mask Request (Type 17) o Address Mask Reply (Type 18) o Traceroute (Type 30) o Datagram Conversion Error (Type 31) o Mobile Host Redirect (Type 32) o IPv6 Where-Are-You (Type 33) o IPv6 I-Am-Here (Type 34) o Mobile Registration Request (Type 35) o Mobile Registration Reply (Type 36) o Domain Name Request (Type 37) o Domain Name Reply (Type 38) o SKIP (Type 39)"

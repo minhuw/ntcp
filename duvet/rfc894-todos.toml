@@ -1,0 +1,6 @@
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc894#name-status-of-this-memo"
+reason = "ntcp is a unicast-only IPv4 host stack: ScopedAddress and IPv4 ingress/egress intentionally reject IPv4 broadcast datagrams rather than originating IPv4 broadcast packets onto Ethernet. ntcp-ethernet::BROADCAST (FF:FF:FF:FF:FF:FF) is used only for Ethernet ARP frames, not IPv4-broadcast-to-Ethernet-broadcast address mapping."
+quote = '''
+The broadcast Internet address (the address on that network with a host part of all binary ones) should be mapped to the broadcast Ethernet address (of all binary ones, FF-FF-FF-FF-FF-FF hex).
+'''

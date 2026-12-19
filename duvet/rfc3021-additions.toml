@@ -1,0 +1,7 @@
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc3021#section-2.1"
+quote = "In a point-to-point link with a 31-bit subnet mask, the two addresses above MUST be interpreted as host addresses."
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc3021#section-3.1"
+quote = "(e) { <Network-number>, <Subnet-number>, -1 } Directed broadcast to the specified subnet. It MUST NOT be used as a source address, except when the originator is one of the endpoints of a point-to-point link with a 31-bit mask."

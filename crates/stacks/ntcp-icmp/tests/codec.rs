@@ -79,6 +79,12 @@ fn frag_data(v6: bool, proto: u8, id: u32, opts: OutgoingIpv4Options, data: &[u8
     pkts
 }
 
+//= https://www.rfc-editor.org/rfc/rfc4443#section-2.3
+//= type=test
+//# The checksum is the 16-bit one's complement of the one's complement sum of
+//# the entire ICMPv6 message, starting with the ICMPv6 message type field, and
+//# prepended with a "pseudo-header" of IPv6 header fields, as specified in
+//# [IPv6, Section 8.1]. The Next Header value used in the pseudo-header is 58.
 #[test]
 fn icmp_quotes_tcp_udp_other_and_validation() {
     for v6 in families() {
@@ -196,6 +202,14 @@ fn icmp_quotes_tcp_udp_other_and_validation() {
     assert_eq!(decode_icmp(&[]).unwrap_err(), Error::Truncated);
 }
 
+//= https://www.rfc-editor.org/rfc/rfc1122#section-3.2.2.5
+//= type=test
+//# An incoming Parameter Problem message MUST be passed to the transport
+//# layer, and it MAY be reported to the user.
+//= https://www.rfc-editor.org/rfc/rfc9293#section-3.9.2.2
+//= type=test
+//# For IPv4 ICMP, these include: Destination Unreachable -- codes 0,
+//# 1, 5; Time Exceeded -- codes 0, 1; and Parameter Problem.
 #[test]
 #[cfg(feature = "ipv4")]
 fn source_route_and_ipv4_error_classification() {
@@ -239,6 +253,22 @@ fn source_route_and_ipv4_error_classification() {
     }
 }
 
+//= https://www.rfc-editor.org/rfc/rfc792#section-2
+//= type=test
+//# Any field labeled "unused" is reserved for later extensions and must be
+//# zero when sent, but receivers should not use these fields (except to
+//# include them in the checksum).
+//= https://www.rfc-editor.org/rfc/rfc792#section-3
+//= type=test
+//# The internet header plus the first 64 bits of the original datagram's data.
+//# This data is used by the host to match the message to the appropriate
+//# process.
+//= https://www.rfc-editor.org/rfc/rfc4443#section-2.4
+//= type=test
+//# (c) Every ICMPv6 error message (type < 128) MUST include as much of the
+//# IPv6 offending (invoking) packet (the packet that caused the error) as
+//# possible without making the error message packet exceed the minimum IPv6
+//# MTU [IPv6].
 #[cfg(all(feature = "ipv4", feature = "ipv6"))]
 #[test]
 fn fragment_quotes_echo_and_error_encoding() {
@@ -332,6 +362,36 @@ fn fragment_quotes_echo_and_error_encoding() {
     );
 }
 
+//= https://www.rfc-editor.org/rfc/rfc4861#section-7.1.1
+//= type=test
+//# A node MUST silently discard any received Neighbor Solicitation messages
+//# that do not satisfy all of the following validity checks:
+//#
+//# - The IP Hop Limit field has a value of 255, i.e., the packet could not
+//#   possibly have been forwarded by a router.
+//# - ICMP Checksum is valid.
+//# - ICMP Code is 0.
+//# - ICMP length (derived from the IP length) is 24 or more octets.
+//# - Target Address is not a multicast address.
+//# - All included options have a length that is greater than zero.
+//# - If the IP source address is the unspecified address, the IP destination
+//#   address is a solicited-node multicast address.
+//# - If the IP source address is the unspecified address, there is no source
+//#   link-layer address option in the message.
+//= https://www.rfc-editor.org/rfc/rfc4861#section-7.1.2
+//= type=test
+//# A node MUST silently discard any received Neighbor Advertisement messages
+//# that do not satisfy all of the following validity checks:
+//#
+//# - The IP Hop Limit field has a value of 255, i.e., the packet could not
+//#   possibly have been forwarded by a router.
+//# - ICMP Checksum is valid.
+//# - ICMP Code is 0.
+//# - ICMP length (derived from the IP length) is 24 or more octets.
+//# - Target Address is not a multicast address.
+//# - If the IP Destination Address is a multicast address the Solicited flag
+//#   is zero.
+//# - All included options have a length that is greater than zero.
 #[test]
 fn neighbor_discovery_and_redirects() {
     const MAC: [u8; 6] = [2, 0, 0, 0, 0, 0xb];
@@ -449,5 +509,35 @@ fn ptb_zero_mtu_and_original_lengths() {
             let p = decode_icmp(&err_pkt(v6, if v6 { 2 } else { 3 }, if v6 { 0 } else { 4 }, 0, &tcp[..qlen])).unwrap();
             assert_eq!((p.kind, p.candidate_mtu, p.quoted.ip_packet_len, p.quoted.ip_header_len), (FeedbackKind::PacketTooBig, if v6 { Some(0) } else { None }, 65535 + if v6 { 40 } else { 0 }, h as u16));
         }
+    }
+}
+
+//= https://www.rfc-editor.org/rfc/rfc6918#section-3
+//= type=test
+//# This document formally deprecates the following ICMP message Types and
+//# requests IANA to mark them as such in the corresponding registry
+//# [IANA-ICMP]:
+//#
+//# o Alternate Host Address (Type 6)
+//# o Information Request (Type 15)
+//# o Information Reply (Type 16)
+//# o Address Mask Request (Type 17)
+//# o Address Mask Reply (Type 18)
+//# o Traceroute (Type 30)
+//# o Datagram Conversion Error (Type 31)
+//# o Mobile Host Redirect (Type 32)
+//# o IPv6 Where-Are-You (Type 33)
+//# o IPv6 I-Am-Here (Type 34)
+//# o Mobile Registration Request (Type 35)
+//# o Mobile Registration Reply (Type 36)
+//# o Domain Name Request (Type 37)
+//# o Domain Name Reply (Type 38)
+//# o SKIP (Type 39)
+#[cfg(feature = "ipv4")]
+#[test]
+fn deprecated_icmpv4_types_are_rejected() {
+    let tcp = tcp_pkt(false, OutgoingIpv4Options::default());
+    for deprecated in [6u8, 15, 16, 17, 18, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39] {
+        assert_eq!(decode_icmp_quote(&err_pkt(false, deprecated, 0, 0, &tcp)), Err(Error::ProtocolUnsupported));
     }
 }

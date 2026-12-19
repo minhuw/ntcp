@@ -1,0 +1,15 @@
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc4861#section-7.1.1"
+quote = "A node MUST silently discard any received Neighbor Solicitation messages that do not satisfy all of the following validity checks: - The IP Hop Limit field has a value of 255, i.e., the packet could not possibly have been forwarded by a router. - ICMP Checksum is valid. - ICMP Code is 0. - ICMP length (derived from the IP length) is 24 or more octets. - Target Address is not a multicast address. - All included options have a length that is greater than zero. - If the IP source address is the unspecified address, the IP destination address is a solicited-node multicast address. - If the IP source address is the unspecified address, there is no source link-layer address option in the message."
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc4861#section-7.1.2"
+quote = "A node MUST silently discard any received Neighbor Advertisement messages that do not satisfy all of the following validity checks: - The IP Hop Limit field has a value of 255, i.e., the packet could not possibly have been forwarded by a router. - ICMP Checksum is valid. - ICMP Code is 0. - ICMP length (derived from the IP length) is 24 or more octets. - Target Address is not a multicast address. - If the IP Destination Address is a multicast address the Solicited flag is zero. - All included options have a length that is greater than zero."
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc4861#section-7.3.1"
+quote = "Positive confirmation can be gathered in two ways: hints from upper-layer protocols that indicate a connection is making \"forward progress\", or receipt of a Neighbor Advertisement message that is a response to a Neighbor Solicitation message."
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc4861#section-8.1"
+quote = "A host MUST silently discard any received Redirect message that does not satisfy all of the following validity checks: - IP Source Address is a link-local address. Routers must use their link-local address as the source for Router Advertisement and Redirect messages so that hosts can uniquely identify routers. - The IP Hop Limit field has a value of 255, i.e., the packet could not possibly have been forwarded by a router. - ICMP Checksum is valid. - ICMP Code is 0. - ICMP length (derived from the IP length) is 40 or more octets. - The IP source address of the Redirect is the same as the current first-hop router for the specified ICMP Destination Address. - The ICMP Destination Address field in the redirect message does not contain a multicast address. - The ICMP Target Address is either a link-local address (when redirected to a router) or the same as the ICMP Destination Address (when redirected to the on-link destination). - All included options have a length that is greater than zero."

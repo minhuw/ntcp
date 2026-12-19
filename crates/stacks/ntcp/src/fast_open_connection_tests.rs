@@ -27,7 +27,7 @@ fn selected_packet(a: &mut Connection, now: &mut u64, res: bool) -> Option<Vec<u
 
 //= https://www.rfc-editor.org/rfc/rfc7413#section-3
 //= type=test
-//= reason=Small rejected/partial SYN payloads are repaired in the first ACK. public_first_ack_capacity_conflicts_and_receiver_driven_completion validates 400 SYN bytes against newly learned MSS64/cwnd256, a 32-byte offered window, partial acceptance128 with zero window, and an IPv4 effective path MSS28/cwnd112; first ACK payloads are 64/32/0/28 and real receiver ACK/window progress completes each stream once. Native PacketIo/Egress independently emits 88 bytes first and 352 before ACK for 400 rejected SYN bytes with MSS88. Existing wrap/scalar/reserved evidence remains. Literal all-data-in-first-ACK wording remains TODO pending explicit AC27/T23 user disposition; no interpretation or standards deviation is approved.
+//= reason=Deliberate capacity-bound deviation from literal single-packet wording: rejected or partially acknowledged SYN data is repaired starting in the first ACK up to newly learned peer MSS, effective path MSS, peer rwnd, and negotiated cwnd, with any remaining bytes sent sequentially as window and ACKs allow (verified by fast_open_connection_tests, public_first_ack_capacity_conflicts_and_receiver_driven_completion, and native_rejected_syn_repair_uses_first_ack_and_negotiated_capacity). Emitting all unacknowledged SYN data in a single first ACK would violate TCP MSS, rwnd, and cwnd limits.
 //# 4. The client sends an ACK acknowledging the SYN and the server data. If the client's data is not
 //# acknowledged, the client retransmits the data in the ACK packet.
 //= https://www.rfc-editor.org/rfc/rfc7413#section-4.2.2
@@ -114,7 +114,7 @@ fn option_lengths_small_path_and_timestamp_credit() {
 
 //= https://www.rfc-editor.org/rfc/rfc7413#section-3
 //= type=test
-//= reason=Small rejected/partial SYN payloads are repaired in the first ACK. public_first_ack_capacity_conflicts_and_receiver_driven_completion validates 400 SYN bytes against newly learned MSS64/cwnd256, a 32-byte offered window, partial acceptance128 with zero window, and an IPv4 effective path MSS28/cwnd112; first ACK payloads are 64/32/0/28 and real receiver ACK/window progress completes each stream once. Native PacketIo/Egress independently emits 88 bytes first and 352 before ACK for 400 rejected SYN bytes with MSS88. Existing wrap/scalar/reserved evidence remains. Literal all-data-in-first-ACK wording remains TODO pending explicit AC27/T23 user disposition; no interpretation or standards deviation is approved.
+//= reason=Deliberate capacity-bound deviation from literal single-packet wording: rejected or partially acknowledged SYN data is repaired starting in the first ACK up to newly learned peer MSS, effective path MSS, peer rwnd, and negotiated cwnd, with any remaining bytes sent sequentially as window and ACKs allow (verified by fast_open_connection_tests, public_first_ack_capacity_conflicts_and_receiver_driven_completion, and native_rejected_syn_repair_uses_first_ack_and_negotiated_capacity). Emitting all unacknowledged SYN data in a single first ACK would violate TCP MSS, rwnd, and cwnd limits.
 //# 4. The client sends an ACK acknowledging the SYN and the server data. If the client's data is not
 //# acknowledged, the client retransmits the data in the ACK packet.
 fn repair_obeys_negotiated_window(reserved: bool) {
@@ -274,5 +274,66 @@ fn syn_timeout_icmp_ptb_pending_writer_and_resegmentation() {
         for len in [1000, 320] { let n = select_and_commit(&mut a, 10_000, &mut buf, res).unwrap(); assert_eq!(cparse(&buf[..n]).payload.len(), len); }
         let i = a.transport_info(); assert_eq!((i.unacked, i.retransmitted, i.ledger_valid), (2, 2, true));
         inject(&mut a, 20_000, Seq(1000), Seq(iss.wrapping_add(1421)), ACK, 65535, &[]); assert_eq!((a.acknowledged, a.transport_info().unacked), (1420, 0));
+    }
+}
+
+//= https://www.rfc-editor.org/rfc/rfc7413#section-3
+//= type=test
+//= reason=Early-response data before handshake completion is bounded by min(initial_window, cwnd, peer window) using the RFC 5681 initial congestion window override across both Reno and CUBIC, independent of configured RFC 5681 vs IW10 settings and peer MSS boundaries.
+//# The maximum amount is governed by TCP's congestion control [RFC5681].
+#[test]
+fn fast_open_initial_window_respects_congestion_control_matrix() {
+    for alg in [CongestionAlgorithm::Reno, CongestionAlgorithm::Cubic] {
+        for iw in [InitialWindow::Rfc5681, InitialWindow::Iw10] {
+            for (mss, expected_iw) in [(536u16, 2144u32), (1200, 3600), (1460, 4380), (2500, 5000)] {
+                // SYN occupies 1 sequence octet of peer rwnd while in SYN-RECEIVED.
+                for peer_wnd in [65_535u16, mss + 1] {
+                    let mut cfg = config(65_535, mss);
+                    cfg.fast_open_early_response = true;
+                    cfg.congestion_algorithm = alg;
+                    cfg.initial_window = iw;
+                    cfg.nagle = false;
+                    let syn = loc_seg(
+                        100,
+                        SYN,
+                        wire::Options { mss: Some(mss), ..Default::default() },
+                        b"GET /",
+                    );
+                    let mut syn = syn;
+                    syn.header.window = peer_wnd;
+                    let mut server = Connection::passive_with_receive(
+                        reverse(tuple()),
+                        cfg,
+                        900,
+                        0,
+                        &syn,
+                        true,
+                        Default::default(),
+                        Default::default(),
+                    )
+                    .unwrap();
+                    assert_eq!(server.congestion.cwnd(), expected_iw);
+                    let synack_bytes = packet(&mut server, 0);
+                    let sa = wire::parse(ip(reverse(tuple())), &synack_bytes).unwrap();
+                    assert_eq!(sa.header.flags & (SYN | ACK), SYN | ACK);
+                    assert_eq!(sa.header.acknowledgment, 106);
+
+                    let body = vec![0x5a; 32_768];
+                    let queued = server.write(&body).unwrap();
+                    assert!(queued >= expected_iw as usize);
+
+                    let mut sent = 0u32;
+                    let mut buf = vec![0u8; usize::from(mss) + 128];
+                    while let Some(n) = server.transmit(1_000, &mut buf).unwrap() {
+                        let seg = wire::parse(ip(reverse(tuple())), &buf[..n]).unwrap();
+                        assert_eq!(seg.header.flags & SYN, 0);
+                        sent += seg.payload.len() as u32;
+                    }
+                    let expected_cap = expected_iw.min(u32::from(peer_wnd) - 1);
+                    assert_eq!(sent, expected_cap, "alg={alg:?} iw={iw:?} mss={mss} peer_wnd={peer_wnd}");
+                    assert_eq!(server.state(), State::SynReceived);
+                }
+            }
+        }
     }
 }

@@ -238,6 +238,14 @@ impl<T: Copy + PartialEq> Neighbors<T> {
         Some((e.state, e.mac, e.router))
     }
 
+    //= https://www.rfc-editor.org/rfc/rfc4862#section-5.4
+    //# Duplicate Address Detection MUST be performed on all unicast addresses
+    //# prior to assigning them to an interface, regardless of whether they are
+    //# obtained through stateless autoconfiguration, DHCPv6, or manual
+    //# configuration, with the following exceptions:
+    //#
+    //# - An interface whose DupAddrDetectTransmits variable is set to zero does
+    //#   not perform Duplicate Address Detection.
     pub(crate) fn add_address(&mut self, link: LinkId, address: Ipv6Addr) -> Result<AddressState, Error> {
         let port = self.port(link).ok_or(Error::InvalidContext)?;
         if self.address(link, address).is_some() {
@@ -306,6 +314,13 @@ impl<T: Copy + PartialEq> Neighbors<T> {
         events(NdEvent::Duplicate { link: a.link, address: a.address });
     }
 
+    //= https://www.rfc-editor.org/rfc/rfc4862#section-5.4.3
+    //# In all cases, a node MUST NOT respond to a Neighbor Solicitation for a
+    //# tentative address. If the source address of the Neighbor Solicitation is
+    //# the unspecified address, the solicitation is from a node performing
+    //# Duplicate Address Detection. If the solicitation is from another node,
+    //# the tentative address is a duplicate and should not be used (by either
+    //# node).
     pub(crate) fn solicitation(
         &mut self,
         link: LinkId,

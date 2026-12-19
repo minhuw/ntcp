@@ -29,6 +29,12 @@ pub struct Ipv6Redirect<'a> {
     pub redirected: Option<(Quote, &'a [u8])>,
 }
 
+//= https://www.rfc-editor.org/rfc/rfc792#section-7
+//# Gateway Internet Address
+//#
+//#    Address of the gateway to which traffic for the network specified in the
+//#    internet destination network field of the original datagram's data
+//#    should be sent.
 pub fn decode_ipv4_redirect(outer: IpMetadata, message: &[u8]) -> Result<Ipv4Redirect, Error> {
     if !outer.source.is_ipv4() || !outer.destination.is_ipv4() { return Err(Error::Version); }
     if *message.first().ok_or(Error::Truncated)? != IPV4_REDIRECT { return Err(Error::ProtocolUnsupported); }
@@ -46,6 +52,26 @@ pub fn decode_ipv4_redirect(outer: IpMetadata, message: &[u8]) -> Result<Ipv4Red
     Ok(Ipv4Redirect { code, gateway: Ipv4Addr::from(<[u8; 4]>::try_from(&message[4..8]).unwrap()), quoted })
 }
 
+//= https://www.rfc-editor.org/rfc/rfc4861#section-8.1
+//# A host MUST silently discard any received Redirect message that does not
+//# satisfy all of the following validity checks:
+//#
+//# - IP Source Address is a link-local address. Routers must use their
+//#   link-local address as the source for Router Advertisement and Redirect
+//#   messages so that hosts can uniquely identify routers.
+//# - The IP Hop Limit field has a value of 255, i.e., the packet could not
+//#   possibly have been forwarded by a router.
+//# - ICMP Checksum is valid.
+//# - ICMP Code is 0.
+//# - ICMP length (derived from the IP length) is 40 or more octets.
+//# - The IP source address of the Redirect is the same as the current
+//#   first-hop router for the specified ICMP Destination Address.
+//# - The ICMP Destination Address field in the redirect message does not
+//#   contain a multicast address.
+//# - The ICMP Target Address is either a link-local address (when redirected
+//#   to a router) or the same as the ICMP Destination Address (when redirected
+//#   to the on-link destination).
+//# - All included options have a length that is greater than zero.
 pub fn decode_ipv6_redirect(ip: IpMetadata, hop_limit: u8, message: &[u8]) -> Result<Ipv6Redirect<'_>, Error> {
     check_nd_header(ip, hop_limit, message, IPV6_FIXED, true, |k| k == IPV6_REDIRECT)?;
     let (target, destination) = (addr6(&message[8..24]), addr6(&message[24..40]));

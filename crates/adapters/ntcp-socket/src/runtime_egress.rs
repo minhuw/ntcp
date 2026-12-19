@@ -364,6 +364,8 @@ impl Owner {
                 .is_some_and(|s| s.wire_discover(self.local) == IP_PMTUDISC_DONT),
         }
     }
+    //= https://www.rfc-editor.org/rfc/rfc6864#section-4.3
+    //# IPv4 datagrams whose DF=1 MUST NOT be fragmented.
     pub(super) fn df_cleared(
         &self,
         owner: Option<ConnectionId>,

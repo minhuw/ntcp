@@ -101,6 +101,9 @@ impl<Q: Copy> Feedback<Q> {
     //= reason=IPv4 codes0/1/5, TimeExceeded and ParameterProblem classify as soft; only codes2/3 classify as HardUnreachable. Code4 is separately PacketTooBig.
     //# For IPv4 ICMP, these include: Destination Unreachable -- codes 0,
     //# 1, 5; Time Exceeded -- codes 0, 1; and Parameter Problem.
+    //= https://www.rfc-editor.org/rfc/rfc1122#section-3.2.2.5
+    //# An incoming Parameter Problem message MUST be passed to the transport
+    //# layer, and it MAY be reported to the user.
     pub fn ipv4_network_error(self) -> Option<ntcp::NetworkError> {
         if !self.outer.source.is_ipv4() { return None; }
         Some(match (self.kind, self.code) {
@@ -210,6 +213,26 @@ fn parse_outer(bytes: &[u8]) -> Result<(IpMetadata, Ipv4Options, u8, &[u8]), Err
     }
 }
 
+//= https://www.rfc-editor.org/rfc/rfc6918#section-3
+//# This document formally deprecates the following ICMP message Types and
+//# requests IANA to mark them as such in the corresponding registry
+//# [IANA-ICMP]:
+//#
+//# o Alternate Host Address (Type 6)
+//# o Information Request (Type 15)
+//# o Information Reply (Type 16)
+//# o Address Mask Request (Type 17)
+//# o Address Mask Reply (Type 18)
+//# o Traceroute (Type 30)
+//# o Datagram Conversion Error (Type 31)
+//# o Mobile Host Redirect (Type 32)
+//# o IPv6 Where-Are-You (Type 33)
+//# o IPv6 I-Am-Here (Type 34)
+//# o Mobile Registration Request (Type 35)
+//# o Mobile Registration Reply (Type 36)
+//# o Domain Name Request (Type 37)
+//# o Domain Name Reply (Type 38)
+//# o SKIP (Type 39)
 fn icmpv4_feedback(icmp: &[u8]) -> Result<(FeedbackKind, Option<u32>), Error> {
     Ok(match (icmp[0], icmp[1]) {
         (3, 4) => (FeedbackKind::PacketTooBig, match u16::from_be_bytes([icmp[6], icmp[7]]) { 0 => None, m => Some(u32::from(m)) }),
@@ -231,6 +254,11 @@ fn icmpv6_feedback(icmp: &[u8]) -> Result<(FeedbackKind, Option<u32>), Error> {
     })
 }
 
+//= https://www.rfc-editor.org/rfc/rfc4443#section-2.3
+//# The checksum is the 16-bit one's complement of the one's complement sum of
+//# the entire ICMPv6 message, starting with the ICMPv6 message type field, and
+//# prepended with a "pseudo-header" of IPv6 header fields, as specified in
+//# [IPv6, Section 8.1]. The Next Header value used in the pseudo-header is 58.
 pub fn icmpv6_checksum(ip: IpMetadata, bytes: &[u8]) -> Result<u16, Error> {
     if !ip.source.is_ipv6() || !ip.destination.is_ipv6() { return Err(Error::Version); }
     ntcp_ip_common::pseudo_header_checksum(ip.source, ip.destination, 58, bytes)
@@ -284,6 +312,11 @@ pub fn decode_echo(ip: IpMetadata, message: &[u8]) -> Result<Echo<'_>, Error> {
     Ok(Echo { kind, identifier: u16::from_be_bytes([message[4], message[5]]), sequence: u16::from_be_bytes([message[6], message[7]]), data: &message[8..] })
 }
 
+//= https://www.rfc-editor.org/rfc/rfc792#section-8
+//# The address of the source in an echo message will be the destination of the
+//# echo reply message. To form an echo reply message, the source and
+//# destination addresses are simply reversed, the type code changed to 0, and
+//# the checksum recomputed.
 pub fn encode_echo(ip: IpMetadata, kind: EchoKind, identifier: u16, sequence: u16, message: &mut [u8], data_len: usize) -> Result<usize, Error> {
     message_checksum(ip, &[])?;
     let len = data_len.checked_add(8).filter(|&n| n <= usize::from(u16::MAX)).ok_or(Error::Length)?;
@@ -301,6 +334,10 @@ pub enum ErrorMessage {
 }
 
 impl ErrorMessage {
+    //= https://www.rfc-editor.org/rfc/rfc792#section-2
+    //# Any field labeled "unused" is reserved for later extensions and must be
+    //# zero when sent, but receivers should not use these fields (except to
+    //# include them in the checksum).
     pub fn header(self, ipv6: bool) -> Option<(u8, u8, u32)> {
         Some(match (self, ipv6) {
             (Self::ReassemblyTimeExceeded, false) => (11, 1, 0),
@@ -322,6 +359,15 @@ const IPV6_ERROR_PACKET: usize = 1280;
 pub const ICMPV4_ERROR_LIMIT: usize = IPV4_ERROR_PACKET - 20;
 pub const ICMPV6_ERROR_LIMIT: usize = IPV6_ERROR_PACKET - 40;
 
+//= https://www.rfc-editor.org/rfc/rfc792#section-3
+//# The internet header plus the first 64 bits of the original datagram's data.
+//# This data is used by the host to match the message to the appropriate
+//# process.
+//= https://www.rfc-editor.org/rfc/rfc4443#section-2.4
+//# (c) Every ICMPv6 error message (type < 128) MUST include as much of the
+//# IPv6 offending (invoking) packet (the packet that caused the error) as
+//# possible without making the error message packet exceed the minimum IPv6
+//# MTU [IPv6].
 pub fn encode_error(ip: IpMetadata, error: ErrorMessage, invoking: &[u8], outer_header: usize, message: &mut [u8]) -> Result<usize, Error> {
     message_checksum(ip, &[])?;
     let ipv6 = ip.source.is_ipv6();

@@ -57,6 +57,10 @@ fn time_wait_record(reuse: bool) -> (Owner, Owner, SocketAddr, SocketAddr) {
 //= https://www.rfc-editor.org/rfc/rfc5927#section-4.2
 //= type=test
 //# [PORT-RANDOM] recommends that transport protocols randomize the ephemeral ports used by clients, and proposes a number of randomization algorithms.
+//= https://www.rfc-editor.org/rfc/rfc9293#section-3.4.1
+//= type=test
+//# A connection is defined by a pair of sockets.  Connections can be
+//# reused.
 #[test]
 fn native_auto_ports_bind_listen_connect_and_deferred_fast_open() {
     for v6 in [false, true] {

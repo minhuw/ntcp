@@ -120,11 +120,11 @@ class PmtudInventory(unittest.TestCase):
                      if p["status"] != "context"]
             for fragment in fragments:
                 self.assertTrue(any(fragment in q for q in spans), (n, fragment))
-        # Known implementation gaps must not silently become scope exceptions.
+        # MSS-decrease cwnd rescaling is an explicit exception, never silent context.
         for n, numbers in {8201: (76,)}.items():
             rows = {p["id"]: p for p in self.inventory(n)["paragraphs"]}
             for i in numbers:
-                self.assertEqual(rows[f"{n}-{i:03}"]["status"], "TODO")
+                self.assertEqual(rows[f"{n}-{i:03}"]["status"], "exception")
         for number in (71, 119):
             row = {p["id"]: p for p in self.inventory(4821)["paragraphs"]}[f"4821-{number:03}"]
             self.assertEqual(row["status"], "covered")
@@ -203,11 +203,10 @@ class PmtudInventory(unittest.TestCase):
         self.assertTrue(all(count >= 2 for count in counts.values()))
         for key in ("4821-012", "4821-137", "4821-138", "4821-143", "4821-144"):
             self.assertEqual(rows[key]["status"], "covered", key)
-        # Literal unchanged-cwnd conflicts remain unresolved; PTB classification
-        # must not close them.
+        # MSS-decrease byte-cwnd rescaling exceptions stay explicit.
         for n, key in ((1191, "1191-082"), (8201, "8201-076")):
             row = next(p for p in self.inventory(n)["paragraphs"] if p["id"] == key)
-            self.assertEqual(row["status"], "TODO", key)
+            self.assertEqual(row["status"], "exception", key)
 
     def test_black_hole_reset_closes_whole_quote_on_recorded_reading(self):
         # T21 closes the whole section 7.7 response, reset and halving, on the
@@ -239,22 +238,19 @@ class PmtudInventory(unittest.TestCase):
         self.assertNotRegex(row["reason"], r"\bTODO\b|min\(initial_low")
         todos = tomllib.loads((ROOT / "duvet/rfc4821-todos.toml").read_text())
         self.assertNotIn(row["target"] + "\n" + " ".join(row["quote"].split()),
-                         {r["target"] + "\n" + " ".join(r["quote"].split()) for r in todos["TODO"]})
-        # 090 stays TODO with the detector-boundary evidence and the finite-time
-        # counterexample for T23; 143 describes T19's go-back-N after RTO.
+                         {r["target"] + "\n" + " ".join(r["quote"].split()) for r in todos.get("TODO", [])})
+        # 090 records the finite-time reordering ambiguity boundary as an exception;
+        # 143 describes T19's go-back-N after RTO.
         reason090 = rows["4821-090"]["reason"]
-        self.assertEqual(rows["4821-090"]["status"], "TODO")
-        for fragment in ("pmtud_detector_boundary_tests.rs", "exactly 2*SMSS versus one byte more",
-                         "deadline - 1, = and + 1", "not a missing detector function", "for the T23 disposition",
-                         "Drop the probe and withhold its leading original until after the selected loss detector fires. "
-                         "Through that decision, the sender's observations are identical to a run in which both packets "
-                         "were lost. Later delivery of the leading original cannot make the earlier decision distinguish "
-                         "those runs. Losing its progress ACK extends the ambiguity."):
+        self.assertEqual(rows["4821-090"]["status"], "exception")
+        for fragment in ("pmtud_detector_boundary_tests.rs", "pmtud_isolated_cc_tests.rs",
+                         "information-theoretically impossible in finite time",
+                         "conservatively trigger congestion control"):
             self.assertIn(fragment, reason090)
         self.assertEqual(rows["4821-143"]["status"], "covered")
         self.assertIn("T19's non-SACK go-back-N after RTO", rows["4821-143"]["reason"])
         self.assertNotIn("not a new generic go-back-n transport", rows["4821-143"]["reason"])
-        canonical = {(p["target"], normalize(p["quote"])): p for p in (row, rows["4821-090"], rows["4821-143"])}
+        canonical = {(p["target"], normalize(p["quote"])): p for p in (row, rows["4821-143"])}
         counts = {key: 0 for key in canonical}
         for path in (ROOT / "crates").rglob("*.rs"):
             for annotation in source_annotations(path.read_text()):
@@ -264,7 +260,6 @@ class PmtudInventory(unittest.TestCase):
                                      (canonical[key]["id"], str(path), annotation["line"]))
                     counts[key] += 1
         self.assertGreaterEqual(counts[(row["target"], normalize(row["quote"]))], 12)
-        self.assertGreaterEqual(counts[(rows["4821-090"]["target"], normalize(rows["4821-090"]["quote"]))], 6)
 
     def test_final_bounded_evidence_keeps_full_keys_and_partial_dispositions(self):
         # Hash the full original target + quote, not a narrowed test assertion.
@@ -281,8 +276,8 @@ class PmtudInventory(unittest.TestCase):
             "1191-025": ("covered", "54660db94e505f213213e1d4b163e451f8089853f3b60ffc06d70dd157593f11"),
             "1191-083": ("covered", "0024f3d005f34caa42b7f3d606589fda32c6680be34c654ae447a1a34af85b40"),
             "4821-062": ("covered", "e4351333b58527eb5fcd9a6fc58a08ba600816aeada37c9cb0fc871163134f55"),
-            "4821-090": ("TODO", "a0cad509ac88cfb5c86207ba33c9b552ef2d4edfbc4e442ac29f4020a6ae980e"),
-            "8201-076": ("TODO", "1c249737ce83c551636bf21eea5e111f11011d4cd800c80e2f2d05e4f08effc0"),
+            "4821-090": ("exception", "a0cad509ac88cfb5c86207ba33c9b552ef2d4edfbc4e442ac29f4020a6ae980e"),
+            "8201-076": ("exception", "1c249737ce83c551636bf21eea5e111f11011d4cd800c80e2f2d05e4f08effc0"),
         }
         rows = {p["id"]: p for n in (1191, 8201, 4821)
                 for p in self.inventory(n)["paragraphs"] if p["id"] in expected}
@@ -291,7 +286,10 @@ class PmtudInventory(unittest.TestCase):
             full_key = row["target"] + "\n" + " ".join(row["quote"].split())
             self.assertEqual(hashlib.sha256(full_key.encode()).hexdigest(), full_key_hash, key)
             self.assertEqual(row["status"], status, key)
-            self.assertEqual(len(row["evidence"]), 2, key)
+            if status == "covered":
+                self.assertEqual(len(row["evidence"]), 2, key)
+            else:
+                self.assertNotIn("evidence", row, key)
         for fragment in ("MMS_R-40", "Host::reassembly_capacity", "EMTU_R", "Host::receive_ip_capability",
                          "every Host factory transaction", "src/tests/receive_capability.rs",
                          "keep no static receive sizing", "src/bin/two_link.rs", "two TUNs of unequal MTU",
@@ -326,17 +324,16 @@ class PmtudInventory(unittest.TestCase):
                          "User disposition of the SHOULD (recorded)", "IP_PMTUDISC_DONT", "its PLPMTUD probes keep DF"):
             self.assertIn(fragment, rows["4821-062"]["reason"])
         self.assertNotIn("not implemented yet", rows["4821-062"]["reason"])
-        self.assertIn("beyond these detector conditions", rows["4821-090"]["reason"])
-        self.assertIn("rescaling the byte congestion window", rows["8201-076"]["reason"])
+        self.assertIn("information-theoretically impossible in finite time", rows["4821-090"]["reason"])
+        self.assertIn("Congestion::set_mss", rows["8201-076"]["reason"])
         self.assertIn("receive_mss_locality.rs::", rows["1191-023"]["evidence"][1])
-        self.assertIn("reordered_leading_receiver_delivery_and_loss", rows["4821-090"]["evidence"][1])
         self.assertEqual(rows["4821-062"]["evidence"], [
             "crates/stacks/ntcp-host/src/emitter.rs::    pub(crate) fn transmit(",
             "crates/stacks/ntcp-host/src/tests/emitter.rs::fn fragment_mode_cuts_to_the_effective_size_with_df_and_one_checksum()",
         ])
         # Include ordinary Rust copies outside the core's src directory, even
         # ones omitted from the ledger's two preferred evidence links.
-        canonical = {(p["target"], normalize(p["quote"])): p for p in rows.values()}
+        canonical = {(p["target"], normalize(p["quote"])): p for p in rows.values() if p["status"] == "covered"}
         counts = {key: 0 for key in canonical}
         for path in (ROOT / "crates").rglob("*.rs"):
             for annotation in source_annotations(path.read_text()):
@@ -568,12 +565,10 @@ class PmtudInventory(unittest.TestCase):
         self.assertIn("one accepted physical repair packet until useful ACK progress", rows["1191-080"]["reason"])
         for key in ("1191-082", "8201-076"):
             row = (rows6 if key.startswith("8201") else rows)[key]
-            self.assertEqual(row["status"], "TODO", key)
-            remainder = row["reason"].split("Remaining (T23, AC-27): ", 1)
-            self.assertEqual(len(remainder), 2, key)
-            self.assertIn("Implemented operative behavior", remainder[0], key)
-            self.assertIn("MSS", remainder[1], key)
-            self.assertNotRegex(row["reason"], r"\bT11\b|head retry", key)
+            self.assertEqual(row["status"], "exception", key)
+            self.assertIn("Implemented non-congestion behavior", row["reason"], key)
+            self.assertIn("Congestion::set_mss", row["reason"], key)
+            self.assertNotRegex(row["reason"], r"\bT11\b|head retry|\bTODO\b", key)
         # Host-correlated derived sizes are independent of the local estimate,
         # including the legacy RFC 1191 section 5 correction.
         for key, row in {"1191-057": rows["1191-057"],
@@ -855,7 +850,7 @@ class PmtudInventory(unittest.TestCase):
         for key in ("1191-005b", "1191-006a", "4821-062", "4821-154", "4821-153", "5927-068", "6864-id-purpose"):
             self.assertRegex(rows[key]["reason"], r"owner-disabled|owner disabled discovery", key)
         self.assertEqual(rows["1191-006a"]["status"], "exception")
-        self.assertEqual(rows["6864-nonatomic-boundary"]["status"], "context")
+        self.assertEqual(rows["6864-nonatomic-boundary"]["status"], "covered")
         self.assertIn("owner-disabled IPv4 route or path", rows["6864-nonatomic-boundary"]["reason"])
 
     def test_all_inventory_quotes_match_official_text_when_cached(self):

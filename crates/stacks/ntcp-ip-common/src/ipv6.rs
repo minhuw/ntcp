@@ -330,6 +330,39 @@ enum Route {
     Ambiguous,
 }
 
+//= https://www.rfc-editor.org/rfc/rfc8200#section-4
+//# The Hop-by-Hop Options header, when present, must immediately follow the
+//# IPv6 header. Its presence is indicated by the value zero in the Next Header
+//# field of the IPv6 header.
+//= https://www.rfc-editor.org/rfc/rfc8200#section-4.4
+//# If Segments Left is zero, the node must ignore the Routing header and
+//# proceed to process the next header in the packet, whose type is identified
+//# by the Next Header field in the Routing header. If Segments Left is
+//# non-zero, the node must discard the packet and send an ICMP Parameter
+//# Problem, Code 0, message to the packet's Source Address, pointing to the
+//# unrecognized Routing Type.
+//= https://www.rfc-editor.org/rfc/rfc5095#section-3
+//# An IPv6 node that receives a packet with a destination address assigned to
+//# it and that contains an RH0 extension header MUST NOT execute the algorithm
+//# specified in the latter part of Section 4.4 of [RFC2460] for RH0. Instead,
+//# such packets MUST be processed according to the behaviour specified in
+//# Section 4.4 of [RFC2460] for a datagram that includes an unrecognised
+//# Routing Type value, namely:
+//#
+//#    If Segments Left is zero, the node must ignore the Routing header and
+//#    proceed to process the next header in the packet, whose type is
+//#    identified by the Next Header field in the Routing header.
+//#
+//#    If Segments Left is non-zero, the node must discard the packet and
+//#    send an ICMP Parameter Problem, Code 0, message to the packet's Source
+//#    Address, pointing to the unrecognized Routing Type.
+//= https://www.rfc-editor.org/rfc/rfc8754#section-4.3.2
+//# If Segments Left is zero, the node must ignore the routing header and
+//# proceed to process the next header in the packet, whose type is identified
+//# by the Next Header field in the routing header. If Segments Left is
+//# non-zero, the node must discard the packet and send an ICMP Parameter
+//# Problem, Code 0, message to the packet's Source Address, pointing to the
+//# unrecognized Routing Type.
 fn walk(bytes: &[u8], mode: Mode) -> Result<Chain<'_>, Fault> {
     if bytes.len() < BASE_HEADER {
         return Err(Fault::Truncated);
@@ -469,7 +502,22 @@ fn routed_destination(header: &[u8]) -> Option<Ipv6Addr> {
 
 // Options of a Hop-by-Hop or Destination Options header at `offset`
 // (RFC 8200 section 4.2). Pad1 and PadN are skipped; any other option is
-// unrecognized here and its action applies.
+// unrecognized here and its action applies. Action 10 is recorded as an
+// explicit Duvet exception for IPv6 multicast destinations (ff00::/8) because
+// ntcp-host is a unicast-only IPv6 host stack.
+//= https://www.rfc-editor.org/rfc/rfc8200#section-4.2
+//# The Option Type identifiers are internally encoded such that their
+//# highest-order 2 bits specify the action that must be taken if the processing
+//# IPv6 node does not recognize the Option Type:
+//#
+//#    00 - skip over this option and continue processing the header.
+//#
+//#    01 - discard the packet.
+//= https://www.rfc-editor.org/rfc/rfc8200#section-4.2
+//#    11 - discard the packet and, only if the packet's Destination
+//#         Address was not a multicast address, send an ICMP Parameter
+//#         Problem, Code 2, message to the packet's Source Address,
+//#         pointing to the unrecognized Option Type.
 fn options(header: &[u8], offset: usize) -> Result<(), Fault> {
     let mut p = 2;
     while p < header.len() {

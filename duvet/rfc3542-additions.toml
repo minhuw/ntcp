@@ -16,6 +16,10 @@ quote = "There are cases where the kernel needs to control the traffic class val
 
 [[spec]]
 target = "https://www.rfc-editor.org/rfc/rfc3542#section-4.1"
+quote = "It is not possible to use ancillary data to transmit the above options for TCP since there is not a one-to-one mapping between send operations and the TCP segments being transmitted."
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc3542#section-4.1"
 quote = "When the application uses setsockopt to specify the above options it is expected that TCP will start using the new information when sending segments. However, TCP may or may not use the new information when retransmitting segments that were originally sent when the old sticky options were in effect."
 
 [[spec]]
@@ -25,3 +29,15 @@ quote = "Issuing getsockopt() for the above options will return the sticky optio
 [[spec]]
 target = "https://www.rfc-editor.org/rfc/rfc3542#section-4"
 quote = "For the IPV6_TCLASS option, it will return the kernel default value."
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc3542#section-6.3"
+quote = "The outgoing hop limit is normally specified with either the IPV6_UNICAST_HOPS socket option or the IPV6_MULTICAST_HOPS socket option, both of which are described in [RFC-3493]."
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc3542#section-6.5"
+quote = "The received traffic class is returned as ancillary data by recvmsg() only if the application has enabled the IPV6_RECVTCLASS socket option: int on = 1; setsockopt(fd, IPPROTO_IPV6, IPV6_RECVTCLASS, &on, sizeof(on)); In the cmsghdr structure containing this ancillary data, the cmsg_level member will be IPPROTO_IPV6, the cmsg_type member will be IPV6_TCLASS, and the first byte of cmsg_data[] will be the first byte of the integer traffic class."
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc3542#section-6.1"
+quote = "When the IPV6_RECVPKTINFO socket option is enabled, the received interface index is always returned as the ipi6_ifindex member of the in6_pktinfo structure."

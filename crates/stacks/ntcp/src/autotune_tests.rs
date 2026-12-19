@@ -101,6 +101,18 @@ fn receive_sizes(b_cfg: EndpointConfig, total: usize, mut adj: impl FnMut(&mut E
 }
 
 #[test]
+//= https://www.rfc-editor.org/rfc/rfc7323#section-2.1
+//= type=test
+//# In a typical modern
+//# implementation, this maximum buffer space is set by default but can
+//# be overridden by a user program before a TCP connection is opened.
+//# This determines the scale factor, and therefore no new user interface
+//# is needed for window scaling.
+//= https://www.rfc-editor.org/rfc/rfc7323#section-4.1
+//= type=test
+//# These TSval values are echoed in TSecr values in the reverse
+//# direction.  The difference between a received TSecr value and the
+//# current timestamp clock value provides an RTT measurement.
 fn buffer_sizes_window_scale_drs_eof_and_fixed_trace() {
     let s = |min, initial, max| BufferSizes { min, initial, max };
     let mut cc = ConnectionConfig { send_capacity: 128, receive_capacity: 1 << 20, ..Default::default() };
@@ -207,6 +219,11 @@ fn send_limit_follows_cwnd_and_respects_locks_and_pressure() {
 }
 
 #[test]
+//= https://www.rfc-editor.org/rfc/rfc7323#section-4.1
+//= type=test
+//# When timestamps are used, every segment that is received will contain
+//# a TSecr value.  However, these values cannot all be used to update
+//# the measured RTT.
 fn drs_bulk_small_requests_locks_pressure_cap_and_listener_inheritance() {
     for ts in [true, false] {
         let mut sizes = Vec::new();

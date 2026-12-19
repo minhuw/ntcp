@@ -1,0 +1,7 @@
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc7112#section-5"
+quote = "If a host or intermediate system discards a First Fragment because it does not satisfy the above-stated requirement and sends an ICMPv6 error message due to the discard, then the ICMPv6 error message MUST be Type 4 (\"Parameter Problem\") and MUST use Code 3 (\"First Fragment has incomplete IPv6 Header Chain\"). The Pointer field contained by the ICMPv6 Parameter Problem message MUST be set to zero."
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc7112#section-5"
+quote = "When a host fragments an IPv6 datagram, it MUST include the entire IPv6 Header Chain in the First Fragment."

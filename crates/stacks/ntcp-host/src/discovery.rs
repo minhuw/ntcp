@@ -369,6 +369,17 @@ impl Host {
 
     pub fn arp_counters(&self) -> crate::ArpCounters { self.ipv4_neighbors.table().counters() }
 
+    //= https://www.rfc-editor.org/rfc/rfc6980#section-5
+    //# Nodes MUST silently ignore the following Neighbor Discovery and SEcure
+    //# Neighbor Discovery messages if the packets carrying them include an IPv6
+    //# Fragmentation Header:
+    //#
+    //# o Neighbor Solicitation
+    //# o Neighbor Advertisement
+    //# o Router Solicitation
+    //# o Router Advertisement
+    //# o Redirect
+    //# o Certification Path Solicitation
     pub(crate) fn neighbor_receive(
         &mut self,
         context: IngressContext,
@@ -428,6 +439,22 @@ impl Host {
             || self.neighbors.addresses_on(link).any(|a| a == dst || ntcp_ethernet::solicited_node(a) == dst)
     }
 
+    //= https://www.rfc-editor.org/rfc/rfc6980#section-5
+    //# Nodes MUST NOT employ IPv6 fragmentation for sending any of the
+    //# following Neighbor Discovery and SEcure Neighbor Discovery messages:
+    //#
+    //# o Neighbor Solicitation
+    //# o Neighbor Advertisement
+    //# o Router Solicitation
+    //# o Router Advertisement
+    //# o Redirect
+    //# o Certification Path Solicitation
+    //= https://www.rfc-editor.org/rfc/rfc4862#section-5.4.2
+    //# To check an address, a node sends DupAddrDetectTransmits Neighbor
+    //# Solicitations, each separated by RetransTimer milliseconds. The
+    //# solicitation's Target Address is set to the address being checked, the IP
+    //# source is set to the unspecified address, and the IP destination is set
+    //# to the solicited-node multicast address of the target address.
     pub fn neighbor_output(&mut self, link: LinkId, now: Instant, out: &mut [u8]) -> Result<Option<NeighborTransmit>, Error> {
         let Some((control, token)) = self.neighbors.next_control(link, now) else {
             let Some((destination, len, token)) = self.ipv4_neighbors.table_mut().output(link, now, out)? else {

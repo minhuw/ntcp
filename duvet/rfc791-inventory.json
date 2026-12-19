@@ -2,7 +2,7 @@
   "rfc": 791,
   "document_status": "Internet Standard",
   "scope_kind": "scoped-operative",
-  "scope": "SCOPED: supported unfragmented IPv4 header framing, header checksum, DF emission, END/NOP, source-route endpoint wire formats, Record Route and Timestamp option helpers. Identification is amended by RFC6864 for atomic datagrams. No full-document or full IPv4 host conformance: fragmentation/reassembly, forwarding/routing, security/stream options, legacy ToS service policy, address administration and host APIs are outside this inventory.",
+  "scope": "SCOPED: supported IPv4 header framing, header checksum, DF emission, IPv4 host fragmentation/reassembly (8-octet offsets, copied-flag option filtering, 4-tuple reassembly keys, DF enforcement), END/NOP, source-route endpoint wire formats, Record Route and Timestamp option helpers. Identification is amended by RFC6864 for atomic datagrams. No full-document or full IPv4 host conformance: forwarding/routing, security/stream options, legacy ToS service policy, address administration and host APIs are outside this inventory.",
   "text_sha256": "6cfb387fcecfc1b72f2f69343c5b6951b5d263d708162e2b5c66ab8f394f6265",
   "paragraphs": [
     {
@@ -254,6 +254,54 @@
       "quote": "The options may appear or not in datagrams. They must be implemented by all IP modules (host and gateways). What is optional is their transmission in any particular datagram, not their implementation.",
       "status": "context",
       "reason": "The inventory selects specific codec/options helpers, not all host/gateway option facilities. Security, stream ID and forwarding behavior are not claimed; RFC1122 additionally amends option requirements."
+    },
+    {
+      "id": "791-fragment-offset",
+      "section": "3.1",
+      "quote": "This field indicates where in the datagram this fragment belongs. The fragment offset is measured in units of 8 octets (64 bits). The first fragment has offset zero.",
+      "status": "covered",
+      "reason": "ntcp_ip::Fragmenter enforces 8-octet fragment offsets starting at zero, encodes offset/8 in the 13-bit wire field, and cuts non-final fragments to 8-octet multiples.",
+      "target": "https://www.rfc-editor.org/rfc/rfc791#section-3.1",
+      "evidence": [
+        "crates/stacks/ntcp-ip/src/lib.rs::pub fn fragment_len(",
+        "crates/stacks/ntcp-host/src/tests/emitter.rs::fn fragment_mode_cuts_to_the_effective_size_with_df_and_one_checksum()"
+      ]
+    },
+    {
+      "id": "791-option-copied",
+      "section": "3.1",
+      "quote": "The copied flag indicates that this option is copied into all fragments on fragmentation. 0 = not copied 1 = copied",
+      "status": "covered",
+      "reason": "copied_fragment_options filters the IPv4 option area by bit 0x80 so only copied options (e.g. LSRR/SSRR) appear in subsequent fragments, and Host reassembly verifies identical copied options across fragments except for LSRR (131) and SSRR (137), where same-length options with differing recorded route entries/pointers are accepted.",
+      "target": "https://www.rfc-editor.org/rfc/rfc791#section-3.1",
+      "evidence": [
+        "crates/stacks/ntcp/src/ipv4_options.rs::pub fn copied_fragment_options(",
+        "crates/stacks/ntcp-host/src/tests/reassembly.rs::fn limits_orders_validation_overlap_options_and_bounds()"
+      ]
+    },
+    {
+      "id": "791-reassembly-key",
+      "section": "3.2",
+      "quote": "The internet identification field (ID) is used together with the source and destination address, and the protocol fields, to identify datagram fragments for reassembly. The More Fragments flag bit (MF) is set if the datagram is not the last fragment. The Fragment Offset field identifies the fragment location, relative to the beginning of the original unfragmented datagram. Fragments are counted in units of 8 octets.",
+      "status": "covered",
+      "reason": "Host Reassembly::admit keys IPv4 assemblies by (source, destination, protocol, identification) (zone is None for IPv4; only IPv6 link-local addresses scope by arrival link), enforces 8-octet non-final fragment alignment, and completes only when offset 0 through the MF=0 end are contiguous.",
+      "target": "https://www.rfc-editor.org/rfc/rfc791#section-3.2",
+      "evidence": [
+        "crates/stacks/ntcp-host/src/reassembly.rs::fn admit(",
+        "crates/stacks/ntcp-host/src/tests/reassembly.rs::fn limits_orders_validation_overlap_options_and_bounds()"
+      ]
+    },
+    {
+      "id": "791-dont-fragment",
+      "section": "2.3",
+      "quote": "An internet datagram can be marked \"don't fragment.\" Any internet datagram so marked is not to be internet fragmented under any circumstances.",
+      "status": "covered",
+      "reason": "Host::transmit emits atomic DF=1 datagrams in Refuse and Probe modes on enabled IPv4 routes/paths and refuses oversized DF=1 sends rather than fragmenting them; on an owner-disabled IPv4 route or path (snapshot.clears_dont_fragment(), RFC 1191 section 6.6), Probe mode is refused with DiscoveryDisabled and Refuse mode clears DF via Host::lease_df_clear with a leased non-atomic Identification under the RFC 1122 section 3.3.3 sending limit (still refusing oversized payloads rather than fragmenting). Source fragmentation only runs when the caller selects Fragment mode or Echo reply fragmentation (with DF=1 on enabled routes and DF=0 on owner-disabled routes).",
+      "target": "https://www.rfc-editor.org/rfc/rfc791#section-2.3",
+      "evidence": [
+        "crates/stacks/ntcp-host/src/emitter.rs::pub(crate) fn transmit(",
+        "crates/stacks/ntcp-host/src/tests/emitter.rs::fn modes_discovery_disable_partial_outcomes_and_identifier_allocation()"
+      ]
     }
   ]
 }

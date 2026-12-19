@@ -250,6 +250,8 @@ impl Cubic {
         self.congestion_with_abe(cwnd, false);
     }
 
+    //= https://www.rfc-editor.org/rfc/rfc8511#section-3.1
+    //# The results of these tests indicate that CUBIC connections benefit from beta_{ecn} of 0.85 (cf. beta_{loss} = 0.7), and NewReno connections see improvements with beta_{ecn} in the range 0.7 to 0.85 (cf. beta_{loss} = 0.5).
     pub(crate) fn congestion_with_abe(&mut self, cwnd: u32, abe_ecn: bool) {
         self.w_max = if self.fast_convergence && cwnd < self.w_max {
             // Fast convergence: (1 + beta) / 2.

@@ -2,7 +2,7 @@
   "rfc": 6864,
   "document_status": "Standards Track",
   "scope_kind": "scoped-operative",
-  "scope": "SCOPED: atomic IPv4 datagram definition, arbitrary sender Identification and receiver ignoring Identification in the unfragmented IPv4 codec/quoted-header decoder. Updates RFC791 and RFC1122 Identification semantics. No full-document or full IPv4 host conformance: non-atomic datagrams, fragmentation/reassembly, non-atomic ID allocation/rate limits, forwarding, NAT and tunnel behavior are outside this inventory.",
+  "scope": "SCOPED: atomic IPv4 datagram definition, arbitrary sender Identification and receiver ignoring Identification in the unfragmented IPv4 codec/quoted-header decoder, plus non-atomic IPv4 Identification allocation, MDL uniqueness ceiling, backpressure, no copy reuse, and DF enforcement for Host fragmentation/reassembly and DF-clear output. Updates RFC791 and RFC1122 Identification semantics. No full-document or full IPv4 host conformance: forwarding, NAT and tunnel behavior are outside this inventory.",
   "text_sha256": "e00ff443857166e5b26deecfdc77a0a1c5ff17fc87a6a8c50b020ce7f4d516d9",
   "paragraphs": [
     {
@@ -57,8 +57,37 @@
       "id": "6864-nonatomic-boundary",
       "section": "4.3",
       "quote": "Sources emitting non-atomic datagrams MUST NOT repeat IPv4 ID values within one MDL for a given source address/destination address/protocol tuple.",
-      "status": "context",
-      "reason": "Context row, kept outside this inventory's atomic-datagram scope (non-atomic datagrams and their Identification allocation are excluded from it). T13's Host IdentifierAllocator (crates/stacks/ntcp-host/src/ident.rs) implements the rule for every non-atomic datagram the Host originates (source fragments of Host UDP and Echo Replies (a reply to an IPv4 source-routed Echo Request takes the reversed, policy-authorized return route, registers no adjunct demand and is never sized by an adjunct-confirmed bound, while IPv6 Echo Replies use only owner-configured routes), DF-clear IP_PMTUDISC_DONT TCP packets and the DF-clear packets of an owner-disabled IPv4 route or path): IPv4 values are unique per (source, destination, protocol) across flows, routes and DSCP within a configured MDL (default 120 seconds, an operational estimate, not a guaranteed network maximum), leases are held for the whole MDL, never evicted and survive address, route and Host replacement, a new Host context either takes over the allocator or waits a full MDL, and the ceiling of 65536 non-atomic datagrams per tuple per MDL is explicit backpressure before any submission. The structural fragment encoder still takes its Identification from its caller."
+      "status": "covered",
+      "reason": "Host IdentifierAllocator (crates/stacks/ntcp-host/src/ident.rs) issues IPv4 Identification values unique per (source, destination, protocol) within the configured MDL (default 120 seconds) for every non-atomic Host datagram (source fragments, DF-clear IP_PMTUDISC_DONT TCP packets, and the DF-clear packets of an owner-disabled IPv4 route or path), holding leases for the full MDL without eviction and enforcing the 65536-per-MDL ceiling with explicit backpressure.",
+      "target": "https://www.rfc-editor.org/rfc/rfc6864#section-4.3",
+      "evidence": [
+        "crates/stacks/ntcp-host/src/ident.rs::fn issue_v4(",
+        "crates/stacks/ntcp-host/src/tests/ipv4_policy.rs::fn df_clear_rewrite_backpressure_and_atomic_restore()"
+      ]
+    },
+    {
+      "id": "6864-nonatomic-no-copy-reuse",
+      "section": "4.2",
+      "quote": "The IPv4 ID of non-atomic datagrams MUST NOT be reused when sending a copy of an earlier non-atomic datagram.",
+      "status": "covered",
+      "reason": "Host::lease_df_clear leases a fresh non-zero Identification from IdentifierAllocator on every DF-clear transmission rather than reusing an earlier copy's IPv4 ID.",
+      "target": "https://www.rfc-editor.org/rfc/rfc6864#section-4.2",
+      "evidence": [
+        "crates/stacks/ntcp-host/src/emitter.rs::pub fn lease_df_clear(",
+        "crates/stacks/ntcp-host/src/tests/ipv4_policy.rs::fn df_clear_rewrite_backpressure_and_atomic_restore()"
+      ]
+    },
+    {
+      "id": "6864-honor-df",
+      "section": "4.3",
+      "quote": "IPv4 datagrams whose DF=1 MUST NOT be fragmented.",
+      "status": "covered",
+      "reason": "DF=1 packets are never fragmented in flight or by the host; DF is cleared via Host::lease_df_clear / clear_dont_fragment only after leasing a non-atomic Identification, either on owner-disabled IPv4 routes/paths (Host::clears_dont_fragment, verified by disabled_ipv4_route_clears_df_on_udp_datagrams_and_source_fragments) or on non-probe IPv4 TCP packets of sockets configured with IP_MTU_DISCOVER=IP_PMTUDISC_DONT (Owner::df_cleared / Owner::dont_identified / Owner::lease_dont_identification in crates/adapters/ntcp-socket/src/runtime_egress.rs, where managed_native_options_replay_dont_df_and_ip_mtu_queries in crates/adapters/ntcp-socket/src/runtime_managed_io_tests.rs verifies ordinary IP_PMTUDISC_DONT DF clearing, Identification leasing, and MDL-ceiling holding; PLPMTUD probe DF retention under IP_PMTUDISC_DONT is gated in Owner::dont_identified via transmit_discovery_intent(a).is_none() and is not directly exercised by that test).",
+      "target": "https://www.rfc-editor.org/rfc/rfc6864#section-4.3",
+      "evidence": [
+        "crates/stacks/ntcp-host/src/emitter.rs::pub(crate) fn clear_dont_fragment(",
+        "crates/stacks/ntcp-host/src/tests/ipv4_policy.rs::fn disabled_ipv4_route_clears_df_on_udp_datagrams_and_source_fragments()"
+      ]
     }
   ]
 }

@@ -17,6 +17,10 @@ fn so_error(o: &mut Owner, id: u64) -> i32 { o.execute(id, Op::Get(SOL_SOCKET, S
 //# Since these Unreachable messages indicate soft error conditions, a
 //# TCP implementation MUST NOT abort the connection (MUST-56), and it
 //# SHOULD make the information available to the application (SHLD-25).
+//= https://www.rfc-editor.org/rfc/rfc1122#section-3.2.2.5
+//= type=test
+//# An incoming Parameter Problem message MUST be passed to the transport
+//# layer, and it MAY be reported to the user.
 fn packet_icmp_error_codes_notify_without_soft_abort_and_isolate_connections() {
     for (kind, code, error, errno) in [
         (3, 0, ntcp::NetworkError::SoftUnreachable, EHOSTUNREACH), (3, 1, ntcp::NetworkError::SoftUnreachable, EHOSTUNREACH),
@@ -109,6 +113,9 @@ fn packet_icmp_reserved_retention_edges_and_passive_listener_reports() {
     }
 }
 
+//= https://www.rfc-editor.org/rfc/rfc1122#section-3.2.2.5
+//= type=test
+//# A host SHOULD generate Parameter Problem messages.
 #[test]
 fn socket_rx_originates_icmpv4_parameter_problem_for_ts_overflow_and_reserved_flag() {
     use super::l2::mock_net::mock_io;
@@ -216,6 +223,27 @@ fn socket_rx_originates_icmpv4_parameter_problem_for_ts_overflow_and_reserved_fl
     let _ = to_us;
 }
 
+//= https://www.rfc-editor.org/rfc/rfc1122#section-3.2.2
+//= type=test
+//# An ICMP error message MUST NOT be sent as the result of
+//# receiving:
+//#
+//# *    an ICMP error message, or
+//#
+//# *    a datagram destined to an IP broadcast or IP multicast
+//#      address, or
+//#
+//# *    a datagram sent as a link-layer broadcast, or
+//#
+//# *    a non-initial fragment, or
+//#
+//# *    a datagram whose source address does not define a single
+//#      host -- e.g., a zero address, a loopback address, a
+//#      broadcast address, a multicast address, or a Class E
+//#      address.
+//= https://www.rfc-editor.org/rfc/rfc1122#section-3.2.2.5
+//= type=test
+//# A host SHOULD generate Parameter Problem messages.
 #[test]
 fn socket_rx_suppresses_icmpv4_parameter_problem_for_directed_broadcast_sources() {
     use super::l2::mock_net::mock_io;

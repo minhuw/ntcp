@@ -59,6 +59,15 @@ fn disabled_ipv4_route_clears_df_and_applies_the_sending_limit_to_tcp() {
     }
 }
 
+//= https://www.rfc-editor.org/rfc/rfc6864#section-4.3
+//= type=test
+//# Sources emitting non-atomic datagrams MUST NOT repeat IPv4 ID values
+//# within one MDL for a given source address/destination address/protocol
+//# tuple.
+//= https://www.rfc-editor.org/rfc/rfc6864#section-4.2
+//= type=test
+//# The IPv4 ID of non-atomic datagrams MUST NOT be reused when sending a
+//# copy of an earlier non-atomic datagram.
 #[test]
 fn df_clear_rewrite_backpressure_and_atomic_restore() {
     let mut a = managed_limited(addresses(false).0, 9950, config(2), false, None, None, |p, mut l| {
@@ -90,6 +99,9 @@ fn df_clear_rewrite_backpressure_and_atomic_restore() {
     let mut v6 = vec![0x60; 48]; assert!(!Host::restore_atomic_header(&mut v6) && v6 == vec![0x60; 48]);
 }
 
+//= https://www.rfc-editor.org/rfc/rfc6864#section-4.3
+//= type=test
+//# IPv4 datagrams whose DF=1 MUST NOT be fragmented.
 #[test]
 fn disabled_ipv4_route_clears_df_on_udp_datagrams_and_source_fragments() {
     let (refuse, frag, probe) = (UdpSend { mode: UdpSendMode::Refuse, peer_capability: None }, UdpSend { mode: UdpSendMode::Fragment, peer_capability: Some(4000) }, UdpSend { mode: UdpSendMode::Probe, peer_capability: None });

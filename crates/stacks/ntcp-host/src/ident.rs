@@ -103,6 +103,10 @@ impl IdentifierAllocator {
         }
     }
 
+    //= https://www.rfc-editor.org/rfc/rfc6864#section-4.3
+    //# Sources emitting non-atomic datagrams MUST NOT repeat IPv4 ID values
+    //# within one MDL for a given source address/destination address/protocol
+    //# tuple.
     fn issue_v4(
         &mut self,
         now: Instant,
@@ -144,6 +148,20 @@ impl IdentifierAllocator {
         Ok(id)
     }
 
+    //= https://www.rfc-editor.org/rfc/rfc7739#section-4
+    //# From a security standpoint, unpredictable Identification values are
+    //# desirable. However, this is somewhat at odds with the "reuse"
+    //# requirements specified in [RFC2460], that specifies that an
+    //# Identification value must be different than that employed for any other
+    //# fragmented packet sent recently with the same Source Address and
+    //# Destination Address.
+    //= https://www.rfc-editor.org/rfc/rfc7739#section-5.2
+    //# With such a scheme, the Identification of each fragmented datagram would
+    //# be selected as:
+    //#
+    //#    Identification = random()
+    //#
+    //# where "random()" is the PRNG.
     fn issue_v6(&mut self, now: Instant, source: Ipv6Addr, destination: Ipv6Addr, entropy: Option<&mut Entropy>) -> Result<u32, IdentifierBackpressure> {
         let Some(slot) = self.leases.iter().position(|l| l.is_none_or(|l| l.expires <= now)) else {
             return Err(self.leases.iter().flatten().map(|l| l.expires).min()

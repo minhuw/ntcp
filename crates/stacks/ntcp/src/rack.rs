@@ -2868,6 +2868,8 @@ impl Rack {
     //# RACK only marks the segment as lost if the time elapsed since the
     //# segment was transmitted is at least the sum of the recent RTT and the
     //# reordering window.
+    //= https://www.rfc-editor.org/rfc/rfc8961#section-4
+    //# Loss detected by the RTO mechanism MUST be taken as an indication of network congestion and the sending rate adapted using a standard mechanism (e.g., TCP collapses the congestion window to one packet [RFC5681]).
     pub(crate) fn rto(&mut self, now: u64, ack: Seq, srtt: Option<u64>) {
         self.settle();
         let window = self.reo_window(true, srtt);

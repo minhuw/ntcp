@@ -1,9 +1,9 @@
-# Open behavior/evidence gaps; partial annotations are not waivers.
+# Explicit dispositions; partial annotations are not waivers.
 
 # 3168-A039 | TCP endpoint | packet not sent as ECN-capable
-[[TODO]]
+[[exception]]
 target = "https://www.rfc-editor.org/rfc/rfc3168#section-6.1.1"
-reason = "ECN-off CE/ECT receive tests now prove no implicit enablement or echo; negotiated exact-sequence probes explicitly honor section 6.1.6. Sender Not-ECT outputs are asserted. A receiver cannot recover an overwritten original Not-ECT from CE alone, so universal per-packet ignore applicability is not proven. Rejected errata 3636/3680 do not waive the original text; retain this unresolved interpretation/evidence obligation."
+reason = "Unobservable middlebox-overwrite boundary: ECN-off CE/ECT receive tests prove no implicit enablement or echo, negotiated exact-sequence probes honor section 6.1.6, and the sender always marks Not-ECT on packets opting out of ECN. On an ECN-enabled connection, however, a receiver cannot distinguish a middlebox-overwritten CE codepoint from a legitimate CE mark to ignore an originally Not-ECT packet (IETF rejected errata 3636/3680 without amending the text)."
 quote = '''
 If the TCP connection does not wish to use ECN notification for a particular packet, the sending TCP sets the ECN codepoint to not-ECT, and the TCP receiver ignores the CE codepoint in the received packet.
 '''

@@ -1,7 +1,7 @@
 use super::common::{
-    Side, abort_rel, icmp_in, input_plain, ip_header_len, learned_of, make_endpoint, mtu_of,
-    p_snap, pair, path_of, ptb_in, router_icmp, router_ptb, seal_ipv4, send_ok, std_recv_caps,
-    submit_ok, tcp_report, unscoped,
+    STD_UDP, Side, abort_rel, icmp_in, input_plain, ip_header_len, learned_of, make_endpoint,
+    make_udp_side, mtu_of, open_udp, p_snap, pair, path_of, ptb_in, router_icmp, router_ptb,
+    seal_ipv4, send_ok, std_recv_caps, submit_ok, tcp_report, u_path, udp_dgram_sub, unscoped,
 };
 use super::*;
 use core::net::Ipv6Addr;
@@ -74,6 +74,13 @@ fn router_ptb_forgeries_deferral_unchanged_and_rebind() {
     }
 }
 
+//= https://www.rfc-editor.org/rfc/rfc6633#section-3
+//= type=test
+//# A host MUST NOT send ICMP Source Quench messages. If a Source Quench
+//# message is received, the IP layer MAY silently discard it.
+//= https://www.rfc-editor.org/rfc/rfc6633#section-3
+//= type=test
+//# TCP MUST silently discard any received ICMP Source Quench messages.
 #[test]
 fn correlated_errors_source_quench_and_reserved_replay() {
     for v6 in [false, true] {
@@ -142,5 +149,114 @@ fn asymmetric_arrival_admits_unscoped_errors_only() {
             let rep = router_ptb(&scoped, 1280);
             assert_eq!((a.0.input_icmp(&mut a.1, second, now + 14, &rep, None), a.0.input_icmp(&mut a.1, a.2, now + 14, &rep, None).unwrap()), (Err(Error::Path(path::Error::NoRoute)), UNCORR));
         }
+    }
+}
+
+//= https://www.rfc-editor.org/rfc/rfc8085#section-5.2
+//= type=test
+//# Applications SHOULD appropriately validate the payload of ICMP messages
+//# to ensure these are received in response to transmitted traffic (i.e., a
+//# reported error condition that corresponds to a UDP datagram actually sent
+//# by the application).
+#[test]
+fn udp_icmp_quotation_validation() {
+    for v6 in [false, true] {
+        let (cfg, (local, remote), mtu) = (config(2), addresses(v6), smaller(v6));
+        let mut a = make_udp_side(local, 2070 + u64::from(v6), &cfg, STD_UDP);
+        let flow = open_udp(&mut a, local, Some(remote), 0);
+        let bystander = open_udp(&mut a, SocketAddr::new(local.ip(), local.port() + 1), Some(remote), 0);
+        let path = u_path(&mut a, flow);
+
+        let (report, sent) = udp_dgram_sub(&mut a, 100, flow, None, None, &[0x5a; 1400]);
+        assert!(report.is_ok() && sent.len() == 1);
+        let orig = &sent[0];
+        let owner = a
+            .0
+            .ledger
+            .records()
+            .find(|r| r.committed_at == 100 && matches!(r.evidence.transport, Selector::Udp { .. }))
+            .unwrap()
+            .evidence
+            .owner;
+        let unreach_kind = if v6 { (1, 0) } else { (3, 1) };
+        let mutate = |m: fn(&mut Vec<u8>, usize, bool)| {
+            let mut c = orig.to_vec();
+            let h = ip_header_len(&c);
+            m(&mut c, h, v6);
+            seal_ipv4(&mut c);
+            c
+        };
+        let bad_quotes = [
+            // Destination IP mismatch.
+            mutate(|b, _, v6| b[if v6 { 39 } else { 19 }] ^= 1),
+            // UDP source port mismatch.
+            mutate(|b, h, _| b[h + 1] ^= 1),
+            // UDP destination port mismatch.
+            mutate(|b, h, _| b[h + 3] ^= 1),
+            // UDP length mismatch (still within quoted IP payload length).
+            mutate(|b, h, _| {
+                let ulen = u16::from_be_bytes([b[h + 4], b[h + 5]]) - 8;
+                b[h + 4..h + 6].copy_from_slice(&ulen.to_be_bytes());
+            }),
+            // UDP checksum mismatch.
+            mutate(|b, h, _| b[h + 7] ^= 1),
+            // Consistent IP + UDP length mismatch (smaller than transmitted datagram).
+            mutate(|b, h, v6| {
+                let at = if v6 { 4 } else { 2 };
+                let len = u16::from_be_bytes([b[at], b[at + 1]]) - 8;
+                b[at..at + 2].copy_from_slice(&len.to_be_bytes());
+                let ulen = u16::from_be_bytes([b[h + 4], b[h + 5]]) - 8;
+                b[h + 4..h + 6].copy_from_slice(&ulen.to_be_bytes());
+            }),
+        ];
+        for bad in &bad_quotes {
+            assert_eq!(icmp_in(&mut a, 101, &router_ptb(bad, mtu)), UNCORR);
+            assert_eq!(icmp_in(&mut a, 101, &router_icmp(bad, unreach_kind, 0)), UNCORR);
+        }
+        // Self-inconsistent quote (UDP length exceeds IP payload length) is rejected at decode.
+        let bad_len = mutate(|b, h, _| {
+            let ulen = u16::from_be_bytes([b[h + 4], b[h + 5]]) + 8;
+            b[h + 4..h + 6].copy_from_slice(&ulen.to_be_bytes());
+        });
+        assert_eq!(
+            a.0.input_icmp(&mut a.1, a.2, 101, &router_ptb(&bad_len, mtu), None),
+            Err(Error::Codec(ntcp_ip::Error::Quote))
+        );
+        assert_eq!((learned_of(&a, path), a.0.udp_event(flow).unwrap(), a.0.udp_event(bystander).unwrap()), (None, None, None));
+
+        // A host that never transmitted this UDP datagram rejects even a well-formed ICMP quotation.
+        let mut stranger = make_udp_side(local, 2080 + u64::from(v6), &cfg, STD_UDP);
+        let stranger_flow = open_udp(&mut stranger, local, Some(remote), 0);
+        assert_eq!(icmp_in(&mut stranger, 101, &router_ptb(orig, mtu)), UNCORR);
+        assert_eq!(icmp_in(&mut stranger, 101, &router_icmp(orig, unreach_kind, 0)), UNCORR);
+        assert_eq!(stranger.0.udp_event(stranger_flow).unwrap(), None);
+
+        // Authentic ICMP Destination Unreachable quoting the transmitted UDP datagram notifies only the sending flow.
+        assert_eq!(
+            icmp_in(&mut a, 102, &router_icmp(orig, unreach_kind, 0)),
+            IcmpDispatch::Completed(IcmpOutcome::Advice {
+                owner: Some(owner),
+                advice: Advice::NetworkError(NetworkError::SoftUnreachable),
+                published: None,
+            })
+        );
+        assert_eq!(
+            (a.0.udp_event(flow).unwrap(), a.0.udp_event(bystander).unwrap()),
+            (Some(UdpEvent::NetworkError { remote, error: NetworkError::SoftUnreachable }), None)
+        );
+
+        // Authentic ICMP Packet Too Big quoting the transmitted UDP datagram notifies the flow and lowers shared PMTU.
+        assert_eq!(
+            icmp_in(&mut a, 103, &router_ptb(orig, mtu)),
+            IcmpDispatch::Completed(IcmpOutcome::Advice {
+                owner: Some(owner),
+                advice: Advice::PacketTooBig { mtu: Some(mtu), dropped_len: orig.len() as u32 },
+                published: Some(path::EstimateChange::Decreased),
+            })
+        );
+        assert_eq!(
+            (learned_of(&a, path), a.0.udp_event(flow).unwrap(), a.0.udp_event(bystander).unwrap()),
+            (Some(mtu), Some(UdpEvent::PacketTooBig { remote, mtu: Some(mtu), dropped_len: orig.len() as u32 }), None)
+        );
     }
 }

@@ -820,14 +820,7 @@ mod linux {
         Ok(())
     }
 
-    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.4.1
-    //= type=implementation
-    //= reason=Bounded evidence: initialized OS CSPRNG acquisition with error propagation, combined with core HMAC key dependence; tests do not prove entropy or confidentiality.
-    //# F() MUST NOT be computable from the outside (MUST-9), or
-    //# an attacker could still guess at sequence numbers from the ISN used
-    //# for some other connection.
-
-    // The runtime must provide a confidential, unpredictable key. Flags 0 waits
+    // The runtime must provide a confidential, unpredictable key (RFC 9293 §3.4.1 MUST-9). Flags 0 waits
     // for Linux's CSPRNG to initialize; errors abort startup without fallback.
     fn acquire_secret() -> io::Result<[u8; 32]> {
         fill_secret(getrandom)
@@ -849,12 +842,8 @@ mod linux {
         }
     }
 
-    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.9.2.3
-    //#   A TCP implementation MUST silently discard an incoming SYN segment
-    //# |  that is addressed to a broadcast or multicast address [(MUST-57)].
-
-    // This parser rejects address classes; Endpoint additionally validates the
-    // configured interface subnet before processing TCP.
+    // This parser rejects non-unicast address classes (RFC 9293 §3.9.2.3 MUST-57);
+    // Endpoint additionally validates the configured interface subnet before processing TCP.
     fn unicast(ip: Ipv4Addr) -> bool {
         // Reject unspecified, multicast and reserved IPs.
         ip.octets()[0] != 0 && ip.octets()[0] < 224
@@ -1013,19 +1002,7 @@ mod linux {
         Ok(SocketAddr::new(peer.ip(), peer.port()))
     }
 
-    //= https://www.rfc-editor.org/rfc/rfc7323#section-5.7
-    //= reason=The supplied fixed-1500 TUN embedding queries and validates the real backend MTU, enables PMTUD with or without PAWS, and dispatches checksummed ICMP PTB through live tuple and send-window sequence validation. Runtime-constructor and framed peer tests prove timestamp negotiation, IPv4 DF, bounded IPv4/IPv6 repairs, receiver/ACK byte progress, rejected feedback, committed-output retention, and ICMP-blackhole R1 fallback with ordinary congestion response and subsequent ACK-confirmed probing. This evidence covers the supplied embedding and existing core discovery, not arbitrary external embeddings, native IPv6 sockets or a full host ICMP service.
-    //# Setting the DF bit implies the use of Path MTU Discovery as described
-    //# in [RFC1191], [RFC1981], and [RFC4821]; thus, any TCP implementation
-    //# that implements PAWS MUST also implement Path MTU Discovery.
-    //= https://www.rfc-editor.org/rfc/rfc1122#section-3.2.1.8
-    //# The destination host MUST (if possible) add the current timestamp to
-    //# a Timestamp option before passing the option to the transport layer
-    //# or to ICMP for processing.
-    //= https://www.rfc-editor.org/rfc/rfc3168#section-5
-    //= type=implementation
-    //= reason=Direct-TCP IPv6 base-header adapter extracts the identical ECN field from Traffic Class of each complete datagram (received fragments are first reassembled by the Host); received extension headers pass the Host's extension receive profile first; originated extension headers, source fragmentation and jumbograms are scoped adapter limits.
-    //# Bits 6 and 7 in the IPv4 TOS octet are designated as the ECN field. The IPv4 TOS octet corresponds to the Traffic Class octet in IPv6, and the ECN field is defined identically in both cases.
+    // Direct-TCP IPv4/IPv6 frame input (canonical Duvet citations live in crates/stacks/ntcp/examples/tun_echo.rs).
     fn input_frame(
         network: &mut TunHost,
         endpoint: &mut Endpoint,
@@ -1399,12 +1376,7 @@ mod linux {
                     Err(error) => return Err(engine(error)),
                 }
             }
-            //= https://www.rfc-editor.org/rfc/rfc9293#section-3.8.5
-            //# As a result of implementation differences and middlebox interactions,
-            //# new applications SHOULD NOT employ the TCP urgent mechanism (SHLD-13).
-            //= https://www.rfc-editor.org/rfc/rfc9293#section-3.9.1.2
-            //# New applications SHOULD NOT set the URGENT flag [39] due to
-            //# implementation differences and middlebox issues (SHLD-13).
+            // Plain stream write without urgent data (RFC 9293 SHLD-13).
             match endpoint.write(self.id, &self.pending[self.start..self.end]) {
                 Ok(count) => {
                     self.start += count;
@@ -2224,11 +2196,7 @@ mod linux {
         Ok(())
     }
 
-    //= https://www.rfc-editor.org/rfc/rfc7323#section-5.7
-    //= reason=The supplied fixed-1500 TUN embedding queries and validates the real backend MTU, enables PMTUD with or without PAWS, and dispatches checksummed ICMP PTB through live tuple and send-window sequence validation. Runtime-constructor and framed peer tests prove timestamp negotiation, IPv4 DF, bounded IPv4/IPv6 repairs, receiver/ACK byte progress, rejected feedback, committed-output retention, and ICMP-blackhole R1 fallback with ordinary congestion response and subsequent ACK-confirmed probing. This evidence covers the supplied embedding and existing core discovery, not arbitrary external embeddings, native IPv6 sockets or a full host ICMP service.
-    //# Setting the DF bit implies the use of Path MTU Discovery as described
-    //# in [RFC1191], [RFC1981], and [RFC4821]; thus, any TCP implementation
-    //# that implements PAWS MUST also implement Path MTU Discovery.
+    // Fixed-1500 TUN runtime configuration (canonical Duvet citations live in crates/stacks/ntcp/examples/tun_echo.rs).
     fn runtime_config(
         backend: &impl PacketIo,
         local: IpAddr,
@@ -2260,9 +2228,7 @@ mod linux {
             buffer_pressure_bytes: None,
             buffer_low_bytes: None,
             hop_limit: 64,
-            //= https://www.rfc-editor.org/rfc/rfc9293#section-3.9.2
-            //# Generally, an application SHOULD NOT change the Diffserv field value
-            //# during the course of a connection (SHLD-23).
+            // Fixed DSCP for the lifetime of the connection (RFC 9293 §3.9.2 SHLD-23).
             dscp: 0,
             // Its TUN backend completes every frame as it takes it: nothing
             // is ever held.

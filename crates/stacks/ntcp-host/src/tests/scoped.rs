@@ -61,6 +61,11 @@ fn udp_out(s: &mut Peer, now: u64, flow: UdpFlowId, pl: &[u8]) -> (LinkId, Vec<u
     sent.unwrap()
 }
 
+//= https://www.rfc-editor.org/rfc/rfc4007#section-6
+//= type=test
+//# This is accomplished by assigning, within the node, a distinct "zone index"
+//# to each zone of the same scope to which that node is attached, and by
+//# allowing all internal uses of an address to be qualified by a zone index.
 #[test]
 fn scoped_tcp_connections_and_listeners_isolate_links() {
     let cfg = config(4);

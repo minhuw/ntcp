@@ -1,0 +1,15 @@
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc6437#section-2"
+quote = "The 20-bit Flow Label field in the IPv6 header [RFC2460] is used by a node to label packets of a flow. A Flow Label of zero is used to indicate packets that have not been labeled."
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc6437#section-3"
+quote = "To enable Flow-Label-based classification, source nodes SHOULD assign each unrelated transport connection and application data stream to a new flow. A typical definition of a flow for this purpose is any set of packets carrying the same 5-tuple {dest addr, source addr, protocol, dest port, source port}."
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc6437#section-3"
+quote = "It is therefore RECOMMENDED that source hosts support the flow label by setting the flow label field for all packets of a given flow to the same value chosen from an approximation to a discrete uniform distribution."
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc6437#section-3"
+quote = "A source node that does not otherwise set the flow label MUST set its value to zero."

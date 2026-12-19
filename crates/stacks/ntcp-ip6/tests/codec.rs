@@ -87,6 +87,14 @@ fn fullwidth_shared_bounds_and_malformed_frames() {
     }
 }
 
+//= https://www.rfc-editor.org/rfc/rfc8085#section-3.4
+//= type=test
+//# Applications SHOULD enable UDP checksums [RFC1122].
+//= https://www.rfc-editor.org/rfc/rfc8085#section-3.4
+//= type=test
+//# When UDP is used over IPv6, the UDP checksum is relied upon to protect both
+//# the IPv6 and UDP headers from corruption (because IPv6 lacks a checksum)
+//# and MUST be used as specified in [RFC2460].
 #[test]
 fn protocol_neutral_and_udp_codec() {
     let h = hdr(64, 37, 3);
@@ -374,6 +382,12 @@ fn payload_length_zero_and_no_next_header_boundaries() {
 }
 
 #[test]
+//= https://www.rfc-editor.org/rfc/rfc6437#section-2
+//= type=test
+//# The 20-bit Flow Label field in the IPv6 header [RFC2460] is used by a node to label packets of a flow. A Flow Label of zero is used to indicate packets that have not been labeled.
+//= https://www.rfc-editor.org/rfc/rfc6437#section-3
+//= type=test
+//# A source node that does not otherwise set the flow label MUST set its value to zero.
 fn ipv6_flow_label_encoding_bounds_fragments_srh_and_rx_ignore() {
     let wire_fl = |b: &[u8]| (u32::from(b[1] & 0x0f) << 16) | (u32::from(b[2]) << 8) | u32::from(b[3]);
     let (src, dst) = (v6("2001:db8:1::1"), v6("2001:db8:2::2"));
@@ -461,6 +475,11 @@ fn ipv6_flow_label_encoding_bounds_fragments_srh_and_rx_ignore() {
     }
 }
 
+//= https://www.rfc-editor.org/rfc/rfc7112#section-5
+//= type=test
+//= reason=Verifies Fragmenter keeps the full unfragmentable IPv6 header chain (plain and SRH) plus complete TCP (20B/32B/60B), UDP (8B), and ICMPv6 (8B) upper-layer headers in fragment 0 and rejects split headers or invalid TCP data offsets without mutating output buffers.
+//# When a host fragments an IPv6 datagram, it MUST include the entire IPv6
+//# Header Chain in the First Fragment.
 #[test]
 fn rfc7112_tcp_fragmentation_keeps_full_tcp_header_in_first_fragment() {
     let (src, dst) = (v6("2001:db8:1::1"), v6("2001:db8:2::2"));
@@ -568,6 +587,20 @@ fn rfc7112_tcp_fragmentation_keeps_full_tcp_header_in_first_fragment() {
     let mut out = [0xa5u8; 128];
     assert_eq!(f_bad.encode(&mut out, 0, &bad_tcp[..24]), Err(Error::Invalid));
     assert_eq!(out, [0xa5u8; 128]);
+
+    // UDP (17) and ICMPv6 (58) also require their complete 8-byte upper-layer header in fragment 0.
+    for proto in [PROTOCOL_UDP, 58u8] {
+        for use_srh in [false, true] {
+            let s = if use_srh { &segs[..] } else { &[] };
+            let f = Fragmenter::routed(h, s, proto, 0xfeed_face, 64).unwrap();
+            let hl = f.header_len();
+            assert_eq!(f.fragment_len(0, hl + 7), Err(Error::Length));
+            assert_eq!(f.fragment_len(0, hl + 8), Ok(8));
+            let mut pkt = vec![0xa5u8; hl + 8];
+            let n = f.encode(&mut pkt, 0, &[0x11; 8]).unwrap();
+            assert_eq!(n, hl + 8);
+        }
+    }
 }
 
 #[test]

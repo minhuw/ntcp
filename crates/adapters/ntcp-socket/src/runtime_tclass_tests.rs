@@ -132,6 +132,17 @@ fn ipv6_tclass_native_abi_signed_values_and_faults_are_atomic() {
     }
 }
 
+//= https://www.rfc-editor.org/rfc/rfc3542#section-6.3
+//= type=test
+//# The outgoing hop limit is normally specified with either the
+//# IPV6_UNICAST_HOPS socket option or the IPV6_MULTICAST_HOPS
+//# socket option, both of which are described in [RFC-3493].
+//= https://www.rfc-editor.org/rfc/rfc3493#section-5.1
+//= type=test
+//# When the IPV6_UNICAST_HOPS option is set with setsockopt(), the
+//# option value given is used as the hop limit for all subsequent
+//# unicast packets sent via that socket. If the option is not set,
+//# the system selects a default value.
 #[test]
 fn ip_ttl_and_ipv6_unicast_hops_wire_inheritance_reset_and_validation() {
     // IPv6: default, custom stack default, invalid values, -1 reset, SYN + SYN-ACK + data wire hop_limit, listener inheritance.
@@ -286,6 +297,25 @@ fn ip_ttl_and_ipv6_unicast_hops_wire_inheritance_reset_and_validation() {
     assert_eq!(ntcp_ip::parse(&d4[14..14 + d4_len], false).unwrap().hop_limit, 64);
 }
 
+//= https://www.rfc-editor.org/rfc/rfc3542#section-6.5
+//= type=test
+//# The received traffic class is returned as ancillary data by
+//# recvmsg() only if the application has enabled the
+//# IPV6_RECVTCLASS socket option:
+//#
+//#     int on = 1;
+//#     setsockopt(fd, IPPROTO_IPV6, IPV6_RECVTCLASS,
+//#                &on, sizeof(on));
+//#
+//# In the cmsghdr structure containing this ancillary data, the
+//# cmsg_level member will be IPPROTO_IPV6, the cmsg_type member
+//# will be IPV6_TCLASS, and the first byte of cmsg_data[] will be
+//# the first byte of the integer traffic class.
+//= https://www.rfc-editor.org/rfc/rfc3542#section-6.1
+//= type=test
+//# When the IPV6_RECVPKTINFO socket option is enabled, the
+//# received interface index is always returned as the ipi6_ifindex
+//# member of the in6_pktinfo structure.
 #[test]
 fn ipv6_recvtclass_and_recvpktinfo_recvmsg_cmsgs_and_abi() {
     if !run_child(

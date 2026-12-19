@@ -1,0 +1,7 @@
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc5722#section-4"
+quote = "IPv6 nodes transmitting datagrams that need to be fragmented MUST NOT create overlapping fragments."
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc5722#section-4"
+quote = "When reassembling an IPv6 datagram, if one or more its constituent fragments is determined to be an overlapping fragment, the entire datagram (and any constituent fragments, including those not yet received) MUST be silently discarded."

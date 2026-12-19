@@ -169,6 +169,25 @@ fn fragmentation_options_flags_and_errors() {
     assert_eq!((fnc.header_len(0), fnc.header_len(8), Fragmenter::with_options(other, &nc, 17, 1, 1000).err()), (32, 20, Some(Error::Options)));
 }
 
+//= https://www.rfc-editor.org/rfc/rfc768#section-3
+//= type=test
+//# Length is the length in octets of this user datagram including this header
+//# and the data. (This means the minimum value of the length is eight.)
+//= https://www.rfc-editor.org/rfc/rfc768#section-3
+//= type=test
+//# Checksum is the 16-bit one's complement of the one's complement sum of a
+//# pseudo header of information from the IP header, the UDP header, and the
+//# data, padded with zero octets at the end (if necessary) to make a multiple
+//# of two octets.
+//= https://www.rfc-editor.org/rfc/rfc768#section-3
+//= type=test
+//# If the computed checksum is zero, it is transmitted as all ones (the
+//# equivalent in one's complement arithmetic). An all zero transmitted
+//# checksum value means that the transmitter generated no checksum (for
+//# debugging or for higher level protocols that don't care).
+//= https://www.rfc-editor.org/rfc/rfc768#section-7
+//= type=test
+//# This is protocol 17 (21 octal) when used in the Internet Protocol.
 #[test]
 fn protocol_neutral_and_udp_codec() {
     for (proto, plen) in [(PROTOCOL_TCP, 20), (253, 30)] {

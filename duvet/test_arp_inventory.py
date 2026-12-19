@@ -33,6 +33,14 @@ class ArpInventory(unittest.TestCase):
         self.assertIn("put on the wire by ntcp-host's neighbor calls and ntcp-native", scope["scope"])
         self.assertIn("ntcp-socket's IPv4 ports still use static neighbours", scope["scope"])
 
+    def test_rfc5227_scope_narrows_mac_exclusion_to_arp_table(self):
+        scope = check_registration()[5227]
+        self.assertEqual(scope["scope_kind"], "selected-requirements")
+        self.assertEqual(scope["inventory"], "duvet/rfc5227-additions.toml")
+        self.assertIn("excluding local interface MACs registered in the ARP table", scope["scope"])
+        self.assertNotIn("any local interface MAC", scope["scope"])
+        self.assertNotIn("all local host MACs", scope["scope"])
+
     def test_exact_selected_clauses_and_dispositions(self):
         total, todos, exceptions, digest = CLAUSES
         specs = entries("additions")

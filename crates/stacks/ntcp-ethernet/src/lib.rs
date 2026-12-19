@@ -28,6 +28,17 @@ fn header(bytes: &[u8]) -> Result<Ethernet<'_>, Error> {
     })
 }
 
+//= https://www.rfc-editor.org/rfc/rfc894#name-status-of-this-memo
+//# IP datagrams are transmitted in standard Ethernet frames. The type field of
+//# the Ethernet frame must contain the value hexadecimal 0800. The data field
+//# contains the IP header followed immediately by the IP data.
+//= https://www.rfc-editor.org/rfc/rfc2464#section-3
+//# IPv6 packets are transmitted in standard Ethernet frames. The Ethernet
+//# header contains the Destination and Source Ethernet addresses and the
+//# Ethernet type code, which must contain the value 86DD hexadecimal. The data
+//# field contains the IPv6 header followed immediately by the payload, and
+//# possibly padding octets to meet the minimum frame size for the Ethernet
+//# link.
 fn ip_payload(ether_type: u16, payload: &[u8], fragments: bool) -> Result<usize, Error> {
     let _ = (payload, fragments);
     match ether_type {
@@ -85,6 +96,12 @@ pub fn encode_ethernet_arp(out: &mut [u8], source: [u8; 6], destination: [u8; 6]
     write_frame(out, source, destination, ETHERTYPE_ARP, payload)
 }
 
+//= https://www.rfc-editor.org/rfc/rfc894#name-status-of-this-memo
+//# The minimum length of the data field of a packet sent over an Ethernet is
+//# 46 octets. If necessary, the data field should be padded (with octets of
+//# zero) to meet the Ethernet minimum frame size. This padding is not part of
+//# the IP packet and is not included in the total length field of the IP
+//# header.
 fn write_frame(out: &mut [u8], source: [u8; 6], destination: [u8; 6], ether_type: u16, payload: &[u8]) -> Result<usize, Error> {
     let ip_end = payload.len().checked_add(ETHERNET_HEADER).ok_or(Error::Length)?;
     let total = ip_end.max(60);
@@ -97,11 +114,20 @@ fn write_frame(out: &mut [u8], source: [u8; 6], destination: [u8; 6], ether_type
     Ok(total)
 }
 
+//= https://www.rfc-editor.org/rfc/rfc4291#section-2.7.1
+//# A Solicited-Node multicast address is formed by taking the low-order 24
+//# bits of an address (unicast or anycast) and appending those bits to the
+//# prefix FF02:0:0:0:0:1:FF00::/104
 pub fn solicited_node(address: Ipv6Addr) -> Ipv6Addr {
     let [.., a, b, c] = address.octets();
     Ipv6Addr::from([0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0xff, a, b, c])
 }
 
+//= https://www.rfc-editor.org/rfc/rfc2464#section-7
+//# An IPv6 packet with a multicast destination address DST, consisting of the
+//# sixteen octets DST[1] through DST[16], is transmitted to the Ethernet
+//# multicast address whose first two octets are the value 3333 hexadecimal and
+//# whose last four octets are the last four octets of DST.
 pub fn ipv6_multicast_mac(group: Ipv6Addr) -> Option<[u8; 6]> {
     let [.., a, b, c, d] = group.octets();
     group.is_multicast().then_some([0x33, 0x33, a, b, c, d])

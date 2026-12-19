@@ -12,6 +12,12 @@ fn wr(a: &mut Connection, n: usize, b: u8) { a.write(&vec![b; n]).unwrap(); }
 //= type=test
 //# A TCP implementation SHOULD implement the Nagle algorithm to coalesce
 //# short segments (SHLD-7).
+//= https://www.rfc-editor.org/rfc/rfc9293#section-3.7.4
+//= type=test
+//# Since there can be problematic interactions between the Nagle
+//# algorithm and delayed acknowledgments, some implementations use minor
+//# variations of the Nagle algorithm, such as the one described in
+//# Appendix A.3.
 fn a_short_segment_waits_only_for_an_earlier_short_one() {
     for iss in [0, u32::MAX - 120] {
         let (mut a, _) = pair(config(4096, 100), iss); let (base, init) = (a.snd_nxt, a.snd_sml); assert!(a.config.nagle);

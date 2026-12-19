@@ -235,6 +235,18 @@ fn probe_fails_and_confirmation_short_circuits() {
 //# Set the ar$op field to ares_op$REPLY
 //# Send the packet to the (new) target hardware address on
 //# the same hardware on which the request was received.
+//= https://www.rfc-editor.org/rfc/rfc5227#section-2.1.1
+//= type=test
+//# An ARP Request constructed this way, with an all-zero 'sender IP address',
+//# is referred to as an 'ARP Probe'.
+//= https://www.rfc-editor.org/rfc/rfc5227#section-2.4
+//= type=test
+//# At any time, if a host receives an ARP packet (Request *or* Reply) where
+//# the 'sender IP address' is (one of) the host's own IP address(es)
+//# configured on that interface, but the 'sender hardware address' does not
+//# match any of the host's own interface addresses, then this is a
+//# conflicting ARP packet, indicating some other host also thinks it is
+//# validly using this address.
 #[test]
 fn merge_learning_conflicts_and_replies() {
     let mut c = cache();

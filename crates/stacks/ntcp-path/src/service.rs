@@ -43,6 +43,14 @@ pub use redirect::NeighborLoss;
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub struct InterfaceKey(pub u64);
 
+//= https://www.rfc-editor.org/rfc/rfc2474#section-3
+//# Six bits of the DS field are used as a codepoint (DSCP) to select the PHB a
+//# packet experiences at each node. A two-bit currently unused (CU) field is
+//# reserved and its definition and interpretation are outside the scope of
+//# this document.
+//= https://www.rfc-editor.org/rfc/rfc2474#section-4.1
+//# The RECOMMENDED codepoint for the Default PHB is the bit pattern ' 000000';
+//# the value '000000' MUST map to a PHB that meets these specifications.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub struct Dscp(u8);
 impl Dscp {
@@ -51,6 +59,10 @@ impl Dscp {
     pub const fn value(self) -> u8 { self.0 }
 }
 
+//= https://www.rfc-editor.org/rfc/rfc4007#section-6
+//# This is accomplished by assigning, within the node, a distinct "zone index"
+//# to each zone of the same scope to which that node is attached, and by
+//# allowing all internal uses of an address to be qualified by a zone index.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub struct ScopedAddress { address: IpAddr, zone: Option<LinkId> }
 impl ScopedAddress {
@@ -86,6 +98,8 @@ fn segment_list(route: Route, segments: &[Ipv6Addr]) -> Result<Box<[Ipv6Addr]>, 
     Ok(list.into_boxed_slice())
 }
 
+//= https://www.rfc-editor.org/rfc/rfc4291#section-2.5.6
+//# Link-Local addresses are for use on a single link.
 const fn is_link_local(address: IpAddr) -> bool { matches!(address, IpAddr::V6(v) if v.is_unicast_link_local()) }
 fn mask4(l: u8) -> u32 { if l == 0 { 0 } else { !0u32 << (32 - l) } }
 fn mask6(l: u8) -> u128 { if l == 0 { 0 } else { !0u128 << (128 - l) } }

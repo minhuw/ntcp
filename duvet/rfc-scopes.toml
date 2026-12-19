@@ -183,18 +183,10 @@ extraction = "manual"
 inventory = "duvet/rfc6191-inventory.json"
 
 [[rfc]]
-id = 6429
-document_status = "Informational"
-scope_kind = "full-operative"
-scope = "Full operative document: zero-window probing, responsive persist and application/resource-manager termination; no prescribed health API or orphan mitigation"
-extraction = "manual"
-inventory = "duvet/rfc6429-inventory.json"
-
-[[rfc]]
 id = 791
 document_status = "Internet Standard"
 scope_kind = "scoped-operative"
-scope = "SCOPED: supported unfragmented IPv4 header framing, header checksum, DF emission, END/NOP, source-route endpoint wire formats, Record Route and Timestamp option helpers. Identification is amended by RFC6864 for atomic datagrams. No full-document or full IPv4 host conformance: fragmentation/reassembly, forwarding/routing, security/stream options, legacy ToS service policy, address administration and host APIs are outside this inventory."
+scope = "SCOPED: supported IPv4 header framing, header checksum, DF emission, IPv4 host fragmentation/reassembly (8-octet offsets, copied-flag option filtering, 4-tuple reassembly keys, DF enforcement), END/NOP, source-route endpoint wire formats, Record Route and Timestamp option helpers. Identification is amended by RFC6864 for atomic datagrams. No full-document or full IPv4 host conformance: forwarding/routing, security/stream options, legacy ToS service policy, address administration and host APIs are outside this inventory."
 extraction = "manual"
 inventory = "duvet/rfc791-inventory.json"
 
@@ -202,7 +194,7 @@ inventory = "duvet/rfc791-inventory.json"
 id = 1122
 document_status = "Internet Standard"
 scope_kind = "scoped-operative"
-scope = "SCOPED: IPv4 codec version/checksum/TTL validation and transport parameters, bounded option parsing, selected source-route origin/final-destination helpers including old-encoding return-route tolerance, Record Route and Timestamp helpers, and ARP (section 2.3.2): the ntcp-arp cache's validation and per-destination request rate limit (2.3.2.1), and the 2.3.2.2 packet queue of ntcp-native Ethernet ports that resolve IPv4 next hops by ARP, which keep each owner's latest frame while its next hop resolves and send it once resolved (ntcp-socket's IPv4 ports still use static neighbours). ICMP origination by the ntcp-host Host ICMP output (ntcp-native Networks and ntcp-socket): the section 3.2.2 restrictions on originating errors, the 3.2.2.1 Protocol and Port Unreachable codes and the 3.2.2.6 Echo server. RFC6864 amends Identification for atomic datagrams. No full-document or full IPv4 host conformance: forwarding/routing, fragmentation/reassembly (but for the section 3.3.2 reassembly timeout recommendation, recorded as an exception), security facilities, address administration, legacy ToS policy, other ARP embeddings and general host/socket APIs are outside this inventory."
+scope = "SCOPED: IPv4 codec version/checksum/TTL validation and transport parameters, bounded option parsing, selected source-route origin/final-destination helpers including old-encoding return-route tolerance, Record Route and Timestamp helpers, and ARP (section 2.3.2): the ntcp-arp cache's validation and per-destination request rate limit (2.3.2.1), and the 2.3.2.2 packet queue of ntcp-native Ethernet ports that resolve IPv4 next hops by ARP, which keep each owner's latest frame while its next hop resolves and send it once resolved (ntcp-socket's IPv4 ports still use static neighbours). ICMP origination by the ntcp-host Host ICMP output (ntcp-native Networks and ntcp-socket): the section 3.2.2 restrictions on originating errors, the 3.2.2.1 Protocol and Port Unreachable codes, the 3.2.2.5 Parameter Problem origination and incoming transport delivery, and the 3.2.2.6 Echo server. RFC6864 amends Identification for atomic datagrams. No full-document or full IPv4 host conformance: forwarding/routing, fragmentation/reassembly (but for the section 3.3.2 reassembly timeout recommendation, recorded as an exception), security facilities, address administration, legacy ToS policy, other ARP embeddings and general host/socket APIs are outside this inventory."
 extraction = "manual"
 inventory = "duvet/rfc1122-inventory.json"
 
@@ -210,7 +202,7 @@ inventory = "duvet/rfc1122-inventory.json"
 id = 6864
 document_status = "Standards Track"
 scope_kind = "scoped-operative"
-scope = "SCOPED: atomic IPv4 datagram definition, arbitrary sender Identification and receiver ignoring Identification in the unfragmented IPv4 codec/quoted-header decoder. Updates RFC791 and RFC1122 Identification semantics. No full-document or full IPv4 host conformance: non-atomic datagrams, fragmentation/reassembly, non-atomic ID allocation/rate limits, forwarding, NAT and tunnel behavior are outside this inventory."
+scope = "SCOPED: atomic IPv4 datagram definition, arbitrary sender Identification and receiver ignoring Identification in the unfragmented IPv4 codec/quoted-header decoder, plus non-atomic IPv4 Identification allocation, MDL uniqueness ceiling, backpressure, no copy reuse, and DF enforcement for Host fragmentation/reassembly and DF-clear output. Updates RFC791 and RFC1122 Identification semantics. No full-document or full IPv4 host conformance: forwarding, NAT and tunnel behavior are outside this inventory."
 extraction = "manual"
 inventory = "duvet/rfc6864-inventory.json"
 
@@ -226,7 +218,7 @@ inventory = "duvet/rfc826-additions.toml"
 id = 8200
 document_status = "Standards Track"
 scope_kind = "scoped-operative"
-scope = "SCOPED: RFC8200 (STD 86) base IPv6 header encoder, parser and checked quoted-header codec: field widths, lengths, addresses and protocol selector, including Hop Limit zero and zero Payload Length differences. No full-document or full IPv6 host conformance: extension headers, fragmentation/reassembly, jumbograms, routing/forwarding, flow assignment, address administration and other full-host facilities are outside this inventory."
+scope = "SCOPED: RFC8200 (STD 86) base IPv6 header encoder, parser and checked quoted-header codec, bounded extension header chain traversal (Hop-by-Hop first placement, unrecognized Next Header Parameter Problem Code 1, section 4.2 option actions 00/01/11 and explicit exception for action 10 on IPv6 multicast destinations ff00::/8 under our unicast-only host scope, Routing header Segments Left checks, No Next Header 59), and IPv6 source fragmentation and reassembly (60-second timeout, 8-octet non-final alignment, 65535-octet discard limit with explicit exception for silent drop without ICMPv6 Parameter Problem when a late-arriving first fragment's unfragmentable extension headers push buffered fragments past 65535 octets, overlap discard). No full-document or full IPv6 host conformance: IPsec AH/ESP headers, jumbograms, multicast destination groups, routing/forwarding, RFC 6437 flow-label assignment policy (inventoried separately under RFC 6437), address administration and other full-host facilities are outside this inventory."
 extraction = "manual"
 inventory = "duvet/rfc8200-inventory.json"
 
@@ -234,7 +226,7 @@ inventory = "duvet/rfc8200-inventory.json"
 id = 3542
 document_status = "Informational"
 scope_kind = "scoped-operative"
-scope = "SCOPED: sticky outgoing IPV6_TCLASS on AF_INET6 TCP sockets: normal default zero, integer range validation, reset, readback and live outgoing traffic-class policy with transport-controlled ECN override. No full-document or full advanced IPv6 socket API conformance: ancillary sendmsg overrides, received traffic class/IPV6_RECVTCLASS, UDP/raw sockets, extension headers, multicast policy and other advanced APIs are outside this inventory."
+scope = "SCOPED: sticky outgoing IPV6_TCLASS on AF_INET6 TCP sockets (normal default zero, integer range validation, reset, readback and live outgoing traffic-class policy with transport-controlled ECN override), IPV6_UNICAST_HOPS cross-reference, Linux-compatible TCP recvmsg() ancillary delivery for IPV6_RECVTCLASS and IPV6_RECVPKTINFO (RFC 3542 section 4.1 leaves TCP IPV6_RECVxxx undefined; ntcp-socket implements the section 6.1/6.5 cmsghdr formats on the latest accepted TCP segment), and explicit exception for sendmsg() per-datagram ancillary overrides on TCP (section 4.1). No full-document or full advanced IPv6 socket API conformance: ancillary sendmsg overrides, UDP/raw sockets, extension headers, multicast policy and other advanced APIs are outside this inventory."
 extraction = "manual"
 inventory = "duvet/rfc3542-inventory.json"
 
@@ -245,3 +237,259 @@ scope_kind = "selected-requirements"
 scope = "SELECTED: ephemeral port selection for active opens by Algorithm 4 (keyed per-destination offset, per-space increments) as Linux's __inet_hash_connect, its secret key, the port range and the bind(port 0) case. NAPT, other transports and secret rekeying are outside this inventory."
 extraction = "manual"
 inventory = "duvet/rfc6056-additions.toml"
+
+[[rfc]]
+id = 894
+document_status = "Internet Standard"
+scope_kind = "selected-requirements"
+scope = "SELECTED: Ethernet encapsulation of unicast IPv4 datagrams (EtherType 0x0800, 46-octet minimum payload zero-padding outside IP Total Length) in ntcp-ethernet. IPv4 broadcast address mapping (ntcp is a unicast-only IPv4 host stack that rejects IPv4 broadcast datagrams, recorded as an exception), trailer encapsulation, and experimental 3 Mb/s Ethernet are outside this inventory."
+extraction = "manual"
+inventory = "duvet/rfc894-additions.toml"
+
+[[rfc]]
+id = 2464
+document_status = "Standards Track"
+scope_kind = "selected-requirements"
+scope = "SELECTED: Ethernet encapsulation of IPv6 datagrams (EtherType 0x86DD, minimum frame padding, IPv6 multicast-to-Ethernet 33:33:xx:xx:xx:xx mapping) in ntcp-ethernet. SLAAC interface-ID derivation and RA MTU option handling are outside this inventory."
+extraction = "manual"
+inventory = "duvet/rfc2464-additions.toml"
+
+[[rfc]]
+id = 1071
+document_status = "Informational"
+scope_kind = "selected-requirements"
+scope = "SELECTED: 16-bit one's-complement Internet checksum calculation, end-around carry folding, and commutative/associative split prefix/chunked accumulation (scalar and AVX2) in ntcp-ip-common. Historical CPU-specific assembly examples and IEN-45 discussion are outside this inventory."
+extraction = "manual"
+inventory = "duvet/rfc1071-additions.toml"
+
+[[rfc]]
+id = 2474
+document_status = "Standards Track"
+scope_kind = "selected-requirements"
+scope = "SELECTED: 6-bit Differentiated Services Codepoint (DSCP) field layout (ignoring the 2-bit ECN/CU field for DSCP selection) and Default PHB codepoint 000000 in ntcp-path, ntcp-ip, ntcp-ip6, and ntcp-host. Router PHB scheduling and traffic conditioning are outside this inventory."
+extraction = "manual"
+inventory = "duvet/rfc2474-additions.toml"
+
+[[rfc]]
+id = 3021
+document_status = "Standards Track"
+scope_kind = "selected-requirements"
+scope = "SELECTED: 31-bit IPv4 point-to-point subnet prefix host-address acceptance for both {network, 0} and {network, -1} endpoints in ntcp-native configuration validation. Router forwarding and directed-broadcast relay behavior are outside this inventory."
+extraction = "manual"
+inventory = "duvet/rfc3021-additions.toml"
+
+[[rfc]]
+id = 4007
+document_status = "Standards Track"
+scope_kind = "selected-requirements"
+scope = "SELECTED: IPv6 scoped address zone-index qualification and per-link isolation for link-local unicast addresses across ntcp-path, ntcp-host, and ntcp-socket. Multicast scoped routing protocols and textual %zone_id URI parsing are outside this inventory."
+extraction = "manual"
+inventory = "duvet/rfc4007-additions.toml"
+
+[[rfc]]
+id = 4291
+document_status = "Standards Track"
+scope_kind = "selected-requirements"
+scope = "SELECTED: IPv6 addressing architecture rules implemented by the host stack: unspecified address (::) non-assignment and source-admissibility rejection, link-local unicast single-link scope, and Solicited-Node multicast address (FF02::1:FF00:0/104) construction in ntcp-ethernet, ntcp-path, and ntcp-host. Anycast assignment and global unicast allocation policy are outside this inventory."
+extraction = "manual"
+inventory = "duvet/rfc4291-additions.toml"
+
+[[rfc]]
+id = 792
+document_status = "Internet Standard"
+scope_kind = "selected-requirements"
+scope = "SELECTED: Host ICMPv4 subset in ntcp-icmp and ntcp-host: error-on-ICMP-error (per RFC 1122 section 3.2.2 refinement of RFC 792 section 1, recorded as an exception for ICMP queries) and non-zero-fragment suppression, zeroed unused fields, IP header + 64-bit original payload quotation, Parameter Problem Code 0 octet pointer, Redirect gateway decoding, and Echo Request/Reply reversal and checksumming. Timestamp, Information, Address Mask, Source Quench generation, and router forwarding errors are outside this inventory."
+extraction = "manual"
+inventory = "duvet/rfc792-additions.toml"
+
+[[rfc]]
+id = 4443
+document_status = "Standards Track"
+scope_kind = "selected-requirements"
+scope = "SELECTED: Host ICMPv6 subset in ntcp-icmp and ntcp-host: IPv6 pseudo-header checksum (Next Header 58), 1280-octet minimum-MTU error quotation, section 2.4(e) error suppression rules (including link-layer multicast exception for ParamProb Code 2 option action 10 on owned unicast IPv6 destinations; IPv6 multicast destinations ff00::/8 are rejected under our unicast-only host scope), section 2.4(f) token-bucket rate limiting, Parameter Problem origination, and Echo Request/Reply responder with matching unicast source address. Router-only forwarding errors and unknown-error upper-layer passthrough are outside this inventory."
+extraction = "manual"
+inventory = "duvet/rfc4443-additions.toml"
+
+[[rfc]]
+id = 6633
+document_status = "Standards Track"
+scope_kind = "selected-requirements"
+scope = "SELECTED: Deprecation of ICMP Source Quench: the host never originates Source Quench messages, discards received Source Quench messages at the IP/Host ICMP layer (ntcp-host), and ignores Source Quench notifications at TCP socket error delivery (ntcp-socket). Router behavior is outside this inventory."
+extraction = "manual"
+inventory = "duvet/rfc6633-additions.toml"
+
+[[rfc]]
+id = 6918
+document_status = "Standards Track"
+scope_kind = "selected-requirements"
+scope = "SELECTED: Formal deprecation of obsolete ICMPv4 message types (Types 6, 15, 16, 17, 18, and 30-39): ntcp-icmp rejects all deprecated types as unsupported protocols and the host never originates or responds to them."
+extraction = "manual"
+inventory = "duvet/rfc6918-additions.toml"
+
+[[rfc]]
+id = 768
+document_status = "Internet Standard"
+scope_kind = "selected-requirements"
+scope = "SELECTED: Unicast host UDP codec in ntcp-ip-common, ntcp-ip, ntcp-ip6, and ntcp-host: protocol number 17, 8-octet minimum length validation, IPv4/IPv6 pseudo-header checksum computation, zero-computed checksum transmission as 0xFFFF, and IPv4 zero-checksum receive acceptance. Multicast/broadcast UDP is outside this inventory."
+extraction = "manual"
+inventory = "duvet/rfc768-additions.toml"
+
+[[rfc]]
+id = 8085
+document_status = "Best Current Practice"
+scope_kind = "selected-requirements"
+scope = "SELECTED: Host UDP usage guidelines in ntcp-ip-common and ntcp-host: avoiding IP fragmentation via path MTU limits and PLPMTUD probe receipts, mandatory TX UDP checksum generation and IPv6 non-zero checksum enforcement, and validating quoted ICMP error payloads against transmitted datagrams. Application congestion control, tunnel zero-checksum mode, and multicast guidelines are outside this inventory."
+extraction = "manual"
+inventory = "duvet/rfc8085-additions.toml"
+
+[[rfc]]
+id = 5095
+document_status = "Standards Track"
+scope_kind = "selected-requirements"
+scope = "SELECTED: Deprecation of IPv6 Type 0 Routing Headers (RH0): ntcp-ip-common and ntcp-host never execute RH0 routing, skipping RH0 when Segments Left is zero and discarding with ICMPv6 Parameter Problem Code 0 pointing to Routing Type when Segments Left is non-zero."
+extraction = "manual"
+inventory = "duvet/rfc5095-additions.toml"
+
+[[rfc]]
+id = 5722
+document_status = "Standards Track"
+scope_kind = "selected-requirements"
+scope = "SELECTED: Prohibition of overlapping IPv6 fragments: ntcp-ip6::Fragmenter emits strictly non-overlapping fragments, and ntcp-host::Reassembly silently discards the entire datagram and all constituent fragments upon detecting any overlap."
+extraction = "manual"
+inventory = "duvet/rfc5722-additions.toml"
+
+[[rfc]]
+id = 6946
+document_status = "Standards Track"
+scope_kind = "selected-requirements"
+scope = "SELECTED: Isolation of IPv6 atomic fragments (Fragment Offset 0, M=0): ntcp-host reassembly and ingress process atomic fragments independently without touching or discarding colliding fragments already queued under the same (source, destination, Identification) tuple."
+extraction = "manual"
+inventory = "duvet/rfc6946-additions.toml"
+
+[[rfc]]
+id = 6980
+document_status = "Standards Track"
+scope_kind = "selected-requirements"
+scope = "SELECTED: Prohibition of IPv6 fragmentation for Neighbor Discovery: ntcp-host never fragments outgoing Neighbor Solicitation or Neighbor Advertisement messages and silently rejects received Neighbor Solicitation, Neighbor Advertisement, and Redirect packets carrying a Fragment Header. SEND and Router Solicitation/Advertisement are outside this inventory."
+extraction = "manual"
+inventory = "duvet/rfc6980-additions.toml"
+
+[[rfc]]
+id = 7112
+document_status = "Standards Track"
+scope_kind = "selected-requirements"
+scope = "SELECTED: Oversized IPv6 header chain prevention: ntcp-ip6::Fragmenter places the entire IPv6 header chain (base IPv6 header, optional SRH, and complete TCP 20..=60B / UDP 8B / ICMPv6 8B upper-layer header) in the first fragment, and ntcp-ip-common/ntcp-host discard incomplete first-fragment chains and originate ICMPv6 Parameter Problem Type 4 Code 3 with Pointer 0. Middlebox/router configuration options and arbitrary non-TCP/UDP/ICMPv6 upper-layer header parsing are outside this inventory."
+extraction = "manual"
+inventory = "duvet/rfc7112-additions.toml"
+
+[[rfc]]
+id = 7739
+document_status = "Informational"
+scope_kind = "selected-requirements"
+scope = "SELECTED: Unpredictable IPv6 Fragment Identification selection: ntcp-host::IdentifierAllocator::issue_v6 draws random 32-bit Fragment Identifications from the host entropy source while enforcing uniqueness against active per-(source, destination) leases. Hash-based stateless algorithms and IPv4 translator behavior are outside this inventory."
+extraction = "manual"
+inventory = "duvet/rfc7739-additions.toml"
+
+[[rfc]]
+id = 8754
+document_status = "Standards Track"
+scope_kind = "selected-requirements"
+scope = "SELECTED: IPv6 Segment Routing Header (SRH, Routing Type 4) host origination (encoding reversed Segment List, Segments Left = n-1, Last Entry = n-1, and first segment in IPv6 DA) and non-SID local destination handling (skip when Segments Left is 0, Parameter Problem Code 0 when non-zero) in ntcp-ip-common, ntcp-ip6, and ntcp-host. Transit SR endpoint processing and SRH TLVs/HMAC are outside this inventory."
+extraction = "manual"
+inventory = "duvet/rfc8754-additions.toml"
+
+[[rfc]]
+id = 4861
+document_status = "Standards Track"
+scope_kind = "selected-requirements"
+scope = "SELECTED: Host Neighbor Discovery subset in ntcp-icmp, ntcp-arp (shared NUD), and ntcp-host: Neighbor Solicitation and Neighbor Advertisement validity checks, Neighbor Unreachability Detection with upper-layer forward-progress confirmation, and IPv6 Redirect validity checks and next-hop updates. Router Solicitation, Router Advertisement, prefix/MTU/router discovery, and proxy ND are explicitly excluded from this inventory."
+extraction = "manual"
+inventory = "duvet/rfc4861-additions.toml"
+
+[[rfc]]
+id = 4862
+document_status = "Standards Track"
+scope_kind = "selected-requirements"
+scope = "SELECTED: Duplicate Address Detection (section 5.4) subset in ntcp-host: tentative-to-assigned DAD probe sequencing (DupAddrDetectTransmits, RetransTimer, unspecified source to solicited-node multicast destination), non-response to solicitations for tentative addresses, and duplicate detection. Router Advertisement stateless address autoconfiguration (SLAAC) and address lifetimes are explicitly excluded from this inventory."
+extraction = "manual"
+inventory = "duvet/rfc4862-additions.toml"
+
+[[rfc]]
+id = 5227
+document_status = "Standards Track"
+scope_kind = "selected-requirements"
+scope = "SELECTED: Passive IPv4 Address Conflict Detection subset in ntcp-arp and ntcp-host: defending local IPv4 addresses against 0.0.0.0 ARP Probes without polluting the ARP cache and counting conflicting ARP packets carrying a sender IP configured on the receiving interface while excluding local interface MACs registered in the ARP table (IPv6-only or non-ARP interfaces are not registered in the ARP table). Active ARP Probing, ARP Announcements, periodic defense broadcasts, and gratuitous ARP origination are explicitly excluded from this inventory."
+extraction = "manual"
+inventory = "duvet/rfc5227-additions.toml"
+
+[[rfc]]
+id = 3493
+document_status = "Informational"
+scope_kind = "selected-requirements"
+scope = "SELECTED: Basic IPv6 socket API subset in ntcp-socket: IPv4-mapped IPv6 address (::FFFF:<IPv4>) representation and normalization on dual-stack AF_INET6 sockets, IPV6_UNICAST_HOPS setsockopt/getsockopt control (including Linux do_ipv6_setsockopt optval=NULL with optlen>=4 treated as 0), and IPV6_V6ONLY boolean socket restriction (backend-dependent default: 0 on IPv4/dual-stack local backends; 1 on IPv6-only local backends where IPv4-mapped dual-stack is inapplicable, recorded as an exception). Name resolution APIs (getaddrinfo/getnameinfo), multicast socket options, and interface-index lookup functions are outside this inventory."
+extraction = "manual"
+inventory = "duvet/rfc3493-additions.toml"
+
+[[rfc]]
+id = 9768
+document_status = "Standards Track"
+scope_kind = "selected-requirements"
+scope = "SELECTED: Accurate ECN (AccECN) wire codec (including RX non-standard option lengths >= 2), three-way handshake negotiation and Table 2/3/4 feedback (including Classic/Not-ECN fallback, retransmitted-SYN mode lock, simultaneous-open Table 4 handshake ACK, and reserved 0b101 forward compatibility), counter initialization and SYN CE non-increment, IP-ECN mangling/bleaching detection, post-handshake 3-bit ACE (with LRO/GRO coalesced CE segment counting) and 24-bit AccECN0/AccECN1 option encoding/decoding (including third-leg blackhole fallback), and TSO/GRO offload safety (disabling TSO/GSO whenever (r_cep & 0b010) != 0 even when allow_cwr is true, and preserving identical ACE across every segmented wire packet) in ntcp::wire, ntcp::connection, ntcp::endpoint, and ntcp-native::gro. AccECN SYN-cookie stateless re-entry (section 5.1) and middlebox/proxy rules (sections 3.3.1-3.3.3) are outside this inventory."
+extraction = "manual"
+inventory = "duvet/rfc9768-additions.toml"
+
+[[rfc]]
+id = 6437
+document_status = "Standards Track"
+scope_kind = "selected-requirements"
+scope = "SELECTED: Host IPv6 Flow Label wire encoding (20-bit field, 0 for unlabeled/IPv4/unlabeled ICMPv6/NDP), uniform non-zero pseudo-random flow label assignment per 5-tuple cached across TCP connection lifetimes (including TIME-WAIT and stateless control replies), UDP flows (including IPv6 fragments), and UDP-driven ICMPv6 Echo adjunct PLPMTUD probes (which carry the demanding UDP flow's non-zero Flow Label so positive confirmations remain isolated per Flow Label), and ignoring peer RX flow labels in ntcp-ip6, ntcp::endpoint, ntcp-host::udp, and ntcp-host::adjunct. Router/forwarding ECMP hashing and stateful flow establishment (section 4) are outside this inventory."
+extraction = "manual"
+inventory = "duvet/rfc6437-additions.toml"
+
+[[rfc]]
+id = 5682
+document_status = "Standards Track"
+scope_kind = "selected-requirements"
+scope = "SELECTED: Basic F-RTO (section 2.1) and SACK-Enhanced F-RTO (section 3.1) three-step spurious retransmission timeout detection in ntcp::connection: RTO Step 1 entry (snapshotting pre-RTO SACKed ranges so Step 3b ignores previously SACKed data), Step 2a conventional RTO fallback, Step 2b up to two new unsent segments, Step 3a fallback with cwnd capped at 3*MSS, and Step 3b spurious RTO confirmation. Appendix A window-limited alternatives are outside this inventory."
+extraction = "manual"
+inventory = "duvet/rfc5682-additions.toml"
+
+[[rfc]]
+id = 3708
+document_status = "Experimental"
+scope_kind = "selected-requirements"
+scope = "SELECTED: TCP D-SACK spurious retransmission disambiguation algorithm (section 3 Rules A.1-A.4 and Rule B) in ntcp::sack, ntcp::recovery, and ntcp::connection: lazy pointer-sized Option<BoxedUndo> retransmit history (exact byte-interval subtraction/splitting plus committed TLP tracking), aborting undo on empty scoreboard with DSACK left edge equal to SND.UNA or on segments retransmitted more than once, gating undo on zero pending known losses, permanently disabling undo upon detecting network duplication of non-retransmitted segments on non-truncated active recovery windows, and concluding spurious recovery when all retransmitted segments are confirmed duplicate. SCTP duplicate TSNs and section 2 monitoring are outside this inventory."
+extraction = "manual"
+inventory = "duvet/rfc3708-additions.toml"
+
+[[rfc]]
+id = 4015
+document_status = "Standards Track"
+scope_kind = "selected-requirements"
+scope = "SELECTED: Eifel Response Algorithm section 3 Step 9 congestion control state reversal (cwnd = max(FlightSize + min(bytes_acked, IW), 1*MSS) with the zero-in-flight D-SACK special case keeping max(cwnd, min(prior_cwnd, IW)) when FlightSize == 0 and bytes_acked == 0, ssthresh = max(pipe_prev, prior_ssthresh, 2*MSS), and refraining from undo when ECN-Echo signals congestion) invoked after F-RTO (RFC 5682) or D-SACK (RFC 3708) confirms spurious recovery in ntcp::recovery and ntcp::connection. RFC 3522 Eifel detection, Step 10 RFC 2861 CWV interworking, and Step 11 RTO adaptation are outside this inventory."
+extraction = "manual"
+inventory = "duvet/rfc4015-additions.toml"
+
+[[rfc]]
+id = 8511
+document_status = "Experimental"
+scope_kind = "selected-requirements"
+scope = "SELECTED: Sender-side Alternative Backoff with ECN (ABE) multiplicative decrease in ntcp::recovery and ntcp::cubic: beta_ecn = 0.8 for Reno and beta_ecn = 0.85 for CUBIC on ECN-signalled congestion with 2*SMSS ssthresh floor, preserving beta_loss for inferred packet loss and overriding ABE back to beta_loss when packet loss occurs in the same recovery window. Deployment experiments and AQM router configuration are outside this inventory."
+extraction = "manual"
+inventory = "duvet/rfc8511-additions.toml"
+
+[[rfc]]
+id = 4987
+document_status = "Informational"
+scope_kind = "selected-requirements"
+scope = "SELECTED: Stateless SYN cookies (section 3.6) in ntcp::endpoint and ntcp::connection: cryptographic ISN cookie encoding with full 64-bit time-dependent replay-prevention counter, 3-bit MAC-authenticated MSS table index (8 values starting at 1 so selected_mss <= peer_mss), and 3-bit MAC-authenticated receive-window table index (8 values in SYN_COOKIE_WNDTAB, pinned via Connection::set_syn_cookie_window without receive_capacity inflation), Timestamp-option encoding of peer Window Scale, local receive Window Scale, SACK, and Classic ECN state, declining piggybacked SYN application data, client ISN verification on overflow supersede, and reconstructing TCB state on a verified third-leg ACK without prior half-open TCB allocation. Filtering, SYN caches, TCB recycling, and proxy mitigations (sections 3.1-3.5 and 3.7-3.8) are outside this inventory."
+extraction = "manual"
+inventory = "duvet/rfc4987-additions.toml"
+
+[[rfc]]
+id = 8961
+document_status = "Best Current Practice"
+scope_kind = "selected-requirements"
+scope = "SELECTED: Time-based loss detection requirements (section 4) in ntcp::recovery, ntcp::rack, and ntcp::connection: initial RTO of at least 1 second, multi-sample feedback-time (RTT) estimation updated at least once per RTT, Karn's prohibition on ambiguous retransmission samples, congestion control reduction upon RTO loss detection, and exponential RTO backoff with a maximum RTO of at least 60 seconds cleared on valid progress. Non-TCP protocols are outside this inventory."
+extraction = "manual"
+inventory = "duvet/rfc8961-additions.toml"

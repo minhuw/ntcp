@@ -1,0 +1,11 @@
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc8511#section-3"
+quote = "As permitted by RFC 8311, this document specifies a sender-side change to TCP where receipt of a packet with the ECN-Echo flag SHOULD trigger the TCP source to set the slow start threshold (ssthresh) to 0.8 times the FlightSize, with a lower bound of 2 * SMSS applied to the result (where SMSS stands for Sender Maximum Segment Size)). As in [RFC5681], the TCP sender also reduces the cwnd value to no more than the new ssthresh value."
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc8511#section-3.1"
+quote = "ABE does not change the value of beta_{loss} used by current TCP implementations."
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc8511#section-3.1"
+quote = "The results of these tests indicate that CUBIC connections benefit from beta_{ecn} of 0.85 (cf. beta_{loss} = 0.7), and NewReno connections see improvements with beta_{ecn} in the range 0.7 to 0.85 (cf. beta_{loss} = 0.5)."

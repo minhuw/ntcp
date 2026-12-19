@@ -2,7 +2,11 @@ import copy
 from collections import Counter, defaultdict
 import io
 import json
+import os
 import re
+import shutil
+import subprocess
+import sys
 from pathlib import Path
 import tempfile
 import unittest
@@ -16,14 +20,14 @@ from test_annotation_inventory import report_fixture, report_scopes
 # Exact selected clauses are a review contract: synchronously narrowing a ledger,
 # additions and source/test quotes cannot silently shrink the audited capability.
 CONTRACT = {
-    791: (19, 19, 0, "6cfb387fcecfc1b72f2f69343c5b6951b5d263d708162e2b5c66ab8f394f6265",
-          "823132a1638cd0fc39160740de5ecd34c696a65f03fbb863122ffffaaf961e8d"),
-    # Section 3.2.2's error restrictions, 3.2.2.1's unreachable codes and
-    # 3.2.2.6's Echo server joined with the Host ICMP output of ntcp-native.
-    1122: (23, 22, 0, "9f526e6bebc868324fedb90aebbcf6e5b15c53fd373ca5d5ce1c2cdcd264e04f",
-           "aa606a72931d36543f1cbfaa046998d342df70b7f1f7f90efdc219a1ab8439eb"),
-    6864: (4, 4, 0, "e00ff443857166e5b26deecfdc77a0a1c5ff17fc87a6a8c50b020ce7f4d516d9",
-           "586eabdc924e7104e828cf54cbeddfcdd85f11c2e2ac5e1cc48e5379eba9e772"),
+    791: (23, 23, 0, "6cfb387fcecfc1b72f2f69343c5b6951b5d263d708162e2b5c66ab8f394f6265",
+          "9809be48ffd9b1e7754ad54d2b4e59e21524ffa49ce7587998520551eec1ae51"),
+    # Section 3.2.2's error restrictions, 3.2.2.1's unreachable codes,
+    # 3.2.2.5's Parameter Problem origination/delivery and 3.2.2.6's Echo server.
+    1122: (25, 24, 0, "9f526e6bebc868324fedb90aebbcf6e5b15c53fd373ca5d5ce1c2cdcd264e04f",
+           "3030e84999b2601977503f372442df943a8e5c8f01ef19bae41f0222d097ea20"),
+    6864: (7, 7, 0, "e00ff443857166e5b26deecfdc77a0a1c5ff17fc87a6a8c50b020ce7f4d516d9",
+           "8749683e4e2f48d40169f0548bf25dac9186503ba9818e3e2513cdf752649524"),
 }
 
 
@@ -52,7 +56,7 @@ def ledger(n):
 class Ipv4Inventory(unittest.TestCase):
     def test_registration_scoped_status_and_exact_clause_contract(self):
         scopes = check_registration()
-        self.assertEqual(set(scopes), set(ORIGINAL_RFCS) | {6191, 6429, 791, 1122, 6864, 3542, 8200, 826, 6056})
+        self.assertTrue(set(ORIGINAL_RFCS) | {6191, 791, 1122, 6864, 3542, 8200, 826, 6056} <= set(scopes))
         for n, (total, covered, todos, text_hash, clauses_hash) in CONTRACT.items():
             with self.subTest(rfc=n):
                 document, scope = ledger(n), scopes[n]
@@ -120,7 +124,7 @@ class Ipv4Inventory(unittest.TestCase):
         rows = {r["id"]: r for r in ledger(6864)["paragraphs"]}
         self.assertEqual(rows["6864-atomic-definition"]["quote"],
                          "Atomic datagrams: (DF==1)&&(MF==0)&&(frag_offset==0)")
-        self.assertEqual(rows["6864-nonatomic-boundary"]["status"], "context")
+        self.assertEqual(rows["6864-nonatomic-boundary"]["status"], "covered")
         self.assertEqual(next(r for r in ledger(1122)["paragraphs"]
                               if r["id"] == "1122-ttl-receive")["status"], "covered")
         for id, status in (("1122-options-pass", "covered"), ("1122-timestamp-destination", "covered"),
@@ -143,6 +147,11 @@ class Ipv4Inventory(unittest.TestCase):
         self.assertEqual(value["evidence"], [
             "crates/adapters/ntcp-clock/src/lib.rs::pub fn sample(",
             "crates/adapters/ntcp-clock/src/tests.rs::fn actual_cadence_characterization()"])
+        pp_recv = next(r for r in ledger(1122)["paragraphs"] if r["id"] == "1122-parameter-problem-receive")
+        self.assertEqual(pp_recv["evidence"], [
+            "crates/stacks/ntcp-host/src/lib.rs::fn dispatch_icmp(",
+            "crates/adapters/ntcp-socket/src/runtime_icmp_tests.rs::fn packet_icmp_error_codes_notify_without_soft_abort_and_isolate_connections()"])
+        self.assertIn("EPROTO", pp_recv["reason"])
         # Native refuses outgoing IPv4 options, so it records but never originates.
         self.assertIn("native at receive, originating no IPv4 options", timebase["reason"])
         for id, initialized in (("791-record-capacity", "zero-initialized"),
@@ -161,6 +170,31 @@ class Ipv4Inventory(unittest.TestCase):
             row = next(r for n in (791, 1122) for r in ledger(n)["paragraphs"] if r["id"] == id)
             for gap in ("T15", "TODO", "caller responsibility"):
                 self.assertNotIn(gap, row["reason"])
+        copied = next(r for r in ledger(791)["paragraphs"] if r["id"] == "791-option-copied")
+        for fact in ("LSRR (131)", "SSRR (137)", "same-length", "differing recorded route entries"):
+            self.assertIn(fact, copied["reason"])
+        reassembly_key = next(r for r in ledger(791)["paragraphs"] if r["id"] == "791-reassembly-key")
+        self.assertNotIn("arrival context", reassembly_key["reason"])
+        self.assertIn("(source, destination, protocol, identification)", reassembly_key["reason"])
+        self.assertIn("only IPv6 link-local", reassembly_key["reason"])
+        dont_frag = next(r for r in ledger(791)["paragraphs"] if r["id"] == "791-dont-fragment")
+        for fact in ("owner-disabled IPv4 route", "clears_dont_fragment", "DiscoveryDisabled", "lease_df_clear"):
+            self.assertIn(fact, dont_frag["reason"])
+        honor_df = rows["6864-honor-df"]
+        for fact in ("IP_PMTUDISC_DONT", "Owner::df_cleared", "runtime_egress.rs",
+                     "runtime_managed_io_tests.rs", "not directly exercised by that test"):
+            self.assertIn(fact, honor_df["reason"])
+        self.assertNotIn("keeping DF=1 on PLPMTUD probes and verified by", honor_df["reason"])
+        egress_citations = [
+            a for a in audit.source_annotations((ROOT / "crates/adapters/ntcp-socket/src/runtime_egress.rs").read_text())
+            if audit.clause_key(a) == audit.clause_key(honor_df)
+            and a["kind"] == "CITATION"
+            and "pub(super) fn df_cleared(" in a["attached"]
+        ]
+        self.assertTrue(egress_citations, "6864-honor-df must cite Owner::df_cleared for IP_PMTUDISC_DONT")
+        rfc1071_specs = [row for kind, row in audit.toml_entries(ROOT / "duvet/rfc1071-additions.toml") if kind == "SPEC"]
+        grouping = next(r for r in rfc1071_specs if "even/odd assignment of bytes" in r["quote"])
+        self.assertEqual(grouping["target"], f"{PREFIX}1071#section-2")
 
     def test_all_partial_ipv4_source_and_test_copies_keep_canonical_reasons(self):
         rows = [row for n in (791, 1122) for row in ledger(n)["paragraphs"]]
@@ -250,6 +284,23 @@ class HistoricalPublication(unittest.TestCase):
         self.assertFalse(identity(b"RFC1122             Missing publication identity\n", 1122))
         with self.assertRaises(ValueError):
             audit.validate_legacy_metadata(791, raw.replace(b"RFC: 791", b"RFC: 1122"), metadata)
+        # Legacy Informational publications (e.g. RFC 1071) carry UNKNOWN pub_status + INFORMATIONAL status.
+        raw_info = b"Request for Comments: 1071\nSeptember 1988\n\nComputing the Internet Checksum\n"
+        meta_info = {"doc_id": "RFC1071", "source": "Legacy", "doi": "10.17487/RFC1071",
+                     "title": "Computing the Internet checksum", "pub_date": "September 1988",
+                     "pub_status": "UNKNOWN", "status": "INFORMATIONAL"}
+        self.assertEqual(audit.validate_legacy_metadata(1071, raw_info, meta_info), "Informational")
+        # Early unnumbered underlined RFCs (e.g. RFC 768) identify via "RFC NNN  " and number headings idempotently.
+        raw_768 = (b"RFC 768                                                        J. Postel\n"
+                   b"                                                          28 August 1980\n\n"
+                   b"Introduction\n------------\n\nUDP body.\n\nPostel [page 1]\n\f\n"
+                   b"28 Aug 1980\nRFC 768  User Datagram Protocol\nFields\n\nFields\n------\n\nLength is 8.\n")
+        self.assertTrue(identity(raw_768, 768))
+        prep_768 = prepare(raw_768)
+        self.assertEqual(prepare(prep_768), prep_768)
+        secs_768 = audit.official_sections(raw_768)
+        self.assertEqual({s for s in secs_768 if s.startswith("section-")}, {"section-1", "section-2"})
+        self.assertIn("Length is 8.", secs_768["section-2"])
 
     def test_book_furniture_and_heading_whitespace_preserve_substantive_text(self):
         raw = self.book()
@@ -282,6 +333,92 @@ class HistoricalPublication(unittest.TestCase):
         self.assertIn("3.3.4 below.", sections["section-1.1.1"])
         self.assertIn("802.3 frames are substantive.", sections["section-1.1.1"])
         self.assertNotIn("RFC1122", sections["section-1.1.1"])
+
+    def test_indented_gap_heading_prepares_rfc1071_section_2_without_touching_appendix(self):
+        raw = (b"Request for Comments: 1071\nSeptember 1988\n\n"
+               b"Status of This Memo\n\n   Informational.\n\n"
+               b"1.  Introduction\n\n   Outline text.\n\n"
+               b"     2.  Calculating the Checksum\n\n"
+               b"   (A)  Commutative and Associative\n\n"
+               b"        As long as the even/odd assignment of bytes is respected.\n\n"
+               b"3. Numerical Examples\n\n   Example text.\n\n"
+               b"4.  Implementation Examples\n\n   Code text.\n\n"
+               b"     2.      The Current TCP Checksum Function\n\n   IEN-45 text.\n")
+        prepared = prepare(raw)
+        self.assertEqual(prepare(prepared), prepared)
+        self.assertIn(b"\n2.  Calculating the Checksum\n", prepared)
+        self.assertIn(b"\n     2.      The Current TCP Checksum Function\n", prepared)
+        sections = audit.official_sections(raw)
+        self.assertIn("even/odd assignment of bytes", sections["section-2"])
+        self.assertNotIn("even/odd assignment of bytes", sections["section-1"])
+        self.assertIn("IEN-45 text.", sections["section-4"])
+
+    def test_rfc_report_refreshes_stale_unprepared_rfc1071_cache(self):
+        raw = (b"Request for Comments: 1071\nSeptember 1988\n\n"
+               b"Status of This Memo\n\n   Informational.\n\n"
+               b"1.  Introduction\n\n   Outline text.\n\n"
+               b"     2.  Calculating the Checksum\n\n"
+               b"   (A)  Commutative and Associative\n\n"
+               b"        As long as the even/odd assignment of bytes is respected.\n\n"
+               b"3. Numerical Examples\n\n   Example text.\n")
+        self.assertNotEqual(prepare(raw), raw)
+        for name in ("rfc-report.sh", "duvet.toml", "historical_rfc.py"):
+            shutil.copyfile(ROOT / "duvet" / name, self.root / "duvet" / name)
+        binaries = self.root / "store/0000-duvet-0.4.3/bin"
+        binaries.mkdir(parents=True)
+        duvet = binaries / "duvet"
+        duvet.write_text(f"#!{sys.executable}\nimport sys\nsys.exit(0)\n")
+        duvet.chmod(0o755)
+        texts = self.root / "store/rfc-texts"
+        texts.mkdir(parents=True)
+        (texts / "rfc1071.txt").write_bytes(raw)
+        (texts / "rfc1071.txt").chmod(0o444)
+        specs = self.root / "workbench/duvet/specifications/www.rfc-editor.org/rfc"
+        specs.mkdir(parents=True)
+        stale = specs / "rfc1071.txt"
+        stale.write_bytes(raw)
+        stale.chmod(0o444)
+        env = dict(os.environ, PATH=f"{binaries}:{os.environ['PATH']}", NTCP_RFC_TEXTS=str(texts))
+        result = subprocess.run(
+            ["sh", str(self.root / "duvet/rfc-report.sh"), "--generate-only", "--ci", "false"],
+            env=env, capture_output=True, text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(stale.read_bytes(), prepare(raw))
+        self.assertIn(b"\n2.  Calculating the Checksum\n", stale.read_bytes())
+
+    def test_generate_refreshes_readonly_stale_rfc1071_cache(self):
+        raw = (b"Request for Comments: 1071\nSeptember 1988\n\n"
+               b"Status of This Memo\n\n   Informational.\n\n"
+               b"1.  Introduction\n\n   Outline text.\n\n"
+               b"     2.  Calculating the Checksum\n\n"
+               b"   (A)  Commutative and Associative\n\n"
+               b"        As long as the even/odd assignment of bytes is respected.\n\n"
+               b"3. Numerical Examples\n\n   Example text.\n")
+        self.assertNotEqual(prepare(raw), raw)
+        current_raw = self.book()
+        specs = self.root / "workbench/duvet/specifications/www.rfc-editor.org/rfc"
+        specs.mkdir(parents=True)
+        stale = specs / "rfc1071.txt"
+        stale.write_bytes(raw)
+        stale.chmod(0o444)
+        unchanged = specs / "rfc791.txt"
+        unchanged.write_bytes(prepare(current_raw))
+        unchanged.chmod(0o444)
+        report_path = self.root / audit.REPORT
+
+        def runner(args, **kwargs):
+            self.assertEqual(stale.read_bytes(), prepare(raw))
+            self.assertEqual(unchanged.read_bytes(), prepare(current_raw))
+            report_path.parent.mkdir(parents=True, exist_ok=True)
+            report_path.write_text('{"refreshed": true}')
+            return subprocess.CompletedProcess(args, 0, b"", b"")
+
+        result = audit.generate(self.root, {1071: raw, 791: current_raw}, runner=runner)
+        self.assertEqual(result, {"refreshed": True})
+        self.assertEqual(stale.read_bytes(), prepare(raw))
+        self.assertIn(b"\n2.  Calculating the Checksum\n", stale.read_bytes())
+        self.assertEqual(unchanged.read_bytes(), prepare(current_raw))
 
     def test_historical_fetch_records_raw_text_and_metadata_provenance(self):
         raw, metadata = self.book(), self.metadata()

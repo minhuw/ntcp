@@ -1,0 +1,15 @@
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc768#section-3"
+quote = "Checksum is the 16-bit one's complement of the one's complement sum of a pseudo header of information from the IP header, the UDP header, and the data, padded with zero octets at the end (if necessary) to make a multiple of two octets."
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc768#section-3"
+quote = "If the computed checksum is zero, it is transmitted as all ones (the equivalent in one's complement arithmetic). An all zero transmitted checksum value means that the transmitter generated no checksum (for debugging or for higher level protocols that don't care)."
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc768#section-3"
+quote = "Length is the length in octets of this user datagram including this header and the data. (This means the minimum value of the length is eight.)"
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc768#section-7"
+quote = "This is protocol 17 (21 octal) when used in the Internet Protocol."

@@ -1,0 +1,13 @@
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc8200#section-4.2"
+reason = "Unicast-only host scope: ntcp_ip_common::ipv6::options decodes action 10 as OptionAction::Report and ntcp-host emits ICMPv6 Parameter Problem Code 2 pointing to the unrecognized Option Type for owned unicast IPv6 destinations, including over link-layer multicast frames (multicast_exception = true). However, ntcp-host intentionally rejects IPv6 multicast Destination Addresses (ff00::/8, except solicited-node Neighbor Solicitation) during destination ownership validation before extension header processing, so packets addressed to IPv6 multicast destinations do not receive Code 2 replies."
+quote = '''
+10 - discard the packet and, regardless of whether or not the packet's Destination Address was a multicast address, send an ICMP Parameter Problem, Code 2, message to the packet's Source Address, pointing to the unrecognized Option Type.
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc8200#section-4.5"
+reason = "First-fragment-last extension-header overflow exception: when an arriving IPv6 fragment exceeds 65,535 octets against the buffered first fragment's unfragmentable header length (or its own header length before fragment 0 arrives), Reassembly::admit returns Discard::Oversize and ReassemblyError::for_discard originates ICMPv6 Parameter Problem Code 0 pointing to fragment_header_offset + 2 (Fragment Offset), verified in crates/stacks/ntcp-host/src/tests/extensions.rs::extension_reassembly_and_fragment_errors. However, when a non-first fragment is already buffered within 65,535 octets and the first fragment (Fragment Offset 0) arrives last carrying unfragmentable extension headers whose combined length with the buffered extent exceeds 65,535 octets, Reassembly::add intentionally abandons the assembly as Discard::Contradiction and silently discards it without sending an ICMPv6 Parameter Problem (because the late first fragment's own Fragment Offset is 0)."
+quote = '''
+an ICMP Parameter Problem, Code 0, message should be sent to the source of the fragment, pointing to the Fragment Offset field of the fragment packet.
+'''

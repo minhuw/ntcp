@@ -58,6 +58,10 @@ impl Socket {
     pub(super) fn api_unspecified(&self) -> IpAddr {
         if self.domain == AF_INET6 { std::net::Ipv6Addr::UNSPECIFIED.into() } else { Ipv4Addr::UNSPECIFIED.into() }
     }
+    //= https://www.rfc-editor.org/rfc/rfc3493#section-3.7
+    //# The IPv4 address is encoded into the low-order 32 bits of the IPv6
+    //# address, and the high-order 96 bits hold the fixed prefix
+    //# 0:0:0:0:0:FFFF.
     pub(super) fn api_address(&self, addr: SocketAddr) -> SocketAddr {
         if self.domain == AF_INET6 && let SocketAddr::V4(v) = addr {
             return SocketAddr::new(v.ip().to_ipv6_mapped().into(), v.port());

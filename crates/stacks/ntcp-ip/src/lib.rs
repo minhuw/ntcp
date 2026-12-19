@@ -154,6 +154,8 @@ fn bounds(b: &[u8], fragments: bool, verify_sum: bool) -> Result<(usize, usize, 
 ///
 /// Validates structural bounds and header checksum first so corrupted,
 /// truncated, wrong-version, or length-invalid headers stay silent drops.
+//= https://www.rfc-editor.org/rfc/rfc1122#section-3.2.2.5
+//# A host SHOULD generate Parameter Problem messages.
 #[cold]
 #[inline(never)]
 pub fn parameter_problem_pointer(bytes: &[u8], source_routes_enabled: bool) -> Option<u8> {
@@ -283,6 +285,10 @@ impl Fragmenter {
 
     pub fn header_len(&self, offset: usize) -> usize { usize::from(if offset == 0 { self.first_len } else { self.later_len }) }
 
+    //= https://www.rfc-editor.org/rfc/rfc791#section-3.1
+    //# This field indicates where in the datagram this fragment belongs. The
+    //# fragment offset is measured in units of 8 octets (64 bits). The first
+    //# fragment has offset zero.
     pub fn fragment_len(&self, offset: usize, packet_limit: usize) -> Result<usize, Error> {
         let rem = usize::from(self.data_len).checked_sub(offset).filter(|n| *n != 0 && offset.is_multiple_of(8)).ok_or(Error::Invalid)?;
         let room = packet_limit.checked_sub(self.header_len(offset)).ok_or(Error::Length)?;

@@ -195,7 +195,7 @@ fn probe_and_shrink_output_policy_matrix() {
 #[test]
 //= https://www.rfc-editor.org/rfc/rfc5681#section-4.3
 //= type=test
-//= reason=Exact receiver-driven wire observations in half_flight_segment_output_observations: ten originals at SMSS1/13/128; NewReno emits one full-SMSS retry in each of the first two recovery RTTs; non-RACK/non-PRR SACK without duplex SACK output emits five full-SMSS retries. With an out-of-order duplex byte requiring a 12-byte outgoing SACK option, fixed path budget33/SMSS13 emits 53 one-byte retries in one poll burst before any retry RTT completes; budget148/SMSS128 emits nine packets (116-byte prefixes and 12-byte suffixes), while holes remain. RFC6675 section5(C) byte gating (cwnd-pipe>=SMSS) and actual-byte pipe increments prescribe these admissions but do not prove RFC5681 section4.3 literal half-flight packet count. Retain the concrete packetization/algorithm applicability gap: no compliant packet-count limiter is specified by the selected RFC6675 algorithm, and RFC8985 section9.3 does not waive congestion control. Do not infer a strict PRR defect: zero-entry credit and zero-window epoch cancellation are already fixed; historical initial-credit/uncounted-persist compatibility was removed. General small-flight/lost-copy multi-RTT packet-count proof remains unestablished.
+//= reason=Exact receiver-driven wire observations in half_flight_segment_output_observations: ten originals at SMSS 1/13/128; NewReno emits one full-SMSS retry in each of the first two recovery RTTs; standard non-RACK/non-PRR SACK without duplex SACK output emits five full-SMSS retries; for this tested tiny-SMSS SACK sequence, packet-unit PRR (RFC 9937, prr=true with RACK off or on) emits 3 packets on entry SACK and 5 <= 10/2 same-RTT transmissions even under SMSS 13 1-byte and SMSS 128 sub-SMSS duplex retries. PRR's general RFC 9937 pacing/recovery schedule (including multi-ACK recovery fixtures like rfc9937_safe_ack_pacing_and_cubic_lost_retransmission emitting 7 segments within 4,000 ticks of a 100,000-tick RTT after 10 original segments enter recovery) follows RFC 9937 rather than a universal RFC 5681 section 4.3 packet-count ceiling. In legacy non-RACK/non-PRR RFC 6675 byte-gated recovery with an out-of-order duplex byte requiring a 12-byte outgoing SACK option, fixed path budget 33/SMSS 13 emits 53 one-byte retries in one poll burst and budget 148/SMSS 128 emits 9 packets; no non-standard packet-count override is added to RFC 6675 (tracked as an exception in duvet/rfc5681-todos.toml).
 //# Second, until all lost segments in the window of data in question are repaired, the number of segments transmitted in each RTT MUST be no more than half the number of outstanding segments when the loss was detected.
 fn half_flight_segment_output_observations() {
     for mss in [1u16, 13, 128] {
@@ -212,6 +212,31 @@ fn half_flight_segment_output_observations() {
             else if duplex && mss == 128 { assert_eq!((sack, a.sack_recovery.unwrap().pipe), (vec![(0, 116), (116, 12), (128, 116), (244, 12), (256, 116), (372, 12), (384, 116), (500, 12), (512, 116)], 628)); }
             else { assert_eq!((sack, a.sack_recovery.unwrap().pipe), ((0..5).map(|i| (i * mss as u32, mss as usize)).collect(), 5 * mss as u32)); }
             assert!(a.sack_recovery.is_some());
+
+            // Packet-unit PRR (RFC 9937) on the exact same tiny-SMSS SACK scenario (both RACK off and RACK on).
+            for rack in [false, true] {
+                let (mut a, _) = pair(ConnectionConfig { sack: true, prr: true, rack, initial_window: InitialWindow::Iw10, send_ip_payload_limit: (20 + mss).max(32), ..config(4096, mss) }, 100);
+                let (base, next) = (a.snd_una, a.receive.next()); a.write(&vec![1; 10 * mss as usize]).unwrap(); assert_eq!(outputs(&mut a, 100_000, base).len(), 10);
+                inject_sack(&mut a, 200_000, if duplex { next.wrapping_add(2) } else { next }, base, ACK, 4096, if duplex { b"x" } else { b"" }, &[(base.wrapping_add(7 * mss as u32).0, base.wrapping_add(10 * mss as u32).0)]);
+                let entry_prr = outputs(&mut a, 200_000, base);
+                if duplex && mss == 13 { assert_eq!(entry_prr, vec![(0, 1), (1, 1), (2, 1)]); }
+                else if duplex && mss == 128 { assert_eq!(entry_prr, vec![(0, 116), (116, 12), (128, 116)]); }
+                else { assert_eq!(entry_prr, (0..3).map(|i| (i * mss as u32, mss as usize)).collect::<Vec<_>>()); }
+                assert_eq!((a.prr.unwrap().counters(), a.prr.unwrap().credit()), ((10, 3, 3), 0));
+
+                // Second SACK in the same recovery RTT: original segments [5..7) arrive (+2 delivered, total 5).
+                inject_sack(&mut a, 200_100, next, base, ACK, 4096, b"", &[(base.wrapping_add(5 * mss as u32).0, base.wrapping_add(10 * mss as u32).0)]);
+                let mid_prr = outputs(&mut a, 200_100, base);
+                assert_eq!((mid_prr.len(), entry_prr.len() + mid_prr.len(), a.prr_in_flight(), a.prr.unwrap().counters(), a.prr.unwrap().credit()), (2, 5, 5, (10, 5, 5), 0));
+                if duplex && mss > 1 {
+                    // Original segments [3..5) were never retransmitted; delivering them in the same RTT
+                    // still sees prr_in_flight() == ssthresh (5), so PRR grants 0 credit and emits 0 packets,
+                    // keeping total RTT transmissions strictly at 5 <= 10/2 even under sub-SMSS fragmentation.
+                    inject_sack(&mut a, 200_200, next, base, ACK, 4096, b"", &[(base.wrapping_add(3 * mss as u32).0, base.wrapping_add(10 * mss as u32).0)]);
+                    assert_eq!((outputs(&mut a, 200_200, base), a.prr.unwrap().counters(), a.prr.unwrap().credit()), (vec![], (10, 7, 5), 0));
+                }
+                assert!(a.sack_recovery.is_some());
+            }
         }
     }
 }

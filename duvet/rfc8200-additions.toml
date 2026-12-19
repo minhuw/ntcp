@@ -33,3 +33,51 @@ quote = "Destination Address 128-bit address of the intended recipient of the pa
 [[spec]]
 target = "https://www.rfc-editor.org/rfc/rfc8200#section-4.7"
 quote = "The value 59 in the Next Header field of an IPv6 header or any extension header indicates that there is nothing following that header. If the Payload Length field of the IPv6 header indicates the presence of octets past the end of a header whose Next Header field contains 59, those octets must be ignored and passed on unchanged if the packet is forwarded."
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc8200#section-4"
+quote = "The Hop-by-Hop Options header, when present, must immediately follow the IPv6 header. Its presence is indicated by the value zero in the Next Header field of the IPv6 header."
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc8200#section-4"
+quote = "If, as a result of processing a header, the destination node is required to proceed to the next header but the Next Header value in the current header is unrecognized by the node, it should discard the packet and send an ICMP Parameter Problem message to the source of the packet, with an ICMP Code value of 1 (\"unrecognized Next Header type encountered\") and the ICMP Pointer field containing the offset of the unrecognized value within the original packet."
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc8200#section-4.2"
+quote = "The Option Type identifiers are internally encoded such that their highest-order 2 bits specify the action that must be taken if the processing IPv6 node does not recognize the Option Type: 00 - skip over this option and continue processing the header. 01 - discard the packet."
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc8200#section-4.2"
+quote = "10 - discard the packet and, regardless of whether or not the packet's Destination Address was a multicast address, send an ICMP Parameter Problem, Code 2, message to the packet's Source Address, pointing to the unrecognized Option Type."
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc8200#section-4.2"
+quote = "11 - discard the packet and, only if the packet's Destination Address was not a multicast address, send an ICMP Parameter Problem, Code 2, message to the packet's Source Address, pointing to the unrecognized Option Type."
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc8200#section-4.4"
+quote = "If Segments Left is zero, the node must ignore the Routing header and proceed to process the next header in the packet, whose type is identified by the Next Header field in the Routing header. If Segments Left is non-zero, the node must discard the packet and send an ICMP Parameter Problem, Code 0, message to the packet's Source Address, pointing to the unrecognized Routing Type."
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc8200#section-4.5"
+quote = "The Fragment header is used by an IPv6 source to send a packet larger than would fit in the path MTU to its destination."
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc8200#section-4.5"
+quote = "If insufficient fragments are received to complete reassembly of a packet within 60 seconds of the reception of the first-arriving fragment of that packet, reassembly of that packet must be abandoned and all the fragments that have been received for that packet must be discarded. If the first fragment (i.e., the one with a Fragment Offset of zero) has been received, an ICMP Time Exceeded -- Fragment Reassembly Time Exceeded message should be sent to the source of that fragment."
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc8200#section-4.5"
+quote = "If the length of a fragment, as derived from the fragment packet's Payload Length field, is not a multiple of 8 octets and the M flag of that fragment is 1, then that fragment must be discarded and an ICMP Parameter Problem, Code 0, message should be sent to the source of the fragment, pointing to the Payload Length field of the fragment packet."
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc8200#section-4.5"
+quote = "If the length and offset of a fragment are such that the Payload Length of the packet reassembled from that fragment would exceed 65,535 octets, then that fragment must be discarded"
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc8200#section-4.5"
+quote = "an ICMP Parameter Problem, Code 0, message should be sent to the source of the fragment, pointing to the Fragment Offset field of the fragment packet."
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc8200#section-4.5"
+quote = "If any of the fragments being reassembled overlap with any other fragments being reassembled for the same packet, reassembly of that packet must be abandoned and all the fragments that have been received for that packet must be discarded, and no ICMP error messages should be sent."

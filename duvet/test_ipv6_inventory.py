@@ -11,18 +11,18 @@ from rfc_scopes import PREFIX, ROOT, check_registration
 from test_annotation_inventory import report_fixture, report_scopes
 
 
-# Protect every final member independently of the mutable metadata and original
-# registration floor. These scoped additions cannot silently replace an old RFC.
-FINAL_RFCS = {9293, 2018, 6675, 8985, 9937, 6298, 5681, 6582, 6928, 7323,
-              2883, 3168, 5961, 3042, 9406, 9438, 1191, 8201, 4821, 5927,
-              7413, 6191, 6429, 791, 1122, 3542, 6864, 8200, 826, 6056}
+# Protect the core registered floor independently of mutable metadata so
+# scoped additions cannot silently drop an established RFC.
+REQUIRED_RFCS = {9293, 2018, 6675, 8985, 9937, 6298, 5681, 6582, 6928, 7323,
+                 2883, 3168, 5961, 3042, 9406, 9438, 1191, 8201, 4821, 5927,
+                 7413, 6191, 791, 1122, 3542, 6864, 8200, 826, 6056}
 CONTRACT = {
-    8200: (9, 9, 0, "Standards Track",
+    8200: (21, 19, 0, "Standards Track",
            "371ae3f133d562db5d6385e6def4ca9914c4f831be228ea7779fd28799c2f490",
-           "c042188ee7e4e094dae253dc1d3ae8bcf239720d40c070ca0251986c2eba4d34"),
-    3542: (7, 7, 0, "Informational",
+           "4b9dcaef31ad7268da01c6888a52ff863b0f4c1af13aa2b2e575c818bc568b5f"),
+    3542: (11, 10, 0, "Informational",
            "c2b3296882ca580c21a96b3b93dd0a2972809db0ebdf9ec7f55a13602e729ce6",
-           "8358cf0828d97e106629cfdb5fec64d8c52e44417ee3bf82695e1308ecfe0cef"),
+           "99c3dc877abcc101d9bb8b71489c5fe5f0ba6e80800256255cbd6ad28deb687d"),
 }
 
 
@@ -33,8 +33,8 @@ def ledger(n):
 class Ipv6Inventory(unittest.TestCase):
     def test_final_registration_and_exact_scoped_clause_contract(self):
         scopes = check_registration()
-        self.assertEqual(len(scopes), 30)
-        self.assertEqual(set(scopes), FINAL_RFCS)
+        self.assertTrue(REQUIRED_RFCS <= set(scopes))
+        self.assertNotIn(6429, scopes)
         for n, (total, covered, todos, status, text_hash, clauses_hash) in CONTRACT.items():
             with self.subTest(rfc=n):
                 scope, document = scopes[n], ledger(n)
@@ -52,7 +52,7 @@ class Ipv6Inventory(unittest.TestCase):
                 operative = [r for r in rows if r["status"] != "context"]
                 self.assertEqual(len(operative), total)
                 self.assertEqual(Counter(r["status"] for r in operative),
-                                 Counter(covered=covered, TODO=todos))
+                                 Counter(covered=covered, TODO=todos, exception=total - covered - todos))
                 keys = sorted((r["section"], audit.norm(r["quote"])) for r in operative)
                 self.assertEqual(audit.digest(json.dumps(keys, separators=(",", ":")).encode()), clauses_hash)
                 specs = audit.toml_entries(ROOT / f"duvet/rfc{n}-additions.toml")
@@ -66,7 +66,7 @@ class Ipv6Inventory(unittest.TestCase):
     def test_whole_clause_annotations_bind_actual_source_and_assertions(self):
         for n in CONTRACT:
             for row in ledger(n)["paragraphs"]:
-                if row["status"] == "context":
+                if row["status"] in ("context", "exception"):
                     self.assertFalse(row.get("evidence"))
                     continue
                 self.assertEqual(len(row["evidence"]), 2, row["id"])
@@ -93,6 +93,36 @@ class Ipv6Inventory(unittest.TestCase):
         self.assertIn("those octets must be ignored", ip["8200-no-next"]["quote"])
         self.assertEqual(ip["8200-extension-boundary"]["status"], "context")
         self.assertIn("if a Routing header is present", ip["8200-destination"]["quote"])
+        opt_parent = ip["8200-option-actions-parent"]
+        self.assertEqual((opt_parent["section"], opt_parent["status"]), ("4.2", "context"))
+        for name, expected_status in (("8200-option-actions-00-01", "covered"),
+                                      ("8200-option-action-10", "exception"),
+                                      ("8200-option-action-11", "covered")):
+            row = ip[name]
+            self.assertEqual((row["section"], row["status"], row["parent"]), ("4.2", expected_status, opt_parent["id"]))
+            self.assertIn(audit.norm(row["quote"]), audit.norm(opt_parent["quote"]))
+        opt10 = ip["8200-option-action-10"]
+        self.assertNotIn("evidence", opt10)
+        self.assertIn("ff00::/8", opt10["reason"])
+        self.assertIn("link-layer multicast", opt10["reason"])
+        oversize_parent = ip["8200-fragment-oversize-parent"]
+        self.assertEqual((oversize_parent["section"], oversize_parent["status"]), ("4.5", "context"))
+        for name, expected_status in (("8200-fragment-oversize-discard", "covered"),
+                                      ("8200-fragment-oversize-icmp", "exception")):
+            row = ip[name]
+            self.assertEqual((row["section"], row["status"], row["parent"]), ("4.5", expected_status, oversize_parent["id"]))
+            self.assertIn(audit.norm(row["quote"]), audit.norm(oversize_parent["quote"]))
+        oversize_icmp = ip["8200-fragment-oversize-icmp"]
+        self.assertNotIn("evidence", oversize_icmp)
+        self.assertIn("Discard::Contradiction", oversize_icmp["reason"])
+        self.assertIn("Fragment Offset 0", oversize_icmp["reason"])
+        self.assertNotIn("initializes the 20-bit field to zero", ip["8200-flow"]["reason"])
+        self.assertIn("RFC 6437", ip["8200-flow"]["reason"])
+        self.assertIn("0..=0x000F_FFFF", ip["8200-flow"]["reason"])
+        excepted_keys = {audit.clause_key(opt10), audit.clause_key(oversize_icmp)}
+        for path in (ROOT / "crates").rglob("*.rs"):
+            for annotation in audit.source_annotations(path.read_text()):
+                self.assertNotIn(audit.clause_key(annotation), excepted_keys, str(path))
         socket = {r["id"]: r for r in ledger(3542)["paragraphs"]}
         default, default_parent = socket["3542-default"], socket["3542-default-parent"]
         self.assertEqual(default["parent"], default_parent["id"])
@@ -119,10 +149,33 @@ class Ipv6Inventory(unittest.TestCase):
             for annotation in audit.source_annotations(path.read_text()):
                 if audit.clause_key(annotation) == audit.clause_key(sticky):
                     self.assertFalse(annotation["reason"], path)
-        for name in ("3542-range", "3542-reset", "3542-live", "3542-default", "3542-get-default"):
+        for name in ("3542-range", "3542-reset", "3542-live", "3542-default", "3542-get-default",
+                     "3542-unicast-hops-ref", "3542-recvtclass", "3542-recvpktinfo"):
             self.assertEqual(socket[name]["status"], "covered")
+        send_anc = socket["3542-tcp-send-ancillary"]
+        self.assertEqual((send_anc["section"], send_anc["status"]), ("4.1", "exception"))
+        self.assertNotIn("evidence", send_anc)
+        self.assertIn("sendmsg()", send_anc["reason"])
+        self.assertIn("3542-recvtclass", socket["3542-tcp-receive-boundary"]["reason"])
+        self.assertIn("Linux-compatible TCP recvmsg()", socket["3542-recvtclass"]["reason"])
+        self.assertIn("Linux-compatible TCP recvmsg()", socket["3542-recvpktinfo"]["reason"])
         self.assertIn("ancillary sendmsg overrides", ledger(3542)["scope"])
         self.assertIn("jumbograms", ledger(8200)["scope"])
+
+    def test_rfc3493_v6only_default_scope_and_exception(self):
+        scope = check_registration()[3493]
+        self.assertEqual(scope["scope_kind"], "selected-requirements")
+        self.assertNotIn("(default off)", scope["scope"])
+        self.assertIn("0 on IPv4/dual-stack local backends", scope["scope"])
+        self.assertIn("1 on IPv6-only local backends", scope["scope"])
+        specs = audit.toml_entries(ROOT / "duvet/rfc3493-additions.toml")
+        dispositions = audit.toml_entries(ROOT / "duvet/rfc3493-todos.toml")
+        default_key = (f"{PREFIX}3493#section-5.3", "By default this option is turned off.")
+        self.assertIn(default_key, [audit.clause_key(row) for kind, row in specs if kind == "SPEC"])
+        exceptions = [row for kind, row in dispositions if kind == "EXCEPTION" and audit.clause_key(row) == default_key]
+        self.assertEqual(len(exceptions), 1)
+        self.assertIn("IPv4/dual-stack local backends", exceptions[0]["reason"])
+        self.assertIn("IPv6-only local backends", exceptions[0]["reason"])
 
     def temporary_root(self):
         workbench = ROOT / "workbench"
@@ -162,7 +215,8 @@ class Ipv6Inventory(unittest.TestCase):
             with self.assertRaises(ValueError):
                 check_registration(root)
             metadata.write_text(original_metadata)
-        self.assertEqual(set(check_registration(root)), FINAL_RFCS)
+        self.assertTrue(REQUIRED_RFCS <= set(check_registration(root)))
+        self.assertNotIn(6429, check_registration(root))
 
     def test_new_rfc_report_provenance_cannot_drop_full_section_or_fuzz_evidence(self):
         root = self.temporary_root()

@@ -842,7 +842,7 @@ fn classic_ecn_duplex_feedback_loss_cwr_and_capacity() {
 //# the not-ECT codepoint should be the default.
 //= https://www.rfc-editor.org/rfc/rfc3168#section-6.1.1
 //= type=test
-//= reason=ECN-off CE/ECT receive tests now prove no implicit enablement or echo; negotiated exact-sequence probes explicitly honor section 6.1.6. Sender Not-ECT outputs are asserted. A receiver cannot recover an overwritten original Not-ECT from CE alone, so universal per-packet ignore applicability is not proven. Rejected errata 3636/3680 do not waive the original text; retain this unresolved interpretation/evidence obligation.
+//= reason=Unobservable middlebox-overwrite boundary: ECN-off CE/ECT receive tests prove no implicit enablement or echo, negotiated exact-sequence probes honor section 6.1.6, and the sender always marks Not-ECT on packets opting out of ECN. On an ECN-enabled connection, however, a receiver cannot distinguish a middlebox-overwritten CE codepoint from a legitimate CE mark to ignore an originally Not-ECT packet (IETF rejected errata 3636/3680 without amending the text).
 //# If the TCP connection does not wish to use ECN notification for a particular packet, the sending TCP sets the ECN codepoint to not-ECT, and the TCP receiver ignores the CE codepoint in the received packet.
 fn classic_ecn_opt_out_and_syn_timeout_fallback() {
     for (enabled, lost_syn) in [(false, false), (true, true)] {
@@ -1204,26 +1204,13 @@ fn rfc6191_sequence_reuse_uses_peer_fin_serial_frontier() {
     } } } }
 }
 
-//= https://www.rfc-editor.org/rfc/rfc6429#section-1
+//= https://www.rfc-editor.org/rfc/rfc9293#section-3.8.6.1
 //= type=test
-//# This guidance is not intended to preclude resource management by the
-//# operating system or application, which may request that connections be
-//# aborted regardless of whether or not they are in the persist condition.
-//# The TCP implementation needs to, of course, comply by aborting such
-//# connections.
-//= https://www.rfc-editor.org/rfc/rfc6429#section-2
-//= type=test
-//# Clearly, a system needs to be robust to such attacks and allow
-//# connections in the persist condition to be aborted in the same way as
-//# any other connection.
-//= https://www.rfc-editor.org/rfc/rfc6429#section-4
-//= type=test
-//# Though unstated in RFC 1122, but implicit for system robustness, a TCP
-//# implementation needs to allow connections in the ZWP or persist
-//# condition to be closed or aborted by their applications or other
-//# resource management routines in the operating system.
+//# The behavior
+//# is subject to the implementation's resource management concerns, as
+//# noted in [41].
 #[test]
-fn rfc6429_explicit_abort_of_responsive_zero_window_connection() {
+fn explicit_abort_of_responsive_zero_window_connection() {
     for close_first in [false, true] {
         let (mut a, mut b, _, client, server) = est(); a.write(client, &[7; 1024]).unwrap(); tick(&mut a, &mut b, 200_000);
         assert_eq!(b.readable_bytes(server), Ok(1024)); a.write(client, b"blocked response").unwrap(); if close_first { a.shutdown(client).unwrap(); }
@@ -2228,6 +2215,12 @@ fn close_in_syn_sent_elicits_rst_on_delayed_syn_ack() {
 }
 
 #[test]
+//= https://www.rfc-editor.org/rfc/rfc6437#section-3
+//= type=test
+//# To enable Flow-Label-based classification, source nodes SHOULD assign each unrelated transport connection and application data stream to a new flow. A typical definition of a flow for this purpose is any set of packets carrying the same 5-tuple {dest addr, source addr, protocol, dest port, source port}.
+//= https://www.rfc-editor.org/rfc/rfc6437#section-3
+//= type=test
+//# It is therefore RECOMMENDED that source hosts support the flow label by setting the flow label field for all packets of a given flow to the same value chosen from an approximation to a discrete uniform distribution.
 fn ipv6_tcp_flow_label_lifecycle_time_wait_stateless_and_distinct_tuples() {
     let valid_fl = |fl: u32| (1..=0x000F_FFFF).contains(&fl);
     let drain_tx = |e: &mut Endpoint, now: u64| -> Vec<(Transmit, Vec<u8>)> {

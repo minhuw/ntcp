@@ -168,6 +168,10 @@ fn paired_handshake_failure_completion_matrix() {
     }
 }
 
+//= https://www.rfc-editor.org/rfc/rfc1122#section-3.2.2.5
+//= type=test
+//# An incoming Parameter Problem message MUST be passed to the transport
+//# layer, and it MAY be reported to the user.
 #[test]
 fn paired_handshake_soft_feedback_keeps_completion_and_stream_live() {
     for v6 in [false, true] {

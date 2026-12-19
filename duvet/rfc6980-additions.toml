@@ -1,0 +1,7 @@
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc6980#section-5"
+quote = "Nodes MUST NOT employ IPv6 fragmentation for sending any of the following Neighbor Discovery and SEcure Neighbor Discovery messages: o Neighbor Solicitation o Neighbor Advertisement o Router Solicitation o Router Advertisement o Redirect o Certification Path Solicitation"
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc6980#section-5"
+quote = "Nodes MUST silently ignore the following Neighbor Discovery and SEcure Neighbor Discovery messages if the packets carrying them include an IPv6 Fragmentation Header: o Neighbor Solicitation o Neighbor Advertisement o Router Solicitation o Router Advertisement o Redirect o Certification Path Solicitation"

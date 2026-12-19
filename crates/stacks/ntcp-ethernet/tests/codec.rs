@@ -29,6 +29,26 @@ fn wrap(et: u16, payload: &[u8]) -> Vec<u8> {
     f
 }
 
+//= https://www.rfc-editor.org/rfc/rfc894#name-status-of-this-memo
+//= type=test
+//# IP datagrams are transmitted in standard Ethernet frames. The type field of
+//# the Ethernet frame must contain the value hexadecimal 0800. The data field
+//# contains the IP header followed immediately by the IP data.
+//= https://www.rfc-editor.org/rfc/rfc894#name-status-of-this-memo
+//= type=test
+//# The minimum length of the data field of a packet sent over an Ethernet is
+//# 46 octets. If necessary, the data field should be padded (with octets of
+//# zero) to meet the Ethernet minimum frame size. This padding is not part of
+//# the IP packet and is not included in the total length field of the IP
+//# header.
+//= https://www.rfc-editor.org/rfc/rfc2464#section-3
+//= type=test
+//# IPv6 packets are transmitted in standard Ethernet frames. The Ethernet
+//# header contains the Destination and Source Ethernet addresses and the
+//# Ethernet type code, which must contain the value 86DD hexadecimal. The data
+//# field contains the IPv6 header followed immediately by the payload, and
+//# possibly padding octets to meet the minimum frame size for the Ethernet
+//# link.
 #[test]
 fn ethernet_padding_bounds_types_and_disabled_families() {
     for v6 in families() {
@@ -92,6 +112,17 @@ fn ethernet_padding_bounds_types_and_disabled_families() {
     }
 }
 
+//= https://www.rfc-editor.org/rfc/rfc2464#section-7
+//= type=test
+//# An IPv6 packet with a multicast destination address DST, consisting of the
+//# sixteen octets DST[1] through DST[16], is transmitted to the Ethernet
+//# multicast address whose first two octets are the value 3333 hexadecimal and
+//# whose last four octets are the last four octets of DST.
+//= https://www.rfc-editor.org/rfc/rfc4291#section-2.7.1
+//= type=test
+//# A Solicited-Node multicast address is formed by taking the low-order 24
+//# bits of an address (unicast or anycast) and appending those bits to the
+//# prefix FF02:0:0:0:0:1:FF00::/104
 #[test]
 fn ethernet_fragment_multicast_and_arp_frames() {
     for v6 in families() {

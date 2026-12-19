@@ -578,8 +578,8 @@
       "id": "8201-061",
       "section": "5.2",
       "quote": "The node then uses the value in the MTU field in the Packet Too Big message as a tentative PMTU value or the IPv6 minimum link MTU if that is larger, and compares the tentative PMTU to the existing PMTU. If the tentative PMTU is less than the existing PMTU estimate, the tentative PMTU replaces the existing PMTU as the PMTU value for the path.",
-      "status": "TODO",
-      "reason": "Literal section5.2 prose suggests clamping a sub1280 report, but section4 explicitly requires discarding it; the implementation follows section4 (8201-034). Legal decreasing values are applied. Retain this textual inconsistency explicitly rather than claim the complete clamping algorithm or invent a missing cache requirement.",
+      "status": "exception",
+      "reason": "Internal RFC 8201 contradiction: section 5.2 prose suggests clamping a sub-1280 Packet Too Big MTU to 1280, whereas section 4 (8201-034, covered) explicitly requires discarding any PTB reporting an MTU below the 1280-octet IPv6 minimum link MTU. The implementation follows section 4 by discarding sub-1280 PTBs; legal lowering values >= 1280 at or above proven delivery apply immediately, while a valid lowering report below proven delivery is deferred per RFC 5927 section 7.2 until the quoted data times out and may be cancelled/dropped by cumulative ACK progress advancing past the quoted data.",
       "target": "https://www.rfc-editor.org/rfc/rfc8201#section-5.2"
     },
     {
@@ -740,13 +740,9 @@
       "id": "8201-076",
       "section": "5.4",
       "quote": "A loss caused by a PMTU probe indicated by the reception of a Packet Too Big message must not be considered as a congestion notification, and hence the congestion window may not change.",
-      "status": "TODO",
-      "reason": "Implemented operative behavior: a PTB indicating a lost PMTU probe is not a congestion notification. Probe attribution invalidates the probe size for Unchanged, Deferred, Decreased and older-incarnation reports alike while finite isolated-probe proof survives, a congestion-loss response is suppressed only after receiver delivery and recovery exit, and neither the PTB nor its exact-range repair reduces cwnd or ssthresh, enters or extends recovery or starts PRR. Accepted lower PMTU still calls refresh_path_mss and Congestion::set_mss, rescaling the byte congestion window when MSS decreases; the dual-family receiver matrix asserts that ratio. Remaining (T23, AC-27): only the standards decision whether that RFC 5681/RFC 4821 MSS-decrease rescaling conflicts with \"the congestion window may not change\"; required MSS rescaling is preserved.",
-      "target": "https://www.rfc-editor.org/rfc/rfc8201#section-5.4",
-      "evidence": [
-        "crates/stacks/ntcp/src/connection.rs::    fn refresh_path_mss(",
-        "crates/stacks/ntcp/src/pmtud_isolated_cc_tests.rs::fn isolated_probe_cc_real_receiver_recovery_matrix()"
-      ]
+      "status": "exception",
+      "reason": "Implemented non-congestion behavior with deliberate segment-count cwnd scaling: a Packet Too Big indicating a lost PMTU probe invalidates the probe size without triggering a congestion response, entering recovery, or starting PRR. When an accepted lower PMTU reduces SMSS, Congestion::set_mss rescales the byte-represented congestion window proportionally to the new MSS (per RFC 5681/RFC 4821 segment-count invariance), and under CUBIC also scales finite ssthresh proportionally on MSS decrease, rather than leaving the larger pre-decrease byte counts unchanged.",
+      "target": "https://www.rfc-editor.org/rfc/rfc8201#section-5.4"
     },
     {
       "id": "8201-077",

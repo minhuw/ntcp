@@ -1,0 +1,7 @@
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc5227#section-2.1.1"
+quote = "An ARP Request constructed this way, with an all-zero 'sender IP address', is referred to as an 'ARP Probe'."
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc5227#section-2.4"
+quote = "At any time, if a host receives an ARP packet (Request *or* Reply) where the 'sender IP address' is (one of) the host's own IP address(es) configured on that interface, but the 'sender hardware address' does not match any of the host's own interface addresses, then this is a conflicting ARP packet, indicating some other host also thinks it is validly using this address."

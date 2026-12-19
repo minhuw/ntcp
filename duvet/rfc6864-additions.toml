@@ -13,3 +13,15 @@ quote = "Originating sources MAY set the IPv4 ID field of atomic datagrams to an
 [[spec]]
 target = "https://www.rfc-editor.org/rfc/rfc6864#section-4.1"
 quote = "All devices that examine IPv4 headers MUST ignore the IPv4 ID field of atomic datagrams."
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc6864#section-4.3"
+quote = "Sources emitting non-atomic datagrams MUST NOT repeat IPv4 ID values within one MDL for a given source address/destination address/protocol tuple."
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc6864#section-4.2"
+quote = "The IPv4 ID of non-atomic datagrams MUST NOT be reused when sending a copy of an earlier non-atomic datagram."
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc6864#section-4.3"
+quote = "IPv4 datagrams whose DF=1 MUST NOT be fragmented."

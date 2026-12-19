@@ -100,6 +100,13 @@ fn ipv6_conn(id: u64) -> (Side, ConnectionId, Vec<u8>) {
 //= type=test
 //= reason=T7 PathService invalidates bound paths on route/source/link changes, including shadowing routes, route removal and a source address or egress link that moves to or leaves another interface (ntcp-path tests/lifecycle.rs every_route_mutation_reconsiders_pinned_paths_including_live_shadowed_routes, source_ownership_and_link_deletion_only_revoke_lost_authority, egress_link_removal_and_recreation_never_reuses_a_bound_path). T8 Host rebinds actual native/TUN TCP owners, and T10 Host::service_changes notifies every TCP binding and Host UDP flow of the replacement on the next service pass (a failed rebind stays dirty with bounded backpressure, then converges once the bad route is deleted: failed_client_stays_dirty_while_others_are_served) while the submission barrier refuses held packets the current path no longer carries (dual-family Host and native reservation-race tests). T9 correlation never lets a stale or invalidated path incarnation change an estimate. T18 receives IPv4 and ICMPv6 Redirects, validated against the destination's current first hop, the arrival link and the quoted traffic (the live connection its addresses and ports name, for an IPv4 Redirect only with the quoted sequence in that connection's send window as Linux checks it, or an exact committed submission of a stateless reply or datagram), as bounded overrides beneath the selected administrative route (PathService::redirect); installing or replacing one and each event that ends one (route replacement or removal, link removal, neighbor unreachability, loss of the IPv6 Router flag, eviction) invalidates the affected paths, and Host::service_changes then notifies their TCP and UDP clients (ntcp-path tests/redirect.rs, ntcp-host src/tests/redirect.rs). Namespace evidence (T19, integration/rfc_host redirect cases, IPv4 and IPv6): after a Linux router R1's route to the destination moves to R2 on the shared link, R1's kernel answers the native runtime's next captured submission with a Redirect (its OutRedirects or Icmp6OutRedirects counter rising by the Redirects captured) naming R2 and quoting that submission; the native runtime accepts it, both established TCP flows and a later connection then leave with R2's Ethernet address, ntcp-pathctl shows the replacement path identity, next hop and client membership, a destination outside the Redirect keeps R1, and every stream completes with exact hashes.
 //# PMTU estimates may disappear from the routing table if the per-host routes are removed; this can happen in response to an ICMP Redirect message, or because certain routing-table daemons delete old routes after several minutes. Also, on a multi-homed host a topology change may result in the use of a different source interface. When this happens, if the packetization layer is not notified then it may continue to use a cached PMTU value that is now too small. One solution is to notify the packetization layer of a possible PMTU change whenever a Redirect message causes a route change, and whenever a route is simply deleted from the routing table.
+//= https://www.rfc-editor.org/rfc/rfc792#section-7
+//= type=test
+//# Gateway Internet Address
+//#
+//#    Address of the gateway to which traffic for the network specified in the
+//#    internet destination network field of the original datagram's data
+//#    should be sent.
 fn ipv4_redirects_move_the_destination_and_notify_tcp_and_udp() {
     for code in [1, 0] {
         let (mut a, _b, id, data) = ipv4_conn(600 + u64::from(code) * 2, &config(2), 0);
@@ -173,6 +180,27 @@ fn ipv4_tos_rejections_restrictions_and_held_output() {
     }
 }
 
+//= https://www.rfc-editor.org/rfc/rfc4861#section-8.1
+//= type=test
+//# A host MUST silently discard any received Redirect message that does not
+//# satisfy all of the following validity checks:
+//#
+//# - IP Source Address is a link-local address. Routers must use their
+//#   link-local address as the source for Router Advertisement and Redirect
+//#   messages so that hosts can uniquely identify routers.
+//# - The IP Hop Limit field has a value of 255, i.e., the packet could not
+//#   possibly have been forwarded by a router.
+//# - ICMP Checksum is valid.
+//# - ICMP Code is 0.
+//# - ICMP length (derived from the IP length) is 40 or more octets.
+//# - The IP source address of the Redirect is the same as the current
+//#   first-hop router for the specified ICMP Destination Address.
+//# - The ICMP Destination Address field in the redirect message does not
+//#   contain a multicast address.
+//# - The ICMP Target Address is either a link-local address (when redirected
+//#   to a router) or the same as the ICMP Destination Address (when redirected
+//#   to the on-link destination).
+//# - All included options have a length that is greater than zero.
 #[test]
 fn ipv6_redirects_nd_lifecycle_rejections_and_srh() {
     use RedirectRejection::*;
