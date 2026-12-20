@@ -236,6 +236,9 @@ pub(crate) fn for_each_uncovered_seq(
 }
 
 /// RFC 9768 Table 2 / Table 3 IP-ECN feedback encoding on SYN-ACK and 3rd-leg ACK.
+//= https://www.rfc-editor.org/rfc/rfc9768#section-3.1.3
+//# However, an AccECN Server implementation MUST NOT send a
+//# SYN/ACK with this combination (AE,CWR,ECE) = (1,0,1).
 #[inline]
 pub const fn ip_ecn_to_handshake_ace(ip_ecn: u8) -> u8 {
     match ip_ecn & 3 {
@@ -357,6 +360,15 @@ const SHIFT_SYN_SENT_IP_ECN: u32 = 24;
 const SHIFT_SYNACK_SENT_IP_ECN: u32 = 26;
 const SHIFT_PEER_HS_IP_ECN: u32 = 28;
 const FLAG_HS_ACK_MATCH_ACTIVE: u32 = 1 << 30;
+const FLAG_CLIENT_FIRST_DATA_OPT_PENDING: u32 = 1 << 31;
+/// Packed fields in `hs_third_ack_ace` (zero size increase, `AccEcnState` stays 96 B):
+/// - bits `0..=2`: 3-bit Table 3/4 handshake ACK ACE value (`0..=7`).
+/// - bit `3`: `client_first_data_opt_sent` (client sent first post-handshake data segment with AccECN option).
+/// - bits `4..=7`: `s_ect_pkts_since_ceb` (saturating `0..=8` ECT segments transmitted since `s_cep_at_ceb` with empty flight).
+const HS_ACE_MASK: u8 = 0x07;
+const EXTRA_CLIENT_FIRST_DATA_OPT_SENT: u8 = 0x08;
+const EXTRA_ECT_PKTS_SHIFT: u8 = 4;
+const EXTRA_ECT_PKTS_MASK: u8 = 0xf0;
 /// Half of the 24-bit wire AccECN byte counter space (`2^23 = 8,388,608` bytes).
 const U24_HALF_SPACE: u32 = 1 << 23;
 
@@ -548,7 +560,53 @@ impl AccEcnState {
         (opt_emitted, set_opt_emitted, FLAG_OPT_EMITTED),
         (last_changed_ect1, set_last_changed_ect1, FLAG_LAST_CHANGED_ECT1),
         (suppress_sack_once, set_suppress_sack_once, FLAG_SUPPRESS_SACK_ONCE),
+        (client_first_data_opt_pending, set_client_first_data_opt_pending, FLAG_CLIENT_FIRST_DATA_OPT_PENDING),
     );
+
+    #[inline]
+    const fn hs_third_ack_ace(&self) -> u8 {
+        self.hs_third_ack_ace & HS_ACE_MASK
+    }
+
+    #[inline]
+    fn set_hs_third_ack_ace(&mut self, ace: u8) {
+        self.hs_third_ack_ace = (self.hs_third_ack_ace & !HS_ACE_MASK) | (ace & HS_ACE_MASK);
+    }
+
+    #[inline]
+    pub const fn client_first_data_opt_sent(&self) -> bool {
+        (self.hs_third_ack_ace & EXTRA_CLIENT_FIRST_DATA_OPT_SENT) != 0
+    }
+
+    #[inline]
+    pub fn set_client_first_data_opt_sent(&mut self, v: bool) {
+        if v {
+            self.hs_third_ack_ace |= EXTRA_CLIENT_FIRST_DATA_OPT_SENT;
+        } else {
+            self.hs_third_ack_ace &= !EXTRA_CLIENT_FIRST_DATA_OPT_SENT;
+        }
+    }
+
+    #[inline]
+    pub const fn s_ect_pkts_since_ceb(&self) -> u8 {
+        (self.hs_third_ack_ace & EXTRA_ECT_PKTS_MASK) >> EXTRA_ECT_PKTS_SHIFT
+    }
+
+    #[inline]
+    fn set_s_ect_pkts_since_ceb(&mut self, pkts: u8) {
+        let clamped = pkts.min(8);
+        self.hs_third_ack_ace =
+            (self.hs_third_ack_ace & !EXTRA_ECT_PKTS_MASK) | (clamped << EXTRA_ECT_PKTS_SHIFT);
+    }
+
+    #[inline]
+    fn add_s_ect_pkts_since_ceb(&mut self, segments: usize) {
+        if segments != 0 {
+            let cur = self.s_ect_pkts_since_ceb();
+            let add = segments.min(8) as u8;
+            self.set_s_ect_pkts_since_ceb(cur.saturating_add(add));
+        }
+    }
 
     /// RFC 9768 §3.2.1 initial counters upon entering AccECN mode.
     //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.1
@@ -852,6 +910,9 @@ impl AccEcnState {
             if len > self.s_max_seg_since_ceb {
                 self.s_max_seg_since_ceb = len;
             }
+            if seg_len != 0 && segments != 0 {
+                self.add_s_ect_pkts_since_ceb(segments);
+            }
             if self.phase == AccEcnPhase::ServerSynRcvd && seg_len != 0 && segments != 0 {
                 self.tfo_early_tx_segs = self
                     .tfo_early_tx_segs
@@ -938,6 +999,13 @@ impl AccEcnState {
         ect.saturating_sub(self.rto_overflow_deduction(s, e, ect))
     }
 
+    //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2
+    //# *  A Data Receiver that supports sending of AccECN TCP Options MUST
+    //# increment the r.ceb, r.e0b, or r.e1b byte counters by the number
+    //# of TCP payload octets in Acceptable packets marked with the CE,
+    //# ECT(0), and ECT(1) codepoint in their IP-ECN field, including any
+    //# payload octets on control packets and retransmissions, but not
+    //# including any payload octets on SYN packets (SYN=1; ACK=0).
     #[inline]
     pub fn count_rx_bytes(&mut self, ip_ecn: u8, payload_len: usize) {
         let add = (payload_len as u32) & 0x00ff_ffff;
@@ -961,6 +1029,11 @@ impl AccEcnState {
         }
     }
 
+    //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2
+    //# *  The Data Receiver MUST increment the CE packet counter (r.cep),
+    //# for every Acceptable packet that it receives with the CE code
+    //# point in the IP-ECN field, including CE-marked control packets and
+    //# retransmissions but excluding CE on SYN packets (SYN=1; ACK=0).
     #[inline]
     pub fn on_rx_acceptable(&mut self, ip_ecn: u8, payload_len: usize, segments: u64) -> u64 {
         let ce_pkts = if (ip_ecn & 3) == 3 { segments } else { 0 };
@@ -972,10 +1045,30 @@ impl AccEcnState {
     }
 
     /// Process an AccECN option received during the 3-way handshake (SYN-ACK or 3rd-leg ACK).
-    /// Returns the forward `ECEB` delta (non-zero if TFO early server responses were CE-marked).
-    pub fn on_handshake_option(&mut self, opt: wire::AccEcnOption) -> u32 {
+    /// When `expect_data` is false (no ECT data sent yet), adopts any non-zero initial counter
+    /// values without testing for specific values (RFC 9768 §3.2.3.2.4) and without adding
+    /// phantom bytes to `cum_opt_bytes`. When `expect_data` is true (TFO early server response),
+    /// returns the forward `ECEB` delta.
+    //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.2.4
+    //# *  the TCP Server MAY check that the initial value of the EE0B field
+    //# or the EE1B field is non-zero in the first segment that
+    //# acknowledges sequence space that at least covers the ISN plus 1.
+    //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.2.4
+    //# *  the TCP Client MAY check that the initial value of the EE0B field
+    //# or the EE1B field is non-zero on the SYN/ACK.
+    //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.2.4
+    //# While a host is in the mode that ignores AccECN Options, it MUST
+    //# adopt the conservative interpretation of the ACE field discussed in
+    //# Section 3.2.2.5.
+    //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.2.4
+    //# |  Note that the Data Sender MUST NOT test whether the arriving
+    //# |  byte counters in an initial AccECN Option have been initialized
+    //# |  to specific valid values -- the above checks solely test
+    //# |  whether these fields have been incorrectly zeroed.
+    pub fn on_handshake_option(&mut self, opt: wire::AccEcnOption, expect_data: bool) -> u32 {
         self.set_peer_opt_seen(true);
-        // RFC 9768 §3.2.3.2.4: initial e0b and e1b are 1; zeroing detects middlebox corruption.
+        // RFC 9768 §3.2.3.2.4: test ONLY whether EE0B or EE1B has been zeroed (middlebox
+        // corruption); MUST NOT test for specific valid initial byte counter values.
         if opt.ee0b() == Some(0) || opt.ee1b() == Some(0) {
             self.set_rx_opt_disabled(true);
             self.set_tx_opt_disabled(true);
@@ -983,20 +1076,22 @@ impl AccEcnState {
         }
         let mut opt_delta = 0u64;
         if let Some(v) = opt.ee0b() {
-            if let Some(d) = u24_forward_delta(v, self.s_e0b.get()) {
+            if expect_data && let Some(d) = u24_forward_delta(v, self.s_e0b.get()) {
                 opt_delta = opt_delta.saturating_add(u64::from(d));
             }
             self.s_e0b = U24::new(v);
         }
         let mut d_ceb = 0u32;
         if let Some(v) = opt.eceb() {
-            d_ceb = u24_forward_delta(v, self.s_ceb.get()).unwrap_or(0);
-            opt_delta = opt_delta.saturating_add(u64::from(d_ceb));
+            if expect_data {
+                d_ceb = u24_forward_delta(v, self.s_ceb.get()).unwrap_or(0);
+                opt_delta = opt_delta.saturating_add(u64::from(d_ceb));
+            }
             self.s_ceb = U24::new(v);
             self.s_cep_at_ceb = self.s_cep;
         }
         if let Some(v) = opt.ee1b() {
-            if let Some(d) = u24_forward_delta(v, self.s_e1b.get()) {
+            if expect_data && let Some(d) = u24_forward_delta(v, self.s_e1b.get()) {
                 opt_delta = opt_delta.saturating_add(u64::from(d));
             }
             self.s_e1b = U24::new(v);
@@ -1008,6 +1103,38 @@ impl AccEcnState {
     /// Decode a peer's pure 3rd-leg handshake ACK acknowledging our `SYN-ACK`
     /// using RFC 9768 §3.2.2.1 Table 4 encoding (passive server or simultaneous open).
     /// Returns `true` if CE was signaled on the SYN-ACK or on early TFO response data.
+    //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.2.1
+    //# When an AccECN Server in SYN-RCVD state receives a pure ACK with
+    //# SYN=0 and no SACK blocks, it MUST infer the meaning of each possible
+    //# value of the ACE field from Table 4 instead of treating the ACE field
+    //# as a counter.
+    //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.2.1
+    //# As a result, an AccECN Server MUST set s.cep to the
+    //# respective value, also shown in Table 4.
+    //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.2.1
+    //# Note 1:  If the Server is in AccECN mode and in SYN-RCVD state, and
+    //# if it receives a value of zero on a pure ACK with SYN=0 and
+    //# no SACK blocks, for the rest of the connection the Server
+    //# MUST NOT set ECT on outgoing packets and MUST NOT respond to
+    //# AccECN feedback.
+    //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.2.1
+    //# Nonetheless, as a Data Receiver, it MUST
+    //# NOT disable AccECN feedback.
+    //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.2.2
+    //# *  If a TCP Server in AccECN mode and in SYN-RCVD state receives CE
+    //# feedback in the TCP flags of a pure ACK with no SACK blocks, it
+    //# MUST increment s.cep (from 5 to 6).
+    //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.2.3
+    //# However, the Server
+    //# MUST remain in the AccECN feedback mode and it MUST continue to
+    //# feed back any ECN markings on arriving packets (in its role as
+    //# Data Receiver).
+    //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.2.3
+    //# However, it cannot make any
+    //# assumption about support of outgoing AccECN Options on the other
+    //# half-connection, so it SHOULD continue to send AccECN Options itself
+    //# (unless it has established that sending AccECN Options is causing
+    //# packets to be blocked as in Section 3.2.3.2.2).
     pub fn decode_table4_ack(&mut self, input: &AccEcnTable4Input) -> bool {
         let wire_ace = input.wire_ace & 7;
         let synack_sent = self.synack_sent_ip_ecn();
@@ -1115,11 +1242,11 @@ impl AccEcnState {
             }
             self.s_cep_at_ceb = self.s_cep;
         }
-        self.hs_third_ack_ace = if est_tfo_ce_ack {
+        self.set_hs_third_ack_ace(if est_tfo_ce_ack {
             ip_ecn_to_handshake_ace(synack_sent)
         } else {
             wire_ace
-        };
+        });
         self.set_flag(FLAG_HS_ACK_MATCH_ACTIVE, true);
         let early_tx_segs = core::mem::take(&mut self.tfo_early_tx_segs);
 
@@ -1133,7 +1260,7 @@ impl AccEcnState {
             if let Some(opt) = input.option {
                 let old_e0b = self.s_e0b.get();
                 let old_e1b = self.s_e1b.get();
-                let d_ceb = self.on_handshake_option(opt);
+                let d_ceb = self.on_handshake_option(opt, has_early_tx);
                 let opt_ok = !self.rx_opt_disabled();
                 let has_eceb = opt_ok && opt.eceb().is_some();
                 let has_ee0b = opt_ok && opt.ee0b().is_some();
@@ -1195,6 +1322,7 @@ impl AccEcnState {
                     self.s_flight_max_seg = 0;
                     if has_eceb {
                         self.s_max_seg_since_ceb = 0;
+                        self.set_s_ect_pkts_since_ceb(0);
                     }
                     if self.cum_opt_bytes > self.cum_ect_acked
                         || (has_eceb && (has_ee0b || has_ee1b))
@@ -1243,6 +1371,9 @@ impl AccEcnState {
     }
 
     /// Unified reordered / duplicate ACK filter (RFC 9768 §3.2.2.2 & Appendix A.2).
+    //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.2.2
+    //# A Server MAY implement a test for such a case, but it
+    //# is not required.
     pub fn should_ignore_feedback(&self, input: &AccEcnFeedbackInput) -> bool {
         if self.s_cep_disabled() || !input.ack_at_or_after_snd_una {
             return true;
@@ -1329,7 +1460,7 @@ impl AccEcnState {
             && !opt_advanced
             && input.payload_empty
             && !input.fin
-            && ((input.wire_ace & 7) == self.hs_third_ack_ace
+            && ((input.wire_ace & 7) == self.hs_third_ack_ace()
                 || (self.synack_sent()
                     && (input.wire_ace & 7) == ip_ecn_to_handshake_ace(self.synack_sent_ip_ecn())))
         {
@@ -1429,6 +1560,59 @@ impl AccEcnState {
         (d_cep, d_ceb)
     }
 
+    //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.2
+    //# With one exception (Section 3.2.2.1), a host with both of its half-
+    //# connections in AccECN mode MUST interpret the AE, CWR, and ECE flags
+    //# as the 3-bit ACE counter on a segment with the SYN flag cleared
+    //# (SYN=0).
+    //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.2.4
+    //# Therefore, it is NOT RECOMMENDED for either
+    //# Data Sender to explicitly test for zeroing/bleaching of the ACE field
+    //# after the three-way handshake.
+    //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.2.4
+    //# Further, the Data Sender MUST NOT test whether the arriving counter
+    //# in the initial ACE field has been initialized to a specific valid
+    //# value.
+    //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.2.5.2
+    //# If the Data Sender has not received AccECN TCP Options to give it
+    //# more dependable information, and it detects that the ACE field could
+    //# have cycled, it SHOULD deem whether it cycled by taking the safest
+    //# likely case under the prevailing conditions.
+    //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.2.5.2
+    //# An implementation MAY use an
+    //# alternative algorithm as long as it satisfies the requirements in
+    //# this subsection.
+    //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.2.5.2
+    //# If the ACE counter on an ACK seems to imply that the
+    //# minimum number of newly CE-marked packets is greater than the number
+    //# of newly acknowledged packets, the Data Sender SHOULD consider the
+    //# ACE counter to be correct (and its count of control packets to be
+    //# incomplete), unless it can be sure that it is counting all control
+    //# packets correctly.
+    //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.2.3
+    //# While a host is in this mode that assumes incoming AccECN Options are
+    //# not available, it MUST adopt the conservative interpretation of the
+    //# ACE field discussed in Section 3.2.2.5.
+    //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.2.3
+    //# If a host is in the mode that assumes incoming AccECN Options are not
+    //# available, but it receives an AccECN Option at any later point during
+    //# the connection, this clearly indicates that AccECN Options are no
+    //# longer blocked on the respective path, and the AccECN endpoint MAY
+    //# switch out of the mode that assumes AccECN Options are not available
+    //# for this half-connection.
+    //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.2.5
+    //# An endpoint using AccECN feedback MUST always
+    //# reconcile the information provided in the ACE field with that in any
+    //# AccECN Option, so that the state of the ACE-related packet counter
+    //# can be relied on if future feedback does not carry an AccECN Option.
+    //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.2.5
+    //# If either endpoint detects that the s.ceb counter has increased but
+    //# the s.cep has not (and by testing ACK coverage it is certain how much
+    //# the ACE field has wrapped), and if there is no explanation other than
+    //# an invalid protocol transition due to some form of feedback mangling,
+    //# the Data Sender MUST disable sending ECN-capable packets for the
+    //# remainder of the half-connection by setting the IP-ECN field in all
+    //# subsequent packets to Not-ECT.
     fn decode_peer_feedback_full(&mut self, input: &AccEcnFeedbackInput) -> (u64, u32, bool) {
         if self.s_cep_disabled() {
             return (0, 0, false);
@@ -1569,11 +1753,12 @@ impl AccEcnState {
                 .saturating_add(u64::from(d_ceb));
         }
 
+        let mut feedback_mangled_ce = false;
         let mss_bound = input.mss.max(1) as u64;
         let fresh_ect = newly_acked_ect.saturating_sub(prev_credit);
         if has_eceb {
-            // Case A (ECEB present, RFC 9768 §3.2.2.5.2): reconcile `d_ceb` against both
-            // the cumulative CE-packet count since `s_ceb` (`interval_cep`) and this ACK's
+            // Case A (ECEB present, RFC 9768 §3.2.2.5.2 & §3.2.3.2.5): reconcile `d_ceb` against
+            // both the cumulative CE-packet count since `s_ceb` (`interval_cep`) and this ACK's
             // own newly-acked CE lower bound (`d_ceb - prev_unaccounted` at current-flight
             // `ack_seg_bound`) so earlier tiny CE segments or larger-MSS rounds cannot absorb
             // a fresh independent 8x full-MSS CE round.
@@ -1582,40 +1767,60 @@ impl AccEcnState {
                     .s_cep
                     .wrapping_add(raw_d_cep)
                     .wrapping_sub(self.s_cep_at_ceb);
-                let seg_bound = u64::from(self.s_max_seg_since_ceb).max(mss_bound);
-                let min_interval_pkts = u64::from(d_ceb).div_ceil(seg_bound);
-                if min_interval_pkts > interval_cep {
-                    d_cep = raw_d_cep + (min_interval_pkts - interval_cep).div_ceil(8) * 8;
-                }
-                if !self.flag(FLAG_UNCONFIRMED_CONSERVATIVE_WRAP) {
-                    let ack_seg_bound = u64::from(self.s_flight_max_seg).max(mss_bound);
-                    let fresh_max_pkts = fresh_ect.div_ceil(ack_seg_bound);
-                    if fresh_max_pkts >= raw_d_cep + 8 {
-                        let this_ack_ce_cap = fresh_ect
-                            .saturating_sub(clean_opt.saturating_sub(prev_unaccounted));
-                        let this_ack_ce_min = u64::from(d_ceb)
-                            .saturating_sub(prev_unaccounted)
-                            .min(this_ack_ce_cap);
-                        let min_new_pkts = this_ack_ce_min.div_ceil(ack_seg_bound);
-                        if min_new_pkts > raw_d_cep {
-                            let wraps = (min_new_pkts - raw_d_cep)
-                                .div_ceil(8)
-                                .min((fresh_max_pkts - raw_d_cep) / 8);
-                            d_cep = d_cep.max(raw_d_cep + wraps * 8);
-                        } else if u64::from(self.s_max_seg_since_ceb) > ack_seg_bound {
-                            // MSS/flight segment size shrank while prior optionless CE marks
-                            // remained unconfirmed by `ECEB`: resolve an 8x shrunk-MSS wrap
-                            // ambiguity conservatively per RFC 9768 §3.2.2.5.2.
-                            let min_wrap_bytes = (raw_d_cep + 8).saturating_mul(ack_seg_bound);
-                            if u64::from(d_ceb) >= min_wrap_bytes
-                                && this_ack_ce_cap >= min_wrap_bytes
-                            {
-                                let min_shrunk_pkts = u64::from(d_ceb).div_ceil(ack_seg_bound);
-                                if min_shrunk_pkts > interval_cep {
-                                    let wraps = (min_shrunk_pkts - interval_cep)
-                                        .div_ceil(8)
-                                        .min((fresh_max_pkts - raw_d_cep) / 8);
-                                    d_cep = d_cep.max(raw_d_cep + wraps * 8);
+                let ect_pkts_since_ceb = self.s_ect_pkts_since_ceb();
+                // RFC 9768 §3.2.3.2.5: if `s.ceb` increased while `s.cep` did NOT increase
+                // (`interval_cep == 0`), and ACK/TX coverage proves strictly fewer than 8 ECT
+                // segments were transmitted since `s_cep_at_ceb` (excluding D-SACK duplication,
+                // acknowledged FIN, and unreconciled early TFO CE), the ACE field could not
+                // have wrapped -> feedback mangling detected; disable sending ECT for the
+                // remainder of the half-connection.
+                if interval_cep == 0
+                    && ect_pkts_since_ceb > 0
+                    && ect_pkts_since_ceb < 8
+                    && !input.is_dsack
+                    && !input.acked_fin
+                    && self.tfo_ce_unreconciled == 0
+                    && u64::from(d_ceb) <= newly_acked_ect.saturating_add(prev_unaccounted)
+                {
+                    self.set_bleached(true);
+                    self.set_send_ect(false);
+                    feedback_mangled_ce = true;
+                } else {
+                    let seg_bound = u64::from(self.s_max_seg_since_ceb).max(mss_bound);
+                    let min_interval_pkts = u64::from(d_ceb).div_ceil(seg_bound);
+                    if min_interval_pkts > interval_cep {
+                        d_cep = raw_d_cep + (min_interval_pkts - interval_cep).div_ceil(8) * 8;
+                    }
+                    if !self.flag(FLAG_UNCONFIRMED_CONSERVATIVE_WRAP) {
+                        let ack_seg_bound = u64::from(self.s_flight_max_seg).max(mss_bound);
+                        let fresh_max_pkts = fresh_ect.div_ceil(ack_seg_bound);
+                        if fresh_max_pkts >= raw_d_cep + 8 {
+                            let this_ack_ce_cap = fresh_ect
+                                .saturating_sub(clean_opt.saturating_sub(prev_unaccounted));
+                            let this_ack_ce_min = u64::from(d_ceb)
+                                .saturating_sub(prev_unaccounted)
+                                .min(this_ack_ce_cap);
+                            let min_new_pkts = this_ack_ce_min.div_ceil(ack_seg_bound);
+                            if min_new_pkts > raw_d_cep {
+                                let wraps = (min_new_pkts - raw_d_cep)
+                                    .div_ceil(8)
+                                    .min((fresh_max_pkts - raw_d_cep) / 8);
+                                d_cep = d_cep.max(raw_d_cep + wraps * 8);
+                            } else if u64::from(self.s_max_seg_since_ceb) > ack_seg_bound {
+                                // MSS/flight segment size shrank while prior optionless CE marks
+                                // remained unconfirmed by `ECEB`: resolve an 8x shrunk-MSS wrap
+                                // ambiguity conservatively per RFC 9768 §3.2.2.5.2.
+                                let min_wrap_bytes = (raw_d_cep + 8).saturating_mul(ack_seg_bound);
+                                if u64::from(d_ceb) >= min_wrap_bytes
+                                    && this_ack_ce_cap >= min_wrap_bytes
+                                {
+                                    let min_shrunk_pkts = u64::from(d_ceb).div_ceil(ack_seg_bound);
+                                    if min_shrunk_pkts > interval_cep {
+                                        let wraps = (min_shrunk_pkts - interval_cep)
+                                            .div_ceil(8)
+                                            .min((fresh_max_pkts - raw_d_cep) / 8);
+                                        d_cep = d_cep.max(raw_d_cep + wraps * 8);
+                                    }
                                 }
                             }
                         }
@@ -1626,6 +1831,7 @@ impl AccEcnState {
             self.s_cep_at_ceb = self.s_cep;
             self.set_flag(FLAG_UNCONFIRMED_CONSERVATIVE_WRAP, false);
             self.s_max_seg_since_ceb = if input.flight_after == 0 {
+                self.set_s_ect_pkts_since_ceb(0);
                 0
             } else {
                 self.s_flight_max_seg
@@ -1718,6 +1924,7 @@ impl AccEcnState {
             // never leak stale segment sizes across `lower_mss` into future CE rounds!
             if self.cum_ect_acked <= self.cum_opt_bytes && self.s_cep == self.s_cep_at_ceb {
                 self.s_max_seg_since_ceb = if input.flight_after == 0 {
+                    self.set_s_ect_pkts_since_ceb(0);
                     0
                 } else {
                     self.s_flight_max_seg
@@ -1764,7 +1971,7 @@ impl AccEcnState {
         if reconciled_tfo {
             self.s_cep_at_ceb = self.s_cep;
         }
-        let ecn_signal = d_cep > 0 && !reconciled_tfo;
+        let ecn_signal = (d_cep > 0 && !reconciled_tfo) || feedback_mangled_ce;
 
         if self.cum_opt_bytes > self.cum_ect_acked
             && (input.flight_after == 0
@@ -1786,13 +1993,74 @@ impl AccEcnState {
     pub fn opt_pending(&self) -> bool {
         !self.tx_opt_disabled()
             && (!self.opt_emitted()
+                || self.client_first_data_opt_pending()
                 || self.r_e0b != self.sent_e0b
                 || self.r_ceb != self.sent_ceb
                 || self.r_e1b != self.sent_e1b)
     }
 
+    //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2
+    //# Whenever a Data Receiver feeds back the value of any counter, it MUST
+    //# report the most recent value, no matter whether it is in a pure ACK,
+    //# or an ACK piggybacked on a packet used by the other half-connection,
+    //# whether a new payload data or a retransmission.
+    //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3
+    //# It is RECOMMENDED
+    //# to implement both sending and receiving of AccECN Options.
+    //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3
+    //# Even if a developer does not implement
+    //# logic to understand received AccECN Options, it is RECOMMENDED that
+    //# they implement logic to send AccECN Options.
+    //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3
+    //# If a Data Receiver intends to send an AccECN Option at any time
+    //# during the rest of the connection, it is RECOMMENDED to also test
+    //# path traversal of the AccECN Option as specified in Section 3.2.3.2.
     //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.1
-    //# Whenever the Data Receiver includes any of the counter fields (ECEB, EE0B, EE1B) in an AccECN Option, it MUST encode the 24 least significant bits of the current value of the associated counter into the field (respectively r.ceb, r.e0b, r.e1b).
+    //# Whenever the Data Receiver includes any of the counter fields (ECEB,
+    //# EE0B, EE1B) in an AccECN Option, it MUST encode the 24 least
+    //# significant bits of the current value of the associated counter into
+    //# the field (respectively r.ceb, r.e0b, r.e1b).
+    //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.2.1
+    //# A host MAY omit an AccECN Option in any of the above three cases
+    //# because of insufficient option space or because it has cached
+    //# knowledge that the packet would be likely to be blocked on the path
+    //# to the other host if it included an AccECN Option.
+    //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.3
+    //# Recommended Simple Scheme:  The Data Receiver SHOULD include an
+    //# AccECN TCP Option on every scheduled ACK if any byte counter has
+    //# incremented since the last ACK.
+    //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.3
+    //# Necessary Option Length:  When TCP Option space is limited, an AccECN
+    //# TCP Option MAY be truncated to omit one or two fields from the end
+    //# of the option, as indicated by the permitted variants listed in
+    //# Table 5, provided that the counter(s) that have changed since the
+    //# previous AccECN TCP Option are not omitted.
+    //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.3
+    //# If there is insufficient space to include an AccECN TCP Option
+    //# containing the counter(s) that have changed since the previous
+    //# AccECN TCP Option, then the entire AccECN TCP Option MUST be
+    //# omitted.
+    //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.3
+    //# Change-Triggered AccECN TCP Options:  If an arriving packet
+    //# increments a different byte counter to that incremented by the
+    //# previous packet, the Data Receiver SHOULD feed it back in an
+    //# AccECN Option on the next scheduled ACK.
+    //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.3
+    //# *  the Data Receiver SHOULD include a counter that has continued
+    //# to increment on the next scheduled ACK following a change-
+    //# triggered AccECN TCP Option;
+    //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.3
+    //# *  while the same counter continues to increment, it SHOULD
+    //# include the counter every n ACKs as consistently as possible,
+    //# where n can be chosen by the implementer;
+    //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.3
+    //# *  it SHOULD always include an AccECN Option if the r.ceb counter
+    //# is incrementing and it MAY include an AccECN Option if r.e0b or
+    //# r.e1b is incrementing;
+    //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.3
+    //# *  it SHOULD include each counter at least once for every 2^22
+    //# bytes incremented to prevent overflow during continual
+    //# repetition.
     pub fn select_option(&self, is_handshake: bool, avail: usize) -> Option<wire::AccEcnOption> {
         if self.tx_opt_disabled() {
             return None;

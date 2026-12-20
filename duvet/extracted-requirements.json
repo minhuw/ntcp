@@ -2504,6 +2504,523 @@
           "quote": "The maximum RTO MUST\nNOT be less than 60 seconds (as specified in [RFC6298]).\n"
         }
       ]
+    },
+    "9768": {
+      "text_sha256": "af81f709ca30e9327f16f383da59fa9ee67dbfe9b6d258fd43384f2e34827bf1",
+      "requirements": [
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc9768#appendix-A.2.1",
+          "quote": "If missing acknowledgement numbers arrive later (due to reordering),\nSection 3.2.2.5.2 says \"the Data Sender MAY attempt to neutralize the\neffect of any action it took based on a conservative assumption that\nit later found to be incorrect\".\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc9768#section-3.1.1",
+          "quote": "During the TCP three-way handshake at the start of a connection, to\nrequest more Accurate ECN feedback the TCP Client (host A) MUST set\nthe TCP flags (AE,CWR,ECE) = (1,1,1) in the initial SYN segment.\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc9768#section-3.1.1",
+          "quote": "If a TCP Server (host B) that is AccECN-enabled receives a SYN with\nthe above three flags set, it MUST set both its half-connections into\nAccECN mode.\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc9768#section-3.1.1",
+          "quote": "Then it MUST set the AE, CWR, and ECE TCP flags on the\nSYN/ACK to the combination in the top block of Table 2 that feeds\nback the IP-ECN field that arrived on the SYN.\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc9768#section-3.1.1",
+          "quote": "The TCP\nServer MUST NOT set one of these four combinations of flags on the\nSYN/ACK unless the preceding SYN requested support for AccECN as\nabove.\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc9768#section-3.1.1",
+          "quote": "Once a TCP Client (A) has sent the above SYN to declare that it\nsupports AccECN, and once it has received the above SYN/ACK segment\nthat confirms that the TCP Server supports AccECN, the TCP Client\nMUST set both its half-connections into AccECN mode.\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc9768#section-3.1.1",
+          "quote": "The TCP Client\nMUST NOT enter AccECN mode (or any feedback mode) before it has\nreceived the first SYN/ACK.\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc9768#section-3.1.1",
+          "quote": "It is RECOMMENDED that the AccECN protocol be implemented alongside\nSelective Acknowledgement (SACK) [RFC2018].\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc9768#section-3.1.1",
+          "quote": "If SACK is implemented\nwith AccECN, Duplicate Selective Acknowledgement (D-SACK) [RFC2883]\nMUST also be implemented.\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc9768#section-3.1.2",
+          "quote": "Therefore,\nas soon as an AccECN-capable TCP Client (A) receives the SYN/ACK\nshown, it MUST set both its half-connections into the feedback\nmode shown in the rightmost column.\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc9768#section-3.1.2",
+          "quote": "If the TCP Client has set\nitself into Classic ECN feedback mode, it MUST comply with\n[RFC3168].\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc9768#section-3.1.2",
+          "quote": "When an AccECN-enabled TCP Server (B) receives a SYN with\n(AE,CWR,ECE) = (0,1,1), it MUST do one of the following:\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc9768#section-3.1.2",
+          "quote": "Then it MUST comply with [RFC3168].\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc9768#section-3.1.2",
+          "quote": "When an AccECN-enabled TCP Server (B) receives a SYN with\n(AE,CWR,ECE) = (0,0,0), it MUST set both its half-connections\ninto the Not ECN feedback mode, return a SYN/ACK with\n(AE,CWR,ECE) = (0,0,0) as shown, and continue with ECN disabled.\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc9768#section-3.1.2",
+          "quote": "Such broken\nTCP Servers (B) cannot support ECN; so as soon as an AccECN-\ncapable TCP Client (A) receives such a broken SYN/ACK, it MUST\nfall back to Not ECN mode for both its half-connections and\ncontinue with ECN disabled.\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc9768#section-3.1.2",
+          "quote": "Host A MUST then enter the same feedback mode as it would have\nentered had it been a responding host and received the same SYN.\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc9768#section-3.1.2",
+          "quote": "Then host A MUST send the same SYN/ACK as it would have sent had\nit been a responding host.\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc9768#section-3.1.3",
+          "quote": "If a TCP Server that implements AccECN receives a SYN with the three\nTCP header flags (AE,CWR,ECE) set to any combination other than\n(0,0,0), (0,1,1), or (1,1,1) and it does not have logic specific to\nsuch a combination, the Server MUST negotiate the use of AccECN as if\nthe three flags had been set to (1,1,1).\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc9768#section-3.1.3",
+          "quote": "However, an AccECN Client\nimplementation MUST NOT send a SYN with any combination other than\nthe three listed.\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc9768#section-3.1.3",
+          "quote": "If a TCP Client sent a SYN requesting AccECN feedback with\n(AE,CWR,ECE) = (1,1,1) and then receives a SYN/ACK with the currently\nreserved combination (AE,CWR,ECE) = (1,0,1) but it does not have\nlogic specific to such a combination, the Client MUST enable AccECN\nmode as if the SYN/ACK confirmed that the Server supported AccECN and\nas if it fed back that the IP-ECN field on the SYN had arrived\nunchanged.\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc9768#section-3.1.3",
+          "quote": "However, an AccECN Server implementation MUST NOT send a\nSYN/ACK with this combination (AE,CWR,ECE) = (1,0,1).\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc9768#section-3.1.4.1",
+          "quote": "If the sender of an AccECN SYN (the TCP Client) times out before\nreceiving the SYN/ACK, it SHOULD attempt to negotiate the use of\nAccECN at least one more time by continuing to set all three TCP-ECN\nflags (AE,CWR,ECE) = (1,1,1) on the first retransmitted SYN (using\nthe usual retransmission timeouts).\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc9768#section-3.1.4.1",
+          "quote": "If this first retransmission\nalso fails to be acknowledged, in deployment scenarios where AccECN\npath traversal might be problematic, the TCP Client SHOULD send\nsubsequent retransmissions of the SYN with the three TCP-ECN flags\ncleared (AE,CWR,ECE) = (0,0,0).\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc9768#section-3.1.4.1",
+          "quote": "Such a retransmitted SYN MUST use\nthe same initial sequence number (ISN) as the original SYN.\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc9768#section-3.1.4.1",
+          "quote": "Implementers MAY use other fall-back strategies if they are found to\nbe more effective, e.g., attempting to negotiate AccECN on the SYN\nonly once or more than twice (most appropriate during high levels of\ncongestion).\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc9768#section-3.1.4.1",
+          "quote": "Whichever fall-back strategy is used, the TCP initiator SHOULD cache\nfailed connection attempts.\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc9768#section-3.1.4.1",
+          "quote": "If it does, it SHOULD NOT give up\nattempting to negotiate AccECN on the SYN of subsequent connection\nattempts until it is clear that the blockage is persistently and\nspecifically due to AccECN.\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc9768#section-3.1.5",
+          "quote": "-  MUST NOT switch into a different feedback mode from the one it\nfirst entered according to Table 2, no matter whether it\nsubsequently receives valid SYNs or Acceptable SYN/ACKs of\ndifferent types;\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc9768#section-3.1.5",
+          "quote": "-  SHOULD ignore the TCP-ECN flags in SYNs or SYN/ACKs that are\nreceived after the implementation reaches the ESTABLISHED\nstate, in line with the general TCP approach [RFC9293];\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc9768#section-3.1.5",
+          "quote": "-  MUST NOT send a 'Classic' ECN-setup SYN [RFC3168] with\n(AE,CWR,ECE) = (0,1,1) and a SYN with (AE,CWR,ECE) = (1,1,1)\nrequesting AccECN feedback within the same connection;\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc9768#section-3.1.5",
+          "quote": "-  MUST NOT send a 'Classic' ECN-setup SYN/ACK [RFC3168] with\n(AE,CWR,ECE) = (0,0,1) and a SYN/ACK agreeing to use AccECN\nfeedback within the same connection;\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc9768#section-3.1.5",
+          "quote": "-  MUST reset the connection with a RST packet, if it receives a\n'Classic' ECN-setup SYN with (AE,CWR,ECE) = (0,1,1) and a SYN\nrequesting AccECN feedback during the same handshake;\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc9768#section-3.1.5",
+          "quote": "-  MUST reset the connection with a RST packet, if it receives\n'Classic' ECN-setup SYN/ACK with (AE,CWR,ECE) = (0,0,1) and a\nSYN/ACK agreeing to use AccECN feedback during the same\nhandshake.\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc9768#section-3.1.5",
+          "quote": "-  MUST feed back the IP-ECN field on the latest valid SYN or\nacceptable SYN/ACK to arrive.\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc9768#section-3.1.5",
+          "quote": "-  SHOULD acknowledge a valid SYN arriving with (AE,CWR,ECE) =\n(0,0,0) by emitting an AccECN SYN/ACK (with the appropriate\ncombination of TCP-ECN flags to feed back the IP-ECN field of\nthis latest SYN);\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc9768#section-3.1.5",
+          "quote": "-  MAY acknowledge a valid SYN arriving with (AE,CWR,ECE) =\n(0,0,0) by sending a SYN/ACK with (AE,CWR,ECE) = (0,0,0).\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc9768#section-3.1.5",
+          "quote": "-  SHOULD respond to any subsequent valid SYN using a SYN/ACK with\n(AE,CWR,ECE) = (0,0,0), even if the SYN is offering to\nnegotiate Classic ECN or AccECN feedback mode.\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc9768#section-3.1.5",
+          "quote": "If for any reason a host is not willing to provide ECN feedback on a\nparticular TCP connection, it SHOULD clear the AE, CWR, and ECE flags\nin all SYN and/or SYN/ACK packets that it sends.\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc9768#section-3.1.5",
+          "quote": "-  MUST NOT set ECT if it is in Not ECN feedback mode.\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc9768#section-3.1.5",
+          "quote": "-  SHOULD set an ECT codepoint in the IP header of packets to\nindicate to the network that the transport is capable and\nwilling to participate in ECN for this packet;\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc9768#section-3.1.5",
+          "quote": "-  MAY not set ECT on any packet (for instance if it has reason to\nbelieve such a packet would be blocked).\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc9768#section-3.1.5",
+          "quote": "-  MUST NOT set ECT on any packet for the rest of the connection,\nif it has received or sent at least one valid SYN or Acceptable\nSYN/ACK with (AE,CWR,ECE) = (0,0,0) during the handshake.\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc9768#section-3.1.5",
+          "quote": "-  MUST NOT set CWR to indicate that it has received and responded\nto indications of congestion.\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc9768#section-3.1.5",
+          "quote": "-  MUST feed back the information in the IP-ECN field of incoming\npackets using Accurate ECN feedback, as specified in\nSection 3.2.\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc9768#section-3.1.5",
+          "quote": "-  MUST NOT use reception of packets with ECT set in the IP-ECN\nfield as an implicit signal that the peer is ECN-capable.\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc9768#section-3.2.2.1",
+          "quote": "If the TCP Client (A) in AccECN mode uses a pure ACK with no SACK\nblocks to acknowledge the SYN/ACK, it MUST use the binary encoding in\nTable 3 when writing the ACE field (which is the same as the encoding\nused on the SYN/ACK in Table 2).\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc9768#section-3.2.2.1",
+          "quote": "If an AccECN TCP Client intends to acknowledge the SYN/ACK\nwith a packet that does not satisfy these conditions (e.g., it has\ndata to include on the ACK), it SHOULD first send a pure ACK that\ndoes satisfy these conditions (see Section 5.2), so that it can feed\nback which of the four values of the IP-ECN field arrived on the SYN/\nACK.\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc9768#section-3.2.2.1",
+          "quote": "The TCP Client MUST also use the handshake encoding for the pure ACK\nof any retransmitted SYN/ACK that confirms that the TCP Server\nsupports AccECN.\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc9768#section-3.2.2.1",
+          "quote": "When an AccECN Server in SYN-RCVD state receives a pure ACK with\nSYN=0 and no SACK blocks, it MUST infer the meaning of each possible\nvalue of the ACE field from Table 4 instead of treating the ACE field\nas a counter.\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc9768#section-3.2.2.1",
+          "quote": "As a result, an AccECN Server MUST set s.cep to the\nrespective value, also shown in Table 4.\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc9768#section-3.2.2.1",
+          "quote": "Note 1:  If the Server is in AccECN mode and in SYN-RCVD state, and\nif it receives a value of zero on a pure ACK with SYN=0 and\nno SACK blocks, for the rest of the connection the Server\nMUST NOT set ECT on outgoing packets and MUST NOT respond to\nAccECN feedback.\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc9768#section-3.2.2.1",
+          "quote": "Nonetheless, as a Data Receiver, it MUST\nNOT disable AccECN feedback.\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc9768#section-3.2.2.2",
+          "quote": "Whenever the Data Receiver sends an ACK with SYN=0 (with or without\ndata), unless the handshake encoding in Section 3.2.2.1 applies, the\nData Receiver MUST encode the least significant 3 bits of its r.cep\ncounter into the ACE field (see Appendix A.2).\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc9768#section-3.2.2.2",
+          "quote": "*  If a TCP Server in AccECN mode receives a CE mark in the IP-ECN\nfield of a SYN (SYN=1, ACK=0), it MUST NOT increment r.cep (it\nremains at its initial value of 5).\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc9768#section-3.2.2.2",
+          "quote": "*  If a TCP Client in AccECN mode receives CE feedback in the TCP\nflags of a SYN/ACK, it MUST NOT increment s.cep (it remains at its\ninitial value of 5) so that it stays in step with r.cep on the\nServer.\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc9768#section-3.2.2.2",
+          "quote": "*  If a TCP Client in AccECN mode receives a CE mark in the IP-ECN\nfield of a SYN/ACK, it MUST increment r.cep, but no more than once\nno matter how many CE-marked SYN/ACKs it receives (i.e.,\nincremented from 5 to 6, but no further).\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc9768#section-3.2.2.2",
+          "quote": "*  If a TCP Server in AccECN mode and in SYN-RCVD state receives CE\nfeedback in the TCP flags of a pure ACK with no SACK blocks, it\nMUST increment s.cep (from 5 to 6).\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc9768#section-3.2.2.2",
+          "quote": "A Server MAY implement a test for such a case, but it\nis not required.\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc9768#section-3.2.2.3",
+          "quote": "However, the TCP Client MUST\nremain in the AccECN feedback mode and it MUST continue to feed\nback any ECN markings on arriving packets (in its role as Data\nReceiver).\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc9768#section-3.2.2.3",
+          "quote": "However, the Server\nMUST remain in the AccECN feedback mode and it MUST continue to\nfeed back any ECN markings on arriving packets (in its role as\nData Receiver).\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc9768#section-3.2.2.4",
+          "quote": "Therefore, it is NOT RECOMMENDED for either\nData Sender to explicitly test for zeroing/bleaching of the ACE field\nafter the three-way handshake.\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc9768#section-3.2.2.4",
+          "quote": "Further, the Data Sender MUST NOT test whether the arriving counter\nin the initial ACE field has been initialized to a specific valid\nvalue.\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc9768#section-3.2.2.5.1",
+          "quote": "Change-Triggered ACKs:  An AccECN Data Receiver SHOULD emit an ACK\nwhenever a data packet marked CE arrives after the previous packet\nwas not CE.\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc9768#section-3.2.2.5.1",
+          "quote": "Increment-Triggered ACKs:  An AccECN receiver of a packet MUST emit\nan ACK if 'n' CE marks have arrived since the previous ACK.\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc9768#section-3.2.2.5.1",
+          "quote": "If\nthere is unacknowledged data at the receiver, 'n' SHOULD be 2.\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc9768#section-3.2.2.5.1",
+          "quote": "If\nthere is no unacknowledged data at the receiver, 'n' SHOULD be 3\nand MUST be no less than 3.\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc9768#section-3.2.2.5.1",
+          "quote": "In either case, 'n' MUST be no\ngreater than 7.\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc9768#section-3.2.2.5.1",
+          "quote": "If the arrivals of a number of data packets are all processed as one\nevent, e.g., using large receive offload (LRO) or generic receive\noffload (GRO), both the above rules SHOULD be interpreted as\nrequiring multiple ACKs to be emitted back to back (for each\ntransition and for each sequence of 'n' CE marks).\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc9768#section-3.2.2.5.1",
+          "quote": "Instead, any specification that allows ECN-capable pure\nACKs MUST make sending ACKs of ACKs conditional on measures to\ndistinguish ACKs of ACKs from DupACKs (see for example [ECN++]).\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc9768#section-3.2.2.5.1",
+          "quote": "All\nthat is necessary here is to require that these ACKs of ACKs MUST NOT\ncontain any SACK blocks (which would normally not happen anyway).\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc9768#section-3.2.2.5.2",
+          "quote": "If the Data Sender has not received AccECN TCP Options to give it\nmore dependable information, and it detects that the ACE field could\nhave cycled, it SHOULD deem whether it cycled by taking the safest\nlikely case under the prevailing conditions.\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc9768#section-3.2.2.5.2",
+          "quote": "An implementation MAY use an\nalternative algorithm as long as it satisfies the requirements in\nthis subsection.\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc9768#section-3.2.2.5.2",
+          "quote": "If missing acknowledgement numbers arrive later (reordering) and\nprove that the counter did not cycle, the Data Sender MAY attempt to\nneutralize the effect of any action it took based on a conservative\nassumption that it later found to be incorrect.\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc9768#section-3.2.2.5.2",
+          "quote": "If the ACE counter on an ACK seems to imply that the\nminimum number of newly CE-marked packets is greater than the number\nof newly acknowledged packets, the Data Sender SHOULD consider the\nACE counter to be correct (and its count of control packets to be\nincomplete), unless it can be sure that it is counting all control\npackets correctly.\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc9768#section-3.2.2",
+          "quote": "With one exception (Section 3.2.2.1), a host with both of its half-\nconnections in AccECN mode MUST interpret the AE, CWR, and ECE flags\nas the 3-bit ACE counter on a segment with the SYN flag cleared\n(SYN=0).\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc9768#section-3.2.2",
+          "quote": "On such a packet, a Data Receiver MUST encode the 3 least\nsignificant bits of its r.cep counter into the ACE field that it\nfeeds back to the Data Sender.\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc9768#section-3.2.2",
+          "quote": "A host MUST NOT interpret the three flags as a\n3-bit ACE field on any segment with SYN=1 (whether ACK is 0 or 1), or\nif AccECN negotiation is incomplete or has not succeeded.\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.1",
+          "quote": "Whenever the Data Receiver includes any of the counter fields (ECEB,\nEE0B, EE1B) in an AccECN Option, it MUST encode the 24 least\nsignificant bits of the current value of the associated counter into\nthe field (respectively r.ceb, r.e0b, r.e1b).\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.2.1",
+          "quote": "The TCP Client MUST NOT include an AccECN TCP Option on the SYN.\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.2.1",
+          "quote": "If\nthere is somehow an AccECN Option on a SYN, it MUST be ignored when\nforwarded or received.\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.2.1",
+          "quote": "A TCP Server that confirms its support for AccECN (in response to an\nAccECN SYN from the Client as described in Section 3.1) SHOULD\ninclude an AccECN TCP Option on the SYN/ACK.\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.2.1",
+          "quote": "A TCP Client that has successfully negotiated AccECN SHOULD include\nan AccECN Option in the first ACK at the end of the three-way\nhandshake.\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.2.1",
+          "quote": "However, this first ACK is not delivered reliably, so the\nTCP Client SHOULD also include an AccECN Option on the first data\nsegment it sends (if it ever sends one).\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.2.1",
+          "quote": "A host MAY omit an AccECN Option in any of the above three cases\nbecause of insufficient option space or because it has cached\nknowledge that the packet would be likely to be blocked on the path\nto the other host if it included an AccECN Option.\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.2.2",
+          "quote": "To expedite connection setup in deployment scenarios\nwhere AccECN path traversal might be problematic, the TCP Server\nSHOULD retransmit the SYN/ACK, but with no AccECN Option.\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.2.2",
+          "quote": "If this\nretransmission times out, to expedite connection setup, the TCP\nServer SHOULD retransmit the SYN/ACK with (AE,CWR,ECE) = (0,0,0) and\nno AccECN Option, but it remains in AccECN feedback mode (per\nSection 3.1.5).\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.2.2",
+          "quote": "The TCP Server MAY\ntry to send another packet with an AccECN Option at a later point\nduring the connection but it ought to monitor if that packet got lost\nas well, in which case it SHOULD disable the sending of AccECN\nOptions for this half-connection.\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.2.2",
+          "quote": "Implementers MAY use other fall-back strategies if they are found to\nbe more effective (e.g., retrying an AccECN Option for a second time\nbefore fall-back -- most appropriate during high levels of\ncongestion).\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.2.2",
+          "quote": "If the TCP Client detects that the first data segment it sent with an\nAccECN Option was lost, in deployment scenarios where AccECN path\ntraversal might be problematic, it SHOULD fall back to no AccECN\nOption on the retransmission.\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.2.2",
+          "quote": "Again, implementers MAY use other\nfall-back strategies such as attempting to retransmit a second\nsegment with an AccECN Option before fall-back, and/or caching\nwhether AccECN Options are blocked for subsequent connections.\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.2.2",
+          "quote": "Such a host MAY detect\nloss of ACKs carrying the AccECN Option by detecting whether the\nacknowledged data always reappears as a retransmission.\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.2.2",
+          "quote": "In such\ncases, the host SHOULD disable the sending of the AccECN Option for\nthis half-connection.\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.2.2",
+          "quote": "Either host MAY include AccECN Options in one or more subsequent\nsegments to retest whether AccECN Options can traverse the path.\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.2.2",
+          "quote": "Similarly, an AccECN endpoint MAY separately memorize which data\npackets carried an AccECN Option and disable the sending of AccECN\nOptions if the loss probability of those packets is significantly\nhigher than that of all other data packets in the same connection.\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.2.3",
+          "quote": "While a host is in this mode that assumes incoming AccECN Options are\nnot available, it MUST adopt the conservative interpretation of the\nACE field discussed in Section 3.2.2.5.\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.2.3",
+          "quote": "However, it cannot make any\nassumption about support of outgoing AccECN Options on the other\nhalf-connection, so it SHOULD continue to send AccECN Options itself\n(unless it has established that sending AccECN Options is causing\npackets to be blocked as in Section 3.2.3.2.2).\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.2.3",
+          "quote": "If a host is in the mode that assumes incoming AccECN Options are not\navailable, but it receives an AccECN Option at any later point during\nthe connection, this clearly indicates that AccECN Options are no\nlonger blocked on the respective path, and the AccECN endpoint MAY\nswitch out of the mode that assumes AccECN Options are not available\nfor this half-connection.\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.2.4",
+          "quote": "*  the TCP Server MAY check that the initial value of the EE0B field\nor the EE1B field is non-zero in the first segment that\nacknowledges sequence space that at least covers the ISN plus 1.\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.2.4",
+          "quote": "*  the TCP Client MAY check that the initial value of the EE0B field\nor the EE1B field is non-zero on the SYN/ACK.\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.2.4",
+          "quote": "While a host is in the mode that ignores AccECN Options, it MUST\nadopt the conservative interpretation of the ACE field discussed in\nSection 3.2.2.5.\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.2.4",
+          "quote": "|  Note that the Data Sender MUST NOT test whether the arriving\n|  byte counters in an initial AccECN Option have been initialized\n|  to specific valid values -- the above checks solely test\n|  whether these fields have been incorrectly zeroed.\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.2.5",
+          "quote": "An endpoint using AccECN feedback MUST always\nreconcile the information provided in the ACE field with that in any\nAccECN Option, so that the state of the ACE-related packet counter\ncan be relied on if future feedback does not carry an AccECN Option.\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.2.5",
+          "quote": "If either endpoint detects that the s.ceb counter has increased but\nthe s.cep has not (and by testing ACK coverage it is certain how much\nthe ACE field has wrapped), and if there is no explanation other than\nan invalid protocol transition due to some form of feedback mangling,\nthe Data Sender MUST disable sending ECN-capable packets for the\nremainder of the half-connection by setting the IP-ECN field in all\nsubsequent packets to Not-ECT.\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.3",
+          "quote": "Importance of Congestion Control:  AccECN is for congestion control,\nwhich implementations SHOULD generally prioritize over other TCP\nOptions when there is insufficient space for all the options in\nuse.\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.3",
+          "quote": "If SACK has been negotiated [RFC2018], and the smallest\nrecommended AccECN Option would leave insufficient space for two\nSACK blocks on a particular ACK, the Data Receiver MUST give\nprecedence to the SACK option (total 18 octets), because loss\nfeedback is more critical.\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.3",
+          "quote": "Recommended Simple Scheme:  The Data Receiver SHOULD include an\nAccECN TCP Option on every scheduled ACK if any byte counter has\nincremented since the last ACK.\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.3",
+          "quote": "Whenever possible, it SHOULD\ninclude a field for every byte counter that has changed at some\ntime during the connection (see examples later).\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.3",
+          "quote": "Necessary Option Length:  When TCP Option space is limited, an AccECN\nTCP Option MAY be truncated to omit one or two fields from the end\nof the option, as indicated by the permitted variants listed in\nTable 5, provided that the counter(s) that have changed since the\nprevious AccECN TCP Option are not omitted.\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.3",
+          "quote": "If there is insufficient space to include an AccECN TCP Option\ncontaining the counter(s) that have changed since the previous\nAccECN TCP Option, then the entire AccECN TCP Option MUST be\nomitted.\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.3",
+          "quote": "Change-Triggered AccECN TCP Options:  If an arriving packet\nincrements a different byte counter to that incremented by the\nprevious packet, the Data Receiver SHOULD feed it back in an\nAccECN Option on the next scheduled ACK.\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.3",
+          "quote": "*  the Data Receiver SHOULD include a counter that has continued\nto increment on the next scheduled ACK following a change-\ntriggered AccECN TCP Option;\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.3",
+          "quote": "*  while the same counter continues to increment, it SHOULD\ninclude the counter every n ACKs as consistently as possible,\nwhere n can be chosen by the implementer;\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.3",
+          "quote": "*  it SHOULD always include an AccECN Option if the r.ceb counter\nis incrementing and it MAY include an AccECN Option if r.e0b or\nr.e1b is incrementing;\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.3",
+          "quote": "*  it SHOULD include each counter at least once for every 2^22\nbytes incremented to prevent overflow during continual\nrepetition.\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3",
+          "quote": "When a Data Receiver sends an AccECN Option, it MUST set the Kind\nfield to 172 if using Order 0, or to 174 if using Order 1.\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3",
+          "quote": "The length field MUST indicate which fields are\npresent as follows:\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3",
+          "quote": "All implementations of a Data Sender that read any AccECN Option MUST\nbe able to read AccECN Options of any of the above lengths.\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3",
+          "quote": "For\nforward compatibility, if the AccECN Option is of any other length,\nimplementations MUST use those whole 3-octet fields that fit within\nthe length and ignore the remainder of the option, treating it as\npadding.\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3",
+          "quote": "It is RECOMMENDED\nto implement both sending and receiving of AccECN Options.\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3",
+          "quote": "Even if a developer does not implement\nlogic to understand received AccECN Options, it is RECOMMENDED that\nthey implement logic to send AccECN Options.\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3",
+          "quote": "If a Data Receiver intends to send an AccECN Option at any time\nduring the rest of the connection, it is RECOMMENDED to also test\npath traversal of the AccECN Option as specified in Section 3.2.3.2.\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc9768#section-3.2",
+          "quote": "*  The Data Receiver MUST increment the CE packet counter (r.cep),\nfor every Acceptable packet that it receives with the CE code\npoint in the IP-ECN field, including CE-marked control packets and\nretransmissions but excluding CE on SYN packets (SYN=1; ACK=0).\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc9768#section-3.2",
+          "quote": "*  A Data Receiver that supports sending of AccECN TCP Options MUST\nincrement the r.ceb, r.e0b, or r.e1b byte counters by the number\nof TCP payload octets in Acceptable packets marked with the CE,\nECT(0), and ECT(1) codepoint in their IP-ECN field, including any\npayload octets on control packets and retransmissions, but not\nincluding any payload octets on SYN packets (SYN=1; ACK=0).\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc9768#section-3.2",
+          "quote": "Whenever a Data Receiver feeds back the value of any counter, it MUST\nreport the most recent value, no matter whether it is in a pure ACK,\nor an ACK piggybacked on a packet used by the other half-connection,\nwhether a new payload data or a retransmission.\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc9768#section-3.3.2",
+          "quote": "However, to comply with the present AccECN specification, a middlebox\nMUST NOT change the ACE field; or those fields of an AccECN Option\nthat are currently specified in Section 3.2.3; or any AccECN field\ncovered by integrity protection (e.g., [RFC5925]).\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc9768#section-4",
+          "quote": "[RFC8311] also strengthened the statement that\n\"ECT(0) SHOULD be used\" to a \"MUST\" (see [RFC8311] for the\ndetails).\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc9768#section-4",
+          "quote": "|  the TCP data receiver SHOULD ignore the ECN field on arriving\n|  data packets that are outside of the receiver's current window.\n"
+        },
+        {
+          "target": "https://www.rfc-editor.org/rfc/rfc9768#section-7",
+          "quote": "Uses of these experimental\noptions SHOULD migrate to use the new option kinds (172 and 174).\n"
+        }
+      ]
     }
   }
 }

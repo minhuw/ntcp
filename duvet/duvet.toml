@@ -304,6 +304,9 @@ source = "https://www.rfc-editor.org/rfc/rfc3493"
 format = "ietf"
 
 # Selected Tier-1 TCP/IPv6 standards (AccECN, IPv6 Flow Label, F-RTO, D-SACK undo, Eifel Step 9 undo, ABE, SYN cookies, Time-Based Loss Detection).
+[[requirement]]
+pattern = "workbench/duvet/requirements/**/rfc9768/*.toml"
+
 [[specification]]
 source = "https://www.rfc-editor.org/rfc/rfc9768"
 format = "ietf"

@@ -1,0 +1,161 @@
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc9768#appendix-A.2.1"
+quote = """
+If missing acknowledgement numbers arrive later (due to reordering),
+Section 3.2.2.5.2 says "the Data Sender MAY attempt to neutralize the
+effect of any action it took based on a conservative assumption that
+it later found to be incorrect".
+"""
+reason = "Optional conservative-wrap neutralization declined: ntcp refutes conservative optionless wrap debt for future CE reconciliation via s_cep_at_ceb but does not undo prior congestion window reductions upon late reordered ACKs."
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc9768#section-3.1.4.1"
+quote = """
+Implementers MAY use other fall-back strategies if they are found to
+be more effective, e.g., attempting to negotiate AccECN on the SYN
+only once or more than twice (most appropriate during high levels of
+congestion).
+"""
+reason = "Alternative SYN fall-back strategies not used: ntcp implements the primary recommended section 3.1.4.1 strategy (1st SYN retransmission keeps (1,1,1), 2nd+ clears (0,0,0) with identical ISN)."
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc9768#section-3.1.4.1"
+quote = """
+Whichever fall-back strategy is used, the TCP initiator SHOULD cache
+failed connection attempts.
+"""
+reason = "Cross-connection AccECN blackhole caching is out of scope: ntcp maintains AccECN fallback state strictly per connection in AccEcnState without cross-connection failure caches."
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc9768#section-3.1.4.1"
+quote = """
+If it does, it SHOULD NOT give up
+attempting to negotiate AccECN on the SYN of subsequent connection
+attempts until it is clear that the blockage is persistently and
+specifically due to AccECN.
+"""
+reason = "Cross-connection cache persistence threshold is inapplicable because ntcp does not implement cross-connection AccECN failure caching (section 3.1.4.1 #5)."
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc9768#section-3.1.5"
+quote = """
+-  MAY acknowledge a valid SYN arriving with (AE,CWR,ECE) =
+(0,0,0) by sending a SYN/ACK with (AE,CWR,ECE) = (0,0,0).
+"""
+reason = "Optional (0,0,0) SYN/ACK reply to a (0,0,0) SYN when already in AccECN mode is not selected: ntcp implements the primary recommended section 3.1.5 SHOULD behavior of emitting an AccECN SYN/ACK reflecting the latest SYN IP-ECN, falling back to (0,0,0) only on 2nd+ SYN/ACK timeout per section 3.2.3.2.2."
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc9768#section-3.2.2.5.1"
+quote = """
+If the arrivals of a number of data packets are all processed as one
+event, e.g., using large receive offload (LRO) or generic receive
+offload (GRO), both the above rules SHOULD be interpreted as
+requiring multiple ACKs to be emitted back to back (for each
+transition and for each sequence of 'n' CE marks).
+"""
+reason = "Deliberate high-performance single-ACK LRO/GRO receive policy explicitly permitted by RFC 9768 section 3.2.2.5.1: ntcp-native::gro excludes CE packets from coalescing, and for externally coalesced CE aggregates Connection counts every constituent CE segment in r.cep and emits one immediate ACK per receive event."
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc9768#section-3.2.2.5.1"
+quote = """
+Instead, any specification that allows ECN-capable pure
+ACKs MUST make sending ACKs of ACKs conditional on measures to
+distinguish ACKs of ACKs from DupACKs (see for example [ECN++]).
+"""
+reason = "Applies only to specifications enabling ECN-capable pure ACKs (such as ECN++); ntcp always transmits pure ACK segments as Not-ECT per RFC 3168 section 6.1.4."
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc9768#section-3.2.2.5.2"
+quote = """
+If missing acknowledgement numbers arrive later (reordering) and
+prove that the counter did not cycle, the Data Sender MAY attempt to
+neutralize the effect of any action it took based on a conservative
+assumption that it later found to be incorrect.
+"""
+reason = "Optional conservative-wrap neutralization declined: ntcp refutes conservative optionless wrap debt for future CE reconciliation via s_cep_at_ceb without reversing earlier congestion window cuts on late reordered ACKs."
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.2.2"
+quote = """
+The TCP Server MAY
+try to send another packet with an AccECN Option at a later point
+during the connection but it ought to monitor if that packet got lost
+as well, in which case it SHOULD disable the sending of AccECN
+Options for this half-connection.
+"""
+reason = "Optional Server later re-probing with AccECN Options after SYN/ACK fallback is declined: ntcp conservatively latches outgoing AccECN Options disabled for the half-connection upon SYN/ACK option fallback."
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.2.2"
+quote = """
+Implementers MAY use other fall-back strategies if they are found to
+be more effective (e.g., retrying an AccECN Option for a second time
+before fall-back -- most appropriate during high levels of
+congestion).
+"""
+reason = "Alternative Server SYN/ACK fall-back strategies not used: ntcp implements the primary section 3.2.3.2.2 strategy (1st retx omits AccECN Option, 2nd+ clears (0,0,0) while remaining in AccECN mode)."
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.2.2"
+quote = """
+Again, implementers MAY use other
+fall-back strategies such as attempting to retransmit a second
+segment with an AccECN Option before fall-back, and/or caching
+whether AccECN Options are blocked for subsequent connections.
+"""
+reason = "Alternative Client first-data fall-back strategies and cross-connection AccECN Option blackhole caching are not implemented: ntcp implements the primary section 3.2.3.2.2 single-attempt fallback without cross-connection caches."
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.2.2"
+quote = """
+Such a host MAY detect
+loss of ACKs carrying the AccECN Option by detecting whether the
+acknowledged data always reappears as a retransmission.
+"""
+reason = "Optional ACK-only host heuristic inferring AccECN Option drops from repeated peer data retransmissions is not implemented."
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.2.2"
+quote = """
+In such
+cases, the host SHOULD disable the sending of the AccECN Option for
+this half-connection.
+"""
+reason = "Disabling outgoing AccECN Options from the optional ACK-loss heuristic is inapplicable because ntcp does not implement the section 3.2.3.2.2 #7 heuristic."
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.2.2"
+quote = """
+Either host MAY include AccECN Options in one or more subsequent
+segments to retest whether AccECN Options can traverse the path.
+"""
+reason = "Optional later re-testing of AccECN Option path traversal on subsequent segments is not implemented."
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.2.2"
+quote = """
+Similarly, an AccECN endpoint MAY separately memorize which data
+packets carried an AccECN Option and disable the sending of AccECN
+Options if the loss probability of those packets is significantly
+higher than that of all other data packets in the same connection.
+"""
+reason = "Optional per-packet memorization comparing loss probability of AccECN-Option data packets against non-option data packets is not implemented."
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.3"
+quote = """
+Whenever possible, it SHOULD
+include a field for every byte counter that has changed at some
+time during the connection (see examples later).
+"""
+reason = "Deliberate minimal-field truncation policy per section 3.2.3.3 #5 (matching Linux AccECN): ntcp encodes only the byte counter(s) that changed since the previous committed AccECN Option to minimize per-ACK option overhead and preserve payload and SACK budget."
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc9768#section-3.3.2"
+quote = """
+However, to comply with the present AccECN specification, a middlebox
+MUST NOT change the ACE field; or those fields of an AccECN Option
+that are currently specified in Section 3.2.3; or any AccECN field
+covered by integrity protection (e.g., [RFC5925]).
+"""
+reason = "Middlebox non-modification requirement is outside host TCP endpoint scope: ntcp is a TCP endpoint stack, not a network middlebox."

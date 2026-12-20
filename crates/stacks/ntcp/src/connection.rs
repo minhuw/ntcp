@@ -4966,10 +4966,21 @@ impl Connection {
             {
                 self.recommit_reserved_ack(undo);
             }
+            let had_accecn_opt = d.accecn_option.is_some();
             if let Some(opt) = d.accecn_option.take() {
                 self.cold.accecn.commit_option(opt);
                 if d.accecn_third_ack {
                     self.cold.accecn.set_third_ack_sent_with_opt(true);
+                }
+            }
+            if !d.syn && data && self.accecn {
+                if d.fresh_data && self.cold.accecn.client_first_data_opt_pending() {
+                    self.cold.accecn.set_client_first_data_opt_pending(false);
+                    if had_accecn_opt {
+                        self.cold.accecn.set_client_first_data_opt_sent(true);
+                    }
+                } else if !d.fresh_data && self.cold.accecn.client_first_data_opt_sent() {
+                    self.cold.accecn.set_client_first_data_opt_sent(false);
                 }
             }
             if !d.syn && self.accecn {
@@ -6406,13 +6417,123 @@ impl Connection {
 
     /// RFC 9768 §3.1 Table 2 handshake negotiation (and classic/not-ECN fallback).
     //= https://www.rfc-editor.org/rfc/rfc9768#section-3.1.1
-    //# During the TCP three-way handshake at the start of a connection, to request more Accurate ECN feedback the TCP Client (host A) MUST set the TCP flags (AE,CWR,ECE) = (1,1,1) in the initial SYN segment. If a TCP Server (host B) that is AccECN-enabled receives a SYN with the above three flags set, it MUST set both its half-connections into AccECN mode. Then it MUST set the AE, CWR, and ECE TCP flags on the SYN/ACK to the combination in the top block of Table 2 that feeds back the IP-ECN field that arrived on the SYN.
+    //# If a TCP Server (host B) that is AccECN-enabled receives a SYN with
+    //# the above three flags set, it MUST set both its half-connections into
+    //# AccECN mode.
+    //= https://www.rfc-editor.org/rfc/rfc9768#section-3.1.1
+    //# Once a TCP Client (A) has sent the above SYN to declare that it
+    //# supports AccECN, and once it has received the above SYN/ACK segment
+    //# that confirms that the TCP Server supports AccECN, the TCP Client
+    //# MUST set both its half-connections into AccECN mode.
+    //= https://www.rfc-editor.org/rfc/rfc9768#section-3.1.1
+    //# The TCP Client
+    //# MUST NOT enter AccECN mode (or any feedback mode) before it has
+    //# received the first SYN/ACK.
+    //= https://www.rfc-editor.org/rfc/rfc9768#section-3.1.1
+    //# It is RECOMMENDED that the AccECN protocol be implemented alongside
+    //# Selective Acknowledgement (SACK) [RFC2018].
+    //= https://www.rfc-editor.org/rfc/rfc9768#section-3.1.1
+    //# If SACK is implemented
+    //# with AccECN, Duplicate Selective Acknowledgement (D-SACK) [RFC2883]
+    //# MUST also be implemented.
+    //= https://www.rfc-editor.org/rfc/rfc9768#section-3.1.2
+    //# Therefore,
+    //# as soon as an AccECN-capable TCP Client (A) receives the SYN/ACK
+    //# shown, it MUST set both its half-connections into the feedback
+    //# mode shown in the rightmost column.
+    //= https://www.rfc-editor.org/rfc/rfc9768#section-3.1.2
+    //# If the TCP Client has set
+    //# itself into Classic ECN feedback mode, it MUST comply with
+    //# [RFC3168].
+    //= https://www.rfc-editor.org/rfc/rfc9768#section-3.1.2
+    //# When an AccECN-enabled TCP Server (B) receives a SYN with
+    //# (AE,CWR,ECE) = (0,1,1), it MUST do one of the following:
+    //= https://www.rfc-editor.org/rfc/rfc9768#section-3.1.2
+    //# Then it MUST comply with [RFC3168].
+    //= https://www.rfc-editor.org/rfc/rfc9768#section-3.1.2
+    //# When an AccECN-enabled TCP Server (B) receives a SYN with
+    //# (AE,CWR,ECE) = (0,0,0), it MUST set both its half-connections
+    //# into the Not ECN feedback mode, return a SYN/ACK with
+    //# (AE,CWR,ECE) = (0,0,0) as shown, and continue with ECN disabled.
+    //= https://www.rfc-editor.org/rfc/rfc9768#section-3.1.2
+    //# Such broken
+    //# TCP Servers (B) cannot support ECN; so as soon as an AccECN-
+    //# capable TCP Client (A) receives such a broken SYN/ACK, it MUST
+    //# fall back to Not ECN mode for both its half-connections and
+    //# continue with ECN disabled.
+    //= https://www.rfc-editor.org/rfc/rfc9768#section-3.1.2
+    //# Host A MUST then enter the same feedback mode as it would have
+    //# entered had it been a responding host and received the same SYN.
     //= https://www.rfc-editor.org/rfc/rfc9768#section-3.1.3
-    //# If a TCP Client sent a SYN requesting AccECN feedback with (AE,CWR,ECE) = (1,1,1) and then receives a SYN/ACK with the currently reserved combination (AE,CWR,ECE) = (1,0,1) but it does not have logic specific to such a combination, the Client MUST enable AccECN mode as if the SYN/ACK confirmed that the Server supported AccECN and as if it fed back that the IP-ECN field on the SYN had arrived unchanged.
+    //# If a TCP Server that implements AccECN receives a SYN with the three
+    //# TCP header flags (AE,CWR,ECE) set to any combination other than
+    //# (0,0,0), (0,1,1), or (1,1,1) and it does not have logic specific to
+    //# such a combination, the Server MUST negotiate the use of AccECN as if
+    //# the three flags had been set to (1,1,1).
+    //= https://www.rfc-editor.org/rfc/rfc9768#section-3.1.3
+    //# If a TCP Client sent a SYN requesting AccECN feedback with
+    //# (AE,CWR,ECE) = (1,1,1) and then receives a SYN/ACK with the currently
+    //# reserved combination (AE,CWR,ECE) = (1,0,1) but it does not have
+    //# logic specific to such a combination, the Client MUST enable AccECN
+    //# mode as if the SYN/ACK confirmed that the Server supported AccECN and
+    //# as if it fed back that the IP-ECN field on the SYN had arrived
+    //# unchanged.
+    //= https://www.rfc-editor.org/rfc/rfc9768#section-3.1.5
+    //# -  MUST NOT switch into a different feedback mode from the one it
+    //# first entered according to Table 2, no matter whether it
+    //# subsequently receives valid SYNs or Acceptable SYN/ACKs of
+    //# different types;
+    //= https://www.rfc-editor.org/rfc/rfc9768#section-3.1.5
+    //# -  MUST reset the connection with a RST packet, if it receives a
+    //# 'Classic' ECN-setup SYN with (AE,CWR,ECE) = (0,1,1) and a SYN
+    //# requesting AccECN feedback during the same handshake;
+    //= https://www.rfc-editor.org/rfc/rfc9768#section-3.1.5
+    //# -  MUST reset the connection with a RST packet, if it receives
+    //# 'Classic' ECN-setup SYN/ACK with (AE,CWR,ECE) = (0,0,1) and a
+    //# SYN/ACK agreeing to use AccECN feedback during the same
+    //# handshake.
+    //= https://www.rfc-editor.org/rfc/rfc9768#section-3.1.5
+    //# -  MUST feed back the IP-ECN field on the latest valid SYN or
+    //# acceptable SYN/ACK to arrive.
+    //= https://www.rfc-editor.org/rfc/rfc9768#section-3.1.5
+    //# -  SHOULD acknowledge a valid SYN arriving with (AE,CWR,ECE) =
+    //# (0,0,0) by emitting an AccECN SYN/ACK (with the appropriate
+    //# combination of TCP-ECN flags to feed back the IP-ECN field of
+    //# this latest SYN);
+    //= https://www.rfc-editor.org/rfc/rfc9768#section-3.1.5
+    //# -  SHOULD respond to any subsequent valid SYN using a SYN/ACK with
+    //# (AE,CWR,ECE) = (0,0,0), even if the SYN is offering to
+    //# negotiate Classic ECN or AccECN feedback mode.
+    //= https://www.rfc-editor.org/rfc/rfc9768#section-3.1.5
+    //# -  MUST feed back the information in the IP-ECN field of incoming
+    //# packets using Accurate ECN feedback, as specified in
+    //# Section 3.2.
+    //= https://www.rfc-editor.org/rfc/rfc9768#section-3.1.5
+    //# -  MUST NOT use reception of packets with ECT set in the IP-ECN
+    //# field as an implicit signal that the peer is ECN-capable.
+    //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.2
+    //# A host MUST NOT interpret the three flags as a
+    //# 3-bit ACE field on any segment with SYN=1 (whether ACK is 0 or 1), or
+    //# if AccECN negotiation is incomplete or has not succeeded.
     //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.2.2
-    //# If a TCP Server in AccECN mode receives a CE mark in the IP-ECN field of a SYN (SYN=1, ACK=0), it MUST NOT increment r.cep (it remains at its initial value of 5).
+    //# *  If a TCP Server in AccECN mode receives a CE mark in the IP-ECN
+    //# field of a SYN (SYN=1, ACK=0), it MUST NOT increment r.cep (it
+    //# remains at its initial value of 5).
+    //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.2.2
+    //# *  If a TCP Client in AccECN mode receives CE feedback in the TCP
+    //# flags of a SYN/ACK, it MUST NOT increment s.cep (it remains at its
+    //# initial value of 5) so that it stays in step with r.cep on the
+    //# Server.
+    //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.2.2
+    //# *  If a TCP Client in AccECN mode receives a CE mark in the IP-ECN
+    //# field of a SYN/ACK, it MUST increment r.cep, but no more than once
+    //# no matter how many CE-marked SYN/ACKs it receives (i.e.,
+    //# incremented from 5 to 6, but no further).
     //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.2.3
-    //# If this comparison implies an invalid transition (defined below) of the IP-ECN field, for the remainder of the half-connection the Client is advised to send non-ECN-capable packets, but it still ought to respond to any feedback of CE markings (explained below). However, the TCP Client MUST remain in the AccECN feedback mode and it MUST continue to feed back any ECN markings on arriving packets (in its role as Data Receiver).
+    //# However, the TCP Client MUST
+    //# remain in the AccECN feedback mode and it MUST continue to feed
+    //# back any ECN markings on arriving packets (in its role as Data
+    //# Receiver).
     fn learn_ecn_handshake(&mut self, segment: &Segment<'_>, traffic_class: u8) -> bool {
         let h = segment.header;
         if h.flags & ACK != 0 {
@@ -6464,7 +6585,7 @@ impl Connection {
                         }
                         self.cold.accecn.count_rx_bytes(synack_ip_ecn, segment.payload.len());
                         if let Some(opt) = segment.options.accecn {
-                            let _ = self.cold.accecn.on_handshake_option(opt);
+                            let _ = self.cold.accecn.on_handshake_option(opt, false);
                         }
                         if self.cold.syn_payload_sent != 0 {
                             let syn_data_start = self.cold.iss.wrapping_add(1);
@@ -6528,6 +6649,9 @@ impl Connection {
                         st.set_peer_hs_ip_ecn(synack_ip_ecn);
                         st.phase = AccEcnPhase::ClientThirdAckPending;
                         st.set_third_ack_pending(true);
+                        if !self.cold.passive_open {
+                            st.set_client_first_data_opt_pending(true);
+                        }
                         st.set_bleached(mangled);
                         // RFC 9768 §3.1.4.1 / §3.1.5: Client entering AccECN mode may still
                         // set ECT even if it previously sent a (0,0,0) SYN retry.
@@ -6539,7 +6663,7 @@ impl Connection {
                         }
                         st.count_rx_bytes(synack_ip_ecn, segment.payload.len());
                         if let Some(opt) = segment.options.accecn {
-                            let _ = st.on_handshake_option(opt);
+                            let _ = st.on_handshake_option(opt, false);
                         }
                         if self.cold.syn_payload_sent != 0 {
                             let syn_data_start = self.cold.iss.wrapping_add(1);
@@ -10241,6 +10365,14 @@ impl Connection {
         //= reason=Selected RFC5961 mitigation challenges and drops synchronized non-handshake SYN regardless of TS presence/sequence, under the existing bounded challenge budget. Narrow RFC7323 missing-TS SHOULD departure accepts no data/ACK/metadata/TS updates; valid/stale TS still traverse PAWS and RST remains exempt. Precedence/output rollback matrix covers all three TS cases.
         //# After sending the acknowledgment, TCP MUST drop the unacceptable
         //# segment and stop processing further.
+        //= https://www.rfc-editor.org/rfc/rfc9768#section-3.1.5
+        //# -  SHOULD ignore the TCP-ECN flags in SYNs or SYN/ACKs that are
+        //# received after the implementation reaches the ESTABLISHED
+        //# state, in line with the general TCP approach [RFC9293];
+        //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.2.1
+        //# The TCP Client MUST also use the handshake encoding for the pure ACK
+        //# of any retransmitted SYN/ACK that confirms that the TCP Server
+        //# supports AccECN.
         if h.flags & (SYN | RST) == SYN && !self.handshake_pending() {
             if self.accecn
                 && !self.cold.passive_open
@@ -10734,6 +10866,12 @@ impl Connection {
                         fb.flight_after == 0,
                     );
                 } else if !self.cold.accecn.s_cep_disabled() {
+                    if let Some(opt) = segment.options.accecn
+                        && (opt.ee0b() == Some(0) || opt.ee1b() == Some(0))
+                    {
+                        self.cold.accecn.set_rx_opt_disabled(true);
+                        self.cold.accecn.set_tx_opt_disabled(true);
+                    }
                     let fb = self.accecn_feedback_input(segment, true);
                     let out = self.cold.accecn.on_established_ack(&fb);
                     self.cold.accecn.prune_acked_ranges(
@@ -10833,6 +10971,27 @@ impl Connection {
         ov_start
     }
 
+    //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.2.5.1
+    //# Change-Triggered ACKs:  An AccECN Data Receiver SHOULD emit an ACK
+    //# whenever a data packet marked CE arrives after the previous packet
+    //# was not CE.
+    //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.2.5.1
+    //# Increment-Triggered ACKs:  An AccECN receiver of a packet MUST emit
+    //# an ACK if 'n' CE marks have arrived since the previous ACK.
+    //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.2.5.1
+    //# If
+    //# there is unacknowledged data at the receiver, 'n' SHOULD be 2.
+    //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.2.5.1
+    //# If
+    //# there is no unacknowledged data at the receiver, 'n' SHOULD be 3
+    //# and MUST be no less than 3.
+    //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.2.5.1
+    //# In either case, 'n' MUST be no
+    //# greater than 7.
+    //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.2.5.1
+    //# All
+    //# that is necessary here is to require that these ACKs of ACKs MUST NOT
+    //# contain any SACK blocks (which would normally not happen anyway).
     fn account_accecn_rx(
         &mut self,
         traffic_class: u8,
@@ -10859,7 +11018,16 @@ impl Connection {
                 .saturating_add(ce_pkts.min(u64::from(u8::MAX)) as u8);
             let has_unacked_data = self.unacked_segments != 0 || has_data_or_fin;
             let threshold = if has_unacked_data { 2u8 } else { 3u8 };
-            if has_data_or_fin || self.cold.accecn.ce_since_ack >= threshold {
+            if !has_unacked_data
+                && !self.ack_pending
+                && !self.receive.has_sack_blocks()
+                && self.cold.accecn.ce_since_ack >= threshold
+            {
+                // RFC 9768 §3.2.2.5.1: ACKs of ACKs (when no unacked/OOO data is present)
+                // MUST NOT contain any SACK blocks.
+                self.cold.accecn.set_suppress_sack_once(true);
+                self.immediate_ack();
+            } else if has_data_or_fin || self.cold.accecn.ce_since_ack >= threshold {
                 self.immediate_ack();
             }
         }
@@ -10871,6 +11039,9 @@ impl Connection {
     /// rejected constituent is never delivered via whole-aggregate trimming) and exact
     /// constituent segment/byte counts for AccECN, using an O(1) bounding-range check to
     /// skip per-segment OOO tree lookups whenever the OOO cache does not overlap `[next, eff_end)`.
+    //= https://www.rfc-editor.org/rfc/rfc9768#section-4
+    //# |  the TCP data receiver SHOULD ignore the ECN field on arriving
+    //# |  data packets that are outside of the receiver's current window.
     fn plan_gro_rx(
         &mut self,
         seq: Seq,
@@ -11245,6 +11416,16 @@ impl Connection {
                         })))
             {
                 self.cold.accecn.set_peer_established(true);
+                self.cold.accecn.set_client_first_data_opt_pending(false);
+            }
+            if self.cold.accecn.client_first_data_opt_sent()
+                && ack.after(
+                    self.cold
+                        .iss
+                        .wrapping_add(1 + self.cold.syn_payload_sent as u32),
+                )
+            {
+                self.cold.accecn.set_client_first_data_opt_sent(false);
             }
             // Receiver side (§3.2.1 / §3.3.4): increment r_cep by coalesced segment count
             // on EVERY acceptable CE packet (including pure ACKs, FIN, retransmissions, and
@@ -11332,6 +11513,12 @@ impl Connection {
                     }
                     synack_ce
                 } else if !self.cold.accecn.s_cep_disabled() {
+                    if let Some(opt) = segment.options.accecn
+                        && (opt.ee0b() == Some(0) || opt.ee1b() == Some(0))
+                    {
+                        self.cold.accecn.set_rx_opt_disabled(true);
+                        self.cold.accecn.set_tx_opt_disabled(true);
+                    }
                     let fb = self.accecn_feedback_input(segment, true);
                     let out = self.cold.accecn.on_established_ack(&fb);
                     if fb.advancing_ack {
@@ -15694,6 +15881,13 @@ impl Connection {
         let reset = if STREAM { None } else { self.pending_rst };
         let challenge = !STREAM && reset.is_none() && self.challenge_ack_pending;
         let syn = !STREAM && reset.is_none() && !challenge && self.syn_pending;
+        //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.2.1
+        //# If an AccECN TCP Client intends to acknowledge the SYN/ACK
+        //# with a packet that does not satisfy these conditions (e.g., it has
+        //# data to include on the ACK), it SHOULD first send a pure ACK that
+        //# does satisfy these conditions (see Section 5.2), so that it can feed
+        //# back which of the four values of the IP-ECN field arrived on the SYN/
+        //# ACK.
         let accecn_third_ack = !STREAM
             && reset.is_none()
             && !syn
@@ -16013,11 +16207,69 @@ impl Connection {
                         .max(1) as usize,
                 )
             });
+        //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.2.1
+        //# The TCP Client MUST NOT include an AccECN TCP Option on the SYN.
+        //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.2.1
+        //# A TCP Server that confirms its support for AccECN (in response to an
+        //# AccECN SYN from the Client as described in Section 3.1) SHOULD
+        //# include an AccECN TCP Option on the SYN/ACK.
+        //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.2.1
+        //# A TCP Client that has successfully negotiated AccECN SHOULD include
+        //# an AccECN Option in the first ACK at the end of the three-way
+        //# handshake.
+        //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.2.1
+        //# However, this first ACK is not delivered reliably, so the
+        //# TCP Client SHOULD also include an AccECN Option on the first data
+        //# segment it sends (if it ever sends one).
+        //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.2.2
+        //# To expedite connection setup in deployment scenarios
+        //# where AccECN path traversal might be problematic, the TCP Server
+        //# SHOULD retransmit the SYN/ACK, but with no AccECN Option.
+        //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.2.2
+        //# If the TCP Client detects that the first data segment it sent with an
+        //# AccECN Option was lost, in deployment scenarios where AccECN path
+        //# traversal might be problematic, it SHOULD fall back to no AccECN
+        //# Option on the retransmission.
+        //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.3
+        //# Importance of Congestion Control:  AccECN is for congestion control,
+        //# which implementations SHOULD generally prioritize over other TCP
+        //# Options when there is insufficient space for all the options in
+        //# use.
+        //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.3
+        //# If SACK has been negotiated [RFC2018], and the smallest
+        //# recommended AccECN Option would leave insufficient space for two
+        //# SACK blocks on a particular ACK, the Data Receiver MUST give
+        //# precedence to the SACK option (total 18 octets), because loss
+        //# feedback is more critical.
         let mut accecn_option_len = 0;
         if !STREAM && reset.is_none() && self.accecn && !self.cold.accecn.tx_opt_disabled() {
             let syn_ack = syn && self.cold.irs.is_some();
-            // RFC 9768 §3.2.3.1 / §3.2.3.2.2: NEVER emit AccECN option on SYN (SYN=1, ACK=0),
-            // omit on retried SYN-ACK or retried 3rd-leg ACK to avoid option-blackhole stalls.
+            let unsent_now =
+                self.send.len() > self.snd_nxt.distance_from(self.send_base) as usize;
+            let accecn_first_data_opt = !syn
+                && !accecn_third_ack
+                && !retransmit
+                && !tlp
+                && !probe
+                && !keepalive
+                && !challenge
+                && self.cold.accecn.client_first_data_opt_pending()
+                && self.sack_recovery.is_none()
+                && self.sack_post_rto.is_none()
+                && !self.congestion.in_recovery()
+                && live
+                && unsent_now;
+            let accecn_first_data_retx = !syn
+                && !accecn_third_ack
+                && self.cold.accecn.client_first_data_opt_sent()
+                && (retransmit
+                    || tlp
+                    || self.sack_recovery.is_some()
+                    || self.sack_post_rto.is_some()
+                    || self.congestion.in_recovery());
+            // RFC 9768 §3.2.3.2.1 / §3.2.3.2.2: NEVER emit AccECN option on SYN (SYN=1, ACK=0),
+            // omit on retried SYN-ACK, retried 3rd-leg ACK, or retransmitted first client data
+            // segment to avoid option-blackhole stalls.
             let allow_opt = if syn {
                 syn_ack
                     && self.cold.accecn.phase == AccEcnPhase::ServerSynRcvd
@@ -16026,7 +16278,7 @@ impl Connection {
             } else if accecn_third_ack {
                 !self.cold.accecn.third_ack_omit_opt()
             } else {
-                true
+                !accecn_first_data_retx
             };
             if allow_opt {
                 let control_payload = usize::from(
@@ -16035,8 +16287,6 @@ impl Connection {
                 let accecn_cap = self.path_payload_limit().min(output_limit);
                 let base_avail = (40 - option_len)
                     .min(accecn_cap.saturating_sub(20 + option_len + control_payload));
-                let unsent_now =
-                    self.send.len() > self.snd_nxt.distance_from(self.send_base) as usize;
                 // Never classify a data retransmission / recovery / probe / PTB repair as
                 // pure control, and never let optional AccECN options leave < 1 byte of payload.
                 let may_carry_data = live
@@ -16058,8 +16308,10 @@ impl Connection {
                         .min(accecn_cap.saturating_sub(20 + option_len + 1))
                         .min(data_mss.saturating_sub(sack_option_len + 1))
                 };
-                if let Some(opt) =
-                    self.cold.accecn.select_option(syn_ack || accecn_third_ack, avail)
+                if let Some(opt) = self
+                    .cold
+                    .accecn
+                    .select_option(syn_ack || accecn_third_ack || accecn_first_data_opt, avail)
                 {
                     let padded = opt.padded_len();
                     options.accecn = Some(opt);
@@ -17122,12 +17374,81 @@ impl Connection {
                 urgent_pointer = distance.min(65535) as u16;
             }
         }
+        //= https://www.rfc-editor.org/rfc/rfc9768#section-3.1.1
+        //# Then it MUST set the AE, CWR, and ECE TCP flags on the
+        //# SYN/ACK to the combination in the top block of Table 2 that feeds
+        //# back the IP-ECN field that arrived on the SYN.
+        //= https://www.rfc-editor.org/rfc/rfc9768#section-3.1.1
+        //# The TCP
+        //# Server MUST NOT set one of these four combinations of flags on the
+        //# SYN/ACK unless the preceding SYN requested support for AccECN as
+        //# above.
+        //= https://www.rfc-editor.org/rfc/rfc9768#section-3.1.2
+        //# Then host A MUST send the same SYN/ACK as it would have sent had
+        //# it been a responding host.
+        //= https://www.rfc-editor.org/rfc/rfc9768#section-3.1.3
+        //# However, an AccECN Client
+        //# implementation MUST NOT send a SYN with any combination other than
+        //# the three listed.
+        //= https://www.rfc-editor.org/rfc/rfc9768#section-3.1.4.1
+        //# If the sender of an AccECN SYN (the TCP Client) times out before
+        //# receiving the SYN/ACK, it SHOULD attempt to negotiate the use of
+        //# AccECN at least one more time by continuing to set all three TCP-ECN
+        //# flags (AE,CWR,ECE) = (1,1,1) on the first retransmitted SYN (using
+        //# the usual retransmission timeouts).
+        //= https://www.rfc-editor.org/rfc/rfc9768#section-3.1.4.1
+        //# If this first retransmission
+        //# also fails to be acknowledged, in deployment scenarios where AccECN
+        //# path traversal might be problematic, the TCP Client SHOULD send
+        //# subsequent retransmissions of the SYN with the three TCP-ECN flags
+        //# cleared (AE,CWR,ECE) = (0,0,0).
+        //= https://www.rfc-editor.org/rfc/rfc9768#section-3.1.4.1
+        //# Such a retransmitted SYN MUST use
+        //# the same initial sequence number (ISN) as the original SYN.
+        //= https://www.rfc-editor.org/rfc/rfc9768#section-3.1.5
+        //# -  MUST NOT send a 'Classic' ECN-setup SYN [RFC3168] with
+        //# (AE,CWR,ECE) = (0,1,1) and a SYN with (AE,CWR,ECE) = (1,1,1)
+        //# requesting AccECN feedback within the same connection;
+        //= https://www.rfc-editor.org/rfc/rfc9768#section-3.1.5
+        //# -  MUST NOT send a 'Classic' ECN-setup SYN/ACK [RFC3168] with
+        //# (AE,CWR,ECE) = (0,0,1) and a SYN/ACK agreeing to use AccECN
+        //# feedback within the same connection;
+        //= https://www.rfc-editor.org/rfc/rfc9768#section-3.1.5
+        //# If for any reason a host is not willing to provide ECN feedback on a
+        //# particular TCP connection, it SHOULD clear the AE, CWR, and ECE flags
+        //# in all SYN and/or SYN/ACK packets that it sends.
+        //= https://www.rfc-editor.org/rfc/rfc9768#section-3.1.5
+        //# -  MUST NOT set ECT if it is in Not ECN feedback mode.
+        //= https://www.rfc-editor.org/rfc/rfc9768#section-3.1.5
+        //# -  SHOULD set an ECT codepoint in the IP header of packets to
+        //# indicate to the network that the transport is capable and
+        //# willing to participate in ECN for this packet;
+        //= https://www.rfc-editor.org/rfc/rfc9768#section-3.1.5
+        //# -  MAY not set ECT on any packet (for instance if it has reason to
+        //# believe such a packet would be blocked).
+        //= https://www.rfc-editor.org/rfc/rfc9768#section-3.1.5
+        //# -  MUST NOT set ECT on any packet for the rest of the connection,
+        //# if it has received or sent at least one valid SYN or Acceptable
+        //# SYN/ACK with (AE,CWR,ECE) = (0,0,0) during the handshake.
+        //= https://www.rfc-editor.org/rfc/rfc9768#section-3.1.5
+        //# -  MUST NOT set CWR to indicate that it has received and responded
+        //# to indications of congestion.
+        //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.2.2
+        //# If this
+        //# retransmission times out, to expedite connection setup, the TCP
+        //# Server SHOULD retransmit the SYN/ACK with (AE,CWR,ECE) = (0,0,0) and
+        //# no AccECN Option, but it remains in AccECN feedback mode (per
+        //# Section 3.1.5).
+        //= https://www.rfc-editor.org/rfc/rfc9768#section-4
+        //# [RFC8311] also strengthened the statement that
+        //# "ECT(0) SHOULD be used" to a "MUST" (see [RFC8311] for the
+        //# details).
         let accecn_client_syn = syn
             && self.state == State::SynSent
             && self.config.ecn
             && self.config.ecn_initiate
             && self.config.accecn
-            && !self.syn_timed_out
+            && !(self.syn_timed_out && self.cold.syn_retransmissions >= 1)
             && !self.ecn_sent_plain;
         let accecn_server_synack = syn
             && self.accecn
@@ -17278,10 +17599,20 @@ impl Connection {
             flags |= ECE | if flags & ACK == 0 { CWR } else { 0 };
         } else if reset.is_none() && !syn {
             if self.accecn {
+                //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.2
+                //# On such a packet, a Data Receiver MUST encode the 3 least
+                //# significant bits of its r.cep counter into the ACE field that it
+                //# feeds back to the Data Sender.
                 //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.2.1
-                //# If the TCP Client (A) in AccECN mode uses a pure ACK with no SACK blocks to acknowledge the SYN/ACK, it MUST use the binary encoding in Table 3 when writing the ACE field (which is the same as the encoding used on the SYN/ACK in Table 2).
+                //# If the TCP Client (A) in AccECN mode uses a pure ACK with no SACK
+                //# blocks to acknowledge the SYN/ACK, it MUST use the binary encoding in
+                //# Table 3 when writing the ACE field (which is the same as the encoding
+                //# used on the SYN/ACK in Table 2).
                 //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.2.2
-                //# Whenever the Data Receiver sends an ACK with SYN=0 (with or without data), unless the handshake encoding in Section 3.2.2.1 applies, the Data Receiver MUST encode the least significant 3 bits of its r.cep counter into the ACE field (see Appendix A.2).
+                //# Whenever the Data Receiver sends an ACK with SYN=0 (with or without
+                //# data), unless the handshake encoding in Section 3.2.2.1 applies, the
+                //# Data Receiver MUST encode the least significant 3 bits of its r.cep
+                //# counter into the ACE field (see Appendix A.2).
                 let ace = if accecn_third_ack {
                     ip_ecn_to_handshake_ace(self.cold.accecn.peer_hs_ip_ecn())
                 } else {
@@ -17782,6 +18113,16 @@ impl Connection {
             self.cold.accecn.commit_option(opt);
         }
         if !reserve && count != 0 && !keepalive && self.accecn {
+            if !syn && !probe {
+                if !retransmitted && self.cold.accecn.client_first_data_opt_pending() {
+                    self.cold.accecn.set_client_first_data_opt_pending(false);
+                    if options.accecn.is_some() {
+                        self.cold.accecn.set_client_first_data_opt_sent(true);
+                    }
+                } else if retransmitted && self.cold.accecn.client_first_data_opt_sent() {
+                    self.cold.accecn.set_client_first_data_opt_sent(false);
+                }
+            }
             let data_start = seq.wrapping_add(u32::from(syn));
             let data_end = data_start.wrapping_add(count as u32);
             let wire_seg = segmentation.map_or(count, |s| s.segment_payload_len.min(count));

@@ -2844,13 +2844,19 @@ fn verify_real_conn_all_round8_scenarios() {
         };
         let mut pair = AccEcnPairHarness::new(cfg.clone(), cfg, 1000, 5000, 1, None);
         pair.complete_handshake(2);
-        pair.cli_write(&vec![0xaa; 9000]);
+        // Seg 0 carries RFC 9768 §3.2.3.2.1 first-data 12B AccECN option (988B payload);
+        // segs 1..9 carry 1000B each -> 8988B = 9 segments total.
+        pair.cli_write(&vec![0xaa; 8988]);
         let mut segs = Vec::new();
         while let Some((pkt, ecn)) = pair.cli_tx(10) {
             assert_eq!(ecn, 2);
             segs.push(pkt);
         }
         assert_eq!(segs.len(), 9);
+        assert!(
+            wire::parse(pair.cli_ip(), &segs[0]).unwrap().options.accecn.is_some(),
+            "RFC 9768 §3.2.3.2.1: client first data segment must carry AccECN option"
+        );
         // Drop seg[0]; deliver seg[1..9] clean and strip AccECN option on SACK ACKs.
         for (i, s) in segs.iter().enumerate().skip(1) {
             pair.srv_rx(20 + i as u64, 2, s);
@@ -2967,14 +2973,14 @@ fn verify_real_conn_all_round8_scenarios() {
         };
         let mut pair = AccEcnPairHarness::new(cfg.clone(), cfg, 1000, 5000, 1, None);
         pair.complete_handshake(2);
-        pair.cli_write(&vec![0x11; 1000]);
+        pair.cli_write(&vec![0x11; 988]);
         let (d0, _) = pair.cli_tx(10).unwrap();
         pair.srv_rx(11, 2, &d0);
         let (a0, _) = pair.srv_tx(11).unwrap();
         pair.cli_rx(12, 0, &strip_accecn_opt(pair.srv_ip(), &a0));
         assert_eq!(pair.cli_snapshot().s_cep, 5);
 
-        // 8x1000B CE (intermediate ACKs dropped) + 1x1000B clean -> 1-field EE0B=2001!
+        // 8x1000B CE (intermediate ACKs dropped) + 1x1000B clean -> 1-field EE0B=1989!
         pair.cli_write(&vec![0xee; 9000]);
         let mut last_ack = Vec::new();
         for i in 0..9u64 {
@@ -2987,7 +2993,7 @@ fn verify_real_conn_all_round8_scenarios() {
             }
         }
         let seg = wire::parse(pair.srv_ip(), &last_ack).unwrap();
-        assert_eq!(seg.options.accecn.and_then(|o| o.ee0b()), Some(2001));
+        assert_eq!(seg.options.accecn.and_then(|o| o.ee0b()), Some(1989));
         assert_eq!(seg.options.accecn.and_then(|o| o.eceb()), None);
         let cwnd_before = pair.cli_snapshot().cwnd;
         pair.cli_rx(40, 0, &last_ack);
@@ -3003,6 +3009,12 @@ fn verify_real_conn_all_round8_scenarios() {
         };
         let mut pair = AccEcnPairHarness::new(cfg.clone(), cfg, 1000, 5000, 1, None);
         pair.complete_handshake(2);
+        // Drain client's 1st data segment (carrying §3.2.3.2.1 AccECN option) so the next 8 segments are full 1000B.
+        pair.cli_write(b"init");
+        let (init_d, _) = pair.cli_tx(5).unwrap();
+        pair.srv_rx(6, 2, &init_d);
+        let (init_a, _) = pair.srv_tx(6).unwrap();
+        pair.cli_rx(7, 0, &init_a);
         // Send 8x1000B clean -> optionless ACK triggers conservative +8 wrap (s_cep: 5 -> 13).
         pair.cli_write(&vec![0xaa; 8000]);
         let mut last_ack = Vec::new();
@@ -4030,8 +4042,10 @@ impl ModelL4A {
         };
         let mut pair = AccEcnPairHarness::new(cli_cfg, srv_cfg, 1000, 5000, 1, None);
         pair.complete_handshake(2);
-        let written = pair.cli_write(&[0xaa; 9000]);
-        assert_eq!(written, 9000);
+        // Seg 0 carries RFC 9768 §3.2.3.2.1 first-data 12B AccECN option (988B payload);
+        // segs 1..9 carry 1000B each -> 8988B = 9 segments total.
+        let written = pair.cli_write(&[0xaa; 8988]);
+        assert_eq!(written, 8988);
         let mut segs = Vec::with_capacity(9);
         while let Some((pkt, ecn)) = pair.cli_tx(10) {
             assert_eq!(ecn, 2);
@@ -6086,6 +6100,22 @@ fn differential_gso_batch_commit_equals_per_segment_commit() {
         };
         let (mut cli_g, mut srv_g, cid_g, sid_g) = make_ep_pair(cfg.clone(), cfg.clone());
         let (mut cli_s, mut srv_s, cid_s, sid_s) = make_ep_pair(cfg.clone(), cfg);
+        // Drain client's 1st data segment (carrying RFC 9768 §3.2.3.2.1 AccECN option) on both
+        // pairs so subsequent writes exercise pure GSO vs scalar equality.
+        for (cli, srv, cid, sid) in [
+            (&mut cli_g, &mut srv_g, cid_g, sid_g),
+            (&mut cli_s, &mut srv_s, cid_s, sid_s),
+        ] {
+            cli.write(cid, b"init").unwrap();
+            let p0 = ep_tx_one(cli, 5).unwrap();
+            assert!(wire::parse(p0.0, &p0.2).unwrap().options.accecn.is_some());
+            srv.input_with_traffic_class(6, p0.0, p0.1, &p0.2).unwrap();
+            let mut tmp = [0u8; 64];
+            let _ = srv.read(sid, &mut tmp);
+            if let Some(a0) = ep_tx_one(srv, 6) {
+                cli.input_with_traffic_class(7, a0.0, a0.1, &a0.2).unwrap();
+            }
+        }
         cli_g.write(cid_g, &vec![0xaa; 8000]).unwrap();
         cli_s.write(cid_s, &vec![0xaa; 8000]).unwrap();
 
@@ -6243,6 +6273,19 @@ fn differential_gso_batch_commit_equals_per_segment_commit() {
         };
         let (mut cli_g, mut srv_g, cid_g, sid_g) = make_ep_pair(cfg.clone(), cfg.clone());
         let (mut cli_s, mut srv_s, cid_s, sid_s) = make_ep_pair(cfg.clone(), cfg);
+        for (cli, srv, cid, sid) in [
+            (&mut cli_g, &mut srv_g, cid_g, sid_g),
+            (&mut cli_s, &mut srv_s, cid_s, sid_s),
+        ] {
+            cli.write(cid, b"init").unwrap();
+            let p0 = ep_tx_one(cli, 5).unwrap();
+            srv.input_with_traffic_class(6, p0.0, p0.1, &p0.2).unwrap();
+            let mut tmp = [0u8; 64];
+            let _ = srv.read(sid, &mut tmp);
+            if let Some(a0) = ep_tx_one(srv, 6) {
+                cli.input_with_traffic_class(7, a0.0, a0.1, &a0.2).unwrap();
+            }
+        }
         cli_g
             .enable_output_reservations_with_gso(
                 2,
@@ -6408,6 +6451,661 @@ fn stateright_model3_negative_catches_legacy_bug8_and_bug10() {
         "Negative Bug #10 counterexample depth={}",
         bug10_ce.unwrap().into_actions().len()
     );
+}
+
+// =============================================================================
+// L4 BFS E: RFC 9768 Handshake Retx Fallback, Conflict RST, CE SYN/ACK Cap,
+//           SACK-Free ACK-of-ACKs, Client First-Data Option + Retx Fallback,
+//           Non-Zero Initial Option Baseline, and ECEB-without-ACE Mangling
+//           (Real-`Connection` Replay-BFS)
+// =============================================================================
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+enum ScenarioL4E {
+    /// Client SYN timeout fallback (§3.1.4.1 #1-#3) + Server (0,0,0) SYN ECT disable (§3.1.5 #15).
+    ClientSynFallback,
+    /// Server SYN/ACK timeout fallback (§3.2.3.2.2 #1-#2) + Client repeated CE SYN/ACK cap (§3.2.2.2 #4).
+    ServerSynAckFallbackAndCeCap,
+    /// Handshake Classic vs AccECN conflict RST (§3.1.5 #5, #6).
+    HandshakeConflictRst,
+    /// Client first data segment AccECN option + lost first-data retx fallback + SACK-free ACK-of-ACKs
+    /// (§3.2.3.2.1 #5, §3.2.3.2.2 #5, §3.2.2.5.1 #8).
+    FirstDataOptAndAckOfAcks,
+    /// Custom non-zero initial option baseline (§3.2.3.2.4 #4) + feedback mangling (§3.2.3.2.5 #2).
+    InitBaselineAndFeedbackMangling,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+enum ActionL4E {
+    Step1,
+    Step2,
+    Step3,
+    AltBranch,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct ObsL4E {
+    scenario: ScenarioL4E,
+    step: u8,
+    alt: bool,
+    cli: ConnObs,
+    srv: ConnObs,
+    syn_retx1_ace: u8,
+    syn_retx2_ace: u8,
+    syn_same_isn: bool,
+    srv_ect_after_plain_syn: u8,
+    synack_retx1_has_opt: bool,
+    synack_retx1_ace: u8,
+    synack_retx2_ace: u8,
+    srv_ect_after_plain_synack: u8,
+    cli_r_cep_after_2_ce_synacks: u64,
+    conflict_rst_emitted: bool,
+    first_data_has_opt: bool,
+    first_data_retx_has_opt: bool,
+    ack_of_acks_has_sack: bool,
+    ack_of_acks_emitted: bool,
+    custom_init_accepted: bool,
+    zero_init_disabled: bool,
+    mangled_disabled_ect: bool,
+    mangled_next_ecn: u8,
+    mangled_s_cep: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct StateL4E {
+    obs: ObsL4E,
+    trace: Vec<ActionL4E>,
+}
+
+struct ModelL4E;
+
+impl ModelL4E {
+    fn replay(scenario: ScenarioL4E, trace: &[ActionL4E]) -> Option<ObsL4E> {
+        let cfg = ConnectionConfig {
+            mss: 1000,
+            nagle: false,
+            delayed_ack_us: 0,
+            ecn: true,
+            ecn_initiate: true,
+            accecn: true,
+            sack: true,
+            timestamps: false,
+            initial_window: InitialWindow::Iw10,
+            ..ConnectionConfig::default()
+        };
+        let mut obs = ObsL4E {
+            scenario,
+            step: trace.len() as u8,
+            alt: false,
+            cli: ConnObs {
+                state_tag: state_tag(State::Closed),
+                is_accecn: false,
+                r_cep: 0,
+                s_cep: 0,
+                s_cep_at_ceb: 0,
+                r_e0b: 0,
+                r_ceb: 0,
+                r_e1b: 0,
+                s_e0b: 0,
+                s_ceb: 0,
+                s_e1b: 0,
+                cwnd: 0,
+                ssthresh: 0,
+                ecn_negotiated: false,
+                ecn_response: false,
+                ecn_paused: false,
+                snd_una: 0,
+                snd_nxt: 0,
+                rcv_nxt: 0,
+                has_pending_report: false,
+                has_sack_blocks: false,
+                ack_pending: false,
+                third_ack_pending: false,
+                bleached: false,
+            },
+            srv: ConnObs {
+                state_tag: state_tag(State::Closed),
+                is_accecn: false,
+                r_cep: 0,
+                s_cep: 0,
+                s_cep_at_ceb: 0,
+                r_e0b: 0,
+                r_ceb: 0,
+                r_e1b: 0,
+                s_e0b: 0,
+                s_ceb: 0,
+                s_e1b: 0,
+                cwnd: 0,
+                ssthresh: 0,
+                ecn_negotiated: false,
+                ecn_response: false,
+                ecn_paused: false,
+                snd_una: 0,
+                snd_nxt: 0,
+                rcv_nxt: 0,
+                has_pending_report: false,
+                has_sack_blocks: false,
+                ack_pending: false,
+                third_ack_pending: false,
+                bleached: false,
+            },
+            syn_retx1_ace: 0xff,
+            syn_retx2_ace: 0xff,
+            syn_same_isn: true,
+            srv_ect_after_plain_syn: 0xff,
+            synack_retx1_has_opt: true,
+            synack_retx1_ace: 0xff,
+            synack_retx2_ace: 0xff,
+            srv_ect_after_plain_synack: 0xff,
+            cli_r_cep_after_2_ce_synacks: 0,
+            conflict_rst_emitted: false,
+            first_data_has_opt: false,
+            first_data_retx_has_opt: true,
+            ack_of_acks_has_sack: true,
+            ack_of_acks_emitted: false,
+            custom_init_accepted: false,
+            zero_init_disabled: false,
+            mangled_disabled_ect: false,
+            mangled_next_ecn: 0xff,
+            mangled_s_cep: 0,
+        };
+
+        match scenario {
+            ScenarioL4E::ClientSynFallback => {
+                let mut pair = AccEcnPairHarness::new(cfg.clone(), cfg, 1000, 5000, 1, None);
+                let (sa1, _) = pair.srv_tx(2)?;
+                let mut now = 2u64;
+                let mut syn2 = Vec::new();
+                for &act in trace {
+                    match act {
+                        ActionL4E::Step1 => {
+                            let dl = pair.cli_next_deadline()?;
+                            now = dl;
+                            pair.cli_timeout(now);
+                            let (s1, _) = pair.cli_tx(now)?;
+                            let seg = wire::parse(pair.cli_ip(), &s1).unwrap();
+                            obs.syn_retx1_ace = seg.header.ace();
+                            obs.syn_same_isn &= seg.header.sequence == 1000;
+                        }
+                        ActionL4E::Step2 => {
+                            let dl = pair.cli_next_deadline()?;
+                            now = dl;
+                            pair.cli_timeout(now);
+                            let (s2, _) = pair.cli_tx(now)?;
+                            let seg = wire::parse(pair.cli_ip(), &s2).unwrap();
+                            obs.syn_retx2_ace = seg.header.ace();
+                            obs.syn_same_isn &= seg.header.sequence == 1000;
+                            syn2 = s2;
+                        }
+                        ActionL4E::Step3 => {
+                            now += 1;
+                            pair.srv_rx(now, 0, &syn2);
+                            let _ = pair.srv_tx(now);
+                            pair.cli_rx(now + 1, 0, &sa1);
+                            let (a3, _) = pair.cli_tx(now + 1)?;
+                            pair.srv_rx(now + 2, 0, &a3);
+                            pair.srv_write(b"srv-data");
+                            let (_, ecn) = pair.srv_tx(now + 3)?;
+                            obs.srv_ect_after_plain_syn = ecn;
+                        }
+                        _ => return None,
+                    }
+                }
+                obs.cli = pair.cli_snapshot().into();
+                obs.srv = pair.srv_snapshot().into();
+            }
+            ScenarioL4E::ServerSynAckFallbackAndCeCap => {
+                let mut pair = AccEcnPairHarness::new(cfg.clone(), cfg, 1000, 5000, 1, None);
+                let (sa0, _) = pair.srv_tx(2)?;
+                let mut now = 2u64;
+                let mut sa1 = Vec::new();
+                let mut sa2 = Vec::new();
+                for &act in trace {
+                    match act {
+                        ActionL4E::Step1 => {
+                            let dl = pair.srv_next_deadline()?;
+                            now = dl;
+                            pair.srv_timeout(now);
+                            let (p, _) = pair.srv_tx(now)?;
+                            let seg = wire::parse(pair.srv_ip(), &p).unwrap();
+                            obs.synack_retx1_has_opt = seg.options.accecn.is_some();
+                            obs.synack_retx1_ace = seg.header.ace();
+                            sa1 = p;
+                        }
+                        ActionL4E::Step2 => {
+                            let dl = pair.srv_next_deadline()?;
+                            now = dl;
+                            pair.srv_timeout(now);
+                            let (p, _) = pair.srv_tx(now)?;
+                            let seg = wire::parse(pair.srv_ip(), &p).unwrap();
+                            obs.synack_retx2_ace = seg.header.ace();
+                            sa2 = p;
+                        }
+                        ActionL4E::Step3 => {
+                            // Deliver 2 CE-marked SYN/ACKs (sa0 then retransmitted sa1) to client:
+                            // r_cep MUST increment from 5 to 6 AT MOST ONCE (§3.2.2.2 #4).
+                            pair.cli_rx(now + 1, 3, &sa0);
+                            let (a3, _) = pair.cli_tx(now + 1)?;
+                            pair.cli_rx(now + 2, 3, &sa1);
+                            let _ = pair.cli_tx(now + 2);
+                            obs.cli_r_cep_after_2_ce_synacks = pair.cli_snapshot().r_cep;
+                            // Complete server handshake and confirm server ECT disabled after (0,0,0) SYN/ACK.
+                            pair.srv_rx(now + 3, 0, &a3);
+                            pair.srv_write(b"srv");
+                            let (_, ecn) = pair.srv_tx(now + 4)?;
+                            obs.srv_ect_after_plain_synack = ecn;
+                            let _ = &sa2;
+                        }
+                        _ => return None,
+                    }
+                }
+                obs.cli = pair.cli_snapshot().into();
+                obs.srv = pair.srv_snapshot().into();
+            }
+            ScenarioL4E::HandshakeConflictRst => {
+                let mut pair = AccEcnPairHarness::new(cfg.clone(), cfg, 1000, 5000, 1, None);
+                let _ = pair.srv_tx(2)?;
+                let (cp, sp) = pair.cli_ports();
+                for &act in trace {
+                    match act {
+                        ActionL4E::Step1 => {
+                            // Server saw AccECN SYN (1,1,1); now receives Classic SYN (0,1,1) -> MUST RST (§3.1.5 #5).
+                            let mut h = Header {
+                                source_port: cp,
+                                destination_port: sp,
+                                sequence: 1000,
+                                acknowledgment: 0,
+                                flags: wire::SYN,
+                                ae: false,
+                                window: 32_768,
+                                urgent_pointer: 0,
+                            };
+                            h.set_ace(0b011);
+                            let pkt = encode_raw(pair.cli_ip(), h, &Options { mss: Some(1000), ..Options::default() }, &[]);
+                            pair.srv_rx(5, 0, &pkt);
+                            if let Some((rst, _)) = pair.srv_tx(5) {
+                                let seg = wire::parse(pair.srv_ip(), &rst).unwrap();
+                                obs.conflict_rst_emitted = (seg.header.flags & wire::RST) != 0;
+                            }
+                        }
+                        ActionL4E::AltBranch => {
+                            // Simultaneous open: client sent AccECN SYN, receives peer AccECN SYN (enters SynReceived),
+                            // then receives Classic SYN/ACK (0,0,1) -> MUST RST (§3.1.5 #6).
+                            obs.alt = true;
+                            let mut syn_h = Header {
+                                source_port: sp,
+                                destination_port: cp,
+                                sequence: 5000,
+                                acknowledgment: 0,
+                                flags: wire::SYN,
+                                ae: false,
+                                window: 32_768,
+                                urgent_pointer: 0,
+                            };
+                            syn_h.set_ace(0b111);
+                            let syn_pkt = encode_raw(pair.srv_ip(), syn_h, &Options { mss: Some(1000), ..Options::default() }, &[]);
+                            pair.cli_rx(3, 0, &syn_pkt);
+                            let _ = pair.cli_tx(3);
+                            let mut sa_h = Header {
+                                acknowledgment: 1001,
+                                flags: wire::SYN | wire::ACK,
+                                ..syn_h
+                            };
+                            sa_h.set_ace(0b001);
+                            let sa_pkt = encode_raw(pair.srv_ip(), sa_h, &Options { mss: Some(1000), ..Options::default() }, &[]);
+                            pair.cli_rx(4, 0, &sa_pkt);
+                            if let Some((rst, _)) = pair.cli_tx(4) {
+                                let seg = wire::parse(pair.cli_ip(), &rst).unwrap();
+                                obs.conflict_rst_emitted = (seg.header.flags & wire::RST) != 0;
+                            }
+                        }
+                        _ => return None,
+                    }
+                }
+                obs.cli = pair.cli_snapshot().into();
+                obs.srv = pair.srv_snapshot().into();
+            }
+            ScenarioL4E::FirstDataOptAndAckOfAcks => {
+                let mut pair = AccEcnPairHarness::new(cfg.clone(), cfg, 1000, 5000, 1, None);
+                let (sa, _) = pair.srv_tx(2)?;
+                pair.cli_rx(3, 0, &sa);
+                let (ack3, _) = pair.cli_tx(3)?;
+                let mut now = 4u64;
+                let mut d1 = Vec::new();
+                for &act in trace {
+                    match act {
+                        ActionL4E::Step1 => {
+                            // 3rd-leg ACK lost or delivered; client writes first data segment -> MUST carry AccECN option!
+                            pair.cli_write(b"hello-accecn");
+                            let (p, _) = pair.cli_tx(5)?;
+                            let seg = wire::parse(pair.cli_ip(), &p).unwrap();
+                            obs.first_data_has_opt = seg.options.accecn.is_some();
+                            d1 = p;
+                            now = 5;
+                        }
+                        ActionL4E::Step2 => {
+                            // First data segment lost -> RTO retransmission MUST omit AccECN option (§3.2.3.2.2 #5)!
+                            let dl = pair.cli_next_deadline()?;
+                            now = dl;
+                            pair.cli_timeout(now);
+                            let (retx, _) = pair.cli_tx(now)?;
+                            let seg = wire::parse(pair.cli_ip(), &retx).unwrap();
+                            obs.first_data_retx_has_opt = seg.options.accecn.is_some();
+                            // Deliver ack3 + retx to establish server cleanly.
+                            pair.srv_rx(now + 1, 0, &ack3);
+                            pair.srv_rx(now + 2, 0, &retx);
+                            let _ = pair.srv_read_all();
+                            if let Some((a, _)) = pair.srv_tx(now + 2) {
+                                pair.cli_rx(now + 3, 0, &a);
+                            }
+                        }
+                        ActionL4E::AltBranch => {
+                            // 3rd-leg ACK was lost; deliver client's first data segment directly -> server receives AccECN option!
+                            obs.alt = true;
+                            pair.srv_rx(now + 1, 2, &d1);
+                            let _ = pair.srv_read_all();
+                            if let Some((a, _)) = pair.srv_tx(now + 1) {
+                                pair.cli_rx(now + 2, 0, &a);
+                            }
+                        }
+                        ActionL4E::Step3 => {
+                            // Deliver 3 CE pure ACKs to server (no unacked/OOO data) -> ACK-of-ACKs MUST NOT carry SACK blocks!
+                            let (cp, sp) = pair.cli_ports();
+                            let cs = pair.cli_snapshot();
+                            let mut h = Header {
+                                source_port: cp,
+                                destination_port: sp,
+                                sequence: cs.snd_nxt,
+                                acknowledgment: cs.rcv_nxt,
+                                flags: ACK,
+                                ae: false,
+                                window: 65_535,
+                                urgent_pointer: 0,
+                            };
+                            h.set_ace((cs.r_cep & 7) as u8);
+                            let pure = encode_raw(pair.cli_ip(), h, &Options::default(), &[]);
+                            for k in 0..3u64 {
+                                pair.srv_rx(now + 10 + k, 3, &pure);
+                            }
+                            if let Some((aoa, _)) = pair.srv_tx(now + 15) {
+                                let seg = wire::parse(pair.srv_ip(), &aoa).unwrap();
+                                obs.ack_of_acks_emitted = true;
+                                obs.ack_of_acks_has_sack = seg.options.sack_blocks.iter().any(Option::is_some);
+                            }
+                        }
+                    }
+                }
+                obs.cli = pair.cli_snapshot().into();
+                obs.srv = pair.srv_snapshot().into();
+            }
+            ScenarioL4E::InitBaselineAndFeedbackMangling => {
+                let mut pair = AccEcnPairHarness::new(cfg.clone(), cfg, 1000, 5000, 1, None);
+                let (cp, sp) = pair.cli_ports();
+                for &act in trace {
+                    match act {
+                        ActionL4E::Step1 => {
+                            // SYN/ACK with non-standard non-zero initial counters (EE0B=42, EE1B=99):
+                            // MUST be accepted without phantom credit (§3.2.3.2.4 #4).
+                            let mut sa_h = Header {
+                                source_port: sp,
+                                destination_port: cp,
+                                sequence: 5000,
+                                acknowledgment: 1001,
+                                flags: wire::SYN | wire::ACK,
+                                ae: false,
+                                window: 32_768,
+                                urgent_pointer: 0,
+                            };
+                            sa_h.set_ace(0b010);
+                            let custom_opt = AccEcnOption::new(AccEcnOrder::Order0, 3, 42, 0, 99).unwrap();
+                            let sa = encode_raw(
+                                pair.srv_ip(),
+                                sa_h,
+                                &Options { mss: Some(1000), accecn: Some(custom_opt), ..Options::default() },
+                                &[],
+                            );
+                            pair.cli_rx(2, 0, &sa);
+                            let (a3, _) = pair.cli_tx(2)?;
+                            let _ = wire::parse(pair.cli_ip(), &a3).unwrap();
+                            let cs = pair.cli_snapshot();
+                            obs.custom_init_accepted = cs.is_accecn && cs.s_e0b == 42 && cs.s_e1b == 99 && !cs.bleached;
+                        }
+                        ActionL4E::Step2 => {
+                            // Send 1 ECT data segment, then receive feedback with ECEB += payload_len
+                            // while ACE stays 5 (raw_d_cep == 0, < 8 ECT pkts sent) -> feedback mangling!
+                            // MUST disable ECT for remainder of half-connection (§3.2.3.2.5 #2).
+                            pair.cli_write(&[0x55; 500]);
+                            let (d1, ecn1) = pair.cli_tx(10)?;
+                            assert_eq!(ecn1, 2);
+                            let d1_seg = wire::parse(pair.cli_ip(), &d1).unwrap();
+                            let plen = d1_seg.payload.len() as u32;
+                            let mut ack_h = Header {
+                                source_port: sp,
+                                destination_port: cp,
+                                sequence: 5001,
+                                acknowledgment: 1001 + plen,
+                                flags: ACK,
+                                ae: false,
+                                window: 32_768,
+                                urgent_pointer: 0,
+                            };
+                            ack_h.set_ace(5); // Mangled: ACE did NOT increment!
+                            let mangled_opt = AccEcnOption::new(AccEcnOrder::Order0, 3, 42, plen, 99).unwrap();
+                            let ack = encode_raw(
+                                pair.srv_ip(),
+                                ack_h,
+                                &Options { accecn: Some(mangled_opt), ..Options::default() },
+                                &[],
+                            );
+                            pair.cli_rx(15, 0, &ack);
+                            let cs = pair.cli_snapshot();
+                            obs.mangled_disabled_ect = cs.bleached;
+                            obs.mangled_s_cep = cs.s_cep;
+                            pair.cli_write(&[0x66; 500]);
+                            let (_, ecn2) = pair.cli_tx(20)?;
+                            obs.mangled_next_ecn = ecn2;
+                        }
+                        ActionL4E::AltBranch => {
+                            // SYN/ACK with zeroed EE0B=0 -> disables AccECN options (§3.2.3.2.4 #2).
+                            obs.alt = true;
+                            let mut sa_h = Header {
+                                source_port: sp,
+                                destination_port: cp,
+                                sequence: 5000,
+                                acknowledgment: 1001,
+                                flags: wire::SYN | wire::ACK,
+                                ae: false,
+                                window: 32_768,
+                                urgent_pointer: 0,
+                            };
+                            sa_h.set_ace(0b010);
+                            let zero_opt = AccEcnOption::new(AccEcnOrder::Order0, 3, 0, 0, 1).unwrap();
+                            let sa = encode_raw(
+                                pair.srv_ip(),
+                                sa_h,
+                                &Options { mss: Some(1000), accecn: Some(zero_opt), ..Options::default() },
+                                &[],
+                            );
+                            pair.cli_rx(2, 0, &sa);
+                            let (a3, _) = pair.cli_tx(2)?;
+                            let a3_seg = wire::parse(pair.cli_ip(), &a3).unwrap();
+                            obs.zero_init_disabled = a3_seg.options.accecn.is_none();
+                        }
+                        _ => return None,
+                    }
+                }
+                obs.cli = pair.cli_snapshot().into();
+                obs.srv = pair.srv_snapshot().into();
+            }
+        }
+        Some(obs)
+    }
+}
+
+impl Model for ModelL4E {
+    type State = StateL4E;
+    type Action = ActionL4E;
+
+    fn init_states(&self) -> Vec<Self::State> {
+        [
+            ScenarioL4E::ClientSynFallback,
+            ScenarioL4E::ServerSynAckFallbackAndCeCap,
+            ScenarioL4E::HandshakeConflictRst,
+            ScenarioL4E::FirstDataOptAndAckOfAcks,
+            ScenarioL4E::InitBaselineAndFeedbackMangling,
+        ]
+        .into_iter()
+        .map(|s| StateL4E {
+            obs: Self::replay(s, &[]).unwrap(),
+            trace: Vec::new(),
+        })
+        .collect()
+    }
+
+    fn actions(&self, state: &Self::State, actions: &mut Vec<Self::Action>) {
+        let step = state.trace.len();
+        match state.obs.scenario {
+            ScenarioL4E::ClientSynFallback | ScenarioL4E::ServerSynAckFallbackAndCeCap => match step {
+                0 => actions.push(ActionL4E::Step1),
+                1 => actions.push(ActionL4E::Step2),
+                2 => actions.push(ActionL4E::Step3),
+                _ => {}
+            },
+            ScenarioL4E::HandshakeConflictRst => {
+                if step == 0 {
+                    actions.push(ActionL4E::Step1);
+                    actions.push(ActionL4E::AltBranch);
+                }
+            }
+            ScenarioL4E::FirstDataOptAndAckOfAcks => match step {
+                0 => actions.push(ActionL4E::Step1),
+                1 => {
+                    actions.push(ActionL4E::Step2);
+                    actions.push(ActionL4E::AltBranch);
+                }
+                2 => actions.push(ActionL4E::Step3),
+                _ => {}
+            },
+            ScenarioL4E::InitBaselineAndFeedbackMangling => match step {
+                0 => {
+                    actions.push(ActionL4E::Step1);
+                    actions.push(ActionL4E::AltBranch);
+                }
+                1 if !state.obs.alt => actions.push(ActionL4E::Step2),
+                _ => {}
+            },
+        }
+    }
+
+    fn next_state(&self, state: &Self::State, action: Self::Action) -> Option<Self::State> {
+        let mut trace = state.trace.clone();
+        trace.push(action);
+        let obs = Self::replay(state.obs.scenario, &trace)?;
+        Some(StateL4E { obs, trace })
+    }
+
+    fn properties(&self) -> Vec<Property<Self>> {
+        vec![
+            Property::always("syn_fallback_1st_111_2nd_000_same_isn_and_srv_no_ect", |_, st: &StateL4E| {
+                let o = &st.obs;
+                if o.scenario != ScenarioL4E::ClientSynFallback {
+                    return true;
+                }
+                o.syn_same_isn
+                    && (o.syn_retx1_ace == 0xff || o.syn_retx1_ace == 0b111)
+                    && (o.syn_retx2_ace == 0xff || o.syn_retx2_ace == 0b000)
+                    && (o.srv_ect_after_plain_syn == 0xff || (o.srv_ect_after_plain_syn == 0 && o.srv.is_accecn))
+            }),
+            Property::always("synack_fallback_and_ce_cap_once", |_, st: &StateL4E| {
+                let o = &st.obs;
+                if o.scenario != ScenarioL4E::ServerSynAckFallbackAndCeCap {
+                    return true;
+                }
+                (o.step < 1 || (!o.synack_retx1_has_opt && o.synack_retx1_ace == 0b010))
+                    && (o.step < 2 || o.synack_retx2_ace == 0b000)
+                    && (o.step < 3
+                        || (o.cli_r_cep_after_2_ce_synacks == 6
+                            && o.srv_ect_after_plain_synack == 0
+                            && o.srv.is_accecn))
+            }),
+            Property::always("handshake_conflict_always_rsts", |_, st: &StateL4E| {
+                let o = &st.obs;
+                o.scenario != ScenarioL4E::HandshakeConflictRst
+                    || o.step == 0
+                    || (o.conflict_rst_emitted
+                        && if o.alt {
+                            o.cli.state_tag == state_tag(State::Closed)
+                        } else {
+                            o.srv.state_tag == state_tag(State::Closed)
+                        })
+            }),
+            Property::always("first_data_opt_retx_fallback_and_sack_free_aoa", |_, st: &StateL4E| {
+                let o = &st.obs;
+                if o.scenario != ScenarioL4E::FirstDataOptAndAckOfAcks {
+                    return true;
+                }
+                (o.step < 1 || o.first_data_has_opt)
+                    && (o.step < 2 || o.alt || !o.first_data_retx_has_opt)
+                    && (o.step < 3 || (o.ack_of_acks_emitted && !o.ack_of_acks_has_sack))
+            }),
+            Property::always("init_baseline_and_feedback_mangling_disables_ect", |_, st: &StateL4E| {
+                let o = &st.obs;
+                if o.scenario != ScenarioL4E::InitBaselineAndFeedbackMangling {
+                    return true;
+                }
+                if o.alt {
+                    o.zero_init_disabled
+                } else {
+                    (o.step < 1 || o.custom_init_accepted)
+                        && (o.step < 2
+                            || (o.mangled_disabled_ect
+                                && o.mangled_next_ecn == 0
+                                && o.mangled_s_cep == 5))
+                }
+            }),
+            Property::sometimes("reached_syn_fallback_and_srv_no_ect", |_, st: &StateL4E| {
+                st.obs.scenario == ScenarioL4E::ClientSynFallback && st.obs.step == 3
+            }),
+            Property::sometimes("reached_synack_fallback_and_ce_cap", |_, st: &StateL4E| {
+                st.obs.scenario == ScenarioL4E::ServerSynAckFallbackAndCeCap && st.obs.step == 3
+            }),
+            Property::sometimes("reached_syn_conflict_rst", |_, st: &StateL4E| {
+                st.obs.scenario == ScenarioL4E::HandshakeConflictRst && st.obs.step == 1 && !st.obs.alt
+            }),
+            Property::sometimes("reached_synack_conflict_rst", |_, st: &StateL4E| {
+                st.obs.scenario == ScenarioL4E::HandshakeConflictRst && st.obs.step == 1 && st.obs.alt
+            }),
+            Property::sometimes("reached_first_data_retx_and_aoa", |_, st: &StateL4E| {
+                st.obs.scenario == ScenarioL4E::FirstDataOptAndAckOfAcks && st.obs.step == 3 && !st.obs.alt
+            }),
+            Property::sometimes("reached_lost_ack3_first_data_opt_delivery", |_, st: &StateL4E| {
+                st.obs.scenario == ScenarioL4E::FirstDataOptAndAckOfAcks && st.obs.step == 3 && st.obs.alt
+            }),
+            Property::sometimes("reached_feedback_mangling_ect_disable", |_, st: &StateL4E| {
+                st.obs.scenario == ScenarioL4E::InitBaselineAndFeedbackMangling && st.obs.step == 2
+            }),
+            Property::sometimes("reached_zeroed_init_option_disable", |_, st: &StateL4E| {
+                st.obs.scenario == ScenarioL4E::InitBaselineAndFeedbackMangling && st.obs.alt && st.obs.step == 1
+            }),
+        ]
+    }
+}
+
+#[test]
+fn stateright_l4_e_handshake_fallback_first_data_opt_and_mangling() {
+    let checker = ModelL4E
+        .checker()
+        .threads(num_threads())
+        .spawn_bfs()
+        .join();
+    eprintln!(
+        "L4 BFS E (Handshake Fallback / Conflict RST / First-Data Opt / Mangling Real-Connection Replay-BFS): unique_states={} total_states={}",
+        checker.unique_state_count(),
+        checker.state_count()
+    );
+    report_and_assert_checker_with_summary(&checker, "L4 BFS E", |st| {
+        format!("scenario={:?} step={} alt={}", st.obs.scenario, st.obs.step, st.obs.alt)
+    });
 }
 
 fn num_threads() -> usize {

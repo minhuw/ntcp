@@ -46,9 +46,13 @@ pub struct Header {
 
 impl Header {
     /// 3-bit Accurate ECN field `(AE, CWR, ECE)` (RFC 9768 §3.1).
+    //= https://www.rfc-editor.org/rfc/rfc9768#section-7
+    //# Uses of these experimental
+    //# options SHOULD migrate to use the new option kinds (172 and 174).
     //= https://www.rfc-editor.org/rfc/rfc9768#section-3.1.1
-    //= reason=Wire codec helper for the 3-bit ACE field (AE, CWR, ECE); handshake negotiation is implemented in Connection::learn_ecn_handshake.
-    //# During the TCP three-way handshake at the start of a connection, to request more Accurate ECN feedback the TCP Client (host A) MUST set the TCP flags (AE,CWR,ECE) = (1,1,1) in the initial SYN segment. If a TCP Server (host B) that is AccECN-enabled receives a SYN with the above three flags set, it MUST set both its half-connections into AccECN mode. Then it MUST set the AE, CWR, and ECE TCP flags on the SYN/ACK to the combination in the top block of Table 2 that feeds back the IP-ECN field that arrived on the SYN.
+    //# During the TCP three-way handshake at the start of a connection, to
+    //# request more Accurate ECN feedback the TCP Client (host A) MUST set
+    //# the TCP flags (AE,CWR,ECE) = (1,1,1) in the initial SYN segment.
     #[inline]
     pub const fn ace(&self) -> u8 {
         ((self.ae as u8) << 2)
@@ -127,7 +131,11 @@ impl AccEcnOption {
     }
 
     //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3
-    //# When a Data Receiver sends an AccECN Option, it MUST set the Kind field to 172 if using Order 0, or to 174 if using Order 1.
+    //# When a Data Receiver sends an AccECN Option, it MUST set the Kind
+    //# field to 172 if using Order 0, or to 174 if using Order 1.
+    //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3
+    //# The length field MUST indicate which fields are
+    //# present as follows:
     pub const fn kind(self) -> u8 {
         match self.order {
             AccEcnOrder::Order0 => ACCECN0_KIND,
@@ -444,6 +452,15 @@ fn walk_options_into(mut bytes: &[u8], outgoing: bool, options: &mut Options) ->
                         options.fast_open = if fast_open_seen { None } else { cookie.ok() };
                         fast_open_seen = true;
                     }
+                    //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3
+                    //# All implementations of a Data Sender that read any AccECN Option MUST
+                    //# be able to read AccECN Options of any of the above lengths.
+                    //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3
+                    //# For
+                    //# forward compatibility, if the AccECN Option is of any other length,
+                    //# implementations MUST use those whole 3-octet fields that fit within
+                    //# the length and ignore the remainder of the option, treating it as
+                    //# padding.
                     ACCECN0_KIND | ACCECN1_KIND => {
                         let order = if kind == ACCECN0_KIND {
                             AccEcnOrder::Order0
@@ -1959,15 +1976,37 @@ mod tests {
     #[test]
     //= https://www.rfc-editor.org/rfc/rfc9768#section-3.1.1
     //= type=test
-    //= reason=Wire codec round-trip for the 3-bit ACE field (AE, CWR, ECE); full Table 2 handshake negotiation is verified in accecn_tests::table2_syn_synack_negotiation_matrix_and_syn_ce_non_increment.
-    //# During the TCP three-way handshake at the start of a connection, to request more Accurate ECN feedback the TCP Client (host A) MUST set the TCP flags (AE,CWR,ECE) = (1,1,1) in the initial SYN segment. If a TCP Server (host B) that is AccECN-enabled receives a SYN with the above three flags set, it MUST set both its half-connections into AccECN mode. Then it MUST set the AE, CWR, and ECE TCP flags on the SYN/ACK to the combination in the top block of Table 2 that feeds back the IP-ECN field that arrived on the SYN.
+    //# During the TCP three-way handshake at the start of a connection, to
+    //# request more Accurate ECN feedback the TCP Client (host A) MUST set
+    //# the TCP flags (AE,CWR,ECE) = (1,1,1) in the initial SYN segment.
     //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3
     //= type=test
-    //= reason=Verifies Kind 172 (Order 0) and Kind 174 (Order 1) across standard lengths 2/5/8/11 on TX/RX plus non-standard RX lengths >= 2 parsing min(3, (len - 2) / 3) complete 3-byte fields while ignoring trailing bytes.
-    //# When a Data Receiver sends an AccECN Option, it MUST set the Kind field to 172 if using Order 0, or to 174 if using Order 1.
+    //# When a Data Receiver sends an AccECN Option, it MUST set the Kind
+    //# field to 172 if using Order 0, or to 174 if using Order 1.
+    //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3
+    //= type=test
+    //# The length field MUST indicate which fields are
+    //# present as follows:
+    //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3
+    //= type=test
+    //# All implementations of a Data Sender that read any AccECN Option MUST
+    //# be able to read AccECN Options of any of the above lengths.
+    //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3
+    //= type=test
+    //# For
+    //# forward compatibility, if the AccECN Option is of any other length,
+    //# implementations MUST use those whole 3-octet fields that fit within
+    //# the length and ignore the remainder of the option, treating it as
+    //# padding.
     //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.2.1
     //= type=test
-    //# If there is somehow an AccECN Option on a SYN, it MUST be ignored when forwarded or received.
+    //# If
+    //# there is somehow an AccECN Option on a SYN, it MUST be ignored when
+    //# forwarded or received.
+    //= https://www.rfc-editor.org/rfc/rfc9768#section-7
+    //= type=test
+    //# Uses of these experimental
+    //# options SHOULD migrate to use the new option kinds (172 and 174).
     fn accecn_ae_flag_ace_helper_and_options_codec() {
         for ip in ips() {
             // AE flag round-trip across all 8 ACE values; reserved bits 3..1 always zero on TX.

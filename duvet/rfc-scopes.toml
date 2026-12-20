@@ -433,9 +433,9 @@ inventory = "duvet/rfc3493-additions.toml"
 [[rfc]]
 id = 9768
 document_status = "Standards Track"
-scope_kind = "selected-requirements"
-scope = "SELECTED: Accurate ECN (AccECN) wire codec (including RX non-standard option lengths >= 2), three-way handshake negotiation and Table 2/3/4 feedback (including Classic/Not-ECN fallback, retransmitted-SYN mode lock, simultaneous-open Table 4 handshake ACK, and reserved 0b101 forward compatibility), counter initialization and SYN CE non-increment, IP-ECN mangling/bleaching detection, post-handshake 3-bit ACE (with LRO/GRO coalesced CE segment counting) and 24-bit AccECN0/AccECN1 option encoding/decoding (including third-leg blackhole fallback), and TSO/GRO offload safety (disabling TSO/GSO whenever (r_cep & 0b010) != 0 even when allow_cwr is true, and preserving identical ACE across every segmented wire packet) in ntcp::wire, ntcp::connection, ntcp::endpoint, and ntcp-native::gro. AccECN SYN-cookie stateless re-entry (section 5.1) and middlebox/proxy rules (sections 3.3.1-3.3.3) are outside this inventory."
-extraction = "manual"
+scope_kind = "extracted-requirements"
+scope = "Document keyword requirements plus manual supplements; no full operative audit"
+extraction = "all"
 inventory = "duvet/rfc9768-additions.toml"
 
 [[rfc]]
