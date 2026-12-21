@@ -25,7 +25,10 @@ pub(crate) const fn fast_path_max_window(eff_mss: u16, max_payload_per_flight: u
 const PIPE_SLOT_CC_ACTIVE: u16 = 1 << 15;
 pub(crate) const PIPE_SLOT_WND_REM: u16 = 1 << 14;
 const PIPE_SLOT_MULTI_RX: u16 = 1 << 13;
+const PIPE_SLOT_SINGLE_RX_LEN: u16 = 1 << 12;
 const PIPE_SLOT_COUNT_MASK: u16 = 0x0fff;
+const FAST_PATH_STRICT_TS_BUDGET_THRESH: u32 = 1 << 22;
+const FAST_PATH_TS_BUDGET_HEADROOM: u32 = 2 << 20;
 
 pub const FAST_PATH_OK: u32 = 1 << 0;
 pub const FAST_PATH_FLAG_TIMESTAMPS: u32 = 1 << 1;
@@ -237,7 +240,7 @@ reason_enum! {
 
 reason_enum! {
     /// Structured fallback reason for fast-path TX prepare/emit calls.
-    pub enum FastPathTxFallbackReason(9) {
+    pub enum FastPathTxFallbackReason(10) {
         SlotNotFast = 0 => "slot_not_fast",
         PayloadLenInvalid = 1 => "payload_len_invalid",
         NoEgress = 2 => "no_egress",
@@ -247,6 +250,7 @@ reason_enum! {
         UnreadRxPending = 6 => "unread_rx_pending",
         PacingBlocked = 7 => "pacing_blocked",
         RetxRingFull = 8 => "retx_ring_full",
+        TimestampBudgetExceeded = 9 => "timestamp_budget_exceeded",
     }
 }
 
@@ -415,6 +419,7 @@ pub struct FastPathPipeTxPrepared {
     pub in_flight_segs: u16,
     pub(crate) slot: u32,
     pub(crate) burst_now_us: u32,
+    pub(crate) burst_ts_tick: u32,
     pub(crate) reply_len: u16,
     pub(crate) next_deficit_u32: u32,
 }
@@ -471,6 +476,7 @@ pub struct FastPathMultiTxPrepared {
     pub total_len: u32,
     pub(crate) slot: u32,
     pub(crate) burst_now_us: u32,
+    pub(crate) burst_ts_tick: u32,
     pub(crate) now: Instant,
     pub(crate) next_deficit_u32: u32,
     pub(crate) cwnd_limited: bool,
@@ -489,6 +495,9 @@ pub(crate) struct FastPathCandidateMeta {
     pub(crate) unacked_rx_segs: u16,
     pub(crate) unacked_rx_bytes: u32,
     pub(crate) last_ack_sent: u32,
+    pub(crate) ts_recent_at: Instant,
+    pub(crate) last_ts_tick: u64,
+    pub(crate) ts_tick_bytes: u32,
     pub(crate) rtt_sample_after: Instant,
     pub(crate) rcv_wnd_deficit_u32: u32,
     pub(crate) needs_cc_active: bool,
@@ -561,6 +570,10 @@ pub(crate) struct FastPathSlotMeta {
     pub(crate) unacked_rx_segs: u16,
     pub(crate) unacked_rx_bytes: u32,
     pub(crate) last_ack_sent: u32,
+    pub(crate) ts_recent_at: Instant,
+    pub(crate) last_ts_tick: u64,
+    pub(crate) ts_tick_bytes: u32,
+    pub(crate) ts_synced_snd_nxt: u32,
     pub(crate) cc_synced_tx_delta: u64,
     pub(crate) rtt_sample_after: Instant,
     pub(crate) rcv_wnd_deficit_u32: u32,
@@ -601,16 +614,30 @@ fn pipe_slot_flag(hot: &HotFastPathConn, bit: u16) -> bool {
 #[inline(always)] fn pipe_slot_cc_active(hot: &HotFastPathConn) -> bool { pipe_slot_flag(hot, PIPE_SLOT_CC_ACTIVE) }
 #[inline(always)] fn pipe_slot_wnd_rem(hot: &HotFastPathConn) -> bool { pipe_slot_flag(hot, PIPE_SLOT_WND_REM) }
 #[inline(always)] fn pipe_slot_multi_rx(hot: &HotFastPathConn) -> bool { pipe_slot_flag(hot, PIPE_SLOT_MULTI_RX) }
+#[inline(always)]
+fn pipe_slot_single_rx_len(hot: &HotFastPathConn) -> Option<u16> {
+    if hot.tx_slot != FAST_PATH_NONE_U16 && (hot.tx_slot & PIPE_SLOT_SINGLE_RX_LEN) != 0 {
+        debug_assert!(!hot.has_flight());
+        Some(hot.tx_slot & PIPE_SLOT_COUNT_MASK)
+    } else {
+        None
+    }
+}
+
+#[inline(always)]
+fn us64_from_us32_anchor(anchor_us64: u64, us32: u32) -> u64 {
+    let delta = us32.wrapping_sub(anchor_us64 as u32);
+    if delta < 0x8000_0000 {
+        anchor_us64.saturating_add(u64::from(delta))
+    } else {
+        anchor_us64.saturating_sub(u64::from(0u32.wrapping_sub(delta)))
+    }
+}
 
 impl FastPathSlotMeta {
     #[inline]
     pub(crate) fn us64_from_us32(&self, us32: u32) -> u64 {
-        let delta = us32.wrapping_sub(self.enter_now_us64 as u32);
-        if delta < 0x8000_0000 {
-            self.enter_now_us64.saturating_add(u64::from(delta))
-        } else {
-            self.enter_now_us64.saturating_sub(u64::from(0u32.wrapping_sub(delta)))
-        }
+        us64_from_us32_anchor(self.enter_now_us64, us32)
     }
 
     #[inline]
@@ -820,6 +847,18 @@ impl Endpoint {
     }
 
     /// Multi-in-flight pipelined RPC RX fast path (strictly 1-CL on 1-in-flight closed-loop hits).
+    //= https://www.rfc-editor.org/rfc/rfc7323#section-5.6
+    //= reason=Fast-path header prediction enforces H1 (PAWS timestamp check) and H2 (in-sequence header check with TS.Recent update) before accepting, falling back to slow-path H3 on any mismatch or special condition.
+    //# H1)  Check timestamp (same as step R1 above).
+    //#
+    //# H2)  Do header prediction: if the segment is next in sequence and if
+    //# there are no special conditions requiring additional processing,
+    //# accept the segment, record its timestamp, and skip H3.
+    //#
+    //# H3)  Process the segment normally, as specified in RFC 793.  This
+    //# includes dropping segments that are outside the window and
+    //# possibly sending acknowledgments, and queuing in-window,
+    //# out-of-sequence segments.
     #[inline]
     pub fn fast_path_rx_accept_pipelined(
         &mut self,
@@ -888,6 +927,9 @@ impl Endpoint {
         if let Some(opt12) = ts_opt {
             ts_hdr_wire = u32::from_ne_bytes(opt12[0..4].try_into().unwrap());
             ts_val = be_u32(opt12, 4);
+            //= https://www.rfc-editor.org/rfc/rfc7323#section-5.6
+            //= reason=Header prediction combines the H1 PAWS check into `bad` before any fast acceptance and classifies PawsFailed ahead of SeqOutOfOrder on fallback, ensuring H2 never bypasses H1.
+            //# It is therefore recommended that H2 follow H1.
             bad |= (ts_hdr_wire ^ ALIGNED_TSOPT_WIRE) | (ts_val.wrapping_sub(hot.ts_recent) >> 31);
         }
 
@@ -959,7 +1001,12 @@ impl Endpoint {
         else if clear_ato_floor { updated_flags &= !FAST_PATH_FLAG_ATO_AT_FLOOR; }
         if adaptive_rx_in_meta { updated_flags |= FAST_PATH_FLAG_RX_TIME_IN_META; }
 
-        let (prev_in_flight, multi_rx_was_set) = (pipe_slot_in_flight(hot), pipe_slot_multi_rx(hot));
+        let (prev_in_flight, multi_rx_was_set, prev_single_rx_len) = (
+            pipe_slot_in_flight(hot),
+            pipe_slot_multi_rx(hot),
+            pipe_slot_single_rx_len(hot),
+        );
+        let (prev_tx_us, prev_rx_delta_us) = (hot.last_tx_us, hot.last_rx_delta_us);
         let prev_ack_delayed = (hot_flags & FAST_PATH_FLAG_ACK_DELAYED) != 0;
         let prev_peer_wnd_wire = core::mem::replace(&mut hot.peer_wnd_wire, pkt_wnd_wire);
         if has_ts && !prev_ack_delayed { hot.ts_recent = ts_val; }
@@ -1024,8 +1071,8 @@ impl Endpoint {
 
         let (mut rx_wrapped, mut rcv_autotune_check, mut need_immediate_ack) = (false, false, false);
         let (mut mark_multi_rx, mut record_multi_rx, mut deficit_spilled) = (multi_rx_was_set, false, false);
+        let old_rcv_nxt = hot.rcv_nxt;
         if req_len != 0 {
-            let old_rcv_nxt = hot.rcv_nxt;
             let new_rcv_nxt = old_rcv_nxt.wrapping_add(req_len as u32);
             hot.rcv_nxt = new_rcv_nxt;
             if new_deficit < u32::from(u16::MAX) {
@@ -1049,18 +1096,49 @@ impl Endpoint {
             }
         }
 
+        if prev_ack_delayed {
+            updated_flags |= FAST_PATH_FLAG_RX_TIME_IN_META;
+        }
+        let pack_single_rx = has_ts
+            && !prev_ack_delayed
+            && !use_pipe_ack
+            && !cc_active
+            && !mark_multi_rx
+            && new_in_flight == 0
+            && req_len != 0
+            && req_len <= usize::from(PIPE_SLOT_COUNT_MASK);
+        let spill_single_rx_meta = has_ts && !prev_ack_delayed && req_len != 0 && !pack_single_rx;
+        let record_cold_ts_recent = has_ts
+            && !prev_ack_delayed
+            && (use_pipe_ack
+                || store_cold_rx_rtt
+                || adaptive_rx_in_meta
+                || (acked_bytes == 0 && req_len == 0));
+
         hot.hot_flags = updated_flags;
         if !use_pipe_ack {
-            if cc_active || mark_multi_rx || new_in_flight != 0 {
+            if pack_single_rx {
+                hot.tx_slot = PIPE_SLOT_SINGLE_RX_LEN | (req_len as u16);
+            } else if cc_active || mark_multi_rx || new_in_flight != 0 {
                 hot.tx_slot = (if cc_active { PIPE_SLOT_CC_ACTIVE } else { 0 })
                     | (if mark_multi_rx { PIPE_SLOT_MULTI_RX } else { 0 })
                     | new_in_flight;
+            } else if prev_single_rx_len.is_some() && req_len == 0 {
+                debug_assert!(!had_wnd_rem);
             } else if hot.tx_slot != FAST_PATH_NONE_U16 {
                 hot.tx_slot = 0;
             }
         } else if had_wnd_rem {
             hot.tx_slot &= !PIPE_SLOT_WND_REM;
         }
+        debug_assert!(
+            !(has_ts && !prev_ack_delayed && !record_cold_ts_recent)
+                || ((updated_flags & FAST_PATH_FLAG_RX_TIME_IN_META) == 0
+                    && hot.last_rx_delta_us != u16::MAX
+                    && ((updated_flags & FAST_PATH_FLAG_HAS_FLIGHT) == 0
+                        || (updated_flags & FAST_PATH_FLAG_ACK_PENDING) != 0)
+                    && hot.last_tx_us.wrapping_add(u32::from(hot.last_rx_delta_us)) == burst_now_us)
+        );
 
         if had_wnd_rem { core::hint::cold_path(); self.fast_path_cold_meta[idx].snd_wnd_unscaled_rem = 0; }
         if deficit_spilled { core::hint::cold_path(); self.fast_path_cold_meta[idx].rcv_wnd_deficit_u32 = new_deficit; }
@@ -1078,11 +1156,34 @@ impl Endpoint {
             let meta = &mut self.fast_path_cold_meta[idx];
             if pkt_snd_wnd > meta.max_snd_wnd { meta.max_snd_wnd = pkt_snd_wnd; }
         }
+        if prev_ack_delayed {
+            core::hint::cold_path();
+            self.fast_path_flush_delayed_ack_ts_recent(idx, hot_flags, prev_tx_us, prev_rx_delta_us, req_len == 0);
+        }
+        if spill_single_rx_meta | record_cold_ts_recent {
+            core::hint::cold_path();
+            if spill_single_rx_meta {
+                let meta = &mut self.fast_path_cold_meta[idx];
+                meta.last_ack_sent = old_rcv_nxt;
+                meta.unacked_rx_segs = 1;
+                meta.unacked_rx_bytes = req_len as u32;
+            }
+            if record_cold_ts_recent {
+                self.fast_path_record_cold_ts_recent_at(idx, burst_now_us);
+            }
+        }
         if record_multi_rx {
+            core::hint::cold_path();
             let meta = &mut self.fast_path_cold_meta[idx];
             meta.pipe_mode = true;
-            meta.unacked_rx_segs = meta.unacked_rx_segs.max(1).saturating_add(1);
-            meta.unacked_rx_bytes = meta.unacked_rx_bytes.saturating_add(req_len as u32);
+            if let Some(prev_len) = prev_single_rx_len {
+                meta.last_ack_sent = old_rcv_nxt.wrapping_sub(u32::from(prev_len));
+                meta.unacked_rx_segs = 2;
+                meta.unacked_rx_bytes = u32::from(prev_len).saturating_add(req_len as u32);
+            } else {
+                meta.unacked_rx_segs = meta.unacked_rx_segs.max(1).saturating_add(1);
+                meta.unacked_rx_bytes = meta.unacked_rx_bytes.saturating_add(req_len as u32);
+            }
             meta.last_rx_us = burst_now_us;
         }
 
@@ -1125,6 +1226,36 @@ impl Endpoint {
         }
     }
 
+    //= https://www.rfc-editor.org/rfc/rfc7323#section-5.4
+    //= reason=Fast-path TX enforces the per-tick timestamp_bytes_per_tick (< 2^31) byte budget across scalar, reply-with, and multi/GSO transmissions, falling back on exhaustion and syncing (timestamp_tick, timestamp_bytes) to cold state.
+    //# It MUST tick at least once for each 2^31 bytes sent.
+    #[inline(always)]
+    fn fast_path_ts_budget_exceeded(&self, idx: usize, hot_flags: u32, burst_ts_tick: u32, bytes: u32) -> bool {
+        if (hot_flags & FAST_PATH_FLAG_TIMESTAMPS) == 0 {
+            return false;
+        }
+        let meta = &self.fast_path_cold_meta[idx];
+        let unsynced = self.hot_fast_path[idx].snd_nxt.wrapping_sub(meta.ts_synced_snd_nxt);
+        let used = if burst_ts_tick == (meta.last_ts_tick as u32) {
+            meta.ts_tick_bytes.saturating_add(unsynced)
+        } else {
+            unsynced
+        };
+        used.saturating_add(bytes) > self.config.connection.timestamp_bytes_per_tick
+    }
+
+    #[inline(always)]
+    fn fast_path_update_strict_ts_budget(&mut self, hot_flags: u32, ts_tick_bytes: u32) {
+        if (hot_flags & FAST_PATH_FLAG_TIMESTAMPS) != 0 {
+            let budget = self.config.connection.timestamp_bytes_per_tick;
+            if budget < FAST_PATH_STRICT_TS_BUDGET_THRESH
+                || budget.saturating_sub(ts_tick_bytes) < FAST_PATH_TS_BUDGET_HEADROOM
+            {
+                self.fast_path_strict_ts_budget = true;
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     #[inline]
     pub fn fast_path_tx_reply_prepare_pipelined(
@@ -1143,6 +1274,12 @@ impl Endpoint {
         if reply_len == 0 || reply_len > hot.mss { return Err(FastPathTxFallbackReason::PayloadLenInvalid); }
         if hot.neigh_id == FAST_PATH_NONE_U16 { return Err(FastPathTxFallbackReason::NoEgress); }
         if fast_idle_restart_due(hot, burst_now_us) { return Err(FastPathTxFallbackReason::IdleRestart); }
+        if self.fast_path_strict_ts_budget
+            && self.fast_path_ts_budget_exceeded(idx, hot.hot_flags, burst_ts_tick, u32::from(reply_len))
+        {
+            core::hint::cold_path();
+            return Err(FastPathTxFallbackReason::TimestampBudgetExceeded);
+        }
 
         let (in_flight, cc_active) = (pipe_slot_in_flight(hot), pipe_slot_cc_active(hot));
         if in_flight != 0 || cc_active {
@@ -1168,7 +1305,7 @@ impl Endpoint {
         Ok(FastPathPipeTxPrepared {
             tcp_header_len, neigh_id: hot.neigh_id, ipv4_dst_be: hot.ipv4_dst, seq_start,
             seq_end: seq_start.wrapping_add(u32::from(reply_len)), in_flight_segs: in_flight + 1,
-            slot, burst_now_us, reply_len, next_deficit_u32,
+            slot, burst_now_us, burst_ts_tick, reply_len, next_deficit_u32,
         })
     }
 
@@ -1184,6 +1321,7 @@ impl Endpoint {
         seq_end: u32,
         in_flight_segs: u16,
         burst_now_us: u32,
+        burst_ts_tick: u32,
         next_deficit_u32: u32,
         first_seg_len: u16,
         multi: Option<&FastPathMultiTxPrepared>,
@@ -1225,24 +1363,37 @@ impl Endpoint {
         let wnd_rem_bit = if pipe_slot_wnd_rem(hot) { PIPE_SLOT_WND_REM } else { 0 };
         hot.tx_slot = wnd_rem_bit | if entering_or_in_pipe { PIPE_SLOT_CC_ACTIVE | in_flight_segs } else { 1 };
 
+        let has_ts = (hot_flags & FAST_PATH_FLAG_TIMESTAMPS) != 0;
         let has_pmtud = self.fast_path_has_pmtud;
         let reset_multi = multi_rx_was_set || entering_or_in_pipe;
-        if has_pmtud || deficit_spilled || reset_multi {
-            let meta = &mut self.fast_path_cold_meta[idx];
-            if has_pmtud {
-                core::hint::cold_path();
-                let max_seg_ip_len = 20u16.saturating_add(u16::from(tcp_header_len)).saturating_add(first_seg_len);
-                meta.max_sent_ip_len = meta.max_sent_ip_len.max(max_seg_ip_len);
-                if !entering_or_in_pipe { meta.last_single_flight_ip_len = max_seg_ip_len; }
+        let ts_checkpoint = has_ts
+            && (self.fast_path_strict_ts_budget
+                || entering_or_in_pipe
+                || ((seq_end ^ seq_start) >> 20) != 0);
+        if ts_checkpoint || has_pmtud || deficit_spilled || reset_multi {
+            if has_ts {
+                self.fast_path_record_tx_ts_meta(
+                    idx, hot_flags, prev_tx_us, prev_rx_delta, seq_end, burst_now_us, burst_ts_tick,
+                    multi.map(|m| m.now),
+                );
             }
-            if deficit_spilled {
-                core::hint::cold_path();
-                meta.rcv_wnd_deficit_u32 = next_deficit_u32;
-            } else if reset_multi {
-                meta.rcv_wnd_deficit_u32 = 0;
-            }
-            if reset_multi {
-                (meta.unacked_rx_segs, meta.unacked_rx_bytes, meta.last_ack_sent) = (0, 0, ack);
+            if has_pmtud || deficit_spilled || reset_multi {
+                let meta = &mut self.fast_path_cold_meta[idx];
+                if has_pmtud {
+                    core::hint::cold_path();
+                    let max_seg_ip_len = 20u16.saturating_add(u16::from(tcp_header_len)).saturating_add(first_seg_len);
+                    meta.max_sent_ip_len = meta.max_sent_ip_len.max(max_seg_ip_len);
+                    if !entering_or_in_pipe { meta.last_single_flight_ip_len = max_seg_ip_len; }
+                }
+                if deficit_spilled {
+                    core::hint::cold_path();
+                    meta.rcv_wnd_deficit_u32 = next_deficit_u32;
+                } else if reset_multi {
+                    meta.rcv_wnd_deficit_u32 = 0;
+                }
+                if reset_multi {
+                    (meta.unacked_rx_segs, meta.unacked_rx_bytes, meta.last_ack_sent) = (0, 0, ack);
+                }
             }
         }
         if entering_or_in_pipe {
@@ -1278,7 +1429,7 @@ impl Endpoint {
         }
         if ((burst_now_us ^ prev_tx_us) >> 23) != 0 {
             core::hint::cold_path();
-            self.fast_path_roll_min_rtt_window(idx, burst_now_us);
+            self.fast_path_roll_min_rtt_window(idx, hot_flags, prev_tx_us, prev_rx_delta, seq_end, burst_now_us, burst_ts_tick);
         }
         FastPathPipeTxOutcome::Fast { tcp_header_len, neigh_id, ipv4_dst_be, seq_start, seq_end, in_flight_segs }
     }
@@ -1311,6 +1462,12 @@ impl Endpoint {
             }
             if fast_idle_restart_due(hot, burst_now_us) {
                 return FastPathPipeTxWithOutcome::Fallback(FastPathTxFallbackReason::IdleRestart);
+            }
+            if self.fast_path_strict_ts_budget
+                && self.fast_path_ts_budget_exceeded(idx, hot.hot_flags, burst_ts_tick, u32::from(reply_len))
+            {
+                core::hint::cold_path();
+                return FastPathPipeTxWithOutcome::Fallback(FastPathTxFallbackReason::TimestampBudgetExceeded);
             }
 
             let (in_flight, cc_active) = (pipe_slot_in_flight(hot), pipe_slot_cc_active(hot));
@@ -1369,6 +1526,7 @@ impl Endpoint {
                     seq_end,
                     in_flight_segs,
                     burst_now_us,
+                    burst_ts_tick,
                     next_deficit_u32,
                     reply_len,
                     None,
@@ -1391,7 +1549,7 @@ impl Endpoint {
         self.fast_path_tx_data_commit_inner(
             prepared.slot, prepared.tcp_header_len, prepared.neigh_id, prepared.ipv4_dst_be,
             prepared.seq_start, prepared.seq_end, prepared.in_flight_segs, prepared.burst_now_us,
-            prepared.next_deficit_u32, prepared.reply_len, None,
+            prepared.burst_ts_tick, prepared.next_deficit_u32, prepared.reply_len, None,
         )
     }
 
@@ -1599,6 +1757,10 @@ impl Endpoint {
         }
         if hot.neigh_id == FAST_PATH_NONE_U16 { return Err(FastPathTxFallbackReason::NoEgress); }
         if fast_idle_restart_due(hot, burst_now_us) { return Err(FastPathTxFallbackReason::IdleRestart); }
+        if self.fast_path_ts_budget_exceeded(idx, hot.hot_flags, burst_ts_tick, total_len) {
+            core::hint::cold_path();
+            return Err(FastPathTxFallbackReason::TimestampBudgetExceeded);
+        }
         let in_flight = pipe_slot_in_flight(hot);
         if in_flight >= FAST_PATH_MAX_PIPE_FLIGHT { return Err(FastPathTxFallbackReason::FlightQueueFull); }
 
@@ -1627,7 +1789,7 @@ impl Endpoint {
         Ok(FastPathMultiTxPrepared {
             tcp_header_len, neigh_id: hot.neigh_id, ipv4_dst_be: hot.ipv4_dst, seq_start,
             seq_end: seq_start.wrapping_add(total_len), in_flight_segs: in_flight + 1,
-            seg_count: seg_count_u32 as u16, seg_mss, total_len, slot, burst_now_us, now,
+            seg_count: seg_count_u32 as u16, seg_mss, total_len, slot, burst_now_us, burst_ts_tick, now,
             next_deficit_u32, cwnd_limited, initial_burst, pacing_interval,
         })
     }
@@ -1638,7 +1800,7 @@ impl Endpoint {
         self.fast_path_tx_data_commit_inner(
             prepared.slot, prepared.tcp_header_len, prepared.neigh_id, prepared.ipv4_dst_be,
             prepared.seq_start, prepared.seq_end, prepared.in_flight_segs, prepared.burst_now_us,
-            prepared.next_deficit_u32, first_seg_len, Some(&prepared),
+            prepared.burst_ts_tick, prepared.next_deficit_u32, first_seg_len, Some(&prepared),
         )
     }
 
@@ -1671,11 +1833,36 @@ impl Endpoint {
         let idx = prepared.slot as usize;
         let hot = &mut self.hot_fast_path[idx];
         debug_assert!(hot.fast_ok() && hot.rcv_nxt == prepared.ack);
-        let (hot_flags, multi_rx_was_set) = (hot.hot_flags, pipe_slot_multi_rx(hot));
+        let (hot_flags, multi_rx_was_set, single_rx_was_set) = (
+            hot.hot_flags,
+            pipe_slot_multi_rx(hot),
+            pipe_slot_single_rx_len(hot).is_some(),
+        );
         let deficit_spilled = prepared.next_deficit_u32 >= u32::from(u16::MAX);
         hot.rcv_wnd_deficit = if deficit_spilled { u16::MAX } else { prepared.next_deficit_u32 as u16 };
         hot.hot_flags = hot_flags & !(FAST_PATH_FLAG_ACK_PENDING | FAST_PATH_FLAG_ACK_DELAYED);
-        if hot.tx_slot != FAST_PATH_NONE_U16 { hot.tx_slot &= !PIPE_SLOT_MULTI_RX; }
+        if single_rx_was_set {
+            hot.tx_slot = 0;
+        } else if hot.tx_slot != FAST_PATH_NONE_U16 {
+            hot.tx_slot &= !PIPE_SLOT_MULTI_RX;
+        }
+        if (hot_flags
+            & (FAST_PATH_FLAG_HAS_FLIGHT
+                | FAST_PATH_FLAG_ACK_PENDING
+                | FAST_PATH_FLAG_TIMESTAMPS
+                | FAST_PATH_FLAG_RX_TIME_IN_META))
+            == (FAST_PATH_FLAG_HAS_FLIGHT | FAST_PATH_FLAG_ACK_PENDING | FAST_PATH_FLAG_TIMESTAMPS)
+            && hot.last_rx_delta_us != u16::MAX
+        {
+            core::hint::cold_path();
+            let (tx_us, rx_delta) = (hot.last_tx_us, hot.last_rx_delta_us);
+            hot.hot_flags |= FAST_PATH_FLAG_RX_TIME_IN_META;
+            let rx_us = tx_us.wrapping_add(u32::from(rx_delta));
+            let tb = self.config.connection.timebase;
+            let meta = &mut self.fast_path_cold_meta[idx];
+            meta.ts_recent_at = meta.ts_recent_at.max(meta.instant_from_us32(rx_us, tb));
+            meta.last_rx_us = rx_us;
+        }
         if deficit_spilled { self.fast_path_cold_meta[idx].rcv_wnd_deficit_u32 = prepared.next_deficit_u32; }
         else if multi_rx_was_set { self.fast_path_cold_meta[idx].rcv_wnd_deficit_u32 = 0; }
         if multi_rx_was_set {
@@ -1825,6 +2012,8 @@ impl Endpoint {
         (meta.window_threshold, meta.last_rx_us) = (cand.window_threshold, cand.init_last_rx_us);
         (meta.cwnd, meta.ssthresh, meta.send_capacity, meta.rcv_mss) = (cand.cwnd, cand.ssthresh, cand.send_capacity, cand.rcv_mss);
         (meta.unacked_rx_segs, meta.unacked_rx_bytes, meta.last_ack_sent) = (cand.unacked_rx_segs, cand.unacked_rx_bytes, cand.last_ack_sent);
+        (meta.ts_recent_at, meta.last_ts_tick, meta.ts_tick_bytes, meta.ts_synced_snd_nxt) =
+            (cand.ts_recent_at, cand.last_ts_tick, cand.ts_tick_bytes, hot.snd_nxt);
         (meta.cc_synced_tx_delta, meta.rtt_sample_after, meta.rcv_wnd_deficit_u32) = (0, cand.rtt_sample_after, cand.rcv_wnd_deficit_u32);
         (meta.last_ack_progress_instant, meta.pipe_mode, meta.sync_pending) = (init_ack_progress, pipe_mode, false);
         (meta.max_sent_ip_len, meta.max_acked_ip_len, meta.last_single_flight_ip_len) = (0, 0, 0);
@@ -1898,6 +2087,7 @@ impl Endpoint {
 
         if self.slots[idx].as_ref().is_some_and(|s| s.connection.pmtud_active()) { self.fast_path_has_pmtud = true; }
         if cand.pacing.is_some() { self.fast_path_has_pacing = true; }
+        self.fast_path_update_strict_ts_budget(hot.hot_flags, cand.ts_tick_bytes);
         self.fast_path_set_meta_egress(idx, neigh_id, path_mtu_payload);
         self.fast_path_init_cold_meta(idx, &hot, &cand, effective_now, init_ack_progress, count != 0 || cand.needs_cc_active);
 
@@ -2770,8 +2960,114 @@ impl Endpoint {
 
     #[cold]
     #[inline(never)]
-    fn fast_path_roll_min_rtt_window(&mut self, idx: usize, burst_now_us: u32) {
+    fn fast_path_record_cold_ts_recent_at(&mut self, idx: usize, burst_now_us: u32) {
         let tb = self.config.connection.timebase;
+        let meta = &mut self.fast_path_cold_meta[idx];
+        let anchor_us64 = tb.us_from_ticks(self.now).max(meta.enter_now_us64);
+        let rx_inst = tb.ticks_from_us(us64_from_us32_anchor(anchor_us64, burst_now_us));
+        meta.ts_recent_at = meta.ts_recent_at.max(rx_inst);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn fast_path_flush_delayed_ack_ts_recent(
+        &mut self,
+        idx: usize,
+        prev_hot_flags: u32,
+        prev_tx_us: u32,
+        prev_rx_delta_us: u16,
+        req_len_zero: bool,
+    ) {
+        if (prev_hot_flags & FAST_PATH_FLAG_RX_TIME_IN_META) == 0 && prev_rx_delta_us != u16::MAX {
+            let prev_rx_us = prev_tx_us.wrapping_add(u32::from(prev_rx_delta_us));
+            let tb = self.config.connection.timebase;
+            let meta = &mut self.fast_path_cold_meta[idx];
+            if (prev_hot_flags & FAST_PATH_FLAG_TIMESTAMPS) != 0 {
+                meta.ts_recent_at = meta.ts_recent_at.max(meta.instant_from_us32(prev_rx_us, tb));
+            }
+            if req_len_zero {
+                meta.last_rx_us = prev_rx_us;
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn fast_path_record_tx_ts_meta(
+        &mut self,
+        idx: usize,
+        prev_hot_flags: u32,
+        prev_tx_us: u32,
+        prev_rx_delta: u16,
+        seq_end: u32,
+        burst_now_us: u32,
+        burst_ts_tick: u32,
+        multi_now: Option<Instant>,
+    ) {
+        let tb = self.config.connection.timebase;
+        let cur_flags = self.hot_fast_path[idx].hot_flags;
+        let meta = &mut self.fast_path_cold_meta[idx];
+        if (cur_flags & FAST_PATH_FLAG_RX_TIME_IN_META) == 0 && prev_rx_delta != u16::MAX {
+            let rx_us = if (prev_hot_flags & FAST_PATH_FLAG_HAS_FLIGHT) == 0
+                || (prev_hot_flags & FAST_PATH_FLAG_ACK_PENDING) != 0
+            {
+                prev_tx_us.wrapping_add(u32::from(prev_rx_delta))
+            } else {
+                prev_tx_us
+            };
+            meta.ts_recent_at = meta.ts_recent_at.max(meta.instant_from_us32(rx_us, tb));
+            meta.last_rx_us = rx_us;
+            self.hot_fast_path[idx].hot_flags = cur_flags | FAST_PATH_FLAG_RX_TIME_IN_META;
+        }
+        let bytes = seq_end.wrapping_sub(meta.ts_synced_snd_nxt);
+        meta.ts_synced_snd_nxt = seq_end;
+        if bytes != 0 {
+            if burst_ts_tick == (meta.last_ts_tick as u32) {
+                meta.ts_tick_bytes = meta.ts_tick_bytes.saturating_add(bytes);
+            } else {
+                let delta = burst_ts_tick.wrapping_sub(meta.last_ts_tick as u32);
+                if delta < 0x8000_0000 {
+                    meta.last_ts_tick = meta.last_ts_tick.saturating_add(u64::from(delta));
+                } else if let Some(now) = multi_now {
+                    meta.last_ts_tick = self.config.connection.timestamp_granularity.tick_in(now, tb);
+                } else {
+                    let anchor_us64 = tb.us_from_ticks(self.now).max(meta.enter_now_us64);
+                    let tx_inst = tb.ticks_from_us(us64_from_us32_anchor(anchor_us64, burst_now_us));
+                    meta.last_ts_tick = self.config.connection.timestamp_granularity.tick_in(tx_inst, tb);
+                }
+                meta.ts_tick_bytes = bytes;
+            }
+            if self.config.connection.timestamp_bytes_per_tick.saturating_sub(meta.ts_tick_bytes)
+                < FAST_PATH_TS_BUDGET_HEADROOM
+            {
+                self.fast_path_strict_ts_budget = true;
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn fast_path_roll_min_rtt_window(
+        &mut self,
+        idx: usize,
+        prev_hot_flags: u32,
+        prev_tx_us: u32,
+        prev_rx_delta: u16,
+        seq_end: u32,
+        burst_now_us: u32,
+        burst_ts_tick: u32,
+    ) {
+        let tb = self.config.connection.timebase;
+        if (prev_hot_flags & FAST_PATH_FLAG_TIMESTAMPS) != 0
+            && ((self.hot_fast_path[idx].hot_flags & FAST_PATH_FLAG_RX_TIME_IN_META) == 0
+                || seq_end != self.fast_path_cold_meta[idx].ts_synced_snd_nxt)
+        {
+            self.fast_path_record_tx_ts_meta(
+                idx, prev_hot_flags, prev_tx_us, prev_rx_delta, seq_end, burst_now_us, burst_ts_tick, None,
+            );
+        }
         let now_us64 = self.fast_path_cold_meta[idx].us64_from_us32(burst_now_us);
         self.fast_path_cold_meta[idx].enter_now_us64 = now_us64;
         let min_rtt_us = core::mem::replace(&mut self.hot_fast_path[idx].min_rtt_us, FAST_PATH_MIN_RTT_COLD);
@@ -2810,6 +3106,12 @@ impl Endpoint {
             self.fast_path_cold_meta[idx].instant_from_us32(rx_us, tb),
             self.fast_path_cold_meta[idx].instant_from_us32(tx_us, tb),
         );
+        if (self.hot_fast_path[idx].hot_flags & (FAST_PATH_FLAG_TIMESTAMPS | FAST_PATH_FLAG_RX_TIME_IN_META))
+            == FAST_PATH_FLAG_TIMESTAMPS
+        {
+            self.fast_path_cold_meta[idx].ts_recent_at =
+                self.fast_path_cold_meta[idx].ts_recent_at.max(rx_inst);
+        }
         self.fast_path_cold_meta[idx].last_rx_us = rx_us;
         self.fast_path_cold_meta[idx].adaptive_departure_needed = false;
         self.hot_fast_path[idx].hot_flags |= FAST_PATH_FLAG_RX_TIME_IN_META;
@@ -2864,6 +3166,13 @@ impl Endpoint {
             self.fast_path_cold_meta[idx].instant_from_us32(rx_us, tb),
             self.fast_path_cold_meta[idx].instant_from_us32(burst_now_us, tb),
         );
+        if (self.hot_fast_path[idx].hot_flags & (FAST_PATH_FLAG_TIMESTAMPS | FAST_PATH_FLAG_RX_TIME_IN_META))
+            == FAST_PATH_FLAG_TIMESTAMPS
+            && prev_rx_delta != u16::MAX
+        {
+            self.fast_path_cold_meta[idx].ts_recent_at =
+                self.fast_path_cold_meta[idx].ts_recent_at.max(rx_inst);
+        }
         self.fast_path_cold_meta[idx].last_rx_us = rx_us;
         if fresh_data { self.fast_path_cold_meta[idx].adaptive_departure_needed = false; }
         self.hot_fast_path[idx].hot_flags |= FAST_PATH_FLAG_RX_TIME_IN_META;
@@ -3110,23 +3419,59 @@ impl Endpoint {
         let rcv_wnd_deficit = if hot.rcv_wnd_deficit == u16::MAX { meta.rcv_wnd_deficit_u32 } else { u32::from(hot.rcv_wnd_deficit) };
         let unsynced_tx_delta = tx_acked_delta.saturating_sub(meta.cc_synced_tx_delta);
         let cc_already_synced = meta.pipe_mode && unsynced_tx_delta == 0;
+        let has_ts = (hot.hot_flags & FAST_PATH_FLAG_TIMESTAMPS) != 0;
         let (unacked_rx_segs, unacked_rx_bytes, exact_last_ack_sent) =
-            if meta.pipe_mode && (pipe_slot_multi_rx(&hot) || meta.unacked_rx_segs != 0) {
-                let last_ack_dist = hot.rcv_nxt.wrapping_sub(meta.last_ack_sent);
-                let exact_last_ack = (last_ack_dist != 0 && last_ack_dist < (1u32 << 30)).then_some(meta.last_ack_sent);
-                (meta.unacked_rx_segs, meta.unacked_rx_bytes, exact_last_ack)
+            if (hot.hot_flags & FAST_PATH_FLAG_ACK_DELAYED) != 0 {
+                if let Some(single_len) = pipe_slot_single_rx_len(&hot) {
+                    let len = u32::from(single_len);
+                    (1, len, Some(hot.rcv_nxt.wrapping_sub(len)))
+                } else if has_ts {
+                    let last_ack_dist = hot.rcv_nxt.wrapping_sub(meta.last_ack_sent);
+                    let exact_last_ack = (last_ack_dist != 0 && last_ack_dist < (1u32 << 30)).then_some(meta.last_ack_sent);
+                    (meta.unacked_rx_segs.max(1), meta.unacked_rx_bytes, exact_last_ack)
+                } else if meta.pipe_mode && (pipe_slot_multi_rx(&hot) || meta.unacked_rx_segs != 0) {
+                    (meta.unacked_rx_segs.max(1), meta.unacked_rx_bytes, None)
+                } else {
+                    (1, 0, None)
+                }
             } else {
                 (0, 0, None)
             };
+        let ts_sync = has_ts.then(|| {
+            let mut ts_recent_at = meta.ts_recent_at;
+            if (hot.hot_flags & FAST_PATH_FLAG_RX_TIME_IN_META) == 0 && hot.last_rx_delta_us != u16::MAX {
+                let cl1_inst = if !hot.has_flight() || (hot.hot_flags & FAST_PATH_FLAG_ACK_PENDING) != 0 {
+                    meta.instant_from_us32(hot.last_tx_us.wrapping_add(u32::from(hot.last_rx_delta_us)), tb)
+                } else {
+                    last_tx_inst
+                };
+                ts_recent_at = ts_recent_at.max(cl1_inst);
+            }
+            let unsynced_ts_bytes = hot.snd_nxt.wrapping_sub(meta.ts_synced_snd_nxt);
+            let (mut last_ts_tick, mut ts_tick_bytes) = (meta.last_ts_tick, meta.ts_tick_bytes);
+            if unsynced_ts_bytes != 0 {
+                let tx_tick = self.config.connection.timestamp_granularity.tick_in(last_tx_inst, tb);
+                if tx_tick == last_ts_tick {
+                    ts_tick_bytes = ts_tick_bytes.saturating_add(unsynced_ts_bytes);
+                } else if tx_tick > last_ts_tick {
+                    last_ts_tick = tx_tick;
+                    ts_tick_bytes = unsynced_ts_bytes;
+                } else {
+                    ts_tick_bytes = ts_tick_bytes.saturating_add(unsynced_ts_bytes);
+                }
+            }
+            (ts_recent_at, last_ts_tick, ts_tick_bytes)
+        });
         let pacing_state = meta.pacing.map(|_| (meta.pacer, meta.pacing_deadline, meta.initial_pacing_open));
         let last_flight_rtt_ticks = (!cc_already_synced).then(|| last_flight_rtt_us.map(|us| tb.ticks_from_us(u64::from(us)))).flatten();
 
-        let synced_ok = s.connection.fast_path_sync_from_hot(
+        let synced_ok = s.connection.fast_path_sync_from_hot_with_ts(
             &hot, enter_rcv_nxt, rx_bytes_delta, tx_acked_delta, unsynced_tx_delta, last_tx_inst, hot.last_tx_us != meta.enter_last_tx_us,
             last_rx_inst, (hot.hot_flags & FAST_PATH_FLAG_RTT_SAMPLED) != 0, last_flight_rtt_ticks,
             last_rtt_ack_inst, self.now, rcv_wnd_deficit, cc_already_synced, cc_already_synced.then_some(meta.rtt_sample_after),
             unacked_rx_segs, unacked_rx_bytes, exact_last_ack_sent, meta.max_sent_ip_len,
             meta.max_acked_ip_len, meta.max_snd_wnd, meta.snd_wnd_unscaled_rem, pacing_state,
+            ts_sync,
         );
         if !synced_ok {
             let (tuple, now) = (s.connection.scoped_tuple(), self.now);
@@ -3147,6 +3492,10 @@ impl Endpoint {
         (meta.enter_rcv_nxt, meta.enter_snd_una, meta.enter_last_tx_us) = (hot.rcv_nxt, hot.snd_una, hot.last_tx_us);
         (meta.rx_wrap_hi, meta.tx_wrap_hi, meta.cc_synced_tx_delta, meta.rcv_wnd_deficit_u32, meta.unacked_rx_segs, meta.unacked_rx_bytes) = (0, 0, 0, 0, 0, 0);
         (meta.max_sent_ip_len, meta.max_acked_ip_len, meta.last_single_flight_ip_len, meta.snd_wnd_unscaled_rem) = (0, 0, 0, 0);
+        if let Some((ts_recent_at, last_ts_tick, ts_tick_bytes)) = ts_sync {
+            (meta.ts_recent_at, meta.last_ts_tick, meta.ts_tick_bytes, meta.ts_synced_snd_nxt) =
+                (ts_recent_at, last_ts_tick, ts_tick_bytes, hot.snd_nxt);
+        }
         if !hot.has_flight() { meta.clear_pipe_flights(); }
         self.fast_path_set_sync_pending(index, false);
         self.hot_fast_path[index].hot_flags &= !FAST_PATH_OK;
@@ -3184,6 +3533,7 @@ impl Endpoint {
         };
         if has_pmtud { self.fast_path_has_pmtud = true; }
         if cand.pacing.is_some() { self.fast_path_has_pacing = true; }
+        self.fast_path_update_strict_ts_budget(hot.hot_flags, cand.ts_tick_bytes);
         if !self.fast_path_register_demux(index, &hot) { return false; }
 
         self.fast_path_init_cold_meta(index, &hot, &cand, self.now, 0, false);
@@ -3900,6 +4250,24 @@ mod tests {
         assert_eq!(fx.conn().fast_path_test_rtt_state().4, Some(35));
     }
 
+    //= https://www.rfc-editor.org/rfc/rfc7323#section-5.6
+    //= type=test
+    //= reason=Exercises fast-path H1/H2 acceptance and H3 slow-path fallback across PAWS failure, out-of-order sequence, flags, ACK range, and peer window checks.
+    //# H1)  Check timestamp (same as step R1 above).
+    //#
+    //# H2)  Do header prediction: if the segment is next in sequence and if
+    //# there are no special conditions requiring additional processing,
+    //# accept the segment, record its timestamp, and skip H3.
+    //#
+    //# H3)  Process the segment normally, as specified in RFC 793.  This
+    //# includes dropping segments that are outside the window and
+    //# possibly sending acknowledgments, and queuing in-window,
+    //# out-of-sequence segments.
+
+    //= https://www.rfc-editor.org/rfc/rfc7323#section-5.6
+    //= type=test
+    //= reason=Asserts in-sequence segments with stale SEG.TSval return SlowPath(PawsFailed) instead of being accepted by H2 header prediction.
+    //# It is therefore recommended that H2 follow H1.
     #[test]
     fn pipelined_1024_in_flight_fallback_reasons_handoff_and_recovery_rearm() {
         let mut fx = Fx::cubic(true, 524_288);
@@ -4983,7 +5351,7 @@ mod tests {
                 u64::from(ep.fast_path_cold_meta[idx].enter_snd_una) + tx_delta,
             );
             (ep.hot_fast_path[idx].rcv_nxt, ep.hot_fast_path[idx].snd_una, ep.hot_fast_path[idx].snd_nxt) = (rx_abs as u32, tx_abs as u32, tx_abs as u32);
-            (ep.fast_path_cold_meta[idx].rx_wrap_hi, ep.fast_path_cold_meta[idx].tx_wrap_hi) = (rx_abs & !u64::from(u32::MAX), tx_abs & !u64::from(u32::MAX));
+            (ep.fast_path_cold_meta[idx].rx_wrap_hi, ep.fast_path_cold_meta[idx].tx_wrap_hi, ep.fast_path_cold_meta[idx].ts_synced_snd_nxt) = (rx_abs & !u64::from(u32::MAX), tx_abs & !u64::from(u32::MAX), tx_abs as u32);
         };
 
         // 1. Continuous 2.5 GiB / 4.5 GiB RX+TX wraps preserve anchors and cold SACK/RACK recovery.
@@ -5750,6 +6118,600 @@ mod tests {
             fx.t += 200;
             assert!(matches!(fx.rx_ack(base.wrapping_add(5_000)), FastPathPipeRxOutcome::FastPureAck { .. }));
             assert_eq!(fx.conn().iw_test_state().0, None);
+        }
+    }
+
+    //= https://www.rfc-editor.org/rfc/rfc7323#section-3.2
+    //= type=test
+    //= reason=Verifies fast-path single delayed-ACK and multi-RX demotion preserve exact Last.ACK.sent so TSval echoing follows Section 4.3 rules without false overwrites or false rejections.
+    //# The exact rules on which TSval MUST be echoed are given in
+    //# Section 4.3.
+
+    //= https://www.rfc-editor.org/rfc/rfc7323#section-4.3
+    //= type=test
+    //= reason=Fast-path single delayed-ACK RX demotion preserves true Last.ACK.sent = S so a straddling retransmission [S+k, ...) cannot overwrite TS.Recent from the earliest unacknowledged segment.
+    //# Thus,
+    //# when delayed ACKs are in use, the receiver SHOULD reply with the
+    //# TSval field from the earliest unacknowledged segment.
+
+    //= https://www.rfc-editor.org/rfc/rfc7323#section-4.3
+    //= type=test
+    //= reason=Verifies Last.ACK.sent remains exact across single delayed-ACK demotion, 1-flight RPC TX -> multi-RX demotion, and single-RX pure ACK -> multi-RX demotion.
+    //# TS.Recent holds a timestamp to be echoed in TSecr whenever a
+    //# segment is sent, and Last.ACK.sent holds the ACK field from the
+    //# last segment sent.  Last.ACK.sent will equal RCV.NXT except when
+    //# <ACK>s have been delayed.
+
+    //= https://www.rfc-editor.org/rfc/rfc7323#section-4.3
+    //= type=test
+    //= reason=Asserts Rule (2) rejects straddling retransmissions past true Last.ACK.sent and accepts valid SEG.SEQ == true Last.ACK.sent updates after fast-path demotion.
+    //# SEG.TSval >= TS.Recent and SEG.SEQ <= Last.ACK.sent
+    //#
+    //# then SEG.TSval is copied to TS.Recent; otherwise, it is ignored.
+
+    //= https://www.rfc-editor.org/rfc/rfc7323#section-5.3
+    //= type=test
+    //= reason=Asserts PAWS Rule R3 holds across fast-path single delayed-ACK and multi-RX demotions.
+    //# R3)  If an arriving segment satisfies SEG.TSval >= TS.Recent and
+    //# SEG.SEQ <= Last.ACK.sent (see Section 4.3), then record its
+    //# timestamp in TS.Recent.
+    #[test]
+    fn fast_path_delayed_ack_and_multi_rx_demotion_preserve_exact_last_ack_sent() {
+        // (a) Single delayed-ACK RX [S, S+64) with TSval=T1, then straddling retransmit [S+16, S+80)
+        //     with TSval=T2 > T1 demotes and MUST keep Last.ACK.sent == S and TS.Recent == T1.
+        {
+            let mut fx = Fx::cubic(false, 65_536);
+            fx.t += 10_000;
+            let s0 = fx.c_seq;
+            let t1 = fx.c_ts.wrapping_add(10);
+            let t2 = t1.wrapping_add(5);
+            let t3 = t2.wrapping_add(5);
+            let p1 = build_cli_seg(s0, fx.c_ack, ACK | PSH, fx.peer_wnd, Some((t1, 0)), &[0x11; 64]);
+            assert!(matches!(
+                fx.srv.fast_path_rx_accept_pipelined(fx.slot, fx.t as u32, fx.key, &p1),
+                FastPathPipeRxOutcome::FastData { payload_len: 64, .. }
+            ));
+            assert_eq!(fx.hot().ts_recent, t1);
+            fx.t += 1_000;
+            let straddle = build_cli_seg(s0.wrapping_add(16), fx.c_ack, ACK | PSH, fx.peer_wnd, Some((t2, 0)), &[0x22; 64]);
+            assert_eq!(
+                fx.srv.fast_path_rx_accept_pipelined(fx.slot, fx.t as u32, fx.key, &straddle),
+                FastPathPipeRxOutcome::SlowPath(FastPathRxFallbackReason::SeqOutOfOrder)
+            );
+            fx.srv.input(fx.t, c2s_ip(), &straddle).unwrap();
+            let (ts_rec, _, _, last_ack, _, _) = fx.conn().fast_path_test_ts_state();
+            assert_eq!((last_ack, ts_rec), (crate::seq::Seq(s0), t1));
+            let pkts = drain_tx(&mut fx.srv, fx.t);
+            let ack_seg = wire::parse_unchecked(s2c_ip(), &pkts[0].1).unwrap();
+            assert_eq!(ack_seg.options.timestamps.unwrap().1, t1);
+
+            // Valid straddling retransmission at SEG.SEQ == s0 extending past RCV.NXT (passes R2) with TSval = t3 DOES update TS.Recent.
+            let mut fx2 = Fx::cubic(false, 65_536);
+            fx2.t += 10_000;
+            let s0 = fx2.c_seq;
+            let p1 = build_cli_seg(s0, fx2.c_ack, ACK | PSH, fx2.peer_wnd, Some((t1, 0)), &[0x11; 64]);
+            assert!(matches!(
+                fx2.srv.fast_path_rx_accept_pipelined(fx2.slot, fx2.t as u32, fx2.key, &p1),
+                FastPathPipeRxOutcome::FastData { payload_len: 64, .. }
+            ));
+            fx2.t += 1_000;
+            let retx_s0 = build_cli_seg(s0, fx2.c_ack, ACK | PSH, fx2.peer_wnd, Some((t3, 0)), &[0x11; 80]);
+            assert_eq!(
+                fx2.srv.fast_path_rx_accept_pipelined(fx2.slot, fx2.t as u32, fx2.key, &retx_s0),
+                FastPathPipeRxOutcome::SlowPath(FastPathRxFallbackReason::SeqOutOfOrder)
+            );
+            fx2.srv.input(fx2.t, c2s_ip(), &retx_s0).unwrap();
+            assert_eq!(fx2.conn().fast_path_test_ts_state().0, t3);
+        }
+
+        // (b) Both 1-flight RPC TX (`reset_multi == false`) and single-RX pure ACK
+        //     (`multi_rx_was_set == false`) followed by a 2-segment RX burst and demotion MUST
+        //     preserve exact `Last.ACK.sent` so `SEG.SEQ == true_last_ack_sent` updates TS.Recent.
+        for use_pure_ack in [false, true] {
+            let mut fx = Fx::cubic(false, 65_536);
+            fx.t += 10_000;
+            assert!(matches!(fx.rx_data(&[0x33; 64]), FastPathPipeRxOutcome::FastData { payload_len: 64, .. }));
+            let mut hdr = [0u8; 32];
+            if use_pure_ack {
+                assert!(matches!(
+                    fx.srv.fast_path_tx_pure_ack_pipelined(fx.slot, fx.t as u32, (fx.t / 1000) as u32, 0, 0, &mut hdr),
+                    FastPathPipeTxOutcome::Fast { .. }
+                ));
+            } else {
+                let (_, end, infl) = fx.tx(64);
+                assert_eq!(infl, 1);
+                fx.t += 500;
+                assert!(matches!(fx.rx_ack(end), FastPathPipeRxOutcome::FastPureAck { in_flight_segs: 0, .. }));
+            }
+            let true_last_ack = fx.c_seq;
+            fx.t += 1_000;
+            let t1 = fx.c_ts.wrapping_add(20);
+            let t2 = t1.wrapping_add(1);
+            let t3 = t2.wrapping_add(5);
+            let b1 = build_cli_seg(true_last_ack, fx.c_ack, ACK | PSH, fx.peer_wnd, Some((t1, 0)), &[0x44; 64]);
+            let b2 = build_cli_seg(true_last_ack.wrapping_add(64), fx.c_ack, ACK | PSH, fx.peer_wnd, Some((t2, 0)), &[0x55; 64]);
+            assert!(matches!(fx.srv.fast_path_rx_accept_pipelined(fx.slot, fx.t as u32, fx.key, &b1), FastPathPipeRxOutcome::FastData { payload_len: 64, .. }));
+            assert!(matches!(fx.srv.fast_path_rx_accept_pipelined(fx.slot, fx.t as u32, fx.key, &b2), FastPathPipeRxOutcome::FastData { payload_len: 64, need_immediate_ack: true, .. }));
+            fx.t += 500;
+            // Demote via a straddling retransmission starting at SEG.SEQ == true_last_ack extending past RCV.NXT (128 B) with TSval = t3.
+            let retx = build_cli_seg(true_last_ack, fx.c_ack, ACK | PSH, fx.peer_wnd, Some((t3, 0)), &[0x44; 144]);
+            assert_eq!(
+                fx.srv.fast_path_rx_accept_pipelined(fx.slot, fx.t as u32, fx.key, &retx),
+                FastPathPipeRxOutcome::SlowPath(FastPathRxFallbackReason::SeqOutOfOrder)
+            );
+            fx.srv.input(fx.t, c2s_ip(), &retx).unwrap();
+            let (ts_rec, _, _, last_ack, _, _) = fx.conn().fast_path_test_ts_state();
+            assert_eq!((ts_rec, last_ack), (t3, crate::seq::Seq(true_last_ack)), "use_pure_ack={use_pure_ack}");
+        }
+    }
+
+    //= https://www.rfc-editor.org/rfc/rfc7323#section-5.4
+    //= type=test
+    //= reason=Exercises per-tick timestamp byte budget enforcement across fast_path_tx_reply_prepare_pipelined, fast_path_tx_reply_with, and fast_path_tx_multi_prepare_pipelined plus cold-sync accounting and next-tick reset.
+    //# It MUST tick at least once for each 2^31 bytes sent.
+    #[test]
+    fn fast_path_tx_timestamp_byte_budget_enforced_and_synced_on_fallback() {
+        let budget = 3 * 1448u32;
+        let mut sc = cubic_cfg(true, false, 65_536);
+        sc.connection.timestamp_bytes_per_tick = budget;
+        let mut cc = fp_cfg(true, false);
+        (cc.connection.receive_capacity, cc.connection.send_capacity) = (65_536, 65_536);
+        let mut fx = Fx::new(cc, sc);
+        fx.arm(1, 1480);
+        fx.t = 100_000;
+        let tick0 = (fx.t / 1000) as u32;
+        let mut hdr = [0u8; 32];
+
+        // 1. fast_path_tx_reply_prepare_pipelined / commit: aborted prepare leaves budget untouched;
+        //    committing exact `budget` exhausts the tick and triggers TimestampBudgetExceeded.
+        let p1 = fx.srv.fast_path_tx_reply_prepare_pipelined(fx.slot, fx.t as u32, tick0, 1448, 0, 0, &mut hdr).unwrap();
+        assert!(matches!(fx.srv.fast_path_tx_reply_commit_pipelined(p1), FastPathPipeTxOutcome::Fast { .. }));
+        let p2 = fx.srv.fast_path_tx_reply_prepare_pipelined(fx.slot, fx.t as u32, tick0, 1448, 0, 0, &mut hdr).unwrap();
+        assert!(matches!(fx.srv.fast_path_tx_reply_commit_pipelined(p2), FastPathPipeTxOutcome::Fast { .. }));
+        let _aborted = fx.srv.fast_path_tx_reply_prepare_pipelined(fx.slot, fx.t as u32, tick0, 1448, 0, 0, &mut hdr).unwrap();
+        let p3 = fx.srv.fast_path_tx_reply_prepare_pipelined(fx.slot, fx.t as u32, tick0, 1448, 0, 0, &mut hdr).unwrap();
+        let FastPathPipeTxOutcome::Fast { seq_end: end0, .. } = fx.srv.fast_path_tx_reply_commit_pipelined(p3) else { panic!() };
+        assert_eq!(
+            fx.srv.fast_path_tx_reply_prepare_pipelined(fx.slot, fx.t as u32, tick0, 1, 0, 0, &mut hdr),
+            Err(FastPathTxFallbackReason::TimestampBudgetExceeded)
+        );
+        fx.t += 1_000;
+        assert!(matches!(fx.rx_ack(end0), FastPathPipeRxOutcome::FastPureAck { in_flight_segs: 0, .. }));
+
+        // 2. fast_path_tx_reply_with: EmitAborted / EmitErr do not charge budget; hitting budget falls back.
+        let tick1 = (fx.t / 1000) as u32;
+        let abort_res: FastPathPipeTxWithOutcome<()> = fx.srv.fast_path_tx_reply_with(fx.slot, fx.t as u32, tick1, 1448, 0, 0, |_, _, _| Ok(false));
+        assert_eq!(abort_res, FastPathPipeTxWithOutcome::EmitAborted);
+        let mut end1 = end0;
+        for _ in 0..3 {
+            let ok: FastPathPipeTxWithOutcome<()> = fx.srv.fast_path_tx_reply_with(fx.slot, fx.t as u32, tick1, 1448, 0, 0, |_, _, _| Ok(true));
+            let FastPathPipeTxWithOutcome::Committed { seq_end, .. } = ok else { panic!("{ok:?}") };
+            end1 = seq_end;
+        }
+        let ex: FastPathPipeTxWithOutcome<()> = fx.srv.fast_path_tx_reply_with(fx.slot, fx.t as u32, tick1, 1, 0, 0, |_, _, _| Ok(true));
+        assert_eq!(ex, FastPathPipeTxWithOutcome::Fallback(FastPathTxFallbackReason::TimestampBudgetExceeded));
+        fx.t += 1_000;
+        assert!(matches!(fx.rx_ack(end1), FastPathPipeRxOutcome::FastPureAck { in_flight_segs: 0, .. }));
+
+        // 3. fast_path_tx_multi_prepare_pipelined (GSO & scalar) + cold-sync accounting.
+        let tick2 = (fx.t / 1000) as u32;
+        assert_eq!(
+            fx.prep_multi(4 * 1448, 1448, false, true, 0, &mut hdr),
+            Err(FastPathTxFallbackReason::TimestampBudgetExceeded)
+        );
+        let (_, _, _) = fx.tx_multi(2 * 1448, 1448, false, true, 1448);
+        let (_, end2, _) = fx.tx_multi(1448, 1448, true, false, 0);
+        assert_eq!(
+            fx.prep_multi(1, 1448, true, false, 0, &mut hdr),
+            Err(FastPathTxFallbackReason::TimestampBudgetExceeded)
+        );
+        assert!(matches!(fx.rx_ack(end2), FastPathPipeRxOutcome::FastPureAck { in_flight_segs: 0, .. }));
+        fx.srv.advance_clock(fx.t).unwrap();
+        let _ = fx.srv.fast_path_invalidate_slot(fx.slot);
+        let (_, _, _, _, cold_tick, cold_bytes) = fx.conn().fast_path_test_ts_state();
+        assert_eq!((cold_tick, cold_bytes), (u64::from(tick2), budget));
+        fx.srv.write(fx.sid, b"cold-after-exhaust").unwrap();
+        assert!(matches!(
+            fx.srv.poll_transmit(fx.t, &mut [0u8; 2048], 8),
+            Err(crate::EndpointError::Connection(crate::Error::TimestampBudgetExceeded))
+        ));
+        let next_tick_t = (u64::from(tick2) + 1) * 1000;
+        let pkts = drain_tx(&mut fx.srv, next_tick_t);
+        assert_eq!(first_data_pkt(&pkts).payload, b"cold-after-exhaust");
+    }
+
+    //= https://www.rfc-editor.org/rfc/rfc7323#section-5.5
+    //= type=test
+    //= reason=Verifies graduated fast-path connections preserve exact 64-bit ts_recent_at and invalidate TS.Recent after >2147s and >24 days idle instead of clobbering ts_recent_at with fallback arrival time.
+    //# We therefore require that an implementation of PAWS include a
+    //# mechanism to "invalidate" the TS.Recent value when a connection is
+    //# idle for more than 24 days.
+
+    //= https://www.rfc-editor.org/rfc/rfc7323#section-5.5
+    //= type=test
+    //= reason=Asserts post-idle wrapped-TSval segments arriving on a graduated fast-path connection fall back, are accepted when TS.Recent is invalid, and refresh TS.Recent via Rule R3.
+    //# If
+    //# TS.Recent is found to be invalid, then the segment is accepted,
+    //# regardless of the failure of the timestamp check, and rule R3 updates
+    //# TS.Recent with the TSval from the new segment.
+
+    //= https://www.rfc-editor.org/rfc/rfc7323#section-5.5
+    //= type=test
+    //= reason=Verifies fast-path ts_recent_at updates on pure window-update ACKs and does not falsely advance on delayed-ACK segments that leave TS.Recent unchanged.
+    //# To detect how long the connection has been idle, the TCP MAY update a
+    //# clock or timestamp value associated with the connection whenever
+    //# TS.Recent is updated, for example.
+    #[test]
+    fn fast_path_idle_paws_invalidation_2147s_25d_window_update_and_delayed_ack() {
+        use crate::connection::PAWS_RECENT_EXPIRY_US;
+
+        // 1. Pure window-update ACK (req_len == 0, acked_bytes == 0) updates hot.ts_recent AND ts_recent_at.
+        {
+            let mut fx = Fx::cubic(false, 65_536);
+            fx.t = 500_000;
+            fx.srv.advance_clock(fx.t).unwrap();
+            let v1 = fx.c_ts.wrapping_add(10);
+            let wnd_upd = build_cli_seg(fx.c_seq, fx.c_ack, ACK, fx.peer_wnd + 1, Some((v1, 0)), &[]);
+            assert!(matches!(
+                fx.srv.fast_path_rx_accept_pipelined(fx.slot, fx.t as u32, fx.key, &wnd_upd),
+                FastPathPipeRxOutcome::FastPureAck { acked_bytes: 0, .. }
+            ));
+            let _ = fx.srv.fast_path_invalidate_slot(fx.slot);
+            let (ts_rec, _, ts_at, _, _, _) = fx.conn().fast_path_test_ts_state();
+            assert_eq!((ts_rec, ts_at), (v1, 500_000));
+        }
+
+        // 2. Delayed-ACK second segment does NOT update hot.ts_recent or bump ts_recent_at.
+        {
+            let mut fx = Fx::cubic(false, 65_536);
+            fx.t = 600_000;
+            fx.srv.advance_clock(fx.t).unwrap();
+            let v1 = fx.c_ts.wrapping_add(10);
+            let v2 = v1.wrapping_add(5);
+            let p1 = build_cli_seg(fx.c_seq, fx.c_ack, ACK | PSH, fx.peer_wnd, Some((v1, 0)), &[0xaa; 64]);
+            assert!(matches!(fx.srv.fast_path_rx_accept_pipelined(fx.slot, fx.t as u32, fx.key, &p1), FastPathPipeRxOutcome::FastData { payload_len: 64, .. }));
+            fx.c_seq = fx.c_seq.wrapping_add(64);
+            fx.t = 620_000;
+            fx.srv.advance_clock(fx.t).unwrap();
+            let p2 = build_cli_seg(fx.c_seq, fx.c_ack, ACK | PSH, fx.peer_wnd, Some((v2, 0)), &[0xbb; 64]);
+            assert!(matches!(fx.srv.fast_path_rx_accept_pipelined(fx.slot, fx.t as u32, fx.key, &p2), FastPathPipeRxOutcome::FastData { payload_len: 64, .. }));
+            let _ = fx.srv.fast_path_invalidate_slot(fx.slot);
+            let (ts_rec, _, ts_at, _, _, _) = fx.conn().fast_path_test_ts_state();
+            assert_eq!((ts_rec, ts_at), (v1, 600_000));
+        }
+
+        // 3. Graduated fast-path idle at PAWS_RECENT_EXPIRY_US - 1 (must drop),
+        //    PAWS_RECENT_EXPIRY_US (2147s, must accept), and 25 days (>24d, must accept).
+        for (idle_us, expect_accept) in [
+            (PAWS_RECENT_EXPIRY_US - 1, false),
+            (PAWS_RECENT_EXPIRY_US, true),
+            (25 * 86_400 * 1_000_000u64, true),
+        ] {
+            let mut fx = Fx::cubic(false, 65_536);
+            fx.t = 200_000;
+            fx.srv.advance_clock(fx.t).unwrap();
+            assert!(matches!(fx.rx_data(b"hello"), FastPathPipeRxOutcome::FastData { payload_len: 5, .. }));
+            let (_, end, _) = fx.tx(5);
+            fx.t = 210_000;
+            fx.srv.advance_clock(fx.t).unwrap();
+            assert!(matches!(fx.rx_ack(end), FastPathPipeRxOutcome::FastPureAck { in_flight_segs: 0, .. }));
+            let v0 = fx.hot().ts_recent;
+            let t0 = fx.t;
+            assert!(fx.hot().fast_ok());
+
+            // Advance endpoint clock via periodic on_timeout in steps < 2^31 ms, staying FAST_PATH_OK.
+            let step = 86_400 * 1_000_000u64; // 1 day
+            let target = t0 + idle_us;
+            let mut cur = t0;
+            while cur < target {
+                cur = cur.saturating_add(step).min(target);
+                fx.srv.on_timeout(cur, 64).unwrap();
+            }
+            fx.t = target;
+            assert!(fx.hot().fast_ok(), "idle_us={idle_us} must remain FAST_PATH_OK across on_timeout");
+
+            let wrapped_ts = v0.wrapping_sub(10);
+            let pkt = build_cli_seg(fx.c_seq, fx.c_ack, ACK | PSH, fx.peer_wnd, Some((wrapped_ts, 0)), b"after-idle");
+            assert_eq!(
+                fx.srv.fast_path_rx_accept_pipelined(fx.slot, fx.t as u32, fx.key, &pkt),
+                FastPathPipeRxOutcome::SlowPath(FastPathRxFallbackReason::PawsFailed)
+            );
+            fx.srv.input(fx.t, c2s_ip(), &pkt).unwrap();
+            let (ts_rec, _, ts_at, _, _, _) = fx.conn().fast_path_test_ts_state();
+            if expect_accept {
+                let mut got = [0u8; 16];
+                assert_eq!(fx.srv.read(fx.sid, &mut got).unwrap(), 10);
+                assert_eq!(&got[..10], b"after-idle");
+                assert_eq!((ts_rec, ts_at), (wrapped_ts, target));
+                fx.t += 100_000;
+                fx.srv.on_timeout(fx.t, 64).unwrap();
+                let pkts = drain_tx(&mut fx.srv, fx.t);
+                assert_eq!(wire::parse_unchecked(s2c_ip(), &pkts[0].1).unwrap().options.timestamps.unwrap().1, wrapped_ts);
+            } else {
+                assert_eq!(fx.srv.read(fx.sid, &mut [0u8; 16]), Err(crate::EndpointError::Connection(crate::Error::WouldBlock)));
+                assert_eq!((ts_rec, ts_at), (v0, t0));
+            }
+        }
+
+        // 4. Valid non-wrapped fast-path RX after >2147s idle updates 64-bit ts_recent_at accurately
+        //    (without 32-bit us wraparound to 0), so a subsequent stale packet 1s later is rejected.
+        {
+            let mut fx = Fx::cubic(false, 65_536);
+            fx.t = 200_000;
+            fx.srv.advance_clock(fx.t).unwrap();
+            assert!(matches!(fx.rx_data(b"init"), FastPathPipeRxOutcome::FastData { payload_len: 4, .. }));
+            let (_, end, _) = fx.tx(4);
+            fx.t = 210_000;
+            assert!(matches!(fx.rx_ack(end), FastPathPipeRxOutcome::FastPureAck { in_flight_segs: 0, .. }));
+            let v0 = fx.hot().ts_recent;
+
+            let after_2500s = 210_000 + 2_500 * 1_000_000u64;
+            fx.srv.on_timeout(after_2500s, 64).unwrap();
+            fx.t = after_2500s;
+            assert!(fx.hot().fast_ok());
+
+            let v1 = v0.wrapping_add(5);
+            let ok_pkt = build_cli_seg(fx.c_seq, fx.c_ack, ACK, fx.peer_wnd, Some((v1, 0)), &[]);
+            assert!(matches!(
+                fx.srv.fast_path_rx_accept_pipelined(fx.slot, fx.t as u32, fx.key, &ok_pkt),
+                FastPathPipeRxOutcome::FastPureAck { .. }
+            ));
+
+            fx.t = after_2500s + 1_000_000;
+            let stale_pkt = build_cli_seg(fx.c_seq, fx.c_ack, ACK | PSH, fx.peer_wnd, Some((v1.wrapping_sub(1), 0)), b"stale");
+            assert_eq!(
+                fx.srv.fast_path_rx_accept_pipelined(fx.slot, fx.t as u32, fx.key, &stale_pkt),
+                FastPathPipeRxOutcome::SlowPath(FastPathRxFallbackReason::PawsFailed)
+            );
+            fx.srv.input(fx.t, c2s_ip(), &stale_pkt).unwrap();
+            assert_eq!(fx.srv.read(fx.sid, &mut [0u8; 16]), Err(crate::EndpointError::Connection(crate::Error::WouldBlock)));
+            let (ts_rec, _, ts_at, _, _, _) = fx.conn().fast_path_test_ts_state();
+            assert_eq!((ts_rec, ts_at), (v1, after_2500s));
+        }
+    }
+
+    #[test]
+    fn fast_path_1cl_ts_recent_tx_budget_and_single_rx_slot_invariants() {
+        use crate::connection::PAWS_RECENT_EXPIRY_US;
+
+        // 1. Strictly 1-CL closed-loop RX + TX + ACK with default TS budget:
+        //    zero cold-meta mutations on 1-CL RX/TX/ACK, CL1 tx_slot single-RX encoding/clearing,
+        //    and zero touch on !has_ts.
+        {
+            let mut fx = Fx::cubic(false, 65_536);
+            assert!(!fx.srv.fast_path_strict_ts_budget);
+            // Warmup round so last_tx_us is recent and snd_nxt is well away from a 1 MiB boundary.
+            fx.t = 200_000;
+            fx.srv.advance_clock(fx.t).unwrap();
+            assert!(matches!(fx.rx_data(&[0x11; 64]), FastPathPipeRxOutcome::FastData { payload_len: 64, .. }));
+            let (_, end0, _) = fx.tx(64);
+            fx.t += 500;
+            assert!(matches!(fx.rx_ack(end0), FastPathPipeRxOutcome::FastPureAck { in_flight_segs: 0, .. }));
+            // Advance past any imminent 1 MiB boundary so our 1-CL probe TX stays inside one 1 MiB aligned window.
+            if ((fx.hot().snd_nxt ^ fx.hot().snd_nxt.wrapping_add(1024)) >> 20) != 0 {
+                let (_, end_align, _) = fx.tx(1024);
+                fx.t += 500;
+                assert!(matches!(fx.rx_ack(end_align), FastPathPipeRxOutcome::FastPureAck { in_flight_segs: 0, .. }));
+            }
+
+            let snap_meta = |fx: &Fx| {
+                let m = fx.meta();
+                (
+                    m.ts_recent_at,
+                    m.last_ack_sent,
+                    m.unacked_rx_segs,
+                    m.unacked_rx_bytes,
+                    m.last_ts_tick,
+                    m.ts_tick_bytes,
+                    m.ts_synced_snd_nxt,
+                )
+            };
+            let before = snap_meta(&fx);
+
+            // 1-CL RX data (rx_delta = 1_000 < u16::MAX, req_len = 64 <= 4095):
+            fx.t += 500;
+            assert!(matches!(fx.rx_data(&[0x22; 64]), FastPathPipeRxOutcome::FastData { payload_len: 64, .. }));
+            assert_eq!(fx.hot().tx_slot, PIPE_SLOT_SINGLE_RX_LEN | 64);
+            assert_eq!(fx.hot().hot_flags & FAST_PATH_FLAG_RX_TIME_IN_META, 0);
+            assert_eq!(fx.hot().last_rx_delta_us, 1_000);
+            assert_eq!(snap_meta(&fx), before, "1-CL RX data must not dirty fast_path_cold_meta");
+
+            // Pure window-update ACK while single delayed-ACK RX is pending preserves CL1 tx_slot encoding.
+            fx.t += 200;
+            let wnd_upd = build_cli_seg(fx.c_seq, fx.c_ack, ACK, fx.peer_wnd + 1, fx.ts_opt(), &[]);
+            assert!(matches!(
+                fx.srv.fast_path_rx_accept_pipelined(fx.slot, fx.t as u32, fx.key, &wnd_upd),
+                FastPathPipeRxOutcome::FastPureAck { acked_bytes: 0, .. }
+            ));
+            fx.peer_wnd += 1;
+            assert_eq!(fx.hot().tx_slot, PIPE_SLOT_SINGLE_RX_LEN | 64);
+
+            // 1-CL TX reply clears PIPE_SLOT_SINGLE_RX_LEN without touching TS budget cold meta.
+            let before_tx = (fx.meta().last_ts_tick, fx.meta().ts_tick_bytes, fx.meta().ts_synced_snd_nxt);
+            fx.t += 100;
+            let (_, end1, infl1) = fx.tx(64);
+            assert_eq!((infl1, fx.hot().tx_slot), (1, 1));
+            assert_eq!(
+                (fx.meta().last_ts_tick, fx.meta().ts_tick_bytes, fx.meta().ts_synced_snd_nxt),
+                before_tx,
+                "1-CL TX under default budget must not touch TS cold meta between 1 MiB checkpoints"
+            );
+
+            // 1-CL RX pure ACK retires flight and keeps ts_recent_at in CL1 without touching cold meta.
+            let before_ack = snap_meta(&fx);
+            fx.t += 500;
+            assert!(matches!(fx.rx_ack(end1), FastPathPipeRxOutcome::FastPureAck { in_flight_segs: 0, .. }));
+            assert_eq!(fx.hot().tx_slot, 0);
+            assert_eq!(fx.hot().hot_flags & FAST_PATH_FLAG_RX_TIME_IN_META, 0);
+            assert_eq!(fx.hot().last_rx_delta_us, 500);
+            assert_eq!(snap_meta(&fx), before_ack, "1-CL RX pure ACK must not dirty fast_path_cold_meta");
+
+            // Pure ACK commit clears PIPE_SLOT_SINGLE_RX_LEN back to 0.
+            fx.t += 500;
+            assert!(matches!(fx.rx_data(&[0x33; 48]), FastPathPipeRxOutcome::FastData { payload_len: 48, .. }));
+            assert_eq!(fx.hot().tx_slot, PIPE_SLOT_SINGLE_RX_LEN | 48);
+            let mut hdr = [0u8; 32];
+            assert!(matches!(
+                fx.srv.fast_path_tx_pure_ack_pipelined(fx.slot, fx.t as u32, (fx.t / 1000) as u32, 0, 0, &mut hdr),
+                FastPathPipeTxOutcome::Fast { .. }
+            ));
+            assert_eq!(fx.hot().tx_slot, 0);
+
+            // Default-budget unsynced TX tail folds cleanly into cold Connection on demotion.
+            let expected_unsynced = fx.hot().snd_nxt.wrapping_sub(fx.meta().ts_synced_snd_nxt);
+            assert!(expected_unsynced >= 128);
+            let expected_tick = fx.srv.config.connection.timestamp_granularity.tick_in(
+                fx.meta().instant_from_us32(fx.hot().last_tx_us, fx.srv.config.connection.timebase),
+                fx.srv.config.connection.timebase,
+            );
+            let _ = fx.srv.fast_path_invalidate_slot(fx.slot);
+            let (_, _, _, _, cold_tick, cold_bytes) = fx.conn().fast_path_test_ts_state();
+            assert_eq!((cold_tick, cold_bytes), (expected_tick, expected_unsynced));
+
+            // !has_ts: zero cold-meta last_ack_sent touch and no PIPE_SLOT_SINGLE_RX_LEN encoding.
+            let mut fx_no_ts = Fx::armed(false, true);
+            fx_no_ts.t = 2_000;
+            let last_ack_before = fx_no_ts.meta().last_ack_sent;
+            assert!(matches!(fx_no_ts.rx_data(&[0x44; 64]), FastPathPipeRxOutcome::FastData { payload_len: 64, .. }));
+            assert_eq!(fx_no_ts.meta().last_ack_sent, last_ack_before);
+            assert_eq!(pipe_slot_single_rx_len(&fx_no_ts.hot()), None);
+        }
+
+        // 2. 1 MiB sequence checkpoint + automatic fast_path_strict_ts_budget latch at 2 MiB headroom
+        //    enforces exact 4 MiB per-tick budget without sending a single byte over budget.
+        {
+            let budget = 1u32 << 22; // 4 MiB -> starts with fast_path_strict_ts_budget == false
+            let mut sc = cubic_cfg(true, false, 65_536);
+            sc.connection.timestamp_bytes_per_tick = budget;
+            let mut cc = fp_cfg(true, false);
+            (cc.connection.receive_capacity, cc.connection.send_capacity) = (65_536, 65_536);
+            let mut fx = Fx::new(cc, sc);
+            fx.arm(1, 1480);
+            assert!(!fx.srv.fast_path_strict_ts_budget);
+            fx.t = 100_000;
+            let tick = (fx.t / 1000) as u32;
+            let mut hdr = [0u8; 32];
+            let (init_synced, init_ts_bytes) = (fx.meta().ts_synced_snd_nxt, fx.meta().ts_tick_bytes);
+            let mut sent_in_tick = 0u32;
+            let mut saw_uncheckpointed = false;
+            let mut saw_first_checkpoint = false;
+
+            while sent_in_tick < budget {
+                let chunk = (budget - sent_in_tick).min(1024) as u16;
+                let seq_before = fx.hot().snd_nxt;
+                let p = fx.srv.fast_path_tx_reply_prepare_pipelined(
+                    fx.slot, fx.t as u32, tick, chunk, 0, 0, &mut hdr,
+                ).unwrap();
+                let FastPathPipeTxOutcome::Fast { seq_end, .. } = fx.srv.fast_path_tx_reply_commit_pipelined(p) else {
+                    panic!("expected fast TX commit");
+                };
+                sent_in_tick += u32::from(chunk);
+                if !saw_first_checkpoint {
+                    if ((seq_end ^ seq_before) >> 20) == 0 {
+                        assert_eq!(fx.meta().ts_synced_snd_nxt, init_synced);
+                        assert_eq!(fx.meta().ts_tick_bytes, init_ts_bytes);
+                        saw_uncheckpointed = true;
+                    } else {
+                        assert_eq!(fx.meta().ts_synced_snd_nxt, seq_end);
+                        assert_eq!(fx.meta().ts_tick_bytes, sent_in_tick);
+                        saw_first_checkpoint = true;
+                    }
+                }
+                assert!(matches!(fx.rx_ack(seq_end), FastPathPipeRxOutcome::FastPureAck { in_flight_segs: 0, .. }));
+            }
+            assert!(saw_uncheckpointed && saw_first_checkpoint);
+            assert!(fx.srv.fast_path_strict_ts_budget, "strict TS budget must latch once headroom < 2 MiB");
+            assert_eq!(
+                fx.srv.fast_path_tx_reply_prepare_pipelined(fx.slot, fx.t as u32, tick, 1, 0, 0, &mut hdr),
+                Err(FastPathTxFallbackReason::TimestampBudgetExceeded)
+            );
+            let ex: FastPathPipeTxWithOutcome<()> = fx.srv.fast_path_tx_reply_with(
+                fx.slot, fx.t as u32, tick, 1, 0, 0, |_, _, _| Ok(true),
+            );
+            assert_eq!(ex, FastPathPipeTxWithOutcome::Fallback(FastPathTxFallbackReason::TimestampBudgetExceeded));
+        }
+
+        // 3. 1-CL delayed-ACK non-clobber (both 2nd data segment and pure ACK while delayed ACK pending)
+        //    and exact 1-CL ts_recent_at across enter_now_us64 8.4s roll.
+        {
+            // (a) 1-CL segment 1 -> 2nd data segment must flush segment 1's CL1 timestamp and not clobber it with segment 2's.
+            let mut fx = Fx::cubic(false, 65_536);
+            fx.t = 200_000;
+            fx.srv.advance_clock(fx.t).unwrap();
+            let (_, end0, _) = fx.tx(64);
+            fx.t = 200_050;
+            assert!(matches!(fx.rx_ack(end0), FastPathPipeRxOutcome::FastPureAck { in_flight_segs: 0, .. }));
+
+            let s0 = fx.c_seq;
+            let t1 = 200_100;
+            fx.t = t1;
+            let v1 = fx.c_ts.wrapping_add(10);
+            let v2 = v1.wrapping_add(5);
+            let p1 = build_cli_seg(s0, fx.c_ack, ACK | PSH, fx.peer_wnd, Some((v1, 0)), &[0xaa; 64]);
+            assert!(matches!(fx.srv.fast_path_rx_accept_pipelined(fx.slot, fx.t as u32, fx.key, &p1), FastPathPipeRxOutcome::FastData { payload_len: 64, .. }));
+            assert_eq!(fx.hot().tx_slot, PIPE_SLOT_SINGLE_RX_LEN | 64);
+            assert_eq!(fx.hot().hot_flags & FAST_PATH_FLAG_RX_TIME_IN_META, 0);
+            assert!(fx.meta().ts_recent_at < t1, "1-CL p1 must keep ts_recent_at in CL1");
+
+            fx.c_seq = s0.wrapping_add(64);
+            fx.t = 220_000;
+            let p2 = build_cli_seg(fx.c_seq, fx.c_ack, ACK | PSH, fx.peer_wnd, Some((v2, 0)), &[0xbb; 64]);
+            assert!(matches!(fx.srv.fast_path_rx_accept_pipelined(fx.slot, fx.t as u32, fx.key, &p2), FastPathPipeRxOutcome::FastData { payload_len: 64, need_immediate_ack: true, .. }));
+            let _ = fx.srv.fast_path_invalidate_slot(fx.slot);
+            let (ts_rec, _, ts_at, last_ack, _, _) = fx.conn().fast_path_test_ts_state();
+            assert_eq!((ts_rec, ts_at, last_ack), (v1, t1, crate::seq::Seq(s0)));
+
+            // (b) 1-CL segment 1 while flight in progress -> pure ACK retiring flight must not clobber p1's ts_recent_at.
+            let mut fx2 = Fx::cubic(false, 65_536);
+            fx2.t = 200_000;
+            fx2.srv.advance_clock(fx2.t).unwrap();
+            let (_, end_f, _) = fx2.tx(64);
+            let s0 = fx2.c_seq;
+            let t1 = 200_100;
+            fx2.t = t1;
+            let v1 = fx2.c_ts.wrapping_add(10);
+            let v2 = v1.wrapping_add(5);
+            let p1 = build_cli_seg(s0, fx2.c_ack, ACK | PSH, fx2.peer_wnd, Some((v1, 0)), &[0xcc; 64]);
+            assert!(matches!(fx2.srv.fast_path_rx_accept_pipelined(fx2.slot, fx2.t as u32, fx2.key, &p1), FastPathPipeRxOutcome::FastData { payload_len: 64, .. }));
+            fx2.c_seq = s0.wrapping_add(64);
+            fx2.t = 200_500;
+            let pure_ack = build_cli_seg(fx2.c_seq, end_f, ACK, fx2.peer_wnd, Some((v2, 0)), &[]);
+            assert!(matches!(fx2.srv.fast_path_rx_accept_pipelined(fx2.slot, fx2.t as u32, fx2.key, &pure_ack), FastPathPipeRxOutcome::FastPureAck { in_flight_segs: 0, .. }));
+            let _ = fx2.srv.fast_path_invalidate_slot(fx2.slot);
+            let (ts_rec, _, ts_at, last_ack, _, _) = fx2.conn().fast_path_test_ts_state();
+            assert_eq!((ts_rec, ts_at, last_ack), (v1, t1, crate::seq::Seq(s0)));
+
+            // (c) 1-CL ts_recent_at stays exact across enter_now_us64 8.4s roll and PAWS expiry boundary.
+            for (idle_us, expect_accept) in [(PAWS_RECENT_EXPIRY_US - 1, false), (PAWS_RECENT_EXPIRY_US, true)] {
+                let mut fx3 = Fx::cubic(false, 65_536);
+                let enter0 = fx3.meta().enter_now_us64;
+                // Step by 100ms (< 200ms RTO) across the 8.388608s bit-23 roll boundary.
+                for step in 1..=90u64 {
+                    fx3.t = 1_150 + step * 100_000;
+                    let (_, end, _) = fx3.tx(32);
+                    fx3.t += 500;
+                    assert!(matches!(fx3.rx_ack(end), FastPathPipeRxOutcome::FastPureAck { in_flight_segs: 0, .. }));
+                }
+                assert!(fx3.meta().enter_now_us64 > enter0, "enter_now_us64 must have rolled across 8.4s");
+                assert_eq!(fx3.hot().hot_flags & FAST_PATH_FLAG_RX_TIME_IN_META, 0);
+                let t_last = fx3.t;
+                let v0 = fx3.hot().ts_recent;
+                let target = t_last + idle_us;
+                fx3.srv.on_timeout(target, 64).unwrap();
+                fx3.t = target;
+                let wrapped = build_cli_seg(fx3.c_seq, fx3.c_ack, ACK | PSH, fx3.peer_wnd, Some((v0.wrapping_sub(3), 0)), b"roll");
+                assert_eq!(
+                    fx3.srv.fast_path_rx_accept_pipelined(fx3.slot, fx3.t as u32, fx3.key, &wrapped),
+                    FastPathPipeRxOutcome::SlowPath(FastPathRxFallbackReason::PawsFailed)
+                );
+                fx3.srv.input(fx3.t, c2s_ip(), &wrapped).unwrap();
+                let (ts_rec, _, ts_at, _, _, _) = fx3.conn().fast_path_test_ts_state();
+                if expect_accept {
+                    assert_eq!((ts_rec, ts_at), (v0.wrapping_sub(3), target));
+                } else {
+                    assert_eq!((ts_rec, ts_at), (v0, t_last));
+                }
+            }
         }
     }
 }

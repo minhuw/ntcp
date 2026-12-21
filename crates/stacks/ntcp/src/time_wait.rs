@@ -106,7 +106,20 @@ impl Record {
         if h.flags & (FIN | ACK | RST | SYN) == (FIN | ACK)
             && seq.wrapping_add(segment.payload.len() as u32).wrapping_add(1) == self.rcv_nxt
         {
-            if self.timestamps && let Some((v, _)) = segment.options.timestamps { self.note_ts_latest(v, recent_valid); }
+            if !self.snd_nxt.at_or_after(ack) || !ack.at_or_after(self.ack_floor) {
+                self.ack_pending = true;
+                return Input::Dropped(if self.snd_nxt.at_or_after(ack) {
+                    DropReason::TcpTooOldAck
+                } else {
+                    DropReason::TcpAckUnsentData
+                });
+            }
+            if self.timestamps && let Some((v, _)) = segment.options.timestamps {
+                self.note_ts_latest(v, recent_valid);
+                if self.rcv_nxt.at_or_after(seq) && (!recent_valid || Seq(v).at_or_after(Seq(self.ts_recent))) {
+                    (self.ts_recent, self.ts_recent_at) = (v, now);
+                }
+            }
             self.ack_pending = true;
             self.deadline = now.saturating_add(tb.ticks_from_us(config.time_wait_us));
             return Input::Kept;
@@ -551,6 +564,142 @@ mod tests {
             while !crate::allocation_tests::fail_after(fail, || t.insert(hash, rec, 0, &mut w)) { check(&mut t, &w, &model); fail += 1; }
             model.insert(peer, (hash, t.find(hash, rec.tuple).unwrap()));
             check(&mut t, &w, &model);
+        }
+    }
+
+    //= https://www.rfc-editor.org/rfc/rfc7323#section-4.3
+    //= type=test
+    //= reason=Connectionless TIME-WAIT retransmitted FIN+ACK enforces RFC 5961 section 5.2 ACK range before updating ts_recent/ts_latest/ts_recent_at and echoing the updated TSval in TIME-WAIT ACKs across normal, wrapped, and post-idle arrivals.
+    //# SEG.TSval >= TS.Recent and SEG.SEQ <= Last.ACK.sent
+    //#
+    //# then SEG.TSval is copied to TS.Recent; otherwise, it is ignored.
+
+    //= https://www.rfc-editor.org/rfc/rfc7323#section-5.3
+    //= type=test
+    //= reason=Connectionless TIME-WAIT retransmitted FIN+ACK runs Rule R3 on valid-ACK arrivals (including wrap and post-idle) while dropping out-of-range ACKs without mutating TS.Recent or the TIME-WAIT deadline.
+    //# R3)  If an arriving segment satisfies SEG.TSval >= TS.Recent and
+    //# SEG.SEQ <= Last.ACK.sent (see Section 4.3), then record its
+    //# timestamp in TS.Recent.
+    #[test]
+    fn time_wait_retransmitted_fin_updates_ts_recent_and_enforces_ack_range() {
+        let cfg = ConnectionConfig { timestamps: true, ..ConnectionConfig::default() };
+        let mut rec = record(1, 1000, 100_000);
+        rec.snd_nxt = Seq(500);
+        rec.ack_floor = Seq(400);
+        rec.rcv_nxt = Seq(1000);
+        rec.timestamps = true;
+        rec.ts_recent = 100;
+        rec.ts_latest = 100;
+        rec.ts_recent_at = 10_000;
+        let (rp, lp) = (rec.tuple.tuple.remote.port(), rec.tuple.tuple.local.port());
+        let seg = |seq: Seq, ack: Seq, flags: u8, ts: Option<(u32, u32)>, payload: &'static [u8]| {
+            crate::test_support::make_seg(
+                rp,
+                lp,
+                seq.0,
+                ack.0,
+                flags,
+                65535,
+                crate::wire::Options { timestamps: ts, ..Default::default() },
+                payload,
+            )
+        };
+
+        // Out-of-range ACKs on retransmitted <FIN,ACK> must be dropped without mutating TS or deadline.
+        let dl0 = rec.deadline;
+        assert_eq!(
+            rec.input(20_000, &seg(Seq(999), Seq(501), FIN | ACK, Some((180, 0)), b""), &cfg),
+            Input::Dropped(DropReason::TcpAckUnsentData)
+        );
+        assert!(rec.ack_pending);
+        assert_eq!((rec.ts_recent, rec.ts_latest, rec.ts_recent_at, rec.deadline), (100, 100, 10_000, dl0));
+        rec.ack_pending = false;
+
+        assert_eq!(
+            rec.input(21_000, &seg(Seq(999), Seq(399), FIN | ACK, Some((181, 0)), b""), &cfg),
+            Input::Dropped(DropReason::TcpTooOldAck)
+        );
+        assert!(rec.ack_pending);
+        assert_eq!((rec.ts_recent, rec.ts_latest, rec.ts_recent_at, rec.deadline), (100, 100, 10_000, dl0));
+        rec.ack_pending = false;
+
+        // Valid-ACK retransmitted bare <FIN,ACK> updates ts_recent, ts_latest, ts_recent_at, deadline, and echoed TSecr.
+        assert_eq!(
+            rec.input(30_000, &seg(Seq(999), Seq(500), FIN | ACK, Some((150, 0)), b""), &cfg),
+            Input::Kept
+        );
+        assert!(rec.ack_pending && rec.deadline == 30_000 + cfg.timebase.ticks_from_us(cfg.time_wait_us));
+        assert_eq!((rec.ts_recent, rec.ts_latest, rec.ts_recent_at), (150, 150, 30_000));
+        let (_, opts, opt_len) = rec.ack(30_000, &cfg);
+        assert_eq!((opt_len, u32::from_be_bytes(opts[8..12].try_into().unwrap())), (12, 150));
+
+        // Valid-ACK retransmitted <FIN,ACK> with payload at ack_floor across u32 TSval wrap.
+        rec.ts_recent = u32::MAX;
+        rec.ts_latest = u32::MAX;
+        assert_eq!(
+            rec.input(40_000, &seg(Seq(995), Seq(400), FIN | ACK, Some((0, 0)), b"abcd"), &cfg),
+            Input::Kept
+        );
+        assert_eq!((rec.ts_recent, rec.ts_latest, rec.ts_recent_at), (0, 0, 40_000));
+        let (_, opts, _) = rec.ack(40_000, &cfg);
+        assert_eq!(u32::from_be_bytes(opts[8..12].try_into().unwrap()), 0);
+
+        // Post-idle expired TS.Recent accepts older TSval on retransmitted <FIN,ACK> and refreshes TS.Recent.
+        let idle = 40_000 + cfg.timebase.ticks_from_us(PAWS_RECENT_EXPIRY_US);
+        assert_eq!(
+            rec.input(idle, &seg(Seq(999), Seq(500), FIN | ACK, Some((u32::MAX - 5, 0)), b""), &cfg),
+            Input::Kept
+        );
+        assert_eq!((rec.ts_recent, rec.ts_latest, rec.ts_recent_at), (u32::MAX - 5, u32::MAX - 5, idle));
+    }
+
+    //= https://www.rfc-editor.org/rfc/rfc7323#section-5.2
+    //= type=test
+    //= reason=Connectionless TIME-WAIT exempts received RST from PAWS (including genuinely stale normal and u32-wrapped TSval) and never mutates ts_recent/ts_latest/ts_recent_at on either exact-reset or dropped inexact RST carrying newer TSval.
+    //# When an <RST> segment is
+    //# received, it MUST NOT be subjected to the PAWS check by verifying an
+    //# acceptable value in SEG.TSval, and information from the Timestamps
+    //# option MUST NOT be used to update connection state information.
+    #[test]
+    fn time_wait_rst_bypasses_paws_and_does_not_mutate_timestamp_state() {
+        let cfg = ConnectionConfig { timestamps: true, ..ConnectionConfig::default() };
+        for (ts_recent, stale_ts) in [(50u32, 49u32), (0u32, u32::MAX)] {
+            let mut rec = record(2, 1001, 100_000);
+            rec.snd_nxt = Seq(500);
+            rec.ack_floor = Seq(400);
+            rec.rcv_nxt = Seq(1000);
+            rec.window = 1024;
+            rec.timestamps = true;
+            rec.ts_recent = ts_recent;
+            rec.ts_latest = ts_recent;
+            rec.ts_recent_at = 10_000;
+            let (rp, lp) = (rec.tuple.tuple.remote.port(), rec.tuple.tuple.local.port());
+            let seg = |seq: Seq, ts: Option<(u32, u32)>| {
+                crate::test_support::make_seg(
+                    rp,
+                    lp,
+                    seq.0,
+                    500,
+                    RST,
+                    65535,
+                    crate::wire::Options { timestamps: ts, ..Default::default() },
+                    b"",
+                )
+            };
+
+            // Non-exact RST with strictly newer TSval is dropped and must not mutate TS state.
+            assert_eq!(
+                rec.input(20_000, &seg(Seq(1001), Some((ts_recent.wrapping_add(50), 0))), &cfg),
+                Input::Dropped(DropReason::TcpReset)
+            );
+            assert_eq!((rec.ts_recent, rec.ts_latest, rec.ts_recent_at), (ts_recent, ts_recent, 10_000));
+
+            // Exact-match RST with genuinely stale TSval (ts_recent - 1) bypasses PAWS and resets without mutating TS state.
+            assert_eq!(
+                rec.input(21_000, &seg(Seq(1000), Some((stale_ts, 0))), &cfg),
+                Input::Reset
+            );
+            assert_eq!((rec.ts_recent, rec.ts_latest, rec.ts_recent_at), (ts_recent, ts_recent, 10_000));
         }
     }
 }

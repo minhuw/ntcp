@@ -1,36 +1,39 @@
-# Agent-only annotation audit: official RFC quotes, whitespace reflow only.
+# Full operative RFC 7323 inventory; exact 1:1 mirror of non-context rows in duvet/rfc7323-inventory.json.
 
-[[exception]]
-target = "https://www.rfc-editor.org/rfc/rfc7323#section-3.2"
-reason = "Optional asymmetric crossing-SYN late timestamp offer not selected. learn_syn requires local config and received SYN TS; SYN-ACK timestamp output is gated by that negotiated bool. Both-enabled simultaneous open is supported/tested, but no requirement to offer after asymmetric crossing SYN. Missing mandatory negotiated TS processing remains applicable."
-quote = '''
-In the case of crossing <SYN> segments where one <SYN> contains a
-TSopt and the other doesn't, both sides MAY send a TSopt in the
-<SYN,ACK> segment.
-'''
-
-[[exception]]
-target = "https://www.rfc-editor.org/rfc/rfc7323#section-5.2"
-reason = "Optional stricter TSecr-based reset acceptance is not selected. Reset acceptance uses RFC5961 sequence check; RST TS cannot modify timestamp connection state and is deliberately ignored. No mandate to add cryptographic or echo validation."
-quote = '''
-SEG.TSecr MAY be used to provide stricter <RST> acceptance checks.
-'''
-
-[[exception]]
+[[spec]]
 target = "https://www.rfc-editor.org/rfc/rfc7323#section-1.4"
-reason = "Keyword definition only; not endpoint behavior. Generated extraction currently omits section 1.4, but full inventory records it."
 quote = '''
-The key words "MUST", "MUST NOT", "REQUIRED", "SHALL", "SHALL NOT",
-"SHOULD", "SHOULD NOT", "RECOMMENDED", "MAY", and "OPTIONAL" in this
-document are to be interpreted as described in [RFC2119].
+The key words "MUST", "MUST NOT", "REQUIRED", "SHALL", "SHALL NOT", "SHOULD", "SHOULD NOT", "RECOMMENDED", "MAY", and "OPTIONAL" in this document are to be interpreted as described in [RFC2119].
 '''
 
 [[spec]]
 target = "https://www.rfc-editor.org/rfc/rfc7323#section-2.1"
 quote = '''
-This option is sent only in a <SYN> segment (a
-segment with the SYN bit on), hence the window scale is fixed in each
-direction when a connection is opened.
+This option is sent only in a <SYN> segment (a segment with the SYN bit on), hence the window scale is fixed in each direction when a connection is opened.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc7323#section-2.1"
+quote = '''
+The maximum receive window, and therefore the scale factor, is determined by the maximum receive buffer space.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc7323#section-2.1"
+quote = '''
+In a typical modern implementation, this maximum buffer space is set by default but can be overridden by a user program before a TCP connection is opened. This determines the scale factor, and therefore no new user interface is needed for window scaling.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc7323#section-2.2"
+quote = '''
+The three-byte Window Scale option MAY be sent in a <SYN> segment by a TCP.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc7323#section-2.2"
+quote = '''
+Thus, a TCP that is prepared to scale windows SHOULD send the option, even if its own scale factor is 1 and the exponent 0.
 '''
 
 [[spec]]
@@ -46,20 +49,123 @@ Length: 3 bytes
 '''
 
 [[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc7323#section-2.2"
+quote = '''
+This option is an offer, not a promise; both sides MUST send Window Scale options in their <SYN> segments to enable window scaling in either direction.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc7323#section-2.2"
+quote = '''
+MAY be zero (offering to scale, while applying a scale factor of 1 to the receive window).
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc7323#section-2.2"
+quote = '''
+This option MAY be sent in an initial <SYN> segment (i.e., a segment with the SYN bit on and the ACK bit off).
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc7323#section-2.2"
+quote = '''
+If a Window Scale option was received in the initial <SYN> segment, then this option MAY be sent in the <SYN,ACK> segment.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc7323#section-2.2"
+quote = '''
+A Window Scale option in a segment without a SYN bit MUST be ignored.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc7323#section-2.2"
+quote = '''
+The window field in a segment where the SYN bit is set (i.e., a <SYN> or <SYN,ACK>) MUST NOT be scaled.
+'''
+
+[[spec]]
 target = "https://www.rfc-editor.org/rfc/rfc7323#section-2.3"
 quote = '''
-The scale factor applies only to the window field as transmitted in
-the TCP header; each TCP using extended windows will maintain the
-window values locally as 32-bit numbers.
+o If a TCP receives a <SYN> segment containing a Window Scale option, it SHOULD send its own Window Scale option in the <SYN,ACK> segment.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc7323#section-2.3"
+quote = '''
+o The Window Scale option MUST be sent with shift.cnt = R, where R is the value that the TCP would like to use for its receive window.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc7323#section-2.3"
+quote = '''
+o Upon receiving a <SYN> segment with a Window Scale option containing shift.cnt = S, a TCP MUST set Snd.Wind.Shift to S and MUST set Rcv.Wind.Shift to R; otherwise, it MUST set both Snd.Wind.Shift and Rcv.Wind.Shift to zero.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc7323#section-2.3"
+quote = '''
+o The window field (SEG.WND) in the header of every incoming segment, with the exception of <SYN> segments, MUST be left-shifted by Snd.Wind.Shift bits before updating SND.WND:
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc7323#section-2.3"
+quote = '''
+o The window field (SEG.WND) of every outgoing segment, with the exception of <SYN> segments, MUST be right-shifted by Rcv.Wind.Shift bits:
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc7323#section-2.3"
+quote = '''
+Thus, the shift count MUST be limited to 14 (which allows windows of 2^30 = 1 GiB).
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc7323#section-2.3"
+quote = '''
+If a Window Scale option is received with a shift.cnt value larger than 14, the TCP SHOULD log the error but MUST use 14 instead of the specified value.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc7323#section-2.3"
+quote = '''
+The scale factor applies only to the window field as transmitted in the TCP header; each TCP using extended windows will maintain the window values locally as 32-bit numbers.
 '''
 
 [[spec]]
 target = "https://www.rfc-editor.org/rfc/rfc7323#section-2.4"
 quote = '''
-4)  On first retransmission, or if the sequence number is out of
-window by less than 2^Rcv.Wind.Shift, then do normal
-retransmission(s) without regard to the receiver window as long
-as the original segment was in window when it was sent.
+Implementations MUST ensure that they handle a shrinking window, as specified in Section 4.2.2.16 of [RFC1122].
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc7323#section-2.4"
+quote = '''
+1) The receiver MUST honor, as in window, any segment that would have been in window for any <ACK> sent by the receiver.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc7323#section-2.4"
+quote = '''
+2) When window scaling is in effect, the receiver SHOULD track the actual maximum window sequence number (which is likely to be greater than the window announced by the most recent <ACK>, if more than one segment has arrived since the application consumed any data in the receive buffer).
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc7323#section-2.4"
+quote = '''
+3) The initial transmission MUST be within the window announced by the most recent <ACK>.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc7323#section-2.4"
+quote = '''
+4) On first retransmission, or if the sequence number is out of window by less than 2^Rcv.Wind.Shift, then do normal retransmission(s) without regard to the receiver window as long as the original segment was in window when it was sent.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc7323#section-2.4"
+quote = '''
+5) Subsequent retransmissions MAY only be sent if they are within the window announced by the most recent <ACK>.
 '''
 
 [[spec]]
@@ -77,195 +183,371 @@ Length: 10 bytes
 [[spec]]
 target = "https://www.rfc-editor.org/rfc/rfc7323#section-3.2"
 quote = '''
-The Timestamps option carries two four-byte timestamp fields.  The
-TSval field contains the current value of the timestamp clock of the
-TCP sending the option.
+The Timestamps option carries two four-byte timestamp fields. The TSval field contains the current value of the timestamp clock of the TCP sending the option.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc7323#section-3.2"
+quote = '''
+If the ACK bit is not set in the outgoing TCP header, the sender of that segment SHOULD set the TSecr field to zero.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc7323#section-3.2"
+quote = '''
+When the ACK bit is set in an outgoing segment, the sender MUST echo a recently received TSval sent by the remote TCP in the TSval field of a Timestamps option.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc7323#section-3.2"
+quote = '''
+The exact rules on which TSval MUST be echoed are given in Section 4.3.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc7323#section-3.2"
+quote = '''
+When the ACK bit is not set, the receiver MUST ignore the value of the TSecr field.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc7323#section-3.2"
+quote = '''
+A TCP MAY send the TSopt in an initial <SYN> segment (i.e., segment containing a SYN bit and no ACK bit), and MAY send a TSopt in <SYN,ACK> only if it received a TSopt in the initial <SYN> segment for the connection.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc7323#section-3.2"
+quote = '''
+Once TSopt has been successfully negotiated, that is both <SYN> and <SYN,ACK> contain TSopt, the TSopt MUST be sent in every non-<RST> segment for the duration of the connection, and SHOULD be sent in an <RST> segment (see Section 5.2 for details).
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc7323#section-3.2"
+quote = '''
+The TCP SHOULD remember this state by setting a flag, referred to as Snd.TS.OK, to one.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc7323#section-3.2"
+quote = '''
+non-<RST> segment is received without a TSopt, a TCP SHOULD silently drop the segment.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc7323#section-3.2"
+quote = '''
+A TCP MUST NOT abort a TCP connection because any segment lacks an expected TSopt.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc7323#section-3.2"
+quote = '''
+If a TSopt is received on a connection where TSopt was not negotiated in the initial three-way handshake, the TSopt MUST be ignored and the packet processed normally.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc7323#section-3.2"
+quote = '''
+In the case of crossing <SYN> segments where one <SYN> contains a TSopt and the other doesn't, both sides MAY send a TSopt in the <SYN,ACK> segment.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc7323#section-4.1"
+quote = '''
+Values of this clock MUST be at least approximately proportional to real time, in order to measure actual RTT.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc7323#section-4.1"
+quote = '''
+These TSval values are echoed in TSecr values in the reverse direction. The difference between a received TSecr value and the current timestamp clock value provides an RTT measurement.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc7323#section-4.1"
+quote = '''
+When timestamps are used, every segment that is received will contain a TSecr value. However, these values cannot all be used to update the measured RTT.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc7323#section-4.1"
+quote = '''
+RTTM Rule: A TSecr value received in a segment MAY be used to update the averaged RTT measurement only if the segment advances the left edge of the send window, i.e., SND.UNA is increased.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc7323#section-4.2"
+quote = '''
+to update the RTT estimator, an implementation SHOULD try to adhere to the spirit of the history specified in [RFC6298].
 '''
 
 [[spec]]
 target = "https://www.rfc-editor.org/rfc/rfc7323#section-4.3"
 quote = '''
-(3)  When a TSopt is sent, its TSecr field is set to the current
-TS.Recent value.
+Thus, when delayed ACKs are in use, the receiver SHOULD reply with the TSval field from the earliest unacknowledged segment.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc7323#section-4.3"
+quote = '''
+An <ACK> for an out-of-order segment SHOULD, therefore, contain the timestamp from the most recent segment that advanced RCV.NXT.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc7323#section-4.3"
+quote = '''
+Thus, the timestamp from the latest segment (which filled the hole) MUST be echoed.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc7323#section-4.3"
+quote = '''
+TS.Recent holds a timestamp to be echoed in TSecr whenever a segment is sent, and Last.ACK.sent holds the ACK field from the last segment sent. Last.ACK.sent will equal RCV.NXT except when <ACK>s have been delayed.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc7323#section-4.3"
+quote = '''
+SEG.TSval >= TS.Recent and SEG.SEQ <= Last.ACK.sent then SEG.TSval is copied to TS.Recent; otherwise, it is ignored.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc7323#section-4.3"
+quote = '''
+(3) When a TSopt is sent, its TSecr field is set to the current TS.Recent value.
 '''
 
 [[spec]]
 target = "https://www.rfc-editor.org/rfc/rfc7323#section-5.2"
 quote = '''
-TSval timestamps sent on <SYN> and <SYN,ACK> segments are used to
-initialize PAWS.
+s < t if 0 < (t - s) < 2^31,
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc7323#section-5.2"
+quote = '''
+The choice of incoming timestamps to be saved for this comparison MUST guarantee a value that is monotonically non-decreasing.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc7323#section-5.2"
+quote = '''
+TSval timestamps sent on <SYN> and <SYN,ACK> segments are used to initialize PAWS.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc7323#section-5.2"
+quote = '''
+While still under discussion, to enable research into this area it is now RECOMMENDED that when generating an <RST>, if the segment causing the <RST> to be generated contains a Timestamps option, the <RST> should also contain a Timestamps option.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc7323#section-5.2"
+quote = '''
+In the <RST> segment, SEG.TSecr SHOULD be set to SEG.TSval from the incoming segment and SEG.TSval SHOULD be set to zero.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc7323#section-5.2"
+quote = '''
+If an <RST> is being generated because of a user abort, and Snd.TS.OK is set, then a Timestamps option SHOULD be included in the <RST>.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc7323#section-5.2"
+quote = '''
+When an <RST> segment is received, it MUST NOT be subjected to the PAWS check by verifying an acceptable value in SEG.TSval, and information from the Timestamps option MUST NOT be used to update connection state information.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc7323#section-5.2"
+quote = '''
+SEG.TSecr MAY be used to provide stricter <RST> acceptance checks.
 '''
 
 [[spec]]
 target = "https://www.rfc-editor.org/rfc/rfc7323#section-5.3"
 quote = '''
-Send an acknowledgment in reply as specified in Section 3.9
-of [RFC0793], page 69, and drop the segment.
+If the PAWS algorithm is used, the following processing MUST be performed on all incoming segments for a synchronized connection.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc7323#section-5.3"
+quote = '''
+Also, PAWS processing MUST take precedence over the regular TCP acceptability check (Section 3.3 in [RFC0793]), which is performed after verification of the received Timestamps option:
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc7323#section-5.3"
+quote = '''
+R1) If there is a Timestamps option in the arriving segment, SEG.TSval < TS.Recent, TS.Recent is valid (see later discussion), and if the RST bit is not set, then treat the arriving segment as not acceptable:
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc7323#section-5.3"
+quote = '''
+Send an acknowledgment in reply as specified in Section 3.9 of [RFC0793], page 69, and drop the segment.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc7323#section-5.3"
+quote = '''
+R2) If the segment is outside the window, reject it (normal TCP processing).
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc7323#section-5.3"
+quote = '''
+R3) If an arriving segment satisfies SEG.TSval >= TS.Recent and SEG.SEQ <= Last.ACK.sent (see Section 4.3), then record its timestamp in TS.Recent.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc7323#section-5.3"
+quote = '''
+R4) If an arriving segment is in sequence (i.e., at the left window edge), then accept it normally.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc7323#section-5.3"
+quote = '''
+R5) Otherwise, treat the segment as a normal in-window, out-of-sequence TCP segment (e.g., queue it for later delivery to the user).
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc7323#section-5.3"
+quote = '''
+It is important to note that the timestamp MUST be checked only when a segment first arrives at the receiver, regardless of whether it is in sequence or it must be queued for later delivery.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc7323#section-5.4"
+quote = '''
+It MUST tick at least once for each 2^31 bytes sent.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc7323#section-5.4"
+quote = '''
+In fact, in order to be useful to the sender for round-trip timing, the clock SHOULD tick at least once per window's worth of data, and even with the window extension defined in Section 2.2, 2^31 bytes must be at least two windows.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc7323#section-5.4"
+quote = '''
+The recycling time of the timestamp clock MUST be greater than MSL seconds.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc7323#section-5.4"
+quote = '''
+Based upon these considerations, we choose a timestamp clock frequency in the range 1 ms to 1 sec per tick.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc7323#section-5.4"
+quote = '''
+The PAWS mechanism also puts a strong monotonicity requirement on the sender's timestamp clock.
 '''
 
 [[spec]]
 target = "https://www.rfc-editor.org/rfc/rfc7323#section-5.5"
 quote = '''
-We therefore require that an implementation of PAWS include a
-mechanism to "invalidate" the TS.Recent value when a connection is
-idle for more than 24 days.
+We therefore require that an implementation of PAWS include a mechanism to "invalidate" the TS.Recent value when a connection is idle for more than 24 days.
 '''
 
-[[exception]]
-target = "https://www.rfc-editor.org/rfc/rfc7323#section-7"
-reason = "Outside role: this crate is a TCP endpoint, not a forwarding middlebox or TCP option rewriter. Negotiation/ignoring endpoint obligations remain applicable."
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc7323#section-5.5"
 quote = '''
-Middleboxes must not remove or modify the Window
-Scale option from <SYN,ACK> segments.
+If TS.Recent is found to be invalid, then the segment is accepted, regardless of the failure of the timestamp check, and rule R3 updates TS.Recent with the TSval from the new segment.
 '''
 
-[[exception]]
-target = "https://www.rfc-editor.org/rfc/rfc7323#section-7"
-reason = "Outside role: not a stateful firewall performing transit window filtering. Endpoint negotiated-window semantics are audited separately."
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc7323#section-5.5"
 quote = '''
-These middle boxes must also support the Window Scale option
-and apply the scale factor when processing segments.  If the
-window scale factor cannot be determined, it must not do
-window-based processing.
+To detect how long the connection has been idle, the TCP MAY update a clock or timestamp value associated with the connection whenever TS.Recent is updated, for example.
 '''
 
-[[exception]]
-target = "https://www.rfc-editor.org/rfc/rfc7323#section-7"
-reason = "Outside role: not a middlebox modifying transit segments; negotiated endpoint missing-option drops remain mandatory/applicable."
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc7323#section-5.6"
 quote = '''
-Middleboxes should not
-remove the Timestamps option.
+H1) Check timestamp (same as step R1 above). H2) Do header prediction: if the segment is next in sequence and if there are no special conditions requiring additional processing, accept the segment, record its timestamp, and skip H3. H3) Process the segment normally, as specified in RFC 793. This includes dropping segments that are outside the window and possibly sending acknowledgments, and queuing in-window, out-of-sequence segments.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc7323#section-5.6"
+quote = '''
+It is therefore recommended that H2 follow H1.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc7323#section-5.7"
+quote = '''
+Setting the DF bit implies the use of Path MTU Discovery as described in [RFC1191], [RFC1981], and [RFC4821]; thus, any TCP implementation that implements PAWS MUST also implement Path MTU Discovery.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc7323#section-7"
+quote = '''
+Hence, implementers should take care to not open the TCP window drastically beyond the requirements of the connection.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc7323#section-7"
+quote = '''
+It is therefore RECOMMENDED to generate a random, per-connection offset to be used with the clock source when generating the Timestamps option value (see Section 5.4).
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc7323#section-7"
+quote = '''
+Mechanisms to protect the TCP header from modification should also protect the TCP options.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc7323#section-7"
+quote = '''
+Middleboxes must not remove or modify the Window Scale option from <SYN,ACK> segments.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc7323#section-7"
+quote = '''
+These middle boxes must also support the Window Scale option and apply the scale factor when processing segments. If the window scale factor cannot be determined, it must not do window-based processing.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc7323#section-7"
+quote = '''
+If the Timestamps option was removed from a subsequent data segment after a successful negotiation (e.g., as part of resegmentation), the segment is discarded by the receiver without further processing.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc7323#section-7"
+quote = '''
+Middleboxes should not remove the Timestamps option.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc7323#section-7"
+quote = '''
+Implementations that depend on PAWS could provide a mechanism for the application to determine whether or not PAWS is in use on the connection and choose to terminate the connection if that protection doesn't exist.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc7323#section-7.1"
+quote = '''
+It is therefore RECOMMENDED to generate a random, per-connection offset to be used with the clock source when generating the Timestamps option value (see Section 5.4).
 '''
 
 [[spec]]
 target = "https://www.rfc-editor.org/rfc/rfc7323#appendix-A"
 quote = '''
-If it does overflow, than a value of 65535
-should be inserted into the Urgent Pointer.
+The following layout is recommended for sending options on non-<SYN> segments to achieve maximum feasible alignment of 32-bit and 64-bit machines. +--------+--------+--------+--------+ | NOP | NOP | TSopt | 10 | +--------+--------+--------+--------+ | TSval timestamp | +--------+--------+--------+--------+ | TSecr timestamp | +--------+--------+--------+--------+
 '''
 
 [[spec]]
-target = "https://www.rfc-editor.org/rfc/rfc7323#section-2.1"
+target = "https://www.rfc-editor.org/rfc/rfc7323#appendix-A"
 quote = '''
-The maximum receive window, and therefore the scale factor, is
-determined by the maximum receive buffer space.
-'''
-
-[[spec]]
-target = "https://www.rfc-editor.org/rfc/rfc7323#section-4.3"
-quote = '''
-TS.Recent holds a timestamp to be echoed in TSecr whenever a
-segment is sent, and Last.ACK.sent holds the ACK field from the
-last segment sent.  Last.ACK.sent will equal RCV.NXT except when
-<ACK>s have been delayed.
-'''
-
-[[spec]]
-target = "https://www.rfc-editor.org/rfc/rfc7323#section-4.3"
-quote = '''
-SEG.TSval >= TS.Recent and SEG.SEQ <= Last.ACK.sent
-
-then SEG.TSval is copied to TS.Recent; otherwise, it is ignored.
-'''
-
-[[spec]]
-target = "https://www.rfc-editor.org/rfc/rfc7323#section-5.2"
-quote = '''
-s < t  if 0 < (t - s) < 2^31,
-'''
-
-[[spec]]
-target = "https://www.rfc-editor.org/rfc/rfc7323#section-5.3"
-quote = '''
-R1)  If there is a Timestamps option in the arriving segment,
-SEG.TSval < TS.Recent, TS.Recent is valid (see later
-discussion), and if the RST bit is not set, then treat the
-arriving segment as not acceptable:
-'''
-
-[[spec]]
-target = "https://www.rfc-editor.org/rfc/rfc7323#section-5.3"
-quote = '''
-R2)  If the segment is outside the window, reject it (normal TCP
-processing).
-'''
-
-[[spec]]
-target = "https://www.rfc-editor.org/rfc/rfc7323#section-5.3"
-quote = '''
-R3)  If an arriving segment satisfies SEG.TSval >= TS.Recent and
-SEG.SEQ <= Last.ACK.sent (see Section 4.3), then record its
-timestamp in TS.Recent.
-'''
-
-[[spec]]
-target = "https://www.rfc-editor.org/rfc/rfc7323#section-5.3"
-quote = '''
-R4)  If an arriving segment is in sequence (i.e., at the left window
-edge), then accept it normally.
-'''
-
-[[spec]]
-target = "https://www.rfc-editor.org/rfc/rfc7323#section-5.3"
-quote = '''
-R5)  Otherwise, treat the segment as a normal in-window,
-out-of-sequence TCP segment (e.g., queue it for later delivery
-to the user).
-'''
-
-[[spec]]
-target = "https://www.rfc-editor.org/rfc/rfc7323#section-5.4"
-quote = '''
-Based upon these considerations, we choose a timestamp clock
-frequency in the range 1 ms to 1 sec per tick.
-'''
-
-[[spec]]
-target = "https://www.rfc-editor.org/rfc/rfc7323#section-5.4"
-quote = '''
-The PAWS mechanism also puts a strong monotonicity requirement on the
-sender's timestamp clock.
-'''
-
-[[spec]]
-target = "https://www.rfc-editor.org/rfc/rfc7323#section-5.5"
-quote = '''
-If
-TS.Recent is found to be invalid, then the segment is accepted,
-regardless of the failure of the timestamp check, and rule R3 updates
-TS.Recent with the TSval from the new segment.
-'''
-
-[[spec]]
-target = "https://www.rfc-editor.org/rfc/rfc7323#section-7"
-quote = '''
-Hence, implementers should take care to not open the TCP window
-drastically beyond the requirements of the connection.
-'''
-
-[[exception]]
-target = "https://www.rfc-editor.org/rfc/rfc7323#section-7"
-reason = "Conditional security guidance: no separate TCP-AO/IPsec/header-authentication mechanism is implemented by this endpoint; selected TCP checksum already covers options with the entire segment. Not a claim that checksum resists malicious rewriting and not a waiver for an embedding adding header authentication without option protection."
-quote = '''
-Mechanisms to protect the TCP header from modification should also
-protect the TCP options.
-'''
-
-[[exception]]
-target = "https://www.rfc-editor.org/rfc/rfc7323#section-5.4"
-reason = "Approved fixed-tick SHOULD policy exception: default1ms and opt-in1us clocks preserve network-rate behavior without per-window pacing or synthetic ticks. A1byte/10us path can carry100000B/s instead of the1000B/s imposed by window/1ms pacing. Local Karn-safe RTT sampling preserves estimator cadence independently of TSecr. Separate <2^31-byte per-tick MUST credit remains enforced and tested; this exception does not waive it or physical clock evidence."
-quote = '''
-In fact,
-in order to be useful to the sender for round-trip timing, the
-clock SHOULD tick at least once per window's worth of data, and
-even with the window extension defined in Section 2.2, 2^31
-bytes must be at least two windows.
-'''
-
-[[exception]]
-target = "https://www.rfc-editor.org/rfc/rfc7323#section-5.4"
-reason = "Approved timestamp frequency policy exception: default1ms is within the quoted chosen1ms..1s range; explicit opt-in1us is outside it, like Linux tcp_usec_ts at pinned22430ae5d90ab288b0ee2ad99ae941f4a666b694 include/net/tcp.h. No literal range compliance is claimed for microseconds. Independent2147s peer PAWS expiry remains; native monotonicity comes from the characterized CLOCK_BOOTTIME provider; physical rate/precision and actual network MSL are not measured or declared resolution gates, and other embedders' clocks remain caller obligations."
-quote = '''
-Based upon these considerations, we choose a timestamp clock
-frequency in the range 1 ms to 1 sec per tick.
+If it does overflow, than a value of 65535 should be inserted into the Urgent Pointer.
 '''

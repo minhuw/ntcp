@@ -495,6 +495,12 @@ fn abe_cubic_pure_ecn_fast_convergence_west_prr_and_loss_override() {
 //# so far in variable "recover".  The TCP sender chooses one of the
 //# following actions, depending on whether the ACK advances the
 //# window or whether it is a duplicate ACK.
+
+//= https://www.rfc-editor.org/rfc/rfc9438#section-4.9.1
+//= type=test
+//= reason=Verifies RFC 5682 F-RTO spurious-timeout detection and RFC 4015 Step 9 congestion control undo for CUBIC alongside Reno.
+//# An implementation MAY detect spurious timeouts based on the
+//# mechanisms described in Forward RTO-Recovery [RFC5682].
 #[test]
 fn frto_basic_spurious_rto_sends_two_new_segments_and_undoes_cc() {
     for alg in [CongestionAlgorithm::Reno, CongestionAlgorithm::Cubic] {
@@ -1169,7 +1175,6 @@ fn frto_ignores_non_advancing_non_dupack_segments() {
     }
 }
 
-#[test]
 //= https://www.rfc-editor.org/rfc/rfc3708#section-3
 //= type=test
 //# The following steps MUST be taken upon the receipt
@@ -1204,6 +1209,13 @@ fn frto_ignores_non_advancing_non_dupack_segments() {
 //= https://www.rfc-editor.org/rfc/rfc3708#section-3
 //= type=test
 //# (B.1) If all segments or chunks marked as retransmitted have also been marked as acknowledged and duplicated, we conclude that all retransmissions in the previous window of data were spurious and no loss occurred.
+
+//= https://www.rfc-editor.org/rfc/rfc9438#section-4.9.2
+//= type=test
+//= reason=Verifies RFC 3708 D-SACK spurious fast-retransmit detection and congestion control undo for CUBIC alongside Reno.
+//# Upon receiving an ACK, a TCP implementation MAY detect spurious fast
+//# retransmits either using TCP Timestamps or via D-SACK [RFC2883].
+#[test]
 fn dsack_undo_rfc3708_rules_a1_a2_a3_a4_b_ecn_cubic_and_rack_interaction() {
     let base_cfg = |alg: CongestionAlgorithm| ConnectionConfig {
         congestion_algorithm: alg,
@@ -8301,4 +8313,255 @@ fn frto_sack_step2b_rwnd_or_no_data_fallback_resumes_slow_start_retx() {
             assert_eq!(tx(&mut a, rto_t + 10).seq(), s_u(base, 1000));
         }
     }
+}
+
+//= https://www.rfc-editor.org/rfc/rfc9438#section-4.9.2
+//= type=test
+//= reason=Enters ACK-detected fast retransmit (both SACK and 3-dupACK) from CUBIC CA with non-zero cwnd, ssthresh, cwnd_prior, W_max, K, elapsed/t_epoch, and W_est, asserting all 7 variables are saved pre-reduction and restored on D-SACK undo when cwnd < cwnd_prior.
+//# When packet loss is detected via acknowledgments, a CUBIC
+//# implementation MAY save the current value of the following variables
+//# before the congestion window is reduced.
+
+//= https://www.rfc-editor.org/rfc/rfc9438#section-4.9.2
+//= type=test
+//= reason=Asserts CongestionUndo captures exact pre-reduction cwnd, ssthresh, cwnd_prior, W_max, K, t_epoch (elapsed/epoch), and W_est on CUBIC CA fast retransmit and restores them on D-SACK undo.
+//# undo_cwnd =      cwnd
+//# undo_cwnd      = cwnd
+//# prior       prior
+//# undo_ssthresh =  ssthresh
+//# undo_W    =      W
+//# max         max
+//# undo_K =         K
+//# undo_t      =    t
+//# epoch       epoch
+//# undo_W    =      W
+//# est         est
+#[test]
+fn cubic_ca_fast_retransmit_saves_all_seven_undo_vars_and_restores_on_dsack() {
+    for sack in [true, false] {
+        for iss in [100u32, u32::MAX - 25_000] {
+            let cfg = ConnectionConfig {
+                congestion_algorithm: CongestionAlgorithm::Cubic,
+                cubic_hystart: false,
+                cubic_fast_convergence: false,
+                ecn: true,
+                sack,
+                rack: sack,
+                prr: true,
+                prr_pacing: false,
+                dsack_undo: true,
+                frto: false,
+                timestamps: false,
+                tlp: false,
+                initial_window: InitialWindow::Iw10,
+                nagle: false,
+                delayed_ack_us: 0,
+                ..config(262_144, 1000)
+            };
+            let (mut a, _) = pair(cfg, iss);
+
+            // Step 1: Enter CUBIC CA via full IW10 flight + ECN (cwnd=ssthresh=7000, W_max=cwnd_prior=10_000).
+            let base0 = a.snd_una;
+            send_n(&mut a, 40, 0x11, 10_000, 10);
+            ack_f(&mut a, 100_040, s_add(base0, 10_000), ACK | ECE, 65_535);
+            assert_eq!((a.congestion.cwnd(), a.congestion.ssthresh()), (7000, 7000));
+            assert!(a.congestion.in_congestion_avoidance() && a.prr.is_none());
+
+            // Step 2: Round 1 starts the CA epoch (epoch=true, K>0, W_est>7000<<32) and clears ecn_end.
+            let b1 = a.snd_una;
+            send_n(&mut a, 200_000, 0x22, 7000, 7);
+            ack_a(&mut a, 300_000, s_add(b1, 1000), 65_535);
+            ack_a(&mut a, 310_000, s_add(b1, 7000), 65_535);
+            assert_eq!(a.flight(), 0);
+
+            // Step 3: Round 2 writes exact cwnd bytes so active CA clock advances (elapsed > 0) with empty queue afterward.
+            let b2 = a.snd_una;
+            let w2 = a.congestion.cwnd() as usize;
+            a.write(&vec![0x33; w2]).unwrap();
+            let sent_r2 = drain_pkts(&mut a, 400_000);
+            assert!(!sent_r2.is_empty() && a.flight() == w2 as u32);
+            ack_a(&mut a, 500_000, s_add(b2, 1000), 65_535);
+            let nxt_r2 = a.snd_nxt;
+            ack_a(&mut a, 510_000, nxt_r2, 65_535);
+            assert_eq!(a.flight(), 0);
+
+            // Step 4: Send 6 segments and record all 7 pre-reduction CUBIC/CC variables (all strictly non-zero).
+            let base = a.snd_una;
+            send_n(&mut a, 600_000, 0x44, 6000, 6);
+            assert_eq!(a.flight(), 6000);
+            let pre_cwnd = a.congestion.cwnd();
+            let pre_ssthresh = a.congestion.ssthresh();
+            let pre_cubic = a.congestion.cubic_test_fields().expect("CUBIC active");
+            let (pre_cwnd_prior, pre_w_max, pre_k, pre_elapsed, pre_w_est, pre_epoch) = pre_cubic;
+            assert!(pre_cwnd > 7000 && pre_cwnd < 10_000);
+            assert_eq!(pre_ssthresh, 7000);
+            assert_eq!((pre_cwnd_prior, pre_w_max), (10_000, 10_000));
+            assert!(pre_k > 0 && pre_elapsed >= 100_000 && pre_w_est > (7000u64 << 32) && pre_epoch);
+
+            // Step 5: Trigger ACK-detected fast retransmit (SACK or 3-dupACK) and assert all 7 saved variables.
+            if sack {
+                sack_o(&mut a, 620_000, base, 0, &[(1000, 4000)]);
+                assert!(a.sack_recovery.is_some());
+            } else {
+                for step in 0..3u64 {
+                    ack_a(&mut a, 620_000 + step, base, 65_535);
+                }
+                assert!(a.congestion.in_fast_recovery());
+            }
+            assert!(a.congestion.ssthresh() < pre_ssthresh);
+            assert_ne!(a.congestion.cubic_test_fields().unwrap(), pre_cubic);
+            let undo = a.cold.congestion_undo.as_ref().expect("fast retransmit must save undo snapshot");
+            assert_eq!(undo.prior_cwnd, pre_cwnd);
+            assert_eq!(undo.prior_ssthresh, pre_ssthresh);
+            assert_eq!(
+                undo.cubic.as_ref().expect("saved CUBIC state").test_undo_fields(),
+                pre_cubic
+            );
+
+            // Step 6: For SACK, confirm spurious fast retransmit via D-SACK (while cwnd < cwnd_prior) and verify restore.
+            if sack {
+                let retx = tx(&mut a, 620_000);
+                assert_eq!((retx.seq(), retx.len()), (base.0, 1000));
+                sack_o(&mut a, 640_000, base, 6000, &[(0, 1000)]);
+                assert_eq!(a.cold.loss_events.dsack_undos, 1);
+                assert!(!a.congestion.in_recovery());
+                assert_eq!(a.congestion.ssthresh(), pre_ssthresh);
+                let restored = a.congestion.cubic_test_fields().unwrap();
+                assert_eq!(
+                    (restored.0, restored.1, restored.2, restored.3, restored.5),
+                    (pre_cwnd_prior, pre_w_max, pre_k, pre_elapsed, true)
+                );
+                let expected_w_est = pre_w_est.min(u64::from(a.congestion.cwnd()) << 32);
+                assert_eq!(restored.4, expected_w_est);
+            }
+        }
+    }
+}
+
+//= https://www.rfc-editor.org/rfc/rfc9438#section-4.9.2
+//= type=test
+//= reason=Wire test extends undo_expire during SACK recovery, exits recovery, grows CUBIC CA cwnd above undo.prior_cwnd (cwnd_prior) with smaller in-flight data, then delivers late D-SACK confirming cwnd, ssthresh, and live CUBIC variables are preserved (plus exact-equality and RTO control checks).
+//# In rare cases, when the detection happens long after a spurious fast
+//# retransmit event and the current _cwnd_ is already higher than
+//# _cwnd_prior_, CUBIC SHOULD continue to use the current and the most
+//# recent values of these variables.
+#[test]
+fn cubic_late_dsack_undo_preserves_higher_cwnd_and_cubic_state() {
+    for iss in [100u32, u32::MAX - 12_000] {
+        let cfg = ConnectionConfig {
+            congestion_algorithm: CongestionAlgorithm::Cubic,
+            cubic_hystart: false,
+            cubic_fast_convergence: false,
+            ecn: false,
+            sack: true,
+            rack: true,
+            prr: true,
+            prr_pacing: false,
+            dsack_undo: true,
+            frto: false,
+            timestamps: false,
+            tlp: false,
+            initial_window: InitialWindow::Iw10,
+            nagle: false,
+            delayed_ack_us: 0,
+            ..config(262_144, 1000)
+        };
+        let (mut a, _) = pair(cfg, iss);
+
+        // Prime SRTT = 100ms with an app-limited segment (keeps cwnd = 10_000).
+        send_n(&mut a, 40, 0x10, 1000, 1);
+        let nxt0 = a.snd_nxt;
+        ack_a(&mut a, 100_040, nxt0, 65_535);
+        assert_eq!(a.congestion.cwnd(), 10_000);
+
+        // Send IW10 flight [base, base+10_000) with 16_000 additional queued bytes.
+        let base = a.snd_una;
+        a.write(&[0x55; 26_000]).unwrap();
+        let sent0 = drain_pkts(&mut a, 200_000);
+        assert_eq!((sent0.len(), a.flight()), (10, 10_000));
+
+        // Enter SACK fast recovery on hole [0..1000) with 3 SACKed segments above it.
+        sack_o(&mut a, 300_000, base, 0, &[(1000, 4000)]);
+        assert!(a.sack_recovery.is_some() && a.congestion.in_recovery());
+        assert_eq!(a.congestion.ssthresh(), 7000);
+        assert_eq!(a.cold.congestion_undo.as_ref().unwrap().prior_cwnd, 10_000);
+        let retx = tx(&mut a, 300_000);
+        assert_eq!((retx.seq(), retx.len()), (base.0, 1000));
+
+        // SACK [1000..10_000) during recovery so PRR sends 6 fresh segments, extending undo_expire to base+16_000.
+        sack_o(&mut a, 305_000, base, 0, &[(1000, 10_000)]);
+        let fresh = drain_pkts(&mut a, 305_000);
+        assert_eq!(fresh.len(), 6);
+        assert_eq!(a.snd_nxt, s_add(base, 16_000));
+        assert_eq!(a.cold.congestion_undo.as_ref().unwrap().undo_expire, s_add(base, 16_000));
+
+        // Plain advancing ACK exits recovery at base+10_000 while undo remains live (snd_una <= undo_expire).
+        ack_a(&mut a, 310_000, s_add(base, 10_000), 65_535);
+        assert!(a.sack_recovery.is_none() && !a.congestion.in_recovery() && a.prr.is_none());
+        assert_eq!((a.congestion.cwnd(), a.congestion.ssthresh()), (7000, 7000));
+        assert!(a.cold.congestion_undo.is_some());
+        let refill0 = drain_pkts(&mut a, 310_000);
+        assert_eq!((refill0.len(), a.flight()), (1, 7000));
+
+        // First post-recovery ACK starts the CUBIC CA epoch; refill 1 full MSS segment (cwnd_limited = true).
+        ack_a(&mut a, 320_000, s_add(base, 11_000), 65_535);
+        let refill1 = drain_pkts(&mut a, 320_000);
+        assert_eq!(refill1.len(), 1);
+
+        // Advance active CA elapsed time by 5s so CUBIC grows +500B/ACK past cwnd_prior=10_000 before undo_expire.
+        let mut now = 5_320_000u64;
+        for off in (11_500u32..=14_500).step_by(500) {
+            ack_a(&mut a, now, s_add(base, off), 65_535);
+            let sent = drain_pkts(&mut a, now);
+            assert_eq!(sent.len(), 1);
+            now += 10_000;
+        }
+        // Advance snd_una to undo_expire (base+16_000) without refilling so data_flight < 10_000 < cwnd.
+        ack_a(&mut a, now, s_add(base, 16_000), 65_535);
+        assert!(a.cold.congestion_undo.is_some());
+        assert!(!a.congestion.in_recovery());
+        let high_cwnd = a.congestion.cwnd();
+        let high_ssthresh = a.congestion.ssthresh();
+        let high_cubic = a.congestion.cubic_test_fields().unwrap();
+        assert!(
+            high_cwnd > 10_000 && a.data_flight() < 10_000,
+            "post-recovery CUBIC CA must exceed cwnd_prior=10_000 with lower flight (cwnd={high_cwnd}, flight={})",
+            a.data_flight()
+        );
+        assert_eq!(high_ssthresh, 7000);
+
+        // Late D-SACK duplicate ACK confirms the earlier fast retransmit was spurious:
+        // because current cwnd >= cwnd_prior outside recovery, CUBIC MUST preserve cwnd, ssthresh, and CUBIC state.
+        sack_o(&mut a, now + 10_000, base, 16_000, &[(0, 1000)]);
+        assert_eq!(a.cold.loss_events.dsack_undos, 1);
+        assert_eq!(a.congestion.cwnd(), high_cwnd);
+        assert_eq!(a.congestion.ssthresh(), high_ssthresh);
+        assert_eq!(a.congestion.cubic_test_fields().unwrap(), high_cubic);
+        assert!(!a.congestion.in_recovery());
+        assert!(a.cold.congestion_undo.is_none());
+    }
+
+    // Boundary check: exact equality cwnd == undo.prior_cwnd also preserves current CUBIC state on non-RTO undo,
+    // while RTO undo (from_rto == true) continues to execute RFC 4015 Step 9 restoration.
+    let mut c = crate::recovery::Congestion::new(
+        1000,
+        RecoveryAlgorithm::NewReno,
+        InitialWindow::Iw10,
+        Seq(0),
+    )
+    .with_congestion(CongestionAlgorithm::Cubic, CallerTimebase::default())
+    .with_cubic_hystart(false)
+    .with_cubic_fast_convergence(false);
+    assert!(c.on_ecn(Seq(1), 10_000, Seq(10_000)));
+    let undo_eq = c.save_undo(7000, Seq(17_000), false);
+    assert_eq!(undo_eq.prior_cwnd, c.cwnd());
+    let pre_cubic = c.cubic_test_fields().unwrap();
+    c.undo_congestion(undo_eq, 3000, 0, Seq(17_000), 200_000, true);
+    assert_eq!((c.cwnd(), c.ssthresh(), c.cubic_test_fields().unwrap()), (7000, 7000, pre_cubic));
+
+    let undo_rto = c.save_undo(7000, Seq(24_000), true);
+    c.on_timeout(7000, Seq(24_000));
+    assert_eq!(c.cwnd(), 1000);
+    c.undo_congestion(undo_rto, 3000, 1000, Seq(18_000), 300_000, false);
+    assert_eq!((c.cwnd(), c.ssthresh()), (4000, 7000));
 }

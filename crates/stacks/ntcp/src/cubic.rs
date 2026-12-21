@@ -268,6 +268,10 @@ impl Cubic {
 
     pub(crate) fn w_max(&self) -> u32 { self.w_max }
     pub(crate) fn set_w_max(&mut self, w_max: u32) { self.w_max = w_max; }
+    #[cfg(test)]
+    pub(crate) fn test_undo_fields(&self) -> (u32, u32, i64, u64, u64, bool) {
+        (self.cwnd_prior, self.w_max, self.k, self.elapsed, self.w_est, self.flag(FLAG_EPOCH))
+    }
 
     pub(crate) fn sync_clock_after_undo(&mut self, now: u64, restored_cwnd: u32) {
         self.last_clock = now;
@@ -533,6 +537,12 @@ impl Cubic {
         //# If so, CUBIC is in the
         //# Reno-friendly region and _cwnd_ SHOULD be set to _W_est_ at each
         //# reception of a new ACK.
+
+        //= https://www.rfc-editor.org/rfc/rfc9438#section-4.3
+        //= reason=Unconditionally compares W_cubic(t) < W_est on every CA ACK regardless of whether cwnd is below or at/above W_max.
+        //# When receiving a new ACK in congestion avoidance (where
+        //# _cwnd_ could be greater than or less than _W_max_), CUBIC checks
+        //# whether W_cubic(_t_) is less than _W_est_.
         if w_cubic < self.w_est {
             self.fraction = 0;
             return ((self.w_est.max(current) >> WINDOW_SHIFT) as u32).min(MAX_WINDOW);
@@ -562,6 +572,22 @@ impl Cubic {
         //#
         //# for each received new ACK, where _target_ is calculated as described
         //# in Section 4.2.
+
+        //= https://www.rfc-editor.org/rfc/rfc9438#section-4.4
+        //= reason=Concave per-new-ACK (target - cwnd)/cwnd increment with retained Q32 fractional bytes.
+        //# In this region, _cwnd_ MUST be incremented
+        //# by
+
+        //= https://www.rfc-editor.org/rfc/rfc9438#section-4.5
+        //= reason=Outside the Reno-friendly region, cwnd >= W_max enters the convex probing path using the same per-new-ACK cubic increment.
+        //# When receiving a new ACK in congestion avoidance, if CUBIC is not in
+        //# the Reno-friendly region and _cwnd_ is larger than or equal to
+        //# _W_max_, then CUBIC is in the convex region.
+
+        //= https://www.rfc-editor.org/rfc/rfc9438#section-4.5
+        //= reason=Convex per-new-ACK (target - cwnd)/cwnd increment with retained Q32 fractional bytes.
+        //# In this region, _cwnd_ MUST be
+        //# incremented by
         let total = u64::from(self.fraction).saturating_add(target_inc);
         self.fraction = (total & WINDOW_MASK) as u32;
         cwnd_clamped.saturating_add((total >> WINDOW_SHIFT) as u32).min(MAX_WINDOW)

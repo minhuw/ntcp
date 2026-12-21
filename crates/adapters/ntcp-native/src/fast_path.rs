@@ -10066,6 +10066,7 @@ mod tests {
     };
 
     const PIPE_SLOT_CC_ACTIVE: u16 = 1 << 15;
+    const PIPE_SLOT_SINGLE_RX_LEN: u16 = 1 << 12;
 
     // =========================================================================
     // 1. Core lifecycle, RX/TX basics, ARP, flow marks, bursts & GRO
@@ -11020,7 +11021,7 @@ mod tests {
             h.client.drive(now, BUDGET).unwrap();
             assert_eq!(h.read_client_str(), b"rep1");
             let hot_rx = h.client.endpoint.fast_path_slot_hot(cs).unwrap();
-            assert_eq!(hot_rx.tx_slot, 0);
+            assert_eq!(hot_rx.tx_slot, PIPE_SLOT_SINGLE_RX_LEN | 4);
             if round >= 18 {
                 assert_eq!(hot_rx.hot_flags & (1 << 30), 0);
             }
@@ -11042,7 +11043,7 @@ mod tests {
         h.client.drive(now, BUDGET).unwrap();
         assert_eq!(h.read_client_str(), b"done");
         let hot_end = h.client.endpoint.fast_path_slot_hot(cs).unwrap();
-        assert!(hot_end.fast_ok() && hot_end.tx_slot == 0);
+        assert!(hot_end.fast_ok() && hot_end.tx_slot == (PIPE_SLOT_SINGLE_RX_LEN | 4));
     }
 
     // =========================================================================

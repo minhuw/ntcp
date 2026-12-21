@@ -1926,6 +1926,7 @@ pub struct Endpoint {
     pub(crate) fast_path_max_flight_payload: u16,
     pub(crate) fast_path_has_pmtud: bool,
     pub(crate) fast_path_has_pacing: bool,
+    pub(crate) fast_path_strict_ts_budget: bool,
     pub(crate) fast_path_ack_floor_quarter_us: u32,
     pub(crate) fast_path_default_delayed_ack_ticks: u64,
     pub(crate) fast_path_rx_frame_truesize: u32,
@@ -2110,6 +2111,7 @@ impl Endpoint {
             Self::compute_fast_path_default_delayed_ack_ticks(&config.connection);
         let fast_path_has_pmtud = config.connection.pmtud.is_some();
         let fast_path_has_pacing = config.connection.pacing.is_some();
+        let fast_path_strict_ts_budget = config.connection.timestamp_bytes_per_tick < (1 << 22);
         let mut free = reserved_vec(count)?;
         free.extend((0..count).rev().map(|slot| ConnectionId { slot, generation: 1 }));
         let reclaims = reserved_filled(count, ConnectionId { slot: 0, generation: 0 })?;
@@ -2222,6 +2224,7 @@ impl Endpoint {
             fast_path_max_flight_payload: crate::fast_path::FAST_PATH_RETX_SLOT_BYTES,
             fast_path_has_pmtud,
             fast_path_has_pacing,
+            fast_path_strict_ts_budget,
             fast_path_ack_floor_quarter_us,
             fast_path_default_delayed_ack_ticks,
             fast_path_rx_frame_truesize: 0,

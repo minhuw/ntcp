@@ -197,8 +197,14 @@ fn probe_and_shrink_output_policy_matrix() {
                 a.rack.commit_original_window(una, high, false); assert_eq!((a.retry_limit(una, 32_768), a.retry_limit(una.wrapping_add(20_000), 16)), (1, 0));
                 a.rack.commit_original_window(una, high, true); assert_eq!((a.retry_limit(una, 32_768), a.retry_limit(una.wrapping_add(20_000), 16)), (32_768, 16));
                 a.rack.commit_retry_span(una, high); let (edge, unit) = (una.wrapping_add(1), 1u32 << sc);
-                for dist in [unit - 1, unit, unit + 1] { assert_eq!(a.retry_limit(edge.wrapping_add(dist), 16), if dist < unit { 16 } else { 0 }); }
-                assert_eq!(a.retry_limit(una, 32_768), 32_768); a.scaling = false; assert_eq!(a.retry_limit(una, 32_768), if beyond { 32_768 } else { 1 });
+                assert_eq!((a.retry_limit(una, 32_768), a.retry_limit(una, unit), a.retry_limit(una, unit + 1)), (1, unit, 1));
+                if sc == 0 {
+                    assert_eq!((a.retry_limit(edge, 1), a.retry_limit(edge, 16)), (0, 0));
+                } else {
+                    assert_eq!((a.retry_limit(edge, unit - 1), a.retry_limit(edge, unit), a.retry_limit(edge.wrapping_add(unit - 2), 1), a.retry_limit(edge.wrapping_add(unit - 1), 1)), (unit - 1, 0, 1, 0));
+                }
+                for dist in [unit, unit + 1] { assert_eq!(a.retry_limit(edge.wrapping_add(dist), 16), 0); }
+                a.scaling = false; assert_eq!(a.retry_limit(una, 32_768), if beyond { 32_768 } else { 1 });
                 a.scaling = true; a.rack.abandon(high); assert!(a.rack.original_retry_span(una, high).is_none() && a.retry_limit(una, 32_768) == 1);
                 a.config.retransmit_beyond_window = true; assert_eq!((a.retry_limit(una, 32_768), a.retry_limit(una.wrapping_add(20_000), 16)), (1, 0));
                 a.scaling = false; assert_eq!(a.retry_limit(una, 32_768), 32_768); a.snd_wnd = 0; assert_eq!(a.retry_limit(una, 32_768), 0);

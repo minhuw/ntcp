@@ -26,6 +26,21 @@ fn fire_sel(a: &mut Connection, res: bool) -> (Instant, Header, usize) {
 fn fin_conn(sack: bool) -> Connection { pair(ConnectionConfig { sack, tlp: false, nagle: false, ..config(8192, 1000) }, 0).0 }
 fn dlv(a: &Connection) -> u64 { a.transport_info().delivered_segments }
 
+//= https://www.rfc-editor.org/rfc/rfc7323#section-2.3
+//= type=test
+//= reason=Asserts both asymmetric negotiated window shifts (send_window_scale=3, receive_window_scale=0) and zero-shift fallback when peer omits WSopt.
+//# o  Upon receiving a <SYN> segment with a Window Scale option
+//#    containing shift.cnt = S, a TCP MUST set Snd.Wind.Shift to S and
+//#    MUST set Rcv.Wind.Shift to R; otherwise, it MUST set both
+//#    Snd.Wind.Shift and Rcv.Wind.Shift to zero.
+
+//= https://www.rfc-editor.org/rfc/rfc7323#section-7
+//= type=test
+//= reason=Verifies TransportInfo::timestamps_negotiated exposes whether Timestamps/PAWS protection was negotiated across both negotiated and unnegotiated handshakes.
+//# Implementations that depend on PAWS could provide a mechanism for the
+//# application to determine whether or not PAWS is in use on the
+//# connection and choose to terminate the connection if that protection
+//# doesn't exist.
 #[test]
 fn statistics_syn_options_timeout_karn_data_and_fin_credit() {
     for (v6, res, ts) in [(false, false, false), (false, true, true), (true, false, true), (true, true, false)] {

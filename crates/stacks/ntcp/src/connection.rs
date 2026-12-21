@@ -1135,6 +1135,8 @@ impl LimitedTransmitRanges {
 
 const RX_OOO_HAS_FIN: u8 = 1 << 0;
 const RX_OOO_HAS_MIN: u8 = 1 << 1;
+const RX_RESERVED_ACK_ACTIVE: u8 = 1 << 2;
+const RX_RESERVED_ACK_RESTORED: u8 = 1 << 3;
 
 pub(crate) struct ConnectionCold {
     repair_undo: Option<ReservationUndo>,
@@ -1253,6 +1255,8 @@ pub(crate) struct ConnectionCold {
     limited_ranges: Option<Box<[LimitedTransmitRanges; 1]>>,
     rx_ooo_fin: Seq,
     rx_ooo_min: Seq,
+    reserved_last_ack_old: Seq,
+    reserved_last_ack_new: Seq,
     rx_ooo_flags: u8,
     reserved_ack_undo: Option<Box<[ReservedAckUndo; 1]>>,
     #[cfg(test)]
@@ -1364,6 +1368,44 @@ impl ConnectionCold {
     #[inline]
     fn clear_reserved_ack_undo(&mut self) {
         self.reserved_ack_undo = None;
+        self.rx_ooo_flags &= !(RX_RESERVED_ACK_ACTIVE | RX_RESERVED_ACK_RESTORED);
+    }
+
+    #[inline]
+    fn set_reserved_last_ack(&mut self, old: Seq, new: Seq) {
+        self.reserved_last_ack_old = old;
+        self.reserved_last_ack_new = new;
+        self.rx_ooo_flags =
+            (self.rx_ooo_flags & !RX_RESERVED_ACK_RESTORED) | RX_RESERVED_ACK_ACTIVE;
+    }
+
+    #[inline]
+    fn restore_reserved_last_ack_once(&mut self) -> Option<Seq> {
+        if (self.rx_ooo_flags & (RX_RESERVED_ACK_ACTIVE | RX_RESERVED_ACK_RESTORED))
+            == RX_RESERVED_ACK_ACTIVE
+        {
+            self.rx_ooo_flags |= RX_RESERVED_ACK_RESTORED;
+            Some(self.reserved_last_ack_old)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn take_restored_reserved_last_ack(&mut self) -> Option<Seq> {
+        let flags = self.rx_ooo_flags;
+        self.rx_ooo_flags = flags & !(RX_RESERVED_ACK_ACTIVE | RX_RESERVED_ACK_RESTORED);
+        ((flags & (RX_RESERVED_ACK_ACTIVE | RX_RESERVED_ACK_RESTORED))
+            == (RX_RESERVED_ACK_ACTIVE | RX_RESERVED_ACK_RESTORED))
+            .then_some(self.reserved_last_ack_new)
+    }
+
+    #[inline]
+    fn take_unrestored_reserved_last_ack(&mut self) -> Option<Seq> {
+        let flags = self.rx_ooo_flags;
+        self.rx_ooo_flags = flags & !(RX_RESERVED_ACK_ACTIVE | RX_RESERVED_ACK_RESTORED);
+        ((flags & (RX_RESERVED_ACK_ACTIVE | RX_RESERVED_ACK_RESTORED)) == RX_RESERVED_ACK_ACTIVE)
+            .then_some(self.reserved_last_ack_old)
     }
 
     #[inline]
@@ -1990,6 +2032,8 @@ impl Connection {
                 limited_ranges: None,
                 rx_ooo_fin: Seq(0),
                 rx_ooo_min: Seq(0),
+                reserved_last_ack_old: Seq(0),
+                reserved_last_ack_new: Seq(0),
                 rx_ooo_flags: 0,
                 reserved_ack_undo: None,
                 #[cfg(test)]
@@ -3203,6 +3247,12 @@ impl Connection {
         self.now
     }
 
+    //= https://www.rfc-editor.org/rfc/rfc7323#section-7
+    //= reason=TransportInfo::timestamps_negotiated exposes negotiated Timestamps/PAWS protection so applications can inspect and abort connections lacking PAWS.
+    //# Implementations that depend on PAWS could provide a mechanism for the
+    //# application to determine whether or not PAWS is in use on the
+    //# connection and choose to terminate the connection if that protection
+    //# doesn't exist.
     pub(crate) fn transport_info_at(&self, now: Instant) -> TransportInfo {
         let counts = self
             .cold.reserved_retransmit_counts
@@ -4780,7 +4830,7 @@ impl Connection {
 
     pub(crate) fn submit_immediate_stream_in(&mut self, now: Instant, r: StreamRecord) -> bool {
         debug_assert!(self.now == now && self.cold.pmtud.is_none());
-        if self.accecn {
+        if self.cold_tx_dirty {
             self.cold.clear_reserved_ack_undo();
         }
         if !r.has_data() {
@@ -4951,12 +5001,11 @@ impl Connection {
         if self.cold_tx_dirty {
             self.clear_cold_tx_state();
         }
-        if self.accecn {
-            self.cold.clear_reserved_ack_undo();
-        }
         debug_assert!(
             self.cold.pmtud.is_none()
                 && self.cold.repair_undo.is_none()
+                && self.cold.reserved_ack_undo.is_none()
+                && (self.cold.rx_ooo_flags & (RX_RESERVED_ACK_ACTIVE | RX_RESERVED_ACK_RESTORED)) == 0
                 && self.cold.reserved_retransmit_counts.is_none()
                 && self.cold.reserved_ledger.is_none()
         );
@@ -5168,6 +5217,10 @@ impl Connection {
                 && undo.restored
             {
                 self.recommit_reserved_ack(undo);
+            } else if let Some(new_ack) = self.cold.take_restored_reserved_last_ack()
+                && new_ack.after(self.last_ack_sent)
+            {
+                self.last_ack_sent = new_ack;
             }
             let had_accecn_opt = d.accecn_option.is_some();
             if let Some(opt) = d.accecn_option.take() {
@@ -5218,6 +5271,10 @@ impl Connection {
                 if self.ack_pending || self.ack_deadline.is_some() {
                     restored_ack_work = true;
                 }
+            } else if let Some(old_ack) = self.cold.take_unrestored_reserved_last_ack()
+                && self.last_ack_sent.after(old_ack)
+            {
+                self.last_ack_sent = old_ack;
             }
             d.accecn_option = None;
             d.accecn_ce_acked = 0;
@@ -5580,6 +5637,10 @@ impl Connection {
                 }
                 self.arm_work();
             }
+        } else if let Some(old_ack) = self.cold.restore_reserved_last_ack_once()
+            && self.last_ack_sent.after(old_ack)
+        {
+            self.last_ack_sent = old_ack;
         }
         self.resolve_probe_response();
     }
@@ -7050,31 +7111,6 @@ impl Connection {
     //# Set RCV.NXT to SEG.SEQ+1, IRS is set to SEG.SEQ, and any other control or text should be
     //# queued for processing later. ISS should be selected and a SYN segment sent of the form:
     //# <SEQ=ISS><ACK=RCV.NXT><CTL=SYN,ACK>
-    //= https://www.rfc-editor.org/rfc/rfc7323#section-2.2
-    //= reason=Active always offers WS; passive enables only after peer offer. Missing peer WS disables effective shifts in both directions, not necessarily the stored capacity-derived exponent.
-    //# This option is an offer, not a promise; both sides MUST send Window
-    //# Scale options in their <SYN> segments to enable window scaling in
-    //# either direction.
-    //= https://www.rfc-editor.org/rfc/rfc7323#section-2.3
-    //= reason=Effective incoming/outgoing shifts use negotiated scaling; absent peer WS means zero effective shifts even though local_scale retains its configured value.
-    //# o  Upon receiving a <SYN> segment with a Window Scale option
-    //# containing shift.cnt = S, a TCP MUST set Snd.Wind.Shift to S and
-    //# MUST set Rcv.Wind.Shift to R; otherwise, it MUST set both
-    //# Snd.Wind.Shift and Rcv.Wind.Shift to zero.
-    //= https://www.rfc-editor.org/rfc/rfc7323#section-3.2
-    //= reason=Timestamp negotiation is config/peer-SYN gated; SYN TSecr=0, ACK replies echo ts_recent, bool timestamps retains negotiated state.
-    //# The TCP SHOULD remember
-    //# this state by setting a flag, referred to as Snd.TS.OK, to one.
-    //= https://www.rfc-editor.org/rfc/rfc7323#section-5.2
-    //= reason=learn_syn copies offered TSval into TS.Recent and ts_latest on both active/passive negotiation.
-    //# TSval timestamps sent on <SYN> and <SYN,ACK> segments are used to
-    //# initialize PAWS.
-    //= https://www.rfc-editor.org/rfc/rfc7323#section-2.3
-    //= reason=Invalid SYN Window Scale is clamped to 14 and emits at most one invalid_window_scale event per connection; the existing coalesced bounded endpoint event queue carries the diagnostic. Values 15/255 and repeated negotiation are covered without unbounded logging.
-    //# If a
-    //# Window Scale option is received with a shift.cnt value larger than
-    //# 14, the TCP SHOULD log the error but MUST use 14 instead of the
-    //# specified value.
     #[cfg(test)]
     fn learn_syn(&mut self, syn: &Segment<'_>, early_authorized: bool) -> bool {
         self.learn_syn_with_tc(syn, 0, early_authorized)
@@ -7106,6 +7142,36 @@ impl Connection {
     //# sequence number and to receive a confirmation of it in acknowledgment
     //# from the remote TCP peer.  Each side must also receive the remote
     //# peer's initial sequence number and send a confirming acknowledgment.
+
+    //= https://www.rfc-editor.org/rfc/rfc7323#section-2.2
+    //= reason=Active always offers WS; passive enables only after peer offer. Missing peer WS disables effective shifts in both directions, not necessarily the stored capacity-derived exponent.
+    //# This option is an offer, not a promise; both sides MUST send Window
+    //# Scale options in their <SYN> segments to enable window scaling in
+    //# either direction.
+
+    //= https://www.rfc-editor.org/rfc/rfc7323#section-2.3
+    //= reason=Effective incoming/outgoing shifts use negotiated scaling; absent peer WS means zero effective shifts even though local_scale retains its configured value.
+    //# o  Upon receiving a <SYN> segment with a Window Scale option
+    //# containing shift.cnt = S, a TCP MUST set Snd.Wind.Shift to S and
+    //# MUST set Rcv.Wind.Shift to R; otherwise, it MUST set both
+    //# Snd.Wind.Shift and Rcv.Wind.Shift to zero.
+
+    //= https://www.rfc-editor.org/rfc/rfc7323#section-3.2
+    //= reason=Timestamp negotiation is config/peer-SYN gated; SYN TSecr=0, ACK replies echo ts_recent, bool timestamps retains negotiated state.
+    //# The TCP SHOULD remember
+    //# this state by setting a flag, referred to as Snd.TS.OK, to one.
+
+    //= https://www.rfc-editor.org/rfc/rfc7323#section-5.2
+    //= reason=learn_syn_with_tc copies offered TSval into TS.Recent and ts_latest on both active/passive negotiation.
+    //# TSval timestamps sent on <SYN> and <SYN,ACK> segments are used to
+    //# initialize PAWS.
+
+    //= https://www.rfc-editor.org/rfc/rfc7323#section-2.3
+    //= reason=Invalid SYN Window Scale is clamped to 14 and emits at most one invalid_window_scale event per connection; the existing coalesced bounded endpoint event queue carries the diagnostic. Values 15/255 and repeated negotiation are covered without unbounded logging.
+    //# If a
+    //# Window Scale option is received with a shift.cnt value larger than
+    //# 14, the TCP SHOULD log the error but MUST use 14 instead of the
+    //# specified value.
     fn learn_syn_with_tc(&mut self, syn: &Segment<'_>, traffic_class: u8, early_authorized: bool) -> bool {
         let _ = self.learn_ecn_handshake(syn, traffic_class);
         self.sack_send |= self.config.sack && syn.options.sack_permitted;
@@ -10664,7 +10730,7 @@ impl Connection {
                     .is_none_or(|(first, last)| echo.wrapping_sub(first) > last.wrapping_sub(first))
             {
                 self.pending_rst = Some((ack, false));
-                self.cold.reset_echo = None;
+                self.cold.reset_echo = segment.options.timestamps.map(|ts| ts.0);
                 self.cold.reset_reply = true;
                 self.dropped = Some(DropReason::TcpRfc7323Paws);
                 return Ok(());
@@ -10824,6 +10890,12 @@ impl Connection {
         let recent_valid = now.saturating_sub(self.ts_recent_at)
             < self.config.timebase.ticks_from_us(PAWS_RECENT_EXPIRY_US);
         if self.timestamps && h.flags & RST == 0 {
+            //= https://www.rfc-editor.org/rfc/rfc7323#section-7
+            //= reason=Post-negotiation non-RST segments missing TSopt are discarded immediately without payload, ACK, or state processing.
+            //# If the Timestamps option was removed from a
+            //# subsequent data segment after a successful negotiation (e.g.,
+            //# as part of resegmentation), the segment is discarded by the
+            //# receiver without further processing.
             let Some((value, _)) = segment.options.timestamps else {
                 let challenged = h.flags & SYN != 0 && !self.handshake_pending();
                 if challenged {
@@ -10929,6 +11001,22 @@ impl Connection {
                 return Ok(());
             }
             self.sack_send |= self.config.sack && segment.options.sack_permitted;
+            if self.timestamps
+                && let Some((value, _)) = segment.options.timestamps
+            {
+                if !recent_valid || Seq(value).after(Seq(self.ts_latest)) {
+                    self.ts_latest = value;
+                }
+                if self.last_ack_sent.at_or_after(seq)
+                    && (!recent_valid || Seq(value).at_or_after(Seq(self.ts_recent)))
+                {
+                    if !recent_valid && self.accecn {
+                        self.cold.accecn.set_last_feedback_tsval(None);
+                    }
+                    self.ts_recent = value;
+                    self.ts_recent_at = now;
+                }
+            }
             self.syn_pending = true;
             return Ok(());
         }
@@ -11023,11 +11111,30 @@ impl Connection {
                 .wrapping_add(1)
                 == self.receive.next()
         {
+            if !self.snd_nxt.at_or_after(ack) || !ack.at_or_after(self.ack_min()) {
+                self.challenge_ack();
+                self.dropped = Some(if self.snd_nxt.at_or_after(ack) {
+                    DropReason::TcpTooOldAck
+                } else {
+                    DropReason::TcpAckUnsentData
+                });
+                return Ok(());
+            }
             if self.timestamps
                 && let Some((value, _)) = segment.options.timestamps
-                && (!recent_valid || Seq(value).after(Seq(self.ts_latest)))
             {
-                self.ts_latest = value;
+                if !recent_valid || Seq(value).after(Seq(self.ts_latest)) {
+                    self.ts_latest = value;
+                }
+                if self.last_ack_sent.at_or_after(seq)
+                    && (!recent_valid || Seq(value).at_or_after(Seq(self.ts_recent)))
+                {
+                    if !recent_valid && self.accecn {
+                        self.cold.accecn.set_last_feedback_tsval(None);
+                    }
+                    self.ts_recent = value;
+                    self.ts_recent_at = now;
+                }
             }
             self.immediate_ack();
             self.cold.time_wait_deadline = Some(
@@ -12810,6 +12917,16 @@ impl Connection {
     //# does not acknowledge any new, previously unacknowledged data
     //# below "RecoveryPoint" in the SACK information.  Leave
     //# SpuriousRecovery set to FALSE.
+
+    //= https://www.rfc-editor.org/rfc/rfc9438#section-4.9.1
+    //= reason=ConnectionConfig::frto runs RFC 5682 Basic and SACK-Enhanced F-RTO spurious-timeout detection for CUBIC and Reno alike in handle_frto_and_dsack_undo.
+    //# An implementation MAY detect spurious timeouts based on the mechanisms
+    //# described in Forward RTO-Recovery [RFC5682].
+
+    //= https://www.rfc-editor.org/rfc/rfc9438#section-4.9.2
+    //= reason=ConnectionConfig::dsack_undo detects spurious fast retransmits via RFC 2883/3708 D-SACK in handle_frto_and_dsack_undo for CUBIC and Reno alike.
+    //# Upon receiving an ACK, a TCP implementation MAY detect spurious fast
+    //# retransmits either using TCP Timestamps or via D-SACK [RFC2883].
     #[allow(clippy::too_many_arguments)]
     fn handle_frto_and_dsack_undo(
         &mut self,
@@ -15503,6 +15620,11 @@ impl Connection {
     //# At any given time, a connection MUST
     //# NOT send data with a sequence number higher than the sum of
     //# SND.UNA and rwnd.
+
+    //= https://www.rfc-editor.org/rfc/rfc7323#section-2.4
+    //= reason=On subsequent scaled retransmissions, beyond-window exemption applies only when span.retry_end extends < (1 << peer_scale) past SND.UNA+SND.WND (zero overshoot at peer_scale == 0); otherwise clipped to the announced window.
+    //# 5)  Subsequent retransmissions MAY only be sent if they are within
+    //# the window announced by the most recent <ACK>.
     fn retry_limit(&self, seq: Seq, proposed: u32) -> u32 {
         let proposed = proposed.min(self.data_high().distance_from(seq));
         let proposed = self
@@ -15520,8 +15642,8 @@ impl Connection {
         {
             let limit = span.retry_end.distance_from(seq);
             let edge = self.snd_una.wrapping_add(self.snd_wnd);
-            let near_edge = seq.in_window(self.snd_una, self.snd_wnd) == Some(true)
-                || seq.distance_from(edge) < (1u32 << self.peer_scale);
+            let near_edge = !span.retry_end.after(edge)
+                || span.retry_end.distance_from(edge) < (1u32 << self.peer_scale);
             if span.originally_in_window && (span.successful_retries == 0 || near_edge) {
                 return limit;
             }
@@ -17078,6 +17200,19 @@ impl Connection {
         //= reason=Approved timestamp frequency policy exception: default1ms is within the quoted chosen1ms..1s range; explicit opt-in1us is outside it, like Linux tcp_usec_ts at pinned22430ae5d90ab288b0ee2ad99ae941f4a666b694 include/net/tcp.h. No literal range compliance is claimed for microseconds. Independent2147s peer PAWS expiry remains; native monotonicity comes from the characterized CLOCK_BOOTTIME provider; physical rate/precision and actual network MSL are not measured or declared resolution gates, and other embedders' clocks remain caller obligations.
         //# Based upon these considerations, we choose a timestamp clock
         //# frequency in the range 1 ms to 1 sec per tick.
+
+        //= https://www.rfc-editor.org/rfc/rfc7323#section-5.2
+        //= reason=Every reactive RST (including SYN-SENT TSecr-mismatch, invalid ACK, and handshake ECN rejection) copies incoming SEG.TSval into reset_echo and emits TSopt(0, incoming_tsval) whenever path payload budget >= 32.
+        //# While still under discussion, to enable research into this area it is
+        //# now RECOMMENDED that when generating an <RST>, if the segment causing
+        //# the <RST> to be generated contains a Timestamps option, the <RST>
+        //# should also contain a Timestamps option.
+
+        //= https://www.rfc-editor.org/rfc/rfc7323#section-5.2
+        //= reason=Reactive RSTs carrying TSopt set SEG.TSval = 0 and SEG.TSecr = incoming SEG.TSval across all SYN-SENT and synchronized rejection paths.
+        //# In the <RST> segment,
+        //# SEG.TSecr SHOULD be set to SEG.TSval from the incoming segment and
+        //# SEG.TSval SHOULD be set to zero.
         let timestamp = if reset.is_some() && self.cold.reset_echo.is_some() {
             self.cold.reset_echo.map(|echo| (0, echo))
         } else if self.timestamps || syn && self.state == State::SynSent && self.config.timestamps {
@@ -19453,14 +19588,18 @@ impl Connection {
             self.syn_pending = false;
         }
         if !staged && flags & ACK != 0 {
-            if self.accecn {
-                if reserve && !syn {
-                    let undo = self.capture_reserved_ack_undo();
-                    self.cold.reserved_ack_undo = undo.try_boxed();
-                    self.cold_tx_dirty = true;
-                } else {
-                    self.cold.clear_reserved_ack_undo();
+            if reserve && !syn {
+                if self.accecn {
+                    self.cold.reserved_ack_undo =
+                        ReservedAckUndo::try_boxed(self.capture_reserved_ack_undo());
                 }
+                if self.cold.reserved_ack_undo.is_none() {
+                    self.cold
+                        .set_reserved_last_ack(self.last_ack_sent, self.receive.next());
+                }
+                self.cold_tx_dirty = true;
+            } else {
+                self.cold.clear_reserved_ack_undo();
             }
             let sack_deferred = sack_limited
                 || (accecn_sack_suppressed
@@ -19803,8 +19942,12 @@ impl Connection {
             self.rto_deadline = Some(self.now.saturating_add(self.rto()));
         }
         if self.accecn {
-            let undo = self.capture_reserved_ack_undo();
-            self.cold.reserved_ack_undo = undo.try_boxed();
+            self.cold.reserved_ack_undo =
+                ReservedAckUndo::try_boxed(self.capture_reserved_ack_undo());
+        }
+        if self.cold.reserved_ack_undo.is_none() {
+            self.cold
+                .set_reserved_last_ack(self.last_ack_sent, self.receive.next());
         }
         self.commit_ack_window(r.window, false, false);
         self.account_data_flight(true, self.now, r.unsent as usize);
@@ -21045,6 +21188,9 @@ impl Connection {
             unacked_rx_segs: u16::from(self.unacked_segments),
             unacked_rx_bytes: self.unacked_bytes,
             last_ack_sent: self.last_ack_sent.0,
+            ts_recent_at: self.ts_recent_at,
+            last_ts_tick: self.timestamp_tick,
+            ts_tick_bytes: self.timestamp_bytes,
             rtt_sample_after: self.rtt_sample_after,
             rcv_wnd_deficit_u32: if hot_deficit == u16::MAX { e.deficit } else { 0 },
             needs_cc_active: e.needs_cc_active,
@@ -21537,6 +21683,7 @@ impl Connection {
         })
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn fast_path_sync_from_hot(
         &mut self,
@@ -21563,6 +21710,62 @@ impl Connection {
         meta_max_snd_wnd: u32,
         snd_wnd_unscaled_rem: u16,
         pacing_state: Option<(crate::pacing::Pacer, Option<Instant>, bool)>,
+    ) -> bool {
+        self.fast_path_sync_from_hot_with_ts(
+            hot,
+            enter_rcv_nxt,
+            rx_bytes_delta,
+            tx_acked_delta,
+            unsynced_tx_delta,
+            last_tx_instant,
+            last_tx_updated,
+            last_rx_instant,
+            rtt_sampled,
+            last_flight_rtt_ticks,
+            last_rtt_ack_instant,
+            endpoint_now,
+            rcv_wnd_deficit,
+            cc_already_synced,
+            exact_rtt_sample_after,
+            unacked_rx_segs,
+            unacked_rx_bytes,
+            exact_last_ack_sent,
+            max_sent_ip_len,
+            max_acked_ip_len,
+            meta_max_snd_wnd,
+            snd_wnd_unscaled_rem,
+            pacing_state,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn fast_path_sync_from_hot_with_ts(
+        &mut self,
+        hot: &crate::HotFastPathConn,
+        enter_rcv_nxt: u32,
+        rx_bytes_delta: Option<u64>,
+        tx_acked_delta: u64,
+        unsynced_tx_delta: u64,
+        last_tx_instant: Instant,
+        last_tx_updated: bool,
+        last_rx_instant: Instant,
+        rtt_sampled: bool,
+        last_flight_rtt_ticks: Option<u64>,
+        last_rtt_ack_instant: Instant,
+        endpoint_now: Instant,
+        rcv_wnd_deficit: u32,
+        cc_already_synced: bool,
+        exact_rtt_sample_after: Option<Instant>,
+        unacked_rx_segs: u16,
+        unacked_rx_bytes: u32,
+        exact_last_ack_sent: Option<u32>,
+        max_sent_ip_len: u16,
+        max_acked_ip_len: u16,
+        meta_max_snd_wnd: u32,
+        snd_wnd_unscaled_rem: u16,
+        pacing_state: Option<(crate::pacing::Pacer, Option<Instant>, bool)>,
+        ts_sync: Option<(Instant, u64, u32)>,
     ) -> bool {
         use crate::fast_path::{
             FAST_PATH_FLAG_ACK_DELAYED, FAST_PATH_FLAG_ACK_PENDING, FAST_PATH_FLAG_TIMESTAMPS,
@@ -21760,10 +21963,14 @@ impl Connection {
         if has_ts {
             self.ts_recent = hot.ts_recent;
             self.ts_latest = hot.ts_recent;
+            if let Some((ts_recent_at, ts_tick, ts_bytes)) = ts_sync {
+                self.ts_recent_at = ts_recent_at;
+                self.timestamp_tick = ts_tick;
+                self.set_timestamp_bytes(ts_bytes);
+            }
         }
         if rx_bytes_delta > 0 || tx_acked_delta > 0 {
             self.last_received = self.last_received.max(active_now);
-            self.ts_recent_at = self.ts_recent_at.max(active_now);
         }
         if rx_bytes_delta > 0 {
             self.last_data_received = self.last_data_received.max(last_rx_instant);
@@ -21774,7 +21981,13 @@ impl Connection {
         if last_tx_updated {
             self.last_sent = last_tx_instant;
             if has_ts {
-                self.last_timestamp_sent_at = Some(last_tx_instant);
+                let exp = Self::sample_expiration(&self.config, last_tx_instant);
+                if active_now < exp {
+                    self.last_timestamp_sent_at = Some(last_tx_instant);
+                    self.sample_review = self.sample_review.min(exp);
+                } else {
+                    self.last_timestamp_sent_at = None;
+                }
             }
             if self.config.adaptive_ack
                 && self.ack_engine_initialized
@@ -21787,18 +22000,19 @@ impl Connection {
         }
 
         if (hot.hot_flags & FAST_PATH_FLAG_ACK_PENDING) != 0 {
-            self.unacked_segments = self
-                .unacked_segments
-                .max(unacked_rx_segs.clamp(1, u16::from(u8::MAX)) as u8);
-            self.unacked_bytes = self.unacked_bytes.max(unacked_rx_bytes);
-            self.last_ack_sent = exact_last_ack_sent.map_or_else(
-                || {
-                    Seq(hot
-                        .rcv_nxt
-                        .wrapping_sub(u32::from((hot.hot_flags & FAST_PATH_FLAG_ACK_DELAYED) != 0)))
-                },
-                Seq,
-            );
+            if let Some(exact) = exact_last_ack_sent {
+                self.unacked_segments = unacked_rx_segs.clamp(1, u16::from(u8::MAX)) as u8;
+                self.unacked_bytes = unacked_rx_bytes;
+                self.last_ack_sent = Seq(exact);
+            } else {
+                self.unacked_segments = self
+                    .unacked_segments
+                    .max(unacked_rx_segs.clamp(1, u16::from(u8::MAX)) as u8);
+                self.unacked_bytes = self.unacked_bytes.max(unacked_rx_bytes);
+                self.last_ack_sent = Seq(hot
+                    .rcv_nxt
+                    .wrapping_sub(u32::from((hot.hot_flags & FAST_PATH_FLAG_ACK_DELAYED) != 0)));
+            }
             let delay = self.fast_path_delayed_ack_delay_ticks();
             let due_at = last_rx_instant.saturating_add(delay);
             let multi_seg = self.unacked_segments >= 2
@@ -22246,6 +22460,19 @@ impl Connection {
     pub(crate) fn fast_path_test_receive_fin_state(&self) -> (bool, bool) {
         (self.receive.has_fin(), self.receive.eof())
     }
+
+    #[cfg(test)]
+    pub(crate) fn fast_path_test_ts_state(&self) -> (u32, u32, Instant, Seq, u64, u32) {
+        (
+            self.ts_recent,
+            self.ts_latest,
+            self.ts_recent_at,
+            self.last_ack_sent,
+            self.timestamp_tick,
+            self.timestamp_bytes,
+        )
+    }
+
     #[cfg(all(test, debug_assertions))]
     pub(crate) fn fast_path_test_audit_rack(&self) { self.rack.audit_test_flight(); }
 }

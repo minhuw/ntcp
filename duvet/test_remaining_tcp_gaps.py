@@ -128,9 +128,12 @@ class RemainingTcpGaps(unittest.TestCase):
             # Match on the full quote even if somebody changes its target.
             copies = [r for r in records if audit.norm(r["quote"]) == key[1]]
             if closed:
-                self.assertEqual([r["path"] for r in copies if r["kind"] == "SPEC"], [spec_path],
-                                 "closure must preserve exactly the original SPEC location")
-                self.assertTrue(all(r["kind"] in ("SPEC", "CITATION", "TEST") for r in copies),
+                expected_specs = ([spec_path, f"duvet/rfc{obligation['rfc']}-additions.toml"]
+                                  if (ROOT / f"duvet/rfc{obligation['rfc']}-inventory.json").exists()
+                                  else [spec_path])
+                self.assertEqual([r["path"] for r in copies if r["kind"] == "SPEC"], expected_specs,
+                                 "closure must preserve the original SPEC location (plus full-operative additions mirror)")
+                self.assertTrue(all(r["kind"] in ("SPEC", "COVERED", "CITATION", "TEST") for r in copies),
                                 "complete closure cannot retain TODO or introduce an exception")
                 for stale in ("ConnectionConfig retains default pmtud=None",
                               "input_frame dispatches TCP only", "lacks discovery in its PAWS/DF profile"):

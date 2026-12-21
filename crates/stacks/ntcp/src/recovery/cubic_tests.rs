@@ -21,7 +21,6 @@ fn ca(recovery: RecoveryAlgorithm, base: Seq) -> (Congestion, Seq) {
     (c, next)
 }
 
-#[test]
 //= https://www.rfc-editor.org/rfc/rfc9438#section-4.1.2
 //= type=test
 //= reason=CUBIC ECN/TLP/loss beta thresholds, wrap, shared epoch guards and one-MSS/repeated-head timeout values asserted for both recovery selectors.
@@ -47,6 +46,14 @@ fn ca(recovery: RecoveryAlgorithm, base: Seq) -> (Congestion, Seq) {
 //# The parameter β__cubic_ SHOULD be set to 0.7, which is different from
 //# the multiplicative decrease factor used in [RFC5681] (and [RFC6675])
 //# during fast recovery.
+
+//= https://www.rfc-editor.org/rfc/rfc9438#section-4.6
+//= type=test
+//= reason=Asserts immediate W_max/cwnd_prior save and cwnd/ssthresh reduction across dupACK, SACK loss, TLP repair, and ECN congestion events.
+//# When a congestion event is detected by the mechanisms described in
+//# Section 3.1, CUBIC updates _W_max_ and reduces _cwnd_ and _ssthresh_
+//# immediately, as described below.
+#[test]
 fn cubic_ecn_loss_tlp_and_rto_share_existing_epoch_guards() {
     assert_eq!(CongestionAlgorithm::default(), CongestionAlgorithm::Reno);
     for recovery in [RecoveryAlgorithm::Reno, RecoveryAlgorithm::NewReno] {
@@ -388,4 +395,177 @@ fn idle_after_timeout_keeps_standard_ss_without_new_hystart() {
         ack(&mut c, 300_000, 100_000, Seq(11_001), 1000, 0);
         assert_eq!(c.cwnd(), 2000);
     }
+}
+
+//= https://www.rfc-editor.org/rfc/rfc9438#section-4.10
+//= type=test
+//= reason=Pure ECN below 2*SMSS ssthresh (including 1*SMSS floor and ECN-PRR completion handoff) and SYN-CE limit_loss_window(SMSS) clear congestion_avoidance and employ standard slow start up through ssthresh before entering CUBIC CA, while preserving CA at cwnd==ssthresh and during active recovery/PRR/probe.
+//# When _cwnd_ is no more than _ssthresh_, CUBIC MUST employ a slow
+//# start algorithm.
+#[test]
+fn cubic_ecn_and_syn_ce_below_ssthresh_employ_standard_slow_start() {
+    use crate::{ConnectionConfig, State, connection::Connection, wire};
+
+    for recovery in [RecoveryAlgorithm::Reno, RecoveryAlgorithm::NewReno] {
+        for base in [Seq(1), Seq(u32::MAX - 25_000)] {
+            // 1) Pure ECN drops cwnd strictly below 2*SMSS ssthresh floor (2401 -> 1680 < 2000):
+            //    must clear CA, keep ECE non-growth, run standard SS on clean ACK (1680 -> 2680),
+            //    and then enter CUBIC CA once cwnd > ssthresh.
+            let mut c = controller(recovery, 1000);
+            let mut a = base;
+            for expected in [7000u32, 4900, 3430, 2401] {
+                let end = a.wrapping_add(c.cwnd);
+                assert!(c.on_ecn(a, c.cwnd, end));
+                assert_eq!((c.cwnd, c.ssthresh, c.congestion_avoidance), (expected, expected, true));
+                a = end.wrapping_add(1);
+            }
+            let end = a.wrapping_add(c.cwnd);
+            assert!(c.on_ecn(a, c.cwnd, end));
+            assert_eq!((c.cwnd, c.ssthresh, c.congestion_avoidance, c.hystart.is_none()), (1680, 2000, false, true));
+
+            c.on_data_sent(100_000, 1680, end, false);
+            c.prepare_ack(200_000, Some(100_000), end, 1680, MAX_WINDOW);
+            c.on_ack_with_ecn(end, 1680, 0, true, None);
+            assert_eq!(c.cwnd, 1680);
+
+            let b1 = end.wrapping_add(1);
+            let f1 = c.cwnd;
+            c.on_data_sent(300_000, f1, b1.wrapping_add(f1), false);
+            ack(&mut c, 400_000, 100_000, b1.wrapping_add(1000), 1000, f1 - 1000);
+            assert_eq!((c.cwnd, c.hystart.is_none()), (2680, true));
+
+            let b2 = b1.wrapping_add(f1);
+            let w2 = c.cwnd;
+            c.on_data_sent(500_000, w2, b2.wrapping_add(w2), false);
+            ack(&mut c, 600_000, 100_000, b2.wrapping_add(1000), 1000, w2 - 1000);
+            assert!(c.cwnd > 2680 && c.cwnd < 3680);
+
+            // 2) Pure ECN down to 1*SMSS floor (1000 < 2000): slow start covers 1000 -> 2000 -> 3000
+            //    (including cwnd == ssthresh), then CUBIC CA at 3000 > 2000.
+            let mut c = controller(recovery, 1000);
+            let mut a = base;
+            for _ in 0..7 {
+                let end = a.wrapping_add(c.cwnd);
+                assert!(c.on_ecn(a, c.cwnd, end));
+                a = end.wrapping_add(1);
+            }
+            assert_eq!((c.cwnd, c.ssthresh, c.congestion_avoidance), (1000, 2000, false));
+            for (step, expected) in [(1u64, 2000u32), (2, 3000)] {
+                let w = c.cwnd;
+                let end = a.wrapping_add(w);
+                c.on_data_sent(step * 200_000, w, end, false);
+                ack(&mut c, step * 200_000 + 100_000, 100_000, a.wrapping_add(1000), 1000, w - 1000);
+                assert_eq!(c.cwnd, expected);
+                a = end;
+            }
+            let w3 = c.cwnd;
+            c.on_data_sent(600_000, w3, a.wrapping_add(w3), false);
+            ack(&mut c, 700_000, 100_000, a.wrapping_add(1000), 1000, w3 - 1000);
+            assert!(c.cwnd > 3000 && c.cwnd < 4000);
+        }
+
+        // 3) SYN-CE (on_ecn + limit_loss_window(mss)): clears CA only when dropping below ssthresh
+        //    outside recovery/PRR/probe, then runs standard slow start through ssthresh.
+        let mut c = controller(recovery, 1000);
+        let mut a = Seq(100);
+        assert!(c.on_ecn(a, 10_000, a.wrapping_add(1)));
+        assert_eq!((c.cwnd, c.ssthresh, c.congestion_avoidance), (7000, 7000, true));
+        c.limit_loss_window(7000);
+        assert_eq!((c.cwnd, c.ssthresh, c.congestion_avoidance), (7000, 7000, true));
+        c.limit_loss_window(1000);
+        assert_eq!((c.cwnd, c.ssthresh, c.congestion_avoidance, c.hystart.is_none()), (1000, 7000, false, true));
+        a = a.wrapping_add(2);
+        for step in 1..=7u64 {
+            let w = c.cwnd;
+            let end = a.wrapping_add(w);
+            c.on_data_sent(step * 200_000, w, end, false);
+            ack(&mut c, step * 200_000 + 100_000, 100_000, end, w, 0);
+            assert_eq!(c.cwnd, w + 1000);
+            a = end;
+        }
+        assert_eq!(c.cwnd, 8000);
+        let end = a.wrapping_add(8000);
+        c.on_data_sent(1_600_000, 8000, end, false);
+        ack(&mut c, 1_700_000, 100_000, a.wrapping_add(1000), 1000, 7000);
+        assert!(c.cwnd > 8000 && c.cwnd < 9000);
+
+        for guard in 0..3 {
+            let (mut g, base) = ca(recovery, Seq(1));
+            let f = g.cwnd();
+            let end = base.wrapping_add(f);
+            g.on_data_sent(400_000, f, end, false);
+            match guard {
+                0 => assert!(g.on_sack_recovery(base, f, end)),
+                1 => assert!(g.on_ecn(base, f, end) && g.start_ecn_prr(end, f, g.cwnd(), 1000)),
+                _ => {
+                    assert!(g.on_sack_recovery_with_probe(base, f, end, Some(base)));
+                    g.on_ack(end, f, 0);
+                    assert_eq!(g.pending_probe_response(), Some(base));
+                }
+            }
+            g.limit_loss_window(1000);
+            assert!(g.congestion_avoidance, "guard={guard} must preserve CA");
+        }
+    }
+
+    // 4) Back-to-back ECN across ECN PRR completion (complete_prr + start_ecn_prr returning false
+    //    at cwnd=1680 < ssthresh=2000) must still clear CA for slow start.
+    let mut c = controller(RecoveryAlgorithm::NewReno, 1000);
+    let mut a = Seq(1);
+    for _ in 0..4 {
+        let end = a.wrapping_add(c.cwnd);
+        assert!(c.on_ecn(a, c.cwnd, end));
+        a = end.wrapping_add(1);
+    }
+    assert_eq!((c.cwnd, c.ssthresh), (2401, 2401));
+    let end1 = a.wrapping_add(2401);
+    assert!(c.start_ecn_prr(end1, 2401, 2401, 1000));
+    let end2 = end1.wrapping_add(2401);
+    assert!(c.on_ecn(end1.wrapping_add(1), 2401, end2));
+    c.complete_prr();
+    assert!(!c.start_ecn_prr(end2, 1680, 1680, 1000));
+    assert_eq!((c.cwnd, c.ssthresh, c.congestion_avoidance), (1680, 2000, false));
+    let b = end2.wrapping_add(1);
+    c.on_data_sent(200_000, 1680, b.wrapping_add(1680), false);
+    ack(&mut c, 300_000, 100_000, b.wrapping_add(1000), 1000, 680);
+    assert_eq!(c.cwnd, 2680);
+
+    // 5) Real wire AccECN SYN-CE handshake on CUBIC: SYN-ACK ACE=0b110 reduces initial cwnd to 1*SMSS
+    //    below ssthresh=7000, and the first clean ACK grows cwnd by full slow start (+sent_bytes).
+    let tuple = tuple_v4(1000, 2000);
+    let (out_ip, in_ip) = (ip_meta(tuple.local.ip(), tuple.remote.ip()), ip_meta(tuple.remote.ip(), tuple.local.ip()));
+    let mut conn = Connection::active(tuple, ConnectionConfig {
+        congestion_algorithm: CongestionAlgorithm::Cubic,
+        initial_window: InitialWindow::Iw10,
+        mss: 1000,
+        send_capacity: 32_000,
+        receive_capacity: 32_000,
+        ecn: true,
+        ecn_initiate: true,
+        accecn: true,
+        nagle: false,
+        timestamps: false,
+        prr_pacing: false,
+        ..Default::default()
+    }, 100, 0).unwrap();
+    let mut out = [0u8; 1500];
+    assert!(conn.transmit(0, &mut out).unwrap().is_some());
+    let mut sa_h = seg_hdr(2000, 1000, 901, 101, wire::SYN | wire::ACK, 32_000);
+    sa_h.set_ace(0b110);
+    let mut b = [0u8; 64];
+    let n = wire::encode(in_ip, sa_h, &[2, 4, 3, 232], &[], &mut b).unwrap();
+    conn.input(20, &wire::parse(in_ip, &b[..n]).unwrap()).unwrap();
+    assert_eq!((conn.state(), conn.transport_info().cwnd, conn.transport_info().ssthresh), (State::Established, 1000, 7000));
+    assert!(conn.transmit(30, &mut out).unwrap().is_some());
+    conn.write(&[0x55; 4000]).unwrap();
+    let mut sent_bytes = 0u32;
+    while let Some(len) = conn.transmit(1000, &mut out).unwrap() {
+        sent_bytes += wire::parse(out_ip, &out[..len]).unwrap().payload.len() as u32;
+    }
+    assert!((988..=1000).contains(&sent_bytes));
+    let mut ack_h = seg_hdr(2000, 1000, 902, 101u32.wrapping_add(sent_bytes), wire::ACK, 32_000);
+    ack_h.set_ace(5);
+    let n = wire::encode(in_ip, ack_h, &[], &[], &mut b).unwrap();
+    conn.input(50_000, &wire::parse(in_ip, &b[..n]).unwrap()).unwrap();
+    assert_eq!(conn.transport_info().cwnd, 1000 + sent_bytes);
 }

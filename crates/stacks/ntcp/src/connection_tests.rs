@@ -312,12 +312,12 @@ fn scaled_retry_wire_commit_partial_ack_and_persist_are_independent() {
     }
 }
 
-#[test]
 //= https://www.rfc-editor.org/rfc/rfc7323#section-2.4
 //= type=test
-//= reason=With retransmit_beyond_window both false and true, first/original-valid retries and strict sub-scale SEG.SEQ distance are asserted through wrap at scales0/1/14. Subsequent far retries, originally invalid spans and missing ledger are clipped to the latest window. Only unscaled opt-in can bypass it; zero window still requires separate persist.
+//= reason=With retransmit_beyond_window both false and true, first/original-valid retries and strict sub-scale segment-end (span.retry_end) overshoot < 2^peer_scale are asserted through wrap at scales 0/1/14 (zero overshoot past edge at scale 0). Subsequent retries whose end extends >= 2^peer_scale past edge, originally invalid spans, and missing ledger are clipped to the latest window; only unscaled opt-in can bypass it, and zero window still requires separate persist.
 //# 5)  Subsequent retransmissions MAY only be sent if they are within
 //# the window announced by the most recent <ACK>.
+#[test]
 fn scaled_retry_strict_sequence_distance_and_conservative_fallbacks() {
     for iss in [100, u32::MAX - 20000] {
         for beyond in [false, true] {
@@ -329,8 +329,13 @@ fn scaled_retry_strict_sequence_distance_and_conservative_fallbacks() {
                 a.rack.commit_original_window(una, high, true); assert_eq!((a.retry_limit(una, 32_768), a.retry_limit(s_add(una, 20_000), 16)), (32_768, 16));
                 a.rack.commit_retry_span(una, high);
                 let (edge, unit) = (s_add(una, 1), 1u32 << scale);
-                for d in [unit - 1, unit, unit + 1] { assert_eq!(a.retry_limit(s_add(edge, d), 16), if d < unit { 16 } else { 0 }); }
-                assert_eq!(a.retry_limit(una, 32_768), 32_768);
+                assert_eq!((a.retry_limit(una, 32_768), a.retry_limit(una, unit), a.retry_limit(una, unit + 1)), (1, unit, 1));
+                if scale == 0 {
+                    assert_eq!((a.retry_limit(edge, 1), a.retry_limit(edge, 16)), (0, 0));
+                } else {
+                    assert_eq!((a.retry_limit(edge, unit - 1), a.retry_limit(edge, unit), a.retry_limit(s_add(edge, unit - 2), 1), a.retry_limit(s_add(edge, unit - 1), 1)), (unit - 1, 0, 1, 0));
+                }
+                for d in [unit, unit + 1] { assert_eq!(a.retry_limit(s_add(edge, d), 16), 0); }
                 a.scaling = false; assert_eq!(a.retry_limit(una, 32_768), if beyond { 32_768 } else { 1 });
                 a.scaling = true; a.rack.commit_original_window(una, high, false);
                 assert_eq!((a.retry_limit(una, 32_768), a.retry_limit(s_add(una, 20_000), 16)), (1, 0));
@@ -3281,12 +3286,12 @@ fn rack_replacement_loss_renews_response_without_cumulative_progress() {
                 rack_sack(&mut a, 326_000, 0, &[(1000, 2000), (7000, 10_000)]); assert_eq!(a.congestion.ssthresh(), if prr { 5000 } else { 2500 });
                 small_noop(&mut a, 326_000, 20, |a| (alloc::format!("{:?}", a.rack), a.prr.map(|p| p.credit())));
                 rack_sack(&mut a, 326_000, 0, &[(1000, 2000), (7000, 10_000)]); assert_eq!(a.congestion.ssthresh(), if prr { 5000 } else { 2500 });
-                a.snd_wnd = 2; assert_eq!((tx(&mut a, 326_000).seq(), retries_at(&a, a.snd_una)), (iss.wrapping_add(1), 2));
+                a.snd_wnd = 1000; assert_eq!((tx(&mut a, 326_000).seq(), retries_at(&a, a.snd_una)), (iss.wrapping_add(1), 2));
                 let sent = if same_ts { 326_000 } else { 327_000 };
                 rack_sack(&mut a, sent, 0, &[(1000, 3000), (7000, 10_000)]); assert_eq!(tx(&mut a, sent).seq(), iss.wrapping_add(3001));
                 rack_sack(&mut a, sent + 100_000, 0, &[(1000, 4000), (7000, 10_000)]);
                 assert_eq!(((a.snd_una, a.snd_nxt), (a.congestion.cwnd(), a.congestion.ssthresh())), (fl, if prr { ((a.prr_in_flight() + a.prr.unwrap().credit()) * 1000, 5000) } else { (2000, 2000) }));
-                a.snd_wnd = 2; assert_eq!((tx(&mut a, sent + 100_000).seq(), retries_at(&a, a.snd_una)), (iss.wrapping_add(1), 3));
+                a.snd_wnd = 1000; assert_eq!((tx(&mut a, sent + 100_000).seq(), retries_at(&a, a.snd_una)), (iss.wrapping_add(1), 3));
             }
         }
     }
@@ -8629,6 +8634,19 @@ fn timestamps_echo_predicates_are_inclusive() {
 //# acknowledgment field that the sender of this segment is willing to
 //# accept.  The value is shifted when the window scaling extension is
 //# used [47].
+
+//= https://www.rfc-editor.org/rfc/rfc7323#section-2.2
+//= type=test
+//= reason=Asserts SYN and SYN-ACK explicitly emit WSopt with exponent 0 (Some(0)) for small receive buffers (cap=64), distinct from absent WSopt.
+//# Thus, a TCP that is prepared to scale windows SHOULD send
+//# the option, even if its own scale factor is 1 and the exponent 0.
+
+//= https://www.rfc-editor.org/rfc/rfc7323#section-2.2
+//= type=test
+//= reason=Asserts both active and passive sides disable window scaling in both directions when peer omits WSopt (off=false -> scaling=false, unscaled windows).
+//# This option is an offer, not a promise; both sides MUST send Window
+//# Scale options in their <SYN> segments to enable window scaling in
+//# either direction.
 #[test]
 fn window_scale_zero_offer_absence_and_non_syn_options() {
     for (cap, off) in [(64, false), (64, true), (131072, false), (131072, true)] {
@@ -8880,7 +8898,6 @@ fn timestamps_negotiate_fallback_and_atomic_output() {
     assert!(matches!(Connection::active(tuple(), cfg_with(1024, 128, |c| { c.timestamps = true; c.send_ip_payload_limit = 39; }), 0, 0), Err(Error::InvalidArgument)));
 }
 
-#[test]
 //= https://www.rfc-editor.org/rfc/rfc7323#section-3.2
 //= type=test
 //= reason=Cross-reference to section 4.3: earliest delayed echo, OOO retained echo and hole-fill replacement use TS.Recent/Last.ACK.sent algorithm.
@@ -9012,6 +9029,14 @@ fn timestamps_negotiate_fallback_and_atomic_output() {
 //# TS.Recent is found to be invalid, then the segment is accepted,
 //# regardless of the failure of the timestamp check, and rule R3 updates
 //# TS.Recent with the TSval from the new segment.
+
+//= https://www.rfc-editor.org/rfc/rfc7323#section-7
+//= type=test
+//= reason=Negotiated data segment arriving without TSopt is silently discarded without advancing receive state or scheduling an ACK.
+//# If the Timestamps option was removed from a subsequent data segment
+//# after a successful negotiation (e.g., as part of resegmentation), the
+//# segment is discarded by the receiver without further processing.
+#[test]
 fn timestamps_paws_echo_order_wrap_idle_and_rst_exemption() {
     for gr in [TimestampGranularity::Milliseconds, TimestampGranularity::Microseconds] {
         let cfg = cfg_with(1024, 128, |c| { c.timestamps = true; c.timestamp_granularity = gr; });
@@ -9027,9 +9052,23 @@ fn timestamps_paws_echo_order_wrap_idle_and_rst_exemption() {
         timestamp_input(&mut a, 6_000 + PAWS_RECENT_EXPIRY_US - 1, s_add(nx, 4), ak, ACK, Some((2, 0)), b"stale"); assert_eq!((a.receive.next(), a.ts_recent), (s_add(nx, 4), 3));
         let idle = 6_000 + PAWS_RECENT_EXPIRY_US;
         timestamp_input(&mut a, idle, s_add(nx, 4), ak, ACK, Some((0x8000_0003, 0)), b"e"); assert_eq!((a.ts_recent, a.receive.next()), (0x8000_0003, s_add(nx, 5)));
-        let rec = a.ts_recent; timestamp_input(&mut a, idle + 1, s_add(nx, 5), ak, RST, Some((0, 0)), b""); assert_eq!((a.state, a.ts_recent), (State::Closed, rec));
-        let (mut a, _) = pair(cfg, 10); let (nx, ak) = (a.receive.next(), a.snd_nxt);
-        timestamp_input(&mut a, 40, nx, ak, RST, None, b""); assert_eq!(a.state, State::Closed);
+        let rec = a.ts_recent;
+        // Non-exact in-window RST carrying a strictly newer TSval triggers challenge ACK and MUST NOT mutate TS state.
+        timestamp_input(&mut a, idle + 1, s_add(nx, 6), ak, RST, Some((rec.wrapping_add(50), 0)), b"");
+        assert_eq!((a.state, a.challenge_ack_pending, a.ts_recent, a.ts_latest, a.ts_recent_at), (State::Established, true, rec, rec, idle));
+        assert_eq!(tx(&mut a, idle + 1).o.timestamps, Some((gr.tick(idle + 1) as u32, rec)));
+        // Exact-match RST with genuinely stale TSval (rec - 1 = 0x8000_0002 < 0x8000_0003) bypasses PAWS and closes without mutating TS state.
+        timestamp_input(&mut a, idle + 2, s_add(nx, 5), ak, RST, Some((rec.wrapping_sub(1), 0)), b"");
+        assert_eq!((a.state, a.close_reason(), a.ts_recent, a.ts_latest, a.ts_recent_at), (State::Closed, Some(CloseReason::Reset), rec, rec, idle));
+        // Exact-match RST with genuinely stale wrapped TSval (u32::MAX < 0 in modular 32-bit space) also bypasses PAWS without mutating TS state.
+        let (mut a, _) = pair(cfg.clone(), 10); (a.ts_recent, a.ts_latest, a.ts_recent_at) = (0, 0, 1_000);
+        let (nx, ak) = (a.receive.next(), a.snd_nxt);
+        timestamp_input(&mut a, 2_000, nx, ak, RST, Some((u32::MAX, 0)), b"");
+        assert_eq!((a.state, a.close_reason(), a.ts_recent, a.ts_latest, a.ts_recent_at), (State::Closed, Some(CloseReason::Reset), 0, 0, 1_000));
+        // Missing-TSopt exact RST also bypasses PAWS and closes without mutating TS state.
+        let (mut a, _) = pair(cfg, 10); let (nx, ak, ts0, at0) = (a.receive.next(), a.snd_nxt, a.ts_recent, a.ts_recent_at);
+        timestamp_input(&mut a, 40, nx, ak, RST, None, b"");
+        assert_eq!((a.state, a.close_reason(), a.ts_recent, a.ts_latest, a.ts_recent_at), (State::Closed, Some(CloseReason::Reset), ts0, ts0, at0));
     }
 }
 
@@ -14513,6 +14552,177 @@ fn sack_limited_transmit_verifies_sent_unacked_and_preserves_rto_deadline() {
         assert_eq!((a.congestion.cwnd(), a.rto_deadline), (cwnd, rto));
         no_tx(&mut a, 222);
     }
+}
+
+//= https://www.rfc-editor.org/rfc/rfc7323#section-3.2
+//= type=test
+//= reason=Verifies non-AccECN reserved ACK rejection and synthetic discard roll back Last.ACK.sent so subsequent delayed-ACK segments preserve and echo the earliest unacknowledged TSval.
+//# The exact rules on which TSval MUST be echoed are given in
+//# Section 4.3.
+
+//= https://www.rfc-editor.org/rfc/rfc7323#section-4.3
+//= type=test
+//= reason=Rejecting or synthetically discarding a reserved ACK on a default non-AccECN connection keeps Last.ACK.sent at the last actually transmitted ACK so the next segment cannot overwrite the earliest unacknowledged TSval.
+//# Thus,
+//# when delayed ACKs are in use, the receiver SHOULD reply with the
+//# TSval field from the earliest unacknowledged segment.
+
+//= https://www.rfc-editor.org/rfc/rfc7323#section-4.3
+//= type=test
+//= reason=Asserts Last.ACK.sent is rolled back on non-AccECN reject_reserved_output and synthetic discard, and committed only when accept_reserved_output succeeds.
+//# TS.Recent holds a timestamp to be echoed in TSecr whenever a
+//# segment is sent, and Last.ACK.sent holds the ACK field from the
+//# last segment sent.  Last.ACK.sent will equal RCV.NXT except when
+//# <ACK>s have been delayed.
+#[test]
+fn non_accecn_reserved_ack_rejection_and_synthetic_discard_restore_last_ack_sent() {
+    let cfg = cfg_with(4096, 512, |c| {
+        c.timestamps = true;
+        c.ecn = false;
+    });
+    let (mut a, _) = pair(cfg, 100);
+    assert!(a.timestamps && !a.accecn);
+    let mut buf = [0u8; 1500];
+    let (s0, ak) = (a.receive.next(), a.snd_nxt);
+    assert_eq!(a.last_ack_sent, s0);
+
+    // 1. Reject reserved pure ACK: Last.ACK.sent must roll back to s0 so seg 2 cannot overwrite TS.Recent=10.
+    timestamp_input(&mut a, 1_000, s0, ak, ACK, Some((10, 0)), b"abcd");
+    assert_eq!((a.ts_recent, a.last_ack_sent, a.receive.next()), (10, s0, s_add(s0, 4)));
+    let dl1 = a.ack_deadline.unwrap();
+    a.timeout(dl1).unwrap();
+    assert!(a.transmit_selected(dl1, &mut buf, true).unwrap().is_some());
+    assert_eq!(a.last_ack_sent, s_add(s0, 4));
+    a.reject_reserved_output();
+    assert_eq!(a.last_ack_sent, s0);
+
+    timestamp_input(&mut a, dl1 + 1, s_add(s0, 4), ak, ACK, Some((20, 0)), b"efgh");
+    assert_eq!((a.ts_recent, a.receive.next()), (10, s_add(s0, 8)));
+    let ack1_at = a.ack_deadline.unwrap();
+    a.timeout(ack1_at).unwrap();
+    let ack1 = tx(&mut a, ack1_at);
+    assert_eq!((ack1.ack(), ack1.o.timestamps.unwrap().1, a.last_ack_sent), (s_u(s0, 8), 10, s_add(s0, 8)));
+
+    // 2. Synthetically discarded reserved pure ACK: Last.ACK.sent must roll back to s0+8 so seg 4 preserves TS.Recent=30.
+    let s2 = s_add(s0, 8);
+    timestamp_input(&mut a, ack1_at + 10, s2, ak, ACK, Some((30, 0)), b"ijkl");
+    assert_eq!((a.ts_recent, a.last_ack_sent), (30, s2));
+    let dl2 = a.ack_deadline.unwrap();
+    a.timeout(dl2).unwrap();
+    assert!(a.transmit_selected(dl2, &mut buf, true).unwrap().is_some());
+    let mut d = a.cold.last_departure.unwrap();
+    a.with_local_tx(|c, pool| c.accept_synthetically_discarded_output_in(pool, dl2, &mut d, 0, 0, true));
+    assert_eq!(a.last_ack_sent, s2);
+
+    timestamp_input(&mut a, dl2 + 1, s_add(s2, 4), ak, ACK, Some((40, 0)), b"mnop");
+    assert_eq!((a.ts_recent, a.receive.next()), (30, s_add(s2, 8)));
+    let ack2_at = a.ack_deadline.unwrap();
+    a.timeout(ack2_at).unwrap();
+    let ack2 = tx(&mut a, ack2_at);
+    assert_eq!((ack2.ack(), ack2.o.timestamps.unwrap().1, a.last_ack_sent), (s_u(s2, 8), 30, s_add(s2, 8)));
+
+    // 3. Accepted reserved pure ACK commits Last.ACK.sent = s2+12 so seg 6 updates TS.Recent to 60.
+    let s4 = s_add(s2, 8);
+    timestamp_input(&mut a, ack2_at + 10, s4, ak, ACK, Some((50, 0)), b"qrst");
+    let dl3 = a.ack_deadline.unwrap();
+    a.timeout(dl3).unwrap();
+    assert!(a.transmit_selected(dl3, &mut buf, true).unwrap().is_some());
+    let mut d = a.cold.last_departure.unwrap();
+    a.accept_reserved_output(dl3, &mut d, 0, 0, true).unwrap();
+    assert_eq!(a.last_ack_sent, s_add(s4, 4));
+    timestamp_input(&mut a, dl3 + 1, s_add(s4, 4), ak, ACK, Some((60, 0)), b"uvwx");
+    assert_eq!(a.ts_recent, 60);
+}
+
+//= https://www.rfc-editor.org/rfc/rfc7323#section-4.3
+//= type=test
+//= reason=Verifies SYN-RECEIVED retransmitted bare SYN and held TIME-WAIT retransmitted FIN+ACK execute Rule (2) to refresh ts_recent/ts_latest/ts_recent_at and echo updated TSecr, while rejecting stale PAWS SYN and RFC 5961 out-of-range TIME-WAIT ACKs without mutating TS state.
+//# SEG.TSval >= TS.Recent and SEG.SEQ <= Last.ACK.sent
+//#
+//# then SEG.TSval is copied to TS.Recent; otherwise, it is ignored.
+
+//= https://www.rfc-editor.org/rfc/rfc7323#section-5.3
+//= type=test
+//= reason=Verifies synchronized SYN-RECEIVED retransmitted bare SYN and held TIME-WAIT retransmitted FIN+ACK run Rule R3 before returning and reject stale TSval / out-of-range ACK cleanly.
+//# R3)  If an arriving segment satisfies SEG.TSval >= TS.Recent and
+//# SEG.SEQ <= Last.ACK.sent (see Section 4.3), then record its
+//# timestamp in TS.Recent.
+#[test]
+fn syn_received_retransmitted_syn_and_time_wait_retransmitted_fin_update_ts_recent() {
+    let cfg = cfg_with(4096, 512, |c| {
+        c.timestamps = true;
+        c.timestamp_granularity = TimestampGranularity::Milliseconds;
+    });
+
+    // Part 1: SYN-RECEIVED retransmitted bare <SYN> refreshes ts_recent/ts_latest/ts_recent_at and SYN-ACK echo.
+    let mut a = Connection::active(tuple(), cfg.clone(), 500, 100_000).unwrap();
+    let syn1 = tx(&mut a, 100_000);
+    let ts1 = syn1.o.timestamps.unwrap().0;
+    assert_eq!(ts1, 100);
+    let mut b = Connection::passive(
+        reverse(tuple()),
+        cfg.clone(),
+        900,
+        100_000,
+        &wire::parse(ip(tuple()), &syn1.raw).unwrap(),
+    )
+    .unwrap();
+    let sa1 = tx(&mut b, 100_000);
+    assert_eq!((b.state, b.ts_recent, b.ts_latest, b.ts_recent_at, sa1.o.timestamps.unwrap().1), (State::SynReceived, 100, 100, 100_000, 100));
+
+    // Stale retransmitted bare <SYN> fails PAWS and leaves TS state unchanged.
+    let irs = Seq(syn1.seq());
+    timestamp_input(&mut b, 110_000, irs, Seq(0), SYN, Some((99, 0)), b"");
+    assert_eq!((b.dropped, b.ts_recent, b.ts_latest, b.ts_recent_at), (Some(DropReason::TcpRfc7323Paws), 100, 100, 100_000));
+    let _ = drain_pkts(&mut b, 110_000);
+
+    // PAWS-valid retransmitted bare <SYN> with TSval=150 updates ts_recent/ts_latest/ts_recent_at and retransmitted <SYN,ACK> echoes 150.
+    timestamp_input(&mut b, 150_000, irs, Seq(0), SYN, Some((150, 0)), b"");
+    assert_eq!((b.state, b.ts_recent, b.ts_latest, b.ts_recent_at), (State::SynReceived, 150, 150, 150_000));
+    let sa2 = tx(&mut b, 150_000);
+    assert_eq!((sa2.flags(), sa2.o.timestamps.unwrap().1), (SYN | ACK, 150));
+
+    // Part 2: Held Connection TIME-WAIT retransmitted <FIN,ACK> enforces RFC 5961 §5.2 ACK range and updates ts_recent/ts_recent_at.
+    let (mut c1, mut c2) = pair(cfg, 1000);
+    c1.shutdown().unwrap();
+    let _ = del_p(&mut c1, &mut c2, 50_000);
+    c2.shutdown().unwrap();
+    let _ = del_p(&mut c2, &mut c1, 60_000);
+    let _ = del_p(&mut c1, &mut c2, 70_000);
+    assert_eq!(c1.state, State::TimeWait);
+    let (base_ts, base_at, base_dl, rcv_nxt, snd_nxt, ack_min) = (
+        c1.ts_recent,
+        c1.ts_recent_at,
+        c1.time_wait_deadline.unwrap(),
+        c1.receive.next(),
+        c1.snd_nxt,
+        c1.ack_min_peek(),
+    );
+
+    // Out-of-range ACKs on retransmitted <FIN,ACK> drop with challenge ACK and leave TS/deadline unchanged.
+    timestamp_input(&mut c1, 80_000, s_add(rcv_nxt, u32::MAX), s_add(snd_nxt, 1), FIN | ACK, Some((base_ts.wrapping_add(90), 0)), b"");
+    assert_eq!(
+        (c1.dropped, c1.challenge_ack_pending, c1.ts_recent, c1.ts_latest, c1.ts_recent_at, c1.time_wait_deadline),
+        (Some(DropReason::TcpAckUnsentData), true, base_ts, base_ts, base_at, Some(base_dl))
+    );
+    let ch1 = tx(&mut c1, 80_000);
+    assert_eq!(ch1.o.timestamps.unwrap().1, base_ts);
+
+    timestamp_input(&mut c1, 81_000, s_add(rcv_nxt, u32::MAX), s_add(ack_min, u32::MAX), FIN | ACK, Some((base_ts.wrapping_add(91), 0)), b"");
+    assert_eq!(
+        (c1.dropped, c1.challenge_ack_pending, c1.ts_recent, c1.ts_latest, c1.ts_recent_at, c1.time_wait_deadline),
+        (Some(DropReason::TcpTooOldAck), true, base_ts, base_ts, base_at, Some(base_dl))
+    );
+    let ch2 = tx(&mut c1, 81_000);
+    assert_eq!(ch2.o.timestamps.unwrap().1, base_ts);
+
+    // Valid-ACK retransmitted <FIN,ACK> refreshes ts_recent, ts_latest, ts_recent_at, restarts TIME-WAIT deadline, and echoes updated TSecr.
+    let new_ts = base_ts.wrapping_add(50);
+    timestamp_input(&mut c1, 90_000, s_add(rcv_nxt, u32::MAX), snd_nxt, FIN | ACK, Some((new_ts, 0)), b"");
+    assert_eq!((c1.ts_recent, c1.ts_latest, c1.ts_recent_at), (new_ts, new_ts, 90_000));
+    assert!(c1.time_wait_deadline.unwrap() > base_dl);
+    let tw_ack = tx(&mut c1, 90_000);
+    assert_eq!(tw_ack.o.timestamps.unwrap().1, new_ts);
 }
 
 

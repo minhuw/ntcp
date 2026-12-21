@@ -1830,6 +1830,25 @@ impl Congestion {
         self.build_undo(flight, undo_start, undo_marker, from_rto, reserve_dsack, pre_rto_sacked)
     }
 
+    //= https://www.rfc-editor.org/rfc/rfc9438#section-4.9.2
+    //= reason=Saves all seven pre-reduction CUBIC and congestion variables (cwnd, ssthresh, and full Cubic snapshot containing cwnd_prior, W_max, K, t_epoch/elapsed, W_est) before ACK-detected fast-retransmit reduction.
+    //# When packet loss is detected via acknowledgments, a CUBIC
+    //# implementation MAY save the current value of the following variables
+    //# before the congestion window is reduced.
+
+    //= https://www.rfc-editor.org/rfc/rfc9438#section-4.9.2
+    //= reason=CongestionUndo captures prior_cwnd, prior_ssthresh, and cloned Cubic (cwnd_prior, w_max, k, elapsed/last_clock for t_epoch, w_est) before reduction.
+    //# undo_cwnd =      cwnd
+    //# undo_cwnd      = cwnd
+    //# prior       prior
+    //# undo_ssthresh =  ssthresh
+    //# undo_W    =      W
+    //# max         max
+    //# undo_K =         K
+    //# undo_t      =    t
+    //# epoch       epoch
+    //# undo_W    =      W
+    //# est         est
     fn build_undo(
         &self,
         flight: u32,
@@ -1915,6 +1934,12 @@ impl Congestion {
         );
     }
 
+    //= https://www.rfc-editor.org/rfc/rfc9438#section-4.9.2
+    //= reason=When post-recovery CUBIC CA growth has already raised cwnd >= undo.prior_cwnd (cwnd_prior) before late spurious fast-retransmit undo arrives, preserve current cwnd, ssthresh, and CUBIC state instead of regressing to stale pre-recovery values.
+    //# In rare cases, when the detection happens long after a spurious fast
+    //# retransmit event and the current _cwnd_ is already higher than
+    //# _cwnd_prior_, CUBIC SHOULD continue to use the current and the most
+    //# recent values of these variables.
     pub(crate) fn undo_congestion_in_place(
         &mut self,
         undo: &mut CongestionUndo,
@@ -1924,6 +1949,16 @@ impl Congestion {
         now: u64,
         allow_zero_floor_keep: bool,
     ) {
+        if self.cubic.is_some()
+            && !self.in_recovery()
+            && !undo.from_rto
+            && self.cwnd >= undo.prior_cwnd
+        {
+            self.ecn_prr = None;
+            self.clear_spurious_rto_recovery();
+            undo.cubic = None;
+            return;
+        }
         let iw = self.initial_window();
         let mut new_cwnd = flight_after
             .saturating_add(bytes_acked.min(iw))
@@ -1974,6 +2009,8 @@ impl Congestion {
     #[inline] pub(crate) fn is_cubic(&self) -> bool { self.cubic.is_some() }
     #[cfg(any(test, feature = "test-support"))]
     #[inline] pub(crate) fn cubic_w_max(&self) -> Option<u32> { self.cubic.as_ref().map(Cubic::w_max) }
+    #[cfg(test)]
+    #[inline] pub(crate) fn cubic_test_fields(&self) -> Option<(u32, u32, i64, u64, u64, bool)> { self.cubic.as_ref().map(Cubic::test_undo_fields) }
     #[inline] pub(crate) fn hystart_in_round_or_css(&self) -> bool { self.hystart.as_ref().is_some_and(HyStart::in_round_or_css) }
 
     pub(crate) fn fast_path_sync_hystart_single_round(&mut self, now: u64, srtt: Option<u64>, ack: Seq, rtt_ticks: u64) {
@@ -2142,7 +2179,12 @@ impl Congestion {
         self.cwnd = if self.mss < target_mss {
             ((u64::from(target) * u64::from(self.mss) / u64::from(target_mss)) as u32).max(self.mss)
         } else { target };
-        if self.cwnd != self.ssthresh { return false; }
+        if self.cwnd != self.ssthresh {
+            if self.cwnd < self.ssthresh && self.probe_response.is_none() {
+                self.congestion_avoidance = false;
+            }
+            return false;
+        }
         self.ecn_prr = Some((end, flight));
         true
     }
@@ -2931,6 +2973,11 @@ impl Congestion {
     //# of 1 SMSS.
     //= https://www.rfc-editor.org/rfc/rfc8511#section-3
     //# As permitted by RFC 8311, this document specifies a sender-side change to TCP where receipt of a packet with the ECN-Echo flag SHOULD trigger the TCP source to set the slow start threshold (ssthresh) to 0.8 times the FlightSize, with a lower bound of 2 * SMSS applied to the result (where SMSS stands for Sender Maximum Segment Size)). As in [RFC5681], the TCP sender also reduces the cwnd value to no more than the new ssthresh value.
+
+    //= https://www.rfc-editor.org/rfc/rfc9438#section-4.10
+    //= reason=When pure ECN drops cwnd strictly below the 2*SMSS ssthresh floor outside loss recovery, clear congestion_avoidance so subsequent clean ACKs employ standard slow start up to ssthresh.
+    //# When _cwnd_ is no more than _ssthresh_, CUBIC MUST employ a slow
+    //# start algorithm.
     pub(crate) fn on_ecn(&mut self, ack: Seq, flight: u32, highest_sent: Seq) -> bool {
         if self.probe_response.is_some_and(|r| !r.abe_override) {
             self.commit_probe_response();
@@ -2953,6 +3000,9 @@ impl Congestion {
             self.cwnd / 2
         };
         (self.cwnd, self.acknowledged, self.ecn_end) = (reduced.max(self.mss).min(self.ssthresh), 0, Some(highest_sent));
+        if !self.in_recovery() && self.cwnd < self.ssthresh {
+            self.congestion_avoidance = false;
+        }
         self.abe_ecn_pending = self.abe.then_some(AbePending { pre_cwnd, pre_basis: basis, pre_w_max });
         true
     }
@@ -2992,6 +3042,12 @@ impl Congestion {
     //# The parameter β__cubic_ SHOULD be set to 0.7, which is different from
     //# the multiplicative decrease factor used in [RFC5681] (and [RFC6675])
     //# during fast recovery.
+
+    //= https://www.rfc-editor.org/rfc/rfc9438#section-4.6
+    //= reason=Congestion::reduce_threshold / reduce_threshold_with_ecn immediately updates Cubic W_max/cwnd_prior and lowers ssthresh and cwnd upon dupACK, SACK/RACK loss, TLP repair, and ECN congestion events.
+    //# When a congestion event is detected by the mechanisms described in
+    //# Section 3.1, CUBIC updates _W_max_ and reduces _cwnd_ and _ssthresh_
+    //# immediately, as described below.
     fn reduce_threshold(&mut self, flight: u32) {
         self.reduce_threshold_with_ecn(flight, false);
     }
@@ -3158,7 +3214,20 @@ impl Congestion {
         self.reset_duplicate_acks();
     }
 
-    pub(crate) fn limit_loss_window(&mut self, window: u32) { self.cwnd = self.cwnd.min(window.max(1)); }
+    //= https://www.rfc-editor.org/rfc/rfc9438#section-4.10
+    //= reason=When SYN-CE or loss-window clamping lowers cwnd strictly below ssthresh outside recovery/PRR/probe, clear congestion_avoidance so subsequent clean ACKs run standard slow start up to ssthresh.
+    //# When _cwnd_ is no more than _ssthresh_, CUBIC MUST employ a slow
+    //# start algorithm.
+    pub(crate) fn limit_loss_window(&mut self, window: u32) {
+        self.cwnd = self.cwnd.min(window.max(1));
+        if !self.in_recovery()
+            && self.ecn_prr.is_none()
+            && self.probe_response.is_none()
+            && self.cwnd < self.ssthresh
+        {
+            self.congestion_avoidance = false;
+        }
+    }
     pub(crate) fn reset_duplicate_acks(&mut self) { self.duplicate_acks = 0; }
 
     //= https://www.rfc-editor.org/rfc/rfc6928#section-2

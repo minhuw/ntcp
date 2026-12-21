@@ -1,18 +1,78 @@
-# Agent-only annotation audit: official RFC quotes, whitespace reflow only.
+# Full operative RFC 7323 exceptions; exact 1:1 mirror of exception rows in duvet/rfc7323-inventory.json.
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc7323#section-1.4"
+reason = "Keyword definition only; not endpoint behavior. Generated extraction currently omits section 1.4, but full inventory records it."
+quote = '''
+The key words "MUST", "MUST NOT", "REQUIRED", "SHALL", "SHALL NOT", "SHOULD", "SHOULD NOT", "RECOMMENDED", "MAY", and "OPTIONAL" in this document are to be interpreted as described in [RFC2119].
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc7323#section-3.2"
+reason = "Optional asymmetric crossing-SYN late timestamp offer not selected. learn_syn requires local config and received SYN TS; SYN-ACK timestamp output is gated by that negotiated bool. Both-enabled simultaneous open is supported/tested, but no requirement to offer after asymmetric crossing SYN. Missing mandatory negotiated TS processing remains applicable."
+quote = '''
+In the case of crossing <SYN> segments where one <SYN> contains a TSopt and the other doesn't, both sides MAY send a TSopt in the <SYN,ACK> segment.
+'''
 
 [[exception]]
 target = "https://www.rfc-editor.org/rfc/rfc7323#section-4.1"
 reason = "Caller-contract scope: the embedding supplies monotonic, consistently scaled time in its real or simulated time domain, with sufficient precision. Instant and CallerTimebase state this precondition; caller_units_endpoint_isn_control_epoch_deadlines_and_guards tests unit conversion, backward-input rejection and timestamp half-range guards. Physical clock rate and precision belong to the provider; native and tun_echo use the characterized CLOCK_BOOTTIME provider, whose reported clock_getres is not a precision claim. Violating the contract leaves protocol timing guarantees unspecified while memory safety and resource bounds remain enforced."
 quote = '''
-Values of this
-clock MUST be at least approximately proportional to real time, in
-order to measure actual RTT.
+Values of this clock MUST be at least approximately proportional to real time, in order to measure actual RTT.
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc7323#section-5.2"
+reason = "Optional stricter TSecr-based reset acceptance is not selected. Reset acceptance uses RFC5961 sequence check; RST TS cannot modify timestamp connection state and is deliberately ignored. No mandate to add cryptographic or echo validation."
+quote = '''
+SEG.TSecr MAY be used to provide stricter <RST> acceptance checks.
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc7323#section-5.4"
+reason = "Approved fixed-tick SHOULD policy exception: default1ms and opt-in1us clocks preserve network-rate behavior without per-window pacing or synthetic ticks. A1byte/10us path can carry100000B/s instead of the1000B/s imposed by window/1ms pacing. Local Karn-safe RTT sampling preserves estimator cadence independently of TSecr. Separate <2^31-byte per-tick MUST credit remains enforced and tested; this exception does not waive it or physical clock evidence."
+quote = '''
+In fact, in order to be useful to the sender for round-trip timing, the clock SHOULD tick at least once per window's worth of data, and even with the window extension defined in Section 2.2, 2^31 bytes must be at least two windows.
 '''
 
 [[exception]]
 target = "https://www.rfc-editor.org/rfc/rfc7323#section-5.4"
 reason = "Caller-contract scope: the embedding guarantees consistently scaled time and the configured maximum segment lifetime for its network or simulation. CallerTimebase::valid bounds MSL to 255 seconds; TimestampGranularity produces a wrap period of 2^32 milliseconds or microseconds, both greater than that bound. caller_units_endpoint_isn_control_epoch_deadlines_and_guards tests independent caller/wire units and half-range guards. Actual packet lifetime and clock rate remain provider obligations; the implementation enforces the numeric relationship under those preconditions."
 quote = '''
-The recycling time of the timestamp clock MUST be greater than
-MSL seconds.
+The recycling time of the timestamp clock MUST be greater than MSL seconds.
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc7323#section-5.4"
+reason = "Approved timestamp frequency policy exception: default1ms is within the quoted chosen1ms..1s range; explicit opt-in1us is outside it, like Linux tcp_usec_ts at pinned22430ae5d90ab288b0ee2ad99ae941f4a666b694 include/net/tcp.h. No literal range compliance is claimed for microseconds. Independent2147s peer PAWS expiry remains; native monotonicity comes from the characterized CLOCK_BOOTTIME provider; physical rate/precision and actual network MSL are not measured or declared resolution gates, and other embedders' clocks remain caller obligations."
+quote = '''
+Based upon these considerations, we choose a timestamp clock frequency in the range 1 ms to 1 sec per tick.
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc7323#section-7"
+reason = "Conditional security guidance: no separate TCP-AO/IPsec/header-authentication mechanism is implemented by this endpoint; selected TCP checksum already covers options with the entire segment. Not a claim that checksum resists malicious rewriting and not a waiver for an embedding adding header authentication without option protection."
+quote = '''
+Mechanisms to protect the TCP header from modification should also protect the TCP options.
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc7323#section-7"
+reason = "Outside role: this crate is a TCP endpoint, not a forwarding middlebox or TCP option rewriter. Negotiation/ignoring endpoint obligations remain applicable."
+quote = '''
+Middleboxes must not remove or modify the Window Scale option from <SYN,ACK> segments.
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc7323#section-7"
+reason = "Outside role: not a stateful firewall performing transit window filtering. Endpoint negotiated-window semantics are audited separately."
+quote = '''
+These middle boxes must also support the Window Scale option and apply the scale factor when processing segments. If the window scale factor cannot be determined, it must not do window-based processing.
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc7323#section-7"
+reason = "Outside role: not a middlebox modifying transit segments; negotiated endpoint missing-option drops remain mandatory/applicable."
+quote = '''
+Middleboxes should not remove the Timestamps option.
 '''

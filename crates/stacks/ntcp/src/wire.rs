@@ -624,6 +624,19 @@ fn read_fast_options(bytes: &[u8], options: &mut Options) -> bool {
     true
 }
 
+//= https://www.rfc-editor.org/rfc/rfc7323#appendix-A
+//= reason=Non-SYN segments encode TSopt with two leading NOP bytes ([1, 1, 8, 10, TSval, TSecr]) so both 4-byte timestamp fields align to 32-bit word boundaries.
+//# The following layout is recommended for sending options on
+//# non-<SYN> segments to achieve maximum feasible alignment of 32-bit
+//# and 64-bit machines.
+//#
+//# +--------+--------+--------+--------+
+//# |   NOP  |  NOP   |  TSopt |   10   |
+//# +--------+--------+--------+--------+
+//# |          TSval timestamp          |
+//# +--------+--------+--------+--------+
+//# |          TSecr timestamp          |
+//# +--------+--------+--------+--------+
 pub(crate) fn write_options(options: &Options, out: &mut [u8; 40]) -> usize {
     let mut n = 0;
     if let Some(mss) = options.mss {
@@ -1890,6 +1903,21 @@ mod tests {
     //# for basic TCP interoperability.  These are the TCP Selective
     //# Acknowledgment (SACK) Option [22] [26], TCP Timestamp (TS) Option
     //# [47], and TCP Window Scale (WS) Option [47].
+
+    //= https://www.rfc-editor.org/rfc/rfc7323#appendix-A
+    //= type=test
+    //= reason=Asserts exact non-SYN aligned 12-byte wire encoding [1, 1, 8, 10, TSval(4), TSecr(4)] both standalone and ahead of SACK blocks, plus aligned parser round-trip.
+    //# The following layout is recommended for sending options on
+    //# non-<SYN> segments to achieve maximum feasible alignment of 32-bit
+    //# and 64-bit machines.
+    //#
+    //# +--------+--------+--------+--------+
+    //# |   NOP  |  NOP   |  TSopt |   10   |
+    //# +--------+--------+--------+--------+
+    //# |          TSval timestamp          |
+    //# +--------+--------+--------+--------+
+    //# |          TSecr timestamp          |
+    //# +--------+--------+--------+--------+
     #[test]
     fn write_options_aligned_ts_sack_bounds_and_carries_sack() {
         let cookie = FastOpenCookie::new(&[9, 8, 7, 6]).unwrap();

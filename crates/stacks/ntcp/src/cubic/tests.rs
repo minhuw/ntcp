@@ -95,7 +95,6 @@ fn cube_root_and_curve_reference_vectors() {
     assert!(c.window(0, 1000).abs_diff(7000 * WINDOW_SCALE) < WINDOW_SCALE / 100);
 }
 
-#[test]
 //= https://www.rfc-editor.org/rfc/rfc9438#section-4.1
 //= type=test
 //= reason=Exact byte-scaled Figure4 at alpha9/17, switch to one at prior cwnd, delayed versus one-byte ACKs and fractional accumulation.
@@ -168,6 +167,14 @@ fn cube_root_and_curve_reference_vectors() {
 //# the sender SHOULD set α__cubic_ to 1 to ensure that it can achieve
 //# the same congestion window increment rate as Reno, which uses AIMD(1,
 //# 0.5).
+
+//= https://www.rfc-editor.org/rfc/rfc9438#section-4.3
+//= type=test
+//= reason=Tests W_cubic(t) < W_est comparison on CA ACKs for both cwnd < W_max and cwnd >= W_max.
+//# When receiving a new ACK in congestion avoidance (where
+//# _cwnd_ could be greater than or less than _W_max_), CUBIC checks
+//# whether W_cubic(_t_) is less than _W_est_.
+#[test]
 fn reno_friendly_byte_counting_alpha_switch_and_fractional_growth() {
     let mut c = state(7000, 1000); c.acked = 1000;
     let exp = (7000 * u128::from(WINDOW_SCALE) + 1_000_000 * u128::from(WINDOW_SCALE) * 9 / (7000 * 17)) as u64;
@@ -319,7 +326,6 @@ fn lossless_epoch_starts_at_exit_ack_not_first_ca_ack() {
     c.grow(20_000, 1000); assert_eq!(c.elapsed, 100_000);
 }
 
-#[test]
 //= https://www.rfc-editor.org/rfc/rfc9438#section-4.1.2
 //= type=test
 //= reason=Concave, equality/convex and larger-cwnd convex vectors assert per-new-ACK increment and retained fraction; upper/interior/lower targets explicit. Lower clamp uses an isolated arithmetic state, not a reachable-state claim.
@@ -369,6 +375,26 @@ fn lossless_epoch_starts_at_exit_ack_not_first_ca_ack() {
 //#
 //# for each received new ACK, where _target_ is calculated as described
 //# in Section 4.2.
+
+//= https://www.rfc-editor.org/rfc/rfc9438#section-4.4
+//= type=test
+//= reason=Verifies exact concave per-new-ACK (target - cwnd)/cwnd increment and retained fractional accumulator at cwnd < W_max.
+//# In this region, _cwnd_ MUST be incremented
+//# by
+
+//= https://www.rfc-editor.org/rfc/rfc9438#section-4.5
+//= type=test
+//= reason=Verifies convex region entry and increment at both cwnd == W_max and cwnd > W_max outside the Reno-friendly region.
+//# When receiving a new ACK in congestion avoidance, if CUBIC is not in
+//# the Reno-friendly region and _cwnd_ is larger than or equal to
+//# _W_max_, then CUBIC is in the convex region.
+
+//= https://www.rfc-editor.org/rfc/rfc9438#section-4.5
+//= type=test
+//= reason=Verifies exact convex per-new-ACK (target - cwnd)/cwnd increment and retained fractional accumulator at cwnd >= W_max.
+//# In this region, _cwnd_ MUST be
+//# incremented by
+#[test]
 fn concave_convex_equality_and_target_bounds() {
     for (cwnd, elapsed, bound) in [(7000, 3_000_000, 1), (10_000, 3_000_000, 0), (12_000, 4_000_000, 0), (12_000, 5_000_000, 1), (12_000, 0, -1)] {
         let mut c = state(7000, 1000); (c.elapsed, c.rtt, c.w_est, c.acked) = (elapsed, 100_000, 0, 1);

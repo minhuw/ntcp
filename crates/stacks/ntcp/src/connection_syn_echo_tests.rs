@@ -14,6 +14,20 @@ fn active_payload(tfo: bool, gran: TimestampGranularity, offset: u32) -> Connect
 fn ts_val(raw: &[u8]) -> u32 { wire::parse(ip(tuple()), raw).unwrap().options.timestamps.unwrap().0 }
 fn syn_in(a: &mut Connection, now: Instant, ack: Seq, flags: u8, ts: Option<(u32, u32)>, d: &[u8]) { timestamp_input(a, now, Seq(900), ack, flags, ts, d); }
 
+//= https://www.rfc-editor.org/rfc/rfc7323#section-5.2
+//= type=test
+//= reason=Verifies SYN-SENT out-of-range nonzero TSecr rejection emits a reactive RST carrying TSopt when the triggering SYN-ACK carries TSopt.
+//# While still under discussion, to enable research into this area it is
+//# now RECOMMENDED that when generating an <RST>, if the segment causing
+//# the <RST> to be generated contains a Timestamps option, the <RST>
+//# should also contain a Timestamps option.
+
+//= https://www.rfc-editor.org/rfc/rfc7323#section-5.2
+//= type=test
+//= reason=Verifies SYN-SENT out-of-range nonzero TSecr reactive RST sets TSval=0 and TSecr=incoming SEG.TSval (Some((0, 600))).
+//# In the <RST> segment,
+//# SEG.TSecr SHOULD be set to SEG.TSval from the incoming segment and
+//# SEG.TSval SHOULD be set to zero.
 #[test]
 fn syn_echo_validation_wrap_reservation_and_compatibility() {
     use TimestampGranularity::{Microseconds as Us, Milliseconds as Ms};
@@ -25,7 +39,7 @@ fn syn_echo_validation_wrap_reservation_and_compatibility() {
             assert!(a.state() == State::SynSent && a.irs.is_none() && !a.timestamps && a.snd_una == a.iss && a.send.len() == slen && a.receive.readable() == 0
                 && !a.receive.eof() && a.rto_deadline == dl && a.sample == sample && !a.handshake_complete() && !a.events_pending() && a.fast_open_learned.is_none());
             let raw = packet(&mut a, 20_000); let rst = wire::parse(ip(tuple()), &raw).unwrap();
-            assert!(rst.header.flags == RST && rst.header.sequence == ack.0 && rst.options.timestamps.is_none() && a.rto_deadline == dl && a.syn_timestamp_range == Some((val, val)) && a.transmit(20_000, &mut [0; 1500]) == Ok(None));
+            assert!(rst.header.flags == RST && rst.header.sequence == ack.0 && rst.options.timestamps == Some((0, 600)) && a.rto_deadline == dl && a.syn_timestamp_range == Some((val, val)) && a.transmit(20_000, &mut [0; 1500]) == Ok(None));
             syn_in(&mut a, 21_000, ack, SYN | ACK, Some((601, val)), b"ok");
             assert_eq!((a.state(), a.handshake_complete(), a.receive.readable(), a.receive.next(), a.acknowledged), (State::Established, true, 2, Seq(903), if tfo { 7 } else { 0 }));
         }
