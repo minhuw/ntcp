@@ -531,6 +531,9 @@ fn encode_present(packet: &mut [u8], header: Header, protocol: u8, transport_len
     //# Diffserv field:  The IP header value for the Diffserv field is given
     //# by the user.  This includes the bits of the Diffserv Codepoint
     //# (DSCP).
+
+    //= https://www.rfc-editor.org/rfc/rfc3168#section-5
+    //# This uses an ECN field in the IP header with two bits, making four ECN codepoints, '00' to '11'. The ECN-Capable Transport (ECT) codepoints '10' and '01' are set by the data sender to indicate that the end-points of the transport protocol are ECN-capable; we call them ECT(0) and ECT(1) respectively.
     out[1] = (header.dscp << 2) | (header.ecn & 3);
     out[9] = protocol;
     out[12..16].copy_from_slice(&source.octets());

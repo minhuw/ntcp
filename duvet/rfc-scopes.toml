@@ -97,10 +97,10 @@ inventory = "duvet/rfc2883-inventory.json"
 [[rfc]]
 id = 3168
 document_status = "Standards Track"
-scope_kind = "extracted-requirements"
-scope = "Document keyword requirements plus manual supplements; no full operative audit"
+scope_kind = "full-operative"
+scope = "Full operative document: Explicit Congestion Notification (ECN) in IP and TCP — IPv4/IPv6 2-bit ECN field codepoints (Not-ECT/ECT(1)/ECT(0)/CE, Section 5), IP fragmentation DF and ECN reassembly rules preserving CE without Not-ECT downgrade (Section 5.3), TCP ECE/CWR header bits and zeroed reserved bits (Section 6.1), ECN-setup SYN/SYN-ACK handshake, non-ECN-setup SYN/SYN-ACK handling, plain-SYN timeout fallback, and TIME-WAIT/CLOSED state reset (Sections 6.1.1-6.1.1.2), TCP sender ECN congestion response, once-per-RTT window reduction, cwnd=1 RTO pause, and CWR signaling across all congestion-window reductions including RACK retransmission loss and idle fresh-transmit groups (Section 6.1.2), TCP receiver CE latching, ECE echoing, CWR clearing, and subsequent-CE re-arming (Section 6.1.3), Not-ECT pure ACKs, retransmissions, out-of-window CE ignore, and zero-window probes (Sections 6.1.4-6.1.6), spoofed-ECE/CWR valid-SEQ/ACK security gating (Section 18.2), and default Not-ECT codepoint (Section 21) across Sections 1-25. 60 explicit exceptions (RFC 2119 boilerplate, router/AQM marking/drop/checksum/penalty-box rules, IP/IPsec tunnel encapsulation/decapsulation/SAD/SPD/egress-auditing clauses, multicast duplication, protocol-specification-author and IANA-registry actors, unselected sender ECT(1) and SYN-retry-before-fallback MAYs, and the unobservable middlebox-overwritten Not-ECT->CE receive boundary) are recorded."
 extraction = "all"
-inventory = "duvet/rfc3168-additions.toml"
+inventory = "duvet/rfc3168-inventory.json"
 
 [[rfc]]
 id = 5961
@@ -433,10 +433,10 @@ inventory = "duvet/rfc3493-additions.toml"
 [[rfc]]
 id = 9768
 document_status = "Standards Track"
-scope_kind = "extracted-requirements"
-scope = "Document keyword requirements plus manual supplements; no full operative audit"
+scope_kind = "full-operative"
+scope = "Full operative document: More Accurate Explicit Congestion Notification (AccECN) Feedback in TCP — AE flag at bit offset 7, three-way handshake negotiation, Table 2 backward/forward compatibility, Classic ECN and Not-ECN fallbacks, simultaneous open, TIME-WAIT renegotiation, reserved-flag independence, retransmitted SYN fallback, and Section 3.1.5 mode persistence/implications (Section 3.1), receiver/sender packet and byte counters (r.cep/r.ceb/r.e0b/r.e1b = 5/0/1/1 and s.*), 3-bit ACE field wire encoding/decoding, Table 3/4 3rd-leg ACK handshake feedback and Note 1 zeroing, IP-ECN mangling and post-3WHS ACE zeroing rules, delayed-ACK change/increment triggers (n=2 unacked / n=3 pure-ACK ACK-of-ACKs without SACK), and sender conservative ACE wrap decoding (Sections 3.2-3.2.2.5.2), AccECN TCP Option Kinds 172/174 (Order 0/1), Table 5 lengths 2/5/8/11, 24-bit modular byte-counter encoding/decoding and SYN-data exclusion, handshake option emission/omission, path-traversal fallback, option-absence mode and late-option recovery, initial EE0B/EE1B zeroing detection without specific-init assumptions, ACE/Option reconciliation, SACK 2-block precedence floor, insufficient-space omission, and continual repetition (Sections 3.2.3-3.2.3.3), TSO/GSO/GRO offload ACE preservation (Section 3.3.4), RFC 3168 updates including s.cep congestion response without classic CWR, single-RTT drop+ECN epoch, RFC 9293/5961 acceptability gating, and Not-ECT control/retransmission transmission with RX feedback (Section 4), and IANA bit 7 AE / Kinds 172/174 assignments (Sections 1-9 and Appendices A-B). 17 explicit exceptions (unselected alternative SYN/SYN-ACK/first-data fallback strategies, cross-connection blackhole caching, optional (0,0,0) SYN/ACK reply, single-ACK LRO/GRO receive policy, ECN++ pure-ACK specification rule, declined conservative-wrap undo neutralization, optional option re-probing/ACK-loss heuristics, minimal-field truncation policy, and middlebox non-modification actor) are recorded."
 extraction = "all"
-inventory = "duvet/rfc9768-additions.toml"
+inventory = "duvet/rfc9768-inventory.json"
 
 [[rfc]]
 id = 6437

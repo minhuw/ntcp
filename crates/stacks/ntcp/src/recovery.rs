@@ -2978,6 +2978,12 @@ impl Congestion {
     //= reason=When pure ECN drops cwnd strictly below the 2*SMSS ssthresh floor outside loss recovery, clear congestion_avoidance so subsequent clean ACKs employ standard slow start up to ssthresh.
     //# When _cwnd_ is no more than _ssthresh_, CUBIC MUST employ a slow
     //# start algorithm.
+
+    //= https://www.rfc-editor.org/rfc/rfc3168#section-6.1.2
+    //# The indication of congestion should be treated just as a congestion loss in non-ECN-Capable TCP.
+
+    //= https://www.rfc-editor.org/rfc/rfc9768#section-4
+    //# * The whole of Section 6.1.3 (The TCP Receiver) of [RFC3168] is updated by Section 3.2 of the present specification, with the exception of the last paragraph (about congestion response to drop and ECN in the same round trip), which still stands.
     pub(crate) fn on_ecn(&mut self, ack: Seq, flight: u32, highest_sent: Seq) -> bool {
         if self.probe_response.is_some_and(|r| !r.abe_override) {
             self.commit_probe_response();
@@ -4029,17 +4035,22 @@ mod tests {
         assert_eq!((c.fast_recovery, c.sack_recovery, c.cwnd()), (true, false, 7_000));
     }
 
-    #[test]
     //= https://www.rfc-editor.org/rfc/rfc5681#section-3.1
     //= type=test
     //= reason=on_timeout halves supplied FlightSize with two-MSS floor on first timeout; repeated same-segment timeout keeps threshold. Helper asserts 10000 flight -> 5000 threshold, repeat at flight=2000 -> unchanged 5000; minimum floor separately asserted by sack_timeout_boundary_and_cancel_preserve_epoch. ECN sharing is a separate RFC3168 policy.
     //# When a TCP sender detects segment loss using the retransmission timer and the given
     //# segment has not yet been resent by way of the retransmission timer, the value of
     //# ssthresh MUST be set to no more than the value given in equation (4):
+
     //= https://www.rfc-editor.org/rfc/rfc5681#section-3.1
     //= type=test
     //= reason=Threshold helper uses actual eligible flight /2 with two-MSS minimum; timeout vectors assert 10000->5000 and SACK boundary vectors assert floor. Limited Transmit exclusion is caller-owned and separately evidenced.
     //# ssthresh = max (FlightSize / 2, 2*SMSS) (4)
+
+    //= https://www.rfc-editor.org/rfc/rfc9768#section-4
+    //= type=test
+    //# * The whole of Section 6.1.3 (The TCP Receiver) of [RFC3168] is updated by Section 3.2 of the present specification, with the exception of the last paragraph (about congestion response to drop and ECN in the same round trip), which still stands.
+    #[test]
     fn sack_timeout_boundary_and_cancel_preserve_epoch() {
         for end in [Seq(10_000), Seq(0), Seq(u32::MAX)] {
             let mut c = cg(1_000, RecoveryAlgorithm::default());
@@ -4501,7 +4512,6 @@ mod tests {
         }
     }
 
-    #[test]
     //= https://www.rfc-editor.org/rfc/rfc3168#section-5
     //= type=test
     //= reason=TCP sender reduction only: helper asserts cwnd/threshold reduction, mixed loss/ECN epoch and no duplicate response; connection asserts repeated ECE and no ECN-driven retransmission. Generic non-TCP transports are not provided.
@@ -4509,24 +4519,33 @@ mod tests {
     //# the congestion control algorithms followed at the end-systems MUST be
     //# essentially the same as the congestion control response to a *single*
     //# dropped packet.
+
     //= https://www.rfc-editor.org/rfc/rfc3168#section-6.1.2
     //= type=test
     //= reason=Negotiated non-SACK Reno/NewReno: ecn_duplicate_and_advancing_ack_growth_boundaries asserts entry/later duplicate-ECE suppression and advancing/non-ECE contrasts; ecn_duplicate_entry_below_threshold_and_covering_ack_exit traces successive reductions to cwnd<ssthresh, capped ECE entry and covering-ECE exit, normal non-ECE exit and preserved wire retransmission. No general inherited recovery-compliance claim.
     //# The sending
     //# TCP SHOULD NOT increase the congestion window in response to the
     //# receipt of an ECN-Echo ACK packet.
+
     //= https://www.rfc-editor.org/rfc/rfc3168#section-6.1.2
     //= type=test
     //= reason=Reno/NewReno helper epoch/threshold assertions plus connection emitted-retransmission-versus-pending-loss RTO assertions. No router congestion-detection claim.
     //# TCP should not react to congestion indications more than once every window of data (or more loosely, more than once every round-trip time). That is, the TCP sender's congestion window should be reduced only once in response to a series of dropped and/or CE packets from a single window of data. In addition, the TCP source should not decrease the slow-start threshold, ssthresh, if it has been decreased within the last round trip time. However, if any retransmitted packets are dropped, then this is interpreted by the source TCP as a new instance of congestion.
+
     //= https://www.rfc-editor.org/rfc/rfc3168#section-5
     //= type=test
     //= reason=Original-flight reduction epoch assertions combine ECN and actual loss; retransmission loss remains a new event, as refined in section 6.1.2.
     //# An additional goal is that the end-systems should react to congestion at most once per window of data (i.e., at most once per round-trip time), to avoid reacting multiple times to multiple indications of congestion within a round-trip time.
+
     //= https://www.rfc-editor.org/rfc/rfc3168#section-6.1.2
     //= type=test
     //= reason=Congestion helper asserts cwnd/threshold values after eligible ECN and mixed-loss epochs; one-MSS timer rate reduction is separately audited.
     //# That is, the TCP source halves the congestion window "cwnd" and reduces the slow start threshold "ssthresh".
+
+    //= https://www.rfc-editor.org/rfc/rfc3168#section-6.1.2
+    //= type=test
+    //# The indication of congestion should be treated just as a congestion loss in non-ECN-Capable TCP.
+    #[test]
     fn ecn_loss_recovery_shares_reduction_but_not_retransmission() {
         for alg in [RecoveryAlgorithm::Reno, RecoveryAlgorithm::NewReno] {
             for base in [Seq(0), Seq(u32::MAX - 3_999)] {

@@ -1137,6 +1137,9 @@ const RX_OOO_HAS_FIN: u8 = 1 << 0;
 const RX_OOO_HAS_MIN: u8 = 1 << 1;
 const RX_RESERVED_ACK_ACTIVE: u8 = 1 << 2;
 const RX_RESERVED_ACK_RESTORED: u8 = 1 << 3;
+const RX_SYNACK_TIMEOUTS_SHIFT: u8 = 4;
+const RX_SYNACK_TIMEOUTS_MASK: u8 = 0b11 << RX_SYNACK_TIMEOUTS_SHIFT;
+const RX_ACCECN_PREV_RX_CE: u8 = 1 << 6;
 
 pub(crate) struct ConnectionCold {
     repair_undo: Option<ReservationUndo>,
@@ -1497,6 +1500,42 @@ impl ConnectionCold {
         } else {
             self.rx_ooo_flags &= !RX_OOO_HAS_MIN;
         }
+    }
+
+    #[inline]
+    fn synack_timeouts(&self) -> u8 {
+        (self.rx_ooo_flags & RX_SYNACK_TIMEOUTS_MASK) >> RX_SYNACK_TIMEOUTS_SHIFT
+    }
+
+    #[inline]
+    fn inc_synack_timeouts(&mut self) {
+        let next = self.synack_timeouts().saturating_add(1).min(3);
+        self.rx_ooo_flags =
+            (self.rx_ooo_flags & !RX_SYNACK_TIMEOUTS_MASK) | (next << RX_SYNACK_TIMEOUTS_SHIFT);
+    }
+
+    #[inline]
+    fn clear_synack_timeouts(&mut self) {
+        self.rx_ooo_flags &= !RX_SYNACK_TIMEOUTS_MASK;
+    }
+
+    #[inline]
+    fn accecn_prev_rx_ce(&self) -> bool {
+        self.rx_ooo_flags & RX_ACCECN_PREV_RX_CE != 0
+    }
+
+    #[inline]
+    fn set_accecn_prev_rx_ce(&mut self, value: bool) {
+        if value {
+            self.rx_ooo_flags |= RX_ACCECN_PREV_RX_CE;
+        } else {
+            self.rx_ooo_flags &= !RX_ACCECN_PREV_RX_CE;
+        }
+    }
+
+    #[inline]
+    fn clear_accecn_rx_flags(&mut self) {
+        self.rx_ooo_flags &= !(RX_SYNACK_TIMEOUTS_MASK | RX_ACCECN_PREV_RX_CE);
     }
 
     fn retire_acknowledged_tlp(&mut self, snd_una: Seq, tx_crossed: bool) {
@@ -3229,6 +3268,7 @@ impl Connection {
         self.state = State::Closed;
         self.accecn = false;
         self.cold.accecn = AccEcnState::default();
+        self.cold.clear_accecn_rx_flags();
         self.cold.pacing_deadline = None;
         self.cold.pacer = Pacer::default();
         self.cold.time_wait_deadline = None;
@@ -3934,6 +3974,7 @@ impl Connection {
         }
         if new_response {
             self.congestion.retransmission_lost(self.data_flight());
+            self.ecn_cwr_pending |= self.classic_ecn_feedback();
         }
         let further_loss = self.rack.pipe() < old_pipe;
         if let Some((start, _)) = self.rack.lowest_lost(self.mss as u32) {
@@ -5010,7 +5051,12 @@ impl Connection {
                 && self.cold.reserved_ledger.is_none()
         );
         if plan.idle_before_send {
-            self.congestion.restart_after_idle(self.restart_window());
+            let restart_window = self.restart_window();
+            let idle_reduction = self.congestion.cwnd() > restart_window;
+            self.congestion.restart_after_idle(restart_window);
+            if idle_reduction {
+                self.ecn_cwr_pending |= self.classic_ecn_feedback();
+            }
             if self.slow_path {
                 self.expire_congestion_undo(self.snd_una, now, false, true);
             }
@@ -6674,13 +6720,6 @@ impl Connection {
     //# The TCP Client
     //# MUST NOT enter AccECN mode (or any feedback mode) before it has
     //# received the first SYN/ACK.
-    //= https://www.rfc-editor.org/rfc/rfc9768#section-3.1.1
-    //# It is RECOMMENDED that the AccECN protocol be implemented alongside
-    //# Selective Acknowledgement (SACK) [RFC2018].
-    //= https://www.rfc-editor.org/rfc/rfc9768#section-3.1.1
-    //# If SACK is implemented
-    //# with AccECN, Duplicate Selective Acknowledgement (D-SACK) [RFC2883]
-    //# MUST also be implemented.
     //= https://www.rfc-editor.org/rfc/rfc9768#section-3.1.2
     //# Therefore,
     //# as soon as an AccECN-capable TCP Client (A) receives the SYN/ACK
@@ -6908,6 +6947,8 @@ impl Connection {
                         }
                         st.count_rx_bytes(synack_ip_ecn, segment.payload.len());
                         if let Some(opt) = segment.options.accecn {
+                            //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.2.3
+                            //# If the TCP Client has successfully negotiated AccECN but does not receive an AccECN Option on the SYN/ACK (e.g., because is has been stripped by a middlebox or not sent by the Server), the Client switches into a mode that assumes that the AccECN Option is not available for this half-connection.
                             let _ = st.on_handshake_option(opt, false);
                         }
                         if self.cold.syn_payload_sent != 0 {
@@ -6985,6 +7026,8 @@ impl Connection {
                     st.set_hs_seen_accecn(seen_accecn);
                     st.set_syn_sent_ip_ecn(syn_sent_ip_ecn);
                     st.phase = AccEcnPhase::ServerSynRcvd;
+                    //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.1
+                    //# Note that, as specified in Section 3.2, any data on the SYN (SYN=1, ACK=0) is not included in any of the byte counters held locally for each ECN marking nor in an AccECN Option on the wire.
                     st.set_peer_hs_ip_ecn(syn_ip_ecn);
                     st.set_send_ect(!self.ecn_sent_plain);
                     // RFC 9768 §3.2.1: CE on SYN MUST NOT increment r_cep (stays 5),
@@ -7072,18 +7115,18 @@ impl Connection {
 
     #[inline]
     fn classic_ecn_feedback(&self) -> bool {
-        !self.accecn && self.ecn_sent_setup && self.ecn_peer_setup && !self.ecn_peer_plain
+        !self.accecn && self.ecn_sent_setup && self.ecn_peer_setup
     }
 
     fn ecn_feedback(&self) -> bool {
-        self.accecn || (self.ecn_sent_setup && self.ecn_peer_setup && !self.ecn_peer_plain)
+        self.accecn || (self.ecn_sent_setup && self.ecn_peer_setup)
     }
 
     fn ecn_send(&self) -> bool {
         if self.accecn {
             self.cold.accecn.send_ect()
         } else {
-            self.classic_ecn_feedback() && !self.ecn_sent_plain
+            self.classic_ecn_feedback() && !self.ecn_sent_plain && !self.ecn_peer_plain
         }
     }
 
@@ -7619,6 +7662,7 @@ impl Connection {
         self.ecn_cwr_pending = false;
         self.accecn = false;
         self.cold.accecn = AccEcnState::default();
+        self.cold.clear_accecn_rx_flags();
         self.ecn_pause = None;
         self.cold.ecn_backoff = None;
         self.ecn_sent_setup = false;
@@ -10798,6 +10842,8 @@ impl Connection {
                     // RFC 9768 §3.2.2.2 / §3.2.2.3 & RFC 3168 §6.1.1: SYN-ACK reported CE on
                     // the client's SYN -> trigger initial congestion response (1 SMSS IW) even
                     // if mangling also disabled ECT sending, while keeping s.cep = 5.
+                    //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.2.2
+                    //# Nonetheless, the TCP Client still triggers the congestion control actions necessary to respond to the CE feedback.
                     self.cold.accecn.set_syn_ce_pending(false);
                     self.cold.accecn.set_syn_ce_responded(true);
                     let basis = self.congestion.cwnd();
@@ -10811,6 +10857,7 @@ impl Connection {
                 self.state = State::SynReceived;
                 self.syn_pending = true;
                 self.sample = None;
+                self.cold.clear_synack_timeouts();
             }
             self.arm_work();
             return Ok(());
@@ -10986,6 +11033,8 @@ impl Connection {
             return Ok(());
         }
 
+        //= https://www.rfc-editor.org/rfc/rfc3168#section-6.1.1.1
+        //# We note that in this case, following the procedures above, neither Host A nor Host B may set the ECT bit on data packets.
         if self.handshake_pending()
             && self.cold.irs == Some(seq)
             && h.flags & (SYN | ACK | RST) == SYN
@@ -11447,6 +11496,9 @@ impl Connection {
         //# All incoming segments
         //# whose ACK value doesn't satisfy the above condition MUST be
         //# discarded and an ACK sent back.
+
+        //= https://www.rfc-editor.org/rfc/rfc9768#section-4
+        //# is updated by more stringent acceptability tests for any packet (not just data packets) in the present specification. Specifically, in the normative specification of AccECN (Section 3), only 'Acceptable' packets contribute to the ECN counters at the AccECN receiver and Section 1.3 defines an Acceptable packet as one that passes acceptability tests equivalent in strength to those in both [RFC9293] and [RFC5961].
         if !self.snd_nxt.at_or_after(ack) || !ack.at_or_after(oldest_ack) {
             if self.handshake_pending() {
                 self.immediate_ack();
@@ -11560,14 +11612,25 @@ impl Connection {
                         fb.flight_after == 0,
                     );
                 } else if !self.cold.accecn.s_cep_disabled() {
-                    if let Some(opt) = segment.options.accecn
-                        && (opt.ee0b() == Some(0) || opt.ee1b() == Some(0))
-                    {
-                        self.cold.accecn.set_rx_opt_disabled(true);
-                        self.cold.accecn.set_tx_opt_disabled(true);
-                    }
-                    let fb = self.accecn_feedback_input(segment, true);
+                    let mut fb = self.accecn_feedback_input(segment, true);
+                    let has_early_tx = fb.newly_acked_ect_bytes > 0
+                        || self.data_flight() != 0
+                        || self.cold.accecn.tfo_early_tx_segs() > 0;
+                    let init_hs_opt = if !has_early_tx {
+                        fb.option.take()
+                    } else {
+                        if let Some(opt) = segment.options.accecn
+                            && (opt.ee0b() == Some(0) || opt.ee1b() == Some(0))
+                        {
+                            self.cold.accecn.set_rx_opt_disabled(true);
+                            self.cold.accecn.set_tx_opt_disabled(true);
+                        }
+                        None
+                    };
                     let out = self.cold.accecn.on_established_ack(&fb);
+                    if let Some(opt) = init_hs_opt {
+                        let _ = self.cold.accecn.on_handshake_option(opt, false);
+                    }
                     self.cold.accecn.prune_acked_ranges(
                         ack,
                         fb.rto_overflow_consumed,
@@ -11594,6 +11657,8 @@ impl Connection {
             );
             self.update_no_iss_check();
             self.establish(pool);
+            //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.2.2
+            //# The TCP Server then triggers the congestion control actions necessary to respond to the CE feedback.
             if accecn_synack_ce && self.data_flight() == 0 {
                 // SYN-ACK was CE-marked (no data in flight yet): apply congestion response
                 // (honoring RFC 8511 ABE if enabled).
@@ -11698,6 +11763,8 @@ impl Connection {
             self.cold
                 .accecn
                 .on_rx_acceptable(traffic_class, counted_bytes, rx_segments);
+        let prev_ce = self.cold.accecn_prev_rx_ce();
+        self.cold.set_accecn_prev_rx_ce(ce_pkts != 0);
         let has_data_or_fin = payload_len != 0 || flags & FIN != 0;
         if has_data_or_fin {
             self.cold.accecn.set_suppress_sack_once(false);
@@ -11712,16 +11779,19 @@ impl Connection {
                 .saturating_add(ce_pkts.min(u64::from(u8::MAX)) as u8);
             let has_unacked_data = self.unacked_segments != 0 || has_data_or_fin;
             let threshold = if has_unacked_data { 2u8 } else { 3u8 };
+            let change_triggered = payload_len != 0 && !prev_ce;
             if !has_unacked_data
                 && !self.ack_pending
-                && !self.receive.has_sack_blocks()
                 && self.cold.accecn.ce_since_ack >= threshold
             {
-                // RFC 9768 §3.2.2.5.1: ACKs of ACKs (when no unacked/OOO data is present)
+                // RFC 9768 §3.2.2.5.1: ACKs of ACKs (when no unacked data is present)
                 // MUST NOT contain any SACK blocks.
                 self.cold.accecn.set_suppress_sack_once(true);
                 self.immediate_ack();
-            } else if has_data_or_fin || self.cold.accecn.ce_since_ack >= threshold {
+            } else if change_triggered
+                || flags & FIN != 0
+                || self.cold.accecn.ce_since_ack >= threshold
+            {
                 self.immediate_ack();
             }
         }
@@ -12207,14 +12277,25 @@ impl Connection {
                     }
                     synack_ce
                 } else if !self.cold.accecn.s_cep_disabled() {
-                    if let Some(opt) = segment.options.accecn
-                        && (opt.ee0b() == Some(0) || opt.ee1b() == Some(0))
-                    {
-                        self.cold.accecn.set_rx_opt_disabled(true);
-                        self.cold.accecn.set_tx_opt_disabled(true);
-                    }
-                    let fb = self.accecn_feedback_input(segment, true);
+                    let mut fb = self.accecn_feedback_input(segment, true);
+                    let has_early_tx = fb.newly_acked_ect_bytes > 0
+                        || self.data_flight() != 0
+                        || self.cold.accecn.tfo_early_tx_segs() > 0;
+                    let init_hs_opt = if !has_early_tx {
+                        fb.option.take()
+                    } else {
+                        if let Some(opt) = segment.options.accecn
+                            && (opt.ee0b() == Some(0) || opt.ee1b() == Some(0))
+                        {
+                            self.cold.accecn.set_rx_opt_disabled(true);
+                            self.cold.accecn.set_tx_opt_disabled(true);
+                        }
+                        None
+                    };
                     let out = self.cold.accecn.on_established_ack(&fb);
+                    if let Some(opt) = init_hs_opt {
+                        let _ = self.cold.accecn.on_handshake_option(opt, false);
+                    }
                     if fb.advancing_ack {
                         self.cold.accecn.prune_acked_ranges(
                             ack,
@@ -12241,10 +12322,14 @@ impl Connection {
                 false
             }
         } else {
+            //= https://www.rfc-editor.org/rfc/rfc3168#section-18.2
+            //# However, to be accepted by the data sender, such a spoofed acknowledgement packet would have to have the correct 32- bit sequence number as well as a valid acknowledgement number.
             let classic_ece = self.classic_ecn_feedback()
                 && !IN_ORDER
                 && h.flags & ECE != 0
                 && ack.at_or_after(self.snd_una);
+            //= https://www.rfc-editor.org/rfc/rfc3168#section-18.2
+            //# Packets with a spoofed IP source address of the TCP data sender could include the CWR bit set. Again, to be accepted, such a packet would have to have a valid sequence number.
             if (!IN_ORDER || traffic_class & 3 == 3) && self.classic_ecn_feedback() {
                 if !IN_ORDER
                     && h.flags & CWR != 0
@@ -12258,6 +12343,12 @@ impl Connection {
                 //# Therefore, if
                 //# a window probe arrives with the CE codepoint set, then the receiver
                 //# SHOULD respond to the ECN indications.
+
+                //= https://www.rfc-editor.org/rfc/rfc3168#section-5
+                //# The not-ECT codepoint '00' indicates a packet that is not using ECN. The CE codepoint '11' is set by a router to indicate congestion to the end nodes.
+
+                //= https://www.rfc-editor.org/rfc/rfc3168#section-6.1.3
+                //# If another CE packet is received by the data receiver, the receiver would once again send ACK packets with the ECN-Echo flag set.
                 if traffic_class & 3 == 3 && !segment.payload.is_empty() {
                     self.ecn_echo = true;
                     let end = seq.wrapping_add(if window == 0 {
@@ -12327,6 +12418,14 @@ impl Connection {
         let mut newly_sacked = 0u32;
         let mut is_dsack = false;
         let mut ack_sacks = AccEcnSeqRanges::<4>::default();
+        //= https://www.rfc-editor.org/rfc/rfc9768#section-3.1.1
+        //# It is RECOMMENDED that the AccECN protocol be implemented alongside
+        //# Selective Acknowledgement (SACK) [RFC2018].
+
+        //= https://www.rfc-editor.org/rfc/rfc9768#section-3.1.1
+        //# If SACK is implemented
+        //# with AccECN, Duplicate Selective Acknowledgement (D-SACK) [RFC2883]
+        //# MUST also be implemented.
         if include_sack && self.sack_receive && segment.carries_sack() {
             let blocks = &segment.options.sack_blocks;
             let sack_live_ack = if ack.after(self.snd_una) { ack } else { self.snd_una };
@@ -13324,6 +13423,17 @@ impl Connection {
             self.cold.ecn_backoff = None;
         }
         let ecn_flight = self.data_flight().saturating_sub(self.limited_sent);
+        //= https://www.rfc-editor.org/rfc/rfc9768#section-3.1.5
+        //# - is obliged to respond appropriately to AccECN feedback that indicates there were ECN marks on packets it had previously sent, where 'appropriately' is defined in Section 6.1 of [RFC3168] and updated by Sections 2.1 and 4.1 of [RFC8311];
+
+        //= https://www.rfc-editor.org/rfc/rfc9768#section-3.1.5
+        //# - is still obliged to respond appropriately to congestion feedback, even when it is solely sending non-ECN-capable packets (for rationale, some examples and some exceptions see Sections 3.2.2.3 and 3.2.2.4);
+
+        //= https://www.rfc-editor.org/rfc/rfc9768#section-3.1.5
+        //# - is still obliged to respond appropriately to congestion feedback, even if it has sent or received a SYN or SYN/ACK packet with (AE,CWR,ECE) = (0,0,0) during the handshake;
+
+        //= https://www.rfc-editor.org/rfc/rfc9768#section-4
+        //# * In Section 6.1.2 (The TCP Sender) of [RFC3168], all mentions of a congestion response to an ECN-Echo (ECE) ACK packet are updated by Section 3.2 of the present specification to mean an increment to the sender's count of CE-marked packets, s.cep. And the requirements to set the CWR flag no longer apply, as specified in Section 3.1.5 of the present specification.
         let ecn_reduced = ece
             && self.flight() != 0
             && self.congestion.on_ecn(ack, ecn_flight, self.snd_nxt);
@@ -15964,6 +16074,9 @@ impl Connection {
     //#
     //# If FlightSize is not zero:
     //# Rearm RTO timer to fire at timeout = now + RTO
+
+    //= https://www.rfc-editor.org/rfc/rfc3168#section-6.1.2
+    //# After the source TCP reduces its congestion window in response to a CE packet, incoming acknowledgments that continue to arrive can "clock out" outgoing packets as allowed by the reduced congestion window.
     #[cfg(test)]
     pub(crate) fn transmit(
         &mut self,
@@ -16566,8 +16679,15 @@ impl Connection {
         }
         let idle_before_send =
             self.flight() == 0 && now.saturating_sub(self.last_sent) >= self.rto();
+        let restart_window = self.restart_window();
+        let idle_reduction = idle_before_send && self.congestion.cwnd() > restart_window;
+        let need_cwr = !self.accecn
+            && (self.ecn_cwr_pending || (idle_reduction && self.classic_ecn_feedback()));
+        if need_cwr && !limits.allow_cwr {
+            return Ok(FreshGroupPlanOutcome::Unavailable);
+        }
         let cwnd = if idle_before_send {
-            self.congestion.cwnd().min(self.restart_window())
+            self.congestion.cwnd().min(restart_window)
         } else {
             self.congestion.cwnd()
         };
@@ -16637,7 +16757,7 @@ impl Connection {
             if ace & 0b001 != 0 { flags |= ECE; }
         } else {
             if self.ecn_echo { flags |= ECE; }
-            if self.ecn_cwr_pending { flags |= CWR; }
+            if need_cwr { flags |= CWR; }
         }
         let ecn = if self.ecn_send() { 2 } else { 0 };
         let window = if self.ack_nomem { 0 } else { self.advertised_window(false) };
@@ -17335,53 +17455,6 @@ impl Connection {
             options.fast_open = Some(cookie);
             option_len = (option_len + cookie.as_bytes().len() + 2 + 3) & !3;
         }
-        let mut sack_option_len = 0;
-        let mut sack_first = None;
-        let mut sack_limited = false;
-        if !STREAM
-            && reset.is_none()
-            && !syn
-            && self.synchronized()
-            && !accecn_third_ack
-            && self.sack_send
-            && !self.sack_omit
-            && !(self.accecn && self.cold.accecn.suppress_sack_once())
-            && self.receive.has_sack_blocks()
-        {
-            let control_payload = usize::from(
-                probe || keepalive && self.cold.keepalive.is_some_and(|k| k.send_garbage),
-            );
-            let sack_cap = self.path_payload_limit().min(output_limit);
-            let available = (40 - option_len)
-                .min(sack_cap.saturating_sub(20 + option_len + control_payload))
-                .min(if challenge || empty_ack || (self.ack_pending && !self.cold.sack_data_turn) {
-                    40
-                } else {
-                    self.mss
-                        .min(sack_cap.saturating_sub(20 + option_len))
-                        .saturating_sub(1)
-                });
-            let full_available = (40 - option_len)
-                .min(self.path_payload_limit().saturating_sub(20 + option_len));
-            let max_blocks = available.saturating_sub(4) / 8;
-            let blocks = self.receive.sack_blocks(max_blocks);
-            let n = blocks.iter().flatten().count();
-            let full_max_blocks = full_available.saturating_sub(4) / 8;
-            sack_limited = max_blocks != full_max_blocks
-                && self
-                    .receive
-                    .sack_blocks(full_max_blocks)
-                    .iter()
-                    .flatten()
-                    .count()
-                    > n;
-            if n != 0 {
-                sack_first = blocks[0];
-                options.sack_blocks = blocks;
-                sack_option_len = 4 + n * 8;
-                option_len += sack_option_len;
-            }
-        }
         let repair_mss = self
             .cold
             .pmtud
@@ -17391,14 +17464,53 @@ impl Connection {
                 self.mss.min(
                     p.info
                         .search_low
-                        .saturating_sub(
-                            u32::from(self.ip_header_len)
-                                + 20
-                                + (option_len - sack_option_len) as u32,
-                        )
+                        .saturating_sub(u32::from(self.ip_header_len) + 20 + option_len as u32)
                         .max(1) as usize,
                 )
             });
+        let want_sack = !STREAM
+            && reset.is_none()
+            && !syn
+            && self.synchronized()
+            && !accecn_third_ack
+            && self.sack_send
+            && !self.sack_omit
+            && !(self.accecn && self.cold.accecn.suppress_sack_once())
+            && self.receive.has_sack_blocks();
+        let control_payload = usize::from(
+            probe || keepalive && self.cold.keepalive.is_some_and(|k| k.send_garbage),
+        );
+        let opt_cap = self.path_payload_limit().min(output_limit);
+        let pure_sack_budget =
+            challenge || empty_ack || (self.ack_pending && !self.cold.sack_data_turn);
+        // RFC 9768 §3.2.3.3: guarantee SACK precedence for up to 2 SACK blocks (20B padded)
+        // ahead of AccECN Options, while prioritizing pending AccECN Options over 3rd/4th SACK
+        // blocks so congestion control feedback is not starved when space permits both.
+        let floor_sack_len = if want_sack && self.accecn && !self.cold.accecn.tx_opt_disabled() {
+            let pre_available = (40 - option_len)
+                .min(opt_cap.saturating_sub(20 + option_len + control_payload))
+                .min(if pure_sack_budget {
+                    40
+                } else {
+                    self.mss
+                        .min(opt_cap.saturating_sub(20 + option_len))
+                        .saturating_sub(1)
+                });
+            let pre_max_blocks = pre_available.saturating_sub(4) / 8;
+            let floor_blocks = self
+                .receive
+                .sack_blocks(pre_max_blocks.min(2))
+                .iter()
+                .flatten()
+                .count();
+            if floor_blocks != 0 {
+                4 + floor_blocks * 8
+            } else {
+                0
+            }
+        } else {
+            0
+        };
         //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.2.1
         //# The TCP Client MUST NOT include an AccECN TCP Option on the SYN.
         //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.2.1
@@ -17466,7 +17578,8 @@ impl Connection {
             let allow_opt = if syn {
                 syn_ack
                     && self.cold.accecn.phase == AccEcnPhase::ServerSynRcvd
-                    && !self.syn_timed_out
+                    && self.cold.synack_timeouts() == 0
+                    && !self.ecn_sent_plain
                     && !self.cold.accecn.synack_omit_opt()
             } else if accecn_third_ack {
                 !self.cold.accecn.third_ack_omit_opt()
@@ -17474,12 +17587,10 @@ impl Connection {
                 !accecn_first_data_retx
             };
             if allow_opt {
-                let control_payload = usize::from(
-                    probe || keepalive && self.cold.keepalive.is_some_and(|k| k.send_garbage),
-                );
-                let accecn_cap = self.path_payload_limit().min(output_limit);
-                let base_avail = (40 - option_len)
-                    .min(accecn_cap.saturating_sub(20 + option_len + control_payload));
+                let accecn_opt_base = option_len + floor_sack_len;
+                let base_avail = 40usize
+                    .saturating_sub(accecn_opt_base)
+                    .min(opt_cap.saturating_sub(20 + accecn_opt_base + control_payload));
                 // Never classify a data retransmission / recovery / probe / PTB repair as
                 // pure control, and never let optional AccECN options leave < 1 byte of payload.
                 let may_carry_data = live
@@ -17499,19 +17610,65 @@ impl Connection {
                 } else {
                     let data_mss = self.mss.min(repair_mss);
                     base_avail
-                        .min(accecn_cap.saturating_sub(20 + option_len + 1))
-                        .min(data_mss.saturating_sub(sack_option_len + 1))
+                        .min(opt_cap.saturating_sub(20 + accecn_opt_base + 1))
+                        .min(data_mss.saturating_sub(floor_sack_len + 1))
                 };
-                if let Some(opt) = self
-                    .cold
-                    .accecn
-                    .select_option(syn_ack || accecn_third_ack || accecn_first_data_opt, avail)
-                {
+                // RFC 9768 §3.2.2.5.1 + §3.2.3.3: when an ACK-of-ACKs suppresses SACK blocks
+                // while OOO segments remain buffered, include the full 12B AccECN byte-counter
+                // snapshot if it fits so the sender can immediately reconcile `s.cep` and detect
+                // reordered older SACK ACKs even if the preceding SACK ACK was delayed or lost.
+                let aoa_sack_suppressed_full_opt = !syn
+                    && !accecn_third_ack
+                    && self.cold.accecn.suppress_sack_once()
+                    && self.receive.has_sack_blocks()
+                    && avail >= 12;
+                if let Some(opt) = self.cold.accecn.select_option(
+                    syn_ack
+                        || accecn_third_ack
+                        || accecn_first_data_opt
+                        || aoa_sack_suppressed_full_opt,
+                    avail,
+                ) {
                     let padded = opt.padded_len();
                     options.accecn = Some(opt);
                     accecn_option_len = padded;
                     option_len += padded;
                 }
+            }
+        }
+        let mut sack_option_len = 0;
+        let mut sack_first = None;
+        let mut sack_limited = false;
+        if want_sack {
+            let available = (40 - option_len)
+                .min(opt_cap.saturating_sub(20 + option_len + control_payload))
+                .min(if pure_sack_budget {
+                    40
+                } else {
+                    self.mss
+                        .saturating_sub(accecn_option_len)
+                        .min(opt_cap.saturating_sub(20 + option_len))
+                        .saturating_sub(1)
+                });
+            let full_available = (40 - option_len)
+                .min(self.path_payload_limit().saturating_sub(20 + option_len));
+            let max_blocks = available.saturating_sub(4) / 8;
+            let blocks = self.receive.sack_blocks(max_blocks);
+            let n = blocks.iter().flatten().count();
+            let full_max_blocks = full_available.saturating_sub(4) / 8;
+            sack_limited = max_blocks != full_max_blocks
+                && self
+                    .receive
+                    .sack_blocks(full_max_blocks)
+                    .iter()
+                    .flatten()
+                    .count()
+                    > n;
+            if n != 0 {
+                sack_first = blocks[0];
+                options.sack_blocks = blocks;
+                sack_option_len = 4 + n * 8;
+                option_len += sack_option_len;
             }
         }
         let (tick, tick_bytes, timestamp_credit) = self.timestamp_credit_at(now, timestamp.is_some());
@@ -18740,6 +18897,11 @@ impl Connection {
         //# [RFC8311] also strengthened the statement that
         //# "ECT(0) SHOULD be used" to a "MUST" (see [RFC8311] for the
         //# details).
+
+        //= https://www.rfc-editor.org/rfc/rfc9768#section-3.1.1
+        //# During the TCP three-way handshake at the start of a connection, to
+        //# request more Accurate ECN feedback the TCP Client (host A) MUST set
+        //# the TCP flags (AE,CWR,ECE) = (1,1,1) in the initial SYN segment.
         let accecn_client_syn = syn
             && self.state == State::SynSent
             && self.config.ecn
@@ -18750,7 +18912,7 @@ impl Connection {
         let accecn_server_synack = syn
             && self.accecn
             && self.cold.accecn.phase == AccEcnPhase::ServerSynRcvd
-            && !(self.syn_timed_out && self.cold.syn_retransmissions >= 1)
+            && self.cold.synack_timeouts() < 2
             && !self.ecn_sent_plain;
         let setup = syn
             && !accecn_client_syn
@@ -18758,7 +18920,11 @@ impl Connection {
             && !self.accecn
             && !(self.state == State::SynSent && self.config.accecn)
             && self.config.ecn
-            && !self.syn_timed_out
+            && !(if self.state == State::SynSent {
+                self.syn_timed_out
+            } else {
+                self.cold.synack_timeouts() != 0
+            })
             && !self.ecn_sent_plain
             && (self.state == State::SynSent && self.config.ecn_initiate
                 || self.ecn_peer_setup && !self.ecn_peer_plain);
@@ -18882,17 +19048,30 @@ impl Connection {
         //= https://www.rfc-editor.org/rfc/rfc3168#section-6.1.2
         //= reason=Bilateral setup gates fresh data ECT(0), with endpoint metadata assertions in both directions; no router marking claim.
         //# For a TCP connection using ECN, new data packets are transmitted with an ECT codepoint set in the IP header.
+
+        //= https://www.rfc-editor.org/rfc/rfc3168#section-6.1.1
+        //# Subsequent to the completion of this negotiation, the TCP sender sets an ECT codepoint in the IP header of data packets to indicate to the network that the transport is capable and willing to participate in ECN for this packet.
+
+        //= https://www.rfc-editor.org/rfc/rfc9768#section-4
+        //# * Sections 5.2 (Dropped or Corrupted Packets), 6.1.1 (TCP Initialization), 6.1.4 (Congestion on the ACK-path), 6.1.5 (Retransmitted TCP packets), and 6.1.6 (TCP Window Probes) of [RFC3168] prohibit use of ECN on TCP control packets and retransmissions. The present specification does not update that aspect of [RFC3168], but it does say what feedback an AccECN Data Receiver ought to provide if it receives an ECN-capable control packet or retransmission.
         let ecn = if fresh_data && self.ecn_send() { 2 } else { 0 };
         let mut ae = false;
         if accecn_client_syn {
             ae = true;
             flags |= CWR | ECE;
         } else if accecn_server_synack {
+            //= https://www.rfc-editor.org/rfc/rfc9768#section-3.1.1
+            //# This applies whether or not the Server itself supports setting the IP-ECN field on a SYN or SYN/ACK (see Section 2.5 for rationale).
             let ace = ip_ecn_to_handshake_ace(self.cold.accecn.peer_hs_ip_ecn());
             ae = (ace & 0b100) != 0;
             if ace & 0b010 != 0 { flags |= CWR; }
             if ace & 0b001 != 0 { flags |= ECE; }
         } else if setup {
+            //= https://www.rfc-editor.org/rfc/rfc3168#section-6.1.1
+            //# Before a TCP connection can use ECN, Host A sends an ECN-setup SYN packet, and Host B sends an ECN-setup SYN-ACK packet.
+
+            //= https://www.rfc-editor.org/rfc/rfc3168#section-6.1.1
+            //# When Host B sends an ECN-setup SYN-ACK packet, it sets the ECE flag but not the CWR flag.
             flags |= ECE | if flags & ACK == 0 { CWR } else { 0 };
         } else if reset.is_none() && !syn {
             if self.accecn {
@@ -18910,6 +19089,12 @@ impl Connection {
                 //# data), unless the handshake encoding in Section 3.2.2.1 applies, the
                 //# Data Receiver MUST encode the least significant 3 bits of its r.cep
                 //# counter into the ACE field (see Appendix A.2).
+
+                //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2
+                //# Whenever a Data Receiver feeds back the value of any counter, it MUST
+                //# report the most recent value, no matter whether it is in a pure ACK,
+                //# or an ACK piggybacked on a packet used by the other half-connection,
+                //# whether a new payload data or a retransmission.
                 let ace = if accecn_third_ack {
                     ip_ecn_to_handshake_ace(self.cold.accecn.peer_hs_ip_ecn())
                 } else {
@@ -20699,6 +20884,15 @@ impl Connection {
             if self.handshake_pending() {
                 self.syn_timed_out = true;
                 self.syn_pending = true;
+                if self.state == State::SynReceived {
+                    if self.accecn
+                        && self.cold.accecn.synack_omit_opt()
+                        && self.cold.synack_timeouts() == 0
+                    {
+                        self.cold.inc_synack_timeouts();
+                    }
+                    self.cold.inc_synack_timeouts();
+                }
                 if self.accecn && self.cold.accecn.synack_sent_with_opt() {
                     self.cold.accecn.set_synack_omit_opt(true);
                     self.cold.accecn.set_tx_opt_disabled(true);

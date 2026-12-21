@@ -135,70 +135,63 @@ fn config_validation_rejects_accecn_without_ecn() {
     }
 }
 
-#[test]
-//= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.1
+//= https://www.rfc-editor.org/rfc/rfc9768#section-3.1.1
 //= type=test
-//# When a host first enters AccECN mode, in its role as a Data Receiver, it initializes its counters to r.cep = 5, r.e0b = r.e1b = 1, and r.ceb = 0.
+//# During the TCP three-way handshake at the start of a connection, to
+//# request more Accurate ECN feedback the TCP Client (host A) MUST set
+//# the TCP flags (AE,CWR,ECE) = (1,1,1) in the initial SYN segment.
+
 //= https://www.rfc-editor.org/rfc/rfc9768#section-3.1.1
 //= type=test
 //# If a TCP Server (host B) that is AccECN-enabled receives a SYN with
 //# the above three flags set, it MUST set both its half-connections into
 //# AccECN mode.
+
 //= https://www.rfc-editor.org/rfc/rfc9768#section-3.1.1
 //= type=test
 //# Then it MUST set the AE, CWR, and ECE TCP flags on the
 //# SYN/ACK to the combination in the top block of Table 2 that feeds
 //# back the IP-ECN field that arrived on the SYN.
+
+//= https://www.rfc-editor.org/rfc/rfc9768#section-3.1.1
+//= type=test
+//# This applies whether
+//# or not the Server itself supports setting the IP-ECN field on a SYN
+//# or SYN/ACK (see Section 2.5 for rationale).
+
 //= https://www.rfc-editor.org/rfc/rfc9768#section-3.1.1
 //= type=test
 //# The TCP
 //# Server MUST NOT set one of these four combinations of flags on the
 //# SYN/ACK unless the preceding SYN requested support for AccECN as
 //# above.
+
 //= https://www.rfc-editor.org/rfc/rfc9768#section-3.1.1
 //= type=test
 //# Once a TCP Client (A) has sent the above SYN to declare that it
 //# supports AccECN, and once it has received the above SYN/ACK segment
 //# that confirms that the TCP Server supports AccECN, the TCP Client
 //# MUST set both its half-connections into AccECN mode.
-//= https://www.rfc-editor.org/rfc/rfc9768#section-3.1.1
-//= type=test
-//# The TCP Client
-//# MUST NOT enter AccECN mode (or any feedback mode) before it has
-//# received the first SYN/ACK.
-//= https://www.rfc-editor.org/rfc/rfc9768#section-3.1.1
-//= type=test
-//# It is RECOMMENDED that the AccECN protocol be implemented alongside
-//# Selective Acknowledgement (SACK) [RFC2018].
-//= https://www.rfc-editor.org/rfc/rfc9768#section-3.1.1
-//= type=test
-//# If SACK is implemented
-//# with AccECN, Duplicate Selective Acknowledgement (D-SACK) [RFC2883]
-//# MUST also be implemented.
+
 //= https://www.rfc-editor.org/rfc/rfc9768#section-3.1.2
 //= type=test
 //# Therefore,
 //# as soon as an AccECN-capable TCP Client (A) receives the SYN/ACK
 //# shown, it MUST set both its half-connections into the feedback
 //# mode shown in the rightmost column.
-//= https://www.rfc-editor.org/rfc/rfc9768#section-3.1.2
-//= type=test
-//# If the TCP Client has set
-//# itself into Classic ECN feedback mode, it MUST comply with
-//# [RFC3168].
+
 //= https://www.rfc-editor.org/rfc/rfc9768#section-3.1.2
 //= type=test
 //# When an AccECN-enabled TCP Server (B) receives a SYN with
 //# (AE,CWR,ECE) = (0,1,1), it MUST do one of the following:
-//= https://www.rfc-editor.org/rfc/rfc9768#section-3.1.2
-//= type=test
-//# Then it MUST comply with [RFC3168].
+
 //= https://www.rfc-editor.org/rfc/rfc9768#section-3.1.2
 //= type=test
 //# When an AccECN-enabled TCP Server (B) receives a SYN with
 //# (AE,CWR,ECE) = (0,0,0), it MUST set both its half-connections
 //# into the Not ECN feedback mode, return a SYN/ACK with
 //# (AE,CWR,ECE) = (0,0,0) as shown, and continue with ECN disabled.
+
 //= https://www.rfc-editor.org/rfc/rfc9768#section-3.1.2
 //= type=test
 //# Such broken
@@ -206,19 +199,13 @@ fn config_validation_rejects_accecn_without_ecn() {
 //# capable TCP Client (A) receives such a broken SYN/ACK, it MUST
 //# fall back to Not ECN mode for both its half-connections and
 //# continue with ECN disabled.
-//= https://www.rfc-editor.org/rfc/rfc9768#section-3.1.2
-//= type=test
-//# Host A MUST then enter the same feedback mode as it would have
-//# entered had it been a responding host and received the same SYN.
-//= https://www.rfc-editor.org/rfc/rfc9768#section-3.1.2
-//= type=test
-//# Then host A MUST send the same SYN/ACK as it would have sent had
-//# it been a responding host.
+
 //= https://www.rfc-editor.org/rfc/rfc9768#section-3.1.3
 //= type=test
 //# However, an AccECN Client
 //# implementation MUST NOT send a SYN with any combination other than
 //# the three listed.
+
 //= https://www.rfc-editor.org/rfc/rfc9768#section-3.1.3
 //= type=test
 //# If a TCP Client sent a SYN requesting AccECN feedback with
@@ -228,55 +215,57 @@ fn config_validation_rejects_accecn_without_ecn() {
 //# mode as if the SYN/ACK confirmed that the Server supported AccECN and
 //# as if it fed back that the IP-ECN field on the SYN had arrived
 //# unchanged.
+
 //= https://www.rfc-editor.org/rfc/rfc9768#section-3.1.3
 //= type=test
 //# However, an AccECN Server implementation MUST NOT send a
 //# SYN/ACK with this combination (AE,CWR,ECE) = (1,0,1).
-//= https://www.rfc-editor.org/rfc/rfc9768#section-3.1.5
-//= type=test
-//# If for any reason a host is not willing to provide ECN feedback on a
-//# particular TCP connection, it SHOULD clear the AE, CWR, and ECE flags
-//# in all SYN and/or SYN/ACK packets that it sends.
+
 //= https://www.rfc-editor.org/rfc/rfc9768#section-3.1.5
 //= type=test
 //# -  MUST NOT set ECT if it is in Not ECN feedback mode.
+
 //= https://www.rfc-editor.org/rfc/rfc9768#section-3.1.5
 //= type=test
 //# -  SHOULD set an ECT codepoint in the IP header of packets to
 //# indicate to the network that the transport is capable and
 //# willing to participate in ECN for this packet;
-//= https://www.rfc-editor.org/rfc/rfc9768#section-3.1.5
-//= type=test
-//# -  MAY not set ECT on any packet (for instance if it has reason to
-//# believe such a packet would be blocked).
-//= https://www.rfc-editor.org/rfc/rfc9768#section-3.1.5
-//= type=test
-//# -  MUST NOT set CWR to indicate that it has received and responded
-//# to indications of congestion.
+
 //= https://www.rfc-editor.org/rfc/rfc9768#section-3.1.5
 //= type=test
 //# -  MUST feed back the information in the IP-ECN field of incoming
 //# packets using Accurate ECN feedback, as specified in
 //# Section 3.2.
-//= https://www.rfc-editor.org/rfc/rfc9768#section-3.1.5
+
+//= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.1
 //= type=test
-//# -  MUST NOT use reception of packets with ECT set in the IP-ECN
-//# field as an implicit signal that the peer is ECN-capable.
+//# When a host first enters AccECN mode, in its role as a Data Receiver, it initializes its counters to r.cep = 5, r.e0b = r.e1b = 1, and r.ceb = 0.
+
 //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.2
 //= type=test
 //# A host MUST NOT interpret the three flags as a
 //# 3-bit ACE field on any segment with SYN=1 (whether ACK is 0 or 1), or
 //# if AccECN negotiation is incomplete or has not succeeded.
+
 //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.2.2
 //= type=test
 //# *  If a TCP Server in AccECN mode receives a CE mark in the IP-ECN
 //# field of a SYN (SYN=1, ACK=0), it MUST NOT increment r.cep (it
 //# remains at its initial value of 5).
+
+//= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.1
+//= type=test
+//# Note that, as specified in Section 3.2, any data on the SYN (SYN=1,
+//# ACK=0) is not included in any of the byte counters held locally for
+//# each ECN marking nor in an AccECN Option on the wire.
+
 //= https://www.rfc-editor.org/rfc/rfc9768#section-4
 //= type=test
 //# [RFC8311] also strengthened the statement that
 //# "ECT(0) SHOULD be used" to a "MUST" (see [RFC8311] for the
 //# details).
+
+#[test]
 fn table2_syn_synack_negotiation_matrix_and_syn_ce_non_increment() {
     let t = tuple();
 
@@ -367,19 +356,12 @@ fn table2_syn_synack_negotiation_matrix_and_syn_ce_non_increment() {
     }
 }
 
+//= https://www.rfc-editor.org/rfc/rfc9768#section-3.1.5
+//= type=test
+//# -  MAY not set ECT on any packet (for instance if it has reason to
+//# believe such a packet would be blocked).
+
 #[test]
-//= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.2.3
-//= type=test
-//# However, the TCP Client MUST
-//# remain in the AccECN feedback mode and it MUST continue to feed
-//# back any ECN markings on arriving packets (in its role as Data
-//# Receiver).
-//= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.2.3
-//= type=test
-//# However, the Server
-//# MUST remain in the AccECN feedback mode and it MUST continue to
-//# feed back any ECN markings on arriving packets (in its role as
-//# Data Receiver).
 fn bleaching_and_mangling_detection_disables_ecn_sending() {
     let t = tuple();
 
@@ -424,13 +406,13 @@ fn bleaching_and_mangling_detection_disables_ecn_sending() {
     }
 }
 
-#[test]
 //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.2.1
 //= type=test
 //# If the TCP Client (A) in AccECN mode uses a pure ACK with no SACK
 //# blocks to acknowledge the SYN/ACK, it MUST use the binary encoding in
 //# Table 3 when writing the ACE field (which is the same as the encoding
 //# used on the SYN/ACK in Table 2).
+
 //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.2.1
 //= type=test
 //# If an AccECN TCP Client intends to acknowledge the SYN/ACK
@@ -439,26 +421,56 @@ fn bleaching_and_mangling_detection_disables_ecn_sending() {
 //# does satisfy these conditions (see Section 5.2), so that it can feed
 //# back which of the four values of the IP-ECN field arrived on the SYN/
 //# ACK.
+
 //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.2.1
 //= type=test
 //# The TCP Client MUST also use the handshake encoding for the pure ACK
 //# of any retransmitted SYN/ACK that confirms that the TCP Server
 //# supports AccECN.
+
+//= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.2.1
+//= type=test
+//# +==================+================+=====================+
+//# | IP-ECN Codepoint | ACE on Pure    | r.cep of TCP Client |
+//# | on SYN/ACK       | ACK of SYN/ACK | in AccECN Mode      |
+//# +==================+================+=====================+
+//# | Not-ECT          | 0b010          | 5                   |
+//# +------------------+----------------+---------------------+
+//# | ECT(1)           | 0b011          | 5                   |
+//# +------------------+----------------+---------------------+
+//# | ECT(0)           | 0b100          | 5                   |
+//# +------------------+----------------+---------------------+
+//# | CE               | 0b110          | 6                   |
+//# +------------------+----------------+---------------------+
+//#
+//# Table 3: The Encoding of the ACE Field in the ACK of
+//# the SYN-ACK to Reflect the SYN-ACK's IP-ECN Field
+
 //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.2.1
 //= type=test
 //# When an AccECN Server in SYN-RCVD state receives a pure ACK with
 //# SYN=0 and no SACK blocks, it MUST infer the meaning of each possible
 //# value of the ACE field from Table 4 instead of treating the ACE field
 //# as a counter.
+
 //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.2.1
 //= type=test
 //# As a result, an AccECN Server MUST set s.cep to the
 //# respective value, also shown in Table 4.
+
 //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.2.2
 //= type=test
 //# *  If a TCP Server in AccECN mode and in SYN-RCVD state receives CE
 //# feedback in the TCP flags of a pure ACK with no SACK blocks, it
 //# MUST increment s.cep (from 5 to 6).
+
+//= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.2.2
+//= type=test
+//# The TCP Server then triggers
+//# the congestion control actions necessary to respond to the CE
+//# feedback.
+
+#[test]
 fn table3_third_leg_ack_pure_first_retransmitted_synack_and_server_decode() {
     let t = tuple();
 
@@ -523,13 +535,13 @@ fn table3_third_leg_ack_pure_first_retransmitted_synack_and_server_decode() {
     );
 }
 
-#[test]
 //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2
 //= type=test
 //# *  The Data Receiver MUST increment the CE packet counter (r.cep),
 //# for every Acceptable packet that it receives with the CE code
 //# point in the IP-ECN field, including CE-marked control packets and
 //# retransmissions but excluding CE on SYN packets (SYN=1; ACK=0).
+
 //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2
 //= type=test
 //# *  A Data Receiver that supports sending of AccECN TCP Options MUST
@@ -538,69 +550,39 @@ fn table3_third_leg_ack_pure_first_retransmitted_synack_and_server_decode() {
 //# ECT(0), and ECT(1) codepoint in their IP-ECN field, including any
 //# payload octets on control packets and retransmissions, but not
 //# including any payload octets on SYN packets (SYN=1; ACK=0).
-//= https://www.rfc-editor.org/rfc/rfc9768#section-3.2
-//= type=test
-//# Whenever a Data Receiver feeds back the value of any counter, it MUST
-//# report the most recent value, no matter whether it is in a pure ACK,
-//# or an ACK piggybacked on a packet used by the other half-connection,
-//# whether a new payload data or a retransmission.
+
 //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.2
 //= type=test
 //# With one exception (Section 3.2.2.1), a host with both of its half-
 //# connections in AccECN mode MUST interpret the AE, CWR, and ECE flags
 //# as the 3-bit ACE counter on a segment with the SYN flag cleared
 //# (SYN=0).
+
 //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.2
 //= type=test
 //# On such a packet, a Data Receiver MUST encode the 3 least
 //# significant bits of its r.cep counter into the ACE field that it
 //# feeds back to the Data Sender.
+
 //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.2.2
 //= type=test
 //# Whenever the Data Receiver sends an ACK with SYN=0 (with or without
 //# data), unless the handshake encoding in Section 3.2.2.1 applies, the
 //# Data Receiver MUST encode the least significant 3 bits of its r.cep
 //# counter into the ACE field (see Appendix A.2).
-//= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.2.4
+
+//= https://www.rfc-editor.org/rfc/rfc9768#section-4
 //= type=test
-//# Therefore, it is NOT RECOMMENDED for either
-//# Data Sender to explicitly test for zeroing/bleaching of the ACE field
-//# after the three-way handshake.
-//= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.2.4
-//= type=test
-//# Further, the Data Sender MUST NOT test whether the arriving counter
-//# in the initial ACE field has been initialized to a specific valid
-//# value.
-//= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.2.5.1
-//= type=test
-//# Change-Triggered ACKs:  An AccECN Data Receiver SHOULD emit an ACK
-//# whenever a data packet marked CE arrives after the previous packet
-//# was not CE.
-//= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.2.5.1
-//= type=test
-//# Increment-Triggered ACKs:  An AccECN receiver of a packet MUST emit
-//# an ACK if 'n' CE marks have arrived since the previous ACK.
-//= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.2.5.1
-//= type=test
-//# If
-//# there is unacknowledged data at the receiver, 'n' SHOULD be 2.
-//= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.2.5.1
-//= type=test
-//# If
-//# there is no unacknowledged data at the receiver, 'n' SHOULD be 3
-//# and MUST be no less than 3.
-//= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.2.5.1
-//= type=test
-//# In either case, 'n' MUST be no
-//# greater than 7.
-//= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.2.5.2
-//= type=test
-//# If the ACE counter on an ACK seems to imply that the
-//# minimum number of newly CE-marked packets is greater than the number
-//# of newly acknowledged packets, the Data Sender SHOULD consider the
-//# ACE counter to be correct (and its count of control packets to be
-//# incomplete), unless it can be sure that it is counting all control
-//# packets correctly.
+//# *  Sections 5.2 (Dropped or Corrupted Packets), 6.1.1 (TCP
+//# Initialization), 6.1.4 (Congestion on the ACK-path), 6.1.5
+//# (Retransmitted TCP packets), and 6.1.6 (TCP Window Probes) of
+//# [RFC3168] prohibit use of ECN on TCP control packets and
+//# retransmissions.  The present specification does not update that
+//# aspect of [RFC3168], but it does say what feedback an AccECN Data
+//# Receiver ought to provide if it receives an ECN-capable control
+//# packet or retransmission.
+
+#[test]
 fn post_handshake_r_cep_mod8_wrap_control_packets_and_no_classic_cwr() {
     let t = tuple();
     let (mut cli, mut srv, _, _, _) = handshake_conns(accecn_cfg(), accecn_cfg(), 0, 0);
@@ -709,84 +691,48 @@ fn post_handshake_r_cep_mod8_wrap_control_packets_and_no_classic_cwr() {
     );
 }
 
-#[test]
 //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3
 //= type=test
 //# It is RECOMMENDED
 //# to implement both sending and receiving of AccECN Options.
+
 //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3
 //= type=test
 //# Even if a developer does not implement
 //# logic to understand received AccECN Options, it is RECOMMENDED that
 //# they implement logic to send AccECN Options.
+
 //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3
 //= type=test
 //# If a Data Receiver intends to send an AccECN Option at any time
 //# during the rest of the connection, it is RECOMMENDED to also test
 //# path traversal of the AccECN Option as specified in Section 3.2.3.2.
+
 //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.1
 //= type=test
 //# Whenever the Data Receiver includes any of the counter fields (ECEB,
 //# EE0B, EE1B) in an AccECN Option, it MUST encode the 24 least
 //# significant bits of the current value of the associated counter into
 //# the field (respectively r.ceb, r.e0b, r.e1b).
-//= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.2.1
-//= type=test
-//# A host MAY omit an AccECN Option in any of the above three cases
-//# because of insufficient option space or because it has cached
-//# knowledge that the packet would be likely to be blocked on the path
-//# to the other host if it included an AccECN Option.
-//= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.2.3
-//= type=test
-//# While a host is in this mode that assumes incoming AccECN Options are
-//# not available, it MUST adopt the conservative interpretation of the
-//# ACE field discussed in Section 3.2.2.5.
-//= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.2.3
-//= type=test
-//# However, it cannot make any
-//# assumption about support of outgoing AccECN Options on the other
-//# half-connection, so it SHOULD continue to send AccECN Options itself
-//# (unless it has established that sending AccECN Options is causing
-//# packets to be blocked as in Section 3.2.3.2.2).
-//= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.2.3
-//= type=test
-//# If a host is in the mode that assumes incoming AccECN Options are not
-//# available, but it receives an AccECN Option at any later point during
-//# the connection, this clearly indicates that AccECN Options are no
-//# longer blocked on the respective path, and the AccECN endpoint MAY
-//# switch out of the mode that assumes AccECN Options are not available
-//# for this half-connection.
-//= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.2.4
-//= type=test
-//# *  the TCP Server MAY check that the initial value of the EE0B field
-//# or the EE1B field is non-zero in the first segment that
-//# acknowledges sequence space that at least covers the ISN plus 1.
+
 //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.2.4
 //= type=test
 //# *  the TCP Client MAY check that the initial value of the EE0B field
 //# or the EE1B field is non-zero on the SYN/ACK.
-//= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.2.4
-//= type=test
-//# While a host is in the mode that ignores AccECN Options, it MUST
-//# adopt the conservative interpretation of the ACE field discussed in
-//# Section 3.2.2.5.
+
 //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.2.5
 //= type=test
 //# An endpoint using AccECN feedback MUST always
 //# reconcile the information provided in the ACE field with that in any
 //# AccECN Option, so that the state of the ACE-related packet counter
 //# can be relied on if future feedback does not carry an AccECN Option.
-//= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.3
-//= type=test
-//# Importance of Congestion Control:  AccECN is for congestion control,
-//# which implementations SHOULD generally prioritize over other TCP
-//# Options when there is insufficient space for all the options in
-//# use.
+
 //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.3
 //= type=test
 //# Recommended Simple Scheme:  The Data Receiver SHOULD include an
 //# AccECN TCP Option on every scheduled ACK if any byte counter has
 //# incremented since the last ACK.
+
 //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.3
 //= type=test
 //# Necessary Option Length:  When TCP Option space is limited, an AccECN
@@ -794,32 +740,15 @@ fn post_handshake_r_cep_mod8_wrap_control_packets_and_no_classic_cwr() {
 //# of the option, as indicated by the permitted variants listed in
 //# Table 5, provided that the counter(s) that have changed since the
 //# previous AccECN TCP Option are not omitted.
+
 //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.3
 //= type=test
 //# Change-Triggered AccECN TCP Options:  If an arriving packet
 //# increments a different byte counter to that incremented by the
 //# previous packet, the Data Receiver SHOULD feed it back in an
 //# AccECN Option on the next scheduled ACK.
-//= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.3
-//= type=test
-//# *  the Data Receiver SHOULD include a counter that has continued
-//# to increment on the next scheduled ACK following a change-
-//# triggered AccECN TCP Option;
-//= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.3
-//= type=test
-//# *  while the same counter continues to increment, it SHOULD
-//# include the counter every n ACKs as consistently as possible,
-//# where n can be chosen by the implementer;
-//= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.3
-//= type=test
-//# *  it SHOULD always include an AccECN Option if the r.ceb counter
-//# is incrementing and it MAY include an AccECN Option if r.e0b or
-//# r.e1b is incrementing;
-//= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.3
-//= type=test
-//# *  it SHOULD include each counter at least once for every 2^22
-//# bytes incremented to prevent overflow during continual
-//# repetition.
+
+#[test]
 fn accecn_options_byte_counters_truncation_zeroing_and_wrap_disambiguation() {
     let t = tuple();
     let (mut cli, mut srv, _, synack, ack3) = handshake_conns(accecn_cfg(), accecn_cfg(), 0, 0);
@@ -941,6 +870,12 @@ fn accecn_options_byte_counters_truncation_zeroing_and_wrap_disambiguation() {
                 last_ack = ack;
             }
         }
+        if let Some(dl) = receiver.next_deadline() {
+            receiver.timeout(dl).unwrap();
+            if let Some((ack, _)) = tx_conn(&mut receiver, dl) {
+                last_ack = ack;
+            }
+        }
         let cwnd_before = sender.transport_info().cwnd;
         let last_seg = wire::parse(ip_of(reverse(t)), &last_ack).unwrap();
         assert_eq!(last_seg.header.ace(), ((5 + ce_burst) % 8) as u8);
@@ -1004,10 +939,17 @@ fn ep_pair_accecn(cli_cfg: ConnectionConfig, srv_cfg: ConnectionConfig) -> (Endp
     (cli, srv, cid, sid)
 }
 
-#[test]
+//= https://www.rfc-editor.org/rfc/rfc9768#section-3.3.4
+//= type=test
+//# In the transmit direction, with AccECN, all segments created from the
+//# same super-segment should retain the same ACE field, which should
+//# make TSO straightforward.
+
 //= https://www.rfc-editor.org/rfc/rfc9768#section-3.3.4
 //= type=test
 //# Another way could be to allow TSO only as long as the CWR flag in the TCP header is not set -- at the cost of more processing overhead while the ACE field has this bit set.
+
+#[test]
 fn tso_gso_and_batch_gro_safety_under_accecn() {
     let cfg = ConnectionConfig {
         mss: 1000,
@@ -1371,6 +1313,13 @@ fn tso_gso_and_batch_gro_safety_under_accecn() {
     assert_eq!((ae_summary.processed, ae_summary.gro_coalesced), (2, 0), "AE segments must not GRO-coalesce");
 }
 
+//= https://www.rfc-editor.org/rfc/rfc9768#section-3.1.5
+//= type=test
+//# -  is obliged to respond appropriately to AccECN feedback that
+//# indicates there were ECN marks on packets it had previously
+//# sent, where 'appropriately' is defined in Section 6.1 of
+//# [RFC3168] and updated by Sections 2.1 and 4.1 of [RFC8311];
+
 #[test]
 fn accecn_with_rfc8511_abe_reno_and_cubic_and_fast_path_rejection() {
     let t = tuple();
@@ -1421,7 +1370,6 @@ fn accecn_with_rfc8511_abe_reno_and_cubic_and_fast_path_rejection() {
     );
 }
 
-#[test]
 //= https://www.rfc-editor.org/rfc/rfc9768#section-3.1.3
 //= type=test
 //# If a TCP Server that implements AccECN receives a SYN with the three
@@ -1429,6 +1377,7 @@ fn accecn_with_rfc8511_abe_reno_and_cubic_and_fast_path_rejection() {
 //# (0,0,0), (0,1,1), or (1,1,1) and it does not have logic specific to
 //# such a combination, the Server MUST negotiate the use of AccECN as if
 //# the three flags had been set to (1,1,1).
+
 //= https://www.rfc-editor.org/rfc/rfc9768#section-3.1.4.1
 //= type=test
 //# If the sender of an AccECN SYN (the TCP Client) times out before
@@ -1436,6 +1385,7 @@ fn accecn_with_rfc8511_abe_reno_and_cubic_and_fast_path_rejection() {
 //# AccECN at least one more time by continuing to set all three TCP-ECN
 //# flags (AE,CWR,ECE) = (1,1,1) on the first retransmitted SYN (using
 //# the usual retransmission timeouts).
+
 //= https://www.rfc-editor.org/rfc/rfc9768#section-3.1.4.1
 //= type=test
 //# If this first retransmission
@@ -1443,51 +1393,44 @@ fn accecn_with_rfc8511_abe_reno_and_cubic_and_fast_path_rejection() {
 //# path traversal might be problematic, the TCP Client SHOULD send
 //# subsequent retransmissions of the SYN with the three TCP-ECN flags
 //# cleared (AE,CWR,ECE) = (0,0,0).
+
 //= https://www.rfc-editor.org/rfc/rfc9768#section-3.1.4.1
 //= type=test
 //# Such a retransmitted SYN MUST use
 //# the same initial sequence number (ISN) as the original SYN.
-//= https://www.rfc-editor.org/rfc/rfc9768#section-3.1.5
-//= type=test
-//# -  MUST NOT switch into a different feedback mode from the one it
-//# first entered according to Table 2, no matter whether it
-//# subsequently receives valid SYNs or Acceptable SYN/ACKs of
-//# different types;
-//= https://www.rfc-editor.org/rfc/rfc9768#section-3.1.5
-//= type=test
-//# -  SHOULD ignore the TCP-ECN flags in SYNs or SYN/ACKs that are
-//# received after the implementation reaches the ESTABLISHED
-//# state, in line with the general TCP approach [RFC9293];
+
 //= https://www.rfc-editor.org/rfc/rfc9768#section-3.1.5
 //= type=test
 //# -  MUST NOT send a 'Classic' ECN-setup SYN [RFC3168] with
 //# (AE,CWR,ECE) = (0,1,1) and a SYN with (AE,CWR,ECE) = (1,1,1)
 //# requesting AccECN feedback within the same connection;
+
 //= https://www.rfc-editor.org/rfc/rfc9768#section-3.1.5
 //= type=test
 //# -  MUST NOT send a 'Classic' ECN-setup SYN/ACK [RFC3168] with
 //# (AE,CWR,ECE) = (0,0,1) and a SYN/ACK agreeing to use AccECN
 //# feedback within the same connection;
+
 //= https://www.rfc-editor.org/rfc/rfc9768#section-3.1.5
 //= type=test
 //# -  MUST reset the connection with a RST packet, if it receives a
 //# 'Classic' ECN-setup SYN with (AE,CWR,ECE) = (0,1,1) and a SYN
 //# requesting AccECN feedback during the same handshake;
-//= https://www.rfc-editor.org/rfc/rfc9768#section-3.1.5
-//= type=test
-//# -  MUST feed back the IP-ECN field on the latest valid SYN or
-//# acceptable SYN/ACK to arrive.
+
 //= https://www.rfc-editor.org/rfc/rfc9768#section-3.1.5
 //= type=test
 //# -  SHOULD acknowledge a valid SYN arriving with (AE,CWR,ECE) =
 //# (0,0,0) by emitting an AccECN SYN/ACK (with the appropriate
 //# combination of TCP-ECN flags to feed back the IP-ECN field of
 //# this latest SYN);
+
 //= https://www.rfc-editor.org/rfc/rfc9768#section-3.1.5
 //= type=test
 //# -  SHOULD respond to any subsequent valid SYN using a SYN/ACK with
 //# (AE,CWR,ECE) = (0,0,0), even if the SYN is offering to
 //# negotiate Classic ECN or AccECN feedback mode.
+
+#[test]
 fn rfc9768_retransmitted_syn_preserves_negotiated_mode_and_delayed_synack() {
     let t = tuple();
     // 1. Client sends AccECN SYN (1,1,1) -> Server enters AccECN and emits SYN-ACK #1 (delayed).
@@ -1566,7 +1509,33 @@ fn rfc9768_retransmitted_syn_preserves_negotiated_mode_and_delayed_synack() {
     assert!(srv_fc.is_accecn(), "RFC 9768 §3.1.3: forward-compat SYN flags must negotiate AccECN");
 }
 
-#[test]
+//= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.2.1
+//= type=test
+//# +============+==========================+=====================+
+//# | ACE on ACK | IP-ECN Codepoint on SYN/ | s.cep of TCP Server |
+//# | of SYN/ACK | ACK Inferred by Server   | in AccECN Mode      |
+//# +============+==========================+=====================+
+//# | 0b000      | {Notes 1, 3}             | Disable s.cep       |
+//# +------------+--------------------------+---------------------+
+//# | 0b001      | {Notes 2, 3}             | 5                   |
+//# +------------+--------------------------+---------------------+
+//# | 0b010      | Not-ECT                  | 5                   |
+//# +------------+--------------------------+---------------------+
+//# | 0b011      | ECT(1)                   | 5                   |
+//# +------------+--------------------------+---------------------+
+//# | 0b100      | ECT(0)                   | 5                   |
+//# +------------+--------------------------+---------------------+
+//# | 0b101      | Currently Unused {Note   | 5                   |
+//# |            | 2}                       |                     |
+//# +------------+--------------------------+---------------------+
+//# | 0b110      | CE                       | 6                   |
+//# +------------+--------------------------+---------------------+
+//# | 0b111      | Currently Unused {Note   | 5                   |
+//# |            | 2}                       |                     |
+//# +------------+--------------------------+---------------------+
+//#
+//# Table 4: Meaning of the ACE Field on the ACK of the SYN/ACK
+
 //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.2.1
 //= type=test
 //# Note 1:  If the Server is in AccECN mode and in SYN-RCVD state, and
@@ -1574,14 +1543,13 @@ fn rfc9768_retransmitted_syn_preserves_negotiated_mode_and_delayed_synack() {
 //# no SACK blocks, for the rest of the connection the Server
 //# MUST NOT set ECT on outgoing packets and MUST NOT respond to
 //# AccECN feedback.
+
 //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.2.1
 //= type=test
 //# Nonetheless, as a Data Receiver, it MUST
 //# NOT disable AccECN feedback.
-//= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.2.2
-//= type=test
-//# A Server MAY implement a test for such a case, but it
-//# is not required.
+
+#[test]
 fn rfc9768_table4_third_leg_ace_zero_and_unused_values() {
     let t = tuple();
     // 1. 3rd-leg pure ACK (no SACK) with ACE=0b000:
@@ -1631,18 +1599,20 @@ fn rfc9768_table4_third_leg_ace_zero_and_unused_values() {
     }
 }
 
-#[test]
 //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.2.5.2
 //= type=test
 //# If the Data Sender has not received AccECN TCP Options to give it
 //# more dependable information, and it detects that the ACE field could
 //# have cycled, it SHOULD deem whether it cycled by taking the safest
 //# likely case under the prevailing conditions.
+
 //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.2.5.2
 //= type=test
 //# An implementation MAY use an
 //# alternative algorithm as long as it satisfies the requirements in
 //# this subsection.
+
+#[test]
 fn rfc9768_mod8_wrap_to_zero_without_option_detected_conservatively() {
     let t = tuple();
     let (mut cli, _srv, _, _, _) = handshake_conns_confirmed(accecn_cfg(), accecn_cfg(), 0, 0);
@@ -1726,6 +1696,13 @@ fn rfc9768_ace_only_followed_by_eceb_no_phantom_plus8() {
     assert!(cli.transport_info().cwnd >= cwnd_after_first, "no spurious 2nd ECN reaction");
 }
 
+//= https://www.rfc-editor.org/rfc/rfc9768#section-3.2
+//= type=test
+//# Whenever a Data Receiver feeds back the value of any counter, it MUST
+//# report the most recent value, no matter whether it is in a pure ACK,
+//# or an ACK piggybacked on a packet used by the other half-connection,
+//# whether a new payload data or a retransmission.
+
 #[test]
 fn rfc9768_small_mss_retransmission_omits_accecn_option_no_stall() {
     let t = tuple();
@@ -1798,6 +1775,30 @@ fn rfc9768_mtu_shrink_drops_accecn_option_preserving_sack_and_payload() {
     assert_eq!(srv.state(sid).unwrap(), crate::State::Established);
 }
 
+//= https://www.rfc-editor.org/rfc/rfc9768#section-3.1.1
+//= type=test
+//# It is RECOMMENDED that the AccECN protocol be implemented alongside
+//# Selective Acknowledgement (SACK) [RFC2018].
+
+//= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.2.2
+//= type=test
+//# Whenever the Data Sender receives an ACK with SYN=0 (with or without
+//# data), it first checks whether it has already been superseded
+//# (defined in Appendix A.1) by another ACK in which case it ignores the
+//# ECN feedback.  If the ACK has not been superseded, and if the special
+//# handshake encoding in Section 3.2.2.1 does not apply, the Data Sender
+//# decodes the ACE field as follows (see Appendix A.2 for examples).
+//#
+//# *  It takes the least significant 3 bits of its local s.cep counter
+//# and subtracts them from the incoming ACE counter to work out the
+//# minimum positive increment it could apply to s.cep (assuming the
+//# ACE field only wrapped once at most).
+//#
+//# *  It then follows the safety procedures in Section 3.2.2.5.2 to
+//# calculate or estimate how many packets the ACK could have
+//# acknowledged under the prevailing conditions to determine whether
+//# the ACE field might have wrapped more than once.
+
 #[test]
 fn rfc9768_reordered_sack_acks_same_cum_ack_ignore_stale_ace() {
     let t = tuple();
@@ -1835,10 +1836,11 @@ fn rfc9768_reordered_sack_acks_same_cum_ack_ignore_stale_ace() {
     );
 }
 
-#[test]
 //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.2.2
 //= type=test
 //# Whenever the Data Receiver sends an ACK with SYN=0 (with or without data), unless the handshake encoding in Section 3.2.2.1 applies, the Data Receiver MUST encode the least significant 3 bits of its r.cep counter into the ACE field (see Appendix A.2).
+
+#[test]
 fn rfc9768_lro_gro_coalesced_ce_increments_r_cep_by_segment_count() {
     let t = tuple();
     let (mut cli, mut srv, _, _, _) = handshake_conns_confirmed(accecn_cfg(), accecn_cfg(), 0, 0);
@@ -1870,6 +1872,22 @@ fn rfc9768_lro_gro_coalesced_ce_increments_r_cep_by_segment_count() {
     rx_conn(&mut cli, ip_of(reverse(t)), 20, 0, &ack);
     assert_eq!(cli.accecn_counters().1, 9);
 }
+
+//= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.2.5.1
+//= type=test
+//# Increment-Triggered ACKs:  An AccECN receiver of a packet MUST emit
+//# an ACK if 'n' CE marks have arrived since the previous ACK.
+
+//= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.2.5.1
+//= type=test
+//# If
+//# there is no unacknowledged data at the receiver, 'n' SHOULD be 3
+//# and MUST be no less than 3.
+
+//= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.2.5.1
+//= type=test
+//# In either case, 'n' MUST be no
+//# greater than 7.
 
 #[test]
 fn rfc9768_consecutive_ce_pure_acks_trigger_feedback_every_3() {
@@ -1949,6 +1967,11 @@ fn rfc9768_tfo_partial_accept_zero_rwnd_third_ack_uses_snd_una() {
     );
 }
 
+//= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.2.2
+//= type=test
+//# If a host falls back to not sending AccECN Options, it will continue
+//# to process any incoming AccECN Options as normal.
+
 #[test]
 fn rfc9768_middlebox_dropping_third_leg_accecn_option_completes_handshake() {
     let t = tuple();
@@ -2010,6 +2033,12 @@ fn rfc9768_middlebox_dropping_third_leg_accecn_option_completes_handshake() {
     assert_eq!(cli.accecn_counters().1, 6);
     assert_eq!(cli.accecn_counters().3 .1, 7, "client still processes incoming AccECN options");
 }
+
+//= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.3
+//= type=test
+//# *  while the same counter continues to increment, it SHOULD
+//# include the counter every n ACKs as consistently as possible,
+//# where n can be chosen by the implementer;
 
 #[test]
 fn rfc9768_non_sack_ooo_ee0b_gap_fill_no_phantom_8_ce() {
@@ -2227,6 +2256,19 @@ fn rfc9768_mtu_shrink_stripped_accecn_option_retries_on_next_segment() {
     srv.accept_transmit(16, att_next.unwrap()).unwrap();
 }
 
+//= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.1
+//= type=test
+//# Whenever the Data Sender receives an ACK carrying an AccECN Option,
+//# it first checks whether the ACK has already been superseded by
+//# another ACK in which case it ignores the ECN feedback.  If the ACK
+//# has not been superseded, the Data Sender normally decodes the fields
+//# in the AccECN Option as follows.  For each field, it takes the least
+//# significant 24 bits of its associated local counter (s.ceb, s.e0b, or
+//# s.e1b) and subtracts them from the counter in the associated field of
+//# the incoming AccECN Option (respectively ECEB, EE0B, EE1B), to work
+//# out the minimum positive increment it could apply to s.ceb, s.e0b, or
+//# s.e1b (assuming the field in the option only wrapped once at most).
+
 #[test]
 fn rfc9768_no_sack_no_ts_reordered_ack_with_stale_option_ignored() {
     // Regression [AccECN P2 #5]: with SACK=false and timestamps=false, a reordered older ACK
@@ -2266,11 +2308,12 @@ fn rfc9768_no_sack_no_ts_reordered_ack_with_stale_option_ignored() {
     assert_eq!(cli.accecn_counters().3, (1001, 1000, 1));
 }
 
-#[test]
 //= https://www.rfc-editor.org/rfc/rfc9768#section-4
 //= type=test
 //# |  the TCP data receiver SHOULD ignore the ECN field on arriving
 //# |  data packets that are outside of the receiver's current window.
+
+#[test]
 fn rfc9768_partial_out_of_window_gro_counts_only_in_window_segments() {
     // Regression [AccECN P2 #6]: partially out-of-window GRO aggregate MUST count r_cep
     // and byte counters ONLY over the in-window accepted payload bytes (0 when completely trimmed).
@@ -2386,13 +2429,19 @@ fn rfc9768_handshake_syn_000_111_011_resets_connection() {
     }
 }
 
-#[test]
 //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.2.2
 //= type=test
 //# *  If a TCP Client in AccECN mode receives CE feedback in the TCP
 //# flags of a SYN/ACK, it MUST NOT increment s.cep (it remains at its
 //# initial value of 5) so that it stays in step with r.cep on the
 //# Server.
+
+//= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.2.2
+//= type=test
+//# Nonetheless, the TCP Client still triggers the congestion
+//# control actions necessary to respond to the CE feedback.
+
+#[test]
 fn rfc9768_client_syn_ce_feedback_reduces_initial_cwnd_to_1_smss() {
     // Regression [AccECN P2 #9]: when SYN-ACK reports CE (0b110) on the client's SYN,
     // the client MUST trigger its initial congestion response (cwnd = 1 SMSS) while keeping
@@ -2873,6 +2922,13 @@ fn rfc9768_server_handshake_option_fallback_stays_disabled_on_next_ack() {
     }
 }
 
+//= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.2.1
+//= type=test
+//# A host MAY omit an AccECN Option in any of the above three cases
+//# because of insufficient option space or because it has cached
+//# knowledge that the packet would be likely to be blocked on the path
+//# to the other host if it included an AccECN Option.
+
 #[test]
 fn rfc9768_reservation_packet_cap_omits_optional_accecn_option_no_output_too_small() {
     // Regression [Astra AccECN P2 #20]: `plan_output` MUST account for the reservation packet
@@ -3164,6 +3220,14 @@ fn rfc9768_reordered_older_sack_ack_with_unseen_option_does_not_fabricate_ace() 
         );
     }
 }
+
+//= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.2.3
+//= type=test
+//# If the TCP Client has successfully negotiated AccECN but does not
+//# receive an AccECN Option on the SYN/ACK (e.g., because is has been
+//# stripped by a middlebox or not sent by the Server), the Client
+//# switches into a mode that assumes that the AccECN Option is not
+//# available for this half-connection.
 
 #[test]
 fn rfc9768_local_sack_offer_with_non_sack_peer_does_not_fabricate_ce_wrap() {
@@ -3942,6 +4006,11 @@ fn rfc9768_spurious_retrans_delayed_ee0b_does_not_double_count_real_ce() {
     }
 }
 
+//= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.2.2
+//= type=test
+//# A Server MAY implement a test for such a case, but it
+//# is not required.
+
 #[test]
 fn rfc9768_duplicate_third_leg_handshake_ack_after_established_no_spurious_ce() {
     // Regression [Astra R3 P2 #5]: once a passive AccECN connection is `Established`, a
@@ -4660,6 +4729,15 @@ fn rfc9768_mixed_segment_lengths_exact_4ack_reproducer_no_phantom_opt_ahead() {
         "ACK 4 MUST advance s_cep 8 -> 9 (NOT 8 -> 17)"
     );
 }
+
+//= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.2.3
+//= type=test
+//# If a host is in the mode that assumes incoming AccECN Options are not
+//# available, but it receives an AccECN Option at any later point during
+//# the connection, this clearly indicates that AccECN Options are no
+//# longer blocked on the respective path, and the AccECN endpoint MAY
+//# switch out of the mode that assumes AccECN Options are not available
+//# for this half-connection.
 
 #[test]
 fn rfc9768_non_sack_ooo_eceb_preserves_credit_until_cum_ack_fills_gap() {
@@ -7334,6 +7412,12 @@ fn rfc9768_r7_9_sub_mss_eceb_wrap_deterministic_smss_bound() {
     }
 }
 
+//= https://www.rfc-editor.org/rfc/rfc9768#section-3.1.1
+//= type=test
+//# If SACK is implemented
+//# with AccECN, Duplicate Selective Acknowledgement (D-SACK) [RFC2883]
+//# MUST also be implemented.
+
 #[test]
 fn rfc9768_r7_10_mis_timeout_not_ect_retx_delayed_eceb_no_phantom_wrap() {
     // Regression [Astra R7 #10]: mis-timeout + Not-ECT retx of S0 (`ACK 2001, ACE 5, no opt`),
@@ -7402,6 +7486,15 @@ fn rfc9768_r7_10_mis_timeout_not_ect_retx_delayed_eceb_no_phantom_wrap() {
         "Reno cwnd MUST remain 2000 (not crushed to 1000 by phantom +8 CE)"
     );
 }
+
+//= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.2.5.2
+//= type=test
+//# If the ACE counter on an ACK seems to imply that the
+//# minimum number of newly CE-marked packets is greater than the number
+//# of newly acknowledged packets, the Data Sender SHOULD consider the
+//# ACE counter to be correct (and its count of control packets to be
+//# incomplete), unless it can be sure that it is counting all control
+//# packets correctly.
 
 #[test]
 fn rfc9768_r7_11_clean_rfc9768_handshake_and_post_handshake_feedback() {
@@ -8011,31 +8104,35 @@ fn rfc9768_r8_8_rto_prior_sacked_and_overflow_fallback() {
     }
 }
 
-#[test]
 //= https://www.rfc-editor.org/rfc/rfc9768#section-3.1.5
 //= type=test
 //# -  MUST NOT set ECT on any packet for the rest of the connection,
 //# if it has received or sent at least one valid SYN or Acceptable
 //# SYN/ACK with (AE,CWR,ECE) = (0,0,0) during the handshake.
+
 //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.2.2
 //= type=test
 //# *  If a TCP Client in AccECN mode receives a CE mark in the IP-ECN
 //# field of a SYN/ACK, it MUST increment r.cep, but no more than once
 //# no matter how many CE-marked SYN/ACKs it receives (i.e.,
 //# incremented from 5 to 6, but no further).
+
 //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.2.1
 //= type=test
 //# The TCP Client MUST NOT include an AccECN TCP Option on the SYN.
+
 //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.2.1
 //= type=test
 //# A TCP Server that confirms its support for AccECN (in response to an
 //# AccECN SYN from the Client as described in Section 3.1) SHOULD
 //# include an AccECN TCP Option on the SYN/ACK.
+
 //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.2.2
 //= type=test
 //# To expedite connection setup in deployment scenarios
 //# where AccECN path traversal might be problematic, the TCP Server
 //# SHOULD retransmit the SYN/ACK, but with no AccECN Option.
+
 //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.2.2
 //= type=test
 //# If this
@@ -8043,6 +8140,8 @@ fn rfc9768_r8_8_rto_prior_sacked_and_overflow_fallback() {
 //# Server SHOULD retransmit the SYN/ACK with (AE,CWR,ECE) = (0,0,0) and
 //# no AccECN Option, but it remains in AccECN feedback mode (per
 //# Section 3.1.5).
+
+#[test]
 fn rfc9768_server_synack_timeout_fallback_and_client_ce_synack_cap_once() {
     // RFC 9768 §3.2.3.2.2 (#1, #2) & §3.2.2.2 (#4) & §3.1.5 (#15):
     // Server SYN/ACK 1st timeout omits AccECN Option while keeping AccECN flags;
@@ -8097,23 +8196,26 @@ fn rfc9768_server_synack_timeout_fallback_and_client_ce_synack_cap_once() {
     assert_eq!(srv_ecn, 0, "§3.1.5 #15: server MUST NOT set ECT after sending (0,0,0) SYN/ACK");
 }
 
-#[test]
 //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.2.1
 //= type=test
 //# A TCP Client that has successfully negotiated AccECN SHOULD include
 //# an AccECN Option in the first ACK at the end of the three-way
 //# handshake.
+
 //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.2.1
 //= type=test
 //# However, this first ACK is not delivered reliably, so the
 //# TCP Client SHOULD also include an AccECN Option on the first data
 //# segment it sends (if it ever sends one).
+
 //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.2.2
 //= type=test
 //# If the TCP Client detects that the first data segment it sent with an
 //# AccECN Option was lost, in deployment scenarios where AccECN path
 //# traversal might be problematic, it SHOULD fall back to no AccECN
 //# Option on the retransmission.
+
+#[test]
 fn rfc9768_client_first_data_accecn_option_and_retx_fallback() {
     // RFC 9768 §3.2.3.2.1 (#5) & §3.2.3.2.2 (#5):
     // Client includes AccECN Option on its 1st data segment (so server still receives it if 3rd-leg
@@ -8157,19 +8259,13 @@ fn rfc9768_client_first_data_accecn_option_and_retx_fallback() {
     assert!(srv2.is_accecn());
 }
 
-#[test]
 //= https://www.rfc-editor.org/rfc/rfc9768#section-3.1.5
 //= type=test
 //# -  MUST reset the connection with a RST packet, if it receives
 //# 'Classic' ECN-setup SYN/ACK with (AE,CWR,ECE) = (0,0,1) and a
 //# SYN/ACK agreeing to use AccECN feedback during the same
 //# handshake.
-//= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.2.4
-//= type=test
-//# |  Note that the Data Sender MUST NOT test whether the arriving
-//# |  byte counters in an initial AccECN Option have been initialized
-//# |  to specific valid values -- the above checks solely test
-//# |  whether these fields have been incorrectly zeroed.
+
 //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.2.5
 //= type=test
 //# If either endpoint detects that the s.ceb counter has increased but
@@ -8179,6 +8275,8 @@ fn rfc9768_client_first_data_accecn_option_and_retx_fallback() {
 //# the Data Sender MUST disable sending ECN-capable packets for the
 //# remainder of the half-connection by setting the IP-ECN field in all
 //# subsequent packets to Not-ECT.
+
+#[test]
 fn rfc9768_handshake_classic_vs_accecn_synack_conflict_resets_and_custom_init_and_mangling() {
     // 1. RFC 9768 §3.1.5 (#6): simultaneous-open host receiving AccECN SYN then Classic SYN/ACK (0,0,1) -> RST.
     let t = tuple();
@@ -8241,12 +8339,6 @@ fn rfc9768_handshake_classic_vs_accecn_synack_conflict_resets_and_custom_init_an
     assert_eq!(ecn2, 0, "§3.2.3.2.5 #2: all subsequent packets MUST be Not-ECT after feedback mangling");
 }
 
-#[test]
-//= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.2.5.1
-//= type=test
-//# All
-//# that is necessary here is to require that these ACKs of ACKs MUST NOT
-//# contain any SACK blocks (which would normally not happen anyway).
 //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.3
 //= type=test
 //# If SACK has been negotiated [RFC2018], and the smallest
@@ -8254,12 +8346,8 @@ fn rfc9768_handshake_classic_vs_accecn_synack_conflict_resets_and_custom_init_an
 //# SACK blocks on a particular ACK, the Data Receiver MUST give
 //# precedence to the SACK option (total 18 octets), because loss
 //# feedback is more critical.
-//= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.3
-//= type=test
-//# If there is insufficient space to include an AccECN TCP Option
-//# containing the counter(s) that have changed since the previous
-//# AccECN TCP Option, then the entire AccECN TCP Option MUST be
-//# omitted.
+
+#[test]
 fn rfc9768_ack_of_acks_omits_sack_blocks_and_sack_precedence_over_accecn() {
     // 1. RFC 9768 §3.2.2.5.1 (#8): ACK of ACKs (3 CE pure ACKs with no unacked/OOO data) MUST NOT carry SACK blocks.
     let t = tuple();
@@ -8303,4 +8391,1899 @@ fn rfc9768_ack_of_acks_omits_sack_blocks_and_sack_precedence_over_accecn() {
         "§3.2.3.3 #6: entire AccECN option MUST be omitted when changed counters do not fit"
     );
     let _ = &mut cli;
+}
+
+//= https://www.rfc-editor.org/rfc/rfc9768#section-3.1.1
+//= type=test
+//# The TCP Client
+//# MUST NOT enter AccECN mode (or any feedback mode) before it has
+//# received the first SYN/ACK.
+
+//= https://www.rfc-editor.org/rfc/rfc9768#section-3.1.5
+//= type=test
+//# If for any reason a host is not willing to provide ECN feedback on a
+//# particular TCP connection, it SHOULD clear the AE, CWR, and ECE flags
+//# in all SYN and/or SYN/ACK packets that it sends.
+
+//= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.1
+//= type=test
+//# When a host enters AccECN mode, in its role as a Data Sender, it
+//# initializes its counters to s.cep = 5, s.e0b = s.e1b = 1, and s.ceb =
+//# 0.
+
+#[test]
+fn rfc9768_client_no_early_mode_unwilling_clear_flags_and_sender_init() {
+    let t = tuple();
+
+    // 1. Client MUST NOT enter AccECN or any ECN feedback mode before receiving the first SYN/ACK.
+    let mut cli = Connection::active(t, accecn_cfg(), 1000, 1).unwrap();
+    assert!(!cli.is_accecn(), "active open must not enter AccECN before SYN/ACK");
+    assert!(!cli.transport_info().ecn_negotiated, "must not negotiate ECN before SYN/ACK");
+    assert_eq!(cli.accecn_counters(), (0, 0, (0, 0, 0), (0, 0, 0)));
+
+    let (syn, syn_ecn) = tx_conn(&mut cli, 1).unwrap();
+    let syn_seg = wire::parse(ip_of(t), &syn).unwrap();
+    assert_eq!((syn_ecn, syn_seg.header.ace()), (0, 0b111));
+    assert!(!cli.is_accecn(), "sending SYN (1,1,1) must not enter AccECN mode early");
+    assert!(!cli.transport_info().ecn_negotiated);
+    assert_eq!(cli.accecn_counters(), (0, 0, (0, 0, 0), (0, 0, 0)));
+
+    // After 1st SYN RTO retransmission (still (1,1,1)), Client STILL has not entered any mode.
+    let dl1 = cli.next_deadline().unwrap();
+    cli.timeout(dl1).unwrap();
+    let (syn_retx, _) = tx_conn(&mut cli, dl1).unwrap();
+    assert_eq!(wire::parse(ip_of(t), &syn_retx).unwrap().header.ace(), 0b111);
+    assert!(!cli.is_accecn());
+    assert!(!cli.transport_info().ecn_negotiated);
+    assert_eq!(cli.accecn_counters(), (0, 0, (0, 0, 0), (0, 0, 0)));
+
+    // 2. Unwilling hosts clear all three (AE, CWR, ECE) flags on SYN and SYN/ACK.
+    let no_ecn_cfg = ConnectionConfig { ecn: false, ecn_initiate: false, accecn: false, ..accecn_cfg() };
+    let no_init_cfg = ConnectionConfig { ecn: true, ecn_initiate: false, accecn: true, ..accecn_cfg() };
+    for cfg in [no_ecn_cfg.clone(), no_init_cfg] {
+        let mut c = Connection::active(t, cfg, 1000, 1).unwrap();
+        let (s, _) = tx_conn(&mut c, 1).unwrap();
+        let sh = wire::parse(ip_of(t), &s).unwrap().header;
+        assert_eq!(sh.ace(), 0, "unwilling active SYN must clear (AE,CWR,ECE)=(0,0,0)");
+        assert!(!sh.ae && sh.flags & (CWR | ECE) == 0);
+    }
+    for peer_syn_ace in [0b111u8, 0b011] {
+        let mut h = Header {
+            source_port: t.local.port(), destination_port: t.remote.port(),
+            sequence: 1000, acknowledgment: 0, flags: SYN, ae: false, window: 32_768, urgent_pointer: 0,
+        };
+        h.set_ace(peer_syn_ace);
+        let raw = raw_seg(ip_of(t), h, &Options { mss: Some(1000), ..Options::default() }, &[]);
+        let seg = wire::parse(ip_of(t), &raw).unwrap();
+        let mut srv = Connection::passive_with_tc(reverse(t), no_ecn_cfg.clone(), 5000, 2, &seg, 0).unwrap();
+        let (sa, _) = tx_conn(&mut srv, 2).unwrap();
+        let sah = wire::parse(ip_of(reverse(t)), &sa).unwrap().header;
+        assert_eq!(sah.ace(), 0, "unwilling passive SYN/ACK must clear (AE,CWR,ECE)=(0,0,0)");
+        assert!(!sah.ae && sah.flags & (CWR | ECE) == 0);
+        assert!(!srv.is_accecn() && !srv.transport_info().ecn_negotiated);
+    }
+
+    // 3. Data Sender counter initialization (s.cep=5, s.e0b=s.e1b=1, s.ceb=0) upon entering AccECN.
+    let srv_init = Connection::passive_with_tc(reverse(t), accecn_cfg(), 5000, 2, &syn_seg, 0).unwrap();
+    assert!(srv_init.is_accecn());
+    assert_eq!(
+        srv_init.accecn_counters(),
+        (5, 5, (1, 0, 1), (1, 0, 1)),
+        "Server entering AccECN must initialize both r.* and s.* counters to (5, 1, 0, 1)"
+    );
+
+    let mut sa_no_opt_h = Header {
+        source_port: t.remote.port(), destination_port: t.local.port(),
+        sequence: 5000, acknowledgment: 1001, flags: SYN | ACK, ae: false, window: 32_768, urgent_pointer: 0,
+    };
+    sa_no_opt_h.set_ace(0b010);
+    let sa_no_opt = raw_seg(ip_of(reverse(t)), sa_no_opt_h, &Options { mss: Some(1000), ..Options::default() }, &[]);
+    rx_conn(&mut cli, ip_of(reverse(t)), dl1 + 1, 0, &sa_no_opt);
+    assert!(cli.is_accecn());
+    assert_eq!(
+        cli.accecn_counters(),
+        (5, 5, (1, 0, 1), (1, 0, 1)),
+        "Client entering AccECN on optionless SYN/ACK must initialize both r.* and s.* to (5, 1, 0, 1)"
+    );
+}
+
+//= https://www.rfc-editor.org/rfc/rfc9768#section-3.1.2
+//= type=test
+//# Then it MUST comply with [RFC3168].
+
+#[test]
+fn rfc9768_server_classic_ecn_fallback_full_rfc3168_data_phase() {
+    let t = tuple();
+    let classic_cli_cfg = ConnectionConfig { ecn: true, ecn_initiate: true, accecn: false, ..accecn_cfg() };
+    let (mut cli, mut srv, syn, synack, _) = handshake_conns(classic_cli_cfg, accecn_cfg(), 0, 0);
+    assert_eq!(wire::parse(ip_of(t), &syn).unwrap().header.ace(), 0b011);
+    let sa_seg = wire::parse(ip_of(reverse(t)), &synack).unwrap();
+    assert_eq!((sa_seg.header.ace(), sa_seg.options.accecn), (0b001, None));
+    assert!(!srv.is_accecn() && srv.transport_info().ecn_negotiated);
+    assert_eq!(srv.state(), crate::State::Established);
+
+    // 1. Server transmits fresh data with ECT(0) and AE=0.
+    srv.write(&vec![0xaa; 4000]).unwrap();
+    let mut srv_pkts = Vec::new();
+    for k in 0..4u64 {
+        let (p, ecn) = tx_conn(&mut srv, 10 + k).unwrap();
+        let seg = wire::parse(ip_of(reverse(t)), &p).unwrap();
+        assert_eq!(ecn, 2, "Classic ECN fallback server must set ECT(0) on fresh data");
+        assert!(!seg.header.ae && seg.header.flags & CWR == 0);
+        srv_pkts.push(p);
+    }
+
+    // 2. Incoming CE data -> Server echoes ECE with AE=0; incoming CWR clears ECE.
+    cli.write(&[0x11; 200]).unwrap();
+    let (c1, c1_ecn) = tx_conn(&mut cli, 20).unwrap();
+    assert_eq!(c1_ecn, 2);
+    rx_conn(&mut srv, ip_of(t), 21, 3, &c1); // CE!
+    let (ack_ce, ack_ce_ecn) = tx_conn(&mut srv, 21).unwrap();
+    let ack_ce_seg = wire::parse(ip_of(reverse(t)), &ack_ce).unwrap();
+    assert_eq!(ack_ce_ecn, 0);
+    assert!(!ack_ce_seg.header.ae && ack_ce_seg.header.flags & ECE != 0, "Server must echo ECE on CE");
+
+    let cwr_h = Header {
+        source_port: t.local.port(), destination_port: t.remote.port(),
+        sequence: 1201, acknowledgment: 5001, flags: ACK | CWR, ae: false, window: 65_535, urgent_pointer: 0,
+    };
+    let cwr_seg = raw_seg(ip_of(t), cwr_h, &Options::default(), &[0x22; 100]);
+    rx_conn(&mut srv, ip_of(t), 22, 2, &cwr_seg);
+    let (ack_cwr, _) = tx_conn(&mut srv, 22).unwrap();
+    let ack_cwr_seg = wire::parse(ip_of(reverse(t)), &ack_cwr).unwrap();
+    assert!(!ack_cwr_seg.header.ae && ack_cwr_seg.header.flags & ECE == 0, "CWR must clear Server ECE");
+
+    // 3. Incoming ECE ACK while Server has data in flight -> cwnd cuts and next fresh data sets CWR once.
+    let cwnd_before = srv.transport_info().cwnd;
+    let ece_ack_h = Header {
+        source_port: t.local.port(), destination_port: t.remote.port(),
+        sequence: 1301, acknowledgment: 5001 + 3000, flags: ACK | ECE, ae: false, window: 65_535, urgent_pointer: 0,
+    };
+    let ece_ack = raw_seg(ip_of(t), ece_ack_h, &Options::default(), &[]);
+    rx_conn(&mut srv, ip_of(t), 25, 0, &ece_ack);
+    assert!(srv.transport_info().cwnd < cwnd_before, "Classic ECN server must reduce cwnd on ECE");
+
+    srv.write(&vec![0xbb; 2000]).unwrap();
+    let (fresh1, ecn1) = tx_conn(&mut srv, 26).unwrap();
+    let fresh1_seg = wire::parse(ip_of(reverse(t)), &fresh1).unwrap();
+    assert_eq!(ecn1, 2);
+    assert!(!fresh1_seg.header.ae && fresh1_seg.header.flags & CWR != 0, "first fresh data after ECE must set CWR");
+    let ack_f1 = raw_seg(
+        ip_of(t),
+        Header { acknowledgment: 5001 + 5000, flags: ACK, ..ece_ack_h },
+        &Options::default(),
+        &[],
+    );
+    rx_conn(&mut srv, ip_of(t), 27, 0, &ack_f1);
+    let (fresh2, ecn2) = tx_conn(&mut srv, 28).unwrap();
+    let fresh2_seg = wire::parse(ip_of(reverse(t)), &fresh2).unwrap();
+    assert_eq!(ecn2, 2);
+    assert!(!fresh2_seg.header.ae && fresh2_seg.header.flags & CWR == 0, "second fresh data clears CWR");
+    let _ = srv_pkts;
+}
+
+//= https://www.rfc-editor.org/rfc/rfc9768#section-3.1.2
+//= type=test
+//# Host A MUST then enter the same feedback mode as it would have
+//# entered had it been a responding host and received the same SYN.
+
+//= https://www.rfc-editor.org/rfc/rfc9768#section-3.1.2
+//= type=test
+//# Then host A MUST send the same SYN/ACK as it would have sent had
+//# it been a responding host.
+
+#[test]
+fn rfc9768_simultaneous_open_mode_matrix_and_syn_timeout_synack() {
+    let t = tuple();
+    let mk_crossing_syn = |ace: u8| {
+        let mut h = Header {
+            source_port: t.remote.port(), destination_port: t.local.port(),
+            sequence: 5000, acknowledgment: 0, flags: SYN, ae: false, window: 32_768, urgent_pointer: 0,
+        };
+        h.set_ace(ace);
+        raw_seg(ip_of(reverse(t)), h, &Options { mss: Some(1000), ..Options::default() }, &[])
+    };
+
+    // 1. Simultaneous-open feedback mode & SYN/ACK matrix with 0 prior SYN timeouts:
+    //    (1,1,1) across all 4 IP-ECN values, forward-compat (1,0,0), Classic (0,1,1), Not-ECN (0,0,0).
+    for (syn_ace, syn_tc, exp_accecn, exp_ecn_neg, exp_sa_ace, exp_opt) in [
+        (0b111u8, 0u8, true, true, 0b010u8, true),
+        (0b111, 1, true, true, 0b011, true),
+        (0b111, 2, true, true, 0b100, true),
+        (0b111, 3, true, true, 0b110, true),
+        (0b100, 2, true, true, 0b100, true),
+        (0b011, 0, false, true, 0b001, false),
+        (0b000, 0, false, false, 0b000, false),
+    ] {
+        let mut a = Connection::active(t, accecn_cfg(), 1000, 1).unwrap();
+        let _ = tx_conn(&mut a, 1).unwrap();
+        let syn_b = mk_crossing_syn(syn_ace);
+        rx_conn(&mut a, ip_of(reverse(t)), 2, syn_tc, &syn_b);
+        assert_eq!(a.state(), crate::State::SynReceived);
+        assert_eq!(a.is_accecn(), exp_accecn, "syn_ace={syn_ace:#05b} tc={syn_tc}");
+        assert_eq!(a.transport_info().ecn_negotiated, exp_ecn_neg, "syn_ace={syn_ace:#05b} tc={syn_tc}");
+
+        let (sa, sa_ecn) = tx_conn(&mut a, 2).unwrap();
+        let sa_seg = wire::parse(ip_of(t), &sa).unwrap();
+        assert_eq!(sa_ecn, 0);
+        assert_eq!(sa_seg.header.flags & (SYN | ACK), SYN | ACK);
+        assert_eq!(sa_seg.header.ace(), exp_sa_ace, "syn_ace={syn_ace:#05b} tc={syn_tc}");
+        assert_eq!(sa_seg.options.accecn.is_some(), exp_opt, "syn_ace={syn_ace:#05b} tc={syn_tc}");
+    }
+
+    // 2. Regression (RFC 9768 §3.1.2): after 1 SYN timeout (SYN #2 still sent with (1,1,1),
+    //    ecn_sent_plain == false), Host A's very first simultaneous-open SYN/ACK MUST emit proper
+    //    Table 2 AccECN flags + AccECN Option and keep send_ect == true (and (0,0,1) for Classic).
+    for (syn_tc, exp_sa_ace) in [(0u8, 0b010u8), (1, 0b011), (2, 0b100), (3, 0b110)] {
+        let mut a = Connection::active(t, accecn_cfg(), 1000, 1).unwrap();
+        let (syn1, _) = tx_conn(&mut a, 1).unwrap();
+        assert_eq!(wire::parse(ip_of(t), &syn1).unwrap().header.ace(), 0b111);
+
+        let dl1 = a.next_deadline().unwrap();
+        a.timeout(dl1).unwrap();
+        let (syn2, _) = tx_conn(&mut a, dl1).unwrap();
+        assert_eq!(wire::parse(ip_of(t), &syn2).unwrap().header.ace(), 0b111);
+
+        let syn_b = mk_crossing_syn(0b111);
+        rx_conn(&mut a, ip_of(reverse(t)), dl1 + 1, syn_tc, &syn_b);
+        assert_eq!(a.state(), crate::State::SynReceived);
+        assert!(a.is_accecn());
+
+        let (sa, _) = tx_conn(&mut a, dl1 + 1).unwrap();
+        let sa_seg = wire::parse(ip_of(t), &sa).unwrap();
+        assert_eq!(
+            sa_seg.header.ace(),
+            exp_sa_ace,
+            "syn_tc={syn_tc}: 1st sim-open SYN/ACK after 1 (1,1,1) SYN timeout must emit Table 2 ACE"
+        );
+        assert!(
+            sa_seg.options.accecn.is_some(),
+            "syn_tc={syn_tc}: 1st sim-open SYN/ACK after 1 (1,1,1) SYN timeout must include AccECN option"
+        );
+
+        let mut sa_b_h = Header {
+            source_port: t.remote.port(), destination_port: t.local.port(),
+            sequence: 5000, acknowledgment: 1001, flags: SYN | ACK, ae: false, window: 32_768, urgent_pointer: 0,
+        };
+        sa_b_h.set_ace(0b010);
+        let sa_b = raw_seg(ip_of(reverse(t)), sa_b_h, &Options { mss: Some(1000), ..Options::default() }, &[]);
+        rx_conn(&mut a, ip_of(reverse(t)), dl1 + 2, 0, &sa_b);
+        assert_eq!(a.state(), crate::State::Established);
+        let _ = tx_conn(&mut a, dl1 + 2); // 3rd-leg ACK
+        assert!(a.transport_info().ecn_negotiated, "send_ect must remain enabled after 1 (1,1,1) SYN timeout");
+        a.write(b"sim-ect-ok").unwrap();
+        let (_, data_ecn) = tx_conn(&mut a, dl1 + 3).unwrap();
+        assert_eq!(data_ecn, 2, "fresh data must still carry ECT(0)");
+    }
+
+    // Crossing Classic ECN (0,1,1) SYN after 1 (1,1,1) SYN timeout -> emits Classic (0,0,1) SYN/ACK.
+    let mut a_classic = Connection::active(t, accecn_cfg(), 1000, 1).unwrap();
+    let _ = tx_conn(&mut a_classic, 1).unwrap();
+    let dl1 = a_classic.next_deadline().unwrap();
+    a_classic.timeout(dl1).unwrap();
+    let _ = tx_conn(&mut a_classic, dl1).unwrap();
+    let syn_classic = mk_crossing_syn(0b011);
+    rx_conn(&mut a_classic, ip_of(reverse(t)), dl1 + 1, 0, &syn_classic);
+    assert!(!a_classic.is_accecn() && a_classic.transport_info().ecn_negotiated);
+    let (sa_c, _) = tx_conn(&mut a_classic, dl1 + 1).unwrap();
+    assert_eq!(wire::parse(ip_of(t), &sa_c).unwrap().header.ace(), 0b001);
+}
+
+//= https://www.rfc-editor.org/rfc/rfc9768#section-3.1.2
+//= type=test
+//# When a TCP host enters TIME-WAIT or CLOSED
+//# state, it ought to ignore any previous state about the negotiation
+//# of AccECN for that connection and renegotiate the feedback mode
+//# according to Table 2.
+
+//= https://www.rfc-editor.org/rfc/rfc9768#section-3.1.3
+//= type=test
+//# |  For the avoidance of doubt, the behaviour described in the
+//# |  present specification applies whether or not the three
+//# |  remaining reserved TCP header flags are zero.
+
+#[test]
+fn rfc9768_time_wait_renegotiates_fresh_table2_and_reserved_flags_ignored() {
+    let t = tuple();
+
+    // Helper: set non-zero reserved bits (bytes[12] & 0x0e) and update TCP checksum (RFC 1624).
+    let set_reserved_bits = |pkt: &mut [u8], res_bits: u8| {
+        let old_word = u16::from_be_bytes([pkt[12], pkt[13]]);
+        pkt[12] = (pkt[12] & !0x0e) | (res_bits & 0x0e);
+        let new_word = u16::from_be_bytes([pkt[12], pkt[13]]);
+        let old_ck = u16::from_be_bytes([pkt[16], pkt[17]]);
+        let mut sum = u32::from(!old_ck) + u32::from(!old_word) + u32::from(new_word);
+        while (sum >> 16) != 0 {
+            sum = (sum & 0xffff) + (sum >> 16);
+        }
+        let new_ck = !(sum as u16);
+        pkt[16..18].copy_from_slice(&new_ck.to_be_bytes());
+    };
+
+    // 1. TIME-WAIT reopening renegotiates fresh Table 2 mode ((1,1,1), (0,1,1), (0,0,0)),
+    //    ignoring prior AccECN state (r.cep = 7).
+    let ts_cfg = ConnectionConfig { timestamps: true, ..accecn_cfg() };
+    for (reopen_ace, exp_sa_ace, exp_accecn, exp_ecn_neg) in [
+        (0b111u8, 0b010u8, true, true),
+        (0b011, 0b001, false, true),
+        (0b000, 0b000, false, false),
+    ] {
+        let mut srv = Endpoint::new(
+            EndpointConfig {
+                max_connections: 8,
+                max_listeners: 2,
+                reuse_time_wait: true,
+                connection: ts_cfg.clone(),
+                ..EndpointConfig::default()
+            },
+            [21; 32],
+            0,
+            |_| true,
+        )
+        .unwrap();
+        let mut cli = Endpoint::new(
+            EndpointConfig {
+                max_connections: 8,
+                max_listeners: 2,
+                connection: ts_cfg.clone(),
+                ..EndpointConfig::default()
+            },
+            [22; 32],
+            0,
+            |_| true,
+        )
+        .unwrap();
+        let listener = srv.listen(t.remote, 4).unwrap();
+        let cid1 = cli.connect(1, t.local, t.remote).unwrap();
+        let mut buf = [0u8; 2048];
+
+        // Complete initial AccECN handshake.
+        let p = cli.poll_transmit(1, &mut buf, 8).unwrap().packet.unwrap();
+        srv.input_with_traffic_class(2, p.ip, p.ecn, &buf[..p.len]).unwrap();
+        let p = srv.poll_transmit(2, &mut buf, 8).unwrap().packet.unwrap();
+        cli.input_with_traffic_class(3, p.ip, p.ecn, &buf[..p.len]).unwrap();
+        let p = cli.poll_transmit(3, &mut buf, 8).unwrap().packet.unwrap();
+        srv.input_with_traffic_class(4, p.ip, p.ecn, &buf[..p.len]).unwrap();
+        let sid1 = srv.accept(listener).unwrap();
+
+        // Advance server r.cep from 5 -> 7 via 2 CE-marked client data packets.
+        for step in 0..2u64 {
+            cli.write(cid1, &[0x55; 100]).unwrap();
+            let dp = cli.poll_transmit(10 + step, &mut buf, 8).unwrap().packet.unwrap();
+            srv.input_with_traffic_class(10 + step, dp.ip, 3, &buf[..dp.len]).unwrap();
+            let ap = srv.poll_transmit(10 + step, &mut buf, 8).unwrap().packet.unwrap();
+            cli.input_with_traffic_class(11 + step, ap.ip, ap.ecn, &buf[..ap.len]).unwrap();
+        }
+        assert_eq!(srv.slots[sid1.index()].as_ref().unwrap().connection.accecn_counters().0, 7);
+        let mut drain = [0u8; 256];
+        assert_eq!(srv.read(sid1, &mut drain).unwrap(), 200);
+
+        // Server initiates active close -> enters TIME-WAIT.
+        srv.close(sid1).unwrap();
+        let sfin = srv.poll_transmit(20, &mut buf, 8).unwrap().packet.unwrap();
+        cli.input_with_traffic_class(21, sfin.ip, sfin.ecn, &buf[..sfin.len]).unwrap();
+        let cack = cli.poll_transmit(21, &mut buf, 8).unwrap().packet.unwrap();
+        srv.input_with_traffic_class(22, cack.ip, cack.ecn, &buf[..cack.len]).unwrap();
+        cli.close(cid1).unwrap();
+        let cfin = cli.poll_transmit(23, &mut buf, 8).unwrap().packet.unwrap();
+        let cfin_seg = wire::parse(cfin.ip, &buf[..cfin.len]).unwrap();
+        let last_cli_seq = cfin_seg.header.sequence.wrapping_add(1);
+        let last_cli_ts = cfin_seg.options.timestamps.unwrap().0;
+        srv.input_with_traffic_class(24, cfin.ip, cfin.ecn, &buf[..cfin.len]).unwrap();
+        let _tw_ack = srv.poll_transmit(24, &mut buf, 8).unwrap().packet.unwrap();
+        srv.release(sid1).unwrap();
+        assert_eq!(srv.time_wait_connections(), 1);
+
+        // Reopen exact same 4-tuple from TIME-WAIT with fresh SYN carrying `reopen_ace`.
+        let mut reopen_h = Header {
+            source_port: t.local.port(), destination_port: t.remote.port(),
+            sequence: last_cli_seq.wrapping_add(1000), acknowledgment: 0,
+            flags: SYN, ae: false, window: 32_768, urgent_pointer: 0,
+        };
+        reopen_h.set_ace(reopen_ace);
+        let reopen_syn = raw_seg(
+            ip_of(t),
+            reopen_h,
+            &Options {
+                mss: Some(1000),
+                timestamps: Some((last_cli_ts.wrapping_add(100), 0)),
+                sack_permitted: true,
+                ..Options::default()
+            },
+            &[],
+        );
+        srv.input_with_traffic_class(100_000, ip_of(t), 0, &reopen_syn).unwrap();
+        assert_eq!(srv.time_wait_connections(), 0, "reopen_ace={reopen_ace:#05b}: must reopen TIME-WAIT");
+        let sa_p = srv.poll_transmit(100_000, &mut buf, 8).unwrap().packet.unwrap();
+        let sa_seg = wire::parse(sa_p.ip, &buf[..sa_p.len]).unwrap();
+        assert_eq!(sa_seg.header.ace(), exp_sa_ace, "reopen_ace={reopen_ace:#05b}: fresh Table 2 reply");
+        assert_eq!(sa_seg.options.accecn.is_some(), exp_accecn);
+
+        // Complete 3rd-leg ACK so listener accepts the fresh connection.
+        let mut a3_h = Header {
+            source_port: t.local.port(), destination_port: t.remote.port(),
+            sequence: reopen_h.sequence.wrapping_add(1),
+            acknowledgment: sa_seg.header.sequence.wrapping_add(1),
+            flags: ACK, ae: false, window: 32_768, urgent_pointer: 0,
+        };
+        if exp_accecn {
+            a3_h.set_ace(0b010);
+        }
+        let a3 = raw_seg(
+            ip_of(t),
+            a3_h,
+            &Options {
+                timestamps: Some((last_cli_ts.wrapping_add(101), sa_seg.options.timestamps.unwrap().0)),
+                accecn: exp_accecn
+                    .then(|| AccEcnOption::new(AccEcnOrder::Order0, 3, 1, 0, 1))
+                    .flatten(),
+                ..Options::default()
+            },
+            &[],
+        );
+        srv.input_with_traffic_class(100_001, ip_of(t), 0, &a3).unwrap();
+        let sid2 = srv.accept(listener).unwrap();
+        let conn2 = &srv.slots[sid2.index()].as_ref().unwrap().connection;
+        assert_eq!(conn2.is_accecn(), exp_accecn);
+        assert_eq!(conn2.transport_info().ecn_negotiated, exp_ecn_neg);
+        if exp_accecn {
+            assert_eq!(
+                conn2.accecn_counters(),
+                (5, 5, (1, 0, 1), (1, 0, 1)),
+                "reopened AccECN connection must start fresh at r.cep=5 (ignoring old r.cep=7)"
+            );
+        }
+    }
+
+    // 2. Non-zero reserved TCP header bits (bytes[12] & 0x0e != 0) MUST NOT alter AccECN behavior
+    //    on SYN, SYN/ACK, 3rd-leg ACK, post-handshake data/ACK, or Endpoint::input_batch.
+    for res_bits in [0x02u8, 0x04, 0x08, 0x0e] {
+        let mut cli = Connection::active(t, accecn_cfg(), 1000, 1).unwrap();
+        let (mut syn, _) = tx_conn(&mut cli, 1).unwrap();
+        set_reserved_bits(&mut syn, res_bits);
+        let syn_seg = wire::parse(ip_of(t), &syn).unwrap();
+        assert_eq!(syn_seg.header.ace(), 0b111);
+
+        let mut srv = Connection::passive_with_tc(reverse(t), accecn_cfg(), 5000, 2, &syn_seg, 0).unwrap();
+        assert!(srv.is_accecn());
+        let (mut synack, _) = tx_conn(&mut srv, 2).unwrap();
+        set_reserved_bits(&mut synack, res_bits);
+        rx_conn(&mut cli, ip_of(reverse(t)), 3, 0, &synack);
+        assert!(cli.is_accecn());
+        let (mut ack3, _) = tx_conn(&mut cli, 3).unwrap();
+        set_reserved_bits(&mut ack3, res_bits);
+        rx_conn(&mut srv, ip_of(t), 4, 0, &ack3);
+        assert_eq!((cli.state(), srv.state()), (crate::State::Established, crate::State::Established));
+
+        confirm_peer_established(&mut cli, 5001, 1001);
+        cli.write(&[0xab; 1000]).unwrap();
+        let (mut data, _) = tx_conn(&mut cli, 10).unwrap();
+        set_reserved_bits(&mut data, res_bits);
+        rx_conn(&mut srv, ip_of(t), 11, 3, &data); // CE!
+        assert_eq!(srv.accecn_counters().0, 6, "res_bits={res_bits:#x}: CE data must increment r_cep");
+        let (mut ack, _) = tx_conn(&mut srv, 11).unwrap();
+        assert_eq!(wire::parse(ip_of(reverse(t)), &ack).unwrap().header.ace(), 6);
+        set_reserved_bits(&mut ack, res_bits);
+        let cwnd_before = cli.transport_info().cwnd;
+        rx_conn(&mut cli, ip_of(reverse(t)), 12, 0, &ack);
+        assert_eq!(cli.accecn_counters().1, 6, "res_bits={res_bits:#x}: ACE must decode identically");
+        assert!(cli.transport_info().cwnd < cwnd_before);
+    }
+
+    // Batch RX path with non-zero reserved bits diverts safely to scalar slow path with identical AccECN.
+    let (mut cli_ep, mut srv_ep, cid_b, sid_b) = ep_pair_accecn(accecn_cfg(), accecn_cfg());
+    let mut b = [0u8; 2048];
+    cli_ep.write(cid_b, &[0xcd; 500]).unwrap();
+    let dp = cli_ep.poll_transmit(10, &mut b, 8).unwrap().packet.unwrap();
+    let mut wire_bytes = b[..dp.len].to_vec();
+    set_reserved_bits(&mut wire_bytes, 0x0e);
+    let mut batch = [BatchSegment {
+        ip: dp.ip,
+        traffic_class: 3,
+        tcp: wire_bytes.as_slice(),
+        metadata: RxPacketMetadata::default(),
+        backing: None,
+        rss_hash: 0,
+    }];
+    let summary = srv_ep.input_batch(11, &mut batch).unwrap();
+    assert_eq!(summary.processed, 1);
+    assert_eq!(srv_ep.slots[sid_b.index()].as_ref().unwrap().connection.accecn_counters().0, 6);
+}
+
+//= https://www.rfc-editor.org/rfc/rfc9768#section-3.1.5
+//= type=test
+//# -  MUST NOT switch into a different feedback mode from the one it
+//# first entered according to Table 2, no matter whether it
+//# subsequently receives valid SYNs or Acceptable SYN/ACKs of
+//# different types;
+
+//= https://www.rfc-editor.org/rfc/rfc9768#section-3.1.5
+//= type=test
+//# -  SHOULD ignore the TCP-ECN flags in SYNs or SYN/ACKs that are
+//# received after the implementation reaches the ESTABLISHED
+//# state, in line with the general TCP approach [RFC9293];
+
+//= https://www.rfc-editor.org/rfc/rfc9768#section-3.1.5
+//= type=test
+//# -  MUST feed back the IP-ECN field on the latest valid SYN or
+//# acceptable SYN/ACK to arrive.
+
+#[test]
+fn rfc9768_classic_ecn_no_mode_switch_post_established_and_latest_syn_ip_ecn() {
+    let t = tuple();
+
+    // 1. Regression (RFC 9768 §3.1.5): AccECN-capable host that entered ClassicEcn receives
+    //    (a) a valid retransmitted (0,0,0) SYN (server) or (b) an Acceptable (0,0,0) SYN/ACK
+    //    (simultaneous open) -> MUST stay in ClassicEcn (continue ECE echo + ECE cwnd cut)
+    //    while suppressing outgoing ECT!
+    {
+        // (a) Server entered ClassicEcn on (0,1,1) SYN, then receives valid (0,0,0) SYN.
+        let mut syn_h = Header {
+            source_port: t.local.port(), destination_port: t.remote.port(),
+            sequence: 1000, acknowledgment: 0, flags: SYN, ae: false, window: 32_768, urgent_pointer: 0,
+        };
+        syn_h.set_ace(0b011);
+        let syn_classic = raw_seg(ip_of(t), syn_h, &Options { mss: Some(1000), ..Options::default() }, &[]);
+        let syn_classic_seg = wire::parse(ip_of(t), &syn_classic).unwrap();
+        let mut srv = Connection::passive_with_tc(reverse(t), accecn_cfg(), 5000, 1, &syn_classic_seg, 0).unwrap();
+        let (sa1, _) = tx_conn(&mut srv, 1).unwrap();
+        assert_eq!(wire::parse(ip_of(reverse(t)), &sa1).unwrap().header.ace(), 0b001);
+
+        syn_h.set_ace(0b000);
+        let syn_plain = raw_seg(ip_of(t), syn_h, &Options { mss: Some(1000), ..Options::default() }, &[]);
+        rx_conn(&mut srv, ip_of(t), 2, 0, &syn_plain);
+        let _ = tx_conn(&mut srv, 2); // retransmitted SYN/ACK
+
+        let ack3_h = Header {
+            source_port: t.local.port(), destination_port: t.remote.port(),
+            sequence: 1001, acknowledgment: 5001, flags: ACK, ae: false, window: 65_535, urgent_pointer: 0,
+        };
+        let ack3 = raw_seg(ip_of(t), ack3_h, &Options::default(), &[]);
+        rx_conn(&mut srv, ip_of(t), 3, 0, &ack3);
+        assert_eq!(srv.state(), crate::State::Established);
+        assert!(!srv.is_accecn());
+
+        // Outgoing data MUST be Not-ECT (ecn == 0), preserving RFC 3168 §6.1.1/§6.1.1.1.
+        srv.write(&vec![0xaa; 4000]).unwrap();
+        for k in 0..4u64 {
+            let (_, ecn) = tx_conn(&mut srv, 10 + k).unwrap();
+            assert_eq!(ecn, 0, "ClassicEcn server after (0,0,0) SYN must suppress outgoing ECT");
+        }
+        // Incoming CE data MUST still echo ECE (ClassicEcn feedback mode preserved!).
+        let ce_data = raw_seg(ip_of(t), ack3_h, &Options::default(), &[0x11; 100]);
+        rx_conn(&mut srv, ip_of(t), 20, 3, &ce_data);
+        let (echo_ack, _) = tx_conn(&mut srv, 20).unwrap();
+        let echo_seg = wire::parse(ip_of(reverse(t)), &echo_ack).unwrap();
+        assert!(!echo_seg.header.ae && echo_seg.header.flags & ECE != 0, "must stay in ClassicEcn and echo ECE");
+        // Incoming ECE ACK MUST still trigger ClassicEcn congestion response!
+        let cwnd_before = srv.transport_info().cwnd;
+        let ece_ack = raw_seg(
+            ip_of(t),
+            Header { sequence: 1101, acknowledgment: 5001 + 2000, flags: ACK | ECE, ..ack3_h },
+            &Options::default(),
+            &[],
+        );
+        rx_conn(&mut srv, ip_of(t), 25, 0, &ece_ack);
+        assert!(srv.transport_info().cwnd < cwnd_before, "ClassicEcn server must still react to ECE after (0,0,0) SYN");
+    }
+    {
+        // (b) Simultaneous open: Host A entered ClassicEcn on crossing (0,1,1) SYN, then receives
+        //     Acceptable (0,0,0) SYN/ACK -> stays in ClassicEcn while sending Not-ECT!
+        let mut a = Connection::active(t, accecn_cfg(), 1000, 1).unwrap();
+        let _ = tx_conn(&mut a, 1).unwrap();
+        let mut syn_b_h = Header {
+            source_port: t.remote.port(), destination_port: t.local.port(),
+            sequence: 5000, acknowledgment: 0, flags: SYN, ae: false, window: 32_768, urgent_pointer: 0,
+        };
+        syn_b_h.set_ace(0b011);
+        let syn_b = raw_seg(ip_of(reverse(t)), syn_b_h, &Options { mss: Some(1000), ..Options::default() }, &[]);
+        rx_conn(&mut a, ip_of(reverse(t)), 2, 0, &syn_b);
+        let (sa_a, _) = tx_conn(&mut a, 2).unwrap();
+        assert_eq!(wire::parse(ip_of(t), &sa_a).unwrap().header.ace(), 0b001);
+
+        let mut sa_b_h = Header { sequence: 5000, acknowledgment: 1001, flags: SYN | ACK, ..syn_b_h };
+        sa_b_h.set_ace(0b000);
+        let sa_b = raw_seg(ip_of(reverse(t)), sa_b_h, &Options { mss: Some(1000), ..Options::default() }, &[]);
+        rx_conn(&mut a, ip_of(reverse(t)), 3, 0, &sa_b);
+        assert_eq!(a.state(), crate::State::Established);
+        let _ = tx_conn(&mut a, 3); // ACK
+
+        a.write(&vec![0xbb; 4000]).unwrap();
+        for k in 0..4u64 {
+            let (_, ecn) = tx_conn(&mut a, 10 + k).unwrap();
+            assert_eq!(ecn, 0, "ClassicEcn sim-open host after (0,0,0) SYN/ACK must send Not-ECT");
+        }
+        let ce_in = raw_seg(
+            ip_of(reverse(t)),
+            Header { sequence: 5001, acknowledgment: 1001, flags: ACK, ..syn_b_h },
+            &Options::default(),
+            &[0x22; 100],
+        );
+        rx_conn(&mut a, ip_of(reverse(t)), 20, 3, &ce_in);
+        let (echo_a, _) = tx_conn(&mut a, 20).unwrap();
+        let echo_a_seg = wire::parse(ip_of(t), &echo_a).unwrap();
+        assert!(!echo_a_seg.header.ae && echo_a_seg.header.flags & ECE != 0, "sim-open ClassicEcn must echo ECE");
+
+        let cwnd_before = a.transport_info().cwnd;
+        let ece_in = raw_seg(
+            ip_of(reverse(t)),
+            Header { sequence: 5101, acknowledgment: 1001 + 2000, flags: ACK | ECE, ..syn_b_h },
+            &Options::default(),
+            &[],
+        );
+        rx_conn(&mut a, ip_of(reverse(t)), 25, 0, &ece_in);
+        assert!(a.transport_info().cwnd < cwnd_before, "sim-open ClassicEcn must still react to ECE");
+    }
+
+    // 2. Post-ESTABLISHED SYNs and SYN/ACKs with conflicting TCP-ECN flags MUST be ignored
+    //    (no RST, no mode switch, no send_ect disable, unchanged AccECN feedback).
+    {
+        let (mut cli, mut srv, _, _, _) = handshake_conns_confirmed(accecn_cfg(), accecn_cfg(), 0, 0);
+        for (flags, ace) in [
+            (SYN, 0b011u8),
+            (SYN, 0b000),
+            (SYN | ACK, 0b001),
+            (SYN | ACK, 0b000),
+        ] {
+            let mut h_to_srv = Header {
+                source_port: t.local.port(), destination_port: t.remote.port(),
+                sequence: 1000, acknowledgment: if flags & ACK != 0 { 5001 } else { 0 },
+                flags, ae: false, window: 32_768, urgent_pointer: 0,
+            };
+            h_to_srv.set_ace(ace);
+            let seg_srv = raw_seg(ip_of(t), h_to_srv, &Options::default(), &[]);
+            rx_conn(&mut srv, ip_of(t), 20, 0, &seg_srv);
+            if let Some((reply, _)) = tx_conn(&mut srv, 20) {
+                assert_eq!(wire::parse(ip_of(reverse(t)), &reply).unwrap().header.flags & wire::RST, 0);
+            }
+            assert_eq!(srv.state(), crate::State::Established);
+            assert!(srv.is_accecn() && srv.transport_info().ecn_negotiated);
+
+            let mut h_to_cli = Header {
+                source_port: t.remote.port(), destination_port: t.local.port(),
+                sequence: 5000, acknowledgment: if flags & ACK != 0 { 1001 } else { 0 },
+                flags, ae: false, window: 32_768, urgent_pointer: 0,
+            };
+            h_to_cli.set_ace(ace);
+            let seg_cli = raw_seg(ip_of(reverse(t)), h_to_cli, &Options::default(), &[]);
+            rx_conn(&mut cli, ip_of(reverse(t)), 21, 0, &seg_cli);
+            if let Some((reply, _)) = tx_conn(&mut cli, 21) {
+                assert_eq!(wire::parse(ip_of(t), &reply).unwrap().header.flags & wire::RST, 0);
+            }
+            assert_eq!(cli.state(), crate::State::Established);
+            assert!(cli.is_accecn() && cli.transport_info().ecn_negotiated);
+        }
+        // Verify both endpoints still send ECT(0) and encode live AccECN feedback.
+        cli.write(b"still-accecn").unwrap();
+        let (d, d_ecn) = tx_conn(&mut cli, 30).unwrap();
+        assert_eq!(d_ecn, 2);
+        rx_conn(&mut srv, ip_of(t), 31, 3, &d);
+        let (a, _) = tx_conn(&mut srv, 31).unwrap();
+        assert_eq!(wire::parse(ip_of(reverse(t)), &a).unwrap().header.ace(), 6);
+    }
+
+    // 3. Server feeds back the IP-ECN codepoint of the LATEST valid SYN to arrive (r.cep stays 5).
+    {
+        let mut cli = Connection::active(t, accecn_cfg(), 1000, 1).unwrap();
+        let (syn, _) = tx_conn(&mut cli, 1).unwrap();
+        let syn_seg = wire::parse(ip_of(t), &syn).unwrap();
+        let mut srv = Connection::passive_with_tc(reverse(t), accecn_cfg(), 5000, 2, &syn_seg, 0).unwrap();
+        let (sa1, _) = tx_conn(&mut srv, 2).unwrap();
+        assert_eq!(wire::parse(ip_of(reverse(t)), &sa1).unwrap().header.ace(), 0b010);
+        assert_eq!(srv.accecn_counters().0, 5);
+
+        for (i, (next_tc, exp_ace)) in [(2u8, 0b100u8), (3, 0b110), (1, 0b011)].into_iter().enumerate() {
+            let now = 10 + i as u64;
+            rx_conn(&mut srv, ip_of(t), now, next_tc, &syn);
+            let (sa_n, _) = tx_conn(&mut srv, now).unwrap();
+            assert_eq!(
+                wire::parse(ip_of(reverse(t)), &sa_n).unwrap().header.ace(),
+                exp_ace,
+                "latest retransmitted SYN with tc={next_tc} must update SYN/ACK Table 2 flags"
+            );
+            assert_eq!(srv.accecn_counters().0, 5, "CE on retransmitted SYN must not increment r.cep");
+        }
+    }
+}
+
+//= https://www.rfc-editor.org/rfc/rfc9768#section-3.1.5
+//= type=test
+//# -  is still obliged to respond appropriately to congestion
+//# feedback, even when it is solely sending non-ECN-capable
+//# packets (for rationale, some examples and some exceptions see
+//# Sections 3.2.2.3 and 3.2.2.4);
+
+//= https://www.rfc-editor.org/rfc/rfc9768#section-3.1.5
+//= type=test
+//# -  is still obliged to respond appropriately to congestion
+//# feedback, even if it has sent or received a SYN or SYN/ACK
+//# packet with (AE,CWR,ECE) = (0,0,0) during the handshake;
+
+//= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.2.3
+//= type=test
+//# However, the TCP Client MUST
+//# remain in the AccECN feedback mode and it MUST continue to feed
+//# back any ECN markings on arriving packets (in its role as Data
+//# Receiver).
+
+//= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.2.3
+//= type=test
+//# However, the Server
+//# MUST remain in the AccECN feedback mode and it MUST continue to
+//# feed back any ECN markings on arriving packets (in its role as
+//# Data Receiver).
+
+#[test]
+fn rfc9768_mangling_feedback_and_congestion_response_while_not_ect_or_zero_hs() {
+    let t = tuple();
+
+    // 1. Mangled Client (SYN Not-ECT -> SYN/ACK reports ECT(0) 0b100):
+    //    - sends solely Not-ECT data,
+    //    - STILL feeds back incoming ECT(0)/ECT(1)/CE packets (r.cep, ACE, byte counters), AND
+    //    - STILL reduces cwnd on post-handshake CE feedback!
+    {
+        let mut cli = Connection::active(t, accecn_cfg(), 1000, 1).unwrap();
+        let _ = tx_conn(&mut cli, 1).unwrap();
+        let mut sa_h = Header {
+            source_port: t.remote.port(), destination_port: t.local.port(),
+            sequence: 5000, acknowledgment: 1001, flags: SYN | ACK, ae: false, window: 65_535, urgent_pointer: 0,
+        };
+        sa_h.set_ace(0b100); // mangled Not-ECT -> ECT(0)
+        let sa = raw_seg(ip_of(reverse(t)), sa_h, &Options { mss: Some(1000), ..Options::default() }, &[]);
+        rx_conn(&mut cli, ip_of(reverse(t)), 2, 0, &sa);
+        assert!(cli.is_accecn() && cli.accecn_bleached() && !cli.transport_info().ecn_negotiated);
+        let _ = tx_conn(&mut cli, 2).unwrap(); // 3rd-leg ACK
+        confirm_peer_established(&mut cli, 5001, 1001);
+
+        // Deliver incoming ECT(0) 200B, ECT(1) 150B, and CE 300B -> Client feeds back all of them.
+        let mut in_h = Header {
+            source_port: t.remote.port(), destination_port: t.local.port(),
+            sequence: 5001, acknowledgment: 1001, flags: ACK, ae: false, window: 65_535, urgent_pointer: 0,
+        };
+        in_h.set_ace(5);
+        for (i, (len, tc)) in [(200usize, 2u8), (150, 1), (300, 3)].into_iter().enumerate() {
+            let now = 10 + i as u64;
+            let p = raw_seg(ip_of(reverse(t)), in_h, &Options::default(), &vec![0x42; len]);
+            rx_conn(&mut cli, ip_of(reverse(t)), now, tc, &p);
+            in_h.sequence = in_h.sequence.wrapping_add(len as u32);
+            let (ack, _) = tx_conn(&mut cli, now).unwrap();
+            let aseg = wire::parse(ip_of(t), &ack).unwrap();
+            if tc == 3 {
+                assert_eq!(aseg.header.ace(), 6);
+                assert_eq!(aseg.options.accecn.and_then(|o| o.eceb()), Some(300));
+            }
+        }
+        assert_eq!(cli.accecn_counters().0, 6);
+        assert_eq!(cli.accecn_counters().2, (201, 300, 151));
+
+        // Client sends Not-ECT data and STILL cuts cwnd when post-handshake CE feedback arrives!
+        cli.write(&vec![0xaa; 2000]).unwrap();
+        let (_, ecn1) = tx_conn(&mut cli, 20).unwrap();
+        let (_, ecn2) = tx_conn(&mut cli, 21).unwrap();
+        assert_eq!((ecn1, ecn2), (0, 0));
+        let cwnd_before = cli.transport_info().cwnd;
+        let mut ce_fb_h = Header { acknowledgment: 1001 + 1000, ..in_h };
+        ce_fb_h.set_ace(6);
+        let ce_fb = raw_seg(ip_of(reverse(t)), ce_fb_h, &Options::default(), &[]);
+        rx_conn(&mut cli, ip_of(reverse(t)), 25, 0, &ce_fb);
+        assert_eq!(cli.accecn_counters().1, 6);
+        assert!(cli.transport_info().cwnd < cwnd_before, "Not-ECT AccECN sender must still cut cwnd on CE feedback");
+    }
+
+    // 2. Mangled Server (Not-ECT SYN/ACK -> 3rd-leg ACK reports 0b011/0b100/0b110):
+    //    disables Server ECT while continuing AccECN receiver feedback on arriving CE/ECT data.
+    for mangled_ace in [0b011u8, 0b100, 0b110] {
+        let mut cli = Connection::active(t, accecn_cfg(), 1000, 1).unwrap();
+        let (syn, _) = tx_conn(&mut cli, 1).unwrap();
+        let syn_seg = wire::parse(ip_of(t), &syn).unwrap();
+        let mut srv = Connection::passive_with_tc(reverse(t), accecn_cfg(), 5000, 2, &syn_seg, 0).unwrap();
+        let _ = tx_conn(&mut srv, 2).unwrap();
+        let mut a3_h = Header {
+            source_port: t.local.port(), destination_port: t.remote.port(),
+            sequence: 1001, acknowledgment: 5001, flags: ACK, ae: false, window: 65_535, urgent_pointer: 0,
+        };
+        a3_h.set_ace(mangled_ace);
+        let a3 = raw_seg(ip_of(t), a3_h, &Options::default(), &[]);
+        rx_conn(&mut srv, ip_of(t), 3, 0, &a3);
+        assert!(srv.is_accecn() && srv.accecn_bleached() && !srv.transport_info().ecn_negotiated);
+
+        srv.write(b"not-ect-srv").unwrap();
+        let (_, srv_ecn) = tx_conn(&mut srv, 4).unwrap();
+        assert_eq!(srv_ecn, 0, "mangled_ace={mangled_ace:#05b}: server must send Not-ECT");
+
+        let mut d_h = Header { sequence: 1001, acknowledgment: 5001, ..a3_h };
+        d_h.set_ace(if mangled_ace == 0b110 { 6 } else { 5 });
+        let d_e0 = raw_seg(ip_of(t), d_h, &Options::default(), &[0x11; 250]);
+        rx_conn(&mut srv, ip_of(t), 10, 2, &d_e0);
+        let (ack_e0, _) = tx_conn(&mut srv, 10).unwrap();
+        assert_eq!(wire::parse(ip_of(reverse(t)), &ack_e0).unwrap().options.accecn.and_then(|o| o.ee0b()), Some(251));
+
+        d_h.sequence = 1251;
+        let d_ce = raw_seg(ip_of(t), d_h, &Options::default(), &[0x22; 350]);
+        rx_conn(&mut srv, ip_of(t), 11, 3, &d_ce);
+        let (ack_ce, _) = tx_conn(&mut srv, 11).unwrap();
+        let ack_ce_seg = wire::parse(ip_of(reverse(t)), &ack_ce).unwrap();
+        assert_eq!(srv.accecn_counters().0, 6);
+        assert_eq!(srv.accecn_counters().2, (251, 350, 1));
+        assert_eq!(ack_ce_seg.header.ace(), 6);
+        assert_eq!(ack_ce_seg.options.accecn.and_then(|o| o.eceb()), Some(350));
+    }
+
+    // 3. Respond to post-handshake CE feedback after sending or receiving (0,0,0) SYN or SYN/ACK.
+    // (a) Server received (0,0,0) retransmitted SYN during handshake.
+    {
+        let mut cli = Connection::active(t, accecn_cfg(), 1000, 1).unwrap();
+        let (syn1, _) = tx_conn(&mut cli, 1).unwrap();
+        let syn1_seg = wire::parse(ip_of(t), &syn1).unwrap();
+        let mut srv = Connection::passive_with_tc(reverse(t), accecn_cfg(), 5000, 2, &syn1_seg, 0).unwrap();
+        let _ = tx_conn(&mut srv, 2).unwrap();
+        let mut syn0_h = syn1_seg.header;
+        syn0_h.set_ace(0b000);
+        let syn0 = raw_seg(ip_of(t), syn0_h, &Options { mss: Some(1000), ..Options::default() }, &[]);
+        rx_conn(&mut srv, ip_of(t), 3, 0, &syn0);
+        let _ = tx_conn(&mut srv, 3).unwrap();
+        let mut a3_h = Header {
+            source_port: t.local.port(), destination_port: t.remote.port(),
+            sequence: 1001, acknowledgment: 5001, flags: ACK, ae: false, window: 65_535, urgent_pointer: 0,
+        };
+        a3_h.set_ace(0b010);
+        rx_conn(&mut srv, ip_of(t), 4, 0, &raw_seg(ip_of(t), a3_h, &Options::default(), &[]));
+
+        srv.write(&vec![0xaa; 2000]).unwrap();
+        assert_eq!(tx_conn(&mut srv, 10).unwrap().1, 0);
+        assert_eq!(tx_conn(&mut srv, 11).unwrap().1, 0);
+        let cwnd_before = srv.transport_info().cwnd;
+        assert!(cwnd_before > 1000);
+        let mut fb_h = Header { acknowledgment: 6001, ..a3_h };
+        fb_h.set_ace(6);
+        rx_conn(&mut srv, ip_of(t), 15, 0, &raw_seg(ip_of(t), fb_h, &Options::default(), &[]));
+        assert_eq!(srv.accecn_counters().1, 6);
+        assert!(srv.transport_info().cwnd < cwnd_before, "Server must respond to CE after (0,0,0) SYN");
+    }
+    // (b) Server sent (0,0,0) SYN/ACK after 2 SYN/ACK timeouts.
+    {
+        let mut cli = Connection::active(t, accecn_cfg(), 1000, 1).unwrap();
+        let (syn, _) = tx_conn(&mut cli, 1).unwrap();
+        let syn_seg = wire::parse(ip_of(t), &syn).unwrap();
+        let mut srv = Connection::passive_with_tc(reverse(t), accecn_cfg(), 5000, 2, &syn_seg, 0).unwrap();
+        let (sa0, _) = tx_conn(&mut srv, 2).unwrap();
+        let dl1 = srv.next_deadline().unwrap();
+        srv.timeout(dl1).unwrap();
+        let _ = tx_conn(&mut srv, dl1).unwrap();
+        let dl2 = srv.next_deadline().unwrap();
+        srv.timeout(dl2).unwrap();
+        let (sa2, _) = tx_conn(&mut srv, dl2).unwrap();
+        assert_eq!(wire::parse(ip_of(reverse(t)), &sa2).unwrap().header.ace(), 0b000);
+        rx_conn(&mut cli, ip_of(reverse(t)), dl2 + 1, 0, &sa0);
+        let (ack3, _) = tx_conn(&mut cli, dl2 + 1).unwrap();
+        rx_conn(&mut srv, ip_of(t), dl2 + 2, 0, &ack3);
+
+        // Open cwnd > 1 SMSS using clean Not-ECT segments + ACKs so cwnd reduction is observable.
+        let mut seq_ack = 5001u32;
+        let mut ts = dl2 + 10;
+        while srv.transport_info().cwnd < 4_000 {
+            srv.write(&vec![0x11; 1000]).unwrap();
+            assert_eq!(tx_conn(&mut srv, ts).unwrap().1, 0);
+            seq_ack = seq_ack.wrapping_add(1000);
+            let mut h = Header {
+                source_port: t.local.port(), destination_port: t.remote.port(),
+                sequence: 1001, acknowledgment: seq_ack, flags: ACK, ae: false, window: 65_535, urgent_pointer: 0,
+            };
+            h.set_ace(5);
+            rx_conn(&mut srv, ip_of(t), ts + 1, 0, &raw_seg(ip_of(t), h, &Options::default(), &[]));
+            ts += 2;
+        }
+        let cwnd_before = srv.transport_info().cwnd;
+        srv.write(&vec![0x22; 2000]).unwrap();
+        assert_eq!(tx_conn(&mut srv, ts).unwrap().1, 0);
+        assert_eq!(tx_conn(&mut srv, ts + 1).unwrap().1, 0);
+        let mut h_ce = Header {
+            source_port: t.local.port(), destination_port: t.remote.port(),
+            sequence: 1001, acknowledgment: seq_ack.wrapping_add(1000), flags: ACK, ae: false, window: 65_535, urgent_pointer: 0,
+        };
+        h_ce.set_ace(6);
+        rx_conn(&mut srv, ip_of(t), ts + 5, 0, &raw_seg(ip_of(t), h_ce, &Options::default(), &[]));
+        assert_eq!(srv.accecn_counters().1, 6);
+        assert!(srv.transport_info().cwnd < cwnd_before, "Server must respond to CE after sending (0,0,0) SYN/ACK");
+    }
+    // (c) Client received (0,0,0) SYN/ACK during simultaneous open.
+    {
+        let mut a = Connection::active(t, accecn_cfg(), 1000, 1).unwrap();
+        let _ = tx_conn(&mut a, 1).unwrap();
+        let mut syn_b_h = Header {
+            source_port: t.remote.port(), destination_port: t.local.port(),
+            sequence: 5000, acknowledgment: 0, flags: SYN, ae: false, window: 65_535, urgent_pointer: 0,
+        };
+        syn_b_h.set_ace(0b111);
+        rx_conn(&mut a, ip_of(reverse(t)), 2, 0, &raw_seg(ip_of(reverse(t)), syn_b_h, &Options { mss: Some(1000), ..Options::default() }, &[]));
+        let _ = tx_conn(&mut a, 2).unwrap();
+        let mut sa_b_h = Header { acknowledgment: 1001, flags: SYN | ACK, ..syn_b_h };
+        sa_b_h.set_ace(0b000);
+        rx_conn(&mut a, ip_of(reverse(t)), 3, 0, &raw_seg(ip_of(reverse(t)), sa_b_h, &Options { mss: Some(1000), ..Options::default() }, &[]));
+        let _ = tx_conn(&mut a, 3).unwrap();
+        let mut hs_ack_h = Header { sequence: 5001, acknowledgment: 1001, flags: ACK, ..syn_b_h };
+        hs_ack_h.set_ace(0b010);
+        rx_conn(&mut a, ip_of(reverse(t)), 4, 0, &raw_seg(ip_of(reverse(t)), hs_ack_h, &Options::default(), &[]));
+
+        a.write(&vec![0x33; 2000]).unwrap();
+        assert_eq!(tx_conn(&mut a, 10).unwrap().1, 0);
+        assert_eq!(tx_conn(&mut a, 11).unwrap().1, 0);
+        let cwnd_before = a.transport_info().cwnd;
+        assert!(cwnd_before > 1000);
+        let mut fb_h = Header { acknowledgment: 2001, ..hs_ack_h };
+        fb_h.set_ace(6);
+        rx_conn(&mut a, ip_of(reverse(t)), 15, 0, &raw_seg(ip_of(reverse(t)), fb_h, &Options::default(), &[]));
+        assert_eq!(a.accecn_counters().1, 6);
+        assert!(a.transport_info().cwnd < cwnd_before, "Client must respond to CE after (0,0,0) SYN/ACK");
+    }
+}
+
+//= https://www.rfc-editor.org/rfc/rfc9768#section-3.1.5
+//= type=test
+//# -  MUST NOT set CWR to indicate that it has received and responded
+//# to indications of congestion.
+
+//= https://www.rfc-editor.org/rfc/rfc9768#section-4
+//= type=test
+//# *  In Section 6.1.2 (The TCP Sender) of [RFC3168], all mentions of a
+//# congestion response to an ECN-Echo (ECE) ACK packet are updated by
+//# Section 3.2 of the present specification to mean an increment to
+//# the sender's count of CE-marked packets, s.cep.  And the
+//# requirements to set the CWR flag no longer apply, as specified in
+//# Section 3.1.5 of the present specification.
+
+#[test]
+fn rfc9768_sender_s_cep_congestion_response_and_no_classic_cwr() {
+    let t = tuple();
+    let cfg = ConnectionConfig {
+        congestion_algorithm: CongestionAlgorithm::Reno,
+        initial_window: InitialWindow::Iw10,
+        ..accecn_cfg()
+    };
+    let (mut cli, _srv, _, _, _) = handshake_conns_confirmed(cfg.clone(), cfg, 0, 0);
+    assert_eq!(cli.accecn_counters().0, 5, "r.cep == 5 (0b101) has CWR bit == 0");
+
+    // 1. ECN congestion response triggered by s.cep increment cuts cwnd AND omits classic CWR on next fresh data.
+    cli.write(&vec![0xaa; 6000]).unwrap();
+    for k in 0..6u64 {
+        let (_, ecn) = tx_conn(&mut cli, 10 + k).unwrap();
+        assert_eq!(ecn, 2);
+    }
+    let cwnd_before = cli.transport_info().cwnd;
+    let mut ack_h = Header {
+        source_port: t.remote.port(), destination_port: t.local.port(),
+        sequence: 5001, acknowledgment: 1001 + 5000, flags: ACK, ae: false, window: 65_535, urgent_pointer: 0,
+    };
+    ack_h.set_ace(6); // s.cep 5 -> 6
+    rx_conn(&mut cli, ip_of(reverse(t)), 20, 0, &raw_seg(ip_of(reverse(t)), ack_h, &Options::default(), &[]));
+    assert_eq!(cli.accecn_counters().1, 6);
+    assert!(cli.transport_info().cwnd < cwnd_before, "s.cep increment must cut cwnd");
+
+    cli.write(&vec![0xbb; 1000]).unwrap();
+    let (fresh, fresh_ecn) = tx_conn(&mut cli, 21).unwrap();
+    let fresh_seg = wire::parse(ip_of(t), &fresh).unwrap();
+    assert_eq!(fresh_ecn, 2);
+    assert_eq!(fresh_seg.header.flags & CWR, 0, "AccECN sender MUST NOT set classic CWR after ECN cut");
+    assert_eq!(fresh_seg.header.ace(), 5, "ACE must remain r.cep & 7 == 5 (not 7)");
+
+    // 2. Idle cwnd reduction also MUST NOT set classic CWR on fresh data under AccECN.
+    let cfg_idle = ConnectionConfig {
+        congestion_algorithm: CongestionAlgorithm::Reno,
+        initial_window: InitialWindow::Rfc5681,
+        ..accecn_cfg()
+    };
+    let (mut cli2, _srv2, _, _, _) = handshake_conns_confirmed(cfg_idle.clone(), cfg_idle, 0, 0);
+    assert_eq!(cli2.transport_info().cwnd, 4_000);
+    let mut seq_ack = 1001u32;
+    let mut e0b = 1u32;
+    let mut ts = 10u64;
+    for _ in 0..6 {
+        cli2.write(&vec![0x11; 1000]).unwrap();
+        assert_eq!(tx_conn(&mut cli2, ts).unwrap().1, 2);
+        seq_ack = seq_ack.wrapping_add(1000);
+        e0b += 1000;
+        let mut h = Header {
+            source_port: t.remote.port(), destination_port: t.local.port(),
+            sequence: 5001, acknowledgment: seq_ack, flags: ACK, ae: false, window: 65_535, urgent_pointer: 0,
+        };
+        h.set_ace(5);
+        let opt = AccEcnOption::new(AccEcnOrder::Order0, 1, e0b, 0, 0);
+        rx_conn(&mut cli2, ip_of(reverse(t)), ts + 1, 0, &raw_seg(ip_of(reverse(t)), h, &Options { accecn: opt, ..Options::default() }, &[]));
+        ts += 2;
+    }
+    let cwnd_before_idle = cli2.transport_info().cwnd;
+    assert!(cwnd_before_idle > 4_000);
+    let idle_now = ts + 5_000_000;
+    cli2.write(&vec![0xcc; 1000]).unwrap();
+    let (idle_pkt, idle_ecn) = tx_conn(&mut cli2, idle_now).unwrap();
+    let idle_seg = wire::parse(ip_of(t), &idle_pkt).unwrap();
+    assert!(cli2.transport_info().cwnd < cwnd_before_idle, "idle restart must reduce cwnd");
+    assert_eq!(idle_ecn, 2);
+    assert_eq!(idle_seg.header.flags & CWR, 0, "AccECN sender MUST NOT set classic CWR after idle cwnd cut");
+    assert_eq!(idle_seg.header.ace(), 5);
+}
+
+//= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.2.4
+//= type=test
+//# Therefore, it is NOT RECOMMENDED for either
+//# Data Sender to explicitly test for zeroing/bleaching of the ACE field
+//# after the three-way handshake.
+
+//= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.2.4
+//= type=test
+//# Further, the Data Sender MUST NOT test whether the arriving counter
+//# in the initial ACE field has been initialized to a specific valid
+//# value.
+
+#[test]
+fn rfc9768_post_handshake_initial_ace_values_and_zero_no_bleach() {
+    let t = tuple();
+    for init_ace in [0u8, 1, 2, 3, 4, 7] {
+        let exp_s_cep = 5 + ((u64::from(init_ace) + 8 - 5) & 7);
+
+        // Client sender: very first post-handshake ACK carries `init_ace` (including 0!).
+        let (mut cli, _srv, _, _, _) = handshake_conns(accecn_cfg(), accecn_cfg(), 0, 0);
+        cli.write(&[0xaa; 1000]).unwrap();
+        let (c1, c1_ecn) = tx_conn(&mut cli, 10).unwrap();
+        assert_eq!(c1_ecn, 2);
+        let c1_len = wire::parse(ip_of(t), &c1).unwrap().payload.len() as u32;
+        let mut h_cli = Header {
+            source_port: t.remote.port(), destination_port: t.local.port(),
+            sequence: 5001, acknowledgment: 1001 + c1_len, flags: ACK, ae: false, window: 65_535, urgent_pointer: 0,
+        };
+        h_cli.set_ace(init_ace);
+        rx_conn(&mut cli, ip_of(reverse(t)), 15, 0, &raw_seg(ip_of(reverse(t)), h_cli, &Options::default(), &[]));
+        assert!(!cli.accecn_bleached(), "client init_ace={init_ace}: must not mark bleached");
+        assert!(cli.transport_info().ecn_negotiated);
+        assert_eq!(cli.accecn_counters().1, exp_s_cep, "client init_ace={init_ace}: mod-8 s_cep");
+        cli.write(&[0xbb; 500]).unwrap();
+        let (_, c2_ecn) = tx_conn(&mut cli, 20).unwrap();
+        assert_eq!(c2_ecn, 2, "client init_ace={init_ace}: must keep sending ECT(0)");
+
+        // Server sender: very first post-handshake ACK carries `init_ace` (including 0!).
+        let (_cli2, mut srv, _, _, _) = handshake_conns(accecn_cfg(), accecn_cfg(), 0, 0);
+        srv.write(&[0xaa; 1000]).unwrap();
+        let (s1, s1_ecn) = tx_conn(&mut srv, 10).unwrap();
+        assert_eq!(s1_ecn, 2);
+        let s1_len = wire::parse(ip_of(reverse(t)), &s1).unwrap().payload.len() as u32;
+        let mut h_srv = Header {
+            source_port: t.local.port(), destination_port: t.remote.port(),
+            sequence: 1001, acknowledgment: 5001 + s1_len, flags: ACK, ae: false, window: 65_535, urgent_pointer: 0,
+        };
+        h_srv.set_ace(init_ace);
+        rx_conn(&mut srv, ip_of(t), 15, 0, &raw_seg(ip_of(t), h_srv, &Options::default(), &[]));
+        assert!(!srv.accecn_bleached(), "server init_ace={init_ace}: must not mark bleached");
+        assert!(srv.transport_info().ecn_negotiated);
+        assert_eq!(srv.accecn_counters().1, exp_s_cep, "server init_ace={init_ace}: mod-8 s_cep");
+        srv.write(&[0xbb; 500]).unwrap();
+        let (_, s2_ecn) = tx_conn(&mut srv, 20).unwrap();
+        assert_eq!(s2_ecn, 2, "server init_ace={init_ace}: must keep sending ECT(0)");
+    }
+}
+
+//= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.2.5.1
+//= type=test
+//# Change-Triggered ACKs:  An AccECN Data Receiver SHOULD emit an ACK
+//# whenever a data packet marked CE arrives after the previous packet
+//# was not CE.
+
+//= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.2.5.1
+//= type=test
+//# If
+//# there is unacknowledged data at the receiver, 'n' SHOULD be 2.
+
+//= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.2.5.1
+//= type=test
+//# All
+//# that is necessary here is to require that these ACKs of ACKs MUST NOT
+//# contain any SACK blocks (which would normally not happen anyway).
+
+#[test]
+fn rfc9768_delayed_ack_change_triggered_n2_and_ack_of_acks_no_sack() {
+    let t = tuple();
+
+    // 1. Delayed-ACK Change-Triggered (non-CE -> CE) vs consecutive CE data n=2 (RFC 9768 §3.2.2.5.1).
+    let delayed_cfg = ConnectionConfig { delayed_ack_us: 200_000, ..accecn_cfg() };
+    let (_cli, mut srv, _, _, _) = handshake_conns(delayed_cfg.clone(), delayed_cfg, 0, 0);
+    let mut seq = 1001u32;
+    let mk_seg = |seq: u32, payload: &[u8]| {
+        let mut h = Header {
+            source_port: t.local.port(), destination_port: t.remote.port(),
+            sequence: seq, acknowledgment: 5001, flags: ACK, ae: false, window: 65_535, urgent_pointer: 0,
+        };
+        h.set_ace(5);
+        raw_seg(ip_of(t), h, &Options::default(), payload)
+    };
+
+    // (a) Single non-CE data packet is delayed.
+    rx_conn(&mut srv, ip_of(t), 10, 2, &mk_seg(seq, &[0x11; 100]));
+    seq += 100;
+    assert!(tx_conn(&mut srv, 10).is_none(), "single non-CE data segment must be delayed");
+    let dl = srv.next_deadline().unwrap();
+    srv.timeout(dl).unwrap();
+    let (a0, _) = tx_conn(&mut srv, dl).unwrap();
+    assert_eq!(wire::parse(ip_of(reverse(t)), &a0).unwrap().header.acknowledgment, seq);
+
+    // (b) non-CE data -> CE data (unacked_segments 0 -> 1): Change-Triggered ACK fires immediately!
+    rx_conn(&mut srv, ip_of(t), dl + 10, 3, &mk_seg(seq, &[0x22; 100]));
+    seq += 100;
+    let (a1, _) = tx_conn(&mut srv, dl + 10).expect("non-CE -> CE data MUST trigger immediate ACK");
+    let a1_seg = wire::parse(ip_of(reverse(t)), &a1).unwrap();
+    assert_eq!((a1_seg.header.acknowledgment, a1_seg.header.ace()), (seq, 6));
+
+    // (c) Consecutive CE data packet #1 after CE (ce_since_ack == 1 < n=2): MUST be delayed!
+    rx_conn(&mut srv, ip_of(t), dl + 20, 3, &mk_seg(seq, &[0x33; 100]));
+    seq += 100;
+    assert!(
+        tx_conn(&mut srv, dl + 20).is_none(),
+        "1st consecutive CE data packet after CE must wait for n=2 (not fire at n=1)"
+    );
+    assert_eq!((srv.accecn_counters().0, srv.accecn_ce_since_ack()), (7, 1));
+
+    // (d) Consecutive CE data packet #2 (ce_since_ack == 2 >= n=2): fires immediately!
+    rx_conn(&mut srv, ip_of(t), dl + 30, 3, &mk_seg(seq, &[0x44; 100]));
+    seq += 100;
+    let (a2, _) = tx_conn(&mut srv, dl + 30).expect("2nd consecutive CE data packet must trigger n=2 ACK");
+    let a2_seg = wire::parse(ip_of(reverse(t)), &a2).unwrap();
+    assert_eq!((a2_seg.header.acknowledgment, a2_seg.header.ace()), (seq, 8 % 8));
+
+    // (e) Consecutive CE data packet (held, unacked_segments=1) + CE pure ACK -> n=2 fires with 1 unacked seg!
+    rx_conn(&mut srv, ip_of(t), dl + 40, 3, &mk_seg(seq, &[0x55; 100]));
+    seq += 100;
+    assert!(tx_conn(&mut srv, dl + 40).is_none());
+    rx_conn(&mut srv, ip_of(t), dl + 41, 3, &mk_seg(seq, &[]));
+    let (a3, _) = tx_conn(&mut srv, dl + 41).expect("CE data + CE pure ACK reaches n=2 with unacked data");
+    let a3_seg = wire::parse(ip_of(reverse(t)), &a3).unwrap();
+    assert_eq!((a3_seg.header.acknowledgment, a3_seg.header.ace()), (seq, 10 % 8));
+
+    // (f) CE -> non-CE pure ACK -> CE data (unacked_segments 0 -> 1): Change-Triggered ACK fires immediately!
+    rx_conn(&mut srv, ip_of(t), dl + 50, 0, &mk_seg(seq, &[])); // non-CE pure ACK clears prev_rx_ce
+    assert!(tx_conn(&mut srv, dl + 50).is_none());
+    rx_conn(&mut srv, ip_of(t), dl + 51, 3, &mk_seg(seq, &[0x66; 100]));
+    seq += 100;
+    let (a4, _) = tx_conn(&mut srv, dl + 51).expect("CE data after non-CE pure ACK MUST trigger immediate ACK");
+    let a4_seg = wire::parse(ip_of(reverse(t)), &a4).unwrap();
+    assert_eq!((a4_seg.header.acknowledgment, a4_seg.header.ace()), (seq, 11 % 8));
+
+    // 2. Regression (RFC 9768 §3.2.2.5.1): ACK-of-ACKs from 3 CE pure ACKs MUST omit SACK blocks
+    //    EVEN when a previously-ACKed out-of-order segment is buffered (`has_sack_blocks() == true`)!
+    let (_c2, mut s2, _, _, _) = handshake_conns_confirmed(accecn_cfg(), accecn_cfg(), 0, 0);
+    // Buffer an OOO segment [2001..3001) and drain its initial SACK ACK.
+    rx_conn(&mut s2, ip_of(t), 10, 2, &mk_seg(2001, &[0xaa; 1000]));
+    let (init_sack, _) = tx_conn(&mut s2, 10).unwrap();
+    assert_eq!(wire::parse(ip_of(reverse(t)), &init_sack).unwrap().options.sack_blocks[0], Some((2001, 3001)));
+
+    // Now deliver 3 consecutive CE-marked pure ACKs (no new data, OOO segment still buffered).
+    let ce_pure = mk_seg(1001, &[]);
+    rx_conn(&mut s2, ip_of(t), 20, 3, &ce_pure);
+    assert!(tx_conn(&mut s2, 20).is_none());
+    rx_conn(&mut s2, ip_of(t), 21, 3, &ce_pure);
+    assert!(tx_conn(&mut s2, 21).is_none());
+    rx_conn(&mut s2, ip_of(t), 22, 3, &ce_pure);
+    let (aoa, aoa_ecn) = tx_conn(&mut s2, 22).expect("3rd CE pure ACK must emit ACK-of-ACKs");
+    let aoa_seg = wire::parse(ip_of(reverse(t)), &aoa).unwrap();
+    assert_eq!((aoa_ecn, aoa_seg.header.ace()), (0, 8 % 8));
+    assert!(
+        !aoa_seg.carries_sack(),
+        "RFC 9768 §3.2.2.5.1: ACK-of-ACKs MUST NOT contain SACK blocks even when OOO segment is buffered"
+    );
+
+    // Subsequent real OOO arrival resumes SACK reporting normally.
+    rx_conn(&mut s2, ip_of(t), 25, 2, &mk_seg(4001, &[0xbb; 1000]));
+    let (next_sack, _) = tx_conn(&mut s2, 25).unwrap();
+    assert_eq!(wire::parse(ip_of(reverse(t)), &next_sack).unwrap().options.sack_blocks.iter().flatten().count(), 2);
+}
+
+//= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.2.3
+//= type=test
+//# Similarly, if the TCP Server has successfully negotiated AccECN but
+//# does not receive an AccECN Option on the first segment that
+//# acknowledges sequence space at least covering the ISN, it switches
+//# into a mode that assumes that the AccECN Option is not available for
+//# this half-connection.
+
+//= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.2.3
+//= type=test
+//# While a host is in this mode that assumes incoming AccECN Options are
+//# not available, it MUST adopt the conservative interpretation of the
+//# ACE field discussed in Section 3.2.2.5.
+
+//= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.2.3
+//= type=test
+//# However, it cannot make any
+//# assumption about support of outgoing AccECN Options on the other
+//# half-connection, so it SHOULD continue to send AccECN Options itself
+//# (unless it has established that sending AccECN Options is causing
+//# packets to be blocked as in Section 3.2.3.2.2).
+
+#[test]
+fn rfc9768_option_absence_mode_conservative_wrap_and_continue_sending() {
+    let t = tuple();
+
+    // 1. Client receives optionless SYN/ACK -> enters absence mode, continues sending AccECN
+    //    Options on 3rd-leg ACK & data ACKs, and adopts conservative +8 CE wrap on 8 ECT segments.
+    {
+        let mut cli = Connection::active(t, accecn_cfg(), 1000, 1).unwrap();
+        let (syn, _) = tx_conn(&mut cli, 1).unwrap();
+        let syn_seg = wire::parse(ip_of(t), &syn).unwrap();
+        let mut srv = Connection::passive_with_tc(reverse(t), accecn_cfg(), 5000, 2, &syn_seg, 0).unwrap();
+        let (sa_raw, _) = tx_conn(&mut srv, 2).unwrap();
+        let sa_parsed = wire::parse(ip_of(reverse(t)), &sa_raw).unwrap();
+        let mut sa_opts = sa_parsed.options;
+        sa_opts.accecn = None;
+        let sa_no_opt = raw_seg(ip_of(reverse(t)), sa_parsed.header, &sa_opts, &[]);
+
+        rx_conn(&mut cli, ip_of(reverse(t)), 3, 0, &sa_no_opt);
+        let (ack3, _) = tx_conn(&mut cli, 3).unwrap();
+        assert!(
+            wire::parse(ip_of(t), &ack3).unwrap().options.accecn.is_some(),
+            "Client in option-absence mode SHOULD continue emitting AccECN Option on 3rd-leg ACK"
+        );
+        confirm_peer_established(&mut cli, 5001, 1001);
+
+        // Post-handshake server ECT(0) data -> Client STILL emits outgoing AccECN Option!
+        let mut srv_data_h = Header {
+            source_port: t.remote.port(), destination_port: t.local.port(),
+            sequence: 5001, acknowledgment: 1001, flags: ACK, ae: false, window: 65_535, urgent_pointer: 0,
+        };
+        srv_data_h.set_ace(5);
+        rx_conn(&mut cli, ip_of(reverse(t)), 10, 2, &raw_seg(ip_of(reverse(t)), srv_data_h, &Options::default(), &[0x11; 200]));
+        let (cli_ack, _) = tx_conn(&mut cli, 10).unwrap();
+        assert_eq!(
+            wire::parse(ip_of(t), &cli_ack).unwrap().options.accecn.and_then(|o| o.ee0b()),
+            Some(201),
+            "Client in option-absence mode SHOULD continue emitting AccECN Options on data ACKs"
+        );
+
+        // Send 8 x 1000B ECT(0) segments -> optionless cumulative ACK (raw delta 0) => conservative +8 CE!
+        cli.write(&vec![0xaa; 8000]).unwrap();
+        for k in 0..8u64 {
+            assert_eq!(tx_conn(&mut cli, 20 + k).unwrap().1, 2);
+        }
+        let cwnd_before = cli.transport_info().cwnd;
+        let mut cum_h = Header { sequence: 5201, acknowledgment: 1001 + 8000, ..srv_data_h };
+        cum_h.set_ace(5);
+        rx_conn(&mut cli, ip_of(reverse(t)), 40, 0, &raw_seg(ip_of(reverse(t)), cum_h, &Options::default(), &[]));
+        assert_eq!(cli.accecn_counters().1, 13, "Client in absence mode MUST apply conservative +8 wrap");
+        assert!(cli.transport_info().cwnd < cwnd_before);
+    }
+
+    // 2. Server receives optionless 3rd-leg ACK (BOTH pure AND data-carrying) -> enters absence
+    //    mode, continues sending AccECN Options on data ACKs, and adopts conservative +8 CE wrap.
+    for data_carrying_ack3 in [false, true] {
+        let mut cli = Connection::active(t, accecn_cfg(), 1000, 1).unwrap();
+        let (syn, _) = tx_conn(&mut cli, 1).unwrap();
+        let syn_seg = wire::parse(ip_of(t), &syn).unwrap();
+        let mut srv = Connection::passive_with_tc(reverse(t), accecn_cfg(), 5000, 2, &syn_seg, 0).unwrap();
+        let _ = tx_conn(&mut srv, 2).unwrap();
+
+        let mut a3_h = Header {
+            source_port: t.local.port(), destination_port: t.remote.port(),
+            sequence: 1001, acknowledgment: 5001, flags: ACK, ae: false, window: 65_535, urgent_pointer: 0,
+        };
+        a3_h.set_ace(if data_carrying_ack3 { 5 } else { 0b010 });
+        let payload = if data_carrying_ack3 { &[0x22u8; 50][..] } else { &[] };
+        let a3_no_opt = raw_seg(ip_of(t), a3_h, &Options::default(), payload);
+        rx_conn(&mut srv, ip_of(t), 4, if data_carrying_ack3 { 2 } else { 0 }, &a3_no_opt);
+        assert_eq!(srv.state(), crate::State::Established);
+        if data_carrying_ack3 {
+            let (first_ack, _) = tx_conn(&mut srv, 4).unwrap();
+            assert_eq!(
+                wire::parse(ip_of(reverse(t)), &first_ack).unwrap().options.accecn.and_then(|o| o.ee0b()),
+                Some(51)
+            );
+        }
+
+        // Subsequent client ECT(0) data -> Server continues emitting outgoing AccECN Options!
+        let next_cli_seq = 1001 + payload.len() as u32;
+        let mut d_h = Header { sequence: next_cli_seq, ..a3_h };
+        d_h.set_ace(5);
+        rx_conn(&mut srv, ip_of(t), 10, 2, &raw_seg(ip_of(t), d_h, &Options::default(), &[0x33; 200]));
+        let (srv_ack, _) = tx_conn(&mut srv, 10).unwrap();
+        assert_eq!(
+            wire::parse(ip_of(reverse(t)), &srv_ack).unwrap().options.accecn.and_then(|o| o.ee0b()),
+            Some(1 + payload.len() as u32 + 200),
+            "data_carrying={data_carrying_ack3}: Server in absence mode SHOULD keep emitting AccECN Options"
+        );
+
+        // Server sends 8 x 1000B ECT(0) segments -> optionless cumulative ACK => conservative +8 CE!
+        srv.write(&vec![0xbb; 8000]).unwrap();
+        for k in 0..8u64 {
+            assert_eq!(tx_conn(&mut srv, 20 + k).unwrap().1, 2);
+        }
+        let cwnd_before = srv.transport_info().cwnd;
+        let mut cum_h = Header { sequence: next_cli_seq + 200, acknowledgment: 5001 + 8000, ..a3_h };
+        cum_h.set_ace(5);
+        rx_conn(&mut srv, ip_of(t), 40, 0, &raw_seg(ip_of(t), cum_h, &Options::default(), &[]));
+        assert_eq!(
+            srv.accecn_counters().1, 13,
+            "data_carrying={data_carrying_ack3}: Server in absence mode MUST apply conservative +8 wrap"
+        );
+        assert!(srv.transport_info().cwnd < cwnd_before);
+    }
+}
+
+//= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.2.4
+//= type=test
+//# *  the TCP Server MAY check that the initial value of the EE0B field
+//# or the EE1B field is non-zero in the first segment that
+//# acknowledges sequence space that at least covers the ISN plus 1.
+
+//= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.2.4
+//= type=test
+//# If it runs a test and either initial value is zero, the Server
+//# will switch into a mode that ignores AccECN Options for this half-
+//# connection.
+
+//= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.2.4
+//= type=test
+//# If it runs a test
+//# and either initial value is zero, the Client will switch into a
+//# mode that ignores AccECN Options for this half-connection.
+
+//= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.2.4
+//= type=test
+//# While a host is in the mode that ignores AccECN Options, it MUST
+//# adopt the conservative interpretation of the ACE field discussed in
+//# Section 3.2.2.5.
+
+//= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.2.4
+//= type=test
+//# |  Note that the Data Sender MUST NOT test whether the arriving
+//# |  byte counters in an initial AccECN Option have been initialized
+//# |  to specific valid values -- the above checks solely test
+//# |  whether these fields have been incorrectly zeroed.
+
+#[test]
+fn rfc9768_zeroed_option_ignore_mode_conservative_wrap_and_custom_non_zero_init() {
+    let t = tuple();
+
+    // 1. Client receiving zeroed EE0B=0 or EE1B=0 on SYN/ACK switches into option-ignore mode:
+    //    ignores subsequent incoming AccECN Options AND adopts conservative +8 CE wrap!
+    for zero_ee0b in [true, false] {
+        let mut cli = Connection::active(t, accecn_cfg(), 1000, 1).unwrap();
+        let _ = tx_conn(&mut cli, 1).unwrap();
+        let mut sa_h = Header {
+            source_port: t.remote.port(), destination_port: t.local.port(),
+            sequence: 5000, acknowledgment: 1001, flags: SYN | ACK, ae: false, window: 65_535, urgent_pointer: 0,
+        };
+        sa_h.set_ace(0b010);
+        let zopt = if zero_ee0b {
+            AccEcnOption::new(AccEcnOrder::Order0, 3, 0, 0, 1).unwrap()
+        } else {
+            AccEcnOption::new(AccEcnOrder::Order0, 3, 1, 0, 0).unwrap()
+        };
+        let sa = raw_seg(ip_of(reverse(t)), sa_h, &Options { mss: Some(1000), accecn: Some(zopt), ..Options::default() }, &[]);
+        rx_conn(&mut cli, ip_of(reverse(t)), 2, 0, &sa);
+        let (ack3, _) = tx_conn(&mut cli, 2).unwrap();
+        assert_eq!(wire::parse(ip_of(t), &ack3).unwrap().options.accecn, None);
+        confirm_peer_established(&mut cli, 5001, 1001);
+
+        // Deliver ACK carrying a non-zero incoming AccECN Option -> MUST be ignored!
+        cli.write(&vec![0x11; 1000]).unwrap();
+        assert_eq!(tx_conn(&mut cli, 10).unwrap().1, 2);
+        let mut ack1_h = Header { sequence: 5001, acknowledgment: 2001, flags: ACK, ..sa_h };
+        ack1_h.set_ace(5);
+        let peer_opt = AccEcnOption::new(AccEcnOrder::Order0, 3, 1001, 500, 1).unwrap();
+        rx_conn(&mut cli, ip_of(reverse(t)), 15, 0, &raw_seg(ip_of(reverse(t)), ack1_h, &Options { accecn: Some(peer_opt), ..Options::default() }, &[]));
+        assert_eq!(cli.accecn_counters().3, (1, 0, 1), "zero_ee0b={zero_ee0b}: Client ignore mode must ignore incoming options");
+        assert_eq!(cli.accecn_counters().1, 5);
+
+        // Send 8 x 1000B ECT(0) -> ACK carrying CLEAN AccECN Option + unchanged ACE=5 MUST still wrap +8!
+        cli.write(&vec![0x22; 8000]).unwrap();
+        for k in 0..8u64 {
+            assert_eq!(tx_conn(&mut cli, 20 + k).unwrap().1, 2);
+        }
+        let cwnd_before = cli.transport_info().cwnd;
+        let clean_opt = AccEcnOption::new(AccEcnOrder::Order0, 3, 9001, 0, 1).unwrap();
+        let mut ack8_h = Header { acknowledgment: 10_001, ..ack1_h };
+        ack8_h.set_ace(5);
+        rx_conn(&mut cli, ip_of(reverse(t)), 40, 0, &raw_seg(ip_of(reverse(t)), ack8_h, &Options { accecn: Some(clean_opt), ..Options::default() }, &[]));
+        assert_eq!(cli.accecn_counters().1, 13, "Client in ignore mode MUST adopt conservative +8 ACE wrap");
+        assert_eq!(cli.accecn_counters().3, (1, 0, 1));
+        assert!(cli.transport_info().cwnd < cwnd_before);
+    }
+
+    // 2. Server receiving zeroed EE0B=0 or EE1B=0 on pure OR data-carrying 3rd-leg ACK:
+    //    switches into option-ignore mode, ignores subsequent options, and applies conservative +8 wrap!
+    for data_carrying in [false, true] {
+        for zero_ee0b in [true, false] {
+            let mut cli = Connection::active(t, accecn_cfg(), 1000, 1).unwrap();
+            let (syn, _) = tx_conn(&mut cli, 1).unwrap();
+            let syn_seg = wire::parse(ip_of(t), &syn).unwrap();
+            let mut srv = Connection::passive_with_tc(reverse(t), accecn_cfg(), 5000, 2, &syn_seg, 0).unwrap();
+            let _ = tx_conn(&mut srv, 2).unwrap();
+
+            let zopt = if zero_ee0b {
+                AccEcnOption::new(AccEcnOrder::Order0, 3, 0, 0, 1).unwrap()
+            } else {
+                AccEcnOption::new(AccEcnOrder::Order0, 3, 1, 0, 0).unwrap()
+            };
+            let mut a3_h = Header {
+                source_port: t.local.port(), destination_port: t.remote.port(),
+                sequence: 1001, acknowledgment: 5001, flags: ACK, ae: false, window: 65_535, urgent_pointer: 0,
+            };
+            a3_h.set_ace(if data_carrying { 5 } else { 0b010 });
+            let payload = if data_carrying { &[0x33u8; 40][..] } else { &[] };
+            let a3 = raw_seg(ip_of(t), a3_h, &Options { accecn: Some(zopt), ..Options::default() }, payload);
+            rx_conn(&mut srv, ip_of(t), 4, if data_carrying { 2 } else { 0 }, &a3);
+            assert_eq!(srv.state(), crate::State::Established);
+            if let Some((ack_d, _)) = tx_conn(&mut srv, 4) {
+                assert_eq!(wire::parse(ip_of(reverse(t)), &ack_d).unwrap().options.accecn, None);
+            }
+            let cli_seq = 1001 + payload.len() as u32;
+
+            // Server sends 1000B ECT(0) -> ACK with non-zero option MUST be ignored!
+            srv.write(&vec![0x44; 1000]).unwrap();
+            assert_eq!(tx_conn(&mut srv, 10).unwrap().1, 2);
+            let mut ack1_h = Header { sequence: cli_seq, acknowledgment: 6001, ..a3_h };
+            ack1_h.set_ace(5);
+            let peer_opt = AccEcnOption::new(AccEcnOrder::Order0, 3, 1001, 500, 1).unwrap();
+            rx_conn(&mut srv, ip_of(t), 15, 0, &raw_seg(ip_of(t), ack1_h, &Options { accecn: Some(peer_opt), ..Options::default() }, &[]));
+            assert_eq!(
+                srv.accecn_counters().3, (1, 0, 1),
+                "data={data_carrying} zero_ee0b={zero_ee0b}: Server ignore mode must ignore incoming options"
+            );
+            assert_eq!(srv.accecn_counters().1, 5);
+
+            // Server sends 8 x 1000B ECT(0) -> ACK with clean option + ACE=5 MUST wrap +8 conservatively!
+            srv.write(&vec![0x55; 8000]).unwrap();
+            for k in 0..8u64 {
+                assert_eq!(tx_conn(&mut srv, 20 + k).unwrap().1, 2);
+            }
+            let cwnd_before = srv.transport_info().cwnd;
+            let clean_opt = AccEcnOption::new(AccEcnOrder::Order0, 3, 9001, 0, 1).unwrap();
+            let mut ack8_h = Header { acknowledgment: 14_001, ..ack1_h };
+            ack8_h.set_ace(5);
+            rx_conn(&mut srv, ip_of(t), 40, 0, &raw_seg(ip_of(t), ack8_h, &Options { accecn: Some(clean_opt), ..Options::default() }, &[]));
+            assert_eq!(srv.accecn_counters().1, 13, "Server in ignore mode MUST adopt conservative +8 ACE wrap");
+            assert_eq!(srv.accecn_counters().3, (1, 0, 1));
+            assert!(srv.transport_info().cwnd < cwnd_before);
+        }
+    }
+
+    // 3. Regression (RFC 9768 §3.2.3.2.4): custom non-zero initial (EE0B=42, ECEB=500, EE1B=99)
+    //    adopted cleanly on SYN/ACK, pure 3rd-leg ACK, non-pure (data/SACK) 3rd-leg ACK, AND
+    //    simultaneous-open non-pure ACK with ZERO phantom +8 CE wrap and ZERO spurious cwnd cut!
+    let custom_opt = AccEcnOption::new(AccEcnOrder::Order0, 3, 42, 500, 99).unwrap();
+
+    // (a) Client SYN/ACK
+    {
+        let mut cli = Connection::active(t, accecn_cfg(), 1000, 1).unwrap();
+        let _ = tx_conn(&mut cli, 1).unwrap();
+        let mut sa_h = Header {
+            source_port: t.remote.port(), destination_port: t.local.port(),
+            sequence: 5000, acknowledgment: 1001, flags: SYN | ACK, ae: false, window: 65_535, urgent_pointer: 0,
+        };
+        sa_h.set_ace(0b010);
+        let sa = raw_seg(ip_of(reverse(t)), sa_h, &Options { mss: Some(1000), accecn: Some(custom_opt), ..Options::default() }, &[]);
+        rx_conn(&mut cli, ip_of(reverse(t)), 2, 0, &sa);
+        assert_eq!(cli.accecn_counters().3, (42, 500, 99));
+        assert_eq!((cli.accecn_counters().1, cli.transport_info().cwnd, cli.accecn_bleached()), (5, 10_000, false));
+    }
+
+    // (b) Server pure, data-carrying, AND SACK-carrying 3rd-leg ACKs
+    for kind in [0u8, 1, 2] {
+        let mut cli = Connection::active(t, accecn_cfg(), 1000, 1).unwrap();
+        let (syn, _) = tx_conn(&mut cli, 1).unwrap();
+        let syn_seg = wire::parse(ip_of(t), &syn).unwrap();
+        let mut srv = Connection::passive_with_tc(reverse(t), accecn_cfg(), 5000, 2, &syn_seg, 0).unwrap();
+        let _ = tx_conn(&mut srv, 2).unwrap();
+
+        let mut a3_h = Header {
+            source_port: t.local.port(), destination_port: t.remote.port(),
+            sequence: 1001, acknowledgment: 5001, flags: ACK, ae: false, window: 65_535, urgent_pointer: 0,
+        };
+        a3_h.set_ace(if kind == 0 { 0b010 } else { 5 });
+        let mut opts = Options { accecn: Some(custom_opt), ..Options::default() };
+        if kind == 2 {
+            opts.sack_blocks[0] = Some((5001, 5101));
+        }
+        let payload = if kind == 1 { &[0x77u8; 40][..] } else { &[] };
+        rx_conn(&mut srv, ip_of(t), 4, if kind == 1 { 2 } else { 0 }, &raw_seg(ip_of(t), a3_h, &opts, payload));
+        assert_eq!(srv.state(), crate::State::Established);
+        assert_eq!(
+            srv.accecn_counters().3, (42, 500, 99),
+            "kind={kind}: Server must adopt custom initial (EE0B,ECEB,EE1B)"
+        );
+        assert_eq!(srv.accecn_counters().1, 5, "kind={kind}: zero phantom +8 CE wrap on custom initial ECEB");
+        assert_eq!(srv.transport_info().cwnd, 10_000, "kind={kind}: zero spurious cwnd cut on custom initial ECEB");
+        assert!(!srv.accecn_bleached());
+        let _ = tx_conn(&mut srv, 4);
+
+        // Verify subsequent 8 x 1000B clean ECT(0) segments acknowledged with EE0B = 42 + 8000 keep s_cep == 5.
+        srv.write(&vec![0x88; 8000]).unwrap();
+        for k in 0..8u64 {
+            assert_eq!(tx_conn(&mut srv, 10 + k).unwrap().1, 2);
+        }
+        let mut clean_h = Header {
+            sequence: 1001 + payload.len() as u32,
+            acknowledgment: 5001 + 8000,
+            ..a3_h
+        };
+        clean_h.set_ace(5);
+        let clean_opt = AccEcnOption::new(AccEcnOrder::Order0, 3, 42 + 8000, 500, 99).unwrap();
+        rx_conn(&mut srv, ip_of(t), 30, 0, &raw_seg(ip_of(t), clean_h, &Options { accecn: Some(clean_opt), ..Options::default() }, &[]));
+        assert_eq!(srv.accecn_counters().1, 5, "kind={kind}: cum_opt_bytes must remain exact after custom init");
+        assert!(srv.transport_info().cwnd >= 10_000);
+    }
+
+    // (c) Simultaneous-open non-pure (data-carrying) ACK with custom (42, 500, 99).
+    {
+        let mut a = Connection::active(t, accecn_cfg(), 1000, 1).unwrap();
+        let _ = tx_conn(&mut a, 1).unwrap();
+        let mut syn_b_h = Header {
+            source_port: t.remote.port(), destination_port: t.local.port(),
+            sequence: 5000, acknowledgment: 0, flags: SYN, ae: false, window: 65_535, urgent_pointer: 0,
+        };
+        syn_b_h.set_ace(0b111);
+        rx_conn(&mut a, ip_of(reverse(t)), 2, 0, &raw_seg(ip_of(reverse(t)), syn_b_h, &Options { mss: Some(1000), ..Options::default() }, &[]));
+        let _ = tx_conn(&mut a, 2).unwrap();
+        let mut sa_b_h = Header { acknowledgment: 1001, flags: SYN | ACK, ..syn_b_h };
+        sa_b_h.set_ace(0b010);
+        rx_conn(&mut a, ip_of(reverse(t)), 3, 0, &raw_seg(ip_of(reverse(t)), sa_b_h, &Options { mss: Some(1000), ..Options::default() }, &[]));
+        assert_eq!(a.state(), crate::State::Established);
+        let _ = tx_conn(&mut a, 3).unwrap();
+
+        let mut np_ack_h = Header { sequence: 5001, acknowledgment: 1001, flags: ACK, ..syn_b_h };
+        np_ack_h.set_ace(5);
+        rx_conn(
+            &mut a,
+            ip_of(reverse(t)),
+            4,
+            2,
+            &raw_seg(ip_of(reverse(t)), np_ack_h, &Options { accecn: Some(custom_opt), ..Options::default() }, &[0x99; 40]),
+        );
+        assert_eq!(a.accecn_counters().3, (42, 500, 99), "sim-open non-pure ACK must adopt custom initial option");
+        assert_eq!(a.accecn_counters().1, 5, "sim-open non-pure ACK must not fabricate +8 CE wrap");
+        assert_eq!(a.transport_info().cwnd, 10_000, "sim-open non-pure ACK must not cut cwnd");
+        assert!(!a.accecn_bleached());
+    }
+}
+
+//= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.3
+//= type=test
+//# Importance of Congestion Control:  AccECN is for congestion control,
+//# which implementations SHOULD generally prioritize over other TCP
+//# Options when there is insufficient space for all the options in
+//# use.
+
+//= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.3
+//= type=test
+//# If there is insufficient space to include an AccECN TCP Option
+//# containing the counter(s) that have changed since the previous
+//# AccECN TCP Option, then the entire AccECN TCP Option MUST be
+//# omitted.
+
+//= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.3
+//= type=test
+//# *  the Data Receiver SHOULD include a counter that has continued
+//# to increment on the next scheduled ACK following a change-
+//# triggered AccECN TCP Option;
+
+//= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.3
+//= type=test
+//# *  it SHOULD always include an AccECN Option if the r.ceb counter
+//# is incrementing and it MAY include an AccECN Option if r.e0b or
+//# r.e1b is incrementing;
+
+//= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.3
+//= type=test
+//# *  it SHOULD include each counter at least once for every 2^22
+//# bytes incremented to prevent overflow during continual
+//# repetition.
+
+#[test]
+fn rfc9768_option_priority_over_3rd_sack_insufficient_space_omit_and_continual_repetition() {
+    let t = tuple();
+
+    // 1. Regression (RFC 9768 §3.2.3.3): prioritize pending AccECN Option ahead of 3rd/4th SACK block
+    //    while preserving the mandatory 2-SACK-block floor (both with and without Timestamps).
+    {
+        // (a) Timestamps (12B) + 3 disjoint OOO blocks + pending 8B AccECN Option -> 2 SACK (20B) + 8B AccECN = 40B!
+        let ts_cfg = ConnectionConfig { timestamps: true, delayed_ack_us: 200_000, ..accecn_cfg() };
+        let (_c, mut s, _, _, _) = handshake_conns(ts_cfg.clone(), ts_cfg, 0, 0);
+        let mk_ts = |seq: u32, tsval: u32| {
+            let mut h = Header {
+                source_port: t.local.port(), destination_port: t.remote.port(),
+                sequence: seq, acknowledgment: 5001, flags: ACK, ae: false, window: 65_535, urgent_pointer: 0,
+            };
+            h.set_ace(5);
+            raw_seg(ip_of(t), h, &Options { timestamps: Some((tsval, 1)), ..Options::default() }, &[0x11; 100])
+        };
+        rx_conn(&mut s, ip_of(t), 10, 2, &mk_ts(1101, 10));
+        let _ = tx_conn(&mut s, 10).unwrap();
+        rx_conn(&mut s, ip_of(t), 11, 2, &mk_ts(1301, 11));
+        let _ = tx_conn(&mut s, 11).unwrap();
+        rx_conn(&mut s, ip_of(t), 12, 3, &mk_ts(1501, 12)); // 3rd OOO block, CE -> needs 8B (EE0B+ECEB)
+        let (ack_ts, _) = tx_conn(&mut s, 12).unwrap();
+        let seg_ts = wire::parse(ip_of(reverse(t)), &ack_ts).unwrap();
+        assert!(seg_ts.options.timestamps.is_some());
+        assert_eq!(seg_ts.options.sack_blocks.iter().flatten().count(), 2, "SACK capped at 2 blocks to fit 8B AccECN");
+        let opt_ts = seg_ts.options.accecn.expect("pending 8B AccECN Option must not be starved by 3rd SACK block");
+        assert_eq!(opt_ts.eceb(), Some(100));
+        assert_eq!(seg_ts.raw_options.len(), 40);
+
+        // (b) No Timestamps + 4 disjoint OOO blocks + pending 12B AccECN Option -> 2..=3 SACK + 12B AccECN!
+        let nots_cfg = ConnectionConfig { timestamps: false, delayed_ack_us: 200_000, ..accecn_cfg() };
+        let (_c2, mut s2, _, _, _) = handshake_conns(nots_cfg.clone(), nots_cfg, 0, 0);
+        let mk_nots = |seq: u32| {
+            let mut h = Header {
+                source_port: t.local.port(), destination_port: t.remote.port(),
+                sequence: seq, acknowledgment: 5001, flags: ACK, ae: false, window: 65_535, urgent_pointer: 0,
+            };
+            h.set_ace(5);
+            raw_seg(ip_of(t), h, &Options::default(), &[0x22; 100])
+        };
+        rx_conn(&mut s2, ip_of(t), 10, 2, &mk_nots(1101)); // ECT(0)
+        rx_conn(&mut s2, ip_of(t), 11, 1, &mk_nots(1301)); // ECT(1)
+        rx_conn(&mut s2, ip_of(t), 12, 3, &mk_nots(1501)); // CE
+        rx_conn(&mut s2, ip_of(t), 13, 2, &mk_nots(1701)); // 4th OOO block (all 3 counters changed -> 12B!)
+        let (ack_4, _) = tx_conn(&mut s2, 13).unwrap();
+        let seg_4 = wire::parse(ip_of(reverse(t)), &ack_4).unwrap();
+        let sack_n = seg_4.options.sack_blocks.iter().flatten().count();
+        assert!((2..=3).contains(&sack_n), "4 OOO blocks without TS must keep 2..=3 SACK blocks (got {sack_n})");
+        let opt_4 = seg_4.options.accecn.expect("pending 12B AccECN Option must not be starved by 4th SACK block");
+        assert_eq!((opt_4.wire_len(), opt_4.ee0b(), opt_4.eceb(), opt_4.ee1b()), (11, Some(201), Some(100), Some(101)));
+    }
+
+    // 2. Regression (RFC 9768 §3.2.3.3 MUST): when opt_emitted() == true (post-3rd-leg-ACK / TFO
+    //    client first data segment) and changed counters do not fit in `4 <= avail < needed_bytes`,
+    //    MUST omit the entire AccECN Option (`None`) instead of emitting a Length=2 empty option!
+    {
+        let mut st = crate::accecn::AccEcnState::init_counters();
+        // Before any option emitted and with no changes, avail=4 still permits empty handshake probe.
+        assert_eq!(st.select_option(true, 4).map(|o| o.fields()), Some(0));
+        // Once 3rd-leg ACK committed an option (`opt_emitted() == true`), changed counters that do
+        // not fit in avail MUST return None (NEVER Length=2 empty option!).
+        st.commit_option(AccEcnOption::new(AccEcnOrder::Order0, 3, 1, 0, 1).unwrap());
+        st.on_rx_acceptable(2, 100, 1); // d0
+        assert_eq!(st.select_option(true, 4), None, "d0 changed at avail=4 with opt_emitted MUST return None");
+        st.on_rx_acceptable(1, 100, 1); // d0 + d1 -> needs 12B
+        assert_eq!(st.select_option(true, 8), None, "d0+d1 changed at avail=8 with opt_emitted MUST return None");
+        assert_eq!(st.select_option(true, 4), None, "d0+d1 changed at avail=4 with opt_emitted MUST return None");
+
+        // End-to-end real Connection TFO reproducer: 3rd-leg ACK commits option (`opt_emitted=true`),
+        // 2 OOO early server segments change d0+d1 while keeping `client_first_data_opt_pending=true`,
+        // then client's first data segment runs `accecn_first_data_opt` with TS (12B) + 2 SACK (20B)
+        // leaving avail = 8B < 12B -> MUST emit `options.accecn == None` (NOT Length=2 empty option)!
+        let tfo_cfg = ConnectionConfig { timestamps: true, sack: true, ..accecn_cfg() };
+        let mut cli = Connection::active(t, tfo_cfg, 1000, 1).unwrap();
+        assert_eq!(cli.prepare_fast_open_without_cookie(Some(1000), b"tfo-req", usize::MAX).unwrap(), 7);
+        let (syn, _) = tx_conn(&mut cli, 1).unwrap();
+        let syn_ts = wire::parse(ip_of(t), &syn).unwrap().options.timestamps.unwrap().0;
+        let mut sa_h = Header {
+            source_port: t.remote.port(), destination_port: t.local.port(),
+            sequence: 5000, acknowledgment: 1008, flags: SYN | ACK, ae: false, window: 65_535, urgent_pointer: 0,
+        };
+        sa_h.set_ace(0b010);
+        let sa = raw_seg(
+            ip_of(reverse(t)),
+            sa_h,
+            &Options {
+                mss: Some(1000),
+                sack_permitted: true,
+                timestamps: Some((50, syn_ts)),
+                accecn: AccEcnOption::new(AccEcnOrder::Order0, 3, 1, 0, 1),
+                ..Options::default()
+            },
+            &[],
+        );
+        rx_conn(&mut cli, ip_of(reverse(t)), 2, 0, &sa);
+        let (ack3, _) = tx_conn(&mut cli, 2).unwrap();
+        assert!(wire::parse(ip_of(t), &ack3).unwrap().options.accecn.is_some(), "3rd-leg ACK commits opt_emitted=true");
+
+        let mut early_h = Header {
+            source_port: t.remote.port(), destination_port: t.local.port(),
+            sequence: 5101, acknowledgment: 1008, flags: ACK, ae: false, window: 65_535, urgent_pointer: 0,
+        };
+        early_h.set_ace(5);
+        let early_opts = Options { timestamps: Some((51, syn_ts)), ..Options::default() };
+        rx_conn(&mut cli, ip_of(reverse(t)), 5, 2, &raw_seg(ip_of(reverse(t)), early_h, &early_opts, &[0x11; 100]));
+        early_h.sequence = 5301;
+        rx_conn(&mut cli, ip_of(reverse(t)), 6, 1, &raw_seg(ip_of(reverse(t)), early_h, &early_opts, &[0x22; 100]));
+        // Drain any pure OOO ACK (TS 12B + 2 SACK 20B -> 8B < 12B -> option omitted, d0+d1 still pending).
+        if let Some((ooo_ack, _)) = tx_conn(&mut cli, 6) {
+            assert_eq!(wire::parse(ip_of(t), &ooo_ack).unwrap().options.accecn, None);
+        }
+        // Now transmit Client's first data segment (`accecn_first_data_opt == true`, `avail == 8 < 12`).
+        cli.write(b"client-first-data").unwrap();
+        let (d1, _) = tx_conn(&mut cli, 7).unwrap();
+        let d1_seg = wire::parse(ip_of(t), &d1).unwrap();
+        assert_eq!(d1_seg.payload, b"client-first-data");
+        assert_eq!(d1_seg.options.sack_blocks.iter().flatten().count(), 2);
+        assert_eq!(
+            d1_seg.options.accecn, None,
+            "RFC 9768 §3.2.3.3 MUST: TFO first data segment MUST omit AccECN option rather than emit Length=2 empty"
+        );
+    }
+
+    // 3. Continual repetition:
+    //    (a) Immediate follow-up ACK after change-triggered option (`ECT(0)->CE->CE`, `CE->ECT(1)->ECT(1)`).
+    {
+        let (_c, mut s, _, _, _) = handshake_conns(accecn_cfg(), accecn_cfg(), 0, 0);
+        let mut seq = 1001u32;
+        let send_step = |s: &mut Connection, seq: &mut u32, now: u64, tc: u8, len: usize| -> Option<AccEcnOption> {
+            let mut h = Header {
+                source_port: t.local.port(), destination_port: t.remote.port(),
+                sequence: *seq, acknowledgment: 5001, flags: ACK, ae: false, window: 65_535, urgent_pointer: 0,
+            };
+            h.set_ace(5);
+            rx_conn(s, ip_of(t), now, tc, &raw_seg(ip_of(t), h, &Options::default(), &vec![0xaa; len]));
+            *seq += len as u32;
+            let (ack, _) = tx_conn(s, now).unwrap();
+            wire::parse(ip_of(reverse(t)), &ack).unwrap().options.accecn
+        };
+        assert_eq!(send_step(&mut s, &mut seq, 10, 2, 200).and_then(|o| o.ee0b()), Some(201));
+        assert_eq!(send_step(&mut s, &mut seq, 11, 3, 300).and_then(|o| o.eceb()), Some(300)); // change-triggered CE
+        assert_eq!(
+            send_step(&mut s, &mut seq, 12, 3, 300).and_then(|o| o.eceb()),
+            Some(600),
+            "next scheduled ACK immediately after change-triggered CE MUST include continued ECEB"
+        );
+        assert_eq!(send_step(&mut s, &mut seq, 13, 1, 250).and_then(|o| o.ee1b()), Some(251)); // change-triggered ECT(1)
+        assert_eq!(
+            send_step(&mut s, &mut seq, 14, 1, 250).and_then(|o| o.ee1b()),
+            Some(501),
+            "next scheduled ACK immediately after change-triggered ECT(1) MUST include continued EE1B"
+        );
+    }
+
+    //    (b) Every emitted scheduled ACK across a multi-segment CE burst (immediate & delayed ACK) carries ECEB.
+    for delayed_ack_us in [0u64, 200_000] {
+        let cfg = ConnectionConfig { delayed_ack_us, ..accecn_cfg() };
+        let (_c, mut s, _, _, _) = handshake_conns(cfg.clone(), cfg, 0, 0);
+        let mut seq = 1001u32;
+        let mut prev_eceb = 0u32;
+        let mut ack_count = 0usize;
+        for k in 0..6u64 {
+            let mut h = Header {
+                source_port: t.local.port(), destination_port: t.remote.port(),
+                sequence: seq, acknowledgment: 5001, flags: ACK, ae: false, window: 65_535, urgent_pointer: 0,
+            };
+            h.set_ace(5);
+            rx_conn(&mut s, ip_of(t), 10 + k, 3, &raw_seg(ip_of(t), h, &Options::default(), &[0xee; 500]));
+            seq += 500;
+            if let Some((ack, _)) = tx_conn(&mut s, 10 + k) {
+                let eceb = wire::parse(ip_of(reverse(t)), &ack)
+                    .unwrap()
+                    .options
+                    .accecn
+                    .and_then(|o| o.eceb())
+                    .expect("every scheduled ACK while r.ceb increments MUST carry ECEB");
+                assert!(eceb > prev_eceb && eceb == s.accecn_counters().2 .1);
+                prev_eceb = eceb;
+                ack_count += 1;
+            }
+        }
+        if let Some(dl) = s.next_deadline() {
+            s.timeout(dl).unwrap();
+            if let Some((ack, _)) = tx_conn(&mut s, dl) {
+                let eceb = wire::parse(ip_of(reverse(t)), &ack)
+                    .unwrap()
+                    .options
+                    .accecn
+                    .and_then(|o| o.eceb())
+                    .expect("final delayed ACK while r.ceb incremented MUST carry ECEB");
+                assert!(eceb > prev_eceb && eceb == 3000);
+                ack_count += 1;
+            }
+        }
+        assert!(ack_count >= 4, "delayed_ack_us={delayed_ack_us}: expected multiple CE ACKs, got {ack_count}");
+    }
+
+    //    (c) Continual repetition includes each incrementing counter (EE0B, ECEB, EE1B) well below 2^22 bytes.
+    {
+        let (_c, mut s, _, _, _) = handshake_conns(accecn_cfg(), accecn_cfg(), 0, 0);
+        let mut seq = 1001u32;
+        let mut ts = 10u64;
+        let mut sink = [0u8; 2048];
+        for (tc, label) in [(2u8, "EE0B"), (3, "ECEB"), (1, "EE1B")] {
+            let mut last_reported = match tc {
+                2 => 1u32,
+                3 => 0u32,
+                _ => 1u32,
+            };
+            for _ in 0..16 {
+                let mut h = Header {
+                    source_port: t.local.port(), destination_port: t.remote.port(),
+                    sequence: seq, acknowledgment: 5001, flags: ACK, ae: false, window: 65_535, urgent_pointer: 0,
+                };
+                h.set_ace(5);
+                rx_conn(&mut s, ip_of(t), ts, tc, &raw_seg(ip_of(t), h, &Options::default(), &[0x55; 1000]));
+                seq = seq.wrapping_add(1000);
+                let _ = s.read(&mut sink);
+                let (ack, _) = tx_conn(&mut s, ts).unwrap();
+                let opt = wire::parse(ip_of(reverse(t)), &ack).unwrap().options.accecn.unwrap();
+                let cur = match tc {
+                    2 => opt.ee0b().expect("EE0B must be included"),
+                    3 => opt.eceb().expect("ECEB must be included"),
+                    _ => opt.ee1b().expect("EE1B must be included"),
+                };
+                let delta = cur.wrapping_sub(last_reported);
+                assert!(
+                    delta > 0 && delta < (1 << 22),
+                    "{label} cadence delta={delta} must stay strictly below 2^22"
+                );
+                last_reported = cur;
+                ts += 1;
+            }
+            let expected_final = if tc == 3 { 16_000 } else { 16_001 };
+            assert_eq!(last_reported, expected_final, "{label} final reported counter mismatch");
+        }
+    }
+}
+
+//= https://www.rfc-editor.org/rfc/rfc9768#section-4
+//= type=test
+//# is updated by more stringent acceptability tests for any packet
+//# (not just data packets) in the present specification.
+//# Specifically, in the normative specification of AccECN
+//# (Section 3), only 'Acceptable' packets contribute to the ECN
+//# counters at the AccECN receiver and Section 1.3 defines an
+//# Acceptable packet as one that passes acceptability tests
+//# equivalent in strength to those in both [RFC9293] and [RFC5961].
+
+#[test]
+fn rfc9768_acceptability_rfc5961_ce_rejected_leaves_counters_unchanged() {
+    let t = tuple();
+    let (_cli, mut srv, _, _, _) = handshake_conns_confirmed(accecn_cfg(), accecn_cfg(), 0, 0);
+    // Put 1000B in flight from Server so SND.UNA = 5001, SND.NXT = 6001.
+    srv.write(&vec![0xaa; 1000]).unwrap();
+    let _ = tx_conn(&mut srv, 10).unwrap();
+
+    let before = srv.accecn_counters();
+    let base_h = Header {
+        source_port: t.local.port(), destination_port: t.remote.port(),
+        sequence: 1001, acknowledgment: 5001, flags: ACK, ae: false, window: 65_535, urgent_pointer: 0,
+    };
+
+    // 1. CE segment with SEG.ACK > SND.NXT (RFC 5961 §5.2 upper ACK bound).
+    let ack_too_high = raw_seg(ip_of(t), Header { acknowledgment: 6002, ..base_h }, &Options::default(), &[0x11; 100]);
+    rx_conn(&mut srv, ip_of(t), 20, 3, &ack_too_high);
+    let _ = tx_conn(&mut srv, 20);
+    assert_eq!(srv.accecn_counters(), before, "SEG.ACK > SND.NXT CE segment must not mutate AccECN counters");
+
+    // 2. CE segment with SEG.ACK < SND.UNA - MAX.SND.WND (RFC 5961 §5.2 lower ACK bound).
+    let ack_too_low = raw_seg(
+        ip_of(t),
+        Header { acknowledgment: 5001u32.wrapping_sub(200_000), ..base_h },
+        &Options::default(),
+        &[0x22; 100],
+    );
+    rx_conn(&mut srv, ip_of(t), 21, 3, &ack_too_low);
+    let _ = tx_conn(&mut srv, 21);
+    assert_eq!(srv.accecn_counters(), before, "SEG.ACK < SND.UNA - MAX.SND.WND CE must not mutate counters");
+
+    // 3. In-window non-exact CE RST (SEG.SEQ != RCV.NXT, RFC 5961 §3.2).
+    let non_exact_rst = raw_seg(
+        ip_of(t),
+        Header { sequence: 1002, flags: wire::RST | ACK, ..base_h },
+        &Options::default(),
+        &[0x33; 100],
+    );
+    rx_conn(&mut srv, ip_of(t), 22, 3, &non_exact_rst);
+    let _ = tx_conn(&mut srv, 22);
+    assert_eq!(srv.state(), crate::State::Established);
+    assert_eq!(srv.accecn_counters(), before, "non-exact in-window CE RST must not mutate AccECN counters");
+
+    // 4. Synchronized CE SYN (both SYN|ACK and bare SYN, RFC 5961 §4.2).
+    for syn_flags in [SYN | ACK, SYN] {
+        let bad_syn = raw_seg(
+            ip_of(t),
+            Header { flags: syn_flags, ..base_h },
+            &Options::default(),
+            &[0x44; 100],
+        );
+        rx_conn(&mut srv, ip_of(t), 23, 3, &bad_syn);
+        let _ = tx_conn(&mut srv, 23);
+        assert_eq!(srv.state(), crate::State::Established);
+        assert_eq!(srv.accecn_counters(), before, "synchronized CE SYN must not mutate AccECN counters");
+    }
+
+    // 5. Immediately following Acceptable CE segment DOES advance r.cep and r.ceb cleanly.
+    let good_ce = raw_seg(ip_of(t), base_h, &Options::default(), &[0x55; 100]);
+    rx_conn(&mut srv, ip_of(t), 25, 3, &good_ce);
+    assert_eq!(srv.accecn_counters().0, before.0 + 1);
+    assert_eq!(srv.accecn_counters().2 .1, before.2 .1 + 100);
 }

@@ -22,7 +22,7 @@ OBLIGATIONS = (
         "quote": "If the TCP connection does not wish to use ECN notification for a particular packet, the sending TCP sets the ECN codepoint to not-ECT, and the TCP receiver ignores the CE codepoint in the received packet.",
         "excepted": True,
         "links": (
-            (TCP + "src/connection.rs", "CITATION", "let classic_ece = self.classic_ecn_feedback()"),
+            (TCP + "src/connection.rs", "CITATION", "let ece = if self.accecn {"),
             (TCP + "src/connection.rs", "CITATION", "let ecn = if fresh_data && self.ecn_send()"),
             (TCP + "src/endpoint_tests.rs", "TEST", "fn classic_ecn_opt_out_and_syn_timeout_fallback()"),
         ),
@@ -233,11 +233,17 @@ class RemainingTcpGaps(unittest.TestCase):
             "carry the same codepoint.",
             "* The packet is dropped, instead of being reassembled, for any other reason.",
         )
+        has_inventory = (ROOT / "duvet/rfc3168-inventory.json").exists()
         for quote in quotes:
             with self.subTest(quote=quote[:40]):
                 copies = [r for r in self.records
                           if (r.get("target"), audit.norm(r["quote"])) == (target, audit.norm(quote))]
-                self.assertEqual(len([r for r in copies if r["kind"] == "SPEC"]), 1)
+                if quote.startswith("* "):
+                    expected_specs = ["duvet/rfc3168-additions.toml"]
+                else:
+                    expected_specs = (["duvet/extracted-requirements.json", "duvet/rfc3168-additions.toml"]
+                                      if has_inventory else ["duvet/extracted-requirements.json"])
+                self.assertEqual([r["path"] for r in copies if r["kind"] == "SPEC"], expected_specs)
                 self.assertFalse([r for r in copies if r["kind"] in ("TODO", "EXCEPTION")])
                 self.assertTrue(any(r["kind"] == "CITATION" and r["path"] == "crates/stacks/ntcp-host/src/reassembly.rs"
                                     and "fn ecn_result(" in r["attached"] for r in copies))
@@ -247,9 +253,12 @@ class RemainingTcpGaps(unittest.TestCase):
         # G012 addresses protocol specification authors and stays excepted.
         actor = [r for r in self.records if r["kind"] == "EXCEPTION" and r.get("target") == target
                  and "protocol specifications SHOULD instead specify" in audit.norm(r["quote"])]
-        self.assertEqual(len(actor), 1)
-        self.assertIn("Actor: protocol specification author", actor[0]["reason"])
-        self.assertNotRegex(actor[0]["reason"], r"(?i)no (IP )?reassembl|does not reassemble")
+        expected_actor_paths = (["duvet/rfc3168-todos.toml", "duvet/rfc3168-inventory.json"]
+                                if has_inventory else ["duvet/rfc3168-todos.toml"])
+        self.assertEqual([r["path"] for r in actor], expected_actor_paths)
+        for row in actor:
+            self.assertIn("Actor: protocol specification author", row["reason"])
+            self.assertNotRegex(row["reason"], r"(?i)no (IP )?reassembl|does not reassemble")
 
     def test_unlisted_full_quote_copy_cannot_have_missing_or_stale_reason(self):
         # Reproduce the missed-fourth-copy failure class on closed obligations without a disk fixture.

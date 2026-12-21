@@ -7664,15 +7664,21 @@ fn ecn_zero_window_ce_probe_validation_and_no_receive_credit() {
     }
 }
 
-#[test]
 //= https://www.rfc-editor.org/rfc/rfc3168#section-6.1.3
 //= type=test
 //= reason=Receive CE latch survives to the next ACK; two-packet aggregate tests mark either first or second segment, assert cumulative coverage of both and ECE, and contrast ECN-off. Immediate ACK scheduling on CE is retained.
 //# When TCP receives a CE data packet at the destination end-system, the TCP data receiver sets the ECN-Echo flag in the TCP header of the subsequent ACK packet. If there is any ACK withholding implemented, as in current "delayed-ACK" TCP implementations where the TCP receiver can send an ACK for two arriving data packets, then the ECN-Echo flag in the ACK packet will be set to '1' if the CE codepoint is set in any of the data packets being acknowledged. That is, if any of the received data packets are CE packets, then the returning ACK has the ECN-Echo flag set.
+
 //= https://www.rfc-editor.org/rfc/rfc3168#section-6.1.1.1
 //= type=test
 //= reason=Setup flags alone establish ECN capability; explicit ECN-off receive tests inject CE and ECT without enabling ECN or ECE, then assert outgoing data remains Not-ECT.
 //# a host is forbidden from using the reception of ECT data packets as an implicit signal that the other host is ECN- capable.
+
+//= https://www.rfc-editor.org/rfc/rfc9768#section-3.1.5
+//= type=test
+//# -  MUST NOT use reception of packets with ECT set in the IP-ECN
+//# field as an implicit signal that the peer is ECN-capable.
+#[test]
 fn ecn_delayed_ack_aggregate_and_nonnegotiated_ect() {
     for (en, mk) in [(false, 0), (false, 1), (true, 0), (true, 1)] {
         let (mut a, mut b) = pair(cfg_with(1024, 64, |c| c.ecn = en), 10); a.write(&[1; 128]).unwrap();
@@ -7841,7 +7847,6 @@ fn ecn_rto_distinguishes_emitted_retransmission_from_pending_original_loss() {
     }
 }
 
-#[test]
 //= https://www.rfc-editor.org/rfc/rfc3168#section-5
 //= type=test
 //= reason=TCP sender reduction only: helper asserts cwnd/threshold reduction, mixed loss/ECN epoch and no duplicate response; connection asserts repeated ECE and no ECN-driven retransmission. Generic non-TCP transports are not provided.
@@ -7887,6 +7892,11 @@ fn ecn_rto_distinguishes_emitted_retransmission_from_pending_original_loss() {
 //= reason=Dropped feedback/repeated echo, unmarked CWR clearing, subsequent CE and CE-marked CWR assertions establish latch behavior. Erratum 3639 clarifies CWR-before-CE; reordered older CWR is guarded by CE epoch sequence.
 //# After a TCP receiver sends an ACK packet with the ECN-Echo bit set, that TCP receiver continues to set the ECN-Echo flag in all the ACK packets it sends (whether they acknowledge CE data packets or non-CE data packets) until it receives a CWR packet (a packet with the CWR flag set). After the receipt of the CWR packet, acknowledgments for subsequent non-CE data packets do not have the ECN-Echo flag set.
 // Actor/condition: TCP endpoint; echo persistence until CWR and later CE.
+
+//= https://www.rfc-editor.org/rfc/rfc3168#section-6.1.3
+//= type=test
+//# If another CE packet is received by the data receiver, the receiver would once again send ACK packets with the ECN-Echo flag set.
+#[test]
 fn ecn_validation_wrap_repeated_marks_and_transactional_output() {
     let (mut a, mut b) = pair(config(1024, 64), u32::MAX - 63); a.write(&[1; 128]).unwrap();
     let d1 = tx(&mut a, 40); assert_eq!(a.last_output_ecn(), 2); let d2 = tx(&mut a, 40);
@@ -8080,7 +8090,6 @@ fn ecn_fallback_retains_receive_commitment() {
     b.write(&[0; 64]).unwrap(); deliver_ce(&mut b, &mut a, 1_000_001);
     assert_eq!((b.last_output_ecn(), a.ecn_echo), (2, true));
 }
-#[test]
 //= https://www.rfc-editor.org/rfc/rfc3168#section-6.1.1
 //= type=test
 //= reason=Setup/opt-out evidence: exact SYN/SYN-ACK flag interpretation, plain setup forbids ECT, all SYN-ACK ECE/CWR forms are asserted. Earlier receive commitment is separately retained.
@@ -8115,6 +8124,7 @@ fn ecn_fallback_retains_receive_commitment() {
 //= reason=Exact flag-combination assertion enables ECN only for ECE-only SYN-ACK, rejecting reflected ECE|CWR.
 //# the sending TCP correctly interprets a receiver's reflection of its own flags in the Reserved field as an indication that the receiver is not ECN-capable.
 // Actor/condition: TCP endpoint; SYN-ACK reflects both ECE/CWR.
+#[test]
 fn ecn_setup_output_is_atomic_and_synack_flags_are_not_echoed_reserved_bits() {
     for f in [0, ECE, CWR, ECE | CWR] {
         let cfg = config(1024, 64); let mut a = Connection::active(tuple(), cfg.clone(), 10, 0).unwrap();
@@ -8123,6 +8133,36 @@ fn ecn_setup_output_is_atomic_and_synack_flags_are_not_echoed_reserved_bits() {
         let raw = packet(&mut b, 1); let mut s = seg_b(&raw); s.header.flags = SYN | ACK | f;
         a.input(1, &s).unwrap(); assert_eq!(a.ecn_send(), f == ECE);
         send_w(&mut a, 1, &[1; 64]); assert_eq!(a.last_output_ecn(), if f == ECE { 2 } else { 0 });
+    }
+    // Passive Classic ECN receiver handles all 3 non-ECN-setup SYN forms (0, SYN|ECE, SYN|CWR)
+    // with a plain SYN-ACK (!ECE && !CWR) and non-ECN mode, and only negotiates on SYN|ECE|CWR.
+    for f in [0, ECE, CWR, ECE | CWR] {
+        let cfg = config(1024, 64);
+        let mut a = Connection::active(tuple(), cfg.clone(), 10, 0).unwrap();
+        let syn_raw = packet(&mut a, 1);
+        let mut syn = seg_a(&syn_raw);
+        syn.header.flags = SYN | f;
+        let mut b = Connection::passive(reverse(tuple()), cfg, 900, 1, &syn).unwrap();
+        let sa = tx(&mut b, 1);
+        let expect_ecn = f == (ECE | CWR);
+        assert_eq!(
+            (sa.flags() & (SYN | ACK | ECE | CWR), b.last_output_ecn()),
+            (SYN | ACK | if expect_ecn { ECE } else { 0 }, 0)
+        );
+        in_pkt(&mut a, 2, &sa);
+        deliver(&mut a, &mut b, 2);
+        assert_eq!(
+            (b.state(), b.ecn_send(), b.ecn_feedback()),
+            (State::Established, expect_ecn, expect_ecn)
+        );
+        send_w(&mut b, 3, &[2; 64]);
+        assert_eq!(b.last_output_ecn(), if expect_ecn { 2 } else { 0 });
+        let d = send_w(&mut a, 4, &[3; 64]);
+        in_ce(&mut b, 4, &d);
+        assert_eq!(b.ecn_echo, expect_ecn);
+        b.immediate_ack();
+        let ak = tx(&mut b, 4);
+        assert_eq!((ak.flags() & ECE != 0, b.last_output_ecn()), (expect_ecn, 0));
     }
 }
 
@@ -8186,6 +8226,273 @@ fn ecn_idle_window_reduction_signals_cwr_on_committed_fresh_data() {
     b.timeout(200_040).unwrap(); deliver(&mut b, &mut a, 200_040); assert!(a.congestion.cwnd() > a.initial_window());
     a.write(&[0; 64]).unwrap(); let now = 200_040 + a.rto(); small_noop(&mut a, now, 19, |a| a.congestion.cwnd());
     assert_eq!((tx(&mut a, now).flags() & CWR != 0, a.congestion.cwnd(), a.last_output_ecn()), (true, a.initial_window(), 2));
+}
+
+//= https://www.rfc-editor.org/rfc/rfc3168#section-6.1.1
+//= type=test
+//# * If a host ever sets the ECT codepoint on a data packet, then that host MUST correctly set/clear the CWR TCP bit on all subsequent packets in the connection.
+
+//= https://www.rfc-editor.org/rfc/rfc3168#section-6.1.2
+//= type=test
+//# When an ECN-Capable TCP sender reduces its congestion window for any reason (because of a retransmit timeout, a Fast Retransmit, or in response to an ECN Notification), the TCP sender sets the CWR flag in the TCP header of the first new data packet sent after the window reduction.
+#[test]
+fn ecn_rack_retransmission_lost_arms_cwr_for_next_fresh_data() {
+    for iss in [0, u32::MAX - 4999] {
+        for timer_driven in [false, true] {
+            let mut a = rack_flight(iss);
+            a.config.prr = false;
+            a.config.nagle = false;
+            let base = s_add(a.iss, 1);
+            assert!(a.ecn_send() && a.classic_ecn_feedback());
+
+            // Enter SACK/RACK recovery without PRR and emit retransmissions for segs 0 and 1.
+            if timer_driven {
+                rack_sack(&mut a, 200_000, 0, &[(3000, 10_000)]);
+            } else {
+                rack_sack(&mut a, 200_000, 0, &[(2000, 10_000)]);
+            }
+            assert!(a.sack_recovery.is_some() && a.prr.is_none() && a.ecn_cwr_pending);
+            let initial_ssthresh = a.congestion.ssthresh();
+            assert_eq!(initial_ssthresh, 5000);
+
+            let r0 = tx(&mut a, 225_000);
+            assert_eq!((r0.seq(), r0.flags() & CWR, a.last_output_ecn(), a.ecn_cwr_pending), (s_u(base, 0), 0, 0, true));
+            let r1 = tx(&mut a, 226_000);
+            assert_eq!((r1.seq(), r1.flags() & CWR, a.last_output_ecn(), a.ecn_cwr_pending), (s_u(base, 1000), 0, 0, true));
+
+            if timer_driven {
+                // Deliver non-retransmitted seg 2 below fack so RACK observes reordering and arms a reorder timer.
+                rack_sack(&mut a, 227_000, 0, &[(2000, 10_000)]);
+                assert!(a.rack.reordering_seen_for_test());
+            }
+
+            // Emit the initial recovery CWR on a fresh segment while staying in SACK recovery.
+            a.write(&[0xAA; 1000]).unwrap();
+            let fresh1 = tx(&mut a, 227_000);
+            assert_eq!(
+                (fresh1.seq(), fresh1.flags() & CWR != 0, a.last_output_ecn(), a.ecn_cwr_pending),
+                (s_u(base, 10_000), true, 2, false)
+            );
+            assert!(a.sack_recovery.is_some() && a.prr.is_none());
+
+            // SACK seg 1's retransmission so detect_rack marks seg 0's retransmission lost (ACK-driven or RACK-timer-driven).
+            rack_sack(&mut a, 326_000, 0, &[(1000, 10_000)]);
+            let now_lost = if timer_driven {
+                assert_eq!((a.congestion.ssthresh(), a.ecn_cwr_pending), (initial_ssthresh, false));
+                let dl = a.rack.deadline.expect("RACK reorder timer must be armed for lost retransmission");
+                assert!(dl > 326_000 && a.loss_timer == Some((LossTimer::Rack, dl)));
+                a.timeout(dl - 1).unwrap();
+                assert_eq!((a.congestion.ssthresh(), a.ecn_cwr_pending), (initial_ssthresh, false));
+                a.timeout(dl).unwrap();
+                dl
+            } else {
+                326_000
+            };
+
+            assert!(a.congestion.ssthresh() < initial_ssthresh && a.congestion.cwnd() < initial_ssthresh);
+            assert!(a.ecn_cwr_pending, "detect_rack -> retransmission_lost must arm ecn_cwr_pending");
+
+            // Retransmitting seg 0 again must be Not-ECT, omit CWR, and preserve ecn_cwr_pending.
+            let r0_again = tx(&mut a, now_lost);
+            assert_eq!(
+                (r0_again.seq(), r0_again.flags() & CWR, a.last_output_ecn(), a.ecn_cwr_pending),
+                (s_u(base, 0), 0, 0, true)
+            );
+
+            // Exit recovery and transmit two fresh segments: first MUST set CWR, second MUST clear CWR.
+            let nxt = a.snd_nxt;
+            sack_ack(&mut a, now_lost + 1, nxt, &[]);
+            assert!(a.sack_recovery.is_none());
+            a.write(&[0xBB; 2000]).unwrap();
+            let fresh2 = tx(&mut a, now_lost + 2);
+            assert_eq!(
+                (fresh2.seq(), fresh2.flags() & CWR != 0, a.last_output_ecn(), a.ecn_cwr_pending),
+                (s_u(base, 11_000), true, 2, false)
+            );
+            let fresh3 = tx(&mut a, now_lost + 3);
+            assert_eq!(
+                (fresh3.seq(), fresh3.flags() & CWR, a.last_output_ecn()),
+                (s_u(base, 12_000), 0, 2)
+            );
+        }
+    }
+}
+
+//= https://www.rfc-editor.org/rfc/rfc3168#section-6.1.1.1
+//= type=test
+//# We note that in this case, following the procedures above, neither Host A nor Host B may set the ECT bit on data packets.
+#[test]
+fn ecn_fallback_four_step_syn_received_disables_ect_both_peers() {
+    for iss in [10, u32::MAX - 63] {
+        let cfg = config(1024, 64);
+
+        // (1) Host A sends an ECN-setup SYN (ECE | CWR).
+        let mut a = Connection::active(tuple(), cfg.clone(), iss, 0).unwrap();
+        let syn1 = tx(&mut a, 0);
+        assert_eq!(
+            (syn1.flags() & (SYN | ACK | ECE | CWR), a.last_output_ecn()),
+            (SYN | ECE | CWR, 0)
+        );
+
+        // (2) Host B replies with an ECN-setup SYN-ACK (ECE), which is dropped.
+        let mut b = Connection::passive(reverse(tuple()), cfg, 900, 0, &seg_a(&syn1.raw)).unwrap();
+        assert_eq!(b.state(), State::SynReceived);
+        let sa1 = tx(&mut b, 0);
+        assert_eq!(
+            (sa1.flags() & (SYN | ACK | ECE | CWR), b.last_output_ecn()),
+            (SYN | ACK | ECE, 0)
+        );
+
+        // (3) Host A times out and retransmits a plain non-ECN-setup SYN (!ECE && !CWR) to Host B in SynReceived.
+        let dl = fire_rto(&mut a);
+        let syn2 = tx(&mut a, dl);
+        assert_eq!(
+            (syn2.seq(), syn2.flags() & (SYN | ACK | ECE | CWR), a.last_output_ecn()),
+            (syn1.seq(), SYN, 0)
+        );
+        in_pkt(&mut b, dl, &syn2);
+        assert_eq!(b.state(), State::SynReceived);
+
+        // (4) Host B replies with a plain SYN-ACK (!ECE && !CWR) and both peers send Not-ECT on data packets.
+        let sa2 = tx(&mut b, dl);
+        assert_eq!(
+            (sa2.flags() & (SYN | ACK | ECE | CWR), b.last_output_ecn()),
+            (SYN | ACK, 0)
+        );
+        in_pkt(&mut a, dl, &sa2);
+        let ack3 = tx(&mut a, dl);
+        assert_eq!((ack3.flags() & (SYN | ACK | ECE | CWR), a.last_output_ecn()), (ACK, 0));
+        in_pkt(&mut b, dl, &ack3);
+
+        assert_eq!((a.state(), b.state()), (State::Established, State::Established));
+        assert_eq!((a.ecn_send(), b.ecn_send()), (false, false));
+
+        a.write(&[1; 64]).unwrap();
+        let da = del_p(&mut a, &mut b, dl + 1);
+        assert_eq!((a.last_output_ecn(), da.flags() & (ECE | CWR)), (0, 0));
+        read_eq(&mut b, &[1; 64]);
+
+        b.write(&[2; 64]).unwrap();
+        let db = del_p(&mut b, &mut a, dl + 2);
+        assert_eq!((b.last_output_ecn(), db.flags() & (ECE | CWR)), (0, 0));
+        read_eq(&mut a, &[2; 64]);
+    }
+}
+
+//= https://www.rfc-editor.org/rfc/rfc3168#section-18.2
+//= type=test
+//# However, to be accepted by the data sender, such a spoofed acknowledgement packet would have to have the correct 32- bit sequence number as well as a valid acknowledgement number.
+#[test]
+fn ecn_spoofed_ece_requires_valid_seq_and_ack() {
+    for iss in [100, u32::MAX - 63] {
+        let (mut a, mut b) = pair(config(1024, 64), iss);
+        a.write(&[1; 64]).unwrap();
+        deliver(&mut a, &mut b, 40);
+        b.immediate_ack();
+        deliver(&mut b, &mut a, 41);
+        assert_eq!(a.flight(), 0);
+
+        send_n(&mut a, 42, 2, 256, 4);
+        assert_eq!(a.flight(), 256);
+        assert!(a.ecn_send() && a.classic_ecn_feedback() && !a.ecn_cwr_pending);
+
+        let (cwnd, una, nxt, rcv_nxt, rcv_wnd, oldest_ack) = (
+            a.congestion.cwnd(),
+            a.snd_una,
+            a.snd_nxt,
+            a.receive.next(),
+            a.receive_window(),
+            a.ack_min_peek(),
+        );
+        assert!(rcv_wnd > 0);
+
+        // Spoofed ECE packets:
+        // (a) out-of-window low/high SEG.SEQ + valid SEG.ACK,
+        // (b) ACK=0 with ECE=1 + valid SEG.SEQ/SEG.ACK,
+        // (c) RFC 5961 invalid SEG.ACK < oldest_ack + valid SEG.SEQ,
+        // (d) old SEG.ACK < SND.UNA and future SEG.ACK > SND.NXT + valid SEG.SEQ.
+        let spoofed = [
+            (s_add(rcv_nxt, u32::MAX), nxt, ACK | ECE),
+            (s_add(rcv_nxt, rcv_wnd), nxt, ACK | ECE),
+            (rcv_nxt, nxt, ECE),
+            (rcv_nxt, s_add(oldest_ack, u32::MAX), ACK | ECE),
+            (rcv_nxt, s_add(una, u32::MAX), ACK | ECE),
+            (rcv_nxt, s_add(nxt, 1), ACK | ECE),
+        ];
+        for (i, (seq, ack, flags)) in spoofed.into_iter().enumerate() {
+            let t = 50 + i as u64;
+            inject(&mut a, t, seq, ack, flags, 1024, b"");
+            assert_eq!(
+                (a.congestion.cwnd(), a.ecn_cwr_pending, a.snd_una),
+                (cwnd, false, una),
+                "spoofed ECE case {i} must leave cwnd and ecn_cwr_pending unchanged"
+            );
+            let _ = drain_pkts(&mut a, t);
+        }
+
+        // Control: valid SEG.SEQ and valid SEG.ACK with ACK|ECE reduces cwnd and arms CWR.
+        inject(&mut a, 60, rcv_nxt, nxt, ACK | ECE, 1024, b"");
+        assert!(a.congestion.cwnd() < cwnd && a.ecn_cwr_pending && a.snd_una == nxt);
+        a.write(&[3; 64]).unwrap();
+        let cwr = tx(&mut a, 61);
+        assert_eq!((cwr.flags() & CWR != 0, a.last_output_ecn(), a.ecn_cwr_pending), (true, 2, false));
+    }
+}
+
+//= https://www.rfc-editor.org/rfc/rfc3168#section-18.2
+//= type=test
+//# Packets with a spoofed IP source address of the TCP data sender could include the CWR bit set. Again, to be accepted, such a packet would have to have a valid sequence number.
+#[test]
+fn ecn_spoofed_cwr_requires_valid_seq_and_ack() {
+    for iss in [100, u32::MAX - 63] {
+        let (mut a, mut b) = pair(config(1024, 64), iss);
+        let d = send_w(&mut a, 40, &[1; 64]);
+        in_ce(&mut b, 40, &d);
+        assert!(b.ecn_echo);
+        let ece_ack = tx(&mut b, 40);
+        assert_ne!(ece_ack.flags() & ECE, 0);
+
+        let (rcv_nxt, rcv_wnd, nxt, oldest_ack) = (
+            b.receive.next(),
+            b.receive_window(),
+            b.snd_nxt,
+            b.ack_min_peek(),
+        );
+        assert!(rcv_wnd > 0);
+
+        // Inject spoofed plain ACK|CWR and data+CWR with out-of-window low/high SEG.SEQ
+        // and invalid ACK (ACK=0, SEG.ACK < oldest_ack, SEG.ACK > SND.NXT).
+        let spoofed: [(Seq, Seq, u8, &[u8]); 10] = [
+            (s_add(rcv_nxt, u32::MAX), nxt, ACK | CWR, b""),
+            (s_add(rcv_nxt, 0u32.wrapping_sub(32)), nxt, ACK | CWR, &[9; 16]),
+            (s_add(rcv_nxt, rcv_wnd), nxt, ACK | CWR, b""),
+            (s_add(rcv_nxt, rcv_wnd), nxt, ACK | CWR, &[9; 16]),
+            (rcv_nxt, nxt, CWR, b""),
+            (rcv_nxt, nxt, CWR, &[9; 16]),
+            (rcv_nxt, s_add(oldest_ack, u32::MAX), ACK | CWR, b""),
+            (rcv_nxt, s_add(oldest_ack, u32::MAX), ACK | CWR, &[9; 16]),
+            (rcv_nxt, s_add(nxt, 1), ACK | CWR, b""),
+            (rcv_nxt, s_add(nxt, 1), ACK | CWR, &[9; 16]),
+        ];
+        for (i, (seq, ack, flags, payload)) in spoofed.into_iter().enumerate() {
+            let t = 50 + i as u64;
+            inject(&mut b, t, seq, ack, flags, 1024, payload);
+            assert!(b.ecn_echo, "spoofed CWR case {i} must not clear ecn_echo");
+            assert_eq!(b.receive.next(), rcv_nxt, "spoofed CWR case {i} must not advance RCV.NXT");
+            for p in drain_pkts(&mut b, t) {
+                assert_ne!(p.flags() & ECE, 0, "challenge/ack after spoofed CWR case {i} must keep ECE set");
+            }
+            b.immediate_ack();
+            let resp = tx(&mut b, t);
+            assert_ne!(resp.flags() & ECE, 0, "subsequent ACK after spoofed CWR case {i} must keep ECE set");
+        }
+
+        // Control: valid SEG.SEQ and valid SEG.ACK with ACK|CWR clears ecn_echo.
+        inject(&mut b, 70, rcv_nxt, nxt, ACK | CWR, 1024, b"");
+        assert_eq!((b.ecn_echo, b.ecn_ce_end), (false, None));
+        b.immediate_ack();
+        assert_eq!(tx(&mut b, 70).flags() & ECE, 0);
+    }
 }
 
 //= https://www.rfc-editor.org/rfc/rfc9293#section-3.9.1.2

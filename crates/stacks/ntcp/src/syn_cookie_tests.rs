@@ -619,10 +619,16 @@ fn invalid_tampered_and_expired_cookies_emit_rst_without_allocating() {
     }
 }
 
-#[test]
 //= https://www.rfc-editor.org/rfc/rfc4987#section-3.6
 //= type=test
 //# Similarly to SYN caches, SYN cookies do not handle application data piggybacked on the SYN segment.
+
+//= https://www.rfc-editor.org/rfc/rfc9768#section-3.1.2
+//= type=test
+//# If the TCP Client has set
+//# itself into Classic ECN feedback mode, it MUST comply with
+//# [RFC3168].
+#[test]
 fn tfo_declined_accecn_fallback_time_wait_reuse_flow_label_and_paws() {
     // 1) TFO SYN payload MUST be declined on stateless cookie SYN-ACK; data retransmitted cleanly.
     {

@@ -1,9 +1,421 @@
-# Explicit dispositions; partial annotations are not waivers.
+# Full operative RFC 3168 exceptions; exact 1:1 mirror of exception rows in duvet/rfc3168-inventory.json.
 
-# 3168-A039 | TCP endpoint | packet not sent as ECN-capable
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc3168#section-2"
+reason = "Keyword interpretation is a specification-reading convention, not executable TCP behavior. RFC 2119 levels are retained in the generated requirements; no runtime implementation claim."
+quote = '''
+The keywords MUST, MUST NOT, REQUIRED, SHALL, SHALL NOT, SHOULD, SHOULD NOT, RECOMMENDED, MAY, and OPTIONAL, when they appear in this document, are to be interpreted as described in [RFC2119].
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc3168#section-5"
+reason = "Actor: router/AQM. No forwarding, queues, congestion marking or policing actor is provided; TCP receiver test injection of CE is not implementation evidence of this network behavior."
+quote = '''
+Routers treat the ECT(0) and ECT(1) codepoints as equivalent.
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc3168#section-5"
+reason = "Choice of either ECT codepoint is permitted, not a requirement to implement both transmit alternatives. This sender selects ECT(0); fresh ECT(0) output is independently asserted."
+quote = '''
+Senders are free to use either the ECT(0) or the ECT(1) codepoint to indicate ECT, on a packet-by-packet basis.
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc3168#section-5"
+reason = "Actor: router/AQM. No forwarding, queues, congestion marking or policing actor is provided; TCP receiver test injection of CE is not implementation evidence of this network behavior."
+quote = '''
+Routers that have a packet arriving at a full queue drop the packet, just as they do in the absence of ECN.
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc3168#section-5"
+reason = "Actor: router/AQM. This repository offers a TCP endpoint and non-routing TUN host adapter, not router/AQM, IP-in-IP/IPsec tunnel, SA/SPD/SAD negotiation, PHB or multicast deployment functions. The clause remains an obligation for that external actor; TCP ECN metadata plumbing is not evidence of this behavior. No mandatory TCP or adapter obligation is waived."
+quote = '''
+For a router, the CE codepoint of an ECN-Capable packet SHOULD only be set if the router would otherwise have dropped the packet as an indication of congestion to the end nodes.
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc3168#section-5"
+reason = "Actor: router/AQM. This repository offers an end-host IP/TCP stack and non-routing adapters, not an IP forwarding router or AQM queue implementation; checking ECT before setting CE on queued transit packets applies solely to routers."
+quote = '''
+When the router's buffer is not yet full and the router is prepared to drop a packet to inform end nodes of incipient congestion, the router should first check to see if the ECT codepoint is set in that packet's IP header.
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc3168#section-5"
+reason = "Actor: router/AQM. This repository offers a TCP endpoint and non-routing TUN host adapter, not router/AQM, IP-in-IP/IPsec tunnel, SA/SPD/SAD negotiation, PHB or multicast deployment functions. The clause remains an obligation for that external actor; TCP ECN metadata plumbing is not evidence of this behavior. No mandatory TCP or adapter obligation is waived."
+quote = '''
+If so, then instead of dropping the packet, the router MAY instead set the CE codepoint in the IP header.
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc3168#section-5"
+reason = "Actor: router/AQM. No forwarding, queues, congestion marking or policing actor is provided; TCP receiver test injection of CE is not implementation evidence of this network behavior."
+quote = '''
+When a CE packet (i.e., a packet that has the CE codepoint set) is received by a router, the CE codepoint is left unchanged, and the packet is transmitted as usual.
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc3168#section-5"
+reason = "Actor: PHB specification author. This repository offers a TCP endpoint and non-routing TUN host adapter, not router/AQM, IP-in-IP/IPsec tunnel, SA/SPD/SAD negotiation, PHB or multicast deployment functions. The clause remains an obligation for that external actor; TCP ECN metadata plumbing is not evidence of this behavior. No mandatory TCP or adapter obligation is waived."
+quote = '''
+Specifications for PHBs MAY provide more specifics on how a compliant implementation is to choose between setting CE and dropping a packet, but this is NOT REQUIRED.
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc3168#section-5"
+reason = "Actor: router/AQM. This repository offers a TCP endpoint and non-routing TUN host adapter, not router/AQM, IP-in-IP/IPsec tunnel, SA/SPD/SAD negotiation, PHB or multicast deployment functions. The clause remains an obligation for that external actor; TCP ECN metadata plumbing is not evidence of this behavior. No mandatory TCP or adapter obligation is waived."
+quote = '''
+A router MUST NOT set CE instead of dropping a packet when the drop that would occur is caused by reasons other than congestion or the desire to indicate incipient congestion to end nodes (e.g., a diffserv edge node may be configured to unconditionally drop certain classes of traffic to prevent them from entering its diffserv domain).
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc3168#section-5.1"
+reason = "Actor: router/AQM. No forwarding, queues, congestion marking or policing actor is provided; TCP receiver test injection of CE is not implementation evidence of this network behavior."
+quote = '''
+Therefore, the CE codepoint should not be set by a router based on the instantaneous queue size.
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc3168#section-5.1"
+reason = "Actor: ATM-interfacing IP router / layer-2 AQM gateway. This repository implements an end-host IP/TCP stack with no ATM subnet interface or router AQM marking."
+quote = '''
+However, if the routers that interface to the ATM network have a way of maintaining the average queue at the interface, and use it to come to a reliable determination that the ATM subnet is congested, they may use the ECN notification that is defined here.
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc3168#section-5.3"
+reason = "Actor: protocol specification author. This SHOULD addresses authors of protocol specifications, not an implementation. The Host reassembly engine (crates/stacks/ntcp-host/src/reassembly.rs) applies an explicit ECN table to mixed fragments; Host::receive routes every received fragment through that engine before demultiplexing."
+quote = '''
+In situations where more precise reassembly behavior would be required, protocol specifications SHOULD instead specify that DF MUST be set in all ECN-capable packets sent by the protocol.
+'''
+
 [[exception]]
 target = "https://www.rfc-editor.org/rfc/rfc3168#section-6.1.1"
 reason = "Unobservable middlebox-overwrite boundary: ECN-off CE/ECT receive tests prove no implicit enablement or echo, negotiated exact-sequence probes honor section 6.1.6, and the sender always marks Not-ECT on packets opting out of ECN. On an ECN-enabled connection, however, a receiver cannot distinguish a middlebox-overwritten CE codepoint from a legitimate CE mark to ignore an originally Not-ECT packet (IETF rejected errata 3636/3680 without amending the text)."
 quote = '''
 If the TCP connection does not wish to use ECN notification for a particular packet, the sending TCP sets the ECN codepoint to not-ECT, and the TCP receiver ignores the CE codepoint in the received packet.
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc3168#section-6.1.1.1"
+reason = "Optional RST-triggered SYN retry is not selected. SYN-SENT accepts a valid reset and terminates (syn_sent_resets_require_ack_and_abort_outputs_once); timeout-triggered plain SYN fallback is separately selected. This MAY is an alternative, not permission to omit mandatory setup/feedback behavior."
+quote = '''
+To provide robust connectivity even in the presence of such faulty equipment, a host that receives a RST in response to the transmission of an ECN-setup SYN packet MAY resend a SYN with CWR and ECE cleared.
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc3168#section-6.1.1.1"
+reason = "Unselected optional sub-policy of the timeout fallback MAY: ntcp immediately clears CWR and ECE on the first SYN RTO (connection.rs:20700 syn_timed_out = true) rather than sending additional ECN-setup SYN retries before falling back."
+quote = '''
+To overcome normal packet loss that results in the original SYN being lost, the originating host may retransmit one or more ECN-setup SYN packets before giving up and retransmitting the SYN with the CWR and ECE bits cleared.
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc3168#section-7"
+reason = "Actor: router/AQM. No forwarding, queues, congestion marking or policing actor is provided; TCP receiver test injection of CE is not implementation evidence of this network behavior."
+quote = '''
+During periods where the average queue size exceeds an upper threshold, and therefore the potential packet marking rate would be high, our recommendation is that routers drop packets rather then set the CE codepoint in packet headers.
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc3168#section-9.1.1"
+reason = "Actor: IP/IPsec tunnel ingress/egress. The TCP core and plain-IP TUN adapter do not offer encapsulation/decapsulation, tunnel policy or SA negotiation. External tunnel responsibility; not claimed as TCP or adapter coverage."
+quote = '''
+The limited-functionality option for ECN encapsulation in IP tunnels is for the not-ECT codepoint to be set in the outside (encapsulating) header regardless of the value of the ECN field in the inside (encapsulated) header. With this option, the ECN field in the inner header is not altered upon de-capsulation.
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc3168#section-9.1.1"
+reason = "Actor: IP/IPsec tunnel ingress/egress. The TCP core and plain-IP TUN adapter do not offer encapsulation/decapsulation, tunnel policy or SA negotiation. External tunnel responsibility; not claimed as TCP or adapter coverage."
+quote = '''
+At tunnel ingress, the full-functionality option sets the ECN codepoint in the outer header. If the ECN codepoint in the inner header is not-ECT or ECT, then it is copied to the ECN codepoint in the outer header. If the ECN codepoint in the inner header is CE, then the ECN codepoint in the outer header is set to ECT(0). Upon decapsulation at the tunnel egress, the full-functionality option sets the CE codepoint in the inner header if the CE codepoint is set in the outer header. Otherwise, no change is made to this field of the inner header.
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc3168#section-9.1.1"
+reason = "Actor: IP tunnel ingress/egress. This repository offers a TCP endpoint and non-routing TUN host adapter, not router/AQM, IP-in-IP/IPsec tunnel, SA/SPD/SAD negotiation, PHB or multicast deployment functions. The clause remains an obligation for that external actor; TCP ECN metadata plumbing is not evidence of this behavior. No mandatory TCP or adapter obligation is waived."
+quote = '''
+(1) An IP tunnel MUST modify the handling of the DS field octet at IP tunnel endpoints by implementing either the limited-functionality or the full-functionality option.
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc3168#section-9.1.1"
+reason = "Actor: IP tunnel ingress/egress. This repository offers a TCP endpoint and non-routing TUN host adapter, not router/AQM, IP-in-IP/IPsec tunnel, SA/SPD/SAD negotiation, PHB or multicast deployment functions. The clause remains an obligation for that external actor; TCP ECN metadata plumbing is not evidence of this behavior. No mandatory TCP or adapter obligation is waived."
+quote = '''
+(2) Optionally, an IP tunnel MAY enable the endpoints of an IP tunnel to negotiate the choice between the limited-functionality and the full-functionality option for ECN in the tunnel.
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc3168#section-9.1.1"
+reason = "Actor: IP tunnel ingress/egress. This repository offers a TCP endpoint and non-routing TUN host adapter, not router/AQM, IP-in-IP/IPsec tunnel, SA/SPD/SAD negotiation, PHB or multicast deployment functions. The clause remains an obligation for that external actor; TCP ECN metadata plumbing is not evidence of this behavior. No mandatory TCP or adapter obligation is waived."
+quote = '''
+All IP tunnels MUST implement the limited-functionality option, and SHOULD support the full-functionality option.
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc3168#section-9.1.1"
+reason = "Actor: IP tunnel ingress/egress. This repository offers a TCP endpoint and non-routing TUN host adapter, not router/AQM, IP-in-IP/IPsec tunnel, SA/SPD/SAD negotiation, PHB or multicast deployment functions. The clause remains an obligation for that external actor; TCP ECN metadata plumbing is not evidence of this behavior. No mandatory TCP or adapter obligation is waived."
+quote = '''
+In addition, it is RECOMMENDED that packets with the CE codepoint in the outer header be dropped if they arrive at the tunnel egress point for a tunnel that uses the limited-functionality option, or for a tunnel that uses the full-functionality option but for which the not-ECT codepoint is set in the inner header.
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc3168#section-9.1.2"
+reason = "Actor: IP/IPsec tunnel ingress/egress. The TCP core and plain-IP TUN adapter do not offer encapsulation/decapsulation, tunnel policy or SA negotiation. External tunnel responsibility; not claimed as TCP or adapter coverage."
+quote = '''
+If the IP tunnel uses the full-functionality option, then the not-ECT codepoint should be set in the outer header if and only if it is also set in the inner header.
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc3168#section-9.1.2"
+reason = "Actor: IP/IPsec tunnel ingress/egress. The TCP core and plain-IP TUN adapter do not offer encapsulation/decapsulation, tunnel policy or SA negotiation. External tunnel responsibility; not claimed as TCP or adapter coverage."
+quote = '''
+If the tunnel uses the limited-functionality option, then the not-ECT codepoint should be set in the outer header.
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc3168#section-9.1.2"
+reason = "Actor: IP tunnel ingress/egress. This repository offers a TCP endpoint and non-routing TUN host adapter, not router/AQM, IP-in-IP/IPsec tunnel, SA/SPD/SAD negotiation, PHB or multicast deployment functions. The clause remains an obligation for that external actor; TCP ECN metadata plumbing is not evidence of this behavior. No mandatory TCP or adapter obligation is waived."
+quote = '''
+It is RECOMMENDED that on a tunnel that has not been configured to support the full-functionality option, packets should be dropped at the egress point if the CE codepoint is set in the outer header but not in the inner header, and should be forwarded otherwise.
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc3168#section-9.2"
+reason = "Actor: IPsec tunnel endpoint/administrator. This repository offers a TCP endpoint and non-routing TUN host adapter, not router/AQM, IP-in-IP/IPsec tunnel, SA/SPD/SAD negotiation, PHB or multicast deployment functions. The clause remains an obligation for that external actor; TCP ECN metadata plumbing is not evidence of this behavior. No mandatory TCP or adapter obligation is waived."
+quote = '''
+In particular, in tunnel mode the IPsec tunnel MUST support the limited-functionality option outlined in Section 9.1.1, and SHOULD support the full-functionality option outlined in Section 9.1.1.
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc3168#section-9.2"
+reason = "Actor: IP/IPsec tunnel ingress/egress. The TCP core and plain-IP TUN adapter do not offer encapsulation/decapsulation, tunnel policy or SA negotiation. External tunnel responsibility; not claimed as TCP or adapter coverage."
+quote = '''
+if it is necessary to eliminate such a channel or reduce its bandwidth, then the IPsec tunnel should be run in limited-functionality mode.
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc3168#section-9.2.1"
+reason = "Actor: IPsec tunnel endpoint/administrator. This repository offers a TCP endpoint and non-routing TUN host adapter, not router/AQM, IP-in-IP/IPsec tunnel, SA/SPD/SAD negotiation, PHB or multicast deployment functions. The clause remains an obligation for that external actor; TCP ECN metadata plumbing is not evidence of this behavior. No mandatory TCP or adapter obligation is waived."
+quote = '''
+If negotiation of ECN usage is implemented, then the SAD field SHOULD also be implemented.
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc3168#section-9.2.1"
+reason = "Actor: IPsec tunnel endpoint/administrator. This repository offers a TCP endpoint and non-routing TUN host adapter, not router/AQM, IP-in-IP/IPsec tunnel, SA/SPD/SAD negotiation, PHB or multicast deployment functions. The clause remains an obligation for that external actor; TCP ECN metadata plumbing is not evidence of this behavior. No mandatory TCP or adapter obligation is waived."
+quote = '''
+On the other hand, negotiation of ECN usage is OPTIONAL in all cases, even for implementations that support the SAD field.
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc3168#section-9.2.1"
+reason = "Actor: IPsec tunnel endpoint/administrator. This repository offers a TCP endpoint and non-routing TUN host adapter, not router/AQM, IP-in-IP/IPsec tunnel, SA/SPD/SAD negotiation, PHB or multicast deployment functions. The clause remains an obligation for that external actor; TCP ECN metadata plumbing is not evidence of this behavior. No mandatory TCP or adapter obligation is waived."
+quote = '''
+The encapsulation and decapsulation processing changes are REQUIRED, but MAY be implemented without the other two changes by assuming that ECN usage is always forbidden.
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc3168#section-9.2.1"
+reason = "Actor: IPsec tunnel endpoint/administrator. This repository offers a TCP endpoint and non-routing TUN host adapter, not router/AQM, IP-in-IP/IPsec tunnel, SA/SPD/SAD negotiation, PHB or multicast deployment functions. The clause remains an obligation for that external actor; TCP ECN metadata plumbing is not evidence of this behavior. No mandatory TCP or adapter obligation is waived."
+quote = '''
+The full-functionality alternative for ECN usage over IPsec tunnels consists of the SAD field and the full version of encapsulation and decapsulation processing changes, with or without the OPTIONAL negotiation support.
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc3168#section-9.2.1.1"
+reason = "Actor: IPsec tunnel endpoint/administrator. This repository offers a TCP endpoint and non-routing TUN host adapter, not router/AQM, IP-in-IP/IPsec tunnel, SA/SPD/SAD negotiation, PHB or multicast deployment functions. The clause remains an obligation for that external actor; TCP ECN metadata plumbing is not evidence of this behavior. No mandatory TCP or adapter obligation is waived."
+quote = '''
+[OPTIONAL.
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc3168#section-9.2.1.1"
+reason = "Actor: IPsec tunnel endpoint/administrator. This repository offers a TCP endpoint and non-routing TUN host adapter, not router/AQM, IP-in-IP/IPsec tunnel, SA/SPD/SAD negotiation, PHB or multicast deployment functions. The clause remains an obligation for that external actor; TCP ECN metadata plumbing is not evidence of this behavior. No mandatory TCP or adapter obligation is waived."
+quote = '''
+The value of this field SHOULD be assumed to be "forbidden" in implementations that do not support it.]
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc3168#section-9.2.1.1"
+reason = "Actor: IPsec tunnel endpoint/administrator. This repository offers a TCP endpoint and non-routing TUN host adapter, not router/AQM, IP-in-IP/IPsec tunnel, SA/SPD/SAD negotiation, PHB or multicast deployment functions. The clause remains an obligation for that external actor; TCP ECN metadata plumbing is not evidence of this behavior. No mandatory TCP or adapter obligation is waived."
+quote = '''
+If this attribute is implemented, then the SA specification in a Security Policy Database (SPD) entry MUST support a corresponding attribute, and this SPD attribute MUST be covered by the SPD administrative interface (currently described in Section 4.4.1 of [RFC2401]).
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc3168#section-9.2.1.2"
+reason = "Actor: IPsec tunnel endpoint/administrator. This repository offers a TCP endpoint and non-routing TUN host adapter, not router/AQM, IP-in-IP/IPsec tunnel, SA/SPD/SAD negotiation, PHB or multicast deployment functions. The clause remains an obligation for that external actor; TCP ECN metadata plumbing is not evidence of this behavior. No mandatory TCP or adapter obligation is waived."
+quote = '''
+This attribute is OPTIONAL, although implementations that support it SHOULD also support the SAD field defined in Section 9.2.1.1.
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc3168#section-9.2.1.2"
+reason = "Actor: IP/IPsec tunnel ingress/egress. The TCP core and plain-IP TUN adapter do not offer encapsulation/decapsulation, tunnel policy or SA negotiation. External tunnel responsibility; not claimed as TCP or adapter coverage."
+quote = '''
+If unspecified, the default shall be assumed to be Forbidden.
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc3168#section-9.2.1.2"
+reason = "Actor: IPsec tunnel endpoint/administrator. This repository offers a TCP endpoint and non-routing TUN host adapter, not router/AQM, IP-in-IP/IPsec tunnel, SA/SPD/SAD negotiation, PHB or multicast deployment functions. The clause remains an obligation for that external actor; TCP ECN metadata plumbing is not evidence of this behavior. No mandatory TCP or adapter obligation is waived."
+quote = '''
+For backwards compatibility with such implementations initiators SHOULD always also include a proposal without the ECN Tunnel attribute to enable such a responder to select a transform or proposal that does not contain the ECN Tunnel attribute.
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc3168#section-9.2.1.3"
+reason = "Actor: IPsec tunnel endpoint/administrator. This repository offers a TCP endpoint and non-routing TUN host adapter, not router/AQM, IP-in-IP/IPsec tunnel, SA/SPD/SAD negotiation, PHB or multicast deployment functions. The clause remains an obligation for that external actor; TCP ECN metadata plumbing is not evidence of this behavior. No mandatory TCP or adapter obligation is waived."
+quote = '''
+(5)(6) If the packet will immediately enter a domain for which the DSCP value in the outer header is not appropriate, that value MUST be mapped to an appropriate value for the domain [RFC 2474].
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc3168#section-9.2.1.3"
+reason = "Actor: IP/IPsec tunnel ingress/egress. The TCP core and plain-IP TUN adapter do not offer encapsulation/decapsulation, tunnel policy or SA negotiation. External tunnel responsibility; not claimed as TCP or adapter coverage."
+quote = '''
+(7) If the value of the ECN Tunnel field in the SAD entry for this SA is "allowed" and the ECN field in the inner header is set to any value other than CE, copy this ECN field to the outer header. If the ECN field in the inner header is set to CE, then set the ECN field in the outer header to ECT(0).
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc3168#section-9.2.1.3"
+reason = "Actor: IP/IPsec tunnel ingress/egress. The TCP core and plain-IP TUN adapter do not offer encapsulation/decapsulation, tunnel policy or SA negotiation. External tunnel responsibility; not claimed as TCP or adapter coverage."
+quote = '''
+(8) If the value of the ECN tunnel field in the SAD entry for this SA is "allowed" and the ECN field in the inner header is set to ECT(0) or ECT(1) and the ECN field in the outer header is set to CE, then copy the ECN field from the outer header to the inner header. Otherwise, make no change to the ECN field in the inner header.
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc3168#section-9.2.1.3"
+reason = "Actor: IPsec tunnel endpoint/administrator. This repository offers a TCP endpoint and non-routing TUN host adapter, not router/AQM, IP-in-IP/IPsec tunnel, SA/SPD/SAD negotiation, PHB or multicast deployment functions. The clause remains an obligation for that external actor; TCP ECN metadata plumbing is not evidence of this behavior. No mandatory TCP or adapter obligation is waived."
+quote = '''
+The above description applies to implementations that support the ECN Tunnel field in the SAD; such implementations MUST implement this processing instead of the processing of the IPv4 TOS octet and IPv6 Traffic Class octet defined in [RFC2401].
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc3168#section-9.2.1.3"
+reason = "Actor: IPsec tunnel endpoint/administrator. This repository offers a TCP endpoint and non-routing TUN host adapter, not router/AQM, IP-in-IP/IPsec tunnel, SA/SPD/SAD negotiation, PHB or multicast deployment functions. The clause remains an obligation for that external actor; TCP ECN metadata plumbing is not evidence of this behavior. No mandatory TCP or adapter obligation is waived."
+quote = '''
+An implementation that does not support the ECN Tunnel field in the SAD MUST implement this processing by assuming that the value of the ECN Tunnel field of the SAD is "forbidden" for every SA.
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc3168#section-9.2.1.3"
+reason = "Actor: IP/IPsec tunnel ingress/egress. The TCP core and plain-IP TUN adapter do not offer encapsulation/decapsulation, tunnel policy or SA negotiation. External tunnel responsibility; not claimed as TCP or adapter coverage."
+quote = '''
+(7) Set the ECN field to not-ECT in the outer header.
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc3168#section-9.2.1.3"
+reason = "Actor: IP/IPsec tunnel ingress/egress. The TCP core and plain-IP TUN adapter do not offer encapsulation/decapsulation, tunnel policy or SA negotiation. External tunnel responsibility; not claimed as TCP or adapter coverage."
+quote = '''
+(8) Make no change to the ECN field in the inner header.
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc3168#section-9.2.1.3"
+reason = "Actor: IPsec tunnel endpoint/administrator. This repository offers a TCP endpoint and non-routing TUN host adapter, not router/AQM, IP-in-IP/IPsec tunnel, SA/SPD/SAD negotiation, PHB or multicast deployment functions. The clause remains an obligation for that external actor; TCP ECN metadata plumbing is not evidence of this behavior. No mandatory TCP or adapter obligation is waived."
+quote = '''
+For backwards compatibility, packets with the CE codepoint set in the outer header SHOULD be dropped if they arrive on an SA that is using the limited-functionality option, or that is using the full-functionality option with the not-ECN codepoint set in the inner header.
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc3168#section-9.2.2"
+reason = "Actor: IP/IPsec tunnel ingress/egress. The TCP core and plain-IP TUN adapter do not offer encapsulation/decapsulation, tunnel policy or SA negotiation. External tunnel responsibility; not claimed as TCP or adapter coverage."
+quote = '''
+If the ECN Field is changed inappropriately within an IPsec tunnel, and this change is detected at the tunnel egress, then the receipt of a packet not satisfying the appropriate condition for its SA is an auditable event.
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc3168#section-9.2.2"
+reason = "Actor: IPsec tunnel endpoint/administrator. This repository offers a TCP endpoint and non-routing TUN host adapter, not router/AQM, IP-in-IP/IPsec tunnel, SA/SPD/SAD negotiation, PHB or multicast deployment functions. The clause remains an obligation for that external actor; TCP ECN metadata plumbing is not evidence of this behavior. No mandatory TCP or adapter obligation is waived."
+quote = '''
+An implementation MAY create audit records with per-SA counts of incorrect packets over some time period rather than creating an audit record for each erroneous packet.
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc3168#section-9.2.2"
+reason = "Actor: IPsec tunnel endpoint/administrator. This repository offers a TCP endpoint and non-routing TUN host adapter, not router/AQM, IP-in-IP/IPsec tunnel, SA/SPD/SAD negotiation, PHB or multicast deployment functions. The clause remains an obligation for that external actor; TCP ECN metadata plumbing is not evidence of this behavior. No mandatory TCP or adapter obligation is waived."
+quote = '''
+Any such audit record SHOULD contain the headers from at least one erroneous packet, but need not contain the headers from every packet represented by the entry.
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc3168#section-9.2.3"
+reason = "Actor: IPsec tunnel endpoint/administrator. This repository offers a TCP endpoint and non-routing TUN host adapter, not router/AQM, IP-in-IP/IPsec tunnel, SA/SPD/SAD negotiation, PHB or multicast deployment functions. The clause remains an obligation for that external actor; TCP ECN metadata plumbing is not evidence of this behavior. No mandatory TCP or adapter obligation is waived."
+quote = '''
+The addition to SA negotiation in this document is OPTIONAL and will remain so; implementers are free to ignore it.
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc3168#section-9.2.3"
+reason = "Actor: IPsec tunnel endpoint/administrator. This repository offers a TCP endpoint and non-routing TUN host adapter, not router/AQM, IP-in-IP/IPsec tunnel, SA/SPD/SAD negotiation, PHB or multicast deployment functions. The clause remains an obligation for that external actor; TCP ECN metadata plumbing is not evidence of this behavior. No mandatory TCP or adapter obligation is waived."
+quote = '''
+It seems better simply to specify an OPTIONAL extension to the existing SA negotiation mechanism.
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc3168#section-10"
+reason = "Actor: router/AQM. No forwarding, queues, congestion marking or policing actor is provided; TCP receiver test injection of CE is not implementation evidence of this network behavior."
+quote = '''
+We recommend that any "penalty box" that detects a flow or an aggregate of flows that is not responding to end-to-end congestion control first change from marking to dropping packets from that flow, before taking any additional action to restrict the bandwidth available to that flow.
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc3168#section-12"
+reason = "Actor: router/AQM. This repository offers a TCP endpoint and non-routing TUN host adapter, not router/AQM, IP-in-IP/IPsec tunnel, SA/SPD/SAD negotiation, PHB or multicast deployment functions. The clause remains an obligation for that external actor; TCP ECN metadata plumbing is not evidence of this behavior. No mandatory TCP or adapter obligation is waived."
+quote = '''
+The CE codepoint in a packet header MUST NOT be reset by a router.
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc3168#section-12"
+reason = "Actor: IP/IPsec tunnel ingress/egress. The TCP core and plain-IP TUN adapter do not offer encapsulation/decapsulation, tunnel policy or SA negotiation. External tunnel responsibility; not claimed as TCP or adapter coverage."
+quote = '''
+When ECN (Explicit Congestion Notification) is used, it is required that congestion indications generated within an IP tunnel not be lost at the tunnel egress.
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc3168#section-17"
+reason = "Optional router incremental-checksum recipe is not selected by TCP or host adapter. Adapter computes full IPv4 header checksum; all DSCP/ECN values have a checksum assertion. No forwarding CE-marking actor is offered."
+quote = '''
+Then for header checksums calculated with one's complement subtraction, HC' would be recalculated as follows:
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc3168#section-17"
+reason = "Router incremental-checksum alternative, outside this non-forwarding TCP/host adapter actor. Full adapter checksum calculation is separately asserted; no router recipe implementation claim."
+quote = '''
+For header checksums calculated on two's complement machines, HC' would be recalculated as follows after the CE bit was set:
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc3168#section-19.1"
+reason = "Actor: router/AQM. No forwarding, queues, congestion marking or policing actor is provided; TCP receiver test injection of CE is not implementation evidence of this network behavior."
+quote = '''
+ECN-capable routers should drop rather than mark packets during heavy congestion even if the router's queue is not yet full. For example, for routers using active queue management based on RED, the router should drop rather than mark packets that arrive while the average queue sizes exceed the RED queue's maximum threshold.
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc3168#section-20.2"
+reason = "Actor: multicast protocol/deployer. This repository offers a TCP endpoint and non-routing TUN host adapter, not router/AQM, IP-in-IP/IPsec tunnel, SA/SPD/SAD negotiation, PHB or multicast deployment functions. The clause remains an obligation for that external actor; TCP ECN metadata plumbing is not evidence of this behavior. No mandatory TCP or adapter obligation is waived."
+quote = '''
+This is not consistent with some of the proposed uses of ECT(1) by the multicast duplication procedures in the previous paragraph, and such procedures SHOULD NOT be deployed unless this inconsistency between multicast duplication procedures and IP tunnels with full ECN functionality is resolved.
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc3168#section-23.1"
+reason = "IANA registry creation is an external publication action, not TCP implementation behavior; ECN codepoint use is separately audited."
+quote = '''
+When this document is published as an RFC, IANA should create a new registry, "IPv4 TOS Byte and IPv6 Traffic Class Octet", with the namespace as follows:
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc3168#section-23.2"
+reason = "IANA registry creation is an external publication action, not TCP implementation behavior; TCP ECE/CWR layout is separately audited."
+quote = '''
+When this document is published as an RFC, IANA should create a new registry, "TCP Header Flags", with the namespace as follows:
 '''

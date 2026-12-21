@@ -173,38 +173,47 @@ fn limits_orders_validation_overlap_options_and_bounds() {
     for bad in [&[][..], &strict[..]] { assert_eq!((feed(&mut r, &f, 0, z), feed(&mut r, &f, 0, Frag { opts: bad, ..frag(false, 13, 16, false, &d[16..32]) })), (Out::Held, Out::Discarded(Discard::Options))); }
 }
 
-#[test]
 //= https://www.rfc-editor.org/rfc/rfc3168#section-5.3
 //= type=test
 //= reason=The Host reassembly engine records the ECN codepoint of every validated fragment of a datagram, including exact duplicates (evaluated before duplicate elimination) and fragments refused for space, and at completion applies one published table: identical codepoints are kept unchanged; CE with any Not-ECT fragment drops the datagram instead of reassembling it; CE with ECT(0)/ECT(1) fragments only yields CE; ECT(0) with ECT(1) yields ECT(0); ECT with Not-ECT yields Not-ECT. Other drops are the engine's validation and resource discards. Host::receive routes every received fragment through this engine before demultiplexing.
 //# Reassembly of a fragmented packet MUST NOT lose indications of
 //# congestion.
+
 //= https://www.rfc-editor.org/rfc/rfc3168#section-5.3
 //= type=test
 //= reason=The Host reassembly engine records the ECN codepoint of every validated fragment of a datagram, including exact duplicates (evaluated before duplicate elimination) and fragments refused for space, and at completion applies one published table: identical codepoints are kept unchanged; CE with any Not-ECT fragment drops the datagram instead of reassembling it; CE with ECT(0)/ECT(1) fragments only yields CE; ECT(0) with ECT(1) yields ECT(0); ECT with Not-ECT yields Not-ECT. Other drops are the engine's validation and resource discards. Host::receive routes every received fragment through this engine before demultiplexing.
 //# In other words, if any fragment of an IP packet to be
 //# reassembled has the CE codepoint set, then one of two actions MUST be
 //# taken:
+
 //= https://www.rfc-editor.org/rfc/rfc3168#section-5.3
 //= type=test
 //= reason=The Host reassembly engine records the ECN codepoint of every validated fragment of a datagram, including exact duplicates (evaluated before duplicate elimination) and fragments refused for space, and at completion applies one published table: identical codepoints are kept unchanged; CE with any Not-ECT fragment drops the datagram instead of reassembling it; CE with ECT(0)/ECT(1) fragments only yields CE; ECT(0) with ECT(1) yields ECT(0); ECT with Not-ECT yields Not-ECT. Other drops are the engine's validation and resource discards. Host::receive routes every received fragment through this engine before demultiplexing.
 //# However, this
 //# MUST NOT occur if any of the other fragments contributing to
 //# this reassembly carries the Not-ECT codepoint.
+
 //= https://www.rfc-editor.org/rfc/rfc3168#section-5.3
 //= type=test
 //= reason=The Host reassembly engine records the ECN codepoint of every validated fragment of a datagram, including exact duplicates (evaluated before duplicate elimination) and fragments refused for space, and at completion applies one published table: identical codepoints are kept unchanged; CE with any Not-ECT fragment drops the datagram instead of reassembling it; CE with ECT(0)/ECT(1) fragments only yields CE; ECT(0) with ECT(1) yields ECT(0); ECT with Not-ECT yields Not-ECT. Other drops are the engine's validation and resource discards. Host::receive routes every received fragment through this engine before demultiplexing.
 //# If both actions are applicable, either MAY be chosen.
+
 //= https://www.rfc-editor.org/rfc/rfc3168#section-5.3
 //= type=test
 //= reason=The Host reassembly engine records the ECN codepoint of every validated fragment of a datagram, including exact duplicates (evaluated before duplicate elimination) and fragments refused for space, and at completion applies one published table: identical codepoints are kept unchanged; CE with any Not-ECT fragment drops the datagram instead of reassembling it; CE with ECT(0)/ECT(1) fragments only yields CE; ECT(0) with ECT(1) yields ECT(0); ECT with Not-ECT yields Not-ECT. Other drops are the engine's validation and resource discards. Host::receive routes every received fragment through this engine before demultiplexing.
 //# Reassembly of
 //# a fragmented packet MUST NOT change the ECN codepoint when all of the
 //# fragments carry the same codepoint.
+
 //= https://www.rfc-editor.org/rfc/rfc3168#section-5.3
 //= type=test
 //= reason=The Host reassembly engine records the ECN codepoint of every validated fragment of a datagram, including exact duplicates (evaluated before duplicate elimination) and fragments refused for space, and at completion applies one published table: identical codepoints are kept unchanged; CE with any Not-ECT fragment drops the datagram instead of reassembling it; CE with ECT(0)/ECT(1) fragments only yields CE; ECT(0) with ECT(1) yields ECT(0); ECT with Not-ECT yields Not-ECT. Other drops are the engine's validation and resource discards. Host::receive routes every received fragment through this engine before demultiplexing.
 //# * The packet is dropped, instead of being reassembled, for any other reason.
+
+//= https://www.rfc-editor.org/rfc/rfc3168#section-5.3
+//= type=test
+//# * Set the CE codepoint on the reassembled packet.
+#[test]
 fn every_ecn_combination_follows_the_published_table() {
     let table: &[(&[u8], Option<u8>)] = &[(&[0], Some(0)), (&[1], Some(1)), (&[2], Some(2)), (&[3], Some(3)), (&[3, 1], Some(3)), (&[3, 2], Some(3)), (&[3, 1, 2], Some(3)), (&[3, 0], None), (&[3, 0, 2], None), (&[1, 2], Some(2)), (&[1, 0], Some(0)), (&[2, 0], Some(0)), (&[1, 2, 0], Some(0))];
     let f = fixture();

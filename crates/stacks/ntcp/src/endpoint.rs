@@ -7301,6 +7301,9 @@ impl Endpoint {
     //# algorithm is implemented, the logic above is not applicable
     //# for incoming SYN segments with Timestamp Options, received
     //# on a connection in the TIME-WAIT state.
+
+    //= https://www.rfc-editor.org/rfc/rfc9768#section-3.1.2
+    //# When a TCP host enters TIME-WAIT or CLOSED state, it ought to ignore any previous state about the negotiation of AccECN for that connection and renegotiate the feedback mode according to Table 2.
     #[allow(clippy::too_many_arguments)]
     fn reopen_time_wait(
         &mut self,
@@ -9825,6 +9828,8 @@ impl Endpoint {
         if r.offset + group.bytes != s.payload_len {
             header.flags &= !(wire::PSH | wire::FIN);
         }
+        //= https://www.rfc-editor.org/rfc/rfc9768#section-3.3.4
+        //# In the transmit direction, with AccECN, all segments created from the same super-segment should retain the same ACE field, which should make TSO straightforward.
         let preserve_cwr = r.packet.connection
             .and_then(|id| self.retained_slot(id).ok())
             .is_some_and(|slot| slot.connection.is_accecn());

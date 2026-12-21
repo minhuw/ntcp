@@ -51,8 +51,15 @@ pub const ECE: u8 = 0x40;
 //# The CWR flag is assigned to Bit 8 in the Reserved field of the TCP header.
 pub const CWR: u8 = 0x80;
 /// TCP byte 12 bit 0: Accurate ECN (AE) flag (RFC 9768 §3.1; 0x0100 in 16-bit flags word).
+//= https://www.rfc-editor.org/rfc/rfc9768#section-3.1.1
+//# Given the ECN-nonce [RFC3540] has been reclassified as Historic [RFC8311], the TCP flag that was previously called NS (Nonce Sum) is renamed as the AE (Accurate ECN) flag (the TCP header flag at bit offset 7 in Figure 2).
+
+//= https://www.rfc-editor.org/rfc/rfc9768#section-7
+//# The flag is now defined as the following in the "TCP Header Flags" registry in the "Transmission Control Protocol (TCP) Parameters" registry group: +=====+==============+===========+==============================+ | Bit | Name | Reference | Assignment Notes | +=====+==============+===========+==============================+ | 7 | AE (Accurate | RFC 9768 | Previously used as NS (Nonce | | | ECN) | | Sum) by [RFC3540], which is | | | | | now Historic [RFC8311] | +-----+--------------+-----------+------------------------------+ Table 6: TCP Header Flag Reassignment
 pub const AE_BIT: u8 = 0x01;
 /// TCP Option Kind 172: AccECN0 (Order 0: EE0B, ECEB, EE1B; RFC 9768 §3.2.3).
+//= https://www.rfc-editor.org/rfc/rfc9768#section-7
+//# This document also defines two new TCP Options for AccECN from the TCP Option space. These values are defined as the following in the "TCP Option Kind Numbers" registry in the "Transmission Control Protocol (TCP) Parameters" registry group: +======+========+================================+===========+ | Kind | Length | Meaning | Reference | +======+========+================================+===========+ | 172 | N | Accurate ECN Order 0 (AccECN0) | RFC 9768 | +------+--------+--------------------------------+-----------+ | 174 | N | Accurate ECN Order 1 (AccECN1) | RFC 9768 | +------+--------+--------------------------------+-----------+ Table 7: New TCP Option Assignments
 pub const ACCECN0_KIND: u8 = 172;
 /// TCP Option Kind 174: AccECN1 (Order 1: EE1B, ECEB, EE0B; RFC 9768 §3.2.3).
 pub const ACCECN1_KIND: u8 = 174;
@@ -89,10 +96,9 @@ impl Header {
     //= https://www.rfc-editor.org/rfc/rfc9768#section-7
     //# Uses of these experimental
     //# options SHOULD migrate to use the new option kinds (172 and 174).
-    //= https://www.rfc-editor.org/rfc/rfc9768#section-3.1.1
-    //# During the TCP three-way handshake at the start of a connection, to
-    //# request more Accurate ECN feedback the TCP Client (host A) MUST set
-    //# the TCP flags (AE,CWR,ECE) = (1,1,1) in the initial SYN segment.
+
+    //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.2
+    //# The least significant bit is at bit offset 9 in Figure 3.
     #[inline]
     pub const fn ace(&self) -> u8 {
         ((self.ae as u8) << 2)
@@ -132,6 +138,8 @@ impl AccEcnOption {
         Self { order, fields: 0, counters: [0; 3] }
     }
 
+    //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3
+    //# Figure 4 shows two option field orders; order 0 and order 1. They both consist of three 24-bit fields. Order 0 provides the 24 least significant bits of the r.e0b, r.ceb, and r.e1b counters, respectively. Order 1 provides the same fields, but in the opposite order. On each packet, the Data Receiver can use whichever order is more efficient. In either case, the bytes within the fields are in network byte order (big-endian).
     pub const fn new(
         order: AccEcnOrder,
         fields: u8,
@@ -185,6 +193,8 @@ impl AccEcnOption {
 
     pub const fn order(self) -> AccEcnOrder { self.order }
     pub const fn fields(self) -> u8 { self.fields }
+    //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3
+    //# +========+==================+==================+ | Length | Order 0 | Order 1 | +========+==================+==================+ | 11 | EE0B, ECEB, EE1B | EE1B, ECEB, EE0B | +--------+------------------+------------------+ | 8 | EE0B, ECEB | EE1B, ECEB | +--------+------------------+------------------+ | 5 | EE0B | EE1B | +--------+------------------+------------------+ | 2 | (empty) | (empty) | +--------+------------------+------------------+ Table 5: Fields included in AccECN TCP Options of each length and order
     pub const fn wire_len(self) -> usize { 2 + (self.fields as usize) * 3 }
     pub const fn padded_len(self) -> usize { (self.wire_len() + 3) & !3 }
 
@@ -768,6 +778,9 @@ fn parse_header(bytes: &[u8], pseudo: Option<u64>) -> Result<Segment<'_>, WireEr
             //# Must be zero in generated segments and must be ignored in received segments
             //# if the corresponding future features are not implemented by the sending or
             //# receiving host.
+
+            //= https://www.rfc-editor.org/rfc/rfc9768#section-3.1.3
+            //# | For the avoidance of doubt, the behaviour described in the | present specification applies whether or not the three | remaining reserved TCP header flags are zero.
             flags: bytes[13],
             ae: (bytes[12] & AE_BIT) != 0,
             window: u16::from_be_bytes([bytes[14], bytes[15]]),
@@ -884,6 +897,9 @@ fn write_tcp_header(out: &mut [u8], ports: u32, header: Header, header_len: usiz
     //= https://www.rfc-editor.org/rfc/rfc9293#section-3.1
     //# Must be zero in generated segments and must be ignored in received segments if the
     //# corresponding future features are not implemented by the sending or receiving host.
+
+    //= https://www.rfc-editor.org/rfc/rfc3168#section-6.1
+    //# This specification of the ECN Field leaves the Reserved field as a 4-bit field using bits 4-7.
     out[12] = (((header_len / 4) as u8) << 4) | u8::from(header.ae);
     out[13] = header.flags;
     out[14..16].copy_from_slice(&header.window.to_be_bytes());
@@ -2226,24 +2242,41 @@ mod tests {
         }
     }
 
-    #[test]
+    //= https://www.rfc-editor.org/rfc/rfc3168#section-6.1
+    //= type=test
+    //# This specification of the ECN Field leaves the Reserved field as a 4-bit field using bits 4-7.
+
     //= https://www.rfc-editor.org/rfc/rfc9768#section-3.1.1
     //= type=test
-    //# During the TCP three-way handshake at the start of a connection, to
-    //# request more Accurate ECN feedback the TCP Client (host A) MUST set
-    //# the TCP flags (AE,CWR,ECE) = (1,1,1) in the initial SYN segment.
+    //# Given the ECN-nonce [RFC3540] has been reclassified as Historic [RFC8311], the TCP flag that was previously called NS (Nonce Sum) is renamed as the AE (Accurate ECN) flag (the TCP header flag at bit offset 7 in Figure 2).
+
+    //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.2
+    //= type=test
+    //# The least significant bit is at bit offset 9 in Figure 3.
+
+    //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3
+    //= type=test
+    //# Figure 4 shows two option field orders; order 0 and order 1. They both consist of three 24-bit fields. Order 0 provides the 24 least significant bits of the r.e0b, r.ceb, and r.e1b counters, respectively. Order 1 provides the same fields, but in the opposite order. On each packet, the Data Receiver can use whichever order is more efficient. In either case, the bytes within the fields are in network byte order (big-endian).
+
     //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3
     //= type=test
     //# When a Data Receiver sends an AccECN Option, it MUST set the Kind
     //# field to 172 if using Order 0, or to 174 if using Order 1.
+
     //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3
     //= type=test
     //# The length field MUST indicate which fields are
     //# present as follows:
+
+    //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3
+    //= type=test
+    //# +========+==================+==================+ | Length | Order 0 | Order 1 | +========+==================+==================+ | 11 | EE0B, ECEB, EE1B | EE1B, ECEB, EE0B | +--------+------------------+------------------+ | 8 | EE0B, ECEB | EE1B, ECEB | +--------+------------------+------------------+ | 5 | EE0B | EE1B | +--------+------------------+------------------+ | 2 | (empty) | (empty) | +--------+------------------+------------------+ Table 5: Fields included in AccECN TCP Options of each length and order
+
     //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3
     //= type=test
     //# All implementations of a Data Sender that read any AccECN Option MUST
     //# be able to read AccECN Options of any of the above lengths.
+
     //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3
     //= type=test
     //# For
@@ -2251,15 +2284,26 @@ mod tests {
     //# implementations MUST use those whole 3-octet fields that fit within
     //# the length and ignore the remainder of the option, treating it as
     //# padding.
+
     //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.2.1
     //= type=test
     //# If
     //# there is somehow an AccECN Option on a SYN, it MUST be ignored when
     //# forwarded or received.
+
     //= https://www.rfc-editor.org/rfc/rfc9768#section-7
     //= type=test
     //# Uses of these experimental
     //# options SHOULD migrate to use the new option kinds (172 and 174).
+
+    //= https://www.rfc-editor.org/rfc/rfc9768#section-7
+    //= type=test
+    //# The flag is now defined as the following in the "TCP Header Flags" registry in the "Transmission Control Protocol (TCP) Parameters" registry group: +=====+==============+===========+==============================+ | Bit | Name | Reference | Assignment Notes | +=====+==============+===========+==============================+ | 7 | AE (Accurate | RFC 9768 | Previously used as NS (Nonce | | | ECN) | | Sum) by [RFC3540], which is | | | | | now Historic [RFC8311] | +-----+--------------+-----------+------------------------------+ Table 6: TCP Header Flag Reassignment
+
+    //= https://www.rfc-editor.org/rfc/rfc9768#section-7
+    //= type=test
+    //# This document also defines two new TCP Options for AccECN from the TCP Option space. These values are defined as the following in the "TCP Option Kind Numbers" registry in the "Transmission Control Protocol (TCP) Parameters" registry group: +======+========+================================+===========+ | Kind | Length | Meaning | Reference | +======+========+================================+===========+ | 172 | N | Accurate ECN Order 0 (AccECN0) | RFC 9768 | +------+--------+--------------------------------+-----------+ | 174 | N | Accurate ECN Order 1 (AccECN1) | RFC 9768 | +------+--------+--------------------------------+-----------+ Table 7: New TCP Option Assignments
+    #[test]
     fn accecn_ae_flag_ace_helper_and_options_codec() {
         for ip in ips() {
             // AE flag round-trip across all 8 ACE values; reserved bits 3..1 always zero on TX.

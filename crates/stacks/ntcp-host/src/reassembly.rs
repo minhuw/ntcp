@@ -562,6 +562,9 @@ const ECT1: u8 = 1 << 1;
 //= https://www.rfc-editor.org/rfc/rfc3168#section-5.3
 //= reason=The Host reassembly engine records the ECN codepoint of every validated fragment of a datagram, including exact duplicates (evaluated before duplicate elimination) and fragments refused for space, and at completion applies one published table: identical codepoints are kept unchanged; CE with any Not-ECT fragment drops the datagram instead of reassembling it; CE with ECT(0)/ECT(1) fragments only yields CE; ECT(0) with ECT(1) yields ECT(0); ECT with Not-ECT yields Not-ECT. Other drops are the engine's validation and resource discards. Host::receive routes every received fragment through this engine before demultiplexing.
 //# * The packet is dropped, instead of being reassembled, for any other reason.
+
+//= https://www.rfc-editor.org/rfc/rfc3168#section-5.3
+//# * Set the CE codepoint on the reassembled packet.
 pub(crate) fn ecn_result(seen: u8) -> Option<u8> {
     if seen & CE != 0 { return (seen & NOT_ECT == 0).then_some(3); }
     if seen & NOT_ECT != 0 { return Some(0); }

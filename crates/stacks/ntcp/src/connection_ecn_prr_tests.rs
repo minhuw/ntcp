@@ -67,7 +67,6 @@ fn local_sender() -> Connection {
 }
 fn no_tx(a: &mut Connection, now: u64) { assert_eq!(a.transmit(now, &mut [0; 1500]), Ok(None)); }
 
-#[test]
 //= https://www.rfc-editor.org/rfc/rfc9438#section-4.6
 //= type=test
 //= reason=Real short-flight and receiver-limited ACKs do not grow the next ECN basis; an enlarged validated window is reduced by actual idle restart before its next ECN response. Complements Cubic clock/limited-end tests.
@@ -75,6 +74,11 @@ fn no_tx(a: &mut Connection, now: u64) { assert_eq!(a.transmit(now, &mut [0; 150
 //# that use _cwnd_ MUST use other measures to prevent _cwnd_ from
 //# growing when the volume of bytes in flight is smaller than
 //# _cwnd_.
+
+//= https://www.rfc-editor.org/rfc/rfc3168#section-6.1.2
+//= type=test
+//# After the source TCP reduces its congestion window in response to a CE packet, incoming acknowledgments that continue to arrive can "clock out" outgoing packets as allowed by the reduced congestion window.
+#[test]
 fn cubic_ecn_prr_lifecycle_limits_loss_exit_pacing_and_pmtu() {
     for (sack, rack, iss) in [(false, false, 0), (true, false, u32::MAX - 1999), (true, true, 0), (true, true, u32::MAX - 1999)] {
         let mut a = ecn_sender(sack, rack, iss, 4000); let (base, end) = (a.snd_una, a.snd_nxt); eack(&mut a, 50, base.wrapping_add(1000), true, &[]);

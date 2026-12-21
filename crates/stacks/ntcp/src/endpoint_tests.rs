@@ -800,7 +800,6 @@ fn ecn_deliver(endpoint: &mut Endpoint, now: u64, pkt: &(Transmit, Vec<u8>), ce:
     endpoint.input_with_traffic_class(now, pkt.0.ip, (pkt.0.dscp << 2) | if ce { 3 } else { pkt.0.ecn }, &pkt.1).unwrap();
 }
 
-#[test]
 //= https://www.rfc-editor.org/rfc/rfc9293#section-3.8.2
 //= type=test
 //# A TCP endpoint SHOULD implement ECN as described in RFC 3168 (SHLD-
@@ -913,6 +912,23 @@ fn ecn_deliver(endpoint: &mut Endpoint, now: u64, pkt: &(Transmit, Vec<u8>), ce:
 //= type=test
 //= reason=Bilateral setup gates fresh data ECT(0), with endpoint metadata assertions in both directions; no router marking claim.
 //# For a TCP connection using ECN, new data packets are transmitted with an ECT codepoint set in the IP header.
+
+//= https://www.rfc-editor.org/rfc/rfc3168#section-5
+//= type=test
+//# The not-ECT codepoint '00' indicates a packet that is not using ECN. The CE codepoint '11' is set by a router to indicate congestion to the end nodes.
+
+//= https://www.rfc-editor.org/rfc/rfc3168#section-6.1.1
+//= type=test
+//# Subsequent to the completion of this negotiation, the TCP sender sets an ECT codepoint in the IP header of data packets to indicate to the network that the transport is capable and willing to participate in ECN for this packet.
+
+//= https://www.rfc-editor.org/rfc/rfc3168#section-6.1.1
+//= type=test
+//# Before a TCP connection can use ECN, Host A sends an ECN-setup SYN packet, and Host B sends an ECN-setup SYN-ACK packet.
+
+//= https://www.rfc-editor.org/rfc/rfc3168#section-6.1.1
+//= type=test
+//# When Host B sends an ECN-setup SYN-ACK packet, it sets the ECE flag but not the CWR flag.
+#[test]
 fn classic_ecn_duplex_feedback_loss_cwr_and_capacity() {
     let (mut a, mut b, l, client) = endpoints();
     let syn = ecn_packet(&mut a, 0); assert_eq!((syn.0.ecn, tx_seg(&syn).header.flags), (0, wire::SYN | wire::ECE | wire::CWR));
@@ -999,6 +1015,195 @@ fn classic_ecn_opt_out_and_syn_timeout_fallback() {
         ecn_deliver(&mut b, now, &syn, false); let sa = ecn_packet(&mut b, now); assert_eq!(tx_seg(&sa).header.flags, wire::SYN | wire::ACK);
         ecn_deliver(&mut a, now, &sa, false); pump(&mut a, &mut b, now); let server = b.accept(l).unwrap();
         for (ep, id) in [(&mut a, id), (&mut b, server)] { ep.write(id, &[0; 64]).unwrap(); assert_eq!(ecn_packet(ep, now).0.ecn, 0); }
+    }
+}
+
+//= https://www.rfc-editor.org/rfc/rfc3168#section-6.1.1
+//= type=test
+//# * If a host ever sets the ECT codepoint on a data packet, then that host MUST correctly set/clear the CWR TCP bit on all subsequent packets in the connection.
+
+//= https://www.rfc-editor.org/rfc/rfc3168#section-6.1.2
+//= type=test
+//# When an ECN-Capable TCP sender reduces its congestion window for any reason (because of a retransmit timeout, a Fast Retransmit, or in response to an ECN Notification), the TCP sender sets the CWR flag in the TCP header of the first new data packet sent after the window reduction.
+#[test]
+fn classic_ecn_idle_fresh_transmit_group_sets_cwr() {
+    for timestamps in [false, true] {
+        for allow_cwr in [false, true] {
+            let cfg = EndpointConfig {
+                max_connections: 8,
+                max_listeners: 2,
+                connection: ConnectionConfig {
+                    mss: 1000,
+                    send_capacity: 65_536,
+                    receive_capacity: 65_536,
+                    nagle: false,
+                    delayed_ack_us: 0,
+                    ecn: true,
+                    ecn_initiate: true,
+                    accecn: false,
+                    timestamps,
+                    initial_window: InitialWindow::Rfc5681,
+                    congestion_algorithm: CongestionAlgorithm::Reno,
+                    ..ConnectionConfig::default()
+                },
+                ..EndpointConfig::default()
+            };
+            let (mut a, mut b, _, client, server) = est_cfg(cfg);
+            let info0 = a.transport_info(client).unwrap();
+            assert!(info0.ecn_negotiated);
+            let mss = info0.mss as usize;
+            let rw = info0.cwnd;
+
+            // Grow cwnd strictly above restart_window() and drain flight back to 0.
+            a.write(client, &vec![0x11; 4 * mss]).unwrap();
+            let ab = packets(&mut a, 10_000);
+            assert_eq!(ab.len(), 4);
+            for (i, pkt) in ab.into_iter().enumerate() {
+                let t = 20_000 + (i as u64) * 1_000;
+                deliver(&mut b, t, vec![pkt]);
+                let acks = packets(&mut b, t);
+                deliver(&mut a, t + 500, acks);
+            }
+            pump(&mut a, &mut b, 30_000);
+            assert_eq!(b.read(server, &mut vec![0u8; 4 * mss]), Ok(4 * mss));
+            pump(&mut a, &mut b, 30_000);
+
+            let before = a.transport_info(client).unwrap();
+            assert_eq!(before.unacked, 0, "flight must be zero before idle restart");
+            assert!(before.cwnd > rw, "cwnd ({}) must exceed restart window ({rw})", before.cwnd);
+
+            // Advance past RTO while idle (flight == 0) and queue a multi-segment fresh burst.
+            let idle_now = 30_000 + before.rto_us + 100_000;
+            a.write(client, &vec![0x22; 3 * mss]).unwrap();
+            let mut gbuf = [0u8; 128];
+            let limits = TransmitGroupLimits { allow_cwr, ..crate::test_support::gso_limits() };
+
+            if !allow_cwr {
+                // Without CWR support in group offload, plan_fresh_group must bail without mutating cwnd.
+                assert!(matches!(
+                    a.offer_fresh_transmit_group(idle_now, client, limits, &mut gbuf, 34, true, |_| {
+                        panic!("allow_cwr=false must bail on Classic ECN idle reduction")
+                    }),
+                    Ok(FreshGroupPoll::Unavailable)
+                ));
+                assert_eq!(a.transport_info(client).unwrap().cwnd, before.cwnd);
+
+                // Scalar fallback reduces cwnd via restart_after_idle and sets CWR on the first fresh segment only.
+                let first = ecn_packet(&mut a, idle_now);
+                assert_eq!((first.0.ecn, tx_seg(&first).header.flags & wire::CWR != 0), (2, true));
+                assert_eq!(a.transport_info(client).unwrap().cwnd, rw);
+                let second = ecn_packet(&mut a, idle_now + 1);
+                assert_eq!((second.0.ecn, tx_seg(&second).header.flags & wire::CWR), (2, 0));
+            } else {
+                // With allow_cwr=true, plan_fresh_group + submit_immediate_group_in reduces cwnd AND sets CWR.
+                let mut cap: Option<(wire::Header, u8, usize, usize)> = None;
+                let polled = a
+                    .offer_fresh_transmit_group(idle_now, client, limits, &mut gbuf, 34, true, |g| {
+                        let v = g.view();
+                        cap = Some((v.header, v.packet.ecn, v.segment_count, v.payload_len));
+                        Some(crate::test_support::receipt_for(20, g.header_len() + g.segment_payload_len(), true))
+                    })
+                    .unwrap();
+                let (hdr, ecn, segs, plen) = cap.expect("idle fresh group with allow_cwr=true must submit");
+                assert!(matches!(
+                    polled,
+                    FreshGroupPoll::Submitted { segments, payload_bytes, .. }
+                        if segments == segs && payload_bytes == plen
+                ));
+                assert!(segs >= 2 && plen == 3 * mss);
+                assert_eq!(ecn, 2, "fresh Classic ECN group after idle must set ECT(0)");
+                assert_ne!(hdr.flags & wire::CWR, 0, "idle cwnd reduction on fresh group must set CWR");
+                let after = a.transport_info(client).unwrap();
+                assert_eq!(after.cwnd, rw, "submit_immediate_group_in must reduce cwnd to restart window");
+                assert!(after.cwnd < before.cwnd);
+
+                // Follow-up fresh data must clear CWR.
+                a.write(client, &vec![0x33; mss]).unwrap();
+                let next = ecn_packet(&mut a, idle_now + 1);
+                assert_eq!((next.0.ecn, tx_seg(&next).header.flags & wire::CWR), (2, 0));
+            }
+        }
+    }
+}
+
+//= https://www.rfc-editor.org/rfc/rfc3168#section-6.1.1
+//= type=test
+//# Receivers MUST correctly handle all forms of the non-ECN-setup SYN and SYN-ACK packets.
+#[test]
+fn classic_ecn_syn_cookie_handles_all_non_setup_syn_forms() {
+    let (_, remote) = addresses();
+    let cfg = cfg_with(|c| {
+        c.syn_cookies = SynCookies::Always;
+        c.connection.timestamps = true;
+        c.connection.ecn = true;
+        c.connection.ecn_initiate = false;
+        c.connection.accecn = false;
+        c.connection.sack = true;
+        c.connection.nagle = false;
+        c.connection.delayed_ack_us = 0;
+        c.connection.mss = 1460;
+        c.connection.send_capacity = 65_536;
+        c.connection.receive_capacity = 65_536;
+    });
+    let mut b = ep(cfg, 2);
+    let listener = b.listen(remote, 8).unwrap();
+
+    for (i, syn_ecn_flags) in [0u8, wire::ECE, wire::CWR, wire::ECE | wire::CWR].into_iter().enumerate() {
+        let base_t = (i as u64) * 100;
+        let tsval = 100u32 + (i as u32) * 10;
+        let local = port_addr(addresses().0, 41_000 + i as u16);
+        let ip_c2s = ip_meta(local, remote);
+        let isn = 50_000u32 + (i as u32) * 10_000;
+        let mut syn_opts = [2, 4, 5, 180, 1, 1, 8, 10, 0, 0, 0, 0, 0, 0, 0, 0];
+        syn_opts[8..12].copy_from_slice(&tsval.to_be_bytes());
+        let syn_raw = enc(
+            ip_c2s,
+            raw_hdr(local.port(), remote.port(), isn, 0, wire::SYN | syn_ecn_flags),
+            &syn_opts,
+            &[],
+        );
+        in_ok(&mut b, base_t + 10, ip_c2s, &syn_raw);
+
+        let sa_pkt = ecn_packet(&mut b, base_t + 10);
+        assert!(sa_pkt.0.connection.is_none(), "SYN cookie SYN-ACK must be stateless");
+        assert_eq!(sa_pkt.0.ecn, 0, "SYN-ACK must be Not-ECT");
+        let sa = tx_seg(&sa_pkt);
+        let expect_ecn = syn_ecn_flags == (wire::ECE | wire::CWR);
+        assert_eq!(
+            sa.header.flags & (wire::SYN | wire::ACK | wire::ECE | wire::CWR),
+            wire::SYN | wire::ACK | if expect_ecn { wire::ECE } else { 0 },
+            "SYN cookie reply for SYN ECN flags {syn_ecn_flags:#x}"
+        );
+
+        let cookie_tsval = sa.options.timestamps.expect("SYN cookie SYN-ACK must carry TS").0;
+        let mut ack_opts = [1, 1, 8, 10, 0, 0, 0, 0, 0, 0, 0, 0];
+        ack_opts[4..8].copy_from_slice(&(tsval + 1).to_be_bytes());
+        ack_opts[8..12].copy_from_slice(&cookie_tsval.to_be_bytes());
+        let ack_raw = enc(
+            ip_c2s,
+            raw_hdr(local.port(), remote.port(), isn.wrapping_add(1), sa.header.sequence.wrapping_add(1), wire::ACK),
+            &ack_opts,
+            &[],
+        );
+        in_ok(&mut b, base_t + 20, ip_c2s, &ack_raw);
+        let server = b.accept(listener).unwrap();
+        assert_eq!(b.transport_info(server).unwrap().ecn_negotiated, expect_ecn);
+
+        // Fresh server data uses ECT(0) only for ECN-setup SYN (ECE|CWR), Not-ECT for all 3 non-ECN-setup SYN forms.
+        b.write(server, &[0xAB; 64]).unwrap();
+        let data_pkt = ecn_packet(&mut b, base_t + 20);
+        assert_eq!(data_pkt.0.ecn, if expect_ecn { 2 } else { 0 });
+
+        // CE-marked client data causes ECE echo only when ECN-setup SYN was negotiated.
+        let cli_data = enc(
+            ip_c2s,
+            raw_hdr(local.port(), remote.port(), isn.wrapping_add(1), sa.header.sequence.wrapping_add(65), wire::ACK),
+            &ack_opts,
+            &[0xCD; 64],
+        );
+        assert_eq!(b.input_with_traffic_class(base_t + 30, ip_c2s, 3, &cli_data), Ok(InputDisposition::Processed));
+        let fb_pkt = ecn_packet(&mut b, base_t + 30);
+        assert_eq!((fb_pkt.0.ecn, tx_seg(&fb_pkt).header.flags & wire::ECE != 0), (0, expect_ecn));
     }
 }
 

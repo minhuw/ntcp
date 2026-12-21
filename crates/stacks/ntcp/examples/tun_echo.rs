@@ -942,6 +942,10 @@ mod linux {
         //= type=test
         //# The Differentiated Services field includes the 6-bit Differentiated
         //# Services Codepoint (DSCP) value.
+
+        //= https://www.rfc-editor.org/rfc/rfc3168#section-5
+        //= type=test
+        //# This uses an ECN field in the IP header with two bits, making four ECN codepoints, '00' to '11'. The ECN-Capable Transport (ECT) codepoints '10' and '01' are set by the data sender to indicate that the end-points of the transport protocol are ECN-capable; we call them ECT(0) and ECT(1) respectively.
         #[test]
         fn ipv4_dscp_and_ecn_are_independent() {
             let (mut b, _, local) = packet();

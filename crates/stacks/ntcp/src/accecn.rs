@@ -239,6 +239,9 @@ pub(crate) fn for_each_uncovered_seq(
 //= https://www.rfc-editor.org/rfc/rfc9768#section-3.1.3
 //# However, an AccECN Server implementation MUST NOT send a
 //# SYN/ACK with this combination (AE,CWR,ECE) = (1,0,1).
+
+//= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.2.1
+//# +==================+================+=====================+ | IP-ECN Codepoint | ACE on Pure | r.cep of TCP Client | | on SYN/ACK | ACK of SYN/ACK | in AccECN Mode | +==================+================+=====================+ | Not-ECT | 0b010 | 5 | +------------------+----------------+---------------------+ | ECT(1) | 0b011 | 5 | +------------------+----------------+---------------------+ | ECT(0) | 0b100 | 5 | +------------------+----------------+---------------------+ | CE | 0b110 | 6 | +------------------+----------------+---------------------+ Table 3: The Encoding of the ACE Field in the ACK of the SYN-ACK to Reflect the SYN-ACK's IP-ECN Field
 #[inline]
 pub const fn ip_ecn_to_handshake_ace(ip_ecn: u8) -> u8 {
     match ip_ecn & 3 {
@@ -608,9 +611,17 @@ impl AccEcnState {
         }
     }
 
+    #[inline]
+    pub const fn tfo_early_tx_segs(&self) -> u8 {
+        self.tfo_early_tx_segs
+    }
+
     /// RFC 9768 §3.2.1 initial counters upon entering AccECN mode.
     //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.1
     //# When a host first enters AccECN mode, in its role as a Data Receiver, it initializes its counters to r.cep = 5, r.e0b = r.e1b = 1, and r.ceb = 0.
+
+    //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.1
+    //# When a host enters AccECN mode, in its role as a Data Sender, it initializes its counters to s.cep = 5, s.e0b = s.e1b = 1, and s.ceb = 0.
     pub fn init_counters() -> Self {
         Self {
             r_cep: 5,
@@ -1065,6 +1076,12 @@ impl AccEcnState {
     //# |  byte counters in an initial AccECN Option have been initialized
     //# |  to specific valid values -- the above checks solely test
     //# |  whether these fields have been incorrectly zeroed.
+
+    //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.2.4
+    //# If it runs a test and either initial value is zero, the Server will switch into a mode that ignores AccECN Options for this half-connection.
+
+    //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.2.4
+    //# If it runs a test and either initial value is zero, the Client will switch into a mode that ignores AccECN Options for this half-connection.
     pub fn on_handshake_option(&mut self, opt: wire::AccEcnOption, expect_data: bool) -> u32 {
         self.set_peer_opt_seen(true);
         // RFC 9768 §3.2.3.2.4: test ONLY whether EE0B or EE1B has been zeroed (middlebox
@@ -1135,6 +1152,12 @@ impl AccEcnState {
     //# half-connection, so it SHOULD continue to send AccECN Options itself
     //# (unless it has established that sending AccECN Options is causing
     //# packets to be blocked as in Section 3.2.3.2.2).
+
+    //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.2.1
+    //# +============+==========================+=====================+ | ACE on ACK | IP-ECN Codepoint on SYN/ | s.cep of TCP Server | | of SYN/ACK | ACK Inferred by Server | in AccECN Mode | +============+==========================+=====================+ | 0b000 | {Notes 1, 3} | Disable s.cep | +------------+--------------------------+---------------------+ | 0b001 | {Notes 2, 3} | 5 | +------------+--------------------------+---------------------+ | 0b010 | Not-ECT | 5 | +------------+--------------------------+---------------------+ | 0b011 | ECT(1) | 5 | +------------+--------------------------+---------------------+ | 0b100 | ECT(0) | 5 | +------------+--------------------------+---------------------+ | 0b101 | Currently Unused {Note | 5 | | | 2} | | +------------+--------------------------+---------------------+ | 0b110 | CE | 6 | +------------+--------------------------+---------------------+ | 0b111 | Currently Unused {Note | 5 | | | 2} | | +------------+--------------------------+---------------------+ Table 4: Meaning of the ACE Field on the ACK of the SYN/ACK
+
+    //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.2.3
+    //# Similarly, if the TCP Server has successfully negotiated AccECN but does not receive an AccECN Option on the first segment that acknowledges sequence space at least covering the ISN, it switches into a mode that assumes that the AccECN Option is not available for this half-connection.
     pub fn decode_table4_ack(&mut self, input: &AccEcnTable4Input) -> bool {
         let wire_ace = input.wire_ace & 7;
         let synack_sent = self.synack_sent_ip_ecn();
@@ -1374,6 +1397,12 @@ impl AccEcnState {
     //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.2.2
     //# A Server MAY implement a test for such a case, but it
     //# is not required.
+
+    //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.2.2
+    //# Whenever the Data Sender receives an ACK with SYN=0 (with or without data), it first checks whether it has already been superseded (defined in Appendix A.1) by another ACK in which case it ignores the ECN feedback. If the ACK has not been superseded, and if the special handshake encoding in Section 3.2.2.1 does not apply, the Data Sender decodes the ACE field as follows (see Appendix A.2 for examples). * It takes the least significant 3 bits of its local s.cep counter and subtracts them from the incoming ACE counter to work out the minimum positive increment it could apply to s.cep (assuming the ACE field only wrapped once at most). * It then follows the safety procedures in Section 3.2.2.5.2 to calculate or estimate how many packets the ACK could have acknowledged under the prevailing conditions to determine whether the ACE field might have wrapped more than once.
+
+    //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.1
+    //# Whenever the Data Sender receives an ACK carrying an AccECN Option, it first checks whether the ACK has already been superseded by another ACK in which case it ignores the ECN feedback. If the ACK has not been superseded, the Data Sender normally decodes the fields in the AccECN Option as follows. For each field, it takes the least significant 24 bits of its associated local counter (s.ceb, s.e0b, or s.e1b) and subtracts them from the counter in the associated field of the incoming AccECN Option (respectively ECEB, EE0B, EE1B), to work out the minimum positive increment it could apply to s.ceb, s.e0b, or s.e1b (assuming the field in the option only wrapped once at most).
     pub fn should_ignore_feedback(&self, input: &AccEcnFeedbackInput) -> bool {
         if self.s_cep_disabled() || !input.ack_at_or_after_snd_una {
             return true;
@@ -1477,6 +1506,23 @@ impl AccEcnState {
         {
             return true;
         }
+        // A non-advancing SACK ACK whose newly SACKed ECT bytes are already covered by prior
+        // AccECN Option byte credit (`cum_opt_bytes - cum_ect_acked >= newly_sacked`) while its
+        // own AccECN Option shows zero byte progress (`!opt_advanced`) was superseded by an
+        // earlier-arriving ACK that already reported those bytes without SACK blocks (e.g., an
+        // RFC 9768 §3.2.2.5.1 ACK-of-ACKs or a SACK-truncated ACK). Without window/TS progress,
+        // do not decode its stale `ACE` as a forward wrap.
+        if input.newly_sacked != 0
+            && input.newly_acked_ect_bytes != 0
+            && !input.window_grew
+            && !ts_newer
+            && effective_opt.is_some()
+            && !opt_advanced
+            && u64::from(input.newly_sacked)
+                <= self.cum_opt_bytes.saturating_sub(self.cum_ect_acked)
+        {
+            return true;
+        }
         // On a non-advancing ACK with no SACK/window/TS progress, clean byte counters
         // (`EE0B`/`EE1B`) advancing alone NEVER prove forward `ACE` progress (`raw_d_cep != 0`):
         // a delayed/reordered older ACK carrying a previously unseen `EE0B` (or a first-seen
@@ -1529,6 +1575,14 @@ impl AccEcnState {
     /// Filter and decode peer post-handshake `ACE` and optional `AccECN` option.
     pub fn on_established_ack(&mut self, input: &AccEcnFeedbackInput) -> AccEcnFeedbackOutcome {
         if self.should_ignore_feedback(input) {
+            if !self.s_cep_disabled()
+                && input.newly_acked_ect_bytes != 0
+                && self.cum_opt_bytes > self.cum_ect_acked
+            {
+                let credit = self.cum_opt_bytes - self.cum_ect_acked;
+                let absorb = u64::from(input.newly_acked_ect_bytes).min(credit);
+                self.cum_ect_acked = self.cum_ect_acked.saturating_add(absorb);
+            }
             return AccEcnFeedbackOutcome {
                 ignored: true,
                 d_cep: 0,
@@ -1613,6 +1667,9 @@ impl AccEcnState {
     //# the Data Sender MUST disable sending ECN-capable packets for the
     //# remainder of the half-connection by setting the IP-ECN field in all
     //# subsequent packets to Not-ECT.
+
+    //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3.2.2
+    //# If a host falls back to not sending AccECN Options, it will continue to process any incoming AccECN Options as normal.
     fn decode_peer_feedback_full(&mut self, input: &AccEcnFeedbackInput) -> (u64, u32, bool) {
         if self.s_cep_disabled() {
             return (0, 0, false);
@@ -2004,11 +2061,6 @@ impl AccEcnState {
                 || self.r_e1b != self.sent_e1b)
     }
 
-    //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2
-    //# Whenever a Data Receiver feeds back the value of any counter, it MUST
-    //# report the most recent value, no matter whether it is in a pure ACK,
-    //# or an ACK piggybacked on a packet used by the other half-connection,
-    //# whether a new payload data or a retransmission.
     //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3
     //# It is RECOMMENDED
     //# to implement both sending and receiving of AccECN Options.
@@ -2119,6 +2171,9 @@ impl AccEcnState {
                     };
                     return wire::AccEcnOption::from_wire_fields(order, fields, cur);
                 }
+            }
+            if self.opt_emitted() && (d0 || dce || d1) {
+                return None;
             }
             return if avail >= 4 {
                 Some(wire::AccEcnOption::empty(wire::AccEcnOrder::Order0))
