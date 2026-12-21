@@ -1,6 +1,6 @@
 use ntcp_io::{
     BorrowedFrame, ClockDescriptor, ClockDomain, DeviceCounters, FastPathTxFlags, HeapChunkSource,
-    PacketIo, PacketLayer, PacketTimestamp, PacketTimestamps, PayloadSlice, RX_BURST_MAX,
+    Measurement, PacketIo, PacketLayer, PacketTimestamp, PacketTimestamps, PayloadSlice, RX_BURST_MAX,
     ReceivedPacket, RxBurstSlot, RxChecksum, RxFrame, RxFrameCount, RxFrameVtable,
     TcpSegmentationCapabilities, TcpSegmentationError, TcpSegmentationRequest,
     TimestampCapabilities, TimestampPoint, TimestampSource, TimestampUnit, TransmitError,
@@ -9,6 +9,7 @@ use ntcp_io::{
     tcp_frame_l3, transmit_error_to_io, transmit_error_to_seg,
 };
 use std::{
+    borrow::Cow,
     collections::HashMap,
     ffi::{CStr, c_char, c_void},
     io,
@@ -1072,7 +1073,11 @@ impl PacketIo for Dpdk {
     }
 
     fn device_counters(&self) -> io::Result<DeviceCounters> {
-        Ok(DeviceCounters { tx_nombuf: self.tx_nombuf, ..Default::default() })
+        Ok(DeviceCounters {
+            rx_nombuf: 0,
+            rx_missed: Measurement::Unmeasured(Cow::Borrowed("a DPDK queue alone does not read its port's imissed")),
+            tx_nombuf: self.tx_nombuf,
+        })
     }
 
     fn local_ip_mtu(&self) -> io::Result<Option<u32>> {

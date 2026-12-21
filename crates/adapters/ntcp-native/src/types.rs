@@ -307,7 +307,7 @@ pub struct TimestampSupport {
     pub hardware_receive: bool,
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Counters {
     pub received: u64,
     pub transmitted: u64,
@@ -368,9 +368,10 @@ pub struct Counters {
     /// Per-reason discard breakdown summing to `discarded`.
     pub drops: ntcp::DropCounts,
     pub drop_events_lost: u64,
-    /// Device/backend buffer shortage counters (populated by `counters()`, zero in `stack_counters()`).
+    /// Device/backend buffer shortage counters (populated by `counters()`; in `stack_counters()`
+    /// the nombuf counters are zero and `rx_missed` unmeasured).
     pub rx_nombuf: u64,
-    pub rx_missed: u64,
+    pub rx_missed: ntcp_io::Measurement,
     pub tx_nombuf: u64,
     /// Zero-copy RX frame pool accounting (held now, copied on arrival, collapsed on pressure).
     pub rx_frames_held: usize,

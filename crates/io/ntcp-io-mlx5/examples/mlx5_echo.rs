@@ -1,7 +1,7 @@
 //! Multi-queue ConnectX (`mlx5` DevX) TCP echo server over `ntcp-native` + `ntcp-io-mlx5`.
 
 use ntcp_io::{
-    PacketIo, Rss,
+    Measurement, PacketIo, Rss,
     example_support::{
         EchoArgs, EchoReport, NANOS, STOP_REQUESTED, install_signal_handlers, now_ns, pin_cpu,
         random_secret,
@@ -289,7 +289,10 @@ fn run(args: Args) -> Result<(), String> {
     println!("METRIC tx_fast_wire_packets={fast_wire}");
     match port.device_counters() {
         Ok(dc) => {
-            println!("METRIC rx_missed={}", dc.rx_missed);
+            match dc.rx_missed {
+                Measurement::Measured(v) => println!("METRIC rx_missed={v}"),
+                Measurement::Unmeasured(reason) => eprintln!("mlx5_echo: rx_missed unmeasured: {reason}"),
+            }
             println!("METRIC rx_nombuf={}", dc.rx_nombuf);
         }
         Err(err) if err.kind() == io::ErrorKind::Unsupported => {

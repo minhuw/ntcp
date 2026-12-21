@@ -10,7 +10,7 @@ mod ethtool;
 pub use ethtool::{Rss, RssFields, RssFunction};
 
 use ntcp_io::{
-    DeviceCounters, PacketIo, PacketLayer, ReceivedPacket, RxFrame, RxFrameCount, RxFrameVtable,
+    DeviceCounters, Measurement, PacketIo, PacketLayer, ReceivedPacket, RxFrame, RxFrameCount, RxFrameVtable,
     TransmitError, TransmitRequest, TxOutcome, TxPacket,
 };
 use std::{
@@ -497,7 +497,7 @@ impl PacketIo for AfXdp {
         if unsafe { libc::getsockopt(self.fd.as_raw_fd(), SOL_XDP, XDP_STATISTICS, (&mut stats as *mut XdpStatistics).cast(), &mut size) } < 0 {
             return Err(io::Error::last_os_error());
         }
-        Ok(DeviceCounters { rx_nombuf: stats.rx_fill_ring_empty_descs, rx_missed: stats.rx_dropped + stats.rx_ring_full, tx_nombuf: 0 })
+        Ok(DeviceCounters { rx_nombuf: stats.rx_fill_ring_empty_descs, rx_missed: Measurement::Measured(stats.rx_dropped + stats.rx_ring_full), tx_nombuf: 0 })
     }
 
     fn transmit(&mut self, packet: &[u8]) -> io::Result<TxOutcome> {

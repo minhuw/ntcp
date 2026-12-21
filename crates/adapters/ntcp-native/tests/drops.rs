@@ -1,7 +1,7 @@
 mod common;
 
 use common::*;
-use ntcp_io::{DeviceCounters, PacketIo, PacketLayer, TxOutcome};
+use ntcp_io::{DeviceCounters, Measurement, PacketIo, PacketLayer, TxOutcome};
 use ntcp_native::*;
 use std::{cell::Cell, io, net::{IpAddr, Ipv4Addr, Ipv6Addr}, rc::Rc};
 
@@ -136,16 +136,16 @@ fn drop_feed_and_device_vs_stack_counters_behave_independently() {
     let ctrl = wire.ctrl();
     let mut net = Network::new(NetworkConfig::new(IpAddr::V4(LOCAL), 1500), wire, [5; 32], 0).unwrap();
     let init = net.counters().unwrap();
-    assert_eq!((init.rx_nombuf, init.rx_missed, init.tx_nombuf), (0, 0, 0));
-    let dev = DeviceCounters { rx_nombuf: 13, rx_missed: 29, tx_nombuf: 5 };
-    ctrl.lock().device_counters = dev;
+    assert_eq!((init.rx_nombuf, init.rx_missed, init.tx_nombuf), (0, Measurement::default(), 0));
+    let dev = DeviceCounters { rx_nombuf: 13, rx_missed: Measurement::Measured(29), tx_nombuf: 5 };
+    ctrl.lock().device_counters = dev.clone();
     net.drive(100, BUDGET).unwrap();
     let calls = ctrl.lock().device_counters_calls;
     let stack = net.stack_counters();
-    assert_eq!((ctrl.lock().device_counters_calls, stack.rx_nombuf, stack.rx_missed, stack.tx_nombuf, stack.rx_frames_held), (calls, 0, 0, 0, 4));
+    assert_eq!((ctrl.lock().device_counters_calls, stack.rx_nombuf, stack.rx_missed.unmeasured_reason(), stack.tx_nombuf, stack.rx_frames_held), (calls, 0, Some("stack_counters does not read the device"), 0, 4));
     assert_eq!((net.device_counters().unwrap(), ctrl.lock().device_counters_calls), (dev, calls + 1));
     let full = net.counters().unwrap();
-    assert_eq!((ctrl.lock().device_counters_calls, full, full.discarded, full.drops.total()), (calls + 2, Counters { rx_nombuf: 13, rx_missed: 29, tx_nombuf: 5, ..stack }, 0, 0));
+    assert_eq!((ctrl.lock().device_counters_calls, full.discarded, full.drops.total(), full), (calls + 2, 0, 0, Counters { rx_nombuf: 13, rx_missed: Measurement::Measured(29), tx_nombuf: 5, ..stack }));
 }
 
 #[test]
@@ -166,7 +166,7 @@ fn device_counters_error_and_default_unsupported_propagate_while_stack_counters_
     let mut net = Network::new(cfg.clone(), FailingDevice { calls: calls.clone(), rx_frames_held: 3 }, [7; 32], 0).unwrap();
     net.drive(100, BUDGET).unwrap();
     let stack = net.stack_counters();
-    assert_eq!((calls.get(), stack.rx_frames_held, stack.rx_nombuf, stack.rx_missed, stack.tx_nombuf), (0, 3, 0, 0, 0));
+    assert_eq!((calls.get(), stack.rx_frames_held, stack.rx_nombuf, stack.rx_missed.unmeasured_reason(), stack.tx_nombuf), (0, 3, 0, Some("stack_counters does not read the device"), 0));
     let err = net.device_counters().unwrap_err();
     assert_eq!((calls.get(), err.kind(), err.to_string().as_str()), (1, io::ErrorKind::BrokenPipe, "device counter read failed"));
     let err = net.counters().unwrap_err();
@@ -181,7 +181,7 @@ fn device_counters_error_and_default_unsupported_propagate_while_stack_counters_
     let mut plain = Network::new(cfg, PlainDevice, [8; 32], 0).unwrap();
     plain.drive(100, BUDGET).unwrap();
     let stack = plain.stack_counters();
-    assert_eq!((stack.rx_nombuf, stack.rx_missed, stack.tx_nombuf), (0, 0, 0));
+    assert_eq!((stack.rx_nombuf, stack.rx_missed.unmeasured_reason(), stack.tx_nombuf), (0, Some("stack_counters does not read the device"), 0));
     assert_eq!(plain.device_counters().unwrap_err().kind(), io::ErrorKind::Unsupported);
     assert_eq!(plain.counters().unwrap_err().kind(), io::ErrorKind::Unsupported);
 }

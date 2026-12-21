@@ -2,12 +2,14 @@ mod common;
 
 use common::ReceiveWhole;
 use ntcp_io::{
-    ClockDescriptor, ClockDomain, DeviceCounters, PacketIo, PacketLayer, PacketTimestamp,
+    ClockDescriptor, ClockDomain, DeviceCounters, Measurement, PacketIo, PacketLayer, PacketTimestamp,
     PacketTimestamps, TimestampCapabilities, TimestampPoint, TimestampSource, TimestampUnit,
     TxOutcome, TxTimestampRequest,
 };
 use ntcp_io_dpdk::{Dpdk, MAX_PACKET_LEN};
-use std::ffi::c_void;
+use std::{borrow::Cow, ffi::c_void};
+
+const QUEUE_RX_MISSED: Measurement = Measurement::Unmeasured(Cow::Borrowed("a DPDK queue alone does not read its port's imissed"));
 
 unsafe extern "C" {
     fn ntcp_test_mtu(port: u16) -> i32;
@@ -166,7 +168,7 @@ fn real_ring_pmd_copy_and_ownership() {
             let s = io.tx_queue_stats();
             assert_eq!((s.empty_flushes - before.empty_flushes, s.nonempty_flushes - before.nonempty_flushes, s.accepted_per_burst[7] - before.accepted_per_burst[7]), (1, 2, 1));
             assert_eq!((s.bursts - bursts, s.accepted_per_burst[0] - before.accepted_per_burst[0], s.unaccepted_packets - before.unaccepted_packets, s.partial_bursts), (4, 3, 96, before.partial_bursts));
-            assert_eq!(io.device_counters().unwrap(), DeviceCounters::default());
+            assert_eq!(io.device_counters().unwrap(), DeviceCounters { rx_missed: QUEUE_RX_MISSED, ..Default::default() });
             for _ in 0..7 {
                 io.flush_transmit().unwrap();
                 ntcp_test_loopback();
@@ -190,7 +192,7 @@ fn real_ring_pmd_copy_and_ownership() {
                 assert_eq!((io.transmit(&[9; 129]).unwrap(), ntcp_test_available()), (TxOutcome::WouldBlock, leave));
                 ntcp_test_release();
             }
-            assert_eq!(io.device_counters().unwrap(), DeviceCounters { tx_nombuf: 2, ..Default::default() });
+            assert_eq!(io.device_counters().unwrap(), DeviceCounters { rx_missed: QUEUE_RX_MISSED, tx_nombuf: 2, ..Default::default() });
         }
 
         #[cfg(feature = "rx-poll-window")]

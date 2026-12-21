@@ -615,7 +615,7 @@ fn e2e_e810_port_boot_flex22_fdir_mark_to_ntcp() {
     }
     let reta: Vec<u16> = (0..64).map(|i| (i % 2) as u16 ^ 1).collect();
     port.set_rss_reta(&reta).unwrap();
-    assert!(port.rss().unwrap().reta == reta && pf.st().last_rss_lut[0] == 1 && port.device_counters().unwrap().rx_missed == 17);
+    assert!(port.rss().unwrap().reta == reta && pf.st().last_rss_lut[0] == 1 && port.device_counters().unwrap().rx_missed == ntcp_io::Measurement::Measured(17));
     pf.st().cfg.stats_error = Some(STATUS_ERR_NOT_SUPPORTED);
     assert_eq!(port.device_counters().unwrap_err().kind(), io::ErrorKind::Unsupported);
     pf.st().cfg.stats_error = None;

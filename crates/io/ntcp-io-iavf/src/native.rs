@@ -11,7 +11,7 @@ use crate::{
     ring::{CompletedRx, DEFAULT_RX_REFILL_THRESH, IavfChunkPool, RxRing, TxRing, TxSubmitError},
 };
 use ntcp_io::{
-    BorrowedFrame, ClockDescriptor, DeviceCounters, FastPathTxFlags, PacketIo, PacketLayer,
+    BorrowedFrame, ClockDescriptor, DeviceCounters, FastPathTxFlags, Measurement, PacketIo, PacketLayer,
     PacketTimestamp, PacketTimestamps, RX_BURST_MAX, ReceivedPacket, RxBurstSlot, RxChecksum,
     RxFrame, TcpSegmentationCapabilities, TcpSegmentationError, TcpSegmentationRequest,
     TimestampCapabilities, TimestampPoint, TimestampSource, TransmitError, TransmitRequest,
@@ -23,6 +23,7 @@ use ntcp_io::monotonic_ns;
 #[cfg(feature = "rx-poll-window")]
 use std::cell::Cell;
 use std::{
+    borrow::Cow,
     io,
     ptr::{self, NonNull},
     sync::{Arc, atomic::{AtomicU64, Ordering}},
@@ -539,7 +540,11 @@ impl<B: BarAccess> PacketIo for Iavf<B> {
 
     #[inline]
     fn device_counters(&self) -> io::Result<DeviceCounters> {
-        Ok(DeviceCounters { rx_nombuf: self.rx.stats.rx_nombuf, rx_missed: 0, tx_nombuf: self.tx.stats.tx_nombuf })
+        Ok(DeviceCounters {
+            rx_nombuf: self.rx.stats.rx_nombuf,
+            rx_missed: Measurement::Unmeasured(Cow::Borrowed("an iavf queue does not read its VF's rx_discards; the iavf Port does")),
+            tx_nombuf: self.tx.stats.tx_nombuf,
+        })
     }
 
     #[cfg(feature = "rx-poll-window")]

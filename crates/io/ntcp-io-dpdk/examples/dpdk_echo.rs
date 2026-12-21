@@ -475,10 +475,11 @@ fn summarize(reports: &[RpcReport], neighbors: &SharedNeighbors, steering: Optio
         sum(|r| r.counters.segmentation_refused), sum(|r| r.counters.transmitted), sum(|r| r.counters.received),
     );
     if reports.iter().all(|r| r.device_counters_ok) {
-        println!(
-            "METRIC rx_nombuf={}\nMETRIC rx_missed={}\nMETRIC tx_nombuf={}",
-            port_max(|c| c.rx_nombuf), port_max(|c| c.rx_missed), sum(|r| r.counters.tx_nombuf),
-        );
+        println!("METRIC rx_nombuf={}\nMETRIC tx_nombuf={}", port_max(|c| c.rx_nombuf), sum(|r| r.counters.tx_nombuf));
+        match reports.iter().find_map(|r| r.counters.rx_missed.unmeasured_reason()) {
+            None => println!("METRIC rx_missed={}", reports.iter().filter_map(|r| r.counters.rx_missed.value()).max().unwrap_or(0)),
+            Some(reason) => eprintln!("dpdk_echo: rx_missed unmeasured: {reason}"),
+        }
     }
     for (i, r) in reports.iter().enumerate() {
         let c = &r.counters;

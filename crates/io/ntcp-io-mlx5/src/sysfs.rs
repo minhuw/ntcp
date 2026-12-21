@@ -1,6 +1,6 @@
 //! Pure-Rust Linux sysfs device resolution and non-owner `SIOCETHTOOL` stats reader for `mlx5`.
 
-use ntcp_io::{DeviceCounters, lock_unpoisoned, read_numa_node, read_trimmed};
+use ntcp_io::{lock_unpoisoned, read_numa_node, read_trimmed};
 pub use ntcp_io::{normalize_pci_addr, parse_mac_address};
 use std::{
     ffi::c_char,
@@ -233,7 +233,9 @@ struct EthtoolCache {
     stats_buf: Vec<u64>,
 }
 
-/// Non-owner `SIOCETHTOOL` stats reader with fallback to sysfs `rx_missed_errors` / `0`.
+/// Non-owner `SIOCETHTOOL` stats reader with fallback to sysfs `rx_missed_errors`. These
+/// count the kernel netdev's queues, not this backend's DevX RQs, so they are no source
+/// for `DeviceCounters::rx_missed`.
 pub struct EthtoolStatsReader {
     netdev_name: String,
     ifr_name: [c_char; libc::IFNAMSIZ],
@@ -305,14 +307,6 @@ impl EthtoolStatsReader {
 
     pub fn read_rx_missed(&self) -> io::Result<u64> {
         resolve_rx_missed(self.query_ethtool(), &self.sysfs_rx_missed_path)
-    }
-
-    pub fn device_counters(&self) -> io::Result<DeviceCounters> {
-        self.device_counters_with_rx_nombuf(0)
-    }
-
-    pub fn device_counters_with_rx_nombuf(&self, rx_nombuf: u64) -> io::Result<DeviceCounters> {
-        Ok(DeviceCounters { rx_nombuf, rx_missed: self.read_rx_missed()?, tx_nombuf: 0 })
     }
 
     fn query_stat_count(&self, fd: i32) -> io::Result<usize> {
@@ -425,8 +419,8 @@ mod tests {
         fs::create_dir_all(&lo_stats).unwrap();
         fs::write(lo_stats.join("rx_missed_errors"), "4242\n").unwrap();
         let reader = EthtoolStatsReader::new_with_sysfs_root("lo", &root);
-        assert_eq!(reader.device_counters_with_rx_nombuf(7).unwrap(), DeviceCounters { rx_nombuf: 7, rx_missed: 4242, tx_nombuf: 0 });
-        let err = EthtoolStatsReader::new_with_sysfs_root("nonexistent_if0", &root).device_counters().unwrap_err();
+        assert_eq!(reader.read_rx_missed().unwrap(), 4242);
+        let err = EthtoolStatsReader::new_with_sysfs_root("nonexistent_if0", &root).read_rx_missed().unwrap_err();
         assert_eq!(err.raw_os_error(), Some(libc::ENODEV), "{err}");
 
         let sysfs_path = lo_stats.join("rx_missed_errors");
@@ -442,7 +436,7 @@ mod tests {
         for errno in [libc::EIO, libc::EPERM, libc::ENODEV, libc::EINVAL] {
             assert_eq!(resolve_rx_missed(Err(io::Error::from_raw_os_error(errno)), &sysfs_path).unwrap_err().raw_os_error(), Some(errno));
         }
-        assert_eq!(EthtoolStatsReader::new_with_sysfs_root("", &root).device_counters().unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(EthtoolStatsReader::new_with_sysfs_root("", &root).read_rx_missed().unwrap_err().kind(), io::ErrorKind::InvalidInput);
         let _ = fs::remove_dir_all(&root);
     }
 

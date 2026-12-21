@@ -1,6 +1,7 @@
 mod common;
 
 use common::*;
+use ntcp_io::Measurement;
 use ntcp_native::*;
 use std::{io::IoSlice, net::{IpAddr, Ipv4Addr, SocketAddr}};
 
@@ -34,7 +35,7 @@ fn frames_by_reference_match_copying_wire_and_retain_frames_across_backpressure(
             if received.len() == 20 * 18 + 5 * 190 + bulk.len() { break; }
         }
         let c = pair.server.counters().unwrap();
-        assert!(received.ends_with(&bulk) && c.rx_missed == 0 && (pool.is_none() || (c.rx_frames_held, c.rx_frames_copied) == (0, 0)));
+        assert!(received.ends_with(&bulk) && c.rx_missed == pool.map_or(Measurement::default(), |_| Measurement::Measured(0)) && (pool.is_none() || (c.rx_frames_held, c.rx_frames_copied) == (0, 0)));
         ((pair.server_ctrl.take_sent(), pair.client_ctrl.take_sent()), received)
     };
     let (copy, pool) = (run(None), run(Some((4096, 4000))));
@@ -75,7 +76,7 @@ fn stalled_holders_collapse_at_three_quarters_and_active_arrivals_stay_held() {
         most = most.max(held); assert!(held <= budget * 3 / 4, "{held}");
     }
     let stalled = pair.server.counters().unwrap();
-    assert!(most >= budget / 2 && stalled.rx_frames_collapsed > 0 && stalled.rx_missed == 0 && POOL_ELEMENT * budget / 2 <= stalled.buffer_bytes);
+    assert!(most >= budget / 2 && stalled.rx_frames_collapsed > 0 && stalled.rx_missed == Measurement::Measured(0) && POOL_ELEMENT * budget / 2 <= stalled.buffer_bytes);
     let mut read = read_all(&mut pair.server, server);
     for _ in 0..2000 {
         if read.len() == bulk.len() { break; }

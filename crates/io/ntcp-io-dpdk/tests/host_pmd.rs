@@ -4,7 +4,7 @@ use common::{
     CrossQueue, ReceiveWhole, eal_args, lcore, make_cross_net_cfg, pools, port_named,
     teardown_cross,
 };
-use ntcp_io::{DeviceCounters, PacketIo, PacketLayer, TxOutcome};
+use ntcp_io::{DeviceCounters, Measurement, PacketIo, PacketLayer, TxOutcome};
 use ntcp_io_dpdk::{Eal, Port, PortConfig, Rss, RssAlgorithm};
 use ntcp_native::{Network, ReadOutcome, WorkBudget, WriteOptions};
 use std::{cell::RefCell, io::ErrorKind, net::Ipv4Addr, rc::Rc};
@@ -341,12 +341,13 @@ fn receive_pool_exhausted(eal: &'static Eal) {
     let port = Port::start(eal, cfg).unwrap();
     assert_eq!(port.driver_name().unwrap(), "net_pcap");
     let mut queue = port.take_queue(0).unwrap().attach().unwrap();
-    assert_eq!((port.device_counters().unwrap(), queue.device_counters().unwrap(), queue.tx_nombuf()), (DeviceCounters::default(), DeviceCounters::default(), 0));
+    let idle = DeviceCounters { rx_missed: Measurement::Measured(0), ..Default::default() };
+    assert_eq!((port.device_counters().unwrap(), queue.device_counters().unwrap(), queue.tx_nombuf()), (idle.clone(), idle, 0));
     let mut out = vec![0; 2048];
     assert_eq!(unsafe { ntcp_host_test_pool_hold(0) }, 0);
     for _ in 0..2 { assert_eq!(queue.receive(&mut out).unwrap(), None); }
     let starved_port = std::thread::scope(|s| s.spawn(|| port.device_counters().unwrap()).join().unwrap());
-    assert_eq!((starved_port.rx_nombuf, starved_port.rx_missed, starved_port.tx_nombuf), (2, 0, 0));
+    assert_eq!((starved_port.rx_nombuf, starved_port.rx_missed.value(), starved_port.tx_nombuf), (2, Some(0), 0));
     assert_eq!((queue.device_counters().unwrap(), queue.tx_nombuf()), (starved_port, 0));
     unsafe { ntcp_host_test_pool_release() };
     for index in 2..6 {

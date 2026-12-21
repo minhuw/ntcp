@@ -13,6 +13,9 @@
 #include <rte_mbuf_dyn.h>
 #include <rte_mempool.h>
 #include <rte_errno.h>
+#ifdef RTE_NET_MLX5
+#include <rte_pmd_mlx5.h>
+#endif
 
 _Static_assert(sizeof(struct ntcp_rx_burst_slot) == 24, "RxBurstSlot size mismatch");
 _Static_assert(offsetof(struct ntcp_rx_burst_slot, data) == 0, "RxBurstSlot data offset");
@@ -1850,6 +1853,25 @@ int ntcp_dpdk_port_stats(uint16_t port, uint64_t *rx_nombuf, uint64_t *imissed) 
     *rx_nombuf = stats.rx_nombuf;
     *imissed = stats.imissed;
     return 0;
+}
+
+// Whether the port measures imissed: 1, 0 if not, or a negative errno.
+// mlx5 counts out_of_buffer with the port's DevX q-counter; without one its
+// imissed is not measured (ntcp's DPDK patch reports it 0 rather than the
+// kernel's port-global sysfs counter). Other PMDs count imissed
+// themselves. device gets the port's device name, NUL-terminated within
+// capacity.
+int ntcp_dpdk_port_imissed_measured(uint16_t port, char *device, size_t capacity) {
+    struct rte_eth_dev_info info;
+    int result = rte_eth_dev_info_get(port, &info);
+    if (result < 0) return result;
+    snprintf(device, capacity, "%s", info.device ? rte_dev_name(info.device) : "");
+#ifdef RTE_NET_MLX5
+    if (info.driver_name && (strcmp(info.driver_name, "mlx5_pci") == 0 ||
+                             strcmp(info.driver_name, "mlx5_auxiliary") == 0))
+        return rte_pmd_mlx5_out_of_buffer_measured(port);
+#endif
+    return 1;
 }
 
 // Teardown after every queue user and flow is gone: stop, close (releases the

@@ -259,6 +259,7 @@ int ntcp_dpdk_port_queue_setup(uint16_t port, uint16_t queue, uint16_t rx_desc,
 int ntcp_dpdk_port_queue_stats_map(uint16_t port, uint16_t queues);
 int ntcp_dpdk_port_start(uint16_t port);
 int ntcp_dpdk_port_stats(uint16_t port, uint64_t *rx_nombuf, uint64_t *imissed);
+int ntcp_dpdk_port_imissed_measured(uint16_t port, char *device, size_t capacity);
 void ntcp_dpdk_port_release(uint16_t port, uint64_t owner, int started);
 int ntcp_dpdk_read_clock(uint16_t port, uint64_t *clock);
 int ntcp_dpdk_port_mac(uint16_t port, uint8_t mac[6]);

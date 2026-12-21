@@ -50,6 +50,12 @@ fn native() {
             println!("cargo:rustc-link-lib=rte_net_ring");
         }
     }
+    // The shim asks a PMD of an SDK with net/mlx5 (rte_pmd_mlx5.h) whether
+    // the port measures imissed. A shared EAL loads PMDs as plugins, so link
+    // that one; the plugin directory's copy is the same file.
+    if !static_link && sdk.include_paths.iter().any(|p| p.join("rte_pmd_mlx5.h").is_file()) {
+        println!("cargo:rustc-link-lib=rte_net_mlx5");
+    }
     for path in &sdk.link_paths {
         println!("cargo:rustc-link-search=native={}", path.display());
     }

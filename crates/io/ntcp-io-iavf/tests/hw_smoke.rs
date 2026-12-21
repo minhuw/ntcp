@@ -87,7 +87,7 @@ fn boot_capabilities_and_queue_packet_io() {
     assert!(!port.reset_detected(), "PF reset observed right after boot");
 
     let counters = port.device_counters().expect("Port::device_counters");
-    eprintln!("HW_SMOKE device_counters rx_missed={} rx_nombuf={} tx_nombuf={}", counters.rx_missed, counters.rx_nombuf, counters.tx_nombuf);
+    eprintln!("HW_SMOKE device_counters rx_missed={:?} rx_nombuf={} tx_nombuf={}", counters.rx_missed, counters.rx_nombuf, counters.tx_nombuf);
     assert_eq!(counters.tx_nombuf, 0);
 
     assert_eq!(port.take_queue(1).unwrap_err().kind(), io::ErrorKind::InvalidInput);

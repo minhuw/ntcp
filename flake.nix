@@ -56,9 +56,13 @@
                 };
               };
 
-              # Matches Stackbench's mlx5-stats-fail-loud.patch: fails mlx5_dev_start with -ENOTSUP if
-              # priv->q_counters == NULL, returns -rte_errno instead of cached imissed in mlx5_stats_get
-              # and rx_out_of_buffer xstat, and leaves mlx5_stats_reset untouched (diff cumulative, never reset).
+              # mlx5 out_of_buffer (imissed, rx_out_of_buffer xstat) comes from the port's DevX q-counter
+              # or is not measured, never from the kernel's port-global sysfs counter: without the
+              # q-counter the port starts with a warning, imissed is 0, rx_out_of_buffer is absent, and
+              # rte_pmd_mlx5_out_of_buffer_measured() returns 0 (ntcp-io-dpdk reports it unmeasured).
+              # A failed q-counter read returns -rte_errno instead of the cached imissed in
+              # mlx5_stats_get and the rx_out_of_buffer xstat; mlx5_stats_reset is untouched (diff
+              # cumulative, never reset).
               patches = (old.patches or [ ]) ++ [ ./nix/patches/dpdk-mlx5-stats-fail-loud.patch ];
 
               # net/sfc needs libatomic for 128-bit atomics. GCC 16 links it implicitly, so

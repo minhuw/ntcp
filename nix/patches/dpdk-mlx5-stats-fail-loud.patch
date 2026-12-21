@@ -1,7 +1,7 @@
 diff --git a/drivers/net/mlx5/linux/mlx5_ethdev_os.c b/drivers/net/mlx5/linux/mlx5_ethdev_os.c
 --- a/drivers/net/mlx5/linux/mlx5_ethdev_os.c
 +++ b/drivers/net/mlx5/linux/mlx5_ethdev_os.c
-@@ -1419,12 +1419,22 @@ mlx5_os_read_dev_counters(struct rte_eth_dev *dev, bool bond_master, uint64_t *s
+@@ -1422,12 +1422,25 @@
  	for (i = xstats_ctrl->dev_cnt_start; i < xstats_ctrl->mlx5_stats_n; i++) {
  		if (!xstats_ctrl->info[i].dev)
  			continue;
@@ -16,7 +16,10 @@ diff --git a/drivers/net/mlx5/linux/mlx5_ethdev_os.c b/drivers/net/mlx5/linux/ml
 -		else
 +		} else if (strcmp(xstats_ctrl->info[i].ctr_name,
 +				  "out_of_buffer") == 0) {
-+			/* rx_out_of_buffer: a failed read fails, never the last value. */
++			/*
++			 * rx_out_of_buffer (listed only with its DevX q-counter):
++			 * a failed read fails, never the last value.
++			 */
 +			DRV_LOG(ERR, "port %u cannot read out_of_buffer",
 +				dev->data->port_id);
 +			rte_errno = err < 0 ? -err : EIO;
@@ -28,10 +31,80 @@ diff --git a/drivers/net/mlx5/linux/mlx5_ethdev_os.c b/drivers/net/mlx5/linux/ml
  	}
  	return ret;
  }
+@@ -1720,6 +1733,19 @@
+ 
+ const unsigned int xstats_n = RTE_DIM(mlx5_counters_init);
+ 
++/*
++ * Without the DevX queue counter, out_of_buffer would read the kernel's
++ * port-global sysfs counter: leave rx_out_of_buffer out, not measured
++ * (rte_pmd_mlx5_out_of_buffer_measured() returns 0).
++ */
++static bool
++mlx5_os_dev_counter_listed(struct mlx5_priv *priv, unsigned int j)
++{
++	return mlx5_counters_init[j].dev &&
++	       (priv->q_counters != NULL ||
++		strcmp(mlx5_counters_init[j].ctr_name, "out_of_buffer") != 0);
++}
++
+ static int
+ mlx5_os_get_stats_strings(struct rte_eth_dev *dev, bool bond_master,
+ 			  struct ethtool_gstrings *strings,
+@@ -1773,7 +1799,7 @@
+ 		/* Add dev counters, unique per IB device. */
+ 		xstats_ctrl->dev_cnt_start = xstats_ctrl->mlx5_stats_n;
+ 		for (j = 0; j != xstats_n; j++) {
+-			if (mlx5_counters_init[j].dev) {
++			if (mlx5_os_dev_counter_listed(priv, j)) {
+ 				idx = xstats_ctrl->mlx5_stats_n++;
+ 				xstats_ctrl->info[idx] = mlx5_counters_init[j];
+ 				xstats_ctrl->hw_stats[idx] = 0;
+@@ -1822,7 +1848,7 @@
+ 	/* Dev counters are always at the last now. */
+ 	xstats_ctrl->dev_cnt_start = xstats_ctrl->mlx5_stats_n;
+ 	for (j = 0; j != xstats_n; j++) {
+-		if (mlx5_counters_init[j].dev) {
++		if (mlx5_os_dev_counter_listed(priv, j)) {
+ 			idx = xstats_ctrl->mlx5_stats_n++;
+ 			xstats_ctrl->info[idx] = mlx5_counters_init[j];
+ 			xstats_ctrl->hw_stats[idx] = 0;
 diff --git a/drivers/net/mlx5/mlx5_stats.c b/drivers/net/mlx5/mlx5_stats.c
 --- a/drivers/net/mlx5/mlx5_stats.c
 +++ b/drivers/net/mlx5/mlx5_stats.c
-@@ -276,7 +276,11 @@ mlx5_stats_get(struct rte_eth_dev *dev, struct rte_eth_stats *stats)
+@@ -8,6 +8,7 @@
+ #include <stdio.h>
+ #include <unistd.h>
+ 
++#include <eal_export.h>
+ #include <ethdev_driver.h>
+ #include <rte_common.h>
+ #include <rte_malloc.h>
+@@ -19,6 +20,7 @@
+ #include "mlx5_rx.h"
+ #include "mlx5_tx.h"
+ #include "mlx5_malloc.h"
++#include "rte_pmd_mlx5.h"
+ 
+ 
+ static const struct mlx5_xstats_name_off mlx5_rxq_stats_strings[] = {
+@@ -267,6 +269,15 @@
+ #endif
+ 		tmp.oerrors += txq->stats.oerrors - txq->stats_reset.oerrors;
+ 	}
++	if (priv->q_counters == NULL) {
++		/*
++		 * Without the DevX queue counter, out_of_buffer is not measured
++		 * (rte_pmd_mlx5_out_of_buffer_measured() returns 0): imissed is
++		 * 0, never the kernel's port-global sysfs out_of_buffer.
++		 */
++		*stats = tmp;
++		return 0;
++	}
+ 	ret = mlx5_os_read_dev_stat(priv, "out_of_buffer", &tmp.imissed);
+ 	if (ret == 0) {
+ 		tmp.imissed = (tmp.imissed - stats_ctrl->imissed_base) &
+@@ -277,7 +288,11 @@
  		tmp.imissed |= (wrap_n) << 32;
  		stats_ctrl->imissed = tmp.imissed;
  	} else {
@@ -44,24 +117,73 @@ diff --git a/drivers/net/mlx5/mlx5_stats.c b/drivers/net/mlx5/mlx5_stats.c
  	}
  #ifndef MLX5_PMD_SOFT_COUNTERS
  	/* FIXME: retrieve and add hardware counters. */
+@@ -286,6 +301,19 @@
+ 	return 0;
+ }
+ 
++RTE_EXPORT_EXPERIMENTAL_SYMBOL(rte_pmd_mlx5_out_of_buffer_measured, 26.03)
++int
++rte_pmd_mlx5_out_of_buffer_measured(uint16_t port_id)
++{
++	struct mlx5_priv *priv;
++
++	if (port_id >= RTE_MAX_ETHPORTS ||
++	    mlx5_eth_find_next(port_id, NULL) != port_id)
++		return -ENODEV;
++	priv = rte_eth_devices[port_id].data->dev_private;
++	return priv->q_counters != NULL;
++}
++
+ /**
+  * DPDK callback to clear device statistics.
+  *
 diff --git a/drivers/net/mlx5/mlx5_trigger.c b/drivers/net/mlx5/mlx5_trigger.c
 --- a/drivers/net/mlx5/mlx5_trigger.c
 +++ b/drivers/net/mlx5/mlx5_trigger.c
-@@ -1249,6 +1249,17 @@ mlx5_dev_start(struct rte_eth_dev *dev)
+@@ -1255,6 +1255,17 @@
  	int fine_inline;
  
  	DRV_LOG(DEBUG, "port %u starting device", dev->data->port_id);
 +	/*
-+	 * Without the DevX queue counter, out_of_buffer (imissed) is read
-+	 * from the kernel's sysfs hw_counters, or reads 0 when that is
-+	 * missing; refuse to start rather than report either.
++	 * Without the DevX queue counter (its allocation failed, or DevX is
++	 * off), out_of_buffer would read the kernel's port-global sysfs
++	 * counter. The port starts with it not measured instead: imissed is
++	 * 0, rx_out_of_buffer is absent and
++	 * rte_pmd_mlx5_out_of_buffer_measured() returns 0. Say so once here.
 +	 */
-+	if (priv->q_counters == NULL) {
-+		DRV_LOG(ERR, "port %u: mlx5: no DevX q-counter for out_of_buffer; "
-+			"refusing a silent sysfs imissed", dev->data->port_id);
-+		rte_errno = ENOTSUP;
-+		return -rte_errno;
-+	}
++	if (priv->q_counters == NULL)
++		DRV_LOG(WARNING, "port %u (%s): no DevX q-counter; out_of_buffer "
++			"(imissed, rx_out_of_buffer) is not measured",
++			dev->data->port_id, dev->device->name);
  #ifdef HAVE_MLX5_HWS_SUPPORT
  	if (priv->sh->config.dv_flow_en == 2) {
  		struct rte_flow_error error = { 0, };
+diff --git a/drivers/net/mlx5/rte_pmd_mlx5.h b/drivers/net/mlx5/rte_pmd_mlx5.h
+--- a/drivers/net/mlx5/rte_pmd_mlx5.h
++++ b/drivers/net/mlx5/rte_pmd_mlx5.h
+@@ -680,6 +680,25 @@
+ rte_pmd_mlx5_rss_tir_unregister(uint16_t port_id, void *handle);
+ 
+ 
++/**
++ * Tell whether a port measures out_of_buffer: imissed and the
++ * rx_out_of_buffer xstat count from the port's own DevX queue counter.
++ * Without it (its allocation failed, or DevX is off), imissed is 0 and
++ * rx_out_of_buffer is absent: neither is the kernel's port-global
++ * sysfs out_of_buffer.
++ *
++ * @param[in] port_id
++ *   The port identifier of the Ethernet device.
++ *
++ * @return
++ *   - (1) if out_of_buffer is measured.
++ *   - (0) if it is not.
++ *   - (-ENODEV) if *port_id* is not an mlx5 port.
++ */
++__rte_experimental
++int
++rte_pmd_mlx5_out_of_buffer_measured(uint16_t port_id);
++
+ #ifdef __cplusplus
+ }
+ #endif

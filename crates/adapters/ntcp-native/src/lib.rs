@@ -39,6 +39,7 @@ use ntcp::{Endpoint, EndpointError, StreamRead, StreamReadFrames, Tuple};
 use ntcp_host::{Host, IngressContext, path};
 use ntcp_io::PacketIo;
 use std::{
+    borrow::Cow,
     cmp::Reverse,
     collections::{BinaryHeap, HashMap, VecDeque},
     io,
@@ -1253,7 +1254,7 @@ impl<P: PacketIo> Network<P> {
                 .saturating_sub(loss.retransmitted_segments),
             rx_frames_held: self.io.rx_frames_outstanding().unwrap_or(0),
             rx_nombuf: 0,
-            rx_missed: 0,
+            rx_missed: ntcp_io::Measurement::Unmeasured(Cow::Borrowed("stack_counters does not read the device")),
             tx_nombuf: 0,
             ..self.counters
         }

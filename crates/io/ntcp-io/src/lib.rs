@@ -22,7 +22,7 @@ pub use ntcp_buffer::{
     StablePayloadStorage, TxChunk, TxChunkSource, TxChunkVtable, TxPacket, TxPart,
 };
 pub use ring::FreeIndexRing;
-use std::io;
+use std::{borrow::Cow, io};
 
 /// Header bytes owned by the sender, followed by immutable shared payload ranges.
 /// Only the header may be copied by a zero-copy backend. Payload leases must be
@@ -390,9 +390,10 @@ pub struct TxTimestampCompletion {
 // Packet buffers a backend or its device ran short of, cumulative since it
 // started, as the device reports them (a host that resets the device's
 // counters resets these). Zero where the backend has no such buffers or
-// does not know. None of these packets reached the stack, or left it: they
-// are not discards the stack made.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+// does not know, except rx_missed, which says when it is not measured. None
+// of these packets reached the stack, or left it: they are not discards the
+// stack made.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct DeviceCounters {
     // Receive buffer allocation failures (DPDK rte_eth_stats rx_nombuf): the
     // driver found its receive pool empty while refilling the RX ring.
@@ -401,11 +402,34 @@ pub struct DeviceCounters {
     pub rx_nombuf: u64,
     // Received packets the device dropped for want of a posted receive
     // buffer, its RX ring full (DPDK imissed, mlx5's out_of_buffer; Linux's
-    // rx_missed_errors).
-    pub rx_missed: u64,
+    // rx_missed_errors). Unmeasured where the backend cannot count its own
+    // queues' drops, never zero or another source's count in their place.
+    pub rx_missed: Measurement,
     // Transmit attempts that found the transmit pool empty. Each returned
     // WouldBlock and kept nothing: the packet stays the caller's to retry.
     pub tx_nombuf: u64,
+}
+
+/// A device counter's value, or why the backend does not measure it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Measurement {
+    Measured(u64),
+    /// Not measured, for the reason given: no count stands in for it.
+    Unmeasured(Cow<'static, str>),
+}
+
+impl Measurement {
+    pub const fn value(&self) -> Option<u64> {
+        match self { Self::Measured(v) => Some(*v), Self::Unmeasured(_) => None }
+    }
+    pub fn unmeasured_reason(&self) -> Option<&str> {
+        match self { Self::Measured(_) => None, Self::Unmeasured(reason) => Some(reason) }
+    }
+}
+
+/// Nothing read yet: unmeasured, not zero.
+impl Default for Measurement {
+    fn default() -> Self { Self::Unmeasured(Cow::Borrowed("not read")) }
 }
 
 /// One RX queue's optional hardware-poll diagnostic, sampled by its owner.

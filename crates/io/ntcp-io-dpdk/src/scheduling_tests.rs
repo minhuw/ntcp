@@ -1495,7 +1495,8 @@ unsafe fn pool_exhausted_network(io: Dpdk) {
     let held = net.a.counters().unwrap();
     assert!(held.tx_nombuf >= 3);
     assert_eq!(held.backend_backpressure - before.backend_backpressure, held.tx_nombuf);
-    assert_eq!((held.transmitted, held.drops, held.discarded, held.rx_nombuf, held.rx_missed), (before.transmitted, before.drops, before.discarded, 0, 0));
+    assert_eq!((held.transmitted, held.drops, held.discarded, held.rx_nombuf, held.rx_missed.unmeasured_reason()),
+        (before.transmitted, before.drops, before.discarded, 0, Some("a DPDK queue alone does not read its port's imissed")));
     unsafe { ntcp_test_release() };
 
     let (mut received, mut out) = (Vec::new(), vec![0; 65536]);

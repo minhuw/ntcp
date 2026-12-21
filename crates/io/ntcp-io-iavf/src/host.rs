@@ -20,7 +20,7 @@ use crate::{
     },
 };
 use ntcp_io::{
-    ClockDescriptor, ClockDomain, DeviceCounters, PacketIo, TimestampUnit, build_default_reta,
+    ClockDescriptor, ClockDomain, DeviceCounters, Measurement, PacketIo, TimestampUnit, build_default_reta,
     fnv1a64, lock_unpoisoned, take_queue_slot, validate_reta,
 };
 use std::{
@@ -502,7 +502,7 @@ impl<D: IavfDevice> Port<D> {
         let stats = self.inner.with_control(|ctl| ctl.get_stats(self.inner.vsi_id))?;
         Ok(DeviceCounters {
             rx_nombuf: self.inner.rx_nombuf.load(Ordering::Relaxed),
-            rx_missed: stats.rx_discards,
+            rx_missed: Measurement::Measured(stats.rx_discards),
             tx_nombuf: 0,
         })
     }

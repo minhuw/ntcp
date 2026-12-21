@@ -1,7 +1,7 @@
 //! Multi-queue Intel E810 / X710 SR-IOV VF (`iavf` over VFIO-PCI) TCP echo server.
 
 use ntcp_io::{
-    PacketIo, Rss,
+    Measurement, PacketIo, Rss,
     example_support::{
         EchoArgs, EchoReport, NANOS, STOP_REQUESTED, format_mac, install_signal_handlers, now_ns,
         pin_cpu, random_secret,
@@ -322,7 +322,13 @@ fn run(args: Args) -> Result<(), String> {
     println!("METRIC tx_fast_writes={fast_writes}");
     println!("METRIC tx_fast_wire_packets={fast_wire}");
     match port.device_counters() {
-        Ok(c) => { println!("METRIC rx_missed={}", c.rx_missed); println!("METRIC rx_nombuf={}", c.rx_nombuf); }
+        Ok(c) => {
+            match c.rx_missed {
+                Measurement::Measured(v) => println!("METRIC rx_missed={v}"),
+                Measurement::Unmeasured(reason) => eprintln!("iavf_echo: rx_missed unmeasured: {reason}"),
+            }
+            println!("METRIC rx_nombuf={}", c.rx_nombuf);
+        }
         Err(err) => { eprintln!("iavf_echo: device_counters failed: {err}"); errors.push(format!("device_counters: {err}")); }
     }
     println!("METRIC tx_nombuf={tx_nombuf}");

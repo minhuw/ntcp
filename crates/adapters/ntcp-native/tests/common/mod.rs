@@ -1,7 +1,7 @@
 #![allow(dead_code)]
 
 use ntcp_io::{
-    ClockDescriptor, DeviceCounters, FastPathTxFlags, PacketIo, PacketLayer, PacketTimestamp,
+    ClockDescriptor, DeviceCounters, FastPathTxFlags, Measurement, PacketIo, PacketLayer, PacketTimestamp,
     PacketTimestamps, RX_BURST_MAX, ReceivedPacket, RxBurstSlot, RxChecksum, RxFrame,
     RxFrameVtable, TcpSegmentationCapabilities, TcpSegmentationError, TcpSegmentationRequest,
     TimestampCapabilities, TimestampPoint, TimestampSource, TransmitError, TxCompletion, TxOutcome,
@@ -203,8 +203,8 @@ impl PacketIo for Wire {
     fn timestamp_capabilities(&self) -> TimestampCapabilities { TimestampCapabilities { rx_hardware: self.ctrl.lock().rx_hw_clock.is_some(), ..Default::default() } }
     fn device_counters(&self) -> io::Result<DeviceCounters> {
         let mut s = self.ctrl.lock(); s.device_counters_calls += 1;
-        let mut c = s.device_counters;
-        if let Some(pool) = &self.pool { c.rx_missed = c.rx_missed.saturating_add(pool.missed); }
+        let mut c = s.device_counters.clone();
+        if let Some(pool) = &self.pool { c.rx_missed = Measurement::Measured(c.rx_missed.value().unwrap_or(0).saturating_add(pool.missed)); }
         Ok(c)
     }
     fn transmit(&mut self, packet: &[u8]) -> io::Result<TxOutcome> {
@@ -298,7 +298,7 @@ impl PacketIo for BurstWire {
     fn rx_frame_truesize(&self) -> Option<u32> { self.pool.as_ref().map(|_| POOL_ELEMENT as u32) }
     fn device_counters(&self) -> io::Result<DeviceCounters> {
         let pool = self.pool.as_ref().ok_or_else(|| io::Error::from(io::ErrorKind::Unsupported))?;
-        Ok(DeviceCounters { rx_missed: pool.missed, ..Default::default() })
+        Ok(DeviceCounters { rx_missed: Measurement::Measured(pool.missed), ..Default::default() })
     }
     fn transmit(&mut self, packet: &[u8]) -> io::Result<TxOutcome> { let mut f = packet.to_vec(); Self::finish(&mut f, false); self.outgoing.push(f); Ok(TxOutcome::Submitted) }
     fn fast_path_burst_supported(&self) -> bool { true }

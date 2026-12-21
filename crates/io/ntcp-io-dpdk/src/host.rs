@@ -4,9 +4,10 @@ use crate::native::{
     Dpdk, OffloadKind, RX_BURST_LEN, TxCopyRefusals, driver_name, offload_check, pool_geometry,
     tso_check,
 };
-use ntcp_io::{ClockDescriptor, ClockDomain, DeviceCounters, TimestampUnit, lock_unpoisoned};
+use ntcp_io::{ClockDescriptor, ClockDomain, DeviceCounters, Measurement, TimestampUnit, lock_unpoisoned};
 pub use ntcp_io::{Rss, RssAlgorithm};
 use std::{
+    borrow::Cow,
     cell::Cell,
     ffi::{CStr, CString, c_char, c_void},
     io,
@@ -57,6 +58,7 @@ unsafe extern "C" {
     fn ntcp_dpdk_port_queue_stats_map(port: u16, queues: u16) -> i32;
     fn ntcp_dpdk_port_start(port: u16) -> i32;
     fn ntcp_dpdk_port_stats(port: u16, rx_nombuf: *mut u64, imissed: *mut u64) -> i32;
+    fn ntcp_dpdk_port_imissed_measured(port: u16, device: *mut c_char, capacity: usize) -> i32;
     fn ntcp_dpdk_port_release(port: u16, owner: u64, started: i32);
     fn ntcp_dpdk_read_clock(port: u16, clock: *mut u64) -> i32;
     fn ntcp_dpdk_port_mac(port: u16, mac: *mut u8) -> i32;
@@ -278,6 +280,8 @@ struct PortInner {
     tcp_lro: bool,
     rss_toeplitz_key: Option<Box<[u8]>>,
     _rss_key: Option<Box<[u8]>>,
+    // Why imissed is not measured; None when it is.
+    imissed_unmeasured: Option<String>,
     stats: Mutex<()>,
     flow_lock: Mutex<()>,
 }
@@ -286,10 +290,34 @@ unsafe impl Send for PortInner {}
 unsafe impl Sync for PortInner {}
 
 impl PortInner {
-    fn port_stats(&self) -> io::Result<(u64, u64)> {
+    fn port_stats(&self) -> io::Result<(u64, Measurement)> {
         let _serial = lock_unpoisoned(&self.stats);
-        read_port_stats(self.port)
+        let (rx_nombuf, imissed) = read_port_stats(self.port)?;
+        let rx_missed = match &self.imissed_unmeasured {
+            Some(reason) => Measurement::Unmeasured(Cow::Owned(reason.clone())),
+            None => Measurement::Measured(imissed),
+        };
+        Ok((rx_nombuf, rx_missed))
     }
+}
+
+// Why the port's imissed is not measured, from
+// ntcp_dpdk_port_imissed_measured's result: only mlx5 answers 0.
+fn imissed_unmeasured_from_result(result: i32, device: &str) -> io::Result<Option<String>> {
+    match result {
+        1 => Ok(None),
+        0 => Ok(Some(format!(
+            "mlx5 PMD has no DevX q-counter on {device} (its allocation failed, or DevX is off); its out_of_buffer (imissed) is unmeasured"
+        ))),
+        r if r < 0 => Err(dpdk_error("imissed measurement query", r)),
+        r => Err(io::Error::other(format!("imissed measurement query returned unexpected status {r}"))),
+    }
+}
+
+fn read_imissed_unmeasured(port: u16) -> io::Result<Option<String>> {
+    let mut device = [0; 64];
+    let result = unsafe { ntcp_dpdk_port_imissed_measured(port, device.as_mut_ptr(), device.len()) };
+    imissed_unmeasured_from_result(result, &unsafe { CStr::from_ptr(device.as_ptr()) }.to_string_lossy())
 }
 
 fn port_stats_from_result(result: i32, rx_nombuf: u64, imissed: u64) -> io::Result<(u64, u64)> {
@@ -341,7 +369,7 @@ impl Port {
             }),
             rss, tcp_segmentation: false, rx_checksum: false, rx_ipv4_checksum: false,
             tx_checksum: false, tx_ipv4_checksum: false, fast_free_tx: false, tcp_lro: false,
-            rss_toeplitz_key: None, _rss_key: rss_key, stats: Mutex::new(()), flow_lock: Mutex::new(()),
+            rss_toeplitz_key: None, _rss_key: rss_key, imissed_unmeasured: None, stats: Mutex::new(()), flow_lock: Mutex::new(()),
         };
         if config.isolate {
             let mut message = [0; 128];
@@ -397,6 +425,7 @@ impl Port {
         let res = unsafe { ntcp_dpdk_port_start(port) };
         if res < 0 { return Err(dpdk_error("rte_eth_dev_start", res)); }
         inner.started = true;
+        inner.imissed_unmeasured = read_imissed_unmeasured(port)?;
         inner.tcp_segmentation &= inner.pools.iter().zip(0..).all(|(p, q)| unsafe { tso_check(port, q, p.as_ptr()) }.is_ok());
         let all_offload = |k| (0..config.queues).all(|q| unsafe { offload_check(port, q, k) }.is_ok());
         inner.rx_checksum &= all_offload(OffloadKind::RxTcpChecksum);
@@ -815,5 +844,17 @@ mod tests {
         assert_eq!(port_stats_from_result(1, 0, 0).unwrap_err().kind(), io::ErrorKind::Other);
         let err = read_port_stats(u16::MAX).unwrap_err();
         assert!(err.to_string().starts_with("rte_eth_stats_get:"), "{err}");
+    }
+
+    #[test]
+    fn imissed_unmeasured_names_the_device_and_query_errors_propagate() {
+        assert_eq!(imissed_unmeasured_from_result(1, "0000:03:00.0").unwrap(), None);
+        assert_eq!(imissed_unmeasured_from_result(0, "0000:03:00.0").unwrap().unwrap(),
+            "mlx5 PMD has no DevX q-counter on 0000:03:00.0 (its allocation failed, or DevX is off); its out_of_buffer (imissed) is unmeasured");
+        let err = imissed_unmeasured_from_result(-19, "").unwrap_err();
+        assert!(err.to_string().starts_with("imissed measurement query:"), "{err}");
+        assert_eq!(imissed_unmeasured_from_result(2, "").unwrap_err().kind(), io::ErrorKind::Other);
+        let err = read_imissed_unmeasured(u16::MAX).unwrap_err();
+        assert!(err.to_string().starts_with("imissed measurement query:"), "{err}");
     }
 }
