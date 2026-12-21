@@ -46,6 +46,10 @@ required-features = ["test-pmd"]
 name = "jumbo_pmd"
 required-features = ["test-pmd"]
 
+[[test]]
+name = "rx_burst_pmd"
+required-features = ["test-pmd"]
+
 [[example]]
 name = "dpdk_echo"
 required-features = ["native"]

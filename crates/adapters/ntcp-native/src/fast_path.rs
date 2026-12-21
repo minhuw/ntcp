@@ -7458,7 +7458,10 @@ impl<P: PacketIo> Network<P> {
     ///   before returning so wire timing matches cold `drive_receive` ->
     ///   `drive_egress` 1:1.
     ///
-    /// Returns `(received_packets, fast_tx_segs, fast_tx_submissions)`.
+    /// Returns `(received_packets, offered, fast_tx_segs, fast_tx_submissions)`.
+    /// `offered` is the burst the backend was asked for
+    /// ([`ntcp_io::PacketIo::rx_burst_len`] of `cap`), so `received_packets <
+    /// offered` means the device came up short.
     /// `report.received` and `receive_work` are incremented here (NOT
     /// `self.counters.received`, which `Network::drive` updates once at the
     /// end); `fast_tx_segs` were already counted in `self.counters.transmitted`
@@ -7473,7 +7476,7 @@ impl<P: PacketIo> Network<P> {
         tx_budget: usize,
         receive_work: &mut usize,
         report: &mut DriveReport,
-    ) -> Result<(usize, usize, usize)> {
+    ) -> Result<(usize, usize, usize, usize)> {
         let mut fast_tx_segs = 0usize;
         let mut fast_tx_subs = 0usize;
         if self.has_active_fast_path_rx_burst() {
@@ -7482,20 +7485,22 @@ impl<P: PacketIo> Network<P> {
             fast_tx_segs += (self.counters.transmitted - tx_before) as usize;
         }
         let rem_tx_budget = tx_budget.saturating_sub(fast_tx_subs);
-        let burst_cap = cap.min(RX_BURST_MAX);
-        if burst_cap == 0 {
-            return Ok((0, fast_tx_segs, fast_tx_subs));
+        let room = cap.min(RX_BURST_MAX);
+        if room == 0 {
+            return Ok((0, 0, fast_tx_segs, fast_tx_subs));
         }
+        let burst_cap = self.io.rx_burst_len(room);
+        debug_assert!((1..=room).contains(&burst_cap), "rx_burst_len {burst_cap} for {room}");
         if self.rx_burst_slots.is_none() {
             self.alloc_rx_burst_slots_cold()?;
         }
         let received = {
             let slots = self.rx_burst_slots.as_deref_mut().unwrap();
             match self.io.receive_rx_burst(&mut slots[..burst_cap]) {
-                Ok(0) => return Ok((0, fast_tx_segs, fast_tx_subs)),
+                Ok(0) => return Ok((0, burst_cap, fast_tx_segs, fast_tx_subs)),
                 Ok(n) => n,
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    return Ok((0, fast_tx_segs, fast_tx_subs));
+                    return Ok((0, burst_cap, fast_tx_segs, fast_tx_subs));
                 }
                 Err(e) => return Err(Error::Backend(e)),
             }
@@ -7579,7 +7584,7 @@ impl<P: PacketIo> Network<P> {
                 self.io.release_rx_burst(release_len);
             }
         }
-        Ok((received, fast_tx_segs, fast_tx_subs))
+        Ok((received, burst_cap, fast_tx_segs, fast_tx_subs))
     }
 
     /// Transparent fast-path buffering for [`Network::try_write`] (unmodified

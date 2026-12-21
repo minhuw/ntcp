@@ -893,6 +893,18 @@ pub trait PacketIo {
         Ok(0)
     }
 
+    // How many slots the next `receive_rx_burst` should be offered when the
+    // caller has room for `cap` (`1..=RX_BURST_MAX`): the count that call asks
+    // its queue for, so a return shorter than the offer means the queue was
+    // observed empty. A backend that polls in whole vector groups, caps its
+    // batch, or first hands out frames left from an earlier larger poll
+    // answers less than `cap`, never 0 for a nonzero `cap`. A wrapper that
+    // forwards `receive_rx_burst` forwards this too.
+    #[inline]
+    fn rx_burst_len(&self, cap: usize) -> usize {
+        cap
+    }
+
     // Release all unpromoted slots from the active burst returned by
     // `receive_rx_burst` (e.g., via one bulk mbuf free).
     fn release_rx_burst(&mut self, _count: usize) {}
@@ -1059,6 +1071,7 @@ macro_rules! __delegate_packet_io_core {
         fn tx_chunk_source(&self) -> ::std::boxed::Box<dyn $crate::TxChunkSource> { self.$field.tx_chunk_source() }
         #[inline(always)] fn fast_path_burst_supported(&self) -> bool { self.$field.fast_path_burst_supported() }
         #[inline(always)] fn receive_rx_burst(&mut self, out: &mut [$crate::RxBurstSlot]) -> ::std::io::Result<usize> { self.$field.receive_rx_burst(out) }
+        #[inline(always)] fn rx_burst_len(&self, cap: usize) -> usize { self.$field.rx_burst_len(cap) }
         #[inline(always)] fn release_rx_burst(&mut self, count: usize) { self.$field.release_rx_burst(count) }
         #[inline(always)] fn promote_rx_slot(&mut self, slot_token: u32) -> ::std::io::Result<::core::option::Option<$crate::RxFrame>> { self.$field.promote_rx_slot(slot_token) }
         fn promote_rx_slot_with_metadata(&mut self, slot_token: u32) -> ::std::io::Result<::core::option::Option<($crate::RxFrame, $crate::ReceivedPacket)>> { self.$field.promote_rx_slot_with_metadata(slot_token) }

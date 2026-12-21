@@ -1735,20 +1735,22 @@ impl<P: PacketIo> Network<P> {
                     .min(RX_BURST_MAX);
                 if FAST_PATH && self.has_active_fast_path_flows() {
                     let rem_tx = budget.transmit.saturating_sub(*fast_tx_subs);
-                    let (received, fast_segs, fast_subs) =
+                    // `offered` is what the backend polled for, at most `cap`:
+                    // only a burst short of it found the device empty.
+                    let (received, offered, fast_segs, fast_subs) =
                         self.drive_rx_burst_fast_path(now, cap, rem_tx, &mut receive_work, report)?;
                     report.transmitted += fast_segs;
                     *fast_tx_segs += fast_segs;
                     *fast_tx_subs += fast_subs;
                     if self.has_active_fast_rx_live() {
                         // Return immediately so caller reads borrowed zero-copy RX slots directly.
-                        if received == cap {
+                        if received == offered {
                             report.more_work = true;
                         }
-                        drained = received < cap;
+                        drained = received < offered;
                         break;
                     }
-                    if received < cap {
+                    if received < offered {
                         drained = true;
                         break;
                     }

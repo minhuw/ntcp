@@ -164,6 +164,7 @@ impl PacketIo for CrossQueue {
             && self.tx.borrow().fast_path_burst_supported()
     }
     fn rx_next_batch_hint(&mut self, max: usize) -> Option<usize> { self.rx.borrow_mut().rx_next_batch_hint(max) }
+    fn rx_burst_len(&self, cap: usize) -> usize { self.rx.borrow().rx_burst_len(cap) }
     fn receive_rx_burst(&mut self, out: &mut [RxBurstSlot]) -> std::io::Result<usize> {
         let n = self.rx.borrow_mut().receive_rx_burst(out)?;
         if let Some(stats) = &self.stats {

@@ -430,6 +430,9 @@ impl PacketIo for AfPacket {
     #[inline] fn flush_transmit(&mut self) -> io::Result<usize> { self.flush_fast_path_staged() }
     #[inline] fn fast_path_burst_supported(&self) -> bool { !self.vnet_header && self.burst_slot_cap >= DEFAULT_BURST_SLOT_CAP }
 
+    // recvmmsg takes at most BURST_MAX messages a call.
+    #[inline] fn rx_burst_len(&self, cap: usize) -> usize { cap.min(BURST_MAX) }
+
     #[allow(clippy::unnecessary_cast)]
     fn receive_rx_burst(&mut self, out: &mut [RxBurstSlot]) -> io::Result<usize> {
         if !self.fast_path_burst_supported() || out.is_empty() { return Ok(0); }

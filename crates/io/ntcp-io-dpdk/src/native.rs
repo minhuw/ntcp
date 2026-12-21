@@ -31,6 +31,11 @@ const TX_ALLOC_CACHE_LEN: usize = 32;
 const COPY: i32 = 2;
 const FAST_PATH_FLOW_MARK_LIMIT: usize = 4096;
 
+// A direct fast-path burst polls whole groups of 8 descriptors, as vector RX
+// takes them; a smaller one is served from the RX_BURST_LEN prefetch.
+#[inline(always)]
+const fn direct_burst_len(cap: usize) -> usize { if cap >= 8 { cap & !7 } else { cap } }
+
 const _: () = {
     use core::mem::{offset_of, size_of};
     assert!(size_of::<RxBurstSlot>() == 24 && offset_of!(RxBurstSlot, data) == 0);
@@ -1246,6 +1251,14 @@ impl PacketIo for Dpdk {
         Some(run)
     }
 
+    // What receive_rx_burst asks for: the prefetch's leftovers first, then a
+    // direct burst. Offered more, a full poll would come back short and read
+    // as an empty queue.
+    #[inline]
+    fn rx_burst_len(&self, cap: usize) -> usize {
+        if self.rx_next < self.rx_count { (self.rx_count - self.rx_next).min(cap) } else { direct_burst_len(cap) }
+    }
+
     #[inline]
     fn receive_rx_burst(&mut self, out: &mut [RxBurstSlot]) -> io::Result<usize> {
         if self.rx_timestamp.is_some() { return Ok(0); }
@@ -1256,7 +1269,7 @@ impl PacketIo for Dpdk {
             return Ok(self.take_prefetched_fast_path_burst((self.rx_count - self.rx_next).min(cap), out));
         }
         if cap >= 8 {
-            let poll_cap = cap & !7;
+            let poll_cap = direct_burst_len(cap);
             #[cfg(feature = "rx-poll-window")]
             let mut poll_start_ns = 0;
             let received = unsafe {

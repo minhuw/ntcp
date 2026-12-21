@@ -661,6 +661,12 @@ impl<B: BarAccess> PacketIo for Iavf<B> {
         Some(run)
     }
 
+    // receive_rx_burst hands out a prefetch's leftovers before it polls again.
+    #[inline]
+    fn rx_burst_len(&self, cap: usize) -> usize {
+        if self.rx_next < self.rx_count { (self.rx_count - self.rx_next).min(cap) } else { cap }
+    }
+
     fn receive_rx_burst(&mut self, out: &mut [RxBurstSlot]) -> io::Result<usize> {
         if self.fast_path_rx_count != 0 {
             self.release_rx_burst(self.fast_path_rx_count);
