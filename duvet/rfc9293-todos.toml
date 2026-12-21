@@ -1,62 +1,400 @@
-# Exact PMTUD/PLPMTUD clause gaps remain in RFC1191/8201/4821 inventories.
+# Full operative RFC 9293 exceptions; exact 1:1 mirror of exception rows in duvet/rfc9293-inventory.json.
 
 [[exception]]
-target = "https://www.rfc-editor.org/rfc/rfc9293#section-3.8.6.1"
-reason = "Explicit user-selected Linux-style empty-flight window discovery: when rwnd=0 with queued data and no stream bytes in flight, send an ACK at SND.UNA-1 with no payload. The receiver's ordinary unacceptable-sequence reply reports RCV.NXT and current window; first-probe RTO, exponential backoff, responsiveness and user-resource bounds remain. This differs from the quoted data-octet description and is recorded as a scoped probe-format policy, not claimed as literal satisfaction. Already-outstanding bytes still use the existing data-octet probe/retransmission path with true ACK bounds and ordinary loss/RTO rules. Real IPv4/IPv6/SACK/ECN peer, lost-update, shared ownership, wrap, caller-clock and deferred-acceptance tests cover the selected policy. No generic early-data-retransmission exemption is granted."
+target = "https://www.rfc-editor.org/rfc/rfc9293#section-3.4.2"
+reason = "Deliberate Linux-compatible deviation (consistent with RFC 6191 Appendix A.1 exception 6191-boot-quiet-time and explicitly permitted by RFC 9293 Sections 3.4.2 and 3.4.3): no startup quiet time is enforced. As Linux does after a reboot, a newly started Endpoint admits connections immediately without waiting MSL seconds, relying on RFC 9293 Section 3.4.1 secret-keyed 4-microsecond clock ISNs, randomized ephemeral ports (RFC 6056), per-connection timestamp offsets (PAWS), and TIME-WAIT for connections it closed."
 quote = '''
-The sending TCP peer must regularly transmit at least one octet of
-new data (if available), or retransmit to the receiving TCP peer even
-if the send window is zero, in order to "probe" the window.
+To be sure that a TCP implementation does not create a segment carrying a sequence number that may be duplicated by an old segment remaining in the network, the TCP endpoint must keep quiet for an MSL before assigning any sequence numbers upon starting up or recovering from a situation where memory of sequence numbers in use was lost.
 '''
 
 [[exception]]
-target = "https://www.rfc-editor.org/rfc/rfc9293#section-3.7.4"
-reason = "Deliberate Linux-style deviation: Nagle follows Minshall's variant (Appendix A.3, draft-minshall-nagle-01), as Linux's tcp_nagle_check and tcp_minshall_check do. A segment shorter than the MSS waits only while an earlier short new-data segment is unacknowledged: the connection keeps SND.SML, the end of the last new-data segment sent shorter than the MSS (a segmentation-offload group counts when its last segment is short, Linux's tcp_minshall_update), and holds a short segment while SND.UNA < SND.SML <= SND.NXT. Retransmissions, window probes and PMTU probes do not move SND.SML. So a short write after full segments leaves at once with data unacknowledged, which the quoted rule buffers. TCP_CORK still holds every short segment, NODELAY turns Nagle off, and urgent data, a final FIN, a completed record and an explicit flush are not held, as before."
+target = "https://www.rfc-editor.org/rfc/rfc9293#section-3.4.3"
+reason = "Deliberate Linux-compatible deviation (matching 9293-3.4.2-quiet-time-msl and RFC 6191 Appendix A.1 exception 6191-boot-quiet-time, and explicitly permitted by the next sentences of Section 3.4.3 and Section 3.4.2): ntcp imposes no post-reboot MSL transmission delay on startup and relies on secret-keyed 4-microsecond clock ISNs, randomized ephemeral ports, PAWS timestamps, and TIME-WAIT."
 quote = '''
-If there is unacknowledged data (i.e., SND.NXT > SND.UNA), then the
-sending TCP endpoint buffers all user data (regardless of the PSH
-bit) until the outstanding data has been acknowledged or until the
-TCP endpoint can send a full-sized segment (Eff.snd.MSS bytes).
+Hosts that for any reason lose knowledge of the last sequence numbers transmitted on each active (i.e., not closed) connection shall delay emitting any TCP segments for at least the agreed MSL in the internet system that the host is a part of.
 '''
 
 [[exception]]
-target = "https://www.rfc-editor.org/rfc/rfc9293#section-3.6.1"
-reason = "Deliberate Linux-style deviation: TIME-WAIT lasts ConnectionConfig::time_wait_us, 120 s by default, which lingers 2xMSL only for an MSL of 60 s, not the 2 minutes of section 3.4.2 that CallerTimebase::max_segment_lifetime_us keeps. Any positive value the owner's timer wheel reaches (EndpointConfig::timer_wheel) may be configured, for example for benchmarks; Linux fixes 60 s (TCP_TIMEWAIT_LEN), and ntcp_native::NetworkConfig::new, which keeps Linux's TCP defaults, configures it; zero is refused because TIME-WAIT must outlive the instant it begins for the ACK of the peer's FIN to be sent. A released connection's TIME-WAIT record ends when its timer's wheel bucket expires: never before time_wait_us, late by less than one granule of the level its duration selects, under 8/(slots-1) of it (at 60 s under 2.1 s with either preset wheel; Linux's tw_timer on its own non-cascading wheel, up to 4.1 s at HZ=1000), so the linger is never shortened. RFC 6191 timestamp-based TIME-WAIT reuse is unchanged."
+target = "https://www.rfc-editor.org/rfc/rfc9293#section-3.4.3"
+reason = "Optional quiet-time configuration feature explicitly declined: ntcp implements neither global nor per-connection post-reboot quiet-time delays, following Linux and RFC 9293 Section 3.4.2's assessment that randomized ISNs/ports and PAWS make reboot quiet time unnecessary."
 quote = '''
-When a connection is closed actively, it MUST linger in the TIME-WAIT
-state for a time 2xMSL (Maximum Segment Lifetime) (MUST-13).
+Implementers may provide TCP users with the ability to select on a connection-by-connection basis whether to wait after a reboot, or may informally implement the "quiet time" for all connections.
 '''
 
 [[exception]]
-target = "https://www.rfc-editor.org/rfc/rfc9293#section-3.6.1"
-reason = "Deliberate Linux-style deviation: with EndpointConfig::reuse_time_wait, which ntcp_native::NetworkConfig::new, keeping Linux's TCP defaults, enables, a SYN that passes the RFC 6191 timestamp and sequence checks reopens a TIME-WAIT tuple, and its new connection's ISN lies beyond the largest sequence number of the previous incarnation (condition (1)). The previous incarnation's TIME-WAIT ends when the new connection takes the tuple, as Linux deletes its timewait socket before its listener takes the SYN (tcp_v4_rcv, TCP_TW_SYN): a TIME-WAIT record is deleted and a connection the application still holds becomes CLOSED. Condition (2) is not met: if the SYN was an old duplicate and the new connection fails before establishing, nothing returns to TIME-WAIT and the tuple is free. A SYN refused at reopen (stale, no listener, or no room at the listener) leaves the TIME-WAIT unchanged; a stale one, or one no listener takes, the TIME-WAIT answers with its challenge ACK, as Linux's timewait socket does."
+target = "https://www.rfc-editor.org/rfc/rfc9293#section-3.5"
+reason = "Imprecise RFC 793 summary retained in Section 3.5: this sentence groups SYN-SENT and SYN-RECEIVED together as returning to LISTEN on an acceptable reset, contradicting Sections 3.5.3, 3.10.7.3, and 3.10.7.4 (which specify that only passive SYN-RECEIVED entered from LISTEN returns to LISTEN, while SYN-SENT and active simultaneous-open SYN-RECEIVED abort to CLOSED). ntcp implements the exact Sections 3.5.3/3.10.7.3/3.10.7.4 rules (verified in endpoint_tests.rs and syn_sent_resets_require_ack_and_abort_outputs_once)."
 quote = '''
-However, it MAY accept a new SYN from the remote TCP endpoint to
-reopen the connection directly from TIME-WAIT state (MAY-2), if it:
+If the receiving TCP peer is in a non-synchronized state (i.e., SYN-SENT, SYN-RECEIVED), it returns to LISTEN on receiving an acceptable reset.
 '''
 
 [[exception]]
 target = "https://www.rfc-editor.org/rfc/rfc9293#section-3.5.2"
 reason = "Deliberate Linux-style deviation: the side issuing a reset does not enter TIME-WAIT. A connection that sends a terminal reset (ABORT, CLOSE with received data unread, data arriving after CLOSE, a closing listener's unaccepted children) keeps its tuple only until that reset is generated; then it is CLOSED and its tuple unmapped, and a released one is reclaimed. Linux's tcp_close and tcp_disconnect send the reset (tcp_send_active_reset) and move to TCP_CLOSE (tcp_set_state, tcp_done), which unhashes and destroys the socket with no timewait socket. A later SYN for the tuple therefore reaches the listener whatever its ISN and timestamp, and a late segment of the reset connection finds no connection: a listener resets one bearing an ACK and drops the rest (tcp_rcv_state_process in TCP_LISTEN); with no listener, anything but a reset is reset (tcp_v4_rcv, no_tcp_socket, tcp_v4_send_reset). The peer that accepted the reset keeps no TIME-WAIT either, so holding the tuple for time_wait_us protects no FIN exchange and only refuses the peer's next connection request on it."
 quote = '''
-The side of a connection issuing a reset should enter the TIME-WAIT state, as
-this generally helps to reduce the load on busy servers for reasons described
-in [70].
+The side of a connection issuing a reset should enter the TIME-WAIT state, as this generally helps to reduce the load on busy servers for reasons described in [70].
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc9293#section-3.5.2"
+reason = "Two scoped departures from the literal Section 3.5.2 Group 2 text: (1) In LISTEN (endpoint.rs:6534-6560) and SYN-SENT (connection.rs:10139-10146), any unacceptable ACK emits <SEQ=SEG.ACK><CTL=RST>, and in SYN-RECEIVED an unacceptable ACK within [SND.UNA - MAX.SND.WND, SND.UNA] emits <SEQ=SEG.ACK><CTL=RST> (connection.rs:10841-10846); however, when SEG.ACK > SND.NXT or SEG.ACK < SND.UNA - MAX.SND.WND in SYN-RECEIVED, ntcp applies the selected RFC 9293 Section 3.10.7.4 / RFC 5961 Section 5.2 (MAY-12) blind-ACK check first and discards the segment while sending an ACK (connection.rs:10762-10765, verified in passive_handshake_applies_blind_ack_check_before_state_specific_reset). (2) IP security level and compartment options (Appendix A.1) are optional legacy IP facilities outside ntcp's scope and are not implemented."
+quote = '''
+2. If the connection is in any non-synchronized state (LISTEN, SYN-SENT, SYN-RECEIVED), and the incoming segment acknowledges something not yet sent (the segment carries an unacceptable ACK), or if an incoming segment has a security level or compartment (Appendix A.1) that does not exactly match the level and compartment requested for the connection, a reset is sent.
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc9293#section-3.5.2"
+reason = "Optional legacy IP security level and compartment options (Appendix A.1; RFC 791/1122 IP security facilities) are outside ntcp's scope and not implemented by ntcp's IP or TCP layers, consistent with RFC 791/1122 scoped inventories in duvet/rfc-scopes.toml."
+quote = '''
+If an incoming segment has a security level or compartment that does not exactly match the level and compartment requested for the connection, a reset is sent and the connection goes to the CLOSED state. The reset takes its sequence number from the ACK field of the incoming segment.
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc9293#section-3.5.3"
+reason = "Deliberate RFC 5961 Section 3.2 / RFC 9293 Section 3.10.7.4 mitigation (and Linux tcp_validate_incoming / tcp_timewait_state_process behavior): rather than accepting any in-window RST as valid, ntcp requires exact SEG.SEQ == RCV.NXT to reset the connection (connection.rs:10679, time_wait.rs:122, 132). An in-window non-exact RST (RCV.NXT < SEG.SEQ < RCV.NXT + RCV.WND) does not reset the connection: it triggers a challenge ACK and is dropped in non-TIME-WAIT states (connection.rs:10688-10691), and is silently dropped in TIME-WAIT (where acceptability checks RCV.NXT only, connection.rs:10538-10540, time_wait.rs:115-126); verified in rfc5961_reset_and_syn_state_matrix_drops_text_urgent_fin_and_ack."
+quote = '''
+A reset is valid if its sequence number is in the window.
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc9293#section-3.6"
+reason = "Application-actor obligation: this clause constrains the application user that closes its send side, not the TCP stack itself. ntcp provides the simplex read-after-shutdown capability via Connection::shutdown (with HalfClosed/EOF notification) and also offers the optional half-duplex Connection::close profile (Section 3.6.1 MAY-1/SHLD-3)."
+quote = '''
+Users must keep reading connections they close for sending until the TCP implementation indicates there is no more data.
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc9293#section-3.6.1"
+reason = "Deliberate Linux-style deviation: TIME-WAIT lasts ConnectionConfig::time_wait_us, 120 s by default, which lingers 2xMSL only for an MSL of 60 s, not the 2 minutes of section 3.4.2 that CallerTimebase::max_segment_lifetime_us keeps. Any positive value the owner's timer wheel reaches (EndpointConfig::timer_wheel) may be configured, for example for benchmarks; Linux fixes 60 s (TCP_TIMEWAIT_LEN), and ntcp_native::NetworkConfig::new, which keeps Linux's TCP defaults, configures it; zero is refused because TIME-WAIT must outlive the instant it begins for the ACK of the peer's FIN to be sent. A released connection's TIME-WAIT record ends when its timer's wheel bucket expires: never before time_wait_us, late by less than one granule of the level its duration selects, under 8/(slots-1) of it (at 60 s under 2.1 s with either preset wheel; Linux's tw_timer on its own non-cascading wheel, up to 4.1 s at HZ=1000), so the linger is never shortened. RFC 6191 timestamp-based TIME-WAIT reuse is unchanged."
+quote = '''
+When a connection is closed actively, it MUST linger in the TIME-WAIT state for a time 2xMSL (Maximum Segment Lifetime) (MUST-13).
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc9293#section-3.6.1"
+reason = "Deliberate Linux-style deviation: with EndpointConfig::reuse_time_wait, which ntcp_native::NetworkConfig::new, keeping Linux's TCP defaults, enables, a SYN that passes the RFC 6191 timestamp and sequence checks reopens a TIME-WAIT tuple, and its new connection's ISN lies beyond the largest sequence number of the previous incarnation (condition (1)). The previous incarnation's TIME-WAIT ends when the new connection takes the tuple, as Linux deletes its timewait socket before its listener takes the SYN (tcp_v4_rcv, TCP_TW_SYN): a TIME-WAIT record is deleted and a connection the application still holds becomes CLOSED. Condition (2) is not met: if the SYN was an old duplicate and the new connection fails before establishing, nothing returns to TIME-WAIT and the tuple is free. A SYN refused at reopen (stale, no listener, or no room at the listener) leaves the TIME-WAIT unchanged; a stale one, or one no listener takes, the TIME-WAIT answers with its challenge ACK, as Linux's timewait socket does."
+quote = '''
+However, it MAY accept a new SYN from the remote TCP endpoint to reopen the connection directly from TIME-WAIT state (MAY-2), if it:
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc9293#section-3.6.1"
+reason = "Deliberate Linux-style deviation matching the existing MAY-2 exception in duvet/rfc9293-todos.toml: when Endpoint::reopen_time_wait replaces a TIME-WAIT record or held TIME-WAIT connection with a new passive child (matching Linux tcp_v4_rcv TCP_TW_SYN), the previous incarnation's TIME-WAIT state is removed immediately; if the SYN was an old duplicate and the new child fails before establishing (e.g., via RST), the endpoint does not return to TIME-WAIT and the tuple becomes free (verified in endpoint_time_wait_record_tests.rs:55-58 and endpoint_tests.rs:1329-1333)."
+quote = '''
+(2) returns to TIME-WAIT state if the SYN turns out to be an old duplicate.
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc9293#section-3.7.2"
+reason = "Partial implementation across the four cited RFCs: ntcp implements and separately inventories Standards Track RFC 1191 (IPv4 PMTUD), RFC 8201 (IPv6 PMTUD), and RFC 4821 (TCP PLPMTUD) in duvet/rfc{1191,8201,4821}-inventory.json (with their own scoped coverage and exceptions). Informational RFC 2923 (TCP Problems with Path MTU Discovery) is not separately inventoried in duvet/rfc-scopes.toml, and ntcp deliberately declines RFC 2923 Section 2.1's legacy automatic clear-DF black-hole workaround in favor of Standards Track RFC 4821 PLPMTUD R1 black-hole fallback to search_low while keeping DF set (with explicit owner/socket opt-out via route discovery-disable and IP_PMTUDISC_DONT)."
+quote = '''
+The mechanisms in all four of these RFCs are recommended to be included in TCP implementations.
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc9293#section-3.7.4"
+reason = "Deliberate Linux-style deviation: Nagle follows Minshall's variant (Appendix A.3, draft-minshall-nagle-01), as Linux's tcp_nagle_check and tcp_minshall_check do. A segment shorter than the MSS waits only while an earlier short new-data segment is unacknowledged: the connection keeps SND.SML, the end of the last new-data segment sent shorter than the MSS (a segmentation-offload group counts when its last segment is short, Linux's tcp_minshall_update), and holds a short segment while SND.UNA < SND.SML <= SND.NXT. Retransmissions, window probes and PMTU probes do not move SND.SML. So a short write after full segments leaves at once with data unacknowledged, which the quoted rule buffers. TCP_CORK still holds every short segment, NODELAY turns Nagle off, and urgent data, a final FIN, a completed record and an explicit flush are not held, as before."
+quote = '''
+If there is unacknowledged data (i.e., SND.NXT > SND.UNA), then the sending TCP endpoint buffers all user data (regardless of the PSH bit) until the outstanding data has been acknowledged or until the TCP endpoint can send a full-sized segment (Eff.snd.MSS bytes).
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc9293#section-3.7.5"
+reason = "Optional unimplemented extension (RFC 2675 IPv6 Jumbograms): ntcp does not attach to links with MTU > 65,575 or implement the IPv6 Jumbo Payload Option (connection.rs:323 caps IPv6 MSS at 65,515 and connection.rs:5720 caps IPv6 MTU at 65,575; duvet/rfc-scopes.toml RFC 8200 explicitly excludes jumbograms), as permitted by the following paragraph and RFC 8504. An incoming IPv6 MSS option of 65,535 is treated as the finite u16 value 65,535 (further capped by the 65,515/65,535 IPv6 payload ceiling), not infinity."
+quote = '''
+In order to support TCP over IPv6 Jumbograms, implementations need to be able to send TCP segments larger than the 64-KB limit that the MSS Option can convey. RFC 2675 [24] defines that an MSS value of 65,535 bytes is to be treated as infinity, and Path MTU Discovery [14] is used to determine the actual MSS.
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc9293#section-3.8.5"
+reason = "Legacy RFC 793 binary-mode statement superseded by RFC 1122 Section 4.2.2.4 / RFC 9293 Section 3.8.5 MUST-32 in the same section: ntcp implements MUST-32 in connection.rs::receive_text (verified by connection_tests.rs::urgent_run_larger_than_pointer_keeps_urg_set_from_first_packet), delivering a fresh asynchronous ConnectionEvents::urgent = Some(end) notification whenever RCV.UP advances even while the connection is already in urgent mode."
+quote = '''
+If the urgent pointer is updated while the user is in "urgent mode", the update will be invisible to the user.
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc9293#section-3.8.6.1"
+reason = "Explicit user-selected Linux-style empty-flight window discovery: when rwnd=0 with queued data and no stream bytes in flight, send an ACK at SND.UNA-1 with no payload. The receiver's ordinary unacceptable-sequence reply reports RCV.NXT and current window; first-probe RTO, exponential backoff, responsiveness and user-resource bounds remain. This differs from the quoted data-octet description and is recorded as a scoped probe-format policy, not claimed as literal satisfaction. Already-outstanding bytes still use the existing data-octet probe/retransmission path with true ACK bounds and ordinary loss/RTO rules. Real IPv4/IPv6/SACK/ECN peer, lost-update, shared ownership, wrap, caller-clock and deferred-acceptance tests cover the selected policy. No generic early-data-retransmission exemption is granted."
+quote = '''
+The sending TCP peer must regularly transmit at least one octet of new data (if available), or retransmit to the receiving TCP peer even if the send window is zero, in order to "probe" the window.
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc9293#section-3.9.1.1"
+reason = "Unselected optional RFC 793 abstract-API variant ('may have' / 'can be made active'): following POSIX/Linux sockets (and Section 3.9.1's API-subset allowance), ntcp implements unspecified-remote passive OPEN via Endpoint::listen(local_addr, backlog) and separate active OPEN via Endpoint::connect(local, remote); ListenerId and ConnectionId are distinct types, so fully specified passive LISTEN records and promoting LISTEN to active SYN-SENT via SEND are not implemented."
+quote = '''
+A passive OPEN may have either a fully specified remote socket to wait for a particular connection or an unspecified remote socket to wait for any call. A fully specified passive call can be made active by the subsequent execution of a SEND.
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc9293#section-3.9.1.1"
+reason = "OS/host-policy actor boundary and declined legacy IP security option: verifying user/process privileges for DSCP markings belongs to the operating system or embedding policy rather than a no_std user-space TCP library, and ntcp does not implement RFC 791/1108 IP security/compartment labels."
+quote = '''
+The TCP implementation or some component of the operating system will verify the user's authority to open a connection with the specified Diffserv field value or security/compartment.
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc9293#section-3.9.1.1"
+reason = "Declined legacy IP security/compartment facility: ntcp does not implement RFC 791/1108 IPv4 Security/Compartment options or compartment-scoped connection matching, consistent with Linux and modern Internet hosts (RFC 791/1122 inventories in duvet/rfc-scopes.toml explicitly exclude security options)."
+quote = '''
+TCP will accept incoming requests as matching only if the security/ compartment information is exactly the same as that requested in the OPEN call.
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc9293#section-3.9.1.2"
+reason = "Optional implicit-OPEN capability ('Some implementations may allow'): ntcp requires explicit connect() for ordinary TCP sends, while supporting opt-in implicit open with SYN data specifically for TCP Fast Open via Endpoint::connect_fast_open and ntcp-socket MSG_FASTOPEN / TCP_FASTOPEN_CONNECT (audited under RFC 7413)."
+quote = '''
+Some implementations may allow users to SEND first; in which case, an automatic OPEN would be done. For example, this might be one way for application data to be included in SYN segments.
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc9293#section-3.9.1.2"
+reason = "OS-actor process isolation boundary: ntcp is a user-space transport library enforcing generation-checked ConnectionId handles within one Endpoint, while OS-level inter-process authorization/credential checks belong to the operating system or embedding runtime."
+quote = '''
+If the calling process is not authorized to use this connection, an error is returned.
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc9293#section-3.9.1.2"
+reason = "Application-actor responsibility: deciding when application protocol framing requires forcing delivery belongs to the calling application; ntcp provides both automatic-PUSH Endpoint::write and explicit Endpoint::write_with_push(id, bytes, true) for applications to force delivery."
+quote = '''
+An application program is logically required to set the PUSH flag in a SEND call whenever it needs to force delivery of the data to avoid a communication deadlock.
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc9293#section-3.9.1.3"
+reason = "Unselected optional RFC 793 per-RECEIVE-buffer blocking/PUSH-flag model (MAY-17 explicitly makes passing PUSH on RECEIVE optional): like POSIX/Linux sockets, ntcp's nonblocking Endpoint::read and ntcp-socket recv() immediately return whatever contiguous bytes are available up to out.len() without blocking until a buffer fills or tagging individual read returns with a PUSH flag; received PSH is surfaced asynchronously via ConnectionEvents::pushed."
+quote = '''
+If enough data arrive to fill the buffer before a PUSH is seen, the PUSH flag will not be set in the response to the RECEIVE. The buffer will be filled with as much data as it can hold. If a PUSH is seen before the buffer is filled, the buffer will be returned partially filled and PUSH indicated.
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc9293#section-3.9.1.5"
+reason = "Explicitly optional, implementation-dependent command ('could be excluded without adverse effect'): rather than a single monolithic RFC 793 STATUS block, ntcp provides modular TCB inspection methods on Endpoint (tuple, state, transport_info/TransportInfo, readable_bytes, urgent_remaining, hop_limit, received_dscp, application_timeout) and POSIX TCP_INFO/IP_TOS/IPV6_TCLASS in ntcp-socket, omitting declined security/compartment."
+quote = '''
+This command returns a data block containing the following information: local socket, remote socket, local connection name, receive window, send window, connection state, number of buffers awaiting acknowledgment, number of buffers pending receipt, urgent state, Diffserv field value, security/compartment, and transmission timeout. Depending on the state of the connection, or on the implementation itself, some of this information may not be available or meaningful.
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc9293#section-3.9.1.5"
+reason = "OS-actor inter-process authorization boundary outside ntcp's single-process user-space library scope; within Endpoint, generation-checked ConnectionId handles reject invalid/stale status queries with EndpointError::InvalidHandle (e.g., endpoint_tests.rs:102, 885, 1508)."
+quote = '''
+If the calling process is not authorized to use this connection, an error is returned. This prevents unauthorized processes from gaining information about a connection.
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc9293#section-3.9.2.2"
+reason = "Deliberate RFC 1191 / Section 3.7.2 PMTUD departure for code 4: Feedback::ipv4_network_error classifies IPv4 Destination Unreachable codes 2 (Protocol Unreachable) and 3 (Port Unreachable) as HardUnreachable (aborting the connection per SHLD-26, tested in ntcp-icmp/tests/codec.rs and runtime_icmp_tests.rs), whereas code 4 (Fragmentation Needed and DF Set) is classified as FeedbackKind::PacketTooBig (ipv4_network_error() returns None) so Host::dispatch_icmp lowers PMTU and retransmits under RFC 1191 rather than aborting the connection as a hard error."
+quote = '''
+For ICMP these include Destination Unreachable -- codes 2-4.
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc9293#section-3.10.1"
+reason = "Actor-external OS per-user privilege policy and unimplemented IP/TCP MLS security/compartment labels (RFC 9293 Appendix A.1.2). ntcp validates the 6-bit DSCP wire range (<= 63) in set_dscp/set_listener_dscp/ManagedOpenOptions (rejecting >63 with InvalidArgument), but as a single-process userspace TCP library it has no OS user-privilege database or MLS security compartments."
+quote = '''
+Verify the security and Diffserv value requested are allowed for this user, if not, return "error: Diffserv value not allowed" or "error: security/ compartment not allowed".
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc9293#section-3.10.1"
+reason = "Actor-external OS multi-process socket-ownership enforcement; ntcp is a single-process userspace library and instead exposes host-supplied AddressPolicy admission callbacks for local/remote IP authorization."
+quote = '''
+If the caller does not have access to the local socket specified, return "error: connection illegal for this process".
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc9293#section-3.10.1"
+reason = "Deliberate POSIX/Linux socket-architecture deviation: ntcp separates passive ListenerId and active/accepted ConnectionId into distinct typed handles rather than converting a listening TCB in-place into an active SYN-SENT connection (and ntcp-socket rejects connect() on a listening socket)."
+quote = '''
+If the OPEN call is active and the remote socket is specified, then change the connection from passive to active, select an ISS. Send a SYN segment, set SND.UNA to ISS, SND.NXT to ISS+1. Enter SYN-SENT state. Data associated with SEND may be sent with SYN segment or queued for transmission after entering ESTABLISHED state. The urgent bit if requested in the command must be sent with the data segments sent as a result of this command. If there is no room to queue the request, respond with "error: insufficient resources". If the remote socket was not specified, then return "error: remote socket unspecified".
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc9293#section-3.10.2"
+reason = "Actor-external OS multi-process connection authorization; ntcp is a single-process userspace TCP library."
+quote = '''
+If the user does not have access to such a connection, then return "error: connection illegal for this process".
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc9293#section-3.10.2"
+reason = "Deliberate POSIX/Linux socket-architecture deviation: passive ListenerId handles are distinct from stream ConnectionId handles and cannot be converted in-place into active SYN-SENT connections via SEND."
+quote = '''
+If the remote socket is specified, then change the connection from passive to active, select an ISS. Send a SYN segment, set SND.UNA to ISS, SND.NXT to ISS+1. Enter SYN-SENT state. Data associated with SEND may be sent with SYN segment or queued for transmission after entering ESTABLISHED state. The urgent bit if requested in the command must be sent with the data segments sent as a result of this command. If there is no room to queue the request, respond with "error: insufficient resources". If the remote socket was not specified, then return "error: remote socket unspecified".
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc9293#section-3.10.3"
+reason = "Actor-external OS multi-process connection authorization; ntcp is a single-process userspace TCP library."
+quote = '''
+If the user does not have access to such a connection, return "error: connection illegal for this process".
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc9293#section-3.10.4"
+reason = "Actor-external OS multi-process connection authorization; ntcp is a single-process userspace TCP library."
+quote = '''
+If the user does not have access to such a connection, return "error: connection illegal for this process".
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc9293#section-3.10.4"
+reason = "Deliberate transactional output-commit deviation: Connection::shutdown() sets self.shutdown = true (immediately forbidding subsequent writes) but intentionally keeps State::Established until the FIN segment is actually encoded and committed to output (connection.rs::L18439), allowing rollback on output-buffer failure and preventing a premature transition to CLOSING before any local FIN has been transmitted if a peer FIN arrives while preceding queued sends are still draining."
+quote = '''
+In any case, enter FIN-WAIT-1 state.
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc9293#section-3.10.4"
+reason = "Unselected alternative: RFC 9293 explicitly permits the idempotent 'ok' response in the immediately following sentence (which ntcp implements and verifies, never emitting a second FIN)."
+quote = '''
+Strictly speaking, this is an error and should receive an "error: connection closing" response.
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc9293#section-3.10.4"
+reason = "Deliberate idempotent-shutdown / Linux compatibility deviation: Connection::shutdown() returns Ok(()) idempotently across CLOSING, LAST-ACK, and TIME-WAIT without emitting a second FIN; Connection::close() returns Ok(()) in CLOSING/LAST-ACK and Err(InvalidState) in TIME-WAIT; ntcp-socket Op::Shutdown returns ENOTCONN in TIME-WAIT/CLOSED matching Linux inet_shutdown."
+quote = '''
+Respond with "error: connection closing".
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc9293#section-3.10.5"
+reason = "Actor-external OS multi-process connection authorization; ntcp is a single-process userspace TCP library."
+quote = '''
+If the user should not have access to such a connection, return "error: connection illegal for this process".
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc9293#section-3.10.6"
+reason = "Actor-external OS multi-process connection authorization; ntcp is a single-process userspace TCP library."
+quote = '''
+If the user should not have access to such a connection, return "error: connection illegal for this process".
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc9293#section-3.10.6"
+reason = "Optional implementation-dependent STATUS command per RFC 9293 Section 3.9.1.5 ('could be excluded without adverse effect'); ntcp declines exposing unsafe raw TCB pointers and instead provides safe typed state/telemetry inspection via Endpoint::state(ConnectionId), Endpoint::transport_info(ConnectionId), separate ListenerId handles, and ntcp-socket TCP_INFO (tcpi_state)."
+quote = '''
+Return "state = LISTEN" and the TCB pointer.
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc9293#section-3.10.6"
+reason = "Optional implementation-dependent STATUS command per RFC 9293 Section 3.9.1.5 ('could be excluded without adverse effect'); ntcp declines exposing unsafe raw TCB pointers and instead provides safe typed state/telemetry inspection via Endpoint::state(ConnectionId), Endpoint::transport_info(ConnectionId), separate ListenerId handles, and ntcp-socket TCP_INFO (tcpi_state)."
+quote = '''
+Return "state = SYN-SENT" and the TCB pointer.
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc9293#section-3.10.6"
+reason = "Optional implementation-dependent STATUS command per RFC 9293 Section 3.9.1.5 ('could be excluded without adverse effect'); ntcp declines exposing unsafe raw TCB pointers and instead provides safe typed state/telemetry inspection via Endpoint::state(ConnectionId), Endpoint::transport_info(ConnectionId), separate ListenerId handles, and ntcp-socket TCP_INFO (tcpi_state)."
+quote = '''
+Return "state = SYN-RECEIVED" and the TCB pointer.
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc9293#section-3.10.6"
+reason = "Optional implementation-dependent STATUS command per RFC 9293 Section 3.9.1.5 ('could be excluded without adverse effect'); ntcp declines exposing unsafe raw TCB pointers and instead provides safe typed state/telemetry inspection via Endpoint::state(ConnectionId), Endpoint::transport_info(ConnectionId), separate ListenerId handles, and ntcp-socket TCP_INFO (tcpi_state)."
+quote = '''
+Return "state = ESTABLISHED" and the TCB pointer.
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc9293#section-3.10.6"
+reason = "Optional implementation-dependent STATUS command per RFC 9293 Section 3.9.1.5 ('could be excluded without adverse effect'); ntcp declines exposing unsafe raw TCB pointers and instead provides safe typed state/telemetry inspection via Endpoint::state(ConnectionId), Endpoint::transport_info(ConnectionId), separate ListenerId handles, and ntcp-socket TCP_INFO (tcpi_state)."
+quote = '''
+Return "state = FIN-WAIT-1" and the TCB pointer.
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc9293#section-3.10.6"
+reason = "Optional implementation-dependent STATUS command per RFC 9293 Section 3.9.1.5 ('could be excluded without adverse effect'); ntcp declines exposing unsafe raw TCB pointers and instead provides safe typed state/telemetry inspection via Endpoint::state(ConnectionId), Endpoint::transport_info(ConnectionId), separate ListenerId handles, and ntcp-socket TCP_INFO (tcpi_state)."
+quote = '''
+Return "state = FIN-WAIT-2" and the TCB pointer.
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc9293#section-3.10.6"
+reason = "Optional implementation-dependent STATUS command per RFC 9293 Section 3.9.1.5 ('could be excluded without adverse effect'); ntcp declines exposing unsafe raw TCB pointers and instead provides safe typed state/telemetry inspection via Endpoint::state(ConnectionId), Endpoint::transport_info(ConnectionId), separate ListenerId handles, and ntcp-socket TCP_INFO (tcpi_state)."
+quote = '''
+Return "state = CLOSE-WAIT" and the TCB pointer.
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc9293#section-3.10.6"
+reason = "Optional implementation-dependent STATUS command per RFC 9293 Section 3.9.1.5 ('could be excluded without adverse effect'); ntcp declines exposing unsafe raw TCB pointers and instead provides safe typed state/telemetry inspection via Endpoint::state(ConnectionId), Endpoint::transport_info(ConnectionId), separate ListenerId handles, and ntcp-socket TCP_INFO (tcpi_state)."
+quote = '''
+Return "state = CLOSING" and the TCB pointer.
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc9293#section-3.10.6"
+reason = "Optional implementation-dependent STATUS command per RFC 9293 Section 3.9.1.5 ('could be excluded without adverse effect'); ntcp declines exposing unsafe raw TCB pointers and instead provides safe typed state/telemetry inspection via Endpoint::state(ConnectionId), Endpoint::transport_info(ConnectionId), separate ListenerId handles, and ntcp-socket TCP_INFO (tcpi_state)."
+quote = '''
+Return "state = LAST-ACK" and the TCB pointer.
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc9293#section-3.10.6"
+reason = "Optional implementation-dependent STATUS command per RFC 9293 Section 3.9.1.5 ('could be excluded without adverse effect'); ntcp declines exposing unsafe raw TCB pointers and instead provides safe typed state/telemetry inspection via Endpoint::state(ConnectionId), Endpoint::transport_info(ConnectionId), separate ListenerId handles, and ntcp-socket TCP_INFO (tcpi_state)."
+quote = '''
+Return "state = TIME-WAIT" and the TCB pointer.
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc9293#section-3.10.7.2"
+reason = "Unimplemented IP/TCP MLS security/compartment labels (RFC 9293 Appendix A.1.2); ntcp does not maintain MLS security/compartment attributes in TCBs or IP options."
+quote = '''
+If the SYN bit is set, check the security. If the security/ compartment on the incoming segment does not exactly match the security/compartment in the TCB, then send a reset and return. <SEQ=0><ACK=SEG.SEQ+SEG.LEN><CTL=RST,ACK>
 '''
 
 [[exception]]
 target = "https://www.rfc-editor.org/rfc/rfc9293#section-3.10.7.2"
 reason = "Deliberate Linux-style deviation (tcp_conn_request): a listener bounds its SYN queue, its half-open children, and its accept queue, its established children not yet accepted, each by the listen backlog, Linux's sk_max_ack_backlog: either is full once it holds more than the backlog (inet_csk_reqsk_queue_is_full, sk_acceptq_is_full). When stateless SYN cookies are disabled (EndpointConfig::syn_cookies = SynCookies::Off, Linux tcp_syncookies=0) or a stateful half-open entry is required (such as an IPv4 LSRR/SSRR source-routed SYN), a SYN finding the SYN queue full is dropped without a SYN-ACK and counted in listen_drops (TCPReqQFullDrop, ListenDrops); with SynCookies::Overflow (Linux's default tcp_syncookies=1, configured by ntcp_native::NetworkConfig::new) or SynCookies::Always (tcp_syncookies=2), a fresh non-source-routed SYN is answered with a stateless cookie SYN-ACK instead unless the accept queue is full. A SYN reopening a TIME-WAIT skips the SYN queue bound, as Linux's tcp_tw_isn does. A SYN finding the accept queue full is dropped and counted in listen_overflows and listen_drops (ListenOverflows, ListenDrops). The peer retransmits its SYN. Linux's further no-cookie bound, the last quarter of tcp_max_syn_backlog kept for peers with cached metrics (tcp_peer_is_proven), is not implemented: ntcp keeps no such per-destination proof."
 quote = '''
-ISS
-should be selected and a SYN segment sent of the form:
+ISS should be selected and a SYN segment sent of the form:
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc9293#section-3.10.7.3"
+reason = "Verified RFC 9293 erratum 8167 (2025-03-19) removes this entire bullet: RFC 5961 adds no RST handling rules in SYN-SENT. Preserve ACK-based validation per RFC 5961 section 3.2 and RFC 9293 section 3.5.3. https://www.rfc-editor.org/errata/eid8167"
+quote = '''
+A TCP implementation that supports the mitigation described in RFC 5961 SHOULD first check that the sequence number exactly matches RCV.NXT prior to executing the action in the next paragraph.
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc9293#section-3.10.7.3"
+reason = "Unimplemented IP/TCP MLS security/compartment labels (RFC 9293 Appendix A.1.2); ntcp does not store or compare MLS security/compartment labels."
+quote = '''
+If the security/compartment in the segment does not exactly match the security/compartment in the TCB, send a reset: o If there is an ACK, <SEQ=SEG.ACK><CTL=RST> o Otherwise, <SEQ=0><ACK=SEG.SEQ+SEG.LEN><CTL=RST,ACK> - If a reset was sent, discard the segment and return.
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc9293#section-3.10.7.4"
+reason = "Unimplemented IP/TCP MLS security/compartment labels (RFC 9293 Appendix A.1.2); ntcp does not store or compare MLS security/compartment labels."
+quote = '''
+If the security/compartment in the segment does not exactly match the security/compartment in the TCB, then send a reset and return.
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc9293#section-3.10.7.4"
+reason = "Unimplemented IP/TCP MLS security/compartment labels (RFC 9293 Appendix A.1.2); ntcp does not store or compare MLS security/compartment labels."
+quote = '''
+If the security/compartment in the segment does not exactly match the security/compartment in the TCB, then send a reset; any outstanding RECEIVEs and SEND should receive "reset" responses. All segment queues should be flushed. Users should also receive an unsolicited general "connection reset" signal. Enter the CLOSED state, delete the TCB, and return.
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc9293#section-3.10.7.4"
+reason = "Unselected legacy non-RFC-5961 fallback: ntcp implements the selected RFC 5961 synchronized-SYN challenge-ACK mitigation instead of terminating on in-window SYN."
+quote = '''
+For implementations that do not follow RFC 5961, the original behavior described in RFC 793 follows in this paragraph. If the SYN is in the window it is an error: send a reset, any outstanding RECEIVEs and SEND should receive "reset" responses, all segment queues should be flushed, the user should also receive an unsolicited general "connection reset" signal, enter the CLOSED state, delete the TCB, and return.
 '''
 
 [[exception]]
 target = "https://www.rfc-editor.org/rfc/rfc9293#section-3.10.7.4"
 reason = "Deliberate Linux-style deviation (tcp_check_req, tcp_v4_syn_recv_sock, tcp_abort_on_overflow=0): an unaccepted passive child whose listener's accept queue is full (it holds more than the listen backlog) does not enter ESTABLISHED on the ACK of its SYN. After the ordinary sequence, PAWS, RST, SYN and ACK-range checks, the segment is dropped whole, its timestamp and data untaken, and counted in listen_overflows and listen_drops (ListenOverflows, ListenDrops); the child stays in SYN-RECEIVED, retransmits its SYN-ACK on its timer within its handshake retransmission limit, and enters ESTABLISHED on the peer's next acceptable ACK once accept() has made room in the queue. A Fast Open child admitted early joins the accept queue at its SYN and is unaffected."
 quote = '''
-If SND.UNA < SEG.ACK =< SND.NXT, then enter ESTABLISHED
-state and continue processing with the variables below
-set to:
+If SND.UNA < SEG.ACK =< SND.NXT, then enter ESTABLISHED state and continue processing with the variables below set to:
 '''

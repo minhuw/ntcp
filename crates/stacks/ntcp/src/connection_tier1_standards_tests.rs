@@ -1430,7 +1430,6 @@ fn ghost_acks_early_connection_zero_window_wraparound_and_rate_limit() {
     }
 }
 
-#[test]
 //= https://www.rfc-editor.org/rfc/rfc8961#section-4
 //= type=test
 //# In the absence of any knowledge about the latency of a
@@ -1490,6 +1489,20 @@ fn ghost_acks_early_connection_zero_window_wraparound_and_rate_limit() {
 //= type=test
 //# The maximum RTO MUST
 //# NOT be less than 60 seconds (as specified in [RFC6298]).
+
+//= https://www.rfc-editor.org/rfc/rfc9293#section-3.8.1
+//= type=test
+//# Because of the variability of the networks that compose an
+//# internetwork system and the wide range of uses of TCP connections,
+//# the retransmission timeout (RTO) must be dynamically determined.
+
+//= https://www.rfc-editor.org/rfc/rfc9293#section-3.8.2
+//= type=test
+//# RFC 6298 describes exponential backoff of RTO
+//# values, including keeping the backed-off value until a subsequent
+//# segment with new data has been sent and acknowledged without
+//# retransmission.
+#[test]
 fn rfc8961_all_seven_section4_invariants() {
     // Invariant 1 & 4(c): Initial RTO >= 1s before any path latency knowledge, even when
     // rto_min_us < 1s; non-data SYN/SYN-ACK exchange MAY populate the first FT sample.

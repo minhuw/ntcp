@@ -42,6 +42,9 @@ pub(crate) const PAWS_RECENT_EXPIRY_US: u64 = 2_147_000_000;
 pub(crate) const PEER_TS_RECENT_IDLE_US: u64 = 24 * 86_400 * 1_000_000;
 
 const ACK_TIMEOUT_FLOOR_US: u64 = 40_000;
+//= https://www.rfc-editor.org/rfc/rfc9293#section-3.8.6.2.1
+//# The override
+//# timeout should be in the range 0.1 - 1.0 seconds.
 const SWS_OVERRIDE_US: u64 = 500_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -440,6 +443,12 @@ impl Default for ConnectionConfig {
             //= https://www.rfc-editor.org/rfc/rfc9293#section-3.8.3
             //= reason=Default R2; applications may override the per-connection timeout.
             //# The value of R2 SHOULD correspond to at least 100 seconds (SHLD-11).
+
+            //= https://www.rfc-editor.org/rfc/rfc9293#section-3.9.1.1
+            //# The timeout, if present, permits the caller to set up a timeout for
+            //# all data submitted to TCP.  If data is not successfully delivered to
+            //# the destination within the timeout period, the TCP endpoint will
+            //# abort the connection.  The present global default is five minutes.
             user_timeout_us: 300_000_000,
             time_wait_us: 120_000_000,
             //= https://www.rfc-editor.org/rfc/rfc9293#section-3.8.4
@@ -728,6 +737,7 @@ struct OutputPlan {
     startup_room: u32,
     reset: Option<(Seq, bool)>,
     challenge: bool,
+    empty_ack: bool,
     syn: bool,
     retransmit: bool,
     probe: bool,
@@ -766,7 +776,7 @@ impl Default for OutputPlan {
     fn default() -> Self {
         Self {
             segmentation: None, keepalive_garbage: false, idle_before_send: false, startup_room: 0,
-            reset: None, challenge: false, syn: false, retransmit: false, probe: false,
+            reset: None, challenge: false, empty_ack: false, syn: false, retransmit: false, probe: false,
             urgent_probe: false, tlp: false, keepalive: false, tick: 0,
             options: wire::Options::default(), option_len: 0, sack_offer: false, timestamp: None,
             response_syn: false, fast_open_option: None, sack_option_len: 0,
@@ -1546,6 +1556,7 @@ pub(crate) struct Connection {
     probe_pending: bool,
     keepalive_pending: bool,
     tlp_pending: bool,
+    empty_ack_pending: bool,
     ack_pending: bool,
     ack_engine_initialized: bool,
     ack_interactive: bool,
@@ -1576,6 +1587,7 @@ pub(crate) struct Connection {
     timestamp_granularity: TimestampGranularity,
     pub(crate) has_tx_timestamps: bool,
     pub(crate) has_rx_timestamps: bool,
+    has_rcv_up: bool,
     has_syn_data: bool,
     iw_open: bool,
     cold_tx_dirty: bool,
@@ -1592,7 +1604,6 @@ pub(crate) struct Connection {
     syn_timed_out: bool,
     sack_omit: bool,
     no_iss_check: bool,
-    ack_challenge_pending: bool,
     rare_timers: core::cell::Cell<bool>,
     receive_mss_offer: u16,
     consecutive_timeouts: u32,
@@ -1840,13 +1851,15 @@ impl Connection {
                 })
             })
             .transpose()?;
-        let mss = config
-            .mss
-            .min(config.user_mss.unwrap_or(u16::MAX))
-            .min(send_ip_payload_limit - 20) as usize;
-        let mss = mss
-            .saturating_sub(usize::from(ip_header_len).saturating_sub(if tuple.local.is_ipv4() { 20 } else { 40 }))
+        let ipv4 = tuple.local.is_ipv4();
+        let ip_opts = usize::from(ip_header_len).saturating_sub(if ipv4 { 20 } else { 40 });
+        let payload_cap = usize::from(send_ip_payload_limit)
+            .saturating_sub(20 + if ipv4 { 0 } else { ip_opts })
             .max(1);
+        let mss = usize::from(config.mss.min(config.user_mss.unwrap_or(u16::MAX)))
+            .saturating_sub(ip_opts)
+            .max(1)
+            .min(payload_cap);
         let mss = pmtud.as_ref().map_or(mss, |p| {
             mss.min(
                 p.info
@@ -1990,7 +2003,7 @@ impl Connection {
             send_memory_waiting: false, send_tuned, send_expand_pending: false, receive_tuned,
             memory_pressure: false, receive_memory_low: true, syn_pending: true,
             challenge_ack_pending: false, retx_pending: false, probe_pending: false,
-            keepalive_pending: false, tlp_pending: false, ack_pending: false,
+            keepalive_pending: false, tlp_pending: false, empty_ack_pending: false, ack_pending: false,
             ack_engine_initialized: false, ack_interactive: false, ack_nomem: false,
             limited_pending: false, ecn_sent_setup: false, ecn_sent_plain: false,
             ecn_peer_setup: false, ecn_peer_plain: false, ecn_echo: false,
@@ -1998,14 +2011,13 @@ impl Connection {
             local_refusals: false, tlp_fresh_rtt: false, karn_pending: false,
             timestamp_ambiguous: false, sws_override: false, cork: false, more: false,
             nagle, adaptive_ack, delayed_ack_disabled, timestamp_granularity,
-            has_tx_timestamps: false, has_rx_timestamps: false, has_syn_data: false,
+            has_tx_timestamps: false, has_rx_timestamps: false, has_rcv_up: false, has_syn_data: false,
             iw_open: initial_window == InitialWindow::Iw10, cold_tx_dirty: false,
             has_retransmit_burst: false, has_shrink_unanswered: false, has_receive_events: false,
             has_pmtud, has_keepalive, has_managed_path, has_local_resource: false,
             has_prior_retrans: false,
             ptb_active: false, initial_pacing_open: true, syn_timed_out: false, sack_omit: false,
             no_iss_check: false,
-            ack_challenge_pending: false,
             rare_timers, receive_mss_offer, consecutive_timeouts: 0, resource_probes: 0,
             limited_sent: 0, application_progress_at: now, rcvq_time: now, persist_interval: 0,
             sws_deadline: None, cork_deadline: None, keepalive_deadline: None,
@@ -2036,6 +2048,11 @@ impl Connection {
     //= reason=Receive MSS offer is bounded by actual receive IP payload capability minus the 20-octet TCP header (MMS_R - 20) and any tighter user/advertised cap.
     //# The MSS value to be sent in an MSS Option must be less than or equal to:
     //# MMS_R - 20
+
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.2
+    //# If this option is present, then it communicates the maximum receive
+    //# segment size at the TCP endpoint that sends this segment.  This
+    //# value is limited by the IP reassembly limit.
     fn compute_receive_mss_offer(
         config: &ConnectionConfig,
         config_mss: u16,
@@ -2296,13 +2313,7 @@ impl Connection {
         // Effective send MSS and initial congestion window.
         let peer_mss = cookie.peer_mss.max(1);
         connection.cold.peer_mss = peer_mss;
-        let ts_bytes = if connection.timestamps { 12 } else { 0 };
-        connection.mss = peer_mss
-            .min(connection.cold.config_mss)
-            .min(connection.cold.user_mss.unwrap_or(u16::MAX))
-            .saturating_sub(ts_bytes)
-            .max(1)
-            .min(connection.send_ip_payload_limit - 20 - ts_bytes) as usize;
+        connection.mss = connection.effective_non_pmtud_mss();
         connection.refresh_send_space();
         connection.refresh_path_mss();
         connection
@@ -3132,6 +3143,11 @@ impl Connection {
         })
     }
 
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.4.2
+    //# Note that if a TCP endpoint is reinitialized in
+    //# some sense, yet retains its memory of sequence numbers in use, then
+    //# it need not wait at all; it must only be sure to use sequence numbers
+    //# larger than those recently used.
     pub(crate) fn reuse_iss(&self, candidate: u32) -> u32 {
         crate::time_wait::reincarnation_iss(self.snd_nxt, candidate)
     }
@@ -3145,6 +3161,8 @@ impl Connection {
         self.cold.pacer = Pacer::default();
         self.cold.time_wait_deadline = None;
         self.ack_pending = false;
+        self.challenge_ack_pending = false;
+        self.empty_ack_pending = false;
     }
 
     #[cfg(test)]
@@ -3974,6 +3992,26 @@ impl Connection {
     //# The TCP implementation MUST (MUST-33) provide a way for the application to learn
     //# how much urgent data remains to be read from the connection, or at least to
     //# determine whether more urgent data remains to be read [19].
+
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.10.3
+    //# If RCV.UP is in advance of the data currently being passed to the
+    //# user, notify the user of the presence of urgent data.
+
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.8.5
+    //# Whenever this point is in advance of
+    //# the receive sequence number (RCV.NXT) at the receiving TCP endpoint,
+    //# then the TCP implementation must tell the user to go into "urgent
+    //# mode"; when the receive sequence number catches up to the urgent
+    //# pointer, the TCP implementation must tell user to go into "normal
+    //# mode".
+
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.9.1.3
+    //# If there is urgent data, the user will have been informed as soon as
+    //# it arrived via a TCP-to-user signal.  The receiving user should thus
+    //# be in "urgent mode".  If the URGENT flag is on, additional urgent
+    //# data remains.  If the URGENT flag is off, this call to RECEIVE has
+    //# returned all the urgent data, and the user may now leave "urgent
+    //# mode".
     pub(crate) fn urgent_remaining(&self) -> u64 {
         if self.handshake_pending() && !self.cold.fast_open_early
             || self.state == State::Closed && self.reason != Some(CloseReason::Normal)
@@ -4017,7 +4055,8 @@ impl Connection {
             return Err(Error::InvalidState);
         }
         Ok(if self.terminal_readable_bytes() != 0 {
-            self.receive.peek(out)
+            let limit = self.urgent_read_limit(out.len());
+            self.receive.peek(&mut out[..limit])
         } else {
             0
         })
@@ -4028,12 +4067,16 @@ impl Connection {
             return Err(Error::InvalidState);
         }
         let count = if self.terminal_readable_bytes() != 0 {
-            self.receive.read(out)
+            let limit = self.urgent_read_limit(out.len());
+            self.receive.read(&mut out[..limit])
         } else {
             0
         };
         self.receive_used -= count;
         self.received_read = self.received_read.saturating_add(count as u64);
+        if self.has_rcv_up {
+            self.refresh_has_rcv_up();
+        }
         if self.has_rx_timestamps {
             self.cold.rx_timestamps.consumed(self.received_read);
         }
@@ -4048,13 +4091,20 @@ impl Connection {
             return Err(Error::InvalidState);
         }
         let (frames, count) = if self.terminal_readable_bytes() != 0 {
-            let (frames, count, _storage) = self.receive.read_frames_with_storage(out);
+            let (frames, count, _storage) = if self.has_rcv_up {
+                self.read_frames_with_urgent_limit(out)
+            } else {
+                self.receive.read_frames_with_storage(out)
+            };
             (frames, count)
         } else {
             (0, 0)
         };
         self.receive_used -= count;
         self.received_read = self.received_read.saturating_add(count as u64);
+        if self.has_rcv_up {
+            self.refresh_has_rcv_up();
+        }
         if self.has_rx_timestamps {
             self.cold.rx_timestamps.consumed(self.received_read);
         }
@@ -4099,6 +4149,10 @@ impl Connection {
     //= https://www.rfc-editor.org/rfc/rfc9293#section-3.8.3
     //# (d) An application MUST (MUST-21) be able to set the value for R2 for a
     //# particular connection.
+
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.9.1.2
+    //# If a timeout is specified, the current user timeout for this
+    //# connection is changed to the new one.
     pub(crate) fn set_user_timeout(&mut self, timeout_us: u64) -> Result<(), Error> {
         if timeout_us == 0 {
             return Err(Error::InvalidArgument);
@@ -4312,15 +4366,8 @@ impl Connection {
 
     fn refresh_path_mss_with(&mut self, repair: bool) {
         let Some(link) = self.cold.pmtud.as_ref().map(|p| p.info.first_hop_mtu) else {
-            if self.cold.managed_path.is_some() {
-                let base = if self.cold.tuple.local.is_ipv4() { 20 } else { 40 };
-                let options = usize::from(self.ip_header_len - base) + if self.timestamps { 12 } else { 0 };
-                let effective = usize::from(self.cold.peer_mss.min(self.cold.send_mss_limit)
-                    .min(self.cold.user_mss.unwrap_or(u16::MAX)))
-                    .min(usize::from(self.cold.config_mss)).saturating_sub(options).max(1)
-                    .min(self.path_payload_limit().saturating_sub(20 + if self.timestamps { 12 } else { 0 }).max(1));
-                self.update_path_mss(effective, repair);
-            }
+            let effective = self.effective_non_pmtud_mss();
+            self.update_path_mss(effective, repair);
             return;
         };
         let bound = self.path_bound(link);
@@ -4355,6 +4402,48 @@ impl Connection {
             repair,
         );
         self.resolve_probe_response();
+    }
+
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.7.1
+    //# Eff.snd.MSS = min(SendMSS+20, MMS_S) - TCPhdrsize - IPoptionsize
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.7.1
+    //# * IPoptionsize is the size of any IPv4 options or IPv6 extension headers
+    //# associated with a TCP connection. Note that some options or extension headers
+    //# might not be included on all packets, but that for each segment sent, the
+    //# sender should adjust the data length accordingly, within the Eff.snd.MSS.
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.7.1
+    //# By ignoring both IP and TCP Options when calculating the value for the MSS
+    //# Option, if there are any IP or TCP Options to be sent in a packet, then the
+    //# sender must decrease the size of the TCP data accordingly.
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.7.1
+    //# When TCP is used in a situation where either the IP or TCP headers are not
+    //# fixed, the sender must reduce the amount of TCP data in any given packet by
+    //# the number of octets used by the IP and TCP options.
+    fn effective_non_pmtud_mss(&self) -> usize {
+        let ipv4 = self.cold.tuple.local.is_ipv4();
+        let base = if ipv4 { 20 } else { 40 };
+        let ip_opts = usize::from(self.ip_header_len.saturating_sub(base));
+        let ts_opts = if self.timestamps { 12 } else { 0 };
+        let options = ip_opts + ts_opts;
+        let payload_cap = if self.cold.managed_path.is_some() {
+            self.path_payload_limit()
+                .saturating_sub(20 + ts_opts)
+                .max(1)
+        } else {
+            usize::from(self.send_ip_payload_limit)
+                .saturating_sub(20 + ts_opts + if ipv4 { 0 } else { ip_opts })
+                .max(1)
+        };
+        usize::from(
+            self.cold
+                .peer_mss
+                .min(self.cold.send_mss_limit)
+                .min(self.cold.user_mss.unwrap_or(u16::MAX)),
+        )
+        .min(usize::from(self.cold.config_mss))
+        .saturating_sub(options)
+        .max(1)
+        .min(payload_cap)
     }
 
     pub(crate) fn reserved_pacing_deadline(&self, now: Instant, d: &Departure) -> Option<Instant> {
@@ -6044,28 +6133,7 @@ impl Connection {
                 self.cold.receive_capability,
             );
         }
-        if self.cold.pmtud.is_some() || self.cold.managed_path.is_some() {
-            self.refresh_path_mss();
-        } else {
-            let ipv4 = self.cold.tuple.local.is_ipv4();
-            let base = if ipv4 { 20 } else { 40 };
-            let ip_opts = usize::from(self.ip_header_len.saturating_sub(base));
-            let ts_opts = if self.timestamps { 12 } else { 0 };
-            let options = ip_opts + ts_opts;
-            let payload_cap = usize::from(self.send_ip_payload_limit)
-                .saturating_sub(20 + ts_opts + if ipv4 { 0 } else { ip_opts })
-                .max(1);
-            let effective = usize::from(
-                self.cold.peer_mss
-                    .min(self.cold.send_mss_limit)
-                    .min(mss.unwrap_or(u16::MAX)),
-            )
-            .min(usize::from(self.cold.config_mss))
-            .saturating_sub(options)
-            .max(1)
-            .min(payload_cap);
-            self.set_path_mss(effective);
-        }
+        self.refresh_path_mss();
         Ok(())
     }
 
@@ -6078,20 +6146,21 @@ impl Connection {
             self.refresh_path_mss();
             return Ok(());
         }
-        let effective = mss
-            .saturating_sub(if self.timestamps { 12 } else { 0 })
-            .max(1);
-        if mss == 0 || effective as usize > self.mss {
+        let base = if self.cold.tuple.local.is_ipv4() { 20 } else { 40 };
+        let options = usize::from(self.ip_header_len.saturating_sub(base))
+            + if self.timestamps { 12 } else { 0 };
+        let effective = usize::from(mss).saturating_sub(options).max(1);
+        if mss == 0 || effective > self.mss {
             return Err(Error::InvalidArgument);
         }
-        if effective as usize == self.mss {
+        if effective == self.mss {
             return Ok(());
         }
         self.cold.config_mss = self.cold.config_mss.min(mss);
         self.cold.receive_capability = self.cold.receive_capability.map(|c| c.min(mss));
         self.receive_mss_offer = self.receive_mss_offer.min(mss);
         self.cold.send_mss_limit = self.cold.send_mss_limit.min(mss);
-        self.set_path_mss(effective as usize);
+        self.set_path_mss(effective);
         Ok(())
     }
 
@@ -6896,6 +6965,32 @@ impl Connection {
         self.learn_syn_with_tc(syn, 0, early_authorized)
     }
 
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.10.7.2
+    //# Note that any other
+    //# incoming control or data (combined with SYN) will be processed
+    //# in the SYN-RECEIVED state, but processing of SYN and ACK should
+    //# not be repeated.
+
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.10.7.3
+    //# Set the variables:
+    //#
+    //# SND.WND <- SEG.WND
+    //#
+    //# SND.WL1 <- SEG.SEQ
+    //#
+    //# SND.WL2 <- SEG.ACK
+
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.1
+    //# The sequence number of the first data octet in this segment (except
+    //# when the SYN flag is set).  If SYN is set, the sequence number is
+    //# the initial sequence number (ISN) and the first data octet is
+    //# ISN+1.
+
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.4.1
+    //# The synchronization requires each side to send its own initial
+    //# sequence number and to receive a confirmation of it in acknowledgment
+    //# from the remote TCP peer.  Each side must also receive the remote
+    //# peer's initial sequence number and send a confirming acknowledgment.
     fn learn_syn_with_tc(&mut self, syn: &Segment<'_>, traffic_class: u8, early_authorized: bool) -> bool {
         let _ = self.learn_ecn_handshake(syn, traffic_class);
         self.sack_send |= self.config.sack && syn.options.sack_permitted;
@@ -6937,17 +7032,7 @@ impl Connection {
         //# host, the EMTU_R [19]) and the largest transmission size permitted by
         //# the IP layer (EMTU_S [19]):
         self.cold.peer_mss = syn.options.mss.unwrap_or(default_mss).max(1);
-        self.mss = syn
-            .options
-            .mss
-            .unwrap_or(default_mss)
-            .max(1)
-            .min(self.cold.config_mss)
-            .min(self.cold.user_mss.unwrap_or(u16::MAX))
-            .saturating_sub(if self.timestamps { 12 } else { 0 })
-            .max(1)
-            .min(self.send_ip_payload_limit - 20 - if self.timestamps { 12 } else { 0 })
-            as usize;
+        self.mss = self.effective_non_pmtud_mss();
         self.refresh_send_space();
         self.refresh_path_mss();
         self.congestion
@@ -7013,6 +7098,7 @@ impl Connection {
             self.cold.syn_window -= count as u16;
         }
         self.cold.rcv_up = urgent;
+        self.has_rcv_up = urgent.is_some_and(|end| end > self.received_read);
         false
     }
 
@@ -7192,14 +7278,6 @@ impl Connection {
         }
     }
 
-    fn ack_challenge(&mut self) {
-        self.refresh_challenge_budget(self.now);
-        if self.cold.challenge_ack_sent < self.config.challenge_ack_limit {
-            self.immediate_ack();
-            self.ack_challenge_pending = true;
-        }
-    }
-
     //= https://www.rfc-editor.org/rfc/rfc7413#section-3
     //= reason=Deliberate capacity-bound deviation from literal single-packet wording: rejected or partially acknowledged SYN data is repaired starting in the first ACK up to newly learned peer MSS, effective path MSS, peer rwnd, and negotiated cwnd, with any remaining bytes sent sequentially as window and ACKs allow (verified by fast_open_connection_tests, public_first_ack_capacity_conflicts_and_receiver_driven_completion, and native_rejected_syn_repair_uses_first_ack_and_negotiated_capacity). Emitting all unacknowledged SYN data in a single first ACK would violate TCP MSS, rwnd, and cwnd limits.
     //# 4. The client sends an ACK acknowledging the SYN and the server data. If the client's data is not
@@ -7212,6 +7290,12 @@ impl Connection {
     //# data is available.
     //= https://www.rfc-editor.org/rfc/rfc7413#section-4.2.2
     //# 3. Advance to the ESTABLISHED state.
+
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.10.7.3
+    //# If there are other controls or text
+    //# in the segment, then continue processing at the sixth step
+    //# under Section 3.10.7.4 where the URG bit is checked; otherwise,
+    //# return.
     fn establish(&mut self, pool: &mut TxPool) {
         if self.send_tuned {
             self.sndbuf_expand();
@@ -7246,6 +7330,7 @@ impl Connection {
             let count = self.receive.promote_syn().expect("staged SYN prefix");
             self.received_total = count as u64;
             self.cold.rcv_up = deferred.urgent;
+            self.has_rcv_up = deferred.urgent.is_some_and(|end| end > self.received_read);
             if count != 0 {
                 self.last_data_received = deferred.received_at;
             }
@@ -7371,7 +7456,7 @@ impl Connection {
         self.ack_quick = 0;
         self.ack_ato = u64::from(self.ack_floor);
         self.challenge_ack_pending = false;
-        self.ack_challenge_pending = false;
+        self.empty_ack_pending = false;
         self.retx_pending = false;
         self.probe_pending = false;
         self.keepalive_pending = false;
@@ -7413,6 +7498,10 @@ impl Connection {
     //= https://www.rfc-editor.org/rfc/rfc9293#section-3.8.3
     //# In particular, R2 for a SYN segment MUST be set large enough to provide
     //# retransmission of the segment for at least 3 minutes (MUST-23).
+
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.8.3
+    //# However, the values of R1 and R2 may be different for SYN and data
+    //# segments.
     fn user_timeout(&self) -> u64 {
         self.config
             .timebase
@@ -7423,6 +7512,10 @@ impl Connection {
             })
     }
 
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.6
+    //# If an ACK is
+    //# not forthcoming, after the user timeout the connection is aborted
+    //# and the user is told.
     fn user_timer_needed(&self) -> bool {
         self.handshake_pending()
             || self.state == State::FinWait2
@@ -7764,6 +7857,12 @@ impl Connection {
     //= reason=Handshake SEND queue; focused send_state_matrix_preserves_queue_on_rejection additionally tests exhaustion.
     //# Queue the data for transmission after entering ESTABLISHED state. If no space to queue,
     //# respond with "error: insufficient resources".
+
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.10.2
+    //# Segmentize the buffer and send it with a piggybacked
+    //# acknowledgment (acknowledgment value = RCV.NXT).  If there is
+    //# insufficient space to remember this buffer, simply return "error:
+    //# insufficient resources".
     pub(crate) fn write_with_push_in(
         &mut self,
         pool: &mut TxPool,
@@ -8766,6 +8865,13 @@ impl Connection {
         self.with_local_tx(|c, pool| c.write_urgent_in(pool, data))
     }
 
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.10.2
+    //# If the URGENT flag is set, then SND.UP <- SND.NXT and set the
+    //# urgent pointer in the outgoing segments.
+
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.8.5
+    //# To send an urgent indication, the user must also send at least one
+    //# data octet.
     pub(crate) fn write_urgent_prepared_in(
         &mut self,
         pool: &mut TxPool,
@@ -8797,6 +8903,13 @@ impl Connection {
 
     //= https://www.rfc-editor.org/rfc/rfc9293#section-3.9.1.7
     //# The FLUSH call MAY be implemented (MAY-14).
+
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.9.1.7
+    //# Some TCP implementations have included a FLUSH call, which will empty
+    //# the TCP send queue of any data that the user has issued SEND calls
+    //# for but is still to the right of the current send window.  That is,
+    //# it flushes as much queued send data as possible without losing
+    //# sequence number synchronization.
     #[cfg(test)]
     pub(crate) fn flush(&mut self) -> Result<usize, Error> {
         self.with_local_tx(|c, pool| c.flush_in(pool))
@@ -8917,7 +9030,8 @@ impl Connection {
         if self.handshake_pending() && !self.cold.fast_open_early {
             return Err(Error::WouldBlock);
         }
-        let count = self.receive.peek(out);
+        let limit = self.urgent_read_limit(out.len());
+        let count = self.receive.peek(&mut out[..limit]);
         if count == 0 && !self.receive.eof() {
             return Err(Error::WouldBlock);
         }
@@ -8937,13 +9051,116 @@ impl Connection {
         now < self.sample_review && !self.deadline_uses_clock()
     }
 
-    pub(crate) fn would_wait_after_read(&self, available: usize, capacity: usize) -> bool {
-        available <= capacity
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.9.1.3
+    //# Note that data following the urgent pointer (non-urgent data) cannot be
+    //# delivered to the user in the same buffer with preceding urgent data unless
+    //# the boundary is clearly marked for the user.
+    #[inline(always)]
+    pub(crate) fn urgent_read_limit(&self, capacity: usize) -> usize {
+        if self.has_rcv_up {
+            self.urgent_read_limit_cold(capacity)
+        } else {
+            capacity
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn urgent_read_limit_cold(&self, capacity: usize) -> usize {
+        let rem = self.cold.rcv_up.unwrap_or(0).saturating_sub(self.received_read);
+        if rem == 0 {
+            capacity
+        } else {
+            capacity.min(usize::try_from(rem).unwrap_or(usize::MAX))
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn refresh_has_rcv_up(&mut self) {
+        if self.cold.rcv_up.is_none_or(|end| self.received_read >= end) {
+            self.has_rcv_up = false;
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn urgent_frames_plan(&self, max_frames: usize) -> Option<(usize, usize)> {
+        let rem = self.cold.rcv_up.unwrap_or(0).saturating_sub(self.received_read);
+        if rem == 0 {
+            return None;
+        }
+        let readable = self.receive.readable();
+        if max_frames == 0 || readable == 0 {
+            return Some((0, 0));
+        }
+        let limit = usize::try_from(rem).unwrap_or(usize::MAX);
+        let mut take_frames = 0;
+        let mut prev_bytes = 0;
+        while take_frames < max_frames {
+            let bytes = self.receive.peek_frames_bytes(take_frames + 1);
+            if bytes == prev_bytes || bytes > limit {
+                break;
+            }
+            take_frames += 1;
+            prev_bytes = bytes;
+            if bytes == limit {
+                break;
+            }
+        }
+        if take_frames != 0 {
+            Some((take_frames, prev_bytes))
+        } else {
+            Some((0, limit.min(readable)))
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn read_frames_with_urgent_limit(
+        &mut self,
+        out: &mut [Option<crate::RxFrame>],
+    ) -> (usize, usize, usize) {
+        let Some((take_frames, take_bytes)) = self.urgent_frames_plan(out.len()) else {
+            return self.receive.read_frames_with_storage(out);
+        };
+        if take_bytes == 0 {
+            return (0, 0, self.receive.storage());
+        }
+        if take_frames != 0 {
+            return self.receive.read_frames_with_storage(&mut out[..take_frames]);
+        }
+        let mut buf = alloc::vec![0u8; take_bytes];
+        let (count, storage) = self.receive.read_with_storage(&mut buf);
+        buf.truncate(count);
+        out[0] = Some(crate::RxFrame::from_vec(buf));
+        (1, count, storage)
+    }
+
+    pub(crate) fn would_wait_after_read(&self, available: usize, consumed: usize) -> bool {
+        available <= consumed
             && self.state == State::Established
             && !self.read_closed
             && !self.receive.eof()
     }
 
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.10.3
+    //# Otherwise, return "error: connection does not exist".
+
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.10.3
+    //# Reassemble queued incoming segments into receive buffer and return
+    //# to user.  Mark "push seen" (PUSH) if this is the case.
+
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.10.3
+    //# Return "error: connection closing".
+
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.10.7.4
+    //# Once in the ESTABLISHED state, it is possible to deliver
+    //# segment data to user RECEIVE buffers.  Data from segments
+    //# can be moved into buffers until either the buffer is full or
+    //# the segment is empty.  If the segment empties and carries a
+    //# PUSH flag, then the user is informed, when the buffer is
+    //# returned, that a PUSH has been received.
     #[inline(always)]
     pub(crate) fn read_stream(&mut self, out: &mut [u8]) -> Result<(usize, bool, usize), Error> {
         if self.read_closed {
@@ -8990,9 +9207,13 @@ impl Connection {
 
     #[inline(always)]
     pub(crate) fn consume_stream(&mut self, out: &mut [u8]) -> (usize, bool, usize) {
-        let (count, storage) = self.receive.read_with_storage(out);
+        let limit = self.urgent_read_limit(out.len());
+        let (count, storage) = self.receive.read_with_storage(&mut out[..limit]);
         self.receive_used -= count;
         self.received_read = self.received_read.saturating_add(count as u64);
+        if self.has_rcv_up {
+            self.refresh_has_rcv_up();
+        }
         if self.has_rx_timestamps {
             self.cold.rx_timestamps.consumed(self.received_read);
         }
@@ -9008,6 +9229,11 @@ impl Connection {
     }
 
     pub(crate) fn peek_frames_bytes(&self, max_frames: usize) -> usize {
+        if self.has_rcv_up
+            && let Some((_, take_bytes)) = self.urgent_frames_plan(max_frames)
+        {
+            return take_bytes;
+        }
         self.receive.peek_frames_bytes(max_frames)
     }
 
@@ -9041,9 +9267,16 @@ impl Connection {
         &mut self,
         out: &mut [Option<crate::RxFrame>],
     ) -> (usize, usize, bool, usize) {
-        let (frames, count, storage) = self.receive.read_frames_with_storage(out);
+        let (frames, count, storage) = if self.has_rcv_up {
+            self.read_frames_with_urgent_limit(out)
+        } else {
+            self.receive.read_frames_with_storage(out)
+        };
         self.receive_used -= count;
         self.received_read = self.received_read.saturating_add(count as u64);
+        if self.has_rcv_up {
+            self.refresh_has_rcv_up();
+        }
         if self.has_rx_timestamps {
             self.cold.rx_timestamps.consumed(self.received_read);
         }
@@ -9481,6 +9714,52 @@ impl Connection {
     //= reason=CLOSE-WAIT sends final reply data with FIN and enters LAST-ACK only on committed output.
     //# Queue this request until all preceding SENDs have been segmentized; then send a FIN
     //# segment, enter LAST-ACK state.
+
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.10.4
+    //# Otherwise, return "error: connection does not exist".
+
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.6
+    //# In this case, a FIN segment can be constructed and placed on the
+    //# outgoing segment queue.  No further SENDs from the user will be
+    //# accepted by the TCP implementation, and it enters the FIN-WAIT-1
+    //# state.  RECEIVEs are allowed in this state.  All segments
+    //# preceding and including FIN will be retransmitted until
+    //# acknowledged.  When the other TCP peer has both acknowledged the
+    //# FIN and sent a FIN of its own, the first TCP peer can ACK this
+    //# FIN.  Note that a TCP endpoint receiving a FIN will ACK but not
+    //# send its own FIN until its user has CLOSED the connection also.
+
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.6.1
+    //# The normal TCP close sequence delivers buffered data reliably in both
+    //# directions.  Since the two directions of a TCP connection are closed
+    //# independently, it is possible for a connection to be "half closed",
+    //# i.e., closed in only one direction, and a host is permitted to
+    //# continue sending data in the open direction on a half-closed
+    //# connection.
+
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.8
+    //# The CLOSE user call implies a push function (see Section 3.9.1), as
+    //# does the FIN control flag in an incoming segment.
+
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.9.1.4
+    //# This command causes the connection specified to be closed.  If the
+    //# connection is not open or the calling process is not authorized to
+    //# use this connection, an error is returned.
+
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.9.1.4
+    //# Closing connections is
+    //# intended to be a graceful operation in the sense that outstanding
+    //# SENDs will be transmitted (and retransmitted), as flow control
+    //# permits, until all have been serviced.  Thus, it should be acceptable
+    //# to make several SEND calls, followed by a CLOSE, and expect all the
+    //# data to be sent to the destination.
+
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.9.1.4
+    //# It should also be clear that
+    //# users should continue to RECEIVE on CLOSING connections since the
+    //# remote peer may be trying to transmit the last of its data.  Thus,
+    //# CLOSE means "I have no more to send" but does not mean "I will not
+    //# receive any more."
     pub(crate) fn shutdown(&mut self) -> Result<(), Error> {
         if self.shutdown
             && (self.state != State::Closed || self.reason == Some(CloseReason::Normal))
@@ -9504,6 +9783,10 @@ impl Connection {
         //= reason=Cancels protocol work locally; terminal handle storage remains until release.
         //# Delete the TCB and return "error: closing" responses to any queued
         //# SENDs, or RECEIVEs.
+
+        //= https://www.rfc-editor.org/rfc/rfc9293#section-3.8.3
+        //# The application can close the connection (i.e.,
+        //# give up on the open attempt) sooner, of course.
         if self.state == State::SynSent {
             self.terminal(CloseReason::Normal);
         } else {
@@ -9529,6 +9812,11 @@ impl Connection {
     //= reason=Aborted closes the connection and invalidates reads/writes; queued sends are freed at the abort, received data at Endpoint release, which reclaims the slot after reset output drains.
     //# All queued SENDs and RECEIVEs should be given "connection reset"
     //# notification.  Delete the TCB, enter CLOSED state, and return.
+
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.5.2
+    //# A TCP user or application can issue a reset on a connection at any
+    //# time, though reset events are also generated by the protocol itself
+    //# when various error conditions occur, as described below.
     pub(crate) fn abort(&mut self) {
         if self.state != State::Closed {
             self.pending_rst = matches!(
@@ -10107,6 +10395,101 @@ impl Connection {
         })
     }
 
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.10.7.3
+    //# and discard the segment.  Return.
+
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.10.7.3
+    //# If SND.UNA < SEG.ACK =< SND.NXT, then the ACK is acceptable.
+
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.10.7.3
+    //# If the SYN bit is on and the security/compartment is
+    //# acceptable, then RCV.NXT is set to SEG.SEQ+1, IRS is set to
+    //# SEG.SEQ.  SND.UNA should be advanced to equal SEG.ACK (if there
+    //# is an ACK), and any segments on the retransmission queue that
+    //# are thereby acknowledged should be removed.
+
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.10.7.3
+    //# Otherwise, enter SYN-RECEIVED, form a SYN,ACK segment
+    //#
+    //#       <SEQ=ISS><ACK=RCV.NXT><CTL=SYN,ACK>
+    //#
+    //# -  and send it.
+
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.10.7.4
+    //# Segments are processed in sequence.  Initial tests on
+    //# arrival are used to discard old duplicates, but further
+    //# processing is done in SEG.SEQ order.
+
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.10.7.4
+    //# There are four cases for the acceptability test for an
+    //# incoming segment:
+    //#
+    //# +=========+=========+======================================+
+    //# | Segment | Receive | Test                                 |
+    //# | Length  | Window  |                                      |
+    //# +=========+=========+======================================+
+    //# | 0       | 0       | SEG.SEQ = RCV.NXT                    |
+    //# +---------+---------+--------------------------------------+
+    //# | 0       | >0      | RCV.NXT =< SEG.SEQ <                 |
+    //# |         |         | RCV.NXT+RCV.WND                      |
+    //# +---------+---------+--------------------------------------+
+    //# | >0      | 0       | not acceptable                       |
+    //# +---------+---------+--------------------------------------+
+    //# | >0      | >0      | RCV.NXT =< SEG.SEQ <                 |
+    //# |         |         | RCV.NXT+RCV.WND                      |
+    //# |         |         |                                      |
+    //# |         |         | or                                   |
+    //# |         |         |                                      |
+    //# |         |         | RCV.NXT =< SEG.SEQ+SEG.LEN-1         |
+    //# |         |         | < RCV.NXT+RCV.WND                    |
+    //# +---------+---------+--------------------------------------+
+    //#
+    //#             Table 6: Segment Acceptability Tests
+
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.10.7.4
+    //# If the RCV.WND is zero, no segments will be acceptable, but
+    //# special allowance should be made to accept valid ACKs, URGs,
+    //# and RSTs.
+
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.10.7.4
+    //# 1)  If the RST bit is set and the sequence number is outside
+    //#     the current receive window, silently drop the segment.
+
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.10.7.4
+    //# If the RST bit is set, then enter the CLOSED state, delete
+    //# the TCB, and return.
+
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.10.7.4
+    //# If the connection was initiated with a passive OPEN, then
+    //# return this connection to the LISTEN state and return.
+    //# Otherwise, handle per the directions for synchronized states
+    //# below.
+
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.10.7.4
+    //# If the segment acknowledgment is not acceptable, form a
+    //#    reset segment
+    //#
+    //#       <SEQ=SEG.ACK><CTL=RST>
+    //#
+    //# +  and send it.
+
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.10.7.4
+    //# Do not process the FIN if the state is CLOSED, LISTEN, or SYN-
+    //# SENT since the SEG.SEQ cannot be validated; drop the segment
+    //# and return.
+
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.10.7.4
+    //# Remain in the CLOSE-WAIT state.
+
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.10.7.4
+    //# Remain in the CLOSING state.
+
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.10.7.4
+    //# Remain in the LAST-ACK state.
+
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.10.7.4
+    //# Remain in the TIME-WAIT state.  Restart the 2 MSL time-
+    //# wait timeout.
     fn input_slow(
         &mut self,
         pool: &mut TxPool,
@@ -10147,6 +10530,11 @@ impl Connection {
             }
             //= https://www.rfc-editor.org/rfc/rfc9293#section-3.10.7.3
             //# Otherwise (no ACK), drop the segment and return.
+
+            //= https://www.rfc-editor.org/rfc/rfc9293#section-3.5.3
+            //# In the SYN-SENT state (a RST received in
+            //# response to an initial SYN), the RST is acceptable if the ACK field
+            //# acknowledges the SYN.
             if h.flags & RST != 0 {
                 if valid_ack {
                     self.terminal(CloseReason::Reset);
@@ -10346,6 +10734,9 @@ impl Connection {
                     self.dropped = Some(DropReason::TcpInvalidSyn);
                 } else {
                     self.immediate_ack();
+                    if self.synchronized() {
+                        self.empty_ack_pending = true;
+                    }
                     self.dropped = Some(DropReason::TcpRfc7323Paws);
                 }
                 return Ok(());
@@ -10531,6 +10922,16 @@ impl Connection {
             self.rare_timers.set(true);
             return Ok(());
         }
+        //= https://www.rfc-editor.org/rfc/rfc9293#section-3.4
+        //# The SYN and FIN are the only controls requiring this
+        //# protection, and these controls are used only at connection opening
+        //# and closing.
+
+        //= https://www.rfc-editor.org/rfc/rfc9293#section-3.4
+        //# The segment length
+        //# (SEG.LEN) includes both data and sequence space-occupying controls.
+        //# When a SYN is present, then SEG.SEQ is the sequence number of the
+        //# SYN.
         let len = segment.payload.len() as u64
             + u64::from(h.flags & SYN != 0)
             + u64::from(h.flags & FIN != 0);
@@ -10543,6 +10944,10 @@ impl Connection {
         //= https://www.rfc-editor.org/rfc/rfc9293#section-3.4
         //# A TCP receiver MUST process the RST and URG fields of all incoming segments,
         //# even when the receive window is zero (MUST-66).
+
+        //= https://www.rfc-editor.org/rfc/rfc9293#section-3.5.3
+        //# In all states except SYN-SENT, all reset (RST) segments are validated
+        //# by checking their SEQ fields.
         let acceptable = if h.flags & RST != 0 {
             //= https://www.rfc-editor.org/rfc/rfc5961#section-1.1
             //= reason=All three defenses are selected for ordinary endpoint operation; RST/SYN/ACK assertion matrices establish the operative behavior, not cryptographic/on-path protection or administrator threat assessment.
@@ -10586,8 +10991,33 @@ impl Connection {
             //= reason=This is the operative replacement list, not the preceding historical RFC793 rule. State matrix asserts outside-window RST does not schedule ACK or mutate state; verified erratum 4845 corrects only the historical list inequality.
             //# 1) If the RST bit is set and the sequence number is outside the current receive window, silently drop the segment.
             seq == next || seq.in_window(next, window) == Some(true)
+        //= https://www.rfc-editor.org/rfc/rfc9293#section-3.4
+        //# Note that when the receive window is zero no segments should be
+        //# acceptable except ACK segments.  Thus, it is possible for a TCP
+        //# implementation to maintain a zero receive window while transmitting
+        //# data and receiving ACKs.
         } else if window == 0 {
             seq == next && (len == 0 || h.flags & (ACK | RST | URG) != 0)
+        //= https://www.rfc-editor.org/rfc/rfc9293#section-3.4
+        //# +=========+=========+======================================+
+        //# | Segment | Receive | Test                                 |
+        //# | Length  | Window  |                                      |
+        //# +=========+=========+======================================+
+        //# | 0       | 0       | SEG.SEQ = RCV.NXT                    |
+        //# +---------+---------+--------------------------------------+
+        //# | 0       | >0      | RCV.NXT =< SEG.SEQ < RCV.NXT+RCV.WND |
+        //# +---------+---------+--------------------------------------+
+        //# | >0      | 0       | not acceptable                       |
+        //# +---------+---------+--------------------------------------+
+        //# | >0      | >0      | RCV.NXT =< SEG.SEQ < RCV.NXT+RCV.WND |
+        //# |         |         |                                      |
+        //# |         |         | or                                   |
+        //# |         |         |                                      |
+        //# |         |         | RCV.NXT =< SEG.SEQ+SEG.LEN-1 <       |
+        //# |         |         | RCV.NXT+RCV.WND                      |
+        //# +---------+---------+--------------------------------------+
+        //#
+        //#             Table 5: Segment Acceptability Tests
         } else if len == 0 {
             seq.in_window(next, window) == Some(true)
         } else {
@@ -10646,6 +11076,9 @@ impl Connection {
                     return Ok(());
                 }
                 self.immediate_ack();
+                if self.synchronized() {
+                    self.empty_ack_pending = true;
+                }
             }
             self.dropped = Some(if h.flags & RST != 0 {
                 DropReason::TcpReset
@@ -10675,6 +11108,16 @@ impl Connection {
         //# matches the next expected sequence number (RCV.NXT), then
         //# TCP endpoints MUST reset the connection in the manner
         //# prescribed below according to the connection state.
+
+        //= https://www.rfc-editor.org/rfc/rfc9293#section-3.5
+        //# If the TCP peer is in one of the synchronized states (ESTABLISHED,
+        //# FIN-WAIT-1, FIN-WAIT-2, CLOSE-WAIT, CLOSING, LAST-ACK, TIME-WAIT), it
+        //# aborts the connection and informs its user.
+
+        //= https://www.rfc-editor.org/rfc/rfc9293#section-3.5.3
+        //# If the
+        //# receiver was in any other state, it aborts the connection and advises
+        //# the user and goes to the CLOSED state.
         if h.flags & RST != 0 {
             if seq == next {
                 self.cold.fast_open_peer_reset = self.handshake_pending() && self.cold.fast_open_early;
@@ -10764,8 +11207,8 @@ impl Connection {
                 self.immediate_ack();
             } else {
                 // draft-ietf-tcpm-tcp-ghost-acks (-10) & RFC 5961 §5.2/§7:
-                // answer out-of-window / Ghost ACKs with a rate-limited challenge ACK.
-                self.ack_challenge();
+                // answer out-of-window / Ghost ACKs with a rate-limited empty challenge ACK.
+                self.challenge_ack();
             }
             self.dropped = Some(if self.snd_nxt.at_or_after(ack) {
                 DropReason::TcpTooOldAck
@@ -10838,6 +11281,12 @@ impl Connection {
         let mut accecn_third_leg = false;
         let mut accecn_synack_ce = false;
         if self.handshake_pending() {
+            //= https://www.rfc-editor.org/rfc/rfc9293#section-3.5.2
+            //# If the incoming segment has an ACK field, the reset takes its
+            //# sequence number from the ACK field of the segment; otherwise, the
+            //# reset has sequence number zero and the ACK field is set to the
+            //# sum of the sequence number and segment length of the incoming
+            //# segment.  The connection remains in the same state.
             if !ack.after(self.snd_una) {
                 self.pending_rst = Some((ack, false));
                 self.cold.reset_echo = segment.options.timestamps.map(|ts| ts.0);
@@ -11579,6 +12028,11 @@ impl Connection {
             }
             classic_ece
         };
+        //= https://www.rfc-editor.org/rfc/rfc9293#section-3.4
+        //# A new acknowledgment (called an "acceptable ack") is one for which
+        //# the inequality below holds:
+        //#
+        //#    SND.UNA < SEG.ACK =< SND.NXT
         let advancing = ack.after(self.snd_una);
         if !self.process_ack::<IN_ORDER>(pool, segment, ece, response_handshake, advancing) {
             return;
@@ -12256,6 +12710,12 @@ impl Connection {
         (frto_fallback, frto_undone, dsack_undone_recover)
     }
 
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.10.7.4
+    //# If SND.UNA =< SEG.ACK =< SND.NXT, the send window should
+    //# be updated.
+
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.10.7.4
+    //# Do the same processing as for the ESTABLISHED state.
     #[inline]
     fn process_ack<const IN_ORDER: bool>(
         &mut self,
@@ -12978,6 +13438,26 @@ impl Connection {
     //= https://www.rfc-editor.org/rfc/rfc9293#section-3.10.7.4
     //# If (SND.WL1 < SEG.SEQ or (SND.WL1 = SEG.SEQ and SND.WL2 =< SEG.ACK)), set
     //# SND.WND <- SEG.WND, set SND.WL1 <- SEG.SEQ, and set SND.WL2 <- SEG.ACK.
+
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.10.7.4
+    //# The new state variable
+    //# MAX.SND.WND is defined as the largest window that the local
+    //# sender has ever received from its peer (subject to window
+    //# scaling) or may be hard-coded to a maximum permissible
+    //# window value.
+
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.10.7.4
+    //# SND.WND <- SEG.WND
+    //#
+    //# SND.WL1 <- SEG.SEQ
+    //#
+    //# SND.WL2 <- SEG.ACK
+
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.8.6
+    //# A refinement to avoid this problem is to act on
+    //# the window information from segments that carry the highest
+    //# acknowledgment number (that is, segments with an acknowledgment
+    //# number equal to or greater than the highest previously received).
     fn apply_send_window(&mut self, seq: Seq, ack: Seq, window: u32, blocked_before_or_after: bool) {
         //= https://www.rfc-editor.org/rfc/rfc7323#section-2.2
         //= reason=Changed WS on established data and ACK is ignored: negotiated shifts and subsequent effective incoming/outgoing windows remain fixed, including zero, nonzero and absent negotiation.
@@ -13263,6 +13743,11 @@ impl Connection {
     //= https://www.rfc-editor.org/rfc/rfc6928#section-9
     //= reason=IW10 divided/delayed new ACKs with outstanding flight restart at ACKtime+current RTO after estimator update; duplicate ACK does not restart, last new ACK cancels. RFC6298 universal timing audit remains separate.
     //# To minimize spurious retransmissions, implementations MUST follow RFC 6298 [RFC6298] to restart the retransmission timer with the current value of RTO for each ACK received that acknowledges new data.
+
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.10.7.4
+    //# In addition to the processing for the ESTABLISHED state,
+    //# if the retransmission queue is empty, the user's CLOSE
+    //# can be acknowledged ("ok") but do not delete the TCB.
     fn accept_ack(
         &mut self,
         pool: &mut TxPool,
@@ -13597,11 +14082,26 @@ impl Connection {
                 //= https://www.rfc-editor.org/rfc/rfc9293#section-3.10.7.4
                 //# if the ACK acknowledges our FIN, then enter the TIME-WAIT state;
                 //# otherwise, ignore the segment.
+
+                //= https://www.rfc-editor.org/rfc/rfc9293#section-3.6
+                //# A simultaneous CLOSE by users at both ends of a connection causes
+                //# FIN segments to be exchanged (Figure 13).  When all segments
+                //# preceding the FINs have been processed and acknowledged, each TCP
+                //# peer can ACK the FIN it has received.  Both will, upon receiving
+                //# these ACKs, delete the connection.
                 State::Closing => self.time_wait(),
                 //= https://www.rfc-editor.org/rfc/rfc9293#section-3.10.7.4
                 //= reason=Terminal connection storage is reclaimed by Endpoint release, not by this transition.
                 //# If our FIN is now acknowledged, delete the TCB, enter the CLOSED
                 //# state, and return.
+
+                //= https://www.rfc-editor.org/rfc/rfc9293#section-3.6
+                //# If an unsolicited FIN arrives from the network, the receiving TCP
+                //# endpoint can ACK it and tell the user that the connection is
+                //# closing.  The user will respond with a CLOSE, upon which the TCP
+                //# endpoint can send a FIN to the other TCP peer after sending any
+                //# remaining data.  The TCP endpoint then waits until its own FIN is
+                //# acknowledged whereupon it deletes the connection.
                 State::LastAck => self.terminal(CloseReason::Normal),
                 _ => {}
             }
@@ -13725,6 +14225,44 @@ impl Connection {
     //= reason=Non-SACK and SACK receivers immediately emit cumulative ACKs after only part of an existing gap is filled, and after full fill; each input produces at most one committed ACK.
     //# To provide feedback to senders recovering from losses, the receiver SHOULD send an immediate
     //# ACK when it receives a data segment that fills in all or part of a gap in the sequence space.
+
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.10
+    //# When a segment overlaps other already received segments, we
+    //# reconstruct the segment to contain just the new data and adjust the
+    //# header fields to be consistent.
+
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.10.3
+    //# When the TCP endpoint takes responsibility for delivering data to
+    //# the user, that fact must be communicated to the sender via an
+    //# acknowledgment.
+
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.10.7.4
+    //# In the following it is assumed that the segment is the
+    //# idealized segment that begins at RCV.NXT and does not exceed
+    //# the window.  One could tailor actual segments to fit this
+    //# assumption by trimming off any portions that lie outside the
+    //# window (including SYN and FIN) and only processing further
+    //# if the segment then begins at RCV.NXT.
+
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.10.7.4
+    //# If the URG bit is set, RCV.UP <- max(RCV.UP,SEG.UP), and
+    //# signal the user that the remote side has urgent data if the
+    //# urgent pointer (RCV.UP) is in advance of the data consumed.
+    //# If the user has already been signaled (or is still in the
+    //# "urgent mode") for this continuous sequence of urgent data,
+    //# do not signal the user again.
+
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.10.7.4
+    //# When the TCP endpoint takes responsibility for delivering
+    //# the data to the user, it must also acknowledge the receipt
+    //# of the data.
+
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.10.7.4
+    //# Enter the CLOSE-WAIT state.
+
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.10.7.4
+    //# Enter the TIME-WAIT state.  Start the time-wait timer,
+    //# turn off the other timers.
     fn receive_text<const IN_ORDER: bool>(
         &mut self,
         seq: Seq,
@@ -13837,10 +14375,36 @@ impl Connection {
             self.receive_window()
         };
         debug_assert!(!IN_ORDER || (next == self.receive.next() && window == self.receive_window()));
+        //= https://www.rfc-editor.org/rfc/rfc9293#section-3.1
+        //# This field is only to be interpreted in segments
+        //# with the URG control bit set.
+
+        //= https://www.rfc-editor.org/rfc/rfc9293#section-3.8.5
+        //# The absence of this flag indicates that there is
+        //# no urgent data outstanding.
+
+        //= https://www.rfc-editor.org/rfc/rfc9293#section-3.9.1.2
+        //# If the URGENT flag is set, segments sent to the destination TCP peer
+        //# will have the urgent pointer set.  The receiving TCP peer will signal
+        //# the urgent condition to the receiving process if the urgent pointer
+        //# indicates that data preceding the urgent pointer has not been
+        //# consumed by the receiving process.
         if !IN_ORDER && flags & URG != 0 && !self.read_closed {
             //= https://www.rfc-editor.org/rfc/rfc9293#section-3.8.5
             //# The urgent pointer MUST point to the sequence number of the octet
             //# following the urgent data (MUST-62).
+
+            //= https://www.rfc-editor.org/rfc/rfc9293#section-3.1
+            //# This field communicates the current value of the urgent pointer as
+            //# a positive offset from the sequence number in this segment.  The
+            //# urgent pointer points to the sequence number of the octet following
+            //# the urgent data.
+
+            //= https://www.rfc-editor.org/rfc/rfc9293#section-3.8.5
+            //# The method employs an urgent field that is carried in all segments
+            //# transmitted.  The URG control flag indicates that the urgent field is
+            //# meaningful and must be added to the segment sequence number to yield
+            //# the urgent pointer.
             let end = seq.wrapping_add(urgent as u32);
             let delta = end.distance_from(next);
             let absolute = if delta < 1 << 31 {
@@ -13849,6 +14413,11 @@ impl Connection {
                 self.received_total
                     .checked_sub(next.distance_from(end) as u64)
             };
+            //= https://www.rfc-editor.org/rfc/rfc9293#section-3.8.5
+            //# Note that because changes in the urgent pointer correspond
+            //# to data being written by a sending application, the urgent pointer
+            //# cannot "recede" in the sequence space, but a TCP receiver should be
+            //# robust to invalid urgent pointer values.
             if let Some(end) = absolute
                 && end > self.received_read
                 && self.cold.rcv_up.is_none_or(|old| end > old)
@@ -13858,7 +14427,11 @@ impl Connection {
                 //# asynchronously whenever it receives an urgent pointer and there was
                 //# previously no pending urgent data, or whenever the urgent pointer
                 //# advances in the data stream.
+
+                //= https://www.rfc-editor.org/rfc/rfc9293#section-3.9.1.8
+                //# *  Urgent pointer advance (see Section 3.8.5)
                 self.cold.rcv_up = Some(end);
+                self.has_rcv_up = true;
                 self.events.urgent(Some(end));
             }
         }
@@ -14254,6 +14827,13 @@ impl Connection {
             //# o A TCP implementation MAY send an ACK segment acknowledging RCV.NXT
             //# when a valid segment arrives that is in the window but not at the left
             //# window edge (MAY-13).
+
+            //= https://www.rfc-editor.org/rfc/rfc9293#section-3.8.6.3
+            //# More complete discussion of
+            //# delayed ACK behavior is in Section 4.2 of RFC 5681 [8], including
+            //# recommendations to immediately acknowledge out-of-order segments,
+            //# segments above a gap in sequence space, or segments that fill all or
+            //# part of a gap, in order to accelerate loss recovery.
             let window_empty = if IN_ORDER {
                 advanced_data == window
             } else {
@@ -14282,6 +14862,10 @@ impl Connection {
                 }));
             }
         }
+        //= https://www.rfc-editor.org/rfc/rfc9293#section-3.6
+        //# The TCP implementation will signal a
+        //# user, even if no RECEIVEs are outstanding, that the remote peer has
+        //# closed, so the user can terminate their side gracefully.
         if !IN_ORDER && outcome.fin {
             self.events.raise(Signal::HalfClosed);
             match self.state {
@@ -14365,6 +14949,23 @@ impl Connection {
             .max(1)
     }
 
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.8.6.2.2
+    //# The suggested SWS avoidance algorithm for the receiver is to keep
+    //# RCV.NXT+RCV.WND fixed until the reduction satisfies:
+    //#
+    //#              RCV.BUFF - RCV.USER - RCV.WND  >=
+    //#
+    //#                     min( Fr * RCV.BUFF, Eff.snd.MSS )
+    //#
+    //# where Fr is a fraction whose recommended value is 1/2, and
+    //# Eff.snd.MSS is the effective send MSS for the connection (see
+    //# Section 3.7.1).  When the inequality is satisfied, RCV.WND is set to
+    //# RCV.BUFF-RCV.USER.
+
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.8.6.2.2
+    //# Note also that the receiver must use its
+    //# own Eff.snd.MSS, making the assumption that it is the same as the
+    //# sender's.
     fn window_threshold(&self) -> u32 {
         (self.receive_capacity / 2).max(1).min(self.mss) as u32
     }
@@ -14424,6 +15025,12 @@ impl Connection {
     //= https://www.rfc-editor.org/rfc/rfc9293#section-3.8.6.1
     //# A TCP implementation MAY keep its offered receive window closed
     //# indefinitely (MAY-8).
+
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.1
+    //# The number of data octets beginning with the one indicated in the
+    //# acknowledgment field that the sender of this segment is willing to
+    //# accept.  The value is shifted when the window scaling extension is
+    //# used [47].
     fn advertised_window(&self, syn: bool) -> u16 {
         if syn {
             return self.cold.syn_window;
@@ -14432,6 +15039,11 @@ impl Connection {
         self.select_receive_window(self.receive_window(), shift)
     }
 
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.8.6.2.2
+    //# Keeping the right window edge fixed as data arrives and is
+    //# acknowledged requires that the receiver offer less than its full
+    //# buffer space, i.e., the receiver must specify a RCV.WND that keeps
+    //# RCV.NXT+RCV.WND constant as RCV.NXT increases.
     fn select_receive_window(&self, old: u32, shift: u8) -> u16 {
         if self.state == State::TimeWait && self.last_ack_sent == self.receive.next() {
             return self.time_wait_window();
@@ -15138,6 +15750,13 @@ impl Connection {
             && self.send.len() <= self.snd_nxt.distance_from(self.send_base) as usize
     }
 
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.7.1
+    //# *  TCPhdrsize is the size of the fixed TCP header and any options.
+    //#    This is 20 in the (rare) case that no options are present but may
+    //#    be larger if TCP Options are to be sent.  Note that some options
+    //#    might not be included on all segments, but that for each segment
+    //#    sent, the sender should adjust the data length accordingly, within
+    //#    the Eff.snd.MSS.
     #[inline]
     fn effective_payload_mss(
         &self,
@@ -15189,6 +15808,7 @@ impl Connection {
         !(fits
             || self.pending_rst.is_some()
             || self.challenge_ack_pending
+            || self.empty_ack_pending
             || self.syn_pending
             || self.retx_pending
             || self.tlp_pending
@@ -15558,10 +16178,12 @@ impl Connection {
             self.syn_pending as u8, self.challenge_ack_pending as u8,
             self.retx_pending as u8, self.probe_pending as u8,
         ]);
-        let keepalive_and_tlp =
-            u16::from_ne_bytes([self.keepalive_pending as u8, self.tlp_pending as u8]);
+        let keepalive_through_empty_ack = u32::from_ne_bytes([
+            self.keepalive_pending as u8, self.tlp_pending as u8,
+            self.empty_ack_pending as u8, 0,
+        ]);
         syn_through_persist == 0
-            && keepalive_and_tlp == 0
+            && keepalive_through_empty_ack == 0
             && self.pending_rst.is_none()
             && self.fast_open_retry.is_none()
             && self.sack_recovery.is_none()
@@ -15855,6 +16477,17 @@ impl Connection {
         self.cold_tx_dirty = false;
     }
 
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.10.7.4
+    //# <SEQ=SND.NXT><ACK=RCV.NXT><CTL=ACK>
+
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.10.7.4
+    //# Send an acknowledgment of the form:
+    //#
+    //# <SEQ=SND.NXT><ACK=RCV.NXT><CTL=ACK>
+
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.10.7.4
+    //# This acknowledgment should be piggybacked on a segment being
+    //# transmitted if possible without incurring undue delay.
     #[allow(clippy::too_many_arguments)]
     #[cold]
     #[inline(never)]
@@ -15879,8 +16512,17 @@ impl Connection {
         let mut idle_before_send = false;
         let mut startup_room = 0;
         let reset = if STREAM { None } else { self.pending_rst };
+        //= https://www.rfc-editor.org/rfc/rfc9293#section-3.5.2
+        //# 3. If the connection is in a synchronized state (ESTABLISHED, FIN-WAIT-1,
+        //# FIN-WAIT-2, CLOSE-WAIT, CLOSING, LAST-ACK, TIME-WAIT), any unacceptable
+        //# segment (out-of-window sequence number or unacceptable acknowledgment
+        //# number) must be responded to with an empty acknowledgment segment
+        //# (without any user data) containing the current send sequence number and
+        //# an acknowledgment indicating the next sequence number expected to be
+        //# received, and the connection remains in the same state.
         let challenge = !STREAM && reset.is_none() && self.challenge_ack_pending;
-        let syn = !STREAM && reset.is_none() && !challenge && self.syn_pending;
+        let empty_ack = !STREAM && reset.is_none() && !challenge && self.empty_ack_pending;
+        let syn = !STREAM && reset.is_none() && !challenge && !empty_ack && self.syn_pending;
         //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.2.1
         //# If an AccECN TCP Client intends to acknowledge the SYN/ACK
         //# with a packet that does not satisfy these conditions (e.g., it has
@@ -15890,12 +16532,17 @@ impl Connection {
         //# ACK.
         let accecn_third_ack = !STREAM
             && reset.is_none()
+            && !challenge
+            && !empty_ack
             && !syn
             && self.accecn
             && self.cold.accecn.third_ack_pending();
-        let live = STREAM || self.synchronized() && !challenge && !accecn_third_ack;
-        let early_response =
-            !STREAM && self.early_response_eligible() && !challenge && !accecn_third_ack;
+        let live = STREAM || self.synchronized() && !challenge && !empty_ack && !accecn_third_ack;
+        let early_response = !STREAM
+            && self.early_response_eligible()
+            && !challenge
+            && !empty_ack
+            && !accecn_third_ack;
         let pacing_blocked = if OFFERED {
             debug_assert!(!self.pacing_enabled());
             false
@@ -16150,7 +16797,8 @@ impl Connection {
         if !STREAM
             && reset.is_none()
             && !syn
-            && live
+            && self.synchronized()
+            && !accecn_third_ack
             && self.sack_send
             && !self.sack_omit
             && !(self.accecn && self.cold.accecn.suppress_sack_once())
@@ -16162,7 +16810,7 @@ impl Connection {
             let sack_cap = self.path_payload_limit().min(output_limit);
             let available = (40 - option_len)
                 .min(sack_cap.saturating_sub(20 + option_len + control_payload))
-                .min(if self.ack_pending && !self.cold.sack_data_turn {
+                .min(if challenge || empty_ack || (self.ack_pending && !self.cold.sack_data_turn) {
                     40
                 } else {
                     self.mss
@@ -16253,6 +16901,7 @@ impl Connection {
                 && !probe
                 && !keepalive
                 && !challenge
+                && !empty_ack
                 && self.cold.accecn.client_first_data_opt_pending()
                 && self.sack_recovery.is_none()
                 && self.sack_post_rto.is_none()
@@ -16299,7 +16948,8 @@ impl Connection {
                         || self.fast_open_retry.is_some()
                         || self.cold.ptb.pending != 0)
                     || early_response && unsent_now;
-                let pure_ctrl = syn_ack || accecn_third_ack || challenge || !may_carry_data;
+                let pure_ctrl =
+                    syn_ack || accecn_third_ack || challenge || empty_ack || !may_carry_data;
                 let avail = if pure_ctrl {
                     base_avail
                 } else {
@@ -16510,6 +17160,10 @@ impl Connection {
             None
         };
         let mut seq = self.snd_nxt;
+        //= https://www.rfc-editor.org/rfc/rfc9293#section-3.8
+        //# Note that,
+        //# once in the ESTABLISHED state, all segments must carry current
+        //# acknowledgment information.
         let mut flags = ACK;
         let mut count = 0usize;
         let mut pmtu_probe = None;
@@ -16546,7 +17200,7 @@ impl Connection {
             }
         //= https://www.rfc-editor.org/rfc/rfc9293#section-3.8.6.1
         //# Probing of zero (offered) windows MUST be supported (MUST-36).
-        } else if challenge {
+        } else if challenge || empty_ack {
             //= https://www.rfc-editor.org/rfc/rfc5961#section-3.2
             //= reason=Dedicated challenge output precedes sender work; SEQ=SND.NXT, ACK=RCV.NXT, no payload/FIN/RST/URG. Negotiated TS and ECE feedback remain; successful encode alone consumes the obligation. Missing-TS SYN challenge selection remains a separate TODO.
             //# <SEQ=SND.NXT><ACK=RCV.NXT><CTL=ACK>
@@ -16708,6 +17362,10 @@ impl Connection {
         //# (SHLD-12); however, it MAY be configurable to send a keep-alive
         //# segment containing one garbage octet (MAY-6), for compatibility with
         //# erroneous TCP implementations.
+
+        //= https://www.rfc-editor.org/rfc/rfc9293#section-3.8.4
+        //# Such a segment generally contains SEG.SEQ =
+        //# SND.NXT-1 and may or may not contain one garbage octet of data.
         } else if keepalive {
             seq = self.snd_nxt.wrapping_add(u32::MAX);
             //= https://www.rfc-editor.org/rfc/rfc9293#section-3.8.4
@@ -16748,6 +17406,10 @@ impl Connection {
             //= reason=SendBuffer coalesces ordinary writes; explicit EOR constrains local coalescing, not stream framing.
             //# The transmitter SHOULD collapse successive bits when it packetizes data,
             //# to send the largest possible segment (SHLD-27).
+
+            //= https://www.rfc-editor.org/rfc/rfc9293#section-3.9.1.2
+            //# The PSH bit is not a record marker and is independent of segment
+            //# boundaries.
             let offset = self.snd_nxt.distance_from(self.send_base) as usize;
             let unsent = self.send.len().saturating_sub(offset);
             idle_before_send =
@@ -16785,6 +17447,12 @@ impl Connection {
             //# send data with a sequence number higher than the sum of the
             //# highest acknowledged sequence number and the minimum of the cwnd
             //# and rwnd.
+
+            //= https://www.rfc-editor.org/rfc/rfc9293#section-3.8.6
+            //# The sending TCP endpoint packages the data to be transmitted into
+            //# segments that fit the current window, and may repackage segments on
+            //# the retransmission queue.  Such repackaging is not required but may
+            //# be helpful.
             let usable = if STREAM {
                 self.snd_wnd.min(cwnd).saturating_sub(self.flight()) as usize
             } else if frto_probe_allowed {
@@ -16834,6 +17502,9 @@ impl Connection {
                     0
                 }
             } else {
+                //= https://www.rfc-editor.org/rfc/rfc9293#section-3.7.4
+                //# In all cases, sending data is also subject to
+                //# the limitation imposed by the slow start algorithm [8].
                 self.snd_wnd.min(cwnd_limit).saturating_sub(self.flight()) as usize
             };
             startup_room = if OFFERED {
@@ -17053,6 +17724,29 @@ impl Connection {
                 //= https://www.rfc-editor.org/rfc/rfc9293#section-3.8.6.2.1
                 //# A TCP implementation MUST include a SWS avoidance algorithm in the
                 //# sender (MUST-38).
+
+                //= https://www.rfc-editor.org/rfc/rfc9293#section-3.8.6.2.1
+                //# (1)  if a maximum-sized segment can be sent, i.e., if:
+                //#
+                //#         min(D,U) >= Eff.snd.MSS;
+                //#
+                //# (2)  or if the data is pushed and all queued data can be sent now,
+                //#      i.e., if:
+                //#
+                //#         [SND.NXT = SND.UNA and] PUSHed and D <= U
+                //#
+                //#      (the bracketed condition is imposed by the Nagle algorithm);
+
+                //= https://www.rfc-editor.org/rfc/rfc9293#section-3.8.6.2.1
+                //# (3)  or if at least a fraction Fs of the maximum window can be sent,
+                //#      i.e., if:
+                //#
+                //#         [SND.NXT = SND.UNA and]
+                //#
+                //#            min(D,U) >= Fs * Max(SND.WND);
+
+                //= https://www.rfc-editor.org/rfc/rfc9293#section-3.8.6.2.1
+                //# Here Fs is a fraction whose recommended value is 1/2.
                 let sws = !descriptor_limited
                     && !self.sws_override
                     && count < record
@@ -17148,6 +17842,13 @@ impl Connection {
             //= https://www.rfc-editor.org/rfc/rfc9293#section-3.10.4
             //# Queue this until all preceding SENDs have been segmentized, then form a
             //# FIN segment and send it.
+
+            //= https://www.rfc-editor.org/rfc/rfc9293#section-3.6
+            //# A TCP
+            //# implementation will reliably deliver all buffers SENT before the
+            //# connection was CLOSED so a user who expects no data in return need
+            //# only wait to hear the connection was CLOSED successfully to know that
+            //# all their data was received at the destination TCP endpoint.
             if fin_admissible && count == unsent && !(reserve && frto_probe) {
                 flags |= FIN;
                 new_fin = true;
@@ -17160,6 +17861,7 @@ impl Connection {
             startup_room,
             reset,
             challenge,
+            empty_ack,
             syn,
             retransmit,
             probe,
@@ -17228,6 +17930,7 @@ impl Connection {
             startup_room,
             reset,
             challenge,
+            empty_ack,
             syn,
             retransmit,
             probe,
@@ -17346,6 +18049,7 @@ impl Connection {
             && !keepalive
             && !self.ack_pending
             && !challenge
+            && !empty_ack
             && !accecn_third_ack
         {
             return Ok(());
@@ -17356,6 +18060,7 @@ impl Connection {
         let mut urgent_pointer = 0;
         if !pushed_tail
             && !challenge
+            && !empty_ack
             && reset.is_none()
             && !syn
             && let Some(end) = self.snd_up
@@ -17818,6 +18523,7 @@ impl Connection {
             && flags & RST == 0
             && reset.is_none()
             && !challenge
+            && !empty_ack
             && !probe
             && !tlp
             && !keepalive
@@ -18050,7 +18756,7 @@ impl Connection {
             self.timestamp_tick = tick;
             self.set_timestamp_bytes(tick_bytes + timestamp_cost);
         }
-        if !challenge {
+        if !(challenge || empty_ack) {
             if retransmit_burst.is_some() {
                 self.cold.retransmit_burst = retransmit_burst;
                 self.has_retransmit_burst = true;
@@ -18280,7 +18986,7 @@ impl Connection {
             let window = self.restart_window();
             self.congestion.restart_after_idle(window);
         }
-        if !challenge {
+        if !(challenge || empty_ack) {
             if !staged && count != 0 && !keepalive {
                 self.last_sent = now;
             }
@@ -18307,11 +19013,13 @@ impl Connection {
                 self.commit_accecn_ce_ack(accecn_ce_acked);
             }
         }
-        if challenge {
-            self.refresh_challenge_budget(now);
-            self.cold.challenge_ack_sent += 1;
-            self.challenge_ack_pending = false;
-            self.ack_challenge_pending = false;
+        if challenge || empty_ack {
+            if challenge {
+                self.refresh_challenge_budget(now);
+                self.cold.challenge_ack_sent += 1;
+                self.challenge_ack_pending = false;
+            }
+            self.empty_ack_pending = false;
             if timestamp.is_some() {
                 self.last_timestamp_sent_at = Some(now);
             }
@@ -18319,6 +19027,10 @@ impl Connection {
         }
         //= https://www.rfc-editor.org/rfc/rfc7413#section-4.2.2
         //# 2. Advance to SYN-SENT state and update SND.NXT to include the data accordingly.
+
+        //= https://www.rfc-editor.org/rfc/rfc9293#section-3.8
+        //# The amount by which the variables are advanced is the
+        //# length of the data and SYN or FIN flags in the segment.
         let length = count as u32 + u32::from(flags & SYN != 0) + u32::from(flags & FIN != 0);
         if syn && !reserve {
             self.cold.fast_open_option_sent |=
@@ -18376,6 +19088,11 @@ impl Connection {
                 }
                 self.sample_departure = None;
             }
+            //= https://www.rfc-editor.org/rfc/rfc9293#section-3.8
+            //# When the sender creates a segment and transmits it, the sender
+            //# advances SND.NXT.  When the receiver accepts a segment, it advances
+            //# RCV.NXT and sends an acknowledgment.  When the data sender receives
+            //# an acknowledgment, it advances SND.UNA.
             if end.after(self.snd_nxt) {
                 self.send_deadline = None;
                 self.snd_nxt = end;
@@ -18570,11 +19287,6 @@ impl Connection {
         self.last_ack_sent = self.receive.next();
         self.ack_nomem = false;
         self.ack_pending = self.sack_send && (sack_limited || self.receive.has_pending_report());
-        if self.ack_challenge_pending && !self.challenge_ack_pending {
-            self.refresh_challenge_budget(self.now);
-            self.cold.challenge_ack_sent += 1;
-            self.ack_challenge_pending = false;
-        }
         self.ack_deadline = None;
         self.unacked_segments = 0;
         self.unacked_bytes = 0;
@@ -18956,6 +19668,11 @@ impl Connection {
     //= reason=Due RTO clears sample and PRR/SACK recovery, backs off, records exclusive snd_nxt recovery epoch, then sets SYN/head retransmission pending. Output commit re-arms; no emission on timeout alone.
     //# After each retransmit timeout, the highest sequence number transmitted so far is
     //# recorded in the variable recover.
+
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.8
+    //# Because segments may be lost due to errors
+    //# (checksum test failure) or network congestion, TCP uses
+    //# retransmission to ensure delivery of every segment.
     pub(crate) fn timeout(&mut self, now: Instant) -> Result<(), Error> {
         self.update_time(now)?;
         if let Some(p) = &mut self.cold.pmtud {
@@ -18986,6 +19703,15 @@ impl Connection {
             .into_iter()
             .chain(self.application_deadline())
             .min();
+        //= https://www.rfc-editor.org/rfc/rfc9293#section-3.8.3
+        //# (c)  When the number of transmissions of the same segment reaches a
+        //#      threshold R2 greater than R1, close the connection.
+
+        //= https://www.rfc-editor.org/rfc/rfc9293#section-3.9.1.4
+        //# It may happen (if the user-level protocol is not
+        //# well thought out) that the closing side is unable to get rid of all
+        //# its data before timing out.  In this event, CLOSE turns into ABORT,
+        //# and the closing TCP peer gives up.
         if due(terminal_deadline, now) {
             self.terminal(CloseReason::TimedOut);
             return Ok(());
@@ -19149,6 +19875,12 @@ impl Connection {
             //# Therefore, in this situation, an implementation
             //# MUST NOT use either version of the FT sample and hence not
             //# update the RTO (as discussed in [KP87] and [RFC6298]).
+
+            //= https://www.rfc-editor.org/rfc/rfc9293#section-3.8.2
+            //# RFC 6298 describes exponential backoff of RTO
+            //# values, including keeping the backed-off value until a subsequent
+            //# segment with new data has been sent and acknowledged without
+            //# retransmission.
             self.sample = None;
             //= https://www.rfc-editor.org/rfc/rfc8961#section-4
             //# (4)  Each time the RTO is used to detect a loss, the value of the RTO
@@ -19161,9 +19893,9 @@ impl Connection {
             let (window, mss) = (self.congestion.cwnd(), self.mss);
             if let Some(p) = &mut self.cold.pmtud {
                 p.timeout(now, self.snd_una, self.consecutive_timeouts, cooldown);
+                self.observe_pmtud_results();
+                self.refresh_path_mss();
             }
-            self.observe_pmtud_results();
-            self.refresh_path_mss();
             //= https://www.rfc-editor.org/rfc/rfc9293#section-3.8.3
             //# (e) TCP implementations SHOULD inform the application of the delivery
             //# problem (unless such information has been disabled by the application;
@@ -19172,6 +19904,13 @@ impl Connection {
             //= https://www.rfc-editor.org/rfc/rfc9293#section-3.8.3
             //# The value of R1 SHOULD correspond to at least 3 retransmissions, at the
             //# current RTO (SHLD-10).
+
+            //= https://www.rfc-editor.org/rfc/rfc9293#section-3.8.3
+            //# (a)  There are two thresholds R1 and R2 measuring the amount of
+            //#      retransmission that has occurred for the same segment.  R1 and
+            //#      R2 might be measured in time units or as a count of
+            //#      retransmissions (with the current RTO and corresponding backoffs
+            //#      as a conversion factor, if needed).
             if self.consecutive_timeouts == 3 {
                 self.events.raise(Signal::RetransmissionWarning);
                 self.cold.route_advice_pending = true;
@@ -19311,6 +20050,13 @@ impl Connection {
             self.release_corked();
             self.send.mark_push();
         }
+        //= https://www.rfc-editor.org/rfc/rfc9293#section-3.8.6.2.1
+        //# To avoid a resulting deadlock, it is necessary to have a
+        //# timeout to force transmission of data, overriding the SWS avoidance
+        //# algorithm.
+
+        //= https://www.rfc-editor.org/rfc/rfc9293#section-3.8.6.2.1
+        //# (4)  or if the override timeout occurs.
         if due(self.sws_deadline, now) {
             self.sws_deadline = None;
             self.sws_override = true;
@@ -19441,6 +20187,7 @@ impl Connection {
                 && (!defer_pending_ack
                     || self.config.delayed_ack_us == 0
                     || self.last_ack_sent == self.receive.next()))
+            || self.has_rcv_up
             || (self.slow_path && (self.cold.zone.is_some() || self.cold.rcv_up.is_some()))
         {
             return Err(R::SocketOrFeatureIneligible);

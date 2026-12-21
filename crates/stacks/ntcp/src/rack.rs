@@ -773,6 +773,10 @@ impl Rack {
         }
     }
 
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.4
+    //# A segment on the retransmission queue is fully acknowledged if the
+    //# sum of its sequence number and length is less than or equal to the
+    //# acknowledgment value in the incoming segment.
     pub(crate) fn trim_cumulative(&mut self, ack: Seq) {
         #[cfg(all(test, debug_assertions))]
         verify_work::count(|w| w.trim += 1);

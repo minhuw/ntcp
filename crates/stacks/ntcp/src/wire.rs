@@ -1,6 +1,41 @@
 use core::net::IpAddr;
 use ntcp_buffer::TxPart;
 
+//= https://www.rfc-editor.org/rfc/rfc9293#section-3.1
+//# The currently assigned control bits are CWR, ECE, URG, ACK,
+//# PSH, RST, SYN, and FIN.
+//#
+//# CWR:  1 bit
+//#
+//# Congestion Window Reduced (see [6]).
+//#
+//# ECE:  1 bit
+//#
+//# ECN-Echo (see [6]).
+//#
+//# URG:  1 bit
+//#
+//# Urgent pointer field is significant.
+//#
+//# ACK:  1 bit
+//#
+//# Acknowledgment field is significant.
+//#
+//# PSH:  1 bit
+//#
+//# Push function (see the Send Call description in Section 3.9.1).
+//#
+//# RST:  1 bit
+//#
+//# Reset the connection.
+//#
+//# SYN:  1 bit
+//#
+//# Synchronize sequence numbers.
+//#
+//# FIN:  1 bit
+//#
+//# No more data from sender.
 pub const FIN: u8 = 0x01;
 pub const SYN: u8 = 0x02;
 pub const RST: u8 = 0x04;
@@ -22,6 +57,11 @@ pub const ACCECN0_KIND: u8 = 172;
 /// TCP Option Kind 174: AccECN1 (Order 1: EE1B, ECEB, EE0B; RFC 9768 §3.2.3).
 pub const ACCECN1_KIND: u8 = 174;
 
+//= https://www.rfc-editor.org/rfc/rfc9293#section-3.8.1
+//# TCP implementations should not rely on or typically interact
+//# with this IPv4 header field in any way.  It is not a reasonable way
+//# to indicate duplicate sent segments nor to identify duplicate
+//# received segments.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct IpMetadata {
     pub source: IpAddr,
@@ -241,6 +281,36 @@ pub(crate) struct PseudoHeader {
 }
 
 impl PseudoHeader {
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.1
+    //# Pseudo-header components for IPv4:
+    //# Source Address:  the IPv4 source address in network byte order
+    //#
+    //# Destination Address:  the IPv4 destination address in network
+    //# byte order
+    //#
+    //# zero:  bits set to zero
+    //#
+    //# PTCL:  the protocol number from the IP header
+    //#
+    //# TCP Length:  the TCP header length plus the data length in octets
+    //# (this is not an explicitly transmitted quantity but is
+    //# computed), and it does not count the 12 octets of the pseudo-
+    //# header.
+
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.1
+    //# For IPv6, the pseudo-header is defined in Section 8.1 of RFC 8200
+    //# [13] and contains the IPv6 Source Address and Destination Address,
+    //# an Upper-Layer Packet Length (a 32-bit value otherwise equivalent
+    //# to TCP Length in the IPv4 pseudo-header), three bytes of zero
+    //# padding, and a Next Header value, which differs from the IPv6
+    //# header value if there are extension headers present between IPv6
+    //# and TCP.
+
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.9.2
+    //# Any lower-level protocol will have to provide the source address,
+    //# destination address, and protocol fields, and some way to determine
+    //# the "TCP length", both to provide the functional equivalent service
+    //# of IP and to be used in the TCP checksum.
     pub(crate) fn new(ip: IpMetadata) -> Result<Self, WireError> {
         let (limit, addresses) = match (ip.source, ip.destination) {
             (IpAddr::V4(src), IpAddr::V4(dst)) => (
@@ -362,6 +432,22 @@ pub fn checksum(ip: IpMetadata, segment: &[u8]) -> Result<u16, WireError> {
 //= https://www.rfc-editor.org/rfc/rfc7413#section-4.1.1
 //= reason=Invalid incoming Kind 34 lengths discard credential metadata; an unframeable suffix stops traversal without guessing boundaries, preserving validated prefix options and DataOffset payload. Non-SYN credentials are ignored. Strict output, checksum/header and unrelated malformed-option rejection remain enforced.
 //# Options with invalid Length values or without the SYN flag set MUST be ignored.
+
+//= https://www.rfc-editor.org/rfc/rfc9293#section-3.1
+//# Options may occupy space at the end of the TCP header and are a
+//# multiple of 8 bits in length.  All options are included in the
+//# checksum.  An option may begin on any octet boundary.
+
+//= https://www.rfc-editor.org/rfc/rfc9293#section-3.1
+//# Case 2:  An octet of option-kind (Kind), an octet of option-length,
+//# and the actual option-data octets.
+
+//= https://www.rfc-editor.org/rfc/rfc9293#section-3.2.1
+//# Additional RFCs define some other commonly used options that are
+//# recommended to implement for high performance but are not necessary
+//# for basic TCP interoperability.  These are the TCP Selective
+//# Acknowledgment (SACK) Option [22] [26], TCP Timestamp (TS) Option
+//# [47], and TCP Window Scale (WS) Option [47].
 fn walk_options_into(mut bytes: &[u8], outgoing: bool, options: &mut Options) -> Result<(), WireError> {
     let mut fast_open_seen = false;
     while let Some(&kind) = bytes.first() {
@@ -372,6 +458,13 @@ fn walk_options_into(mut bytes: &[u8], outgoing: bool, options: &mut Options) ->
         match kind {
             //= https://www.rfc-editor.org/rfc/rfc9293#section-3.2
             //# This option code indicates the end of the option list.
+
+            //= https://www.rfc-editor.org/rfc/rfc9293#section-3.1
+            //# Note that the list of options may be shorter than the Data Offset
+            //# field might imply.
+
+            //= https://www.rfc-editor.org/rfc/rfc9293#section-3.2
+            //# Kind:  1 byte; Kind == 0.
             0 => {
                 if outgoing && bytes.iter().any(|&b| b != 0) {
                     return Err(WireError::InvalidOption);
@@ -380,6 +473,12 @@ fn walk_options_into(mut bytes: &[u8], outgoing: bool, options: &mut Options) ->
             }
             //= https://www.rfc-editor.org/rfc/rfc9293#section-3.1
             //# Case 1: A single octet of option-kind.
+
+            //= https://www.rfc-editor.org/rfc/rfc9293#section-3.2
+            //# Kind:  1 byte; Kind == 1.
+            //#
+            //# This option code can be used between options, for example, to align
+            //# the beginning of a subsequent option on a word boundary.
             1 => bytes = &bytes[1..],
             _ => {
                 //= https://www.rfc-editor.org/rfc/rfc9293#section-3.1
@@ -403,6 +502,9 @@ fn walk_options_into(mut bytes: &[u8], outgoing: bool, options: &mut Options) ->
                 match kind {
                     //= https://www.rfc-editor.org/rfc/rfc9293#section-3.2
                     //# Length: 1 byte; Length == 4.
+
+                    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.2
+                    //# Kind:  1 byte; Kind == 2.
                     2 if len == 4 => {
                         //= https://www.rfc-editor.org/rfc/rfc9293#section-3.2
                         //# Maximum Segment Size (MSS): 2 bytes.
@@ -438,6 +540,12 @@ fn walk_options_into(mut bytes: &[u8], outgoing: bool, options: &mut Options) ->
                     //= https://www.rfc-editor.org/rfc/rfc7323#section-3.2
                     //= reason=TS has two four-byte fields plus kind/length, padding external to length.
                     //# Length: 10 bytes
+
+                    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.4.1
+                    //# Please note that for modern networks that support high data
+                    //# rates where the connection might start and quickly advance sequence
+                    //# numbers to overlap within the MSL, it is recommended to implement the
+                    //# Timestamp Option as mentioned later in Section 3.4.3.
                     8 if len == 10 && options.timestamps.is_none() => {
                         options.timestamps = Some((
                             u32::from_be_bytes(bytes[2..6].try_into().unwrap()),
@@ -571,6 +679,8 @@ pub(crate) fn write_options(options: &Options, out: &mut [u8; 40]) -> usize {
     n
 }
 
+//= https://www.rfc-editor.org/rfc/rfc9293#section-3.1
+//# The TCP checksum is never optional.
 pub fn parse(ip: IpMetadata, bytes: &[u8]) -> Result<Segment<'_>, WireError> {
     PseudoHeader::new(ip)?.parse(bytes, false)
 }
@@ -608,6 +718,19 @@ fn parse_segment_into<'a>(bytes: &'a [u8], pseudo: Option<u64>, parsed: &mut Res
     }
 }
 
+//= https://www.rfc-editor.org/rfc/rfc9293#section-3.1
+//# Source Port:  16 bits
+//#
+//# The source port number.
+//#
+//# Destination Port:  16 bits
+//#
+//# The destination port number.
+
+//= https://www.rfc-editor.org/rfc/rfc9293#section-3.1
+//# Options:  [TCP Option]; size(Options) == (DOffset-5)*32; present only
+//# when DOffset > 5.  Note that this size expression also includes any
+//# padding trailing the actual options present.
 #[inline]
 fn parse_header(bytes: &[u8], pseudo: Option<u64>) -> Result<Segment<'_>, WireError> {
     if bytes.len() < 20 { return Err(WireError::Truncated); }
@@ -710,6 +833,12 @@ fn validate_and_prepare(ip: IpMetadata, header: Header, options: &[u8]) -> Resul
     Ok((pseudo, ports, option_len))
 }
 
+//= https://www.rfc-editor.org/rfc/rfc9293#section-3.2
+//# This might
+//# not coincide with the end of the TCP header according to the Data
+//# Offset field.  This is used at the end of all options, not the end
+//# of each option, and need only be used if the end of the options
+//# would not otherwise coincide with the end of the TCP header.
 #[inline(always)]
 fn write_raw_options(options: &[u8], area: &mut [u8]) -> Option<u64> {
     let (encoded, padding) = area.split_at_mut(options.len());
@@ -748,6 +877,10 @@ fn write_tcp_header(out: &mut [u8], ports: u32, header: Header, header_len: usiz
     out[18..20].copy_from_slice(&header.urgent_pointer.to_be_bytes());
 }
 
+//= https://www.rfc-editor.org/rfc/rfc9293#section-3.1
+//# The
+//# checksum computation needs to ensure the 16-bit alignment of the
+//# data being summed.
 fn sum_slices<'a>(mut sum: u32, slices: impl IntoIterator<Item = &'a [u8]>) -> u32 {
     let mut odd = None;
     for mut bytes in slices {
@@ -1046,6 +1179,19 @@ mod tests {
     //= type=test
     //# The sender MUST generate it (MUST-2) and the receiver MUST check it
     //# (MUST-3).
+
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.1
+    //= type=test
+    //# Options may occupy space at the end of the TCP header and are a
+    //# multiple of 8 bits in length.  All options are included in the
+    //# checksum.  An option may begin on any octet boundary.
+
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.9.2
+    //= type=test
+    //# Any lower-level protocol will have to provide the source address,
+    //# destination address, and protocol fields, and some way to determine
+    //# the "TCP length", both to provide the functional equivalent service
+    //# of IP and to be used in the TCP checksum.
     #[test]
     fn checksum_reference_and_round_trip() {
         for ip in ips() {
@@ -1092,11 +1238,17 @@ mod tests {
         }
     }
 
-    #[test]
     //= https://www.rfc-editor.org/rfc/rfc9293#section-3.1
     //= type=test
     //# The number of 32-bit words in the TCP header. This indicates where the data begins.
     //# The TCP header (even one including options) is an integer multiple of 32 bits long.
+
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.1
+    //= type=test
+    //# Options:  [TCP Option]; size(Options) == (DOffset-5)*32; present only
+    //# when DOffset > 5.  Note that this size expression also includes any
+    //# padding trailing the actual options present.
+    #[test]
     fn all_offsets_and_truncations() {
         let ip = ips()[0];
         let mut bytes = packet(ip, &[1; 40], &[]);
@@ -1129,6 +1281,20 @@ mod tests {
     //# There is no guarantee that senders will use this option, so receivers MUST
     //# be prepared to process options even if they do not begin on a word
     //# boundary (MUST-64).
+
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.1
+    //= type=test
+    //# Case 2:  An octet of option-kind (Kind), an octet of option-length,
+    //# and the actual option-data octets.
+
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.1
+    //= type=test
+    //# Note that the list of options may be shorter than the Data Offset
+    //# field might imply.
+
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.2
+    //= type=test
+    //# Kind:  1 byte; Kind == 0.
     #[test]
     fn option_alignment_unknowns_and_input_tolerance() {
         let ip = ips()[0];
@@ -1204,16 +1370,18 @@ mod tests {
     //# TCP implementations MUST be prepared to handle
     //# an illegal option length (e.g., zero); a suggested procedure is to
     //# reset the connection and log the error cause (MUST-7).
+
     //= https://www.rfc-editor.org/rfc/rfc9293#section-3.2
     //= type=test
     //# This field may be sent in the initial connection request (i.e., in
     //# segments with the SYN control bit set) and MUST NOT be sent in other
     //# segments (MUST-65).
-    #[test]
+
     //= https://www.rfc-editor.org/rfc/rfc9293#section-3.1
     //= type=test
     //# All TCP Options except End of Option List Option (EOL) and No-Operation (NOP) MUST
     //# have length fields, including all future options (MUST-68).
+    #[test]
     fn malformed_options_and_atomic_output_errors() {
         let ip = ips()[0];
         for raw in [
@@ -1238,6 +1406,14 @@ mod tests {
     //= type=test
     //# The content of the header beyond the End of Option List Option MUST
     //# be header padding of zeros (MUST-69).
+
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.2
+    //= type=test
+    //# This might
+    //# not coincide with the end of the TCP header according to the Data
+    //# Offset field.  This is used at the end of all options, not the end
+    //# of each option, and need only be used if the end of the options
+    //# would not otherwise coincide with the end of the TCP header.
     #[test]
     fn output_padding_capacity_and_max_options() {
         for ip in ips() {
@@ -1547,6 +1723,11 @@ mod tests {
         }
     }
 
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.1
+    //= type=test
+    //# The
+    //# checksum computation needs to ensure the 16-bit alignment of the
+    //# data being summed.
     #[test]
     fn shared_partial_wide_sums_limits_and_stream_encoders() {
         use crate::Payload;
@@ -1691,6 +1872,24 @@ mod tests {
         assert_eq!((p4.parse(&too_long, true).err(), p4.parse(&too_long, false).err()), (Some(WireError::TooLong), Some(WireError::TooLong)));
     }
 
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.2
+    //= type=test
+    //# Kind:  1 byte; Kind == 1.
+    //#
+    //# This option code can be used between options, for example, to align
+    //# the beginning of a subsequent option on a word boundary.
+
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.2
+    //= type=test
+    //# Kind:  1 byte; Kind == 2.
+
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.2.1
+    //= type=test
+    //# Additional RFCs define some other commonly used options that are
+    //# recommended to implement for high performance but are not necessary
+    //# for basic TCP interoperability.  These are the TCP Selective
+    //# Acknowledgment (SACK) Option [22] [26], TCP Timestamp (TS) Option
+    //# [47], and TCP Window Scale (WS) Option [47].
     #[test]
     fn write_options_aligned_ts_sack_bounds_and_carries_sack() {
         let cookie = FastOpenCookie::new(&[9, 8, 7, 6]).unwrap();
@@ -1752,6 +1951,32 @@ mod tests {
         }
     }
 
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.1
+    //= type=test
+    //# Source Port:  16 bits
+    //#
+    //# The source port number.
+    //#
+    //# Destination Port:  16 bits
+    //#
+    //# The destination port number.
+
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.1
+    //= type=test
+    //# Pseudo-header components for IPv4:
+    //# Source Address:  the IPv4 source address in network byte order
+    //#
+    //# Destination Address:  the IPv4 destination address in network
+    //# byte order
+    //#
+    //# zero:  bits set to zero
+    //#
+    //# PTCL:  the protocol number from the IP header
+    //#
+    //# TCP Length:  the TCP header length plus the data length in octets
+    //# (this is not an explicitly transmitted quantity but is
+    //# computed), and it does not count the 12 octets of the pseudo-
+    //# header.
     #[test]
     fn wire_golden_vectors() {
         fn rfc1071_words(mut acc: u32, bytes: &[u8]) -> u32 {
@@ -2117,6 +2342,152 @@ mod tests {
                     };
                     assert_atomic_encode_err(ip, ack_h, &raw, &[], WireError::InvalidOption);
                 }
+            }
+        }
+    }
+
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.1
+    //= type=test
+    //# The currently assigned control bits are CWR, ECE, URG, ACK,
+    //# PSH, RST, SYN, and FIN.
+    //#
+    //# CWR:  1 bit
+    //#
+    //# Congestion Window Reduced (see [6]).
+    //#
+    //# ECE:  1 bit
+    //#
+    //# ECN-Echo (see [6]).
+    //#
+    //# URG:  1 bit
+    //#
+    //# Urgent pointer field is significant.
+    //#
+    //# ACK:  1 bit
+    //#
+    //# Acknowledgment field is significant.
+    //#
+    //# PSH:  1 bit
+    //#
+    //# Push function (see the Send Call description in Section 3.9.1).
+    //#
+    //# RST:  1 bit
+    //#
+    //# Reset the connection.
+    //#
+    //# SYN:  1 bit
+    //#
+    //# Synchronize sequence numbers.
+    //#
+    //# FIN:  1 bit
+    //#
+    //# No more data from sender.
+    #[test]
+    fn control_bits_wire_positions_encode_and_parse() {
+        let single_flags: [(u8, u8); 8] = [
+            (FIN, 0x01),
+            (SYN, 0x02),
+            (RST, 0x04),
+            (PSH, 0x08),
+            (ACK, 0x10),
+            (URG, 0x20),
+            (ECE, 0x40),
+            (CWR, 0x80),
+        ];
+        // Verify each constant maps to its exact RFC 9293 Figure 1 byte-13 literal bit
+        // and that all 8 bits cover byte 13 without overlap.
+        let mut union = 0u8;
+        for &(flag, literal_byte13) in &single_flags {
+            assert_eq!(flag, literal_byte13);
+            assert_eq!(union & literal_byte13, 0);
+            union |= literal_byte13;
+        }
+        assert_eq!(union, 0xff);
+
+        for ip in ips() {
+            // Single-bit encode and literal raw-wire parse for every one of the 8 flags.
+            for &(flag, literal_byte13) in &single_flags {
+                let h = Header {
+                    source_port: 40000,
+                    destination_port: 8080,
+                    sequence: 0x0102_0304,
+                    acknowledgment: 0x0506_0708,
+                    flags: flag,
+                    ae: false,
+                    window: 0x4000,
+                    urgent_pointer: if flag == URG { 0x0010 } else { 0 },
+                };
+                let mut encoded = [0u8; 20];
+                assert_eq!(encode(ip, h, &[], &[], &mut encoded), Ok(20));
+                assert_eq!(encoded[12], 0x50);
+                assert_eq!(encoded[13], literal_byte13);
+                assert_eq!(reference(ip, &encoded), 0);
+
+                // Parse independently constructed raw wire bytes using literal byte 13.
+                let mut raw = [0u8; 20];
+                raw[0..2].copy_from_slice(&40000u16.to_be_bytes());
+                raw[2..4].copy_from_slice(&8080u16.to_be_bytes());
+                raw[4..8].copy_from_slice(&0x0102_0304u32.to_be_bytes());
+                raw[8..12].copy_from_slice(&0x0506_0708u32.to_be_bytes());
+                raw[12] = 0x50;
+                raw[13] = literal_byte13;
+                raw[14..16].copy_from_slice(&0x4000u16.to_be_bytes());
+                raw[18..20].copy_from_slice(&h.urgent_pointer.to_be_bytes());
+                seal(ip, &mut raw);
+                assert_eq!(encoded, raw);
+
+                let parsed = parse(ip, &raw).unwrap();
+                assert_eq!(parsed.header.flags, flag);
+                assert!(!parsed.header.ae);
+                for &(other_flag, other_bit) in &single_flags {
+                    assert_eq!(parsed.header.flags & other_flag != 0, other_bit == literal_byte13);
+                }
+            }
+
+            // Exhaustive 256-combination check across all 8 byte-13 control bits.
+            let pseudo = PseudoHeader::new(ip).unwrap();
+            let ports = (40000u32 << 16) | 8080u32;
+            for mask in 0u8..=0xff {
+                let mut flags = 0u8;
+                if mask & 0x01 != 0 { flags |= FIN; }
+                if mask & 0x02 != 0 { flags |= SYN; }
+                if mask & 0x04 != 0 { flags |= RST; }
+                if mask & 0x08 != 0 { flags |= PSH; }
+                if mask & 0x10 != 0 { flags |= ACK; }
+                if mask & 0x20 != 0 { flags |= URG; }
+                if mask & 0x40 != 0 { flags |= ECE; }
+                if mask & 0x80 != 0 { flags |= CWR; }
+                let h = Header {
+                    source_port: 40000,
+                    destination_port: 8080,
+                    sequence: 0x1122_3344,
+                    acknowledgment: 0x5566_7788,
+                    flags,
+                    ae: false,
+                    window: 0x2000,
+                    urgent_pointer: 0,
+                };
+                let mut out = [0u8; 20];
+                assert_eq!(encode(ip, h, &[], &[], &mut out), Ok(20));
+                assert_eq!((out[12], out[13]), (0x50, mask));
+
+                let mut stream_out = [0u8; 20];
+                assert_eq!(
+                    encode_stream_slice(pseudo, ports, h, None, &[], 0, &mut stream_out, false, false),
+                    Ok(20)
+                );
+                assert_eq!(stream_out, out);
+
+                let parsed = parse(ip, &out).unwrap();
+                assert_eq!(parsed.header.flags, flags);
+                assert_eq!((parsed.header.flags & FIN) != 0, (mask & 0x01) != 0);
+                assert_eq!((parsed.header.flags & SYN) != 0, (mask & 0x02) != 0);
+                assert_eq!((parsed.header.flags & RST) != 0, (mask & 0x04) != 0);
+                assert_eq!((parsed.header.flags & PSH) != 0, (mask & 0x08) != 0);
+                assert_eq!((parsed.header.flags & ACK) != 0, (mask & 0x10) != 0);
+                assert_eq!((parsed.header.flags & URG) != 0, (mask & 0x20) != 0);
+                assert_eq!((parsed.header.flags & ECE) != 0, (mask & 0x40) != 0);
+                assert_eq!((parsed.header.flags & CWR) != 0, (mask & 0x80) != 0);
             }
         }
     }

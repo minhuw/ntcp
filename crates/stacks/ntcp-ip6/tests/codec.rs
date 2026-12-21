@@ -147,6 +147,15 @@ fn protocol_neutral_and_udp_codec() {
     assert_eq!((parse_udp(h.ip.source, h.ip.destination, &big[40..]).unwrap().payload.len(), encode_udp(&mut vec![0; 65584], h, 1, 2, 65528)), (65527, Err(Error::Length)));
 }
 
+//= https://www.rfc-editor.org/rfc/rfc9293#section-3.1
+//= type=test
+//# For IPv6, the pseudo-header is defined in Section 8.1 of RFC 8200
+//# [13] and contains the IPv6 Source Address and Destination Address,
+//# an Upper-Layer Packet Length (a 32-bit value otherwise equivalent
+//# to TCP Length in the IPv4 pseudo-header), three bytes of zero
+//# padding, and a Next Header value, which differs from the IPv6
+//# header value if there are extension headers present between IPv6
+//# and TCP.
 #[test]
 fn fragmentation_opacity_and_srh() {
     let h = hdr(3, 10, 1);

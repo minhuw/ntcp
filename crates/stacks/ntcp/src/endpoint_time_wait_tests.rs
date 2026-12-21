@@ -50,7 +50,9 @@ fn reopened_syn_data_authorization_peer_reservation_and_allocation_failure() {
         let mut rd = [0; 8];
         if count != 0 {
             let obs = b.peek_rx_timestamps(child, count).unwrap().unwrap();
-            assert_eq!((obs.start, obs.end, obs.timestamps, b.read(child, &mut rd), &rd[..count]), (0, count as u64, stamps(111), Ok(count), &b"data"[..count]));
+            // RFC 9293 §3.9.1.3: SYN URG (urgent_pointer=3 -> rcv_up=2) splits "da" from trailing non-urgent bytes.
+            assert_eq!((obs.start, obs.end, obs.timestamps, b.read(child, &mut rd), &rd[..2]), (0, count as u64, stamps(111), Ok(2), &b"da"[..]));
+            assert_eq!((b.urgent_remaining(child), b.read(child, &mut rd[2..]), &rd[..count]), (Ok(0), Ok(count - 2), &b"data"[..count]));
         } else { assert_eq!((b.peek_rx_timestamps(child, 0), b.read(child, &mut rd)), (Ok(None), Err(Error::WouldBlock.into()))); }
         assert_eq!((b.readable_bytes(child), b.rx_timestamp_status(child).unwrap().retained_ranges, b.rx_timestamp_status(old).unwrap()), (Ok(0), 0, old_st));
     } } }

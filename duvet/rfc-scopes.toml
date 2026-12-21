@@ -9,10 +9,10 @@ schema_version = 1
 [[rfc]]
 id = 9293
 document_status = "Standards Track"
-scope_kind = "extracted-requirements"
-scope = "Section 3 keyword requirements plus manual supplements; no full operative audit"
+scope_kind = "full-operative"
+scope = "Full operative document: TCP header format, options, state machine, sequence/ISN/acceptability rules, resets, close/TIME-WAIT, MSS/Nagle/PMTUD/TSO, RTO/retransmission/urgent/SWS/keep-alive, user/lower-level interfaces, and event processing (Sections 1-8 and Appendices A-B); verified erratum 8167 and explicit Linux-compatible or host-boundary deviations are recorded as exceptions"
 extraction = "section-3"
-inventory = "duvet/rfc9293-additions.toml"
+inventory = "duvet/rfc9293-inventory.json"
 
 [[rfc]]
 id = 2018

@@ -82,6 +82,10 @@ fn disabled_linux_options_preserve_native_and_posix_abi() {
     }
 }
 
+//= https://www.rfc-editor.org/rfc/rfc9293#section-3.9.1.2
+//= type=test
+//# However, if a SEND is attempted before the remote socket becomes
+//# specified, an error will be returned.
 #[cfg(feature = "linux")]
 #[test]
 fn unconnected_stream_send_errno_payload_and_sigpipe_match_native() {

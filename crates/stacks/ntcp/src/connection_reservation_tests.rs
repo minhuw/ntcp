@@ -570,6 +570,11 @@ fn fresh_local_rejection_recovery_ecn_pause_and_post_pmtu_probe_gso() {
         assert!(a.transmit_selected(retry - 1, &mut bytes, true).unwrap().is_none());
         a.timeout(retry).unwrap();
         assert!(a.resource_probes == 1 && a.application_deadline() == Some(retry + 3_000_000 * scale));
+        // RFC 9293 §3.5.2: unacceptable future ACK at t=60 emits an empty challenge ACK first.
+        let ch_len = a.transmit_selected(retry, &mut bytes, true).unwrap().unwrap();
+        let mut ch_dep = a.last_departure.unwrap();
+        assert_eq!((ch_len, ch_dep.payload), (20, 0));
+        a.accept_reserved_output(retry, &mut ch_dep, 0, 0, true).unwrap();
         a.transmit_selected(retry, &mut bytes, true).unwrap().unwrap();
         let mut dep = a.last_departure.unwrap();
         assert_eq!(Seq(dep.start), una);

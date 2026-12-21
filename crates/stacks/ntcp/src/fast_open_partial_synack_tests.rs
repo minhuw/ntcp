@@ -59,6 +59,9 @@ fn public_first_ack_capacity_conflicts_and_receiver_driven_completion() {
     }
 }
 
+//= https://www.rfc-editor.org/rfc/rfc9293#section-3.10.7.3
+//= type=test
+//# If SND.UNA < SEG.ACK =< SND.NXT, then the ACK is acceptable.
 #[test]
 fn partial_synack_rtt_repair_and_icmp_or_timeout_keep_fast_open() {
     let ck = &[0x12, 0x34, 0xab, 0xcd][..];

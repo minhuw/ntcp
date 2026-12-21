@@ -915,6 +915,10 @@ impl EndpointConfig {
     }
 }
 
+//= https://www.rfc-editor.org/rfc/rfc9293#section-3.9.1.1
+//# The absence of a
+//# Diffserv field value or security/compartment specification in the
+//# OPEN call indicates the default values must be used.
 impl Default for EndpointConfig {
     fn default() -> Self {
         Self {
@@ -1337,7 +1341,10 @@ impl Slot {
         if let Some(timestamps) = timestamps
             && admitted
         {
-            self.connection.peek_rx_timestamps_into(out.len().min(available), timestamps)?;
+            self.connection.peek_rx_timestamps_into(
+                self.connection.urgent_read_limit(out.len()).min(available),
+                timestamps,
+            )?;
         }
         let result = if terminal {
             self.read_terminal(now, reserved, out).map(|len| (len, false))
@@ -1361,13 +1368,13 @@ impl Slot {
         available: usize,
         admitted: bool,
     ) -> Result<((usize, bool), ReadUpdate), Error> {
-        let waiting = !reserved && self.connection.would_wait_after_read(available, out.len());
         let quiet_clock = self.prepare_read_open(now, reserved)?;
         let (count, update, storage) = if admitted {
             self.connection.consume_stream(out)
         } else {
             self.connection.read_stream(out)?
         };
+        let waiting = !reserved && self.connection.would_wait_after_read(available, count);
         Ok(((count, waiting), self.finalize_read_open(quiet_clock, update, storage, reserved, count != 0)))
     }
 
@@ -1469,6 +1476,15 @@ impl Slot {
         needed.then(|| self.connection.delivered_sent_at()).flatten()
     }
 
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.9.1.1
+    //# The Diffserv field value indicated by the user only impacts outgoing
+    //# packets, may be altered en route through the network, and has no
+    //# direct bearing or relation to received packets.
+
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.9.1.9
+    //# The Differentiated Services field will be specified independently in
+    //# each direction on the connection, so that the receiver application
+    //# will specify the Differentiated Services field used for ACK segments.
     fn ip_header(&self) -> IpHeader {
         IpHeader {
             ip: self.connection.ip,
@@ -2453,6 +2469,11 @@ impl Endpoint {
     //# driven selection of initial sequence numbers (MUST-8), and SHOULD
     //# generate its initial sequence numbers with the expression:
 
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.4.1
+    //# This clock is a 32-bit counter that typically increments at
+    //# least once every roughly 4 microseconds, although it is neither
+    //# assumed to be realtime nor precise, and need not persist across
+    //# reboots.
     fn isn(&mut self, tuple: ScopedTuple) -> u32 {
         //= https://www.rfc-editor.org/rfc/rfc9293#section-3.4.1
         //# SHOULD
@@ -3193,6 +3214,14 @@ impl Endpoint {
         self.listen_scoped(address, None, backlog)
     }
 
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.10.1
+    //# Note that some parts of the remote socket may be
+    //# unspecified in a passive OPEN and are to be filled in by the
+    //# parameters of the incoming SYN segment.
+
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.9.1.1
+    //# If the active/passive flag is set to passive, then this is a call to
+    //# LISTEN for an incoming connection.
     pub fn listen_scoped(
         &mut self,
         address: SocketAddr,
@@ -3274,6 +3303,14 @@ impl Endpoint {
         Ok(ListenerId { slot, generation: self.listener_generations[slot] })
     }
 
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.10.4
+    //# Any outstanding RECEIVEs are returned with "error: closing"
+    //# responses.  Delete TCB, enter CLOSED state, and return.
+
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.10.5
+    //# Any outstanding RECEIVEs should be returned with "error:
+    //# connection reset" responses.  Delete TCB, enter CLOSED state, and
+    //# return.
     pub fn close_listener(&mut self, id: ListenerId) -> Result<(), EndpointError> {
         let has_reserved_child = self
             .listener(id)?
@@ -3374,6 +3411,9 @@ impl Endpoint {
     //# invalid remote IP address (e.g., a broadcast or multicast address)
     //# (MUST-46).
 
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.10.1
+    //# If active and the remote socket is unspecified, return
+    //# "error: remote socket unspecified";
     fn admission(&self, scoped: ScopedTuple) -> Result<(), EndpointError> {
         let tuple = scoped.tuple;
         if !self.admits_zone(scoped)
@@ -3408,6 +3448,12 @@ impl Endpoint {
     //= https://www.rfc-editor.org/rfc/rfc9293#section-3.10.1
     //= reason=Duplicate tuple admission fails without replacing the existing record; independent listener remains legal.
     //# Return "error: connection already exists".
+
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.9.1.4
+    //# Because closing a connection requires communication with the remote
+    //# TCP peer, connections may remain in the closing state for a short
+    //# time.  Attempts to reopen the connection before the TCP peer replies
+    //# to the CLOSE command will result in error responses.
     fn resource_admission(&self, tuple: ScopedTuple) -> Result<(), EndpointError> {
         if tuple.tuple.local.port() == 0 || tuple.tuple.remote.port() == 0 {
             return Err(EndpointError::InvalidAddress);
@@ -4564,6 +4610,19 @@ impl Endpoint {
         self.admission(tuple)
     }
 
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.9.1.1
+    //# A transmission control block (TCB) is created and partially filled in
+    //# with data from the OPEN command parameters.
+
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.9.1.1
+    //# On an active OPEN command, the TCP endpoint will begin the procedure
+    //# to synchronize (i.e., establish) the connection at once.
+
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.9.1.1
+    //# A local connection name will be returned to the user by the TCP
+    //# implementation.  The local connection name can then be used as a
+    //# shorthand term for the connection defined by the <local socket,
+    //# remote socket> pair.
     pub fn connect(
         &mut self,
         now: Instant,
@@ -4611,6 +4670,16 @@ impl Endpoint {
         self.connect_with_receive_authority(now, local, remote, options, None)
     }
 
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.10.1
+    //# Create a new transmission control block (TCB) to hold connection
+    //# state information.  Fill in local socket identifier, remote
+    //# socket, Diffserv field, security/compartment, and user timeout
+    //# information.
+
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.10.1
+    //# if active and the remote
+    //# socket is specified, issue a SYN segment.  An initial send
+    //# sequence number (ISS) is selected.
     pub fn connect_with_receive_authority(
         &mut self,
         now: Instant,
@@ -4813,7 +4882,10 @@ impl Endpoint {
     //# When a TCP connection is OPENed passively and a packet arrives with a
     //# completed IP Source Route Option (containing a return route), TCP
     //# implementations MUST save the return route and use it for all
-    //# segments sent on this connection (MUST-53).  If a different source
+    //# segments sent on this connection (MUST-53).
+
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.9.2.1
+    //# If a different source
     //# route arrives in a later segment, the later definition SHOULD
     //# override the earlier one (SHLD-24).
     fn save_ipv4_options(slot: &mut Slot, options: Ipv4Options, route: Option<SourceRoute>) {
@@ -4843,6 +4915,12 @@ impl Endpoint {
     //= https://www.rfc-editor.org/rfc/rfc9293#section-3.9.1.1
     //# The optional "local IP address" parameter MUST be supported to allow
     //# the specification of the local IP address (MUST-43).
+
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.9.1.1
+    //# For an active OPEN call, a specified "local IP address" parameter
+    //# will be used for opening the connection.  If the parameter is
+    //# unspecified, the host will choose an appropriate local IP address
+    //# (see RFC 1122, Section 3.3.4.2).
     pub fn connect_with_source(
         &mut self,
         now: Instant,
@@ -5319,6 +5397,18 @@ impl Endpoint {
     //# In the <RST> segment,
     //# SEG.TSecr SHOULD be set to SEG.TSval from the incoming segment and
     //# SEG.TSval SHOULD be set to zero.
+
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.5.2
+    //# As a general rule, reset (RST) is sent whenever a segment arrives
+    //# that apparently is not intended for the current connection.  A reset
+    //# must not be sent if it is not clear that this is the case.
+
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.5.2
+    //# If the incoming segment has the ACK bit set, the reset takes its
+    //# sequence number from the ACK field of the segment; otherwise, the
+    //# reset has sequence number zero and the ACK field is set to the
+    //# sum of the sequence number and segment length of the incoming
+    //# segment.  The connection remains in the CLOSED state.
     fn reset_for(
         &mut self,
         ip: IpMetadata,
@@ -6523,6 +6613,10 @@ impl Endpoint {
         if let Some(listener) = self.match_listener(tuple.tuple.local, zone) {
             //= https://www.rfc-editor.org/rfc/rfc9293#section-3.10.7.2
             //# An incoming RST should be ignored.  Return.
+
+            //= https://www.rfc-editor.org/rfc/rfc9293#section-3.5.3
+            //# The receiver of a RST first validates it, then changes state.  If the
+            //# receiver was in the LISTEN state, it ignores it.
             if segment.header.flags & RST != 0 {
                 self.drop_segment(DropReason::TcpReset, tuple, segment);
                 return Ok(InputDisposition::Dropped);
@@ -6561,6 +6655,11 @@ impl Endpoint {
             }
             //= https://www.rfc-editor.org/rfc/rfc9293#section-3.10.7.2
             //# Drop the segment and return.
+
+            //= https://www.rfc-editor.org/rfc/rfc9293#section-3.10.7.4
+            //# Do not process the FIN if the state is CLOSED, LISTEN, or SYN-
+            //# SENT since the SEG.SEQ cannot be validated; drop the segment
+            //# and return.
             if segment.header.flags & SYN == 0 {
                 self.drop_segment(DropReason::TcpFlags, tuple, segment);
                 return Ok(InputDisposition::Dropped);
@@ -6606,11 +6705,20 @@ impl Endpoint {
                 listener, None, tuple, arrival_link, iss, None, traffic_class, options, route, segment, timestamps,
             );
         }
+        //= https://www.rfc-editor.org/rfc/rfc9293#section-3.5.2
+        //# 1.  If the connection does not exist (CLOSED), then a reset is sent
+        //#     in response to any incoming segment except another reset.  A SYN
+        //#     segment that does not match an existing connection is rejected by
+        //#     this means.
         self.reset_for(ip, zone, segment, route);
         self.drop_segment(DropReason::NoSocket, tuple, segment);
         Ok(InputDisposition::Dropped)
     }
 
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.10.7.2
+    //# If the listen was not fully specified (i.e.,
+    //# the remote socket was not fully specified), then the
+    //# unspecified fields should be filled in now.
     #[allow(clippy::too_many_arguments)]
     fn open_passive_child(
         &mut self,
@@ -7028,6 +7136,12 @@ impl Endpoint {
         //# |  An incoming SYN with an invalid source address MUST be ignored
         //# |  either by TCP or by the IP layer [(MUST-63)] (see
         //# |  Section 3.2.1.3).
+
+        //= https://www.rfc-editor.org/rfc/rfc9293#section-3.9.2.3
+        //# This prevents connection state and replies from being erroneously
+        //# generated, and implementers should note that this guidance is
+        //# applicable to all incoming segments, not just SYNs, as specifically
+        //# indicated in RFC 1122.
         if bytes.len() > u16::MAX as usize {
             return Ok(self.drop_input(DropReason::PktTooBig, ip, bytes));
         }
@@ -7153,6 +7267,15 @@ impl Endpoint {
     //# the timestamp contained in the incoming SYN is equal to the last
     //# timestamp seen on the connection in the TIME-WAIT state (for that
     //# direction of the data transfer).
+
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.10.7.4
+    //# Note that for the TIME-WAIT state, there is an improved
+    //# algorithm described in [40] for handling incoming SYN
+    //# segments that utilizes timestamps rather than relying on the
+    //# sequence number check described here.  When the improved
+    //# algorithm is implemented, the logic above is not applicable
+    //# for incoming SYN segments with Timestamp Options, received
+    //# on a connection in the TIME-WAIT state.
     #[allow(clippy::too_many_arguments)]
     fn reopen_time_wait(
         &mut self,
@@ -7203,6 +7326,8 @@ impl Endpoint {
         .map(Some)
     }
 
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.10.2
+    //# Otherwise, return "error: connection does not exist".
     #[inline]
     fn write_slot(&mut self, id: ConnectionId) -> Result<WriteSlot<'_>, EndpointError> {
         let slot = id.retained_slot_mut(&mut self.slots)?;
@@ -7584,6 +7709,25 @@ impl Endpoint {
         })
     }
 
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.9.1.2
+    //# This call causes the data contained in the indicated user buffer to
+    //# be sent on the indicated connection.  If the connection has not been
+    //# opened, the SEND is considered an error.
+
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.9.1.2
+    //# If
+    //# PUSH flags are not implemented, then the sending TCP peer: (1) MUST
+    //# NOT buffer data indefinitely (MUST-60), and (2) MUST set the PSH bit
+    //# in the last buffered segment (i.e., when there is no more queued data
+    //# to be sent) (MUST-61).
+
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.9.1.2
+    //# If no remote socket was specified in the OPEN, but the connection is
+    //# established (e.g., because a LISTENing connection has become specific
+    //# due to a remote segment arriving for the local socket), then the
+    //# designated buffer is sent to the implied remote socket.  Users who
+    //# make use of OPEN with an unspecified remote socket can make use of
+    //# SEND without ever explicitly knowing the remote socket address.
     pub fn write(&mut self, id: ConnectionId, bytes: &[u8]) -> Result<usize, EndpointError> {
         self.write_with_push(id, bytes, true)
     }
@@ -8188,6 +8332,11 @@ impl Endpoint {
         })
     }
 
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.9.1.3
+    //# To distinguish among several outstanding RECEIVEs and to take care of
+    //# the case that a buffer is not completely filled, the return code is
+    //# accompanied by both a buffer pointer and a byte count indicating the
+    //# actual length of the data received.
     pub fn read(&mut self, id: ConnectionId, out: &mut [u8]) -> Result<usize, EndpointError> {
         self.stream_io(id)?.read(out)
     }
@@ -8208,6 +8357,13 @@ impl Endpoint {
         Ok(self.slot(id)?.connection.terminal_readable_bytes())
     }
 
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.9.1.4
+    //# This command causes the connection specified to be closed.  If the
+    //# connection is not open or the calling process is not authorized to
+    //# use this connection, an error is returned.
+
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.10.4
+    //# Otherwise, return "error: connection does not exist".
     /// Queues the FIN after the data written, as Linux's tcp_shutdown
     /// appends it to the write queue (tcp_send_fin). On a connection whose
     /// output is reserved it is queued at once and leaves once the
@@ -8226,6 +8382,14 @@ impl Endpoint {
     //# The behavior
     //# is subject to the implementation's resource management concerns, as
     //# noted in [41].
+
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.9.1.6
+    //# This command causes all pending SENDs and RECEIVES to be aborted, the
+    //# TCB to be removed, and a special RST message to be sent to the remote
+    //# TCP peer of the connection.
+
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.10.5
+    //# Otherwise, return "error: connection does not exist".
     pub fn abort(&mut self, id: ConnectionId) -> Result<(), EndpointError> {
         self.reject_if_output_reserved(id)?;
         let _ = self.retained_slot(id)?;
@@ -8268,6 +8432,10 @@ impl Endpoint {
     }
     // Shared by the tuple-routed and the Host-correlated entrypoints, after
     // reservation and clock checks.
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.9.1.8
+    //# *  ICMP error message arrived (see Section 3.9.2.2 for description of
+    //#    handling each ICMP message type since some message types need to
+    //#    be suppressed from generating reports to the application)
     fn deliver_network_error(
         &mut self,
         index: usize,
@@ -8857,6 +9025,8 @@ impl Endpoint {
         self.retained_slot(id).is_ok_and(|slot| slot.mapped)
     }
 
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.10.6
+    //# Otherwise, return "error: connection does not exist".
     pub fn state(&self, id: ConnectionId) -> Result<State, EndpointError> {
         Ok(self.slot(id)?.connection.state())
     }
@@ -8933,6 +9103,20 @@ impl Endpoint {
 
     //= https://www.rfc-editor.org/rfc/rfc9293#section-3.9.1.8
     //# However, the conditions that are reported asynchronously to the application MUST include:
+
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.9.1
+    //# In providing interprocess communication facilities, the TCP
+    //# implementation must not only accept commands, but must also return
+    //# information to the processes it serves.  The latter consists of:
+    //#
+    //# (a)  general information about a connection (e.g., interrupts, remote
+    //#      close, binding of unspecified remote socket).
+    //#
+    //# (b)  replies to specific user commands indicating success or various
+    //#      types of failure.
+
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.9.1.8
+    //# *  Excessive retransmissions (see Section 3.8.3)
     pub fn next_event(&mut self) -> Option<Event> {
         self.next_event_with_state(|events, _| events)
     }
@@ -8952,9 +9136,9 @@ impl Endpoint {
             });
         }
         //= https://www.rfc-editor.org/rfc/rfc9293#section-3.8.3
-        //# When the number of transmissions of the same segment reaches or
-        //# exceeds threshold R1, pass negative advice (see Section 3.3.1.4
-        //# of [19]) to the IP layer, to trigger dead-gateway diagnosis.
+        //# (b)  When the number of transmissions of the same segment reaches or
+        //#      exceeds threshold R1, pass negative advice (see Section 3.3.1.4
+        //#      of [19]) to the IP layer, to trigger dead-gateway diagnosis.
 
         // Traceability limitation: RouteAdvice supplies the core boundary; actual
         // gateway diagnosis belongs to the IP layer.

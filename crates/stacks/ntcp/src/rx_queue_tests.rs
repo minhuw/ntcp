@@ -46,6 +46,12 @@ fn assert_ranges(r: &Window) {
 
 fn blk(start: Seq, l: u32, u: u32) -> Option<(u32, u32)> { Some((start.wrapping_add(l).0, start.wrapping_add(u).0)) }
 
+//= https://www.rfc-editor.org/rfc/rfc9293#section-3.4
+//= type=test
+//# The numbering
+//# scheme of octets within a segment is as follows: the first data octet
+//# immediately following the header is the lowest numbered, and the
+//# following octets are numbered consecutively.
 #[test]
 fn merged_report_history_empty_in_order_and_clear() {
     for start in [Seq(0), Seq(u32::MAX - 63)] {

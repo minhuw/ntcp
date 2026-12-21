@@ -85,6 +85,11 @@ fn frag_data(v6: bool, proto: u8, id: u32, opts: OutgoingIpv4Options, data: &[u8
 //# the entire ICMPv6 message, starting with the ICMPv6 message type field, and
 //# prepended with a "pseudo-header" of IPv6 header fields, as specified in
 //# [IPv6, Section 8.1]. The Next Header value used in the pseudo-header is 58.
+
+//= https://www.rfc-editor.org/rfc/rfc9293#section-3.9.2.2
+//= type=test
+//# The necessary demultiplexing information can be found in
+//# the IP header contained within the ICMP message.
 #[test]
 fn icmp_quotes_tcp_udp_other_and_validation() {
     for v6 in families() {

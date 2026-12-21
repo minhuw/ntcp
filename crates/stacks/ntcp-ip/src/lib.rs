@@ -484,6 +484,13 @@ pub fn encode_shared_header(packet: &mut [u8], transmit: ntcp::Transmit, timesta
 fn encode_present(packet: &mut [u8], header: Header, protocol: u8, transport_len: usize, area: Area<'_>, present: usize) -> Result<usize, Error> {
     let (IpAddr::V4(source), IpAddr::V4(destination)) = (header.ip.source, header.ip.destination) else { return Err(Error::Version); };
     let mut options = [0; 40];
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.9.2.1
+    //# If the lower level is IP (or other protocol that provides this
+    //# feature) and source routing is used, the interface must allow the
+    //# route information to be communicated.  This is especially important
+    //# so that the source and destination addresses used in the TCP checksum
+    //# be the originating source and ultimate destination.  It is also
+    //# important to preserve the return route to answer connection requests.
     let (destination, option_len) = option_area(header.ipv4_options, source, destination, area, &mut options)?;
     let header_len = IPV4_HEADER + option_len;
     let total_len = transport_len.checked_add(header_len).ok_or(Error::Length)?;
@@ -515,6 +522,15 @@ fn encode_present(packet: &mut [u8], header: Header, protocol: u8, transport_len
     //# SHOULD pass the current Differentiated Services field value without
     //# change to the IP layer, when it sends segments on the connection
     //# (SHLD-22).
+
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.9.1.9
+    //# The Differentiated Services field includes the 6-bit Differentiated
+    //# Services Codepoint (DSCP) value.
+
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.9.2
+    //# Diffserv field:  The IP header value for the Diffserv field is given
+    //# by the user.  This includes the bits of the Diffserv Codepoint
+    //# (DSCP).
     out[1] = (header.dscp << 2) | (header.ecn & 3);
     out[9] = protocol;
     out[12..16].copy_from_slice(&source.octets());

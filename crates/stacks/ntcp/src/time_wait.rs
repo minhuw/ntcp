@@ -213,6 +213,10 @@ pub(crate) fn fresh_syn(old_ts: bool, ts_latest: u32, rcv_nxt: Seq, syn: &Segmen
     }
 }
 
+//= https://www.rfc-editor.org/rfc/rfc9293#section-3.6.1
+//# (1)  assigns its initial sequence number for the new connection to be
+//# larger than the largest sequence number it used on the previous
+//# connection incarnation, and
 pub(crate) fn reincarnation_iss(snd_nxt: Seq, candidate: u32) -> u32 {
     if Seq(candidate).after(snd_nxt) { candidate } else { snd_nxt.wrapping_add(1 + candidate % 0x7fff_ffff).0 }
 }

@@ -966,6 +966,17 @@ impl Owner {
     fn admission_command(&self, op: &Op) -> bool {
         matches!(op, Op::SetFastOpenClientEnabled(_) | Op::SetFastOpenClientDefaultPolicy(_) | Op::SetDestinationRoute(..))
     }
+
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.10.3
+    //# Queue for processing after entering ESTABLISHED state.  If there
+    //# is no room to queue this request, respond with "error:
+    //# insufficient resources".
+
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.10.3
+    //# If insufficient incoming segments are queued to satisfy the
+    //# request, queue the request.  If there is no queue space to
+    //# remember the RECEIVE, respond with "error: insufficient
+    //# resources".
     fn admission_full(&self, request: &Request) -> bool {
         if self.admission_command(&request.op) { return false; }
         let closing = matches!(request.op, Op::Close);
@@ -1721,6 +1732,10 @@ impl Owner {
         let _ = self.endpoint.release(cid);
         let _ = self.collect_paths();
     }
+
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.9.1.2
+    //# However, if a SEND is attempted before the remote socket becomes
+    //# specified, an error will be returned.
     fn send_state(&mut self, id: u64) -> Result<ConnectionId> {
         let s = self.sockets.get_mut(&id).ok_or(EBADF)?;
         let Handle::Connection(cid) = s.handle else { return Err(EPIPE) };
@@ -2065,6 +2080,10 @@ impl Owner {
                 }
                 return Err(EINPROGRESS);
             }
+            //= https://www.rfc-editor.org/rfc/rfc9293#section-3.9.1.3
+            //# If no OPEN precedes this command or the
+            //# calling process is not authorized to use this connection, an error is
+            //# returned.
             Op::Read(cap) | Op::Peek(cap) | Op::ReadTo(cap, _, _, _) => {
                 let (foreign, peek) = (matches!(op, Op::ReadTo(..)), matches!(op, Op::Peek(_) | Op::ReadTo(..)));
                 let Handle::Connection(cid) = s.handle else {
@@ -2237,6 +2256,10 @@ impl Owner {
                 }
                 self.cancel_unused_backend_timestamps();
             }
+            //= https://www.rfc-editor.org/rfc/rfc9293#section-3.9.1.4
+            //# This command causes the connection specified to be closed.  If the
+            //# connection is not open or the calling process is not authorized to
+            //# use this connection, an error is returned.
             Op::Shutdown(how) => {
                 let Handle::Connection(cid) = s.handle else { return Err(ENOTCONN) };
                 if matches!(self.endpoint.state(cid), Ok(State::Closed | State::TimeWait)) { return Err(ENOTCONN); }

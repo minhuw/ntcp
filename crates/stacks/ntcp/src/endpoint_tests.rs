@@ -84,6 +84,60 @@ fn in_opt(e: &mut Endpoint, now: u64, ip: IpMetadata, o: Ipv4Options, b: &[u8]) 
 fn in_ts(e: &mut Endpoint, now: u64, ip: IpMetadata, b: &[u8], ts: RxPacketTimestamps) -> InputDisposition { e.input_with_timestamps(now, ip, 0, Ipv4Options::default(), b, ts).unwrap() }
 fn abort_rel(e: &mut Endpoint, id: ConnectionId, now: u64) { e.abort(id).unwrap(); e.release(id).unwrap(); packets(e, now); }
 
+//= https://www.rfc-editor.org/rfc/rfc9293#section-3.10.2
+//= type=test
+//# Otherwise, return "error: connection does not exist".
+
+//= https://www.rfc-editor.org/rfc/rfc9293#section-3.10.4
+//= type=test
+//# Any outstanding RECEIVEs are returned with "error: closing"
+//# responses.  Delete TCB, enter CLOSED state, and return.
+
+//= https://www.rfc-editor.org/rfc/rfc9293#section-3.10.6
+//= type=test
+//# Otherwise, return "error: connection does not exist".
+
+//= https://www.rfc-editor.org/rfc/rfc9293#section-3.9.1
+//= type=test
+//# In providing interprocess communication facilities, the TCP
+//# implementation must not only accept commands, but must also return
+//# information to the processes it serves.  The latter consists of:
+//#
+//# (a)  general information about a connection (e.g., interrupts, remote
+//#      close, binding of unspecified remote socket).
+//#
+//# (b)  replies to specific user commands indicating success or various
+//#      types of failure.
+
+//= https://www.rfc-editor.org/rfc/rfc9293#section-3.9.1.1
+//= type=test
+//# If the active/passive flag is set to passive, then this is a call to
+//# LISTEN for an incoming connection.
+
+//= https://www.rfc-editor.org/rfc/rfc9293#section-3.9.1.1
+//= type=test
+//# A transmission control block (TCB) is created and partially filled in
+//# with data from the OPEN command parameters.
+
+//= https://www.rfc-editor.org/rfc/rfc9293#section-3.9.1.1
+//= type=test
+//# On an active OPEN command, the TCP endpoint will begin the procedure
+//# to synchronize (i.e., establish) the connection at once.
+
+//= https://www.rfc-editor.org/rfc/rfc9293#section-3.9.1.2
+//= type=test
+//# This call causes the data contained in the indicated user buffer to
+//# be sent on the indicated connection.  If the connection has not been
+//# opened, the SEND is considered an error.
+
+//= https://www.rfc-editor.org/rfc/rfc9293#section-3.9.1.2
+//= type=test
+//# If no remote socket was specified in the OPEN, but the connection is
+//# established (e.g., because a LISTENing connection has become specific
+//# due to a remote segment arriving for the local socket), then the
+//# designated buffer is sent to the implied remote socket.  Users who
+//# make use of OPEN with an unspecified remote socket can make use of
+//# SEND without ever explicitly knowing the remote socket address.
 #[test]
 fn endpoint_transfer_loss_limits_and_listener_lifecycle() {
     let ((mut a, mut b, _, client, server), (local, remote)) = (est(), addresses());
@@ -159,6 +213,13 @@ fn endpoint_transfer_loss_limits_and_listener_lifecycle() {
     a.write(repl, b"new incarnation").unwrap(); pump(&mut a, &mut b, 1); read_eq(&mut b, accepted, b"new incarnation");
 }
 
+//= https://www.rfc-editor.org/rfc/rfc9293#section-3.6
+//= type=test
+//# A TCP
+//# implementation will reliably deliver all buffers SENT before the
+//# connection was CLOSED so a user who expects no data in return need
+//# only wait to hear the connection was CLOSED successfully to know that
+//# all their data was received at the destination TCP endpoint.
 #[test]
 fn seeded_duplex_network_faults_preserve_every_byte_and_eventually_close() {
     for trial in 1..=3usize {
@@ -214,14 +275,55 @@ fn input_header(endpoint: &mut Endpoint, ip: IpMetadata, header: wire::Header) -
     endpoint.input(0, ip, &enc(ip, header, &[], &[])).unwrap()
 }
 
+//= https://www.rfc-editor.org/rfc/rfc9293#section-3.5.2
+//= type=test
+//# 1.  If the connection does not exist (CLOSED), then a reset is sent
+//#     in response to any incoming segment except another reset.  A SYN
+//#     segment that does not match an existing connection is rejected by
+//#     this means.
+
+//= https://www.rfc-editor.org/rfc/rfc9293#section-3.8.3
+//= type=test
+//# (b)  When the number of transmissions of the same segment reaches or
+//#      exceeds threshold R1, pass negative advice (see Section 3.3.1.4
+//#      of [19]) to the IP layer, to trigger dead-gateway diagnosis.
+
+//= https://www.rfc-editor.org/rfc/rfc9293#section-3.9.1.1
+//= type=test
+//# A local connection name will be returned to the user by the TCP
+//# implementation.  The local connection name can then be used as a
+//# shorthand term for the connection defined by the <local socket,
+//# remote socket> pair.
+
+//= https://www.rfc-editor.org/rfc/rfc9293#section-3.9.1.1
+//= type=test
+//# For an active OPEN call, a specified "local IP address" parameter
+//# will be used for opening the connection.  If the parameter is
+//# unspecified, the host will choose an appropriate local IP address
+//# (see RFC 1122, Section 3.3.4.2).
+
+//= https://www.rfc-editor.org/rfc/rfc9293#section-3.9.1.6
+//= type=test
+//# This command causes all pending SENDs and RECEIVES to be aborted, the
+//# TCB to be removed, and a special RST message to be sent to the remote
+//# TCP peer of the connection.
+
+//= https://www.rfc-editor.org/rfc/rfc9293#section-3.9.1.8
+//= type=test
+//# *  ICMP error message arrived (see Section 3.9.2.2 for description of
+//#    handling each ICMP message type since some message types need to
+//#    be suppressed from generating reports to the application)
+
+//= https://www.rfc-editor.org/rfc/rfc9293#section-3.9.1.8
+//= type=test
+//# *  Excessive retransmissions (see Section 3.8.3)
+
+//= https://www.rfc-editor.org/rfc/rfc9293#section-3.9.1.8
+//= type=test
+//# *  Urgent pointer advance (see Section 3.8.5)
 #[test]
 fn route_advice_controls_errors_resets_and_async_reports() {
     let (local, remote) = addresses();
-    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.8.3
-    //= type=test
-    //# When the number of transmissions of the same segment reaches or
-    //# exceeds threshold R1, pass negative advice (see Section 3.3.1.4
-    //# of [19]) to the IP layer, to trigger dead-gateway diagnosis.
     let (mut a, mut b, l, _) = endpoints(); deliver(&mut b, 0, packets(&mut a, 0)); packets(&mut b, 0);
     for _ in 0..3 { let t = b.next_deadline().unwrap(); step_to(&mut b, t); }
     assert_eq!((b.next_event(), b.next_event(), b.accept(l)), (Some(Event::RouteAdvice(srv_tuple())), None, Err(Error::WouldBlock.into())));
@@ -426,13 +528,13 @@ fn passive_network_errors_quotes_capacity_and_active_isolation() {
     assert!(matches!(b.next_event(), Some(Event::Connection(id, e)) if id == active && e.network_error == Some(NetworkError::HardUnreachable)) && b.next_event().is_none());
 }
 
-#[test]
 //= https://www.rfc-editor.org/rfc/rfc9293#section-3.4.1
 //= type=test
 //= reason=Checks the clock progression, wraparound, and its addition to an independently assembled HMAC input.
 //# A TCP implementation MUST use the above type of "clock" for clock-
 //# driven selection of initial sequence numbers (MUST-8), and SHOULD
 //# generate its initial sequence numbers with the expression:
+
 //= https://www.rfc-editor.org/rfc/rfc9293#section-3.4.1
 //= type=test
 //# SHOULD
@@ -444,6 +546,20 @@ fn passive_network_errors_quotes_capacity_and_active_isolation() {
 //# function (PRF) of the connection's identifying parameters ("localip,
 //# localport, remoteip, remoteport") and a secret key ("secretkey")
 //# (SHLD-1).
+
+//= https://www.rfc-editor.org/rfc/rfc9293#section-3.4.1
+//= type=test
+//# This clock is a 32-bit counter that typically increments at
+//# least once every roughly 4 microseconds, although it is neither
+//# assumed to be realtime nor precise, and need not persist across
+//# reboots.
+
+//= https://www.rfc-editor.org/rfc/rfc9293#section-3.10.1
+//= type=test
+//# if active and the remote
+//# socket is specified, issue a SYN segment.  An initial send
+//# sequence number (ISS) is selected.
+#[test]
 fn isn_clock_wrap_prf_and_same_tick_reopen() {
     use hmac::{Hmac, Mac};
     let (tuple, mut endpoint) = (cli_tuple(), ep(config(), 7)); let first = opened_isn(&mut endpoint, 0, tuple);
@@ -463,17 +579,47 @@ fn isn_clock_wrap_prf_and_same_tick_reopen() {
     abort_rel(&mut a, c, 0); a.connect(0, tuple.local, tuple.remote).unwrap(); assert_ne!(s1, hdr(&packets(&mut a, 0)[0]).sequence);
 }
 
-#[test]
 //= https://www.rfc-editor.org/rfc/rfc9293#section-3.10.7.2
 //= type=test
 //= reason=LISTEN ACK/SYN-ACK/FIN-ACK reset sequence is checked; bounded reset_for output.
 //# Any acknowledgment is bad if it arrives on a connection still in the LISTEN state. An
 //# acceptable reset segment should be formed for any arriving ACK-bearing segment. The RST
 //# should be formatted as follows: <SEQ=SEG.ACK><CTL=RST>
+
 //= https://www.rfc-editor.org/rfc/rfc9293#section-3.10.7.2
 //= type=test
 //= reason=Drops no-SYN, no-ACK non-RST input before allocating a child.
 //# This should not be reached. Drop the segment and return.
+
+//= https://www.rfc-editor.org/rfc/rfc9293#section-3.10.1
+//= type=test
+//# Note that some parts of the remote socket may be
+//# unspecified in a passive OPEN and are to be filled in by the
+//# parameters of the incoming SYN segment.
+
+//= https://www.rfc-editor.org/rfc/rfc9293#section-3.10.5
+//= type=test
+//# Any outstanding RECEIVEs should be returned with "error:
+//# connection reset" responses.  Delete TCB, enter CLOSED state, and
+//# return.
+
+//= https://www.rfc-editor.org/rfc/rfc9293#section-3.10.7.2
+//= type=test
+//# If the listen was not fully specified (i.e.,
+//# the remote socket was not fully specified), then the
+//# unspecified fields should be filled in now.
+
+//= https://www.rfc-editor.org/rfc/rfc9293#section-3.5.2
+//= type=test
+//# As a general rule, reset (RST) is sent whenever a segment arrives
+//# that apparently is not intended for the current connection.  A reset
+//# must not be sent if it is not clear that this is the case.
+
+//= https://www.rfc-editor.org/rfc/rfc9293#section-3.5.3
+//= type=test
+//# The receiver of a RST first validates it, then changes state.  If the
+//# receiver was in the LISTEN state, it ignores it.
+#[test]
 fn listen_state_passive_bind_port_sharing_ack_aggregation_and_broadcast() {
     let ((local, remote), mut b) = (addresses(), ep(config(), 2));
     let (ip, header, l) = (ip_meta(local, remote), raw_hdr(local.port(), remote.port(), 100, 12345, 0), b.listen(remote, 4).unwrap());
@@ -856,11 +1002,30 @@ fn classic_ecn_opt_out_and_syn_timeout_fallback() {
     }
 }
 
-#[test]
 //= https://www.rfc-editor.org/rfc/rfc3168#section-5.2
 //= type=test
 //= reason=Endpoint corrupts the checksum of actual ECT data and submits it with CE; receiver drops without feedback or bytes. Sender timeout reduces cwnd and retransmits that same sequence/payload Not-ECT without CWR.
 //# Similarly, if a CE packet is dropped later in the network due to corruption (bit errors), the end nodes should still invoke congestion control, just as TCP would today in response to a dropped data packet.
+
+//= https://www.rfc-editor.org/rfc/rfc9293#section-3.10.1
+//= type=test
+//# Create a new transmission control block (TCB) to hold connection
+//# state information.  Fill in local socket identifier, remote
+//# socket, Diffserv field, security/compartment, and user timeout
+//# information.
+
+//= https://www.rfc-editor.org/rfc/rfc9293#section-3.9.1.1
+//= type=test
+//# The Diffserv field value indicated by the user only impacts outgoing
+//# packets, may be altered en route through the network, and has no
+//# direct bearing or relation to received packets.
+
+//= https://www.rfc-editor.org/rfc/rfc9293#section-3.9.1.9
+//= type=test
+//# The Differentiated Services field will be specified independently in
+//# each direction on the connection, so that the receiver application
+//# will specify the Differentiated Services field used for ACK segments.
+#[test]
 fn ecn_corrupt_dscp_and_stream_controls() {
     let (mut a, mut b, _, client, server) = est(); a.write(client, &[1; 64]).unwrap();
     let data = ecn_packet(&mut a, 1); assert_eq!(data.0.ecn, 2);
@@ -923,10 +1088,23 @@ fn assert_route(pkt: Transmit, bytes: &[u8], hops: &[u8]) {
 
 //= https://www.rfc-editor.org/rfc/rfc9293#section-3.9.2.1
 //= type=test
+//# If the lower level is IP (or other protocol that provides this
+//# feature) and source routing is used, the interface must allow the
+//# route information to be communicated.  This is especially important
+//# so that the source and destination addresses used in the TCP checksum
+//# be the originating source and ultimate destination.  It is also
+//# important to preserve the return route to answer connection requests.
+
+//= https://www.rfc-editor.org/rfc/rfc9293#section-3.9.2.1
+//= type=test
 //# When a TCP connection is OPENed passively and a packet arrives with a
 //# completed IP Source Route Option (containing a return route), TCP
 //# implementations MUST save the return route and use it for all
-//# segments sent on this connection (MUST-53).  If a different source
+//# segments sent on this connection (MUST-53).
+
+//= https://www.rfc-editor.org/rfc/rfc9293#section-3.9.2.1
+//= type=test
+//# If a different source
 //# route arrives in a later segment, the later definition SHOULD
 //# override the earlier one (SHLD-24).
 #[test]
@@ -1107,6 +1285,16 @@ fn check_rfc6191(old_ts: bool, srv_ts: bool, cli_ts: bool, ts_d: u32, seq_d: u32
 //# the ISN (Initial Sequence Number) and the Timestamps option (if present)
 //# of the incoming SYN segment are included in the heuristics performed for
 //# allowing a high connection-establishment rate.
+
+//= https://www.rfc-editor.org/rfc/rfc9293#section-3.10.7.4
+//= type=test
+//# Note that for the TIME-WAIT state, there is an improved
+//# algorithm described in [40] for handling incoming SYN
+//# segments that utilizes timestamps rather than relying on the
+//# sequence number check described here.  When the improved
+//# algorithm is implemented, the logic above is not applicable
+//# for incoming SYN segments with Timestamp Options, received
+//# on a connection in the TIME-WAIT state.
 #[test]
 fn rfc6191_reuse_all_timestamp_sequence_branches() {
     for old_ts in [false, true] { for srv_ts in [false, true] { for cli_ts in [false, true] { for ts_d in [u32::MAX, 0, 1] { for seq_d in [u32::MAX, 0, 1, 100] {
@@ -1235,6 +1423,12 @@ fn explicit_abort_of_responsive_zero_window_connection() {
 //# Current Practice that SHOULD be implemented since Timestamp Options
 //# are commonly used, and using them to reduce TIME-WAIT provides
 //# benefits for busy Internet servers (SHLD-4).
+
+//= https://www.rfc-editor.org/rfc/rfc9293#section-3.6.1
+//= type=test
+//# (1)  assigns its initial sequence number for the new connection to be
+//#      larger than the largest sequence number it used on the previous
+//#      connection incarnation, and
 #[test]
 fn time_wait_reuse_freshness_pressure_and_refusal_parity() {
     for old_ts in [false, true] { for case in 0..8 {
@@ -1353,6 +1547,10 @@ fn time_wait_lifecycle_deadlines_reopen_expiry_and_two_endpoint_transfer() {
 //= https://www.rfc-editor.org/rfc/rfc9293#section-3.1
 //= type=test
 //# and the receiver MUST check it (MUST-3).
+
+//= https://www.rfc-editor.org/rfc/rfc9293#section-3.1
+//= type=test
+//# The TCP checksum is never optional.
 #[test]
 fn checksum_errors_listen_drops_syn_burst_and_accept_queue_overflow() {
     let ((local, remote), (mut a, mut b, _, _)) = (addresses(), endpoints());
@@ -1498,6 +1696,12 @@ fn address_route_and_base_invalid_policies() {
     assert!(e.connect_with_ipv4_options(0, local, remote, opts) == Err(EndpointError::InvalidAddress) && e.buffer_bytes() == 0 && packets(&mut e, 0).is_empty());
 }
 
+//= https://www.rfc-editor.org/rfc/rfc9293#section-3.9.1.3
+//= type=test
+//# To distinguish among several outstanding RECEIVEs and to take care of
+//# the case that a buffer is not completely filled, the return code is
+//# accompanied by both a buffer pointer and a byte count indicating the
+//# actual length of the data received.
 #[test]
 fn readable_bytes_and_application_timeout_controls() {
     let ((local, remote), (mut a, mut b, _, client, server)) = (addresses(), est()); assert_eq!(a.readable_bytes(client), Ok(0));
@@ -1616,6 +1820,14 @@ fn reset_server(abort: bool, release: bool) -> (Endpoint, ListenerId, Connection
 //# Set RCV.NXT to SEG.SEQ+1, IRS is set to SEG.SEQ, and any other control or text should be
 //# queued for processing later. ISS should be selected and a SYN segment sent of the form:
 //# <SEQ=ISS><ACK=RCV.NXT><CTL=SYN,ACK>
+
+//= https://www.rfc-editor.org/rfc/rfc9293#section-3.5.2
+//= type=test
+//# If the incoming segment has the ACK bit set, the reset takes its
+//# sequence number from the ACK field of the segment; otherwise, the
+//# reset has sequence number zero and the ACK field is set to the
+//# sum of the sequence number and segment length of the incoming
+//# segment.  The connection remains in the CLOSED state.
 #[test]
 fn sent_reset_reaches_listener_drops_old_segments_and_frees_tuple_slots_and_storage() {
     let ((local, remote), tuple) = (addresses(), srv_tuple()); let ip = ip_meta(local, remote);

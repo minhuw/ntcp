@@ -583,12 +583,25 @@ fn hystart_and_cubic_wire_rounds_pacing_karn_css_fc_and_window_bound() {
     }
 }
 
-#[test]
 //= https://www.rfc-editor.org/rfc/rfc9937#section-6.4
 //= type=test
 //= reason=With the initial-flight exemption disabled, general pacing bounds same-tick and idle bursts with both Reno and CUBIC and PRR disabled; failed encoding preserves fractional debt. Caller microsecond and nanosecond units are exercised.
 //# It is RECOMMENDED that implementations use pacing to reduce the
 //# burstiness of data traffic.
+
+//= https://www.rfc-editor.org/rfc/rfc9293#section-3.8.6.2.1
+//= type=test
+//# (1)  if a maximum-sized segment can be sent, i.e., if:
+//#
+//# min(D,U) >= Eff.snd.MSS;
+//#
+//# (2)  or if the data is pushed and all queued data can be sent now,
+//# i.e., if:
+//#
+//# [SND.NXT = SND.UNA and] PUSHed and D <= U
+//#
+//# (the bracketed condition is imposed by the Nagle algorithm);
+#[test]
 fn cork_more_eor_fin_sws_lowat_and_general_initial_pacing() {
     for (scale, cork) in [(1u64, false), (1000, true)] {
         let (mut a, _) = pair(ConnectionConfig { nagle: false, timebase: CallerTimebase { units_per_second: 1_000_000 * scale, ..Default::default() }, ..config(64, 8) }, u32::MAX - 3);

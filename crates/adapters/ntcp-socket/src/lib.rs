@@ -1516,6 +1516,11 @@ mod tests {
         }
     }
 
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.9.1.3
+    //= type=test
+    //# If no OPEN precedes this command or the
+    //# calling process is not authorized to use this connection, an error is
+    //# returned.
     #[test]
     fn socket_buffer_abi_native_differential_and_shared_aliases() {
         if !run_child("tests::socket_buffer_abi_native_differential_and_shared_aliases", "NTCP_TEST_BUFFER_ABI_CHILD") { return; }

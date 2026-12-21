@@ -782,6 +782,12 @@ impl RxQueue {
     //= https://www.rfc-editor.org/rfc/rfc9293#section-3.10.7.4
     //# Segments with higher beginning sequence numbers SHOULD be held for later processing
     //# (SHLD-31).
+
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.4
+    //# The numbering
+    //# scheme of octets within a segment is as follows: the first data octet
+    //# immediately following the header is the lowest numbered, and the
+    //# following octets are numbered consecutively.
     pub(crate) fn insert(
         &mut self, sequence: Seq, payload: RxPayload<'_>, fin: bool, push: bool, limit: Seq,
         mut accepted: impl FnMut(usize, usize),

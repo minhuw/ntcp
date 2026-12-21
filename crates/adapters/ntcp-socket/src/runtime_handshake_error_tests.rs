@@ -172,6 +172,12 @@ fn paired_handshake_failure_completion_matrix() {
 //= type=test
 //# An incoming Parameter Problem message MUST be passed to the transport
 //# layer, and it MAY be reported to the user.
+
+//= https://www.rfc-editor.org/rfc/rfc9293#section-3.9.2.2
+//= type=test
+//# For ICMPv6, these include: Destination Unreachable -- codes 0, 3;
+//# Time Exceeded -- codes 0, 1; and Parameter Problem -- codes 0, 1,
+//# 2.
 #[test]
 fn paired_handshake_soft_feedback_keeps_completion_and_stream_live() {
     for v6 in [false, true] {

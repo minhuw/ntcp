@@ -29,6 +29,12 @@ fn syns(b: &mut Endpoint, count: u16) -> Vec<DropReason> {
     let sent = packets(&mut a, 0); assert_eq!(sent.len(), usize::from(count)); recorded(b, |b| deliver(b, 0, sent))
 }
 
+//= https://www.rfc-editor.org/rfc/rfc9293#section-3.9.2.3
+//= type=test
+//# This prevents connection state and replies from being erroneously
+//# generated, and implementers should note that this guidance is
+//# applicable to all incoming segments, not just SYNs, as specifically
+//# indicated in RFC 1122.
 #[test]
 fn endpoint_drop_reasons_wire_policy_state_time_wait_egress_and_feed() {
     use DropReason as D;

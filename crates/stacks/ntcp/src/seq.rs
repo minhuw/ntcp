@@ -11,6 +11,12 @@ pub(crate) struct Seq(pub(crate) u32);
 //= https://www.rfc-editor.org/rfc/rfc9293#section-3.4
 //# This unsigned arithmetic preserves the relationship of sequence numbers as they
 //# cycle from 2^32 - 1 to 0 again.
+
+//= https://www.rfc-editor.org/rfc/rfc9293#section-3.10
+//# Please note in the following that all arithmetic on sequence numbers,
+//# acknowledgment numbers, windows, et cetera, is modulo 2^32 (the size
+//# of the sequence number space).  Also note that "=<" means less than
+//# or equal to (modulo 2^32).
 impl Seq {
     pub(crate) fn serial_cmp(self, other: Self) -> Option<Ordering> {
         match self.distance_from(other) {
@@ -106,6 +112,12 @@ mod tests {
         assert!(!Seq(u32::MAX - 5).at_or_after(Seq(5)));
     }
 
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.10
+    //= type=test
+    //# Please note in the following that all arithmetic on sequence numbers,
+    //# acknowledgment numbers, windows, et cetera, is modulo 2^32 (the size
+    //# of the sequence number space).  Also note that "=<" means less than
+    //# or equal to (modulo 2^32).
     #[test]
     fn closed_forms_match_serial_cmp() {
         let check = |a: Seq, b: Seq| {

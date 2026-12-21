@@ -904,6 +904,12 @@ mod linux {
         //# SHOULD pass the current Differentiated Services field value without
         //# change to the IP layer, when it sends segments on the connection
         //# (SHLD-22).
+
+        //= https://www.rfc-editor.org/rfc/rfc9293#section-3.9.2
+        //= type=test
+        //# Diffserv field:  The IP header value for the Diffserv field is given
+        //# by the user.  This includes the bits of the Diffserv Codepoint
+        //# (DSCP).
         #[test]
         fn outgoing_dscp_and_ttl_are_preserved() {
             let ((mut b, _, local), ip) = (packet(), IpMetadata { source: Ipv4Addr::new(10, 0, 0, 2).into(), destination: Ipv4Addr::new(10, 0, 0, 2).into() });
@@ -913,7 +919,6 @@ mod linux {
             }}
         }
 
-        #[test]
         //= https://www.rfc-editor.org/rfc/rfc3168#section-5
         //= type=test
         //= reason=IPv4 ECN/DSCP/checksum/DF matrix complements the IPv6 direct-TCP base-header matrix and two-Endpoint framed ECN feedback test.
@@ -932,6 +937,12 @@ mod linux {
         //= reason=Enabled IPv4 PMTUD retains DF in the codec and reacts to validated lower-MTU feedback; zero-MTU and family-floor tests exercise decrease and bounded repair. This is not a claim about arbitrary external embeddings.
         //# Normally, the host continues to set DF in all datagrams, so that if the
         //# route changes and the new PMTU is lower, it will be discovered.
+
+        //= https://www.rfc-editor.org/rfc/rfc9293#section-3.9.1.9
+        //= type=test
+        //# The Differentiated Services field includes the 6-bit Differentiated
+        //# Services Codepoint (DSCP) value.
+        #[test]
         fn ipv4_dscp_and_ecn_are_independent() {
             let (mut b, _, local) = packet();
             let ip = IpMetadata { source: local.into(), destination: local.into() };

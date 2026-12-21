@@ -268,7 +268,9 @@ fn simultaneous_reset_debt_ordinary_open_controls_and_metadata() {
         } else {
             let (mut pushed, mut hc, mut urg) = (false, false, None);
             while let Some(Event::Connection(_, ev)) = p.a.next_event() { assert!(!ev.connected); pushed |= ev.pushed; hc |= ev.half_closed; urg = urg.or(ev.urgent); }
-            assert!(pushed && hc == fin && urg == Some(3) && p.a.read(a, &mut out) == Ok(6)); if fin { assert_eq!(p.a.read(a, &mut out), Ok(0)); }
+            assert!(pushed && hc == fin && urg == Some(3) && p.a.read(a, &mut out) == Ok(3) && &out[..3] == b"fro");
+            assert_eq!((p.a.urgent_remaining(a), p.a.read(a, &mut out[3..]), &out[..6]), (Ok(0), Ok(3), &b"from-B"[..]));
+            if fin { assert_eq!(p.a.read(a, &mut out), Ok(0)); }
         }
     }
     let mut p = Peers::new(false, false, true, true);

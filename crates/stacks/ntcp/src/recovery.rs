@@ -119,6 +119,11 @@ impl RttEstimator {
     //# either (a) the subsequent successful transmission of non-
     //# retransmitted data, or (b) an RTO passes without detecting
     //# additional losses.
+
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.8.1
+    //# Because of the variability of the networks that compose an
+    //# internetwork system and the wide range of uses of TCP connections,
+    //# the retransmission timeout (RTO) must be dynamically determined.
     pub(crate) fn sample(&mut self, rtt_ticks: u64) {
         let srtt = match self.srtt {
             None => { self.variance = rtt_ticks / 2; rtt_ticks }

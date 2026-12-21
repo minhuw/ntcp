@@ -379,6 +379,13 @@ fn ipv4_header_fields_lengths_and_checksum() {
 //= type=test
 //# All devices that examine IPv4 headers MUST ignore the IPv4 ID field of
 //# atomic datagrams.
+
+//= https://www.rfc-editor.org/rfc/rfc9293#section-3.8.1
+//= type=test
+//# TCP implementations should not rely on or typically interact
+//# with this IPv4 header field in any way.  It is not a reasonable way
+//# to indicate duplicate sent segments nor to identify duplicate
+//# received segments.
 #[test]
 fn atomic_identification_is_arbitrary_and_ignored() {
     let mut b = [0xa5; 80];

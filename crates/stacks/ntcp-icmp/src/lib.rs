@@ -86,6 +86,10 @@ impl Feedback<Quote> {
 }
 
 impl<Q: Copy> Feedback<Q> {
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.9.2.2
+    //# For ICMPv6, these include: Destination Unreachable -- codes 0, 3;
+    //# Time Exceeded -- codes 0, 1; and Parameter Problem -- codes 0, 1,
+    //# 2.
     pub fn ipv6_network_error(self) -> Option<ntcp::NetworkError> {
         if !self.outer.source.is_ipv6() { return None; }
         Some(match (self.kind, self.code) {
@@ -149,6 +153,9 @@ pub fn decode_error(outer: IpMetadata, outer_options: Ipv4Options, icmp: &[u8]) 
     Ok(Feedback { outer, outer_options, kind, code: icmp[1], candidate_mtu, quoted })
 }
 
+//= https://www.rfc-editor.org/rfc/rfc9293#section-3.9.2.2
+//# The necessary demultiplexing information can be found in
+//# the IP header contained within the ICMP message.
 fn quote(b: &[u8], ipv6: bool) -> Result<Quote, Error> {
     let (ip, header, total, protocol, fragment) = quote_header(b, ipv6)?;
     if b.len() > total { return Err(Error::Quote); }

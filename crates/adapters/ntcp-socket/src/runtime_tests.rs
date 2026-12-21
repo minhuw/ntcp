@@ -535,3 +535,495 @@ fn transfer_reserves_bytes_and_timestamp_metadata_before_pipe_consumption() {
     let mut packet = [0; 1480];
     assert!(fresh.endpoint.poll_transmit(fresh.now(), &mut packet, BUDGET).unwrap().packet.is_none());
 }
+
+fn blocking_read_req(id: u64, cap: usize) -> (Request, mpsc::Receiver<Result<Reply>>) {
+    let (reply, rx) = mpsc::sync_channel(1);
+    let req = Request {
+        id,
+        op: Op::Wait(Box::new(Op::Read(cap)), None),
+        reply,
+        deadline: None,
+        send: None,
+        closing: None,
+    };
+    (req, rx)
+}
+
+fn admit_blocking_read(owner: &mut Owner, id: u64, cap: usize) -> mpsc::Receiver<Result<Reply>> {
+    let (req, rx) = blocking_read_req(id, cap);
+    owner.admit_request(req);
+    rx
+}
+
+fn fill_and_assert_read_overflow(owner: &mut Owner, id: u64, cap: usize) -> Vec<mpsc::Receiver<Result<Reply>>> {
+    let limit = owner.request_limit();
+    let mut waiters = Vec::with_capacity(limit);
+    for _ in 0..limit {
+        let (req, rx) = blocking_read_req(id, cap);
+        assert!(!owner.admission_full(&req));
+        owner.admit_request(req);
+        assert!(rx.try_recv().is_err());
+        waiters.push(rx);
+    }
+    assert_eq!(owner.pending.len(), limit);
+    let (overflow, overflow_rx) = blocking_read_req(id, cap);
+    assert!(owner.admission_full(&overflow));
+    owner.admit_request(overflow);
+    assert_eq!(overflow_rx.try_recv().expect("overflow rejected immediately").unwrap_err(), EAGAIN);
+    assert_eq!(owner.pending.len(), limit);
+    waiters
+}
+
+fn assert_exactly_one_woken_and_reopen_admission(
+    owner: &mut Owner,
+    id: u64,
+    cap: usize,
+    waiters: &[mpsc::Receiver<Result<Reply>>],
+    expected: &[u8],
+) {
+    let woken: Vec<Reply> = waiters
+        .iter()
+        .filter_map(|rx| rx.try_recv().ok())
+        .map(|res| res.expect("woken blocking read must succeed"))
+        .collect();
+    assert_eq!(woken.len(), 1);
+    assert_eq!((woken[0].value as usize, woken[0].bytes.as_slice()), (expected.len(), expected));
+    let limit = owner.request_limit();
+    assert_eq!(owner.pending.len(), limit - 1);
+    let (probe, probe_rx) = blocking_read_req(id, cap);
+    assert!(!owner.admission_full(&probe));
+    owner.admit_request(probe);
+    assert!(probe_rx.try_recv().is_err());
+    assert_eq!(owner.pending.len(), limit);
+}
+
+#[test]
+//= https://www.rfc-editor.org/rfc/rfc9293#section-3.10.3
+//= type=test
+//# Queue for processing after entering ESTABLISHED state. If there is no room to queue this
+//# request, respond with "error: insufficient resources".
+fn blocking_receive_queues_wakes_and_rejects_overflow_in_syn_sent_and_syn_received() {
+    use super::l2::{Node, step_exchange};
+    use crate::test_support::parse_tcp;
+    use ntcp::wire::{ACK, SYN};
+
+    let syn_sent_setup = |port: u16| {
+        let clocks = VirtualClocks::default_virtual();
+        let (mut a, mut b) = (Node::ipv4(2, clocks.clone()), Node::ipv4(3, clocks));
+        let remote: SocketAddr = format!("10.73.0.3:{port}").parse().unwrap();
+        let l = b.socket(SOCK_NONBLOCK);
+        b.owner.execute(l, Op::Bind(remote)).unwrap();
+        b.owner.execute(l, Op::Listen(16)).unwrap();
+        let c = a.socket(0);
+        assert_eq!(a.owner.execute(c, Op::Connect(remote)).unwrap_err(), EINPROGRESS);
+        assert_eq!(a.owner.endpoint.state(a.cid(c)), Ok(State::SynSent));
+        let syn = a.capture_ip_strict();
+        assert_eq!(parse_tcp(&syn).1.header.flags & (SYN | ACK), SYN);
+        (a, b, c, l, syn)
+    };
+
+    // 1a. SYN-SENT: blocking Op::Wait(Op::Read) queues until ESTABLISHED and wakes on peer data.
+    {
+        let (mut a, mut b, c, l, syn) = syn_sent_setup(18100);
+        let rx = admit_blocking_read(&mut a.owner, c, 64);
+        assert_eq!(a.owner.pending.len(), 1);
+        assert!(rx.try_recv().is_err());
+        a.step();
+        assert_eq!(a.owner.endpoint.state(a.cid(c)), Ok(State::SynSent));
+        assert_eq!(a.owner.pending.len(), 1);
+        assert!(rx.try_recv().is_err());
+
+        b.inject_ip_and_step(&syn);
+        let syn_ack = b.pop_sent_ip().expect("SYN-ACK");
+        a.inject_ip_and_step(&syn_ack);
+        assert_eq!(a.owner.endpoint.state(a.cid(c)), Ok(State::Established));
+        assert!(rx.try_recv().is_err());
+        assert_eq!(a.owner.pending.len(), 1);
+
+        step_exchange(&mut a, &mut b);
+        let srv = b.owner.execute(l, Op::Accept(SOCK_NONBLOCK)).unwrap().value as u64;
+        b.owner.execute(srv, Op::Write(b"syn-sent-data".to_vec())).unwrap();
+        step_exchange(&mut a, &mut b);
+        let reply = rx.try_recv().expect("queued SYN-SENT read must wake on data").unwrap();
+        assert_eq!((reply.value, reply.bytes.as_slice()), (13, &b"syn-sent-data"[..]));
+        assert!(a.owner.pending.is_empty());
+    }
+
+    // 1b. SYN-SENT: blocking Op::Wait(Op::Read) queues until ESTABLISHED and wakes on peer EOF (FIN).
+    {
+        let (mut a, mut b, c, l, syn) = syn_sent_setup(18101);
+        let rx = admit_blocking_read(&mut a.owner, c, 64);
+        assert_eq!(a.owner.pending.len(), 1);
+        assert!(rx.try_recv().is_err());
+
+        b.queue_rx_ip(&syn);
+        step_exchange(&mut a, &mut b);
+        assert_eq!(a.owner.endpoint.state(a.cid(c)), Ok(State::Established));
+        assert!(rx.try_recv().is_err());
+        assert_eq!(a.owner.pending.len(), 1);
+
+        let srv = b.owner.execute(l, Op::Accept(SOCK_NONBLOCK)).unwrap().value as u64;
+        b.owner.execute(srv, Op::Shutdown(SHUT_WR)).unwrap();
+        step_exchange(&mut a, &mut b);
+        assert_eq!(a.owner.endpoint.state(a.cid(c)), Ok(State::CloseWait));
+        let reply = rx.try_recv().expect("queued SYN-SENT read must wake on EOF").unwrap();
+        assert_eq!((reply.value, reply.bytes.as_slice()), (0, &[][..]));
+        assert!(a.owner.pending.is_empty());
+    }
+
+    // 1c. SYN-SENT: admission_full rejects excess blocking Op::Wait(Op::Read) with EAGAIN and recovers once woken.
+    {
+        let (mut a, mut b, c, l, syn) = syn_sent_setup(18102);
+        let waiters = fill_and_assert_read_overflow(&mut a.owner, c, 16);
+        assert_eq!(a.owner.endpoint.state(a.cid(c)), Ok(State::SynSent));
+
+        b.queue_rx_ip(&syn);
+        step_exchange(&mut a, &mut b);
+        assert_eq!(a.owner.endpoint.state(a.cid(c)), Ok(State::Established));
+        let srv = b.owner.execute(l, Op::Accept(SOCK_NONBLOCK)).unwrap().value as u64;
+        b.owner.execute(srv, Op::Write(b"ok".to_vec())).unwrap();
+        step_exchange(&mut a, &mut b);
+        assert_exactly_one_woken_and_reopen_admission(&mut a.owner, c, 16, &waiters, b"ok");
+    }
+
+    // Helper for SYN-RECEIVED via simultaneous open: a receives b's bare SYN and enters State::SynReceived.
+    let syn_rcvd_setup = |port_a: u16, port_b: u16| {
+        let clocks = VirtualClocks::default_virtual();
+        let (mut a, mut b) = (Node::ipv4(2, clocks.clone()), Node::ipv4(3, clocks));
+        let addr_a: SocketAddr = format!("10.73.0.2:{port_a}").parse().unwrap();
+        let addr_b: SocketAddr = format!("10.73.0.3:{port_b}").parse().unwrap();
+        let c_a = a.socket(0);
+        let c_b = b.socket(0);
+        a.owner.execute(c_a, Op::Bind(addr_a)).unwrap();
+        b.owner.execute(c_b, Op::Bind(addr_b)).unwrap();
+        assert_eq!(a.owner.execute(c_a, Op::Connect(addr_b)).unwrap_err(), EINPROGRESS);
+        assert_eq!(b.owner.execute(c_b, Op::Connect(addr_a)).unwrap_err(), EINPROGRESS);
+        let syn_a = a.capture_ip_strict();
+        let syn_b = b.capture_ip_strict();
+        a.inject_ip_and_step(&syn_b);
+        assert_eq!(a.owner.endpoint.state(a.cid(c_a)), Ok(State::SynReceived));
+        let syn_ack_a = a.pop_sent_ip().expect("simultaneous-open SYN-ACK from a");
+        assert_eq!(parse_tcp(&syn_ack_a).1.header.flags & (SYN | ACK), SYN | ACK);
+        (a, b, c_a, c_b, syn_a, syn_ack_a)
+    };
+
+    // 2a. SYN-RECEIVED: blocking Op::Wait(Op::Read) queues until ESTABLISHED and wakes on peer data.
+    {
+        let (mut a, mut b, c_a, c_b, syn_a, syn_ack_a) = syn_rcvd_setup(41100, 41101);
+        let rx = admit_blocking_read(&mut a.owner, c_a, 64);
+        assert_eq!(a.owner.pending.len(), 1);
+        assert!(rx.try_recv().is_err());
+        a.step();
+        assert_eq!(a.owner.endpoint.state(a.cid(c_a)), Ok(State::SynReceived));
+        assert_eq!(a.owner.pending.len(), 1);
+        assert!(rx.try_recv().is_err());
+
+        b.inject_ip_and_step(&syn_a);
+        assert_eq!(b.owner.endpoint.state(b.cid(c_b)), Ok(State::SynReceived));
+        let syn_ack_b = b.pop_sent_ip().expect("simultaneous-open SYN-ACK from b");
+        a.inject_ip_and_step(&syn_ack_b);
+        assert_eq!(a.owner.endpoint.state(a.cid(c_a)), Ok(State::Established));
+        assert!(rx.try_recv().is_err());
+        assert_eq!(a.owner.pending.len(), 1);
+
+        b.queue_rx_ip(&syn_ack_a);
+        step_exchange(&mut a, &mut b);
+        assert_eq!(b.owner.endpoint.state(b.cid(c_b)), Ok(State::Established));
+        b.owner.execute(c_b, Op::Write(b"syn-rcvd-data".to_vec())).unwrap();
+        step_exchange(&mut a, &mut b);
+        let reply = rx.try_recv().expect("queued SYN-RECEIVED read must wake on data").unwrap();
+        assert_eq!((reply.value, reply.bytes.as_slice()), (13, &b"syn-rcvd-data"[..]));
+        assert!(a.owner.pending.is_empty());
+    }
+
+    // 2b. SYN-RECEIVED: blocking Op::Wait(Op::Read) queues until ESTABLISHED and wakes on peer EOF (FIN).
+    {
+        let (mut a, mut b, c_a, c_b, syn_a, syn_ack_a) = syn_rcvd_setup(41102, 41103);
+        let rx = admit_blocking_read(&mut a.owner, c_a, 64);
+        assert_eq!(a.owner.pending.len(), 1);
+        assert!(rx.try_recv().is_err());
+
+        b.queue_rx_ip(&syn_a);
+        b.queue_rx_ip(&syn_ack_a);
+        step_exchange(&mut a, &mut b);
+        assert_eq!(a.owner.endpoint.state(a.cid(c_a)), Ok(State::Established));
+        assert_eq!(b.owner.endpoint.state(b.cid(c_b)), Ok(State::Established));
+        assert!(rx.try_recv().is_err());
+        assert_eq!(a.owner.pending.len(), 1);
+
+        b.owner.execute(c_b, Op::Shutdown(SHUT_WR)).unwrap();
+        step_exchange(&mut a, &mut b);
+        assert_eq!(a.owner.endpoint.state(a.cid(c_a)), Ok(State::CloseWait));
+        let reply = rx.try_recv().expect("queued SYN-RECEIVED read must wake on EOF").unwrap();
+        assert_eq!((reply.value, reply.bytes.as_slice()), (0, &[][..]));
+        assert!(a.owner.pending.is_empty());
+    }
+
+    // 2c. SYN-RECEIVED: admission_full rejects excess blocking Op::Wait(Op::Read) with EAGAIN and recovers once woken.
+    {
+        let (mut a, mut b, c_a, c_b, syn_a, syn_ack_a) = syn_rcvd_setup(41104, 41105);
+        let waiters = fill_and_assert_read_overflow(&mut a.owner, c_a, 16);
+        assert_eq!(a.owner.endpoint.state(a.cid(c_a)), Ok(State::SynReceived));
+
+        b.queue_rx_ip(&syn_a);
+        b.queue_rx_ip(&syn_ack_a);
+        step_exchange(&mut a, &mut b);
+        assert_eq!(a.owner.endpoint.state(a.cid(c_a)), Ok(State::Established));
+        b.owner.execute(c_b, Op::Write(b"go".to_vec())).unwrap();
+        step_exchange(&mut a, &mut b);
+        assert_exactly_one_woken_and_reopen_admission(&mut a.owner, c_a, 16, &waiters, b"go");
+    }
+}
+
+#[test]
+//= https://www.rfc-editor.org/rfc/rfc9293#section-3.10.3
+//= type=test
+//# If insufficient incoming segments are queued to satisfy the request, queue the request.
+//# If there is no queue space to remember the RECEIVE, respond with "error: insufficient
+//# resources".
+fn blocking_receive_queues_wakes_and_rejects_overflow_in_established_and_fin_wait_states() {
+    use super::l2::{established_pair, step_exchange};
+    use crate::test_support::parse_tcp;
+    use ntcp::wire::FIN;
+
+    let blocking_established = || {
+        let (mut a, b, c, srv, l) = established_pair(VirtualClocks::default_virtual(), |_| {}, |_| {});
+        a.owner.execute(c, Op::Flags(F_SETFL, 0)).unwrap();
+        assert_eq!(a.owner.endpoint.state(a.cid(c)), Ok(State::Established));
+        (a, b, c, srv, l)
+    };
+
+    let blocking_fin_wait_1 = || {
+        let (mut a, b, c, srv, l) = blocking_established();
+        a.owner.execute(c, Op::Shutdown(SHUT_WR)).unwrap();
+        a.step();
+        let fin = a.pop_sent_ip().expect("FIN emitted for FIN-WAIT-1");
+        assert_ne!(parse_tcp(&fin).1.header.flags & FIN, 0);
+        assert_eq!(a.owner.endpoint.state(a.cid(c)), Ok(State::FinWait1));
+        assert_eq!(b.owner.endpoint.state(b.cid(srv)), Ok(State::Established));
+        (a, b, c, srv, l)
+    };
+
+    let blocking_fin_wait_2 = || {
+        let (mut a, mut b, c, srv, l) = blocking_established();
+        a.owner.execute(c, Op::Shutdown(SHUT_WR)).unwrap();
+        step_exchange(&mut a, &mut b);
+        assert_eq!(a.owner.endpoint.state(a.cid(c)), Ok(State::FinWait2));
+        assert_eq!(b.owner.endpoint.state(b.cid(srv)), Ok(State::CloseWait));
+        (a, b, c, srv, l)
+    };
+
+    // 1. ESTABLISHED: FIFO queueing & wakeup on arriving data, wakeup on FIN, and admission_full overflow.
+    {
+        let (mut a, mut b, c, srv, _) = blocking_established();
+        let rx1 = admit_blocking_read(&mut a.owner, c, 64);
+        let rx2 = admit_blocking_read(&mut a.owner, c, 64);
+        assert_eq!(a.owner.pending.len(), 2);
+        a.step();
+        assert!(rx1.try_recv().is_err() && rx2.try_recv().is_err());
+
+        b.owner.execute(srv, Op::Write(b"first".to_vec())).unwrap();
+        step_exchange(&mut a, &mut b);
+        let r1 = rx1.try_recv().expect("first waiter wakes on first segment").unwrap();
+        assert_eq!((r1.value, r1.bytes.as_slice()), (5, &b"first"[..]));
+        assert!(rx2.try_recv().is_err());
+        assert_eq!(a.owner.pending.len(), 1);
+
+        b.owner.execute(srv, Op::Write(b"second".to_vec())).unwrap();
+        step_exchange(&mut a, &mut b);
+        let r2 = rx2.try_recv().expect("second waiter wakes on second segment").unwrap();
+        assert_eq!((r2.value, r2.bytes.as_slice()), (6, &b"second"[..]));
+        assert!(a.owner.pending.is_empty());
+
+        let rx_eof = admit_blocking_read(&mut a.owner, c, 64);
+        assert_eq!(a.owner.pending.len(), 1);
+        assert!(rx_eof.try_recv().is_err());
+        b.owner.execute(srv, Op::Shutdown(SHUT_WR)).unwrap();
+        step_exchange(&mut a, &mut b);
+        assert_eq!(a.owner.endpoint.state(a.cid(c)), Ok(State::CloseWait));
+        let eof = rx_eof.try_recv().expect("ESTABLISHED waiter wakes on peer FIN").unwrap();
+        assert_eq!((eof.value, eof.bytes.as_slice()), (0, &[][..]));
+        assert!(a.owner.pending.is_empty());
+    }
+    {
+        let (mut a, mut b, c, srv, _) = blocking_established();
+        let waiters = fill_and_assert_read_overflow(&mut a.owner, c, 16);
+        b.owner.execute(srv, Op::Write(b"e1".to_vec())).unwrap();
+        step_exchange(&mut a, &mut b);
+        assert_eq!(a.owner.endpoint.state(a.cid(c)), Ok(State::Established));
+        assert_exactly_one_woken_and_reopen_admission(&mut a.owner, c, 16, &waiters, b"e1");
+    }
+
+    // 2. FIN-WAIT-1: queueing & wakeup on arriving data (staying in FIN-WAIT-1), wakeup on peer FIN (-> CLOSING), and admission_full overflow.
+    {
+        let (mut a, mut b, c, srv, _) = blocking_fin_wait_1();
+        let rx_data = admit_blocking_read(&mut a.owner, c, 64);
+        assert_eq!(a.owner.pending.len(), 1);
+        assert!(rx_data.try_recv().is_err());
+        a.step();
+        assert_eq!(a.owner.endpoint.state(a.cid(c)), Ok(State::FinWait1));
+        assert!(rx_data.try_recv().is_err());
+
+        b.owner.execute(srv, Op::Write(b"fin-wait-1-data".to_vec())).unwrap();
+        b.step();
+        let data_pkts = b.drain_sent_ips();
+        assert!(!data_pkts.is_empty());
+        for p in &data_pkts { a.queue_rx_ip(p); }
+        a.step();
+        let _ = a.drain_sent_ips();
+        assert_eq!(a.owner.endpoint.state(a.cid(c)), Ok(State::FinWait1));
+        let r = rx_data.try_recv().expect("FIN-WAIT-1 waiter wakes on peer data").unwrap();
+        assert_eq!((r.value, r.bytes.as_slice()), (15, &b"fin-wait-1-data"[..]));
+        assert!(a.owner.pending.is_empty());
+
+        let rx_fin = admit_blocking_read(&mut a.owner, c, 64);
+        assert_eq!(a.owner.pending.len(), 1);
+        assert!(rx_fin.try_recv().is_err());
+        b.owner.execute(srv, Op::Shutdown(SHUT_WR)).unwrap();
+        b.step();
+        let fin_pkts = b.drain_sent_ips();
+        assert!(!fin_pkts.is_empty());
+        for p in &fin_pkts { a.queue_rx_ip(p); }
+        a.step();
+        assert_eq!(a.owner.endpoint.state(a.cid(c)), Ok(State::Closing));
+        let eof = rx_fin.try_recv().expect("FIN-WAIT-1 waiter wakes on peer FIN").unwrap();
+        assert_eq!((eof.value, eof.bytes.as_slice()), (0, &[][..]));
+        assert!(a.owner.pending.is_empty());
+    }
+    {
+        let (mut a, mut b, c, srv, _) = blocking_fin_wait_1();
+        let waiters = fill_and_assert_read_overflow(&mut a.owner, c, 16);
+        assert_eq!(a.owner.endpoint.state(a.cid(c)), Ok(State::FinWait1));
+        b.owner.execute(srv, Op::Write(b"w1".to_vec())).unwrap();
+        b.step();
+        for p in b.drain_sent_ips() { a.queue_rx_ip(&p); }
+        a.step();
+        assert_eq!(a.owner.endpoint.state(a.cid(c)), Ok(State::FinWait1));
+        assert_exactly_one_woken_and_reopen_admission(&mut a.owner, c, 16, &waiters, b"w1");
+    }
+
+    // 3. FIN-WAIT-2: queueing & wakeup on arriving data (staying in FIN-WAIT-2), wakeup on peer FIN (-> TIME-WAIT), and admission_full overflow.
+    {
+        let (mut a, mut b, c, srv, _) = blocking_fin_wait_2();
+        let rx_data = admit_blocking_read(&mut a.owner, c, 64);
+        assert_eq!(a.owner.pending.len(), 1);
+        assert!(rx_data.try_recv().is_err());
+        a.step();
+        assert_eq!(a.owner.endpoint.state(a.cid(c)), Ok(State::FinWait2));
+        assert!(rx_data.try_recv().is_err());
+
+        b.owner.execute(srv, Op::Write(b"fin-wait-2-data".to_vec())).unwrap();
+        step_exchange(&mut a, &mut b);
+        assert_eq!(a.owner.endpoint.state(a.cid(c)), Ok(State::FinWait2));
+        let r = rx_data.try_recv().expect("FIN-WAIT-2 waiter wakes on peer data").unwrap();
+        assert_eq!((r.value, r.bytes.as_slice()), (15, &b"fin-wait-2-data"[..]));
+        assert!(a.owner.pending.is_empty());
+
+        let rx_fin = admit_blocking_read(&mut a.owner, c, 64);
+        assert_eq!(a.owner.pending.len(), 1);
+        assert!(rx_fin.try_recv().is_err());
+        b.owner.execute(srv, Op::Shutdown(SHUT_WR)).unwrap();
+        step_exchange(&mut a, &mut b);
+        assert_eq!(a.owner.endpoint.state(a.cid(c)), Ok(State::TimeWait));
+        let eof = rx_fin.try_recv().expect("FIN-WAIT-2 waiter wakes on peer FIN").unwrap();
+        assert_eq!((eof.value, eof.bytes.as_slice()), (0, &[][..]));
+        assert!(a.owner.pending.is_empty());
+    }
+    {
+        let (mut a, mut b, c, srv, _) = blocking_fin_wait_2();
+        let waiters = fill_and_assert_read_overflow(&mut a.owner, c, 16);
+        assert_eq!(a.owner.endpoint.state(a.cid(c)), Ok(State::FinWait2));
+        b.owner.execute(srv, Op::Write(b"w2".to_vec())).unwrap();
+        step_exchange(&mut a, &mut b);
+        assert_eq!(a.owner.endpoint.state(a.cid(c)), Ok(State::FinWait2));
+        assert_exactly_one_woken_and_reopen_admission(&mut a.owner, c, 16, &waiters, b"w2");
+    }
+}
+
+#[test]
+//= https://www.rfc-editor.org/rfc/rfc9293#section-3.9.1.4
+//= type=test
+//# This command causes the connection specified to be closed. If the connection is not open
+//# or the calling process is not authorized to use this connection, an error is returned.
+fn shutdown_rejects_unopened_fresh_listener_and_terminal_sockets() {
+    use super::l2::{Node, established_pair, step_exchange};
+
+    let clocks = VirtualClocks::default_virtual();
+    let (mut srv_node, mut cli_node) = (Node::ipv4(3, clocks.clone()), Node::ipv4(2, clocks));
+
+    // 1. Unbound Handle::Fresh rejects SHUT_WR, SHUT_RDWR, and SHUT_RD with ENOTCONN without mutating state.
+    let sock = srv_node.socket(SOCK_NONBLOCK);
+    assert!(matches!(srv_node.owner.sockets[&sock].handle, Handle::Fresh));
+    for how in [SHUT_WR, SHUT_RDWR, SHUT_RD] {
+        assert_eq!(srv_node.owner.execute(sock, Op::Shutdown(how)).unwrap_err(), ENOTCONN);
+    }
+    assert!(
+        matches!(srv_node.owner.sockets[&sock].handle, Handle::Fresh)
+            && !srv_node.owner.sockets[&sock].write_shutdown
+            && !srv_node.owner.sockets[&sock].read_shutdown
+    );
+    srv_node.assert_no_tx();
+
+    // 2. Bound (still unopened) Handle::Fresh rejects SHUT_WR, SHUT_RDWR, and SHUT_RD with ENOTCONN.
+    let addr: SocketAddr = "10.73.0.3:18200".parse().unwrap();
+    srv_node.owner.execute(sock, Op::Bind(addr)).unwrap();
+    assert!(matches!(srv_node.owner.sockets[&sock].handle, Handle::Fresh));
+    for how in [SHUT_WR, SHUT_RDWR, SHUT_RD] {
+        assert_eq!(srv_node.owner.execute(sock, Op::Shutdown(how)).unwrap_err(), ENOTCONN);
+    }
+    assert!(
+        matches!(srv_node.owner.sockets[&sock].handle, Handle::Fresh)
+            && !srv_node.owner.sockets[&sock].write_shutdown
+            && !srv_node.owner.sockets[&sock].read_shutdown
+    );
+    srv_node.assert_no_tx();
+
+    // 3. Handle::Listener rejects SHUT_WR, SHUT_RDWR, and SHUT_RD with ENOTCONN while staying live and acceptable.
+    srv_node.owner.execute(sock, Op::Listen(4)).unwrap();
+    assert!(matches!(srv_node.owner.sockets[&sock].handle, Handle::Listener(_)));
+    for how in [SHUT_WR, SHUT_RDWR, SHUT_RD] {
+        assert_eq!(srv_node.owner.execute(sock, Op::Shutdown(how)).unwrap_err(), ENOTCONN);
+    }
+    assert!(
+        matches!(srv_node.owner.sockets[&sock].handle, Handle::Listener(_))
+            && srv_node.owner.execute(sock, Op::Get(SOL_SOCKET, SO_ACCEPTCONN)).unwrap().value == 1
+            && !srv_node.owner.sockets[&sock].write_shutdown
+            && !srv_node.owner.sockets[&sock].read_shutdown
+    );
+    srv_node.assert_no_tx();
+
+    // Verify rejected shutdowns left the listener operational for real incoming connections.
+    let cli = cli_node.socket(SOCK_NONBLOCK);
+    assert_eq!(cli_node.owner.execute(cli, Op::Connect(addr)).unwrap_err(), EINPROGRESS);
+    step_exchange(&mut cli_node, &mut srv_node);
+    let accepted = srv_node.owner.execute(sock, Op::Accept(SOCK_NONBLOCK)).unwrap().value as u64;
+    assert_eq!(srv_node.owner.endpoint.state(srv_node.cid(accepted)), Ok(State::Established));
+
+    // 4. Nonexistent / already-closed socket handles return EBADF on SHUT_WR / SHUT_RDWR.
+    srv_node.owner.execute(sock, Op::Close).unwrap();
+    for bad in [sock, u64::MAX] {
+        for how in [SHUT_WR, SHUT_RDWR] {
+            assert_eq!(srv_node.owner.execute(bad, Op::Shutdown(how)).unwrap_err(), EBADF);
+        }
+    }
+
+    // 5. Terminal TimeWait and Closed connections reject SHUT_WR and SHUT_RDWR with ENOTCONN without emitting packets.
+    cli_node.owner.execute(cli, Op::Shutdown(SHUT_WR)).unwrap();
+    step_exchange(&mut cli_node, &mut srv_node);
+    srv_node.owner.execute(accepted, Op::Shutdown(SHUT_WR)).unwrap();
+    step_exchange(&mut cli_node, &mut srv_node);
+    assert_eq!(cli_node.owner.endpoint.state(cli_node.cid(cli)), Ok(State::TimeWait));
+    for how in [SHUT_WR, SHUT_RDWR] {
+        assert_eq!(cli_node.owner.execute(cli, Op::Shutdown(how)).unwrap_err(), ENOTCONN);
+    }
+    cli_node.assert_no_tx();
+
+    let (mut a, mut b, c, srv, _) = established_pair(VirtualClocks::default_virtual(), |_| {}, |_| {});
+    b.owner.endpoint.abort(b.cid(srv)).unwrap();
+    step_exchange(&mut a, &mut b);
+    assert_eq!(a.owner.endpoint.state(a.cid(c)), Ok(State::Closed));
+    for how in [SHUT_WR, SHUT_RDWR] {
+        assert_eq!(a.owner.execute(c, Op::Shutdown(how)).unwrap_err(), ENOTCONN);
+    }
+    a.assert_no_tx();
+}

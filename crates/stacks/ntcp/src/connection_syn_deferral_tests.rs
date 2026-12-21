@@ -9,6 +9,12 @@ fn syn(sequence: u32, fin: bool) -> Segment<'static> {
         options: wire::Options { sack_permitted: true, ..Default::default() }, raw_options: &[], payload: b"abcdefghij" }
 }
 
+//= https://www.rfc-editor.org/rfc/rfc9293#section-3.10.7.2
+//= type=test
+//# Note that any other
+//# incoming control or data (combined with SYN) will be processed
+//# in the SYN-RECEIVED state, but processing of SYN and ACK should
+//# not be repeated.
 #[test]
 fn ordinary_syn_deferral_matrix_invalid_completion_and_zero_window() {
     for (res, passive, seq, cap, fin, retx) in [(false, true, 0, 1, false, false), (true, true, u32::MAX - 4, 4, true, true),
@@ -37,8 +43,14 @@ fn ordinary_syn_deferral_matrix_invalid_completion_and_zero_window() {
         if expected > count { assert_eq!(c.rx_timestamps.at(10), stamps(333)); }
         let ev = c.take_events(); assert!(ev.connected && ev.readable && ev.pushed == (cap >= 10) && ev.urgent == Some(10) && ev.half_closed == eof);
         c.input_with_timestamps(21, 0, &final_ack, stamps(444)).unwrap(); assert_eq!((c.receive_used, c.received_total), (expected, expected as u64));
-        let mut buf = [0; 16]; assert!(c.read(&mut buf) == Ok(expected) && &buf[..count] == &initial.payload[..count]);
-        if expected > count { assert_eq!(&buf[count..expected], b"kl"); }
+        let mut buf = [0; 16];
+        // RFC 9293 §3.9.1.3: urgent prefix (rcv_up=10) stops before trailing non-urgent "kl".
+        assert!(c.read(&mut buf) == Ok(count) && &buf[..count] == &initial.payload[..count]);
+        if expected > count {
+            assert_eq!(c.urgent_remaining(), 0);
+            assert_eq!(c.read(&mut buf[count..]), Ok(expected - count));
+            assert_eq!(&buf[count..expected], b"kl");
+        }
         assert_eq!(c.read(&mut buf), if eof { Ok(0) } else { Err(Error::WouldBlock) });
     }
     for finish in 0..4 {

@@ -41,6 +41,30 @@ fn active_offer(s: &mut Side, local: SocketAddr, remote: SocketAddr, opts: Manag
 //# value derived from the MTU of its connected network (the maximum MTU over its connected
 //# networks, for a multi-homed host); this should not cause problems for PMTU Discovery,
 //# and may dissuade a broken peer from sending enormous datagrams.
+
+//= https://www.rfc-editor.org/rfc/rfc9293#section-3.2
+//= type=test
+//# If this option is present, then it communicates the maximum receive
+//# segment size at the TCP endpoint that sends this segment.  This
+//# value is limited by the IP reassembly limit.
+
+//= https://www.rfc-editor.org/rfc/rfc9293#section-3.7.1
+//= type=test
+//# The MSS value to be sent in an MSS Option should be equal to the
+//# effective MTU minus the fixed IP and TCP headers.
+
+//= https://www.rfc-editor.org/rfc/rfc9293#section-3.7.1
+//= type=test
+//# TCP
+//# obtains MMS_R and MMS_S from the IP layer; see the generic call
+//# GET_MAXSIZES in Section 3.4 of RFC 1122.
+
+//= https://www.rfc-editor.org/rfc/rfc9293#section-3.7.2
+//= type=test
+//# RFC 1191 discusses this implication of many older
+//# TCP implementations setting the TCP MSS to 536 (corresponding to the
+//# IPv4 576 byte default MTU) for non-local destinations, rather than
+//# deriving it from the MTUs of connected interfaces as recommended.
 #[test]
 fn offer_is_largest_family_link_capped_by_physical_reassembly_and_wire_limits() {
     let cfg = config(4);

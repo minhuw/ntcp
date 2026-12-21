@@ -61,6 +61,12 @@ fn ipv6_tclass_reset_invalid_input_and_live_wire_preserve_ecn() {
 //= https://www.rfc-editor.org/rfc/rfc3542#section-4
 //= type=test
 //# For the IPV6_TCLASS option, it will return the kernel default value.
+
+//= https://www.rfc-editor.org/rfc/rfc9293#section-3.9.1.1
+//= type=test
+//# The absence of a
+//# Diffserv field value or security/compartment specification in the
+//# OPEN call indicates the default values must be used.
 #[test]
 fn ipv6_tclass_default_zero_and_all_sticky_values() {
     let (mut a, _) = owner(1); let id = new(&mut a);

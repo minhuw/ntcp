@@ -81,6 +81,10 @@ fn router_ptb_forgeries_deferral_unchanged_and_rebind() {
 //= https://www.rfc-editor.org/rfc/rfc6633#section-3
 //= type=test
 //# TCP MUST silently discard any received ICMP Source Quench messages.
+
+//= https://www.rfc-editor.org/rfc/rfc9293#section-3.9.2.2
+//= type=test
+//# This applies to ICMPv6 in addition to IPv4 ICMP.
 #[test]
 fn correlated_errors_source_quench_and_reserved_replay() {
     for v6 in [false, true] {

@@ -1973,12 +1973,17 @@ impl AccEcnState {
         }
         let ecn_signal = (d_cep > 0 && !reconciled_tfo) || feedback_mangled_ce;
 
-        if self.cum_opt_bytes > self.cum_ect_acked
-            && (input.flight_after == 0
-                || (input.sack_receive && input.is_dsack)
-                || self.cum_opt_bytes - self.cum_ect_acked >= u64::from(input.flight_after))
-        {
-            self.cum_ect_acked = self.cum_opt_bytes;
+        if self.cum_opt_bytes > self.cum_ect_acked {
+            if input.flight_after == 0 || (input.sack_receive && input.is_dsack) {
+                self.cum_ect_acked = self.cum_opt_bytes;
+            } else if self.cum_opt_bytes - self.cum_ect_acked >= u64::from(input.flight_after) {
+                // With `flight_after > 0`, at least one segment at `snd_una` has not yet arrived,
+                // so excess credit `>= flight_after` proves duplicate bytes. Trim only the excess
+                // above the maximum possible in-flight OOO bytes (`flight_after - mss`) instead of
+                // wiping all credit, so un-SACKed OOO ECT bytes are not double-counted on gap fill.
+                let max_ooo = u64::from(input.flight_after).saturating_sub(mss_bound);
+                self.cum_ect_acked = self.cum_opt_bytes - max_ooo;
+            }
         }
         if input.flight_after == 0 {
             self.s_flight_max_seg = 0;

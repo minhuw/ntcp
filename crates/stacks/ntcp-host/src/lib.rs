@@ -820,6 +820,21 @@ impl Host {
     //# the connected networks, and we recommend that hosts do not use 65495. It is quite
     //# possible that some IP implementations have sign-bit bugs that would be tickled by
     //# unnecessary use of such a large MSS.
+
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.7.1
+    //# The MSS value to be sent in an MSS Option should be equal to the
+    //# effective MTU minus the fixed IP and TCP headers.
+
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.7.1
+    //# TCP
+    //# obtains MMS_R and MMS_S from the IP layer; see the generic call
+    //# GET_MAXSIZES in Section 3.4 of RFC 1122.
+
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.7.2
+    //# RFC 1191 discusses this implication of many older
+    //# TCP implementations setting the TCP MSS to 536 (corresponding to the
+    //# IPv4 576 byte default MTU) for non-local destinations, rather than
+    //# deriving it from the MTUs of connected interfaces as recommended.
     pub fn receive_ip_capability(&self, ipv6: bool) -> Result<ntcp::ReceiveIpCapability, Error> {
         let links = self
             .ports
@@ -1810,6 +1825,8 @@ impl Host {
             let kind = if ptb {
                 CorrelatedKind::PacketTooBig { quoted_packet_len: key.packet_len, candidate }
             } else {
+                //= https://www.rfc-editor.org/rfc/rfc9293#section-3.9.2.2
+                //# This applies to ICMPv6 in addition to IPv4 ICMP.
                 let Some(err) = feedback.ipv4_network_error().or_else(|| feedback.ipv6_network_error()) else {
                     return Ok(Completed(Discarded(IcmpDiscard::Implausible)));
                 };
