@@ -26,6 +26,13 @@ pub struct ChangeStamp { path: PathId, version: u64 }
 impl ChangeStamp { pub const fn path(self) -> PathId { self.path } }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ResolvedBudget {
+    pub ip_packet_budget: u32,
+    pub ip_header_len: u32,
+    pub discovery_disabled: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PathSnapshot {
     stamp: ChangeStamp, key: PathKey, status: PathStatus, first_hop_mtu: u32, link_version: u64,
     learned_mtu: Option<u32>, negative_revision: u64, retry_not_before: u64,
@@ -366,6 +373,32 @@ impl PathService {
     }
 
     pub fn snapshot(&self, client: ClientId) -> Result<PathSnapshot, Error> { self.client_snapshot(client).copied() }
+    pub fn resolved_budget(&self, resolved: ResolvedPath) -> Result<ResolvedBudget, Error> {
+        let bucket = self.index.bucket(&resolved.key);
+        let existing = self.index.chain(bucket).find_map(|i| {
+            self.paths.slots[i]
+                .value
+                .as_ref()
+                .filter(|p| p.snapshot.key == resolved.key && p.snapshot.status == PathStatus::Valid)
+                .map(|p| p.snapshot)
+        });
+        let snapshot = match existing {
+            Some(snapshot) => snapshot,
+            None => {
+                let dummy = PathId(Handle {
+                    context: self.context,
+                    slot: 0,
+                    generation: NonZeroU64::MIN,
+                });
+                self.build_snapshot(dummy, resolved, self.revision).0
+            }
+        };
+        Ok(ResolvedBudget {
+            ip_packet_budget: snapshot.ip_packet_budget()?,
+            ip_header_len: snapshot.ip_header_len(),
+            discovery_disabled: snapshot.discovery_disabled(),
+        })
+    }
     pub fn path_snapshot(&self, path: PathId) -> Result<PathSnapshot, Error> { Ok(self.paths.get_ref(self.context, path.0)?.snapshot) }
     pub fn stamp(&self, client: ClientId) -> Result<ChangeStamp, Error> { Ok(self.client_snapshot(client)?.stamp()) }
     pub fn snapshot_ref(&self, client: ClientId) -> Result<&PathSnapshot, Error> { self.client_snapshot(client) }

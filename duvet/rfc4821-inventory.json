@@ -1,7 +1,8 @@
 {
   "rfc": 4821,
   "document_status": "Standards Track",
-  "scope": "TCP PLPMTUD; not RFC8899 DPLPMTUD",
+  "scope": "Full operative document: Packetization Layer Path MTU Discovery (RFC 4821 Sections 1-12 and Appendix A; TCP PLPMTUD, shared IP-layer cache, Host IPv4/IPv6 fragmentation, ICMP Echo adjunct, and UDP Probe/report interface; not RFC 8899 DPLPMTUD)",
+  "scope_kind": "full-operative",
   "text_sha256": "30e01d01c750f53b8ba7c6502b5eb50db2429881bf8169fae5caa24947d20348",
   "paragraphs": [
     {
@@ -85,7 +86,7 @@
       "section": "2",
       "quote": "The isolated loss of a probe packet (with or without an ICMP Packet Too Big message) is treated as an indication of an MTU limit, and not as a congestion indicator. In this case alone, the Packetization Protocol is permitted to retransmit any missing data without adjusting the congestion window.",
       "status": "covered",
-      "reason": "Isolated original-probe loss with or without exact matching PTB suppresses only the logical congestion response after finite cumulative delivery and recovery/PRR exit. Dual-family receiver traces assert conservative split repairs, unchanged threshold, independently MSS-scaled window and mandatory headway; all other loss and timeout responses remain active. Literal unchanged-cwnd conflicts at1191-082/8201-076 remain TODO.",
+      "reason": "Isolated original-probe loss with or without exact matching PTB suppresses only the logical congestion response after finite cumulative delivery and recovery/PRR exit. Dual-family receiver traces assert conservative split repairs, unchanged threshold, independently MSS-scaled window and mandatory headway; all other loss and timeout responses remain active. Literal unchanged-cwnd conflicts are explicitly excepted at 1191-082 and 8201-076.",
       "target": "https://www.rfc-editor.org/rfc/rfc4821#section-2",
       "evidence": [
         "crates/stacks/ntcp/src/pmtud.rs::    fn apply_ptb(",
@@ -122,11 +123,11 @@
       "quote": "The most likely (and least serious) probe failure is due to the link experiencing congestion-related losses while probing. In this case, it is appropriate to retry a probe of the same size as soon as the Packetization Layer has fully adapted to the congestion and recovered from the losses. In other cases, additional losses or timeouts indicate problems with the link or Packetization Layer. In these situations, it is desirable to use longer delays depending on the severity of the error.",
       "status": "covered",
       "reason": "Real receiver NewReno/SACK/RACK traces with PRR on/off preserve all bounds and emit the same-sized next probe after multiple-loss recovery and available congestion credit. Actual repair RTO uses the longer fivefold cooldown, blocks output probing before expiry and permits it after recovery and expiry.",
+      "target": "https://www.rfc-editor.org/rfc/rfc4821#section-2",
       "evidence": [
         "crates/stacks/ntcp/src/pmtud.rs::    pub fn ack(",
         "crates/stacks/ntcp/src/pmtud_isolated_cc_tests.rs::fn probe_admission_real_loss_recovery_and_cooldown_output()"
-      ],
-      "target": "https://www.rfc-editor.org/rfc/rfc4821#section-2"
+      ]
     },
     {
       "id": "4821-015",
@@ -320,11 +321,11 @@
       "quote": "MTU: Maximum Transmission Unit, the size in bytes of the largest IP packet, including the IP header and payload, that can be transmitted on a link or path. Note that this could more properly be called the IP MTU, to be consistent with how other standards organizations use the acronym MTU.",
       "status": "covered",
       "reason": "PacketIo reports IP MTU separately from layer-unit buffer capacity. Executable backend fixture distinguishes9000 IP MTU from3514 Ethernet/3500 IP capacity; no physical-link enforcement claim.",
+      "target": "https://www.rfc-editor.org/rfc/rfc4821#section-3",
       "evidence": [
         "crates/io/ntcp-io/src/lib.rs::    fn local_ip_mtu(",
         "crates/adapters/ntcp-socket/src/runtime_backend_tests.rs::fn pmtud_startup_uses_real_mtu_and_separate_adapter_capacity()"
-      ],
-      "target": "https://www.rfc-editor.org/rfc/rfc4821#section-3"
+      ]
     },
     {
       "id": "4821-041",
@@ -332,11 +333,11 @@
       "quote": "Link MTU: The Maximum Transmission Unit, i.e., maximum IP packet size in bytes, that can be conveyed in one piece over a link. Be aware that this definition is different from the definition used by other standards organizations.",
       "status": "covered",
       "reason": "PacketIo reports IP MTU separately from layer-unit buffer capacity. Executable backend fixture distinguishes9000 IP MTU from3514 Ethernet/3500 IP capacity; no physical-link enforcement claim.",
+      "target": "https://www.rfc-editor.org/rfc/rfc4821#section-3",
       "evidence": [
         "crates/io/ntcp-io/src/lib.rs::    fn local_ip_mtu(",
         "crates/adapters/ntcp-socket/src/runtime_backend_tests.rs::fn pmtud_startup_uses_real_mtu_and_separate_adapter_capacity()"
-      ],
-      "target": "https://www.rfc-editor.org/rfc/rfc4821#section-3"
+      ]
     },
     {
       "id": "4821-042",
@@ -344,11 +345,11 @@
       "quote": "For IETF documents, link MTU is uniformly defined as the IP MTU over the link. This includes the IP header, but excludes link layer headers and other framing that is not part of IP or the IP payload.",
       "status": "covered",
       "reason": "PacketIo reports IP MTU separately from layer-unit buffer capacity. Executable backend fixture distinguishes9000 IP MTU from3514 Ethernet/3500 IP capacity; no physical-link enforcement claim.",
+      "target": "https://www.rfc-editor.org/rfc/rfc4821#section-3",
       "evidence": [
         "crates/io/ntcp-io/src/lib.rs::    fn local_ip_mtu(",
         "crates/adapters/ntcp-socket/src/runtime_backend_tests.rs::fn pmtud_startup_uses_real_mtu_and_separate_adapter_capacity()"
-      ],
-      "target": "https://www.rfc-editor.org/rfc/rfc4821#section-3"
+      ]
     },
     {
       "id": "4821-043",
@@ -557,11 +558,11 @@
       "quote": "Whenever the MTU is reduced (e.g., when processing ICMP PTB messages), the congestion state variable SHOULD be rescaled so as not to raise the window size in packets.",
       "status": "covered",
       "reason": "PMTU decrease rescales cwnd by new/old MSS for Reno and CUBIC without changing allocation or existing pacing debt; tested with PRR enabled.",
+      "target": "https://www.rfc-editor.org/rfc/rfc4821#section-4",
       "evidence": [
         "crates/stacks/ntcp/src/recovery.rs::    pub(crate) fn set_mss(&mut self, mss: u32) {",
         "crates/stacks/ntcp/src/pmtud_tests.rs::fn pmtud_cubic_prr_and_rate_cap_keep_original_allocation_and_pacing_debt()"
-      ],
-      "target": "https://www.rfc-editor.org/rfc/rfc4821#section-4"
+      ]
     },
     {
       "id": "4821-069",
@@ -614,7 +615,7 @@
       "section": "5.1",
       "quote": "The way in which PLPMTUD operates across multiple layers requires a mechanism for accounting header sizes at all layers between IP and the Packetization Layer (inclusive). When transmitting non-probe packets, it is sufficient for the Packetization Layer to ensure an upper bound on final IP packet size, so as not to exceed the current",
       "status": "covered",
-      "reason": "Supported non-probe accounting subtracts actual IP header length and TCP options. The IPv4 options test rejects a mismatched quote header and bounds repair including those headers; unsupported IPsec/IPv6 extension headers are not emitted.",
+      "reason": "Supported non-probe accounting subtracts actual IP header length (including IPv4 options and IPv6 extension headers via send_tcp_payload_limit, refresh_path_mss_with, configured_path_payload_limit, and apply_managed_budget) and TCP options. IPv4 option and IPv6 SRH tests reject mismatched quote headers and bound packetization and repair including those headers; unsupported IPsec headers are not emitted.",
       "target": "https://www.rfc-editor.org/rfc/rfc4821#section-5.1",
       "evidence": [
         "crates/stacks/ntcp/src/connection.rs::        let path_limit = pmtu_probe.map_or",
@@ -661,7 +662,7 @@
       "section": "5.2",
       "quote": "The IP layer SHOULD be used to store the cached PMTU value and other shared state such as MTU values reported by ICMP PTB messages. Ideally, this shared state should be associated with a specific path traversed by packets exchanged between the source and destination nodes. However, in most cases a node will not have enough information to completely and accurately identify such a path. Rather, a node must associate a PMTU value with some local representation of a path. It is left to the implementation to select the local representation of a path.",
       "status": "covered",
-      "reason": "PathService is the IP-layer store of per-path state, keyed by context, source, destination/scope, routing DSCP, link, next hop and route generation. Host stores correlated ICMP PTB MTUs there (TCP reports at or above the connection's proven delivery at once; reports below it only when that exact report's quoted-data timeout applies it, never because of loss inference, with a derived size that is independent of the connection's estimate because a legacy IPv4 report without a Next-Hop MTU is corrected against the Host's shared path estimate, RFC 1191 section 5's current PMTU estimate, never the connection's estimate; UDP datagram and fragment, Echo adjunct probe and path-level reports) with a 600-second hold, and Host::service_changes publishes TCP's PLPMTUD-confirmed size through PathService::confirm_delivery only for a definitely submitted, unfragmented probe selected after the hold under an unchanged negative revision, raising other flows' ordinary ceiling without local delivery proof; the Host's ICMP Echo adjunct offers the forward delivery an exact Echo Reply certifies through the same confirm_delivery rules. Loss-inferred decreases and probe state stay connection-local. Dual-family Host tests with real probes across the 600-second deadline verify it.",
+      "reason": "PathService is the IP-layer store of per-path state, keyed by context, source, destination/scope, routing DSCP, link, next hop and route generation. Host stores correlated ICMP PTB MTUs there (TCP reports at or above the connection's proven delivery at once; reports below it only when that exact report's quoted-data timeout applies it, never because of loss inference, with a derived size that is independent of the connection's estimate because a legacy IPv4 report without a Next-Hop MTU is corrected against the Host's shared path estimate, RFC 1191 section 5's current PMTU estimate, never the connection's estimate; UDP datagram and fragment, Echo adjunct probe and path-level reports) with a 600-second hold, and Host::service_changes publishes TCP's PLPMTUD-confirmed size through PathService::confirm_delivery only for a definitely submitted, unfragmented probe selected after the hold under an unchanged negative revision, raising other flows' ordinary ceiling without local delivery proof; the Host's ICMP Echo adjunct offers the forward delivery an exact Echo Reply certifies through the same confirm_delivery rules. Loss-inferred decreases and probe state stay connection-local. Dual-family Host tests with real probes across the 600-second deadline verify it. Endpoint::apply_path_budget drops fast-path egress before applying updated budgets, DiscoveryState::blocks_fast_path keeps lowered shared_estimate flows probing upward after hold expiry, and failed-verification rollback clears pending ConfirmedProbe publication.",
       "target": "https://www.rfc-editor.org/rfc/rfc4821#section-5.2",
       "evidence": [
         "crates/stacks/ntcp-path/src/service/cache.rs::    pub fn confirm_delivery(",
@@ -709,7 +710,7 @@
       "section": "5.2",
       "quote": "If IPv6 flows are in use, an implementation MAY use the 3-tuple of the Flow label and the source and destination addresses [RFC2460][RFC3697] as the local representation of a path. Such an approach could theoretically result in the use of optimally sized packets on a per-flow basis, providing finer granularity than MTU values maintained on a per-destination basis.",
       "status": "exception",
-      "reason": "Optional shared/destination/source-route/IPv6-flow-label cache representation is not selected. Per-connection tuple state is used; IP shared-cache SHOULD is independently TODO.",
+      "reason": "Optional IPv6 Flow Label 3-tuple path-cache key is not selected for PathService (4821-079, which keys context, source, destination/scope, forwarding destination, routing DSCP, link, next hop and route generation; UDP/adjunct per-flow bounds separately track Flow Label locally).",
       "target": "https://www.rfc-editor.org/rfc/rfc4821#section-5.2"
     },
     {
@@ -819,11 +820,11 @@
       "quote": "These techniques do not work for TCP, because there is not a separate length field or other mechanism to differentiate between padding and real payload data. With TCP the only approach is to send additional payload data in an over-sized segment. There are at least two variants of this approach, discussed in Section 10.1.",
       "status": "covered",
       "reason": "TCP probes use real queued stream bytes, respecting record boundary and allocation; no synthetic padding or control-only TCP size probe.",
+      "target": "https://www.rfc-editor.org/rfc/rfc4821#section-6.2",
       "evidence": [
         "crates/stacks/ntcp/src/connection.rs::            let candidate = candidate.and_then(|size| {",
         "crates/stacks/ntcp/src/pmtud_tests.rs::fn pmtud_eor_and_allocation_free_probe_feedback_retry()"
-      ],
-      "target": "https://www.rfc-editor.org/rfc/rfc4821#section-6.2"
+      ]
     },
     {
       "id": "4821-098",
@@ -894,12 +895,12 @@
       "section": "7.1",
       "quote": "When transmitting non-probes, the Packetization Layer SHOULD create packets of a size less than or equal to eff_pmtu.",
       "status": "covered",
-      "reason": "Every non-probe output checks final TCP header/options/data against path payload budget before commit; floor68 retry includes timestamps and SACK within budget.",
+      "reason": "Every non-probe output checks final TCP header/options/data against path payload budget before commit, and Endpoint::validate_transmit_submission_inner plus Host::frame_fits reject held scalar non-probe reservations exceeding a lowered path_payload_limit() or ip_packet_budget() and reserved probes on disabled paths; floor68 retry includes timestamps and SACK within budget.",
+      "target": "https://www.rfc-editor.org/rfc/rfc4821#section-7.1",
       "evidence": [
         "crates/stacks/ntcp/src/connection.rs::        let path_limit = pmtu_probe.map_or",
         "crates/stacks/ntcp/src/pmtud_tests.rs::fn pmtud_floor_clips_timestamp_and_sack_options_on_retry_and_ack()"
-      ],
-      "target": "https://www.rfc-editor.org/rfc/rfc4821#section-7.1"
+      ]
     },
     {
       "id": "4821-108",
@@ -907,23 +908,23 @@
       "quote": "When transmitting probes, the Packetization Layer MUST select a probe size that is larger than search_low and smaller than or equal to search_high.",
       "status": "covered",
       "reason": "Binary target is strictly above search_low and <=search_high; actual IP probe size checked for IPv4/IPv6 and constrained by peer/allocation ceilings.",
+      "target": "https://www.rfc-editor.org/rfc/rfc4821#section-7.1",
       "evidence": [
         "crates/stacks/ntcp/src/pmtud.rs::    pub fn target(",
         "crates/stacks/ntcp/src/pmtud_tests.rs::fn pmtud_real_probe_ack_restore_failed_encode_and_periodic_retry()"
-      ],
-      "target": "https://www.rfc-editor.org/rfc/rfc4821#section-7.1"
+      ]
     },
     {
       "id": "4821-109",
       "section": "7.1",
       "quote": "When probing upward, eff_pmtu always equals search_low. In other states, such as initial conditions, after ICMP PTB message processing or following PLPMTUD on another flow sharing the same path representation, eff_pmtu may be different from search_low. Normally, eff_pmtu will be greater than or equal to search_low and less than search_high. It is generally expected but not required that probe size will be greater than eff_pmtu.",
       "status": "covered",
-      "reason": "State relationship is retained as operative: upward probe success sets low and effective PMTU together; the wire test checks both values and the next upward probe. Initial eff>low is permitted and does not imply an implicit-ACK update here; that distinct SHOULD remains TODO at 111.",
+      "reason": "State relationship is retained as operative: upward probe success sets low and effective PMTU together; the wire test checks both values and the next upward probe. Initial eff>low is permitted and does not imply an implicit-ACK update here; that distinct SHOULD is separately covered at 4821-111.",
+      "target": "https://www.rfc-editor.org/rfc/rfc4821#section-7.1",
       "evidence": [
         "crates/stacks/ntcp/src/pmtud.rs::    pub fn ack(",
         "crates/stacks/ntcp/src/pmtud_tests.rs::fn pmtud_real_probe_ack_restore_failed_encode_and_periodic_retry()"
-      ],
-      "target": "https://www.rfc-editor.org/rfc/rfc4821#section-7.1"
+      ]
     },
     {
       "id": "4821-110",
@@ -954,12 +955,12 @@
       "section": "7.2",
       "quote": "The initial value for search_high SHOULD be the largest possible packet that might be supported by the flow. This may be limited by the local interface MTU, by an explicit protocol mechanism such as the TCP MSS option, or by an intrinsic limit such as the size of a protocol length field. In addition, the initial value for search_high MAY be limited by a configuration option to prevent probing above some maximum size. Search_high is likely to be the same as the initial Path MTU as computed by the classical Path MTU Discovery algorithm.",
       "status": "covered",
-      "reason": "Initial/search bound intersects supplied interface, peer, administrative and allocation limits. Administrative ceilings survive validated growth without changing receive MSS.",
+      "reason": "Initial/search bound intersects supplied interface, peer, administrative, and allocation limits, with Connection::path_bound and PLPMTUD probe ceilings adding base IPv6 header length (40) rather than full ip_header_len to send_ip_payload_limit so IPv6 extension headers are not double-counted. Administrative ceilings survive validated growth without changing receive MSS.",
+      "target": "https://www.rfc-editor.org/rfc/rfc4821#section-7.2",
       "evidence": [
         "crates/stacks/ntcp/src/connection.rs::    fn path_bound(",
         "crates/stacks/ntcp/src/pmtud_tests.rs::fn pmtud_lower_mss_persists_administrative_ceiling_across_validated_growth()"
-      ],
-      "target": "https://www.rfc-editor.org/rfc/rfc4821#section-7.2"
+      ]
     },
     {
       "id": "4821-113",
@@ -1052,11 +1053,11 @@
       "quote": "Each Packetization Layer MUST determine when probing has converged, that is, when the probe size range is small enough that further probing is no longer worth its cost. When probing has converged, a timer SHOULD be set. When the timer expires, search_high should be reset to its initial value (described above) so that probing can resume. Thus, if the path changes, increasing the Path MTU, then the flow will eventually take advantage of it. The value for this timer MUST NOT be less than 5 minutes and is recommended to be 10 minutes, per RFC 1981.",
       "status": "covered",
       "reason": "One-byte convergence schedules600s reset; link growth cannot increase eff without an ACK; before/at-deadline targets and bounded reset asserted.",
+      "target": "https://www.rfc-editor.org/rfc/rfc4821#section-7.3",
       "evidence": [
         "crates/stacks/ntcp/src/pmtud.rs::    pub fn tick(",
         "crates/stacks/ntcp/src/pmtud.rs::    fn pmtud_convergence_hold_and_link_growth_require_ack_proof()"
-      ],
-      "target": "https://www.rfc-editor.org/rfc/rfc4821#section-7.3"
+      ]
     },
     {
       "id": "4821-124",
@@ -1064,11 +1065,11 @@
       "quote": "Before sending a probe, the flow MUST meet at least the following conditions:",
       "status": "covered",
       "reason": "Admission combines outstanding-probe/repair and cooldown exclusion in Pmtud::target with transport loss-recovery and queue/window credit checks. Real loss/RTO and cooldown output traces cover 125/126; pmtud_probe_rwnd_queue_eor_timestamp_and_pacing_gates supplies the complementary queue/window assertions at 127-129.",
+      "target": "https://www.rfc-editor.org/rfc/rfc4821#section-7.4",
       "evidence": [
         "crates/stacks/ntcp/src/connection.rs::            let candidate = discovery.and_then(|p| {",
         "crates/stacks/ntcp/src/pmtud_isolated_cc_tests.rs::fn probe_admission_real_loss_recovery_and_cooldown_output()"
-      ],
-      "target": "https://www.rfc-editor.org/rfc/rfc4821#section-7.4"
+      ]
     },
     {
       "id": "4821-125",
@@ -1076,11 +1077,11 @@
       "quote": "o It has no outstanding probes or losses.",
       "status": "covered",
       "reason": "Receiver-driven NewReno/SACK/RACK loss, PRR and actual RTO recovery emit only ordinary-sized repairs while losses remain; ordinary-loss traces keep PMTUD target eligible with no active probe to exercise the independent transport veto. Outstanding-probe traces assert unchanged probe identity and bounded trailing output, then a new probe after recovery.",
+      "target": "https://www.rfc-editor.org/rfc/rfc4821#section-7.4",
       "evidence": [
         "crates/stacks/ntcp/src/connection.rs::            let candidate = discovery.and_then(|p| {",
         "crates/stacks/ntcp/src/pmtud_isolated_cc_tests.rs::fn probe_admission_ordinary_loss_without_active_probe()"
-      ],
-      "target": "https://www.rfc-editor.org/rfc/rfc4821#section-7.4"
+      ]
     },
     {
       "id": "4821-126",
@@ -1088,11 +1089,11 @@
       "quote": "o If the last probe failed or was inconclusive, then the probe timeout has expired (see Section 7.6.2).",
       "status": "covered",
       "reason": "Actual failed-probe and repair-RTO traces attempt output one tick before the live cooldown expires: ordinary packets are emitted and no probe is created. After consuming the deadline, probing resumes when congestion credit permits; multiple-loss inconclusive recovery retains normal CC and has no suppression cooldown.",
+      "target": "https://www.rfc-editor.org/rfc/rfc4821#section-7.4",
       "evidence": [
         "crates/stacks/ntcp/src/pmtud.rs::    pub fn target(",
         "crates/stacks/ntcp/src/pmtud_isolated_cc_tests.rs::fn probe_admission_real_loss_recovery_and_cooldown_output()"
-      ],
-      "target": "https://www.rfc-editor.org/rfc/rfc4821#section-7.4"
+      ]
     },
     {
       "id": "4821-127",
@@ -1100,11 +1101,11 @@
       "quote": "o The available window is greater than the probe size.",
       "status": "covered",
       "reason": "Admission requires probe payload plus three MSS of queued/window credit, measured RTT and timestamp/pacing credit. This test asserts absent probe for insufficient window/queue/RTT and bounded paced output.",
+      "target": "https://www.rfc-editor.org/rfc/rfc4821#section-7.4",
       "evidence": [
         "crates/stacks/ntcp/src/connection.rs::            let candidate = candidate.and_then(|size| {",
         "crates/stacks/ntcp/src/pmtud_tests.rs::fn pmtud_probe_rwnd_queue_eor_timestamp_and_pacing_gates()"
-      ],
-      "target": "https://www.rfc-editor.org/rfc/rfc4821#section-7.4"
+      ]
     },
     {
       "id": "4821-128",
@@ -1112,11 +1113,11 @@
       "quote": "o For a protocol using in-band data for probing, enough data is available to send the probe.",
       "status": "covered",
       "reason": "Admission requires probe payload plus three MSS of queued/window credit, measured RTT and timestamp/pacing credit. This test asserts absent probe for insufficient window/queue/RTT and bounded paced output.",
+      "target": "https://www.rfc-editor.org/rfc/rfc4821#section-7.4",
       "evidence": [
         "crates/stacks/ntcp/src/connection.rs::            let candidate = candidate.and_then(|size| {",
         "crates/stacks/ntcp/src/pmtud_tests.rs::fn pmtud_probe_rwnd_queue_eor_timestamp_and_pacing_gates()"
-      ],
-      "target": "https://www.rfc-editor.org/rfc/rfc4821#section-7.4"
+      ]
     },
     {
       "id": "4821-129",
@@ -1124,11 +1125,11 @@
       "quote": "In addition, the timely loss detection algorithms in most protocols have pre-conditions that SHOULD be satisfied before sending a probe. For example, TCP Fast Retransmit is not robust unless there are sufficient segments following a probe; that is, the sender SHOULD have enough data queued and sufficient receiver window to send the probe plus at least Tcprexmtthresh [RFC2760] additional segments. This restriction may inhibit probing in some protocol states, such as too close to the end of a connection, or when the window is too small.",
       "status": "covered",
       "reason": "Admission requires probe payload plus three MSS of queued/window credit, measured RTT and timestamp/pacing credit. This test asserts absent probe for insufficient window/queue/RTT and bounded paced output.",
+      "target": "https://www.rfc-editor.org/rfc/rfc4821#section-7.4",
       "evidence": [
         "crates/stacks/ntcp/src/connection.rs::            let candidate = candidate.and_then(|size| {",
         "crates/stacks/ntcp/src/pmtud_tests.rs::fn pmtud_probe_rwnd_queue_eor_timestamp_and_pacing_gates()"
-      ],
-      "target": "https://www.rfc-editor.org/rfc/rfc4821#section-7.4"
+      ]
     },
     {
       "id": "4821-130",
@@ -1196,11 +1197,11 @@
       "quote": "When the probe is delivered, it is an indication that the Path MTU is at least as large as the probe size. Set search_low to the probe size. If the probe size is larger than the eff_pmtu, raise eff_pmtu to the probe size. The probe size might be smaller than the eff_pmtu if the flow has not been using the full MTU of the path because it is subject to some other limitation, such as available data in an interactive session.",
       "status": "covered",
       "reason": "Unambiguous explicit-probe cumulative ACK raises low and effective MTU; failed encoding cannot create a probe or advance flight.",
+      "target": "https://www.rfc-editor.org/rfc/rfc4821#section-7.6.1",
       "evidence": [
         "crates/stacks/ntcp/src/pmtud.rs::    pub fn ack(",
         "crates/stacks/ntcp/src/pmtud_tests.rs::fn pmtud_real_probe_ack_restore_failed_encode_and_periodic_retry()"
-      ],
-      "target": "https://www.rfc-editor.org/rfc/rfc4821#section-7.6.1"
+      ]
     },
     {
       "id": "4821-138",
@@ -1232,11 +1233,11 @@
       "quote": "In the absence of other indications, set search_high to the probe size minus one. The eff_pmtu might be larger than the probe size if the flow has not been using the full MTU of the path because it is subject to some other limitation, such as available data in an interactive session. If eff_pmtu is larger than the probe size, eff_pmtu MUST be reduced to no larger than search_high, and SHOULD be reduced to search_low, as the eff_pmtu has been determined to be invalid, similar to after a full-stop timeout (see Section 7.7).",
       "status": "covered",
       "reason": "Real receiver ACKs resolve full trailing flight before isolated classification; upper bound becomes probe-1 and invalid eff falls to low; second hole preserves bounds. No congestion-suppression claim.",
+      "target": "https://www.rfc-editor.org/rfc/rfc4821#section-7.6.2",
       "evidence": [
         "crates/stacks/ntcp/src/pmtud.rs::    pub fn ack(",
         "crates/stacks/ntcp/src/pmtud_lifecycle_tests.rs::fn pmtud_lifecycle_real_repairs_isolated_and_second_hole_beyond_three_mss()"
-      ],
-      "target": "https://www.rfc-editor.org/rfc/rfc4821#section-7.6.2"
+      ]
     },
     {
       "id": "4821-141",
@@ -1276,11 +1277,11 @@
       "quote": "The presence of other losses near the loss of the probe may indicate that the probe was lost due to congestion rather than due to an MTU limitation. In this case, the state variables eff_pmtu, search_low, and search_high SHOULD NOT be updated, and the same-sized probe SHOULD be attempted again as soon as the probing preconditions are met (i.e., once the packetization layer has no outstanding unrecovered losses). At this point, it is particularly appropriate to re-probe since the flow's congestion window will be at its lowest point, minimizing the probability of congestive losses.",
       "status": "covered",
       "reason": "Real receiver multiple-loss traces preserve eff_pmtu, search_low and search_high through cumulative repair, leave recovery/PRR and emit the next probe with exactly the original size when queue/window preconditions permit. NewReno, SACK and RACK with PRR on/off exercise the same post-recovery wire assertion.",
+      "target": "https://www.rfc-editor.org/rfc/rfc4821#section-7.6.4",
       "evidence": [
         "crates/stacks/ntcp/src/pmtud.rs::    pub fn ack(",
         "crates/stacks/ntcp/src/pmtud_isolated_cc_tests.rs::fn probe_admission_real_loss_recovery_and_cooldown_output()"
-      ],
-      "target": "https://www.rfc-editor.org/rfc/rfc4821#section-7.6.4"
+      ]
     },
     {
       "id": "4821-145",
@@ -1288,11 +1289,11 @@
       "quote": "Under all conditions, a full-stop timeout (also known as a \"persistent timeout\" in other documents) SHOULD be taken as an indication of some significantly disruptive event in the network, such as a router failure or a routing change to a path with a smaller MTU. For TCP, this occurs when the R1 timeout threshold described by [RFC1122] expires.",
       "status": "covered",
       "reason": "R1 uses third consecutive data RTO; earlier RTOs preserve PMTU, later ones halve to family floor while cwnd follows normal timeout response.",
+      "target": "https://www.rfc-editor.org/rfc/rfc4821#section-7.7",
       "evidence": [
         "crates/stacks/ntcp/src/pmtud.rs::    pub fn timeout(",
         "crates/stacks/ntcp/src/pmtud_tests.rs::fn pmtud_full_stop_r1_halving_and_normal_congestion_response()"
-      ],
-      "target": "https://www.rfc-editor.org/rfc/rfc4821#section-7.7"
+      ]
     },
     {
       "id": "4821-146",
@@ -1300,11 +1301,11 @@
       "quote": "If there is a full-stop timeout and there was not an ICMP message indicating a reason (PTB, Net unreachable, etc., or the ICMP message was ignored for some reason), the RECOMMENDED first recovery action is to treat this as a detected ICMP black hole as defined in [RFC2923].",
       "status": "covered",
       "reason": "Dual-family actual data-RTO traces contrast absent/ignored ICMP with matching nonterminal SoftUnreachable and accepted PTB since progress. No/ignored ICMP triggers R1 fallback on the third RTO; accepted soft ICMP or PTB retains the estimate through successive RTOs, with ordinary timeout CC and bounded wire repairs. Stale quoted sequence is rejected.",
+      "target": "https://www.rfc-editor.org/rfc/rfc4821#section-7.7",
       "evidence": [
         "crates/stacks/ntcp/src/pmtud.rs::    pub fn timeout(",
         "crates/stacks/ntcp/src/pmtud_tests.rs::fn pmtud_full_stop_r1_halving_and_normal_congestion_response()"
-      ],
-      "target": "https://www.rfc-editor.org/rfc/rfc4821#section-7.7"
+      ]
     },
     {
       "id": "4821-147",
@@ -1338,11 +1339,11 @@
       "quote": "Striping in this manner is often operationally undesirable for other reasons (e.g., due to packet reordering) and is usually avoided by hashing each flow to a single path. However, to increase robustness, an implementation SHOULD implement some form of MTU verification, such that if increasing eff_pmtu results in a sharp increase in loss rate, it will fall back to using a lower MTU.",
       "status": "covered",
       "reason": "Selected verification heuristic tracks retry/original ratio >10% across two RTO intervals, preserves prior verified baseline and restores it after repeated increases. Not empirical multipath validation.",
+      "target": "https://www.rfc-editor.org/rfc/rfc4821#section-7.8",
       "evidence": [
         "crates/stacks/ntcp/src/pmtud.rs::    pub fn ack(",
         "crates/stacks/ntcp/src/pmtud_lifecycle_tests.rs::fn pmtud_lifecycle_multi_increase_keeps_verification_baseline_and_loss_evidence()"
-      ],
-      "target": "https://www.rfc-editor.org/rfc/rfc4821#section-7.8"
+      ]
     },
     {
       "id": "4821-151",
@@ -1350,23 +1351,23 @@
       "quote": "A RECOMMENDED strategy would be to save the value of eff_pmtu before raising it. Then, if loss rate rises above a threshold for a period of time (e.g., loss rate is higher than 10% over multiple retransmission timeout (RTO) intervals), then the new MTU is",
       "status": "covered",
       "reason": "Selected verification heuristic tracks retry/original ratio >10% across two RTO intervals, preserves prior verified baseline and restores it after repeated increases. Not empirical multipath validation.",
+      "target": "https://www.rfc-editor.org/rfc/rfc4821#section-7.8",
       "evidence": [
         "crates/stacks/ntcp/src/pmtud.rs::    pub fn ack(",
         "crates/stacks/ntcp/src/pmtud_lifecycle_tests.rs::fn pmtud_lifecycle_multi_increase_keeps_verification_baseline_and_loss_evidence()"
-      ],
-      "target": "https://www.rfc-editor.org/rfc/rfc4821#section-7.8"
+      ]
     },
     {
       "id": "4821-152",
       "section": "7.8",
       "quote": "considered incorrect. The saved value of eff_pmtu SHOULD be restored, and search_high reduced in the same manner as in a probe failure. PLPMTUD implementations SHOULD implement MTU verification.",
       "status": "covered",
-      "reason": "Selected verification heuristic tracks retry/original ratio >10% across two RTO intervals, preserves prior verified baseline and restores it after repeated increases. Not empirical multipath validation.",
+      "reason": "Selected verification heuristic tracks retry/original ratio >10% across two RTO intervals, preserves prior verified baseline, and restores it after repeated increases; on rollback concurrent with probe success, DiscoveryState::ack evaluates failing verification first, records search_high at the failing raised MTU minus one, and clears probe/success state so rolled-back sizes are never published as ConfirmedProbe. Not empirical multipath validation.",
+      "target": "https://www.rfc-editor.org/rfc/rfc4821#section-7.8",
       "evidence": [
         "crates/stacks/ntcp/src/pmtud.rs::    pub fn ack(",
         "crates/stacks/ntcp/src/pmtud_lifecycle_tests.rs::fn pmtud_lifecycle_multi_increase_keeps_verification_baseline_and_loss_evidence()"
-      ],
-      "target": "https://www.rfc-editor.org/rfc/rfc4821#section-7.8"
+      ]
     },
     {
       "id": "4821-153",
@@ -1471,11 +1472,11 @@
       "quote": "TCP has no mechanism to distinguish in-band data from padding. Therefore, TCP must generate probes by appropriately segmenting data. There are two approaches to segmentation: overlapping and non- overlapping.",
       "status": "covered",
       "reason": "TCP probes use real queued stream bytes, respecting record boundary and allocation; no synthetic padding or control-only TCP size probe.",
+      "target": "https://www.rfc-editor.org/rfc/rfc4821#section-10.1",
       "evidence": [
         "crates/stacks/ntcp/src/connection.rs::            let candidate = candidate.and_then(|size| {",
         "crates/stacks/ntcp/src/pmtud_tests.rs::fn pmtud_eor_and_allocation_free_probe_feedback_retry()"
-      ],
-      "target": "https://www.rfc-editor.org/rfc/rfc4821#section-10.1"
+      ]
     },
     {
       "id": "4821-164",
@@ -1483,11 +1484,11 @@
       "quote": "In the non-overlapping method, data is segmented such that the probe and any subsequent segments contain no overlapping data. If the probe is lost, the \"probe gap\" will be a full probe size minus headers. Data in the probe gap will need to be retransmitted with multiple smaller segments.",
       "status": "covered",
       "reason": "Selected non-overlapping real-data probes; actual receiver-generated ACKs exercise multiple smaller gap repairs and prevent crossing the probe boundary.",
+      "target": "https://www.rfc-editor.org/rfc/rfc4821#section-10.1",
       "evidence": [
         "crates/stacks/ntcp/src/connection.rs::        let pmtu_probe = pmtu_probe.filter",
         "crates/stacks/ntcp/src/pmtud_lifecycle_tests.rs::fn pmtud_lifecycle_real_repairs_isolated_and_second_hole_beyond_three_mss()"
-      ],
-      "target": "https://www.rfc-editor.org/rfc/rfc4821#section-10.1"
+      ]
     },
     {
       "id": "4821-165",
@@ -1876,6 +1877,13 @@
       "quote": "[frag-errors] Heffner, J., \"IPv4 Reassembly Errors at High Data Rates\", Work in Progress, December 2007.",
       "status": "context",
       "reason": "Explanatory background, terminology, example, cross-reference or bibliography; operative behavior is inventoried in the selected spans, not inferred from keyword occurrence."
+    },
+    {
+      "id": "4821-A-acknowledgments",
+      "section": "A",
+      "quote": "Many ideas and even some of the text come directly from RFC 1191 and RFC 1981. Many people made significant contributions to this document, including: Randall Stewart for SCTP text, Michael Richardson for material from an earlier ID on tunnels that ignore DF, Stanislav Shalunov for the idea that pure PLPMTUD parallels congestion control, and Matt Zekauskas for maintaining focus during the meetings. Thanks to the early implementors: Kevin Lahey, John Heffner, and Rao Shoaib, who provided concrete feedback on weaknesses in earlier versions. Thanks also to all of the people who made constructive comments in the working group meetings and on the mailing list. We are sure we have missed many deserving people. Matt Mathis and John Heffner are supported in this work by a grant from Cisco Systems, Inc.",
+      "status": "context",
+      "reason": "Informative Appendix A acknowledgments; no operative protocol requirements."
     }
   ],
   "errata": [

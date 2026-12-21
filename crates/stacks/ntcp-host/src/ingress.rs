@@ -1352,7 +1352,7 @@ impl Host {
         if packet.payload.first() == Some(&reply) {
             self.owned_in_context(processed.context(), packet.ip.destination)?;
             self.now = self.now.max(now);
-            return Ok(IcmpDispatch::Completed(IcmpOutcome::Probe(self.adjunct_reply(now, &packet)?)));
+            return Ok(IcmpDispatch::Completed(IcmpOutcome::Probe(self.adjunct_reply(now, processed.context().link(), &packet)?)));
         }
         self.dispatch_icmp(endpoint, now, processed.context(), &packet)
     }

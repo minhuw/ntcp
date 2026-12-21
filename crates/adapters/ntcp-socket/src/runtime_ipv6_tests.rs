@@ -582,3 +582,134 @@ fn ipv6_tcp_wire_flow_label_rx_ignore_and_tso_validation() {
         assert_eq!(ntcp_io::validate_tso_header(&tso, 14 + 40 + agg_tcp, 1440, caps, true).unwrap(), (40, 20));
     }
 }
+
+//= https://www.rfc-editor.org/rfc/rfc8201#section-1
+//= type=test
+//= reason=Behavioral IPv6 socket test proves setsockopt(IPPROTO_IPV6, IPV6_MTU_DISCOVER, IP_PMTUDISC_DONT) disables IPv6 PMTUD on fresh, established, and passive-listener sockets, caps all outgoing IPv6 packets and IPV6_MTU queries to 1280B across 600s aging while leaving sibling sockets unaffected, and restores probing on IP_PMTUDISC_DO.
+//# Nodes not implementing Path MTU Discovery must use the IPv6 minimum link MTU defined in [RFC8200] as the maximum packet size. In most cases, this will result in the use of smaller packets than necessary, because most paths have a PMTU greater than the IPv6 minimum link MTU. A node sending packets much smaller than the Path MTU allows is wasting network resources and probably getting suboptimal throughput.
+#[test]
+fn ipv6_mtu_discover_dont_caps_packets_to_1280_and_stops_probing() {
+    let ((mut a, sa), (mut b, sb)) = (owner(1), owner(2));
+    let pump_lengths = |a: &mut Owner, b: &mut Owner, sa: &Wire, sb: &Wire| -> (Vec<usize>, Vec<usize>) {
+        let (mut a_lens, mut b_lens) = (Vec::new(), Vec::new());
+        for _ in 0..64 {
+            let mut prog = false;
+            for rev in [false, true] {
+                let (from, to, st, lens) = if rev {
+                    (&mut *b, &mut *a, sb, &mut b_lens)
+                } else {
+                    (&mut *a, &mut *b, sa, &mut a_lens)
+                };
+                from.service_egress().unwrap();
+                while let Some(f) = st.lock().unwrap().sent.pop_front() {
+                    let eth = ntcp_ethernet::parse_ethernet(&f).unwrap();
+                    assert_eq!(eth.ether_type, ntcp_ethernet::ETHERTYPE_IPV6);
+                    lens.push(eth.payload.len());
+                    to.input_ip_metadata(eth.payload, Default::default(), None);
+                    prog = true;
+                }
+                from.events();
+                to.events();
+            }
+            if !prog {
+                return (a_lens, b_lens);
+            }
+        }
+        panic!("exchange did not quiesce")
+    };
+
+    // 1. Fresh IPv6 socket with IPV6_MTU_DISCOVER=IP_PMTUDISC_DONT before connect() caps all
+    //    outgoing IPv6 packets to <= 1280B (including across 600s search aging) while a sibling
+    //    socket on the same 1500B+ link keeps using full link-MTU packets.
+    let l = listen_at(&mut b, "[::]:8080".parse().unwrap(), None);
+    let c1 = new(&mut a);
+    set(&mut a, c1, IPPROTO_IPV6, IPV6_MTU_DISCOVER, IP_PMTUDISC_DONT);
+    let c2 = new(&mut a);
+    assert_eq!(a.execute(c1, Op::Connect("[2001:db8::2]:8080".parse().unwrap())).unwrap_err(), EINPROGRESS);
+    assert_eq!(a.execute(c2, Op::Connect("[2001:db8::2]:8080".parse().unwrap())).unwrap_err(), EINPROGRESS);
+    exchange(&mut a, &mut b, &sa, &sb);
+    let p1 = addr_of(&mut a, c1, false).unwrap().port();
+    let acc_a = b.execute(l, Op::Accept(0)).unwrap().value as u64;
+    let acc_b = b.execute(l, Op::Accept(0)).unwrap().value as u64;
+    let (s1, s2) = if addr_of(&mut b, acc_a, true).unwrap().port() == p1 { (acc_a, acc_b) } else { (acc_b, acc_a) };
+
+    assert_eq!(
+        (
+            get(&mut a, c1, IPPROTO_IPV6, IPV6_MTU_DISCOVER),
+            get(&mut a, c1, IPPROTO_IPV6, IPV6_MTU),
+            get(&mut a, c2, IPPROTO_IPV6, IPV6_MTU) > 1280,
+        ),
+        (IP_PMTUDISC_DONT, 1280, true),
+    );
+    a.execute(c1, Op::Write(vec![0x11; 8000])).unwrap();
+    let (a_lens, _) = pump_lengths(&mut a, &mut b, &sa, &sb);
+    assert!(
+        !a_lens.is_empty()
+            && a_lens.iter().all(|&n| n <= 1280)
+            && a_lens.iter().copied().max() == Some(1280)
+            && b.execute(s1, Op::Read(8000)).unwrap().bytes == vec![0x11; 8000]
+    );
+
+    // Advance past 600s search aging: c1 must still emit zero probes > 1280B.
+    a.test_now = Some(a.now() + 700_000_000);
+    b.test_now = Some(b.now() + 700_000_000);
+    a.endpoint.on_timeout(a.now(), 32).unwrap();
+    a.execute(c1, Op::Write(vec![0x12; 8000])).unwrap();
+    let (a_lens, _) = pump_lengths(&mut a, &mut b, &sa, &sb);
+    assert!(
+        !a_lens.is_empty()
+            && a_lens.iter().all(|&n| n <= 1280)
+            && b.execute(s1, Op::Read(8000)).unwrap().bytes == vec![0x12; 8000]
+    );
+
+    // Sibling socket c2 still transmits > 1280B packets normally.
+    a.execute(c2, Op::Write(vec![0x21; 8000])).unwrap();
+    let (a_lens, _) = pump_lengths(&mut a, &mut b, &sa, &sb);
+    assert!(
+        a_lens.iter().any(|&n| n > 1280)
+            && b.execute(s2, Op::Read(8000)).unwrap().bytes == vec![0x21; 8000]
+    );
+
+    // 2. Established IPv6 socket toggled WANT -> DONT -> DO: DONT caps to 1280B immediately and
+    //    DO re-enables upward PLPMTUD probing above 1280B.
+    set(&mut a, c2, IPPROTO_IPV6, IPV6_MTU_DISCOVER, IP_PMTUDISC_DONT);
+    assert_eq!(get(&mut a, c2, IPPROTO_IPV6, IPV6_MTU), 1280);
+    a.execute(c2, Op::Write(vec![0x22; 8000])).unwrap();
+    let (a_lens, _) = pump_lengths(&mut a, &mut b, &sa, &sb);
+    assert!(
+        !a_lens.is_empty()
+            && a_lens.iter().all(|&n| n <= 1280)
+            && b.execute(s2, Op::Read(8000)).unwrap().bytes == vec![0x22; 8000]
+    );
+
+    set(&mut a, c2, IPPROTO_IPV6, IPV6_MTU_DISCOVER, IP_PMTUDISC_DO);
+    assert!(get(&mut a, c2, IPPROTO_IPV6, IPV6_MTU) > 1280);
+    a.test_now = Some(a.now() + 1_000_000);
+    b.test_now = Some(b.now() + 1_000_000);
+    a.execute(c2, Op::Write(vec![0x23; 20000])).unwrap();
+    let (a_lens, _) = pump_lengths(&mut a, &mut b, &sa, &sb);
+    assert!(
+        a_lens.iter().any(|&n| n > 1280)
+            && b.execute(s2, Op::Read(20000)).unwrap().bytes == vec![0x23; 20000]
+    );
+
+    // 3. Passive IPv6 listener with IPV6_MTU_DISCOVER=IP_PMTUDISC_DONT applies the 1280B cap to
+    //    accepted children as well.
+    let l2 = listen_at(&mut b, "[::]:8081".parse().unwrap(), None);
+    set(&mut b, l2, IPPROTO_IPV6, IPV6_MTU_DISCOVER, IP_PMTUDISC_DONT);
+    let c3 = new(&mut a);
+    assert_eq!(a.execute(c3, Op::Connect("[2001:db8::2]:8081".parse().unwrap())).unwrap_err(), EINPROGRESS);
+    exchange(&mut a, &mut b, &sa, &sb);
+    let s3 = b.execute(l2, Op::Accept(0)).unwrap().value as u64;
+    assert_eq!(
+        (get(&mut b, s3, IPPROTO_IPV6, IPV6_MTU_DISCOVER), get(&mut b, s3, IPPROTO_IPV6, IPV6_MTU)),
+        (IP_PMTUDISC_DONT, 1280),
+    );
+    b.execute(s3, Op::Write(vec![0x31; 8000])).unwrap();
+    let (_, b_lens) = pump_lengths(&mut a, &mut b, &sa, &sb);
+    assert!(
+        !b_lens.is_empty()
+            && b_lens.iter().all(|&n| n <= 1280)
+            && a.execute(c3, Op::Read(8000)).unwrap().bytes == vec![0x31; 8000]
+    );
+}

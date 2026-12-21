@@ -89,6 +89,14 @@ pub struct PreparedFactory {
     pub receive: ReceiveIpCapability,
 }
 
+/// Managed IP-layer packet budget and header length for one stateless TCP reply.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ReplyBudget {
+    pub ip_packet_budget: u32,
+    pub ip_header_len: u16,
+    pub discovery_disabled: bool,
+}
+
 pub trait PathProvider {
     type Error;
     /// Acquire the provisional path and derive, from current facts, the
@@ -113,6 +121,20 @@ pub trait PathProvider {
         dscp: u8,
     ) -> Option<u16> {
         let _ = (ip, zone, dscp);
+        None
+    }
+    /// The IP packet budget (`PathSnapshot::ip_packet_budget`) and complete IP
+    /// header length (`PathSnapshot::ip_header_len`) of the path a stateless
+    /// reply with these addresses, forwarding destination, zone, and DSCP would
+    /// leave on now. `None` falls back to `reply_header_len` and local policy.
+    fn reply_budget(
+        &mut self,
+        ip: IpMetadata,
+        forwarding_destination: core::net::IpAddr,
+        zone: Option<ntcp_path::LinkId>,
+        dscp: u8,
+    ) -> Option<ReplyBudget> {
+        let _ = (ip, forwarding_destination, zone, dscp);
         None
     }
     /// The family's receive capability for stateless replies (such as SYN-cookie
@@ -262,6 +284,7 @@ pub(crate) fn valid_prepared(
     context: ContextId,
     request: PathFactoryRequest,
     prepared: PreparedPath,
+    pmtud_enabled: bool,
 ) -> bool {
     let key = prepared.snapshot.key();
     let destination = request
@@ -285,6 +308,11 @@ pub(crate) fn valid_prepared(
                 && prepared.snapshot.ip_header_len() > 40))
         && key.dscp() == request.dscp
         && prepared.snapshot.ip_packet_budget().is_ok_and(|budget| {
+            let budget = if !pmtud_enabled && request.tuple.local.is_ipv6() {
+                budget.min(crate::pmtud_config::min_mtu(false))
+            } else {
+                budget
+            };
             let header =
                 if let (core::net::IpAddr::V4(source), core::net::IpAddr::V4(destination)) =
                     (request.tuple.local.ip(), request.tuple.remote.ip())

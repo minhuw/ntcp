@@ -270,5 +270,61 @@ fn pending_reports_probe_receipts_admin_targets_and_gso_shortcut() {
     }
 }
 
+//= https://www.rfc-editor.org/rfc/rfc4821#section-7.8
+//= type=test
+//= reason=Verification rollback on concurrent probe success restores the prior baseline, caps search_high at the failing raised MTU minus one (not the newer probe size), clears Pmtud::success, and suppresses ConfirmedProbe publication to PathService.
+//# considered incorrect. The saved value of eff_pmtu SHOULD be restored, and
+//# search_high reduced in the same manner as in a probe failure. PLPMTUD
+//# implementations SHOULD implement MTU verification.
+
+#[test]
+fn verification_rollback_on_concurrent_probe_suppresses_confirmed_probe_and_caps_failing_mtu() {
+    let (mut a, _b, _s, _) = managed_pair_configured(true, 1_000_000, |cfg| {
+        cfg.pmtud = Some(crate::PmtudConfig { initial_search_low: Some(1024), ..crate::PmtudConfig::new(1500) });
+    });
+    let binding = a.managed_path.unwrap();
+    // 1. Raise MTU 1024 -> 1240 via explicit probe, entering verification window at t=100.
+    {
+        let p = a.pmtud.as_mut().unwrap();
+        p.info.current_mtu = 1024;
+        p.info.search_low = 1024;
+        p.start_probe(Seq(0), 1200, 3000, 1240);
+        p.sent(Seq(0), Seq(1200), 1240, 20, false);
+        p.ack(Seq(1200), 100, 1000, 1000);
+        assert_eq!(p.info.current_mtu, 1240);
+        let _ = p.take_probe_success();
+    }
+    // 2. Sustain >10% loss during verification window at 1240B, then launch concurrent probe at 1380B
+    //    with a certified PhysicalReceipt retained in managed_results.
+    let mut seq = Seq(1200);
+    {
+        let p = a.pmtud.as_mut().unwrap();
+        for _ in 0..4 {
+            let e = seq.wrapping_add(1200);
+            p.sent(seq, e, 1240, 20, false);
+            p.sent(seq, e, 1240, 20, true);
+            seq = e;
+        }
+        p.ack(seq, 2000, 1000, 1000);
+        let probe_end = seq.wrapping_add(1340);
+        p.start_probe(seq, 1340, 3000, 1380);
+        p.sent(seq, probe_end, 1380, 20, false);
+        let intent = crate::DiscoveryIntent { binding, selected_at: 2050, ip_packet_len: 1380 };
+        let receipt = crate::PhysicalReceipt { ip_packet_len: 1380, dont_fragment: true };
+        a.retain_probe_receipt(seq, intent, receipt);
+        seq = probe_end;
+    }
+    // 3. ACK arrives past 2*RTO (t=2100): verification rollback MUST fire before probe success,
+    //    clearing success + suppressing ConfirmedProbe, restoring 1024, and capping search_high at 1239.
+    a.pmtud.as_mut().unwrap().ack(seq, 2100, 1000, 1000);
+    a.observe_pmtud_results();
+    assert_eq!(
+        (cur_mtu(&a), a.path_mtu_info().unwrap().search_low, a.path_mtu_info().unwrap().search_high),
+        (1024, 1024, 1239),
+    );
+    assert!(a.pmtud.as_mut().unwrap().take_probe_success().is_none());
+    assert!(a.managed_results.take_confirmed().is_none(), "rolled-back verification must never publish ConfirmedProbe");
+}
+
 #[path = "connection_send_space_tests.rs"]
 mod send_space;

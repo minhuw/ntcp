@@ -3,7 +3,7 @@
 use alloc::vec::Vec;
 use ntcp::{AdministrativeClip, AdministrativeDeferral, AdministrativeSearch, Instant, IpMetadata, NetworkError};
 use ntcp_icmp::EchoKind;
-use ntcp_path::{DeliveryConfirmation, Dscp, EstimateChange, PathId, PathSnapshot, PathStatus, ScopedAddress};
+use ntcp_path::{DeliveryConfirmation, Dscp, EstimateChange, LinkId, PathId, PathSnapshot, PathStatus};
 
 use crate::{BackendOutcome, Error, Host, IngressPacket, UdpEgress, emitter::{DatagramError, Plan}};
 
@@ -71,6 +71,7 @@ struct Probe {
 #[derive(Clone, Copy, Debug)]
 struct Entry {
     path: PathId,
+    zone: Option<LinkId>,
     ip: IpMetadata,
     dscp: u8,
     flow_label: u32,
@@ -220,6 +221,7 @@ impl Host {
     pub(crate) fn adjunct_demand(&mut self, now: Instant, snap: PathSnapshot, ip: IpMetadata, dscp: u8, flow_label: u32, ip_len: u32) {
         if !self.adjunct.enabled() { return; }
         let path = snap.path();
+        let zone = snap.key().destination().zone().or(snap.key().source_address().zone());
         let flow_label = if ip.source.is_ipv4() { 0 } else { flow_label };
         let adj = &mut self.adjunct;
         let index = match adj.entries.iter().position(|e| e.is_some_and(|e| e.path == path && e.flow_label == flow_label)) {
@@ -232,7 +234,7 @@ impl Host {
                         .map(|(i, _)| i)
                 }) else { adj.counters.demand_dropped += 1; return; };
                 adj.entries[slot] = Some(Entry {
-                    path, ip, dscp, flow_label, confirmed: 0, confirmed_neg_rev: snap.negative_revision(),
+                    path, zone, ip, dscp, flow_label, confirmed: 0, confirmed_neg_rev: snap.negative_revision(),
                     demand: 0, demand_at: now, used_at: now,
                     search: Search::Pending, probe: None, not_before: now, negative: None,
                     admin: None, admin_target: None, admin_search: None, disabled: false,
@@ -426,8 +428,8 @@ impl Host {
     }
 
     fn probe_path(&mut self, e: &Entry) -> Result<PathSnapshot, Error> {
-        let req = self.request(e.ip.source, e.ip.destination, None, Dscp::new(e.dscp)?)?;
-        let via = ScopedAddress::new(e.ip.destination, None)?;
+        let req = self.request(e.ip.source, e.ip.destination, e.zone, Dscp::new(e.dscp)?)?;
+        let via = crate::scoped(e.ip.destination, e.zone)?;
         let res = self.paths.resolve_via(req, via)?;
         self.forwarding_resolved(res.key())?;
         let (client, snap) = self.paths.acquire_resolved(req, via, res)?;
@@ -439,12 +441,14 @@ impl Host {
     //= https://www.rfc-editor.org/rfc/rfc4821#section-10.3
     //= reason=IP fragmentation is a packetization layer under unmodified applications here (Host UDP Fragment mode, Echo Replies (a reply to an IPv4 source-routed Echo Request takes the reversed, policy-authorized return route, registers no adjunct demand and is never sized by an adjunct-confirmed bound, while IPv6 Echo Replies use only owner-configured routes)), and it relies on Path MTU sharing plus an adjunct: fragments are cut to E, bounded by the shared PathService ordinary budget, which correlated PTBs about fragments and probes lower for every client; the Host-owned ICMP Echo adjunct (crates/stacks/ntcp-host/src/adjunct.rs) probes each path with fragmentation demand using unfragmented Echo Requests (DF on IPv4) carrying an unpredictable identifier, sequence and data nonce, sized by an RFC 4821 section 7.3 search between E (exclusive) and min(first-hop MTU, largest fragmented datagram). Only an exact, timely Echo Reply to a definitely submitted probe raises the path's confirmed lower bound and, under a learned ceiling below it, is offered to PathService::confirm_delivery (NotLarger on an unlearned path); silence and other errors lower only the search's upper bound, and a correlated PTB for a probe is an ordinary trusted decrease. Echo is used despite the preference for forward-only methods because every host implements the responder, the Host verifies its own nonce, and an exact reply proves forward delivery of the unfragmented request; a reply reassembled from fragments proves the same, so the return path limits the result only where the responder cannot deliver its reply at all (the search then stops lower, which is safe). Host tests cover the converging search, silence, forged, stale, mismatched and reassembled replies, a PTB for a probe and publication only under PathService rules; the integration/rfc_host fragment case raises IPv4 E only after a real Echo Reply and draws a real router PTB for a probe above 1280, and adjunct-silence shows that unanswered probes lower nothing.
     //# To support IP fragmentation as a Packetization Layer under an unmodified application, an implementation SHOULD rely on the Path MTU sharing described in Section 5.2 plus an adjunct protocol to probe the Path MTU. There are a number of protocols that might be used for the purpose, such as ICMP ECHO and ECHO REPLY, or "traceroute" style UDP datagrams that trigger ICMP messages. Use of ICMP ECHO and ECHO REPLY will probe both forward and return paths, so the sender will only be able to take advantage of the minimum of the two. Other methods that probe only the forward path are preferred if available.
-    pub(crate) fn adjunct_reply(&mut self, now: Instant, packet: &IngressPacket) -> Result<ProbeOutcome, Error> {
+    pub(crate) fn adjunct_reply(&mut self, now: Instant, arrival: LinkId, packet: &IngressPacket) -> Result<ProbeOutcome, Error> {
         let reply = ntcp_icmp::decode_echo(packet.ip, packet.payload)?;
         if reply.kind != EchoKind::Reply { return Err(ntcp_ip::Error::Invalid.into()); }
+        let zone = link_local_zone(packet.ip, arrival);
         let Some(index) = self.adjunct.entries.iter().position(|e| {
             e.and_then(|e| e.probe.map(|p| (e, p))).is_some_and(|(e, p)| {
-                e.ip.source == packet.ip.destination && e.ip.destination == packet.ip.source
+                e.zone == zone
+                    && e.ip.source == packet.ip.destination && e.ip.destination == packet.ip.source
                     && p.identifier == reply.identifier && p.sequence == reply.sequence
             })
         }) else {
@@ -494,6 +498,7 @@ impl Host {
     pub(crate) fn adjunct_error(
         &mut self,
         now: Instant,
+        arrival: LinkId,
         message: &[u8],
         feedback: &ntcp_icmp::Feedback<ntcp_icmp::Quote>,
     ) -> Result<Option<ProbeOutcome>, Error> {
@@ -507,9 +512,11 @@ impl Host {
         let (id, seq) = (u16::from_be_bytes([echo[4], echo[5]]), u16::from_be_bytes([echo[6], echo[7]]));
         let ptb = feedback.kind == ntcp_icmp::FeedbackKind::PacketTooBig;
         let hdr = u32::from(q.ip_header_len);
+        let zone = link_local_zone(q.ip, arrival);
         let Some(index) = self.adjunct.entries.iter().position(|e| {
             e.and_then(|e| e.probe.map(|p| (e, p))).is_some_and(|(e, p)| {
-                e.ip == q.ip && self.quote_authorized(e.path, message) && p.identifier == id && p.sequence == seq
+                e.zone == zone
+                    && e.ip == q.ip && self.quote_authorized(e.path, message) && p.identifier == id && p.sequence == seq
                     && (q.ip_packet_len == p.size || (ptb && ipv4 && feedback.candidate_mtu.is_none() && q.ip_packet_len.checked_sub(hdr) == Some(p.size)))
             })
         }) else { return Ok(None) };
@@ -552,6 +559,12 @@ impl Host {
     pub(crate) fn adjunct_outstanding(&self) -> usize { self.adjunct.entries.iter().flatten().filter(|e| e.probe.is_some()).count() }
     #[cfg(test)]
     pub(crate) fn adjunct_paths(&self) -> usize { self.adjunct.entries.iter().flatten().count() }
+}
+
+fn link_local_zone(ip: IpMetadata, arrival: LinkId) -> Option<LinkId> {
+    let scoped = matches!(ip.source, core::net::IpAddr::V6(v) if v.is_unicast_link_local())
+        || matches!(ip.destination, core::net::IpAddr::V6(v) if v.is_unicast_link_local());
+    scoped.then_some(arrival)
 }
 
 fn lower(e: &mut Entry, size: u32) {

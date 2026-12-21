@@ -37,8 +37,14 @@ use crate::{
 };
 use ntcp_buffer::{TxPacket, TxPart};
 
-pub(crate) type ReplyHeader<'a> =
-    Option<&'a mut dyn FnMut(IpMetadata, Option<ntcp_path::LinkId>, u8) -> Option<u16>>;
+pub(crate) type ReplyHeader<'a> = Option<
+    &'a mut dyn FnMut(
+        IpMetadata,
+        IpAddr,
+        Option<ntcp_path::LinkId>,
+        u8,
+    ) -> (Option<u16>, Option<u32>),
+>;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ActiveOpenOptions {
@@ -1826,6 +1832,7 @@ struct ControlPacket {
     dscp: u8,
     mark: u32,
     path_header: Option<u16>,
+    path_budget: Option<u32>,
     zone: Option<ntcp_path::LinkId>,
     listener: Option<ListenerId>,
 }
@@ -3674,7 +3681,12 @@ impl Endpoint {
                 let tx = self.factory_transaction.ok_or(Error::InvalidState)?;
                 if tx.request.tuple != tuple
                     || tx.inserted.is_some()
-                    || !crate::managed_path::valid_prepared(context, tx.request, tx.prepared)
+                    || !crate::managed_path::valid_prepared(
+                        context,
+                        tx.request,
+                        tx.prepared,
+                        self.config.connection.pmtud.is_some(),
+                    )
                     || !crate::managed_path::valid_receive(context, tx.request, tx.receive)
                 {
                     return Err(Error::InvalidState);
@@ -3929,7 +3941,12 @@ impl Endpoint {
                 let tx = self.factory_transaction.ok_or(Error::InvalidState)?;
                 if tx.request.tuple != tuple
                     || tx.inserted.is_some()
-                    || !crate::managed_path::valid_prepared(context, tx.request, tx.prepared)
+                    || !crate::managed_path::valid_prepared(
+                        context,
+                        tx.request,
+                        tx.prepared,
+                        self.config.connection.pmtud.is_some(),
+                    )
                     || !crate::managed_path::valid_receive(context, tx.request, tx.receive)
                 {
                     return Err(Error::InvalidState);
@@ -5510,6 +5527,7 @@ impl Endpoint {
             dscp: self.config.dscp,
             mark: 0,
             path_header: None,
+            path_budget: None,
             zone,
             listener: None,
         });
@@ -5644,6 +5662,7 @@ impl Endpoint {
             dscp: listener_dscp.unwrap_or(default_dscp),
             mark: listener_mark,
             path_header: None,
+            path_budget: None,
             zone: scoped.zone,
             listener: Some(listener),
         });
@@ -10990,6 +11009,15 @@ impl Endpoint {
         now: Instant,
         attempt: crate::TransmitAttempt,
     ) -> Result<bool, EndpointError> {
+        self.validate_transmit_submission_inner(now, attempt, true)
+    }
+
+    fn validate_transmit_submission_inner(
+        &self,
+        now: Instant,
+        attempt: crate::TransmitAttempt,
+        check_path_budget: bool,
+    ) -> Result<bool, EndpointError> {
         let Some(r) = self.current_attempt_reservation(attempt) else {
             return Ok(false);
         };
@@ -11004,6 +11032,18 @@ impl Endpoint {
                 owner.validate_reserved_output(now, d, r.offset, count)?;
             } else {
                 owner.check_time(now)?;
+            }
+            if check_path_budget && r.group.is_none() {
+                let tcp_len = r.emitted().len;
+                let is_probe = !r.repaired
+                    && owner.is_active_reserved_probe(r.departure.as_ref(), tcp_len);
+                if is_probe {
+                    if owner.discovery_disabled() || owner.probe_payload_limit() < tcp_len {
+                        return Err(EndpointError::ReservationMtuTooSmall);
+                    }
+                } else if owner.path_payload_limit() < tcp_len {
+                    return Err(EndpointError::ReservationMtuTooSmall);
+                }
             }
         } else if self.stateless_reservation == Some(attempt.reservation)
             && self.stateless_reservation_listener.is_some_and(|lid| self.listener(lid).is_err())
@@ -11035,7 +11075,7 @@ impl Endpoint {
         now: Instant,
         attempt: crate::TransmitAttempt,
     ) -> Result<bool, EndpointError> {
-        self.accept_transmit_receipt(now, attempt, None)
+        self.accept_transmit_receipt_inner(now, attempt, None, false)
     }
 
     fn accept_transmit_receipt(
@@ -11044,7 +11084,17 @@ impl Endpoint {
         attempt: crate::TransmitAttempt,
         receipt: Option<crate::PhysicalReceipt>,
     ) -> Result<bool, EndpointError> {
-        if !self.validate_transmit_submission(now, attempt)? {
+        self.accept_transmit_receipt_inner(now, attempt, receipt, true)
+    }
+
+    fn accept_transmit_receipt_inner(
+        &mut self,
+        now: Instant,
+        attempt: crate::TransmitAttempt,
+        receipt: Option<crate::PhysicalReceipt>,
+        check_path_budget: bool,
+    ) -> Result<bool, EndpointError> {
+        if !self.validate_transmit_submission_inner(now, attempt, check_path_budget)? {
             return Ok(false);
         }
         self.commit_validated_transmit_receipt(now, attempt.reservation, receipt);
@@ -11289,7 +11339,7 @@ impl Endpoint {
         let owner = &mut self.retained_slot_mut(id)?.connection;
         owner.reject_reserved_output();
         Self::cancel_reserved_tx_timestamp(owner, timestamp);
-        let valid = self.validate_transmit_submission(now, attempt)?;
+        let valid = self.validate_transmit_submission_inner(now, attempt, false)?;
         debug_assert!(valid);
         if valid {
             self.commit_validated_transmit_receipt_inner(now, attempt.reservation, None, true);
@@ -11401,28 +11451,53 @@ impl Endpoint {
         Ok(true)
     }
 
+    //= https://www.rfc-editor.org/rfc/rfc8201#section-1
+    //= reason=Shared active/passive construction and stateless_tcp_budget cap disabled-PMTUD IPv6 output at the 1280-octet IPv6 minimum link MTU (including extension headers and managed PathSnapshot budgets), while enabled discovery retains larger packets and validated growth.
+    //# Nodes not implementing Path MTU Discovery must use the IPv6 minimum link MTU
+    //# defined in [RFC8200] as the maximum packet size. In most cases, this will result
+    //# in the use of smaller packets than necessary, because most paths have a PMTU
+    //# greater than the IPv6 minimum link MTU. A node sending packets much smaller than
+    //# the Path MTU allows is wasting network resources and probably getting
+    //# suboptimal throughput.
     fn stateless_tcp_budget(
         &self,
         ip: IpMetadata,
         ipv4_options: OutgoingIpv4Options,
         path_header: Option<u16>,
+        path_budget: Option<u32>,
     ) -> Result<Option<u32>, EndpointError> {
-        let Some(policy) = self.config.connection.pmtud else {
-            return Ok(None);
-        };
+        let ipv4 = matches!((ip.source, ip.destination), (IpAddr::V4(_), IpAddr::V4(_)));
         let ip_len = match (ip.source, ip.destination) {
             (IpAddr::V4(source), IpAddr::V4(destination)) => {
                 20 + ipv4_options.encode(source, destination, 0, &mut [0; 40])?.1 as u32
             }
             _ => path_header.map_or(40, u32::from),
         };
-        let route_mtu = self
-            .destination_route(ip.destination)
-            .and_then(|route| route.mtu);
-        let mtu = policy
-            .first_hop_mtu
-            .min(policy.route_mtu.unwrap_or(u32::MAX))
-            .min(route_mtu.unwrap_or(u32::MAX));
+        let mtu = match (path_budget, self.config.connection.pmtud) {
+            (Some(managed), Some(_)) => managed,
+            (Some(managed), None) => {
+                if ipv4 {
+                    managed
+                } else {
+                    managed.min(crate::pmtud_config::min_mtu(false))
+                }
+            }
+            (None, Some(policy)) => {
+                let route_mtu = self
+                    .destination_route(ip.destination)
+                    .and_then(|route| route.mtu);
+                policy
+                    .first_hop_mtu
+                    .min(policy.route_mtu.unwrap_or(u32::MAX))
+                    .min(route_mtu.unwrap_or(u32::MAX))
+            }
+            (None, None) => {
+                if ipv4 {
+                    return Ok(None);
+                }
+                crate::pmtud_config::min_mtu(false)
+            }
+        };
         Ok(Some(mtu.saturating_sub(ip_len)))
     }
 
@@ -11431,7 +11506,14 @@ impl Endpoint {
         &mut self,
         now: Instant,
         out: &mut [u8],
-        reply: Option<&mut &mut dyn FnMut(IpMetadata, Option<ntcp_path::LinkId>, u8) -> Option<u16>>,
+        reply: Option<
+            &mut &mut dyn FnMut(
+                IpMetadata,
+                IpAddr,
+                Option<ntcp_path::LinkId>,
+                u8,
+            ) -> (Option<u16>, Option<u32>),
+        >,
     ) -> Result<Option<(PollTransmit, Option<ntcp_path::LinkId>)>, EndpointError> {
         let index = self.time_wait.first_output().unwrap();
         let flow_label = self.time_wait.flow_label(index);
@@ -11448,14 +11530,22 @@ impl Endpoint {
             record.dscp,
             record.mark,
         );
-        let mut path_header = record.reply_header;
-        if ip.destination.is_ipv6()
-            && let Some(resize) = reply
-        {
-            path_header = resize(ip, tuple.zone, dscp);
+        let (mut path_header, mut path_budget) = (record.reply_header, record.reply_budget);
+        if let Some(resize) = reply {
+            let fwd = ipv4_options
+                .source_route
+                .as_ref()
+                .and_then(|route| route.hops().first().copied())
+                .map(IpAddr::V4)
+                .unwrap_or(ip.destination);
+            let (hdr, budget) = resize(ip, fwd, tuple.zone, dscp);
+            if ip.destination.is_ipv6() {
+                path_header = hdr;
+            }
+            path_budget = budget;
         }
         if self
-            .stateless_tcp_budget(ip, ipv4_options, path_header)?
+            .stateless_tcp_budget(ip, ipv4_options, path_header, path_budget)?
             .is_some_and(|budget| budget < 20 + option_len as u32)
         {
             let record = self.time_wait.record_mut(index);
@@ -11674,20 +11764,32 @@ impl Endpoint {
                     }
                 }
                 let mut entry = *self.control.front().unwrap();
-                // A managed drain sizes an IPv6 reply with the header of the
-                // path its provider selects for it now: routes replaced since
-                // queueing must neither refuse a reply that fits nor shrink
-                // one that no longer does.
-                if entry.ip.destination.is_ipv6()
-                    && let Some(resize) = reply.as_mut()
-                {
-                    entry.path_header = resize(entry.ip, entry.zone, entry.dscp);
+                // A managed drain sizes a stateless reply with the header and
+                // budget of the path its provider selects for it now: routes or
+                // path budgets changed since queueing must neither refuse a
+                // reply that fits nor emit one that no longer does.
+                if let Some(resize) = reply.as_mut() {
+                    let fwd = entry
+                        .ipv4_options
+                        .source_route
+                        .as_ref()
+                        .and_then(|route| route.hops().first().copied())
+                        .map(IpAddr::V4)
+                        .unwrap_or(entry.ip.destination);
+                    let (hdr, budget) = resize(entry.ip, fwd, entry.zone, entry.dscp);
+                    if entry.ip.destination.is_ipv6() {
+                        entry.path_header = hdr;
+                    }
+                    entry.path_budget = budget;
                 }
                 let mut option_bytes = [0u8; 40];
                 let mut option_len = wire::write_options(&entry.options, &mut option_bytes);
-                if let Some(budget) =
-                    self.stateless_tcp_budget(entry.ip, entry.ipv4_options, entry.path_header)?
-                {
+                if let Some(budget) = self.stateless_tcp_budget(
+                    entry.ip,
+                    entry.ipv4_options,
+                    entry.path_header,
+                    entry.path_budget,
+                )? {
                     if budget < 20 {
                         self.control.pop_front();
                         self.oversized_control += 1;
@@ -12516,6 +12618,7 @@ mod endpoint_mtu_update_tests {
             dscp: e.config.dscp,
             mark: 0,
             path_header: None,
+            path_budget: None,
             zone: None,
             listener: None,
         });

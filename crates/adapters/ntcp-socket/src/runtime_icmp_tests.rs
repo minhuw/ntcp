@@ -45,12 +45,17 @@ fn packet_icmp_error_codes_notify_without_soft_abort_and_isolate_connections() {
     }
 }
 
-#[test]
 //= https://www.rfc-editor.org/rfc/rfc9293#section-3.9.2.2
 //= type=test
 //= reason=Validated SourceQuench leaves the full core transport snapshot and application error state unchanged. Wrong address/ports/live sequence are ignored and corrupt checksums fail admission.
 //# TCP implementations MUST silently discard any received ICMP Source
 //# Quench messages (MUST-55).
+
+//= https://www.rfc-editor.org/rfc/rfc5927#section-6.2
+//= type=test
+//= reason=Validated ICMPv4 Source Quench leaves the full core transport snapshot, cwnd, and application SO_ERROR/EPOLLERR state completely unchanged.
+//# Based on this reasoning, a large number of implementations completely ignore ICMPv4 Source Quench messages meant for TCP connections. This behavior has been implemented in, at least, Linux [Linux] since 2004, and in FreeBSD [FreeBSD], NetBSD [NetBSD], and OpenBSD [OpenBSD] since 2005. However, it must be noted that this behavior violates the requirement in [RFC1122] to react to ICMPv4 Source Quench messages by slowing transmission on the connection.
+#[test]
 fn packet_icmp_source_quench_and_bad_correlation_do_not_change_transport() {
     let (mut a, _, cs, _) = ptb_pair(8);
     let id = cid(&a, cs[0]); a.execute(cs[0], Op::Write(vec![7; 1460])).unwrap();

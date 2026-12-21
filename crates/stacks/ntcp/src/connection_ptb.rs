@@ -68,22 +68,72 @@ impl Connection {
         ip_header_len: u16,
         candidate: Option<u32>,
     ) -> Option<(u32, u32)> {
+        self.quoted_segment_for_packet_with_candidate(
+            sequence,
+            ip_packet_len,
+            ip_header_len,
+            candidate,
+            || None,
+        )
+        .map(|seg| (seg.start, seg.end))
+    }
+
+    pub(crate) fn quoted_segment_for_packet_with_candidate(
+        &self,
+        sequence: u32,
+        ip_packet_len: u32,
+        ip_header_len: u16,
+        candidate: Option<u32>,
+        path_estimate: impl FnOnce() -> Option<u32>,
+    ) -> Option<crate::CorrelatedSegment> {
         let ignored = matches!(self.state, State::Closed | State::TimeWait)
             || self.state == State::SynSent && self.flight() == 0;
         if !ignored && !self.quote_in_window(Seq(sequence)) {
             return None;
         }
-        // Only allow RFC 1191 legacy IPv4 +header length matching when the PTB
-        // explicitly reported a zero next-hop MTU; otherwise require exact IP length.
-        let pmtud_candidate = candidate.unwrap_or(u32::MAX);
+        // Prefer an exact in-flight match (original, retried, or active PLPMTUD
+        // probe) before any RFC 1191 §5 4.2BSD header-length subtraction so
+        // compliant zero-MTU quotes of upward probes are never shrunk.
         if !ignored
-            && let Some((start, end)) = self.cold.pmtud.as_ref().and_then(|p| {
-                p.quoted_span(Seq(sequence), ip_packet_len, ip_header_len, pmtud_candidate)
+            && let Some((start, end, actual_len)) = self.cold.pmtud.as_ref().and_then(|p| {
+                p.known_exact(Seq(sequence), ip_packet_len, ip_header_len)
             })
         {
-            return Some((start.0, end.0));
+            return Some(crate::CorrelatedSegment {
+                start: start.0,
+                end: end.0,
+                ip_packet_len: actual_len,
+                ip_header_len,
+            });
         }
-        let ip_payload = ip_packet_len.saturating_sub(u32::from(ip_header_len));
+        let mut effective_ip_packet_len = ip_packet_len;
+        if !ignored && self.cold.tuple.local.is_ipv4() && candidate == Some(0) {
+            let reference = path_estimate()
+                .or_else(|| {
+                    self.cold
+                        .managed_path
+                        .and_then(|b| b.snapshot.pmtu_estimate().ok())
+                })
+                .or_else(|| self.cold.pmtud.as_ref().map(|p| p.info.current_mtu));
+            if reference.is_some_and(|est| ip_packet_len >= est)
+                && let Some(len) = ip_packet_len
+                    .checked_sub(u32::from(ip_header_len))
+                    .filter(|&l| l >= u32::from(ip_header_len) + 20)
+            {
+                effective_ip_packet_len = len;
+                if let Some((start, end, actual_len)) = self.cold.pmtud.as_ref().and_then(|p| {
+                    p.known_exact(Seq(sequence), effective_ip_packet_len, ip_header_len)
+                }) {
+                    return Some(crate::CorrelatedSegment {
+                        start: start.0,
+                        end: end.0,
+                        ip_packet_len: actual_len,
+                        ip_header_len,
+                    });
+                }
+            }
+        }
+        let ip_payload = effective_ip_packet_len.saturating_sub(u32::from(ip_header_len));
         let min_header = 20 + if self.timestamps { 12 } else { 0 };
         let seq = Seq(sequence);
         let tcp_hdr = if !ignored {
@@ -103,7 +153,13 @@ impl Connection {
                 && self.cold.fin_sequence == Some(end)
                 && !self.cold.fin_standalone,
         );
-        Some((sequence, end.wrapping_add(fin).0))
+        let end = seq.wrapping_add(payload_len.saturating_add(fin));
+        Some(crate::CorrelatedSegment {
+            start: sequence,
+            end: end.0,
+            ip_packet_len: effective_ip_packet_len,
+            ip_header_len,
+        })
     }
 
     pub(crate) fn delivered_sent_at(&self) -> Option<Instant> {

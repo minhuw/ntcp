@@ -217,6 +217,20 @@ class InventoryAudit(unittest.TestCase):
         self.assertEqual(audit.norm("a - b"), "a - b")
         self.assertEqual(audit.norm("(SHLD-\n 13)."), "(SHLD-13).")
         self.assertNotEqual(audit.norm("(SHLD-\n 13)."), "(SHLD13).")
+        # RFC 1191 uses lowercase "[page N]" footers; default official_lines retains
+        # Duvet 0.4.3's report-parity policy while strip_lowercase_page=True strips
+        # them identically to "[Page N]" for full-operative document completeness.
+        legacy_raw = (b"Status of this Memo\n\n   Info.\n\n1. Intro\n\n   Clause one.\n\n"
+                      b"Mogul & Deering                                                 [page 1]\n"
+                      b"\f\nRFC 1191  Path MTU Discovery                               November 1990\n\n"
+                      b"[page 2]\n   Clause two.\n")
+        self.assertIn("Mogul & Deering [page 1]", audit.official_sections(legacy_raw)["section-1"])
+        self.assertIn("[page 2]", audit.official_sections(legacy_raw)["section-1"])
+        legacy_text = audit.norm("\n".join(audit.official_lines(legacy_raw, strip_lowercase_page=True)))
+        self.assertEqual(audit.official_sections(legacy_raw, strip_lowercase_page=True)["section-1"],
+                         "Clause one. Clause two.")
+        self.assertNotIn("[page", legacy_text)
+        self.assertNotIn("Mogul", legacy_text)
 
     def test_report_requires_full_spans_and_consistent_evidence_flags(self):
         report, entries, texts = report_fixture(self.root)

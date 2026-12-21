@@ -1,7 +1,8 @@
 {
   "rfc": 8201,
   "document_status": "Standards Track",
-  "scope": "IPv6 enabled unicast TCP core/base-header codec PMTUD; disabled-profile and extension-header gaps separately identified; obsoletes RFC1981",
+  "scope": "Full operative document: Path MTU Discovery for IP version 6 (Sections 1-8 and Appendices A-B) across ntcp core, ntcp-ip-common, ntcp-ip6, ntcp-icmp, ntcp-path, ntcp-host, ntcp-path-control, and ntcp-socket; obsoletes RFC1981",
+  "scope_kind": "full-operative",
   "text_sha256": "96c2ea7ac1bf5810f6b817d4ac372a35f68231d2bd0e2675740f1268eb9ac752",
   "paragraphs": [
     {
@@ -35,10 +36,10 @@
       "section": "1",
       "quote": "Nodes not implementing Path MTU Discovery must use the IPv6 minimum link MTU defined in [RFC8200] as the maximum packet size. In most cases, this will result in the use of smaller packets than necessary, because most paths have a PMTU greater than the IPv6 minimum link MTU. A node sending packets much smaller than the Path MTU allows is wasting network resources and probably getting suboptimal throughput.",
       "status": "covered",
-      "reason": "Shared active/passive construction caps only the disabled IPv6 send IP-payload budget at the minimum link MTU minus the supported base header, preserving smaller caller limits, receive capability and configured storage. Actual codec/peer tests cover boundary-sized scalar, reserved, shared and coalesced output, options, RTO repair, Fast Open, live MSS updates and TIME-WAIT reopening; enabled discovery retains larger packets and validated growth. Smaller packets can cost throughput; discovery defaults are unchanged.",
+      "reason": "Shared active/passive construction, Connection::represents_budget, Endpoint::stateless_tcp_budget, and ntcp-socket setsockopt(IPPROTO_IPV6, IPV6_MTU_DISCOVER, IP_PMTUDISC_DONT) (sync_ipv6_mtu_discover) cap disabled-PMTUD IPv6 output at the 1280-octet IPv6 minimum link MTU (accounting for base header and any SRH), preserving smaller caller limits, receive capability, and configured storage. Codec, Host admin, and native socket tests cover boundary-sized scalar, reserved, shared, coalesced, and stateless output, options, RTO repair, Fast Open, live MSS updates, and TIME-WAIT reopening; enabled discovery retains larger packets and validated growth.",
       "target": "https://www.rfc-editor.org/rfc/rfc8201#section-1",
       "evidence": [
-        "crates/stacks/ntcp/src/connection.rs::    pub(crate) fn active_with_path(",
+        "crates/adapters/ntcp-socket/src/runtime.rs::    pub(super) fn sync_ipv6_mtu_discover(",
         "crates/stacks/ntcp-ip6/tests/disabled_pmtud.rs::fn disabled_ipv6_codec_peer_boundaries_options_loss_and_output_modes()"
       ]
     },
@@ -255,7 +256,7 @@
       "reason": "Enabled IPv6 core reduces its estimate from validated PTB; the dual-family floor test checks the new estimate and bounded retry.",
       "target": "https://www.rfc-editor.org/rfc/rfc8201#section-3",
       "evidence": [
-        "crates/stacks/ntcp/src/pmtud.rs::    pub fn feedback(",
+        "crates/stacks/ntcp/src/pmtud.rs::    fn report(",
         "crates/stacks/ntcp/src/pmtud_tests.rs::fn pmtud_wire_family_floors_options_wrap_and_receive_offer()"
       ]
     },
@@ -308,10 +309,10 @@
       "section": "4",
       "quote": "Nodes should appropriately validate the payload of ICMPv6 PTB messages to ensure these are received in response to transmitted traffic (i.e., a reported error condition that corresponds to an IPv6 packet actually sent by the application) per [ICMPv6].",
       "status": "covered",
-      "reason": "IPv6 base-header wire test from 819b8f2 covers decode_icmp checksum, truncation, impossible quoted payload length and outer-destination rejection, then exact sent-ledger sequence/size validation and stale quotes after real receiver ACKs, idle or with new flight, including wrap. A valid minimal quote is accepted. Plausibility validation is not authentication against a knowledgeable attacker; no native IPv6 socket or extension-header claim.",
+      "reason": "IPv6 wire and correlated Host PTB tests cover decode_icmp checksum, truncation, impossible quoted payload length, outer-destination rejection, Pmtud::report max_sent plausibility rejection on both legacy and correlated Host paths, snd_nxt end-clamping and empty/idle span rejection, exact sent-ledger sequence/size validation, and stale quotes after real receiver ACKs, idle or with new flight, including wrap. A valid minimal quote is accepted. Plausibility validation is not authentication against a knowledgeable attacker.",
       "target": "https://www.rfc-editor.org/rfc/rfc8201#section-4",
       "evidence": [
-        "crates/stacks/ntcp/src/pmtud.rs::    pub fn feedback(",
+        "crates/stacks/ntcp/src/pmtud.rs::    fn report(",
         "crates/stacks/ntcp/src/pmtud_ipv6_evidence_tests.rs::fn ipv6_ptb_malformed_forged_stale_and_nonincreasing_wire_quotes()"
       ]
     },
@@ -321,11 +322,11 @@
       "quote": "If a node receives a Packet Too Big message reporting a next-hop MTU that is less than the IPv6 minimum link MTU, it must discard it. A node must not reduce its estimate of the Path MTU below the IPv6 minimum link MTU on receipt of a Packet Too Big message.",
       "status": "covered",
       "reason": "IPv6 core rejects1279 without changing1500 estimate and accepts1280; native IPv6 socket transport is not claimed.",
+      "target": "https://www.rfc-editor.org/rfc/rfc8201#section-4",
       "evidence": [
-        "crates/stacks/ntcp/src/pmtud.rs::    pub fn feedback(",
+        "crates/stacks/ntcp/src/pmtud.rs::    fn report(",
         "crates/stacks/ntcp/src/pmtud_tests.rs::fn pmtud_wire_family_floors_options_wrap_and_receive_offer()"
-      ],
-      "target": "https://www.rfc-editor.org/rfc/rfc8201#section-4"
+      ]
     },
     {
       "id": "8201-035",
@@ -335,7 +336,7 @@
       "reason": "Enabled IPv6 core applies a validated initial PTB decrease; the floor test checks 1500 to 1280 and repacketized retry. Later reports below proven delivery follow the selected deferred security policy, not unconditional trust of every ICMP packet.",
       "target": "https://www.rfc-editor.org/rfc/rfc8201#section-4",
       "evidence": [
-        "crates/stacks/ntcp/src/pmtud.rs::    pub fn feedback(",
+        "crates/stacks/ntcp/src/pmtud.rs::    fn report(",
         "crates/stacks/ntcp/src/pmtud_tests.rs::fn pmtud_wire_family_floors_options_wrap_and_receive_offer()"
       ]
     },
@@ -359,7 +360,7 @@
       "reason": "Enabled IPv6 core applies validated initial decreases and deliberately defers below-proven-delivery reports under the selected security policy. Test from 819b8f2 establishes proof with a real 1500-byte packet/receiver ACK, contrasts progress clearing with quoted-head RTO applying 1280, and verifies bounded wire repair and receiver ACK progress through wrap. No unconditional trust of PTB or native IPv6 socket claim.",
       "target": "https://www.rfc-editor.org/rfc/rfc8201#section-4",
       "evidence": [
-        "crates/stacks/ntcp/src/pmtud.rs::    pub fn feedback(",
+        "crates/stacks/ntcp/src/pmtud.rs::    fn report(",
         "crates/stacks/ntcp/src/pmtud_ipv6_evidence_tests.rs::fn ipv6_below_proven_ptb_progress_clears_but_head_rto_applies()"
       ]
     },
@@ -369,11 +370,11 @@
       "quote": "Nodes may detect increases in PMTU, but because doing so requires sending packets larger than the current estimated PMTU, and because the likelihood is that the PMTU will not have increased, this must be done at infrequent intervals. An attempt to detect an increase (by sending a packet larger than the current estimate) must not be done less than 5 minutes after a Packet Too Big message has been received for the given path. The recommended setting for this timer is twice its minimum value (10 minutes).",
       "status": "covered",
       "reason": "Both families retain ten-minute PTB hold through ACK progress and local link growth; only subsequent ACK-confirmed PLPMTUD can raise effective PMTU.",
+      "target": "https://www.rfc-editor.org/rfc/rfc8201#section-4",
       "evidence": [
         "crates/stacks/ntcp/src/pmtud.rs::    fn apply_ptb(",
         "crates/stacks/ntcp/src/pmtud_tests.rs::fn pmtud_real_probe_ack_restore_failed_encode_and_periodic_retry()"
-      ],
-      "target": "https://www.rfc-editor.org/rfc/rfc8201#section-4"
+      ]
     },
     {
       "id": "8201-039",
@@ -383,7 +384,7 @@
       "reason": "Pmtud::feedback never raises the estimate: candidates no smaller than the quoted packet are rejected, and an accepted nondecreasing report is only a drop notification. IPv6 base-header wire test from 819b8f2 supplies exact emitted-packet quotes with equal/larger MTUs (1500, 2000, UINT32_MAX), then repeats 1400/1500/2000 after an accepted 1400 decrease; estimates never increase, including wrapped sequence ranges. No native IPv6 socket or extension-header claim.",
       "target": "https://www.rfc-editor.org/rfc/rfc8201#section-4",
       "evidence": [
-        "crates/stacks/ntcp/src/pmtud.rs::    pub fn feedback(",
+        "crates/stacks/ntcp/src/pmtud.rs::    fn report(",
         "crates/stacks/ntcp/src/pmtud_ipv6_evidence_tests.rs::fn ipv6_ptb_malformed_forged_stale_and_nonincreasing_wire_quotes()"
       ]
     },
@@ -511,7 +512,7 @@
       "section": "5.2",
       "quote": "Minimally, an implementation could maintain a single PMTU value to be used for all packets originated from the node. This PMTU value would be the minimum PMTU learned across the set of all paths in use by the node. This approach is likely to result in the use of smaller packets than is necessary for many paths. In the case of multipath routing (e.g., Equal-Cost Multipath Routing (ECMP)), a set of paths can exist even for a single source and destination pair.",
       "status": "exception",
-      "reason": "Alternative global/destination/flow-label/source-route cache keys are not selected; Connection-local tuple is the path representation. Shared-cache and IPv6 routing-header recommendations retain TODOs.",
+      "reason": "Unselected optional minimal cache key: PathService maintains per-path PMTU entries keyed by (context, source, destination/zone, forwarding_destination, dscp, link, next_hop, route, forwarding) rather than collapsing all paths originated by the node into a single global PMTU value.",
       "target": "https://www.rfc-editor.org/rfc/rfc8201#section-5.2"
     },
     {
@@ -519,7 +520,7 @@
       "section": "5.2",
       "quote": "An implementation could use the destination address as the local representation of a path. The PMTU value associated with a destination would be the minimum PMTU learned across the set of all paths in use to that destination. This approach will result in the use of optimally sized packets on a per-destination basis. This approach integrates nicely with the conceptual model of a host as described in [ND]: a PMTU value could be stored with the corresponding entry in the destination cache.",
       "status": "exception",
-      "reason": "Alternative global/destination/flow-label/source-route cache keys are not selected; Connection-local tuple is the path representation. Shared-cache and IPv6 routing-header recommendations retain TODOs.",
+      "reason": "Unselected optional destination-only cache key: PathService uses a finer-grained PathKey (context, source, destination/zone, forwarding_destination, dscp, link, next_hop, route, forwarding) rather than indexing shared PMTU solely by destination address.",
       "target": "https://www.rfc-editor.org/rfc/rfc8201#section-5.2"
     },
     {
@@ -527,16 +528,20 @@
       "section": "5.2",
       "quote": "If flows [RFC8200] are in use, an implementation could use the flow id as the local representation of a path. Packets sent to a particular destination but belonging to different flows may use different paths, as with ECMP, in which the choice of path might depend on the flow id. This approach might result in the use of optimally sized packets on a per-flow basis, providing finer granularity than PMTU values maintained on a per-destination basis.",
       "status": "exception",
-      "reason": "Alternative global/destination/flow-label/source-route cache keys are not selected; Connection-local tuple is the path representation. Shared-cache and IPv6 routing-header recommendations retain TODOs.",
+      "reason": "Unselected optional flow-id primary path key: PathService PathKey omits IPv6 Flow Label so shared negative PTB decreases apply across flows sharing the same path tuple, while Host connectionless UDP probe bounds and Echo adjunct positive confirmations independently isolate by (PathId, flow_label) for RFC 6437 ECMP.",
       "target": "https://www.rfc-editor.org/rfc/rfc8201#section-5.2"
     },
     {
       "id": "8201-057",
       "section": "5.2",
       "quote": "For source-routed packets (i.e. packets containing an IPv6 Routing header [RFC8200]), the source route may further qualify the local representation of a path.",
-      "status": "exception",
-      "reason": "Alternative global/destination/flow-label/source-route cache keys are not selected; Connection-local tuple is the path representation. Shared-cache and IPv6 routing-header recommendations retain TODOs.",
-      "target": "https://www.rfc-editor.org/rfc/rfc8201#section-5.2"
+      "status": "covered",
+      "reason": "Implemented (reclassified from stale pre-T17 exception): PathService PathKey (crates/stacks/ntcp-path/src/service.rs:176-179) qualifies source-routed IPv6 paths by both route (RouteId carrying the owner-configured SRH segment list S1..Sn via PathService::add_segment_route) and forwarding_destination (S1). Distinct SRH segment lists sharing S1 and direct vs SRH routes to the same final destination receive distinct PathIds and isolated PMTU state (verified in crates/stacks/ntcp-path/src/service/segment_route_tests.rs and crates/stacks/ntcp-host/src/tests/segment_routes.rs).",
+      "target": "https://www.rfc-editor.org/rfc/rfc8201#section-5.2",
+      "evidence": [
+        "crates/stacks/ntcp-path/src/service.rs::    pub fn add_segment_route(",
+        "crates/stacks/ntcp-path/src/service/segment_route_tests.rs::fn segment_routes_selection_lifecycle_atomicity_and_bounds()"
+      ]
     },
     {
       "id": "8201-058",
@@ -628,15 +633,15 @@
     },
     {
       "id": "8201-066",
-      "evidence": [
-        "crates/stacks/ntcp-host/src/lib.rs::    fn dispatch_icmp(",
-        "crates/stacks/ntcp/examples/support/tun_echo_udp_tests.rs::fn udp_quoted_router_ptb_reaches_echo_and_shrinks_tcp_on_the_same_path("
-      ],
       "section": "5.2",
       "quote": "It is important to understand that the notification of the packetization layer instances using the path about the change in the PMTU is distinct from the notification of a specific instance that a packet has been dropped. The latter should be done as soon as practical (i.e., asynchronously from the point of view of the packetization layer instance), while the former may be delayed until a packetization layer instance wants to create a packet.",
       "status": "covered",
       "reason": "The Host dispatcher notifies the specific correlated sender while processing the report: TCP consumes PmtuFeedback drop advice and a Host UDP flow receives UdpEvent::PacketTooBig, whether or not the estimate changes. Path-level change notification is separate: a shared decrease marks the path's clients dirty, and Host::service_changes then brings every other user to the new budget (TCP budget application, the UDP flow change slot) on the next service pass. Dual-family TUN tests consume the UDP event immediately and observe the TCP flow adopt the shared decrease after the next service pass.",
-      "target": "https://www.rfc-editor.org/rfc/rfc8201#section-5.2"
+      "target": "https://www.rfc-editor.org/rfc/rfc8201#section-5.2",
+      "evidence": [
+        "crates/stacks/ntcp-host/src/lib.rs::    fn dispatch_icmp(",
+        "crates/stacks/ntcp/examples/support/tun_echo_udp_tests.rs::fn udp_quoted_router_ptb_reaches_echo_and_shrinks_tcp_on_the_same_path("
+      ]
     },
     {
       "id": "8201-067",
@@ -674,7 +679,7 @@
       "section": "5.4",
       "quote": "A packetization layer (e.g., TCP) must use the PMTU for the path(s) in use by a connection; it should not send segments that would result in packets larger than the PMTU, except to probe during PMTU Discovery (this probe packet must not be fragmented to the PMTU). A simple implementation could ask the IP layer for this value each time it created a new segment, but this could be inefficient. An implementation typically caches other values derived from the PMTU. It may be simpler to receive asynchronous notification when the PMTU changes, so that these variables may be also updated.",
       "status": "covered",
-      "reason": "Connection uses the PMTU-derived budget for ordinary data/retries and a distinct bounded real-data probe size. Dual-family wire tests check the exact larger probe and unchanged effective PMTU before ACK; base-header IPv6 packets are unfragmented. IP-service polling is an optional implementation example.",
+      "reason": "Connection uses the PMTU-derived budget for ordinary data/retries and a distinct bounded real-data probe size, and Endpoint::validate_transmit_submission_inner plus Host::frame_fits enforce path_payload_limit() and ip_packet_budget() on held scalar reservations and reserved probes after PMTU decreases. Dual-family wire and Host admin tests check bounded non-probe output, exact larger probes, and unchanged effective PMTU before ACK; base-header IPv6 packets are unfragmented. IP-service polling is an optional implementation example.",
       "target": "https://www.rfc-editor.org/rfc/rfc8201#section-5.4",
       "evidence": [
         "crates/stacks/ntcp/src/connection.rs::    fn refresh_path_mss(",
@@ -687,11 +692,11 @@
       "quote": "A TCP implementation must also store the Maximum Segment Size (MSS) value received from its peer, which represents the EMTU_R, the largest packet that can be reassembled by the receiver, and must not send any segment larger than this MSS, regardless of the PMTU.",
       "status": "covered",
       "reason": "IPv6 core stores peer MSS separately, defaults1220, caps transmit size independently of local link and retains receive MSS1460.",
+      "target": "https://www.rfc-editor.org/rfc/rfc8201#section-5.4",
       "evidence": [
         "crates/stacks/ntcp/src/connection.rs::    fn refresh_path_mss(",
         "crates/stacks/ntcp/src/pmtud_tests.rs::fn pmtud_missing_peer_mss_and_small_allocation_remain_independent()"
-      ],
-      "target": "https://www.rfc-editor.org/rfc/rfc8201#section-5.4"
+      ]
     },
     {
       "id": "8201-072",
@@ -699,11 +704,11 @@
       "quote": "The value sent in the TCP MSS option is independent of the PMTU; it is determined by the receiver reassembly limit EMTU_R. This MSS option value is used by the other end of the connection, which may be using an unrelated PMTU value. See Section 5, \"Packet Size Issues\", and Section 8.3, \"Maximum Upper-Layer Payload Size\", of [RFC8200] for information on selecting a value for the TCP MSS option.",
       "status": "covered",
       "reason": "IPv6 core stores peer MSS separately, defaults1220, caps transmit size independently of local link and retains receive MSS1460.",
+      "target": "https://www.rfc-editor.org/rfc/rfc8201#section-5.4",
       "evidence": [
         "crates/stacks/ntcp/src/connection.rs::    fn refresh_path_mss(",
         "crates/stacks/ntcp/src/pmtud_tests.rs::fn pmtud_missing_peer_mss_and_small_allocation_remain_independent()"
-      ],
-      "target": "https://www.rfc-editor.org/rfc/rfc8201#section-5.4"
+      ]
     },
     {
       "id": "8201-073",
@@ -863,7 +868,7 @@
       "reason": "Same enabled-core floor invariant as 8201-034: sub1280 feedback is discarded and a legal 1280 report is accepted. The dual-family wire test asserts both outcomes; no native IPv6 socket or complete threat-model claim.",
       "target": "https://www.rfc-editor.org/rfc/rfc8201#section-6",
       "evidence": [
-        "crates/stacks/ntcp/src/pmtud.rs::    pub fn feedback(",
+        "crates/stacks/ntcp/src/pmtud.rs::    fn report(",
         "crates/stacks/ntcp/src/pmtud_tests.rs::fn pmtud_wire_family_floors_options_wrap_and_receive_offer()"
       ]
     },
@@ -875,7 +880,7 @@
       "reason": "Feedback never raises the estimate, which prevents the described increase attack. IPv6 base-header wire test from 819b8f2 shows equal/larger MTUs before and after a valid decrease leave the estimate unchanged, including wrap. The hypothetical router round-trip is not claimed as a separate implemented behavior; no native IPv6 socket or extension-header claim.",
       "target": "https://www.rfc-editor.org/rfc/rfc8201#section-6",
       "evidence": [
-        "crates/stacks/ntcp/src/pmtud.rs::    pub fn feedback(",
+        "crates/stacks/ntcp/src/pmtud.rs::    fn report(",
         "crates/stacks/ntcp/src/pmtud_ipv6_evidence_tests.rs::fn ipv6_ptb_malformed_forged_stale_and_nonincreasing_wire_quotes()"
       ]
     },
@@ -1018,12 +1023,26 @@
       "quote": "[RFC8085] Eggert, L., Fairhurst, G., and G. Shepherd, \"UDP Usage Guidelines\", BCP 145, RFC 8085, DOI 10.17487/RFC8085, March 2017, <http://www.rfc-editor.org/info/rfc8085>.",
       "status": "context",
       "reason": "Explanatory background, terminology, example, cross-reference or bibliography; operative behavior is inventoried in the selected spans, not inferred from keyword occurrence."
+    },
+    {
+      "id": "8201-A-comparison-to-rfc1191",
+      "section": "A",
+      "quote": "RFC 1981 (obsoleted by this document) was based in large part on RFC 1191, which describes Path MTU Discovery for IPv4. Certain portions of RFC 1191 were not needed in RFC 1981: router specification Packet Too Big messages and corresponding router behavior are defined in [ICMPv6] Don't Fragment bit there is no DF bit in IPv6 packets TCP MSS discussion selecting a value to send in the TCP MSS option is discussed in [RFC8200] old-style messages all Packet Too Big messages report the MTU of the constricting link MTU plateau tables not needed because there are no old-style messages",
+      "status": "context",
+      "reason": "Informative Appendix A ('Comparison to RFC 1191') summarizing five RFC 1191 sections omitted from RFC 1981/RFC 8201 (router specification, DF bit, TCP MSS discussion, old-style messages, MTU plateau tables); no operative requirements."
+    },
+    {
+      "id": "8201-B-changes-from-rfc1981",
+      "section": "B",
+      "quote": "This document is based on RFC 1981 and has the following changes from RFC 1981: o Clarified in Section 1, \"Introduction\", that the purpose of PMTUD is to reduce the need for IPv6 fragmentation. o Added text to Section 1, \"Introduction\", about the effects on PMTUD when ICMPv6 messages are blocked. o Added a \"Note\" to the introduction to document that this specification doesn't cite RFC 2119 and only uses lower case \"should/must\" language. Changed all upper case \"should/must\" to lower case. o Added a short summary to Section 1, \"Introduction\", about PLPMTUD and a reference to RFC 4821 that defines it. o Aligned text in Section 2, \"Terminology\", to match current packetization layer terminology. o Added clarification in Section 4, \"Protocol Requirements\", that nodes should validate the payload of ICMP PTB messages per RFC 4443, and that nodes should detect decreases in PMTU as fast as possible. o Removed a \"Note\" from Section 4, \"Protocol Requirements\", about a Packet Too Big message reporting a next-hop MTU that is less than the IPv6 minimum link MTU because this was removed from [RFC8200]. o Added clarification in Section 5.2, \"Storing PMTU Information\", to discard an ICMPv6 Packet Too Big message if it contains an MTU less than the IPv6 minimum link MTU. o Added clarification in Section 5.2, \"Storing PMTU Information\", that for nodes with multiple interfaces, Path MTU information should be stored for each link. o Removed text in Section 5.2, \"Storing PMTU Information\", about Routing Header type 0 (RH0) because it was deprecated by RFC 5095. o Removed text about obsolete security classification from Section 5.2, \"Storing PMTU Information\". o Changed the title of Section 5.4 to \"Packetization Layer Actions\" and changed the text in the first paragraph to generalize this section to cover all packetization layers, not just TCP. o Clarified text in Section 5.4, \"Packetization Layer Actions\", to use normal packetization layer retransmission methods. o Removed text in Section 5.4, \"Packetization Layer Actions\", that described 4.2 BSD because it is obsolete, and removed reference to TP4. o Updated text in Section 5.5, \"Issues for Other Transport Protocols\", about NFS, including adding a current reference to NFS and removing obsolete text. o Added a paragraph to Section 6, \"Security Considerations\", about black-hole connections if PTB messages are not received and comparison to PLPMTUD. o Updated \"Acknowledgements\". o Editorial Changes.",
+      "status": "context",
+      "reason": "Informative Appendix B ('Changes Since RFC 1981') changelog summarizing editorial and technical updates from RFC 1981 whose operative clauses are already inventoried in Sections 1 through 6; no independent operative requirements."
     }
   ],
   "errata": [],
   "errata_url": "https://www.rfc-editor.org/errata/rfc8201",
   "nonoperative_sections": [
-    "front matter, abstract, copyright, section2 definitions, section7 IANA, section8 references, appendicesA/B comparisons/change log, acknowledgements, author addresses"
+    "front matter, abstract, copyright, section2 definitions, section7 IANA, section8 references, appendix-A comparison to RFC 1191, appendix-B changes since RFC 1981, acknowledgements, author addresses"
   ],
   "counting_note": "Duvet requirement counts are audit spans, including advice and overlapping automatic/manual quotes; they are not counts of unique mandatory norms. Covered includes exceptions; subtract excepted for source-and-test-only coverage. Original paragraph IDs and quotes are preserved; lowercase suffix IDs are exact operative subspans linked by parent. Mixed originals are context, not duplicate operative requirements.",
   "interpretation": "Standards Track IPv6 replacement forRFC1981. Lowercase must/should are intentional (section1); section5 explicitly provides implementation notes rather than a specification. Section4 sub1280 discard controls conflicting older section5.2 clamp prose."

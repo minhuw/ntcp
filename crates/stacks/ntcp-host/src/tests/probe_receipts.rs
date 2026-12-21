@@ -1,6 +1,6 @@
 use super::common::{
     SECOND, STD_UDP, Side, add_fwd_route, admin_set_path, apol, learned_of, make_side_ex, open_udp,
-    p_snap, std_datagrams, svc, u_path, udp_send_dgram,
+    p_snap, pair_with, path_of, std_datagrams, svc, u_path, udp_send_dgram,
 };
 use super::*;
 use path::{DeliveryConfirmation, EstimateProvenance};
@@ -153,4 +153,45 @@ fn owner_granted_writer_offers_success_to_the_shared_estimate_separately() {
         let r = probe(&mut a, open + 12, reopened, 1400, v6);
         assert_eq!(a.0.udp_report_probe(open + 13, reopened, r, UdpProbeOutcome::Success, Some(&w)).err(), Some(ProbeReportError::Unauthorized));
     }
+}
+
+//= https://www.rfc-editor.org/rfc/rfc4821#section-2
+//= type=test
+//= reason=PathService is the IP-layer path information cache shared by the Host's packetization protocols. TCP runs its own PLPMTUD, reads the cache through Host::service_changes budget application and updates it with correlated PTBs and with probe-confirmed sizes (a definitely submitted, unfragmented probe selected after the hold whose span the peer acknowledged, published through PathService::confirm_delivery). A correlated TCP report about the connection's current path at or above its proven delivery lowers the cache at once when lower and otherwise restarts its hold; one below proven delivery is deferred whatever the connection's loss-inferred estimate and changes nothing shared until that exact report's quoted-data timeout applies it, when the larger of the Host estimate and the report's own policy-derived size is published; cumulative progress past the quoted data refutes it. The report's derived size never depends on the connection's estimate: a legacy IPv4 report without a Next-Hop MTU is corrected against the Host's shared path estimate, RFC 1191 section 5's current PMTU estimate, never the connection's estimate. Loss-inferred decreases stay connection-local. Host UDP flows read MMS_S and the payload limit (Host::udp_path_limits, Host::udp_path_change), and their source fragments are sized from the shared ordinary budget; they lower the cache only through correlated PTBs quoting their datagrams or fragments. The Host-owned ICMP Echo adjunct is a Host-trusted writer: the forward delivery an exact, timely Echo Reply certifies for a definitely submitted, unfragmented probe is offered to PathService::confirm_delivery under its revision, hold and first-hop rules (4821-183). T13's Probe mode (Host::udp_send_datagram with UdpSendMode::Probe) lets a datagram application send its own probes above the estimate up to the first-hop MTU, unfragmented with IPv4 DF; a probe submission writes nothing shared. Host::udp_report_probe takes the application's outcome for each definitely submitted probe (4821-160): an ordinary flow's report changes only its own search state, whose bounds size that flow's fragments, and an application updates the shared cache only with authority granted by the Host owner (4821-195): a Success reported with the owner-granted, flow-scoped UdpSharedWriter is offered to PathService::confirm_delivery_as under the same revision, hold and first-hop rules and recorded as owner-trusted application evidence. The integration/rfc_host probe-report case reports outcomes observed by a real receiver (4821-160). Each packetization protocol therefore has its own PLPMTUD and the means to access and update the shared cache: TCP directly, a datagram application through Host UDP Probe mode and Host::udp_report_probe (shared writes only with the owner's grant) and the Host's IP fragmentation through its Echo adjunct; dual-family Host tests in crates/stacks/ntcp-host/src/tests/probe_receipts.rs show an ordinary flow's report changing only its own bounds and an owner-granted Success reaching PathService with its separately reported result.
+//# Most of the difficulty in implementing PLPMTUD arises because it needs to be implemented in several different places within a single node. In general, each Packetization Protocol needs to have its own implementation of PLPMTUD. Furthermore, the natural mechanism to share Path MTU information between concurrent or subsequent connections is a path information cache in the IP layer. The various Packetization Protocols need to have the means to access and update the shared cache in the IP layer. This memo describes PLPMTUD in terms of its primary subsystems without fully describing how they are assembled into a complete implementation.
+#[test]
+fn udp_probe_raise_invalidates_fast_path_egress_and_updates_sibling_tcp() {
+    let (cfg, (local, remote), t) = (config(4), addresses(false), 10 * SECOND);
+    let (mut a, _b, tcp, _, _now) = pair_with(
+        side(local, 9760),
+        managed(remote, 9761, cfg.clone()),
+        &cfg, 0, local, remote,
+    );
+    let link = a.2.link();
+    a.0.set_link_ethernet_macs(link, [2, 0, 0, 0, 0, 1], Some([2, 0, 0, 0, 0, 2])).unwrap();
+    let flow = open_udp(&mut a, SocketAddr::new(local.ip(), 5000), Some(SocketAddr::new(remote.ip(), 7)), 0);
+    let path = path_of(&a, tcp);
+    assert_eq!(u_path(&mut a, flow), path);
+
+    // Lower shared path MTU to 1280 and arm fast-path egress for the sibling TCP connection.
+    a.0.trusted_decrease(t, path, 1280).unwrap();
+    svc(&mut a, t);
+    assert_eq!(a.1.managed_path(tcp).unwrap().ordinary_ip_budget, 1280);
+    let fp_id = a.0.fast_path_prepare_egress(&mut a.1, tcp, t + 1).unwrap();
+    assert_eq!(a.0.fast_path_egress_table().unwrap().get(fp_id).unwrap().mtu_payload, 1260);
+
+    // Owner-granted UDP probe raise after the 600s hold must invalidate Host::fast_path_egress
+    // immediately and propagate the raised 1440B budget to the sibling TCP flow and fast path.
+    let cap = a.0.administration();
+    let writer = a.0.udp_grant_shared_writer(&cap, flow).unwrap();
+    let open = t + HOLD;
+    let r = probe(&mut a, open + 5, flow, 1440, false);
+    let res = a.0.udp_report_probe(open + 6, flow, r, UdpProbeOutcome::Success, Some(&writer)).unwrap();
+    assert_eq!(res.shared, SharedOffer::Offered(DeliveryConfirmation::Raised));
+    assert!(a.0.fast_path_egress_table().is_none());
+
+    let report = svc(&mut a, open + 7);
+    assert_eq!((report.applied, a.1.managed_path(tcp).unwrap().ordinary_ip_budget), (2, 1440));
+    let fp_id2 = a.0.fast_path_prepare_egress(&mut a.1, tcp, open + 8).unwrap();
+    assert_eq!(a.0.fast_path_egress_table().unwrap().get(fp_id2).unwrap().mtu_payload, 1420);
 }

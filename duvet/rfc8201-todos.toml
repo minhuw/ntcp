@@ -1,4 +1,4 @@
-# Clause-specific implementation/test gaps and true actor/alternative exceptions.
+# Full operative RFC 8201 exceptions; exact 1:1 mirror of exception rows in duvet/rfc8201-inventory.json.
 
 # 8201-025b
 [[exception]]
@@ -51,7 +51,7 @@ In the case of a multicast destination address, copies of a packet may traverse 
 # 8201-054
 [[exception]]
 target = "https://www.rfc-editor.org/rfc/rfc8201#section-5.2"
-reason = "Alternative global/destination/flow-label/source-route cache keys are not selected; Connection-local tuple is the path representation. Shared-cache and IPv6 routing-header recommendations retain TODOs."
+reason = "Unselected optional minimal cache key: PathService maintains per-path PMTU entries keyed by (context, source, destination/zone, forwarding_destination, dscp, link, next_hop, route, forwarding) rather than collapsing all paths originated by the node into a single global PMTU value."
 quote = '''
 Minimally, an implementation could maintain a single PMTU value to be used for all packets originated from the node. This PMTU value would be the minimum PMTU learned across the set of all paths in use by the node. This approach is likely to result in the use of smaller packets than is necessary for many paths. In the case of multipath routing (e.g., Equal-Cost Multipath Routing (ECMP)), a set of paths can exist even for a single source and destination pair.
 '''
@@ -59,7 +59,7 @@ Minimally, an implementation could maintain a single PMTU value to be used for a
 # 8201-055
 [[exception]]
 target = "https://www.rfc-editor.org/rfc/rfc8201#section-5.2"
-reason = "Alternative global/destination/flow-label/source-route cache keys are not selected; Connection-local tuple is the path representation. Shared-cache and IPv6 routing-header recommendations retain TODOs."
+reason = "Unselected optional destination-only cache key: PathService uses a finer-grained PathKey (context, source, destination/zone, forwarding_destination, dscp, link, next_hop, route, forwarding) rather than indexing shared PMTU solely by destination address."
 quote = '''
 An implementation could use the destination address as the local representation of a path. The PMTU value associated with a destination would be the minimum PMTU learned across the set of all paths in use to that destination. This approach will result in the use of optimally sized packets on a per-destination basis. This approach integrates nicely with the conceptual model of a host as described in [ND]: a PMTU value could be stored with the corresponding entry in the destination cache.
 '''
@@ -67,17 +67,9 @@ An implementation could use the destination address as the local representation 
 # 8201-056
 [[exception]]
 target = "https://www.rfc-editor.org/rfc/rfc8201#section-5.2"
-reason = "Alternative global/destination/flow-label/source-route cache keys are not selected; Connection-local tuple is the path representation. Shared-cache and IPv6 routing-header recommendations retain TODOs."
+reason = "Unselected optional flow-id primary path key: PathService PathKey omits IPv6 Flow Label so shared negative PTB decreases apply across flows sharing the same path tuple, while Host connectionless UDP probe bounds and Echo adjunct positive confirmations independently isolate by (PathId, flow_label) for RFC 6437 ECMP."
 quote = '''
 If flows [RFC8200] are in use, an implementation could use the flow id as the local representation of a path. Packets sent to a particular destination but belonging to different flows may use different paths, as with ECMP, in which the choice of path might depend on the flow id. This approach might result in the use of optimally sized packets on a per-flow basis, providing finer granularity than PMTU values maintained on a per-destination basis.
-'''
-
-# 8201-057
-[[exception]]
-target = "https://www.rfc-editor.org/rfc/rfc8201#section-5.2"
-reason = "Alternative global/destination/flow-label/source-route cache keys are not selected; Connection-local tuple is the path representation. Shared-cache and IPv6 routing-header recommendations retain TODOs."
-quote = '''
-For source-routed packets (i.e. packets containing an IPv6 Routing header [RFC8200]), the source route may further qualify the local representation of a path.
 '''
 
 # 8201-061
@@ -119,4 +111,3 @@ reason = "NFS transport-selection actor: ntcp supplies TCP, not an NFS implement
 quote = '''
 Since then, [RFC7530] states that the supported transport layer between NFS and IP must be an IETF standardized transport protocol that is specified to avoid network congestion; such transports include TCP, Stream Control Transmission Protocol (SCTP) [RFC4960], and the Datagram Congestion Control Protocol (DCCP) [RFC4340].
 '''
-

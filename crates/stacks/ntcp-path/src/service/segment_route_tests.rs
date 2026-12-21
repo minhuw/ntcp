@@ -14,6 +14,11 @@ fn fixture() -> (PathService, LinkId, LinkId, SourceId) {
 }
 fn req(source: SourceId, dst: &str) -> PathRequest { PathRequest { source, destination: addr(dst), dscp: Dscp::new(0).unwrap() } }
 
+//= https://www.rfc-editor.org/rfc/rfc8201#section-5.2
+//= type=test
+//= reason=Implemented (reclassified from stale pre-T17 exception): PathService PathKey (crates/stacks/ntcp-path/src/service.rs:176-179) qualifies source-routed IPv6 paths by both route (RouteId carrying the owner-configured SRH segment list S1..Sn via PathService::add_segment_route) and forwarding_destination (S1). Distinct SRH segment lists sharing S1 and direct vs SRH routes to the same final destination receive distinct PathIds and isolated PMTU state (verified in crates/stacks/ntcp-path/src/service/segment_route_tests.rs and crates/stacks/ntcp-host/src/tests/segment_routes.rs).
+//# For source-routed packets (i.e. packets containing an IPv6 Routing header [RFC8200]),
+//# the source route may further qualify the local representation of a path.
 #[test]
 fn segment_routes_selection_lifecycle_atomicity_and_bounds() {
     let (mut s, link, other, src) = fixture();
@@ -78,4 +83,40 @@ fn segment_routes_selection_lifecycle_atomicity_and_bounds() {
     over.push(v6("2001:db8:200::1"));
     assert_eq!((s.add_segment_route(other_r, &over), s.add_segment_route(rt(pfx("192.0.2.0", 24), link), &[v6("2001:db8:5::1")]), s.add_segment_route(rt(pfx("fe80::", 64), link), &[v6("2001:db8:5::1")]), s.add_segment_route(def, &[v6("2001:db8:9::1")]), s.usage().routes),
         (Err(Error::InvalidArgument), Err(Error::InvalidArgument), Err(Error::InvalidArgument), Err(Error::Duplicate), 1));
+}
+
+#[test]
+fn resolved_budget_tracks_live_and_uncached_budgets_without_allocating_slots() {
+    let mut s = PathService::new(ContextId::new(1702), Limits { links: 2, sources: 2, source_owners: 2, routes: 4, paths: 4, clients: 4 }, [1; 16]).unwrap();
+    let link = s.register_link(InterfaceKey(1), 1500).unwrap();
+    let src6 = s.register_source(addr("2001:db8:1::1"), link).unwrap();
+    let src4 = s.register_source(addr("192.0.2.1"), link).unwrap();
+    let r6 = s.add_segment_route(rt(pfx("2001:db8:d::", 48), link), &[v6("2001:db8:5::1"), v6("2001:db8:6::1")]).unwrap();
+    let r4 = s.add_route(Route {
+        destination: pfx("198.51.100.0", 24), source: None, dscp: None, link,
+        next_hop: NextHop::Forwarder(ForwarderId(1)), metric: 0,
+    }).unwrap();
+
+    // Uncached resolution must not allocate path slots and reports exact SRH header length & MTU.
+    let res6 = s.resolve(req(src6, "2001:db8:d::9")).unwrap();
+    let b6 = s.resolved_budget(res6).unwrap();
+    assert_eq!((b6.ip_packet_budget, b6.ip_header_len, b6.discovery_disabled, s.usage().paths), (1500, 40 + 8 + 16 * 3, false, 0));
+
+    // Route-level admin disable caps IPv6 at 1280 and IPv4 forwarder route at 576, even uncached.
+    let plan6 = s.prepare_admin(AdminChange { target: AdminTarget::Route(r6), expected: 0, policy: AdminPolicy { discovery_disabled: true, estimate: None } }, 10, 600).unwrap();
+    s.commit_admin(plan6).unwrap();
+    let b6_dis = s.resolved_budget(s.resolve(req(src6, "2001:db8:d::9")).unwrap()).unwrap();
+    assert_eq!((b6_dis.ip_packet_budget, b6_dis.ip_header_len, b6_dis.discovery_disabled, s.usage().paths), (1280, 96, true, 0));
+
+    // Cached path with lowered administrative estimate overrides uncached default.
+    let (c4, snap4) = s.acquire(req(src4, "198.51.100.9")).unwrap();
+    let plan4 = s.prepare_admin(AdminChange { target: AdminTarget::Path(snap4.path()), expected: 0, policy: AdminPolicy { discovery_disabled: false, estimate: Some(80) } }, 20, 600).unwrap();
+    s.commit_admin(plan4).unwrap();
+    let b4 = s.resolved_budget(s.resolve(req(src4, "198.51.100.9")).unwrap()).unwrap();
+    assert_eq!((b4.ip_packet_budget, b4.ip_header_len, b4.discovery_disabled, s.usage().paths), (80, 20, false, 1));
+    let plan4_dis = s.prepare_admin(AdminChange { target: AdminTarget::Route(r4), expected: 0, policy: AdminPolicy { discovery_disabled: true, estimate: None } }, 30, 600).unwrap();
+    s.commit_admin(plan4_dis).unwrap();
+    let b4_dis = s.resolved_budget(s.resolve(req(src4, "198.51.100.9")).unwrap()).unwrap();
+    assert_eq!((b4_dis.ip_packet_budget, b4_dis.discovery_disabled), (80, true));
+    s.release(c4).unwrap();
 }

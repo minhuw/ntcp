@@ -236,7 +236,12 @@ impl Host {
             (UdpProbeOutcome::Success, Some(_)) => match self.paths.confirm_delivery_as(
                 ret.path, size, ret.negative_revision, ret.submitted_at, now, DeliveryEvidence::OwnerTrustedApplication,
             ) {
-                Ok(d) => SharedOffer::Offered(d),
+                Ok(d) => {
+                    if d == DeliveryConfirmation::Raised {
+                        self.invalidate_fast_path_egress();
+                    }
+                    SharedOffer::Offered(d)
+                }
                 Err(e) => SharedOffer::Refused(e),
             },
             _ => SharedOffer::NotOffered,

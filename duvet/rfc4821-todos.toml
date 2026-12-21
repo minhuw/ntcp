@@ -1,4 +1,4 @@
-# Open full-span implementation/test gaps and true actor/alternative exceptions.
+# Full operative RFC 4821 exceptions; exact 1:1 mirror of exception rows in duvet/rfc4821-inventory.json.
 
 # 4821-005
 [[exception]]
@@ -31,7 +31,6 @@ reason = "The condition is active: PathService is the shared path representation
 quote = '''
 If PLPMTUD updates the MTU for a particular path, all Packetization Layer sessions that share the path representation (as described in Section 5.2) SHOULD be notified to make use of the new MTU and make the required congestion control adjustments.
 '''
-
 
 # 4821-076
 [[exception]]
@@ -76,7 +75,7 @@ For source-routed packets (i.e., packets containing an IPv6 routing header, or I
 # 4821-084
 [[exception]]
 target = "https://www.rfc-editor.org/rfc/rfc4821#section-5.2"
-reason = "Optional shared/destination/source-route/IPv6-flow-label cache representation is not selected. Per-connection tuple state is used; IP shared-cache SHOULD is independently TODO."
+reason = "Optional IPv6 Flow Label 3-tuple path-cache key is not selected for PathService (4821-079, which keys context, source, destination/scope, forwarding destination, routing DSCP, link, next hop and route generation; UDP/adjunct per-flow bounds separately track Flow Label locally)."
 quote = '''
 If IPv6 flows are in use, an implementation MAY use the 3-tuple of the Flow label and the source and destination addresses [RFC2460][RFC3697] as the local representation of a path. Such an approach could theoretically result in the use of optimally sized packets on a per-flow basis, providing finer granularity than MTU values maintained on a per-destination basis.
 '''
@@ -168,7 +167,6 @@ reason = "Optional initial-value/search heuristics for other environments/protoc
 quote = '''
 Since the cost of PLPMTUD is dominated by the protocol specific overheads of generating and processing probes, it is probably desirable for each protocol to have its own heuristics to select the initial eff_pmtu. It is especially important that connectionless protocols and other protocols that may not receive clear indications of ICMP black holes use conservative (smaller) initial values for eff_pmtu, as described in Section 10.3.
 '''
-
 
 # 4821-121
 [[exception]]

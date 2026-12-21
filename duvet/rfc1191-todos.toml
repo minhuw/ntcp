@@ -1,4 +1,4 @@
-# Clause-specific implementation/test gaps and true actor/alternative exceptions.
+# Full operative RFC 1191 exceptions; exact 1:1 mirror of exception rows in duvet/rfc1191-inventory.json.
 
 # 1191-005c
 [[exception]]
@@ -103,9 +103,6 @@ reason = "Unselected old-router search alternatives in explicitly non-specificat
 quote = '''
 A more sophisticated approach is to do a binary search on the packet size. This converges somewhat faster, although it still takes 4 or 5 steps to converge from an FDDI MTU to an Ethernet MTU. A serious disadvantage is that it requires a complex implementation in order to recognize when a datagram has made it to the other end (indicating that the current estimate is too low). We also do not recommend this strategy.
 '''
-
-
-
 
 # 1191-063
 [[exception]]

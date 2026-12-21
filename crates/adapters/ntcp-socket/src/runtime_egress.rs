@@ -364,6 +364,19 @@ impl Owner {
                 .is_some_and(|s| s.wire_discover(self.local) == IP_PMTUDISC_DONT),
         }
     }
+    pub(super) fn ipv6_pmtud_disabled(&self, owner: Option<ConnectionId>, attempt: Option<ntcp::TransmitAttempt>) -> bool {
+        if !self.local.is_ipv6() {
+            return false;
+        }
+        match owner {
+            Some(cid) => self.connection_options.get(&cid).is_some_and(|p| p.1 == IP_PMTUDISC_DONT),
+            None => attempt
+                .and_then(|a| self.endpoint.transmit_attempt_listener(a))
+                .and_then(|lid| self.listener_socket(lid))
+                .and_then(|id| self.sockets.get(&id))
+                .is_some_and(|s| s.wire_discover(self.local) == IP_PMTUDISC_DONT),
+        }
+    }
     //= https://www.rfc-editor.org/rfc/rfc6864#section-4.3
     //# IPv4 datagrams whose DF=1 MUST NOT be fragmented.
     pub(super) fn df_cleared(
@@ -694,14 +707,24 @@ impl Owner {
                     if sources != (false, false) { return Err(EOPNOTSUPP); }
                     if !self.ethernet_ports() { return Err(EIO); }
                 }
+                let ipv6_oversized = entry.header_plan_applied
+                    && entry.ip_len + shared_len > 1280
+                    && self.ipv6_pmtud_disabled(entry.owner, Some(entry.attempt));
                 let mut link = Link { ports: &mut self.ports };
                 let host = self.host.as_mut().expect("host attached");
-                let prepared = match (entry.context, ctx_error) {
-                    (Some(context), _) => Ok(context),
-                    (None, Some(error)) => Err(error),
-                    (None, None) => host.egress_context(&mut self.endpoint, entry.attempt),
-                }
-                .and_then(|context| {
+                let prepared = if ipv6_oversized {
+                    Err(if entry.owner.is_none() {
+                        ntcp_host::Error::Unsupported
+                    } else {
+                        ntcp_host::Error::Obsolete
+                    })
+                } else {
+                    match (entry.context, ctx_error) {
+                        (Some(context), _) => Ok(context),
+                        (None, Some(error)) => Err(error),
+                        (None, None) => host.egress_context(&mut self.endpoint, entry.attempt),
+                    }
+                    .and_then(|context| {
                         let port = link.attached(context.link, context.next_hop)?;
                         let owner = entry.owner.map_or(ntcp_host::Owner::Stateless, ntcp_host::Owner::Tcp);
                         let Some(destination) = link.destination(port, host, context, owner, now)? else {
@@ -712,7 +735,8 @@ impl Owner {
                             None => host.submission_ticket(&mut self.endpoint, context)?,
                         };
                         Ok(Some((context, port, ticket, destination)))
-                    });
+                    })
+                };
                 let (called, accepted) = match prepared {
                     Err(error) => (Err(error), false),
                     Ok(None) => {

@@ -296,7 +296,7 @@ impl DiscoveryState {
         self.invalidate_probe_size_result();
         self.verification = None;
         self.sent.fill(None);
-        (self.max_sent, self.max_acked) = (0, 0);
+        self.max_acked = 0;
         (self.pending, self.applied_pending, self.success) = (None, None, None);
         (self.discovered_high, self.ptb_ceiling) = (None, None);
         self.info.search_low = self.initial_low.min(self.route_bound());
@@ -328,6 +328,13 @@ impl DiscoveryState {
     pub(crate) fn provable_probe(&self) -> Option<(Seq, Seq, u32)> {
         self.probe.filter(|p| p.size_result_valid && !p.retried && !p.timeout).map(|p| (p.start, p.end, p.size))
     }
+
+    #[cfg(test)]
+    pub(crate) fn test_max_acked(&self) -> u32 { self.max_acked }
+    #[cfg(test)]
+    pub(crate) fn test_pending_end(&self) -> Option<Seq> { self.pending.map(|p| p.end) }
+    #[cfg(test)]
+    pub(crate) fn test_probe_size_valid(&self) -> Option<bool> { self.probe.map(|p| p.size_result_valid) }
 
     pub fn start_probe(&mut self, start: Seq, payload: u32, trailing: u32, size: u32) {
         let end = start.wrapping_add(payload);
@@ -464,7 +471,103 @@ impl DiscoveryState {
         }
         true
     }
-    //= https://www.rfc-editor.org/rfc/rfc1191#section-3
+
+    #[cfg(test)]
+    pub fn feedback(&mut self, now: Instant, seq: Seq, size: u32, header: u16, candidate: u32) -> bool {
+        self.legacy_report(now, seq, size, header, candidate).derived_mtu.is_some()
+    }
+
+    pub(crate) fn legacy_report(&mut self, now: Instant, seq: Seq, size: u32, header: u16, candidate: u32) -> PmtuReport {
+        match self.known(seq, size, header, candidate) {
+            Some(known) => {
+                let reference = self.info.current_mtu;
+                self.report(now, known, size, header, candidate, None, reference)
+            }
+            None => PmtuReport::REJECTED,
+        }
+    }
+
+    pub(crate) fn quoted_span(&self, seq: Seq, size: u32, header: u16, candidate: u32) -> Option<(Seq, Seq)> {
+        self.known(seq, size, header, candidate).map(|p| (p.start, p.end))
+    }
+
+    pub(crate) fn known_exact(&self, seq: Seq, size: u32, header: u16) -> Option<(Seq, Seq, u32)> {
+        if !self.plausible_quote(size, header) { return None; }
+        if let Some(p) = self.known(seq, size, header, u32::MAX) {
+            return Some((p.start, p.end, p.size));
+        }
+        if let Some(p) = self.probe && p.start == seq && p.size == size {
+            return Some((p.start, p.end, p.size));
+        }
+        None
+    }
+
+    pub(crate) fn quoted_span_original(&self, seq: Seq, size: u32, header: u16, candidate: u32) -> Option<(Seq, Seq)> {
+        self.known_matching(seq, size, header, candidate, true).map(|p| (p.start, p.end))
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn sent_records(&self) -> Vec<(u32, u32, u32, u16)> {
+        self.sent
+            .iter()
+            .flatten()
+            .map(|p| (p.start.0, p.end.0, p.size, p.header))
+            .collect()
+    }
+
+    fn known(&self, seq: Seq, size: u32, header: u16, candidate: u32) -> Option<Sent> {
+        self.known_matching(seq, size, header, candidate, false)
+    }
+
+    fn known_matching(&self, seq: Seq, size: u32, header: u16, candidate: u32, original_only: bool) -> Option<Sent> {
+        if !self.plausible_quote(size, header) { return None; }
+        let exact = |retry_filter: bool| {
+            self.sent
+                .iter()
+                .flatten()
+                .copied()
+                .find(|p| p.retry == retry_filter && p.start == seq && p.header == header && p.size == size)
+        };
+        let legacy = |retry_filter: bool| {
+            (self.ipv4 && candidate == 0)
+                .then(|| {
+                    self.sent.iter().flatten().copied().find(|p| {
+                        p.retry == retry_filter
+                            && p.start == seq
+                            && p.header == header
+                            && p.size.checked_add(u32::from(header)) == Some(size)
+                    })
+                })
+                .flatten()
+        };
+        if original_only {
+            exact(false).or_else(|| legacy(false))
+        } else {
+            exact(false)
+                .or_else(|| exact(true))
+                .or_else(|| legacy(false))
+                .or_else(|| legacy(true))
+        }
+    }
+
+    fn plausible_quote(&self, size: u32, header: u16) -> bool {
+        !((self.ipv4 && (!(20..=60).contains(&header) || !header.is_multiple_of(4)))
+            || (!self.ipv4 && (header < 40 || !(header - 40).is_multiple_of(8)))
+            || size < u32::from(header) + 20)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn correlated_feedback(
+        &mut self, now: Instant, start: Seq, end: Seq, sent_size: u32, header: u16,
+        quoted_size: u32, candidate: u32, current_path: bool, path_estimate: Option<u32>,
+    ) -> PmtuReport {
+        if !self.plausible_quote(quoted_size, header) { return PmtuReport::REJECTED; }
+        let known = Sent { start, end, size: sent_size, header, retry: false, ambiguous: false, proven: true, policy: self.policy };
+        let reference = path_estimate.filter(|_| current_path).unwrap_or(sent_size);
+        self.report(now, known, quoted_size, header, candidate, Some(current_path), reference)
+    }
+
+//= https://www.rfc-editor.org/rfc/rfc1191#section-3
     //= reason=Enabled IPv4 PMTUD: exact sent evidence and legal floor; only a candidate below the current estimate reduces it, and repeated/nondecreasing accepted reports are drop notifications that neither raise the estimate nor rearm the hold. Security-selected deferred updates are tested separately from immediate initial discovery.
     //# When a host receives a Datagram Too Big message, it MUST reduce its estimate of the
     //# PMTU for the relevant path, based on the value of the Next-Hop MTU field in the
@@ -536,7 +639,7 @@ impl DiscoveryState {
     //# Big message.
 
     //= https://www.rfc-editor.org/rfc/rfc5927#section-7.2
-    //= reason=Selected plausibility gate rejects a candidate larger than max_sent and also requires it to be smaller than the exact recently sent packet. The security test rejects equal/larger reported sizes; this does not authenticate ICMP.
+    //= reason=Selected plausibility gate in Pmtud::report rejects any candidate >= max_sent (and >= sent_size) on both legacy and correlated Host PTB paths while preserving max_sent across replace_network_authority so legitimate pre-rebind PTBs still work; this does not authenticate ICMP.
     //# Upon receipt of an ICMP "Packet Too Big" error message, the Next-Hop MTU claimed by
     //# the ICMP message (henceforth "claimedmtu") is compared with maxsizesent. If
     //# claimedmtu is larger than maxsizesent, then the ICMP error message is silently
@@ -552,12 +655,6 @@ impl DiscoveryState {
     //# received error message, and delay the update of the assumed Path-MTU.
 
     //= https://www.rfc-editor.org/rfc/rfc5927#section-7.2
-    //= reason=Selected policy clears pending once cumulative ACK passes the quoted packet's data; the security test proves a later timeout then does not apply the report. A partial ACK into the quoted packet deliberately does not clear it (its surviving bytes were still dropped) and that data's own timeout applies it, as the same test shows; this is a deliberate deviation, not literal algorithm equivalence.
-    //# If, while there is a pending ICMP "Packet Too Big" error message, the TCP SEQ
-    //# claimed by the pending message is acknowledged (i.e., an ACK that acknowledges that
-    //# sequence number is received), then the "pending error" condition is cleared.
-
-    //= https://www.rfc-editor.org/rfc/rfc5927#section-7.2
     //= reason=Selected cautious-update behavior defers a candidate below proven delivery; existing wire test contrasts progress clearing with quoted-head timeout. Historical variable resets are not claimed.
     //# The Path-MTU Update stage is when TCP tries to send segments that are equal to or
     //# smaller than the ones that have already been sent and acknowledged for this
@@ -566,7 +663,7 @@ impl DiscoveryState {
     //# implementations are more cautious with the errors being reported by the network.
 
     //= https://www.rfc-editor.org/rfc/rfc5927#section-7.4
-    //= reason=Selected gate rejects a candidate not smaller than the exact quoted sent size (hence never above max_sent). A candidate >=current_mtu updates nothing but is deliberately kept as a drop notification of the quoted bytes, not dropped. The security wire test rejects equal and larger reports and shows nondecreasing ones never change the estimate.
+    //= reason=Selected gate in Pmtud::report rejects candidates >= sent_size or >= max_sent on both legacy and correlated Host PTB paths; a valid candidate >= current_mtu updates nothing but is kept as a drop notification of the quoted bytes. Dual-family tests reject forged oversized/idle quotes and verify nondecreasing reports never raise the estimate.
     //# else { if (claimedmtu > maxsizesent || claimedmtu >= current_mtu) drop_message();
 
     //= https://www.rfc-editor.org/rfc/rfc1191#section-2
@@ -644,7 +741,7 @@ impl DiscoveryState {
     //# 10 minutes
 
     //= https://www.rfc-editor.org/rfc/rfc8201#section-4
-    //= reason=IPv6 base-header wire test from 819b8f2 covers decode_icmp checksum, truncation, impossible quoted payload length and outer-destination rejection, then exact sent-ledger sequence/size validation and stale quotes after real receiver ACKs, idle or with new flight, including wrap. A valid minimal quote is accepted. Plausibility validation is not authentication against a knowledgeable attacker; no native IPv6 socket or extension-header claim.
+    //= reason=IPv6 wire and correlated PTB tests cover decode_icmp checksum, truncation, impossible quoted payload length, outer-destination rejection, sent-ledger sequence/size validation, correlated mtu >= max_sent enforcement against small/idle flows, and stale quotes after real receiver ACKs including wrap. Plausibility validation is not authentication against a knowledgeable attacker.
     //# Nodes should appropriately validate the payload of ICMPv6 PTB messages to ensure
     //# these are received in response to transmitted traffic (i.e., a reported error
     //# condition that corresponds to an IPv6 packet actually sent by the application)
@@ -673,90 +770,6 @@ impl DiscoveryState {
     //# frequent repetition of this attack could cause lots of packets to be dropped. A
     //# node, however, must not raise its estimate of the PMTU based on a Packet Too Big
     //# message, so it should not be vulnerable to this attack.
-
-    #[cfg(test)]
-    pub fn feedback(&mut self, now: Instant, seq: Seq, size: u32, header: u16, candidate: u32) -> bool {
-        self.legacy_report(now, seq, size, header, candidate).derived_mtu.is_some()
-    }
-
-    pub(crate) fn legacy_report(&mut self, now: Instant, seq: Seq, size: u32, header: u16, candidate: u32) -> PmtuReport {
-        match self.known(seq, size, header, candidate) {
-            Some(known) => {
-                let reference = self.info.current_mtu;
-                self.report(now, known, size, header, candidate, None, reference)
-            }
-            None => PmtuReport::REJECTED,
-        }
-    }
-
-    pub(crate) fn quoted_span(&self, seq: Seq, size: u32, header: u16, candidate: u32) -> Option<(Seq, Seq)> {
-        self.known(seq, size, header, candidate).map(|p| (p.start, p.end))
-    }
-
-    pub(crate) fn quoted_span_original(&self, seq: Seq, size: u32, header: u16, candidate: u32) -> Option<(Seq, Seq)> {
-        self.known_matching(seq, size, header, candidate, true).map(|p| (p.start, p.end))
-    }
-
-    #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn sent_records(&self) -> Vec<(u32, u32, u32, u16)> {
-        self.sent
-            .iter()
-            .flatten()
-            .map(|p| (p.start.0, p.end.0, p.size, p.header))
-            .collect()
-    }
-
-    fn known(&self, seq: Seq, size: u32, header: u16, candidate: u32) -> Option<Sent> {
-        self.known_matching(seq, size, header, candidate, false)
-    }
-
-    fn known_matching(&self, seq: Seq, size: u32, header: u16, candidate: u32, original_only: bool) -> Option<Sent> {
-        if !self.plausible_quote(size, header) { return None; }
-        let exact = |retry_filter: bool| {
-            self.sent
-                .iter()
-                .flatten()
-                .copied()
-                .find(|p| p.retry == retry_filter && p.start == seq && p.header == header && p.size == size)
-        };
-        let legacy = |retry_filter: bool| {
-            (self.ipv4 && candidate == 0)
-                .then(|| {
-                    self.sent.iter().flatten().copied().find(|p| {
-                        p.retry == retry_filter
-                            && p.start == seq
-                            && p.header == header
-                            && p.size.checked_add(u32::from(header)) == Some(size)
-                    })
-                })
-                .flatten()
-        };
-        if original_only {
-            exact(false).or_else(|| legacy(false))
-        } else {
-            exact(false)
-                .or_else(|| exact(true))
-                .or_else(|| legacy(false))
-                .or_else(|| legacy(true))
-        }
-    }
-
-    fn plausible_quote(&self, size: u32, header: u16) -> bool {
-        !((self.ipv4 && (!(20..=60).contains(&header) || !header.is_multiple_of(4)))
-            || (!self.ipv4 && (header < 40 || !(header - 40).is_multiple_of(8)))
-            || size < u32::from(header) + 20)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn correlated_feedback(
-        &mut self, now: Instant, start: Seq, end: Seq, sent_size: u32, header: u16,
-        quoted_size: u32, candidate: u32, current_path: bool, path_estimate: Option<u32>,
-    ) -> PmtuReport {
-        if !self.plausible_quote(quoted_size, header) { return PmtuReport::REJECTED; }
-        let known = Sent { start, end, size: sent_size, header, retry: false, ambiguous: false, proven: true, policy: self.policy };
-        let reference = path_estimate.filter(|_| current_path).unwrap_or(sent_size);
-        self.report(now, known, quoted_size, header, candidate, Some(current_path), reference)
-    }
 
     #[allow(clippy::too_many_arguments)]
     fn report(
@@ -788,7 +801,9 @@ impl DiscoveryState {
         //= https://www.rfc-editor.org/rfc/rfc8201#section-4
         //# A node must not increase its estimate of the Path MTU in response to
         //# the contents of a Packet Too Big message.
-        if mtu >= sent_size { return PmtuReport::REJECTED; }
+        if mtu >= sent_size || mtu >= self.max_sent {
+            return PmtuReport::REJECTED;
+        }
         if original_probe { self.invalidate_probe_size_result(); } else { (self.probe, self.outcome) = (None, None); }
         self.icmp_since_progress = true;
         let accepted = |feedback| PmtuReport { feedback, derived_mtu: Some(mtu) };
@@ -800,6 +815,7 @@ impl DiscoveryState {
             if advice != Some(false) && mtu >= self.max_acked { self.record_ptb_ceiling(mtu); }
             return accepted(PmtuFeedback::Unchanged);
         }
+        if !known.end.after(seq) { return PmtuReport::REJECTED; }
         //= https://www.rfc-editor.org/rfc/rfc5927#section-7.2
         //= reason=Informational mitigation selected as policy, not a TCP MUST. Exact bounded packet evidence strengthens the live-sequence gate; cumulative progress past the quoted data clears a pending report, while a partial ACK into it does not.
         //# A
@@ -832,7 +848,7 @@ impl DiscoveryState {
     //# minutes).
 
     //= https://www.rfc-editor.org/rfc/rfc4821#section-2
-    //= reason=Isolated original-probe loss with or without exact matching PTB suppresses only the logical congestion response after finite cumulative delivery and recovery/PRR exit. Dual-family receiver traces assert conservative split repairs, unchanged threshold, independently MSS-scaled window and mandatory headway; all other loss and timeout responses remain active. Literal unchanged-cwnd conflicts at1191-082/8201-076 remain TODO.
+    //= reason=Isolated original-probe loss with or without exact matching PTB suppresses only the logical congestion response after finite cumulative delivery and recovery/PRR exit. Dual-family receiver traces assert conservative split repairs, unchanged threshold, independently MSS-scaled window and mandatory headway; all other loss and timeout responses remain active. Literal unchanged-cwnd conflicts are explicitly excepted at 1191-082 and 8201-076.
     //# The isolated loss of a probe packet (with or without an ICMP Packet Too Big message) is treated as an indication of an MTU limit, and not as a congestion indicator. In this case alone, the Packetization Protocol is permitted to retransmit any missing data without adjusting the congestion window.
     fn apply_ptb(&mut self, mtu: u32, now: Instant, original_probe: bool) {
         self.icmp_since_progress = true;
@@ -924,7 +940,7 @@ impl DiscoveryState {
     //# the search overhead of finding it.
 
     //= https://www.rfc-editor.org/rfc/rfc4821#section-7.1
-    //= reason=State relationship is retained as operative: upward probe success sets low and effective PMTU together; the wire test checks both values and the next upward probe. Initial eff>low is permitted and does not imply an implicit-ACK update here; that distinct SHOULD remains TODO at 111.
+    //= reason=State relationship is retained as operative: upward probe success sets low and effective PMTU together; the wire test checks both values and the next upward probe. Initial eff>low is permitted and does not imply an implicit-ACK update here; that distinct SHOULD is separately covered at 4821-111.
     //# When probing upward, eff_pmtu always equals search_low. In other states, such as
     //# initial conditions, after ICMP PTB message processing or following PLPMTUD on
     //# another flow sharing the same path representation, eff_pmtu may be different from
@@ -961,6 +977,12 @@ impl DiscoveryState {
     //# adjustments are mandatory per the relevant congestion control standards
     //# [RFC2914]. Probing can resume after a delay that is determined by the nature
     //# of the detected failure.
+    //= https://www.rfc-editor.org/rfc/rfc5927#section-7.2
+    //= reason=Selected policy clamps correlated quoted end to snd_nxt, refuses empty spans, and clears pending once cumulative ACK passes the quoted packet's data; a partial ACK into the quoted packet deliberately does not clear it and that data's own timeout applies it.
+    //# If, while there is a pending ICMP "Packet Too Big" error message, the TCP SEQ
+    //# claimed by the pending message is acknowledged (i.e., an ACK that acknowledges that
+    //# sequence number is received), then the "pending error" condition is cleared.
+
     //= https://www.rfc-editor.org/rfc/rfc4821#section-7.6
     //= reason=Categorized processing retains success/verification evidence at137/138, isolated loss with or without matching PTB at139/142, timeout congestion response and fivefold cooldown at143, and multiple-loss unchanged bounds plus same-sized re-probing at144. The real-probe success/failed-encode test, verification lifecycle, recovery/disqualifier matrices and probe_admission_real_loss_recovery_and_cooldown_output execute these outcomes. Independent PTB ceilings survive original or repair ACKs; timeout alone supplies no failed-size bound.
     //# When a probe has completed, the result SHOULD be processed as follows, categorized by the probe's result type.
@@ -985,7 +1007,19 @@ impl DiscoveryState {
                 *entry = None;
             }
         }
-        let verification_expired = self.verification.is_some_and(|(_, s, _, _)| now.saturating_sub(s) >= rto.saturating_mul(2));
+        if let Some((previous, since, sent, lost)) = self.verification
+            && now.saturating_sub(since) >= rto.saturating_mul(2)
+            && sent != 0
+            && lost.saturating_mul(10) > sent
+        {
+            self.record_upper_limit(self.info.current_mtu - 1);
+            self.info.current_mtu = previous.min(self.route_bound());
+            self.info.search_low = self.info.search_low.min(self.info.current_mtu);
+            self.probe = None;
+            self.success = None;
+            self.delay(now, cooldown);
+            self.verification = None;
+        }
         if let Some(p) = self.probe {
             if !p.retried && !p.timeout && ack.at_or_after(p.end) {
                 //= https://www.rfc-editor.org/rfc/rfc4821#section-7.6.1
@@ -1024,17 +1058,10 @@ impl DiscoveryState {
         }
         //= https://www.rfc-editor.org/rfc/rfc4821#section-7.8
         //# PLPMTUD implementations SHOULD implement MTU verification.
-        if let Some((previous, since, sent, lost)) = self.verification
-            && (now.saturating_sub(since) >= rto.saturating_mul(2) || verification_expired && lost.saturating_mul(10) > sent)
+        if let Some((_, since, sent, _)) = self.verification
+            && now.saturating_sub(since) >= rto.saturating_mul(2)
             && sent != 0
         {
-            if lost.saturating_mul(10) > sent {
-                self.record_upper_limit(self.info.current_mtu - 1);
-                self.info.current_mtu = previous.min(self.route_bound());
-                self.info.search_low = self.info.search_low.min(self.info.current_mtu);
-                self.probe = None;
-                self.delay(now, cooldown);
-            }
             self.verification = None;
         }
         //= https://www.rfc-editor.org/rfc/rfc4821#section-7.3
@@ -1084,7 +1111,13 @@ impl DiscoveryState {
             || self.deadline.is_some() || self.periodic_deadline.is_some() || self.success.is_some()
             || self.applied_pending.is_some() || self.icmp_since_progress || self.fallback_taken
             || self.reset_search
-            || (!self.disabled && self.info.current_mtu < self.info.search_high && self.info.search_low < self.info.search_high)
+            || (!self.disabled
+                && ((self.info.current_mtu < self.info.search_high
+                    && self.info.search_low < self.info.search_high)
+                    || self.shared_estimate.is_some_and(|shared| {
+                        shared < self.info.current_mtu
+                            && self.admin_cap.is_none_or(|admin| self.info.current_mtu <= admin)
+                    })))
     }
 
     pub(crate) fn observe_fast_progress(
@@ -1363,6 +1396,7 @@ mod tests {
             let (mut advised, mut control) = (state(ipv4), state(ipv4));
             for p in [&mut advised, &mut control] {
                 assert!(!p.feedback(1, Seq(1), 1500, h, 1400) && rep(p, 2, 1500, true) == PmtuFeedback::Rejected);
+                send(p, Seq(1), Seq(1449), 1500, h);
                 if !ipv4 { assert_eq!(rep(p, 2, 1279, true), PmtuFeedback::Rejected); }
                 assert!(rep(p, 3, 1400, true) == PmtuFeedback::Decreased { mtu: 1400 } && p.info.current_mtu == 1400);
                 ack(p, Seq(1), 4);
@@ -1377,7 +1411,11 @@ mod tests {
 
     #[test]
     fn correlated_ipv6_quote_is_judged_with_its_complete_header() {
-        let rep = |h: u16, q: u32| { let mut p = state(false); (p.correlated_feedback(1, Seq(1), Seq(1001), 1500, h, q, 1400, true, Some(1500)), p.info.current_mtu) };
+        let rep = |h: u16, q: u32| {
+            let mut p = state(false);
+            send(&mut p, Seq(1), Seq(1001), 1500, 40);
+            (p.correlated_feedback(1, Seq(1), Seq(1001), 1500, h, q, 1400, true, Some(1500)), p.info.current_mtu)
+        };
         let dec = PmtuReport { feedback: PmtuFeedback::Decreased { mtu: 1400 }, derived_mtu: Some(1400) };
         for h in [48, 96] {
             assert_eq!((rep(h, 1500), rep(h, u32::from(h) + 20).0.derived_mtu, rep(h, u32::from(h) + 19)), ((dec, 1400), Some(1400), (PmtuReport::REJECTED, 1500)));
@@ -1505,6 +1543,7 @@ mod tests {
             for inferred in [None, Some(1006), Some(576)] {
                 let derive = |quoted, cur, shared| {
                     let mut p = state(true); p.set_plateaus(table);
+                    send(&mut p, Seq(1), Seq(sent - 39), sent, 20);
                     if let Some(m) = inferred { p.info.current_mtu = m; }
                     let r = p.correlated_feedback(1, Seq(1), Seq(sent - 39), sent, 20, quoted, 0, cur, shared);
                     let rule = if quoted >= shared.filter(|_| cur).unwrap_or(sent) { quoted - 20 } else { quoted };
@@ -1613,9 +1652,31 @@ mod tests {
     fn pmtud_exact_evidence_eviction_legacy_header_correction_and_floor() {
         for (reported, expected) in [(1500, 1006), (1520, 1492)] {
             let mut p = state(true);
+            assert_eq!(p.max_sent, 0);
             p.sent(Seq(10), Seq(1470), 1500, 20, false);
+            assert_eq!(p.max_sent, 1500);
+            p.sent(Seq(1470), Seq(2330), 900, 20, false);
+            assert_eq!(p.max_sent, 1500, "max_sent must remain monotonic across larger->smaller sends");
             assert!(p.feedback(1, Seq(10), reported, 20, 0) && p.info.current_mtu == expected);
             assert!(p.feedback(2, Seq(10), 1500, 20, 1499) && p.info.current_mtu == expected);
+        }
+        let mut p = state(true);
+        p.sent(Seq(10), Seq(60), 90, 20, false);
+        assert_eq!(p.max_sent, 90);
+        // Forged oversized correlated PTB (>= max_sent) is rejected even when sent_size claims 1500.
+        assert_eq!(p.correlated_feedback(1, Seq(10), Seq(60), 1500, 20, 1500, 500, true, Some(1500)).feedback, PmtuFeedback::Rejected);
+        assert_eq!(p.info.current_mtu, 1500);
+        // Preserving max_sent across replace_network_authority keeps pre-rebind in-flight PTBs valid.
+        p.replace_network_authority();
+        assert_eq!(p.max_sent, 90);
+        assert_eq!(p.correlated_feedback(2, Seq(10), Seq(60), 90, 20, 90, 68, false, None).feedback, PmtuFeedback::Unchanged);
+        // Sub-68 non-zero IPv4 Next-Hop MTU clamps to 68 (and rejects when sent_size == 68).
+        for sub in [1, 40, 67] {
+            let mut q = state(true);
+            q.sent(Seq(10), Seq(1470), 1500, 20, false);
+            assert!(q.feedback(1, Seq(10), 1500, 20, sub) && q.info.current_mtu == 68);
+            q.sent(Seq(1470), Seq(1498), 68, 20, false);
+            assert!(!q.feedback(2, Seq(1470), 68, 20, sub));
         }
         let mut p = state(true);
         p.sent(Seq(10), Seq(60), 90, 20, false);
@@ -1623,6 +1684,24 @@ mod tests {
         let mut p = state(true);
         for n in 0..65 { p.sent(Seq(n * 1460), Seq((n + 1) * 1460), 1500, 20, false); }
         assert!(!p.feedback(1, Seq(0), 1500, 20, 1000) && p.feedback(1, Seq(64 * 1460), 1500, 20, 1000));
+    }
+
+    #[test]
+    fn pmtud_blocks_fast_path_on_lowered_shared_estimate_only_when_probeable() {
+        let mut p = state(true);
+        p.info.search_low = 1500;
+        p.info.search_high = 1500;
+        p.info.current_mtu = 1500;
+        p.shared_estimate = Some(1500);
+        assert!(!p.blocks_fast_path(), "steady state with shared_estimate >= current_mtu must graduate");
+        p.shared_estimate = Some(1280);
+        assert!(p.blocks_fast_path(), "lowered shared_estimate < current_mtu must block fast path for post-hold target_for_network probing");
+        assert_eq!(p.target_for_network(1280), Some(1500));
+        p.admin_cap = Some(1280);
+        assert!(!p.blocks_fast_path(), "admin_cap < current_mtu prevents probing so fast path need not block");
+        p.admin_cap = None;
+        p.set_discovery_disabled(true);
+        assert!(!p.blocks_fast_path(), "disabled discovery must not block fast path");
     }
 
     #[test]

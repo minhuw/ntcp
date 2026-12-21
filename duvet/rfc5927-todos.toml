@@ -1,5 +1,5 @@
-# Open full-span implementation/test gaps and true actor/alternative exceptions.
-# RFC5927 TODOs describe policy/evidence differences, NOT mandatory TCP nonconformance.
+# Full operative RFC 5927 exceptions; exact 1:1 mirror of exception rows in duvet/rfc5927-inventory.json.
+# RFC5927 exceptions document policy/actor boundaries, NOT mandatory TCP nonconformance.
 
 # 5927-008
 [[exception]]
@@ -116,7 +116,7 @@ protected by the firewall from successfully performing ICMP attacks against TCP 
 # 5927-055
 [[exception]]
 target = "https://www.rfc-editor.org/rfc/rfc5927#section-5.1"
-reason = "Historical quotations/extrapolations from older error-handling specifications describe attack exposure, not new RFC5927 TCP mandates. Current RFC9293 controls normative handling; recommended security mitigation remains separately TODO."
+reason = "Historical quotation/description of legacy fault-recovery behavior explaining blind reset exposure, not a new RFC 5927 TCP mandate. Current normative handling belongs to RFC 9293; the optional hard-to-soft synchronized-state mitigation is separately excepted at 5927-074 and non-extrapolation is audited at 5927-075."
 quote = '''
 o If the network problem being reported is a "hard error", TCP will abort the corresponding connection.
 '''
@@ -124,7 +124,7 @@ o If the network problem being reported is a "hard error", TCP will abort the co
 # 5927-056
 [[exception]]
 target = "https://www.rfc-editor.org/rfc/rfc5927#section-5.1"
-reason = "Historical quotations/extrapolations from older error-handling specifications describe attack exposure, not new RFC5927 TCP mandates. Current RFC9293 controls normative handling; recommended security mitigation remains separately TODO."
+reason = "Historical quotation/description of legacy soft-error fault-recovery behavior, not a new RFC 5927 TCP mandate. Current normative soft-error handling belongs to RFC 9293; Section 5.2 mitigations are separately inventoried at 5927-074 and 5927-075."
 quote = '''
 o If the network problem being reported is a "soft error", TCP will just record this information, and repeatedly retransmit its data until they either get acknowledged, or the connection times out.
 '''
@@ -132,7 +132,7 @@ o If the network problem being reported is a "soft error", TCP will just record 
 # 5927-057
 [[exception]]
 target = "https://www.rfc-editor.org/rfc/rfc5927#section-5.1"
-reason = "Historical quotations/extrapolations from older error-handling specifications describe attack exposure, not new RFC5927 TCP mandates. Current RFC9293 controls normative handling; recommended security mitigation remains separately TODO."
+reason = "Historical RFC 1122 section 4.2.3.9 quotation describing legacy hard-error abort exposure, not a new RFC 5927 TCP mandate. Current normative handling belongs to RFC 9293 (SHLD-26); the unselected hard-to-soft mitigation is recorded at 5927-074."
 quote = '''
 The Host Requirements RFC [RFC1122] states (in Section 4.2.3.9) that a host SHOULD abort the corresponding connection when receiving an ICMPv4 error message that indicates a "hard error", and states that ICMPv4 error messages of type 3 (Destination Unreachable), codes 2 (protocol unreachable), 3 (port unreachable), and 4 (fragmentation needed and DF bit set) should be considered as indicating "hard errors". In the case of ICMPv4 port unreachables, the specifications are ambiguous, as Section 4.2.3.9 of [RFC1122] states that TCP SHOULD abort the corresponding connection in response to them, but Section 3.2.2.1 of the same RFC ([RFC1122]) states that TCP MUST abort the connection in response to them.
 '''
@@ -140,7 +140,7 @@ The Host Requirements RFC [RFC1122] states (in Section 4.2.3.9) that a host SHOU
 # 5927-058
 [[exception]]
 target = "https://www.rfc-editor.org/rfc/rfc5927#section-5.1"
-reason = "Historical quotations/extrapolations from older error-handling specifications describe attack exposure, not new RFC5927 TCP mandates. Current RFC9293 controls normative handling; recommended security mitigation remains separately TODO."
+reason = "Historical extrapolation of RFC 1122 hard errors to ICMPv6 Destination Unreachable codes 1 and 4, describing attack exposure rather than a new RFC 5927 TCP mandate. Current normative handling belongs to RFC 9293; Section 5.2 mitigations are separately inventoried at 5927-074 and 5927-075."
 quote = '''
 While [RFC4443] did not exist when [RFC1122] was published, one could extrapolate the concept of "hard errors" to ICMPv6 error messages of type 1 (Destination Unreachable), codes 1 (communication with destination administratively prohibited), and 4 (port unreachable).
 '''
@@ -148,7 +148,7 @@ While [RFC4443] did not exist when [RFC1122] was published, one could extrapolat
 # 5927-073
 [[exception]]
 target = "https://www.rfc-editor.org/rfc/rfc5927#section-5.2"
-reason = "Historical quotations/extrapolations from older error-handling specifications describe attack exposure, not new RFC5927 TCP mandates. Current RFC9293 controls normative handling; recommended security mitigation remains separately TODO."
+reason = "Historical RFC 1122 section 4.2.3.9 quotation describing legacy hard-error abort behavior, not a new RFC 5927 TCP mandate. Current normative handling belongs to RFC 9293 (SHLD-26); the unselected hard-to-soft counter-measure is separately recorded at 5927-074."
 quote = '''
 The Host Requirements RFC [RFC1122] states in Section 4.2.3.9 that TCP SHOULD abort the corresponding connection in response to ICMPv4 messages of type 3 (Destination Unreachable), codes 2 (protocol unreachable), 3 (port unreachable), and 4 (fragmentation needed and DF bit set). However, Section 3.2.2.1 states that TCP MUST accept an ICMPv4 port unreachable (type 3, code 3) for the same purpose as a RST. Therefore, for ICMPv4 messages of type 3, codes 2 and 4, there is room to go against the advice provided in the existing specifications, while in the case of ICMPv4 messages of type 3, code 3, there is ambiguity in the specifications that may or may not provide some room to go against that advice.
 '''
@@ -156,7 +156,7 @@ The Host Requirements RFC [RFC1122] states in Section 4.2.3.9 that TCP SHOULD ab
 # 5927-074
 [[exception]]
 target = "https://www.rfc-editor.org/rfc/rfc5927#section-5.2"
-reason = "Unselected Informational hard-to-soft policy: Connection::network_error still aborts validated HardUnreachable in synchronized states, and native ingress dispatches only PTB. This deliberately unselected historical mitigation is not an unfinished RFC5927 mandate; current TCP error semantics must be audited under RFC9293."
+reason = "Unselected Informational hard-to-soft policy: Connection::apply_network_error still aborts validated HardUnreachable in synchronized states (ESTABLISHED..LAST-ACK; TIME-WAIT discards ICMP errors) per RFC 9293 SHLD-26, and Host/ntcp-socket/ntcp-native ingress dispatches all validated ICMP errors (including HardUnreachable). This deliberately unselected Informational mitigation is not an unfinished RFC 5927 mandate; normative error semantics are audited under RFC 9293."
 quote = '''
 Based on this analysis, most popular TCP implementations treat all ICMP "hard errors" received for connections in any of the synchronized states (ESTABLISHED, FIN-WAIT-1, FIN-WAIT-2, CLOSE-WAIT, CLOSING, LAST-ACK, or TIME-WAIT) as "soft errors". That is, they do not abort the corresponding connection upon receipt of them.
 '''
@@ -164,7 +164,7 @@ Based on this analysis, most popular TCP implementations treat all ICMP "hard er
 # 5927-081
 [[exception]]
 target = "https://www.rfc-editor.org/rfc/rfc5927#section-6.1"
-reason = "Historical quotations/extrapolations from older error-handling specifications describe attack exposure, not new RFC5927 TCP mandates. Current RFC9293 controls normative handling; recommended security mitigation remains separately TODO."
+reason = "Historical RFC 1122 section 4.2.3.9 quotation describing Source Quench attack exposure, later obsoleted by RFC 6633 and RFC 9293 MUST-55. The Section 6.2 counter-measure of ignoring ICMPv4 Source Quench is implemented and covered at 5927-083."
 quote = '''
 The Host Requirements RFC [RFC1122] states in Section 4.2.3.9 that hosts MUST react to ICMPv4 Source Quench messages by slowing transmission on the connection. Thus, an attacker could send ICMPv4 Source Quench (type 4, code 0) messages to a TCP endpoint to make it reduce the rate at which it sends data to the other endpoint of the connection. [RFC1122] further adds that the RECOMMENDED procedure is to put the corresponding connection in the slow-start phase of TCP's congestion control algorithm [RFC5681]. In the case of those implementations that use an initial congestion window of one segment, a sustained attack would reduce the throughput of the attacked connection to about SMSS (Sender Maximum Segment Size) [RFC5681] bytes per RTT (round-trip time). The throughput achieved during an attack might be a little higher if a larger initial congestion window is in use [RFC3390].
 '''
@@ -172,17 +172,9 @@ The Host Requirements RFC [RFC1122] states in Section 4.2.3.9 that hosts MUST re
 # 5927-082
 [[exception]]
 target = "https://www.rfc-editor.org/rfc/rfc5927#section-6.2"
-reason = "Historical quotations/extrapolations from older error-handling specifications describe attack exposure, not new RFC5927 TCP mandates. Current RFC9293 controls normative handling; recommended security mitigation remains separately TODO."
+reason = "Historical RFC 1812 router requirement (routers SHOULD NOT originate Source Quench) is a router-actor clause rather than a TCP endpoint mandate. The endpoint counter-measure of ignoring ICMPv4 Source Quench is implemented and covered at 5927-083."
 quote = '''
 As discussed in the "Requirements for IP Version 4 Routers" RFC [RFC1812], research seems to suggest that ICMPv4 Source Quench messages are an ineffective (and unfair) antidote for congestion. [RFC1812] further states that routers SHOULD NOT send ICMPv4 Source Quench messages in response to congestion. Furthermore, TCP implements its own congestion control mechanisms ([RFC5681] [RFC3168]) that do not depend on ICMPv4 Source Quench messages.
-'''
-
-# 5927-083
-[[exception]]
-target = "https://www.rfc-editor.org/rfc/rfc5927#section-6.2"
-reason = "Historical Linux/BSD Source Quench behavior and its then-conflict with RFC1122, not a new TCP mandate. ntcp ignores SourceQuench; current normative handling belongs to RFC9293, not this historical compliance claim."
-quote = '''
-Based on this reasoning, a large number of implementations completely ignore ICMPv4 Source Quench messages meant for TCP connections. This behavior has been implemented in, at least, Linux [Linux] since 2004, and in FreeBSD [FreeBSD], NetBSD [NetBSD], and OpenBSD [OpenBSD] since 2005. However, it must be noted that this behavior violates the requirement in [RFC1122] to react to ICMPv4 Source Quench messages by slowing transmission on the connection.
 '''
 
 # 5927-092
@@ -300,7 +292,7 @@ if (acked_packet_size > maxsizeacked) maxsizeacked = acked_packet_size;
 # 5927-188
 [[exception]]
 target = "https://www.rfc-editor.org/rfc/rfc5927#section-7.4"
-reason = "Selected Informational policy deviation: any advancing cumulative ACK clears pending, even before it covers the quoted sequence; no nsegrto counter is maintained. The narrower quoted-sequence clearing implication is covered at 110, not literal pseudocode equivalence."
+reason = "Selected Informational policy deviation: Pmtud::ack (crates/stacks/ntcp/src/pmtud.rs) clears a pending PTB only once a cumulative ACK reaches or passes the quoted packet's full end (ack.at_or_after(p.end)), advancing p.live without clearing on a partial ACK into the quoted packet, and maintains no nsegrto counter. This is intentionally stricter than literal pseudocode ack > claimedtcpseq; the progress-clearing behavior is audited at 5927-110."
 quote = '''
 if (pending_message) if (ack > claimedtcpseq){ pending_message = 0; nsegrto = 0; }
 '''
@@ -316,7 +308,7 @@ if (claimedmtu <= MINIMUM_MTU) drop_message();
 # 5927-191
 [[exception]]
 target = "https://www.rfc-editor.org/rfc/rfc5927#section-7.4"
-reason = "Selected policy deviation, as Linux's tcp_v4_err and tcp_v6_err (between(seq, snd_una, snd_nxt)): a quoted sequence equal to SND.NXT (a pure ACK or RST) is accepted, not dropped; one below SND.UNA or beyond SND.NXT is dropped, in serial arithmetic (connection_ptb_tests icmp_quote_window_is_linuxs_between_at_every_entry)."
+reason = "Selected policy deviation, as Linux's tcp_v4_err and tcp_v6_err (between(seq, snd_una, snd_nxt)): a quoted sequence equal to SND.NXT (a pure ACK or RST) is accepted, not dropped; one below SND.UNA or beyond SND.NXT is dropped, in serial arithmetic (connection_ptb_tests::reserved_copy_charges_and_icmp_quote_window_rules)."
 quote = '''
 if (claimedtcpseq < SND.UNA || claimedtcpseq >= SND.NXT) drop_message();
 '''

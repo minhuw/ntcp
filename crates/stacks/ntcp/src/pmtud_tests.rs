@@ -474,7 +474,7 @@ fn pmtud_ipv4_header_options_exact_quote_and_retransmit_budget() {
 
 //= https://www.rfc-editor.org/rfc/rfc4821#section-7.1
 //= type=test
-//= reason=State relationship is retained as operative: upward probe success sets low and effective PMTU together; the wire test checks both values and the next upward probe. Initial eff>low is permitted and does not imply an implicit-ACK update here; that distinct SHOULD remains TODO at 111.
+//= reason=State relationship is retained as operative: upward probe success sets low and effective PMTU together; the wire test checks both values and the next upward probe. Initial eff>low is permitted and does not imply an implicit-ACK update here; that distinct SHOULD is separately covered at 4821-111.
 //# When probing upward, eff_pmtu always equals search_low. In other states, such as
 //# initial conditions, after ICMP PTB message processing or following PLPMTUD on
 //# another flow sharing the same path representation, eff_pmtu may be different from
@@ -942,4 +942,173 @@ fn renewed_full_stop_resets_without_raising_the_byte_window() {
         }
         drain_lossless(&mut a, &mut b, now, &mut received); assert_eq!(received, data);
     }
+}
+
+//= https://www.rfc-editor.org/rfc/rfc1191#section-3
+//= type=test
+//= reason=Non-zero sub-68 IPv4 Next-Hop MTUs (1, 40, 67) clamp to 68 in both legacy and correlated Connection PTB paths, repair within 68 octets, and reject when the quoted packet is already 68 octets.
+//# A host MUST never reduce its estimate of the Path MTU below 68 octets.
+
+//= https://www.rfc-editor.org/rfc/rfc1191#section-8
+//= type=test
+//= reason=False sub-68 IPv4 Next-Hop MTU PTBs (1, 40, 67) clamp to the 68-octet minimum link MTU floor and still make forward data progress.
+//# In the first attack, the false message indicates a PMTU much smaller than reality.
+//# This should not entirely stop data flow, since the victim host should never set its
+//# PMTU estimate below the absolute minimum, but at 8 octets of IP data per datagram,
+//# progress could be slow.
+
+#[test]
+fn ipv4_sub_68_nonzero_next_hop_mtu_clamps_to_68_and_repairs() {
+    for sub in [1u32, 40, 67] {
+        // Legacy Connection::pmtu_feedback path.
+        let (mut a, mut b) = family_pair(ConnectionConfig { delayed_ack_us: 0, timestamps: false, sack: false, ..cfg(1500) }, true, 0);
+        a.write(&[0x5a; 1460]).unwrap();
+        let orig = wp(&mut a, 40);
+        assert_eq!(orig.len(), 1500);
+        let seq = a.snd_una;
+        assert!(a.pmtu_feedback(41, seq.0, 1500, 20, sub).unwrap());
+        assert_eq!(a.path_mtu_info().unwrap().current_mtu, 68);
+        let repair = wp(&mut a, 42);
+        assert!(repair.len() <= 68 && repair.len() > 40);
+        b.input(43, &wire_seg(&repair)).unwrap();
+        deliver(&mut b, &mut a, 44);
+        assert!(a.snd_una.after(seq));
+        // Correlated Connection::correlated_pmtu_feedback path clamps sub-68 to 68 and rejects when sent_size == 68.
+        let (mut c, _d) = family_pair(ConnectionConfig { delayed_ack_us: 0, timestamps: false, sack: false, ..cfg(1500) }, true, 100);
+        c.write(&[0x7b; 1460]).unwrap();
+        let frame = wp(&mut c, 40);
+        let seg = wire_seg(&frame);
+        let report = crate::CorrelatedPmtu {
+            segment: crate::CorrelatedSegment {
+                start: seg.header.sequence,
+                end: seg.header.sequence.wrapping_add(seg.payload.len() as u32),
+                ip_packet_len: 1500,
+                ip_header_len: 20,
+            },
+            quoted_packet_len: 1500,
+            candidate_mtu: sub,
+            current_path: true,
+            path_estimate: Some(1500),
+        };
+        let out = c.correlated_pmtu_feedback(41, report, Some(68)).unwrap();
+        assert_eq!(out, crate::PmtuReport { feedback: crate::PmtuFeedback::Decreased { mtu: 68 }, derived_mtu: Some(68) });
+        assert_eq!(c.path_mtu_info().unwrap().current_mtu, 68);
+        let small = wp(&mut c, 42);
+        assert_eq!(small.len(), 68);
+        let sseg = wire_seg(&small);
+        let at_floor = crate::CorrelatedPmtu {
+            segment: crate::CorrelatedSegment {
+                start: sseg.header.sequence,
+                end: sseg.header.sequence.wrapping_add(sseg.payload.len() as u32),
+                ip_packet_len: 68,
+                ip_header_len: 20,
+            },
+            quoted_packet_len: 68,
+            candidate_mtu: sub,
+            current_path: true,
+            path_estimate: Some(68),
+        };
+        assert_eq!(c.correlated_pmtu_feedback(43, at_floor, Some(68)).unwrap().feedback, crate::PmtuFeedback::Rejected);
+    }
+}
+
+//= https://www.rfc-editor.org/rfc/rfc4821#section-5.1
+//= type=test
+//= reason=IPv6 extension headers (ip_header_len - 40) are subtracted from send_ip_payload_limit in refresh_path_mss, configured_path_payload_limit, and apply_managed_budget (saturating without underflow panic), keeping complete non-probe IPv6 packets within 40 + send_ip_payload_limit.
+//# The way in which PLPMTUD operates across multiple layers requires a mechanism for
+//# accounting header sizes at all layers between IP and the Packetization Layer
+//# (inclusive). When transmitting non-probe packets, it is sufficient for the
+//# Packetization Layer to ensure an upper bound on final IP packet size, so as not to
+//# exceed the current
+
+//= https://www.rfc-editor.org/rfc/rfc4821#section-7.2
+//= type=test
+//= reason=Connection::path_bound and PLPMTUD probe ceilings add base 40 (not full ip_header_len) to IPv6 send_ip_payload_limit so extension headers are never double-counted in search_high or probe sizes.
+//# The initial value for search_high SHOULD be the largest possible packet that might
+//# be supported by the flow. This may be limited by the local interface MTU, by an
+//# explicit protocol mechanism such as the TCP MSS option, or by an intrinsic limit
+//# such as the size of a protocol length field. In addition, the initial value for
+//# search_high MAY be limited by a configuration option to prevent probing above some
+//# maximum size. Search_high is likely to be the same as the initial Path MTU as
+//# computed by the classical Path MTU Discovery algorithm.
+
+#[test]
+fn ipv6_extension_header_send_ip_payload_limit_and_probe_ceilings() {
+    // IPv6 SRH ip_header_len = 104 (40 base + 64B ext header) with binding
+    // send_ip_payload_limit = 1360 -> complete IP packet ceiling is 40 + 1360 = 1400,
+    // and TCP segment ceiling is 1360 - 64 = 1296 (not 1360!).
+    let mut c = ConnectionConfig {
+        pmtud: Some(crate::PmtudConfig { initial_search_low: Some(1280), ..crate::PmtudConfig::new(1500) }),
+        delayed_ack_us: 0,
+        timestamps: false,
+        sack: false,
+        initial_window: InitialWindow::Iw10,
+        ..cfg(1500)
+    };
+    c.send_ip_payload_limit = 1360;
+    let (mut a, mut b) = family_pair(c, false, 0);
+    a.set_ip_header_len(104);
+    assert_eq!(a.path_bound(1500), 1400);
+    // Initial eff_pmtu is capped at path_bound (1400) -> 1400 - 104 = 1296 (64B SRH subtracted from 1360!).
+    assert_eq!(a.path_payload_limit(), 1296);
+    a.set_first_hop_mtu(40, 1500).unwrap();
+    assert_eq!(a.path_mtu_info().unwrap().search_high, 1400);
+    // Lower current_mtu to 1280 via PTB and reopen search after hold so an actual upward PLPMTUD probe fires,
+    // verifying the probe ceiling stays <= 40 + send_ip_payload_limit = 1400 (no SRH double-counting).
+    a.write(&[0x22; 1276]).unwrap();
+    let mut out = vec![0; 2048];
+    let first_n = a.transmit(45, &mut out).unwrap().unwrap();
+    assert_eq!(first_n + 104, 1400);
+    let first_seq = wire::parse(ip(a.tuple), &out[..first_n]).unwrap().header.sequence;
+    assert!(a.pmtu_feedback(46, first_seq, 1400, 104, 1280).unwrap());
+    assert_eq!(a.path_payload_limit(), 1176);
+    let mut t_rep = 47u64;
+    while let Some(rep_n) = a.transmit(t_rep, &mut out).unwrap() {
+        assert!(rep_n + 104 <= 1280);
+        b.input(t_rep + 1, &wire::parse(ip(a.tuple), &out[..rep_n]).unwrap()).unwrap();
+        deliver(&mut b, &mut a, t_rep + 2);
+        t_rep += 3;
+    }
+    assert_eq!(a.flight(), 0);
+    // Reopen search after the 600s hold and drive upward probing with queued stream data.
+    let dl = a.next_deadline().unwrap();
+    a.timeout(dl).unwrap();
+    assert_eq!(a.path_mtu_info().unwrap().search_high, 1400);
+    a.write(&[0x33; 20_000]).unwrap();
+    let probe_len = a.transmit(dl + 1, &mut out).unwrap().unwrap();
+    let total_ip = probe_len + 104;
+    assert!(total_ip > 1280 && total_ip <= 1400, "IPv6 SRH probe total {total_ip} must be in (1280, 1400]");
+    let mut now = dl + 2;
+    let mut max_total = total_ip;
+    b.input(now, &wire::parse(ip(a.tuple), &out[..probe_len]).unwrap()).unwrap();
+    deliver(&mut b, &mut a, now + 1);
+    now += 2;
+    for _ in 0..32 {
+        if let Some(n) = a.transmit(now, &mut out).unwrap() {
+            max_total = max_total.max(n + 104);
+            assert!(n + 104 <= 1400, "segment {} + 104 = {} > 1400", n, n + 104);
+            b.input(now, &wire::parse(ip(a.tuple), &out[..n]).unwrap()).unwrap();
+            deliver(&mut b, &mut a, now + 1);
+            now += 2;
+        } else {
+            break;
+        }
+    }
+    assert!(max_total <= 1400 && a.path_mtu_info().unwrap().current_mtu <= 1400 && a.path_payload_limit() <= 1296);
+
+    // Non-PMTUD IPv6 connection with SRH 104 and binding send_ip_payload_limit = 1360:
+    // configured_path_payload_limit must subtract 64B ext header (-> 1296, capped at 1280-104=1176).
+    let mut no_pmtud = ConnectionConfig { pmtud: None, timestamps: false, sack: false, ..cfg(1500) };
+    no_pmtud.send_ip_payload_limit = 1360;
+    let (mut np, _) = family_pair(no_pmtud, false, 10);
+    np.set_ip_header_len(104);
+    assert_eq!(np.path_payload_limit(), 1176);
+
+    // Tiny send_ip_payload_limit < ipv6_ext_len must saturate safely without underflow panic!
+    let mut tiny = ConnectionConfig { pmtud: Some(crate::PmtudConfig::new(1500)), timestamps: false, sack: false, ..cfg(1500) };
+    tiny.send_ip_payload_limit = 50;
+    let (mut tp, _) = family_pair(tiny, false, 20);
+    tp.set_ip_header_len(104);
+    assert!(tp.path_payload_limit() <= 1280);
+    assert_eq!(tp.path_bound(1500), 1280);
 }

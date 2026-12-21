@@ -1389,6 +1389,12 @@ impl Owner {
                 self.endpoint.set_dscp(cid, tos >> 2)?;
                 self.endpoint.set_mark(cid, mark)?;
                 self.endpoint.set_reuse_address(cid, reuse)?;
+                if self.local.is_ipv6()
+                    && discover == IP_PMTUDISC_DONT
+                    && self.endpoint.path_mtu_info(cid)?.is_some_and(|info| info.route_mtu != Some(1280))
+                {
+                    self.endpoint.set_route_mtu(now, cid, Some(1280))?;
+                }
                 self.push_connection_options(cid, (tos, discover, None, tuple.local, ports::Binding::Bound));
             }
             let state = self.endpoint.state(cid);
@@ -1722,6 +1728,31 @@ impl Owner {
             Handle::Fresh => Ok(()),
         }
     }
+    //= https://www.rfc-editor.org/rfc/rfc8201#section-1
+    //= reason=Setting IPV6_MTU_DISCOVER=IP_PMTUDISC_DONT disables IPv6 PMTUD on the socket and caps outgoing IPv6 TCP packets and IPV6_MTU queries to the 1280-octet IPv6 minimum link MTU without emitting PLPMTUD probes above 1280 octets.
+    //# Nodes not implementing Path MTU Discovery must use the IPv6 minimum link MTU defined in [RFC8200] as the maximum packet size. In most cases, this will result in the use of smaller packets than necessary, because most paths have a PMTU greater than the IPv6 minimum link MTU. A node sending packets much smaller than the Path MTU allows is wasting network resources and probably getting suboptimal throughput.
+    pub(super) fn sync_ipv6_mtu_discover(
+        &mut self,
+        cid: ConnectionId,
+        discover: i32,
+        now: Option<u64>,
+    ) -> Result<()> {
+        if !self.local.is_ipv6() {
+            return Ok(());
+        }
+        let Some(info) = self.endpoint.path_mtu_info(cid).map_err(engine)? else {
+            return Ok(());
+        };
+        let target = (discover == IP_PMTUDISC_DONT).then_some(1280);
+        if info.route_mtu != target {
+            let now = match now {
+                Some(now) => now,
+                None => self.clock()?,
+            };
+            self.endpoint.set_route_mtu(now, cid, target).map_err(engine)?;
+        }
+        Ok(())
+    }
     fn readable_bytes_for(&self, cid: ConnectionId, state: State) -> Result<usize> {
         if state == State::Closed { self.endpoint.terminal_readable_bytes(cid) } else { self.endpoint.readable_bytes(cid) }
             .map_err(engine)
@@ -2045,6 +2076,7 @@ impl Owner {
                     (child.handle, child.local, child.connected) = (Handle::Connection(cid), Some(tuple.local), true);
                     child.peer_fin = matches!(self.endpoint.state(cid), Ok(State::CloseWait | State::Closing | State::LastAck | State::TimeWait));
                     apply_options(&mut self.endpoint, self.local, self.defaults.hop_limit, cid, &child)?;
+                    self.sync_ipv6_mtu_discover(cid, child.ipv6_discover, None)?;
                     Ok((self.alloc(child)?, peer))
                 })();
                 match setup {
@@ -2488,6 +2520,9 @@ impl Owner {
                             _ => return Err(EINVAL),
                         }
                         self.check_handle(handle)?;
+                        if level == IPPROTO_IPV6 && let Handle::Connection(cid) = handle {
+                            self.sync_ipv6_mtu_discover(cid, value, None)?;
+                        }
                         let s = self.sockets.get_mut(&id).unwrap();
                         if level == IPPROTO_IP { s.discover = value; } else { s.ipv6_discover = value; }
                         let wire_discover = s.wire_discover(self.local);
@@ -2643,8 +2678,10 @@ impl Owner {
                     (IPPROTO_IPV6, IPV6_MTU_DISCOVER) => s.ipv6_discover,
                     (IPPROTO_IP, IP_MTU) | (IPPROTO_IPV6, IPV6_MTU) => {
                         let Handle::Connection(cid) = s.handle else { return Err(ENOTCONN) };
-                        self.host().path_mtu_estimate(&self.endpoint, cid)
-                            .map_err(|e| match e { ntcp_host::Error::InvalidContext => ENOTCONN, e => host_error(e) })? as i32
+                        let cap_v6 = level == IPPROTO_IPV6 && self.local.is_ipv6() && s.ipv6_discover == IP_PMTUDISC_DONT;
+                        let mtu = self.host().path_mtu_estimate(&self.endpoint, cid)
+                            .map_err(|e| match e { ntcp_host::Error::InvalidContext => ENOTCONN, e => host_error(e) })?;
+                        (if cap_v6 { mtu.min(1280) } else { mtu }) as i32
                     }
                     (SOL_SOCKET, SO_ZEROCOPY) => s.zerocopy as i32,
                     (IPPROTO_TCP, TCP_KEEPIDLE) => s.idle,

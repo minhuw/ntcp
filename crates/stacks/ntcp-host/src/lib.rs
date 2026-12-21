@@ -1781,6 +1781,14 @@ impl Host {
     //= https://www.rfc-editor.org/rfc/rfc1122#section-3.2.2.5
     //# An incoming Parameter Problem message MUST be passed to the transport
     //# layer, and it MAY be reported to the user.
+
+    //= https://www.rfc-editor.org/rfc/rfc5927#section-5.2
+    //= reason=Informational policy: Host::dispatch_icmp and Host::tcp_report isolate non-PTB ICMPv4 and ICMPv6 errors strictly to the single correlated TCP connection (published: None), without extrapolating network errors across sibling connections to the same peer, while shared PathService caching remains limited to validated Path MTU feedback.
+    //# Additionally, they do not extrapolate ICMP errors across TCP connections. This policy is based on the premise that TCP should be as robust as possible. Aborting the connection would be to ignore the valuable feature of the Internet -- that for many internal failures, it reconstructs its function without any disruption of the endpoints [RFC0816].
+
+    //= https://www.rfc-editor.org/rfc/rfc5927#section-6.2
+    //= reason=Informational policy (aligned with RFC 6633 / RFC 9293 MUST-55): Host::dispatch_icmp discards ICMPv4 Source Quench messages at admission before touching transport or congestion state.
+    //# Based on this reasoning, a large number of implementations completely ignore ICMPv4 Source Quench messages meant for TCP connections. This behavior has been implemented in, at least, Linux [Linux] since 2004, and in FreeBSD [FreeBSD], NetBSD [NetBSD], and OpenBSD [OpenBSD] since 2005. However, it must be noted that this behavior violates the requirement in [RFC1122] to react to ICMPv4 Source Quench messages by slowing transmission on the connection.
     fn dispatch_icmp(
         &mut self,
         endpoint: &mut Endpoint,
@@ -1803,24 +1811,12 @@ impl Host {
         let scoped = matches!(quote.ip.source, IpAddr::V6(v) if v.is_unicast_link_local());
         let zone = scoped.then_some(context.link);
         let ipv4 = quote.ip.source.is_ipv4();
-        if let Some(tcp) = self.tcp_quote(endpoint, &key, zone) {
-            let Ok((owner, mut segment, path)) = tcp else {
+        if let Some(tcp) = self.tcp_quote_with_candidate(endpoint, &key, zone, ptb.then_some(candidate.unwrap_or(0))) {
+            let Ok((owner, segment, path)) = tcp else {
                 return Ok(Completed(Discarded(IcmpDiscard::OutOfWindow)));
             };
             if !self.quote_authorized(path, packet.payload) {
                 return Ok(Completed(Discarded(IcmpDiscard::Uncorrelated)));
-            }
-            //= https://www.rfc-editor.org/rfc/rfc1191#section-5
-            //# If the Total Length field returned is
-            //# not less than the current PMTU estimate, it must be reduced by
-            //# 4 times the value of the returned Header Length field.
-            if ptb
-                && ipv4
-                && candidate.is_none()
-                && self.paths.path_snapshot(path).is_ok_and(|s| s.pmtu_estimate().is_ok_and(|e| key.packet_len >= e))
-                && let Some(len) = key.packet_len.checked_sub(key.header_len).filter(|l| *l >= key.header_len + 20)
-            {
-                segment.ip_packet_len = len;
             }
             let kind = if ptb {
                 CorrelatedKind::PacketTooBig { quoted_packet_len: key.packet_len, candidate }
@@ -1857,7 +1853,7 @@ impl Host {
             correlation = correlation.either(corrected);
         }
         let Some(dropped) = dropped else {
-            if let Some(outcome) = self.adjunct_error(now, packet.payload, &feedback)? {
+            if let Some(outcome) = self.adjunct_error(now, context.link, packet.payload, &feedback)? {
                 return Ok(Completed(IcmpOutcome::Probe(outcome)));
             }
             return Ok(Completed(Discarded(IcmpDiscard::Uncorrelated)));
@@ -1929,6 +1925,16 @@ impl Host {
         key: &QuoteKey,
         zone: Option<LinkId>,
     ) -> Option<Result<(ConnectionId, CorrelatedSegment, path::PathId), OutOfWindow>> {
+        self.tcp_quote_with_candidate(endpoint, key, zone, None)
+    }
+
+    fn tcp_quote_with_candidate(
+        &self,
+        endpoint: &Endpoint,
+        key: &QuoteKey,
+        zone: Option<LinkId>,
+        candidate_mtu: Option<u32>,
+    ) -> Option<Result<(ConnectionId, CorrelatedSegment, path::PathId), OutOfWindow>> {
         let QuotedSelector::Tcp { source_port, destination_port, sequence } = key.transport else {
             return None;
         };
@@ -1942,7 +1948,18 @@ impl Host {
             },
             zone,
         )?;
-        let (owner, seg) = endpoint.quoted_segment(tuple, sequence, key.packet_len, u16::try_from(key.header_len).ok()?)?;
+        let (owner, seg) = endpoint.quoted_segment_with_candidate(
+            tuple,
+            sequence,
+            key.packet_len,
+            u16::try_from(key.header_len).ok()?,
+            candidate_mtu,
+            |owner| {
+                self.binding(owner)
+                    .ok()
+                    .and_then(|b| self.paths.path_snapshot(b.snapshot.path()).ok()?.pmtu_estimate().ok())
+            },
+        )?;
         let path = self.binding(owner).ok()?.snapshot.path();
         Some(seg.map(|s| (owner, s, path)).ok_or(OutOfWindow))
     }
@@ -2055,6 +2072,7 @@ impl Host {
             return Ok(None);
         }
         let Some(total_len) = frame.len().checked_add(shared_payload_len) else { return Ok(None); };
+        let probe = endpoint.transmit_discovery_intent(attempt);
         let mut address = resolve.then_some([0; 6]);
         let Some((binding, needs_confirmation)) = self.connected_frame::<false>(
             owner,
@@ -2063,7 +2081,7 @@ impl Host {
             address.as_mut(),
             now,
             |route| endpoint.managed_route_matches(owner, route),
-            |snapshot| frame_fits(snapshot, packet.ip.source.is_ipv4(), frame, total_len),
+            |snapshot| frame_fits(snapshot, packet.ip.source.is_ipv4(), frame, total_len, probe),
         ) else {
             return Ok(None);
         };
@@ -2221,7 +2239,10 @@ impl Host {
             destination,
             now,
             |route| header.matches_route(route),
-            |s| len <= s.first_hop_mtu() as usize && (!ipv4 || !s.clears_dont_fragment()),
+            |s| {
+                s.ip_packet_budget().is_ok_and(|b| len <= b.min(s.first_hop_mtu()) as usize)
+                    && (!ipv4 || !s.clears_dont_fragment())
+            },
         )?;
         if let Some(rec) = self.bindings[index].as_mut() {
             rec.hop_limit = hop_limit;
@@ -2281,7 +2302,10 @@ impl Host {
             destination,
             now,
             matches_route,
-            |s| seg_len <= s.first_hop_mtu() as usize && (!ipv4 || !s.clears_dont_fragment()),
+            |s| {
+                s.ip_packet_budget().is_ok_and(|b| seg_len <= b.min(s.first_hop_mtu()) as usize)
+                    && (!ipv4 || !s.clears_dont_fragment())
+            },
         )?;
         if let Some(rec) = self.bindings[index].as_mut() {
             rec.hop_limit = descriptor.header.hop_limit;
@@ -2508,7 +2532,8 @@ impl Host {
         };
         let actual = frame.len().checked_add(shared_payload_len).ok_or(Error::Capacity)?;
         let ipv4 = packet.ip.source.is_ipv4();
-        if !frame_fits(snapshot, ipv4, frame, actual) {
+        let probe = endpoint.transmit_discovery_intent(context.attempt);
+        if !frame_fits(snapshot, ipv4, frame, actual, probe) {
             return Err(Error::Obsolete);
         }
         if packet.connection.is_some() {
@@ -2682,7 +2707,7 @@ impl Host {
             return Err(Error::Obsolete);
         };
         let segment = frame.len().checked_add(shared_payload_len).and_then(|t| t.checked_sub(view.payload_len)).ok_or(Error::Obsolete)? + view.segment_payload_len;
-        if segment > snapshot.first_hop_mtu() as usize {
+        if !snapshot.ip_packet_budget().is_ok_and(|b| segment <= b.min(snapshot.first_hop_mtu()) as usize) {
             return Err(Error::Obsolete);
         }
         if packet.ip.source.is_ipv4() && (snapshot.clears_dont_fragment() || !unfragmentable(frame)) {
@@ -2700,8 +2725,27 @@ fn packet_on_path(snapshot: &PathSnapshot, ip: IpMetadata, dscp: u8) -> bool {
     dscp == key.dscp().value() && ip.source == key.source_address().address() && ip.destination == key.destination().address()
 }
 
-fn frame_fits(snapshot: &PathSnapshot, ipv4: bool, frame: &[u8], actual: usize) -> bool {
-    actual <= snapshot.first_hop_mtu() as usize
+fn frame_fits(
+    snapshot: &PathSnapshot,
+    ipv4: bool,
+    frame: &[u8],
+    actual: usize,
+    probe: Option<ntcp::DiscoveryIntent>,
+) -> bool {
+    let limit = if let Some(intent) = probe {
+        if snapshot.discovery_disabled()
+            || intent.binding().snapshot.path() != snapshot.path()
+            || intent.binding().snapshot.negative_revision() != snapshot.negative_revision()
+            || intent.binding().snapshot.discovery_revision() != snapshot.discovery_revision()
+        {
+            return false;
+        }
+        snapshot.first_hop_mtu().min(snapshot.administrative_estimate().unwrap_or(u32::MAX))
+    } else {
+        let Ok(budget) = snapshot.ip_packet_budget() else { return false; };
+        budget.min(snapshot.first_hop_mtu())
+    };
+    actual <= limit as usize
         && (!ipv4 || !snapshot.clears_dont_fragment() || frame.get(6).is_some_and(|f| f & 0x40 == 0))
 }
 
@@ -2874,6 +2918,27 @@ impl PathProvider for Host {
         let req = self.request(ip.source, ip.destination, zone, Dscp::new(dscp).ok()?).ok()?;
         let resolved = self.paths.resolve_via(req, scoped(ip.destination, zone).ok()?).ok()?;
         u16::try_from(self.header_plan(resolved.key()).ok()?.len).ok()
+    }
+    fn reply_budget(
+        &mut self,
+        ip: IpMetadata,
+        forwarding_destination: IpAddr,
+        zone: Option<LinkId>,
+        dscp: u8,
+    ) -> Option<ntcp::ReplyBudget> {
+        let req = self.request(ip.source, ip.destination, zone, Dscp::new(dscp).ok()?).ok()?;
+        let resolved = self.paths.resolve_via(req, scoped(forwarding_destination, zone).ok()?).ok()?;
+        let budget = self.paths.resolved_budget(resolved).ok()?;
+        let ip_header_len = if ip.destination.is_ipv4() {
+            u16::try_from(budget.ip_header_len).ok()?
+        } else {
+            u16::try_from(self.header_plan(resolved.key()).ok()?.len).ok()?
+        };
+        Some(ntcp::ReplyBudget {
+            ip_packet_budget: budget.ip_packet_budget,
+            ip_header_len,
+            discovery_disabled: budget.discovery_disabled,
+        })
     }
     fn receive_capability(&self, ipv6: bool) -> Option<ntcp::ReceiveIpCapability> {
         self.receive_ip_capability(ipv6).ok()

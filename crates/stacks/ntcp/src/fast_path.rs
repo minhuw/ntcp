@@ -6714,4 +6714,118 @@ mod tests {
             }
         }
     }
+
+    //= https://www.rfc-editor.org/rfc/rfc4821#section-5.2
+    //= type=test
+    //= reason=Endpoint::apply_path_budget drops live fast-path egress before apply_managed_budget (preventing old-path max_acked poisoning on path replacement, including under sync_pending), and DiscoveryState::blocks_fast_path blocks graduation while shared_estimate < current_mtu so post-hold upward probing runs.
+    //# The IP layer SHOULD be used to store the cached PMTU value and other shared state such as MTU values reported by ICMP PTB messages. Ideally, this shared state should be associated with a specific path traversed by packets exchanged between the source and destination nodes. However, in most cases a node will not have enough information to completely and accurately identify such a path. Rather, a node must associate a PMTU value with some local representation of a path. It is left to the implementation to select the local representation of a path.
+
+    #[test]
+    fn fast_path_apply_path_budget_drops_before_rebind_and_blocks_lowered_shared_estimate() {
+        use ntcp_path::{ContextId, Dscp, InterfaceKey, IpPrefix, Limits, NextHop, PathRequest, PathService, Route, ScopedAddress};
+
+        let make_managed_fx = |ctx_id: u64| {
+            struct OnePath { factory: Option<crate::PreparedFactory> }
+            impl crate::PathProvider for OnePath {
+                type Error = ();
+                fn prepare(&mut self, _: crate::PathFactoryRequest) -> Result<crate::PreparedFactory, ()> {
+                    self.factory.take().ok_or(())
+                }
+                fn commit(&mut self, _: crate::PreparedPath, _: ConnectionId) {}
+                fn cancel(&mut self, _: crate::PreparedPath) {}
+            }
+
+            let ctx = ContextId::new(ctx_id);
+            let (ca, sa) = (SocketAddr::new(IpAddr::V4(CLIENT_IP), CLIENT_PORT), SocketAddr::new(IpAddr::V4(SERVER_IP), SERVER_PORT));
+            let mut s = PathService::new(ctx, Limits { links: 1, sources: 1, source_owners: 1, routes: 2, paths: 3, clients: 3 }, [9; 16]).unwrap();
+            let link = s.register_link(InterfaceKey(1), 1500).unwrap();
+            let src = s.register_source(ScopedAddress::new(sa.ip(), None).unwrap(), link).unwrap();
+            let route = Route { destination: IpPrefix::new("0.0.0.0".parse().unwrap(), 0).unwrap(), source: None, dscp: None, link, next_hop: NextHop::OnLink, metric: 0 };
+            s.add_route(route).unwrap();
+            let req = PathRequest { source: src, destination: ScopedAddress::new(ca.ip(), None).unwrap(), dscp: Dscp::new(0).unwrap() };
+            let (cl, snap) = s.acquire(req).unwrap();
+
+            let cli_cfg = fp_cfg(true, false);
+            let mut srv_cfg = fp_cfg(true, false);
+            let mut pmtud_cfg = crate::PmtudConfig::new(1500);
+            pmtud_cfg.initial_search_low = Some(1500);
+            pmtud_cfg.policy.search_aging = crate::SearchAging::Infinity;
+            srv_cfg.connection.pmtud = Some(pmtud_cfg);
+            let mut cli = Endpoint::for_local_address(cli_cfg, [1; 32], 1_000, IpAddr::V4(CLIENT_IP)).unwrap();
+            let mut srv = Endpoint::for_local_address(srv_cfg, [2; 32], 1_000, IpAddr::V4(SERVER_IP)).unwrap();
+            srv.enable_managed_paths(ctx).unwrap();
+            let listener = srv.listen(sa, 8).unwrap();
+            let cid = cli.connect(1_000, ca, sa).unwrap();
+            let mut prov = OnePath {
+                factory: Some(crate::PreparedFactory {
+                    path: crate::PreparedPath { client: cl, snapshot: snap },
+                    receive: crate::ReceiveIpCapability::new(ctx, false, 1500).unwrap(),
+                }),
+            };
+            for (ip, seg) in drain_tx(&mut cli, 1_000) {
+                let mut backing = None;
+                srv.input_backed_with_path_provider(1_050, link, ip, 0, None, &seg, &mut backing, crate::RxPacketMetadata::default(), 0, &mut prov).unwrap();
+            }
+            for (ip, seg) in drain_tx(&mut srv, 1_050) { cli.input(1_100, ip, &seg).unwrap(); }
+            for (ip, seg) in drain_tx(&mut cli, 1_100) {
+                let mut backing = None;
+                srv.input_backed_with_path_provider(1_150, link, ip, 0, None, &seg, &mut backing, crate::RxPacketMetadata::default(), 0, &mut prov).unwrap();
+            }
+            let sid = srv.accept(listener).unwrap();
+            let (_, snd_nxt, rcv_nxt, ts_r, _, _) = srv.slots[sid.index()].as_ref().unwrap().connection.batch_test_snapshot(1_150);
+            let mut fx = Fx {
+                cli, srv, cid, sid, slot: sid.index() as u32, key: server_key(), t: 1_150,
+                c_seq: rcv_nxt, c_ack: snd_nxt, c_ts: ts_r.wrapping_add(1), peer_wnd: 4096, ts: true,
+            };
+            fx.arm(1, 1480);
+            (fx, s, cl, snap, route, req)
+        };
+
+        // Case 1: Idle live fast path sends & ACKs 1500B, then apply_path_budget replaces path ->
+        //         fast_path_drop_slot_egress MUST run BEFORE apply_managed_budget so new path's max_acked == 0!
+        let (mut fx, mut s, cl, old_snap, route, req) = make_managed_fx(901);
+        fx.t = 2_000;
+        let (_, end, _) = fx.tx(1448); // 1448 + 32 (TCP+TS) + 20 (IP) = 1500B
+        fx.t = 2_050;
+        assert!(matches!(fx.rx_ack(end), FastPathPipeRxOutcome::FastPureAck { in_flight_segs: 0, .. }));
+        assert!(fx.hot().fast_ok() && fx.meta().max_acked_ip_len == 1500);
+        s.replace_route(old_snap.key().route(), Route { metric: 1, ..route }).unwrap();
+        let (new_cl, new_snap) = s.rebind(cl, req).unwrap();
+        assert_ne!(new_snap.path(), old_snap.path());
+        fx.srv.apply_path_budget(fx.sid, crate::PreparedPath { client: new_cl, snapshot: new_snap }).unwrap();
+        assert!(!fx.hot().fast_ok(), "apply_path_budget must drop fast path");
+        assert_eq!(fx.conn().pmtud.as_ref().unwrap().test_max_acked(), 0, "old-path max_acked must NOT poison replaced path");
+
+        // Case 2: Active flight (sync_pending) on live fast path during path replacement ->
+        //         deferred sync MUST NOT re-poison new path's max_acked!
+        let (mut fx2, mut s2, cl2, old_snap2, route2, req2) = make_managed_fx(902);
+        fx2.t = 2_000;
+        let (_, end1, _) = fx2.tx(1448);
+        fx2.t = 2_050;
+        assert!(matches!(fx2.rx_ack(end1), FastPathPipeRxOutcome::FastPureAck { in_flight_segs: 0, .. }));
+        fx2.t = 2_100;
+        let (s_f, e_f, _) = fx2.tx(64);
+        assert!(fx2.hot().fast_ok() && fx2.hot().has_flight() && fx2.meta().max_acked_ip_len == 1500);
+        s2.replace_route(old_snap2.key().route(), Route { metric: 1, ..route2 }).unwrap();
+        let (new_cl2, new_snap2) = s2.rebind(cl2, req2).unwrap();
+        fx2.srv.apply_path_budget(fx2.sid, crate::PreparedPath { client: new_cl2, snapshot: new_snap2 }).unwrap();
+        assert!(fx2.srv.fast_path_slot_sync_pending(fx2.slot) && fx2.meta().max_acked_ip_len == 0);
+        assert!(fx2.srv.fast_path_inject_flights(fx2.slot, &[flight(s_f, e_f, 2_100, &[0x44; 64], 0)]));
+        assert_eq!(fx2.conn().pmtud.as_ref().unwrap().test_max_acked(), 0, "deferred sync after path replacement must NOT re-poison max_acked");
+
+        // Case 3: Same-path PMTU decrease on live fast path drops fast path first, lowers MSS,
+        //         and D9 blocks fast-path graduation while shared_estimate < current_mtu!
+        let (mut fx3, mut s3, cl3, snap3, _, _) = make_managed_fx(903);
+        fx3.t = 2_000;
+        let (_, end3, _) = fx3.tx(1448);
+        fx3.t = 2_050;
+        assert!(matches!(fx3.rx_ack(end3), FastPathPipeRxOutcome::FastPureAck { in_flight_segs: 0, .. }));
+        s3.trusted_decrease_with_hold(snap3.path(), 1200, 600_002_050).unwrap();
+        fx3.srv.apply_path_budget(fx3.sid, crate::PreparedPath { client: cl3, snapshot: s3.snapshot(cl3).unwrap() }).unwrap();
+        assert!(!fx3.hot().fast_ok());
+        assert_eq!(fx3.conn().path_payload_limit(), 1180);
+        assert!(fx3.conn().pmtud_blocks_fast_path(), "lowered shared_estimate < current_mtu must block fast path graduation (D9)");
+        fx3.srv.fast_path_set_egress(fx3.sid, 1, 1180);
+        assert!(!fx3.hot().fast_ok(), "fast_path_set_egress must refuse graduation while shared_estimate < current_mtu");
+    }
 }

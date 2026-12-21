@@ -253,17 +253,34 @@ impl Endpoint {
         ip_packet_len: u32,
         ip_header_len: u16,
     ) -> Option<(ConnectionId, Option<CorrelatedSegment>)> {
+        self.quoted_segment_with_candidate(tuple, sequence, ip_packet_len, ip_header_len, None, |_| {
+            None
+        })
+    }
+
+    pub fn quoted_segment_with_candidate(
+        &self,
+        tuple: ScopedTuple,
+        sequence: u32,
+        ip_packet_len: u32,
+        ip_header_len: u16,
+        candidate_mtu: Option<u32>,
+        path_estimate: impl FnOnce(ConnectionId) -> Option<u32>,
+    ) -> Option<(ConnectionId, Option<CorrelatedSegment>)> {
         let id = self.scoped_connection_id(tuple)?;
         ip_packet_len.checked_sub(u32::from(ip_header_len))?;
-        let span = self
+        let seg = self
             .slot(id)
             .ok()?
             .connection
-            .quoted_span_for_packet(sequence, ip_packet_len, ip_header_len);
-        Some((
-            id,
-            span.map(|(start, end)| CorrelatedSegment { start, end, ip_packet_len, ip_header_len }),
-        ))
+            .quoted_segment_for_packet_with_candidate(
+                sequence,
+                ip_packet_len,
+                ip_header_len,
+                candidate_mtu,
+                || path_estimate(id),
+            );
+        Some((id, seg))
     }
 
     pub fn take_confirmed_probe(
@@ -403,7 +420,12 @@ impl Endpoint {
         )?;
         let crate::PreparedFactory { path: prepared, receive } =
             provider.prepare(request).map_err(ManagedError::Provider)?;
-        if !crate::managed_path::valid_prepared(context, request, prepared) {
+        if !crate::managed_path::valid_prepared(
+            context,
+            request,
+            prepared,
+            self.config.connection.pmtud.is_some(),
+        ) {
             provider.cancel(prepared);
             return Err(EndpointError::InvalidAddress.into());
         }
@@ -709,20 +731,45 @@ impl Endpoint {
             .map_err(ManagedError::Endpoint)
         };
         for entry in self.control.iter_mut().skip(queued) {
-            if entry.ip.destination.is_ipv6() {
+            let fwd = entry
+                .ipv4_options
+                .source_route
+                .as_ref()
+                .and_then(|route| route.hops().first().copied())
+                .map(IpAddr::V4)
+                .unwrap_or(entry.ip.destination);
+            if let Some(budget) = provider.reply_budget(entry.ip, fwd, entry.zone, entry.dscp) {
+                if entry.ip.destination.is_ipv6() {
+                    entry.path_header = Some(budget.ip_header_len);
+                }
+                entry.path_budget = Some(budget.ip_packet_budget);
+            } else if entry.ip.destination.is_ipv6() {
                 entry.path_header = provider.reply_header_len(entry.ip, entry.zone, entry.dscp);
             }
         }
         if let Some(super::Target::TimeWait(index)) = target
-            && ip.destination.is_ipv6()
             && self.time_wait.contains(index)
             && self.time_wait.record(index).tuple == scoped
             && self.time_wait.record(index).owes_output()
         {
             let record = self.time_wait.record(index);
             let reply = IpMetadata { source: ip.destination, destination: ip.source };
-            let header = provider.reply_header_len(reply, zone, record.dscp);
-            self.time_wait.record_mut(index).reply_header = header;
+            let fwd = record
+                .ipv4_options
+                .source_route
+                .as_ref()
+                .and_then(|route| route.hops().first().copied())
+                .map(IpAddr::V4)
+                .unwrap_or(reply.destination);
+            if let Some(budget) = provider.reply_budget(reply, fwd, zone, record.dscp) {
+                if reply.destination.is_ipv6() {
+                    self.time_wait.record_mut(index).reply_header = Some(budget.ip_header_len);
+                }
+                self.time_wait.record_mut(index).reply_budget = Some(budget.ip_packet_budget);
+            } else if reply.destination.is_ipv6() {
+                let header = provider.reply_header_len(reply, zone, record.dscp);
+                self.time_wait.record_mut(index).reply_header = header;
+            }
         }
         result
     }
@@ -1091,12 +1138,23 @@ impl Endpoint {
         path: PreparedPath,
     ) -> Result<(), EndpointError> {
         let dscp = path.snapshot.key().dscp().value();
-        let slot = self.retained_slot_mut(id)?;
-        if !slot.connection.apply_managed_budget(path)? && slot.dscp == dscp {
+        let slot = self.retained_slot(id)?;
+        slot.connection.check_managed_budget(&path)?;
+        let old = slot.connection.cold.managed_path;
+        if old == Some(path) && slot.dscp == dscp {
             return Ok(());
         }
-        slot.dscp = dscp;
+        let replaced = old.is_some_and(|o| o.snapshot.path() != path.snapshot.path());
         self.fast_path_drop_slot_egress(id.slot);
+        let slot = self.retained_slot_mut(id)?;
+        let _ = slot.connection.apply_managed_budget(path)?;
+        slot.dscp = dscp;
+        if replaced
+            && id.slot < self.fast_path_cold_meta.len()
+            && self.fast_path_cold_meta[id.slot].sync_pending
+        {
+            self.fast_path_cold_meta[id.slot].max_acked_ip_len = 0;
+        }
         if let Some(index) = self.reservation_of(Some(id)) {
             self.reservations[index].current.as_mut().unwrap().packet.dscp = dscp;
         }
@@ -1111,7 +1169,15 @@ impl Endpoint {
         budget: usize,
         provider: &mut P,
     ) -> Result<(PollTransmit, Option<crate::TransmitAttempt>), EndpointError> {
-        let mut reply = |ip, zone, dscp| provider.reply_header_len(ip, zone, dscp);
+        let mut reply = |ip: IpMetadata, fwd: IpAddr, zone: Option<ntcp_path::LinkId>, dscp: u8| {
+            if let Some(b) = provider.reply_budget(ip, fwd, zone, dscp) {
+                (Some(b.ip_header_len), Some(b.ip_packet_budget))
+            } else if ip.destination.is_ipv6() {
+                (provider.reply_header_len(ip, zone, dscp), None)
+            } else {
+                (None, None)
+            }
+        };
         let polled = self.poll_reserved_any(now, out, budget, true, Some(&mut reply))?;
         self.polled(polled)
     }
@@ -1123,7 +1189,15 @@ impl Endpoint {
         budget: usize,
         provider: &mut P,
     ) -> Result<(PollTransmit, Option<crate::TransmitAttempt>), EndpointError> {
-        let mut reply = |ip, zone, dscp| provider.reply_header_len(ip, zone, dscp);
+        let mut reply = |ip: IpMetadata, fwd: IpAddr, zone: Option<ntcp_path::LinkId>, dscp: u8| {
+            if let Some(b) = provider.reply_budget(ip, fwd, zone, dscp) {
+                (Some(b.ip_header_len), Some(b.ip_packet_budget))
+            } else if ip.destination.is_ipv6() {
+                (provider.reply_header_len(ip, zone, dscp), None)
+            } else {
+                (None, None)
+            }
+        };
         let polled =
             self.poll_reserved_selected(now, out, budget, None, true, None, Some(&mut reply))?;
         self.polled(polled)

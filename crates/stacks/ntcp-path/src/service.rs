@@ -408,6 +408,11 @@ impl PathService {
     }
 
     pub fn add_route(&mut self, route: Route) -> Result<RouteId, Error> { self.add_segment_route(route, &[]) }
+
+    //= https://www.rfc-editor.org/rfc/rfc8201#section-5.2
+    //= reason=Implemented (reclassified from stale pre-T17 exception): PathService PathKey (crates/stacks/ntcp-path/src/service.rs:176-179) qualifies source-routed IPv6 paths by both route (RouteId carrying the owner-configured SRH segment list S1..Sn via PathService::add_segment_route) and forwarding_destination (S1). Distinct SRH segment lists sharing S1 and direct vs SRH routes to the same final destination receive distinct PathIds and isolated PMTU state (verified in crates/stacks/ntcp-path/src/service/segment_route_tests.rs and crates/stacks/ntcp-host/src/tests/segment_routes.rs).
+    //# For source-routed packets (i.e. packets containing an IPv6 Routing header [RFC8200]),
+    //# the source route may further qualify the local representation of a path.
     pub fn add_segment_route(&mut self, route: Route, segments: &[Ipv6Addr]) -> Result<RouteId, Error> {
         let list = segment_list(route, segments)?;
         self.validate_route(route, None)?;

@@ -1,7 +1,8 @@
 use super::common::{
-    STD_UDP, Side, abort_rel, icmp_in, input_plain, ip_header_len, learned_of, make_endpoint,
-    make_udp_side, mtu_of, open_udp, p_snap, pair, path_of, ptb_in, router_icmp, router_ptb,
-    seal_ipv4, send_ok, std_recv_caps, submit_ok, tcp_report, u_path, udp_dgram_sub, unscoped,
+    STD_UDP, Side, abort_rel, connect_p, icmp_in, input_plain, ip_header_len, learned_of,
+    make_endpoint, make_udp_side, mtu_of, open_udp, p_snap, pair, path_of, ptb_in, pump_with,
+    read_all, router_icmp, router_ptb, seal_ipv4, send_ok, snap_of, std_recv_caps, submit_ok, svc,
+    tcp_report, u_path, udp_dgram_sub, unscoped,
 };
 use super::*;
 use core::net::Ipv6Addr;
@@ -262,5 +263,278 @@ fn udp_icmp_quotation_validation() {
             (learned_of(&a, path), a.0.udp_event(flow).unwrap(), a.0.udp_event(bystander).unwrap()),
             (Some(mtu), Some(UdpEvent::PacketTooBig { remote, mtu: Some(mtu), dropped_len: orig.len() as u32 }), None)
         );
+    }
+}
+
+//= https://www.rfc-editor.org/rfc/rfc1191#section-5
+//= type=test
+//# Note: routers based on implementations derived from 4.2BSD Unix send an incorrect value for the Total Length of the original IP datagram. The value sent by these routers is the sum of the original Total Length and the original Header Length (expressed in octets). Since it is impossible for the host receiving such a Datagram Too Big message to know if it sent by one of these routers, the host must be conservative and assume that it is. If the Total Length field returned is not less than the current PMTU estimate, it must be reduced by 4 times the value of the returned Header Length field.
+
+//= https://www.rfc-editor.org/rfc/rfc1191#section-6.2
+//= type=test
+//# It is important to understand that the notification of the packetization layer instances using the path about the change in the PMTU is distinct from the notification of a specific instance that a packet has been dropped. The latter should be done as soon as practical (i.e., asynchronously from the point of view of the packetization layer instance), while the former may be delayed until a packetization layer instance wants to create a packet. Retransmission should be done for only for those packets that are known to be dropped, as indicated by a Datagram Too Big message.
+#[test]
+fn ipv4_zero_mtu_42bsd_retried_and_evicted_span_and_compliant_probe_attribution() {
+    let tcp_span = |f: &[u8]| -> (u32, usize) {
+        let h = ip_header_len(f);
+        let seq = u32::from_be_bytes(f[h + 4..h + 8].try_into().unwrap());
+        let th = usize::from(f[h + 12] >> 4) * 4;
+        (seq, f.len() - h - th)
+    };
+    let bsd42_ptb = |f: &[u8]| -> Vec<u8> {
+        let h = ip_header_len(f);
+        let mut q = f.to_vec();
+        let inflated = (f.len() + h) as u16;
+        q[2..4].copy_from_slice(&inflated.to_be_bytes());
+        seal_ipv4(&mut q);
+        router_ptb(&q, 0)
+    };
+
+    // 1. 4.2BSD zero-MTU PTB quoting a RETRIED segment must adjust both ip_packet_len and
+    //    segment.end so note_ptb_drop never overshoots into the next undropped segment.
+    let mut reno_cfg = config(2);
+    reno_cfg.connection.sack = false;
+    reno_cfg.connection.pmtud.as_mut().unwrap().initial_search_low = Some(1500);
+    let (mut a, mut b, id, _, now) = pair(false, 2210, &reno_cfg);
+    a.1.write(id, &[0x11; 5 * 1448]).unwrap();
+    let seg0 = send_ok(&mut a, now + 10).unwrap();
+    let seg1 = send_ok(&mut a, now + 10).unwrap();
+    let seg2 = send_ok(&mut a, now + 10).unwrap();
+    let seg3 = send_ok(&mut a, now + 10).unwrap();
+    let seg4 = send_ok(&mut a, now + 10).unwrap();
+    let (start0, len0) = tcp_span(&seg0);
+    let end0 = start0.wrapping_add(len0 as u32);
+    assert_eq!((seg0.len(), len0, tcp_span(&seg1).0), (1500, 1448, end0));
+    // Trigger NewReno fast retransmit of seg0 (retry == true in pmtud.sent, no RTO and no SACK
+    // so seg1 remains eligible for note_ptb_drop if segment.end overshoots). Four OOO segments
+    // are needed because the first post-handshake ACK updates the scaled receive window before
+    // three consecutive duplicate ACKs arrive.
+    for (i, seg) in [seg1, seg2, seg3, seg4].iter().enumerate() {
+        input(&mut b.0, &mut b.1, b.2, now + 11 + i as u64, seg, 0);
+        while let Some(ack) = emit(&mut b.0, &mut b.1, now + 12 + i as u64) {
+            input(&mut a.0, &mut a.1, a.2, now + 13 + i as u64, &ack, 0);
+        }
+    }
+    let retried0 = send_ok(&mut a, now + 20).unwrap();
+    assert_eq!(tcp_span(&retried0), (start0, len0));
+    let (rep, pub_) = tcp_report(icmp_in(&mut a, now + 21, &bsd42_ptb(&retried0)));
+    assert!(matches!(rep, TcpReport::PacketTooBig(PmtuFeedback::Decreased { mtu }) if mtu < 1500));
+    assert_eq!(pub_, Some(path::EstimateChange::Decreased));
+    while let Some(r) = send_ok(&mut a, now + 22) {
+        let (s, l) = tcp_span(&r);
+        assert!(
+            s.wrapping_sub(start0) < len0 as u32 && s.wrapping_add(l as u32).wrapping_sub(start0) <= len0 as u32,
+            "4.2BSD retried quote overshot into seg1: start={s} len={l} end0={end0}",
+        );
+    }
+
+    // 2. 4.2BSD zero-MTU PTB quoting a RING-EVICTED (>64 segments in flight) segment must also
+    //    adjust both ip_packet_len and segment.end without overshooting into seg1.
+    let mut cfg = config(2);
+    cfg.connection.sack = true;
+    cfg.connection.pmtud.as_mut().unwrap().initial_search_low = Some(1500);
+    let (mut a, mut b, id, _, now) = pair(false, 2220, &cfg);
+    a.1.write(id, &[0x22; 1448]).unwrap();
+    let seg0 = send_ok(&mut a, now + 10).unwrap();
+    let (start0, len0) = tcp_span(&seg0);
+    assert_eq!((seg0.len(), len0), (1500, 1448));
+    // Push 65 additional 150B segments in flight (total 1448 + 9750 = 11198B <= IW10 14480B),
+    // evicting seg0 from the 64-slot pmtud.sent ring.
+    for i in 0..65u64 {
+        a.1.write(id, &[0x23; 150]).unwrap();
+        let f = send_ok(&mut a, now + 11 + i).unwrap();
+        if i == 0 {
+            assert_eq!(tcp_span(&f).0, start0.wrapping_add(len0 as u32));
+        }
+    }
+    let (rep, pub_) = tcp_report(icmp_in(&mut a, now + 100, &bsd42_ptb(&seg0)));
+    assert!(matches!(rep, TcpReport::PacketTooBig(PmtuFeedback::Decreased { mtu }) if mtu < 1500));
+    assert_eq!(pub_, Some(path::EstimateChange::Decreased));
+    let mut repaired = 0usize;
+    let first = send_ok(&mut a, now + 101).unwrap();
+    let (s1, l1) = tcp_span(&first);
+    assert!(s1 == start0 && l1 < len0 && send_ok(&mut a, now + 101).is_none());
+    repaired += l1;
+    // Deliver the first PTB repair prefix and feed back b's ACK to release the remaining suffix.
+    input(&mut b.0, &mut b.1, b.2, now + 102, &first, 0);
+    while let Some(ack) = emit(&mut b.0, &mut b.1, now + 103) {
+        input(&mut a.0, &mut a.1, a.2, now + 104, &ack, 0);
+    }
+    while let Some(r) = send_ok(&mut a, now + 105) {
+        let (s, l) = tcp_span(&r);
+        assert!(
+            s.wrapping_sub(start0) < len0 as u32 && s.wrapping_add(l as u32).wrapping_sub(start0) <= len0 as u32,
+            "4.2BSD ring-evicted quote overshot into seg1: start={s} len={l}",
+        );
+        repaired += l;
+    }
+    assert_eq!(repaired, len0);
+
+    // 3. Compliant non-4.2BSD RFC 792 zero-MTU PTB quoting an upward PLPMTUD probe
+    //    (key.packet_len == probe.size >= pmtu_estimate) must preserve probe attribution rather
+    //    than corrupting ip_packet_len and wiping self.probe.
+    let (mut a, mut b, id, _, mut now) = pair(false, 2230, &cfg);
+    a.1.write(id, &[0x33; 1448]).unwrap();
+    let orig = send_ok(&mut a, now + 10).unwrap();
+    assert!(matches!(ptb_in(&mut a, now + 11, &orig, 1200).0, TcpReport::PacketTooBig(PmtuFeedback::Decreased { .. })));
+    svc(&mut a, now + 11);
+    now += 12;
+    pump(&mut a, &mut b, &mut now);
+    a.1.write(id, &[0x34; 8000]).unwrap();
+    pump(&mut a, &mut b, &mut now);
+    now = now.max(snap_of(&a, id).retry_not_before()) + 601 * cfg.connection.timebase.units_per_second;
+    while a.1.next_deadline().is_some_and(|d| d <= now) {
+        a.1.on_timeout(now, 32).unwrap();
+    }
+    svc(&mut a, now);
+    a.1.write(id, &[0x35; 20000]).unwrap();
+    let (att, _, probe) = selected(&mut a.1, now).unwrap();
+    assert!(a.1.transmit_discovery_intent(att).is_some() && probe.len() > 1200);
+    submit_ok(&mut a, now, att, &probe, 0);
+    // Send 3 trailing segments while the probe is in-flight (do not deliver them yet).
+    let mut trailing = Vec::new();
+    for i in 0..3u64 {
+        let tr = send_ok(&mut a, now + 1 + i).unwrap();
+        assert!(tr.len() <= 1200);
+        trailing.push(tr);
+    }
+    let before_ssthresh = a.1.transport_info(id).unwrap().ssthresh;
+    // Deliver a compliant non-4.2BSD zero-MTU PTB quoting the live probe: probe attribution must
+    // survive (size_result_valid cleared, self.probe preserved), so isolated probe loss does not
+    // halve ssthresh once the trailing segments' dupACKs and split repairs complete.
+    let (rep, _) = ptb_in(&mut a, now + 4, &probe, 0);
+    assert_ne!(rep, TcpReport::PacketTooBig(PmtuFeedback::Rejected));
+    for (i, tr) in trailing.iter().enumerate() {
+        input(&mut b.0, &mut b.1, b.2, now + 5 + i as u64, tr, 0);
+        while let Some(ack) = emit(&mut b.0, &mut b.1, now + 6 + i as u64) {
+            input(&mut a.0, &mut a.1, a.2, now + 7 + i as u64, &ack, 0);
+        }
+    }
+    now += 20;
+    pump(&mut a, &mut b, &mut now);
+    assert_eq!((a.1.transport_info(id).unwrap().ssthresh, svc(&mut a, now).raised), (before_ssthresh, 0));
+}
+
+//= https://www.rfc-editor.org/rfc/rfc1191#section-3
+//= type=test
+//# A host MUST never reduce its estimate of the Path MTU below 68 octets.
+
+//= https://www.rfc-editor.org/rfc/rfc1191#section-8
+//= type=test
+//# In the first attack, the false message indicates a PMTU much smaller than reality. This should not entirely stop data flow, since the victim host should never set its PMTU estimate below the absolute minimum, but at 8 octets of IP data per datagram, progress could be slow.
+#[test]
+fn ipv4_sub_68_nonzero_ptb_clamps_to_68_and_makes_progress() {
+    for (idx, sub_mtu) in [1u32, 40, 67].into_iter().enumerate() {
+        let cfg = config(2);
+        let (mut a, mut b, id, child, mut now) = pair(false, 2260 + idx as u64 * 2, &cfg);
+        let payload: Vec<u8> = (0..256).map(|i| (i as u8).wrapping_mul(3)).collect();
+        a.1.write(id, &payload).unwrap();
+        let orig = send_ok(&mut a, now + 10).unwrap();
+        assert!(orig.len() > 68);
+        let (rep, pub_) = ptb_in(&mut a, now + 11, &orig, sub_mtu);
+        assert_eq!(
+            (rep, pub_, mtu_of(&a, id), learned(&a, id)),
+            (TcpReport::PacketTooBig(PmtuFeedback::Decreased { mtu: 68 }), Some(path::EstimateChange::Decreased), 68, Some(68)),
+        );
+        // Repair packet at 68B must reject any subsequent sub-68 PTB without lowering below 68.
+        let repair = send_ok(&mut a, now + 12).unwrap();
+        assert_eq!(repair.len(), 68);
+        assert_eq!(ptb_in(&mut a, now + 13, &repair, sub_mtu), (TcpReport::PacketTooBig(PmtuFeedback::Rejected), None));
+        assert_eq!((mtu_of(&a, id), learned(&a, id)), (68, Some(68)));
+        input(&mut b.0, &mut b.1, b.2, now + 14, &repair, 0);
+        now += 15;
+        pump_with(&mut a, &mut b, &mut now, |f| {
+            assert!(f.len() <= 68, "IPv4 packet {} exceeded clamped 68B floor", f.len());
+            true
+        });
+        assert_eq!((read_all(&mut b, child), mtu_of(&a, id), learned(&a, id)), (payload, 68, Some(68)));
+    }
+
+    // Non-TCP Host UDP datagram path also clamps non-zero sub-68 IPv4 PTB to 68 via report_mtu.
+    let (cfg, (local, remote)) = (config(2), addresses(false));
+    let mut a = make_udp_side(local, 2270, &cfg, STD_UDP);
+    let flow = open_udp(&mut a, local, Some(remote), 0);
+    let path = u_path(&mut a, flow);
+    let (rep, sent) = udp_dgram_sub(&mut a, 100, flow, None, None, &[0x44; 200]);
+    assert!(rep.is_ok() && sent.len() == 1);
+    assert!(matches!(
+        icmp_in(&mut a, 101, &router_ptb(&sent[0], 40)),
+        IcmpDispatch::Completed(IcmpOutcome::Advice {
+            advice: Advice::PacketTooBig { mtu: Some(68), .. },
+            published: Some(path::EstimateChange::Decreased),
+            ..
+        })
+    ));
+    assert_eq!(learned_of(&a, path), Some(68));
+}
+
+//= https://www.rfc-editor.org/rfc/rfc5927#section-5.2
+//= type=test
+//= reason=Dual-family IPv4 and IPv6 2-connection Host test proves validated non-PTB ICMPv4/ICMPv6 errors (SoftUnreachable, TimeExceeded, ParameterProblem, HardUnreachable) quoting connection A notify only A (published: None) and leave sibling connection B to the same peer Established with unchanged transport state, zero events, and continued data delivery.
+//# Additionally, they do not extrapolate ICMP errors across TCP connections. This policy is based on the premise that TCP should be as robust as possible. Aborting the connection would be to ignore the valuable feature of the Internet -- that for many internal failures, it reconstructs its function without any disruption of the endpoints [RFC0816].
+#[test]
+fn non_ptb_icmp_errors_isolate_sibling_connections_both_families() {
+    for v6 in [false, true] {
+        let cases: &[((u8, u8), NetworkError, bool)] = if v6 {
+            &[
+                ((1, 0), NetworkError::SoftUnreachable, false),
+                ((1, 1), NetworkError::SoftUnreachable, false),
+                ((1, 3), NetworkError::SoftUnreachable, false),
+                ((3, 0), NetworkError::TimeExceeded, false),
+                ((4, 0), NetworkError::ParameterProblem, false),
+                ((1, 2), NetworkError::HardUnreachable, true),
+                ((1, 4), NetworkError::HardUnreachable, true),
+            ]
+        } else {
+            &[
+                ((3, 0), NetworkError::SoftUnreachable, false),
+                ((3, 1), NetworkError::SoftUnreachable, false),
+                ((11, 0), NetworkError::TimeExceeded, false),
+                ((12, 0), NetworkError::ParameterProblem, false),
+                ((3, 2), NetworkError::HardUnreachable, true),
+                ((3, 3), NetworkError::HardUnreachable, true),
+            ]
+        };
+        for (idx, &(kind, expected, hard)) in cases.iter().enumerate() {
+            let cfg = config(4);
+            let (mut a, mut b, fa, _, mut now) = pair(v6, 2280 + u64::from(v6) * 20 + idx as u64 * 2, &cfg);
+            let fb = connect_p(&mut a, &cfg, now, 1001, 0);
+            pump(&mut a, &mut b, &mut now);
+            let child_b = b.1.connection_id(Tuple {
+                local: addresses(v6).1,
+                remote: SocketAddr::new(addresses(v6).0.ip(), 1001),
+            }).unwrap();
+            assert_eq!(path_of(&a, fa), path_of(&a, fb));
+            a.1.write(fa, &[0x61; 400]).unwrap();
+            a.1.write(fb, &[0x62; 400]).unwrap();
+            let (mut orig_a, mut orig_b) = (None, None);
+            while let Some(f) = send_ok(&mut a, now + 10) {
+                let h = ip_header_len(&f);
+                let sport = u16::from_be_bytes([f[h], f[h + 1]]);
+                if sport == 1000 { orig_a = Some(f); } else if sport == 1001 { orig_b = Some(f); }
+            }
+            let (orig_a, orig_b) = (orig_a.unwrap(), orig_b.unwrap());
+            let before_b = a.1.transport_info(fb).unwrap();
+            drain_ev(&mut a.1);
+
+            let (rep, pub_) = tcp_report(icmp_in(&mut a, now + 11, &router_icmp(&orig_a, kind, 0)));
+            assert_eq!((rep, pub_), (TcpReport::NetworkError { error: expected, accepted: true }, None));
+            let evs = drain_ev(&mut a.1);
+            assert!(evs.iter().any(|e| matches!(e, Event::Connection(c, ev) if *c == fa && ev.network_error == Some(expected))));
+            assert!(!evs.iter().any(|e| matches!(e, Event::Connection(c, _) if *c == fb)));
+            let after_b = a.1.transport_info(fb).unwrap();
+            let mut expected_b = before_b;
+            expected_b.busy_time_us = after_b.busy_time_us;
+            assert!(after_b.busy_time_us >= before_b.busy_time_us);
+            assert_eq!(
+                (a.1.state(fa).unwrap(), a.1.state(fb).unwrap(), after_b, learned(&a, fb)),
+                (if hard { State::Closed } else { State::Established }, State::Established, expected_b, None),
+            );
+            // Sibling connection B continues delivering data to the same peer uninterrupted.
+            input(&mut b.0, &mut b.1, b.2, now + 12, &orig_b, 0);
+            now += 13;
+            pump(&mut a, &mut b, &mut now);
+            assert_eq!(read_all(&mut b, child_b), vec![0x62; 400]);
+        }
     }
 }

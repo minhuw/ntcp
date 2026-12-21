@@ -74,25 +74,28 @@ def require(condition, message):
         raise ValueError(message)
 
 
-def official_lines(raw):
+def official_lines(raw, strip_lowercase_page=False):
     # Match Duvet's RFC furniture policy explicitly. Do not remove arbitrary
     # author names, rejoin hyphenated words, fix errata, or change punctuation.
+    # Full-operative completeness also strips legacy lowercase "[page N]" footers
+    # (RFC 1191) that Duvet 0.4.3 leaves verbatim in report lines.
+    page = r"\[[Pp]age [1-9][0-9]*\]" if strip_lowercase_page else r"\[Page [1-9][0-9]*\]"
     for line in prepare(raw).decode("utf-8-sig").splitlines():
         if (re.match(r"^RFC [1-9][0-9]*  ", line)
-                or re.match(r"^\[Page [1-9][0-9]*\]", line)
-                or re.search(r" \[Page [1-9][0-9]*\]$", line)):
+                or re.match(r"^" + page, line)
+                or re.search(r" " + page + r"$", line)):
             continue
         yield line
 
 
-def official_sections(raw):
+def official_sections(raw, strip_lowercase_page=False):
     sections = defaultdict(list)
     current = "preamble"
     # An early memo has no numbered sections; Duvet's first section must be
     # 1, so body lines beginning with a number ("100 useless entries") are
     # never headings there.
     numbered = not early_memo(raw)
-    for line in official_lines(raw):
+    for line in official_lines(raw, strip_lowercase_page=strip_lowercase_page):
         heading = numbered and re.match(r"^(?:((?:Appendix|APPENDIX) )([A-Z](?:\.[0-9]+)*)[.:]?|([0-9]+(?:\.[0-9]+)*\.?|[A-Z](?:\.[0-9]+)*\.))\s+\S.*$", line)
         if heading and "..." not in line:
             number = (heading[2] or heading[3]).rstrip(".")
@@ -330,7 +333,7 @@ def validate_inventories(root, scopes, texts, metadata=None):
                     == Counter(clause_key(r) for r in rows if r["status"].upper() == kind),
                     f"RFC{n}: extra/missing {kind} disposition")
         if scope["scope_kind"] == "full-operative":
-            validate_full_document(n, sections, rows)
+            validate_full_document(n, official_sections(raw, strip_lowercase_page=True), rows)
     return entries
 
 

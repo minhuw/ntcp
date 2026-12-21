@@ -3251,6 +3251,7 @@ impl Connection {
             reuse_address,
             ipv4_options,
             reply_header: None,
+            reply_budget: None,
         })
     }
 
@@ -4441,6 +4442,26 @@ impl Connection {
         }
     }
 
+    #[inline]
+    fn send_tcp_payload_limit(&self) -> usize {
+        let ipv6_ext = if self.cold.tuple.local.is_ipv4() {
+            0
+        } else {
+            usize::from(self.ip_header_len.saturating_sub(40))
+        };
+        usize::from(self.send_ip_payload_limit).saturating_sub(ipv6_ext)
+    }
+
+    #[inline]
+    fn send_ip_packet_limit(&self) -> u32 {
+        let overhead = if self.cold.tuple.local.is_ipv4() {
+            u32::from(self.ip_header_len)
+        } else {
+            40
+        };
+        u32::from(self.send_ip_payload_limit) + overhead
+    }
+
     //= https://www.rfc-editor.org/rfc/rfc1191#section-3.1
     //= reason=Peer MSS is stored separately from receive capability; missing IPv4 MSS defaults536 and emitted packets remain <=576 even with local MTU9000.
     //# A host doing PMTU Discovery must obey the rule that it not send IP datagrams larger
@@ -4474,12 +4495,9 @@ impl Connection {
     fn path_bound(&self, link: u32) -> u32 {
         let base = if self.cold.tuple.local.is_ipv4() { 20 } else { 40 };
         let floor = min_mtu(self.cold.tuple.local.is_ipv4());
-        link.min(
-            (u32::from(self.send_ip_payload_limit) + u32::from(self.ip_header_len))
-                .max(floor),
-        )
-        .min((u32::from(self.cold.peer_mss.min(self.cold.send_mss_limit)) + base + 20).max(floor))
-        .min((u32::from(self.cold.config_mss) + base + 20).max(floor))
+        link.min(self.send_ip_packet_limit().max(floor))
+            .min((u32::from(self.cold.peer_mss.min(self.cold.send_mss_limit)) + base + 20).max(floor))
+            .min((u32::from(self.cold.config_mss) + base + 20).max(floor))
     }
 
     //= https://www.rfc-editor.org/rfc/rfc1191#section-6.4
@@ -4535,10 +4553,6 @@ impl Connection {
     //# In this case, the transport is responsible for ensuring that transmitted
     //# segments (except probes) conform to the Path MTU, including supporting PMTU
     //# Discovery probe transmissions as needed.
-
-    //= https://www.rfc-editor.org/rfc/rfc8201#section-5.4
-    //= reason=Implemented non-congestion behavior with deliberate segment-count cwnd scaling: a Packet Too Big indicating a lost PMTU probe invalidates the probe size without triggering a congestion response, reducing ssthresh, entering recovery, or starting PRR. When an accepted lower PMTU reduces SMSS, Congestion::set_mss rescales the byte-represented congestion window proportionally to the new MSS (per RFC 5681/RFC 4821 segment-count invariance) rather than leaving the larger pre-decrease byte count unchanged.
-    //# A loss caused by a PMTU probe indicated by the reception of a Packet Too Big message must not be considered as a congestion notification, and hence the congestion window may not change.
     fn refresh_path_mss(&mut self) {
         self.refresh_path_mss_with(true);
     }
@@ -4573,7 +4587,8 @@ impl Connection {
         .min(usize::from(self.cold.config_mss))
         .saturating_sub(options)
         .max(1);
-        let budget = (self.send_ip_payload_limit as usize)
+        let budget = self
+            .send_tcp_payload_limit()
             .saturating_sub(20 + if self.timestamps { 12 } else { 0 })
             .max(1);
         self.update_path_mss(
@@ -5781,7 +5796,7 @@ impl Connection {
     }
 
     fn configured_path_payload_limit(&self) -> usize {
-        self.managed_ip_payload_budget.min(u32::from(self.send_ip_payload_limit)) as usize
+        (self.managed_ip_payload_budget as usize).min(self.send_tcp_payload_limit())
     }
 
     pub(crate) fn path_payload_limit(&self) -> usize {
@@ -5789,6 +5804,48 @@ impl Connection {
         self.cold.pmtud.as_ref().map_or(limit, |p| {
             limit.min(p.info.current_mtu.saturating_sub(u32::from(self.ip_header_len)) as usize)
         })
+    }
+
+    pub(crate) fn discovery_disabled(&self) -> bool {
+        self.cold
+            .managed_path
+            .is_some_and(|p| p.snapshot.discovery_disabled())
+            || self.cold.pmtud.as_ref().is_some_and(|p| p.discovery_disabled())
+    }
+
+    pub(crate) fn is_active_reserved_probe(&self, d: Option<&Departure>, tcp_len: usize) -> bool {
+        let Some(p) = self.cold.pmtud.as_ref().and_then(|p| p.probe) else {
+            return false;
+        };
+        let Some(d) = d else {
+            return false;
+        };
+        !d.syn
+            && !d.retransmission
+            && d.segmentation.is_none()
+            && p.start == Seq(d.start)
+            && p.end == Seq(d.start).wrapping_add(d.payload as u32)
+            && p.size == tcp_len as u32 + u32::from(self.ip_header_len)
+    }
+
+    pub(crate) fn probe_payload_limit(&self) -> usize {
+        let mut limit = self.send_tcp_payload_limit();
+        if let Some(path) = self.cold.managed_path {
+            let cap = path
+                .snapshot
+                .first_hop_mtu()
+                .min(path.snapshot.administrative_estimate().unwrap_or(u32::MAX))
+                .saturating_sub(u32::from(self.ip_header_len)) as usize;
+            limit = limit.min(cap);
+        } else if let Some(p) = &self.cold.pmtud {
+            let cap = p
+                .info
+                .first_hop_mtu
+                .min(p.info.route_mtu.unwrap_or(u32::MAX))
+                .saturating_sub(u32::from(self.ip_header_len)) as usize;
+            limit = limit.min(cap);
+        }
+        limit
     }
 
     fn managed_payload_mss(&self) -> usize {
@@ -5819,6 +5876,11 @@ impl Connection {
 
     pub(crate) fn represents_budget(&self, path: &crate::PreparedPath) -> bool {
         path.snapshot.ip_packet_budget().is_ok_and(|budget| {
+            let budget = if self.cold.pmtud.is_none() && !self.cold.tuple.local.is_ipv4() {
+                budget.min(min_mtu(false))
+            } else {
+                budget
+            };
             budget
                 >= u32::from(self.path_ip_header_len(path)) + 20 + if self.timestamps { 12 } else { 0 } + 1
         })
@@ -5891,7 +5953,7 @@ impl Connection {
         let effective = usize::from(self.cold.peer_mss.min(self.cold.send_mss_limit)
             .min(self.cold.user_mss.unwrap_or(u16::MAX)))
             .min(usize::from(self.cold.config_mss)).saturating_sub(options).max(1)
-            .min(self.send_ip_payload_limit as usize - 20 - if self.timestamps { 12 } else { 0 })
+            .min(self.send_tcp_payload_limit().saturating_sub(20 + if self.timestamps { 12 } else { 0 }).max(1))
             .min(local).min(self.managed_payload_mss());
         self.set_path_mss_budget(effective);
         Ok(true)
@@ -6187,6 +6249,8 @@ impl Connection {
         } else {
             (start, end)
         };
+        let max_len = self.snd_nxt.distance_from(start);
+        let end = start.wrapping_add(end.distance_from(start).min(max_len));
         let outcome = p.correlated_feedback(
             now,
             start,
@@ -18348,7 +18412,7 @@ impl Connection {
                         .min(self.cold.send_mss_limit)
                         .min(self.cold.user_mss.unwrap_or(u16::MAX)),
                 ) + base + 20)
-                    .min(u32::from(self.send_ip_payload_limit) + u32::from(self.ip_header_len))
+                    .min(self.send_ip_packet_limit())
                     .min(u32::from(self.cold.config_mss) + u32::from(self.ip_header_len) + 20 + option_len as u32);
                 let low = self.cold.pmtud.as_ref().map_or(0, |p| p.info.search_low);
                 if size <= transport {
@@ -18411,9 +18475,7 @@ impl Connection {
                 ) + base
                     + 20;
                 (size <= ceiling
-                    && size
-                        <= u32::from(self.send_ip_payload_limit)
-                            + u32::from(self.ip_header_len)
+                    && size <= self.send_ip_packet_limit()
                     && payload > 0
                     && payload <= usize::from(self.cold.config_mss)
                     && payload <= output_limit.saturating_sub(20 + option_len)

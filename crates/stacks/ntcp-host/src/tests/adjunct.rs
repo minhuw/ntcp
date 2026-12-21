@@ -2,7 +2,7 @@ use super::common::{
     MDL, SECOND as S, STD_ICMP_OUT, STD_REASSEMBLY, STD_UDP, Side, admin_set_path, apol,
     drain_icmp_frames, drain_icmp_one as drain, echo_packet, fragment_packet, icmp_in, input_plain,
     ip_meta, learned_of, make_full_side, open_udp, p_snap, router_ptb as ptb, std_datagrams, svc,
-    u_path, udp_dgram_sub, v4_addr, with_ipv4_options,
+    u_path, udp_dgram_sub, v4_addr, with_ipv4_options, test_entropy,
 };
 use super::*;
 use std::boxed::Box;
@@ -193,4 +193,145 @@ fn administrative_search_transitions_and_discovery_disable_policy() {
         admin_set_path(&mut a, h2 + 1, path, apol(true, None)).unwrap(); admin_set_path(&mut a, h2 + 1, path, apol(false, None)).unwrap();
         assert_eq!((outcome(icmp_in(&mut a, h2 + 2, &exact(&p2))), a.0.adjunct_due(h2 + 2)), (ProbeOutcome::Unmatched, true));
     }
+}
+
+//= https://www.rfc-editor.org/rfc/rfc8201#section-5.2
+//= type=test
+//= reason=Each IPv6 link keeps its own Path MTU information. PathService keys learned estimates by context, source, destination with its zone, routing DSCP, link, next hop and route generation, and a link-local destination carries an authoritative LinkId zone (context, slot, generation) with which Host::prepare selects and acquires the path on exactly that link before TCP construction. T18 carries this scoped tuple through Endpoint and Host factories, listeners (an exact address and zone beats the wildcard; wildcard children carry the arrival link), TIME-WAIT, digests, Fast Open and MSS caches, Host UDP flows and zone-constrained ICMP correlation; the native runtime resolves sin6_scope_id through its interface-index-to-live-link map over a bounded collection of configured ports, each with its own link, addresses and routes, and IPv6 Ethernet ports resolve next hops by bounded host Neighbor Discovery. Host tests (ntcp-host src/tests/scoped.rs) keep identical link-local pairs on two links as separate connections and UDP flows, and a PTB correlated with one link's submission lowers only that link's estimate; the native two-port test neighbor_discovery_ports_keep_path_mtu_per_link probes each connection up to its own link MTU (1500 and 1400), and a checksummed PTB quoting a packet definitely submitted on one port lowers only that port's estimate and packet sizes while the other port's estimate and both first-hop MTUs stay unchanged; the integration/rfc_host scoped two-link case (one native runtime owning two veth links of MTU 1500 and 1400 to one Linux peer namespace, identical link-local pairs, captured DAD and NS/NA, hashed TCP streams on both links) shows a checksummed, harness-injected PTB quoting a captured packet on link A lowering only A's learned PMTU and packet sizes while link B keeps 1400-octet packets and both first-hop MTUs stay unchanged, and later connections start at their own link's value.
+//# Ideally, a PMTU value should be associated with a specific path traversed by packets exchanged between the source and destination nodes. However, in most cases a node will not have enough information to completely and accurately identify such a path. Rather, a node must associate a PMTU value with some local representation of a path. It is left to the implementation to select the local representation of a path. For nodes with multiple interfaces, Path MTU information should be maintained for each IPv6 link.
+
+//= https://www.rfc-editor.org/rfc/rfc4821#section-10.3
+//= type=test
+//= reason=IP fragmentation is a packetization layer under unmodified applications here (Host UDP Fragment mode, Echo Replies (a reply to an IPv4 source-routed Echo Request takes the reversed, policy-authorized return route, registers no adjunct demand and is never sized by an adjunct-confirmed bound, while IPv6 Echo Replies use only owner-configured routes)), and it relies on Path MTU sharing plus an adjunct: fragments are cut to E, bounded by the shared PathService ordinary budget, which correlated PTBs about fragments and probes lower for every client; the Host-owned ICMP Echo adjunct (crates/stacks/ntcp-host/src/adjunct.rs) probes each path with fragmentation demand using unfragmented Echo Requests (DF on IPv4) carrying an unpredictable identifier, sequence and data nonce, sized by an RFC 4821 section 7.3 search between E (exclusive) and min(first-hop MTU, largest fragmented datagram). Only an exact, timely Echo Reply to a definitely submitted probe raises the path's confirmed lower bound and, under a learned ceiling below it, is offered to PathService::confirm_delivery (NotLarger on an unlearned path); silence and other errors lower only the search's upper bound, and a correlated PTB for a probe is an ordinary trusted decrease. Echo is used despite the preference for forward-only methods because every host implements the responder, the Host verifies its own nonce, and an exact reply proves forward delivery of the unfragmented request; a reply reassembled from fragments proves the same, so the return path limits the result only where the responder cannot deliver its reply at all (the search then stops lower, which is safe). Host tests cover the converging search, silence, forged, stale, mismatched and reassembled replies, a PTB for a probe and publication only under PathService rules; the integration/rfc_host fragment case raises IPv4 E only after a real Echo Reply and draws a real router PTB for a probe above 1280, and adjunct-silence shows that unanswered probes lower nothing.
+//# To support IP fragmentation as a Packetization Layer under an unmodified application, an implementation SHOULD rely on the Path MTU sharing described in Section 5.2 plus an adjunct protocol to probe the Path MTU. There are a number of protocols that might be used for the purpose, such as ICMP ECHO and ECHO REPLY, or "traceroute" style UDP datagrams that trigger ICMP messages. Use of ICMP ECHO and ECHO REPLY will probe both forward and return paths, so the sender will only be able to take advantage of the minimum of the two. Other methods that probe only the forward path are preferred if available.
+#[test]
+fn ipv6_link_local_adjunct_probes_replies_and_errors_are_isolated_per_link() {
+    use super::common::{UDP_OPTS, ip_datagram};
+
+    let cfg = config(4);
+    let (p, mut l) = managed_limits(&cfg, 2, 2, 2, 4, 1).unwrap();
+    l.datagrams = std_datagrams(1024, false, 4);
+    let (p, l) = managed_udp_limits(p, l, UdpLimits { flows: 4, ..STD_UDP }).unwrap();
+    let (p, l) = managed_icmp_output_limits(p, l, STD_ICMP_OUT).unwrap();
+    let mut host = Host::new(ContextId::new(460), p, l, cfg.connection.timebase, [6; 16]).unwrap();
+    host.set_entropy(test_entropy(0x31));
+    host.start_identifiers(Continuity::Fresh).unwrap();
+
+    let local: SocketAddr = "[fe80::1]:1000".parse().unwrap();
+    let remote: SocketAddr = "[fe80::2]:8080".parse().unwrap();
+    let v6_caps = ReceiveCapabilities { max_ip_packet: 65575, ipv4: Ipv4Receive::Disabled, ipv6: Ipv6Receive::BaseHeader, gro: false };
+    let ctxs = [0u64, 1].map(|i| {
+        let ctx = host.register_link(InterfaceKey(1 + i), 1500, v6_caps, Forwarding::Forwarder(ForwarderId(9 + i))).unwrap();
+        host.register_source(ScopedAddress::new(local.ip(), Some(ctx.link())).unwrap(), ctx.link()).unwrap();
+        host.add_route(path::Route {
+            destination: path::IpPrefix::new("fe80::".parse().unwrap(), 64).unwrap(),
+            source: None, dscp: None, link: ctx.link(),
+            next_hop: path::NextHop::Forwarder(ForwarderId(9 + i)), metric: 0,
+        }).unwrap();
+        ctx
+    });
+    let mut ep = Endpoint::new(cfg, [46; 32], 0, |_| true).unwrap();
+    host.attach(&mut ep).unwrap();
+    ep.enable_output_reservations_with_capacity(1).unwrap();
+
+    let flows = ctxs.map(|c| host.udp_open_scoped(&ep, local, Some(remote), Some(c.link()), UDP_OPTS).unwrap());
+    let paths = flows.map(|f| host.udp_path_limits(&ep, f, None).unwrap().path);
+    assert_ne!(paths[0], paths[1]);
+
+    // Fragmentation demand on both fe80:: links registers separate per-link adjunct entries.
+    let mut scratch = vec![0u8; 16384];
+    for f in flows {
+        let rep = host.udp_send_datagram(&ep, MDL, f, None, Some(FRAG), &[0x6b; 3000], &mut scratch, |_, _| BackendOutcome::Submitted).unwrap();
+        assert!(rep.fragments > 1);
+    }
+    assert_eq!(host.adjunct_paths(), 2);
+
+    // Switch to fixed identical entropy AFTER fragment ID leases are allocated so both links emit
+    // Echo probes with the exact same identifier, sequence, and nonce: isolation MUST come from
+    // LinkId zone matching.
+    host.set_entropy(Box::new(|out: &mut [u8]| {
+        out.fill(0x42);
+        Ok(())
+    }));
+
+    // Drain probes: BOTH links MUST emit unfragmented 1390-octet Echo Requests on their own link.
+    let mut probes = Vec::new();
+    let mut out_buf = vec![0u8; 8192];
+    while let Some(BackendOutcome::Submitted) = host.icmp_output(MDL + 1, &mut out_buf, |eg, b| {
+        probes.push((eg.link, b.to_vec()));
+        BackendOutcome::Submitted
+    }).unwrap() {}
+    assert_eq!(probes.len(), 2);
+    let idx0 = probes.iter().position(|(lk, _)| *lk == ctxs[0].link()).unwrap();
+    let idx1 = probes.iter().position(|(lk, _)| *lk == ctxs[1].link()).unwrap();
+    let (pkt0, pkt1) = (&probes[idx0].1, &probes[idx1].1);
+    let (p0, p1) = (probe(pkt0), probe(pkt1));
+    assert_eq!((p0.len, p1.len, p0.id, p1.id, p0.seq, p1.seq), (1390, 1390, p1.id, p1.id, p1.seq, p1.seq));
+
+    let eff_of = |h: &mut Host, e: &Endpoint, f| h.udp_datagram_limits(e, f, None, Some(FRAG)).unwrap().effective_size;
+
+    // Echo Reply for link 0 arriving on link 1 MUST NOT match link 0's probe; arriving on link 0
+    // MUST confirm only link 0 (while link 1 stays at 1280B).
+    let wrong_reply = host.input_icmp(&mut ep, ctxs[1], MDL + 2, &exact(&p0), None).unwrap();
+    // Wait: both probes have identical id/seq/nonce — link 1's probe matches link 1!
+    // To prove cross-link rejection cleanly, confirm link 1 first so link 1 has no active probe,
+    // then deliver link 0's reply on link 1 (must be Unmatched), then on link 0 (must Confirm).
+    assert_eq!(outcome(wrong_reply), ProbeOutcome::Confirmed { size: 1390, published: Some(path::DeliveryConfirmation::NotLarger) });
+    let (e0, e1) = (eff_of(&mut host, &ep, flows[0]), eff_of(&mut host, &ep, flows[1]));
+    assert_eq!((e0, e1), (1280, 1390));
+    assert_eq!(outcome(host.input_icmp(&mut ep, ctxs[1], MDL + 3, &exact(&p0), None).unwrap()), ProbeOutcome::Unmatched);
+    assert_eq!(eff_of(&mut host, &ep, flows[0]), 1280);
+    assert_eq!(
+        outcome(host.input_icmp(&mut ep, ctxs[0], MDL + 4, &exact(&p0), None).unwrap()),
+        ProbeOutcome::Confirmed { size: 1390, published: Some(path::DeliveryConfirmation::NotLarger) },
+    );
+    let (e0, e1) = (eff_of(&mut host, &ep, flows[0]), eff_of(&mut host, &ep, flows[1]));
+    assert_eq!((e0, e1), (1390, 1390));
+
+    // Drain the next probe on link 0 (1445B) and verify ICMPv6 PTB error isolation across links:
+    // a PTB quoting link 0's probe delivered on link 1 is discarded Uncorrelated, while delivered
+    // on link 0 lowers only link 0's path estimate.
+    let mut next_probes = Vec::new();
+    while let Some(BackendOutcome::Submitted) = host.icmp_output(MDL + 5, &mut out_buf, |eg, b| {
+        next_probes.push((eg.link, b.to_vec()));
+        BackendOutcome::Submitted
+    }).unwrap() {}
+    let next0 = next_probes.iter().find(|(lk, _)| *lk == ctxs[0].link()).unwrap().1.clone();
+    let next1 = next_probes.iter().find(|(lk, _)| *lk == ctxs[1].link()).unwrap().1.clone();
+    assert_eq!((probe(&next0).len, probe(&next1).len), (1445, 1445));
+    // Confirm link 1's probe so only link 0 has an active 1445B probe.
+    assert_eq!(
+        outcome(host.input_icmp(&mut ep, ctxs[1], MDL + 6, &exact(&probe(&next1)), None).unwrap()),
+        ProbeOutcome::Confirmed { size: 1445, published: Some(path::DeliveryConfirmation::NotLarger) },
+    );
+    let ll_ptb = |quoted: &[u8], mtu: u32| {
+        let outer = ip_meta("fe80::fe".parse().unwrap(), local.ip());
+        let q = &quoted[..quoted.len().min(1232)];
+        let mut msg = vec![0u8; 8 + q.len()];
+        (msg[0], msg[1]) = (2, 0);
+        msg[4..8].copy_from_slice(&mtu.to_be_bytes());
+        msg[8..].copy_from_slice(q);
+        let sum = ntcp_icmp::icmpv6_checksum(outer, &msg).unwrap();
+        msg[2..4].copy_from_slice(&sum.to_be_bytes());
+        ip_datagram(outer, 58, &msg)
+    };
+    let ptb0 = ll_ptb(&next0, 1320);
+    assert_eq!(
+        host.input_icmp(&mut ep, ctxs[1], MDL + 7, &ptb0, None).unwrap(),
+        IcmpDispatch::Completed(IcmpOutcome::Discarded(IcmpDiscard::Uncorrelated)),
+    );
+    assert_eq!(host.paths().path_snapshot(paths[0]).unwrap().learned_mtu(), None);
+    assert_eq!(
+        outcome(host.input_icmp(&mut ep, ctxs[0], MDL + 8, &ptb0, None).unwrap()),
+        ProbeOutcome::TooBig { size: 1445, mtu: Some(1320), published: Some(path::EstimateChange::Decreased) },
+    );
+    let learned = (
+        host.paths().path_snapshot(paths[0]).unwrap().learned_mtu(),
+        host.paths().path_snapshot(paths[1]).unwrap().learned_mtu(),
+    );
+    let eff = (eff_of(&mut host, &ep, flows[0]), eff_of(&mut host, &ep, flows[1]));
+    // Link 0's PTB lowers learned_mtu to 1320 and invalidates its prior 1390B confirmation (eff
+    // falls back to the 1280B floor until a reply confirms a size on the new negative_revision),
+    // while link 1 stays completely untouched (None, 1445).
+    assert_eq!((learned.0, learned.1, eff.0, eff.1), (Some(1320), None, 1280, 1445));
 }

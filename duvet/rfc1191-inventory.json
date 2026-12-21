@@ -1,7 +1,8 @@
 {
   "rfc": 1191,
   "document_status": "Standards Track",
-  "scope": "IPv4 enabled unicast TCP core/codec PMTUD; disabled/example gaps separately identified",
+  "scope": "Full operative document: Path MTU Discovery for IPv4 (Sections 1-8) across ntcp core, ntcp-ip-common, ntcp-ip, ntcp-icmp, ntcp-path, ntcp-host, ntcp-path-control, ntcp-socket, and ntcp-native",
+  "scope_kind": "full-operative",
   "text_sha256": "3de7c2cb99832c6d1929f9f918172865831848f77e8ab585488125581afa6b68",
   "paragraphs": [
     {
@@ -83,7 +84,7 @@
       "reason": "Enabled core applies validated initial PTB decreases and repacketizes to the new budget; feedback below previously proven delivery is deliberately deferred until the quoted head times out. Immediate and deferred cases are separate from upward probing.",
       "target": "https://www.rfc-editor.org/rfc/rfc1191#section-2",
       "evidence": [
-        "crates/stacks/ntcp/src/pmtud.rs::    pub fn feedback(",
+        "crates/stacks/ntcp/src/pmtud.rs::    fn report(",
         "crates/stacks/ntcp/src/pmtud_tests.rs::fn pmtud_quote_security_zero_plateaus_and_progress_deferred_candidate()"
       ]
     },
@@ -112,7 +113,7 @@
       "reason": "Enabled IPv4 PMTUD retains DF in the codec and reacts to validated lower-MTU feedback; zero-MTU and family-floor tests exercise decrease and bounded repair. This is not a claim about arbitrary external embeddings.",
       "target": "https://www.rfc-editor.org/rfc/rfc1191#section-2",
       "evidence": [
-        "crates/stacks/ntcp/src/pmtud.rs::    pub fn feedback(",
+        "crates/stacks/ntcp/src/pmtud.rs::    fn report(",
         "crates/stacks/ntcp/src/pmtud_tests.rs::fn pmtud_quote_security_zero_plateaus_and_progress_deferred_candidate()"
       ]
     },
@@ -140,7 +141,7 @@
       "reason": "Enabled core applies validated initial PTB decreases and repacketizes to the new budget; feedback below previously proven delivery is deliberately deferred until the quoted head times out. Immediate and deferred cases are separate from upward probing.",
       "target": "https://www.rfc-editor.org/rfc/rfc1191#section-2",
       "evidence": [
-        "crates/stacks/ntcp/src/pmtud.rs::    pub fn feedback(",
+        "crates/stacks/ntcp/src/pmtud.rs::    fn report(",
         "crates/stacks/ntcp/src/pmtud_tests.rs::fn pmtud_quote_security_zero_plateaus_and_progress_deferred_candidate()"
       ]
     },
@@ -174,11 +175,11 @@
       "quote": "When a host receives a Datagram Too Big message, it MUST reduce its estimate of the PMTU for the relevant path, based on the value of the Next-Hop MTU field in the message (see section 4). We do not specify the precise behavior of a host in this circumstance, since different applications may have different requirements, and since different implementation architectures may favor different strategies.",
       "status": "covered",
       "reason": "Enabled IPv4 PMTUD: exact sent evidence and legal floor; only a candidate below the current estimate reduces it, and repeated/nondecreasing accepted reports are drop notifications that neither raise the estimate nor rearm the hold. Security-selected deferred updates are tested separately from immediate initial discovery.",
+      "target": "https://www.rfc-editor.org/rfc/rfc1191#section-3",
       "evidence": [
-        "crates/stacks/ntcp/src/pmtud.rs::    pub fn feedback(",
+        "crates/stacks/ntcp/src/pmtud.rs::    fn report(",
         "crates/stacks/ntcp/src/pmtud_tests.rs::fn pmtud_quote_security_zero_plateaus_and_progress_deferred_candidate()"
-      ],
-      "target": "https://www.rfc-editor.org/rfc/rfc1191#section-3"
+      ]
     },
     {
       "id": "1191-012",
@@ -186,11 +187,11 @@
       "quote": "We do require that after receiving a Datagram Too Big message, a host MUST attempt to avoid eliciting more such messages in the near future. The host may either reduce the size of the datagrams it is sending along the path, or cease setting the Don't Fragment bit in the headers of those datagrams. Clearly, the former strategy may continue to elicit Datagram Too Big messages for a while, but since each of these messages (and the dropped datagrams they respond to) consume Internet resources, the host MUST force the PMTU Discovery process to converge.",
       "status": "covered",
       "reason": "Enabled IPv4 PMTUD: exact sent evidence and legal floor; only a candidate below the current estimate reduces it, and repeated/nondecreasing accepted reports are drop notifications that neither raise the estimate nor rearm the hold. Security-selected deferred updates are tested separately from immediate initial discovery.",
+      "target": "https://www.rfc-editor.org/rfc/rfc1191#section-3",
       "evidence": [
-        "crates/stacks/ntcp/src/pmtud.rs::    pub fn feedback(",
+        "crates/stacks/ntcp/src/pmtud.rs::    fn report(",
         "crates/stacks/ntcp/src/pmtud_tests.rs::fn pmtud_quote_security_zero_plateaus_and_progress_deferred_candidate()"
-      ],
-      "target": "https://www.rfc-editor.org/rfc/rfc1191#section-3"
+      ]
     },
     {
       "id": "1191-013",
@@ -208,7 +209,7 @@
       "reason": "Enabled core applies validated initial PTB decreases and repacketizes to the new budget; feedback below previously proven delivery is deliberately deferred until the quoted head times out. Immediate and deferred cases are separate from upward probing.",
       "target": "https://www.rfc-editor.org/rfc/rfc1191#section-3",
       "evidence": [
-        "crates/stacks/ntcp/src/pmtud.rs::    pub fn feedback(",
+        "crates/stacks/ntcp/src/pmtud.rs::    fn report(",
         "crates/stacks/ntcp/src/pmtud_tests.rs::fn pmtud_quote_security_zero_plateaus_and_progress_deferred_candidate()"
       ]
     },
@@ -230,7 +231,7 @@
       "reason": "Accepted PTB inhibits upward probing for 600 seconds, including after ACK progress and local link growth. The core test checks the deadline and subsequent real probe for both IP families.",
       "target": "https://www.rfc-editor.org/rfc/rfc1191#section-3",
       "evidence": [
-        "crates/stacks/ntcp/src/pmtud.rs::    pub fn feedback(",
+        "crates/stacks/ntcp/src/pmtud.rs::    fn report(",
         "crates/stacks/ntcp/src/pmtud_tests.rs::fn pmtud_real_probe_ack_restore_failed_encode_and_periodic_retry()"
       ]
     },
@@ -252,7 +253,7 @@
       "reason": "Exact PTB half of the two-timer recommendation in parent 1191-013: accepted PTB holds upward probing for the recommended 600 seconds. The separate 2-minute post-success half is unselected, not covered by this evidence.",
       "target": "https://www.rfc-editor.org/rfc/rfc1191#section-3",
       "evidence": [
-        "crates/stacks/ntcp/src/pmtud.rs::    pub fn feedback(",
+        "crates/stacks/ntcp/src/pmtud.rs::    fn report(",
         "crates/stacks/ntcp/src/pmtud_tests.rs::fn pmtud_real_probe_ack_restore_failed_encode_and_periodic_retry()"
       ]
     },
@@ -281,7 +282,7 @@
       "reason": "IPv4 zero Next-Hop MTU selects the next lower plateau using exact sent length and legacy header correction. Connection, direct-state and native socket tests cover zero-MTU processing; the following section5 cross-reference is context, not a missing feature.",
       "target": "https://www.rfc-editor.org/rfc/rfc1191#section-3",
       "evidence": [
-        "crates/stacks/ntcp/src/pmtud.rs::    pub fn feedback(",
+        "crates/stacks/ntcp/src/pmtud.rs::    fn report(",
         "crates/stacks/ntcp/src/pmtud_tests.rs::fn pmtud_quote_security_zero_plateaus_and_progress_deferred_candidate()"
       ]
     },
@@ -297,12 +298,12 @@
       "section": "3",
       "quote": "A host MUST never reduce its estimate of the Path MTU below 68 octets.",
       "status": "covered",
-      "reason": "Enabled IPv4 PMTUD: exact sent evidence and legal floor; only a candidate below the current estimate reduces it, and repeated/nondecreasing accepted reports are drop notifications that neither raise the estimate nor rearm the hold. Security-selected deferred updates are tested separately from immediate initial discovery.",
+      "reason": "Enabled IPv4 PMTUD: exact sent evidence and legal 68-octet floor (non-zero sub-68 Next-Hop MTUs clamp to 68 in Pmtud::report and Host::report_mtu, verified by ipv4_sub_68_nonzero_next_hop_mtu_clamps_to_68_and_repairs and ipv4_sub_68_nonzero_ptb_clamps_to_68_and_makes_progress); only a candidate below the current estimate reduces it, and repeated/nondecreasing accepted reports are drop notifications that neither raise the estimate nor rearm the hold. Security-selected deferred updates are tested separately from immediate initial discovery.",
+      "target": "https://www.rfc-editor.org/rfc/rfc1191#section-3",
       "evidence": [
-        "crates/stacks/ntcp/src/pmtud.rs::    pub fn feedback(",
+        "crates/stacks/ntcp/src/pmtud.rs::    fn report(",
         "crates/stacks/ntcp/src/pmtud_tests.rs::fn pmtud_quote_security_zero_plateaus_and_progress_deferred_candidate()"
-      ],
-      "target": "https://www.rfc-editor.org/rfc/rfc1191#section-3"
+      ]
     },
     {
       "id": "1191-017",
@@ -310,11 +311,11 @@
       "quote": "A host MUST not increase its estimate of the Path MTU in response to the contents of a Datagram Too Big message. A message purporting to announce an increase in the Path MTU might be a stale datagram that has been floating around in the Internet, a false packet injected as part of a denial-of-service attack, or the result of having multiple paths to the destination.",
       "status": "covered",
       "reason": "Enabled IPv4 PMTUD: exact sent evidence and legal floor; only a candidate below the current estimate reduces it, and repeated/nondecreasing accepted reports are drop notifications that neither raise the estimate nor rearm the hold. Security-selected deferred updates are tested separately from immediate initial discovery.",
+      "target": "https://www.rfc-editor.org/rfc/rfc1191#section-3",
       "evidence": [
-        "crates/stacks/ntcp/src/pmtud.rs::    pub fn feedback(",
+        "crates/stacks/ntcp/src/pmtud.rs::    fn report(",
         "crates/stacks/ntcp/src/pmtud_tests.rs::fn pmtud_quote_security_zero_plateaus_and_progress_deferred_candidate()"
-      ],
-      "target": "https://www.rfc-editor.org/rfc/rfc1191#section-3"
+      ]
     },
     {
       "id": "1191-018",
@@ -322,11 +323,11 @@
       "quote": "A host doing PMTU Discovery must obey the rule that it not send IP datagrams larger than 576 octets unless it has permission from the receiver. For TCP connections, this means that a host must not send datagrams larger than 40 octets plus the Maximum Segment Size (MSS) sent by its peer.",
       "status": "covered",
       "reason": "Peer MSS is stored separately from receive capability; missing IPv4 MSS defaults536 and emitted packets remain <=576 even with local MTU9000.",
+      "target": "https://www.rfc-editor.org/rfc/rfc1191#section-3.1",
       "evidence": [
         "crates/stacks/ntcp/src/connection.rs::    fn path_bound(",
         "crates/stacks/ntcp/src/pmtud_tests.rs::fn pmtud_missing_peer_mss_and_small_allocation_remain_independent()"
-      ],
-      "target": "https://www.rfc-editor.org/rfc/rfc1191#section-3.1"
+      ]
     },
     {
       "id": "1191-019",
@@ -334,11 +335,11 @@
       "quote": "Note: The TCP MSS is defined to be the relevant IP datagram size minus 40 [9]. The default of 576 octets for the maximum IP datagram size yields a default of 536 octets for the TCP MSS.",
       "status": "covered",
       "reason": "Peer MSS is stored separately from receive capability; missing IPv4 MSS defaults536 and emitted packets remain <=576 even with local MTU9000.",
+      "target": "https://www.rfc-editor.org/rfc/rfc1191#section-3.1",
       "evidence": [
         "crates/stacks/ntcp/src/connection.rs::    fn path_bound(",
         "crates/stacks/ntcp/src/pmtud_tests.rs::fn pmtud_missing_peer_mss_and_small_allocation_remain_independent()"
-      ],
-      "target": "https://www.rfc-editor.org/rfc/rfc1191#section-3.1"
+      ]
     },
     {
       "id": "1191-020",
@@ -504,23 +505,23 @@
       "quote": "Any search strategy must have some \"memory\" of previous estimates in order to chose the next one. One approach is to use the currently-cached estimate of the Path MTU, but in fact there is better information available in the Datagram Too Big message itself. All ICMP Destination Unreachable messages, including this one, contain the IP header of the original datagram, which contains the Total Length of the datagram that was too big to be forwarded without fragmentation. Since this Total Length may be less than the current PMTU estimate, but is nonetheless larger than the actual PMTU, it may be a good input to the method for choosing the next PMTU estimate.",
       "status": "covered",
       "reason": "Zero next-hop MTU uses quoted total length, legacy IHL correction and next lower plateau; exact packet evidence bounds the input and floor68 is retained.",
+      "target": "https://www.rfc-editor.org/rfc/rfc1191#section-5",
       "evidence": [
-        "crates/stacks/ntcp/src/pmtud.rs::    pub fn feedback(",
+        "crates/stacks/ntcp/src/pmtud.rs::    fn report(",
         "crates/stacks/ntcp/src/pmtud.rs::    fn pmtud_exact_evidence_eviction_legacy_header_correction_and_floor()"
-      ],
-      "target": "https://www.rfc-editor.org/rfc/rfc1191#section-5"
+      ]
     },
     {
       "id": "1191-040",
       "section": "5",
       "quote": "Note: routers based on implementations derived from 4.2BSD Unix send an incorrect value for the Total Length of the original IP datagram. The value sent by these routers is the sum of the original Total Length and the original Header Length (expressed in octets). Since it is impossible for the host receiving such a Datagram Too Big message to know if it sent by one of these routers, the host must be conservative and assume that it is. If the Total Length field returned is not less than the current PMTU estimate, it must be reduced by 4 times the value of the returned Header Length field.",
       "status": "covered",
-      "reason": "Zero next-hop MTU uses quoted total length, legacy IHL correction and next lower plateau; exact packet evidence bounds the input and floor68 is retained.",
+      "reason": "Zero next-hop MTU uses quoted total length, legacy 4.2BSD IHL correction (Endpoint::quoted_segment_with_candidate -> Connection::quoted_segment_for_packet_with_candidate reduces both ip_packet_len and segment.end on original, retried, and ring-evicted quotes when ip_packet_len >= reference while preserving exact-match compliant upward PLPMTUD probe attribution), and next lower plateau; exact packet evidence bounds the input and the 68-octet floor is retained.",
+      "target": "https://www.rfc-editor.org/rfc/rfc1191#section-5",
       "evidence": [
-        "crates/stacks/ntcp/src/pmtud.rs::    pub fn feedback(",
+        "crates/stacks/ntcp/src/pmtud.rs::    fn report(",
         "crates/stacks/ntcp/src/pmtud.rs::    fn pmtud_exact_evidence_eviction_legacy_header_correction_and_floor()"
-      ],
-      "target": "https://www.rfc-editor.org/rfc/rfc1191#section-5"
+      ]
     },
     {
       "id": "1191-041",
@@ -528,11 +529,11 @@
       "quote": "The strategy we recommend, then, is to use as the next PMTU estimate the greatest plateau value that is less than the returned Total Length field (corrected, if necessary, according to the Note above).",
       "status": "covered",
       "reason": "Zero next-hop MTU uses quoted total length, legacy IHL correction and next lower plateau; exact packet evidence bounds the input and floor68 is retained.",
+      "target": "https://www.rfc-editor.org/rfc/rfc1191#section-5",
       "evidence": [
-        "crates/stacks/ntcp/src/pmtud.rs::    pub fn feedback(",
+        "crates/stacks/ntcp/src/pmtud.rs::    fn report(",
         "crates/stacks/ntcp/src/pmtud.rs::    fn pmtud_exact_evidence_eviction_legacy_header_correction_and_floor()"
-      ],
-      "target": "https://www.rfc-editor.org/rfc/rfc1191#section-5"
+      ]
     },
     {
       "id": "1191-042",
@@ -654,39 +655,39 @@
     },
     {
       "id": "1191-056",
-      "evidence": [
-        "crates/stacks/ntcp-host/src/lib.rs::    fn prepare(",
-        "crates/stacks/ntcp-host/src/tests.rs::fn first_packet_uses_network_or_default_first_hop_without_mutating_forwarding_routes("
-      ],
       "section": "6.2",
       "quote": "When the first packet is sent to a host for which no per-host route exists, a route is chosen either from the set of per-network routes, or from the set of default routes. The PMTU fields in these route entries should be initialized to be the MTU of the associated first-hop data link, and must never be changed by the PMTU Discovery process. (PMTU Discovery only creates or changes entries for per-host routes). Until a Datagram Too Big message is received, the PMTU associated with the initially-chosen route is presumed to be accurate.",
       "status": "covered",
       "reason": "Managed factories acquire per-host records from configured network/default routes before TCP construction, initializing unlearned budgets from the physical first hop. Trusted decreases change only per-host learned estimates, preserving forwarding routes and independent first-hop facts. Dual-family two-Endpoint tests exercise both route selections, first SYN/hidden child and later decreases without forwarding-route mutation. Generic ICMP publication remains the separate 1191-057 obligation.",
-      "target": "https://www.rfc-editor.org/rfc/rfc1191#section-6.2"
+      "target": "https://www.rfc-editor.org/rfc/rfc1191#section-6.2",
+      "evidence": [
+        "crates/stacks/ntcp-host/src/lib.rs::    fn prepare(",
+        "crates/stacks/ntcp-host/src/tests.rs::fn first_packet_uses_network_or_default_first_hop_without_mutating_forwarding_routes("
+      ]
     },
     {
       "id": "1191-057",
-      "evidence": [
-        "crates/stacks/ntcp-host/src/lib.rs::    fn publish_results(",
-        "crates/stacks/ntcp-host/src/tests/fanout.rs::fn applied_deferred_report_publishes_exactly_once_and_stale_results_never("
-      ],
       "section": "6.2",
       "quote": "When a Datagram Too Big message is received, the ICMP layer determines a new estimate for the Path MTU (either from a non-zero Next-Hop MTU value in the packet, or using the method described in section 5). If a per-host route for this path does not exist, then one is created (almost as if a per-host ICMP Redirect is being processed; the new route uses the same first-hop router as the current route). If the PMTU estimate associated with the per-host route is higher than the new estimate, then the value in the routing entry is changed.",
       "status": "covered",
       "reason": "PathService keeps per-host learned estimates keyed by the path, created on first use with the current route's first hop, and never changes forwarding routes. Host ICMP dispatch derives the estimate from a nonzero Next-Hop MTU or the RFC1191 section 5 plateau below the quoted length, corrected against the Host's shared path estimate, RFC 1191 section 5's current PMTU estimate, never the connection's estimate, requires a correlated quote (for a TCP connection, its four-tuple and an in-window quoted sequence, RFC 5927 section 4.1 as Linux checks it, about the connection's current path; otherwise committed submission evidence of a stateless reply or datagram) and lowers the per-host record only when lower. A correlated TCP report about the connection's current path at or above its proven delivery lowers the record at once (the larger of the Host and TCP estimates) and otherwise restarts its hold. One below proven delivery is deferred whatever the connection's loss-inferred estimate and changes nothing shared (no decrease, hold restart or notification) until the connection applies exactly that report at the quoted data's timeout; Host::service_changes then publishes the larger of the Host estimate and the report's own policy-derived size, so a loss-inferred value never leaks. Cumulative progress past the quoted data refutes it, and released owners, rebound paths and subsumed results publish nothing. Stale or evicted path incarnations are never resurrected or changed. Dual-family Host tests (including legacy IPv4 reports without a Next-Hop MTU, compared with and without prior black-hole loss inference: identical derived size, deferral and publication) and real router PTBs in the isolated namespace gate verify it.",
-      "target": "https://www.rfc-editor.org/rfc/rfc1191#section-6.2"
+      "target": "https://www.rfc-editor.org/rfc/rfc1191#section-6.2",
+      "evidence": [
+        "crates/stacks/ntcp-host/src/lib.rs::    fn publish_results(",
+        "crates/stacks/ntcp-host/src/tests/fanout.rs::fn applied_deferred_report_publishes_exactly_once_and_stale_results_never("
+      ]
     },
     {
       "id": "1191-058",
-      "evidence": [
-        "crates/stacks/ntcp-host/src/lib.rs::    pub fn service_changes(",
-        "crates/stacks/ntcp-host/src/tests/fanout.rs::fn quoted_flow_decrease_reaches_every_subscriber_and_isolated_paths_stay_unchanged("
-      ],
       "section": "6.2",
       "quote": "The packetization layers must be notified about decreases in the PMTU. Any packetization layer instance (for example, a TCP connection) that is actively using the path must be notified if the PMTU estimate is decreased.",
       "status": "covered",
       "reason": "PathService marks every client of a path dirty on each trusted decrease and on link MTU, route, source, link or plateau changes. Host::service_changes, run on every native service_egress and MTU-refresh pass and every tun_echo transmit pass, brings each dirty TCP binding (reserved owners included, budget only, no repair) and each Host UDP flow (a coalesced per-flow change slot carrying MMS_S and the payload limit) to the newest snapshot and acknowledges exactly that version; a failing client stays dirty without stopping the others, and stateless leases and every physical submission revalidate against the current version. Dual-family Host tests (two TCP flows plus a UDP flow, held scalar, zero-copy and partial software GSO reservations, a randomized multi-client model), native reservation-race tests and the isolated namespace shared-fanout case, in which a real router PTB quotes only TCP flow A, verify it.",
-      "target": "https://www.rfc-editor.org/rfc/rfc1191#section-6.2"
+      "target": "https://www.rfc-editor.org/rfc/rfc1191#section-6.2",
+      "evidence": [
+        "crates/stacks/ntcp-host/src/lib.rs::    pub fn service_changes(",
+        "crates/stacks/ntcp-host/src/tests/fanout.rs::fn quoted_flow_decrease_reaches_every_subscriber_and_isolated_paths_stay_unchanged("
+      ]
     },
     {
       "id": "1191-059",
@@ -739,7 +740,7 @@
       "section": "6.2",
       "quote": "It is important to understand that the notification of the packetization layer instances using the path about the change in the PMTU is distinct from the notification of a specific instance that a packet has been dropped. The latter should be done as soon as practical (i.e., asynchronously from the point of view of the packetization layer instance), while the former may be delayed until a packetization layer instance wants to create a packet. Retransmission should be done for only for those packets that are known to be dropped, as indicated by a Datagram Too Big message.",
       "status": "covered",
-      "reason": "Drop notification is distinct from path-change notification: Host::input_icmp correlates a validated PTB with committed submission evidence and hands it to the quoting connection at once (a report for an owner whose output is reserved is deferred with its normalized evidence and replayed when the reservation ends, without the possibly evicted ledger record), while the PMTU change reaches other users of the path only through Host::service_changes before their next output. Only bytes a PTB names are retransmitted: repair work is the quoted span's intersection with outstanding, unSACKed, never-retransmitted bytes, reclipped at selection, including non-head, partially acknowledged, wrapped and SACK-split ranges, and a PTB-caused MSS decrease no longer schedules a head retry. Dual-family Host tests repair exactly the quoted range of the quoted connection while an unquoted connection on the same path only adopts the budget and never retransmits; the isolated namespace tcp-staged case shows from captured packets that the first PTB-driven retransmission lies inside the quoted non-head range milliseconds after the real router PTB, while the head is unacknowledged.",
+      "reason": "Drop notification is distinct from path-change notification: Host::input_icmp correlates a validated PTB with committed submission evidence and hands it to the quoting connection at once (a report for an owner whose output is reserved is deferred with its normalized evidence and replayed when the reservation ends, without the possibly evicted ledger record), while the PMTU change reaches other users of the path only through Host::service_changes before their next output. Only bytes a PTB names are retransmitted: repair work is the quoted span's intersection with outstanding, unSACKed, never-retransmitted bytes, reclipped at selection, including non-head, partially acknowledged, wrapped and SACK-split ranges, and a PTB-caused MSS decrease no longer schedules a head retry. Dual-family Host tests repair exactly the quoted range of the quoted connection while an unquoted connection on the same path only adopts the budget and never retransmits; the isolated namespace tcp-staged case shows from captured packets that the first PTB-driven retransmission lies inside the quoted non-head range milliseconds after the real router PTB, while the head is unacknowledged. For 4.2BSD zero-Next-Hop-MTU quotes, Endpoint::quoted_segment_with_candidate -> Connection::quoted_segment_for_packet_with_candidate reduces both ip_packet_len and segment.end on retried and ring-evicted quotes while preserving exact-match upward PLPMTUD probe attribution.",
       "target": "https://www.rfc-editor.org/rfc/rfc1191#section-6.2",
       "evidence": [
         "crates/stacks/ntcp/src/connection_ptb.rs::    pub(super) fn note_ptb_drop(",
@@ -826,15 +827,15 @@
     },
     {
       "id": "1191-074",
-      "evidence": [
-        "crates/stacks/ntcp-path/src/service/cache.rs::    pub(super) fn commit_revision(",
-        "crates/stacks/ntcp-path/tests/lifecycle.rs::fn every_route_mutation_reconsiders_pinned_paths_including_live_shadowed_routes("
-      ],
       "section": "6.3",
       "quote": "PMTU estimates may disappear from the routing table if the per-host routes are removed; this can happen in response to an ICMP Redirect message, or because certain routing-table daemons delete old routes after several minutes. Also, on a multi-homed host a topology change may result in the use of a different source interface. When this happens, if the packetization layer is not notified then it may continue to use a cached PMTU value that is now too small. One solution is to notify the packetization layer of a possible PMTU change whenever a Redirect message causes a route change, and whenever a route is simply deleted from the routing table.",
       "status": "covered",
       "reason": "T7 PathService invalidates bound paths on route/source/link changes, including shadowing routes, route removal and a source address or egress link that moves to or leaves another interface (ntcp-path tests/lifecycle.rs every_route_mutation_reconsiders_pinned_paths_including_live_shadowed_routes, source_ownership_and_link_deletion_only_revoke_lost_authority, egress_link_removal_and_recreation_never_reuses_a_bound_path). T8 Host rebinds actual native/TUN TCP owners, and T10 Host::service_changes notifies every TCP binding and Host UDP flow of the replacement on the next service pass (a failed rebind stays dirty with bounded backpressure, then converges once the bad route is deleted: failed_client_stays_dirty_while_others_are_served) while the submission barrier refuses held packets the current path no longer carries (dual-family Host and native reservation-race tests). T9 correlation never lets a stale or invalidated path incarnation change an estimate. T18 receives IPv4 and ICMPv6 Redirects, validated against the destination's current first hop, the arrival link and the quoted traffic (the live connection its addresses and ports name, for an IPv4 Redirect only with the quoted sequence in that connection's send window as Linux checks it, or an exact committed submission of a stateless reply or datagram), as bounded overrides beneath the selected administrative route (PathService::redirect); installing or replacing one and each event that ends one (route replacement or removal, link removal, neighbor unreachability, loss of the IPv6 Router flag, eviction) invalidates the affected paths, and Host::service_changes then notifies their TCP and UDP clients (ntcp-path tests/redirect.rs, ntcp-host src/tests/redirect.rs). Namespace evidence (T19, integration/rfc_host redirect cases, IPv4 and IPv6): after a Linux router R1's route to the destination moves to R2 on the shared link, R1's kernel answers the native runtime's next captured submission with a Redirect (its OutRedirects or Icmp6OutRedirects counter rising by the Redirects captured) naming R2 and quoting that submission; the native runtime accepts it, both established TCP flows and a later connection then leave with R2's Ethernet address, ntcp-pathctl shows the replacement path identity, next hop and client membership, a destination outside the Redirect keeps R1, and every stream completes with exact hashes.",
-      "target": "https://www.rfc-editor.org/rfc/rfc1191#section-6.3"
+      "target": "https://www.rfc-editor.org/rfc/rfc1191#section-6.3",
+      "evidence": [
+        "crates/stacks/ntcp-path/src/service/cache.rs::    pub(super) fn commit_revision(",
+        "crates/stacks/ntcp-path/tests/lifecycle.rs::fn every_route_mutation_reconsiders_pinned_paths_including_live_shadowed_routes("
+      ]
     },
     {
       "id": "1191-075",
@@ -848,7 +849,7 @@
       "section": "6.4",
       "quote": "The TCP layer must track the PMTU for the destination of a connection; it should not send datagrams that would be larger than this. A simple implementation could ask the IP layer for this value (using the GET_MAXSIZES interface described in [1]) each time it created a new segment, but this could be inefficient. Moreover, TCP implementations that follow the \"slow-start\" congestion-avoidance algorithm [4] typically calculate and cache several other values derived from the PMTU. It may be simpler to receive asynchronous notification when the PMTU changes, so that these variables may be updated.",
       "status": "covered",
-      "reason": "Connection caches PMTU-derived MSS and bounds packetization by it; family-floor wire tests assert repaired packets within the updated PMTU. GET_MAXSIZES polling is an example, not a required API. Probe behavior is the selected RFC4821 extension.",
+      "reason": "Connection caches PMTU-derived MSS and bounds packetization by it; Endpoint::validate_transmit_submission_inner and Host::frame_fits enforce path_payload_limit() and ip_packet_budget() on held scalar reservations and reserved probes, and Endpoint::stateless_tcp_budget honors managed PathSnapshot::ip_packet_budget() for stateless replies. Family-floor and managed-Host admin tests assert repaired and stateless packets within the updated PMTU. GET_MAXSIZES polling is an example, not a required API. Probe behavior is the selected RFC4821 extension.",
       "target": "https://www.rfc-editor.org/rfc/rfc1191#section-6.4",
       "evidence": [
         "crates/stacks/ntcp/src/connection.rs::    fn refresh_path_mss(",
@@ -861,11 +862,11 @@
       "quote": "A TCP implementation must also store the MSS value received from its peer (which defaults to 536), and not send any segment larger than this MSS, regardless of the PMTU. In 4.xBSD-derived implementations, this requires adding an additional field to the TCP state record.",
       "status": "covered",
       "reason": "Peer MSS is stored separately from receive capability; missing IPv4 MSS defaults536 and emitted packets remain <=576 even with local MTU9000.",
+      "target": "https://www.rfc-editor.org/rfc/rfc1191#section-6.4",
       "evidence": [
         "crates/stacks/ntcp/src/connection.rs::    fn path_bound(",
         "crates/stacks/ntcp/src/pmtud_tests.rs::fn pmtud_missing_peer_mss_and_small_allocation_remain_independent()"
-      ],
-      "target": "https://www.rfc-editor.org/rfc/rfc1191#section-6.4"
+      ]
     },
     {
       "id": "1191-078",
@@ -904,11 +905,11 @@
       "quote": "This means that the TCP layer must be able to recognize when a Datagram Too Big notification actually decreases the PMTU that it has already used to send a datagram on the given connection, and should ignore any other notifications.",
       "status": "covered",
       "reason": "Only a report that decreases the connection's estimate reaches packetization refresh; a nondecreasing report changes no estimate or segment size (it is only a drop notification of the quoted bytes), and stale and impossible exact-size quotes are rejected.",
+      "target": "https://www.rfc-editor.org/rfc/rfc1191#section-6.4",
       "evidence": [
-        "crates/stacks/ntcp/src/pmtud.rs::    pub fn feedback(",
+        "crates/stacks/ntcp/src/pmtud.rs::    fn report(",
         "crates/stacks/ntcp/src/pmtud_tests.rs::fn pmtud_quote_security_zero_plateaus_and_progress_deferred_candidate()"
-      ],
-      "target": "https://www.rfc-editor.org/rfc/rfc1191#section-6.4"
+      ]
     },
     {
       "id": "1191-082",
@@ -936,11 +937,11 @@
       "quote": "PMTU Discovery does not affect the value sent in the TCP MSS option, because that value is used by the other end of the connection, which may be using an unrelated PMTU value.",
       "status": "covered",
       "reason": "Dynamic send path MSS never mutates the receive offer (Host-derived when managed, configured when raw); family-floor wire test asserts unchanged receive capability.",
+      "target": "https://www.rfc-editor.org/rfc/rfc1191#section-6.4",
       "evidence": [
         "crates/stacks/ntcp/src/connection.rs::    fn refresh_path_mss(",
         "crates/stacks/ntcp/src/pmtud_tests.rs::fn pmtud_wire_family_floors_options_wrap_and_receive_offer()"
-      ],
-      "target": "https://www.rfc-editor.org/rfc/rfc1191#section-6.4"
+      ]
     },
     {
       "id": "1191-085",
@@ -1155,10 +1156,10 @@
       "section": "8",
       "quote": "In the first attack, the false message indicates a PMTU much smaller than reality. This should not entirely stop data flow, since the victim host should never set its PMTU estimate below the absolute minimum, but at 8 octets of IP data per datagram, progress could be slow.",
       "status": "covered",
-      "reason": "The IPv4 estimate retains the legal 68-byte floor; the core wire test demonstrates bounded payload repair at that floor. This repeats the floor invariant, not a guarantee against an on-path ICMP blocker.",
+      "reason": "The IPv4 estimate retains the legal 68-byte floor: Pmtud::report and Host::report_mtu clamp non-zero sub-68 Next-Hop MTUs (1..=67) to 68, and core plus managed-Host wire tests demonstrate bounded payload repair and forward progress at that floor. This repeats the floor invariant, not a guarantee against an on-path ICMP blocker.",
       "target": "https://www.rfc-editor.org/rfc/rfc1191#section-8",
       "evidence": [
-        "crates/stacks/ntcp/src/pmtud.rs::    pub fn feedback(",
+        "crates/stacks/ntcp/src/pmtud.rs::    fn report(",
         "crates/stacks/ntcp/src/pmtud_tests.rs::fn pmtud_wire_family_floors_options_wrap_and_receive_offer()"
       ]
     },
@@ -1170,7 +1171,7 @@
       "reason": "IPv4 feedback rejects candidates no smaller than the quoted packet and impossible ones, and an accepted nondecreasing report is only a drop notification; exact-quote tests show none of these raise the estimate. The hypothetical attack narrative is not a separate router round-trip or on-path-blocker obligation.",
       "target": "https://www.rfc-editor.org/rfc/rfc1191#section-8",
       "evidence": [
-        "crates/stacks/ntcp/src/pmtud.rs::    pub fn feedback(",
+        "crates/stacks/ntcp/src/pmtud.rs::    fn report(",
         "crates/stacks/ntcp/src/pmtud_tests.rs::fn pmtud_quote_security_zero_plateaus_and_progress_deferred_candidate()"
       ]
     },

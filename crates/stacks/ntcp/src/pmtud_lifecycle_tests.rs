@@ -152,7 +152,10 @@ fn pmtud_lifecycle_multi_increase_keeps_verification_baseline_and_loss_evidence(
         p.ack(seq, 2000, 1000, 1000);
         let end = seq.wrapping_add(1340);
         p.start_probe(seq, 1340, 3000, 1380); p.sent(seq, end, 1380, 20, false); p.ack(end, 2100, 1000, 1000); seq = end;
-        if prior_loss { assert_eq!((p.info.current_mtu, p.info.search_low, p.info.search_high), (1024, 1024, 1379)); continue; }
+        if prior_loss {
+            assert_eq!((p.info.current_mtu, p.info.search_low, p.info.search_high, p.take_probe_success()), (1024, 1024, 1239, None));
+            continue;
+        }
         assert_eq!(p.info.current_mtu, 1380);
         for n in 0..4 { let e = seq.wrapping_add(1340); p.sent(seq, e, 1380, 20, false); if n < 2 { p.sent(seq, e, 1380, 20, true); } seq = e; }
         p.ack(seq, 4099, 1000, 1000); assert_eq!(p.info.current_mtu, 1380);

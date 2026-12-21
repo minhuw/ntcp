@@ -37,13 +37,15 @@ class PmtudInventory(unittest.TestCase):
         summaries, errors = check(complete_report())
         self.assertFalse(errors)
         self.assertEqual(summaries["5927"]["document_status"], "Informational")
+        for n in RFCS:
+            self.assertEqual(self.inventory(n)["scope_kind"], "full-operative", n)
         for n in (1191, 8201, 4821):
             self.assertEqual(self.inventory(n)["document_status"], "Standards Track")
 
     def test_inventory_dispositions_match_exact_additions_and_todos(self):
         # Counts pin the reviewed inventory, including prose without BCP14 words.
-        expected = {1191: (126, 80), 8201: (114, 54),
-                    4821: (215, 104), 5927: (257, 55)}
+        expected = {1191: (126, 80), 8201: (116, 54),
+                    4821: (216, 104), 5927: (259, 55)}
         for n in RFCS:
             inv = self.inventory(n)
             rows = inv["paragraphs"]
@@ -156,7 +158,7 @@ class PmtudInventory(unittest.TestCase):
         self.assertEqual(disabled["quote"],
                          "Nodes not implementing Path MTU Discovery must use the IPv6 minimum link MTU defined in [RFC8200] as the maximum packet size. In most cases, this will result in the use of smaller packets than necessary, because most paths have a PMTU greater than the IPv6 minimum link MTU. A node sending packets much smaller than the Path MTU allows is wasting network resources and probably getting suboptimal throughput.")
         self.assertEqual(disabled["evidence"], [
-            "crates/stacks/ntcp/src/connection.rs::    pub(crate) fn active_with_path(",
+            "crates/adapters/ntcp-socket/src/runtime.rs::    pub(super) fn sync_ipv6_mtu_discover(",
             "crates/stacks/ntcp-ip6/tests/disabled_pmtud.rs::fn disabled_ipv6_codec_peer_boundaries_options_loss_and_output_modes()",
         ])
         # The creation profile is not the path control: the owner's flag on
@@ -438,6 +440,7 @@ class PmtudInventory(unittest.TestCase):
         self.assertEqual(copies, {
             "crates/stacks/ntcp-host/src/lib.rs": "CITATION",
             "crates/stacks/ntcp-host/src/tests/scoped.rs": "TEST",
+            "crates/stacks/ntcp-host/src/tests/adjunct.rs": "TEST",
             "crates/adapters/ntcp-socket/src/runtime_ipv6_tests.rs": "TEST"})
         # 8201-031 and 1191-074 close with T19's namespace evidence: the
         # proxy-ND router PTB and the Linux-router Redirects, beside the

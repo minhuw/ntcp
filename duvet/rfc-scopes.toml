@@ -137,32 +137,32 @@ inventory = "duvet/rfc9438-inventory.json"
 [[rfc]]
 id = 1191
 document_status = "Standards Track"
-scope_kind = "scoped-operative"
-scope = "IPv4 enabled unicast TCP core/codec PMTUD; disabled/example gaps separately identified"
+scope_kind = "full-operative"
+scope = "Full operative document: Path MTU Discovery for IPv4 (Sections 1-8) across ntcp core, ntcp-ip-common, ntcp-ip, ntcp-icmp, ntcp-path, ntcp-host, ntcp-path-control, ntcp-socket, and ntcp-native"
 extraction = "all"
 inventory = "duvet/rfc1191-inventory.json"
 
 [[rfc]]
 id = 8201
 document_status = "Standards Track"
-scope_kind = "scoped-operative"
-scope = "IPv6 enabled unicast TCP core/base-header codec PMTUD; disabled-profile and extension-header gaps separately identified; obsoletes RFC1981"
+scope_kind = "full-operative"
+scope = "Full operative document: Path MTU Discovery for IP version 6 (Sections 1-8 and Appendices A-B) across ntcp core, ntcp-ip-common, ntcp-ip6, ntcp-icmp, ntcp-path, ntcp-host, ntcp-path-control, and ntcp-socket; obsoletes RFC1981"
 extraction = "all"
 inventory = "duvet/rfc8201-inventory.json"
 
 [[rfc]]
 id = 4821
 document_status = "Standards Track"
-scope_kind = "scoped-operative"
-scope = "TCP PLPMTUD; not RFC8899 DPLPMTUD"
+scope_kind = "full-operative"
+scope = "Full operative document: Packetization Layer Path MTU Discovery (RFC 4821 Sections 1-12 and Appendix A; TCP PLPMTUD, shared IP-layer cache, Host IPv4/IPv6 fragmentation, ICMP Echo adjunct, and UDP Probe/report interface; not RFC 8899 DPLPMTUD)"
 extraction = "all"
 inventory = "duvet/rfc4821-inventory.json"
 
 [[rfc]]
 id = 5927
 document_status = "Informational"
-scope_kind = "scoped-operative"
-scope = "Nonstandard security-policy guidance; not mandatory TCP norms"
+scope_kind = "full-operative"
+scope = "Full operative document (Informational): nonstandard ICMP attack counter-measures for TCP across Sections 1-10.2 — live-window TCP sequence validation (Section 4.1), ephemeral port range expansion and RFC 6056 Algorithm 4 randomization (Section 4.2), per-connection ICMP error isolation without cross-connection extrapolation (Section 5.2), silently ignoring ICMPv4 Source Quench (Section 6.2), blind PMTUD attack mitigation via maxsizesent/maxsizeacked staging, progress-cleared deferred PTB updates, and modular sequence arithmetic (Sections 7.2, 7.4). 43 explicit exceptions cover BCP 14 boilerplate, historical RFC 1122/792/1812/4884/4443/1981 quotations and router/ICMP-generator rules, IPsec/firewall/NAT out-of-scope actors, unselected synchronized-state hard-to-soft error policy (ntcp follows RFC 9293 SHLD-26), unselected ICMP-free PLPMTUD replacement, and deliberate deviations from Section 7.2/7.4 historical pseudocode initialization, bounded-ring accounting, MAXSEGRTO/nsegrto counters, strict >/< bounds, and Linux between() SND.NXT acceptance."
 extraction = "all"
 inventory = "duvet/rfc5927-inventory.json"
 

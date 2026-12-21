@@ -1,7 +1,8 @@
 {
   "rfc": 5927,
   "document_status": "Informational",
-  "scope": "Nonstandard security-policy guidance; not mandatory TCP norms",
+  "scope": "Full operative document (Informational): nonstandard ICMP attack counter-measures for TCP across Sections 1-10.2 — live-window TCP sequence validation (Section 4.1), ephemeral port range expansion and RFC 6056 Algorithm 4 randomization (Section 4.2), per-connection ICMP error isolation without cross-connection extrapolation (Section 5.2), silently ignoring ICMPv4 Source Quench (Section 6.2), blind PMTUD attack mitigation via maxsizesent/maxsizeacked staging, progress-cleared deferred PTB updates, and modular sequence arithmetic (Sections 7.2, 7.4). 43 explicit exceptions cover BCP 14 boilerplate, historical RFC 1122/792/1812/4884/4443/1981 quotations and router/ICMP-generator rules, IPsec/firewall/NAT out-of-scope actors, unselected synchronized-state hard-to-soft error policy (ntcp follows RFC 9293 SHLD-26), unselected ICMP-free PLPMTUD replacement, and deliberate deviations from Section 7.2/7.4 historical pseudocode initialization, bounded-ring accounting, MAXSEGRTO/nsegrto counters, strict >/< bounds, and Linux between() SND.NXT acceptance.",
+  "scope_kind": "full-operative",
   "text_sha256": "b90bd4a3dbd1dcfb86bf4369a39cb0d50b08bca82d8ecadf0294a63c299c751d",
   "paragraphs": [
     {
@@ -323,11 +324,11 @@
       "quote": "Many TCP implementations have incorporated a validation check such that they react only to those ICMP error messages that appear to relate to segments currently \"in flight\" to the destination system. These implementations check that the TCP sequence number contained in the payload of the ICMP error message is within the range SND.UNA =< SEG.SEQ < SND.NXT. This means that they require that the sequence number be within the range of the data already sent but not yet acknowledged. If an ICMP error message does not pass this check, it is discarded.",
       "status": "covered",
       "reason": "Informational mitigation selected as policy, as Linux's tcp_v4_err and tcp_v6_err apply it: every TCP entry (Host arrival, network errors, legacy and correlated PTB) accepts a quoted sequence only within SND.UNA =< SEG.SEQ =< SND.NXT in serial arithmetic (Linux's between() also accepts SND.NXT, a quoted pure ACK, which this text excludes), the legacy PTB also needs its exact recent packet; a refused quote is discarded (ICMP_OUT_OF_WINDOW at the Host). Stale/idle, wrapped and boundary quotes tested, not authentication.",
+      "target": "https://www.rfc-editor.org/rfc/rfc5927#section-4.1",
       "evidence": [
         "crates/stacks/ntcp/src/connection.rs::    pub(crate) fn pmtu_feedback(",
         "crates/stacks/ntcp/src/pmtud_tests.rs::fn pmtud_quote_security_zero_plateaus_and_progress_deferred_candidate()"
-      ],
-      "target": "https://www.rfc-editor.org/rfc/rfc5927#section-4.1"
+      ]
     },
     {
       "id": "5927-045",
@@ -363,8 +364,11 @@
       "quote": "As discussed in the previous sections, in order to perform any of the attacks described in this document, an attacker would need to guess (or know) the four-tuple that identifies the connection to be attacked. Increasing the port number range used for outgoing TCP connections, and randomizing the port number chosen for each outgoing TCP connection, would make it harder for an attacker to perform any of the attacks discussed in this document.",
       "status": "covered",
       "reason": "Selected Informational security policy: an unbound socket's connect chooses its port by RFC6056 Algorithm 4, as Linux's __inet_hash_connect (ntcp::EphemeralPorts::select): a per-destination offset, a SipHash keyed from the endpoint secret, plus one of 2^16 per-space increments, over Linux's ip_local_port_range 32768..60999, skipping bound ports and 4-tuples in use. bind(port 0) and implicit listen start at a keyed random draw and scan, as Linux's inet_csk_find_open_port. Connect exhaustion is EADDRNOTAVAIL, bind exhaustion EADDRINUSE. Not a claim of uniformity or whole-RFC conformance. Explicit packet-test profiles retain synthetic sequential allocation.",
-      "evidence": ["crates/adapters/ntcp-socket/src/runtime.rs::    fn connect_port(", "crates/adapters/ntcp-socket/src/runtime_port_tests.rs::fn native_auto_ports_bind_listen_connect_and_deferred_fast_open("],
-      "target": "https://www.rfc-editor.org/rfc/rfc5927#section-4.2"
+      "target": "https://www.rfc-editor.org/rfc/rfc5927#section-4.2",
+      "evidence": [
+        "crates/adapters/ntcp-socket/src/runtime.rs::    fn connect_port(",
+        "crates/adapters/ntcp-socket/src/runtime_port_tests.rs::fn native_auto_ports_bind_listen_connect_and_deferred_fast_open("
+      ]
     },
     {
       "id": "5927-050",
@@ -372,8 +376,11 @@
       "quote": "[PORT-RANDOM] recommends that transport protocols randomize the ephemeral ports used by clients, and proposes a number of randomization algorithms.",
       "status": "covered",
       "reason": "Selected Informational security policy: an unbound socket's connect chooses its port by RFC6056 Algorithm 4, as Linux's __inet_hash_connect (ntcp::EphemeralPorts::select): a per-destination offset, a SipHash keyed from the endpoint secret, plus one of 2^16 per-space increments, over Linux's ip_local_port_range 32768..60999, skipping bound ports and 4-tuples in use. bind(port 0) and implicit listen start at a keyed random draw and scan, as Linux's inet_csk_find_open_port. Connect exhaustion is EADDRNOTAVAIL, bind exhaustion EADDRINUSE. Not a claim of uniformity or whole-RFC conformance. Explicit packet-test profiles retain synthetic sequential allocation.",
-      "evidence": ["crates/adapters/ntcp-socket/src/runtime.rs::    fn connect_port(", "crates/adapters/ntcp-socket/src/runtime_port_tests.rs::fn native_auto_ports_bind_listen_connect_and_deferred_fast_open("],
-      "target": "https://www.rfc-editor.org/rfc/rfc5927#section-4.2"
+      "target": "https://www.rfc-editor.org/rfc/rfc5927#section-4.2",
+      "evidence": [
+        "crates/adapters/ntcp-socket/src/runtime.rs::    fn connect_port(",
+        "crates/adapters/ntcp-socket/src/runtime_port_tests.rs::fn native_auto_ports_bind_listen_connect_and_deferred_fast_open("
+      ]
     },
     {
       "id": "5927-051",
@@ -410,7 +417,7 @@
       "section": "5.1",
       "quote": "o If the network problem being reported is a \"hard error\", TCP will abort the corresponding connection.",
       "status": "exception",
-      "reason": "Historical quotations/extrapolations from older error-handling specifications describe attack exposure, not new RFC5927 TCP mandates. Current RFC9293 controls normative handling; recommended security mitigation remains separately TODO.",
+      "reason": "Historical quotation/description of legacy fault-recovery behavior explaining blind reset exposure, not a new RFC 5927 TCP mandate. Current normative handling belongs to RFC 9293; the optional hard-to-soft synchronized-state mitigation is separately excepted at 5927-074 and non-extrapolation is audited at 5927-075.",
       "target": "https://www.rfc-editor.org/rfc/rfc5927#section-5.1"
     },
     {
@@ -418,7 +425,7 @@
       "section": "5.1",
       "quote": "o If the network problem being reported is a \"soft error\", TCP will just record this information, and repeatedly retransmit its data until they either get acknowledged, or the connection times out.",
       "status": "exception",
-      "reason": "Historical quotations/extrapolations from older error-handling specifications describe attack exposure, not new RFC5927 TCP mandates. Current RFC9293 controls normative handling; recommended security mitigation remains separately TODO.",
+      "reason": "Historical quotation/description of legacy soft-error fault-recovery behavior, not a new RFC 5927 TCP mandate. Current normative soft-error handling belongs to RFC 9293; Section 5.2 mitigations are separately inventoried at 5927-074 and 5927-075.",
       "target": "https://www.rfc-editor.org/rfc/rfc5927#section-5.1"
     },
     {
@@ -426,7 +433,7 @@
       "section": "5.1",
       "quote": "The Host Requirements RFC [RFC1122] states (in Section 4.2.3.9) that a host SHOULD abort the corresponding connection when receiving an ICMPv4 error message that indicates a \"hard error\", and states that ICMPv4 error messages of type 3 (Destination Unreachable), codes 2 (protocol unreachable), 3 (port unreachable), and 4 (fragmentation needed and DF bit set) should be considered as indicating \"hard errors\". In the case of ICMPv4 port unreachables, the specifications are ambiguous, as Section 4.2.3.9 of [RFC1122] states that TCP SHOULD abort the corresponding connection in response to them, but Section 3.2.2.1 of the same RFC ([RFC1122]) states that TCP MUST abort the connection in response to them.",
       "status": "exception",
-      "reason": "Historical quotations/extrapolations from older error-handling specifications describe attack exposure, not new RFC5927 TCP mandates. Current RFC9293 controls normative handling; recommended security mitigation remains separately TODO.",
+      "reason": "Historical RFC 1122 section 4.2.3.9 quotation describing legacy hard-error abort exposure, not a new RFC 5927 TCP mandate. Current normative handling belongs to RFC 9293 (SHLD-26); the unselected hard-to-soft mitigation is recorded at 5927-074.",
       "target": "https://www.rfc-editor.org/rfc/rfc5927#section-5.1"
     },
     {
@@ -434,7 +441,7 @@
       "section": "5.1",
       "quote": "While [RFC4443] did not exist when [RFC1122] was published, one could extrapolate the concept of \"hard errors\" to ICMPv6 error messages of type 1 (Destination Unreachable), codes 1 (communication with destination administratively prohibited), and 4 (port unreachable).",
       "status": "exception",
-      "reason": "Historical quotations/extrapolations from older error-handling specifications describe attack exposure, not new RFC5927 TCP mandates. Current RFC9293 controls normative handling; recommended security mitigation remains separately TODO.",
+      "reason": "Historical extrapolation of RFC 1122 hard errors to ICMPv6 Destination Unreachable codes 1 and 4, describing attack exposure rather than a new RFC 5927 TCP mandate. Current normative handling belongs to RFC 9293; Section 5.2 mitigations are separately inventoried at 5927-074 and 5927-075.",
       "target": "https://www.rfc-editor.org/rfc/rfc5927#section-5.1"
     },
     {
@@ -540,7 +547,7 @@
       "section": "5.2",
       "quote": "The Host Requirements RFC [RFC1122] states in Section 4.2.3.9 that TCP SHOULD abort the corresponding connection in response to ICMPv4 messages of type 3 (Destination Unreachable), codes 2 (protocol unreachable), 3 (port unreachable), and 4 (fragmentation needed and DF bit set). However, Section 3.2.2.1 states that TCP MUST accept an ICMPv4 port unreachable (type 3, code 3) for the same purpose as a RST. Therefore, for ICMPv4 messages of type 3, codes 2 and 4, there is room to go against the advice provided in the existing specifications, while in the case of ICMPv4 messages of type 3, code 3, there is ambiguity in the specifications that may or may not provide some room to go against that advice.",
       "status": "exception",
-      "reason": "Historical quotations/extrapolations from older error-handling specifications describe attack exposure, not new RFC5927 TCP mandates. Current RFC9293 controls normative handling; recommended security mitigation remains separately TODO.",
+      "reason": "Historical RFC 1122 section 4.2.3.9 quotation describing legacy hard-error abort behavior, not a new RFC 5927 TCP mandate. Current normative handling belongs to RFC 9293 (SHLD-26); the unselected hard-to-soft counter-measure is separately recorded at 5927-074.",
       "target": "https://www.rfc-editor.org/rfc/rfc5927#section-5.2"
     },
     {
@@ -548,7 +555,7 @@
       "section": "5.2",
       "quote": "Based on this analysis, most popular TCP implementations treat all ICMP \"hard errors\" received for connections in any of the synchronized states (ESTABLISHED, FIN-WAIT-1, FIN-WAIT-2, CLOSE-WAIT, CLOSING, LAST-ACK, or TIME-WAIT) as \"soft errors\". That is, they do not abort the corresponding connection upon receipt of them.",
       "status": "exception",
-      "reason": "Unselected Informational hard-to-soft policy: Connection::network_error still aborts validated HardUnreachable in synchronized states, and native ingress dispatches only PTB. This deliberately unselected historical mitigation is not an unfinished RFC5927 mandate; current TCP error semantics must be audited under RFC9293.",
+      "reason": "Unselected Informational hard-to-soft policy: Connection::apply_network_error still aborts validated HardUnreachable in synchronized states (ESTABLISHED..LAST-ACK; TIME-WAIT discards ICMP errors) per RFC 9293 SHLD-26, and Host/ntcp-socket/ntcp-native ingress dispatches all validated ICMP errors (including HardUnreachable). This deliberately unselected Informational mitigation is not an unfinished RFC 5927 mandate; normative error semantics are audited under RFC 9293.",
       "target": "https://www.rfc-editor.org/rfc/rfc5927#section-5.2"
     },
     {
@@ -556,7 +563,7 @@
       "section": "5.2",
       "quote": "Additionally, they do not extrapolate ICMP errors across TCP connections. This policy is based on the premise that TCP should be as robust as possible. Aborting the connection would be to ignore the valuable feature of the Internet -- that for many internal failures, it reconstructs its function without any disruption of the endpoints [RFC0816].",
       "status": "covered",
-      "reason": "Selected connection-local policy: network_error mutates only the matched Connection and PMTU feedback has no cross-connection cache. The existing validation test checks live-sequence rejection and error processing on that instance.",
+      "reason": "Selected connection-local policy: Connection::network_error and Host::dispatch_icmp/tcp_report isolate non-PTB ICMPv4 and ICMPv6 errors (HardUnreachable, SoftUnreachable, TimeExceeded, ParameterProblem) strictly to the matched Connection without cross-connection extrapolation (only PMTU shares per-path estimates via Host PathService). Core validation tests and dual-family IPv4/IPv6 2-connection Host/socket tests verify live-sequence rejection and per-connection error isolation.",
       "target": "https://www.rfc-editor.org/rfc/rfc5927#section-5.2",
       "evidence": [
         "crates/stacks/ntcp/src/connection.rs::    pub(crate) fn network_error(",
@@ -603,7 +610,7 @@
       "section": "6.1",
       "quote": "The Host Requirements RFC [RFC1122] states in Section 4.2.3.9 that hosts MUST react to ICMPv4 Source Quench messages by slowing transmission on the connection. Thus, an attacker could send ICMPv4 Source Quench (type 4, code 0) messages to a TCP endpoint to make it reduce the rate at which it sends data to the other endpoint of the connection. [RFC1122] further adds that the RECOMMENDED procedure is to put the corresponding connection in the slow-start phase of TCP's congestion control algorithm [RFC5681]. In the case of those implementations that use an initial congestion window of one segment, a sustained attack would reduce the throughput of the attacked connection to about SMSS (Sender Maximum Segment Size) [RFC5681] bytes per RTT (round-trip time). The throughput achieved during an attack might be a little higher if a larger initial congestion window is in use [RFC3390].",
       "status": "exception",
-      "reason": "Historical quotations/extrapolations from older error-handling specifications describe attack exposure, not new RFC5927 TCP mandates. Current RFC9293 controls normative handling; recommended security mitigation remains separately TODO.",
+      "reason": "Historical RFC 1122 section 4.2.3.9 quotation describing Source Quench attack exposure, later obsoleted by RFC 6633 and RFC 9293 MUST-55. The Section 6.2 counter-measure of ignoring ICMPv4 Source Quench is implemented and covered at 5927-083.",
       "target": "https://www.rfc-editor.org/rfc/rfc5927#section-6.1"
     },
     {
@@ -611,16 +618,20 @@
       "section": "6.2",
       "quote": "As discussed in the \"Requirements for IP Version 4 Routers\" RFC [RFC1812], research seems to suggest that ICMPv4 Source Quench messages are an ineffective (and unfair) antidote for congestion. [RFC1812] further states that routers SHOULD NOT send ICMPv4 Source Quench messages in response to congestion. Furthermore, TCP implements its own congestion control mechanisms ([RFC5681] [RFC3168]) that do not depend on ICMPv4 Source Quench messages.",
       "status": "exception",
-      "reason": "Historical quotations/extrapolations from older error-handling specifications describe attack exposure, not new RFC5927 TCP mandates. Current RFC9293 controls normative handling; recommended security mitigation remains separately TODO.",
+      "reason": "Historical RFC 1812 router requirement (routers SHOULD NOT originate Source Quench) is a router-actor clause rather than a TCP endpoint mandate. The endpoint counter-measure of ignoring ICMPv4 Source Quench is implemented and covered at 5927-083.",
       "target": "https://www.rfc-editor.org/rfc/rfc5927#section-6.2"
     },
     {
       "id": "5927-083",
       "section": "6.2",
       "quote": "Based on this reasoning, a large number of implementations completely ignore ICMPv4 Source Quench messages meant for TCP connections. This behavior has been implemented in, at least, Linux [Linux] since 2004, and in FreeBSD [FreeBSD], NetBSD [NetBSD], and OpenBSD [OpenBSD] since 2005. However, it must be noted that this behavior violates the requirement in [RFC1122] to react to ICMPv4 Source Quench messages by slowing transmission on the connection.",
-      "status": "exception",
-      "reason": "Historical Linux/BSD Source Quench behavior and its then-conflict with RFC1122, not a new TCP mandate. ntcp ignores SourceQuench; current normative handling belongs to RFC9293, not this historical compliance claim.",
-      "target": "https://www.rfc-editor.org/rfc/rfc5927#section-6.2"
+      "status": "covered",
+      "reason": "Selected Informational counter-measure (subsequently mandated by RFC 6633 and RFC 9293 MUST-55, superseding the historical RFC 1122 conflict noted here): ntcp completely ignores ICMPv4 Source Quench at every layer — Host::dispatch_icmp discards it as IcmpDiscard::SourceQuench, Connection::network_error / unsubmitted_network_error and Endpoint ignore NetworkError::SourceQuench, ntcp-socket discards it without error/state changes, and ntcp-native fast_path_sync_or_retain_cold_icmpv4 skips demotion for type 4. Proven end-to-end across runtime_icmp_tests, ntcp-host dispatch tests, ntcp-native drops tests, connection_tests, endpoint_tests, and fast_path tests.",
+      "target": "https://www.rfc-editor.org/rfc/rfc5927#section-6.2",
+      "evidence": [
+        "crates/stacks/ntcp-host/src/lib.rs::    fn dispatch_icmp(",
+        "crates/adapters/ntcp-socket/src/runtime_icmp_tests.rs::fn packet_icmp_source_quench_and_bad_correlation_do_not_change_transport()"
+      ]
     },
     {
       "id": "5927-084",
@@ -751,10 +762,10 @@
       "section": "7.2",
       "quote": "The Path-MTU Update stage is when TCP tries to send segments that are equal to or smaller than the ones that have already been sent and acknowledged for this connection. During the Path-MTU Update stage, TCP already has knowledge of the estimated Path-MTU for the given connection. Thus, in this case, these implementations are more cautious with the errors being reported by the network.",
       "status": "covered",
-      "reason": "Selected cautious-update behavior defers a candidate below proven delivery; existing wire test contrasts progress clearing with quoted-head timeout. Historical variable resets are not claimed.",
+      "reason": "Selected cautious-update behavior in Pmtud::report (crates/stacks/ntcp/src/pmtud.rs) defers candidates below proven delivery (mtu < max_acked) across legacy, managed Host, and fast-path-synced connections; existing dual-family wire test contrasts progress clearing with quoted-head timeout. Historical variable resets are not claimed.",
       "target": "https://www.rfc-editor.org/rfc/rfc5927#section-7.2",
       "evidence": [
-        "crates/stacks/ntcp/src/pmtud.rs::    pub fn feedback(",
+        "crates/stacks/ntcp/src/pmtud.rs::    fn report(",
         "crates/stacks/ntcp/src/pmtud_tests.rs::fn pmtud_quote_security_zero_plateaus_and_progress_deferred_candidate()"
       ]
     },
@@ -786,12 +797,12 @@
       "section": "7.2",
       "quote": "Upon receipt of an ICMP \"Packet Too Big\" error message, the Next-Hop MTU claimed by the ICMP message (henceforth \"claimedmtu\") is compared with maxsizesent. If claimedmtu is larger than maxsizesent, then the ICMP error message is silently discarded. The rationale for this is that the ICMP error message cannot be legitimate if it claims to have been triggered by a packet larger than the largest packet we have so far sent for this connection.",
       "status": "covered",
-      "reason": "Selected plausibility gate rejects a candidate larger than max_sent and also requires it to be smaller than the exact recently sent packet. The security test rejects equal/larger reported sizes; this does not authenticate ICMP.",
+      "reason": "Selected plausibility gate in Pmtud::report rejects any candidate >= max_sent (preserved across replace_network_authority) as well as >= sent_size on both legacy and correlated Host PTB paths, preventing forged oversized-quote PTBs on small-packet or idle connections from lowering current_mtu or poisoning PathService. Dual-family core and correlated PTB tests verify rejection; this does not authenticate ICMP.",
+      "target": "https://www.rfc-editor.org/rfc/rfc5927#section-7.2",
       "evidence": [
-        "crates/stacks/ntcp/src/pmtud.rs::    pub fn feedback(",
+        "crates/stacks/ntcp/src/pmtud.rs::    fn report(",
         "crates/stacks/ntcp/src/pmtud_tests.rs::fn pmtud_quote_security_zero_plateaus_and_progress_deferred_candidate()"
-      ],
-      "target": "https://www.rfc-editor.org/rfc/rfc5927#section-7.2"
+      ]
     },
     {
       "id": "5927-106",
@@ -806,12 +817,12 @@
       "section": "7.2",
       "quote": "On the other hand, if claimedmtu is smaller than maxsizeacked, TCP is supposed to be in the Path-MTU Update stage. At this stage, these implementations are more cautious with the errors being reported by the network, and therefore just record the received error message, and delay the update of the assumed Path-MTU.",
       "status": "covered",
-      "reason": "Selected below-proven-size update policy records a pending report without lowering PMTU; the wire test asserts PMTU remains 1500 until matching-head timeout.",
+      "reason": "Selected below-proven-size update policy in Pmtud::report (crates/stacks/ntcp/src/pmtud.rs) records a pending report without lowering PMTU or publishing to PathService; the dual-family wire test asserts PMTU remains 1500 until matching-head timeout.",
+      "target": "https://www.rfc-editor.org/rfc/rfc5927#section-7.2",
       "evidence": [
-        "crates/stacks/ntcp/src/pmtud.rs::    pub fn feedback(",
+        "crates/stacks/ntcp/src/pmtud.rs::    fn report(",
         "crates/stacks/ntcp/src/pmtud_tests.rs::fn pmtud_quote_security_zero_plateaus_and_progress_deferred_candidate()"
-      ],
-      "target": "https://www.rfc-editor.org/rfc/rfc5927#section-7.2"
+      ]
     },
     {
       "id": "5927-108",
@@ -834,12 +845,12 @@
       "section": "7.2",
       "quote": "If, while there is a pending ICMP \"Packet Too Big\" error message, the TCP SEQ claimed by the pending message is acknowledged (i.e., an ACK that acknowledges that sequence number is received), then the \"pending error\" condition is cleared.",
       "status": "covered",
-      "reason": "Selected policy clears pending once cumulative ACK passes the quoted packet's data; the security test proves a later timeout then does not apply the report. A partial ACK into the quoted packet deliberately does not clear it (its surviving bytes were still dropped) and that data's own timeout applies it, as the same test shows; this is a deliberate deviation, not literal algorithm equivalence.",
+      "reason": "Selected policy clamps correlated quoted end to snd_nxt across wrap, refuses empty/idle spans (!end.after(seq)), and clears pending in Pmtud::ack once cumulative ACK passes the quoted packet's data; core and correlated PTB tests prove cumulative ACK clears pending so a later timeout does not apply the report. A partial ACK into the quoted packet deliberately does not clear it (its surviving bytes were still dropped) and that data's own timeout applies it, as the same test shows; this is a deliberate deviation, not literal algorithm equivalence.",
+      "target": "https://www.rfc-editor.org/rfc/rfc5927#section-7.2",
       "evidence": [
-        "crates/stacks/ntcp/src/pmtud.rs::    pub fn feedback(",
+        "crates/stacks/ntcp/src/pmtud.rs::    pub fn ack(",
         "crates/stacks/ntcp/src/pmtud_tests.rs::fn pmtud_quote_security_zero_plateaus_and_progress_deferred_candidate()"
-      ],
-      "target": "https://www.rfc-editor.org/rfc/rfc5927#section-7.2"
+      ]
     },
     {
       "id": "5927-111",
@@ -1159,6 +1170,13 @@
       "reason": "Explanatory background, terminology, example, cross-reference or bibliography; operative behavior is inventoried in the selected spans, not inferred from keyword occurrence."
     },
     {
+      "id": "5927-7.3.5-heading",
+      "section": "7.3.5",
+      "quote": "Three-Way Handshake",
+      "status": "context",
+      "reason": "Wrapped continuation line of the Section 7.3.5 heading; non-operative structural heading text."
+    },
+    {
       "id": "5927-156",
       "section": "7.3.5",
       "quote": "This section analyzes a scenario in which a TCP peer that is sending small segments just after the connection has been established is attacked. The connection could be in use by protocols such as SMTP [RFC5321] and HTTP [RFC2616], for example, which usually behave like this.",
@@ -1213,6 +1231,13 @@
       "quote": "In lines 6 and 7, H1 sends two small segments to H2. In line 8, while the segments from lines 6 and 7 are still \"in flight\" to H2, an attacker sends a forged ICMP \"Packet Too Big\" error message to H1. Assuming the attacker is lucky enough to guess a valid TCP sequence number, this ICMP message will pass the TCP sequence number check. The Next-Hop MTU reported by the ICMP error message (claimedmtu) is then compared with maxsizesent. As claimedmtu is larger than maxsizesent, the ICMP error message is silently discarded. Therefore, the attack does not succeed.",
       "status": "context",
       "reason": "Explanatory background, terminology, example, cross-reference or bibliography; operative behavior is inventoried in the selected spans, not inferred from keyword occurrence."
+    },
+    {
+      "id": "5927-7.4-heading",
+      "section": "7.4",
+      "quote": "Degrading Attack",
+      "status": "context",
+      "reason": "Wrapped continuation line of the Section 7.4 heading; non-operative structural heading text."
     },
     {
       "id": "5927-164",
@@ -1367,7 +1392,7 @@
       "section": "7.4",
       "quote": "if (packet_size > maxsizesent) maxsizesent = packet_size;",
       "status": "covered",
-      "reason": "Selected max-sent update is implemented exactly as max_sent.max(size) in sent(). Exact-evidence tests send real sizes and exercise acceptance/rejection against their recorded upper bound; initialization/reset choices are separate clauses.",
+      "reason": "Selected max-sent update is implemented as max_sent.max(size) in Pmtud::sent and Pmtud::observe_fast_progress and preserved across replace_network_authority. Core and correlated PTB tests assert larger->smaller monotonicity and enforce rejection of candidates >= max_sent; initialization/reset choices are separate clauses.",
       "target": "https://www.rfc-editor.org/rfc/rfc5927#section-7.4",
       "evidence": [
         "crates/stacks/ntcp/src/pmtud.rs::    pub fn sent(",
@@ -1394,7 +1419,7 @@
       "section": "7.4",
       "quote": "if (pending_message) if (ack > claimedtcpseq){ pending_message = 0; nsegrto = 0; }",
       "status": "exception",
-      "reason": "Selected Informational policy deviation: any advancing cumulative ACK clears pending, even before it covers the quoted sequence; no nsegrto counter is maintained. The narrower quoted-sequence clearing implication is covered at 110, not literal pseudocode equivalence.",
+      "reason": "Selected Informational policy deviation: Pmtud::ack (crates/stacks/ntcp/src/pmtud.rs) clears a pending PTB only once a cumulative ACK reaches or passes the quoted packet's full end (ack.at_or_after(p.end)), advancing p.live without clearing on a partial ACK into the quoted packet, and maintains no nsegrto counter. This is intentionally stricter than literal pseudocode ack > claimedtcpseq; the progress-clearing behavior is audited at 5927-110.",
       "target": "https://www.rfc-editor.org/rfc/rfc5927#section-7.4"
     },
     {
@@ -1417,7 +1442,7 @@
       "section": "7.4",
       "quote": "if (claimedtcpseq < SND.UNA || claimedtcpseq >= SND.NXT) drop_message();",
       "status": "exception",
-      "reason": "Selected policy deviation, as Linux's tcp_v4_err and tcp_v6_err (between(seq, snd_una, snd_nxt)): a quoted sequence equal to SND.NXT (a pure ACK or RST) is accepted, not dropped; one below SND.UNA or beyond SND.NXT is dropped, in serial arithmetic (connection_ptb_tests icmp_quote_window_is_linuxs_between_at_every_entry).",
+      "reason": "Selected policy deviation, as Linux's tcp_v4_err and tcp_v6_err (between(seq, snd_una, snd_nxt)): a quoted sequence equal to SND.NXT (a pure ACK or RST) is accepted, not dropped; one below SND.UNA or beyond SND.NXT is dropped, in serial arithmetic (connection_ptb_tests::reserved_copy_charges_and_icmp_quote_window_rules).",
       "target": "https://www.rfc-editor.org/rfc/rfc5927#section-7.4"
     },
     {
@@ -1425,10 +1450,10 @@
       "section": "7.4",
       "quote": "else { if (claimedmtu > maxsizesent || claimedmtu >= current_mtu) drop_message();",
       "status": "covered",
-      "reason": "Selected gate rejects a candidate not smaller than the exact quoted sent size (hence never above max_sent). A candidate >=current_mtu updates nothing but is deliberately kept as a drop notification of the quoted bytes, not dropped. The security wire test rejects equal and larger reports and shows nondecreasing ones never change the estimate.",
+      "reason": "Selected gate in Pmtud::report rejects candidates >= sent_size or >= max_sent on both legacy and correlated Host PTB paths. A candidate >= current_mtu (while < max_sent and < sent_size) updates nothing but is deliberately kept as a drop notification of the quoted bytes, not dropped. Core and correlated PTB tests verify equal/larger rejection and that nondecreasing reports never change the estimate.",
       "target": "https://www.rfc-editor.org/rfc/rfc5927#section-7.4",
       "evidence": [
-        "crates/stacks/ntcp/src/pmtud.rs::    pub fn feedback(",
+        "crates/stacks/ntcp/src/pmtud.rs::    fn report(",
         "crates/stacks/ntcp/src/pmtud_tests.rs::fn pmtud_quote_security_zero_plateaus_and_progress_deferred_candidate()"
       ]
     },
@@ -1477,11 +1502,11 @@
       "quote": "Notes: All comparisons between sequence numbers must be performed using sequence number arithmetic.",
       "status": "covered",
       "reason": "Informational serial-arithmetic guidance: Seq::in_window and wrapping comparisons, exercised across u32 wrap; exact-match sent evidence is an additional policy gate.",
+      "target": "https://www.rfc-editor.org/rfc/rfc5927#section-7.4",
       "evidence": [
         "crates/stacks/ntcp/src/connection.rs::    pub(crate) fn pmtu_feedback(",
         "crates/stacks/ntcp/src/pmtud_tests.rs::fn pmtud_quote_security_zero_plateaus_and_progress_deferred_candidate()"
-      ],
-      "target": "https://www.rfc-editor.org/rfc/rfc5927#section-7.4"
+      ]
     },
     {
       "id": "5927-199",

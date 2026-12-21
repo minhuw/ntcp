@@ -40,6 +40,7 @@ pub(crate) struct Record {
     pub(crate) reuse_address: bool,
     pub(crate) ipv4_options: OutgoingIpv4Options,
     pub(crate) reply_header: Option<u16>,
+    pub(crate) reply_budget: Option<u32>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -469,7 +470,7 @@ mod tests {
             timestamps: false, timestamp_offset: 0, ts_recent: 0, ts_latest: 0, ts_recent_at: 0,
             last_timestamp_sent_at: None, deadline, challenge_start: None, challenge_sent: 0,
             ack_pending: false, challenge_pending: false, hop_limit: 64, dscp: 0, accecn_ace: 0,
-            mark: 0, reuse_address: false, ipv4_options: OutgoingIpv4Options::default(), reply_header: None,
+            mark: 0, reuse_address: false, ipv4_options: OutgoingIpv4Options::default(), reply_header: None, reply_budget: None,
         }
     }
 
