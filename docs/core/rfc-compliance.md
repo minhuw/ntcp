@@ -1,18 +1,18 @@
 # RFC Compliance Coverage
 
-- **Source:** Duvet 0.4.3 via [`check_rfc_coverage.py`](../../duvet/check_rfc_coverage.py) at commit `743f237c10b9ea792550bca3d7fe53bd14c3e33a` (`0` errors, `0` untracked, `0` TODOs).
+- **Source:** Duvet 0.4.3 via [`check_rfc_coverage.py`](../../duvet/check_rfc_coverage.py) at commit `a5c0d57b9ca12150c65b6175a2f47e2fe1e6701f` (`0` errors, `0` untracked, `0` TODOs).
 - **Registry & Texts:** Canonical order, `Status`, and `Scope Kind` from [`rfc-scopes.toml`](../../duvet/rfc-scopes.toml); verbatim titles from SHA-256-pinned RFC texts and legacy RFC Editor metadata in [`rfc-texts.json`](../../duvet/rfc-texts.json).
-- **Legend:** `Covered = Requirements - Uncovered` (includes `Excepted` and mixed-closure spans: `1839` source+test + `462` excepted + `1` mixed = `2302`). `Scope Kind` denotes the registered audit boundary in [`rfc-scopes.toml`](../../duvet/rfc-scopes.toml), not full protocol conformance.
+- **Legend:** `Covered = Requirements - Uncovered` (includes `Excepted` and mixed-closure spans: `1931` source+test + `474` excepted + `1` mixed = `2406`). `Scope Kind` denotes the registered audit boundary in [`rfc-scopes.toml`](../../duvet/rfc-scopes.toml), not full protocol conformance.
 
 ## Summary by Scope Kind
 
 | Scope Kind | RFCs | Requirements | Covered | Excepted | Uncovered | TODOs |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `full-operative` | 12 | 1171 | 1171 | 168 | 0 | 0 |
+| `full-operative` | 15 | 1357 | 1357 | 184 | 0 | 0 |
 | `scoped-operative` | 9 | 491 | 491 | 168 | 0 | 0 |
-| `extracted-requirements` | 10 | 543 | 543 | 121 | 0 | 0 |
+| `extracted-requirements` | 7 | 461 | 461 | 117 | 0 | 0 |
 | `selected-requirements` | 30 | 97 | 97 | 5 | 0 | 0 |
-| **Total** | **61** | **2302** | **2302** | **462** | **0** | **0** |
+| **Total** | **61** | **2406** | **2406** | **474** | **0** | **0** |
 
 ## Coverage by RFC
 
@@ -21,7 +21,7 @@
 | [RFC 9293](https://www.rfc-editor.org/rfc/rfc9293) | Transmission Control Protocol (TCP) | Standards Track | `full-operative` | 550 | 550 | 60 | 0 | 0 |
 | [RFC 2018](https://www.rfc-editor.org/rfc/rfc2018) | TCP Selective Acknowledgment Options | Standards Track | `full-operative` | 62 | 62 | 4 | 0 | 0 |
 | [RFC 6675](https://www.rfc-editor.org/rfc/rfc6675) | A Conservative Loss Recovery Algorithm Based on Selective Acknowledgment (SACK) for TCP | Standards Track | `full-operative` | 98 | 98 | 0 | 0 | 0 |
-| [RFC 8985](https://www.rfc-editor.org/rfc/rfc8985) | The RACK-TLP Loss Detection Algorithm for TCP | Standards Track | `extracted-requirements` | 52 | 52 | 1 | 0 | 0 |
+| [RFC 8985](https://www.rfc-editor.org/rfc/rfc8985) | The RACK-TLP Loss Detection Algorithm for TCP | Standards Track | `full-operative` | 106 | 106 | 4 | 0 | 0 |
 | [RFC 9937](https://www.rfc-editor.org/rfc/rfc9937) | Proportional Rate Reduction (PRR) | Standards Track | `extracted-requirements` | 30 | 30 | 6 | 0 | 0 |
 | [RFC 6298](https://www.rfc-editor.org/rfc/rfc6298) | Computing TCP's Retransmission Timer | Standards Track | `full-operative` | 58 | 58 | 15 | 0 | 0 |
 | [RFC 5681](https://www.rfc-editor.org/rfc/rfc5681) | TCP Congestion Control | Standards Track | `full-operative` | 134 | 134 | 27 | 0 | 0 |
@@ -73,10 +73,10 @@
 | [RFC 3493](https://www.rfc-editor.org/rfc/rfc3493) | Basic Socket Interface Extensions for IPv6 | Informational | `selected-requirements` | 4 | 4 | 1 | 0 | 0 |
 | [RFC 9768](https://www.rfc-editor.org/rfc/rfc9768) | More Accurate Explicit Congestion Notification (AccECN) Feedback in TCP | Standards Track | `extracted-requirements` | 131 | 131 | 17 | 0 | 0 |
 | [RFC 6437](https://www.rfc-editor.org/rfc/rfc6437) | IPv6 Flow Label Specification | Standards Track | `selected-requirements` | 4 | 4 | 0 | 0 | 0 |
-| [RFC 5682](https://www.rfc-editor.org/rfc/rfc5682) | Forward RTO-Recovery (F-RTO): An Algorithm for Detecting Spurious Retransmission Timeouts with TCP | Standards Track | `extracted-requirements` | 16 | 16 | 1 | 0 | 0 |
+| [RFC 5682](https://www.rfc-editor.org/rfc/rfc5682) | Forward RTO-Recovery (F-RTO): An Algorithm for Detecting Spurious Retransmission Timeouts with TCP | Standards Track | `full-operative` | 49 | 49 | 5 | 0 | 0 |
 | [RFC 3708](https://www.rfc-editor.org/rfc/rfc3708) | Using TCP Duplicate Selective Acknowledgement (DSACKs) and Stream Control Transmission Protocol (SCTP) Duplicate Transmission Sequence Numbers (TSNs) to Detect Spurious Retransmissions | Experimental | `full-operative` | 18 | 18 | 0 | 0 | 0 |
 | [RFC 4015](https://www.rfc-editor.org/rfc/rfc4015) | The Eifel Response Algorithm for TCP | Standards Track | `selected-requirements` | 2 | 2 | 0 | 0 | 0 |
 | [RFC 8511](https://www.rfc-editor.org/rfc/rfc8511) | TCP Alternative Backoff with ECN (ABE) | Experimental | `selected-requirements` | 3 | 3 | 0 | 0 | 0 |
 | [RFC 4987](https://www.rfc-editor.org/rfc/rfc4987) | TCP SYN Flooding Attacks and Common Mitigations | Informational | `selected-requirements` | 5 | 5 | 0 | 0 | 0 |
-| [RFC 8961](https://www.rfc-editor.org/rfc/rfc8961) | Requirements for Time-Based Loss Detection | Best Current Practice | `extracted-requirements` | 14 | 14 | 2 | 0 | 0 |
-| **Total** | **61 RFCs** | — | — | **2302** | **2302** | **462** | **0** | **0** |
+| [RFC 8961](https://www.rfc-editor.org/rfc/rfc8961) | Requirements for Time-Based Loss Detection | Best Current Practice | `full-operative` | 31 | 31 | 7 | 0 | 0 |
+| **Total** | **61 RFCs** | — | — | **2406** | **2406** | **474** | **0** | **0** |

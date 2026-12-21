@@ -1,21 +1,22 @@
-# Clock precision is a caller-contract obligation.
+# Full operative RFC 8985 exceptions; exact 1:1 mirror of exception rows in duvet/rfc8985-inventory.json.
 
 [[exception]]
 target = "https://www.rfc-editor.org/rfc/rfc8985#section-4"
-reason = "Caller-contract scope: the embedding guarantees effective transmission-timestamp precision finer than min_RTT/4 in its real or simulated time domain, including the chosen caller unit. Instant states this precondition. Rack::transmit stores committed send times and RTT calculations retain caller microsecond or nanosecond ticks; RACK remains enabled at small RTTs. Capacity-backed storage and its bounded fallback remain enforced. Physical clock precision belongs to the provider; violating the contract leaves protocol timing guarantees unspecified while memory safety and resource bounds remain enforced. This exception scopes the external precision obligation; transmission recording remains implementation evidence."
+reason = "Caller-contract scope: the embedding guarantees effective transmission-timestamp precision finer than min_RTT/4 in its real or simulated time domain, including the chosen caller unit. Instant states this precondition. Rack::transmit stores committed send times and RTT calculations retain caller microsecond or nanosecond ticks; RACK remains enabled at small RTTs. Capacity-backed storage and its bounded fallback remain enforced. Physical clock precision belongs to the provider; violating the contract leaves protocol timing guarantees unspecified while memory safety and resource bounds remain enforced. This exception scopes the external precision obligation; transmission recording remains implementation evidence. | Bounded per-segment ledger: each transmitted segment gets its own RACK entry, allocated at write (never on ACK, SACK or timer paths) and charged in send usage as Linux charges skb truesize to sk_wmem_queued. A SACK block edge inside an entry splits it unless the split would take one of the two entries kept for cumulative-ACK and retransmission splits, or send usage exceeds 2 * (send limit + 128 KiB) and the entry is neither the first outstanding nor the last (Linux tcp_fragment, TCPWqueueTooBig). A refused entry stays whole with one transmission time and is marked delivered only once SACK blocks or the cumulative ACK cover all of it: that block yields no RACK inference about it (the conservative path). Rack::sack_split; counted in MemoryCounters::ledger_split_refusals; rack_tests split_refusals_* cover the refusal, the first/last exemption and the later full cover."
 quote = '''
-For each data segment sent, the sender MUST store its most recent
-transmission time with a timestamp whose granularity is finer
-than 1/4 of the minimum RTT of the connection.
+For each data segment sent, the sender MUST store its most recent transmission time with a timestamp whose granularity is finer than 1/4 of the minimum RTT of the connection.
 '''
 
-# Peer-forced ledger splits are bounded as Linux bounds tcp_fragment.
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc8985#section-7.2"
+reason = "Same scoped scheduling/granularity adjustment as the PTO pseudocode equation: sampled multi-packet flights use a caller-configurable conservative margin, default2ms, under the unchanged RTO cap. It trades a bounded extra early-loss-probe delay for reduced spurious probes on lossless low-RTT paths; not a claim that RFC8985 prescribes a2ms constant."
+quote = '''
+First, the default PTO interval is 2*SRTT.
+'''
 
 [[exception]]
-target = "https://www.rfc-editor.org/rfc/rfc8985#section-4"
-reason = "Bounded per-segment ledger: each transmitted segment gets its own RACK entry, allocated at write (never on ACK, SACK or timer paths) and charged in send usage as Linux charges skb truesize to sk_wmem_queued. A SACK block edge inside an entry splits it unless the split would take one of the two entries kept for cumulative-ACK and retransmission splits, or send usage exceeds 2 * (send limit + 128 KiB) and the entry is neither the first outstanding nor the last (Linux tcp_fragment, TCPWqueueTooBig). A refused entry stays whole with one transmission time and is marked delivered only once SACK blocks or the cumulative ACK cover all of it: that block yields no RACK inference about it (the conservative path). Rack::sack_split; counted in MemoryCounters::ledger_split_refusals; rack_tests split_refusals_* cover the refusal, the first/last exemption and the later full cover."
+target = "https://www.rfc-editor.org/rfc/rfc8985#section-7.2"
+reason = "Scoped conservative SHOULD adjustment: sampled multi-packet flights add ConnectionConfig.tlp_timer_margin_us (default2000us) to 2*SRTT to reduce spurious probes caused by host scheduling and processing variance on very small RTTs. Zero selects the baseline. Genuine loss probing may be later by that bounded allowance, always capped by the existing RTO; no-SRTT fallback, single-packet peer ACK delay, short-packet ACK floor, fresh-RTT/one-probe expiry gates and congestion accounting remain governed separately. pto_margin_ack_loss_and_rto_cap_wire and pto_margin_preserves_single_short_and_unsampled_budgets cover those boundaries. 2ms is an implementation choice, not an RFC requirement."
 quote = '''
-For each data segment sent, the sender MUST store its most recent
-transmission time with a timestamp whose granularity is finer
-than 1/4 of the minimum RTT of the connection.
+PTO = 2 * SRTT
 '''

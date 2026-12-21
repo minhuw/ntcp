@@ -15,12 +15,18 @@ fn flight(a: &mut Connection, b: &mut Connection, drop_tail: bool) {
 }
 fn no_tx(a: &mut Connection, now: Instant) { assert_eq!(a.transmit(now, &mut [0; 2048]), Ok(None)); }
 
-#[test]
 //= https://www.rfc-editor.org/rfc/rfc8985#section-7.2
 //= type=test
 //= reason=Real wire handshake/data/feedback at microsecond and nanosecond caller units, including sequence wrap: zero selects the baseline, default2ms and5ms suppress a probe before ordinary feedback. A lost tail with dropped earlier ACKs is repaired exactly once at the configured deadline; an arbitrarily large margin still cannot postpone the original RTO.
 //# If Now() + PTO > TCP_RTO_expiration():
 //# PTO = TCP_RTO_expiration() - Now()
+
+//= https://www.rfc-editor.org/rfc/rfc8985#section-7.2
+//= type=test
+//# Finally, if the time at which an RTO would fire (here denoted as
+//# "TCP_RTO_expiration()") is sooner than the computed time for the PTO,
+//# then the sender schedules a TLP to be sent at that RTO time.
+#[test]
 fn pto_margin_ack_loss_and_rto_cap_wire() {
     assert_eq!(ConnectionConfig::default().tlp_timer_margin_us, 2000); let mut bytes = [0; 2048];
     for (units, iss) in [(1_000_000, 0), (1_000_000_000, u32::MAX - 1999)] {

@@ -1952,6 +1952,11 @@ impl Congestion {
         }
     }
 
+    //= https://www.rfc-editor.org/rfc/rfc5682#section-3.1
+    //# If the algorithm
+    //# exits with SpuriousRecovery set to SPUR_TO, "RecoveryPoint" is set to
+    //# SND.UNA, thus allowing fast recovery on incoming duplicate
+    //# acknowledgments.
     /// RFC 5682 §2.1/§3.1 Step 3b: exit RTO recovery and clear the exclusive
     /// `recover` boundary so subsequent real losses right at `SND.UNA` can
     /// immediately trigger fast/SACK recovery, even when RFC 4015 §3.4 skips

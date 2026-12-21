@@ -1,17 +1,57 @@
-# Behavioral rules and governing pseudocode not captured by BCP14 extraction.
+# Full operative RFC 8985 inventory; exact 1:1 mirror of non-context rows in duvet/rfc8985-inventory.json.
 
-[[exception]]
-target = "https://www.rfc-editor.org/rfc/rfc8985#section-7.2"
-reason = "Scoped conservative SHOULD adjustment: sampled multi-packet flights add ConnectionConfig.tlp_timer_margin_us (default2000us) to 2*SRTT to reduce spurious probes caused by host scheduling and processing variance on very small RTTs. Zero selects the baseline. Genuine loss probing may be later by that bounded allowance, always capped by the existing RTO; no-SRTT fallback, single-packet peer ACK delay, short-packet ACK floor, fresh-RTT/one-probe expiry gates and congestion accounting remain governed separately. pto_margin_ack_loss_and_rto_cap_wire and pto_margin_preserves_single_short_and_unsampled_budgets cover those boundaries. 2ms is an implementation choice, not an RFC requirement."
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc8985#section-1"
 quote = '''
-PTO = 2 * SRTT
+This document presents RACK-TLP, a TCP loss detection algorithm that improves upon the widely implemented duplicate acknowledgment (DupAck) counting approach described in [RFC5681] and [RFC6675]; it is RECOMMENDED as an alternative to that earlier approach.
 '''
 
-[[exception]]
-target = "https://www.rfc-editor.org/rfc/rfc8985#section-7.2"
-reason = "Same scoped scheduling/granularity adjustment as the PTO pseudocode equation: sampled multi-packet flights use a caller-configurable conservative margin, default2ms, under the unchanged RTO cap. It trades a bounded extra early-loss-probe delay for reduced spurious probes on lossless low-RTT paths; not a claim that RFC8985 prescribes a2ms constant."
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc8985#section-3.3.1"
 quote = '''
-First, the default PTO interval is 2*SRTT.
+Specifically, RACK-TLP introduces a new dynamic reordering window parameter in time units, and the sender considers a data segment S lost if both of these conditions are met: 1. Another data segment sent later than S has been delivered. 2. S has not been delivered after the estimated round-trip time plus the reordering window. Note that condition (1) implies at least one round trip of time has elapsed since S has been sent.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc8985#section-3.3.2"
+quote = '''
+The reordering window SHOULD be set to zero if no reordering has been observed on the connection so far, and either (a) three segments have been SACKed since the last recovery or (b) the sender is already in fast or RTO recovery.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc8985#section-3.3.2"
+quote = '''
+Otherwise, the reordering window SHOULD start from a small fraction of the round-trip time or zero if no round-trip time estimate is available.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc8985#section-3.3.2"
+quote = '''
+The RACK reordering window SHOULD adaptively increase (using the algorithm in "Step 4: Update RACK reordering window" below) if the sender receives a Duplicate Selective Acknowledgment (DSACK) option [RFC2883].
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc8985#section-3.3.2"
+quote = '''
+The RACK reordering window MUST be bounded, and this bound SHOULD be SRTT.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc8985#section-4"
+quote = '''
+The connection MUST use selective acknowledgment (SACK) options [RFC2018], and the sender MUST keep SACK scoreboard information on a per-connection basis ("SACK scoreboard" has the same meaning here as in [RFC6675], Section 3).
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc8985#section-4"
+quote = '''
+For each data segment sent, the sender MUST store its most recent transmission time with a timestamp whose granularity is finer than 1/4 of the minimum RTT of the connection.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc8985#section-4"
+quote = '''
+RACK DSACK-based reordering window adaptation is RECOMMENDED but is not required.
 '''
 
 [[spec]]
@@ -21,158 +61,279 @@ TLP requires RACK.
 '''
 
 [[spec]]
-target = "https://www.rfc-editor.org/rfc/rfc8985#section-6.1"
+target = "https://www.rfc-editor.org/rfc/rfc8985#section-5.1"
 quote = '''
-Upon transmitting a new segment or retransmitting an old segment,
-record the time in Segment.xmit_ts and set Segment.lost to FALSE.
-Upon retransmitting a segment, set Segment.retransmitted to TRUE.
-'''
-
-[[spec]]
-target = "https://www.rfc-editor.org/rfc/rfc8985#section-6.2"
-quote = '''
-Use the RTT measurements obtained via [RFC6298] or [RFC7323] to
-update the estimated minimum RTT in RACK.min_RTT.
+RACK.segment Among all the segments that have been either selectively or cumulatively acknowledged, the term "RACK.segment" denotes the segment that was sent most recently (including retransmissions).
 '''
 
 [[spec]]
 target = "https://www.rfc-editor.org/rfc/rfc8985#section-5.1"
 quote = '''
-Denotes the time when the full sequence range of RACK.segment was
-selectively or cumulatively acknowledged.
+Denotes the time when the full sequence range of RACK.segment was selectively or cumulatively acknowledged.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc8985#section-5.2"
+quote = '''
+Segment.lost True if the most recent (re)transmission of the segment has been marked as lost and needs to be retransmitted. False otherwise. Segment.retransmitted True if the segment has ever been retransmitted. False otherwise. Segment.xmit_ts The time of the last transmission of a data segment, including retransmissions, if any, with a clock granularity specified in the "Requirements" section. A maximum value INFINITE_TS indicates an invalid timestamp that represents that the segment is not currently in flight. Segment.end_seq The next sequence number after the last sequence number of the data segment.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc8985#section-5.3"
+quote = '''
+RACK.xmit_ts The latest transmission timestamp of RACK.segment. RACK.end_seq The Segment.end_seq of RACK.segment. RACK.segs_sacked Returns the total number of segments selectively acknowledged in the SACK scoreboard. RACK.fack The highest selectively or cumulatively acknowledged sequence (i.e., forward acknowledgment). RACK.min_RTT The estimated minimum round-trip time (RTT) of the connection. RACK.rtt The RTT of the most recently delivered segment on the connection (either cumulatively acknowledged or selectively acknowledged) that was not marked as invalid as a possible spurious retransmission. RACK.reordering_seen Indicates whether the sender has detected data segment reordering event(s). RACK.reo_wnd A reordering window computed in the unit of time used for recording segment transmission times. It is used to defer the moment at which RACK marks a segment as lost. RACK.dsack_round Indicates if a DSACK option has been received in the latest round trip. RACK.reo_wnd_mult The multiplier applied to adjust RACK.reo_wnd. RACK.reo_wnd_persist The number of loss recoveries before resetting RACK.reo_wnd.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc8985#section-5.3"
+quote = '''
+TLP.is_retrans A boolean indicating whether there is an unacknowledged TLP retransmission. TLP.end_seq The value of SND.NXT at the time of sending a TLP probe. TLP.max_ack_delay: The sender's budget for the maximum delayed ACK interval.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc8985#section-5.4"
+quote = '''
+RACK reordering timer A timer that allows RACK to wait for reordering to resolve in order to try to disambiguate reordering from loss when some segments are marked as SACKed. TLP PTO A timer event indicating that an ACK is overdue and the sender should transmit a TLP segment to solicit SACK or ACK feedback. These timers augment the existing timers maintained by a sender, including the RTO timer [RFC6298]. A RACK-TLP sender arms one of these three timers -- RACK reordering timer, TLP PTO timer, or RTO timer -- when it has unacknowledged segments in flight.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc8985#section-6.1"
+quote = '''
+Upon transmitting a new segment or retransmitting an old segment, record the time in Segment.xmit_ts and set Segment.lost to FALSE. Upon retransmitting a segment, set Segment.retransmitted to TRUE.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc8985#section-6.1"
+quote = '''
+RACK_transmit_new_data(Segment): Segment.xmit_ts = Now() Segment.lost = FALSE RACK_retransmit_data(Segment): Segment.retransmitted = TRUE Segment.xmit_ts = Now() Segment.lost = FALSE
 '''
 
 [[spec]]
 target = "https://www.rfc-editor.org/rfc/rfc8985#section-6.2"
 quote = '''
-Given the information provided in an ACK, each segment
-cumulatively ACKed or SACKed is marked as delivered in the
-scoreboard.
+Use the RTT measurements obtained via [RFC6298] or [RFC7323] to update the estimated minimum RTT in RACK.min_RTT.
 '''
 
 [[spec]]
 target = "https://www.rfc-editor.org/rfc/rfc8985#section-6.2"
 quote = '''
-To avoid spurious inferences, ignore a segment as invalid if any of
-its sequence range has been retransmitted before and if either of two
-conditions is true:
-
-1.  The Timestamp Echo Reply field (TSecr) of the ACK's timestamp
-option [RFC7323], if available, indicates the ACK was not
-acknowledging the last retransmission of the segment.
-
-2.  The segment was last retransmitted less than RACK.min_rtt ago.
+The sender SHOULD track a windowed min-filtered estimate of recent RTT measurements that can adapt when migrating to significantly longer paths rather than tracking a simple global minimum of all RTT measurements.
 '''
 
 [[spec]]
 target = "https://www.rfc-editor.org/rfc/rfc8985#section-6.2"
 quote = '''
-Among all the segments newly ACKed or SACKed by this ACK that pass
-the checks above, update the RACK.rtt to be the RTT sample calculated
-using this ACK.  Furthermore, record the most recent Segment.xmit_ts
-in RACK.xmit_ts if it is ahead of RACK.xmit_ts.  If Segment.xmit_ts
-equals RACK.xmit_ts (e.g., due to clock granularity limits), then
-compare Segment.end_seq and RACK.end_seq to break the tie when
-deciding whether to update the RACK.segment's associated state.
+Given the information provided in an ACK, each segment cumulatively ACKed or SACKed is marked as delivered in the scoreboard.
 '''
 
 [[spec]]
 target = "https://www.rfc-editor.org/rfc/rfc8985#section-6.2"
 quote = '''
-If a never-retransmitted segment
-that's below RACK.fack is (selectively or cumulatively) acknowledged,
-it has been delivered out of order.  The sender sets
-RACK.reordering_seen to TRUE if such a segment is identified.
+To avoid spurious inferences, ignore a segment as invalid if any of its sequence range has been retransmitted before and if either of two conditions is true: 1. The Timestamp Echo Reply field (TSecr) of the ACK's timestamp option [RFC7323], if available, indicates the ACK was not acknowledging the last retransmission of the segment. 2. The segment was last retransmitted less than RACK.min_rtt ago.
 '''
 
 [[spec]]
 target = "https://www.rfc-editor.org/rfc/rfc8985#section-6.2"
 quote = '''
-Otherwise, if some reordering has been observed, then RACK does not
-trigger fast recovery based on DupThresh.
+Among all the segments newly ACKed or SACKed by this ACK that pass the checks above, update the RACK.rtt to be the RTT sample calculated using this ACK. Furthermore, record the most recent Segment.xmit_ts in RACK.xmit_ts if it is ahead of RACK.xmit_ts. If Segment.xmit_ts equals RACK.xmit_ts (e.g., due to clock granularity limits), then compare Segment.end_seq and RACK.end_seq to break the tie when deciding whether to update the RACK.segment's associated state.
 '''
 
 [[spec]]
 target = "https://www.rfc-editor.org/rfc/rfc8985#section-6.2"
 quote = '''
-If RACK.dsack_round is not None AND
-SND.UNA >= RACK.dsack_round:
-RACK.dsack_round = None
-/* Grow the reordering window per round that sees DSACK.
-Reset the window after 16 DSACK-free recoveries */
-If RACK.dsack_round is None AND
-any DSACK option is present on latest received ACK:
-RACK.dsack_round = SND.NXT
-RACK.reo_wnd_mult += 1
-RACK.reo_wnd_persist = 16
+RACK_sent_after(t1, seq1, t2, seq2): If t1 > t2: Return true Else if t1 == t2 AND seq1 > seq2: Return true Else: Return false
 '''
 
 [[spec]]
 target = "https://www.rfc-editor.org/rfc/rfc8985#section-6.2"
 quote = '''
-Else if exiting Fast or RTO recovery:
-RACK.reo_wnd_persist -= 1
-If RACK.reo_wnd_persist <= 0:
-RACK.reo_wnd_mult = 1
+RACK_update(): For each Segment newly acknowledged, cumulatively or selectively, in ascending order of Segment.xmit_ts: rtt = Now() - Segment.xmit_ts If Segment.retransmitted is TRUE: If ACK.ts_option.echo_reply < Segment.xmit_ts: Continue If rtt < RACK.min_rtt: Continue RACK.rtt = rtt If RACK_sent_after(Segment.xmit_ts, Segment.end_seq RACK.xmit_ts, RACK.end_seq): RACK.xmit_ts = Segment.xmit_ts RACK.end_seq = Segment.end_seq
 '''
 
 [[spec]]
 target = "https://www.rfc-editor.org/rfc/rfc8985#section-6.2"
 quote = '''
-RACK_detect_loss():
-timeout = 0
-RACK.reo_wnd = RACK_update_reo_wnd()
-For each segment, Segment, not acknowledged yet:
-If RACK_sent_after(RACK.xmit_ts, RACK.end_seq,
-Segment.xmit_ts, Segment.end_seq):
-remaining = Segment.xmit_ts + RACK.rtt +
-RACK.reo_wnd - Now()
-If remaining <= 0:
-Segment.lost = TRUE
-Segment.xmit_ts = INFINITE_TS
-Else:
-timeout = max(remaining, timeout)
-Return timeout
+If a never-retransmitted segment that's below RACK.fack is (selectively or cumulatively) acknowledged, it has been delivered out of order. The sender sets RACK.reordering_seen to TRUE if such a segment is identified.
 '''
 
 [[spec]]
 target = "https://www.rfc-editor.org/rfc/rfc8985#section-6.2"
 quote = '''
-When an ACK
-is received or the RACK reordering timer expires, call
-RACK_detect_loss_and_arm_timer().
+RACK_detect_reordering(): For each Segment newly acknowledged, cumulatively or selectively, in ascending order of Segment.end_seq: If Segment.end_seq > RACK.fack: RACK.fack = Segment.end_seq Else if Segment.end_seq < RACK.fack AND Segment.retransmitted is FALSE: RACK.reordering_seen = TRUE
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc8985#section-6.2"
+quote = '''
+If no reordering has been observed based on the previous step, then one way the sender can enter fast recovery is when the number of SACKed segments matches or exceeds DupThresh (similar to [RFC6675]). Furthermore, when no reordering has been observed, the RACK.reo_wnd is set to 0 both upon entering and during fast recovery or RTO recovery.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc8985#section-6.2"
+quote = '''
+Otherwise, if some reordering has been observed, then RACK does not trigger fast recovery based on DupThresh.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc8985#section-6.2"
+quote = '''
+Whether or not reordering has been observed, RACK uses the reordering window to assess whether any segments can be marked as lost. As a consequence, the sender also enters fast recovery when there are any number of SACKed segments, as long as the reorder window has passed for some non-SACKed segments.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc8985#section-6.2"
+quote = '''
+When the reordering window is not set to 0, it starts with a conservative RACK.reo_wnd of RACK.min_RTT/4.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc8985#section-6.2"
+quote = '''
+The RACK.reo_wnd increases linearly for every round trip in which the sender receives some DSACK option so that after N round trips in which a DSACK is received, the RACK.reo_wnd becomes (N+1) * min_RTT / 4, with an upper-bound of SRTT.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc8985#section-6.2"
+quote = '''
+Therefore, RACK persists using the inflated RACK.reo_wnd for up to 16 loss recoveries, after which it resets RACK.reo_wnd to its starting value, min_RTT / 4.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc8985#section-6.2"
+quote = '''
+To track the linear scaling factor for the adaptive reordering window, RACK uses the variable RACK.reo_wnd_mult, which is initialized to 1 and adapts with the observed reordering.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc8985#section-6.2"
+quote = '''
+If RACK.dsack_round is not None AND SND.UNA >= RACK.dsack_round: RACK.dsack_round = None /* Grow the reordering window per round that sees DSACK. Reset the window after 16 DSACK-free recoveries */ If RACK.dsack_round is None AND any DSACK option is present on latest received ACK: RACK.dsack_round = SND.NXT RACK.reo_wnd_mult += 1 RACK.reo_wnd_persist = 16
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc8985#section-6.2"
+quote = '''
+Else if exiting Fast or RTO recovery: RACK.reo_wnd_persist -= 1 If RACK.reo_wnd_persist <= 0: RACK.reo_wnd_mult = 1
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc8985#section-6.2"
+quote = '''
+If RACK.reordering_seen is FALSE: If in Fast or RTO recovery: Return 0 Else if RACK.segs_sacked >= DupThresh: Return 0 Return min(RACK.reo_wnd_mult * RACK.min_RTT / 4, SRTT)
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc8985#section-6.2"
+quote = '''
+More precisely, RACK marks a segment as lost if: RACK.xmit_ts >= Segment.xmit_ts AND RACK.xmit_ts - Segment.xmit_ts + (now - RACK.ack_ts) >= RACK.reo_wnd Solving this second condition for "now", the moment at which a segment is marked as lost, yields: now >= Segment.xmit_ts + RACK.reo_wnd + (RACK.ack_ts - RACK.xmit_ts) Then (RACK.ack_ts - RACK.xmit_ts) is the round-trip time of the most recently (re)transmitted segment that's been delivered. When segments are delivered in order, the most recently (re)transmitted segment that's been delivered is also the most recently delivered; hence, RACK.rtt == RACK.ack_ts - RACK.xmit_ts. But if segments were reordered, then the segment delivered most recently was sent before the most recently (re)transmitted segment. Hence, RACK.rtt > (RACK.ack_ts - RACK.xmit_ts). Since RACK.RTT >= (RACK.ack_ts - RACK.xmit_ts), the previous equation reduces to saying that the sender can declare a segment lost when: now >= Segment.xmit_ts + RACK.reo_wnd + RACK.rtt In turn, that is equivalent to stating that a RACK sender should declare a segment lost when: Segment.xmit_ts + RACK.rtt + RACK.reo_wnd - now <= 0
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc8985#section-6.2"
+quote = '''
+For timely loss detection, it is RECOMMENDED that the sender install a reordering timer.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc8985#section-6.2"
+quote = '''
+This timer expires at the earliest moment when RACK would conclude that all the unacknowledged segments within the reordering window were lost.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc8985#section-6.2"
+quote = '''
+When an ACK is received or the RACK reordering timer expires, call RACK_detect_loss_and_arm_timer().
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc8985#section-6.2"
+quote = '''
+RACK_detect_loss(): timeout = 0 RACK.reo_wnd = RACK_update_reo_wnd() For each segment, Segment, not acknowledged yet: If RACK_sent_after(RACK.xmit_ts, RACK.end_seq, Segment.xmit_ts, Segment.end_seq): remaining = Segment.xmit_ts + RACK.rtt + RACK.reo_wnd - Now() If remaining <= 0: Segment.lost = TRUE Segment.xmit_ts = INFINITE_TS Else: timeout = max(remaining, timeout) Return timeout
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc8985#section-6.2"
+quote = '''
+RACK_detect_loss_and_arm_timer(): timeout = RACK_detect_loss() If timeout != 0 Arm the RACK timer to call RACK_detect_loss_and_arm_timer() after timeout
 '''
 
 [[spec]]
 target = "https://www.rfc-editor.org/rfc/rfc8985#section-6.3"
 quote = '''
-Upon RTO timer expiration, RACK marks the first outstanding segment
-as lost (since it was sent an RTO ago); for all the other segments,
-RACK only marks the segment as lost if the time elapsed since the
-segment was transmitted is at least the sum of the recent RTT and the
-reordering window.
+Upon RTO timer expiration, RACK marks the first outstanding segment as lost (since it was sent an RTO ago); for all the other segments, RACK only marks the segment as lost if the time elapsed since the segment was transmitted is at least the sum of the recent RTT and the reordering window.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc8985#section-6.3"
+quote = '''
+RACK_mark_losses_on_RTO(): For each segment, Segment, not acknowledged yet: If SEG.SEQ == SND.UNA OR Segment.xmit_ts + RACK.rtt + RACK.reo_wnd - Now() <= 0: Segment.lost = TRUE
 '''
 
 [[spec]]
 target = "https://www.rfc-editor.org/rfc/rfc8985#section-7.1"
 quote = '''
-Reset TLP.is_retrans and TLP.end_seq when initiating a connection,
-fast recovery, or RTO recovery.
+Reset TLP.is_retrans and TLP.end_seq when initiating a connection, fast recovery, or RTO recovery.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc8985#section-7.1"
+quote = '''
+TLP_init(): TLP.end_seq = None TLP.is_retrans = false
 '''
 
 [[spec]]
 target = "https://www.rfc-editor.org/rfc/rfc8985#section-7.2"
 quote = '''
-TLP_calc_PTO():
-If SRTT is available:
-PTO = 2 * SRTT
-If FlightSize is one segment:
-PTO += TLP.max_ack_delay
-Else:
-PTO = 1 sec
+The sender SHOULD start or restart a loss probe PTO timer after transmitting new data (that was not itself a loss probe) or upon receiving an ACK that cumulatively acknowledges new data unless it is already in fast recovery, RTO recovery, or segments have been SACKed (i.e., RACK.segs_sacked is not zero).
+'''
 
-If Now() + PTO > TCP_RTO_expiration():
-PTO = TCP_RTO_expiration() - Now()
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc8985#section-7.2"
+quote = '''
+First, the default PTO interval is 2*SRTT.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc8985#section-7.2"
+quote = '''
+Second, when there is no SRTT estimate available, the PTO SHOULD be 1 second.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc8985#section-7.2"
+quote = '''
+Third, when the FlightSize is one segment, the sender MAY inflate the PTO by TLP.max_ack_delay to accommodate a potentially delayed acknowledgment and reduce the risk of spurious retransmissions.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc8985#section-7.2"
+quote = '''
+Finally, if the time at which an RTO would fire (here denoted as "TCP_RTO_expiration()") is sooner than the computed time for the PTO, then the sender schedules a TLP to be sent at that RTO time.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc8985#section-7.2"
+quote = '''
+Summarizing these considerations in pseudocode form, a sender SHOULD use the following logic to select the duration of a PTO:
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc8985#section-7.2"
+quote = '''
+TLP_calc_PTO(): If SRTT is available: PTO = 2 * SRTT If FlightSize is one segment: PTO += TLP.max_ack_delay Else: PTO = 1 sec If Now() + PTO > TCP_RTO_expiration(): PTO = TCP_RTO_expiration() - Now()
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc8985#section-7.2"
+quote = '''
+PTO = 2 * SRTT
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc8985#section-7.3"
+quote = '''
+When the PTO timer expires, the sender MUST check whether both of the following conditions are met before sending a loss probe:
 '''
 
 [[spec]]
@@ -184,79 +345,131 @@ First, there is no other previous loss probe still in flight.
 [[spec]]
 target = "https://www.rfc-editor.org/rfc/rfc8985#section-7.3"
 quote = '''
-Second, the sender has obtained an RTT measurement since the last
-loss probe transmission or the start of the connection, whichever
-was later.
+Second, the sender has obtained an RTT measurement since the last loss probe transmission or the start of the connection, whichever was later.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc8985#section-7.3"
+quote = '''
+If either one of these two conditions is not met, then the sender MUST skip sending a loss probe and MUST proceed to re-arm the RTO timer, as specified at the end of this section.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc8985#section-7.3"
+quote = '''
+If both conditions are met, then the sender SHOULD transmit a previously unsent data segment, if one exists and the receive window allows, and increment the FlightSize accordingly.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc8985#section-7.3"
+quote = '''
+If such an unsent segment is not available, then the sender SHOULD retransmit the highest-sequence segment sent so far and set TLP.is_retrans to true.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc8985#section-7.3"
+quote = '''
+The sender MUST follow the RACK transmission procedures in the "Upon Transmitting a Data Segment" section upon sending either a retransmission or a new data loss probe.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc8985#section-7.3"
+quote = '''
+After attempting to send a loss probe, regardless of whether a loss probe was sent, the sender MUST re-arm the RTO timer, not the PTO timer, if the FlightSize is not zero.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc8985#section-7.3"
+quote = '''
+TLP_send_probe(): If TLP.end_seq is None and Sender has taken a new RTT sample since last probe or the start of connection: TLP.is_retrans = false Segment = send buffer segment starting at SND.NXT If Segment exists and fits the peer receive window limit: /* Transmit the lowest-sequence unsent Segment */ Transmit Segment RACK_transmit_data(Segment) TLP.end_seq = SND.NXT Increase FlightSize by Segment length Else: /* Retransmit the highest-sequence Segment sent */ Segment = send buffer segment ending at SND.NXT Transmit Segment RACK_retransmit_data(Segment) TLP.end_seq = SND.NXT TLP.is_retrans = true If FlightSize is not zero: Rearm RTO timer to fire at timeout = now + RTO
 '''
 
 [[spec]]
 target = "https://www.rfc-editor.org/rfc/rfc8985#section-7.4.1"
 quote = '''
-More specifically, RACK_detect_loss() (Step 5) would mark those
-earlier segments as lost.  Then the sender would trigger a fast
-recovery to recover those losses.
+More specifically, RACK_detect_loss() (Step 5) would mark those earlier segments as lost. Then the sender would trigger a fast recovery to recover those losses.
 '''
 
 [[spec]]
 target = "https://www.rfc-editor.org/rfc/rfc8985#section-7.4.2"
 quote = '''
-TLP_process_ack(ACK):
-If TLP.end_seq is not None AND ACK's ack. number >= TLP.end_seq:
-If not TLP.is_retrans:
-TLP.end_seq = None    /* TLP of new data delivered */
-Else if ACK has a DSACK option matching TLP.end_seq:
-TLP.end_seq = None    /* Case 1, above */
-Else If ACK's ack. number > TLP.end_seq:
-TLP.end_seq = None    /* Repaired the single loss */
-(Invoke congestion control to react to
-the loss event the probe has repaired)
-Else If ACK is a DupAck without any SACK option:
-TLP.end_seq = None     /* Case 2, above */
+If the TLP sender does not receive such an indication, then it MUST assume that the original data segment, the TLP retransmission, or a corresponding ACK was lost for congestion control purposes.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc8985#section-7.4.2"
+quote = '''
+If the TLP retransmission is spurious, a receiver that uses DSACK would return an ACK that covers TLP.end_seq with a DSACK option (Case 1). If the receiver does not support DSACK, it would return a DupAck without any SACK option (Case 2). If the sender receives an ACK matching either case, then the sender estimates that the receiver received both the original data segment and the TLP probe retransmission. The sender considers the TLP episode to be done and records that fact by setting TLP.end_seq to None. Upon receiving an ACK that covers some sequence number after TLP.end_seq, the sender should have received any ACKs for the original segment and TLP probe retransmission segment. At that time, if the TLP.end_seq is still set and thus indicates that the TLP probe retransmission remains unacknowledged, then the sender should presume that at least one of its data segments was lost.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc8985#section-7.4.2"
+quote = '''
+The sender then SHOULD invoke a congestion control response equivalent to a fast recovery.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc8985#section-7.4.2"
+quote = '''
+TLP_process_ack(ACK): If TLP.end_seq is not None AND ACK's ack. number >= TLP.end_seq: If not TLP.is_retrans: TLP.end_seq = None /* TLP of new data delivered */ Else if ACK has a DSACK option matching TLP.end_seq: TLP.end_seq = None /* Case 1, above */ Else If ACK's ack. number > TLP.end_seq: TLP.end_seq = None /* Repaired the single loss */ (Invoke congestion control to react to the loss event the probe has repaired) Else If ACK is a DupAck without any SACK option: TLP.end_seq = None /* Case 2, above */
 '''
 
 [[spec]]
 target = "https://www.rfc-editor.org/rfc/rfc8985#section-8"
 quote = '''
-The RACK reordering timer, the TLP PTO timer, the RTO, and Zero
-Window Probe (ZWP) timer [RFC793] are mutually exclusive and are used
-in different scenarios.
+The RACK reordering timer, the TLP PTO timer, the RTO, and Zero Window Probe (ZWP) timer [RFC793] are mutually exclusive and are used in different scenarios.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc8985#section-8"
+quote = '''
+When arming a RACK reordering timer or TLP PTO timer, the sender SHOULD cancel any other pending timers.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc8985#section-9.2"
+quote = '''
+Therefore, the algorithm [RFC6675] MUST NOT be used with RACK-TLP; instead, a modified recovery algorithm that carefully addresses such a case is needed.
 '''
 
 [[spec]]
 target = "https://www.rfc-editor.org/rfc/rfc8985#section-9.3"
 quote = '''
-The only exception -- the only way in which RACK-TLP modulates the
-congestion control algorithm -- is that one outstanding loss probe
-can be sent even if the congestion window is fully used.  However,
-this temporary overcommit is accounted for and credited in the in-
-flight data tracked for congestion control, so that congestion
-control will erase the overcommit upon the next ACK.
+A segment marked as lost by RACK-TLP MUST NOT be retransmitted until congestion control deems this appropriate.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc8985#section-9.3"
+quote = '''
+The Proportional Rate Reduction (PRR) algorithm [RFC6937] is RECOMMENDED for the specific congestion control actions taken upon the losses detected by RACK-TLP.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc8985#section-9.3"
+quote = '''
+In the absence of PRR [RFC6937], when RACK-TLP detects a lost retransmission, the congestion control MUST trigger an additional congestion response per the aforementioned principle in [RFC5681].
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc8985#section-9.3"
+quote = '''
+If multiple original transmissions or retransmissions were lost in a window, the congestion control specified in [RFC5681] only reacts once per window.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc8985#section-9.3"
+quote = '''
+The only exception -- the only way in which RACK-TLP modulates the congestion control algorithm -- is that one outstanding loss probe can be sent even if the congestion window is fully used. However, this temporary overcommit is accounted for and credited in the in-flight data tracked for congestion control, so that congestion control will erase the overcommit upon the next ACK.
 '''
 
 [[spec]]
 target = "https://www.rfc-editor.org/rfc/rfc8985#section-9.4"
 quote = '''
-To mitigate this
-complication, before sending a TLP loss probe retransmission, the
-sender should attempt to wait long enough that the receiver has sent
-any delayed ACKs that it is withholding.
+To mitigate this complication, before sending a TLP loss probe retransmission, the sender should attempt to wait long enough that the receiver has sent any delayed ACKs that it is withholding.
 '''
 
 [[spec]]
-target = "https://www.rfc-editor.org/rfc/rfc8985#section-9.3"
+target = "https://www.rfc-editor.org/rfc/rfc8985#section-10"
 quote = '''
-If multiple original transmissions or retransmissions were lost in a
-window, the congestion control specified in [RFC5681] only reacts
-once per window.
-'''
-
-[[spec]]
-target = "https://www.rfc-editor.org/rfc/rfc8985#section-6.2"
-quote = '''
-If RACK.reordering_seen is FALSE:
-If in Fast or RTO recovery:
-Return 0
-Else if RACK.segs_sacked >= DupThresh:
-Return 0
-Return min(RACK.reo_wnd_mult * RACK.min_RTT / 4, SRTT)
+Additionally, RACK-TLP has a lower risk profile than the loss recovery algorithm [RFC6675] because it is not vulnerable to ACK-splitting attacks [SCWA99]: for an MSS-sized segment sent, the receiver or the attacker might send MSS ACKs that selectively or cumulatively acknowledge one additional byte per ACK. This would not fool RACK. In such a scenario, RACK.xmit_ts would not advance because all the sequence ranges within the segment were transmitted at the same time and thus carry the same transmission timestamp. In other words, SACKing only one byte of a segment or SACKing the segment in entirety have the same effect with RACK.
 '''

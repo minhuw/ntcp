@@ -1,0 +1,345 @@
+{
+  "rfc": 8961,
+  "document_status": "Best Current Practice",
+  "scope": "Full operative document: high-level requirements for primary/last-resort time-based loss detection (RTO) — conservative >=1s initial RTO without path latency knowledge, multi-observation FT-based RTO estimation, continuous once-per-RTT and sparse-exchange FT sampling cadence, non-data exchange FT sampling, Karn's rule forbidding ambiguous retransmission FT samples and TCP Timestamp disambiguation, congestion-control response on RTO with post-facto spurious-RTO reversal (F-RTO/D-SACK + RFC 4015 Step 9), exponential RTO backoff with backoff removal on subsequent non-retransmitted data delivery, and >=60s maximum RTO ceiling (Sections 1-8; no appendices). IETF future-specification/consensus guidance (Section 2), non-TCP multihomed/multipath SCTP/MP-TCP applicability (Section 3(S.3)), and declined non-congestion pre-detection / RTO-backoff-reversal exceptions (Section 4(3)/(4)) are recorded as explicit exceptions.",
+  "scope_kind": "full-operative",
+  "text_sha256": "f3143fc52f90dfd51855d69d488d6378f92b833c86aabd9cfc55aeb35544c4e2",
+  "paragraphs": [
+    {
+      "id": "8961-1-context-1",
+      "section": "1",
+      "quote": "As a network of networks, the Internet consists of a large variety of links and systems that support a wide variety of tasks and workloads. The service provided by the network varies from best-effort delivery among loosely connected components to highly predictable delivery within controlled environments (e.g., between physically connected nodes, within a tightly controlled data center). Each path through the network has a set of path properties, e.g., available capacity, delay, and packet loss. Given the range of networks that make up the Internet, these properties range from largely static to highly dynamic. This document provides guidelines for developing an understanding of one path property: packet loss. In particular, we offer guidelines for developing and implementing time-based loss detectors that have been gradually learned over the last several decades. We focus on the general case where the loss properties of a path are (a) unknown a priori and (b) dynamically varying over time. Further, while there are numerous root causes of packet loss, we leverage the conservative notion that loss is an implicit indication of congestion [RFC5681]. While this stance is not always correct, as a general assumption it has historically served us well [Jac88]. As we discuss further in Section 2, the guidelines in this document should be viewed as a general default for unicast communication across best-effort networks and not as optimal -- or even applicable -- for all situations. Given that packet loss is routine in best-effort networks, loss detection is a crucial activity for many protocols and applications and is generally undertaken for two major reasons: (1) Ensuring reliable data delivery This requires a data sender to develop an understanding of which transmitted packets have not arrived at the receiver. This knowledge allows the sender to retransmit missing data. (2) Congestion control As we mention above, packet loss is often taken as an implicit indication that the sender is transmitting too fast and is overwhelming some portion of the network path. Data senders can therefore use loss to trigger transmission rate reductions. Various mechanisms are used to detect losses in a packet stream. Often, we use continuous or periodic acknowledgments from the recipient to inform the sender's notion of which pieces of data are missing. However, despite our best intentions and most robust mechanisms, we cannot place ultimate faith in receiving such acknowledgments but can only truly depend on the passage of time. Therefore, our ultimate backstop to ensuring that we detect all loss is a timeout. That is, the sender sets some expectation for how long to wait for confirmation of delivery for a given piece of data. When this time period passes without delivery confirmation, the sender concludes the data was lost in transit. The specifics of time-based loss detection schemes represent a tradeoff between correctness and responsiveness. In other words, we wish to simultaneously: * wait long enough to ensure the detection of loss is correct, and * minimize the amount of delay we impose on applications (before repairing loss) and the network (before we reduce the congestion). Serving both of these goals is difficult, as they pull in opposite directions [AP99]. By not waiting long enough to accurately determine a packet has been lost, we may provide a needed retransmission in a timely manner but risk both sending unnecessary (\"spurious\") retransmissions and needlessly lowering the transmission rate. By waiting long enough that we are unambiguously certain a packet has been lost, we cannot repair losses in a timely manner and we risk prolonging network congestion. Many protocols and applications -- such as TCP [RFC6298], SCTP [RFC4960], and SIP [RFC3261] -- use their own time-based loss detection mechanisms. At this point, our experience leads to a recognition that often specific tweaks that deviate from standardized time-based loss detectors do not materially impact network safety with respect to congestion control [AP99]. Therefore, in this document we outline a set of high-level, protocol-agnostic requirements for time-based loss detection. The intent is to provide a safe foundation on which implementations have the flexibility to instantiate mechanisms that best realize their specific goals.",
+      "status": "context",
+      "reason": "Introductory overview of Internet path diversity, packet loss as an implicit congestion signal [RFC5681, Jac88], the two goals of loss detection (reliable delivery and congestion control), timeouts as ultimate backstop, correctness-vs-responsiveness tradeoff [AP99], and high-level protocol-agnostic document intent; all operative requirements are audited in Sections 2-4."
+    },
+    {
+      "id": "8961-1.1-context-1",
+      "section": "1.1",
+      "quote": "The key words \"MUST\", \"MUST NOT\", \"REQUIRED\", \"SHALL\", \"SHALL NOT\", \"SHOULD\", \"SHOULD NOT\", \"RECOMMENDED\", \"NOT RECOMMENDED\", \"MAY\", and \"OPTIONAL\" in this document are to be interpreted as described in BCP 14 [RFC2119] [RFC8174] when, and only when, they appear in all capitals, as shown here.",
+      "status": "context",
+      "reason": "BCP 14 [RFC2119] [RFC8174] requirement-level vocabulary boilerplate (specification-reader terminology, not packet-processing behavior; not extracted by Duvet)."
+    },
+    {
+      "id": "8961-2-context-1",
+      "section": "2",
+      "quote": "This document is different from the way we ideally like to engineer systems. Usually, we strive to understand high-level requirements as a starting point. We then methodically engineer specific protocols, algorithms, and systems that meet these requirements. Within the IETF standards process, we have derived many time-based loss detection schemes without the benefit of some over-arching requirements document -- because we had no idea how to write such a document! Therefore, we made the best specific decisions we could in response to specific needs. At this point, however, the community's experience has matured to the point where we can define a set of general, high-level requirements for time-based loss detection schemes. We now understand how to separate the strategies these mechanisms use that are crucial for network safety from those small details that do not materially impact network safety. The requirements in this document may not be appropriate in all cases. In particular, the guidelines in Section 4 are concerned with the general case, but specific situations may allow for more flexibility in terms of loss detection because specific facets of the environment are known (e.g., when operating over a single physical link or within a tightly controlled data center). Therefore, variants, deviations, or wholly different time-based loss detectors may be necessary or useful in some cases. The correct way to view this document is as the default case and not as one-size-fits-all guidance that is optimal in all cases. Adding a requirements umbrella to a body of existing specifications is inherently messy and we run the risk of creating inconsistencies with both past and future mechanisms. Therefore, we make the following statements about the relationship of this document to past and future specifications: * This document does not update or obsolete any existing RFC. These previous specifications -- while generally consistent with the requirements in this document -- reflect community consensus, and this document does not change that consensus.",
+      "status": "context",
+      "reason": "Historical context explaining why IETF derived time-based loss detectors before this umbrella document, default-case framing vs controlled environments, lead-in to past/future specification relationships, and non-obsoletion statement for existing RFCs."
+    },
+    {
+      "id": "8961-2-future-specs-should",
+      "section": "2",
+      "quote": "* The requirements in this document are meant to provide for network safety and, as such, SHOULD be used by all future time-based loss detection mechanisms.",
+      "status": "exception",
+      "reason": "IETF specification-author scope guidance governing future time-based loss detection specifications rather than an endpoint protocol requirement. ntcp implements TCP RTO (RFC 6298) and RACK-TLP (RFC 8985); every Section 4 runtime requirement is audited individually under rfc8961#section-4.",
+      "target": "https://www.rfc-editor.org/rfc/rfc8961#section-2"
+    },
+    {
+      "id": "8961-2-context-2",
+      "section": "2",
+      "quote": "* The requirements in this document may not be appropriate in all cases; therefore, deviations and variants may be necessary in the future (hence the \"SHOULD\" in the last bullet).",
+      "status": "context",
+      "reason": "Specification-process framing noting that future specifications may need deviations or variants, introducing the consensus-gathering rule immediately following."
+    },
+    {
+      "id": "8961-2-inconsistencies-must",
+      "section": "2",
+      "quote": "However, inconsistencies MUST be (a) explained and (b) gather consensus.",
+      "status": "exception",
+      "reason": "IETF standards-process requirement on specification authors to document and gather consensus for protocol deviations, not an implementable TCP endpoint behavior.",
+      "target": "https://www.rfc-editor.org/rfc/rfc8961#section-2"
+    },
+    {
+      "id": "8961-3-context-1",
+      "section": "3",
+      "quote": "The principles we outline in this document are protocol-agnostic and widely applicable. We make the following scope statements about the application of the requirements discussed in Section 4: (S.1) While there are a bevy of uses for timers in protocols -- from rate-based pacing to connection failure detection and beyond -- this document is focused only on loss detection. (S.2) The requirements for time-based loss detection mechanisms in this document are for the primary or \"last resort\" loss detection mechanism, whether the mechanism is the sole loss repair strategy or works in concert with other mechanisms. While a straightforward time-based loss detector is sufficient for simple protocols like DNS [RFC1034] [RFC1035], more complex protocols often use more advanced loss detectors to aid performance. For instance, TCP and SCTP have methods to detect (and repair) loss based on explicit endpoint state sharing [RFC2018] [RFC4960] [RFC6675]. Such mechanisms often provide more timely and precise loss detection than time-based loss detectors. However, these mechanisms do not obviate the need for a \"retransmission timeout\" or \"RTO\" because, as we discuss in Section 1, only the passage of time can ultimately be relied upon to detect loss. In other words, we ultimately cannot count on acknowledgments to arrive at the data sender to indicate which packets never arrived at the receiver. In cases such as these, we need a time-based loss detector to function as a \"last resort\". Also, note that some recent proposals have incorporated time as a component of advanced loss detection methods either as an aggressive first loss detector in certain situations or in conjunction with endpoint state sharing [DCCM13] [CCDJ20] [IS20]. While these mechanisms can aid timely loss recovery, the protocol ultimately leans on another more conservative timer to ensure reliability when these mechanisms break down. The requirements in this document are only directly applicable to last-resort loss detection. However, we expect that many of the requirements can serve as useful guidelines for more aggressive non-last-resort timers as well. (S.3) The requirements in this document apply only to endpoint-to-endpoint unicast communication. Reliable multicast (e.g., [RFC5740]) protocols are explicitly outside the scope of this document.",
+      "status": "context",
+      "reason": "Scope lead-in and scope boundaries: (S.1) focuses solely on loss detection (excluding pacing and connection-failure timers); (S.2) scopes requirements directly to primary/last-resort RTO loss detection rather than explicit state-sharing [RFC2018, RFC6675] or aggressive non-last-resort timers (TLP/RACK/QUIC); (S.3) paragraph 1 restricts scope to endpoint-to-endpoint unicast and excludes reliable multicast [RFC5740]."
+    },
+    {
+      "id": "8961-3-s3-multi-endpoint-independent",
+      "section": "3",
+      "quote": "Protocols such as SCTP [RFC4960] and Multipath TCP (MP-TCP) [RFC6182] that communicate in a unicast fashion with multiple specific endpoints can leverage the requirements in this document provided they track state and follow the requirements for each endpoint independently. That is, if host A communicates with addresses B and C, A needs to use independent time-based loss detector instances for traffic sent to B and C.",
+      "status": "exception",
+      "reason": "Non-TCP multihomed/multipath transport applicability clause for protocols such as SCTP [RFC4960] and Multipath TCP [RFC6182] where a single association communicates with multiple peer addresses; ntcp is a single-path unicast TCP stack implementing neither SCTP nor MP-TCP. For completeness, every Connection in ntcp is bound to a single 4-tuple and owns an independent RttEstimator and rto_deadline (connection.rs:1893) with zero cross-endpoint RTT/RTO sharing in Endpoint (verified across independent fast and slow connections in rfc8961_all_seven_section4_invariants).",
+      "target": "https://www.rfc-editor.org/rfc/rfc8961#section-3"
+    },
+    {
+      "id": "8961-3-context-2",
+      "section": "3",
+      "quote": "(S.4) There are cases where state is shared across connections or flows (e.g., [RFC2140] and [RFC3124]). State pertaining to time-based loss detection is often discussed as sharable. These situations raise issues that the simple flow-oriented time-based loss detection mechanism discussed in this document does not consider (e.g., how long to preserve state between connections). Therefore, while the general principles given in Section 4 are likely applicable, sharing time-based loss detection information across flows is outside the scope of this document.",
+      "status": "context",
+      "reason": "Scope boundary (S.4) explicitly placing cross-connection/cross-flow state sharing [RFC2140, RFC3124] outside the scope of this document (ntcp maintains strictly per-connection RTO state with no cross-flow sharing)."
+    },
+    {
+      "id": "8961-4-context-1",
+      "section": "4",
+      "quote": "We now list the requirements that apply when designing primary or last-resort time-based loss detection mechanisms. For historical reasons and ease of exposition, we refer to the time between sending a packet and determining the packet has been lost due to lack of delivery confirmation as the \"retransmission timeout\" or \"RTO\". After the RTO passes without delivery confirmation, the sender may safely assume the packet is lost. However, as discussed above, the detected loss need not be repaired (i.e., the loss could be detected only for congestion control and not reliability purposes). (1) As we note above, loss detection happens when a sender does not receive delivery confirmation within some expected period of time.",
+      "status": "context",
+      "reason": "Section 4 lead-in defining 'retransmission timeout' / 'RTO' terminology, noting that loss detected for congestion control need not be repaired in unreliable protocols, and Requirement (1) opening sentence before the operative initial-RTO rule."
+    },
+    {
+      "id": "8961-4-1-initial-rto",
+      "section": "4",
+      "quote": "In the absence of any knowledge about the latency of a path, the initial RTO MUST be conservatively set to no less than 1 second.",
+      "status": "covered",
+      "reason": "RttEstimator::with_timebase (the sole production constructor, invoked by Connection::new_inner for active, passive, and cookie connections) initializes rto to MIN_RTO (1_000_000 us = 1s scaled in caller ticks) with srtt = None regardless of configured rto_min_us (even subsecond 200ms Linux-compat floors). Verified by connection_tier1_standards_tests.rs::rfc8961_all_seven_section4_invariants (asserting srtt == None, rto >= 1s, and SYN rto_deadline == 1s under rto_min_us = 200_000), plus recovery.rs::configurable_rto_floor_keeps_initial_and_backoff_bounds and connection_tests.rs::tlp_small_rto_floor_preserves_initial_and_syn_timeout_guard.",
+      "target": "https://www.rfc-editor.org/rfc/rfc8961#section-4",
+      "evidence": [
+        "crates/stacks/ntcp/src/recovery.rs::pub(crate) fn with_timebase(minimum: u64, timebase: CallerTimebase) -> Self {",
+        "crates/stacks/ntcp/src/connection_tier1_standards_tests.rs::fn rfc8961_all_seven_section4_invariants() {"
+      ]
+    },
+    {
+      "id": "8961-4-context-2",
+      "section": "4",
+      "quote": "Correctness is of the utmost importance when transmitting into a network with unknown properties because: * Premature loss detection can trigger spurious retransmits that could cause issues when a network is already congested. * Premature loss detection can needlessly cause congestion control to dramatically lower the sender's allowed transmission rate, especially since the rate is already likely low at this stage of the communication. Recovering from such a rate change can take a relatively long time. * Finally, as discussed below, sometimes using time-based loss detection and retransmissions can cause ambiguities in assessing the latency of a network path. Therefore, it is especially important for the first latency sample to be free of ambiguities such that there is a baseline for the remainder of the communication. The specific constant (1 second) comes from the analysis of Internet round-trip times (RTTs) found in Appendix A of [RFC6298]. (2) We now specify four requirements that pertain to setting an expected time interval for delivery confirmation. Often, measuring the time required for delivery confirmation is framed as assessing the RTT of the network path. The RTT is the minimum amount of time required to receive delivery confirmation and also often follows protocol behavior whereby acknowledgments are generated quickly after data arrives. For instance, this is the case for the RTO used by TCP [RFC6298] and SCTP [RFC4960]. However, this is somewhat misleading, and the expected latency is better framed as the \"feedback time\" (FT). In other words, the expectation is not always simply a network property; it can include additional time before a sender should reasonably expect a response. For instance, consider a UDP-based DNS request from a client to a recursive resolver [RFC1035]. When the request can be served from the resolver's cache, the feedback time (FT) likely well approximates the network RTT between the client and resolver. However, on a cache miss, the resolver will request the needed information from one or more authoritative DNS servers, which will non-trivially increase the FT compared to the network RTT between the client and resolver. Therefore, we express the requirements in terms of FT. Again, for ease of exposition, we use \"RTO\" to indicate the interval between a packet transmission and the decision that the packet has been lost, regardless of whether the packet will be retransmitted.",
+      "status": "context",
+      "reason": "Rationale bullets explaining why the 1-second initial RTO prevents premature spurious retransmits, premature congestion-window collapse, and first-sample ambiguity [RFC6298 Appendix A], plus Requirement (2) lead-in framing expected delivery latency as 'feedback time' (FT) with a DNS recursive-resolver cache-miss example."
+    },
+    {
+      "id": "8961-4-2a-multi-sample-rto",
+      "section": "4",
+      "quote": "(a) The RTO SHOULD be set based on multiple observations of the FT when available.",
+      "status": "covered",
+      "reason": "RttEstimator::sample implements RFC 6298 EWMA smoothing (SRTT alpha=1/8, RTTVAR beta=1/4, RTO = SRTT + max(G, 4*RTTVAR)), blending multiple recent FT/RTT observations into SRTT and variance (and fast_path::update_fast_rtt_inner mirrors the exact same EWMA synced back via sync_from_fast). Verified by connection_tier1_standards_tests.rs::rfc8961_all_seven_section4_invariants (blending handshake, 200ms, and 400ms observations and asserting slow_srtt_1 < slow_srtt_2 < 400_000 and rto growth) and recovery.rs::rtt_vectors_and_backoff.",
+      "target": "https://www.rfc-editor.org/rfc/rfc8961#section-4",
+      "evidence": [
+        "crates/stacks/ntcp/src/recovery.rs::pub(crate) fn sample(&mut self, rtt_ticks: u64) {",
+        "crates/stacks/ntcp/src/connection_tier1_standards_tests.rs::fn rfc8961_all_seven_section4_invariants() {"
+      ]
+    },
+    {
+      "id": "8961-4-context-3",
+      "section": "4",
+      "quote": "In other words, the RTO should represent an empirically derived reasonable amount of time that the sender should wait for delivery confirmation before deciding the given data is lost. Network paths are inherently dynamic; therefore, it is crucial to incorporate multiple recent FT samples in the RTO to take into account the delay variation across time. For example, TCP's RTO [RFC6298] would satisfy this requirement due to its use of an exponentially weighted moving average (EWMA) to combine multiple FT samples into a \"smoothed RTT\". In the name of conservativeness, TCP goes further to also include an explicit variance term when computing the RTO. While multiple FT samples are crucial for capturing the delay dynamics of a path, we explicitly do not tightly specify the process -- including the number of FT samples to use and how/when to age samples out of the RTO calculation -- as the particulars could depend on the situation and/or goals of each specific loss detector. Finally, FT samples come from packet exchanges between peers. We encourage protocol designers -- especially for new protocols -- to strive to ensure the feedback is not easily spoofable by on-or off-path attackers such that they can perturb a host's notion of the FT. Ideally, all messages would be cryptographically secure, but given that this is not always possible -- especially in legacy protocols -- using a healthy amount of randomness in the packets is encouraged.",
+      "status": "context",
+      "reason": "Explanatory rationale for (2)(a), TCP [RFC6298] EWMA + variance example, deliberate latitude on sample count/aging, and non-normative protocol-designer encouragement against on-/off-path FT spoofing in new protocols (within TCP, ntcp independently implements RFC 6528 randomized ISNs, randomized per-connection TSval offsets, RFC 5961 ACK validation, and causal-round TSecr validation rejecting forged echoes)."
+    },
+    {
+      "id": "8961-4-2b-sampling-cadence",
+      "section": "4",
+      "quote": "(b) FT observations SHOULD be taken and incorporated into the RTO at least once per RTT or as frequently as data is exchanged in cases where that happens less frequently than once per RTT.",
+      "status": "covered",
+      "reason": "Connection::update_rtt / take_rtt, accept_ack_inner, and fast_path::update_fast_rtt_inner enforce a causal-round gate (sent >= rtt_sample_after) so continuous sliding-window traffic incorporates at least one unambiguous FT sample per RTT into RttEstimator::sample, while sparse exchanges (>1 RTT apart) update RTO on every non-retransmitted exchange. Both halves are verified: connection_tests.rs::rtt_cadence_continuous_delayed_stretched_and_same_tick asserts exact once-per-RTT updates across 8 continuous causal RTTs (w=8/64, ts=false/true, rack=false/true, immediate/delayed/stretched ACKs, forged echoes), and connection_tier1_standards_tests.rs::rfc8961_all_seven_section4_invariants (carrying the existing //= type=test) asserts sparse-exchange updates (>1 RTT apart).",
+      "target": "https://www.rfc-editor.org/rfc/rfc8961#section-4",
+      "evidence": [
+        "crates/stacks/ntcp/src/connection.rs::fn take_rtt(&mut self, sample: u64) {",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn rtt_cadence_continuous_delayed_stretched_and_same_tick() {"
+      ]
+    },
+    {
+      "id": "8961-4-context-4",
+      "section": "4",
+      "quote": "Internet measurements show that taking only a single FT sample per TCP connection results in a relatively poorly performing RTO mechanism [AP99], hence this requirement that the FT be sampled continuously throughout the lifetime of communication. As an example, TCP takes an FT sample roughly once per RTT, or, if using the timestamp option [RFC7323], on each acknowledgment arrival. [AP99] shows that both these approaches result in roughly equivalent performance for the RTO estimator.",
+      "status": "context",
+      "reason": "Empirical rationale [AP99] for continuous FT sampling and TCP once-per-RTT / timestamp [RFC7323] examples."
+    },
+    {
+      "id": "8961-4-2c-non-data-ft",
+      "section": "4",
+      "quote": "(c) FT observations MAY be taken from non-data exchanges.",
+      "status": "covered",
+      "reason": "Connection::transmit_selected_payload arms self.sample on non-data SYN/SYN-ACK (and standalone FIN) control segments, and Connection::accept_ack_inner feeds the resulting non-data exchange RTT into update_rtt (unless syn_timed_out makes the handshake ambiguous), while keepalives do not sample. Verified by connection_tier1_standards_tests.rs::rfc8961_all_seven_section4_invariants (active SYN at t=0 -> passive SYN-ACK received at t=40_000 populates srtt == Some(40_000) with acknowledged == 0).",
+      "target": "https://www.rfc-editor.org/rfc/rfc8961#section-4",
+      "evidence": [
+        "crates/stacks/ntcp/src/connection.rs::if (!response_handshake || syn_ack)",
+        "crates/stacks/ntcp/src/connection_tier1_standards_tests.rs::fn rfc8961_all_seven_section4_invariants() {"
+      ]
+    },
+    {
+      "id": "8961-4-context-5",
+      "section": "4",
+      "quote": "Some protocols use non-data exchanges for various reasons, e.g., keepalives, heartbeats, and control messages. To the extent that the latency of these exchanges mirrors data exchange, they can be leveraged to take FT samples within the RTO mechanism. Such samples can help protocols keep their RTO accurate during lulls in data transmission. However, given that these messages may not be subject to the same delays as data transmission, we do not take a general view on whether this is useful or not.",
+      "status": "context",
+      "reason": "Informative commentary on keepalives, heartbeats, and control messages noting that this document takes no general stance on whether non-data sampling is useful."
+    },
+    {
+      "id": "8961-4-2d-no-ambiguous-ft",
+      "section": "4",
+      "quote": "(d) An RTO mechanism MUST NOT use ambiguous FT samples.",
+      "status": "covered",
+      "reason": "Connection::transmit_selected_payload clears self.sample and sets karn_pending = self.timestamps on any retransmission, Connection::timeout clears self.sample, Rack::record_delivery / deliver restrict ack_sample to !retransmitted && !original_retransmitted() intervals, and accept_ack_inner suppresses ambiguous post-SYN-timeout handshake samples and rejects zero/out-of-range TSecr echoes. Verified by connection_tier1_standards_tests.rs::rfc8961_all_seven_section4_invariants (no-TS retransmitted ACK leaves srtt and backed-off rto unchanged), plus connection_tests.rs::karn_discards_retransmission_samples_but_can_time_fresh_sequence_space and timestamps_rtt_validated_echo_and_karn.",
+      "target": "https://www.rfc-editor.org/rfc/rfc8961#section-4",
+      "evidence": [
+        "crates/stacks/ntcp/src/connection.rs::self.karn_pending = self.timestamps;",
+        "crates/stacks/ntcp/src/connection_tier1_standards_tests.rs::fn rfc8961_all_seven_section4_invariants() {"
+      ]
+    },
+    {
+      "id": "8961-4-context-6",
+      "section": "4",
+      "quote": "Assume two copies of some packet X are transmitted at times t0 and t1. Then, at time t2, the sender receives confirmation that X in fact arrived. In some cases, it is not clear which copy of X triggered the confirmation; hence, the actual FT is either t2-t1 or t2-t0, but which is a mystery.",
+      "status": "context",
+      "reason": "Worked two-copy transmission scenario (t0, t1, t2) illustrating retransmission timing ambiguity directly prior to the Karn MUST NOT rule."
+    },
+    {
+      "id": "8961-4-2d-karn-neither-copy",
+      "section": "4",
+      "quote": "Therefore, in this situation, an implementation MUST NOT use either version of the FT sample and hence not update the RTO (as discussed in [KP87] and [RFC6298]).",
+      "status": "covered",
+      "reason": "Without negotiated timestamps, retransmission clears self.sample with karn_pending = false (connection.rs:19300-19301, 20109) and Rack::record_delivery suppresses ack_sample for retransmitted/original_retransmitted intervals (rack.rs:2643, 2724), ensuring neither t2-t0 nor t2-t1 updates SRTT, RTTVAR, or RTO. Verified by connection_tier1_standards_tests.rs::rfc8961_all_seven_section4_invariants (transmits at t0=200_000, retransmits at rto_t, ACKs at rto_t+500_000, asserting srtt == before_srtt and rto == backed_off_rto).",
+      "target": "https://www.rfc-editor.org/rfc/rfc8961#section-4",
+      "evidence": [
+        "crates/stacks/ntcp/src/connection.rs::self.karn_pending = self.timestamps;",
+        "crates/stacks/ntcp/src/connection_tier1_standards_tests.rs::fn rfc8961_all_seven_section4_invariants() {"
+      ]
+    },
+    {
+      "id": "8961-4-2d-timestamps-disambiguated",
+      "section": "4",
+      "quote": "There are cases where two copies of some data are transmitted in a way whereby the sender can tell which is being acknowledged by an incoming ACK. For example, TCP's timestamp option [RFC7323] allows for packets to be uniquely identified and hence avoid the ambiguity. In such cases, there is no ambiguity and the resulting samples can update the RTO.",
+      "status": "covered",
+      "reason": "When TCP Timestamps [RFC7323] are negotiated, retransmission sets karn_pending = true and Connection::accept_ack_inner times an advancing ACK's validated nonzero TSecr via Connection::tsecr_rtt within the causal-round gate, feeding the unambiguous sample to take_rtt -> RttEstimator::sample -> update_rto. Verified end-to-end by connection_tier1_standards_tests.rs::rfc8961_all_seven_section4_invariants (two-peer TS retransmission echoes retx TSval, consuming karn_pending and updating SRTT/RTO), and corroborated for both original and retransmitted echoes plus RTO collapse in connection_tests.rs::timestamps_rtt_validated_echo_and_karn and rtt_cadence_invalid_echo_and_tsecr_rto_collapse.",
+      "target": "https://www.rfc-editor.org/rfc/rfc8961#section-4",
+      "evidence": [
+        "crates/stacks/ntcp/src/connection.rs::self.take_rtt(sample);",
+        "crates/stacks/ntcp/src/connection_tier1_standards_tests.rs::fn rfc8961_all_seven_section4_invariants() {"
+      ]
+    },
+    {
+      "id": "8961-4-3-rto-congestion-response",
+      "section": "4",
+      "quote": "(3) Loss detected by the RTO mechanism MUST be taken as an indication of network congestion and the sending rate adapted using a standard mechanism (e.g., TCP collapses the congestion window to one packet [RFC5681]).",
+      "status": "covered",
+      "reason": "Connection::timeout unconditionally invokes Congestion::on_timeout on data RTO (and on handshake SYN timeout under default RFC 5681 IW), which cuts ssthresh via reduce_threshold (RFC 5681 Reno halving / RFC 9438 CUBIC beta_cubic on first RTO) and collapses cwnd to 1*SMSS entering slow start, while Rack::rto marks RTO losses. Verified by connection_tier1_standards_tests.rs::rfc8961_all_seven_section4_invariants for both CongestionAlgorithm::Reno and CongestionAlgorithm::Cubic (asserting ssthresh < before_cwnd and cwnd == 1*SMSS).",
+      "target": "https://www.rfc-editor.org/rfc/rfc8961#section-4",
+      "evidence": [
+        "crates/stacks/ntcp/src/recovery.rs::pub(crate) fn on_timeout(&mut self, flight: u32, highest_sent: Seq) {",
+        "crates/stacks/ntcp/src/connection_tier1_standards_tests.rs::fn rfc8961_all_seven_section4_invariants() {"
+      ]
+    },
+    {
+      "id": "8961-4-context-7",
+      "section": "4",
+      "quote": "This ensures network safety.",
+      "status": "context",
+      "reason": "Rationale sentence stating the network-safety purpose of Requirement (3)."
+    },
+    {
+      "id": "8961-4-3-non-congestion-exception",
+      "section": "4",
+      "quote": "An exception to this rule is if an IETF standardized mechanism determines that a particular loss is due to a non-congestion event (e.g., packet corruption). In such a case, a congestion control action is not required.",
+      "status": "exception",
+      "reason": "Optional exception permitting omission of congestion-control action on RTO when an IETF-standardized mechanism identifies non-congestion loss (e.g., packet corruption). TCP defines no standardized non-congestion corruption-loss signal, and ntcp does not implement one; Connection::timeout conservatively invokes Congestion::on_timeout on every data RTO (and on handshake SYN timeout under default RFC 5681 IW).",
+      "target": "https://www.rfc-editor.org/rfc/rfc8961#section-4"
+    },
+    {
+      "id": "8961-4-3-spurious-rto-reversal",
+      "section": "4",
+      "quote": "Additionally, congestion control actions taken based on time-based loss detection could be reversed when a standard mechanism post facto determines that the cause of the loss was not congestion (e.g., [RFC5682]).",
+      "status": "covered",
+      "reason": "ntcp implements post-facto spurious-RTO detection via Basic and SACK-enhanced F-RTO (RFC 5682) and D-SACK (RFC 3708) in Connection::handle_frto_and_dsack_undo, reversing congestion-control state via RFC 4015 Section 3 Step 9 (Congestion::undo_congestion_in_place, restoring cwnd, ssthresh, and CUBIC state while clearing RTO loss marks via Rack::unmark_rto_losses) and refraining from undo when ECN-Echo signals congestion (RFC 4015 Section 3.4). Verified by connection_tier1_standards_tests.rs::frto_basic_spurious_rto_sends_two_new_segments_and_undoes_cc (Reno & CUBIC across normal and wraparound ISS), frto_sack_enhanced_spurious_fallback_and_rack_unmark, dsack_lossless_two_peer_spurious_fast_retransmit_and_rto_undo, and frto_ecn_in_recovery_blocks_cc_undo.",
+      "target": "https://www.rfc-editor.org/rfc/rfc8961#section-4",
+      "evidence": [
+        "crates/stacks/ntcp/src/connection.rs::fn handle_frto_and_dsack_undo(",
+        "crates/stacks/ntcp/src/connection_tier1_standards_tests.rs::fn frto_basic_spurious_rto_sends_two_new_segments_and_undoes_cc() {"
+      ]
+    },
+    {
+      "id": "8961-4-4-exponential-backoff",
+      "section": "4",
+      "quote": "(4) Each time the RTO is used to detect a loss, the value of the RTO MUST be exponentially backed off such that the next firing requires a longer interval.",
+      "status": "covered",
+      "reason": "Connection::timeout invokes self.rtt.backoff() on every RTO loss detection (connection.rs:20114), doubling self.rto up to self.maximum (recovery.rs:170), and committed retransmission arms rto_deadline at now + self.rto() (connection.rs:19330). Verified by connection_tier1_standards_tests.rs::rfc8961_all_seven_section4_invariants across both microsecond and nanosecond CallerTimebase (asserting exact prev_rto * 2 doubling from 1s through 32s to the 60s ceiling over 8 consecutive RTOs).",
+      "target": "https://www.rfc-editor.org/rfc/rfc8961#section-4",
+      "evidence": [
+        "crates/stacks/ntcp/src/recovery.rs::pub(crate) fn backoff(&mut self) { self.rto = self.rto.saturating_mul(2).min(self.maximum); }",
+        "crates/stacks/ntcp/src/connection_tier1_standards_tests.rs::fn rfc8961_all_seven_section4_invariants() {"
+      ]
+    },
+    {
+      "id": "8961-4-4-backoff-removal",
+      "section": "4",
+      "quote": "The backoff SHOULD be removed after either (a) the subsequent successful transmission of non-retransmitted data, or (b) an RTO passes without detecting additional losses.",
+      "status": "covered",
+      "reason": "As a reliable transport repairing loss, ntcp implements option (a): Connection::accept_ack_inner clears consecutive_timeouts on advancing progress while keeping RTO backed off across Karn-ineligible retransmitted ACKs, then calls update_rtt -> RttEstimator::sample -> update_rto once subsequent non-retransmitted data is transmitted and acknowledged, collapsing RTO back down to SRTT + max(G, 4*RTTVAR). Verified by connection_tier1_standards_tests.rs::rfc8961_all_seven_section4_invariants across microsecond and nanosecond timebases (after 8 RTOs reaching 60s, ACKing retransmitted data clears consecutive_timeouts and ACKing subsequent fresh data collapses rto <= 2s) and connection_tests.rs::karn_discards_retransmission_samples_but_can_time_fresh_sequence_space.",
+      "target": "https://www.rfc-editor.org/rfc/rfc8961#section-4",
+      "evidence": [
+        "crates/stacks/ntcp/src/recovery.rs::pub(crate) fn sample(&mut self, rtt_ticks: u64) {",
+        "crates/stacks/ntcp/src/connection_tier1_standards_tests.rs::fn rfc8961_all_seven_section4_invariants() {"
+      ]
+    },
+    {
+      "id": "8961-4-context-8",
+      "section": "4",
+      "quote": "The former will generally be quicker. The latter covers cases where loss is detected but not repaired.",
+      "status": "context",
+      "reason": "Explanatory contrast between backoff-removal option (a) for reliable repairing transports (TCP) and option (b) for unreliable non-repairing protocols."
+    },
+    {
+      "id": "8961-4-4-max-rto-may",
+      "section": "4",
+      "quote": "A maximum value MAY be placed on the RTO.",
+      "status": "covered",
+      "reason": "RttEstimator places a 60-second upper bound (MAX_RTO = 60_000_000 us scaled in caller ticks) on both RttEstimator::backoff and RttEstimator::update_rto (and fast_path_rto_ticks_with_cfg mirrors the 60s clamp). Verified by connection_tier1_standards_tests.rs::rfc8961_all_seven_section4_invariants (steps 5..8 cap at 60s in both us and ns timebases) and recovery.rs::rtt_vectors_and_backoff.",
+      "target": "https://www.rfc-editor.org/rfc/rfc8961#section-4",
+      "evidence": [
+        "crates/stacks/ntcp/src/recovery.rs::pub(crate) fn backoff(&mut self) { self.rto = self.rto.saturating_mul(2).min(self.maximum); }",
+        "crates/stacks/ntcp/src/connection_tier1_standards_tests.rs::fn rfc8961_all_seven_section4_invariants() {"
+      ]
+    },
+    {
+      "id": "8961-4-4-max-rto-60s",
+      "section": "4",
+      "quote": "The maximum RTO MUST NOT be less than 60 seconds (as specified in [RFC6298]).",
+      "status": "covered",
+      "reason": "MAX_RTO is fixed at 60_000_000 us (60 seconds in caller ticks via CallerTimebase) with no configuration knob permitting a lower ceiling; RttEstimator::with_timebase, update_rto, backoff, and fast_path_rto_ticks_with_cfg all enforce this 60-second ceiling. Verified by connection_tier1_standards_tests.rs::rfc8961_all_seven_section4_invariants (asserting next_rto >= 60 * sec across us and ns timebases) and recovery.rs::configurable_rto_floor_keeps_initial_and_backoff_bounds.",
+      "target": "https://www.rfc-editor.org/rfc/rfc8961#section-4",
+      "evidence": [
+        "crates/stacks/ntcp/src/recovery.rs::pub(crate) fn backoff(&mut self) { self.rto = self.rto.saturating_mul(2).min(self.maximum); }",
+        "crates/stacks/ntcp/src/connection_tier1_standards_tests.rs::fn rfc8961_all_seven_section4_invariants() {"
+      ]
+    },
+    {
+      "id": "8961-4-context-9",
+      "section": "4",
+      "quote": "This ensures network safety.",
+      "status": "context",
+      "reason": "Rationale sentence stating the network-safety purpose of Requirement (4)."
+    },
+    {
+      "id": "8961-4-4-non-congestion-exception",
+      "section": "4",
+      "quote": "As with guideline (3), an exception to this rule exists if an IETF standardized mechanism determines that a particular loss is not due to congestion.",
+      "status": "exception",
+      "reason": "Optional exception to exponential RTO backoff when an IETF-standardized mechanism identifies non-congestion loss or performs post-spurious-RTO backoff reversal (e.g., RFC 4015 Step 11). ntcp conservatively always invokes RttEstimator::backoff() on data RTO expiry (connection.rs:20114) and does not implement RFC 4015 Step 11 RTO adaptation (only Step 9 congestion-control reversal via F-RTO/D-SACK); RTO backoff is instead removed upon the next valid non-retransmitted RTT sample per Section 4(4)(a) or disambiguated timestamp sample per Section 4(2)(d).",
+      "target": "https://www.rfc-editor.org/rfc/rfc8961#section-4"
+    },
+    {
+      "id": "8961-5-context-1",
+      "section": "5",
+      "quote": "We note that research has shown the tension between the responsiveness and correctness of time-based loss detection seems to be a fundamental tradeoff in the context of TCP [AP99]. That is, making the RTO more aggressive (e.g., via changing TCP's exponentially weighted moving average (EWMA) gains, lowering the minimum RTO, etc.) can reduce the time required to detect actual loss. However, at the same time, such aggressiveness leads to more cases of mistakenly declaring packets lost that ultimately arrived at the receiver. Therefore, being as aggressive as the requirements given in the previous section allow in any particular situation may not be the best course of action because detecting loss, even if falsely, carries a requirement to invoke a congestion response that will ultimately reduce the transmission rate. While the tradeoff between responsiveness and correctness seems fundamental, the tradeoff can be made less relevant if the sender can detect and recover from mistaken loss detection. Several mechanisms have been proposed for this purpose, such as Eifel [RFC3522], Forward RTO-Recovery (F-RTO) [RFC5682], and Duplicate Selective Acknowledgement (DSACK) [RFC2883] [RFC3708]. Using such mechanisms may allow a data originator to tip towards being more responsive without incurring (as much of) the attendant costs of mistakenly declaring packets to be lost. Also, note that, in addition to the experiments discussed in [AP99], the Linux TCP implementation has been using various non-standard RTO mechanisms for many years seemingly without large-scale problems (e.g., using different EWMA gains than specified in [RFC6298]). Further, a number of TCP implementations use a steady-state minimum RTO that is less than the 1 second specified in [RFC6298]. While the implication of these deviations from the standard may be more spurious retransmits (per [AP99]), we are aware of no large-scale network safety issues caused by this change to the minimum RTO. This informs the guidelines in the last section (e.g., there is no minimum RTO specified). Finally, we note that while allowing implementations to be more aggressive could in fact increase the number of needless retransmissions, the above requirements fail safely in that they insist on exponential backoff and a transmission rate reduction. Therefore, providing implementers more latitude than they have traditionally been given in IETF specifications of RTO mechanisms does not somehow open the flood gates to aggressive behavior. Since there is a downside to being aggressive, the incentives for proper behavior are retained in the mechanism.",
+      "status": "context",
+      "reason": "Informative discussion of the responsiveness-vs-correctness tradeoff [AP99], spurious-loss recovery mechanisms (Eifel [RFC3522], F-RTO [RFC5682], D-SACK [RFC2883] [RFC3708]), Linux non-standard EWMA / sub-1s steady-state minimum RTO deployment experience explaining why Section 4 intentionally specifies no steady-state minimum RTO (ntcp defaults rto_min_us to 1s and permits subsecond Linux-compat floors while preserving initial RTO >= 1s), and fail-safe incentive analysis of exponential backoff and congestion reduction."
+    },
+    {
+      "id": "8961-6-context-1",
+      "section": "6",
+      "quote": "This document does not alter the security properties of time-based loss detection mechanisms. See [RFC6298] for a discussion of these within the context of TCP.",
+      "status": "context",
+      "reason": "Security Considerations statement noting this document does not alter time-based loss-detection security properties and cross-referencing [RFC6298] for TCP."
+    },
+    {
+      "id": "8961-7-context-1",
+      "section": "7",
+      "quote": "This document has no IANA actions.",
+      "status": "context",
+      "reason": "IANA Considerations boilerplate ('This document has no IANA actions.')."
+    },
+    {
+      "id": "8961-8.1-context-1",
+      "section": "8.1",
+      "quote": "[RFC2119] Bradner, S., \"Key words for use in RFCs to Indicate Requirement Levels\", BCP 14, RFC 2119, DOI 10.17487/RFC2119, March 1997, <https://www.rfc-editor.org/info/rfc2119>. [RFC8174] Leiba, B., \"Ambiguity of Uppercase vs Lowercase in RFC 2119 Key Words\", BCP 14, RFC 8174, DOI 10.17487/RFC8174, May 2017, <https://www.rfc-editor.org/info/rfc8174>.",
+      "status": "context",
+      "reason": "Normative bibliographic references ([RFC2119], [RFC8174]); no standalone protocol requirements."
+    },
+    {
+      "id": "8961-8.2-context-1",
+      "section": "8.2",
+      "quote": "[AP99] Allman, M. and V. Paxson, \"On Estimating End-to-End Network Path Properties\", Proceedings of the ACM SIGCOMM Technical Symposium, September 1999. [CCDJ20] Cheng, Y., Cardwell, N., Dukkipati, N., and P. Jha, \"The RACK-TLP loss detection algorithm for TCP\", Work in Progress, Internet-Draft, draft-ietf-tcpm-rack-13, 2 November 2020, <https://tools.ietf.org/html/draft-ietf-tcpm-rack-13>. [DCCM13] Dukkipati, N., Cardwell, N., Cheng, Y., and M. Mathis, \"Tail Loss Probe (TLP): An Algorithm for Fast Recovery of Tail Losses\", Work in Progress, Internet-Draft, draft-dukkipati-tcpm-tcp-loss-probe-01, 25 February 2013, <https://tools.ietf.org/html/draft-dukkipati-tcpm-tcp-loss-probe-01>. [IS20] Iyengar, J., Ed. and I. Swett, Ed., \"QUIC Loss Detection and Congestion Control\", Work in Progress, Internet-Draft, draft-ietf-quic-recovery-32, 20 October 2020, <https://tools.ietf.org/html/draft-ietf-quic-recovery-32>. [Jac88] Jacobson, V., \"Congestion avoidance and control\", ACM SIGCOMM, DOI 10.1145/52325.52356, August 1988, <https://doi.org/10.1145/52325.52356>. [KP87] Karn, P. and C. Partridge, \"Improving Round-Trip Time Estimates in Reliable Transport Protocols\", SIGCOMM 87. [RFC1034] Mockapetris, P., \"Domain names - concepts and facilities\", STD 13, RFC 1034, DOI 10.17487/RFC1034, November 1987, <https://www.rfc-editor.org/info/rfc1034>. [RFC1035] Mockapetris, P., \"Domain names - implementation and specification\", STD 13, RFC 1035, DOI 10.17487/RFC1035, November 1987, <https://www.rfc-editor.org/info/rfc1035>. [RFC2018] Mathis, M., Mahdavi, J., Floyd, S., and A. Romanow, \"TCP Selective Acknowledgment Options\", RFC 2018, DOI 10.17487/RFC2018, October 1996, <https://www.rfc-editor.org/info/rfc2018>. [RFC2140] Touch, J., \"TCP Control Block Interdependence\", RFC 2140, DOI 10.17487/RFC2140, April 1997, <https://www.rfc-editor.org/info/rfc2140>. [RFC2883] Floyd, S., Mahdavi, J., Mathis, M., and M. Podolsky, \"An Extension to the Selective Acknowledgement (SACK) Option for TCP\", RFC 2883, DOI 10.17487/RFC2883, July 2000, <https://www.rfc-editor.org/info/rfc2883>. [RFC3124] Balakrishnan, H. and S. Seshan, \"The Congestion Manager\", RFC 3124, DOI 10.17487/RFC3124, June 2001, <https://www.rfc-editor.org/info/rfc3124>. [RFC3261] Rosenberg, J., Schulzrinne, H., Camarillo, G., Johnston, A., Peterson, J., Sparks, R., Handley, M., and E. Schooler, \"SIP: Session Initiation Protocol\", RFC 3261, DOI 10.17487/RFC3261, June 2002, <https://www.rfc-editor.org/info/rfc3261>. [RFC3522] Ludwig, R. and M. Meyer, \"The Eifel Detection Algorithm for TCP\", RFC 3522, DOI 10.17487/RFC3522, April 2003, <https://www.rfc-editor.org/info/rfc3522>. [RFC3708] Blanton, E. and M. Allman, \"Using TCP Duplicate Selective Acknowledgement (DSACKs) and Stream Control Transmission Protocol (SCTP) Duplicate Transmission Sequence Numbers (TSNs) to Detect Spurious Retransmissions\", RFC 3708, DOI 10.17487/RFC3708, February 2004, <https://www.rfc-editor.org/info/rfc3708>. [RFC4960] Stewart, R., Ed., \"Stream Control Transmission Protocol\", RFC 4960, DOI 10.17487/RFC4960, September 2007, <https://www.rfc-editor.org/info/rfc4960>. [RFC5681] Allman, M., Paxson, V., and E. Blanton, \"TCP Congestion Control\", RFC 5681, DOI 10.17487/RFC5681, September 2009, <https://www.rfc-editor.org/info/rfc5681>. [RFC5682] Sarolahti, P., Kojo, M., Yamamoto, K., and M. Hata, \"Forward RTO-Recovery (F-RTO): An Algorithm for Detecting Spurious Retransmission Timeouts with TCP\", RFC 5682, DOI 10.17487/RFC5682, September 2009, <https://www.rfc-editor.org/info/rfc5682>. [RFC5740] Adamson, B., Bormann, C., Handley, M., and J. Macker, \"NACK-Oriented Reliable Multicast (NORM) Transport Protocol\", RFC 5740, DOI 10.17487/RFC5740, November 2009, <https://www.rfc-editor.org/info/rfc5740>. [RFC6182] Ford, A., Raiciu, C., Handley, M., Barre, S., and J. Iyengar, \"Architectural Guidelines for Multipath TCP Development\", RFC 6182, DOI 10.17487/RFC6182, March 2011, <https://www.rfc-editor.org/info/rfc6182>. [RFC6298] Paxson, V., Allman, M., Chu, J., and M. Sargent, \"Computing TCP's Retransmission Timer\", RFC 6298, DOI 10.17487/RFC6298, June 2011, <https://www.rfc-editor.org/info/rfc6298>. [RFC6675] Blanton, E., Allman, M., Wang, L., Jarvinen, I., Kojo, M., and Y. Nishida, \"A Conservative Loss Recovery Algorithm Based on Selective Acknowledgment (SACK) for TCP\", RFC 6675, DOI 10.17487/RFC6675, August 2012, <https://www.rfc-editor.org/info/rfc6675>. [RFC7323] Borman, D., Braden, B., Jacobson, V., and R. Scheffenegger, Ed., \"TCP Extensions for High Performance\", RFC 7323, DOI 10.17487/RFC7323, September 2014, <https://www.rfc-editor.org/info/rfc7323>.",
+      "status": "context",
+      "reason": "Informative bibliographic references ([AP99] through [RFC7323]); no standalone protocol requirements."
+    }
+  ]
+}

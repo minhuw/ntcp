@@ -1,8 +1,29 @@
+# Full operative RFC 5682 exceptions; exact 1:1 mirror of exception rows in duvet/rfc5682-inventory.json.
+
 [[exception]]
 target = "https://www.rfc-editor.org/rfc/rfc5682#section-4"
 reason = "Conditional fallback when no specific spurious-timeout response algorithm is implemented does not apply: ntcp implements the RFC 4015 Eifel Response Algorithm (section 3 Step 9 congestion control reversal in Connection::handle_frto_and_dsack_undo and Congestion::undo_congestion_in_place), and when ECN-Echo blocks reversal per RFC 4015 section 3.4, retains conservative RFC 5681 congestion control while clearing recover."
 quote = '''
-If no specific response algorithm is implemented, the
-TCP SHOULD respond to spurious timeout conservatively, applying the
-TCP congestion control specification [APB09].
+If no specific response algorithm is implemented, the TCP SHOULD respond to spurious timeout conservatively, applying the TCP congestion control specification [APB09].
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc5682#appendix-A"
+reason = "Optional Appendix A workaround ('could') not selected: ntcp utilizes the full advertised receiver window without artificially holding back 1-2 segments of rwnd, and follows the Section 2.1/3.1 Step 2b recommended fallback to conventional RTO recovery (supplemented by RFC 3708 D-SACK undo when enabled)."
+quote = '''
+- The TCP sender could reserve an unused space of a size of one or two segments in the advertised window to ensure the use of algorithms such as F-RTO or Limited Transmit [ABF01] in receiver window-limited situations. On the other hand, while doing this, the TCP sender should ensure that the window of outstanding segments is large enough for proper utilization of the available pipe.
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc5682#appendix-A"
+reason = "Optional Appendix A alternative not selected: ntcp does not implement RFC 3522 TCP-timestamp Eifel Detection (as recorded in duvet/rfc-scopes.toml for RFC 4015); ntcp detects spurious RTOs via RFC 5682 F-RTO and RFC 3708 D-SACK."
+quote = '''
+- Use additional information if available, e.g., TCP timestamps with the Eifel Detection algorithm, for detecting a spurious timeout. However, Eifel detection may yield different results from F-RTO when ACK losses and an RTO occur within the same round-trip time [SKR03].
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc5682#appendix-A"
+reason = "Optional Appendix A workaround not selected: ntcp strictly enforces the peer's advertised receive window (send_window > self.flight() in Connection::handle_frto_and_dsack_undo and Connection::select_output_into) rather than transmitting an out-of-window octet beyond rwnd, and follows the Section 2.1/3.1 Step 2b recommended conventional RTO fallback."
+quote = '''
+- In receiver-limited cases, send one octet of new data, regardless of the advertised window limit, and continue with step 3 of the F-RTO algorithm. It is possible that the receiver will have free buffer space to receive the data by the time the segment has propagated through the network, in which case no harm is done. If the receiver is not capable of receiving the segment, it rejects the segment and sends a duplicate ACK.
 '''

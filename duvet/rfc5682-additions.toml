@@ -1,23 +1,235 @@
+# Full operative RFC 5682 inventory; exact 1:1 mirror of non-context rows in duvet/rfc5682-inventory.json.
+
 [[spec]]
-target = "https://www.rfc-editor.org/rfc/rfc5682#section-2.1"
-quote = "1) When the retransmission timer expires, retransmit the first unacknowledged segment and set SpuriousRecovery to FALSE."
+target = "https://www.rfc-editor.org/rfc/rfc5682#section-2"
+quote = '''
+With F-RTO, the value of SpuriousRecovery can be either SPUR_TO (indicating a spurious retransmission timeout) or FALSE (indicating that the timeout is not declared spurious and the TCP sender should follow the conventional RTO recovery algorithm). In addition, we use the "recover" variable specified in the NewReno algorithm [FHG04].
+'''
 
 [[spec]]
 target = "https://www.rfc-editor.org/rfc/rfc5682#section-2.1"
-quote = 'b) Else, if the acknowledgment advances the window AND the Acknowledgment field does not cover "recover", transmit up to two new (previously unsent) segments and enter step 3 of this algorithm.'
+quote = '''
+A TCP sender implementing the basic F-RTO algorithm MUST take the following steps after the retransmission timer expires.
+'''
 
 [[spec]]
 target = "https://www.rfc-editor.org/rfc/rfc5682#section-2.1"
-quote = "a) If the acknowledgment is a duplicate ACK, set the congestion window to no more than 3 * MSS (where MSS indicates Maximum Segment Size), and continue with the slow-start algorithm retransmitting unacknowledged segments."
+quote = '''
+If the retransmission timer expires again during the execution of the F-RTO algorithm, the TCP sender MUST re-start the algorithm processing from step 1.
+'''
 
 [[spec]]
 target = "https://www.rfc-editor.org/rfc/rfc5682#section-2.1"
-quote = 'b) If the acknowledgment advances the window (i.e., if it acknowledges data that was not retransmitted after the timeout), declare the timeout spurious, set SpuriousRecovery to SPUR_TO, and set the value of the "recover" variable to SND.UNA (the oldest unacknowledged sequence number [Pos81]).'
+quote = '''
+If the sender implements some loss recovery algorithm other than Reno or NewReno [FHG04], the F-RTO algorithm SHOULD NOT be entered when earlier fast recovery is underway.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc5682#section-2.1"
+quote = '''
+The TCP sender SHOULD ignore such segments and wait for a segment that either acknowledges new data or is a duplicate acknowledgment.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc5682#section-2.1"
+quote = '''
+1) When the retransmission timer expires, retransmit the first unacknowledged segment and set SpuriousRecovery to FALSE.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc5682#section-2.1"
+quote = '''
+If the TCP sender is already in RTO recovery AND "recover" is larger than or equal to SND.UNA (the oldest unacknowledged sequence number [Pos81]), do not enter step 2 of this algorithm. Instead, store the highest sequence number transmitted so far in variable "recover" and continue with slow-start retransmissions following the conventional RTO recovery algorithm.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc5682#section-2.1"
+quote = '''
+2) When the first acknowledgment after the RTO retransmission arrives at the TCP sender, store the highest sequence number transmitted so far in variable "recover". The TCP sender chooses one of the following actions, depending on whether the ACK advances the window or whether it is a duplicate ACK.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc5682#section-2.1"
+quote = '''
+a) If the acknowledgment is a duplicate ACK, OR the Acknowledgment field covers "recover" but not more than "recover", OR the acknowledgment does not acknowledge all of the data that was retransmitted in step 1, revert to the conventional RTO recovery and continue by retransmitting unacknowledged data in slow start. Do not enter step 3 of this algorithm. The SpuriousRecovery variable remains as FALSE.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc5682#section-2.1"
+quote = '''
+b) Else, if the acknowledgment advances the window AND the Acknowledgment field does not cover "recover", transmit up to two new (previously unsent) segments and enter step 3 of this algorithm.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc5682#section-2.1"
+quote = '''
+If the TCP sender does not have enough unsent data, it can send only one segment.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc5682#section-2.1"
+quote = '''
+In addition, the TCP sender MAY override the Nagle algorithm [Nag84] and immediately send a segment if needed.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc5682#section-2.1"
+quote = '''
+If the TCP sender does not have any new data to send, or the advertised window prohibits new transmissions, the recommended action is to skip step 3 of this algorithm and continue with slow-start retransmissions, following the conventional RTO recovery algorithm.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc5682#section-2.1"
+quote = '''
+a) If the acknowledgment is a duplicate ACK, set the congestion window to no more than 3 * MSS (where MSS indicates Maximum Segment Size), and continue with the slow-start algorithm retransmitting unacknowledged segments.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc5682#section-2.1"
+quote = '''
+Leave SpuriousRecovery set to FALSE.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc5682#section-2.1"
+quote = '''
+b) If the acknowledgment advances the window (i.e., if it acknowledges data that was not retransmitted after the timeout), declare the timeout spurious, set SpuriousRecovery to SPUR_TO, and set the value of the "recover" variable to SND.UNA (the oldest unacknowledged sequence number [Pos81]).
+'''
 
 [[spec]]
 target = "https://www.rfc-editor.org/rfc/rfc5682#section-3.1"
-quote = "If duplicate ACKs arrive before the cumulative acknowledgment for retransmitted data, adjust the scoreboard according to the incoming SACK information. Stay in step 2 and wait for the next new acknowledgment."
+quote = '''
+Given that the TCP Selective Acknowledgment Option [MMFR96] is enabled for a TCP connection, a TCP sender MAY apply the SACK-enhanced F-RTO algorithm.
+'''
 
 [[spec]]
 target = "https://www.rfc-editor.org/rfc/rfc5682#section-3.1"
-quote = 'b) If the Cumulative Acknowledgment field or a SACK information in the ACK does not cover more than "RecoveryPoint" AND it acknowledges data that was not acknowledged earlier (either with cumulative acknowledgment or using SACK information), declare the timeout spurious and set SpuriousRecovery to SPUR_TO.'
+quote = '''
+If the sender applies the SACK-enhanced F-RTO algorithm, it MUST follow the steps below.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc5682#section-3.1"
+quote = '''
+This algorithm SHOULD NOT be applied if the TCP sender is already in loss recovery when a retransmission timeout occurs.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc5682#section-3.1"
+quote = '''
+If the retransmission timer expires again during the execution of the SACK-enhanced F-RTO algorithm, the TCP sender MUST re-start the algorithm processing from step 1.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc5682#section-3.1"
+quote = '''
+1) When the retransmission timer expires, retransmit the first unacknowledged segment and set SpuriousRecovery to FALSE. Following the recommendation in the SACK specification [MMFR96], reset the SACK scoreboard.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc5682#section-3.1"
+quote = '''
+If "RecoveryPoint" is larger than or equal to SND.UNA, do not enter step 2 of this algorithm. Instead, set variable "RecoveryPoint" to indicate the highest sequence number transmitted so far and continue with slow-start retransmissions following the conventional RTO recovery algorithm.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc5682#section-3.1"
+quote = '''
+2) Wait until the acknowledgment of the data retransmitted due to the timeout arrives at the sender.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc5682#section-3.1"
+quote = '''
+If duplicate ACKs arrive before the cumulative acknowledgment for retransmitted data, adjust the scoreboard according to the incoming SACK information. Stay in step 2 and wait for the next new acknowledgment.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc5682#section-3.1"
+quote = '''
+If the retransmission timeout expires again, go to step 1 of the algorithm. When a new acknowledgment arrives, set variable "RecoveryPoint" to indicate the highest sequence number transmitted so far.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc5682#section-3.1"
+quote = '''
+a) If the Cumulative Acknowledgment field covers "RecoveryPoint" but not more than "RecoveryPoint", revert to the conventional RTO recovery and set the congestion window to no more than 2 * MSS, like a regular TCP would do. Do not enter step 3 of this algorithm.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc5682#section-3.1"
+quote = '''
+b) Else, if the Cumulative Acknowledgment field does not cover "RecoveryPoint" but is larger than SND.UNA, transmit up to two new (previously unsent) segments and proceed to step 3.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc5682#section-3.1"
+quote = '''
+If the TCP sender is not able to transmit any previously unsent data -- either due to receiver window limitation or because it does not have any new data to send -- the recommended action is to refrain from entering step 3 of this algorithm. Rather, continue with slow-start retransmissions following the conventional RTO recovery algorithm.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc5682#section-3.1"
+quote = '''
+3) The next acknowledgment arrives at the sender. Either a duplicate ACK or a new cumulative ACK (advancing the window) applies in this step. Other types of ACKs are ignored without any action.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc5682#section-3.1"
+quote = '''
+a) If the Cumulative Acknowledgment field or the SACK information covers more than "RecoveryPoint", set the congestion window to no more than 3 * MSS and proceed with the conventional RTO recovery, retransmitting unacknowledged segments. Take this branch also when the acknowledgment is a duplicate ACK and it does not acknowledge any new, previously unacknowledged data below "RecoveryPoint" in the SACK information. Leave SpuriousRecovery set to FALSE.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc5682#section-3.1"
+quote = '''
+b) If the Cumulative Acknowledgment field or a SACK information in the ACK does not cover more than "RecoveryPoint" AND it acknowledges data that was not acknowledged earlier (either with cumulative acknowledgment or using SACK information), declare the timeout spurious and set SpuriousRecovery to SPUR_TO.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc5682#section-3.1"
+quote = '''
+If there are unacknowledged holes between the received SACK information, those segments are retransmitted similarly to the conventional SACK recovery algorithm [BAFW03].
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc5682#section-3.1"
+quote = '''
+If the algorithm exits with SpuriousRecovery set to SPUR_TO, "RecoveryPoint" is set to SND.UNA, thus allowing fast recovery on incoming duplicate acknowledgments.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc5682#section-4"
+quote = '''
+When the retransmission timeout is detected to be spurious, the TCP sender should not continue retransmitting based on the timeout.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc5682#section-4"
+quote = '''
+If no specific response algorithm is implemented, the TCP SHOULD respond to spurious timeout conservatively, applying the TCP congestion control specification [APB09].
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc5682#section-6"
+quote = '''
+Therefore, it is suggested that, when an RTO occurs during the fast recovery phase, the sender would not fully revert the congestion window even if the timeout was declared spurious. Instead, the sender would reduce the congestion window to 1.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc5682#appendix-A"
+quote = '''
+- The TCP sender could reserve an unused space of a size of one or two segments in the advertised window to ensure the use of algorithms such as F-RTO or Limited Transmit [ABF01] in receiver window-limited situations. On the other hand, while doing this, the TCP sender should ensure that the window of outstanding segments is large enough for proper utilization of the available pipe.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc5682#appendix-A"
+quote = '''
+- Use additional information if available, e.g., TCP timestamps with the Eifel Detection algorithm, for detecting a spurious timeout. However, Eifel detection may yield different results from F-RTO when ACK losses and an RTO occur within the same round-trip time [SKR03].
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc5682#appendix-A"
+quote = '''
+- In receiver-limited cases, send one octet of new data, regardless of the advertised window limit, and continue with step 3 of the F-RTO algorithm. It is possible that the receiver will have free buffer space to receive the data by the time the segment has propagated through the network, in which case no harm is done. If the receiver is not capable of receiving the segment, it rejects the segment and sends a duplicate ACK.
+'''

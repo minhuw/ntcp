@@ -33,10 +33,10 @@ inventory = "duvet/rfc6675-inventory.json"
 [[rfc]]
 id = 8985
 document_status = "Standards Track"
-scope_kind = "extracted-requirements"
-scope = "Document keyword requirements plus manual supplements; no full operative audit"
+scope_kind = "full-operative"
+scope = "Full operative document: RACK-TLP time-based TCP loss detection prerequisites and per-segment/per-connection state variables, windowed min-RTT and delivery-timestamp tracking, out-of-order detection, adaptive DSACK reordering window and timer scheduling, post-RTO selective loss marking, Tail Loss Probe (TLP) PTO calculation/gating/transmission and single-loss recovery detection, mutually exclusive loss timer management, modified non-RFC6675 recovery and congestion-control/PRR/delayed-ACK interactions, and ACK-splitting security resistance (Sections 1-12); caller clock-precision / bounded SACK-split ledger contract and Linux-compatible multi-packet PTO scheduling margin are recorded as explicit exceptions"
 extraction = "all"
-inventory = "duvet/rfc8985-additions.toml"
+inventory = "duvet/rfc8985-inventory.json"
 
 [[rfc]]
 id = 9937
@@ -449,10 +449,10 @@ inventory = "duvet/rfc6437-additions.toml"
 [[rfc]]
 id = 5682
 document_status = "Standards Track"
-scope_kind = "extracted-requirements"
-scope = "Document keyword requirements plus manual supplements; no full operative audit"
+scope_kind = "full-operative"
+scope = "Full operative document: TCP Forward RTO-Recovery (F-RTO) spurious retransmission timeout detection — Basic F-RTO (Section 2/2.1 Steps 1, 2a/2b, 3a/3b, SpuriousRecovery/recover state variables, Nagle override, window/data fallback, consecutive RTO restart, fast-recovery entry guard, and non-advancing non-dupack ignoring), SACK-Enhanced F-RTO (Section 3/3.1 Steps 1, 2a/2b, 3a/3b, scoreboard reset/adjustment, RecoveryPoint checks, post-SPUR_TO SACK hole retransmission and RecoveryPoint reset), post-spurious-RTO retransmission halt (Section 4), fast-recovery-RTO no-revert security mitigation (Section 6), and Appendix A/B (Sections 1-7 and Appendices A-B); RFC 4015 Eifel Response makes Section 4's no-response-algorithm fallback an explicit exception, and unselected optional Appendix A window-limited workarounds are explicit exceptions."
 extraction = "all"
-inventory = "duvet/rfc5682-additions.toml"
+inventory = "duvet/rfc5682-inventory.json"
 
 [[rfc]]
 id = 3708
@@ -489,7 +489,7 @@ inventory = "duvet/rfc4987-additions.toml"
 [[rfc]]
 id = 8961
 document_status = "Best Current Practice"
-scope_kind = "extracted-requirements"
-scope = "Document keyword requirements plus manual supplements; no full operative audit"
+scope_kind = "full-operative"
+scope = "Full operative document: high-level requirements for primary/last-resort time-based loss detection (RTO) — conservative >=1s initial RTO without path latency knowledge, multi-observation FT-based RTO estimation, continuous once-per-RTT and sparse-exchange FT sampling cadence, non-data exchange FT sampling, Karn's rule forbidding ambiguous retransmission FT samples and TCP Timestamp disambiguation, congestion-control response on RTO with post-facto spurious-RTO reversal (F-RTO/D-SACK + RFC 4015 Step 9), exponential RTO backoff with backoff removal on subsequent non-retransmitted data delivery, and >=60s maximum RTO ceiling (Sections 1-8; no appendices). IETF future-specification/consensus guidance (Section 2), non-TCP multihomed/multipath SCTP/MP-TCP applicability (Section 3(S.3)), and declined non-congestion pre-detection / RTO-backoff-reversal exceptions (Section 4(3)/(4)) are recorded as explicit exceptions."
 extraction = "all"
-inventory = "duvet/rfc8961-additions.toml"
+inventory = "duvet/rfc8961-inventory.json"

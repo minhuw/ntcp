@@ -445,28 +445,57 @@ fn abe_cubic_pure_ecn_fast_convergence_west_prr_and_loss_override() {
     assert_eq!((b.congestion.ssthresh(), b.congestion.cwnd()), (7000, 1000));
 }
 
-#[test]
 //= https://www.rfc-editor.org/rfc/rfc5682#section-2.1
 //= type=test
 //# A TCP sender implementing the basic F-RTO algorithm MUST take the
 //# following steps after the retransmission timer expires.
+
 //= https://www.rfc-editor.org/rfc/rfc5682#section-2.1
 //= type=test
 //# 1) When the retransmission timer expires, retransmit the first unacknowledged segment and set SpuriousRecovery to FALSE.
+
 //= https://www.rfc-editor.org/rfc/rfc5682#section-2.1
 //= type=test
 //# b) Else, if the acknowledgment advances the window AND the Acknowledgment field does not cover "recover", transmit up to two new (previously unsent) segments and enter step 3 of this algorithm.
+
 //= https://www.rfc-editor.org/rfc/rfc5682#section-2.1
 //= type=test
 //# In addition, the TCP sender MAY
 //# override the Nagle algorithm [Nag84] and immediately send a
 //# segment if needed.
+
 //= https://www.rfc-editor.org/rfc/rfc5682#section-2.1
 //= type=test
 //# b) If the acknowledgment advances the window (i.e., if it acknowledges data that was not retransmitted after the timeout), declare the timeout spurious, set SpuriousRecovery to SPUR_TO, and set the value of the "recover" variable to SND.UNA (the oldest unacknowledged sequence number [Pos81]).
+
 //= https://www.rfc-editor.org/rfc/rfc4015#section-3.1
 //= type=test
 //# (9) Reverse the congestion control state: If the acceptable ACK has the ECN-Echo flag [RFC3168] set, then proceed to step (DONE); else set cwnd <- FlightSize + min (bytes_acked, IW) ssthresh <- pipe_prev Proceed to step (DONE).
+
+//= https://www.rfc-editor.org/rfc/rfc8961#section-4
+//= type=test
+//# Additionally, congestion
+//# control actions taken based on time-based loss detection could
+//# be reversed when a standard mechanism post facto determines that
+//# the cause of the loss was not congestion (e.g., [RFC5682]).
+
+//= https://www.rfc-editor.org/rfc/rfc5682#section-2
+//= type=test
+//# With
+//# F-RTO, the value of SpuriousRecovery can be either SPUR_TO
+//# (indicating a spurious retransmission timeout) or FALSE (indicating
+//# that the timeout is not declared spurious and the TCP sender should
+//# follow the conventional RTO recovery algorithm).  In addition, we use
+//# the "recover" variable specified in the NewReno algorithm [FHG04].
+
+//= https://www.rfc-editor.org/rfc/rfc5682#section-2.1
+//= type=test
+//# 2) When the first acknowledgment after the RTO retransmission arrives
+//# at the TCP sender, store the highest sequence number transmitted
+//# so far in variable "recover".  The TCP sender chooses one of the
+//# following actions, depending on whether the ACK advances the
+//# window or whether it is a duplicate ACK.
+#[test]
 fn frto_basic_spurious_rto_sends_two_new_segments_and_undoes_cc() {
     for alg in [CongestionAlgorithm::Reno, CongestionAlgorithm::Cubic] {
         for iss in [100u32, u32::MAX - 2500] {
@@ -521,10 +550,15 @@ fn frto_basic_spurious_rto_sends_two_new_segments_and_undoes_cc() {
     }
 }
 
-#[test]
 //= https://www.rfc-editor.org/rfc/rfc5682#section-2.1
 //= type=test
 //# a) If the acknowledgment is a duplicate ACK, set the congestion window to no more than 3 * MSS (where MSS indicates Maximum Segment Size), and continue with the slow-start algorithm retransmitting unacknowledged segments.
+
+//= https://www.rfc-editor.org/rfc/rfc5682#section-2.1
+//= type=test
+//# Leave
+//# SpuriousRecovery set to FALSE.
+#[test]
 fn frto_basic_step2a_and_step3a_fallback_to_conventional_rto() {
     let base_cfg = ConnectionConfig {
         frto: true,
@@ -601,22 +635,37 @@ fn frto_basic_step2a_and_step3a_fallback_to_conventional_rto() {
     }
 }
 
-#[test]
 //= https://www.rfc-editor.org/rfc/rfc5682#section-3.1
 //= type=test
 //# Given that the TCP Selective Acknowledgment Option [MMFR96] is
 //# enabled for a TCP connection, a TCP sender MAY apply the SACK-
 //# enhanced F-RTO algorithm.
+
 //= https://www.rfc-editor.org/rfc/rfc5682#section-3.1
 //= type=test
 //# If the sender applies the SACK-enhanced
 //# F-RTO algorithm, it MUST follow the steps below.
+
 //= https://www.rfc-editor.org/rfc/rfc5682#section-3.1
 //= type=test
 //# If duplicate ACKs arrive before the cumulative acknowledgment for retransmitted data, adjust the scoreboard according to the incoming SACK information. Stay in step 2 and wait for the next new acknowledgment.
+
 //= https://www.rfc-editor.org/rfc/rfc5682#section-3.1
 //= type=test
 //# b) If the Cumulative Acknowledgment field or a SACK information in the ACK does not cover more than "RecoveryPoint" AND it acknowledges data that was not acknowledged earlier (either with cumulative acknowledgment or using SACK information), declare the timeout spurious and set SpuriousRecovery to SPUR_TO.
+
+//= https://www.rfc-editor.org/rfc/rfc5682#section-3.1
+//= type=test
+//# b) Else, if the Cumulative Acknowledgment field does not cover
+//# "RecoveryPoint" but is larger than SND.UNA, transmit up to two
+//# new (previously unsent) segments and proceed to step 3.
+
+//= https://www.rfc-editor.org/rfc/rfc5682#section-4
+//= type=test
+//# When the retransmission timeout is detected
+//# to be spurious, the TCP sender should not continue retransmitting
+//# based on the timeout.
+#[test]
 fn frto_sack_enhanced_spurious_fallback_and_rack_unmark() {
     let make = |alg: CongestionAlgorithm, iss: u32| {
         let cfg = ConnectionConfig {
@@ -772,18 +821,37 @@ fn frto_ecn_in_recovery_blocks_cc_undo() {
     }
 }
 
-#[test]
 //= https://www.rfc-editor.org/rfc/rfc5682#section-2.1
 //= type=test
 //# If the
 //# retransmission timer expires again during the execution of the F-RTO
 //# algorithm, the TCP sender MUST re-start the algorithm processing from
 //# step 1.
+
 //= https://www.rfc-editor.org/rfc/rfc5682#section-3.1
 //= type=test
 //# If the retransmission timer expires again during the
 //# execution of the SACK-enhanced F-RTO algorithm, the TCP sender MUST
 //# re-start the algorithm processing from step 1.
+
+//= https://www.rfc-editor.org/rfc/rfc5682#section-2.1
+//= type=test
+//# If the
+//# TCP sender is already in RTO recovery AND "recover" is larger than
+//# or equal to SND.UNA (the oldest unacknowledged sequence number
+//# [Pos81]), do not enter step 2 of this algorithm.  Instead, store
+//# the highest sequence number transmitted so far in variable
+//# "recover" and continue with slow-start retransmissions following
+//# the conventional RTO recovery algorithm.
+
+//= https://www.rfc-editor.org/rfc/rfc5682#section-3.1
+//= type=test
+//# If the
+//# retransmission timeout expires again, go to step 1 of the
+//# algorithm.  When a new acknowledgment arrives, set variable
+//# "RecoveryPoint" to indicate the highest sequence number
+//# transmitted so far.
+#[test]
 fn frto_restarts_from_step1_on_consecutive_rto_basic_and_sack() {
     for sack in [false, true] {
         let cfg = ConnectionConfig {
@@ -861,7 +929,7 @@ fn frto_restarts_from_step1_on_consecutive_rto_basic_and_sack() {
             let rto2 = fire_rto(&mut a);
             assert_eq!(tx(&mut a, rto2).seq(), base.0);
             a.write(&[0x34; 2000]).unwrap();
-            ack_a(&mut a, rto2 + 10, s_add(base, 1000), 65_535);
+            ack_a(&mut a, rto2 + 10, s_add(base, 1000), 8192);
             assert_eq!(tx(&mut a, rto2 + 10).seq(), s_u(base, 6000));
             assert_eq!(tx(&mut a, rto2 + 10).seq(), s_u(base, 7000));
             // Repeating ONLY [1000..2000) (already SACKed before RTO2) MUST fall back!
@@ -900,17 +968,33 @@ fn frto_restarts_from_step1_on_consecutive_rto_basic_and_sack() {
     }
 }
 
-#[test]
 //= https://www.rfc-editor.org/rfc/rfc5682#section-2.1
 //= type=test
 //# If the sender implements some loss recovery algorithm other
 //# than Reno or NewReno [FHG04], the F-RTO algorithm SHOULD NOT be
 //# entered when earlier fast recovery is underway.
+
 //= https://www.rfc-editor.org/rfc/rfc5682#section-3.1
 //= type=test
 //# This algorithm
 //# SHOULD NOT be applied if the TCP sender is already in loss recovery
 //# when a retransmission timeout occurs.
+
+//= https://www.rfc-editor.org/rfc/rfc5682#section-3.1
+//= type=test
+//# If "RecoveryPoint" is larger than or
+//# equal to SND.UNA, do not enter step 2 of this algorithm.  Instead,
+//# set variable "RecoveryPoint" to indicate the highest sequence
+//# number transmitted so far and continue with slow-start
+//# retransmissions following the conventional RTO recovery algorithm.
+
+//= https://www.rfc-editor.org/rfc/rfc5682#section-6
+//= type=test
+//# Therefore, it is suggested that, when an RTO occurs during
+//# the fast recovery phase, the sender would not fully revert the
+//# congestion window even if the timeout was declared spurious.
+//# Instead, the sender would reduce the congestion window to 1.
+#[test]
 fn frto_not_entered_when_already_in_loss_recovery() {
     for dsack_undo in [false, true] {
         // 1) Already in SACK loss recovery -> RTO MUST NOT enter F-RTO.
@@ -1689,13 +1773,21 @@ fn rfc8961_all_seven_section4_invariants() {
     }
 }
 
-#[test]
 //= https://www.rfc-editor.org/rfc/rfc5682#section-2.1
 //= type=test
 //# b) If the acknowledgment advances the window (i.e., if it acknowledges data that was not retransmitted after the timeout), declare the timeout spurious, set SpuriousRecovery to SPUR_TO, and set the value of the "recover" variable to SND.UNA (the oldest unacknowledged sequence number [Pos81]).
+
 //= https://www.rfc-editor.org/rfc/rfc4015#section-3.4
 //= type=test
 //# This is unless the acceptable ACK signals congestion through the ECN-Echo flag [RFC3168]. In that case, the TCP sender MUST refrain from reversing congestion control state.
+
+//= https://www.rfc-editor.org/rfc/rfc5682#section-3.1
+//= type=test
+//# If the algorithm
+//# exits with SpuriousRecovery set to SPUR_TO, "RecoveryPoint" is set to
+//# SND.UNA, thus allowing fast recovery on incoming duplicate
+//# acknowledgments.
+#[test]
 fn frto_ecn_spurious_rto_still_updates_recover_for_next_real_loss() {
     // Regression: when F-RTO confirms spurious RTO but ECN blocks CC window undo,
     // recover MUST still be lowered to SND.UNA and RTO recovery exited so a real loss
@@ -2084,6 +2176,10 @@ fn cubic_abe_simultaneous_ece_and_sack_loss_underfilled_window_uses_flight() {
     assert_eq!(a.congestion.cwnd(), b.congestion.cwnd());
 }
 
+//= https://www.rfc-editor.org/rfc/rfc5682#section-3.1
+//= type=test
+//# 2) Wait until the acknowledgment of the data retransmitted due to the
+//# timeout arrives at the sender.
 #[test]
 fn frto_segmented_rto_retrans_extends_boundary_and_blocks_false_spurious_rto() {
     // Regression [P1 #1]: when an RTO retransmission [0, 1000) is split on MTU shrink
@@ -2855,6 +2951,12 @@ fn dsack_truncated_overflow_and_late_prior_window_do_not_disable_rule_a4() {
     assert_eq!(b.congestion.ssthresh(), pipe_prev2);
 }
 
+//= https://www.rfc-editor.org/rfc/rfc5682#section-3.1
+//= type=test
+//# 1) When the retransmission timer expires, retransmit the first
+//# unacknowledged segment and set SpuriousRecovery to FALSE.
+//# Following the recommendation in the SACK specification [MMFR96],
+//# reset the SACK scoreboard.
 #[test]
 fn frto_sack_does_not_treat_pre_rto_sacked_block_as_new_progress() {
     // Regression [Astra P2 #8]: RFC 5682 §3.1 Step 3b MUST NOT treat data that was ALREADY
@@ -2885,7 +2987,7 @@ fn frto_sack_does_not_treat_pre_rto_sacked_block_as_new_progress() {
     let r1 = tx(&mut a, rto_t);
     assert_eq!((r1.seq(), r1.len()), (base.0, 1000));
     // Step 1 ACK covers retransmitted [0..1000) -> enters Step 2 and sends 2 new segments.
-    ack_a(&mut a, rto_t + 10, s_add(base, 1000), 65_535);
+    ack_a(&mut a, rto_t + 10, s_add(base, 1000), 8192);
     assert!(a.cold.frto_in_step2());
     assert_eq!(tx(&mut a, rto_t + 10).seq(), s_u(base, 6000));
     assert_eq!(tx(&mut a, rto_t + 10).seq(), s_u(base, 7000));
@@ -6885,6 +6987,11 @@ fn pre_rto_already_dsacked_tlp_does_not_falsely_undo_rto_head() {
     );
 }
 
+//= https://www.rfc-editor.org/rfc/rfc5682#section-3.1
+//= type=test
+//# If there are unacknowledged holes between the received SACK
+//# information, those segments are retransmitted similarly to the
+//# conventional SACK recovery algorithm [BAFW03].
 #[test]
 fn frto_undo_immediately_enters_sack_recovery_for_known_lost_hole() {
     // Regression [Astra R7 P1 #5]: F-RTO + SACK (RACK/PRR off), MSS 1000:
@@ -7556,5 +7663,642 @@ fn fast_path_regraduation_with_post_recovery_dsack_undo_and_retirement() {
             !a.cold.dsack_undo_disabled,
             "mode={mode}: archived prior_retrans MUST prevent false RFC 3708 Rule A.4 disable"
         );
+    }
+}
+
+//= https://www.rfc-editor.org/rfc/rfc5682#section-3.1
+//= type=test
+//# 3) The next acknowledgment arrives at the sender.  Either a duplicate
+//# ACK or a new cumulative ACK (advancing the window) applies in this
+//# step.  Other types of ACKs are ignored without any action.
+#[test]
+fn frto_sack_step3_ignores_non_applicable_sack_acks() {
+    for iss in [100u32, u32::MAX - 3500] {
+        let cfg = ConnectionConfig {
+            congestion_algorithm: CongestionAlgorithm::Reno,
+            frto: true,
+            sack: true,
+            rack: false,
+            prr: false,
+            dsack_undo: false,
+            initial_window: InitialWindow::Iw10,
+            nagle: false,
+            delayed_ack_us: 0,
+            ..config(65_536, 1000)
+        };
+        let (mut a, _) = pair(cfg.clone(), iss);
+        let base = a.snd_una;
+        send_n(&mut a, 40, 0x61, 6000, 6);
+        let pipe_prev = a.flight().max(a.congestion.ssthresh());
+
+        let rto_t = fire_rto(&mut a);
+        assert_eq!(tx(&mut a, rto_t).seq(), base.0);
+        let mut peer_seq = a.receive.next();
+        // Step 1: dupACK populates OOO SACK [2000, 3000) before 1st advancing ACK.
+        inject_sack(
+            &mut a,
+            rto_t + 5,
+            peer_seq,
+            base,
+            ACK,
+            32_768,
+            b"",
+            &[(s_u(base, 2000), s_u(base, 3000))],
+        );
+        assert!(a.cold.frto_active() && !a.cold.frto_in_step2());
+
+        // Step 2b: 1st advancing ACK enters Step 2 and sends 2 new probes [6000..8000).
+        a.write(&[0x62; 2000]).unwrap();
+        inject_sack(
+            &mut a,
+            rto_t + 10,
+            peer_seq,
+            s_add(base, 1000),
+            ACK,
+            32_768,
+            b"",
+            &[(s_u(base, 2000), s_u(base, 3000))],
+        );
+        assert!(a.cold.frto_in_step2());
+        assert_eq!(tx(&mut a, rto_t + 10).seq(), s_u(base, 6000));
+        assert_eq!(tx(&mut a, rto_t + 10).seq(), s_u(base, 7000));
+
+        // 1) Window update carrying repeated OOO SACK [2000, 3000) MUST be ignored (not abort F-RTO).
+        inject_sack(
+            &mut a,
+            rto_t + 12,
+            peer_seq,
+            s_add(base, 1000),
+            ACK,
+            49_152,
+            b"",
+            &[(s_u(base, 2000), s_u(base, 3000))],
+        );
+        assert!(a.cold.frto_in_step2(), "iss={iss}: window update with repeated SACK must be ignored");
+        assert_eq!(a.cold.loss_events.spurious_rto_undos, 0);
+        assert!(!a.retx_pending);
+        no_tx(&mut a, rto_t + 12);
+
+        // 2) Bidirectional peer data carrying repeated OOO SACK (RFC 2018 §4) MUST be ignored.
+        inject_sack(
+            &mut a,
+            rto_t + 14,
+            peer_seq,
+            s_add(base, 1000),
+            ACK,
+            49_152,
+            b"reply",
+            &[(s_u(base, 2000), s_u(base, 3000))],
+        );
+        peer_seq = peer_seq.wrapping_add(5);
+        assert!(a.cold.frto_in_step2(), "iss={iss}: bidir data with repeated SACK must be ignored");
+        assert_eq!(a.cold.loss_events.spurious_rto_undos, 0);
+        assert!(!a.retx_pending);
+        let _ = a.transmit(rto_t + 14, &mut [0; 256]).unwrap(); // drain pure ACK for peer data
+
+        // 3) Old reordered ACKs (SEG.ACK < SND.UNA) carrying SACK or D-SACK MUST be ignored.
+        inject_sack(
+            &mut a,
+            rto_t + 16,
+            peer_seq,
+            base,
+            ACK,
+            49_152,
+            b"",
+            &[(s_u(base, 2000), s_u(base, 3000))],
+        );
+        assert!(a.cold.frto_in_step2(), "iss={iss}: old ACK < SND.UNA with repeated SACK must be ignored");
+        assert_eq!(a.cold.loss_events.spurious_rto_undos, 0);
+
+        inject_sack(
+            &mut a,
+            rto_t + 17,
+            peer_seq,
+            s_add(base, 500),
+            ACK,
+            49_152,
+            b"",
+            &[(s_u(base, 600), s_u(base, 1000))],
+        );
+        assert!(a.cold.frto_in_step2(), "iss={iss}: old ACK < SND.UNA with SACK <= SND.UNA must be ignored");
+        assert_eq!(a.cold.loss_events.spurious_rto_undos, 0);
+
+        // 4) Window update carrying below-ACK D-SACK MUST be ignored.
+        inject_sack(
+            &mut a,
+            rto_t + 18,
+            peer_seq,
+            s_add(base, 1000),
+            ACK,
+            57_344,
+            b"",
+            &[(base.0, s_u(base, 1000))],
+        );
+        assert!(a.cold.frto_in_step2(), "iss={iss}: window update with D-SACK must be ignored");
+        assert_eq!(a.cold.loss_events.spurious_rto_undos, 0);
+
+        // 5) Genuine Step 3b dupACK carrying NEW SACK [3000, 4000) below RecoveryPoint confirms SPUR_TO!
+        inject_sack(
+            &mut a,
+            rto_t + 20,
+            peer_seq,
+            s_add(base, 1000),
+            ACK,
+            57_344,
+            b"",
+            &[(s_u(base, 3000), s_u(base, 4000)), (s_u(base, 2000), s_u(base, 3000))],
+        );
+        assert_eq!(a.cold.loss_events.spurious_rto_undos, 1);
+        assert_eq!(a.congestion.ssthresh(), pipe_prev);
+        assert!(!a.cold.frto_active());
+        assert!(a.sack_post_rto.is_none());
+
+        // 6) Bidirectional peer data piggybacking valid SACK above RecoveryPoint (Step-2 probe)
+        //    IS applicable SACK feedback and takes Step 3a fallback.
+        let (mut b, _) = pair(cfg.clone(), iss.wrapping_add(17));
+        let b_base = b.snd_una;
+        send_n(&mut b, 40, 0x63, 6000, 6);
+        let b_rto = fire_rto(&mut b);
+        assert_eq!(tx(&mut b, b_rto).seq(), b_base.0);
+        b.write(&[0x64; 2000]).unwrap();
+        let b_peer_seq = b.receive.next();
+        inject_sack(&mut b, b_rto + 10, b_peer_seq, s_add(b_base, 1000), ACK, 32_768, b"", &[]);
+        assert_eq!(tx(&mut b, b_rto + 10).seq(), s_u(b_base, 6000));
+        assert_eq!(tx(&mut b, b_rto + 10).seq(), s_u(b_base, 7000));
+        inject_sack(
+            &mut b,
+            b_rto + 20,
+            b_peer_seq,
+            s_add(b_base, 1000),
+            ACK,
+            32_768,
+            b"probe-ack",
+            &[(s_u(b_base, 6000), s_u(b_base, 7000))],
+        );
+        assert_eq!(b.cold.loss_events.spurious_rto_undos, 0);
+        assert!(!b.cold.frto_active());
+        assert!(b.congestion.cwnd() <= 3000);
+        assert!(b.sack_post_rto.is_some());
+    }
+}
+
+//= https://www.rfc-editor.org/rfc/rfc5682#section-3.1
+//= type=test
+//# If the sender applies the SACK-enhanced
+//# F-RTO algorithm, it MUST follow the steps below.
+
+//= https://www.rfc-editor.org/rfc/rfc5682#section-3.1
+//= type=test
+//# a) If the Cumulative Acknowledgment field or the SACK information
+//# covers more than "RecoveryPoint", set the congestion window to
+//# no more than 3 * MSS and proceed with the conventional RTO
+//# recovery, retransmitting unacknowledged segments.  Take this
+//# branch also when the acknowledgment is a duplicate ACK and it
+//# does not acknowledge any new, previously unacknowledged data
+//# below "RecoveryPoint" in the SACK information.  Leave
+//# SpuriousRecovery set to FALSE.
+
+//= https://www.rfc-editor.org/rfc/rfc5682#section-3.1
+//= type=test
+//# b) If the Cumulative Acknowledgment field or a SACK information in
+//# the ACK does not cover more than "RecoveryPoint" AND it
+//# acknowledges data that was not acknowledged earlier (either
+//# with cumulative acknowledgment or using SACK information),
+//# declare the timeout spurious and set SpuriousRecovery to
+//# SPUR_TO.
+#[test]
+fn frto_sack_step3_rejects_forged_straddling_sack_and_handles_cumack_above_recover() {
+    for iss in [100u32, u32::MAX - 3500] {
+        let setup_step2 = |seed_off: u32| {
+            let cfg = ConnectionConfig {
+                congestion_algorithm: CongestionAlgorithm::Reno,
+                frto: true,
+                sack: true,
+                rack: true,
+                prr: false,
+                dsack_undo: false,
+                initial_window: InitialWindow::Iw10,
+                nagle: false,
+                delayed_ack_us: 0,
+                ..config(65_536, 1000)
+            };
+            let (mut a, _) = pair(cfg, iss.wrapping_add(seed_off));
+            let base = a.snd_una;
+            send_n(&mut a, 40, 0x71, 6000, 6);
+            let pipe_prev = a.flight().max(a.congestion.ssthresh());
+            let rto_t = fire_rto(&mut a);
+            assert_eq!(tx(&mut a, rto_t).seq(), base.0);
+            a.write(&[0x72; 2000]).unwrap();
+            let peer_seq = a.receive.next();
+            inject_sack(&mut a, rto_t + 10, peer_seq, s_add(base, 1000), ACK, 32_768, b"", &[]);
+            assert!(a.cold.frto_in_step2());
+            assert_eq!(tx(&mut a, rto_t + 10).seq(), s_u(base, 6000));
+            assert_eq!(tx(&mut a, rto_t + 10).seq(), s_u(base, 7000));
+            (a, base, peer_seq, rto_t, pipe_prev)
+        };
+
+        // Subcase A: forged future SACK block right > data_high ([3000, 9000) when data_high=8000)
+        // on a dupACK MUST NOT trigger SPUR_TO -> takes Step 3a fallback with cwnd <= 3*MSS.
+        {
+            let (mut a, base, peer_seq, rto_t, pipe_prev) = setup_step2(0);
+            inject_sack(
+                &mut a,
+                rto_t + 20,
+                peer_seq,
+                s_add(base, 1000),
+                ACK,
+                32_768,
+                b"",
+                &[(s_u(base, 3000), s_u(base, 9000))],
+            );
+            assert_eq!(a.cold.loss_events.spurious_rto_undos, 0);
+            assert!(!a.cold.frto_active());
+            assert!(a.scoreboard.is_empty());
+            assert!(a.congestion.cwnd() <= 3000);
+            assert!(a.congestion.ssthresh() < pipe_prev);
+            assert!(a.sack_post_rto.is_some());
+            assert_eq!(tx(&mut a, rto_t + 20).seq(), s_u(base, 1000));
+        }
+
+        // Subcase B: malformed straddling SACK block left < packet_ack < right <= recover
+        // ([500, 3000) when packet_ack=1000) on a dupACK MUST NOT trigger SPUR_TO -> Step 3a fallback.
+        {
+            let (mut a, base, peer_seq, rto_t, pipe_prev) = setup_step2(10);
+            inject_sack(
+                &mut a,
+                rto_t + 20,
+                peer_seq,
+                s_add(base, 1000),
+                ACK,
+                32_768,
+                b"",
+                &[(s_u(base, 500), s_u(base, 3000))],
+            );
+            assert_eq!(a.cold.loss_events.spurious_rto_undos, 0);
+            assert!(!a.cold.frto_active());
+            assert!(a.scoreboard.is_empty());
+            assert!(a.congestion.cwnd() <= 3000);
+            assert!(a.congestion.ssthresh() < pipe_prev);
+            assert!(a.sack_post_rto.is_some());
+            assert_eq!(tx(&mut a, rto_t + 20).seq(), s_u(base, 1000));
+        }
+
+        // Subcase C: forged container in blocks[1] ([2000, 9000) > data_high) MUST NOT suppress
+        // valid blocks[0] ([3000, 4000)) as D-SACK (consistent with Scoreboard::update_with_packet_ack).
+        {
+            let (mut a, base, peer_seq, rto_t, pipe_prev) = setup_step2(20);
+            inject_sack(
+                &mut a,
+                rto_t + 20,
+                peer_seq,
+                s_add(base, 1000),
+                ACK,
+                32_768,
+                b"",
+                &[(s_u(base, 3000), s_u(base, 4000)), (s_u(base, 2000), s_u(base, 9000))],
+            );
+            assert_eq!(a.cold.loss_events.spurious_rto_undos, 1);
+            assert_eq!(a.congestion.ssthresh(), pipe_prev);
+            assert!(!a.cold.frto_active());
+        }
+
+        // Subcase D: Cumulative SEG.ACK > RecoveryPoint (ack = base+7000 > recover = base+6000)
+        // MUST take Step 3a fallback: cwnd <= 3*MSS, SpuriousRecovery == FALSE, no CC undo.
+        {
+            let (mut a, base, peer_seq, rto_t, pipe_prev) = setup_step2(30);
+            inject_sack(&mut a, rto_t + 20, peer_seq, s_add(base, 7000), ACK, 32_768, b"", &[]);
+            assert_eq!(a.cold.loss_events.spurious_rto_undos, 0);
+            assert!(!a.cold.frto_active());
+            assert!(a.congestion.cwnd() <= 3000, "Step 3a cumulative ACK > RecoveryPoint must cap cwnd <= 3*MSS");
+            assert!(a.congestion.ssthresh() < pipe_prev);
+        }
+
+        // Subcase E: Genuine SACK F-RTO Step 3b SPUR_TO via valid new SACK below RecoveryPoint.
+        {
+            let (mut a, base, peer_seq, rto_t, pipe_prev) = setup_step2(40);
+            inject_sack(
+                &mut a,
+                rto_t + 20,
+                peer_seq,
+                s_add(base, 1000),
+                ACK,
+                32_768,
+                b"",
+                &[(s_u(base, 3000), s_u(base, 4000))],
+            );
+            assert_eq!(a.cold.loss_events.spurious_rto_undos, 1);
+            assert_eq!(a.congestion.ssthresh(), pipe_prev);
+            assert_eq!(a.congestion.cwnd(), a.data_flight() + 1000);
+            assert!(!a.cold.frto_active());
+            assert!(a.sack_post_rto.is_none());
+            assert_eq!(a.rack.lowest_lost(1000), None);
+        }
+    }
+}
+
+//= https://www.rfc-editor.org/rfc/rfc5682#section-2.1
+//= type=test
+//# a) If the acknowledgment is a duplicate ACK, OR the Acknowledgment
+//# field covers "recover" but not more than "recover", OR the
+//# acknowledgment does not acknowledge all of the data that was
+//# retransmitted in step 1, revert to the conventional RTO
+//# recovery and continue by retransmitting unacknowledged data in
+//# slow start.  Do not enter step 3 of this algorithm.  The
+//# SpuriousRecovery variable remains as FALSE.
+#[test]
+fn frto_basic_step2a_all_three_disjuncts_fallback_and_slow_start_retx() {
+    let base_cfg = ConnectionConfig {
+        congestion_algorithm: CongestionAlgorithm::Reno,
+        frto: true,
+        sack: false,
+        nagle: false,
+        initial_window: InitialWindow::Iw10,
+        delayed_ack_us: 0,
+        ..config(65_536, 1000)
+    };
+
+    // Disjunct 1: dupACK in Step 2a -> reverts to conventional RTO slow start and retransmits
+    // unacknowledged data on subsequent advancing ACK (NOT Step 2 probes).
+    {
+        let (mut a, _) = pair(base_cfg.clone(), 100);
+        let w_cur = 32_767u16;
+        ack_una(&mut a, 35, w_cur);
+        let base = a.snd_una;
+        send_n(&mut a, 40, 0x81, 4000, 4);
+        let rto_t = fire_rto(&mut a);
+        assert_eq!(tx(&mut a, rto_t).seq(), base.0);
+        a.write(&[0x82; 2000]).unwrap();
+        ack_a(&mut a, rto_t + 10, base, w_cur);
+        assert!(!a.cold.frto_active());
+        assert_eq!(a.cold.loss_events.spurious_rto_undos, 0);
+        no_tx(&mut a, rto_t + 10);
+        // Advancing ACK for seg 1 triggers conventional slow-start retransmission of base+1000.
+        ack_a(&mut a, rto_t + 20, s_add(base, 1000), w_cur);
+        assert_eq!(tx(&mut a, rto_t + 20).seq(), s_u(base, 1000));
+        assert_eq!(a.cold.loss_events.spurious_rto_undos, 0);
+    }
+
+    // Disjunct 2: ack == recover with unsent data queued -> skips Step 3, leaves SpuriousRecovery FALSE.
+    {
+        let (mut a, _) = pair(base_cfg.clone(), 200);
+        let base = a.snd_una;
+        send_n(&mut a, 40, 0x83, 4000, 4);
+        let pipe_prev = a.flight().max(a.congestion.ssthresh());
+        let rto_t = fire_rto(&mut a);
+        assert_eq!(tx(&mut a, rto_t).seq(), base.0);
+        a.write(&[0x84; 3000]).unwrap();
+        assert_eq!(a.snd_nxt, s_add(base, 4000));
+        // 1st advancing ACK covers recover (base+4000) while 3000B unsent are queued.
+        ack_a(&mut a, rto_t + 10, s_add(base, 4000), 65_535);
+        assert!(!a.cold.frto_active(), "ack == recover MUST NOT enter Step 3");
+        assert_eq!(a.cold.loss_events.spurious_rto_undos, 0);
+        assert!(a.congestion.ssthresh() < pipe_prev);
+        // Send fresh data under conventional slow start; next ACK MUST NOT trigger F-RTO undo.
+        let p = tx(&mut a, rto_t + 10);
+        assert_eq!(p.seq(), s_u(base, 4000));
+        ack_a(&mut a, rto_t + 20, s_add(base, 5000), 65_535);
+        assert_eq!(a.cold.loss_events.spurious_rto_undos, 0);
+        assert!(a.congestion.ssthresh() < pipe_prev);
+    }
+
+    // Disjunct 3: partial ACK (< Step-1 retrans_end) -> aborts F-RTO and resumes slow-start retx.
+    {
+        let (mut a, _) = pair(base_cfg, 300);
+        let base = a.snd_una;
+        send_n(&mut a, 40, 0x85, 4000, 4);
+        let pipe_prev = a.flight().max(a.congestion.ssthresh());
+        let rto_t = fire_rto(&mut a);
+        assert_eq!(tx(&mut a, rto_t).seq(), base.0);
+        a.write(&[0x86; 2000]).unwrap();
+        // Partial ACK only acknowledges 500B of the 1000B Step-1 retransmit.
+        ack_a(&mut a, rto_t + 10, s_add(base, 500), 65_535);
+        assert!(!a.cold.frto_active());
+        assert_eq!(a.cold.loss_events.spurious_rto_undos, 0);
+        // Conventional RTO slow start advances to the next unacknowledged pre-RTO segment
+        // (base+1000), NOT new unsent data (base+4000).
+        let retx = tx(&mut a, rto_t + 10);
+        assert_eq!(retx.seq(), s_u(base, 1000), "must retransmit unacked pre-RTO data in slow start, not new data");
+        // Subsequent advancing ACK continues slow-start retx without spurious-RTO undo.
+        ack_a(&mut a, rto_t + 20, s_add(base, 1500), 65_535);
+        assert_eq!(a.cold.loss_events.spurious_rto_undos, 0);
+        assert!(a.congestion.ssthresh() < pipe_prev);
+        assert_eq!(tx(&mut a, rto_t + 20).seq(), s_u(base, 2000));
+    }
+}
+
+//= https://www.rfc-editor.org/rfc/rfc5682#section-2.1
+//= type=test
+//# If the TCP sender does not have enough unsent data,
+//# it can send only one segment.
+#[test]
+fn frto_basic_step2b_single_unsent_segment_sends_one_probe_and_detects_spurious() {
+    for (unsent_len, nagle) in [(1000usize, false), (400usize, true)] {
+        let cfg = ConnectionConfig {
+            congestion_algorithm: CongestionAlgorithm::Reno,
+            frto: true,
+            sack: false,
+            nagle,
+            initial_window: InitialWindow::Iw10,
+            delayed_ack_us: 0,
+            ..config(65_536, 1000)
+        };
+        let (mut a, _) = pair(cfg, 100 + unsent_len as u32);
+        let base = a.snd_una;
+        send_n(&mut a, 40, 0x91, 4000, 4);
+        let pipe_prev = a.flight().max(a.congestion.ssthresh());
+
+        let rto_t = fire_rto(&mut a);
+        assert_eq!(tx(&mut a, rto_t).seq(), base.0);
+
+        // Queue only a single segment (0 < unsent <= SMSS) of unsent data.
+        a.write(&vec![0x92; unsent_len]).unwrap();
+        ack_a(&mut a, rto_t + 10, s_add(base, 1000), 65_535);
+        assert!(a.cold.frto_in_step2());
+
+        let probe = tx(&mut a, rto_t + 10);
+        assert_eq!((probe.seq(), probe.len()), (s_u(base, 4000), unsent_len));
+        // Only one new segment exists -> no second transmission, yet Step 3 remains active.
+        no_tx(&mut a, rto_t + 10);
+        assert!(a.cold.frto_in_step2());
+
+        // 2nd advancing ACK confirms Spurious RTO and undoes CC!
+        ack_a(&mut a, rto_t + 20, s_add(base, 2000), 65_535);
+        assert_eq!(a.cold.loss_events.spurious_rto_undos, 1);
+        assert_eq!(a.congestion.ssthresh(), pipe_prev);
+        assert!(!a.cold.frto_active());
+        assert!(a.sack_post_rto.is_none());
+    }
+}
+
+//= https://www.rfc-editor.org/rfc/rfc5682#section-2.1
+//= type=test
+//# If the TCP sender does not have any new data to send, or the
+//# advertised window prohibits new transmissions, the recommended
+//# action is to skip step 3 of this algorithm and continue with
+//# slow-start retransmissions, following the conventional RTO
+//# recovery algorithm.
+#[test]
+fn frto_basic_step2b_rwnd_or_no_data_fallback_resumes_slow_start_retx() {
+    let base_cfg = ConnectionConfig {
+        congestion_algorithm: CongestionAlgorithm::Reno,
+        frto: true,
+        sack: false,
+        nagle: false,
+        initial_window: InitialWindow::Iw10,
+        delayed_ack_us: 0,
+        ..config(65_536, 1000)
+    };
+
+    // Subcase A: advertised rwnd <= flight() with unsent data queued -> skips Step 3 and
+    // resumes conventional RTO slow-start retransmissions.
+    {
+        let (mut a, _) = pair(base_cfg.clone(), 100);
+        let base = a.snd_una;
+        send_n(&mut a, 40, 0xA1, 4000, 4);
+        let rto_t = fire_rto(&mut a);
+        assert_eq!(tx(&mut a, rto_t).seq(), base.0);
+        a.write(&[0xA2; 2000]).unwrap();
+        // After ACKing base+1000, flight is 3000; rwnd=3000 prohibits sending new data.
+        let w3000 = (3000u32 >> a.peer_scale) as u16;
+        ack_a(&mut a, rto_t + 10, s_add(base, 1000), w3000);
+        assert!(!a.cold.frto_active(), "rwnd <= flight must skip Step 3");
+        assert_eq!(a.cold.loss_events.spurious_rto_undos, 0);
+        assert!(a.sack_post_rto.is_some());
+        let retx = tx(&mut a, rto_t + 10);
+        assert_eq!(retx.seq(), s_u(base, 1000), "must resume slow-start retransmission");
+        // Subsequent advancing ACK must not undo CC and continues slow-start retransmission.
+        ack_a(&mut a, rto_t + 20, s_add(base, 2000), w3000);
+        assert_eq!(a.cold.loss_events.spurious_rto_undos, 0);
+        assert_eq!(tx(&mut a, rto_t + 20).seq(), s_u(base, 2000));
+    }
+
+    // Subcase B: no unsent data queued -> skips Step 3 and resumes conventional RTO slow-start retx.
+    {
+        let (mut a, _) = pair(base_cfg, 200);
+        let base = a.snd_una;
+        send_n(&mut a, 40, 0xA3, 4000, 4);
+        let rto_t = fire_rto(&mut a);
+        assert_eq!(tx(&mut a, rto_t).seq(), base.0);
+        ack_a(&mut a, rto_t + 10, s_add(base, 1000), 65_535);
+        assert!(!a.cold.frto_active());
+        assert_eq!(a.cold.loss_events.spurious_rto_undos, 0);
+        assert!(a.sack_post_rto.is_some());
+        assert_eq!(tx(&mut a, rto_t + 10).seq(), s_u(base, 1000));
+        assert_eq!(tx(&mut a, rto_t + 10).seq(), s_u(base, 2000));
+    }
+}
+
+//= https://www.rfc-editor.org/rfc/rfc5682#section-3.1
+//= type=test
+//# a) If the Cumulative Acknowledgment field covers "RecoveryPoint"
+//# but not more than "RecoveryPoint", revert to the conventional
+//# RTO recovery and set the congestion window to no more than 2 *
+//# MSS, like a regular TCP would do.  Do not enter step 3 of this
+//# algorithm.
+#[test]
+fn frto_sack_step2a_ack_covers_recovery_point_caps_cwnd_and_skips_step3() {
+    for rack in [false, true] {
+        let cfg = ConnectionConfig {
+            congestion_algorithm: CongestionAlgorithm::Reno,
+            frto: true,
+            sack: true,
+            rack,
+            prr: false,
+            dsack_undo: false,
+            initial_window: InitialWindow::Iw10,
+            nagle: false,
+            delayed_ack_us: 0,
+            ..config(65_536, 1000)
+        };
+        let (mut a, _) = pair(cfg, 100 + u32::from(rack) * 50);
+        let base = a.snd_una;
+        send_n(&mut a, 40, 0xB1, 6000, 6);
+        let pipe_prev = a.flight().max(a.congestion.ssthresh());
+
+        let rto_t = fire_rto(&mut a);
+        assert_eq!(tx(&mut a, rto_t).seq(), base.0);
+        a.write(&[0xB2; 3000]).unwrap();
+        assert_eq!(a.snd_nxt, s_add(base, 6000));
+
+        // 1st advancing ACK covers RecoveryPoint (base+6000) exactly while unsent data is queued.
+        ack_a(&mut a, rto_t + 10, s_add(base, 6000), 65_535);
+        assert!(!a.cold.frto_active(), "rack={rack}: SACK Step 2a ack == RecoveryPoint must skip Step 3");
+        assert!(
+            a.congestion.cwnd() <= 2000,
+            "rack={rack}: SACK Step 2a must cap cwnd <= 2*MSS (got {})",
+            a.congestion.cwnd()
+        );
+        assert_eq!(a.cold.loss_events.spurious_rto_undos, 0);
+        assert!(a.congestion.ssthresh() < pipe_prev);
+
+        // Transmitting fresh data and receiving its ACK must NOT trigger Step 3 spurious-RTO undo.
+        let p = tx(&mut a, rto_t + 10);
+        assert_eq!(p.seq(), s_u(base, 6000));
+        ack_a(&mut a, rto_t + 20, s_add(base, 7000), 65_535);
+        assert_eq!(a.cold.loss_events.spurious_rto_undos, 0);
+        assert!(a.congestion.ssthresh() < pipe_prev);
+    }
+}
+
+//= https://www.rfc-editor.org/rfc/rfc5682#section-3.1
+//= type=test
+//# If the
+//# TCP sender is not able to transmit any previously unsent data
+//# -- either due to receiver window limitation or because it does
+//# not have any new data to send -- the recommended action is to
+//# refrain from entering step 3 of this algorithm.  Rather,
+//# continue with slow-start retransmissions following the
+//# conventional RTO recovery algorithm.
+#[test]
+fn frto_sack_step2b_rwnd_or_no_data_fallback_resumes_slow_start_retx() {
+    for rack in [false, true] {
+        let cfg = ConnectionConfig {
+            congestion_algorithm: CongestionAlgorithm::Reno,
+            frto: true,
+            sack: true,
+            rack,
+            prr: false,
+            dsack_undo: false,
+            initial_window: InitialWindow::Iw10,
+            nagle: false,
+            delayed_ack_us: 0,
+            ..config(65_536, 1000)
+        };
+
+        // Subcase A: rwnd <= flight() with unsent data queued -> refrains from Step 3 and
+        // continues conventional RTO slow-start retransmissions.
+        {
+            let (mut a, _) = pair(cfg.clone(), 100 + u32::from(rack) * 20);
+            let base = a.snd_una;
+            send_n(&mut a, 40, 0xC1, 6000, 6);
+            let rto_t = fire_rto(&mut a);
+            assert_eq!(tx(&mut a, rto_t).seq(), base.0);
+            a.write(&[0xC2; 2000]).unwrap();
+            // After ACKing base+1000, flight is 5000; rwnd=5000 prohibits sending any unsent data.
+            let w5000 = (5000u32 >> a.peer_scale) as u16;
+            ack_a(&mut a, rto_t + 10, s_add(base, 1000), w5000);
+            assert!(!a.cold.frto_active(), "rack={rack}: SACK Step 2b rwnd <= flight must skip Step 3");
+            assert_eq!(a.cold.loss_events.spurious_rto_undos, 0);
+            assert!(a.sack_post_rto.is_some());
+            let retx = tx(&mut a, rto_t + 10);
+            assert_eq!(retx.seq(), s_u(base, 1000), "must resume slow-start retx, not new probe");
+            ack_a(&mut a, rto_t + 20, s_add(base, 2000), w5000);
+            assert_eq!(a.cold.loss_events.spurious_rto_undos, 0);
+            assert_eq!(tx(&mut a, rto_t + 20).seq(), s_u(base, 2000));
+        }
+
+        // Subcase B: no unsent data queued -> refrains from Step 3 and resumes slow-start retx.
+        {
+            let (mut a, _) = pair(cfg, 200 + u32::from(rack) * 20);
+            let base = a.snd_una;
+            send_n(&mut a, 40, 0xC3, 6000, 6);
+            let rto_t = fire_rto(&mut a);
+            assert_eq!(tx(&mut a, rto_t).seq(), base.0);
+            ack_a(&mut a, rto_t + 10, s_add(base, 1000), 65_535);
+            assert!(!a.cold.frto_active());
+            assert_eq!(a.cold.loss_events.spurious_rto_undos, 0);
+            assert!(a.sack_post_rto.is_some());
+            assert_eq!(tx(&mut a, rto_t + 10).seq(), s_u(base, 1000));
+        }
     }
 }

@@ -37,16 +37,33 @@ fn s_u(s: Seq, n: u32) -> u32 { s.wrapping_add(n).0 }
 fn cfg_with(cap: usize, mss: u16, f: impl FnOnce(&mut ConnectionConfig)) -> ConnectionConfig { let mut c = config(cap, mss); f(&mut c); c }
 fn sack_o(c: &mut Connection, now: Instant, b: Seq, a: u32, r: &[(u32, u32)]) { let v: Vec<_> = r.iter().map(|&(l, h)| (s_u(b, l), s_u(b, h))).collect(); sack_ack(c, now, s_add(b, a), &v); }
 
-#[test]
 //= https://www.rfc-editor.org/rfc/rfc8985#section-8
 //= type=test
 //# The RACK reordering timer, the TLP PTO timer, the RTO, and Zero
 //# Window Probe (ZWP) timer [RFC793] are mutually exclusive and are used
 //# in different scenarios.
+
 //= https://www.rfc-editor.org/rfc/rfc8985#section-8
 //= type=test
 //# When arming a RACK reordering timer or TLP
 //# PTO timer, the sender SHOULD cancel any other pending timers.
+
+//= https://www.rfc-editor.org/rfc/rfc8985#section-5.4
+//= type=test
+//# RACK reordering timer
+//# A timer that allows RACK to wait for reordering to resolve in
+//# order to try to disambiguate reordering from loss when some
+//# segments are marked as SACKed.
+//#
+//# TLP PTO
+//# A timer event indicating that an ACK is overdue and the sender
+//# should transmit a TLP segment to solicit SACK or ACK feedback.
+//#
+//# These timers augment the existing timers maintained by a sender,
+//# including the RTO timer [RFC6298].  A RACK-TLP sender arms one of
+//# these three timers -- RACK reordering timer, TLP PTO timer, or RTO
+//# timer -- when it has unacknowledged segments in flight.
+#[test]
 fn selected_loss_timer_transition_matrix_and_independent_ack() {
     let (mut a, _) = tlp_baseline_pair(0);
     assert_eq!(a.loss_timer, None);
@@ -2586,24 +2603,32 @@ fn tlp_options_clipped_suffix_full_sack_cannot_grant_fresh_rtt() {
     }
 }
 
-#[test]
 //= https://www.rfc-editor.org/rfc/rfc8985#section-7.3
 //= type=test
 //= reason=Checks tail retransmission, output retry state, RTO fallback and no repeated probe.
 //# If such an unsent segment is not available, then the sender SHOULD
 //# retransmit the highest-sequence segment sent so far and set
 //# TLP.is_retrans to true.
+
 //= https://www.rfc-editor.org/rfc/rfc8985#section-7.3
 //= type=test
 //= reason=Output-too-small does not change RACK retransmitted counts or probe state; successful output does.
 //# The sender MUST follow the RACK transmission procedures in the "Upon
 //# Transmitting a Data Segment" section upon sending either a
 //# retransmission or a new data loss probe.
+
 //= https://www.rfc-editor.org/rfc/rfc8985#section-7.1
 //= type=test
 //= reason=RTO after pending/committed probe clears episode and preserves last-resort recovery.
 //# Reset TLP.is_retrans and TLP.end_seq when initiating a connection,
 //# fast recovery, or RTO recovery.
+
+//= https://www.rfc-editor.org/rfc/rfc8985#section-7.1
+//= type=test
+//# TLP_init():
+//# TLP.end_seq = None
+//# TLP.is_retrans = false
+#[test]
 fn tlp_four_packets_partial_byte_sack_output_retry_and_rto_sequence() {
     for iss in [0, u32::MAX - 1999] {
         let (mut a, _) = tlp_baseline_pair(iss); let base = a.send_base; a.write(&[0x55; 4000]).unwrap();
@@ -2626,22 +2651,24 @@ fn tlp_four_packets_partial_byte_sack_output_retry_and_rto_sequence() {
     }
 }
 
-#[test]
 //= https://www.rfc-editor.org/rfc/rfc8985#section-7.3
 //= type=test
 //= reason=At full cwnd one new segment probe increases flight by one MSS and a second output is blocked.
 //# When the PTO timer expires, the sender MUST check whether both of the
 //# following conditions are met before sending a loss probe:
+
 //= https://www.rfc-editor.org/rfc/rfc8985#section-7.3
 //= type=test
 //= reason=Asserts new-data choice, one MSS cwnd overcommit, flight charge and no loss response for its ACK.
 //# If both conditions are met, then the sender SHOULD transmit a
 //# previously unsent data segment, if one exists and the receive window
 //# allows, and increment the FlightSize accordingly.
+
 //= https://www.rfc-editor.org/rfc/rfc8985#section-7.3
 //= type=test
 //= reason=Blocks a second output while probe is outstanding despite additional unsent data.
 //# First, there is no other previous loss probe still in flight.
+
 //= https://www.rfc-editor.org/rfc/rfc8985#section-7.4.2
 //= type=test
 //= reason=New-data probe ACK clears episode without threshold reduction.
@@ -2657,6 +2684,7 @@ fn tlp_four_packets_partial_byte_sack_output_retry_and_rto_sequence() {
 //# the loss event the probe has repaired)
 //# Else If ACK is a DupAck without any SACK option:
 //# TLP.end_seq = None     /* Case 2, above */
+
 //= https://www.rfc-editor.org/rfc/rfc8985#section-9.3
 //= type=test
 //= reason=Checks full-window overcommit, flight=5000 for cwnd=4000, no second output and cumulative ACK exit.
@@ -2666,6 +2694,33 @@ fn tlp_four_packets_partial_byte_sack_output_retry_and_rto_sequence() {
 //# this temporary overcommit is accounted for and credited in the in-
 //# flight data tracked for congestion control, so that congestion
 //# control will erase the overcommit upon the next ACK.
+
+//= https://www.rfc-editor.org/rfc/rfc8985#section-7.3
+//= type=test
+//# TLP_send_probe():
+//#
+//# If TLP.end_seq is None and
+//# Sender has taken a new RTT sample since last probe or
+//# the start of connection:
+//# TLP.is_retrans = false
+//# Segment = send buffer segment starting at SND.NXT
+//# If Segment exists and fits the peer receive window limit:
+//# /* Transmit the lowest-sequence unsent Segment */
+//# Transmit Segment
+//# RACK_transmit_data(Segment)
+//# TLP.end_seq = SND.NXT
+//# Increase FlightSize by Segment length
+//# Else:
+//# /* Retransmit the highest-sequence Segment sent */
+//# Segment = send buffer segment ending at SND.NXT
+//# Transmit Segment
+//# RACK_retransmit_data(Segment)
+//# TLP.end_seq = SND.NXT
+//# TLP.is_retrans = true
+//#
+//# If FlightSize is not zero:
+//# Rearm RTO timer to fire at timeout = now + RTO
+#[test]
 fn tlp_prefers_new_data_beyond_cwnd_and_ack_is_not_loss() {
     for iss in [0, u32::MAX - 1999] {
         let (mut a, _) = tlp_baseline_pair(iss); let base = a.send_base; send_n(&mut a, 100_000, 0x55, 6000, 4); no_tx(&mut a, 100_000);
@@ -2676,12 +2731,12 @@ fn tlp_prefers_new_data_beyond_cwnd_and_ack_is_not_loss() {
     }
 }
 
-#[test]
 //= https://www.rfc-editor.org/rfc/rfc8985#section-7.3
 //= type=test
 //= reason=No fresh RTT after retransmitted probe, no second PTO; a new sampled flight permits another.
 //# When the PTO timer expires, the sender MUST check whether both of the
 //# following conditions are met before sending a loss probe:
+
 //= https://www.rfc-editor.org/rfc/rfc8985#section-7.4.2
 //= type=test
 //= reason=Checks equality, matching and unrelated DSACK, bare DupACK, later ACK loss reduction and fresh-sample gate.
@@ -2689,12 +2744,14 @@ fn tlp_prefers_new_data_beyond_cwnd_and_ack_is_not_loss() {
 //# sender does not receive such an indication, then it MUST assume that
 //# the original data segment, the TLP retransmission, or a corresponding
 //# ACK was lost for congestion control purposes.
+
 //= https://www.rfc-editor.org/rfc/rfc8985#section-7.3
 //= type=test
 //= reason=Retransmitted probe does not yield a new ordinary RTT sample; new unambiguous data ACK restores freshness.
 //# Second, the sender has obtained an RTT measurement since the last
 //# loss probe transmission or the start of the connection, whichever
 //# was later.
+
 //= https://www.rfc-editor.org/rfc/rfc8985#section-7.4.2
 //= type=test
 //= reason=Checks retransmission equality, DSACK match/unrelated, DupACK and beyond-end loss.
@@ -2710,10 +2767,42 @@ fn tlp_prefers_new_data_beyond_cwnd_and_ack_is_not_loss() {
 //# the loss event the probe has repaired)
 //# Else If ACK is a DupAck without any SACK option:
 //# TLP.end_seq = None     /* Case 2, above */
+
 //= https://www.rfc-editor.org/rfc/rfc3168#section-6.1.2
 //= type=test
 //= reason=First-fresh CWR tests cover RTO, Reno/NewReno fast retransmit, SACK and RACK/PRR reductions; TLP repaired-loss trace asserts CWR only after actual reduction. ECN and idle tests plus shared successful fresh-data commit cover other causes and failed encoding.
 //# When an ECN-Capable TCP sender reduces its congestion window for any reason (because of a retransmit timeout, a Fast Retransmit, or in response to an ECN Notification), the TCP sender sets the CWR flag in the TCP header of the first new data packet sent after the window reduction.
+
+//= https://www.rfc-editor.org/rfc/rfc8985#section-5.3
+//= type=test
+//# TLP.is_retrans
+//# A boolean indicating whether there is an unacknowledged TLP
+//# retransmission.
+//#
+//# TLP.end_seq
+//# The value of SND.NXT at the time of sending a TLP probe.
+//#
+//# TLP.max_ack_delay:
+//# The sender's budget for the maximum delayed ACK interval.
+
+//= https://www.rfc-editor.org/rfc/rfc8985#section-7.4.2
+//= type=test
+//# If the TLP retransmission is spurious, a receiver that uses DSACK
+//# would return an ACK that covers TLP.end_seq with a DSACK option (Case
+//# 1).  If the receiver does not support DSACK, it would return a DupAck
+//# without any SACK option (Case 2).  If the sender receives an ACK
+//# matching either case, then the sender estimates that the receiver
+//# received both the original data segment and the TLP probe
+//# retransmission.  The sender considers the TLP episode to be done and
+//# records that fact by setting TLP.end_seq to None.
+//#
+//# Upon receiving an ACK that covers some sequence number after
+//# TLP.end_seq, the sender should have received any ACKs for the
+//# original segment and TLP probe retransmission segment.  At that time,
+//# if the TLP.end_seq is still set and thus indicates that the TLP probe
+//# retransmission remains unacknowledged, then the sender should presume
+//# that at least one of its data segments was lost.
+#[test]
 fn tlp_retransmit_ack_equality_dsack_dupack_and_single_loss_response() {
     for iss in [0, u32::MAX - 1999] {
         for case in 0..4 {
@@ -3010,12 +3099,12 @@ fn prr_delivery_snapshot_short_tail_target_and_stall() {
     }
 }
 
-#[test]
 //= https://www.rfc-editor.org/rfc/rfc8985#section-6.2
 //= type=test
 //= reason=Checks next_deadline, deferred entry and emitted retransmission after timer expiry.
 //# For timely loss detection, it is RECOMMENDED that the
 //# sender install a reordering timer.
+
 //= https://www.rfc-editor.org/rfc/rfc8985#section-9.3
 //= type=test
 //= reason=Exercises RACK timer recovery, unique delivery credit and PRR output gating.
@@ -3023,12 +3112,30 @@ fn prr_delivery_snapshot_short_tail_target_and_stall() {
 //# Reduction (PRR) algorithm [RFC6937] is RECOMMENDED for the specific
 //# congestion control actions taken upon the losses detected by RACK-
 //# TLP.
+
 //= https://www.rfc-editor.org/rfc/rfc8985#section-6.2
 //= type=test
 //= reason=Services deadline and confirms deferred recovery and output selection.
 //# When an ACK
 //# is received or the RACK reordering timer expires, call
 //# RACK_detect_loss_and_arm_timer().
+
+//= https://www.rfc-editor.org/rfc/rfc8985#section-6.2
+//= type=test
+//# Whether or not reordering has been observed, RACK uses the reordering
+//# window to assess whether any segments can be marked as lost.  As a
+//# consequence, the sender also enters fast recovery when there are any
+//# number of SACKed segments, as long as the reorder window has passed
+//# for some non-SACKed segments.
+
+//= https://www.rfc-editor.org/rfc/rfc8985#section-6.2
+//= type=test
+//# RACK_detect_loss_and_arm_timer():
+//# timeout = RACK_detect_loss()
+//# If timeout != 0
+//# Arm the RACK timer to call
+//# RACK_detect_loss_and_arm_timer() after timeout
+#[test]
 fn rack_shift_timer_loss_and_reordered_sack_counts() {
     for iss in [0, u32::MAX - 4999] {
         for low in [3000, 5000] {
@@ -3050,7 +3157,6 @@ fn rack_shift_timer_loss_and_reordered_sack_counts() {
     }
 }
 
-#[test]
 //= https://www.rfc-editor.org/rfc/rfc8985#section-6.2
 //= type=test
 //= reason=Same-ACK DSACK growth takes precedence at fast/RTO exit; 16 real DSACK-free RTO exits decay persistence across wrap.
@@ -3058,6 +3164,14 @@ fn rack_shift_timer_loss_and_reordered_sack_counts() {
 //# RACK.reo_wnd_persist -= 1
 //# If RACK.reo_wnd_persist <= 0:
 //# RACK.reo_wnd_mult = 1
+
+//= https://www.rfc-editor.org/rfc/rfc8985#section-6.2
+//= type=test
+//# Therefore,
+//# RACK persists using the inflated RACK.reo_wnd for up to 16 loss
+//# recoveries, after which it resets RACK.reo_wnd to its starting value,
+//# min_RTT / 4.
+#[test]
 fn rack_dsack_exit_precedence_and_sixteen_rto_exits() {
     for iss in [0, u32::MAX - 4999] {
         for rto_exit in [false, true] {
@@ -8597,6 +8711,13 @@ fn timestamps_bulk_flight_history_and_mixed_rack_samples() {
 //= reason=Continuous eight/64-packet sliding flights, immediate/delayed/stretched ACKs and repeated millisecond TSvals assert eight actual estimator updates in eight causal RTTs, with and without timestamps/RACK. All-invalid echo streams assert exact local SRTT/RTTVAR/RTO for three different forgeries, independent of TSecr.
 //# A TCP implementation MUST take at least one RTT measurement per RTT (unless that is
 //# not possible per Karn's algorithm).
+
+//= https://www.rfc-editor.org/rfc/rfc8961#section-4
+//= type=test
+//# (b)  FT observations SHOULD be taken and incorporated into the
+//# RTO at least once per RTT or as frequently as data is
+//# exchanged in cases where that happens less frequently than
+//# once per RTT.
 #[test]
 fn rtt_cadence_continuous_delayed_stretched_and_same_tick() {
     for w in [8usize, 64] {

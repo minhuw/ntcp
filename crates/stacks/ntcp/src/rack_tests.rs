@@ -366,7 +366,6 @@ fn windowed_minimum_path_migration_and_boundaries() {
     }
 }
 
-#[test]
 //= https://www.rfc-editor.org/rfc/rfc8985#section-6.2
 //= type=test
 //= reason=Four hundred distinct DSACK rounds grow beyond 255 to SRTT, duplicate same-round ACKs do not grow, and widened arithmetic reaches even u64::MAX caps without overflow.
@@ -375,15 +374,26 @@ fn windowed_minimum_path_migration_and_boundaries() {
 //# RACK.dsack_round = SND.NXT
 //# RACK.reo_wnd_mult += 1
 //# RACK.reo_wnd_persist = 16
+
 //= https://www.rfc-editor.org/rfc/rfc8985#section-6.2
 //= type=test
 //= reason=Checks multiplication before division, absent/zero SRTT, and overflow-safe SRTT bounds for all representative u64 minima.
 //# Return min(RACK.reo_wnd_mult * RACK.min_RTT / 4, SRTT)
+
 //= https://www.rfc-editor.org/rfc/rfc8985#section-3.3.2
 //= type=test
 //= reason=Effective window never exceeds SRTT, including maximum representable inputs.
 //# The RACK reordering window MUST be bounded, and this bound SHOULD
 //# be SRTT.
+
+//= https://www.rfc-editor.org/rfc/rfc8985#section-6.2
+//= type=test
+//# The RACK.reo_wnd
+//# increases linearly for every round trip in which the sender receives
+//# some DSACK option so that after N round trips in which a DSACK is
+//# received, the RACK.reo_wnd becomes (N+1) * min_RTT / 4, with an
+//# upper-bound of SRTT.
+#[test]
 fn dsack_more_than_255_rounds_and_full_width_window_cap() {
     let (mut r, mut sb) = (Rack::new().unwrap(), Scoreboard::new());
     r.sample(4, 0);
@@ -467,17 +477,38 @@ fn tail_segment_retains_original_sack_boundaries_partial_ack_and_wrap() {
     }
 }
 
-#[test]
 //= https://www.rfc-editor.org/rfc/rfc8985#section-6.2
 //= type=test
 //= reason=Partial bytes cannot update minimum RTT; completing the transmission can.
 //# Use the RTT measurements obtained via [RFC6298] or [RFC7323] to
 //# update the estimated minimum RTT in RACK.min_RTT.
+
 //= https://www.rfc-editor.org/rfc/rfc8985#section-5.1
 //= type=test
 //= reason=One-byte tail SACK does not advance RACK; completing the full original or retransmitted range does.
 //# Denotes the time when the full sequence range of RACK.segment was
 //# selectively or cumulatively acknowledged.
+
+//= https://www.rfc-editor.org/rfc/rfc8985#section-5.1
+//= type=test
+//# RACK.segment
+//# Among all the segments that have been either selectively or
+//# cumulatively acknowledged, the term "RACK.segment" denotes the
+//# segment that was sent most recently (including retransmissions).
+
+//= https://www.rfc-editor.org/rfc/rfc8985#section-10
+//= type=test
+//# Additionally, RACK-TLP has a lower risk profile than the loss
+//# recovery algorithm [RFC6675] because it is not vulnerable to ACK-
+//# splitting attacks [SCWA99]: for an MSS-sized segment sent, the
+//# receiver or the attacker might send MSS ACKs that selectively or
+//# cumulatively acknowledge one additional byte per ACK.  This would not
+//# fool RACK.  In such a scenario, RACK.xmit_ts would not advance
+//# because all the sequence ranges within the segment were transmitted
+//# at the same time and thus carry the same transmission timestamp.  In
+//# other words, SACKing only one byte of a segment or SACKing the
+//# segment in entirety have the same effect with RACK.
+#[test]
 fn partial_delivery_waits_for_complete_transmission_across_wrap() {
     for base in [0u32, u32::MAX - 1357] {
         let (seq, mut r, mut sb) = (|o| base.wrapping_add(o), Rack::new().unwrap(), Scoreboard::new());
@@ -492,18 +523,19 @@ fn partial_delivery_waits_for_complete_transmission_across_wrap() {
     }
 }
 
-#[test]
 //= https://www.rfc-editor.org/rfc/rfc8985#section-6.2
 //= type=test
 //= reason=Asserts maximum deadline and timeout marking, then lost retransmission detection.
 //# For timely loss detection, it is RECOMMENDED that the
 //# sender install a reordering timer.
+
 //= https://www.rfc-editor.org/rfc/rfc8985#section-9.2
 //= type=test
 //= reason=Detects loss of a retransmission and makes it selectable again.
 //# Therefore, the algorithm [RFC6675]
 //# MUST NOT be used with RACK-TLP; instead, a modified recovery
 //# algorithm that carefully addresses such a case is needed.
+
 //= https://www.rfc-editor.org/rfc/rfc8985#section-6.2
 //= type=test
 //= reason=Retransmitted eligible packet advances reference used for lost-retransmission detection.
@@ -514,6 +546,7 @@ fn partial_delivery_waits_for_complete_transmission_across_wrap() {
 //# equals RACK.xmit_ts (e.g., due to clock granularity limits), then
 //# compare Segment.end_seq and RACK.end_seq to break the tie when
 //# deciding whether to update the RACK.segment's associated state.
+
 //= https://www.rfc-editor.org/rfc/rfc8985#section-6.2
 //= type=test
 //= reason=Checks maximum remaining timer, original loss, retransmit reset and one-shot lost retransmission detection.
@@ -531,7 +564,46 @@ fn partial_delivery_waits_for_complete_transmission_across_wrap() {
 //# Else:
 //# timeout = max(remaining, timeout)
 //# Return timeout
+
+//= https://www.rfc-editor.org/rfc/rfc8985#section-6.2
+//= type=test
+//# This timer expires at the
+//# earliest moment when RACK would conclude that all the unacknowledged
+//# segments within the reordering window were lost.
+#[test]
 fn maximum_timer_remaining_and_lost_retransmission() {
+    // >=2 simultaneously non-expired unacknowledged segments with distinct xmit_ts
+    // (both ascending and descending sequence order): timer MUST arm at max(remaining),
+    // not min(remaining), so it expires at the earliest moment all segments in the
+    // reordering window are concluded lost.
+    {
+        let (mut r, mut sb) = (Rack::new().unwrap(), Scoreboard::new());
+        r.sample(100, 0);
+        for (i, t) in [10u64, 15, 20].into_iter().enumerate() {
+            r.transmit(Seq(i as u32 * 1000), Seq((i as u32 + 1) * 1000), t, false);
+        }
+        sack(&mut r, &mut sb, 0, 3000, 100, &[(2000, 3000)]);
+        assert!(!r.detect(100, false, Some(100)));
+        assert_eq!((r.counts().lost, r.deadline), (0, Some(115)));
+        assert!(!r.detect(114, false, Some(100)));
+        assert_eq!((r.counts().lost, r.deadline), (1, Some(115)));
+        assert!(!r.detect(115, false, Some(100)));
+        assert_eq!((r.counts().lost, r.deadline), (2, None));
+    }
+    {
+        let (mut r, mut sb) = (Rack::new().unwrap(), Scoreboard::new());
+        r.sample(100, 0);
+        r.transmit(Seq(0), Seq(1000), 5, false);
+        r.transmit(Seq(1000), Seq(2000), 10, false);
+        r.transmit(Seq(0), Seq(1000), 15, true);
+        r.transmit(Seq(2000), Seq(3000), 20, false);
+        sack(&mut r, &mut sb, 0, 3000, 100, &[(2000, 3000)]);
+        assert!(!r.detect(100, false, Some(100)));
+        assert_eq!((r.counts().lost, r.deadline), (0, Some(115)));
+        assert!(r.detect(115, false, Some(100)));
+        assert_eq!((r.counts().lost, r.deadline), (2, None));
+    }
+
     let (mut r, mut sb) = (Rack::new().unwrap(), Scoreboard::new());
     r.sample(100, 0);
     for (i, t) in [0, 10, 20].into_iter().enumerate() { r.transmit(Seq(i as u32 * 1000), Seq((i as u32 + 1) * 1000), t, false); }
@@ -579,25 +651,58 @@ fn rto_marks_first_and_age_eligible_only_and_karn_rejects_early_retx_ack() {
     assert_eq!((r.latest, r.ack_sample, r.counts().lost, r.lowest_lost(1000)), (None, None, 0, None));
 }
 
-#[test]
 //= https://www.rfc-editor.org/rfc/rfc8985#section-4
 //= type=test
 //= reason=Checks original/retransmission timestamp storage and retransmitted state, not physical clock granularity.
 //# For each data segment sent, the sender MUST store its most recent
 //# transmission time with a timestamp whose granularity is finer
 //# than 1/4 of the minimum RTT of the connection.
+
 //= https://www.rfc-editor.org/rfc/rfc8985#section-7.3
 //= type=test
 //= reason=Checks timestamp/lost flag reset for the shared transmit procedure.
 //# The sender MUST follow the RACK transmission procedures in the "Upon
 //# Transmitting a Data Segment" section upon sending either a
 //# retransmission or a new data loss probe.
+
 //= https://www.rfc-editor.org/rfc/rfc8985#section-6.1
 //= type=test
 //= reason=Asserts committed timestamps, retransmitted flag, pending-loss reset and pipe restoration.
 //# Upon transmitting a new segment or retransmitting an old segment,
 //# record the time in Segment.xmit_ts and set Segment.lost to FALSE.
 //# Upon retransmitting a segment, set Segment.retransmitted to TRUE.
+
+//= https://www.rfc-editor.org/rfc/rfc8985#section-5.2
+//= type=test
+//# Segment.lost
+//# True if the most recent (re)transmission of the segment has been
+//# marked as lost and needs to be retransmitted.  False otherwise.
+//#
+//# Segment.retransmitted
+//# True if the segment has ever been retransmitted.  False otherwise.
+//#
+//# Segment.xmit_ts
+//# The time of the last transmission of a data segment, including
+//# retransmissions, if any, with a clock granularity specified in the
+//# "Requirements" section.  A maximum value INFINITE_TS indicates an
+//# invalid timestamp that represents that the segment is not
+//# currently in flight.
+//#
+//# Segment.end_seq
+//# The next sequence number after the last sequence number of the
+//# data segment.
+
+//= https://www.rfc-editor.org/rfc/rfc8985#section-6.1
+//= type=test
+//# RACK_transmit_new_data(Segment):
+//# Segment.xmit_ts = Now()
+//# Segment.lost = FALSE
+//#
+//# RACK_retransmit_data(Segment):
+//# Segment.retransmitted = TRUE
+//# Segment.xmit_ts = Now()
+//# Segment.lost = FALSE
+#[test]
 fn transmission_commit_updates_timestamp_and_clears_pending_loss() {
     let mut r = Rack::new().unwrap();
     r.transmit(Seq(0), Seq(1000), 10, false);
@@ -607,7 +712,6 @@ fn transmission_commit_updates_timestamp_and_clears_pending_loss() {
     assert_eq!((r.intervals[0].sent, r.intervals[0].retransmitted, r.intervals[0].needs_retransmit, r.pipe()), (30, true, false, 1000));
 }
 
-#[test]
 //= https://www.rfc-editor.org/rfc/rfc8985#section-6.2
 //= type=test
 //= reason=Separately rejects too-fast retransmission ACK and nonmatching old echo, accepts matching echo at min RTT without feeding ordinary estimator.
@@ -620,16 +724,37 @@ fn transmission_commit_updates_timestamp_and_clears_pending_loss() {
 //# acknowledging the last retransmission of the segment.
 //#
 //# 2.  The segment was last retransmitted less than RACK.min_rtt ago.
+
 //= https://www.rfc-editor.org/rfc/rfc6298#section-3
 //= type=test
 //= reason=RACK retransmission feedback versus ordinary RTO sample.
 //# TCP MUST use Karn's algorithm [KP87] for taking RTT samples.
+
 //= https://www.rfc-editor.org/rfc/rfc6298#section-3
 //= type=test
 //= reason=RACK retransmission feedback versus ordinary RTO sample.
 //# That is, RTT samples MUST NOT be made using segments that were retransmitted (and thus
 //# for which it is ambiguous whether the reply was for the first instance of the packet
 //# or a later instance).
+
+//= https://www.rfc-editor.org/rfc/rfc8985#section-6.2
+//= type=test
+//# RACK_update():
+//# For each Segment newly acknowledged, cumulatively or selectively,
+//# in ascending order of Segment.xmit_ts:
+//# rtt = Now() - Segment.xmit_ts
+//# If Segment.retransmitted is TRUE:
+//# If ACK.ts_option.echo_reply < Segment.xmit_ts:
+//# Continue
+//# If rtt < RACK.min_rtt:
+//# Continue
+//#
+//# RACK.rtt = rtt
+//# If RACK_sent_after(Segment.xmit_ts, Segment.end_seq
+//# RACK.xmit_ts, RACK.end_seq):
+//# RACK.xmit_ts = Segment.xmit_ts
+//# RACK.end_seq = Segment.end_seq
+#[test]
 fn retransmitted_ack_requires_min_rtt_and_matching_timestamp() {
     for (now, echo, valid) in [(399_999, 300, false), (400_000, 100, false), (400_000, 300, true)] {
         let mut r = Rack::new().unwrap();
@@ -639,7 +764,6 @@ fn retransmitted_ack_requires_min_rtt_and_matching_timestamp() {
     }
 }
 
-#[test]
 //= https://www.rfc-editor.org/rfc/rfc8985#section-3.3.2
 //= type=test
 //= reason=Checks unknown RTT, fractional window, three-SACK threshold and recovery zeroing; observed original reordering disables zeroing.
@@ -647,6 +771,7 @@ fn retransmitted_ack_requires_min_rtt_and_matching_timestamp() {
 //# been observed on the connection so far, and either (a) three
 //# segments have been SACKed since the last recovery or (b) the
 //# sender is already in fast or RTO recovery.
+
 //= https://www.rfc-editor.org/rfc/rfc8985#section-3.3.2
 //= type=test
 //= reason=Checks initial fractional and unavailable RTT windows.
@@ -654,6 +779,7 @@ fn retransmitted_ack_requires_min_rtt_and_matching_timestamp() {
 //# reordering window SHOULD start from a small fraction of the
 //# round-trip time or zero if no round-trip time estimate is
 //# available.
+
 //= https://www.rfc-editor.org/rfc/rfc8985#section-6.2
 //= type=test
 //= reason=Checks original reordered delivery versus retransmitted lower segment and its effect on window zeroing.
@@ -661,11 +787,13 @@ fn retransmitted_ack_requires_min_rtt_and_matching_timestamp() {
 //# that's below RACK.fack is (selectively or cumulatively) acknowledged,
 //# it has been delivered out of order.  The sender sets
 //# RACK.reordering_seen to TRUE if such a segment is identified.
+
 //= https://www.rfc-editor.org/rfc/rfc8985#section-6.2
 //= type=test
 //= reason=Checks a positive settling window remains after original reordering.
 //# Otherwise, if some reordering has been observed, then RACK does not
 //# trigger fast recovery based on DupThresh.
+
 //= https://www.rfc-editor.org/rfc/rfc8985#section-6.2
 //= type=test
 //= reason=Checks initial and unknown windows, three-SACK zeroing, original reordering and recovery zeroing.
@@ -675,6 +803,32 @@ fn retransmitted_ack_requires_min_rtt_and_matching_timestamp() {
 //# Else if RACK.segs_sacked >= DupThresh:
 //# Return 0
 //# Return min(RACK.reo_wnd_mult * RACK.min_RTT / 4, SRTT)
+
+//= https://www.rfc-editor.org/rfc/rfc8985#section-6.2
+//= type=test
+//# RACK_detect_reordering():
+//# For each Segment newly acknowledged, cumulatively or selectively,
+//# in ascending order of Segment.end_seq:
+//# If Segment.end_seq > RACK.fack:
+//# RACK.fack = Segment.end_seq
+//# Else if Segment.end_seq < RACK.fack AND
+//# Segment.retransmitted is FALSE:
+//# RACK.reordering_seen = TRUE
+
+//= https://www.rfc-editor.org/rfc/rfc8985#section-6.2
+//= type=test
+//# If no reordering has been observed based on the previous step, then
+//# one way the sender can enter fast recovery is when the number of
+//# SACKed segments matches or exceeds DupThresh (similar to [RFC6675]).
+//# Furthermore, when no reordering has been observed, the RACK.reo_wnd
+//# is set to 0 both upon entering and during fast recovery or RTO
+//# recovery.
+
+//= https://www.rfc-editor.org/rfc/rfc8985#section-6.2
+//= type=test
+//# When the reordering window is not set to 0, it starts with a
+//# conservative RACK.reo_wnd of RACK.min_RTT/4.
+#[test]
 fn original_reordering_and_zero_window_rules() {
     let mut u = Rack::new().unwrap();
     assert_eq!(u.reo_window(false, None), 0); u.sample(100, 0);
@@ -691,7 +845,6 @@ fn original_reordering_and_zero_window_rules() {
     }
 }
 
-#[test]
 //= https://www.rfc-editor.org/rfc/rfc8985#section-6.2
 //= type=test
 //= reason=Checks equal-timestamp tie ordering and wrap, preserving latest while later ACK of older transmission updates RTT.
@@ -702,6 +855,7 @@ fn original_reordering_and_zero_window_rules() {
 //# equals RACK.xmit_ts (e.g., due to clock granularity limits), then
 //# compare Segment.end_seq and RACK.end_seq to break the tie when
 //# deciding whether to update the RACK.segment's associated state.
+
 //= https://www.rfc-editor.org/rfc/rfc8985#section-6.2
 //= type=test
 //= reason=Checks equal timestamp end-sequence ordering across wrap.
@@ -719,6 +873,63 @@ fn original_reordering_and_zero_window_rules() {
 //# Else:
 //# timeout = max(remaining, timeout)
 //# Return timeout
+
+//= https://www.rfc-editor.org/rfc/rfc8985#section-3.3.1
+//= type=test
+//# Specifically, RACK-TLP introduces a new dynamic reordering window
+//# parameter in time units, and the sender considers a data segment S
+//# lost if both of these conditions are met:
+//#
+//# 1.  Another data segment sent later than S has been delivered.
+//#
+//# 2.  S has not been delivered after the estimated round-trip time plus
+//# the reordering window.
+//#
+//# Note that condition (1) implies at least one round trip of time has
+//# elapsed since S has been sent.
+
+//= https://www.rfc-editor.org/rfc/rfc8985#section-6.2
+//= type=test
+//# RACK_sent_after(t1, seq1, t2, seq2):
+//# If t1 > t2:
+//# Return true
+//# Else if t1 == t2 AND seq1 > seq2:
+//# Return true
+//# Else:
+//# Return false
+
+//= https://www.rfc-editor.org/rfc/rfc8985#section-6.2
+//= type=test
+//# More precisely, RACK marks a segment as lost if:
+//#
+//# RACK.xmit_ts >= Segment.xmit_ts
+//# AND
+//# RACK.xmit_ts - Segment.xmit_ts + (now - RACK.ack_ts) >= RACK.reo_wnd
+//#
+//# Solving this second condition for "now", the moment at which a
+//# segment is marked as lost, yields:
+//#
+//# now >= Segment.xmit_ts + RACK.reo_wnd + (RACK.ack_ts - RACK.xmit_ts)
+//#
+//# Then (RACK.ack_ts - RACK.xmit_ts) is the round-trip time of the most
+//# recently (re)transmitted segment that's been delivered.  When
+//# segments are delivered in order, the most recently (re)transmitted
+//# segment that's been delivered is also the most recently delivered;
+//# hence, RACK.rtt == RACK.ack_ts - RACK.xmit_ts.  But if segments were
+//# reordered, then the segment delivered most recently was sent before
+//# the most recently (re)transmitted segment.  Hence, RACK.rtt >
+//# (RACK.ack_ts - RACK.xmit_ts).
+//#
+//# Since RACK.RTT >= (RACK.ack_ts - RACK.xmit_ts), the previous equation
+//# reduces to saying that the sender can declare a segment lost when:
+//#
+//# now >= Segment.xmit_ts + RACK.reo_wnd + RACK.rtt
+//#
+//# In turn, that is equivalent to stating that a RACK sender should
+//# declare a segment lost when:
+//#
+//# Segment.xmit_ts + RACK.rtt + RACK.reo_wnd - now <= 0
+#[test]
 fn equal_timestamp_tie_breaks_in_serial_sequence_space() {
     for base in [0u32, u32::MAX - 499] {
         let (seq, mut r, mut sb) = (|n| Seq(base.wrapping_add(n)), Rack::new().unwrap(), Scoreboard::new());
@@ -732,7 +943,6 @@ fn equal_timestamp_tie_breaks_in_serial_sequence_space() {
     }
 }
 
-#[test]
 //= https://www.rfc-editor.org/rfc/rfc8985#section-3.3.2
 //= type=test
 //= reason=Checks repeated DSACK in a round, advancement into a new round, SRTT cap and sixteen exits.
@@ -740,16 +950,19 @@ fn equal_timestamp_tie_breaks_in_serial_sequence_space() {
 //# algorithm in "Step 4: Update RACK reordering window" below) if
 //# the sender receives a Duplicate Selective Acknowledgment (DSACK)
 //# option [RFC2883].
+
 //= https://www.rfc-editor.org/rfc/rfc8985#section-3.3.2
 //= type=test
 //= reason=Exercises multiplier growth past the SRTT bound.
 //# The RACK reordering window MUST be bounded, and this bound SHOULD
 //# be SRTT.
+
 //= https://www.rfc-editor.org/rfc/rfc8985#section-4
 //= type=test
 //= reason=Checks round-bounded growth, cap and persistence.
 //# RACK DSACK-based reordering window adaptation is RECOMMENDED but
 //# is not required.
+
 //= https://www.rfc-editor.org/rfc/rfc8985#section-6.2
 //= type=test
 //= reason=Covers repeated same-round DSACK, boundary advancement and SRTT cap.
@@ -763,6 +976,7 @@ fn equal_timestamp_tie_breaks_in_serial_sequence_space() {
 //# RACK.dsack_round = SND.NXT
 //# RACK.reo_wnd_mult += 1
 //# RACK.reo_wnd_persist = 16
+
 //= https://www.rfc-editor.org/rfc/rfc8985#section-6.2
 //= type=test
 //= reason=Checks helper persistence through 15 exits and reset at 16; does not cover RTO integration.
@@ -770,6 +984,7 @@ fn equal_timestamp_tie_breaks_in_serial_sequence_space() {
 //# RACK.reo_wnd_persist -= 1
 //# If RACK.reo_wnd_persist <= 0:
 //# RACK.reo_wnd_mult = 1
+
 //= https://www.rfc-editor.org/rfc/rfc8985#section-6.2
 //= type=test
 //= reason=Checks DSACK growth, SRTT cap and persistence reset.
@@ -779,6 +994,57 @@ fn equal_timestamp_tie_breaks_in_serial_sequence_space() {
 //# Else if RACK.segs_sacked >= DupThresh:
 //# Return 0
 //# Return min(RACK.reo_wnd_mult * RACK.min_RTT / 4, SRTT)
+
+//= https://www.rfc-editor.org/rfc/rfc8985#section-5.3
+//= type=test
+//# RACK.xmit_ts
+//# The latest transmission timestamp of RACK.segment.
+//#
+//# RACK.end_seq
+//# The Segment.end_seq of RACK.segment.
+//#
+//# RACK.segs_sacked
+//# Returns the total number of segments selectively acknowledged in
+//# the SACK scoreboard.
+//#
+//# RACK.fack
+//# The highest selectively or cumulatively acknowledged sequence
+//# (i.e., forward acknowledgment).
+//#
+//# RACK.min_RTT
+//# The estimated minimum round-trip time (RTT) of the connection.
+//#
+//# RACK.rtt
+//# The RTT of the most recently delivered segment on the connection
+//# (either cumulatively acknowledged or selectively acknowledged)
+//# that was not marked as invalid as a possible spurious
+//# retransmission.
+//#
+//# RACK.reordering_seen
+//# Indicates whether the sender has detected data segment reordering
+//# event(s).
+//#
+//# RACK.reo_wnd
+//# A reordering window computed in the unit of time used for
+//# recording segment transmission times.  It is used to defer the
+//# moment at which RACK marks a segment as lost.
+//#
+//# RACK.dsack_round
+//# Indicates if a DSACK option has been received in the latest round
+//# trip.
+//#
+//# RACK.reo_wnd_mult
+//# The multiplier applied to adjust RACK.reo_wnd.
+//#
+//# RACK.reo_wnd_persist
+//# The number of loss recoveries before resetting RACK.reo_wnd.
+
+//= https://www.rfc-editor.org/rfc/rfc8985#section-6.2
+//= type=test
+//# To track the linear scaling factor for the adaptive reordering
+//# window, RACK uses the variable RACK.reo_wnd_mult, which is
+//# initialized to 1 and adapts with the observed reordering.
+#[test]
 fn dsack_new_round_cap_and_sixteen_recovery_decay() {
     let (mut r, mut sb) = (Rack::new().unwrap(), Scoreboard::new());
     r.sample(100, 0); r.transmit(Seq(1000), Seq(2000), 0, false);
@@ -794,7 +1060,6 @@ fn dsack_new_round_cap_and_sixteen_recovery_decay() {
     r.recovery_exit(false); assert_eq!((r.multiplier, r.reo_window(false, Some(100))), (1, 25));
 }
 
-#[test]
 //= https://www.rfc-editor.org/rfc/rfc8985#section-6.3
 //= type=test
 //= reason=Checks nonzero reordering window before/at age deadline and the first-outstanding exception.
@@ -803,6 +1068,15 @@ fn dsack_new_round_cap_and_sixteen_recovery_decay() {
 //# RACK only marks the segment as lost if the time elapsed since the
 //# segment was transmitted is at least the sum of the recent RTT and the
 //# reordering window.
+
+//= https://www.rfc-editor.org/rfc/rfc8985#section-6.3
+//= type=test
+//# RACK_mark_losses_on_RTO():
+//# For each segment, Segment, not acknowledged yet:
+//# If SEG.SEQ == SND.UNA OR
+//# Segment.xmit_ts + RACK.rtt + RACK.reo_wnd - Now() <= 0:
+//# Segment.lost = TRUE
+#[test]
 fn rto_nonzero_window_age_boundary_and_first_exception() {
     for now in [124, 125] {
         let mut r = Rack::new().unwrap();

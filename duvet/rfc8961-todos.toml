@@ -1,16 +1,36 @@
+# Full operative RFC 8961 exceptions; exact 1:1 mirror of exception rows in duvet/rfc8961-inventory.json.
+
 [[exception]]
 target = "https://www.rfc-editor.org/rfc/rfc8961#section-2"
 reason = "IETF specification-author scope guidance governing future time-based loss detection specifications rather than an endpoint protocol requirement. ntcp implements TCP RTO (RFC 6298) and RACK-TLP (RFC 8985); every Section 4 runtime requirement is audited individually under rfc8961#section-4."
 quote = '''
-*  The requirements in this document are meant to provide for network
-safety and, as such, SHOULD be used by all future time-based loss
-detection mechanisms.
+* The requirements in this document are meant to provide for network safety and, as such, SHOULD be used by all future time-based loss detection mechanisms.
 '''
 
 [[exception]]
 target = "https://www.rfc-editor.org/rfc/rfc8961#section-2"
 reason = "IETF standards-process requirement on specification authors to document and gather consensus for protocol deviations, not an implementable TCP endpoint behavior."
 quote = '''
-However,
-inconsistencies MUST be (a) explained and (b) gather consensus.
+However, inconsistencies MUST be (a) explained and (b) gather consensus.
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc8961#section-3"
+reason = "Non-TCP multihomed/multipath transport applicability clause for protocols such as SCTP [RFC4960] and Multipath TCP [RFC6182] where a single association communicates with multiple peer addresses; ntcp is a single-path unicast TCP stack implementing neither SCTP nor MP-TCP. For completeness, every Connection in ntcp is bound to a single 4-tuple and owns an independent RttEstimator and rto_deadline (connection.rs:1893) with zero cross-endpoint RTT/RTO sharing in Endpoint (verified across independent fast and slow connections in rfc8961_all_seven_section4_invariants)."
+quote = '''
+Protocols such as SCTP [RFC4960] and Multipath TCP (MP-TCP) [RFC6182] that communicate in a unicast fashion with multiple specific endpoints can leverage the requirements in this document provided they track state and follow the requirements for each endpoint independently. That is, if host A communicates with addresses B and C, A needs to use independent time-based loss detector instances for traffic sent to B and C.
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc8961#section-4"
+reason = "Optional exception permitting omission of congestion-control action on RTO when an IETF-standardized mechanism identifies non-congestion loss (e.g., packet corruption). TCP defines no standardized non-congestion corruption-loss signal, and ntcp does not implement one; Connection::timeout conservatively invokes Congestion::on_timeout on every data RTO (and on handshake SYN timeout under default RFC 5681 IW)."
+quote = '''
+An exception to this rule is if an IETF standardized mechanism determines that a particular loss is due to a non-congestion event (e.g., packet corruption). In such a case, a congestion control action is not required.
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc8961#section-4"
+reason = "Optional exception to exponential RTO backoff when an IETF-standardized mechanism identifies non-congestion loss or performs post-spurious-RTO backoff reversal (e.g., RFC 4015 Step 11). ntcp conservatively always invokes RttEstimator::backoff() on data RTO expiry (connection.rs:20114) and does not implement RFC 4015 Step 11 RTO adaptation (only Step 9 congestion-control reversal via F-RTO/D-SACK); RTO backoff is instead removed upon the next valid non-retransmitted RTT sample per Section 4(4)(a) or disambiguated timestamp sample per Section 4(2)(d)."
+quote = '''
+As with guideline (3), an exception to this rule exists if an IETF standardized mechanism determines that a particular loss is not due to congestion.
 '''

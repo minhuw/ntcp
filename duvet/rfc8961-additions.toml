@@ -1,11 +1,109 @@
+# Full operative RFC 8961 inventory; exact 1:1 mirror of non-context rows in duvet/rfc8961-inventory.json.
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc8961#section-2"
+quote = '''
+* The requirements in this document are meant to provide for network safety and, as such, SHOULD be used by all future time-based loss detection mechanisms.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc8961#section-2"
+quote = '''
+However, inconsistencies MUST be (a) explained and (b) gather consensus.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc8961#section-3"
+quote = '''
+Protocols such as SCTP [RFC4960] and Multipath TCP (MP-TCP) [RFC6182] that communicate in a unicast fashion with multiple specific endpoints can leverage the requirements in this document provided they track state and follow the requirements for each endpoint independently. That is, if host A communicates with addresses B and C, A needs to use independent time-based loss detector instances for traffic sent to B and C.
+'''
+
 [[spec]]
 target = "https://www.rfc-editor.org/rfc/rfc8961#section-4"
 quote = '''
-There are cases where two copies of some data are
-transmitted in a way whereby the sender can tell which is
-being acknowledged by an incoming ACK.  For example, TCP's
-timestamp option [RFC7323] allows for packets to be
-uniquely identified and hence avoid the ambiguity.  In such
-cases, there is no ambiguity and the resulting samples can
-update the RTO.
+In the absence of any knowledge about the latency of a path, the initial RTO MUST be conservatively set to no less than 1 second.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc8961#section-4"
+quote = '''
+(a) The RTO SHOULD be set based on multiple observations of the FT when available.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc8961#section-4"
+quote = '''
+(b) FT observations SHOULD be taken and incorporated into the RTO at least once per RTT or as frequently as data is exchanged in cases where that happens less frequently than once per RTT.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc8961#section-4"
+quote = '''
+(c) FT observations MAY be taken from non-data exchanges.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc8961#section-4"
+quote = '''
+(d) An RTO mechanism MUST NOT use ambiguous FT samples.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc8961#section-4"
+quote = '''
+Therefore, in this situation, an implementation MUST NOT use either version of the FT sample and hence not update the RTO (as discussed in [KP87] and [RFC6298]).
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc8961#section-4"
+quote = '''
+There are cases where two copies of some data are transmitted in a way whereby the sender can tell which is being acknowledged by an incoming ACK. For example, TCP's timestamp option [RFC7323] allows for packets to be uniquely identified and hence avoid the ambiguity. In such cases, there is no ambiguity and the resulting samples can update the RTO.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc8961#section-4"
+quote = '''
+(3) Loss detected by the RTO mechanism MUST be taken as an indication of network congestion and the sending rate adapted using a standard mechanism (e.g., TCP collapses the congestion window to one packet [RFC5681]).
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc8961#section-4"
+quote = '''
+An exception to this rule is if an IETF standardized mechanism determines that a particular loss is due to a non-congestion event (e.g., packet corruption). In such a case, a congestion control action is not required.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc8961#section-4"
+quote = '''
+Additionally, congestion control actions taken based on time-based loss detection could be reversed when a standard mechanism post facto determines that the cause of the loss was not congestion (e.g., [RFC5682]).
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc8961#section-4"
+quote = '''
+(4) Each time the RTO is used to detect a loss, the value of the RTO MUST be exponentially backed off such that the next firing requires a longer interval.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc8961#section-4"
+quote = '''
+The backoff SHOULD be removed after either (a) the subsequent successful transmission of non-retransmitted data, or (b) an RTO passes without detecting additional losses.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc8961#section-4"
+quote = '''
+A maximum value MAY be placed on the RTO.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc8961#section-4"
+quote = '''
+The maximum RTO MUST NOT be less than 60 seconds (as specified in [RFC6298]).
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc8961#section-4"
+quote = '''
+As with guideline (3), an exception to this rule exists if an IETF standardized mechanism determines that a particular loss is not due to congestion.
 '''
