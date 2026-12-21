@@ -25,13 +25,15 @@ fn smooth<const SHIFT: u32>(old: u64, sample: u64) -> u64 {
 }
 
 impl RttEstimator {
-    //= https://www.rfc-editor.org/rfc/rfc6298#section-2
-    //= reason=Initial estimator RTO is MIN_RTO regardless of configured sampled minimum.
-    //# (2.1) Until a round-trip time (RTT) measurement has been made for a segment sent
-    //# between the sender and receiver, the sender SHOULD set RTO <- 1 second, though the
-    //# "backing off" on repeated retransmission discussed in (5.5) still applies.
     #[cfg(test)]
     pub(crate) fn new(minimum: u64) -> Self { Self::with_timebase(minimum, CallerTimebase::default()) }
+
+    //= https://www.rfc-editor.org/rfc/rfc6298#section-2
+    //= reason=Initial estimator RTO is MIN_RTO (1 second in caller ticks) regardless of configured sampled minimum.
+    //# (2.1) Until a round-trip time (RTT) measurement has been made for a
+    //# segment sent between the sender and receiver, the sender SHOULD
+    //# set RTO <- 1 second, though the "backing off" on repeated
+    //# retransmission discussed in (5.5) still applies.
 
     //= https://www.rfc-editor.org/rfc/rfc8961#section-4
     //# In the absence of any knowledge about the latency of a path, the initial RTO MUST be conservatively set to no less than 1 second.
@@ -124,6 +126,10 @@ impl RttEstimator {
     //# Because of the variability of the networks that compose an
     //# internetwork system and the wide range of uses of TCP connections,
     //# the retransmission timeout (RTO) must be dynamically determined.
+
+    //= https://www.rfc-editor.org/rfc/rfc6298#section-4
+    //= reason=RttEstimator::update_rto evaluates SRTT + max(G, 4*RTTVAR) with G = 1 ms in caller ticks.
+    //# RTO <- SRTT + max (G, K*RTTVAR)
     pub(crate) fn sample(&mut self, rtt_ticks: u64) {
         let srtt = match self.srtt {
             None => { self.variance = rtt_ticks / 2; rtt_ticks }
@@ -155,7 +161,23 @@ impl RttEstimator {
     //= https://www.rfc-editor.org/rfc/rfc8961#section-4
     //# The maximum RTO MUST
     //# NOT be less than 60 seconds (as specified in [RFC6298]).
+
+    //= https://www.rfc-editor.org/rfc/rfc6298#section-5
+    //= reason=RttEstimator::backoff caps doubled RTO at self.maximum (60s in caller ticks).
+    //# The
+    //# maximum value discussed in (2.5) above may be used to provide
+    //# an upper bound to this doubling operation.
     pub(crate) fn backoff(&mut self) { self.rto = self.rto.saturating_mul(2).min(self.maximum); }
+
+    //= https://www.rfc-editor.org/rfc/rfc6298#section-5
+    //= reason=Re-initializes internal estimator RTO to max(current, 3s) on handshake completion after SYN timeout so subsequent backoff doubles from 3s rather than stale 2s and pacing/GSO observe >=3s.
+    //# (5.7) If the timer expires awaiting the ACK of a SYN segment and the
+    //# TCP implementation is using an RTO less than 3 seconds, the RTO
+    //# MUST be re-initialized to 3 seconds when data transmission
+    //# begins (i.e., after the three-way handshake completes).
+    pub(crate) fn reinit_min_rto(&mut self, floor: u64) {
+        self.rto = self.rto.max(floor).min(self.maximum);
+    }
 
     pub(crate) fn sync_from_fast(&mut self, srtt_ticks: u64, variance_ticks: u64) {
         self.variance = variance_ticks;
@@ -2366,6 +2388,12 @@ impl Congestion {
     //# window only at the reception of a new ACK.  It does not make any
     //# changes to the TCP Fast Recovery and Fast Retransmit algorithms
     //# [RFC6582] [RFC6675].
+
+    //= https://www.rfc-editor.org/rfc/rfc5681#section-3.1
+    //= reason=Congestion::on_delivery_ack accumulates newly acknowledged bytes in acknowledged and increments cwnd by 1*SMSS once acknowledged >= cwnd across RTTs until congestion; congestion_avoidance_rtt_flights_resist_delayed_and_divided_acks verifies +1 SMSS per RTT across 3 RTT flights.
+    //# During congestion avoidance, cwnd is incremented by roughly 1 full-
+    //# sized segment per round-trip time (RTT).  Congestion avoidance
+    //# continues until congestion is detected.
     pub(crate) fn on_ack_with_ecn(&mut self, ack: Seq, acked: u32, flight_after_ack: u32, ece: bool, startup_ack: Option<StartupAck>) -> bool {
         self.on_delivery_ack::<false>(ack, acked, flight_after_ack, ece, startup_ack)
     }
@@ -2514,6 +2542,11 @@ impl Congestion {
         // Apply uncapped cwnd-limited growth strictly to the cwnd-limited prefix and
         // enforce the rate-limited cap on any remaining bytes of the ACK.
         let apply_limit = self.ratelimited_increase && limited_bytes != 0;
+        //= https://www.rfc-editor.org/rfc/rfc5681#section-3.1
+        //= reason=Per-connection ssthresh selects slow start when !congestion_avoidance && cwnd < ssthresh and congestion avoidance otherwise; initial_slow_start_and_byte_counting verifies both regimes.
+        //# Another state variable, the slow start threshold (ssthresh), is used
+        //# to determine whether the slow start or congestion avoidance algorithm
+        //# is used to control data transmission, as discussed below.
         if !self.congestion_avoidance && self.cwnd < self.ssthresh {
             let budget = acked.min(self.mss);
             if apply_limit {
@@ -2600,6 +2633,12 @@ impl Congestion {
     //# In the case of packet loss, the
     //# sender MUST reduce _cwnd_ and _ssthresh_ immediately upon entering
     //# loss recovery, similar to [RFC5681] (and [RFC6675]).
+
+    //= https://www.rfc-editor.org/rfc/rfc2018#section-5.1
+    //= reason=Congestion::on_sack_recovery_with_probe invokes shared reduce_threshold to cut ssthresh and cwnd immediately upon SACK recovery entry.
+    //# Other aspects of congestion control, such as reducing
+    //# the congestion window in response to congestion, must similarly be
+    //# preserved.
     #[cfg(test)]
     pub(crate) fn on_sack_recovery(&mut self, ack: Seq, flight: u32, highest_sent: Seq) -> bool {
         self.on_sack_recovery_with_probe(ack, flight, highest_sent, None)
@@ -2633,7 +2672,6 @@ impl Congestion {
 
     pub(crate) fn in_fast_recovery(&self) -> bool { self.fast_recovery }
     pub(crate) fn in_ecn_response(&self, snd_una: Seq) -> bool { self.ecn_end.is_some_and(|end| !snd_una.after(end)) }
-    pub(crate) fn has_abe_ecn_pending(&self) -> bool { self.abe_ecn_pending.is_some() }
     pub(crate) fn in_recovery(&self) -> bool { self.sack_recovery || self.fast_recovery }
 
     //= https://www.rfc-editor.org/rfc/rfc8985#section-9.3
@@ -2650,91 +2688,13 @@ impl Congestion {
 
     pub(crate) fn cancel_prr_recovery(&mut self) { self.fast_recovery = false; self.cancel_sack_recovery(); }
     pub(crate) fn cancel_sack_recovery(&mut self) { self.sack_recovery = false; self.acknowledged = 0; }
-    //= https://www.rfc-editor.org/rfc/rfc6582#section-2
-    //= reason=Ordinary no-SACK NewReno (default) only; not selectable Reno or negotiated-SACK RACK/PRR recovery. Three eligible duplicate ACKs enter only after initial NewReno and retained loss guards permit; stores exclusive highest_sent. Existing ECN/loss epochs may conservatively retain ssthresh.
-    //# When in fast recovery, this variable records the send sequence number that must be
-    //# acknowledged before the fast recovery procedure is declared to be over.
-    //= https://www.rfc-editor.org/rfc/rfc6582#section-3.1
-    //= reason=No-SACK NewReno wire entry, partial-ACK continuation, full-ACK exit and active-recovery RTO exit are asserted by newreno_partial_ack_wire_timer_and_exit_boundaries. timeout_marker_boundaries_and_wrap asserts timeout marker replacement; initial guard and strict admission are asserted by newreno_initial_boundary_and_loss_epoch_are_distinct.
-    //# The NewReno modification applies to the fast recovery procedure that begins when three
-    //# duplicate ACKs are received and ends when either a retransmission timeout occurs or an
-    //# ACK arrives that acknowledges all of the data up to and including the data that was
-    //# outstanding when the fast recovery procedure began.
-    //= https://www.rfc-editor.org/rfc/rfc6582#section-3.2
-    //= reason=No-SACK NewReno only; initial guard, literal partial deflation, wire repair and RTO have dedicated assertions, not a global enhanced-recovery claim. Three eligible duplicate ACKs enter only after initial NewReno and retained loss guards permit; stores exclusive highest_sent. Existing ECN/loss epochs may conservatively retain ssthresh.
-    //# The procedures specified in Section 3.2 of [RFC5681] are followed, with the
-    //# modifications listed below.
-    //= https://www.rfc-editor.org/rfc/rfc6582#section-3.2
-    //= reason=No-SACK NewReno only; initial guard, literal partial deflation, wire repair and RTO have dedicated assertions, not a global enhanced-recovery claim. Three eligible duplicate ACKs enter only after initial NewReno and retained loss guards permit; stores exclusive highest_sent. Existing ECN/loss epochs may conservatively retain ssthresh.
-    //# When the third duplicate ACK is received, the TCP sender first checks the value of
-    //# recover to see if the Cumulative Acknowledgment field covers more than recover. If so,
-    //# the value of recover is incremented to the value of the highest sequence number
-    //# transmitted by the TCP so far. The TCP then enters fast retransmit (step 2 of Section
-    //# 3.2 of [RFC5681]). If not, the TCP does not enter fast retransmit and does not reset
-    //# ssthresh.
-    //= https://www.rfc-editor.org/rfc/rfc6582#section-3.2
-    //= reason=Ordinary no-SACK NewReno (default) only; not selectable Reno or negotiated-SACK RACK/PRR recovery. Three eligible duplicate ACKs enter only after initial NewReno and retained loss guards permit; stores exclusive highest_sent. Existing ECN/loss epochs may conservatively retain ssthresh.
-    //# Do not exit the fast recovery procedure (i.e., if any duplicate ACKs subsequently
-    //# arrive, execute step 4 of Section 3.2 of [RFC5681]).
-    //= https://www.rfc-editor.org/rfc/rfc6582#section-3.2
-    //= reason=No-SACK NewReno only; initial guard, literal partial deflation, wire repair and RTO have dedicated assertions, not a global enhanced-recovery claim. Three eligible duplicate ACKs enter only after initial NewReno and retained loss guards permit; stores exclusive highest_sent. Existing ECN/loss epochs may conservatively retain ssthresh.
-    //# Because the acknowledgment field contains the sequence number that the sender next
-    //# expects to receive, the acknowledgment "ack_number" covers more than recover when
-    //# ack_number - 1 > recover; i.e., at least one byte more of data is acknowledged beyond
-    //# the highest byte that was outstanding when fast retransmit was last entered.
-    //= https://www.rfc-editor.org/rfc/rfc6582#section-3.2
-    //= reason=Ordinary no-SACK NewReno (default) only; not selectable Reno or negotiated-SACK RACK/PRR recovery. Three eligible duplicate ACKs enter only after initial NewReno and retained loss guards permit; stores exclusive highest_sent. Existing ECN/loss epochs may conservatively retain ssthresh.
-    //# This document also does not address issues of adjusting the duplicate acknowledgment
-    //# threshold, but assumes the threshold specified in the IETF standards; the current
-    //# standard is [RFC5681], which specifies a threshold of three duplicate acknowledgments.
-    //= https://www.rfc-editor.org/rfc/rfc6582#section-4
-    //= reason=Ordinary no-SACK NewReno (default) only; not selectable Reno or negotiated-SACK RACK/PRR recovery. Three eligible duplicate ACKs enter only after initial NewReno and retained loss guards permit; stores exclusive highest_sent. Existing ECN/loss epochs may conservatively retain ssthresh.
-    //# For a TCP sender that implements the algorithm specified in Section 3.2 of this
-    //# document, the sender does not infer a packet drop from duplicate acknowledgments in
-    //# this scenario. As always, the retransmit timer is the backup mechanism for inferring
-    //# packet loss in this case.
-    //= https://www.rfc-editor.org/rfc/rfc6582#section-6
-    //= reason=Ordinary no-SACK NewReno (default) only; not selectable Reno or negotiated-SACK RACK/PRR recovery. Three eligible duplicate ACKs enter only after initial NewReno and retained loss guards permit; stores exclusive highest_sent. Existing ECN/loss epochs may conservatively retain ssthresh.
-    //# An implementation may want to use a separate flag to record whether or not it is
-    //# presently in the fast recovery procedure.
-    //= https://www.rfc-editor.org/rfc/rfc6582#section-6
-    //= reason=Ordinary no-SACK NewReno (default) only; not selectable Reno or negotiated-SACK RACK/PRR recovery. Three eligible duplicate ACKs enter only after initial NewReno and retained loss guards permit; stores exclusive highest_sent. Existing ECN/loss epochs may conservatively retain ssthresh.
-    //# The use of the value of the duplicate acknowledgment counter for this purpose is not
-    //# reliable, because it can be reset upon window updates and out-of- order
-    //# acknowledgments.
-    //= https://www.rfc-editor.org/rfc/rfc6582#section-6
-    //= reason=No-SACK NewReno only; initial guard, literal partial deflation, wire repair and RTO have dedicated assertions, not a global enhanced-recovery claim. Three eligible duplicate ACKs enter only after initial NewReno and retained loss guards permit; stores exclusive highest_sent. Existing ECN/loss epochs may conservatively retain ssthresh.
-    //# Entry into fast recovery is only possible when the Cumulative Acknowledgment field
-    //# covers more than the state variable recover.
-    //= https://www.rfc-editor.org/rfc/rfc6582#section-6
-    //= reason=No-SACK NewReno only; initial guard, literal partial deflation, wire repair and RTO have dedicated assertions, not a global enhanced-recovery claim. Three eligible duplicate ACKs enter only after initial NewReno and retained loss guards permit; stores exclusive highest_sent. Existing ECN/loss epochs may conservatively retain ssthresh.
-    //# When updating the Cumulative Acknowledgment field outside of fast recovery, the state
-    //# variable recover may also need to be updated in order to continue to permit possible
-    //# entry into fast recovery (Section 3.2, step 2). This issue arises when an update of
-    //# the Cumulative Acknowledgment field results in a sequence wraparound that affects the
-    //# ordering between the Cumulative Acknowledgment field and the state variable recover.
-    //= https://www.rfc-editor.org/rfc/rfc6582#section-6
-    //= reason=Ordinary no-SACK NewReno (default) only; not selectable Reno or negotiated-SACK RACK/PRR recovery. Three eligible duplicate ACKs enter only after initial NewReno and retained loss guards permit; stores exclusive highest_sent. Existing ECN/loss epochs may conservatively retain ssthresh.
-    //# When three or more duplicate acknowledgments are received, the Cumulative
-    //# Acknowledgment field doesn't cover more than recover, and a new fast recovery is not
-    //# invoked, the sender should follow the guidance in Section 4.
-    //= https://www.rfc-editor.org/rfc/rfc5681#section-3.2
-    //= reason=Non-SACK Reno/NewReno fallback uses three eligible duplicate ACKs without RTO backoff; wire trace asserts retransmission of SND.UNA payload. Negotiated SACK/RACK loss inference is separately RFC6675/8985, not this fallback test.
-    //# The TCP sender SHOULD use the "fast retransmit" algorithm to detect and repair loss,
-    //# based on incoming duplicate ACKs.
-    //= https://www.rfc-editor.org/rfc/rfc5681#section-3.2
-    //= reason=Non-ECE non-SACK Reno/NewReno fast entry: helper asserts cwnd=ssthresh+3SMSS (7000=4000+3000); wire test asserts SND.UNA retransmission. Negotiated SACK/RACK/PRR instead follow section4.3 modified recovery and do not use Reno inflation.
-    //# The lost segment starting at SND.UNA MUST be retransmitted and cwnd set to ssthresh plus
-    //# 3*SMSS.
-    //= https://www.rfc-editor.org/rfc/rfc5681#section-3.2
-    //= reason=Non-ECE non-SACK fast recovery only: helper fourth DupACK raises 7000 to 8000 at MSS1000; accepted ECE instead follows RFC3168 no-growth policy. Negotiated SACK/RACK/PRR do not artificially inflate cwnd; see section4.3 obligations.
-    //# For each additional duplicate ACK received (after the third), cwnd MUST be incremented
-    //# by SMSS.
+
     //= https://www.rfc-editor.org/rfc/rfc3168#section-6.1.2
     //= reason=Negotiated non-SACK Reno/NewReno: ecn_duplicate_and_advancing_ack_growth_boundaries asserts entry/later duplicate-ECE suppression and advancing/non-ECE contrasts; ecn_duplicate_entry_below_threshold_and_covering_ack_exit traces successive reductions to cwnd<ssthresh, capped ECE entry and covering-ECE exit, normal non-ECE exit and preserved wire retransmission. No general inherited recovery-compliance claim.
     //# The sending
     //# TCP SHOULD NOT increase the congestion window in response to the
     //# receipt of an ECN-Echo ACK packet.
+
     //= https://www.rfc-editor.org/rfc/rfc6582#section-6
     //= reason=Initial guard clears on first validated progress beyond ISS+1; loss guard clears on first bounded cumulative advancement beyond recorded end. Ten bounded sub-half-space controller advancements span more than a full sequence cycle without stale initial state; existing timeout_marker_boundaries_and_wrap and integrated epoch tests assert loss-guard equality and wrapping entry.
     //# When updating the Cumulative Acknowledgment field outside of fast recovery, the state variable
@@ -2810,27 +2770,6 @@ impl Congestion {
             && self.ack_history.is_some_and(|(p, h)| ack == h && h.distance_from(p) <= self.mss.saturating_mul(4))
     }
 
-    //= https://www.rfc-editor.org/rfc/rfc6582#section-3.2
-    //= reason=No-SACK NewReno RFC5681 section3.2 layer: duplicate_ack_eligibility_and_intervening_advancement_reset, limited_transmit_is_one_packet_per_duplicate_and_excluded_from_threshold, fourth_duplicate_grants_fresh_mss_only_with_both_windows and wire partial/exit traces assert eligibility, exclusions, inflation and bounded output. Initial guard and zero partial deflation have dedicated tests; this is not a global enhanced-PRR/half-flight assertion.
-    //# The procedures specified in Section 3.2 of [RFC5681] are followed, with the modifications
-    //# listed below.
-    //= https://www.rfc-editor.org/rfc/rfc6582#section-3.2
-    //= reason=Unknown-history initial and retained loss-epoch third-duplicate suppression leaves threshold unchanged; the optional section4.1 exception requires validated history at the initial boundary only. Active-recovery RTO and ECN shared epochs remain guarded.
-    //# When the third duplicate ACK is received, the TCP sender first checks the value of recover to
-    //# see if the Cumulative Acknowledgment field covers more than recover. If so, the value of
-    //# recover is incremented to the value of the highest sequence number transmitted by the TCP so
-    //# far. The TCP then enters fast retransmit (step 2 of Section 3.2 of [RFC5681]). If not, the TCP
-    //# does not enter fast retransmit and does not reset ssthresh.
-    //= https://www.rfc-editor.org/rfc/rfc6582#section-3.2
-    //= reason=Basic NewReno uses exclusive boundaries requiring strictly greater cumulative ACK. The optional section4.1 heuristic applies only to the initial boundary with validated ACK history; retained loss boundaries remain strict, including after RTO and wrap.
-    //# Because the acknowledgment field contains the sequence number that the sender next expects to
-    //# receive, the acknowledgment "ack_number" covers more than recover when ack_number - 1 >
-    //# recover; i.e., at least one byte more of data is acknowledged beyond the highest byte that was
-    //# outstanding when fast retransmit was last entered.
-    //= https://www.rfc-editor.org/rfc/rfc6582#section-6
-    //= reason=Basic NewReno uses exclusive boundaries requiring strictly greater cumulative ACK. The optional section4.1 heuristic applies only to the initial boundary with validated ACK history; retained loss boundaries remain strict, including after RTO and wrap.
-    //# Entry into fast recovery is only possible when the Cumulative Acknowledgment field covers more
-    //# than the state variable recover.
     #[cfg(test)]
     pub(crate) fn on_duplicate_ack(&mut self, ack: Seq, flight: u32, highest_sent: Seq, ece: bool) -> bool {
         self.on_duplicate_ack_with_probe(ack, flight, highest_sent, ece, None)
@@ -2845,6 +2784,56 @@ impl Congestion {
             && !self.initial_ack_heuristic_allows(ack))
     }
 
+    //= https://www.rfc-editor.org/rfc/rfc6582#section-3.2
+    //= reason=No-SACK NewReno RFC5681 section3.2 layer: duplicate_ack_eligibility_and_intervening_advancement_reset, limited_transmit_is_one_packet_per_duplicate_and_excluded_from_threshold, fourth_duplicate_grants_fresh_mss_only_with_both_windows, fast_recovery_post_reset_dupacks_never_rearm_limited_transmit_or_overshoot_cwnd, and wire partial/exit traces assert eligibility, exclusions, inflation and bounded output.
+    //# The procedures specified in Section 3.2 of [RFC5681] are followed,
+    //# with the modifications listed below.
+
+    //= https://www.rfc-editor.org/rfc/rfc6582#section-3.2
+    //= reason=Unknown-history initial and retained loss-epoch third-duplicate suppression leaves threshold unchanged; the optional section4.1 exception requires validated history at the initial boundary only. Active-recovery RTO and ECN shared epochs remain guarded.
+    //# When the third duplicate ACK is received, the TCP sender first checks
+    //# the value of recover to see if the Cumulative Acknowledgment field
+    //# covers more than recover.  If so, the value of recover is incremented
+    //# to the value of the highest sequence number transmitted by the TCP so
+    //# far.  The TCP then enters fast retransmit (step 2 of Section 3.2 of
+    //# [RFC5681]).  If not, the TCP does not enter fast retransmit and does
+    //# not reset ssthresh.
+
+    //= https://www.rfc-editor.org/rfc/rfc6582#section-3.2
+    //= reason=Basic NewReno uses exclusive boundaries requiring strictly greater cumulative ACK. The optional section4.1 heuristic applies only to the initial boundary with validated ACK history; retained loss boundaries remain strict, including after RTO and wrap.
+    //# Because the acknowledgment field contains the sequence number that
+    //# the sender next expects to receive, the acknowledgment "ack_number"
+    //# covers more than recover when ack_number - 1 > recover; i.e., at
+    //# least one byte more of data is acknowledged beyond the highest byte
+    //# that was outstanding when fast retransmit was last entered.
+
+    //= https://www.rfc-editor.org/rfc/rfc6582#section-3.2
+    //= reason=Enforces the RFC 5681 threshold of exactly 3 duplicate ACKs (self.duplicate_acks != 3) before entering NewReno fast retransmit; newreno_partial_and_full_ack and fast_retransmit_uses_three_duplicate_acks_and_fin_shutdown_is_idempotent verify 1st/2nd duplicates do not enter and the 3rd enters.
+    //# This document also does not
+    //# address issues of adjusting the duplicate acknowledgment threshold,
+    //# but assumes the threshold specified in the IETF standards; the
+    //# current standard is [RFC5681], which specifies a threshold of three
+    //# duplicate acknowledgments.
+
+    //= https://www.rfc-editor.org/rfc/rfc6582#section-6
+    //= reason=Basic NewReno uses exclusive boundaries requiring strictly greater cumulative ACK. The optional section4.1 heuristic applies only to the initial boundary with validated ACK history; retained loss boundaries remain strict, including after RTO and wrap.
+    //# Entry into fast recovery is only possible when the Cumulative
+    //# Acknowledgment field covers more than the state variable recover.
+
+    //= https://www.rfc-editor.org/rfc/rfc5681#section-3.2
+    //= reason=Non-SACK Reno/NewReno fast retransmit detects and repairs loss on the third eligible duplicate ACK without RTO backoff; fast_retransmit_uses_three_duplicate_acks_and_fin_shutdown_is_idempotent asserts SND.UNA retransmission.
+    //# The TCP sender SHOULD use the "fast retransmit" algorithm to detect
+    //# and repair loss, based on incoming duplicate ACKs.
+
+    //= https://www.rfc-editor.org/rfc/rfc5681#section-3.2
+    //= reason=Non-ECE non-SACK Reno/NewReno fast entry sets cwnd = ssthresh + 3*SMSS and triggers SND.UNA retransmission; newreno_partial_and_full_ack asserts cwnd = 4000 + 3000 = 7000 and fast_retransmit_uses_three_duplicate_acks_and_fin_shutdown_is_idempotent asserts wire repair.
+    //# The lost segment starting at SND.UNA MUST be retransmitted and
+    //# cwnd set to ssthresh plus 3*SMSS.
+
+    //= https://www.rfc-editor.org/rfc/rfc5681#section-3.2
+    //= reason=While fast_recovery is active, each additional non-ECE duplicate ACK increments cwnd by 1*SMSS; newreno_partial_and_full_ack and fourth_duplicate_grants_fresh_mss_only_with_both_windows assert +SMSS inflation.
+    //# For each additional duplicate ACK received (after the third),
+    //# cwnd MUST be incremented by SMSS.
     pub(crate) fn on_duplicate_ack_with_probe(&mut self, ack: Seq, flight: u32, highest_sent: Seq, ece: bool, probe: Option<Seq>) -> bool {
         self.observe_ack(ack);
         if self.sack_recovery { return false; }
@@ -3104,6 +3093,20 @@ impl Congestion {
     //# indication of network congestion and the sending rate adapted
     //# using a standard mechanism (e.g., TCP collapses the congestion
     //# window to one packet [RFC5681]).
+
+    //= https://www.rfc-editor.org/rfc/rfc5681#section-3.1
+    //= reason=Congestion::new starts transfers in slow start and Congestion::on_timeout resets cwnd = SMSS and congestion_avoidance = false to resume slow start after RTO; initial_slow_start_and_byte_counting verifies both startup and post-RTO slow start.
+    //# The slow start algorithm is
+    //# used for this purpose at the beginning of a transfer, or after
+    //# repairing loss detected by the retransmission timer.
+
+    //= https://www.rfc-editor.org/rfc/rfc5681#section-3.1
+    //= reason=Congestion::on_timeout sets cwnd = SMSS and clears congestion_avoidance so on_delivery_ack grows cwnd via slow start up to ssthresh and transitions to congestion avoidance; congestion_avoidance_rtt_flights_resist_delayed_and_divided_acks verifies the exact wire transition.
+    //# Therefore, after
+    //# retransmitting the dropped segment the TCP sender uses the slow start
+    //# algorithm to increase the window from 1 full-sized segment to the new
+    //# value of ssthresh, at which point congestion avoidance again takes
+    //# over.
     pub(crate) fn on_timeout(&mut self, flight: u32, highest_sent: Seq) {
         self.disarm_initial_ack_heuristic();
         self.end_ecn_prr();
@@ -3134,21 +3137,28 @@ impl Congestion {
     //# Optionally, a TCP MAY set the restart window to the minimum of the value used for the
     //# initial window and the current value of cwnd (in other words, using a larger value for
     //# the restart window should never increase the size of cwnd).
-    //= https://www.rfc-editor.org/rfc/rfc5681#section-4.1
-    //= reason=restart_after_idle sets min(cwnd,selected IW), never increases a reduced cwnd; both algorithm choices assert reduced and grown values. iw10_transmit_idle_restart_and_data_rto covers the last-data idle trigger; default_initial_window_piecewise_boundaries and initial_window_uses_negotiated_effective_mss cover default IW calculation.
-    //# For the purposes of this standard, we define RW = min(IW,cwnd).
     pub(crate) fn limit_restart(&mut self, window: u32) { self.cwnd = self.cwnd.min(window); }
 
     //= https://www.rfc-editor.org/rfc/rfc9438#section-4.10
     //= reason=Final selected idle window, including a stricter restart fallback, re-enters startup only after an actual decrease to or below ssthresh. Active loss/ECN PRR, isolated probe response and unchanged CSS-exit equality preserve their phase.
     //# When _cwnd_ is no more than _ssthresh_, CUBIC MUST employ a slow
     //# start algorithm.
+
     //= https://www.rfc-editor.org/rfc/rfc9406#section-4.3
     //= reason=Idle resumption after completed initial startup uses standard slow start. No HyStart state is recreated; timeout fallback and active initial CSS retain their independent lifetime rules.
     //# An implementation SHOULD use HyStart++ only for the initial slow
     //# start (when the ssthresh is at its initial value of arbitrarily high
     //# per [RFC5681]) and fall back to using standard slow start for the
     //# remainder of the connection lifetime.
+
+    //= https://www.rfc-editor.org/rfc/rfc5681#section-4.1
+    //= reason=restart_after_idle reduces cwnd to min(cwnd, IW, window) and clears congestion_avoidance when cwnd drops to <= ssthresh so slow start restarts the ACK clock; idle_final_window_selects_ss_below_and_at_threshold_only_after_actual_drop verifies both Reno and CUBIC.
+    //# [Jac88] recommends that a TCP use slow start to restart transmission
+    //# after a relatively long idle period.
+
+    //= https://www.rfc-editor.org/rfc/rfc5681#section-4.1
+    //= reason=restart_after_idle computes min(cwnd, IW, window) and never increases a cwnd smaller than IW; mss_idle_reset_and_saturation and iw10_bounds_mss_changes_timeout_and_idle_restart assert both cwnd > IW and cwnd < IW.
+    //# For the purposes of this standard, we define RW = min(IW,cwnd).
     pub(crate) fn restart_after_idle(&mut self, window: u32) {
         let before = self.cwnd;
         if let Some(cubic) = &mut self.cubic { cubic.restart(); }
@@ -3535,65 +3545,84 @@ mod tests {
         c.retransmission_lost(16_000); assert_eq!((c.cwnd(), c.ssthresh()), (2500, 2500));
     }
 
-    #[test]
     //= https://www.rfc-editor.org/rfc/rfc9293#section-3.8.1
     //= type=test
     //# The RTO MUST be computed according to the algorithm in [10], including Karn's
     //# algorithm for taking RTT samples (MUST-18).
+
     //= https://www.rfc-editor.org/rfc/rfc6298#section-2
     //= type=test
     //= reason=Estimator vectors, not connection sampling or timers.
     //# (2.1) Until a round-trip time (RTT) measurement has been made for a segment sent
     //# between the sender and receiver, the sender SHOULD set RTO <- 1 second, though the
     //# "backing off" on repeated retransmission discussed in (5.5) still applies.
+
     //= https://www.rfc-editor.org/rfc/rfc6298#section-2
     //= type=test
     //= reason=Estimator vectors, not connection sampling or timers.
     //# (2.2) When the first RTT measurement R is made, the host MUST set
+
     //= https://www.rfc-editor.org/rfc/rfc6298#section-2
     //= type=test
     //= reason=Estimator vectors, not connection sampling or timers.
     //# (2.3) When a subsequent RTT measurement R' is made, a host MUST set
+
     //= https://www.rfc-editor.org/rfc/rfc6298#section-2
     //= type=test
     //= reason=Estimator vectors, not connection sampling or timers.
     //# That is, updating RTTVAR and SRTT MUST be computed in the above order.
+
     //= https://www.rfc-editor.org/rfc/rfc6298#section-2
     //= type=test
     //= reason=Estimator vectors, not connection sampling or timers.
     //# The above SHOULD be computed using alpha=1/8 and beta=1/4 (as suggested in [JK88]).
+
     //= https://www.rfc-editor.org/rfc/rfc6298#section-2
     //= type=test
     //= reason=Estimator vectors, not connection sampling or timers.
     //# After the computation, a host MUST update RTO <- SRTT + max (G, K*RTTVAR)
+
     //= https://www.rfc-editor.org/rfc/rfc6298#section-2
     //= type=test
     //= reason=Estimator vectors, not connection sampling or timers.
     //# (2.5) A maximum value MAY be placed on RTO provided it is at least 60 seconds.
+
     //= https://www.rfc-editor.org/rfc/rfc6298#section-5
     //= type=test
     //= reason=Estimator vectors, not connection sampling or timers.
     //# (5.5) The host MUST set RTO <- RTO * 2 ("back off the timer").
+
+    //= https://www.rfc-editor.org/rfc/rfc6298#section-5
+    //= type=test
+    //= reason=Repeated backoff doubling caps at MAX_RTO (60 seconds).
+    //# The
+    //# maximum value discussed in (2.5) above may be used to provide
+    //# an upper bound to this doubling operation.
+
     //= https://www.rfc-editor.org/rfc/rfc6298#section-2
     //= type=test
     //= reason=Estimator vectors, not connection sampling or timers.
     //# To compute the current RTO, a TCP sender maintains two state variables, SRTT (smoothed
     //# round-trip time) and RTTVAR (round-trip time variation). In addition, we assume a
     //# clock granularity of G seconds.
+
     //= https://www.rfc-editor.org/rfc/rfc6298#section-2
     //= type=test
     //= reason=Estimator vectors, not connection sampling or timers.
     //# SRTT <- R RTTVAR <- R/2 RTO <- SRTT + max (G, K*RTTVAR) where K = 4.
+
     //= https://www.rfc-editor.org/rfc/rfc6298#section-2
     //= type=test
     //= reason=Estimator vectors, not connection sampling or timers.
     //# RTTVAR <- (1 - beta) * RTTVAR + beta * |SRTT - R'| SRTT <- (1 - alpha) * SRTT + alpha
     //# * R'
+
     //= https://www.rfc-editor.org/rfc/rfc6298#section-2
     //= type=test
     //= reason=Estimator vectors, not connection sampling or timers.
     //# The value of SRTT used in the update to RTTVAR is its value before updating SRTT
     //# itself using the second assignment.
+
     //= https://www.rfc-editor.org/rfc/rfc6298#section-5
     //= type=test
     //= reason=Estimator vectors, not connection sampling or timers.
@@ -3602,6 +3631,7 @@ mod tests {
     //# Section 2 are performed, including the computation of RTO, which may result in
     //# "collapsing" RTO back down after it has been subject to exponential back off (rule
     //# 5.5).
+    #[test]
     fn rtt_vectors_and_backoff() {
         let mut rtt = RttEstimator::new(MIN_RTO);
         assert_eq!(rtt.rto(), 1_000_000);
@@ -3620,27 +3650,35 @@ mod tests {
         rtt.sample(1_000_000); assert!(rtt.rto() < MAX_RTO);
     }
 
-    #[test]
     //= https://www.rfc-editor.org/rfc/rfc6298#section-2
     //= type=test
     //= reason=Default one-second minimum and estimator granularity.
     //# After the computation, a host MUST update RTO <- SRTT + max (G, K*RTTVAR)
+
     //= https://www.rfc-editor.org/rfc/rfc6298#section-2
     //= type=test
     //= reason=Default one-second minimum and estimator granularity are implemented; explicit subsecond compatibility is separately scoped, not universal floor compliance.
     //# (2.4) Whenever RTO is computed, if it is less than 1 second, then the RTO SHOULD be
     //# rounded up to 1 second.
+
     //= https://www.rfc-editor.org/rfc/rfc6298#section-4
     //= type=test
     //= reason=Default one-second minimum and estimator granularity.
     //# However, if the K*RTTVAR term in the RTO calculation equals zero, the variance term
     //# MUST be rounded to G seconds (i.e., use the equation given in step 2.3).
+
+    //= https://www.rfc-editor.org/rfc/rfc6298#section-4
+    //= type=test
+    //= reason=Verifies SRTT + max(G, K*RTTVAR) yields SRTT + G (2_001_000 us) when RTTVAR converges to zero.
+    //# RTO <- SRTT + max (G, K*RTTVAR)
+
     //= https://www.rfc-editor.org/rfc/rfc6298#section-2
     //= type=test
     //= reason=Default one-second minimum and estimator granularity.
     //# To compute the current RTO, a TCP sender maintains two state variables, SRTT (smoothed
     //# round-trip time) and RTTVAR (round-trip time variation). In addition, we assume a
     //# clock granularity of G seconds.
+    #[test]
     fn rtt_floor_granularity_and_extremes() {
         let mut rtt = RttEstimator::new(MIN_RTO);
         for s in [0, 1] { rtt.sample(s); assert_eq!(rtt.rto(), MIN_RTO); }
@@ -3769,32 +3807,36 @@ mod tests {
         c.on_timeout(5_000, Seq(100)); c.set_initial_mss(500, true); assert_eq!(c.cwnd(), 500);
     }
 
-    #[test]
     //= https://www.rfc-editor.org/rfc/rfc9293#section-3.8.2
     //= type=test
     //# A TCP endpoint MUST implement the basic congestion control algorithms slow start,
     //# congestion avoidance, and exponential backoff of RTO to avoid creating congestion
     //# collapse conditions (MUST-19).
+
     //= https://www.rfc-editor.org/rfc/rfc5681#section-3.1
     //= type=test
     //= reason=Traditional CongestionAlgorithm::Reno startup/avoidance shared by RecoveryAlgorithm::Reno/NewReno; applies outside fast/SACK recovery. Excludes selected-Cubic HyStart++ (RFC9406 byte-counted L=8 or paced infinity) and Cubic avoidance (RFC9438); global Reno default is unchanged. Helper vectors assert min(acked,SMSS), zero-ACK no growth, threshold equality chooses avoidance, and 4000 one-byte ACKs produce exactly one MSS increase; not a wall-clock RTT/output proof.
     //# * MAY increment cwnd by SMSS bytes
+
     //= https://www.rfc-editor.org/rfc/rfc5681#section-3.1
     //= type=test
     //= reason=Traditional CongestionAlgorithm::Reno startup/avoidance shared by RecoveryAlgorithm::Reno/NewReno; applies outside fast/SACK recovery. Excludes selected-Cubic HyStart++ (RFC9406 byte-counted L=8 or paced infinity) and Cubic avoidance (RFC9438); global Reno default is unchanged. Helper vectors assert min(acked,SMSS), zero-ACK no growth, threshold equality chooses avoidance, and 4000 one-byte ACKs produce exactly one MSS increase; not a wall-clock RTT/output proof.
     //# The RECOMMENDED way to increase cwnd during congestion avoidance is to count the number
     //# of bytes that have been acknowledged by ACKs for new data.
+
     //= https://www.rfc-editor.org/rfc/rfc5681#section-3.1
     //= type=test
     //= reason=Both Reno/NewReno and default/IW10 retain a one-effective-MSS loss window. Helper verifies cwnd reset and ACK-driven transition; IW10 wire test asserts exactly one retransmission and no second output.
     //# Furthermore, upon a timeout (as specified in [RFC2988]) cwnd MUST be set to no more than
     //# the loss window, LW, which equals 1 full-sized segment (regardless of the value of IW).
+
     //= https://www.rfc-editor.org/rfc/rfc5681#section-3.1
     //= type=test
     //= reason=Traditional CongestionAlgorithm::Reno startup/avoidance shared by RecoveryAlgorithm::Reno/NewReno; applies outside fast/SACK recovery. Excludes selected-Cubic HyStart++ (RFC9406 byte-counted L=8 or paced infinity) and Cubic avoidance (RFC9438); global Reno default is unchanged. Helper vectors assert min(acked,SMSS), zero-ACK no growth, threshold equality chooses avoidance, and 4000 one-byte ACKs produce exactly one MSS increase; not a wall-clock RTT/output proof.
     //# The slow start algorithm is used when cwnd < ssthresh, while the congestion avoidance
     //# algorithm is used when cwnd > ssthresh. When cwnd and ssthresh are equal, the sender may
     //# use either slow start or congestion avoidance.
+
     //= https://www.rfc-editor.org/rfc/rfc5681#section-3.1
     //= type=test
     //= reason=Traditional CongestionAlgorithm::Reno startup/avoidance shared by RecoveryAlgorithm::Reno/NewReno; applies outside fast/SACK recovery. Excludes selected-Cubic HyStart++ (RFC9406 byte-counted L=8 or paced infinity) and Cubic avoidance (RFC9438); global Reno default is unchanged. Helper vectors assert min(acked,SMSS), zero-ACK no growth, threshold equality chooses avoidance, and 4000 one-byte ACKs produce exactly one MSS increase; not a wall-clock RTT/output proof.
@@ -3804,16 +3846,19 @@ mod tests {
     //# traditionally TCP implementations have increased cwnd by precisely SMSS bytes upon
     //# receipt of an ACK covering new data, we RECOMMEND that TCP implementations increase
     //# cwnd, per:
+
     //= https://www.rfc-editor.org/rfc/rfc5681#section-3.1
     //= type=test
     //= reason=Traditional CongestionAlgorithm::Reno startup/avoidance shared by RecoveryAlgorithm::Reno/NewReno; applies outside fast/SACK recovery. Excludes selected-Cubic HyStart++ (RFC9406 byte-counted L=8 or paced infinity) and Cubic avoidance (RFC9438); global Reno default is unchanged. Helper vectors assert min(acked,SMSS), zero-ACK no growth, threshold equality chooses avoidance, and 4000 one-byte ACKs produce exactly one MSS increase; not a wall-clock RTT/output proof.
     //# cwnd += min (N, SMSS) (2)
+
     //= https://www.rfc-editor.org/rfc/rfc5681#section-3.1
     //= type=test
     //= reason=Traditional CongestionAlgorithm::Reno startup/avoidance shared by RecoveryAlgorithm::Reno/NewReno; applies outside fast/SACK recovery. Excludes selected-Cubic HyStart++ (RFC9406 byte-counted L=8 or paced infinity) and Cubic avoidance (RFC9438); global Reno default is unchanged. Helper vectors assert min(acked,SMSS), zero-ACK no growth, threshold equality chooses avoidance, and 4000 one-byte ACKs produce exactly one MSS increase; not a wall-clock RTT/output proof.
     //# We note that [RFC3465] allows for cwnd increases of more than SMSS bytes for incoming
     //# acknowledgments during slow start on an experimental basis; however, such behavior is
     //# not allowed as part of the standard.
+
     //= https://www.rfc-editor.org/rfc/rfc5681#section-5
     //= type=test
     //= reason=Traditional CongestionAlgorithm::Reno startup/avoidance shared by RecoveryAlgorithm::Reno/NewReno; applies outside fast/SACK recovery. Excludes selected-Cubic HyStart++ (RFC9406 byte-counted L=8 or paced infinity) and Cubic avoidance (RFC9438); global Reno default is unchanged. Helper vectors assert min(acked,SMSS), zero-ACK no growth, threshold equality chooses avoidance, and 4000 one-byte ACKs produce exactly one MSS increase; not a wall-clock RTT/output proof.
@@ -3821,6 +3866,21 @@ mod tests {
     //# increasing the congestion window based on the number of bytes newly acknowledged in each
     //# arriving ACK rather than by a particular constant on each arriving ACK (as outlined in
     //# section 3.1).
+
+    //= https://www.rfc-editor.org/rfc/rfc5681#section-3.1
+    //= type=test
+    //= reason=Verifies ssthresh governs slow start below ssthresh and byte-counting congestion avoidance at and above ssthresh.
+    //# Another state variable, the slow start threshold (ssthresh), is used
+    //# to determine whether the slow start or congestion avoidance algorithm
+    //# is used to control data transmission, as discussed below.
+
+    //= https://www.rfc-editor.org/rfc/rfc5681#section-3.1
+    //= type=test
+    //= reason=Verifies slow start is used at transfer startup and again after RTO from 1*SMSS up to ssthresh.
+    //# The slow start algorithm is
+    //# used for this purpose at the beginning of a transfer, or after
+    //# repairing loss detected by the retransmission timer.
+    #[test]
     fn initial_slow_start_and_byte_counting() {
         for (mss, win) in [(500, 2_000), (1_000, 4_000), (1_460, 4_380), (3_000, 6_000)] {
             assert_eq!(cg(mss, RecoveryAlgorithm::default()).cwnd(), win);
@@ -3835,12 +3895,19 @@ mod tests {
         c.on_ack(Seq(7_000), 0, 5_000); assert_eq!(c.cwnd(), 5_000);
     }
 
-    #[test]
     //= https://www.rfc-editor.org/rfc/rfc5681#section-4.3
     //= type=test
     //= reason=Enhanced SACK recovery target halves eligible flight with two-MSS floor; sack_entry_partial_and_full_ack asserts 8000 -> 4000 and minimum case. Negotiated SACK/non-RACK and RACK lost-retransmission responses separately tested; ECN shared epoch is distinct policy.
     //# That is, when the first loss in a window of data is detected, ssthresh MUST be set to no
     //# more than the value given by equation (4).
+
+    //= https://www.rfc-editor.org/rfc/rfc2018#section-5.1
+    //= type=test
+    //= reason=Verifies SACK recovery halves cwnd/ssthresh on congestion (8000 -> 4000), enforces the 2*MSS floor, and avoids duplicate reductions per window.
+    //# Other aspects of congestion control, such as reducing
+    //# the congestion window in response to congestion, must similarly be
+    //# preserved.
+    #[test]
     fn sack_entry_partial_and_full_ack() {
         for alg in [RecoveryAlgorithm::Reno, RecoveryAlgorithm::NewReno] {
             for base in [Seq(0), Seq(u32::MAX - 3_999)] {
@@ -4046,6 +4113,50 @@ mod tests {
         assert!(!c.on_ack(Seq(8_000), 5_500, 0) && (c.cwnd(), c.fast_recovery) == (2_000, false));
         assert!(!three_duplicates(&mut c, 4_000, Seq(12_000)));
         c.on_ack(Seq(8_001), 1, 3_999); assert!(three_duplicates(&mut c, 3_999, Seq(12_000)));
+    }
+
+    //= https://www.rfc-editor.org/rfc/rfc6582#section-3.2
+    //= type=test
+    //= reason=Exercises NewReno full-ACK Option (1) min(ssthresh, max(FlightSize, SMSS) + SMSS) across all regimes: FlightSize == 0 (2*SMSS), FlightSize == SMSS (2*SMSS), SMSS < FlightSize < ssthresh - SMSS (FlightSize + SMSS), and FlightSize + SMSS >= ssthresh (ssthresh), across normal and wrapping sequence numbers.
+    //# If this ACK acknowledges all of the data up to and including
+    //# recover, then the ACK acknowledges all the intermediate segments
+    //# sent between the original transmission of the lost segment and
+    //# the receipt of the third duplicate ACK.  Set cwnd to either (1)
+    //# min (ssthresh, max(FlightSize, SMSS) + SMSS) or (2) ssthresh,
+    //# where ssthresh is the value set when fast retransmit was entered,
+    //# and where FlightSize in (1) is the amount of data presently
+    //# outstanding.
+    #[test]
+    fn newreno_full_ack_option1_flight_regimes() {
+        for base in [Seq(100), Seq(u32::MAX - 5_000)] {
+            for (flight_after, expected_cwnd) in [
+                (0u32, 2_000u32),
+                (1_000, 2_000),
+                (4_000, 5_000),
+                (5_500, 6_500),
+                (7_000, 8_000),
+                (7_500, 8_000),
+                (10_000, 8_000),
+            ] {
+                let mut c = Congestion::new(
+                    1_000,
+                    RecoveryAlgorithm::NewReno,
+                    InitialWindow::Rfc5681,
+                    base.wrapping_add(u32::MAX - 1),
+                );
+                let recover = base.wrapping_add(16_000);
+                c.observe_ack(base);
+                assert!(
+                    (0..3).fold(false, |_, _| c.on_duplicate_ack(base, 16_000, recover, false))
+                );
+                assert_eq!((c.ssthresh(), c.cwnd(), c.in_fast_recovery()), (8_000, 11_000, true));
+                assert!(!c.on_ack(recover, 16_000, flight_after));
+                assert_eq!(
+                    (c.cwnd(), c.ssthresh(), c.in_fast_recovery(), c.congestion_avoidance),
+                    (expected_cwnd, 8_000, false, true)
+                );
+            }
+        }
     }
 
     #[test]

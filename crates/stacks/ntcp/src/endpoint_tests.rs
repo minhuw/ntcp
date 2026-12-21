@@ -2743,6 +2743,236 @@ fn proto_mem_drop_does_not_update_received_traffic_class_or_link() {
     }
 }
 
+//= https://www.rfc-editor.org/rfc/rfc5961#section-3.2
+//= type=test
+//# In cases where the remote peer did generate a RST, but it fails to
+//# meet the above criteria (the RST sequence number was within the
+//# window but NOT the exact expected sequence number), when the
+//# challenge ACK is sent back, it will no longer have the transmission
+//# control block (TCB) related to this connection and hence as per
+//# [RFC0793], the remote peer will send a second RST back.  The sequence
+//# number of the second RST is derived from the acknowledgment number of
+//# the incoming ACK.  This second RST, if it reaches the sender, will
+//# cause the connection to be aborted since the sequence number would
+//# now be an exact match.
+//#
+//# A valid RST received out of order would still generate a challenge
+//# ACK in response.  If this RST happens to be a genuine one, the other
+//# end would send an RST with an exact sequence number match that would
+//# cause the connection to be dropped.
+#[test]
+fn rfc5961_out_of_order_rst_triggers_challenge_ack_and_second_rst_abort() {
+    for timestamps in [false, true] {
+        // Case 1: Closed/TCB-deleted peer without a listener (CLOSED -> Endpoint::reset_for).
+        let cfg = cfg_with(|c| c.connection.timestamps = timestamps);
+        let (mut a, mut b, _, client, server) = est_cfg(cfg.clone());
+        drain_ev(&mut b);
+
+        // Emit data from `a` and withhold it in the network so `a`'s genuine abort RST
+        // arrives out of order at `b` with RCV.NXT < SEG.SEQ < RCV.NXT + RCV.WND.
+        a.write(client, b"delayed-before-abort").unwrap();
+        let delayed = packets(&mut a, 10_000);
+        assert_eq!(delayed.len(), 1);
+        let expected_rcv_nxt = hdr(&delayed[0]).sequence;
+        let ooo_rst_seq = expected_rcv_nxt.wrapping_add(20);
+
+        a.abort(client).unwrap();
+        a.release(client).unwrap();
+        let first_rst = packets(&mut a, 20_000);
+        assert_eq!(first_rst.len(), 1);
+        let r1 = seg(&first_rst[0]);
+        assert_eq!(
+            (r1.header.flags, r1.header.sequence, r1.payload.is_empty()),
+            (wire::RST, ooo_rst_seq, true)
+        );
+        assert!(!a.connection_exists(client) && a.connection_id(cli_tuple()).is_none() && a.buffer_bytes() == 0);
+
+        // Victim `b` stays established and emits a challenge ACK with ACK=RCV.NXT.
+        in_ok(&mut b, 20_000, first_rst[0].0, &first_rst[0].1);
+        assert_eq!(
+            (b.state(server), b.close_reason(server), b.drop_counts()[DropReason::TcpReset]),
+            (Ok(State::Established), Ok(None), 1)
+        );
+        let challenge = packets(&mut b, 20_000);
+        assert_eq!(challenge.len(), 1);
+        let ch = seg(&challenge[0]);
+        assert_eq!(
+            (ch.header.flags, ch.header.acknowledgment, ch.payload.is_empty()),
+            (wire::ACK, expected_rcv_nxt, true)
+        );
+
+        // Closed peer `a` has no TCB; Endpoint::reset_for replies with <SEQ=SEG.ACK><CTL=RST>.
+        in_drop(&mut a, 30_000, challenge[0].0, &challenge[0].1);
+        assert_eq!(a.drop_counts()[DropReason::NoSocket], 1);
+        let second_rst = packets(&mut a, 30_000);
+        assert_eq!(second_rst.len(), 1);
+        let r2 = seg(&second_rst[0]);
+        assert_eq!(
+            (r2.header.flags, r2.header.sequence, r2.header.acknowledgment, r2.payload.is_empty()),
+            (wire::RST, ch.header.acknowledgment, 0, true)
+        );
+
+        // Exact-match second RST aborts `b` with CloseReason::Reset.
+        in_ok(&mut b, 40_000, second_rst[0].0, &second_rst[0].1);
+        assert_eq!((b.state(server), b.close_reason(server)), (Ok(State::Closed), Ok(Some(CloseReason::Reset))));
+        assert!(packets(&mut b, 40_000).is_empty());
+        assert!(has_ev(&mut b, |e| matches!(e, Event::Connection(id, ev) if *id == server && ev.closed == Some(CloseReason::Reset))));
+        b.release(server).unwrap();
+
+        // Case 2: TCB-deleted server with an active listener (LISTEN -> Endpoint::reset_for).
+        let (mut a, mut b, _l, client, server) = est_cfg(cfg);
+        drain_ev(&mut a);
+
+        b.write(server, b"server-delayed-data").unwrap();
+        let delayed = packets(&mut b, 10_000);
+        assert_eq!(delayed.len(), 1);
+        let expected_rcv_nxt = hdr(&delayed[0]).sequence;
+
+        b.abort(server).unwrap();
+        b.release(server).unwrap();
+        let first_rst = packets(&mut b, 20_000);
+        assert_eq!(first_rst.len(), 1);
+        let r1 = seg(&first_rst[0]);
+        assert_eq!(
+            (r1.header.flags, r1.header.sequence, r1.payload.is_empty()),
+            (wire::RST, expected_rcv_nxt.wrapping_add(19), true)
+        );
+        assert!(!b.connection_exists(server) && b.connection_id(srv_tuple()).is_none());
+
+        in_ok(&mut a, 20_000, first_rst[0].0, &first_rst[0].1);
+        assert_eq!(
+            (a.state(client), a.close_reason(client), a.drop_counts()[DropReason::TcpReset]),
+            (Ok(State::Established), Ok(None), 1)
+        );
+        let challenge = packets(&mut a, 20_000);
+        assert_eq!(challenge.len(), 1);
+        let ch = seg(&challenge[0]);
+        assert_eq!(
+            (ch.header.flags, ch.header.acknowledgment, ch.payload.is_empty()),
+            (wire::ACK, expected_rcv_nxt, true)
+        );
+
+        in_ok(&mut b, 30_000, challenge[0].0, &challenge[0].1);
+        assert_eq!(b.drop_counts()[DropReason::TcpFlags], 1);
+        let second_rst = packets(&mut b, 30_000);
+        assert_eq!(second_rst.len(), 1);
+        let r2 = seg(&second_rst[0]);
+        assert_eq!(
+            (r2.header.flags, r2.header.sequence, r2.header.acknowledgment, r2.payload.is_empty()),
+            (wire::RST, ch.header.acknowledgment, 0, true)
+        );
+
+        in_ok(&mut a, 40_000, second_rst[0].0, &second_rst[0].1);
+        assert_eq!((a.state(client), a.close_reason(client)), (Ok(State::Closed), Ok(Some(CloseReason::Reset))));
+        assert!(packets(&mut a, 40_000).is_empty());
+        assert!(has_ev(&mut a, |e| matches!(e, Event::Connection(id, ev) if *id == client && ev.closed == Some(CloseReason::Reset))));
+    }
+}
+
+//= https://www.rfc-editor.org/rfc/rfc5961#section-4.2
+//= type=test
+//# A spoofed SYN, on the other hand, will then have generated an
+//# additional ACK that the peer will discard as a duplicate ACK and will
+//# not affect the established connection.
+#[test]
+fn rfc5961_spoofed_syn_challenge_ack_discarded_as_dupack_by_peer() {
+    let (local, remote) = addresses();
+    let ip = ip_meta(local, remote);
+    for timestamps in [false, true] {
+        let cfg = cfg_with(|c| {
+            c.connection.timestamps = timestamps;
+            c.connection.delayed_ack_us = 0;
+        });
+        let (mut a, mut b, _, client, server) = est_cfg(cfg);
+
+        // Exchange initial bidirectional traffic to establish live wire sequence numbers.
+        a.write(client, b"seed-a-to-b").unwrap();
+        let a_seed = packets(&mut a, 10_000);
+        assert_eq!(a_seed.len(), 1);
+        let a_nxt = hdr(&a_seed[0]).sequence.wrapping_add(11);
+        deliver(&mut b, 10_000, a_seed);
+        read_eq(&mut b, server, b"seed-a-to-b");
+
+        b.write(server, b"seed-b-to-a").unwrap();
+        let b_seed = packets(&mut b, 10_000);
+        let b_data = b_seed.iter().find(|p| !seg(p).payload.is_empty()).unwrap();
+        let b_nxt = hdr(b_data).sequence.wrapping_add(11);
+        deliver(&mut a, 10_000, b_seed);
+        pump(&mut a, &mut b, 10_000);
+        read_eq(&mut a, client, b"seed-b-to-a");
+        assert_eq!((a.acknowledged(client), b.acknowledged(server)), (Ok(11), Ok(11)));
+        drain_ev(&mut a);
+        drain_ev(&mut b);
+        assert!(packets(&mut a, 20_000).is_empty() && packets(&mut b, 20_000).is_empty());
+
+        // Inject both an in-window and an out-of-window spoofed SYN into victim `b`.
+        for (idx, spoof_seq) in [(0u64, a_nxt.wrapping_add(16)), (1, a_nxt.wrapping_sub(5000))] {
+            let now = 30_000 + idx * 10_000;
+            let spoof = enc(ip, raw_hdr(local.port(), remote.port(), spoof_seq, 0, wire::SYN), &[], &[]);
+            in_ok(&mut b, now, ip, &spoof);
+            assert_eq!(
+                (b.state(server), b.close_reason(server), b.drop_counts()[DropReason::TcpInvalidSyn]),
+                (Ok(State::Established), Ok(None), idx + 1)
+            );
+            let challenge = packets(&mut b, now);
+            assert_eq!(challenge.len(), 1);
+            let ch = seg(&challenge[0]);
+            assert_eq!(
+                (ch.header.flags, ch.header.sequence, ch.header.acknowledgment, ch.payload.is_empty()),
+                (wire::ACK, b_nxt, a_nxt, true)
+            );
+
+            // Legitimate established peer `a` discards the challenge ACK as a duplicate ACK.
+            in_ok(&mut a, now, challenge[0].0, &challenge[0].1);
+            assert!(packets(&mut a, now).is_empty());
+            assert_eq!(
+                (a.state(client), a.close_reason(client), a.acknowledged(client)),
+                (Ok(State::Established), Ok(None), Ok(11))
+            );
+            assert_eq!((a.read(client, &mut [0; 16]), a.next_event()), (Err(Error::WouldBlock.into()), None));
+        }
+
+        // Also verify a spoofed SYN while legitimate data from `a` is in flight: the challenge ACK
+        // arrives as a single duplicate ACK at SND.UNA, `a` absorbs it without aborting or
+        // retransmitting, and subsequent bidirectional data transfer succeeds cleanly.
+        a.write(client, b"in-flight-after-spoof").unwrap();
+        let inflight = packets(&mut a, 50_000);
+        assert_eq!(inflight.len(), 1);
+
+        let spoof = enc(ip, raw_hdr(local.port(), remote.port(), a_nxt.wrapping_add(50), 0, wire::SYN), &[], &[]);
+        in_ok(&mut b, 55_000, ip, &spoof);
+        assert_eq!(b.drop_counts()[DropReason::TcpInvalidSyn], 3);
+        let challenge = packets(&mut b, 55_000);
+        assert_eq!(challenge.len(), 1);
+        assert_eq!(
+            (seg(&challenge[0]).header.flags, seg(&challenge[0]).header.acknowledgment),
+            (wire::ACK, a_nxt)
+        );
+
+        in_ok(&mut a, 55_000, challenge[0].0, &challenge[0].1);
+        assert!(packets(&mut a, 55_000).is_empty());
+        assert_eq!(
+            (a.state(client), a.close_reason(client), a.acknowledged(client)),
+            (Ok(State::Established), Ok(None), Ok(11))
+        );
+
+        deliver(&mut b, 60_000, inflight);
+        pump(&mut a, &mut b, 60_000);
+        read_eq(&mut b, server, b"in-flight-after-spoof");
+        assert_eq!(a.acknowledged(client), Ok(32));
+
+        a.write(client, b"client-post-spoof-payload").unwrap();
+        b.write(server, b"server-post-spoof-reply").unwrap();
+        pump(&mut a, &mut b, 70_000);
+        read_eq(&mut b, server, b"client-post-spoof-payload");
+        read_eq(&mut a, client, b"server-post-spoof-reply");
+        assert_eq!(
+            (a.state(client), b.state(server), a.acknowledged(client), b.acknowledged(server)),
+            (Ok(State::Established), Ok(State::Established), Ok(57), Ok(34))
+        );
+    }
+}
+
 #[path = "endpoint_time_wait_tests.rs"]
 mod time_wait;
 #[path = "endpoint_timer_wheel_tests.rs"]

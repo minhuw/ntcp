@@ -1,179 +1,221 @@
-# Agent audit: exact RFC text, whitespace reflow only; no behavior changes.
+# Full operative RFC 6298 inventory; exact 1:1 mirror of non-context rows in duvet/rfc6298-inventory.json.
 
-# 6298:name-abstract:1
-[[exception]]
+[[spec]]
 target = "https://www.rfc-editor.org/rfc/rfc6298#name-abstract"
-reason = "Historical statement upgrading RFC1122, not a distinct algorithm step. Algorithm obligations are inventoried in sections2-5; this exception does not waive their implementation or test gaps."
 quote = '''
-It expands on the discussion in Section 4.2.3.1 of RFC 1122 and upgrades the
-requirement of supporting the algorithm from a SHOULD to a MUST.
+It expands on the discussion in Section 4.2.3.1 of RFC 1122 and upgrades the requirement of supporting the algorithm from a SHOULD to a MUST.
 '''
 
-# 6298:section-1:1
-[[exception]]
+[[spec]]
 target = "https://www.rfc-editor.org/rfc/rfc6298#section-1"
-reason = "Historical statement upgrading RFC1122, not a distinct algorithm step. Algorithm obligations are inventoried in sections2-5; this exception does not waive their implementation or test gaps."
 quote = '''
-In addition, this document expands on the discussion in Section 4.2.3.1 of RFC
-1122 and upgrades the requirement of supporting the algorithm from a SHOULD to a
-MUST.
+In addition, this document expands on the discussion in Section 4.2.3.1 of RFC 1122 and upgrades the requirement of supporting the algorithm from a SHOULD to a MUST.
 '''
 
-# 6298:section-2:2
-[[exception]]
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc6298#section-1"
+quote = '''
+However, a TCP MUST NOT be more aggressive than the following algorithms allow.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc6298#section-1"
+quote = '''
+The key words "MUST", "MUST NOT", "REQUIRED", "SHALL", "SHALL NOT", "SHOULD", "SHOULD NOT", "RECOMMENDED", "MAY", and "OPTIONAL" in this document are to be interpreted as described in [Bra97].
+'''
+
+[[spec]]
 target = "https://www.rfc-editor.org/rfc/rfc6298#section-2"
-reason = "Optional initial value above one second is not selected. RttEstimator::new always initializes one second; rto_min_us controls the sampled floor, not the initial RTO. Configurable post-SYN timeout guard is separately implemented and audited."
+quote = '''
+To compute the current RTO, a TCP sender maintains two state variables, SRTT (smoothed round-trip time) and RTTVAR (round-trip time variation). In addition, we assume a clock granularity of G seconds.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc6298#section-2"
+quote = '''
+(2.1) Until a round-trip time (RTT) measurement has been made for a segment sent between the sender and receiver, the sender SHOULD set RTO <- 1 second, though the "backing off" on repeated retransmission discussed in (5.5) still applies.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc6298#section-2"
 quote = '''
 A TCP implementation MAY still use this value (or any other value > 1 second).
 '''
 
-# 6298:section-5:5
-[[exception]]
-target = "https://www.rfc-editor.org/rfc/rfc6298#section-5"
-reason = "Optional clearing after repeated backoff is not selected. RttEstimator::backoff changes only RTO; SRTT/variance remain available and the next sample uses subsequent-sample equations. New-connection construction is not repeated-backoff clearing."
-quote = '''
-Note that a TCP implementation MAY clear SRTT and RTTVAR after backing off the
-timer multiple times as it is likely that the current SRTT and RTTVAR are bogus
-in this situation.
-'''
-
-# 6298:section-1:keywords
-[[spec]]
-target = "https://www.rfc-editor.org/rfc/rfc6298#section-1"
-quote = '''
-The key words "MUST", "MUST NOT", "REQUIRED", "SHALL", "SHALL NOT", "SHOULD",
-"SHOULD NOT", "RECOMMENDED", "MAY", and "OPTIONAL" in this document are to be
-interpreted as described in [Bra97].
-'''
-
-# 6298:section-1:keywords
-[[exception]]
-target = "https://www.rfc-editor.org/rfc/rfc6298#section-1"
-reason = "RFC2119 terminology definition, not runtime behavior; all protocol uses above remain classified separately."
-quote = '''
-The key words "MUST", "MUST NOT", "REQUIRED", "SHALL", "SHALL NOT", "SHOULD",
-"SHOULD NOT", "RECOMMENDED", "MAY", and "OPTIONAL" in this document are to be
-interpreted as described in [Bra97].
-'''
-
-# 6298:section-2:state
 [[spec]]
 target = "https://www.rfc-editor.org/rfc/rfc6298#section-2"
 quote = '''
-To compute the current RTO, a TCP sender maintains two state variables, SRTT
-(smoothed round-trip time) and RTTVAR (round-trip time variation). In addition,
-we assume a clock granularity of G seconds.
+(2.2) When the first RTT measurement R is made, the host MUST set
 '''
 
-# 6298:section-2:first-equations
 [[spec]]
 target = "https://www.rfc-editor.org/rfc/rfc6298#section-2"
 quote = '''
 SRTT <- R RTTVAR <- R/2 RTO <- SRTT + max (G, K*RTTVAR) where K = 4.
 '''
 
-# 6298:section-2:subsequent-equations
 [[spec]]
 target = "https://www.rfc-editor.org/rfc/rfc6298#section-2"
 quote = '''
-RTTVAR <- (1 - beta) * RTTVAR + beta * |SRTT - R'| SRTT <- (1 - alpha) * SRTT +
-alpha * R'
+(2.3) When a subsequent RTT measurement R' is made, a host MUST set
 '''
 
-# 6298:section-2:old-srtt
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc6298#section-2"
+quote = "RTTVAR <- (1 - beta) * RTTVAR + beta * |SRTT - R'| SRTT <- (1 - alpha) * SRTT + alpha * R'"
+
 [[spec]]
 target = "https://www.rfc-editor.org/rfc/rfc6298#section-2"
 quote = '''
-The value of SRTT used in the update to RTTVAR is its value before updating SRTT
-itself using the second assignment.
+The value of SRTT used in the update to RTTVAR is its value before updating SRTT itself using the second assignment.
 '''
 
-# 6298:section-3:timestamp-permission
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc6298#section-2"
+quote = '''
+That is, updating RTTVAR and SRTT MUST be computed in the above order.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc6298#section-2"
+quote = '''
+The above SHOULD be computed using alpha=1/8 and beta=1/4 (as suggested in [JK88]).
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc6298#section-2"
+quote = '''
+After the computation, a host MUST update RTO <- SRTT + max (G, K*RTTVAR)
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc6298#section-2"
+quote = '''
+(2.4) Whenever RTO is computed, if it is less than 1 second, then the RTO SHOULD be rounded up to 1 second.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc6298#section-2"
+quote = '''
+(2.5) A maximum value MAY be placed on RTO provided it is at least 60 seconds.
+'''
+
 [[spec]]
 target = "https://www.rfc-editor.org/rfc/rfc6298#section-3"
 quote = '''
-The only case when TCP can safely take RTT samples from retransmitted segments
-is when the TCP timestamp option [JBB92] is employed, since the timestamp option
-removes the ambiguity regarding which instance of the data segment triggered the
-acknowledgment.
+TCP MUST use Karn's algorithm [KP87] for taking RTT samples.
 '''
 
-# 6298:section-3:many-timestamp-samples
 [[spec]]
 target = "https://www.rfc-editor.org/rfc/rfc6298#section-3"
 quote = '''
-However, when using the timestamp option, each ACK can be used as an RTT sample.
-RFC 1323 [JBB92] suggests that TCP connections utilizing large congestion
-windows should take many RTT samples per window of data to avoid aliasing
-effects in the estimated RTT.
+That is, RTT samples MUST NOT be made using segments that were retransmitted (and thus for which it is ambiguous whether the reply was for the first instance of the packet or a later instance).
 '''
 
-# 6298:section-5:5.1
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc6298#section-3"
+quote = '''
+The only case when TCP can safely take RTT samples from retransmitted segments is when the TCP timestamp option [JBB92] is employed, since the timestamp option removes the ambiguity regarding which instance of the data segment triggered the acknowledgment.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc6298#section-3"
+quote = '''
+However, when using the timestamp option, each ACK can be used as an RTT sample. RFC 1323 [JBB92] suggests that TCP connections utilizing large congestion windows should take many RTT samples per window of data to avoid aliasing effects in the estimated RTT.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc6298#section-3"
+quote = '''
+A TCP implementation MUST take at least one RTT measurement per RTT (unless that is not possible per Karn's algorithm).
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc6298#section-4"
+quote = '''
+However, if the K*RTTVAR term in the RTO calculation equals zero, the variance term MUST be rounded to G seconds (i.e., use the equation given in step 2.3).
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc6298#section-4"
+quote = '''
+RTO <- SRTT + max (G, K*RTTVAR)
+'''
+
 [[spec]]
 target = "https://www.rfc-editor.org/rfc/rfc6298#section-5"
 quote = '''
-(5.1) Every time a packet containing data is sent (including a retransmission),
-if the timer is not running, start it running so that it will expire after RTO
-seconds (for the current value of RTO).
+An implementation MUST manage the retransmission timer(s) in such a way that a segment is never retransmitted too early, i.e., less than one RTO after the previous transmission of that segment.
 '''
 
-# 6298:section-5:5.2
 [[spec]]
 target = "https://www.rfc-editor.org/rfc/rfc6298#section-5"
 quote = '''
-(5.2) When all outstanding data has been acknowledged, turn off the
-retransmission timer.
+The following is the RECOMMENDED algorithm for managing the retransmission timer:
 '''
 
-# 6298:section-5:5.3
 [[spec]]
 target = "https://www.rfc-editor.org/rfc/rfc6298#section-5"
 quote = '''
-(5.3) When an ACK is received that acknowledges new data, restart the
-retransmission timer so that it will expire after RTO seconds (for the current
-value of RTO).
+(5.1) Every time a packet containing data is sent (including a retransmission), if the timer is not running, start it running so that it will expire after RTO seconds (for the current value of RTO).
 '''
 
-# 6298:section-5:5.4
 [[spec]]
 target = "https://www.rfc-editor.org/rfc/rfc6298#section-5"
 quote = '''
-(5.4) Retransmit the earliest segment that has not been acknowledged by the TCP
-receiver.
+(5.2) When all outstanding data has been acknowledged, turn off the retransmission timer.
 '''
 
-# 6298:section-5:5.6
 [[spec]]
 target = "https://www.rfc-editor.org/rfc/rfc6298#section-5"
 quote = '''
-(5.6) Start the retransmission timer, such that it expires after RTO seconds
-(for the value of RTO after the doubling operation outlined in 5.5).
+(5.3) When an ACK is received that acknowledges new data, restart the retransmission timer so that it will expire after RTO seconds (for the current value of RTO).
 '''
 
-# 6298:section-5:collapse
 [[spec]]
 target = "https://www.rfc-editor.org/rfc/rfc6298#section-5"
 quote = '''
-Note that after retransmitting, once a new RTT measurement is obtained (which
-can only happen when new data has been sent and acknowledged), the computations
-outlined in Section 2 are performed, including the computation of RTO, which may
-result in "collapsing" RTO back down after it has been subject to exponential
-back off (rule 5.5).
+(5.4) Retransmit the earliest segment that has not been acknowledged by the TCP receiver.
 '''
 
-# 6298:section-5:cleared-reinitialize
 [[spec]]
 target = "https://www.rfc-editor.org/rfc/rfc6298#section-5"
 quote = '''
-Once SRTT and RTTVAR are cleared, they should be initialized with the next RTT
-sample taken per (2.2) rather than using (2.3).
+(5.5) The host MUST set RTO <- RTO * 2 ("back off the timer").
 '''
 
-# 6298:section-5:cleared-reinitialize
-[[exception]]
+[[spec]]
 target = "https://www.rfc-editor.org/rfc/rfc6298#section-5"
-reason = "Conditional on optional repeated-backoff clearing, which is not selected; backoff retains SRTT/RTTVAR. First sample of a new estimator is separately covered, not claimed as evidence of optional clearing."
 quote = '''
-Once SRTT and RTTVAR are cleared, they should be initialized with the next RTT
-sample taken per (2.2) rather than using (2.3).
+The maximum value discussed in (2.5) above may be used to provide an upper bound to this doubling operation.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc6298#section-5"
+quote = '''
+(5.6) Start the retransmission timer, such that it expires after RTO seconds (for the value of RTO after the doubling operation outlined in 5.5).
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc6298#section-5"
+quote = '''
+(5.7) If the timer expires awaiting the ACK of a SYN segment and the TCP implementation is using an RTO less than 3 seconds, the RTO MUST be re-initialized to 3 seconds when data transmission begins (i.e., after the three-way handshake completes).
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc6298#section-5"
+quote = '''
+Note that after retransmitting, once a new RTT measurement is obtained (which can only happen when new data has been sent and acknowledged), the computations outlined in Section 2 are performed, including the computation of RTO, which may result in "collapsing" RTO back down after it has been subject to exponential back off (rule 5.5).
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc6298#section-5"
+quote = '''
+Note that a TCP implementation MAY clear SRTT and RTTVAR after backing off the timer multiple times as it is likely that the current SRTT and RTTVAR are bogus in this situation.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc6298#section-5"
+quote = '''
+Once SRTT and RTTVAR are cleared, they should be initialized with the next RTT sample taken per (2.2) rather than using (2.3).
 '''

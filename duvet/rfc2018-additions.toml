@@ -1,82 +1,21 @@
-# Agent audit: exact RFC wording, whitespace reflow only. RFC 6675 algorithm
-# evidence applies to negotiated non-RACK/non-PRR SACK; RACK is audited separately.
+# Full operative RFC 2018 inventory; exact 1:1 mirror of non-context rows in duvet/rfc2018-inventory.json.
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc2018#section-1"
+quote = '''
+We will consider a particular simplex data flow; any data flowing in the reverse direction over the same connection can be treated independently.
+'''
 
 [[spec]]
 target = "https://www.rfc-editor.org/rfc/rfc2018#section-2"
 quote = '''
-This two-byte option may be sent in a SYN by a TCP that has been extended to
-receive (and presumably process) the SACK option once the connection has
-opened.
+This two-byte option may be sent in a SYN by a TCP that has been extended to receive (and presumably process) the SACK option once the connection has opened.
 '''
 
 [[spec]]
-target = "https://www.rfc-editor.org/rfc/rfc2018#section-3"
+target = "https://www.rfc-editor.org/rfc/rfc2018#section-2"
 quote = '''
-When missing segments are received, the data receiver acknowledges the data
-normally by advancing the left window edge in the Acknowledgement Number
-Field of the TCP header. The SACK option does not change the meaning of the
-Acknowledgement Number field.
-'''
-
-[[spec]]
-target = "https://www.rfc-editor.org/rfc/rfc2018#section-3"
-quote = '''
-This option contains a list of some of the blocks of contiguous sequence
-space occupied by data that has been received and queued within the window.
-'''
-
-[[spec]]
-target = "https://www.rfc-editor.org/rfc/rfc2018#section-3"
-quote = '''
-Each contiguous block of data queued at the data receiver is defined in the
-SACK option by two 32-bit unsigned integers in network byte order:
-'''
-
-[[spec]]
-target = "https://www.rfc-editor.org/rfc/rfc2018#section-3"
-quote = '''
-This is the first sequence number of this block.
-'''
-
-[[spec]]
-target = "https://www.rfc-editor.org/rfc/rfc2018#section-3"
-quote = '''
-This is the sequence number immediately following the last sequence number
-of this block.
-'''
-
-[[spec]]
-target = "https://www.rfc-editor.org/rfc/rfc2018#section-3"
-quote = '''
-Each block represents received bytes of data that are contiguous and
-isolated; that is, the bytes just below the block, (Left Edge of Block - 1),
-and just above the block, (Right Edge of Block), have not been received.
-'''
-
-[[spec]]
-target = "https://www.rfc-editor.org/rfc/rfc2018#section-3"
-quote = '''
-A SACK option that specifies n blocks will have a length of 8*n+2 bytes, so
-the 40 bytes available for TCP options can specify a maximum of 4 blocks. It
-is expected that SACK will often be used in conjunction with the Timestamp
-option used for RTTM [Jacobson92], which takes an additional 10 bytes (plus
-two bytes of padding); thus a maximum of 3 SACK blocks will be allowed in
-this case.
-'''
-
-[[spec]]
-target = "https://www.rfc-editor.org/rfc/rfc2018#section-5"
-quote = '''
-After the SACKed bit is turned on (as the result of processing a received
-SACK option), the data sender will skip that segment during any later
-retransmission.
-'''
-
-[[spec]]
-target = "https://www.rfc-editor.org/rfc/rfc2018#section-5"
-quote = '''
-A segment will not be dequeued and its buffer freed until the left window
-edge is advanced over it.
+It MUST NOT be sent on non-SYN segments.
 '''
 
 [[spec]]
@@ -88,40 +27,233 @@ Kind: 4
 [[spec]]
 target = "https://www.rfc-editor.org/rfc/rfc2018#section-3"
 quote = '''
+The SACK option is to be used to convey extended acknowledgment information from the receiver to the sender over an established TCP connection.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc2018#section-3"
+quote = '''
 Kind: 5
 '''
 
 [[spec]]
-target = "https://www.rfc-editor.org/rfc/rfc2018#section-5"
+target = "https://www.rfc-editor.org/rfc/rfc2018#section-3"
 quote = '''
-When an acknowledgment segment arrives containing a SACK option, the data
-sender will turn on the SACKed bits for segments that have been selectively
-acknowledged. More specifically, for each block in the SACK option, the data
-sender will turn on the SACKed flags for all segments in the retransmission
-queue that are wholly contained within that block. This requires
-straightforward sequence number comparisons.
+The SACK option is to be sent by a data receiver to inform the data sender of non-contiguous blocks of data that have been received and queued.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc2018#section-3"
+quote = '''
+When missing segments are received, the data receiver acknowledges the data normally by advancing the left window edge in the Acknowledgement Number Field of the TCP header. The SACK option does not change the meaning of the Acknowledgement Number field.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc2018#section-3"
+quote = '''
+This option contains a list of some of the blocks of contiguous sequence space occupied by data that has been received and queued within the window.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc2018#section-3"
+quote = '''
+Each contiguous block of data queued at the data receiver is defined in the SACK option by two 32-bit unsigned integers in network byte order:
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc2018#section-3"
+quote = '''
+This is the first sequence number of this block.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc2018#section-3"
+quote = '''
+This is the sequence number immediately following the last sequence number of this block.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc2018#section-3"
+quote = '''
+Each block represents received bytes of data that are contiguous and isolated; that is, the bytes just below the block, (Left Edge of Block - 1), and just above the block, (Right Edge of Block), have not been received.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc2018#section-3"
+quote = '''
+A SACK option that specifies n blocks will have a length of 8*n+2 bytes, so the 40 bytes available for TCP options can specify a maximum of 4 blocks. It is expected that SACK will often be used in conjunction with the Timestamp option used for RTTM [Jacobson92], which takes an additional 10 bytes (plus two bytes of padding); thus a maximum of 3 SACK blocks will be allowed in this case.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc2018#section-3"
+quote = '''
+The SACK option is advisory, in that, while it notifies the data sender that the data receiver has received the indicated segments, the data receiver is permitted to later discard data which have been reported in a SACK option.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc2018#section-4"
+quote = '''
+If the data receiver has received a SACK-Permitted option on the SYN for this connection, the data receiver MAY elect to generate SACK options as described below.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc2018#section-4"
+quote = '''
+If the data receiver generates SACK options under any circumstance, it SHOULD generate them under all permitted circumstances.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc2018#section-4"
+quote = '''
+If the data receiver has not received a SACK-Permitted option for a given connection, it MUST NOT send SACK options on that connection.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc2018#section-4"
+quote = '''
+If sent at all, SACK options SHOULD be included in all ACKs which do not ACK the highest sequence number in the data receiver's queue.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc2018#section-4"
+quote = '''
+The receiver SHOULD send an ACK for every valid segment that arrives containing new data, and each of these "duplicate" ACKs SHOULD bear a SACK option.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc2018#section-4"
+quote = '''
+* The first SACK block (i.e., the one immediately following the kind and length fields in the option) MUST specify the contiguous block of data containing the segment which triggered this ACK, unless that segment advanced the Acknowledgment Number field in the header.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc2018#section-4"
+quote = '''
+* The data receiver SHOULD include as many distinct SACK blocks as possible in the SACK option.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc2018#section-4"
+quote = '''
+* The SACK option SHOULD be filled out by repeating the most recently reported SACK blocks (based on first SACK blocks in previous SACK options) that are not subsets of a SACK block already included in the SACK option being constructed.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc2018#section-4"
+quote = '''
+After the first SACK block, the following SACK blocks in the SACK option may be listed in arbitrary order.
 '''
 
 [[spec]]
 target = "https://www.rfc-editor.org/rfc/rfc2018#section-5"
 quote = '''
-Any segment that has the SACKed bit turned off and is less than the highest
-SACKed segment is available for retransmission.
+When receiving an ACK containing a SACK option, the data sender SHOULD record the selective acknowledgment for future reference.
 '''
 
-[[exception]]
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc2018#section-5"
+quote = '''
+If the data sender performs re-packetization before retransmission, the block boundaries in a SACK option that it receives may not fall on boundaries of segments in the retransmission queue; however, this does not pose a serious difficulty for the sender.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc2018#section-5"
+quote = '''
+When an acknowledgment segment arrives containing a SACK option, the data sender will turn on the SACKed bits for segments that have been selectively acknowledged. More specifically, for each block in the SACK option, the data sender will turn on the SACKed flags for all segments in the retransmission queue that are wholly contained within that block. This requires straightforward sequence number comparisons.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc2018#section-5"
+quote = '''
+After the SACKed bit is turned on (as the result of processing a received SACK option), the data sender will skip that segment during any later retransmission.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc2018#section-5"
+quote = '''
+Any segment that has the SACKed bit turned off and is less than the highest SACKed segment is available for retransmission.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc2018#section-5"
+quote = '''
+After a retransmit timeout the data sender SHOULD turn off all of the SACKed bits, since the timeout might indicate that the data receiver has reneged.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc2018#section-5"
+quote = '''
+The data sender MUST retransmit the segment at the left edge of the window after a retransmit timeout, whether or not the SACKed bit is on for that segment.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc2018#section-5"
+quote = '''
+A segment will not be dequeued and its buffer freed until the left window edge is advanced over it.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc2018#section-5.1"
+quote = '''
+However, the congestion control algorithms present in the de facto standard TCP implementations MUST be preserved [Stevens94].
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc2018#section-5.1"
+quote = '''
+In particular, to preserve robustness in the presence of packets reordered by the network, recovery is not triggered by a single ACK reporting out-of-order packets at the receiver.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc2018#section-5.1"
+quote = '''
+Further, during recovery the data sender limits the number of segments sent in response to each ACK.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc2018#section-5.1"
+quote = '''
+Other aspects of congestion control, such as reducing the congestion window in response to congestion, must similarly be preserved.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc2018#section-5.1"
+quote = '''
+The use of time-outs as a fall-back mechanism for detecting dropped packets is unchanged by the SACK option.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc2018#section-5.1"
+quote = '''
+Because the data receiver is allowed to discard SACKed data, when a retransmit timeout occurs the data sender MUST ignore prior SACK information in determining which data to retransmit.
+'''
+
+[[spec]]
 target = "https://www.rfc-editor.org/rfc/rfc2018#section-8"
-reason = "ntcp reneges as Linux does (the section 8 MAY and the rule for old data are cited at RxQueue::prune_ofo): past the receive memory limit, after collapse, out-of-order data is pruned from the top (tcp_prune_ofo_queue) and the SACK state is reset (tcp_sack_reset). A newest segment that the receive memory rules refuse (PROTO_MEM, TCPOFODrop) is not reported: Linux's tcp_data_queue_ofo drops it without scheduling an ACK, and ntcp follows Linux rather than send a block for data it does not hold. A newest segment that is taken is reported first, as section 4 requires. Overflow SACK omission remains a section-4 TODO, not excused here."
+quote = '''
+The data receiver MAY elect not to keep data which it has reported in a SACK option.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc2018#section-8"
 quote = '''
 * The first SACK block MUST reflect the newest segment.
 '''
 
-[[exception]]
+[[spec]]
 target = "https://www.rfc-editor.org/rfc/rfc2018#section-8"
-reason = "ntcp reneges as Linux does (the section 8 MAY and the rule for old data are cited at RxQueue::prune_ofo): past the receive memory limit, after collapse, out-of-order data is pruned from the top (tcp_prune_ofo_queue) and the SACK state is reset (tcp_sack_reset). A newest segment that the receive memory rules refuse (PROTO_MEM, TCPOFODrop) is not reported: Linux's tcp_data_queue_ofo drops it without scheduling an ACK, and ntcp follows Linux rather than send a block for data it does not hold. A newest segment that is taken is reported first, as section 4 requires. Overflow SACK omission remains a section-4 TODO, not excused here."
 quote = '''
-Even if the newest segment is going to be discarded and the receiver has
-already discarded adjacent segments, the first SACK block MUST report, at a
-minimum, the left and right edges of the newest segment.
+Even if the newest segment is going to be discarded and the receiver has already discarded adjacent segments, the first SACK block MUST report, at a minimum, the left and right edges of the newest segment.
 '''
 
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc2018#section-8"
+quote = '''
+* Except for the newest segment, all SACK blocks MUST NOT report any old data which is no longer actually held by the receiver.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc2018#section-8"
+quote = '''
+Since the data receiver may later discard data reported in a SACK option, the sender MUST NOT discard data before it is acknowledged by the Acknowledgment Number field in the TCP header.
+'''

@@ -233,6 +233,12 @@ def source_annotations(text):
     return rows
 
 
+def ledger_section(name):
+    if name.startswith("name-"):
+        return name
+    return ("section-" if name[0].isdigit() else "appendix-") + name
+
+
 def validate_inventories(root, scopes, texts, metadata=None):
     entries = []
     source_cache = {}
@@ -285,7 +291,7 @@ def validate_inventories(root, scopes, texts, metadata=None):
         for row in rows:
             quote = norm(row["quote"])
             require(quote and quote in official, f"{row['id']}: invalid official quotation")
-            section = ("section-" if row["section"][0].isdigit() else "appendix-") + row["section"]
+            section = ledger_section(row["section"])
             require(quote in sections.get(section, ""), f"{row['id']}: paragraph/section mismatch")
             require(row["status"] in ("context", "covered", "TODO", "exception") and row["reason"].strip(),
                     f"{row['id']}: invalid disposition/reason")
@@ -334,7 +340,7 @@ def validate_full_document(n, sections, rows):
             continue
         covered = bytearray(len(text))
         for row in rows:
-            if section != ("section-" if row["section"][0].isdigit() else "appendix-") + row["section"]:
+            if section != ledger_section(row["section"]):
                 continue
             quote = norm(row["quote"])
             for match in re.finditer(re.escape(quote), text):

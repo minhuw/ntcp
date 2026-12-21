@@ -1,11 +1,9 @@
-# Agent audit: exact RFC wording, whitespace reflow only. RFC 6675 algorithm
-# evidence applies to negotiated non-RACK/non-PRR SACK; RACK is audited separately.
+# Full operative RFC 6675 inventory; exact 1:1 mirror of non-context rows in duvet/rfc6675-inventory.json.
 
 [[spec]]
 target = "https://www.rfc-editor.org/rfc/rfc6675#section-2"
 quote = '''
-"HighACK" is the sequence number of the highest byte of data that has been
-cumulatively ACKed at a given point.
+"HighACK" is the sequence number of the highest byte of data that has been cumulatively ACKed at a given point.
 '''
 
 [[spec]]
@@ -17,47 +15,31 @@ quote = '''
 [[spec]]
 target = "https://www.rfc-editor.org/rfc/rfc6675#section-2"
 quote = '''
-"HighRxt" is the highest sequence number which has been retransmitted during
-the current loss recovery phase.
+"HighRxt" is the highest sequence number which has been retransmitted during the current loss recovery phase.
 '''
 
 [[spec]]
 target = "https://www.rfc-editor.org/rfc/rfc6675#section-2"
 quote = '''
-"RescueRxt" is the highest sequence number which has been optimistically
-retransmitted to prevent stalling of the ACK clock when there is loss at the
-end of the window and no new data is available for transmission.
+"RescueRxt" is the highest sequence number which has been optimistically retransmitted to prevent stalling of the ACK clock when there is loss at the end of the window and no new data is available for transmission.
 '''
 
 [[spec]]
 target = "https://www.rfc-editor.org/rfc/rfc6675#section-2"
 quote = '''
-"Pipe" is a sender's estimate of the number of bytes outstanding in the
-network. This is used during recovery for limiting the sender's sending
-rate. The pipe variable allows TCP to use fundamentally different congestion
-control than the algorithm specified in [RFC5681]. The congestion control
-algorithm using the pipe estimate is often referred to as the "pipe
-algorithm".
+"Pipe" is a sender's estimate of the number of bytes outstanding in the network. This is used during recovery for limiting the sender's sending rate. The pipe variable allows TCP to use fundamentally different congestion control than the algorithm specified in [RFC5681]. The congestion control algorithm using the pipe estimate is often referred to as the "pipe algorithm".
 '''
 
 [[spec]]
 target = "https://www.rfc-editor.org/rfc/rfc6675#section-2"
 quote = '''
-"DupAcks" is the number of duplicate acknowledgments received since the last
-cumulative acknowledgment.
+"DupAcks" is the number of duplicate acknowledgments received since the last cumulative acknowledgment.
 '''
 
 [[spec]]
 target = "https://www.rfc-editor.org/rfc/rfc6675#section-2"
 quote = '''
-For the purposes of this specification, we define a "duplicate
-acknowledgment" as a segment that arrives carrying a SACK block that
-identifies previously unacknowledged and un-SACKed octets between HighACK
-and HighData. Note that an ACK which carries new SACK data is counted as a
-duplicate acknowledgment under this definition even if it carries new data,
-changes the advertised window, or moves the cumulative acknowledgment point,
-which is different from the definition of duplicate acknowledgment in
-[RFC5681].
+For the purposes of this specification, we define a "duplicate acknowledgment" as a segment that arrives carrying a SACK block that identifies previously unacknowledged and un-SACKed octets between HighACK and HighData. Note that an ACK which carries new SACK data is counted as a duplicate acknowledgment under this definition even if it carries new data, changes the advertised window, or moves the cumulative acknowledgment point, which is different from the definition of duplicate acknowledgment in [RFC5681].
 '''
 
 [[spec]]
@@ -69,43 +51,49 @@ Per [RFC5681], this threshold is defined to be 3 duplicate acknowledgments.
 [[spec]]
 target = "https://www.rfc-editor.org/rfc/rfc6675#section-3"
 quote = '''
-For a TCP sender to implement the algorithm defined in the next section, it
-must keep a data structure to store incoming selective acknowledgment
-information on a per connection basis. Such a data structure is commonly
-called the "scoreboard".
+For a TCP sender to implement the algorithm defined in the next section, it must keep a data structure to store incoming selective acknowledgment information on a per connection basis. Such a data structure is commonly called the "scoreboard".
 '''
 
 [[spec]]
 target = "https://www.rfc-editor.org/rfc/rfc6675#section-3"
 quote = '''
-The algorithms presented here allow this, but require the ability to mark
-arbitrary sequence number ranges as having been selectively acknowledged.
+The algorithms presented here allow this, but require the ability to mark arbitrary sequence number ranges as having been selectively acknowledged.
 '''
 
 [[spec]]
 target = "https://www.rfc-editor.org/rfc/rfc6675#section-4"
 quote = '''
-Given the information provided in an ACK, each octet that is cumulatively
-ACKed or SACKed should be marked accordingly in the scoreboard data
-structure, and the total number of octets SACKed should be recorded.
+For the purposes of the algorithm defined in this document, the scoreboard SHOULD implement the following functions:
 '''
 
 [[spec]]
 target = "https://www.rfc-editor.org/rfc/rfc6675#section-4"
 quote = '''
-This routine returns whether the given sequence number is considered to be
-lost. The routine returns true when either DupThresh discontiguous SACKed
-sequences have arrived above 'SeqNum' or more than (DupThresh - 1) * SMSS
-bytes with sequence numbers greater than 'SeqNum' have been SACKed.
-Otherwise, the routine returns false.
+Given the information provided in an ACK, each octet that is cumulatively ACKed or SACKed should be marked accordingly in the scoreboard data structure, and the total number of octets SACKed should be recorded.
 '''
 
 [[spec]]
 target = "https://www.rfc-editor.org/rfc/rfc6675#section-4"
 quote = '''
-After initializing pipe to zero, the following steps are taken for each
-octet 'S1' in the sequence space between HighACK and HighData that has not
-been SACKed:
+Note: SACK information is advisory and therefore SACKed data MUST NOT be removed from the TCP's retransmission buffer until the data is cumulatively acknowledged [RFC2018].
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc6675#section-4"
+quote = '''
+This routine returns whether the given sequence number is considered to be lost. The routine returns true when either DupThresh discontiguous SACKed sequences have arrived above 'SeqNum' or more than (DupThresh - 1) * SMSS bytes with sequence numbers greater than 'SeqNum' have been SACKed. Otherwise, the routine returns false.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc6675#section-4"
+quote = '''
+This routine traverses the sequence space from HighACK to HighData and MUST set the "pipe" variable to an estimate of the number of octets that are currently in transit between the TCP sender and the TCP receiver.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc6675#section-4"
+quote = '''
+After initializing pipe to zero, the following steps are taken for each octet 'S1' in the sequence space between HighACK and HighData that has not been SACKed:
 '''
 
 [[spec]]
@@ -123,8 +111,19 @@ quote = '''
 [[spec]]
 target = "https://www.rfc-editor.org/rfc/rfc6675#section-4"
 quote = '''
-Note that octets retransmitted without being considered lost are counted
-twice by the above mechanism.
+Note that octets retransmitted without being considered lost are counted twice by the above mechanism.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc6675#section-4"
+quote = '''
+NextSeg () MUST return the sequence number range of the next segment that is to be transmitted, per the following rules:
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc6675#section-4"
+quote = '''
+(1) If there exists a smallest unSACKed sequence number 'S2' that meets the following three criteria for determining loss, the sequence range of one segment of up to SMSS octets starting with S2 MUST be returned.
 '''
 
 [[spec]]
@@ -146,6 +145,60 @@ quote = '''
 '''
 
 [[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc6675#section-4"
+quote = '''
+(2) If no sequence number 'S2' per rule (1) exists but there exists available unsent data and the receiver's advertised window allows, the sequence range of one segment of up to SMSS octets of previously unsent data starting with sequence number HighData+1 MUST be returned.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc6675#section-4"
+quote = '''
+(3) If the conditions for rules (1) and (2) fail, but there exists an unSACKed sequence number 'S3' that meets the criteria for detecting loss given in steps (1.a) and (1.b) above (specifically excluding step (1.c)), then one segment of up to SMSS octets starting with S3 SHOULD be returned.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc6675#section-4"
+quote = '''
+(4) If the conditions for (1), (2), and (3) fail, but there exists outstanding unSACKed data, we provide the opportunity for a single "rescue" retransmission per entry into loss recovery.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc6675#section-4"
+quote = '''
+If HighACK is greater than RescueRxt (or RescueRxt is undefined), then one segment of up to SMSS octets that MUST include the highest outstanding unSACKed sequence number SHOULD be returned, and RescueRxt set to RecoveryPoint.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc6675#section-4"
+quote = '''
+HighRxt MUST NOT be updated.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc6675#section-4"
+quote = '''
+(5) If the conditions for each of (1), (2), (3), and (4) are not met, then NextSeg () MUST indicate failure, and no segment is returned.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc6675#section-5"
+quote = '''
+Upon the receipt of any ACK containing SACK information, the scoreboard MUST be updated via the Update () routine.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc6675#section-5"
+quote = '''
+If the incoming ACK is a cumulative acknowledgment, the TCP MUST reset DupAcks to zero.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc6675#section-5"
+quote = '''
+If the incoming ACK is a duplicate acknowledgment per the definition in Section 2 (regardless of its status as a cumulative acknowledgment), and the TCP is not currently in loss recovery, the TCP MUST increase DupAcks by one and take the following steps:
+'''
+
+[[spec]]
 target = "https://www.rfc-editor.org/rfc/rfc6675#section-5"
 quote = '''
 (1) If DupAcks >= DupThresh, go to step (4).
@@ -154,9 +207,13 @@ quote = '''
 [[spec]]
 target = "https://www.rfc-editor.org/rfc/rfc6675#section-5"
 quote = '''
-(2) If DupAcks < DupThresh but IsLost (HighACK + 1) returns true --
-indicating at least three segments have arrived above the current cumulative
-acknowledgment point, which is taken to indicate loss -- go to step (4).
+(2) If DupAcks < DupThresh but IsLost (HighACK + 1) returns true -- indicating at least three segments have arrived above the current cumulative acknowledgment point, which is taken to indicate loss -- go to step (4).
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc6675#section-5"
+quote = '''
+(3) The TCP MAY transmit previously unsent data segments as per Limited Transmit [RFC5681], except that the number of octets which may be sent is governed by pipe and cwnd as follows:
 '''
 
 [[spec]]
@@ -174,10 +231,7 @@ quote = '''
 [[spec]]
 target = "https://www.rfc-editor.org/rfc/rfc6675#section-5"
 quote = '''
-(3.3) If (cwnd - pipe) >= 1 SMSS, there exists previously unsent data, and
-the receiver's advertised window allows, transmit up to 1 SMSS of data
-starting with the octet HighData+1 and update HighData to reflect this
-transmission, then return to (3.2).
+(3.3) If (cwnd - pipe) >= 1 SMSS, there exists previously unsent data, and the receiver's advertised window allows, transmit up to 1 SMSS of data starting with the octet HighData+1 and update HighData to reflect this transmission, then return to (3.2).
 '''
 
 [[spec]]
@@ -189,80 +243,103 @@ quote = '''
 [[spec]]
 target = "https://www.rfc-editor.org/rfc/rfc6675#section-5"
 quote = '''
-(4.1) RecoveryPoint = HighData When the TCP sender receives a cumulative ACK
-for this data octet, the loss recovery phase is terminated.
+(4.1) RecoveryPoint = HighData When the TCP sender receives a cumulative ACK for this data octet, the loss recovery phase is terminated.
 '''
 
 [[spec]]
 target = "https://www.rfc-editor.org/rfc/rfc6675#section-5"
 quote = '''
-(4.2) ssthresh = cwnd = (FlightSize / 2) The congestion window (cwnd) and
-slow start threshold (ssthresh) are reduced to half of FlightSize per
-[RFC5681]. Additionally, note that [RFC5681] requires that any segments sent
-as part of the Limited Transmit mechanism not be counted in FlightSize for
-the purpose of the above equation.
+(4.2) ssthresh = cwnd = (FlightSize / 2) The congestion window (cwnd) and slow start threshold (ssthresh) are reduced to half of FlightSize per [RFC5681]. Additionally, note that [RFC5681] requires that any segments sent as part of the Limited Transmit mechanism not be counted in FlightSize for the purpose of the above equation.
 '''
 
 [[spec]]
 target = "https://www.rfc-editor.org/rfc/rfc6675#section-5"
 quote = '''
-(4.3) Retransmit the first data segment presumed dropped -- the segment
-starting with sequence number HighACK + 1. To prevent repeated
-retransmission of the same data or a premature rescue retransmission, set
-both HighRxt and RescueRxt to the highest sequence number in the
-retransmitted segment.
+(4.3) Retransmit the first data segment presumed dropped -- the segment starting with sequence number HighACK + 1. To prevent repeated retransmission of the same data or a premature rescue retransmission, set both HighRxt and RescueRxt to the highest sequence number in the retransmitted segment.
 '''
 
 [[spec]]
 target = "https://www.rfc-editor.org/rfc/rfc6675#section-5"
 quote = '''
-(4.4) Run SetPipe () Set a "pipe" variable to the number of outstanding
-octets currently "in the pipe"; this is the data which has been sent by the
-TCP sender but for which no cumulative or selective acknowledgment has been
-received and the data has not been determined to have been dropped in the
-network. It is assumed that the data is still traversing the network path.
+(4.4) Run SetPipe () Set a "pipe" variable to the number of outstanding octets currently "in the pipe"; this is the data which has been sent by the TCP sender but for which no cumulative or selective acknowledgment has been received and the data has not been determined to have been dropped in the network. It is assumed that the data is still traversing the network path.
 '''
 
 [[spec]]
 target = "https://www.rfc-editor.org/rfc/rfc6675#section-5"
 quote = '''
-(4.5) In order to take advantage of potential additional available cwnd,
-proceed to step (C) below.
+(4.5) In order to take advantage of potential additional available cwnd, proceed to step (C) below.
 '''
 
 [[spec]]
 target = "https://www.rfc-editor.org/rfc/rfc6675#section-5"
 quote = '''
-(B.1) Use Update () to record the new SACK information conveyed by the
-incoming ACK.
+Once a TCP is in the loss recovery phase, the following procedure MUST be used for each arriving ACK:
 '''
 
 [[spec]]
 target = "https://www.rfc-editor.org/rfc/rfc6675#section-5"
 quote = '''
-(B.2) Use SetPipe () to re-calculate the number of octets still in the
-network.
+(A) An incoming cumulative ACK for a sequence number greater than RecoveryPoint signals the end of loss recovery, and the loss recovery phase MUST be terminated.
 '''
 
 [[spec]]
 target = "https://www.rfc-editor.org/rfc/rfc6675#section-5"
 quote = '''
-If NextSeg () returns failure (no data to send), return without sending
-anything (i.e., terminate steps C.1 -- C.5).
+Any information contained in the scoreboard for sequence numbers greater than the new value of HighACK SHOULD NOT be cleared when leaving the loss recovery phase.
 '''
 
 [[spec]]
 target = "https://www.rfc-editor.org/rfc/rfc6675#section-5"
 quote = '''
-(C.3) If any of the data octets sent in (C.1) are above HighData, HighData
-must be updated to reflect the transmission of previously unsent data.
+(B) Upon receipt of an ACK that does not cover RecoveryPoint, the following actions MUST be taken:
 '''
 
 [[spec]]
 target = "https://www.rfc-editor.org/rfc/rfc6675#section-5"
 quote = '''
-(C.4) The estimate of the amount of data outstanding in the network must be
-updated by incrementing pipe by the number of octets transmitted in (C.1).
+(B.1) Use Update () to record the new SACK information conveyed by the incoming ACK.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc6675#section-5"
+quote = '''
+(B.2) Use SetPipe () to re-calculate the number of octets still in the network.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc6675#section-5"
+quote = '''
+(C) If cwnd - pipe >= 1 SMSS, the sender SHOULD transmit one or more segments as follows:
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc6675#section-5"
+quote = '''
+(C.1) The scoreboard MUST be queried via NextSeg () for the sequence number range of the next segment to transmit (if any), and the given segment sent.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc6675#section-5"
+quote = '''
+If NextSeg () returns failure (no data to send), return without sending anything (i.e., terminate steps C.1 -- C.5).
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc6675#section-5"
+quote = '''
+(C.2) If any of the data octets sent in (C.1) are below HighData, HighRxt MUST be set to the highest sequence number of the retransmitted segment unless NextSeg () rule (4) was invoked for this retransmission.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc6675#section-5"
+quote = '''
+(C.3) If any of the data octets sent in (C.1) are above HighData, HighData must be updated to reflect the transmission of previously unsent data.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc6675#section-5"
+quote = '''
+(C.4) The estimate of the amount of data outstanding in the network must be updated by incrementing pipe by the number of octets transmitted in (C.1).
 '''
 
 [[spec]]
@@ -274,8 +351,59 @@ quote = '''
 [[spec]]
 target = "https://www.rfc-editor.org/rfc/rfc6675#section-5.1"
 quote = '''
-The exact algorithm for this selection is not specified in this document
-(specifically NextSeg () is inappropriate during loss recovery after an
-RTO).
+As a result, [RFC2018] suggests that a TCP sender SHOULD expunge the SACK information gathered from a receiver upon a retransmission timeout (RTO) "since the timeout might indicate that the data receiver has reneged." Additionally, a TCP sender MUST "ignore prior SACK information in determining which data to retransmit." However, since the publication of [RFC2018], this has come to be viewed by some as too strong.
 '''
 
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc6675#section-5.1"
+quote = '''
+Further, a SACK TCP sender SHOULD utilize all SACK information made available during the loss recovery following an RTO.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc6675#section-5.1"
+quote = '''
+If an RTO occurs during loss recovery as specified in this document, RecoveryPoint MUST be set to HighData.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc6675#section-5.1"
+quote = '''
+Further, the new value of RecoveryPoint MUST be preserved and the loss recovery algorithm outlined in this document MUST be terminated.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc6675#section-5.1"
+quote = '''
+In addition, a new recovery phase (as described in Section 5) MUST NOT be initiated until HighACK is greater than or equal to the new value of RecoveryPoint.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc6675#section-5.1"
+quote = '''
+As described in Sections 4 and 5, Update () SHOULD continue to be used appropriately upon receipt of ACKs.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc6675#section-5.1"
+quote = '''
+In this case, a TCP sender SHOULD use this SACK information when determining what data should be sent in each segment following an RTO.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc6675#section-5.1"
+quote = '''
+The exact algorithm for this selection is not specified in this document (specifically NextSeg () is inappropriate during loss recovery after an RTO).
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc6675#section-6"
+quote = '''
+Therefore, we give implementers the latitude to use the standard [RFC6298]-style RTO management or, optionally, a more careful variant that re-arms the RTO timer on each retransmission that is sent during recovery MAY be used.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc6675#section-9"
+quote = '''
+Rule (3) of NextSeg() has been changed from MAY to SHOULD, to appropriately reflect the opinion of the authors and working group that it should be left in, rather than out, if an implementor does not have a compelling reason to do otherwise.
+'''

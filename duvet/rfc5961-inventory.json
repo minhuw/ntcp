@@ -1,0 +1,734 @@
+{
+  "rfc": 5961,
+  "document_status": "Standards Track",
+  "scope": "Full operative document: blind in-window RST exact-match/challenge-ACK mitigation, synchronized SYN challenge-ACK and peer restart recovery, blind data/FIN ACK-bound mitigation with MAX.SND.WND tracking, and tunable per-connection challenge-ACK throttling (Sections 1-13); superseded RFC 793 quotes, declined optional hardcoded-window/hostile-network heuristics, external security caveats, and terminology/rationale clauses are recorded as explicit exceptions",
+  "scope_kind": "full-operative",
+  "text_sha256": "bba04c91e91f6aa7bd49b491f127bfb3c1280dd22b52f15299d8123f62aab502",
+  "paragraphs": [
+    {
+      "id": "5961-1-context-1",
+      "section": "1",
+      "quote": "TCP [RFC0793] is widely deployed and the most common reliable end-to-end transport protocol used for data communication in today's Internet. Yet, when it was standardized over 20 years ago, the Internet was a different place, lacking many of the threats that are now common. The off-path TCP spoofing attacks, which are seen in the Internet today, fall into this category. In a TCP spoofing attack, an off-path attacker crafts TCP packets by forging the IP source and destination addresses as well as the source and destination ports (referred to as a 4-tuple value in this document). The targeted TCP endpoint will then associate such a packet with an existing TCP connection. It needs to be noted that, guessing this 4-tuple value is not always easy for an attacker. But there are some applications (e.g., BGP [RFC4271]) that have a tendency to use the same set(s) of ports on either endpoint, making the odds of correctly guessing the 4-tuple value much easier. When an attacker is successful in guessing the 4-tuple value, one of three types of injection attacks may be waged against a long-lived connection. RST - Where an attacker injects a RST segment hoping to cause the connection to be torn down. \"RST segment\" here refers to a TCP segment with the RST bit set. SYN - Where an attacker injects a SYN hoping to cause the receiver to believe the peer has restarted and therefore tear down the connection state. \"SYN segment\" here refers to a TCP segment with SYN bit set. DATA - Where an attacker tries to inject a DATA segment to corrupt the contents of the transmission. \"DATA segment\" here refers to any TCP segment containing data.",
+      "status": "context",
+      "reason": "Introduction, historical threat context for off-path TCP spoofing on long-lived connections (e.g., BGP), and overview definitions of RST, SYN, and DATA injection attacks; no operative protocol rules."
+    },
+    {
+      "id": "5961-1.1-context-1",
+      "section": "1.1",
+      "quote": "This document talks about some known in-window attacks and suitable defenses against these.",
+      "status": "context",
+      "reason": "Introductory sentence framing the Applicability Statement; operative selection clauses follow."
+    },
+    {
+      "id": "5961-1.1-mitigations-should-vulnerable-devices",
+      "section": "1.1",
+      "quote": "The mitigations suggested in this document SHOULD be implemented in devices that regularly need to maintain TCP connections of the kind most vulnerable to the attacks described in this document.",
+      "status": "covered",
+      "reason": "ntcp selects all three RFC 5961 blind-attack mitigations (RST exact-next/challenge, synchronized SYN challenge, and bounded ACK validation) plus challenge-ACK throttling for ordinary TCP operation; RST, SYN, SYN-SENT, and ACK state/boundary matrices verify all selected defenses.",
+      "target": "https://www.rfc-editor.org/rfc/rfc5961#section-1.1",
+      "evidence": [
+        "crates/stacks/ntcp/src/connection.rs::seq == next || seq.in_window(next, window) == Some(true)",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn rfc5961_reset_and_syn_state_matrix_drops_text_urgent_fin_and_ack()"
+      ]
+    },
+    {
+      "id": "5961-1.1-context-2",
+      "section": "1.1",
+      "quote": "Examples of such TCP connections are the ones that tend to be long-lived and where the connection endpoints can be determined, in cases where no auxiliary anti-spoofing protection mechanisms like TCP MD5 [RFC2385] can be deployed.",
+      "status": "context",
+      "reason": "Illustrative examples of vulnerable connections (long-lived, predictable endpoints, without TCP MD5); no standalone protocol requirement."
+    },
+    {
+      "id": "5961-1.1-mitigations-may-other-cases",
+      "section": "1.1",
+      "quote": "These mitigations MAY be implemented in other cases.",
+      "status": "covered",
+      "reason": "ntcp enables the RFC 5961 RST, SYN, and ACK-bound mitigations unconditionally across ordinary connections regardless of connection lifetime or auxiliary protections, verified by the RST/SYN and ACK-bound assertion matrices.",
+      "target": "https://www.rfc-editor.org/rfc/rfc5961#section-1.1",
+      "evidence": [
+        "crates/stacks/ntcp/src/connection.rs::let oldest_ack = if self.handshake_pending() {",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn rfc5961_ack_bounds_are_inclusive_and_reject_all_incoming_side_effects()"
+      ]
+    },
+    {
+      "id": "5961-1.2-context-1",
+      "section": "1.2",
+      "quote": "Focusing upon the RST attack, we examine this attack in more detail to get an overview as to how it works and how this document addresses the issue. For this attack, the goal is for the attacker to cause one of the two endpoints of the connection to incorrectly tear down the connection state, effectively aborting the connection. One of the important things to note is that for the attack to succeed the RST needs to be in the valid receive window. It also needs to be emphasized that the receive window is independent of the current congestion window of the TCP connection. The attacker would try to forge many RST segments to try to cover the space of possible windows by putting out a packet in each potential window. To do this, the attacker needs to have or guess several pieces of information namely: 1) The 4-tuple value containing the IP address and TCP port number of both ends of the connection. For one side (usually the server), guessing the port number is a trivial exercise. The client side may or may not be easy for an attacker to guess depending on a number of factors, most notably the operating system and application involved. 2) A sequence number that will be used in the RST. This sequence number will be a starting point for a series of guesses to attempt to present a RST segment to a connection endpoint that would be acceptable to it. Any random value may be used to guess the starting sequence number. 3) The window size that the two endpoints are using. This value does NOT have to be the exact window size since a smaller value used in lieu of the correct one will just cause the attacker to generate more segments before succeeding in his mischief. Most modern operating systems have a default window size that usually is applied to most connections. Some applications however may change the window size to better suit the needs of the application. So often times the attacker, with a fair degree of certainty (knowing the application that is under attack), can come up with a very close approximation as to the actual window size in use on the connection. After assembling the above set of information, the attacker begins sending spoofed TCP segments with the RST bit set and a guessed TCP sequence number. Each time a new RST segment is sent, the sequence number guess is incremented by the window size. The feasibility of this methodology (without mitigations) was first shown in [SITW]. This is because [RFC0793] specifies that any RST within the current window is acceptable. Also, [RFC4953] talks about the probability of a successful attack with varying window sizes and bandwidth. A slight enhancement to TCP's segment processing rules can be made, which makes such an attack much more difficult to accomplish. If the receiver examines the incoming RST segment and validates that the sequence number exactly matches the sequence number that is next expected, then such an attack becomes much more difficult than outlined in [SITW] (i.e., the attacker would have to generate 1/2 the entire sequence space, on average). This document will discuss the exact details of what needs to be changed within TCP's segment processing rules to mitigate all three types of attacks (RST, SYN, and DATA).",
+      "status": "context",
+      "reason": "Attack methodology walkthrough describing how an off-path attacker guesses 4-tuples, sequence numbers, and receive window sizes for blind RST attacks ([SITW], [RFC0793], [RFC4953]), and high-level roadmap pointing to Sections 3-5 for exact segment-processing rules."
+    },
+    {
+      "id": "5961-1.3-context-1",
+      "section": "1.3",
+      "quote": "Every application has control of a number of factors that drastically affect the probability of a successful spoofing attack. These factors include such things as: Window Size - Normally settable by the application but often times defaulting to 32,768 or 65,535 depending upon the operating system (see Figure 6 of [Medina05]). Server Port number - This value is normally a fixed value so that a client will know where to connect to the peer. Thus, this value normally provides no additional protection. Client Port number - This value may be a random ephemeral value, if so, this makes a spoofing attack more difficult. There are some clients, however, that for whatever reason either pick a fixed client port or have a very guessable one (due to the range of ephemeral ports available with their operating system or other application considerations) for such applications a spoofing attack becomes less difficult. For the purposes of the rest of this discussion we will assume that the attacker knows the 4-tuple values. This assumption will help us focus on the effects of the window size versus the number of TCP packets an attacker must generate. This assumption will rarely be true in the real Internet since at least the client port number will provide us with some amount of randomness (depending on the operating system). To successfully inject a spoofed packet (RST, SYN, or DATA), in the past, the entire sequence space (i.e., 2^32) was often considered available to make such an attack unlikely. [SITW] demonstrated that this assumption was incorrect and that instead of (1/2 * 2^32) packets (assuming a random distribution), (1/2 * (2^32/window)) packets are required. In other words, the mean number of tries needed to inject a RST segment is (2^31/window) rather than the 2^31 assumed before. Substituting numbers into this formula, we see that for a window size of 32,768, an average of 65,536 packets would need to be transmitted in order to \"spoof\" a TCP segment that would be acceptable to a TCP receiver. A window size of 65,535 reduces this even further to 32,768 packets. At today's access bandwidths, an attack of that size is feasible. With rises in bandwidth to both the home and office, it can only be expected that the values for default window sizes will continue to rise in order to better take advantage of the newly available bandwidth. It also needs to be noted that this attack can be performed in a distributed fashion in order potentially gain access to more bandwidth. As we can see from the above discussion this weakness lowers the bar quite considerably for likely attacks. But there is one additional dependency that is the duration of the TCP connection. A TCP connection that lasts only a few brief packets, as often is the case for web traffic, would not be subject to such an attack since the connection may not be established long enough for an attacker to generate enough traffic. However, there is a set of applications, such as BGP [RFC4271], that is judged to be potentially most affected by this vulnerability. BGP relies on a persistent TCP session between BGP peers. Resetting the connection can result in term-medium unavailability due to the need to rebuild routing tables and route flapping; see [NISCC] for further details. For applications that can use the TCP MD5 option [RFC2385], such as BGP, that option makes the attacks described in this specification effectively impossible. However, some applications or implementations may find that option expensive to implement. There are alternative protections against the threats that this document addresses. For further details regarding the attacks and the existing techniques, please refer to [RFC4953]. It also needs to be emphasized that, as suggested in [TSVWG-PORT] and [RFC1948], port randomization and initial sequence number (ISN) randomization would help improve the robustness of the TCP connection against off-path attacks.",
+      "status": "context",
+      "reason": "Attack probability analysis (window size, server/client port randomness, mean tries 2^31/window, numeric examples, connection duration, BGP impact, and references to TCP MD5, RFC 4953, port randomization, and ISN randomization); no operative RFC 5961 protocol rules."
+    },
+    {
+      "id": "5961-2-bcp14-keywords",
+      "section": "2",
+      "quote": "The key words \"MUST\", \"MUST NOT\", \"REQUIRED\", \"SHALL\", \"SHALL NOT\", \"SHOULD\", \"SHOULD NOT\", \"RECOMMENDED\", \"MAY\", and \"OPTIONAL\" in this document are to be interpreted as described in [RFC2119].",
+      "status": "exception",
+      "reason": "Keyword definition is omitted by automatic extraction; it governs requirement interpretation, not runtime behavior. No implementation/test claim.",
+      "target": "https://www.rfc-editor.org/rfc/rfc5961#section-2"
+    },
+    {
+      "id": "5961-2-rfc793-terminology",
+      "section": "2",
+      "quote": "TCP terminology should be interpreted as described in [RFC0793].",
+      "status": "exception",
+      "reason": "Terminology convention, not runtime behavior; operative TCP state/sequence conditions are separately audited.",
+      "target": "https://www.rfc-editor.org/rfc/rfc5961#section-2"
+    },
+    {
+      "id": "5961-3.1-context-1",
+      "section": "3.1",
+      "quote": "As described in the introduction, it is possible for an attacker to generate a RST segment that would be acceptable to a TCP receiver by guessing in-window sequence numbers. In particular [RFC0793], page 37, states the following: In all states except SYN-SENT, all reset (RST) segments are validated by checking their SEQ-fields [sequence numbers]. A reset is valid if its sequence number is in the window. In the SYN-SENT state (a RST received in response to an initial SYN), the RST is acceptable if the ACK field acknowledges the SYN.",
+      "status": "context",
+      "reason": "Description of the blind RST attack quoting the prior RFC 793 p. 37 rule that Section 3.2 explicitly replaces."
+    },
+    {
+      "id": "5961-3.2-context-1",
+      "section": "3.2",
+      "quote": "[RFC0793] currently requires handling of a segment with the RST bit when in a synchronized state to be processed as follows:",
+      "status": "context",
+      "reason": "Lead-in introducing the quoted historical RFC 793 RST steps immediately below."
+    },
+    {
+      "id": "5961-3.2-hist-rst-outside-window",
+      "section": "3.2",
+      "quote": "1) If the RST bit is set and the sequence number is outside the current receive window (SEG.SEQ <= RCV.NXT || SEG.SEQ > RCV.NXT+ RCV.WND), silently drop the segment.",
+      "status": "exception",
+      "reason": "Historical description, replaced immediately by RFC5961 mitigation steps. Verified erratum 4845 corrects inequalities to SEG.SEQ < RCV.NXT || SEG.SEQ >= RCV.NXT+RCV.WND; retain original exact quote for traceability, not implementation claim.",
+      "target": "https://www.rfc-editor.org/rfc/rfc5961#section-3.2"
+    },
+    {
+      "id": "5961-3.2-hist-rst-in-window-reset",
+      "section": "3.2",
+      "quote": "2) If the RST bit is set and the sequence number is acceptable, i.e., (RCV.NXT <= SEG.SEQ < RCV.NXT+RCV.WND), then reset the connection.",
+      "status": "exception",
+      "reason": "Quoted prior behavior is replaced by exact-next reset/challenge rules; implementing this historical rule would contradict the selected mitigation.",
+      "target": "https://www.rfc-editor.org/rfc/rfc5961#section-3.2"
+    },
+    {
+      "id": "5961-3.2-rst-replacement-should",
+      "section": "3.2",
+      "quote": "Instead, implementations SHOULD implement the following steps in place of those specified in [RFC0793] (as listed above).",
+      "status": "covered",
+      "reason": "Connection::input_slow replaces RFC 793 in-window RST reset with the three-way RFC 5961 RST disposition (outside-window silent drop, exact RCV.NXT reset, in-window non-exact challenge ACK + drop); rfc5961_reset_and_syn_state_matrix_drops_text_urgent_fin_and_ack verifies all branches across states and sequence wrap.",
+      "target": "https://www.rfc-editor.org/rfc/rfc5961#section-3.2",
+      "evidence": [
+        "crates/stacks/ntcp/src/connection.rs::seq == next || seq.in_window(next, window) == Some(true)",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn rfc5961_reset_and_syn_state_matrix_drops_text_urgent_fin_and_ack()"
+      ]
+    },
+    {
+      "id": "5961-3.2-rst-outside-window-drop",
+      "section": "3.2",
+      "quote": "1) If the RST bit is set and the sequence number is outside the current receive window, silently drop the segment.",
+      "status": "covered",
+      "reason": "Connection::input_slow evaluates RST acceptability via seq == next || seq.in_window(next, window) == Some(true) and silently drops unacceptable RSTs with DropReason::TcpReset without scheduling an ACK or mutating connection state; rfc5961_reset_and_syn_state_matrix_drops_text_urgent_fin_and_ack verifies left-of-window (RCV.NXT-1) and right-edge (RCV.NXT+RCV.WND) silence across all states.",
+      "target": "https://www.rfc-editor.org/rfc/rfc5961#section-3.2",
+      "evidence": [
+        "crates/stacks/ntcp/src/connection.rs::seq == next || seq.in_window(next, window) == Some(true)",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn rfc5961_reset_and_syn_state_matrix_drops_text_urgent_fin_and_ack()"
+      ]
+    },
+    {
+      "id": "5961-3.2-rst-exact-match-reset",
+      "section": "3.2",
+      "quote": "2) If the RST bit is set and the sequence number exactly matches the next expected sequence number (RCV.NXT), then TCP MUST reset the connection.",
+      "status": "covered",
+      "reason": "Connection::input_slow resets the connection with CloseReason::Reset when h.flags & RST != 0 and seq == next (and time_wait::Record::input returns Input::Reset on exact rcv_nxt); rfc5961_reset_and_syn_state_matrix_drops_text_urgent_fin_and_ack asserts State::Closed, CloseReason::Reset, and cleared deadlines across all 8 non-SYN-SENT states.",
+      "target": "https://www.rfc-editor.org/rfc/rfc5961#section-3.2",
+      "evidence": [
+        "crates/stacks/ntcp/src/connection.rs::seq == next || seq.in_window(next, window) == Some(true)",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn rfc5961_reset_and_syn_state_matrix_drops_text_urgent_fin_and_ack()"
+      ]
+    },
+    {
+      "id": "5961-3.2-rst-in-window-challenge-ack",
+      "section": "3.2",
+      "quote": "3) If the RST bit is set and the sequence number does not exactly match the next expected sequence value, yet is within the current receive window (RCV.NXT < SEG.SEQ < RCV.NXT+RCV.WND), TCP MUST send an acknowledgment (challenge ACK):",
+      "status": "covered",
+      "reason": "Connection::input_slow schedules a rate-limited challenge ACK when RST is in-window and seq != next across SYN-RECEIVED, ESTABLISHED, FIN-WAIT-1, FIN-WAIT-2, CLOSE-WAIT, CLOSING, and LAST-ACK (TIME-WAIT uses Linux-compatible zero acceptability window since no peer data can follow FIN, documented in time_wait.rs); rfc5961_reset_and_syn_state_matrix_drops_text_urgent_fin_and_ack asserts exact challenge scheduling and emitted ACK fields across states.",
+      "target": "https://www.rfc-editor.org/rfc/rfc5961#section-3.2",
+      "evidence": [
+        "crates/stacks/ntcp/src/connection.rs::seq == next || seq.in_window(next, window) == Some(true)",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn rfc5961_reset_and_syn_state_matrix_drops_text_urgent_fin_and_ack()"
+      ]
+    },
+    {
+      "id": "5961-3.2-rst-challenge-ack-format",
+      "section": "3.2",
+      "quote": "<SEQ=SND.NXT><ACK=RCV.NXT><CTL=ACK>",
+      "status": "covered",
+      "reason": "Connection::transmit_selected_in emits dedicated challenge ACKs before pending sender work with SEQ=SND.NXT, ACK=RCV.NXT, flags=ACK, empty payload, urgent_pointer=0, and transactional rollback on small buffers; rfc5961_challenge_preempts_sender_work_transactionally and rfc5961_rst_challenge_preserves_pending_handshake_output verify exact wire format across RTO/TLP/persist/new-data/FIN/SYN-ACK work.",
+      "target": "https://www.rfc-editor.org/rfc/rfc5961#section-3.2",
+      "evidence": [
+        "crates/stacks/ntcp/src/connection.rs::} else if accecn_third_ack {",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn rfc5961_challenge_preempts_sender_work_transactionally()"
+      ]
+    },
+    {
+      "id": "5961-3.2-rst-drop-and-stop-processing",
+      "section": "3.2",
+      "quote": "After sending the challenge ACK, TCP MUST drop the unacceptable segment and stop processing the incoming packet further.",
+      "status": "covered",
+      "reason": "Connection::input_slow records DropReason::TcpReset and returns Ok(()) immediately after scheduling challenge_ack() for non-exact in-window RST; rfc5961_reset_and_syn_state_matrix_drops_text_urgent_fin_and_ack injects RST|ACK|URG|FIN with payload and asserts zero text, URG, FIN, window, ACK, or timer side effects.",
+      "target": "https://www.rfc-editor.org/rfc/rfc5961#section-3.2",
+      "evidence": [
+        "crates/stacks/ntcp/src/connection.rs::seq == next || seq.in_window(next, window) == Some(true)",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn rfc5961_reset_and_syn_state_matrix_drops_text_urgent_fin_and_ack()"
+      ]
+    },
+    {
+      "id": "5961-3.2-further-segments-normal",
+      "section": "3.2",
+      "quote": "Further segments destined to this connection will be processed as normal.",
+      "status": "covered",
+      "reason": "After dropping a non-exact in-window RST and emitting a challenge ACK, Connection::input_slow leaves state, receive frontier, send queue, and timers intact so subsequent legitimate segments are accepted normally; invalid_ack_reset_and_unsynchronized_text_are_not_processed injects an in-window RST at RCV.NXT+1, emits the challenge ACK, then delivers normal data 'x' and reads it before an exact RST closes the connection.",
+      "target": "https://www.rfc-editor.org/rfc/rfc5961#section-3.2",
+      "evidence": [
+        "crates/stacks/ntcp/src/connection.rs::if seq == next {",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn invalid_ack_reset_and_unsynchronized_text_are_not_processed()"
+      ]
+    },
+    {
+      "id": "5961-3.2-context-2",
+      "section": "3.2",
+      "quote": "The modified RST segment processing would thus become:",
+      "status": "context",
+      "reason": "Transitional lead-in introducing the restated RFC 793 p. 37 RST validation rules immediately below."
+    },
+    {
+      "id": "5961-3.2-all-states-except-syn-sent-rst",
+      "section": "3.2",
+      "quote": "In all states except SYN-SENT, all reset (RST) segments are validated by checking their SEQ-fields [sequence numbers]. A reset is valid if its sequence number exactly matches the next expected sequence number. If the RST arrives and its sequence number field does NOT match the next expected sequence number but is within the window, then the receiver should generate an ACK.",
+      "status": "covered",
+      "reason": "Connection::input_slow validates RST segments in all non-SYN-SENT connection states (SYN-RECEIVED passive/simultaneous, ESTABLISHED, FIN-WAIT-1/2, CLOSE-WAIT, CLOSING, LAST-ACK, and TIME-WAIT with Linux-compatible zero acceptability window) by checking SEG.SEQ against RCV.NXT and RCV.WND, resetting only on exact RCV.NXT and sending a challenge ACK on non-exact in-window sequences; verified by rfc5961_reset_and_syn_state_matrix_drops_text_urgent_fin_and_ack and rfc5961_rst_challenge_preserves_pending_handshake_output.",
+      "target": "https://www.rfc-editor.org/rfc/rfc5961#section-3.2",
+      "evidence": [
+        "crates/stacks/ntcp/src/connection.rs::if seq == next {",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn rfc5961_reset_and_syn_state_matrix_drops_text_urgent_fin_and_ack()"
+      ]
+    },
+    {
+      "id": "5961-3.2-rst-outside-window-must-discard",
+      "section": "3.2",
+      "quote": "In all other cases, where the SEQ-field does not match and is outside the window, the receiver MUST silently discard the segment.",
+      "status": "covered",
+      "reason": "Connection::input_slow silently discards any non-matching, outside-window RST segment without scheduling an ACK or mutating TCB state; rfc5961_reset_and_syn_state_matrix_drops_text_urgent_fin_and_ack asserts silence across all 8 states and wraparound boundaries.",
+      "target": "https://www.rfc-editor.org/rfc/rfc5961#section-3.2",
+      "evidence": [
+        "crates/stacks/ntcp/src/connection.rs::seq == next || seq.in_window(next, window) == Some(true)",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn rfc5961_reset_and_syn_state_matrix_drops_text_urgent_fin_and_ack()"
+      ]
+    },
+    {
+      "id": "5961-3.2-syn-sent-rst-acceptable",
+      "section": "3.2",
+      "quote": "In the SYN-SENT state (a RST received in response to an initial SYN), the RST is acceptable if the ACK field acknowledges the SYN.",
+      "status": "covered",
+      "reason": "In State::SynSent, Connection::input_slow accepts a RST iff ACK is set and ISS < SEG.ACK <= SND.NXT (valid_ack), terminating with CloseReason::Reset regardless of SEG.SEQ; syn_sent_resets_require_ack_and_abort_outputs_once verifies acceptance at ISS+1 across arbitrary SEG.SEQ and u32::MAX wraparound.",
+      "target": "https://www.rfc-editor.org/rfc/rfc5961#section-3.2",
+      "evidence": [
+        "crates/stacks/ntcp/src/connection.rs::if valid_ack {",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn syn_sent_resets_require_ack_and_abort_outputs_once()"
+      ]
+    },
+    {
+      "id": "5961-3.2-syn-sent-rst-other-discard",
+      "section": "3.2",
+      "quote": "In all other cases the receiver MUST silently discard the segment.",
+      "status": "covered",
+      "reason": "In State::SynSent, Connection::input_slow silently discards RST segments lacking ACK or carrying SEG.ACK <= ISS or SEG.ACK > SND.NXT without emitting a reply or leaving SYN-SENT; syn_sent_resets_require_ack_and_abort_outputs_once verifies missing ACK, SEG.ACK==ISS, and SEG.ACK==ISS+2 across arbitrary SEQ and wrap.",
+      "target": "https://www.rfc-editor.org/rfc/rfc5961#section-3.2",
+      "evidence": [
+        "crates/stacks/ntcp/src/connection.rs::let valid_ack =",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn syn_sent_resets_require_ack_and_abort_outputs_once()"
+      ]
+    },
+    {
+      "id": "5961-3.2-context-3",
+      "section": "3.2",
+      "quote": "With the above slight change to the TCP state machine, it becomes much harder for an attacker to generate an acceptable reset segment.",
+      "status": "context",
+      "reason": "Explanatory security-benefit summary; no additional protocol rule."
+    },
+    {
+      "id": "5961-3.2-out-of-order-rst-second-rst",
+      "section": "3.2",
+      "quote": "In cases where the remote peer did generate a RST, but it fails to meet the above criteria (the RST sequence number was within the window but NOT the exact expected sequence number), when the challenge ACK is sent back, it will no longer have the transmission control block (TCB) related to this connection and hence as per [RFC0793], the remote peer will send a second RST back. The sequence number of the second RST is derived from the acknowledgment number of the incoming ACK. This second RST, if it reaches the sender, will cause the connection to be aborted since the sequence number would now be an exact match. A valid RST received out of order would still generate a challenge ACK in response. If this RST happens to be a genuine one, the other end would send an RST with an exact sequence number match that would cause the connection to be dropped.",
+      "status": "covered",
+      "reason": "Connection::input_slow challenges an out-of-order in-window RST with a challenge ACK while keeping the connection open, Endpoint::reset_for emits a second RST with SEQ=SEG.ACK when no matching TCB exists, and Connection::input_slow aborts on the exact-match second RST; rfc5961_out_of_order_rst_triggers_challenge_ack_and_second_rst_abort verifies this full two-endpoint sequence across closed/no-listener and active-listener paths with and without Timestamps.",
+      "evidence": [
+        "crates/stacks/ntcp/src/endpoint.rs::fn reset_for(",
+        "crates/stacks/ntcp/src/endpoint_tests.rs::fn rfc5961_out_of_order_rst_triggers_challenge_ack_and_second_rst_abort()"
+      ],
+      "target": "https://www.rfc-editor.org/rfc/rfc5961#section-3.2"
+    },
+    {
+      "id": "5961-3.2-context-4",
+      "section": "3.2",
+      "quote": "Note that the above mitigation may cause a non-amplification ACK exchange. This concern is discussed in Section 10.",
+      "status": "context",
+      "reason": "Cross-reference to Section 10 security considerations."
+    },
+    {
+      "id": "5961-4.1-context-1",
+      "section": "4.1",
+      "quote": "The analysis of the reset attack using the RST bit highlights another possible avenue for a blind attacker using a similar set of sequence number guessing. Instead of using the RST bit, an attacker can use the SYN bit with the exact same semantics to tear down a connection.",
+      "status": "context",
+      "reason": "Attack description explaining how an off-path attacker can use guessed in-window SYN segments to tear down a connection."
+    },
+    {
+      "id": "5961-4.2-context-1",
+      "section": "4.2",
+      "quote": "[RFC0793] currently requires handling of a segment with the SYN bit set in the synchronized state to be as follows:",
+      "status": "context",
+      "reason": "Lead-in introducing the quoted historical RFC 793 synchronized-SYN steps immediately below."
+    },
+    {
+      "id": "5961-4.2-hist-syn-outside-window",
+      "section": "4.2",
+      "quote": "1) If the SYN bit is set and the sequence number is outside the expected window, send an ACK back to the sender.",
+      "status": "exception",
+      "reason": "Historical RFC 793 description, immediately superseded by the RFC 5961 Section 4.2 replacement rule below which sends a challenge ACK irrespective of sequence number; retained for traceability alongside 5961-A014, not an independent implementation claim.",
+      "target": "https://www.rfc-editor.org/rfc/rfc5961#section-4.2"
+    },
+    {
+      "id": "5961-4.2-hist-syn-in-window-rst",
+      "section": "4.2",
+      "quote": "2) If the SYN bit is set and the sequence number is acceptable, i.e., (RCV.NXT <= SEG.SEQ < RCV.NXT+RCV.WND), then send a RST segment to the sender.",
+      "status": "exception",
+      "reason": "Prior synchronized SYN reset rule is replaced by challenge ACK/drop; not a current implementation obligation.",
+      "target": "https://www.rfc-editor.org/rfc/rfc5961#section-4.2"
+    },
+    {
+      "id": "5961-4.2-syn-replacement-should",
+      "section": "4.2",
+      "quote": "Instead, the handling of the SYN in the synchronized state SHOULD be performed as follows:",
+      "status": "covered",
+      "reason": "Connection::input_slow replaces RFC 793 synchronized-SYN reset with RFC 5961 challenge-ACK and drop across all synchronized states (and time_wait::Record mirrors this for released TIME-WAIT entries); rfc5961_reset_and_syn_state_matrix_drops_text_urgent_fin_and_ack and rfc5961_rst_challenge_preserves_pending_handshake_output verify behavior across states, offsets, and timestamp presence.",
+      "target": "https://www.rfc-editor.org/rfc/rfc5961#section-4.2",
+      "evidence": [
+        "crates/stacks/ntcp/src/connection.rs::if h.flags & (SYN | RST) == SYN && !self.handshake_pending() {",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn rfc5961_reset_and_syn_state_matrix_drops_text_urgent_fin_and_ack()"
+      ]
+    },
+    {
+      "id": "5961-4.2-syn-challenge-ack-must",
+      "section": "4.2",
+      "quote": "1) If the SYN bit is set, irrespective of the sequence number, TCP MUST send an ACK (also referred to as challenge ACK) to the remote peer:",
+      "status": "covered",
+      "reason": "Connection::input_slow and time_wait::Record::input schedule a rate-limited challenge ACK for any synchronized non-RST SYN irrespective of sequence number and across fresh, stale, or missing Timestamps (preserving RFC 9768 \u00a73.2.2.1 pure-ACK re-feedback on genuine retransmitted AccECN SYN-ACK); rfc5961_reset_and_syn_state_matrix_drops_text_urgent_fin_and_ack and rfc5961_rst_challenge_preserves_pending_handshake_output assert challenge ACK emission across in-window and out-of-window offsets.",
+      "target": "https://www.rfc-editor.org/rfc/rfc5961#section-4.2",
+      "evidence": [
+        "crates/stacks/ntcp/src/connection.rs::if h.flags & (SYN | RST) == SYN && !self.handshake_pending() {",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn rfc5961_reset_and_syn_state_matrix_drops_text_urgent_fin_and_ack()"
+      ]
+    },
+    {
+      "id": "5961-4.2-syn-challenge-ack-format",
+      "section": "4.2",
+      "quote": "<SEQ=SND.NXT><ACK=RCV.NXT><CTL=ACK>",
+      "status": "covered",
+      "reason": "Connection::transmit_selected_in emits synchronized-SYN challenge ACKs with SEQ=SND.NXT, ACK=RCV.NXT, flags=ACK, empty payload, and urgent_pointer=0 ahead of pending sender work with transactional rollback; rfc5961_challenge_preempts_sender_work_transactionally verifies exact wire fields and preserved sender work.",
+      "target": "https://www.rfc-editor.org/rfc/rfc5961#section-4.2",
+      "evidence": [
+        "crates/stacks/ntcp/src/connection.rs::} else if accecn_third_ack {",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn rfc5961_challenge_preempts_sender_work_transactionally()"
+      ]
+    },
+    {
+      "id": "5961-4.2-syn-drop-and-stop-processing",
+      "section": "4.2",
+      "quote": "After sending the acknowledgment, TCP MUST drop the unacceptable segment and stop processing further.",
+      "status": "covered",
+      "reason": "Connection::input_slow records DropReason::TcpInvalidSyn and returns Ok(()) immediately after scheduling challenge_ack() on synchronized SYN (and time_wait::Record returns Input::Dropped(TcpInvalidSyn)); rfc5961_reset_and_syn_state_matrix_drops_text_urgent_fin_and_ack verifies appended payload, ACK, URG, and FIN are completely ignored.",
+      "target": "https://www.rfc-editor.org/rfc/rfc5961#section-4.2",
+      "evidence": [
+        "crates/stacks/ntcp/src/connection.rs::if h.flags & (SYN | RST) == SYN && !self.handshake_pending() {",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn rfc5961_reset_and_syn_state_matrix_drops_text_urgent_fin_and_ack()"
+      ]
+    },
+    {
+      "id": "5961-4.2-context-2",
+      "section": "4.2",
+      "quote": "By sending an ACK, the remote peer is challenged to confirm the loss of the previous connection and the request to start a new connection.",
+      "status": "context",
+      "reason": "Explanatory rationale for the challenge-ACK mechanism."
+    },
+    {
+      "id": "5961-4.2-restarted-peer-rst-from-ack",
+      "section": "4.2",
+      "quote": "A legitimate peer, after restart, would not have a TCB in the synchronized state. Thus, when the ACK arrives, the peer should send a RST segment back with the sequence number derived from the ACK field that caused the RST.",
+      "status": "covered",
+      "reason": "An unsynchronized restarted peer emits <SEQ=SEG.ACK><CTL=RST> via Connection::input_slow (in SYN-SENT for invalid ACK) and Endpoint::reset_for (when no TCB exists); dsack_rfc5961_restart_and_challenge_budget proves the end-to-end restarted SYN-SENT peer receiving the challenge ACK and emitting an exact ACK-derived RST.",
+      "target": "https://www.rfc-editor.org/rfc/rfc5961#section-4.2",
+      "evidence": [
+        "crates/stacks/ntcp/src/endpoint.rs::fn reset_for(",
+        "crates/stacks/ntcp/src/endpoint_tests.rs::let ((_, mut b, l, _, old), (local, remote)) = (est(), addresses());"
+      ]
+    },
+    {
+      "id": "5961-4.2-context-3",
+      "section": "4.2",
+      "quote": "This RST will confirm that the remote peer has indeed closed the previous connection.",
+      "status": "context",
+      "reason": "Explanatory transition introducing the local termination MUST immediately below."
+    },
+    {
+      "id": "5961-4.2-valid-rst-terminates-connection",
+      "section": "4.2",
+      "quote": "Upon receipt of a valid RST, the local TCP endpoint MUST terminate its connection.",
+      "status": "covered",
+      "reason": "Connection::input_slow terminates the connection (State::Closed, CloseReason::Reset) upon receiving a RST with SEG.SEQ == RCV.NXT; rfc5961_reset_and_syn_state_matrix_drops_text_urgent_fin_and_ack and dsack_rfc5961_restart_and_challenge_budget verify exact-match RST termination.",
+      "target": "https://www.rfc-editor.org/rfc/rfc5961#section-4.2",
+      "evidence": [
+        "crates/stacks/ntcp/src/connection.rs::seq == next || seq.in_window(next, window) == Some(true)",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn rfc5961_reset_and_syn_state_matrix_drops_text_urgent_fin_and_ack()"
+      ]
+    },
+    {
+      "id": "5961-4.2-rely-on-syn-retransmission",
+      "section": "4.2",
+      "quote": "The local TCP endpoint should then rely on SYN retransmission from the remote end to re-establish the connection.",
+      "status": "covered",
+      "reason": "After the confirmed valid RST closes the old connection, Endpoint retains its listener so the peer's subsequent timed SYN retransmission routes through input_with_traffic_class to establish a new connection; dsack_rfc5961_restart_and_challenge_budget verifies the full restart, SYN retransmission, accept, and data transfer.",
+      "target": "https://www.rfc-editor.org/rfc/rfc5961#section-4.2",
+      "evidence": [
+        "crates/stacks/ntcp/src/endpoint.rs::pub fn input_with_traffic_class(",
+        "crates/stacks/ntcp/src/endpoint_tests.rs::let ((_, mut b, l, _, old), (local, remote)) = (est(), addresses());"
+      ]
+    },
+    {
+      "id": "5961-4.2-spoofed-syn-peer-discards-dupack",
+      "section": "4.2",
+      "quote": "A spoofed SYN, on the other hand, will then have generated an additional ACK that the peer will discard as a duplicate ACK and will not affect the established connection.",
+      "status": "covered",
+      "reason": "Connection::input_slow responds to a spoofed synchronized SYN with a challenge ACK and drops the SYN, and the legitimate established peer silently discards the resulting duplicate ACK without disturbing the connection; rfc5961_spoofed_syn_challenge_ack_discarded_as_dupack_by_peer verifies in-window and out-of-window spoofed SYNs (quiescent and with in-flight data, with and without Timestamps) followed by uninterrupted bidirectional data transfer.",
+      "evidence": [
+        "crates/stacks/ntcp/src/connection.rs::if h.flags & (SYN | RST) == SYN && !self.handshake_pending() {",
+        "crates/stacks/ntcp/src/endpoint_tests.rs::fn rfc5961_spoofed_syn_challenge_ack_discarded_as_dupack_by_peer()"
+      ],
+      "target": "https://www.rfc-editor.org/rfc/rfc5961#section-4.2"
+    },
+    {
+      "id": "5961-4.2-context-4",
+      "section": "4.2",
+      "quote": "Note that this mitigation does leave one corner case un-handled, which will prevent the reset of a connection when it should be reset (i.e., it is a non-spoofed SYN wherein a peer really did restart). This problem occurs when the restarting host chooses the exact same IP address and port number that it was using prior to its restart. By chance, the restarted host must also choose an initial sequence number of exactly (RCV.NXT - 1) of the remote peer that is still in the established state. Such a case would cause the receiver to generate a \"challenge\" ACK as described above. But since the ACK would be within the outgoing connections window, the inbound ACK would be acceptable, and the sender of the SYN will do nothing with the response ACK. This sequence will continue as the SYN sender continually times out and retransmits the SYN until such time as the connection attempt fails. This corner case is a result of the [RFC0793] specification and is not introduced by these new requirements. Note that the above mitigation may cause a non-amplification ACK exchange. This concern is discussed in Section 10.",
+      "status": "context",
+      "reason": "Discussion of an acknowledged unhandled RFC 793 restart corner case (restarted ISS == peer RCV.NXT - 1) and cross-reference to Section 10."
+    },
+    {
+      "id": "5961-5.1-context-1",
+      "section": "5.1",
+      "quote": "A third type of attack is also highlighted by both the RST and SYN attacks. It is also possible to inject data into a TCP connection by simply guessing a sequence number within the current receive window of the victim. The ACK value of any data segment is considered valid as long as it does not acknowledge data ahead of the next segment to send. In other words, an ACK value is acceptable if it is ((SND.UNA-(2^31-1)) <= SEG.ACK <= SND.NXT). The (2^31 - 1) in the above inequality takes into account the fact that comparisons on TCP sequence and acknowledgment numbers is done using the modulo 32-bit arithmetic to accommodate the number wraparound. This means that an attacker has to guess two ACK values with every guessed sequence number so that the chances of successfully injecting data into a connection are 1 in ( 1/2 (2^32 / RCV.WND) * 2). Thus, the mean number of tries needed to inject data successfully is 1/2 (2*2^32/RWND) = 2^32/RCV.WND. When an attacker successfully injects data into a connection, the data will sit in the receiver's re-assembly queue until the peer sends enough data to bridge the gap between the RCV.NXT value and the injected data. At that point, one of two things will occur: 1) A packet war will ensue with the receiver indicating that it has received data up until RCV.NXT (which includes the attacker's data) and the sender sending an ACK with an acknowledgment number less than RCV.NXT. 2) The sender will send enough data to the peer that will move RCV.NXT even further along past the injected data. Depending upon the TCP implementation in question and the TCP traffic characteristics at that time, data corruption may result. In case (a), the connection will eventually be reset by one of the sides unless the sender produces more data that will transform the ACK war into case (b). The reset will usually occur via User Time Out (UTO) (see section 4.2.3.5 of [RFC1122]). Note that the protections illustrated in this section neither cause an ACK war nor prevent one from occurring if data is actually injected into a connection. The ACK war is a product of the attack itself and cannot be prevented (other than by preventing the data from being injected).",
+      "status": "context",
+      "reason": "Attack description for blind data injection under RFC 793's half-space ACK acceptability, attack probability analysis (2^32/RCV.WND), and explanation of ACK wars and UTO behavior if data is injected."
+    },
+    {
+      "id": "5961-5.2-data-mitigation-may",
+      "section": "5.2",
+      "quote": "All TCP stacks MAY implement the following mitigation.",
+      "status": "covered",
+      "reason": "ntcp selects the RFC 5961 Section 5.2 blind data/FIN ACK-bound mitigation unconditionally; rfc5961_ack_bounds_are_inclusive_and_reject_all_incoming_side_effects verifies enforcement.",
+      "target": "https://www.rfc-editor.org/rfc/rfc5961#section-5.2",
+      "evidence": [
+        "crates/stacks/ntcp/src/connection.rs::let oldest_ack = if self.handshake_pending() {",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn rfc5961_ack_bounds_are_inclusive_and_reject_all_incoming_side_effects()"
+      ]
+    },
+    {
+      "id": "5961-5.2-additional-input-check-must",
+      "section": "5.2",
+      "quote": "TCP stacks that implement this mitigation MUST add an additional input check to any incoming segment.",
+      "status": "covered",
+      "reason": "Connection::input_slow (and the established fast path, hot fast path, batch ACK/GRO paths, and time_wait::Record::input) enforces the additional ACK-range check on incoming ACK-bearing segments prior to accepting data, window updates, timestamps, URG, or FIN; rfc5961_ack_bounds_are_inclusive_and_reject_all_incoming_side_effects verifies zero state mutation on rejected segments.",
+      "target": "https://www.rfc-editor.org/rfc/rfc5961#section-5.2",
+      "evidence": [
+        "crates/stacks/ntcp/src/connection.rs::let oldest_ack = if self.handshake_pending() {",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn rfc5961_ack_bounds_are_inclusive_and_reject_all_incoming_side_effects()"
+      ]
+    },
+    {
+      "id": "5961-5.2-ack-acceptable-range",
+      "section": "5.2",
+      "quote": "The ACK value is considered acceptable only if it is in the range of ((SND.UNA - MAX.SND.WND) <= SEG.ACK <= SND.NXT).",
+      "status": "covered",
+      "reason": "Connection::input_slow enforces oldest_ack <= SEG.ACK <= SND.NXT (where oldest_ack is SND.UNA - MAX.SND.WND after SND.UNA advances past ISS+1+MAX.SND.WND, and further tightened to ISS+1 earlier in the connection per draft-ietf-tcpm-tcp-ghost-acks; mirrored in input_authorized, fast_path.rs, batch ACK/GRO, and time_wait::Record); rfc5961_ack_bounds_are_inclusive_and_reject_all_incoming_side_effects verifies inclusive endpoints, adjacent out-of-range rejections, and u32 wraparound.",
+      "target": "https://www.rfc-editor.org/rfc/rfc5961#section-5.2",
+      "evidence": [
+        "crates/stacks/ntcp/src/connection.rs::let oldest_ack = if self.handshake_pending() {",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn rfc5961_ack_bounds_are_inclusive_and_reject_all_incoming_side_effects()"
+      ]
+    },
+    {
+      "id": "5961-5.2-invalid-ack-discard-and-ack",
+      "section": "5.2",
+      "quote": "All incoming segments whose ACK value doesn't satisfy the above condition MUST be discarded and an ACK sent back.",
+      "status": "covered",
+      "reason": "Connection::input_slow discards segments whose SEG.ACK falls outside [oldest_ack, SND.NXT] (DropReason::TcpTooOldAck / TcpAckUnsentData), emits a challenge ACK (or immediate ACK while handshake_pending, or ack_pending in time_wait::Record), and returns early with zero receive/URG/FIN/window/timer side effects; verified by rfc5961_ack_bounds_are_inclusive_and_reject_all_incoming_side_effects.",
+      "target": "https://www.rfc-editor.org/rfc/rfc5961#section-5.2",
+      "evidence": [
+        "crates/stacks/ntcp/src/connection.rs::let oldest_ack = if self.handshake_pending() {",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn rfc5961_ack_bounds_are_inclusive_and_reject_all_incoming_side_effects()"
+      ]
+    },
+    {
+      "id": "5961-5.2-context-1",
+      "section": "5.2",
+      "quote": "It needs to be noted that RFC 793 on page 72 (fifth check) says: \"If the ACK is a duplicate (SEG.ACK < SND.UNA), it can be ignored. If the ACK acknowledges something not yet sent (SEG.ACK > SND.NXT) then send an ACK, drop the segment, and return\". The \"ignored\" above implies that the processing of the incoming data segment continues, which means the ACK value is treated as acceptable. This mitigation makes the ACK check more stringent since any ACK < SND.UNA wouldn't be accepted, instead only ACKs that are in the range ((SND.UNA - MAX.SND.WND) <= SEG.ACK <= SND.NXT) get through.",
+      "status": "context",
+      "reason": "Explanatory comparison against RFC 793 p. 72 (fifth check); the operative ACK acceptability range and discard/ACK rule are dispositioned immediately above."
+    },
+    {
+      "id": "5961-5.2-max-snd-wnd-definition",
+      "section": "5.2",
+      "quote": "A new state variable MAX.SND.WND is defined as the largest window that the local sender has ever received from its peer. This window may be scaled to a value larger than 65,535 bytes ([RFC1323]).",
+      "status": "covered",
+      "reason": "Connection maintains max_snd_wnd initialized from the unscaled peer SYN window and monotonically updated via self.max_snd_wnd = self.max_snd_wnd.max(self.snd_wnd) on every accepted scaled window update (and synced across hot fast-path execution); rfc5961_max_sender_window_scaled_history verifies negotiated scale > 65535, growth, shrink/zero preservation, and resulting ACK lower bound across wrap.",
+      "target": "https://www.rfc-editor.org/rfc/rfc5961#section-5.2",
+      "evidence": [
+        "crates/stacks/ntcp/src/connection.rs::self.max_snd_wnd = self.max_snd_wnd.max(self.snd_wnd);",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn rfc5961_max_sender_window_scaled_history()"
+      ]
+    },
+    {
+      "id": "5961-5.2-context-2",
+      "section": "5.2",
+      "quote": "This small check will reduce the vulnerability to an attacker guessing a valid sequence number, since, not only one must guess the in-window sequence number, but also guess a proper ACK value within a scoped range. This mitigation reduces, but does not eliminate, the ability to generate false segments. It does however reduce the probability that invalid data will be injected.",
+      "status": "context",
+      "reason": "Security rationale explaining why scoping acceptable ACK values reduces blind data-injection probability."
+    },
+    {
+      "id": "5961-5.2-hardcoded-max-snd-wnd-option",
+      "section": "5.2",
+      "quote": "Implementations can also chose to hard code the MAX.SND.WND value to the maximum permissible window size, i.e., 65535 in the absence of window scaling. In the presence of the window scaling option, the value becomes (MAX.SND.WND << Snd.Wind.Scale).",
+      "status": "exception",
+      "reason": "Optional hardcoded-window alternative not selected: implementation uses maximum observed peer window. Scaled observed history and ACK lower bounds are asserted; this alternative is not a waiver of ACK validation.",
+      "target": "https://www.rfc-editor.org/rfc/rfc5961#section-5.2"
+    },
+    {
+      "id": "5961-5.2-spoofed-fin-robustness",
+      "section": "5.2",
+      "quote": "This mitigation also helps in improving robustness on accepting spoofed FIN segments (FIN attacks). Among other things, this mitigation requires that the attacker also needs to get the acknowledgment number to fall in the range mentioned above in order to successfully spoof a FIN segment leading to the closure of the connection. Thus, this mitigation greatly improves the robustness to spoofed FIN segments.",
+      "status": "covered",
+      "reason": "Because Connection::input_slow enforces the RFC 5961 \u00a75.2 ACK range check before FIN processing, any FIN-bearing segment with SEG.ACK outside [oldest_ack, SND.NXT] is discarded with a challenge ACK without closing the connection; rfc5961_ack_bounds_are_inclusive_and_reject_all_incoming_side_effects injects ACK|URG|FIN at old, high, old-1, and high+1 and explicitly asserts CloseWait only for in-range ACKs and Established for out-of-range ACKs.",
+      "target": "https://www.rfc-editor.org/rfc/rfc5961#section-5.2",
+      "evidence": [
+        "crates/stacks/ntcp/src/connection.rs::let oldest_ack = if self.handshake_pending() {",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn rfc5961_ack_bounds_are_inclusive_and_reject_all_incoming_side_effects()"
+      ]
+    },
+    {
+      "id": "5961-5.2-context-3",
+      "section": "5.2",
+      "quote": "Note that the above mitigation may cause a non-amplification ACK exchange. This concern is discussed in Section 10.",
+      "status": "context",
+      "reason": "Cross-reference to Section 10 security considerations."
+    },
+    {
+      "id": "5961-6-recommendation-levels-summary",
+      "section": "6",
+      "quote": "As described in the above sections, recommendation levels for RST, SYN, and DATA are tagged as SHOULD, SHOULD, and MAY, respectively.",
+      "status": "exception",
+      "reason": "Section 6 explains the SHOULD/SHOULD/MAY levels already audited in operative sections 3.2/4.2/5.2, rather than adding a wire or runtime rule. Mitigations are selected; their conditional MUSTs are not waived.",
+      "target": "https://www.rfc-editor.org/rfc/rfc5961#section-6"
+    },
+    {
+      "id": "5961-6-data-mitigation-may-rationale",
+      "section": "6",
+      "quote": "The reason that DATA mitigation is tagged as MAY, even though it increased the TCP robustness in general is because, the DATA injection is perceived to be more difficult (twice as unlikely) when compared to RST and SYN counterparts.",
+      "status": "exception",
+      "reason": "Section 6 explains the SHOULD/SHOULD/MAY levels already audited in operative sections 3.2/4.2/5.2, rather than adding a wire or runtime rule. Mitigations are selected; their conditional MUSTs are not waived.",
+      "target": "https://www.rfc-editor.org/rfc/rfc5961#section-6"
+    },
+    {
+      "id": "5961-6-context-1",
+      "section": "6",
+      "quote": "However, it needs to be noted that all the suggested mitigations improve TCP's robustness in general and hence the choice of implementing some or all mitigations recommended in the document is purely left to the implementer.",
+      "status": "context",
+      "reason": "Informative note summarizing implementer discretion across the three mitigations; ntcp selects all three in Sections 3.2, 4.2, and 5.2."
+    },
+    {
+      "id": "5961-7-context-1",
+      "section": "7",
+      "quote": "In order to alleviate multiple RSTs/SYNs from triggering multiple challenge ACKs, an ACK throttling mechanism is suggested as follows:",
+      "status": "context",
+      "reason": "Introductory lead-in to the ACK throttling mechanism rules immediately below."
+    },
+    {
+      "id": "5961-7-configurable-count-per-interval",
+      "section": "7",
+      "quote": "1) The system administrator can configure the number of challenge ACKs that can be sent out in a given interval. For example, in any 5 second window, no more than 10 challenge ACKs should be sent.",
+      "status": "covered",
+      "reason": "ConnectionConfig exposes validated nonzero challenge_ack_limit and challenge_ack_interval_us, enforced per-connection by refresh_challenge_budget and challenge_ack (and mirrored in time_wait::Record); rfc5961_challenge_budget_reset_isolation_and_validation verifies configured count cap, coalescing, transactional failed-output accounting, interval reset, and per-connection isolation.",
+      "target": "https://www.rfc-editor.org/rfc/rfc5961#section-7",
+      "evidence": [
+        "crates/stacks/ntcp/src/connection.rs::fn refresh_challenge_budget(&mut self, now: Instant) {",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn rfc5961_challenge_budget_reset_isolation_and_validation()"
+      ]
+    },
+    {
+      "id": "5961-7-tunable-time-and-count-should",
+      "section": "7",
+      "quote": "2) The values for both the time and number of ACKs SHOULD be tunable by the system administrator to accommodate different perceived levels of threat and/or system resources.",
+      "status": "covered",
+      "reason": "Both challenge_ack_interval_us and challenge_ack_limit are tunable fields on ConnectionConfig (and EndpointConfig.connection), validated nonzero on Connection and Endpoint construction; rfc5961_challenge_budget_reset_isolation_and_validation and dsack_rfc5961_restart_and_challenge_budget test custom values and zero-value rejection.",
+      "target": "https://www.rfc-editor.org/rfc/rfc5961#section-7",
+      "evidence": [
+        "crates/stacks/ntcp/src/connection.rs::fn refresh_challenge_budget(&mut self, now: Instant) {",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn rfc5961_challenge_budget_reset_isolation_and_validation()"
+      ]
+    },
+    {
+      "id": "5961-7-context-2",
+      "section": "7",
+      "quote": "It should be noted that these numbers are empirical in nature and have been obtained from the RST throttling mechanisms existing in some implementations. Also, note that no timer is needed to implement the above mechanism, instead a timestamp and a counter can be used.",
+      "status": "context",
+      "reason": "Empirical origin of example parameters and implementation hint (timestamp + counter rather than a timer, which ntcp follows)."
+    },
+    {
+      "id": "5961-7-include-throttling-should",
+      "section": "7",
+      "quote": "An implementation SHOULD include an ACK throttling mechanism to be conservative.",
+      "status": "covered",
+      "reason": "ntcp includes per-connection challenge-ACK throttling using a window-start timestamp and emitted-count counter in both Connection and time_wait::Record; verified by rfc5961_challenge_budget_reset_isolation_and_validation, endpoint_time_wait_record_tests, endpoint_tests, and ghost_acks_early_connection_zero_window_wraparound_and_rate_limit.",
+      "target": "https://www.rfc-editor.org/rfc/rfc5961#section-7",
+      "evidence": [
+        "crates/stacks/ntcp/src/connection.rs::fn refresh_challenge_budget(&mut self, now: Instant) {",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn rfc5961_challenge_budget_reset_isolation_and_validation()"
+      ]
+    },
+    {
+      "id": "5961-7-context-3",
+      "section": "7",
+      "quote": "While we have not encountered a case where the lack of ACK throttling can be exploited, as a fail-safe mechanism we recommend its use.",
+      "status": "context",
+      "reason": "Fail-safe rationale for the preceding ACK-throttling SHOULD."
+    },
+    {
+      "id": "5961-7-excessive-throttling-indication",
+      "section": "7",
+      "quote": "An implementation may take an excessive number of invocations of the throttling mechanism as an indication that network conditions are unusual or hostile.",
+      "status": "exception",
+      "reason": "Optional operational heuristic (\"may\") not selected: ntcp records per-segment drop reasons (TcpReset, TcpInvalidSyn, TcpTooOldAck, TcpAckUnsentData) for rejected challenge triggers and declines adding a separate hostile-network alarm or throttle-invocation detector in the TCP core.",
+      "target": "https://www.rfc-editor.org/rfc/rfc5961#section-7"
+    },
+    {
+      "id": "5961-7-context-4",
+      "section": "7",
+      "quote": "An administrator who is more concerned about protecting his bandwidth and CPU utilization may set smaller ACK throttling values whereas an administrator who is more interested in faster cleanup of stale connections (i.e., concerned about excess TCP state) may decide to set a higher value thus allowing more RST's to be processed in any given time period.",
+      "status": "context",
+      "reason": "Operational administrator tuning guidance contrasting CPU/bandwidth protection versus stale-connection cleanup speed."
+    },
+    {
+      "id": "5961-7-tunable-time-limit-should",
+      "section": "7",
+      "quote": "The time limit SHOULD be tunable to help timeout brute force attacks faster than a potential legitimate flood of RSTs.",
+      "status": "covered",
+      "reason": "ConnectionConfig::challenge_ack_interval_us makes the throttling interval explicitly tunable (validated nonzero) and controls exact window reset in refresh_challenge_budget; rfc5961_challenge_budget_reset_isolation_and_validation asserts exact expiry at challenge_ack_start + challenge_ack_interval_us (throttled at t=139, reset at t=140 for interval=100) and zero rejection.",
+      "target": "https://www.rfc-editor.org/rfc/rfc5961#section-7",
+      "evidence": [
+        "crates/stacks/ntcp/src/connection.rs::fn refresh_challenge_budget(&mut self, now: Instant) {",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn rfc5961_challenge_budget_reset_isolation_and_validation()"
+      ]
+    },
+    {
+      "id": "5961-8-context-1",
+      "section": "8",
+      "quote": "All of the new required mitigation techniques in this document are totally compatible with existing ([RFC0793]) compliant TCP implementations as this document introduces no new assumptions or conditions. There is a corner scenario in the above mitigations that will require more than one round-trip time to successfully abort the connection as per the figure below. This scenario is similar to the one in which the original RST was lost in the network. TCP A TCP B 1.a. ESTAB <-- <SEQ=300><ACK=101><CTL=ACK><DATA> <-- ESTAB b. (delayed) ... <SEQ=400><ACK=101><CTL=ACK><DATA> <-- ESTAB c. (in flight) ... <SEQ=500><ACK=101><CTL=RST> <-- CLOSED 2. ESTAB --> <SEQ=101><ACK=400><CTL=ACK> --> CLOSED (ACK for 1.a) ... <SEQ=400><ACK=0><CTL=RST> <-- CLOSED 3. CHALLENGE --> <SEQ=101><ACK=400><CTL=ACK> --> CLOSED (for 1.c) ... <SEQ=400><ACK=0><CTL=RST> <-- RESPONSE 4.a. ESTAB <-- <SEQ=400><ACK=101><CTL=ACK><DATA> 1.b reaches A b. ESTAB --> <SEQ=101><ACK=500><CTL=ACK> c. (in flight) ... <SEQ=500><ACK=0><CTL=RST> <-- CLOSED 5. RESPONSE arrives at A, but dropped since its outside of window. 6. ESTAB <-- <SEQ=500><ACK=0><CTL=RST> 4.c reaches A 7. CLOSED CLOSED For the mitigation to be maximally effective against the vulnerabilities discussed in this document, both ends of the TCP connection need to have the fix. Although, having the mitigations at one end might prevent that end from being exposed to the attack, the connection is still vulnerable at the other end.",
+      "status": "context",
+      "reason": "Backward-compatibility statement with RFC 793, illustrative multi-RTT packet sequence diagram showing Section 3.2 RST convergence under delayed data reordering, and deployment note that both endpoints benefit from implementing the mitigations."
+    },
+    {
+      "id": "5961-9.1-context-1",
+      "section": "9.1",
+      "quote": "Consider a middlebox M-B tracking connections between two TCP end hosts E-A and E-C. If E-C sends a RST with a sequence number that is within the window but not an exact match to reset the connection and M-B does not have the fix recommended in this document, it may clear the connection and forward the RST to E-A saving an incorrect sequence number. If E-A does not have the fix, the connection would get cleared as required. However, if E-A does have the required fix, it will send a challenge ACK to E-C. M-B, being a middlebox, may intercept this ACK and resend the RST on behalf of E-C with the old sequence number. This RST will, again, not be acceptable and may trigger a challenge ACK. The above situation may result in a RST/ACK war. However, we believe that if such a case exists in the Internet, the middlebox is generating packets a conformant TCP endpoint would not generate. [RFC0793] dictates that the sequence number of a RST has to be derived from the acknowledgment number of the incoming ACK segment. It is outside the scope of this document to suggest mitigations to the ill-behaved middleboxes. Consider a similar scenario where the RST from M-B to E-A gets lost, E-A will continue to hold the connection and E-A might send an ACK an arbitrary time later after the connection state was destroyed at M-B. For this case, M-B will have to cache the RST for an arbitrary amount of time until it is confirmed that the connection has been cleared at E-A.",
+      "status": "context",
+      "reason": "Middlebox consideration analyzing ill-behaved middleboxes that cache and resend old RST sequence numbers; explicitly states mitigations for ill-behaved middleboxes are outside the scope of RFC 5961."
+    },
+    {
+      "id": "5961-9.2-context-1",
+      "section": "9.2",
+      "quote": "Some middleboxes may compute RST sequence numbers at the higher end of the acceptable window. The scenario is the same as the earlier case, but in this case instead of sending the cached RST, the middlebox (M-B) sends a RST that computes its sequence number as the sum of the acknowledgment field in the ACK and the window advertised by the ACK that was sent by E-A to challenge the RST as depicted below. The difference in the sequence numbers between step 1 and 2 below is due to data lost in the network. TCP A Middlebox 1. ESTABLISHED <-- <SEQ=500><ACK=100><CTL=RST> <-- CLOSED 2. ESTABLISHED --> <SEQ=100><ACK=300><WND=500><CTL=ACK> --> CLOSED 3. ESTABLISHED <-- <SEQ=800><ACK=100><CTL=RST> <-- CLOSED 4. ESTABLISHED --> <SEQ=100><ACK=300><WND=500><CTL=ACK> --> CLOSED 5. ESTABLISHED <-- <SEQ=800><ACK=100><CTL=RST> <-- CLOSED Although the authors are not aware of an implementation that does the above, it could be mitigated by implementing the ACK throttling mechanism described earlier.",
+      "status": "context",
+      "reason": "Middlebox consideration analyzing hypothetical middleboxes that fabricate RST sequence numbers at ACK+WND, noting Section 7 ACK throttling mitigates the resulting exchange."
+    },
+    {
+      "id": "5961-9.3-context-1",
+      "section": "9.3",
+      "quote": "It also needs to be noted that, some middleboxes (Firewalls/NATs) that don't have the fix recommended in the document, may drop the challenge ACK. This can happen because, the original RST segment that was in window had already cleared the flow state pertaining to the TCP connection in the middlebox. In such cases, the end hosts that have implemented the RST mitigation described in this document, will have the TCP connection left open. This is a corner case and can go away if the middlebox is conformant with the changes proposed in this document.",
+      "status": "context",
+      "reason": "Middlebox consideration noting that non-RFC-5961 firewalls/NATs may drop challenge ACKs after clearing flow state on an in-window RST."
+    },
+    {
+      "id": "5961-10-context-1",
+      "section": "10",
+      "quote": "These changes to the TCP state machine do NOT protect an implementation from on-path attacks. It also needs to be emphasized that while mitigations within this document make it harder for off-path attackers to inject segments, it does NOT make it impossible. The only way to fully protect a TCP connection from both on-and off-path attacks is by using either IPsec Authentication Header (AH) [RFC4302] or IPsec Encapsulating Security Payload (ESP) [RFC4303].",
+      "status": "context",
+      "reason": "Security scope caveat explaining on-path limitations and IPsec AH/ESP protection; no TCP wire requirement."
+    },
+    {
+      "id": "5961-10-not-comprehensive-defense",
+      "section": "10",
+      "quote": "Implementers also should be aware that the attacks detailed in this specification are not the only attacks available to an off-path attacker and that the counter measures described herein are not a comprehensive defense against such attacks.",
+      "status": "exception",
+      "reason": "Security caveat for integration and threat assessment; does not require a new wire algorithm and does not waive any selected mitigation MUST.",
+      "target": "https://www.rfc-editor.org/rfc/rfc5961#section-10"
+    },
+    {
+      "id": "5961-10-context-2",
+      "section": "10",
+      "quote": "In particular, administrators should be aware that forged ICMP messages provide off-path attackers the opportunity to disrupt connections or degrade service. Such attacks may be subject to even less scrutiny than the TCP attacks addressed here, especially in stacks not tuned for hostile environments. It is important to note that some ICMP messages, validated or not, are key to the proper function of TCP. Those ICMP messages used to properly set the path maximum transmission unit are the most obvious example. There are a variety of ways to choose which, if any, ICMP messages to trust in the presence of off-path attackers and choosing between them depends on the assumptions and guarantees developers and administrators can make about their network. This specification does not attempt to do more than note this and related issues. Unless implementers address spoofed ICMP messages [RFC5927], the mitigations specified in this document may not provide the desired protection level. In any case, this RFC details only part of a complete strategy to prevent off-path attackers from disrupting services that use TCP.",
+      "status": "context",
+      "reason": "Security discussion of forged ICMP messages and PMTUD tradeoffs, explicitly deferring ICMP mitigation to [RFC5927] (inventoried separately in duvet/rfc5927-inventory.json)."
+    },
+    {
+      "id": "5961-10-consider-other-attack-vectors",
+      "section": "10",
+      "quote": "Administrators and implementers should consider the other attack vectors and determine appropriate mitigations in securing their systems.",
+      "status": "exception",
+      "reason": "External system security review obligation, not a TCP wire algorithm. This audit does not claim complete on/off-path or ICMP attack prevention; ACK-validation gaps remain separately open.",
+      "target": "https://www.rfc-editor.org/rfc/rfc5961#section-10"
+    },
+    {
+      "id": "5961-10-context-3",
+      "section": "10",
+      "quote": "Another notable consideration is that a reflector attack is possible with the required RST/SYN mitigation techniques. In this attack, an off-path attacker can cause a victim to send an ACK segment for each spoofed RST/SYN segment that lies within the current receive window of the victim. It should be noted, however, that this does not cause any amplification since the attacker must generate a segment for each one that the victim will generate.",
+      "status": "context",
+      "reason": "Security discussion of 1:1 non-amplification reflector behavior from challenge ACKs, already mitigated operationally by Section 7 ACK throttling."
+    },
+    {
+      "id": "5961-11-context-1",
+      "section": "11",
+      "quote": "Mitesh Dalal and Amol Khare of Cisco Systems came up with the solution for the RST/SYN attacks. Anantha Ramaiah and Randall Stewart of Cisco Systems discovered the data injection vulnerability and together with Patrick Mahan and Peter Lei of Cisco Systems found solutions for the same. Paul Goyette, Mark Baushke, Frank Kastenholz, Art Stine, and David Wang of Juniper Networks provided the insight that apart from RSTs, SYNs could also result in formidable attacks. Shrirang Bage of Cisco Systems, Qing Li and Preety Puri of Wind River Systems, and Xiaodan Tang of QNX Software along with the folks above helped in ratifying and testing the interoperability of the suggested solutions.",
+      "status": "context",
+      "reason": "Contributors list; non-operative."
+    },
+    {
+      "id": "5961-12-context-1",
+      "section": "12",
+      "quote": "Special thanks to Mark Allman, Ted Faber, Steve Bellovin, Vern Paxson, Allison Mankin, Sharad Ahlawat, Damir Rajnovic, John Wong, Joe Touch, Alfred Hoenes, Andre Oppermann, Fernando Gont, Sandra Murphy, Brian Carpenter, Cullen Jennings, and other members of the tcpm WG for suggestions and comments. ACK throttling was introduced to this document by combining the suggestions from the tcpm working group.",
+      "status": "context",
+      "reason": "Acknowledgments; non-operative."
+    },
+    {
+      "id": "5961-13.1-context-1",
+      "section": "13.1",
+      "quote": "[RFC0793] Postel, J., \"Transmission Control Protocol\", STD 7, RFC 793, September 1981. [RFC2119] Bradner, S., \"Key words for use in RFCs to Indicate Requirement Levels\", BCP 14, RFC 2119, March 1997.",
+      "status": "context",
+      "reason": "Normative bibliographic references; non-operative."
+    },
+    {
+      "id": "5961-13.2-context-1",
+      "section": "13.2",
+      "quote": "[Medina05] Medina, A., Allman, M., and S. Floyd, \"Measuring the Evolution of Transport Protocols in the Internet\", ACM Computer Communication Review, 35(2), April 2005, <http://www.icir.org/mallman/papers/tcp-evo-ccr05.ps>. [NISCC] NISCC, \"NISCC Vulnerability Advisory 236929 - Vulnerability Issues in TCP\". [RFC1122] Braden, R., \"Requirements for Internet Hosts - Communication Layers\", STD 3, RFC 1122, October 1989. [RFC1323] Jacobson, V., Braden, B., and D. Borman, \"TCP Extensions for High Performance\", RFC 1323, May 1992. [RFC1948] Bellovin, S., \"Defending Against Sequence Number Attacks\", RFC 1948, May 1996. [RFC2385] Heffernan, A., \"Protection of BGP Sessions via the TCP MD5 Signature Option\", RFC 2385, August 1998. [RFC4271] Rekhter, Y., Li, T., and S. Hares, \"A Border Gateway Protocol 4 (BGP-4)\", RFC 4271, January 2006. [RFC4302] Kent, S., \"IP Authentication Header\", RFC 4302, December 2005. [RFC4303] Kent, S., \"IP Encapsulating Security Payload (ESP)\", RFC 4303, December 2005. [RFC4953] Touch, J., \"Defending TCP Against Spoofing Attacks\", RFC 4953, July 2007. [RFC5927] Gont, F., \"ICMP Attacks against TCP\", RFC 5927, July 2010. [SITW] Watson, P., \"Slipping in the Window: TCP Reset attacks\", Presentation at 2004 CanSecWest, <http://cansecwest.com/csw04archive.html>. [TSVWG-PORT] Larsen, M. and F. Gont, \"Transport Protocol Port Randomization Recommendations\", Work in Progress, August 2010.",
+      "status": "context",
+      "reason": "Informative bibliographic references; non-operative."
+    }
+  ]
+}

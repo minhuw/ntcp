@@ -1,1 +1,15 @@
-# Agent audit: fixed-range SACK capacity/reporting roots closed by configured-window storage and transactional report tests.
+# Full operative RFC 2018 exceptions; exact 1:1 mirror of exception rows in duvet/rfc2018-inventory.json.
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc2018#section-8"
+reason = "ntcp reneges as Linux does (the section 8 MAY and the rule for old data are cited at RxQueue::prune_ofo): past the receive memory limit, after collapse, out-of-order data is pruned from the top (tcp_prune_ofo_queue) and the SACK state is reset (tcp_sack_reset). A newest segment that the receive memory rules refuse (PROTO_MEM, TCPOFODrop) is not reported: Linux's tcp_data_queue_ofo drops it without scheduling an ACK, and ntcp follows Linux rather than send a block for data it does not hold. A newest segment that is taken is reported first, as section 4 requires. Overflow SACK omission remains a section-4 TODO, not excused here."
+quote = '''
+* The first SACK block MUST reflect the newest segment.
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc2018#section-8"
+reason = "ntcp reneges as Linux does (the section 8 MAY and the rule for old data are cited at RxQueue::prune_ofo): past the receive memory limit, after collapse, out-of-order data is pruned from the top (tcp_prune_ofo_queue) and the SACK state is reset (tcp_sack_reset). A newest segment that the receive memory rules refuse (PROTO_MEM, TCPOFODrop) is not reported: Linux's tcp_data_queue_ofo drops it without scheduling an ACK, and ntcp follows Linux rather than send a block for data it does not hold. A newest segment that is taken is reported first, as section 4 requires. Overflow SACK omission remains a section-4 TODO, not excused here."
+quote = '''
+Even if the newest segment is going to be discarded and the receiver has already discarded adjacent segments, the first SACK block MUST report, at a minimum, the left and right edges of the newest segment.
+'''

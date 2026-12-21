@@ -316,6 +316,12 @@ fn cubic_no_sack_cwnd_basis_keeps_app_and_receiver_growth_guards() {
 //= reason=Real controller sends/ACKs/ECN reach CA; actual idle decreases below/equal/above threshold select standard SS only where required, including a4k final cap below IW10, wrap and both recovery selectors. Separate vectors protect active loss, ECN PRR, pending probe response and unchanged windows.
 //# When _cwnd_ is no more than _ssthresh_, CUBIC MUST employ a slow
 //# start algorithm.
+
+//= https://www.rfc-editor.org/rfc/rfc5681#section-4.1
+//= type=test
+//= reason=Verifies both Reno and CUBIC re-enter slow start after idle cwnd reduction to or below ssthresh and grow via slow start up to ssthresh.
+//# [Jac88] recommends that a TCP use slow start to restart transmission
+//# after a relatively long idle period.
 #[test]
 fn idle_final_window_selects_ss_below_and_at_threshold_only_after_actual_drop() {
     for recovery in [RecoveryAlgorithm::Reno, RecoveryAlgorithm::NewReno] {

@@ -455,6 +455,18 @@ impl RxQueue {
     //# first block of the SACK option should be a D-SACK block specifying
     //# the sequence numbers for the duplicate segment that triggers the
     //# acknowledgement.
+
+    //= https://www.rfc-editor.org/rfc/rfc2018#section-3
+    //= reason=SACK blocks are emitted solely from non-contiguous out-of-order runs queued above RCV.NXT; contiguous queues return no SACK blocks.
+    //# The SACK option is to be sent by a data receiver to inform the data
+    //# sender of non-contiguous blocks of data that have been received and
+    //# queued.
+
+    //= https://www.rfc-editor.org/rfc/rfc2018#section-4
+    //= reason=After the triggering first block, subsequent SACK blocks are filled in MRU report-history order followed by remaining runs rather than ascending sequence order.
+    //# After the first SACK block, the
+    //# following SACK blocks in the SACK option may be listed in
+    //# arbitrary order.
     pub(crate) fn sack_blocks(&self, max_blocks: usize) -> [Option<(u32, u32)>; 4] {
         let mut blocks = [None; 4];
         let limit = max_blocks.min(4);
@@ -1048,6 +1060,13 @@ impl RxQueue {
     //= reason=After a prune the SACK state is reset as Linux's tcp_sack_reset: the reported blocks, the latest arrival's, any pending D-SACK and the report anchors in the dropped ranges go, and blocks are built only from the out-of-order runs still held.
     //# * Except for the newest segment, all SACK blocks MUST NOT report any old
     //# data which is no longer actually held by the receiver.
+
+    //= https://www.rfc-editor.org/rfc/rfc2018#section-3
+    //= reason=SACK is advisory: under receive memory pressure after collapse, prune_ofo discards already-SACKed out-of-order frames from the top and resets SACK state.
+    //# The SACK option is advisory, in that, while it notifies the data
+    //# sender that the data receiver has received the indicated segments,
+    //# the data receiver is permitted to later discard data which have been
+    //# reported in a SACK option.
     pub(crate) fn prune_ofo(&mut self, incoming: Seq, limit: usize, pressure: bool) -> Pruned {
         let mut pruned = Pruned::default();
         let incoming = self.offset(incoming).unwrap_or(self.read);

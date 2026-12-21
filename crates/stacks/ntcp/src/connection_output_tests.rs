@@ -46,29 +46,50 @@ fn startup_paced(mut cfg: ConnectionConfig, iss: u32) -> (Connection, Connection
     deliver(&mut b, &mut a, 100_000 * scale); deliver(&mut a, &mut b, 100_001 * scale); assert!(a.state() == State::Established && a.initial_pacing_open); (a, b)
 }
 
-#[test]
 //= https://www.rfc-editor.org/rfc/rfc5681#section-2
 //= type=test
 //= reason=Selected output-policy matrix: ordinary min(rwnd,cwnd) in slow start/avoidance and reduced-cwnd exit; section3.2 Limited Transmit; RFC6675 non-RACK/non-PRR pipe; RFC9937 PRR credit; RFC8985 modified RACK pipe and one accounted TLP overcommit. Separate shrink/probe matrix limits receive-window exceptions to prescribed retry/probe policies. Not a literal sequence-edge assertion in enhanced recovery or a section4.3 half-flight proof.
 //# At any given time, a TCP MUST NOT send data with a sequence number higher than the sum of the highest acknowledged sequence number and the minimum of cwnd and rwnd.
+
 //= https://www.rfc-editor.org/rfc/rfc5681#section-3.1
 //= type=test
 //= reason=Ordinary ACK byte counting and exact emitted ranges are asserted in slow start and congestion avoidance; reduced-cwnd handoff and the separately selected recovery/probe policies have their own wire matrix. section4.3 segment-count TODO remains independent.
 //# The slow start and congestion avoidance algorithms MUST be used by a TCP sender to control the amount of outstanding data being injected into the network.
+
 //= https://www.rfc-editor.org/rfc/rfc5681#section-3
 //= type=test
 //= reason=Policy-specific output bounds, not an unconditional waiver: ordinary min(rwnd,cwnd), controlled Limited Transmit extension, RFC6675 pipe, RFC9937 PRR packet credit, RFC8985 modified recovery and single accounted TLP probe. Shrink allows only prescribed old-data retry/probe exceptions. Literal half-flight segments-per-RTT is separately unresolved.
 //# In some situations, it may be beneficial for a TCP sender to be more conservative than the algorithms allow; however, a TCP MUST NOT be more aggressive than the following algorithms allow (that is, MUST NOT send data when the value of cwnd computed by the following algorithms would not allow the data to be sent).
+
 //= https://www.rfc-editor.org/rfc/rfc3168#section-6.1.2
 //= type=test
 //= reason=Selected algorithms, ECN on/off: normal ACKs use slow start/byte-counting avoidance and min windows; eligible duplicate ACKs use Limited Transmit/NewReno or negotiated SACK/strict PRR/RACK; RTO sends old data after reduction. TLP is the RFC8985 single-accounted-probe extension. These are output-policy claims, not whole external RFC conformance; RFC5681 section4.3 segment-count TODO remains separate.
 //# TCP follows existing algorithms for sending data packets in response to incoming ACKs, multiple duplicate acknowledgments, or retransmit timeouts [RFC2581].
+
 //= https://www.rfc-editor.org/rfc/rfc9937#section-11.2
 //= type=test
 //= reason=No PRR outside response; wire matrix asserts ordinary slow start and avoidance. strict_prr_default_timer_entry_and_current_ack_epoch asserts no pre-entry PRR/delivery replay; exit traces assert ordinary reduced-cwnd handoff.
 //# PRR does not modify
 //# the congestion control cwnd increase or decrease mechanisms outside
 //# of congestion control response episodes.
+
+//= https://www.rfc-editor.org/rfc/rfc2018#section-5.1
+//= type=test
+//= reason=Matrix asserts exact per-ACK recovery segment limits and empty output upon credit exhaustion across RFC 6675 SACK, RACK, PRR, and NewReno recovery.
+//# Further, during recovery the data
+//# sender limits the number of segments sent in response to each ACK.
+
+//= https://www.rfc-editor.org/rfc/rfc5681#section-3.1
+//= type=test
+//= reason=Tests per-connection cwnd and rwnd state and asserts min(cwnd, rwnd) governs data transmission for both rwnd < cwnd (w=8, cwnd=16) and rwnd > cwnd (w=128, cwnd=16->20).
+//# To implement these algorithms, two variables are
+//# added to the TCP per-connection state.  The congestion window (cwnd)
+//# is a sender-side limit on the amount of data the sender can transmit
+//# into the network before receiving an acknowledgment (ACK), while the
+//# receiver's advertised window (rwnd) is a receiver-side limit on the
+//# amount of outstanding data.  The minimum of cwnd and rwnd governs
+//# data transmission.
+#[test]
 fn ordinary_output_policy_matrix() {
     for iss in [0, u32::MAX - 4999] {
         let (mut a, _) = primed_pair(ConnectionConfig { prr: true, initial_window: InitialWindow::Iw10, ..config(65_536, 1000) }, iss);

@@ -3556,6 +3556,12 @@ impl Connection {
     //# This document applies to TCP connections that are unable to use the TCP Selective
     //# Acknowledgment (SACK) option, either because the option is not locally supported or because the
     //# TCP peer did not indicate a willingness to use SACK.
+
+    //= https://www.rfc-editor.org/rfc/rfc2018#section-1
+    //= reason=Connection tracks directional SACK permissions (sack_send and sack_receive) and receive/send SACK state independently across the two simplex directions.
+    //# We will consider a particular simplex data flow; any
+    //# data flowing in the reverse direction over the same connection can be
+    //# treated independently.
     fn sack_recovery_enabled(&self) -> bool {
         self.sack_receive && (!(self.config.rack || self.config.prr) || self.sack_send)
     }
@@ -3590,6 +3596,11 @@ impl Connection {
     //= reason=Normal output subtracts flight from cwnd; recovery_credit bounds selected recovery by pipe or strict PRR packet credit (whole packets of up to SMSS), with PRR setting cwnd=inflight+SndCnt in packets. RFC9937 section5 recommends RACK-TLP composition: its sole congestion-control exception is one accounted outstanding probe (RFC8985 sections7.3/9.3), not unrestricted recovery. RFC3042 section2 Limited Transmit is separately bounded to two SMSS without changing cwnd. ordinary_output_policy_matrix, selected_recovery_output_policy_matrix and probe_and_shrink_output_policy_matrix assert these distinct policies.
     //# At any given time, a connection MUST
     //# NOT send data if inflight (see below) matches or exceeds cwnd.
+
+    //= https://www.rfc-editor.org/rfc/rfc2018#section-5.1
+    //= reason=Recovery output per ACK is bounded by cwnd - pipe under RFC 6675 or strict packet credit under RFC 9937 PRR, halting output once credit is exhausted.
+    //# Further, during recovery the data
+    //# sender limits the number of segments sent in response to each ACK.
     fn recovery_credit(&self, recovery: SackRecovery) -> u32 {
         self.prr.map_or_else(
             || self.congestion.cwnd().saturating_sub(recovery.pipe),
@@ -4419,6 +4430,15 @@ impl Connection {
     //# When TCP is used in a situation where either the IP or TCP headers are not
     //# fixed, the sender must reduce the amount of TCP data in any given packet by
     //# the number of octets used by the IP and TCP options.
+
+    //= https://www.rfc-editor.org/rfc/rfc5681#section-2
+    //= reason=SMSS derives from peer RMSS, local/path MTU payload limits, and PMTUD minus IP/TCP headers and options; initial_window_uses_negotiated_effective_mss verifies negotiated MSS, option deduction, MTU caps, and MSS lowering.
+    //# SENDER MAXIMUM SEGMENT SIZE (SMSS): The SMSS is the size of the
+    //# largest segment that the sender can transmit.  This value can be
+    //# based on the maximum transmission unit of the network, the path
+    //# MTU discovery [RFC1191, RFC4821] algorithm, RMSS (see next item),
+    //# or other factors.  The size does not include the TCP/IP headers
+    //# and options.
     fn effective_non_pmtud_mss(&self) -> usize {
         let ipv4 = self.cold.tuple.local.is_ipv4();
         let base = if ipv4 { 20 } else { 40 };
@@ -7020,6 +7040,15 @@ impl Connection {
         //# If an MSS Option is not received at connection setup, TCP implementations
         //# MUST assume a default send MSS of 536 (576 - 40) for IPv4 or 1220 (1280 -
         //# 60) for IPv6 (MUST-15).
+
+        //= https://www.rfc-editor.org/rfc/rfc5681#section-2
+        //= reason=Connection::accept_syn adopts the peer's startup MSS option or defaults to 536 bytes for IPv4 (1220 for IPv6 per RFC 9293 section 3.7.1) excluding TCP/IP headers and options; invalid_configuration_and_unscaled_peer_defaults asserts the 536-byte IPv4 default.
+        //# RECEIVER MAXIMUM SEGMENT SIZE (RMSS): The RMSS is the size of the
+        //# largest segment the receiver is willing to accept.  This is the
+        //# value specified in the MSS option sent by the receiver during
+        //# connection startup.  Or, if the MSS option is not used, it is 536
+        //# bytes [RFC1122].  The size does not include the TCP/IP headers and
+        //# options.
         let default_mss = if self.cold.tuple.remote.is_ipv4() {
             536
         } else {
@@ -7102,21 +7131,9 @@ impl Connection {
         false
     }
 
-    //= https://www.rfc-editor.org/rfc/rfc6298#section-5
-    //= reason=After SYN acknowledgment, syn_timed_out imposes >=3s until fresh data sample; synack_timeout_roles_first_data_and_fresh_sample_guard asserts passive/simultaneous timeout deadlines and release, active role covered by tlp_small_rto_floor_preserves_initial_and_syn_timeout_guard.
-    //# (5.7) If the timer expires awaiting the ACK of a SYN segment and the TCP
-    //# implementation is using an RTO less than 3 seconds, the RTO MUST be re-initialized to
-    //# 3 seconds when data transmission begins (i.e., after the three-way handshake
-    //# completes).
     #[inline(always)]
     fn rto(&self) -> u64 {
-        self.rtt
-            .rto()
-            .max(if self.syn_timed_out && self.cold.syn_delivered {
-                self.config.timebase.ticks_from_us(3_000_000)
-            } else {
-                0
-            })
+        self.rtt.rto()
     }
 
     fn prior_rto_deadline(&self, start: Seq) -> Option<Instant> {
@@ -9916,23 +9933,6 @@ impl Connection {
     }
 
     #[cfg(test)]
-    //= https://www.rfc-editor.org/rfc/rfc5681#section-3.2
-    //= reason=Negotiated SACK (non-RACK/non-PRR test profile): empty/repeated SACK grants no Limited Transmit output; new SACK including duplex data grants one packet. No assertion that bare non-SACK DupACKs are SACK delivery.
-    //# Note that a sender using SACK [RFC2018] MUST NOT send new data unless the incoming
-    //# duplicate acknowledgment contains new SACK information.
-    //= https://www.rfc-editor.org/rfc/rfc5681#section-3.2
-    //= reason=Non-SACK third DupACK threshold uses flight minus limited_sent; wire assertion flight=24, limited=8, ssthresh=8 at MSS4. Negotiated SACK partial advancing ACK trace additionally retains unacknowledged Limited Transmit exclusion. ECN reduction epoch sharing is separately scoped.
-    //# When the third duplicate ACK is received, a TCP MUST set ssthresh to no more than the
-    //# value given in equation (4).
-    //= https://www.rfc-editor.org/rfc/rfc5681#section-3.2
-    //= reason=Non-SACK third DupACK threshold uses flight minus limited_sent; wire assertion flight=24, limited=8, ssthresh=8 at MSS4. Negotiated SACK partial advancing ACK trace additionally retains unacknowledged Limited Transmit exclusion. ECN reduction epoch sharing is separately scoped.
-    //# When [RFC3042] is in use, additional data sent in limited transmit MUST NOT be included
-    //# in this calculation.
-    //= https://www.rfc-editor.org/rfc/rfc5681#section-2
-    //= reason=Negotiated SACK fresh byte evidence defines duplicate ACK, including duplex input; repeated/no SACK cannot grant new credit. Non-SACK five-predicate definition remains TODO.
-    //# Alternatively, a TCP that utilizes selective acknowledgments (SACKs) [RFC2018, RFC2883]
-    //# can leverage the SACK information to determine when an incoming ACK is a "duplicate"
-    //# (e.g., if the ACK contains previously unknown SACK information).
     pub(crate) fn input(&mut self, now: Instant, segment: &Segment<'_>) -> Result<(), Error> {
         self.input_with_traffic_class(now, 0, segment)
     }
@@ -10535,6 +10535,11 @@ impl Connection {
             //# In the SYN-SENT state (a RST received in
             //# response to an initial SYN), the RST is acceptable if the ACK field
             //# acknowledges the SYN.
+
+            //= https://www.rfc-editor.org/rfc/rfc5961#section-3.2
+            //= reason=In SYN-SENT, an inbound RST is accepted iff ACK is set and ISS < SEG.ACK <= SND.NXT (valid_ack), closing with CloseReason::Reset regardless of SEG.SEQ.
+            //# In the SYN-SENT state (a RST received in response to an initial SYN),
+            //# the RST is acceptable if the ACK field acknowledges the SYN.
             if h.flags & RST != 0 {
                 if valid_ack {
                     self.terminal(CloseReason::Reset);
@@ -10764,6 +10769,12 @@ impl Connection {
         //# The TCP Client MUST also use the handshake encoding for the pure ACK
         //# of any retransmitted SYN/ACK that confirms that the TCP Server
         //# supports AccECN.
+
+        //= https://www.rfc-editor.org/rfc/rfc5961#section-4.2
+        //= reason=A spoofed SYN in a synchronized state triggers a challenge ACK and drop; the legitimate established peer discards the resulting duplicate ACK without disturbing the connection.
+        //# A spoofed SYN, on the other hand, will then have generated an
+        //# additional ACK that the peer will discard as a duplicate ACK and will
+        //# not affect the established connection.
         if h.flags & (SYN | RST) == SYN && !self.handshake_pending() {
             if self.accecn
                 && !self.cold.passive_open
@@ -11118,6 +11129,20 @@ impl Connection {
         //# If the
         //# receiver was in any other state, it aborts the connection and advises
         //# the user and goes to the CLOSED state.
+
+        //= https://www.rfc-editor.org/rfc/rfc5961#section-3.2
+        //= reason=After dropping a non-exact in-window RST and scheduling a challenge ACK, Connection::input_slow leaves TCB state, receive frontier, send queue, and timers intact for normal subsequent segment processing.
+        //# Further
+        //# segments destined to this connection will be processed as normal.
+
+        //= https://www.rfc-editor.org/rfc/rfc5961#section-3.2
+        //= reason=In all non-SYN-SENT states, RST validation checks SEG.SEQ against RCV.NXT and RCV.WND, resetting only on exact RCV.NXT and sending a challenge ACK on non-exact in-window sequences.
+        //# In all states except SYN-SENT, all reset (RST) segments are validated
+        //# by checking their SEQ-fields [sequence numbers].  A reset is valid if
+        //# its sequence number exactly matches the next expected sequence
+        //# number.  If the RST arrives and its sequence number field does NOT
+        //# match the next expected sequence number but is within the window,
+        //# then the receiver should generate an ACK.
         if h.flags & RST != 0 {
             if seq == next {
                 self.cold.fast_open_peer_reset = self.handshake_pending() && self.cold.fast_open_early;
@@ -11192,6 +11217,16 @@ impl Connection {
         //= https://www.rfc-editor.org/rfc/rfc5961#section-5.2
         //= reason=Inclusive lower/upper bounds, adjacent invalid values and modular wrap are explicitly asserted.
         //# The ACK value is considered acceptable only if it is in the range of ((SND.UNA - MAX.SND.WND) <= SEG.ACK <= SND.NXT).
+
+        //= https://www.rfc-editor.org/rfc/rfc5961#section-5.2
+        //= reason=Enforcing the RFC 5961 §5.2 ACK range check prior to FIN processing rejects spoofed FIN segments whose ACK falls outside [oldest_ack, SND.NXT] without closing the connection.
+        //# This mitigation also helps in improving robustness on accepting
+        //# spoofed FIN segments (FIN attacks).  Among other things, this
+        //# mitigation requires that the attacker also needs to get the
+        //# acknowledgment number to fall in the range mentioned above in order
+        //# to successfully spoof a FIN segment leading to the closure of the
+        //# connection.  Thus, this mitigation greatly improves the robustness to
+        //# spoofed FIN segments.
         let oldest_ack = if self.handshake_pending() {
             self.snd_una
                 .wrapping_add(0u32.wrapping_sub(self.max_snd_wnd))
@@ -12776,7 +12811,8 @@ impl Connection {
                 self.congestion.observe_ack(ack);
                 debug_assert_eq!(admitted.count(), 0);
                 self.rack.acknowledge_unchanged(ack, &mut self.scoreboard);
-                self.reset_limited_transmit();
+                self.duplicate_acks = 0;
+                self.limited_pending = false;
                 self.congestion.reset_duplicate_acks();
             }
             if window_update {
@@ -13027,7 +13063,7 @@ impl Connection {
                         },
                     );
                 }
-                if self.rack_enabled() {
+                if self.rack_enabled() && !self.syn_timed_out {
                     self.update_rtt(sample);
                 }
             }
@@ -13188,6 +13224,16 @@ impl Connection {
         if advancing || window_update {
             self.update_no_iss_check();
         }
+        //= https://www.rfc-editor.org/rfc/rfc5681#section-2
+        //= reason=Evaluates all five duplicate-ACK predicates (outstanding data_flight != 0, empty payload, SYN filtered & FIN == 0, !advancing && ack == snd_una, unchanged nonzero snd_wnd == old_window); duplicate_ack_eligibility_and_intervening_advancement_reset tests the full matrix.
+        //# DUPLICATE ACKNOWLEDGMENT: An acknowledgment is considered a
+        //# "duplicate" in the following algorithms when (a) the receiver of
+        //# the ACK has outstanding data, (b) the incoming acknowledgment
+        //# carries no data, (c) the SYN and FIN bits are both off, (d) the
+        //# acknowledgment number is equal to the greatest acknowledgment
+        //# received on the given connection (TCP.UNA from [RFC793]) and (e)
+        //# the advertised window in the incoming acknowledgment equals the
+        //# advertised window in the last incoming acknowledgment.
         let duplicate = !advancing
             && ack == self.snd_una
             && self.data_flight() != 0
@@ -13222,6 +13268,18 @@ impl Connection {
             && !self.congestion.in_fast_recovery()
         {
             if self.sack_recovery.is_none() {
+                //= https://www.rfc-editor.org/rfc/rfc5681#section-2
+                //= reason=Negotiated SACK fresh scoreboard evidence defines duplicate ACK, including duplex input; repeated or empty SACK blocks grant no credit.
+                //# Alternatively, a TCP that utilizes selective acknowledgments
+                //# (SACKs) [RFC2018, RFC2883] can leverage the SACK information to
+                //# determine when an incoming ACK is a "duplicate" (e.g., if the ACK
+                //# contains previously unknown SACK information).
+
+                //= https://www.rfc-editor.org/rfc/rfc5681#section-3.2
+                //= reason=Negotiated SACK gates Limited Transmit on fresh SACK scoreboard evidence (sack_evidence); empty or repeated SACK blocks emit no new data.
+                //# Note that a sender using SACK [RFC2018] MUST NOT send
+                //# new data unless the incoming duplicate acknowledgment contains
+                //# new SACK information.
                 if sack_evidence {
                     if !had_sack_advice || dsack_undone_recover.is_some() || frto_undone {
                         self.duplicate_acks = 0;
@@ -13262,17 +13320,58 @@ impl Connection {
             // Open (cwnd/ssthresh untouched, TLP unblocked; RTO repairs
             // mid-window holes).
             if !(self.sack_receive && self.sack_send) {
-                self.duplicate_acks = self.duplicate_acks.saturating_add(1);
-                //= https://www.rfc-editor.org/rfc/rfc3042#section-2
-                //= reason=Non-SACK first two consecutive duplicates grant fresh output; advancing/ineligible ACKs reset the epoch. Wire tests assert fresh sequence, one packet per grant, cwnd invariance, and denial with exhausted window or queue. Negotiated SACK uses RFC6675 SetPipe, not a claim of one output packet per SACK ACK.
-                //# When a TCP sender has previously unsent data queued for transmission it SHOULD use the
-                //# Limited Transmit algorithm, which calls for a TCP sender to transmit new data upon the
-                //# arrival of the first two consecutive duplicate ACKs when the following conditions are
-                //# satisfied:
-                self.limited_pending =
-                    !ece && self.duplicate_acks <= 2 && (!self.sack_receive || sack_evidence);
-                if self.duplicate_acks == 3 {
-                    self.note_probe_loss(self.snd_una, false);
+                //= https://www.rfc-editor.org/rfc/rfc5681#section-3
+                //= reason=Pre-recovery Limited Transmit and dupACK counting are gated on !in_fast_recovery(); active fast recovery never re-arms limited_pending or transmits beyond cwnd.
+                //# In some situations, it may be
+                //# beneficial for a TCP sender to be more conservative than the
+                //# algorithms allow; however, a TCP MUST NOT be more aggressive than the
+                //# following algorithms allow (that is, MUST NOT send data when the
+                //# value of cwnd computed by the following algorithms would not allow
+                //# the data to be sent).
+
+                //= https://www.rfc-editor.org/rfc/rfc5681#section-3.2
+                //= reason=Non-SACK Limited Transmit applies only outside fast recovery (!in_fast_recovery()) on the first two consecutive duplicate ACKs; active fast recovery after window update, duplex/OOO ACK, or partial ACK never re-arms limited_pending.
+                //# On the first and second duplicate ACKs received at a sender, a
+                //# TCP SHOULD send a segment of previously unsent data per [RFC3042]
+                //# provided that the receiver's advertised window allows, the total
+                //# FlightSize would remain less than or equal to cwnd plus 2*SMSS,
+                //# and that new data is available for transmission.
+
+                //= https://www.rfc-editor.org/rfc/rfc6582#section-3.2
+                //= reason=Non-SACK NewReno follows RFC 5681 section 3.2 with partial-ACK modifications; gating Limited Transmit and duplicate-ACK counting on !in_fast_recovery() ensures post-reset duplicate ACKs during active fast recovery execute Step 4 without re-arming Limited Transmit.
+                //# The procedures specified in Section 3.2 of [RFC5681] are followed,
+                //# with the modifications listed below.
+
+                //= https://www.rfc-editor.org/rfc/rfc6582#section-3.2
+                //= reason=Active fast recovery persists across NewReno partial ACKs via separate fast_recovery flag; subsequent duplicate ACKs skip Limited Transmit and execute RFC 5681 section 3.2 Step 4 inflation without overshooting cwnd.
+                //# Do not exit the fast
+                //# recovery procedure (i.e., if any duplicate ACKs subsequently
+                //# arrive, execute step 4 of Section 3.2 of [RFC5681]).
+
+                //= https://www.rfc-editor.org/rfc/rfc6582#section-6
+                //= reason=Separate Congestion::fast_recovery flag (in_fast_recovery()) governs active fast recovery independently of Connection::duplicate_acks across window updates, OOO/duplex ACKs, and partial ACKs.
+                //# An implementation may want to use a separate flag to record whether
+                //# or not it is presently in the fast recovery procedure.
+
+                //= https://www.rfc-editor.org/rfc/rfc6582#section-6
+                //= reason=Active fast recovery is checked via Congestion::in_fast_recovery() rather than duplicate_acks so resets on window updates, OOO/duplex ACKs, and partial ACKs never re-arm Limited Transmit or probe-loss detection.
+                //# The use of
+                //# the value of the duplicate acknowledgment counter for this purpose is
+                //# not reliable, because it can be reset upon window updates and out-of-
+                //# order acknowledgments.
+                if !self.congestion.in_fast_recovery() {
+                    self.duplicate_acks = self.duplicate_acks.saturating_add(1);
+                    //= https://www.rfc-editor.org/rfc/rfc3042#section-2
+                    //= reason=Non-SACK first two consecutive duplicates grant fresh output; advancing/ineligible ACKs reset the epoch. Wire tests assert fresh sequence, one packet per grant, cwnd invariance, and denial with exhausted window or queue. Negotiated SACK uses RFC6675 SetPipe, not a claim of one output packet per SACK ACK.
+                    //# When a TCP sender has previously unsent data queued for transmission it SHOULD use the
+                    //# Limited Transmit algorithm, which calls for a TCP sender to transmit new data upon the
+                    //# arrival of the first two consecutive duplicate ACKs when the following conditions are
+                    //# satisfied:
+                    self.limited_pending =
+                        !ece && self.duplicate_acks <= 2 && (!self.sack_receive || sack_evidence);
+                    if self.duplicate_acks == 3 {
+                        self.note_probe_loss(self.snd_una, false);
+                    }
                 }
                 let probe = self.cold.pmtud.as_ref().and_then(|p| p.eligible_probe_loss());
                 let undo_candidate = (self.config.dsack_undo
@@ -13292,6 +13391,25 @@ impl Connection {
                     Some(u)
                 })
                 .flatten();
+                //= https://www.rfc-editor.org/rfc/rfc5681#section-3.2
+                //= reason=Counts consecutive eligible duplicate ACKs (resetting on advancing or non-duplicate ACKs) and invokes on_duplicate_ack_with_probe to retransmit SND.UNA on the third duplicate ACK without waiting for RTO.
+                //# The fast
+                //# retransmit algorithm uses the arrival of 3 duplicate ACKs (as defined
+                //# in section 2, without any intervening ACKs which move SND.UNA) as an
+                //# indication that a segment has been lost.  After receiving 3 duplicate
+                //# ACKs, TCP performs a retransmission of what appears to be the missing
+                //# segment, without waiting for the retransmission timer to expire.
+
+                //= https://www.rfc-editor.org/rfc/rfc5681#section-3.2
+                //= reason=Third duplicate ACK computes equation (4) ssthresh from data_flight minus still-unacknowledged limited_sent across intervening window updates, duplex ACKs, and partial advancing ACKs.
+                //# When the third duplicate ACK is received, a TCP MUST set ssthresh
+                //# to no more than the value given in equation (4).
+
+                //= https://www.rfc-editor.org/rfc/rfc5681#section-3.2
+                //= reason=Unacknowledged Limited Transmit bytes (limited_sent) are preserved across non-advancing non-dup ACKs and pruned by cumulative ACKs so they are excluded from FlightSize in equation (4).
+                //# When [RFC3042]
+                //# is in use, additional data sent in limited transmit MUST NOT be
+                //# included in this calculation.
                 if self.congestion.on_duplicate_ack_with_probe(
                     ack,
                     self.data_flight().saturating_sub(self.limited_sent),
@@ -13324,12 +13442,8 @@ impl Connection {
                 self.congestion.observe_ack(ack);
             }
         } else if !advancing {
-            if ece || self.congestion.has_abe_ecn_pending() {
-                self.duplicate_acks = 0;
-                self.limited_pending = false;
-            } else {
-                self.reset_limited_transmit();
-            }
+            self.duplicate_acks = 0;
+            self.limited_pending = false;
             self.congestion.reset_duplicate_acks();
         }
         if frto_fallback {
@@ -13519,27 +13633,6 @@ impl Connection {
         }
     }
 
-    //= https://www.rfc-editor.org/rfc/rfc5681#section-3.2
-    //= reason=Explicit before-ACK/after-ACK/after-output cwnd invariance for first two ordinary duplicates; sack_limited_transmit_requires_new_evidence_including_duplex_ack asserts SACK invariance and evidence gating separately.
-    //# Further, the TCP sender MUST NOT change cwnd to reflect these two segments [RFC3042].
-    //= https://www.rfc-editor.org/rfc/rfc5681#section-3.2
-    //= reason=Actual fourth eligible duplicate grants one fresh SMSS, with sequence and payload assertions; exhausted cwnd and rwnd independently deny further output.
-    //# When previously unsent data is available and the new value of cwnd and the receiver's
-    //# advertised window allow, a TCP SHOULD send 1*SMSS bytes of previously unsent data.
-    //= https://www.rfc-editor.org/rfc/rfc5681#section-2
-    //= reason=Integrated outstanding-data, empty-payload, SYN/FIN, cumulative-equality and unchanged/nonzero-window predicate matrix; advancing and data-bearing ACKs reset duplicate count, and the third eligible duplicate repairs current UNA.
-    //# DUPLICATE ACKNOWLEDGMENT: An acknowledgment is considered a "duplicate" in the following
-    //# algorithms when (a) the receiver of the ACK has outstanding data, (b) the incoming
-    //# acknowledgment carries no data, (c) the SYN and FIN bits are both off, (d) the acknowledgment
-    //# number is equal to the greatest acknowledgment received on the given connection (TCP.UNA from
-    //# [RFC793]) and (e) the advertised window in the incoming acknowledgment equals the advertised
-    //# window in the last incoming acknowledgment.
-    //= https://www.rfc-editor.org/rfc/rfc5681#section-3.2
-    //= reason=Integrated advancing/ineligible ACK reset trace denies premature retransmission and checks repair sequence at the third eligible duplicate after reset. Initial NewReno guard is separately asserted, not waived as a duplicate-eligibility exception.
-    //# The fast retransmit algorithm uses the arrival of 3 duplicate ACKs (as defined in section 2,
-    //# without any intervening ACKs which move SND.UNA) as an indication that a segment has been lost.
-    //# After receiving 3 duplicate ACKs, TCP performs a retransmission of what appears to be the
-    //# missing segment, without waiting for the retransmission timer to expire.
     //= https://www.rfc-editor.org/rfc/rfc3042#section-2
     //= reason=Reset consecutive duplicate/grant state on advancing or ineligible ACKs, ECN/RTO and SACK overflow. duplicate_ack_eligibility_and_intervening_advancement_reset asserts no premature third-ACK repair; outstanding limited_sent retention after partial cumulative ACK is separately RFC5681 evidence.
     //# When a TCP sender has previously unsent data queued for transmission it SHOULD use the
@@ -13692,20 +13785,17 @@ impl Connection {
     //# is never retransmitted too early, i.e., less than one RTO after the previous
     //# transmission of that segment.
     //= https://www.rfc-editor.org/rfc/rfc6298#section-5
-    //= reason=Partial evidence only; TODO remains. Validated advancing cumulative ACK; updates eligible sample, then disables RTO for zero flight or restarts at now+current RTO. Zero-window arm_work can select persist; SACK/RACK delivery alone is not cumulative ACK progress.
-    //# The following is the RECOMMENDED algorithm for managing the retransmission timer:
+    //= reason=Validated advancing cumulative ACK; re-initializes RTO to >=3s upon post-SYN-timeout 3WHS completion, updates eligible RTT sample, and disables RTO for zero flight or restarts at now+current RTO.
+    //# The following is the RECOMMENDED algorithm for managing the
+    //# retransmission timer:
+
     //= https://www.rfc-editor.org/rfc/rfc6298#section-5
-    //= reason=Partial evidence only; TODO remains. Validated advancing cumulative ACK; updates eligible sample, then disables RTO for zero flight or restarts at now+current RTO. Zero-window arm_work can select persist; SACK/RACK delivery alone is not cumulative ACK progress.
-    //# (5.7) If the timer expires awaiting the ACK of a SYN segment and the TCP
-    //# implementation is using an RTO less than 3 seconds, the RTO MUST be re-initialized to
-    //# 3 seconds when data transmission begins (i.e., after the three-way handshake
-    //# completes).
-    //= https://www.rfc-editor.org/rfc/rfc6298#section-3
-    //= reason=Conservative one-per-causal-RTT policy intentionally declines suggested many-per-window samples: RFC7323 section4.2 reports limited RTO benefit and fixed-weight history truncation. Large sliding flights and dense SACK delivery count one actual estimator update per round; rate-adjusted weights would be required before increasing rate.
-    //# However, when using the timestamp option, each ACK can be used as an RTT sample. RFC
-    //# 1323 [JBB92] suggests that TCP connections utilizing large congestion windows should
-    //# take many RTT samples per window of data to avoid aliasing effects in the estimated
-    //# RTT.
+    //= reason=On handshake completion (syn_ack) after SYN/SYN-ACK timeout, accept_ack_inner re-initializes self.rtt's internal RTO to max(current, 3s) so subsequent data/FIN backoff doubles from 3s and pacing/GSO observe >=3s.
+    //# (5.7) If the timer expires awaiting the ACK of a SYN segment and the
+    //# TCP implementation is using an RTO less than 3 seconds, the RTO
+    //# MUST be re-initialized to 3 seconds when data transmission
+    //# begins (i.e., after the three-way handshake completes).
+
     //= https://www.rfc-editor.org/rfc/rfc6298#section-5
     //= reason=Validated advancing cumulative ACK; updates eligible sample, then disables RTO for zero flight or restarts at now+current RTO. Zero-window arm_work can select persist; SACK/RACK delivery alone is not cumulative ACK progress.
     //# (5.2) When all outstanding data has been acknowledged, turn off the retransmission
@@ -13803,6 +13893,10 @@ impl Connection {
         let startup_scalar_allowed = !DRAINED && !self.rack.valid();
         if syn_ack {
             self.cold.syn_delivered = true;
+            if self.syn_timed_out {
+                self.rtt
+                    .reinit_min_rto(self.config.timebase.ticks_from_us(3_000_000));
+            }
             self.cold.syn_data_acked |=
                 self.cold.syn_payload_sent != 0 && ack.after(self.cold.iss.wrapping_add(1));
             self.cold.syn_data_fully_acked |= self.cold.syn_payload_sent != 0
@@ -13833,12 +13927,7 @@ impl Connection {
         if !DRAINED {
             self.rack.trim_cumulative(ack);
         }
-        if !DRAINED
-            && self.limited_sent != 0
-            && (self.sack_recovery_enabled()
-                || ece
-                || self.congestion.has_abe_ecn_pending())
-        {
+        if !DRAINED && self.limited_sent != 0 {
             self.duplicate_acks = 0;
             self.limited_pending = false;
             self.prune_limited_transmit(ack, false);
@@ -13973,6 +14062,7 @@ impl Connection {
             //# retransmitted data, or (b) an RTO passes without detecting
             //# additional losses.
             if (!response_handshake || syn_ack)
+                && !(syn_ack && self.syn_timed_out)
                 && (!self.timestamps || echo == Some(self.timestamp_value(sent)))
             {
                 let sample = self
@@ -15379,16 +15469,12 @@ impl Connection {
     //# is never retransmitted too early, i.e., less than one RTO after the previous
     //# transmission of that segment.
     //= https://www.rfc-editor.org/rfc/rfc6298#section-5
-    //= reason=Partial evidence only; TODO remains. Successful encode commit only; ordinary data starts an absent RTO and retransmission re-arms it. SYN/FIN count as sequence space. RACK/TLP loss detection and persist are separate paths, not evidence for literal RTO timing in every profile.
-    //# The following is the RECOMMENDED algorithm for managing the retransmission timer:
-    //= https://www.rfc-editor.org/rfc/rfc6298#section-3
-    //= reason=Partial evidence only; TODO remains. Successful encode commit only; ordinary data starts an absent RTO and retransmission re-arms it. SYN/FIN count as sequence space. RACK/TLP loss detection and persist are separate paths, not evidence for literal RTO timing in every profile.
-    //# However, when using the timestamp option, each ACK can be used as an RTT sample. RFC
-    //# 1323 [JBB92] suggests that TCP connections utilizing large congestion windows should
-    //# take many RTT samples per window of data to avoid aliasing effects in the estimated
-    //# RTT.
+    //= reason=Successful encode commit only; ordinary data starts an absent RTO and retransmission re-arms it. SYN/FIN count as sequence space. RACK/TLP loss detection and persist are separate paths, not evidence for literal RTO timing in every profile.
+    //# The following is the RECOMMENDED algorithm for managing the
+    //# retransmission timer:
+
     //= https://www.rfc-editor.org/rfc/rfc6298#section-5
-    //= reason=Partial evidence only; TODO remains. Successful encode commit only; ordinary data starts an absent RTO and retransmission re-arms it. SYN/FIN count as sequence space. RACK/TLP loss detection and persist are separate paths, not evidence for literal RTO timing in every profile.
+    //= reason=Successful encode commit only; ordinary data starts an absent RTO and retransmission re-arms it. SYN/FIN count as sequence space. RACK/TLP loss detection and persist are separate paths, not evidence for literal RTO timing in every profile.
     //# (5.1) Every time a packet containing data is sent (including a retransmission), if the
     //# timer is not running, start it running so that it will expire after RTO seconds (for
     //# the current value of RTO).
@@ -15401,10 +15487,6 @@ impl Connection {
     //# (5.6) Start the retransmission timer, such that it expires after RTO seconds (for the
     //# value of RTO after the doubling operation outlined in 5.5).
     //= https://www.rfc-editor.org/rfc/rfc6582#section-3.2
-    //= reason=Partial evidence only; TODO remains. Successful encode commit only; ordinary data starts an absent RTO and retransmission re-arms it. SYN/FIN count as sequence space. RACK/TLP loss detection and persist are separate paths, not evidence for literal RTO timing in every profile.
-    //# The procedures specified in Section 3.2 of [RFC5681] are followed, with the
-    //# modifications listed below.
-    //= https://www.rfc-editor.org/rfc/rfc6582#section-3.2
     //= reason=NewReno partial ACK schedules retx_pending; committed output starts at snd_una. newreno_partial_ack_wire_timer_and_exit_boundaries asserts each missing sequence/payload, continued recovery and failed-output rollback, including wrap.
     //# In this case, retransmit the first unacknowledged segment.
     //= https://www.rfc-editor.org/rfc/rfc6582#section-3.2
@@ -15416,24 +15498,18 @@ impl Connection {
     //# avoid a possible burst of data when leaving fast recovery, in case the amount of new
     //# data that the sender is eligible to send due to the new value of the congestion window
     //# is large.
-    //= https://www.rfc-editor.org/rfc/rfc5681#section-3.2
-    //= reason=Non-SACK Limited Transmit: each of first two duplicate ACKs yields one unsent SMSS; output then stops, total extra flight is two MSS, and third ACK threshold excludes those bytes. SACK fresh-evidence gating is tested separately; not a PRR output claim.
-    //# On the first and second duplicate ACKs received at a sender, a TCP SHOULD send a segment
-    //# of previously unsent data per [RFC3042] provided that the receiver's advertised window
-    //# allows, the total FlightSize would remain less than or equal to cwnd plus 2*SMSS, and
-    //# that new data is available for transmission.
-    //= https://www.rfc-editor.org/rfc/rfc5681#section-2
-    //= reason=Ordinary new data uses min(rwnd,cwnd)-flight; section3.2 Limited Transmit extends cwnd by at most two MSS. Negotiated SACK selects RFC6675 pipe, RFC9937 PRR selects exact byte credit, RACK selects RFC8985 modified pipe, and TLP permits one accounted probe. retry_limit restricts old-data receive-window exceptions; zero-window output is only the prescribed probe. output_policy wire matrix tests these choices, not section4.3 half-flight packet counts.
-    //# At any given time, a TCP MUST NOT send data with a sequence number higher than the sum of the highest acknowledged sequence number and the minimum of cwnd and rwnd.
     //= https://www.rfc-editor.org/rfc/rfc5681#section-3.1
     //= reason=Shared congestion ACK/timeout processing selects slow start or byte-counting avoidance; ordinary output uses their computed cwnd, including reduced-cwnd recovery exit. Selected advanced recovery/probe budgets are tested separately in output_policy.
     //# The slow start and congestion avoidance algorithms MUST be used by a TCP sender to control the amount of outstanding data being injected into the network.
-    //= https://www.rfc-editor.org/rfc/rfc5681#section-3
-    //= reason=Selected algorithm evidence, not a blanket exception: ordinary min windows, controlled Limited Transmit, non-RACK/non-PRR RFC6675 pipe, RFC9937 PRR byte credit, RFC8985 modified RACK recovery and one accounted TLP probe; retry_limit allows only prescribed old-data retry exceptions. output_policy asserts exact output and exhaustion. Section4.3 literal segment-count TODO remains independent.
-    //# In some situations, it may be beneficial for a TCP sender to be more conservative than the algorithms allow; however, a TCP MUST NOT be more aggressive than the following algorithms allow (that is, MUST NOT send data when the value of cwnd computed by the following algorithms would not allow the data to be sent).
     //= https://www.rfc-editor.org/rfc/rfc3168#section-6.1.2
     //= reason=ACK/eligible duplicate ACK/RTO output follows the selected ordinary congestion algorithm or negotiated advanced-recovery budget, with RFC8985 one-probe extension; output_policy and ECN wire traces test those paths. Not whole RFC2581/5681 compliance or a section4.3 half-flight claim.
     //# TCP follows existing algorithms for sending data packets in response to incoming ACKs, multiple duplicate acknowledgments, or retransmit timeouts [RFC2581].
+
+    //= https://www.rfc-editor.org/rfc/rfc2018#section-3
+    //= reason=Kind 5 SACK option emission is gated on !syn && self.synchronized() && self.sack_send (excluding Closed, SynSent, SynReceived, and TimeWait), and incoming Kind 5 is processed only on synchronized ACK input.
+    //# The SACK option is to be used to convey extended acknowledgment
+    //# information from the receiver to the sender over an established TCP
+    //# connection.
     #[cfg(test)]
     pub(crate) fn transmit(
         &mut self,
@@ -17061,6 +17137,11 @@ impl Connection {
                         .rescue_rxt
                         .is_none_or(|end| self.snd_una.after(end))
                     {
+                        //= https://www.rfc-editor.org/rfc/rfc6675#section-4
+                        //= reason=Negotiated non-RACK/non-PRR SACK: Rule (4) tail rescue runs strictly after Rules (1)-(3) fail when outstanding unSACKed data exists, allowing at most one rescue per loss recovery entry.
+                        //# (4) If the conditions for (1), (2), and (3) fail, but there exists
+                        //# outstanding unSACKed data, we provide the opportunity for a
+                        //# single "rescue" retransmission per entry into loss recovery.
                         sack_segment = self
                             .scoreboard
                             .tail_hole(self.snd_una, self.data_high(), repair_packet_mss as u32)
@@ -17427,6 +17508,12 @@ impl Connection {
             //# The amount of outstanding data would remain less than or equal to the congestion window
             //# plus 2 segments. In other words, the sender can only send two segments beyond the
             //# congestion window (cwnd).
+
+            //= https://www.rfc-editor.org/rfc/rfc5681#section-3.2
+            //= reason=Local cwnd_limit extends admission for pre-recovery Limited Transmit without modifying stored cwnd; limited_transmit_is_one_packet_per_duplicate_and_excluded_from_threshold asserts cwnd invariance.
+            //# Further, the
+            //# TCP sender MUST NOT change cwnd to reflect these two segments
+            //# [RFC3042].
             let cwnd_limit = if self.limited_pending {
                 cwnd.saturating_add(2 * self.mss as u32)
             } else {
@@ -17505,6 +17592,28 @@ impl Connection {
                 //= https://www.rfc-editor.org/rfc/rfc9293#section-3.7.4
                 //# In all cases, sending data is also subject to
                 //# the limitation imposed by the slow start algorithm [8].
+
+                //= https://www.rfc-editor.org/rfc/rfc5681#section-2
+                //= reason=Ordinary and active fast-recovery transmission is capped by min(cwnd, rwnd) - flight (limited_pending is never armed during active fast recovery); fast_recovery_post_reset_dupacks_never_rearm_limited_transmit_or_overshoot_cwnd and ordinary_output_policy_matrix verify no overshoot beyond min(cwnd, rwnd).
+                //# At any given time, a TCP MUST NOT send
+                //# data with a sequence number higher than the sum of the highest
+                //# acknowledged sequence number and the minimum of cwnd and rwnd.
+
+                //= https://www.rfc-editor.org/rfc/rfc5681#section-3.1
+                //= reason=Each Connection maintains per-connection cwnd and rwnd (snd_wnd) and bounds ordinary transmission by min(cwnd, rwnd); ordinary_output_policy_matrix tests both rwnd < cwnd and rwnd > cwnd.
+                //# To implement these algorithms, two variables are
+                //# added to the TCP per-connection state.  The congestion window (cwnd)
+                //# is a sender-side limit on the amount of data the sender can transmit
+                //# into the network before receiving an acknowledgment (ACK), while the
+                //# receiver's advertised window (rwnd) is a receiver-side limit on the
+                //# amount of outstanding data.  The minimum of cwnd and rwnd governs
+                //# data transmission.
+
+                //= https://www.rfc-editor.org/rfc/rfc5681#section-3.2
+                //= reason=During active fast recovery, limited_pending stays false so unsent data is admitted strictly against min(cwnd, rwnd) - flight (1*SMSS per Step 4 inflation); fourth_duplicate_grants_fresh_mss_only_with_both_windows and fast_recovery_post_reset_dupacks_never_rearm_limited_transmit_or_overshoot_cwnd verify exact admission and no overshoot.
+                //# When previously unsent data is available and the new value of
+                //# cwnd and the receiver's advertised window allow, a TCP SHOULD
+                //# send 1*SMSS bytes of previously unsent data.
                 self.snd_wnd.min(cwnd_limit).saturating_sub(self.flight()) as usize
             };
             startup_room = if OFFERED {
@@ -19673,6 +19782,11 @@ impl Connection {
     //# Because segments may be lost due to errors
     //# (checksum test failure) or network congestion, TCP uses
     //# retransmission to ensure delivery of every segment.
+
+    //= https://www.rfc-editor.org/rfc/rfc2018#section-5.1
+    //= reason=Connection::timeout preserves the RTO timer as the fallback loss detector on SACK connections, clearing prior SACK advice, backing off RTO, and retransmitting from snd_una.
+    //# The use of time-outs as a fall-back mechanism for detecting dropped
+    //# packets is unchanged by the SACK option.
     pub(crate) fn timeout(&mut self, now: Instant) -> Result<(), Error> {
         self.update_time(now)?;
         if let Some(p) = &mut self.cold.pmtud {
@@ -21778,6 +21892,12 @@ pub(crate) fn install_congestion_undo_state(
     }
 }
 
+//= https://www.rfc-editor.org/rfc/rfc2018#section-5.1
+//= reason=Loss recovery requires duplicate_acks >= 3 or RFC 6675 IsLost(HighACK+1) (>=3 discontiguous SACK ranges or >2*SMSS bytes SACKed), never triggering on a single ACK reporting a lone out-of-order segment.
+//# In particular, to
+//# preserve robustness in the presence of packets reordered by the
+//# network, recovery is not triggered by a single ACK reporting out-of-
+//# order packets at the receiver.
 #[inline]
 pub(crate) fn should_trigger_post_undo_sack_recovery(
     rack_enabled: bool,

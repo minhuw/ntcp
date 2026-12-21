@@ -17,18 +17,18 @@ inventory = "duvet/rfc9293-inventory.json"
 [[rfc]]
 id = 2018
 document_status = "Standards Track"
-scope_kind = "extracted-requirements"
-scope = "Document keyword requirements plus manual supplements; no full operative audit"
+scope_kind = "full-operative"
+scope = "Full operative document: TCP SACK-Permitted (Kind 4) and SACK (Kind 5) option wire formats, simplex negotiation, receiver SACK block selection/recency ordering, sender SACK scoreboard/retransmission/RTO fallback and congestion-control preservation, and advisory SACK reneging rules (Sections 1-11); Linux-compatible receive-memory drop behavior is recorded as explicit exceptions"
 extraction = "all"
-inventory = "duvet/rfc2018-additions.toml"
+inventory = "duvet/rfc2018-inventory.json"
 
 [[rfc]]
 id = 6675
 document_status = "Standards Track"
-scope_kind = "extracted-requirements"
-scope = "Document keyword requirements plus manual supplements; no full operative audit"
+scope_kind = "full-operative"
+scope = "Full operative document: conservative SACK-based loss recovery definitions and scoreboard data structure, Update/IsLost/SetPipe/NextSeg (Rules 1-4 including single tail rescue) routines, duplicate-ACK Limited Transmit, loss-recovery entry/continuation/exit, RTO scoreboard expunge and RecoveryPoint update, and recovery retransmission timer management for negotiated non-RACK/non-PRR SACK (Sections 1-11); zero exceptions"
 extraction = "all"
-inventory = "duvet/rfc6675-additions.toml"
+inventory = "duvet/rfc6675-inventory.json"
 
 [[rfc]]
 id = 8985
@@ -49,26 +49,26 @@ inventory = "duvet/rfc9937-additions.toml"
 [[rfc]]
 id = 6298
 document_status = "Standards Track"
-scope_kind = "extracted-requirements"
-scope = "Document keyword requirements plus manual supplements; no full operative audit"
+scope_kind = "full-operative"
+scope = "Full operative document: TCP retransmission timer state variables, SRTT/RTTVAR/RTO initialization and smoothing equations, clock granularity rounding, Karn's algorithm and timestamp RTT disambiguation, timer lifecycle, exponential backoff, and post-SYN-timeout 3-second re-initialization (Sections 1-9, Appendix A, and Abstract); approved subsecond Linux-compatibility floor, declined optional multi-sample/backoff-clear features, and historical/keyword statements are recorded as explicit exceptions"
 extraction = "all"
-inventory = "duvet/rfc6298-additions.toml"
+inventory = "duvet/rfc6298-inventory.json"
 
 [[rfc]]
 id = 5681
 document_status = "Standards Track"
-scope_kind = "extracted-requirements"
-scope = "Document keyword requirements plus manual supplements; no full operative audit"
+scope_kind = "full-operative"
+scope = "Full operative document: TCP congestion control definitions (SMSS/RMSS/cwnd/rwnd/FlightSize/duplicate ACK), slow start and byte-counting congestion avoidance, initial window and loss/RTO ssthresh equations, fast retransmit, fast recovery and Limited Transmit, idle restart, delayed/immediate ACK generation, advanced loss-recovery principles, and ACK-division security mitigations (Sections 1-9); unselected optional equation (3) and artificial-inflation cap, selected PRR/legacy RFC 6675 half-flight boundary, RFC 1122 meta-clarifications, and historical/keyword statements are recorded as explicit exceptions"
 extraction = "all"
-inventory = "duvet/rfc5681-additions.toml"
+inventory = "duvet/rfc5681-inventory.json"
 
 [[rfc]]
 id = 6582
 document_status = "Standards Track"
-scope_kind = "extracted-requirements"
-scope = "Document keyword requirements plus manual supplements; no full operative audit"
+scope_kind = "full-operative"
+scope = "Full operative document: NewReno fast recovery modification for non-SACK TCP including recover initialization and wrap maintenance, strict >recover reentry guard, Option (1) full-ACK cwnd deflation and exit, partial-ACK retransmission/deflation/timer reset and continued fast recovery, RTO recover update, immediate out-of-order/hole-fill receiver ACKs, separate fast-recovery state tracking, and post-exit growth suppression (Sections 1-10 and Appendices A-B); unselected Option (2) burst mitigation and declined post-RTO ACK/timestamp heuristics (with verified erratum 6871 noted) are recorded as explicit exceptions"
 extraction = "all"
-inventory = "duvet/rfc6582-additions.toml"
+inventory = "duvet/rfc6582-inventory.json"
 
 [[rfc]]
 id = 6928
@@ -105,10 +105,10 @@ inventory = "duvet/rfc3168-additions.toml"
 [[rfc]]
 id = 5961
 document_status = "Standards Track"
-scope_kind = "extracted-requirements"
-scope = "Document keyword requirements plus manual supplements; no full operative audit"
+scope_kind = "full-operative"
+scope = "Full operative document: blind in-window RST exact-match/challenge-ACK mitigation, synchronized SYN challenge-ACK and peer restart recovery, blind data/FIN ACK-bound mitigation with MAX.SND.WND tracking, and tunable per-connection challenge-ACK throttling (Sections 1-13); superseded RFC 793 quotes, declined optional hardcoded-window/hostile-network heuristics, external security caveats, and terminology/rationale clauses are recorded as explicit exceptions"
 extraction = "all"
-inventory = "duvet/rfc5961-additions.toml"
+inventory = "duvet/rfc5961-inventory.json"
 
 [[rfc]]
 id = 3042

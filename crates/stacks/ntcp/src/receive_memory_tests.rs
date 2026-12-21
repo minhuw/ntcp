@@ -51,17 +51,26 @@ fn collapse_copies_bloated_frames_within_limit_and_limit_follows_measured_ratio(
     assert_eq!(limit(&b), 65536 * (2304 + RX_ENTRY_TRUESIZE) / 1460);
 }
 
-#[test]
 //= https://www.rfc-editor.org/rfc/rfc2018#section-8
 //= type=test
 //= reason=Out-of-order frames reported in SACK blocks are dropped from the top past the limit (TCP_OFO_QUEUE_PRUNE, OfoPruned).
 //# The data receiver MAY elect not to keep data which it has reported in a SACK
 //# option.
+
 //= https://www.rfc-editor.org/rfc/rfc2018#section-8
 //= type=test
 //= reason=The ACK after the prune reports no block above the highest frame still held.
 //# * Except for the newest segment, all SACK blocks MUST NOT report any old
 //# data which is no longer actually held by the receiver.
+
+//= https://www.rfc-editor.org/rfc/rfc2018#section-3
+//= type=test
+//= reason=Advisory SACK allows the receiver to discard previously SACKed out-of-order frames under receive memory pressure and reset SACK reporting.
+//# The SACK option is advisory, in that, while it notifies the data
+//# sender that the data receiver has received the indicated segments,
+//# the data receiver is permitted to later discard data which have been
+//# reported in a SACK option.
+#[test]
 fn prune_drops_out_of_order_frames_from_the_top_and_resets_sack() {
     let (mut a, mut b, client, server) = pair(2048, true);
     let sent = segments(&mut a, client, 61, 1);

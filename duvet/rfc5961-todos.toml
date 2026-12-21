@@ -1,1 +1,85 @@
-# Missing-TS SYN gaps closed by narrowly scoped challenge/drop policy.
+# Full operative RFC 5961 exceptions; exact 1:1 mirror of exception rows in duvet/rfc5961-inventory.json.
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc5961#section-2"
+reason = "Keyword definition is omitted by automatic extraction; it governs requirement interpretation, not runtime behavior. No implementation/test claim."
+quote = '''
+The key words "MUST", "MUST NOT", "REQUIRED", "SHALL", "SHALL NOT", "SHOULD", "SHOULD NOT", "RECOMMENDED", "MAY", and "OPTIONAL" in this document are to be interpreted as described in [RFC2119].
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc5961#section-2"
+reason = "Terminology convention, not runtime behavior; operative TCP state/sequence conditions are separately audited."
+quote = '''
+TCP terminology should be interpreted as described in [RFC0793].
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc5961#section-3.2"
+reason = "Historical description, replaced immediately by RFC5961 mitigation steps. Verified erratum 4845 corrects inequalities to SEG.SEQ < RCV.NXT || SEG.SEQ >= RCV.NXT+RCV.WND; retain original exact quote for traceability, not implementation claim."
+quote = '''
+1) If the RST bit is set and the sequence number is outside the current receive window (SEG.SEQ <= RCV.NXT || SEG.SEQ > RCV.NXT+ RCV.WND), silently drop the segment.
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc5961#section-3.2"
+reason = "Quoted prior behavior is replaced by exact-next reset/challenge rules; implementing this historical rule would contradict the selected mitigation."
+quote = '''
+2) If the RST bit is set and the sequence number is acceptable, i.e., (RCV.NXT <= SEG.SEQ < RCV.NXT+RCV.WND), then reset the connection.
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc5961#section-4.2"
+reason = "Historical RFC 793 description, immediately superseded by the RFC 5961 Section 4.2 replacement rule below which sends a challenge ACK irrespective of sequence number; retained for traceability alongside 5961-A014, not an independent implementation claim."
+quote = '''
+1) If the SYN bit is set and the sequence number is outside the expected window, send an ACK back to the sender.
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc5961#section-4.2"
+reason = "Prior synchronized SYN reset rule is replaced by challenge ACK/drop; not a current implementation obligation."
+quote = '''
+2) If the SYN bit is set and the sequence number is acceptable, i.e., (RCV.NXT <= SEG.SEQ < RCV.NXT+RCV.WND), then send a RST segment to the sender.
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc5961#section-5.2"
+reason = "Optional hardcoded-window alternative not selected: implementation uses maximum observed peer window. Scaled observed history and ACK lower bounds are asserted; this alternative is not a waiver of ACK validation."
+quote = '''
+Implementations can also chose to hard code the MAX.SND.WND value to the maximum permissible window size, i.e., 65535 in the absence of window scaling. In the presence of the window scaling option, the value becomes (MAX.SND.WND << Snd.Wind.Scale).
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc5961#section-6"
+reason = "Section 6 explains the SHOULD/SHOULD/MAY levels already audited in operative sections 3.2/4.2/5.2, rather than adding a wire or runtime rule. Mitigations are selected; their conditional MUSTs are not waived."
+quote = '''
+As described in the above sections, recommendation levels for RST, SYN, and DATA are tagged as SHOULD, SHOULD, and MAY, respectively.
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc5961#section-6"
+reason = "Section 6 explains the SHOULD/SHOULD/MAY levels already audited in operative sections 3.2/4.2/5.2, rather than adding a wire or runtime rule. Mitigations are selected; their conditional MUSTs are not waived."
+quote = '''
+The reason that DATA mitigation is tagged as MAY, even though it increased the TCP robustness in general is because, the DATA injection is perceived to be more difficult (twice as unlikely) when compared to RST and SYN counterparts.
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc5961#section-7"
+reason = "Optional operational heuristic (\"may\") not selected: ntcp records per-segment drop reasons (TcpReset, TcpInvalidSyn, TcpTooOldAck, TcpAckUnsentData) for rejected challenge triggers and declines adding a separate hostile-network alarm or throttle-invocation detector in the TCP core."
+quote = '''
+An implementation may take an excessive number of invocations of the throttling mechanism as an indication that network conditions are unusual or hostile.
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc5961#section-10"
+reason = "Security caveat for integration and threat assessment; does not require a new wire algorithm and does not waive any selected mitigation MUST."
+quote = '''
+Implementers also should be aware that the attacks detailed in this specification are not the only attacks available to an off-path attacker and that the counter measures described herein are not a comprehensive defense against such attacks.
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc5961#section-10"
+reason = "External system security review obligation, not a TCP wire algorithm. This audit does not claim complete on/off-path or ICMP attack prevention; ACK-validation gaps remain separately open."
+quote = '''
+Administrators and implementers should consider the other attack vectors and determine appropriate mitigations in securing their systems.
+'''

@@ -5409,6 +5409,23 @@ impl Endpoint {
     //# reset has sequence number zero and the ACK field is set to the
     //# sum of the sequence number and segment length of the incoming
     //# segment.  The connection remains in the CLOSED state.
+
+    //= https://www.rfc-editor.org/rfc/rfc5961#section-3.2
+    //# In cases where the remote peer did generate a RST, but it fails to
+    //# meet the above criteria (the RST sequence number was within the
+    //# window but NOT the exact expected sequence number), when the
+    //# challenge ACK is sent back, it will no longer have the transmission
+    //# control block (TCB) related to this connection and hence as per
+    //# [RFC0793], the remote peer will send a second RST back.  The sequence
+    //# number of the second RST is derived from the acknowledgment number of
+    //# the incoming ACK.  This second RST, if it reaches the sender, will
+    //# cause the connection to be aborted since the sequence number would
+    //# now be an exact match.
+    //#
+    //# A valid RST received out of order would still generate a challenge
+    //# ACK in response.  If this RST happens to be a genuine one, the other
+    //# end would send an RST with an exact sequence number match that would
+    //# cause the connection to be dropped.
     fn reset_for(
         &mut self,
         ip: IpMetadata,

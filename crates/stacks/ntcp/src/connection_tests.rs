@@ -896,23 +896,26 @@ fn enhanced_exit_uses_avoidance_below_threshold_until_rto() {
     }
 }
 
-#[test]
 //= https://www.rfc-editor.org/rfc/rfc5681#section-3.1
 //= type=test
 //= reason=Actual bounded flight output followed one RTT later by delayed or one-byte divided ACKs: exact cumulative byte ledger and at most one SMSS increase for each of three flights, including wrap.
 //# * SHOULD increment cwnd per equation (2) once per RTT
+
 //= https://www.rfc-editor.org/rfc/rfc5681#section-3.1
 //= type=test
 //= reason=Actual bounded flight output followed one RTT later by delayed or one-byte divided ACKs: exact cumulative byte ledger and at most one SMSS increase for each of three flights, including wrap.
 //# * MUST NOT increment cwnd by more than SMSS bytes
+
 //= https://www.rfc-editor.org/rfc/rfc5681#section-3.1
 //= type=test
 //= reason=Actual bounded flight output followed one RTT later by delayed or one-byte divided ACKs: exact cumulative byte ledger and at most one SMSS increase for each of three flights, including wrap.
 //# Note that during congestion avoidance, cwnd MUST NOT be
+
 //= https://www.rfc-editor.org/rfc/rfc5681#section-3.1
 //= type=test
 //= reason=Connection ACK parsing frees only new cumulative payload bytes, with one-byte division and delayed cumulative ACK byte ledger through wrap; data_flight_excludes_control_and_retains_sacked_payload separately excludes FIN ACK growth and SACK-only release.
 //# where N is the number of previously unacknowledged bytes acknowledged in the incoming ACK.
+
 //= https://www.rfc-editor.org/rfc/rfc5681#section-3.1
 //= type=test
 //= reason=Actual bounded flight output followed one RTT later by delayed or one-byte divided ACKs: exact cumulative byte ledger and at most one SMSS increase for each of three flights, including wrap.
@@ -923,6 +926,23 @@ fn enhanced_exit_uses_avoidance_below_threshold_until_rto() {
 //# congestion avoidance, cwnd MUST NOT be increased by more than SMSS bytes per RTT. This method
 //# both allows TCPs to increase cwnd by one segment per RTT in the face of delayed ACKs and
 //# provides robustness against ACK Division attacks.
+
+//= https://www.rfc-editor.org/rfc/rfc5681#section-3.1
+//= type=test
+//= reason=Asserts exact +1 SMSS per RTT congestion avoidance growth across 3 consecutive full-window flights under delayed and divided ACKs.
+//# During congestion avoidance, cwnd is incremented by roughly 1 full-
+//# sized segment per round-trip time (RTT).  Congestion avoidance
+//# continues until congestion is detected.
+
+//= https://www.rfc-editor.org/rfc/rfc5681#section-3.1
+//= type=test
+//= reason=Asserts wire RTO collapses cwnd to 1*SMSS, grows via slow start to ssthresh (1000->2000), and switches to congestion avoidance for the next 3 RTT flights.
+//# Therefore, after
+//# retransmitting the dropped segment the TCP sender uses the slow start
+//# algorithm to increase the window from 1 full-sized segment to the new
+//# value of ssthresh, at which point congestion avoidance again takes
+//# over.
+#[test]
 fn congestion_avoidance_rtt_flights_resist_delayed_and_divided_acks() {
     for divided in [false, true] {
         let (mut a, _) = pair(config(32768, 1000), u32::MAX - 2000);
@@ -1234,6 +1254,292 @@ fn newreno_partial_ack_wire_timer_and_exit_boundaries() {
             let pkts = drain_pkts(&mut a, 130);
             for (k, p) in pkts.iter().enumerate() { let off = 40 + fresh + k * 4; assert_eq!((p.seq(), &p.p[..]), (s_u(base, off as u32), &data[off..off + 4])); }
             assert_eq!((pkts.len(), a.flight()), (if fresh == 4 { 1 } else { 2 }, 8));
+        }
+    }
+}
+
+//= https://www.rfc-editor.org/rfc/rfc5681#section-2
+//= type=test
+//= reason=Exercises Reno and NewReno active fast recovery after window update, duplex data ACK, OOO data ACK, and NewReno partial ACK; verifies duplicate ACKs never re-arm Limited Transmit or send data beyond SND.UNA + min(cwnd, rwnd).
+//# At any given time, a TCP MUST NOT send
+//# data with a sequence number higher than the sum of the highest
+//# acknowledged sequence number and the minimum of cwnd and rwnd.
+
+//= https://www.rfc-editor.org/rfc/rfc5681#section-3
+//= type=test
+//= reason=Verifies active Reno and NewReno fast recovery never transmits data when flight >= cwnd after post-reset duplicate ACKs (no +2*SMSS Limited Transmit overshoot).
+//# In some situations, it may be
+//# beneficial for a TCP sender to be more conservative than the
+//# algorithms allow; however, a TCP MUST NOT be more aggressive than the
+//# following algorithms allow (that is, MUST NOT send data when the
+//# value of cwnd computed by the following algorithms would not allow
+//# the data to be sent).
+
+//= https://www.rfc-editor.org/rfc/rfc5681#section-3.2
+//= type=test
+//= reason=Verifies Limited Transmit applies only outside fast recovery; 1st/2nd duplicate ACKs after window update, duplex/OOO ACK, or NewReno partial ACK during active fast recovery never arm limited_pending or send beyond cwnd.
+//# On the first and second duplicate ACKs received at a sender, a
+//# TCP SHOULD send a segment of previously unsent data per [RFC3042]
+//# provided that the receiver's advertised window allows, the total
+//# FlightSize would remain less than or equal to cwnd plus 2*SMSS,
+//# and that new data is available for transmission.
+
+//= https://www.rfc-editor.org/rfc/rfc5681#section-3.2
+//= type=test
+//= reason=Verifies Step 5 emits 1*SMSS of unsent data only once Step 4 cwnd inflation and rwnd allow (flight < min(cwnd, rwnd)) and emits nothing while flight >= cwnd or flight >= rwnd even after counter resets.
+//# When previously unsent data is available and the new value of
+//# cwnd and the receiver's advertised window allow, a TCP SHOULD
+//# send 1*SMSS bytes of previously unsent data.
+
+//= https://www.rfc-editor.org/rfc/rfc6582#section-3.2
+//= type=test
+//= reason=Verifies non-SACK NewReno follows RFC 5681 section 3.2 Step 4/5 without re-arming Limited Transmit across window updates, duplex/OOO ACKs, and partial ACKs during active fast recovery.
+//# The procedures specified in Section 3.2 of [RFC5681] are followed,
+//# with the modifications listed below.
+
+//= https://www.rfc-editor.org/rfc/rfc6582#section-3.2
+//= type=test
+//= reason=Verifies NewReno stays in fast recovery across partial ACKs and handles subsequent duplicate ACKs strictly via Step 4 cwnd += SMSS without re-arming Limited Transmit or overshooting cwnd.
+//# Do not exit the fast
+//# recovery procedure (i.e., if any duplicate ACKs subsequently
+//# arrive, execute step 4 of Section 3.2 of [RFC5681]).
+
+//= https://www.rfc-editor.org/rfc/rfc6582#section-6
+//= type=test
+//= reason=Verifies active fast recovery relies on separate Congestion::in_fast_recovery() flag rather than duplicate_acks across window updates, duplex/OOO ACKs, and partial ACKs.
+//# An implementation may want to use a separate flag to record whether
+//# or not it is presently in the fast recovery procedure.
+
+//= https://www.rfc-editor.org/rfc/rfc6582#section-6
+//= type=test
+//= reason=Injects window updates, duplex data ACKs, and OOO ACKs that reset duplicate_acks = 0 during active Reno and NewReno fast recovery and verifies subsequent duplicate ACKs never re-arm Limited Transmit or re-enter fast retransmit.
+//# The use of
+//# the value of the duplicate acknowledgment counter for this purpose is
+//# not reliable, because it can be reset upon window updates and out-of-
+//# order acknowledgments.
+#[test]
+fn fast_recovery_post_reset_dupacks_never_rearm_limited_transmit_or_overshoot_cwnd() {
+    for iss in [100u32, u32::MAX - 24] {
+        for alg in [RecoveryAlgorithm::Reno, RecoveryAlgorithm::NewReno] {
+            for reset_kind in [0u8, 1, 2] {
+                let (mut a, _) = primed_pair(
+                    ConnectionConfig {
+                        initial_window: InitialWindow::Iw10,
+                        recovery_algorithm: alg,
+                        sack: false,
+                        rack: false,
+                        prr: false,
+                        ecn: false,
+                        nagle: false,
+                        ..config(128, 4)
+                    },
+                    iss,
+                );
+                ack_una(&mut a, 35, 128);
+                let base = a.snd_una;
+                let data: Vec<u8> = (0..80u8).collect();
+                a.write(&data).unwrap();
+                let _ = tx_n(&mut a, 40, 10);
+                assert_eq!((a.flight(), a.congestion.cwnd()), (40, 40));
+                no_tx(&mut a, 40);
+                // Enter fast recovery via 3 consecutive dupACKs without sending LT segments.
+                for d in 1..=3 {
+                    ack_a(&mut a, 50 + d, base, 128);
+                }
+                assert!(a.congestion.in_fast_recovery() && a.retx_pending && !a.limited_pending);
+                assert_eq!((a.congestion.ssthresh(), a.congestion.cwnd()), (20, 32));
+                let retx = tx(&mut a, 55);
+                assert_eq!((retx.seq(), &retx.p[..], a.flight()), (base.0, &data[..4], 40));
+                no_tx(&mut a, 55);
+
+                // Inject an intervening non-duplicate ACK that resets duplicate_acks = 0.
+                let rcv_nxt = a.receive.next();
+                let cur_wnd = match reset_kind {
+                    0 => {
+                        // Window update (128 -> 124).
+                        ack_a(&mut a, 60, base, 124);
+                        124u16
+                    }
+                    1 => {
+                        // Duplex in-order data ACK.
+                        inject(&mut a, 60, rcv_nxt, base, ACK, 128, b"d");
+                        128u16
+                    }
+                    _ => {
+                        // Out-of-order data ACK (draining immediate pure ACK reply).
+                        inject(&mut a, 60, s_add(rcv_nxt, 4), base, ACK, 128, b"o");
+                        let reply = tx(&mut a, 60);
+                        assert!(reply.p.is_empty());
+                        128u16
+                    }
+                };
+                assert!(a.congestion.in_fast_recovery());
+                assert_eq!((a.duplicate_acks, a.limited_pending, a.congestion.cwnd()), (0, false, 32));
+                no_tx(&mut a, 60);
+
+                // 1st post-reset dupACK: cwnd 32 -> 36, flight == 40 > cwnd -> MUST NOT send.
+                ack_a(&mut a, 65, base, cur_wnd);
+                assert_eq!(
+                    (a.congestion.in_fast_recovery(), a.duplicate_acks, a.limited_pending, a.limited_sent, a.congestion.cwnd()),
+                    (true, 0, false, 0, 36)
+                );
+                no_tx(&mut a, 65);
+
+                // 2nd post-reset dupACK: cwnd 36 -> 40, flight == 40 == cwnd -> MUST NOT send.
+                ack_a(&mut a, 66, base, cur_wnd);
+                assert_eq!(
+                    (a.congestion.in_fast_recovery(), a.duplicate_acks, a.limited_pending, a.limited_sent, a.congestion.cwnd()),
+                    (true, 0, false, 0, 40)
+                );
+                no_tx(&mut a, 66);
+
+                // 3rd post-reset dupACK: cwnd 40 -> 44, flight == 40 < cwnd -> exactly 1*SMSS allowed,
+                // no second ssthresh cut, no re-entry retx, no Limited Transmit accounting.
+                ack_a(&mut a, 67, base, cur_wnd);
+                assert_eq!(
+                    (a.congestion.in_fast_recovery(), a.congestion.ssthresh(), a.retx_pending, a.duplicate_acks, a.limited_pending, a.congestion.cwnd()),
+                    (true, 20, false, 0, false, 44)
+                );
+                let fresh = tx(&mut a, 67);
+                assert_eq!((fresh.seq(), &fresh.p[..], a.flight(), a.limited_sent), (s_u(base, 40), &data[40..44], 44, 0));
+                no_tx(&mut a, 67);
+
+                // Shrink rwnd to 44 (another window update), then another dupACK inflates cwnd to 48 > rwnd:
+                // flight == 44 == min(cwnd, rwnd) -> MUST NOT overshoot rwnd either.
+                let wl_seq = a.wl1;
+                inject(&mut a, 68, wl_seq, base, ACK, 44, b"");
+                inject(&mut a, 69, wl_seq, base, ACK, 44, b"");
+                assert_eq!((a.congestion.cwnd(), a.snd_wnd, a.limited_pending), (48, 44, false));
+                no_tx(&mut a, 69);
+            }
+        }
+
+        // NewReno partial ACK resets duplicate_acks = 0 during active fast recovery:
+        // subsequent 1st, 2nd, and 3rd dupACKs must stay in fast recovery and obey Step 4/5 strictly.
+        let (mut a, _) = primed_pair(
+            ConnectionConfig {
+                initial_window: InitialWindow::Iw10,
+                recovery_algorithm: RecoveryAlgorithm::NewReno,
+                sack: false,
+                rack: false,
+                prr: false,
+                ecn: false,
+                nagle: false,
+                ..config(128, 4)
+            },
+            iss,
+        );
+        ack_una(&mut a, 35, 128);
+        let base = a.snd_una;
+        let data: Vec<u8> = (0..80u8).collect();
+        a.write(&data).unwrap();
+        let _ = tx_n(&mut a, 40, 10);
+        for d in 1..=3 {
+            ack_a(&mut a, 50 + d, base, 128);
+        }
+        let r0 = tx(&mut a, 55);
+        assert_eq!(r0.seq(), base.0);
+        // Partial ACK advances 8 bytes: flight 40 -> 32, cwnd 32 - 8 + 4 = 28 (< flight 32).
+        ack_off(&mut a, 60, base, 8, 128);
+        assert!(a.congestion.in_fast_recovery() && a.retx_pending);
+        assert_eq!((a.flight(), a.congestion.cwnd(), a.duplicate_acks, a.limited_pending), (32, 28, 0, false));
+        let r1 = tx(&mut a, 60);
+        assert_eq!((r1.seq(), &r1.p[..]), (s_u(base, 8), &data[8..12]));
+        no_tx(&mut a, 60);
+
+        // 1st dupACK after partial ACK: cwnd 28 -> 32 == flight -> MUST NOT re-arm LT or send.
+        ack_off(&mut a, 65, base, 8, 128);
+        assert_eq!(
+            (a.congestion.in_fast_recovery(), a.duplicate_acks, a.limited_pending, a.limited_sent, a.congestion.cwnd()),
+            (true, 0, false, 0, 32)
+        );
+        no_tx(&mut a, 65);
+
+        // 2nd dupACK after partial ACK: cwnd 32 -> 36 > flight 32 -> sends exactly 1*SMSS [40..44), then stops.
+        ack_off(&mut a, 66, base, 8, 128);
+        assert_eq!((a.duplicate_acks, a.limited_pending, a.congestion.cwnd()), (0, false, 36));
+        let f1 = tx(&mut a, 66);
+        assert_eq!((f1.seq(), &f1.p[..], a.flight(), a.limited_sent), (s_u(base, 40), &data[40..44], 36, 0));
+        no_tx(&mut a, 66);
+
+        // 3rd dupACK after partial ACK: cwnd 36 -> 40, ssthresh stays 20, sends exactly 1*SMSS [44..48), then stops.
+        ack_off(&mut a, 67, base, 8, 128);
+        assert_eq!(
+            (a.congestion.in_fast_recovery(), a.congestion.ssthresh(), a.retx_pending, a.duplicate_acks, a.limited_pending, a.congestion.cwnd()),
+            (true, 20, false, 0, false, 40)
+        );
+        let f2 = tx(&mut a, 67);
+        assert_eq!((f2.seq(), &f2.p[..], a.flight(), a.limited_sent), (s_u(base, 44), &data[44..48], 40, 0));
+        no_tx(&mut a, 67);
+
+        // Full ACK covering recover exits cleanly.
+        ack_off(&mut a, 70, base, 40, 128);
+        assert!(!a.congestion.in_fast_recovery());
+    }
+}
+
+//= https://www.rfc-editor.org/rfc/rfc6582#section-3.2
+//= type=test
+//= reason=Wire NewReno full-ACK Option (1) test covering both non-degenerate flight regimes above recover: SMSS < FlightSize < ssthresh - SMSS (cwnd = FlightSize + SMSS) and FlightSize + SMSS >= ssthresh (cwnd = ssthresh), across normal and wraparound ISS.
+//# If this ACK acknowledges all of the data up to and including
+//# recover, then the ACK acknowledges all the intermediate segments
+//# sent between the original transmission of the lost segment and
+//# the receipt of the third duplicate ACK.  Set cwnd to either (1)
+//# min (ssthresh, max(FlightSize, SMSS) + SMSS) or (2) ssthresh,
+//# where ssthresh is the value set when fast retransmit was entered,
+//# and where FlightSize in (1) is the amount of data presently
+//# outstanding.
+#[test]
+fn newreno_full_ack_wire_option1_nondegenerate_flight_regimes() {
+    for iss in [100u32, u32::MAX - 24] {
+        // 3 new segments above recover -> FlightSize = 12 (SMSS=4 < 12 < ssthresh-SMSS=16) -> cwnd = 16, emits 1 seg.
+        // 4 new segments above recover -> FlightSize = 16 (16 + 4 == ssthresh=20) -> cwnd = 20, emits 1 seg.
+        // 5 new segments above recover -> FlightSize = 20 (20 + 4 > ssthresh=20) -> cwnd = 20, emits 0 segs.
+        for (extra_segs, expected_cwnd, expected_emitted) in [(3usize, 16u32, 1usize), (4, 20, 1), (5, 20, 0)] {
+            let (mut a, _) = primed_pair(
+                ConnectionConfig {
+                    initial_window: InitialWindow::Iw10,
+                    recovery_algorithm: RecoveryAlgorithm::NewReno,
+                    sack: false,
+                    rack: false,
+                    prr: false,
+                    ecn: false,
+                    nagle: false,
+                    ..config(128, 4)
+                },
+                iss,
+            );
+            ack_una(&mut a, 35, 128);
+            let base = a.snd_una;
+            let data: Vec<u8> = (0..100u8).collect();
+            a.write(&data).unwrap();
+            let _ = tx_n(&mut a, 40, 10);
+            let recover = a.snd_nxt;
+            assert_eq!((a.flight(), a.congestion.cwnd()), (40, 40));
+            for d in 1..=3 {
+                ack_a(&mut a, 50 + d, base, 128);
+            }
+            assert_eq!((a.congestion.ssthresh(), a.congestion.cwnd()), (20, 32));
+            let _ = tx(&mut a, 55); // fast retransmit [0..4)
+            // Inflate cwnd via 2 dupACKs to 40 (== flight), then extra_segs dupACKs sending new data above recover.
+            for k in 0..(2 + extra_segs) {
+                ack_a(&mut a, 60 + k as u64, base, 128);
+                if k >= 2 {
+                    let seg = tx(&mut a, 60 + k as u64);
+                    assert_eq!(seg.seq(), s_u(recover, ((k - 2) * 4) as u32));
+                }
+                no_tx(&mut a, 60 + k as u64);
+            }
+            assert_eq!(a.snd_nxt, s_add(recover, (extra_segs * 4) as u32));
+            // Full ACK covering recover leaves exactly extra_segs * 4 bytes in flight.
+            ack_a(&mut a, 80, recover, 128);
+            assert_eq!(
+                (a.congestion.in_fast_recovery(), a.flight(), a.congestion.ssthresh(), a.congestion.cwnd()),
+                (false, (extra_segs * 4) as u32, 20, expected_cwnd)
+            );
+            let emitted = drain_pkts(&mut a, 81);
+            assert_eq!((emitted.len(), a.flight()), (expected_emitted, expected_cwnd));
+            no_tx(&mut a, 81);
         }
     }
 }
@@ -1583,6 +1889,16 @@ fn receive_acceptability_edges_trim_duplicates_and_wrap() {
 //= type=test
 //# In all cases, sending data is also subject to
 //# the limitation imposed by the slow start algorithm [8].
+
+//= https://www.rfc-editor.org/rfc/rfc5681#section-2
+//= type=test
+//= reason=Verifies SMSS derivation from peer RMSS, local/path MTU payload limits, TCP timestamp option deduction, and lower_mss scaling.
+//# SENDER MAXIMUM SEGMENT SIZE (SMSS): The SMSS is the size of the
+//# largest segment that the sender can transmit.  This value can be
+//# based on the maximum transmission unit of the network, the path
+//# MTU discovery [RFC1191, RFC4821] algorithm, RMSS (see next item),
+//# or other factors.  The size does not include the TCP/IP headers
+//# and options.
 #[test]
 fn initial_window_uses_negotiated_effective_mss() {
     assert_eq!(ConnectionConfig::default().initial_window, InitialWindow::Rfc5681);
@@ -2093,7 +2409,6 @@ fn strict_prr_rack_pipe_reordered_originals_and_lost_retransmissions() {
     }
 }
 
-#[test]
 //= https://www.rfc-editor.org/rfc/rfc9937#section-5
 //= type=test
 //= reason=Selected RFC6675 SACK, RACK and non-SACK NewReno compositions are covered separately by strict_prr_rack_pipe_reordered_originals_and_lost_retransmissions and rfc9937_no_sack_wire_delivery_cap_zero_ack_and_completion; no FACK claim.
@@ -2102,6 +2417,7 @@ fn strict_prr_rack_pipe_reordered_originals_and_lost_retransmissions() {
 //# in the following documents: Reno [RFC5681], NewReno [RFC6582], SACK
 //# [RFC6675], Forward Acknowledgment (FACK) [FACK], and Recent
 //# Acknowledgment Tail Loss Probe (RACK-TLP) [RFC8985].
+
 //= https://www.rfc-editor.org/rfc/rfc9937#section-6.2
 //= type=test
 //= reason=rack=false, negotiated SACK and valid byte ledger: literal Scoreboard::pipe values and successful committed HighRxt are asserted for RFC 6675 selection, independently of the RACK estimator. PRR's own inflight counts packets (Linux tcp_packets_in_flight), as the strict_ack oracle checks.
@@ -2109,6 +2425,15 @@ fn strict_prr_rack_pipe_reordered_originals_and_lost_retransmissions() {
 //# calculate inflight, connections with SACK enabled and using [RFC6675]
 //# loss detection MAY use the "pipe" algorithm as specified in
 //# [RFC6675].
+
+//= https://www.rfc-editor.org/rfc/rfc2018#section-5.1
+//= type=test
+//= reason=Asserts sack_recovery remains None on the 1st and 2nd out-of-order SACK ACKs and enters recovery only on the 3rd dup-ACK or 3-discontiguous-block loss evidence.
+//# In particular, to
+//# preserve robustness in the presence of packets reordered by the
+//# network, recovery is not triggered by a single ACK reporting out-of-
+//# order packets at the receiver.
+#[test]
 fn strict_prr_nonrack_ack_driven_entry_and_scoreboard_pipe() {
     for iss in [0, u32::MAX - 4999] {
         for (acks, del, pipe, rfs, whole) in [
@@ -2445,26 +2770,29 @@ fn tlp_zero_window_complete_sack_and_recovery_cancel_probe() {
     }
 }
 
-#[test]
 //= https://www.rfc-editor.org/rfc/rfc6298#section-2
 //= type=test
-//= reason=Active lost SYN with negotiated SACK/RACK/TLP and configured 200ms floor.
-//# (2.1) Until a round-trip time (RTT) measurement has been made for a segment sent
-//# between the sender and receiver, the sender SHOULD set RTO <- 1 second, though the
-//# "backing off" on repeated retransmission discussed in (5.5) still applies.
+//= reason=Active lost SYN with negotiated SACK/RACK/TLP and configured 200ms floor verifies initial 1s RTO and 2s backoff before any RTT sample.
+//# (2.1) Until a round-trip time (RTT) measurement has been made for a
+//# segment sent between the sender and receiver, the sender SHOULD
+//# set RTO <- 1 second, though the "backing off" on repeated
+//# retransmission discussed in (5.5) still applies.
+
 //= https://www.rfc-editor.org/rfc/rfc6298#section-5
 //= type=test
-//= reason=Partial evidence only; TODO remains. Active lost SYN with negotiated SACK/RACK/TLP and configured 200ms floor.
-//# (5.7) If the timer expires awaiting the ACK of a SYN segment and the TCP
-//# implementation is using an RTO less than 3 seconds, the RTO MUST be re-initialized to
-//# 3 seconds when data transmission begins (i.e., after the three-way handshake
-//# completes).
+//= reason=Active lost SYN with negotiated SACK/RACK/TLP and configured 200ms floor re-initializes RTO to 3s on handshake completion until a fresh RTT sample arrives.
+//# (5.7) If the timer expires awaiting the ACK of a SYN segment and the
+//# TCP implementation is using an RTO less than 3 seconds, the RTO
+//# MUST be re-initialized to 3 seconds when data transmission
+//# begins (i.e., after the three-way handshake completes).
+
 //= https://www.rfc-editor.org/rfc/rfc6298#section-5
 //= type=test
-//= reason=Partial evidence only; TODO remains. Active lost SYN with negotiated SACK/RACK/TLP and configured 200ms floor.
+//= reason=Active lost SYN with negotiated SACK/RACK/TLP and configured 200ms floor arms RTO on first data send.
 //# (5.1) Every time a packet containing data is sent (including a retransmission), if the
 //# timer is not running, start it running so that it will expire after RTO seconds (for
 //# the current value of RTO).
+
 //= https://www.rfc-editor.org/rfc/rfc6298#section-5
 //= type=test
 //= reason=Active lost SYN with negotiated SACK/RACK/TLP and configured 200ms floor.
@@ -2473,6 +2801,7 @@ fn tlp_zero_window_complete_sack_and_recovery_cancel_probe() {
 //# Section 2 are performed, including the computation of RTO, which may result in
 //# "collapsing" RTO back down after it has been subject to exponential back off (rule
 //# 5.5).
+#[test]
 fn tlp_small_rto_floor_preserves_initial_and_syn_timeout_guard() {
     let cfg = ConnectionConfig { sack: true, rack: true, tlp: true, peer_max_ack_delay_us: 0, rto_min_us: 200_000, ..config(65_536, 1000) };
     let mut a = Connection::active(tuple(), cfg.clone(), 0, 0).unwrap(); assert_eq!(a.rto(), 1_000_000);
@@ -3067,29 +3396,32 @@ fn sack_flight(mss: u16, iss: u32, segments: usize) -> Connection {
     a.write(&vec![0x77; mss as usize * segments]).unwrap(); for i in 0..segments { packet(&mut a, 100 + i as u64); } a
 }
 
-#[test]
 //= https://www.rfc-editor.org/rfc/rfc2018#section-4
 //= type=test
 //= reason=Negotiated SACK; RFC 6675 algorithm evidence is for rack=false, prr=false. Enabled receiver emits kind 5 after SYN permission; reordered data yields SACK and gap fill removes it.
 //# If the data receiver has received a SACK-Permitted option on the SYN for
 //# this connection, the data receiver MAY elect to generate SACK options as
 //# described below.
+
 //= https://www.rfc-editor.org/rfc/rfc2018#section-4
 //= type=test
 //= reason=Negotiated SACK; RFC 6675 algorithm evidence is for rack=false, prr=false. Ordinary reordered arrivals schedule immediate ACKs, output includes retained ranges; tests parse emitted ACKs.
 //# If the data receiver generates SACK options under any circumstance, it
 //# SHOULD generate them under all permitted circumstances.
+
 //= https://www.rfc-editor.org/rfc/rfc2018#section-4
 //= type=test
 //= reason=Negotiated SACK; RFC 6675 algorithm evidence is for rack=false, prr=false. Ordinary reordered arrivals schedule immediate ACKs, output includes retained ranges; tests parse emitted ACKs.
 //# If sent at all, SACK options SHOULD be included in all ACKs which do not ACK
 //# the highest sequence number in the data receiver's queue.
+
 //= https://www.rfc-editor.org/rfc/rfc2018#section-4
 //= type=test
 //= reason=Negotiated SACK; RFC 6675 algorithm evidence is for rack=false, prr=false. Ordinary reordered arrivals schedule immediate ACKs, output includes retained ranges; tests parse emitted ACKs.
 //# The receiver SHOULD send an ACK for every valid segment that arrives
 //# containing new data, and each of these "duplicate" ACKs SHOULD bear a SACK
 //# option.
+
 //= https://www.rfc-editor.org/rfc/rfc2018#section-3
 //= type=test
 //= reason=Negotiated SACK; RFC 6675 algorithm evidence is for rack=false, prr=false. Wire ACK remains cumulative across SACK reports and advances to end only after gap fill.
@@ -3097,32 +3429,45 @@ fn sack_flight(mss: u16, iss: u32, segments: usize) -> Connection {
 //# normally by advancing the left window edge in the Acknowledgement Number
 //# Field of the TCP header. The SACK option does not change the meaning of the
 //# Acknowledgement Number field.
+
+//= https://www.rfc-editor.org/rfc/rfc2018#section-3
+//= type=test
+//= reason=Verifies Kind 5 SACK reports non-contiguous queued out-of-order segments p2 and p3 and clears once gap fill makes the receive queue contiguous.
+//# The SACK option is to be sent by a data receiver to inform the data
+//# sender of non-contiguous blocks of data that have been received and
+//# queued.
+
 //= https://www.rfc-editor.org/rfc/rfc5681#section-3.2
 //= type=test
 //= reason=Receiver ACK scheduling applies regardless of sender recovery choice; SACK receive trace polls immediate ACK after reordered data and full gap fill and checks cumulative sequence. Partial-only gap fill is asserted by partial_gap_ack_is_immediate_and_output_is_coalesced.
 //# A TCP receiver SHOULD send an immediate duplicate ACK when an out- of-order segment
 //# arrives.
+
 //= https://www.rfc-editor.org/rfc/rfc5681#section-4.2
 //= type=test
 //= reason=Receiver scheduling after reorder/full gap fill is directly observed in SACK wire trace, with expected cumulative ACK sequence. Applies regardless of local sender recovery profile; partial-only gap fill is asserted by partial_gap_ack_is_immediate_and_output_is_coalesced.
 //# Out-of-order data segments SHOULD be acknowledged immediately, in order to accelerate
 //# loss recovery.
+
 //= https://www.rfc-editor.org/rfc/rfc5681#section-4.2
 //= type=test
 //= reason=Receiver scheduling after reorder/full gap fill is directly observed in SACK wire trace, with expected cumulative ACK sequence. Applies regardless of local sender recovery profile; partial-only gap fill is asserted by partial_gap_ack_is_immediate_and_output_is_coalesced.
 //# To trigger the fast retransmit algorithm, the receiver SHOULD send an immediate
 //# duplicate ACK when it receives a data segment above a gap in the sequence space.
+
 //= https://www.rfc-editor.org/rfc/rfc2883#section-2
 //= type=test
 //= reason=D-SACK alters option contents only; cumulative ACK still follows receive frontier and ACK scheduling remains normal TCP.
 //# This document does not make any changes to TCP's use of the
 //# cumulative acknowledgement field, or to the TCP receiver's decision
 //# of *when* to send an acknowledgement packet.
+
 //= https://www.rfc-editor.org/rfc/rfc2883#section-2
 //= type=test
 //= reason=Existing SACK negotiation gates duplicate reports, no separate D-SACK capability flag or handshake option.
 //# The use of D-SACK does not require separate negotiation between a TCP
 //# sender and receiver that have already negotiated SACK capability.
+
 //= https://www.rfc-editor.org/rfc/rfc2883#section-4
 //= type=test
 //= reason=Planning/retry does not consume pending report; successful SACK-bearing ACK consumes it once. Second identical report requires fresh duplicate recording.
@@ -3130,6 +3475,7 @@ fn sack_flight(mss: u16, iss: u32, segments: usize) -> Connection {
 //# in at most one D-SACK block.  (I.e., the receiver sends two identical
 //# D-SACK blocks in subsequent packets only if the receiver receives two
 //# duplicate segments.)
+
 //= https://www.rfc-editor.org/rfc/rfc2883#section-4
 //= type=test
 //= reason=Pending raw duplicate occupies first block, ahead of containing/other ordinary SACK ranges; option budget may decline duplicate report, not mislabel an ordinary block as DSACK.
@@ -3137,6 +3483,7 @@ fn sack_flight(mss: u16, iss: u32, segments: usize) -> Connection {
 //# first block of the SACK option should be a D-SACK block specifying
 //# the sequence numbers for the duplicate segment that triggers the
 //# acknowledgement.
+#[test]
 fn sack_receiver_reorder_gap_fill_and_dsack_transaction() {
     for iss in [100, u32::MAX - 20] {
         let (mut a, mut b) = pair(sack_config(128), iss);
@@ -3395,13 +3742,22 @@ fn sack_recovery_exit_retains_new_data_advice_for_later_recovery() {
     }
 }
 
-#[test]
 //= https://www.rfc-editor.org/rfc/rfc6675#section-5
 //= type=test
 //= reason=Negotiated SACK; RFC 6675 algorithm evidence is for rack=false, prr=false. A single ACK carrying three one-byte discontiguous SACK ranges starts recovery immediately and emits one SMSS starting at snd_una regardless of advisory SACK edges.
 //# (2) If DupAcks < DupThresh but IsLost (HighACK + 1) returns true --
 //# indicating at least three segments have arrived above the current cumulative
 //# acknowledgment point, which is taken to indicate loss -- go to step (4).
+
+//= https://www.rfc-editor.org/rfc/rfc2018#section-5
+//= type=test
+//= reason=Asserts sender SACK recovery and cumulative ACK advancement handle unaligned 1-byte SACK blocks and partial 7-byte ACKs against 128-byte segments without difficulty.
+//# If the data sender performs re-packetization
+//# before retransmission, the block boundaries in a SACK option that it
+//# receives may not fall on boundaries of segments in the retransmission
+//# queue; however, this does not pose a serious difficulty for the
+//# sender.
+#[test]
 fn sack_discontiguous_evidence_and_unaligned_retransmit() {
     let mut a = sack_flight(128, 100, 8); let una = a.snd_una;
     sack_o(&mut a, 200, una, 0, &[(17, 18), (91, 92), (201, 202)]); assert!(a.sack_recovery.is_some());
@@ -3602,28 +3958,115 @@ fn sack_rto_discards_advice_retransmits_head_and_guards_epoch() {
     sack_ack(&mut a, dl + 2, pt, &[]); assert!(a.sack_guard.is_none() && a.send.len() == 0);
 }
 
+//= https://www.rfc-editor.org/rfc/rfc6675#section-5.1
+//= type=test
+//= reason=Enters RFC 6675 SACK loss recovery (old_pt), sends new data via NextSeg Rule (2) advancing HighData to new_pt > old_pt, fires RTO during recovery, asserts sack_guard == Some(new_pt) and sack_recovery.is_none(), verifies ACK at old_pt with higher SACK still blocks re-entry, and verifies ACK at new_pt clears sack_guard and permits subsequent recovery.
+//# If an RTO occurs during loss recovery as specified in this document,
+//# RecoveryPoint MUST be set to HighData.
 #[test]
+fn sack_rto_during_recovery_updates_recovery_point_to_new_high_data() {
+    for iss in [100u32, u32::MAX - 1600] {
+        let mut a = sack_flight(128, iss, 12);
+        let (una, old_pt) = (a.snd_una, a.data_high());
+        a.write(&[9; 128]).unwrap();
+        // Enter RFC 6675 loss recovery with RecoveryPoint == old_pt.
+        sack_o(&mut a, 200, una, 0, &[(128, 256), (512, 1152)]);
+        assert_eq!(a.sack_recovery.unwrap().recovery_point, old_pt);
+        for (now, off) in [(201, 0), (202, 256), (203, 384)] {
+            assert_eq!(tx(&mut a, now).seq(), s_u(una, off));
+        }
+        no_tx(&mut a, 204);
+        // Partial ACK frees pipe credit; NextSeg Rule (2) transmits new data advancing HighData to new_pt > old_pt.
+        sack_o(&mut a, 210, una, 256, &[(512, 1152)]);
+        let s_new = tx(&mut a, 211);
+        let new_pt = a.data_high();
+        assert_eq!((s_new.seq(), s_new.len(), new_pt), (old_pt.0, 128, s_add(old_pt, 128)));
+        assert!(new_pt.after(old_pt) && a.sack_recovery.unwrap().recovery_point == old_pt);
+
+        // Fire RTO during active SACK loss recovery: RecoveryPoint MUST be updated to HighData (new_pt).
+        let dl = fire_rto(&mut a);
+        assert!(a.sack_recovery.is_none());
+        assert_eq!(a.sack_guard, Some(new_pt));
+        let rto_seg = tx(&mut a, dl);
+        assert_eq!(rto_seg.seq(), s_u(una, 256));
+
+        // Cumulative ACK at old_pt (< new_pt) with 3 discontiguous SACK blocks above old_pt (IsLost == true)
+        // MUST keep sack_guard == Some(new_pt) and MUST NOT initiate a new recovery phase.
+        sack_ack(
+            &mut a,
+            dl + 1,
+            old_pt,
+            &[
+                (s_u(old_pt, 16), s_u(old_pt, 17)),
+                (s_u(old_pt, 32), s_u(old_pt, 33)),
+                (s_u(old_pt, 48), s_u(old_pt, 49)),
+            ],
+        );
+        assert_eq!((a.sack_guard, a.sack_recovery.is_some()), (Some(new_pt), false));
+        // Two more fresh SACK ACKs at old_pt (reaching DupAcks == 3) still MUST NOT re-enter recovery.
+        sack_ack(&mut a, dl + 2, old_pt, &[(s_u(old_pt, 64), s_u(old_pt, 65))]);
+        sack_ack(&mut a, dl + 3, old_pt, &[(s_u(old_pt, 80), s_u(old_pt, 81))]);
+        assert_eq!((a.sack_guard, a.sack_recovery.is_some()), (Some(new_pt), false));
+
+        // Cumulative ACK covering new_pt lifts sack_guard and permits subsequent SACK loss recovery.
+        sack_ack(&mut a, dl + 4, new_pt, &[]);
+        assert_eq!((a.sack_guard, a.send.len()), (None, 0));
+
+        a.write(&[0x33; 512]).unwrap();
+        let next_una = a.snd_una;
+        for i in 0..4u64 {
+            // Drain slowly as cwnd grows after RTO.
+            let _ = tx(&mut a, dl + 10 + i);
+            if i == 0 {
+                // Grow cwnd to 4*SMSS so all 4 segments are in flight.
+                ack_off(&mut a, dl + 15, next_una, 128, 8192);
+                a.write(&[0x44; 512]).unwrap();
+                for j in 0..2u64 {
+                    let _ = tx(&mut a, dl + 16 + j);
+                }
+                ack_off(&mut a, dl + 20, next_una, 384, 8192);
+                break;
+            }
+        }
+        let f_una = a.snd_una;
+        let _ = tx_n(&mut a, dl + 25, 4);
+        let f_end = a.data_high();
+        sack_ack(&mut a, dl + 30, f_una, &[(s_u(f_una, 128), f_end.0)]);
+        assert!(a.sack_recovery.is_some());
+    }
+}
+
 //= https://www.rfc-editor.org/rfc/rfc6675#section-5.1
 //= type=test
 //= reason=Negotiated SACK; RFC 6675 algorithm evidence is for rack=false, prr=false. Fresh post-RTO SACKs update scoreboard and select missing offset 256 without fast-recovery reentry.
 //# Further, a SACK TCP sender SHOULD utilize all SACK information made
 //# available during the loss recovery following an RTO.
+
 //= https://www.rfc-editor.org/rfc/rfc6675#section-5.1
 //= type=test
 //= reason=Negotiated SACK; RFC 6675 algorithm evidence is for rack=false, prr=false. Fresh post-RTO SACKs update scoreboard and select missing offset 256 without fast-recovery reentry.
 //# As described in Sections 4 and 5, Update () SHOULD continue to be used
 //# appropriately upon receipt of ACKs.
+
 //= https://www.rfc-editor.org/rfc/rfc6675#section-5.1
 //= type=test
 //= reason=Negotiated SACK; RFC 6675 algorithm evidence is for rack=false, prr=false. Fresh post-RTO SACKs update scoreboard and select missing offset 256 without fast-recovery reentry.
 //# In this case, a TCP sender SHOULD use this SACK information when determining
 //# what data should be sent in each segment following an RTO.
+
 //= https://www.rfc-editor.org/rfc/rfc6675#section-5.1
 //= type=test
 //= reason=Negotiated SACK; RFC 6675 algorithm evidence is for rack=false, prr=false. Post-RTO selection fills fresh holes without the normal fast-recovery NextSeg priorities/rescue and stays guarded until old flight is cumulatively covered.
 //# The exact algorithm for this selection is not specified in this document
 //# (specifically NextSeg () is inappropriate during loss recovery after an
 //# RTO).
+
+//= https://www.rfc-editor.org/rfc/rfc2018#section-5.1
+//= type=test
+//= reason=Verifies RTO fallback loss detection on a SACK connection retransmits snd_una on timeout and guides post-RTO recovery until the guarded boundary is cumulatively acknowledged.
+//# The use of time-outs as a fall-back mechanism for detecting dropped
+//# packets is unchanged by the SACK option.
+#[test]
 fn sack_after_rto_uses_fresh_holes_without_reentering_recovery() {
     let mut a = sack_flight(128, 100, 8); let (una, pt) = (a.snd_una, a.data_high());
     let dl = fire_rto(&mut a);
@@ -3731,13 +4174,13 @@ fn sack_nextseg_new_data_precedes_speculative_holes_and_bounds_pipe() {
     no_tx(&mut a, 212);
 }
 
-#[test]
 //= https://www.rfc-editor.org/rfc/rfc6675#section-4
 //= type=test
 //= reason=Negotiated non-RACK/non-PRR SACK; full-budget and piggybacked-SACK regressions exercise lost/new/speculative/rescue priority. IsLost uses SMSS independently of output clipping; markers commit only after encoding.
 //# NextSeg () MUST return the
 //# sequence number range of the next segment that is to be
 //# transmitted, per the following rules:
+
 //= https://www.rfc-editor.org/rfc/rfc6675#section-4
 //= type=test
 //= reason=Negotiated SACK; RFC 6675 algorithm evidence is for rack=false, prr=false. With no new/lost segment, speculative offset 768 is sent before tail rescue, then high_rxt advances.
@@ -3745,6 +4188,14 @@ fn sack_nextseg_new_data_precedes_speculative_holes_and_bounds_pipe() {
 //# unSACKed sequence number 'S3' that meets the criteria for detecting loss
 //# given in steps (1.a) and (1.b) above (specifically excluding step (1.c)),
 //# then one segment of up to SMSS octets starting with S3 SHOULD be returned.
+
+//= https://www.rfc-editor.org/rfc/rfc6675#section-4
+//= type=test
+//= reason=Negotiated SACK; RFC 6675 algorithm evidence is for rack=false, prr=false. Rule (3) runs first when available; once Rules (1)-(3) fail and outstanding unSACKed data remains, a single rescue retransmission is permitted and a second rescue is denied.
+//# (4) If the conditions for (1), (2), and (3) fail, but there exists
+//# outstanding unSACKed data, we provide the opportunity for a
+//# single "rescue" retransmission per entry into loss recovery.
+
 //= https://www.rfc-editor.org/rfc/rfc6675#section-4
 //= type=test
 //= reason=Negotiated SACK; RFC 6675 algorithm evidence is for rack=false, prr=false. Rescue contains the highest outstanding unsacked byte; success sets RescueRxt to fixed recovery boundary, retry does not consume it and a second rescue is denied.
@@ -3752,16 +4203,19 @@ fn sack_nextseg_new_data_precedes_speculative_holes_and_bounds_pipe() {
 //# segment of up to SMSS octets that MUST include the highest outstanding
 //# unSACKed sequence number SHOULD be returned, and RescueRxt set to
 //# RecoveryPoint.
+
 //= https://www.rfc-editor.org/rfc/rfc6675#section-4
 //= type=test
 //= reason=Negotiated SACK; RFC 6675 algorithm evidence is for rack=false, prr=false. Rescue leaves high_rxt unchanged, explicitly asserted.
 //# HighRxt MUST NOT be updated.
+
 //= https://www.rfc-editor.org/rfc/rfc6675#section-5
 //= type=test
 //= reason=Negotiated SACK; RFC 6675 algorithm evidence is for rack=false, prr=false. Successful nonrescue output advances high_rxt; rescue explicitly leaves it unchanged; failed encode does not commit either.
 //# (C.2) If any of the data octets sent in (C.1) are below HighData, HighRxt
 //# MUST be set to the highest sequence number of the retransmitted segment
 //# unless NextSeg () rule (4) was invoked for this retransmission.
+
 //= https://www.rfc-editor.org/rfc/rfc6675#section-9
 //= type=test
 //= reason=Negotiated SACK; RFC 6675 algorithm evidence is for rack=false, prr=false. Section 9 restates rule (3), not a new algorithm; speculative retransmission is selected and asserted before rescue.
@@ -3769,17 +4223,20 @@ fn sack_nextseg_new_data_precedes_speculative_holes_and_bounds_pipe() {
 //# reflect the opinion of the authors and working group that it should be left
 //# in, rather than out, if an implementor does not have a compelling reason to
 //# do otherwise.
+
 //= https://www.rfc-editor.org/rfc/rfc6675#section-2
 //= type=test
 //= reason=Negotiated SACK; RFC 6675 algorithm evidence is for rack=false, prr=false. high_rxt is exclusive; only successful nonrescue retransmissions advance it.
 //# "HighRxt" is the highest sequence number which has been retransmitted during
 //# the current loss recovery phase.
+
 //= https://www.rfc-editor.org/rfc/rfc6675#section-2
 //= type=test
 //= reason=Negotiated SACK; RFC 6675 algorithm evidence is for rack=false, prr=false. rescue_rxt grants a single tail retransmission and tracks recovery boundary after success.
 //# "RescueRxt" is the highest sequence number which has been optimistically
 //# retransmitted to prevent stalling of the ACK clock when there is loss at the
 //# end of the window and no new data is available for transmission.
+#[test]
 fn sack_nextseg_speculative_then_single_transactional_tail_rescue() {
     for spec in [false, true] {
         let mut a = sack_flight(128, 100, 8); let (una, pt) = (a.snd_una, a.data_high());
@@ -3934,7 +4391,6 @@ fn sack_option_budgets_small_mss_rescue_post_rto_and_dsack() {
     let s = tx(&mut a, 43); assert_eq!((s.o.sack_blocks[0], s.o.sack_blocks[1]), (Some((s_u(next, 10), s_u(next, 20))), None));
 }
 
-#[test]
 //= https://www.rfc-editor.org/rfc/rfc2018#section-4
 //= type=test
 //= reason=Six batched arrivals preserve individual full-report ACK work; failed encoding commits neither report history nor pending anchors, and successful first-block history differs from unreported arrival order.
@@ -3942,12 +4398,21 @@ fn sack_option_budgets_small_mss_rescue_post_rto_and_dsack() {
 //# reported SACK blocks (based on first SACK blocks in previous SACK options)
 //# that are not subsets of a SACK block already included in the SACK option
 //# being constructed.
+
 //= https://www.rfc-editor.org/rfc/rfc2018#section-4
 //= type=test
 //= reason=Six arrivals before output produce six SACK-bearing ACKs within poll-driven work, without collapsing the pending arrival bitmap to one ACK boolean.
 //# The receiver SHOULD send an ACK for every valid segment that arrives
 //# containing new data, and each of these "duplicate" ACKs SHOULD bear a SACK
 //# option.
+
+//= https://www.rfc-editor.org/rfc/rfc2018#section-4
+//= type=test
+//= reason=Explicitly asserts non-monotonic following SACK blocks [blk(30), blk(10), blk(110), blk(50)] after the triggering first block.
+//# After the first SACK block, the
+//# following SACK blocks in the SACK option may be listed in
+//# arbitrary order.
+#[test]
 fn sack_history_and_batched_reports_commit_only_after_encode() {
     for iss in [100, u32::MAX - 100] {
         let (mut a, _) = pair(sack_config(128), iss);
@@ -4025,6 +4490,12 @@ fn sack_future_ack_and_paws_cannot_forge_old_duplicate_evidence() {
     assert!(tx(&mut b, 5_000).o.sack_blocks.iter().all(Option::is_none));
 }
 
+//= https://www.rfc-editor.org/rfc/rfc2018#section-1
+//= type=test
+//= reason=Exercises simultaneous bidirectional lossy/reordered SACK data transfer where each simplex direction tracks SACK reporting and recovery independently.
+//# We will consider a particular simplex data flow; any
+//# data flowing in the reverse direction over the same connection can be
+//# treated independently.
 #[test]
 fn sack_tiny_mss_shrink_and_seeded_lossy_reordered_duplex() {
     for mss in [1, 4, 12, 13] {
@@ -4829,23 +5300,32 @@ fn closing_enters_time_wait_without_second_ack() {
     let ack = tx(&mut a, 60); assert_eq!((fin.flags() & FIN, ack.flags(), ack.ack()), (FIN, ACK, fin.seq().wrapping_add(1))); no_tx(&mut a, 60);
 }
 
-#[test]
 //= https://www.rfc-editor.org/rfc/rfc9293#section-3.10.7.4
 //= type=test
 //# 3) If the RST bit is set and the sequence number does not exactly match the
 //# next expected sequence value, yet is within the current receive window, TCP
 //# endpoints MUST send an acknowledgment (challenge ACK):
+
 //= https://www.rfc-editor.org/rfc/rfc9293#section-3.10.7.4
 //= type=test
 //# After sending the challenge ACK, TCP endpoints MUST drop the unacceptable
 //# segment and stop processing the incoming packet further.
+
 //= https://www.rfc-editor.org/rfc/rfc9293#section-3.10.7.4
 //= type=test
 //# if the ACK bit is off, drop the segment and return
+
 //= https://www.rfc-editor.org/rfc/rfc9293#section-3.10.7.3
 //= type=test
 //= reason=ACK-only/text without SYN cannot establish a SYN-SENT connection.
 //# Fifth, if neither of the SYN or RST bits is set, then drop the segment and return.
+
+//= https://www.rfc-editor.org/rfc/rfc5961#section-3.2
+//= type=test
+//= reason=After dropping a non-exact in-window RST and sending a challenge ACK, delivers and reads subsequent normal data segment 'x' before an exact-match RST closes the connection.
+//# Further
+//# segments destined to this connection will be processed as normal.
+#[test]
 fn invalid_ack_reset_and_unsynchronized_text_are_not_processed() {
     let (mut a, _) = pair(config(64, 8), 100); send_w(&mut a, 40, b"retained");
     let (next, high) = (a.receive.next(), a.snd_nxt);
@@ -4909,6 +5389,12 @@ fn invalid_ack_reset_and_unsynchronized_text_are_not_processed() {
 //# In the SYN-SENT state (a RST received in
 //# response to an initial SYN), the RST is acceptable if the ACK field
 //# acknowledges the SYN.
+
+//= https://www.rfc-editor.org/rfc/rfc5961#section-3.2
+//= type=test
+//= reason=Verifies SYN-SENT accepts RST iff ACK acknowledges SYN (SEG.ACK == ISS+1) across arbitrary SEG.SEQ and u32::MAX wraparound.
+//# In the SYN-SENT state (a RST received in response to an initial SYN),
+//# the RST is acceptable if the ACK field acknowledges the SYN.
 #[test]
 fn syn_sent_resets_require_ack_and_abort_outputs_once() {
     for iss in [100u32, u32::MAX] {
@@ -5412,18 +5898,19 @@ fn network_errors_validate_quote_and_mss_reduction_repacketizes() {
     assert_eq!((a.network_error(200_120, 109, NetworkError::HardUnreachable), a.close_reason()), (Ok(true), Some(CloseReason::NetworkError)));
 }
 
-#[test]
 //= https://www.rfc-editor.org/rfc/rfc9293#section-3.7.1
 //= type=test
 //# If an MSS Option is not received at connection setup, TCP implementations MUST
 //# assume a default send MSS of 536 (576 - 40) for IPv4 or 1220 (1280 - 60) for
 //# IPv6 (MUST-15).
+
 //= https://www.rfc-editor.org/rfc/rfc7323#section-2.2
 //= type=test
 //= reason=Active always offers WS; passive enables only after peer offer. Missing peer WS disables effective shifts in both directions, not necessarily the stored capacity-derived exponent.
 //# This option is an offer, not a promise; both sides MUST send Window
 //# Scale options in their <SYN> segments to enable window scaling in
 //# either direction.
+
 //= https://www.rfc-editor.org/rfc/rfc7323#section-2.3
 //= type=test
 //= reason=Effective incoming/outgoing shifts use negotiated scaling; absent peer WS means zero effective shifts even though local_scale retains its configured value.
@@ -5431,6 +5918,17 @@ fn network_errors_validate_quote_and_mss_reduction_repacketizes() {
 //# containing shift.cnt = S, a TCP MUST set Snd.Wind.Shift to S and
 //# MUST set Rcv.Wind.Shift to R; otherwise, it MUST set both
 //# Snd.Wind.Shift and Rcv.Wind.Shift to zero.
+
+//= https://www.rfc-editor.org/rfc/rfc5681#section-2
+//= type=test
+//= reason=Asserts 536-byte IPv4 default RMSS (and 1220-byte IPv6 default) when the peer omits the MSS option during connection startup.
+//# RECEIVER MAXIMUM SEGMENT SIZE (RMSS): The RMSS is the size of the
+//# largest segment the receiver is willing to accept.  This is the
+//# value specified in the MSS option sent by the receiver during
+//# connection startup.  Or, if the MSS option is not used, it is 536
+//# bytes [RFC1122].  The size does not include the TCP/IP headers and
+//# options.
+#[test]
 fn invalid_configuration_and_unscaled_peer_defaults() {
     assert!(Connection::active(tuple(), config(64, 65495), 100, 0).is_ok());
     assert!(matches!(Connection::active(tuple(), config(64, 65496), 100, 0), Err(Error::InvalidArgument)));
@@ -5726,6 +6224,156 @@ fn limited_transmit_is_one_packet_per_duplicate_and_excluded_from_threshold() {
     assert_eq!((a.flight(), a.limited_sent), (24, 8));
     b.input(70, &seg_a(&pkts[3])).unwrap(); deliver(&mut b, &mut a, 70);
     assert_eq!((a.retx_pending, a.congestion.ssthresh(), &tx(&mut a, 80).p[..]), (true, 8, &b"abcd"[..]));
+}
+
+//= https://www.rfc-editor.org/rfc/rfc5681#section-3.2
+//= type=test
+//= reason=Non-SACK/non-ECE wire test verifying third duplicate ACK sets ssthresh to max((FlightSize - limited_sent)/2, 2*SMSS) even after intervening window update, duplex data ACK, or partial advancing ACK before Limited Transmit segments are acknowledged.
+//# When the third duplicate ACK is received, a TCP MUST set ssthresh
+//# to no more than the value given in equation (4).
+
+//= https://www.rfc-editor.org/rfc/rfc5681#section-3.2
+//= type=test
+//= reason=Non-SACK/non-ECE wire test verifying still-unacknowledged Limited Transmit bytes remain tracked in limited_sent across intervening window updates, duplex data ACKs, and partial advancing ACKs (and are pruned cleanly as covered) so equation (4) excludes them.
+//# When [RFC3042]
+//# is in use, additional data sent in limited transmit MUST NOT be
+//# included in this calculation.
+#[test]
+fn non_sack_limited_transmit_excluded_from_ssthresh_after_window_update_duplex_and_partial_ack() {
+    for iss in [100u32, u32::MAX - 24] {
+        for alg in [RecoveryAlgorithm::Reno, RecoveryAlgorithm::NewReno] {
+            // Cases 0 & 1: intervening window update and duplex data ACK preserve limited_sent = 8.
+            for intervening in [0u8, 1] {
+                let (mut a, _) = primed_pair(
+                    ConnectionConfig {
+                        initial_window: InitialWindow::Iw10,
+                        recovery_algorithm: alg,
+                        sack: false,
+                        rack: false,
+                        prr: false,
+                        ecn: false,
+                        nagle: false,
+                        ..config(128, 4)
+                    },
+                    iss,
+                );
+                ack_una(&mut a, 35, 128);
+                let base = a.snd_una;
+                a.write(&vec![0x66; 80]).unwrap();
+                let _ = tx_n(&mut a, 40, 10);
+                assert_eq!((a.flight(), a.congestion.cwnd()), (40, 40));
+                for k in 0..2u64 {
+                    ack_a(&mut a, 50 + k, base, 128);
+                    let lt = tx(&mut a, 50 + k);
+                    assert_eq!((lt.seq(), lt.len()), (s_u(base, 40 + k as u32 * 4), 4));
+                }
+                assert_eq!((a.flight(), a.limited_sent, a.congestion.cwnd()), (48, 8, 40));
+                let cur_wnd = if intervening == 0 {
+                    // Window update 128 -> 124 resets duplicate_acks but MUST preserve limited_sent = 8.
+                    ack_a(&mut a, 55, base, 124);
+                    124u16
+                } else {
+                    // Duplex data ACK resets duplicate_acks but MUST preserve limited_sent = 8.
+                    let rcv_nxt = a.receive.next();
+                    inject(&mut a, 55, rcv_nxt, base, ACK, 128, b"x");
+                    128u16
+                };
+                assert_eq!((a.duplicate_acks, a.limited_pending, a.limited_sent), (0, false, 8));
+                for d in 1..=3u64 {
+                    ack_a(&mut a, 60 + d, base, cur_wnd);
+                    if d < 3 {
+                        no_tx(&mut a, 60 + d);
+                    }
+                }
+                // Eligible FlightSize = 48 - 8 = 40 -> ssthresh = 20 (NOT 48 / 2 = 24), cwnd = 20 + 12 = 32.
+                assert!(a.congestion.in_fast_recovery() && a.retx_pending);
+                assert_eq!((a.limited_sent, a.congestion.ssthresh(), a.congestion.cwnd()), (8, 20, 32));
+                assert_eq!(tx(&mut a, 65).seq(), base.0);
+            }
+
+            // Case 2a: intervening partial advancing ACK (before LT bytes, rwnd caps further LT) preserves limited_sent = 8.
+            {
+                let (mut a, _) = primed_pair(
+                    ConnectionConfig {
+                        initial_window: InitialWindow::Iw10,
+                        recovery_algorithm: alg,
+                        sack: false,
+                        rack: false,
+                        prr: false,
+                        ecn: false,
+                        nagle: false,
+                        ..config(128, 4)
+                    },
+                    iss,
+                );
+                ack_una(&mut a, 35, 128);
+                let base = a.snd_una;
+                a.write(&vec![0x77; 80]).unwrap();
+                let _ = tx_n(&mut a, 40, 10);
+                for k in 0..2u64 {
+                    ack_a(&mut a, 50 + k, base, 128);
+                    let _ = tx(&mut a, 50 + k);
+                }
+                assert_eq!((a.flight(), a.limited_sent), (48, 8));
+                // Partial advancing ACK covers [0..4) with rwnd = 44 (== remaining flight) so no extra LT is sent.
+                ack_off(&mut a, 55, base, 4, 44);
+                assert_eq!((a.flight(), a.duplicate_acks, a.limited_pending, a.limited_sent), (44, 0, false, 8));
+                for d in 1..=3u64 {
+                    ack_off(&mut a, 60 + d, base, 4, 44);
+                    if d < 3 {
+                        no_tx(&mut a, 60 + d);
+                    }
+                }
+                // Eligible FlightSize = 44 - 8 = 36 -> ssthresh = 18 (NOT 44 / 2 = 22).
+                assert!(a.congestion.in_fast_recovery() && a.retx_pending);
+                assert_eq!((a.limited_sent, a.congestion.ssthresh()), (8, 18));
+                assert_eq!(tx(&mut a, 65).seq(), s_u(base, 4));
+            }
+
+            // Case 2b: partial advancing ACK followed by 2 more LT segments excludes ALL 16 LT bytes,
+            // and subsequent partial/full ACKs prune limited_sent byte-accurately.
+            {
+                let (mut a, _) = primed_pair(
+                    ConnectionConfig {
+                        initial_window: InitialWindow::Iw10,
+                        recovery_algorithm: alg,
+                        sack: false,
+                        rack: false,
+                        prr: false,
+                        ecn: false,
+                        nagle: false,
+                        ..config(128, 4)
+                    },
+                    iss,
+                );
+                ack_una(&mut a, 35, 128);
+                let base = a.snd_una;
+                a.write(&vec![0x88; 80]).unwrap();
+                let _ = tx_n(&mut a, 40, 10);
+                for k in 0..2u64 {
+                    ack_a(&mut a, 50 + k, base, 128);
+                    let _ = tx(&mut a, 50 + k);
+                }
+                ack_off(&mut a, 55, base, 4, 128);
+                assert_eq!((a.flight(), a.congestion.cwnd(), a.limited_sent), (44, 44, 8));
+                for k in 0..2u64 {
+                    ack_off(&mut a, 60 + k, base, 4, 128);
+                    let lt = tx(&mut a, 60 + k);
+                    assert_eq!((lt.seq(), lt.len()), (s_u(base, 48 + k as u32 * 4), 4));
+                }
+                assert_eq!((a.flight(), a.limited_sent), (52, 16));
+                ack_off(&mut a, 65, base, 4, 128);
+                // Eligible FlightSize = 52 - 16 = 36 -> ssthresh = 18 (NOT (52 - 8) / 2 = 22).
+                assert_eq!((a.congestion.in_fast_recovery(), a.limited_sent, a.congestion.ssthresh()), (true, 16, 18));
+                let _ = tx(&mut a, 66);
+                // Advancing ACK halfway through [40..56) LT bytes prunes limited_sent to 8; full ACK clears to 0.
+                ack_off(&mut a, 70, base, 48, 128);
+                assert_eq!(a.limited_sent, 8);
+                ack_off(&mut a, 75, base, 56, 128);
+                assert_eq!((a.limited_sent, a.limited_end), (0, None));
+            }
+        }
+    }
 }
 
 #[test]
@@ -6236,23 +6884,25 @@ fn ip_limits_bound_receive_offer_send_payload_options_and_allocations() {
     }
 }
 
-#[test]
 //= https://www.rfc-editor.org/rfc/rfc9293#section-3.10.7.4
 //= type=test
 //# o  RFC 5961 [9], Section 5 describes a potential blind data
 //# injection attack, and mitigation that implementations MAY
 //# choose to include (MAY-12).
+
 //= https://www.rfc-editor.org/rfc/rfc9293#section-3.10.7.4
 //= type=test
 //# TCP stacks that implement RFC
 //# 5961 MUST add an input check that the ACK value is
 //# acceptable only if it is in the range of ((SND.UNA -
 //# MAX.SND.WND) =< SEG.ACK =< SND.NXT).
+
 //= https://www.rfc-editor.org/rfc/rfc9293#section-3.10.7.4
 //= type=test
 //# All incoming segments
 //# whose ACK value doesn't satisfy the above condition MUST be
 //# discarded and an ACK sent back.
+
 //= https://www.rfc-editor.org/rfc/rfc5961#section-1.1
 //= type=test
 //= reason=All three defenses are selected for ordinary endpoint operation; RST/SYN/ACK assertion matrices establish the operative behavior, not cryptographic/on-path protection or administrator threat assessment.
@@ -6261,17 +6911,20 @@ fn ip_limits_bound_receive_offer_send_payload_options_and_allocations() {
 //# connections of the kind most vulnerable to the attacks described in
 //# this document.
 // Actor/condition: TCP endpoint; selected blind-attack mitigation.
+
 //= https://www.rfc-editor.org/rfc/rfc5961#section-1.1
 //= type=test
 //= reason=All three defenses are selected for ordinary endpoint operation; RST/SYN/ACK assertion matrices establish the operative behavior, not cryptographic/on-path protection or administrator threat assessment.
 //# These mitigations
 //# MAY be implemented in other cases.
 // Actor/condition: TCP endpoint; selected blind-attack mitigation.
+
 //= https://www.rfc-editor.org/rfc/rfc5961#section-5.2
 //= type=test
 //= reason=Selected DATA/FIN mitigation: inclusive serial ACK bounds, adjacent rejection, challenge fields and no receive/URG/FIN/window/send/timer effects are asserted. RST/SYN state validation remains prior to ordinary ACK/data handling.
 //# All TCP stacks MAY implement the following mitigation.
 // Actor/condition: TCP endpoint; ACK-bearing segments after state/control validation.
+
 //= https://www.rfc-editor.org/rfc/rfc5961#section-5.2
 //= type=test
 //= reason=Selected DATA/FIN mitigation: inclusive serial ACK bounds, adjacent rejection, challenge fields and no receive/URG/FIN/window/send/timer effects are asserted. RST/SYN state validation remains prior to ordinary ACK/data handling.
@@ -6279,17 +6932,31 @@ fn ip_limits_bound_receive_offer_send_payload_options_and_allocations() {
 //# that implement this mitigation MUST add an additional input check to
 //# any incoming segment.
 // Actor/condition: TCP endpoint; ACK-bearing segments after state/control validation.
+
 //= https://www.rfc-editor.org/rfc/rfc5961#section-5.2
 //= type=test
 //= reason=Selected DATA/FIN mitigation: inclusive serial ACK bounds, adjacent rejection, challenge fields and no receive/URG/FIN/window/send/timer effects are asserted. RST/SYN state validation remains prior to ordinary ACK/data handling.
 //# All incoming segments whose ACK value doesn't satisfy the
 //# above condition MUST be discarded and an ACK sent back.
 // Actor/condition: TCP endpoint; ACK-bearing segments after state/control validation.
+
 //= https://www.rfc-editor.org/rfc/rfc5961#section-5.2
 //= type=test
 //= reason=Inclusive lower/upper bounds, adjacent invalid values and modular wrap are explicitly asserted.
 //# The ACK value is considered acceptable only if it is in the range of ((SND.UNA - MAX.SND.WND) <= SEG.ACK <= SND.NXT).
 // Actor/condition: TCP endpoint; selected ACK bound mitigation.
+
+//= https://www.rfc-editor.org/rfc/rfc5961#section-5.2
+//= type=test
+//= reason=Injects ACK|URG|FIN across inclusive and adjacent out-of-range ACK boundaries, asserting CloseWait only for in-range ACKs and Established for out-of-range spoofed FINs.
+//# This mitigation also helps in improving robustness on accepting
+//# spoofed FIN segments (FIN attacks).  Among other things, this
+//# mitigation requires that the attacker also needs to get the
+//# acknowledgment number to fall in the range mentioned above in order
+//# to successfully spoof a FIN segment leading to the closure of the
+//# connection.  Thus, this mitigation greatly improves the robustness to
+//# spoofed FIN segments.
+#[test]
 fn rfc5961_ack_bounds_are_inclusive_and_reject_all_incoming_side_effects() {
     for iss in [100, u32::MAX - 4] {
         for bnd in 0..4 {
@@ -6449,6 +7116,16 @@ fn rfc5961_ack_bounds_are_inclusive_and_reject_all_incoming_side_effects() {
 //# If the
 //# receiver was in any other state, it aborts the connection and advises
 //# the user and goes to the CLOSED state.
+
+//= https://www.rfc-editor.org/rfc/rfc5961#section-3.2
+//= type=test
+//= reason=State matrix across all 8 non-SYN-SENT states verifies exact RCV.NXT RST aborts and non-exact in-window RST generates a challenge ACK (with TIME-WAIT zero acceptability window).
+//# In all states except SYN-SENT, all reset (RST) segments are validated
+//# by checking their SEQ-fields [sequence numbers].  A reset is valid if
+//# its sequence number exactly matches the next expected sequence
+//# number.  If the RST arrives and its sequence number field does NOT
+//# match the next expected sequence number but is within the window,
+//# then the receiver should generate an ACK.
 #[test]
 fn rfc5961_reset_and_syn_state_matrix_drops_text_urgent_fin_and_ack() {
     for st in [State::SynReceived, State::Established, State::FinWait1, State::FinWait2, State::CloseWait, State::Closing, State::LastAck, State::TimeWait] {
@@ -7900,19 +8577,12 @@ fn timestamps_bulk_flight_history_and_mixed_rack_samples() {
     }
 }
 
-#[test]
 //= https://www.rfc-editor.org/rfc/rfc6298#section-3
 //= type=test
 //= reason=Continuous eight/64-packet sliding flights, immediate/delayed/stretched ACKs and repeated millisecond TSvals assert eight actual estimator updates in eight causal RTTs, with and without timestamps/RACK. All-invalid echo streams assert exact local SRTT/RTTVAR/RTO for three different forgeries, independent of TSecr.
 //# A TCP implementation MUST take at least one RTT measurement per RTT (unless that is
 //# not possible per Karn's algorithm).
-//= https://www.rfc-editor.org/rfc/rfc6298#section-3
-//= type=test
-//= reason=64-packet windows intentionally use one update per causal RTT, retaining fixed-weight history instead of suggested per-ACK sampling; increasing rate requires adjusted weights.
-//# However, when using the timestamp option, each ACK can be used as an RTT sample. RFC
-//# 1323 [JBB92] suggests that TCP connections utilizing large congestion windows should
-//# take many RTT samples per window of data to avoid aliasing effects in the estimated
-//# RTT.
+#[test]
 fn rtt_cadence_continuous_delayed_stretched_and_same_tick() {
     for w in [8usize, 64] {
         for ts in [false, true] {
@@ -12910,6 +13580,363 @@ fn accecn_non_sack_ooo_duplicate_credit_clamp_preserves_inflight_ooo_and_trims_s
         let ack2_raw = encode_opts(ip_s, h2, &wire::Options::default());
         rx_tc(&mut cli, ip_s, now + 1, 0, &ack2_raw);
         assert_eq!(cli.accecn_counters().1, 13);
+    }
+}
+
+//= https://www.rfc-editor.org/rfc/rfc6298#section-5
+//= type=test
+//= reason=Verifies post-SYN-timeout re-initialization of internal RttEstimator RTO to max(current, 3s) on 3WHS completion across active, passive, and simultaneous roles (plus subsecond rto_min_us and ns timebase), producing 3s -> 6s -> 12s data and FIN RTO backoff, preserving 4s -> 8s after 2 SYN retries, and ensuring pacing/GSO/fast_path_rto_ticks observe >= 3s.
+//# (5.7) If the timer expires awaiting the ACK of a SYN segment and the
+//# TCP implementation is using an RTO less than 3 seconds, the RTO
+//# MUST be re-initialized to 3 seconds when data transmission
+//# begins (i.e., after the three-way handshake completes).
+
+//= https://www.rfc-editor.org/rfc/rfc6298#section-5
+//= type=test
+//= reason=Verifies post-SYN-timeout data and FIN RTO expiration doubles the re-initialized 3s RTO to 6s -> 12s (and 4s -> 8s after 2 SYN retries) rather than doubling stale 2s -> 4s.
+//# (5.5) The host MUST set RTO <- RTO * 2 ("back off the timer").
+
+//= https://www.rfc-editor.org/rfc/rfc6298#section-5
+//= type=test
+//= reason=End-to-end verification of the recommended RFC 6298 Section 5 timer algorithm including post-SYN-timeout 3s re-initialization, 3s -> 6s -> 12s exponential backoff on data and FIN, non-early expiry, and fresh-RTT collapse.
+//# The following is the RECOMMENDED algorithm for managing the
+//# retransmission timer:
+#[test]
+fn syn_timeout_reinitializes_rto_for_data_fin_backoff_and_pacing() {
+    // 1. Active, passive, and simultaneous roles across default 1s floor, 200ms floor,
+    //    and microsecond/nanosecond timebases: 1 SYN/SYN-ACK timeout -> 3s -> 6s -> 12s data RTO backoff.
+    for role in [0u8, 1, 2] {
+        for (rto_min_us, scale) in [(1_000_000u64, 1u64), (200_000, 1), (1_000_000, 1_000)] {
+            let sec = 1_000_000 * scale;
+            let cfg = ConnectionConfig {
+                rto_min_us,
+                timebase: CallerTimebase { units_per_second: sec, ..Default::default() },
+                nagle: false,
+                ..config(65_536, 1000)
+            };
+            let mut a = match role {
+                0 => {
+                    let mut c = Connection::active(tuple(), cfg.clone(), 100, 0).unwrap();
+                    assert_eq!((c.rto(), c.rtt.rto()), (sec, sec));
+                    packet(&mut c, 0);
+                    let dl = fire_rto(&mut c);
+                    assert_eq!(dl, sec);
+                    let syn_retry = packet(&mut c, dl);
+                    assert!(!c.syn_delivered && (c.rto(), c.rtt.rto(), c.rto_deadline) == (2 * sec, 2 * sec, Some(3 * sec)));
+                    let mut b = Connection::passive(reverse(tuple()), cfg, 900, dl, &seg_a(&syn_retry)).unwrap();
+                    deliver(&mut b, &mut c, dl + 10 * scale);
+                    deliver(&mut c, &mut b, dl + 10 * scale);
+                    c
+                }
+                _ => {
+                    let sim = role == 2;
+                    let (mut c, _) = opening_for_close(cfg, 100, sim);
+                    packet(&mut c, 20 * scale);
+                    let dl = fire_rto(&mut c);
+                    assert_eq!(dl, 20 * scale + sec);
+                    packet(&mut c, dl);
+                    assert!(!c.syn_delivered && (c.rto(), c.rtt.rto(), c.rto_deadline) == (2 * sec, 2 * sec, Some(dl + 2 * sec)));
+                    ack_a(&mut c, dl + 10 * scale, Seq(101), 64);
+                    c
+                }
+            };
+            assert_eq!(
+                (a.state(), a.syn_delivered, a.syn_timed_out, a.rtt.srtt(), a.rto(), a.rtt.rto(), a.fast_path_rto_ticks()),
+                (State::Established, true, true, None, 3 * sec, 3 * sec, 3 * sec)
+            );
+            let t0 = a.now + 20 * scale;
+            let d0 = send_w(&mut a, t0, b"payload1");
+            assert_eq!((&d0.p[..], a.rto_deadline), (&b"payload1"[..], Some(t0 + 3 * sec)));
+            // Must not fire before 3s.
+            a.timeout(t0 + 3 * sec - 1).unwrap();
+            no_tx(&mut a, t0 + 3 * sec - 1);
+            // 1st post-handshake data timeout: 3s -> 6s (NOT stale 2s -> 4s).
+            let t1 = fire_rto(&mut a);
+            assert_eq!(t1, t0 + 3 * sec);
+            let d1 = tx(&mut a, t1);
+            assert_eq!(
+                (d1.seq(), &d1.p[..], a.rto(), a.rtt.rto(), a.rto_deadline),
+                (d0.seq(), &b"payload1"[..], 6 * sec, 6 * sec, Some(t1 + 6 * sec))
+            );
+            // Old buggy 4s deadline must NOT trigger retransmission.
+            a.timeout(t1 + 4 * sec).unwrap();
+            no_tx(&mut a, t1 + 4 * sec);
+            a.timeout(t1 + 6 * sec - 1).unwrap();
+            no_tx(&mut a, t1 + 6 * sec - 1);
+            // 2nd post-handshake data timeout: 6s -> 12s.
+            let t2 = fire_rto(&mut a);
+            assert_eq!(t2, t1 + 6 * sec);
+            let d2 = tx(&mut a, t2);
+            assert_eq!(
+                (d2.seq(), &d2.p[..], a.rto(), a.rtt.rto(), a.rto_deadline),
+                (d0.seq(), &b"payload1"[..], 12 * sec, 12 * sec, Some(t2 + 12 * sec))
+            );
+            // Fresh unambiguous post-backoff segment collapses RTO back down and clears syn_timed_out.
+            ack_nxt(&mut a, t2 + 50 * scale, 64);
+            assert_eq!((a.syn_timed_out, a.rto(), a.rtt.rto(), a.rto_deadline), (true, 12 * sec, 12 * sec, None));
+            let t3 = t2 + 60 * scale;
+            send_w(&mut a, t3, b"fresh");
+            assert_eq!(a.rto_deadline, Some(t3 + 12 * sec));
+            ack_nxt(&mut a, t3 + 100_000 * scale, 64);
+            let expected_collapsed = if rto_min_us == 200_000 { 300_000 * scale } else { sec };
+            assert_eq!((a.syn_timed_out, a.rto(), a.rtt.rto(), a.rto_deadline), (false, expected_collapsed, expected_collapsed, None));
+        }
+    }
+
+    // 2. Post-SYN-timeout pure FIN RTO backoff: 3s -> 6s -> 12s.
+    {
+        let cfg = ConnectionConfig { nagle: false, ..config(65_536, 1000) };
+        let mut a = Connection::active(tuple(), cfg.clone(), 200, 0).unwrap();
+        packet(&mut a, 0);
+        let dl = fire_rto(&mut a);
+        let syn_retry = packet(&mut a, dl);
+        let mut b = Connection::passive(reverse(tuple()), cfg, 900, dl, &seg_a(&syn_retry)).unwrap();
+        deliver(&mut b, &mut a, dl + 10);
+        deliver(&mut a, &mut b, dl + 10);
+        assert_eq!((a.state(), a.rto(), a.rtt.rto()), (State::Established, 3_000_000, 3_000_000));
+        let t0 = dl + 20;
+        a.shutdown().unwrap();
+        let fin0 = tx(&mut a, t0);
+        assert_eq!((fin0.flags() & FIN, fin0.len(), a.state(), a.rto_deadline), (FIN, 0, State::FinWait1, Some(t0 + 3_000_000)));
+        let t1 = fire_rto(&mut a);
+        assert_eq!(t1, t0 + 3_000_000);
+        let fin1 = tx(&mut a, t1);
+        assert_eq!((fin1.flags() & FIN, fin1.seq(), a.rto(), a.rtt.rto(), a.rto_deadline), (FIN, fin0.seq(), 6_000_000, 6_000_000, Some(t1 + 6_000_000)));
+        a.timeout(t1 + 4_000_000).unwrap();
+        no_tx(&mut a, t1 + 4_000_000);
+        let t2 = fire_rto(&mut a);
+        assert_eq!(t2, t1 + 6_000_000);
+        let fin2 = tx(&mut a, t2);
+        assert_eq!((fin2.flags() & FIN, fin2.seq(), a.rto(), a.rtt.rto(), a.rto_deadline), (FIN, fin0.seq(), 12_000_000, 12_000_000, Some(t2 + 12_000_000)));
+    }
+
+    // 3. Two SYN timeouts (1s -> 2s -> 4s >= 3s): preserves 4s on handshake completion and backs off 4s -> 8s.
+    for active in [true, false] {
+        let cfg = ConnectionConfig { nagle: false, ..config(65_536, 1000) };
+        let mut a = if active {
+            let mut c = Connection::active(tuple(), cfg.clone(), 300, 0).unwrap();
+            packet(&mut c, 0);
+            let d1 = fire_rto(&mut c);
+            packet(&mut c, d1);
+            assert_eq!((c.rto(), c.rtt.rto(), c.rto_deadline), (2_000_000, 2_000_000, Some(d1 + 2_000_000)));
+            let d2 = fire_rto(&mut c);
+            let syn2 = packet(&mut c, d2);
+            assert_eq!((c.rto(), c.rtt.rto(), c.rto_deadline), (4_000_000, 4_000_000, Some(d2 + 4_000_000)));
+            let mut b = Connection::passive(reverse(tuple()), cfg, 900, d2, &seg_a(&syn2)).unwrap();
+            deliver(&mut b, &mut c, d2 + 10);
+            deliver(&mut c, &mut b, d2 + 10);
+            c
+        } else {
+            let (mut c, _) = opening_for_close(cfg, 300, false);
+            packet(&mut c, 20);
+            let d1 = fire_rto(&mut c);
+            packet(&mut c, d1);
+            let d2 = fire_rto(&mut c);
+            packet(&mut c, d2);
+            assert_eq!((c.rto(), c.rtt.rto()), (4_000_000, 4_000_000));
+            ack_a(&mut c, d2 + 10, Seq(301), 64);
+            c
+        };
+        assert_eq!((a.state(), a.syn_timed_out, a.rto(), a.rtt.rto()), (State::Established, true, 4_000_000, 4_000_000));
+        let t0 = a.now + 20;
+        send_w(&mut a, t0, b"two-syn-retries");
+        assert_eq!(a.rto_deadline, Some(t0 + 4_000_000));
+        let t1 = fire_rto(&mut a);
+        assert_eq!(t1, t0 + 4_000_000);
+        packet(&mut a, t1);
+        assert_eq!((a.rto(), a.rtt.rto(), a.rto_deadline), (8_000_000, 8_000_000, Some(t1 + 8_000_000)));
+    }
+
+    // 4. Pacing and GSO fallback paths read self.rtt.rto() and therefore observe 3s (not stale 2s).
+    {
+        let pacing = PacingConfig {
+            rate_gain_percent: 100,
+            max_burst_segments: 1,
+            initial_window_burst: false,
+            ..Default::default()
+        };
+        let cfg = ConnectionConfig {
+            pacing: Some(pacing),
+            initial_window: InitialWindow::Iw10,
+            nagle: false,
+            ..config(65_536, 1000)
+        };
+        let mut a = Connection::active(tuple(), cfg.clone(), 400, 0).unwrap();
+        packet(&mut a, 0);
+        let d1 = fire_rto(&mut a);
+        let syn_retry = packet(&mut a, d1);
+        let mut b = Connection::passive(reverse(tuple()), cfg, 900, d1, &seg_a(&syn_retry)).unwrap();
+        deliver(&mut b, &mut a, d1 + 10);
+        deliver(&mut a, &mut b, d1 + 10);
+        assert_eq!((a.state(), a.rtt.srtt(), a.rtt.rto(), a.congestion.cwnd()), (State::Established, None, 3_000_000, 10_000));
+        a.write(&[0xab; 2000]).unwrap();
+        let t0 = d1 + 20;
+        packet(&mut a, t0);
+        // With cwnd = 10_000, MSS = 1000, gain = 100%, rtt fallback = 3_000_000 us:
+        // pacing spacing for 1000 bytes is 300_000 us (stale 2s would give 200_000 us).
+        assert_eq!(a.pacing_deadline, Some(t0 + 300_000));
+        no_tx(&mut a, t0 + 200_000);
+        no_tx(&mut a, t0 + 299_999);
+        assert_eq!(tx(&mut a, t0 + 300_000).len(), 1000);
+
+        // Non-paced GSO output_group_flush fallback also observes 3s RTO rather than 2s.
+        let gso_cfg = ConnectionConfig {
+            pacing: None,
+            output_group_flush: true,
+            initial_window: InitialWindow::Iw10,
+            nagle: false,
+            ..config(65_536, 1000)
+        };
+        let mut g = Connection::active(tuple(), gso_cfg.clone(), 500, 0).unwrap();
+        packet(&mut g, 0);
+        let gd1 = fire_rto(&mut g);
+        let gsyn = packet(&mut g, gd1);
+        let mut gb = Connection::passive(reverse(tuple()), gso_cfg, 900, gd1, &seg_a(&gsyn)).unwrap();
+        deliver(&mut gb, &mut g, gd1 + 10);
+        deliver(&mut g, &mut gb, gd1 + 10);
+        assert_eq!((g.rtt.srtt(), g.rtt.rto(), g.fast_path_rto_ticks()), (None, 3_000_000, 3_000_000));
+        // For cwnd = 1_500_000, slow start gain = 200%, 1ms pacing target:
+        // at rtt = 3_000_000 us -> bytes = 1_500_000 * 200 * 1000 / (3_000_000 * 100) = 1000 -> target.max(2) = 2;
+        // at stale rtt = 2_000_000 us -> bytes = 1500; with cwnd = 4_500_000:
+        // at 3s -> 3000 / 1000 = 3 segments; at stale 2s -> 4500 / 1000 = 4 segments!
+        assert_eq!(g.gso_segment_cap(4_500_000, 1000, 16), 3);
+    }
+}
+
+//= https://www.rfc-editor.org/rfc/rfc2018#section-3
+//= type=test
+//= reason=Verifies Kind 5 SACK option is suppressed during SYN-SENT, SYN-RECEIVED (including OOO/SACK input and SYN-ACK retries), and TIME-WAIT (even with pending D-SACK state), incoming Kind 5 on SYN/SYN-ACK is ignored, and Kind 5 is emitted over Established connections.
+//# The SACK option is to be used to convey extended acknowledgment
+//# information from the receiver to the sender over an established TCP
+//# connection.
+#[test]
+fn sack_option_emitted_only_over_established_connection() {
+    let encode_with_sack = |meta: IpMetadata, h: Header, sack_permitted: bool, blocks: &[(u32, u32)], payload: &[u8]| -> Vec<u8> {
+        let mut opts = wire::Options { sack_permitted, ..wire::Options::default() };
+        for (i, &b) in blocks.iter().take(4).enumerate() {
+            opts.sack_blocks[i] = Some(b);
+        }
+        let mut opt_buf = [0u8; 40];
+        let opt_len = wire::write_options(&opts, &mut opt_buf);
+        let mut buf = vec![0u8; 20 + opt_len + payload.len()];
+        let n = wire::encode(meta, h, &opt_buf[..opt_len], payload, &mut buf).unwrap();
+        buf.truncate(n);
+        buf
+    };
+
+    // 1. SYN-SENT (active): SYN carries Kind 4 only (no Kind 5); non-SYN with Kind 5 is dropped;
+    //    SYN-ACK carrying bogus Kind 5 is ignored on scoreboard and 3rd-leg ACK carries no Kind 5.
+    {
+        let cfg = sack_config(128);
+        let mut a = Connection::active(tuple(), cfg.clone(), 100, 0).unwrap();
+        let syn = tx(&mut a, 0);
+        assert!(syn.o.sack_permitted && syn.o.sack_blocks.iter().all(Option::is_none));
+        assert_eq!(a.state(), State::SynSent);
+
+        // Non-SYN ACK carrying Kind 5 in SYN-SENT is rejected (no scoreboard mutation, no Kind 5).
+        let bad_ack = encode_with_sack(
+            ip(reverse(tuple())),
+            Header { source_port: tuple().remote.port(), destination_port: tuple().local.port(), sequence: 901, acknowledgment: 101, flags: ACK, ae: false, window: 8192, urgent_pointer: 0 },
+            false,
+            &[(101, 110)],
+            b"ooo",
+        );
+        a.input(5, &wire::parse(ip(reverse(tuple())), &bad_ack).unwrap()).unwrap();
+        assert_eq!(a.state(), State::SynSent);
+        assert!(a.scoreboard.is_empty());
+        no_tx(&mut a, 5);
+
+        // SYN-ACK carrying Kind 4 AND bogus Kind 5 transitions to Established, ignoring Kind 5.
+        let synack_with_sack = encode_with_sack(
+            ip(reverse(tuple())),
+            Header { source_port: tuple().remote.port(), destination_port: tuple().local.port(), sequence: 900, acknowledgment: 101, flags: SYN | ACK, ae: false, window: 8192, urgent_pointer: 0 },
+            true,
+            &[(101, 200)],
+            &[],
+        );
+        a.input(10, &wire::parse(ip(reverse(tuple())), &synack_with_sack).unwrap()).unwrap();
+        assert_eq!((a.state(), a.sack_send, a.sack_receive, a.scoreboard.is_empty()), (State::Established, true, true, true));
+        let third_ack = tx(&mut a, 10);
+        assert!(third_ack.flags() == ACK && third_ack.o.sack_blocks.iter().all(Option::is_none));
+    }
+
+    // 2. SYN-RECEIVED (passive): SYN carrying Kind 4 + bogus Kind 5 emits SYN-ACK with no Kind 5;
+    //    OOO/SACK input with invalid ACK in SYN-RECEIVED triggers ACK without Kind 5;
+    //    SYN-ACK RTO retry emits no Kind 5; once Established, OOO data emits Kind 5.
+    {
+        let cfg = sack_config(128);
+        let syn_with_sack = encode_with_sack(
+            ip(tuple()),
+            Header { source_port: tuple().local.port(), destination_port: tuple().remote.port(), sequence: 100, acknowledgment: 0, flags: SYN, ae: false, window: 8192, urgent_pointer: 0 },
+            true,
+            &[(500, 600)],
+            &[],
+        );
+        let mut b = Connection::passive(reverse(tuple()), cfg, 900, 0, &wire::parse(ip(tuple()), &syn_with_sack).unwrap()).unwrap();
+        assert_eq!((b.state(), b.sack_send, b.sack_receive, b.scoreboard.is_empty()), (State::SynReceived, true, false, true));
+        let synack = tx(&mut b, 10);
+        assert!(synack.flags() & (SYN | ACK) == SYN | ACK && synack.o.sack_permitted && synack.o.sack_blocks.iter().all(Option::is_none) && b.sack_receive);
+
+        // OOO segment carrying Kind 5 and stale ACK while still in SYN-RECEIVED:
+        // replies with ACK (no Kind 5) and leaves scoreboard empty.
+        let ooo_pre_est = encode_with_sack(
+            ip(tuple()),
+            Header { source_port: tuple().local.port(), destination_port: tuple().remote.port(), sequence: 120, acknowledgment: 900, flags: ACK, ae: false, window: 8192, urgent_pointer: 0 },
+            false,
+            &[(901, 950)],
+            b"early-ooo",
+        );
+        b.input(20, &wire::parse(ip(tuple()), &ooo_pre_est).unwrap()).unwrap();
+        assert_eq!((b.state(), b.synchronized(), b.scoreboard.is_empty()), (State::SynReceived, false, true));
+        let pre_ack = tx(&mut b, 20);
+        assert!(pre_ack.o.sack_blocks.iter().all(Option::is_none));
+
+        // Retransmitted SYN-ACK on RTO also carries no Kind 5.
+        let dl = fire_rto(&mut b);
+        let synack_retry = tx(&mut b, dl);
+        assert!(synack_retry.flags() & (SYN | ACK) == SYN | ACK && synack_retry.o.sack_blocks.iter().all(Option::is_none));
+
+        // Complete 3WHS -> Established; OOO segment now triggers Kind 5 SACK option, gap fill clears it.
+        inject(&mut b, dl + 10, Seq(101), Seq(901), ACK, 8192, b"");
+        assert_eq!((b.state(), b.synchronized()), (State::Established, true));
+        inject(&mut b, dl + 20, Seq(229), Seq(901), ACK, 8192, &[0x22; 128]);
+        let est_sack = tx(&mut b, dl + 20);
+        assert_eq!((est_sack.ack(), est_sack.o.sack_blocks[0]), (101, Some((229, 357))));
+        inject(&mut b, dl + 30, Seq(101), Seq(901), ACK, 8192, &[0x11; 128]);
+        let filled = tx(&mut b, dl + 30);
+        assert!(filled.ack() == 357 && filled.o.sack_blocks.iter().all(Option::is_none));
+    }
+
+    // 3. TIME-WAIT: initial FIN ACK, duplicate-data/retransmitted-FIN ACKs, and even a
+    //    TIME-WAIT connection whose RxQueue holds pending SACK/D-SACK blocks all suppress
+    //    Kind 5 via `!syn && self.synchronized()`.
+    {
+        let (mut a, mut b) = pair(sack_config(128), 100);
+        b.write(&[0x33; 128]).unwrap();
+        let d1 = del_p(&mut b, &mut a, 40);
+        deliver(&mut a, &mut b, 41);
+        a.read(&mut [0; 128]).unwrap();
+        // Close a -> FinWait2, b -> CloseWait.
+        a.shutdown().unwrap();
+        deliver(&mut a, &mut b, 50);
+        deliver(&mut b, &mut a, 51);
+        assert_eq!((a.state(), b.state()), (State::FinWait2, State::CloseWait));
+        // Deliver b's FIN -> a enters TIME-WAIT.
+        b.shutdown().unwrap();
+        let b_fin = del_p(&mut b, &mut a, 61);
+        assert_eq!((a.state(), a.synchronized()), (State::TimeWait, false));
+        let tw_ack1 = tx(&mut a, 61);
+        assert!(tw_ack1.flags() == ACK && tw_ack1.o.sack_blocks.iter().all(Option::is_none));
+        // Duplicate data and retransmitted FIN in TIME-WAIT both suppress Kind 5.
+        in_pkt(&mut a, 65, &d1);
+        let tw_dup_ack = tx(&mut a, 65);
+        assert!(tw_dup_ack.flags() == ACK && tw_dup_ack.o.sack_blocks.iter().all(Option::is_none));
+        in_pkt(&mut a, 70, &b_fin);
+        // Even if RxQueue has pending D-SACK evidence, !self.synchronized() suppresses Kind 5.
+        a.receive.record_duplicate(Seq(d1.seq()), d1.len());
+        assert!(a.receive.has_sack_blocks());
+        let tw_ack2 = tx(&mut a, 70);
+        assert!(tw_ack2.flags() == ACK && tw_ack2.o.sack_blocks.iter().all(Option::is_none));
     }
 }
 

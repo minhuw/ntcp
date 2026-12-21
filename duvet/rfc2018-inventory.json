@@ -1,0 +1,727 @@
+{
+  "rfc": 2018,
+  "document_status": "Standards Track",
+  "scope": "Full operative document: TCP SACK-Permitted (Kind 4) and SACK (Kind 5) option wire formats, simplex negotiation, receiver SACK block selection/recency ordering, sender SACK scoreboard/retransmission/RTO fallback and congestion-control preservation, and advisory SACK reneging rules (Sections 1-11); Linux-compatible receive-memory drop behavior is recorded as explicit exceptions",
+  "scope_kind": "full-operative",
+  "text_sha256": "0cc70b98e47b37c1b88f1f31237a580afa2283c7b79714fcf81da6e9772a9b97",
+  "paragraphs": [
+    {
+      "id": "2018-1-context-1",
+      "section": "1",
+      "quote": "Multiple packet losses from a window of data can have a catastrophic effect on TCP throughput. TCP [Postel81] uses a cumulative acknowledgment scheme in which received segments that are not at the left edge of the receive window are not acknowledged. This forces the sender to either wait a roundtrip time to find out about each lost packet, or to unnecessarily retransmit segments which have been correctly received [Fall95]. With the cumulative acknowledgment scheme, multiple dropped segments generally cause TCP to lose its ACK-based clock, reducing overall throughput. Selective Acknowledgment (SACK) is a strategy which corrects this behavior in the face of multiple dropped segments. With selective acknowledgments, the data receiver can inform the sender about all segments that have arrived successfully, so the sender need retransmit only the segments that have actually been lost. Several transport protocols, including NETBLT [Clark87], XTP [Strayer92], RDP [Velten84], NADIR [Huitema81], and VMTP [Cheriton88] have used selective acknowledgment. There is some empirical evidence in favor of selective acknowledgments -- simple experiments with RDP have shown that disabling the selective acknowledgment facility greatly increases the number of retransmitted segments over a lossy, high-delay Internet path [Partridge87]. A recent simulation study by Kevin Fall and Sally Floyd [Fall95], demonstrates the strength of TCP with SACK over the non-SACK Tahoe and Reno TCP implementations. RFC1072 [VJ88] describes one possible implementation of SACK options for TCP. Unfortunately, it has never been deployed in the Internet, as there was disagreement about how SACK options should be used in conjunction with the TCP window shift option (initially described RFC1072 and revised in [Jacobson92]). We propose slight modifications to the SACK options as proposed in RFC1072. Specifically, sending a selective acknowledgment for the most recently received data reduces the need for long SACK options [Keshav94, Mathis95]. In addition, the SACK option now carries full 32 bit sequence numbers. These two modifications represent the only changes to the proposal in RFC1072. They make SACK easier to implement and address concerns about robustness.",
+      "status": "context",
+      "reason": "Introductory motivation, prior-art survey, RFC 1072 deployment history, and high-level summary of the two changes from RFC 1072; operative wire format and recency rules are individually dispositioned in Sections 3 and 4."
+    },
+    {
+      "id": "2018-1-context-2",
+      "section": "1",
+      "quote": "The selective acknowledgment extension uses two TCP options. The first is an enabling option, \"SACK-permitted\", which may be sent in a SYN segment to indicate that the SACK option can be used once the connection is established. The other is the SACK option itself, which may be sent over an established connection once permission has been given by SACK-permitted.",
+      "status": "context",
+      "reason": "Introductory overview of the two SACK TCP options; all operative option wire formats, SYN-only constraints, established-connection scope, and permission gating are dispositioned in Sections 2, 3, and 4."
+    },
+    {
+      "id": "2018-1-context-3",
+      "section": "1",
+      "quote": "The SACK option is to be included in a segment sent from a TCP that is receiving data to the TCP that is sending that data; we will refer to these TCP's as the data receiver and the data sender, respectively.",
+      "status": "context",
+      "reason": "Terminology definition introducing the data receiver and data sender roles used throughout Sections 3-8; established-connection receiver-to-sender SACK transmission is dispositioned in Section 3."
+    },
+    {
+      "id": "2018-1-simplex-independence",
+      "section": "1",
+      "quote": "We will consider a particular simplex data flow; any data flowing in the reverse direction over the same connection can be treated independently.",
+      "status": "covered",
+      "reason": "Connection tracks directional SACK permissions independently via sack_send (receive->send SACK generation) and sack_receive (send->receive SACK consumption), with separate RxQueue SACK state and Scoreboard/recovery state; sack_tiny_mss_shrink_and_seeded_lossy_reordered_duplex verifies simultaneous bidirectional lossy/reordered data transfer and sack_negotiation_directional_and_disabled_layout verifies all four directional active/passive permission combinations (standard non-RACK/non-PRR SACK honors directional sack_receive independently, while opt-in RACK/PRR requires bidirectional SACK per RFC 8985).",
+      "target": "https://www.rfc-editor.org/rfc/rfc2018#section-1",
+      "evidence": [
+        "crates/stacks/ntcp/src/connection.rs::fn sack_recovery_enabled(",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn sack_tiny_mss_shrink_and_seeded_lossy_reordered_duplex()"
+      ]
+    },
+    {
+      "id": "2018-2-sack-permitted-syn",
+      "section": "2",
+      "quote": "This two-byte option may be sent in a SYN by a TCP that has been extended to receive (and presumably process) the SACK option once the connection has opened.",
+      "status": "covered",
+      "reason": "Kind 4 parser accepts exactly length 2 and rejects malformed lengths or truncation (wire.rs::walk_options_into, sack_malformed_lengths_truncation_and_repeated_option); Connection::transmit_selected_in emits two-byte Kind 4 on SYN when config.sack is enabled and enables sack_receive upon commit (sack_negotiation_directional_and_disabled_layout).",
+      "target": "https://www.rfc-editor.org/rfc/rfc2018#section-2",
+      "evidence": [
+        "crates/stacks/ntcp/src/wire.rs::fn walk_options_into(",
+        "crates/stacks/ntcp/src/wire.rs::fn sack_malformed_lengths_truncation_and_repeated_option()"
+      ]
+    },
+    {
+      "id": "2018-2-not-on-non-syn",
+      "section": "2",
+      "quote": "It MUST NOT be sent on non-SYN segments.",
+      "status": "covered",
+      "reason": "Connection gates SACK-Permitted output strictly on syn in transmit_selected_in (let sack_offer = syn && ...) and wire::encode independently rejects Kind 4 on any outgoing non-SYN segment; both sack_negotiation_directional_and_disabled_layout and wire::sack_permitted_syn_only_on_output_and_idempotent verify non-SYN prohibition.",
+      "target": "https://www.rfc-editor.org/rfc/rfc2018#section-2",
+      "evidence": [
+        "crates/stacks/ntcp/src/connection.rs::let sack_offer =",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn sack_negotiation_directional_and_disabled_layout()"
+      ]
+    },
+    {
+      "id": "2018-2-context-1",
+      "section": "2",
+      "quote": "TCP Sack-Permitted Option:",
+      "status": "context",
+      "reason": "Option title heading immediately preceding Kind: 4."
+    },
+    {
+      "id": "2018-2-kind-4",
+      "section": "2",
+      "quote": "Kind: 4",
+      "status": "covered",
+      "reason": "Wire codec parses and emits literal TCP option Kind 4 for SACK-Permitted; sack_permitted_syn_only_on_output_and_idempotent round-trips raw kind 4 bytes.",
+      "target": "https://www.rfc-editor.org/rfc/rfc2018#section-2",
+      "evidence": [
+        "crates/stacks/ntcp/src/wire.rs::fn walk_options_into(",
+        "crates/stacks/ntcp/src/wire.rs::fn sack_permitted_syn_only_on_output_and_idempotent()"
+      ]
+    },
+    {
+      "id": "2018-2-context-2",
+      "section": "2",
+      "quote": "+---------+---------+ | Kind=4 | Length=2| +---------+---------+",
+      "status": "context",
+      "reason": "ASCII wire-layout diagram for SACK-Permitted; Kind=4 and exact two-byte Length=2 wire encoding/parsing are individually dispositioned in 2018-2-kind-4 and 2018-2-sack-permitted-syn."
+    },
+    {
+      "id": "2018-3-established-connection",
+      "section": "3",
+      "quote": "The SACK option is to be used to convey extended acknowledgment information from the receiver to the sender over an established TCP connection.",
+      "status": "covered",
+      "reason": "Connection::transmit_selected_in gates Kind 5 SACK option emission on !syn && self.synchronized() && self.sack_send (excluding Closed, SynSent, SynReceived, and TimeWait), and incoming Kind 5 is processed only on synchronized ACK input; sack_option_emitted_only_over_established_connection verifies Kind 5 suppression in SYN-SENT, SYN-RECEIVED (including OOO/SACK input), and TIME-WAIT, and Kind 5 emission once Established.",
+      "evidence": [
+        "crates/stacks/ntcp/src/connection.rs::pub(crate) fn transmit_selected_in(",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn sack_option_emitted_only_over_established_connection()"
+      ],
+      "target": "https://www.rfc-editor.org/rfc/rfc2018#section-3"
+    },
+    {
+      "id": "2018-3-context-1",
+      "section": "3",
+      "quote": "TCP SACK Option:",
+      "status": "context",
+      "reason": "Option title heading immediately preceding Kind: 5."
+    },
+    {
+      "id": "2018-3-kind-5",
+      "section": "3",
+      "quote": "Kind: 5",
+      "status": "covered",
+      "reason": "Wire codec parses and emits literal TCP option Kind 5 for SACK; sack_round_trip_preserves_full_edges_and_dsack_order verifies raw kind 5 bytes across 1..=4 blocks and alignment offsets.",
+      "target": "https://www.rfc-editor.org/rfc/rfc2018#section-3",
+      "evidence": [
+        "crates/stacks/ntcp/src/wire.rs::fn walk_options_into(",
+        "crates/stacks/ntcp/src/wire.rs::fn sack_round_trip_preserves_full_edges_and_dsack_order()"
+      ]
+    },
+    {
+      "id": "2018-3-context-2",
+      "section": "3",
+      "quote": "Length: Variable +--------+--------+ | Kind=5 | Length | +--------+--------+--------+--------+ | Left Edge of 1st Block | +--------+--------+--------+--------+ | Right Edge of 1st Block | +--------+--------+--------+--------+ | | / . . . / | | +--------+--------+--------+--------+ | Left Edge of nth Block | +--------+--------+--------+--------+ | Right Edge of nth Block | +--------+--------+--------+--------+",
+      "status": "context",
+      "reason": "Variable-length heading and ASCII wire-layout diagram for the SACK option; Kind=5, 8*n+2 length formula, maximum 4/3 block limits, and 32-bit network-byte-order Left/Right Edge fields are individually dispositioned in surrounding rows."
+    },
+    {
+      "id": "2018-3-non-contiguous-queued",
+      "section": "3",
+      "quote": "The SACK option is to be sent by a data receiver to inform the data sender of non-contiguous blocks of data that have been received and queued.",
+      "status": "covered",
+      "reason": "RxQueue::sack_blocks constructs SACK blocks solely from non-contiguous out-of-order runs held above RCV.NXT (returning none when contiguous), and Connection::transmit_selected_in emits them in Kind 5; sack_receiver_reorder_gap_fill_and_dsack_transaction verifies Kind 5 reports non-contiguous queued segments p2 and p3 and disappears once gap fill makes the queue contiguous.",
+      "target": "https://www.rfc-editor.org/rfc/rfc2018#section-3",
+      "evidence": [
+        "crates/stacks/ntcp/src/rx_queue.rs::pub(crate) fn sack_blocks(",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn sack_receiver_reorder_gap_fill_and_dsack_transaction()"
+      ]
+    },
+    {
+      "id": "2018-3-context-3",
+      "section": "3",
+      "quote": "The data receiver awaits the receipt of data (perhaps by means of retransmissions) to fill the gaps in sequence space between received blocks.",
+      "status": "context",
+      "reason": "Descriptive prose explaining gap filling while waiting for missing segments; cumulative Acknowledgment Number advancement upon gap fill is dispositioned immediately below."
+    },
+    {
+      "id": "2018-3-cumulative-ack-unchanged",
+      "section": "3",
+      "quote": "When missing segments are received, the data receiver acknowledges the data normally by advancing the left window edge in the Acknowledgement Number Field of the TCP header. The SACK option does not change the meaning of the Acknowledgement Number field.",
+      "status": "covered",
+      "reason": "RxQueue::next maintains the cumulative receive frontier independently of SACK blocks and Connection::transmit_selected_in emits it in the TCP header Acknowledgment Number field; sack_receiver_reorder_gap_fill_and_dsack_transaction (wire) and rx_queue_tests::sack_rfc2018_examples_repeat_recent_blocks_and_merge verify cumulative ACK holds across OOO SACKs and advances over merged blocks when missing segments arrive.",
+      "target": "https://www.rfc-editor.org/rfc/rfc2018#section-3",
+      "evidence": [
+        "crates/stacks/ntcp/src/connection.rs::pub(crate) fn transmit_selected_in(",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn sack_receiver_reorder_gap_fill_and_dsack_transaction()"
+      ]
+    },
+    {
+      "id": "2018-3-queued-within-window",
+      "section": "3",
+      "quote": "This option contains a list of some of the blocks of contiguous sequence space occupied by data that has been received and queued within the window.",
+      "status": "covered",
+      "reason": "RxQueue::insert clips accepted data to the advertised receive window and RxQueue::sack_blocks emits contiguous non-frontier runs queued in self.runs (excluding holes and FIN); sack_rfc2018_examples_repeat_recent_blocks_and_merge verifies exact in-window queued ranges and coalescing.",
+      "target": "https://www.rfc-editor.org/rfc/rfc2018#section-3",
+      "evidence": [
+        "crates/stacks/ntcp/src/rx_queue.rs::pub(crate) fn sack_blocks(",
+        "crates/stacks/ntcp/src/rx_queue_tests.rs::fn sack_rfc2018_examples_repeat_recent_blocks_and_merge()"
+      ]
+    },
+    {
+      "id": "2018-3-two-u32-network-order",
+      "section": "3",
+      "quote": "Each contiguous block of data queued at the data receiver is defined in the SACK option by two 32-bit unsigned integers in network byte order:",
+      "status": "covered",
+      "reason": "wire::walk_options_into decodes and wire::write_options encodes each SACK block as two big-endian u32 sequence numbers in wire order; sack_round_trip_preserves_full_edges_and_dsack_order verifies full-width values including 32-bit wrap across IPv4/IPv6.",
+      "target": "https://www.rfc-editor.org/rfc/rfc2018#section-3",
+      "evidence": [
+        "crates/stacks/ntcp/src/wire.rs::fn walk_options_into(",
+        "crates/stacks/ntcp/src/wire.rs::fn sack_round_trip_preserves_full_edges_and_dsack_order()"
+      ]
+    },
+    {
+      "id": "2018-3-context-4",
+      "section": "3",
+      "quote": "* Left Edge of Block",
+      "status": "context",
+      "reason": "Field bullet heading for the Left Edge of Block definition immediately below."
+    },
+    {
+      "id": "2018-3-left-edge",
+      "section": "3",
+      "quote": "This is the first sequence number of this block.",
+      "status": "covered",
+      "reason": "RxQueue::sack_blocks emits each run's inclusive start sequence number as the left edge; sack_rfc2018_examples_repeat_recent_blocks_and_merge asserts exact left edges across RFC 2018 Section 7 examples and 32-bit wrap.",
+      "target": "https://www.rfc-editor.org/rfc/rfc2018#section-3",
+      "evidence": [
+        "crates/stacks/ntcp/src/rx_queue.rs::pub(crate) fn sack_blocks(",
+        "crates/stacks/ntcp/src/rx_queue_tests.rs::fn sack_rfc2018_examples_repeat_recent_blocks_and_merge()"
+      ]
+    },
+    {
+      "id": "2018-3-context-5",
+      "section": "3",
+      "quote": "* Right Edge of Block",
+      "status": "context",
+      "reason": "Field bullet heading for the Right Edge of Block definition immediately below."
+    },
+    {
+      "id": "2018-3-right-edge",
+      "section": "3",
+      "quote": "This is the sequence number immediately following the last sequence number of this block.",
+      "status": "covered",
+      "reason": "RxQueue::sack_blocks emits each run's exclusive end sequence number (last + 1) as the right edge; sack_rfc2018_examples_repeat_recent_blocks_and_merge asserts exact exclusive right edges and merged boundaries.",
+      "target": "https://www.rfc-editor.org/rfc/rfc2018#section-3",
+      "evidence": [
+        "crates/stacks/ntcp/src/rx_queue.rs::pub(crate) fn sack_blocks(",
+        "crates/stacks/ntcp/src/rx_queue_tests.rs::fn sack_rfc2018_examples_repeat_recent_blocks_and_merge()"
+      ]
+    },
+    {
+      "id": "2018-3-contiguous-and-isolated",
+      "section": "3",
+      "quote": "Each block represents received bytes of data that are contiguous and isolated; that is, the bytes just below the block, (Left Edge of Block - 1), and just above the block, (Right Edge of Block), have not been received.",
+      "status": "covered",
+      "reason": "RxQueue::hold_run coalesces all touching/overlapping out-of-order segments into maximal isolated runs and promotes any run touching RCV.NXT (checked by RxQueue::debug_check); sack_rfc2018_examples_repeat_recent_blocks_and_merge asserts coalescing and isolation (RFC 2883 D-SACK is a separate first-block extension).",
+      "target": "https://www.rfc-editor.org/rfc/rfc2018#section-3",
+      "evidence": [
+        "crates/stacks/ntcp/src/rx_queue.rs::pub(crate) fn sack_blocks(",
+        "crates/stacks/ntcp/src/rx_queue_tests.rs::fn sack_rfc2018_examples_repeat_recent_blocks_and_merge()"
+      ]
+    },
+    {
+      "id": "2018-3-length-and-max-blocks",
+      "section": "3",
+      "quote": "A SACK option that specifies n blocks will have a length of 8*n+2 bytes, so the 40 bytes available for TCP options can specify a maximum of 4 blocks. It is expected that SACK will often be used in conjunction with the Timestamp option used for RTTM [Jacobson92], which takes an additional 10 bytes (plus two bytes of padding); thus a maximum of 3 SACK blocks will be allowed in this case.",
+      "status": "covered",
+      "reason": "wire::walk_options_into accepts only Kind 5 lengths 10, 18, 26, and 34 (8*n+2 for n=1..=4), wire::write_options encodes (2 + blocks * 8), and the 40-byte TCP option cap admits up to 4 blocks alone or 3 blocks alongside the 12-byte padded Timestamp option; sack_timestamp_option_budget, sack_round_trip_preserves_full_edges_and_dsack_order, and connection_tests::sack_options_budget_ts_payload_fin_and_failed_output verify these exact bounds.",
+      "target": "https://www.rfc-editor.org/rfc/rfc2018#section-3",
+      "evidence": [
+        "crates/stacks/ntcp/src/wire.rs::fn walk_options_into(",
+        "crates/stacks/ntcp/src/wire.rs::fn sack_timestamp_option_budget()"
+      ]
+    },
+    {
+      "id": "2018-3-advisory-discard",
+      "section": "3",
+      "quote": "The SACK option is advisory, in that, while it notifies the data sender that the data receiver has received the indicated segments, the data receiver is permitted to later discard data which have been reported in a SACK option.",
+      "status": "covered",
+      "reason": "RxQueue::prune_ofo permits the data receiver to discard already-SACKed out-of-order segments under receive memory pressure while resetting SACK state, and the sender treats SACK strictly as advisory (retaining send buffer bytes until cumulative ACK and clearing SACK advice on RTO); prune_drops_out_of_order_frames_from_the_top_and_resets_sack verifies receiver reneging and sack::sack_advice_keeps_send_storage_until_cumulative_ack verifies sender advisory retention.",
+      "target": "https://www.rfc-editor.org/rfc/rfc2018#section-3",
+      "evidence": [
+        "crates/stacks/ntcp/src/rx_queue.rs::pub(crate) fn prune_ofo(",
+        "crates/stacks/ntcp/src/receive_memory_tests.rs::fn prune_drops_out_of_order_frames_from_the_top_and_resets_sack()"
+      ]
+    },
+    {
+      "id": "2018-3-context-6",
+      "section": "3",
+      "quote": "A discussion appears below in Section 8 of the consequences of advisory SACK, in particular that the data receiver may renege, or drop already SACKed data.",
+      "status": "context",
+      "reason": "Forward cross-reference to Section 8, where all receiver reneging and sender retention rules are individually dispositioned."
+    },
+    {
+      "id": "2018-4-may-generate-when-permitted",
+      "section": "4",
+      "quote": "If the data receiver has received a SACK-Permitted option on the SYN for this connection, the data receiver MAY elect to generate SACK options as described below.",
+      "status": "covered",
+      "reason": "When config.sack is enabled and SACK-Permitted was received on the peer's SYN (setting sack_send), Connection::transmit_selected_in emits Kind 5 SACK options for queued out-of-order data; sack_receiver_reorder_gap_fill_and_dsack_transaction verifies SACK generation on reordered data and removal upon gap fill.",
+      "target": "https://www.rfc-editor.org/rfc/rfc2018#section-4",
+      "evidence": [
+        "crates/stacks/ntcp/src/connection.rs::pub(crate) fn transmit_selected_in(",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn sack_receiver_reorder_gap_fill_and_dsack_transaction()"
+      ]
+    },
+    {
+      "id": "2018-4-should-generate-all-permitted",
+      "section": "4",
+      "quote": "If the data receiver generates SACK options under any circumstance, it SHOULD generate them under all permitted circumstances.",
+      "status": "covered",
+      "reason": "Once sack_send is negotiated, receive_text schedules immediate ACKs on out-of-order/gap-remaining arrivals and transmit_selected_in emits SACK options whenever RxQueue holds out-of-order runs (configured-window BTreeMap storage eliminates fixed-range SACK overflow omission, and low-MSS alternating data turns preserve full report debt); verified in sack_receiver_reorder_gap_fill_and_dsack_transaction and sack_full_reports_do_not_starve_low_mss_data.",
+      "target": "https://www.rfc-editor.org/rfc/rfc2018#section-4",
+      "evidence": [
+        "crates/stacks/ntcp/src/connection.rs::fn receive_text<const IN_ORDER: bool>(",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn sack_receiver_reorder_gap_fill_and_dsack_transaction()"
+      ]
+    },
+    {
+      "id": "2018-4-must-not-without-permitted",
+      "section": "4",
+      "quote": "If the data receiver has not received a SACK-Permitted option for a given connection, it MUST NOT send SACK options on that connection.",
+      "status": "covered",
+      "reason": "Connection::transmit_selected_in gates Kind 5 emission strictly on self.sack_send, which is set only from peer SYN SACK-Permitted and local config.sack; sack_negotiation_directional_and_disabled_layout tests all active/passive combinations, both directions, and injected non-SYN Kind 4 options, asserting zero Kind 5 emission when SACK-Permitted was not received on SYN.",
+      "target": "https://www.rfc-editor.org/rfc/rfc2018#section-4",
+      "evidence": [
+        "crates/stacks/ntcp/src/connection.rs::pub(crate) fn transmit_selected_in(",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn sack_negotiation_directional_and_disabled_layout()"
+      ]
+    },
+    {
+      "id": "2018-4-include-in-all-non-highest-acks",
+      "section": "4",
+      "quote": "If sent at all, SACK options SHOULD be included in all ACKs which do not ACK the highest sequence number in the data receiver's queue.",
+      "status": "covered",
+      "reason": "receive_text triggers immediate ACK whenever out-of-order runs exist and transmit_selected_in includes Kind 5 on ACKs whenever RxQueue::has_sack_blocks() is true (i.e., queued data exists above RCV.NXT); sack_receiver_reorder_gap_fill_and_dsack_transaction verifies SACK presence on all ACKs while holes remain and absence once RCV.NXT reaches the highest queued sequence number.",
+      "target": "https://www.rfc-editor.org/rfc/rfc2018#section-4",
+      "evidence": [
+        "crates/stacks/ntcp/src/connection.rs::fn receive_text<const IN_ORDER: bool>(",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn sack_receiver_reorder_gap_fill_and_dsack_transaction()"
+      ]
+    },
+    {
+      "id": "2018-4-context-1",
+      "section": "4",
+      "quote": "In this situation the network has lost or mis-ordered data, such that the receiver holds non-contiguous data in its queue. RFC 1122, Section 4.2.2.21, discusses the reasons for the receiver to send ACKs in response to additional segments received in this state.",
+      "status": "context",
+      "reason": "Explanatory background describing packet loss/reordering and referencing RFC 1122 Section 4.2.2.21 rationale for duplicate ACKs."
+    },
+    {
+      "id": "2018-4-ack-every-valid-new-segment",
+      "section": "4",
+      "quote": "The receiver SHOULD send an ACK for every valid segment that arrives containing new data, and each of these \"duplicate\" ACKs SHOULD bear a SACK option.",
+      "status": "covered",
+      "reason": "receive_text schedules immediate ACK and RxQueue tracks per-arrival report_debt so batched valid out-of-order segments each produce a SACK-bearing ACK without collapsing into a single boolean; sack_history_and_batched_reports_commit_only_after_encode verifies six batched arrivals produce six SACK-bearing ACKs (and sack_receiver_reorder_gap_fill_and_dsack_transaction verifies live single-segment arrivals).",
+      "target": "https://www.rfc-editor.org/rfc/rfc2018#section-4",
+      "evidence": [
+        "crates/stacks/ntcp/src/connection.rs::fn receive_text<const IN_ORDER: bool>(",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn sack_history_and_batched_reports_commit_only_after_encode()"
+      ]
+    },
+    {
+      "id": "2018-4-context-2",
+      "section": "4",
+      "quote": "If the data receiver chooses to send a SACK option, the following rules apply:",
+      "status": "context",
+      "reason": "Lead-in clause introducing the three normative SACK block selection rules immediately below."
+    },
+    {
+      "id": "2018-4-first-block-triggering-segment",
+      "section": "4",
+      "quote": "* The first SACK block (i.e., the one immediately following the kind and length fields in the option) MUST specify the contiguous block of data containing the segment which triggered this ACK, unless that segment advanced the Acknowledgment Number field in the header.",
+      "status": "covered",
+      "reason": "RxQueue::insert updates self.latest to the newly inserted/merged out-of-order anchor only when !outcome.advanced and clears it when cumulative RCV.NXT advances; RxQueue::sack_blocks places block_at(report_anchor()) first (RFC 2883 D-SACK is a separate duplicate-report extension); sack_rfc2018_examples_repeat_recent_blocks_and_merge verifies triggering-block placement, coalescing, and cumulative-advance exclusion.",
+      "target": "https://www.rfc-editor.org/rfc/rfc2018#section-4",
+      "evidence": [
+        "crates/stacks/ntcp/src/rx_queue.rs::pub(crate) fn sack_blocks(",
+        "crates/stacks/ntcp/src/rx_queue_tests.rs::fn sack_rfc2018_examples_repeat_recent_blocks_and_merge()"
+      ]
+    },
+    {
+      "id": "2018-4-context-3",
+      "section": "4",
+      "quote": "This assures that the ACK with the SACK option reflects the most recent change in the data receiver's buffer queue.",
+      "status": "context",
+      "reason": "Explanatory rationale for the first-block rule immediately above."
+    },
+    {
+      "id": "2018-4-as-many-distinct-blocks",
+      "section": "4",
+      "quote": "* The data receiver SHOULD include as many distinct SACK blocks as possible in the SACK option.",
+      "status": "covered",
+      "reason": "Connection::transmit_selected_in computes max_blocks from the available 40-byte TCP/path option budget (4 blocks without timestamps, 3 with timestamps) and fills all available slots with deduplicated distinct blocks; sack_options_budget_ts_payload_fin_and_failed_output and sack_full_reports_do_not_starve_low_mss_data assert full 4/3-slot packing, payload clipping, and failed-output rollback.",
+      "target": "https://www.rfc-editor.org/rfc/rfc2018#section-4",
+      "evidence": [
+        "crates/stacks/ntcp/src/connection.rs::pub(crate) fn transmit_selected_in(",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn sack_options_budget_ts_payload_fin_and_failed_output()"
+      ]
+    },
+    {
+      "id": "2018-4-context-4",
+      "section": "4",
+      "quote": "Note that the maximum available option space may not be sufficient to report all blocks present in the receiver's queue.",
+      "status": "context",
+      "reason": "Informative note about the 40-byte TCP option space limit."
+    },
+    {
+      "id": "2018-4-repeat-most-recently-reported",
+      "section": "4",
+      "quote": "* The SACK option SHOULD be filled out by repeating the most recently reported SACK blocks (based on first SACK blocks in previous SACK options) that are not subsets of a SACK block already included in the SACK option being constructed.",
+      "status": "covered",
+      "reason": "RxQueue::commit_sack records a 4-entry MRU history of successfully encoded first-block left edges, and RxQueue::sack_blocks resolves each anchor through current merged runs while deduplicating subsets; sack_history_and_batched_reports_commit_only_after_encode and rx_queue_tests::sack_rfc2018_examples_repeat_recent_blocks_and_merge verify exact recency ordering, merge deduplication, and non-commit on encode failure.",
+      "target": "https://www.rfc-editor.org/rfc/rfc2018#section-4",
+      "evidence": [
+        "crates/stacks/ntcp/src/rx_queue.rs::pub(crate) fn sack_blocks(",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn sack_history_and_batched_reports_commit_only_after_encode()"
+      ]
+    },
+    {
+      "id": "2018-4-context-5",
+      "section": "4",
+      "quote": "This assures that in normal operation, any segment remaining part of a non-contiguous block of data held by the data receiver is reported in at least three successive SACK options, even for large-window TCP implementations [RFC1323]).",
+      "status": "context",
+      "reason": "Explanatory consequence of the recency repetition rule above."
+    },
+    {
+      "id": "2018-4-subsequent-arbitrary-order",
+      "section": "4",
+      "quote": "After the first SACK block, the following SACK blocks in the SACK option may be listed in arbitrary order.",
+      "status": "covered",
+      "reason": "Section 4 receiver SACK generation (RxQueue::sack_blocks) places the triggering block first and lists subsequent blocks in MRU report-history order followed by remaining runs rather than ascending sequence order; wire test connection_tests::sack_history_and_batched_reports_commit_only_after_encode explicitly asserts three following SACK blocks in non-monotonic order [blk(30), blk(10), blk(110), blk(50)] (and rx_queue_tests::sack_rfc2018_examples_repeat_recent_blocks_and_merge asserts [b(40,42), b(20,22), b(30,32), b(10,12)]).",
+      "target": "https://www.rfc-editor.org/rfc/rfc2018#section-4",
+      "evidence": [
+        "crates/stacks/ntcp/src/rx_queue.rs::pub(crate) fn sack_blocks(",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn sack_history_and_batched_reports_commit_only_after_encode()"
+      ]
+    },
+    {
+      "id": "2018-4-context-6",
+      "section": "4",
+      "quote": "It is very important that the SACK option always reports the block containing the most recently received segment, because this provides the sender with the most up-to-date information about the state of the network and the data receiver's queue.",
+      "status": "context",
+      "reason": "Rationale reiterating the importance of reporting the newest segment in the first SACK block (normatively dispositioned in 2018-4-first-block-triggering-segment)."
+    },
+    {
+      "id": "2018-5-context-1",
+      "section": "5",
+      "quote": "Sender Behavior",
+      "status": "context",
+      "reason": "Wrapped second-line continuation of the Section 5 heading."
+    },
+    {
+      "id": "2018-5-record-sack-for-reference",
+      "section": "5",
+      "quote": "When receiving an ACK containing a SACK option, the data sender SHOULD record the selective acknowledgment for future reference.",
+      "status": "covered",
+      "reason": "Scoreboard::update_with_packet_ack records and unions valid incoming SACK blocks into per-connection range storage sized to the RACK ledger (with overflow clearing the scoreboard to avoid unbounded peer-driven allocation); configured_capacity_covers_every_alternating_byte_and_bridge and unaligned_union_adjacency_duplicates_and_ack_trim verify persistent recording across successive ACKs.",
+      "target": "https://www.rfc-editor.org/rfc/rfc2018#section-5",
+      "evidence": [
+        "crates/stacks/ntcp/src/sack.rs::pub(crate) fn update_with_packet_ack(",
+        "crates/stacks/ntcp/src/sack.rs::fn configured_capacity_covers_every_alternating_byte_and_bridge()"
+      ]
+    },
+    {
+      "id": "2018-5-context-2",
+      "section": "5",
+      "quote": "The data sender is assumed to have a retransmission queue that contains the segments that have been transmitted but not yet acknowledged, in sequence-number order.",
+      "status": "context",
+      "reason": "Descriptive assumption about the sender's retransmission queue model."
+    },
+    {
+      "id": "2018-5-repacketization-unaligned-boundaries",
+      "section": "5",
+      "quote": "If the data sender performs re-packetization before retransmission, the block boundaries in a SACK option that it receives may not fall on boundaries of segments in the retransmission queue; however, this does not pose a serious difficulty for the sender.",
+      "status": "covered",
+      "reason": "Scoreboard::update_with_packet_ack tracks byte-granular sequence intervals completely independent of segment boundaries (and Rack::sack_split splits transmission ledger intervals on unaligned SACK edges); sack_discontiguous_evidence_and_unaligned_retransmit tests unaligned 1-byte SACK blocks and partial 7-byte ACKs against 128-byte segments (alongside sack::unaligned_union_adjacency_duplicates_and_ack_trim and MSS-shrink re-packetization in sack_tiny_mss_shrink_and_seeded_lossy_reordered_duplex).",
+      "target": "https://www.rfc-editor.org/rfc/rfc2018#section-5",
+      "evidence": [
+        "crates/stacks/ntcp/src/sack.rs::pub(crate) fn update_with_packet_ack(",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn sack_discontiguous_evidence_and_unaligned_retransmit()"
+      ]
+    },
+    {
+      "id": "2018-5-context-3",
+      "section": "5",
+      "quote": "One possible implementation of the sender's behavior is as follows. Let us suppose that for each segment in the retransmission queue there is a (new) flag bit \"SACKed\", to be used to indicate that this particular segment has been reported in a SACK option.",
+      "status": "context",
+      "reason": "Introductory framing of the illustrative SACKed-flag sender model whose operative marking, skipping, hole-availability, RTO-clearing, and retention rules are individually dispositioned below."
+    },
+    {
+      "id": "2018-5-mark-sacked-segments",
+      "section": "5",
+      "quote": "When an acknowledgment segment arrives containing a SACK option, the data sender will turn on the SACKed bits for segments that have been selectively acknowledged. More specifically, for each block in the SACK option, the data sender will turn on the SACKed flags for all segments in the retransmission queue that are wholly contained within that block. This requires straightforward sequence number comparisons.",
+      "status": "covered",
+      "reason": "Scoreboard::update_with_packet_ack validates each SACK block against packet_ack..=high_data using modular sequence comparisons and unions every covered octet (including all wholly contained segments) into the scoreboard; unaligned_union_adjacency_duplicates_and_ack_trim verifies union, merging, trimming, and invalid-bound rejection.",
+      "target": "https://www.rfc-editor.org/rfc/rfc2018#section-5",
+      "evidence": [
+        "crates/stacks/ntcp/src/sack.rs::pub(crate) fn update_with_packet_ack(",
+        "crates/stacks/ntcp/src/sack.rs::fn unaligned_union_adjacency_duplicates_and_ack_trim()"
+      ]
+    },
+    {
+      "id": "2018-5-skip-sacked-on-retransmit",
+      "section": "5",
+      "quote": "After the SACKed bit is turned on (as the result of processing a received SACK option), the data sender will skip that segment during any later retransmission.",
+      "status": "covered",
+      "reason": "Connection::transmit_selected_in selects only unsacked holes via Scoreboard::lowest_hole (or Rack::lowest_lost), skipping SACKed intervals during recovery retransmission; sack_multiloss_selective_recovery_and_transactional_entry verifies retransmitting only missing offsets 0 and 256 while skipping SACKed ranges 128..256 and 384..1024.",
+      "target": "https://www.rfc-editor.org/rfc/rfc2018#section-5",
+      "evidence": [
+        "crates/stacks/ntcp/src/connection.rs::pub(crate) fn transmit_selected_in(",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn sack_multiloss_selective_recovery_and_transactional_entry()"
+      ]
+    },
+    {
+      "id": "2018-5-unsacked-below-highest-available",
+      "section": "5",
+      "quote": "Any segment that has the SACKed bit turned off and is less than the highest SACKed segment is available for retransmission.",
+      "status": "covered",
+      "reason": "Scoreboard::lowest_hole returns unsacked holes strictly below the highest SACKed sequence edge (self.ranges[self.len - 1].1) and excludes ranges at or above it; pipe_counts_unsacked_only_and_splits_retransmission_at_loss_boundary verifies returning holes below the highest SACK edge and None at/above it.",
+      "target": "https://www.rfc-editor.org/rfc/rfc2018#section-5",
+      "evidence": [
+        "crates/stacks/ntcp/src/sack.rs::pub(crate) fn lowest_hole(",
+        "crates/stacks/ntcp/src/sack.rs::fn pipe_counts_unsacked_only_and_splits_retransmission_at_loss_boundary()"
+      ]
+    },
+    {
+      "id": "2018-5-rto-clear-sacked",
+      "section": "5",
+      "quote": "After a retransmit timeout the data sender SHOULD turn off all of the SACKed bits, since the timeout might indicate that the data receiver has reneged.",
+      "status": "covered",
+      "reason": "Connection::timeout clears self.scoreboard and invokes self.rack.rto(...) (resetting all sacked flags) upon RTO expiration; sack_rto_discards_advice_retransmits_head_and_guards_epoch asserts full unsacked pipe (1024) immediately after RTO.",
+      "target": "https://www.rfc-editor.org/rfc/rfc2018#section-5",
+      "evidence": [
+        "crates/stacks/ntcp/src/connection.rs::pub(crate) fn timeout(",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn sack_rto_discards_advice_retransmits_head_and_guards_epoch()"
+      ]
+    },
+    {
+      "id": "2018-5-rto-retransmit-left-edge",
+      "section": "5",
+      "quote": "The data sender MUST retransmit the segment at the left edge of the window after a retransmit timeout, whether or not the SACKed bit is on for that segment.",
+      "status": "covered",
+      "reason": "Connection::timeout clears SACK advice and schedules head retransmission at snd_una regardless of prior SACK coverage; sack_rto_discards_advice_retransmits_head_and_guards_epoch explicitly SACKs snd_una..data_high before RTO and asserts wire retransmission of snd_una with exact head payload after timeout.",
+      "target": "https://www.rfc-editor.org/rfc/rfc2018#section-5",
+      "evidence": [
+        "crates/stacks/ntcp/src/connection.rs::pub(crate) fn timeout(",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn sack_rto_discards_advice_retransmits_head_and_guards_epoch()"
+      ]
+    },
+    {
+      "id": "2018-5-no-dequeue-until-left-edge-advances",
+      "section": "5",
+      "quote": "A segment will not be dequeued and its buffer freed until the left window edge is advanced over it.",
+      "status": "covered",
+      "reason": "Only validated cumulative ACK processing in Connection::accept_ack calls SendBuffer::acknowledge to dequeue and free send bytes; sack_multiloss_selective_recovery_and_transactional_entry verifies all 1024 bytes remain in SendBuffer across SACK recovery and drop to 0 only after cumulative ACK advances to the end.",
+      "target": "https://www.rfc-editor.org/rfc/rfc2018#section-5",
+      "evidence": [
+        "crates/stacks/ntcp/src/connection.rs::fn accept_ack(",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn sack_multiloss_selective_recovery_and_transactional_entry()"
+      ]
+    },
+    {
+      "id": "2018-5.1-context-1",
+      "section": "5.1",
+      "quote": "This document does not attempt to specify in detail the congestion control algorithms for implementations of TCP with SACK.",
+      "status": "context",
+      "reason": "Document scope statement clarifying that detailed SACK congestion control algorithms are left to companion specifications."
+    },
+    {
+      "id": "2018-5.1-preserve-congestion-control",
+      "section": "5.1",
+      "quote": "However, the congestion control algorithms present in the de facto standard TCP implementations MUST be preserved [Stevens94].",
+      "status": "covered",
+      "reason": "Connection::start_sack_recovery invokes the shared congestion controller's SACK recovery reduction (halving eligible FlightSize excluding Limited Transmit bytes, preserving single reduction per window/ECN epoch); sack_advancing_ack_keeps_unacked_limited_bytes_out_of_reduction verifies exact threshold reduction on negotiated SACK recovery entry.",
+      "target": "https://www.rfc-editor.org/rfc/rfc2018#section-5.1",
+      "evidence": [
+        "crates/stacks/ntcp/src/connection.rs::fn start_sack_recovery(",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn sack_advancing_ack_keeps_unacked_limited_bytes_out_of_reduction()"
+      ]
+    },
+    {
+      "id": "2018-5.1-single-ack-no-recovery",
+      "section": "5.1",
+      "quote": "In particular, to preserve robustness in the presence of packets reordered by the network, recovery is not triggered by a single ACK reporting out-of-order packets at the receiver.",
+      "status": "covered",
+      "reason": "should_trigger_post_undo_sack_recovery requires duplicate_acks >= 3 or RFC 6675 IsLost(HighACK+1) (>=3 discontiguous SACK ranges or >2*SMSS bytes SACKed, indicating >=3 segments out-of-order even if earlier ACKs dropped), and RACK additionally waits out the dynamic reordering window; strict_prr_nonrack_ack_driven_entry_and_scoreboard_pipe explicitly asserts sack_recovery.is_none() on 1st and 2nd out-of-order SACK ACKs before entering on the 3rd (and sack_limited_transmit_requires_new_evidence_including_duplex_ack / sack_limited_transmit_repeats_setpipe_on_same_ack verify non-PRR RFC 6675 does not enter recovery on 1 or 2 out-of-order segments).",
+      "target": "https://www.rfc-editor.org/rfc/rfc2018#section-5.1",
+      "evidence": [
+        "crates/stacks/ntcp/src/connection.rs::pub(crate) fn should_trigger_post_undo_sack_recovery(",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn strict_prr_nonrack_ack_driven_entry_and_scoreboard_pipe()"
+      ]
+    },
+    {
+      "id": "2018-5.1-recovery-ack-limit",
+      "section": "5.1",
+      "quote": "Further, during recovery the data sender limits the number of segments sent in response to each ACK.",
+      "status": "covered",
+      "reason": "Connection::recovery_credit bounds recovery output in response to each ACK by cwnd - pipe under RFC 6675 or strict packet credit under RFC 9937 PRR, halting output once credit is exhausted; ordinary_output_policy_matrix asserts exact per-ACK segment counts across RFC 6675 SACK, RACK, PRR, and NewReno recovery and empty output after credit exhaustion (also checked in sack_nextseg_new_data_precedes_speculative_holes_and_bounds_pipe).",
+      "target": "https://www.rfc-editor.org/rfc/rfc2018#section-5.1",
+      "evidence": [
+        "crates/stacks/ntcp/src/connection.rs::fn recovery_credit(",
+        "crates/stacks/ntcp/src/connection_output_tests.rs::fn ordinary_output_policy_matrix()"
+      ]
+    },
+    {
+      "id": "2018-5.1-context-2",
+      "section": "5.1",
+      "quote": "Existing implementations limit the data sender to sending one segment during Reno-style fast recovery, or to two segments during slow-start [Jacobson88].",
+      "status": "context",
+      "reason": "Historical observation of 1988 Tahoe/Reno implementations [Jacobson88] illustrating the preceding per-ACK recovery limit rule (dispositioned in 2018-5.1-recovery-ack-limit); modern SACK recovery pacing/windowing follows Standards Track RFC 6675 and RFC 9937."
+    },
+    {
+      "id": "2018-5.1-reduce-cwnd-congestion",
+      "section": "5.1",
+      "quote": "Other aspects of congestion control, such as reducing the congestion window in response to congestion, must similarly be preserved.",
+      "status": "covered",
+      "reason": "Congestion::on_sack_recovery_with_probe invokes reduce_threshold to reduce ssthresh and cwnd immediately upon SACK recovery entry (with on_timeout collapsing cwnd on RTO and on_ecn reducing on ECN-Echo); recovery::sack_entry_partial_and_full_ack asserts halving cwnd/ssthresh from 8000 to 4000, enforcing the 2*MSS floor, and preventing duplicate reductions per window (end-to-end wire reduction also verified in connection_tests::sack_fin_and_ecn_recovery_boundaries).",
+      "target": "https://www.rfc-editor.org/rfc/rfc2018#section-5.1",
+      "evidence": [
+        "crates/stacks/ntcp/src/recovery.rs::pub(crate) fn on_sack_recovery_with_probe(",
+        "crates/stacks/ntcp/src/recovery.rs::fn sack_entry_partial_and_full_ack()"
+      ]
+    },
+    {
+      "id": "2018-5.1-timeout-fallback",
+      "section": "5.1",
+      "quote": "The use of time-outs as a fall-back mechanism for detecting dropped packets is unchanged by the SACK option.",
+      "status": "covered",
+      "reason": "Connection::timeout retains the RTO timer as the fallback loss detector on SACK connections (clearing prior SACK advice, backing off RTO, retransmitting snd_una, and entering post-RTO recovery even after SACK scoreboard overflow); sack_after_rto_uses_fresh_holes_without_reentering_recovery verifies RTO fallback and subsequent post-RTO recovery on a SACK connection (alongside sack_rto_discards_advice_retransmits_head_and_guards_epoch and sack_scoreboard_capacity_fallback_and_64_fragments).",
+      "target": "https://www.rfc-editor.org/rfc/rfc2018#section-5.1",
+      "evidence": [
+        "crates/stacks/ntcp/src/connection.rs::pub(crate) fn timeout(",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn sack_after_rto_uses_fresh_holes_without_reentering_recovery()"
+      ]
+    },
+    {
+      "id": "2018-5.1-rto-ignore-prior-sack",
+      "section": "5.1",
+      "quote": "Because the data receiver is allowed to discard SACKed data, when a retransmit timeout occurs the data sender MUST ignore prior SACK information in determining which data to retransmit.",
+      "status": "covered",
+      "reason": "Connection::timeout clears the scoreboard and RACK SACK flags and retransmits the left edge before acting on fresh post-RTO SACKs, satisfying even the original stronger MUST wording (verified erratum 1610 relaxes MUST to SHOULD; rejected erratum 6602 is not applied); verified in sack_rto_discards_advice_retransmits_head_and_guards_epoch.",
+      "target": "https://www.rfc-editor.org/rfc/rfc2018#section-5.1",
+      "evidence": [
+        "crates/stacks/ntcp/src/connection.rs::pub(crate) fn timeout(",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn sack_rto_discards_advice_retransmits_head_and_guards_epoch()"
+      ]
+    },
+    {
+      "id": "2018-5.1-context-3",
+      "section": "5.1",
+      "quote": "Future research into congestion control algorithms may take advantage of the additional information provided by SACK. One such area for future research concerns modifications to TCP for a wireless or satellite environment where packet loss is not necessarily an indication of congestion.",
+      "status": "context",
+      "reason": "Informative commentary on future congestion-control research directions."
+    },
+    {
+      "id": "2018-6-context-1",
+      "section": "6",
+      "quote": "If the return path carrying ACKs and SACK options were lossless, one block per SACK option packet would always be sufficient. Every segment arriving while the data receiver holds discontinuous data would cause the data receiver to send an ACK with a SACK option containing the one altered block in the receiver's queue. The data sender is thus able to construct a precise replica of the receiver's queue by taking the union of all the first SACK blocks. Since the return path is not lossless, the SACK option is defined to include more than one SACK block in a single packet. The redundant blocks in the SACK option packet increase the robustness of SACK delivery in the presence of lost ACKs. For a receiver that is also using the time stamp option [Jacobson92], the SACK option has room to include three SACK blocks. Thus each SACK block will generally be repeated at least three times, if necessary, once in each of three successive ACK packets. However, if all of the ACK packets reporting a particular SACK block are dropped, then the sender might assume that the data in that SACK block has not been received, and unnecessarily retransmit those segments. The deployment of other TCP options may reduce the number of available SACK blocks to 2 or even to 1. This will reduce the redundancy of SACK delivery in the presence of lost ACKs. Even so, the exposure of TCP SACK in regard to the unnecessary retransmission of packets is strictly less than the exposure of current implementations of TCP. The worst-case conditions necessary for the sender to needlessly retransmit data is discussed in more detail in a separate document [Floyd96]. Older TCP implementations which do not have the SACK option will not be unfairly disadvantaged when competing against SACK-capable TCPs. This issue is discussed in more detail in [Floyd96].",
+      "status": "context",
+      "reason": "Efficiency, ACK-loss redundancy, option-space trade-off, and non-SACK fairness analysis citing [Floyd96]; contains no standalone operative protocol requirements beyond the rules normatively specified in Sections 3 and 4."
+    },
+    {
+      "id": "2018-7-context-1",
+      "section": "7",
+      "quote": "The following examples attempt to demonstrate the proper behavior of SACK generation by the data receiver. Assume the left window edge is 5000 and that the data transmitter sends a burst of 8 segments, each containing 500 data bytes. Case 1: The first 4 segments are received but the last 4 are dropped. The data receiver will return a normal TCP ACK segment acknowledging sequence number 7000, with no SACK option. Case 2: The first segment is dropped but the remaining 7 are received. Upon receiving each of the last seven packets, the data receiver will return a TCP ACK segment that acknowledges sequence number 5000 and contains a SACK option specifying one block of queued data: Triggering ACK Left Edge Right Edge Segment 5000 (lost) 5500 5000 5500 6000 6000 5000 5500 6500 6500 5000 5500 7000 7000 5000 5500 7500 7500 5000 5500 8000 8000 5000 5500 8500 8500 5000 5500 9000 Case 3: The 2nd, 4th, 6th, and 8th (last) segments are dropped. The data receiver ACKs the first packet normally. The third, fifth, and seventh packets trigger SACK options as follows: Triggering ACK First Block 2nd Block 3rd Block Segment Left Right Left Right Left Right Edge Edge Edge Edge Edge Edge 5000 5500 5500 (lost) 6000 5500 6000 6500 6500 (lost) 7000 5500 7000 7500 6000 6500 7500 (lost) 8000 5500 8000 8500 7000 7500 6000 6500 8500 (lost) Suppose at this point, the 4th packet is received out of order. (This could either be because the data was badly misordered in the network, or because the 2nd packet was retransmitted and lost, and then the 4th packet was retransmitted). At this point the data receiver has only two SACK blocks to report. The data receiver replies with the following Selective Acknowledgment: Triggering ACK First Block 2nd Block 3rd Block Segment Left Right Left Right Left Right Edge Edge Edge Edge Edge Edge 6500 5500 6000 7500 8000 8500 Suppose at this point, the 2nd segment is received. The data receiver then replies with the following Selective Acknowledgment: Triggering ACK First Block 2nd Block 3rd Block Segment Left Right Left Right Left Right Edge Edge Edge Edge Edge Edge 5500 7500 8000 8500",
+      "status": "context",
+      "reason": "Worked SACK option generation examples (Cases 1, 2, and 3, including block coalescing and cumulative ACK advance on gap fill) illustrating Sections 3 and 4; Cases 2 and 3 are literally verified by rx_queue_tests::sack_rfc2018_examples_repeat_recent_blocks_and_merge."
+    },
+    {
+      "id": "2018-8-context-1",
+      "section": "8",
+      "quote": "Note that the data receiver is permitted to discard data in its queue that has not been acknowledged to the data sender, even if the data has already been reported in a SACK option. Such discarding of SACKed packets is discouraged, but may be used if the receiver runs out of buffer space.",
+      "status": "context",
+      "reason": "Explanatory note introducing the receiver reneging permission normatively dispositioned immediately below in 2018-8-receiver-may-renege (ntcp only invokes prune_ofo after collapse when receive memory or device buffer space is exhausted, verified in receive_memory_tests.rs)."
+    },
+    {
+      "id": "2018-8-receiver-may-renege",
+      "section": "8",
+      "quote": "The data receiver MAY elect not to keep data which it has reported in a SACK option.",
+      "status": "covered",
+      "reason": "RxQueue::prune_ofo drops already-SACKed out-of-order frames from the top past the receive memory limit after collapse (DropReason::TcpOfoQueuePrune, OfoPruned), matching Linux tcp_prune_ofo_queue; verified by receive_memory_tests::prune_drops_out_of_order_frames_from_the_top_and_resets_sack.",
+      "target": "https://www.rfc-editor.org/rfc/rfc2018#section-8",
+      "evidence": [
+        "crates/stacks/ntcp/src/rx_queue.rs::pub(crate) fn prune_ofo(",
+        "crates/stacks/ntcp/src/receive_memory_tests.rs::fn prune_drops_out_of_order_frames_from_the_top_and_resets_sack()"
+      ]
+    },
+    {
+      "id": "2018-8-context-2",
+      "section": "8",
+      "quote": "In this case, the receiver SACK generation is additionally qualified:",
+      "status": "context",
+      "reason": "Lead-in clause introducing the two receiver reneging SACK-generation qualifications immediately below."
+    },
+    {
+      "id": "2018-8-renege-first-block-newest",
+      "section": "8",
+      "quote": "* The first SACK block MUST reflect the newest segment.",
+      "status": "exception",
+      "reason": "ntcp reneges as Linux does (the section 8 MAY and the rule for old data are cited at RxQueue::prune_ofo): past the receive memory limit, after collapse, out-of-order data is pruned from the top (tcp_prune_ofo_queue) and the SACK state is reset (tcp_sack_reset). A newest segment that the receive memory rules refuse (PROTO_MEM, TCPOFODrop) is not reported: Linux's tcp_data_queue_ofo drops it without scheduling an ACK, and ntcp follows Linux rather than send a block for data it does not hold. A newest segment that is taken is reported first, as section 4 requires. Overflow SACK omission remains a section-4 TODO, not excused here.",
+      "target": "https://www.rfc-editor.org/rfc/rfc2018#section-8"
+    },
+    {
+      "id": "2018-8-renege-discarded-newest-edges",
+      "section": "8",
+      "quote": "Even if the newest segment is going to be discarded and the receiver has already discarded adjacent segments, the first SACK block MUST report, at a minimum, the left and right edges of the newest segment.",
+      "status": "exception",
+      "reason": "ntcp reneges as Linux does (the section 8 MAY and the rule for old data are cited at RxQueue::prune_ofo): past the receive memory limit, after collapse, out-of-order data is pruned from the top (tcp_prune_ofo_queue) and the SACK state is reset (tcp_sack_reset). A newest segment that the receive memory rules refuse (PROTO_MEM, TCPOFODrop) is not reported: Linux's tcp_data_queue_ofo drops it without scheduling an ACK, and ntcp follows Linux rather than send a block for data it does not hold. A newest segment that is taken is reported first, as section 4 requires. Overflow SACK omission remains a section-4 TODO, not excused here.",
+      "target": "https://www.rfc-editor.org/rfc/rfc2018#section-8"
+    },
+    {
+      "id": "2018-8-no-report-dropped-old-data",
+      "section": "8",
+      "quote": "* Except for the newest segment, all SACK blocks MUST NOT report any old data which is no longer actually held by the receiver.",
+      "status": "covered",
+      "reason": "RxQueue::prune_ofo / finish_prune trims runs and anchors above the pruned boundary and resets reported, latest, and dsack (matching Linux tcp_sack_reset) so sack_blocks only emits runs still held; prune_drops_out_of_order_frames_from_the_top_and_resets_sack asserts no SACK block reports pruned frames.",
+      "target": "https://www.rfc-editor.org/rfc/rfc2018#section-8",
+      "evidence": [
+        "crates/stacks/ntcp/src/rx_queue.rs::pub(crate) fn prune_ofo(",
+        "crates/stacks/ntcp/src/receive_memory_tests.rs::fn prune_drops_out_of_order_frames_from_the_top_and_resets_sack()"
+      ]
+    },
+    {
+      "id": "2018-8-sender-must-not-discard-before-ack",
+      "section": "8",
+      "quote": "Since the data receiver may later discard data reported in a SACK option, the sender MUST NOT discard data before it is acknowledged by the Acknowledgment Number field in the TCP header.",
+      "status": "covered",
+      "reason": "Only validated cumulative ACK processing in Connection::accept_ack releases send buffer bytes via SendBuffer::acknowledge; sack_multiloss_selective_recovery_and_transactional_entry and sack::sack_advice_keeps_send_storage_until_cumulative_ack verify full data retention across SACK options and release only upon cumulative ACK.",
+      "target": "https://www.rfc-editor.org/rfc/rfc2018#section-8",
+      "evidence": [
+        "crates/stacks/ntcp/src/connection.rs::fn accept_ack(",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn sack_multiloss_selective_recovery_and_transactional_entry()"
+      ]
+    },
+    {
+      "id": "2018-9-context-1",
+      "section": "9",
+      "quote": "This document neither strengthens nor weakens TCP's current security properties.",
+      "status": "context",
+      "reason": "Security Considerations statement noting no change to TCP's security properties; contains no operative protocol requirement."
+    },
+    {
+      "id": "2018-10-context-1",
+      "section": "10",
+      "quote": "[Cheriton88] Cheriton, D., \"VMTP: Versatile Message Transaction Protocol\", RFC 1045, Stanford University, February 1988. [Clark87] Clark, D., Lambert, M., and L. Zhang, \"NETBLT: A Bulk Data Transfer Protocol\", RFC 998, MIT, March 1987. [Fall95] Fall, K. and Floyd, S., \"Comparisons of Tahoe, Reno, and Sack TCP\", ftp://ftp.ee.lbl.gov/papers/sacks.ps.Z, December 1995. [Floyd96] Floyd, S., \"Issues of TCP with SACK\", ftp://ftp.ee.lbl.gov/papers/issues_sa.ps.Z, January 1996. [Huitema81] Huitema, C., and Valet, I., An Experiment on High Speed File Transfer using Satellite Links, 7th Data Communication Symposium, Mexico, October 1981. [Jacobson88] Jacobson, V., \"Congestion Avoidance and Control\", Proceedings of SIGCOMM '88, Stanford, CA., August 1988. [Jacobson88}, Jacobson, V. and R. Braden, \"TCP Extensions for Long-Delay Paths\", RFC 1072, October 1988. [Jacobson92] Jacobson, V., Braden, R., and D. Borman, \"TCP Extensions for High Performance\", RFC 1323, May 1992. [Keshav94] Keshav, presentation to the Internet End-to-End Research Group, November 1994. [Mathis95] Mathis, M., and Mahdavi, J., TCP Forward Acknowledgment Option, presentation to the Internet End-to-End Research Group, June 1995. [Partridge87] Partridge, C., \"Private Communication\", February 1987. [Postel81] Postel, J., \"Transmission Control Protocol - DARPA Internet Program Protocol Specification\", RFC 793, DARPA, September 1981. [Stevens94] Stevens, W., TCP/IP Illustrated, Volume 1: The Protocols, Addison-Wesley, 1994. [Strayer92] Strayer, T., Dempsey, B., and Weaver, A., XTP -- the xpress transfer protocol. Addison-Wesley Publishing Company, 1992. [Velten84] Velten, D., Hinden, R., and J. Sax, \"Reliable Data Protocol\", RFC 908, BBN, July 1984.",
+      "status": "context",
+      "reason": "Bibliographic references, not independent protocol requirements."
+    },
+    {
+      "id": "2018-11-context-1",
+      "section": "11",
+      "quote": "Matt Mathis and Jamshid Mahdavi Pittsburgh Supercomputing Center 4400 Fifth Ave Pittsburgh, PA 15213 mathis@psc.edu mahdavi@psc.edu Sally Floyd Lawrence Berkeley National Laboratory One Cyclotron Road Berkeley, CA 94720 floyd@ee.lbl.gov Allyn Romanow Sun Microsystems, Inc. 2550 Garcia Ave., MPK17-202 Mountain View, CA 94043 allyn@eng.sun.com",
+      "status": "context",
+      "reason": "Authors' contact addresses, not protocol behavior."
+    }
+  ]
+}

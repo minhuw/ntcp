@@ -1,2 +1,43 @@
-# No unresolved NewReno gaps in this inventory. Exact implementation/test evidence lives in connection.rs and recovery.rs.
-# Global RFC5681 enhanced-recovery/PRR output bounds remain tracked in rfc5681-todos.toml.
+# Full operative RFC 6582 exceptions; exact 1:1 mirror of exception rows in duvet/rfc6582-inventory.json.
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc6582#section-3.2"
+reason = "NewReno selects option1, not option2; min(ssthresh,max(FlightSize,SMSS)+SMSS) limits newly usable window and is tested at zero flight. Selectable RFC5681 Reno uses ssthresh but is not RFC6582 option2 selection. General burst recommendation and missing option1 integrated trace remain separately inventoried."
+quote = '''
+If the second option is selected, the implementation is encouraged to take measures to avoid a possible burst of data, in case the amount of data outstanding in the network is much less than the new congestion window allows. A simple mechanism is to limit the number of data packets that can be sent in response to a single acknowledgment.
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc6582#section-4"
+reason = "Optional ACK/timestamp heuristics not selected. on_duplicate_ack never overrides retained recover; tests verify suppression below/equal recovery end. This does not waive initialization, timer or implemented NewReno partial ACK gaps."
+quote = '''
+The TCP sender may use such a heuristic to decide to invoke a fast retransmit in some cases, even when the three duplicate acknowledgments do not cover more than recover.
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc6582#section-4.1"
+reason = "Conditional optional post-RTO ACK-based heuristic is not selected: recovery.rs retains ack_history/initial_ack_heuristic_allows solely for the initial pre-first-loss ISS+1 SYN-advance boundary (initial_recover) and permanently disarms it on on_timeout and on first fast-recovery entry, never overriding post-RTO recover. Ordinary sequence progress tracking is not evidence for section 4.1. Verified erratum 6871 corrects the following conditional threshold to 3*SMSS."
+quote = '''
+If the ACK-based heuristic is used, then following the advancement of the Cumulative Acknowledgment field, the sender stores the value of the previous cumulative acknowledgment as prev_highest_ack, and stores the latest cumulative ACK as highest_ack.
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc6582#section-4.1"
+reason = "Optional post-RTO ACK-based heuristic is not selected: recovery.rs retains ack_history/initial_ack_heuristic_allows (using 4*SMSS) solely for the initial pre-first-loss ISS+1 SYN-advance boundary while permanently disarming post-RTO section 4.1 on on_timeout and never overriding retained post-RTO recover. Original RFC quote retains 4*SMSS for exact Duvet targeting; verified technical erratum 6871 (2024-03-12, https://www.rfc-editor.org/errata/eid6871) replaces 4*SMSS with 3*SMSS, so any future post-RTO implementation must use corrected 3*SMSS and test both 3 and 4 segment advancement; no correction is silently applied to quotes."
+quote = '''
+If the Cumulative Acknowledgment field didn't cover more than recover, check to see if the congestion window is greater than SMSS bytes and the difference between highest_ack and prev_highest_ack is at most 4*SMSS bytes. If true, duplicate ACKs indicate a lost segment (enter fast retransmit). Otherwise, duplicate ACKs likely result from unnecessary retransmissions (do not enter fast retransmit).
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc6582#section-4.2"
+reason = "Conditional optional timestamp fast-retransmit heuristic is not selected. Negotiated timestamp RTT/PAWS and RACK state are not this NewReno override heuristic."
+quote = '''
+If this heuristic is used, the sender stores the timestamp of the last acknowledged segment.
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc6582#section-4.2"
+reason = "Optional NewReno timestamp override not selected; ordinary fast retransmit uses no stored last-ACK timestamp equality test. RACK timestamp eligibility is different negotiated-SACK behavior, not evidence here."
+quote = '''
+If the Cumulative Acknowledgment field didn't cover more than recover, check to see if the echoed timestamp in the last non-duplicate acknowledgment equals the stored timestamp. If true, duplicate ACKs indicate a lost segment (enter fast retransmit). Otherwise, duplicate ACKs likely result from unnecessary retransmissions (do not enter fast retransmit).
+'''

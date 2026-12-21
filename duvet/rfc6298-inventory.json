@@ -1,0 +1,564 @@
+{
+  "rfc": 6298,
+  "document_status": "Standards Track",
+  "scope": "Full operative document: TCP retransmission timer state variables, SRTT/RTTVAR/RTO initialization and smoothing equations, clock granularity rounding, Karn's algorithm and timestamp RTT disambiguation, timer lifecycle, exponential backoff, and post-SYN-timeout 3-second re-initialization (Sections 1-9, Appendix A, and Abstract); approved subsecond Linux-compatibility floor, declined optional multi-sample/backoff-clear features, and historical/keyword statements are recorded as explicit exceptions",
+  "scope_kind": "full-operative",
+  "text_sha256": "f3a6d937c0a7653bd431fdbbdcd7920f4e9d9cdb6134fa9db7a74b90d215edf6",
+  "paragraphs": [
+    {
+      "id": "6298-name-abstract-rfc1122-upgrade",
+      "section": "name-abstract",
+      "quote": "It expands on the discussion in Section 4.2.3.1 of RFC 1122 and upgrades the requirement of supporting the algorithm from a SHOULD to a MUST.",
+      "status": "exception",
+      "reason": "Historical statement upgrading RFC1122, not a distinct algorithm step. Algorithm obligations are inventoried in sections2-5; this exception does not waive their implementation or test gaps.",
+      "target": "https://www.rfc-editor.org/rfc/rfc6298#name-abstract"
+    },
+    {
+      "id": "6298-1-context-1",
+      "section": "1",
+      "quote": "The Transmission Control Protocol (TCP) [Pos81] uses a retransmission timer to ensure data delivery in the absence of any feedback from the remote data receiver. The duration of this timer is referred to as RTO (retransmission timeout). RFC 1122 [Bra89] specifies that the RTO should be calculated as outlined in [Jac88]. This document codifies the algorithm for setting the RTO.",
+      "status": "context",
+      "reason": "Introduction, RTO terminology definition, and historical pointer to RFC 1122 and Jacobson [Jac88]; concrete algorithm obligations are dispositioned in Sections 2-5."
+    },
+    {
+      "id": "6298-1-rfc1122-upgrade",
+      "section": "1",
+      "quote": "In addition, this document expands on the discussion in Section 4.2.3.1 of RFC 1122 and upgrades the requirement of supporting the algorithm from a SHOULD to a MUST.",
+      "status": "exception",
+      "reason": "Historical statement upgrading RFC1122, not a distinct algorithm step. Algorithm obligations are inventoried in sections2-5; this exception does not waive their implementation or test gaps.",
+      "target": "https://www.rfc-editor.org/rfc/rfc6298#section-1"
+    },
+    {
+      "id": "6298-1-context-2",
+      "section": "1",
+      "quote": "RFC 5681 [APB09] outlines the algorithm TCP uses to begin sending after the RTO expires and a retransmission is sent. This document does not alter the behavior outlined in RFC 5681 [APB09]. In some situations, it may be beneficial for a TCP sender to be more conservative than the algorithms detailed in this document allow.",
+      "status": "context",
+      "reason": "Cross-reference to RFC 5681 post-RTO congestion control and non-normative conservative-behavior note; the operative anti-aggressiveness constraint follows immediately."
+    },
+    {
+      "id": "6298-1-not-more-aggressive",
+      "section": "1",
+      "quote": "However, a TCP MUST NOT be more aggressive than the following algorithms allow.",
+      "status": "exception",
+      "reason": "Default and configured >=1000000us sampled floors retain RFC6298 timing: RttEstimator arithmetic/backoff plus Connection selected loss timer, per-copy wire boundaries/elapsed age, Karn-safe causal-round sampling and zero-window RTO probing are implemented. Evidence: rtt_floor_granularity_and_extremes, configurable_rto_floor_keeps_initial_and_backoff_bounds, rto_variable_packets_partial_ack_fresh_tail_and_failed_output and rtt_cadence_continuous_delayed_stretched_and_same_tick. Scope exception only for rto_min_us<1000000 selected for Linux timing compatibility (200000, TCP_RTO_MIN, in ntcp-native's NetworkConfig::new default; the Endpoint default stays 1000000us): this approved SHOULD-floor departure can be more aggressive and is not a universal RFC6298 MUST pass. Initial1s, post-SYN-timeout3s and exponential backoff remain enforced; no timer defect is waived.",
+      "target": "https://www.rfc-editor.org/rfc/rfc6298#section-1"
+    },
+    {
+      "id": "6298-1-context-3",
+      "section": "1",
+      "quote": "This document obsoletes RFC 2988 [PA00].",
+      "status": "context",
+      "reason": "Document obsoletion metadata referencing RFC 2988."
+    },
+    {
+      "id": "6298-1-keywords",
+      "section": "1",
+      "quote": "The key words \"MUST\", \"MUST NOT\", \"REQUIRED\", \"SHALL\", \"SHALL NOT\", \"SHOULD\", \"SHOULD NOT\", \"RECOMMENDED\", \"MAY\", and \"OPTIONAL\" in this document are to be interpreted as described in [Bra97].",
+      "status": "exception",
+      "reason": "RFC2119 terminology definition, not runtime behavior; all protocol uses above remain classified separately.",
+      "target": "https://www.rfc-editor.org/rfc/rfc6298#section-1"
+    },
+    {
+      "id": "6298-2-state-variables",
+      "section": "2",
+      "quote": "To compute the current RTO, a TCP sender maintains two state variables, SRTT (smoothed round-trip time) and RTTVAR (round-trip time variation). In addition, we assume a clock granularity of G seconds.",
+      "status": "covered",
+      "reason": "RttEstimator maintains srtt (Option<u64>), variance (RTTVAR), and clock granularity resolution G = 1_000 us (scaled in caller ticks via CallerTimebase); rtt_floor_granularity_and_extremes and rtt_vectors_and_backoff verify state evolution and G = 1 ms granularity.",
+      "target": "https://www.rfc-editor.org/rfc/rfc6298#section-2",
+      "evidence": [
+        "crates/stacks/ntcp/src/recovery.rs::pub(crate) fn sample(&mut self, rtt_ticks: u64) {",
+        "crates/stacks/ntcp/src/recovery.rs::fn rtt_floor_granularity_and_extremes()"
+      ]
+    },
+    {
+      "id": "6298-2-context-1",
+      "section": "2",
+      "quote": "The rules governing the computation of SRTT, RTTVAR, and RTO are as follows:",
+      "status": "context",
+      "reason": "Structural lead-in to numbered computation rules (2.1)-(2.5), each individually dispositioned below."
+    },
+    {
+      "id": "6298-2-2.1-initial-rto",
+      "section": "2",
+      "quote": "(2.1) Until a round-trip time (RTT) measurement has been made for a segment sent between the sender and receiver, the sender SHOULD set RTO <- 1 second, though the \"backing off\" on repeated retransmission discussed in (5.5) still applies.",
+      "status": "covered",
+      "reason": "RttEstimator::with_timebase initializes rto to MIN_RTO (1_000_000 us = 1s in caller ticks) regardless of configured rto_min_us, and backoff() doubles RTO before any RTT sample; tlp_small_rto_floor_preserves_initial_and_syn_timeout_guard and configurable_rto_floor_keeps_initial_and_backoff_bounds assert 1s initial RTO and 2s backoff before any sample.",
+      "target": "https://www.rfc-editor.org/rfc/rfc6298#section-2",
+      "evidence": [
+        "crates/stacks/ntcp/src/recovery.rs::pub(crate) fn with_timebase(",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn tlp_small_rto_floor_preserves_initial_and_syn_timeout_guard()"
+      ]
+    },
+    {
+      "id": "6298-2-context-2",
+      "section": "2",
+      "quote": "Note that the previous version of this document used an initial RTO of 3 seconds [PA00].",
+      "status": "context",
+      "reason": "Historical note describing RFC 2988's prior 3-second initial RTO; the optional permission to retain >1s is dispositioned immediately below."
+    },
+    {
+      "id": "6298-2-2.1-initial-rto-gt-1s",
+      "section": "2",
+      "quote": "A TCP implementation MAY still use this value (or any other value > 1 second).",
+      "status": "exception",
+      "reason": "Optional initial value above one second is not selected. RttEstimator::new always initializes one second; rto_min_us controls the sampled floor, not the initial RTO. Configurable post-SYN timeout guard is separately implemented and audited.",
+      "target": "https://www.rfc-editor.org/rfc/rfc6298#section-2"
+    },
+    {
+      "id": "6298-2-context-3",
+      "section": "2",
+      "quote": "This change in the lower bound on the initial RTO is discussed in further detail in Appendix A.",
+      "status": "context",
+      "reason": "Cross-reference to Appendix A rationale."
+    },
+    {
+      "id": "6298-2-2.2-first-rtt-lead",
+      "section": "2",
+      "quote": "(2.2) When the first RTT measurement R is made, the host MUST set",
+      "status": "covered",
+      "reason": "RttEstimator::sample branches on self.srtt == None to apply the first-RTT initialization equations; rtt_vectors_and_backoff verifies exact first-sample state transition from R = 1s.",
+      "target": "https://www.rfc-editor.org/rfc/rfc6298#section-2",
+      "evidence": [
+        "crates/stacks/ntcp/src/recovery.rs::pub(crate) fn sample(&mut self, rtt_ticks: u64) {",
+        "crates/stacks/ntcp/src/recovery.rs::fn rtt_vectors_and_backoff()"
+      ]
+    },
+    {
+      "id": "6298-2-2.2-first-equations",
+      "section": "2",
+      "quote": "SRTT <- R RTTVAR <- R/2 RTO <- SRTT + max (G, K*RTTVAR) where K = 4.",
+      "status": "covered",
+      "reason": "RttEstimator::sample sets srtt = R, variance = R/2, and update_rto sets rto = srtt + max(resolution, 4 * variance) (and update_fast_rtt_inner mirrors the same equations); rtt_vectors_and_backoff asserts (1_000_000, 500_000, 3_000_000) for R = 1_000_000.",
+      "target": "https://www.rfc-editor.org/rfc/rfc6298#section-2",
+      "evidence": [
+        "crates/stacks/ntcp/src/recovery.rs::pub(crate) fn sample(&mut self, rtt_ticks: u64) {",
+        "crates/stacks/ntcp/src/recovery.rs::fn rtt_vectors_and_backoff()"
+      ]
+    },
+    {
+      "id": "6298-2-2.3-subsequent-rtt-lead",
+      "section": "2",
+      "quote": "(2.3) When a subsequent RTT measurement R' is made, a host MUST set",
+      "status": "covered",
+      "reason": "RttEstimator::sample branches on Some(old) for every subsequent RTT measurement R'; rtt_vectors_and_backoff asserts multi-step subsequent-sample updates.",
+      "target": "https://www.rfc-editor.org/rfc/rfc6298#section-2",
+      "evidence": [
+        "crates/stacks/ntcp/src/recovery.rs::pub(crate) fn sample(&mut self, rtt_ticks: u64) {",
+        "crates/stacks/ntcp/src/recovery.rs::fn rtt_vectors_and_backoff()"
+      ]
+    },
+    {
+      "id": "6298-2-2.3-subsequent-equations",
+      "section": "2",
+      "quote": "RTTVAR <- (1 - beta) * RTTVAR + beta * |SRTT - R'| SRTT <- (1 - alpha) * SRTT + alpha * R'",
+      "status": "covered",
+      "reason": "RttEstimator::sample computes variance = smooth::<2>(variance, old.abs_diff(rtt_ticks)) and srtt = smooth::<3>(old, rtt_ticks) using overflow-safe i128 arithmetic; rtt_vectors_and_backoff and rtt_floor_granularity_and_extremes verify exact vectors and exhaustive boundary arithmetic.",
+      "target": "https://www.rfc-editor.org/rfc/rfc6298#section-2",
+      "evidence": [
+        "crates/stacks/ntcp/src/recovery.rs::pub(crate) fn sample(&mut self, rtt_ticks: u64) {",
+        "crates/stacks/ntcp/src/recovery.rs::fn rtt_vectors_and_backoff()"
+      ]
+    },
+    {
+      "id": "6298-2-2.3-old-srtt",
+      "section": "2",
+      "quote": "The value of SRTT used in the update to RTTVAR is its value before updating SRTT itself using the second assignment.",
+      "status": "covered",
+      "reason": "RttEstimator::sample passes the pre-update `old` SRTT into `old.abs_diff(rtt_ticks)` for `self.variance` before computing the new `srtt`; rtt_vectors_and_backoff checks R'=2_000_000 -> RTTVAR=625_000 (which would be 593_750 if post-update SRTT=1_125_000 were used).",
+      "target": "https://www.rfc-editor.org/rfc/rfc6298#section-2",
+      "evidence": [
+        "crates/stacks/ntcp/src/recovery.rs::pub(crate) fn sample(&mut self, rtt_ticks: u64) {",
+        "crates/stacks/ntcp/src/recovery.rs::fn rtt_vectors_and_backoff()"
+      ]
+    },
+    {
+      "id": "6298-2-2.3-update-order",
+      "section": "2",
+      "quote": "That is, updating RTTVAR and SRTT MUST be computed in the above order.",
+      "status": "covered",
+      "reason": "RttEstimator::sample updates self.variance from old SRTT before returning and storing the updated srtt via update_rto; rtt_vectors_and_backoff verifies the exact RTTVAR=625_000 / SRTT=1_125_000 step that distinguishes required order.",
+      "target": "https://www.rfc-editor.org/rfc/rfc6298#section-2",
+      "evidence": [
+        "crates/stacks/ntcp/src/recovery.rs::pub(crate) fn sample(&mut self, rtt_ticks: u64) {",
+        "crates/stacks/ntcp/src/recovery.rs::fn rtt_vectors_and_backoff()"
+      ]
+    },
+    {
+      "id": "6298-2-2.3-alpha-beta",
+      "section": "2",
+      "quote": "The above SHOULD be computed using alpha=1/8 and beta=1/4 (as suggested in [JK88]).",
+      "status": "covered",
+      "reason": "RttEstimator::sample uses smooth::<3> (alpha=1/8) for SRTT and smooth::<2> (beta=1/4) for RTTVAR; rtt_vectors_and_backoff and rtt_floor_granularity_and_extremes verify exact 1/8 and 1/4 smoothing.",
+      "target": "https://www.rfc-editor.org/rfc/rfc6298#section-2",
+      "evidence": [
+        "crates/stacks/ntcp/src/recovery.rs::pub(crate) fn sample(&mut self, rtt_ticks: u64) {",
+        "crates/stacks/ntcp/src/recovery.rs::fn rtt_vectors_and_backoff()"
+      ]
+    },
+    {
+      "id": "6298-2-2.3-update-rto",
+      "section": "2",
+      "quote": "After the computation, a host MUST update RTO <- SRTT + max (G, K*RTTVAR)",
+      "status": "covered",
+      "reason": "RttEstimator::sample calls update_rto(srtt) after every measurement, setting rto = srtt.saturating_add(self.variance.saturating_mul(4).max(self.resolution)).clamp(self.minimum, self.maximum); rtt_vectors_and_backoff and rtt_floor_granularity_and_extremes verify both K*RTTVAR and G branches.",
+      "target": "https://www.rfc-editor.org/rfc/rfc6298#section-2",
+      "evidence": [
+        "crates/stacks/ntcp/src/recovery.rs::pub(crate) fn sample(&mut self, rtt_ticks: u64) {",
+        "crates/stacks/ntcp/src/recovery.rs::fn rtt_vectors_and_backoff()"
+      ]
+    },
+    {
+      "id": "6298-2-2.4-min-rto-1s",
+      "section": "2",
+      "quote": "(2.4) Whenever RTO is computed, if it is less than 1 second, then the RTO SHOULD be rounded up to 1 second.",
+      "status": "exception",
+      "reason": "Default rto_min_us=1000000 and configured >=1s floors implement rounding up to at least1s; estimator floor/granularity and configurable-floor tests provide source evidence. Subsecond floors selected for Linux timing compatibility are an approved RFC6298 section2.4 SHOULD departure (200000us, TCP_RTO_MIN, in ntcp-native's NetworkConfig::new default; the Endpoint default stays 1000000us), avoiding a forced1s sampled delay when reproducing Linux behavior. This profile accepts increased spurious-timeout risk and does not claim universal RFC6298 MUST conformance. Initial1s, post-SYN-timeout3s and bounded exponential backoff are unchanged. Exception is limited to the subsecond sampled floor, not sampling or timer lifecycle. Deliberate, not a pending Linux port: the floor rounds the whole RTO, as this section says. Linux instead floors the variance term at rto_min (tcp_rtt_estimator: rttvar_us = max(mdev_us, tcp_rto_min_us); __tcp_set_rto: srtt + rttvar), so its RTO is at least SRTT + 200 ms and exceeds ntcp's by up to SRTT: with a 10 ms SRTT, ntcp's RTO (and so its first zero-window probe) is 200 ms and Linux's about 210 ms.",
+      "target": "https://www.rfc-editor.org/rfc/rfc6298#section-2"
+    },
+    {
+      "id": "6298-2-context-4",
+      "section": "2",
+      "quote": "Traditionally, TCP implementations use coarse grain clocks to measure the RTT and trigger the RTO, which imposes a large minimum value on the RTO. Research suggests that a large minimum RTO is needed to keep TCP conservative and avoid spurious retransmissions [AP99]. Therefore, this specification requires a large minimum RTO as a conservative approach, while at the same time acknowledging that at some future point, research may show that a smaller minimum RTO is acceptable or superior.",
+      "status": "context",
+      "reason": "Informative research rationale explaining the conservative 1-second minimum RTO choice in (2.4)."
+    },
+    {
+      "id": "6298-2-2.5-max-rto",
+      "section": "2",
+      "quote": "(2.5) A maximum value MAY be placed on RTO provided it is at least 60 seconds.",
+      "status": "covered",
+      "reason": "RttEstimator caps computed and backed-off RTO at MAX_RTO = 60_000_000 us (60 seconds, scaled in caller ticks); configurable_rto_floor_keeps_initial_and_backoff_bounds and rtt_vectors_and_backoff verify clamping at 60s across both sample() and repeated backoff().",
+      "target": "https://www.rfc-editor.org/rfc/rfc6298#section-2",
+      "evidence": [
+        "crates/stacks/ntcp/src/recovery.rs::pub(crate) fn backoff(&mut self)",
+        "crates/stacks/ntcp/src/recovery.rs::fn configurable_rto_floor_keeps_initial_and_backoff_bounds()"
+      ]
+    },
+    {
+      "id": "6298-3-karn-algorithm",
+      "section": "3",
+      "quote": "TCP MUST use Karn's algorithm [KP87] for taking RTT samples.",
+      "status": "covered",
+      "reason": "Connection clears self.sample on retransmission/RTO and Rack::record_delivery suppresses ack_sample for any retransmitted interval (including pieces of partially retransmitted originals), while allowing fresh non-retransmitted segments to update RTT in accept_ack; karn_discards_retransmission_samples_but_can_time_fresh_sequence_space and retransmitted_ack_requires_min_rtt_and_matching_timestamp verify Karn exclusion.",
+      "target": "https://www.rfc-editor.org/rfc/rfc6298#section-3",
+      "evidence": [
+        "crates/stacks/ntcp/src/connection.rs::fn accept_ack(",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn karn_discards_retransmission_samples_but_can_time_fresh_sequence_space()"
+      ]
+    },
+    {
+      "id": "6298-3-karn-no-retransmitted",
+      "section": "3",
+      "quote": "That is, RTT samples MUST NOT be made using segments that were retransmitted (and thus for which it is ambiguous whether the reply was for the first instance of the packet or a later instance).",
+      "status": "covered",
+      "reason": "Retransmissions void self.sample and mark Rack intervals retransmitted/original_retransmitted so accept_ack never feeds ambiguous retransmitted segments into RttEstimator without timestamps; karn_discards_retransmission_samples_but_can_time_fresh_sequence_space, rtt_cadence_invalid_echo_and_tsecr_rto_collapse, and retransmitted_ack_requires_min_rtt_and_matching_timestamp assert no RTT/RTO update on retransmitted ACKs.",
+      "target": "https://www.rfc-editor.org/rfc/rfc6298#section-3",
+      "evidence": [
+        "crates/stacks/ntcp/src/connection.rs::fn accept_ack(",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn karn_discards_retransmission_samples_but_can_time_fresh_sequence_space()"
+      ]
+    },
+    {
+      "id": "6298-3-timestamp-disambiguation",
+      "section": "3",
+      "quote": "The only case when TCP can safely take RTT samples from retransmitted segments is when the TCP timestamp option [JBB92] is employed, since the timestamp option removes the ambiguity regarding which instance of the data segment triggered the acknowledgment.",
+      "status": "covered",
+      "reason": "When timestamps are negotiated and a retransmission sets karn_pending, accept_ack_inner times the advancing ACK via tsecr_rtt(tsecr) (rejecting zero or out-of-range echoes) and feeds take_rtt(sample); without timestamps karn_pending stays false; timestamps_rtt_validated_echo_and_karn verifies matching, older, zero, and wrapped echoes after RTO.",
+      "target": "https://www.rfc-editor.org/rfc/rfc6298#section-3",
+      "evidence": [
+        "crates/stacks/ntcp/src/connection.rs::self.take_rtt(sample);",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn timestamps_rtt_validated_echo_and_karn()"
+      ]
+    },
+    {
+      "id": "6298-3-context-1",
+      "section": "3",
+      "quote": "Traditionally, TCP implementations have taken one RTT measurement at a time (typically, once per RTT).",
+      "status": "context",
+      "reason": "Historical context describing traditional once-per-RTT sampling; the operative sampling cadence requirement follows."
+    },
+    {
+      "id": "6298-3-many-timestamp-samples",
+      "section": "3",
+      "quote": "However, when using the timestamp option, each ACK can be used as an RTT sample. RFC 1323 [JBB92] suggests that TCP connections utilizing large congestion windows should take many RTT samples per window of data to avoid aliasing effects in the estimated RTT.",
+      "status": "exception",
+      "reason": "Optional per-ACK / many-per-window timestamp sampling suggestion is intentionally declined. Connection::update_rtt and tsecr_rtt enforce a causal-round gate (one estimator update per RTT) to preserve fixed-weight alpha=1/8, beta=1/4 RFC 6298 history, avoiding the history truncation noted in the next paragraph of RFC 6298 Section 3 and RFC 7323 Section 4.2 (verified by rtt_cadence_continuous_delayed_stretched_and_same_tick).",
+      "target": "https://www.rfc-editor.org/rfc/rfc6298#section-3"
+    },
+    {
+      "id": "6298-3-one-sample-per-rtt",
+      "section": "3",
+      "quote": "A TCP implementation MUST take at least one RTT measurement per RTT (unless that is not possible per Karn's algorithm).",
+      "status": "covered",
+      "reason": "accept_ack updates RttEstimator via self.sample or self.rack.ack_sample gated by rtt_sample_after = now (+1 when sample==0), guaranteeing one unambiguous local-clock measurement per causal RTT across sliding windows, delayed/stretched ACKs, and forged echoes; rtt_cadence_continuous_delayed_stretched_and_same_tick verifies 8 exact updates across 8 causal RTTs.",
+      "target": "https://www.rfc-editor.org/rfc/rfc6298#section-3",
+      "evidence": [
+        "crates/stacks/ntcp/src/connection.rs::fn accept_ack(",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn rtt_cadence_continuous_delayed_stretched_and_same_tick()"
+      ]
+    },
+    {
+      "id": "6298-3-context-2",
+      "section": "3",
+      "quote": "For fairly modest congestion window sizes, research suggests that timing each segment does not lead to a better RTT estimator [AP99]. Additionally, when multiple samples are taken per RTT, the alpha and beta defined in Section 2 may keep an inadequate RTT history. A method for changing these constants is currently an open research question.",
+      "status": "context",
+      "reason": "Informative research observation and open-question note regarding multi-sample-per-RTT weighting."
+    },
+    {
+      "id": "6298-4-context-1",
+      "section": "4",
+      "quote": "There is no requirement for the clock granularity G used for computing RTT measurements and the different state variables.",
+      "status": "context",
+      "reason": "Explicit non-requirement statement on clock granularity G; the operative zero-variance rounding rule follows immediately."
+    },
+    {
+      "id": "6298-4-zero-variance-rounding",
+      "section": "4",
+      "quote": "However, if the K*RTTVAR term in the RTO calculation equals zero, the variance term MUST be rounded to G seconds (i.e., use the equation given in step 2.3).",
+      "status": "covered",
+      "reason": "RttEstimator::update_rto (called by sample) computes self.variance.saturating_mul(4).max(self.resolution) with resolution = G = 1 ms in caller ticks (1_000 us / 1_000_000 ns), rounding zero K*RTTVAR up to G; rtt_floor_granularity_and_extremes verifies 100 constant 2_000_000 us samples yield RTO = 2_001_000 us (SRTT + G).",
+      "target": "https://www.rfc-editor.org/rfc/rfc6298#section-4",
+      "evidence": [
+        "crates/stacks/ntcp/src/recovery.rs::pub(crate) fn sample(&mut self, rtt_ticks: u64) {",
+        "crates/stacks/ntcp/src/recovery.rs::fn rtt_floor_granularity_and_extremes()"
+      ]
+    },
+    {
+      "id": "6298-4-rto-formula",
+      "section": "4",
+      "quote": "RTO <- SRTT + max (G, K*RTTVAR)",
+      "status": "covered",
+      "reason": "RttEstimator::update_rto (called by sample) and fast_path update_fast_rtt_inner/fast_path_rto_ticks_with_cfg evaluate srtt + max(G, 4*RTTVAR) with G = 1 ms; rtt_floor_granularity_and_extremes and configurable_rto_floor_keeps_initial_and_backoff_bounds assert exact SRTT + G when RTTVAR = 0 and SRTT + 4*RTTVAR otherwise.",
+      "target": "https://www.rfc-editor.org/rfc/rfc6298#section-4",
+      "evidence": [
+        "crates/stacks/ntcp/src/recovery.rs::pub(crate) fn sample(&mut self, rtt_ticks: u64) {",
+        "crates/stacks/ntcp/src/recovery.rs::fn rtt_floor_granularity_and_extremes()"
+      ]
+    },
+    {
+      "id": "6298-4-context-2",
+      "section": "4",
+      "quote": "Experience has shown that finer clock granularities (<= 100 msec) perform somewhat better than coarser granularities. Note that [Jac88] outlines several clever tricks that can be used to obtain better precision from coarse granularity timers. These changes are widely implemented in current TCP implementations.",
+      "status": "context",
+      "reason": "Informative operational experience and historical citation to [Jac88] coarse-timer techniques (ntcp uses G = 1 ms <= 100 ms)."
+    },
+    {
+      "id": "6298-5-no-early-retransmit",
+      "section": "5",
+      "quote": "An implementation MUST manage the retransmission timer(s) in such a way that a segment is never retransmitted too early, i.e., less than one RTO after the previous transmission of that segment.",
+      "status": "covered",
+      "reason": "Connection::timeout checks elapsed age since head_transmission(snd_una) (or fin_sent_at) and defers rto_deadline to sent + rto() if now - sent < rto(), never firing RTO early; rto_variable_packets_partial_ack_fresh_tail_and_failed_output and retransmission_uses_partial_ack_base_and_never_sends_unsent_tail assert no retransmission at expiry-1 and elapsed >= RTO across partial ACKs, fresh tails, and failed output.",
+      "target": "https://www.rfc-editor.org/rfc/rfc6298#section-5",
+      "evidence": [
+        "crates/stacks/ntcp/src/connection.rs::pub(crate) fn timeout(&mut self, now: Instant) -> Result<(), Error> {",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn rto_variable_packets_partial_ack_fresh_tail_and_failed_output()"
+      ]
+    },
+    {
+      "id": "6298-5-recommended-timer-algorithm",
+      "section": "5",
+      "quote": "The following is the RECOMMENDED algorithm for managing the retransmission timer:",
+      "status": "covered",
+      "reason": "Connection implements the complete RFC 6298 Section 5 retransmission timer lifecycle across rules (5.1)-(5.7): start on data send, stop on full ACK, restart on advancing ACK, earliest-segment retransmission, exponential backoff with 60s cap, post-backoff timer restart, and 3s RttEstimator re-initialization on 3WHS completion after SYN timeout; verified by syn_timeout_reinitializes_rto_for_data_fin_backoff_and_pacing, retransmission_uses_partial_ack_base_and_never_sends_unsent_tail, and rto_variable_packets_partial_ack_fresh_tail_and_failed_output.",
+      "evidence": [
+        "crates/stacks/ntcp/src/connection.rs::fn accept_ack(",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn syn_timeout_reinitializes_rto_for_data_fin_backoff_and_pacing()"
+      ],
+      "target": "https://www.rfc-editor.org/rfc/rfc6298#section-5"
+    },
+    {
+      "id": "6298-5-5.1-start-timer",
+      "section": "5",
+      "quote": "(5.1) Every time a packet containing data is sent (including a retransmission), if the timer is not running, start it running so that it will expire after RTO seconds (for the current value of RTO).",
+      "status": "covered",
+      "reason": "transmit_selected_in / transmit_selected_payload (and reserved-output commit / arm_fresh_rto_if_unset) arms rto_deadline = Some(now + self.rto()) on committed data/SYN/FIN sends when rto_deadline is None (leaving an already-running timer undisturbed on fresh sends) and re-arms on committed retransmission; retransmission_uses_partial_ack_base_and_never_sends_unsent_tail and rto_variable_packets_partial_ack_fresh_tail_and_failed_output verify first-send arming, running-timer preservation, and retransmission arming.",
+      "target": "https://www.rfc-editor.org/rfc/rfc6298#section-5",
+      "evidence": [
+        "crates/stacks/ntcp/src/connection.rs::pub(crate) fn transmit_selected_in(",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn retransmission_uses_partial_ack_base_and_never_sends_unsent_tail()"
+      ]
+    },
+    {
+      "id": "6298-5-5.2-stop-timer",
+      "section": "5",
+      "quote": "(5.2) When all outstanding data has been acknowledged, turn off the retransmission timer.",
+      "status": "covered",
+      "reason": "accept_ack_inner sets self.rto_deadline = None whenever DRAINED || self.flight() == 0, and arm_work/select_loss_timer clears loss_timer; retransmission_uses_partial_ack_base_and_never_sends_unsent_tail asserts rto_deadline == None once all outstanding bytes are cumulatively acknowledged.",
+      "target": "https://www.rfc-editor.org/rfc/rfc6298#section-5",
+      "evidence": [
+        "crates/stacks/ntcp/src/connection.rs::fn accept_ack(",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn retransmission_uses_partial_ack_base_and_never_sends_unsent_tail()"
+      ]
+    },
+    {
+      "id": "6298-5-5.3-restart-timer",
+      "section": "5",
+      "quote": "(5.3) When an ACK is received that acknowledges new data, restart the retransmission timer so that it will expire after RTO seconds (for the current value of RTO).",
+      "status": "covered",
+      "reason": "accept_ack_inner restarts self.rto_deadline = Some(self.now.saturating_add(self.rto())) after updating RTT whenever an advancing ACK leaves flight() != 0, while duplicate ACKs do not restart the timer; retransmission_uses_partial_ack_base_and_never_sends_unsent_tail asserts partial-ACK restart to 50 + rto() and duplicate-ACK non-restart.",
+      "target": "https://www.rfc-editor.org/rfc/rfc6298#section-5",
+      "evidence": [
+        "crates/stacks/ntcp/src/connection.rs::fn accept_ack(",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn retransmission_uses_partial_ack_base_and_never_sends_unsent_tail()"
+      ]
+    },
+    {
+      "id": "6298-5-context-1",
+      "section": "5",
+      "quote": "When the retransmission timer expires, do the following:",
+      "status": "context",
+      "reason": "Structural lead-in to timer-expiration steps (5.4)-(5.7), each individually dispositioned below."
+    },
+    {
+      "id": "6298-5-5.4-retransmit-earliest",
+      "section": "5",
+      "quote": "(5.4) Retransmit the earliest segment that has not been acknowledged by the TCP receiver.",
+      "status": "covered",
+      "reason": "Connection::timeout sets retx_pending (or syn_pending) and clears SACK advice so transmit_selected_in retransmits from snd_una bounded to the earliest unacknowledged segment without sending unsent tail; retransmission_uses_partial_ack_base_and_never_sends_unsent_tail and sack_rto_discards_advice_retransmits_head_and_guards_epoch verify earliest-segment retransmission.",
+      "target": "https://www.rfc-editor.org/rfc/rfc6298#section-5",
+      "evidence": [
+        "crates/stacks/ntcp/src/connection.rs::pub(crate) fn timeout(&mut self, now: Instant) -> Result<(), Error> {",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn retransmission_uses_partial_ack_base_and_never_sends_unsent_tail()"
+      ]
+    },
+    {
+      "id": "6298-5-5.5-backoff",
+      "section": "5",
+      "quote": "(5.5) The host MUST set RTO <- RTO * 2 (\"back off the timer\").",
+      "status": "covered",
+      "reason": "RttEstimator::backoff doubles self.rto (clamped to MAX_RTO) on every RTO expiry, including after post-SYN-timeout 3s re-initialization (yielding 3s -> 6s -> 12s after one SYN retry and preserving 4s -> 8s after two SYN retries); verified by syn_timeout_reinitializes_rto_for_data_fin_backoff_and_pacing, rtt_vectors_and_backoff, and retransmission_uses_partial_ack_base_and_never_sends_unsent_tail.",
+      "evidence": [
+        "crates/stacks/ntcp/src/recovery.rs::pub(crate) fn backoff(&mut self)",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn syn_timeout_reinitializes_rto_for_data_fin_backoff_and_pacing()"
+      ],
+      "target": "https://www.rfc-editor.org/rfc/rfc6298#section-5"
+    },
+    {
+      "id": "6298-5-5.5-backoff-cap",
+      "section": "5",
+      "quote": "The maximum value discussed in (2.5) above may be used to provide an upper bound to this doubling operation.",
+      "status": "covered",
+      "reason": "RttEstimator::backoff computes self.rto.saturating_mul(2).min(self.maximum) where maximum = 60s (MAX_RTO in caller ticks), and rtt_vectors_and_backoff (plus configurable_rto_floor_keeps_initial_and_backoff_bounds and rfc8961_all_seven_section4_invariants) asserts repeated doubling caps at MAX_RTO.",
+      "target": "https://www.rfc-editor.org/rfc/rfc6298#section-5",
+      "evidence": [
+        "crates/stacks/ntcp/src/recovery.rs::pub(crate) fn backoff(&mut self)",
+        "crates/stacks/ntcp/src/recovery.rs::fn rtt_vectors_and_backoff()"
+      ]
+    },
+    {
+      "id": "6298-5-5.6-start-after-backoff",
+      "section": "5",
+      "quote": "(5.6) Start the retransmission timer, such that it expires after RTO seconds (for the value of RTO after the doubling operation outlined in 5.5).",
+      "status": "covered",
+      "reason": "Connection::timeout clears rto_deadline, invokes backoff(), and sets syn_pending/retx_pending; upon committed retransmission output, transmit_selected_payload / accept_reserved_output starts rto_deadline at now + self.rto() (the post-backoff RTO); retransmission_uses_partial_ack_base_and_never_sends_unsent_tail asserts exact dl + backed_off_rto and s2 + doubled_rto.",
+      "target": "https://www.rfc-editor.org/rfc/rfc6298#section-5",
+      "evidence": [
+        "crates/stacks/ntcp/src/connection.rs::pub(crate) fn timeout(&mut self, now: Instant) -> Result<(), Error> {",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn retransmission_uses_partial_ack_base_and_never_sends_unsent_tail()"
+      ]
+    },
+    {
+      "id": "6298-5-5.7-syn-timeout-3s",
+      "section": "5",
+      "quote": "(5.7) If the timer expires awaiting the ACK of a SYN segment and the TCP implementation is using an RTO less than 3 seconds, the RTO MUST be re-initialized to 3 seconds when data transmission begins (i.e., after the three-way handshake completes).",
+      "status": "covered",
+      "reason": "Connection::accept_ack_inner calls self.rtt.reinit_min_rto(3s) on syn_ack completion whenever self.syn_timed_out is true (suppressing handshake-ACK scalar sampling so the re-initialized >=3s RTO persists until a post-handshake RTT sample), so Connection::rto() and pacing/GSO paths observe the re-initialized >=3s RTO and subsequent data/FIN timeouts back off from 3s -> 6s -> 12s (preserving 4s -> 8s after two SYN retries); verified by syn_timeout_reinitializes_rto_for_data_fin_backoff_and_pacing.",
+      "evidence": [
+        "crates/stacks/ntcp/src/connection.rs::fn accept_ack(",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn syn_timeout_reinitializes_rto_for_data_fin_backoff_and_pacing()"
+      ],
+      "target": "https://www.rfc-editor.org/rfc/rfc6298#section-5"
+    },
+    {
+      "id": "6298-5-context-2",
+      "section": "5",
+      "quote": "This represents a change from the previous version of this document [PA00] and is discussed in Appendix A.",
+      "status": "context",
+      "reason": "Historical note on change from RFC 2988 and cross-reference to Appendix A."
+    },
+    {
+      "id": "6298-5-collapse-rto",
+      "section": "5",
+      "quote": "Note that after retransmitting, once a new RTT measurement is obtained (which can only happen when new data has been sent and acknowledged), the computations outlined in Section 2 are performed, including the computation of RTO, which may result in \"collapsing\" RTO back down after it has been subject to exponential back off (rule 5.5).",
+      "status": "covered",
+      "reason": "Once fresh non-retransmitted data is sent and cumulatively acknowledged (or disambiguated via timestamps), accept_ack feeds the new RTT sample to RttEstimator::sample, recomputing SRTT/RTTVAR/RTO per Section 2 and collapsing the backed-off RTO; karn_discards_retransmission_samples_but_can_time_fresh_sequence_space, rtt_vectors_and_backoff, and rtt_cadence_invalid_echo_and_tsecr_rto_collapse verify collapse back down after backoff.",
+      "target": "https://www.rfc-editor.org/rfc/rfc6298#section-5",
+      "evidence": [
+        "crates/stacks/ntcp/src/connection.rs::fn accept_ack(",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn karn_discards_retransmission_samples_but_can_time_fresh_sequence_space()"
+      ]
+    },
+    {
+      "id": "6298-5-clear-srtt-rttvar",
+      "section": "5",
+      "quote": "Note that a TCP implementation MAY clear SRTT and RTTVAR after backing off the timer multiple times as it is likely that the current SRTT and RTTVAR are bogus in this situation.",
+      "status": "exception",
+      "reason": "Optional clearing after repeated backoff is not selected. RttEstimator::backoff changes only RTO; SRTT/variance remain available and the next sample uses subsequent-sample equations. New-connection construction is not repeated-backoff clearing.",
+      "target": "https://www.rfc-editor.org/rfc/rfc6298#section-5"
+    },
+    {
+      "id": "6298-5-cleared-reinitialize",
+      "section": "5",
+      "quote": "Once SRTT and RTTVAR are cleared, they should be initialized with the next RTT sample taken per (2.2) rather than using (2.3).",
+      "status": "exception",
+      "reason": "Conditional on optional repeated-backoff clearing, which is not selected; backoff retains SRTT/RTTVAR. First sample of a new estimator is separately covered, not claimed as evidence of optional clearing.",
+      "target": "https://www.rfc-editor.org/rfc/rfc6298#section-5"
+    },
+    {
+      "id": "6298-6-context-1",
+      "section": "6",
+      "quote": "This document requires a TCP to wait for a given interval before retransmitting an unacknowledged segment. An attacker could cause a TCP sender to compute a large value of RTO by adding delay to a timed packet's latency, or that of its acknowledgment. However, the ability to add delay to a packet's latency often coincides with the ability to cause the packet to be lost, so it is difficult to see what an attacker might gain from such an attack that could cause more damage than simply discarding some of the TCP connection's packets. The Internet, to a considerable degree, relies on the correct implementation of the RTO algorithm (as well as those described in RFC 5681) in order to preserve network stability and avoid congestion collapse. An attacker could cause TCP endpoints to respond more aggressively in the face of congestion by forging acknowledgments for segments before the receiver has actually received the data, thus lowering RTO to an unsafe value. But to do so requires spoofing the acknowledgments correctly, which is difficult unless the attacker can monitor traffic along the path between the sender and the receiver. In addition, even if the attacker can cause the sender's RTO to reach too small a value, it appears the attacker cannot leverage this into much of an attack (compared to the other damage they can do if they can spoof packets belonging to the connection), since the sending TCP will still back off its timer in the face of an incorrectly transmitted packet's loss due to actual congestion. The security considerations in RFC 5681 [APB09] are also applicable to this document.",
+      "status": "context",
+      "reason": "Security considerations analyzing delay-inflation and spoofed-ACK threats plus cross-reference to RFC 5681 security considerations; introduces no new operative protocol rules beyond Sections 2-5."
+    },
+    {
+      "id": "6298-7-context-1",
+      "section": "7",
+      "quote": "This document reduces the initial RTO from the previous 3 seconds [PA00] to 1 second, unless the SYN or the ACK of the SYN is lost, in which case the default RTO is reverted to 3 seconds before data transmission begins.",
+      "status": "context",
+      "reason": "Summary of changes from RFC 2988; the operative initial 1s RTO and 3s post-SYN-timeout rules are individually audited in (2.1) and (5.7)."
+    },
+    {
+      "id": "6298-8-context-1",
+      "section": "8",
+      "quote": "The RTO algorithm described in this memo was originated by Van Jacobson in [Jac88]. Much of the data that motivated changing the initial RTO from 3 seconds to 1 second came from Robert Love, Andre Broido, and Mike Belshe.",
+      "status": "context",
+      "reason": "Acknowledgments crediting Van Jacobson and measurement contributors; no protocol behavior."
+    },
+    {
+      "id": "6298-9.1-context-1",
+      "section": "9.1",
+      "quote": "[APB09] Allman, M., Paxson, V., and E. Blanton, \"TCP Congestion Control\", RFC 5681, September 2009. [Bra89] Braden, R., Ed., \"Requirements for Internet Hosts - Communication Layers\", STD 3, RFC 1122, October 1989. [Bra97] Bradner, S., \"Key words for use in RFCs to Indicate Requirement Levels\", BCP 14, RFC 2119, March 1997. [JBB92] Jacobson, V., Braden, R., and D. Borman, \"TCP Extensions for High Performance\", RFC 1323, May 1992. [Pos81] Postel, J., \"Transmission Control Protocol\", STD 7, RFC 793, September 1981.",
+      "status": "context",
+      "reason": "Normative bibliographic references; no standalone protocol requirements."
+    },
+    {
+      "id": "6298-9.2-context-1",
+      "section": "9.2",
+      "quote": "[AP99] Allman, M. and V. Paxson, \"On Estimating End-to-End Network Path Properties\", SIGCOMM 99. [Chu09] Chu, J., \"Tuning TCP Parameters for the 21st Century\", http://www.ietf.org/proceedings/75/slides/tcpm-1.pdf, July 2009. [SLS09] Schulman, A., Levin, D., and Spring, N., \"CRAWDAD data set umd/sigcomm2008 (v. 2009-03-02)\", http://crawdad.cs.dartmouth.edu/umd/sigcomm2008, March, 2009. [HKA04] Henderson, T., Kotz, D., and Abyzov, I., \"CRAWDAD trace dartmouth/campus/tcpdump/fall03 (v. 2004-11-09)\", http://crawdad.cs.dartmouth.edu/dartmouth/campus/ tcpdump/fall03, November 2004. [Jac88] Jacobson, V., \"Congestion Avoidance and Control\", Computer Communication Review, vol. 18, no. 4, pp. 314-329, Aug. 1988. [JK88] Jacobson, V. and M. Karels, \"Congestion Avoidance and Control\", ftp://ftp.ee.lbl.gov/papers/congavoid.ps.Z. [KP87] Karn, P. and C. Partridge, \"Improving Round-Trip Time Estimates in Reliable Transport Protocols\", SIGCOMM 87. [PA00] Paxson, V. and M. Allman, \"Computing TCP's Retransmission Timer\", RFC 2988, November 2000.",
+      "status": "context",
+      "reason": "Informative bibliographic references; no standalone protocol requirements."
+    },
+    {
+      "id": "6298-A-context-1",
+      "section": "A",
+      "quote": "Choosing a reasonable initial RTO requires balancing two competing considerations: 1. The initial RTO should be sufficiently large to cover most of the end-to-end paths to avoid spurious retransmissions and their associated negative performance impact. 2. The initial RTO should be small enough to ensure a timely recovery from packet loss occurring before an RTT sample is taken. Traditionally, TCP has used 3 seconds as the initial RTO [Bra89] [PA00]. This document calls for lowering this value to 1 second using the following rationale: - Modern networks are simply faster than the state-of-the-art was at the time the initial RTO of 3 seconds was defined. - Studies have found that the round-trip times of more than 97.5% of the connections observed in a large scale analysis were less than 1 second [Chu09], suggesting that 1 second meets criterion 1 above. - In addition, the studies observed retransmission rates within the three-way handshake of roughly 2%. This shows that reducing the initial RTO has benefit to a non-negligible set of connections. - However, roughly 2.5% of the connections studied in [Chu09] have an RTT longer than 1 second. For those connections, a 1 second initial RTO guarantees a retransmission during connection establishment (needed or not). When this happens, this document calls for reverting to an initial RTO of 3 seconds for the data transmission phase. Therefore, the implications of the spurious retransmission are modest: (1) an extra SYN is transmitted into the network, and (2) according to RFC 5681 [APB09] the initial congestion window will be limited to 1 segment. While (2) clearly puts such connections at a disadvantage, this document at least resets the RTO such that the connection will not continually run into problems with a short timeout. (Of course, if the RTT is more than 3 seconds, the connection will still encounter difficulties. But that is not a new issue for TCP.) In addition, we note that when using timestamps, TCP will be able to take an RTT sample even in the presence of a spurious retransmission, facilitating convergence to a correct RTT estimate when the RTT exceeds 1 second.",
+      "status": "context",
+      "reason": "Informative rationale explaining the trade-off for lowering initial RTO from 3s to 1s and reverting to 3s on SYN timeout; the operative rules live in (2.1), (5.7), Section 3, and RFC 5681."
+    },
+    {
+      "id": "6298-A-context-2",
+      "section": "A",
+      "quote": "As an additional check on the results presented in [Chu09], we analyzed packet traces of client behavior collected at four different vantage points at different times, as follows: Name Dates Pkts. Cnns. Clnts. Servs. -------------------------------------------------------- LBL-1 Oct/05--Mar/06 292M 242K 228 74K LBL-2 Nov/09--Feb/10 1.1B 1.2M 1047 38K ICSI-1 Sep/11--18/07 137M 2.1M 193 486K ICSI-2 Sep/11--18/08 163M 1.9M 177 277K ICSI-3 Sep/14--21/09 334M 3.1M 170 253K ICSI-4 Sep/11--18/10 298M 5M 183 189K Dartmouth Jan/4--21/04 1B 4M 3782 132K SIGCOMM Aug/17--21/08 11.6M 133K 152 29K The \"LBL\" data was taken at the Lawrence Berkeley National Laboratory, the \"ICSI\" data from the International Computer Science Institute, the \"SIGCOMM\" data from the wireless network that served the attendees of SIGCOMM 2008, and the \"Dartmouth\" data was collected from Dartmouth College's wireless network. The latter two datasets are available from the CRAWDAD data repository [HKA04] [SLS09]. The table lists the dates of the data collections, the number of packets collected, the number of TCP connections observed, the number of local clients monitored, and the number of remote servers contacted. We consider only connections initiated near the tracing vantage point. Analysis of these datasets finds the prevalence of retransmitted SYNs to be between 0.03% (ICSI-4) to roughly 2% (LBL-1 and Dartmouth). We then analyzed the data to determine the number of additional and spurious retransmissions that would have been incurred if the initial RTO was assumed to be 1 second. In most of the datasets, the proportion of connections with spurious retransmits was less than 0.1%. However, in the Dartmouth dataset, approximately 1.1% of the connections would have sent a spurious retransmit with a lower initial RTO. We attribute this to the fact that the monitored network is wireless and therefore susceptible to additional delays from RF effects. Finally, there are obviously performance benefits from retransmitting lost SYNs with a reduced initial RTO. Across our datasets, the percentage of connections that retransmitted a SYN and would realize at least a 10% performance improvement by using the smaller initial RTO specified in this document ranges from 43% (LBL-1) to 87% (ICSI-4). The percentage of connections that would realize at least a 50% performance improvement ranges from 17% (ICSI-1 and SIGCOMM) to 73% (ICSI-4). From the data to which we have access, we conclude that the lower initial RTO is likely to be beneficial to many connections, and harmful to relatively few.",
+      "status": "context",
+      "reason": "Empirical packet-trace measurement study (LBL, ICSI, Dartmouth, SIGCOMM) supporting Appendix A rationale; contains no protocol requirements."
+    },
+    {
+      "id": "6298-A-context-3",
+      "section": "A",
+      "quote": "Authors' Addresses Vern Paxson ICSI/UC Berkeley 1947 Center Street Suite 600 Berkeley, CA 94704-1198 Phone: 510-666-2882 EMail: vern@icir.org http://www.icir.org/vern/ Mark Allman ICSI 1947 Center Street Suite 600 Berkeley, CA 94704-1198 Phone: 440-235-1792 EMail: mallman@icir.org http://www.icir.org/mallman/ H.K. Jerry Chu Google, Inc. 1600 Amphitheatre Parkway Mountain View, CA 94043 Phone: 650-253-3010 EMail: hkchu@google.com Matt Sargent Case Western Reserve University Olin Building 10900 Euclid Avenue Room 505 Cleveland, OH 44106 Phone: 440-223-5932 EMail: mts71@case.edu",
+      "status": "context",
+      "reason": "Authors' contact information (retained under appendix-A because the heading is 3-space indented in official rfc6298.txt); no protocol behavior."
+    }
+  ]
+}

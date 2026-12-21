@@ -1,0 +1,1077 @@
+{
+  "rfc": 6675,
+  "document_status": "Standards Track",
+  "scope": "Full operative document: conservative SACK-based loss recovery definitions and scoreboard data structure, Update/IsLost/SetPipe/NextSeg (Rules 1-4 including single tail rescue) routines, duplicate-ACK Limited Transmit, loss-recovery entry/continuation/exit, RTO scoreboard expunge and RecoveryPoint update, and recovery retransmission timer management for negotiated non-RACK/non-PRR SACK (Sections 1-11); zero exceptions",
+  "scope_kind": "full-operative",
+  "text_sha256": "ffe2625e663954fa45cde28ee971e5190b01b98b3ddc1e742c18bdab36396a8c",
+  "paragraphs": [
+    {
+      "id": "6675-1-context-1",
+      "section": "1",
+      "quote": "This document presents a conservative loss recovery algorithm for TCP that is based on the use of the selective acknowledgment (SACK) TCP option. While the TCP SACK option [RFC2018] is being steadily deployed in the Internet [All00], there is evidence that hosts are not using the SACK information when making retransmission and congestion control decisions [PF01]. The goal of this document is to outline one straightforward method for TCP implementations to use SACK information to increase performance.",
+      "status": "context",
+      "reason": "Introductory motivation describing SACK deployment and the goal of the document; no operative requirements."
+    },
+    {
+      "id": "6675-1-context-2",
+      "section": "1",
+      "quote": "[RFC5681] allows advanced loss recovery algorithms to be used by TCP [RFC793] provided that they follow the spirit of TCP's congestion control algorithms [RFC5681] [RFC2914]. [RFC6582] outlines one such advanced recovery algorithm called NewReno. This document outlines a loss recovery algorithm that uses the SACK TCP option [RFC2018] to enhance TCP's loss recovery. The algorithm outlined in this document, heavily based on the algorithm detailed in [FF96], is a conservative replacement of the fast recovery algorithm [Jac90] [RFC5681]. The algorithm specified in this document is a straightforward SACK-based loss recovery strategy that follows the guidelines set in [RFC5681] and can safely be used in TCP implementations. Alternate SACK-based loss recovery methods can be used in TCP as implementers see fit (as long as the alternate algorithms follow the guidelines provided in [RFC5681]). Please note, however, that the SACK-based decisions in this document (such as what segments are to be sent at what time) are largely decoupled from the congestion control algorithms, and as such can be treated as separate issues if so desired.",
+      "status": "context",
+      "reason": "Informational background situating RFC 6675 relative to RFC 5681, RFC 6582 (NewReno), RFC 2018, and Fall/Floyd [FF96], and noting decoupling from congestion control."
+    },
+    {
+      "id": "6675-1-context-3",
+      "section": "1",
+      "quote": "This document represents a revision of [RFC3517] to address several situations that are not handled explicitly in that document. A summary of the changes between this document and [RFC3517] can be found in Section 9.",
+      "status": "context",
+      "reason": "Document history pointer noting that RFC 6675 revises RFC 3517 and referencing Section 9."
+    },
+    {
+      "id": "6675-2-context-1",
+      "section": "2",
+      "quote": "The key words \"MUST\", \"MUST NOT\", \"REQUIRED\", \"SHALL\", \"SHALL NOT\", \"SHOULD\", \"SHOULD NOT\", \"RECOMMENDED\", \"MAY\", and \"OPTIONAL\" in this document are to be interpreted as described in BCP 14, RFC 2119 [RFC2119]. The reader is expected to be familiar with the definitions given in [RFC5681]. The reader is assumed to be familiar with selective acknowledgments as specified in [RFC2018]. For the purposes of explaining the SACK-based loss recovery algorithm, we define six variables that a TCP sender stores:",
+      "status": "context",
+      "reason": "RFC 2119 keyword boilerplate, prerequisite RFC 5681/RFC 2018 familiarity pointers, and lead-in introducing the six sender state variables."
+    },
+    {
+      "id": "6675-2-highack",
+      "section": "2",
+      "quote": "\"HighACK\" is the sequence number of the highest byte of data that has been cumulatively ACKed at a given point.",
+      "status": "covered",
+      "reason": "Negotiated SACK (rack=false, prr=false): Connection.snd_una tracks the exclusive cumulative ACK frontier (HighACK + 1), updated on advancing ACKs in accept_ack and used across scoreboard trimming, IsLost, SetPipe, and recovery exit; sack_advancing_ack_resets_count_before_new_evidence_and_partial_cwnd verifies cumulative advancement vs non-advancing SACK ACKs.",
+      "target": "https://www.rfc-editor.org/rfc/rfc6675#section-2",
+      "evidence": [
+        "crates/stacks/ntcp/src/connection.rs::pub(crate) fn input_with_traffic_class_in(",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn sack_advancing_ack_resets_count_before_new_evidence_and_partial_cwnd()"
+      ]
+    },
+    {
+      "id": "6675-2-highdata",
+      "section": "2",
+      "quote": "\"HighData\" is the highest sequence number transmitted at a given point.",
+      "status": "covered",
+      "reason": "Negotiated SACK (rack=false, prr=false): Connection::data_high() returns the exclusive highest transmitted data edge (HighData + 1, excluding FIN); sack_nextseg_new_data_precedes_speculative_holes_and_bounds_pipe asserts initial data_high and one-SMSS advancement on new data while RecoveryPoint remains fixed (and sack_fin_and_ecn_recovery_boundaries verifies FIN exclusion).",
+      "target": "https://www.rfc-editor.org/rfc/rfc6675#section-2",
+      "evidence": [
+        "crates/stacks/ntcp/src/connection.rs::pub(crate) fn transmit_selected_in(",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn sack_nextseg_new_data_precedes_speculative_holes_and_bounds_pipe()"
+      ]
+    },
+    {
+      "id": "6675-2-highrxt",
+      "section": "2",
+      "quote": "\"HighRxt\" is the highest sequence number which has been retransmitted during the current loss recovery phase.",
+      "status": "covered",
+      "reason": "Negotiated SACK (rack=false, prr=false): SackRecovery.high_rxt tracks the exclusive retransmission frontier (HighRxt + 1), initialized to snd_una on entry and advanced only by committed non-rescue retransmissions; sack_nextseg_speculative_then_single_transactional_tail_rescue asserts advancement on speculative retransmit and invariance on rescue.",
+      "target": "https://www.rfc-editor.org/rfc/rfc6675#section-2",
+      "evidence": [
+        "crates/stacks/ntcp/src/connection.rs::pub(crate) fn transmit_selected_in(",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn sack_nextseg_speculative_then_single_transactional_tail_rescue()"
+      ]
+    },
+    {
+      "id": "6675-2-rescuerxt",
+      "section": "2",
+      "quote": "\"RescueRxt\" is the highest sequence number which has been optimistically retransmitted to prevent stalling of the ACK clock when there is loss at the end of the window and no new data is available for transmission.",
+      "status": "covered",
+      "reason": "Negotiated SACK (rack=false, prr=false): SackRecovery.rescue_rxt tracks the exclusive rescue boundary, initialized on Step (4.3) entry retransmission and set to recovery_point on a single committed tail rescue; sack_nextseg_speculative_then_single_transactional_tail_rescue asserts single tail retransmission and denial of a second rescue.",
+      "target": "https://www.rfc-editor.org/rfc/rfc6675#section-2",
+      "evidence": [
+        "crates/stacks/ntcp/src/connection.rs::pub(crate) fn transmit_selected_in(",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn sack_nextseg_speculative_then_single_transactional_tail_rescue()"
+      ]
+    },
+    {
+      "id": "6675-2-pipe",
+      "section": "2",
+      "quote": "\"Pipe\" is a sender's estimate of the number of bytes outstanding in the network. This is used during recovery for limiting the sender's sending rate. The pipe variable allows TCP to use fundamentally different congestion control than the algorithm specified in [RFC5681]. The congestion control algorithm using the pipe estimate is often referred to as the \"pipe algorithm\".",
+      "status": "covered",
+      "reason": "Negotiated SACK (rack=false, prr=false): SackRecovery.pipe is computed via Connection::recovery_pipe -> Scoreboard::pipe and bounds recovery transmission via recovery_credit (cwnd - pipe >= SMSS); sack_nextseg_new_data_precedes_speculative_holes_and_bounds_pipe asserts pipe filling to cwnd blocks output until partial ACK frees credit.",
+      "target": "https://www.rfc-editor.org/rfc/rfc6675#section-2",
+      "evidence": [
+        "crates/stacks/ntcp/src/connection.rs::pub(crate) fn transmit_selected_in(",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn sack_nextseg_new_data_precedes_speculative_holes_and_bounds_pipe()"
+      ]
+    },
+    {
+      "id": "6675-2-dupacks",
+      "section": "2",
+      "quote": "\"DupAcks\" is the number of duplicate acknowledgments received since the last cumulative acknowledgment.",
+      "status": "covered",
+      "reason": "Negotiated SACK (rack=false, prr=false): Connection.duplicate_acks resets to 0 on cumulative ACK (accept_ack) and increments on fresh SACK delivery evidence; sack_advancing_ack_resets_count_before_new_evidence_and_partial_cwnd verifies count reset on advancing ACK before incrementing for new SACK data.",
+      "target": "https://www.rfc-editor.org/rfc/rfc6675#section-2",
+      "evidence": [
+        "crates/stacks/ntcp/src/connection.rs::pub(crate) fn input_with_traffic_class_in(",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn sack_advancing_ack_resets_count_before_new_evidence_and_partial_cwnd()"
+      ]
+    },
+    {
+      "id": "6675-2-dupack-def",
+      "section": "2",
+      "quote": "For the purposes of this specification, we define a \"duplicate acknowledgment\" as a segment that arrives carrying a SACK block that identifies previously unacknowledged and un-SACKed octets between HighACK and HighData. Note that an ACK which carries new SACK data is counted as a duplicate acknowledgment under this definition even if it carries new data, changes the advertised window, or moves the cumulative acknowledgment point, which is different from the definition of duplicate acknowledgment in [RFC5681].",
+      "status": "covered",
+      "reason": "Negotiated SACK (rack=false, prr=false): Scoreboard::update_with_packet_ack computes newly_sacked over previously unacked and un-SACKed bytes between HighACK and HighData (excluding DSACK/invalid/repeated blocks), and process_recovery_ack counts sack_evidence even with duplex payload, window changes, or cumulative ACK advance; verified by sack_limited_transmit_requires_new_evidence_including_duplex_ack and sack_advancing_ack_resets_count_before_new_evidence_and_partial_cwnd.",
+      "target": "https://www.rfc-editor.org/rfc/rfc6675#section-2",
+      "evidence": [
+        "crates/stacks/ntcp/src/connection.rs::pub(crate) fn input_with_traffic_class_in(",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn sack_limited_transmit_requires_new_evidence_including_duplex_ack()"
+      ]
+    },
+    {
+      "id": "6675-2-context-2",
+      "section": "2",
+      "quote": "We define a variable \"DupThresh\" that holds the number of duplicate acknowledgments required to trigger a retransmission.",
+      "status": "context",
+      "reason": "Lead-in sentence naming DupThresh immediately before the operative threshold value (3 duplicate acknowledgments) in 6675-2-dupthresh-3."
+    },
+    {
+      "id": "6675-2-dupthresh-3",
+      "section": "2",
+      "quote": "Per [RFC5681], this threshold is defined to be 3 duplicate acknowledgments.",
+      "status": "covered",
+      "reason": "Negotiated SACK (rack=false, prr=false): DupThresh is hardcoded to 3 in should_trigger_post_undo_sack_recovery (duplicate_acks >= 3) and Scoreboard::is_lost (ranges.len() >= 3 or bytes > 2*SMSS); sack_limited_transmit_requires_new_evidence_including_duplex_ack verifies non-trigger on 1-2 fresh SACK ACKs and repeated blocks, triggering on the 3rd (and sack_entry_retransmits_sacked_head_transactionally isolates DupAcks == 3 with IsLost == false).",
+      "target": "https://www.rfc-editor.org/rfc/rfc6675#section-2",
+      "evidence": [
+        "crates/stacks/ntcp/src/connection.rs::pub(crate) fn input_with_traffic_class_in(",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn sack_limited_transmit_requires_new_evidence_including_duplex_ack()"
+      ]
+    },
+    {
+      "id": "6675-2-context-3",
+      "section": "2",
+      "quote": "However, implementers should consult any updates to [RFC5681] to determine the current value for DupThresh (or method for determining its value). Finally, a range of sequence numbers [A,B] is said to \"cover\" sequence number S if A <= S <= B.",
+      "status": "context",
+      "reason": "Editorial advice to consult future RFC 5681 updates for DupThresh and mathematical notation defining inclusive sequence interval coverage [A,B] (all operative uses of coverage are audited in Sections 4 and 5)."
+    },
+    {
+      "id": "6675-3-scoreboard",
+      "section": "3",
+      "quote": "For a TCP sender to implement the algorithm defined in the next section, it must keep a data structure to store incoming selective acknowledgment information on a per connection basis. Such a data structure is commonly called the \"scoreboard\".",
+      "status": "covered",
+      "reason": "Each Connection owns a per-connection Scoreboard storing merged SACKed sequence intervals across ACKs with exact newly_sacked accounting; unaligned_union_adjacency_duplicates_and_ack_trim verifies persistence, union, and cumulative trimming.",
+      "target": "https://www.rfc-editor.org/rfc/rfc6675#section-3",
+      "evidence": [
+        "crates/stacks/ntcp/src/sack.rs::pub(crate) fn update_with_packet_ack(",
+        "crates/stacks/ntcp/src/sack.rs::fn unaligned_union_adjacency_duplicates_and_ack_trim()"
+      ]
+    },
+    {
+      "id": "6675-3-context-1",
+      "section": "3",
+      "quote": "The specifics of the scoreboard data structure are out of scope for this document (as long as the implementation can perform all functions required by this specification). Note that this document refers to keeping account of (marking) individual octets of data transferred across a TCP connection. A real-world implementation of the scoreboard would likely prefer to manage this data as sequence number ranges.",
+      "status": "context",
+      "reason": "Scoping note stating internal scoreboard representation is out of scope and motivating range-based storage ahead of the arbitrary-range requirement in 6675-3-arbitrary-ranges."
+    },
+    {
+      "id": "6675-3-arbitrary-ranges",
+      "section": "3",
+      "quote": "The algorithms presented here allow this, but require the ability to mark arbitrary sequence number ranges as having been selectively acknowledged.",
+      "status": "covered",
+      "reason": "Scoreboard::update_with_packet_ack represents arbitrary unaligned byte-granular (Seq, Seq) ranges independent of segment boundaries, merging overlaps/adjacency across sequence wrap; configured_capacity_covers_every_alternating_byte_and_bridge and unaligned_union_adjacency_duplicates_and_ack_trim verify alternating 1-byte ranges, unaligned merges, and wrap.",
+      "target": "https://www.rfc-editor.org/rfc/rfc6675#section-3",
+      "evidence": [
+        "crates/stacks/ntcp/src/sack.rs::pub(crate) fn update_with_packet_ack(",
+        "crates/stacks/ntcp/src/sack.rs::fn configured_capacity_covers_every_alternating_byte_and_bridge()"
+      ]
+    },
+    {
+      "id": "6675-3-context-2",
+      "section": "3",
+      "quote": "Finally, note that the algorithm in this document assumes a sender that is not keeping track of segment boundaries after transmitting a segment. It is possible that there is a more refined and precise algorithm available to a sender that keeps this extra state than the algorithm presented herein; however, we leave this as future work.",
+      "status": "context",
+      "reason": "Modeling assumption noting the algorithm does not require tracking transmitted segment boundaries and leaving segment-aware refinements as future work."
+    },
+    {
+      "id": "6675-4-context-1",
+      "section": "4",
+      "quote": "This section describes a specific structure and control flow for implementing the TCP behavior described by this standard. The behavior is what is standardized, and this particular collection of functions is the strongly recommended means of implementing that behavior, though other approaches to achieving that behavior are feasible. The definition of Sender Maximum Segment Size (SMSS) used in this section is provided in [RFC5681].",
+      "status": "context",
+      "reason": "Framing note stating that observable behavior (rather than literal function decomposition) is standardized, plus SMSS reference to RFC 5681."
+    },
+    {
+      "id": "6675-4-scoreboard-functions",
+      "section": "4",
+      "quote": "For the purposes of the algorithm defined in this document, the scoreboard SHOULD implement the following functions:",
+      "status": "covered",
+      "reason": "Negotiated SACK (rack=false, prr=false): Scoreboard implements update_with_packet_ack (Update), is_lost (IsLost), pipe (SetPipe), and lowest_hole/tail_hole feeding Connection::transmit_selected_in (NextSeg); sack_multiloss_selective_recovery_and_transactional_entry plus sack.rs unit/oracle tests verify all four behaviors end-to-end.",
+      "target": "https://www.rfc-editor.org/rfc/rfc6675#section-4",
+      "evidence": [
+        "crates/stacks/ntcp/src/connection.rs::pub(crate) fn transmit_selected_in(",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn sack_multiloss_selective_recovery_and_transactional_entry()"
+      ]
+    },
+    {
+      "id": "6675-4-context-2",
+      "section": "4",
+      "quote": "Update ():",
+      "status": "context",
+      "reason": "Function heading introducing the Update () specification."
+    },
+    {
+      "id": "6675-4-update",
+      "section": "4",
+      "quote": "Given the information provided in an ACK, each octet that is cumulatively ACKed or SACKed should be marked accordingly in the scoreboard data structure, and the total number of octets SACKed should be recorded.",
+      "status": "covered",
+      "reason": "Scoreboard::update_with_packet_ack trims cumulatively ACKed octets, unions valid SACK blocks into sorted disjoint ranges, and computes total SACKed bytes and newly_sacked delta (with unsacked_bytes giving the exact complement); configured_capacity_covers_every_alternating_byte_and_bridge and unaligned_union_adjacency_duplicates_and_ack_trim assert exact counts and ranges.",
+      "target": "https://www.rfc-editor.org/rfc/rfc6675#section-4",
+      "evidence": [
+        "crates/stacks/ntcp/src/sack.rs::pub(crate) fn update_with_packet_ack(",
+        "crates/stacks/ntcp/src/sack.rs::fn configured_capacity_covers_every_alternating_byte_and_bridge()"
+      ]
+    },
+    {
+      "id": "6675-4-advisory-retain",
+      "section": "4",
+      "quote": "Note: SACK information is advisory and therefore SACKed data MUST NOT be removed from the TCP's retransmission buffer until the data is cumulatively acknowledged [RFC2018].",
+      "status": "covered",
+      "reason": "SACK scoreboard updates never free retransmission buffer bytes; only validated cumulative ACKs call SendBuffer::acknowledge in Connection::accept_ack; verified at wire level in sack_multiloss_selective_recovery_and_transactional_entry (1024B retained across SACK recovery, freed on cumulative ACK) and unit level in sack_advice_keeps_send_storage_until_cumulative_ack.",
+      "target": "https://www.rfc-editor.org/rfc/rfc6675#section-4",
+      "evidence": [
+        "crates/stacks/ntcp/src/connection.rs::fn accept_ack(",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn sack_multiloss_selective_recovery_and_transactional_entry()"
+      ]
+    },
+    {
+      "id": "6675-4-context-3",
+      "section": "4",
+      "quote": "IsLost (SeqNum):",
+      "status": "context",
+      "reason": "Function heading introducing the IsLost (SeqNum) specification."
+    },
+    {
+      "id": "6675-4-islost",
+      "section": "4",
+      "quote": "This routine returns whether the given sequence number is considered to be lost. The routine returns true when either DupThresh discontiguous SACKed sequences have arrived above 'SeqNum' or more than (DupThresh - 1) * SMSS bytes with sequence numbers greater than 'SeqNum' have been SACKed. Otherwise, the routine returns false.",
+      "status": "covered",
+      "reason": "Scoreboard::is_lost returns true iff at least 3 discontiguous SACKed ranges lie strictly above seq or strictly more than 2*SMSS bytes above seq are SACKed; loss_strict_two_mss_and_three_discontiguous_ranges and interval_pipe_matches_byte_reference_at_unaligned_and_wrapping_edges verify exact 2*SMSS vs 2*SMSS+1, 3 discontiguous vs 2 merged ranges, strictly-above boundary, and wrap.",
+      "target": "https://www.rfc-editor.org/rfc/rfc6675#section-4",
+      "evidence": [
+        "crates/stacks/ntcp/src/sack.rs::pub(crate) fn is_lost(",
+        "crates/stacks/ntcp/src/sack.rs::fn loss_strict_two_mss_and_three_discontiguous_ranges()"
+      ]
+    },
+    {
+      "id": "6675-4-context-4",
+      "section": "4",
+      "quote": "SetPipe ():",
+      "status": "context",
+      "reason": "Function heading introducing the SetPipe () specification."
+    },
+    {
+      "id": "6675-4-setpipe-must",
+      "section": "4",
+      "quote": "This routine traverses the sequence space from HighACK to HighData and MUST set the \"pipe\" variable to an estimate of the number of octets that are currently in transit between the TCP sender and the TCP receiver.",
+      "status": "covered",
+      "reason": "Scoreboard::pipe traverses unSACKed holes in [ack, high_data) (equivalent to (HighACK, HighData]) to compute the in-transit byte estimate; interval_pipe_matches_byte_reference_at_unaligned_and_wrapping_edges validates against an independent per-octet reference oracle across unaligned edges and sequence wrap.",
+      "target": "https://www.rfc-editor.org/rfc/rfc6675#section-4",
+      "evidence": [
+        "crates/stacks/ntcp/src/sack.rs::pub(crate) fn pipe(",
+        "crates/stacks/ntcp/src/sack.rs::fn interval_pipe_matches_byte_reference_at_unaligned_and_wrapping_edges()"
+      ]
+    },
+    {
+      "id": "6675-4-setpipe-init",
+      "section": "4",
+      "quote": "After initializing pipe to zero, the following steps are taken for each octet 'S1' in the sequence space between HighACK and HighData that has not been SACKed:",
+      "status": "covered",
+      "reason": "Scoreboard::pipe initializes pipe = 0 and iterates only over unSACKed holes between ack and high_data via self.holes(ack, high_data); verified byte-for-byte in interval_pipe_matches_byte_reference_at_unaligned_and_wrapping_edges.",
+      "target": "https://www.rfc-editor.org/rfc/rfc6675#section-4",
+      "evidence": [
+        "crates/stacks/ntcp/src/sack.rs::pub(crate) fn pipe(",
+        "crates/stacks/ntcp/src/sack.rs::fn interval_pipe_matches_byte_reference_at_unaligned_and_wrapping_edges()"
+      ]
+    },
+    {
+      "id": "6675-4-setpipe-a",
+      "section": "4",
+      "quote": "(a) If IsLost (S1) returns false: Pipe is incremented by 1 octet.",
+      "status": "covered",
+      "reason": "Scoreboard::pipe adds each unSACKed hole's length when !self.is_lost(left, mss) (constant across any maximal unSACKed hole); verified against per-octet reference in interval_pipe_matches_byte_reference_at_unaligned_and_wrapping_edges.",
+      "target": "https://www.rfc-editor.org/rfc/rfc6675#section-4",
+      "evidence": [
+        "crates/stacks/ntcp/src/sack.rs::pub(crate) fn pipe(",
+        "crates/stacks/ntcp/src/sack.rs::fn interval_pipe_matches_byte_reference_at_unaligned_and_wrapping_edges()"
+      ]
+    },
+    {
+      "id": "6675-4-context-5",
+      "section": "4",
+      "quote": "The effect of this condition is that pipe is incremented for packets that have not been SACKed and have not been determined to have been lost (i.e., those segments that are still assumed to be in the network).",
+      "status": "context",
+      "reason": "Explanatory gloss summarizing the effect of SetPipe condition (a)."
+    },
+    {
+      "id": "6675-4-setpipe-b",
+      "section": "4",
+      "quote": "(b) If S1 <= HighRxt: Pipe is incremented by 1 octet.",
+      "status": "covered",
+      "reason": "Scoreboard::pipe adds the unSACKed bytes strictly below exclusive high_rxt (equivalent to S1 <= inclusive HighRxt), including when high_rxt splits a hole; verified against per-octet reference in interval_pipe_matches_byte_reference_at_unaligned_and_wrapping_edges.",
+      "target": "https://www.rfc-editor.org/rfc/rfc6675#section-4",
+      "evidence": [
+        "crates/stacks/ntcp/src/sack.rs::pub(crate) fn pipe(",
+        "crates/stacks/ntcp/src/sack.rs::fn interval_pipe_matches_byte_reference_at_unaligned_and_wrapping_edges()"
+      ]
+    },
+    {
+      "id": "6675-4-context-6",
+      "section": "4",
+      "quote": "The effect of this condition is that pipe is incremented for the retransmission of the octet.",
+      "status": "context",
+      "reason": "Explanatory gloss summarizing the effect of SetPipe condition (b)."
+    },
+    {
+      "id": "6675-4-setpipe-double-count",
+      "section": "4",
+      "quote": "Note that octets retransmitted without being considered lost are counted twice by the above mechanism.",
+      "status": "covered",
+      "reason": "Scoreboard::pipe evaluates conditions (a) and (b) additively, so unSACKed non-lost bytes below high_rxt contribute twice; pipe_counts_unsacked_only_and_splits_retransmission_at_loss_boundary asserts exact pipe values 348/199/498 including double-counted non-lost retransmitted octets.",
+      "target": "https://www.rfc-editor.org/rfc/rfc6675#section-4",
+      "evidence": [
+        "crates/stacks/ntcp/src/sack.rs::pub(crate) fn pipe(",
+        "crates/stacks/ntcp/src/sack.rs::fn pipe_counts_unsacked_only_and_splits_retransmission_at_loss_boundary()"
+      ]
+    },
+    {
+      "id": "6675-4-context-7",
+      "section": "4",
+      "quote": "NextSeg (): This routine uses the scoreboard data structure maintained by the Update() function to determine what to transmit based on the SACK information that has arrived from the data receiver (and hence been marked in the scoreboard).",
+      "status": "context",
+      "reason": "Function heading and descriptive sentence introducing NextSeg () ahead of its normative rule list."
+    },
+    {
+      "id": "6675-4-nextseg-must",
+      "section": "4",
+      "quote": "NextSeg () MUST return the sequence number range of the next segment that is to be transmitted, per the following rules:",
+      "status": "covered",
+      "reason": "Negotiated SACK (rack=false, prr=false): Connection::transmit_selected_in evaluates NextSeg rules (1)-(5) in strict priority order using scoreboard queries (next_seg_hole / tail_hole) and new-data eligibility; verified across sack_multiloss_selective_recovery_and_transactional_entry, sack_nextseg_new_data_precedes_speculative_holes_and_bounds_pipe, and sack_nextseg_speculative_then_single_transactional_tail_rescue.",
+      "target": "https://www.rfc-editor.org/rfc/rfc6675#section-4",
+      "evidence": [
+        "crates/stacks/ntcp/src/connection.rs::let lost = self.next_seg_hole(recovery.high_rxt, self.mss as u32, true);",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn sack_multiloss_selective_recovery_and_transactional_entry()"
+      ]
+    },
+    {
+      "id": "6675-4-nextseg-rule1",
+      "section": "4",
+      "quote": "(1) If there exists a smallest unSACKed sequence number 'S2' that meets the following three criteria for determining loss, the sequence range of one segment of up to SMSS octets starting with S2 MUST be returned.",
+      "status": "covered",
+      "reason": "Negotiated SACK (rack=false, prr=false): Connection::transmit_selected_in queries next_seg_hole(recovery.high_rxt, self.mss as u32, true) -> Scoreboard::lowest_hole for the lowest unSACKed lost hole of up to SMSS bytes before new/speculative/rescue candidates; verified in sack_multiloss_selective_recovery_and_transactional_entry and sack_nextseg_piggyback_budget_does_not_change_loss_threshold.",
+      "target": "https://www.rfc-editor.org/rfc/rfc6675#section-4",
+      "evidence": [
+        "crates/stacks/ntcp/src/connection.rs::pub(crate) fn transmit_selected_in(",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn sack_multiloss_selective_recovery_and_transactional_entry()"
+      ]
+    },
+    {
+      "id": "6675-4-nextseg-1a",
+      "section": "4",
+      "quote": "(1.a) S2 is greater than HighRxt.",
+      "status": "covered",
+      "reason": "Scoreboard::lowest_hole clamps each hole start to max(left, after) with exclusive high_rxt (selecting only S2 > inclusive HighRxt); verified in pipe_counts_unsacked_only_and_splits_retransmission_at_loss_boundary (partial-hole start at 23 and exclusion at 100) and sack_multiloss_selective_recovery_and_transactional_entry.",
+      "target": "https://www.rfc-editor.org/rfc/rfc6675#section-4",
+      "evidence": [
+        "crates/stacks/ntcp/src/sack.rs::pub(crate) fn lowest_hole(",
+        "crates/stacks/ntcp/src/sack.rs::fn pipe_counts_unsacked_only_and_splits_retransmission_at_loss_boundary()"
+      ]
+    },
+    {
+      "id": "6675-4-nextseg-1b",
+      "section": "4",
+      "quote": "(1.b) S2 is less than the highest octet covered by any received SACK.",
+      "status": "covered",
+      "reason": "Scoreboard::lowest_hole caps each hole end at self.ranges[self.len - 1].1 (strictly excluding unSACKed octets at/above the highest SACKed octet); verified in pipe_counts_unsacked_only_and_splits_retransmission_at_loss_boundary (lowest_hole at 501 returns None) and sack_multiloss_selective_recovery_and_transactional_entry.",
+      "target": "https://www.rfc-editor.org/rfc/rfc6675#section-4",
+      "evidence": [
+        "crates/stacks/ntcp/src/sack.rs::pub(crate) fn lowest_hole(",
+        "crates/stacks/ntcp/src/sack.rs::fn pipe_counts_unsacked_only_and_splits_retransmission_at_loss_boundary()"
+      ]
+    },
+    {
+      "id": "6675-4-nextseg-1c",
+      "section": "4",
+      "quote": "(1.c) IsLost (S2) returns true.",
+      "status": "covered",
+      "reason": "Scoreboard::lowest_hole with lost_only=true enforces self.is_lost(left, mss) using SMSS independent of piggybacked option clipping; verified in pipe_counts_unsacked_only_and_splits_retransmission_at_loss_boundary and sack_nextseg_piggyback_budget_does_not_change_loss_threshold (240/256 vs 257 SACKed bytes at SMSS 128).",
+      "target": "https://www.rfc-editor.org/rfc/rfc6675#section-4",
+      "evidence": [
+        "crates/stacks/ntcp/src/sack.rs::pub(crate) fn lowest_hole(",
+        "crates/stacks/ntcp/src/sack.rs::fn pipe_counts_unsacked_only_and_splits_retransmission_at_loss_boundary()"
+      ]
+    },
+    {
+      "id": "6675-4-nextseg-rule2",
+      "section": "4",
+      "quote": "(2) If no sequence number 'S2' per rule (1) exists but there exists available unsent data and the receiver's advertised window allows, the sequence range of one segment of up to SMSS octets of previously unsent data starting with sequence number HighData+1 MUST be returned.",
+      "status": "covered",
+      "reason": "Negotiated SACK (rack=false, prr=false): When Rule (1) returns None and unsent data is available within peer rwnd (new_allowed), Connection::transmit_selected_in leaves sack_segment=None so the fresh-data path transmits up to SMSS starting at snd_nxt (HighData+1) ahead of Rules (3) and (4); verified by sack_nextseg_new_data_precedes_speculative_holes_and_bounds_pipe and sack_nextseg_piggyback_budget_does_not_change_loss_threshold.",
+      "target": "https://www.rfc-editor.org/rfc/rfc6675#section-4",
+      "evidence": [
+        "crates/stacks/ntcp/src/connection.rs::pub(crate) fn transmit_selected_in(",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn sack_nextseg_new_data_precedes_speculative_holes_and_bounds_pipe()"
+      ]
+    },
+    {
+      "id": "6675-4-nextseg-rule3",
+      "section": "4",
+      "quote": "(3) If the conditions for rules (1) and (2) fail, but there exists an unSACKed sequence number 'S3' that meets the criteria for detecting loss given in steps (1.a) and (1.b) above (specifically excluding step (1.c)), then one segment of up to SMSS octets starting with S3 SHOULD be returned.",
+      "status": "covered",
+      "reason": "Negotiated SACK (rack=false, prr=false): When Rule (1) and Rule (2) fail (!new_allowed), Connection::transmit_selected_in queries next_seg_hole(recovery.high_rxt, repair_packet_mss as u32, false) enforcing (1.a) and (1.b) without (1.c); sack_nextseg_speculative_then_single_transactional_tail_rescue verifies speculative hole [768, 896) is selected before Rule (4) tail rescue and advances high_rxt.",
+      "target": "https://www.rfc-editor.org/rfc/rfc6675#section-4",
+      "evidence": [
+        "crates/stacks/ntcp/src/connection.rs::pub(crate) fn transmit_selected_in(",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn sack_nextseg_speculative_then_single_transactional_tail_rescue()"
+      ]
+    },
+    {
+      "id": "6675-4-nextseg-rule4-opportunity",
+      "section": "4",
+      "quote": "(4) If the conditions for (1), (2), and (3) fail, but there exists outstanding unSACKed data, we provide the opportunity for a single \"rescue\" retransmission per entry into loss recovery.",
+      "status": "covered",
+      "reason": "Negotiated SACK (rack=false, prr=false): Rule (4) tail rescue runs strictly in the else branch after Rules (1), (2), and (3) fail, requires outstanding unSACKed data via Scoreboard::tail_hole(snd_una, data_high, ...), and allows at most a single rescue per loss recovery entry by setting rescue_rxt = Some(recovery_point) on commit; sack_nextseg_speculative_then_single_transactional_tail_rescue verifies Rule (3) runs first when available, Rule (4) fires once when outstanding unSACKed data remains, and a second rescue is denied.",
+      "target": "https://www.rfc-editor.org/rfc/rfc6675#section-4",
+      "evidence": [
+        "crates/stacks/ntcp/src/connection.rs::.tail_hole(self.snd_una, self.data_high(), repair_packet_mss as u32)",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn sack_nextseg_speculative_then_single_transactional_tail_rescue()"
+      ]
+    },
+    {
+      "id": "6675-4-nextseg-rule4-cond",
+      "section": "4",
+      "quote": "If HighACK is greater than RescueRxt (or RescueRxt is undefined), then one segment of up to SMSS octets that MUST include the highest outstanding unSACKed sequence number SHOULD be returned, and RescueRxt set to RecoveryPoint.",
+      "status": "covered",
+      "reason": "Negotiated SACK (rack=false, prr=false): Connection::transmit_selected_in checks recovery.rescue_rxt.is_none_or(|end| self.snd_una.after(end)) (strict HighACK > RescueRxt or undefined), returns a tail_hole segment up to SMSS that includes the highest outstanding unSACKed octet (filtered so rwnd cannot clip the right edge), and commits rescue_rxt = Some(recovery_point); verified in sack_nextseg_speculative_then_single_transactional_tail_rescue and sack_option_budgets_small_mss_rescue_post_rto_and_dsack.",
+      "target": "https://www.rfc-editor.org/rfc/rfc6675#section-4",
+      "evidence": [
+        "crates/stacks/ntcp/src/connection.rs::pub(crate) fn transmit_selected_in(",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn sack_nextseg_speculative_then_single_transactional_tail_rescue()"
+      ]
+    },
+    {
+      "id": "6675-4-nextseg-rule4-no-highrxt",
+      "section": "4",
+      "quote": "HighRxt MUST NOT be updated.",
+      "status": "covered",
+      "reason": "Negotiated SACK (rack=false, prr=false): commit_output guards recovery.high_rxt = end behind if !rescue so Rule (4) rescue never updates high_rxt; sack_nextseg_speculative_then_single_transactional_tail_rescue explicitly asserts high_rxt == old.high_rxt after tail rescue.",
+      "target": "https://www.rfc-editor.org/rfc/rfc6675#section-4",
+      "evidence": [
+        "crates/stacks/ntcp/src/connection.rs::pub(crate) fn transmit_selected_in(",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn sack_nextseg_speculative_then_single_transactional_tail_rescue()"
+      ]
+    },
+    {
+      "id": "6675-4-context-8",
+      "section": "4",
+      "quote": "Note that rules (3) and (4) are a sort of retransmission \"last resort\". They allow for retransmission of sequence numbers even when the sender has less certainty a segment has been lost than as with rule (1). Retransmitting segments via rule (3) and (4) will help sustain the TCP's ACK clock and therefore can potentially help avoid retransmission timeouts. However, in sending these segments, the sender has two copies of the same data considered to be in the network (and also in the pipe estimate, in the case of (3)). When an ACK or SACK arrives covering this retransmitted segment, the sender cannot be sure exactly how much data left the network (one of the two transmissions of the packet or both transmissions of the packet). Therefore, the sender may underestimate pipe by considering both segments to have left the network when it is possible that only one of the two has.",
+      "status": "context",
+      "reason": "Explanatory rationale describing why rules (3) and (4) are last-resort ACK-clock preservation mechanisms and discussing pipe underestimation when duplicate copies exist in flight."
+    },
+    {
+      "id": "6675-4-nextseg-rule5",
+      "section": "4",
+      "quote": "(5) If the conditions for each of (1), (2), (3), and (4) are not met, then NextSeg () MUST indicate failure, and no segment is returned.",
+      "status": "covered",
+      "reason": "Negotiated SACK (rack=false, prr=false): When Rules (1)-(4) all fail, sack_segment remains None and usable is 0, so transmit returns Ok(None); verified by no_tx assertions in sack_multiloss_selective_recovery_and_transactional_entry and sack_nextseg_speculative_then_single_transactional_tail_rescue.",
+      "target": "https://www.rfc-editor.org/rfc/rfc6675#section-4",
+      "evidence": [
+        "crates/stacks/ntcp/src/connection.rs::pub(crate) fn transmit_selected_in(",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn sack_multiloss_selective_recovery_and_transactional_entry()"
+      ]
+    },
+    {
+      "id": "6675-4-context-9",
+      "section": "4",
+      "quote": "Note: The SACK-based loss recovery algorithm outlined in this document requires more computational resources than previous TCP loss recovery strategies. However, we believe the scoreboard data structure can be implemented in a reasonably efficient manner (both in terms of computation complexity and memory usage) in most TCP implementations.",
+      "status": "context",
+      "reason": "Informational remark on scoreboard computational and memory trade-offs; no operative requirement."
+    },
+    {
+      "id": "6675-5-update-on-ack",
+      "section": "5",
+      "quote": "Upon the receipt of any ACK containing SACK information, the scoreboard MUST be updated via the Update () routine.",
+      "status": "covered",
+      "reason": "Negotiated SACK (rack=false, prr=false): process_recovery_ack invokes Scoreboard::update_with_packet_ack on every validated incoming ACK when sack_allowed, recording valid in-flight SACK blocks while ignoring future/out-of-bounds/reversed/DSACK-only blocks; verified in sack_invalid_future_out_of_bounds_ack_and_dsack_are_not_delivery.",
+      "target": "https://www.rfc-editor.org/rfc/rfc6675#section-5",
+      "evidence": [
+        "crates/stacks/ntcp/src/connection.rs::pub(crate) fn input_with_traffic_class_in(",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn sack_invalid_future_out_of_bounds_ack_and_dsack_are_not_delivery()"
+      ]
+    },
+    {
+      "id": "6675-5-reset-dupacks",
+      "section": "5",
+      "quote": "If the incoming ACK is a cumulative acknowledgment, the TCP MUST reset DupAcks to zero.",
+      "status": "covered",
+      "reason": "Negotiated SACK (rack=false, prr=false): Connection::accept_ack resets self.duplicate_acks = 0 on every advancing cumulative ACK before Section 2 SACK duplicate-ACK counting runs; sack_advancing_ack_resets_count_before_new_evidence_and_partial_cwnd asserts duplicate_acks == 1 after an advancing ACK carrying new SACK data.",
+      "target": "https://www.rfc-editor.org/rfc/rfc6675#section-5",
+      "evidence": [
+        "crates/stacks/ntcp/src/connection.rs::fn accept_ack(",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn sack_advancing_ack_resets_count_before_new_evidence_and_partial_cwnd()"
+      ]
+    },
+    {
+      "id": "6675-5-dupack-steps",
+      "section": "5",
+      "quote": "If the incoming ACK is a duplicate acknowledgment per the definition in Section 2 (regardless of its status as a cumulative acknowledgment), and the TCP is not currently in loss recovery, the TCP MUST increase DupAcks by one and take the following steps:",
+      "status": "covered",
+      "reason": "Negotiated SACK (rack=false, prr=false): Outside loss recovery, process_recovery_ack increments duplicate_acks on any ACK with fresh SACK evidence (regardless of cumulative advance, duplex payload, or window update) and dispatches Steps (1)-(4); verified by sack_limited_transmit_requires_new_evidence_including_duplex_ack and sack_advancing_ack_resets_count_before_new_evidence_and_partial_cwnd.",
+      "target": "https://www.rfc-editor.org/rfc/rfc6675#section-5",
+      "evidence": [
+        "crates/stacks/ntcp/src/connection.rs::pub(crate) fn input_with_traffic_class_in(",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn sack_limited_transmit_requires_new_evidence_including_duplex_ack()"
+      ]
+    },
+    {
+      "id": "6675-5-step-1",
+      "section": "5",
+      "quote": "(1) If DupAcks >= DupThresh, go to step (4).",
+      "status": "covered",
+      "reason": "Negotiated SACK (rack=false, prr=false): should_trigger_post_undo_sack_recovery triggers start_sack_recovery() when sack_evidence && duplicate_acks >= 3; sack_limited_transmit_requires_new_evidence_including_duplex_ack verifies non-entry on 1-2 fresh SACK ACKs and repeated blocks and entry on the 3rd, while sack_entry_retransmits_sacked_head_transactionally isolates DupAcks == 3 entry when IsLost is false (three 8-byte SACKs < 2*SMSS).",
+      "target": "https://www.rfc-editor.org/rfc/rfc6675#section-5",
+      "evidence": [
+        "crates/stacks/ntcp/src/connection.rs::pub(crate) fn input_with_traffic_class_in(",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn sack_limited_transmit_requires_new_evidence_including_duplex_ack()"
+      ]
+    },
+    {
+      "id": "6675-5-context-1",
+      "section": "5",
+      "quote": "Note: This check covers the case when a TCP receives SACK information for multiple segments smaller than SMSS, which can potentially prevent IsLost() (next step) from declaring a segment as lost.",
+      "status": "context",
+      "reason": "Explanatory note motivating Step (1) for small (< SMSS) SACKed segments."
+    },
+    {
+      "id": "6675-5-step-2",
+      "section": "5",
+      "quote": "(2) If DupAcks < DupThresh but IsLost (HighACK + 1) returns true -- indicating at least three segments have arrived above the current cumulative acknowledgment point, which is taken to indicate loss -- go to step (4).",
+      "status": "covered",
+      "reason": "Negotiated SACK (rack=false, prr=false): should_trigger_post_undo_sack_recovery triggers start_sack_recovery() when sack_evidence && scoreboard.is_lost(snd_una, mss) even when duplicate_acks < 3; sack_discontiguous_evidence_and_unaligned_retransmit enters recovery on a single ACK carrying 3 discontiguous 1-byte SACK blocks.",
+      "target": "https://www.rfc-editor.org/rfc/rfc6675#section-5",
+      "evidence": [
+        "crates/stacks/ntcp/src/connection.rs::pub(crate) fn input_with_traffic_class_in(",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn sack_discontiguous_evidence_and_unaligned_retransmit()"
+      ]
+    },
+    {
+      "id": "6675-5-step-3",
+      "section": "5",
+      "quote": "(3) The TCP MAY transmit previously unsent data segments as per Limited Transmit [RFC5681], except that the number of octets which may be sent is governed by pipe and cwnd as follows:",
+      "status": "covered",
+      "reason": "Negotiated SACK (rack=false, prr=false): When DupAcks <= 2 and Step (4) is not triggered, process_recovery_ack sets limited_pending = !ece && duplicate_acks <= 2 && sack_guard.is_none() and output admission is governed by pipe and cwnd per (3.1)-(3.4); verified by sack_limited_transmit_requires_new_evidence_including_duplex_ack and sack_limited_transmit_repeats_setpipe_on_same_ack.",
+      "target": "https://www.rfc-editor.org/rfc/rfc6675#section-5",
+      "evidence": [
+        "crates/stacks/ntcp/src/connection.rs::pub(crate) fn transmit_selected_in(",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn sack_limited_transmit_requires_new_evidence_including_duplex_ack()"
+      ]
+    },
+    {
+      "id": "6675-5-step-3.1",
+      "section": "5",
+      "quote": "(3.1) Set HighRxt to HighACK.",
+      "status": "covered",
+      "reason": "Negotiated SACK (rack=false, prr=false): Limited-transmit output passes self.snd_una (exclusive HighACK) as high_rxt to self.recovery_pipe(self.snd_una); verified in sack_limited_transmit_requires_new_evidence_including_duplex_ack and sack_limited_transmit_repeats_setpipe_on_same_ack.",
+      "target": "https://www.rfc-editor.org/rfc/rfc6675#section-5",
+      "evidence": [
+        "crates/stacks/ntcp/src/connection.rs::pub(crate) fn transmit_selected_in(",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn sack_limited_transmit_requires_new_evidence_including_duplex_ack()"
+      ]
+    },
+    {
+      "id": "6675-5-step-3.2",
+      "section": "5",
+      "quote": "(3.2) Run SetPipe ().",
+      "status": "covered",
+      "reason": "Negotiated SACK (rack=false, prr=false): Limited-transmit admission and post-commit continuation recompute self.recovery_pipe(self.snd_una) -> Scoreboard::pipe; verified in sack_limited_transmit_requires_new_evidence_including_duplex_ack and sack_limited_transmit_repeats_setpipe_on_same_ack.",
+      "target": "https://www.rfc-editor.org/rfc/rfc6675#section-5",
+      "evidence": [
+        "crates/stacks/ntcp/src/connection.rs::pub(crate) fn transmit_selected_in(",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn sack_limited_transmit_requires_new_evidence_including_duplex_ack()"
+      ]
+    },
+    {
+      "id": "6675-5-step-3.3",
+      "section": "5",
+      "quote": "(3.3) If (cwnd - pipe) >= 1 SMSS, there exists previously unsent data, and the receiver's advertised window allows, transmit up to 1 SMSS of data starting with the octet HighData+1 and update HighData to reflect this transmission, then return to (3.2).",
+      "status": "covered",
+      "reason": "Negotiated SACK (rack=false, prr=false): While limited_pending is set and cwnd - recovery_pipe(snd_una) >= SMSS with unsent data and rwnd headroom, transmit_selected_in sends up to 1 SMSS at snd_nxt, updates snd_nxt, and keeps limited_pending true for the next poll until SetPipe exhausts credit/window/queue; sack_limited_transmit_repeats_setpipe_on_same_ack verifies sending 2 packets on a single ACK, option clipping, rwnd/queue caps, and failed-output rollback.",
+      "target": "https://www.rfc-editor.org/rfc/rfc6675#section-5",
+      "evidence": [
+        "crates/stacks/ntcp/src/connection.rs::pub(crate) fn transmit_selected_in(",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn sack_limited_transmit_repeats_setpipe_on_same_ack()"
+      ]
+    },
+    {
+      "id": "6675-5-step-3.4",
+      "section": "5",
+      "quote": "(3.4) Terminate processing of this ACK.",
+      "status": "covered",
+      "reason": "Negotiated SACK (rack=false, prr=false): After setting limited_pending (without entering Step (4)), ACK processing completes and repeated SACK blocks earn no extra transmission credit; verified in sack_limited_transmit_requires_new_evidence_including_duplex_ack.",
+      "target": "https://www.rfc-editor.org/rfc/rfc6675#section-5",
+      "evidence": [
+        "crates/stacks/ntcp/src/connection.rs::pub(crate) fn input_with_traffic_class_in(",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn sack_limited_transmit_requires_new_evidence_including_duplex_ack()"
+      ]
+    },
+    {
+      "id": "6675-5-context-2",
+      "section": "5",
+      "quote": "(4) Invoke fast retransmit and enter loss recovery as follows:",
+      "status": "context",
+      "reason": "Lead-in heading introducing fast retransmit and loss-recovery entry substeps (4.1)-(4.5), each individually audited below."
+    },
+    {
+      "id": "6675-5-step-4.1",
+      "section": "5",
+      "quote": "(4.1) RecoveryPoint = HighData When the TCP sender receives a cumulative ACK for this data octet, the loss recovery phase is terminated.",
+      "status": "covered",
+      "reason": "Negotiated SACK (rack=false, prr=false): start_sack_recovery records recovery_point = self.data_high() (exclusive HighData + 1) and process_recovery_ack terminates sack_recovery when snd_una.at_or_after(recovery_point); sack_multiloss_selective_recovery_and_transactional_entry verifies fixed boundary and termination on cumulative ACK at point.",
+      "target": "https://www.rfc-editor.org/rfc/rfc6675#section-5",
+      "evidence": [
+        "crates/stacks/ntcp/src/connection.rs::fn start_sack_recovery(",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn sack_multiloss_selective_recovery_and_transactional_entry()"
+      ]
+    },
+    {
+      "id": "6675-5-step-4.2",
+      "section": "5",
+      "quote": "(4.2) ssthresh = cwnd = (FlightSize / 2) The congestion window (cwnd) and slow start threshold (ssthresh) are reduced to half of FlightSize per [RFC5681]. Additionally, note that [RFC5681] requires that any segments sent as part of the Limited Transmit mechanism not be counted in FlightSize for the purpose of the above equation.",
+      "status": "covered",
+      "reason": "Negotiated SACK (rack=false, prr=false): start_sack_recovery passes self.data_flight().saturating_sub(self.limited_sent) to Congestion::on_sack_recovery_with_probe, setting ssthresh = cwnd = max(eligible_flight / 2, 2*SMSS) under Reno; sack_advancing_ack_keeps_unacked_limited_bytes_out_of_reduction asserts Limited Transmit exclusion even after partial advancing ACK (704 - 256 -> 256 instead of 352), alongside sack_entry_partial_and_full_ack (8000 -> 4000).",
+      "target": "https://www.rfc-editor.org/rfc/rfc6675#section-5",
+      "evidence": [
+        "crates/stacks/ntcp/src/connection.rs::fn start_sack_recovery(",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn sack_advancing_ack_keeps_unacked_limited_bytes_out_of_reduction()"
+      ]
+    },
+    {
+      "id": "6675-5-step-4.3",
+      "section": "5",
+      "quote": "(4.3) Retransmit the first data segment presumed dropped -- the segment starting with sequence number HighACK + 1. To prevent repeated retransmission of the same data or a premature rescue retransmission, set both HighRxt and RescueRxt to the highest sequence number in the retransmitted segment.",
+      "status": "covered",
+      "reason": "Negotiated SACK (rack=false, prr=false): entry_pending unconditionally retransmits up to repair_packet_mss starting at snd_una (HighACK + 1) even if advisory SACK covers the head, and on successful commit sets both high_rxt and rescue_rxt to the exclusive end of the retransmitted segment; verified in sack_multiloss_selective_recovery_and_transactional_entry and sack_entry_retransmits_sacked_head_transactionally.",
+      "target": "https://www.rfc-editor.org/rfc/rfc6675#section-5",
+      "evidence": [
+        "crates/stacks/ntcp/src/connection.rs::pub(crate) fn transmit_selected_in(",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn sack_multiloss_selective_recovery_and_transactional_entry()"
+      ]
+    },
+    {
+      "id": "6675-5-step-4.4",
+      "section": "5",
+      "quote": "(4.4) Run SetPipe () Set a \"pipe\" variable to the number of outstanding octets currently \"in the pipe\"; this is the data which has been sent by the TCP sender but for which no cumulative or selective acknowledgment has been received and the data has not been determined to have been dropped in the network. It is assumed that the data is still traversing the network path.",
+      "status": "covered",
+      "reason": "Negotiated SACK (rack=false, prr=false): start_sack_recovery initializes recovery.pipe via recovery_pipe(snd_una) and commit_output recomputes recovery.pipe = self.recovery_pipe(recovery.high_rxt) when the entry retransmission commits; verified in sack_multiloss_selective_recovery_and_transactional_entry and sack_entry_retransmits_sacked_head_transactionally.",
+      "target": "https://www.rfc-editor.org/rfc/rfc6675#section-5",
+      "evidence": [
+        "crates/stacks/ntcp/src/connection.rs::fn start_sack_recovery(",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn sack_multiloss_selective_recovery_and_transactional_entry()"
+      ]
+    },
+    {
+      "id": "6675-5-step-4.5",
+      "section": "5",
+      "quote": "(4.5) In order to take advantage of potential additional available cwnd, proceed to step (C) below.",
+      "status": "covered",
+      "reason": "Negotiated SACK (rack=false, prr=false): Once entry_pending clears upon Step (4.3) commit, subsequent output polls on the same entry ACK immediately enter Step (C) while cwnd - pipe >= SMSS; sack_nextseg_new_data_precedes_speculative_holes_and_bounds_pipe sends entry [0,128) plus Step (C) holes [256,384) and [384,512) from a single entry ACK until pipe == cwnd.",
+      "target": "https://www.rfc-editor.org/rfc/rfc6675#section-5",
+      "evidence": [
+        "crates/stacks/ntcp/src/connection.rs::pub(crate) fn transmit_selected_in(",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn sack_nextseg_new_data_precedes_speculative_holes_and_bounds_pipe()"
+      ]
+    },
+    {
+      "id": "6675-5-recovery-procedure",
+      "section": "5",
+      "quote": "Once a TCP is in the loss recovery phase, the following procedure MUST be used for each arriving ACK:",
+      "status": "covered",
+      "reason": "Negotiated SACK (rack=false, prr=false): While sack_recovery is active, process_recovery_ack runs Update(), checks Step (A) cumulative termination, otherwise runs Step (B) SetPipe(), and poll output executes Step (C); verified by sack_advancing_ack_resets_count_before_new_evidence_and_partial_cwnd.",
+      "target": "https://www.rfc-editor.org/rfc/rfc6675#section-5",
+      "evidence": [
+        "crates/stacks/ntcp/src/connection.rs::pub(crate) fn input_with_traffic_class_in(",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn sack_advancing_ack_resets_count_before_new_evidence_and_partial_cwnd()"
+      ]
+    },
+    {
+      "id": "6675-5-step-a-terminate",
+      "section": "5",
+      "quote": "(A) An incoming cumulative ACK for a sequence number greater than RecoveryPoint signals the end of loss recovery, and the loss recovery phase MUST be terminated.",
+      "status": "covered",
+      "reason": "Negotiated SACK (rack=false, prr=false): When snd_una.at_or_after(recovery.recovery_point) (wire SEG.ACK > inclusive RecoveryPoint), process_recovery_ack sets sack_recovery = None and Congestion::on_ack_with_ecn exits recovery; verified by sack_multiloss_selective_recovery_and_transactional_entry and sack_recovery_exit_retains_new_data_advice_for_later_recovery.",
+      "target": "https://www.rfc-editor.org/rfc/rfc6675#section-5",
+      "evidence": [
+        "crates/stacks/ntcp/src/connection.rs::pub(crate) fn input_with_traffic_class_in(",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn sack_multiloss_selective_recovery_and_transactional_entry()"
+      ]
+    },
+    {
+      "id": "6675-5-step-a-retain-scoreboard",
+      "section": "5",
+      "quote": "Any information contained in the scoreboard for sequence numbers greater than the new value of HighACK SHOULD NOT be cleared when leaving the loss recovery phase.",
+      "status": "covered",
+      "reason": "Negotiated SACK (rack=false, prr=false): Leaving loss recovery clears sack_recovery without clearing self.scoreboard, so Update() trims only <= new HighACK and preserves SACKed ranges above HighACK; sack_recovery_exit_retains_new_data_advice_for_later_recovery verifies retained new-data suffix, recomputed pipe, and immediate later IsLost recovery across wrap.",
+      "target": "https://www.rfc-editor.org/rfc/rfc6675#section-5",
+      "evidence": [
+        "crates/stacks/ntcp/src/connection.rs::pub(crate) fn input_with_traffic_class_in(",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn sack_recovery_exit_retains_new_data_advice_for_later_recovery()"
+      ]
+    },
+    {
+      "id": "6675-5-step-b",
+      "section": "5",
+      "quote": "(B) Upon receipt of an ACK that does not cover RecoveryPoint, the following actions MUST be taken:",
+      "status": "covered",
+      "reason": "Negotiated SACK (rack=false, prr=false): For any ACK not covering recovery_point, process_recovery_ack executes Update() and recomputes recovery.pipe via SetPipe() while keeping recovery active without cwnd growth; verified by sack_advancing_ack_resets_count_before_new_evidence_and_partial_cwnd.",
+      "target": "https://www.rfc-editor.org/rfc/rfc6675#section-5",
+      "evidence": [
+        "crates/stacks/ntcp/src/connection.rs::pub(crate) fn input_with_traffic_class_in(",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn sack_advancing_ack_resets_count_before_new_evidence_and_partial_cwnd()"
+      ]
+    },
+    {
+      "id": "6675-5-step-b1",
+      "section": "5",
+      "quote": "(B.1) Use Update () to record the new SACK information conveyed by the incoming ACK.",
+      "status": "covered",
+      "reason": "Negotiated SACK (rack=false, prr=false): process_recovery_ack calls scoreboard.update_with_packet_ack on every validated recovery ACK; verified by sack_advancing_ack_resets_count_before_new_evidence_and_partial_cwnd.",
+      "target": "https://www.rfc-editor.org/rfc/rfc6675#section-5",
+      "evidence": [
+        "crates/stacks/ntcp/src/connection.rs::pub(crate) fn input_with_traffic_class_in(",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn sack_advancing_ack_resets_count_before_new_evidence_and_partial_cwnd()"
+      ]
+    },
+    {
+      "id": "6675-5-step-b2",
+      "section": "5",
+      "quote": "(B.2) Use SetPipe () to re-calculate the number of octets still in the network.",
+      "status": "covered",
+      "reason": "Negotiated SACK (rack=false, prr=false): process_recovery_ack recomputes recovery.pipe = self.recovery_pipe(recovery.high_rxt) when snd_una < recovery.recovery_point; sack_nextseg_new_data_precedes_speculative_holes_and_bounds_pipe asserts pipe frees cwnd credit on partial ACK and admits one fresh 128-byte segment.",
+      "target": "https://www.rfc-editor.org/rfc/rfc6675#section-5",
+      "evidence": [
+        "crates/stacks/ntcp/src/connection.rs::pub(crate) fn input_with_traffic_class_in(",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn sack_nextseg_new_data_precedes_speculative_holes_and_bounds_pipe()"
+      ]
+    },
+    {
+      "id": "6675-5-step-c",
+      "section": "5",
+      "quote": "(C) If cwnd - pipe >= 1 SMSS, the sender SHOULD transmit one or more segments as follows:",
+      "status": "covered",
+      "reason": "Negotiated SACK (rack=false, prr=false): transmit_selected_in gates recovery output on self.recovery_credit(recovery) >= self.mss as u32 (cwnd - pipe >= SMSS) and transmits one segment per poll until credit falls below SMSS; verified in sack_nextseg_new_data_precedes_speculative_holes_and_bounds_pipe.",
+      "target": "https://www.rfc-editor.org/rfc/rfc6675#section-5",
+      "evidence": [
+        "crates/stacks/ntcp/src/connection.rs::pub(crate) fn transmit_selected_in(",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn sack_nextseg_new_data_precedes_speculative_holes_and_bounds_pipe()"
+      ]
+    },
+    {
+      "id": "6675-5-step-c1-query",
+      "section": "5",
+      "quote": "(C.1) The scoreboard MUST be queried via NextSeg () for the sequence number range of the next segment to transmit (if any), and the given segment sent.",
+      "status": "covered",
+      "reason": "Negotiated SACK (rack=false, prr=false): transmit_selected_in queries the scoreboard (next_seg_hole / tail_hole) per NextSeg rules and encodes the selected range; verified in sack_multiloss_selective_recovery_and_transactional_entry.",
+      "target": "https://www.rfc-editor.org/rfc/rfc6675#section-5",
+      "evidence": [
+        "crates/stacks/ntcp/src/connection.rs::pub(crate) fn transmit_selected_in(",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn sack_multiloss_selective_recovery_and_transactional_entry()"
+      ]
+    },
+    {
+      "id": "6675-5-step-c1-failure",
+      "section": "5",
+      "quote": "If NextSeg () returns failure (no data to send), return without sending anything (i.e., terminate steps C.1 -- C.5).",
+      "status": "covered",
+      "reason": "Negotiated SACK (rack=false, prr=false): When no NextSeg rule produces a candidate, transmit_selected_in returns Ok(None) without emitting a packet; verified by no_tx in sack_multiloss_selective_recovery_and_transactional_entry and sack_nextseg_speculative_then_single_transactional_tail_rescue.",
+      "target": "https://www.rfc-editor.org/rfc/rfc6675#section-5",
+      "evidence": [
+        "crates/stacks/ntcp/src/connection.rs::pub(crate) fn transmit_selected_in(",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn sack_multiloss_selective_recovery_and_transactional_entry()"
+      ]
+    },
+    {
+      "id": "6675-5-step-c2",
+      "section": "5",
+      "quote": "(C.2) If any of the data octets sent in (C.1) are below HighData, HighRxt MUST be set to the highest sequence number of the retransmitted segment unless NextSeg () rule (4) was invoked for this retransmission.",
+      "status": "covered",
+      "reason": "Negotiated SACK (rack=false, prr=false): commit_output updates recovery.high_rxt = seq + count on committed below-HighData retransmissions unless rescue == true (NextSeg Rule (4)); sack_nextseg_speculative_then_single_transactional_tail_rescue verifies high_rxt advances on Rule (3) and stays unchanged on Rule (4) and failed encodes.",
+      "target": "https://www.rfc-editor.org/rfc/rfc6675#section-5",
+      "evidence": [
+        "crates/stacks/ntcp/src/connection.rs::pub(crate) fn transmit_selected_in(",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn sack_nextseg_speculative_then_single_transactional_tail_rescue()"
+      ]
+    },
+    {
+      "id": "6675-5-step-c3",
+      "section": "5",
+      "quote": "(C.3) If any of the data octets sent in (C.1) are above HighData, HighData must be updated to reflect the transmission of previously unsent data.",
+      "status": "covered",
+      "reason": "Negotiated SACK (rack=false, prr=false): commit_output advances self.snd_nxt (exclusive HighData + 1) when new data is sent via Rule (2); sack_nextseg_new_data_precedes_speculative_holes_and_bounds_pipe asserts snd_nxt advances by 128 while recovery_point remains fixed.",
+      "target": "https://www.rfc-editor.org/rfc/rfc6675#section-5",
+      "evidence": [
+        "crates/stacks/ntcp/src/connection.rs::pub(crate) fn transmit_selected_in(",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn sack_nextseg_new_data_precedes_speculative_holes_and_bounds_pipe()"
+      ]
+    },
+    {
+      "id": "6675-5-step-c4",
+      "section": "5",
+      "quote": "(C.4) The estimate of the amount of data outstanding in the network must be updated by incrementing pipe by the number of octets transmitted in (C.1).",
+      "status": "covered",
+      "reason": "Negotiated SACK (rack=false, prr=false): commit_output updates recovery.pipe = recovery.pipe.saturating_add(count as u32) for every committed Step (C.1) segment; sack_nextseg_new_data_precedes_speculative_holes_and_bounds_pipe asserts pipe reaches cwnd and halts further output.",
+      "target": "https://www.rfc-editor.org/rfc/rfc6675#section-5",
+      "evidence": [
+        "crates/stacks/ntcp/src/connection.rs::pub(crate) fn transmit_selected_in(",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn sack_nextseg_new_data_precedes_speculative_holes_and_bounds_pipe()"
+      ]
+    },
+    {
+      "id": "6675-5-step-c5",
+      "section": "5",
+      "quote": "(C.5) If cwnd - pipe >= 1 SMSS, return to (C.1)",
+      "status": "covered",
+      "reason": "Negotiated SACK (rack=false, prr=false): Poll-driven transmit_selected_in continues emitting Step (C.1) segments across successive polls while cwnd - pipe >= SMSS and halts once cwnd - pipe < SMSS; verified in sack_nextseg_new_data_precedes_speculative_holes_and_bounds_pipe.",
+      "target": "https://www.rfc-editor.org/rfc/rfc6675#section-5",
+      "evidence": [
+        "crates/stacks/ntcp/src/connection.rs::pub(crate) fn transmit_selected_in(",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn sack_nextseg_new_data_precedes_speculative_holes_and_bounds_pipe()"
+      ]
+    },
+    {
+      "id": "6675-5-context-3",
+      "section": "5",
+      "quote": "Note that steps (A) and (C) can potentially send a burst of back-to-back segments into the network if the incoming cumulative acknowledgment is for more than SMSS octets of data, or if incoming SACK blocks indicate that more than SMSS octets of data have been lost in the second half of the window.",
+      "status": "context",
+      "reason": "Informational remark noting potential back-to-back segment bursts from steps (A) and (C); no operative requirement."
+    },
+    {
+      "id": "6675-5.1-context-1",
+      "section": "5.1",
+      "quote": "In order to avoid memory deadlocks, the TCP receiver is allowed to discard data that has already been selectively acknowledged.",
+      "status": "context",
+      "reason": "Background reminder of RFC 2018 receiver SACK-reneging permission motivating sender RTO handling (audited in RFC 2018)."
+    },
+    {
+      "id": "6675-5.1-rto-expunge-ignore",
+      "section": "5.1",
+      "quote": "As a result, [RFC2018] suggests that a TCP sender SHOULD expunge the SACK information gathered from a receiver upon a retransmission timeout (RTO) \"since the timeout might indicate that the data receiver has reneged.\" Additionally, a TCP sender MUST \"ignore prior SACK information in determining which data to retransmit.\" However, since the publication of [RFC2018], this has come to be viewed by some as too strong.",
+      "status": "covered",
+      "reason": "Negotiated SACK (rack=false, prr=false): Connection::timeout clears self.scoreboard and schedules retx_pending to retransmit from snd_una regardless of prior SACK advice (taking the conservative RFC 2018 path); sack_rto_discards_advice_retransmits_head_and_guards_epoch SACKs [una, pt) prior to RTO and verifies scoreboard reset and head retransmission.",
+      "target": "https://www.rfc-editor.org/rfc/rfc6675#section-5.1",
+      "evidence": [
+        "crates/stacks/ntcp/src/connection.rs::pub(crate) fn timeout(",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn sack_rto_discards_advice_retransmits_head_and_guards_epoch()"
+      ]
+    },
+    {
+      "id": "6675-5.1-context-2",
+      "section": "5.1",
+      "quote": "It has been suggested that, as long as robust tests for reneging are present, an implementation can retain and use SACK information across a timeout event [Errata1610]. While this document does not change the specification in [RFC2018], we note that implementers should consult any updates to [RFC2018] on this subject.",
+      "status": "context",
+      "reason": "Informational discussion of RFC 2018 Errata 1610 explicitly noting RFC 6675 does not change RFC 2018."
+    },
+    {
+      "id": "6675-5.1-post-rto-use-sack",
+      "section": "5.1",
+      "quote": "Further, a SACK TCP sender SHOULD utilize all SACK information made available during the loss recovery following an RTO.",
+      "status": "covered",
+      "reason": "Negotiated SACK (rack=false, prr=false): Post-RTO ACKs continue updating the scoreboard and post_rto_segment uses fresh SACK blocks to skip newly SACKed data and fill missing holes; verified in sack_after_rto_uses_fresh_holes_without_reentering_recovery and sack_option_budgets_small_mss_rescue_post_rto_and_dsack.",
+      "target": "https://www.rfc-editor.org/rfc/rfc6675#section-5.1",
+      "evidence": [
+        "crates/stacks/ntcp/src/connection.rs::pub(crate) fn input_with_traffic_class_in(",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn sack_after_rto_uses_fresh_holes_without_reentering_recovery()"
+      ]
+    },
+    {
+      "id": "6675-5.1-rto-recovery-point",
+      "section": "5.1",
+      "quote": "If an RTO occurs during loss recovery as specified in this document, RecoveryPoint MUST be set to HighData.",
+      "status": "covered",
+      "reason": "Negotiated SACK (rack=false, prr=false): Connection::timeout sets self.sack_guard = Some(self.data_high()) and Congestion::on_timeout sets self.recover = Some(self.snd_nxt), updating RecoveryPoint to the current HighData (including new data transmitted via NextSeg Rule (2) during loss recovery); sack_rto_during_recovery_updates_recovery_point_to_new_high_data sends new data above the initial RecoveryPoint before firing RTO and verifies reentry stays blocked past old RecoveryPoint until cumulative ACK covers the updated HighData.",
+      "target": "https://www.rfc-editor.org/rfc/rfc6675#section-5.1",
+      "evidence": [
+        "crates/stacks/ntcp/src/connection.rs::pub(crate) fn timeout(",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn sack_rto_during_recovery_updates_recovery_point_to_new_high_data()"
+      ]
+    },
+    {
+      "id": "6675-5.1-rto-preserve-terminate",
+      "section": "5.1",
+      "quote": "Further, the new value of RecoveryPoint MUST be preserved and the loss recovery algorithm outlined in this document MUST be terminated.",
+      "status": "covered",
+      "reason": "Negotiated SACK (rack=false, prr=false): Connection::timeout clears self.sack_recovery = None, calls congestion.cancel_sack_recovery(), and preserves self.sack_guard = Some(self.data_high()) across post-RTO ACKs; sack_rto_discards_advice_retransmits_head_and_guards_epoch asserts sack_recovery.is_none() and preserved sack_guard across post-RTO ACK.",
+      "target": "https://www.rfc-editor.org/rfc/rfc6675#section-5.1",
+      "evidence": [
+        "crates/stacks/ntcp/src/connection.rs::pub(crate) fn timeout(",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn sack_rto_discards_advice_retransmits_head_and_guards_epoch()"
+      ]
+    },
+    {
+      "id": "6675-5.1-rto-no-new-recovery",
+      "section": "5.1",
+      "quote": "In addition, a new recovery phase (as described in Section 5) MUST NOT be initiated until HighACK is greater than or equal to the new value of RecoveryPoint.",
+      "status": "covered",
+      "reason": "Negotiated SACK (rack=false, prr=false): start_sack_recovery rejects entry while self.sack_guard.is_some(), and accept_ack clears self.sack_guard only when ack.at_or_after(end) (HighACK >= RecoveryPoint); sack_rto_discards_advice_retransmits_head_and_guards_epoch asserts IsLost SACKs below pt do not initiate recovery and ACK at pt lifts sack_guard.",
+      "target": "https://www.rfc-editor.org/rfc/rfc6675#section-5.1",
+      "evidence": [
+        "crates/stacks/ntcp/src/connection.rs::pub(crate) fn timeout(",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn sack_rto_discards_advice_retransmits_head_and_guards_epoch()"
+      ]
+    },
+    {
+      "id": "6675-5.1-post-rto-update",
+      "section": "5.1",
+      "quote": "As described in Sections 4 and 5, Update () SHOULD continue to be used appropriately upon receipt of ACKs.",
+      "status": "covered",
+      "reason": "Negotiated SACK (rack=false, prr=false): process_recovery_ack continues calling Scoreboard::update_with_packet_ack on post-RTO ACKs after RTO clears prior SACK state; verified in sack_after_rto_uses_fresh_holes_without_reentering_recovery.",
+      "target": "https://www.rfc-editor.org/rfc/rfc6675#section-5.1",
+      "evidence": [
+        "crates/stacks/ntcp/src/connection.rs::pub(crate) fn input_with_traffic_class_in(",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn sack_after_rto_uses_fresh_holes_without_reentering_recovery()"
+      ]
+    },
+    {
+      "id": "6675-5.1-context-3",
+      "section": "5.1",
+      "quote": "This will allow the recovery period after an RTO to benefit from all available information provided by the receiver, even if SACK information was expunged due to the RTO. If there are segments missing from the receiver's buffer following processing of the retransmitted segment, the corresponding ACK will contain SACK information.",
+      "status": "context",
+      "reason": "Explanatory motivation for continuing Update () after RTO and description of peer receiver ACK behavior."
+    },
+    {
+      "id": "6675-5.1-post-rto-select",
+      "section": "5.1",
+      "quote": "In this case, a TCP sender SHOULD use this SACK information when determining what data should be sent in each segment following an RTO.",
+      "status": "covered",
+      "reason": "Negotiated SACK (rack=false, prr=false): post_rto_segment queries scoreboard.lowest_hole(high_rxt, data_high, repair_packet_mss, false) to retransmit missing unSACKed segments while skipping freshly SACKed intervals; sack_after_rto_uses_fresh_holes_without_reentering_recovery asserts skipping [384, pt) and sending [256, 384).",
+      "target": "https://www.rfc-editor.org/rfc/rfc6675#section-5.1",
+      "evidence": [
+        "crates/stacks/ntcp/src/connection.rs::pub(crate) fn input_with_traffic_class_in(",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn sack_after_rto_uses_fresh_holes_without_reentering_recovery()"
+      ]
+    },
+    {
+      "id": "6675-5.1-post-rto-not-nextseg",
+      "section": "5.1",
+      "quote": "The exact algorithm for this selection is not specified in this document (specifically NextSeg () is inappropriate during loss recovery after an RTO).",
+      "status": "covered",
+      "reason": "Negotiated SACK (rack=false, prr=false): Post-RTO output uses dedicated post_rto_segment / post_rto_pipe hole filling rather than fast-recovery NextSeg priorities or rescue retransmission, and remains guarded until cumulative ACK covers the RTO boundary; verified in sack_after_rto_uses_fresh_holes_without_reentering_recovery and sack_option_budgets_small_mss_rescue_post_rto_and_dsack.",
+      "target": "https://www.rfc-editor.org/rfc/rfc6675#section-5.1",
+      "evidence": [
+        "crates/stacks/ntcp/src/connection.rs::pub(crate) fn transmit_selected_in(",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn sack_after_rto_uses_fresh_holes_without_reentering_recovery()"
+      ]
+    },
+    {
+      "id": "6675-5.1-context-4",
+      "section": "5.1",
+      "quote": "A relatively straightforward approach to \"filling in\" the sequence space reported as missing should be a reasonable approach.",
+      "status": "context",
+      "reason": "Non-normative implementation suggestion for post-RTO missing-range selection."
+    },
+    {
+      "id": "6675-6-context-1",
+      "section": "6",
+      "quote": "The standard TCP RTO estimator is defined in [RFC6298]. Due to the fact that the SACK algorithm in this document can have an impact on the behavior of the estimator, implementers may wish to consider how the timer is managed. [RFC6298] calls for the RTO timer to be re-armed each time an ACK arrives that advances the cumulative ACK point. Because the algorithm presented in this document can keep the ACK clock going through a fairly significant loss event (comparatively longer than the algorithm described in [RFC5681]), on some networks the loss event could last longer than the RTO. In this case the RTO timer would expire prematurely and a segment that need not be retransmitted would be resent.",
+      "status": "context",
+      "reason": "Explanatory background explaining why long SACK recovery events can outlast standard RFC 6298 RTO timing."
+    },
+    {
+      "id": "6675-6-rto-timer-latitude",
+      "section": "6",
+      "quote": "Therefore, we give implementers the latitude to use the standard [RFC6298]-style RTO management or, optionally, a more careful variant that re-arms the RTO timer on each retransmission that is sent during recovery MAY be used.",
+      "status": "covered",
+      "reason": "Negotiated SACK (rack=false, prr=false): ntcp selects the optional more careful variant in commit_output, re-arming rto_deadline = now + rto on each committed recovery retransmission; sack_multiloss_selective_recovery_and_transactional_entry asserts exact send_time + rto after both retransmissions, failed-output stability, and non-advancing SACK non-restart (with expiry verified in sack_rto_discards_advice_retransmits_head_and_guards_epoch).",
+      "target": "https://www.rfc-editor.org/rfc/rfc6675#section-6",
+      "evidence": [
+        "crates/stacks/ntcp/src/connection.rs::pub(crate) fn transmit_selected_in(",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn sack_multiloss_selective_recovery_and_transactional_entry()"
+      ]
+    },
+    {
+      "id": "6675-6-context-2",
+      "section": "6",
+      "quote": "This provides a more conservative timer than specified in [RFC6298], and so may not always be an attractive alternative. However, in some cases it may prevent needless retransmissions, go-back-N transmission, and further reduction of the congestion window.",
+      "status": "context",
+      "reason": "Trade-off commentary on the optional recovery re-arming variant."
+    },
+    {
+      "id": "6675-7-context-1",
+      "section": "7",
+      "quote": "The algorithm specified in this document is analyzed in [FF96], which shows that the above algorithm is effective in reducing transfer time over standard TCP Reno [RFC5681] when multiple segments are dropped from a window of data (especially as the number of drops increases). [AHKO97] shows that the algorithm defined in this document can greatly improve throughput in connections traversing satellite channels.",
+      "status": "context",
+      "reason": "Informational research literature summary citing [FF96] and [AHKO97]; no operative requirements."
+    },
+    {
+      "id": "6675-8-context-1",
+      "section": "8",
+      "quote": "The algorithm presented in this paper shares security considerations with [RFC5681]. A key difference is that an algorithm based on SACKs is more robust against attackers forging duplicate ACKs to force the TCP sender to reduce cwnd. With SACKs, TCP senders have an additional check on whether or not a particular ACK is legitimate. While not fool-proof, SACK does provide some amount of protection in this area.",
+      "status": "context",
+      "reason": "Security discussion comparing SACK duplicate-ACK robustness against forged ACKs relative to RFC 5681; operative SACK-evidence gating is audited in Sections 2 and 5."
+    },
+    {
+      "id": "6675-8-context-2",
+      "section": "8",
+      "quote": "Similarly, [CPNI309] sketches a variant of a blind attack [RFC5961] whereby an attacker can spoof out-of-window data to a TCP endpoint, causing it to respond to the legitimate peer with a duplicate cumulative ACK, per [RFC793]. Adding a SACK-based requirement to trigger loss recovery effectively mitigates this attack, as the duplicate ACKs caused by out-of-window segments will not contain SACK information indicating reception of previously un-SACKED in-window data.",
+      "status": "context",
+      "reason": "Security discussion explaining how the Section 2/5 SACK-evidence requirement mitigates blind out-of-window duplicate-ACK spoofing ([CPNI309]/[RFC5961]); no new operative rule beyond Sections 2 and 5."
+    },
+    {
+      "id": "6675-9-context-1",
+      "section": "9",
+      "quote": "The state variable \"DupAcks\" has been added to the list of variables maintained by this algorithm, and its usage specified.",
+      "status": "context",
+      "reason": "RFC 3517 changelog item summarizing the addition of DupAcks (audited in Sections 2 and 5)."
+    },
+    {
+      "id": "6675-9-context-2",
+      "section": "9",
+      "quote": "The function IsLost () has been modified to require that more than (DupThresh - 1) * SMSS octets have been SACKed above a given sequence number as indication that it is lost, which is changed from the minimum requirement of (DupThresh * SMSS) described in [RFC3517]. This retains the requirement that at least three segments following the sequence number in question have been SACKed, while improving detection in the event that the sender has outstanding segments which are smaller than SMSS.",
+      "status": "context",
+      "reason": "RFC 3517 changelog item summarizing the IsLost () byte-threshold refinement from DupThresh*SMSS to >(DupThresh-1)*SMSS (audited in Section 4)."
+    },
+    {
+      "id": "6675-9-context-3",
+      "section": "9",
+      "quote": "The definition of a \"duplicate acknowledgment\" has been modified to utilize the SACK information in detecting loss. Duplicate cumulative acknowledgments can be caused by either loss or reordering in the network. To disambiguate loss and reordering, TCP's fast retransmit algorithm [RFC5681] waits until three duplicate ACKs arrive to trigger loss recovery. This notion was then the basis for the algorithm specified in [RFC3517]. However, with SACK information there is no need to rely blindly on the cumulative acknowledgment field. We can leverage the additional information present in the SACK blocks to understand that three segments lying above a gap in the sequence space have arrived at the receiver, and can use this understanding to trigger loss recovery. This notion was used in [RFC3517] during loss recovery, and the change in this document is that the notion is also used to enter a loss recovery phase.",
+      "status": "context",
+      "reason": "RFC 3517 changelog item summarizing SACK-based duplicate acknowledgment and loss-recovery entry (audited in Sections 2 and 5)."
+    },
+    {
+      "id": "6675-9-context-4",
+      "section": "9",
+      "quote": "The state variable \"RescueRxt\" has been added to the list of variables maintained by the algorithm, and its usage specified. This variable is used to allow for one extra retransmission per entry into loss recovery, in order to keep the ACK clock going under certain circumstances involving loss at the end of the window. This mechanism allows for no more than one segment of no larger than 1 SMSS to be optimistically retransmitted per loss recovery.",
+      "status": "context",
+      "reason": "RFC 3517 changelog item summarizing RescueRxt (audited in Sections 2, 4, and 5)."
+    },
+    {
+      "id": "6675-9-rule3-should",
+      "section": "9",
+      "quote": "Rule (3) of NextSeg() has been changed from MAY to SHOULD, to appropriately reflect the opinion of the authors and working group that it should be left in, rather than out, if an implementor does not have a compelling reason to do otherwise.",
+      "status": "covered",
+      "reason": "Negotiated SACK (rack=false, prr=false): Preserved extracted SHOULD confirming Rule (3) is kept enabled; transmit_selected_in implements Rule (3) via next_seg_hole(..., false) and sack_nextseg_speculative_then_single_transactional_tail_rescue verifies speculative hole [768, 896) is selected before Rule (4) tail rescue.",
+      "target": "https://www.rfc-editor.org/rfc/rfc6675#section-9",
+      "evidence": [
+        "crates/stacks/ntcp/src/connection.rs::pub(crate) fn transmit_selected_in(",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn sack_nextseg_speculative_then_single_transactional_tail_rescue()"
+      ]
+    },
+    {
+      "id": "6675-10-context-1",
+      "section": "10",
+      "quote": "The authors wish to thank Sally Floyd for encouraging [RFC3517] and commenting on early drafts. The algorithm described in this document is loosely based on an algorithm outlined by Kevin Fall and Sally Floyd in [FF96], although the authors of this document assume responsibility for any mistakes in the above text. [RFC3517] was co-authored by Kevin Fall, who provided crucial input to that document and hence this follow-on work. Murali Bashyam, Ken Calvert, Tom Henderson, Reiner Ludwig, Jamshid Mahdavi, Matt Mathis, Shawn Ostermann, Vern Paxson, and Venkat Venkatsubra provided valuable feedback on earlier versions of this document. We thank Matt Mathis and Jamshid Mahdavi for implementing the scoreboard in ns and hence guiding our thinking in keeping track of SACK state. The first author would like to thank Ohio University and the Ohio University Internetworking Research Group for supporting the bulk of his work on RFC 3517, from which this document is derived.",
+      "status": "context",
+      "reason": "Acknowledgments section; non-operative."
+    },
+    {
+      "id": "6675-11.1-context-1",
+      "section": "11.1",
+      "quote": "[RFC793] Postel, J., \"Transmission Control Protocol\", STD 7, RFC 793, September 1981. [RFC2018] Mathis, M., Mahdavi, J., Floyd, S., and A. Romanow, \"TCP Selective Acknowledgment Options\", RFC 2018, October 1996. [RFC2119] Bradner, S., \"Key words for use in RFCs to Indicate Requirement Levels\", BCP 14, RFC 2119, March 1997. [RFC5681] Allman, M., Paxson, V., and E. Blanton, \"TCP Congestion Control\", RFC 5681, September 2009.",
+      "status": "context",
+      "reason": "Normative References bibliography; non-operative."
+    },
+    {
+      "id": "6675-11.2-context-1",
+      "section": "11.2",
+      "quote": "[AHKO97] Mark Allman, Chris Hayes, Hans Kruse, Shawn Ostermann, \"TCP Performance Over Satellite Links\", Proceedings of the Fifth International Conference on Telecommunications Systems, Nashville, TN, March, 1997. [All00] Mark Allman, \"A Web Server's View of the Transport Layer\", ACM Computer Communication Review, 30(5), October 2000. [CPNI309] Fernando Gont, \"Security Assessment of the Transmission Control Protocol (TCP)\", CPNI Technical Note 3/2009, <http://www.gont.com.ar/papers/ tn-03-09-security-assessment-TCP.pdf>, February 2009. [Errata1610] RFC Errata, Errata ID 1610, RFC 2018, <http://www.rfc-editor.org>. [FF96] Kevin Fall and Sally Floyd, \"Simulation-based Comparisons of Tahoe, Reno and SACK TCP\", Computer Communication Review, July 1996. [Jac90] Van Jacobson, \"Modified TCP Congestion Avoidance Algorithm\", Technical Report, LBL, April 1990. [PF01] Jitendra Padhye, Sally Floyd \"Identifying the TCP Behavior of Web Servers\", ACM SIGCOMM, August 2001. [RFC6582] Henderson, T., Floyd, S., Gurtov, A., and Y. Nishida, \"The NewReno Modification to TCP's Fast Recovery Algorithm\", RFC 6582, April 2012. [RFC2914] Floyd, S., \"Congestion Control Principles\", BCP 41, RFC 2914, September 2000. [RFC6298] Paxson, V., Allman, M., Chu, J., and M. Sargent, \"Computing TCP's Retransmission Timer\", RFC 6298, June 2011. [RFC3517] Blanton, E., Allman, M., Fall, K., and L. Wang, \"A Conservative Selective Acknowledgment (SACK)-based Loss Recovery Algorithm for TCP\", RFC 3517, April 2003. [RFC5961] Ramaiah, A., Stewart, R., and M. Dalal, \"Improving TCP's Robustness to Blind In-Window Attacks\", RFC 5961, August 2010.",
+      "status": "context",
+      "reason": "Informative References bibliography; non-operative."
+    }
+  ]
+}

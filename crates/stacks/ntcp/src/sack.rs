@@ -137,6 +137,14 @@ impl Scoreboard {
     //# sender will turn on the SACKed flags for all segments in the retransmission
     //# queue that are wholly contained within that block. This requires
     //# straightforward sequence number comparisons.
+
+    //= https://www.rfc-editor.org/rfc/rfc2018#section-5
+    //= reason=Byte-granular scoreboard range union tracks arbitrary unaligned SACK block edges independent of original or re-packetized segment boundaries.
+    //# If the data sender performs re-packetization
+    //# before retransmission, the block boundaries in a SACK option that it
+    //# receives may not fall on boundaries of segments in the retransmission
+    //# queue; however, this does not pose a serious difficulty for the
+    //# sender.
     #[inline]
     pub(crate) fn update_with_packet_ack(
         &mut self,
