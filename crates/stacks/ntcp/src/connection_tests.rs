@@ -1916,6 +1916,15 @@ fn receive_acceptability_edges_trim_duplicates_and_wrap() {
 //# MTU discovery [RFC1191, RFC4821] algorithm, RMSS (see next item),
 //# or other factors.  The size does not include the TCP/IP headers
 //# and options.
+
+//= https://www.rfc-editor.org/rfc/rfc9406#section-3
+//= type=test
+//= reason=Verifies SMSS derivation from peer RMSS, local/path MTU payload limits, TCP timestamp option deduction, and lower_mss scaling feeding HyStart++ L*SMSS caps.
+//# SENDER MAXIMUM SEGMENT SIZE (SMSS): The size of the largest segment
+//# that the sender can transmit. This value can be based on the maximum
+//# transmission unit of the network, the Path MTU Discovery algorithm
+//# [RFC1191] [RFC4821], RMSS (see next item), or other factors. The size
+//# does not include the TCP/IP headers and options.
 #[test]
 fn initial_window_uses_negotiated_effective_mss() {
     assert_eq!(ConnectionConfig::default().initial_window, InitialWindow::Rfc5681);
@@ -3028,6 +3037,13 @@ fn prr_packet(a: &mut Connection, now: u64) -> (u32, usize) {
     (s.seq(), n)
 }
 
+//= https://www.rfc-editor.org/rfc/rfc9937#section-13
+//= type=test
+//= reason=Asserts sub-segment partial SACK (250B of 1000B unit) delivers 0 PRR packets while full-unit SACK and cumulative completion advance PRR packet accounting across normal and wrapped sequence numbers.
+//# Implementers that change PRR from counting bytes to segments have to
+//# be cautious about the effects of ACK splitting attacks [Savage99],
+//# where the receiver acknowledges partial segments for the purpose of
+//# confusing the sender's congestion accounting.
 #[test]
 fn prr_delivery_snapshot_short_tail_target_and_stall() {
     let mut a = rack_flight(0); strict_ack(&mut a, 200_000, 0, &[(7000, 10_000)]);
@@ -6057,6 +6073,15 @@ fn network_errors_validate_quote_and_mss_reduction_repacketizes() {
 //# connection startup.  Or, if the MSS option is not used, it is 536
 //# bytes [RFC1122].  The size does not include the TCP/IP headers and
 //# options.
+
+//= https://www.rfc-editor.org/rfc/rfc9406#section-3
+//= type=test
+//= reason=Asserts 536-byte IPv4 default RMSS (and 1220-byte IPv6 default) when the peer omits the MSS option during connection startup.
+//# RECEIVER MAXIMUM SEGMENT SIZE (RMSS): The size of the largest segment
+//# that the receiver is willing to accept. This is the value specified
+//# in the MSS option sent by the receiver during connection startup. Or,
+//# if the MSS option is not used, it is 536 bytes [RFC1122]. The size
+//# does not include the TCP/IP headers and options.
 #[test]
 fn invalid_configuration_and_unscaled_peer_defaults() {
     assert!(Connection::active(tuple(), config(64, 65495), 100, 0).is_ok());
@@ -9414,6 +9439,211 @@ fn iw10_loss_fallback_boundaries_restart_and_new_ack_timer() {
             a.write(&vec![9; 20_000]).unwrap(); let t = a.now + a.rto() + 1;
             assert_eq!(drain_pkts(&mut a, t).iter().map(Pkt::len).sum::<usize>(), if total > 4_096 { 4_000 } else { 10_000 });
         }
+    }
+}
+
+//= https://www.rfc-editor.org/rfc/rfc6928#section-2
+//= type=test
+//= reason=Partial ACK closes iw_epoch.open while preserving loss detection over remaining IW bytes; completing ACK reaching epoch.end retires iw_epoch=None so 4 GiB wrap-around loss never falsely latches iw_fallback or iw_setup_loss.
+//# Furthermore, to limit any negative effect that a larger initial window may have on links with limited bandwidth or buffer space, implementations SHOULD fall back to RFC 3390 for the restart window (RW) if any packet loss is detected during either the initial window or a restart window, and more than 4 KB of data is sent.
+#[test]
+fn iw10_epoch_retires_on_end_ack_preventing_4gib_wrap_aliasing() {
+    for iss in [100u32, u32::MAX - 2_000] {
+        let cfg = ConnectionConfig {
+            initial_window: InitialWindow::Iw10,
+            nagle: false,
+            rto_min_us: 1_000,
+            ..config(65_536, 1_000)
+        };
+        let (mut a, _) = pair(cfg, iss);
+        ack_una(&mut a, 35, 32_767);
+        let base = a.snd_una;
+        a.write(&[7; 6_000]).unwrap();
+        let sent: usize = drain_pkts(&mut a, 40).iter().map(Pkt::len).sum();
+        assert_eq!(sent, 6_000);
+        assert_eq!(a.iw_epoch.unwrap().bytes, 6_000);
+        assert!(a.iw_epoch.unwrap().open);
+
+        // Partial ACK closes epoch.open (so new segments do not extend bytes) while retaining epoch for remaining IW bytes.
+        ack_off(&mut a, 50, base, 1_000, 32_767);
+        let ep = a.iw_epoch.expect("partial ACK must retain iw_epoch until epoch.end is ACKed");
+        assert!(!ep.open && ep.bytes == 6_000);
+        a.write(&[8; 2_000]).unwrap();
+        assert_eq!(drain_pkts(&mut a, 55).iter().map(Pkt::len).sum::<usize>(), 2_000);
+        assert_eq!(a.iw_epoch.unwrap().bytes, 6_000);
+
+        // Cumulative ACK reaching epoch.end retires iw_epoch completely.
+        ack_off(&mut a, 65, base, 6_000, 32_767);
+        assert!(a.iw_epoch.is_none(), "ACK reaching epoch.end must retire iw_epoch");
+        ack_off(&mut a, 70, base, 8_000, 32_767);
+        assert!(a.flight() == 0 && a.iw_epoch.is_none());
+
+        // Advance sequence numbers by 4 GiB back onto the original IW range [base, base+6000) without an idle restart.
+        let mut t = 80u64;
+        a.send_base = base;
+        a.snd_una = base;
+        a.snd_nxt = base;
+        a.snd_sml = base;
+        a.last_sent = t;
+        a.write(&[9; 5_000]).unwrap();
+        assert_eq!(drain_pkts(&mut a, t).iter().map(Pkt::len).sum::<usize>(), 5_000);
+        assert!(a.iw_epoch.is_none(), "steady-state TX after 4 GiB wrap must not reopen iw_epoch");
+
+        // Trigger both 3-dupACK and RTO loss on the wrapped range [base, base+5000): MUST NOT poison iw_fallback or iw_setup_loss.
+        for _ in 1..=3 {
+            t += 1;
+            ack_a(&mut a, t, base, 32_767);
+        }
+        assert!(a.retx_pending && !a.iw_setup_loss() && !a.iw_fallback);
+        fire_rto(&mut a);
+        assert!(!a.iw_setup_loss() && !a.iw_fallback && a.restart_window() == 10_000);
+    }
+}
+
+//= https://www.rfc-editor.org/rfc/rfc9937#section-6.1
+//= type=test
+//= reason=Non-SACK and simplex-SACK 3-dupACK fast-recovery entry initializes PRR only when Rack is valid (matching SACK and ECN PRR entry), avoiding RecoverFS=0 deadlock when Rack is abandoned; also verifies non-SACK NewReno PRR zero-credit pending-retransmit pure ACK carries SEG.SEQ=SND.NXT rather than SND.NXT-1.
+//# At the beginning of a congestion control response episode initiated
+//# by the congestion control algorithm, a data sender using PRR MUST
+//# initialize the PRR state.
+#[test]
+fn rfc9937_abandoned_rack_nonsack_prr_init_and_zero_credit_pure_ack_seq() {
+    // Part 1: Non-SACK and simplex-SACK (!sack_send) 3-dupACK fast recovery with abandoned Rack
+    // must NOT initialize Prr::new(0) (which deadlocks fast retransmit until RTO).
+    for iss in [100u32, u32::MAX - 4_000] {
+        for simplex_sack in [false, true] {
+            let mut a = Connection::active(
+                tuple(),
+                ConnectionConfig {
+                    prr: true,
+                    sack: simplex_sack,
+                    rack: false,
+                    initial_window: InitialWindow::Iw10,
+                    nagle: false,
+                    ..config(65_536, 1_000)
+                },
+                iss,
+                0,
+            )
+            .unwrap();
+            let syn = packet(&mut a, 0);
+            let mut b = Connection::passive(
+                reverse(tuple()),
+                ConnectionConfig {
+                    sack: false, // peer does not advertise SACK -> !a.sack_send
+                    ..config(65_536, 1_000)
+                },
+                900,
+                10,
+                &seg_a(&syn),
+            )
+            .unwrap();
+            deliver(&mut b, &mut a, 20);
+            deliver(&mut a, &mut b, 30);
+            assert!(!a.sack_send);
+
+            let (base, win) = (a.snd_una, (a.snd_wnd >> a.peer_scale) as u16);
+            ack_a(&mut a, 35, base, win);
+            send_n(&mut a, 40, 0x55, 10_000, 10);
+            let high = a.snd_nxt;
+            a.rack.abandon(high);
+            assert!(!a.rack.valid() && a.rack.diagnostic_packet_counts().unacked == 0);
+
+            for k in 1..=3u64 {
+                ack_a(&mut a, 50 + k, base, win);
+            }
+            assert!(a.congestion.in_recovery() && a.retx_pending);
+            assert!(a.prr.is_none(), "abandoned Rack must skip PRR init instead of Prr::new(0) deadlock");
+            let retx = tx(&mut a, 55);
+            assert_eq!((retx.seq(), retx.len()), (base.0, 1_000), "fast retransmit must emit immediately");
+            assert!(!a.retx_pending);
+            ack_a(&mut a, 60, high, win);
+            assert!(!a.congestion.in_recovery() && a.snd_una == high);
+        }
+
+        // Contrast: valid Rack initializes PRR with RecoverFS == 10 and completes cleanly.
+        let (mut a, _) = pair(
+            ConnectionConfig {
+                prr: true,
+                sack: false,
+                rack: false,
+                initial_window: InitialWindow::Iw10,
+                nagle: false,
+                ..config(65_536, 1_000)
+            },
+            iss,
+        );
+        let (base, win) = (a.snd_una, (a.snd_wnd >> a.peer_scale) as u16);
+        ack_a(&mut a, 35, base, win);
+        send_n(&mut a, 40, 0x55, 10_000, 10);
+        let high = a.snd_nxt;
+        for k in 1..=3u64 {
+            ack_a(&mut a, 50 + k, base, win);
+        }
+        assert_eq!(a.prr.unwrap().counters().0, 10);
+        let retx = tx(&mut a, 55);
+        assert_eq!((retx.seq(), retx.len()), (base.0, 1_000));
+        ack_a(&mut a, 60, high, win);
+        assert!(a.prr.is_none() && a.congestion.cwnd() == a.congestion.ssthresh());
+
+        // Part 2: Non-SACK NewReno PRR with retx_pending && prr.credit() == 0 && ack_pending
+        // must emit pure ACK with SEG.SEQ == SND.NXT (never SND.NXT - 1), preserving retx_pending
+        // until subsequent ACK grants PRR credit.
+        let (mut a, _) = pair(
+            ConnectionConfig {
+                prr: true,
+                sack: false,
+                rack: false,
+                initial_window: InitialWindow::Iw10,
+                recovery_algorithm: RecoveryAlgorithm::NewReno,
+                delayed_ack_us: 0,
+                nagle: false,
+                ..config(65_536, 1_000)
+            },
+            iss,
+        );
+        let (base, win) = (a.snd_una, (a.snd_wnd >> a.peer_scale) as u16);
+        ack_a(&mut a, 35, base, win);
+        send_n(&mut a, 40, 0x55, 10_000, 10);
+        let snd_nxt = a.snd_nxt;
+        for k in 1..=3u64 {
+            ack_a(&mut a, 50 + k, base, win);
+        }
+        assert_eq!(a.prr.unwrap().credit(), 1);
+        let r1 = tx(&mut a, 55);
+        assert_eq!((r1.seq(), r1.len()), (base.0, 1_000));
+        assert_eq!(a.prr.unwrap().counters(), (10, 1, 1));
+        assert_eq!(a.prr.unwrap().credit(), 0);
+
+        // Partial ACK advances SND.UNA by 1000 B: NewReno arms retx_pending, while PRR proportional
+        // reduction gives out = ceil(2 * 5 / 10) = 1 == prr_out -> credit == 0.
+        ack_off(&mut a, 60, base, 1_000, win);
+        assert!(a.retx_pending && a.prr.unwrap().credit() == 0);
+        let out_before = a.prr.unwrap().counters().2;
+
+        // Peer data arrives -> arms ack_pending while retx_pending && prr.credit() == 0.
+        let rcv_next = a.receive.next();
+        inject(&mut a, 61, rcv_next, base.wrapping_add(1_000), ACK | PSH, win, b"ping");
+        assert!(a.ack_pending && a.retx_pending && a.prr.unwrap().credit() == 0);
+
+        let pure_ack = tx(&mut a, 61);
+        assert_eq!(pure_ack.len(), 0);
+        assert_eq!(pure_ack.flags(), ACK);
+        assert_eq!(
+            pure_ack.seq(),
+            snd_nxt.0,
+            "pure ACK during zero-credit PRR must use SEG.SEQ == SND.NXT, not SND.NXT - 1"
+        );
+        assert_eq!(pure_ack.ack(), rcv_next.wrapping_add(4).0);
+        assert!(a.retx_pending, "pure ACK must preserve retx_pending until PRR grants credit");
+        assert_eq!(a.prr.unwrap().counters().2, out_before);
+
+        // Next duplicate ACK grants PRR credit == 1 -> pending retransmit emits immediately at snd_una.
+        ack_off(&mut a, 65, base, 1_000, win);
+        assert_eq!(a.prr.unwrap().credit(), 1);
+        let r2 = tx(&mut a, 65);
+        assert_eq!((r2.seq(), r2.len()), (base.wrapping_add(1_000).0, 1_000));
+        assert!(!a.retx_pending);
     }
 }
 

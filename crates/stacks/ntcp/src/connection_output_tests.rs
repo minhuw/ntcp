@@ -262,35 +262,48 @@ fn half_flight_segment_output_observations() {
     }
 }
 
-#[test]
 //= https://www.rfc-editor.org/rfc/rfc9937#section-6.2
 //= type=test
 //= reason=Real advancing ACK with fresh SACK evidence marks loss through both RACK and RFC6675; independently calculated packet credit excludes the extra packet, without target clipping; the rescue counterpart independently proves genuine safe advancement grants it.
 //# SafeACK = (SND.UNA advances and no further loss indicated)
+
 //= https://www.rfc-editor.org/rfc/rfc9937#section-6.2
 //= type=test
 //= reason=Real RFC6675 retransmissions establish HighRxt and RescueRxt; an advancing ACK with no new loss indicates a tail rescue and denies an extra SMSS. Identical flight with queued new data instead grants the safe bonus; independent packet equations and parsed output distinguish them.
 //# SafeACK = (SND.UNA advances and no further loss indicated)
+
+//= https://www.rfc-editor.org/rfc/rfc9937#section-6.2
+//= type=test
+//= reason=Verifies SafeACK denies the PRR-SSRB bonus on advancing ACKs indicating new loss (RFC 6675 and RACK) or RFC 6675 NextSeg() condition-4 tail rescue, and grants it when queued new data avoids rescue.
+//# SafeACK is true only when the ACK has cumulatively acknowledged new
+//# data and the ACK does not indicate further losses. For example, an
+//# ACK triggering "rescue" retransmission (Section 4 of [RFC6675],
+//# NextSeg() condition 4) may indicate further losses.
+
 //= https://www.rfc-editor.org/rfc/rfc9937#section-6.4
 //= type=test
 //# It is RECOMMENDED that implementations use pacing to reduce the
 //# burstiness of data traffic.
+
 //= https://www.rfc-editor.org/rfc/rfc8985#section-9.3
 //= type=test
 //= reason=ACK-driven CUBIC lost-copy detection preserves active PRR target 7000; the additional response applies only in the absence of PRR, covered separately by rack_lost_retransmissions_select_again_and_reduce_once_per_window.
 //# In the absence of PRR [RFC6937], when RACK-TLP detects a lost
 //# retransmission, the congestion control MUST trigger an additional
 //# congestion response per the aforementioned principle in [RFC5681].
+
 //= https://www.rfc-editor.org/rfc/rfc9937#section-6.1
 //= type=test
 //= reason=Lost retransmission leaves RecoverFS at 10 packets, accumulated delivery at 9 and output at 8 before committing more, including wrapped sequence space.
 //# Upon entering fast
 //# recovery, PRR initializes RecoverFS, and RecoverFS remains constant
 //# during a given fast recovery episode.
+
 //= https://www.rfc-editor.org/rfc/rfc9937#section-6.2
 //= type=test
 //= reason=SACK-only lost-copy ACK uses CRB without a SafeACK bonus; credit is exactly 2 packets, not fewer after an erroneous second reduction. Parsed wire emits a 1000-byte retry and 1000 fresh bytes; failed output preserves state. Advancing fresh-loss denial is covered separately by rfc9937_safe_ack_advancing_new_loss_denies_extra_smss.
 //# SafeACK = (SND.UNA advances and no further loss indicated)
+#[test]
 fn rfc9937_safe_ack_pacing_and_cubic_lost_retransmission() {
     for iss in [0, u32::MAX - 4999] {
         for rack in [false, true] {
@@ -595,6 +608,110 @@ fn hystart_and_cubic_wire_rounds_pacing_karn_css_fc_and_window_bound() {
             assert!(alloc::format!("{:?}", ep.congestion).contains(&alloc::format!("w_max: {},", if en { 5950 } else { 7000 })) && ep.congestion.ssthresh() == 4900);
         }
     }
+    // RFC 9406 §4.2 congestion exit during CSS (baseline.is_some()): ECE, 3-dupACK, SACK/RACK loss, and RTO,
+    // plus 3-dupACK and SACK loss during initial standard SS (baseline.is_none()).
+    let enter_css = |cfg: ConnectionConfig| -> Connection {
+        let (mut a, _) = primed_pair(cfg, 100);
+        hw_round(&mut a, 100_000, 100_000);
+        assert_eq!((a.congestion.cwnd(), a.congestion.startup_state().unwrap().1), (20_000, None));
+        hw_round(&mut a, 400_000, 113_000);
+        assert!(a.congestion.startup_state().is_some_and(|s| s.1 == Some(113_000) && s.2 == 1));
+        assert_eq!(a.congestion.cwnd(), 20_000);
+        a
+    };
+    // (a) ECE during CSS clears HyStart++, sets beta-reduced cwnd == ssthresh == 14_000, and enters CA.
+    {
+        let mut a = enter_css(ConnectionConfig { ecn: true, ..cubic_cfg(65_536, 1000, false, false) });
+        let base = a.snd_una;
+        a.write(&[0x55; 20_000]).unwrap();
+        assert_eq!(outputs(&mut a, 700_000, base).len(), 20);
+        hw_ack(&mut a, 813_000, base.wrapping_add(1000), ACK | ECE);
+        assert_eq!((a.congestion.startup_state(), a.congestion.cwnd(), a.congestion.ssthresh()), (None, 14_000, 14_000));
+        assert!(a.congestion.in_congestion_avoidance());
+        hw_ack(&mut a, 814_000, base.wrapping_add(20_000), ACK);
+        let base2 = a.snd_una;
+        a.write(&[0x66; 14_000]).unwrap();
+        assert_eq!(outputs(&mut a, 900_000, base2).len(), 14);
+        hw_ack(&mut a, 1_013_000, base2.wrapping_add(14_000), ACK);
+        assert!(a.congestion.startup_state().is_none() && a.congestion.in_congestion_avoidance() && a.congestion.cwnd() > 14_000 && a.congestion.cwnd() < 16_000);
+    }
+    // (b) 3-dupACK non-SACK fast recovery during CSS clears HyStart++, reduces ssthresh, and enters CA after exit.
+    {
+        let mut a = enter_css(cubic_cfg(65_536, 1000, false, false));
+        let base = a.snd_una;
+        a.write(&[0x55; 20_000]).unwrap();
+        assert_eq!(outputs(&mut a, 700_000, base).len(), 20);
+        for k in 1..=3u64 {
+            hw_ack(&mut a, 813_000 + k, base, ACK);
+        }
+        assert!(a.congestion.startup_state().is_none() && a.congestion.in_recovery() && a.congestion.ssthresh() == 14_000);
+        assert_eq!(outputs(&mut a, 813_010, base), vec![(0, 1000)]);
+        hw_ack(&mut a, 926_000, base.wrapping_add(20_000), ACK);
+        assert!(!a.congestion.in_recovery() && a.congestion.in_congestion_avoidance() && a.congestion.startup_state().is_none() && a.congestion.cwnd() <= 14_000);
+        let cwnd_after = a.congestion.cwnd();
+        let base2 = a.snd_una;
+        a.write(&vec![0x66; cwnd_after as usize]).unwrap();
+        outputs(&mut a, 1_000_000, base2);
+        hw_ack(&mut a, 1_113_000, base2.wrapping_add(cwnd_after), ACK);
+        assert!(a.congestion.cwnd() > cwnd_after && a.congestion.cwnd() < cwnd_after + 2000);
+    }
+    // (c) SACK & RACK loss recovery during CSS clears HyStart++, reduces ssthresh == 14_000, and enters CA after exit.
+    for rack in [false, true] {
+        let mut a = enter_css(ConnectionConfig { prr: true, ..cubic_cfg(65_536, 1000, true, rack) });
+        let (base, next, win) = (a.snd_una, a.receive.next(), (a.snd_wnd >> a.peer_scale) as u16);
+        a.write(&[0x55; 20_000]).unwrap();
+        assert_eq!(outputs(&mut a, 700_000, base).len(), 20);
+        inject_sack(&mut a, 813_000, next, base, ACK, win, &[], &[(base.wrapping_add(1000).0, base.wrapping_add(4000).0)]);
+        if rack && a.sack_recovery.is_none() {
+            let dl = a.rack.deadline.unwrap();
+            a.timeout(dl).unwrap();
+        }
+        assert!(a.congestion.startup_state().is_none() && a.sack_recovery.is_some() && a.congestion.ssthresh() == 14_000);
+        hw_ack(&mut a, 926_000, base.wrapping_add(20_000), ACK);
+        assert!(a.sack_recovery.is_none() && a.congestion.in_congestion_avoidance() && a.congestion.startup_state().is_none() && a.congestion.cwnd() == 14_000);
+        let base2 = a.snd_una;
+        a.write(&[0x66; 14_000]).unwrap();
+        assert_eq!(outputs(&mut a, 1_000_000, base2).len(), 14);
+        hw_ack(&mut a, 1_113_000, base2.wrapping_add(14_000), ACK);
+        assert!(a.congestion.cwnd() > 14_000 && a.congestion.cwnd() < 16_000);
+    }
+    // (d) RTO during CSS clears HyStart++, resets cwnd to 1*SMSS with ssthresh == 14_000, and uses standard SS post-RTO.
+    {
+        let mut a = enter_css(cubic_cfg(65_536, 1000, true, true));
+        let base = a.snd_una;
+        a.write(&[0x55; 20_000]).unwrap();
+        assert_eq!(outputs(&mut a, 700_000, base).len(), 20);
+        let dl = fire_rto(&mut a);
+        assert_eq!((a.congestion.startup_state(), a.congestion.cwnd(), a.congestion.ssthresh()), (None, 1000, 14_000));
+        packet(&mut a, dl);
+        hw_ack(&mut a, dl + 113_000, base.wrapping_add(2000), ACK);
+        assert_eq!((a.congestion.startup_state(), a.congestion.cwnd()), (None, 2000));
+    }
+    // (e) 3-dupACK (non-SACK) and SACK loss during initial standard SS (baseline == None) clear HyStart++ and enter CA.
+    for sack in [false, true] {
+        let (mut a, _) = primed_pair(cubic_cfg(65_536, 1000, sack, false), 100);
+        let (base, next, win) = (a.snd_una, a.receive.next(), (a.snd_wnd >> a.peer_scale) as u16);
+        assert!(a.congestion.startup_state().is_some_and(|s| s.1.is_none()));
+        a.write(&[0x55; 10_000]).unwrap();
+        assert_eq!(outputs(&mut a, 100_000, base).len(), 10);
+        if sack {
+            inject_sack(&mut a, 200_000, next, base, ACK, win, &[], &[(base.wrapping_add(1000).0, base.wrapping_add(4000).0)]);
+        } else {
+            for k in 1..=3u64 { hw_ack(&mut a, 200_000 + k, base, ACK); }
+        }
+        assert!(a.congestion.startup_state().is_none() && a.congestion.in_recovery() && a.congestion.ssthresh() == 7_000);
+        assert_eq!(outputs(&mut a, 200_010, base)[0], (0, 1000));
+        hw_ack(&mut a, 300_000, base.wrapping_add(10_000), ACK);
+        assert!(!a.congestion.in_recovery() && a.congestion.startup_state().is_none());
+        let cwnd_after = a.congestion.cwnd();
+        assert!(cwnd_after <= 7_000);
+        let base2 = a.snd_una;
+        a.write(&vec![0x66; cwnd_after as usize]).unwrap();
+        outputs(&mut a, 400_000, base2);
+        hw_ack(&mut a, 500_000, base2.wrapping_add(cwnd_after), ACK);
+        assert!(a.congestion.cwnd() > cwnd_after && a.congestion.cwnd() < cwnd_after + 2000);
+    }
+
     for iss in [100, u32::MAX - 4000] {
         for w in [2000, 32_000] {
             let (mut a, _) = primed_pair(cubic_cfg(32_000, 1000, false, false), iss); let base = a.snd_una; ack_w(&mut a, 90_000, base, w);

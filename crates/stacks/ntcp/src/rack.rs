@@ -383,6 +383,12 @@ impl Run {
         }
     }
 
+    //= https://www.rfc-editor.org/rfc/rfc9937#section-13
+    //= reason=Packet-unit PRR marks a transmission unit SACKed only when every sub-interval of that unit is SACKed (self.sacked && r.sacked), and trim_cumulative retains partially acknowledged units until fully covered so split ACKs cannot inflate PRR delivery.
+    //# Implementers that change PRR from counting bytes to segments have to
+    //# be cautious about the effects of ACK splitting attacks [Savage99],
+    //# where the receiver acknowledges partial segments for the purpose of
+    //# confusing the sender's congestion accounting.
     fn unit(self, r: &Interval) -> Self {
         Self {
             sacked: self.sacked && r.sacked,

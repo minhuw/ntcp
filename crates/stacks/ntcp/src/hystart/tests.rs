@@ -116,40 +116,67 @@ fn delay_css_fallback_and_five_rounds_include_entry_partial_round() {
 //# cssBaselineMinRtt = infinity
 //# resume slow start including HyStart++
 fn eight_fresh_samples_threshold_clamps_and_no_cached_samples() {
-    for (last, threshold) in [(1_000, 4_000), (80_000, 10_000), (1_000_000, 16_000)] {
-        let mut h = HyStart::default();
-        round(&mut h, Seq(0), last, 1_000_000);
-        let tb = CallerTimebase::default();
-        for n in 11..=17 {
+    for scale in [1u64, 1_000] {
+        let tb = CallerTimebase { units_per_second: 1_000_000 * scale, ..Default::default() };
+        for (last_us, threshold_us) in [(1_000u64, 4_000u64), (80_000, 10_000), (1_000_000, 16_000)] {
+            let (last, threshold) = (last_us * scale, threshold_us * scale);
+
+            // 1) >= 8 fresh samples at last + RttThresh - 1 stay in SS across all 3 clamp regimes.
+            let mut below = HyStart::default();
+            assert!(!round(&mut below, Seq(0), last, tb.units_per_second));
+            assert_eq!(below.last_min, Some(last));
+            for n in 11..=20 {
+                below.ack(Seq(n), context(Seq(100), Some(last + threshold - 1), false), 0, 1000, tb);
+            }
+            assert_eq!((below.samples, below.baseline), (10, None));
+            below.ack(Seq(100), context(Seq(100), Some(last + threshold - 1), false), 0, 1000, tb);
+            assert_eq!(below.baseline, None);
+
+            // 2) >= 8 high-RTT samples after an unsampled round rotated last_min to None stay in SS.
+            let mut unsampled = HyStart::default();
+            assert!(!round(&mut unsampled, Seq(0), last, tb.units_per_second));
+            assert_eq!(unsampled.last_min, Some(last));
+            unsampled.ack(Seq(100), context(Seq(100), None, false), 0, 1000, tb);
+            assert_eq!(unsampled.last_min, None);
+            for n in 101..=110 {
+                unsampled.ack(Seq(n), context(Seq(200), Some(last + threshold * 4), false), 0, 1000, tb);
+            }
+            assert_eq!((unsampled.samples, unsampled.baseline), (10, None));
+
+            // 3) 7 fresh samples + None samples stay in SS; 8th at last + RttThresh enters CSS.
+            let mut h = HyStart::default();
+            round(&mut h, Seq(0), last, tb.units_per_second);
+            for n in 11..=17 {
+                h.ack(
+                    Seq(n),
+                    context(Seq(100), Some(last + threshold), false),
+                    0,
+                    1000,
+                    tb,
+                );
+            }
+            assert_eq!(h.baseline, None);
+            for n in 18..25 {
+                h.ack(Seq(n), context(Seq(100), None, false), 0, 1000, tb);
+            }
+            assert_eq!(h.samples, 7);
             h.ack(
-                Seq(n),
+                Seq(25),
                 context(Seq(100), Some(last + threshold), false),
                 0,
                 1000,
                 tb,
             );
+            assert_eq!(h.baseline, Some(last + threshold));
+            // Seven lower samples alone cannot resume SS in a fresh CSS round.
+            h.ack(Seq(100), context(Seq(200), None, false), 0, 1000, tb);
+            for n in 101..108 {
+                h.ack(Seq(n), context(Seq(200), Some(last), false), 0, 1000, tb);
+            }
+            assert!(h.baseline.is_some());
+            h.ack(Seq(108), context(Seq(200), Some(last), false), 0, 1000, tb);
+            assert_eq!(h.baseline, None);
         }
-        assert_eq!(h.baseline, None);
-        for n in 18..25 {
-            h.ack(Seq(n), context(Seq(100), None, false), 0, 1000, tb);
-        }
-        assert_eq!(h.samples, 7);
-        h.ack(
-            Seq(25),
-            context(Seq(100), Some(last + threshold), false),
-            0,
-            1000,
-            tb,
-        );
-        assert_eq!(h.baseline, Some(last + threshold));
-        // Seven lower samples alone cannot resume SS in a fresh CSS round.
-        h.ack(Seq(100), context(Seq(200), None, false), 0, 1000, tb);
-        for n in 101..108 {
-            h.ack(Seq(n), context(Seq(200), Some(last), false), 0, 1000, tb);
-        }
-        assert!(h.baseline.is_some());
-        h.ack(Seq(108), context(Seq(200), Some(last), false), 0, 1000, tb);
-        assert_eq!(h.baseline, None);
     }
 }
 

@@ -2252,6 +2252,11 @@ impl Endpoint {
         self.routes.iter().find(|(ip, _)| *ip == destination).map(|(_, policy)| *policy)
     }
 
+    #[cfg(test)]
+    pub(crate) fn setup_loss_cache_len(&self) -> usize {
+        self.setup_loss_cache.len()
+    }
+
     //= https://www.rfc-editor.org/rfc/rfc4821#section-4
     //= reason=TCP destination-policy creation parameters are selected before active/passive allocation. This Endpoint policy is TCP-local; the shared IP-layer path cache and Host UDP budgets live in ntcp-path PathService and ntcp-host, and this annotation claims neither.
     //# Implementations MAY use different heuristics to select the initial effective Path MTU for each protocol. Connectionless protocols and protocols that do not support PLPMTUD SHOULD have their own default value for the initial effective Path MTU, which can be set to a more conservative (smaller) value than the initial value used by TCP and other protocols that are well suited to PLPMTUD. There SHOULD be per-protocol and per-route limits on the initial effective Path MTU (eff_pmtu) and the upper searching limit (search_high). See Section 7.2 for further discussion.
@@ -5254,8 +5259,8 @@ impl Endpoint {
             }
             return;
         }
-        if let Some(slot) = &self.slots[index]
-            && slot.connection.iw_setup_loss()
+        if let Some(slot) = self.slots[index].as_mut()
+            && slot.connection.take_iw_setup_loss()
         {
             let scoped = slot.connection.scoped_tuple();
             let key = (scoped.tuple.local.ip(), scoped.tuple.remote.ip(), scoped.zone);
@@ -12135,6 +12140,84 @@ mod recovery_observation_tests {
         }
         let evicted = a.connect(now, sa(1, 40003), sa(2, 8080)).unwrap();
         assert_eq!(a.transport_info(evicted).unwrap().cwnd, 10_000);
+    }
+
+    //= https://www.rfc-editor.org/rfc/rfc6928#section-12
+    //= type=test
+    //= reason=One-shot iw_setup_loss_pending publication releases refresh_work_held after caching and prevents evicted keys from being re-inserted on subsequent refreshes of still-open older connections.
+    //# The sender SHOULD cache such information about connection setups using an initial window larger than allowed by RFC 3390, and new connections SHOULD fall back to the initial window allowed by RFC 3390 if there is evidence of performance issues.
+    #[test]
+    fn iw10_setup_loss_cache_one_shot_no_eviction_thrash() {
+        let cfg = EndpointConfig {
+            max_connections: 16,
+            max_setup_cache_entries: 1,
+            connection: ConnectionConfig {
+                mss: 1_000,
+                nagle: false,
+                initial_window: InitialWindow::Iw10,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let (mut a, mut now) = (ep(cfg.clone(), 1, 0), 0);
+
+        // Establish client1 -> host 2 and trigger IW10 setup loss.
+        let (local1, remote1) = (sa(1, 41000), sa(2, 8080));
+        let mut b1 = ep(cfg.clone(), 2, now);
+        let l1 = b1.listen(remote1, 4).unwrap();
+        let client1 = a.connect(now, local1, remote1).unwrap();
+        xfer(&mut a, &mut b1, now);
+        xfer(&mut b1, &mut a, now + 10);
+        xfer(&mut a, &mut b1, now + 20);
+        let server1 = b1.accept(l1).unwrap();
+        a.write(client1, &[7; 5_000]).unwrap();
+        drain_tx(&mut a, now + 30);
+        let dl1 = a.slot(client1).unwrap().connection.next_deadline().unwrap();
+        a.on_timeout(dl1, 16).unwrap();
+        assert!(a.slot(client1).unwrap().connection.iw_setup_loss());
+        assert!(!a.slot(client1).unwrap().connection.refresh_work(), "one-shot setup-loss publish must release refresh_work_held");
+        assert_eq!(a.setup_loss_cache.len(), 1);
+        assert_eq!(a.setup_loss_cache[0], (local1.ip(), remote1.ip(), None));
+        now = dl1 + 100;
+        drain_tx(&mut a, now);
+
+        // While client1 stays OPEN, establish client2 -> host 3 and trigger IW10 setup loss, evicting host 2.
+        let (local2, remote2) = (sa(1, 41001), sa(3, 8080));
+        let mut b2 = ep(cfg.clone(), 3, now);
+        let l2 = b2.listen(remote2, 4).unwrap();
+        let client2 = a.connect(now, local2, remote2).unwrap();
+        xfer(&mut a, &mut b2, now);
+        xfer(&mut b2, &mut a, now + 10);
+        xfer(&mut a, &mut b2, now + 20);
+        b2.accept(l2).unwrap();
+        a.write(client2, &[8; 5_000]).unwrap();
+        drain_tx(&mut a, now + 30);
+        let dl2 = a.slot(client2).unwrap().connection.next_deadline().unwrap();
+        a.on_timeout(dl2, 16).unwrap();
+        assert_eq!(a.setup_loss_cache.len(), 1);
+        assert_eq!(a.setup_loss_cache[0], (local2.ip(), remote2.ip(), None));
+        now = dl2 + 100;
+        drain_tx(&mut a, now);
+
+        // Drive further peer data, reads, and ACK output on still-open client1 (forcing repeated Endpoint::refresh on client1).
+        b1.write(server1, b"hello").unwrap();
+        xfer(&mut b1, &mut a, now);
+        b1.write(server1, b"world").unwrap();
+        xfer(&mut b1, &mut a, now + 10);
+        let mut got = [0u8; 16];
+        assert_eq!(a.read(client1, &mut got).unwrap(), 10);
+        assert_eq!(&got[..10], b"helloworld");
+        xfer(&mut a, &mut b1, now + 10);
+        assert!(a.slot(client1).unwrap().connection.iw_setup_loss());
+        assert!(!a.slot(client1).unwrap().connection.refresh_work());
+
+        // Evicted host 2 MUST NOT be re-inserted and host 3 MUST NOT be evicted!
+        assert_eq!(a.setup_loss_cache.len(), 1);
+        assert_eq!(a.setup_loss_cache[0], (local2.ip(), remote2.ip(), None));
+        let to_host3 = a.connect(now + 30, sa(1, 41002), remote2).unwrap();
+        assert_eq!(a.transport_info(to_host3).unwrap().cwnd, 4_000);
+        let to_host2 = a.connect(now + 30, sa(1, 41003), remote1).unwrap();
+        assert_eq!(a.transport_info(to_host2).unwrap().cwnd, 10_000);
     }
 
     #[test]

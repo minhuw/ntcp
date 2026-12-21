@@ -60,6 +60,7 @@ struct FreshState {
     iw_epoch: Option<IwEpoch>,
     iw_started: bool,
     iw_fallback: bool,
+    iw_state: IwState,
     tlp_deadline: Option<Instant>,
     tlp_end: Option<(Seq, Seq, bool)>,
     tlp_flight: Option<Seq>,
@@ -105,7 +106,7 @@ impl FreshState {
     fn capture(a: &Connection) -> Self {
         Self {
             snd_nxt: a.snd_nxt, snd_sml: a.snd_sml, iw_epoch: a.cold.iw_epoch,
-            iw_started: a.cold.iw_started, iw_fallback: a.cold.iw_fallback,
+            iw_started: a.cold.iw_started, iw_fallback: a.cold.iw_fallback, iw_state: a.iw_state,
             tlp_deadline: a.tlp_deadline, tlp_end: a.cold.tlp_end, tlp_flight: a.cold.tlp_flight,
             tlp_fresh_rtt: a.tlp_fresh_rtt, last_output_ecn: a.last_output_ecn,
             last_pmtu_output: a.cold.last_pmtu_output, cork_flush: a.cork_flush,
@@ -316,6 +317,7 @@ impl Connection {
             self.cold.iw_epoch = f.iw_epoch;
             self.cold.iw_started = f.iw_started;
             self.cold.iw_fallback = f.iw_fallback;
+            self.iw_state = f.iw_state;
             self.tlp_deadline = f.tlp_deadline;
             self.cold.tlp_end = f.tlp_end;
             self.cold.tlp_flight = f.tlp_flight;

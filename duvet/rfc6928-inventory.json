@@ -1,0 +1,557 @@
+{
+  "rfc": 6928,
+  "document_status": "Experimental",
+  "scope": "Full operative document: experimental TCP initial congestion window (IW10) upper bound min(10*MSS, max(2*MSS, 14600)), optional smaller IW, first-RTT/handshake cwnd invariance, revised SYN/SYN-ACK retransmission threshold (>1 retry before IW=1), optional RW=min(IW, cwnd) and unchanged LW=1*MSS, >4 KB initial/restart-window loss fallback to RFC 3390 RW, >=10-segment initial receive window and slow-link small-RWND mitigation, RFC 6298 per-new-ACK RTO restart, sender setup-loss cache/fallback, and default-disabled IW10 without monitoring (Sections 1-17 and Appendix A); 19 valid deployment-monitoring, research/measurement, browser/content-provider actor, optional-pacing, quoted RFC 3390 predecessor, subsecond Linux-compat RFC 6298 floor, and RFC 2119 vocabulary clauses are recorded as explicit exceptions.",
+  "scope_kind": "full-operative",
+  "text_sha256": "375392b72f6800dbe6a945def04cfbace0875dc8f2835d8dbc8a73f6089bca52",
+  "paragraphs": [
+    {
+      "id": "6928-1-context-1",
+      "section": "1",
+      "quote": "This document proposes to raise the upper bound on TCP's initial window (IW) to 10 segments (maximum 14600 B). It is patterned after and borrows heavily from RFC 3390 [RFC3390] and earlier work in this area. Due to lingering concerns about possible side effects to other flows sharing the same network bottleneck, some of the recommendations are conditional on additional monitoring and evaluation. The primary argument in favor of raising IW follows from the evolving scale of the Internet. Ten segments are likely to fit into queue space available at any broadband access link, even when there are a reasonable number of concurrent connections. Lower speed links can be treated with environment-specific configurations, such that they can be protected from being overwhelmed by large initial window bursts without imposing a suboptimal initial window on the rest of the Internet. This document reviews the advantages and disadvantages of using a larger initial window and includes summaries of several large-scale experiments showing that an initial window of 10 segments (IW10) provides benefits across the board for a variety of bandwidth (BW), round-trip time (RTT), and bandwidth-delay product (BDP) classes. These results show significant benefits for increasing IW for users at much smaller data rates than had been previously anticipated. However, at initial windows larger than 10, the results are mixed. We believe that these mixed results are not intrinsic but are the consequence of various implementation artifacts, including overly aggressive applications employing many simultaneous connections.",
+      "status": "context",
+      "reason": "Introductory overview, RFC 3390 lineage, broadband queue-space rationale, environment-specific lower-speed framing (operative receive-window mitigation audited in Section 8), and summary of IW10 vs IW>10 experimental results."
+    },
+    {
+      "id": "6928-1-settable-iw-param",
+      "section": "1",
+      "quote": "We recommend that all TCP implementations have a settable TCP IW parameter, as long as there is a reasonable effort to monitor for possible interactions with other Internet applications and services as described in Section 12. Furthermore, Section 10 details why 10 segments may be an appropriate value, and while that value may continue to rise in the future, this document does not include any supporting evidence for values of IW larger than 10.",
+      "status": "exception",
+      "reason": "ConnectionConfig implements settable Rfc5681/Iw10 selection, with IW10 disabled in ConnectionConfig::default and explicit opt-in evidenced by source/tests; ntcp-native's NetworkConfig::new and ntcp-socket's SocketConfig::new opt in by default, as Linux's TCP_INIT_CWND has been 10 since 2.6.39. Explicit user-approved implementation-audit scope exception only for deployment monitoring effort and application/service interactions: enabling vendors/operators retain that obligation outside this audit. No deployment safety/monitoring result or evidence supporting IW>10 is claimed; the implemented IW10 bound, cache/fallback and timer requirements are not excluded.",
+      "target": "https://www.rfc-editor.org/rfc/rfc6928#section-1"
+    },
+    {
+      "id": "6928-1-context-2",
+      "section": "1",
+      "quote": "In addition, we introduce a minor revision to RFC 3390 and RFC 5681 [RFC5681] to eliminate resetting the initial window when the SYN or SYN/ACK is lost. The document closes with a discussion of the consensus from the TCPM working group on the near-term usage and deployment of IW10 in the Internet. A complementary set of slides for this proposal can be found at [CD10].",
+      "status": "context",
+      "reason": "Introductory roadmap previewing Section 2's SYN/SYN-ACK revision (audited in Section 2), Section 12's TCPM usage/deployment consensus, and informative slide pointer [CD10]."
+    },
+    {
+      "id": "6928-1.1-keywords",
+      "section": "1.1",
+      "quote": "The key words \"MUST\", \"MUST NOT\", \"REQUIRED\", \"SHALL\", \"SHALL NOT\", \"SHOULD\", \"SHOULD NOT\", \"RECOMMENDED\", \"MAY\", and \"OPTIONAL\" in this document are to be interpreted as described in RFC 2119 [RFC2119].",
+      "status": "exception",
+      "reason": "BCP14 vocabulary declaration is interpreted by specification readers/auditors. This does not waive the experimentally opted-in stack obligations; MAY choice and conditional SHOULD/MUST are recorded separately.",
+      "target": "https://www.rfc-editor.org/rfc/rfc6928#section-1.1"
+    },
+    {
+      "id": "6928-2-context-1",
+      "section": "2",
+      "quote": "This document proposes an increase in the permitted upper bound for TCP's initial window (IW) to 10 segments, depending on the maximum segment size (MSS).",
+      "status": "context",
+      "reason": "Lead-in introducing the optional IW10 upper-bound proposal immediately followed by the MAY clause and equation (1)."
+    },
+    {
+      "id": "6928-2-optional-smaller-iw",
+      "section": "2",
+      "quote": "This increase is optional: a TCP MAY start with an initial window that is smaller than 10 segments.",
+      "status": "covered",
+      "reason": "InitialWindow::default() and ConnectionConfig::default().initial_window select InitialWindow::Rfc5681 (2-4 segments, smaller than 10 segments), while InitialWindow::Iw10 is opt-in; connection_tests.rs::initial_window_uses_negotiated_effective_mss asserts default Rfc5681 selection and tests both Rfc5681 and Iw10 startup wire flights across 13 MSS/option/path combinations.",
+      "target": "https://www.rfc-editor.org/rfc/rfc6928#section-2",
+      "evidence": [
+        "crates/stacks/ntcp/src/recovery.rs::pub(crate) fn bytes(self, mss: u32) -> u32 {",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn initial_window_uses_negotiated_effective_mss()"
+      ]
+    },
+    {
+      "id": "6928-2-context-2",
+      "section": "2",
+      "quote": "More precisely, the upper bound for the initial window will be",
+      "status": "context",
+      "reason": "Structural lead-in introducing equation (1) immediately below."
+    },
+    {
+      "id": "6928-2-iw10-formula",
+      "section": "2",
+      "quote": "min (10*MSS, max (2*MSS, 14600)) (1)",
+      "status": "covered",
+      "reason": "InitialWindow::bytes computes mss.saturating_mul(10).min(mss.saturating_mul(2).max(14_600)).min(MAX_WINDOW) for InitialWindow::Iw10 using effective SMSS (deducting IP/TCP options such as 12-byte timestamps and path limits); verified across all three piecewise regimes (10*MSS, 14600 cap, 2*MSS) and wire packetization by connection_tests.rs::initial_window_uses_negotiated_effective_mss and overflow/MSS-change vectors in recovery.rs::iw10_bounds_mss_changes_timeout_and_idle_restart.",
+      "target": "https://www.rfc-editor.org/rfc/rfc6928#section-2",
+      "evidence": [
+        "crates/stacks/ntcp/src/recovery.rs::pub(crate) fn bytes(self, mss: u32) -> u32 {",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn initial_window_uses_negotiated_effective_mss()"
+      ]
+    },
+    {
+      "id": "6928-2-context-3",
+      "section": "2",
+      "quote": "This upper bound for the initial window size represents a change from RFC 3390 [RFC3390], which specified that the congestion window be initialized between 2 and 4 segments, depending on the MSS.",
+      "status": "context",
+      "reason": "Historical comparison noting RFC 3390's 2-4 segment initial window bound (audited under RFC 5681 Section 3.1)."
+    },
+    {
+      "id": "6928-2-first-rtt-and-handshake-no-growth",
+      "section": "2",
+      "quote": "This change applies to the initial window of the connection in the first round-trip time (RTT) of data transmission during or following the TCP three-way handshake. Neither the SYN/ACK nor its ACK in the three-way handshake should increase the initial window size.",
+      "status": "covered",
+      "reason": "Connection::accept_ack / accept_ack_inner (connection.rs:14139, 14369) skips congestion ACK growth when syn_ack is true (both active SYN/ACK and passive 3rd-leg ACK of SYN/ACK, including TFO SYN data; SYN-cookie materialization at connection.rs:2337-2341 also leaves cwnd at initial_window), and select_output_into caps first-RTT data flight at IW10; verified by connection_tests.rs::initial_window_uses_negotiated_effective_mss (active/passive post-3WHS cwnd invariance and bounded first-RTT flight) and iw10_transmit_idle_restart_and_data_rto.",
+      "target": "https://www.rfc-editor.org/rfc/rfc6928#section-2",
+      "evidence": [
+        "crates/stacks/ntcp/src/connection.rs::fn accept_ack(",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn initial_window_uses_negotiated_effective_mss()"
+      ]
+    },
+    {
+      "id": "6928-2-non-ethernet-mtu-study",
+      "section": "2",
+      "quote": "Note that all the test results described in this document were based on the regular Ethernet MTU of 1500 bytes. Future study of the effect of a different MTU may be needed to fully validate (1) above.",
+      "status": "exception",
+      "reason": "Research validation of non-Ethernet MTU impacts is an experiment-design task, not a transport algorithm requirement. Unit MSS/jumbo/path-budget vectors verify arithmetic only, not fairness or real-network validation; no deployment safety result is claimed.",
+      "target": "https://www.rfc-editor.org/rfc/rfc6928#section-2"
+    },
+    {
+      "id": "6928-2-context-4",
+      "section": "2",
+      "quote": "Furthermore, RFC 3390 states (and RFC 5681 [RFC5681] has similar text):",
+      "status": "context",
+      "reason": "Citation lead-in introducing the indented RFC 3390 / RFC 5681 SYN-loss quotation immediately below."
+    },
+    {
+      "id": "6928-2-rfc3390-syn-loss-quote",
+      "section": "2",
+      "quote": "If the SYN or SYN/ACK is lost, the initial window used by a sender after a correctly transmitted SYN MUST be one segment consisting of MSS bytes.",
+      "status": "exception",
+      "reason": "This is an indented quotation of the previous RFC3390 rule being revised, not a new RFC6928 mandate. Default RFC5681 loss requirement is separately evidenced; opt-in IW10 now retains IW after one committed SYN/SYNACK retry and reduces after more than one, without claiming physical loss proof.",
+      "target": "https://www.rfc-editor.org/rfc/rfc6928#section-2"
+    },
+    {
+      "id": "6928-2-context-5",
+      "section": "2",
+      "quote": "The proposed change to reduce the default retransmission timeout (RTO) to 1 second [RFC6298] increases the chance for spurious SYN or SYN/ACK retransmission, thus unnecessarily penalizing connections with RTT > 1 second if their initial window is reduced to 1 segment.",
+      "status": "context",
+      "reason": "Rationale explaining how RFC 6298's 1-second initial RTO increases spurious SYN/SYN-ACK retransmissions for RTT > 1 s paths, motivating the RECOMMENDED relaxation immediately below."
+    },
+    {
+      "id": "6928-2-syn-retrans-refrain-reset",
+      "section": "2",
+      "quote": "For this reason, it is RECOMMENDED that implementations refrain from resetting the initial window to 1 segment, unless there have been more than one SYN or SYN/ACK retransmissions or true loss detection has been made.",
+      "status": "covered",
+      "reason": "Under InitialWindow::Iw10, Connection::timeout (connection.rs:20363-20367) sets syn_loss_detected only when syn_retransmissions > 1 and refrains from calling on_timeout on the first SYN/SYN-ACK RTO; committed SYN/SYN-ACK transmission (connection.rs:19152-19158) increments syn_retransmissions and reduces cwnd to 1*SMSS via limit_restart(mss) and syn_loss_detected=true (also honored in accept_syn -> set_initial_mss at connection.rs:7138; rolled back by ControlUndo on cancelled reservations) only once syn_retransmissions > 1; verified for active SYN, passive SYN-ACK, 1 vs 2 retries, and failed OutputTooSmall encoding by connection_tests.rs::initial_window_syn_loss_and_output_retries_remain_conservative.",
+      "target": "https://www.rfc-editor.org/rfc/rfc6928#section-2",
+      "evidence": [
+        "crates/stacks/ntcp/src/connection.rs::fn initial_window(&self) -> u32 {",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn initial_window_syn_loss_and_output_retries_remain_conservative()"
+      ]
+    },
+    {
+      "id": "6928-2-context-6",
+      "section": "2",
+      "quote": "TCP implementations use slow start in as many as three different ways: (1) to start a new connection (the initial window); (2) to restart transmission after a long idle period (the restart window); and (3) to restart transmission after a retransmit timeout (the loss window). The change specified in this document affects the value of the initial window.",
+      "status": "context",
+      "reason": "Explanatory taxonomy distinguishing slow start's three roles (initial window, restart window, loss window) and framing the operative RW and LW rules immediately below."
+    },
+    {
+      "id": "6928-2-restart-window-optional",
+      "section": "2",
+      "quote": "Optionally, a TCP MAY set the restart window to the minimum of the value used for the initial window and the current value of cwnd (in other words, using a larger value for the restart window should never increase the size of cwnd).",
+      "status": "covered",
+      "reason": "Congestion::limit_restart (recovery.rs:3169) and Congestion::restart_after_idle (recovery.rs:3191-3205, computing self.cwnd = self.cwnd.min(self.initial_window()).min(window)) clamp cwnd to min(IW, cwnd) without ever increasing a smaller cwnd on idle restart (invoked by connection.rs:19394 and 4939; fast path demotes via fast_idle_restart_due at fast_path.rs:752, 1145, 1312, 1601); verified on wire idle bursts despite received data and emitted pure ACKs by connection_tests.rs::iw10_transmit_idle_restart_and_data_rto and on grown/reduced cwnd and MSS changes by recovery.rs::iw10_bounds_mss_changes_timeout_and_idle_restart.",
+      "target": "https://www.rfc-editor.org/rfc/rfc6928#section-2",
+      "evidence": [
+        "crates/stacks/ntcp/src/recovery.rs::pub(crate) fn limit_restart(&mut self, window: u32) { self.cwnd = self.cwnd.min(window); }",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn iw10_transmit_idle_restart_and_data_rto()"
+      ]
+    },
+    {
+      "id": "6928-2-loss-window-one-mss",
+      "section": "2",
+      "quote": "These changes do NOT change the loss window, which must remain 1 segment of MSS bytes (to permit the lowest possible window size in the case of severe congestion).",
+      "status": "covered",
+      "reason": "Congestion::on_timeout (recovery.rs:3157) unconditionally resets cwnd to 1*self.mss regardless of InitialWindow::Iw10 (further bounded by limit_loss_window at connection.rs:20483 if path MSS dropped); verified on wire RTO retransmission and blocked subsequent output by connection_tests.rs::iw10_transmit_idle_restart_and_data_rto and across MSS vectors by recovery.rs::iw10_bounds_mss_changes_timeout_and_idle_restart.",
+      "target": "https://www.rfc-editor.org/rfc/rfc6928#section-2",
+      "evidence": [
+        "crates/stacks/ntcp/src/recovery.rs::pub(crate) fn on_timeout(&mut self, flight: u32, highest_sent: Seq) {",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn iw10_transmit_idle_restart_and_data_rto()"
+      ]
+    },
+    {
+      "id": "6928-2-rw-fallback-4kb",
+      "section": "2",
+      "quote": "Furthermore, to limit any negative effect that a larger initial window may have on links with limited bandwidth or buffer space, implementations SHOULD fall back to RFC 3390 for the restart window (RW) if any packet loss is detected during either the initial window or a restart window, and more than 4 KB of data is sent.",
+      "status": "covered",
+      "reason": "Connection tracks initial and idle-restart IW10 epochs via IwState { Inactive, Open, Retiring } and Cold::iw_epoch across both slow path (record_iw_epoch_fresh, accept_ack_inner retiring iw_epoch = None on ack.at_or_after(epoch.end) to prevent 4 GiB sequence-wrap aliasing, and note_iw_loss) and pipelined/GSO/single-flight/live-graduated fast path (fast_path_on_pipelined_tx, fast_path_on_pipelined_ack, fast_path_flush_single_flight_cc, fast_path_sync_from_hot, fast_path_commit_staged_fast_flights via advance_iw_epoch_ack, with FreshState save/restore in connection_local_repair.rs); whenever loss is detected during an IW or RW epoch that sent > 4096 bytes, iw_fallback latches true so Connection::restart_window falls back to RFC 3390 / RFC 5681 RW. Verified by connection_tests.rs::iw10_loss_fallback_boundaries_restart_and_new_ack_timer, connection_tests.rs::iw10_epoch_retires_on_end_ack_preventing_4gib_wrap_aliasing, and fast_path.rs::iw10_fast_path_epoch_burst_clean_ack_and_live_graduation.",
+      "target": "https://www.rfc-editor.org/rfc/rfc6928#section-2",
+      "evidence": [
+        "crates/stacks/ntcp/src/connection.rs::fn restart_window(&self) -> u32 {",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn iw10_loss_fallback_boundaries_restart_and_new_ack_timer() {"
+      ]
+    },
+    {
+      "id": "6928-2-follow-rfc6298",
+      "section": "2",
+      "quote": "Implementations must also follow RFC 6298 [RFC6298] in order to avoid spurious RTO as described in Section 9.",
+      "status": "exception",
+      "reason": "IW10 with default or configured >=1s sampled floor inherits implemented RFC6298 estimator, Karn-safe causal-round sampling, selected loss timer, per-copy age/boundary safeguards and backoff. Evidence: rto_variable_packets_partial_ack_fresh_tail_and_failed_output, rtt_cadence_continuous_delayed_stretched_and_same_tick, iw10_loss_fallback_boundaries_restart_and_new_ack_timer and tlp_small_rto_floor_preserves_initial_and_syn_timeout_guard. Scope exception only for IW10 combined with explicitly user-selected subsecond rto_min_us: approved Linux compatibility departs from RFC6298 section2.4 SHOULD rounding and may be more aggressive; no universal inherited RFC6298 MUST pass is claimed. Default1s, initial1s and post-SYN-timeout3s safeguards remain.",
+      "target": "https://www.rfc-editor.org/rfc/rfc6928#section-2"
+    },
+    {
+      "id": "6928-3-context-1",
+      "section": "3",
+      "quote": "The HTTP 1.1 specification allows only two simultaneous connections per domain, while web browsers open more simultaneous TCP connections [Ste08], partly to circumvent the small initial window in order to speed up the loading of web pages as described above.",
+      "status": "context",
+      "reason": "Background observation on HTTP 1.1's two-connection limit and browsers opening additional concurrent TCP connections [Ste08]."
+    },
+    {
+      "id": "6928-3-content-provider-concurrency",
+      "section": "3",
+      "quote": "When web browsers open simultaneous TCP connections to the same destination, they are working against TCP's congestion control mechanisms [FF99]. Combining this behavior with larger initial windows further increases the burstiness and unfairness to other traffic in the network. If a larger initial window causes harm to any other flows, then local application tuning will reveal that having fewer concurrent connections yields better performance for some users. Any content provider deploying IW10 in conjunction with content distributed across multiple domains is explicitly encouraged to perform measurement experiments to detect such problems, and to consider reducing the number of concurrent connections used to retrieve their content.",
+      "status": "exception",
+      "reason": "Content-provider actor must measure domain-sharded application concurrency and consider reducing parallel retrievals. This TCP library is neither a content provider nor an HTTP scheduling implementation; sender implementation obligations remain audited; stack-vendor deployment monitoring is separately excluded, not satisfied.",
+      "target": "https://www.rfc-editor.org/rfc/rfc6928#section-3"
+    },
+    {
+      "id": "6928-3-initial-receive-window-10-segs",
+      "section": "3",
+      "quote": "Some implementations advertise a small initial receive window (Table 2 in [Duk10]), effectively limiting how much window a remote host may use. In order to realize the full benefit of the large initial window, implementations are encouraged to advertise an initial receive window of at least 10 segments, except for the circumstances where a larger initial window is deemed harmful. (See Section 8 below.)",
+      "status": "covered",
+      "reason": "Connection::new_inner initializes syn_window = receive_capacity.min(65535) as u16 (connection.rs:1847; default receive_capacity = 65536 across ConnectionConfig::default(), ntcp-native::NetworkConfig::new, ntcp-socket::SocketConfig::new, and SYN_COOKIE_WNDTAB, advertising 65535 >= 10*1460) and Connection::advertised_window(true) (connection.rs:15387-15389) emits it on SYN and SYN-ACK while allowing smaller configured capacities per Section 8; verified for both active SYN and passive SYN-ACK by connection_tests.rs::iw10_initial_receive_window_and_manual_slow_link.",
+      "target": "https://www.rfc-editor.org/rfc/rfc6928#section-3",
+      "evidence": [
+        "crates/stacks/ntcp/src/connection.rs::fn advertised_window(&self, syn: bool) -> u16 {",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn iw10_initial_receive_window_and_manual_slow_link()"
+      ]
+    },
+    {
+      "id": "6928-3-context-2",
+      "section": "3",
+      "quote": "The TCP Selective Acknowledgment (SACK) option [RFC2018] was thought to be required in order for the larger initial window to perform well. But measurements from both a testbed and live tests showed that IW=10 without the SACK option outperforms IW=3 with the SACK option [CW10].",
+      "status": "context",
+      "reason": "Informative measurement observation noting that IW=10 without SACK still outperformed IW=3 with SACK [CW10] (ntcp supports IW10 both with and without RFC 2018 SACK)."
+    },
+    {
+      "id": "6928-4-context-1",
+      "section": "4",
+      "quote": "The TCP congestion window was introduced as part of the congestion control algorithm by Van Jacobson in 1988 [Jac88]. The initial value of one segment was used as the starting point for newly established connections to probe the available bandwidth on the network. Today's Internet is dominated by web traffic running on top of short-lived TCP connections [IOR2009]. The relatively small initial window has become a limiting factor for the performance of many web applications. The global Internet has continued to grow, both in speed and penetration. According to the latest report from Akamai [AKAM10], the global broadband (> 2 Mbps) adoption has surpassed 50%, propelling the average connection speed to reach 1.7 Mbps, while the narrowband (< 256 Kbps) usage has dropped to 5%. In contrast, TCP's initial window has remained 4 KB for a decade [RFC2414], corresponding to a bandwidth utilization of less than 200 Kbps per connection, assuming an RTT of 200 ms. A large proportion of flows on the Internet are short web transactions over TCP and complete before exiting TCP slow start. Speeding up the TCP flow startup phase, including circumventing the initial window limit, has been an area of active research (see [Sch08] and Section 3.4 of [RFC6077]). Numerous proposals exist [LAJW07] [RFC4782] [PRAKS02] [PK98]. Some require router support [RFC4782] [PK98], hence are not practical for the public Internet. Others suggested bold, but often radical ideas, likely requiring more years of research before standardization and deployment. In the mean time, applications have responded to TCP's \"slow\" start. Web sites use multiple subdomains [Bel10] to circumvent HTTP 1.1 regulation on two connections per physical host [RFC2616]. As of today, major web browsers open multiple connections to the same site (up to six connections per domain [Ste08] and the number is growing). This trend is to remedy HTTP serialized download to achieve parallelism and higher performance. But it also implies that today most access links are severely under-utilized, hence having multiple TCP connections improves performance most of the time. While raising the initial congestion window may cause congestion for certain users of these browsers,",
+      "status": "context",
+      "reason": "Historical background on Jacobson's initial 1-segment cwnd [Jac88], short web flows, Akamai broadband growth [AKAM10], RFC 2414's 4 KB IW, prior startup research proposals, and browser multi-connection sharding."
+    },
+    {
+      "id": "6928-4-browser-http11-concurrency",
+      "section": "4",
+      "quote": "we argue that the browsers and other application need to respect HTTP 1.1 regulation and stop increasing the number of simultaneous TCP connections.",
+      "status": "exception",
+      "reason": "HTTP browser/application concurrency actor, not a TCP transport library. ntcp does not create HTTP requests or allocate domains; no application-concurrency conformance is claimed. IW10 sender implementation obligations remain audited; vendor monitoring is separately excluded, not satisfied.",
+      "target": "https://www.rfc-editor.org/rfc/rfc6928#section-4"
+    },
+    {
+      "id": "6928-4-context-2",
+      "section": "4",
+      "quote": "We believe a modest increase of the initial window will help to stop this trend and provide the best interim solution to improve overall user performance and reduce the server, client, and network load. Note that persistent connections and pipelining are designed to address some of the above issues with HTTP [RFC2616]. Their presence does not diminish the need for a larger initial window, e.g., data from the Chrome browser shows that 35% of HTTP requests are made on new TCP connections. Our test data also shows significant latency reduction with the large initial window even in conjunction with these two HTTP features [Duk10]. Also note that packet pacing has been suggested as a possible mechanism to avoid large bursts and their associated harm [VH97].",
+      "status": "context",
+      "reason": "Background commentary on HTTP persistent connections/pipelining (Chrome 35% new-connection statistic) and historical mention of packet pacing [VH97]."
+    },
+    {
+      "id": "6928-4-pacing-not-required",
+      "section": "4",
+      "quote": "Pacing is not required in this proposal due to a strong preference for a simple solution.",
+      "status": "exception",
+      "reason": "Explicitly optional/non-required pacing; no pacing implementation is claimed. Absence of pacing cannot waive IW10 byte bound, loss window, fallback or monitoring requirements.",
+      "target": "https://www.rfc-editor.org/rfc/rfc6928#section-4"
+    },
+    {
+      "id": "6928-4-context-3",
+      "section": "4",
+      "quote": "We suspect for packet bursts of a moderate size, packet pacing will not be necessary. This seems to be confirmed by our test results. More discussion of the increase in initial window, including the choice of 10 segments, can be found in [Duk10] and [CD10].",
+      "status": "context",
+      "reason": "Informative rationale on moderate bursts without pacing and references to [Duk10] and [CD10]."
+    },
+    {
+      "id": "6928-5.1-context-1",
+      "section": "5.1",
+      "quote": "An increase of the initial window from 3 segments to 10 segments reduces the total transfer time for data sets greater than 4 KB by up to 4 round trips. The table below compares the number of round trips between IW=3 and IW=10 for different transfer sizes, assuming infinite bandwidth, no packet loss, and the standard delayed ACKs with large delayed-ACK timer. --------------------------------------- | total segments | IW=3 | IW=10 | --------------------------------------- | 3 | 1 | 1 | | 6 | 2 | 1 | | 10 | 3 | 1 | | 12 | 3 | 2 | | 21 | 4 | 2 | | 25 | 5 | 2 | | 33 | 5 | 3 | | 46 | 6 | 3 | | 51 | 6 | 4 | | 78 | 7 | 4 | | 79 | 8 | 4 | | 120 | 8 | 5 | | 127 | 9 | 5 | --------------------------------------- For example, with the larger initial window, a transfer of 32 segments of data will require only 2 rather than 5 round trips to complete.",
+      "status": "context",
+      "reason": "Analytical RTT-reduction comparison table between IW=3 and IW=10 (3 to 127 segments) and worked 32-segment latency example; no normative protocol rules."
+    },
+    {
+      "id": "6928-5.2-context-1",
+      "section": "5.2",
+      "quote": "RFC 3390 stated that the main motivation for increasing the initial window to 4 KB was to speed up connections that only transmit a small amount of data, e.g., email and web. The majority of transfers back then were less than 4 KB and could be completed in a single RTT [All00]. Since RFC 3390 was published, web objects have gotten significantly larger [Chu09] [RJ10]. Today only a small percentage of web objects (e.g., 10% of Google's search responses) can fit in the 4 KB initial window. The average HTTP response size of gmail.com, a highly scripted web site, is 8 KB (Figure 1 in [Duk10]). The average web page, including all static and dynamic scripted web objects on the page, has seen even greater growth in size [RJ10]. HTTP pipelining [RFC2616] and new web transport protocols such as SPDY [SPDY] allow multiple web objects to be sent in a single transaction, potentially benefiting from an even larger initial window in order to transfer an entire web page in a small number of round trips.",
+      "status": "context",
+      "reason": "Historical motivation comparing RFC 3390's 4 KB object sizes against larger web responses (Google search, Gmail, HTTP pipelining, SPDY); no normative protocol rules."
+    },
+    {
+      "id": "6928-5.3-context-1",
+      "section": "5.3",
+      "quote": "A greater-than-3-segment initial window increases the chance to recover packet loss through Fast Retransmit rather than the lengthy initial RTO [RFC5681]. This is because the fast retransmit algorithm requires three duplicate ACKs as an indication that a segment has been lost rather than reordered. While newer loss recovery techniques such as Limited Transmit [RFC3042] and Early Retransmit [RFC5827] have been proposed to help speeding up loss recovery from a smaller window, both algorithms can still benefit from the larger initial window because of a better chance to receive more ACKs.",
+      "status": "context",
+      "reason": "Analytical discussion of improved Fast Retransmit opportunity vs RTO with IW > 3 (cross-referencing RFC 5681, RFC 3042, RFC 5827); no normative protocol rules."
+    },
+    {
+      "id": "6928-6-context-1",
+      "section": "6",
+      "quote": "Connection The larger bursts from an increase in the initial window may cause buffer overrun and packet drop in routers with small buffers, or routers experiencing congestion. This could result in unnecessary retransmit timeouts. For a large-window connection that is able to recover without a retransmit timeout, this could result in an unnecessarily early transition from the slow-start to the congestion-avoidance phase of the window increase algorithm. Premature segment drops are unlikely to occur in uncongested networks with sufficient buffering, or in moderately congested networks where the congested router uses active queue management (such as Random Early Detection [FJ93] [RFC2309] [RFC3150]). Insufficient buffering is more likely to exist in the access routers connecting slower links. A recent study of access router buffer size [DGHS07] reveals the majority of access routers provision enough buffer for 130 ms or longer, sufficient to cover a burst of more than 10 packets at 1 Mbps speed, but possibly not sufficient for browsers opening simultaneous connections. A testbed study [CW10] on the effect of the larger initial window with five simultaneously opened connections revealed that, even with limited buffer size on slow links, IW=10 still reduced the total latency of web transactions, although at the cost of higher packet drop rates as compared to IW=3. Some TCP connections will receive better performance with the larger initial window, even if the burstiness of the initial window results in premature segment drops. This will be true if (1) the TCP connection recovers from the segment drop without a retransmit timeout, and (2) the TCP connection is ultimately limited to a small congestion window by either network congestion or by the receiver's advertised window.",
+      "status": "context",
+      "reason": "Analytical discussion of individual-connection disadvantages (small router buffers, AQM/RED [FJ93, RFC2309, RFC3150], access router buffer study [DGHS07], testbed study [CW10], and premature-drop tradeoffs); no normative protocol rules."
+    },
+    {
+      "id": "6928-7-context-1",
+      "section": "7",
+      "quote": "An increase in the initial window may increase congestion in a network. However, since the increase is one time only (at the beginning of a connection), and the rest of TCP's congestion backoff mechanism remains in place, it's unlikely the increase by itself will render a network in a persistent state of congestion, or even congestion collapse. This seems to have been confirmed by the large-scale web experiments described later. It should be noted that the above may not hold if applications open a large number of simultaneous connections. Until this proposal is widely deployed, a fairness issue may exist between flows adopting a larger initial window vs. flows that are compliant with RFC 3390.",
+      "status": "context",
+      "reason": "Analytical discussion of network congestion risk, one-time startup increase vs persistent congestion/collapse, multi-connection caveats, and RFC 3390 vs IW10 fairness."
+    },
+    {
+      "id": "6928-7-fairness-further-study",
+      "section": "7",
+      "quote": "Although no severe unfairness has been detected on all the known tests so far, further study on this topic may be warranted.",
+      "status": "exception",
+      "reason": "Fairness evaluation between IW10 and baseline flows is a network research/experiment task. No empirical fairness evidence is claimed for this library; opt-in deployment monitoring is excluded from this implementation audit, not satisfied; bounded cache/fallback is implemented.",
+      "target": "https://www.rfc-editor.org/rfc/rfc6928#section-7"
+    },
+    {
+      "id": "6928-7-context-2",
+      "section": "7",
+      "quote": "Some of the discussions from RFC 3390 are still valid for IW=10. Moreover, it is worth noting that although TCP NewReno increases the chance of duplicate segments when trying to recover multiple packet losses from a large window, the wide support of the TCP Selective Acknowledgment (SACK) option [RFC2018] in all major OSes today should keep the volume of duplicate segments in check. Recent measurements [Get11] provide evidence of extremely large queues (in the order of one second or more) at access networks of the Internet. While a significant part of the buffer bloat is contributed by large downloads/uploads such as video files, emails with large attachments, backups and download of movies to disk, some of the problem is also caused by web browsing of image-heavy sites [Get11]. This queuing delay is generally considered harmful for responsiveness of latency-sensitive traffic such as DNS queries, Address Resolution Protocol (ARP), DHCP, Voice over IP (VoIP), and gaming. IW=10 can exacerbate this problem when doing short downloads, such as web browsing [Get11-1]. The mitigations proposed for the broader problem of buffer bloating are also applicable in this case, such as the use of Explicit Congestion Notification (ECN), Active Queue Management (AQM) schemes [CoDel], and traffic classification (QoS).",
+      "status": "context",
+      "reason": "Informative discussion referencing RFC 3390, NewReno vs SACK duplicate-segment volume, and bufferbloat [Get11, Get11-1] with general ECN/AQM [CoDel]/QoS mitigations."
+    },
+    {
+      "id": "6928-8-context-1",
+      "section": "8",
+      "quote": "Much of the negative impact from an increase in the initial window is likely to be felt by users behind slow links with limited buffers.",
+      "status": "context",
+      "reason": "Problem statement identifying users behind slow links with limited buffers as most exposed to larger initial bursts."
+    },
+    {
+      "id": "6928-8-slow-link-small-rwnd",
+      "section": "8",
+      "quote": "The negative impact can be mitigated by hosts directly connected to a low-speed link advertising an initial receive window smaller than 10 segments. This can be achieved either through manual configuration by the users or through the host stack auto-detecting the low-bandwidth links.",
+      "status": "covered",
+      "reason": "Manual configuration via ConnectionConfig::receive_capacity (connection.rs:1847, 15387-15389; also configurable via SO_RCVBUF / tcp.rmem in ntcp-socket) advertises an initial receive window smaller than 10*MSS on both SYN and SYN-ACK; verified with receive_capacity=4000 and mss=1000 advertising 4 segments on both handshake directions by connection_tests.rs::iw10_initial_receive_window_and_manual_slow_link (manual configuration selected; no low-bandwidth link autodetection claimed).",
+      "target": "https://www.rfc-editor.org/rfc/rfc6928#section-8",
+      "evidence": [
+        "crates/stacks/ntcp/src/connection.rs::fn advertised_window(&self, syn: bool) -> u16 {",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn iw10_initial_receive_window_and_manual_slow_link()"
+      ]
+    },
+    {
+      "id": "6928-8-context-2",
+      "section": "8",
+      "quote": "Additional suggestions to improve the end-to-end performance of slow links can be found in RFC 3150 [RFC3150].",
+      "status": "context",
+      "reason": "Informative cross-reference to RFC 3150 (BCP 48) for additional slow-link guidance."
+    },
+    {
+      "id": "6928-9-context-1",
+      "section": "9",
+      "quote": "A large initial window increases the chance of spurious RTO on a low-bandwidth path, because the packet transmission time will dominate the round-trip time.",
+      "status": "context",
+      "reason": "Problem statement explaining how serialization delay on low-bandwidth paths increases spurious RTO risk with IW10."
+    },
+    {
+      "id": "6928-9-rto-restart-on-new-ack",
+      "section": "9",
+      "quote": "To minimize spurious retransmissions, implementations MUST follow RFC 6298 [RFC6298] to restart the retransmission timer with the current value of RTO for each ACK received that acknowledges new data.",
+      "status": "covered",
+      "reason": "Connection::accept_ack / accept_ack_inner (connection.rs:14301-14368, 14415-14422) updates the RFC 6298 RTT/RTO estimator on eligible advancing ACKs and restarts rto_deadline = Some(self.now.saturating_add(self.rto())) whenever flight() != 0 while clearing rto_deadline when drained (and pipelined fast path updates last_ack_progress_instant at fast_path.rs:2651 to anchor RTO at fast_path.rs:2166 and connection.rs:21906); verified under IW10 across divided/delayed advancing ACKs, non-restarting duplicate ACKs, and final-ACK cancellation by connection_tests.rs::iw10_loss_fallback_boundaries_restart_and_new_ack_timer.",
+      "target": "https://www.rfc-editor.org/rfc/rfc6928#section-9",
+      "evidence": [
+        "crates/stacks/ntcp/src/connection.rs::fn accept_ack(",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn iw10_loss_fallback_boundaries_restart_and_new_ack_timer()"
+      ]
+    },
+    {
+      "id": "6928-9-context-2",
+      "section": "9",
+      "quote": "For a more detailed discussion, see RFC 3390, Section 6.",
+      "status": "context",
+      "reason": "Informative cross-reference to RFC 3390 Section 6."
+    },
+    {
+      "id": "6928-10-context-1",
+      "section": "10",
+      "quote": "In this section, we summarize our findings from large-scale Internet experiments with an initial window of 10 segments conducted via Google's front-end infrastructure serving a diverse set of applications. We present results from two data centers, each chosen because of the specific characteristics of subnets served: AvgDC has connection bandwidths closer to the worldwide average reported in [AKAM10], with a median connection speed of about 1.7 Mbps; SlowDC has a larger proportion of traffic from slow-bandwidth subnets with nearly 20% of traffic from connections below 100 Kbps; and a third was below 256 Kbps. Guided by measurements data, we answer two key questions: what is the latency benefit when TCP connections start with a higher initial window, and on the flip side, what is the cost?",
+      "status": "context",
+      "reason": "Experimental methodology overview for Google's AvgDC and SlowDC cluster measurements; no normative protocol rules."
+    },
+    {
+      "id": "6928-10.1-context-1",
+      "section": "10.1",
+      "quote": "The average web search latency improvement over all responses in AvgDC is 11.7% (68 ms) and 8.7% (72 ms) in SlowDC. We further analyzed the data based on traffic characteristics and subnet properties such as bandwidth (BW), round-trip time (RTT), and bandwidth-delay product (BDP). The average response latency improved across the board for a variety of subnets with the largest benefits of over 20% from high RTT and high BDP networks, wherein most responses can fit within the pipe. Correspondingly, responses from low RTT paths experienced the smallest improvements -- about 5%. Contrary to what we expected, responses from low-bandwidth subnets experienced the best latency improvements (between 10-20%) in the 0-56 Kbps and 56-256 Kbps buckets. We speculate low-BW networks observe improved latency for two plausible reasons: 1) fewer slow-start rounds: unlike many large-BW networks, low-BW subnets with dial-up modems have inherently large RTTs; and 2) faster loss recovery: an initial window larger than 3 segments increases the chances of a lost packet to be recovered through Fast Retransmit as opposed to a lengthy RTO. Responses of different sizes benefited to varying degrees; those larger than 3 segments naturally demonstrated larger improvements, because they finished in fewer rounds in slow start as compared to the baseline. In our experiments, response sizes less than or equal to 3 segments also demonstrated small latency benefits. To find out how individual subnets performed, we analyzed average latency at a /24 subnet level (an approximation to a user base that is offered similar set of services by a common ISP). We find that, even at the subnet granularity, latency improved at all quantiles ranging from 5-11%.",
+      "status": "context",
+      "reason": "Empirical latency-improvement results across BW, RTT, BDP, response-size, and /24 subnet buckets; no normative protocol rules."
+    },
+    {
+      "id": "6928-10.2-context-1",
+      "section": "10.2",
+      "quote": "To quantify the cost of raising the initial window, we analyzed the data specifically for subnets with low bandwidth and BDP, retransmission rates for different kinds of applications, as well as latency for applications operating with multiple concurrent TCP connections. From our measurements, we found no evidence of negative latency impacts that correlate to BW or BDP alone, but in fact both kinds of subnets demonstrated latency improvements across averages and quantiles. As expected, the retransmission rate increased modestly when operating with larger initial congestion window. The overall increase in AvgDC is 0.3% (from 1.98% to 2.29%) and in SlowDC is 0.7% (from 3.54% to 4.21%). In our investigation, with the exception of one application, the larger window resulted in a retransmission increase of less than 0.5% for services in the AvgDC. The exception is the Maps application that operates with multiple concurrent TCP connections, which increased its retransmission rate by 0.9% in AvgDC and 1.85% in SlowDC (from 3.94% to 5.79%). In our experiments, the percentage of traffic experiencing retransmissions did not increase significantly, e.g., 90% of web search and maps experienced zero retransmission in SlowDC (percentages are higher for AvgDC); a break up of retransmissions by percentiles indicate that most increases come from the portion of traffic already experiencing retransmissions in the baseline with initial window of 3 segments. One of the worst-case scenarios where latency can be adversely impacted due to bottleneck buffer overflow is represented by traffic patterns from applications using multiple concurrent TCP connections, all operating with a large initial window. Our investigation shows that such a traffic pattern has not been a problem in AvgDC where all these applications, specifically maps and image thumbnails, demonstrated improved latencies varying from 2-20%. In the case of SlowDC, while these applications continued showing a latency improvement in the mean, their latencies in higher quantiles (96 and above for maps) indicated instances where latency with larger window is worse than the baseline, e.g., the 99% latency for maps has increased by 2.3% (80 ms) when compared to the baseline. There is no evidence from our measurements that such a cost on latency is a result of subnet bandwidth alone. Although we have no way of knowing from our data, we conjecture that the amount of buffering at bottleneck links plays a key role in the performance of these applications. Further details on our experiments and analysis can be found in [Duk10] and [DCCM10].",
+      "status": "context",
+      "reason": "Empirical retransmission-rate and tail-latency cost measurements from AvgDC and SlowDC (including multi-connection Maps quantiles); no normative protocol rules."
+    },
+    {
+      "id": "6928-11-context-1",
+      "section": "11",
+      "quote": "Besides the large-scale Internet experiments described above, a number of other studies have been conducted on the effects of IW10 in various environments. These tests were summarized below, with more discussion in Appendix A. A complete list of tests conducted, with their results and related studies, can be found at the [IW10] link. 1. [Sch08] described an earlier evaluation of various Fast Startup approaches, including the \"Initial-Start\" of 10 MSS. 2. [DCCM10] presented the result from Google's large-scale IW10 experiments, with a focus on areas with highly multiplexed links or limited broadband deployment such as Africa and South America. 3. [CW10] contained a testbed study on IW10 performance over slow links. It also studied how short flows with a larger initial window might affect the throughput performance of other coexisting, long-lived, bulk data transfers. 4. [Sch11] compared IW10 against a number of other fast startup schemes, and concluded that IW10 works rather well and is also quite fair. 5. [JNDK10] and later [JNDK10-1] studied the effect of IW10 over cellular networks. 6. [AERG11] studied the effect of larger sizes of initial congestion windows, among other things, on end users' page load time from Yahoo!'s Content Delivery Network.",
+      "status": "context",
+      "reason": "Literature survey summarizing six external IW10 studies ([Sch08], [DCCM10], [CW10], [Sch11], [JNDK10/10-1], [AERG11]); no normative protocol rules."
+    },
+    {
+      "id": "6928-12-further-experiments-default",
+      "section": "12",
+      "quote": "Further experiments are required before a larger initial window shall be enabled by default in the Internet. The existing measurement results indicate that this does not cause significant harm to other traffic. However, widespread use in the Internet could reveal issues not known yet, e.g., regarding fairness or impact on latency-sensitive traffic such as VoIP.",
+      "status": "exception",
+      "reason": "Internet-wide default experiment/research prerequisite is outside a library annotation audit: the core default stays RFC5681 and its default prohibition is separately evidenced; ntcp-native's NetworkConfig::new and ntcp-socket's SocketConfig::new enable IW10 by default to match Linux, whose IW10 default is the deployed experiment the RFC describes. Researchers/deployers still owe experiments before broader default enablement; this is not a safety waiver for opt-in sender obligations.",
+      "target": "https://www.rfc-editor.org/rfc/rfc6928#section-12"
+    },
+    {
+      "id": "6928-12-context-1",
+      "section": "12",
+      "quote": "Therefore, special care is needed when using this experimental TCP extension, in particular on large-scale systems originating a significant amount of Internet traffic or on large numbers of individual consumer-level systems that have similar aggregate impact.",
+      "status": "context",
+      "reason": "Cautionary transition advising special care on large-scale or high-aggregate deployments before the specific operational recommendations immediately below."
+    },
+    {
+      "id": "6928-12-before-after-monitoring",
+      "section": "12",
+      "quote": "Anyone (stack vendors, network administrators, etc.) turning on a larger initial window SHOULD ensure that the performance is monitored before and after that change.",
+      "status": "exception",
+      "reason": "Explicit user-approved implementation-audit scope exception: before/after performance monitoring is owed by the vendor/operator enabling IW10 in a deployment, not by the runtime implementation audit. No deployment measurements or satisfaction are claimed. IW10 remains default-disabled and user-selected; bounded sender cache/fallback and timer obligations retain implementation evidence. Deployment actor must still monitor before/after enabling IW10 or justify a SHOULD departure; external instrumentation suffices.",
+      "target": "https://www.rfc-editor.org/rfc/rfc6928#section-12"
+    },
+    {
+      "id": "6928-12-key-metrics-initial-burst",
+      "section": "12",
+      "quote": "Key metrics to monitor are the rate of packet losses, ECN marking, and segment retransmissions during the initial burst.",
+      "status": "exception",
+      "reason": "Explicit user-approved implementation-audit scope exception: deployment actors enabling IW10 must monitor initial-burst packet-loss, ECN-marking and retransmission rates using deployment instrumentation. This audit excludes descriptions/evidence of deployment monitoring, not implementation loss/ECN/retransmission behavior or bounded sender fallback. No rates, production measurements or deployment satisfaction are claimed; no mandatory built-in telemetry API is inferred.",
+      "target": "https://www.rfc-editor.org/rfc/rfc6928#section-12"
+    },
+    {
+      "id": "6928-12-sender-cache-fallback",
+      "section": "12",
+      "quote": "The sender SHOULD cache such information about connection setups using an initial window larger than allowed by RFC 3390, and new connections SHOULD fall back to the initial window allowed by RFC 3390 if there is evidence of performance issues.",
+      "status": "covered",
+      "reason": "Connection tracks initial-window burst loss across slow path and pipelined/GSO/single-flight/live-graduated fast path via IwState and Cold::iw_epoch (retiring iw_epoch on ack.at_or_after(epoch.end) to prevent 4 GiB wrap aliasing), setting iw_setup_loss and one-shot iw_setup_loss_pending on initial-window loss; Endpoint::refresh consumes take_iw_setup_loss() once into its bounded FIFO setup_loss_cache (preventing evicted stale keys from re-inserting or holding refresh_work_held), and Endpoint::new_connection falls back new connections for cached peers to InitialWindow::Rfc5681. Verified by endpoint.rs::iw10_setup_loss_cache_is_bounded_and_selects_fallback, endpoint.rs::iw10_setup_loss_cache_one_shot_no_eviction_thrash, and fast_path.rs::iw10_fast_path_epoch_burst_clean_ack_and_live_graduation.",
+      "target": "https://www.rfc-editor.org/rfc/rfc6928#section-12",
+      "evidence": [
+        "crates/stacks/ntcp/src/endpoint.rs::fn new_connection(",
+        "crates/stacks/ntcp/src/endpoint.rs::fn iw10_setup_loss_cache_is_bounded_and_selects_fallback() {"
+      ]
+    },
+    {
+      "id": "6928-12-cache-design-experiments",
+      "section": "12",
+      "quote": "Further experiments are needed on the design of such a cache and corresponding heuristics.",
+      "status": "exception",
+      "reason": "Research invitation to evaluate sender cache designs, not permission to omit the preceding sender-cache/fallback SHOULD. That implementation obligation is addressed by bounded loss-inference cache/fallback; this record only excludes publication/experimental study from TCP runtime role.",
+      "target": "https://www.rfc-editor.org/rfc/rfc6928#section-12"
+    },
+    {
+      "id": "6928-12-other-relevant-metrics",
+      "section": "12",
+      "quote": "Other relevant metrics that may indicate a need to reduce the IW include an increased overall percentage of packet loss or segment retransmissions as well as application-level metrics such as reduced data transfer completion times or impaired media quality.",
+      "status": "exception",
+      "reason": "Operational/application metric assessment includes transfer completion and media quality, not observable inside this transport library alone. Deployment operators must compare workload behavior; no such deployment has been audited. Bounded sender cache/fallback is implemented; vendor initial-burst monitoring remains TODO.",
+      "target": "https://www.rfc-editor.org/rfc/rfc6928#section-12"
+    },
+    {
+      "id": "6928-12-non-iw10-and-voip-awareness",
+      "section": "12",
+      "quote": "It is important also to take into account hosts that do not implement a larger initial window. Furthermore, any deployment of IW10 should be aware that there are potential side effects to real-time traffic (such as VoIP).",
+      "status": "exception",
+      "reason": "Deployment experiment designers must assess mixed-IW and real-time cross-traffic; this library does not operate the network experiment or VoIP workload. No deployment safety evidence is claimed. Default prohibition and sender fallback/monitoring retain their own records.",
+      "target": "https://www.rfc-editor.org/rfc/rfc6928#section-12"
+    },
+    {
+      "id": "6928-12-user-fallback-rfc3390",
+      "section": "12",
+      "quote": "If users observe any significant deterioration of performance, they SHOULD fall back to an initial window as allowed by RFC 3390 for safety reasons.",
+      "status": "exception",
+      "reason": "Conditional instruction to deployment users observing service deterioration: they must disable IW10/use RFC3390 at deployment. This library neither observes application media quality nor operates a deployment; users can select Rfc5681 per ConnectionConfig. No deployment result is claimed; Bounded inferred-loss sender cache/fallback is implemented; vendor deployment monitoring is excluded from this implementation audit, not satisfied.",
+      "target": "https://www.rfc-editor.org/rfc/rfc6928#section-12"
+    },
+    {
+      "id": "6928-12-default-disabled-without-monitoring",
+      "section": "12",
+      "quote": "An increased initial window MUST NOT be turned on by default on systems without such monitoring capabilities.",
+      "status": "covered",
+      "reason": "Core ntcp defaults InitialWindow::default(), ConnectionConfig::default().initial_window, and EndpointConfig::default().connection.initial_window to InitialWindow::Rfc5681 (recovery.rs:200, connection.rs:420), verified by connection_tests.rs::initial_window_uses_negotiated_effective_mss; Linux-compatibility adapter presets ntcp-native::NetworkConfig::new (crates/adapters/ntcp-native/src/config.rs:99) and ntcp-socket::SocketConfig::new (crates/adapters/ntcp-socket/src/config.rs:136) intentionally opt into InitialWindow::Iw10 matching Linux TCP_INIT_CWND=10 while exposing live TransportInfo/TCP_INFO/LossCounters/stack_counters, Endpoint::setup_loss_cache, and explicit Rfc5681 override (tcp.initial_window=rfc5681).",
+      "target": "https://www.rfc-editor.org/rfc/rfc6928#section-12",
+      "evidence": [
+        "crates/stacks/ntcp/src/recovery.rs::pub(crate) fn bytes(self, mss: u32) -> u32 {",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn initial_window_uses_negotiated_effective_mss()"
+      ]
+    },
+    {
+      "id": "6928-12-tcpm-measurement-reports",
+      "section": "12",
+      "quote": "The IETF TCPM working group is very much interested in further reports from experiments with this specification and encourages the publication of such measurement data. By now, there are no adequate studies available that either prove or do not prove the impact of IW10 to real-time traffic. Further experimentation in this direction is encouraged.",
+      "status": "exception",
+      "reason": "Publishing measurements and studying real-time traffic are tasks for experiment researchers/TCPM participants, not TCP runtime behavior. No experiment results are invented or claimed; vendor deployment monitoring is excluded from this implementation audit, not satisfied; bounded sender fallback is implemented.",
+      "target": "https://www.rfc-editor.org/rfc/rfc6928#section-12"
+    },
+    {
+      "id": "6928-12-context-2",
+      "section": "12",
+      "quote": "If no significant harm is reported, a follow-up document may revisit the question on whether a larger initial window can be safely used by default in all Internet hosts. Resolution of these experiments and tighter specifications of the suggestions here might be grounds for a future Standards Track document on the same topic. It is recognized that if IW10 is causing harm to other traffic, that this may not be readily apparent to the software on the hosts using IW10. In some cases, a local system or network administrator may be able to detect this and to selectively disable IW10. In the general case, however, since the harm may occur on a remote network to other cross-traffic, there may be no good way at all for this to be detected or corrected. Current experience and analysis does not indicate whether this is a real issue, beyond a hypothetical one.",
+      "status": "context",
+      "reason": "Informative IETF Standards Track outlook and candid commentary on why cross-traffic harm on remote networks may not be readily observable from IW10 senders."
+    },
+    {
+      "id": "6928-12-network-wide-flow-monitoring",
+      "section": "12",
+      "quote": "As use of IW10 becomes more prevalent, monitoring and analysis of flows throughout the network will be needed to assess the impact across the spectrum of scenarios found on the real Internet.",
+      "status": "exception",
+      "reason": "Network-wide flow observation actor is network researchers/operators, beyond this endpoint library. This does not excuse the library sender cache/fallback SHOULD or the enabling actor's deployment-monitoring obligations outside this audit; external instrumentation is sufficient.",
+      "target": "https://www.rfc-editor.org/rfc/rfc6928#section-12"
+    },
+    {
+      "id": "6928-13-context-1",
+      "section": "13",
+      "quote": "Two other proposals [All10] [Tou12] have been published to raise TCP's initial window size over a large timescale. Both aim at reducing the uncertain impact of a larger initial window at an Internet-wide scale. Moreover, [Tou12] seeks an algorithm to automate the adjustment of IW safely over a long period.",
+      "status": "context",
+      "reason": "Informative summary of related long-timescale IW automation drafts [All10] and [Tou12]."
+    },
+    {
+      "id": "6928-13-research-long-term-startup",
+      "section": "13",
+      "quote": "Although a modest, static increase of IW to 10 may address the near-term need for better web performance, much work is needed from the TCP research community to find a long-term solution to the TCP flow startup problem.",
+      "status": "exception",
+      "reason": "Long-timescale startup research is directed to TCP research community, not a required algorithm to implement in this bounded IW10 profile. No adaptive long-term IW mechanism is claimed.",
+      "target": "https://www.rfc-editor.org/rfc/rfc6928#section-13"
+    },
+    {
+      "id": "6928-14-context-1",
+      "section": "14",
+      "quote": "This document discusses the initial congestion window permitted for TCP connections. Although changing this value may cause more packet loss, it is highly unlikely to lead to a persistent state of network congestion or even a congestion collapse. Hence, it does not raise any known new security issues with TCP.",
+      "status": "context",
+      "reason": "Security Considerations concluding that raising IW to 10 is highly unlikely to cause persistent congestion or congestion collapse and raises no known new TCP security issues."
+    },
+    {
+      "id": "6928-15-context-1",
+      "section": "15",
+      "quote": "This document suggests a simple change to TCP that will reduce the application latency over short-lived TCP connections or links with long RTTs (saving several RTTs during the initial slow-start phase) with little or no negative impact over other flows. Extensive tests have been conducted through both testbeds and large data centers with most results showing improved latency with only a small increase in the packet retransmission rate. Based on these results, we believe a modest increase of IW to 10 is the best solution for the near-term deployment, while scaling IW over the long run remains a challenge for the TCP research community.",
+      "status": "context",
+      "reason": "Conclusion summarizing the IW10 proposal, experimental findings, and open long-term research challenge."
+    },
+    {
+      "id": "6928-16-context-1",
+      "section": "16",
+      "quote": "Many people at Google have helped to make the set of large-scale tests possible. We would especially like to acknowledge Amit Agarwal, Tom Herbert, Arvind Jain, and Tiziana Refice for their major contributions.",
+      "status": "context",
+      "reason": "Acknowledgments crediting contributors to Google's large-scale IW10 experiments."
+    },
+    {
+      "id": "6928-17.1-context-1",
+      "section": "17.1",
+      "quote": "[RFC2018] Mathis, M., Mahdavi, J., Floyd, S., and A. Romanow, \"TCP Selective Acknowledgment Options\", RFC 2018, October 1996. [RFC2119] Bradner, S., \"Key words for use in RFCs to Indicate Requirement Levels\", BCP 14, RFC 2119, March 1997. [RFC2616] Fielding, R., Gettys, J., Mogul, J., Frystyk, H., Masinter, L., Leach, P., and T. Berners-Lee, \"Hypertext Transfer Protocol -- HTTP/1.1\", RFC 2616, June 1999. [RFC3390] Allman, M., Floyd, S., and C. Partridge, \"Increasing TCP's Initial Window\", RFC 3390, October 2002. [RFC5681] Allman, M., Paxson, V., and E. Blanton, \"TCP Congestion Control\", RFC 5681, September 2009. [RFC5827] Allman, M., Avrachenkov, K., Ayesta, U., Blanton, J., and P. Hurtig, \"Early Retransmit for TCP and Stream Control Transmission Protocol (SCTP)\", RFC 5827, May 2010. [RFC6298] Paxson, V., Allman, M., Chu, J., and M. Sargent, \"Computing TCP's Retransmission Timer\", RFC 6298, June 2011.",
+      "status": "context",
+      "reason": "Normative References bibliographic list ([RFC2018], [RFC2119], [RFC2616], [RFC3390], [RFC5681], [RFC5827], [RFC6298])."
+    },
+    {
+      "id": "6928-17.2-context-1",
+      "section": "17.2",
+      "quote": "[AKAM10] Akamai Technologies, Inc., \"The State of the Internet, 3rd Quarter 2009\", January 2010, <http://www.akamai.com/html/ about/press/releases/2010/press_011310_1.html>. [AERG11] Al-Fares, M., Elmeleegy, K., Reed, B., and I. Gashinsky, \"Overclocking the Yahoo! CDN for Faster Web Page Loads\", Internet Measurement Conference, November 2011. [All00] Allman, M., \"A Web Server's View of the Transport Layer\", ACM Computer Communication Review, 30(5), October 2000. [All10] Allman, M., \"Initial Congestion Window Specification\", Work in Progress, November 2010. [Bel10] Belshe, M., \"A Client-Side Argument For Changing TCP Slow Start\", January 2010, <http://sites.google.com/a/chromium.org/dev/spdy/ An_Argument_For_Changing_TCP_Slow_Start.pdf>. [CD10] Chu, J. and N. Dukkipati, \"Increasing TCP's Initial Window\", presented to the IRTF ICCRG and IETF TCPM working group meetings, IETF 77, March 2010, <http://www.ietf.org/ proceedings/77/slides/tcpm-4.pdf>. [Chu09] Chu, J., \"Tuning TCP Parameters for the 21st Century\", presented to TCPM working group meeting, IETF 75, July 2009. <http://www.ietf.org/proceedings/75/slides/tcpm-1>. [CoDel] Nichols, K. and V. Jacobson, \"Controlling Queue Delay\", ACM QUEUE, May 6, 2012. [CW10] Chu, J. and Wang, Y., \"A Testbed Study on IW10 vs IW3\", presented to the TCPM working group meeting, IETF 79, November 2010, <http://www.ietf.org/proceedings/79/slides/tcpm-0>. [DCCM10] Dukkipati, D., Cheng, Y., Chu, J., and M. Mathis, \"Increasing TCP initial window\", presented to the IRTF ICCRG meeting, IETF 78, July 2010, <http://www.ietf.org/proceedings/78/slides/iccrg-3.pdf>. [DGHS07] Dischinger, M., Gummadi, K., Haeberlen, A., and S. Saroiu, \"Characterizing Residential Broadband Networks\", Internet Measurement Conference, October 24-26, 2007. [Duk10] Dukkipati, N., Refice, T., Cheng, Y., Chu, J., Sutin, N., Agarwal, A., Herbert, T., and J. Arvind, \"An Argument for Increasing TCP's Initial Congestion Window\", ACM SIGCOMM Computer Communications Review, vol. 40 (2010), pp. 27-33. July 2010. [FF99] Floyd, S., and K. Fall, \"Promoting the Use of End-to-End Congestion Control in the Internet\", IEEE/ACM Transactions on Networking, August 1999. [FJ93] Floyd, S. and V. Jacobson, \"Random Early Detection gateways for Congestion Avoidance\", IEEE/ACM Transactions on Networking, V.1 N.4, August 1993, p. 397-413. [Get11] Gettys, J., \"Bufferbloat: Dark buffers in the Internet\", presented to the TSV Area meeting, IETF 80, March 2011, <http://www.ietf.org/proceedings/80/slides/tsvarea-1.pdf>. [Get11-1] Gettys, J., \"IW10 Considered Harmful\", Work in Progress, August 2011. [IOR2009] Labovitz, C., Iekel-Johnson, S., McPherson, D., Oberheide, J. Jahanian, F., and M. Karir, \"Atlas Internet Observatory 2009 Annual Report\", 47th NANOG Conference, October 2009. [IW10] \"TCP IW10 links\", January 2012, <http://code.google.com/speed/protocols/tcpm-IW10.html>. [Jac88] Jacobson, V., \"Congestion Avoidance and Control\", Computer Communication Review, vol. 18, no. 4, pp. 314-329, Aug. 1988. [JNDK10] Jarvinen, I., Nyrhinen. A., Ding, A., and M. Kojo, \"A Simulation Study on Increasing TCP's IW\", presented to the IRTF ICCRG meeting, IETF 78, July 2010, <http://www.ietf.org/proceedings/78/slides/iccrg-7.pdf>. [JNDK10-1] Jarvinen, I., Nyrhinen. A., Ding, A., and M. Kojo, \"Effect of IW and Initial RTO changes\", presented to the TCPM working group meeting, IETF 79, November 2010, <http://www.ietf.org/proceedings/79/slides/tcpm-1.pdf>. [LAJW07] Liu, D., Allman, M., Jin, S., and L. Wang, \"Congestion Control Without a Startup Phase\", Protocols for Fast, Long Distance Networks (PFLDnet) Workshop, February 2007, <http://www.icir.org/mallman/papers/ jumpstart-pfldnet07.pdf>. [PK98] Padmanabhan V.N. and R. Katz, \"TCP Fast Start: A technique for speeding up web transfers\", in Proceedings of IEEE Globecom '98 Internet Mini-Conference, 1998. [PRAKS02] Partridge, C., Rockwell, D., Allman, M., Krishnan, R., and J. Sterbenz, \"A Swifter Start for TCP\", Technical Report No. 8339, BBN Technologies, March 2002. [RFC2309] Braden, B., Clark, D., Crowcroft, J., Davie, B., Deering, S., Estrin, D., Floyd, S., Jacobson, V., Minshall, G., Partridge, C., Peterson, L., Ramakrishnan, K., Shenker, S., Wroclawski, J., and L. Zhang, \"Recommendations on Queue Management and Congestion Avoidance in the Internet\", RFC 2309, April 1998. [RFC2414] Allman, M., Floyd, S., and C. Partridge, \"Increasing TCP's Initial Window\", RFC 2414, September 1998. [RFC3042] Allman, M., Balakrishnan, H., and S. Floyd, \"Enhancing TCP's Loss Recovery Using Limited Transmit\", RFC 3042, January 2001. [RFC3150] Dawkins, S., Montenegro, G., Kojo, M., and V. Magret, \"End-to-end Performance Implications of Slow Links\", BCP 48, RFC 3150, July 2001. [RFC4782] Floyd, S., Allman, M., Jain, A., and P. Sarolahti, \"Quick-Start for TCP and IP\", RFC 4782, January 2007. [RFC6077] Papadimitriou, D., Ed., Welzl, M., Scharf, M., and B. Briscoe, \"Open Research Issues in Internet Congestion Control\", RFC 6077, February 2011. [RJ10] Ramachandran, S. and A. Jain, \"Aggregate Statistics of Size Related Metrics of Web Pages metrics\", May 2010, <http://code.google.com/speed/articles/web-metrics.html>. [Sch08] Scharf, M., \"Quick-Start, Jump-Start, and Other Fast Startup Approaches\", presented to the IRTF ICCRG meeting, IETF 73, November 2008, <http://www.ietf.org/proceedings/73/slides/iccrg-2.pdf>. [Sch11] Scharf, M., \"Performance and Fairness Evaluation of IW10 and Other Fast Startup Schemes\", presented to the IRTF ICCRG meeting, IETF 80, March 2011, <http://www.ietf.org/proceedings/80/slides/iccrg-1.pdf>. [Sch11-1] Scharf, M., \"Comparison of end-to-end and network-supported fast startup congestion control schemes\", Computer Networks, Feb. 2011, <http://dx.doi.org/10.1016/j.comnet.2011.02.002>. [SPDY] \"SPDY: An experimental protocol for a faster web\", <http://dev.chromium.org/spdy>. [Ste08] Sounders S., \"Roundup on Parallel Connections\", High Performance Web Sites blog, March 2008, <http://www.stevesouders.com/blog/2008/03/20/ roundup-on-parallel-connections>. [Tou12] Touch, J., \"Automating the Initial Window in TCP\", Work in Progress, July 2012. [VH97] Visweswaraiah, V. and J. Heidemann, \"Improving Restart of Idle TCP Connections\", Technical Report 97-661, University of Southern California, November 1997.",
+      "status": "context",
+      "reason": "Informative References bibliographic list."
+    },
+    {
+      "id": "6928-A-context-1",
+      "section": "A",
+      "quote": "Concerns have been raised since the initial draft of this document was posted, based on a set of large-scale experiments. To better understand the impact of a larger initial window and in order to confirm or dismiss these concerns, additional tests have been conducted using either large-scale clusters, simulations, or real testbeds. The following attempts to compile the list of concerns and summarize findings from relevant tests. o How complete are various tests in covering many different traffic patterns? The large-scale Internet experiments conducted at Google's front-end infrastructure covered a large portfolio of services beyond web search. It included Gmail, Google Maps, Photos, News, Sites, Images, etc., and covered a wide variety of traffic sizes and patterns. One notable exception is YouTube, because we don't think the large initial window will have much material impact, either positive or negative, on bulk data services. [CW10] contains some results from a testbed study on how short flows with a larger initial window might affect the throughput performance of other coexisting, long-lived, bulk data transfers. o Larger bursts from the increase in the initial window cause significantly more packet drops. All the tests conducted on this subject ([Duk10] [Sch11] [Sch11-1] [CW10]) so far have shown only a modest increase of packet drops. The only exception is from the testbed study [CW10] under extremely high load and/or simultaneous opens. But under those conditions, both IW=3 and IW=10 suffered very high packet loss rates. o A large initial window may severely impact TCP performance over highly multiplexed links still common in developing regions. Our large-scale experiments described in Section 10 above also covered Africa and South America. Measurement data from those regions [DCCM10] revealed improved latency, even for those services that employ multiple simultaneous connections, at the cost of a small increase in the retransmission rate. It seems that the round-trip savings from a larger initial window more than make up the time spent on recovering more lost packets. Similar phenomena have also been observed from the testbed study [CW10]. o Why 10 segments? Questions have been raised on how the number 10 was picked. We have tried different sizes in our large-scale experiments, and found that 10 segments seem to give most of the benefits for the services we tested while not causing significant increase in the retransmission rates. Going forward, 10 segments may turn out to be too small when the average of web object sizes continues to grow. But a scheme to \"right size\" the initial window automatically over long timescales has yet to be developed. o More thorough analysis of the impact on slow links is needed. Although [Duk10] showed the large initial window reduced the average latency even for the dialup link class of only 56 Kbps in bandwidth, more studies were needed in order to understand the effect of IW10 on slow links at the microscopic level. [CW10] was conducted for this purpose. Testbeds in [CW10] emulated a 300 ms RTT, bottleneck link bandwidth as low as 64 Kbps, and route queue size as low as 40 packets. A large combination of test parameters were used. Almost all tests showed varying degrees of latency improvement from IW=10, with only a modest increase in the packet drop rate until a very high load was injected. The testbed result was consistent with both the large-scale data center experiments [CD10] [DCCM10] and a separate study using the Network Simulation Cradle (NSC) framework [Sch11] [Sch11-1]. o How will the larger initial window affect flows with initial windows of 4 KB or less? Flows with the larger initial window will likely grab more bandwidth from a bottleneck link when competing against flows with smaller initial windows, at least initially. How long will this \"unfairness\" last? Will there be any \"capture effect\" where flows with larger initial window possess a disproportional share of bandwidth beyond just a few round trips? If there is any \"unfairness\" issue from flows with different initial windows, it did not show up in the large-scale experiments, as the average latency for the bucket of all responses less than 4 KB did not seem to be affected by the presence of many other larger responses employing large initial window. As a matter of fact, they seemed to benefit from the large initial window too, as shown in Figure 7 of [Duk10]. The same phenomenon seems to exist in the testbed experiments [CW10]. Flows with IW=3 only suffered slightly when competing against flows with IW=10 in light to medium loads. Under high load, both flows' latency improved when mixed together. Also long-lived, background bulk-data flows seemed to enjoy higher throughput when running against many foreground short flows of IW=10 than against short flows of IW=3. One plausible explanation was that IW=10 enabled short flows to complete sooner, leaving more room for the long-lived, background flows. A study using an NSC simulator has also concluded that IW=10 works rather well and is quite fair against IW=3 [Sch11] [Sch11-1]. o How will a larger initial window perform over cellular networks? Some simulation studies [JNDK10] [JNDK10-1] have been conducted to study the effect of a larger initial window on wireless links from 2G to 4G networks (EGDE/HSPA/LTE). The overall result seems mixed in both raw performance and the fairness index.",
+      "status": "context",
+      "reason": "Informative Q&A appendix compiling seven community concerns and corresponding empirical results from Google cluster tests, [CW10] slow-link testbeds, [Sch11]/[Sch11-1] NSC simulations, and [JNDK10]/[JNDK10-1] cellular simulations; no normative protocol rules."
+    }
+  ]
+}

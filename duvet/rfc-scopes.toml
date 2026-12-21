@@ -41,10 +41,10 @@ inventory = "duvet/rfc8985-inventory.json"
 [[rfc]]
 id = 9937
 document_status = "Standards Track"
-scope_kind = "extracted-requirements"
-scope = "Document keyword requirements plus manual supplements; no full operative audit"
+scope_kind = "full-operative"
+scope = "Full operative document: Proportional Rate Reduction (PRR) rwnd/cwnd bounds, congestion-control/loss-detection/RACK-TLP relationships, PRR initialization and RecoverFS constancy, per-ACK DeliveredData/inflight/SafeACK/PRR-CRB/PRR-SSRB/forced-fast-retransmit/cwnd update steps, per-transmit prr_out accounting, episode completion cwnd=ssthresh and pacing recommendation, outside-episode congestion-control non-modification, and segment-counting ACK-splitting mitigation (Sections 1-14 and Appendix A); Linux-compatible packet-unit PRR accounting (prr_delivered, prr_out, RecoverFS, SACK/non-SACK DeliveredData, and RACK-TLP/non-SACK inflight) is recorded as explicit exceptions"
 extraction = "all"
-inventory = "duvet/rfc9937-additions.toml"
+inventory = "duvet/rfc9937-inventory.json"
 
 [[rfc]]
 id = 6298
@@ -73,10 +73,10 @@ inventory = "duvet/rfc6582-inventory.json"
 [[rfc]]
 id = 6928
 document_status = "Experimental"
-scope_kind = "extracted-requirements"
-scope = "Document keyword requirements plus manual supplements; no full operative audit"
+scope_kind = "full-operative"
+scope = "Full operative document: experimental TCP initial congestion window (IW10) upper bound min(10*MSS, max(2*MSS, 14600)), optional smaller IW, first-RTT/handshake cwnd invariance, revised SYN/SYN-ACK retransmission threshold (>1 retry before IW=1), optional RW=min(IW, cwnd) and unchanged LW=1*MSS, >4 KB initial/restart-window loss fallback to RFC 3390 RW, >=10-segment initial receive window and slow-link small-RWND mitigation, RFC 6298 per-new-ACK RTO restart, sender setup-loss cache/fallback, and default-disabled IW10 without monitoring (Sections 1-17 and Appendix A); 19 valid deployment-monitoring, research/measurement, browser/content-provider actor, optional-pacing, quoted RFC 3390 predecessor, subsecond Linux-compat RFC 6298 floor, and RFC 2119 vocabulary clauses are recorded as explicit exceptions."
 extraction = "all"
-inventory = "duvet/rfc6928-additions.toml"
+inventory = "duvet/rfc6928-inventory.json"
 
 [[rfc]]
 id = 7323
@@ -121,10 +121,10 @@ inventory = "duvet/rfc3042-inventory.json"
 [[rfc]]
 id = 9406
 document_status = "Standards Track"
-scope_kind = "extracted-requirements"
-scope = "Document keyword requirements plus manual supplements; no full operative audit"
+scope_kind = "full-operative"
+scope = "Full operative document: HyStart++ modified slow start for TCP — SMSS/RMSS/cwnd/rwnd definitions (Section 3), L*SMSS cwnd-increase cap, infinity RTT initialization, sequence-number round tracking (windowEnd/SND.NXT) and round-start minRTT/sample resets, standard slow-start and Conservative Slow Start (CSS) growth and RTT sampling, Delay Increase threshold entry (MIN_RTT_THRESH/MAX_RTT_THRESH/MIN_RTT_DIVISOR/N_RTT_SAMPLE), CSS spurious-exit resumption, CSS_ROUNDS limit including partial entry round, CSS-to-CA and loss/ECN congestion-avoidance exits (Section 4.2), tuning constants, per-round RTT sampling, CSS_GROWTH_DIVISOR >= 2 floor, paced L = infinity, initial-slow-start-only lifetime, and application-limited CSS oscillation (Section 4.3), plus ACK-division attack immunity (Section 6), across Sections 1-8; deliberate non-paced L = 16 tuning departure under Section 4.3's tuning MAY and unselected optional post-idle restart-window HyStart++ MAY are preserved as explicit exceptions."
 extraction = "all"
-inventory = "duvet/rfc9406-additions.toml"
+inventory = "duvet/rfc9406-inventory.json"
 
 [[rfc]]
 id = 9438

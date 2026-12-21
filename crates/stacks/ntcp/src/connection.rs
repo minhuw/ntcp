@@ -686,6 +686,14 @@ struct IwEpoch {
     lost: bool,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+enum IwState {
+    Inactive = 0,
+    Open = 1,
+    Retiring = 2,
+}
+
 #[derive(Copy, Clone, Debug)]
 struct LocalResource {
     retry_at: Option<Instant>,
@@ -1204,6 +1212,7 @@ pub(crate) struct ConnectionCold {
     iw_started: bool,
     iw_fallback: bool,
     iw_setup_loss: bool,
+    iw_setup_loss_pending: bool,
     retransmit_burst: Option<(Seq, u32)>,
     growth_dupack_bytes: u32,
     ecn_backoff: Option<(Seq, u64)>,
@@ -1606,7 +1615,7 @@ pub(crate) struct Connection {
     pub(crate) has_rx_timestamps: bool,
     has_rcv_up: bool,
     has_syn_data: bool,
-    iw_open: bool,
+    iw_state: IwState,
     cold_tx_dirty: bool,
     has_retransmit_burst: bool,
     has_shrink_unanswered: bool,
@@ -1962,7 +1971,8 @@ impl Connection {
                 fin_delivered: false, fin_standalone: false, fin_needs_separate_credit: false,
                 time_wait_deadline: None, reset_echo: None, reset_reply: false, sack_fallback: None,
                 sack_data_turn: false, tlp_end: None, tlp_flight: None, iw_epoch: None,
-                iw_started: false, iw_fallback: false, iw_setup_loss: false, retransmit_burst: None,
+                iw_started: false, iw_fallback: false, iw_setup_loss: false,
+                iw_setup_loss_pending: false, retransmit_burst: None,
                 growth_dupack_bytes: 0, ecn_backoff: None, ecn_ce_end: None,
                 shrink_unanswered_since: None, keepalive_probes: 0, keepalive: config.keepalive,
                 challenge_ack_start: None, challenge_ack_sent: 0, rcv_up: None, local_resource: None,
@@ -2029,7 +2039,8 @@ impl Connection {
             timestamp_ambiguous: false, sws_override: false, cork: false, more: false,
             nagle, adaptive_ack, delayed_ack_disabled, timestamp_granularity,
             has_tx_timestamps: false, has_rx_timestamps: false, has_rcv_up: false, has_syn_data: false,
-            iw_open: initial_window == InitialWindow::Iw10, cold_tx_dirty: false,
+            iw_state: if initial_window == InitialWindow::Iw10 { IwState::Open } else { IwState::Inactive },
+            cold_tx_dirty: false,
             has_retransmit_burst: false, has_shrink_unanswered: false, has_receive_events: false,
             has_pmtud, has_keepalive, has_managed_path, has_local_resource: false,
             has_prior_retrans: false,
@@ -4505,6 +4516,14 @@ impl Connection {
     //# MTU discovery [RFC1191, RFC4821] algorithm, RMSS (see next item),
     //# or other factors.  The size does not include the TCP/IP headers
     //# and options.
+
+    //= https://www.rfc-editor.org/rfc/rfc9406#section-3
+    //= reason=SMSS derives from peer RMSS, local/path MTU payload limits, and PMTUD minus IP/TCP headers and options and scales HyStart++ L*SMSS growth caps.
+    //# SENDER MAXIMUM SEGMENT SIZE (SMSS): The size of the largest segment
+    //# that the sender can transmit. This value can be based on the maximum
+    //# transmission unit of the network, the Path MTU Discovery algorithm
+    //# [RFC1191] [RFC4821], RMSS (see next item), or other factors. The size
+    //# does not include the TCP/IP headers and options.
     fn effective_non_pmtud_mss(&self) -> usize {
         let ipv4 = self.cold.tuple.local.is_ipv4();
         let base = if ipv4 { 20 } else { 40 };
@@ -4712,7 +4731,9 @@ impl Connection {
 
     #[inline(always)]
     fn record_iw_epoch_fresh(&mut self, seq: Seq, end: Seq, count: usize, idle_restart: bool) {
-        if !(self.iw_open || idle_restart) || self.cold.initial_window != InitialWindow::Iw10 {
+        if (self.iw_state != IwState::Open && !idle_restart)
+            || self.cold.initial_window != InitialWindow::Iw10
+        {
             return;
         }
         if !self.cold.iw_started || idle_restart {
@@ -4725,7 +4746,7 @@ impl Connection {
                 lost: false,
             });
             self.cold.iw_started = true;
-            self.iw_open = true;
+            self.iw_state = IwState::Open;
         }
         if let Some(epoch) = &mut self.cold.iw_epoch
             && epoch.open
@@ -4737,7 +4758,11 @@ impl Connection {
                 self.cold.iw_fallback = true;
             }
         } else {
-            self.iw_open = false;
+            self.iw_state = if self.cold.iw_epoch.is_some() {
+                IwState::Retiring
+            } else {
+                IwState::Inactive
+            };
         }
     }
 
@@ -7119,6 +7144,14 @@ impl Connection {
         //# connection startup.  Or, if the MSS option is not used, it is 536
         //# bytes [RFC1122].  The size does not include the TCP/IP headers and
         //# options.
+
+        //= https://www.rfc-editor.org/rfc/rfc9406#section-3
+        //= reason=Connection::accept_syn adopts the peer's startup MSS option or defaults to 536 bytes for IPv4 (1220 for IPv6 per RFC 9293 section 3.7.1) excluding TCP/IP headers and options.
+        //# RECEIVER MAXIMUM SEGMENT SIZE (RMSS): The size of the largest segment
+        //# that the receiver is willing to accept. This is the value specified
+        //# in the MSS option sent by the receiver during connection startup. Or,
+        //# if the MSS option is not used, it is 536 bytes [RFC1122]. The size
+        //# does not include the TCP/IP headers and options.
         let default_mss = if self.cold.tuple.remote.is_ipv4() {
             536
         } else {
@@ -8172,7 +8205,7 @@ impl Connection {
             || self.rack.split_refusals != 0
             || self.cold.fast_open_learned.is_some()
             || self.cold.fast_open_peer_reset
-            || self.cold.iw_setup_loss
+            || self.cold.iw_setup_loss_pending
             || self.cold.route_advice_pending
     }
 
@@ -13679,7 +13712,7 @@ impl Connection {
                     }
                     self.cold.loss_events.reno_recoveries += 1;
                     self.refresh_work = true;
-                    if self.config.prr {
+                    if self.config.prr && self.rack.valid() {
                         let mut prr = Prr::new(self.rack.diagnostic_packet_counts().unacked);
                         if !self.sack_recovery_enabled() {
                             // This ACK's duplicate is its delivery estimate below.
@@ -13765,6 +13798,12 @@ impl Connection {
             } else {
                 self.prr_in_flight()
             };
+            //= https://www.rfc-editor.org/rfc/rfc9937#section-6.2
+            //= reason=SafeACK requires cumulative SND.UNA advancement with no new loss, no pending retransmit, and no RFC 6675 NextSeg() condition-4 tail rescue indication.
+            //# SafeACK is true only when the ACK has cumulatively acknowledged new
+            //# data and the ACK does not indicate further losses. For example, an
+            //# ACK triggering "rescue" retransmission (Section 4 of [RFC6675],
+            //# NextSeg() condition 4) may indicate further losses.
             let rescue_indicated = !self.rack_enabled()
                 && self.sack_recovery.is_some_and(|r| {
                     !r.entry_pending
@@ -14191,13 +14230,18 @@ impl Connection {
         } else {
             self.reset_limited_transmit();
         }
-        if self.iw_open
+        if self.iw_state != IwState::Inactive
             && !syn_ack
             && let Some(epoch) = &mut self.cold.iw_epoch
             && epoch.fresh_start.is_some_and(|start| ack.after(start))
         {
-            epoch.open = false;
-            self.iw_open = false;
+            if ack.at_or_after(epoch.end) {
+                self.cold.iw_epoch = None;
+                self.iw_state = IwState::Inactive;
+            } else if self.iw_state == IwState::Open {
+                epoch.open = false;
+                self.iw_state = IwState::Retiring;
+            }
         }
         let distance = ack.distance_from(self.send_base);
         let bytes = if DRAINED {
@@ -16922,7 +16966,8 @@ impl Connection {
             && live
             && (!pacing_blocked || self.consecutive_timeouts != 0 && self.prr.is_none())
             && self.retx_pending
-            && self.flight() != 0;
+            && self.flight() != 0
+            && self.prr.is_none_or(|prr| prr.credit() != 0);
         let probe = !STREAM && reset.is_none() && !syn && live && self.probe_pending;
         let urgent_probe = probe
             && self.flight() == 0
@@ -17731,7 +17776,12 @@ impl Connection {
             {
                 flags |= FIN;
             } else if count == 0 {
-                seq = self.snd_nxt.wrapping_add(u32::MAX);
+                if probe {
+                    seq = self.snd_nxt.wrapping_add(u32::MAX);
+                } else {
+                    seq = self.snd_nxt;
+                    retransmitted = false;
+                }
             }
         //= https://www.rfc-editor.org/rfc/rfc9293#section-3.8.4
         //= reason=The default has no payload; send_garbage explicitly selects the initialized compatibility octet.
@@ -19839,8 +19889,21 @@ impl Connection {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn iw_setup_loss(&self) -> bool {
         self.cold.iw_setup_loss
+    }
+
+    #[cfg(test)]
+    pub(crate) fn iw_test_state(&self) -> (Option<(u32, bool)>, bool) {
+        (
+            self.cold.iw_epoch.map(|e| (e.bytes, e.open)),
+            self.cold.iw_fallback,
+        )
+    }
+
+    pub(crate) fn take_iw_setup_loss(&mut self) -> bool {
+        core::mem::take(&mut self.cold.iw_setup_loss_pending)
     }
 
     fn note_iw_loss(&mut self, start: Seq) {
@@ -19849,9 +19912,12 @@ impl Connection {
             && start.at_or_after(epoch.start)
             && epoch.end.after(start)
         {
-            epoch.lost = true;
-            self.cold.iw_setup_loss = true;
-            self.refresh_work = true;
+            if !epoch.lost {
+                epoch.lost = true;
+                self.cold.iw_setup_loss = true;
+                self.cold.iw_setup_loss_pending = true;
+                self.refresh_work = true;
+            }
             if epoch.bytes > 4_096 {
                 self.cold.iw_fallback = true;
             }
@@ -21165,12 +21231,27 @@ impl Connection {
         }
     }
 
-    fn close_iw_epoch(&mut self) {
-        if self.iw_open
-            && let Some(ep) = &mut self.cold.iw_epoch
-        {
-            ep.open = false;
-            self.iw_open = false;
+    fn advance_iw_epoch_ack(&mut self, ack: Seq, tx_crossed: bool, fast_single_flight: bool) {
+        if self.iw_state == IwState::Inactive {
+            return;
+        }
+        if let Some(ep) = &mut self.cold.iw_epoch {
+            if tx_crossed
+                || (ep.fresh_start.is_some_and(|start| ack.after(start)) && ack.at_or_after(ep.end))
+            {
+                self.cold.iw_epoch = None;
+                self.iw_state = IwState::Inactive;
+            } else if self.iw_state == IwState::Open
+                && ep.fresh_start.is_some_and(|start| ack.after(start))
+            {
+                ep.open = false;
+                self.iw_state = IwState::Retiring;
+            }
+        } else if fast_single_flight {
+            // Connection graduated with zero flight before sending initial data, then
+            // sent and fully acknowledged at least one single-flight burst on fast path.
+            self.cold.iw_started = true;
+            self.iw_state = IwState::Inactive;
         }
     }
 
@@ -21213,15 +21294,7 @@ impl Connection {
             self.retire_acknowledged_tlp(new_snd_una, tx_crossed);
             self.retire_fast_congestion_undo(new_snd_una, tx_crossed);
             self.prune_prior_retrans(new_snd_una, tx_crossed);
-            if let Some(ep) = &mut self.cold.iw_epoch {
-                if tx_crossed || !ep.end.after(new_snd_una) {
-                    self.cold.iw_epoch = None;
-                    self.iw_open = false;
-                } else if self.iw_open {
-                    ep.open = false;
-                    self.iw_open = false;
-                }
-            }
+            self.advance_iw_epoch_ack(new_snd_una, tx_crossed, true);
         }
         self.congestion.cwnd()
     }
@@ -21231,10 +21304,15 @@ impl Connection {
         &mut self,
         now: Instant,
         flight_after: u32,
+        seq_start: Seq,
         new_snd_nxt: Seq,
         cwnd_limited: bool,
         paced: bool,
     ) -> u32 {
+        if self.iw_state == IwState::Open {
+            let len = new_snd_nxt.distance_from(seq_start) as usize;
+            self.record_iw_epoch_fresh(seq_start, new_snd_nxt, len, false);
+        }
         self.congestion.on_startup_sent(new_snd_nxt, paced);
         self.congestion
             .on_data_sent(now, flight_after, new_snd_nxt, cwnd_limited);
@@ -21296,7 +21374,7 @@ impl Connection {
         }
         if acked_bytes > 0 {
             self.retire_fast_congestion_undo(ack, false);
-            self.close_iw_epoch();
+            self.advance_iw_epoch_ack(ack, false, false);
         }
         (self.congestion.cwnd(), self.congestion.ssthresh())
     }
@@ -21604,15 +21682,7 @@ impl Connection {
             self.retire_acknowledged_tlp(hot_snd_una, tx_crossed);
             self.retire_fast_congestion_undo(hot_snd_una, tx_crossed);
             self.prune_prior_retrans(hot_snd_una, tx_crossed);
-            if let Some(ep) = &mut self.cold.iw_epoch {
-                if tx_crossed || !ep.end.after(hot_snd_una) {
-                    self.cold.iw_epoch = None;
-                    self.iw_open = false;
-                } else if self.iw_open {
-                    ep.open = false;
-                    self.iw_open = false;
-                }
-            }
+            self.advance_iw_epoch_ack(hot_snd_una, tx_crossed, true);
             if self.limited_sent != 0 || self.limited_end.is_some() {
                 self.prune_limited_transmit(hot_snd_una, tx_crossed);
                 if self.limited_sent == 0 {
@@ -21880,6 +21950,14 @@ impl Connection {
                 }
             }
             if !cc_already_recorded {
+                if self.iw_state == IwState::Open {
+                    self.record_iw_epoch_fresh(
+                        Seq(f.seq_start),
+                        Seq(f.seq_end),
+                        flen as usize,
+                        false,
+                    );
+                }
                 self.congestion.on_startup_sent(Seq(f.seq_end), self.pacing_enabled());
                 self.congestion.on_data_sent(
                     f.tx_instant,

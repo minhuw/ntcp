@@ -2553,7 +2553,7 @@ impl Endpoint {
                 });
                 meta.in_flight_wire_segs = 1;
                 meta.cwnd = s.connection.fast_path_on_pipelined_tx(
-                    flight1_tx_inst, f1_bytes, crate::seq::Seq(flight1_end), false, false,
+                    flight1_tx_inst, f1_bytes, crate::seq::Seq(hot.snd_una), crate::seq::Seq(flight1_end), false, false,
                 );
             }
         }
@@ -2620,7 +2620,7 @@ impl Endpoint {
         if last_len < u32::from(eff_mss) { meta.snd_sml = seq_end; }
         if let Some(s) = self.slots.get_mut(idx).and_then(Option::as_mut) {
             meta.cwnd = s.connection.fast_path_on_pipelined_tx(
-                tx_instant, seq_end.wrapping_sub(snd_una), crate::seq::Seq(seq_end), cwnd_limited, paced,
+                tx_instant, seq_end.wrapping_sub(snd_una), crate::seq::Seq(seq_start), crate::seq::Seq(seq_end), cwnd_limited, paced,
             );
         }
     }
@@ -5587,6 +5587,169 @@ mod tests {
             );
             assert_eq!(res_not_fast, FastPathPipeTxWithOutcome::Fallback(FastPathTxFallbackReason::SlotNotFast));
             assert!(!invoked);
+        }
+    }
+
+    //= https://www.rfc-editor.org/rfc/rfc6928#section-2
+    //= type=test
+    //= reason=Fast-path graduated IW10 connections track initial-window bursts across pipelined/GSO, single-flight jumbo, and live-flight graduations so >4 KB IW loss triggers RFC 3390 restart fallback while clean fast-path single-flight ACK retires the initial epoch and prevents false steady-state fallback.
+    //# Furthermore, to limit any negative effect that a larger initial window may have on links with limited bandwidth or buffer space, implementations SHOULD fall back to RFC 3390 for the restart window (RW) if any packet loss is detected during either the initial window or a restart window, and more than 4 KB of data is sent.
+
+    //= https://www.rfc-editor.org/rfc/rfc6928#section-12
+    //= type=test
+    //= reason=Fast-path graduated IW10 initial-burst loss latches iw_setup_loss and records the peer in Endpoint::setup_loss_cache (falling back new connections to RFC 3390 IW), while clean fast-path graduation followed by steady-state loss does not poison setup_loss_cache.
+    //# The sender SHOULD cache such information about connection setups using an initial window larger than allowed by RFC 3390, and new connections SHOULD fall back to the initial window allowed by RFC 3390 if there is evidence of performance issues.
+    #[test]
+    fn iw10_fast_path_epoch_burst_clean_ack_and_live_graduation() {
+        let iw10_cfg = |mss: u16| {
+            let mut c = fp_cfg(false, false);
+            c.connection.mss = mss;
+            c.connection.initial_window = crate::InitialWindow::Iw10;
+            c.connection.nagle = false;
+            c.connection.tlp = false;
+            c.max_setup_cache_entries = 4;
+            c
+        };
+
+        // (a) Post-3WHS zero-flight graduation -> pipelined >4 KB IW burst -> demote + RTO
+        //     must latch iw_fallback, iw_setup_loss, and populate Endpoint::setup_loss_cache.
+        for use_gso in [false, true] {
+            let mut fx = Fx::new(iw10_cfg(1_000), iw10_cfg(1_000));
+            fx.arm(1, 1480);
+            assert!(fx.hot().fast_ok());
+            fx.t += 1_000;
+            let base = fx.hot().snd_nxt;
+            let payloads: Vec<Vec<u8>> = if use_gso {
+                let (s, e, _) = fx.tx_multi(5_000, 1_000, true, true, 0);
+                assert_eq!((s, e), (base, base.wrapping_add(5_000)));
+                vec![vec![0x41; 5_000]]
+            } else {
+                for i in 0..5u32 {
+                    let (s, e, _) = fx.tx(1_000);
+                    assert_eq!((s, e), (base.wrapping_add(i * 1_000), base.wrapping_add((i + 1) * 1_000)));
+                }
+                (0..5).map(|_| vec![0x42; 1_000]).collect()
+            };
+            let slices: Vec<FastPathFlightSlice<'_>> = if use_gso {
+                vec![flight(base, base.wrapping_add(5_000), fx.t, &payloads[0], 1_000)]
+            } else {
+                payloads
+                    .iter()
+                    .enumerate()
+                    .map(|(i, p)| {
+                        let s = base.wrapping_add(i as u32 * 1_000);
+                        flight(s, s.wrapping_add(1_000), fx.t, p, 0)
+                    })
+                    .collect()
+            };
+            assert!(fx.srv.fast_path_inject_flights(fx.slot, &slices));
+            let dl = fx.conn().next_deadline().unwrap();
+            fx.srv.on_timeout(dl, 16).unwrap();
+            assert!(fx.conn().iw_setup_loss(), "fast-path IW burst loss must latch iw_setup_loss (gso={use_gso})");
+            assert!(fx.conn().iw_test_state().1, "fast-path >4 KB IW burst loss must latch iw_fallback (gso={use_gso})");
+            assert!(!fx.conn().refresh_work(), "one-shot setup-loss cache publish must release refresh_work");
+            assert_eq!(fx.srv.setup_loss_cache_len(), 1);
+            let fallback_id = fx
+                .srv
+                .connect(
+                    dl,
+                    SocketAddr::new(IpAddr::V4(SERVER_IP), 45_001),
+                    SocketAddr::new(IpAddr::V4(CLIENT_IP), 8080),
+                )
+                .unwrap();
+            assert_eq!(fx.srv.transport_info(fallback_id).unwrap().cwnd, 4_000);
+        }
+
+        // (b) Post-3WHS zero-flight graduation -> clean single-flight TX + full ACK on fast path
+        //     -> demote -> later steady-state >4 KB loss MUST NOT falsely latch iw_fallback/setup_loss_cache.
+        {
+            let mut fx = Fx::new(iw10_cfg(1_000), iw10_cfg(1_000));
+            fx.arm(1, 1480);
+            fx.t += 1_000;
+            fx.tx_ack_round(1_000, 200);
+            assert!(fx.srv.fast_path_sync_to_cold_slot(fx.slot as usize).is_some());
+            assert!(!fx.hot().fast_ok());
+            fx.t += 100;
+            fx.srv.on_timeout(fx.t, 16).unwrap();
+            fx.srv.write(fx.sid, &[0x55; 5_000]).unwrap();
+            let _ = drain_tx(&mut fx.srv, fx.t);
+            let dl = fx.conn().next_deadline().unwrap();
+            fx.srv.on_timeout(dl, 16).unwrap();
+            assert!(!fx.conn().iw_setup_loss(), "clean fast-path IW must retire epoch before steady-state loss");
+            assert!(!fx.conn().iw_test_state().1);
+            assert_eq!(fx.srv.setup_loss_cache_len(), 0);
+        }
+
+        // (c) Mid-burst live-flight graduation with 3 KB (<=4 KB) cold prefix -> +2 KB fast-path TX
+        //     (total 5 KB > 4 KB) -> demote + RTO must latch iw_fallback and iw_setup_loss.
+        {
+            let mut fx = Fx::new(iw10_cfg(1_000), iw10_cfg(1_000));
+            fx.t += 1_000;
+            let base = fx.cold_send_seq(&[0x61; 3_000], 2048);
+            assert_eq!(fx.conn().iw_test_state().0, Some((3_000, true)));
+            let mut extracted = [FastPathExtractedFlight::default(); 8];
+            let mut pbuf = vec![0u8; 16_384];
+            let n = fx
+                .srv
+                .fast_path_graduate_with_cold_flights(fx.sid, 1, 1480, 1460, &mut extracted, &mut pbuf)
+                .expect("live-flight graduation with 3 KB cold IW flights must succeed");
+            assert_eq!(n, 3);
+            assert!(fx.hot().fast_ok());
+            let (s4, e4, _) = fx.tx(1_000);
+            let (s5, e5, _) = fx.tx(1_000);
+            assert_eq!((s4, e4, s5, e5), (base.wrapping_add(3_000), base.wrapping_add(4_000), base.wrapping_add(4_000), base.wrapping_add(5_000)));
+            assert_eq!(fx.conn().iw_test_state().0, Some((5_000, true)));
+            let p1 = [0x61u8; 1_000];
+            let slices = [
+                flight(base, base.wrapping_add(1_000), fx.t, &p1, 0),
+                flight(base.wrapping_add(1_000), base.wrapping_add(2_000), fx.t, &p1, 0),
+                flight(base.wrapping_add(2_000), base.wrapping_add(3_000), fx.t, &p1, 0),
+                flight(s4, e4, fx.t, &p1, 0),
+                flight(s5, e5, fx.t, &p1, 0),
+            ];
+            assert!(fx.srv.fast_path_inject_flights(fx.slot, &slices));
+            let dl = fx.conn().next_deadline().unwrap();
+            fx.srv.on_timeout(dl, 16).unwrap();
+            assert!(fx.conn().iw_setup_loss() && fx.conn().iw_test_state().1);
+        }
+
+        // (d) Post-3WHS zero-flight graduation (jumbo MSS 8960) -> single-flight 5 KB (>4 KB) TX without ACK
+        //     -> demote via fast_path_inject_flights + RTO must latch iw_fallback and iw_setup_loss.
+        {
+            let mut fx = Fx::new(iw10_cfg(8960), iw10_cfg(8960));
+            fx.srv.fast_path_set_max_flight_payload(8960);
+            fx.arm(1, 8980);
+            fx.t += 1_000;
+            let (s, e, segs) = fx.tx(5_000);
+            assert_eq!(segs, 1);
+            let payload = vec![0x77u8; 5_000];
+            assert!(fx.srv.fast_path_inject_flights(fx.slot, &[flight(s, e, fx.t, &payload, 0)]));
+            assert_eq!(fx.conn().iw_test_state().0, Some((5_000, true)));
+            let dl = fx.conn().next_deadline().unwrap();
+            fx.srv.on_timeout(dl, 16).unwrap();
+            assert!(fx.conn().iw_setup_loss() && fx.conn().iw_test_state().1);
+        }
+
+        // (e) Fast-path pipelined 5 KB IW burst -> partial ACK 1 KB closes open without retiring,
+        //     follow-up 2 KB does not extend bytes, completing ACK 5 KB retires iw_epoch to None.
+        {
+            let mut fx = Fx::new(iw10_cfg(1_000), iw10_cfg(1_000));
+            fx.arm(1, 1480);
+            fx.t += 1_000;
+            let base = fx.hot().snd_nxt;
+            for _ in 0..5 {
+                let _ = fx.tx(1_000);
+            }
+            assert_eq!(fx.conn().iw_test_state().0, Some((5_000, true)));
+            fx.t += 200;
+            assert!(matches!(fx.rx_ack(base.wrapping_add(1_000)), FastPathPipeRxOutcome::FastPureAck { .. }));
+            assert_eq!(fx.conn().iw_test_state().0, Some((5_000, false)));
+            let _ = fx.tx(1_000);
+            let _ = fx.tx(1_000);
+            assert_eq!(fx.conn().iw_test_state().0, Some((5_000, false)));
+            fx.t += 200;
+            assert!(matches!(fx.rx_ack(base.wrapping_add(5_000)), FastPathPipeRxOutcome::FastPureAck { .. }));
+            assert_eq!(fx.conn().iw_test_state().0, None);
         }
     }
 }
