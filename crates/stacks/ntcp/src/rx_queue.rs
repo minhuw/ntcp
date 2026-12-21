@@ -364,16 +364,24 @@ impl RxQueue {
     //= reason=Existing SACK negotiation gates duplicate reports, no separate D-SACK capability flag or handshake option.
     //# The use of D-SACK does not require separate negotiation between a TCP
     //# sender and receiver that have already negotiated SACK capability.
+
     //= https://www.rfc-editor.org/rfc/rfc2883#section-4
     //= reason=Connection input clears prior D-SACK after clock validation and before all protocol drops; Endpoint rejects checksum-invalid packets before this boundary. Only SACK-negotiated, validated duplicate text records a new interval; FIN/control is not duplicate data. Packet batching tests cover ACK-only, rejected ACK/sequence, missing TS and PAWS-stale supersession across wrap, while output failure without new arrival preserves the report.
     //# (1) A D-SACK block is only used to report a duplicate contiguous
     //# sequence of data received by the receiver in the most recent packet.
+
     //= https://www.rfc-editor.org/rfc/rfc2883#section-4
     //= reason=Records raw duplicate start/exclusive end before trimming, including already-read cumulative bytes and wrap.
     //# (3) The left edge of the D-SACK block specifies the first sequence
     //# number of the duplicate contiguous sequence, and the right edge of
     //# the D-SACK block specifies the sequence number immediately following
     //# the last sequence in the duplicate contiguous sequence.
+
+    //= https://www.rfc-editor.org/rfc/rfc2883#section-4.2
+    //= reason=Applies the same Section 4 duplicate-recording and SACK-option block placement guidelines uniformly to partial and full duplicate segments.
+    //# The guidelines in Section 4 above apply to
+    //# reporting partial as well as full duplicate segments.
+
     //= https://www.rfc-editor.org/rfc/rfc2883#section-4.2
     //= reason=First raw prefix/earliest retained-range overlap wins; erratum365 fixes illustrative second arrival to 2500-2999 and existing example6 test matches it.
     //# When the SACK option is used for reporting partial duplicate
@@ -455,6 +463,17 @@ impl RxQueue {
     //# first block of the SACK option should be a D-SACK block specifying
     //# the sequence numbers for the duplicate segment that triggers the
     //# acknowledgement.
+
+    //= https://www.rfc-editor.org/rfc/rfc2883#section-4
+    //= reason=Emits the enclosing non-contiguous run from block_at(dup.0) as blocks[1] (with dedup=false) whenever an above-ACK duplicate belongs to an out-of-order block.
+    //# If the duplicate segment is part of a larger block
+    //# of non-contiguous data in the receiver's data queue, then the
+    //# following SACK block should be used to specify this larger block.
+
+    //= https://www.rfc-editor.org/rfc/rfc2883#section-4
+    //= reason=Fills remaining option slots after the D-SACK and containing blocks with additional retained non-contiguous runs in RFC 2018 recency order.
+    //# Additional SACK blocks can be used to specify additional non-
+    //# contiguous blocks of data, as specified in RFC 2018.
 
     //= https://www.rfc-editor.org/rfc/rfc2018#section-3
     //= reason=SACK blocks are emitted solely from non-contiguous out-of-order runs queued above RCV.NXT; contiguous queues return no SACK blocks.

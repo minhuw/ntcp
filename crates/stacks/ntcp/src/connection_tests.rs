@@ -2023,6 +2023,21 @@ fn rack_flight(iss: u32) -> Connection {
     send_n(&mut a, 100_000, 0x55, 10_000, 10); assert_eq!(a.transport_info().unacked, 10); a
 }
 
+//= https://www.rfc-editor.org/rfc/rfc2883#section-5
+//= type=test
+//= reason=Verifies reordered ACKs (packet_ack < snd_una) classify blocks[0] strictly against the cumulative ACK carried in the same packet across normal and wraparound sequence numbers.
+//# In order for the sender to check that the first (D)SACK block of an
+//# acknowledgement in fact acknowledges duplicate data, the sender
+//# should compare the sequence space in the first SACK block to the
+//# cumulative ACK which is carried IN THE SAME PACKET.
+
+//= https://www.rfc-editor.org/rfc/rfc2883#section-5
+//= type=test
+//= reason=Verifies reordered ACK packet_ack=3000 with live snd_una=4000 does not misclassify ordinary (3100,3900) or straddling (3500,4500) SACK blocks as D-SACK while correctly detecting contained and below-packet-ACK D-SACK across wrap.
+//# An implementation MUST NOT compare the
+//# sequence space in the SACK block to the TCP state variable snd.una
+//# (which carries the total cumulative ACK), as this may result in the
+//# wrong conclusion if ACK packets are reordered.
 #[test]
 fn reordered_ack_sack_dsack_security_overflow_and_default() {
     for iss in [0, u32::MAX - 4999] {
@@ -12429,6 +12444,12 @@ fn consecutive_rto_during_frto_step2_does_not_cancel_second_rto_head_on_first_ds
     );
 }
 
+//= https://www.rfc-editor.org/rfc/rfc3708#section-3
+//= type=test
+//= reason=Verifies a D-SACK covering any never-retransmitted byte (even when spanning a multi-retransmitted segment) is classified as network duplication under Rule (A.4) and permanently disables undo.
+//# (A.4) If the segment was not retransmitted the incoming DSACK
+//# indicates that the network duplicated the segment in
+//# question.
 #[test]
 fn mixed_spanning_dsack_with_multi_retx_and_never_retx_disables_undo() {
     // Regression [Round-8 P2 #6]: a single D-SACK spanning BOTH a multi-retransmitted segment
@@ -13939,6 +13960,210 @@ fn sack_option_emitted_only_over_established_connection() {
         assert!(tw_ack2.flags() == ACK && tw_ack2.o.sack_blocks.iter().all(Option::is_none));
     }
 }
+
+//= https://www.rfc-editor.org/rfc/rfc2883#section-2
+//= type=test
+//= reason=Verifies delayed_ack_us=200_000 receivers with sack=false and sack=true produce identical cumulative ACK numbers and identical immediate-vs-delayed ACK timing across in-order, OOO, full duplicate, OOO duplicate, encompassing gap-fill duplicate, and straddling duplicate arrivals across normal and wraparound ISS.
+//# This document does not make any changes to TCP's use of the
+//# cumulative acknowledgement field, or to the TCP receiver's decision
+//# of *when* to send an acknowledgement packet.
+#[test]
+fn dsack_does_not_change_cumulative_ack_or_delayed_ack_timing() {
+    for iss in [1000u32, u32::MAX - 250] {
+        let mk_cfg = |sack: bool| ConnectionConfig {
+            sack,
+            nagle: false,
+            delayed_ack_us: 200_000,
+            adaptive_ack: false,
+            ..config(16_384, 500)
+        };
+        let (a_no, mut b_no) = pair(mk_cfg(false), iss);
+        let (a_sa, mut b_sa) = pair(mk_cfg(true), iss);
+        let base = a_no.snd_una;
+        assert_eq!(base, a_sa.snd_una);
+        assert_eq!(b_no.receive.next(), base);
+        assert_eq!(b_sa.receive.next(), base);
+        let una_no = b_no.snd_una;
+        let una_sa = b_sa.snd_una;
+
+        let feed = |b_no: &mut Connection, b_sa: &mut Connection, now: Instant, off: u32, len: usize| {
+            let payload = vec![0x42u8; len];
+            inject(b_no, now, s_add(base, off), una_no, ACK, 8192, &payload);
+            inject(b_sa, now, s_add(base, off), una_sa, ACK, 8192, &payload);
+            assert_eq!(
+                (b_no.receive.next(), b_no.ack_pending, b_no.ack_deadline),
+                (b_sa.receive.next(), b_sa.ack_pending, b_sa.ack_deadline),
+                "iss={iss} now={now} off={off} len={len}: D-SACK MUST NOT alter cumulative ACK or ACK timing"
+            );
+        };
+
+        // 1. Single in-order segment [0..100): both delay ACK for 200ms, then emit identical ACK 100.
+        feed(&mut b_no, &mut b_sa, 100_000, 0, 100);
+        no_tx(&mut b_no, 100_000);
+        no_tx(&mut b_sa, 100_000);
+        assert_eq!(b_no.ack_deadline, Some(300_000));
+        b_no.timeout(300_000).unwrap();
+        b_sa.timeout(300_000).unwrap();
+        let (p_no, p_sa) = (tx(&mut b_no, 300_000), tx(&mut b_sa, 300_000));
+        assert_eq!((p_no.ack(), p_sa.ack()), (s_u(base, 100), s_u(base, 100)));
+        assert!(p_sa.o.sack_blocks.iter().all(Option::is_none));
+
+        // 2. Out-of-order segment [200..300): both send immediate ACK 100; SACK carries (200,300).
+        feed(&mut b_no, &mut b_sa, 310_000, 200, 100);
+        let (p_no, p_sa) = (tx(&mut b_no, 310_000), tx(&mut b_sa, 310_000));
+        assert_eq!((p_no.ack(), p_sa.ack()), (s_u(base, 100), s_u(base, 100)));
+        assert_eq!(p_sa.o.sack_blocks[0], Some((s_u(base, 200), s_u(base, 300))));
+
+        // 3. Full duplicate below RCV.NXT [0..100): both send immediate ACK 100; SACK carries D-SACK + OOO.
+        feed(&mut b_no, &mut b_sa, 320_000, 0, 100);
+        let (p_no, p_sa) = (tx(&mut b_no, 320_000), tx(&mut b_sa, 320_000));
+        assert_eq!((p_no.ack(), p_sa.ack()), (s_u(base, 100), s_u(base, 100)));
+        assert_eq!(
+            p_sa.o.sack_blocks[..2],
+            [
+                Some((s_u(base, 0), s_u(base, 100))),
+                Some((s_u(base, 200), s_u(base, 300))),
+            ]
+        );
+
+        // 4. Duplicate of OOO segment [200..300): both send immediate ACK 100; SACK carries D-SACK + enclosing.
+        feed(&mut b_no, &mut b_sa, 330_000, 200, 100);
+        let (p_no, p_sa) = (tx(&mut b_no, 330_000), tx(&mut b_sa, 330_000));
+        assert_eq!((p_no.ack(), p_sa.ack()), (s_u(base, 100), s_u(base, 100)));
+        assert_eq!(
+            p_sa.o.sack_blocks[..2],
+            [
+                Some((s_u(base, 200), s_u(base, 300))),
+                Some((s_u(base, 200), s_u(base, 300))),
+            ]
+        );
+
+        // 5. Encompassing gap-fill duplicate starting at RCV.NXT [100..400) absorbing OOO [200..300)
+        //    (advanced_data == count == 300 and runs becomes empty): BOTH send immediate ACK 400!
+        feed(&mut b_no, &mut b_sa, 340_000, 100, 300);
+        let (p_no, p_sa) = (tx(&mut b_no, 340_000), tx(&mut b_sa, 340_000));
+        assert_eq!((p_no.ack(), p_sa.ack()), (s_u(base, 400), s_u(base, 400)));
+        assert_eq!(p_sa.o.sack_blocks[0], Some((s_u(base, 200), s_u(base, 300))));
+        assert!(p_sa.o.sack_blocks[1..].iter().all(Option::is_none));
+
+        // 6. Exact-right-edge encompassing gap-fill duplicate: OOO [500..600), then [400..600)
+        //    (advanced_data == count == 200 and runs becomes empty): BOTH send immediate ACK 600!
+        feed(&mut b_no, &mut b_sa, 350_000, 500, 100);
+        let _ = (tx(&mut b_no, 350_000), tx(&mut b_sa, 350_000));
+        feed(&mut b_no, &mut b_sa, 360_000, 400, 200);
+        let (p_no, p_sa) = (tx(&mut b_no, 360_000), tx(&mut b_sa, 360_000));
+        assert_eq!((p_no.ack(), p_sa.ack()), (s_u(base, 600), s_u(base, 600)));
+        assert_eq!(p_sa.o.sack_blocks[0], Some((s_u(base, 500), s_u(base, 600))));
+
+        // 7. Straddling duplicate [550..650) overlapping RCV.NXT=600: BOTH send immediate ACK 650!
+        feed(&mut b_no, &mut b_sa, 370_000, 550, 100);
+        let (p_no, p_sa) = (tx(&mut b_no, 370_000), tx(&mut b_sa, 370_000));
+        assert_eq!((p_no.ack(), p_sa.ack()), (s_u(base, 650), s_u(base, 650)));
+        assert_eq!(p_sa.o.sack_blocks[0], Some((s_u(base, 550), s_u(base, 600))));
+
+        // 8. Clean single in-order segment [650..750) after D-SACK consumed: BOTH delay 200ms again!
+        feed(&mut b_no, &mut b_sa, 380_000, 650, 100);
+        no_tx(&mut b_no, 380_000);
+        no_tx(&mut b_sa, 380_000);
+        assert_eq!(b_no.ack_deadline, Some(580_000));
+        b_no.timeout(580_000).unwrap();
+        b_sa.timeout(580_000).unwrap();
+        let (p_no, p_sa) = (tx(&mut b_no, 580_000), tx(&mut b_sa, 580_000));
+        assert_eq!((p_no.ack(), p_sa.ack()), (s_u(base, 750), s_u(base, 750)));
+        assert!(p_sa.o.sack_blocks.iter().all(Option::is_none));
+    }
+}
+
+//= https://www.rfc-editor.org/rfc/rfc3042#section-4
+//= type=test
+//= reason=Verifies with unsent data queued across normal and wraparound ISS that forged future SACK (> HighData), below-SND.UNA D-SACK-only, contained D-SACK-only, and inverted/empty/wrapped invalid SACK blocks never arm limited_pending or emit output, while valid 1st and 2nd fresh SACK dupACKs transmit new data at snd_nxt with cwnd and rto_deadline unchanged.
+//# Thus, with SACK, the TCP sender can verify that an
+//# arriving duplicate ACK acknowledges data that the TCP sender has
+//# actually sent, and for which no previous acknowledgment has been
+//# received, before sending new data as a result of that acknowledgment.
+#[test]
+fn sack_limited_transmit_verifies_sent_unacked_and_preserves_rto_deadline() {
+    for iss in [100u32, u32::MAX - 200] {
+        let (mut a, _) = pair(sack_config(128), iss);
+        let init_base = a.snd_una;
+        // Queue 1280B (10 MSS): send initial IW=4 segments [0..512), ACK first segment [0..128)
+        // so previously acknowledged sequence space exists below SND.UNA, then send 2 more
+        // segments [512..768) so flight == cwnd == 640 while 512B (4 MSS) of unsent data remain queued.
+        a.write(&[0x5A; 1280]).unwrap();
+        for i in 0..4u64 {
+            let _ = tx(&mut a, 40 + i);
+        }
+        ack_a(&mut a, 50, s_add(init_base, 128), 8192);
+        for i in 0..2u64 {
+            let _ = tx(&mut a, 55 + i);
+        }
+        let (una, end, cwnd, rto) = (a.snd_una, a.snd_nxt, a.congestion.cwnd(), a.rto_deadline);
+        assert_eq!((una, end, a.flight(), cwnd), (s_add(init_base, 128), s_add(init_base, 768), 640, 640));
+        assert!(rto.is_some());
+        no_tx(&mut a, 60);
+
+        // 1. Forged future SACK (> HighData), below-SND.UNA D-SACK-only, and inverted/empty/wrapped
+        //    invalid SACK blocks MUST NOT arm limited_pending or emit any new segment.
+        for (idx, blocks) in [
+            &[(s_u(una, 128), s_u(end, 1))][..],           // future right edge > HighData
+            &[(end.0, s_u(end, 128))][..],                 // wholly unsent future range > HighData
+            &[(init_base.0, una.0)][..],                   // below-SND.UNA D-SACK-only
+            &[(s_u(una, 256), s_u(una, 128))][..],         // inverted range
+            &[(s_u(una, 128), s_u(una, 128))][..],         // empty range
+            &[(s_u(una, 1 << 31), end.0)][..],             // half-space wrapped range
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let t = 100 + idx as u64 * 2;
+            sack_ack(&mut a, t, una, blocks);
+            assert!(
+                !a.limited_pending && a.duplicate_acks == 0 && a.limited_sent == 0,
+                "iss={iss} case={idx}: invalid/non-fresh SACK MUST NOT arm Limited Transmit"
+            );
+            no_tx(&mut a, t + 1);
+            assert_eq!((a.congestion.cwnd(), a.rto_deadline), (cwnd, rto));
+        }
+
+        // 2. Valid 1st fresh SACK dupACK -> transmits 1st fresh Limited Transmit segment at snd_nxt
+        //    with cwnd and rto_deadline unchanged.
+        sack_ack(&mut a, 200, una, &[(s_u(una, 128), s_u(una, 256))]);
+        assert!(a.limited_pending && a.duplicate_acks == 1 && a.congestion.cwnd() == cwnd);
+        let lt1 = tx(&mut a, 201);
+        assert_eq!((lt1.seq(), lt1.len(), a.limited_sent), (end.0, 128, 128));
+        assert_eq!((a.congestion.cwnd(), a.rto_deadline), (cwnd, rto));
+        no_tx(&mut a, 202);
+
+        // 3. Contained D-SACK-only repeat of already-SACKed block AND forged future SACK > new HighData
+        //    MUST NOT arm limited_pending or emit output.
+        for (idx, blocks) in [
+            &[(s_u(una, 140), s_u(una, 200)), (s_u(una, 128), s_u(una, 256))][..],
+            &[(s_u(end, 128), s_u(end, 256))][..],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let t = 210 + idx as u64 * 2;
+            sack_ack(&mut a, t, una, blocks);
+            assert!(
+                !a.limited_pending && a.duplicate_acks == 1 && a.limited_sent == 128,
+                "iss={iss} post-lt1 case={idx}: contained D-SACK / future SACK MUST NOT arm LT"
+            );
+            no_tx(&mut a, t + 1);
+            assert_eq!((a.congestion.cwnd(), a.rto_deadline), (cwnd, rto));
+        }
+
+        // 4. Valid 2nd fresh SACK dupACK -> transmits 2nd fresh Limited Transmit segment at snd_nxt
+        //    with cwnd and rto_deadline unchanged.
+        sack_ack(&mut a, 220, una, &[(s_u(una, 256), s_u(una, 384))]);
+        assert!(a.limited_pending && a.duplicate_acks == 2 && a.congestion.cwnd() == cwnd);
+        let lt2 = tx(&mut a, 221);
+        assert_eq!((lt2.seq(), lt2.len(), a.limited_sent), (s_u(end, 128), 128, 256));
+        assert_eq!((a.congestion.cwnd(), a.rto_deadline), (cwnd, rto));
+        no_tx(&mut a, 222);
+    }
+}
+
 
 
 

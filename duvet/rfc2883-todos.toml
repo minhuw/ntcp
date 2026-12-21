@@ -1,1 +1,29 @@
-# Agent-only annotation audit: official RFC quotes, whitespace reflow only.
+# Full operative RFC 2883 exceptions; exact 1:1 mirror of exception rows in duvet/rfc2883-inventory.json.
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc2883#section-1"
+reason = "Keyword interpretation convention, not endpoint wire behavior. It establishes RFC 2119 vocabulary and has no executable TCP assertion."
+quote = '''
+The keywords MUST, MUST NOT, REQUIRED, SHALL, SHALL NOT, SHOULD, SHOULD NOT, RECOMMENDED, MAY, and OPTIONAL, when they appear in this document, are to be interpreted as described in [B97].
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc2883#section-3"
+reason = "Historical quotation of RFC 2018 ordinary SACK rules, not a new D-SACK obligation. Ordinary first-block evidence and all-ACK/resource-bound TODOs remain owned by tools/rfc2018-{additions,todos}.toml; RFC 2883 section 4 separately overrides first-block semantics for duplicates. This exception does not excuse RFC 2018 gaps."
+quote = '''
+MUST specify the contiguous block of data containing the segment which triggered this ACK, unless that segment advanced the Acknowledgment Number field in the header."
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc2883#section-3"
+reason = "Historical quotation of RFC 2018 ordinary SACK rules, not a new D-SACK obligation. Ordinary first-block evidence and all-ACK/resource-bound TODOs remain owned by tools/rfc2018-{additions,todos}.toml; RFC 2883 section 4 separately overrides first-block semantics for duplicates. This exception does not excuse RFC 2018 gaps."
+quote = '''
+RFC 2018 further specifies that "if sent at all, SACK options SHOULD be included in all ACKs which do not ACK the highest sequence number in the data receiver's queue." RFC 2018 does not specify the use of the SACK option when a duplicate segment is received, and the cumulative acknowledgement field in the ACK acknowledges all of the data in the data receiver's queue.
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc2883#section-4.3"
+reason = "Optional PAWS-invalid D-SACK generation not selected: stale timestamp rejected before recording duplicate; existing sack_future_ack_and_paws_cannot_forge_old_duplicate_evidence asserts no fabricated DSACK. Valid duplicate reporting and PAWS ACK response remain applicable. A PAWS timestamp alone cannot establish receipt of byte-identical data in current sequence cycle."
+quote = '''
+The D-SACK block can be included in the SACK option of the ACK, as outlined in Section 4, independently of the use of PAWS by the TCP receiver, and independently of the determination by PAWS of the validity or invalidity of the data segment.
+'''

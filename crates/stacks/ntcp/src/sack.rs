@@ -200,17 +200,20 @@ impl Scoreboard {
         //# sequence space in the SACK block to the TCP state variable snd.una
         //# (which carries the total cumulative ACK), as this may result in the
         //# wrong conclusion if ACK packets are reordered.
+
         //= https://www.rfc-editor.org/rfc/rfc2883#section-5
         //= reason=Compares wire first/second containment before sorting and excludes DSACK block from newly delivered bytes. Future/malformed bounds excluded.
         //# If the sequence space in the first SACK block is greater than the
         //# cumulative ACK, then the sender next compares the sequence space in
         //# the first SACK block with the sequence space in the second SACK
         //# block, if there is one.
+
         //= https://www.rfc-editor.org/rfc/rfc2883#section-4.3
-        //= reason=Prior-cycle ambiguity is not ruled out by DSACK; sender bounds interval validity and never counts DSACK as delivery, but RACK growth/TLP cancellation consume it without prior-cycle-specific assertion. Closure: inject stale prior-cycle duplicate report across sequence wrap and assert bounded advisory-only response, no release of send bytes, inappropriate congestion undo, or fresh RTT credit. Partial evidence; closure remains TODO.
+        //= reason=Prior-cycle ambiguity is not ruled out by D-SACK; sender bounds interval validity modularly and never releases send bytes, advances SND.UNA, counts delivery, or grants fresh RTT credit on D-SACK (verified across 32-bit wrap during RACK/PRR recovery in dsack_prior_cycle_wrap_is_advisory_during_recovery).
         //# TCP senders receiving D-SACK blocks should be aware that a segment
         //# reported as a duplicate segment could possibly have been from a prior
         //# cycle through the sequence number space.
+
         //= https://www.rfc-editor.org/rfc/rfc2883#section-5
         //= reason=Connection supplies the wire ACK separately from the live cumulative trim edge; reordered ACK SACK evidence is retained without substituting snd_una for DSACK classification.
         //# In order for the sender to check that the first (D)SACK block of an
@@ -220,7 +223,18 @@ impl Scoreboard {
         if let Some((left, right)) = blocks[0] {
             let (left, right) = (Seq(left), Seq(right));
             let size = right.distance_from(left);
+            //= https://www.rfc-editor.org/rfc/rfc2883#section-5
+            //= reason=Classifies a valid first SACK block below the packet cumulative ACK as duplicate data (D-SACK).
+            //# If the SACK
+            //# sequence space is less than this cumulative ACK, it is an indication
+            //# that the segment identified by the SACK block has been received more
+            //# than once by the receiver.
             let below = size > 0 && size < HALF_SPACE && packet_ack.after(left) && packet_ack.at_or_after(right);
+            //= https://www.rfc-editor.org/rfc/rfc2883#section-5
+            //= reason=Checks whether valid blocks[0] is contained within valid blocks[1] above the packet cumulative ACK to detect an above-ACK D-SACK block.
+            //# This comparison can determine if the first
+            //# SACK block is reporting duplicate data that lies above the cumulative
+            //# ACK.
             let contained = matches!(
                 (valid(blocks[0]), valid(blocks[1])),
                 (Some((a, b)), Some((c, d)))
@@ -236,6 +250,11 @@ impl Scoreboard {
         }
         let old = count;
         for (index, &block) in blocks.iter().enumerate() {
+            //= https://www.rfc-editor.org/rfc/rfc2883#section-2
+            //= reason=Skips the D-SACK block (index 0) from scoreboard/delivery accounting and continues processing all remaining valid SACK blocks normally.
+            //# In this case, the TCP sender will
+            //# simply discard any D-SACK blocks, and process the other SACK blocks
+            //# in the SACK option field as it normally would.
             if index == 0 && outcome.dsack {
                 continue;
             }
@@ -584,7 +603,21 @@ mod tests {
         assert_eq!((update(&mut s, 100, 0x8000_0064, &[(140, 160)]), s.len), (UpdateOutcome::default(), 0));
     }
 
-    #[test]
+    //= https://www.rfc-editor.org/rfc/rfc2883#section-2
+    //= type=test
+    //= reason=Verifies D-SACK blocks (below ACK and contained above ACK) are discarded from delivery accounting while subsequent SACK blocks are processed normally.
+    //# In this case, the TCP sender will
+    //# simply discard any D-SACK blocks, and process the other SACK blocks
+    //# in the SACK option field as it normally would.
+
+    //= https://www.rfc-editor.org/rfc/rfc2883#section-5
+    //= type=test
+    //= reason=Verifies first SACK block below cumulative ACK is classified as duplicate data (D-SACK).
+    //# If the SACK
+    //# sequence space is less than this cumulative ACK, it is an indication
+    //# that the segment identified by the SACK block has been received more
+    //# than once by the receiver.
+
     //= https://www.rfc-editor.org/rfc/rfc2883#section-5
     //= type=test
     //= reason=Compares wire first/second containment before sorting and excludes DSACK block from newly delivered bytes. Future/malformed bounds excluded.
@@ -592,6 +625,14 @@ mod tests {
     //# cumulative ACK, then the sender next compares the sequence space in
     //# the first SACK block with the sequence space in the second SACK
     //# block, if there is one.
+
+    //= https://www.rfc-editor.org/rfc/rfc2883#section-5
+    //= type=test
+    //= reason=Verifies containment comparison against second SACK block detects above-ACK D-SACK blocks and excludes them from newly_sacked while rejecting non-contained/out-of-bounds pairs.
+    //# This comparison can determine if the first
+    //# SACK block is reporting duplicate data that lies above the cumulative
+    //# ACK.
+    #[test]
     fn first_dsack_below_ack_and_contained_above_ack_before_sorting() {
         let mut s = Scoreboard::new();
         let out = update(&mut s, 100, 500, &[(50, 100), (200, 250)]);

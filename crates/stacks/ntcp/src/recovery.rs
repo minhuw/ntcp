@@ -1494,13 +1494,6 @@ impl CongestionUndo {
         self.seed_prior_retransmit(start, end, count, snd_nxt);
     }
 
-    /// Evaluate a received D-SACK range against RFC 3708 §3 Rules A.2, A.3, and A.4.
-    /// Tracks exact uncovered/covered byte sub-intervals so partial D-SACK overlap
-    /// splits ranges instead of marking the entire retransmitted range duplicate.
-    //= https://www.rfc-editor.org/rfc/rfc3708#section-3
-    //# (A.2) If the segment was retransmitted exactly one time, mark it as a duplicate.
-    //= https://www.rfc-editor.org/rfc/rfc3708#section-3
-    //# (A.3) If the segment was retransmitted more than once processing of this DSACK MUST be terminated and the congestion control state MUST NOT be reverted to its previous state during the current window of data.
     #[cfg(test)]
     pub(crate) fn process_dsack(&mut self, left: Seq, right: Seq) -> DsackCheck {
         self.process_dsack_inner(left, right, None)
@@ -1516,6 +1509,25 @@ impl CongestionUndo {
         self.process_dsack_inner(left, right, Some((prior, snd_una)))
     }
 
+    //= https://www.rfc-editor.org/rfc/rfc3708#section-3
+    //# (A.2) If the segment was retransmitted exactly one time, mark it
+    //# as a duplicate.
+
+    //= https://www.rfc-editor.org/rfc/rfc3708#section-3
+    //# (A.3) If the segment was retransmitted more than once processing
+    //# of this DSACK MUST be terminated and the congestion control
+    //# state MUST NOT be reverted to its previous state during the
+    //# current window of data.
+
+    //= https://www.rfc-editor.org/rfc/rfc3708#section-3
+    //= reason=RetransmittedRange.dsacked tracks exact per-byte duplicate confirmations across splits until all retransmitted bytes are confirmed duplicate or the window expires (SCTP TSN state does not apply).
+    //# In addition to keeping the state mentioned in [RFC3517] (for TCP) and
+    //# [RFC2960] (for SCTP), an implementation of this algorithm must track
+    //# all sequence numbers or TSNs that have been acknowledged as
+    //# duplicates.
+    /// Evaluate a received D-SACK range against RFC 3708 §3 Rules A.2, A.3, and A.4.
+    /// Tracks exact uncovered/covered byte sub-intervals so partial D-SACK overlap
+    /// splits ranges instead of marking the entire retransmitted range duplicate.
     fn process_dsack_inner(
         &mut self,
         left: Seq,
@@ -1551,12 +1563,24 @@ impl CongestionUndo {
         }
     }
 
-    /// RFC 3708 §3 Rule B: undo only when every retransmission byte in the window
-    /// is confirmed duplicate and neither ECN nor an abort rule fired.
     //= https://www.rfc-editor.org/rfc/rfc3708#section-3
-    //# (B.1) If all segments or chunks marked as retransmitted have also been marked as acknowledged and duplicated, we conclude that all retransmissions in the previous window of data were spurious and no loss occurred.
+    //# (B.1) If all segments or chunks marked as retransmitted have also
+    //# been marked as acknowledged and duplicated, we conclude
+    //# that all retransmissions in the previous window of data
+    //# were spurious and no loss occurred.
+
+    //= https://www.rfc-editor.org/rfc/rfc3708#section-3
+    //= reason=Returns false without concluding or aborting whenever any retransmitted byte sub-range remains unmarked as duplicate (SCTP chunks/TSN do not apply).
+    //# (B.2) If any segment or chunk is still marked as retransmitted
+    //# but not marked as duplicate, there are outstanding
+    //# retransmissions that could indicate loss within this window
+    //# of data.  We can make no conclusions based on this
+    //# particular DSACK/duplicate TSN notification.
+
     //= https://www.rfc-editor.org/rfc/rfc4015#section-3.4
     //# This is unless the acceptable ACK signals congestion through the ECN-Echo flag [RFC3168]. In that case, the TCP sender MUST refrain from reversing congestion control state.
+    /// RFC 3708 §3 Rule B: undo only when every retransmission byte in the window
+    /// is confirmed duplicate and neither ECN nor an abort rule fired.
     pub(crate) fn can_undo_dsack(&self) -> bool {
         self.undo_eligible
             && self.has_episode_retrans

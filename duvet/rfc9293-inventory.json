@@ -3042,10 +3042,10 @@
       "section": "3.8.6.3",
       "quote": "More complete discussion of delayed ACK behavior is in Section 4.2 of RFC 5681 [8], including recommendations to immediately acknowledge out-of-order segments, segments above a gap in sequence space, or segments that fill all or part of a gap, in order to accelerate loss recovery.",
       "status": "covered",
-      "reason": "receive_text immediately invokes immediate_ack() whenever seq != next, outcome.out_of_order, self.receive.has_sack_blocks() (true whenever any out-of-order run exists even without SACK), or advanced_data as usize > count (gap fill); newreno_partial_ack_wire_timer_and_exit_boundaries asserts b.ack_pending && b.ack_deadline.is_none() for out-of-order segments above gaps and for both partial and complete gap fills.",
+      "reason": "receive_text immediately invokes immediate_ack() whenever seq != next, outcome.out_of_order, self.receive.out_of_order_end().is_some() (true whenever any out-of-order run exists, independent of SACK/D-SACK), or (had_ooo_before && outcome.advanced) (gap fill); newreno_partial_ack_wire_timer_and_exit_boundaries asserts b.ack_pending && b.ack_deadline.is_none() for out-of-order segments above gaps and for both partial and complete gap fills.",
       "target": "https://www.rfc-editor.org/rfc/rfc9293#section-3.8.6.3",
       "evidence": [
-        "crates/stacks/ntcp/src/connection.rs::|| advanced_data as usize > count",
+        "crates/stacks/ntcp/src/connection.rs::|| (had_ooo_before && outcome.advanced)",
         "crates/stacks/ntcp/src/connection_tests.rs::fn newreno_partial_ack_wire_timer_and_exit_boundaries()"
       ]
     },

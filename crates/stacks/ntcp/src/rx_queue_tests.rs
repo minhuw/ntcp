@@ -215,7 +215,19 @@ fn dsack_raw_prefix_after_read_latest_packet_and_commit() {
     }
 }
 
-#[test]
+//= https://www.rfc-editor.org/rfc/rfc2883#section-4
+//= type=test
+//= reason=Verifies enclosing non-contiguous block is emitted as second SACK block after an above-ACK D-SACK block across normal and wrapping sequences.
+//# If the duplicate segment is part of a larger block
+//# of non-contiguous data in the receiver's data queue, then the
+//# following SACK block should be used to specify this larger block.
+
+//= https://www.rfc-editor.org/rfc/rfc2883#section-4
+//= type=test
+//= reason=Verifies additional retained non-contiguous runs populate remaining SACK option slots after the D-SACK and containing blocks.
+//# Additional SACK blocks can be used to specify additional non-
+//# contiguous blocks of data, as specified in RFC 2018.
+
 //= https://www.rfc-editor.org/rfc/rfc2883#section-4
 //= type=test
 //= reason=Above-ACK DSACK emits full containing range second; one-slot budget declines that duplicate report and emits ordinary enclosing block instead, avoiding ambiguous DSACK. Conditional rule applies only if DSACK actually reported.
@@ -223,12 +235,20 @@ fn dsack_raw_prefix_after_read_latest_packet_and_commit() {
 //# a (possibly larger) block of data in the receiver's data queue above
 //# the cumulative acknowledgement, then the second SACK block in that
 //# SACK option should specify that (possibly larger) block of data.
+
 //= https://www.rfc-editor.org/rfc/rfc2883#section-4
 //= type=test
 //= reason=Remaining available slots contain other retained ranges (at most four total/three with padded TS); ordinary RFC2018 reporting resource gaps remain separate TODOs.
 //# (5) Following the SACK blocks described above for reporting duplicate
 //# segments, additional SACK blocks can be used for reporting additional
 //# blocks of data, as specified in RFC 2018.
+
+//= https://www.rfc-editor.org/rfc/rfc2883#section-4.2
+//= type=test
+//= reason=Verifies Section 4 D-SACK reporting guidelines (first D-SACK block, containing second block, additional blocks) apply uniformly to partial duplicate segments above, advancing, and straddling cumulative ACK.
+//# The guidelines in Section 4 above apply to
+//# reporting partial as well as full duplicate segments.
+
 //= https://www.rfc-editor.org/rfc/rfc2883#section-4.2
 //= type=test
 //= reason=First raw prefix/earliest retained-range overlap wins; erratum365 fixes illustrative second arrival to 2500-2999 and existing example6 test matches it.
@@ -237,6 +257,7 @@ fn dsack_raw_prefix_after_read_latest_packet_and_commit() {
 //# segment.  If the data packet being acknowledged contains multiple
 //# partial duplicate sub-segments, then only the first such duplicate
 //# sub-segment is reported in the SACK option.
+#[test]
 fn dsack_first_duplicate_region_and_containing_full_range() {
     let mut r = Window::new(Seq(1000), 4000);
     for (s, b) in [(3500, b'a'), (1500, b'b'), (2500, b'c')] { r.rx(Seq(s), &[b; 500]); }

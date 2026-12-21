@@ -4871,6 +4871,9 @@ impl Connection {
         );
         if plan.idle_before_send {
             self.congestion.restart_after_idle(self.restart_window());
+            if self.slow_path {
+                self.expire_congestion_undo(self.snd_una, now, false, true);
+            }
         }
         self.arm_fresh_rto_if_unset(plan.start, now);
         self.commit_ack_window(plan.window, false, false);
@@ -5256,6 +5259,7 @@ impl Connection {
             if frag_end.after(self.snd_nxt) {
                 self.send_deadline = None;
                 self.snd_nxt = frag_end;
+                self.extend_recovery_undo_expire();
             }
             if count < self.mss {
                 self.snd_sml = frag_end;
@@ -12234,11 +12238,16 @@ impl Connection {
         false
     }
 
-    /// Evaluate incoming D-SACK block against RFC 3708 §3 Rules A.1–A.4.
     //= https://www.rfc-editor.org/rfc/rfc3708#section-3
     //= reason=TCP D-SACK disambiguation in observe_dsack_for_undo and handle_frto_and_dsack_undo; ntcp is a TCP endpoint (SCTP duplicate TSN does not apply).
     //# The following steps MUST be taken upon the receipt
     //# of each DSACK or duplicate TSN notification:
+
+    //= https://www.rfc-editor.org/rfc/rfc3708#section-3
+    //= reason=TCP sequence-range lookup against active CongestionUndo, TlpUndoRange, and PriorRetransHistory (SCTP TSN does not apply).
+    //# (A) Check the corresponding sequence range or TSN to determine
+    //# whether the segment has been retransmitted.
+
     //= https://www.rfc-editor.org/rfc/rfc3708#section-3
     //# (A.1) If the SACK scoreboard is empty (i.e., the TCP sender has
     //# received no SACK information from the receiver) and the
@@ -12246,14 +12255,23 @@ impl Connection {
     //# processing of this DSACK MUST be terminated and the
     //# congestion control state MUST NOT be reverted during the
     //# current window of data.
+
+    //= https://www.rfc-editor.org/rfc/rfc3708#section-3
+    //= reason=Classifies any D-SACK covering never-retransmitted bytes (when history is complete) as network duplication via DsackCheck::NeverRetransmitted.
+    //# (A.4) If the segment was not retransmitted the incoming DSACK
+    //# indicates that the network duplicated the segment in
+    //# question.
+
     //= https://www.rfc-editor.org/rfc/rfc3708#section-3
     //# Processing of this DSACK MUST be terminated.
+
     //= https://www.rfc-editor.org/rfc/rfc3708#section-3
     //# In
     //# addition, the algorithm specified in this document MUST NOT
     //# be used for the remainder of the connection, as future
     //# DSACK reports may be indicating network duplication rather
     //# than unnecessary retransmission.
+    /// Evaluate incoming D-SACK block against RFC 3708 §3 Rules A.1–A.4.
     fn observe_dsack_for_undo(
         &mut self,
         dsack_range: Option<(Seq, Seq)>,
@@ -12475,7 +12493,34 @@ impl Connection {
         false
     }
 
-    fn expire_congestion_undo(&mut self, snd_una: Seq, dsack_possible: bool) {
+    #[inline]
+    fn extend_recovery_undo_expire(&mut self) {
+        if (self.congestion.in_recovery()
+            || self.sack_recovery.is_some()
+            || self.sack_post_rto.is_some())
+            && let Some(undo) = &mut self.cold.congestion_undo
+            && undo.undo_eligible
+            && !undo.dsack_aborted
+            && !undo.ranges_truncated
+            && self.snd_nxt.after(undo.undo_expire)
+        {
+            undo.undo_expire = self.snd_nxt;
+        }
+    }
+
+    //= https://www.rfc-editor.org/rfc/rfc3708#section-3
+    //= reason=Retains CongestionUndo across recovery exit (plain hole-filling ACK 1 at snd_una == undo_expire) until trailing D-SACK ACK 2 arrives, a subsequent ACK advances past undo_expire, a new recovery starts, or idle RTO elapses.
+    //# The
+    //# following steps require an extension of such a 'scoreboard' to
+    //# incorporate a slightly longer history of retransmissions than called
+    //# for in [RFC3517].
+    fn expire_congestion_undo(
+        &mut self,
+        snd_una: Seq,
+        now: Instant,
+        dsack_possible: bool,
+        allow_idle_expire: bool,
+    ) {
         if self.cold.frto_active()
             || self.congestion.in_recovery()
             || self.sack_post_rto.is_some()
@@ -12487,9 +12532,37 @@ impl Connection {
                 u.dsack_aborted
                     || (!self.retx_pending && u.undo_retrans == 0 && !u.has_retransmitted_ranges())
                     || snd_una.after(u.undo_expire)
-                    || (snd_una == u.undo_expire && !dsack_possible)
+                    || (allow_idle_expire
+                        && snd_una == u.undo_expire
+                        && !dsack_possible
+                        && self.flight() == 0
+                        && now.saturating_sub(self.last_sent) >= self.rto())
             } else {
                 !u.has_unacked_retrans(snd_una) || snd_una.after(u.undo_start)
+            }
+        });
+        if should_retire
+            && let Some(undo) = self.cold.congestion_undo.take()
+        {
+            self.finish_congestion_undo(undo, snd_una, self.config.dsack_undo);
+        }
+    }
+
+    #[inline]
+    fn retire_fast_congestion_undo(&mut self, snd_una: Seq, tx_crossed: bool) {
+        if !self.slow_path {
+            return;
+        }
+        let should_retire = self.cold.congestion_undo.as_ref().is_some_and(|u| {
+            if u.undo_eligible {
+                tx_crossed
+                    || u.dsack_aborted
+                    || (!self.retx_pending
+                        && u.undo_retrans == 0
+                        && !u.has_retransmitted_ranges())
+                    || snd_una.after(u.undo_expire)
+            } else {
+                tx_crossed || !u.has_unacked_retrans(snd_una) || snd_una.after(u.undo_start)
             }
         });
         if should_retire
@@ -12502,27 +12575,45 @@ impl Connection {
     //= https://www.rfc-editor.org/rfc/rfc5682#section-2.1
     //# A TCP sender implementing the basic F-RTO algorithm MUST take the
     //# following steps after the retransmission timer expires.
+
     //= https://www.rfc-editor.org/rfc/rfc5682#section-2.1
     //# The TCP sender SHOULD ignore
     //# such segments and wait for a segment that either acknowledges new
     //# data or is a duplicate acknowledgment.
+
     //= https://www.rfc-editor.org/rfc/rfc5682#section-2.1
     //# b) Else, if the acknowledgment advances the window AND the Acknowledgment field does not cover "recover", transmit up to two new (previously unsent) segments and enter step 3 of this algorithm.
+
     //= https://www.rfc-editor.org/rfc/rfc5682#section-2.1
     //# a) If the acknowledgment is a duplicate ACK, set the congestion window to no more than 3 * MSS (where MSS indicates Maximum Segment Size), and continue with the slow-start algorithm retransmitting unacknowledged segments.
+
     //= https://www.rfc-editor.org/rfc/rfc5682#section-2.1
     //# b) If the acknowledgment advances the window (i.e., if it acknowledges data that was not retransmitted after the timeout), declare the timeout spurious, set SpuriousRecovery to SPUR_TO, and set the value of the "recover" variable to SND.UNA (the oldest unacknowledged sequence number [Pos81]).
+
     //= https://www.rfc-editor.org/rfc/rfc5682#section-3.1
     //# If the sender applies the SACK-enhanced
     //# F-RTO algorithm, it MUST follow the steps below.
+
     //= https://www.rfc-editor.org/rfc/rfc5682#section-3.1
     //# If duplicate ACKs arrive before the cumulative acknowledgment for retransmitted data, adjust the scoreboard according to the incoming SACK information. Stay in step 2 and wait for the next new acknowledgment.
+
     //= https://www.rfc-editor.org/rfc/rfc5682#section-3.1
     //# b) If the Cumulative Acknowledgment field or a SACK information in the ACK does not cover more than "RecoveryPoint" AND it acknowledges data that was not acknowledged earlier (either with cumulative acknowledgment or using SACK information), declare the timeout spurious and set SpuriousRecovery to SPUR_TO.
+
     //= https://www.rfc-editor.org/rfc/rfc3708#section-3
-    //# (B.1) If all segments or chunks marked as retransmitted have also been marked as acknowledged and duplicated, we conclude that all retransmissions in the previous window of data were spurious and no loss occurred.
+    //= reason=Checks all retransmitted segments in the active/just-exited recovery window via can_undo_dsack() once Rule (A) processing permits continuation.
+    //# (B) Assuming processing is allowed to continue (per the (A) rules),
+    //# check all retransmitted segments in the previous window of data.
+
+    //= https://www.rfc-editor.org/rfc/rfc3708#section-3
+    //# (B.1) If all segments or chunks marked as retransmitted have also
+    //# been marked as acknowledged and duplicated, we conclude
+    //# that all retransmissions in the previous window of data
+    //# were spurious and no loss occurred.
+
     //= https://www.rfc-editor.org/rfc/rfc4015#section-3.1
     //# (9) Reverse the congestion control state: If the acceptable ACK has the ECN-Echo flag [RFC3168] set, then proceed to step (DONE); else set cwnd <- FlightSize + min (bytes_acked, IW) ssthresh <- pipe_prev Proceed to step (DONE).
+
     //= https://www.rfc-editor.org/rfc/rfc4015#section-3.4
     //# This is unless the acceptable ACK signals congestion through the ECN-Echo flag [RFC3168]. In that case, the TCP sender MUST refrain from reversing congestion control state.
     #[allow(clippy::too_many_arguments)]
@@ -12740,7 +12831,7 @@ impl Connection {
         // Retire/release completed or aborted undo windows once outside recovery/RTO,
         // preserving exact counts only for still-unacked retransmitted ranges until
         // `snd_una` acknowledges them.
-        self.expire_congestion_undo(self.snd_una, dsack);
+        self.expire_congestion_undo(self.snd_una, self.now, dsack, !advancing);
 
         (frto_fallback, frto_undone, dsack_undone_recover)
     }
@@ -12902,7 +12993,7 @@ impl Connection {
             && h.flags & FIN == 0
             && send_window == old_window
             && send_window != 0;
-        self.expire_congestion_undo(pre_ack_snd_una, segment.carries_sack());
+        self.expire_congestion_undo(pre_ack_snd_una, now, segment.carries_sack(), true);
         if ece && let Some(undo) = &mut self.cold.congestion_undo {
             undo.ecn_seen_in_recovery = true;
         }
@@ -12991,6 +13082,12 @@ impl Connection {
             } else {
                 [None; 4]
             };
+            //= https://www.rfc-editor.org/rfc/rfc3042#section-4
+            //= reason=Scoreboard::update_with_packet_ack validates SACK ranges strictly within (packet_ack, HighData] and skips D-SACK/already-sacked blocks so Limited Transmit arms only on genuinely sent, previously unacknowledged data.
+            //# Thus, with SACK, the TCP sender can verify that an
+            //# arriving duplicate ACK acknowledges data that the TCP sender has
+            //# actually sent, and for which no previous acknowledgment has been
+            //# received, before sending new data as a result of that acknowledgment.
             let update = self.scoreboard.update_with_packet_ack(
                 live_ack,
                 ack,
@@ -14924,6 +15021,12 @@ impl Connection {
             //# recommendations to immediately acknowledge out-of-order segments,
             //# segments above a gap in sequence space, or segments that fill all or
             //# part of a gap, in order to accelerate loss recovery.
+
+            //= https://www.rfc-editor.org/rfc/rfc2883#section-2
+            //= reason=Immediate-vs-delayed ACK scheduling checks out-of-order queue presence and gap advancement only, never pending D-SACK state, keeping cumulative ACK and ACK timing identical with or without SACK/D-SACK.
+            //# This document does not make any changes to TCP's use of the
+            //# cumulative acknowledgement field, or to the TCP receiver's decision
+            //# of *when* to send an acknowledgement packet.
             let window_empty = if IN_ORDER {
                 advanced_data == window
             } else {
@@ -14933,8 +15036,8 @@ impl Connection {
             if !IN_ORDER
                 && (seq != next
                     || outcome.out_of_order
-                    || self.receive.has_sack_blocks()
-                    || advanced_data as usize > count
+                    || self.receive.out_of_order_end().is_some()
+                    || (had_ooo_before && outcome.advanced)
                     || flags & FIN != 0 && !fin_awaits_reply)
                 || !outcome.advanced
                 || window_empty
@@ -17908,7 +18011,9 @@ impl Connection {
                 && stamp_room != 0
                 //= https://www.rfc-editor.org/rfc/rfc2883#section-4
                 //# (2) Each duplicate contiguous sequence of data received is reported
-                //# in at most one D-SACK block.
+                //# in at most one D-SACK block.  (I.e., the receiver sends two identical
+                //# D-SACK blocks in subsequent packets only if the receiver receives two
+                //# duplicate segments.)
                 && (sack_option_len == 0 || !self.receive.dsack_pending())
                 && accecn_option_len == 0
                 && !(self.accecn && (self.cold.accecn.r_cep & 0b010) != 0)
@@ -19094,6 +19199,9 @@ impl Connection {
         if idle_restart {
             let window = self.restart_window();
             self.congestion.restart_after_idle(window);
+            if self.slow_path {
+                self.expire_congestion_undo(self.snd_una, now, false, true);
+            }
         }
         if !(challenge || empty_ack) {
             if !staged && count != 0 && !keepalive {
@@ -19205,6 +19313,9 @@ impl Connection {
             if end.after(self.snd_nxt) {
                 self.send_deadline = None;
                 self.snd_nxt = end;
+                if self.slow_path && fresh_data {
+                    self.extend_recovery_undo_expire();
+                }
             }
             if fresh_data
                 && pmtu_probe.is_none()
@@ -20187,6 +20298,9 @@ impl Connection {
             {
                 self.terminal(CloseReason::TimedOut);
             } else {
+                if self.slow_path {
+                    self.expire_congestion_undo(self.snd_una, now, false, true);
+                }
                 self.keepalive_pending = true;
             }
         }
@@ -20274,7 +20388,9 @@ impl Connection {
                     || self.cold.tlp_end.is_some()
                     || self.cold.last_tlp_retrans.is_some()
                     || self.cold.frto_active()
-                    || self.cold.congestion_undo.is_some()))
+                    || self.cold.congestion_undo.as_deref().is_some_and(|u| {
+                        !u.undo_eligible || u.has_unacked_retrans(self.snd_una)
+                    })))
         {
             return Err(R::RecoveryOrEcn);
         }
@@ -20861,6 +20977,7 @@ impl Connection {
                 self.no_iss_check = true;
             }
             self.retire_acknowledged_tlp(new_snd_una, tx_crossed);
+            self.retire_fast_congestion_undo(new_snd_una, tx_crossed);
             self.prune_prior_retrans(new_snd_una, tx_crossed);
             if let Some(ep) = &mut self.cold.iw_epoch {
                 if tx_crossed || !ep.end.after(new_snd_una) {
@@ -20944,6 +21061,7 @@ impl Connection {
                 .on_ack_with_ecn(ack, acked_bytes, flight_after, false, startup_ack);
         }
         if acked_bytes > 0 {
+            self.retire_fast_congestion_undo(ack, false);
             self.close_iw_epoch();
         }
         (self.congestion.cwnd(), self.congestion.ssthresh())
@@ -21250,6 +21368,7 @@ impl Connection {
                 self.update_no_iss_check();
             }
             self.retire_acknowledged_tlp(hot_snd_una, tx_crossed);
+            self.retire_fast_congestion_undo(hot_snd_una, tx_crossed);
             self.prune_prior_retrans(hot_snd_una, tx_crossed);
             if let Some(ep) = &mut self.cold.iw_epoch {
                 if tx_crossed || !ep.end.after(hot_snd_una) {

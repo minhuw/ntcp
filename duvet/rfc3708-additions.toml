@@ -1,7 +1,79 @@
-[[spec]]
-target = "https://www.rfc-editor.org/rfc/rfc3708#section-3"
-quote = "(A.2) If the segment was retransmitted exactly one time, mark it as a duplicate."
+# Full operative RFC 3708 inventory; exact 1:1 mirror of non-context rows in duvet/rfc3708-inventory.json.
 
 [[spec]]
 target = "https://www.rfc-editor.org/rfc/rfc3708#section-3"
-quote = "(B.1) If all segments or chunks marked as retransmitted have also been marked as acknowledged and duplicated, we conclude that all retransmissions in the previous window of data were spurious and no loss occurred."
+quote = '''
+The following steps require an extension of such a 'scoreboard' to incorporate a slightly longer history of retransmissions than called for in [RFC3517].
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc3708#section-3"
+quote = '''
+The following steps MUST be taken upon the receipt of each DSACK or duplicate TSN notification:
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc3708#section-3"
+quote = '''
+(A) Check the corresponding sequence range or TSN to determine whether the segment has been retransmitted.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc3708#section-3"
+quote = '''
+(A.1) If the SACK scoreboard is empty (i.e., the TCP sender has received no SACK information from the receiver) and the left edge of the incoming DSACK is equal to SND.UNA, processing of this DSACK MUST be terminated and the congestion control state MUST NOT be reverted during the current window of data.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc3708#section-3"
+quote = '''
+(A.2) If the segment was retransmitted exactly one time, mark it as a duplicate.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc3708#section-3"
+quote = '''
+(A.3) If the segment was retransmitted more than once processing of this DSACK MUST be terminated and the congestion control state MUST NOT be reverted to its previous state during the current window of data.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc3708#section-3"
+quote = '''
+(A.4) If the segment was not retransmitted the incoming DSACK indicates that the network duplicated the segment in question.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc3708#section-3"
+quote = '''
+Processing of this DSACK MUST be terminated.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc3708#section-3"
+quote = '''
+In addition, the algorithm specified in this document MUST NOT be used for the remainder of the connection, as future DSACK reports may be indicating network duplication rather than unnecessary retransmission.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc3708#section-3"
+quote = '''
+(B) Assuming processing is allowed to continue (per the (A) rules), check all retransmitted segments in the previous window of data.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc3708#section-3"
+quote = '''
+(B.1) If all segments or chunks marked as retransmitted have also been marked as acknowledged and duplicated, we conclude that all retransmissions in the previous window of data were spurious and no loss occurred.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc3708#section-3"
+quote = '''
+(B.2) If any segment or chunk is still marked as retransmitted but not marked as duplicate, there are outstanding retransmissions that could indicate loss within this window of data. We can make no conclusions based on this particular DSACK/duplicate TSN notification.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc3708#section-3"
+quote = '''
+In addition to keeping the state mentioned in [RFC3517] (for TCP) and [RFC2960] (for SCTP), an implementation of this algorithm must track all sequence numbers or TSNs that have been acknowledged as duplicates.
+'''

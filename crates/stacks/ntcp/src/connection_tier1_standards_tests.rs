@@ -2533,6 +2533,14 @@ fn batch_gro_latches_no_iss_check_across_2gib_wrap_and_protomem_clears_metadata(
     );
 }
 
+//= https://www.rfc-editor.org/rfc/rfc3708#section-3
+//= type=test
+//= reason=Verifies partial D-SACK coverage leaves remaining retransmitted sub-ranges unmarked as duplicate so no premature undo conclusion or abort occurs (SCTP chunks/TSN do not apply).
+//# (B.2) If any segment or chunk is still marked as retransmitted
+//# but not marked as duplicate, there are outstanding
+//# retransmissions that could indicate loss within this window
+//# of data.  We can make no conclusions based on this
+//# particular DSACK/duplicate TSN notification.
 #[test]
 fn dsack_partial_overlap_does_not_undo_until_full_range_covered() {
     // Regression [Astra P1 #1]: 1000B retransmission in non-RACK SACK recovery with a 500B
@@ -3850,6 +3858,11 @@ fn fast_path_flush_single_flight_cc_defers_no_iss_check_until_max_snd_wnd_sync()
     );
 }
 
+//= https://www.rfc-editor.org/rfc/rfc3708#section-3
+//= type=test
+//= reason=Verifies Rule (A) checks exact non-bridging TCP retransmission sequence ranges across single and multiple recovery windows so un-retransmitted gap bytes never falsely match (SCTP TSN does not apply).
+//# (A) Check the corresponding sequence range or TSN to determine
+//# whether the segment has been retransmitted.
 #[test]
 fn dsack_discontiguous_retransmits_do_not_bridge_gap_bytes() {
     // Regression [Astra P2 #9]: discontiguous retransmit history (within a single
@@ -3878,16 +3891,19 @@ fn dsack_discontiguous_retransmits_do_not_bridge_gap_bytes() {
         sack_o(&mut a, 100, base, 0, &[(1000, 3000), (4000, 8000)]);
         assert_eq!(tx(&mut a, 101).seq(), base.0);
         assert_eq!(tx(&mut a, 102).seq(), s_u(base, 3000));
-        // Complete recovery cleanly -> archives exact ranges [0..1000) and [3000..4000).
+        // Complete recovery and advance 1 fresh segment past undo_expire so
+        // exact ranges [0..1000) and [3000..4000) archive into PriorRetransHistory.
         ack_a(&mut a, 110, s_add(base, 8000), 65_535);
+        send_n(&mut a, 110, 0x71, 1000, 1);
+        ack_a(&mut a, 110, s_add(base, 9000), 65_535);
         assert!(a.cold.congestion_undo.is_none());
         // Delayed D-SACK for actual retransmitted [0..1000) and [3000..4000) -> accepted.
-        sack_o(&mut a, 111, base, 8000, &[(0, 1000)]);
+        sack_o(&mut a, 111, base, 9000, &[(0, 1000)]);
         assert!(!a.cold.dsack_undo_disabled);
-        sack_o(&mut a, 112, base, 8000, &[(3000, 4000)]);
+        sack_o(&mut a, 112, base, 9000, &[(3000, 4000)]);
         assert!(!a.cold.dsack_undo_disabled);
         // D-SACK for NEVER-retransmitted gap [1000..2000) -> MUST trigger Rule A.4!
-        sack_o(&mut a, 113, base, 8000, &[(1000, 2000)]);
+        sack_o(&mut a, 113, base, 9000, &[(1000, 2000)]);
         assert!(
             a.cold.dsack_undo_disabled,
             "D-SACK for un-retransmitted gap [1000..2000) MUST NOT match bridged span [0..4000)"
@@ -3906,21 +3922,23 @@ fn dsack_discontiguous_retransmits_do_not_bridge_gap_bytes() {
         sack_o(&mut b, 100, b0, 0, &[(1000, 10_000)]);
         assert_eq!(tx(&mut b, 101).seq(), b0.0);
         ack_a(&mut b, 110, s_add(b0, 10_000), 65_535);
-        assert!(b.cold.congestion_undo.is_none());
-        // Advance cleanly [10000..12000) without loss.
+        // Advance cleanly [10000..12000) past Window 1 undo_expire -> archives Window 1.
         send_n(&mut b, 120, 0x73, 2000, 2);
         ack_a(&mut b, 130, s_add(b0, 12_000), 65_535);
-        // Window 2: retransmit [12000..13000), complete at 16000.
+        assert!(b.cold.congestion_undo.is_none());
+        // Window 2: retransmit [12000..13000), complete at 16000 and advance past undo_expire.
         let cwnd_segs = (b.congestion.cwnd() / 1000).min(4) as usize;
         assert!(cwnd_segs >= 4);
         send_n(&mut b, 140, 0x74, 4000, 4);
         sack_o(&mut b, 150, b0, 12_000, &[(13_000, 16_000)]);
         assert_eq!(tx(&mut b, 151).seq(), s_u(b0, 12_000));
         ack_a(&mut b, 160, s_add(b0, 16_000), 65_535);
+        send_n(&mut b, 162, 0x75, 1000, 1);
+        ack_a(&mut b, 165, s_add(b0, 17_000), 65_535);
         assert!(b.cold.congestion_undo.is_none());
 
         // D-SACK covering gap bytes MUST trigger Rule A.4!
-        sack_o(&mut b, 170, b0, 16_000, &[(gap_l, gap_r)]);
+        sack_o(&mut b, 170, b0, 17_000, &[(gap_l, gap_r)]);
         assert!(
             b.cold.dsack_undo_disabled,
             "D-SACK [{gap_l}..{gap_r}) overlapping un-retransmitted gap MUST trigger Rule A.4"
@@ -3985,10 +4003,11 @@ fn dsack_boxed_undo_defers_reno_alloc_and_releases_at_undo_expire() {
         });
     }
 
-    // (b) When ACK lands exactly at `undo_expire` (no D-SACK), `BoxedUndo` MUST be
-    //     immediately dropped/released so idle connections retain zero undo heap memory;
-    //     and normal RACK ACKs passing `undo_expire` MUST also drop `BoxedUndo` and
-    //     return cleanly to `in_order_state()` (`!slow_path`).
+    // (b) Plain hole-filling ACK 1 landing at `ack == undo_expire` MUST retain `BoxedUndo`
+    //     so a trailing D-SACK ACK 2 can still undo RFC 3708 spurious recovery and then
+    //     release `BoxedUndo`; meanwhile, real-loss connections reclaim `BoxedUndo` cleanly
+    //     on the next advancing ACK past `undo_expire` (returning to `!slow_path`) OR on
+    //     idle RTO expiry (idle plain ACK / idle restart).
     {
         let cfg = ConnectionConfig {
             sack: true,
@@ -4004,21 +4023,27 @@ fn dsack_boxed_undo_defers_reno_alloc_and_releases_at_undo_expire() {
         let (mut a, _) = pair(cfg.clone(), 200);
         let base = a.snd_una;
         send_n(&mut a, 40, 0x82, 6000, 6);
+        let pipe_prev = a.flight().max(a.congestion.ssthresh());
         sack_o(&mut a, 100, base, 0, &[(1000, 6000)]);
         assert_eq!(tx(&mut a, 101).seq(), base.0);
         assert_eq!(a.cold.congestion_undo.as_ref().unwrap().undo_expire, s_add(base, 6000));
-        // Plain ACK landing EXACTLY at ack == undo_expire -> BoxedUndo MUST drop immediately!
+        // Plain ACK 1 landing at ack == undo_expire MUST retain BoxedUndo for trailing D-SACK ACK 2.
         ack_a(&mut a, 110, s_add(base, 6000), 65_535);
         assert!(
-            a.cold.congestion_undo.is_none(),
-            "BoxedUndo MUST be released immediately when plain ACK lands at ack == undo_expire"
+            a.cold.congestion_undo.is_some(),
+            "BoxedUndo MUST survive plain hole-filling ACK 1 at ack == undo_expire awaiting trailing D-SACK ACK 2"
         );
+        assert!(!a.in_order_state());
+        // Trailing D-SACK ACK 2 completes undo and immediately releases BoxedUndo.
+        sack_o(&mut a, 115, base, 6000, &[(0, 1000)]);
+        assert_eq!(a.cold.loss_events.dsack_undos, 1);
+        assert_eq!(a.congestion.ssthresh(), pipe_prev);
+        assert!(a.cold.congestion_undo.is_none());
         assert!(a.in_order_state());
 
-        // Normal RACK ACK passing undo_expire after a partial D-SACK kept BoxedUndo alive at
-        // ack == undo_expire -> MUST drop BoxedUndo (never leaked on the in-order path!)
-        // and return cleanly to `!slow_path`.
-        let (mut b, _) = pair(cfg, 300);
+        // Normal RACK ACK passing undo_expire after plain ACK 1 (or partial D-SACK) MUST drop
+        // BoxedUndo (never leaked on the in-order path!) and return cleanly to `!slow_path`.
+        let (mut b, _) = pair(cfg.clone(), 300);
         let b0 = b.snd_una;
         send_n(&mut b, 40, 0x83, 6000, 6);
         sack_o(&mut b, 100, b0, 0, &[(1000, 6000)]);
@@ -4039,6 +4064,31 @@ fn dsack_boxed_undo_defers_reno_alloc_and_releases_at_undo_expire() {
         send_n(&mut b, 140, 0x85, 1000, 1);
         ack_a(&mut b, 150, s_add(b0, 8000), 65_535);
         assert!(!b.slow_path);
+
+        // Idle real-loss connection at ack == undo_expire reclaims BoxedUndo after >= RTO
+        // (both on idle plain ACK and on idle-restart fresh send).
+        let (mut c, _) = pair(cfg.clone(), 400);
+        let c0 = c.snd_una;
+        send_n(&mut c, 40, 0x86, 6000, 6);
+        sack_o(&mut c, 100, c0, 0, &[(1000, 6000)]);
+        assert_eq!(tx(&mut c, 101).seq(), c0.0);
+        ack_a(&mut c, 110, s_add(c0, 6000), 65_535);
+        assert!(c.cold.congestion_undo.is_some());
+        let idle_t = 101 + c.rto();
+        ack_a(&mut c, idle_t, s_add(c0, 6000), 65_535);
+        assert!(c.cold.congestion_undo.is_none(), "idle plain ACK after >= RTO MUST release BoxedUndo");
+        assert!(c.in_order_state());
+
+        let (mut d, _) = pair(cfg, 500);
+        let d0 = d.snd_una;
+        send_n(&mut d, 40, 0x87, 6000, 6);
+        sack_o(&mut d, 100, d0, 0, &[(1000, 6000)]);
+        assert_eq!(tx(&mut d, 101).seq(), d0.0);
+        ack_a(&mut d, 110, s_add(d0, 6000), 65_535);
+        assert!(d.cold.congestion_undo.is_some());
+        let restart_t = 101 + d.rto();
+        send_n(&mut d, restart_t, 0x88, 1000, 1);
+        assert!(d.cold.congestion_undo.is_none(), "idle restart after >= RTO MUST release stale BoxedUndo");
     }
 }
 
@@ -4830,13 +4880,16 @@ fn dsack_prior_history_eviction_does_not_permanently_disable_undo() {
                 u.record_retransmit(s, s.wrapping_add(500), s_add(b1, 10_000));
             }
         }
-        // Complete Window 1 -> archives 10 discrete ranges into 8-slot PriorRetransHistory -> evicts oldest!
+        // Complete Window 1 and advance 1 fresh segment past undo_expire -> archives 10
+        // discrete ranges into 8-slot PriorRetransHistory -> evicts oldest!
         ack_a(&mut a, 110, s_add(b1, 10_000), 65_535);
+        send_n(&mut a, 111, 0x81, 1000, 1);
+        ack_a(&mut a, 112, s_add(b1, 11_000), 65_535);
         assert!(a.cold.congestion_undo.is_none());
         assert!(a.cold.prior_retrans.is_truncated());
 
         // Delayed D-SACK for evicted [b1..b1+1000) arrives outside recovery -> MUST NOT set Rule A.4!
-        sack_o(&mut a, 115, b1, 10_000, &[(0, 1000)]);
+        sack_o(&mut a, 115, b1, 11_000, &[(0, 1000)]);
         assert!(
             !a.cold.dsack_undo_disabled,
             "evicted prior retransmit range MUST NOT permanently trigger Rule A.4"
@@ -4873,6 +4926,8 @@ fn dsack_prior_history_eviction_does_not_permanently_disable_undo() {
             }
         }
         ack_a(&mut b, 110, s_add(b1, 10_000), 65_535);
+        send_n(&mut b, 111, 0x83, 1000, 1);
+        ack_a(&mut b, 112, s_add(b1, 11_000), 65_535);
         assert!(b.cold.prior_retrans.is_truncated());
 
         // Start Window 2, retransmit [b2..b2+1000).
@@ -5464,6 +5519,13 @@ fn dsack_undo_prr_rack_retransmits_immediately_without_rto_stall() {
     }
 }
 
+//= https://www.rfc-editor.org/rfc/rfc3708#section-3
+//= type=test
+//= reason=Non-A.1-masked wire test (populated SACK scoreboard) verifying count==2 retransmission (persist probe + recovery retransmit) terminates D-SACK processing and blocks congestion control undo for the current window without permanently disabling undo.
+//# (A.3) If the segment was retransmitted more than once processing
+//# of this DSACK MUST be terminated and the congestion control
+//# state MUST NOT be reverted to its previous state during the
+//# current window of data.
 #[test]
 fn persist_probe_before_recovery_seeds_retrans_count_and_blocks_false_undo() {
     // Regression [Astra5 P2 #7]: a zero-window persist probe committed before recovery
@@ -6040,11 +6102,14 @@ fn prior_retrans_history_prunes_aged_entries_across_32bit_sequence_wrap() {
         let t_retx = if a.sack_recovery.is_some() { 60 } else { fire_loss(&mut a) };
         assert_eq!(tx(&mut a, t_retx).seq(), base.0);
         ack_a(&mut a, t_retx + 20, s_add(base, 5000), 65_535);
+        // Advance 1 fresh segment past undo_expire to archive [base..base+1000) into `prior_retrans`.
+        send_w(&mut a, t_retx + 30, &[0xE6; 1000]);
+        ack_a(&mut a, t_retx + 40, s_add(base, 6000), 65_535);
         assert!(a.cold.congestion_undo.is_none());
         assert!(a.cold.covers_prior_retrans(base, s_add(base, 1000), a.snd_una, false));
-        // One healthy flight drops back out of slow_path (`in_order_state()`).
-        send_w(&mut a, t_retx + 40, &[0xE6; 1000]);
-        ack_a(&mut a, t_retx + 60, s_add(base, 6000), 65_535);
+        // Next healthy flight drops back out of slow_path (`in_order_state()`).
+        send_w(&mut a, t_retx + 50, &[0xE6; 1000]);
+        ack_a(&mut a, t_retx + 60, s_add(base, 7000), 65_535);
         assert!(!a.slow_path, "connection must be on healthy in-order path (!slow_path)");
         assert!(a.cold.covers_prior_retrans(base, s_add(base, 1000), a.snd_una, false));
 
@@ -7057,6 +7122,439 @@ fn abe_limited_transmit_two_rounds_separated_by_normal_data_exact_count() {
             a.congestion.ssthresh(),
             2500,
             "{alg:?}: ssthresh MUST be (8000 - 3000)/2 == 2500 (NOT 2000)"
+        );
+    }
+}
+
+//= https://www.rfc-editor.org/rfc/rfc3708#section-3
+//= type=test
+//= reason=Lossless two-peer wire test verifying CongestionUndo retransmission history survives plain hole-filling ACK 1 (recovery exit) until trailing D-SACK ACK 2 arrives, across spurious fast retransmit (<1 RTT, >1 RTT, recovery-time fresh sends, Reno/CUBIC, RACK/non-RACK, wraparound ISS) and spurious RTO.
+//# The
+//# following steps require an extension of such a 'scoreboard' to
+//# incorporate a slightly longer history of retransmissions than called
+//# for in [RFC3517].
+
+//= https://www.rfc-editor.org/rfc/rfc3708#section-3
+//= type=test
+//= reason=Lossless two-peer wire test verifying trailing D-SACK ACK 2 after plain hole-filling ACK 1 executes the full RFC 3708 disambiguation steps for TCP (SCTP duplicate TSN does not apply).
+//# The following steps MUST be taken upon the receipt
+//# of each DSACK or duplicate TSN notification:
+
+//= https://www.rfc-editor.org/rfc/rfc3708#section-3
+//= type=test
+//= reason=Lossless two-peer wire test verifying Rule (A.2) marks once-retransmitted segments duplicate upon trailing D-SACK ACK 2 after plain hole-filling ACK 1.
+//# (A.2) If the segment was retransmitted exactly one time, mark it
+//# as a duplicate.
+
+//= https://www.rfc-editor.org/rfc/rfc3708#section-3
+//= type=test
+//= reason=Lossless two-peer wire test verifying Rule (B) inspects all retransmitted segments from the just-exited recovery window when trailing D-SACK ACK 2 arrives.
+//# (B) Assuming processing is allowed to continue (per the (A) rules),
+//# check all retransmitted segments in the previous window of data.
+
+//= https://www.rfc-editor.org/rfc/rfc3708#section-3
+//= type=test
+//= reason=Lossless two-peer wire test verifying Rule (B.1) concludes spurious recovery and restores congestion control when all retransmitted TCP segments are acknowledged and marked duplicate across ACK 1 -> ACK 2 (SCTP chunks do not apply).
+//# (B.1) If all segments or chunks marked as retransmitted have also
+//# been marked as acknowledged and duplicated, we conclude
+//# that all retransmissions in the previous window of data
+//# were spurious and no loss occurred.
+
+//= https://www.rfc-editor.org/rfc/rfc3708#section-3
+//= type=test
+//= reason=Lossless two-peer wire test verifying per-byte duplicate tracking persists across plain hole-filling ACK 1 so trailing D-SACK ACK 2 (and multi-retransmit ACK 2 -> ACK 3) confirms every duplicate TCP byte (SCTP TSN state does not apply).
+//# In addition to keeping the state mentioned in [RFC3517] (for TCP) and
+//# [RFC2960] (for SCTP), an implementation of this algorithm must track
+//# all sequence numbers or TSNs that have been acknowledged as
+//# duplicates.
+#[test]
+fn dsack_lossless_two_peer_spurious_fast_retransmit_and_rto_undo() {
+    // 1. Lossless two-peer Spurious Fast Retransmit:
+    //    Reordered original segment arrives first -> receiver emits plain hole-filling ACK 1
+    //    (exiting recovery at snd_una == undo_expire with NO SACK/D-SACK) -> retransmitted copy
+    //    arrives second -> receiver emits trailing D-SACK ACK 2 -> sender MUST undo CC!
+    //    Covers Reno & CUBIC, non-RACK & RACK+PRR, reordering < 1 RTT & > 1 RTT, recovery-time
+    //    fresh segment transmission, and 32-bit sequence wraparound.
+    for &(alg, rack, prr, extra_fresh, reorder_delay, iss) in &[
+        (CongestionAlgorithm::Reno, false, false, false, 10_000u64, 100u32),
+        (CongestionAlgorithm::Cubic, true, true, false, 10_000, 200),
+        (CongestionAlgorithm::Reno, true, true, true, 120_000, 300),
+        (CongestionAlgorithm::Cubic, false, false, false, 120_000, u32::MAX - 2500),
+    ] {
+        let cfg = ConnectionConfig {
+            congestion_algorithm: alg,
+            cubic_hystart: false,
+            sack: true,
+            rack,
+            prr,
+            prr_pacing: false,
+            dsack_undo: true,
+            frto: false,
+            tlp: false,
+            initial_window: InitialWindow::Iw10,
+            nagle: false,
+            delayed_ack_us: 0,
+            ..config(65_536, 1000)
+        };
+        let (mut a, mut b) = pair(cfg, iss);
+        // Warm up 1 RTT (50ms) so SRTT/RACK timing is established.
+        a.write(&[0x10; 1000]).unwrap();
+        let warm = tx(&mut a, 40);
+        in_pkt(&mut b, 50_040, &warm);
+        let warm_ack = tx(&mut b, 50_040);
+        in_pkt(&mut a, 50_080, &warm_ack);
+        b.read(&mut [0; 1000]).unwrap();
+
+        // Queue 4 segments (plus 1 extra unsent segment when testing recovery-time fresh sends).
+        a.write(&[0x21; 4000]).unwrap();
+        let p0 = tx(&mut a, 60_000);
+        let p1 = tx(&mut a, 60_001);
+        let p2 = tx(&mut a, 60_002);
+        let p3 = tx(&mut a, 60_003);
+        let pipe_prev = a.flight().max(a.congestion.ssthresh());
+
+        // Delay p0; deliver p1, p2, p3 in order and deliver all 3 SACK dupACKs back to sender.
+        for (idx, seg) in [p1, p2, p3].into_iter().enumerate() {
+            let t = 65_000 + idx as u64 * 100;
+            in_pkt(&mut b, t, &seg);
+            let sack_reply = tx(&mut b, t);
+            assert!(sack_reply.o.sack_blocks[0].is_some());
+            in_pkt(&mut a, t + 50, &sack_reply);
+        }
+        // Enter fast recovery (immediately on 3rd SACK dupACK, or via RACK reorder timer).
+        let t_rec = if a.sack_recovery.is_some() {
+            65_300
+        } else {
+            let dl = a.next_deadline().expect("RACK reorder timer armed");
+            a.timeout(dl).unwrap();
+            dl
+        };
+        assert!(a.sack_recovery.is_some(), "sender must enter fast recovery");
+        assert!(a.congestion.ssthresh() < pipe_prev);
+        let retx0 = tx(&mut a, t_rec);
+        assert_eq!((retx0.seq(), retx0.len()), (p0.seq(), 1000));
+
+        // Optional: transmit a fresh segment DURING recovery (after retx0) and deliver it to `b`
+        // before delayed p0 fills the hole, so ACK 1 jumps past original recovery_point!
+        let mut t_cur = t_rec + 50;
+        if extra_fresh {
+            a.write(&[0x22; 1000]).unwrap();
+            let mut out = [0u8; 2048];
+            if let Some(n) = a.transmit(t_cur, &mut out).unwrap() {
+                let fresh = Pkt::from(a.ip, out[..n].to_vec());
+                assert_eq!(fresh.len(), 1000);
+                in_pkt(&mut b, t_cur + 10, &fresh);
+                let ack_fresh = tx(&mut b, t_cur + 10);
+                in_pkt(&mut a, t_cur + 20, &ack_fresh);
+                t_cur += 30;
+            }
+        }
+
+        // Lossless delivery of delayed original p0 first -> receiver fills hole and sends plain ACK 1!
+        let t_ack1 = t_cur + reorder_delay;
+        in_pkt(&mut b, t_ack1, &p0);
+        let ack1 = tx(&mut b, t_ack1);
+        assert_eq!(ack1.ack(), a.snd_nxt.0);
+        assert!(
+            ack1.o.sack_blocks.iter().all(Option::is_none),
+            "hole-filling ACK 1 must be a plain cumulative ACK with no SACK/D-SACK"
+        );
+
+        // Deliver plain ACK 1 (ZERO packets dropped!) -> recovery exits, CongestionUndo MUST survive!
+        in_pkt(&mut a, t_ack1 + 50, &ack1);
+        assert!(a.sack_recovery.is_none());
+        assert_eq!(a.snd_una, a.snd_nxt);
+        assert_eq!(a.cold.loss_events.dsack_undos, 0);
+        assert!(
+            a.cold.congestion_undo.is_some(),
+            "alg={alg:?} rack={rack} extra={extra_fresh}: plain hole-filling ACK 1 MUST NOT prematurely drop CongestionUndo"
+        );
+
+        // Now deliver retransmitted retx0 -> receiver emits trailing D-SACK ACK 2!
+        let t_ack2 = t_ack1 + 100;
+        in_pkt(&mut b, t_ack2, &retx0);
+        let ack2 = tx(&mut b, t_ack2);
+        assert_eq!(ack2.ack(), a.snd_una.0);
+        assert_eq!(
+            ack2.o.sack_blocks[0],
+            Some((p0.seq(), p0.seq().wrapping_add(1000))),
+            "retransmitted copy MUST elicit trailing D-SACK ACK 2"
+        );
+
+        // Deliver trailing D-SACK ACK 2 -> sender executes Rules A.2 + B + B.1 and undoes CC!
+        in_pkt(&mut a, t_ack2 + 50, &ack2);
+        assert_eq!(
+            a.cold.loss_events.dsack_undos, 1,
+            "alg={alg:?} rack={rack} extra={extra_fresh}: lossless ACK 1 -> ACK 2 MUST trigger RFC 3708 D-SACK undo"
+        );
+        assert_eq!(a.congestion.ssthresh(), pipe_prev);
+        assert!(a.cold.congestion_undo.is_none());
+        if rack {
+            assert!(a.in_order_state());
+        }
+    }
+
+    // 2. Lossless two-peer Spurious RTO (both `frto=false` and `frto=true` fallback when no
+    //    unsent data is available): original segments arrive -> plain ACKs exit RTO recovery at
+    //    `snd_una == undo_expire` -> trailing D-SACK(s) for RTO retransmission(s) arrive -> undo!
+    for &(alg, frto) in &[
+        (CongestionAlgorithm::Reno, false),
+        (CongestionAlgorithm::Cubic, true),
+    ] {
+        let cfg = ConnectionConfig {
+            congestion_algorithm: alg,
+            cubic_hystart: false,
+            sack: true,
+            rack: true,
+            prr: false,
+            dsack_undo: true,
+            frto,
+            tlp: false,
+            initial_window: InitialWindow::Iw10,
+            nagle: false,
+            delayed_ack_us: 0,
+            ..config(65_536, 1000)
+        };
+        let (mut a, mut b) = pair(cfg, if frto { 701 } else { 700 });
+        a.write(&[0x31; 2000]).unwrap();
+        let p0 = tx(&mut a, 40);
+        let p1 = tx(&mut a, 41);
+        let pipe_prev = a.flight().max(a.congestion.ssthresh());
+
+        // Hold both originals in flight until RTO fires and commits RTO head retransmit retx0.
+        let rto_t = fire_rto(&mut a);
+        assert!(a.congestion.ssthresh() < pipe_prev);
+        let retx0 = tx(&mut a, rto_t);
+        assert_eq!((retx0.seq(), retx0.len()), (p0.seq(), 1000));
+
+        // Original p0 arrives -> plain partial ACK for base+1000 (advances snd_una past d_left=p0.seq()).
+        in_pkt(&mut b, rto_t + 100, &p0);
+        let partial_ack = tx(&mut b, rto_t + 100);
+        assert_eq!(partial_ack.ack(), p1.seq());
+        assert!(partial_ack.o.sack_blocks.iter().all(Option::is_none));
+        in_pkt(&mut a, rto_t + 150, &partial_ack);
+        // Collect any follow-up RTO slow-start retransmit of p1 if emitted.
+        let mut out = [0u8; 2048];
+        let retx1 = a
+            .transmit(rto_t + 151, &mut out)
+            .unwrap()
+            .map(|n| Pkt::from(a.ip, out[..n].to_vec()));
+
+        // Original p1 arrives -> plain hole-filling ACK 1 (ack == undo_expire, NO SACK/D-SACK)!
+        in_pkt(&mut b, rto_t + 200, &p1);
+        let ack1 = tx(&mut b, rto_t + 200);
+        assert_eq!(ack1.ack(), a.snd_nxt.0);
+        assert!(ack1.o.sack_blocks.iter().all(Option::is_none));
+        in_pkt(&mut a, rto_t + 250, &ack1);
+        assert!(a.sack_post_rto.is_none());
+        assert!(!a.congestion.in_recovery());
+        assert_eq!(a.cold.loss_events.dsack_undos, 0);
+        assert!(
+            a.cold.congestion_undo.is_some(),
+            "spurious RTO ({alg:?} frto={frto}): plain ACK 1 MUST NOT drop CongestionUndo before trailing D-SACK"
+        );
+
+        // Retransmitted retx0 arrives -> trailing D-SACK ACK 2!
+        in_pkt(&mut b, rto_t + 300, &retx0);
+        let ack2 = tx(&mut b, rto_t + 300);
+        assert_eq!(ack2.o.sack_blocks[0], Some((p0.seq(), p0.seq().wrapping_add(1000))));
+        in_pkt(&mut a, rto_t + 350, &ack2);
+
+        if let Some(r1) = retx1 {
+            // Two RTO retransmissions: after ACK 2 only retx0 is marked duplicate (Rule B.2 waits).
+            assert_eq!(a.cold.loss_events.dsack_undos, 0);
+            assert!(a.cold.congestion_undo.is_some());
+            in_pkt(&mut b, rto_t + 400, &r1);
+            let ack3 = tx(&mut b, rto_t + 400);
+            assert_eq!(ack3.o.sack_blocks[0], Some((r1.seq(), r1.seq().wrapping_add(r1.len() as u32))));
+            in_pkt(&mut a, rto_t + 450, &ack3);
+        }
+
+        assert_eq!(
+            a.cold.loss_events.dsack_undos, 1,
+            "spurious RTO ({alg:?} frto={frto}): lossless ACK 1 -> trailing D-SACK MUST undo CC"
+        );
+        assert_eq!(a.congestion.ssthresh(), pipe_prev);
+        assert!(a.cold.congestion_undo.is_none());
+        assert!(a.in_order_state());
+    }
+}
+
+#[test]
+fn fast_path_regraduation_with_post_recovery_dsack_undo_and_retirement() {
+    // Regression: retaining post-recovery `CongestionUndo` at `snd_una == undo_expire`
+    // for trailing RFC 3708 D-SACK MUST NOT block immediate fast-path re-graduation,
+    // MUST still complete D-SACK undo if a trailing D-SACK triggers fast-to-cold handoff
+    // before `snd_una > undo_expire`, and MUST retire `CongestionUndo` into `prior_retrans`
+    // on fast-path ACK advance past `undo_expire` across all fast-path ACK sync paths.
+    let setup_post_recovery = |iss: u32| {
+        let cfg = ConnectionConfig {
+            congestion_algorithm: CongestionAlgorithm::Reno,
+            cubic_hystart: false,
+            ecn: false,
+            ecn_initiate: false,
+            sack: true,
+            rack: true,
+            prr: true,
+            prr_pacing: false,
+            dsack_undo: true,
+            frto: false,
+            tlp: false,
+            timestamps: false,
+            initial_window: InitialWindow::Iw10,
+            nagle: false,
+            delayed_ack_us: 0,
+            ..config(65_536, 1000)
+        };
+        let (mut a, mut b) = pair(cfg, iss);
+        a.write(&[0x10; 1000]).unwrap();
+        let warm = tx(&mut a, 40);
+        in_pkt(&mut b, 50_040, &warm);
+        let warm_ack = tx(&mut b, 50_040);
+        in_pkt(&mut a, 50_080, &warm_ack);
+        b.read(&mut [0; 1000]).unwrap();
+        assert!(a.fast_path_eligible_quick(1460), "warm connection must be fast-path eligible");
+
+        a.write(&[0x21; 4000]).unwrap();
+        let p0 = tx(&mut a, 60_000);
+        let p1 = tx(&mut a, 60_001);
+        let p2 = tx(&mut a, 60_002);
+        let p3 = tx(&mut a, 60_003);
+        let pipe_prev = a.flight().max(a.congestion.ssthresh());
+
+        for (idx, seg) in [p1, p2, p3].into_iter().enumerate() {
+            let t = 65_000 + idx as u64 * 100;
+            in_pkt(&mut b, t, &seg);
+            let sack_reply = tx(&mut b, t);
+            in_pkt(&mut a, t + 50, &sack_reply);
+        }
+        let t_rec = if a.sack_recovery.is_some() {
+            65_300
+        } else {
+            let dl = a.next_deadline().expect("RACK reorder timer armed");
+            a.timeout(dl).unwrap();
+            dl
+        };
+        let retx0 = tx(&mut a, t_rec);
+        assert_eq!((retx0.seq(), retx0.len()), (p0.seq(), 1000));
+
+        // Hole-filling plain ACK 1 exits recovery at snd_una == undo_expire.
+        in_pkt(&mut b, 75_000, &p0);
+        let ack1 = tx(&mut b, 75_000);
+        in_pkt(&mut a, 75_050, &ack1);
+        assert!(a.sack_recovery.is_none());
+        assert!(!a.congestion.in_recovery());
+        assert!(a.cold.congestion_undo.is_some());
+        assert!(
+            a.fast_path_eligible_quick(1460),
+            "post-recovery CongestionUndo awaiting trailing D-SACK MUST allow immediate fast-path re-graduation"
+        );
+        (a, b, p0, retx0, pipe_prev)
+    };
+
+    // 1. Fast-path handoff with zero new ACKed bytes preserves CongestionUndo -> trailing D-SACK undoes CC.
+    {
+        let (mut a, mut b, p0, retx0, pipe_prev) = setup_post_recovery(500);
+        let enter_rcv = a.receive.next().0;
+        let hot = crate::HotFastPathConn {
+            snd_una: a.snd_una.0,
+            snd_nxt: a.snd_nxt.0,
+            rcv_nxt: enter_rcv,
+            peer_wnd_wire: (a.snd_wnd >> a.peer_scale) as u16,
+            mss: 1000,
+            rcv_wnd_wire: 1000,
+            ..crate::HotFastPathConn::default()
+        };
+        assert!(a.fast_path_sync_from_hot(
+            &hot, enter_rcv, Some(0), 0, 0, 75_050, false, 75_050, false, None, 75_050, 75_100, 0,
+            true, None, 0, 0, None, 0, 0, a.max_snd_wnd, 0, None,
+        ));
+        assert!(a.cold.congestion_undo.is_some());
+        in_pkt(&mut b, 75_150, &retx0);
+        let ack2 = tx(&mut b, 75_150);
+        assert_eq!(ack2.o.sack_blocks[0], Some((p0.seq(), p0.seq().wrapping_add(1000))));
+        in_pkt(&mut a, 75_200, &ack2);
+        assert_eq!(a.cold.loss_events.dsack_undos, 1);
+        assert_eq!(a.congestion.ssthresh(), pipe_prev);
+        assert!(a.cold.congestion_undo.is_none());
+    }
+
+    // 2. Fast-path ACK advance past undo_expire retires CongestionUndo into prior_retrans across all 3 sync paths.
+    for mode in 0..3u8 {
+        let (mut a, _b, p0, _retx0, _pipe_prev) = setup_post_recovery(900 + u32::from(mode) * 100);
+        let old_una = a.snd_una;
+        let new_una = old_una.wrapping_add(1000);
+        let enter_rcv = a.receive.next().0;
+        match mode {
+            0 => {
+                let _ = a.fast_path_on_pipelined_ack(
+                    76_000, old_una, new_una, 1000, new_una, a.snd_wnd, None, None, 76_000, false,
+                );
+            }
+            1 => {
+                let _ = a.fast_path_flush_single_flight_cc(
+                    new_una, 1000, 1000, None, None, None, 76_000,
+                );
+            }
+            _ => {
+                let hot = crate::HotFastPathConn {
+                    snd_una: new_una.0,
+                    snd_nxt: new_una.0,
+                    rcv_nxt: enter_rcv,
+                    peer_wnd_wire: (a.snd_wnd >> a.peer_scale) as u16,
+                    mss: 1000,
+                    rcv_wnd_wire: 1000,
+                    ..crate::HotFastPathConn::default()
+                };
+                assert!(a.fast_path_sync_from_hot(
+                    &hot, enter_rcv, Some(0), 1000, 1000, 76_000, true, 76_000, false, None,
+                    76_000, 76_000, 0, false, None, 0, 0, None, 0, 0, a.max_snd_wnd, 0, None,
+                ));
+            }
+        }
+        assert!(
+            a.cold.congestion_undo.is_none(),
+            "mode={mode}: advancing fast-path ACK past undo_expire MUST retire CongestionUndo"
+        );
+        assert!(
+            a.has_prior_retrans,
+            "mode={mode}: retired CongestionUndo MUST archive retransmitted ranges into prior_retrans"
+        );
+        // Sync to cold if not already synced by mode 2, then feed late D-SACK for old retransmit p0.
+        if mode != 2 {
+            let hot = crate::HotFastPathConn {
+                snd_una: new_una.0,
+                snd_nxt: new_una.0,
+                rcv_nxt: enter_rcv,
+                peer_wnd_wire: (a.snd_wnd >> a.peer_scale) as u16,
+                mss: 1000,
+                rcv_wnd_wire: 1000,
+                ..crate::HotFastPathConn::default()
+            };
+            assert!(a.fast_path_sync_from_hot(
+                &hot, enter_rcv, Some(0), 1000, 0, 76_000, true, 76_000, false, None, 76_000,
+                76_000, 0, true, None, 0, 0, None, 0, 0, a.max_snd_wnd, 0, None,
+            ));
+        }
+        let rcv_next = a.receive.next();
+        let peer_wnd = (a.snd_wnd >> a.peer_scale) as u16;
+        inject_sack(
+            &mut a,
+            76_100,
+            rcv_next,
+            new_una,
+            ACK,
+            peer_wnd,
+            &[],
+            &[(p0.seq(), p0.seq().wrapping_add(1000))],
+        );
+        assert_eq!(
+            a.cold.loss_events.dsack_undos, 0,
+            "mode={mode}: late D-SACK after fast-path advance past undo_expire MUST NOT undo"
+        );
+        assert!(
+            !a.cold.dsack_undo_disabled,
+            "mode={mode}: archived prior_retrans MUST prevent false RFC 3708 Rule A.4 disable"
         );
     }
 }

@@ -89,10 +89,10 @@ inventory = "duvet/rfc7323-additions.toml"
 [[rfc]]
 id = 2883
 document_status = "Standards Track"
-scope_kind = "extracted-requirements"
-scope = "Document keyword requirements plus manual supplements; no full operative audit"
+scope_kind = "full-operative"
+scope = "Full operative document: TCP Duplicate-SACK (D-SACK) option reporting for full and partial duplicate segments, single-shot first-block/containing-second-block/additional-block ordering, no separate negotiation beyond RFC 2018 SACK-Permitted, cumulative ACK and ACK-scheduling invariance, PAWS interaction and prior-cycle sender awareness, sender tolerance of D-SACK blocks, and packet-ACK vs second-block duplicate detection without comparing against snd.una (Sections 1-8); RFC 2119 boilerplate, quoted RFC 2018 prose, and declined optional PAWS-invalid D-SACK generation are recorded as explicit exceptions"
 extraction = "all"
-inventory = "duvet/rfc2883-additions.toml"
+inventory = "duvet/rfc2883-inventory.json"
 
 [[rfc]]
 id = 3168
@@ -113,10 +113,10 @@ inventory = "duvet/rfc5961-inventory.json"
 [[rfc]]
 id = 3042
 document_status = "Standards Track"
-scope_kind = "extracted-requirements"
-scope = "Document keyword requirements plus manual supplements; no full operative audit"
+scope_kind = "full-operative"
+scope = "Full operative document: Limited Transmit algorithm for non-SACK and SACK TCP senders (1st/2nd consecutive duplicate ACK new-segment transmission without RTO reset or active fast-recovery re-arming, receiver advertised window ceiling, cwnd + 2*SMSS outstanding-data cap, cwnd invariance, SACK new-information requirement, and SACK sent/unacknowledged verification across Sections 1-4); optional per-packet-boundary SACK tracking is recorded as an explicit exception"
 extraction = "all"
-inventory = "duvet/rfc3042-additions.toml"
+inventory = "duvet/rfc3042-inventory.json"
 
 [[rfc]]
 id = 9406
@@ -457,10 +457,10 @@ inventory = "duvet/rfc5682-additions.toml"
 [[rfc]]
 id = 3708
 document_status = "Experimental"
-scope_kind = "extracted-requirements"
-scope = "Document keyword requirements plus manual supplements; no full operative audit"
+scope_kind = "full-operative"
+scope = "Full operative document: TCP D-SACK spurious retransmission disambiguation algorithm — extended retransmission history beyond RFC 3517, per-D-SACK retransmission lookup (Rule A), empty-scoreboard SND.UNA abort (Rule A.1), single-retransmission duplicate marking (Rule A.2), multi-retransmission window abort (Rule A.3), network-duplication detection/termination and connection-lifetime disable (Rule A.4), previous-window aggregate check (Rule B / B.1 / B.2), and duplicate sequence-number tracking (Sections 1-9; no appendices). ntcp is a TCP-only stack so SCTP Duplicate TSN / RFC 2960 chunk references embedded inside combined TCP/SCTP clauses do not apply; zero standalone SCTP-only clauses exist in RFC 3708."
 extraction = "all"
-inventory = "duvet/rfc3708-additions.toml"
+inventory = "duvet/rfc3708-inventory.json"
 
 [[rfc]]
 id = 4015

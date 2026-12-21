@@ -1,4 +1,10 @@
-# Operative conditions omitted by keyword extraction; exact published text, whitespace reflow only.
+# Full operative RFC 3042 inventory; exact 1:1 mirror of non-context rows in duvet/rfc3042-inventory.json.
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc3042#section-2"
+quote = '''
+When a TCP sender has previously unsent data queued for transmission it SHOULD use the Limited Transmit algorithm, which calls for a TCP sender to transmit new data upon the arrival of the first two consecutive duplicate ACKs when the following conditions are satisfied:
+'''
 
 [[spec]]
 target = "https://www.rfc-editor.org/rfc/rfc3042#section-2"
@@ -12,3 +18,26 @@ quote = '''
 The amount of outstanding data would remain less than or equal to the congestion window plus 2 segments. In other words, the sender can only send two segments beyond the congestion window (cwnd).
 '''
 
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc3042#section-2"
+quote = '''
+The congestion window (cwnd) MUST NOT be changed when these new segments are transmitted.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc3042#section-2"
+quote = '''
+Note: If the connection is using selective acknowledgments [RFC2018], the data sender MUST NOT send new segments in response to duplicate ACKs that contain no new SACK information, as a misbehaving receiver can generate such ACKs to trigger inappropriate transmission of data segments.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc3042#section-4"
+quote = '''
+Thus, with SACK, the TCP sender can verify that an arriving duplicate ACK acknowledges data that the TCP sender has actually sent, and for which no previous acknowledgment has been received, before sending new data as a result of that acknowledgment.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc3042#section-4"
+quote = '''
+For further protection, the TCP sender could keep a record of packet boundaries for transmitted data packets, and recognize at most one valid acknowledgment for each packet (e.g., the first acknowledgment acknowledging the receipt of all of the sequence numbers in that packet).
+'''

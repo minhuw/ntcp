@@ -1,0 +1,8 @@
+# Full operative RFC 3042 exceptions; exact 1:1 mirror of exception rows in duvet/rfc3042-inventory.json.
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc3042#section-4"
+reason = "Optional additional SACK hardening ('could') is not selected: Scoreboard::walk_update tracks byte-level SACK ranges rather than restricting duplicate-ACK recognition to at most one full-packet acknowledgment per transmitted packet boundary. Under negotiated SACK Limited Transmit, SetPipe requires cwnd - pipe >= 1 SMSS before emitting new data, so byte-wise sub-packet SACK splitting cannot trigger Limited Transmit amplification; three sub-packet SACKs enter loss recovery and halve cwnd rather than increasing sending rate."
+quote = '''
+For further protection, the TCP sender could keep a record of packet boundaries for transmitted data packets, and recognize at most one valid acknowledgment for each packet (e.g., the first acknowledgment acknowledging the receipt of all of the sequence numbers in that packet).
+'''
