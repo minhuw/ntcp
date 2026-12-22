@@ -10571,10 +10571,15 @@ impl Endpoint {
         self.now = now;
         self.control_turn = true;
         let (segments, payload_bytes) = (plan.segments, plan.payload_len);
+        // No group is planned while a SACK or D-SACK block is due, but the report of a gap that has
+        // closed since can be left over. It has no block to send any more, and the group's
+        // cumulative ACK covers the bytes, so the group may settle it. That frees tracking
+        // storage, which the connection's next refresh takes off its charge.
+        let closed_gap = slot.connection.receive_rooted();
         let stream_drained =
             slot.connection
                 .submit_immediate_group_in(&mut self.tx_pool, now, plan, receipt);
-        debug_assert!(!slot.connection.refresh_work());
+        debug_assert!(!slot.connection.refresh_work() || closed_gap);
         let owner_drained = self.finish_fresh_stream_submit(index, finish_owner, stream_drained);
         Ok(FreshGroupPoll::Submitted {
             more_work: true,

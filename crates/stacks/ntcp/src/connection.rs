@@ -8534,6 +8534,10 @@ impl Connection {
         self.receive.spare() && self.flight() == 0 && self.last_ack_sent == self.receive.next()
     }
 
+    pub(crate) fn receive_rooted(&self) -> bool {
+        self.receive.is_rooted()
+    }
+
     pub(crate) fn reclaim_receive_spare(&mut self) {
         self.receive.release_spare();
     }
