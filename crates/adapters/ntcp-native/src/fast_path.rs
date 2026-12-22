@@ -7617,7 +7617,7 @@ impl<P: PacketIo> Network<P> {
         if self.stopped || data.is_empty() || id.instance != self.instance {
             return None;
         }
-        let (core_slot, pending_idx, has_unsent, has_chunk_retx) = {
+        let (core_slot, pending_idx, has_unsent) = {
             let fast_path = self.fast_path.as_ref()?;
             let meta = fast_path.native_to_core.get(id.slot)?;
             if !meta.active || meta.generation != id.generation {
@@ -7627,7 +7627,6 @@ impl<P: PacketIo> Network<P> {
                 meta.core_slot,
                 meta.pending_tx_idx,
                 fast_path.conn_has_unsent_tx(meta.core_slot),
-                fast_path.conn_has_chunk_retx(meta.core_slot),
             )
         };
         let (hot_mss, hot_has_flight, hot_flight_bytes) = {
@@ -7639,8 +7638,9 @@ impl<P: PacketIo> Network<P> {
         if fast_path.is_handoff_pending(core_slot) {
             return None;
         }
+        // Asked only now: a graduation above may have brought chunk flights along.
         if !has_unsent
-            && !has_chunk_retx
+            && !fast_path.conn_has_chunk_retx(core_slot)
             && data.len() <= FAST_PATH_RETX_SLOT_BYTES
             && !self.endpoint.fast_path_has_pacing()
         {
@@ -8460,7 +8460,7 @@ impl<P: PacketIo> Network<P> {
         {
             return FastWriteOutcome::FALLBACK;
         }
-        let (core_slot, pending_idx, burst_idx, has_unsent, has_chunk_retx) = {
+        let (core_slot, pending_idx, burst_idx, has_unsent) = {
             let Some(fast_path) = self.fast_path.as_ref() else {
                 return FastWriteOutcome::FALLBACK;
             };
@@ -8475,12 +8475,10 @@ impl<P: PacketIo> Network<P> {
                 meta.pending_tx_idx,
                 meta.burst_idx,
                 fast_path.conn_has_unsent_tx(meta.core_slot),
-                fast_path.conn_has_chunk_retx(meta.core_slot),
             )
         };
         if data.len() > FAST_PATH_RETX_SLOT_BYTES
             || has_unsent
-            || has_chunk_retx
             || self.endpoint.fast_path_has_pacing()
         {
             core::hint::cold_path();
@@ -8512,6 +8510,18 @@ impl<P: PacketIo> Network<P> {
                 && self.fast_path_active_flag
         );
         debug_assert!((hot_flags & ntcp::FAST_PATH_OK) != 0);
+        // Asked only now: a graduation above may have brought chunk flights along, and a ring
+        // flight must not be newer than those (`[ring prefix, chunk suffix]`).
+        if self.fast_path.as_ref().unwrap().conn_has_chunk_retx(core_slot) {
+            core::hint::cold_path();
+            return self.write_turn_fast_path_general(
+                slot_and_push,
+                generation,
+                core_slot,
+                data,
+                now,
+            );
+        }
         if hot_neigh_id == FAST_PATH_NONE_U16 {
             return FastWriteOutcome::FALLBACK;
         }
