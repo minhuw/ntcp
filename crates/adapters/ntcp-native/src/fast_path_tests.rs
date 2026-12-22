@@ -789,3 +789,44 @@ fn writer_waiting_across_the_cold_path_is_woken_by_fast_acks() {
     assert_eq!(h.server.transport_info(h.s).unwrap().send_used, 0);
     assert!(h.server_fast_ok() && woken, "the empty send buffer never woke its writer");
 }
+
+/// A full buffer cuts a write short, and the retry of its tail finds that cwnd has outgrown the
+/// buffer and grows it. The growth gives the waiting writer room, so its event is due at once, not
+/// with the next ACK.
+#[test]
+fn send_buffer_growth_in_a_write_wakes_the_waiting_writer() {
+    let mut h = FastPathHarness::builder().build_with(
+        |cfg| {
+            cfg.tcp.connection.receive_capacity = 1 << 20;
+            cfg.tcp.connection.receive_capacity_max = 1 << 20;
+        },
+        |cfg| {
+            cfg.tcp.connection.send_capacity = 65_536;
+            cfg.tcp.connection.send_capacity_max = 1 << 20;
+        },
+    );
+    h.client.set_nodelay(h.c, true).unwrap();
+    h.server.set_nodelay(h.s, true).unwrap();
+    h.graduate_adaptive_ack();
+    let block = [7u8; 100_000];
+
+    // Writes the buffer takes whole raise cwnd past it: only a writer that waits has it grown.
+    let space = h.server.transport_info(h.s).unwrap().send_space;
+    for _ in 0..12 {
+        assert_eq!(h.server.try_write(h.s, &block[..65_000], WriteOptions::default()).unwrap().accepted, 65_000);
+        for _ in 0..12 {
+            h.step(200);
+            h.read_client_str();
+        }
+    }
+    let info = h.server.transport_info(h.s).unwrap();
+    assert!(info.send_space == space && info.cwnd as usize > space && info.send_used == 0);
+    assert_eq!(drain_all_events(&mut h.server), []);
+
+    assert_eq!(h.server.try_write(h.s, &block, WriteOptions::default()).unwrap().accepted, space);
+    let tail = &block[space..];
+    assert_eq!(h.server.try_write(h.s, tail, WriteOptions::default()).unwrap().accepted, tail.len());
+    let info = h.server.transport_info(h.s).unwrap();
+    assert!(h.server_fast_ok() && info.send_used == block.len() && info.send_space > 2 * block.len());
+    assert_eq!(drain_all_events(&mut h.server), [Event::Writable(h.s)]);
+}
