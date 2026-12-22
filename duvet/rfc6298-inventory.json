@@ -347,7 +347,7 @@
       "section": "5",
       "quote": "An implementation MUST manage the retransmission timer(s) in such a way that a segment is never retransmitted too early, i.e., less than one RTO after the previous transmission of that segment.",
       "status": "covered",
-      "reason": "Connection::timeout checks elapsed age since head_transmission(snd_una) (or fin_sent_at) and defers rto_deadline to sent + rto() if now - sent < rto(), never firing RTO early; rto_variable_packets_partial_ack_fresh_tail_and_failed_output and retransmission_uses_partial_ack_base_and_never_sends_unsent_tail assert no retransmission at expiry-1 and elapsed >= RTO across partial ACKs, fresh tails, and failed output.",
+      "reason": "Connection::timeout checks elapsed age since head_transmission(snd_una) (or fin_sent_at) and defers rto_deadline to sent + rto() if now - sent < rto(), never firing RTO early; rto_variable_packets_partial_ack_fresh_tail_and_failed_output and retransmission_uses_partial_ack_base_and_never_sends_unsent_tail assert no retransmission at expiry-1 and elapsed >= RTO across partial ACKs, fresh tails, and failed output. The timer is also never shortened for a refused SYN: Connection::answer_syn_refusal sends one copy on the peer's unacceptable ACK (ACK-driven, like RACK), and the RTO then runs in full from that copy (refused_syn_is_sent_again_once_after_the_reset).",
       "target": "https://www.rfc-editor.org/rfc/rfc6298#section-5",
       "evidence": [
         "crates/stacks/ntcp/src/connection.rs::pub(crate) fn timeout(&mut self, now: Instant) -> Result<(), Error> {",

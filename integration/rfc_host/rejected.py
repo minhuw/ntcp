@@ -39,7 +39,8 @@ unrelated sequence numbers and timestamps, opens from the same address and
 port. Linux answers a SYN with an older timestamp with an ACK
 (tcp_timewait_state_process), and tun_echo in SYN-SENT answers that ACK with
 a RST. Required: the RST carries no option (Linux applies PAWS to one with a
-Timestamps option and drops it), and the SYN retry establishes the
+Timestamps option and drops it), the same SYN with a current timestamp follows
+the RST without waiting for the 1 s initial RTO, and it establishes the
 connection.
 """
 import hashlib
@@ -78,6 +79,10 @@ SCENARIOS = ((6, "ipv6-sources"), (4, "ipv4-options"), (4, "time-wait"), (6, "ti
 # New processes until Linux has rejected a SYN older in both sequence number
 # and timestamp: one in four, so 64 miss it once in 10^8 runs.
 REUSES = 64
+# The refused SYN follows the RST at once. The bound leaves room for a loaded
+# host and stays well below the 1 s initial RTO, the only other thing that
+# would send that SYN.
+RESEND_NS = 200_000_000
 
 
 def cases():
@@ -283,8 +288,11 @@ def reopen(family, binary, settings, listener, capture, salt, command):
     sent(reset, "from-ntcp", 0x04, seq=reply["ack"], ack=0, timestamp=None)
     assert reset["length"] - reset["header_len"] == 20, ("options on the RST", icmp.public(reset))
     sent(retry, "from-ntcp", 0x02, seq=syn["seq"])
+    resend = retry["time_ns"] - reset["time_ns"]
+    assert resend < RESEND_NS, ("the SYN waited after the RST", resend, icmp.public(reset), icmp.public(retry))
+    assert not older(retry["timestamp"][0], syn["timestamp"][0]), (icmp.public(syn), icmp.public(retry))
     sent(accepted, "to-ntcp", 0x12, ack=(syn["seq"] + 1) & 0xffffffff)
-    return dict(older_sequence=older(syn["seq"], reply["ack"]),
+    return dict(older_sequence=older(syn["seq"], reply["ack"]), reset_to_syn_ns=resend,
                 wire=[icmp.public(e) for e in (syn, reply, reset, retry, accepted)])
 
 

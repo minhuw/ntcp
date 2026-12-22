@@ -1246,6 +1246,7 @@ pub(crate) struct ConnectionCold {
     syn_delivered: bool,
     syn_committed: bool,
     syn_loss_detected: bool,
+    syn_refused: bool,
     invalid_scale_reported: bool,
     fin_sequence: Option<Seq>,
     fin_sent_at: Option<Instant>,
@@ -2133,7 +2134,7 @@ impl Connection {
                 handshake_retransmission_limit: None, syn_window, peer_mss: config.mss,
                 receive_capability, send_mss_limit: config.mss, iss: Seq(iss), irs: None,
                 passive_open: false, syn_data_acked: false, syn_data_fully_acked: false,
-                syn_delivered: false, syn_committed: false, syn_loss_detected: false,
+                syn_delivered: false, syn_committed: false, syn_loss_detected: false, syn_refused: false,
                 invalid_scale_reported: false, fin_sequence: None, fin_sent_at: None,
                 fin_delivered: false, fin_standalone: false, fin_needs_separate_credit: false,
                 time_wait_deadline: None, reset_reactive: false, reset_reply: false, sack_fallback: None,
@@ -4473,6 +4474,33 @@ impl Connection {
                 self.cold.committed_syn_retransmissions.saturating_add(1);
         }
         self.cold.syn_committed = true;
+    }
+
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.5.1
+    //= reason=The unacceptable ACK says the peer refused this SYN, not that it was lost, so the SYN follows the RST at once instead of at the RTO: Linux tcp_rcv_synsent_state_process cuts the retransmit timer to TCP_TIMEOUT_MIN here. RFC 6298's timer is not shortened; it runs in full from this copy. Once per connection and only before any other SYN retransmission, so repeated bad ACKs draw RSTs only.
+    //# TCP Peer A will continue to
+    //# try to establish the connection; the problem is now reduced to the
+    //# basic three-way handshake of Figure 6.
+    #[cold]
+    #[inline(never)]
+    fn answer_syn_refusal(&mut self, ack: Seq) {
+        self.pending_rst = Some((ack, false));
+        self.cold.reset_reactive = true;
+        self.cold.reset_reply = true;
+        if self.cold.syn_committed
+            && self.cold.committed_syn_retransmissions == 0
+            && !self.syn_timed_out
+            && !self.cold.syn_refused
+        {
+            self.cold.syn_refused = true;
+            self.syn_pending = true;
+        }
+    }
+
+    /// How many of `retransmissions` SYN copies stand for a loss: the one that
+    /// answered a refusal does not.
+    fn lost_syns(&self, retransmissions: u32) -> u32 {
+        retransmissions.saturating_sub(u32::from(self.cold.syn_refused))
     }
 
     //= https://www.rfc-editor.org/rfc/rfc5927#section-5.2
@@ -11117,9 +11145,7 @@ impl Connection {
                 h.flags & ACK != 0 && ack.after(self.cold.iss) && self.snd_nxt.at_or_after(ack);
             if h.flags & ACK != 0 && !valid_ack {
                 if h.flags & RST == 0 {
-                    self.pending_rst = Some((ack, false));
-                    self.cold.reset_reactive = true;
-                    self.cold.reset_reply = true;
+                    self.answer_syn_refusal(ack);
                 }
                 self.dropped = Some(DropReason::TcpInvalidAckSequence);
                 return Ok(());
@@ -16547,7 +16573,7 @@ impl Connection {
     //# A TCP implementation MUST take at least one RTT measurement per RTT (unless that is
     //# not possible per Karn's algorithm).
     //= https://www.rfc-editor.org/rfc/rfc6298#section-5
-    //= reason=Partial evidence only; TODO remains. Successful encode commit only; ordinary data starts an absent RTO and retransmission re-arms it. SYN/FIN count as sequence space. RACK/TLP loss detection and persist are separate paths, not evidence for literal RTO timing in every profile.
+    //= reason=Partial evidence only; TODO remains. Successful encode commit only; ordinary data starts an absent RTO and retransmission re-arms it. SYN/FIN count as sequence space. RACK/TLP loss detection, persist and the one SYN sent again when the peer refuses it (answer_syn_refusal) are separate paths, not evidence for literal RTO timing in every profile; that SYN is ACK-driven, leaves the timer value alone and restarts it for a full RTO.
     //# An implementation MUST manage the retransmission timer(s) in such a way that a segment
     //# is never retransmitted too early, i.e., less than one RTO after the previous
     //# transmission of that segment.
@@ -19652,7 +19678,7 @@ impl Connection {
             && self.config.ecn
             && self.config.ecn_initiate
             && self.config.accecn
-            && !(self.syn_timed_out && self.cold.syn_retransmissions >= 1)
+            && !(self.syn_timed_out && self.lost_syns(self.cold.syn_retransmissions) >= 1)
             && !self.ecn_sent_plain;
         let accecn_server_synack = syn
             && self.accecn
@@ -20266,7 +20292,9 @@ impl Connection {
         }
         if syn && retransmitted {
             self.cold.syn_retransmissions = self.cold.syn_retransmissions.saturating_add(1);
-            if self.cold.initial_window == InitialWindow::Iw10 && self.cold.syn_retransmissions > 1 {
+            if self.cold.initial_window == InitialWindow::Iw10
+                && self.lost_syns(self.cold.syn_retransmissions) > 1
+            {
                 self.cold.syn_loss_detected = true;
                 self.congestion.limit_restart(self.mss as u32);
             }
@@ -21501,7 +21529,7 @@ impl Connection {
             if self.handshake_pending() {
                 self.cold.frto = FrtoState::Inactive;
                 self.cold.syn_loss_detected = self.cold.initial_window != InitialWindow::Iw10
-                    || self.cold.syn_retransmissions > 1;
+                    || self.lost_syns(self.cold.syn_retransmissions) > 1;
                 if self.cold.syn_loss_detected {
                     self.congestion.on_timeout(self.data_flight(), self.snd_nxt);
                 }
@@ -21629,6 +21657,8 @@ impl Connection {
             //# layer.
             if self.handshake_pending() {
                 self.syn_timed_out = true;
+                // A refusal's SYN that never left is now the timeout's.
+                self.cold.syn_refused &= !self.syn_pending;
                 self.syn_pending = true;
                 if self.state == State::SynReceived {
                     if self.accecn

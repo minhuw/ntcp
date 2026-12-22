@@ -2208,11 +2208,11 @@ fn dsack_rfc5961_restart_and_challenge_budget() {
     let rep = packets(&mut b, 42); assert_eq!((data.len(), rep.len(), seg(&rep[0]).options.sack_blocks[0]), (1, 1, Some(dup)));
     //= https://www.rfc-editor.org/rfc/rfc5961#section-4.2
     //= type=test
-    //= reason=End-to-end restarted SYN-SENT peer receives challenge, emits ACK-derived exact RST, and reestablishes via timed SYN retransmission; retained listener accepts a new connection and data transfers.
+    //= reason=End-to-end restarted SYN-SENT peer receives challenge, emits ACK-derived exact RST, and reestablishes via the SYN retransmission that follows it; retained listener accepts a new connection and data transfers.
     //# A legitimate peer, after restart, would not have a TCB in the synchronized state. Thus, when the ACK arrives, the peer should send a RST segment back with the sequence number derived from the ACK field that caused the RST.
     //= https://www.rfc-editor.org/rfc/rfc5961#section-4.2
     //= type=test
-    //= reason=End-to-end restarted SYN-SENT peer receives challenge, emits ACK-derived exact RST, and reestablishes via timed SYN retransmission; retained listener accepts a new connection and data transfers.
+    //= reason=End-to-end restarted SYN-SENT peer receives challenge, emits ACK-derived exact RST, and reestablishes via the SYN retransmission that follows it; retained listener accepts a new connection and data transfers.
     //# The local TCP endpoint should then rely on SYN retransmission from the remote end to re-establish the connection.
     let ((_, mut b, l, _, old), (local, remote)) = (est(), addresses());
     let mut a = Endpoint::new(config(), [99; 32], 10, test_policy).unwrap(); let restarted = a.connect(10, local, remote).unwrap();
@@ -2220,11 +2220,10 @@ fn dsack_rfc5961_restart_and_challenge_budget() {
     deliver(&mut b, 10, syn); assert_eq!(b.state(old), Ok(State::Established));
     let ch = packets(&mut b, 10); let p = seg(&ch[0]); assert_eq!((ch.len(), p.header.flags, p.payload.is_empty()), (1, wire::ACK, true));
     let rst_seq = p.header.acknowledgment; deliver(&mut a, 10, ch); assert_eq!(a.state(restarted), Ok(State::SynSent));
-    let rst = packets(&mut a, 10); let p = seg(&rst[0]); assert_eq!((rst.len(), p.header.flags, p.header.sequence, p.payload.is_empty()), (1, wire::RST, rst_seq, true));
+    let mut rst = packets(&mut a, 10); let retry = rst.split_off(1); let p = seg(&rst[0]); assert_eq!((rst.len(), p.header.flags, p.header.sequence, p.payload.is_empty()), (1, wire::RST, rst_seq, true));
     deliver(&mut b, 10, rst); assert_eq!(b.state(old), Ok(State::Closed)); b.release(old).unwrap();
-    let dl = a.next_deadline().unwrap(); assert!(!a.on_timeout(dl, 16).unwrap());
-    let retry = packets(&mut a, dl); let p = hdr(&retry[0]); assert_eq!((retry.len(), p.flags & wire::SYN, p.sequence), (1, wire::SYN, initial_seq));
-    deliver(&mut b, dl, retry); pump(&mut a, &mut b, dl); let repl = b.accept(l).unwrap();
+    let p = hdr(&retry[0]); assert_eq!((retry.len(), p.flags & wire::SYN, p.sequence), (1, wire::SYN, initial_seq));
+    let dl = 10; deliver(&mut b, dl, retry); pump(&mut a, &mut b, dl); let repl = b.accept(l).unwrap();
     assert!(repl != old && (a.state(restarted), b.state(repl)) == (Ok(State::Established), Ok(State::Established)));
     a.write(restarted, b"new incarnation").unwrap(); pump(&mut a, &mut b, dl); read_eq(&mut b, repl, b"new incarnation");
     for iv in [false, true] { assert!(matches!(Endpoint::new(cfg_with(|c| if iv { c.connection.challenge_ack_interval_us = 0; } else { c.connection.challenge_ack_limit = 0; }), [1; 32], 0, test_policy), Err(EndpointError::Connection(Error::InvalidArgument)))); }
@@ -2322,7 +2321,7 @@ fn timestamp_privacy_echo_rtt_reactive_reset_tw_offset_and_sharing() {
 fn reactive_resets_carry_no_options() {
     let ((local, remote), cfg) = (addresses(), cfg_with(|c| c.connection.timestamps = true));
     let (to_client, to_server, server) = (ip_meta(remote, local), ip_meta(local, remote), raw_hdr(remote.port(), local.port(), 0, 0, 0));
-    let bare = |out: Vec<(IpMetadata, Vec<u8>)>, flags, seq, ack| {
+    let bare = |out: &[(IpMetadata, Vec<u8>)], flags, seq, ack| {
         let s = seg(&out[0]);
         assert_eq!((out.len(), out[0].1.len(), s.raw_options.len()), (1, 20, 0));
         assert_eq!((s.header.flags, s.header.sequence, s.header.acknowledgment, s.header.window), (flags, seq, ack, 0));
@@ -2332,22 +2331,34 @@ fn reactive_resets_carry_no_options() {
         let mut a = ep(cfg.clone(), 1); let id = a.connect(1_000, local, remote).unwrap();
         let syn = hdr(&packets(&mut a, 1_000)[0]); let old = syn.sequence.wrapping_sub(5_000);
         a.input(2_000, to_client, &tw_segment(to_client, syn, 9_000, old, wire::ACK, ts)).unwrap();
-        bare(packets(&mut a, 2_000), wire::RST, old, 0); assert_eq!(a.state(id), Ok(State::SynSent));
-        let retry = a.next_deadline().unwrap(); a.on_timeout(retry, 16).unwrap();
-        let out = packets(&mut a, retry); let s = seg(&out[0]);
-        assert_eq!((out.len(), s.header.flags & wire::SYN, s.header.sequence, s.options.timestamps.is_some()), (1, wire::SYN, syn.sequence, true));
+        let out = packets(&mut a, 2_000); bare(&out[..1], wire::RST, old, 0); assert_eq!(a.state(id), Ok(State::SynSent));
+        let s = seg(&out[1]);
+        assert_eq!((out.len(), s.header.flags & wire::SYN, s.header.sequence, s.options.timestamps.is_some()), (2, wire::SYN, syn.sequence, true));
         // CLOSED, then LISTEN.
         let mut b = ep(cfg.clone(), 2);
-        b.input(1_000, to_server, &tw_segment(to_server, server, 100, 0, wire::SYN, ts)).unwrap(); bare(packets(&mut b, 1_000), wire::RST | wire::ACK, 0, 101);
-        b.input(1_000, to_server, &tw_segment(to_server, server, 100, 456, wire::ACK, ts)).unwrap(); bare(packets(&mut b, 1_000), wire::RST, 456, 0);
+        b.input(1_000, to_server, &tw_segment(to_server, server, 100, 0, wire::SYN, ts)).unwrap(); bare(&packets(&mut b, 1_000), wire::RST | wire::ACK, 0, 101);
+        b.input(1_000, to_server, &tw_segment(to_server, server, 100, 456, wire::ACK, ts)).unwrap(); bare(&packets(&mut b, 1_000), wire::RST, 456, 0);
         b.listen(remote, 4).unwrap();
-        b.input(1_000, to_server, &tw_segment(to_server, server, 100, 456, wire::ACK, ts)).unwrap(); bare(packets(&mut b, 1_000), wire::RST, 456, 0);
+        b.input(1_000, to_server, &tw_segment(to_server, server, 100, 456, wire::ACK, ts)).unwrap(); bare(&packets(&mut b, 1_000), wire::RST, 456, 0);
     }
     // SYN-RECEIVED with timestamps negotiated.
     let mut b = ep(cfg, 2); b.listen(remote, 4).unwrap();
     b.input(1_000, to_server, &tw_segment(to_server, server, 100, 0, wire::SYN, Some((77, 0)))).unwrap(); let sa = packets(&mut b, 1_000);
     assert!(seg(&sa[0]).options.timestamps.is_some()); let iss = hdr(&sa[0]).sequence;
-    b.input(2_000, to_server, &tw_segment(to_server, server, 101, iss, wire::ACK, Some((78, 5)))).unwrap(); bare(packets(&mut b, 2_000), wire::RST, iss, 0);
+    b.input(2_000, to_server, &tw_segment(to_server, server, 101, iss, wire::ACK, Some((78, 5)))).unwrap(); bare(&packets(&mut b, 2_000), wire::RST, iss, 0);
+}
+
+#[test]
+fn refused_syn_connects_without_waiting_or_a_setup_loss_entry() {
+    let ((local, remote), cfg) = (addresses(), cfg_with(|c| { c.connection.timestamps = true; c.connection.initial_window = InitialWindow::Iw10; }));
+    let (mut a, mut b, l, client) = pair_cfg(cfg); let syn = hdr(&packets(&mut a, 0)[0]);
+    a.input(300_000, ip_meta(remote, local), &tw_segment(ip_meta(remote, local), syn, 9_000, syn.sequence.wrapping_sub(5_000), wire::ACK, Some((77, 5)))).unwrap();
+    let mut out = packets(&mut a, 300_000); assert_eq!((out.len(), hdr(&out[0]).flags, a.next_deadline()), (2, wire::RST, Some(1_300_000)));
+    deliver(&mut b, 300_000, out.split_off(1)); pump(&mut a, &mut b, 300_000); b.accept(l).unwrap();
+    assert_eq!((a.state(client), a.setup_loss_cache_len(), a.loss_counters().timeouts), (Ok(State::Established), 0, 0));
+    let next = a.connect(300_000, port_addr(local, 40_001), remote).unwrap();
+    // Ten segments each; the client's carry the negotiated Timestamps option.
+    assert_eq!((a.transport_info(client).unwrap().cwnd, a.transport_info(next).unwrap().cwnd), (520, 640));
 }
 
 #[test]

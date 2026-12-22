@@ -5557,6 +5557,7 @@ fn syn_sent_resets_require_ack_and_abort_outputs_once() {
                 inject(&mut a, 15, Seq(seq), Seq(k), SYN | ACK, 64, b"bad");
                 let r = tx(&mut a, 15);
                 assert!(r.p.is_empty() && !a.events_pending() && (r.flags(), r.seq(), a.state(), a.snd_una, a.snd_nxt, a.irs, a.receive.readable()) == (RST, k, State::SynSent, Seq(iss), Seq(iss.wrapping_add(1)), None, 0));
+                if k == iss.wrapping_sub(1) { let s = tx(&mut a, 15); assert_eq!((s.flags() & (SYN | ACK | RST), s.seq(), s.len()), (SYN, iss, 0)); }
                 no_tx(&mut a, 15);
             }
             inject(&mut a, 20, Seq(seq), Seq(iss.wrapping_add(1)), RST | ACK, 0, b"");
@@ -5566,6 +5567,108 @@ fn syn_sent_resets_require_ack_and_abort_outputs_once() {
     let (mut a, mut b) = pair(config(64, 8), 100); a.abort();
     assert_eq!((a.state(), a.close_reason()), (State::Closed, Some(CloseReason::Aborted)));
     small_tx(&mut a, 40, 1); deliver(&mut a, &mut b, 40); assert_eq!(b.close_reason(), Some(CloseReason::Reset)); no_tx(&mut a, 50);
+}
+
+//= https://www.rfc-editor.org/rfc/rfc9293#section-3.5.1
+//= type=test
+//= reason=RST then SYN at the same instant, same ISS and fresh TSval, across wrap and direct/reserved output; one copy per connection, none after another SYN retransmission, none for a bad TSecr.
+//# TCP Peer A will continue to
+//# try to establish the connection; the problem is now reduced to the
+//# basic three-way handshake of Figure 6.
+//= https://www.rfc-editor.org/rfc/rfc6298#section-5
+//= type=test
+//= reason=The refused SYN's copy is ACK-driven; the RTO never fires early: nothing leaves at the first copy's deadline or at expiry-1, and the next copy leaves a full unbacked-off RTO after the second.
+//# An implementation MUST manage the retransmission timer(s) in such a way that a segment
+//# is never retransmitted too early, i.e., less than one RTO after the previous
+//# transmission of that segment.
+#[test]
+fn refused_syn_is_sent_again_once_after_the_reset() {
+    for (iss, res) in [(100u32, false), (100, true), (u32::MAX, false), (u32::MAX, true)] {
+        let open = || Connection::active(tuple(), ConnectionConfig { timestamps: true, ecn: false, ..config(64, 8) }, iss, 0).unwrap();
+        let out = |a: &mut Connection, now| { let mut b = vec![0; 2048]; test_support::select_and_commit(a, now, &mut b, res).map(|n| { b.truncate(n); Pkt::from(ip(tuple()), b) }) };
+        let bad = iss.wrapping_sub(5_000);
+        let refuse = |a: &mut Connection, now| {
+            timestamp_input(a, now, Seq(7), Seq(bad), ACK, Some((9, 1)), b"");
+            let r = out(a, now).unwrap(); assert_eq!((r.flags(), r.seq(), r.ack(), r.raw_opts.len(), r.len()), (RST, bad, 0, 0, 0));
+        };
+        let is_syn = |p: &Pkt, first: &Pkt| assert!((p.flags(), p.seq(), p.h.window) == (first.flags(), iss, first.h.window) && p.o.timestamps.unwrap().0 > first.o.timestamps.unwrap().0);
+        // The first refusal: RST, then the SYN, with its own full RTO.
+        let mut a = open(); let first = out(&mut a, 0).unwrap(); assert_eq!((first.flags() & (SYN | ACK), a.next_deadline()), (SYN, Some(1_000_000)));
+        refuse(&mut a, 300_000); is_syn(&out(&mut a, 300_000).unwrap(), &first); assert!(out(&mut a, 300_000).is_none());
+        assert_eq!((a.state(), a.next_deadline(), a.rto(), a.loss_events.timeouts, a.consecutive_timeouts, a.syn_timed_out, a.sample), (State::SynSent, Some(1_300_000), 1_000_000, 0, 0, false, None));
+        // The second: RST only, timer untouched.
+        refuse(&mut a, 400_000); assert!(out(&mut a, 400_000).is_none() && a.next_deadline() == Some(1_300_000));
+        for now in [1_000_000, 1_299_999] { a.timeout(now).unwrap(); assert!(out(&mut a, now).is_none()); }
+        a.timeout(1_300_000).unwrap(); is_syn(&out(&mut a, 1_300_000).unwrap(), &first); assert_eq!((a.next_deadline(), a.loss_events.timeouts), (Some(3_300_000), 1));
+        refuse(&mut a, 1_400_000); assert!(out(&mut a, 1_400_000).is_none() && a.next_deadline() == Some(3_300_000));
+        // After an RTO retransmission: RST only, and only the timeout's SYN if that has not left yet.
+        for sent in [true, false] {
+            let mut a = open(); out(&mut a, 0).unwrap(); a.timeout(1_000_000).unwrap();
+            if sent { out(&mut a, 1_000_000).unwrap(); }
+            refuse(&mut a, 1_000_000); assert_eq!(out(&mut a, 1_000_000).is_some(), !sent);
+            refuse(&mut a, 1_100_000); assert!(out(&mut a, 1_100_000).is_none() && a.next_deadline() == Some(3_000_000));
+        }
+        // An ACK that arrives before the first SYN left refuses nothing.
+        let mut a = open(); refuse(&mut a, 0); out(&mut a, 0).unwrap(); assert!(out(&mut a, 0).is_none());
+        refuse(&mut a, 100_000); is_syn(&out(&mut a, 100_000).unwrap(), &first);
+        // A SYN,ACK with a bad TSecr draws the RST only and does not use the copy up.
+        let mut a = open(); let first = out(&mut a, 0).unwrap(); let ack = a.snd_nxt;
+        timestamp_input(&mut a, 200_000, Seq(7), ack, SYN | ACK, Some((9, first.o.timestamps.unwrap().0.wrapping_add(1))), b"");
+        assert_eq!(out(&mut a, 200_000).unwrap().flags(), RST); assert!(out(&mut a, 200_000).is_none() && a.next_deadline() == Some(1_000_000));
+        refuse(&mut a, 300_000); is_syn(&out(&mut a, 300_000).unwrap(), &first);
+    }
+}
+
+//= https://www.rfc-editor.org/rfc/rfc5681#section-3.1
+//= type=test
+//= reason=A SYN the peer refused was not lost: its copy leaves the initial window, RTO and ECN/AccECN offer as a first SYN's, in both initial-window policies; a timeout after it still counts as the first loss. Only the retransmission limit counts the copy, like every SYN retransmission.
+//# Further, if the SYN or SYN/ACK is lost, the initial window used by a sender after a
+//# correctly transmitted SYN MUST be one segment consisting of at most SMSS bytes.
+#[test]
+fn refused_syn_is_not_a_loss() {
+    for policy in [InitialWindow::Rfc5681, InitialWindow::Iw10] {
+        for (ecn, accecn) in [(false, false), (true, false), (true, true)] {
+            let cfg = ConnectionConfig { initial_window: policy, ecn, accecn, nagle: false, ..config(65_536, 1_000) };
+            let refuse = |a: &mut Connection, now| { inject(a, now, Seq(7), Seq(50), ACK, 64, b""); assert_eq!(tx(a, now).flags(), RST); };
+            let mode = |p: &Pkt| (p.flags(), p.h.ae);
+            // (cwnd, RTO, burst, ECN) after a handshake with and without the refusal.
+            let run = |refused: bool| {
+                let mut a = Connection::active(tuple(), cfg.clone(), 100, 0).unwrap(); let mut syn = tx(&mut a, 0);
+                if refused { refuse(&mut a, 10); let again = tx(&mut a, 10); assert_eq!(mode(&again), mode(&syn)); syn = again; }
+                let mut b = Connection::passive(reverse(tuple()), cfg.clone(), 900, 20, &seg_a(&syn.raw)).unwrap();
+                deliver(&mut b, &mut a, 30); deliver(&mut a, &mut b, 30);
+                assert!(a.state() == State::Established && b.state() == State::Established && !a.syn_loss_detected && !a.iw_setup_loss());
+                assert_eq!(a.rtt.srtt().is_none(), refused); // Karn: the SYN,ACK could answer either copy.
+                a.write(&[7; 20_000]).unwrap(); let (mut out, mut burst) = ([0; 2048], 0);
+                while let Some(n) = a.transmit(40, &mut out).unwrap() { burst += seg_a(&out[..n]).payload.len(); }
+                (a.congestion.cwnd(), a.rto(), burst, a.accecn, a.ecn_sent_setup, a.ecn_sent_plain)
+            };
+            let clean = run(false); assert_eq!((clean.0, clean.1), (if policy == InitialWindow::Iw10 { 10_000 } else { 4_000 }, 1_000_000));
+            assert!(clean.2 as u32 > clean.0 - 1_000); assert_eq!(run(true), clean);
+            // One timeout after the refusal is the first loss.
+            let mut a = Connection::active(tuple(), cfg.clone(), 100, 0).unwrap();
+            let first = tx(&mut a, 0); refuse(&mut a, 10); tx(&mut a, 10);
+            let dl = fire_rto(&mut a); assert_eq!((dl, a.state()), (1_000_010, State::SynSent)); let third = tx(&mut a, dl);
+            assert_eq!(mode(&third), if accecn { mode(&first) } else { (SYN, false) });
+            assert_eq!(a.congestion.cwnd(), if policy == InitialWindow::Iw10 { a.initial_window() } else { a.mss as u32 });
+            // The limit is the number of SYN retransmissions, the refusal's copy included (Linux icsk_retransmits).
+            for refused in [false, true] {
+                for limit in [1u8, 2, 6] {
+                    let mut a = Connection::active(tuple(), cfg.clone(), 100, 0).unwrap(); a.set_handshake_retransmission_limit(core::num::NonZeroU8::new(limit));
+                    tx(&mut a, 0); if refused { refuse(&mut a, 0); tx(&mut a, 0); }
+                    let timeouts = limit - u8::from(refused);
+                    for _ in 0..timeouts { let dl = fire_rto(&mut a); assert_eq!(tx(&mut a, dl).flags() & SYN, SYN); }
+                    let dl = fire_rto(&mut a); no_tx(&mut a, dl);
+                    let waited: u64 = (0..=timeouts).map(|n| (1_000_000 << n).min(60_000_000)).sum();
+                    assert_eq!((a.state(), a.close_reason(), dl), (State::Closed, Some(CloseReason::TimedOut), waited), "refused {refused} limit {limit}");
+                }
+            }
+            // A copy that never left before the RTO is the timeout's: the next timeout is the second.
+            let mut a = Connection::active(tuple(), cfg.clone(), 100, 0).unwrap(); tx(&mut a, 0); refuse(&mut a, 10);
+            for _ in 0..2 { let dl = fire_rto(&mut a); tx(&mut a, dl); no_tx(&mut a, dl); }
+            assert_eq!((a.loss_events.timeouts, a.congestion.cwnd()), (2, a.mss as u32));
+        }
+    }
 }
 
 #[test]

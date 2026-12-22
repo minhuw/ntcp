@@ -229,6 +229,18 @@ fn passive_syn_data_guards_and_crossing_syn_dsack() {
 }
 
 #[test]
+fn refused_syn_copy_is_bare_and_keeps_fast_open() {
+    let mut a = client(100, 12); let first = packet(&mut a, 0);
+    assert_eq!((cparse(&first).payload.len(), cparse(&first).options.fast_open), (12, Some(ck(&[7; 8]))));
+    a.input(10, &peer_seg(999, 50, ACK, 64, Default::default(), &[])).unwrap(); assert_eq!(cparse(&packet(&mut a, 10)).header.flags, RST);
+    // Like Linux tcp_send_syn_data, no SYN copy repeats the cookie or the data.
+    let again = packet(&mut a, 10); let s = cparse(&again); assert_eq!((s.header.flags & (SYN | ACK), s.header.sequence, s.payload.len(), s.options.fast_open), (SYN, 100, 0, None));
+    synack(&mut a, 0, 20); let ack = packet(&mut a, 20);
+    assert_eq!((a.state(), cparse(&ack).payload, a.syn_timed_out, a.congestion.cwnd()), (State::Established, &[42; 12][..], false, 4 * 524));
+    assert_eq!(a.fast_open_learned, Some((Some(ck(&[8; 8])), Some(536))));
+}
+
+#[test]
 fn syn_timeout_icmp_ptb_pending_writer_and_resegmentation() {
     for (res, acked) in [(false, 0u32), (true, 3)] {
         let (mut a, mut bytes) = (client(100, 12), [0; 2048]);

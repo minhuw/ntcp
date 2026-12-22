@@ -396,7 +396,7 @@
       "section": "4.2",
       "quote": "The local TCP endpoint should then rely on SYN retransmission from the remote end to re-establish the connection.",
       "status": "covered",
-      "reason": "After the confirmed valid RST closes the old connection, Endpoint retains its listener so the peer's subsequent timed SYN retransmission routes through input_with_traffic_class to establish a new connection; dsack_rfc5961_restart_and_challenge_budget verifies the full restart, SYN retransmission, accept, and data transfer.",
+      "reason": "After the confirmed valid RST closes the old connection, Endpoint retains its listener so the peer's subsequent SYN retransmission routes through input_with_traffic_class to establish a new connection; dsack_rfc5961_restart_and_challenge_budget verifies the full restart, SYN retransmission, accept, and data transfer.",
       "target": "https://www.rfc-editor.org/rfc/rfc5961#section-4.2",
       "evidence": [
         "crates/stacks/ntcp/src/endpoint.rs::pub fn input_with_traffic_class(",
