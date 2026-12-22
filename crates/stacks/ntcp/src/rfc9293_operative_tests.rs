@@ -385,6 +385,37 @@ fn urgent_pointer_ignored_when_urg_flag_clear() {
     assert_eq!(cli.urgent_remaining(), 2);
 }
 
+// A peer that has filled the window sends its ACKs from the right edge. With a segment of its own
+// missing at RCV.NXT, this side must still use them, or it resends for good what has arrived.
+#[test]
+fn an_ack_from_the_right_window_edge_is_used() {
+    for (iss, irs) in [(1000u32, 5000u32), (u32::MAX - 3, u32::MAX - 10)] {
+        let mut c = establish_active_with_peer(base_conn_cfg(64, 32), iss, irs, 1024, 0);
+        let (next, una) = (c.fast_path_test_receive_next(), c.fast_path_test_seq_state().1);
+        let edge = next.wrapping_add(c.receive_window());
+        inject_peer_seg(&mut c, 1, next.wrapping_add(10).0, una.0, ACK, 1024, 0, &[], &[b'x'; 54]);
+        assert_eq!(tx_one(&mut c, 1).h.acknowledgment, next.0);
+        assert_eq!(next.wrapping_add(c.receive_window()), edge);
+        assert_eq!(c.write(b"0123456789"), Ok(10));
+        assert_eq!(tx_one(&mut c, 2).p, b"0123456789");
+
+        // Only an ACK without data is used there: data and an RST at the edge stay outside.
+        inject_peer_seg(&mut c, 3, edge.0, una.wrapping_add(4).0, ACK, 1024, 0, &[], b"past");
+        assert_eq!((c.dropped.take(), c.acknowledged()), (Some(DropReason::TcpInvalidSequence), 0));
+        assert_eq!(tx_one(&mut c, 3).h.acknowledgment, next.0);
+        inject_peer_seg(&mut c, 3, edge.0, una.wrapping_add(4).0, RST | ACK, 0, 0, &[], &[]);
+        assert_eq!((c.dropped.take(), c.state()), (Some(DropReason::TcpReset), State::Established));
+        assert!(tx_opt(&mut c, 3).is_none());
+
+        inject_peer_seg(&mut c, 4, edge.0, una.wrapping_add(10).0, ACK, 1024, 0, &[], &[]);
+        assert_eq!((c.dropped, c.acknowledged(), flight(&c)), (None, 10, 0));
+        assert!(tx_opt(&mut c, 4).is_none());
+
+        inject_peer_seg(&mut c, 5, next.0, una.wrapping_add(10).0, ACK, 1024, 0, &[], &[b'y'; 10]);
+        assert_eq!(read_all_available(&mut c), [&[b'y'; 10][..], &[b'x'; 54]].concat());
+    }
+}
+
 //= https://www.rfc-editor.org/rfc/rfc9293#section-3.4
 //= type=test
 //# +=========+=========+======================================+
@@ -506,22 +537,37 @@ fn table5_and_table6_zero_len_positive_window_acceptability_across_wrap() {
         assert_eq!(c.fast_path_test_snd_wnd(), 800);
         assert!(tx_opt(&mut c, 4).is_none());
 
-        // (d) SEG.SEQ == RCV.NXT + RCV.WND (upper exclusive edge): unacceptable -> rejected + ACK.
+        // (d) SEG.SEQ == RCV.NXT + RCV.WND: outside the table's window, but accepted as in Linux ->
+        // updates WND. The table's answer, rejected + ACK, starts one further right.
         let upper_out = rcv_nxt.wrapping_add(rcv_wnd);
         inject_peer_seg(
             &mut c,
             5,
             upper_out.0,
-            base_una.wrapping_add(8).0,
+            base_una.wrapping_add(5).0,
             ACK,
             900,
             0,
             &[],
             &[],
         );
+        assert_eq!(c.dropped, None);
+        assert_eq!(c.fast_path_test_snd_wnd(), 900);
+        assert!(tx_opt(&mut c, 5).is_none());
+        inject_peer_seg(
+            &mut c,
+            5,
+            upper_out.wrapping_add(1).0,
+            base_una.wrapping_add(8).0,
+            ACK,
+            700,
+            0,
+            &[],
+            &[],
+        );
         assert!(c.dropped.is_some());
         assert_eq!(c.acknowledged(), 5);
-        assert_eq!(c.fast_path_test_snd_wnd(), 800);
+        assert_eq!(c.fast_path_test_snd_wnd(), 900);
         let dup_ack2 = tx_one(&mut c, 5);
         assert_eq!(dup_ack2.h.flags & ACK, ACK);
         assert_eq!(dup_ack2.h.acknowledgment, rcv_nxt.0);
