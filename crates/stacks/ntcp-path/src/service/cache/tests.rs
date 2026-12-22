@@ -152,3 +152,67 @@ fn colliding_chains_and_client_members_preserve_invariants() {
         assert!(s.index.lists_chains(|i| s.paths.slots[i].value.as_ref().map(|p| s.index.bucket(&p.snapshot.key))));
     }
 }
+
+#[test]
+fn non_probe_packet_limit_matches_ip_packet_budget_across_all_transitions() {
+    let addr = |t: &str| ScopedAddress::new(t.parse().unwrap(), None).unwrap();
+    let check = |snap: PathSnapshot| {
+        let expected = snap.ip_packet_budget().map_or(0, |b| b.min(snap.first_hop_mtu()));
+        assert_eq!(snap.non_probe_packet_limit(), expected);
+        assert_eq!(snap.non_probe_packet_limit() != 0, snap.status() == PathStatus::Valid);
+    };
+    for ipv6 in [false, true] {
+        let hops = if ipv6 {
+            [NextHop::OnLink, NextHop::Gateway(addr("2001:db8::fe")), NextHop::Forwarder(ForwarderId(1))]
+        } else {
+            [NextHop::OnLink, NextHop::Gateway(addr("192.0.2.254")), NextHop::Forwarder(ForwarderId(1))]
+        };
+        for hop in hops {
+            let mut s = PathService::new(ContextId::new(11), Limits { links: 1, sources: 1, source_owners: 1, routes: 1, paths: 2, clients: 2 }, [7; 16]).unwrap();
+            let link = s.register_link(InterfaceKey(1), 1500).unwrap();
+            let src = s.register_source(addr(if ipv6 { "2001:db8::1" } else { "192.0.2.1" }), link).unwrap();
+            let prefix = IpPrefix::new((if ipv6 { "::" } else { "0.0.0.0" }).parse().unwrap(), 0).unwrap();
+            let rt = s.add_route(Route { destination: prefix, source: None, dscp: None, link, next_hop: hop, metric: 0 }).unwrap();
+            let req = PathRequest { source: src, destination: addr(if ipv6 { "2001:db8:1::2" } else { "198.51.100.2" }), dscp: Dscp::new(0).unwrap() };
+            let (client, snap) = s.acquire(req).unwrap();
+            check(snap);
+            // Trusted decrease updates learned_mtu.
+            s.trusted_decrease_with_hold(snap.path(), 1380, 600).unwrap();
+            let dec = s.snapshot(client).unwrap();
+            assert_eq!(dec.non_probe_packet_limit(), 1380);
+            check(dec);
+            // Confirm delivery raises learned_mtu and clears restriction.
+            assert_eq!(s.confirm_delivery(snap.path(), 1440, dec.negative_revision(), 600, 600), Ok(DeliveryConfirmation::Raised));
+            let raised = s.snapshot(client).unwrap();
+            assert_eq!(raised.non_probe_packet_limit(), 1440);
+            check(raised);
+            // Link MTU change updates first_hop_mtu via commit_revision.
+            s.set_link_mtu(link, 1400).unwrap();
+            let shrunk = s.snapshot(client).unwrap();
+            assert_eq!(shrunk.non_probe_packet_limit(), 1400);
+            check(shrunk);
+            // Admin discovery_disabled without admin_estimate.
+            let plan = s.prepare_admin(AdminChange { target: AdminTarget::Path(snap.path()), expected: 0, policy: AdminPolicy { discovery_disabled: true, estimate: None } }, 700, 600).unwrap();
+            for (before, after) in s.preview_admin(plan).unwrap() {
+                check(before);
+                check(after);
+            }
+            s.commit_admin(plan).unwrap();
+            let dis = s.snapshot(client).unwrap();
+            let expected_dis = if ipv6 { 1280 } else if matches!(hop, NextHop::OnLink) { 1400 } else { 576 };
+            assert_eq!(dis.non_probe_packet_limit(), expected_dis);
+            check(dis);
+            // Admin discovery_disabled with admin_estimate.
+            let plan = s.prepare_admin(AdminChange { target: AdminTarget::Path(snap.path()), expected: plan.generation(), policy: AdminPolicy { discovery_disabled: true, estimate: Some(1300) } }, 800, 600).unwrap();
+            s.commit_admin(plan).unwrap();
+            let est = s.snapshot(client).unwrap();
+            assert_eq!(est.non_probe_packet_limit(), if ipv6 { 1280 } else { 1300 });
+            check(est);
+            // Route removal invalidates the snapshot -> limit becomes 0.
+            s.remove_route(rt).unwrap();
+            let inv = s.snapshot(client).unwrap();
+            assert_eq!(inv.non_probe_packet_limit(), 0);
+            check(inv);
+        }
+    }
+}

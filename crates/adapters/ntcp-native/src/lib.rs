@@ -1755,7 +1755,12 @@ impl<P: PacketIo> Network<P> {
         self.listener_map.insert(core, slot);
         if let Some(flows) = &mut self.flows {
             flows.listen(port);
+            if let Some((epoch, shared_last_cookie_us)) = flows.take_listener_cookie_sync(port) {
+                let _ = self.endpoint.set_listener_cookie_epoch(core, epoch);
+                let _ = self.endpoint.set_listener_shared_cookie_time(core, shared_last_cookie_us);
+            }
         }
+        self.sync_listener_cookie_state();
         self.check_live();
         Ok(ListenerId { instance: self.instance, slot, generation: self.listeners[slot].generation })
     }

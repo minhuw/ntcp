@@ -107,8 +107,10 @@ impl Cubic {
     //= https://www.rfc-editor.org/rfc/rfc9438#section-4.1.2
     //= reason=Caller clock accumulates only active CA intervals; idle/application-limited intervals are excluded.
     //# *  _t_current_: Current time of the system in seconds.
+    #[inline(always)]
     fn clock(&mut self, now: u64) {
-        if self.flag(FLAG_ACTIVE) && self.flag(FLAG_EPOCH) {
+        const ACTIVE_EPOCH: u8 = FLAG_ACTIVE | FLAG_EPOCH;
+        if (self.flags & ACTIVE_EPOCH) == ACTIVE_EPOCH {
             self.elapsed = self.elapsed.saturating_add(now.saturating_sub(self.last_clock));
         }
         self.last_clock = now;
@@ -134,26 +136,71 @@ impl Cubic {
     //# that use _cwnd_ MUST use other measures to prevent _cwnd_ from
     //# growing when the volume of bytes in flight is smaller than
     //# _cwnd_.
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[inline(always)]
     pub(crate) fn sent(&mut self, now: u64, flight: u32, cwnd: u32, end: Seq, recovery: bool, cwnd_limited: bool) {
-        self.clock(now);
         let active = !recovery && (flight >= cwnd || cwnd_limited) && cwnd != 0;
-        self.set_flag(FLAG_ACTIVE, active);
-        if active { self.limited_end = Some(end); }
+        self.sent_active(now, end, active);
     }
 
+    #[inline(always)]
+    pub(crate) fn sent_active(&mut self, now: u64, end: Seq, active: bool) {
+        let flags = self.flags;
+        if flags & FLAG_ACTIVE != 0 {
+            if flags & FLAG_EPOCH != 0 {
+                self.elapsed = self.elapsed.saturating_add(now.saturating_sub(self.last_clock));
+            }
+            if !active {
+                self.flags = flags & !FLAG_ACTIVE;
+            }
+        }
+        self.last_clock = now;
+        if active {
+            self.flags = flags | FLAG_ACTIVE;
+            self.limited_end = Some(end);
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn has_limited_end(&self) -> bool { self.limited_end.is_some() }
+
+    #[inline(always)]
+    pub(crate) fn prepare_ack_idle(&mut self, now: u64) {
+        debug_assert!(self.limited_end.is_none() && !self.flag(FLAG_ACTIVE));
+        self.last_clock = now;
+        self.acked = 0;
+    }
+
+    #[inline(always)]
+    pub(crate) fn clear_active(&mut self) {
+        if self.flags & FLAG_ACTIVE != 0 {
+            self.flags &= !FLAG_ACTIVE;
+        }
+    }
+
+    #[inline]
     pub(crate) fn prepare_ack(&mut self, now: u64, rtt: Option<u64>, ack: Seq, acked: u32, growth_allowed: bool) {
         self.clock(now);
-        if self.limited_end.is_some() {
+        if let Some(end) = self.limited_end {
             let new_rtt = rtt.unwrap_or(0);
             if new_rtt != self.rtt { self.invalidate_cache(); self.rtt = new_rtt; }
+            if !growth_allowed {
+                self.pause();
+            } else {
+                let start = ack.wrapping_add(0u32.wrapping_sub(acked));
+                self.acked = if end.after(start) { acked.min(end.distance_from(start)) } else { 0 };
+                if ack.at_or_after(end) {
+                    self.limited_end = None;
+                    self.flags &= !FLAG_ACTIVE;
+                }
+            }
+        } else {
+            self.acked = 0;
+            if !growth_allowed {
+                self.flags &= !FLAG_ACTIVE;
+                self.invalidate_cache();
+            }
         }
-        let start = ack.wrapping_add(0u32.wrapping_sub(acked));
-        self.acked = self.growth_prefix(start, acked);
-        if self.limited_end.is_some_and(|end| ack.at_or_after(end)) {
-            self.limited_end = None;
-            self.set_flag(FLAG_ACTIVE, false);
-        }
-        if !growth_allowed { self.pause(); }
     }
 
     pub(crate) fn retire_limited_fast(&mut self, ack: Seq, crossed_half_space: bool) {
@@ -190,6 +237,7 @@ impl Cubic {
     pub(crate) fn receiver_limited(&mut self, now: u64) { self.clock(now); self.pause(); }
     pub(crate) fn can_grow(&self) -> bool { self.acked != 0 }
     pub(crate) fn slow_start_acked(&self) -> u32 { self.acked }
+    pub(crate) fn limited_end(&self) -> Option<Seq> { self.limited_end }
     pub(crate) fn timebase(&self) -> CallerTimebase { self.timebase }
 
     //= https://www.rfc-editor.org/rfc/rfc9438#section-4.10

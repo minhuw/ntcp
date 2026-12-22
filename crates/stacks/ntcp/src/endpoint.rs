@@ -252,8 +252,8 @@ impl StreamIo<'_> {
         let index = self.id.slot;
         self.endpoint.with_owner_turn(self.id, |endpoint, finish| {
             let slot = endpoint.slots[index].as_mut().unwrap();
-            let available = slot.connection.open_readable_bytes();
-            let (read, update) = match slot.read_open(endpoint.now, self.reserved, out, available, false) {
+            let state = slot.connection.state();
+            let (read, update) = match slot.read_open(endpoint.now, self.reserved, out, state, 0, false) {
                 Ok(ok) => ok,
                 Err(error) => {
                     if !self.reserved {
@@ -395,7 +395,6 @@ struct ReadUpdate {
     charge: Option<(usize, usize)>,
     settled: bool,
     output_checked: bool,
-    check_nomem: bool,
 }
 
 impl ReadUpdate {
@@ -424,21 +423,6 @@ impl ReadUpdate {
         if let Some((old, new)) = self.charge {
             endpoint.recharge(old, new);
         }
-        if self.check_nomem {
-            let pressure = endpoint.budget.under_pressure();
-            let (room, _) = Endpoint::receive_budget(
-                &endpoint.budget,
-                &endpoint.config,
-                &endpoint.slots[index].as_ref().unwrap().connection,
-                pressure,
-                1,
-            );
-            endpoint.slots[index]
-                .as_mut()
-                .unwrap()
-                .connection
-                .clear_ack_nomem_after_read(room);
-        }
         if settled {
             if finish {
                 endpoint.timer_turn = TimerTurn::Open;
@@ -452,7 +436,7 @@ impl ReadUpdate {
                 );
             }
         } else {
-            endpoint.refresh_in_turn(index, finish);
+            endpoint.finish_unsettled_read(index, finish);
         }
         if endpoint.fast_path_egress_armed != 0 {
             endpoint.fast_path_try_arm_slot_if_armed(index, true);
@@ -1264,6 +1248,7 @@ pub(crate) struct Slot {
     reuse_address: bool,
     explicit_route: bool,
     cookie_ts_override: bool,
+    syn_received: bool,
     cookie_iss: Option<u32>,
     pending_cookie_bucket: u32,
     pending_cookie_next: u32,
@@ -1314,18 +1299,15 @@ impl Slot {
         update: bool,
         storage: usize,
         reserved: bool,
-        consumed: bool,
     ) -> ReadUpdate {
         self.connection.adjust_receive_space_if_due();
         let charge = self.connection.settle_receive_storage(storage);
-        let check_nomem = consumed && self.connection.ack_nomem();
         let settled = quiet_clock
             && !update
             && !reserved
-            && !check_nomem
             && self.steady()
             && !self.connection.refresh_work();
-        ReadUpdate { charge, settled, output_checked: self.output_checked, check_nomem }
+        ReadUpdate { charge, settled, output_checked: self.output_checked }
     }
 
     #[inline(always)]
@@ -1355,7 +1337,7 @@ impl Slot {
         let result = if terminal {
             self.read_terminal(now, reserved, out).map(|len| (len, false))
         } else {
-            self.read_open(now, reserved, out, available, admitted)
+            self.read_open(now, reserved, out, state, available, admitted)
                 .map(|(read, changes)| {
                     *update = Some(changes);
                     read
@@ -1371,19 +1353,23 @@ impl Slot {
         now: Instant,
         reserved: bool,
         out: &mut [u8],
+        state: State,
         available: usize,
         admitted: bool,
     ) -> Result<((usize, bool), ReadUpdate), Error> {
         let quiet_clock = self.prepare_read_open(now, reserved)?;
-        let (count, update, storage) = if admitted {
-            self.connection.consume_stream(out)
+        let (count, waiting, update, storage) = if admitted {
+            self.connection.consume_stream_with_wait(out, state, available, reserved)
         } else {
-            self.connection.read_stream(out)?
+            let (count, update, storage) = self.connection.read_stream(out)?;
+            let waiting = !reserved && self.connection.would_wait_now();
+            (count, waiting, update, storage)
         };
-        let waiting = !reserved && self.connection.would_wait_after_read(available, count);
-        Ok(((count, waiting), self.finalize_read_open(quiet_clock, update, storage, reserved, count != 0)))
+        Ok(((count, waiting), self.finalize_read_open(quiet_clock, update, storage, reserved)))
     }
 
+    #[cold]
+    #[inline(never)]
     fn read_terminal(
         &mut self,
         now: Instant,
@@ -1421,7 +1407,7 @@ impl Slot {
         let result = if terminal {
             self.read_frames_terminal(now, reserved, out).map(|(frames, len)| (frames, len, false))
         } else {
-            self.read_frames_open(now, reserved, out, available, admitted)
+            self.read_frames_open(now, reserved, out, state, available, admitted)
                 .map(|(read, changes)| {
                     *update = Some(changes);
                     read
@@ -1437,19 +1423,24 @@ impl Slot {
         now: Instant,
         reserved: bool,
         out: &mut [Option<RxFrame>],
+        state: State,
         available: usize,
         admitted: bool,
     ) -> Result<((usize, usize, bool), ReadUpdate), Error> {
         let quiet_clock = self.prepare_read_open(now, reserved)?;
-        let (frames, count, update, storage) = if admitted {
-            self.connection.consume_frames_stream(out)
+        let (frames, count, waiting, update, storage) = if admitted {
+            self.connection
+                .consume_frames_stream_with_wait(out, state, available, reserved)
         } else {
-            self.connection.read_frames_stream(out)?
+            let (frames, count, update, storage) = self.connection.read_frames_stream(out)?;
+            let waiting = !reserved && self.connection.would_wait_now();
+            (frames, count, waiting, update, storage)
         };
-        let waiting = !reserved && self.connection.would_wait_after_read(available, count);
-        Ok(((frames, count, waiting), self.finalize_read_open(quiet_clock, update, storage, reserved, count != 0)))
+        Ok(((frames, count, waiting), self.finalize_read_open(quiet_clock, update, storage, reserved)))
     }
 
+    #[cold]
+    #[inline(never)]
     fn read_frames_terminal(
         &mut self,
         now: Instant,
@@ -1883,6 +1874,7 @@ pub struct Endpoint {
     next_listener_cookie_epoch: u64,
     listener_cookie_dirty: ReadyQueue,
     tuples: TupleTable,
+    syn_received_slots: usize,
     pub(crate) output: ReadyQueue,
     events: ReadyQueue,
     advice: ReadyQueue,
@@ -2162,6 +2154,7 @@ impl Endpoint {
                 u64::from_le_bytes(lookup_key[0..8].try_into().unwrap())
                     ^ u64::from_le_bytes(lookup_key[8..16].try_into().unwrap()),
             )?,
+            syn_received_slots: 0,
             occupied: rq(count)?,
             output: rq(count)?,
             advice: rq(count)?,
@@ -2607,10 +2600,56 @@ impl Endpoint {
 
     #[inline(always)]
     pub(crate) fn predicted_needs_cookie_supersede_check(&self, index: usize) -> bool {
+        if self.syn_received_slots == 0 {
+            debug_assert!(
+                !self.slots[index]
+                    .as_ref()
+                    .is_some_and(|s| s.connection.state() == State::SynReceived)
+            );
+            return false;
+        }
+        self.predicted_needs_cookie_supersede_check_slow(index)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn predicted_needs_cookie_supersede_check_slow(&self, index: usize) -> bool {
         self.config.syn_cookies != SynCookies::Off
             && self.slots[index]
                 .as_ref()
                 .is_some_and(|s| s.connection.state() == State::SynReceived)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn finish_unsettled_read(&mut self, index: usize, finish: bool) {
+        if self.slots[index]
+            .as_mut()
+            .unwrap()
+            .connection
+            .take_ack_nomem_read_check()
+        {
+            self.clear_ack_nomem_after_read_slow(index);
+        }
+        self.refresh_in_turn(index, finish);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn clear_ack_nomem_after_read_slow(&mut self, index: usize) {
+        let pressure = self.budget.under_pressure();
+        let (room, _) = Endpoint::receive_budget(
+            &self.budget,
+            &self.config,
+            &self.slots[index].as_ref().unwrap().connection,
+            pressure,
+            1,
+        );
+        self.slots[index]
+            .as_mut()
+            .unwrap()
+            .connection
+            .clear_ack_nomem_after_read(room);
     }
 
     fn syn_cookie_minute(&self, now: Instant) -> u64 {
@@ -4142,6 +4181,10 @@ impl Endpoint {
             }
             _ => 0,
         };
+        let syn_received = connection.state() == State::SynReceived;
+        if syn_received {
+            self.syn_received_slots += 1;
+        }
         self.slots[index] = Some(Slot {
             generation: id.generation,
             fast_open_owner,
@@ -4166,6 +4209,7 @@ impl Endpoint {
             ipv4_options: OutgoingIpv4Options::default(),
             explicit_route: false,
             cookie_ts_override: false,
+            syn_received,
             cookie_iss: None,
             pending_cookie_bucket: CONSUMED_NONE,
             pending_cookie_next: CONSUMED_NONE,
@@ -5018,6 +5062,9 @@ impl Endpoint {
         if slot.time_wait {
             self.time_wait_slots -= 1;
         }
+        if slot.syn_received {
+            self.syn_received_slots -= 1;
+        }
         if slot.cookie_ts_override {
             self.cookie_ts_connections -= 1;
         }
@@ -5237,10 +5284,20 @@ impl Endpoint {
             self.recharge(old, new);
         }
         if let Some(slot) = self.slots[index].as_mut() {
-            let time_wait = slot.connection.state() == State::TimeWait;
+            let state = slot.connection.state();
+            let time_wait = state == State::TimeWait;
             if slot.time_wait != time_wait {
                 slot.time_wait = time_wait;
                 if time_wait { self.time_wait_slots += 1; } else { self.time_wait_slots -= 1; }
+            }
+            let syn_received = state == State::SynReceived;
+            if slot.syn_received != syn_received {
+                slot.syn_received = syn_received;
+                if syn_received {
+                    self.syn_received_slots += 1;
+                } else {
+                    self.syn_received_slots -= 1;
+                }
             }
             self.loss_counters.add(core::mem::take(&mut slot.connection.cold.loss_events));
             self.ledger_split_refusals += slot.connection.take_split_refusals();
@@ -5834,7 +5891,7 @@ impl Endpoint {
         &mut self,
         now: Instant,
         index: usize,
-        arrival_link: Option<ntcp_path::LinkId>,
+        arrival_link: Option<&ntcp_path::LinkId>,
         traffic_class: u8,
         bytes: &[u8],
         metadata: &crate::RxPacketMetadata,
@@ -5848,7 +5905,7 @@ impl Endpoint {
             let at = bytes.as_ptr() as usize;
             self.ingress_bytes = backing.is_some().then_some(at..at + bytes.len());
         }
-        let result = self.input_predicted(now, index, arrival_link, traffic_class, bytes, metadata, backing);
+        let result = self.input_predicted(now, index, traffic_class, bytes, metadata, backing, arrival_link);
         #[cfg(debug_assertions)]
         {
             self.ingress_bytes = None;
@@ -6150,7 +6207,7 @@ impl Endpoint {
                                 let ts_first_last = ts0.zip(prev_ts).map(|((first, _), last)| (first, last));
                                 let tc = segments[i + run_segs - 1].traffic_class;
                                 if self.input_gro_run(
-                                    now, index, arrival_link, tc, &seg0, seg_size, &payloads[..run_segs],
+                                    now, index, arrival_link.as_ref(), tc, &seg0, seg_size, &payloads[..run_segs],
                                     total_bytes, ts_first_last, last_push, &mut segments[i..i + run_segs],
                                 )? {
                                     summary.processed += run_segs;
@@ -6177,7 +6234,7 @@ impl Endpoint {
         &mut self,
         now: Instant,
         index: usize,
-        arrival_link: Option<ntcp_path::LinkId>,
+        arrival_link: Option<&ntcp_path::LinkId>,
         traffic_class: u8,
         first_segment: &wire::Segment<'_>,
         seg_size: usize,
@@ -6256,7 +6313,7 @@ impl Endpoint {
             if slot.connection.accepted_metadata {
                 slot.received_traffic_class = Some(traffic_class);
                 if let Some(link) = arrival_link {
-                    slot.received_link = Some(link);
+                    slot.received_link = Some(*link);
                 }
                 if slot.received_ipv4_options.as_ref().is_none_or(|o| !o.is_empty()) {
                     Self::save_ipv4_options(slot, Ipv4Options::default(), None);
@@ -6319,7 +6376,7 @@ impl Endpoint {
         if zone.is_none()
             && let Some(index) = self.predicted_plain_input(ip, Some(&options), bytes)
         {
-            return self.input_predicted(now, index, None, traffic_class, bytes, &metadata, None);
+            return self.input_predicted(now, index, traffic_class, bytes, &metadata, None, None);
         }
         let Some((route, segment)) = self.ingress_admission(ip, zone, options, bytes, metadata)? else {
             return Ok(InputDisposition::Dropped);
@@ -6359,7 +6416,7 @@ impl Endpoint {
         &mut self,
         now: Instant,
         index: usize,
-        arrival_link: Option<ntcp_path::LinkId>,
+        arrival_link: Option<&ntcp_path::LinkId>,
         traffic_class: u8,
         received_options: Option<(&Ipv4Options, Option<&SourceRoute>)>,
         segment: &wire::Segment<'_>,
@@ -6394,7 +6451,7 @@ impl Endpoint {
         &mut self,
         now: Instant,
         index: usize,
-        arrival_link: Option<ntcp_path::LinkId>,
+        arrival_link: Option<&ntcp_path::LinkId>,
         traffic_class: u8,
         received_options: Option<(&Ipv4Options, Option<&SourceRoute>)>,
         segment: &wire::Segment<'_>,
@@ -6440,7 +6497,7 @@ impl Endpoint {
             && let Some(disposition) = self.reopen_time_wait(
                 Target::Connection(index),
                 slot.connection.scoped_tuple(),
-                arrival_link,
+                arrival_link.copied(),
                 traffic_class,
                 received_options.map_or_else(Ipv4Options::default, |(options, _)| *options),
                 segment,
@@ -6466,12 +6523,12 @@ impl Endpoint {
             let frame_size = backing.as_ref().map_or(segment.payload.len(), RxFrame::truesize);
             let frame_charge = frame_size as u64
                 + crate::rx_queue::RX_ENTRY_TRUESIZE as u64
-                + slot.connection.receive_max_insert_overhead() as u64;
+                + slot.connection.receive_charged_overhead_bound() as u64;
             let own_low = || self.config.buffer_memory().low;
             let (room, low) = if !pressure && frame_charge <= self.budget.local_low_room(own_low) as u64 {
                 (usize::MAX, true)
             } else {
-                Self::receive_budget(&self.budget, &self.config, &slot.connection, pressure, frame_size)
+                Self::receive_budget_slow(&self.budget, &self.config, &slot.connection, pressure, frame_size)
             };
             slot.connection.receive_room = room;
             slot.connection.receive_memory_low = low;
@@ -6503,45 +6560,65 @@ impl Endpoint {
                 .map(|()| false)
         };
         let dropped = slot.connection.dropped.take();
-        let events = if slot.connection.has_receive_events {
-            slot.connection.has_receive_events = false;
-            let counters = &mut slot.connection.cold.receive_events;
-            debug_assert!(counters.prune_called != 0 || *counters == Default::default());
-            (counters.prune_called != 0).then(|| core::mem::take(counters))
-        } else {
-            debug_assert_eq!(slot.connection.cold.receive_events, Default::default());
-            None
+        let admitted = match admitted {
+            Ok(admitted) => admitted,
+            Err(error) => {
+                if slot.connection.has_receive_events {
+                    slot.connection.has_receive_events = false;
+                    let _ = core::mem::take(&mut slot.connection.cold.receive_events);
+                }
+                return Err(error.into());
+            }
         };
-        let admitted = admitted?;
         debug_assert!(!PREDICTED || !admitted);
         if !PREDICTED && admitted {
             slot.fast_open_owner = authority;
         }
-        if slot.connection.accepted_metadata && dropped != Some(DropReason::ProtoMem) {
-            slot.received_traffic_class = Some(traffic_class);
-            if let Some(link) = arrival_link {
-                slot.received_link = Some(link);
-            }
-            if let Some((options, route)) = received_options {
-                Self::save_ipv4_options(slot, *options, route.copied());
-            } else if slot.received_ipv4_options.as_ref().is_none_or(|o| !o.is_empty()) {
-                Self::save_ipv4_options(slot, Ipv4Options::default(), None);
-            }
-        }
-        slot.connection.hold_establishment = false;
-        let charge = slot.connection.settle_receive_charge();
         let mut held = false;
-        if let Some(reason) = dropped {
-            let tuple = slot.connection.scoped_tuple();
-            held = reason == DropReason::TcpListenOverflow;
-            if held {
-                self.count_listen_drop(true);
+        let has_events;
+        let charge = match dropped {
+            None => {
+                if slot.connection.accepted_metadata {
+                    slot.received_traffic_class = Some(traffic_class);
+                    if let Some(link) = arrival_link {
+                        slot.received_link = Some(*link);
+                    }
+                    if let Some((options, route)) = received_options {
+                        Self::save_ipv4_options(slot, *options, route.copied());
+                    } else if slot.received_ipv4_options.as_ref().is_none_or(|o| !o.is_empty()) {
+                        Self::save_ipv4_options(slot, Ipv4Options::default(), None);
+                    }
+                }
+                slot.connection.hold_establishment = false;
+                has_events = slot.connection.has_receive_events;
+                slot.connection.settle_receive_charge()
             }
-            self.drop_segment(reason, tuple, segment);
-        }
-        if let Some(events) = events {
-            let tuple = self.slots[index].as_ref().unwrap().connection.scoped_tuple();
-            self.receive_memory_events(events, tuple);
+            Some(reason) => {
+                if slot.connection.accepted_metadata && reason != DropReason::ProtoMem {
+                    slot.received_traffic_class = Some(traffic_class);
+                    if let Some(link) = arrival_link {
+                        slot.received_link = Some(*link);
+                    }
+                    if let Some((options, route)) = received_options {
+                        Self::save_ipv4_options(slot, *options, route.copied());
+                    } else if slot.received_ipv4_options.as_ref().is_none_or(|o| !o.is_empty()) {
+                        Self::save_ipv4_options(slot, Ipv4Options::default(), None);
+                    }
+                }
+                slot.connection.hold_establishment = false;
+                has_events = slot.connection.has_receive_events;
+                let charge = slot.connection.settle_receive_charge();
+                held = self.record_dropped_segment_slow(index, reason, segment);
+                charge
+            }
+        };
+        if has_events {
+            self.drain_receive_memory_events_slow(index);
+        } else {
+            debug_assert_eq!(
+                self.slots[index].as_ref().unwrap().connection.cold.receive_events,
+                Default::default()
+            );
         }
         if let Some((old, new)) = charge {
             self.recharge(old, new);
@@ -6549,6 +6626,37 @@ impl Endpoint {
         self.maybe_shrink_and_settle_tx_pool();
         self.refresh_in_turn(index, finish);
         Ok(if held { InputDisposition::Dropped } else { InputDisposition::Processed })
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn record_dropped_segment_slow(
+        &mut self,
+        index: usize,
+        reason: DropReason,
+        segment: &wire::Segment<'_>,
+    ) -> bool {
+        let tuple = self.slots[index].as_ref().unwrap().connection.scoped_tuple();
+        let held = reason == DropReason::TcpListenOverflow;
+        if held {
+            self.count_listen_drop(true);
+        }
+        self.drop_segment(reason, tuple, segment);
+        held
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn drain_receive_memory_events_slow(&mut self, index: usize) {
+        let slot = self.slots[index].as_mut().unwrap();
+        slot.connection.has_receive_events = false;
+        let counters = &mut slot.connection.cold.receive_events;
+        debug_assert!(counters.prune_called != 0 || *counters == Default::default());
+        if counters.prune_called != 0 {
+            let events = core::mem::take(counters);
+            let tuple = slot.connection.scoped_tuple();
+            self.receive_memory_events(events, tuple);
+        }
     }
 
     pub(crate) fn unmap_listener_closed_for_syn(
@@ -6616,7 +6724,7 @@ impl Endpoint {
             return self.input_connection::<false>(
                 now,
                 index,
-                arrival_link,
+                arrival_link.as_ref(),
                 traffic_class,
                 Some((&options, route.as_ref())),
                 segment,
@@ -6980,7 +7088,7 @@ impl Endpoint {
                 self.input_connection::<false>(
                     self.now,
                     id.slot,
-                    arrival_link,
+                    arrival_link.as_ref(),
                     traffic_class,
                     Some((&options, route.as_ref())),
                     ack,
@@ -7081,11 +7189,11 @@ impl Endpoint {
         &mut self,
         now: Instant,
         index: usize,
-        arrival_link: Option<ntcp_path::LinkId>,
         traffic_class: u8,
         bytes: &[u8],
         metadata: &crate::RxPacketMetadata,
         backing: Option<&mut Option<RxFrame>>,
+        arrival_link: Option<&ntcp_path::LinkId>,
     ) -> Result<InputDisposition, EndpointError> {
         let ancillary = (metadata.tcp_segment_size.is_some()
             || metadata.timestamps.software.is_some()
@@ -7557,6 +7665,27 @@ impl Endpoint {
 
     fn send_growth_room(&self, connection: &Connection, charge: usize) -> usize {
         Self::send_growth_budget(&self.config, &self.budget, connection, charge)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn receive_budget_slow(
+        budget: &crate::memory::Budget,
+        config: &EndpointConfig,
+        connection: &Connection,
+        pressure: bool,
+        frame_size: usize,
+    ) -> (usize, bool) {
+        if !pressure {
+            let exact_charge = frame_size as u64
+                + crate::rx_queue::RX_ENTRY_TRUESIZE as u64
+                + connection.receive_max_insert_overhead() as u64;
+            let own_low = || config.buffer_memory().low;
+            if exact_charge <= budget.local_low_room(own_low) as u64 {
+                return (usize::MAX, true);
+            }
+        }
+        Self::receive_budget(budget, config, connection, pressure, frame_size)
     }
 
     fn receive_budget(

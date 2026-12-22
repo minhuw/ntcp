@@ -130,12 +130,26 @@ pub enum AccEcnOrder {
 pub struct AccEcnOption {
     order: AccEcnOrder,
     fields: u8,
-    counters: [u32; 3],
+    counters: [[u8; 3]; 3],
 }
 
+const _: () = {
+    assert!(core::mem::size_of::<AccEcnOption>() == 11);
+    assert!(core::mem::size_of::<Option<AccEcnOption>>() == 11);
+};
+
 impl AccEcnOption {
+    const fn encode_u24(value: u32) -> [u8; 3] {
+        let b = value.to_be_bytes();
+        [b[1], b[2], b[3]]
+    }
+
+    const fn decode_u24(bytes: [u8; 3]) -> u32 {
+        u32::from_be_bytes([0, bytes[0], bytes[1], bytes[2]])
+    }
+
     pub const fn empty(order: AccEcnOrder) -> Self {
-        Self { order, fields: 0, counters: [0; 3] }
+        Self { order, fields: 0, counters: [[0; 3]; 3] }
     }
 
     //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.3
@@ -150,15 +164,15 @@ impl AccEcnOption {
         if fields > 3 {
             return None;
         }
-        let (e0, ce, e1) = (ee0b & 0x00ff_ffff, eceb & 0x00ff_ffff, ee1b & 0x00ff_ffff);
+        let (e0, ce, e1) = (Self::encode_u24(ee0b), Self::encode_u24(eceb), Self::encode_u24(ee1b));
         let all = match order {
             AccEcnOrder::Order0 => [e0, ce, e1],
             AccEcnOrder::Order1 => [e1, ce, e0],
         };
         let counters = [
-            if fields >= 1 { all[0] } else { 0 },
-            if fields >= 2 { all[1] } else { 0 },
-            if fields >= 3 { all[2] } else { 0 },
+            if fields >= 1 { all[0] } else { [0; 3] },
+            if fields >= 2 { all[1] } else { [0; 3] },
+            if fields >= 3 { all[2] } else { [0; 3] },
         ];
         Some(Self { order, fields, counters })
     }
@@ -171,9 +185,9 @@ impl AccEcnOption {
             order,
             fields,
             counters: [
-                if fields >= 1 { counters[0] & 0x00ff_ffff } else { 0 },
-                if fields >= 2 { counters[1] & 0x00ff_ffff } else { 0 },
-                if fields >= 3 { counters[2] & 0x00ff_ffff } else { 0 },
+                if fields >= 1 { Self::encode_u24(counters[0]) } else { [0; 3] },
+                if fields >= 2 { Self::encode_u24(counters[1]) } else { [0; 3] },
+                if fields >= 3 { Self::encode_u24(counters[2]) } else { [0; 3] },
             ],
         })
     }
@@ -200,20 +214,20 @@ impl AccEcnOption {
 
     pub const fn ee0b(self) -> Option<u32> {
         match self.order {
-            AccEcnOrder::Order0 if self.fields >= 1 => Some(self.counters[0]),
-            AccEcnOrder::Order1 if self.fields >= 3 => Some(self.counters[2]),
+            AccEcnOrder::Order0 if self.fields >= 1 => Some(Self::decode_u24(self.counters[0])),
+            AccEcnOrder::Order1 if self.fields >= 3 => Some(Self::decode_u24(self.counters[2])),
             _ => None,
         }
     }
 
     pub const fn eceb(self) -> Option<u32> {
-        if self.fields >= 2 { Some(self.counters[1]) } else { None }
+        if self.fields >= 2 { Some(Self::decode_u24(self.counters[1])) } else { None }
     }
 
     pub const fn ee1b(self) -> Option<u32> {
         match self.order {
-            AccEcnOrder::Order0 if self.fields >= 3 => Some(self.counters[2]),
-            AccEcnOrder::Order1 if self.fields >= 1 => Some(self.counters[0]),
+            AccEcnOrder::Order0 if self.fields >= 3 => Some(Self::decode_u24(self.counters[2])),
+            AccEcnOrder::Order1 if self.fields >= 1 => Some(Self::decode_u24(self.counters[0])),
             _ => None,
         }
     }
@@ -222,8 +236,13 @@ impl AccEcnOption {
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct FastOpenCookie {
     bytes: [u8; 16],
-    len: u8,
+    len_plus_one: core::num::NonZeroU8,
 }
+
+const _: () = {
+    assert!(core::mem::size_of::<FastOpenCookie>() == 17);
+    assert!(core::mem::size_of::<Option<FastOpenCookie>>() == 17);
+};
 
 impl FastOpenCookie {
     //= https://www.rfc-editor.org/rfc/rfc7413#section-4.1.1
@@ -238,12 +257,14 @@ impl FastOpenCookie {
         }
         let mut cookie = Self::request();
         cookie.bytes[..bytes.len()].copy_from_slice(bytes);
-        cookie.len = bytes.len() as u8;
+        cookie.len_plus_one = core::num::NonZeroU8::new(bytes.len() as u8 + 1).unwrap();
         Ok(cookie)
     }
 
-    pub const fn request() -> Self { Self { bytes: [0; 16], len: 0 } }
-    pub fn as_bytes(&self) -> &[u8] { &self.bytes[..self.len as usize] }
+    pub const fn request() -> Self {
+        Self { bytes: [0; 16], len_plus_one: core::num::NonZeroU8::MIN }
+    }
+    pub fn as_bytes(&self) -> &[u8] { &self.bytes[..(self.len_plus_one.get() - 1) as usize] }
 }
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -692,8 +713,7 @@ pub(crate) fn write_options(options: &Options, out: &mut [u8; 40]) -> usize {
         out[n + 1] = len as u8;
         let mut at = n + 2;
         for i in 0..usize::from(accecn.fields()) {
-            let b = accecn.counters[i].to_be_bytes();
-            out[at..at + 3].copy_from_slice(&b[1..4]);
+            out[at..at + 3].copy_from_slice(&accecn.counters[i]);
             at += 3;
         }
         n += len;
@@ -724,6 +744,14 @@ fn parse_segment_into<'a>(bytes: &'a [u8], pseudo: Option<u64>, parsed: &mut Res
     *parsed = parse_header(bytes, pseudo);
     if let Ok(seg) = parsed {
         if read_fast_options(seg.raw_options, &mut seg.options) { return; }
+        parse_slow_options_into(parsed);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn parse_slow_options_into(parsed: &mut Result<Segment<'_>, WireError>) {
+    if let Ok(seg) = parsed {
         //= https://www.rfc-editor.org/rfc/rfc9293#section-3.1
         //# A TCP implementation MUST be able to receive a TCP Option in any segment (MUST-5).
         if let Err(err) = walk_options_into(seg.raw_options, false, &mut seg.options) {
@@ -754,7 +782,7 @@ fn parse_segment_into<'a>(bytes: &'a [u8], pseudo: Option<u64>, parsed: &mut Res
 //# Options:  [TCP Option]; size(Options) == (DOffset-5)*32; present only
 //# when DOffset > 5.  Note that this size expression also includes any
 //# padding trailing the actual options present.
-#[inline]
+#[inline(always)]
 fn parse_header(bytes: &[u8], pseudo: Option<u64>) -> Result<Segment<'_>, WireError> {
     if bytes.len() < 20 { return Err(WireError::Truncated); }
     //= https://www.rfc-editor.org/rfc/rfc9293#section-3.1
@@ -1033,8 +1061,9 @@ fn encode_segment_inner<P: SegmentPayload>(
     let sum = if partial {
         pseudo_header.sum(total as u32) as u16
     } else if let Some(options) = option_sum {
+        let data_off_ae = (((header_len / 4) as u8) << 4) | u8::from(header.ae);
         let fixed = pseudo_header.sum
-            + u32::from(u16::from_be_bytes([out[12], header.flags]))
+            + u32::from(u16::from_be_bytes([data_off_ae, header.flags]))
             + u32::from(header.window)
             + u32::from(header.urgent_pointer);
         let wide = u64::from(fixed) + u64::from(ports) + total as u64 + options

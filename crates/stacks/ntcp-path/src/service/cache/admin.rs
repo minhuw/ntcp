@@ -135,6 +135,7 @@ impl PathService {
             snapshot.learned_mtu = Some(e);
             snapshot.retry_not_before = snapshot.retry_not_before.max(not_before);
         }
+        snapshot.refresh_non_probe_packet_limit();
         if let Some(base_rev) = revision && (restricted.is_some() || snapshot != cached.snapshot) {
             let rev = base_rev.checked_add(1)?;
             if restricted.is_some() { snapshot.negative_revision = rev; }

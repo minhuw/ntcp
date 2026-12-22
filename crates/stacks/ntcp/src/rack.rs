@@ -545,16 +545,20 @@ impl Single {
 }
 
 pub(crate) enum InOrderAck {
-    Single(Single),
+    Single,
     SinglePartial { trim_segs: u16 },
     Prefix(usize),
     PrefixTrim { count: usize, trim_segs: u16 },
 }
 
+const _: () = {
+    assert!(core::mem::size_of::<InOrderAck>() <= 16);
+};
+
 impl InOrderAck {
     pub(crate) fn count(&self) -> usize {
         match self {
-            Self::Single(_) | Self::SinglePartial { .. } => 1,
+            Self::Single | Self::SinglePartial { .. } => 1,
             Self::Prefix(count) => *count,
             Self::PrefixTrim { count, .. } => *count + 1,
         }
@@ -2483,7 +2487,7 @@ impl Rack {
     // A drained flight has no remaining loss candidates. For a partial
     // ACK the unretired packets must all be intact originals transmitted
     // at or after everything that can advance RACK's delivery frontier.
-    #[inline]
+    #[inline(always)]
     pub(crate) fn in_order_ack(
         &self,
         low: Seq,
@@ -2496,8 +2500,8 @@ impl Rack {
             if !advancing {
                 return (ack == low && self.empty_valid()).then_some(InOrderAck::Prefix(0));
             }
-            if let Some(s) = self.single() {
-                return (!s.end.after(ack)).then_some(InOrderAck::Single(s));
+            if matches!(self.departure.kind, DepartureKind::Single { .. }) {
+                return (!self.departure.end.after(ack)).then_some(InOrderAck::Single);
             }
             return self
                 .ledger_covered_by(ack)
@@ -2582,20 +2586,24 @@ impl Rack {
         now: u64, echo: Option<u32>, timestamps: Option<TimestampGranularity>, mss: u32, dsack: bool,
     ) -> u32 {
         debug_assert!(admitted.count() <= self.physical_len());
-        if let InOrderAck::Single(ref s) = admitted && self.fack_at_or_below(s.start, s.end) {
-            debug_assert!(!s.end.after(ack));
+        if matches!(admitted, InOrderAck::Single)
+            && let DepartureKind::Single { gso_segs, .. } = self.departure.kind
+            && self.fack_at_or_below(self.departure.start, self.departure.end)
+        {
+            let (start, end, sent) = (self.departure.start, self.departure.end, self.departure.selected);
+            debug_assert!(!end.after(ack));
             self.begin_in_order_ack(scoreboard);
             self.departure.kind = DepartureKind::Original;
-            self.fack = Some(s.end);
+            self.fack = Some(end);
             if self.delivered_segments_valid {
-                self.delivered_segments = self.delivered_segments.saturating_add(u64::from(s.gso_segs));
+                self.delivered_segments = self.delivered_segments.saturating_add(u64::from(gso_segs));
             }
-            if s.sent >= self.sample_floor {
-                self.record_delivery(s.sent, s.end, now.saturating_sub(s.sent), now, false);
+            if sent >= self.sample_floor {
+                self.record_delivery(sent, end, now.saturating_sub(sent), now, false);
             }
             self.finish_dsack_round(ack, high, dsack);
             self.verify();
-            return s.end.distance_from(s.start);
+            return end.distance_from(start);
         }
         self.acknowledge_in_order_other(admitted, ack, high, scoreboard, now, echo, timestamps, mss, dsack)
     }
@@ -2730,6 +2738,7 @@ impl Rack {
     //# Among all the segments that have been either selectively or
     //# cumulatively acknowledged, the term "RACK.segment" denotes the
     //# segment that was sent most recently (including retransmissions).
+    #[inline(always)]
     fn record_delivery(&mut self, sent: u64, end: Seq, rtt: u64, now: u64, retransmitted: bool) {
         self.rtt = rtt;
         if self.latest.is_none_or(|old| sent_after((sent, end), old)) { self.latest = Some((sent, end)); }

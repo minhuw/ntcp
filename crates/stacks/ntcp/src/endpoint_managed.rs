@@ -575,7 +575,7 @@ impl Endpoint {
         }
         if let Some(index) = self.predicted_plain_input(ip, Some(&options), bytes) {
             return self
-                .input_predicted(now, index, Some(arrival), traffic_class, bytes, &metadata, None)
+                .input_predicted(now, index, traffic_class, bytes, &metadata, None, Some(&arrival))
                 .map_err(ManagedError::Endpoint);
         }
         self.input_with_factory(
@@ -797,7 +797,7 @@ impl Endpoint {
         )
     }
 
-    #[inline]
+    #[inline(always)]
     #[allow(clippy::too_many_arguments)]
     pub fn input_plain_ipv4_tcp_backed<P: PathProvider>(
         &mut self,
@@ -856,11 +856,11 @@ impl Endpoint {
             let result = self.input_predicted(
                 now,
                 index,
-                Some(arrival),
                 traffic_class,
                 bytes,
                 &metadata,
                 held.then_some(backing),
+                Some(&arrival),
             );
             #[cfg(debug_assertions)]
             {
@@ -966,7 +966,7 @@ impl Endpoint {
                     .input_predicted_backed(
                         now,
                         index,
-                        Some(arrival),
+                        Some(&arrival),
                         traffic_class,
                         bytes,
                         &metadata,
@@ -1001,7 +1001,7 @@ impl Endpoint {
                     .input_predicted_backed(
                         now,
                         index,
-                        Some(arrival),
+                        Some(&arrival),
                         seg.traffic_class,
                         seg.tcp,
                         &seg.metadata,

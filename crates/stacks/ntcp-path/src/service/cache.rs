@@ -38,6 +38,7 @@ pub struct PathSnapshot {
     learned_mtu: Option<u32>, negative_revision: u64, retry_not_before: u64,
     ipv4_plateaus: crate::plateaus::SnapshotPlateaus, restriction: Option<u32>,
     admin_estimate: Option<u32>, discovery_disabled: bool, discovery_revision: u64, ip_header_len: u32,
+    non_probe_packet_limit: u32,
 }
 
 impl PathSnapshot {
@@ -63,6 +64,8 @@ impl PathSnapshot {
     pub const fn discovery_disabled(&self) -> bool { self.discovery_disabled }
     pub const fn discovery_revision(&self) -> u64 { self.discovery_revision }
     pub const fn ip_header_len(&self) -> u32 { self.ip_header_len }
+    #[inline(always)]
+    pub const fn non_probe_packet_limit(&self) -> u32 { self.non_probe_packet_limit }
     //= https://www.rfc-editor.org/rfc/rfc8201#section-5.6
     //= reason=The owner's discovery-disable flag on a path, or on the route it resolves through, set through Host::administration and by the ntcp-pathctl utility (8201-080), caps that path's IPv6 packet budget at the IPv6 minimum link MTU of 1280 octets (PathSnapshot::ip_packet_budget), counting every IP header and any Fragment header; the uncapped network estimate is still the one compared with administrative values, and an administrative value above 1280 stays cached. Every packet the Host sends on the path obeys it: Host::admin_apply applies the budget to existing TCP connections in the same transaction (reservation-safe budget application keeps submitted prefixes) and future connections are created under it, the submission barrier refuses a larger packet, each physical software-GSO segment is cut to it, UDP Refuse admits only datagrams that fit whole, Fragment mode and Echo replies cut packets to at most 1280 octets, and Host::udp_send's payload limit follows the same budget. Connections created with PMTUD disabled enforce the same ceiling on their own (8201-004); the path flag is the separate administrative control. Tests: ntcp-host src/tests/admin.rs (existing and future TCP output and retransmissions, SYN, SYN-ACK, FIN and RST control segments and stateless resets, and every physical GSO segment of an aggregate held across the disable and of new aggregates, at most 1280 octets), emitter.rs discovery_disable_caps_ipv6_flows_at_1280_and_refuses_probes and ingress.rs echo_replies_on_a_discovery_disabled_ipv6_route_are_at_most_1280; the integration/rfc_host admin and native-admin cases capture every IPv6 packet of tun_echo and the native runtime (existing and new TCP connections, control segments and UDP source fragments) at most 1280 octets after ntcp-pathctl disables discovery on a path or route, with stream and datagram hashes intact, while a neighbor destination keeps 1500-octet packets.
     //# The former can be accomplished by associating a flag with the path; when a packet is sent on a path with this flag set, the IP layer does not send packets larger than the IPv6 minimum link MTU.
@@ -112,6 +115,10 @@ impl PathSnapshot {
         let headers = ip_header.checked_add(transport_header).ok_or(Error::InvalidArgument)?;
         let payload = self.ip_packet_budget()?.checked_sub(headers).ok_or(Error::InvalidArgument)?;
         Ok(payload.min(transport_ceiling.unwrap_or(u32::MAX)))
+    }
+
+    pub(super) fn refresh_non_probe_packet_limit(&mut self) {
+        self.non_probe_packet_limit = self.ip_packet_budget().map_or(0, |budget| budget.min(self.first_hop_mtu));
     }
 }
 
@@ -169,6 +176,7 @@ impl PathService {
                     path.snapshot.status = PathStatus::Invalidated(reason);
                 }
             }
+            path.snapshot.refresh_non_probe_packet_limit();
             if path.snapshot != old {
                 path.snapshot.stamp.version = revision;
                 self.paths.slots[index].value = Some(path);
@@ -227,6 +235,7 @@ impl PathService {
             ip_header_len: match self.route_segments(resolved.key.route()).map_or(0, <[_]>::len) {
                 0 if resolved.key.destination.is_ipv4() => 20, 0 => 40, n => 40 + 8 + 16 * (n as u32 + 1),
             },
+            non_probe_packet_limit: 0,
         };
         let unlearned_mtu = snapshot.pmtu_estimate().unwrap();
         snapshot.restriction = lower(route.restriction, route.policy.estimate).filter(|&e| e < unlearned_mtu);
@@ -253,6 +262,7 @@ impl PathService {
             }
             None => (None, PathAdmin::default()),
         };
+        snapshot.refresh_non_probe_packet_limit();
         (snapshot, unlearned_mtu, retained, carried_slot, admin)
     }
 
@@ -463,6 +473,7 @@ impl PathService {
         if decreased {
             cached.snapshot.learned_mtu = Some(candidate);
             cached.snapshot.negative_revision = revision;
+            cached.snapshot.refresh_non_probe_packet_limit();
         }
         cached.snapshot.retry_not_before = cached.snapshot.retry_not_before.max(retry_not_before);
         cached.snapshot.stamp.version = revision;
@@ -494,6 +505,7 @@ impl PathService {
         let revision = self.next_revision()?;
         cached.snapshot.restriction = None;
         cached.snapshot.learned_mtu = Some(ip_len);
+        cached.snapshot.refresh_non_probe_packet_limit();
         cached.application_mtu = (evidence == DeliveryEvidence::OwnerTrustedApplication).then_some(ip_len);
         cached.snapshot.stamp.version = revision;
         self.paths.slots[path.0.slot].value = Some(cached);

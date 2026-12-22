@@ -59,6 +59,10 @@ const OFO_PAIR: usize = size_of::<u64>() + size_of::<OfoSeg>();
 const RUN_PAIR: usize = 2 * size_of::<u64>();
 const ANCHOR_PAIR: usize = size_of::<u64>();
 
+const _: () = {
+    assert!(4 * size_of::<RxFrame>() + node_bytes(ANCHOR_PAIR) <= RxQueue::OFO_ROOT_OVERHEAD);
+};
+
 pub(crate) const RX_ENTRY_TRUESIZE: usize =
     (size_of::<RxFrame>() + node_bytes(OFO_PAIR).div_ceil(5)).next_multiple_of(64);
 pub(crate) const DEQUE_RESERVE: usize = 4096;
@@ -142,6 +146,9 @@ impl core::fmt::Debug for RxQueue {
 }
 
 impl RxQueue {
+    pub(crate) const OFO_ROOT_OVERHEAD: usize =
+        node_bytes(OFO_PAIR) + node_bytes(RUN_PAIR) + node_bytes(ANCHOR_PAIR);
+
     pub(crate) fn new(start: Seq) -> Self {
         Self {
             inorder: FrameQueue::default(), ofo: BTreeMap::new(), runs: BTreeMap::new(),
@@ -216,11 +223,38 @@ impl RxQueue {
         inorder + map_bytes(self.ofo.len(), OFO_PAIR) + map_bytes(self.runs.len(), RUN_PAIR) + map_bytes(self.anchors.len(), ANCHOR_PAIR)
     }
 
+    #[inline(always)]
+    pub(crate) fn is_rooted(&self) -> bool { self.rooted }
+
+    #[inline(always)]
+    pub(crate) fn inorder_cap(&self) -> usize { self.inorder.rest.capacity() }
+
+    #[inline(always)]
+    pub(crate) fn inorder_has_spare(&self, extra_frames: usize) -> bool {
+        self.inorder.rest.len() + extra_frames <= self.inorder.rest.capacity()
+    }
+
     /// Additional container overhead (`storage()` increase excluding frame bytes)
     /// that pushing `extra_frames` in-order frames (plus any OOO frames they may
     /// promote, and an anchor entry when OOO holes exist) can incur.
     #[inline]
     pub(crate) fn inorder_insert_overhead_bytes(&self, extra_frames: usize) -> usize {
+        if !self.rooted {
+            debug_assert!(self.ofo.is_empty() && self.runs.is_empty() && self.anchors.is_empty());
+            let cap = self.inorder.rest.capacity();
+            if self.inorder.rest.len() + extra_frames <= cap {
+                return 0;
+            }
+            if cap == 0 && extra_frames <= 4 {
+                return 4 * size_of::<RxFrame>();
+            }
+        }
+        self.inorder_insert_overhead_slow(extra_frames)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn inorder_insert_overhead_slow(&self, extra_frames: usize) -> usize {
         let len = self.inorder.rest.len();
         let cap = self.inorder.rest.capacity();
         let needed = len + extra_frames + self.ofo.len();
@@ -246,6 +280,16 @@ impl RxQueue {
     /// BTreeMap node split steps.
     #[inline]
     pub(crate) fn ofo_insert_overhead_bytes(&self) -> usize {
+        if !self.rooted {
+            debug_assert!(self.ofo.is_empty() && self.runs.is_empty() && self.anchors.is_empty());
+            return Self::OFO_ROOT_OVERHEAD;
+        }
+        self.ofo_insert_overhead_slow()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn ofo_insert_overhead_slow(&self) -> usize {
         let step = |len: usize, pair: usize| map_bytes(len + 1, pair) - map_bytes(len, pair);
         step(self.ofo.len(), OFO_PAIR)
             + step(self.runs.len(), RUN_PAIR)
@@ -548,7 +592,9 @@ impl RxQueue {
     pub(crate) fn commit_report(&mut self) -> bool {
         if !self.rooted {
             debug_assert!(self.anchors.is_empty());
-            self.report_debt = self.report_debt.saturating_sub(1);
+            if self.report_debt != 0 {
+                self.report_debt -= 1;
+            }
             return false;
         }
         self.commit_anchored_report()

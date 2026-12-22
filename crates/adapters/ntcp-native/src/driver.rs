@@ -457,11 +457,11 @@ struct OwnerChain {
 /// storage: rotating a blocked multi-packet owner to the back moves one owner
 /// ID in O(1) without scanning or disturbing per-owner packet order.
 pub(crate) struct RetainedQueue {
+    total: usize,
     nodes: Vec<Option<RetainedNode>>,
     free: Vec<u32>,
     order: VecDeque<ntcp::ConnectionId>,
     chains: HashMap<ntcp::ConnectionId, OwnerChain>,
-    total: usize,
 }
 
 impl RetainedQueue {
@@ -484,7 +484,7 @@ impl RetainedQueue {
         Ok(Self { nodes, free, order, chains, total: 0 })
     }
 
-    #[inline]
+    #[inline(always)]
     pub(crate) fn is_empty(&self) -> bool {
         self.total == 0
     }
@@ -1442,7 +1442,7 @@ impl<P: PacketIo> Network<P> {
     ) -> Result<()> {
         begin_member(&mut self.host, &mut self.member_probe);
         self.maintain_connections()?;
-        self.sync_listener_cookie_state();
+        debug_assert!(self.inlet.is_none() || !self.endpoint.has_listener_cookie_updates());
         if FAST_PATH {
             self.drive_promote_due_fast_path_delacks(now);
         }
@@ -1450,9 +1450,9 @@ impl<P: PacketIo> Network<P> {
         if let Some(error) = self.host.service_changes(&mut self.endpoint, now)?.first_error {
             return Err(error.into());
         }
-        if !self.retained.is_empty()
+        if (budget.receive != 0 && !self.receive_free.is_empty())
+            || !self.retained.is_empty()
             || self.inlet.as_ref().is_some_and(|i| i.pending())
-            || (budget.receive != 0 && !self.receive_free.is_empty())
         {
             let mut rx = std::mem::take(&mut self.rx);
             let received = self.drive_receive::<FAST_PATH, ETHERNET>(
@@ -3380,8 +3380,8 @@ impl<P: PacketIo> Network<P> {
         self.dispatch(datagram, metadata, held)
     }
     #[inline(always)]
-    fn sync_listener_cookie_state(&mut self) {
-        if self.flows.is_none() || !self.endpoint.has_listener_cookie_updates() {
+    pub(super) fn sync_listener_cookie_state(&mut self) {
+        if self.inlet.is_none() || !self.endpoint.has_listener_cookie_updates() {
             return;
         }
         self.sync_listener_cookie_state_cold();
@@ -4227,19 +4227,36 @@ impl<P: PacketIo> Network<P> {
         }
     }
 
+    #[inline(never)]
     fn deliver_ip_frame(
         &mut self,
         frame: &[u8],
         packet: &ReceivedPacket,
         arrival: &mut Option<RxFrame>,
     ) {
+        if self.inlet.is_some() {
+            self.deliver_ip_frame_multi_owner(frame, packet, arrival);
+            return;
+        }
+        if let Err(error) = self.input(frame, packet, false, arrival) {
+            self.input_failed(&error, frame);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn deliver_ip_frame_multi_owner(
+        &mut self,
+        frame: &[u8],
+        packet: &ReceivedPacket,
+        arrival: &mut Option<RxFrame>,
+    ) {
+        debug_assert!(self.inlet.is_some() && self.flows.is_some());
         let mut fragment = false;
         let mut syn = None;
         let mut ack = None;
         let mut rst = None;
-        if self.inlet.is_some()
-            && let Some(flows) = &self.flows
-        {
+        if let Some(flows) = &self.flows {
             let key = flows::key(frame);
             fragment = matches!(key, flows::Key::Fragment { .. });
             let link = self.ingress.link();
@@ -4340,13 +4357,18 @@ impl<P: PacketIo> Network<P> {
             )
         {
             Ok(())
-        } else {
+        } else if self.config.tcp.syn_cookies != ntcp::SynCookies::Off
+            && !self.live_listeners.is_empty()
+            && self.flows.as_ref().is_some_and(|f| f.redirects())
+        {
             let cookies_before = self.endpoint.cookie_opens();
             let res = self.input(frame, packet, fragment, arrival);
             if self.endpoint.cookie_opens() != cookies_before {
                 self.on_cookie_open_cold(frame, res.is_err(), false);
             }
             res
+        } else {
+            self.input(frame, packet, fragment, arrival)
         };
         if let Err(error) = result {
             self.input_failed(&error, frame);
@@ -5477,6 +5499,7 @@ impl<P: PacketIo> Network<P> {
         if !self.time_wait_flows.due.is_empty() {
             self.maintain_time_wait_flows();
         }
+        self.sync_listener_cookie_state();
         Ok(())
     }
 

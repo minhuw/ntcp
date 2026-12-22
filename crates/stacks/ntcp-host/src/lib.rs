@@ -2230,6 +2230,7 @@ impl Host {
             return None;
         }
         let len = encoded + header.tcp_len();
+        debug_assert!(len > 0);
         let destination = resolve.then(|| prefix.first_chunk_mut::<6>()).flatten();
         let (hop_limit, ecn) = (header.hop_limit(), header.ecn());
         let (index, needs_confirmation) = self.connected_frame::<true>(
@@ -2239,10 +2240,7 @@ impl Host {
             destination,
             now,
             |route| header.matches_route(route),
-            |s| {
-                s.ip_packet_budget().is_ok_and(|b| len <= b.min(s.first_hop_mtu()) as usize)
-                    && (!ipv4 || !s.clears_dont_fragment())
-            },
+            |s| len <= s.non_probe_packet_limit() as usize && (!ipv4 || !s.clears_dont_fragment()),
         )?;
         if let Some(rec) = self.bindings[index].as_mut() {
             rec.hop_limit = hop_limit;
@@ -2293,6 +2291,7 @@ impl Host {
             return None;
         }
         let seg_len = ip_header_len.checked_add(descriptor.tcp_header_len)?.checked_add(descriptor.segment_payload_len)?;
+        debug_assert!(seg_len > 0);
         let seg_u32 = u32::try_from(seg_len).ok()?;
         let destination = resolve.then(|| prefix.first_chunk_mut::<6>()).flatten();
         let (index, needs_confirmation) = self.connected_frame::<true>(
@@ -2302,10 +2301,7 @@ impl Host {
             destination,
             now,
             matches_route,
-            |s| {
-                s.ip_packet_budget().is_ok_and(|b| seg_len <= b.min(s.first_hop_mtu()) as usize)
-                    && (!ipv4 || !s.clears_dont_fragment())
-            },
+            |s| seg_len <= s.non_probe_packet_limit() as usize && (!ipv4 || !s.clears_dont_fragment()),
         )?;
         if let Some(rec) = self.bindings[index].as_mut() {
             rec.hop_limit = descriptor.header.hop_limit;
@@ -2707,7 +2703,8 @@ impl Host {
             return Err(Error::Obsolete);
         };
         let segment = frame.len().checked_add(shared_payload_len).and_then(|t| t.checked_sub(view.payload_len)).ok_or(Error::Obsolete)? + view.segment_payload_len;
-        if !snapshot.ip_packet_budget().is_ok_and(|b| segment <= b.min(snapshot.first_hop_mtu()) as usize) {
+        let limit = snapshot.non_probe_packet_limit();
+        if limit == 0 || segment > limit as usize {
             return Err(Error::Obsolete);
         }
         if packet.ip.source.is_ipv4() && (snapshot.clears_dont_fragment() || !unfragmentable(frame)) {
@@ -2732,19 +2729,32 @@ fn frame_fits(
     actual: usize,
     probe: Option<ntcp::DiscoveryIntent>,
 ) -> bool {
-    let limit = if let Some(intent) = probe {
-        if snapshot.discovery_disabled()
-            || intent.binding().snapshot.path() != snapshot.path()
-            || intent.binding().snapshot.negative_revision() != snapshot.negative_revision()
-            || intent.binding().snapshot.discovery_revision() != snapshot.discovery_revision()
-        {
-            return false;
-        }
-        snapshot.first_hop_mtu().min(snapshot.administrative_estimate().unwrap_or(u32::MAX))
-    } else {
-        let Ok(budget) = snapshot.ip_packet_budget() else { return false; };
-        budget.min(snapshot.first_hop_mtu())
-    };
+    if let Some(intent) = probe {
+        return frame_fits_probe(snapshot, ipv4, frame, actual, intent);
+    }
+    let limit = snapshot.non_probe_packet_limit();
+    limit != 0
+        && actual <= limit as usize
+        && (!ipv4 || !snapshot.clears_dont_fragment() || frame.get(6).is_some_and(|f| f & 0x40 == 0))
+}
+
+#[cold]
+#[inline(never)]
+fn frame_fits_probe(
+    snapshot: &PathSnapshot,
+    ipv4: bool,
+    frame: &[u8],
+    actual: usize,
+    intent: ntcp::DiscoveryIntent,
+) -> bool {
+    if snapshot.discovery_disabled()
+        || intent.binding().snapshot.path() != snapshot.path()
+        || intent.binding().snapshot.negative_revision() != snapshot.negative_revision()
+        || intent.binding().snapshot.discovery_revision() != snapshot.discovery_revision()
+    {
+        return false;
+    }
+    let limit = snapshot.first_hop_mtu().min(snapshot.administrative_estimate().unwrap_or(u32::MAX));
     actual <= limit as usize
         && (!ipv4 || !snapshot.clears_dont_fragment() || frame.get(6).is_some_and(|f| f & 0x40 == 0))
 }

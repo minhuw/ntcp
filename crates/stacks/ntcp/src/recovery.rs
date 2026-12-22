@@ -1716,7 +1716,8 @@ impl PartialEq for Congestion {
             && self.ecn_prr == other.ecn_prr
             && self.probe_response == other.probe_response
             && self.abe_ecn_pending == other.abe_ecn_pending
-            && self.cubic.as_ref().map(Cubic::w_max) == other.cubic.as_ref().map(Cubic::w_max)
+            && self.cubic.as_ref().map(|c| (c.w_max(), c.limited_end(), c.slow_start_acked()))
+                == other.cubic.as_ref().map(|c| (c.w_max(), c.limited_end(), c.slow_start_acked()))
             && self.hystart.is_some() == other.hystart.is_some()
     }
 }
@@ -1752,7 +1753,7 @@ impl core::hash::Hash for Congestion {
         self.ecn_prr.map(|(a, b)| (a.0, b)).hash(state);
         self.probe_response.hash(state);
         self.abe_ecn_pending.hash(state);
-        self.cubic.as_ref().map(Cubic::w_max).hash(state);
+        self.cubic.as_ref().map(|c| (c.w_max(), c.limited_end().map(|s| s.0), c.slow_start_acked())).hash(state);
         self.hystart.is_some().hash(state);
     }
 }
@@ -2017,30 +2018,52 @@ impl Congestion {
         self.hystart.as_ref().map(HyStart::test_full_state)
     }
 
+    #[inline]
     pub(crate) fn on_data_sent(&mut self, now: u64, flight: u32, end: Seq, cwnd_limited: bool) {
-        let recovery = self.in_recovery() || self.ecn_prr.is_some();
-        if !recovery {
-            self.max_flight_size = self.max_flight_size.max(flight);
-            if (flight >= self.cwnd || cwnd_limited) && self.cwnd != 0 {
-                self.limited_end = Some(end);
+        let recovery = (self.sack_recovery | self.fast_recovery) || self.ecn_prr.is_some();
+        let active = if !recovery {
+            if flight > self.max_flight_size {
+                self.max_flight_size = flight;
             }
+            (flight >= self.cwnd || cwnd_limited) && self.cwnd != 0
+        } else {
+            false
+        };
+        if let Some(cubic) = &mut self.cubic {
+            cubic.sent_active(now, end, active);
+        } else if active {
+            self.limited_end = Some(end);
         }
-        if let Some(cubic) = &mut self.cubic { cubic.sent(now, flight, self.cwnd, end, recovery, cwnd_limited); }
     }
 
+    #[inline]
     pub(crate) fn prepare_ack(&mut self, now: u64, rtt: Option<u64>, ack: Seq, acked: u32, send_window: u32) {
+        if let Some(cubic) = &mut self.cubic {
+            if !cubic.has_limited_end() {
+                cubic.prepare_ack_idle(now);
+                return;
+            }
+            let growth_allowed = send_window >= self.cwnd;
+            self.rwnd_limited = !growth_allowed;
+            cubic.prepare_ack(now, rtt, ack, acked, growth_allowed);
+            return;
+        }
         let growth_allowed = send_window >= self.cwnd;
         self.rwnd_limited = !growth_allowed;
-        let start = ack.wrapping_add(0u32.wrapping_sub(acked));
-        self.ack_growth_bytes = self.shared_growth_prefix(start, acked);
-        if self.limited_end.is_some_and(|end| ack.at_or_after(end)) {
-            self.limited_end = None;
-        }
-        if !growth_allowed {
-            self.limited_end = None;
+        if let Some(end) = self.limited_end {
+            if !growth_allowed {
+                self.limited_end = None;
+                self.ack_growth_bytes = 0;
+            } else {
+                let start = ack.wrapping_add(0u32.wrapping_sub(acked));
+                self.ack_growth_bytes = if end.after(start) { acked.min(end.distance_from(start)) } else { 0 };
+                if ack.at_or_after(end) {
+                    self.limited_end = None;
+                }
+            }
+        } else {
             self.ack_growth_bytes = 0;
         }
-        if let Some(cubic) = &mut self.cubic { cubic.prepare_ack(now, rtt, ack, acked, growth_allowed); }
     }
 
     fn shared_growth_prefix(&self, start: Seq, bytes: u32) -> u32 {
@@ -2489,8 +2512,16 @@ impl Congestion {
         self.reset_duplicate_acks();
         self.timeout_retransmitted = false;
         if self.tlp_reduction_end.is_some_and(|end| ack.after(end)) { self.tlp_reduction_end = None; }
-        let relation = self.recover.and_then(|recover| ack.serial_cmp(recover));
-        if relation == Some(Ordering::Greater) { self.recover = None; }
+        let relation = if DRAINED {
+            if self.recover.is_some_and(|recover| ack.after(recover)) {
+                self.recover = None;
+            }
+            None
+        } else {
+            let relation = self.recover.and_then(|recover| ack.serial_cmp(recover));
+            if relation == Some(Ordering::Greater) { self.recover = None; }
+            relation
+        };
         if !DRAINED && self.sack_recovery {
             if matches!(relation, Some(Ordering::Equal | Ordering::Greater)) {
                 self.exit_recovery(self.cwnd().min(self.recovery_target()).min(self.burst_cap(flight_after_ack)));
@@ -2524,36 +2555,30 @@ impl Congestion {
             self.ecn_end = None;
             self.abe_ecn_pending = None;
         }
-        let cwnd_limited_bytes = self.ack_growth_bytes.min(acked);
         let rwnd_limited = self.rwnd_limited;
-        self.ack_growth_bytes = 0;
         self.rwnd_limited = false;
         if !DRAINED && (ece || self.ecn_prr.is_some()) {
+            self.ack_growth_bytes = 0;
             if let Some(cubic) = &mut self.cubic { cubic.ack_flight(flight_after_ack, self.cwnd); }
             return false;
         }
         let flight_before = flight_after_ack.saturating_add(acked);
-        self.max_flight_size = self.max_flight_size.max(flight_before);
-        let (unbounded_bytes, limited_bytes) = if rwnd_limited {
-            (0, acked)
-        } else if flight_before >= self.cwnd {
-            (acked, 0)
-        } else {
-            (cwnd_limited_bytes, acked - cwnd_limited_bytes)
-        };
+        if flight_before > self.max_flight_size {
+            self.max_flight_size = flight_before;
+        }
         if let Some(cubic) = &mut self.cubic {
-            let rate_limited = rwnd_limited || (flight_before < self.cwnd && cwnd_limited_bytes == 0);
             //= https://www.rfc-editor.org/rfc/rfc9438#section-4.10
             //= reason=Slow start includes equality until explicit CSS exit/congestion/recovery makes CA authoritative; this authority prevents restarting startup at exit equality.
             //# When _cwnd_ is no more than _ssthresh_, CUBIC MUST employ a slow
             //# start algorithm.
             if !self.congestion_avoidance && self.cwnd <= self.ssthresh {
-                let cap = self.max_flight_size.saturating_mul(2).min(MAX_WINDOW);
                 if let (Some(hystart), Some(context)) = (&mut self.hystart, startup_ack) {
                     if DRAINED && !cubic.can_grow() && hystart.finish_single_ack_round(ack, context.rtt) {
-                        cubic.ack_flight(0, self.cwnd);
+                        cubic.clear_active();
                         return false;
                     }
+                    let rate_limited = rwnd_limited || (flight_before < self.cwnd && !cubic.can_grow());
+                    let cap = self.max_flight_size.saturating_mul(2).min(MAX_WINDOW);
                     let (increase, exit) = hystart.ack(ack, context, cubic.slow_start_acked(), self.mss, cubic.timebase());
                     let cwnd_new = self.cwnd.saturating_add(increase).min(MAX_WINDOW);
                     self.cwnd = if rate_limited { self.cwnd.max(cwnd_new.min(cap)) } else { cwnd_new };
@@ -2570,6 +2595,8 @@ impl Congestion {
                         cubic.startup_exit(self.cwnd, self.mss);
                     }
                 } else if cubic.can_grow() {
+                    let rate_limited = rwnd_limited;
+                    let cap = self.max_flight_size.saturating_mul(2).min(MAX_WINDOW);
                     // Apply cwnd-limited growth strictly to the cwnd-limited prefix;
                     // any rate-limited remainder beyond limited_end stays capped by 2*maxFS.
                     let budget = acked.min(self.mss);
@@ -2585,6 +2612,7 @@ impl Congestion {
                     };
                 }
             } else {
+                let rate_limited = rwnd_limited || (flight_before < self.cwnd && !cubic.can_grow());
                 self.hystart = None;
                 let cwnd_new = cubic.grow(self.cwnd, self.mss);
                 let cap = self.max_flight_size.saturating_add(self.mss).min(MAX_WINDOW);
@@ -2593,6 +2621,16 @@ impl Congestion {
             cubic.ack_flight(flight_after_ack, self.cwnd);
             return false;
         }
+        let ack_growth_bytes = self.ack_growth_bytes;
+        self.ack_growth_bytes = 0;
+        let cwnd_limited_bytes = ack_growth_bytes.min(acked);
+        let (unbounded_bytes, limited_bytes) = if rwnd_limited {
+            (0, acked)
+        } else if flight_before >= self.cwnd {
+            (acked, 0)
+        } else {
+            (cwnd_limited_bytes, acked - cwnd_limited_bytes)
+        };
         // draft-ietf-ccwg-ratelimited-increase (-11): cap Reno cwnd growth when
         // ratelimited_increase is enabled and FlightSize < cwnd (app-limited or rwnd-limited):
         //   Slow Start: min(cwnd + min(N, SMSS), 2 * maxFS)
