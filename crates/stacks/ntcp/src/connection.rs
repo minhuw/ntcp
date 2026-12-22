@@ -1253,7 +1253,7 @@ pub(crate) struct ConnectionCold {
     fin_standalone: bool,
     fin_needs_separate_credit: bool,
     time_wait_deadline: Option<Instant>,
-    reset_echo: Option<u32>,
+    reset_reactive: bool,
     reset_reply: bool,
     sack_fallback: Option<Seq>,
     sack_data_turn: bool,
@@ -2136,7 +2136,7 @@ impl Connection {
                 syn_delivered: false, syn_committed: false, syn_loss_detected: false,
                 invalid_scale_reported: false, fin_sequence: None, fin_sent_at: None,
                 fin_delivered: false, fin_standalone: false, fin_needs_separate_credit: false,
-                time_wait_deadline: None, reset_echo: None, reset_reply: false, sack_fallback: None,
+                time_wait_deadline: None, reset_reactive: false, reset_reply: false, sack_fallback: None,
                 sack_data_turn: false, tlp_end: None, tlp_flight: None, iw_epoch: None,
                 iw_started: false, iw_fallback: false, iw_setup_loss: false,
                 iw_setup_loss_pending: false, retransmit_burst: None,
@@ -5796,7 +5796,7 @@ impl Connection {
     pub(crate) fn abandon_reserved_output(&mut self) {
         self.reject_reserved_output();
         self.pending_rst = None;
-        self.cold.reset_echo = None;
+        self.cold.reset_reactive = false;
         self.cold.reset_reply = false;
         self.cold.repair_undo = None;
         self.cold.clear_reserved_ack_undo();
@@ -10431,7 +10431,7 @@ impl Connection {
                 self.cold.fast_open_early && self.handshake_pending()
                     || self.config.abort_with_ack && self.handshake_complete && self.synchronized(),
             ));
-            self.cold.reset_echo = None;
+            self.cold.reset_reactive = false;
             self.cold.reset_reply = false;
             self.terminal(CloseReason::Aborted);
         }
@@ -11118,7 +11118,7 @@ impl Connection {
             if h.flags & ACK != 0 && !valid_ack {
                 if h.flags & RST == 0 {
                     self.pending_rst = Some((ack, false));
-                    self.cold.reset_echo = segment.options.timestamps.map(|ts| ts.0);
+                    self.cold.reset_reactive = true;
                     self.cold.reset_reply = true;
                 }
                 self.dropped = Some(DropReason::TcpInvalidAckSequence);
@@ -11157,7 +11157,7 @@ impl Connection {
                     .is_none_or(|(first, last)| echo.wrapping_sub(first) > last.wrapping_sub(first))
             {
                 self.pending_rst = Some((ack, false));
-                self.cold.reset_echo = segment.options.timestamps.map(|ts| ts.0);
+                self.cold.reset_reactive = true;
                 self.cold.reset_reply = true;
                 self.dropped = Some(DropReason::TcpRfc7323Paws);
                 return Ok(());
@@ -11427,7 +11427,7 @@ impl Connection {
                 let rst_seq = self.snd_nxt;
                 self.terminal(CloseReason::Reset);
                 self.pending_rst = Some((rst_seq, true));
-                self.cold.reset_echo = segment.options.timestamps.map(|ts| ts.0);
+                self.cold.reset_reactive = true;
                 self.cold.reset_reply = false;
                 self.arm_work();
                 return Ok(());
@@ -11477,7 +11477,7 @@ impl Connection {
             if self.learn_ecn_handshake(segment, traffic_class) {
                 self.terminal(CloseReason::Reset);
                 self.pending_rst = Some((ack, false));
-                self.cold.reset_echo = segment.options.timestamps.map(|ts| ts.0);
+                self.cold.reset_reactive = true;
                 self.cold.reset_reply = true;
                 self.arm_work();
                 return Ok(());
@@ -11969,7 +11969,7 @@ impl Connection {
             //# segment.  The connection remains in the same state.
             if !ack.after(self.snd_una) {
                 self.pending_rst = Some((ack, false));
-                self.cold.reset_echo = segment.options.timestamps.map(|ts| ts.0);
+                self.cold.reset_reactive = true;
                 self.cold.reset_reply = true;
                 self.dropped = Some(DropReason::TcpInvalidAckSequence);
                 return Ok(());
@@ -16002,7 +16002,7 @@ impl Connection {
         self.events.urgent(None);
         self.events.set(Signal::Writable, false);
         self.pending_rst = Some((Seq(segment.header.acknowledgment), false));
-        self.cold.reset_echo = segment.options.timestamps.map(|ts| ts.0);
+        self.cold.reset_reactive = true;
         self.cold.reset_reply = true;
         self.receive.clear();
         self.cold.set_rx_ooo_fin(None);
@@ -18019,13 +18019,13 @@ impl Connection {
         //# <SYN,ACK> only if it received a TSopt in the initial <SYN> segment
         //# for the connection.
         //= https://www.rfc-editor.org/rfc/rfc7323#section-3.2
-        //= reason=Negotiated non-RST output always allocates TS; timestamp-enabled path budget minimum 40 preserves SYN options, ordinary data/ACK/FIN/probe/keepalive and user-abort RST retain TS. Reactive reset limits audited separately in section 5.2.
+        //= reason=Negotiated non-RST output always allocates TS; timestamp-enabled path budget minimum 40 preserves SYN options, ordinary data/ACK/FIN/probe/keepalive and user-abort RST retain TS. Reactive RSTs carry none (section 5.2 exception).
         //# Once TSopt has been successfully negotiated, that is both <SYN> and
         //# <SYN,ACK> contain TSopt, the TSopt MUST be sent in every non-<RST>
         //# segment for the duration of the connection, and SHOULD be sent in an
         //# <RST> segment (see Section 5.2 for details).
         //= https://www.rfc-editor.org/rfc/rfc7323#section-5.2
-        //= reason=Local user abort on negotiated connection emits TS; not a reactive RST requiring TSval=0.
+        //= reason=Local user abort on negotiated connection emits TS; only reactive RSTs omit it.
         //# If an <RST> is being generated
         //# because of a user abort, and Snd.TS.OK is set, then a Timestamps
         //# option SHOULD be included in the <RST>.
@@ -18060,7 +18060,7 @@ impl Connection {
         //# TSval field contains the current value of the timestamp clock of the
         //# TCP sending the option.
         //= https://www.rfc-editor.org/rfc/rfc7323#section-4.3
-        //= reason=Negotiated ordinary ACK output echoes single retained TS.Recent; reactive RST overrides follow section 5.2.
+        //= reason=Negotiated ordinary ACK output echoes single retained TS.Recent; reactive RSTs carry no TS (section 5.2 exception).
         //# (3)  When a TSopt is sent, its TSecr field is set to the current
         //# TS.Recent value.
         //= https://www.rfc-editor.org/rfc/rfc7323#section-5.4
@@ -18069,19 +18069,19 @@ impl Connection {
         //# frequency in the range 1 ms to 1 sec per tick.
 
         //= https://www.rfc-editor.org/rfc/rfc7323#section-5.2
-        //= reason=Every reactive RST (including SYN-SENT TSecr-mismatch, invalid ACK, and handshake ECN rejection) copies incoming SEG.TSval into reset_echo and emits TSopt(0, incoming_tsval) whenever path payload budget >= 32.
+        //= reason=Deliberate SHOULD exception: a reactive RST carries no TSopt, like Linux tcp_v4_send_reset. Contrary to this section, Linux tcp_timewait_state_process applies PAWS (tcp_paws_reject) to RSTs for 60 s, so a peer in TIME-WAIT drops an RST whose TSval 0 is older than its TS.Recent, keeps the old connection and refuses every SYN retry from the reused port.
         //# While still under discussion, to enable research into this area it is
         //# now RECOMMENDED that when generating an <RST>, if the segment causing
         //# the <RST> to be generated contains a Timestamps option, the <RST>
         //# should also contain a Timestamps option.
 
         //= https://www.rfc-editor.org/rfc/rfc7323#section-5.2
-        //= reason=Reactive RSTs carrying TSopt set SEG.TSval = 0 and SEG.TSecr = incoming SEG.TSval across all SYN-SENT and synchronized rejection paths.
+        //= reason=Deliberate SHOULD exception: a reactive RST carries no TSopt, like Linux tcp_v4_send_reset. Contrary to this section, Linux tcp_timewait_state_process applies PAWS (tcp_paws_reject) to RSTs for 60 s, so a peer in TIME-WAIT drops an RST whose TSval 0 is older than its TS.Recent, keeps the old connection and refuses every SYN retry from the reused port.
         //# In the <RST> segment,
         //# SEG.TSecr SHOULD be set to SEG.TSval from the incoming segment and
         //# SEG.TSval SHOULD be set to zero.
-        let timestamp = if reset.is_some() && self.cold.reset_echo.is_some() {
-            self.cold.reset_echo.map(|echo| (0, echo))
+        let timestamp = if reset.is_some() && self.cold.reset_reactive {
+            None
         } else if self.timestamps || syn && self.state == State::SynSent && self.config.timestamps {
             Some((
                 self.timestamp_value_at(tick),
@@ -20381,7 +20381,7 @@ impl Connection {
         }
         if reset.is_some() {
             self.pending_rst = None;
-            self.cold.reset_echo = None;
+            self.cold.reset_reactive = false;
             self.cold.reset_reply = false;
             return Ok(());
         }

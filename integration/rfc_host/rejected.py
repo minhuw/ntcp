@@ -31,6 +31,16 @@ Host's TCP path clients unchanged (no accepted child: ntcp-pathctl through
 tun_echo's control socket), tun_echo still serving, and the live stream's
 echo advancing by exactly the round's bytes, at the socket and in tun_echo's
 captured sequence space.
+
+time-wait: the SYN tun_echo's own active open sends is the one rejected, by
+a Linux TIME-WAIT socket. The kernel server closes first and so keeps the
+tuple in TIME-WAIT; a new tun_echo process, with a new secret and so
+unrelated sequence numbers and timestamps, opens from the same address and
+port. Linux answers a SYN with an older timestamp with an ACK
+(tcp_timewait_state_process), and tun_echo in SYN-SENT answers that ACK with
+a RST. Required: the RST carries no option (Linux applies PAWS to one with a
+Timestamps option and drops it), and the SYN retry establishes the
+connection.
 """
 import hashlib
 import ipaddress
@@ -64,7 +74,10 @@ CONTROL_HOP = "192.0.2.9"
 # The refusal tun_echo states for a link-local peer without the TUN scope.
 SCOPE_REFUSAL = "scoped to the TUN interface exactly when link-local"
 ETH_P = {4: 0x0800, 6: 0x86DD}
-SCENARIOS = ((6, "ipv6-sources"), (4, "ipv4-options"))
+SCENARIOS = ((6, "ipv6-sources"), (4, "ipv4-options"), (4, "time-wait"), (6, "time-wait"))
+# New processes until Linux has rejected a SYN older in both sequence number
+# and timestamp: one in four, so 64 miss it once in 10^8 runs.
+REUSES = 64
 
 
 def cases():
@@ -212,7 +225,100 @@ def refused_unscoped(binary, capture, environment, listener):
                 from_ntcp_packets=0, listener_pending=0)
 
 
+def older(value, reference):
+    """VALUE precedes REFERENCE in 32-bit serial arithmetic."""
+    return 0 < (reference - value) & 0xffffffff < 1 << 31
+
+
+def in_time_wait(family, command):
+    """Whether the kernel holds its server's tuple with tun_echo in TIME-WAIT."""
+    a = ADDRESSES[family]
+    names = [f"[{a[k]}]:{p}" if family == 6 else f"{a[k]}:{p}" for k, p in (("kernel", PEER_PORT), ("ntcp", PORT))]
+    return any(line.split()[-2:] == names for line in command(["ss", "-Htan", "state", "time-wait"]).splitlines())
+
+
+def reopen(family, binary, settings, listener, capture, salt, command):
+    """One tun_echo process's active open to LISTENER, which must complete,
+    echo a round and end in the kernel's TIME-WAIT. Returns the kernel's
+    rejection of its SYN, or None if the SYN was accepted at once."""
+    a = ADDRESSES[family]
+    peer = f"[{a['kernel']}]:{PEER_PORT}" if family == 6 else f"{a['kernel']}:{PEER_PORT}"
+    start = capture.mark()
+    echo = TunEcho(binary, a["ntcp"], "fragment", settings, peer=peer)
+    try:
+        try:
+            s, name = listener.accept()
+        except TimeoutError:
+            s = None
+        flow = [e for e in capture.since(start) if e.get("protocol") == 6
+                and {e["sport"], e["dport"]} == {PORT, PEER_PORT}]
+        assert s is not None, ("the kernel never accepted the open", [
+            {k: e[k] for k in ("direction", "flags", "seq", "ack", "timestamp")} for e in flow])
+        with s:  # The kernel closes first.
+            s.settimeout(10)
+            assert name[:2] == (a["ntcp"], PORT), name
+            data = pattern(ROUND, salt)
+            s.sendall(data)
+            assert receive(s, ROUND) == data, "echo"
+        deadline = time.monotonic() + 5
+        while not in_time_wait(family, command):
+            assert time.monotonic() < deadline, "the kernel's socket never reached TIME-WAIT"
+            time.sleep(0.02)
+    finally:
+        echo.close()
+    syn, reply, *rest = flow
+
+    def sent(event, direction, flags, **fields):
+        """EVENT's direction, FIN, SYN, RST and ACK flags (not ECN's) and FIELDS."""
+        assert (event["direction"], event["flags"] & 0x17) == (direction, flags) and \
+            all(event[k] == v for k, v in fields.items()), (direction, flags, fields, icmp.public(event))
+
+    sent(syn, "from-ntcp", 0x02)
+    if reply["flags"] & 0x12 == 0x12:
+        return None
+    # TIME-WAIT's ACK states what it expects: its RCV.NXT and TS.Recent.
+    sent(reply, "to-ntcp", 0x10)
+    assert older(syn["timestamp"][0], reply["timestamp"][1]), (icmp.public(syn), icmp.public(reply))
+    reset, retry, accepted = rest[:3]
+    sent(reset, "from-ntcp", 0x04, seq=reply["ack"], ack=0, timestamp=None)
+    assert reset["length"] - reset["header_len"] == 20, ("options on the RST", icmp.public(reset))
+    sent(retry, "from-ntcp", 0x02, seq=syn["seq"])
+    sent(accepted, "to-ntcp", 0x12, ack=(syn["seq"] + 1) & 0xffffffff)
+    return dict(older_sequence=older(syn["seq"], reply["ack"]),
+                wire=[icmp.public(e) for e in (syn, reply, reset, retry, accepted)])
+
+
+def time_wait_child(case, binary, command):
+    family = case["family"]
+    a = ADDRESSES[family]
+    interface = setup(family, command)
+    settings = {"NTCP_TIMESTAMPS": "1"}
+    sysctls = {name: Path("/proc/sys/net/ipv4/" + name).read_text().strip() for name in ("tcp_timestamps", "tcp_rfc1337")}
+    assert sysctls == dict(tcp_timestamps="1", tcp_rfc1337="0"), sysctls
+    capture = icmp.Capture(TUN)
+    try:
+        with socket.socket(socket.AF_INET6 if family == 6 else socket.AF_INET, socket.SOCK_STREAM) as listener:
+            listener.bind((a["kernel"], PEER_PORT))
+            listener.listen(4)
+            listener.settimeout(10)
+            assert not in_time_wait(family, command)
+            assert reopen(family, binary, settings, listener, capture, 1, command) is None, "no TIME-WAIT to reject the first open"
+            rejections, reuses = [], 0
+            while not any(r["older_sequence"] for r in rejections):
+                assert reuses < REUSES, ("no SYN was older in sequence number and timestamp", rejections)
+                reuses += 1
+                rejection = reopen(family, binary, settings, listener, capture, 1 + reuses, command)
+                if rejection:
+                    rejections.append(rejection)
+    finally:
+        capture.close()
+    return dict(case=case, interface=interface, tun_echo_settings=settings, sysctls=sysctls, reuses=reuses,
+                accepted_at_once=reuses - len(rejections), rejections=rejections)
+
+
 def child(case, proof, binary, pathctl, command):
+    if case["scenario"] == "time-wait":
+        return time_wait_child(case, binary, command)
     family = case["family"]
     a = ADDRESSES[family]
     interface = setup(family, command)

@@ -6713,7 +6713,7 @@ fn abort_with_ack_is_scoped_and_byte_exact() {
         for st in [State::Closed, State::SynSent, State::SynReceived, State::Established, State::FinWait1, State::FinWait2, State::CloseWait, State::Closing, State::LastAck, State::TimeWait] {
             let (a, b) = pair(ConnectionConfig { abort_with_ack: en, timestamps: ts, ..config(64, 8) }, u32::MAX);
             for mut c in [a, b] {
-                (c.state, c.handshake_complete, c.ts_recent, c.reset_echo, c.reset_reply) = (st, comp, u32::MAX, Some(123), true);
+                (c.state, c.handshake_complete, c.ts_recent, c.reset_reactive, c.reset_reply) = (st, comp, u32::MAX, true, true);
                 c.set_timestamp_offset(u32::MAX);
                 let (seq, ack, window) = (c.snd_nxt, c.receive.next(), c.advertised_window(false));
                 let emits = matches!(st, State::SynReceived | State::Established | State::FinWait1 | State::FinWait2 | State::CloseWait);
@@ -8719,10 +8719,10 @@ fn half_duplex_reset_and_close_after_shutdown_matrix() {
                             timestamp_input(&mut a, 60, s_add(nx, off), ak, ACK | PSH | FIN | URG, ts, b"lost");
                             assert_eq!((a.state(), a.close_reason(), a.next_deadline(), a.receive_used, a.receive.has_data(), a.receive.next(), a.terminal_readable_bytes()), (State::Closed, Some(CloseReason::Aborted), None, 0, false, nx, 0));
                             let ev = a.take_events(); assert_eq!((ev.closed, ev.readable, ev.pushed, ev.writable, ev.half_closed, ev.urgent), (Some(CloseReason::Aborted), false, false, false, false, None));
-                            let bef = a.pending_rst; small_noop(&mut a, 70, if ts_m != 0 { 31 } else { 19 }, |a| (a.pending_rst, a.reset_echo, a.reset_reply, a.now));
+                            let bef = a.pending_rst; small_noop(&mut a, 70, 19, |a| (a.pending_rst, a.reset_reactive, a.reset_reply, a.now));
                             a.abort(); timestamp_input(&mut a, 70, nx, ak, ACK, ts, b"later"); assert_eq!(a.pending_rst, bef);
                             let r = tx(&mut a, 80);
-                            assert_eq!((r.flags(), r.seq(), r.ack(), r.h.window, r.p.is_empty(), r.o.timestamps, a.reset_pending(), a.reset_echo, a.transmit(90, &mut [])), (RST, ak.0, 0, 0, true, ts.map(|(v, _)| (0, v)), false, None, Ok(None)));
+                            assert_eq!((r.flags(), r.seq(), r.ack(), r.h.window, r.p.is_empty(), r.o.timestamps, a.reset_pending(), a.reset_reactive, a.transmit(90, &mut [])), (RST, ak.0, 0, 0, true, None, false, false, Ok(None)));
                         }
                     }
                 }
@@ -9168,7 +9168,7 @@ fn timestamp_input(c: &mut Connection, now: u64, sequence: Seq, acknowledgment: 
 //# for the connection.
 //= https://www.rfc-editor.org/rfc/rfc7323#section-3.2
 //= type=test
-//= reason=Negotiated non-RST output always allocates TS; timestamp-enabled path budget minimum 40 preserves SYN options, ordinary data/ACK/FIN/probe/keepalive and user-abort RST retain TS. Reactive reset limits audited separately in section 5.2.
+//= reason=Negotiated non-RST output always allocates TS; timestamp-enabled path budget minimum 40 preserves SYN options, ordinary data/ACK/FIN/probe/keepalive and user-abort RST retain TS. Reactive RSTs carry none (section 5.2 exception).
 //# Once TSopt has been successfully negotiated, that is both <SYN> and
 //# <SYN,ACK> contain TSopt, the TSopt MUST be sent in every non-<RST>
 //# segment for the duration of the connection, and SHOULD be sent in an
@@ -9274,7 +9274,7 @@ fn timestamps_negotiate_fallback_and_atomic_output() {
 //# TS.Recent is updated, for example.
 //= https://www.rfc-editor.org/rfc/rfc7323#section-4.3
 //= type=test
-//= reason=Negotiated ordinary ACK output echoes single retained TS.Recent; reactive RST overrides follow section 5.2.
+//= reason=Negotiated ordinary ACK output echoes single retained TS.Recent; reactive RSTs carry no TS (section 5.2 exception).
 //# (3)  When a TSopt is sent, its TSecr field is set to the current
 //# TS.Recent value.
 //= https://www.rfc-editor.org/rfc/rfc7323#section-5.3
@@ -9471,7 +9471,7 @@ fn timestamps_ip_budget_data_fin_keepalive_and_clock_wrap() {
 //# <RST> segment (see Section 5.2 for details).
 //= https://www.rfc-editor.org/rfc/rfc7323#section-5.2
 //= type=test
-//= reason=Local user abort on negotiated connection emits TS; not a reactive RST requiring TSval=0.
+//= reason=Local user abort on negotiated connection emits TS; only reactive RSTs omit it.
 //# If an <RST> is being generated
 //# because of a user abort, and Snd.TS.OK is set, then a Timestamps
 //# option SHOULD be included in the <RST>.
@@ -10029,7 +10029,7 @@ fn iw10_sack_rack_epoch_and_reactive_reset_validation() {
     for b in [28, 31, 32] {
         let mut a = Connection::active(tuple(), ConnectionConfig { send_ip_payload_limit: b, ..config(64, 8) }, 100, 0).unwrap();
         packet(&mut a, 0); timestamp_input(&mut a, 1_000, Seq(900), Seq(99), ACK, Some((77, 0)), b"");
-        let r = tx(&mut a, 1_000); assert_eq!((r.flags(), r.o.timestamps), (RST, (b >= 32).then_some((0, 77))));
+        let r = tx(&mut a, 1_000); assert_eq!((r.flags(), r.o.timestamps), (RST, None));
     }
 }
 #[test]

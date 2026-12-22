@@ -23,6 +23,20 @@ Values of this clock MUST be at least approximately proportional to real time, i
 
 [[exception]]
 target = "https://www.rfc-editor.org/rfc/rfc7323#section-5.2"
+reason = "Deliberate SHOULD exception: a reactive RST carries no TSopt, like Linux tcp_v4_send_reset. Contrary to this section, Linux tcp_timewait_state_process applies PAWS (tcp_paws_reject) to RSTs for 60 s, so a peer in TIME-WAIT drops an RST whose TSval 0 is older than its TS.Recent, keeps the old connection and refuses every SYN retry from the reused port."
+quote = '''
+While still under discussion, to enable research into this area it is now RECOMMENDED that when generating an <RST>, if the segment causing the <RST> to be generated contains a Timestamps option, the <RST> should also contain a Timestamps option.
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc7323#section-5.2"
+reason = "Deliberate SHOULD exception: a reactive RST carries no TSopt, like Linux tcp_v4_send_reset. Contrary to this section, Linux tcp_timewait_state_process applies PAWS (tcp_paws_reject) to RSTs for 60 s, so a peer in TIME-WAIT drops an RST whose TSval 0 is older than its TS.Recent, keeps the old connection and refuses every SYN retry from the reused port."
+quote = '''
+In the <RST> segment, SEG.TSecr SHOULD be set to SEG.TSval from the incoming segment and SEG.TSval SHOULD be set to zero.
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc7323#section-5.2"
 reason = "Optional stricter TSecr-based reset acceptance is not selected. Reset acceptance uses RFC5961 sequence check; RST TS cannot modify timestamp connection state and is deliberately ignored. No mandate to add cryptographic or echo validation."
 quote = '''
 SEG.TSecr MAY be used to provide stricter <RST> acceptance checks.

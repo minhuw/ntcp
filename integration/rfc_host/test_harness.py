@@ -1506,9 +1506,16 @@ class RejectedSynScenario(unittest.TestCase):
     def test_one_case_per_family_distinct_from_every_other_case(self):
         self.assertEqual({(c["kind"], c["family"], c["embedding"]) for c in rejected.cases()},
                          {("rejected-syn", 6, "tun_echo"), ("rejected-syn", 4, "tun_echo")})
+        self.assertEqual([(c["family"], c["scenario"]) for c in rejected.cases()],
+                         [(6, "ipv6-sources"), (4, "ipv4-options"), (4, "time-wait"), (6, "time-wait")])
         others = (icmp.cases() + admin.cases() + options.cases() + mss.cases() + srh.cases() + scoped.cases()
                   + ndproxy.cases() + redirect.cases() + run.matrix())
         self.assertFalse(any(c in others for c in rejected.cases()))
+
+    def test_older_is_serial(self):
+        for value, reference, expected in ((1, 2, True), (2, 1, False), (1, 1, False), (0xffffffff, 0, True),
+                                           (0, 0x7fffffff, True), (0, 0x80000000, False)):
+            self.assertEqual(rejected.older(value, reference), expected, (value, reference))
 
     def test_vectors_are_the_framed_sources_and_the_broadcast_recorded_hop(self):
         self.assertEqual([v[1] for v in rejected.vectors(6)], ["::", "ff02::1"])

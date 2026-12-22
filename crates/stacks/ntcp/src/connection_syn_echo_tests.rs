@@ -16,7 +16,7 @@ fn syn_in(a: &mut Connection, now: Instant, ack: Seq, flags: u8, ts: Option<(u32
 
 //= https://www.rfc-editor.org/rfc/rfc7323#section-5.2
 //= type=test
-//= reason=Verifies SYN-SENT out-of-range nonzero TSecr rejection emits a reactive RST carrying TSopt when the triggering SYN-ACK carries TSopt.
+//= reason=Deliberate SHOULD exception: a reactive RST carries no TSopt, like Linux tcp_v4_send_reset. Contrary to this section, Linux tcp_timewait_state_process applies PAWS (tcp_paws_reject) to RSTs for 60 s, so a peer in TIME-WAIT drops an RST whose TSval 0 is older than its TS.Recent, keeps the old connection and refuses every SYN retry from the reused port.
 //# While still under discussion, to enable research into this area it is
 //# now RECOMMENDED that when generating an <RST>, if the segment causing
 //# the <RST> to be generated contains a Timestamps option, the <RST>
@@ -24,7 +24,7 @@ fn syn_in(a: &mut Connection, now: Instant, ack: Seq, flags: u8, ts: Option<(u32
 
 //= https://www.rfc-editor.org/rfc/rfc7323#section-5.2
 //= type=test
-//= reason=Verifies SYN-SENT out-of-range nonzero TSecr reactive RST sets TSval=0 and TSecr=incoming SEG.TSval (Some((0, 600))).
+//= reason=Deliberate SHOULD exception: a reactive RST carries no TSopt, like Linux tcp_v4_send_reset. Contrary to this section, Linux tcp_timewait_state_process applies PAWS (tcp_paws_reject) to RSTs for 60 s, so a peer in TIME-WAIT drops an RST whose TSval 0 is older than its TS.Recent, keeps the old connection and refuses every SYN retry from the reused port.
 //# In the <RST> segment,
 //# SEG.TSecr SHOULD be set to SEG.TSval from the incoming segment and
 //# SEG.TSval SHOULD be set to zero.
@@ -39,7 +39,7 @@ fn syn_echo_validation_wrap_reservation_and_compatibility() {
             assert!(a.state() == State::SynSent && a.irs.is_none() && !a.timestamps && a.snd_una == a.iss && a.send.len() == slen && a.receive.readable() == 0
                 && !a.receive.eof() && a.rto_deadline == dl && a.sample == sample && !a.handshake_complete() && !a.events_pending() && a.fast_open_learned.is_none());
             let raw = packet(&mut a, 20_000); let rst = wire::parse(ip(tuple()), &raw).unwrap();
-            assert!(rst.header.flags == RST && rst.header.sequence == ack.0 && rst.options.timestamps == Some((0, 600)) && a.rto_deadline == dl && a.syn_timestamp_range == Some((val, val)) && a.transmit(20_000, &mut [0; 1500]) == Ok(None));
+            assert!(rst.header.flags == RST && rst.header.sequence == ack.0 && rst.raw_options.is_empty() && a.rto_deadline == dl && a.syn_timestamp_range == Some((val, val)) && a.transmit(20_000, &mut [0; 1500]) == Ok(None));
             syn_in(&mut a, 21_000, ack, SYN | ACK, Some((601, val)), b"ok");
             assert_eq!((a.state(), a.handshake_complete(), a.receive.readable(), a.receive.next(), a.acknowledged), (State::Established, true, 2, Seq(903), if tfo { 7 } else { 0 }));
         }

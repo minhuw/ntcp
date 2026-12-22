@@ -1,7 +1,7 @@
 {
   "rfc": 7323,
   "document_status": "Standards Track",
-  "scope": "Full operative document: TCP Window Scale option (Kind=3, Length=3, SYN-only emission, unscaled SYN/SYN-ACK windows, 0..=14 shift cap and >14 clamping/diagnostic, 32-bit local windows, and scaled shrinking-window receiver/sender retransmission rules, Section 2), TCP Timestamps option (Kind=8, Length=10, SYN/SYN-ACK negotiation, mandatory non-RST emission, missing-TS silent drop without abort, and unnegotiated ignore, Section 3), RTTM SND.UNA-advancing sampling, RFC 6298 estimator history preservation, and TS.Recent / Last.ACK.sent echo selection across slow path, fast path, SYN-RECEIVED, and TIME-WAIT (Section 4), PAWS modular timestamp comparison, monotonic TS.Recent, SYN/SYN-ACK initialization, reactive/user-abort RST TSopt emission, received RST PAWS/state exemption, R1-R5 processing and check-once-on-arrival, sender timestamp clock monotonicity and per-2^31-byte tick budget across slow and fast paths, 24-day idle TS.Recent invalidation, H1-before-H2 header prediction, and PAWS PMTUD requirement (Section 5), Security/Privacy considerations (bounded window growth, HMAC per-connection TS offset, missing-TSopt discard, and application PAWS queryability, Section 7), and Appendix A aligned non-SYN TSopt layout and 65535 Urgent Pointer saturation (Sections 1-9 and Appendices A-H); 11 explicit exceptions (RFC 2119 keyword boilerplate, unselected asymmetric crossing-SYN late-TS MAY, optional stricter RST TSecr checks, fixed-tick per-window SHOULD, 1ms..1s vs opt-in 1us clock frequency, caller-contract clock proportionality and recycling>MSL, conditional header-auth option protection, and 3 non-endpoint middlebox clauses) are recorded.",
+  "scope": "Full operative document: TCP Window Scale option (Kind=3, Length=3, SYN-only emission, unscaled SYN/SYN-ACK windows, 0..=14 shift cap and >14 clamping/diagnostic, 32-bit local windows, and scaled shrinking-window receiver/sender retransmission rules, Section 2), TCP Timestamps option (Kind=8, Length=10, SYN/SYN-ACK negotiation, mandatory non-RST emission, missing-TS silent drop without abort, and unnegotiated ignore, Section 3), RTTM SND.UNA-advancing sampling, RFC 6298 estimator history preservation, and TS.Recent / Last.ACK.sent echo selection across slow path, fast path, SYN-RECEIVED, and TIME-WAIT (Section 4), PAWS modular timestamp comparison, monotonic TS.Recent, SYN/SYN-ACK initialization, user-abort RST TSopt emission, received RST PAWS/state exemption, R1-R5 processing and check-once-on-arrival, sender timestamp clock monotonicity and per-2^31-byte tick budget across slow and fast paths, 24-day idle TS.Recent invalidation, H1-before-H2 header prediction, and PAWS PMTUD requirement (Section 5), Security/Privacy considerations (bounded window growth, HMAC per-connection TS offset, missing-TSopt discard, and application PAWS queryability, Section 7), and Appendix A aligned non-SYN TSopt layout and 65535 Urgent Pointer saturation (Sections 1-9 and Appendices A-H); 13 explicit exceptions (RFC 2119 keyword boilerplate, unselected asymmetric crossing-SYN late-TS MAY, reactive RST TSopt inclusion and values, optional stricter RST TSecr checks, fixed-tick per-window SHOULD, 1ms..1s vs opt-in 1us clock frequency, caller-contract clock proportionality and recycling>MSL, conditional header-auth option protection, and 3 non-endpoint middlebox clauses) are recorded.",
   "scope_kind": "full-operative",
   "text_sha256": "29e07732ea23f4d3e41371be55b767d774b718f054ade161b71f48864f7c2d48",
   "paragraphs": [
@@ -516,7 +516,7 @@
       "reason": "Wire TSval/TSecr are encoded/decoded as big-endian u32 fields; Connection::plan_output (connection.rs:17085), FastPathTcpHdr::from_hot (fast_path.rs:701), and time_wait::Record::ack (time_wait.rs:180) populate TSval from local monotonic timestamp ticks modulo 2^32 (plus per-connection offset); timestamps_ip_budget_data_fin_keepalive_and_clock_wrap and timestamp_units_mixed_peer_echo_wrap_and_timebase verify wire encoding and 32-bit wrap.",
       "target": "https://www.rfc-editor.org/rfc/rfc7323#section-3.2",
       "evidence": [
-        "crates/stacks/ntcp/src/connection.rs::let timestamp = if reset.is_some() && self.cold.reset_echo.is_some() {",
+        "crates/stacks/ntcp/src/connection.rs::let timestamp = if reset.is_some() && self.cold.reset_reactive {",
         "crates/stacks/ntcp/src/connection_tests.rs::fn timestamps_ip_budget_data_fin_keepalive_and_clock_wrap()"
       ]
     },
@@ -532,10 +532,10 @@
       "section": "3.2",
       "quote": "If the ACK bit is not set in the outgoing TCP header, the sender of that segment SHOULD set the TSecr field to zero.",
       "status": "covered",
-      "reason": "Connection::plan_output sets TSecr=0 on outgoing initial <SYN> and user-abort bare <RST> (ACK bit off), while reactive <RST> follows RFC 7323 Section 5.2's specific override echoing incoming SEG.TSval with TSval=0; timestamps_negotiate_fallback_and_atomic_output and abort_with_ack_is_scoped_and_byte_exact assert TSecr=0 when ACK is unset.",
+      "reason": "Connection::plan_output sets TSecr=0 on outgoing initial <SYN> and user-abort bare <RST> (ACK bit off), while reactive <RST> carries no TSopt (Section 5.2 exception); timestamps_negotiate_fallback_and_atomic_output and abort_with_ack_is_scoped_and_byte_exact assert TSecr=0 when ACK is unset.",
       "target": "https://www.rfc-editor.org/rfc/rfc7323#section-3.2",
       "evidence": [
-        "crates/stacks/ntcp/src/connection.rs::let timestamp = if reset.is_some() && self.cold.reset_echo.is_some() {",
+        "crates/stacks/ntcp/src/connection.rs::let timestamp = if reset.is_some() && self.cold.reset_reactive {",
         "crates/stacks/ntcp/src/connection_tests.rs::fn timestamps_negotiate_fallback_and_atomic_output()"
       ]
     },
@@ -547,7 +547,7 @@
       "reason": "Outgoing ACK-bearing segments with negotiated timestamps echo self.ts_recent in TSecr across Connection::plan_output (SYN-ACK, data, ACK, FIN, probe, keepalive, challenge ACK, user-abort RST|ACK), FastPathTcpHdr::from_hot (hot.ts_recent), time_wait::Record::ack (self.ts_recent), and Endpoint::send_syn_cookie (peer_tsval); timestamps_negotiate_fallback_and_atomic_output and abort_with_ack_is_scoped_and_byte_exact verify echoing.",
       "target": "https://www.rfc-editor.org/rfc/rfc7323#section-3.2",
       "evidence": [
-        "crates/stacks/ntcp/src/connection.rs::let timestamp = if reset.is_some() && self.cold.reset_echo.is_some() {",
+        "crates/stacks/ntcp/src/connection.rs::let timestamp = if reset.is_some() && self.cold.reset_reactive {",
         "crates/stacks/ntcp/src/connection_tests.rs::fn timestamps_negotiate_fallback_and_atomic_output()"
       ]
     },
@@ -583,7 +583,7 @@
       "reason": "Connection::plan_output sends TSopt on initial <SYN> when config.timestamps is enabled, and Connection::learn_syn_with_tc (and Endpoint::send_syn_cookie) enables TSopt on <SYN,ACK> strictly when both local config.timestamps and received initial <SYN> TSopt are present; timestamps_negotiate_fallback_and_atomic_output exercises all four (active, passive) config combinations.",
       "target": "https://www.rfc-editor.org/rfc/rfc7323#section-3.2",
       "evidence": [
-        "crates/stacks/ntcp/src/connection.rs::let timestamp = if reset.is_some() && self.cold.reset_echo.is_some() {",
+        "crates/stacks/ntcp/src/connection.rs::let timestamp = if reset.is_some() && self.cold.reset_reactive {",
         "crates/stacks/ntcp/src/connection_tests.rs::fn timestamps_negotiate_fallback_and_atomic_output()"
       ]
     },
@@ -592,10 +592,10 @@
       "section": "3.2",
       "quote": "Once TSopt has been successfully negotiated, that is both <SYN> and <SYN,ACK> contain TSopt, the TSopt MUST be sent in every non-<RST> segment for the duration of the connection, and SHOULD be sent in an <RST> segment (see Section 5.2 for details).",
       "status": "covered",
-      "reason": "Once negotiated (self.timestamps == true), Connection::plan_output (backed by minimum_send_budget >= 40 bytes when timestamps enabled), FastPathTcpHdr::from_hot, and time_wait::Record::ack include TSopt on every non-RST segment (data, ACKs, retransmissions, FIN, persist probes, keepalives, challenge ACKs, TIME-WAIT ACKs) and include TSopt on user-abort/reactive RST when path payload limit >= 32; timestamps_negotiate_fallback_and_atomic_output, timestamps_ip_budget_data_fin_keepalive_and_clock_wrap, and timestamps_lower_mss_probe_garbage_keepalive_abort_and_simultaneous_open verify all segment classes.",
+      "reason": "Once negotiated (self.timestamps == true), Connection::plan_output (backed by minimum_send_budget >= 40 bytes when timestamps enabled), FastPathTcpHdr::from_hot, and time_wait::Record::ack include TSopt on every non-RST segment (data, ACKs, retransmissions, FIN, persist probes, keepalives, challenge ACKs, TIME-WAIT ACKs) and include TSopt on user-abort RST when path payload limit >= 32, while reactive RSTs omit it (Section 5.2 exception); timestamps_negotiate_fallback_and_atomic_output, timestamps_ip_budget_data_fin_keepalive_and_clock_wrap, and timestamps_lower_mss_probe_garbage_keepalive_abort_and_simultaneous_open verify all segment classes.",
       "target": "https://www.rfc-editor.org/rfc/rfc7323#section-3.2",
       "evidence": [
-        "crates/stacks/ntcp/src/connection.rs::let timestamp = if reset.is_some() && self.cold.reset_echo.is_some() {",
+        "crates/stacks/ntcp/src/connection.rs::let timestamp = if reset.is_some() && self.cold.reset_reactive {",
         "crates/stacks/ntcp/src/connection_tests.rs::fn timestamps_ip_budget_data_fin_keepalive_and_clock_wrap()"
       ]
     },
@@ -874,10 +874,10 @@
       "section": "4.3",
       "quote": "(3) When a TSopt is sent, its TSecr field is set to the current TS.Recent value.",
       "status": "covered",
-      "reason": "Connection::plan_output (connection.rs:17084-17090), FastPathTcpHdr::from_hot (fast_path.rs:702), time_wait::Record::ack (time_wait.rs:181), and Endpoint::send_syn_cookie (endpoint.rs:5592) populate TSecr from current TS.Recent on ACK-bearing segments (with Section 3.2 TSecr=0 on bare SYN / bare abort RST and Section 5.2 reactive RST override); timestamps_paws_echo_order_wrap_idle_and_rst_exemption and abort_with_ack_is_scoped_and_byte_exact assert exact TSecr echoing.",
+      "reason": "Connection::plan_output (connection.rs:17084-17090), FastPathTcpHdr::from_hot (fast_path.rs:702), time_wait::Record::ack (time_wait.rs:181), and Endpoint::send_syn_cookie (endpoint.rs:5592) populate TSecr from current TS.Recent on ACK-bearing segments (with Section 3.2 TSecr=0 on bare SYN / bare abort RST; reactive RSTs carry no TSopt, Section 5.2 exception); timestamps_paws_echo_order_wrap_idle_and_rst_exemption and abort_with_ack_is_scoped_and_byte_exact assert exact TSecr echoing.",
       "target": "https://www.rfc-editor.org/rfc/rfc7323#section-4.3",
       "evidence": [
-        "crates/stacks/ntcp/src/connection.rs::let timestamp = if reset.is_some() && self.cold.reset_echo.is_some() {",
+        "crates/stacks/ntcp/src/connection.rs::let timestamp = if reset.is_some() && self.cold.reset_reactive {",
         "crates/stacks/ntcp/src/connection_tests.rs::fn timestamps_paws_echo_order_wrap_idle_and_rst_exemption()"
       ]
     },
@@ -963,35 +963,27 @@
       "id": "7323-5.2-reactive-rst-include-tsopt",
       "section": "5.2",
       "quote": "While still under discussion, to enable research into this area it is now RECOMMENDED that when generating an <RST>, if the segment causing the <RST> to be generated contains a Timestamps option, the <RST> should also contain a Timestamps option.",
-      "status": "covered",
-      "reason": "Endpoint::reset_for and all reactive RST sites in Connection::input_slow (including SYN-SENT out-of-range nonzero TSecr rejection) record segment.options.timestamps.map(|ts| ts.0) into reset_echo so Connection::plan_output includes TSopt in reactive <RST> whenever the triggering segment carried TSopt and path payload budget >= 32; verified by connection_syn_echo_tests.rs::syn_echo_validation_wrap_reservation_and_compatibility, endpoint_tests.rs::timestamps_endpoint_config_ipv4_budget_paws_and_tw_return_route, and timestamp_privacy_echo_rtt_reactive_reset_tw_offset_and_sharing.",
-      "target": "https://www.rfc-editor.org/rfc/rfc7323#section-5.2",
-      "evidence": [
-        "crates/stacks/ntcp/src/connection.rs::let timestamp = if reset.is_some() && self.cold.reset_echo.is_some() {",
-        "crates/stacks/ntcp/src/connection_syn_echo_tests.rs::fn syn_echo_validation_wrap_reservation_and_compatibility() {"
-      ]
+      "status": "exception",
+      "reason": "Deliberate SHOULD exception: a reactive RST carries no TSopt, like Linux tcp_v4_send_reset. Contrary to this section, Linux tcp_timewait_state_process applies PAWS (tcp_paws_reject) to RSTs for 60 s, so a peer in TIME-WAIT drops an RST whose TSval 0 is older than its TS.Recent, keeps the old connection and refuses every SYN retry from the reused port.",
+      "target": "https://www.rfc-editor.org/rfc/rfc7323#section-5.2"
     },
     {
       "id": "7323-5.2-reactive-rst-tsecr-tsval-zero",
       "section": "5.2",
       "quote": "In the <RST> segment, SEG.TSecr SHOULD be set to SEG.TSval from the incoming segment and SEG.TSval SHOULD be set to zero.",
-      "status": "covered",
-      "reason": "Reactive <RST> generation in Connection::plan_output and Endpoint::reset_for sets SEG.TSval = 0 and SEG.TSecr = incoming SEG.TSval whenever reset_echo is populated (across SYN-SENT TSecr-mismatch, synchronized handshake rejections, and stateless Endpoint resets); verified by connection_syn_echo_tests.rs::syn_echo_validation_wrap_reservation_and_compatibility (asserting Some((0, 600))) and endpoint_tests.rs::timestamps_endpoint_config_ipv4_budget_paws_and_tw_return_route.",
-      "target": "https://www.rfc-editor.org/rfc/rfc7323#section-5.2",
-      "evidence": [
-        "crates/stacks/ntcp/src/connection.rs::let timestamp = if reset.is_some() && self.cold.reset_echo.is_some() {",
-        "crates/stacks/ntcp/src/connection_syn_echo_tests.rs::fn syn_echo_validation_wrap_reservation_and_compatibility() {"
-      ]
+      "status": "exception",
+      "reason": "Deliberate SHOULD exception: a reactive RST carries no TSopt, like Linux tcp_v4_send_reset. Contrary to this section, Linux tcp_timewait_state_process applies PAWS (tcp_paws_reject) to RSTs for 60 s, so a peer in TIME-WAIT drops an RST whose TSval 0 is older than its TS.Recent, keeps the old connection and refuses every SYN retry from the reused port.",
+      "target": "https://www.rfc-editor.org/rfc/rfc7323#section-5.2"
     },
     {
       "id": "7323-5.2-user-abort-rst-tsopt",
       "section": "5.2",
       "quote": "If an <RST> is being generated because of a user abort, and Snd.TS.OK is set, then a Timestamps option SHOULD be included in the <RST>.",
       "status": "covered",
-      "reason": "Connection::abort (connection.rs:9940-9959) schedules pending_rst with reset_echo = None and reset_reply = false, and plan_output (connection.rs:17081-17101) includes TSopt(timestamp_value_at(tick), if with_ack { ts_recent } else { 0 }) whenever self.timestamps (Snd.TS.OK) is set and path_payload_limit() >= 32 (guaranteed >= 40 when timestamps enabled); fast-path abort syncs hot state first via endpoint.rs:3356/8418. Verified in connection_tests.rs::timestamps_lower_mss_probe_garbage_keepalive_abort_and_simultaneous_open, abort_with_ack_is_scoped_and_byte_exact, and unread-data close abort tests (connection_tests.rs:10030-10118).",
+      "reason": "Connection::abort (connection.rs:9940-9959) schedules pending_rst with reset_reactive = false and reset_reply = false, and plan_output (connection.rs:17081-17101) includes TSopt(timestamp_value_at(tick), if with_ack { ts_recent } else { 0 }) whenever self.timestamps (Snd.TS.OK) is set and path_payload_limit() >= 32 (guaranteed >= 40 when timestamps enabled); fast-path abort syncs hot state first via endpoint.rs:3356/8418. Verified in connection_tests.rs::timestamps_lower_mss_probe_garbage_keepalive_abort_and_simultaneous_open, abort_with_ack_is_scoped_and_byte_exact, and unread-data close abort tests (connection_tests.rs:10030-10118).",
       "target": "https://www.rfc-editor.org/rfc/rfc7323#section-5.2",
       "evidence": [
-        "crates/stacks/ntcp/src/connection.rs::let timestamp = if reset.is_some() && self.cold.reset_echo.is_some() {",
+        "crates/stacks/ntcp/src/connection.rs::let timestamp = if reset.is_some() && self.cold.reset_reactive {",
         "crates/stacks/ntcp/src/connection_tests.rs::fn timestamps_lower_mss_probe_garbage_keepalive_abort_and_simultaneous_open() {"
       ]
     },

@@ -1818,7 +1818,6 @@ struct ControlPacket {
     header: Header,
     ipv4_options: OutgoingIpv4Options,
     options: wire::Options,
-    is_reset: bool,
     hop_limit: u8,
     dscp: u8,
     mark: u32,
@@ -5472,13 +5471,13 @@ impl Endpoint {
     //= reason=ACK-derived reset_for output provides the restarted, unsynchronized peer response; end-to-end restart test proves the sequence.
     //# A legitimate peer, after restart, would not have a TCB in the synchronized state. Thus, when the ACK arrives, the peer should send a RST segment back with the sequence number derived from the ACK field that caused the RST.
     //= https://www.rfc-editor.org/rfc/rfc7323#section-5.2
-    //= reason=Reactive RST uses (0,incoming TSval) independently of local TS configuration/negotiation when the IP payload budget permits 32 TCP bytes. At budgets 28..31 the optional TS is omitted rather than exceeding the path bound; this bounded SHOULD departure is tested for ACK/no-ACK resets. SYN-SENT and synchronized handshake rejection preserve the same echo policy.
+    //= reason=Deliberate SHOULD exception: a reactive RST carries no TSopt, like Linux tcp_v4_send_reset. Contrary to this section, Linux tcp_timewait_state_process applies PAWS (tcp_paws_reject) to RSTs for 60 s, so a peer in TIME-WAIT drops an RST whose TSval 0 is older than its TS.Recent, keeps the old connection and refuses every SYN retry from the reused port.
     //# While still under discussion, to enable research into this area it is
     //# now RECOMMENDED that when generating an <RST>, if the segment causing
     //# the <RST> to be generated contains a Timestamps option, the <RST>
     //# should also contain a Timestamps option.
     //= https://www.rfc-editor.org/rfc/rfc7323#section-5.2
-    //= reason=Reactive RST uses (0,incoming TSval) independently of local TS configuration/negotiation when the IP payload budget permits 32 TCP bytes. At budgets 28..31 the optional TS is omitted rather than exceeding the path bound; this bounded SHOULD departure is tested for ACK/no-ACK resets. SYN-SENT and synchronized handshake rejection preserve the same echo policy.
+    //= reason=Deliberate SHOULD exception: a reactive RST carries no TSopt, like Linux tcp_v4_send_reset. Contrary to this section, Linux tcp_timewait_state_process applies PAWS (tcp_paws_reject) to RSTs for 60 s, so a peer in TIME-WAIT drops an RST whose TSval 0 is older than its TS.Recent, keeps the old connection and refuses every SYN retry from the reused port.
     //# In the <RST> segment,
     //# SEG.TSecr SHOULD be set to SEG.TSval from the incoming segment and
     //# SEG.TSval SHOULD be set to zero.
@@ -5558,31 +5557,11 @@ impl Endpoint {
             window: 0,
             urgent_pointer: 0,
         };
-        let echo = segment
-            .options
-            .timestamps
-            .map(|ts| ts.0)
-            .filter(|_| self.config.connection.send_ip_payload_limit >= 32);
         self.control.push_back(ControlPacket {
             ip: IpMetadata { source: ip.destination, destination: ip.source },
             header,
             ipv4_options: OutgoingIpv4Options { source_route: route, ..OutgoingIpv4Options::default() },
-            //= https://www.rfc-editor.org/rfc/rfc7323#section-5.2
-            //= reason=Reactive RST uses (0,incoming TSval) independently of local TS configuration/negotiation when the IP payload budget permits 32 TCP bytes. At budgets 28..31 the optional TS is omitted rather than exceeding the path bound; this bounded SHOULD departure is tested for ACK/no-ACK resets. SYN-SENT and synchronized handshake rejection preserve the same echo policy.
-            //# While still under discussion, to enable research into this area it is
-            //# now RECOMMENDED that when generating an <RST>, if the segment causing
-            //# the <RST> to be generated contains a Timestamps option, the <RST>
-            //# should also contain a Timestamps option.
-            //= https://www.rfc-editor.org/rfc/rfc7323#section-5.2
-            //= reason=Reactive RST uses (0,incoming TSval) independently of local TS configuration/negotiation when the IP payload budget permits 32 TCP bytes. At budgets 28..31 the optional TS is omitted rather than exceeding the path bound; this bounded SHOULD departure is tested for ACK/no-ACK resets. SYN-SENT and synchronized handshake rejection preserve the same echo policy.
-            //# In the <RST> segment,
-            //# SEG.TSecr SHOULD be set to SEG.TSval from the incoming segment and
-            //# SEG.TSval SHOULD be set to zero.
-            options: wire::Options {
-                timestamps: echo.map(|e| (0, e)),
-                ..wire::Options::default()
-            },
-            is_reset: true,
+            options: wire::Options::default(),
             hop_limit: self.config.hop_limit,
             dscp: self.config.dscp,
             mark: 0,
@@ -5717,7 +5696,6 @@ impl Endpoint {
             header,
             ipv4_options: OutgoingIpv4Options { source_route: route, ..OutgoingIpv4Options::default() },
             options,
-            is_reset: false,
             hop_limit: listener_hop_limit.unwrap_or(self.config.hop_limit),
             dscp: listener_dscp.unwrap_or(default_dscp),
             mark: listener_mark,
@@ -11915,41 +11893,24 @@ impl Endpoint {
                     entry.path_budget = budget;
                 }
                 let mut option_bytes = [0u8; 40];
-                let mut option_len = wire::write_options(&entry.options, &mut option_bytes);
+                let option_len = wire::write_options(&entry.options, &mut option_bytes);
                 if let Some(budget) = self.stateless_tcp_budget(
                     entry.ip,
                     entry.ipv4_options,
                     entry.path_header,
                     entry.path_budget,
-                )? {
-                    if budget < 20 {
-                        self.control.pop_front();
-                        self.oversized_control += 1;
-                        self.drop_reply(DropReason::PktTooBig, entry.ip, entry.header);
-                        continue;
-                    }
-                    if budget < 20 + option_len as u32 {
-                        if entry.is_reset {
-                            entry.options.timestamps = None;
-                            option_len = 0;
-                        } else {
-                            self.control.pop_front();
-                            self.oversized_control += 1;
-                            self.drop_reply(DropReason::PktTooBig, entry.ip, entry.header);
-                            continue;
-                        }
-                    }
+                )? && budget < 20 + option_len as u32
+                {
+                    self.control.pop_front();
+                    self.oversized_control += 1;
+                    self.drop_reply(DropReason::PktTooBig, entry.ip, entry.header);
+                    continue;
                 }
                 if packet_limit < 20 + option_len {
-                    if entry.is_reset && packet_limit >= 20 {
-                        entry.options.timestamps = None;
-                        option_len = 0;
-                    } else {
-                        self.control.pop_front();
-                        self.oversized_control += 1;
-                        self.drop_reply(DropReason::PktTooBig, entry.ip, entry.header);
-                        continue;
-                    }
+                    self.control.pop_front();
+                    self.oversized_control += 1;
+                    self.drop_reply(DropReason::PktTooBig, entry.ip, entry.header);
+                    continue;
                 }
                 let partial = self.config.connection.tcp_checksum_offload;
                 let len = wire::encode_with(
@@ -12739,13 +12700,12 @@ mod endpoint_mtu_update_tests {
         .unwrap()
     }
 
-    fn push_rr_rst(e: &mut Endpoint, echo: Option<u32>) {
+    fn push_rr_rst(e: &mut Endpoint) {
         e.control.push_back(ControlPacket {
             ip: IpMetadata { source: "192.0.2.1".parse().unwrap(), destination: "192.0.2.2".parse().unwrap() },
             header: Header { source_port: 1, destination_port: 2, sequence: 0, acknowledgment: 0, flags: RST, ae: false, window: 0, urgent_pointer: 0 },
             ipv4_options: OutgoingIpv4Options { record_route_slots: Some(9), ..Default::default() },
-            options: wire::Options { timestamps: echo.map(|ts| (0, ts)), ..wire::Options::default() },
-            is_reset: true,
+            options: wire::Options::default(),
             hop_limit: e.config.hop_limit,
             dscp: e.config.dscp,
             mark: 0,
@@ -12807,20 +12767,20 @@ mod endpoint_mtu_update_tests {
         // 3) Default route ceiling and updated template bound stateless replies.
         for route in [None, Some(68), Some(80)] {
             let mut e = ep(route);
-            push_rr_rst(&mut e, Some(100));
+            push_rr_rst(&mut e);
             let mut buf = [0; 256];
             let out = e.poll_transmit(1, &mut buf, 16).unwrap().packet;
             if route == Some(68) {
                 assert!(out.is_none());
             } else {
                 let out = out.unwrap();
-                assert!(out.len == if route.is_some() { 20 } else { 32 } && 60 + out.len <= route.unwrap_or(1500) as usize);
+                assert!(out.len == 20 && 60 + out.len <= route.unwrap_or(1500) as usize);
                 assert_eq!(wire::parse(out.ip, &buf[..out.len]).unwrap().header.flags, RST);
             }
             assert!(e.control.is_empty());
         }
         let mut e = ep(None);
-        push_rr_rst(&mut e, None);
+        push_rr_rst(&mut e);
         e.set_endpoint_first_hop_mtu(1, 68).unwrap();
         assert!(e.poll_transmit(1, &mut [0; 256], 16).unwrap().packet.is_none() && e.control.is_empty());
         assert_eq!((e.oversized_control_replies(), e.drop_counts()[DropReason::PktTooBig], e.drop_counts().total()), (1, 1, 1));

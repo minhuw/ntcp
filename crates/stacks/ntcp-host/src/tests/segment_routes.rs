@@ -337,7 +337,7 @@ fn tcp_probes_gso_shared_admission_and_stateless_replies_over_srh() {
     let rep = emit_routed(&mut a, 3).unwrap();
     assert_eq!((rep.len(), rep[6], rep[1472 + 13]), (1492, 43, ntcp::wire::RST | ntcp::wire::ACK));
     input(&mut a, 4, &closed_syn(unfit, local, 1762)).unwrap(); input(&mut a, 5, &closed_syn(ordinary, local, 1763)).unwrap();
-    assert_eq!((emit_routed(&mut a, 6).unwrap().len(), a.1.oversized_control_replies()), (72, 1));
+    assert_eq!((emit_routed(&mut a, 6).unwrap().len(), a.1.oversized_control_replies()), (60, 1));
     a.0.remove_route(r88).unwrap();
     let r_ord = { let r = route(&a, remote.ip()); a.0.add_route(r).unwrap() };
     input(&mut a, 7, &closed_syn(remote, local, 1771)).unwrap();
@@ -348,5 +348,5 @@ fn tcp_probes_gso_shared_admission_and_stateless_replies_over_srh() {
     let r89 = add_sr(&mut a, remote.ip(), &many(89));
     input(&mut a, 9, &closed_syn(remote, local, 1772)).unwrap();
     let ro = route(&a, remote.ip()); a.0.replace_route(r89, ro).unwrap();
-    assert_eq!((emit_routed(&mut a, 10).unwrap().len(), a.1.oversized_control_replies()), (72, 1));
+    assert_eq!((emit_routed(&mut a, 10).unwrap().len(), a.1.oversized_control_replies()), (60, 1));
 }

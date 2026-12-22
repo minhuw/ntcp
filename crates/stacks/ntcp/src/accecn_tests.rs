@@ -2396,6 +2396,46 @@ fn rfc9768_simultaneous_open_plain_synack_disables_ect() {
 }
 
 #[test]
+fn rfc9768_handshake_conflict_resets_carry_no_timestamps() {
+    // The conflicting segment draws a reactive RST: no TSopt, though that segment carries one,
+    // whether or not timestamps are negotiated.
+    let t = tuple();
+    for timestamps in [false, true] {
+        let cfg = ConnectionConfig { timestamps, ..accecn_cfg() };
+        let mk = |ip, h: Header, flags, ack, ace, tsval| {
+            let mut h = Header { flags, acknowledgment: ack, ..h };
+            h.set_ace(ace);
+            raw_seg(ip, h, &Options { mss: Some(1000), timestamps: Some((tsval, 0)), ..Options::default() }, &[])
+        };
+        let peer_h = |t: Tuple| Header {
+            source_port: t.local.port(), destination_port: t.remote.port(),
+            sequence: 5000, acknowledgment: 0, flags: SYN, ae: false, window: 32_768, urgent_pointer: 0,
+        };
+
+        // SYN-RECEIVED from LISTEN: AccECN SYN, then a Classic ECN SYN.
+        let syn = mk(ip_of(t), peer_h(t), SYN, 0, 0b111, 7);
+        let mut srv = Connection::passive_with_tc(reverse(t), cfg.clone(), 1000, 1, &wire::parse(ip_of(t), &syn).unwrap(), 0).unwrap();
+        let (sa, _) = tx_conn(&mut srv, 1).unwrap();
+        assert_eq!(wire::parse(ip_of(reverse(t)), &sa).unwrap().options.timestamps.is_some(), timestamps);
+        rx_conn(&mut srv, ip_of(t), 2, 0, &mk(ip_of(t), peer_h(t), SYN, 0, 0b011, 8));
+        let (rst, _) = tx_conn(&mut srv, 2).unwrap();
+        let s = wire::parse(ip_of(reverse(t)), &rst).unwrap();
+        assert_eq!((s.header.flags, s.header.sequence, s.header.acknowledgment, s.raw_options.len()), (wire::RST | ACK, 1001, 5001, 0));
+
+        // Simultaneous open: AccECN SYN, then a Classic ECN SYN/ACK.
+        let mut cli = Connection::active(t, cfg.clone(), 1000, 1).unwrap();
+        let _ = tx_conn(&mut cli, 1).unwrap();
+        let (r, ip) = (peer_h(reverse(t)), ip_of(reverse(t)));
+        rx_conn(&mut cli, ip, 2, 0, &mk(ip, r, SYN, 0, 0b111, 7));
+        let _ = tx_conn(&mut cli, 2).unwrap();
+        rx_conn(&mut cli, ip, 3, 0, &mk(ip, r, SYN | ACK, 1001, 0b001, 8));
+        let (rst, _) = tx_conn(&mut cli, 3).unwrap();
+        let s = wire::parse(ip_of(t), &rst).unwrap();
+        assert_eq!((s.header.flags, s.header.sequence, s.header.acknowledgment, s.raw_options.len()), (wire::RST, 1001, 0, 0));
+    }
+}
+
+#[test]
 fn rfc9768_handshake_syn_000_111_011_resets_connection() {
     // Regression [AccECN P2 #8]: handshake SYN sequence 000 -> 111 -> 011 (and 000 -> 011 -> 111)
     // MUST still detect the Classic vs AccECN conflict per RFC 9768 §3.1.5 and emit RST!

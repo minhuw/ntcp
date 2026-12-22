@@ -1814,14 +1814,14 @@ fn checksum_errors_listen_drops_syn_burst_and_accept_queue_overflow() {
 #[test]
 //= https://www.rfc-editor.org/rfc/rfc7323#section-5.2
 //= type=test
-//= reason=Reactive RST uses (0,incoming TSval) independently of local TS configuration/negotiation when the IP payload budget permits 32 TCP bytes. At budgets 28..31 the optional TS is omitted rather than exceeding the path bound; this bounded SHOULD departure is tested for ACK/no-ACK resets. SYN-SENT and synchronized handshake rejection preserve the same echo policy.
+//= reason=Deliberate SHOULD exception: a reactive RST carries no TSopt, like Linux tcp_v4_send_reset. Contrary to this section, Linux tcp_timewait_state_process applies PAWS (tcp_paws_reject) to RSTs for 60 s, so a peer in TIME-WAIT drops an RST whose TSval 0 is older than its TS.Recent, keeps the old connection and refuses every SYN retry from the reused port.
 //# While still under discussion, to enable research into this area it is
 //# now RECOMMENDED that when generating an <RST>, if the segment causing
 //# the <RST> to be generated contains a Timestamps option, the <RST>
 //# should also contain a Timestamps option.
 //= https://www.rfc-editor.org/rfc/rfc7323#section-5.2
 //= type=test
-//= reason=Reactive RST uses (0,incoming TSval) independently of local TS configuration/negotiation when the IP payload budget permits 32 TCP bytes. At budgets 28..31 the optional TS is omitted rather than exceeding the path bound; this bounded SHOULD departure is tested for ACK/no-ACK resets. SYN-SENT and synchronized handshake rejection preserve the same echo policy.
+//= reason=Deliberate SHOULD exception: a reactive RST carries no TSopt, like Linux tcp_v4_send_reset. Contrary to this section, Linux tcp_timewait_state_process applies PAWS (tcp_paws_reject) to RSTs for 60 s, so a peer in TIME-WAIT drops an RST whose TSval 0 is older than its TS.Recent, keeps the old connection and refuses every SYN retry from the reused port.
 //# In the <RST> segment,
 //# SEG.TSecr SHOULD be set to SEG.TSval from the incoming segment and
 //# SEG.TSval SHOULD be set to zero.
@@ -1830,8 +1830,8 @@ fn timestamps_endpoint_config_ipv4_budget_paws_and_tw_return_route() {
     let mut cfg = cfg_with(|c| { c.connection.timestamps = true; c.connection.send_ip_payload_limit = 39; });
     assert!(matches!(Endpoint::new(cfg.clone(), [1; 32], 0, test_policy), Err(EndpointError::Connection(Error::InvalidArgument))));
     cfg.connection.send_ip_payload_limit = 40; let (mut b, h) = (ep(cfg, 1), raw_hdr(remote.port(), local.port(), 0, 0, 0));
-    b.input(1_000, ip, &tw_segment(ip, h, 123, 0, wire::SYN, Some((77, 0)))).unwrap(); assert!(b.poll_transmit(1_000, &mut [0; 31], 16).is_err());
-    let rst = packets(&mut b, 1_000); let s = seg(&rst[0]); assert_eq!((rst.len(), s.options.timestamps, s.header.flags), (1, Some((0, 77)), wire::RST | wire::ACK));
+    b.input(1_000, ip, &tw_segment(ip, h, 123, 0, wire::SYN, Some((77, 0)))).unwrap(); assert!(b.poll_transmit(1_000, &mut [0; 19], 16).is_err());
+    let rst = packets(&mut b, 1_000); let s = seg(&rst[0]); assert_eq!((rst.len(), s.options.timestamps, s.header.flags), (1, None, wire::RST | wire::ACK));
 
     let mut cfg = cfg_with(|c| { c.connection.timestamps = true; c.ipv4_options_enabled = true; c.connection.send_ip_payload_limit = 79; });
     assert!(matches!(Endpoint::new(cfg.clone(), [1; 32], 0, test_policy), Err(EndpointError::Connection(Error::InvalidArgument))));
@@ -2233,14 +2233,14 @@ fn dsack_rfc5961_restart_and_challenge_budget() {
 #[test]
 //= https://www.rfc-editor.org/rfc/rfc7323#section-5.2
 //= type=test
-//= reason=Reactive RST uses (0,incoming TSval) independently of local TS configuration/negotiation when the IP payload budget permits 32 TCP bytes. At budgets 28..31 the optional TS is omitted rather than exceeding the path bound; this bounded SHOULD departure is tested for ACK/no-ACK resets. SYN-SENT and synchronized handshake rejection preserve the same echo policy.
+//= reason=Deliberate SHOULD exception: a reactive RST carries no TSopt, like Linux tcp_v4_send_reset. Contrary to this section, Linux tcp_timewait_state_process applies PAWS (tcp_paws_reject) to RSTs for 60 s, so a peer in TIME-WAIT drops an RST whose TSval 0 is older than its TS.Recent, keeps the old connection and refuses every SYN retry from the reused port.
 //# While still under discussion, to enable research into this area it is
 //# now RECOMMENDED that when generating an <RST>, if the segment causing
 //# the <RST> to be generated contains a Timestamps option, the <RST>
 //# should also contain a Timestamps option.
 //= https://www.rfc-editor.org/rfc/rfc7323#section-5.2
 //= type=test
-//= reason=Reactive RST uses (0,incoming TSval) independently of local TS configuration/negotiation when the IP payload budget permits 32 TCP bytes. At budgets 28..31 the optional TS is omitted rather than exceeding the path bound; this bounded SHOULD departure is tested for ACK/no-ACK resets. SYN-SENT and synchronized handshake rejection preserve the same echo policy.
+//= reason=Deliberate SHOULD exception: a reactive RST carries no TSopt, like Linux tcp_v4_send_reset. Contrary to this section, Linux tcp_timewait_state_process applies PAWS (tcp_paws_reject) to RSTs for 60 s, so a peer in TIME-WAIT drops an RST whose TSval 0 is older than its TS.Recent, keeps the old connection and refuses every SYN retry from the reused port.
 //# In the <RST> segment,
 //# SEG.TSecr SHOULD be set to SEG.TSval from the incoming segment and
 //# SEG.TSval SHOULD be set to zero.
@@ -2275,7 +2275,7 @@ fn timestamp_privacy_echo_rtt_reactive_reset_tw_offset_and_sharing() {
         let mut e = ep(cfg_with(|c| c.connection.send_ip_payload_limit = budget), 3);
         e.input(1_000, syn.0, &tw_segment(syn.0, h, 123, 456, fl, Some((77, 0)))).unwrap();
         let r = packets(&mut e, 1_000).pop().unwrap(); let s = seg(&r);
-        assert_eq!((s.options.timestamps, s.header.flags), ((budget >= 32).then_some((0, 77)), if fl == wire::ACK { wire::RST } else { wire::RST | wire::ACK }));
+        assert_eq!((s.options.timestamps, s.header.flags), (None, if fl == wire::ACK { wire::RST } else { wire::RST | wire::ACK }));
     } }
     for gran in [Milliseconds, Microseconds] { for payload in [b"".as_slice(), b"data".as_slice()] {
         let (mut b, _, old, ip, h, ts) = time_wait_endpoint(cfg_with(|c| { c.connection.timestamps = true; c.connection.timestamp_granularity = gran; }));
@@ -2303,6 +2303,51 @@ fn timestamp_privacy_echo_rtt_reactive_reset_tw_offset_and_sharing() {
     b.input(t1, ip, &tw_segment(ip, to_srv, 5_000, 0, wire::SYN, Some((9, 0)))).unwrap(); assert_eq!(tsval(&packets(&mut b, t1).pop().unwrap()), s0.wrapping_add(100));
     b.input(t1, ip, &tw_segment(ip, wire::Header { destination_port: other_p.port(), ..to_srv }, 5_000, 0, wire::SYN, Some((9, 0)))).unwrap();
     assert_ne!(tsval(&packets(&mut b, t1).pop().unwrap()), s0.wrapping_add(100));
+}
+
+#[test]
+//= https://www.rfc-editor.org/rfc/rfc7323#section-5.2
+//= type=test
+//= reason=Deliberate SHOULD exception: a reactive RST carries no TSopt, like Linux tcp_v4_send_reset. Contrary to this section, Linux tcp_timewait_state_process applies PAWS (tcp_paws_reject) to RSTs for 60 s, so a peer in TIME-WAIT drops an RST whose TSval 0 is older than its TS.Recent, keeps the old connection and refuses every SYN retry from the reused port.
+//# While still under discussion, to enable research into this area it is
+//# now RECOMMENDED that when generating an <RST>, if the segment causing
+//# the <RST> to be generated contains a Timestamps option, the <RST>
+//# should also contain a Timestamps option.
+//= https://www.rfc-editor.org/rfc/rfc7323#section-5.2
+//= type=test
+//= reason=Deliberate SHOULD exception: a reactive RST carries no TSopt, like Linux tcp_v4_send_reset. Contrary to this section, Linux tcp_timewait_state_process applies PAWS (tcp_paws_reject) to RSTs for 60 s, so a peer in TIME-WAIT drops an RST whose TSval 0 is older than its TS.Recent, keeps the old connection and refuses every SYN retry from the reused port.
+//# In the <RST> segment,
+//# SEG.TSecr SHOULD be set to SEG.TSval from the incoming segment and
+//# SEG.TSval SHOULD be set to zero.
+fn reactive_resets_carry_no_options() {
+    let ((local, remote), cfg) = (addresses(), cfg_with(|c| c.connection.timestamps = true));
+    let (to_client, to_server, server) = (ip_meta(remote, local), ip_meta(local, remote), raw_hdr(remote.port(), local.port(), 0, 0, 0));
+    let bare = |out: Vec<(IpMetadata, Vec<u8>)>, flags, seq, ack| {
+        let s = seg(&out[0]);
+        assert_eq!((out.len(), out[0].1.len(), s.raw_options.len()), (1, 20, 0));
+        assert_eq!((s.header.flags, s.header.sequence, s.header.acknowledgment, s.header.window), (flags, seq, ack, 0));
+    };
+    for ts in [None, Some((77, 5))] {
+        // SYN-SENT: the ACK of a peer whose TIME-WAIT still holds this tuple's previous connection.
+        let mut a = ep(cfg.clone(), 1); let id = a.connect(1_000, local, remote).unwrap();
+        let syn = hdr(&packets(&mut a, 1_000)[0]); let old = syn.sequence.wrapping_sub(5_000);
+        a.input(2_000, to_client, &tw_segment(to_client, syn, 9_000, old, wire::ACK, ts)).unwrap();
+        bare(packets(&mut a, 2_000), wire::RST, old, 0); assert_eq!(a.state(id), Ok(State::SynSent));
+        let retry = a.next_deadline().unwrap(); a.on_timeout(retry, 16).unwrap();
+        let out = packets(&mut a, retry); let s = seg(&out[0]);
+        assert_eq!((out.len(), s.header.flags & wire::SYN, s.header.sequence, s.options.timestamps.is_some()), (1, wire::SYN, syn.sequence, true));
+        // CLOSED, then LISTEN.
+        let mut b = ep(cfg.clone(), 2);
+        b.input(1_000, to_server, &tw_segment(to_server, server, 100, 0, wire::SYN, ts)).unwrap(); bare(packets(&mut b, 1_000), wire::RST | wire::ACK, 0, 101);
+        b.input(1_000, to_server, &tw_segment(to_server, server, 100, 456, wire::ACK, ts)).unwrap(); bare(packets(&mut b, 1_000), wire::RST, 456, 0);
+        b.listen(remote, 4).unwrap();
+        b.input(1_000, to_server, &tw_segment(to_server, server, 100, 456, wire::ACK, ts)).unwrap(); bare(packets(&mut b, 1_000), wire::RST, 456, 0);
+    }
+    // SYN-RECEIVED with timestamps negotiated.
+    let mut b = ep(cfg, 2); b.listen(remote, 4).unwrap();
+    b.input(1_000, to_server, &tw_segment(to_server, server, 100, 0, wire::SYN, Some((77, 0)))).unwrap(); let sa = packets(&mut b, 1_000);
+    assert!(seg(&sa[0]).options.timestamps.is_some()); let iss = hdr(&sa[0]).sequence;
+    b.input(2_000, to_server, &tw_segment(to_server, server, 101, iss, wire::ACK, Some((78, 5)))).unwrap(); bare(packets(&mut b, 2_000), wire::RST, iss, 0);
 }
 
 #[test]
@@ -2617,7 +2662,7 @@ fn close_in_syn_sent_elicits_rst_on_delayed_syn_ack() {
                             0,
                             0,
                             true,
-                            with_ts.then_some((0, peer_ts)),
+                            None,
                         )
                     );
                     assert!(packets(&mut a, 100_000).is_empty());

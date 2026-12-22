@@ -1,18 +1,18 @@
 # RFC Compliance Coverage
 
-- **Source:** Duvet 0.4.3 via [`check_rfc_coverage.py`](../../duvet/check_rfc_coverage.py) at commit `e56b65a36142d294e84aed1549a55aad1bcf5073` (`0` errors, `0` untracked, `0` TODOs).
+- **Source:** Duvet 0.4.3 via [`check_rfc_coverage.py`](../../duvet/check_rfc_coverage.py) at commit `8cb4b850bce09d36b433821421f7f7fe4e3fce80` (`0` errors, `0` untracked, `0` TODOs).
 - **Registry & Texts:** Canonical order, `Status`, and `Scope Kind` from [`rfc-scopes.toml`](../../duvet/rfc-scopes.toml); verbatim titles from SHA-256-pinned RFC texts and legacy RFC Editor metadata in [`rfc-texts.json`](../../duvet/rfc-texts.json).
-- **Legend:** `Covered = Requirements - Uncovered` (includes `Excepted` and mixed-closure spans: `2226` source+test + `539` excepted + `1` mixed = `2766`). `Scope Kind` denotes the registered audit boundary in [`rfc-scopes.toml`](../../duvet/rfc-scopes.toml), not full protocol conformance.
+- **Legend:** `Covered = Requirements - Uncovered` (includes `Excepted` and mixed-closure spans: `2222` source+test + `543` excepted + `1` mixed = `2766`). `Scope Kind` denotes the registered audit boundary in [`rfc-scopes.toml`](../../duvet/rfc-scopes.toml), not full protocol conformance.
 
 ## Summary by Scope Kind
 
 | Scope Kind | RFCs | Requirements | Covered | Excepted | Uncovered | TODOs |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `full-operative` | 26 | 2582 | 2582 | 530 | 0 | 0 |
+| `full-operative` | 26 | 2582 | 2582 | 534 | 0 | 0 |
 | `scoped-operative` | 5 | 87 | 87 | 4 | 0 | 0 |
 | `extracted-requirements` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `selected-requirements` | 30 | 97 | 97 | 5 | 0 | 0 |
-| **Total** | **61** | **2766** | **2766** | **539** | **0** | **0** |
+| **Total** | **61** | **2766** | **2766** | **543** | **0** | **0** |
 
 ## Coverage by RFC
 
@@ -27,7 +27,7 @@
 | [RFC 5681](https://www.rfc-editor.org/rfc/rfc5681) | TCP Congestion Control | Standards Track | `full-operative` | 134 | 134 | 27 | 0 | 0 |
 | [RFC 6582](https://www.rfc-editor.org/rfc/rfc6582) | The NewReno Modification to TCP's Fast Recovery Algorithm | Standards Track | `full-operative` | 35 | 35 | 6 | 0 | 0 |
 | [RFC 6928](https://www.rfc-editor.org/rfc/rfc6928) | Increasing TCP's Initial Window | Experimental | `full-operative` | 41 | 41 | 22 | 0 | 0 |
-| [RFC 7323](https://www.rfc-editor.org/rfc/rfc7323) | TCP Extensions for High Performance | Standards Track | `full-operative` | 145 | 145 | 16 | 0 | 0 |
+| [RFC 7323](https://www.rfc-editor.org/rfc/rfc7323) | TCP Extensions for High Performance | Standards Track | `full-operative` | 145 | 145 | 20 | 0 | 0 |
 | [RFC 2883](https://www.rfc-editor.org/rfc/rfc2883) | An Extension to the Selective Acknowledgement (SACK) Option for TCP | Standards Track | `full-operative` | 27 | 27 | 7 | 0 | 0 |
 | [RFC 3168](https://www.rfc-editor.org/rfc/rfc3168) | The Addition of Explicit Congestion Notification (ECN) to IP | Standards Track | `full-operative` | 185 | 185 | 92 | 0 | 0 |
 | [RFC 5961](https://www.rfc-editor.org/rfc/rfc5961) | Improving TCP's Robustness to Blind In-Window Attacks | Standards Track | `full-operative` | 64 | 64 | 14 | 0 | 0 |
@@ -79,4 +79,4 @@
 | [RFC 8511](https://www.rfc-editor.org/rfc/rfc8511) | TCP Alternative Backoff with ECN (ABE) | Experimental | `selected-requirements` | 3 | 3 | 0 | 0 | 0 |
 | [RFC 4987](https://www.rfc-editor.org/rfc/rfc4987) | TCP SYN Flooding Attacks and Common Mitigations | Informational | `selected-requirements` | 5 | 5 | 0 | 0 | 0 |
 | [RFC 8961](https://www.rfc-editor.org/rfc/rfc8961) | Requirements for Time-Based Loss Detection | Best Current Practice | `full-operative` | 31 | 31 | 7 | 0 | 0 |
-| **Total** | **61 RFCs** | — | — | **2766** | **2766** | **539** | **0** | **0** |
+| **Total** | **61 RFCs** | — | — | **2766** | **2766** | **543** | **0** | **0** |
