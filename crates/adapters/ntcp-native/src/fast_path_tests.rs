@@ -4,7 +4,7 @@
 use super::*;
 use crate::test_support::{
     BUDGET, CLIENT_MAC, FastPathHarness, SERVER_MAC, TestIo, dpdk_tso_caps, drain_all_events,
-    make_pattern, ones_complement_checksum, read_all_len, tso_caps,
+    make_pattern, ones_complement_checksum, read_all_len, tight_buffer_memory, tso_caps,
 };
 use ntcp_io::PacketLayer;
 use std::collections::VecDeque;
@@ -887,5 +887,59 @@ fn small_reply_that_regraduates_a_burst_leaves_it_repairable() {
         }
         assert_eq!(got.len(), burst.len() + reply.len(), "mtu={mtu} write_turn={write_turn}: the lost burst was not repaired");
         assert!(got == [burst, reply].concat());
+    }
+}
+
+/// The handoff of a lost flight to the cold path waits for buffer memory. A write refused in that
+/// time, or cut short before it, waits as at any full buffer: no event while the handoff is out,
+/// and `Writable` once it is through.
+#[test]
+fn writer_waiting_on_a_blocked_handoff_is_woken_when_it_is_through() {
+    for waits_before in [false, true] {
+        let mut h = FastPathHarness::builder().connect(false).port(7040).build_with(
+            |cfg| cfg.tcp.connection.receive_capacity = 262_144,
+            |cfg| {
+                cfg.tcp.connection.adaptive_ack = false;
+                cfg.tcp.connection.send_capacity = 8_192;
+                cfg.tcp.connection.send_capacity_max = 0;
+            },
+        );
+        let pairs = h.connect_n(1, false);
+        let (c, s) = pairs[0];
+        h.graduate_zero_cold_tx(&pairs);
+        drain_all_events(&mut h.server);
+        let core_slot = h.server.connections[s.slot()].value.as_ref().unwrap().core.index() as u32;
+
+        let block = [7u8; 16_384];
+        let offered = if waits_before { &block[..] } else { &block[..1_000] };
+        let sent = h.server.try_write(s, offered, WriteOptions::default()).unwrap().accepted;
+        assert_eq!(sent < offered.len(), waits_before);
+        h.server.push(s, h.now).unwrap();
+        h.to_client.borrow_mut().clear();
+        let base = h.server.endpoint.buffer_bytes();
+        let shared = tight_buffer_memory(base, base + 512, base + 1_024, base + 2_048);
+        h.server.endpoint.share_buffer_memory(&shared, 0).unwrap();
+        for _ in 0..400 {
+            if h.server.is_fast_path_handoff_pending(core_slot) { break; }
+            let now = h.tick(1_000);
+            h.server.drive(now, BUDGET).unwrap();
+        }
+        assert!(h.server.is_fast_path_handoff_pending(core_slot));
+
+        assert!(matches!(
+            h.server.try_write(s, b"more", WriteOptions::default()),
+            Err(Error::WouldBlock(BlockReason::SendBuffer))
+        ));
+        assert_eq!(drain_all_events(&mut h.server), [], "waits_before={waits_before}: nothing to write into yet");
+
+        h.server.endpoint.leave_buffer_memory();
+        let (mut got, mut woken) = (0, false);
+        for _ in 0..400 {
+            h.step(5_000);
+            got += read_all_len(&mut h.client, c).len();
+            woken |= drain_all_events(&mut h.server).contains(&Event::Writable(s));
+        }
+        assert_eq!(got, sent);
+        assert!(woken, "waits_before={waits_before}: the refused writer was never woken");
     }
 }
