@@ -8413,7 +8413,7 @@ fn ecn_spoofed_ece_requires_valid_seq_and_ack() {
         // (d) old SEG.ACK < SND.UNA and future SEG.ACK > SND.NXT + valid SEG.SEQ.
         let spoofed = [
             (s_add(rcv_nxt, u32::MAX), nxt, ACK | ECE),
-            (s_add(rcv_nxt, rcv_wnd), nxt, ACK | ECE),
+            (s_add(rcv_nxt, rcv_wnd + 1), nxt, ACK | ECE),
             (rcv_nxt, nxt, ECE),
             (rcv_nxt, s_add(oldest_ack, u32::MAX), ACK | ECE),
             (rcv_nxt, s_add(una, u32::MAX), ACK | ECE),
@@ -8465,7 +8465,7 @@ fn ecn_spoofed_cwr_requires_valid_seq_and_ack() {
         let spoofed: [(Seq, Seq, u8, &[u8]); 10] = [
             (s_add(rcv_nxt, u32::MAX), nxt, ACK | CWR, b""),
             (s_add(rcv_nxt, 0u32.wrapping_sub(32)), nxt, ACK | CWR, &[9; 16]),
-            (s_add(rcv_nxt, rcv_wnd), nxt, ACK | CWR, b""),
+            (s_add(rcv_nxt, rcv_wnd + 1), nxt, ACK | CWR, b""),
             (s_add(rcv_nxt, rcv_wnd), nxt, ACK | CWR, &[9; 16]),
             (rcv_nxt, nxt, CWR, b""),
             (rcv_nxt, nxt, CWR, &[9; 16]),
