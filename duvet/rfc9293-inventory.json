@@ -829,7 +829,7 @@
       "section": "3.4",
       "quote": "+=========+=========+======================================+ | Segment | Receive | Test | | Length | Window | | +=========+=========+======================================+ | 0 | 0 | SEG.SEQ = RCV.NXT | +---------+---------+--------------------------------------+ | 0 | >0 | RCV.NXT =< SEG.SEQ < RCV.NXT+RCV.WND | +---------+---------+--------------------------------------+ | >0 | 0 | not acceptable | +---------+---------+--------------------------------------+ | >0 | >0 | RCV.NXT =< SEG.SEQ < RCV.NXT+RCV.WND | | | | | | | | or | | | | | | | | RCV.NXT =< SEG.SEQ+SEG.LEN-1 < | | | | RCV.NXT+RCV.WND | +---------+---------+--------------------------------------+ Table 5: Segment Acceptability Tests",
       "status": "covered",
-      "reason": "Connection::input_slow implements all four cases of Table 5 (len=0/wnd=0, len=0/wnd>0, len>0/wnd=0, len>0/wnd>0); receive_acceptability_edges_trim_duplicates_and_wrap and table5_and_table6_zero_len_positive_window_acceptability_across_wrap cover all four cases and exact boundaries across sequence wrap.",
+      "reason": "Connection::input_slow implements all four cases of Table 5 (len=0/wnd=0, len=0/wnd>0, len>0/wnd=0, len>0/wnd>0); receive_acceptability_edges_trim_duplicates_and_wrap and table5_and_table6_zero_len_positive_window_acceptability_across_wrap cover all four cases and exact boundaries across sequence wrap. Deliberate difference, as in Linux: a segment without data is acceptable right at RCV.NXT+RCV.WND too (an_ack_from_the_right_window_edge_is_used).",
       "target": "https://www.rfc-editor.org/rfc/rfc9293#section-3.4",
       "evidence": [
         "crates/stacks/ntcp/src/connection.rs::} else if len == 0 {",
@@ -5710,7 +5710,7 @@
       "section": "3.10.7.4",
       "quote": "There are four cases for the acceptability test for an incoming segment: +=========+=========+======================================+ | Segment | Receive | Test | | Length | Window | | +=========+=========+======================================+ | 0 | 0 | SEG.SEQ = RCV.NXT | +---------+---------+--------------------------------------+ | 0 | >0 | RCV.NXT =< SEG.SEQ < | | | | RCV.NXT+RCV.WND | +---------+---------+--------------------------------------+ | >0 | 0 | not acceptable | +---------+---------+--------------------------------------+ | >0 | >0 | RCV.NXT =< SEG.SEQ < | | | | RCV.NXT+RCV.WND | | | | | | | | or | | | | | | | | RCV.NXT =< SEG.SEQ+SEG.LEN-1 | | | | < RCV.NXT+RCV.WND | +---------+---------+--------------------------------------+ Table 6: Segment Acceptability Tests",
       "status": "covered",
-      "reason": "Connection::input_slow implements all four Table 6 receive-window acceptability cases across wrap; receive_acceptability_edges_trim_duplicates_and_wrap and table5_and_table6_zero_len_positive_window_acceptability_across_wrap verify all four cases including exact Case 2 boundaries.",
+      "reason": "Connection::input_slow implements all four Table 6 receive-window acceptability cases across wrap; receive_acceptability_edges_trim_duplicates_and_wrap and table5_and_table6_zero_len_positive_window_acceptability_across_wrap verify all four cases including exact Case 2 boundaries. Deliberate difference, as in Linux: a segment without data is acceptable right at RCV.NXT+RCV.WND too (an_ack_from_the_right_window_edge_is_used).",
       "target": "https://www.rfc-editor.org/rfc/rfc9293#section-3.10.7.4",
       "evidence": [
         "crates/stacks/ntcp/src/connection.rs::fn input_slow(",
