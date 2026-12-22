@@ -943,3 +943,42 @@ fn writer_waiting_on_a_blocked_handoff_is_woken_when_it_is_through() {
         assert!(woken, "waits_before={waits_before}: the refused writer was never woken");
     }
 }
+
+/// Two requests that arrive swapped leave the receiver a report of the gap that the second one has
+/// closed again. The next departure settles it, also when it is a TSO group.
+#[test]
+fn tso_group_settles_the_report_of_a_closed_gap() {
+    let mut h = FastPathHarness::builder().burst(false).server_tso(Some(dpdk_tso_caps())).build_with(
+        |cfg| cfg.tcp.connection.receive_capacity = 262_144,
+        |cfg| {
+            cfg.tcp.connection.send_capacity = 262_144;
+            cfg.tcp.connection.send_capacity_max = 0;
+        },
+    );
+    h.client.set_nodelay(h.c, true).unwrap();
+    h.server.set_nodelay(h.s, true).unwrap();
+    let reply = make_pattern(131_072, 7, 1);
+    assert_eq!(h.server.try_write(h.s, &reply, WriteOptions::default()).unwrap().accepted, reply.len());
+    let mut got = Vec::new();
+    h.step(100);
+    got.extend_from_slice(&h.read_client_str());
+    h.client.drive(h.now, BUDGET).unwrap();
+    for request in [b"first ", b"second"] {
+        h.client.write_turn(h.c, request, true, || h.now).unwrap();
+    }
+    let frames = h.to_server.borrow().len();
+    h.to_server.borrow_mut().swap(frames - 2, frames - 1);
+    let groups = h.server.stack_counters().segmented;
+    let now = h.tick(100);
+    h.server.drive(now, BUDGET).unwrap();
+    assert!(h.server.stack_counters().segmented > groups);
+    // The group's cumulative ACK is all the report the client still needs.
+    h.client.drive(now, BUDGET).unwrap();
+    assert_eq!(h.client.transport_info(h.c).unwrap().unacked, 0);
+    assert_eq!(h.read_server_str(), b"first second");
+    for _ in 0..200 {
+        h.step(1_000);
+        got.extend_from_slice(&h.read_client_str());
+    }
+    assert!(got == reply);
+}
