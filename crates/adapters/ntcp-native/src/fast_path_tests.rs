@@ -740,3 +740,52 @@ fn tso_enabled_network_uses_offer_fresh_for_single_segment_and_tso_for_multi_seg
         assert!(pair.client_stats.tso_calls.get() >= 1 && pair.client.stack_counters().segmented >= 1);
     }
 }
+
+/// A writer refused on the fast path still waits when a loss hands its connection to the cold
+/// path, and the ACK that repairs the loss puts the connection back on the fast path. A reply
+/// written before `Writable` is drained takes the room again: the fast ACKs of that reply owe the
+/// writer its event as if it had never left.
+#[test]
+fn writer_waiting_across_the_cold_path_is_woken_by_fast_acks() {
+    let mut h = FastPathHarness::builder().build_with(
+        |cfg| cfg.tcp.connection.receive_capacity = 262_144,
+        |cfg| {
+            cfg.tcp.connection.send_capacity = 65_536;
+            cfg.tcp.connection.send_capacity_max = 0;
+        },
+    );
+    h.client.set_nodelay(h.c, true).unwrap();
+    h.server.set_nodelay(h.s, true).unwrap();
+    h.graduate_adaptive_ack();
+    h.warm_cwnd(100_000, false);
+    drain_all_events(&mut h.server);
+    let block = [7u8; 65_536];
+    let mut out = [Event::NetworkStopped; 4];
+
+    // The full buffer cuts the write short, and its first segment is lost.
+    assert!(h.server.try_write(h.s, &block, WriteOptions::default()).unwrap().accepted < block.len());
+    let now = h.tick(10);
+    h.server.drive(now, BUDGET).unwrap();
+    h.to_client.borrow_mut().pop_front().unwrap();
+    h.step(500);
+    assert!(!h.server_fast_ok());
+
+    // The repair is acknowledged together with a request, which is drained first.
+    h.client.try_write(h.c, b"request", WriteOptions::default()).unwrap();
+    h.step(500);
+    let report = h.server.drain_events(&mut out);
+    assert_eq!((&out[..report.written], report.more), (&[Event::Readable(h.s)][..], true));
+    assert_eq!(h.read_server_str(), b"request");
+    assert_eq!(h.server.try_write(h.s, &block[..48_000], WriteOptions::default()).unwrap().accepted, 48_000);
+    assert!(h.server_fast_ok());
+    assert_eq!(drain_all_events(&mut h.server), []);
+
+    let mut woken = false;
+    for _ in 0..40 {
+        h.step(500);
+        h.read_client_str();
+        woken |= drain_all_events(&mut h.server).contains(&Event::Writable(h.s));
+    }
+    assert_eq!(h.server.transport_info(h.s).unwrap().send_used, 0);
+    assert!(h.server_fast_ok() && woken, "the empty send buffer never woke its writer");
+}
