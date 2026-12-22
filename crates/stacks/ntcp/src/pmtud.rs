@@ -506,7 +506,7 @@ impl DiscoveryState {
         self.known_matching(seq, size, header, candidate, true).map(|p| (p.start, p.end))
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     pub(crate) fn sent_records(&self) -> Vec<(u32, u32, u32, u16)> {
         self.sent
             .iter()

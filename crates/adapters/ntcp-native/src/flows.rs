@@ -16,10 +16,9 @@ use std::{
     },
 };
 
-/// Pure, deterministic 4-tuple ownership, redirect, and pending-cookie state
-/// machine kernel shared directly by [`SharedFlows`]/`driver` and formal
-/// `stateright` BFS verification (zero spec-to-code gap).
-pub mod ownership_kernel {
+/// Internal crate-private 4-tuple ownership, redirect, and pending-cookie
+/// decision kernel used by [`SharedFlows`] and `driver`.
+pub(crate) mod ownership_kernel {
     /// Snapshot of a single 4-tuple's in-flight pending-cookie state as seen by
     /// worker `me`.
     #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
@@ -27,7 +26,6 @@ pub mod ownership_kernel {
         pub target: Option<usize>,
         pub target_gen: u8,
         pub owner_claimed: bool,
-        pub total_refs: u32,
         pub me_refs: u32,
     }
 
@@ -45,7 +43,6 @@ pub mod ownership_kernel {
         None,
         InsertHolder { holder: usize },
         InsertHolderAndClearPending { holder: usize },
-        RemoveHolder { holder: usize },
         InsertPending { target: usize },
         AddPendingRef { member: usize },
         AddPendingRefAndSetTarget { member: usize, target: usize, target_gen: u8 },
@@ -116,195 +113,6 @@ pub mod ownership_kernel {
     pub enum ClaimDecision {
         Accepted { hold_redirect: bool },
         Rejected,
-    }
-
-    /// Canonical `Clone + Eq + Hash` per-flow ownership state for model
-    /// checking (`stateright`), executing the exact [`FlowMutation`]s produced
-    /// by the kernel decision functions.
-    #[derive(Clone, Debug, Default, Eq, PartialEq, Hash)]
-    pub struct KernelPending {
-        pub target: Option<usize>,
-        pub target_gen: u8,
-        pub owner_claimed: bool,
-        /// Sorted `(member, count)` refcount table (`count > 0`).
-        pub holders: Vec<(usize, u32)>,
-    }
-
-    impl KernelPending {
-        pub fn total_refs(&self) -> u32 {
-            self.holders.iter().map(|&(_, c)| c).sum()
-        }
-
-        pub fn member_refs(&self, member: usize) -> u32 {
-            self.holders
-                .binary_search_by_key(&member, |&(m, _)| m)
-                .map_or(0, |pos| self.holders[pos].1)
-        }
-
-        fn add_ref(&mut self, member: usize) {
-            match self.holders.binary_search_by_key(&member, |&(m, _)| m) {
-                Ok(pos) => self.holders[pos].1 = self.holders[pos].1.saturating_add(1),
-                Err(pos) => self.holders.insert(pos, (member, 1)),
-            }
-        }
-
-        fn sub_ref(&mut self, member: usize) -> bool {
-            if let Ok(pos) = self.holders.binary_search_by_key(&member, |&(m, _)| m) {
-                if self.holders[pos].1 <= 1 {
-                    self.holders.remove(pos);
-                } else {
-                    self.holders[pos].1 -= 1;
-                }
-                true
-            } else {
-                false
-            }
-        }
-    }
-
-    /// Canonical `Clone + Eq + Hash` per-4-tuple ownership record in the RSS
-    /// owner's slot.
-    #[derive(Clone, Debug, Default, Eq, PartialEq, Hash)]
-    pub struct KernelFlow {
-        pub holder: Option<usize>,
-        pub pending: Option<KernelPending>,
-    }
-
-    impl KernelFlow {
-        pub fn snapshot(&self, me: usize) -> FlowRecord {
-            FlowRecord {
-                holder: self.holder,
-                pending: self.pending.as_ref().map(|p| PendingSnapshot {
-                    target: p.target,
-                    target_gen: p.target_gen,
-                    owner_claimed: p.owner_claimed,
-                    total_refs: p.total_refs(),
-                    me_refs: p.member_refs(me),
-                }),
-            }
-        }
-
-        pub fn pending_total(&self) -> u32 {
-            self.pending.as_ref().map_or(0, KernelPending::total_refs)
-        }
-
-        pub fn apply(&mut self, mutation: FlowMutation) {
-            match mutation {
-                FlowMutation::None => {}
-                FlowMutation::InsertHolder { holder } => {
-                    if self.holder.is_none() {
-                        self.holder = Some(holder);
-                    }
-                }
-                FlowMutation::InsertHolderAndClearPending { holder } => {
-                    if self.holder.is_none() {
-                        self.holder = Some(holder);
-                    }
-                    if self.holder == Some(holder) {
-                        self.pending = None;
-                    }
-                }
-                FlowMutation::RemoveHolder { holder } => {
-                    if self.holder == Some(holder) {
-                        self.holder = None;
-                    }
-                }
-                FlowMutation::InsertPending { target } => {
-                    self.pending = Some(KernelPending {
-                        target: Some(target),
-                        target_gen: 0,
-                        owner_claimed: false,
-                        holders: vec![(target, 1)],
-                    });
-                }
-                FlowMutation::AddPendingRef { member } => {
-                    if let Some(p) = &mut self.pending {
-                        p.add_ref(member);
-                    }
-                }
-                FlowMutation::AddPendingRefAndSetTarget { member, target, target_gen } => {
-                    if let Some(p) = &mut self.pending {
-                        p.add_ref(member);
-                        p.target = Some(target);
-                        p.target_gen = target_gen;
-                    }
-                }
-                FlowMutation::SetPendingTarget { target } => {
-                    if let Some(p) = &mut self.pending {
-                        p.target = Some(target);
-                    }
-                }
-                FlowMutation::SubPendingRef { member } => {
-                    if let Some(p) = &mut self.pending {
-                        let _ = p.sub_ref(member);
-                        if p.holders.is_empty() {
-                            self.pending = None;
-                        }
-                    }
-                }
-                FlowMutation::TransferPendingRef { from, to } => {
-                    if from != to
-                        && let Some(p) = &mut self.pending
-                    {
-                        p.add_ref(to);
-                        let _ = p.sub_ref(from);
-                        if p.holders.is_empty() {
-                            self.pending = None;
-                        }
-                    }
-                }
-                FlowMutation::TransferPendingRefAndSetTarget { from, to, target, target_gen } => {
-                    if let Some(p) = &mut self.pending {
-                        if from != to {
-                            p.add_ref(to);
-                            let _ = p.sub_ref(from);
-                        }
-                        if p.holders.is_empty() {
-                            self.pending = None;
-                        } else {
-                            p.target = Some(target);
-                            p.target_gen = target_gen;
-                        }
-                    }
-                }
-                FlowMutation::ClearPending => {
-                    self.pending = None;
-                }
-                FlowMutation::PromoteOwnerPending { owner, release_self_ref } => {
-                    if let Some(p) = &mut self.pending {
-                        if release_self_ref {
-                            let _ = p.sub_ref(owner);
-                        }
-                        if p.holders.is_empty() {
-                            self.pending = None;
-                        } else {
-                            p.target = Some(owner);
-                            p.owner_claimed = true;
-                        }
-                    }
-                }
-            }
-        }
-
-        pub fn purge_member(&mut self, member: usize) {
-            if self.holder == Some(member) {
-                self.holder = None;
-            }
-            if let Some(p) = &mut self.pending {
-                if let Ok(pos) = p.holders.binary_search_by_key(&member, |&(m, _)| m) {
-                    p.holders.remove(pos);
-                }
-                if p.holders.is_empty() {
-                    self.pending = None;
-                } else if p.target == Some(member) {
-                    if p.owner_claimed {
-                        self.pending = None;
-                    } else {
-                        p.target = None;
-                    }
-                }
-            }
-        }
     }
 
     /// Direct-RX routing decision for a TCP segment arriving on worker `me`.
@@ -700,6 +508,20 @@ pub mod ownership_kernel {
                         (FlowMutation::None, NonPendingHandoffDecision::Drop)
                     };
                 }
+                if p.me_refs > 0 {
+                    return if allow_retarget && can_add_pending_ref(me) {
+                        (
+                            FlowMutation::AddPendingRef { member: me },
+                            NonPendingHandoffDecision::ForwardPending {
+                                target: me,
+                                to_claimed_owner: true,
+                                next_hops: 0,
+                            },
+                        )
+                    } else {
+                        (FlowMutation::None, NonPendingHandoffDecision::Drop)
+                    };
+                }
                 return (
                     FlowMutation::None,
                     NonPendingHandoffDecision::DeliverLocal { still_held: false },
@@ -713,6 +535,24 @@ pub mod ownership_kernel {
                         FlowMutation::AddPendingRef { member: target },
                         NonPendingHandoffDecision::ForwardPending {
                             target,
+                            to_claimed_owner: false,
+                            next_hops: p.target_gen,
+                        },
+                    )
+                } else {
+                    (FlowMutation::None, NonPendingHandoffDecision::Drop)
+                };
+            }
+            // Earlier pending-cookie packets (e.g. a bounced 3rd-leg CookieAck)
+            // are already queued behind this non-pending handoff in `me`'s own
+            // inbox; self-enqueue behind them so a trailing held Data/ACK
+            // cannot overtake the 3rd-leg CookieAck and trigger a spurious RST.
+            if p.me_refs > 0 {
+                return if allow_retarget && can_add_pending_ref(me) {
+                    (
+                        FlowMutation::AddPendingRef { member: me },
+                        NonPendingHandoffDecision::ForwardPending {
+                            target: me,
                             to_claimed_owner: false,
                             next_hops: p.target_gen,
                         },
@@ -1306,7 +1146,6 @@ impl Redirected {
                     target: (entry.target != PENDING_UNASSIGNED).then_some(entry.target),
                     target_gen: entry.target_gen,
                     owner_claimed: entry.owner_claimed,
-                    total_refs: entry.total,
                     me_refs,
                 }
             }),
@@ -1348,7 +1187,6 @@ impl Redirected {
                 }
                 true
             }
-            FlowMutation::RemoveHolder { holder } => self.remove(key, holder),
             FlowMutation::InsertPending { target } => {
                 let ok = self.insert_pending(key, target);
                 debug_assert!(ok);
@@ -1670,6 +1508,112 @@ impl SharedFlows {
         self.tagged(member).map(|rule| (rule.value, rule.mask))
     }
     pub(crate) fn tagged(&self, member: usize) -> Option<PortRule> { self.shared.tagged(member) }
+    #[cfg(test)]
+    pub(crate) fn flow_key_for_test(local: SocketAddrV4, remote: SocketAddrV4) -> u64 {
+        flow_key(local, remote)
+    }
+    #[cfg(test)]
+    pub(crate) fn internal_snapshot(&self) -> SharedFlowsInternalSnap {
+        let shared = &self.shared;
+        let registry = lock(&shared.registry);
+        let listening = registry.listening.clone();
+        let mut port_epochs: Vec<(u16, u64)> =
+            registry.port_epochs.iter().map(|(&p, &(e, _))| (p, e)).collect();
+        port_epochs.sort_unstable();
+        drop(registry);
+        let cookie_listeners_count = shared.cookie_listeners.load(Ordering::Acquire);
+        let mut slots = Vec::with_capacity(shared.slots.len());
+        for slot in shared.slots.iter() {
+            let counts = slot.counts.load(Ordering::Acquire);
+            let redirected = lock(&slot.redirected);
+            let mut redirects: Vec<(u64, usize)> =
+                redirected.map.iter().map(|(&k, &m)| (k, m)).collect();
+            redirects.sort_unstable();
+            let mut pending: Vec<PendingEntrySnap> = redirected
+                .pending
+                .iter()
+                .map(|(&k, entry)| {
+                    let mut holders: Vec<(usize, u32)> = entry.holders
+                        [..usize::from(entry.holder_len)]
+                        .iter()
+                        .map(|&(m, c)| (m as usize, c))
+                        .collect();
+                    for (&(ok, member), &count) in &redirected.pending_overflow {
+                        if ok == k {
+                            holders.push((member, count));
+                        }
+                    }
+                    holders.sort_unstable();
+                    PendingEntrySnap {
+                        key: k,
+                        target: (entry.target != PENDING_UNASSIGNED).then_some(entry.target),
+                        owner_claimed: entry.owner_claimed,
+                        target_gen: entry.target_gen,
+                        total: entry.total,
+                        holders,
+                    }
+                })
+                .collect();
+            pending.sort_by_key(|p| p.key);
+            drop(redirected);
+
+            let inbox: Vec<HandoffSnap> = slot
+                .inbox
+                .snapshot_items()
+                .into_iter()
+                .map(|(bytes, h)| {
+                    let (k, flags, seq, payload_len) = match key(&bytes) {
+                        Key::Flow { local, remote, .. } => {
+                            let ihl = bytes.first().map_or(0, |b| usize::from(b & 0x0f) * 4);
+                            let total = if bytes.len() >= 4 {
+                                usize::from(u16::from_be_bytes([bytes[2], bytes[3]])).min(bytes.len())
+                            } else {
+                                bytes.len()
+                            };
+                            let tcp = bytes.get(ihl..total).unwrap_or(&[]);
+                            let flags = tcp.get(13).copied().unwrap_or(0);
+                            let seq = if tcp.len() >= 8 {
+                                u32::from_be_bytes([tcp[4], tcp[5], tcp[6], tcp[7]])
+                            } else {
+                                0
+                            };
+                            let tcp_hdr_len = tcp.get(12).map_or(20, |b| usize::from(b >> 4) * 4);
+                            let pay =
+                                tcp.len().saturating_sub(tcp_hdr_len).min(usize::from(u16::MAX)) as u16;
+                            (Some(flow_key(local, remote)), flags, seq, pay)
+                        }
+                        _ => (None, 0, 0, 0),
+                    };
+                    HandoffSnap {
+                        key: k,
+                        flags,
+                        seq,
+                        payload_len,
+                        syn: h.syn,
+                        ack: h.ack,
+                        rst: h.rst,
+                        held: h.held,
+                        redirected: h.redirected,
+                        pending_cookie: h.pending_cookie,
+                        cookie_hops: h.cookie_hops,
+                    }
+                })
+                .collect();
+            slots.push(SlotSnap {
+                counts_held: unpack_held(counts),
+                counts_pending: unpack_pending(counts),
+                redirects,
+                pending,
+                inbox,
+            });
+        }
+        SharedFlowsInternalSnap {
+            listening,
+            port_epochs,
+            cookie_listeners_count,
+            slots,
+        }
+    }
     pub(crate) fn join(&self, index: usize, address: IpAddr, mtu: usize, listeners: usize) -> Result<Member> {
         let IpAddr::V4(address) = address else {
             return Err(Error::Unsupported("shared flows of IPv6 addresses"));
@@ -2663,6 +2607,62 @@ impl Drop for Member {
         slot.wake.armed.store(false, Ordering::Relaxed);
         *lock(&slot.wake.file) = None;
     }
+}
+
+#[cfg(test)]
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+pub(crate) struct PendingEntrySnap {
+    pub(crate) key: u64,
+    pub(crate) target: Option<usize>,
+    pub(crate) owner_claimed: bool,
+    pub(crate) target_gen: u8,
+    pub(crate) total: u32,
+    pub(crate) holders: Vec<(usize, u32)>,
+}
+
+#[cfg(test)]
+impl PendingEntrySnap {
+    pub(crate) fn member_refs(&self, member: usize) -> u32 {
+        self.holders
+            .iter()
+            .find_map(|&(m, c)| (m == member).then_some(c))
+            .unwrap_or(0)
+    }
+}
+
+#[cfg(test)]
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+pub(crate) struct HandoffSnap {
+    pub(crate) key: Option<u64>,
+    pub(crate) flags: u8,
+    pub(crate) seq: u32,
+    pub(crate) payload_len: u16,
+    pub(crate) syn: bool,
+    pub(crate) ack: bool,
+    pub(crate) rst: bool,
+    pub(crate) held: bool,
+    pub(crate) redirected: bool,
+    pub(crate) pending_cookie: bool,
+    pub(crate) cookie_hops: u8,
+}
+
+#[cfg(test)]
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+pub(crate) struct SlotSnap {
+    pub(crate) counts_held: usize,
+    pub(crate) counts_pending: usize,
+    pub(crate) redirects: Vec<(u64, usize)>,
+    pub(crate) pending: Vec<PendingEntrySnap>,
+    pub(crate) inbox: Vec<HandoffSnap>,
+}
+
+#[cfg(test)]
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+pub(crate) struct SharedFlowsInternalSnap {
+    pub(crate) listening: Vec<(u16, usize, u8)>,
+    pub(crate) port_epochs: Vec<(u16, u64)>,
+    pub(crate) cookie_listeners_count: usize,
+    pub(crate) slots: Vec<SlotSnap>,
 }
 
 #[cfg(test)]

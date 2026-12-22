@@ -1817,19 +1817,6 @@ impl Congestion {
         self.build_undo(flight, undo_marker.wrapping_add(0u32.wrapping_sub(flight)), undo_marker, from_rto, true, Vec::new())
     }
 
-    #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn build_undo_unboxed(
-        &self,
-        flight: u32,
-        undo_start: Seq,
-        undo_marker: Seq,
-        from_rto: bool,
-        reserve_dsack: bool,
-        pre_rto_sacked: Vec<(Seq, Seq)>,
-    ) -> CongestionUndo {
-        self.build_undo(flight, undo_start, undo_marker, from_rto, reserve_dsack, pre_rto_sacked)
-    }
-
     //= https://www.rfc-editor.org/rfc/rfc9438#section-4.9.2
     //= reason=Saves all seven pre-reduction CUBIC and congestion variables (cwnd, ssthresh, and full Cubic snapshot containing cwnd_prior, W_max, K, t_epoch/elapsed, W_est) before ACK-detected fast-retransmit reduction.
     //# When packet loss is detected via acknowledgments, a CUBIC
@@ -2007,7 +1994,7 @@ impl Congestion {
     pub(crate) fn on_startup_sent(&mut self, end: Seq, paced: bool) { if let Some(h) = &mut self.hystart { h.sent(end, paced); } }
     pub(crate) fn has_hystart(&self) -> bool { self.hystart.is_some() }
     #[inline] pub(crate) fn is_cubic(&self) -> bool { self.cubic.is_some() }
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     #[inline] pub(crate) fn cubic_w_max(&self) -> Option<u32> { self.cubic.as_ref().map(Cubic::w_max) }
     #[cfg(test)]
     #[inline] pub(crate) fn cubic_test_fields(&self) -> Option<(u32, u32, i64, u64, u64, bool)> { self.cubic.as_ref().map(Cubic::test_undo_fields) }

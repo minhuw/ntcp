@@ -198,6 +198,29 @@ impl<M: Copy + Send> Inbox<M> {
     pub(crate) fn is_empty(&self) -> bool {
         self.tail.0.load(Ordering::Acquire) == self.head.0.load(Ordering::Relaxed)
     }
+    #[cfg(test)]
+    pub(crate) fn snapshot_items(&self) -> Vec<(Vec<u8>, M)> {
+        let head = self.head.0.load(Ordering::Acquire);
+        let tail = self.tail.0.load(Ordering::Acquire);
+        let mut out = Vec::new();
+        let mut pos = head;
+        while pos != tail {
+            let slot = self.slot(pos);
+            if slot.stamp.load(Ordering::Acquire) != pos + 1 {
+                break;
+            }
+            let held = slot.packet.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(meta) = held.meta {
+                let bytes = match &held.frame {
+                    Some(frame) => frame.to_vec(),
+                    None => held.bytes.clone(),
+                };
+                out.push((bytes, meta));
+            }
+            pos = self.next(pos);
+        }
+        out
+    }
 }
 
 impl<M> Inbox<M> {

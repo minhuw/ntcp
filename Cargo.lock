@@ -244,7 +244,6 @@ version = "0.0.1"
 dependencies = [
  "hmac",
  "libc",
- "ntcp",
  "ntcp-buffer",
  "ntcp-clock",
  "ntcp-host",

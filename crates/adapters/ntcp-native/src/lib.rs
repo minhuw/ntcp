@@ -12,6 +12,8 @@ mod fast_path_tests;
 #[cfg(test)]
 mod handle_tests;
 #[cfg(test)]
+mod stateright_flows;
+#[cfg(test)]
 pub(crate) mod test_support;
 mod inbox;
 mod fast_path;
@@ -20,8 +22,6 @@ mod shared;
 mod toeplitz;
 mod types;
 pub use config::{EthernetNextHop, Link, NetworkConfig};
-#[doc(hidden)]
-pub use flows::ownership_kernel;
 pub use flows::{DEFAULT_FLOW_KEY, FlowOwnership, SharedFlowLimits, SharedFlows};
 pub use ntcp::{
     FAST_PATH_MAX_PIPE_FLIGHT, FastPathCoreConnState, FastPathExitReason,
@@ -3307,5 +3307,80 @@ impl NativeReadTarget for FrameReadTarget<'_> {
                 result,
             },
         })
+    }
+}
+
+#[cfg(test)]
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+pub(crate) struct NetworkInternalSnap {
+    pub(crate) live_listeners: Vec<(u16, bool, bool, bool, bool)>,
+    pub(crate) free_listener_slots: usize,
+    pub(crate) maintain_len: usize,
+    pub(crate) tx_pending: usize,
+    pub(crate) tx_held: usize,
+    pub(crate) tx_staged: usize,
+    pub(crate) tx_reserved_entries: Vec<(bool, bool, bool)>,
+    pub(crate) has_output_reservations: bool,
+    pub(crate) has_pending_output: bool,
+    pub(crate) has_queued_output: bool,
+    pub(crate) holding_flows: usize,
+    pub(crate) time_wait_held: usize,
+    pub(crate) retained: driver::RetainedQueueInternalSnap,
+    pub(crate) receive_free_len: usize,
+    pub(crate) cookie_opens: u64,
+}
+
+#[cfg(test)]
+impl<P: PacketIo> Network<P> {
+    pub(crate) fn internal_snapshot(&self) -> NetworkInternalSnap {
+        let live_listeners = self
+            .live_listeners
+            .iter()
+            .filter_map(|&slot| self.listeners[slot].value.as_ref())
+            .map(|l| (l.port, l.closing, l.core_closed, l.acceptable, l.flows_registered))
+            .collect();
+        let tx_reserved_entries = self
+            .tx_frames
+            .iter()
+            .filter_map(|&idx| self.tx[idx].pending.as_ref())
+            .map(|p| (p.has_owner(), p.is_held(), p.has_group()))
+            .collect();
+        NetworkInternalSnap {
+            live_listeners,
+            free_listener_slots: self.free_listeners.len(),
+            maintain_len: self.maintain.len(),
+            tx_pending: self.tx_pending,
+            tx_held: self.tx_held,
+            tx_staged: self.tx_staged,
+            tx_reserved_entries,
+            has_output_reservations: self.endpoint.has_output_reservations(),
+            has_pending_output: self.endpoint.has_pending_output(),
+            has_queued_output: self.endpoint.has_queued_output(),
+            holding_flows: self.holding,
+            time_wait_held: self.time_wait_flows.held.len(),
+            retained: self.retained.internal_snapshot(),
+            receive_free_len: self.receive_free.len(),
+            cookie_opens: self.endpoint.cookie_opens(),
+        }
+    }
+
+    pub(crate) fn is_conn_output_reserved(&self, id: ConnId) -> bool {
+        self.conn(id)
+            .ok()
+            .is_some_and(|c| self.endpoint.is_output_reserved(c.core))
+    }
+
+    pub(crate) fn conn_core_key(&self, id: ConnId) -> Option<(usize, u64)> {
+        let c = self.conn(id).ok()?;
+        Some((c.core.index(), c.core.generation()))
+    }
+
+    pub(crate) fn endpoint_tuple_state(&self, local_port: u16, peer: SocketAddr) -> Option<State> {
+        let tuple = self.scoped(Tuple {
+            local: SocketAddr::new(self.config.local_address, local_port),
+            remote: peer,
+        });
+        let core = self.endpoint.scoped_connection_id(tuple)?;
+        self.endpoint.state(core).ok()
     }
 }

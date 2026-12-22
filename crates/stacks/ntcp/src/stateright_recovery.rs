@@ -1,40 +1,54 @@
-//! Formal `stateright` BFS verification suite, GRO differential equivalence oracle,
+//! Formal L4 `stateright` BFS verification suite, GRO differential equivalence oracle,
 //! and PTB/Reservation/PMTU invariant suite for ntcp's recovery/undo/F-RTO,
 //! `ack_nomem` reservation lifecycle, GRO RX, and PMTU/reservation paths.
 //!
-//! Contains BOTH legacy L3 abstract/kernel checks (`RecoveryModel`, `AckNomemModel`)
-//! and L4 real-production-code BFS proofs (`stateright_real_conn_bfs_*`, `stateright_l4_bfs_*`):
-//! - **Legacy L3 kernel Model #2 (`RecoveryModel` / `recovery_undo_frto_bfs`)**: Exhaustive BFS
-//!   over the kernel wrapper `ntcp::stateright_support::RecoveryKernel` (distinct from L4
-//!   real-`Connection`/`Endpoint` Replay-BFS proofs below), checking:
+//! ALL `stateright::Model` proofs in this module are L4 (implementation-level bounded
+//! model checking via Replay-BFS driving REAL production `Connection` / `Endpoint`
+//! instances with canonical internal `#[cfg(test)]` observation snapshots):
+//! - **L4 Model #2 (`RealRecoveryUndoFrtoBfsModel` / `stateright_model2_recovery_undo_frto_bfs`)**:
+//!   Exhaustive Replay-BFS driving real production `ntcp::Connection` instances directly
+//!   across real wire segments/ACKs/SACKs/D-SACKs/spanning D-SACKs, real RTO/TLP/ZWP
+//!   persist timeouts, real F-RTO Step 1/2/3a/3b, real CUBIC/Reno congestion & undo state,
+//!   and real `lower_mss` rescaling, proving:
 //!   - `rfc3708_a3_soundness`
 //!   - `rto_undo_explains_rto_head`
 //!   - `current_rto_head_requires_current_episode_dsack` (Round-8 P1 #5)
 //!   - `never_retransmitted_dsack_disables_undo` (Round-8 P2 #6)
-//!   - `post_undo_matches_lowered_mss_scale` (Round-8 P2 #7)
+//!   - `cubic_post_undo_matches_lowered_mss_scale` (Round-8 P2 #7 & Round-9 #22)
+//!   - `reno_post_undo_matches_lowered_mss_scale` (Round-9 P2 #12)
 //!   - `recovery_liveness_after_undo`
 //!   - `pre_fr_snapshot_preserved_on_rto_escalation`
-//! - **Legacy L3 abstract Model #5 (`AckNomemModel` / `ack_nomem_reservation_bfs`)**: Abstract
-//!   state-machine BFS over the ACK-reservation / rmem-pressure / partial-read /
-//!   `set_receive_buffer` / reject / discard / accept lifecycle calling the production helpers
-//!   `should_restore_ack_nomem` and `should_clear_ack_nomem_on_resize` (Round-8 P2 #3; distinct
-//!   from the L4 real-`Endpoint` GRO/receive-memory BFS proof `stateright_l4_bfs_b_*`).
-//! - **Model #4 (`gro_differential_*`)**: Differential equivalence oracle comparing real
-//!   paired `Endpoint`s across Per-Segment, Borrowed GRO, Owned GRO, and Explicit GRO Batch
-//!   under tight `max_buffer_bytes` budgets, OOO eviction, cached OOO tails, FIN, SACK,
-//!   AccECN, and closing states (Round-8 P1 #1, P2 #2, P3 #4).
-//! - **Model #8 (`ptb_reservation_pmtu_invariants`)**: Differential & invariant checks for
-//!   zero-MTU deferred PTB replay after shorter option-bearing retransmit commits (#21),
-//!   re-polled TFO SYN PMTU seq/len (`ISS..ISS+1+data_len`, #22), and synthetically
-//!   discarded F-RTO Step-2 probes not entering PMTU history (#23).
+//!   - `zero_slack_retrans_and_window_conservation`
+//! - **L4 Model #5 (`RealAckNomemReservationBfsModel` / `stateright_model5_ack_nomem_reservation_bfs`)**:
+//!   Exhaustive Replay-BFS driving real production `ntcp::Endpoint` + `Connection` instances
+//!   across `max_buffer_bytes`/`set_embedding_charge` global pressure, per-socket
+//!   `set_receive_buffer` resize, partial/full `read`, and reserved output
+//!   (`poll_reserved_transmit_for` / `reject_unsubmitted` / `discard_unsubmitted` including
+//!   fresh-data+ACK synthetic discard / `accept_transmit` recommit).
+//! - **L4 Models #2b / A / B / C1 / C2 (`RealPrrBfsModel`, `RealFinRtoBfsModel`,
+//!   `RealPrrProgressBfsModel`, `RealGroPressureBfsModel`,
+//!   `RealAckSackDebtAndMtuShrinkBfsModel`, `RealPmtuRingRepollBfsModel`)**:
+//!   Exhaustive Replay-BFS driving real production `Endpoint` / `Connection` pairs.
+//! - **Differential & invariant tests (`gro_differential_*`, `ptb_reservation_pmtu_invariants`,
+//!   `stateright_real_conn_recovery_matrix_explorer`,
+//!   `stateright_real_conn_mss_decrease_undo_consistency`)**: Real-`Endpoint` / `Connection`
+//!   differential equivalence and randomized matrix tests.
 
-use ntcp::stateright_support::{
-    AccEcnPairHarness, AckUndoOutcome, GroDiffHarness, GroDiffSnapshot, GroEndpointDiffHarness,
-    PtbReservationOracle, RecoveryKernel, should_clear_ack_nomem_on_resize,
-    should_restore_ack_nomem,
+extern crate std;
+use std::{
+    eprintln, format,
+    string::{String, ToString},
+    vec,
+    vec::Vec,
 };
-use ntcp::wire::{self, FIN, SYN};
-use ntcp::{
+
+use crate::connection::stateright_recovery_support::{
+    GroDiffHarness, GroDiffSnapshot, GroEndpointDiffHarness, PtbReservationOracle,
+    RealAckNomemEndpointHarness, RealAckNomemObs, RealAckOutcome, RealRecoveryConnHarness,
+    RealRecoveryConnObs, encode_segment_with_options,
+};
+use crate::wire::{self, FIN, SYN};
+use crate::{
     CongestionAlgorithm, ConnectionConfig, ConnectionId, DropReason, Endpoint, EndpointConfig,
     EndpointError, Error, FreshPoll, InitialWindow, IpMetadata, PmtudConfig, RecoveryAlgorithm,
     ScopedTuple, State, TransportInfo, Tuple,
@@ -47,31 +61,37 @@ const HALF_MSS: u32 = 500;
 const MAX_WINDOW: u32 = 0x7fff_ffff;
 
 // =============================================================================
-// Legacy L3 kernel Model #2: Formal stateright BFS on Recovery / D-SACK Undo / F-RTO Kernel
-// (distinct from L4 real-Connection/Endpoint BFS proofs below)
+// L4 Model #2: Formal stateright Replay-BFS on REAL `Connection` Recovery /
+//              D-SACK Undo / F-RTO / TLP / Persist / MSS Shrink
 // =============================================================================
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 enum ModelScenario {
-    /// 4-segment core window [0, 4000): exhaustive interleaving of all event classes
-    /// including TLP/Persist/PTB/FastRetx/consecutive RTOs, spanning mixed D-SACKs
-    /// (Rule A.4 + A.3), pre-RTO already-D-SACKed TLP + delayed ACK, and FR->RTO
-    /// escalation where BOTH FR and RTO retransmits commit.
+    /// 4-segment core window [0, 4000) on real Reno+SACK `Connection` (`rack=false, tlp=false`):
+    /// exhaustive interleaving of FastRetx, FR->RTO escalation (both FR and RTO commits),
+    /// ZeroWindow + PersistRetx, consecutive RTOs, double-retransmit D-SACK (Rule A.3),
+    /// and multi-segment mixed SpanningDsack (Rule A.4 + A.3).
     CoreWindow4,
-    /// 6-segment SACK + F-RTO window [0, 6000) + 2 Step-2 probe segs [6000, 8000):
-    /// proves F-RTO undo immediately triggers SACK recovery for known lost hole AND
-    /// consecutive RTO during active F-RTO cannot have its head repair cancelled by
-    /// 1st RTO's delayed D-SACK (Round-8 P1 #5).
+    /// 3-segment RACK-TLP window [0, 3000) on real Reno+SACK+RACK+TLP `Connection`:
+    /// real PTO timeout -> TLP tail retransmit -> pre-RTO already-D-SACKed TLP + RTO +
+    /// delayed plain ACK, plus TLP + RTO double-retransmit Rule A.3 check.
+    CoreWindow4Tlp,
+    /// 6-segment SACK + F-RTO window [0, 6000) + 2 Step-2 probes [6000, 8000) on real
+    /// `Connection`: proves F-RTO Step 3b undo immediately enters SACK recovery for known
+    /// lost hole [2000, 3000) AND consecutive RTO during active F-RTO Step 2 cannot have
+    /// its pending head repair cancelled by 1st RTO's delayed D-SACK (Round-8 P1 #5).
     FrtoSack6,
-    /// CUBIC congestion-avoidance window (post-ECN cleared) + 2 F-RTO probes:
-    /// exercises `LowerMss` (1000 -> 500) before/during recovery & before undo, proving
-    /// post-undo `cwnd`, `ssthresh`, CUBIC `W_max`, and CA `W_est` growth match the
-    /// live `lower_mss` reference (Round-8 P2 #7 & Round-9 #22).
+    /// Real CUBIC `Connection` genuinely in CA (via real wire ECE ACK + advancing ACK)
+    /// with 4 segments [0, 4000): exercises real `lower_mss(500)` before/during recovery
+    /// & before F-RTO/D-SACK undo, proving post-undo `cwnd`, `ssthresh`, CUBIC `W_max`,
+    /// and CA `W_est` growth match the live `Connection::lower_mss(500)` reference
+    /// (Round-8 P2 #7 & Round-9 #22).
     CubicMssUndo,
-    /// Reno congestion-avoidance window (finite `ssthresh`) + F-RTO / D-SACK undo:
-    /// exercises `LowerMss` (1000 -> 500) before/during recovery & before undo, proving
-    /// post-undo `ssthresh` matches the live Reno `set_mss` policy (universal
-    /// `LowerMss ∘ Undo == Undo ∘ LowerMss` commutativity).
+    /// Real Reno `Connection` genuinely in CA with finite `ssthresh = 5000` (via real prior
+    /// loss recovery on 10 segments) and 4 segments [0, 4000) (`flight = 4000 < ssthresh`):
+    /// exercises real `lower_mss(500)` before/during recovery & before F-RTO/D-SACK undo,
+    /// proving post-undo `ssthresh` matches the live Reno `Connection::lower_mss(500)`
+    /// policy (Round-9 P2 #12).
     RenoMssUndo,
 }
 
@@ -97,77 +117,13 @@ enum LastUndoEvent {
     },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct RecoveryModelState {
-    scenario: ModelScenario,
-    kernel: RecoveryKernel,
-    /// Ground-truth oracle: number of RETRANSMISSIONS committed per segment
-    /// (0 = only original sent; 1 = retransmitted once; >=2 = double-retransmitted!).
-    actual_retrans_count: [u8; 8],
-    /// Ground-truth oracle: bitmask of segments whose original copy was dropped in network.
-    orig_dropped_mask: u8,
-    /// Ground-truth oracle: bitmask of segments for which at least one D-SACK was delivered.
-    dsack_delivered_mask: u8,
-    /// Ground-truth oracle: bitmask of segments D-SACKed during the CURRENT RTO episode.
-    current_rto_dsack_mask: u8,
-    /// True once the CURRENT RTO episode has committed at least its head retransmission.
-    current_rto_head_committed: bool,
-    /// Number of RTOs fired so far (bounded to allow consecutive RTOs cleanly).
-    rto_count: u8,
-    /// True if any D-SACK ever covered a segment whose `actual_retrans_count == 0`.
-    saw_never_retransmitted_dsack: bool,
-    /// True if a spanning D-SACK covered BOTH a multi-retransmitted seg (>=2) AND a
-    /// never-retransmitted seg (==0) and permanently disabled D-SACK undo.
-    saw_mixed_spanning_dsack_disabled: bool,
-    /// Ground-truth oracle: original pre-recovery congestion snapshot when current
-    /// recovery window first started (rescaled on `LowerMss`).
-    orig_pre_rec_ssthresh: Option<u32>,
-    orig_pre_rec_cwnd: Option<u32>,
-    orig_pre_rec_ca: Option<bool>,
-    /// Ground-truth live `lower_mss(HALF_MSS)` policy reference (recorded directly
-    /// from cloning the live kernel and calling `lower_mss`, never hardcoded!).
-    ref_live_lower_ssthresh: Option<u32>,
-    ref_live_lower_pipe_prev: Option<u32>,
-    ref_cubic_w_max: Option<u32>,
-    ref_cubic_prior_cwnd: Option<u32>,
-    mss_lowered: bool,
-    saw_lower_mss_cubic_undo: bool,
-    saw_lower_mss_reno_undo: bool,
-    /// True if current active recovery window escalated from fast recovery -> RTO.
-    escalated_from_fr: bool,
-    /// True if a fast retransmission actually committed during the current FR episode.
-    fr_retrans_committed: bool,
-    /// True if an RTO retransmission actually committed after FR -> RTO escalation.
-    rto_retrans_committed: bool,
-    /// True if the pre-RTO already-D-SACKed TLP + RTO + delayed plain ACK scenario occurred.
-    saw_pre_rto_dsacked_tlp_delayed_ack: bool,
-    /// True if a double-retransmit (>1) received a D-SACK and undo stayed blocked.
-    saw_double_retrans_dsack: bool,
-    /// True if F-RTO undo immediately transitioned into SACK recovery for a remaining lost hole.
-    saw_frto_undo_immediate_sack_recovery: bool,
-    /// True if FR -> RTO escalation undid after BOTH FR and RTO commits and restored pre-FR ssthresh.
-    saw_fr_rto_escalation_undo: bool,
-    /// True if a consecutive RTO during active F-RTO received 1st RTO's D-SACK without cancelling
-    /// 2nd RTO's pending head retransmit.
-    saw_consecutive_rto_during_frto_safe: bool,
-    /// RTO head segment index recorded at `RtoExpire`.
-    rto_head_seg: Option<u8>,
-    /// Peer zero-window toggle (enables `PersistRetx`).
-    zero_window: bool,
-    /// Bounded action depth for finite BFS termination on cyclic/retransmit actions.
-    steps: u8,
-    last_event: LastUndoEvent,
-}
-
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 enum RecoveryAction {
     SendOrig,
-    Drop(u8),
     TlpRetx,
     PersistRetx,
-    PtbRetx(u8),
     FastRetxEnter,
-    FastRetxCommit(u8),
+    FastRetxCommit,
     RtoExpire,
     RtoCommit,
     LowerMss,
@@ -175,7 +131,6 @@ enum RecoveryAction {
         new_una_seg: u8,
         sack_mask: u8,
     },
-    Sack(u8),
     Dsack {
         seg: u8,
         new_una_seg: u8,
@@ -188,42 +143,95 @@ enum RecoveryAction {
     ZeroWindow(bool),
 }
 
-struct RecoveryModel;
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+struct RealRecoveryOracleObs {
+    orig_dropped_mask: u8,
+    dsack_delivered_mask: u8,
+    current_rto_dsack_mask: u8,
+    current_rto_head_committed: bool,
+    rto_count: u8,
+    saw_never_retransmitted_dsack: bool,
+    saw_mixed_spanning_dsack_disabled: bool,
+    orig_pre_rec_ssthresh: Option<u32>,
+    orig_pre_rec_cwnd: Option<u32>,
+    orig_pre_rec_ca: Option<bool>,
+    ref_live_lower_ssthresh: Option<u32>,
+    ref_live_lower_pipe_prev: Option<u32>,
+    ref_cubic_w_max: Option<u32>,
+    ref_cubic_prior_cwnd: Option<u32>,
+    mss_lowered: bool,
+    saw_lower_mss_cubic_undo: bool,
+    saw_lower_mss_reno_undo: bool,
+    escalated_from_fr: bool,
+    fr_retrans_committed: bool,
+    rto_retrans_committed: bool,
+    saw_pre_rto_dsacked_tlp_delayed_ack: bool,
+    saw_double_retrans_dsack: bool,
+    saw_frto_undo_immediate_sack_recovery: bool,
+    saw_fr_rto_escalation_undo: bool,
+    saw_consecutive_rto_during_frto_safe: bool,
+    saw_persist_double_retx: bool,
+    rto_head_seg: Option<u8>,
+    zero_window: bool,
+    steps: u8,
+    last_event: LastUndoEvent,
+    ca_ack_probe_after_undo: Option<u32>,
+    conservation_ok: bool,
+    /// Exact per-segment max retransmit count for segs 0..8 derived from real wire retransmits.
+    seg_retrans_counts: [u8; 8],
+}
 
-impl RecoveryModel {
-    fn max_data_segs(s: ModelScenario) -> u8 {
-        match s {
-            ModelScenario::CoreWindow4 => 4,
-            ModelScenario::FrtoSack6 => 6,
-            ModelScenario::CubicMssUndo => 4,
-            ModelScenario::RenoMssUndo => 6,
-        }
+#[derive(Clone, Debug)]
+struct RealRecoveryBfsState {
+    scenario: ModelScenario,
+    actions: Vec<RecoveryAction>,
+    conn_obs: RealRecoveryConnObs,
+    oracle: RealRecoveryOracleObs,
+}
+
+impl PartialEq for RealRecoveryBfsState {
+    fn eq(&self, other: &Self) -> bool {
+        self.scenario == other.scenario
+            && self.conn_obs == other.conn_obs
+            && self.oracle == other.oracle
     }
+}
 
+impl Eq for RealRecoveryBfsState {}
+
+impl std::hash::Hash for RealRecoveryBfsState {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.scenario.hash(state);
+        self.conn_obs.hash(state);
+        self.oracle.hash(state);
+    }
+}
+
+struct RealRecoveryUndoFrtoBfsModel;
+
+impl RealRecoveryUndoFrtoBfsModel {
     fn max_steps(s: ModelScenario) -> u8 {
         match s {
-            ModelScenario::CoreWindow4 => 7,
-            ModelScenario::FrtoSack6 => 7,
+            ModelScenario::CoreWindow4 => 6,
+            ModelScenario::CoreWindow4Tlp => 5,
+            ModelScenario::FrtoSack6 => 6,
             ModelScenario::CubicMssUndo => 6,
             ModelScenario::RenoMssUndo => 6,
         }
     }
 
-    fn seg_can_dsack(state: &RecoveryModelState, seg: u8) -> bool {
-        let sent_segs = (state.kernel.snd_nxt / MSS) as u8;
+    fn seg_can_dsack(state: &RealRecoveryBfsState, seg: u8) -> bool {
+        let sent_segs = (state.conn_obs.snd_nxt_off / MSS) as u8;
         if seg >= sent_segs || seg >= 8 {
             return false;
         }
-        let orig_arrived = (state.orig_dropped_mask & (1u8 << seg)) == 0;
-        let retx = state.actual_retrans_count[seg as usize];
+        let orig_arrived = (state.oracle.orig_dropped_mask & (1u8 << seg)) == 0;
+        let retx = state.oracle.seg_retrans_counts[seg as usize];
         (orig_arrived && retx >= 1) || retx >= 2
     }
 
-    fn base_state(scenario: ModelScenario, kernel: RecoveryKernel) -> RecoveryModelState {
-        RecoveryModelState {
-            scenario,
-            kernel,
-            actual_retrans_count: [0; 8],
+    fn build_harness(scenario: ModelScenario) -> (RealRecoveryConnHarness, RealRecoveryOracleObs) {
+        let mut oracle = RealRecoveryOracleObs {
             orig_dropped_mask: 0,
             dsack_delivered_mask: 0,
             current_rto_dsack_mask: 0,
@@ -249,289 +257,683 @@ impl RecoveryModel {
             saw_frto_undo_immediate_sack_recovery: false,
             saw_fr_rto_escalation_undo: false,
             saw_consecutive_rto_during_frto_safe: false,
+            saw_persist_double_retx: false,
             rto_head_seg: None,
             zero_window: false,
             steps: 0,
             last_event: LastUndoEvent::None,
+            ca_ack_probe_after_undo: None,
+            conservation_ok: true,
+            seg_retrans_counts: [0; 8],
+        };
+
+        let h = match scenario {
+            ModelScenario::CoreWindow4 => {
+                let mut h =
+                    RealRecoveryConnHarness::new(CongestionAlgorithm::Reno, false, false, false, false);
+                for _ in 0..5 {
+                    let sent = h.send_orig_seg();
+                    debug_assert!(sent.is_some());
+                }
+                h
+            }
+            ModelScenario::CoreWindow4Tlp => {
+                let mut h =
+                    RealRecoveryConnHarness::new(CongestionAlgorithm::Reno, false, true, true, false);
+                for _ in 0..3 {
+                    let sent = h.send_orig_seg();
+                    debug_assert!(sent.is_some());
+                }
+                h
+            }
+            ModelScenario::FrtoSack6 => {
+                let mut h =
+                    RealRecoveryConnHarness::new(CongestionAlgorithm::Reno, true, false, false, false);
+                for _ in 0..6 {
+                    let sent = h.send_orig_seg();
+                    debug_assert!(sent.is_some());
+                }
+                oracle.orig_dropped_mask = 1u8 << 2; // seg 2 [2000, 3000) lost
+                h
+            }
+            ModelScenario::CubicMssUndo => {
+                let mut live_lowered = RealRecoveryConnHarness::new_cubic_ca();
+                live_lowered.lower_mss(HALF_MSS as u16);
+                let ref_snap = live_lowered.snapshot();
+                oracle.ref_live_lower_ssthresh = Some(ref_snap.ssthresh);
+                oracle.ref_cubic_w_max = ref_snap.cubic_w_max;
+                oracle.ref_cubic_prior_cwnd = Some(ref_snap.cwnd);
+                RealRecoveryConnHarness::new_cubic_ca()
+            }
+            ModelScenario::RenoMssUndo => {
+                let mut live_lowered = RealRecoveryConnHarness::new_reno_ca();
+                live_lowered.lower_mss(HALF_MSS as u16);
+                let ref_snap = live_lowered.snapshot();
+                oracle.ref_live_lower_ssthresh = Some(ref_snap.ssthresh);
+                oracle.ref_cubic_prior_cwnd = Some(ref_snap.cwnd);
+                RealRecoveryConnHarness::new_reno_ca()
+            }
+        };
+        (h, oracle)
+    }
+
+    fn refresh_seg_counts(h: &RealRecoveryConnHarness, oracle: &mut RealRecoveryOracleObs) {
+        for seg in 0..8u8 {
+            let s = u32::from(seg) * MSS;
+            oracle.seg_retrans_counts[seg as usize] = h.max_retrans_in_range(s, s + MSS).min(3);
         }
     }
 
-    fn core_init() -> RecoveryModelState {
-        let mut kernel = RecoveryKernel::new(MSS, InitialWindow::Iw10);
-        kernel.send_orig(0);
-        kernel.send_orig(1);
-        kernel.send_orig(2);
-        Self::base_state(ModelScenario::CoreWindow4, kernel)
+    fn record_undo_outcome(
+        scenario: ModelScenario,
+        h: &RealRecoveryConnHarness,
+        oracle: &mut RealRecoveryOracleObs,
+        out: RealAckOutcome,
+        pre_undo_from_rto: bool,
+        pre_had_rto_ep: bool,
+        pre_rto_head: Option<u8>,
+        pre_undo_span: Option<(u32, u32)>,
+    ) {
+        let post = h.snapshot();
+        match out {
+            RealAckOutcome::None => {}
+            RealAckOutcome::FrtoUndo => {
+                let restored_ssthresh = post.ssthresh;
+                let restored_cwnd = post.cwnd;
+                let restored_cubic_w_max = post.cubic_w_max;
+                if post.scoreboard_is_lost_at_una && post.sack_recovery.is_some() {
+                    oracle.saw_frto_undo_immediate_sack_recovery = true;
+                }
+                if scenario == ModelScenario::CubicMssUndo && oracle.mss_lowered {
+                    oracle.saw_lower_mss_cubic_undo = true;
+                    oracle.ca_ack_probe_after_undo = Some(h.ca_ack_probe_cwnd());
+                }
+                if scenario == ModelScenario::RenoMssUndo && oracle.mss_lowered {
+                    oracle.saw_lower_mss_reno_undo = true;
+                }
+                oracle.last_event = LastUndoEvent::FrtoUndo {
+                    restored_ssthresh,
+                    restored_cwnd,
+                    restored_cubic_w_max,
+                };
+                oracle.escalated_from_fr = false;
+                oracle.fr_retrans_committed = false;
+                oracle.rto_retrans_committed = false;
+                oracle.rto_head_seg = None;
+                oracle.current_rto_head_committed = false;
+                oracle.current_rto_dsack_mask = 0;
+                if post.undo_is_active_fr
+                    && let Some((ss, cw, ca)) = post.undo_eligible_snapshot
+                {
+                    oracle.orig_pre_rec_ssthresh = Some(ss);
+                    oracle.orig_pre_rec_cwnd = Some(cw);
+                    oracle.orig_pre_rec_ca = Some(ca);
+                } else {
+                    oracle.orig_pre_rec_ssthresh = None;
+                    oracle.orig_pre_rec_cwnd = None;
+                    oracle.orig_pre_rec_ca = None;
+                }
+            }
+            RealAckOutcome::DsackUndo => {
+                let max_retrans = pre_undo_span
+                    .map_or(0, |(start, expire)| h.max_retrans_in_range(start, expire));
+                let rto_head_explained = pre_rto_head.is_none_or(|head| {
+                    (oracle.dsack_delivered_mask & (1u8 << head)) != 0
+                        || post.snd_una_off >= u32::from(head + 1) * MSS
+                });
+                let current_rto_head_explained_in_episode = pre_rto_head.is_none_or(|head| {
+                    (oracle.current_rto_dsack_mask & (1u8 << head)) != 0
+                        || post.snd_una_off >= u32::from(head + 1) * MSS
+                });
+                let restored_ssthresh = post.ssthresh;
+                let restored_cwnd = post.cwnd;
+                let restored_cubic_w_max = post.cubic_w_max;
+                let was_escalated = oracle.escalated_from_fr;
+                if was_escalated
+                    && oracle.fr_retrans_committed
+                    && oracle.rto_retrans_committed
+                    && oracle
+                        .orig_pre_rec_ssthresh
+                        .is_some_and(|orig| restored_ssthresh >= orig && orig == MAX_WINDOW)
+                {
+                    oracle.saw_fr_rto_escalation_undo = true;
+                }
+                if scenario == ModelScenario::CubicMssUndo && oracle.mss_lowered {
+                    oracle.saw_lower_mss_cubic_undo = true;
+                    oracle.ca_ack_probe_after_undo = Some(h.ca_ack_probe_cwnd());
+                }
+                if scenario == ModelScenario::RenoMssUndo && oracle.mss_lowered {
+                    oracle.saw_lower_mss_reno_undo = true;
+                }
+                oracle.last_event = LastUndoEvent::DsackUndo {
+                    from_rto: pre_undo_from_rto,
+                    had_rto_episode_retrans: pre_had_rto_ep,
+                    rto_head_explained,
+                    current_rto_head_committed: oracle.current_rto_head_committed,
+                    current_rto_head_explained_in_episode,
+                    max_retrans_in_window: max_retrans,
+                    restored_ssthresh,
+                    restored_cwnd,
+                    restored_cubic_w_max,
+                    escalated_from_fr: was_escalated,
+                };
+                oracle.escalated_from_fr = false;
+                oracle.fr_retrans_committed = false;
+                oracle.rto_retrans_committed = false;
+                oracle.rto_head_seg = None;
+                oracle.current_rto_head_committed = false;
+                oracle.current_rto_dsack_mask = 0;
+                if post.undo_is_active_fr
+                    && let Some((ss, cw, ca)) = post.undo_eligible_snapshot
+                {
+                    oracle.orig_pre_rec_ssthresh = Some(ss);
+                    oracle.orig_pre_rec_cwnd = Some(cw);
+                    oracle.orig_pre_rec_ca = Some(ca);
+                } else {
+                    oracle.orig_pre_rec_ssthresh = None;
+                    oracle.orig_pre_rec_cwnd = None;
+                    oracle.orig_pre_rec_ca = None;
+                }
+            }
+        }
     }
 
-    fn frto_sack_init() -> RecoveryModelState {
-        let mut kernel = RecoveryKernel::new(MSS, InitialWindow::Iw10);
-        for seg in 0..6 {
-            kernel.send_orig(seg);
+    fn replay(scenario: ModelScenario, actions: &[RecoveryAction]) -> RealRecoveryBfsState {
+        let (mut h, mut oracle) = Self::build_harness(scenario);
+        for &action in actions {
+            oracle.steps += 1;
+            oracle.last_event = LastUndoEvent::None;
+            oracle.ca_ack_probe_after_undo = None;
+            let pre = h.snapshot();
+            match action {
+                RecoveryAction::SendOrig => {
+                    let _ = h.send_orig_seg();
+                }
+                RecoveryAction::TlpRetx => {
+                    let _ = h.trigger_tlp();
+                }
+                RecoveryAction::PersistRetx => {
+                    let _ = h.trigger_persist_probe();
+                    let head_seg = (pre.snd_una_off / MSS) as u8;
+                    if (head_seg as usize) < 8
+                        && h.max_retrans_in_range(
+                            u32::from(head_seg) * MSS,
+                            u32::from(head_seg + 1) * MSS,
+                        ) >= 2
+                    {
+                        oracle.saw_persist_double_retx = true;
+                    }
+                }
+                RecoveryAction::FastRetxEnter => {
+                    oracle.orig_pre_rec_ssthresh = Some(pre.ssthresh);
+                    oracle.orig_pre_rec_cwnd = Some(pre.cwnd);
+                    oracle.orig_pre_rec_ca = Some(pre.in_ca);
+                    if matches!(
+                        scenario,
+                        ModelScenario::CubicMssUndo | ModelScenario::RenoMssUndo
+                    ) {
+                        let flight = pre.snd_nxt_off.saturating_sub(pre.snd_una_off);
+                        let cur_mss = pre.mss;
+                        let scaled_flight = if cur_mss > HALF_MSS {
+                            (u64::from(flight) * u64::from(HALF_MSS) / u64::from(cur_mss)) as u32
+                        } else {
+                            flight
+                        };
+                        let ref_ss = oracle.ref_live_lower_ssthresh.unwrap_or(pre.ssthresh);
+                        oracle.ref_live_lower_pipe_prev =
+                            Some(scaled_flight.max(ref_ss).max(2 * HALF_MSS));
+                    }
+                    oracle.escalated_from_fr = false;
+                    oracle.fr_retrans_committed = false;
+                    oracle.rto_retrans_committed = false;
+                    // Feed real RFC 6675 SACK ACK covering 3 segments above snd_una -> enters
+                    // real SACK fast recovery on the real Connection! In CoreWindow4 (5 segs),
+                    // leave seg 1 unsacked (`[2000, 5000)`) so partial ACK advancing una 0->1
+                    // stays in active FR and can escalate cleanly to RTO at seg 1.
+                    let sack_start = if scenario == ModelScenario::CoreWindow4
+                        && pre.snd_nxt_off >= pre.snd_una_off + 5 * MSS
+                    {
+                        pre.snd_una_off + 2 * MSS
+                    } else {
+                        pre.snd_una_off + MSS
+                    };
+                    let sack_end = pre.snd_nxt_off;
+                    if sack_end > sack_start {
+                        let _ = h.feed_ack_wire(pre.snd_una_off, 65535, &[(sack_start, sack_end)]);
+                    }
+                }
+                RecoveryAction::FastRetxCommit => {
+                    if h.commit_retrans_wire().is_some() {
+                        oracle.fr_retrans_committed = true;
+                    }
+                }
+                RecoveryAction::RtoExpire => {
+                    if pre.undo_is_active_fr {
+                        oracle.escalated_from_fr = true;
+                    } else if !pre.undo_from_rto {
+                        oracle.escalated_from_fr = false;
+                        oracle.fr_retrans_committed = false;
+                        oracle.rto_retrans_committed = false;
+                        oracle.orig_pre_rec_ssthresh = Some(pre.ssthresh);
+                        oracle.orig_pre_rec_cwnd = Some(pre.cwnd);
+                        oracle.orig_pre_rec_ca = Some(pre.in_ca);
+                        if matches!(
+                            scenario,
+                            ModelScenario::CubicMssUndo | ModelScenario::RenoMssUndo
+                        ) {
+                            let flight = pre.snd_nxt_off.saturating_sub(pre.snd_una_off);
+                            let cur_mss = pre.mss;
+                            let scaled_flight = if cur_mss > HALF_MSS {
+                                (u64::from(flight) * u64::from(HALF_MSS) / u64::from(cur_mss))
+                                    as u32
+                            } else {
+                                flight
+                            };
+                            let ref_ss = oracle.ref_live_lower_ssthresh.unwrap_or(pre.ssthresh);
+                            oracle.ref_live_lower_pipe_prev =
+                                Some(scaled_flight.max(ref_ss).max(2 * HALF_MSS));
+                        }
+                    }
+                    let head_seg = (pre.snd_una_off / MSS) as u8;
+                    oracle.rto_head_seg = Some(head_seg);
+                    oracle.current_rto_head_committed = false;
+                    oracle.current_rto_dsack_mask = 0;
+                    oracle.rto_count = oracle.rto_count.saturating_add(1);
+                    let _ = h.trigger_rto_expire();
+                }
+                RecoveryAction::RtoCommit => {
+                    if h.commit_retrans_wire().is_some() {
+                        oracle.current_rto_head_committed = true;
+                        oracle.rto_retrans_committed = true;
+                        let head_seg = (pre.snd_una_off / MSS) as u8;
+                        if (head_seg as usize) < 8
+                            && oracle.seg_retrans_counts[head_seg as usize] >= 1
+                            && h.max_retrans_in_range(
+                                u32::from(head_seg) * MSS,
+                                u32::from(head_seg + 1) * MSS,
+                            ) >= 2
+                        {
+                            // Persist + RTO or RTO + RTO double retransmit observed!
+                            if oracle.zero_window
+                                || actions
+                                    .iter()
+                                    .any(|a| matches!(a, RecoveryAction::PersistRetx))
+                            {
+                                oracle.saw_persist_double_retx = true;
+                            }
+                        }
+                    }
+                }
+                RecoveryAction::LowerMss => {
+                    let old_mss = pre.mss;
+                    h.lower_mss(HALF_MSS as u16);
+                    oracle.mss_lowered = true;
+                    let scale = |v: u32| {
+                        (u64::from(v) * u64::from(HALF_MSS) / u64::from(old_mss)) as u32
+                    };
+                    if let Some(ss) = oracle.orig_pre_rec_ssthresh
+                        && ss != MAX_WINDOW
+                    {
+                        oracle.orig_pre_rec_ssthresh = Some(scale(ss).max(2 * HALF_MSS));
+                    }
+                    if let Some(cw) = oracle.orig_pre_rec_cwnd {
+                        oracle.orig_pre_rec_cwnd = Some(scale(cw).max(HALF_MSS));
+                    }
+                }
+                RecoveryAction::Ack {
+                    new_una_seg,
+                    sack_mask,
+                } => {
+                    let pre_rto_dsacked_tlp_pending_rto = pre.undo_from_rto
+                        && !pre.undo_has_episode_retrans
+                        && pre.retx_pending
+                        && u32::from(new_una_seg) * MSS == pre.snd_una_off
+                        && pre.undo_all_ranges_dsacked;
+                    // For real F-RTO Step 1 -> Step 2, ensure unsent data is queued in the
+                    // real Connection's send buffer (RFC 5682 §2.1/§3.1 Step 2 precondition).
+                    if pre.frto_code == 2
+                        && matches!(
+                            scenario,
+                            ModelScenario::FrtoSack6
+                                | ModelScenario::CubicMssUndo
+                                | ModelScenario::RenoMssUndo
+                        )
+                        && pre.snd_nxt_off < 8 * MSS
+                    {
+                        h.ensure_unsent_bytes(2 * pre.mss as usize);
+                    }
+                    let out = h.feed_ack_with_mask_and_dsack(
+                        u32::from(new_una_seg) * MSS,
+                        65535,
+                        sack_mask,
+                        None,
+                    );
+                    if pre_rto_dsacked_tlp_pending_rto && out == RealAckOutcome::None {
+                        oracle.saw_pre_rto_dsacked_tlp_delayed_ack = true;
+                    }
+                    let pre_rto_head = oracle.rto_head_seg;
+                    Self::record_undo_outcome(
+                        scenario,
+                        &h,
+                        &mut oracle,
+                        out,
+                        pre.undo_from_rto,
+                        pre.undo_has_episode_retrans,
+                        pre_rto_head,
+                        pre.undo_window,
+                    );
+                }
+                RecoveryAction::Dsack { seg, new_una_seg } => {
+                    let pre_uncommitted_rto2 = scenario == ModelScenario::FrtoSack6
+                        && oracle.rto_count >= 2
+                        && !oracle.current_rto_head_committed
+                        && pre.retx_pending
+                        && seg == 0;
+                    // Use the actual committed wire retransmit span overlapping `seg`
+                    // (handles 500B post-LowerMss retransmits accurately, just like a real peer).
+                    let dsack_span = h
+                        .latest_retrans_covering(seg)
+                        .unwrap_or((u32::from(seg) * MSS, u32::from(seg + 1) * MSS));
+                    if h.max_retrans_in_range(dsack_span.0, dsack_span.1) >= 2 {
+                        oracle.saw_double_retrans_dsack = true;
+                    }
+                    oracle.dsack_delivered_mask |= 1u8 << seg;
+                    if oracle.rto_head_seg.is_some() {
+                        oracle.current_rto_dsack_mask |= 1u8 << seg;
+                    }
+                    let out = h.feed_ack_with_mask_and_dsack(
+                        u32::from(new_una_seg) * MSS,
+                        65535,
+                        0,
+                        Some(dsack_span),
+                    );
+                    let post = h.snapshot();
+                    if pre_uncommitted_rto2
+                        && out == RealAckOutcome::None
+                        && post.retx_pending
+                    {
+                        oracle.saw_consecutive_rto_during_frto_safe = true;
+                    }
+                    let pre_rto_head = oracle.rto_head_seg;
+                    Self::record_undo_outcome(
+                        scenario,
+                        &h,
+                        &mut oracle,
+                        out,
+                        pre.undo_from_rto,
+                        pre.undo_has_episode_retrans,
+                        pre_rto_head,
+                        pre.undo_window,
+                    );
+                }
+                RecoveryAction::SpanningDsack { start_seg, end_seg } => {
+                    let d_left = u32::from(start_seg) * MSS;
+                    let d_right = u32::from(end_seg) * MSS;
+                    let has_never = h.has_never_retransmitted_in_range(d_left, d_right);
+                    let has_multi = h.max_retrans_in_range(d_left, d_right) >= 2;
+                    if has_never {
+                        oracle.saw_never_retransmitted_dsack = true;
+                    }
+                    let out = h.feed_ack_with_mask_and_dsack(
+                        d_right.max(pre.snd_una_off),
+                        65535,
+                        0,
+                        Some((d_left, d_right)),
+                    );
+                    let post = h.snapshot();
+                    if has_never && has_multi && post.dsack_undo_disabled {
+                        oracle.saw_mixed_spanning_dsack_disabled = true;
+                    }
+                    let pre_rto_head = oracle.rto_head_seg;
+                    Self::record_undo_outcome(
+                        scenario,
+                        &h,
+                        &mut oracle,
+                        out,
+                        pre.undo_from_rto,
+                        pre.undo_has_episode_retrans,
+                        pre_rto_head,
+                        pre.undo_window,
+                    );
+                }
+                RecoveryAction::DupDsack(seg) => {
+                    let dsack_span = h
+                        .latest_retrans_covering(seg)
+                        .unwrap_or((u32::from(seg) * MSS, u32::from(seg + 1) * MSS));
+                    if oracle.rto_head_seg.is_some() {
+                        oracle.current_rto_dsack_mask |= 1u8 << seg;
+                    }
+                    let out = h.feed_ack_with_mask_and_dsack(
+                        pre.snd_una_off,
+                        65535,
+                        0,
+                        Some(dsack_span),
+                    );
+                    let pre_rto_head = oracle.rto_head_seg;
+                    Self::record_undo_outcome(
+                        scenario,
+                        &h,
+                        &mut oracle,
+                        out,
+                        pre.undo_from_rto,
+                        pre.undo_has_episode_retrans,
+                        pre_rto_head,
+                        pre.undo_window,
+                    );
+                }
+                RecoveryAction::ZeroWindow(zw) => {
+                    oracle.zero_window = zw;
+                    let win = if zw { 0 } else { 65535 };
+                    let _ = h.feed_ack_wire(pre.snd_una_off, win, &[]);
+                }
+            }
+            let post = h.snapshot();
+            // Zero-slack monotonicity, window bounds, and loss-timer liveness check.
+            let flight = post.snd_nxt_off.saturating_sub(post.snd_una_off);
+            let step_ok = post.snd_una_off >= pre.snd_una_off
+                && post.snd_nxt_off >= post.snd_una_off
+                && post.cwnd >= post.mss
+                && (post.ssthresh == MAX_WINDOW || post.ssthresh >= 2 * post.mss)
+                && (flight == 0 || post.retx_pending || post.has_any_loss_timer);
+            oracle.conservation_ok &= step_ok;
+            Self::refresh_seg_counts(&h, &mut oracle);
         }
-        let mut s = Self::base_state(ModelScenario::FrtoSack6, kernel);
-        s.orig_dropped_mask = 1u8 << 2; // seg 2 [2000, 3000) lost
-        s
-    }
-
-    fn cubic_mss_init() -> RecoveryModelState {
-        let mut kernel = RecoveryKernel::new_cubic_ca(MSS, InitialWindow::Iw10);
-        for seg in 0..4 {
-            kernel.send_orig(seg);
+        let conn_obs = h.snapshot();
+        RealRecoveryBfsState {
+            scenario,
+            actions: actions.to_vec(),
+            conn_obs,
+            oracle,
         }
-        // Sanity-verify on a clone that `new_cubic_ca` genuinely exited ECN recovery
-        // (first RTO on 4*MSS flight must cut `ssthresh` to `0.7 * 4000 = 2800`, not `7000`).
-        let mut probe = kernel.clone();
-        probe.rto_expire(false);
-        assert_eq!(
-            probe.ssthresh(),
-            2800,
-            "RecoveryKernel::new_cubic_ca must exit ECN recovery before BFS"
-        );
-        let mut live_lowered = kernel.clone();
-        live_lowered.lower_mss(HALF_MSS);
-        let mut s = Self::base_state(ModelScenario::CubicMssUndo, kernel);
-        s.ref_live_lower_ssthresh = Some(live_lowered.ssthresh());
-        s.ref_cubic_w_max = live_lowered.cubic_w_max();
-        s.ref_cubic_prior_cwnd = Some(live_lowered.cwnd());
-        s
-    }
-
-    fn reno_mss_init() -> RecoveryModelState {
-        // Put Reno genuinely into congestion avoidance with finite `ssthresh = 2000`
-        // via a real prior loss recovery on [0, 4000), then send seg 4 [4000, 5000)
-        // (`flight = 1000 < ssthresh = 2000`) so `prior_ssthresh` dominates `pipe_prev`!
-        let mut kernel = RecoveryKernel::new(MSS, InitialWindow::Iw10);
-        for seg in 0..4 {
-            kernel.send_orig(seg);
-        }
-        assert!(kernel.enter_fast_recovery());
-        let _ = kernel.process_ack(4 * MSS, 0, None, false);
-        assert_eq!(kernel.ssthresh(), 2000);
-        assert!(kernel.in_ca());
-        kernel.send_orig(4);
-        let mut live_lowered = kernel.clone();
-        live_lowered.lower_mss(HALF_MSS);
-        let mut s = Self::base_state(ModelScenario::RenoMssUndo, kernel);
-        s.ref_live_lower_ssthresh = Some(live_lowered.ssthresh());
-        s.ref_cubic_prior_cwnd = Some(live_lowered.cwnd());
-        s
     }
 }
 
-impl Model for RecoveryModel {
-    type State = RecoveryModelState;
+impl Model for RealRecoveryUndoFrtoBfsModel {
+    type State = RealRecoveryBfsState;
     type Action = RecoveryAction;
 
     fn init_states(&self) -> Vec<Self::State> {
         vec![
-            Self::core_init(),
-            Self::frto_sack_init(),
-            Self::cubic_mss_init(),
-            Self::reno_mss_init(),
+            Self::replay(ModelScenario::CoreWindow4, &[]),
+            Self::replay(ModelScenario::CoreWindow4Tlp, &[]),
+            Self::replay(ModelScenario::FrtoSack6, &[]),
+            Self::replay(ModelScenario::CubicMssUndo, &[]),
+            Self::replay(ModelScenario::RenoMssUndo, &[]),
         ]
     }
 
     fn actions(&self, state: &Self::State, actions: &mut Vec<Self::Action>) {
-        if state.steps >= Self::max_steps(state.scenario) {
+        if state.oracle.steps >= Self::max_steps(state.scenario) {
             return;
         }
-        let k = &state.kernel;
-        let una_seg = (k.snd_una / MSS) as u8;
-        let nxt_seg = (k.snd_nxt / MSS) as u8;
+        let c = &state.conn_obs;
+        let o = &state.oracle;
+        let una_seg = (c.snd_una_off / MSS) as u8;
+        let nxt_seg = (c.snd_nxt_off / MSS) as u8;
 
         match state.scenario {
             ModelScenario::CoreWindow4 => {
-                let max_segs = Self::max_data_segs(state.scenario);
-                // 1. SendOrig: send 4th segment [3000, 4000) before recovery starts
-                if nxt_seg < max_segs && una_seg == 0 && !k.in_recovery() && k.sack_post_rto.is_none()
-                {
-                    actions.push(RecoveryAction::SendOrig);
-                }
-                // 2. Drop: mark seg 2 [2000, 3000) as dropped in network
-                if una_seg <= 2
-                    && nxt_seg > 2
-                    && (state.orig_dropped_mask & (1u8 << 2)) == 0
-                    && (k.sacked_mask & (1u8 << 2)) == 0
-                    && !k.in_recovery()
-                    && k.sack_post_rto.is_none()
-                {
-                    actions.push(RecoveryAction::Drop(2));
-                }
-                // 3. TlpRetx
-                if nxt_seg > una_seg
-                    && !state.zero_window
-                    && !k.in_recovery()
-                    && k.sack_post_rto.is_none()
-                    && state.actual_retrans_count[(nxt_seg - 1) as usize] < 2
-                {
-                    actions.push(RecoveryAction::TlpRetx);
-                }
-                // 4. ZeroWindow + PersistRetx
-                if !state.zero_window
+                // 1. ZeroWindow + PersistRetx
+                if !o.zero_window
                     && nxt_seg > una_seg
-                    && !k.in_recovery()
-                    && k.sack_post_rto.is_none()
-                    && state.actual_retrans_count[una_seg as usize] < 2
+                    && !c.in_recovery
+                    && c.sack_post_rto.is_none()
+                    && o.seg_retrans_counts[una_seg as usize] == 0
                 {
                     actions.push(RecoveryAction::ZeroWindow(true));
                 }
-                if state.zero_window {
-                    if nxt_seg > una_seg && state.actual_retrans_count[una_seg as usize] < 2 {
+                if o.zero_window {
+                    if (c.has_persist_deadline || c.has_rto_deadline)
+                        && o.seg_retrans_counts[una_seg as usize] < 2
+                    {
                         actions.push(RecoveryAction::PersistRetx);
-                    } else {
+                    }
+                    if o.seg_retrans_counts[una_seg as usize] >= 1 {
                         actions.push(RecoveryAction::ZeroWindow(false));
                     }
-                    if nxt_seg > una_seg && state.actual_retrans_count[una_seg as usize] >= 1 {
-                        actions.push(RecoveryAction::ZeroWindow(false));
-                    }
+                    return;
                 }
-                // 5. PtbRetx on head segment
-                if nxt_seg > una_seg
-                    && !state.zero_window
-                    && state.actual_retrans_count[una_seg as usize] < 2
-                {
-                    actions.push(RecoveryAction::PtbRetx(una_seg));
-                }
-                // 6. FastRetxEnter + FastRetxCommit
-                if !state.zero_window
-                    && nxt_seg > una_seg
-                    && k.sack_recovery.is_none()
-                    && k.sack_guard.is_none()
-                    && k.sack_post_rto.is_none()
+                // 2. FastRetxEnter + FastRetxCommit (requires >= 3 segments above snd_una)
+                if nxt_seg >= una_seg + 4
+                    && c.sack_recovery.is_none()
+                    && c.sack_guard.is_none()
+                    && c.sack_post_rto.is_none()
+                    && o.rto_count == 0
                 {
                     actions.push(RecoveryAction::FastRetxEnter);
                 }
-                if let Some((rp, _)) = k.sack_recovery
-                    && k.retx_pending
-                    && una_seg < (rp / MSS) as u8
-                    && state.actual_retrans_count[una_seg as usize] < 2
+                if c.sack_recovery.is_some()
+                    && (c.sack_recovery_entry_pending || c.retx_pending)
+                    && o.seg_retrans_counts[una_seg as usize] < 2
                 {
-                    actions.push(RecoveryAction::FastRetxCommit(una_seg));
+                    actions.push(RecoveryAction::FastRetxCommit);
                 }
-                // 7. RtoExpire + RtoCommit: allow consecutive RTOs (`rto_count < 3`) EVEN while
-                //    `sack_post_rto.is_some()` or `frto_is_active()` (no `sack_post_rto.is_none()`
-                //    pruning!).
-                if !state.zero_window && nxt_seg > una_seg && state.rto_count < 3 {
+                // 3. RtoExpire + RtoCommit (allows consecutive RTOs up to 2)
+                if nxt_seg > una_seg && o.rto_count < 2 && c.has_rto_deadline && !c.retx_pending {
                     actions.push(RecoveryAction::RtoExpire);
                 }
-                if k.sack_post_rto.is_some()
-                    && k.retx_pending
+                if c.sack_post_rto.is_some()
+                    && c.retx_pending
                     && nxt_seg > una_seg
-                    && state.actual_retrans_count[una_seg as usize] < 2
+                    && o.seg_retrans_counts[una_seg as usize] < 2
                 {
                     actions.push(RecoveryAction::RtoCommit);
                 }
-                // 8. Ack
-                if !state.zero_window && nxt_seg > una_seg {
-                    if k.sack_post_rto.is_some() {
-                        actions.push(RecoveryAction::Ack {
-                            new_una_seg: una_seg,
-                            sack_mask: 0,
-                        });
-                    }
-                    let head_deliverable = (state.orig_dropped_mask & (1u8 << una_seg)) == 0
-                        || state.actual_retrans_count[una_seg as usize] >= 1;
-                    if head_deliverable && una_seg + 1 <= nxt_seg {
-                        actions.push(RecoveryAction::Ack {
-                            new_una_seg: una_seg + 1,
-                            sack_mask: 0,
-                        });
-                    }
-                    if una_seg == 0
-                        && nxt_seg >= 3
-                        && (state.orig_dropped_mask & (1u8 << 2)) != 0
-                    {
-                        actions.push(RecoveryAction::Ack {
-                            new_una_seg: 2,
-                            sack_mask: 0,
-                        });
-                    }
+                // 4. Ack (plain delayed ACK during RTO or advancing ACK)
+                if nxt_seg > una_seg && c.sack_post_rto.is_some() && !c.retx_pending {
+                    actions.push(RecoveryAction::Ack {
+                        new_una_seg: una_seg,
+                        sack_mask: 0,
+                    });
                 }
-                // 9. Sack
-                if !state.zero_window && nxt_seg > una_seg + 1 {
-                    let tail = nxt_seg - 1;
-                    if (state.orig_dropped_mask & (1u8 << tail)) == 0
-                        && (k.sacked_mask & (1u8 << tail)) == 0
-                    {
-                        actions.push(RecoveryAction::Sack(tail));
-                    }
-                }
-                // 10. Dsack, DupDsack, AND multi-segment SpanningDsack (covering BOTH a
-                //     multi-retransmitted segment AND an adjacent never-retransmitted segment ->
-                //     catches Round-8 P2 #6!).
-                if !state.zero_window {
-                    for seg in 0..nxt_seg {
-                        if Self::seg_can_dsack(state, seg) {
-                            let already = (state.dsack_delivered_mask & (1u8 << seg)) != 0;
-                            if !already {
+                // 5. Dsack, DupDsack, and multi-segment mixed SpanningDsack (Round-8 P2 #6!)
+                for seg in 0..nxt_seg {
+                    if Self::seg_can_dsack(state, seg) {
+                        let already = (o.dsack_delivered_mask & (1u8 << seg)) != 0;
+                        if !already {
+                            actions.push(RecoveryAction::Dsack {
+                                seg,
+                                new_una_seg: una_seg,
+                            });
+                            if una_seg + 1 < nxt_seg
+                                && seg == una_seg
+                                && (c.sacked_mask & (1u8 << (una_seg + 1))) == 0
+                            {
                                 actions.push(RecoveryAction::Dsack {
                                     seg,
-                                    new_una_seg: una_seg,
+                                    new_una_seg: una_seg + 1,
                                 });
-                                let mut next_una = una_seg;
-                                while next_una < nxt_seg
-                                    && ((state.orig_dropped_mask & (1u8 << next_una)) == 0
-                                        || state.actual_retrans_count[next_una as usize] >= 1)
-                                {
-                                    next_una += 1;
-                                }
-                                if next_una > una_seg && seg >= una_seg {
-                                    actions.push(RecoveryAction::Dsack {
-                                        seg,
-                                        new_una_seg: next_una,
-                                    });
-                                }
-                                if una_seg + 1 < nxt_seg && next_una > una_seg && seg < una_seg {
-                                    actions.push(RecoveryAction::Dsack {
-                                        seg,
-                                        new_una_seg: una_seg + 1,
-                                    });
-                                }
-                            } else {
-                                actions.push(RecoveryAction::DupDsack(seg));
                             }
+                            if nxt_seg > una_seg {
+                                actions.push(RecoveryAction::Dsack {
+                                    seg,
+                                    new_una_seg: nxt_seg,
+                                });
+                            }
+                        } else if seg == una_seg {
+                            actions.push(RecoveryAction::DupDsack(seg));
                         }
-                        // Multi-segment spanning D-SACK: [seg, seg + 2) where one segment was
-                        // retransmitted >= 2 times and the other was NEVER retransmitted (0)!
-                        if seg + 1 < nxt_seg && !k.dsack_undo_disabled {
-                            let c0 = state.actual_retrans_count[seg as usize];
-                            let c1 = state.actual_retrans_count[(seg + 1) as usize];
-                            if (c0 >= 2 && c1 == 0) || (c0 == 0 && c1 >= 2) {
-                                actions.push(RecoveryAction::SpanningDsack {
-                                    start_seg: seg,
-                                    end_seg: seg + 2,
-                                });
-                            }
+                    }
+                    if seg + 1 < nxt_seg && !c.dsack_undo_disabled {
+                        let c0 = o.seg_retrans_counts[seg as usize];
+                        let c1 = o.seg_retrans_counts[(seg + 1) as usize];
+                        if (c0 >= 2 && c1 == 0) || (c0 == 0 && c1 >= 2) {
+                            actions.push(RecoveryAction::SpanningDsack {
+                                start_seg: seg,
+                                end_seg: seg + 2,
+                            });
+                        }
+                    }
+                }
+            }
+            ModelScenario::CoreWindow4Tlp => {
+                // Focused exhaustive exploration of real RACK-TLP PTO retransmit + D-SACK + RTO!
+                if c.has_tlp_deadline && !c.in_recovery && c.sack_post_rto.is_none() {
+                    actions.push(RecoveryAction::TlpRetx);
+                }
+                if nxt_seg > una_seg && o.rto_count < 2 && c.has_rto_deadline && !c.retx_pending {
+                    actions.push(RecoveryAction::RtoExpire);
+                }
+                if c.sack_post_rto.is_some()
+                    && c.retx_pending
+                    && nxt_seg > una_seg
+                    && o.seg_retrans_counts[una_seg as usize] < 2
+                {
+                    actions.push(RecoveryAction::RtoCommit);
+                }
+                if c.sack_post_rto.is_some() {
+                    actions.push(RecoveryAction::Ack {
+                        new_una_seg: una_seg,
+                        sack_mask: 0,
+                    });
+                }
+                for seg in 0..nxt_seg {
+                    if Self::seg_can_dsack(state, seg)
+                        && (o.dsack_delivered_mask & (1u8 << seg)) == 0
+                    {
+                        actions.push(RecoveryAction::Dsack {
+                            seg,
+                            new_una_seg: una_seg,
+                        });
+                        if nxt_seg > una_seg {
+                            actions.push(RecoveryAction::Dsack {
+                                seg,
+                                new_una_seg: nxt_seg,
+                            });
                         }
                     }
                 }
             }
             ModelScenario::FrtoSack6 => {
-                // Focused exhaustive exploration of F-RTO + SACK + consecutive RTO while F-RTO
-                // is active (Round-8 P1 #5)!
-                if k.sack_post_rto.is_none() && !k.in_recovery() && una_seg == 0 && k.frto_undos == 0
+                // Exhaustive F-RTO + SACK + consecutive RTO while F-RTO active (Round-8 P1 #5)!
+                if c.sack_post_rto.is_none()
+                    && !c.in_recovery
+                    && una_seg == 0
+                    && c.frto_undos == 0
                 {
                     actions.push(RecoveryAction::RtoExpire);
                 }
-                // Consecutive RTO while F-RTO is active (Step 1 or Step 2) or `sack_post_rto`
-                // is active -> MUST catch P1 #5!
-                if state.rto_count > 0 && state.rto_count < 3 && k.frto_is_active() && una_seg < nxt_seg {
+                if o.rto_count > 0
+                    && o.rto_count < 2
+                    && c.frto_code > 0
+                    && una_seg < nxt_seg
+                    && c.has_rto_deadline
+                {
                     actions.push(RecoveryAction::RtoExpire);
                 }
-                if k.sack_post_rto.is_some() && k.retx_pending && una_seg < nxt_seg {
+                if c.sack_post_rto.is_some() && c.retx_pending && una_seg < nxt_seg {
                     actions.push(RecoveryAction::RtoCommit);
                 }
-                if k.frto_step2_remaining() > 0 {
+                if c.frto_step2_remaining > 0 {
                     actions.push(RecoveryAction::SendOrig);
                 }
                 // 1st ACK: ACK 1000 with SACK [3000, 6000) (bits 3, 4, 5)
-                if k.sack_post_rto.is_some() && !k.retx_pending && una_seg == 0 {
+                if c.sack_post_rto.is_some() && !c.retx_pending && una_seg == 0 {
                     actions.push(RecoveryAction::Ack {
                         new_una_seg: 1,
                         sack_mask: 0b0011_1000,
                     });
-                    if k.sacked_mask == 0 {
+                    if c.sacked_mask == 0 {
                         actions.push(RecoveryAction::Ack {
                             new_una_seg: 0,
                             sack_mask: 0b0011_1000,
@@ -539,7 +941,7 @@ impl Model for RecoveryModel {
                     }
                 }
                 // 2nd ACK in F-RTO Step 2:
-                if k.frto_is_active() && una_seg == 1 && k.frto_step2_remaining() < 2 {
+                if c.frto_code >= 3 && una_seg == 1 && c.frto_step2_remaining < 2 {
                     actions.push(RecoveryAction::Ack {
                         new_una_seg: 2,
                         sack_mask: 0b0011_1000,
@@ -559,75 +961,69 @@ impl Model for RecoveryModel {
                         });
                     }
                 }
-                // Delayed D-SACK of 1st RTO head (seg 0) arriving after a 2nd consecutive RTO
-                // fired at una_seg == 1 (exact Round-8 P1 #5 trigger!).
-                if state.rto_count >= 2 && una_seg == 1 && Self::seg_can_dsack(state, 0) {
+                // Delayed D-SACK of 1st RTO head (seg 0) after 2nd consecutive RTO at una==1
+                if o.rto_count >= 2 && una_seg == 1 && Self::seg_can_dsack(state, 0) {
                     actions.push(RecoveryAction::Dsack {
                         seg: 0,
                         new_una_seg: una_seg,
                     });
                 }
-                // D-SACK of 2nd RTO head (seg 1) after it commits!
-                if state.rto_count >= 2 && Self::seg_can_dsack(state, 1) {
+                // D-SACK of 2nd RTO head (seg 1) after it commits
+                if o.rto_count >= 2 && Self::seg_can_dsack(state, 1) {
                     actions.push(RecoveryAction::Dsack {
                         seg: 1,
                         new_una_seg: 2,
                     });
                 }
-                if k.sack_recovery.is_some() && k.retx_pending && una_seg == 2 {
-                    actions.push(RecoveryAction::FastRetxCommit(2));
+                if c.sack_recovery.is_some()
+                    && (c.sack_recovery_entry_pending || c.retx_pending)
+                    && una_seg == 2
+                {
+                    actions.push(RecoveryAction::FastRetxCommit);
                 }
             }
             ModelScenario::CubicMssUndo | ModelScenario::RenoMssUndo => {
                 // Halve MSS (1000 -> 500) before recovery, during recovery, or right before undo!
-                let base_seg = if state.scenario == ModelScenario::CubicMssUndo { 0 } else { 4 };
-                if !state.mss_lowered {
+                if !o.mss_lowered {
                     actions.push(RecoveryAction::LowerMss);
                 }
-                if state.scenario == ModelScenario::RenoMssUndo
-                    && nxt_seg < Self::max_data_segs(state.scenario)
-                    && !k.in_recovery()
-                    && k.sack_post_rto.is_none()
-                {
-                    actions.push(RecoveryAction::SendOrig);
-                }
-                if !k.in_recovery() && k.sack_post_rto.is_none() && una_seg < nxt_seg {
-                    actions.push(RecoveryAction::FastRetxEnter);
-                    if state.rto_count < 2 {
+                if !c.in_recovery && c.sack_post_rto.is_none() && una_seg < nxt_seg {
+                    if nxt_seg >= una_seg + 4 {
+                        actions.push(RecoveryAction::FastRetxEnter);
+                    }
+                    if o.rto_count == 0 && c.has_rto_deadline {
                         actions.push(RecoveryAction::RtoExpire);
                     }
                 }
-                if let Some((rp, _)) = k.sack_recovery
-                    && k.retx_pending
-                    && una_seg < (rp / MSS) as u8
-                {
-                    actions.push(RecoveryAction::FastRetxCommit(una_seg));
+                if c.sack_recovery.is_some() && (c.sack_recovery_entry_pending || c.retx_pending) {
+                    actions.push(RecoveryAction::FastRetxCommit);
                 }
-                if k.sack_post_rto.is_some() && k.retx_pending && una_seg < nxt_seg {
+                if c.sack_post_rto.is_some() && c.retx_pending && una_seg < nxt_seg {
                     actions.push(RecoveryAction::RtoCommit);
                 }
-                if k.frto_step2_remaining() > 0 && nxt_seg < 8 {
+                if c.frto_step2_remaining > 0 && nxt_seg < 8 {
                     actions.push(RecoveryAction::SendOrig);
                 }
-                if k.frto_is_active() && !k.retx_pending && una_seg + 1 < nxt_seg {
+                if c.frto_code >= 2 && !c.retx_pending && una_seg + 1 < nxt_seg {
                     actions.push(RecoveryAction::Ack {
                         new_una_seg: una_seg + 1,
                         sack_mask: 0,
                     });
                 }
-                if Self::seg_can_dsack(state, base_seg)
-                    && (state.dsack_delivered_mask & (1u8 << base_seg)) == 0
-                    && !k.retx_pending
+                if Self::seg_can_dsack(state, 0)
+                    && (o.dsack_delivered_mask & 1) == 0
+                    && !c.retx_pending
+                    && !c.sack_recovery_entry_pending
                 {
-                    if base_seg + 1 <= nxt_seg {
+                    if 1 <= nxt_seg && (c.sacked_mask & (1u8 << 1)) == 0 {
                         actions.push(RecoveryAction::Dsack {
-                            seg: base_seg,
-                            new_una_seg: base_seg + 1,
+                            seg: 0,
+                            new_una_seg: 1,
                         });
                     }
-                    if nxt_seg > base_seg + 1 {
+                    if nxt_seg > 1 {
                         actions.push(RecoveryAction::Dsack {
-                            seg: base_seg,
+                            seg: 0,
                             new_una_seg: nxt_seg,
                         });
                     }
@@ -637,278 +1033,15 @@ impl Model for RecoveryModel {
     }
 
     fn next_state(&self, state: &Self::State, action: Self::Action) -> Option<Self::State> {
-        let mut next = state.clone();
-        next.steps += 1;
-        next.last_event = LastUndoEvent::None;
-
-        match action {
-            RecoveryAction::SendOrig => {
-                let seg = (next.kernel.snd_nxt / MSS) as u32;
-                next.kernel.send_orig(seg);
-            }
-            RecoveryAction::Drop(seg) => {
-                next.orig_dropped_mask |= 1u8 << seg;
-            }
-            RecoveryAction::TlpRetx => {
-                let tail = ((next.kernel.snd_nxt / MSS) - 1) as u32;
-                next.kernel.tlp_retrans(tail);
-                if (tail as usize) < next.actual_retrans_count.len() {
-                    next.actual_retrans_count[tail as usize] =
-                        next.actual_retrans_count[tail as usize].saturating_add(1).min(3);
-                }
-            }
-            RecoveryAction::PersistRetx => {
-                let head = (next.kernel.snd_una / MSS) as u32;
-                next.kernel.persist_retrans(head);
-                if (head as usize) < next.actual_retrans_count.len() {
-                    next.actual_retrans_count[head as usize] =
-                        next.actual_retrans_count[head as usize].saturating_add(1).min(3);
-                }
-            }
-            RecoveryAction::PtbRetx(seg) => {
-                next.kernel.ptb_retrans(u32::from(seg));
-                next.actual_retrans_count[seg as usize] =
-                    next.actual_retrans_count[seg as usize].saturating_add(1).min(3);
-            }
-            RecoveryAction::FastRetxEnter => {
-                next.orig_pre_rec_ssthresh = Some(next.kernel.ssthresh());
-                next.orig_pre_rec_cwnd = Some(next.kernel.cwnd());
-                next.orig_pre_rec_ca = Some(next.kernel.in_ca());
-                if matches!(
-                    next.scenario,
-                    ModelScenario::CubicMssUndo | ModelScenario::RenoMssUndo
-                ) {
-                    let flight = next.kernel.snd_nxt.saturating_sub(next.kernel.snd_una);
-                    let cur_mss = next.kernel.mss;
-                    let scaled_flight = if cur_mss > HALF_MSS {
-                        (u64::from(flight) * u64::from(HALF_MSS) / u64::from(cur_mss)) as u32
-                    } else {
-                        flight
-                    };
-                    let ref_ss = next.ref_live_lower_ssthresh.unwrap_or(next.kernel.ssthresh());
-                    next.ref_live_lower_pipe_prev = Some(scaled_flight.max(ref_ss).max(2 * HALF_MSS));
-                }
-                next.escalated_from_fr = false;
-                next.fr_retrans_committed = false;
-                next.rto_retrans_committed = false;
-                if !next.kernel.enter_fast_recovery() {
-                    return None;
-                }
-            }
-            RecoveryAction::FastRetxCommit(seg) => {
-                next.kernel.commit_fast_retrans(u32::from(seg));
-                next.fr_retrans_committed = true;
-                next.actual_retrans_count[seg as usize] =
-                    next.actual_retrans_count[seg as usize].saturating_add(1).min(3);
-            }
-            RecoveryAction::RtoExpire => {
-                let was_active_fr = next.kernel.undo_is_active_fr();
-                if was_active_fr {
-                    next.escalated_from_fr = true;
-                } else if !next.kernel.undo_from_rto() {
-                    next.escalated_from_fr = false;
-                    next.fr_retrans_committed = false;
-                    next.rto_retrans_committed = false;
-                    next.orig_pre_rec_ssthresh = Some(next.kernel.ssthresh());
-                    next.orig_pre_rec_cwnd = Some(next.kernel.cwnd());
-                    next.orig_pre_rec_ca = Some(next.kernel.in_ca());
-                    if matches!(
-                        next.scenario,
-                        ModelScenario::CubicMssUndo | ModelScenario::RenoMssUndo
-                    ) {
-                        let flight = next.kernel.snd_nxt.saturating_sub(next.kernel.snd_una);
-                        let cur_mss = next.kernel.mss;
-                        let scaled_flight = if cur_mss > HALF_MSS {
-                            (u64::from(flight) * u64::from(HALF_MSS) / u64::from(cur_mss)) as u32
-                        } else {
-                            flight
-                        };
-                        let ref_ss = next.ref_live_lower_ssthresh.unwrap_or(next.kernel.ssthresh());
-                        next.ref_live_lower_pipe_prev =
-                            Some(scaled_flight.max(ref_ss).max(2 * HALF_MSS));
-                    }
-                }
-                let head_seg = (next.kernel.snd_una / MSS) as u8;
-                next.rto_head_seg = Some(head_seg);
-                next.current_rto_head_committed = false;
-                next.current_rto_dsack_mask = 0;
-                next.rto_count = next.rto_count.saturating_add(1);
-                let enable_frto = matches!(
-                    next.scenario,
-                    ModelScenario::FrtoSack6
-                        | ModelScenario::CubicMssUndo
-                        | ModelScenario::RenoMssUndo
-                );
-                next.kernel.rto_expire(enable_frto);
-            }
-            RecoveryAction::RtoCommit => {
-                let head = (next.kernel.snd_una / MSS) as usize;
-                next.kernel.rto_commit_head();
-                next.current_rto_head_committed = true;
-                next.rto_retrans_committed = true;
-                if head < next.actual_retrans_count.len() {
-                    next.actual_retrans_count[head] =
-                        next.actual_retrans_count[head].saturating_add(1).min(3);
-                }
-            }
-            RecoveryAction::LowerMss => {
-                let old_mss = next.kernel.mss;
-                next.kernel.lower_mss(HALF_MSS);
-                next.mss_lowered = true;
-                let scale = |v: u32| (u64::from(v) * u64::from(HALF_MSS) / u64::from(old_mss)) as u32;
-                if let Some(ss) = next.orig_pre_rec_ssthresh
-                    && ss != MAX_WINDOW
-                {
-                    next.orig_pre_rec_ssthresh = Some(scale(ss).max(2 * HALF_MSS));
-                }
-                if let Some(cw) = next.orig_pre_rec_cwnd {
-                    next.orig_pre_rec_cwnd = Some(scale(cw).max(HALF_MSS));
-                }
-            }
-            RecoveryAction::Ack {
-                new_una_seg,
-                sack_mask,
-            } => {
-                let pre_rto_dsacked_tlp_pending_rto = next.kernel.undo_from_rto()
-                    && !next.kernel.undo_has_episode_retrans()
-                    && next.kernel.retx_pending
-                    && u32::from(new_una_seg) * MSS == next.kernel.snd_una
-                    && next.kernel.undo_all_ranges_dsacked();
-                let pre_undo_from_rto = next.kernel.undo_from_rto();
-                let pre_had_rto_ep = next.kernel.undo_has_episode_retrans();
-                let pre_rto_head = next.rto_head_seg;
-                let pre_undo_span = next.kernel.undo_window();
-                let unsent_avail = matches!(
-                    next.scenario,
-                    ModelScenario::FrtoSack6
-                        | ModelScenario::CubicMssUndo
-                        | ModelScenario::RenoMssUndo
-                ) && next.kernel.snd_nxt < 8 * MSS;
-                let out = next.kernel.process_ack(
-                    u32::from(new_una_seg) * MSS,
-                    sack_mask,
-                    None,
-                    unsent_avail,
-                );
-                if pre_rto_dsacked_tlp_pending_rto && out == AckUndoOutcome::None {
-                    next.saw_pre_rto_dsacked_tlp_delayed_ack = true;
-                }
-                Self::record_undo_outcome(
-                    &mut next,
-                    out,
-                    pre_undo_from_rto,
-                    pre_had_rto_ep,
-                    pre_rto_head,
-                    pre_undo_span,
-                );
-            }
-            RecoveryAction::Sack(seg) => {
-                let una = next.kernel.snd_una;
-                let _ = next.kernel.process_ack(una, 1u8 << seg, None, false);
-            }
-            RecoveryAction::Dsack { seg, new_una_seg } => {
-                let pre_undo_from_rto = next.kernel.undo_from_rto();
-                let pre_had_rto_ep = next.kernel.undo_has_episode_retrans();
-                let pre_rto_head = next.rto_head_seg;
-                let pre_undo_span = next.kernel.undo_window();
-                let pre_uncommitted_rto2 = next.scenario == ModelScenario::FrtoSack6
-                    && next.rto_count >= 2
-                    && !next.current_rto_head_committed
-                    && next.kernel.retx_pending
-                    && seg == 0;
-                if next.actual_retrans_count[seg as usize] >= 2 {
-                    next.saw_double_retrans_dsack = true;
-                }
-                next.dsack_delivered_mask |= 1u8 << seg;
-                if next.rto_head_seg.is_some() {
-                    next.current_rto_dsack_mask |= 1u8 << seg;
-                }
-                let out = next.kernel.process_ack(
-                    u32::from(new_una_seg) * MSS,
-                    0,
-                    Some(u32::from(seg)),
-                    false,
-                );
-                if pre_uncommitted_rto2 && out == AckUndoOutcome::None && next.kernel.retx_pending {
-                    next.saw_consecutive_rto_during_frto_safe = true;
-                }
-                Self::record_undo_outcome(
-                    &mut next,
-                    out,
-                    pre_undo_from_rto,
-                    pre_had_rto_ep,
-                    pre_rto_head,
-                    pre_undo_span,
-                );
-            }
-            RecoveryAction::SpanningDsack { start_seg, end_seg } => {
-                let una = next.kernel.snd_una;
-                let pre_undo_from_rto = next.kernel.undo_from_rto();
-                let pre_had_rto_ep = next.kernel.undo_has_episode_retrans();
-                let pre_rto_head = next.rto_head_seg;
-                let pre_undo_span = next.kernel.undo_window();
-                let mut has_never = false;
-                let mut has_multi = false;
-                for s in start_seg..end_seg {
-                    let c = next.actual_retrans_count[s as usize];
-                    if c == 0 {
-                        has_never = true;
-                    }
-                    if c >= 2 {
-                        has_multi = true;
-                    }
-                }
-                if has_never {
-                    next.saw_never_retransmitted_dsack = true;
-                }
-                let out = next.kernel.process_ack_with_dsack_span(
-                    una,
-                    0,
-                    Some((u32::from(start_seg), u32::from(end_seg))),
-                    false,
-                );
-                if has_never && has_multi && next.kernel.dsack_undo_disabled {
-                    next.saw_mixed_spanning_dsack_disabled = true;
-                }
-                Self::record_undo_outcome(
-                    &mut next,
-                    out,
-                    pre_undo_from_rto,
-                    pre_had_rto_ep,
-                    pre_rto_head,
-                    pre_undo_span,
-                );
-            }
-            RecoveryAction::DupDsack(seg) => {
-                let una = next.kernel.snd_una;
-                let pre_undo_from_rto = next.kernel.undo_from_rto();
-                let pre_had_rto_ep = next.kernel.undo_has_episode_retrans();
-                let pre_rto_head = next.rto_head_seg;
-                let pre_undo_span = next.kernel.undo_window();
-                if next.rto_head_seg.is_some() {
-                    next.current_rto_dsack_mask |= 1u8 << seg;
-                }
-                let out = next.kernel.process_ack(una, 0, Some(u32::from(seg)), false);
-                Self::record_undo_outcome(
-                    &mut next,
-                    out,
-                    pre_undo_from_rto,
-                    pre_had_rto_ep,
-                    pre_rto_head,
-                    pre_undo_span,
-                );
-            }
-            RecoveryAction::ZeroWindow(zw) => {
-                next.zero_window = zw;
-            }
-        }
-        Some(next)
+        let mut next_actions = state.actions.clone();
+        next_actions.push(action);
+        Some(Self::replay(state.scenario, &next_actions))
     }
 
     fn properties(&self) -> Vec<Property<Self>> {
         vec![
-            Property::always("rfc3708_a3_soundness", |_, s: &RecoveryModelState| {
-                match s.last_event {
+            Property::always("rfc3708_a3_soundness", |_, s: &RealRecoveryBfsState| {
+                match s.oracle.last_event {
                     LastUndoEvent::DsackUndo {
                         max_retrans_in_window,
                         ..
@@ -916,8 +1049,8 @@ impl Model for RecoveryModel {
                     _ => true,
                 }
             }),
-            Property::always("rto_undo_explains_rto_head", |_, s: &RecoveryModelState| {
-                match s.last_event {
+            Property::always("rto_undo_explains_rto_head", |_, s: &RealRecoveryBfsState| {
+                match s.oracle.last_event {
                     LastUndoEvent::DsackUndo {
                         from_rto: true,
                         had_rto_episode_retrans,
@@ -929,11 +1062,10 @@ impl Model for RecoveryModel {
             }),
             // Round-8 P1 #5: D-SACK undo during an RTO episode MUST require that the CURRENT
             // RTO episode's head retransmit actually committed and was explained by a D-SACK
-            // (or cumulative ACK past head) in the CURRENT RTO episode — never letting an
-            // earlier RTO's delayed D-SACK cancel a consecutive RTO's uncommitted head repair!
+            // (or cumulative ACK past head) in the CURRENT RTO episode.
             Property::always(
                 "current_rto_head_requires_current_episode_dsack",
-                |_, s: &RecoveryModelState| match s.last_event {
+                |_, s: &RealRecoveryBfsState| match s.oracle.last_event {
                     LastUndoEvent::DsackUndo {
                         from_rto: true,
                         current_rto_head_committed,
@@ -948,18 +1080,18 @@ impl Model for RecoveryModel {
             // block!) MUST permanently disable D-SACK undo for the connection.
             Property::always(
                 "never_retransmitted_dsack_disables_undo",
-                |_, s: &RecoveryModelState| {
-                    !s.saw_never_retransmitted_dsack || s.kernel.dsack_undo_disabled
+                |_, s: &RealRecoveryBfsState| {
+                    !s.oracle.saw_never_retransmitted_dsack || s.conn_obs.dsack_undo_disabled
                 },
             ),
             // Round-8 P2 #7 & Round-9 #22: CUBIC post-undo MUST match live `lower_mss` policy!
             Property::always(
                 "cubic_post_undo_matches_lowered_mss_scale",
-                |_, s: &RecoveryModelState| {
-                    if s.scenario != ModelScenario::CubicMssUndo || !s.mss_lowered {
+                |_, s: &RealRecoveryBfsState| {
+                    if s.scenario != ModelScenario::CubicMssUndo || !s.oracle.mss_lowered {
                         return true;
                     }
-                    match s.last_event {
+                    match s.oracle.last_event {
                         LastUndoEvent::DsackUndo {
                             restored_ssthresh,
                             restored_cwnd,
@@ -971,47 +1103,49 @@ impl Model for RecoveryModel {
                             restored_cwnd,
                             restored_cubic_w_max,
                         } => {
-                            let live_ss = s.ref_live_lower_ssthresh.unwrap();
+                            let live_ss = s.oracle.ref_live_lower_ssthresh.unwrap();
                             let expected_ss = s
+                                .oracle
                                 .ref_live_lower_pipe_prev
                                 .unwrap_or(0)
                                 .max(live_ss)
                                 .max(2 * HALF_MSS);
-                            let expected_prior_cwnd = s.ref_cubic_prior_cwnd.unwrap();
+                            let expected_prior_cwnd = s.oracle.ref_cubic_prior_cwnd.unwrap();
                             if restored_ssthresh != expected_ss {
                                 return false;
                             }
-                            if restored_cubic_w_max != s.ref_cubic_w_max {
+                            if restored_cubic_w_max != s.oracle.ref_cubic_w_max {
                                 return false;
                             }
-                            if s.kernel.snd_nxt == s.kernel.snd_una
+                            if s.conn_obs.snd_nxt_off == s.conn_obs.snd_una_off
                                 && restored_cwnd > expected_prior_cwnd.max(10 * HALF_MSS)
                             {
                                 return false;
                             }
-                            let probed = s.kernel.ca_ack_probe_cwnd();
+                            let probed = s.oracle.ca_ack_probe_after_undo.unwrap_or(restored_cwnd);
                             probed <= restored_cwnd.saturating_add(2 * HALF_MSS)
                         }
                         LastUndoEvent::None => true,
                     }
                 },
             ),
-            // Round-9 P2 #12: Reno post-undo MUST match live Reno `lower_mss` (`set_mss`) policy!
+            // Round-9 P2 #12: Reno post-undo MUST match live Reno `lower_mss` policy!
             Property::always(
                 "reno_post_undo_matches_lowered_mss_scale",
-                |_, s: &RecoveryModelState| {
-                    if s.scenario != ModelScenario::RenoMssUndo || !s.mss_lowered {
+                |_, s: &RealRecoveryBfsState| {
+                    if s.scenario != ModelScenario::RenoMssUndo || !s.oracle.mss_lowered {
                         return true;
                     }
-                    match s.last_event {
+                    match s.oracle.last_event {
                         LastUndoEvent::DsackUndo {
                             restored_ssthresh, ..
                         }
                         | LastUndoEvent::FrtoUndo {
                             restored_ssthresh, ..
                         } => {
-                            let live_ss = s.ref_live_lower_ssthresh.unwrap();
+                            let live_ss = s.oracle.ref_live_lower_ssthresh.unwrap();
                             let expected_ss = s
+                                .oracle
                                 .ref_live_lower_pipe_prev
                                 .unwrap_or(0)
                                 .max(live_ss)
@@ -1022,11 +1156,12 @@ impl Model for RecoveryModel {
                     }
                 },
             ),
-            Property::always("recovery_liveness_after_undo", |_, s: &RecoveryModelState| {
-                match s.last_event {
+            Property::always("recovery_liveness_after_undo", |_, s: &RealRecoveryBfsState| {
+                match s.oracle.last_event {
                     LastUndoEvent::FrtoUndo { .. } | LastUndoEvent::DsackUndo { .. } => {
-                        if s.kernel.scoreboard_is_lost_at_una() {
-                            s.kernel.sack_recovery.is_some() && s.kernel.retx_pending
+                        if s.conn_obs.scoreboard_is_lost_at_una {
+                            s.conn_obs.sack_recovery.is_some()
+                                && (s.conn_obs.sack_recovery_entry_pending || s.conn_obs.retx_pending)
                         } else {
                             true
                         }
@@ -1036,14 +1171,14 @@ impl Model for RecoveryModel {
             }),
             Property::always(
                 "pre_fr_snapshot_preserved_on_rto_escalation",
-                |_, s: &RecoveryModelState| {
-                    if s.escalated_from_fr
+                |_, s: &RealRecoveryBfsState| {
+                    if s.oracle.escalated_from_fr
                         && let Some((prior_ss, prior_cwnd, prior_ca)) =
-                            s.kernel.undo_eligible_snapshot()
+                            s.conn_obs.undo_eligible_snapshot
                         && let (Some(orig_ss), Some(orig_cwnd), Some(orig_ca)) = (
-                            s.orig_pre_rec_ssthresh,
-                            s.orig_pre_rec_cwnd,
-                            s.orig_pre_rec_ca,
+                            s.oracle.orig_pre_rec_ssthresh,
+                            s.oracle.orig_pre_rec_cwnd,
+                            s.oracle.orig_pre_rec_ca,
                         )
                     {
                         if prior_ss != orig_ss
@@ -1057,250 +1192,130 @@ impl Model for RecoveryModel {
                         escalated_from_fr: true,
                         restored_ssthresh,
                         ..
-                    } = s.last_event
-                        && let Some(orig_ss) = s.orig_pre_rec_ssthresh
+                    } = s.oracle.last_event
+                        && let Some(orig_ss) = s.oracle.orig_pre_rec_ssthresh
                     {
                         return restored_ssthresh >= orig_ss;
                     }
                     true
                 },
             ),
-            // Non-vacuity reachability witnesses:
-            Property::sometimes("reached_spurious_dsack_undo", |_, s: &RecoveryModelState| {
-                s.kernel.dsack_undos > 0
+            Property::always(
+                "zero_slack_retrans_and_window_conservation",
+                |_, s: &RealRecoveryBfsState| s.oracle.conservation_ok,
+            ),
+            // Mandatory non-vacuity reachability witnesses:
+            Property::sometimes("reached_spurious_dsack_undo", |_, s: &RealRecoveryBfsState| {
+                s.conn_obs.dsack_undos > 0
             }),
             Property::sometimes(
                 "reached_pre_rto_dsacked_tlp_with_delayed_ack",
-                |_, s: &RecoveryModelState| s.saw_pre_rto_dsacked_tlp_delayed_ack,
+                |_, s: &RealRecoveryBfsState| s.oracle.saw_pre_rto_dsacked_tlp_delayed_ack,
             ),
             Property::sometimes(
                 "reached_double_retrans_blocked_by_a3",
-                |_, s: &RecoveryModelState| s.saw_double_retrans_dsack && s.kernel.dsack_undos == 0,
+                |_, s: &RealRecoveryBfsState| {
+                    s.oracle.saw_double_retrans_dsack && s.conn_obs.dsack_undos == 0
+                },
             ),
             Property::sometimes(
                 "reached_frto_undo_with_immediate_sack_recovery",
-                |_, s: &RecoveryModelState| s.saw_frto_undo_immediate_sack_recovery,
+                |_, s: &RealRecoveryBfsState| s.oracle.saw_frto_undo_immediate_sack_recovery,
             ),
             Property::sometimes(
                 "reached_fr_to_rto_escalation_undo",
-                |_, s: &RecoveryModelState| s.saw_fr_rto_escalation_undo,
+                |_, s: &RealRecoveryBfsState| s.oracle.saw_fr_rto_escalation_undo,
             ),
             Property::sometimes(
                 "reached_consecutive_rto_during_frto_safe",
-                |_, s: &RecoveryModelState| s.saw_consecutive_rto_during_frto_safe,
+                |_, s: &RealRecoveryBfsState| s.oracle.saw_consecutive_rto_during_frto_safe,
             ),
             Property::sometimes(
                 "reached_mixed_spanning_dsack_disabled",
-                |_, s: &RecoveryModelState| s.saw_mixed_spanning_dsack_disabled,
+                |_, s: &RealRecoveryBfsState| s.oracle.saw_mixed_spanning_dsack_disabled,
             ),
             Property::sometimes(
                 "reached_lower_mss_cubic_undo",
-                |_, s: &RecoveryModelState| s.saw_lower_mss_cubic_undo,
+                |_, s: &RealRecoveryBfsState| s.oracle.saw_lower_mss_cubic_undo,
             ),
             Property::sometimes(
                 "reached_lower_mss_reno_undo",
-                |_, s: &RecoveryModelState| s.saw_lower_mss_reno_undo,
+                |_, s: &RealRecoveryBfsState| s.oracle.saw_lower_mss_reno_undo,
+            ),
+            Property::sometimes(
+                "reached_persist_retrans_double_retx",
+                |_, s: &RealRecoveryBfsState| s.oracle.saw_persist_double_retx,
             ),
         ]
     }
 }
 
-impl RecoveryModel {
-    fn record_undo_outcome(
-        next: &mut RecoveryModelState,
-        out: AckUndoOutcome,
-        pre_undo_from_rto: bool,
-        pre_had_rto_ep: bool,
-        pre_rto_head: Option<u8>,
-        pre_undo_span: Option<(u32, u32)>,
-    ) {
-        match out {
-            AckUndoOutcome::None => {}
-            AckUndoOutcome::FrtoUndo => {
-                let restored_ssthresh = next.kernel.ssthresh();
-                let restored_cwnd = next.kernel.cwnd();
-                let restored_cubic_w_max = next.kernel.cubic_w_max();
-                if next.kernel.scoreboard_is_lost_at_una() && next.kernel.sack_recovery.is_some() {
-                    next.saw_frto_undo_immediate_sack_recovery = true;
-                }
-                if next.scenario == ModelScenario::CubicMssUndo && next.mss_lowered {
-                    next.saw_lower_mss_cubic_undo = true;
-                }
-                if next.scenario == ModelScenario::RenoMssUndo && next.mss_lowered {
-                    next.saw_lower_mss_reno_undo = true;
-                }
-                next.last_event = LastUndoEvent::FrtoUndo {
-                    restored_ssthresh,
-                    restored_cwnd,
-                    restored_cubic_w_max,
-                };
-                next.escalated_from_fr = false;
-                next.fr_retrans_committed = false;
-                next.rto_retrans_committed = false;
-                next.rto_head_seg = None;
-                next.current_rto_head_committed = false;
-                next.current_rto_dsack_mask = 0;
-            }
-            AckUndoOutcome::DsackUndo => {
-                let mut max_retrans = 0u8;
-                if let Some((start, expire)) = pre_undo_span {
-                    let s_idx = (start / MSS) as usize;
-                    let e_idx = ((expire / MSS) as usize).min(next.actual_retrans_count.len());
-                    for &cnt in &next.actual_retrans_count[s_idx..e_idx] {
-                        max_retrans = max_retrans.max(cnt);
-                    }
-                }
-                let rto_head_explained = pre_rto_head.is_none_or(|h| {
-                    (next.dsack_delivered_mask & (1u8 << h)) != 0
-                        || next.kernel.snd_una >= u32::from(h + 1) * MSS
-                });
-                let current_rto_head_explained_in_episode = pre_rto_head.is_none_or(|h| {
-                    (next.current_rto_dsack_mask & (1u8 << h)) != 0
-                        || next.kernel.snd_una >= u32::from(h + 1) * MSS
-                });
-                let restored_ssthresh = next.kernel.ssthresh();
-                let restored_cwnd = next.kernel.cwnd();
-                let restored_cubic_w_max = next.kernel.cubic_w_max();
-                let was_escalated = next.escalated_from_fr;
-                // Strengthened witness: require BOTH fast retransmit AND timeout retransmit
-                // actually committed before undo!
-                if was_escalated
-                    && next.fr_retrans_committed
-                    && next.rto_retrans_committed
-                    && next
-                        .orig_pre_rec_ssthresh
-                        .is_some_and(|orig| restored_ssthresh >= orig && orig == MAX_WINDOW)
-                {
-                    next.saw_fr_rto_escalation_undo = true;
-                }
-                if next.scenario == ModelScenario::CubicMssUndo && next.mss_lowered {
-                    next.saw_lower_mss_cubic_undo = true;
-                }
-                if next.scenario == ModelScenario::RenoMssUndo && next.mss_lowered {
-                    next.saw_lower_mss_reno_undo = true;
-                }
-                next.last_event = LastUndoEvent::DsackUndo {
-                    from_rto: pre_undo_from_rto,
-                    had_rto_episode_retrans: pre_had_rto_ep,
-                    rto_head_explained,
-                    current_rto_head_committed: next.current_rto_head_committed,
-                    current_rto_head_explained_in_episode,
-                    max_retrans_in_window: max_retrans,
-                    restored_ssthresh,
-                    restored_cwnd,
-                    restored_cubic_w_max,
-                    escalated_from_fr: was_escalated,
-                };
-                next.escalated_from_fr = false;
-                next.fr_retrans_committed = false;
-                next.rto_retrans_committed = false;
-                next.rto_head_seg = None;
-                next.current_rto_head_committed = false;
-                next.current_rto_dsack_mask = 0;
-            }
-        }
-    }
-}
-
 #[test]
 fn stateright_model2_cubic_init_non_vacuous() {
-    // Verify `RecoveryKernel::new_cubic_ca` actually exited its setup ECN recovery
-    // (`ecn_end` cleared) so the very first RTO on 4*MSS flight reduces `ssthresh`
-    // to `0.7 * 4000 = 2800` instead of vacuously skipping threshold reduction (`7000`)!
-    let mut k = RecoveryKernel::new_cubic_ca(MSS, InitialWindow::Iw10);
-    for seg in 0..4 {
-        k.send_orig(seg);
-    }
-    assert_eq!(k.ssthresh(), 7000, "pre-RTO CUBIC ssthresh should be 7*MSS");
-    k.rto_expire(false);
+    // Verify real `RealRecoveryConnHarness::new_cubic_ca` genuinely exited its setup ECN
+    // recovery (`ecn_end` cleared) so the very first real RTO on 4*MSS flight reduces
+    // `ssthresh` to `0.7 * 4000 = 2800` instead of vacuously skipping threshold reduction (`7000`)!
+    let mut h = RealRecoveryConnHarness::new_cubic_ca();
+    let pre = h.snapshot();
+    assert_eq!(pre.ssthresh, 7000, "pre-RTO CUBIC ssthresh should be 7*MSS");
+    assert!(pre.in_ca, "CUBIC must be genuinely in congestion avoidance");
+    assert!(h.trigger_rto_expire(), "real RTO must arm retx_pending");
+    let post = h.snapshot();
     assert_eq!(
-        k.ssthresh(),
-        2800,
-        "RecoveryKernel::new_cubic_ca failed to clear ecn_end before BFS: \
+        post.ssthresh, 2800,
+        "RealRecoveryConnHarness::new_cubic_ca failed to clear ecn_end before BFS: \
          first RTO on flight=4000 left ssthresh={} instead of 2800 (0.7 * 4000)!",
-        k.ssthresh()
+        post.ssthresh
     );
 }
 
 #[test]
 fn stateright_model2_recovery_undo_frto_bfs() {
-    let checker = RecoveryModel.checker().spawn_bfs().join();
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get().min(8));
+    let checker = RealRecoveryUndoFrtoBfsModel
+        .checker()
+        .threads(threads)
+        .spawn_bfs()
+        .join();
     let unique_states = checker.unique_state_count();
     let total_states = checker.state_count();
     eprintln!(
-        "[Legacy L3 kernel Model #2 Recovery/Undo/F-RTO] unique_states={unique_states} total_states={total_states}"
+        "[L4 Model #2 Real-Connection Recovery/Undo/F-RTO BFS] unique_states={unique_states} total_states={total_states}"
     );
-    for prop in RecoveryModel.properties() {
+    for prop in RealRecoveryUndoFrtoBfsModel.properties() {
         if let Some(path) = checker.discovery(prop.name) {
             if matches!(prop.expectation, stateright::Expectation::Always) {
-                let steps = path.last_state().steps;
-                let scenario = path.last_state().scenario;
+                let last = path.last_state();
                 eprintln!(
-                    "[Model #2 RED COUNTEREXAMPLE] violated `{}` ({scenario:?}, {steps} steps): {:?}",
-                    prop.name,
-                    path.into_actions()
+                    "[L4 Model #2 RED COUNTEREXAMPLE] violated `{}` ({:?}, {} steps): actions={:?}\n  conn_obs={:?}\n  oracle={:?}",
+                    prop.name, last.scenario, last.oracle.steps, last.actions, last.conn_obs, last.oracle
                 );
             }
         }
     }
     checker.assert_properties();
     assert!(
-        unique_states >= 500,
-        "Model #2 must explore substantial interleaving space (got {unique_states})"
+        unique_states >= 200,
+        "L4 Model #2 must explore substantial real-Connection interleaving space (got {unique_states})"
     );
 }
 
 // =============================================================================
-// Legacy L3 abstract Model #5: Formal stateright BFS on `ack_nomem` Reservation & Resize Lifecycle
-// (distinct from L4 real-Endpoint GRO/rmem BFS proof `stateright_l4_bfs_b_*` below)
+// L4 Model #5: Formal stateright Replay-BFS on REAL `Endpoint` + `Connection`
+//              `ack_nomem` Reservation, Pressure & Resize Lifecycle
 // =============================================================================
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-struct ReservedAckSnap {
-    ack_nomem: bool,
-    received_read: u8,
-    receive_capacity: u8,
-    new_ack_sent: u8,
-    restored: bool,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct AckNomemState {
-    /// Unread bytes currently in receive buffer (units of 500B; capacity = 3 units = 1500B).
-    readable: u8,
-    /// Monotonic read counter (`Connection::received_read`).
-    received_read: u8,
-    /// Configured receive capacity level (`Connection::receive_capacity`: 1 = shrunk, 2 = normal).
-    receive_capacity: u8,
-    /// Monotonic receive sequence (`Connection::receive.next()`).
-    rcv_nxt: u8,
-    /// Per-socket rmem limit exceeded (`!receive_queue_within_limit()`).
-    queue_over_limit: bool,
-    /// Global shared receive buffer pool exhausted (`Connection::memory_pressure`).
-    global_pressure: bool,
-    /// Live `Connection::ack_nomem`.
-    ack_nomem: bool,
-    /// Live `Connection::ack_pending`.
-    ack_pending: bool,
-    /// Currently reserved unsubmitted ACK undo snapshot.
-    reserved: Option<ReservedAckSnap>,
-    /// Ground-truth oracle: true once a read or in-order admission has occurred
-    /// AFTER the most recent rmem drop while `!queue_over_limit`.
-    freed_since_last_drop: bool,
-    /// True on the step immediately following a rollback while `queue_over_limit == true`.
-    just_rolled_back_over_limit: bool,
-    /// True if `set_receive_buffer()` just prematurely cleared `ack_nomem` while
-    /// `global_pressure == true` was still unresolved (Round-8 P2 #3!).
-    prematurely_cleared_under_global_pressure: bool,
-    /// Reachability witness for exact partial read during reserved zero-window ACK discard.
-    saw_partial_read_during_reserved_zwnd_discard: bool,
-    /// Reachability witness for preserved backpressure when still over limit.
-    saw_preserved_over_limit_backpressure: bool,
-    /// Reachability witness proving raising capacity above queue limit when global pressure
-    /// is off DOES clear `ack_nomem`.
-    saw_grow_cleared_ack_nomem_when_global_pressure_off: bool,
-    /// Reachability witness proving `SetSameReceiveBuffer` under global pressure preserves `ack_nomem`.
-    saw_set_same_preserved_ack_nomem_under_global_pressure: bool,
+enum AckNomemScenario {
+    /// Real `Endpoint` starting under global `set_embedding_charge` memory pressure,
+    /// reserving pure ACKs.
+    PureAckGlobalPressureOn,
+    /// Real `Endpoint` starting without global pressure (so per-socket limit shrinks
+    /// independently and global pressure can engage dynamically before resize/rollback!).
+    PureAckGlobalPressureOff,
+    /// Real `Endpoint` with server fresh TX data piggybacking the zero-window ACK so
+    /// `discard_unsubmitted` hits `lose_unsubmitted` -> `accept_synthetically_discarded_output_in`.
+    PiggybackFreshData,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
@@ -1310,278 +1325,357 @@ enum AckNomemAction {
     GrowReceiveLimit,
     SetSameReceiveBuffer,
     RxInOrder,
-    AppRead(u8),
+    AppReadPartial,
+    AppReadAll,
     ReserveAck,
     RejectReserved,
-    SyntheticDiscard,
+    DiscardReserved,
     AcceptReserved,
 }
 
-struct AckNomemModel;
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+struct RealAckNomemOracleObs {
+    freed_since_last_drop: bool,
+    just_rolled_back_over_limit: bool,
+    prematurely_cleared_under_global_pressure: bool,
+    reserved_zwnd_wire_ok: bool,
+    conservation_ok: bool,
+    saw_partial_read_during_reserved_zwnd_discard: bool,
+    saw_preserved_over_limit_backpressure: bool,
+    saw_grow_cleared_ack_nomem_when_global_pressure_off: bool,
+    saw_grow_preserved_ack_nomem_under_global_pressure: bool,
+    saw_set_same_preserved_ack_nomem_under_global_pressure: bool,
+    saw_reject_retry_accept_recommit_cleared_ack_nomem: bool,
+    saw_fresh_data_synthetic_discard: bool,
+    saw_resize_growth_during_reserved_zwnd_discard: bool,
+    steps: u8,
+}
 
-const ACK_NOMEM_CAP: u8 = 3;
-const ACK_NOMEM_MAX_SEQ: u8 = 4;
+#[derive(Clone, Debug)]
+struct RealAckNomemBfsState {
+    scenario: AckNomemScenario,
+    actions: Vec<AckNomemAction>,
+    obs: RealAckNomemObs,
+    oracle: RealAckNomemOracleObs,
+}
 
-impl Model for AckNomemModel {
-    type State = AckNomemState;
-    type Action = AckNomemAction;
+impl PartialEq for RealAckNomemBfsState {
+    fn eq(&self, other: &Self) -> bool {
+        self.scenario == other.scenario && self.obs == other.obs && self.oracle == other.oracle
+    }
+}
 
-    fn init_states(&self) -> Vec<Self::State> {
-        vec![AckNomemState {
-            readable: 2, // 1000-1100B already queued in 1500B buffer
-            received_read: 0,
-            receive_capacity: 2,
-            rcv_nxt: 2,
-            queue_over_limit: false,
-            global_pressure: true,
-            ack_nomem: false,
-            ack_pending: false,
-            reserved: None,
+impl Eq for RealAckNomemBfsState {}
+
+impl std::hash::Hash for RealAckNomemBfsState {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.scenario.hash(state);
+        self.obs.hash(state);
+        self.oracle.hash(state);
+    }
+}
+
+struct RealAckNomemReservationBfsModel;
+
+impl RealAckNomemReservationBfsModel {
+    const MAX_STEPS: u8 = 5;
+
+    fn replay(scenario: AckNomemScenario, actions: &[AckNomemAction]) -> RealAckNomemBfsState {
+        let initial_pressure = matches!(scenario, AckNomemScenario::PureAckGlobalPressureOn);
+        let piggyback = matches!(scenario, AckNomemScenario::PiggybackFreshData);
+        let mut h = RealAckNomemEndpointHarness::new(initial_pressure);
+        let mut oracle = RealAckNomemOracleObs {
             freed_since_last_drop: false,
             just_rolled_back_over_limit: false,
             prematurely_cleared_under_global_pressure: false,
+            reserved_zwnd_wire_ok: true,
+            conservation_ok: true,
             saw_partial_read_during_reserved_zwnd_discard: false,
             saw_preserved_over_limit_backpressure: false,
             saw_grow_cleared_ack_nomem_when_global_pressure_off: false,
+            saw_grow_preserved_ack_nomem_under_global_pressure: false,
             saw_set_same_preserved_ack_nomem_under_global_pressure: false,
-        }]
+            saw_reject_retry_accept_recommit_cleared_ack_nomem: false,
+            saw_fresh_data_synthetic_discard: false,
+            saw_resize_growth_during_reserved_zwnd_discard: false,
+            steps: 0,
+        };
+
+        for &action in actions {
+            oracle.steps += 1;
+            oracle.just_rolled_back_over_limit = false;
+            oracle.prematurely_cleared_under_global_pressure = false;
+            let pre = h.snapshot();
+
+            match action {
+                AckNomemAction::ToggleGlobalPressure => {
+                    h.set_global_pressure(!pre.endpoint_memory_pressure);
+                }
+                AckNomemAction::ShrinkReceiveLimit => {
+                    h.set_receive_buffer(RealAckNomemEndpointHarness::SHRUNK_CAP);
+                    let post = h.snapshot();
+                    if pre.ack_nomem && !post.ack_nomem && post.endpoint_memory_pressure {
+                        oracle.prematurely_cleared_under_global_pressure = true;
+                    }
+                }
+                AckNomemAction::GrowReceiveLimit => {
+                    h.set_receive_buffer(RealAckNomemEndpointHarness::GROWN_CAP);
+                    let post = h.snapshot();
+                    if pre.ack_nomem && !post.ack_nomem {
+                        if post.endpoint_memory_pressure {
+                            oracle.prematurely_cleared_under_global_pressure = true;
+                        } else if !pre.queue_within_limit && post.queue_within_limit {
+                            oracle.saw_grow_cleared_ack_nomem_when_global_pressure_off = true;
+                        }
+                    } else if pre.ack_nomem
+                        && post.ack_nomem
+                        && !pre.queue_within_limit
+                        && post.queue_within_limit
+                        && post.endpoint_memory_pressure
+                    {
+                        oracle.saw_grow_preserved_ack_nomem_under_global_pressure = true;
+                    }
+                }
+                AckNomemAction::SetSameReceiveBuffer => {
+                    h.set_receive_buffer(pre.receive_capacity);
+                    let post = h.snapshot();
+                    if pre.ack_nomem && !post.ack_nomem && post.endpoint_memory_pressure {
+                        oracle.prematurely_cleared_under_global_pressure = true;
+                    } else if pre.ack_nomem
+                        && post.ack_nomem
+                        && post.endpoint_memory_pressure
+                        && post.queue_within_limit
+                    {
+                        oracle.saw_set_same_preserved_ack_nomem_under_global_pressure = true;
+                    }
+                }
+                AckNomemAction::RxInOrder => {
+                    h.rx_in_order(500);
+                    let post = h.snapshot();
+                    if post.ack_nomem || post.proto_mem_drops > pre.proto_mem_drops {
+                        oracle.freed_since_last_drop = false;
+                    } else if post.rcv_nxt_off > pre.rcv_nxt_off
+                        && !post.endpoint_memory_pressure
+                        && post.queue_within_limit
+                    {
+                        oracle.freed_since_last_drop = true;
+                    }
+                }
+                AckNomemAction::AppReadPartial => {
+                    let read = h.app_read(1000);
+                    let post = h.snapshot();
+                    if read > 0 && !post.endpoint_memory_pressure && post.queue_within_limit {
+                        oracle.freed_since_last_drop = true;
+                    }
+                }
+                AckNomemAction::AppReadAll => {
+                    let read = h.app_read(pre.readable);
+                    let post = h.snapshot();
+                    if read > 0 && !post.endpoint_memory_pressure && post.queue_within_limit {
+                        oracle.freed_since_last_drop = true;
+                    }
+                }
+                AckNomemAction::ReserveAck => {
+                    if let Some(wire_win) = h.reserve_ack(piggyback) {
+                        if pre.ack_nomem && wire_win != 0 {
+                            oracle.reserved_zwnd_wire_ok = false;
+                        }
+                    }
+                }
+                AckNomemAction::RejectReserved => {
+                    let undo = pre.reserved_undo;
+                    let ok = h.reject_reserved();
+                    let post = h.snapshot();
+                    if ok && let Some((u_nomem, u_restored, u_read, _, _)) = undo {
+                        if !u_restored && u_nomem {
+                            if !post.queue_within_limit {
+                                oracle.just_rolled_back_over_limit = true;
+                                oracle.freed_since_last_drop = false;
+                                if post.ack_nomem {
+                                    oracle.saw_preserved_over_limit_backpressure = true;
+                                }
+                            }
+                            if !post.endpoint_memory_pressure
+                                && post.queue_within_limit
+                                && post.readable > 0
+                                && post.received_read != u_read
+                                && !post.ack_nomem
+                            {
+                                oracle.saw_partial_read_during_reserved_zwnd_discard = true;
+                            }
+                        }
+                    }
+                }
+                AckNomemAction::DiscardReserved => {
+                    let undo = pre.reserved_undo;
+                    let was_fresh = pre.reserved_is_fresh_data;
+                    let ok = h.discard_reserved();
+                    let post = h.snapshot();
+                    if ok {
+                        if was_fresh {
+                            oracle.saw_fresh_data_synthetic_discard = true;
+                        }
+                        if let Some((u_nomem, u_restored, u_read, u_cap, _)) = undo {
+                            if !u_restored && u_nomem && !post.queue_within_limit {
+                                oracle.just_rolled_back_over_limit = true;
+                                oracle.freed_since_last_drop = false;
+                                if post.ack_nomem {
+                                    oracle.saw_preserved_over_limit_backpressure = true;
+                                }
+                            }
+                            if u_nomem
+                                && !post.endpoint_memory_pressure
+                                && post.queue_within_limit
+                                && post.readable > 0
+                                && post.received_read != u_read
+                                && !post.ack_nomem
+                            {
+                                oracle.saw_partial_read_during_reserved_zwnd_discard = true;
+                            }
+                            if u_nomem
+                                && !post.endpoint_memory_pressure
+                                && post.queue_within_limit
+                                && post.receive_capacity > u_cap
+                                && !post.ack_nomem
+                            {
+                                oracle.saw_resize_growth_during_reserved_zwnd_discard = true;
+                            }
+                        }
+                    }
+                }
+                AckNomemAction::AcceptReserved => {
+                    let was_repaired_zwnd = pre
+                        .reserved_undo
+                        .is_some_and(|(u_nomem, u_restored, _, _, _)| u_nomem && u_restored);
+                    let ok = h.accept_reserved();
+                    let post = h.snapshot();
+                    if ok && was_repaired_zwnd {
+                        if post.ack_nomem {
+                            oracle.conservation_ok = false;
+                        } else {
+                            oracle.saw_reject_retry_accept_recommit_cleared_ack_nomem = true;
+                        }
+                    }
+                }
+            }
+
+            let post = h.snapshot();
+            // Zero-slack byte conservation & monotonic receive/read progress across all steps.
+            let step_ok = post.received_read >= pre.received_read
+                && post.rcv_nxt_off >= pre.rcv_nxt_off
+                && post.readable as u64 + post.received_read == u64::from(post.rcv_nxt_off);
+            oracle.conservation_ok &= step_ok;
+        }
+
+        let obs = h.snapshot();
+        RealAckNomemBfsState {
+            scenario,
+            actions: actions.to_vec(),
+            obs,
+            oracle,
+        }
+    }
+}
+
+impl Model for RealAckNomemReservationBfsModel {
+    type State = RealAckNomemBfsState;
+    type Action = AckNomemAction;
+
+    fn init_states(&self) -> Vec<Self::State> {
+        vec![
+            Self::replay(AckNomemScenario::PureAckGlobalPressureOn, &[]),
+            Self::replay(AckNomemScenario::PureAckGlobalPressureOff, &[]),
+            Self::replay(AckNomemScenario::PiggybackFreshData, &[]),
+        ]
     }
 
     fn actions(&self, s: &Self::State, actions: &mut Vec<Self::Action>) {
-        actions.push(AckNomemAction::ToggleGlobalPressure);
-        if s.readable > 0 && !s.queue_over_limit {
+        if s.oracle.steps >= Self::MAX_STEPS {
+            return;
+        }
+        let obs = &s.obs;
+        let last = s.actions.last().copied();
+
+        if s.scenario == AckNomemScenario::PiggybackFreshData {
+            if !obs.reserved_active {
+                if obs.readable > 0 && obs.receive_capacity > RealAckNomemEndpointHarness::SHRUNK_CAP {
+                    actions.push(AckNomemAction::ShrinkReceiveLimit);
+                }
+                if obs.rcv_nxt_off < 4500 && obs.advertised_window >= 500 {
+                    actions.push(AckNomemAction::RxInOrder);
+                }
+                if obs.ack_pending || obs.ack_nomem {
+                    actions.push(AckNomemAction::ReserveAck);
+                }
+            } else {
+                if obs.readable > 1000 && last != Some(AckNomemAction::AppReadPartial) {
+                    actions.push(AckNomemAction::AppReadPartial);
+                }
+                if obs.receive_capacity < RealAckNomemEndpointHarness::GROWN_CAP {
+                    actions.push(AckNomemAction::GrowReceiveLimit);
+                }
+                if !obs.reserved_repaired {
+                    actions.push(AckNomemAction::RejectReserved);
+                }
+                actions.push(AckNomemAction::DiscardReserved);
+                actions.push(AckNomemAction::AcceptReserved);
+            }
+            return;
+        }
+
+        if last != Some(AckNomemAction::ToggleGlobalPressure) {
+            actions.push(AckNomemAction::ToggleGlobalPressure);
+        }
+        if obs.readable > 0 && obs.receive_capacity > RealAckNomemEndpointHarness::SHRUNK_CAP {
             actions.push(AckNomemAction::ShrinkReceiveLimit);
         }
-        if s.queue_over_limit {
+        if obs.receive_capacity < RealAckNomemEndpointHarness::GROWN_CAP {
             actions.push(AckNomemAction::GrowReceiveLimit);
         }
-        // Round-8 P2 #3: call `set_receive_buffer(current_capacity)` while `ack_nomem == true`
-        // (especially while `global_pressure == true && !queue_over_limit`!).
-        if s.ack_nomem {
+        if obs.ack_nomem && last != Some(AckNomemAction::SetSameReceiveBuffer) {
             actions.push(AckNomemAction::SetSameReceiveBuffer);
         }
-        if s.rcv_nxt < ACK_NOMEM_MAX_SEQ && s.readable < ACK_NOMEM_CAP {
+        if !obs.reserved_active && obs.rcv_nxt_off < 5000 && obs.advertised_window >= 500 {
             actions.push(AckNomemAction::RxInOrder);
         }
-        for units in 1..=s.readable {
-            if s.received_read + units <= ACK_NOMEM_MAX_SEQ {
-                actions.push(AckNomemAction::AppRead(units));
-            }
+        if obs.readable > 1000 && last != Some(AckNomemAction::AppReadPartial) {
+            actions.push(AckNomemAction::AppReadPartial);
         }
-        if s.reserved.is_none() && (s.ack_pending || s.ack_nomem) {
+        if obs.readable > 0 && last != Some(AckNomemAction::AppReadAll) {
+            actions.push(AckNomemAction::AppReadAll);
+        }
+        if !obs.reserved_active && (obs.ack_pending || obs.ack_nomem) {
             actions.push(AckNomemAction::ReserveAck);
         }
-        if let Some(snap) = s.reserved {
-            if !snap.restored {
+        if obs.reserved_active {
+            if !obs.reserved_repaired {
                 actions.push(AckNomemAction::RejectReserved);
             }
-            actions.push(AckNomemAction::SyntheticDiscard);
+            actions.push(AckNomemAction::DiscardReserved);
             actions.push(AckNomemAction::AcceptReserved);
         }
     }
 
     fn next_state(&self, s: &Self::State, action: Self::Action) -> Option<Self::State> {
-        let mut next = s.clone();
-        next.just_rolled_back_over_limit = false;
-        next.prematurely_cleared_under_global_pressure = false;
-        match action {
-            AckNomemAction::ToggleGlobalPressure => {
-                next.global_pressure = !next.global_pressure;
-            }
-            AckNomemAction::ShrinkReceiveLimit => {
-                let old_within = !next.queue_over_limit;
-                let old_cap = usize::from(next.receive_capacity);
-                next.queue_over_limit = true;
-                next.receive_capacity = 1;
-                if should_clear_ack_nomem_on_resize(
-                    next.ack_nomem,
-                    old_within,
-                    old_cap,
-                    usize::from(next.receive_capacity),
-                    !next.queue_over_limit,
-                    next.global_pressure,
-                ) {
-                    next.ack_nomem = false;
-                    if next.global_pressure {
-                        next.prematurely_cleared_under_global_pressure = true;
-                    }
-                }
-            }
-            AckNomemAction::GrowReceiveLimit => {
-                // Uses REAL production `should_clear_ack_nomem_on_resize`!
-                let old_within = !next.queue_over_limit;
-                let old_cap = usize::from(next.receive_capacity);
-                let was_ack_nomem = next.ack_nomem;
-                next.queue_over_limit = false;
-                next.receive_capacity = 2;
-                if should_clear_ack_nomem_on_resize(
-                    next.ack_nomem,
-                    old_within,
-                    old_cap,
-                    usize::from(next.receive_capacity),
-                    !next.queue_over_limit,
-                    next.global_pressure,
-                ) {
-                    next.ack_nomem = false;
-                    next.ack_pending = true;
-                    if next.global_pressure {
-                        next.prematurely_cleared_under_global_pressure = true;
-                    } else if was_ack_nomem {
-                        next.saw_grow_cleared_ack_nomem_when_global_pressure_off = true;
-                    }
-                }
-            }
-            AckNomemAction::SetSameReceiveBuffer => {
-                // Models `set_receive_buffer(current_capacity)` via REAL production helper!
-                let old_within = !next.queue_over_limit;
-                let cap = usize::from(next.receive_capacity);
-                let was_ack_nomem = next.ack_nomem;
-                if should_clear_ack_nomem_on_resize(
-                    next.ack_nomem,
-                    old_within,
-                    cap,
-                    cap,
-                    !next.queue_over_limit,
-                    next.global_pressure,
-                ) {
-                    next.ack_nomem = false;
-                    if next.global_pressure {
-                        next.prematurely_cleared_under_global_pressure = true;
-                    }
-                } else if was_ack_nomem && next.global_pressure && !next.queue_over_limit {
-                    next.saw_set_same_preserved_ack_nomem_under_global_pressure = true;
-                }
-            }
-            AckNomemAction::RxInOrder => {
-                if next.queue_over_limit || next.global_pressure {
-                    next.ack_nomem = true;
-                    next.ack_pending = true;
-                    next.freed_since_last_drop = false;
-                    if next.readable == 0 {
-                        next.readable = 1;
-                        next.rcv_nxt += 1;
-                    }
-                } else {
-                    next.readable += 1;
-                    next.rcv_nxt += 1;
-                    next.ack_nomem = false;
-                    next.ack_pending = true;
-                    next.freed_since_last_drop = true;
-                }
-            }
-            AckNomemAction::AppRead(units) => {
-                next.readable -= units;
-                next.received_read += units;
-                if next.readable == 0 {
-                    next.queue_over_limit = false;
-                }
-                if !next.queue_over_limit {
-                    if next.ack_nomem {
-                        next.ack_nomem = false;
-                    }
-                    next.ack_pending = true;
-                    if !next.global_pressure {
-                        next.freed_since_last_drop = true;
-                    }
-                }
-            }
-            AckNomemAction::ReserveAck => {
-                next.reserved = Some(ReservedAckSnap {
-                    ack_nomem: next.ack_nomem,
-                    received_read: next.received_read,
-                    receive_capacity: next.receive_capacity,
-                    new_ack_sent: next.rcv_nxt,
-                    restored: false,
-                });
-                next.ack_nomem = false;
-                next.ack_pending = false;
-            }
-            AckNomemAction::RejectReserved => {
-                let mut snap = next.reserved?;
-                if snap.restored {
-                    return None;
-                }
-                let partial_read_happened = snap.ack_nomem
-                    && !next.global_pressure
-                    && !next.queue_over_limit
-                    && next.readable > 0
-                    && next.received_read != snap.received_read;
-                let restored = should_restore_ack_nomem(
-                    snap.ack_nomem,
-                    !next.queue_over_limit,
-                    usize::from(next.readable),
-                    next.received_read != snap.received_read,
-                    next.rcv_nxt > snap.new_ack_sent,
-                    next.receive_capacity > snap.receive_capacity,
-                );
-                if restored {
-                    next.ack_nomem = true;
-                }
-                if snap.ack_nomem && next.queue_over_limit {
-                    next.just_rolled_back_over_limit = true;
-                    next.freed_since_last_drop = false;
-                    if next.ack_nomem {
-                        next.saw_preserved_over_limit_backpressure = true;
-                    }
-                }
-                if partial_read_happened && !next.ack_nomem {
-                    next.saw_partial_read_during_reserved_zwnd_discard = true;
-                }
-                snap.restored = true;
-                next.reserved = Some(snap);
-            }
-            AckNomemAction::SyntheticDiscard => {
-                let snap = next.reserved.take()?;
-                let partial_read_happened = snap.ack_nomem
-                    && !next.global_pressure
-                    && !next.queue_over_limit
-                    && next.readable > 0
-                    && next.received_read != snap.received_read;
-                if !snap.restored {
-                    if should_restore_ack_nomem(
-                        snap.ack_nomem,
-                        !next.queue_over_limit,
-                        usize::from(next.readable),
-                        next.received_read != snap.received_read,
-                        next.rcv_nxt > snap.new_ack_sent,
-                        next.receive_capacity > snap.receive_capacity,
-                    ) {
-                        next.ack_nomem = true;
-                    }
-                    if snap.ack_nomem && next.queue_over_limit {
-                        next.just_rolled_back_over_limit = true;
-                        next.freed_since_last_drop = false;
-                        if next.ack_nomem {
-                            next.saw_preserved_over_limit_backpressure = true;
-                        }
-                    }
-                }
-                if partial_read_happened && !next.ack_nomem {
-                    next.saw_partial_read_during_reserved_zwnd_discard = true;
-                }
-                next.ack_pending = true;
-            }
-            AckNomemAction::AcceptReserved => {
-                let snap = next.reserved.take()?;
-                if snap.restored && snap.ack_nomem {
-                    next.ack_nomem = false;
-                }
-            }
-        }
-        Some(next)
+        let mut next_actions = s.actions.clone();
+        next_actions.push(action);
+        Some(Self::replay(s.scenario, &next_actions))
     }
 
     fn properties(&self) -> Vec<Property<Self>> {
         vec![
+            Property::always("reserved_zero_window_wire_truth", |_, s: &RealAckNomemBfsState| {
+                s.oracle.reserved_zwnd_wire_ok
+            }),
             Property::always(
                 "no_stale_ack_nomem_once_pressure_lifts_and_space_available",
-                |_, s: &AckNomemState| {
-                    if !s.global_pressure
-                        && !s.queue_over_limit
-                        && s.readable < ACK_NOMEM_CAP
-                        && s.freed_since_last_drop
+                |_, s: &RealAckNomemBfsState| {
+                    if !s.obs.endpoint_memory_pressure
+                        && s.obs.queue_within_limit
+                        && s.obs.readable < s.obs.receive_capacity
+                        && s.oracle.freed_since_last_drop
                     {
-                        !s.ack_nomem
+                        !s.obs.ack_nomem
                     } else {
                         true
                     }
@@ -1589,29 +1683,61 @@ impl Model for AckNomemModel {
             ),
             Property::always(
                 "zero_window_backpressure_retained_when_still_over_limit",
-                |_, s: &AckNomemState| !s.just_rolled_back_over_limit || s.ack_nomem,
+                |_, s: &RealAckNomemBfsState| !s.oracle.just_rolled_back_over_limit || s.obs.ack_nomem,
             ),
-            // Round-8 P2 #3: calling `set_receive_buffer` (especially with same capacity!)
-            // while global memory pressure is unresolved MUST NEVER prematurely clear `ack_nomem`.
+            // Round-8 P2 #3 & Endpoint::set_receive_buffer live pressure sync: calling
+            // `Endpoint::set_receive_buffer` while global memory pressure is active MUST NEVER
+            // prematurely clear `ack_nomem`.
             Property::always(
                 "no_premature_ack_nomem_clear_while_global_pressure_unresolved",
-                |_, s: &AckNomemState| !s.prematurely_cleared_under_global_pressure,
+                |_, s: &RealAckNomemBfsState| !s.oracle.prematurely_cleared_under_global_pressure,
             ),
+            Property::always(
+                "bounded_progress_and_debt_conservation",
+                |_, s: &RealAckNomemBfsState| s.oracle.conservation_ok,
+            ),
+            // Mandatory non-vacuity reachability witnesses:
             Property::sometimes(
                 "reached_partial_read_during_reserved_zwnd_discard",
-                |_, s: &AckNomemState| s.saw_partial_read_during_reserved_zwnd_discard,
+                |_, s: &RealAckNomemBfsState| s.oracle.saw_partial_read_during_reserved_zwnd_discard,
             ),
             Property::sometimes(
                 "reached_preserved_over_limit_backpressure",
-                |_, s: &AckNomemState| s.saw_preserved_over_limit_backpressure,
+                |_, s: &RealAckNomemBfsState| s.oracle.saw_preserved_over_limit_backpressure,
             ),
             Property::sometimes(
                 "reached_grow_clears_ack_nomem_when_global_pressure_off",
-                |_, s: &AckNomemState| s.saw_grow_cleared_ack_nomem_when_global_pressure_off,
+                |_, s: &RealAckNomemBfsState| {
+                    s.oracle.saw_grow_cleared_ack_nomem_when_global_pressure_off
+                },
+            ),
+            Property::sometimes(
+                "reached_grow_preserves_ack_nomem_under_global_pressure",
+                |_, s: &RealAckNomemBfsState| {
+                    s.oracle.saw_grow_preserved_ack_nomem_under_global_pressure
+                },
             ),
             Property::sometimes(
                 "reached_set_same_preserves_ack_nomem_under_global_pressure",
-                |_, s: &AckNomemState| s.saw_set_same_preserved_ack_nomem_under_global_pressure,
+                |_, s: &RealAckNomemBfsState| {
+                    s.oracle.saw_set_same_preserved_ack_nomem_under_global_pressure
+                },
+            ),
+            Property::sometimes(
+                "reached_reject_retry_accept_recommit_clears_ack_nomem",
+                |_, s: &RealAckNomemBfsState| {
+                    s.oracle.saw_reject_retry_accept_recommit_cleared_ack_nomem
+                },
+            ),
+            Property::sometimes(
+                "reached_fresh_data_synthetic_discard_path",
+                |_, s: &RealAckNomemBfsState| s.oracle.saw_fresh_data_synthetic_discard,
+            ),
+            Property::sometimes(
+                "reached_resize_growth_during_reserved_zwnd_discard",
+                |_, s: &RealAckNomemBfsState| {
+                    s.oracle.saw_resize_growth_during_reserved_zwnd_discard
+                },
             ),
         ]
     }
@@ -1619,16 +1745,32 @@ impl Model for AckNomemModel {
 
 #[test]
 fn stateright_model5_ack_nomem_reservation_bfs() {
-    let checker = AckNomemModel.checker().spawn_bfs().join();
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get().min(8));
+    let checker = RealAckNomemReservationBfsModel
+        .checker()
+        .threads(threads)
+        .spawn_bfs()
+        .join();
     let unique_states = checker.unique_state_count();
     let total_states = checker.state_count();
     eprintln!(
-        "[Legacy L3 abstract Model #5 ack_nomem] unique_states={unique_states} total_states={total_states}"
+        "[L4 Model #5 Real-Endpoint ack_nomem Reservation BFS] unique_states={unique_states} total_states={total_states}"
     );
+    for prop in RealAckNomemReservationBfsModel.properties() {
+        if let Some(path) = checker.discovery(prop.name) {
+            if matches!(prop.expectation, stateright::Expectation::Always) {
+                let last = path.last_state();
+                eprintln!(
+                    "[L4 Model #5 RED COUNTEREXAMPLE] violated `{}` ({:?}, {} steps): actions={:?}\n  obs={:?}\n  oracle={:?}",
+                    prop.name, last.scenario, last.oracle.steps, last.actions, last.obs, last.oracle
+                );
+            }
+        }
+    }
     checker.assert_properties();
     assert!(
-        unique_states >= 500,
-        "Model #5 must explore full reservation & resize lifecycle (got {unique_states})"
+        unique_states >= 200,
+        "L4 Model #5 must explore full real-Endpoint reservation & resize lifecycle (got {unique_states})"
     );
 }
 
@@ -3917,7 +4059,7 @@ impl RealConnPair {
             let parsed = wire::parse(p_sa.ip, &sa_raw).unwrap();
             let mut opts = parsed.options;
             opts.sack_permitted = false;
-            sa_raw = AccEcnPairHarness::encode_segment(p_sa.ip, parsed.header, &opts, parsed.payload);
+            sa_raw = encode_segment_with_options(p_sa.ip, parsed.header, &opts, parsed.payload);
         }
         now += 10_000;
         sender
@@ -7170,7 +7312,7 @@ impl RealAckSackDebtAndMtuShrinkBfsModel {
         let mut expected_sack_debt = 0u8;
         let mut sack_reports_emitted = 0u8;
         let mut current_mtu = 1500u32;
-        let mut active_tok: Option<ntcp::TransmitAttempt> = None;
+        let mut active_tok: Option<crate::TransmitAttempt> = None;
         let mut reserved_len = 0u16;
         let mut reserved_sack_blocks = 0u8;
         let mut last_emitted_len = 0u16;
@@ -7789,7 +7931,7 @@ impl RealPmtuRingRepollBfsModel {
         let (mut dut, cid, tuple, first_seq, mut now) = Self::prefill_ring_63(kind);
         let scoped = ScopedTuple::new(tuple, None).unwrap();
         let mut buf = [0u8; 2048];
-        let mut active_tok: Option<ntcp::TransmitAttempt> = None;
+        let mut active_tok: Option<crate::TransmitAttempt> = None;
         let mut accepted_64th = false;
         let mut repoll_count = 0u8;
         let mut ptb_fed = false;

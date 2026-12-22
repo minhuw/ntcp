@@ -29,6 +29,8 @@ impl PendingFrame {
     pub(super) fn is_scalar(&self) -> bool { self.scalar }
     pub(super) fn has_context(&self) -> bool { self.context.is_some() }
     pub(super) fn has_group(&self) -> bool { self.group.is_some() }
+    pub(super) fn has_owner(&self) -> bool { self.owner.is_some() }
+    pub(super) fn is_held(&self) -> bool { self.held }
 }
 pub(super) struct TxSlot {
     pub bytes: [u8; 144],
@@ -656,6 +658,48 @@ impl RetainedQueue {
             }
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn internal_snapshot(&self) -> RetainedQueueInternalSnap {
+        let order: Vec<(usize, u64)> = self
+            .order
+            .iter()
+            .map(|id| (id.index(), id.generation()))
+            .collect();
+        let mut chains: Vec<((usize, u64), bool, Vec<(usize, Vec<u8>, bool)>)> = Vec::new();
+        for (&owner, chain) in &self.chains {
+            let mut items = Vec::new();
+            let mut cur = chain.head;
+            while cur != RETAINED_NONE {
+                let node = self.nodes[cur as usize].as_ref().expect("live retained node");
+                let bytes = match &node.item.frame {
+                    Some((frame, _)) => frame.to_vec(),
+                    None => node.item.bytes[..node.item.len].to_vec(),
+                };
+                items.push((node.item.len, bytes, node.item.icmp.is_some()));
+                cur = node.next;
+            }
+            chains.push(((owner.index(), owner.generation()), chain.in_order, items));
+        }
+        chains.sort_by_key(|(owner, _, _)| *owner);
+        RetainedQueueInternalSnap {
+            order,
+            chains,
+            total: self.total,
+            free_len: self.free.len(),
+            capacity: self.nodes.len(),
+        }
+    }
+}
+
+#[cfg(test)]
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+pub(crate) struct RetainedQueueInternalSnap {
+    pub(crate) order: Vec<(usize, u64)>,
+    pub(crate) chains: Vec<((usize, u64), bool, Vec<(usize, Vec<u8>, bool)>)>,
+    pub(crate) total: usize,
+    pub(crate) free_len: usize,
+    pub(crate) capacity: usize,
 }
 
 pub(super) struct RetainedInput {

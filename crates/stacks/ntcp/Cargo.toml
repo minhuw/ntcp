@@ -13,8 +13,6 @@ include = ["/src/**", "/examples/**", "/tests/**", "/Cargo.toml", "/README.md", 
 
 [features]
 tfo-linux-cookie = ["dep:subtle"]
-# Internal test/stateright harness exports for ntcp integration tests only.
-test-support = []
 
 [dependencies]
 ntcp-ip-common = { version = "0.0.1", path = "../ntcp-ip-common" }
@@ -26,7 +24,6 @@ siphasher = { version = "1", default-features = false }
 subtle = { version = "2.6", default-features = false, optional = true }
 
 [dev-dependencies]
-ntcp = { path = ".", version = "0.0.1", features = ["test-support"] }
 ntcp-host = { version = "0.0.1", path = "../ntcp-host" }
 ntcp-path-control = { version = "0.0.1", path = "../../adapters/ntcp-path-control" }
 ntcp-clock = { version = "0.0.1", path = "../../adapters/ntcp-clock" }

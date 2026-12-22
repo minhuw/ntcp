@@ -4742,7 +4742,10 @@ impl Endpoint {
     pub fn set_receive_buffer(&mut self, id: ConnectionId, bytes: usize) -> Result<(), EndpointError> {
         self.reserved_call(id)?;
         Connection::validate_buffer_capacities(1, bytes)?;
-        self.slot_mut(id)?.connection.set_receive_buffer(bytes);
+        let pressure = self.budget.under_pressure();
+        let conn = &mut self.slot_mut(id)?.connection;
+        conn.memory_pressure = pressure;
+        conn.set_receive_buffer(bytes);
         self.refresh(id.slot);
         Ok(())
     }

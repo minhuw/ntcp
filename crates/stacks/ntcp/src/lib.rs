@@ -19,8 +19,7 @@ mod buffer;
 mod buffer_sizes;
 mod rx_queue;
 pub use buffer_sizes::{BufferSizes, Buffers};
-#[doc(hidden)]
-pub mod accecn;
+mod accecn;
 mod connection;
 mod connection_events;
 mod cubic;
@@ -111,9 +110,6 @@ pub use connection::{
     CallerTimebase, CloseReason, ConnectionConfig, ConnectionEvents, Error, Instant,
     KeepaliveConfig, NetworkError, PacingConfig, State, TimestampGranularity, ScopedTuple, TransportInfo, Tuple,
 };
-#[doc(hidden)]
-#[cfg(any(test, feature = "test-support"))]
-pub use connection::stateright_support;
 pub use endpoint::{
     ActiveOpenOptions, AddressValidation, BatchInputSummary, BatchSegment, ConfirmedProbe,
     ConnectedIpHeader, ConnectionId, CorrelatedPmtu, CorrelatedSegment, Endpoint, EndpointConfig,
@@ -147,5 +143,9 @@ mod accecn_tests;
 mod destination_route_tests;
 #[cfg(test)]
 mod rfc9293_operative_tests;
+#[cfg(test)]
+mod stateright_accecn;
+#[cfg(test)]
+mod stateright_recovery;
 #[cfg(test)]
 mod syn_cookie_tests;
