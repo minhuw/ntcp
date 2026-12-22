@@ -11682,6 +11682,7 @@ impl Connection {
         } else if window == 0 {
             seq == next && (len == 0 || h.flags & (ACK | RST | URG) != 0)
         //= https://www.rfc-editor.org/rfc/rfc9293#section-3.4
+        //= reason=Deliberate difference, as in Linux's tcp_sequence: a segment without data is acceptable right at RCV.NXT+RCV.WND too. A peer that has filled the window sends every ACK from there, and one that is not used makes this side resend for good what has arrived; Appendix A.2 warns of such rules. Data, FIN and RST keep the table's edge.
         //# +=========+=========+======================================+
         //# | Segment | Receive | Test                                 |
         //# | Length  | Window  |                                      |
@@ -11702,7 +11703,7 @@ impl Connection {
         //#
         //#             Table 5: Segment Acceptability Tests
         } else if len == 0 {
-            seq.in_window(next, window) == Some(true)
+            seq.distance_from(next) <= window
         } else {
             len < 1 << 31
                 && window != 0
