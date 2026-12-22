@@ -2184,6 +2184,11 @@ pub(crate) fn fast_path_writable_override_parts(
     core: ntcp::ConnectionId,
 ) -> Option<bool> {
     let core_slot = core.index() as u32;
+    // Writes are refused until the handoff is through, and the cold stream does not know the
+    // bytes it still has to take over.
+    if fast_path.is_handoff_pending(core_slot) {
+        return Some(false);
+    }
     let hot = endpoint.fast_path_slot_hot(core_slot)?;
     if !hot.fast_ok() {
         return None;
@@ -3526,15 +3531,6 @@ impl<P: PacketIo> Network<P> {
             self.record_handoff_blocked(now);
             return Ok((false, promoted_in_sync));
         }
-        if let Some(conn_slot) = conn_slot_opt
-            && self.connections[conn_slot]
-                .value
-                .as_ref()
-                .is_some_and(|c| c.write_waiting.is_some())
-            && self.slot_write_waiting_ready(conn_slot)
-        {
-            self.ready.push(conn_slot);
-        }
         if let Some(fast_path) = self.fast_path.as_deref_mut() {
             fast_path.clear_fast_write_waiting(core_slot);
         }
@@ -3552,6 +3548,16 @@ impl<P: PacketIo> Network<P> {
             .unwrap()
             .clear_handoff_pending(core_slot);
         self.sync_handoff_wait_state();
+        // A writer waits for the handoff as well, so ask once it is through.
+        if let Some(conn_slot) = conn_slot_opt
+            && self.connections[conn_slot]
+                .value
+                .as_ref()
+                .is_some_and(|c| c.write_waiting.is_some())
+            && self.slot_write_waiting_ready(conn_slot)
+        {
+            self.ready.push(conn_slot);
+        }
 
         if let Some(ptb) = retained_ptb {
             self.replay_pending_icmp_ptb(ptb, now);
@@ -3791,6 +3797,9 @@ impl<P: PacketIo> Network<P> {
         if let Ok(core) = self.open_core(id)
             && !self.sync_fast_path_conn_to_cold(core)
         {
+            if let Some(c) = self.connections[id.slot].value.as_mut() {
+                c.write_waiting = Some(crate::TxTimestampRequest::default());
+            }
             return Err(Error::WouldBlock(crate::BlockReason::SendBuffer));
         }
         Ok(())
