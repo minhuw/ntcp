@@ -6468,11 +6468,9 @@ impl<P: PacketIo> Network<P> {
         let mut send_cap =
             self.fast_path.as_ref().unwrap().conn_send_cap[core_slot as usize] as usize;
         if used_after > send_cap
-            && let Some(new_cap) = self
-                .endpoint
-                .fast_path_maybe_expand_send(core_slot, unsent_len.saturating_add(data.len()))
+            && let Some(new_cap) =
+                self.grow_fast_send_cap(id.slot, core_slot, unsent_len.saturating_add(data.len()))
         {
-            self.fast_path.as_deref_mut().unwrap().conn_send_cap[core_slot as usize] = new_cap;
             send_cap = new_cap as usize;
         }
         let mem_need = self.fast_path.as_ref().unwrap().fast_path_tx_mem_need(
@@ -7782,9 +7780,8 @@ impl<P: PacketIo> Network<P> {
         let mut send_cap =
             self.fast_path.as_ref().unwrap().conn_send_cap[core_slot as usize] as usize;
         if used >= send_cap
-            && let Some(new_cap) = self.endpoint.fast_path_maybe_expand_send(core_slot, unsent_len)
+            && let Some(new_cap) = self.grow_fast_send_cap(id.slot, core_slot, unsent_len)
         {
-            self.fast_path.as_deref_mut().unwrap().conn_send_cap[core_slot as usize] = new_cap;
             send_cap = new_cap as usize;
         }
         let room = send_cap.saturating_sub(used);
@@ -8940,6 +8937,26 @@ impl<P: PacketIo> Network<P> {
     // General multi-segment, GSO/TSO, pacing, Minshall Nagle, and SWS TX engine
     // =========================================================================
 
+    /// Grow the send buffer of `core_slot` when it, not cwnd or the peer's window, limits the
+    /// flight; gives the new `conn_send_cap`. Like an ACK, and as in Linux's `tcp_new_space`,
+    /// growth gives a waiting writer room, so it queues `conn_slot`: a write that grows the buffer
+    /// may be taken whole and leave nobody else to do it. The drain asks for the room again.
+    #[cold]
+    #[inline(never)]
+    fn grow_fast_send_cap(
+        &mut self,
+        conn_slot: usize,
+        core_slot: u32,
+        unsent_len: usize,
+    ) -> Option<u32> {
+        let new_cap = self.endpoint.fast_path_maybe_expand_send(core_slot, unsent_len)?;
+        self.fast_path.as_deref_mut().unwrap().conn_send_cap[core_slot as usize] = new_cap;
+        if self.slot_write_waiting_ready(conn_slot) {
+            self.ready.push(conn_slot);
+        }
+        Some(new_cap)
+    }
+
     #[cold]
     #[inline(never)]
     fn on_fast_path_ack_write_waiting(&mut self, conn_slot: usize, core_slot: u32) {
@@ -8957,11 +8974,7 @@ impl<P: PacketIo> Network<P> {
             .fast_path
             .as_ref()
             .map_or(0, |r| r.conn_unsent_tx_len(core_slot));
-        if let Some(new_cap) = self.endpoint.fast_path_maybe_expand_send(core_slot, unsent_len)
-            && let Some(fast_path) = self.fast_path.as_deref_mut()
-        {
-            fast_path.conn_send_cap[core_slot as usize] = new_cap;
-        }
+        self.grow_fast_send_cap(conn_slot, core_slot, unsent_len);
         let core = self.connections[conn_slot].value.as_ref().unwrap().core;
         if self.fast_path_writable_override(conn_slot, core) != Some(false) {
             self.ready.push(conn_slot);
