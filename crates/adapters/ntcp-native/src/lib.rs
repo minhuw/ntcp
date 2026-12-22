@@ -2829,7 +2829,7 @@ impl<P: PacketIo> Network<P> {
                     let released = c.released;
                     let push_ready = c.pending_events != 0 || closing || released;
                     let has_writer = c.write_waiting.is_some();
-                    if push_ready || (has_writer && self.slot_write_waiting_ready(slot)) {
+                    if push_ready || (has_writer && self.writer_ready_or_marked(slot)) {
                         self.ready.push(slot);
                     }
                     if closing && !released {
@@ -2930,6 +2930,26 @@ impl<P: PacketIo> Network<P> {
         })
     }
 
+    // Whether the writer waiting on `slot` has its event now, asked where the
+    // slot leaves the ready queue or stays out of it. A writer without one is
+    // marked for the fast path's ACKs, which wake marked writers only: one
+    // refused on the cold path has no mark, and its connection can be back on
+    // the fast path since.
+    #[cold]
+    #[inline(never)]
+    fn writer_ready_or_marked(&mut self, slot: usize) -> bool {
+        if self.slot_write_waiting_ready(slot) {
+            return true;
+        }
+        let core_slot = self.connections[slot].value.as_ref().unwrap().core.index() as u32;
+        if self.endpoint.fast_path_slot_hot(core_slot).is_some_and(|hot| hot.fast_ok())
+            && let Some(fast_path) = self.fast_path.as_deref_mut()
+        {
+            fast_path.set_fast_write_waiting(core_slot);
+        }
+        false
+    }
+
     // The connection's next event, from what the change that queued it
     // left: every change that queues a connection refreshed it.
     fn next_connection_event<C>(
@@ -2953,7 +2973,7 @@ impl<P: PacketIo> Network<P> {
             if (pending & (CONNECTED | CLOSED)) == 0 {
                 c.read_waiting = false;
             }
-            if next_pending != 0 || (write_waiting && self.slot_write_waiting_ready(slot)) {
+            if next_pending != 0 || (write_waiting && self.writer_ready_or_marked(slot)) {
                 self.ready.push(slot);
             }
             let target = project(
@@ -2974,7 +2994,7 @@ impl<P: PacketIo> Network<P> {
             } else {
                 Event::Readable(target)
             }
-        } else if c.write_waiting.is_some() && self.slot_write_waiting_ready(slot) {
+        } else if c.write_waiting.is_some() && self.writer_ready_or_marked(slot) {
             self.connections[slot].value.as_mut().unwrap().write_waiting = None;
             Event::Writable(project(
                 record,
