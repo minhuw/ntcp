@@ -1,14 +1,29 @@
 # Agent instructions
 
-1. You may generate documents for your own or other agents' use, but must never author documents intended for human readers.
-2. Store agent-use documents, plans, drafts, and notes in `workbench/`. This directory is ignored by Git; do not force-add its contents or link to them from tracked human-facing documents.
-3. Reserve `docs/` for human-facing documents. Do not place agent-generated documents there.
-4. Never put state-mutating calls directly inside `debug_assert!`; bind results first (`let ok = ...; debug_assert!(ok);`) so release (`debug_assertions = false`) builds execute identical state transitions. When reporting test or Duvet inventory runs, preserve raw results and totals, separating known skipped/host-gated targets or pre-existing baseline failures from actionable regressions.
-5. Never implement production code solely to make a test pass. Every production mechanism, policy, parameter, and special case must have a concrete purpose and design justification independent of the test's expected result. RFC permission and improved pass counts alone are insufficient justification. Use tests to expose and verify real defects; do not add fixture-specific behavior, arbitrary constants, or unnecessary state machines to reproduce an expected trace. Shared implementations and configuration mappings must represent real capabilities or independently justified policies. Keep test infrastructure separate and do not present its changes as transport improvements. When a test expectation conflicts with an independently justified implementation, preserve the original result and document the difference instead of distorting production behavior.
-6. User-facing READMEs must contain durable usage, design decisions, and compatibility behavior. Keep run totals, pass/fail inventories, diagnostic transcripts, investigation progress, and agent triage instructions in `workbench/`. Do not duplicate generated reports or manifests as README prose.
-7. Optimize hot paths for the common case, as Linux does: a rare corner case whose failure is one dropped or stale packet must not add per-packet cost; validate at the point Linux does. Keep checks against remote input, memory safety, and the memory rule; debug-only cross-checks are fine.
-8. Dev and test tools come from Nix: a fresh machine needs only Nix plus host features Nix cannot provide (KVM, VFIO/SR-IOV, hugepages, user namespaces, sudo, kernel sysctls, the Docker daemon); scripts must not depend on host-installed tools.
-9. Keep disk use bounded: reuse build directories instead of creating new ones, and remove the build output and temp files you or your tests create before you finish.
-10. Speed comes first: an ntcp change is done when it violates no RFC and the existing tests pass; behaviour need not match the old code byte for byte. Do not add twin-connection or shadow equivalence tests, or debug cross-checks that recompute the old path, unless they are the cheapest way to find a real bug. Verify a change set once (not per commit and not against a separately built baseline) with `cargo nextest run --workspace` (debug), `cargo nextest run --workspace --cargo-profile test-release` (no debug assertions), `cargo clippy --workspace --lib -- -D clippy::debug_assert_with_mut_call`, `cargo nextest run -p ntcp-io-dpdk --features test-pmd --cargo-profile test-release`, and when touching `ntcp-socket` or host/wire interop, `crates/adapters/ntcp-socket/tests/run.py --cargo-profile test-release` and `integration/rfc_host/run.py --require-netns --cargo-profile test-release`; measure instructions/request only where the number decides something.
-11. Always pin the Stackbench server and the xylem client to the latest ntcp `master` verified under rule 10 for the campaign. Post each newly landed ntcp `master` SHA in `#netstackbench` to trigger both repins without waiting for approval. After each subsequent ntcp `master` change, remeasure only ntcp’s traced T and retain the other stacks’ traced T measurements.
-12. Formal verification with `stateright` must be at least L4 (implementation-level bounded model checking): every `stateright` proof must run `stateright::Model` with `spawn_bfs()` directly over real production state (`Clone + Eq + Hash` production structs directly, or Replay-BFS driving real production code with canonical internal `#[cfg(test)]` observation snapshots so distinct internal states never alias). Do not present hand-written loops, randomized fuzzers, or uncoupled abstract shadow models as `stateright` proofs; label deterministic matrices and randomized differential tests honestly as tests, not proofs. Enforce zero-slack invariants covering both safety and bounded progress/debt conservation, and include mandatory `Property::sometimes` non-vacuity checks proving every key regime is actually reached. Keep `stateright` strictly under `[dev-dependencies]` with zero production runtime or layout cost.
+## Documents
+- `docs/` and READMEs hold only durable usage, design decisions and compatibility behaviour: no run totals, progress or diagnostics.
+
+## Code
+- Production code needs a purpose of its own, never just a passing test: no fixture-specific behaviour, arbitrary constants or special cases. If a test contradicts a justified implementation, keep its original result and record the difference.
+- Optimize hot paths for the common case, as Linux does: a rare case that costs one dropped or stale packet must not add per-packet work. Keep the checks on remote input, memory safety and buffer memory (`BufferMemory`).
+- Never change state inside `debug_assert!`; builds without debug assertions skip it. Bind the result first, then assert it.
+- A `stateright` proof runs `Model` with `spawn_bfs()` over real production state, or replays real production code with snapshots that keep distinct states distinct. It checks safety and bounded progress, and shows with `Property::sometimes` that every regime is reached. Hand-written loops, random fuzzers and abstract models are tests; call them that. `stateright` stays a dev-dependency.
+
+## Builds
+- Dev and test tools come from Nix; scripts must not use host-installed ones. The host provides only what Nix can't: KVM, VFIO/SR-IOV, hugepages, user namespaces, sudo, sysctls and the Docker daemon.
+- Give every checkout its own Cargo target directory and reuse it there. Two checkouts sharing one can link each other's libraries and fail falsely. Delete the build output and temporary files you or your tests created before you finish.
+
+## Rule 10: acceptance
+A change is done when it violates no RFC and the existing tests pass; behaviour need not match the old code. Verify a change set once, on the commit that gets pushed:
+- `cargo nextest run --workspace`
+- `cargo nextest run --workspace --cargo-profile test-release`
+- `cargo clippy --workspace --lib -- -D clippy::debug_assert_with_mut_call`
+- `cargo nextest run -p ntcp-io-dpdk --features test-pmd --cargo-profile test-release`
+- when `ntcp-socket` or wire behaviour changes: `crates/adapters/ntcp-socket/tests/run.py --cargo-profile test-release` and `integration/rfc_host/run.py --require-netns --cargo-profile test-release`
+
+Report raw totals, with skips and failures that existed before listed separately. Don't add twin-connection tests, shadow comparisons or debug checks that recompute the old path, unless they are the cheapest way to find a real bug.
+
+## Releases
+- One designated owner handles ntcp in `#netstackbench`: pushes, acceptance records and the revisions that Stackbench and xylem pin.
+- Stackbench and xylem move to a newer ntcp when a batch is worth it, not at every commit. A results table keeps one server and one client revision throughout, unless it compares revisions on purpose.
+- Fix regressions forward instead of rolling back. Measure performance on the latest master from time to time, not per commit, and bisect only after a regression.
