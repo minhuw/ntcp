@@ -3,7 +3,7 @@ mod common;
 use common::{CrossQueue, CrossTelemetry, init_ring_eal, make_cross_net_cfg, teardown_cross};
 use ntcp_io_dpdk::{HostedQueue, Port, PortConfig};
 use ntcp_native::{BlockReason, ConnId, Error, ListenerId, Network, WorkBudget, WriteOptions};
-use std::{cell::RefCell, rc::Rc};
+use std::{cell::RefCell, io::IoSlice, rc::Rc, sync::atomic::Ordering};
 
 const BUDGET: WorkBudget = WorkBudget::new(64, 64, 64, 64);
 const PORT: u16 = 9700;
@@ -19,6 +19,7 @@ struct Rig {
     client: Network<CrossQueue>,
     server: Network<CrossQueue>,
     client_tx: Rc<RefCell<CrossTelemetry>>,
+    server_tx: Rc<RefCell<CrossTelemetry>>,
     listener: ListenerId,
     now: u64,
 }
@@ -32,14 +33,14 @@ impl Rig {
         let q0 = Rc::new(RefCell::new(port.take_queue(0).unwrap().attach().unwrap()));
         let q1 = Rc::new(RefCell::new(port.take_queue(1).unwrap().attach().unwrap()));
         let (io_c, client_tx) = CrossQueue::tracked(Rc::clone(&q0), Rc::clone(&q1));
-        let (io_s, _) = CrossQueue::tracked(Rc::clone(&q1), Rc::clone(&q0));
+        let (io_s, server_tx) = CrossQueue::tracked(Rc::clone(&q1), Rc::clone(&q0));
         let mut cfg_s = make_cross_net_cfg("10.97.0.2", 1500, 0x97, 2, 128 * 1024, 4 << 20);
         (cfg_s.tcp.max_connections, cfg_s.rx_frame_budget) = (16, rx_frame_budget);
         let client = Network::new(make_cross_net_cfg("10.97.0.1", 1500, 0x97, 1, 128 * 1024, 4 << 20), io_c, [97; 32], 0).unwrap();
         let mut server = Network::new(cfg_s, io_s, [98; 32], 0).unwrap();
         assert!(client.fast_path_supported() && server.fast_path_supported());
         let listener = server.listen(PORT, 4).unwrap();
-        Self { port, q0, q1, client, server, client_tx, listener, now: 0 }
+        Self { port, q0, q1, client, server, client_tx, server_tx, listener, now: 0 }
     }
 
     fn step(&mut self) {
@@ -172,5 +173,42 @@ fn held_frames_are_released_only_once_the_ring_is_empty() {
 
     assert_eq!(r.read_all(sa, FRAMES * MSG), messages(0, FRAMES));
     let _ = (r.client.close(ca), r.server.close(sa));
+    r.finish(name);
+}
+
+// A reply in slices that together fit a segment goes out as one in a single slice does: written in place
+// into its mbuf, with no transmit chunk taken for a queue of unsent bytes. One over a segment takes the
+// queue.
+#[test]
+fn a_small_reply_in_slices_is_written_in_place_without_a_chunk() {
+    let name = "net_ring_c105";
+    let mut r = Rig::new(name, None);
+    let (c, s) = r.connect();
+    r.warm_up(c, s);
+    let (reply, mut buf) = (messages(0, 63), vec![0u8; 8192]);
+    for (len, in_place) in [(80, true), (319, true), (1400, true), (reply.len(), false)] {
+        r.server_tx.borrow_mut().clear();
+        r.now += 10;
+        let slices = [&reply[..24], &reply[24..58], &reply[58..len]].map(IoSlice::new);
+        let (accepted, push) = r.server.write_turn_vectored(s, &slices, true, || r.now).unwrap();
+        assert_eq!((accepted, push.unwrap().1.unwrap().tx_blocked), (len, false));
+        {
+            let sent = r.server_tx.borrow();
+            let chunks = sent.tx_chunks.load(Ordering::Relaxed);
+            if in_place {
+                assert_eq!((&sent.tx_tcp_payload_lens[..], sent.tx_in_place, chunks), (&[len][..], 1, 0));
+            } else {
+                assert!(sent.tx_tcp_payload_lens.len() > 1 && chunks != 0);
+            }
+        }
+        let mut got = Vec::new();
+        for _ in 0..200 {
+            r.step();
+            while let Ok(n @ 1..) = r.client.try_read_len(c, &mut buf) { got.extend_from_slice(&buf[..n]); }
+            if got.len() == len { break; }
+        }
+        assert_eq!(got, reply[..len]);
+    }
+    let _ = (r.client.close(c), r.server.close(s));
     r.finish(name);
 }

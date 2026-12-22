@@ -2016,17 +2016,8 @@ impl<P: PacketIo> Network<P> {
         push_short: bool,
         now: Option<F>,
     ) -> Result<(usize, Option<TimedPush>)> {
-        if fast.is_accepted_no_push() {
-            return Ok((fast.value as usize, None));
-        }
-        if !fast.is_fallback() {
-            return self
-                .fast_path
-                .as_deref_mut()
-                .unwrap()
-                .cold_write_result
-                .take()
-                .expect("cold_write_result populated for COLD_STORED");
+        if let Some(result) = self.take_fast_write_result(fast) {
+            return result;
         }
         let now = now.expect("write_turn_fast_path leaves clock unread on fallback");
         self.with_stream_turn(
@@ -2039,6 +2030,77 @@ impl<P: PacketIo> Network<P> {
                 })
             },
         )
+    }
+
+    /// What a fast write that is not `fast_push_ok` did; `None` when it fell back, having
+    /// written nothing and left the clock unread.
+    #[inline(always)]
+    fn take_fast_write_result(
+        &mut self,
+        fast: fast_path::FastWriteOutcome,
+    ) -> Option<Result<(usize, Option<TimedPush>)>> {
+        if fast.is_accepted_no_push() {
+            return Some(Ok((fast.value as usize, None)));
+        }
+        if fast.is_fallback() {
+            return None;
+        }
+        let stored = self.fast_path.as_deref_mut().unwrap().cold_write_result.take();
+        Some(stored.expect("cold_write_result populated for COLD_STORED"))
+    }
+
+    /// [`Self::write_turn`] of the bytes of `bufs` in order, as one write (`writev`/`sendmsg`
+    /// semantics): PUSH only on the last byte accepted.
+    ///
+    /// Slices that together fit a fast-path segment are joined first, so that a small write in
+    /// pieces takes the path of one in a single slice. All others, and what the fast path turns
+    /// down, go the way of [`Self::try_write_vectored`] and [`Self::push`]; a full send buffer may
+    /// then end the write at a slice.
+    pub fn write_turn_vectored(
+        &mut self,
+        id: ConnId,
+        bufs: &[std::io::IoSlice<'_>],
+        push_short: bool,
+        now: impl FnOnce() -> Instant,
+    ) -> Result<(usize, Option<TimedPush>)> {
+        let offered: usize = bufs.iter().map(|b| b.len()).sum();
+        let mut now = Some(now);
+        let mut fast = fast_path::FastWriteOutcome::FALLBACK;
+        if offered <= FAST_PATH_RETX_SLOT_BYTES
+            && self.has_fast_path_write_work()
+            && id.instance == self.instance
+            && let Some(joined) = self.fast_path.as_deref_mut().unwrap().take_joined_write(bufs)
+        {
+            debug_assert!(id.slot < (1usize << (usize::BITS - 1)));
+            let slot_and_push = id.slot | (usize::from(push_short) << (usize::BITS - 1));
+            fast = self.write_turn_fast_enabled(slot_and_push, id.generation, &joined, &mut now);
+            self.fast_path.as_deref_mut().unwrap().handoff_payload_scratch = joined;
+        }
+        if fast.is_fast_push_ok() {
+            return Ok((offered, Some((fast.instant(), Ok(fast.push_report())))));
+        }
+        self.write_turn_vectored_finish(fast, id, bufs, offered, push_short, now)
+    }
+
+    #[inline(never)]
+    fn write_turn_vectored_finish<F: FnOnce() -> Instant>(
+        &mut self,
+        fast: fast_path::FastWriteOutcome,
+        id: ConnId,
+        bufs: &[std::io::IoSlice<'_>],
+        offered: usize,
+        push_short: bool,
+        now: Option<F>,
+    ) -> Result<(usize, Option<TimedPush>)> {
+        if let Some(result) = self.take_fast_write_result(fast) {
+            return result;
+        }
+        let accepted = self.try_write_vectored(id, bufs)?.accepted;
+        if accepted == 0 || (accepted != offered && !push_short) {
+            return Ok((accepted, None));
+        }
+        let now = now.expect("write_turn_fast_path leaves clock unread on fallback")();
+        Ok((accepted, Some((now, self.push(id, now)))))
     }
 
     #[inline]

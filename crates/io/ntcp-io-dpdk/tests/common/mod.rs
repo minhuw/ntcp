@@ -2,7 +2,7 @@
 
 use ntcp_io::{
     FastPathTxFlags, PacketIo, PacketLayer, ReceivedPacket, RxBurstSlot, RxFrame, TransmitError,
-    TransmitRequest, TxChunkSource, TxOutcome, TxPacket,
+    TransmitRequest, TxChunk, TxChunkSource, TxOutcome, TxPacket,
 };
 use ntcp_io_dpdk::{Eal, HostedQueue, Port};
 use ntcp_native::{EthernetNextHop, Link, Network, NetworkConfig, WorkBudget};
@@ -10,6 +10,7 @@ use std::{
     cell::RefCell,
     ffi::{CString, c_char, c_void},
     rc::Rc,
+    sync::{Arc, atomic::{AtomicUsize, Ordering}},
 };
 
 pub struct Received {
@@ -95,6 +96,10 @@ pub fn parse_eth_ipv4_tcp_payload_len(header: &[u8], total_len: usize) -> Option
 #[derive(Default)]
 pub struct CrossTelemetry {
     pub tx_tcp_payload_lens: Vec<usize>,
+    /// Frames of `transmit_fast_path_in_place_staged`.
+    pub tx_in_place: usize,
+    /// Chunks taken from the queue's transmit chunk source.
+    pub tx_chunks: Arc<AtomicUsize>,
     pub rx_direct_frame_lens: Vec<usize>,
     pub rx_non_direct_slots: usize,
 }
@@ -102,8 +107,27 @@ pub struct CrossTelemetry {
 impl CrossTelemetry {
     pub fn clear(&mut self) {
         self.tx_tcp_payload_lens.clear();
+        self.tx_in_place = 0;
+        self.tx_chunks.store(0, Ordering::Relaxed);
         self.rx_direct_frame_lens.clear();
         self.rx_non_direct_slots = 0;
+    }
+}
+
+struct CountedChunks {
+    source: Box<dyn TxChunkSource>,
+    taken: Arc<AtomicUsize>,
+}
+
+impl TxChunkSource for CountedChunks {
+    fn chunk_size(&self) -> usize { self.source.chunk_size() }
+    fn allocate(&mut self) -> Option<TxChunk> {
+        self.taken.fetch_add(1, Ordering::Relaxed);
+        self.source.allocate()
+    }
+    fn allocate_for_write(&mut self, bytes: usize) -> Option<TxChunk> {
+        self.taken.fetch_add(1, Ordering::Relaxed);
+        self.source.allocate_for_write(bytes)
     }
 }
 
@@ -157,7 +181,13 @@ impl PacketIo for CrossQueue {
         if res == TxOutcome::Submitted { self.record_tx(packet.header, extra); }
         Ok(res)
     }
-    fn tx_chunk_source(&self) -> Box<dyn TxChunkSource> { self.tx.borrow().tx_chunk_source() }
+    fn tx_chunk_source(&self) -> Box<dyn TxChunkSource> {
+        let source = self.tx.borrow().tx_chunk_source();
+        match &self.stats {
+            Some(stats) => Box::new(CountedChunks { source, taken: Arc::clone(&stats.borrow().tx_chunks) }),
+            None => source,
+        }
+    }
     fn fast_path_burst_supported(&self) -> bool {
         self.stats.is_some()
             && self.rx.borrow().fast_path_burst_supported()
@@ -181,6 +211,19 @@ impl PacketIo for CrossQueue {
     fn transmit_fast_path_copy_staged(&mut self, header: &[u8], payload: &[u8], flags: FastPathTxFlags) -> Result<TxOutcome, TransmitError> {
         let res = self.tx.borrow_mut().transmit_fast_path_copy_staged(header, payload, flags)?;
         if res == TxOutcome::Submitted { self.record_tx(header, payload.len()); }
+        Ok(res)
+    }
+    fn fast_path_in_place_tx_supported(&self) -> bool { self.tx.borrow().fast_path_in_place_tx_supported() }
+    fn transmit_fast_path_in_place_staged(&mut self, len: usize, flags: FastPathTxFlags, write: impl FnOnce(&mut [u8])) -> Result<TxOutcome, TransmitError> {
+        let mut frame = Vec::new();
+        let res = self.tx.borrow_mut().transmit_fast_path_in_place_staged(len, flags, |dst| {
+            write(dst);
+            frame.extend_from_slice(dst);
+        })?;
+        if res == TxOutcome::Submitted {
+            self.record_tx(&frame, 0);
+            if let Some(stats) = &self.stats { stats.borrow_mut().tx_in_place += 1; }
+        }
         Ok(res)
     }
     fn flush_fast_path_staged(&mut self) -> std::io::Result<usize> { self.tx.borrow_mut().flush_fast_path_staged() }

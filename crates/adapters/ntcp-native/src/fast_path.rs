@@ -1152,7 +1152,8 @@ pub(crate) struct FastPathState {
     /// Total queued bytes across all `conn_unsent_tx` queues (for O(1) `BufferMemory` rule).
     pub(crate) unsent_tx_total_bytes: usize,
     /// Reusable lazily-allocated scratch buffer for materializing multi-span chunk
-    /// flights during cold handoff (zero bytes allocated on scalar / single-span paths).
+    /// flights during cold handoff (zero bytes allocated on scalar / single-span paths)
+    /// and for joining the slices of a small `write_turn_vectored`.
     pub(crate) handoff_payload_scratch: Vec<u8>,
     /// Connections whose cold handoff (`fast_path_inject_flights` or
     /// `fast_path_inject_unread_rx_batch`) failed due to memory pressure and must be
@@ -1328,6 +1329,19 @@ impl FastPathState {
             cold_read_result: None,
             cold_tx_error: None,
         })
+    }
+
+    /// Takes `handoff_payload_scratch` with the bytes of `bufs`, at most
+    /// `FAST_PATH_RETX_SLOT_BYTES`, in it; the caller puts it back. `None` without memory.
+    #[inline]
+    pub(crate) fn take_joined_write(&mut self, bufs: &[io::IoSlice<'_>]) -> Option<Vec<u8>> {
+        let mut joined = std::mem::take(&mut self.handoff_payload_scratch);
+        joined.clear();
+        joined.try_reserve_exact(FAST_PATH_RETX_SLOT_BYTES).ok()?;
+        for buf in bufs {
+            joined.extend_from_slice(buf);
+        }
+        Some(joined)
     }
 
     /// Try to copy `bytes` into `small_rx[conn_slot]` (allocating a pool slot, or
@@ -15401,5 +15415,162 @@ mod tests {
         for &(ci, _) in &pairs {
             assert_eq!(read_all_len(&mut h.client, ci), b"rep8");
         }
+    }
+
+    /// Slices are one write: in every state of a connection `write_turn_vectored` gives the result,
+    /// clock readings, frames and connection of `write_turn` with the joined bytes. Only where the
+    /// buffer runs full off the fast path may it end at a slice, as `try_write_vectored` does.
+    #[test]
+    fn write_turn_vectored_is_write_turn_of_the_joined_bytes() {
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Setup { NoDelay, Nagle, InDevice, PipeFull, Demoted, NearlyFull, PeerClosed, WriteShut, Closed, Foreign }
+        #[derive(Clone, Copy, PartialEq)]
+        enum Call { Joined, Sliced, Queued }
+
+        // What two writes of `lens` and the drives after them did and left on the wire, and the
+        // bytes accepted a write.
+        let run = |setup: Setup, fast: bool, timestamps: bool, lens: &[usize], push_short: bool, call: Call| {
+            let mut h = FastPathHarness::builder()
+                .server_burst(fast)
+                .server_tx_csum(true, true)
+                .server_in_place(usize::MAX)
+                .server_completion(if setup == Setup::InDevice { TxCompletion::NextPoll } else { TxCompletion::Synchronous })
+                .build_with(
+                    |cfg| cfg.tcp.connection.timestamps = timestamps,
+                    |cfg| {
+                        let c = &mut cfg.tcp.connection;
+                        c.timestamps = timestamps;
+                        if setup == Setup::NearlyFull {
+                            (c.send_capacity, c.send_capacity_min, c.send_capacity_max) = (4_096, 4_096, 4_096);
+                        }
+                    },
+                );
+            h.client.set_nodelay(h.c, true).unwrap();
+            h.server.set_nodelay(h.s, setup != Setup::Nagle).unwrap();
+            if fast {
+                h.graduate_adaptive_ack();
+            }
+            match setup {
+                Setup::NearlyFull => {
+                    // Two segments are this buffer's room for payload.
+                    let mss = h.server.transport_info(h.s).unwrap().mss as usize;
+                    for fill in [mss, mss - 50] {
+                        let now = h.tick(10);
+                        assert_eq!(h.server.write_turn(h.s, &make_pattern(fill, 3, 1), true, || now).unwrap().0, fill);
+                    }
+                }
+                Setup::PipeFull if fast => for _ in 0..FAST_PATH_MAX_PIPE_FLIGHT {
+                    let now = h.tick(10);
+                    assert_eq!(h.server.write_turn(h.s, b"x", true, || now).unwrap().0, 1);
+                },
+                Setup::Demoted => assert!(h.server.sync_fast_path_conn_to_cold(h.server_core()) && !h.server_fast_ok()),
+                Setup::PeerClosed => h.client.shutdown_write(h.c).unwrap(),
+                Setup::WriteShut => h.server.shutdown_write(h.s).unwrap(),
+                Setup::Closed => h.server.close(h.s).unwrap(),
+                _ => {}
+            }
+            if setup == Setup::PeerClosed {
+                h.step(1_000);
+                h.step(1_000);
+            }
+            let bytes = make_pattern(lens.iter().sum(), 7, 3);
+            let mut rest = &bytes[..];
+            let slices: Vec<io::IoSlice<'_>> = lens.iter().map(|&len| {
+                let (slice, after) = rest.split_at(len);
+                rest = after;
+                io::IoSlice::new(slice)
+            }).collect();
+            let id = if setup == Setup::Foreign { h.c } else { h.s };
+            let (mut seen, mut accepted, mut read) = (Vec::new(), Vec::new(), Vec::new());
+            for _ in 0..2 {
+                let (now, reads) = (h.tick(10), std::cell::Cell::new(0));
+                let clock = || { reads.set(reads.get() + 1); now };
+                let wrote = match call {
+                    Call::Joined => h.server.write_turn(id, &bytes, push_short, clock),
+                    Call::Sliced => h.server.write_turn_vectored(id, &slices, push_short, clock),
+                    Call::Queued => h.server.try_write_vectored(id, &slices).map(|r| {
+                        let push = r.accepted != 0 && (r.accepted == bytes.len() || push_short);
+                        (r.accepted, push.then(|| (clock(), h.server.push(id, now))))
+                    }),
+                };
+                accepted.push(wrote.as_ref().map_or(0, |w| w.0));
+                seen.push((format!("{wrote:?}, clock read {}", reads.get()), h.to_client.borrow().clone()));
+                seen.push((format!("{:?} {:?}", h.server.transport_info(h.s), h.server.send_progress(h.s)), VecDeque::new()));
+            }
+            for _ in 0..8 {
+                let now = h.tick(1_000);
+                h.server.drive(now, BUDGET).unwrap();
+                seen.push((format!("{:?} {:?}", h.server.transport_info(h.s), h.server.send_progress(h.s)), h.to_client.borrow().clone()));
+                h.client.drive(now, BUDGET).unwrap();
+                read.extend(read_all_len(&mut h.client, h.c));
+            }
+            let sent: Vec<u8> = accepted.iter().flat_map(|&n| &bytes[..n]).copied().collect();
+            assert!(read.ends_with(&sent), "{setup:?} fast {fast} {lens:?}: the client read other bytes");
+            (seen, accepted)
+        };
+
+        const LIMIT: usize = FAST_PATH_RETX_SLOT_BYTES;
+        let shapes: [&[usize]; 13] = [
+            &[], &[0, 0],
+            &[80], &[24, 34, 22], &[1, 1, 1, 1], &[0, 24, 0, 34], &[255, 64],
+            // One MSS with and without timestamps, and one byte past either.
+            &[700, 748], &[700, 749], &[LIMIT - 1, 1], &[LIMIT, 1],
+            &[24, 4096], &[LIMIT, 0, LIMIT, 5],
+        ];
+        let (mut partial, mut refused, mut held) = (0, 0, 0);
+        for setup in [
+            Setup::NoDelay, Setup::Nagle, Setup::InDevice, Setup::PipeFull, Setup::Demoted,
+            Setup::NearlyFull, Setup::PeerClosed, Setup::WriteShut, Setup::Closed, Setup::Foreign,
+        ] {
+            for (fast, timestamps) in [(true, true), (true, false), (false, true)] {
+                let like = if setup == Setup::NearlyFull && !fast { Call::Queued } else { Call::Joined };
+                for lens in shapes {
+                    // Only a partial write asks.
+                    for push_short in [true, false].into_iter().take(1 + usize::from(setup == Setup::NearlyFull)) {
+                        let case = format!("{setup:?} fast {fast} timestamps {timestamps} {lens:?} push_short {push_short}");
+                        let (expected, accepted) = run(setup, fast, timestamps, lens, push_short, like);
+                        let (sliced, _) = run(setup, fast, timestamps, lens, push_short, Call::Sliced);
+                        for (at, (expected, sliced)) in expected.iter().zip(&sliced).enumerate() {
+                            assert_eq!(expected.0, sliced.0, "{case}: observation {at}");
+                            assert!(expected.1 == sliced.1, "{case}: frames {at}");
+                        }
+                        let offered: usize = lens.iter().sum();
+                        let reported = |what: &str| expected.iter().any(|(s, _)| s.contains(what));
+                        partial += usize::from(fast && offered <= LIMIT && accepted.iter().any(|&n| n != 0 && n != offered));
+                        refused += usize::from(reported("WouldBlock(SendBuffer)"));
+                        held += usize::from(offered != 0 && reported("transmitted: 0"));
+                    }
+                }
+            }
+        }
+        assert!(partial != 0 && refused != 0 && held != 0, "{partial} {refused} {held}");
+    }
+
+    /// A small reply in slices goes straight into one frame: it never enters the queue of unsent
+    /// bytes, as one in more than a segment does.
+    #[test]
+    fn a_small_write_turn_vectored_bypasses_the_unsent_queue() {
+        let mut h = FastPathHarness::builder().server_tx_csum(true, true).server_in_place(usize::MAX).build();
+        h.client.set_nodelay(h.c, true).unwrap();
+        h.graduate_adaptive_ack();
+        let reply = make_pattern(h.server.transport_info(h.s).unwrap().mss as usize, 5, 9);
+        for len in [80, 319, reply.len()] {
+            h.server_stats.in_place_records.borrow_mut().clear();
+            let slices = [&reply[..24], &[], &reply[24..len]].map(io::IoSlice::new);
+            let now = h.tick(1_000);
+            let (accepted, push) = h.server.write_turn_vectored(h.s, &slices, true, || now).unwrap();
+            assert_eq!((accepted, push.unwrap().1.unwrap().transmitted), (len, 1));
+            let sent = h.server_stats.in_place_records.borrow();
+            assert_eq!(sent.len(), 1);
+            let (_, flags, payload) = parse_eth_ipv4_tcp(&sent[0].0).unwrap();
+            assert_eq!((flags, payload), (0x18, &reply[..len]));
+            drop(sent);
+            assert!(h.server.fast_path.as_ref().unwrap().conn_unsent_tx.is_empty(), "{len} bytes were queued");
+            h.pump_server_to_client(&reply[..len], 20, 1_000);
+        }
+        let slices = [&reply[..], &reply[..]].map(io::IoSlice::new);
+        let now = h.tick(1_000);
+        assert_eq!(h.server.write_turn_vectored(h.s, &slices, true, || now).unwrap().0, 2 * reply.len());
+        assert!(!h.server.fast_path.as_ref().unwrap().conn_unsent_tx.is_empty());
     }
 }
