@@ -3,8 +3,8 @@
 // offer_fresh/TSO egress, and lazy scratch restoration on receive error.
 use super::*;
 use crate::test_support::{
-    BUDGET, CLIENT_MAC, FastPathHarness, SERVER_MAC, TestIo, drain_all_events,
-    ones_complement_checksum, read_all_len, tso_caps,
+    BUDGET, CLIENT_MAC, FastPathHarness, SERVER_MAC, TestIo, dpdk_tso_caps, drain_all_events,
+    make_pattern, ones_complement_checksum, read_all_len, tso_caps,
 };
 use ntcp_io::PacketLayer;
 use std::collections::VecDeque;
@@ -829,4 +829,63 @@ fn send_buffer_growth_in_a_write_wakes_the_waiting_writer() {
     let info = h.server.transport_info(h.s).unwrap();
     assert!(h.server_fast_ok() && info.send_used == block.len() && info.send_space > 2 * block.len());
     assert_eq!(drain_all_events(&mut h.server), [Event::Writable(h.s)]);
+}
+
+/// A burst is out, in TSO groups or in jumbo segments, when a delayed ACK takes its connection off
+/// the fast path, and the next reply, one small segment, brings it back together with the burst. The
+/// reply is then the newer flight, and when the burst is lost both must still reach the cold path,
+/// oldest first, for repair.
+#[test]
+fn small_reply_that_regraduates_a_burst_leaves_it_repairable() {
+    for (mtu, tso, write_turn) in [
+        (1_500, Some(dpdk_tso_caps()), false),
+        (1_500, Some(dpdk_tso_caps()), true),
+        (9_000, None, false),
+        (9_000, None, true),
+    ] {
+        let mut h = FastPathHarness::builder().mtu(mtu).server_tso(tso).server_chunks(65_536, 256).build_with(
+            |cfg| cfg.tcp.connection.receive_capacity = 262_144,
+            |cfg| {
+                cfg.tcp.connection.send_capacity = 262_144;
+                cfg.tcp.connection.send_capacity_max = 0;
+            },
+        );
+        h.client.set_nodelay(h.c, true).unwrap();
+        h.server.set_nodelay(h.s, true).unwrap();
+        h.graduate_adaptive_ack();
+        h.warm_cwnd(100_000, false);
+        drain_all_events(&mut h.server);
+        let (burst, reply) = (make_pattern(40_000, 7, 1), make_pattern(200, 3, 5));
+        assert_eq!(h.server.try_write(h.s, &burst, WriteOptions::default()).unwrap().accepted, burst.len());
+        h.server.push(h.s, h.now).unwrap();
+        assert_eq!(h.server.stack_counters().segmented != 0, tso.is_some());
+        h.to_client.borrow_mut().clear();
+
+        let now = h.tick(20);
+        h.client.write_turn(h.c, b"request", true, || now).unwrap();
+        h.server.drive(now, BUDGET).unwrap();
+        assert_eq!(h.read_server_str(), b"request");
+        for _ in 0..1_000 {
+            if !h.server_fast_ok() { break; }
+            let now = h.tick(100);
+            h.server.drive(now, BUDGET).unwrap();
+        }
+        assert!(!h.server_fast_ok() && h.server.transport_info(h.s).unwrap().total_retrans == 0);
+
+        let now = h.now;
+        if write_turn {
+            assert_eq!(h.server.write_turn(h.s, &reply, true, || now).unwrap().0, reply.len());
+        } else {
+            assert_eq!(h.server.try_write(h.s, &reply, WriteOptions::default()).unwrap().accepted, reply.len());
+            h.server.push(h.s, now).unwrap();
+        }
+        assert!(h.server_fast_ok());
+        let mut got = Vec::new();
+        for _ in 0..400 {
+            h.step(5_000);
+            got.extend_from_slice(&h.read_client_str());
+        }
+        assert_eq!(got.len(), burst.len() + reply.len(), "mtu={mtu} write_turn={write_turn}: the lost burst was not repaired");
+        assert!(got == [burst, reply].concat());
+    }
 }
