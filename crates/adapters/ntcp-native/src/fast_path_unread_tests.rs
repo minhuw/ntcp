@@ -405,3 +405,480 @@ fn a_window_update_is_not_lost_when_the_connection_leaves() {
         assert!(got == data, "{exit}: {} of {}", got.len(), data.len());
     }
 }
+
+/// Octets the server's application can read: in the stack, and with the adapter.
+fn unread_in(h: &FastPathHarness) -> (usize, usize) {
+    let stream = h.server.endpoint.stream_state(h.server_core()).unwrap();
+    (stream.readable_bytes(), h.server.fast_path_unread_rx_bytes(h.s.slot()))
+}
+
+fn leave(h: &mut FastPathHarness) {
+    let core = h.server_core();
+    assert!(h.server.sync_fast_path_conn_to_cold(core) && !h.server_fast_ok());
+}
+
+fn reply(h: &mut FastPathHarness, data: &[u8]) {
+    let now = h.tick(10);
+    assert_eq!(h.server.write_turn(h.s, data, true, || now).unwrap().0, data.len());
+}
+
+fn last_reject(h: &FastPathHarness) -> Option<FastPathGraduateRejectReason> {
+    h.server.endpoint.fast_path_conn_state(h.server_core()).unwrap().last_graduate_reject
+}
+
+/// A connection on the fast path with 2,000 octets unread in the stack and 1,300 with the adapter.
+fn pair_with_data_in_both_places(timestamps: bool, port: u16) -> (FastPathHarness, Vec<u8>) {
+    let mut h = pair(false, timestamps, port);
+    let data = make_pattern(3_300, 11, 4);
+    leave(&mut h);
+    unread_request(&mut h, &data[..1_000]);
+    unread_request(&mut h, &data[1_000..2_000]);
+    reply(&mut h, b"back");
+    assert!(h.server_fast_ok(), "refused: {:?}", last_reject(&h));
+    unread_request(&mut h, &data[2_000..2_100]);
+    unread_request(&mut h, &data[2_100..]);
+    // The next drive moves the burst's last frame off the ring.
+    let now = h.tick(10);
+    h.server.drive_step(now, BUDGET);
+    assert_eq!((unread_in(&h), h.server_fast_ok()), ((2_000, 1_300), true));
+    (h, data)
+}
+
+#[test]
+fn a_write_brings_a_connection_with_unread_data_back() {
+    for (i, timestamps) in [false, true].into_iter().enumerate() {
+        let mut h = pair(false, timestamps, 7350 + i as u16);
+        let data = make_pattern(2_600, 5, 9);
+        leave(&mut h);
+        unread_request(&mut h, &data[..1_200]);
+        unread_request(&mut h, &data[1_200..2_400]);
+        let writes = h.server.fast_path_stats().tx_fast_writes;
+        reply(&mut h, b"reply");
+        assert!(h.server_fast_ok(), "2,400 unread octets keep the connection off: {:?}", last_reject(&h));
+        assert_eq!(h.server.fast_path_stats().tx_fast_writes, writes + 1);
+
+        // The next request is a fast one, and read after the older ones.
+        unread_request(&mut h, &data[2_400..]);
+        assert_eq!(unread_in(&h), (2_400, 200));
+        assert!(h.server.readiness(h.s).unwrap().readable);
+        assert!(h.read_server_str() == data && h.server_fast_ok());
+        assert!(matches!(h.server.try_read_len(h.s, &mut [0; 8]), Err(Error::WouldBlock(BlockReason::Receive))));
+        let now = h.tick(1_000);
+        h.client.drive_step(now, BUDGET);
+        assert_eq!(h.read_client_str(), b"reply");
+    }
+}
+
+#[test]
+fn a_read_brings_a_connection_with_unread_data_back() {
+    // An application that answers many requests with one write reads far more often than it writes.
+    for (i, frames) in [false, true].into_iter().enumerate() {
+        let mut h = pair(false, true, 7352 + i as u16);
+        let data = make_pattern(3_000, 5, 9);
+        leave(&mut h);
+        for part in data.chunks(1_000) {
+            unread_request(&mut h, part);
+        }
+        let mut got = Vec::new();
+        if frames {
+            let mut out = [None];
+            assert!(matches!(h.server.try_read_frames(h.s, &mut out), Ok(crate::ReadFramesOutcome::Data { .. })));
+            got.extend_from_slice(out[0].as_ref().unwrap());
+        } else {
+            let mut out = [0; 300];
+            assert_eq!(h.server.try_read_len(h.s, &mut out).unwrap(), 300);
+            got.extend_from_slice(&out);
+        }
+        assert!(h.server_fast_ok(), "the read left the connection off: {:?}", last_reject(&h));
+        got.extend(if frames { read_all_frames(&mut h.server, h.s) } else { h.read_server_str() });
+        assert!(got == data && h.server_fast_ok());
+    }
+}
+
+#[test]
+fn bytes_stay_in_order_over_exits_and_returns_with_partial_reads() {
+    let mut returns = [0u64; 2];
+    for seed in 1..=8u64 {
+        let mut h = pair(seed % 2 == 0, seed % 3 != 0, 7360 + seed as u16);
+        let slot = h.server_core_slot();
+        let limit = h.server.config.tcp.max_buffer_bytes;
+        let data = make_pattern(400_000, 13, seed as usize);
+        let (mut sent, mut got, mut replies) = (0usize, Vec::new(), 0usize);
+        let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let mut random = |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 33) as usize % n
+        };
+        for _ in 0..1_500 {
+            let unread = unread_in(&h).0 + unread_in(&h).1;
+            let was_fast = h.server_fast_ok();
+            match random(13) {
+                0..=3 => {
+                    let end = data.len().min(sent + 1 + random(1_400));
+                    let now = h.tick(10);
+                    if let Ok((n, _)) = h.client.write_turn(h.c, &data[sent..end], true, || now) {
+                        sent += n;
+                    }
+                }
+                4 if h.to_server.borrow().len() > 1 => {
+                    // Out of order, which leaves a gap for one drive at least.
+                    let first = h.to_server.borrow_mut().pop_front().unwrap();
+                    h.to_server.borrow_mut().push_back(first);
+                }
+                5..=7 => {
+                    let mut out = vec![0; 1 + random(2_000)];
+                    match h.server.try_read_len(h.s, &mut out) {
+                        Ok(n) => got.extend_from_slice(&out[..n]),
+                        Err(Error::WouldBlock(_)) => assert_eq!(unread, 0, "seed {seed}: WouldBlock with {unread} octets unread"),
+                        Err(error) => panic!("seed {seed}: {error:?}"),
+                    }
+                }
+                8 => {
+                    let mut out = [None, None];
+                    match h.server.try_read_frames(h.s, &mut out) {
+                        Ok(_) => out.iter().flatten().for_each(|f| got.extend_from_slice(f)),
+                        Err(Error::WouldBlock(_)) => assert_eq!(unread, 0, "seed {seed}: WouldBlock with {unread} octets unread"),
+                        Err(error) => panic!("seed {seed}: {error:?}"),
+                    }
+                }
+                9 | 10 => {
+                    let now = h.tick(10);
+                    if let Ok((n, _)) = h.server.write_turn(h.s, b"reply", true, || now) {
+                        replies += n;
+                    }
+                }
+                11 => match random(3) {
+                    0 => drop(h.server.sync_fast_path_conn_to_cold(h.server_core())),
+                    1 => drop(h.server.endpoint.fast_path_invalidate_slot(slot)),
+                    _ => {
+                        let charge = if random(2) == 0 { limit } else { 0 };
+                        h.server.endpoint.set_embedding_charge(charge);
+                    }
+                },
+                _ => h.step(200),
+            }
+            if !was_fast && h.server_fast_ok() {
+                returns[usize::from(unread_in(&h).0 != 0)] += 1;
+            }
+            assert!(got == data[..got.len()], "seed {seed}: wrong bytes before {}", got.len());
+        }
+        h.server.endpoint.set_embedding_charge(0);
+        let mut back = 0;
+        for _ in 0..400 {
+            if sent < data.len() && let Ok(w) = h.client.try_write(h.c, &data[sent..], WriteOptions::default()) {
+                sent += w.accepted;
+            }
+            h.step(5_000);
+            got.extend(h.read_server_str());
+            back += h.read_client_str().len();
+        }
+        assert_eq!((got.len(), back), (data.len(), replies), "seed {seed}");
+        assert!(got == data);
+        assert_eq!(h.server.stack_counters().drops[ntcp::DropReason::FastPathRxRewind], 0, "seed {seed}");
+    }
+    assert!(returns[1] >= 50, "returns without and with unread data in the stack: {returns:?}");
+}
+
+/// (Right window edge, window in octets) of each frame the server sent and the client has not taken.
+fn edges_sent_by_server(h: &FastPathHarness) -> Vec<(u32, u32)> {
+    sent_by_server(h).iter().zip(windows_sent_by_server(h)).map(|(&(ack, _), w)| (ack.wrapping_add(w), w)).collect()
+}
+
+#[test]
+fn the_window_and_the_charge_count_unread_data_in_both_places() {
+    let mut h = FastPathHarness::graduated(
+        |_| {},
+        |cfg| {
+            cfg.tcp.connection.receive_capacity = 65_536;
+            cfg.tcp.connection.receive_capacity_max = 0;
+        },
+        false,
+        7370,
+    );
+    let data = make_pattern(30_000, 3, 8);
+    let (base, mut edge) = (h.server.endpoint.buffer_bytes(), None::<u32>);
+    let mut check = |h: &FastPathHarness, unread: usize| {
+        for (e, w) in edges_sent_by_server(h) {
+            assert!(edge.is_none_or(|old| e.wrapping_sub(old) < 1 << 31), "the right edge moved back with {unread} unread");
+            assert!(w as usize <= 65_536 - unread, "{w} offered with {unread} unread");
+            edge = Some(e);
+        }
+    };
+    leave(&mut h);
+    let send = |h: &mut FastPathHarness, data: &[u8]| {
+        for part in data.chunks(1_000) {
+            unread_request(h, part);
+            // The ACKs, for the client's congestion window.
+            let now = h.now;
+            h.client.drive_step(now, BUDGET);
+        }
+    };
+    send(&mut h, &data[..20_000]);
+    for sent in [20_000, 25_000, 30_000] {
+        reply(&mut h, b"reply");
+        assert!(h.server_fast_ok(), "refused: {:?}", last_reject(&h));
+        assert_eq!(unread_in(&h), (20_000, sent - 20_000));
+        check(&h, sent);
+        assert!(h.server.endpoint.buffer_bytes() >= base + 20_000);
+        let now = h.tick(100);
+        h.client.drive_step(now, BUDGET);
+        if sent < data.len() {
+            send(&mut h, &data[sent..sent + 5_000]);
+        }
+    }
+    assert!(h.read_server_str() == data && h.server_fast_ok());
+    // Only the queue's own storage stays, and a second time adds nothing.
+    let read = h.server.endpoint.buffer_bytes();
+    assert!(read < base + 10_000, "{read} of {base} are still charged");
+    let now = h.tick(100_000);
+    h.client.drive_step(now, BUDGET);
+    h.server.drive_step(now, BUDGET);
+    leave(&mut h);
+    send(&mut h, &data[..20_000]);
+    reply(&mut h, b"reply");
+    assert!(h.server_fast_ok() && unread_in(&h) == (20_000, 0));
+    assert!(h.read_server_str() == data[..20_000]);
+    assert_eq!(h.server.endpoint.buffer_bytes(), read);
+    reply(&mut h, b"reply");
+    assert_eq!(edges_sent_by_server(&h).last().unwrap().1, 65_536);
+}
+
+#[test]
+fn an_exit_with_data_in_both_places_loses_nothing() {
+    for (i, exit) in ["adapter", "stack", "pressure", "pressure with a flight"].into_iter().enumerate() {
+        let (mut h, data) = pair_with_data_in_both_places(true, 7371 + i as u16);
+        let slot = h.server_core_slot();
+        let exits0 = exits(&h);
+        let now = h.now;
+        h.client.drive_step(now, BUDGET);
+        h.server.drive_step(now, BUDGET);
+        if exit == "pressure with a flight" {
+            reply(&mut h, b"in flight");
+        }
+        assert!(h.server_fast_ok() && unread_in(&h) == (2_000, 1_300));
+        let limit = h.server.config.tcp.max_buffer_bytes;
+        match exit {
+            "adapter" => leave(&mut h),
+            "stack" => assert!(h.server.endpoint.fast_path_invalidate_slot(slot).is_none()),
+            _ => h.server.endpoint.set_embedding_charge(limit),
+        }
+        assert_eq!(h.server.transport_info(h.s).unwrap().receive_used, data.len(), "{exit}");
+        let mut got = vec![0; 700];
+        assert_eq!(h.server.try_read_len(h.s, &mut got).unwrap(), 700, "{exit}");
+        for _ in 0..3 {
+            let now = h.tick(1_000);
+            h.server.drive_step(now, BUDGET);
+        }
+        got.extend(h.read_server_str());
+        assert!(got == data, "{exit}: {} of {}", got.len(), data.len());
+        h.server.endpoint.set_embedding_charge(0);
+        for _ in 0..20 {
+            h.step(20_000);
+        }
+        assert!(exits(&h) > exits0, "{exit}");
+        // Healthy, and on the fast path again after the next exchange.
+        h.client.write_turn(h.c, b"next", true, || h.now).unwrap();
+        h.step(1_000);
+        assert_eq!(h.read_server_str(), b"next", "{exit}");
+        reply(&mut h, b"done");
+        assert!(h.server_fast_ok(), "{exit}: {:?}", last_reject(&h));
+        assert_eq!(h.server.stack_counters().drops[ntcp::DropReason::FastPathRxRewind], 0);
+    }
+}
+
+#[test]
+fn close_abort_and_shutdown_with_data_in_both_places() {
+    for (i, call) in ["close", "abort", "shutdown"].into_iter().enumerate() {
+        let (mut h, data) = pair_with_data_in_both_places(true, 7375 + i as u16);
+        let now = h.now;
+        h.client.drive_step(now, BUDGET);
+        h.to_client.borrow_mut().clear();
+        match call {
+            "close" => h.server.close(h.s).unwrap(),
+            "abort" => h.server.abort(h.s).unwrap(),
+            _ => h.server.shutdown_write(h.s).unwrap(),
+        }
+        for _ in 0..2 {
+            let now = h.tick(10);
+            h.server.drive_step(now, BUDGET);
+        }
+        let flags = flags_sent_by_server(&h).iter().fold(0, |all, &(_, f)| all | f & (FIN | RST));
+        assert_eq!(flags, if call == "shutdown" { FIN } else { RST }, "{call}");
+        assert_eq!(h.server.stack_counters().drops[ntcp::DropReason::FastPathRxRewind], 0, "{call}");
+        if call == "shutdown" {
+            assert!(h.read_server_str() == data, "the read side stays open");
+        }
+    }
+}
+
+#[test]
+fn fin_and_reset_from_the_peer_with_data_in_both_places() {
+    for (i, reset) in [false, true].into_iter().enumerate() {
+        let (mut h, data) = pair_with_data_in_both_places(true, 7378 + i as u16);
+        if reset { h.client.abort(h.c).unwrap() } else { h.client.shutdown_write(h.c).unwrap() }
+        for _ in 0..3 {
+            h.step(100);
+        }
+        assert_eq!(h.server.stack_counters().drops[ntcp::DropReason::FastPathRxRewind], 0);
+        if reset {
+            assert!(h.server.endpoint.fast_path_slot_is_closed(h.server_core_slot()));
+            continue;
+        }
+        let (mut got, mut buf) = (Vec::new(), [0; 700]);
+        loop {
+            match h.server.try_read_len(h.s, &mut buf).unwrap() {
+                0 => break,
+                n => got.extend_from_slice(&buf[..n]),
+            }
+        }
+        assert!(got == data, "the end of the stream came after {} of {}", got.len(), data.len());
+    }
+}
+
+#[test]
+fn a_read_of_the_stacks_data_sends_the_window_update() {
+    let mut h = FastPathHarness::graduated(
+        |_| {},
+        |cfg| {
+            cfg.tcp.connection.receive_capacity = 16_384;
+            cfg.tcp.connection.receive_capacity_max = 0;
+        },
+        false,
+        7380,
+    );
+    let data = make_pattern(40_000, 7, 3);
+    leave(&mut h);
+    assert_eq!(h.client.try_write(h.c, &data, WriteOptions::default()).unwrap().accepted, data.len());
+    for _ in 0..40 {
+        let now = h.tick(100);
+        h.client.push_step(h.c, now);
+        h.client.drive_step(now, BUDGET);
+        h.server.drive_step(now, BUDGET);
+    }
+    // Nothing more fits. A window of less than one segment keeps the connection off, so the first
+    // read gets it back, and a later one has to open the window.
+    assert!(unread_in(&h).0 > 8_000);
+    let (mut got, mut buf, mut steps) = (Vec::new(), [0; 2_000], 0);
+    while got.len() < data.len() {
+        match h.server.try_read_len(h.s, &mut buf) {
+            Ok(n) => got.extend_from_slice(&buf[..n]),
+            Err(Error::WouldBlock(_)) => h.step(100),
+            Err(error) => panic!("{error:?}"),
+        }
+        let now = h.tick(10);
+        h.server.drive_step(now, BUDGET);
+        h.client.drive_step(now, BUDGET);
+        steps += 1;
+        assert!(steps < 400, "the peer waits for a window update after {} octets", got.len());
+    }
+    assert!(got == data && h.server_fast_ok());
+}
+
+#[test]
+fn out_of_order_data_still_keeps_a_connection_off() {
+    let mut h = pair(false, true, 7381);
+    let data = make_pattern(3_000, 5, 1);
+    leave(&mut h);
+    unread_request(&mut h, &data[..1_000]);
+    let now = h.tick(1_000);
+    h.client.write_turn(h.c, &data[1_000..2_000], true, || now).unwrap();
+    let late = h.to_server.borrow_mut().pop_front().unwrap();
+    unread_request(&mut h, &data[2_000..]);
+    reply(&mut h, b"reply");
+    assert!(!h.server_fast_ok());
+    assert_eq!(last_reject(&h), Some(FastPathGraduateRejectReason::ReceiveQueueOrSack));
+
+    // The gap fills, and the next write gets it back.
+    h.to_server.borrow_mut().push_back(late);
+    h.step(1_000);
+    h.step(1_000);
+    reply(&mut h, b"reply");
+    assert!(h.server_fast_ok(), "refused: {:?}", last_reject(&h));
+    assert!(h.read_server_str() == data);
+}
+
+#[test]
+fn a_pure_ack_brings_a_connection_with_unread_data_back() {
+    let mut h = FastPathHarness::builder().connect(false).port(7382).build_with(
+        |cfg| {
+            cfg.tcp.max_connections = 8;
+            cfg.tcp.connection.delayed_ack_us = 0;
+            cfg.tcp.connection.adaptive_ack = false;
+        },
+        |cfg| cfg.tcp.max_connections = 8,
+    );
+    // The first connection stays fast; without one an ACK triggers no try.
+    let (_, (c, s)) = { let pairs = h.connect_n(2, true); (pairs[0], pairs[1]) };
+    let core = h.server.connections[s.slot()].value.as_ref().unwrap().core;
+    let fast = |h: &FastPathHarness| h.server.endpoint.fast_path_slot_hot(core.index() as u32).unwrap().fast_ok();
+    let now = h.tick(500);
+    h.client.write_turn(c, b"unread", true, || now).unwrap();
+    h.server.write_turn(s, b"reply", true, || now).unwrap();
+    assert!(h.server.sync_fast_path_conn_to_cold(core) && !fast(&h));
+    let request = h.to_server.borrow_mut().pop_front().unwrap();
+    h.client.drive_step(now, BUDGET);
+    let ack = h.to_server.borrow_mut().pop_front().unwrap();
+    assert!(h.to_server.borrow().is_empty());
+
+    h.to_server.borrow_mut().push_back(request);
+    h.server.drive_step(now, BUDGET);
+    assert!(!fast(&h), "data must not trigger a try");
+    h.to_server.borrow_mut().push_back(ack);
+    let now = h.tick(10);
+    h.server.drive_step(now, BUDGET);
+    assert!(fast(&h), "refused: {:?}", h.server.endpoint.fast_path_conn_state(core).unwrap().last_graduate_reject);
+    assert_eq!(h.server.endpoint.fast_path_unread(core.index() as u32), 6);
+    assert_eq!(read_all_len(&mut h.server, s), b"unread");
+}
+
+/// A prune cuts the window's ceiling to two segments. What was offered before may not be taken back,
+/// and the fast path cannot offer more than its ceiling, so the connection stays off until the peer
+/// has used it up.
+#[test]
+fn after_a_prune_the_offered_window_keeps_the_connection_off_for_a_while() {
+    let mut h = FastPathHarness::builder().port(7383).server_rx_truesize(2_368).build_with(
+        |_| {},
+        |cfg| {
+            cfg.tcp.connection.receive_capacity = 65_536;
+            cfg.tcp.connection.receive_capacity_max = 80_000;
+            cfg.tcp.connection.delayed_ack_us = DELACK_US;
+        },
+    );
+    h.graduate_adaptive_ack();
+    let small = |h: &FastPathHarness| h.server.fast_path_stats().graduate_reject_count(FastPathGraduateRejectReason::WindowOrCwndSmall);
+    let prunes = |h: &FastPathHarness| h.server.stack_counters().prune_called;
+    leave(&mut h);
+    let (mut data, mut sent) = (Vec::new(), 0);
+    // Small requests, whose buffers fill the receive memory long before the window.
+    while prunes(&h) == 0 {
+        let part = make_pattern(64, 3, sent);
+        data.extend_from_slice(&part);
+        unread_request(&mut h, &part);
+        let now = h.now;
+        h.client.drive_step(now, BUDGET);
+        sent += 1;
+        assert!(sent < 1_000, "no prune");
+    }
+    let refused = small(&h);
+    let mut got = vec![0; data.len() / 2];
+    assert_eq!(h.server.try_read_len(h.s, &mut got).unwrap(), got.len());
+    reply(&mut h, b"reply");
+    assert!(!h.server_fast_ok());
+    assert_eq!((last_reject(&h), small(&h)), (Some(FastPathGraduateRejectReason::WindowOrCwndSmall), refused + 1));
+
+    // An application that keeps up does not shorten it: only octets from the peer do.
+    let mut octets = 0;
+    while !h.server_fast_ok() {
+        assert_eq!(last_reject(&h), Some(FastPathGraduateRejectReason::WindowOrCwndSmall));
+        h.read_server_str();
+        unread_request(&mut h, &make_pattern(64, 3, sent));
+        reply(&mut h, b"reply");
+        let now = h.now;
+        h.client.drive_step(now, BUDGET);
+        octets += 64;
+        assert!(octets < 100_000, "never back");
+    }
+    assert!(octets > 20_000, "back after {octets} octets");
+}

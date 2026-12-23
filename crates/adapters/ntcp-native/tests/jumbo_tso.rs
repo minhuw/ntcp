@@ -1425,14 +1425,18 @@ fn mtu_9000_tso_allow_chunks_live_cold_to_fast_regraduation() {
         "server must still be cold while recovery ACK is unconsumed"
     );
 
-    // Replace pure ACK with a client 64 B request so server exits recovery while
-    // leaving 64 B unread in cold `RxQueue` (blocking graduation until `try_read_len`).
+    // Replace pure ACK with the second half of a client 64 B request so server exits
+    // recovery while the gap before it blocks graduation until the first half arrives.
     pair.to_server.borrow_mut().clear();
     let req = make_pattern(64, 450);
-    pair.client
-        .write_whole(pair.c, &req, WriteOptions::default());
     pair.now += 500;
-    pair.client.push_step(pair.c, pair.now);
+    for half in req.chunks(32) {
+        pair.client
+            .write_whole(pair.c, half, WriteOptions::default());
+        pair.client.push_step(pair.c, pair.now);
+    }
+    let first_half = pair.to_server.borrow_mut().pop_front().unwrap();
+    assert_eq!(pair.to_server.borrow().len(), 1);
     pair.server.drive_step(pair.now, BUDGET);
     assert_eq!(pair.server.transport_info(pair.s).unwrap().unacked, 0);
     assert!(
@@ -1442,10 +1446,10 @@ fn mtu_9000_tso_allow_chunks_live_cold_to_fast_regraduation() {
     );
     assert!(
         !pair.server.connection_fast_path_state(pair.s).unwrap().fast_ok,
-        "unread 64 B cold RxQueue must keep server cold until read"
+        "out-of-order data must keep server cold"
     );
 
-    // Step 2: While cold (unread `req`), send a full 131,096 B NVMe/TCP PDU on the
+    // Step 2: While cold (half of `req` missing), send a full 131,096 B NVMe/TCP PDU on the
     // cold path and hold its 15 cut frames on `to_client` so ALL 131,096 B remain
     // live and unacked in cold RACK as 9K GSO flights (`> 1460 B`).
     let pdu_live_regrad = make_pattern(NVME_TCP_PDU_LEN, 500);
@@ -1473,13 +1477,15 @@ fn mtu_9000_tso_allow_chunks_live_cold_to_fast_regraduation() {
     );
     assert!(
         !pair.server.connection_fast_path_state(pair.s).unwrap().fast_ok,
-        "server must still be cold before draining unread RxQueue"
+        "server must still be cold before the gap fills"
     );
 
-    // Step 3: Drain the 64 B request via `try_read_len` while ALL 131,096 B remain
+    // Step 3: Fill the gap and drain the 64 B request via `try_read_len` while ALL 131,096 B remain
     // unacked in cold RACK -> `try_graduate_with_cold_flights` (`allow_chunks == true`)
     // MUST immediately extract the live 9K GSO flights into `ChunkRetxTable` and
     // graduate onto `FAST_PATH_OK` WITHOUT draining to idle!
+    pair.to_server.borrow_mut().push_back(first_half);
+    pair.server.drive_step(pair.now, BUDGET);
     let mut req_out = [0u8; 64];
     let n = pair.server.try_read_len(pair.s, &mut req_out).unwrap();
     assert_eq!(n, 64);

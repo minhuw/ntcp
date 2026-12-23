@@ -1981,16 +1981,35 @@ impl Endpoint {
         max_payload_per_flight: u16,
         max_payload_bytes: u32,
     ) -> bool {
+        self.fast_path_check_graduation(id, max_flights, max_payload_per_flight, max_payload_bytes).is_ok()
+    }
+
+    /// Whether `id` may go onto the fast path, together with its live flights and its unread data,
+    /// and if not, why. Changes nothing.
+    #[inline]
+    pub fn fast_path_check_graduation(
+        &self,
+        id: ConnectionId,
+        max_flights: u16,
+        max_payload_per_flight: u16,
+        max_payload_bytes: u32,
+    ) -> Result<(), FastPathGraduateRejectReason> {
+        self.fast_path_check_slot(id)?.fast_path_check_with_flights(self.now, max_flights, max_payload_per_flight, max_payload_bytes)
+    }
+
+    /// What `fast_path_check_graduate_slot` asks of the slot of `id`, without a change.
+    fn fast_path_check_slot(&self, id: ConnectionId) -> Result<&crate::connection::Connection, FastPathGraduateRejectReason> {
+        use FastPathGraduateRejectReason as R;
         let idx = id.index();
-        let Some(slot) = self.slots.get(idx).and_then(Option::as_ref) else { return false };
-        if slot.generation != id.generation() || !slot.mapped || slot.released || slot.listener.is_some()
-            || !slot.ipv4_options.is_empty() || slot.memory_retry.is_some() || self.memory_pressure()
-            || self.hot_fast_path[idx].fast_ok() || self.hot_fast_path[idx].has_flight()
-            || self.fast_path_cold_meta[idx].sync_pending || self.slot_output_reserved(idx)
-        {
-            return false;
-        }
-        slot.connection.fast_path_eligible_with_flights_quick(self.now, max_flights, max_payload_per_flight, max_payload_bytes)
+        if self.memory_pressure() { return Err(R::MemoryPressureOrResource); }
+        let Some(slot) = self.slots.get(idx).and_then(Option::as_ref) else { return Err(R::InactiveSlot) };
+        if slot.generation != id.generation() || !slot.mapped || slot.released || slot.listener.is_some() { return Err(R::InactiveSlot); }
+        if !slot.ipv4_options.is_empty() { return Err(R::NotPlainIpv4); }
+        if slot.memory_retry.is_some() { return Err(R::MemoryPressureOrResource); }
+        let hot = &self.hot_fast_path[idx];
+        if hot.fast_ok() || hot.has_flight() || self.fast_path_cold_meta[idx].sync_pending { return Err(R::PendingFastState); }
+        if self.slot_output_reserved(idx) { return Err(R::OutputReserved); }
+        Ok(&slot.connection)
     }
 
     fn fast_path_check_graduate_slot(&mut self, idx: usize, expected_gen: Option<u64>, record_reject: bool) -> bool {
@@ -2210,21 +2229,18 @@ impl Endpoint {
         max_payload_bytes: u32,
         allow_live_flights: bool,
     ) -> FastPathGraduateRejectReason {
-        let idx = id.index();
-        if self.memory_pressure() { return FastPathGraduateRejectReason::MemoryPressureOrResource; }
-        let Some(slot) = self.slots.get(idx).and_then(Option::as_ref) else { return FastPathGraduateRejectReason::InactiveSlot; };
-        if slot.generation != id.generation() || !slot.mapped || slot.released || slot.listener.is_some() {
-            return FastPathGraduateRejectReason::InactiveSlot;
+        match self.fast_path_check_slot(id) {
+            Ok(connection) => connection
+                .fast_path_diagnose_graduate_reject(self.now, max_flights, max_payload_per_flight, max_payload_bytes, allow_live_flights, true)
+                .unwrap_or(FastPathGraduateRejectReason::SendOrFlightIneligible),
+            Err(reason) => reason,
         }
-        if !slot.ipv4_options.is_empty() { return FastPathGraduateRejectReason::NotPlainIpv4; }
-        if slot.memory_retry.is_some() { return FastPathGraduateRejectReason::MemoryPressureOrResource; }
-        if self.hot_fast_path[idx].has_flight() || self.fast_path_cold_meta[idx].sync_pending {
-            return FastPathGraduateRejectReason::PendingFastState;
-        }
-        if self.slot_output_reserved(idx) { return FastPathGraduateRejectReason::OutputReserved; }
-        slot.connection
-            .fast_path_diagnose_graduate_reject(self.now, max_flights, max_payload_per_flight, max_payload_bytes, allow_live_flights, true)
-            .unwrap_or(FastPathGraduateRejectReason::SendOrFlightIneligible)
+    }
+
+    /// The reason last recorded for `id`.
+    #[inline]
+    pub fn fast_path_last_graduate_reject(&self, id: ConnectionId) -> Option<FastPathGraduateRejectReason> {
+        self.fast_path_cold_meta.get(id.index())?.last_graduate_reject
     }
 
     #[inline]
@@ -2701,6 +2717,12 @@ impl Endpoint {
         let idx = slot as usize;
         if !self.hot_fast_path.get(idx).is_some_and(HotFastPathConn::fast_ok) && !self.fast_path_slot_sync_pending(slot) { return 0; }
         self.slots[idx].as_ref().map_or(0, |s| s.connection.fast_path_unread())
+    }
+
+    /// The truesize and the number of the frames that hold [`Self::fast_path_unread`], for the window.
+    pub fn fast_path_unread_frames(&self, slot: u32) -> (u32, u16) {
+        if self.fast_path_unread(slot) == 0 { return (0, 0); }
+        self.slots[slot as usize].as_ref().unwrap().connection.fast_path_unread_frames()
     }
 
     /// Reads from [`Self::fast_path_unread`]; the connection stays where it is.
@@ -3479,7 +3501,9 @@ impl Endpoint {
     pub(crate) fn fast_path_try_arm_slot_if_armed(&mut self, index: usize, from_read: bool) {
         if self.fast_path_cold_meta[index].neigh_id.is_some()
             && !self.hot_fast_path[index].fast_ok()
-            && self.slots.get(index).and_then(Option::as_ref).is_some_and(|s| s.connection.fast_path_zero_flight_idle())
+            // With unread data only the adapter may, which has to know of it.
+            && self.slots.get(index).and_then(Option::as_ref)
+                .is_some_and(|s| s.connection.fast_path_zero_flight_idle() && s.connection.fast_path_unread() == 0)
         {
             self.fast_path_try_arm_slot_inner(index, from_read, true);
         }
@@ -4009,23 +4033,17 @@ mod tests {
             if self.ts { self.c_ts = h.ts_recent.wrapping_add(1); }
         }
 
-        /// Leaves `unread` in the stack's receive queue and puts the connection back on the fast path
-        /// over it.
+        /// Leaves `unread` in the stack's receive queue and returns to the fast path over it.
         fn arm_over_unread(&mut self, unread: &[u8]) {
             let idx = self.sid.index();
             assert!(self.srv.fast_path_sync_to_cold_slot(idx).is_some());
-            self.srv.fast_path_drop_slot_egress(idx);
             let ts = self.ts_opt();
             self.srv.input(self.t, c2s_ip(), &build_cli_seg(self.c_seq, self.c_ack, ACK | PSH, self.peer_wnd, ts, unread)).unwrap();
             let _ = drain_tx(&mut self.srv, self.t);
+            assert!(!self.hot().fast_ok(), "the stack itself must not return with unread data");
+            assert_eq!(self.srv.fast_path_graduate_with_cold_flights(self.sid, 1, 1480, 1460, &mut [], &mut []), Some(0));
             self.c_seq = self.c_seq.wrapping_add(unread.len() as u32);
-            self.srv.fast_path_set_meta_egress(idx, 1, 1480);
-            let hot = &mut self.srv.hot_fast_path[idx];
-            (hot.rcv_nxt, hot.neigh_id) = (self.c_seq, 1);
-            if let Some((v, _)) = ts { hot.ts_recent = v; }
-            hot.hot_flags |= FAST_PATH_OK;
-            self.srv.fast_path_cold_meta[idx].enter_rcv_nxt = self.c_seq;
-            self.srv.record_fast_path_graduation(idx);
+            assert_eq!((self.hot().rcv_nxt, self.srv.fast_path_unread(self.slot)), (self.c_seq, unread.len()));
         }
 
         fn hot(&self) -> HotFastPathConn { *self.srv.fast_path_slot_hot(self.slot).unwrap() }

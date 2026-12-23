@@ -457,6 +457,9 @@ impl RxQueue {
     pub(crate) fn clear_dsack(&mut self) { self.dsack = None; }
     pub(crate) fn dsack_pending(&self) -> bool { self.dsack.is_some() }
     pub(crate) fn has_sack_blocks(&self) -> bool { self.dsack.is_some() || !self.runs.is_empty() }
+    /// Whether all there is came in order, with neither a FIN nor a SYN's data waiting, so that a
+    /// connection on the fast path may leave it here.
+    pub(crate) fn in_order_only(&self) -> bool { self.can_append() && self.deferred_syn.is_none() }
     pub(crate) fn can_append(&self) -> bool { debug_assert!(!self.eof || self.fin_sequence.is_some()); self.runs.is_empty() && self.fin_sequence.is_none() }
 
     //= https://www.rfc-editor.org/rfc/rfc2018#section-4

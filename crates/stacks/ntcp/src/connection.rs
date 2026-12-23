@@ -21822,8 +21822,14 @@ impl Connection {
         {
             return Err(R::RecoveryOrEcn);
         }
-        if !self.receive.can_reset_start()
-            || self.receive.has_held_frames()
+        // Unread data may stay only where the adapter hears of it, for its reads. That is also where
+        // it takes the live flights along.
+        let queue_ok = if allow_live_flights {
+            self.receive.in_order_only() && self.receive_queue_within_limit()
+        } else {
+            self.receive.can_reset_start() && !self.receive.has_held_frames()
+        };
+        if !queue_ok
             || self.receive.has_sack_blocks()
             || self.receive.dsack_pending()
             || self.receive.has_pending_report()
@@ -21989,7 +21995,7 @@ impl Connection {
 
     #[inline]
     pub(crate) fn fast_path_eligible_quick(&self, max_payload_per_flight: u16) -> bool {
-        if !self.fast_path_zero_flight_idle() || !self.rack.valid() {
+        if !self.fast_path_zero_flight_idle() || self.receive.has_held_frames() || !self.rack.valid() {
             return false;
         }
         let Ok((_, eff_mss)) = self.fast_path_check_core(false, true, max_payload_per_flight, None)
@@ -22006,13 +22012,13 @@ impl Connection {
     }
 
     #[inline]
-    pub(crate) fn fast_path_eligible_with_flights_quick(
+    pub(crate) fn fast_path_check_with_flights(
         &self,
         now: Instant,
         max_flights: u16,
         max_payload_per_flight: u16,
         max_payload_bytes: u32,
-    ) -> bool {
+    ) -> Result<(), crate::FastPathGraduateRejectReason> {
         self.fast_path_check_full(
             now,
             max_payload_per_flight,
@@ -22021,7 +22027,7 @@ impl Connection {
             None,
             Some((max_flights, max_payload_bytes)),
         )
-        .is_ok()
+        .map(|_| ())
     }
 
     #[cold]
@@ -23216,6 +23222,13 @@ impl Connection {
     }
 
     pub(crate) fn fast_path_unread(&self) -> usize { self.receive.readable() }
+
+    /// The truesize and the number of the frames that hold it; together their receive memory.
+    pub(crate) fn fast_path_unread_frames(&self) -> (u32, u16) {
+        let frames = self.receive.inorder_len().min(usize::from(u16::MAX));
+        let truesize = self.receive.rmem() - frames * RX_ENTRY_TRUESIZE;
+        (truesize.min(u32::MAX as usize) as u32, frames as u16)
+    }
 
     pub(crate) fn read_closed(&self) -> bool { self.read_closed }
 

@@ -1990,15 +1990,24 @@ impl FastPathState {
         }
     }
 
-    /// What `conn_slot` holds unread, for the window of the segment about to leave.
+    /// What `conn_slot` holds unread, here and in the stack, for the window of the segment about to
+    /// leave.
     #[cold]
     #[inline(never)]
-    pub(crate) fn unread_rx_accounting_slow(&mut self, conn_slot: usize, generation: u64) -> (u32, u16) {
-        let mut truesize = 0u32;
-        let mut segs = 0u16;
+    pub(crate) fn unread_rx_accounting_slow(
+        &mut self,
+        endpoint: &ntcp::Endpoint,
+        conn_slot: usize,
+        generation: u64,
+    ) -> (u32, u16) {
+        let (mut truesize, mut segs) = if self.pending_fast_rx[conn_slot].long_read {
+            endpoint.fast_path_unread_frames(self.native_to_core[conn_slot].core_slot)
+        } else {
+            (0, 0)
+        };
         if self.pending_fast_rx_count != 0 && self.conn_has_pending_rx(conn_slot) {
-            truesize = self.conn_pending_rx_truesize(conn_slot);
-            segs = self.conn_pending_rx_segs(conn_slot).min(usize::from(u16::MAX)) as u16;
+            truesize = truesize.saturating_add(self.conn_pending_rx_truesize(conn_slot));
+            segs = segs.saturating_add(self.conn_pending_rx_segs(conn_slot).min(usize::from(u16::MAX)) as u16);
         }
         if self.active_fast_rx_live != 0 {
             let slot = self.fast_rx_slots[conn_slot];
@@ -2599,7 +2608,7 @@ impl<P: PacketIo> Network<P> {
         {
             return (0, 0);
         }
-        fast_path.unread_rx_accounting_slow(conn_slot, generation)
+        fast_path.unread_rx_accounting_slow(&self.endpoint, conn_slot, generation)
     }
 
     /// Internal: whether an RX burst from `receive_rx_burst` still has borrowed
@@ -3900,8 +3909,8 @@ impl<P: PacketIo> Network<P> {
         core: ntcp::ConnectionId,
         unread: bool,
     ) {
+        let idx = core.index();
         if !unread {
-            let idx = core.index();
             self.clear_conn_reject_logged(idx);
             if self
                 .fast_path
@@ -3912,8 +3921,8 @@ impl<P: PacketIo> Network<P> {
             {
                 self.clear_conn_high_bdp(idx, true);
             }
-            self.maybe_graduate_fast_path(core);
         }
+        self.maybe_graduate_fast_path(core);
     }
 
     #[inline(always)]
@@ -3925,33 +3934,23 @@ impl<P: PacketIo> Network<P> {
             .is_some_and(|c| !c.close_requested && !c.abort_requested && !c.released)
     }
 
+    /// Counts a refused return: once per episode off the fast path, and again when the reason
+    /// changes, so that one reason does not hide the next.
     #[cold]
     #[inline(never)]
-    fn record_graduate_reject_once(
+    fn record_graduate_reject(
         &mut self,
         core: ntcp::ConnectionId,
         idx: usize,
-        max_flights: u16,
-        max_flight_payload: u16,
-        max_payload_bytes: u32,
-        with_flights: bool,
+        reason: FastPathGraduateRejectReason,
     ) {
-        if (self.fast_path.as_ref().unwrap().conn_fast_path_flags[idx]
-            & FAST_PATH_CONN_REJECT_LOGGED)
-            != 0
-        {
+        let flags = &mut self.fast_path.as_deref_mut().unwrap().conn_fast_path_flags[idx];
+        let logged = (*flags & FAST_PATH_CONN_REJECT_LOGGED) != 0;
+        if logged && self.endpoint.fast_path_last_graduate_reject(core) == Some(reason) {
             return;
         }
-        let reason = self.endpoint.fast_path_diagnose_graduate_reject(
-            core,
-            max_flights,
-            max_flight_payload,
-            max_payload_bytes,
-            with_flights,
-        );
+        *flags |= FAST_PATH_CONN_REJECT_LOGGED;
         self.endpoint.fast_path_record_graduate_reject(core, reason);
-        self.fast_path.as_deref_mut().unwrap().conn_fast_path_flags[idx] |=
-            FAST_PATH_CONN_REJECT_LOGGED;
         if reason == FastPathGraduateRejectReason::WindowExceedsFastCap {
             self.mark_conn_high_bdp(idx);
         }
@@ -4057,7 +4056,8 @@ impl<P: PacketIo> Network<P> {
                     self.maybe_install_fast_path_flow_mark(core, core_slot);
                 } else {
                     self.disarm_unused_egress_if_inactive(core, idx);
-                    self.record_graduate_reject_once(core, idx, 0, max_flight_payload, 0, false);
+                    let reason = self.endpoint.fast_path_diagnose_graduate_reject(core, 0, max_flight_payload, 0, false);
+                    self.record_graduate_reject(core, idx, reason);
                 }
             }
             return;
@@ -4076,23 +4076,12 @@ impl<P: PacketIo> Network<P> {
             FAST_PATH_GRADUATE_MAX_FLIGHTS as u16
         };
         let max_payload_bytes = u32::from(max_flights).saturating_mul(u32::from(max_flight_payload));
-        if self.endpoint.fast_path_candidate_with_flights_bounded_quick(
-            core,
-            max_flights,
-            max_flight_payload,
-            max_payload_bytes,
-        ) {
-            self.clear_conn_reject_logged(idx);
-            self.try_graduate_with_cold_flights(core);
-        } else {
-            self.record_graduate_reject_once(
-                core,
-                idx,
-                max_flights,
-                max_flight_payload,
-                max_payload_bytes,
-                true,
-            );
+        match self.endpoint.fast_path_check_graduation(core, max_flights, max_flight_payload, max_payload_bytes) {
+            Ok(()) => {
+                self.clear_conn_reject_logged(idx);
+                self.try_graduate_with_cold_flights(core);
+            }
+            Err(reason) => self.record_graduate_reject(core, idx, reason),
         }
     }
 
@@ -4429,6 +4418,12 @@ impl<P: PacketIo> Network<P> {
         if graduated {
             self.set_fast_path_active(true);
             self.maybe_install_fast_path_flow_mark(core, core_slot);
+            if self.endpoint.fast_path_unread(core_slot) != 0 {
+                let fast_path = self.fast_path.as_deref_mut().unwrap();
+                let conn_slot = fast_path.core_to_native[idx].conn_slot as usize;
+                debug_assert!(!fast_path.conn_has_pending_rx(conn_slot), "unread data older than the stack's");
+                fast_path.mark_long_read(conn_slot);
+            }
         } else {
             self.disarm_unused_egress_if_inactive(core, idx);
         }
@@ -5643,9 +5638,9 @@ impl<P: PacketIo> Network<P> {
         if packet.l4_checksum == RxChecksum::Unknown && slot.l4_good {
             packet.l4_checksum = RxChecksum::Good;
         }
-        // Only a non-LRO pure ACK can return a connection to an idle clean
-        // state (`snd_una == snd_nxt`, empty `RxQueue`); data-bearing bulk RX
-        // and LRO packets must never trigger `maybe_graduate_fast_path`.
+        // Only a non-LRO pure ACK tries to return the connection, as it may have
+        // ended what kept it off; data-bearing bulk RX and LRO packets must never
+        // trigger `maybe_graduate_fast_path`.
         let is_pure_ack = packet.tcp_segment_size.is_none() && promoted_tcp_is_pure_ack(&promoted);
         let mut arrival = Some(promoted);
         self.deliver_promoted_frame(now, &packet, &mut arrival, slot.rss_hash)?;
@@ -6449,7 +6444,7 @@ impl<P: PacketIo> Network<P> {
                 (0, 0)
             } else {
                 core::hint::cold_path();
-                fp.unread_rx_accounting_slow(conn_slot, generation)
+                fp.unread_rx_accounting_slow(&self.endpoint, conn_slot, generation)
             };
             let now_us = fp.cached_now_us(now, timebase);
             let ts_tick = fp.cached_ts_tick(now, timebase, granularity);
@@ -10619,7 +10614,7 @@ mod tests {
             let mut p1 = [0u8; 30];
             assert_eq!(h.server.try_read_len(h.s, &mut p1).unwrap(), 30);
             assert_eq!((&p1[..], h.server.transport_info(h.s).unwrap().receive_used), (&req[..30], 70));
-            h.server.set_nodelay(h.s, true).unwrap();
+            assert!(h.server.sync_fast_path_conn_to_cold(h.server_core()));
             assert!(!h.server_fast_ok() && h.server.fast_path.as_ref().unwrap().pending_fast_rx_count == 0);
             assert_eq!(h.read_server_str(), req[30..]);
             assert!(!h.server.readiness(h.s).unwrap().readable);
@@ -12048,6 +12043,9 @@ mod tests {
             assert_eq!(cli_rx.len(), 8 * 64);
             h.to_server.borrow_mut().clear();
 
+            // Unread data alone would not keep it off while it writes the flights.
+            let idx = h.server_core().index();
+            h.server.mark_conn_high_bdp(idx);
             let now = h.tick(200);
             h.client.write_turn(h.c, &make_64(b'Q', req_id), true, || now).unwrap();
             h.server.drive_step(now, BUDGET);
@@ -12063,7 +12061,8 @@ mod tests {
                 held.extend(h.to_client.borrow_mut().drain(..));
             }
             assert!(h.server.transport_info(h.s).unwrap().unacked == 16 && !h.server_fast_ok());
-            // Emptying cold RxQueue immediately re-graduates with 16 live flights!
+            h.server.clear_conn_high_bdp(idx, true);
+            // The read re-graduates it with 16 live flights.
             assert_eq!(h.read_server_str().len(), 64);
             assert!(h.server_fast_ok() && h.server.fast_path.as_ref().unwrap().retx_ring.live_count() == 16);
 

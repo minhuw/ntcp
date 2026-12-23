@@ -13966,7 +13966,7 @@ fn urgent_boundary_fast_path_frames_timestamps_and_waiting_edge_cases() {
         assert!(b.has_rcv_up);
         assert!(!b.slow_path, "in-order ACK cleared slow_path while rcv_up is still ahead");
         assert_eq!(b.urgent_remaining(), 5);
-        assert!(!b.fast_path_eligible_with_flights_quick(70, 4, 1000, 4096));
+        assert!(b.fast_path_check_with_flights(70, 4, 1000, 4096).is_err());
         assert_eq!(
             b.fast_path_diagnose_graduate_reject(70, 4, 1000, 4096, true, false),
             Some(FastPathGraduateRejectReason::SocketOrFeatureIneligible)
