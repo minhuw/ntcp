@@ -1169,3 +1169,146 @@ fn flight_without_its_record_ends_the_connection() {
         assert!(matches!(h.client.try_read(h.c, &mut [0; 16]), Err(Error::ConnectionClosed(Some(CloseReason::Reset)))));
     }
 }
+
+/// The IPv4 frame `frame` in two fragments, the first with `first` octets of IP payload.
+fn two_fragments(frame: &[u8], first: usize) -> [Vec<u8>; 2] {
+    let (header, payload) = (&frame[..34], &frame[34..]);
+    [(0, &payload[..first], 0x2000u16), (first, &payload[first..], 0)].map(|(at, part, more)| {
+        let mut f = [header, part].concat();
+        f[16..18].copy_from_slice(&(20 + part.len() as u16).to_be_bytes());
+        f[18..20].copy_from_slice(&77u16.to_be_bytes());
+        f[20..22].copy_from_slice(&(more | (at / 8) as u16).to_be_bytes());
+        f[24..26].fill(0);
+        let sum = ones_complement_checksum(&f[14..34]);
+        f[24..26].copy_from_slice(&sum.to_be_bytes());
+        f
+    })
+}
+
+/// A request waits unread in the adapter while newer input reaches the stack another way. The
+/// stack must get the unread request first. With the newer input in its queue it refuses the
+/// request, and until the application reads, every write is refused and every segment dropped.
+///
+/// The way here is a segment in two IP fragments. The second one, which completes it, doesn't
+/// carry the ports by which the driver finds the connection.
+#[test]
+fn a_reassembled_datagram_does_not_overtake_unread_fast_path_data() {
+    let mut h = FastPathHarness::graduated(|_| {}, |_| {}, false, 7050);
+    let (one, two) = (make_pattern(100, 3, 1), make_pattern(200, 5, 2));
+    let now = h.tick(1_000);
+    for data in [&b"w"[..], &one, &two] {
+        h.client.write_turn(h.c, data, true, || now).unwrap();
+    }
+    let frames: Vec<_> = h.to_server.borrow_mut().drain(..).collect();
+    assert_eq!(frames.len(), 3);
+    let [start, end] = two_fragments(&frames[2], 80);
+    // The first fragment takes the connection off the fast path; the read brings it back.
+    for frame in [start, frames[0].clone()] {
+        h.to_server.borrow_mut().push_back(frame);
+        h.server.drive(now, BUDGET).unwrap();
+    }
+    assert_eq!(h.read_server_str(), b"w");
+    assert!(h.server_fast_ok());
+    for frame in [frames[1].clone(), end] {
+        h.to_server.borrow_mut().push_back(frame);
+        let now = h.tick(10);
+        h.server.drive(now, BUDGET).unwrap();
+    }
+    assert_eq!(h.server.reassembly_counters().completed, 1);
+
+    let now = h.tick(10);
+    let reply = h.server.write_turn(h.s, b"reply", true, || now).map(|(accepted, _)| accepted);
+    assert!(matches!(reply, Ok(5)), "a write with room and memory is refused: {reply:?}");
+    assert_eq!(h.read_server_str(), [one, two].concat());
+}
+
+/// As above. The way here is a FIN without data, which the backend lends to the driver, after the
+/// stack has taken the connection off the fast path by itself, for want of memory.
+#[test]
+fn a_lent_fin_does_not_overtake_unread_fast_path_data() {
+    let mut h = FastPathHarness::graduated(|_| {}, |_| {}, false, 7051);
+    h.server_stats.lend_frames.set(true);
+    let now = h.tick(1_000);
+    h.client.write_turn(h.c, b"request", true, || now).unwrap();
+    h.server.drive(now, BUDGET).unwrap();
+    assert_eq!(h.server.fast_path_unread_rx_bytes(h.s.slot()), 7);
+    let base = h.server.endpoint.buffer_bytes();
+    let shared = tight_buffer_memory(base, base / 4, base / 2, base + (1 << 20));
+    h.server.endpoint.share_buffer_memory(&shared, 0).unwrap();
+    assert!(!h.server_fast_ok());
+    h.server.endpoint.leave_buffer_memory();
+
+    h.client.shutdown_write(h.c).unwrap();
+    let now = h.tick(10);
+    h.client.drive(now, BUDGET).unwrap();
+    assert_eq!(h.to_server.borrow().len(), 1);
+    h.server.drive(now, BUDGET).unwrap();
+    let now = h.tick(10);
+    let reply = h.server.write_turn(h.s, b"reply", true, || now).map(|(accepted, _)| accepted);
+    assert!(matches!(reply, Ok(5)), "a write with room and memory is refused: {reply:?}");
+    let mut buf = [0; 64];
+    assert_eq!(h.server.try_read_len(h.s, &mut buf).unwrap(), 7);
+    assert_eq!(&buf[..7], b"request");
+    assert!(matches!(h.server.try_read(h.s, &mut buf), Ok(ReadOutcome::Eof)));
+}
+
+/// The handoff of an unread request waits for memory. Newer input is dropped until then, with a
+/// reason, whichever way it comes: from a receive burst as the fast path expects it, from a burst
+/// with IP options, or completed by a fragment. The application reads all octets in order.
+#[test]
+fn newer_input_is_dropped_and_counted_while_the_handoff_of_unread_data_waits() {
+    let mut h = FastPathHarness::graduated(|_| {}, |_| {}, false, 7052);
+    let (one, two) = (make_pattern(100, 3, 1), make_pattern(200, 5, 2));
+    let now = h.tick(1_000);
+    for data in [&b"w"[..], &one, &two] {
+        h.client.write_turn(h.c, data, true, || now).unwrap();
+    }
+    let frames: Vec<_> = h.to_server.borrow_mut().drain(..).collect();
+    let plain = frames[2].clone();
+    let [start, end] = two_fragments(&plain, 80);
+    let mut options = [&plain[..34], &[1; 4], &plain[34..]].concat();
+    options[14] = 0x46;
+    options[16..18].copy_from_slice(&(plain.len() as u16 - 14 + 4).to_be_bytes());
+    options[24..26].fill(0);
+    let sum = ones_complement_checksum(&options[14..38]);
+    options[24..26].copy_from_slice(&sum.to_be_bytes());
+    let deliver = |h: &mut FastPathHarness, frame: Vec<u8>| {
+        h.to_server.borrow_mut().push_back(frame);
+        let now = h.tick(10);
+        h.server.drive(now, BUDGET).unwrap();
+    };
+    deliver(&mut h, start);
+    deliver(&mut h, frames[0].clone());
+    assert_eq!(h.read_server_str(), b"w");
+    assert!(h.server_fast_ok());
+
+    // A reply is on its way, for which the handoff needs memory, and the next request is unread.
+    let now = h.tick(10);
+    h.server.write_turn(h.s, &[7; 1_000], true, || now).unwrap();
+    h.to_client.borrow_mut().clear();
+    deliver(&mut h, frames[1].clone());
+    assert_eq!(h.server.fast_path_unread_rx_bytes(h.s.slot()), one.len());
+    let base = h.server.endpoint.buffer_bytes();
+    let shared = tight_buffer_memory(base, base + 512, base + 1_024, base + 2_048);
+    h.server.endpoint.share_buffer_memory(&shared, 0).unwrap();
+    for _ in 0..400 {
+        if h.server.is_fast_path_handoff_pending(h.server_core_slot()) { break; }
+        let now = h.tick(1_000);
+        h.server.drive(now, BUDGET).unwrap();
+    }
+    assert!(h.server.is_fast_path_handoff_pending(h.server_core_slot()));
+    for (way, frame) in [plain, options, end].into_iter().enumerate() {
+        deliver(&mut h, frame);
+        let dropped = h.server.stack_counters().drops[ntcp::DropReason::FastPathSyncPending];
+        assert_eq!(dropped, way as u64 + 1, "way {way}");
+        assert_eq!(h.server.transport_info(h.s).unwrap().receive_used, one.len(), "way {way}");
+    }
+    assert_eq!(h.server.reassembly_counters().completed, 1);
+
+    h.server.endpoint.leave_buffer_memory();
+    for _ in 0..200 {
+        h.step(10_000);
+    }
+    assert_eq!(h.client.transport_info(h.c).unwrap().unacked, 0);
+    assert_eq!(h.read_server_str(), [one, two].concat());
+}

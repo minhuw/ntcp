@@ -11,8 +11,8 @@ use crate::{
     PacketIo, WorkBudget, WriteOptions,
 };
 use ntcp_io::{
-    FastPathTxFlags, PacketLayer, RX_BURST_MAX, RxBurstSlot, RxFrame, TcpSegmentationCapabilities,
-    TcpSegmentationError, TcpSegmentationRequest, TransmitError, TransmitRequest, TxChunk,
+    BorrowedFrame, FastPathTxFlags, PacketLayer, RX_BURST_MAX, RxBurstSlot, RxChecksum, RxFrame,
+    TcpSegmentationCapabilities, TcpSegmentationError, TcpSegmentationRequest, TransmitError, TransmitRequest, TxChunk,
     TxChunkSource, TxChunkVtable, TxCompletion, TxOutcome, TxPart,
 };
 use std::{
@@ -476,6 +476,8 @@ pub(crate) struct TestIoStats {
     pub(crate) fast_path_tx_block_remaining: Cell<usize>,
     pub(crate) fast_path_tx_reject_remaining: Cell<usize>,
     pub(crate) add_ipv4_nop_options: Cell<bool>,
+    /// Lends a frame that arrives alone to the driver, as the DPDK, iavf and mlx5 backends do.
+    pub(crate) lend_frames: Cell<bool>,
     pub(crate) in_place_records: RefCell<Vec<StagedTxRecord>>,
     pub(crate) copy_records: RefCell<Vec<StagedTxRecord>>,
     pub(crate) write_invocations: Cell<usize>,
@@ -653,6 +655,22 @@ impl PacketIo for TestIo {
         };
         out[..pkt.len()].copy_from_slice(&pkt);
         Ok(Some(pkt.len()))
+    }
+    fn consume_unannotated_frame_with_rss(
+        &mut self,
+        consume: impl FnOnce(&[u8], RxChecksum, Option<u32>) -> bool,
+    ) -> BorrowedFrame {
+        if !self.stats.lend_frames.get() {
+            return BorrowedFrame::Deferred;
+        }
+        let Some(pkt) = self.incoming.borrow_mut().pop_front() else {
+            return BorrowedFrame::Empty;
+        };
+        if consume(&pkt, RxChecksum::Good, None) {
+            return BorrowedFrame::Consumed;
+        }
+        self.incoming.borrow_mut().push_front(pkt);
+        BorrowedFrame::Deferred
     }
     fn transmit(&mut self, packet: &[u8]) -> io::Result<TxOutcome> {
         if self.stats.tx_blocked.get() {
