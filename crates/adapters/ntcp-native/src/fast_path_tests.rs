@@ -1172,7 +1172,7 @@ fn flight_without_its_record_ends_the_connection() {
 }
 
 /// The IPv4 frame `frame` in two fragments, the first with `first` octets of IP payload.
-fn two_fragments(frame: &[u8], first: usize) -> [Vec<u8>; 2] {
+pub(crate) fn two_fragments(frame: &[u8], first: usize) -> [Vec<u8>; 2] {
     let (header, payload) = (&frame[..34], &frame[34..]);
     [(0, &payload[..first], 0x2000u16), (first, &payload[first..], 0)].map(|(at, part, more)| {
         let mut f = [header, part].concat();

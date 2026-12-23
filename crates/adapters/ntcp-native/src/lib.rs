@@ -16,6 +16,8 @@ mod handle_tests;
 #[cfg(test)]
 mod stateright_flows;
 #[cfg(test)]
+mod stateright_unread;
+#[cfg(test)]
 pub(crate) mod test_support;
 mod inbox;
 mod fast_path;
