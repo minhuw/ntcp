@@ -5320,8 +5320,8 @@ impl Connection {
             self.set_timestamp_bytes(tick_bytes + count as u32);
             self.last_timestamp_sent_at = Some(now);
         }
-        if !push_at_end {
-            self.collapse_push_and_track(pool, offset, count);
+        if !push_at_end && flags & PSH != 0 {
+            self.send.collapse_push_in_place(pool, offset, count);
         }
         self.commit_checked_time(now);
         self.last_output_ecn = ecn;

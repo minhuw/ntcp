@@ -357,7 +357,9 @@ impl SendBuffer {
         None
     }
 
-    fn set_flags_at(&mut self, pool: &mut TxPool, offset: usize, bits: u8) -> bool {
+    /// Marks the byte at `offset`, which splits its entry unless it is the entry's last. Without
+    /// `grow`, a split that a full ring has no room for is left out, and so is the mark.
+    fn set_flags_at(&mut self, pool: &mut TxPool, offset: usize, bits: u8, grow: bool) -> bool {
         if offset >= self.len { return false; }
         if bits == 0 { return true; }
         if matches!(self.mode, EntryMode::Copied { .. }) {
@@ -370,6 +372,7 @@ impl SendBuffer {
             self.entries[idx].flags |= bits;
             return true;
         }
+        if !grow && self.entries.len() == self.entries.capacity() { return false; }
         let (left_len, right_len) = (offset + 1 - seg_start, seg_len - (offset + 1 - seg_start));
         let (left_contig, mut right_flags) = (
             self.entries[idx].flags & FLAG_CONTIGUOUS_SHARED,
@@ -490,6 +493,17 @@ impl SendBuffer {
     }
 
     pub(crate) fn collapse_push(&mut self, pool: &mut TxPool, offset: usize, count: usize) {
+        self.collapse_push_with(pool, offset, count, true);
+    }
+
+    /// `collapse_push` that never allocates. With a full ring the range may end without its mark,
+    /// which costs a retransmission from the middle of the queue its PSH and nothing else. The end
+    /// of the queue takes no split, so the last buffered segment always keeps it.
+    pub(crate) fn collapse_push_in_place(&mut self, pool: &mut TxPool, offset: usize, count: usize) {
+        self.collapse_push_with(pool, offset, count, false);
+    }
+
+    fn collapse_push_with(&mut self, pool: &mut TxPool, offset: usize, count: usize, grow: bool) {
         if count == 0 || self.push_at_end(offset, count) { return; }
         let range_end = offset.saturating_add(count).min(self.len);
         if matches!(self.mode, EntryMode::Copied { .. }) {
@@ -512,7 +526,7 @@ impl SendBuffer {
             }
         }
         let end = offset + count - 1;
-        if self.set_flags_at(pool, end, FLAG_PUSH) {
+        if self.set_flags_at(pool, end, FLAG_PUSH, grow) {
             self.note_push(end);
         } else if cleared_last {
             self.find_last_push();
@@ -521,7 +535,7 @@ impl SendBuffer {
 
     pub(crate) fn finish_send(&mut self, pool: &mut TxPool, offset: usize, push: bool, end_of_record: bool) {
         let bits = u8::from(push) | (u8::from(end_of_record) << 1);
-        if self.set_flags_at(pool, offset, bits) {
+        if self.set_flags_at(pool, offset, bits, true) {
             if push { self.note_push(offset); }
             if end_of_record && self.eor_end <= offset { self.eor_end = offset + 1; }
         }
