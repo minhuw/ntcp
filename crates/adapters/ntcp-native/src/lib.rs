@@ -2713,6 +2713,9 @@ impl<P: PacketIo> Network<P> {
             }
             Err(e) => return Err(e.into()),
         };
+        if accepted < payload.len() {
+            connection.write_waiting = Some(TxTimestampRequest::default());
+        }
         *payload = payload
             .slice(accepted..payload.len())
             .expect("accepted payload prefix");
