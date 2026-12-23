@@ -155,13 +155,13 @@ impl Pending {
         self.finish(arrival, &request);
         Some(request)
     }
-    pub(super) fn remove_socket(&mut self, id: u64) -> Vec<Box<Request>> {
+    pub(super) fn remove_socket(&mut self, id: u64) -> Vec<Request> {
         let arrivals: Vec<_> = self.by_socket.range((id, Side::Input, 0)..=(id, Side::Output, u64::MAX)).map(|k| k.2).collect();
         let mut removed = Vec::new();
         for arrival in arrivals {
             if let Some(request) = self.requests.remove(&arrival) {
                 self.forget(arrival, &request);
-                removed.push(request);
+                removed.push(*request);
             }
         }
         removed
