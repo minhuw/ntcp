@@ -2,7 +2,7 @@
 
 mod timestamp;
 mod vnet;
-use ntcp_io::linux::{received, transmitted};
+use ntcp_io::linux::{received, retry_later, transmitted};
 use ntcp_io::{
     FastPathTxFlags, PacketIo, PacketLayer, PacketTimestamps, ReceivedPacket, RxBurstSlot, RxFrame,
     TimestampCapabilities, TransmitError, TransmitRequest, TxOutcome, TxPacket,
@@ -122,7 +122,7 @@ impl AfPacketBurst {
     }
 
     #[allow(clippy::unnecessary_cast)]
-    fn flush_tx(&mut self, fd: RawFd) -> io::Result<usize> {
+    fn flush_tx(&mut self, fd: RawFd, wait: &mut bool) -> io::Result<usize> {
         let pending = self.tx_tail - self.tx_head;
         if pending == 0 { return Ok(0); }
         let (slot_cap, data_base) = (self.slot_cap, self.tx_data.as_mut_ptr());
@@ -138,7 +138,8 @@ impl AfPacketBurst {
         };
         if sent < 0 {
             let err = io::Error::last_os_error();
-            if matches!(err.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) { return Ok(pending); }
+            *wait = retry_later(&err);
+            if *wait || matches!(err.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) { return Ok(pending); }
             if err.raw_os_error() == Some(libc::EMSGSIZE) {
                 self.tx_head += 1;
                 self.reset_tx_if_empty();
@@ -154,6 +155,8 @@ impl AfPacketBurst {
             }
         }
         self.tx_head += sent;
+        // What stopped a partial send shows in the next one.
+        if sent < pending { *wait = false; }
         Ok(self.reset_tx_if_empty())
     }
 }
@@ -166,6 +169,8 @@ pub struct AfPacket {
     vnet_header: bool,
     burst_slot_cap: usize,
     burst: Option<Box<AfPacketBurst>>,
+    link_down: bool,
+    tx_retry_later: bool,
 }
 
 impl AfPacket {
@@ -227,7 +232,7 @@ impl AfPacket {
             return Err(io::Error::last_os_error());
         }
         let burst_slot_cap = burst_slot_cap_for_mtu(ntcp_io::linux::local_ip_mtu(ifindex).ok().flatten());
-        Ok(Self { ifindex, fd, timestamps: None, packet_mark: 0, vnet_header: false, burst_slot_cap, burst: None })
+        Ok(Self { ifindex, fd, timestamps: None, packet_mark: 0, vnet_header: false, burst_slot_cap, burst: None, link_down: false, tx_retry_later: false })
     }
 
     pub fn enable_timestamps(&mut self, config: TimestampConfig) -> io::Result<()> {
@@ -242,7 +247,30 @@ impl AfPacket {
 
     #[cfg(test)]
     pub(crate) fn from_test_fd(fd: OwnedFd, vnet_header: bool) -> Self {
-        Self { fd, ifindex: 0, timestamps: None, packet_mark: 0, vnet_header, burst_slot_cap: DEFAULT_BURST_SLOT_CAP, burst: None }
+        Self { fd, ifindex: 0, timestamps: None, packet_mark: 0, vnet_header, burst_slot_cap: DEFAULT_BURST_SLOT_CAP, burst: None, link_down: false, tx_retry_later: false }
+    }
+
+    // After a receive call that failed: nothing to receive, or the error that ends the device.
+    // Linux tells of a link that goes down once, with ENETDOWN, then says only EAGAIN, also when
+    // the interface is removed after that (packet_notifier in net/packet/af_packet.c). So until
+    // the link is up again each empty receive asks with an empty send, which packet_snd refuses
+    // once it has looked at the interface: ENXIO, it is gone; ENETDOWN, still down; EINVAL, up.
+    fn received_nothing(&mut self) -> io::Result<()> {
+        let error = io::Error::last_os_error();
+        match error.raw_os_error() {
+            Some(libc::EAGAIN) if !self.link_down => return Ok(()),
+            Some(libc::EAGAIN | libc::ENETDOWN) => {}
+            _ => return Err(error),
+        }
+        unsafe { libc::send(self.as_raw_fd(), std::ptr::null(), 0, libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL) };
+        let error = io::Error::last_os_error();
+        self.link_down = error.raw_os_error() == Some(libc::ENETDOWN);
+        if error.raw_os_error() == Some(libc::ENXIO) { Err(error) } else { Ok(()) }
+    }
+
+    fn sent(&mut self, count: isize, length: usize) -> io::Result<TxOutcome> {
+        if count < 0 { self.tx_retry_later = retry_later(&io::Error::last_os_error()); }
+        transmitted(count, length)
     }
 
     #[inline]
@@ -264,7 +292,10 @@ impl AfPacket {
                 return Err(io::Error::new(io::ErrorKind::InvalidInput, "empty timestamp request"));
             }
             let state = self.timestamps.as_ref().ok_or_else(timestamp::unsupported)?;
-            let Some(id) = state.prepare(req)? else { return Ok(TxOutcome::WouldBlock); };
+            let Some(id) = state.prepare(req)? else {
+                self.tx_retry_later = false;
+                return Ok(TxOutcome::WouldBlock);
+            };
             let (ctrl, len) = Control::tx(req, id);
             Some((ctrl, len, id, req))
         } else {
@@ -313,7 +344,7 @@ impl AfPacket {
         {
             return Err(timestamp::unsupported());
         }
-        let outcome = transmitted(count, expected)?;
+        let outcome = self.sent(count, expected)?;
         if outcome == TxOutcome::Submitted && let Some((_, _, id, req)) = prepared {
             self.timestamps.as_mut().unwrap().submitted(id, req);
         }
@@ -377,6 +408,7 @@ impl PacketIo for AfPacket {
         (msg.msg_iov, msg.msg_iovlen) = (vectors.as_mut_ptr(), vectors.len() as _);
         ctrl.attach(&mut msg);
         let count = unsafe { libc::recvmsg(self.as_raw_fd(), &mut msg, libc::MSG_TRUNC | libc::MSG_DONTWAIT) };
+        if count < 0 { return self.received_nothing().map(|()| None); }
         let Some(length) = received(count, out.len() + prefix)? else { return Ok(None); };
         if length < prefix { return Err(timestamp::invalid("short virtio header")); }
         let len = length - prefix;
@@ -405,8 +437,10 @@ impl PacketIo for AfPacket {
         if self.vnet_header { return self.send_controlled(packet, None); }
         if !self.drain_staged_before_direct()? { return Ok(TxOutcome::WouldBlock); }
         let count = unsafe { libc::send(self.as_raw_fd(), packet.as_ptr().cast(), packet.len(), libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL) };
-        transmitted(count, packet.len())
+        self.sent(count, packet.len())
     }
+
+    fn tx_retry_later(&self) -> bool { self.tx_retry_later }
 
     fn transmit_packet(&mut self, packet: &TxPacket<'_>, req: TransmitRequest) -> Result<TxOutcome, TransmitError> {
         let total = packet.checked_len().ok_or(TransmitError::InvalidInput)?;
@@ -452,8 +486,7 @@ impl PacketIo for AfPacket {
             }
             let rc = unsafe { libc::recvmmsg(fd, burst.rx_mmsgs.as_mut_ptr(), cap as libc::c_uint, libc::MSG_TRUNC | libc::MSG_DONTWAIT, std::ptr::null_mut()) };
             if rc < 0 {
-                let err = io::Error::last_os_error();
-                return if err.kind() == io::ErrorKind::WouldBlock { Ok(0) } else { Err(err) };
+                return self.received_nothing().map(|()| 0);
             }
             let n = (rc as usize).min(cap);
             if n == 0 { return Ok(0); }
@@ -510,7 +543,7 @@ impl PacketIo for AfPacket {
         let fd = self.fd.as_raw_fd();
         let b = self.burst.get_or_insert_with(|| Box::new(AfPacketBurst::new(slot_cap)));
         if b.tx_tail == BURST_TX_CAP {
-            b.flush_tx(fd).map_err(TransmitError::Other)?;
+            b.flush_tx(fd, &mut self.tx_retry_later).map_err(TransmitError::Other)?;
             if b.tx_tail == BURST_TX_CAP {
                 b.compact_tx();
                 if b.tx_tail == BURST_TX_CAP { return Ok(TxOutcome::WouldBlock); }
@@ -526,7 +559,7 @@ impl PacketIo for AfPacket {
 
     #[inline]
     fn flush_fast_path_staged(&mut self) -> io::Result<usize> {
-        match self.burst.as_mut() { Some(b) => b.flush_tx(self.fd.as_raw_fd()), None => Ok(0) }
+        match self.burst.as_mut() { Some(b) => b.flush_tx(self.fd.as_raw_fd(), &mut self.tx_retry_later), None => Ok(0) }
     }
 }
 

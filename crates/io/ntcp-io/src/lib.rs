@@ -480,6 +480,15 @@ pub struct TimestampCapabilities {
 // yet (flush_transmit). DMA buffers are reclaimed internally.
 // None/WouldBlock leaves the caller free to retry. Errors never report a
 // truncated packet as valid. Drivers, threads and scheduling belong to callers.
+//
+// A returned error is final: owners stop on it (an EMSGSIZE and the certified
+// refusals below aside). So a driver reports what passes, and has taken no
+// packet, as "try again": WouldBlock from a transmit, the frames still staged
+// from a flush, None from a receive. That is EAGAIN; EINTR and ENOBUFS (a full
+// queue discipline or driver, no memory for the packet) on transmit; ENETDOWN
+// (the link is down for now) on both; and whatever else its device says in
+// their place (TUN: EIO). A device that is gone (ENODEV, ENXIO, EBADF) is an
+// error, for an owner that only receives as well.
 pub trait PacketIo {
     fn layer(&self) -> PacketLayer;
 
@@ -504,6 +513,13 @@ pub trait PacketIo {
     // that hands every frame to the device in its transmit call.
     fn flush_transmit(&mut self) -> io::Result<usize> {
         Ok(0)
+    }
+    // Whether what last kept a frame back, in a transmit or a flush, ends
+    // without the device or its descriptor saying so (ENOBUFS, ENETDOWN): the
+    // owner waits a little before it tries again. Asked only after a call that
+    // kept one back. False, the default: a full ring or socket buffer.
+    fn tx_retry_later(&self) -> bool {
+        false
     }
     // Storage registration/mapping is backend-specific. A positive result must
     // remain valid while the borrowed backend configuration is unchanged.
@@ -1035,6 +1051,7 @@ macro_rules! __delegate_packet_io_core {
         fn zero_copy_capabilities(&self) -> ::core::option::Option<$crate::ZeroCopyCapabilities> { self.$field.zero_copy_capabilities() }
         fn reclaim_transmit(&mut self, budget: usize) -> ::std::io::Result<usize> { self.$field.reclaim_transmit(budget) }
         fn flush_transmit(&mut self) -> ::std::io::Result<usize> { self.$field.flush_transmit() }
+        fn tx_retry_later(&self) -> bool { self.$field.tx_retry_later() }
         fn zero_copy_payload_supported(&self, payload: &$crate::Payload) -> bool { self.$field.zero_copy_payload_supported(payload) }
         fn transmit_zero_copy(&mut self, packet: &$crate::OwnedPacket) -> ::std::io::Result<$crate::TxOutcome> { self.$field.transmit_zero_copy(packet) }
         fn local_ip_mtu(&self) -> ::std::io::Result<::core::option::Option<u32>> { self.$field.local_ip_mtu() }

@@ -162,6 +162,15 @@ pub fn received(count: isize, capacity: usize) -> io::Result<Option<usize>> {
     Ok(Some(count as usize))
 }
 
+/// Whether a packet write failed for a condition that passes unannounced, and
+/// kept nothing of the packet (`PacketIo::tx_retry_later`). A packet socket
+/// (net/packet/af_packet.c) gives ENOBUFS when the queue discipline or the
+/// driver dropped the packet or no memory was left for it, ENETDOWN while the
+/// interface is down. It polls writable all the while.
+pub fn retry_later(error: &io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(libc::ENOBUFS | libc::ENETDOWN))
+}
+
 /// Maps a packet write/send result for a `length`-byte packet to
 /// `PacketIo::transmit`: a short write is an error, never a submission.
 pub fn transmitted(count: isize, length: usize) -> io::Result<TxOutcome> {
@@ -172,7 +181,8 @@ pub fn transmitted(count: isize, length: usize) -> io::Result<TxOutcome> {
         return if matches!(
             error.kind(),
             io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-        ) {
+        ) || retry_later(&error)
+        {
             Ok(TxOutcome::WouldBlock)
         } else {
             Err(error)
@@ -219,15 +229,15 @@ mod tests {
             received(-1, 4).unwrap_err().kind(),
             io::ErrorKind::Interrupted
         );
-        unsafe { *libc::__errno_location() = libc::EBADF };
-        assert_eq!(
-            received(-1, 4).unwrap_err().raw_os_error(),
-            Some(libc::EBADF)
-        );
-        assert_eq!(
-            transmitted(-1, 4).unwrap_err().raw_os_error(),
-            Some(libc::EBADF)
-        );
+        for passing in [libc::ENOBUFS, libc::ENETDOWN] {
+            unsafe { *libc::__errno_location() = passing };
+            assert_eq!(transmitted(-1, 4).unwrap(), TxOutcome::WouldBlock);
+        }
+        for last in [libc::EBADF, libc::ENODEV, libc::ENXIO, libc::EIO] {
+            unsafe { *libc::__errno_location() = last };
+            assert_eq!(received(-1, 4).unwrap_err().raw_os_error(), Some(last));
+            assert_eq!(transmitted(-1, 4).unwrap_err().raw_os_error(), Some(last));
+        }
         assert_eq!(received(0, 4).unwrap(), Some(0));
         assert_eq!(received(4, 4).unwrap(), Some(4));
         assert_eq!(

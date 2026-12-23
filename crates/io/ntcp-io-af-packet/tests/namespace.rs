@@ -335,6 +335,7 @@ fn isolated_link_down_is_waited_out_and_a_removed_interface_is_not() {
     assert_eq!(a.transmit_packet(&packet, TransmitRequest::default()).unwrap(), TxOutcome::WouldBlock);
     assert_eq!(stage(&mut burst), TxOutcome::Submitted);
     assert_eq!(burst.flush_fast_path_staged().unwrap(), 1);
+    assert!(a.tx_retry_later() && burst.tx_retry_later());
     assert!(Command::new("tc").args(["qdisc", "del", "dev", "nio-dn-a", "root"]).status().unwrap().success());
     assert_eq!(burst.flush_fast_path_staged().unwrap(), 0);
     ready(b.as_raw_fd());
@@ -380,6 +381,7 @@ fn isolated_link_down_is_waited_out_and_a_removed_interface_is_not() {
         let wanted = if up { TxOutcome::Submitted } else { TxOutcome::WouldBlock };
         assert_eq!(tun.transmit(&datagram).unwrap(), wanted);
         assert_eq!(tun.transmit_packet(&packet, TransmitRequest::default()).unwrap(), wanted);
+        assert!(up || tun.tx_retry_later());
         while tun.receive(&mut out).unwrap().is_some() {}
     }
     ip(&["link", "del", "nio-dn-t"]);

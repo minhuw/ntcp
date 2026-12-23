@@ -1,6 +1,6 @@
 #![cfg(target_os = "linux")]
 
-use ntcp_io::linux::{attribute, received, transmitted};
+use ntcp_io::linux::{attribute, received, retry_later, transmitted};
 use ntcp_io::{PacketIo, PacketLayer, TransmitError, TransmitRequest, TxOutcome, TxPacket};
 use std::{
     fs::OpenOptions,
@@ -11,7 +11,7 @@ use std::{
     },
 };
 
-pub struct Tun { fd: OwnedFd, name: String, ifindex: u32 }
+pub struct Tun { fd: OwnedFd, name: String, ifindex: u32, tx_retry_later: bool }
 
 impl Tun {
     pub fn create(name: &str) -> io::Result<Self> { Self::attach(name, true) }
@@ -39,7 +39,20 @@ impl Tun {
         }
         let ifindex = unsafe { libc::if_nametoindex(c_name.as_ptr()) };
         if ifindex == 0 { return Err(io::Error::last_os_error()); }
-        Ok(Self { ifindex, fd: file.into(), name: name.to_owned() })
+        Ok(Self { ifindex, fd: file.into(), name: name.to_owned(), tx_retry_later: false })
+    }
+
+    // Where other devices say ENETDOWN, a write to a TUN interface that is down fails with EIO,
+    // the packet dropped (tun_get_user in drivers/net/tun.c: `!(tun->dev->flags & IFF_UP)`, its
+    // only EIO). One whose interface is gone fails with EBADFD.
+    fn written(&mut self, count: isize, length: usize) -> io::Result<TxOutcome> {
+        if count < 0 {
+            let error = io::Error::last_os_error();
+            let down = error.raw_os_error() == Some(libc::EIO);
+            self.tx_retry_later = down || retry_later(&error);
+            if down { return Ok(TxOutcome::WouldBlock); }
+        }
+        transmitted(count, length)
     }
 }
 
@@ -68,8 +81,11 @@ impl PacketIo for Tun {
     }
 
     fn transmit(&mut self, packet: &[u8]) -> io::Result<TxOutcome> {
-        transmitted(unsafe { libc::write(self.as_raw_fd(), packet.as_ptr().cast(), packet.len()) }, packet.len())
+        let count = unsafe { libc::write(self.as_raw_fd(), packet.as_ptr().cast(), packet.len()) };
+        self.written(count, packet.len())
     }
+
+    fn tx_retry_later(&self) -> bool { self.tx_retry_later }
 
     fn transmit_packet(&mut self, packet: &TxPacket<'_>, req: TransmitRequest) -> Result<TxOutcome, TransmitError> {
         const STACK_IOVS: usize = 16;
@@ -99,7 +115,7 @@ impl PacketIo for Tun {
             return self.transmit(&contiguous).map_err(TransmitError::Other);
         }
         let count = unsafe { libc::writev(self.as_raw_fd(), iovs.as_ptr(), iovs.len() as libc::c_int) };
-        transmitted(count, total).map_err(TransmitError::Other)
+        self.written(count, total).map_err(TransmitError::Other)
     }
 }
 
@@ -122,7 +138,7 @@ mod tests {
         for fd in fds {
             assert_eq!(unsafe { libc::setsockopt(fd, libc::SOL_SOCKET, libc::SO_SNDBUF, (&sz as *const libc::c_int).cast(), std::mem::size_of_val(&sz) as libc::socklen_t) }, 0);
         }
-        unsafe { (Tun { fd: OwnedFd::from_raw_fd(fds[0]), name: "test-a".into(), ifindex: 0 }, Tun { fd: OwnedFd::from_raw_fd(fds[1]), name: "test-b".into(), ifindex: 0 }) }
+        unsafe { (Tun { fd: OwnedFd::from_raw_fd(fds[0]), name: "test-a".into(), ifindex: 0, tx_retry_later: false }, Tun { fd: OwnedFd::from_raw_fd(fds[1]), name: "test-b".into(), ifindex: 0, tx_retry_later: false }) }
     }
 
     #[test]

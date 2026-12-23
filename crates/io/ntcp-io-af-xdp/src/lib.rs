@@ -356,7 +356,8 @@ impl AfXdp {
     fn kick(&self) -> io::Result<()> {
         if unsafe { libc::sendto(self.fd.as_raw_fd(), ptr::null(), 0, libc::MSG_DONTWAIT, ptr::null(), 0) } < 0 {
             let err = io::Error::last_os_error();
-            if !matches!(err.raw_os_error(), Some(libc::EAGAIN | libc::ENOBUFS | libc::EBUSY)) {
+            // ENETDOWN: the interface is down (xsk_check_common); one that is gone gives ENXIO.
+            if !matches!(err.raw_os_error(), Some(libc::EAGAIN | libc::ENOBUFS | libc::EBUSY | libc::ENETDOWN)) {
                 return Err(err);
             }
         }
