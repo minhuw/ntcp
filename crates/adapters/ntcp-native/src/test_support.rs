@@ -865,7 +865,10 @@ impl PacketIo for TestIo {
             self.stats.fail_promote_slot.set(None);
             return Err(io::Error::new(io::ErrorKind::InvalidData, "injected promotion failure"));
         }
-        Ok(Some(RxFrame::copy_from_slice(&bytes)))
+        // A frame keeps its whole buffer.
+        let mut buffer = Vec::with_capacity(bytes.len().max(self.rx_frame_truesize.unwrap_or(0) as usize));
+        buffer.extend_from_slice(&bytes);
+        Ok(Some(RxFrame::from_vec(buffer)))
     }
     fn fast_path_in_place_tx_supported(&self) -> bool { self.in_place_max_inline.is_some() }
     fn transmit_fast_path_in_place_staged(

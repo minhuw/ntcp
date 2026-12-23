@@ -2719,6 +2719,14 @@ impl Endpoint {
         self.slots[idx].as_ref().map_or(0, |s| s.connection.fast_path_unread())
     }
 
+    /// Whether `slot` is on the fast path and may stay there with [`Self::fast_path_unread`]: over its
+    /// memory limit the queue needs the general path, which collapses and prunes it.
+    pub fn fast_path_keeps_unread(&self, slot: u32) -> bool {
+        let idx = slot as usize;
+        self.hot_fast_path.get(idx).is_some_and(HotFastPathConn::fast_ok)
+            && self.slots[idx].as_ref().is_some_and(|s| s.connection.receive_queue_within_limit())
+    }
+
     /// The truesize and the number of the frames that hold [`Self::fast_path_unread`], for the window.
     pub fn fast_path_unread_frames(&self, slot: u32) -> (u32, u16) {
         if self.fast_path_unread(slot) == 0 { return (0, 0); }

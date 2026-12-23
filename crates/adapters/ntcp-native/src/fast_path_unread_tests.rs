@@ -882,3 +882,100 @@ fn after_a_prune_the_offered_window_keeps_the_connection_off_for_a_while() {
     }
     assert!(octets > 20_000, "back after {octets} octets");
 }
+
+/// A pair whose server holds `segments` of 300 octets unread; the client may send more.
+fn pair_with_waiting_segments(segments: usize, rx_truesize: u32, port: u16) -> (FastPathHarness, Vec<u8>) {
+    let large = |cfg: &mut NetworkConfig| {
+        (cfg.tcp.connection.receive_capacity, cfg.tcp.connection.receive_capacity_max) = (1 << 20, 1 << 20);
+        (cfg.tcp.connection.send_capacity, cfg.tcp.connection.send_capacity_max) = (1 << 20, 1 << 20);
+        cfg.tcp.max_buffer_bytes = 16 << 20;
+    };
+    let mut h = FastPathHarness::builder().port(port).server_rx_truesize(rx_truesize).build_with(large, large);
+    h.graduate_adaptive_ack();
+    let mut data = Vec::new();
+    waiting_segments(&mut h, &mut data, segments);
+    (h, data)
+}
+
+fn waiting_segments(h: &mut FastPathHarness, data: &mut Vec<u8>, segments: usize) {
+    for _ in 0..segments {
+        let part = make_pattern(300, 5, data.len());
+        data.extend_from_slice(&part);
+        let now = h.tick(10);
+        assert_eq!(h.client.write_turn(h.c, &part, true, || now).unwrap().0, 300);
+        h.server.drive_step(now, BUDGET);
+        h.client.drive_step(now, BUDGET);
+        // The client's congestion window may hold it back until the delayed ACK.
+        for _ in 0..200 {
+            if h.client.transport_info(h.c).unwrap().notsent_bytes == 0 {
+                break;
+            }
+            h.step(1_000);
+            let now = h.now;
+            h.client.drive_step(now, BUDGET);
+        }
+        assert_eq!(h.client.transport_info(h.c).unwrap().notsent_bytes, 0);
+        let now = h.now;
+        h.server.drive_step(now, BUDGET);
+    }
+}
+
+fn depth_exits(h: &FastPathHarness) -> u64 {
+    h.server.fast_path_stats().rx_fallbacks[FastPathRxFallbackReason::RxQueueDepthLimit.index()]
+}
+
+#[test]
+fn waiting_segments_beyond_the_limit_go_to_the_stack() {
+    for (i, frames) in [false, true].into_iter().enumerate() {
+        let (mut h, mut data) = pair_with_waiting_segments(1_024, 512, 7384 + i as u16);
+        assert_eq!(unread_in(&h), (0, data.len()));
+        waiting_segments(&mut h, &mut data, 1);
+        assert!(h.server_fast_ok(), "left with {:?}", h.server.connection_fast_path_state(h.s).unwrap().last_exit_reason);
+        assert_eq!(unread_in(&h), (1_024 * 300, 300));
+
+        // Again and again, with replies and reads between.
+        let mut got = vec![0; 100_001];
+        assert_eq!(h.server.try_read_len(h.s, &mut got).unwrap(), got.len());
+        reply(&mut h, b"reply");
+        let exits0 = exits(&h);
+        waiting_segments(&mut h, &mut data, 1_500);
+        assert!(h.server_fast_ok() && unread_in(&h).0 > 1_024 * 300);
+        got.extend(if frames { read_all_frames(&mut h.server, h.s) } else { h.read_server_str() });
+        assert!(got == data, "frames {frames}: {} of {}", got.len(), data.len());
+        assert_eq!((exits(&h), depth_exits(&h)), (exits0, 0));
+        h.step(100_000);
+        assert_eq!(h.read_client_str(), b"reply");
+        assert_eq!(h.client.transport_info(h.c).unwrap().unacked, 0);
+    }
+}
+
+/// Over its memory limit the queue needs the general path, which collapses and prunes it.
+#[test]
+fn waiting_segments_over_the_memory_limit_leave() {
+    let (mut h, mut data) = pair_with_waiting_segments(1_024, 4_096, 7386);
+    waiting_segments(&mut h, &mut data, 1);
+    assert!(!h.server_fast_ok() && depth_exits(&h) == 1);
+    assert!(h.read_server_str() == data);
+}
+
+#[test]
+fn waiting_segments_under_memory_pressure_leave_and_are_kept() {
+    let (mut h, mut data) = pair_with_waiting_segments(1_024, 512, 7387);
+    let limit = h.server.config.tcp.max_buffer_bytes;
+    h.server.endpoint.set_embedding_charge(limit);
+    let part = make_pattern(300, 5, data.len());
+    data.extend_from_slice(&part);
+    unread_request(&mut h, &part);
+    assert!(!h.server_fast_ok());
+    let kept = 1_024 * 300;
+    assert!(unread_in(&h).0 + unread_in(&h).1 >= kept);
+    h.server.endpoint.set_embedding_charge(0);
+    let mut got = h.read_server_str();
+    assert!(got.len() >= kept);
+    for _ in 0..40 {
+        h.step(50_000);
+        got.extend(h.read_server_str());
+    }
+    assert!(got == data, "{} of {}", got.len(), data.len());
+    assert_eq!(h.server.stack_counters().drops[ntcp::DropReason::FastPathRxRewind], 0);
+}

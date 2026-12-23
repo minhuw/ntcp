@@ -9,8 +9,8 @@ use crate::{
 use ntcp::{
     CallerTimebase, FAST_PATH_FLAG_ACK_PENDING, FAST_PATH_MAX_PIPE_FLIGHT, FAST_PATH_NONE_U16,
     FastPathDemuxKey, FastPathExitReason, FastPathExtractedFlight, FastPathGraduateRejectReason,
-    FastPathPipeRxOutcome, FastPathPipeTxWithOutcome, FastPathRxFallbackReason, FastPathTcpHdr,
-    FastPathTxFallbackReason,
+    FastPathInjectOutcome, FastPathPipeRxOutcome, FastPathPipeTxWithOutcome,
+    FastPathRxFallbackReason, FastPathTcpHdr, FastPathTxFallbackReason,
 };
 use ntcp_host::{
     EgressPrefix, FAST_PATH_ETH_IPV4_LEN, FastPathRxL2L3, emit_tx_eth_ipv4_34b,
@@ -5152,6 +5152,30 @@ impl<P: PacketIo> Network<P> {
         Ok(false)
     }
 
+    /// Appends what waits here for `conn_slot`'s application to the stack's queue, and says whether
+    /// the connection stays on the fast path, with room for more.
+    #[cold]
+    #[inline(never)]
+    fn append_unread_to_stack(&mut self, core_slot: u32, conn_slot: usize, now: Instant) -> Result<bool> {
+        if !self.endpoint.fast_path_slot_hot(core_slot).is_some_and(|hot| hot.fast_ok()) {
+            return Ok(false);
+        }
+        self.move_active_fast_rx_to_pending(conn_slot)?;
+        let fast_path = self.fast_path.as_deref_mut().unwrap();
+        if !fast_path.materialize_small_rx_front(conn_slot) {
+            return Ok(false);
+        }
+        let mut frames = fast_path.pending_fast_rx[conn_slot].drain_to_options();
+        let outcome = self.endpoint.fast_path_inject_unread_rx_batch(core_slot, &mut frames, now);
+        if outcome == FastPathInjectOutcome::NoMemory {
+            fast_path.pending_fast_rx[conn_slot].restore_from_options(frames);
+            return Ok(false);
+        }
+        fast_path.mark_long_read(conn_slot);
+        fast_path.pending_fast_rx_count -= 1;
+        Ok(self.endpoint.fast_path_keeps_unread(core_slot))
+    }
+
     #[inline(always)]
     fn begin_fast_path_rx_burst(&mut self, now: Instant, received: usize) -> u32 {
         let timebase = self.config.tcp.connection.timebase;
@@ -5373,6 +5397,11 @@ impl<P: PacketIo> Network<P> {
                                     && fp.conn_pending_rx_segs(conn_slot)
                                         >= usize::from(FAST_PATH_MAX_PIPE_FLIGHT)
                             };
+                            let queue_full = queue_full
+                                && match self.append_unread_to_stack(core_slot, conn_slot, now) {
+                                    Ok(stays) => !stays,
+                                    Err(err) => return (i, Err(err)),
+                                };
                             if queue_full {
                                 core::hint::cold_path();
                                 let skip = match self.handle_rx_fast_fallback_cold(
