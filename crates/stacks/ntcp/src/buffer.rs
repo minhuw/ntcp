@@ -236,6 +236,13 @@ impl SendBuffer {
     #[inline(always)]
     pub(crate) fn append(&mut self, pool: &mut TxPool, input: &[u8]) -> usize {
         debug_assert!(input.len() <= self.remaining());
+        self.append_sent(pool, input)
+    }
+
+    /// `append` for bytes that have been sent already: the limit, which may have been cut since,
+    /// is for new ones.
+    #[inline(always)]
+    pub(crate) fn append_sent(&mut self, pool: &mut TxPool, input: &[u8]) -> usize {
         let n = input.len();
         if n == 0 { return 0; }
         if n <= pool.tail_remaining() {

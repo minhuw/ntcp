@@ -23057,7 +23057,6 @@ impl Connection {
             (total_bytes, total_wire_segs) = (nb, ns);
         }
         if total_bytes == 0
-            || total_bytes > self.send.capacity()
             || total_bytes != Seq(last.seq_end).distance_from(Seq(first.seq_start)) as usize
             || self.send.len() != 0
             || (expect_cold_aligned
@@ -23080,7 +23079,7 @@ impl Connection {
             return fail();
         }
         for f in flights {
-            if self.send.append(pool, f.payload) != f.payload.len() {
+            if self.send.append_sent(pool, f.payload) != f.payload.len() {
                 self.send.truncate(pool, 0);
                 return Err((old_charge, self.buffer_charge()));
             }
