@@ -1269,7 +1269,9 @@ impl FastPathState {
         rx_frame_truesize: u32,
     ) -> Result<Self> {
         let tx_ipv4_offload = conn_cfg.tcp_checksum_offload;
-        let retx_ring = LazyFastPathRetxRing::default_native();
+        // 12 MB: allocated and written here, because at the first send it stops the thread for milliseconds.
+        let mut retx_ring = LazyFastPathRetxRing::default_native();
+        retx_ring.get_or_init().map_err(|_| Error::Capacity)?;
         let delack_ring = LazyFastPathDelayedAckRing::new_native();
         let handoff = HandoffTracker::try_new(max_connections).map_err(|_| Error::Capacity)?;
         let default_send_cap = conn_cfg.send_capacity.min(u32::MAX as usize) as u32;
