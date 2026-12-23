@@ -5331,6 +5331,98 @@ mod tests {
         assert_aborted(fx, e, "bytes queued");
     }
 
+    /// While a connection is parked, the newest of its state is with the adapter. A call that would
+    /// work on what the general path has of it is refused and changes nothing, so the handover
+    /// still succeeds. What depends on none of that state works as ever.
+    #[test]
+    fn calls_on_a_parked_connection_leave_its_handover_possible() {
+        type Call = fn(&mut Endpoint, ConnectionId) -> Result<(), crate::EndpointError>;
+        let refused: [(&str, Call); 29] = [
+            ("write", |e, id| e.write(id, b"early").map(drop)),
+            ("write_shared", |e, id| e.write_shared(id, crate::Payload::from_vec(vec![1; 9]), false, false, None).map(drop)),
+            ("write_urgent", |e, id| e.write_urgent(id, b"!").map(drop)),
+            ("prepare_write_admission", |e, id| e.prepare_write_admission(id, 9, None, Default::default()).map(drop)),
+            ("finish_send", |e, id| e.finish_send(id, 0, false, true, true)),
+            ("flush", |e, id| e.flush(id).map(drop)),
+            ("record_send_backpressure", |e, id| e.record_send_backpressure(id)),
+            ("read", |e, id| e.read(id, &mut [0; 8]).map(drop)),
+            ("read_terminal", |e, id| e.read_terminal(id, &mut [0; 8]).map(drop)),
+            ("read_with_state", |e, id| e.read_with_state(id, &mut [0; 8], None).map(drop)),
+            ("read_frames_with_state", |e, id| e.read_frames_with_state(id, &mut [None], None).map(drop)),
+            ("stream_io", |e, id| e.stream_io(id).map(drop)),
+            ("shutdown", |e, id| e.shutdown(id)),
+            ("close", |e, id| e.close(id)),
+            ("set_nagle", |e, id| e.set_nagle(id, false)),
+            ("set_cork", |e, id| e.set_cork(id, true)),
+            ("set_send_buffer", |e, id| e.set_send_buffer(id, 9_000)),
+            ("set_receive_buffer", |e, id| e.set_receive_buffer(id, 9_000)),
+            ("set_rx_timestamp_capacity", |e, id| e.set_rx_timestamp_capacity(id, 4)),
+            ("set_tx_timestamp_capacity", |e, id| e.set_tx_timestamp_capacity(id, 4)),
+            ("set_user_mss", |e, id| e.set_user_mss(id, Some(900))),
+            ("lower_mss", |e, id| e.lower_mss(id, 900)),
+            ("set_route_mtu", |e, id| e.set_route_mtu(e.now, id, Some(900))),
+            ("set_user_timeout", |e, id| e.set_user_timeout(id, 9_000_000)),
+            ("set_application_timeout", |e, id| e.set_application_timeout(id, Some(9_000_000))),
+            ("set_keepalive", |e, id| e.set_keepalive(id, Some(Default::default()))),
+            ("set_handshake_retransmission_limit", |e, id| e.set_handshake_retransmission_limit(id, None)),
+            ("set_fast_open_write_pending", |e, id| e.set_fast_open_write_pending(id, false)),
+            ("release", |e, id| e.release(id)),
+        ];
+        let served: [(&str, Call); 13] = [
+            ("state", |e, id| e.state(id).map(drop)),
+            ("stream_state", |e, id| e.stream_state(id).map(drop)),
+            ("send_progress", |e, id| e.send_progress(id).map(drop)),
+            ("transport_info", |e, id| e.transport_info(id).map(drop)),
+            ("peek", |e, id| e.peek(id, &mut [0; 8]).map(drop).or(Ok(()))),
+            ("set_mark", |e, id| e.set_mark(id, 7)),
+            ("set_dscp", |e, id| e.set_dscp(id, 7)),
+            ("set_hop_limit", |e, id| e.set_hop_limit(id, 7)),
+            ("set_reuse_address", |e, id| e.set_reuse_address(id, true)),
+            ("next_tx_timestamp", |e, id| e.next_tx_timestamp(id).map(drop)),
+            ("discard_tx_timestamp_request", |e, id| e.discard_tx_timestamp_request(id, 7)),
+            ("cancel_tx_timestamps", |e, id| e.cancel_tx_timestamps(id)),
+            ("poll_transmit", |e, _| {
+                e.output.push(0);
+                assert!(drain_tx(e, e.now).is_empty() && !e.has_pending_output());
+                Ok(())
+            }),
+        ];
+        let reply = [0x5au8; 64];
+        // The call itself parks a connection that still is on the fast path.
+        for parked in [true, false] {
+            for (calls, ok) in [(&refused[..], false), (&served[..], true)] {
+                for (label, call) in calls {
+                    let mut fx = Fx::armed(true, false);
+                    fx.t += 100;
+                    assert!(matches!(fx.rx_data(b"request"), FastPathPipeRxOutcome::FastData { .. }));
+                    let (s, e, _) = fx.tx(64);
+                    assert_eq!(fx.slot, 0);
+                    if parked { assert!(fx.srv.fast_path_invalidate_slot(fx.slot).is_none() && fx.meta().sync_pending); }
+                    let before = fx.conn().fast_path_test_pipe_state();
+                    let bytes = fx.srv.buffer_bytes();
+                    let result = call(&mut fx.srv, fx.sid);
+                    assert_eq!(result.is_ok(), ok, "{label}: {result:?}");
+                    assert!(fx.conn().fast_path_test_pipe_state() == before && fx.srv.buffer_bytes() == bytes, "{label}");
+                    assert_eq!(fx.srv.fast_path_inject_flights(fx.slot, &[flight(s, e, fx.t, &reply, 0)]), Done, "{label}");
+                    fx.t += 50;
+                    fx.cold_ack(e);
+                    let progress = fx.srv.send_progress(fx.sid).unwrap();
+                    assert_eq!((fx.srv.state(fx.sid), progress.acknowledged), (Ok(State::Established), progress.queued_end), "{label}");
+                }
+            }
+        }
+
+        // An abort needs no handover.
+        let mut fx = Fx::armed(true, false);
+        fx.t += 100;
+        fx.tx(64);
+        assert!(fx.srv.fast_path_invalidate_slot(fx.slot).is_none());
+        fx.srv.abort(fx.sid).unwrap();
+        fx.srv.release(fx.sid).unwrap();
+        drain_tx(&mut fx.srv, fx.t);
+        assert!(!fx.srv.connection_exists(fx.sid) && fx.srv.fast_path_live == 0);
+    }
+
     fn assert_route3_reset_start_refused(
         label: &str,
         server: &mut Endpoint,
