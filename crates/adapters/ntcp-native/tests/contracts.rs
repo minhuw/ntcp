@@ -168,3 +168,56 @@ fn a_write_that_takes_a_part_is_told_when_to_go_on() {
         assert_eq!((got, writable), (accepted, true), "{how}");
     }
 }
+
+#[test]
+fn an_ended_connection_waits_for_its_reader_and_its_caller() {
+    let (mut pair, client, server) = quiet_pair();
+    write_ok(&mut pair.client, client, &[7; 600]);
+    pair.steps(2);
+    pair.client.abort(client).unwrap();
+    pair.steps(2);
+    let closed = Event::Closed { connection: server, reason: Some(CloseReason::Reset) };
+    assert_eq!(drain_events(&mut pair.server), [closed, Event::Readable(server)]);
+    assert!(matches!(pair.server.try_read(server, &mut [0; 1_024]), Ok(ReadOutcome::Data { len: 600, .. })));
+    assert_eq!(drain_events(&mut pair.server), [Event::Readable(server)]);
+    assert!(matches!(pair.server.try_read(server, &mut [0; 1_024]), Err(Error::ConnectionClosed(Some(CloseReason::Reset)))));
+    pair.steps(400);
+    assert!(pair.server.connection_info(server).is_ok(), "nobody closed it");
+    pair.server.close(server).unwrap();
+    pair.steps(2);
+    assert!(matches!(pair.server.connection_info(server), Err(Error::InvalidHandle)));
+
+    // Closed first, then its event drained.
+    let (mut pair, client, server) = quiet_pair();
+    pair.server.close(server).unwrap();
+    pair.client.close(client).unwrap();
+    pair.steps(400);
+    assert!(pair.server.connection_info(server).is_ok(), "its event waits");
+    assert!(matches!(drain_events(&mut pair.server)[..], [Event::Closed { .. }]));
+    pair.steps(2);
+    assert!(matches!(pair.server.connection_info(server), Err(Error::InvalidHandle)));
+}
+
+#[test]
+fn only_more_work_tells_of_input_left_for_want_of_budget() {
+    let (mut pair, client, _) = quiet_pair();
+    for _ in 0..2 {
+        write_ok(&mut pair.client, client, b"x");
+        pair.client.push_step(client, pair.now);
+    }
+    assert_eq!(pair.to_server.len(), 2);
+    let report = pair.server.drive(pair.now, WorkBudget::new(1, 64, 64, 64)).unwrap();
+    assert!(report.more_work && pair.to_server.len() == 1);
+    assert_ne!(pair.server.next_deadline(), Some(pair.now));
+}
+
+#[test]
+fn a_device_that_is_gone_stops_the_network() {
+    let (mut pair, client, _) = quiet_pair();
+    pair.client_ctrl.set_tx_mode(TxMode::Fail);
+    write_ok(&mut pair.client, client, b"x");
+    assert!(matches!(pair.client.push(client, pair.now), Err(Error::Backend(_))));
+    assert!(matches!(pair.client.drive(pair.now, BUDGET), Err(Error::Stopped)));
+    assert!(pair.client.failure().is_some() && pair.client.next_deadline().is_none());
+    assert!(matches!(drain_events(&mut pair.client)[..], [Event::NetworkStopped, Event::Closed { connection, .. }] if connection == client));
+}

@@ -431,6 +431,9 @@ struct Listener {
 }
 
 /// A single-threaded TCP/IP network over one `PacketIo` backend.
+///
+/// The caller supplies the time: an [`Instant`] counts ticks of `tcp.connection.timebase`,
+/// microseconds by default, and never goes backwards.
 pub struct Network<P: PacketIo> {
     config: NetworkConfig,
     instance: u64,
@@ -2196,7 +2199,9 @@ impl<P: PacketIo> Network<P> {
             range: TxStreamRange { start, end },
         })
     }
-    /// Reads available stream bytes into `out`, updating `READABLE` readiness to match remaining data/EOF.
+    /// Reads available stream bytes into `out`. If data, the end of the stream or an error is left
+    /// to read, [`Event::Readable`] comes again without a drive in between. An empty `out` changes
+    /// nothing.
     #[inline]
     pub fn try_read(&mut self, id: ConnId, out: &mut [u8]) -> Result<ReadOutcome> {
         let empty = out.is_empty();

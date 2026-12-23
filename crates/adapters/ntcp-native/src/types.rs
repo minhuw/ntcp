@@ -51,10 +51,16 @@ define_handle!(ListenerId, "listener", "tcp.max_listeners");
 /// Reason a non-blocking operation returned [`Error::WouldBlock`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BlockReason {
+    /// No room in the send buffer, or no memory for it. [`Event::Writable`] follows.
     SendBuffer,
+    /// Too many TX timestamps wait to be drained. [`Event::Writable`] follows once
+    /// `drain_timestamps` has made room.
     TimestampCapacity,
+    /// Nothing to read. [`Event::Readable`] follows.
     Receive,
+    /// No connection to accept. [`Event::Acceptable`] follows.
     Accept,
+    /// The handshake is not complete. [`Event::Connected`] or [`Event::Closed`] follows.
     Connecting,
 }
 
@@ -158,6 +164,7 @@ pub struct ConnectOptions {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[must_use = "a write may take only a part: the bytes past `accepted` are still the caller's"]
 pub struct WriteReceipt {
+    /// Bytes taken. After fewer than offered, [`Event::Writable`] follows once there is room.
     pub accepted: usize,
     pub range: TxStreamRange,
 }
@@ -214,17 +221,27 @@ pub struct Readiness {
     pub closed: bool,
 }
 
+/// A drain gives a connection's next event only, in the order `Connected`, `Closed`, `Readable`,
+/// `Writable`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Event<C = ConnId> {
+    /// The handshake is complete, also of an accepted connection. An open that fails gives
+    /// `Closed` instead.
     Connected(C),
-    /// Data, EOF, or close is ready to read (coalesced to at most once per drain).
+    /// Data, the end of the stream or an error is there to read. Comes when it arrives, and again
+    /// after a read that left some, but not again while nothing is read or arrives.
     Readable(C),
-    /// Connection became writable again after send-space or buffer-memory backpressure.
+    /// There is room again after a write that was refused for room or took only a part, or after
+    /// `readiness` said not writable.
     Writable(C),
+    /// The connection has ended. What it received can still be read, and its last `Readable` may
+    /// come after this. It keeps its slot until the caller has called `close` or `abort` and
+    /// drained its events and timestamps.
     Closed {
         connection: C,
         reason: Option<CloseReason>,
     },
+    /// A connection waits to be accepted. Comes again after an `accept` that left one.
     Acceptable(ListenerId),
     PassiveError {
         listener: ListenerId,
@@ -296,7 +313,8 @@ pub struct DriveReport {
     pub transmitted: usize,
     pub discarded: usize,
     pub reclaimed: usize,
-    /// Drive again before sleeping; otherwise sleep until `Network::next_deadline`.
+    /// Drive again before sleeping, whatever `Network::next_deadline` says; otherwise sleep until
+    /// then.
     pub more_work: bool,
     pub tx_blocked: bool,
     /// True if `drain_events` / `drain_record_events` queues are non-empty; false means empty.

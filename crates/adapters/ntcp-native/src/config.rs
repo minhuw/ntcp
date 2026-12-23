@@ -34,6 +34,7 @@ pub struct NetworkConfig {
     /// Ephemeral local port range for active opens (Linux `ip_local_port_range`).
     pub ephemeral_ports: RangeInclusive<u16>,
     pub tx_timestamp_phases: usize,
+    /// Receive timestamp ranges kept per connection. Any but 0 turns the network's fast path off.
     pub rx_timestamp_ranges: usize,
     pub timestamp_clock_capacity: usize,
     /// Retained receive slots; `None` derives one per output owner.

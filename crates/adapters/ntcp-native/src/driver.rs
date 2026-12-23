@@ -754,7 +754,10 @@ impl<P: PacketIo> Network<P> {
         }
     }
     /// Advances the stack at `now`: receives, runs due timers, transmits, and collects events.
-    /// Returns `Stopped` or `TimeWentBackwards` without side effects; any other error stops the network.
+    ///
+    /// `Stopped` and `TimeWentBackwards` did nothing. Any other error has stopped the network for
+    /// good, with [`Event::NetworkStopped`], a `Closed` for each connection, and the cause in
+    /// `failure`. Output the backend cannot take for now is no error.
     pub fn drive(&mut self, now: Instant, budget: WorkBudget) -> Result<DriveReport> {
         if self.fast_path_drive_mode != crate::FAST_PATH_DRIVE_INACTIVE {
             self.drive_fast_enabled(now, budget)
@@ -858,6 +861,8 @@ impl<P: PacketIo> Network<P> {
 
     /// Pushes queued output for connection `id` alone at `now` (Linux `tcp_push`),
     /// respecting autocorking, output reservations, ARP resolution, and `PUSH_FRAMES`.
+    ///
+    /// Errors are those of [`Self::drive`], and `InvalidHandle`, which did nothing.
     pub fn push(&mut self, id: ConnId, now: Instant) -> Result<PushReport> {
         if self.has_fast_path_drive_work() {
             if self.has_active_fast_path_flows()
@@ -1056,7 +1061,11 @@ impl<P: PacketIo> Network<P> {
         }
     }
     /// Earliest instant the network next has work for a drive (`Some(self.now)` when work is
-    /// pending immediately, `None` when stopped or idle with no armed timers).
+    /// pending immediately, `None` when stopped or idle with no armed timers). While the backend's
+    /// link is down, work to send is due a millisecond after the last drive.
+    ///
+    /// Does not replace `more_work` of the last report: input left for want of budget shows only
+    /// there. Holds until the next call on the network.
     pub fn next_deadline(&self) -> Option<Instant> {
         if self.stopped {
             return None;
