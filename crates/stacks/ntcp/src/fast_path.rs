@@ -5231,6 +5231,66 @@ mod tests {
         assert_eq!(fx3.conn().fast_path_test_last_rewind_abort_route(), Some(FastPathRewindAbortRoute::DeltaUnderflow));
     }
 
+    /// Flights that contradict each other or the sequence state fit no better the next time, so
+    /// the handover ends the connection, with a reset at its live sequence number.
+    #[test]
+    fn contradicting_flights_abort_the_connection() {
+        type Offer = for<'a> fn([FastPathFlightSlice<'a>; 2]) -> Vec<FastPathFlightSlice<'a>>;
+        let offers: [(&str, Offer); 8] = [
+            ("none", |_| vec![]),
+            ("first missing", |[_, b]| vec![b]),
+            ("last missing", |[a, _]| vec![a]),
+            ("swapped", |[a, b]| vec![b, a]),
+            ("twice", |[a, b]| vec![a, b, b]),
+            ("payload short", |[a, b]| vec![FastPathFlightSlice { payload: &a.payload[1..], ..a }, b]),
+            ("payload empty", |[a, b]| vec![FastPathFlightSlice { payload: &[], seq_end: a.seq_start, ..a }, a, b]),
+            ("one byte late", |[a, b]| {
+                vec![FastPathFlightSlice { seq_start: a.seq_start.wrapping_add(1), seq_end: a.seq_end.wrapping_add(1), ..a }, b]
+            }),
+        ];
+        let assert_aborted = |mut fx: Fx, end: u32, label: &str| {
+            assert!(fx.srv.fast_path_slot_is_closed(fx.slot), "{label}: still open");
+            assert_eq!(fx.conn().close_reason(), Some(crate::CloseReason::Aborted), "{label}");
+            assert!(!fx.hot().fast_ok() && !fx.hot().has_flight() && fx.srv.fast_path_live == 0, "{label}");
+            let rst = drain_tx(&mut fx.srv, fx.t + 10).into_iter().find_map(|(ip, b)| {
+                wire::parse_unchecked(ip, &b).ok().filter(|p| p.header.flags & wire::RST != 0).map(|p| p.header.sequence)
+            });
+            assert_eq!(rst, Some(end), "{label}");
+        };
+        let (p1, p2) = ([0x5au8; 64], [0x5bu8; 32]);
+        for parked in [false, true] {
+            for (label, offer) in offers {
+                let mut fx = Fx::armed(true, false);
+                fx.t += 100;
+                let ((s1, e1, _), (s2, e2, _)) = (fx.tx(64), fx.tx(32));
+                if parked { assert!(fx.srv.fast_path_invalidate_slot(fx.slot).is_none() && fx.meta().sync_pending); }
+                let flights = offer([flight(s1, e1, fx.t, &p1, 0), flight(s2, e2, fx.t, &p2, 0)]);
+                let _ = fx.srv.fast_path_inject_flights(fx.slot, &flights);
+                assert_aborted(fx, e2, label);
+            }
+        }
+
+        // The stack knows of no flight.
+        let mut fx = Fx::armed(true, false);
+        fx.t += 100;
+        let (s, e, _) = fx.tx(64);
+        fx.t += 50;
+        assert!(matches!(fx.rx_ack(e), FastPathPipeRxOutcome::FastPureAck { in_flight_segs: 0, .. }));
+        let _ = fx.srv.fast_path_inject_flights(fx.slot, &[flight(s, e, fx.t, &p1, 0)]);
+        assert_aborted(fx, e, "acknowledged");
+
+        // Bytes were queued behind the flights' back, as if the slot had not been parked.
+        let mut fx = Fx::armed(true, false);
+        fx.t += 100;
+        let (s, e, _) = fx.tx(64);
+        assert!(fx.srv.fast_path_invalidate_slot(fx.slot).is_none());
+        fx.srv.fast_path_set_sync_pending(fx.slot as usize, false);
+        assert_eq!(fx.srv.write(fx.sid, b"early").unwrap(), 5);
+        fx.srv.fast_path_set_sync_pending(fx.slot as usize, true);
+        let _ = fx.srv.fast_path_inject_flights(fx.slot, &[flight(s, e, fx.t, &p1, 0)]);
+        assert_aborted(fx, e, "bytes queued");
+    }
+
     fn assert_route3_reset_start_refused(
         label: &str,
         server: &mut Endpoint,

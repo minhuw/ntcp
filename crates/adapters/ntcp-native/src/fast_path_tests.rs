@@ -1015,3 +1015,50 @@ fn send_buffer_cut_below_the_flight_leaves_it_repairable() {
     assert_eq!(got.len(), burst.len(), "the lost burst was not repaired");
     assert!(got == burst);
 }
+
+/// Nothing known loses the record of a flight, so the test drops one itself. Without it the handoff
+/// can never succeed: the connection must fail in the open, not wait for memory for ever.
+#[test]
+fn flight_without_its_record_ends_the_connection() {
+    for all in [false, true] {
+        let mut h = FastPathHarness::new();
+        h.server.set_nodelay(h.s, true).unwrap();
+        h.graduate_adaptive_ack();
+        let core_slot = h.server_core_slot();
+        let snd_una = h.server.endpoint.fast_path_slot_hot(core_slot).unwrap().snd_una;
+        for reply in [b"first ", b"second"] {
+            assert_eq!(h.server.try_write(h.s, reply, WriteOptions::default()).unwrap().accepted, reply.len());
+            let now = h.tick(10);
+            h.server.push(h.s, now).unwrap();
+        }
+        h.to_client.borrow_mut().clear();
+        let now = h.tick(10);
+        h.client.write_turn(h.c, b"unread", true, || now).unwrap();
+        h.server.drive(now, BUDGET).unwrap();
+        {
+            let fp = h.server.fast_path.as_deref_mut().unwrap();
+            let (ring, fifo) = (fp.retx_ring.as_mut().unwrap(), &mut fp.conn_tx_fifo[core_slot as usize]);
+            assert_eq!(ring.live_count(), 2);
+            ring.retire_conn_acked(fifo, snd_una.wrapping_add(if all { 12 } else { 6 }), 1);
+            assert_eq!(ring.live_count(), if all { 0 } else { 1 });
+        }
+
+        if all {
+            // Without any record no timer asks for the handoff, but a call does.
+            let _ = h.server.set_nodelay(h.s, true);
+        }
+        let mut events = drain_all_events(&mut h.server);
+        for _ in 0..100 {
+            h.step(5_000);
+            events.extend(drain_all_events(&mut h.server));
+        }
+        assert!(
+            events.contains(&Event::Closed { connection: h.s, reason: Some(CloseReason::Aborted) }),
+            "all={all}: {events:?}, handoff pending: {}",
+            h.server.is_fast_path_handoff_pending(core_slot),
+        );
+        assert!(!h.server.is_fast_path_handoff_pending(core_slot) && h.server.fast_path_stats().retx_ring_live == 0);
+        assert_eq!(h.server.fast_path_stats().sync_pending_flows, 0);
+        assert!(matches!(h.client.try_read(h.c, &mut [0; 16]), Err(Error::ConnectionClosed(Some(CloseReason::Reset)))));
+    }
+}
