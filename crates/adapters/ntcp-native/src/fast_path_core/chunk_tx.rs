@@ -1572,7 +1572,7 @@ mod tests {
     /// puts a small flight into the ring behind chunk flights any more, so the test moves it there.
     #[test]
     fn handoff_takes_flights_by_sequence_whichever_store_holds_them() {
-        use crate::test_support::{FastPathHarness, dpdk_tso_caps, make_pattern};
+        use crate::test_support::{FastPathHarness, Stepped, dpdk_tso_caps, make_pattern};
         use crate::WriteOptions;
 
         let mut h = FastPathHarness::stage2(1500, 4096, 32, Some(dpdk_tso_caps()), true, |_| {}, |_| {}, 7592);
@@ -1580,7 +1580,7 @@ mod tests {
         let (burst, reply) = (make_pattern(5_792, 13, 2), make_pattern(300, 7, 1));
         for data in [&burst, &reply] {
             assert_eq!(h.server.try_write(h.s, data, WriteOptions::default()).unwrap().accepted, data.len());
-            h.server.push(h.s, h.now).unwrap();
+            h.server.push_step(h.s, h.now);
         }
         h.to_client.borrow_mut().clear();
         {

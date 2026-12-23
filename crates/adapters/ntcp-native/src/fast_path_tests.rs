@@ -1108,7 +1108,7 @@ fn send_buffer_cut_below_the_flight_leaves_it_repairable() {
     drain_all_events(&mut h.server);
     let burst = make_pattern(40_000, 7, 1);
     assert_eq!(h.server.try_write(h.s, &burst, WriteOptions::default()).unwrap().accepted, burst.len());
-    h.server.push(h.s, h.now).unwrap();
+    h.server.push_step(h.s, h.now);
     h.to_client.borrow_mut().clear();
 
     h.server.set_send_buffer(h.s, 8_192).unwrap();
@@ -1135,12 +1135,12 @@ fn flight_without_its_record_ends_the_connection() {
         for reply in [b"first ", b"second"] {
             assert_eq!(h.server.try_write(h.s, reply, WriteOptions::default()).unwrap().accepted, reply.len());
             let now = h.tick(10);
-            h.server.push(h.s, now).unwrap();
+            h.server.push_step(h.s, now);
         }
         h.to_client.borrow_mut().clear();
         let now = h.tick(10);
         h.client.write_turn(h.c, b"unread", true, || now).unwrap();
-        h.server.drive(now, BUDGET).unwrap();
+        h.server.drive_step(now, BUDGET);
         {
             let fp = h.server.fast_path.as_deref_mut().unwrap();
             let (ring, fifo) = (fp.retx_ring.as_mut().unwrap(), &mut fp.conn_tx_fifo[core_slot as usize]);
@@ -1205,14 +1205,14 @@ fn a_reassembled_datagram_does_not_overtake_unread_fast_path_data() {
     // The first fragment takes the connection off the fast path; the read brings it back.
     for frame in [start, frames[0].clone()] {
         h.to_server.borrow_mut().push_back(frame);
-        h.server.drive(now, BUDGET).unwrap();
+        h.server.drive_step(now, BUDGET);
     }
     assert_eq!(h.read_server_str(), b"w");
     assert!(h.server_fast_ok());
     for frame in [frames[1].clone(), end] {
         h.to_server.borrow_mut().push_back(frame);
         let now = h.tick(10);
-        h.server.drive(now, BUDGET).unwrap();
+        h.server.drive_step(now, BUDGET);
     }
     assert_eq!(h.server.reassembly_counters().completed, 1);
 
@@ -1230,7 +1230,7 @@ fn a_lent_fin_does_not_overtake_unread_fast_path_data() {
     h.server_stats.lend_frames.set(true);
     let now = h.tick(1_000);
     h.client.write_turn(h.c, b"request", true, || now).unwrap();
-    h.server.drive(now, BUDGET).unwrap();
+    h.server.drive_step(now, BUDGET);
     assert_eq!(h.server.fast_path_unread_rx_bytes(h.s.slot()), 7);
     let base = h.server.endpoint.buffer_bytes();
     let shared = tight_buffer_memory(base, base / 4, base / 2, base + (1 << 20));
@@ -1240,9 +1240,9 @@ fn a_lent_fin_does_not_overtake_unread_fast_path_data() {
 
     h.client.shutdown_write(h.c).unwrap();
     let now = h.tick(10);
-    h.client.drive(now, BUDGET).unwrap();
+    h.client.drive_step(now, BUDGET);
     assert_eq!(h.to_server.borrow().len(), 1);
-    h.server.drive(now, BUDGET).unwrap();
+    h.server.drive_step(now, BUDGET);
     let now = h.tick(10);
     let reply = h.server.write_turn(h.s, b"reply", true, || now).map(|(accepted, _)| accepted);
     assert!(matches!(reply, Ok(5)), "a write with room and memory is refused: {reply:?}");
@@ -1275,7 +1275,7 @@ fn newer_input_is_dropped_and_counted_while_the_handoff_of_unread_data_waits() {
     let deliver = |h: &mut FastPathHarness, frame: Vec<u8>| {
         h.to_server.borrow_mut().push_back(frame);
         let now = h.tick(10);
-        h.server.drive(now, BUDGET).unwrap();
+        h.server.drive_step(now, BUDGET);
     };
     deliver(&mut h, start);
     deliver(&mut h, frames[0].clone());
@@ -1294,7 +1294,7 @@ fn newer_input_is_dropped_and_counted_while_the_handoff_of_unread_data_waits() {
     for _ in 0..400 {
         if h.server.is_fast_path_handoff_pending(h.server_core_slot()) { break; }
         let now = h.tick(1_000);
-        h.server.drive(now, BUDGET).unwrap();
+        h.server.drive_step(now, BUDGET);
     }
     assert!(h.server.is_fast_path_handoff_pending(h.server_core_slot()));
     for (way, frame) in [plain, options, end].into_iter().enumerate() {
