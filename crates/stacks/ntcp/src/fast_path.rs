@@ -2707,6 +2707,8 @@ impl Endpoint {
                 protocol: 6, source: tuple.tuple.remote, destination: tuple.tuple.local,
             });
         }
+        // Octets of the stream are lost, so the application must not read on past them.
+        self.slots[idx].as_mut().unwrap().connection.discard_receive();
         self.refresh(idx);
     }
 
@@ -5797,6 +5799,21 @@ mod tests {
             // It is over, so whatever comes now is dropped.
             assert_eq!(fx.srv.fast_path_inject_unread_rx_batch(fx.slot, &mut frames(parts), fx.t), Done);
         }
+    }
+
+    #[test]
+    fn newer_data_is_not_read_past_what_a_contradiction_lost() {
+        let mut fx = Fx::armed(true, false);
+        fx.t += 100;
+        assert!(matches!(fx.rx_data(b"older"), FastPathPipeRxOutcome::FastData { .. }));
+        assert!(fx.srv.fast_path_sync_to_cold_slot(fx.sid.index()).is_some());
+        // Newer data gets to the stack before what the adapter holds.
+        let ts = fx.ts_opt();
+        fx.srv.input(fx.t, c2s_ip(), &build_cli_seg(fx.c_seq, fx.c_ack, ACK | PSH, fx.peer_wnd, ts, b"newer")).unwrap();
+        assert_eq!(fx.srv.stream_state(fx.sid).unwrap().readable_bytes(), 5);
+        assert_eq!(fx.srv.fast_path_inject_unread_rx_batch(fx.slot, &mut frames(&[b"older"]), fx.t), FastPathInjectOutcome::Contradiction);
+        assert_eq!(fx.srv.drop_counts()[crate::DropReason::FastPathRxRewind], 1);
+        assert_eq!(fx.srv.stream_state(fx.sid).unwrap().readable_bytes(), 0, "the application reads past a gap");
     }
 
     #[test]

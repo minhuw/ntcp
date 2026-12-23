@@ -833,6 +833,33 @@ fn a_pure_ack_brings_a_connection_with_unread_data_back() {
     assert_eq!(read_all_len(&mut h.server, s), b"unread");
 }
 
+/// Newer data in the stack than with the adapter, which no way in may lead to: a return would have
+/// the reads swap the two.
+#[test]
+fn a_return_is_refused_while_older_data_waits_with_the_adapter() {
+    let mut h = pair(false, false, 7389);
+    let (slot, core) = (h.server_core_slot(), h.server_core());
+    let data = make_pattern(900, 5, 1);
+    unread_request(&mut h, &data[..400]);
+    assert!(h.server.endpoint.fast_path_invalidate_slot(slot).is_some() && !h.server_fast_ok());
+    let now = h.tick(1_000);
+    h.client.write_turn(h.c, &data[400..], true, || now).unwrap();
+    let frame = h.to_server.borrow_mut().pop_front().unwrap();
+    let ip = ntcp::IpMetadata { source: [10, 99, 0, 1].into(), destination: [10, 99, 0, 2].into() };
+    h.server.endpoint.input(now, ip, &frame[34..]).unwrap();
+    // The ACK leaves, so that nothing else stands against a return.
+    let now = h.tick(DELACK_US + 1_000);
+    h.server.drive_step(now, BUDGET);
+    assert_eq!((unread_in(&h), h.server_fast_ok()), ((500, 400), false));
+
+    let refused = |h: &FastPathHarness| h.server.fast_path_stats().graduate_reject_count(FastPathGraduateRejectReason::PendingFastState);
+    let before = refused(&h);
+    h.server.maybe_graduate_fast_path(core);
+    assert!(!h.server_fast_ok());
+    assert_eq!(refused(&h), before + 1);
+    assert!(h.read_server_str() == data);
+}
+
 /// A prune cuts the window's ceiling to two segments. What was offered before may not be taken back,
 /// and the fast path cannot offer more than its ceiling, so the connection stays off until the peer
 /// has used it up.

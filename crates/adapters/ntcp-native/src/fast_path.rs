@@ -4079,6 +4079,11 @@ impl<P: PacketIo> Network<P> {
         };
         let max_payload_bytes = u32::from(max_flights).saturating_mul(u32::from(max_flight_payload));
         match self.endpoint.fast_path_check_graduation(core, max_flights, max_flight_payload, max_payload_bytes) {
+            // Reads take the stack's data first on the fast path. What is unread here is older, as
+            // the connection is off it, so a return would swap the two.
+            Ok(()) if self.has_pending_fast_rx_slot(cmeta.conn_slot as usize) => {
+                self.record_graduate_reject(core, idx, FastPathGraduateRejectReason::PendingFastState);
+            }
             Ok(()) => {
                 self.clear_conn_reject_logged(idx);
                 self.try_graduate_with_cold_flights(core);
@@ -4423,7 +4428,7 @@ impl<P: PacketIo> Network<P> {
             if self.endpoint.fast_path_unread(core_slot) != 0 {
                 let fast_path = self.fast_path.as_deref_mut().unwrap();
                 let conn_slot = fast_path.core_to_native[idx].conn_slot as usize;
-                debug_assert!(!fast_path.conn_has_pending_rx(conn_slot), "unread data older than the stack's");
+                debug_assert!(!fast_path.conn_has_pending_rx(conn_slot), "maybe_graduate_fast_path refuses this");
                 fast_path.mark_long_read(conn_slot);
             }
         } else {
