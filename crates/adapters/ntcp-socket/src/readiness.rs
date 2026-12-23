@@ -244,7 +244,8 @@ pub fn dup_epoll(fd: i32, new: i32) -> Result<()> {
 /// For `close`: whether it needs `close_epoll`. If not, forgets the descriptor.
 pub fn closing_epoll(fd: i32) -> bool {
     if tracked_epoll(fd) || inherited(&NAMED, fd) && undisturbed(0) { return true; }
-    KNOWN.remove(fd);
+    // A vfork child closes a descriptor of its own, but this table is its parent's.
+    if inherited(&KNOWN, fd) && !child() { KNOWN.remove(fd); }
     false
 }
 pub fn close_epoll(fd: i32) -> Result<()> {
