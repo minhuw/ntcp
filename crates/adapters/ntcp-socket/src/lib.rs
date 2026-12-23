@@ -28,6 +28,7 @@ macro_rules! boundary_entry {
     };
 }
 
+mod bell;
 mod config;
 mod fd_table;
 mod ip;
@@ -786,7 +787,7 @@ pub unsafe extern "C" fn ntcp_managed_close(fd: i32) -> i32 {
     }
     if let Some(_native) = NativeMutation::enter()
         && !inherited(&SOCKET_FDS, fd)
-        && !readiness::tracked_epoll(fd)
+        && !readiness::closing_epoll(fd)
     {
         return unsafe { syscall(SYS_close, fd) as i32 };
     }
@@ -1345,10 +1346,12 @@ fn duplicate_registered(fd: i32, new: Option<i32>, cmd: i32, arg: c_ulong) -> Re
     if INTERNAL.with(Cell::get) {
         return raw(kernel()).map(|fd| (fd, false));
     }
+    let epoll = readiness::known_epoll(fd);
+    let onto_epoll = new.is_some_and(readiness::known_epoll);
     if let Some(_native) = NativeMutation::enter()
         && !inherited(&SOCKET_FDS, fd)
-        && !readiness::tracked_epoll(fd)
-        && new.is_none_or(|n| !inherited(&SOCKET_FDS, n) && !readiness::tracked_epoll(n))
+        && !epoll
+        && new.is_none_or(|n| !inherited(&SOCKET_FDS, n) && !onto_epoll)
     {
         return raw(kernel()).map(|fd| (fd, false));
     }
@@ -1360,7 +1363,6 @@ fn duplicate_registered(fd: i32, new: Option<i32>, cmd: i32, arg: c_ulong) -> Re
         let _mutation = Mutation::enter();
         #[cfg(test)]
         run_hook(&DUP_AFTER_MUTATION);
-        if readiness::is_epoll(fd)? { return Err(EOPNOTSUPP); }
         if new == Some(fd) {
             let registered = tokens.get(&fd).is_some_and(|t| t.matches(fd));
             return raw(kernel()).map(|fd| (fd, registered));
@@ -1409,6 +1411,10 @@ fn duplicate_registered(fd: i32, new: Option<i32>, cmd: i32, arg: c_ulong) -> Re
             tokens.insert(result as i32, t);
         }
         if let Some(n) = new { readiness::close_epoll(n)?; }
+        if epoll && let Err(e) = readiness::dup_epoll(fd, result as i32) {
+            unsafe { syscall(SYS_close, result); }
+            return Err(e);
+        }
         (result, last.filter(|id| Some(*id) != source), source.is_some())
     };
     let _ = finish_close(last);
@@ -2017,6 +2023,8 @@ boundary_entry!(__recvfrom_chk, "ntcp_c___recvfrom_chk", (fd: i32, p: *mut c_voi
 pub extern "C" fn ntcp_boundary_fd(fd: i32) -> i32 { inherited(&SOCKET_FDS, fd) as i32 }
 #[unsafe(no_mangle)]
 pub extern "C" fn ntcp_boundary_epoll(fd: i32) -> i32 { readiness::tracked_epoll(fd) as i32 }
+#[unsafe(no_mangle)]
+pub extern "C" fn ntcp_boundary_epoll_close(fd: i32) -> i32 { readiness::closing_epoll(fd) as i32 }
 #[unsafe(no_mangle)]
 pub extern "C" fn ntcp_stdio_id(fd: i32) -> u64 {
     let mut id = 0;

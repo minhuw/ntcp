@@ -45,7 +45,7 @@ int main(int argc, char **argv) {
     events(ep, (1u << 8) | (1u << 9), 2); CHECK(!epoll_wait(ep, out, 8, 0));
     MOD(ep, one, EPOLLOUT | EPOLLONESHOT, 10); events(ep, 1u << 10, 1); CHECK(!epoll_wait(ep, out, 8, 0));
     DEL(ep, one); CHECK(!close(one)); MOD(ep, fd, EPOLLOUT, 6); CHECK(!munmap(bad, page));
-    if (managed) CHECK_ERRNO(dup(ep), EOPNOTSUPP);
+    int twin = dup(ep); CHECK(twin >= 0 && !close(twin));
     MOD(ep, fd, EPOLLOUT | EPOLLET, 13); events(ep, 1u << 13, 1); CHECK(!epoll_wait(ep, out, 8, 0));
     MOD(ep, fd, EPOLLOUT | EPOLLET, 14); events(ep, 1u << 14, 1); CHECK(!epoll_wait(ep, out, 8, 0));
     MOD(ep, fd, EPOLLOUT, 6); events(ep, 1u << 6, 1); events(ep, 1u << 6, 1);

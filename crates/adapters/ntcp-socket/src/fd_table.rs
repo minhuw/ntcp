@@ -96,6 +96,17 @@ impl FdTable {
         self.entry(fd).unwrap().fetch_add(1, Ordering::AcqRel);
         Ok(fd)
     }
+    /// As a set: `insert` and `remove` may be repeated.
+    pub(crate) fn insert(&self, fd: i32) -> Result<()> {
+        if fd < 0 || self.entry(fd as usize).is_none() { self.grow_within(fd, nofile_limit()?)?; }
+        if self.entry(fd as usize).unwrap().swap(1, Ordering::AcqRel) == 0 { self.live[locate(fd as usize).0].fetch_add(1, Ordering::AcqRel); }
+        Ok(())
+    }
+    pub(crate) fn remove(&self, fd: i32) {
+        if fd >= 0 && self.entry(fd as usize).is_some_and(|e| e.swap(0, Ordering::AcqRel) != 0) {
+            self.live[locate(fd as usize).0].fetch_sub(1, Ordering::AcqRel);
+        }
+    }
     pub(crate) fn release(&self, fd: usize) {
         let claims = self.entry(fd).expect("released fd was never reserved").fetch_sub(1, Ordering::AcqRel);
         assert_ne!(claims, 0, "released fd {fd} has no claim");
@@ -143,6 +154,9 @@ mod tests {
 
         let t = FdTable::new();
         assert_eq!((t.reserve_within(1000, 1000), t.reserve_within(999, 1000), t.reserve_within(1000, 1000), t.reserve_within(1024, 1000)), (Err(EMFILE), Ok(999), Ok(1000), Err(EMFILE)));
+        let set = FdTable::new();
+        for _ in 0..2 { set.insert(3).unwrap(); set.insert(70).unwrap(); set.insert(3).unwrap(); assert!(set.contains(3) && set.contains(70)); set.remove(3); set.remove(3); set.remove(70); set.remove(-1); assert!(!set.any() && !set.contains(3)); }
+        assert_eq!(set.insert(-1), Err(EBADF));
         let fresh = FdTable::new();
         let limit = nofile_limit().unwrap();
         if limit < i32::MAX as rlim_t { assert_eq!(fresh.reserve(limit as i32), Err(EMFILE)); }

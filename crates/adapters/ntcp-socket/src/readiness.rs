@@ -1,4 +1,5 @@
 use crate::*;
+use bell::Bell;
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
@@ -39,16 +40,23 @@ fn eligible_bits(r: &Registration, ready: u32, observed: [u64; 5]) -> u32 {
     })
 }
 
+#[derive(Default)]
 struct Epoll {
-    slot: usize,
-    retained: i32,
-    dev: dev_t,
-    ino: ino_t,
+    /// The descriptors that name it: `dup` makes more than one.
+    names: BTreeSet<i32>,
+    tracked: Option<Tracked>,
     regs: BTreeMap<(i32, u64), Registration>,
     generation: u64,
     ready: VecDeque<((i32, u64), u64)>,
     changes: u64,
     native_first: bool,
+}
+/// What an epoll has once a socket of ours has joined it, or an epoll with one. From then on
+/// the waits on it are ours.
+struct Tracked {
+    dev: dev_t,
+    ino: ino_t,
+    bell: Arc<Bell>,
 }
 
 impl Epoll {
@@ -61,48 +69,102 @@ impl Epoll {
             self.ready.retain(|&(k, g)| regs.get(&k).is_some_and(|r| r.queued && r.generation == g));
         }
     }
+}
+impl Tracked {
     fn matches(&self, fd: i32) -> bool {
         let mut st: stat = unsafe { std::mem::zeroed() };
         unsafe { syscall(SYS_fstat, fd, &mut st) == 0 && st.st_dev == self.dev && st.st_ino == self.ino }
     }
 }
 
-impl Drop for Epoll {
-    fn drop(&mut self) {
-        EPOLL_FDS.release(self.slot);
-        unsafe { syscall(SYS_close, self.retained); }
-    }
-}
-
+/// The epolls that need more than the kernel's part. Each has a key of its own.
 struct Registry {
-    epolls: BTreeMap<i32, Epoll>,
-    watched: BTreeSet<(u64, i32, i32)>,
+    epolls: BTreeMap<u64, Epoll>,
+    names: BTreeMap<i32, u64>,
+    watched: BTreeSet<bell::Place>,
+    /// Epolls in epolls, as (inner, outer).
+    nested: BTreeSet<(u64, u64)>,
+    next: u64,
 }
 
 impl Registry {
     const fn new() -> Self {
-        Self { epolls: BTreeMap::new(), watched: BTreeSet::new() }
+        Self { epolls: BTreeMap::new(), names: BTreeMap::new(), watched: BTreeSet::new(), nested: BTreeSet::new(), next: 0 }
     }
-    fn span(id: u64) -> std::ops::RangeInclusive<(u64, i32, i32)> {
-        (id, i32::MIN, i32::MIN)..=(id, i32::MAX, i32::MAX)
+    fn span(id: u64) -> std::ops::RangeInclusive<bell::Place> {
+        (id, 0, i32::MIN)..=(id, u64::MAX, i32::MAX)
     }
-    fn each_watcher(&mut self, id: u64, mut f: impl FnMut(i32, i32, &mut Registration)) {
-        for &(_, epfd, fd) in self.watched.range(Self::span(id)) {
-            let r = self.epolls.get_mut(&epfd).and_then(|ep| ep.regs.get_mut(&(fd, id))).expect("indexed epoll registration");
-            f(epfd, fd, r);
+    fn each_watcher(&mut self, id: u64, mut f: impl FnMut(u64, i32, &mut Registration)) {
+        for &(_, key, fd) in self.watched.range(Self::span(id)) {
+            let r = self.epolls.get_mut(&key).and_then(|ep| ep.regs.get_mut(&(fd, id))).expect("indexed epoll registration");
+            f(key, fd, r);
         }
     }
-    fn register(&mut self, epfd: i32, key: (i32, u64), r: Registration) -> Result<()> {
-        let ep = self.epolls.get_mut(&epfd).expect("tracked epoll");
+    fn tracked(&self, fd: i32) -> Option<(u64, &Tracked)> {
+        let &key = self.names.get(&fd)?;
+        Some((key, self.epolls[&key].tracked.as_ref()?))
+    }
+    fn bell(&self, key: u64) -> Result<&Arc<Bell>> {
+        Ok(&self.epolls.get(&key).and_then(|ep| ep.tracked.as_ref()).ok_or(EBADF)?.bell)
+    }
+    fn name(&mut self, fd: i32, key: u64) -> Result<()> {
+        self.forget(fd);
+        NAMED.insert(fd)?;
+        let ep = self.epolls.get_mut(&key).expect("known epoll");
+        if ep.tracked.is_some() && let Err(e) = EPOLL_FDS.insert(fd) {
+            NAMED.remove(fd);
+            return Err(e);
+        }
+        ep.names.insert(fd);
+        self.names.insert(fd, key);
+        Ok(())
+    }
+    /// The epoll behind a descriptor, which may be new to us.
+    fn epoll(&mut self, fd: i32) -> Result<u64> {
+        if let Some(&key) = self.names.get(&fd) { return Ok(key); }
+        let key = self.next;
+        self.epolls.insert(key, Epoll::default());
+        if let Err(e) = self.name(fd, key) {
+            self.epolls.remove(&key);
+            return Err(e);
+        }
+        self.next += 1;
+        Ok(key)
+    }
+    /// Makes the waits on an epoll ours, and those on the epolls that contain it.
+    fn track(&mut self, key: u64, fd: i32) -> Result<()> {
+        let ep = self.epolls.get_mut(&key).expect("known epoll");
+        if ep.tracked.is_some() { return Ok(()); }
+        let mut st: stat = unsafe { std::mem::zeroed() };
+        raw(unsafe { syscall(SYS_fstat, fd, &mut st) })?;
+        // The names come first: who hears the bell must find that the epoll is ours.
+        let hung = ep.names.iter().try_for_each(|&name| EPOLL_FDS.insert(name)).and_then(|()| Bell::hang(fd));
+        match hung {
+            Ok(bell) => ep.tracked = Some(Tracked { dev: st.st_dev, ino: st.st_ino, bell }),
+            Err(e) => {
+                for &name in &ep.names { EPOLL_FDS.remove(name); }
+                return Err(e);
+            }
+        }
+        let outer: Vec<_> = self.nested.range((key, 0)..=(key, u64::MAX)).map(|&(_, outer)| outer).collect();
+        for outer in outer {
+            let fd = *self.epolls[&outer].names.first().expect("a known epoll has a name");
+            self.track(outer, fd)?;
+        }
+        Ok(())
+    }
+    fn register(&mut self, epoll: u64, key: (i32, u64), r: Registration) -> Result<()> {
+        let ep = self.epolls.get_mut(&epoll).expect("tracked epoll");
         if ep.regs.contains_key(&key) {
             return Err(EEXIST);
         }
         ep.regs.insert(key, r);
-        self.watched.insert((key.1, epfd, key.0));
+        self.watched.insert((key.1, epoll, key.0));
         Ok(())
     }
-    fn queue(&mut self, epfd: i32, key: (i32, u64)) {
-        if let Some(ep) = self.epolls.get_mut(&epfd)
+    /// Puts a registration on the ready list. The next look tells whether it belongs there.
+    fn queue(&mut self, epoll: u64, key: (i32, u64)) {
+        if let Some(ep) = self.epolls.get_mut(&epoll)
             && let Some(r) = ep.regs.get_mut(&key)
             && !r.queued
         {
@@ -110,45 +172,112 @@ impl Registry {
             ep.ready.push_back((key, r.generation));
         }
     }
-    fn unregister(&mut self, epfd: i32, key: (i32, u64)) -> Option<Registration> {
-        let removed = self.epolls.get_mut(&epfd)?.regs.remove(&key)?;
-        self.watched.remove(&(key.1, epfd, key.0));
+    /// Lets the runtime ring for a registration that has just been armed.
+    fn arm(&mut self, epoll: u64, key: (i32, u64)) {
+        self.queue(epoll, key);
+        let ep = &self.epolls[&epoll];
+        let bell = &ep.tracked.as_ref().expect("tracked epoll").bell;
+        bell::watch((key.1, epoll, key.0), awaited_bits(ep.regs[&key].events), bell);
+    }
+    fn unregister(&mut self, epoll: u64, key: (i32, u64)) -> Option<Registration> {
+        let ep = self.epolls.get_mut(&epoll)?;
+        let removed = ep.regs.remove(&key)?;
+        self.watched.remove(&(key.1, epoll, key.0));
+        bell::unwatch((key.1, epoll, key.0));
+        if ep.regs.is_empty() && let Some(tracked) = &ep.tracked { tracked.bell.silence(); }
         Some(removed)
     }
-    fn remove(&mut self, epfd: i32) -> Option<Epoll> {
-        let ep = self.epolls.remove(&epfd)?;
+    /// A descriptor has gone, and with the last one the epoll.
+    fn forget(&mut self, fd: i32) {
+        let Some(key) = self.names.remove(&fd) else { return };
+        NAMED.remove(fd);
+        EPOLL_FDS.remove(fd);
+        let ep = self.epolls.get_mut(&key).expect("known epoll");
+        ep.names.remove(&fd);
+        if ep.names.is_empty() { self.remove(key); }
+    }
+    fn remove(&mut self, key: u64) {
+        let Some(ep) = self.epolls.remove(&key) else { return };
+        self.nested.retain(|&(inner, outer)| inner != key && outer != key);
         for &(fd, id) in ep.regs.keys() {
-            self.watched.remove(&(id, epfd, fd));
+            self.watched.remove(&(id, key, fd));
+            bell::unwatch((id, key, fd));
         }
-        Some(ep)
+        for r in ep.regs.values().filter(|r| r.exclusive_grant != 0) { release_exclusive(self, r.id); }
     }
 }
 
+/// Descriptors of epolls from `epoll_create*`. They cost a program that never uses a socket of
+/// ours this entry and nothing else.
+static KNOWN: FdTable = FdTable::new();
+/// Descriptors of the epolls in the registry.
+static NAMED: FdTable = FdTable::new();
+/// Those of tracked epolls.
 static EPOLL_FDS: FdTable = FdTable::new();
 static EPOLLS: Mutex<Registry> = Mutex::new(Registry::new());
-
-pub fn is_epoll(fd: i32) -> Result<bool> {
-    if !inherited(&EPOLL_FDS, fd) {
-        return Ok(false);
-    }
-    mutation_context()?;
-    Ok(EPOLLS.lock().map_err(|_| EIO)?.epolls.contains_key(&fd))
-}
 
 pub fn tracked_epoll(fd: i32) -> bool {
     inherited(&EPOLL_FDS, fd)
 }
+/// The key of a tracked epoll.
+fn tracked_key(fd: i32) -> Result<Option<u64>> {
+    if !tracked_epoll(fd) {
+        return Ok(None);
+    }
+    mutation_context()?;
+    Ok(EPOLLS.lock().map_err(|_| EIO)?.tracked(fd).map(|(key, _)| key))
+}
+/// Whether we can keep books: not in a signal handler that has interrupted us, `depth` calls
+/// deep, and not in a forked child, which has the descriptors but not our threads.
+fn undisturbed(depth: usize) -> bool { DEPTH.with(Cell::get) <= depth && !child() }
 
+/// For `dup`: an epoll whose descriptors we follow.
+pub fn known_epoll(fd: i32) -> bool {
+    tracked_epoll(fd) || (inherited(&KNOWN, fd) || inherited(&NAMED, fd)) && undisturbed(1)
+}
+pub fn dup_epoll(fd: i32, new: i32) -> Result<()> {
+    let mut map = EPOLLS.lock().map_err(|_| EIO)?;
+    let key = map.epoll(fd)?;
+    map.name(new, key)
+}
+/// For `close`: whether it needs `close_epoll`. If not, forgets the descriptor.
+pub fn closing_epoll(fd: i32) -> bool {
+    if tracked_epoll(fd) || inherited(&NAMED, fd) && undisturbed(0) { return true; }
+    KNOWN.remove(fd);
+    false
+}
 pub fn close_epoll(fd: i32) -> Result<()> {
-    if !inherited(&EPOLL_FDS, fd) {
+    KNOWN.remove(fd);
+    if !inherited(&NAMED, fd) {
         return Ok(());
     }
-    is_epoll(fd)?;
-    let mut map = EPOLLS.lock().map_err(|_| EIO)?;
-    if let Some(ep) = map.remove(fd) {
-        for r in ep.regs.values().filter(|r| r.exclusive_grant != 0) {
-            release_exclusive(&mut map, r.id);
+    mutation_context()?;
+    EPOLLS.lock().map_err(|_| EIO)?.forget(fd);
+    Ok(())
+}
+fn created_epoll(fd: c_long) -> Result<i64> {
+    let fd = raw(fd)? as i32;
+    if !matches!(CONFIG.get(), Some(Ok(None))) {
+        // A name that the program has closed behind our back.
+        if inherited(&NAMED, fd) && undisturbed(1) { close_epoll(fd)?; }
+        if let Err(e) = KNOWN.insert(fd) {
+            unsafe { syscall(SYS_close, fd); }
+            return Err(e);
         }
+    }
+    Ok(fd as i64)
+}
+/// Follows an epoll that has joined or left another one.
+fn nest(outer_fd: i32, op: i32, inner_fd: i32) -> Result<()> {
+    let mut map = EPOLLS.lock().map_err(|_| EIO)?;
+    let (inner, outer) = (map.epoll(inner_fd)?, map.epoll(outer_fd)?);
+    match op {
+        EPOLL_CTL_ADD => {
+            map.nested.insert((inner, outer));
+            if map.epolls[&inner].tracked.is_some() { map.track(outer, outer_fd)?; }
+        }
+        EPOLL_CTL_DEL => { map.nested.remove(&(inner, outer)); }
+        _ => (),
     }
     Ok(())
 }
@@ -156,14 +285,14 @@ pub fn close_epoll(fd: i32) -> Result<()> {
 pub fn closed(id: u64) {
     if let Ok(mut map) = EPOLLS.lock() {
         let watchers: Vec<_> = map.watched.range(Registry::span(id)).copied().collect();
-        for (_, epfd, fd) in watchers {
-            map.unregister(epfd, (fd, id));
+        for (_, key, fd) in watchers {
+            map.unregister(key, (fd, id));
         }
     }
 }
 
-fn claim_exclusive(map: &mut Registry, epfd: i32, key: (i32, u64), observed: [u64; 5], ready: u32) {
-    map.each_watcher(key.1, |other_epfd, fd, r| {
+fn claim_exclusive(map: &mut Registry, epoll: u64, key: (i32, u64), observed: [u64; 5], ready: u32) {
+    map.each_watcher(key.1, |other, fd, r| {
         if r.events & EPOLLEXCLUSIVE as u32 == 0 {
             return;
         }
@@ -173,7 +302,7 @@ fn claim_exclusive(map: &mut Registry, epfd: i32, key: (i32, u64), observed: [u6
                 continue;
             }
             r.exclusive_seen[i] = Some(observed[i]);
-            if (other_epfd, fd) == (epfd, key.0) {
+            if (other, fd) == (epoll, key.0) {
                 r.exclusive_grant |= bit;
             } else {
                 r.exclusive_grant &= !bit;
@@ -184,16 +313,17 @@ fn claim_exclusive(map: &mut Registry, epfd: i32, key: (i32, u64), observed: [u6
 
 fn release_exclusive(map: &mut Registry, id: u64) {
     let mut reopened = Vec::new();
-    map.each_watcher(id, |epfd, fd, r| {
+    map.each_watcher(id, |epoll, fd, r| {
         if r.events & EPOLLEXCLUSIVE as u32 != 0 {
             r.seen = None;
             r.exclusive_grant = 0;
             r.exclusive_seen = [None; 5];
-            reopened.push((epfd, (fd, id)));
+            reopened.push((epoll, (fd, id)));
         }
     });
-    for (epfd, key) in reopened {
-        map.queue(epfd, key);
+    for (epoll, key) in reopened {
+        map.queue(epoll, key);
+        bell::renew((key.1, epoll, key.0));
     }
 }
 
@@ -253,17 +383,11 @@ impl WaitSignals {
     }
 }
 
-fn wait_slice_ms(deadline: Option<Instant>, immediate: bool, max_ms: i32) -> i32 {
-    if immediate {
-        0
-    } else if let Some(d) = deadline {
-        d.saturating_duration_since(Instant::now())
-            .as_nanos()
-            .div_ceil(1_000_000)
-            .min(max_ms as u128) as i32
-    } else {
-        max_ms
-    }
+/// Milliseconds until the deadline for `epoll_pwait`, rounded up; -1 without one.
+fn wait_ms(deadline: Option<Instant>) -> i32 {
+    deadline.map_or(-1, |d| {
+        d.saturating_duration_since(Instant::now()).as_nanos().div_ceil(1_000_000).min(i32::MAX as u128) as i32
+    })
 }
 
 fn wait_slice_timespec(deadline: Option<Instant>, immediate: bool, max: Duration) -> timespec {
@@ -313,12 +437,12 @@ fn check_poll_size(n: nfds_t, size: usize) {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ntcp_managed_epoll_create(size: i32) -> i32 {
-    ffi(|| if size <= 0 { Err(EINVAL) } else { raw(unsafe { syscall(SYS_epoll_create, size) }) }) as i32
+    ffi(|| if size <= 0 { Err(EINVAL) } else { created_epoll(unsafe { syscall(SYS_epoll_create, size) }) }) as i32
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ntcp_managed_epoll_create1(flags: i32) -> i32 {
-    ffi(|| raw(unsafe { syscall(SYS_epoll_create1, flags) })) as i32
+    ffi(|| created_epoll(unsafe { syscall(SYS_epoll_create1, flags) })) as i32
 }
 
 #[unsafe(no_mangle)]
@@ -328,7 +452,11 @@ pub unsafe extern "C" fn ntcp_managed_epoll_ctl(epfd: i32, op: i32, fd: i32, p: 
         (EPOLLIN | EPOLLOUT | EPOLLERR | EPOLLHUP | EPOLLWAKEUP | EPOLLET | EPOLLEXCLUSIVE) as u32;
     ffi(|| {
         let Some(id) = owned(fd)? else {
-            return if is_epoll(fd)? { Err(EOPNOTSUPP) } else { raw(unsafe { syscall(SYS_epoll_ctl, epfd, op, fd, p) }) };
+            let epoll = known_epoll(fd);
+            if epoll { mutation_context()?; }
+            let done = raw(unsafe { syscall(SYS_epoll_ctl, epfd, op, fd, p) })?;
+            if epoll { nest(epfd, op, fd)?; }
+            return Ok(done);
         };
         if fd == epfd {
             return Err(EINVAL);
@@ -350,44 +478,22 @@ pub unsafe extern "C" fn ntcp_managed_epoll_ctl(epfd: i32, op: i32, fd: i32, p: 
             return Err(EBADF);
         }
         let mut map = EPOLLS.lock().map_err(|_| EIO)?;
-        if map.epolls.get(&epfd).is_some_and(|ep| !ep.matches(epfd)) {
-            map.remove(epfd);
+        if map.tracked(epfd).is_some_and(|(_, tracked)| !tracked.matches(epfd)) {
+            map.forget(epfd);
         }
-        if let std::collections::btree_map::Entry::Vacant(vacant) = map.epolls.entry(epfd) {
+        let tracked = map.tracked(epfd).map(|(key, _)| key);
+        let epoll = if let Some(epoll) = tracked { epoll } else {
             validate_epfd(epfd)?;
             match op {
                 EPOLL_CTL_ADD => {}
                 EPOLL_CTL_MOD | EPOLL_CTL_DEL => return Err(ENOENT),
                 _ => return Err(EINVAL),
             }
-            let retained = raw(unsafe { syscall(SYS_fcntl, epfd, F_DUPFD_CLOEXEC, 0) })? as i32;
-            let slot = match reserve_fd(&EPOLL_FDS, epfd) {
-                Ok(slot) => slot,
-                Err(e) => {
-                    unsafe { syscall(SYS_close, retained); }
-                    return Err(e);
-                }
-            };
-            let mut st: stat = unsafe { std::mem::zeroed() };
-            if unsafe { syscall(SYS_fstat, epfd, &mut st) } < 0 {
-                let e = errno();
-                EPOLL_FDS.release(slot);
-                unsafe { syscall(SYS_close, retained); }
-                return Err(e);
-            }
-            vacant.insert(Epoll {
-                slot,
-                retained,
-                dev: st.st_dev,
-                ino: st.st_ino,
-                regs: BTreeMap::new(),
-                generation: 0,
-                ready: VecDeque::new(),
-                changes: 0,
-                native_first: false,
-            });
-        }
-        let ep = map.epolls.get_mut(&epfd).unwrap();
+            let epoll = map.epoll(epfd)?;
+            map.track(epoll, epfd)?;
+            epoll
+        };
+        let ep = map.epolls.get_mut(&epoll).unwrap();
         ep.generation = ep.generation.wrapping_add(1);
         let key = (fd, id);
         let reg = Registration {
@@ -402,19 +508,21 @@ pub unsafe extern "C" fn ntcp_managed_epoll_ctl(epfd: i32, op: i32, fd: i32, p: 
             queued: false,
         };
         match op {
-            EPOLL_CTL_ADD => { map.register(epfd, key, reg)?; map.queue(epfd, key); }
+            EPOLL_CTL_ADD => { map.register(epoll, key, reg)?; map.arm(epoll, key); }
             EPOLL_CTL_MOD => {
                 let r = ep.regs.get_mut(&key).ok_or(ENOENT)?;
                 if r.events & EPOLLEXCLUSIVE as u32 != 0 { return Err(EINVAL); }
                 *r = reg;
-                map.queue(epfd, key);
+                map.arm(epoll, key);
             }
             EPOLL_CTL_DEL => {
-                let removed = map.unregister(epfd, key).ok_or(ENOENT)?;
+                let removed = map.unregister(epoll, key).ok_or(ENOENT)?;
                 if removed.exclusive_grant != 0 { release_exclusive(&mut map, removed.id); }
             }
             _ => return Err(EINVAL),
         }
+        // The runtime rings if it finds the socket ready. It knows nothing of what a peek has read.
+        if op != EPOLL_CTL_DEL && tokens.buffered(id) != 0 { map.bell(epoll)?.ring(); }
         Ok(0)
     }) as i32
 }
@@ -446,132 +554,189 @@ fn ready_changes_call(since: u64, probe: Vec<u64>) -> Result<Reply> {
     runtime().and_then(|rt| rt.call(0, Op::ReadyChanges(since, probe)))
 }
 
-/// Waits on an epoll that holds sockets of ours.
-unsafe fn epwait(epfd: i32, p: *mut epoll_event, max: i32, timeout: Option<Duration>, mask: *const sigset_t) -> Result<i64> {
+#[derive(Default)]
+struct Look {
+    delivered: usize,
+    /// Events are left, for a later wait or for others.
+    waiting: bool,
+    /// A registration came in between, so its state is still unknown.
+    unprobed: bool,
+    /// The bell's count when the look began.
+    rings: u64,
+}
+
+/// Looks at the sockets in an epoll and writes the events of up to `room` of them to `p`.
+/// `Bell::leave` must follow.
+unsafe fn look(epoll: u64, p: *mut epoll_event, room: usize) -> Result<Look> {
+    let (rings, since, probe) = {
+        let mut map = EPOLLS.lock().map_err(|_| EIO)?;
+        let rings = map.bell(epoll)?.rings();
+        let ep = map.epolls.get_mut(&epoll).ok_or(EBADF)?;
+        if ep.regs.is_empty() { return Ok(Look { rings, ..Look::default() }); }
+        ep.compact();
+        let mut ids: Vec<u64> = ep.ready.iter().filter_map(|&(k, g)| ep.queued(k, g).map(|r| r.id)).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        (rings, ep.changes, ids)
+    };
+    let reply = ready_changes_call(since, probe)?;
+    let states: HashMap<u64, (i32, [u64; 5])> = reply.ready.iter().map(|&(id, bits, obs)| (id, (bits, obs))).collect();
+    let tokens = TOKENS.lock().map_err(|_| EIO)?;
+    let mut map = EPOLLS.lock().map_err(|_| EIO)?;
+    if !map.epolls.contains_key(&epoll) {
+        return Err(EBADF);
+    }
+    let woken: Vec<(i32, u64)> = if reply.value != 0 {
+        map.epolls[&epoll].regs.keys().copied().collect()
+    } else {
+        reply.ready.iter()
+            .flat_map(|&(id, ..)| map.watched.range(Registry::span(id)))
+            .filter(|&&(_, w, _)| w == epoll)
+            .map(|&(id, _, fd)| (fd, id))
+            .collect()
+    };
+    for key in woken { map.queue(epoll, key); }
+    let ep = map.epolls.get_mut(&epoll).unwrap();
+    ep.changes = reply.timeout_us;
+    enum Action { Stale, Drop, Keep, Deliver([u64; 5], u32) }
+    let entries: Vec<_> = ep.ready.drain(..).collect();
+    let (mut plan, mut output, mut unprobed) = (Vec::with_capacity(entries.len()), Vec::new(), false);
+    for &(key, generation) in &entries {
+        let Some(r) = ep.queued(key, generation) else { plan.push(Action::Stale); continue; };
+        if !r.armed || !tokens.of(r.id).any(|(fd, t)| t.matches(fd)) { plan.push(Action::Drop); continue; }
+        let Some(&(bits, observed)) = states.get(&r.id) else { unprobed = true; plan.push(Action::Keep); continue; };
+        if bits < 0 { plan.push(Action::Drop); continue; }
+        let value = bits as u32 | if tokens.buffered(r.id) != 0 { EPOLLIN as u32 } else { 0 };
+        let ready = value & awaited_bits(r.events);
+        let claim = eligible_bits(r, ready, observed);
+        if claim == 0 {
+            plan.push(Action::Drop);
+        } else if output.len() == room {
+            plan.push(Action::Keep);
+        } else {
+            output.push(epoll_event { events: reported_bits(r.events, ready), u64: r.data });
+            plan.push(Action::Deliver(observed, claim));
+        }
+    }
+    if let Err(e) = store_array(p, &output) {
+        map.epolls.get_mut(&epoll).unwrap().ready.extend(entries);
+        return Err(e);
+    }
+    for (&(key, generation), action) in entries.iter().zip(plan) {
+        match action {
+            Action::Stale => (),
+            Action::Drop => map.epolls.get_mut(&epoll).unwrap().regs.get_mut(&key).unwrap().queued = false,
+            Action::Keep => map.epolls.get_mut(&epoll).unwrap().ready.push_back((key, generation)),
+            Action::Deliver(observed, claim) => {
+                if map.epolls[&epoll].regs[&key].events & EPOLLEXCLUSIVE as u32 != 0 {
+                    claim_exclusive(&mut map, epoll, key, observed, claim);
+                }
+                let ep = map.epolls.get_mut(&epoll).unwrap();
+                let r = ep.regs.get_mut(&key).unwrap();
+                r.seen = Some(observed);
+                if r.events & EPOLLONESHOT as u32 != 0 {
+                    r.armed = false;
+                    bell::unwatch((key.1, epoll, key.0));
+                }
+                if r.armed && r.events & EPOLLET as u32 == 0 {
+                    ep.ready.push_back((key, generation));
+                } else {
+                    r.queued = false;
+                }
+            }
+        }
+    }
+    let waiting = !map.epolls[&epoll].ready.is_empty();
+    Ok(Look { delivered: output.len(), waiting, unprobed, rings })
+}
+
+/// Makes the kernel's view of an epoll exact: it is readable if one of our sockets in it has
+/// an event, and otherwise only for the kernel's own part or for later news. Returns the look
+/// that found this, or None if the epoll holds nothing of ours.
+fn settle(epoll: u64) -> Result<Option<Look>> {
+    settle_inner(epoll)?;
+    loop {
+        let Ok(bell) = EPOLLS.lock().map_err(|_| EIO)?.bell(epoll).cloned() else { return Ok(None) };
+        let seen = match unsafe { look(epoll, ptr::null_mut(), 0) } {
+            Err(EBADF) => return Ok(None),
+            seen => seen?,
+        };
+        bell.leave(seen.waiting, false, seen.rings);
+        if !seen.unprobed { return Ok(Some(seen)); }
+    }
+}
+fn settle_inner(epoll: u64) -> Result<()> {
+    let inner: Vec<u64> = {
+        let map = EPOLLS.lock().map_err(|_| EIO)?;
+        map.nested.iter().filter(|&&(_, outer)| outer == epoll).map(|&(inner, _)| inner).collect()
+    };
+    inner.into_iter().try_for_each(|inner| settle(inner).map(|_| ()))
+}
+
+/// The kernel's part of a wait: its events, and whether the bell was among them.
+unsafe fn kernel_wait(epfd: i32, p: *mut epoll_event, room: usize, ms: i32, mask: *const u64) -> Result<(usize, bool)> {
+    let n = raw(unsafe { syscall(SYS_epoll_pwait, epfd, p, room as i32, ms, mask, SIGSET) })?;
+    Ok(unsafe { bell::take(p, n as usize) })
+}
+
+/// Waits on a tracked epoll.
+unsafe fn epwait(epfd: i32, epoll: u64, p: *mut epoll_event, max: i32, timeout: Option<Duration>, mask: *const sigset_t) -> Result<i64> {
     let mut signals = WaitSignals::new(mask)?;
     if max <= 0 { return Err(EINVAL); }
     if p.is_null() { return Err(EFAULT); }
-    let native_first = {
+    let (bell, native_first) = {
         let mut map = EPOLLS.lock().map_err(|_| EIO)?;
-        let ep = map.epolls.get_mut(&epfd).ok_or(EBADF)?;
+        let bell = map.bell(epoll)?.clone();
+        let ep = map.epolls.get_mut(&epoll).ok_or(EBADF)?;
         ep.native_first = !ep.native_first;
-        ep.native_first
+        (bell, ep.native_first)
     };
     let immediate = timeout == Some(Duration::ZERO);
     let deadline = timeout.and_then(|d| Instant::now().checked_add(d));
     let cap = (max as usize).min(EVENTS);
-    let mut reprobes = 0u8;
+    let (mut count, mut heard) = if native_first { unsafe { kernel_wait(epfd, p, cap, 0, ptr::null())? } } else { (0, false) };
     loop {
-        let (since, probe) = {
-            let mut map = EPOLLS.lock().map_err(|_| EIO)?;
-            let ep = map.epolls.get_mut(&epfd).ok_or(EBADF)?;
-            ep.compact();
-            let mut ids: Vec<u64> = ep.ready.iter().filter_map(|&(k, g)| ep.queued(k, g).map(|r| r.id)).collect();
-            ids.sort_unstable();
-            ids.dedup();
-            (ep.changes, ids)
-        };
-        let native_count = if native_first {
-            raw(unsafe { syscall(SYS_epoll_pwait, epfd, p, cap as i32, 0, ptr::null::<u64>(), SIGSET) })? as usize
-        } else {
-            0
-        };
-        if native_count == cap {
-            return Ok(native_count as i64);
-        }
-        let reply = match ready_changes_call(since, probe) {
-            Ok(r) => r,
-            Err(_) if native_count != 0 => return Ok(native_count as i64),
-            Err(e) => return Err(e),
-        };
-        let states: HashMap<u64, (i32, [u64; 5])> = reply.ready.iter().map(|&(id, bits, obs)| (id, (bits, obs))).collect();
-        let available = cap - native_count;
-        let tokens = TOKENS.lock().map_err(|_| EIO)?;
-        let mut map = EPOLLS.lock().map_err(|_| EIO)?;
-        if !map.epolls.contains_key(&epfd) {
-            return Err(EBADF);
-        }
-        let woken: Vec<(i32, u64)> = if reply.value != 0 {
-            map.epolls[&epfd].regs.keys().copied().collect()
-        } else {
-            reply.ready.iter()
-                .flat_map(|&(id, ..)| map.watched.range(Registry::span(id)))
-                .filter(|&&(_, w, _)| w == epfd)
-                .map(|&(id, _, fd)| (fd, id))
-                .collect()
-        };
-        for key in woken { map.queue(epfd, key); }
-        let ep = map.epolls.get_mut(&epfd).unwrap();
-        ep.changes = reply.timeout_us;
-        enum Action { Stale, Drop, Keep, Deliver([u64; 5], u32) }
-        let entries: Vec<_> = ep.ready.drain(..).collect();
-        let (mut plan, mut output, mut unprobed) = (Vec::with_capacity(entries.len()), Vec::new(), false);
-        for &(key, generation) in &entries {
-            let Some(r) = ep.queued(key, generation) else { plan.push(Action::Stale); continue; };
-            if !r.armed || !tokens.of(r.id).any(|(fd, t)| t.matches(fd)) { plan.push(Action::Drop); continue; }
-            let Some(&(bits, observed)) = states.get(&r.id) else { unprobed = true; plan.push(Action::Keep); continue; };
-            if bits < 0 { plan.push(Action::Drop); continue; }
-            let value = bits as u32 | if tokens.buffered(r.id) != 0 { EPOLLIN as u32 } else { 0 };
-            let ready = value & awaited_bits(r.events);
-            let claim = eligible_bits(r, ready, observed);
-            if claim == 0 {
-                plan.push(Action::Drop);
-            } else if output.len() == available {
-                plan.push(Action::Keep);
-            } else {
-                output.push(epoll_event { events: reported_bits(r.events, ready), u64: r.data });
-                plan.push(Action::Deliver(observed, claim));
+        if count == cap { return Ok(count as i64); }
+        settle_inner(epoll)?;
+        let seen = match unsafe { look(epoll, p.wrapping_add(count), cap - count) } {
+            Ok(seen) => seen,
+            Err(e) => {
+                bell.leave(true, heard, 0);
+                return if count != 0 { Ok(count as i64) } else { Err(e) };
             }
+        };
+        let native = count;
+        count += seen.delivered;
+        if native == 0 && count != 0 && count != cap
+            && let Ok((n, rung)) = unsafe { kernel_wait(epfd, p.wrapping_add(count), cap - count, 0, ptr::null()) }
+        {
+            count += n;
+            heard |= rung;
         }
-        if let Err(e) = store_array(p.wrapping_add(native_count), &output) {
-            map.epolls.get_mut(&epfd).unwrap().ready.extend(entries);
-            return if native_count != 0 { Ok(native_count as i64) } else { Err(e) };
-        }
-        for (&(key, generation), action) in entries.iter().zip(plan) {
-            match action {
-                Action::Stale => (),
-                Action::Drop => map.epolls.get_mut(&epfd).unwrap().regs.get_mut(&key).unwrap().queued = false,
-                Action::Keep => map.epolls.get_mut(&epfd).unwrap().ready.push_back((key, generation)),
-                Action::Deliver(observed, claim) => {
-                    if map.epolls[&epfd].regs[&key].events & EPOLLEXCLUSIVE as u32 != 0 {
-                        claim_exclusive(&mut map, epfd, key, observed, claim);
-                    }
-                    let ep = map.epolls.get_mut(&epfd).unwrap();
-                    let r = ep.regs.get_mut(&key).unwrap();
-                    r.seen = Some(observed);
-                    if r.events & EPOLLONESHOT as u32 != 0 { r.armed = false; }
-                    if r.armed && r.events & EPOLLET as u32 == 0 {
-                        ep.ready.push_back((key, generation));
-                    } else {
-                        r.queued = false;
-                    }
-                }
-            }
-        }
-        drop(map);
-        drop(tokens);
-        let delivered = native_count + output.len();
-        let wait = wait_slice_ms(deadline, delivered != 0 || unprobed || immediate, 10);
+        bell.leave(seen.waiting, heard, seen.rings);
+        if count != 0 { return Ok(count as i64); }
+        heard = false;
+        if seen.unprobed { continue; }
         // Events go before signals, so a signal gets in only when there are none.
-        let mask = if delivered != 0 || unprobed { ptr::null() }
-            else if immediate { signals.passing() }
-            else { signals.sleeping()? };
-        let native_cap = cap - delivered;
-        let n = if native_cap == 0 || native_count != 0 {
-            0
-        } else {
-            match raw(unsafe { syscall(SYS_epoll_pwait, epfd, p.wrapping_add(delivered), native_cap as i32, wait, mask, SIGSET) }) {
-                Ok(n) => n as usize,
-                Err(_) if delivered != 0 => return Ok(delivered as i64),
-                Err(e) => return Err(e),
-            }
-        };
-        if delivered + n != 0 { return Ok((delivered + n) as i64); }
-        if immediate || deadline.is_some_and(|d| Instant::now() >= d) {
-            if !unprobed || reprobes >= 2 { return Ok(0); }
-            reprobes += 1;
-        }
+        let mask = if immediate { signals.passing() } else { signals.sleeping()? };
+        let ms = if immediate { 0 } else { wait_ms(deadline) };
+        (count, heard) = unsafe { kernel_wait(epfd, p, cap, ms, mask)? };
+        if heard { continue; }
+        if count != 0 || immediate || deadline.is_some_and(|d| Instant::now() >= d) { return Ok(count as i64); }
     }
+}
+
+/// A wait that began in the kernel, before the epoll was ours, has returned `n` events. Returns
+/// how many are the program's. If there are none, the wait goes on as one of ours.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ntcp_boundary_epoll_heard(fd: i32, p: *mut epoll_event, n: i32) -> i32 {
+    ffi(|| {
+        let (left, heard) = unsafe { bell::take(p, n as usize) };
+        if heard && let Some(epoll) = tracked_key(fd)? {
+            EPOLLS.lock().map_err(|_| EIO)?.bell(epoll)?.leave(true, true, 0);
+        }
+        Ok(left as i64)
+    }) as i32
 }
 
 #[unsafe(no_mangle)]
@@ -581,8 +746,8 @@ pub unsafe extern "C" fn ntcp_managed_epoll_wait(epfd: i32, p: *mut epoll_event,
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ntcp_managed_epoll_pwait(epfd: i32, p: *mut epoll_event, max: i32, timeout: i32, mask: *const sigset_t) -> i32 {
-    ffi(|| if is_epoll(epfd)? {
-        unsafe { epwait(epfd, p, max, milliseconds(timeout), mask) }
+    ffi(|| if let Some(epoll) = tracked_key(epfd)? {
+        unsafe { epwait(epfd, epoll, p, max, milliseconds(timeout), mask) }
     } else {
         raw(unsafe { syscall(SYS_epoll_pwait, epfd, p, max, timeout, mask, SIGSET) })
     }) as i32
@@ -601,11 +766,12 @@ pub unsafe extern "C" fn ntcp_managed_poll(p: *mut pollfd, n: nfds_t, timeout: i
 unsafe fn poll_virtual(p: *mut pollfd, n: nfds_t, timeout: Option<Duration>, mut signals: WaitSignals) -> Result<i64> {
     let count = poll_count(n)?;
     let mut original = load_array(p, count, count)?;
-    let mut owned_fds = Vec::new();
+    let (mut owned_fds, mut epolls) = (Vec::new(), Vec::new());
     for (i, fd) in original.iter().enumerate() {
         if let Some(id) = owned(fd.fd)? { owned_fds.push((i, id)); }
+        else if let Some(epoll) = tracked_key(fd.fd)? { epolls.push((i, epoll)); }
     }
-    if owned_fds.is_empty() {
+    if owned_fds.is_empty() && epolls.is_empty() {
         let ts = timeout.map(|d| timespec {
             tv_sec: d.as_secs().min(time_t::MAX as u64) as time_t,
             tv_nsec: d.subsec_nanos() as i64,
@@ -626,13 +792,24 @@ unsafe fn poll_virtual(p: *mut pollfd, n: nfds_t, timeout: Option<Duration>, mut
             original[i].revents = rev;
             virtual_ready |= rev != 0;
         }
-        let ts = wait_slice_timespec(deadline, virtual_ready || immediate_zero, Duration::from_millis(1));
+        let mut quiet = Vec::new();
+        for &(i, epoll) in &epolls {
+            if let Some(seen) = settle(epoll)? && !seen.waiting { quiet.push((i, epoll, seen.rings)); }
+        }
+        // The kernel tells of an epoll at once; our sockets need a look now and then.
+        let slice = if owned_fds.is_empty() { Duration::from_secs(i32::MAX as u64) } else { Duration::from_millis(1) };
+        let ts = wait_slice_timespec(deadline, virtual_ready || immediate_zero, slice);
         // Events go before signals, so a signal gets in only when there are none.
         let mask = if virtual_ready { ptr::null() }
             else if immediate_zero { signals.passing() }
             else { signals.sleeping()? };
         let waited = raw(unsafe { syscall(SYS_ppoll, native.as_mut_ptr(), n, &ts, mask, SIGSET) });
         if !virtual_ready { waited?; }
+        // An epoll that has rung since may be readable for news that is none after all.
+        let rung = |&(i, epoll, rings): &(usize, u64, u64)| {
+            native[i].revents != 0 && EPOLLS.lock().is_ok_and(|map| map.bell(epoll).is_ok_and(|bell| bell.rings() != rings))
+        };
+        if quiet.iter().any(rung) { continue; }
         for (o, nv) in original.iter_mut().zip(&native) { o.revents |= nv.revents; }
         let ready = original.iter().filter(|p| p.revents != 0).count();
         if ready != 0 || immediate_zero || deadline.is_some_and(|d| Instant::now() >= d) {
@@ -643,7 +820,7 @@ unsafe fn poll_virtual(p: *mut pollfd, n: nfds_t, timeout: Option<Duration>, mut
 }
 
 fn select_maybe_virtual(n: i32) -> bool {
-    SOCKET_FDS.find_below(n, Some).is_some()
+    SOCKET_FDS.find_below(n, Some).or_else(|| EPOLL_FDS.find_below(n, Some)).is_some()
 }
 
 fn large_select_virtual(n: i32, sets: [*const fd_set; 3]) -> Result<bool> {
@@ -651,17 +828,15 @@ fn large_select_virtual(n: i32, sets: [*const fd_set; 3]) -> Result<bool> {
         for set in sets {
             if !set.is_null()
                 && load(set.cast::<u64>().wrapping_add(fd as usize / 64))? & (1u64 << (fd % 64)) != 0
-                && owned(fd)?.is_some()
+                && (owned(fd)?.is_some() || tracked_epoll(fd))
             {
                 return Ok(true);
             }
         }
         Ok(false)
     };
-    SOCKET_FDS
-        .find_below(n, |fd| selected(fd).map(|hit| hit.then_some(())).transpose())
-        .transpose()
-        .map(|hit| hit.is_some())
+    let hit = |fd| selected(fd).map(|hit| hit.then_some(())).transpose();
+    SOCKET_FDS.find_below(n, hit).or_else(|| EPOLL_FDS.find_below(n, hit)).transpose().map(|hit| hit.is_some())
 }
 
 fn copy_set(p: *mut fd_set, set: &mut fd_set, n: i32, to_user: bool) -> Result<()> {
@@ -753,7 +928,7 @@ unsafe fn large_poll_virtual(p: *const pollfd, n: nfds_t) -> Result<bool> {
         let len = (n - offset).min(chunk.len());
         memory(chunk.as_mut_ptr().cast(), p.wrapping_add(offset).cast_mut().cast(), len * std::mem::size_of::<pollfd>(), false)?;
         for fd in &chunk[..len] {
-            if owned(fd.fd)?.is_some() { return Ok(true); }
+            if owned(fd.fd)?.is_some() || tracked_epoll(fd.fd) { return Ok(true); }
         }
     }
     Ok(false)
@@ -788,8 +963,8 @@ pub unsafe extern "C" fn ntcp_managed_pselect(n: i32, r: *mut fd_set, w: *mut fd
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ntcp_managed_epoll_pwait2(epfd: i32, p: *mut epoll_event, max: i32, t: *const timespec, mask: *const sigset_t) -> i32 {
-    ffi(|| if is_epoll(epfd)? {
-        unsafe { epwait(epfd, p, max, load_duration(t)?, mask) }
+    ffi(|| if let Some(epoll) = tracked_key(epfd)? {
+        unsafe { epwait(epfd, epoll, p, max, load_duration(t)?, mask) }
     } else {
         raw(unsafe { syscall(SYS_epoll_pwait2, epfd, p, max, t, mask, SIGSET) })
     }) as i32
@@ -810,14 +985,14 @@ pub unsafe extern "C" fn ntcp_managed___ppoll_chk(p: *mut pollfd, n: nfds_t, t: 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::mem::ManuallyDrop;
 
-    fn reg(map: &Registry, epfd: i32) -> &Registration { &map.epolls[&epfd].regs[&(4, 42)] }
-    fn fixtures<const N: usize>(entries: [(i32, u32); N]) -> ManuallyDrop<Registry> {
-        let mut map = ManuallyDrop::new(Registry::new());
-        for (epfd, events) in entries {
-            map.epolls.insert(epfd, Epoll { slot: 0, retained: -1, dev: 0, ino: 0, generation: 1, ready: VecDeque::new(), changes: 0, native_first: false, regs: BTreeMap::new() });
-            map.register(epfd, (4, 42), Registration { id: 42, generation: 1, armed: true, events, data: 4, seen: None, exclusive_grant: 0, exclusive_seen: [None; 5], queued: false }).unwrap();
+    fn reg(map: &Registry, epoll: u64) -> &Registration { &map.epolls[&epoll].regs[&(4, 42)] }
+    fn is_epoll(fd: i32) -> Result<bool> { Ok(tracked_key(fd)?.is_some()) }
+    fn fixtures<const N: usize>(entries: [(u64, u32); N]) -> Registry {
+        let mut map = Registry::new();
+        for (epoll, events) in entries {
+            map.epolls.insert(epoll, Epoll { generation: 1, ..Epoll::default() });
+            map.register(epoll, (4, 42), Registration { id: 42, generation: 1, armed: true, events, data: 4, seen: None, exclusive_grant: 0, exclusive_seen: [None; 5], queued: false }).unwrap();
         }
         map
     }
@@ -834,8 +1009,7 @@ mod tests {
             assert_eq!(eligible_bits(reg(&map, 1), EPOLLIN as u32, first) != 0, edge == 0);
             claim_exclusive(&mut map, 2, (4, 42), second, EPOLLIN as u32);
             assert!(eligible_bits(reg(&map, 1), EPOLLIN as u32, second) == 0 && eligible_bits(reg(&map, 2), EPOLLIN as u32, first) == 0);
-            std::mem::forget(map.remove(2));
-            release_exclusive(&mut map, 42);
+            map.remove(2);
             assert!(eligible_bits(reg(&map, 1), EPOLLIN as u32, second) != 0);
         }
         let m = (EPOLLIN | EPOLLOUT | EPOLLET | EPOLLEXCLUSIVE) as u32;
@@ -895,7 +1069,7 @@ mod tests {
         unsafe { syscall(SYS_close, fd); syscall(SYS_close, epfd); }
 
         let sub_ms = Instant::now() + Duration::from_micros(400);
-        assert_eq!(wait_slice_ms(Some(sub_ms), false, 10), 1);
+        assert_eq!((wait_ms(Some(sub_ms)), wait_ms(None)), (1, -1));
         let ts = wait_slice_timespec(Some(sub_ms), false, Duration::from_millis(1));
         assert_eq!(ts.tv_sec, 0);
         assert!(ts.tv_nsec > 0 && ts.tv_nsec <= 400_000);
@@ -955,7 +1129,8 @@ mod tests {
         assert_eq!(unsafe { ntcp_managed_epoll_ctl(epfd, EPOLL_CTL_ADD, fd, &mut ev) }, 0);
         {
             let mut map = EPOLLS.lock().unwrap();
-            let ep = map.epolls.get_mut(&epfd).unwrap();
+            let epoll = map.tracked(epfd).unwrap().0;
+            let ep = map.epolls.get_mut(&epoll).unwrap();
             ep.changes = u64::MAX;
             ep.ready.clear();
             ep.regs.get_mut(&(fd, id)).unwrap().queued = false;

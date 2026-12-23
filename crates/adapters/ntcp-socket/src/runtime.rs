@@ -263,7 +263,9 @@ impl Runtime {
                 lease: ntcp::FastOpenKeyLease::for_lifetime(0, Default::default(), owner.defaults.connection.timebase, false).unwrap(),
             });
             while let Ok(request) = rx.recv() {
-                let _ = request.reply.send(owner.execute(request.id, request.op));
+                let result = owner.execute(request.id, request.op);
+                owner.announce();
+                let _ = request.reply.send(result);
             }
         });
         Self { tx, wake, family: AF_INET, stop: Default::default(), worker: Mutex::new(None), virtual_clocks: None }
@@ -304,6 +306,7 @@ impl Runtime {
                     Err(e) => { let _ = ready_tx.send(Err(e)); }
                 });
                 signal(wake);
+                crate::bell::ring_all();
             });
         let worker = match spawned {
             Ok(w) => w,
@@ -606,7 +609,10 @@ struct Owner {
     leased: HashSet<u64>,
     stamping: BTreeSet<u64>,
     tx_chunk_size: Option<usize>,
-    change_log: Vec<u64>,
+    /// The sockets whose readiness has changed, and to what.
+    change_log: Vec<(u64, i32)>,
+    /// The changes that the epolls have been told of.
+    announced: u64,
     changes: u64,
     rx_software: usize,
     local: IpAddr,
@@ -891,7 +897,7 @@ impl Owner {
             segment_routes: Vec::new(), sockets: BTreeMap::new(),
             connection_holders: HashMap::new(), listener_holders: HashMap::new(),
             changed: Vec::new(), changed_drain: Vec::new(), leased: HashSet::new(),
-            stamping: BTreeSet::new(), tx_chunk_size, change_log: Vec::new(), changes: 0, rx_software: 0,
+            stamping: BTreeSet::new(), tx_chunk_size, change_log: Vec::new(), changes: 0, announced: 0, rx_software: 0,
             local, clock, started, control: None,
             #[cfg(test)] test_now: None, #[cfg(test)] clock_reads: 0,
             #[cfg(test)] test_origin, #[cfg(test)] test_clock_failure: false,
@@ -1210,6 +1216,7 @@ impl Owner {
             if self.ports.iter_mut().any(|p| p.ethernet.as_mut().is_some_and(|b| b.io.flush_transmit().is_err())) {
                 break 'run;
             }
+            self.announce();
             let wait = if self.pending.has_woken() { std::time::Duration::ZERO } else { self.output_wait() };
             let full = self.pending.closes.min(self.pending.others()) >= self.request_limit();
             if full && self.egress.as_ref().is_some_and(|e| e.has_held()) {
@@ -1856,18 +1863,26 @@ impl Owner {
         }
         let changed = bits != s.readiness || s.readiness_generations != s.published;
         (s.readiness, s.published) = (bits, s.readiness_generations);
-        if changed { self.log_change(id); }
+        if changed { self.log_change(id, bits); }
         Ok(bits)
     }
-    fn log_change(&mut self, id: u64) {
+    fn log_change(&mut self, id: u64, bits: i32) {
         let at = (self.changes % CHANGE_LOG as u64) as usize;
-        if at == self.change_log.len() { self.change_log.push(id); } else { self.change_log[at] = id; }
+        if at == self.change_log.len() { self.change_log.push((id, bits)); } else { self.change_log[at] = (id, bits); }
         self.changes += 1;
         self.pending.wake(id);
     }
+    /// Wakes the epolls that wait for one of the latest changes.
+    fn announce(&mut self) {
+        let since = std::mem::replace(&mut self.announced, self.changes);
+        if (since == self.changes && !bell::has_fresh()) || !bell::watching() { return; }
+        if self.changes - since > CHANGE_LOG as u64 { return bell::ring_all(); }
+        let logged = (since..self.changes).map(|n| self.change_log[(n % CHANGE_LOG as u64) as usize]);
+        bell::announce(logged, |id| self.sockets.get(&id).map_or(0, |s| s.readiness));
+    }
     fn ready_changes(&self, since: u64, probe: Vec<u64>) -> Option<Vec<(u64, i32, [u64; 5])>> {
         if self.changes.checked_sub(since)? > CHANGE_LOG as u64 { return None; }
-        let logged = (since..self.changes).map(|n| self.change_log[(n % CHANGE_LOG as u64) as usize]);
+        let logged = (since..self.changes).map(|n| self.change_log[(n % CHANGE_LOG as u64) as usize].0);
         let mut seen = HashSet::new();
         Some(logged.chain(probe).filter(|&id| seen.insert(id)).map(|id| match self.sockets.get(&id) {
             Some(s) => (id, s.readiness, s.readiness_generations),

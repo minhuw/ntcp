@@ -16,6 +16,7 @@
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
+#include <time.h>
 #include <unistd.h>
 
 // Initial-exec TLS cannot allocate or take loader locks in a signal handler.
@@ -25,6 +26,8 @@ void ntcp_set_internal(int value) { internal = value; }
 extern int ntcp_boundary_socket(int, int);
 extern int ntcp_boundary_fd(int);
 extern int ntcp_boundary_epoll(int);
+extern int ntcp_boundary_epoll_close(int);
+extern int ntcp_boundary_epoll_heard(int, struct epoll_event *, int);
 extern int ntcp_boundary_poll(const struct pollfd *, nfds_t);
 extern int ntcp_boundary_select(int, const fd_set *, const fd_set *, const fd_set *);
 extern int ntcp_boundary_native_enter(void);
@@ -70,8 +73,6 @@ WRAP_SYSCALL(int, poll, (struct pollfd *p, nfds_t n, int timeout), (p, n, timeou
 WRAP_SYSCALL(int, ppoll, (struct pollfd *p, nfds_t n, const struct timespec *t, const sigset_t *mask), (p, n, t, mask), ntcp_boundary_poll(p, n), NO_FALLBACK)
 WRAP_SYSCALL(int, select, (int n, fd_set *r, fd_set *w, fd_set *e, struct timeval *t), (n, r, w, e, t), ntcp_boundary_select(n, r, w, e), return syscall(SYS_select, n, r, w, e, t))
 WRAP_SYSCALL(int, pselect, (int n, fd_set *r, fd_set *w, fd_set *e, const struct timespec *t, const sigset_t *mask), (n, r, w, e, t, mask), ntcp_boundary_select(n, r, w, e), NO_FALLBACK)
-WRAP_SYSCALL(int, epoll_wait, (int fd, struct epoll_event *p, int max, int timeout), (fd, p, max, timeout), ntcp_boundary_epoll(fd), return syscall(SYS_epoll_wait, fd, p, max, timeout))
-WRAP_SYSCALL(int, epoll_pwait, (int fd, struct epoll_event *p, int max, int timeout, const sigset_t *mask), (fd, p, max, timeout, mask), ntcp_boundary_epoll(fd), NO_FALLBACK)
 WRAP_SYSCALL(ssize_t, __read_chk, (int fd, void *p, size_t n, size_t size), (fd, p, n, size), ntcp_boundary_fd(fd), NO_FALLBACK)
 WRAP_SYSCALL(ssize_t, __recv_chk, (int fd, void *p, size_t n, size_t size, int flags), (fd, p, n, size, flags), ntcp_boundary_fd(fd), NO_FALLBACK)
 WRAP_SYSCALL(ssize_t, __recvfrom_chk, (int fd, void *p, size_t n, size_t size, int flags, struct sockaddr *addr, socklen_t *len), (fd, p, n, size, flags, addr, len), ntcp_boundary_fd(fd), NO_FALLBACK)
@@ -107,7 +108,7 @@ int ntcp_c_close(int fd) {
     int state;
     pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &state);
     int native = ntcp_boundary_native_enter();
-    if (!native || ntcp_boundary_fd(fd) || ntcp_boundary_epoll(fd)) {
+    if (!native || ntcp_boundary_fd(fd) || ntcp_boundary_epoll_close(fd)) {
         if (native) ntcp_boundary_native_exit();
         pthread_setcancelstate(state, NULL);
         MANAGED(int, close, (fd));
@@ -124,14 +125,48 @@ int ntcp_c_close(int fd) {
     return result;
 }
 
+// An epoll may become ours while a thread waits on it in the kernel. Its bell then ends that
+// wait, and with no event for the caller what is left of the wait goes on as one of ours.
+static int epoll_joined(int fd, struct epoll_event *p, int *n) {
+    if (*n <= 0 || !(NTCP_RUST_CALL(int, ntcp_boundary_epoll(fd)))) return 0;
+    *n = NTCP_RUST_CALL(int, ntcp_boundary_epoll_heard(fd, p, *n));
+    return *n == 0;
+}
+static void clock_start(struct timespec *t) { clock_gettime(CLOCK_MONOTONIC, t); }
+static struct timespec time_left(struct timespec budget, const struct timespec *start) {
+    struct timespec now;
+    clock_start(&now);
+    int64_t spent = (now.tv_sec - start->tv_sec) * INT64_C(1000000000) + now.tv_nsec - start->tv_nsec;
+    budget.tv_sec -= spent / 1000000000;
+    budget.tv_nsec -= spent % 1000000000;
+    if (budget.tv_nsec < 0) { budget.tv_nsec += 1000000000; --budget.tv_sec; }
+    return budget.tv_sec < 0 ? (struct timespec){0} : budget;
+}
+static int ms_left(int timeout, const struct timespec *start) {
+    struct timespec left = time_left((struct timespec){timeout / 1000, timeout % 1000 * 1000000L}, start);
+    return left.tv_sec * 1000 + (left.tv_nsec + 999999) / 1000000;
+}
+
+#define WRAP_EPOLL(name, params, args, fallback) \
+    extern int ntcp_managed_##name params; \
+    static int (*_Atomic real_##name) params; \
+    int ntcp_c_##name params { \
+        ensure_boundary(); \
+        if (internal || NTCP_RUST_CALL(int, ntcp_boundary_epoll(fd))) { MANAGED(int, name, args); } \
+        if (!real_##name) { fallback; } \
+        struct timespec start; \
+        if (timeout > 0) clock_start(&start); \
+        int n = real_##name args; \
+        if (!epoll_joined(fd, p, &n)) return n; \
+        if (timeout > 0) timeout = ms_left(timeout, &start); \
+        MANAGED(int, name, args); \
+    }
+WRAP_EPOLL(epoll_wait, (int fd, struct epoll_event *p, int max, int timeout), (fd, p, max, timeout), return syscall(SYS_epoll_wait, fd, p, max, timeout))
+WRAP_EPOLL(epoll_pwait, (int fd, struct epoll_event *p, int max, int timeout, const sigset_t *mask), (fd, p, max, timeout, mask), NO_FALLBACK)
+
 extern int ntcp_managed_epoll_pwait2(int fd, struct epoll_event *p, int max, const struct timespec *t, const sigset_t *mask);
 static int (*_Atomic real_epoll_pwait2)(int fd, struct epoll_event *p, int max, const struct timespec *t, const sigset_t *mask);
-int ntcp_c_epoll_pwait2(int fd, struct epoll_event *p, int max, const struct timespec *t, const sigset_t *mask) {
-    ensure_boundary();
-    if (internal) { MANAGED(int, epoll_pwait2, (fd, p, max, t, mask)); }
-    if (NTCP_RUST_CALL(int, ntcp_boundary_epoll(fd))) {
-        MANAGED(int, epoll_pwait2, (fd, p, max, t, mask));
-    }
+static int native_epoll_pwait2(int fd, struct epoll_event *p, int max, const struct timespec *t, const sigset_t *mask) {
     if (real_epoll_pwait2) return real_epoll_pwait2(fd, p, max, t, mask);
 #ifdef SYS_epoll_pwait2
     int type;
@@ -147,6 +182,16 @@ int ntcp_c_epoll_pwait2(int fd, struct epoll_event *p, int max, const struct tim
     errno = ENOSYS;
     return -1;
 #endif
+}
+int ntcp_c_epoll_pwait2(int fd, struct epoll_event *p, int max, const struct timespec *t, const sigset_t *mask) {
+    ensure_boundary();
+    if (internal || NTCP_RUST_CALL(int, ntcp_boundary_epoll(fd))) { MANAGED(int, epoll_pwait2, (fd, p, max, t, mask)); }
+    struct timespec start, left;
+    if (t) clock_start(&start);
+    int n = native_epoll_pwait2(fd, p, max, t, mask);
+    if (!epoll_joined(fd, p, &n)) return n;
+    if (t) { left = time_left(*t, &start); t = &left; }
+    MANAGED(int, epoll_pwait2, (fd, p, max, t, mask));
 }
 
 extern int ntcp_managed_socket(int, int, int);
