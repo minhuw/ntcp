@@ -891,9 +891,9 @@ pub unsafe extern "C" fn ntcp_managed___recvfrom_chk(
 }
 
 // SPDX-License-Identifier: GPL-2.0-or-later (ported copied zerocopy control ABI)
-fn error_queue(id: u64, p: *mut msghdr, _m: msghdr) -> Result<i64> {
-    let input = TOKENS.lock().map_err(|_| EIO)?.of(id).next().ok_or(EBADF)?.1.input.clone();
-    let _guard = input.bytes.lock().map_err(|_| EIO)?;
+// The owner copies out and consumes a record in one step, so this needs no input lock:
+// a blocked reader holds that lock for as long as it waits.
+fn error_queue(id: u64, p: *mut msghdr) -> Result<i64> {
     Ok(call(id, Op::ErrorQueueTo(p as usize))?.value as i64)
 }
 fn send_timestamp_control(m: &msghdr) -> Result<Option<u32>> {
@@ -1062,7 +1062,7 @@ pub unsafe extern "C" fn ntcp_managed_recvmsg(fd: i32, p: *mut msghdr, flags: i3
                 return Err(runtime::unsupported_option("error queue recv flags"));
             }
             let _ = load_array(m.msg_iov, m.msg_iovlen, 1024)?;
-            return error_queue(id, p, m);
+            return error_queue(id, p);
         }
         if flags & !(MSG_DONTWAIT | MSG_PEEK) != 0 {
             return Err(runtime::unsupported_option("send/recv flags"));
