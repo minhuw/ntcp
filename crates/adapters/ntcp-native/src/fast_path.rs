@@ -606,7 +606,7 @@ impl CompactTxEmit {
 pub struct FastPathStats {
     /// Live unacked replies lazily evicted from `FastPathRetxRing` on ring wrap.
     pub retx_ring_evictions: u64,
-    /// In-flight replies promoted from `FastPathRetxRing` to cold loss timers at `min_pto_us`.
+    /// Connections whose flight went to the cold path because its PTO was due.
     pub pto_promotions: u64,
     /// Delayed ACKs that came due on a fast connection, which sends them itself and stays fast.
     pub delack_promotions: u64,
@@ -1229,13 +1229,8 @@ pub(crate) struct FastPathState {
     /// `try_graduate_with_cold_flights` calls (zero per-call `malloc`/`memset`/`free`).
     pub(crate) extract_flights_scratch: Vec<FastPathExtractedFlight>,
     pub(crate) extract_payload_scratch: Vec<u8>,
-    /// Minimum PTO threshold (microseconds) for the O(1) FIFO oldest-bit check.
-    pub(crate) min_pto_us: u32,
     /// Cached backend fixed RX frame truesize (`0` = use payload length).
     pub(crate) rx_frame_truesize: u32,
-    /// Earliest instant at which a deferred `FastPathRetxRing` PTO scan must re-run
-    /// (prevents per-burst scanning while a healthy pipelined flow holds >40ms flights).
-    pub(crate) pto_deferred_until: Instant,
     /// Cumulative cold-path eviction/promotion/flow-mark/fallback counters.
     pub(crate) stats: FastPathStats,
     /// Cached `[base, next)` windows for `burst_now_us` and `burst_ts_tick`.
@@ -1265,7 +1260,6 @@ impl FastPathState {
     pub(crate) fn try_new(
         max_connections: usize,
         conn_cfg: &ntcp::ConnectionConfig,
-        default_min_pto_us: u32,
         rx_frame_truesize: u32,
     ) -> Result<Self> {
         let tx_ipv4_offload = conn_cfg.tcp_checksum_offload;
@@ -1334,9 +1328,7 @@ impl FastPathState {
             pending_imm_acks: VecDeque::new(),
             extract_flights_scratch: Vec::new(),
             extract_payload_scratch: Vec::new(),
-            min_pto_us: default_min_pto_us,
             rx_frame_truesize,
-            pto_deferred_until: 0,
             stats: FastPathStats::default(),
             clock_cache: FastPathClockCache::new(),
             cold_write_result: None,
@@ -3337,6 +3329,7 @@ impl<P: PacketIo> Network<P> {
         if let Some(fast_path) = self.fast_path.as_deref_mut() {
             fast_path.mark_handoff_pending(core_slot, true, false);
         }
+        self.endpoint.fast_path_drop_pto(core_slot);
         self.record_handoff_blocked(now);
         Ok(false)
     }
@@ -4311,13 +4304,6 @@ impl<P: PacketIo> Network<P> {
             let mut ring_added = false;
             let mut chunk_added = false;
             let mut chunk_exhausted = false;
-            let (had_other_ring_live, had_other_chunk_live) = {
-                let fast_path = self.fast_path.as_ref().unwrap();
-                (
-                    fast_path.retx_ring.live_count() != 0,
-                    fast_path.chunk_retx.live_count() != 0,
-                )
-            };
 
             for f in &out_flights[..count] {
                 let off = f.payload_offset as usize;
@@ -4412,10 +4398,6 @@ impl<P: PacketIo> Network<P> {
                             }
                         }
                         if heap_ok {
-                            if had_other_chunk_live {
-                                fast_path.chunk_retx.note_out_of_order_tx();
-                            }
-                            fast_path.pto_deferred_until = 0;
                             fast_path.mark_handoff_pending(core_slot, false, false);
                         } else {
                             fast_path.discard_chunk_retx_for_core(core_slot);
@@ -4440,19 +4422,6 @@ impl<P: PacketIo> Network<P> {
                         let _ = self.endpoint.abort(core);
                     }
                 }
-            } else {
-                let fast_path = self.fast_path.as_deref_mut().unwrap();
-                if ring_added && had_other_ring_live {
-                    fast_path
-                        .retx_ring
-                        .as_mut()
-                        .expect("initialized above")
-                        .note_out_of_order_tx();
-                }
-                if chunk_added && had_other_chunk_live {
-                    fast_path.chunk_retx.note_out_of_order_tx();
-                }
-                fast_path.pto_deferred_until = 0;
             }
         }
         {
@@ -4561,8 +4530,8 @@ impl<P: PacketIo> Network<P> {
         if let Some(burst_delack) = self.fast_path_active_burst_delack_deadline(fast_path) {
             best = Some(best.map_or(burst_delack, |b| b.min(burst_delack)));
         }
-        if let Some(retx) = self.fast_path_retx_timer_deadline(fast_path) {
-            best = Some(best.map_or(retx, |b| b.min(retx)));
+        if let Some(pto) = self.endpoint.fast_path_next_pto_deadline() {
+            best = Some(best.map_or(pto, |b| b.min(pto)));
         }
         if !fast_path.unsent_tx_conns.is_empty() && self.endpoint.fast_path_has_pacing() {
             for &core_slot in &fast_path.unsent_tx_conns {
@@ -4623,129 +4592,6 @@ impl<P: PacketIo> Network<P> {
         best
     }
 
-    #[inline]
-    fn fast_path_retx_timer_deadline(&self, fast_path: &FastPathState) -> Option<Instant> {
-        let has_ring = fast_path.retx_ring.live_count() != 0;
-        let has_chunks = fast_path.chunk_retx.live_count() != 0;
-        if !has_ring && !has_chunks {
-            return None;
-        }
-        let pto_ticks = ticks_from_us(
-            self.config.tcp.connection.timebase,
-            u64::from(fast_path.min_pto_us),
-        );
-        let mut deadline_for = |cs: u32, tx_at: Instant| {
-            (!fast_path.handoff.is_pto_latched(cs)).then(|| {
-                self.endpoint
-                    .fast_path_flight_pto_deadline(cs)
-                    .unwrap_or_else(|| tx_at.saturating_add(pto_ticks))
-            })
-        };
-        let mut best: Option<Instant> = None;
-        if has_ring
-            && let Some(ring) = fast_path.retx_ring.as_ref()
-            && let Some(d) = ring.earliest_exact_deadline(&mut deadline_for)
-        {
-            best = Some(d);
-        }
-        if has_chunks
-            && let Some(d) = fast_path.chunk_retx.earliest_exact_deadline(&mut deadline_for)
-        {
-            best = Some(best.map_or(d, |prev| prev.min(d)));
-        }
-        best
-    }
-
-    /// Cold helper: check floor-expired `FastPathRetxRing` and `ChunkRetxTable`
-    /// entries against each connection's exact RFC 8985 §7.2 / RFC 6298 §5.3
-    /// `fast_path_flight_pto_deadline`, promoting only truly due connections and
-    /// caching `pto_deferred_until` so live progressing pipelined flows never
-    /// spuriously promote or re-scan per burst.
-    #[cold]
-    #[inline(never)]
-    fn promote_due_fast_path_retx_timeouts(
-        &mut self,
-        now: Instant,
-        pto_ticks: u64,
-        max_promotions: usize,
-    ) -> Result<(usize, bool)> {
-        let mut due_conns = [0u32; MAX_TIMEOUT_PROMOTIONS_PER_BURST];
-        let mut due_len = 0usize;
-        let cap = max_promotions.min(MAX_TIMEOUT_PROMOTIONS_PER_BURST);
-        let mut min_deferred: Option<Instant> = None;
-        let earliest_future = {
-            let fast_path = self.fast_path.as_ref().unwrap();
-            let handoff = &fast_path.handoff;
-            let endpoint = &self.endpoint;
-            let mut best_future: Option<Instant> = None;
-            let visit_due = |cs: u32,
-                             due_conns: &mut [u32; MAX_TIMEOUT_PROMOTIONS_PER_BURST],
-                             due_len: &mut usize,
-                             min_deferred: &mut Option<Instant>|
-             -> bool {
-                if let Some(deadline) = endpoint.fast_path_flight_pto_deadline(cs)
-                    && now < deadline
-                {
-                    *min_deferred =
-                        Some((*min_deferred).map_or(deadline, |prev| prev.min(deadline)));
-                    return true;
-                }
-                if !due_conns[..*due_len].contains(&cs) {
-                    due_conns[*due_len] = cs;
-                    *due_len += 1;
-                }
-                *due_len < cap
-            };
-            if let Some(ring) = fast_path.retx_ring.as_ref()
-                && ring.live_count() != 0
-                && let Some(d) = ring.scan_floor_expired(
-                    now,
-                    pto_ticks,
-                    |cs| handoff.is_pto_latched(cs),
-                    |cs| visit_due(cs, &mut due_conns, &mut due_len, &mut min_deferred),
-                )
-            {
-                best_future = Some(d);
-            }
-            if due_len < cap
-                && fast_path.chunk_retx.live_count() != 0
-                && let Some(d) = fast_path.chunk_retx.scan_floor_expired(
-                    now,
-                    pto_ticks,
-                    |cs| handoff.is_pto_latched(cs),
-                    |cs| visit_due(cs, &mut due_conns, &mut due_len, &mut min_deferred),
-                )
-            {
-                best_future = Some(best_future.map_or(d, |prev| prev.min(d)));
-            }
-            best_future
-        };
-
-        let mut promoted = 0usize;
-        let mut blocked = false;
-        for &core_slot in &due_conns[..due_len] {
-            if self.sync_conn_fast_state_and_promote_timeout(core_slot, now)? {
-                promoted += 1;
-            } else {
-                blocked = true;
-            }
-        }
-
-        let fast_path = self.fast_path.as_deref_mut().unwrap();
-        if due_len >= cap {
-            fast_path.pto_deferred_until = 0;
-        } else {
-            let max_defer = now.saturating_add(pto_ticks.max(1));
-            let next_check = match (min_deferred, earliest_future) {
-                (Some(a), Some(b)) => a.min(b),
-                (Some(a), None) | (None, Some(a)) => a,
-                (None, None) => max_defer,
-            };
-            fast_path.pto_deferred_until = next_check.min(max_defer);
-        }
-        Ok((promoted, blocked))
-    }
-
     /// Queues the ACKs whose delay has run out in `pending_imm_acks`; their connections stay fast.
     /// One that the stack has parked goes along: the drain hands it over, which sends its ACK.
     #[cold]
@@ -4770,39 +4616,6 @@ impl<P: PacketIo> Network<P> {
                 queue_fast_ack(&mut fast_path.pending_imm_acks, core_slot);
             }
         }
-    }
-
-    #[inline]
-    fn check_and_promote_due_fast_path_pto(&mut self, now: Instant) -> Result<(usize, bool)> {
-        if !self
-            .fast_path
-            .as_ref()
-            .is_some_and(|r| r.retx_ring.live_count() != 0 || r.chunk_retx.live_count() != 0)
-        {
-            return Ok((0, false));
-        }
-        let pto_ticks = ticks_from_us(
-            self.config.tcp.connection.timebase,
-            u64::from(self.fast_path.as_ref().unwrap().min_pto_us),
-        );
-        let needs_check = {
-            let fast_path = self.fast_path.as_deref_mut().unwrap();
-            now >= fast_path.pto_deferred_until
-                && (fast_path
-                    .retx_ring
-                    .as_mut()
-                    .is_some_and(|ring| ring.oldest_reached_floor(now, pto_ticks))
-                    || fast_path.chunk_retx.oldest_reached_floor(now, pto_ticks))
-        };
-        if needs_check {
-            core::hint::cold_path();
-            return self.promote_due_fast_path_retx_timeouts(
-                now,
-                pto_ticks,
-                MAX_TIMEOUT_PROMOTIONS_PER_BURST,
-            );
-        }
-        Ok((0, false))
     }
 
     /// Inline 1-byte guard for `Network::drive_inner`: whether `drive_due_fast_path_delacks` has
@@ -4841,20 +4654,26 @@ impl<P: PacketIo> Network<P> {
         Ok(((self.counters.transmitted - before) as usize, subs))
     }
 
-    /// Inline 1-byte guard for `Network::drive_inner`: runs AFTER `drive_receive`
-    /// so incoming ACKs retire `FastPathRetxRing` flights before checking PTO.
+    /// Inline 1-byte guard for `Network::drive_inner`: hands the connections whose PTO (RFC 8985
+    /// section 7.2) or RTO (RFC 6298 section 5.3) is due to the cold path, which sends the probe or
+    /// the retransmission, and returns whether any went. Runs AFTER `drive_receive`, so that
+    /// incoming ACKs retire their flights first.
     #[inline(always)]
     pub(crate) fn drive_promote_due_fast_path_pto(&mut self, now: Instant) -> bool {
-        if !self.fast_path_active_flag {
-            return false;
-        }
-        self.drive_promote_due_fast_path_pto_active(now)
+        self.fast_path_active_flag && self.promote_due_fast_path_ptos(now).unwrap_or(false)
     }
 
+    /// What is due beyond `MAX_TIMEOUT_PROMOTIONS_PER_BURST` stays due for the next drive.
     #[inline(never)]
-    fn drive_promote_due_fast_path_pto_active(&mut self, now: Instant) -> bool {
-        self.check_and_promote_due_fast_path_pto(now)
-            .is_ok_and(|(promoted, _)| promoted != 0)
+    fn promote_due_fast_path_ptos(&mut self, now: Instant) -> Result<bool> {
+        let mut promoted = false;
+        for _ in 0..MAX_TIMEOUT_PROMOTIONS_PER_BURST {
+            let Some(core_slot) = self.endpoint.fast_path_due_pto(now) else {
+                break;
+            };
+            promoted |= self.sync_conn_fast_state_and_promote_timeout(core_slot, now)?;
+        }
+        Ok(promoted)
     }
 
     /// Internal: release any active RX burst and remove installed hardware
@@ -11513,8 +11332,6 @@ mod tests {
             let ((_, s1), (_, s2)) = (pairs[0], pairs[1]);
             let cs1 = h.server.connections[s1.slot()].value.as_ref().unwrap().core.index() as u32;
             let cs2 = h.server.connections[s2.slot()].value.as_ref().unwrap().core.index() as u32;
-            h.server.fast_path.as_deref_mut().unwrap().min_pto_us = 2_000;
-            h.server.fast_path.as_deref_mut().unwrap().pto_deferred_until = 0;
 
             let t0 = h.tick(1_000);
             h.server.write_turn(s1, b"reply0", true, || t0).unwrap();
@@ -12286,8 +12103,6 @@ mod tests {
             let core1 = h.server.connections[s1.slot()].value.as_ref().unwrap().core;
             let cs1 = core1.index() as u32;
             let cs2 = h.server.connections[s2.slot()].value.as_ref().unwrap().core.index() as u32;
-            h.server.fast_path.as_deref_mut().unwrap().min_pto_us = 20_000;
-            h.server.fast_path.as_deref_mut().unwrap().pto_deferred_until = 0;
 
             let reply0 = make_pattern(64, 1, 0xa0);
             let t_tx = h.tick(5_000);

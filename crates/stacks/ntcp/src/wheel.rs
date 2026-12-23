@@ -346,6 +346,10 @@ impl TimerHeap {
         self.order.first().map(|&id| (self.timers[id as usize].deadline, id))
     }
 
+    /// When `id` fires, `u64::MAX` if it is not armed.
+    #[inline(always)]
+    pub(crate) fn deadline(&self, id: u32) -> u64 { self.timers[id as usize].deadline }
+
     pub(crate) fn set(&mut self, id: u32, deadline: Option<u64>) {
         let place = self.timers[id as usize].place;
         match deadline {

@@ -289,10 +289,6 @@ fn unread_request(h: &mut FastPathHarness, data: &[u8]) {
 fn a_due_delayed_ack_of_a_parked_connection_is_sent() {
     let mut h = pair(false, true, 7330);
     let slot = h.server_core_slot();
-    {
-        let fast_path = h.server.fast_path.as_deref_mut().unwrap();
-        (fast_path.min_pto_us, fast_path.pto_deferred_until) = (200_000, 0);
-    }
     let now = h.tick(1_000);
     h.server.write_turn(h.s, b"in flight", true, || now).unwrap();
     h.to_client.borrow_mut().clear();

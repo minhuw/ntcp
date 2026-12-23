@@ -29,9 +29,6 @@ pub(crate) trait AgeNode<I: AgeIdx> {
     fn age_next(&self) -> I;
     fn set_age_prev(&mut self, idx: I);
     fn set_age_next(&mut self, idx: I);
-    fn tx_instant(&self) -> Instant;
-    fn core_slot(&self) -> u32;
-    fn alloc_seq(&self) -> u32;
 }
 
 /// Intrusive LIFO freelist + doubly-linked insertion-order age list.
@@ -40,9 +37,6 @@ pub(crate) struct AgeList<I: AgeIdx> {
     pub(crate) age_head: I,
     pub(crate) age_tail: I,
     pub(crate) live_count: usize,
-    pub(crate) has_out_of_order_tx: bool,
-    pub(crate) alloc_seq: u32,
-    pub(crate) out_of_order_until_seq: u32,
 }
 
 impl<I: AgeIdx> AgeList<I> {
@@ -53,16 +47,7 @@ impl<I: AgeIdx> AgeList<I> {
             age_head: none,
             age_tail: none,
             live_count: 0,
-            has_out_of_order_tx: false,
-            alloc_seq: 0,
-            out_of_order_until_seq: 0,
         }
-    }
-    #[inline(always)]
-    pub(crate) fn next_alloc_seq(&mut self) -> u32 {
-        let seq = self.alloc_seq;
-        self.alloc_seq = seq.wrapping_add(1);
-        seq
     }
     #[inline(always)]
     pub(crate) fn pop_free<N: AgeNode<I>>(&mut self, nodes: &[N]) -> Option<I> {
@@ -104,94 +89,6 @@ impl<I: AgeIdx> AgeList<I> {
         node.set_age_next(free_next);
         self.free_head = idx;
         self.live_count -= 1;
-        if self.live_count == 0 {
-            self.has_out_of_order_tx = false;
-        } else if self.has_out_of_order_tx {
-            let head_seq = nodes[self.age_head.to_usize()].alloc_seq();
-            if (head_seq.wrapping_sub(self.out_of_order_until_seq) as i32) >= 0 {
-                self.has_out_of_order_tx = false;
-            }
-        }
-    }
-    #[inline]
-    pub(crate) fn note_out_of_order_tx(&mut self) {
-        if self.live_count != 0 {
-            self.has_out_of_order_tx = true;
-            self.out_of_order_until_seq = self.alloc_seq;
-        }
-    }
-    #[inline(always)]
-    pub(crate) fn oldest_reached_floor<N: AgeNode<I>>(&self, nodes: &[N], now: Instant, pto_ticks: u64) -> bool {
-        let head = self.age_head;
-        if head == I::NONE {
-            return false;
-        }
-        self.has_out_of_order_tx || now.saturating_sub(nodes[head.to_usize()].tx_instant()) >= pto_ticks
-    }
-    #[cold]
-    #[inline(never)]
-    pub(crate) fn scan_floor_expired<N: AgeNode<I>>(
-        &self,
-        nodes: &[N],
-        now: Instant,
-        pto_ticks: u64,
-        mut skip: impl FnMut(u32) -> bool,
-        mut visit: impl FnMut(u32) -> bool,
-    ) -> Option<Instant> {
-        let mut cur = self.age_head;
-        let mut last_visited = u32::MAX;
-        let mut earliest_future: Option<Instant> = None;
-        while cur != I::NONE {
-            let node = &nodes[cur.to_usize()];
-            cur = node.age_next();
-            let tx_instant = node.tx_instant();
-            if now.saturating_sub(tx_instant) < pto_ticks {
-                let due = tx_instant.saturating_add(pto_ticks);
-                earliest_future = Some(earliest_future.map_or(due, |prev| prev.min(due)));
-                if !self.has_out_of_order_tx
-                    || (node.alloc_seq().wrapping_sub(self.out_of_order_until_seq) as i32) >= 0
-                {
-                    return earliest_future;
-                }
-                continue;
-            }
-            let cs = node.core_slot();
-            if cs == last_visited {
-                continue;
-            }
-            last_visited = cs;
-            if skip(cs) {
-                continue;
-            }
-            if !visit(cs) {
-                return None;
-            }
-        }
-        earliest_future
-    }
-    #[cold]
-    #[inline(never)]
-    pub(crate) fn earliest_exact_deadline<N: AgeNode<I>>(
-        &self,
-        nodes: &[N],
-        mut deadline_for: impl FnMut(u32, Instant) -> Option<Instant>,
-    ) -> Option<Instant> {
-        let mut cur = self.age_head;
-        let mut last_cs = u32::MAX;
-        let mut best: Option<Instant> = None;
-        while cur != I::NONE {
-            let node = &nodes[cur.to_usize()];
-            cur = node.age_next();
-            let cs = node.core_slot();
-            if cs == last_cs {
-                continue;
-            }
-            last_cs = cs;
-            if let Some(d) = deadline_for(cs, node.tx_instant()) {
-                best = Some(best.map_or(d, |prev| prev.min(d)));
-            }
-        }
-        best
     }
 }
 
@@ -238,7 +135,6 @@ struct RetxOwner {
     next_in_conn: u16,
     age_prev: u16,
     age_next: u16,
-    alloc_seq: u32,
 }
 impl Default for RetxOwner {
     fn default() -> Self {
@@ -251,7 +147,6 @@ impl Default for RetxOwner {
             next_in_conn: FAST_PATH_NONE_U16,
             age_prev: FAST_PATH_NONE_U16,
             age_next: FAST_PATH_NONE_U16,
-            alloc_seq: 0,
         }
     }
 }
@@ -260,9 +155,6 @@ impl AgeNode<u16> for RetxOwner {
     #[inline(always)] fn age_next(&self) -> u16 { self.age_next }
     #[inline(always)] fn set_age_prev(&mut self, idx: u16) { self.age_prev = idx; }
     #[inline(always)] fn set_age_next(&mut self, idx: u16) { self.age_next = idx; }
-    #[inline(always)] fn tx_instant(&self) -> Instant { self.tx_instant }
-    #[inline(always)] fn core_slot(&self) -> u32 { self.core_slot }
-    #[inline(always)] fn alloc_seq(&self) -> u32 { self.alloc_seq }
 }
 
 /// Up-to-8,192 × 1,460 B LIFO-freelist inline retransmit payload ring.
@@ -304,7 +196,6 @@ impl FastPathRetxRing {
     #[inline(always)] pub(crate) fn active_cap(&self) -> usize { usize::from(self.active_cap) }
     #[inline(always)] pub(crate) fn live_count(&self) -> u16 { self.age.live_count as u16 }
     #[inline(always)] pub(crate) fn free_tail_run(&mut self) -> usize { usize::from(self.active_cap) - self.age.live_count }
-    #[inline] pub(crate) fn note_out_of_order_tx(&mut self) { self.age.note_out_of_order_tx(); }
 
     #[cold]
     #[inline(never)]
@@ -418,7 +309,6 @@ impl FastPathRetxRing {
         let idx = usize::from(slot);
         debug_assert_eq!(self.owners[idx].payload_len, FREE_PAYLOAD_LEN);
         copy_small_slice(&mut self.payloads[idx], payload);
-        let seq = self.age.next_alloc_seq();
         self.owners[idx] = RetxOwner {
             tx_instant,
             core_slot,
@@ -428,7 +318,6 @@ impl FastPathRetxRing {
             next_in_conn: FAST_PATH_NONE_U16,
             age_prev: self.age.age_tail,
             age_next: FAST_PATH_NONE_U16,
-            alloc_seq: seq,
         };
         self.age.link_tail(&mut self.owners, slot);
         if fifo.head == FAST_PATH_NONE_U16 {
@@ -488,30 +377,6 @@ impl FastPathRetxRing {
             tx_instant: owner.tx_instant,
             seg_mss: 0,
         }
-    }
-
-    #[inline(always)]
-    pub(crate) fn oldest_reached_floor(&mut self, now: Instant, pto_ticks: u64) -> bool {
-        self.age.oldest_reached_floor(&self.owners, now, pto_ticks)
-    }
-    #[cold]
-    #[inline(never)]
-    pub(crate) fn scan_floor_expired(
-        &self,
-        now: Instant,
-        pto_ticks: u64,
-        skip: impl FnMut(u32) -> bool,
-        visit: impl FnMut(u32) -> bool,
-    ) -> Option<Instant> {
-        self.age.scan_floor_expired(&self.owners, now, pto_ticks, skip, visit)
-    }
-    #[cold]
-    #[inline(never)]
-    pub(crate) fn earliest_exact_deadline(
-        &self,
-        deadline_for: impl FnMut(u32, Instant) -> Option<Instant>,
-    ) -> Option<Instant> {
-        self.age.earliest_exact_deadline(&self.owners, deadline_for)
     }
 }
 

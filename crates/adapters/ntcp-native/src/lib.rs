@@ -1058,14 +1058,9 @@ impl<P: PacketIo> Network<P> {
             if rx_frame_truesize != 0 {
                 endpoint.fast_path_set_rx_frame_truesize(rx_frame_truesize);
             }
-            let default_min_pto_us = endpoint
-                .fast_path_default_min_pto_us()
-                .min(ntcp::FAST_PATH_DEFAULT_MIN_PTO_US)
-                .max(1);
             Some(Box::new(fast_path::FastPathState::try_new(
                 config.tcp.max_connections,
                 &config.tcp.connection,
-                default_min_pto_us,
                 rx_frame_truesize,
             )?))
         } else {

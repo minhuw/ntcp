@@ -101,7 +101,7 @@ fn side(net: &Network<TestIo>, id: ConnId, core: ntcp::ConnectionId, now: u64) -
         ("handoff retry", due(fast_path.handoff_retry_at)),
         ("handoff blocked at", fast_path.handoff_blocked_bytes as u64),
         ("handoff blocked by pressure", u64::from(fast_path.handoff_blocked_pressure)),
-        ("probe not before", fast_path.pto_deferred_until.saturating_sub(now)),
+        ("probe timer", due(endpoint.fast_path_next_pto_deadline())),
         ("stack's timer", due(endpoint.next_deadline())),
         ("adapter's timer", due(net.fast_path_timer_deadline())),
         ("delayed ACK", due(fast_path.delack_ring.earliest_deadline())),

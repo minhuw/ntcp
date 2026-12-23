@@ -689,7 +689,6 @@ impl Default for ChunkConnFifo {
 #[derive(Debug)]
 struct ChunkFlightNode {
     tx_instant: Instant,
-    core_slot: u32,
     seq_start: u32,
     seq_end: u32,
     payload_len: u32,
@@ -698,7 +697,6 @@ struct ChunkFlightNode {
     next_in_conn: u32,
     age_prev: u32,
     age_next: u32,
-    alloc_seq: u32,
     spans: FlightSpans,
 }
 impl AgeNode<u32> for ChunkFlightNode {
@@ -706,9 +704,6 @@ impl AgeNode<u32> for ChunkFlightNode {
     #[inline(always)] fn age_next(&self) -> u32 { self.age_next }
     #[inline(always)] fn set_age_prev(&mut self, idx: u32) { self.age_prev = idx; }
     #[inline(always)] fn set_age_next(&mut self, idx: u32) { self.age_next = idx; }
-    #[inline(always)] fn tx_instant(&self) -> Instant { self.tx_instant }
-    #[inline(always)] fn core_slot(&self) -> u32 { self.core_slot }
-    #[inline(always)] fn alloc_seq(&self) -> u32 { self.alloc_seq }
 }
 
 /// Lazily allocated zero-copy chunk flight retransmit table with O(1) age list.
@@ -778,10 +773,8 @@ impl ChunkRetxTable {
         spans: FlightSpans,
     ) -> u32 {
         debug_assert!((core_slot as usize) < self.conn_fifos.len() && payload_len > 0);
-        let seq = self.age.next_alloc_seq();
         let node_val = ChunkFlightNode {
             tx_instant,
-            core_slot,
             seq_start,
             seq_end,
             payload_len,
@@ -790,7 +783,6 @@ impl ChunkRetxTable {
             next_in_conn: CHUNK_NODE_NONE,
             age_prev: self.age.age_tail,
             age_next: CHUNK_NODE_NONE,
-            alloc_seq: seq,
             spans,
         };
         let idx = if let Some(s) = self.age.pop_free(&self.nodes) {
@@ -814,7 +806,6 @@ impl ChunkRetxTable {
         }
         idx
     }
-    #[inline] pub(crate) fn note_out_of_order_tx(&mut self) { self.age.note_out_of_order_tx(); }
 
     #[inline]
     fn retire_node(&mut self, idx: u32, pool: &mut FastPathChunkPool) -> usize {
@@ -915,30 +906,6 @@ impl ChunkRetxTable {
         }
         self.conn_fifos.fill(ChunkConnFifo::default());
         debug_assert_eq!((self.age.live_count, self.total_bytes), (0, 0));
-    }
-
-    #[inline(always)]
-    pub(crate) fn oldest_reached_floor(&self, now: Instant, pto_ticks: u64) -> bool {
-        self.age.oldest_reached_floor(&self.nodes, now, pto_ticks)
-    }
-    #[cold]
-    #[inline(never)]
-    pub(crate) fn scan_floor_expired(
-        &self,
-        now: Instant,
-        pto_ticks: u64,
-        skip: impl FnMut(u32) -> bool,
-        visit: impl FnMut(u32) -> bool,
-    ) -> Option<Instant> {
-        self.age.scan_floor_expired(&self.nodes, now, pto_ticks, skip, visit)
-    }
-    #[cold]
-    #[inline(never)]
-    pub(crate) fn earliest_exact_deadline(
-        &self,
-        deadline_for: impl FnMut(u32, Instant) -> Option<Instant>,
-    ) -> Option<Instant> {
-        self.age.earliest_exact_deadline(&self.nodes, deadline_for)
     }
 
     pub(crate) fn collect_conn_nodes(&self, core_slot: u32, out_nodes: &mut Vec<u32>) {
@@ -1048,7 +1015,7 @@ impl HandoffTracker {
         !self.pending.is_empty()
             && self.flags.get(core_slot as usize).is_some_and(|&f| (f & FLAG_PENDING) != 0)
     }
-    #[inline(always)]
+    #[cfg(test)]
     pub(crate) fn is_pto_latched(&self, core_slot: u32) -> bool {
         !self.pending.is_empty()
             && self.flags.get(core_slot as usize).is_some_and(|&f| (f & FLAG_PTO) != 0)

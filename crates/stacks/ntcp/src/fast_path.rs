@@ -5,7 +5,6 @@ pub const FAST_PATH_NONE_U16: u16 = u16::MAX;
 pub const FAST_PATH_MAX_PIPE_FLIGHT: u16 = 1024;
 pub(crate) const FAST_PATH_RETX_SLOT_BYTES: u16 = 1460;
 pub const FAST_PATH_MIN_RTT_COLD: u16 = u16::MAX;
-pub const FAST_PATH_DEFAULT_MIN_PTO_US: u32 = 2_000;
 
 #[inline(always)]
 pub(crate) const fn fast_path_allows_gso_flights(eff_mss: u16, max_payload_per_flight: u16) -> bool {
@@ -1512,6 +1511,14 @@ impl Endpoint {
             core::hint::cold_path();
             self.fast_path_roll_min_rtt_window(idx, hot_flags, prev_tx_us, prev_rx_delta, seq_end, burst_now_us, burst_ts_tick);
         }
+        if !entering_or_in_pipe {
+            self.fast_path_arm_pto(idx, self.fast_path_min_pto);
+        } else if in_flight_segs <= 2 {
+            // With two flights before it, a send changes nothing that the deadline depends on but the
+            // time of the last send, and that puts it off.
+            self.fast_path_arm_pto(idx, self.fast_path_least_pto(idx));
+        }
+        debug_assert!(self.fast_path_pto_timer_is_in_time(idx), "the PTO timer of slot {idx} is late");
         FastPathPipeTxOutcome::Fast { tcp_header_len, neigh_id, ipv4_dst_be, seq_start, seq_end, in_flight_segs }
     }
 
@@ -2217,6 +2224,10 @@ impl Endpoint {
         self.output.remove(idx);
         self.hot_fast_path[idx] = hot;
         self.fast_path_renew_receive_view(idx);
+        if count != 0 {
+            let due = self.fast_path_flight_pto_deadline(idx as u32);
+            self.fast_path_pto_timers.get_mut().set(idx as u32, due);
+        }
         self.record_fast_path_graduation(idx);
         Some(count)
     }
@@ -2457,10 +2468,91 @@ impl Endpoint {
         Some(tlp_dl.min(rto_dl))
     }
 
+    /// No RTO is shorter, in microseconds. Before the first RTT sample it is kept in units of 16 us.
+    fn fast_path_min_rto_us(c: &crate::ConnectionConfig) -> u64 { c.rto_min_us / 16 * 16 }
+
+    pub(crate) fn compute_fast_path_min_rto(c: &crate::ConnectionConfig) -> u64 {
+        c.timebase.ticks_from_us(Self::fast_path_min_rto_us(c))
+    }
+
+    /// The shortest PTO of a single segment, in ticks, less the microsecond that its deadline loses of
+    /// `self.now`.
+    pub(crate) fn compute_fast_path_min_pto(c: &crate::ConnectionConfig) -> u64 {
+        let us = c.peer_max_ack_delay_us.min(Self::fast_path_min_rto_us(c)).clamp(1, 1_000_000);
+        c.timebase.ticks_from_us(us - 1)
+    }
+
+    /// What the PTO adds to twice the SRTT, in ticks: with one segment in flight, and with more. At most
+    /// a second, which is the PTO before the first RTT sample.
+    pub(crate) fn compute_fast_path_pto_delay(c: &crate::ConnectionConfig) -> [u64; 2] {
+        [c.peer_max_ack_delay_us, c.tlp_timer_margin_us].map(|us| c.timebase.ticks_from_us(us.min(1_000_000)))
+    }
+
+    /// The PTO that starts at `self.now` with an ACK that leaves flights, or with a send that starts a
+    /// flight or adds a second one; or up to 3 us less. The deadline counts in whole microseconds, so it
+    /// loses less than one of `self.now`, and less than one of the RTO or, twice, of the SRTT.
+    #[inline(always)]
+    fn fast_path_least_pto(&self, idx: usize) -> u64 {
+        let hot = &self.hot_fast_path[idx];
+        let delay = self.fast_path_pto_delay[usize::from(self.fast_path_cold_meta[idx].in_flight_wire_segs > 1)];
+        let mut pto = 2 * u64::from(hot.srtt_ticks) + delay;
+        if pto > self.fast_path_min_rto { pto = pto.min(self.fast_path_rto_ticks_for(hot)); }
+        pto.saturating_sub(self.config.connection.timebase.ticks_from_us(3))
+    }
+
+    /// Sees to it that the PTO timer of `idx` fires no later than `pto` from `self.now` on. The flight is
+    /// not due before, unless by the RTO of an older segment, which a send does not change: for that the
+    /// timer was in time already. A timer that fires earlier stays: by then the flight is mostly
+    /// acknowledged, and `fast_path_first_pto` drops the timer or moves it to where it belongs by then.
+    #[inline(always)]
+    fn fast_path_arm_pto(&mut self, idx: usize, pto: u64) {
+        let at = self.now.saturating_add(pto);
+        if self.fast_path_pto_timers.get_mut().deadline(idx as u32) > at { self.fast_path_arm_pto_slow(idx, at); }
+    }
+
+    #[inline(never)]
+    fn fast_path_arm_pto_slow(&mut self, idx: usize, at: Instant) {
+        self.fast_path_pto_timers.get_mut().set(idx as u32, Some(at));
+    }
+
+    fn fast_path_pto_timer_is_in_time(&self, idx: usize) -> bool {
+        self.fast_path_flight_pto_deadline(idx as u32)
+            .is_none_or(|due| self.fast_path_pto_timers.borrow().deadline(idx as u32) <= due)
+    }
+
+    /// The first PTO by `until`, and whose it is. On the way there it drops the timers whose flight
+    /// is gone, and moves those whose flight is due later.
+    #[inline(never)]
+    fn fast_path_first_pto(&self, until: Instant) -> Option<(Instant, u32)> {
+        let mut timers = self.fast_path_pto_timers.borrow_mut();
+        while let Some((at, slot)) = timers.first().filter(|&(at, _)| at <= until) {
+            let due = self.fast_path_flight_pto_deadline(slot);
+            if due == Some(at) { return Some((at, slot)); }
+            timers.set(slot, due);
+        }
+        None
+    }
+
+    /// When the first flight on the fast path is due for a probe or a retransmission.
     #[inline]
-    pub fn fast_path_default_min_pto_us(&self) -> u32 {
-        let c = &self.config.connection;
-        c.tlp_timer_margin_us.min(c.peer_max_ack_delay_us).min(c.rto_min_us).min(1_000_000).clamp(1, u64::from(u32::MAX)) as u32
+    pub fn fast_path_next_pto_deadline(&self) -> Option<Instant> {
+        self.fast_path_first_pto(Instant::MAX).map(|(at, _)| at)
+    }
+
+    /// A connection whose flight is due for a probe or a retransmission at `now`, the one that is due
+    /// first. It stays due until the stack has the flight (`fast_path_inject_flights`) or
+    /// `fast_path_drop_pto` was called.
+    #[inline(always)]
+    pub fn fast_path_due_pto(&mut self, now: Instant) -> Option<u32> {
+        if self.fast_path_pto_timers.get_mut().first().is_none_or(|(at, _)| now < at) { return None; }
+        core::hint::cold_path();
+        self.fast_path_first_pto(now).map(|(_, slot)| slot)
+    }
+
+    /// Stops the PTO timer of a connection whose flight waits for memory to get to the stack. The
+    /// caller then runs the timeout as soon as the flight is there.
+    pub fn fast_path_drop_pto(&mut self, slot: u32) {
+        self.fast_path_pto_timers.get_mut().set(slot, None);
     }
 
     #[inline]
@@ -3231,6 +3323,12 @@ impl Endpoint {
                     hot.hot_flags = updated_flags & !FAST_PATH_FLAG_RX_TIME_IN_META;
                 }
             }
+        }
+        if rem_flights != 0 {
+            // The deadline is earlier now if the RTT estimate fell by more than the ACK put it off, or
+            // if a single segment is left and its ACK is delayed by less than the TLP margin.
+            self.fast_path_arm_pto(idx, self.fast_path_least_pto(idx));
+            debug_assert!(self.fast_path_pto_timer_is_in_time(idx), "the PTO timer of slot {idx} is late");
         }
         (rem_flights, tx_wrapped, 0, acked_segs, retired_flights, partial_trimmed)
     }
@@ -5001,7 +5099,6 @@ mod tests {
             cc.connection.receive_capacity = 262_144;
             let mut fx = Fx::new(cc, sc);
             fx.arm(1, 1480);
-            assert_eq!(fx.srv.fast_path_default_min_pto_us(), if margin_us == 0 { 1 } else { margin_us as u32 });
             let mss = fx.hot().mss;
             fx.t += 5_000;
             fx.tx_ack_round(mss, 1_000);
@@ -7667,5 +7764,365 @@ mod tests {
         assert!(fx3.conn().pmtud_blocks_fast_path(), "lowered shared_estimate < current_mtu must block fast path graduation (D9)");
         fx3.srv.fast_path_set_egress(fx3.sid, 1, 1180);
         assert!(!fx3.hot().fast_ok(), "fast_path_set_egress must refuse graduation while shared_estimate < current_mtu");
+    }
+
+    /// A server with many connections on the fast path. The test plays their clients, and the part
+    /// of the adapter.
+    struct Many {
+        cli: Endpoint,
+        srv: Endpoint,
+        listener: crate::ListenerId,
+        next_port: u16,
+        peers: Vec<Peer>,
+        now: Instant,
+        /// Ticks of the clock in a microsecond.
+        us: u64,
+    }
+
+    struct Peer {
+        id: ConnectionId,
+        port: u16,
+        seq: u32,
+        wnd: u16,
+        ts: u32,
+        /// What the server sent and the client has not acknowledged: from, to and when.
+        flights: alloc::collections::VecDeque<(u32, u32, Instant)>,
+    }
+
+    impl Many {
+        fn new(connections: usize) -> Self { Self::with(connections, |_| {}) }
+
+        fn with(connections: usize, set: impl Fn(&mut ConnectionConfig)) -> Self {
+            let config = |max_connections| {
+                let mut config = EndpointConfig { max_connections, ..fp_cfg(true, false) };
+                set(&mut config.connection);
+                config
+            };
+            let us = config(1).connection.timebase.units_per_second / 1_000_000;
+            let cli = Endpoint::for_local_address(config(connections + 4), [1; 32], 1_000 * us, IpAddr::V4(CLIENT_IP)).unwrap();
+            let mut srv = Endpoint::for_local_address(config(connections), [2; 32], 1_000 * us, IpAddr::V4(SERVER_IP)).unwrap();
+            let listener = srv.listen(SocketAddr::new(IpAddr::V4(SERVER_IP), SERVER_PORT), connections).unwrap();
+            let mut many = Self { cli, srv, listener, next_port: CLIENT_PORT, peers: Vec::new(), now: 1_000 * us, us };
+            many.connect(connections);
+            assert_eq!(many.peers.len(), connections);
+            many
+        }
+
+        fn at(&mut self, now: Instant) {
+            self.now = now;
+            self.srv.advance_clock(now).unwrap();
+        }
+
+        fn connect(&mut self, connections: usize) {
+            for _ in 0..connections {
+                let client = SocketAddr::new(IpAddr::V4(CLIENT_IP), self.next_port);
+                self.cli.connect(self.now, client, SocketAddr::new(IpAddr::V4(SERVER_IP), SERVER_PORT)).unwrap();
+                self.next_port += 1;
+            }
+            for _ in 0..2 {
+                self.now += 50 * self.us;
+                for (ip, seg) in drain_tx(&mut self.cli, self.now) { self.srv.input(self.now, ip, &seg).unwrap(); }
+                self.now += 50 * self.us;
+                for (ip, seg) in drain_tx(&mut self.srv, self.now) { self.cli.input(self.now, ip, &seg).unwrap(); }
+            }
+            while let Ok(id) = self.srv.accept(self.listener) {
+                self.srv.fast_path_set_egress(id, 1, 1480);
+                let hot = *self.srv.fast_path_slot_hot(id.index() as u32).unwrap();
+                assert!(hot.fast_ok());
+                self.peers.push(Peer {
+                    id, port: self.srv.tuple(id).unwrap().remote.port(), seq: hot.rcv_nxt, wnd: hot.peer_wnd_wire,
+                    ts: hot.ts_recent, flights: Default::default(),
+                });
+            }
+        }
+
+        fn slot(&self, i: usize) -> u32 { self.peers[i].id.index() as u32 }
+        fn pto(&self, i: usize) -> Option<Instant> { self.srv.fast_path_flight_pto_deadline(self.slot(i)) }
+        fn next_pto(&self) -> Option<Instant> { self.srv.fast_path_next_pto_deadline() }
+        fn is_fast(&self, i: usize) -> bool { self.srv.fast_path_slot_hot(self.slot(i)).unwrap().fast_ok() }
+
+        /// A reply on connection `i`, unless it is off the fast path or its window is full.
+        fn send(&mut self, i: usize) -> bool {
+            let (slot, now, us) = (self.slot(i), self.now, self.now / self.us);
+            let sent = self.srv.fast_path_tx_reply_pipelined(slot, us as u32, (us / 1_000) as u32, 64, 0, 0, &mut [0; 32]);
+            let FastPathPipeTxOutcome::Fast { seq_start, seq_end, .. } = sent else { return false };
+            self.peers[i].flights.push_back((seq_start, seq_end, now));
+            true
+        }
+
+        /// A reply on the general path, with nothing in flight. The first one after a timeout or a
+        /// long pause has to go this way, and only its ACK lets the connection return.
+        fn send_off_the_fast_path(&mut self, i: usize) {
+            self.srv.fast_path_invalidate_slot(self.slot(i));
+            self.srv.write(self.peers[i].id, &[0; 64]).unwrap();
+            let sent = drain_tx(&mut self.srv, self.now);
+            let from = first_data_pkt(&sent).header.sequence;
+            self.peers[i].flights.push_back((from, from.wrapping_add(64), self.now));
+        }
+
+        /// Connection `i` returns to the fast path with its flights, if the stack lets it.
+        fn take_back(&mut self, i: usize) -> bool {
+            let (mut flights, mut payload) = ([FastPathExtractedFlight::default(); 64], [0; 4_096]);
+            let Some(n) = self.srv.fast_path_graduate_with_cold_flights(self.peers[i].id, 1, 1480, 1460, &mut flights, &mut payload) else { return false };
+            assert!(flights[..n].iter().map(|f| (f.seq_start, f.seq_end, f.tx_instant)).eq(self.peers[i].flights.iter().copied()));
+            true
+        }
+
+        /// The client acknowledges the first `n` flights of connection `i`. Off the fast path that
+        /// goes the general way, and with nothing left in flight the connection may return.
+        fn acknowledge(&mut self, i: usize, n: usize) {
+            let (slot, fast, peer) = (self.slot(i), self.is_fast(i), &mut self.peers[i]);
+            peer.ts = peer.ts.wrapping_add(1);
+            let mut seg = build_cli_seg(peer.seq, peer.flights[n - 1].1, ACK, peer.wnd, Some((peer.ts, 0)), &[]);
+            seg[..2].copy_from_slice(&peer.port.to_be_bytes());
+            let seg = fix_csum(c2s_ip(), seg);
+            let key = FastPathDemuxKey { wire_ports: (u32::from(SERVER_PORT) << 16) | u32::from(peer.port), ..server_key() };
+            if !fast || !matches!(self.srv.fast_path_rx_accept_pipelined(slot, (self.now / self.us) as u32, key, &seg), FastPathPipeRxOutcome::FastPureAck { .. }) {
+                if fast { self.hand_over(i); }
+                self.srv.input(self.now, c2s_ip(), &seg).unwrap();
+            }
+            self.peers[i].flights.drain(..n);
+            if self.peers[i].flights.is_empty() { self.srv.fast_path_set_egress(self.peers[i].id, 1, 1480); }
+        }
+
+        /// The flights of connection `i` go to the general path.
+        fn hand_over(&mut self, i: usize) {
+            let flights: Vec<_> = self.peers[i].flights.iter().map(|&(from, to, at)| flight(from, to, at, &[0; 64], 0)).collect();
+            assert!(self.srv.fast_path_inject_flights(self.slot(i), &flights) == Done);
+        }
+
+        /// The timeout of the connection in `slot`.
+        fn time_out(&mut self, slot: u32) {
+            self.hand_over(self.peers.iter().position(|p| p.id.index() as u32 == slot).unwrap());
+            assert!(self.srv.fast_path_promote_timeout(slot, self.now));
+        }
+    }
+
+    #[test]
+    fn ptos_due_together_come_up_once_each_and_in_order() {
+        const CONNECTIONS: usize = 200;
+        let mut m = Many::new(CONNECTIONS);
+        // Three at a time, in another order than that of the slots.
+        for k in 0..CONNECTIONS {
+            if k % 3 == 0 { m.at(m.now + 10); }
+            assert!(m.send(k * 7 % CONNECTIONS));
+        }
+        let mut wanted: Vec<_> = (0..CONNECTIONS).map(|i| (m.pto(i).unwrap(), m.slot(i))).collect();
+        wanted.sort_unstable();
+        let (first, last) = (wanted[0].0, wanted[CONNECTIONS - 1].0);
+        m.at(first - 1);
+        assert_eq!((m.srv.fast_path_due_pto(first - 1), m.next_pto()), (None, Some(first)));
+
+        m.at(last);
+        for (at, slot) in wanted {
+            assert_eq!((m.srv.fast_path_due_pto(last), m.next_pto()), (Some(slot), Some(at)));
+            m.time_out(slot);
+        }
+        assert_eq!((m.srv.fast_path_due_pto(last), m.next_pto()), (None, None));
+        while m.srv.on_timeout(last, 64).unwrap() {}
+        let mut probed: Vec<_> = drain_tx(&mut m.srv, last).iter().map(|(_, seg)| u16::from_be_bytes([seg[2], seg[3]])).collect();
+        probed.sort_unstable();
+        let mut clients: Vec<_> = m.peers.iter().map(|p| p.port).collect();
+        clients.sort_unstable();
+        assert_eq!(probed, clients);
+    }
+
+    #[test]
+    fn a_pto_that_moves_earlier_takes_its_timer_along() {
+        /// The last of these steps is to bring the deadline of the flight forward.
+        fn check(case: &str, m: &mut Many, last: impl FnOnce(&mut Many)) {
+            let before = m.pto(0);
+            last(m);
+            let due = m.pto(0).unwrap();
+            assert!(before.is_none_or(|before| due < before), "{case}: {before:?}, then {due}");
+            m.at(due - 1);
+            assert_eq!(m.srv.fast_path_due_pto(due - 1), None, "{case}");
+            m.at(due);
+            assert_eq!(m.srv.fast_path_due_pto(due), Some(m.slot(0)), "{case}");
+        }
+        let slow = || {
+            let mut m = Many::new(1);
+            for _ in 0..10 {
+                assert!(m.send(0));
+                m.at(m.now + 50_000);
+                m.acknowledge(0, 1);
+            }
+            m
+        };
+
+        let mut m = Many::new(1);
+        m.at(m.now + 1_000);
+        assert!(m.send(0));
+        m.at(m.now + 1_000);
+        check("with a second segment nobody waits for a delayed ACK", &mut m, |m| assert!(m.send(0)));
+
+        let mut m = slow();
+        assert!((0..3).all(|_| m.send(0)));
+        m.at(m.now + 100);
+        check("an ACK for a part lowers the RTT", &mut m, |m| m.acknowledge(0, 1));
+
+        let mut m = slow();
+        assert!((0..2).all(|_| m.send(0)));
+        let before = m.pto(0).unwrap();
+        m.at(m.now + 100);
+        m.acknowledge(0, 2);
+        check("an ACK for all lowers the RTT, and the next flight follows", &mut m, |m| {
+            assert!((0..2).all(|_| m.send(0)) && m.pto(0).unwrap() < before);
+        });
+    }
+
+    #[test]
+    fn a_pto_timer_goes_and_comes_with_the_flight() {
+        let mut m = Many::new(1);
+        let (slot, id) = (m.slot(0), m.peers[0].id);
+        m.at(m.now + 1_000);
+        assert!(m.send(0));
+        let pto = m.pto(0);
+        assert!(pto.is_some() && m.next_pto() == pto);
+
+        // To the general path, whose own timer then stands for the same time, and back.
+        m.hand_over(0);
+        assert_eq!((m.next_pto(), m.srv.next_deadline()), (None, pto));
+        let (mut flights, mut payload) = ([FastPathExtractedFlight::default(); 4], [0; 256]);
+        assert_eq!(m.srv.fast_path_graduate_with_cold_flights(id, 1, 1480, 1460, &mut flights, &mut payload), Some(1));
+        assert_eq!((m.next_pto(), m.srv.next_deadline()), (pto, None));
+
+        // Parked by the stack; then the handover waits for memory, and at last it gets through.
+        assert!(m.srv.fast_path_invalidate_slot(slot).is_none() && m.srv.fast_path_slot_sync_pending(slot));
+        assert_eq!(m.next_pto(), pto);
+        m.srv.fast_path_drop_pto(slot);
+        assert_eq!(m.next_pto(), None);
+        m.hand_over(0);
+        assert_eq!((m.next_pto(), m.srv.next_deadline()), (None, pto));
+
+        m.at(m.now + 100);
+        m.acknowledge(0, 1);
+        assert!(m.send(0) && m.next_pto() == m.pto(0));
+        m.at(m.now + 100);
+        m.acknowledge(0, 1);
+        assert_eq!(m.next_pto(), None);
+
+        // The next connection in the slot has nothing to do with the timer of the one before.
+        assert!(m.send(0));
+        let old = m.pto(0).unwrap();
+        m.srv.abort(id).unwrap();
+        assert_eq!(drain_tx(&mut m.srv, m.now).len(), 1);
+        m.srv.release(id).unwrap();
+        m.peers.clear();
+        m.connect(1);
+        assert!(m.slot(0) == slot && m.peers[0].id != id);
+        m.at(old - 1_000);
+        assert!(m.send(0));
+        let own = m.pto(0).unwrap();
+        assert!(own > old);
+        m.at(old);
+        assert_eq!((m.srv.fast_path_due_pto(old), m.next_pto()), (None, Some(own)));
+        m.at(own);
+        assert_eq!(m.srv.fast_path_due_pto(own), Some(slot));
+        m.srv.abort(m.peers[0].id).unwrap();
+        assert_eq!((m.srv.fast_path_due_pto(own), m.next_pto()), (None, None));
+    }
+
+    /// The timer is armed by a lower bound of the PTO. It must be one for every clock, delay and RTT,
+    /// and a close one, or the timer is armed again and again.
+    #[test]
+    fn the_least_pto_is_just_below_the_pto() {
+        for (us, longest) in [(1, 60_000_000), (1_000, 2_000_000_000u32)] {
+            for delays in [(0, 0), (0, 2_000), (2_000, 0), (200_006, 200_006), (499_999, 2_000), (5_000_000, 5_000_000)] {
+                for rto_min in [1, 5_000, 200_007, 1_000_000] {
+                    let mut m = Many::with(1, |c| {
+                        c.timebase.units_per_second = us * 1_000_000;
+                        (c.peer_max_ack_delay_us, c.tlp_timer_margin_us, c.rto_min_us) = (delays.0, delays.1, rto_min);
+                    });
+                    assert!(m.send(0));
+                    let (slot, unit) = (m.slot(0), us as u32);
+                    let rtts = [0, 1, unit - 1, unit, 2 * unit - 1, 999 * unit + unit / 2, 10_001 * unit - 1, longest / 2 + 1, longest];
+                    for (srtt, var, segments, rest) in rtts.into_iter().flat_map(|srtt| rtts.map(|var| (srtt, var)))
+                        .flat_map(|(srtt, var)| [1, 2].map(|n| (srtt, var, n))).flat_map(|(srtt, var, n)| [0, us / 2, us - 1].map(|rest| (srtt, var, n, rest)))
+                    {
+                        let now = 2_000_000 * us + rest;
+                        m.srv.now = now;
+                        let (hot, meta) = (&mut m.srv.hot_fast_path[slot as usize], &mut m.srv.fast_path_cold_meta[slot as usize]);
+                        (hot.last_tx_us, hot.tx_slot) = ((now / us) as u32, PIPE_SLOT_CC_ACTIVE | segments);
+                        (meta.in_flight_wire_segs, meta.last_ack_progress_instant) = (u32::from(segments), now / us * us);
+                        for sampled in [true, false] {
+                            let hot = &mut m.srv.hot_fast_path[slot as usize];
+                            (hot.srtt_ticks, hot.rttvar_ticks) = if sampled { (srtt, var) } else { (0, 0) };
+                            hot.hot_flags = hot.hot_flags & !FAST_PATH_FLAG_HAS_SRTT | if sampled { FAST_PATH_FLAG_HAS_SRTT } else { 0 };
+                            let case = (us, delays, rto_min, srtt, var, segments, rest, sampled);
+                            let (due, least) = (m.pto(0).unwrap(), now + m.srv.fast_path_least_pto(slot as usize));
+                            assert!(least <= due, "{case:?}: {least} is after {due}");
+                            assert!(!sampled || delays.0 > 1_000_000 || due - least <= 3 * us, "{case:?}: {least} is long before {due}");
+                            assert!(segments > 1 || now + m.srv.fast_path_min_pto <= due, "{case:?}: a single segment is due at {due}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn no_pto_is_early_or_lost_in_random_traffic() {
+        const CONNECTIONS: usize = 8;
+        // Ticks in a microsecond, the TLP margin, the peer's longest ACK delay and the least RTO.
+        const CONFIGS: [(u64, u64, u64, u64); 6] = [
+            (1, 2_000, 499_999, 200_000),
+            (1_000, 2_000, 499_999, 200_000),
+            (1_000, 0, 499_999, 200_000),
+            (1_000, 2_000, 499_999, 5_000),
+            (1, 2_000, 0, 200_000),
+            (1_000, 2_000, 500, 5_000),
+        ];
+        for (case, (us, margin, delay, rto_min)) in CONFIGS.into_iter().enumerate() {
+            let (mut sent, mut returns, mut timeouts, mut long_pipes) = (0, 0, 0, 0);
+            for seed in 1..=15u64 {
+                let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                let mut roll = |n: usize| {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    (state % n as u64) as usize
+                };
+                let mut m = Many::with(CONNECTIONS, |c| {
+                    c.timebase.units_per_second = us * 1_000_000;
+                    (c.tlp_timer_margin_us, c.peer_max_ack_delay_us, c.rto_min_us) = (margin, delay, rto_min);
+                });
+                let steps = [[0, 1, 20, 300, 4_000, 30_000], [0, 1, 20, 100, 300, 1_000], [0, 1, 2, 5, 20, 100]][seed as usize % 3];
+                for _ in 0..2_000 {
+                    m.at(m.now + steps[roll(6)] * us + roll(us as usize) as u64);
+                    let i = roll(CONNECTIONS);
+                    let (fast, flights) = (m.is_fast(i), m.peers[i].flights.len());
+                    let srtt = u64::from(m.srv.fast_path_slot_hot(m.slot(i)).unwrap().srtt_ticks) / us;
+                    match (roll(8), fast, flights) {
+                        (0..=3, true, _) if m.send(i) => sent += 1,
+                        (0..=3, _, 0) => m.send_off_the_fast_path(i),
+                        (4..=6, _, 1..) => m.acknowledge(i, 1 + roll(flights)),
+                        (7, true, 1..) => m.hand_over(i),
+                        (7, false, 1..) => returns += usize::from(m.take_back(i)),
+                        _ => {}
+                    }
+                    long_pipes += usize::from(fast && m.is_fast(i) && srtt > 3_000 && flights > 1 && m.peers[i].flights.len() > 1);
+                    while let Some(slot) = m.srv.fast_path_due_pto(m.now) {
+                        assert!(m.srv.fast_path_flight_pto_deadline(slot).unwrap() <= m.now, "case {case}, seed {seed}: early");
+                        m.time_out(slot);
+                        timeouts += 1;
+                    }
+                    while m.srv.on_timeout(m.now, 64).unwrap() {}
+                    drain_tx(&mut m.srv, m.now);
+                    for i in 0..CONNECTIONS {
+                        let timer = m.srv.fast_path_pto_timers.borrow().deadline(m.slot(i));
+                        assert!(m.pto(i).is_none_or(|due| timer <= due), "case {case}, seed {seed}: late");
+                    }
+                    let first = (0..CONNECTIONS).filter_map(|i| m.pto(i)).min();
+                    assert!(first.is_none_or(|at| at > m.now), "case {case}, seed {seed}: lost");
+                    // Only now and then, because to ask puts timers right that the next steps are to meet.
+                    if roll(8) == 0 { assert_eq!(m.next_pto(), first, "case {case}, seed {seed}"); }
+                }
+            }
+            assert!(
+                sent > 5_000 && returns > 100 && timeouts > 100 && long_pipes > 1_000,
+                "case {case}: {sent} sent, {returns} returns with flights, {timeouts} timeouts, {long_pipes} sends and ACKs in a long pipe"
+            );
+        }
     }
 }

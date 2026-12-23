@@ -1151,7 +1151,7 @@ fn flight_without_its_record_ends_the_connection() {
         }
 
         if all {
-            // Without any record no timer asks for the handoff, but a call does.
+            // The timer of the flight asks for the handoff when its PTO is due; a call does at once.
             let _ = h.server.set_nodelay(h.s, true);
         }
         let mut events = drain_all_events(&mut h.server);
@@ -1371,4 +1371,133 @@ fn a_retained_ack_makes_the_room_that_the_handoff_waits_for() {
     assert_eq!((got.len(), &request[..]), (sent, &b"next"[..]));
     assert!(got == data[..sent]);
     assert!(!h.server.is_fast_path_handoff_pending(core_slot));
+}
+
+fn core_slot(h: &FastPathHarness, s: ConnId) -> u32 {
+    h.server.connections[s.slot()].value.as_ref().unwrap().core.index() as u32
+}
+
+/// The server sends `data`, which gets lost. Returns when its probe is due.
+fn lost_reply(h: &mut FastPathHarness, s: ConnId, data: &[u8]) -> u64 {
+    let now = h.now;
+    h.server.write_turn(s, data, true, || now).unwrap();
+    h.to_client.borrow_mut().clear();
+    h.server.endpoint.fast_path_flight_pto_deadline(core_slot(h, s)).unwrap()
+}
+
+/// Nothing is sent before `due`, and then one frame, the probe.
+fn assert_probed_at(h: &mut FastPathHarness, due: u64) {
+    let before = h.server.fast_path_stats().pto_promotions;
+    h.server.drive_step(due - 1, BUDGET);
+    assert_eq!((h.to_client.borrow().len(), h.server.fast_path_stats().pto_promotions), (0, before));
+    assert_eq!(h.server.next_deadline(), Some(due));
+    h.server.drive_step(due, BUDGET);
+    assert_eq!((h.to_client.borrow().len(), h.server.fast_path_stats().pto_promotions), (1, before + 1));
+}
+
+/// More connections than one drive hands to the cold path lose a reply at about the same time.
+#[test]
+fn probes_that_are_due_together_go_out_once_each() {
+    const CONNECTIONS: usize = 70;
+    let many = |cfg: &mut NetworkConfig| cfg.tcp.max_connections = CONNECTIONS;
+    let mut h = FastPathHarness::builder().connect(false).port(7060).build_with(many, many);
+    let pairs = h.connect_n(CONNECTIONS, true);
+    let mut due = Vec::new();
+    for &(_, s) in &pairs {
+        h.tick(10);
+        due.push(lost_reply(&mut h, s, b"lost"));
+    }
+    let (first, last) = (*due.iter().min().unwrap(), *due.iter().max().unwrap());
+    h.server.drive_step(first - 1, BUDGET);
+    assert!(h.to_client.borrow().is_empty() && h.server.next_deadline() == Some(first));
+
+    let (before, mut drives) = (h.server.fast_path_stats().pto_promotions, 0);
+    while h.server.next_deadline().is_some_and(|at| at <= last) {
+        h.server.drive_step(last, BUDGET);
+        drives += 1;
+        assert!(drives < 20, "a caller would spin");
+    }
+    let mut probed: Vec<_> = h.to_client.borrow().iter().map(|f| u16::from_be_bytes([f[36], f[37]])).collect();
+    let mut clients: Vec<_> = pairs.iter().map(|&(c, _)| h.client.connection_info(c).unwrap().local.port()).collect();
+    probed.sort_unstable();
+    clients.sort_unstable();
+    assert_eq!(probed, clients);
+    assert_eq!(h.server.fast_path_stats().pto_promotions - before, CONNECTIONS as u64);
+}
+
+/// The client acknowledges each reply only with its next request, over many times the PTO. As long
+/// as it goes on nothing is probed. Then it falls silent, and the last reply is, on time.
+#[test]
+fn a_reply_that_the_next_request_acknowledges_is_not_probed() {
+    let mut h = FastPathHarness::graduated(|cfg| cfg.tcp.connection.delayed_ack_us = 200_000, |_| {}, false, 7061);
+    for _ in 0..50 {
+        let now = h.tick(100_000);
+        h.client.write_turn(h.c, b"ping", true, || now).unwrap();
+        h.server.drive_step(now, BUDGET);
+        assert_eq!(h.read_server_str(), b"ping");
+        h.server.write_turn(h.s, b"pong", true, || now).unwrap();
+        h.client.drive_step(now, BUDGET);
+        assert_eq!(h.read_client_str(), b"pong");
+        assert!(h.to_server.borrow().is_empty(), "the client acknowledged without a request");
+    }
+    assert!(h.server_fast_ok() && h.server.fast_path_stats().pto_promotions == 0);
+    let due = h.server.endpoint.fast_path_flight_pto_deadline(h.server_core_slot()).unwrap();
+    assert_probed_at(&mut h, due);
+}
+
+/// The stack takes a connection off the fast path by itself. Its reply is with the adapter still.
+#[test]
+fn the_reply_of_a_parked_connection_is_probed_on_time() {
+    let mut h = FastPathHarness::graduated(|_| {}, |_| {}, false, 7062);
+    h.tick(1_000);
+    let (slot, s) = (h.server_core_slot(), h.s);
+    let due = lost_reply(&mut h, s, b"lost");
+    assert!(h.server.endpoint.fast_path_invalidate_slot(slot).is_none());
+    assert!(h.server.endpoint.fast_path_slot_sync_pending(slot));
+    assert_probed_at(&mut h, due);
+}
+
+/// An abort drops the reply from the adapter at once, and from the stack with the next drive. If the
+/// probe is due by then, the drive sends the reset and does not miss the reply.
+#[test]
+fn an_aborted_connection_is_not_probed() {
+    let mut h = FastPathHarness::graduated(|_| {}, |_| {}, false, 7064);
+    h.tick(1_000);
+    let s = h.s;
+    let due = lost_reply(&mut h, s, b"lost");
+    let before = h.server.fast_path_stats().pto_promotions;
+    h.server.abort(s).unwrap();
+    h.server.drive_step(due, BUDGET);
+    let flags: Vec<u8> = h.to_client.borrow().iter().map(|f| f[47]).collect();
+    assert!(matches!(flags[..], [reset] if reset & 0x04 != 0), "{flags:x?}");
+    assert_eq!(h.server.fast_path_stats().pto_promotions, before);
+    assert_eq!(h.server.stack_counters().drops[ntcp::DropReason::FastPathFlightMismatch], 0);
+    assert!(h.server.next_deadline().is_none_or(|at| at > due));
+}
+
+/// A connection is aborted with a reply in flight, and the next one gets its slot.
+#[test]
+fn a_connection_is_not_probed_for_the_one_before_it() {
+    let mut h = FastPathHarness::graduated(|_| {}, |cfg| cfg.tcp.max_connections = 1, false, 7063);
+    h.tick(1_000);
+    let (slot, s) = (h.server_core_slot(), h.s);
+    let old = lost_reply(&mut h, s, b"lost");
+    h.server.abort(s).unwrap();
+    for _ in 0..4 {
+        h.step(1_000);
+        drain_all_events(&mut h.client);
+        drain_all_events(&mut h.server);
+    }
+    (h.c, h.s) = h.connect_extra();
+    h.exchange_transparent_rpc(b"init", b"rdy!");
+    assert!(h.server_fast_ok() && h.server_core_slot() == slot);
+    h.to_client.borrow_mut().clear();
+
+    let (before, s) = (h.server.fast_path_stats().pto_promotions, h.s);
+    h.tick(50_000);
+    let due = lost_reply(&mut h, s, b"lost, too");
+    assert!(h.now < old && old < due);
+    h.server.drive_step(old, BUDGET);
+    assert!(h.server_fast_ok() && h.server.fast_path_stats().pto_promotions == before);
+    assert_probed_at(&mut h, due);
 }

@@ -1932,6 +1932,12 @@ pub struct Endpoint {
     pub(crate) fast_path_strict_ts_budget: bool,
     pub(crate) fast_path_ack_floor_quarter_us: u32,
     pub(crate) fast_path_default_delayed_ack_ticks: u64,
+    /// When the flights on the fast path are due for a probe or a retransmission, one timer for each
+    /// connection: see `fast_path_arm_pto`.
+    pub(crate) fast_path_pto_timers: core::cell::RefCell<crate::wheel::TimerHeap>,
+    pub(crate) fast_path_min_pto: u64,
+    pub(crate) fast_path_pto_delay: [u64; 2],
+    pub(crate) fast_path_min_rto: u64,
     pub(crate) fast_path_rx_frame_truesize: u32,
     pub(crate) fast_path_diag: crate::fast_path::FastPathEndpointDiag,
 }
@@ -2113,6 +2119,10 @@ impl Endpoint {
         };
         let fast_path_default_delayed_ack_ticks =
             Self::compute_fast_path_default_delayed_ack_ticks(&config.connection);
+        let fast_path_pto_timers = crate::wheel::TimerHeap::new(count).map_err(|_| Error::NoMemory)?;
+        let fast_path_min_pto = Self::compute_fast_path_min_pto(&config.connection);
+        let fast_path_pto_delay = Self::compute_fast_path_pto_delay(&config.connection);
+        let fast_path_min_rto = Self::compute_fast_path_min_rto(&config.connection);
         let fast_path_has_pmtud = config.connection.pmtud.is_some();
         let fast_path_has_pacing = config.connection.pacing.is_some();
         let fast_path_strict_ts_budget = config.connection.timestamp_bytes_per_tick < (1 << 22);
@@ -2233,6 +2243,10 @@ impl Endpoint {
             fast_path_strict_ts_budget,
             fast_path_ack_floor_quarter_us,
             fast_path_default_delayed_ack_ticks,
+            fast_path_pto_timers: core::cell::RefCell::new(fast_path_pto_timers),
+            fast_path_min_pto,
+            fast_path_pto_delay,
+            fast_path_min_rto,
             fast_path_rx_frame_truesize: 0,
             fast_path_diag: crate::fast_path::FastPathEndpointDiag::default(),
             free,
