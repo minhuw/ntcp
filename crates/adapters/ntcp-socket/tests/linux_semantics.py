@@ -6,14 +6,14 @@ from harness import build_adapter, clean_env, compile_c, preload_env, setup_tun,
 
 PEER, LOCAL, PORT = '10.73.0.1', '10.73.0.2', 16410
 SOURCE = Path(__file__).with_suffix('.c')
-CASES = re.findall(r'^    \{"(\w+)", ', SOURCE.read_text(), re.M)
+CASES = re.findall(r'^    \{"(\w+)", ', SOURCE.read_text().split(' CASES[] = {')[1], re.M)
 
 
 class Peer:
     """Accepts on PORT and carries out the orders the C program prints, each in a thread of its own."""
 
     def __init__(self, listener, local):
-        self.listener, self.local, self.conns, self.error = listener, local, [], None
+        self.listener, self.local, self.conns, self.dialled, self.error = listener, local, [], [], None
         self.changed = threading.Condition()
         self.acceptor = threading.Thread(target=self.accept, daemon=True)
         self.acceptor.start()
@@ -43,11 +43,14 @@ class Peer:
     def do_send(self, index, count, delay):
         time.sleep(delay / 1000); self.conn(index).sendall(bytes(i % 251 for i in range(count)))
 
+    def do_dial(self, port, delay):
+        time.sleep(delay / 1000); self.dialled.append(socket.create_connection((self.local, port), timeout=20))
+
     def close(self):
         self.listener.shutdown(socket.SHUT_RDWR)  # Ends the accept, which would keep the port.
         self.acceptor.join(10)
         with self.changed:
-            for conn in self.conns: conn.close()
+            for conn in self.conns + self.dialled: conn.close()
 
 
 def run_case(executable, case, env, kernel):
