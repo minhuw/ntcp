@@ -1,7 +1,7 @@
 // Connections that stay on the fast path while the application is behind: window updates after
 // reads, and delayed ACKs that come due.
 use super::*;
-use crate::test_support::{BUDGET, FastPathHarness, Stepped, make_pattern, read_all_frames, read_all_len, us_to_ticks};
+use crate::test_support::{BUDGET, FastPathHarness, Stepped, drain_all_events, make_pattern, read_all_frames, read_all_len, us_to_ticks};
 
 const DELACK_US: u64 = 10_000;
 
@@ -1113,5 +1113,85 @@ fn an_ack_owed_at_a_return_with_data_in_flight_is_sent_in_time() {
         assert!(waited <= 40_000, "nextpoll {nextpoll} read {read}: the ACK took {waited} us");
         let ack = h.to_client.borrow()[0][42..46].try_into().map(u32::from_be_bytes).unwrap();
         assert_eq!(ack, rcv_nxt);
+    }
+}
+
+/// The stack parks a connection with unread data in both places, with a flight or without, and the
+/// application calls before any drive. No call may answer `FastPathPending`: nobody would wake the
+/// caller. With memory for the handover every call works; without, a refused writer is woken later.
+#[test]
+fn calls_on_a_connection_parked_with_unread_data() {
+    type Call = fn(&mut Network<crate::test_support::TestIo>, ConnId) -> Result<usize>;
+    fn pushed((accepted, push): (usize, Option<TimedPush>)) -> Result<usize> {
+        push.map_or(Ok(accepted), |(_, report)| report.map(|_| accepted))
+    }
+    let writes: [(&str, Call); 6] = [
+        ("try_write", |net, id| net.try_write(id, b"late", WriteOptions::default()).map(|r| r.accepted)),
+        ("write_turn", |net, id| { let now = net.now; pushed(net.write_turn(id, b"late", true, || now)?) }),
+        ("write_turn, long", |net, id| { let now = net.now; pushed(net.write_turn(id, &[0; 4_000], true, || now)?) }),
+        ("write_turn_vectored", |net, id| {
+            let now = net.now;
+            pushed(net.write_turn_vectored(id, &[std::io::IoSlice::new(b"la"), std::io::IoSlice::new(b"te")], true, || now)?)
+        }),
+        ("try_write_vectored", |net, id| {
+            net.try_write_vectored(id, &[std::io::IoSlice::new(b"la"), std::io::IoSlice::new(b"te")]).map(|r| r.accepted)
+        }),
+        ("try_write_shared", |net, id| net.try_write_shared(id, &mut Payload::from_vec(b"late".to_vec())).map(|r| r.accepted)),
+    ];
+    let others: [(&str, Call); 10] = [
+        ("push", |net, id| { let now = net.now; net.push(id, now).map(|_| 0) }),
+        ("read", |net, id| net.try_read_len(id, &mut [0; 700])),
+        ("read, all", |net, id| net.try_read_len(id, &mut [0; 8_000])),
+        ("readiness", |net, id| net.readiness(id).map(|r| usize::from(r.readable))),
+        ("shutdown_write", |net, id| net.shutdown_write(id).map(|()| 0)),
+        ("close", |net, id| net.close(id).map(|()| 0)),
+        ("abort", |net, id| net.abort(id).map(|()| 0)),
+        ("set_nodelay", |net, id| net.set_nodelay(id, true).map(|()| 0)),
+        ("set_send_buffer", |net, id| net.set_send_buffer(id, 60_000).map(|()| 0)),
+        ("set_receive_buffer", |net, id| net.set_receive_buffer(id, 60_000).map(|()| 0)),
+    ];
+    let mut port = 7_400;
+    for (memory, flight) in [(true, false), (true, true), (false, false), (false, true)] {
+        for (is_write, &(label, call)) in writes.iter().map(|c| (true, c)).chain(others.iter().map(|c| (false, c))) {
+            port += 1;
+            let (mut h, data) = pair_with_data_in_both_places(true, port);
+            if flight {
+                reply(&mut h, b"in flight");
+            }
+            let slot = h.server_core_slot();
+            assert!(h.server.endpoint.fast_path_invalidate_slot(slot).is_none());
+            assert!(h.server.endpoint.fast_path_slot_sync_pending(slot));
+            if !memory {
+                let limit = h.server.config.tcp.max_buffer_bytes;
+                h.server.endpoint.set_embedding_charge(limit);
+            }
+            drain_all_events(&mut h.server);
+            let answer = call(&mut h.server, h.s);
+            let blocked = h.server.is_fast_path_handoff_pending(slot);
+            let case = format!("{label}, memory {memory}, flight {flight}, blocked {blocked}: {answer:?}");
+            assert!(!matches!(answer, Err(Error::Tcp(ntcp::EndpointError::FastPathPending))), "{case}");
+            assert!(answer.is_ok() || !memory, "{case}");
+            assert!(!(memory && blocked), "{case}");
+            let waits = h.server.connections[h.s.slot()].value.as_ref().unwrap().write_waiting.is_some();
+            if is_write && blocked {
+                assert!(matches!(answer, Err(Error::WouldBlock(BlockReason::SendBuffer))) && waits, "{case}");
+            }
+
+            h.server.endpoint.set_embedding_charge(0);
+            let mut events = Vec::new();
+            for _ in 0..40 {
+                h.step(5_000);
+                events.extend(drain_all_events(&mut h.server));
+            }
+            assert!(!h.server.is_fast_path_handoff_pending(slot), "{case}");
+            assert_eq!(h.server.stack_counters().drops[ntcp::DropReason::FastPathRxRewind], 0, "{case}");
+            if is_write && answer.is_err() {
+                assert!(events.contains(&Event::Writable(h.s)), "{case}: the writer is never woken");
+            }
+            if !matches!(label, "close" | "abort") {
+                let read = if label.starts_with("read,") || label == "read" { answer.unwrap_or(0) } else { 0 };
+                assert!(h.read_server_str() == data[read..], "{case}");
+            }
+        }
     }
 }
