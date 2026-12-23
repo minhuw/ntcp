@@ -3014,7 +3014,7 @@ impl<P: PacketIo> Network<P> {
     /// `SendBuffer`, and unblock spill draining via `retry_pending_fast_path_handoffs`.
     #[cold]
     #[inline(never)]
-    fn fast_path_sync_or_drop_cold_key(&mut self, rss_hash: u32, key: FastPathDemuxKey) -> bool {
+    fn fast_path_sync_or_drop_cold_key(&mut self, rss_hash: u32, key: FastPathDemuxKey, packet: &[u8]) -> bool {
         let Some(core_slot) = self.endpoint.fast_path_demux_lookup(0, rss_hash, key) else {
             return false;
         };
@@ -3026,7 +3026,11 @@ impl<P: PacketIo> Network<P> {
             self.now,
             FastPathExitReason::RxFallback,
         );
-        self.fast_path_state_unsynced(core_slot)
+        let blocked = self.fast_path_state_unsynced(core_slot);
+        if blocked {
+            self.drop_ip(ntcp::DropReason::FastPathSyncPending, packet);
+        }
+        blocked
     }
 
     #[cold]
@@ -3045,7 +3049,7 @@ impl<P: PacketIo> Network<P> {
             peer_ipv4_be: u32::from_ne_bytes(src_ip.octets()),
             wire_ports: u32::from_be_bytes([tp[0], tp[1], tp[2], tp[3]]).rotate_left(16),
         };
-        self.fast_path_sync_or_drop_cold_key(rss_hash, key)
+        self.fast_path_sync_or_drop_cold_key(rss_hash, key, tcp.bytes())
     }
 
     /// Cold guard for IP-layer ingress (`input` / `SharedFlows::take_handoff`).
@@ -3053,7 +3057,7 @@ impl<P: PacketIo> Network<P> {
     #[inline(never)]
     pub(crate) fn fast_path_sync_or_drop_cold_ip(&mut self, ip_bytes: &[u8]) -> bool {
         raw_ipv4_tcp_demux_key(ip_bytes)
-            .is_some_and(|key| self.fast_path_sync_or_drop_cold_key(0, key))
+            .is_some_and(|key| self.fast_path_sync_or_drop_cold_key(0, key, ip_bytes))
     }
 
     /// Cold guard for ICMPv4 ingress (`dispatch_processed`, `#270` #2, `#297` §2.1,
@@ -4996,6 +5000,7 @@ impl<P: PacketIo> Network<P> {
         core_slot: u32,
         reason: FastPathRxFallbackReason,
         now: Instant,
+        frame: &[u8],
     ) -> Result<bool> {
         let needs_sync = reason != FastPathRxFallbackReason::SlotNotFast
             || self.fast_path_state_unsynced(core_slot)
@@ -5010,6 +5015,7 @@ impl<P: PacketIo> Network<P> {
                 FastPathExitReason::RxFallback,
             )?;
             if !synced && self.fast_path_state_unsynced(core_slot) {
+                self.drop_received(ntcp::DropReason::FastPathSyncPending, frame);
                 return Ok(true);
             }
         }
@@ -5243,6 +5249,7 @@ impl<P: PacketIo> Network<P> {
                                     core_slot,
                                     FastPathRxFallbackReason::RxQueueDepthLimit,
                                     now,
+                                    frame,
                                 ) {
                                     Ok(skip) => skip,
                                     Err(err) => return (i, Err(err)),
@@ -5294,7 +5301,7 @@ impl<P: PacketIo> Network<P> {
                                     FastPathPipeRxOutcome::SlowPath(reason) => {
                                         core::hint::cold_path();
                                         let skip = match self
-                                            .handle_rx_fast_fallback_cold(core_slot, reason, now)
+                                            .handle_rx_fast_fallback_cold(core_slot, reason, now, frame)
                                         {
                                             Ok(skip) => skip,
                                             Err(err) => return (i, Err(err)),
@@ -5493,6 +5500,7 @@ impl<P: PacketIo> Network<P> {
             {
                 // Cold handoff blocked: drop the incoming frame rather than
                 // delivering it to an unsynced cold `Connection`.
+                self.drop_received(ntcp::DropReason::FastPathSyncPending, &promoted);
                 return Ok(());
             }
         }

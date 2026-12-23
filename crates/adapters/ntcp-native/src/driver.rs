@@ -4445,7 +4445,7 @@ impl<P: PacketIo> Network<P> {
     // Record the discard of IP packet `packet`.
     #[cold]
     #[inline(never)]
-    fn drop_ip(&mut self, reason: DropReason, packet: &[u8]) {
+    pub(crate) fn drop_ip(&mut self, reason: DropReason, packet: &[u8]) {
         self.drops.record(reason, self.now, packet.len(), || {
             ntcp::DropSubject::of_ip_packet(packet)
         });
