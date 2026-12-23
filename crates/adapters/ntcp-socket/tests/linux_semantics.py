@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Blocking and readiness semantics: the same C cases on the kernel's TCP and on ntcp."""
-import argparse, re, resource, socket, subprocess, sys, tempfile, threading, time
+import argparse, random, re, resource, socket, subprocess, sys, tempfile, threading, time
 from pathlib import Path
 from harness import build_adapter, clean_env, compile_c, preload_env, setup_tun, tcp_listener, unshare_run
 
@@ -16,6 +16,7 @@ class Peer:
 
     def __init__(self, listener, local):
         self.listener, self.local, self.conns, self.dialled, self.error = listener, local, [], [], None
+        self.jammed, self.checks = {}, []
         self.changed = threading.Condition()
         self.acceptor = threading.Thread(target=self.accept, daemon=True)
         self.acceptor.start()
@@ -40,13 +41,50 @@ class Peer:
             name, *args = line.split()
             try: getattr(self, 'do_' + name)(*map(int, args))
             except Exception as error: self.error = f'{line}: {error!r}'
-        threading.Thread(target=run, daemon=True).start()
+        thread = threading.Thread(target=run, daemon=True)
+        if line.startswith('verify'): self.checks.append(thread)
+        thread.start()
 
     def do_send(self, index, count, delay):
         time.sleep(delay / 1000); self.conn(index).sendall(bytes(i % 251 for i in range(count)))
 
     def do_dial(self, port, delay):
         time.sleep(delay / 1000); self.dialled.append(socket.create_connection((self.local, port), timeout=20))
+
+    def do_hello(self, port, byte, delay):
+        self.do_dial(port, delay); self.dialled[-1].sendall(bytes([byte]))
+
+    def do_trickle(self, index, count):
+        data, conn, at, rng = bytes(i % 251 for i in range(count)), self.conn(index), 0, random.Random(index)
+        while at < count:
+            n = rng.choice((1, 100, 1448, 9000)); conn.sendall(data[at:at + n]); at += n
+            if rng.random() < .5: time.sleep(rng.random() / 2000)
+
+    def do_drain(self, index, delay):
+        time.sleep(delay / 1000)
+        while self.conn(index).recv(1 << 16): pass
+
+    def do_verify(self, index, count):
+        """Reads slowly, so that the sender has to wait, and confirms the whole stream."""
+        conn, at, rng, period = self.conn(index), 0, random.Random(index), bytes(range(251)) * 600
+        conn.settimeout(30)
+        while data := conn.recv(rng.choice((1000, 1 << 16, 1 << 17))):
+            assert data == period[at % 251:at % 251 + len(data)], f'wrong octets at {at}'
+            at += len(data)
+            if rng.random() < .2: time.sleep(rng.random() / 500)
+        assert at == count, f'{at} octets instead of {count}'
+        conn.sendall(b'k')
+
+    def do_jam(self, port):
+        """A listener whose queue is full drops every SYN."""
+        listener = socket.create_server((PEER, port), backlog=0)
+        self.jammed[port] = listener, socket.create_connection((PEER, port), timeout=20)
+
+    def do_unjam(self, port, delay):
+        time.sleep(delay / 1000); listener, first = self.jammed[port]
+        listener.listen(16); listener.settimeout(20)
+        for _ in range(2): self.dialled.append(listener.accept()[0])
+        first.close(); listener.close()
 
     def close(self):
         self.listener.shutdown(socket.SHUT_RDWR)  # Ends the accept, which would keep the port.
@@ -64,8 +102,10 @@ def run_case(executable, case, env, kernel):
                 if line.strip() == 'done': finished = True
                 else: peer.order(line.strip())
             status = process.wait(timeout=10)
+        for check in peer.checks: check.join(5)
         peer.close()
-        assert status == 0 and finished and peer.error is None, (case, status, peer.error)
+        unfinished = sum(check.is_alive() for check in peer.checks)
+        assert status == 0 and finished and peer.error is None and not unfinished, (case, status, peer.error, unfinished)
 
 
 def isolated(executable, cases):

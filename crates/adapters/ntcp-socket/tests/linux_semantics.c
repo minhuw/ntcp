@@ -13,6 +13,7 @@
 #include <sys/eventfd.h>
 #include <sys/resource.h>
 #include <sys/select.h>
+#include <sys/uio.h>
 
 enum { PEER_PORT = 16410, LISTEN_PORT = 16411 };
 static const char *peer_ip, *local_ip;
@@ -388,6 +389,172 @@ static void epoll_join_race(void) {
     CHECK(!close(fd));
 }
 
+// Every blocking call, for one octet. The buffers are not on the stack, so a late write would be seen.
+static char one_byte[1];
+static struct iovec one_vec = {one_byte, 1};
+static long c_read(int fd) { return read(fd, one_byte, 1); }
+static long c_readv(int fd) { return readv(fd, &one_vec, 1); }
+static long c_recv(int fd) { return recv(fd, one_byte, 1, 0); }
+static long c_recvfrom(int fd) { return recvfrom(fd, one_byte, 1, 0, NULL, NULL); }
+static long c_recvmsg(int fd) { struct msghdr m = {.msg_iov = &one_vec, .msg_iovlen = 1}; return recvmsg(fd, &m, 0); }
+static long c_accept(int fd) { return accept(fd, NULL, NULL); }
+static long c_accept4(int fd) { return accept4(fd, NULL, NULL, SOCK_CLOEXEC); }
+static long c_write(int fd) { return write(fd, one_byte, 1); }
+static long c_writev(int fd) { return writev(fd, &one_vec, 1); }
+static long c_send(int fd) { return send(fd, one_byte, 1, 0); }
+static long c_sendto(int fd) { return sendto(fd, one_byte, 1, 0, NULL, 0); }
+static long c_sendmsg(int fd) { struct msghdr m = {.msg_iov = &one_vec, .msg_iovlen = 1}; return sendmsg(fd, &m, 0); }
+enum side { INPUT, ACCEPT, OUTPUT };
+static const struct { const char *name; enum side side; long (*call)(int); } CALLS[] = {
+    {"read", INPUT, c_read}, {"readv", INPUT, c_readv}, {"recv", INPUT, c_recv}, {"recvfrom", INPUT, c_recvfrom}, {"recvmsg", INPUT, c_recvmsg},
+    {"accept", ACCEPT, c_accept}, {"accept4", ACCEPT, c_accept4},
+    {"write", OUTPUT, c_write}, {"writev", OUTPUT, c_writev}, {"send", OUTPUT, c_send}, {"sendto", OUTPUT, c_sendto}, {"sendmsg", OUTPUT, c_sendmsg},
+};
+#define CALL_CHECK(what, expr) do { if (!(expr)) { fprintf(stderr, "in %s: ", what); CHECK(expr); } } while (0)
+
+static void fill(int fd) {  // Until the socket takes nothing more, also not after a window probe that carries data.
+    static const char block[1 << 16]; int idle = 0;
+    while (idle < 200) { ssize_t n = send(fd, block, sizeof(block), MSG_DONTWAIT); if (n > 0) idle = 0; else { CHECK(errno == EAGAIN); ++idle; usleep(5000); } }
+}
+static void set_timeout(int fd, int option, int ms) { struct timeval t = {ms / 1000, ms % 1000 * 1000}; CHECK(!setsockopt(fd, SOL_SOCKET, option, &t, sizeof(t))); }
+
+// signal(7): a handler ends a blocked call with EINTR. With SA_RESTART the call goes on, but not if the socket has a timeout.
+static void signal_ends_calls(void) {
+    int listener = listen4(local_ip, LISTEN_PORT, 8, 1), conns = 0;
+    for (size_t c = 0; c < sizeof(CALLS) / sizeof(CALLS[0]); ++c) {
+        const char *name = CALLS[c].name; enum side side = CALLS[c].side; struct kicker k; double start;
+        int fd = side == ACCEPT ? listener : connect4(peer_ip, PEER_PORT, 0), option = side == OUTPUT ? SO_SNDTIMEO : SO_RCVTIMEO;
+        if (side == OUTPUT) fill(fd);
+        for (int timeout = 0; timeout < 2; ++timeout) for (int restart = 0; restart < 2; ++restart) {
+            if (restart && !timeout) continue;
+            handle(SIGUSR1, restart ? SA_RESTART : 0); set_timeout(fd, option, timeout ? 5000 : 0);
+            atomic_store(&handled, 0); kick_after(&k, SIGUSR1, 40000); start = now_sec();
+            errno = 0; CALL_CHECK(name, CALLS[c].call(fd) == -1 && errno == EINTR && now_sec() - start >= .039);
+            CALL_CHECK(name, kick_over(&k) == 1 && atomic_load(&handled) == 1);
+        }
+        set_timeout(fd, option, 100); start = now_sec();
+        errno = 0; CALL_CHECK(name, CALLS[c].call(fd) == -1 && errno == EAGAIN && now_sec() - start >= .099);
+        // With SA_RESTART the call outlives any number of handlers and then does its work.
+        handle(SIGUSR1, SA_RESTART); set_timeout(fd, option, 0); atomic_store(&handled, 0); start = now_sec();
+        if (side == INPUT) tell("send %d 1 500", conns); else if (side == ACCEPT) tell("dial %d 500", LISTEN_PORT); else tell("drain %d 500", conns);
+        kick_after(&k, SIGUSR1, 40000); long result = CALLS[c].call(fd); double took = now_sec() - start; kick_over(&k);
+        if (took < .5) fprintf(stderr, "%s took %.0f ms, expected 500\n", name, took * 1e3);
+        CALL_CHECK(name, (side == ACCEPT ? result >= 0 && !close((int)result) : result == 1) && took >= .5 && atomic_load(&handled) >= 1);
+        if (side != ACCEPT) { CHECK(!close(fd)); ++conns; }
+    }
+    // The same for a reader that stands behind another one.
+    int fd = connect4(peer_ip, PEER_PORT, 0); struct aside first; struct kicker k;
+    aside_start(&first, "the first reader", recv_one, &fd); usleep(50000);
+    handle(SIGUSR1, 0); kick_after(&k, SIGUSR1, 40000); CHECK_ERRNO(recv(fd, one_byte, 1, 0), EINTR); CHECK(kick_over(&k) == 1);
+    handle(SIGUSR1, SA_RESTART); tell("send %d 1 300", conns); tell("send %d 1 600", conns); kick_after(&k, SIGUSR1, 40000);
+    CHECK(recv(fd, one_byte, 1, 0) == 1); kick_over(&k); CHECK(aside_join(&first, 5000) == 1 && !close(fd) && !close(listener));
+}
+
+static int connect_to(int fd, int port) {
+    struct sockaddr_in a = {.sin_family = AF_INET, .sin_port = htons((uint16_t)port)}; CHECK(inet_pton(AF_INET, peer_ip, &a.sin_addr) == 1);
+    return connect(fd, (struct sockaddr *)&a, sizeof(a));
+}
+// An interrupted connect goes on in the background. The port answers no SYN while it is jammed.
+static void signal_ends_connect(void) {
+    enum { PORT = 16412 }; struct kicker k; double start;
+    for (int timeout = 0; timeout < 2; ++timeout) {
+        tell("jam %d", PORT + timeout); usleep(300000);
+        int fd = socket(AF_INET, SOCK_STREAM, 0); CHECK(fd >= 0); if (timeout) set_timeout(fd, SO_SNDTIMEO, 5000);
+        handle(SIGUSR1, timeout ? SA_RESTART : 0); kick_after(&k, SIGUSR1, 40000); start = now_sec();
+        CHECK_ERRNO(connect_to(fd, PORT + timeout), EINTR); CHECK(now_sec() - start >= .039 && kick_over(&k) == 1);
+        set_nonblock(fd, 1); CHECK_ERRNO(connect_to(fd, PORT + timeout), EALREADY); set_nonblock(fd, 0);
+        set_timeout(fd, SO_SNDTIMEO, 60); CHECK_ERRNO(connect_to(fd, PORT + timeout), EALREADY); set_timeout(fd, SO_SNDTIMEO, 0);
+        struct pollfd p = {.fd = fd, .events = POLLOUT}; CHECK(!poll(&p, 1, 0));
+        // Another blocking connect waits for the same connection, across handlers with SA_RESTART.
+        handle(SIGUSR1, SA_RESTART); atomic_store(&handled, 0); tell("unjam %d 100", PORT + timeout); kick_after(&k, SIGUSR1, 40000);
+        CHECK(!connect_to(fd, PORT + timeout)); kick_over(&k); CHECK(atomic_load(&handled) >= 1);
+        CHECK_ERRNO(connect_to(fd, PORT + timeout), EISCONN); CHECK(send(fd, "x", 1, 0) == 1 && !close(fd));
+    }
+    // Interrupted and left alone, it completes by itself.
+    tell("jam %d", PORT + 2); usleep(300000); int fd = socket(AF_INET, SOCK_STREAM, 0); CHECK(fd >= 0);
+    handle(SIGUSR1, 0); kick_after(&k, SIGUSR1, 40000); CHECK_ERRNO(connect_to(fd, PORT + 2), EINTR); kick_over(&k);
+    tell("unjam %d 0", PORT + 2); struct pollfd p = {.fd = fd, .events = POLLOUT};
+    CHECK(poll(&p, 1, 10000) == 1 && p.revents == POLLOUT && get_opt_int(fd, SOL_SOCKET, SO_ERROR) == 0 && send(fd, "x", 1, 0) == 1 && !close(fd));
+}
+
+static unsigned char *pattern(size_t n) { unsigned char *bytes = malloc(n); CHECK(bytes); for (size_t i = 0; i < n; ++i) bytes[i] = (unsigned char)(i % 251); return bytes; }
+// The peer confirms a stream that is complete and has the right octets.
+static void verified(int fd) { char reply; CHECK(!shutdown(fd, SHUT_WR) && recv(fd, &reply, 1, 0) == 1 && reply == 'k' && !close(fd)); }
+// A send that has transferred something reports how much, with SA_RESTART and with a timeout as well.
+static void signal_ends_partial_send(void) {
+    enum { TOTAL = 64 << 20 }; unsigned char *bytes = pattern(TOTAL);
+    for (int kind = 0; kind < 12; ++kind) {
+        int fd = connect4(peer_ip, PEER_PORT, 0); if (kind % 3 == 2) set_timeout(fd, SO_SNDTIMEO, 20000);
+        struct kicker k; handle(SIGUSR1, kind % 3 ? SA_RESTART : 0); atomic_store(&handled, 0); kick_after(&k, SIGUSR1, 150000);
+        struct iovec v[2] = {{bytes, 100001}, {bytes + 100001, TOTAL - 100001}}; double start = now_sec();
+        ssize_t n = kind & 1 ? writev(fd, v, 2) : send(fd, bytes, TOTAL, 0); double took = now_sec() - start; int sent = kick_over(&k);
+        if (n <= 0 || n >= TOTAL || took < .14 || sent != 1) { fprintf(stderr, "kind %d: sent %zd of %d in %.0f ms, %d signals, errno %d\n", kind, n, TOTAL, took * 1e3, sent, errno); abort(); }
+        tell("verify %d %zd", kind, n); set_timeout(fd, SO_RCVTIMEO, 20000); verified(fd);
+    }
+    free(bytes);
+}
+
+// Signals at any moment of any call, with and without SA_RESTART.
+struct storm { pthread_t target, thread; atomic_int over; };
+static void *storm_main(void *p) {
+    struct storm *st = p; unsigned seed = 1;
+    while (!atomic_load(&st->over)) { seed = seed * 1103515245 + 12345; CHECK(!pthread_kill(st->target, seed >> 16 & 3 ? SIGUSR1 : SIGUSR2)); usleep(seed >> 18 & 255); }
+    return NULL;
+}
+static void storm_starts(struct storm *st) { handle(SIGUSR1, 0); handle(SIGUSR2, SA_RESTART); st->target = pthread_self(); atomic_store(&st->over, 0); CHECK(!pthread_create(&st->thread, NULL, storm_main, st)); }
+static void storm_ends(struct storm *st) { atomic_store(&st->over, 1); CHECK(!pthread_join(st->thread, NULL)); }
+
+// No octet is lost, doubled or out of place, and none is written after the call has returned.
+static void storm_of_signals_on_data(void) {
+    enum { IN = 1500000, OUT = 12000000, BLOCK = 40000 }; static unsigned char in[BLOCK + 1]; unsigned char *bytes = pattern(OUT); struct storm st;
+    for (int timeout = 0; timeout < 2; ++timeout) {
+        int fd = connect4(peer_ip, PEER_PORT, 0), interrupted = 0, expired = 0; if (timeout) { set_timeout(fd, SO_RCVTIMEO, 1); set_timeout(fd, SO_SNDTIMEO, 1); }
+        tell("trickle %d %d", timeout, IN); storm_starts(&st); unsigned seed = 7;
+        for (size_t at = 0; at < IN;) {
+            seed = seed * 1103515245 + 12345; size_t want = 1 + (seed >> 16) % (seed >> 12 & 1 ? 100 : BLOCK); memset(in, 0xff, want + 1);
+            struct iovec v[2] = {{in, want / 2}, {in + want / 2, want - want / 2}};
+            ssize_t n = seed >> 13 & 1 ? recv(fd, in, want, 0) : readv(fd, v, 2);
+            if (n < 0) { interrupted += errno == EINTR; expired += errno == EAGAIN; CHECK(errno == EINTR || (timeout && errno == EAGAIN)); CHECK(in[0] == 0xff && in[want - 1] == 0xff); continue; }
+            CHECK(n > 0 && (size_t)n <= want && in[n] == 0xff);
+            for (ssize_t i = 0; i < n; ++i) if (in[i] != (at + (size_t)i) % 251) { fprintf(stderr, "octet %zu is wrong, an earlier one is lost or doubled\n", at + (size_t)i); abort(); }
+            at += (size_t)n;
+        }
+        tell("verify %d %d", timeout, OUT); int short_sends = 0;
+        for (size_t at = 0; at < OUT;) {
+            seed = seed * 1103515245 + 12345; size_t want = 1 + (seed >> 8) % 1000000; if (want > OUT - at) want = OUT - at;
+            ssize_t n = send(fd, bytes + at, want, 0);
+            if (n < 0) { interrupted += errno == EINTR; expired += errno == EAGAIN; CHECK(errno == EINTR || (timeout && errno == EAGAIN)); continue; }
+            CHECK(n > 0 && (size_t)n <= want); short_sends += (size_t)n < want; at += (size_t)n;
+        }
+        storm_ends(&st); fprintf(stderr, "slowest storm: %d EINTR, %d EAGAIN, %d short sends\n", interrupted, expired, short_sends);
+        CHECK(interrupted && short_sends); set_timeout(fd, SO_RCVTIMEO, 20000); verified(fd);
+    }
+    free(bytes);
+}
+// No connection is lost or taken twice.
+static void storm_of_signals_on_connections(void) {
+    enum { DIALS = 150, CONNECTS = 80 }; int listener = listen4(local_ip, LISTEN_PORT, 256, 1), interrupted = 0; struct storm st; char byte;
+    for (int i = 0; i < DIALS; ++i) tell("hello %d %d %d", LISTEN_PORT, i, i * 7 % 900);
+    static int seen[DIALS]; storm_starts(&st);
+    for (int got = 0; got < DIALS;) {
+        int child = accept(listener, NULL, NULL); if (child < 0) { CHECK(errno == EINTR); ++interrupted; continue; }
+        ssize_t n; while ((n = recv(child, &byte, 1, 0)) < 0) CHECK(errno == EINTR);
+        CHECK(n == 1 && (unsigned char)byte < DIALS && !seen[(unsigned char)byte]++ && !close(child)); ++got;
+    }
+    set_nonblock(listener, 1); CHECK_ERRNO(accept(listener, NULL, NULL), EAGAIN);
+    for (int i = 0; i < CONNECTS; ++i) {
+        int fd = socket(AF_INET, SOCK_STREAM, 0); CHECK(fd >= 0);
+        if (connect_to(fd, PEER_PORT)) {
+            CHECK(errno == EINTR); ++interrupted; struct pollfd p = {.fd = fd, .events = POLLOUT}; int ready;
+            while ((ready = poll(&p, 1, 10000)) < 0) CHECK(errno == EINTR);
+            CHECK(ready == 1 && p.revents == POLLOUT && get_opt_int(fd, SOL_SOCKET, SO_ERROR) == 0);
+        }
+        tell("send %d 1 0", i); ssize_t n; while ((n = recv(fd, &byte, 1, 0)) < 0) CHECK(errno == EINTR);
+        CHECK(n == 1 && !close(fd));
+    }
+    storm_ends(&st); fprintf(stderr, "slowest storm: %d EINTR on connections\n", interrupted); CHECK(interrupted && !close(listener));
+}
+
 static const struct { const char *name; void (*run)(void); } CASES[] = {
     {"errqueue_beside_reader", errqueue_beside_reader},
     {"event_bits", event_bits},
@@ -401,6 +568,11 @@ static const struct { const char *name; void (*run)(void); } CASES[] = {
     {"epoll_sleeps_until_the_event", epoll_sleeps_until_the_event},
     {"epoll_shared_by_threads", epoll_shared_by_threads},
     {"epoll_join_race", epoll_join_race},
+    {"signal_ends_calls", signal_ends_calls},
+    {"signal_ends_connect", signal_ends_connect},
+    {"signal_ends_partial_send", signal_ends_partial_send},
+    {"storm_of_signals_on_data", storm_of_signals_on_data},
+    {"storm_of_signals_on_connections", storm_of_signals_on_connections},
 };
 
 int main(int argc, char **argv) {
