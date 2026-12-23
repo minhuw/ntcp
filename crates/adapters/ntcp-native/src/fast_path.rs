@@ -5122,7 +5122,7 @@ impl<P: PacketIo> Network<P> {
         core_slot: u32,
         reason: FastPathRxFallbackReason,
         now: Instant,
-        frame: &[u8],
+        slot: &RxBurstSlot,
     ) -> Result<bool> {
         let needs_sync = reason != FastPathRxFallbackReason::SlotNotFast
             || self.fast_path_state_unsynced(core_slot)
@@ -5137,6 +5137,10 @@ impl<P: PacketIo> Network<P> {
                 FastPathExitReason::RxFallback,
             )?;
             if !synced && self.fast_path_state_unsynced(core_slot) {
+                // Made here, not in the loop, which would have to keep it for every packet.
+                #[allow(unsafe_code)]
+                // SAFETY: the caller has just read the frame from this slot of the active burst.
+                let frame = unsafe { core::slice::from_raw_parts(slot.data, usize::from(slot.len)) };
                 self.drop_received(ntcp::DropReason::FastPathSyncPending, frame);
                 return Ok(true);
             }
@@ -5400,7 +5404,7 @@ impl<P: PacketIo> Network<P> {
                                     core_slot,
                                     FastPathRxFallbackReason::RxQueueDepthLimit,
                                     now,
-                                    frame,
+                                    &slots[i],
                                 ) {
                                     Ok(skip) => skip,
                                     Err(err) => return (i, Err(err)),
@@ -5452,7 +5456,7 @@ impl<P: PacketIo> Network<P> {
                                     FastPathPipeRxOutcome::SlowPath(reason) => {
                                         core::hint::cold_path();
                                         let skip = match self
-                                            .handle_rx_fast_fallback_cold(core_slot, reason, now, frame)
+                                            .handle_rx_fast_fallback_cold(core_slot, reason, now, &slots[i])
                                         {
                                             Ok(skip) => skip,
                                             Err(err) => return (i, Err(err)),
