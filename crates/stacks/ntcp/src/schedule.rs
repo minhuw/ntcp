@@ -14,14 +14,18 @@ struct Links {
     next: usize,
 }
 
-pub(crate) struct ReadyQueue {
+/// A queue of slot indices, each in it at most once. Any of them enters, leaves or moves to the
+/// back in a few steps at any length.
+pub struct ReadyQueue {
     links: Vec<Links>,
     first: usize,
     last: usize,
 }
 
 impl ReadyQueue {
-    pub(crate) fn new(capacity: usize) -> Result<Self, ()> {
+    /// For the indices below `capacity`; fails without memory for them.
+    #[allow(clippy::result_unit_err)]
+    pub fn new(capacity: usize) -> Result<Self, ()> {
         let mut links = Vec::new();
         links.try_reserve_exact(capacity).map_err(|_| ())?;
         links.extend((0..capacity).map(|index| Links {
@@ -35,7 +39,7 @@ impl ReadyQueue {
         })
     }
 
-    pub(crate) fn iter(&self) -> impl Iterator<Item = usize> + '_ {
+    pub fn iter(&self) -> impl Iterator<Item = usize> + '_ {
         core::iter::successors(self.first(), |&index| self.next_of(index))
     }
 
@@ -43,7 +47,7 @@ impl ReadyQueue {
         self.first == END
     }
 
-    pub(crate) fn first(&self) -> Option<usize> {
+    pub fn first(&self) -> Option<usize> {
         (self.first != END).then_some(self.first)
     }
 
@@ -56,11 +60,11 @@ impl ReadyQueue {
         (next != END).then_some(next)
     }
 
-    pub(crate) fn contains(&self, index: usize) -> bool {
+    pub fn contains(&self, index: usize) -> bool {
         self.first == index || self.first != END && self.links[index].previous != index
     }
 
-    pub(crate) fn push(&mut self, index: usize) {
+    pub fn push(&mut self, index: usize) {
         debug_assert!(index < self.links.len());
         if self.first == END {
             self.first = index;
@@ -72,7 +76,7 @@ impl ReadyQueue {
         }
     }
 
-    pub(crate) fn remove(&mut self, index: usize) {
+    pub fn remove(&mut self, index: usize) {
         if self.first == index {
             self.pop();
             return;
@@ -96,7 +100,7 @@ impl ReadyQueue {
         };
     }
 
-    pub(crate) fn move_to_back(&mut self, index: usize) {
+    pub fn move_to_back(&mut self, index: usize) {
         if self.last != index {
             self.remove(index);
             self.push(index);

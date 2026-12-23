@@ -1509,10 +1509,7 @@ impl<P: PacketIo> Network<P> {
                 }
         };
         let mut unsent_deferred_for_egress = false;
-        if FAST_PATH
-            && self.fast_path_active_flag
-            && self.fast_path.as_deref().is_some_and(|r| !r.unsent_tx_conns.is_empty())
-        {
+        if FAST_PATH && self.has_unsent_turns() {
             let rem_tx = budget.transmit.saturating_sub(*fast_tx_subs);
             if rem_tx != 0 {
                 // Reserve half the remaining submission budget for cold `drive_egress`
@@ -1561,8 +1558,7 @@ impl<P: PacketIo> Network<P> {
                 && unsent_deferred_for_egress
                 && report.transmitted == tx_before_egress
                 && !report.tx_blocked
-                && self.fast_path_active_flag
-                && self.fast_path.as_deref().is_some_and(|r| !r.unsent_tx_conns.is_empty())
+                && self.has_unsent_turns()
             {
                 let rem_tx = budget.transmit.saturating_sub(*fast_tx_subs);
                 if rem_tx != 0 {

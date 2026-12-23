@@ -120,6 +120,8 @@ fn side(net: &Network<TestIo>, id: ConnId, core: ntcp::ConnectionId, now: u64) -
         ("send limit", u64::from(fast_path.conn_send_cap[slot as usize])),
         ("chunk flights", u64::from(fast_path.conn_has_chunk_retx(slot))),
         ("unsent", net.fast_path_pending_tx_bytes(id, slot) as u64),
+        ("senders that wait", fast_path.unsent_tx_waiting as u64),
+        ("one of them may be parked", u64::from(net.stack_may_have_parked_unsent(fast_path))),
         ("drive mode", u64::from(net.fast_path_drive_mode)),
         ("candidates", u64::from(net.fast_path_write_grad_candidates)),
         ("charge", endpoint.buffer_bytes() as u64),

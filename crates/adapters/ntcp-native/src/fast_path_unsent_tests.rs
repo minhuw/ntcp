@@ -1,0 +1,738 @@
+// Senders on the fast path that can't send what they have: they wait outside
+// `FastPathState::unsent_tx_conns`, where nobody looks at them, until something lets them send.
+use super::*;
+use crate::test_support::{BUDGET, FastPathHarness, Stepped, drain_all_events, make_pattern, read_all_len, tight_buffer_memory};
+
+type Pairs = Vec<(ConnId, ConnId)>;
+
+/// How many of the server's connections take turns to send and how many wait, once it is certain
+/// that nobody waits who could send.
+#[track_caller]
+fn turns(h: &FastPathHarness) -> (usize, usize) {
+    h.server.check_unsent_turns();
+    let fast_path = h.server.fast_path.as_ref().unwrap();
+    (fast_path.unsent_tx_conns.len(), fast_path.unsent_tx_waiting)
+}
+
+fn core_slot(h: &FastPathHarness, s: ConnId) -> u32 {
+    h.server.connections[s.slot()].value.as_ref().unwrap().core.index() as u32
+}
+
+fn fast_ok(h: &FastPathHarness, s: ConnId) -> bool {
+    h.server.endpoint.fast_path_slot_hot(core_slot(h, s)).is_some_and(|hot| hot.fast_ok())
+}
+
+fn unsent(h: &FastPathHarness, s: ConnId) -> usize {
+    h.server.fast_path.as_ref().unwrap().conn_unsent_tx_len(core_slot(h, s))
+}
+
+fn acknowledged(h: &FastPathHarness, s: ConnId) -> u64 {
+    let core = h.server.connections[s.slot()].value.as_ref().unwrap().core;
+    h.server.endpoint.send_progress(core).unwrap().acknowledged
+}
+
+fn exits(h: &FastPathHarness) -> u64 { h.server.fast_path_stats().total_exits() }
+
+/// The client ports of the frames the server sent and the client has not taken.
+fn receivers(h: &FastPathHarness) -> Vec<u16> {
+    h.to_client.borrow().iter().map(|f| u16::from_be_bytes([f[36], f[37]])).collect()
+}
+
+fn client_port(h: &FastPathHarness, c: ConnId) -> u16 { h.client.connection_info(c).unwrap().local.port() }
+
+/// `n` pairs on the fast path, without Nagle. The clients acknowledge each segment at once, so that
+/// no probe comes due while one is on its way.
+fn pairs(
+    n: usize,
+    port: u16,
+    client: impl FnOnce(&mut NetworkConfig),
+    server: impl FnOnce(&mut NetworkConfig),
+) -> (FastPathHarness, Pairs) {
+    let mut h = FastPathHarness::builder().connect(false).port(port).build_with(
+        |cfg| {
+            cfg.tcp.max_connections = n;
+            (cfg.tcp.connection.adaptive_ack, cfg.tcp.connection.delayed_ack_us) = (false, 0);
+            client(cfg);
+        },
+        |cfg| {
+            cfg.tcp.max_connections = n;
+            cfg.tcp.connection.send_capacity = 262_144;
+            server(cfg);
+        },
+    );
+    let pairs = h.connect_n(n, true);
+    (h.c, h.s) = pairs[0];
+    assert!(pairs.iter().all(|&(_, s)| fast_ok(&h, s)));
+    (h, pairs)
+}
+
+#[track_caller]
+fn send(h: &mut FastPathHarness, s: ConnId, data: &[u8]) {
+    h.server.write_whole(s, data, WriteOptions::default());
+    let now = h.now;
+    h.server.push_step(s, now);
+}
+
+/// `n` pairs whose servers have sent of `data` what cwnd allows. Nothing has arrived yet.
+fn waiting_senders(n: usize, data: &[u8], port: u16) -> (FastPathHarness, Pairs) {
+    let (mut h, pairs) = pairs(n, port, |_| {}, |_| {});
+    for &(_, s) in &pairs {
+        send(&mut h, s, data);
+        assert!(unsent(&h, s) != 0 && fast_ok(&h, s));
+    }
+    assert_eq!(turns(&h), (0, n));
+    (h, pairs)
+}
+
+/// The client takes everything that is on its way.
+fn deliver(h: &mut FastPathHarness) {
+    let now = h.now;
+    while !h.to_client.borrow().is_empty() {
+        h.client.drive_step(now, BUDGET);
+    }
+}
+
+fn timeouts(h: &FastPathHarness) -> (u64, u64) {
+    (h.server.fast_path_stats().pto_promotions, h.server.endpoint.loss_counters().timeouts)
+}
+
+/// Steps on until each client has all of `data`, of which it has read `got`. That must not take a
+/// timeout.
+#[track_caller]
+fn finish(h: &mut FastPathHarness, pairs: &[(ConnId, ConnId)], data: &[u8], mut got: Vec<Vec<u8>>) {
+    let before = timeouts(h);
+    got.resize(pairs.len(), Vec::new());
+    for _ in 0..400 {
+        let now = h.tick(100);
+        h.client.drive_step(now, BUDGET);
+        for (&(c, _), got) in pairs.iter().zip(&mut got) {
+            got.extend(read_all_len(&mut h.client, c));
+        }
+        h.server.drive_step(now, BUDGET);
+        turns(h);
+        if got.iter().all(|got| got.len() >= data.len())
+            && pairs.iter().all(|&(_, s)| h.server.transport_info(s).unwrap().unacked == 0)
+        {
+            break;
+        }
+    }
+    for got in &got {
+        assert!(got == data, "{} of {}", got.len(), data.len());
+    }
+    assert_eq!((timeouts(h), turns(h)), (before, (0, 0)));
+}
+
+#[test]
+fn an_ack_brings_a_waiting_sender_back() {
+    let data = make_pattern(100_000, 7, 3);
+    let (mut h, pairs) = waiting_senders(1, &data, 7_600);
+    let exits0 = exits(&h);
+    // Until then there is nothing to do for it.
+    let now = h.now;
+    let idle = h.server.drive(now, BUDGET).unwrap();
+    assert!(!idle.more_work && idle.transmitted == 0 && h.server.next_deadline() > Some(now));
+    assert_eq!(turns(&h), (0, 1));
+
+    // The drive that receives the ACKs sends, and it waits again.
+    let now = h.tick(100);
+    h.client.drive_step(now, BUDGET);
+    let got = h.read_client_str();
+    let sent = h.server.drive(now, BUDGET).unwrap().transmitted;
+    assert!(sent * 1_448 >= got.len(), "{sent} segments after {} octets arrived", got.len());
+    assert_eq!(turns(&h), (0, 1));
+
+    finish(&mut h, &pairs, &data, vec![got]);
+    assert_eq!(exits(&h), exits0);
+}
+
+/// The window can open without anything acknowledged: the client reads older data while what fills
+/// the rest of the window is still on its way.
+#[test]
+fn a_window_update_brings_a_waiting_sender_back() {
+    let small_window = |cfg: &mut NetworkConfig| {
+        cfg.tcp.connection.receive_capacity = 16_384;
+        cfg.tcp.connection.receive_capacity_max = 0;
+    };
+    let (mut h, pairs) = pairs(1, 7_601, small_window, |_| {});
+    let (data, exits0) = (make_pattern(60_000, 7, 3), exits(&h));
+    let (s, unread) = (h.s, 11_000);
+    send(&mut h, s, &data[..unread]);
+    for _ in 0..4 {
+        h.step(100);
+    }
+    assert_eq!((h.server.transport_info(s).unwrap().unacked, turns(&h)), (0, (0, 0)));
+
+    send(&mut h, s, &data[unread..]);
+    assert_eq!(turns(&h), (0, 1));
+    let on_the_way = std::mem::take(&mut *h.to_client.borrow_mut());
+    let sent = unread + on_the_way.iter().map(|f| f.len() - 54).sum::<usize>();
+    assert!(!on_the_way.is_empty() && sent < 16_384 + 1_448, "the window is the limit");
+
+    let got = h.read_client_str();
+    assert_eq!(got.len(), unread);
+    let now = h.tick(10);
+    h.client.drive_step(now, BUDGET);
+    let acknowledged0 = acknowledged(&h, s);
+    let report = h.server.drive(now, BUDGET).unwrap();
+    assert_eq!((report.received, acknowledged(&h, s)), (1, acknowledged0));
+    assert!(report.transmitted != 0, "the window opened and nobody sent");
+
+    let later = std::mem::replace(&mut *h.to_client.borrow_mut(), on_the_way);
+    h.to_client.borrow_mut().extend(later);
+    finish(&mut h, &pairs, &data, vec![got]);
+    assert_eq!(exits(&h), exits0);
+}
+
+/// A pair whose server has sent 100 octets and a full segment, and holds back a tail of 60 behind
+/// them (RFC 896).
+fn held_back_by_nagle(data: &[u8], port: u16) -> (FastPathHarness, Pairs, usize) {
+    let (mut h, pairs) = pairs(1, port, |_| {}, |_| {});
+    let s = h.s;
+    h.server.set_nodelay(s, false).unwrap();
+    assert!(fast_ok(&h, s));
+    let mss = h.server.transport_info(s).unwrap().mss as usize;
+    let now = h.now;
+    assert_eq!(h.server.write_turn(s, &data[..100], true, || now).unwrap().0, 100);
+    send(&mut h, s, &data[100..160 + mss]);
+    assert_eq!((h.to_client.borrow().len(), unsent(&h, s), turns(&h)), (2, 60, (0, 1)));
+    (h, pairs, mss)
+}
+
+#[test]
+fn more_data_brings_a_waiting_sender_back() {
+    let data = make_pattern(20_000, 7, 3);
+    let (mut h, pairs, mss) = held_back_by_nagle(&data, 7_602);
+    let (s, written, exits0) = (h.s, 160 + mss, exits(&h));
+    // Still less than a segment.
+    h.server.write_whole(s, &data[written..written + 40], WriteOptions::default());
+    let now = h.now;
+    assert_eq!(h.server.drive(now, BUDGET).unwrap().transmitted, 0);
+    assert_eq!((unsent(&h, s), turns(&h)), (100, (0, 1)));
+    // Now a whole one. Nobody pushes, so it takes a turn of the drive.
+    h.server.write_whole(s, &data[written + 40..written + mss], WriteOptions::default());
+    assert_eq!(turns(&h), (1, 0));
+    assert_eq!(h.server.drive(now, BUDGET).unwrap().transmitted, 1);
+    assert_eq!((unsent(&h, s), turns(&h)), (60, (0, 1)));
+
+    h.server.write_whole(s, &data[written + mss..], WriteOptions::default());
+    finish(&mut h, &pairs, &data, vec![]);
+    assert_eq!(exits(&h), exits0);
+}
+
+/// The send buffer limits the flight, too. When it grows, what waited can go without an ACK.
+#[test]
+fn a_larger_send_buffer_brings_a_waiting_sender_back() {
+    let (mut h, pairs) = pairs(1, 7_603, |_| {}, |cfg| {
+        cfg.tcp.connection.send_capacity = 16_384;
+        cfg.tcp.connection.send_capacity_min = 4_096;
+    });
+    let (s, slot, data) = (h.s, core_slot(&h, h.s), make_pattern(60_000, 7, 3));
+    let cap = |h: &mut FastPathHarness, cap| {
+        std::mem::replace(&mut h.server.fast_path.as_deref_mut().unwrap().conn_send_cap[slot as usize], cap)
+    };
+    // As if the buffer had been larger when all of this was written. No write finds it full, so
+    // cwnd outgrows it.
+    let small = cap(&mut h, data.len() as u32);
+    for _ in 0..8 {
+        send(&mut h, s, &data);
+        while h.server.transport_info(s).unwrap().unacked != 0 {
+            deliver(&mut h);
+            assert!(!h.read_client_str().is_empty());
+            h.step(100);
+        }
+        h.read_client_str();
+    }
+    let written = small as usize + 500;
+    send(&mut h, s, &data[..written]);
+    cap(&mut h, small);
+    let now = h.now;
+    let limits = h.server.endpoint.fast_path_tx_limits(slot, now).unwrap();
+    assert!(limits.flight_bytes == limits.send_capacity && small < limits.snd_wnd.min(limits.cwnd), "{limits:?}");
+    assert_eq!(h.server.drive(now, BUDGET).unwrap().transmitted, 0);
+    assert_eq!((unsent(&h, s), turns(&h)), (500, (0, 1)));
+
+    // As a write does that finds it full.
+    assert!(h.server.grow_fast_send_cap(s.slot(), slot, 500).unwrap() > small);
+    assert_eq!(turns(&h), (1, 0));
+    assert_eq!(h.server.drive(now, BUDGET).unwrap().transmitted, 1);
+    assert_eq!(unsent(&h, s), 0);
+    finish(&mut h, &pairs, &data[..written], vec![]);
+}
+
+/// Calls that change a limit take the connection off the fast path first, and what waits goes along.
+#[test]
+fn calls_that_change_a_limit_take_a_waiting_sender_along() {
+    let data = make_pattern(3_000, 7, 3);
+    let (mut h, pairs, mss) = held_back_by_nagle(&data, 7_604);
+    let s = h.s;
+    h.server.set_nodelay(s, true).unwrap();
+    assert_eq!((unsent(&h, s), turns(&h)), (0, (0, 0)));
+    let now = h.now;
+    assert_eq!(h.server.drive(now, BUDGET).unwrap().transmitted, 1, "the tail goes without an ACK");
+    h.server.write_whole(s, &data[160 + mss..], WriteOptions::default());
+    finish(&mut h, &pairs, &data, vec![]);
+
+    let data = make_pattern(100_000, 7, 3);
+    let (mut h, pairs) = waiting_senders(1, &data, 7_605);
+    let s = h.s;
+    h.server.set_send_buffer(s, 300_000).unwrap();
+    assert_eq!((unsent(&h, s), turns(&h)), (0, (0, 0)));
+    finish(&mut h, &pairs, &data, vec![]);
+}
+
+/// For a new route or path MTU the stack takes connections off the fast path by itself and tells
+/// nobody. They are parked with their flights then, and have to be handed over to go on.
+#[test]
+fn a_waiting_sender_the_stack_parks_is_handed_over() {
+    let data = make_pattern(60_000, 7, 3);
+    for (port, all) in [(7_606, false), (7_607, true)] {
+        let (mut h, pairs) = waiting_senders(3, &data, port);
+        let parked = pairs[1].1;
+        assert!(h.server.next_deadline() > Some(h.now));
+        if all {
+            h.server.endpoint.fast_path_invalidate_all();
+        } else {
+            assert!(h.server.endpoint.fast_path_invalidate_slot(core_slot(&h, parked)).is_none());
+        }
+        assert!(h.server.endpoint.fast_path_slot_sync_pending(core_slot(&h, parked)));
+        assert_eq!((turns(&h), h.server.next_deadline()), ((0, 3), Some(h.now)), "all {all}");
+
+        let now = h.now;
+        h.server.drive_step(now, BUDGET);
+        assert_eq!(turns(&h), (0, if all { 0 } else { 2 }));
+        for &(_, s) in &pairs {
+            assert_eq!(fast_ok(&h, s), !all && s != parked);
+            assert!(!h.server.endpoint.fast_path_slot_sync_pending(core_slot(&h, s)));
+        }
+        assert!(h.server.next_deadline() > Some(now));
+        // One that we take off ourselves is no reason to look at the others.
+        assert!(h.server.sync_fast_path_conn_to_cold(h.server_core()));
+        assert!(!h.server.has_staged_fast_path_tx());
+        finish(&mut h, &pairs, &data, vec![]);
+    }
+}
+
+/// So it does for want of memory, and then the handover itself is refused. Nobody asks again before
+/// there is memory, and the retry takes the unsent data along.
+#[test]
+fn a_waiting_sender_without_memory_is_handed_over_later() {
+    const MEMORY: usize = 256 * 1024;
+    let (mut h, pairs) = pairs(2, 7_608, |_| {}, |cfg| cfg.tcp.max_buffer_bytes = MEMORY);
+    let data = make_pattern(30_000, 7, 3);
+    for &(_, s) in &pairs {
+        send(&mut h, s, &data);
+    }
+    assert_eq!(turns(&h), (0, 2));
+    h.server.endpoint.set_embedding_charge(MEMORY);
+    assert_eq!((turns(&h), h.server.next_deadline()), ((0, 2), Some(h.now)));
+    for _ in 0..3 {
+        let now = h.tick(10);
+        assert!(!h.server.drive(now, BUDGET).unwrap().more_work);
+        assert!(h.server.next_deadline() > Some(now));
+        for &(_, s) in &pairs {
+            assert!(h.server.is_fast_path_handoff_pending(core_slot(&h, s)) && unsent(&h, s) != 0);
+        }
+    }
+    assert_eq!(turns(&h), (0, 2));
+
+    h.server.endpoint.set_embedding_charge(0);
+    assert_eq!(h.server.next_deadline(), Some(h.now));
+    let now = h.now;
+    h.server.drive_step(now, BUDGET);
+    assert_eq!((turns(&h), pairs.iter().map(|&(_, s)| unsent(&h, s)).sum()), ((0, 0), 0usize));
+    finish(&mut h, &pairs, &data, vec![]);
+}
+
+/// A handoff can wait for room in the send buffer while the link refuses a frame of the connection.
+/// The ACKs that make the room are set aside then, and have to get through once the frame is gone.
+#[test]
+fn an_ack_that_was_set_aside_completes_the_handoff() {
+    let mut h = FastPathHarness::builder().connect(false).port(7_609).build_with(
+        |cfg| (cfg.tcp.connection.adaptive_ack, cfg.tcp.connection.delayed_ack_us) = (false, 0),
+        |cfg| {
+            cfg.tcp.autocorking = false;
+            cfg.tcp.connection.send_capacity = 16_384;
+            cfg.tcp.connection.send_capacity_min = 4_096;
+            (cfg.tcp.connection.adaptive_ack, cfg.tcp.connection.delayed_ack_us) = (false, 0);
+        },
+    );
+    h.server.endpoint.enable_tx_chunk_source(Box::new(ntcp_io::HeapChunkSource::new(4_096))).unwrap();
+    (h.c, h.s) = h.connect_extra();
+    let (s, slot, core) = (h.s, h.server_core_slot(), h.server_core());
+    assert_eq!(h.server.endpoint.write(core, b"p").unwrap(), 1);
+    let now = h.now;
+    h.server.push_step(s, now);
+    let now = h.tick(1_000);
+    h.client.drive_step(now, BUDGET);
+    assert_eq!(h.read_client_str(), b"p");
+    h.step(250_000);
+    h.graduate_adaptive_ack();
+    h.client.set_nodelay(h.c, true).unwrap();
+    h.server.set_nodelay(s, true).unwrap();
+    h.to_client.borrow_mut().clear();
+
+    // The flight takes the one chunk there is memory for.
+    let data = make_pattern(4_095 + 5 * 17, 7, 3);
+    let (flight, rest) = data.split_at(4_095);
+    let now = h.now;
+    for part in flight.chunks(256) {
+        assert_eq!(h.server.write_turn(s, part, true, || now).unwrap().0, part.len());
+    }
+    for part in rest.chunks(17) {
+        h.server.write_whole(s, part, WriteOptions::default());
+    }
+    let base = h.server.endpoint.buffer_bytes();
+    let shared = tight_buffer_memory(base, base / 2, base, base);
+    h.server.endpoint.share_buffer_memory(&shared, 0).unwrap();
+    // The probe comes due, and the link refuses it.
+    h.server_stats.tx_blocked.set(true);
+    let now = h.tick(5_000_000);
+    h.server.drive_step(now, BUDGET);
+    assert!(h.server.is_fast_path_handoff_pending(slot) && !h.server.fast_path_state_unsynced(slot));
+    assert!(h.server.endpoint.has_output_reservations());
+    assert_eq!((unsent(&h, s), turns(&h).0 + turns(&h).1), (rest.len(), 1));
+
+    let now = h.tick(100);
+    deliver(&mut h);
+    let mut got = h.read_client_str();
+    assert_eq!(got.len(), flight.len());
+    h.server.drive_step(now, BUDGET);
+    assert!(!h.server.retained.is_empty() && h.server.is_fast_path_handoff_pending(slot));
+    assert_eq!(turns(&h), (0, 1));
+
+    h.server_stats.tx_blocked.set(false);
+    for _ in 0..20 {
+        let now = h.tick(100);
+        h.server.drive_step(now, BUDGET);
+        turns(&h);
+        h.client.drive_step(now, BUDGET);
+        got.extend(h.read_client_str());
+    }
+    assert!(got == data, "{} of {}", got.len(), data.len());
+    assert!(h.server.retained.is_empty() && !h.server.is_fast_path_handoff_pending(slot));
+    assert_eq!(turns(&h), (0, 0));
+}
+
+/// A sender that only has to keep its pace doesn't wait for an event: it keeps its place, and its
+/// deadline is the network's.
+#[test]
+fn a_sender_that_keeps_its_pace_keeps_its_turn() {
+    let (mut h, pairs) = pairs(1, 7_610, |_| {}, |cfg| {
+        cfg.tcp.connection.pacing = Some(ntcp::PacingConfig {
+            rate_gain_percent: 100,
+            max_bytes_per_second: Some(10_000_000),
+            max_burst_segments: 4,
+            initial_window_burst: false,
+        });
+    });
+    let (s, data) = (h.s, make_pattern(100_000, 7, 3));
+    send(&mut h, s, &data);
+    let mut paced = 0;
+    while turns(&h) == (1, 0) {
+        let due = h.server.next_deadline().unwrap();
+        assert!(due > h.now);
+        h.now = due;
+        assert!(h.server.drive(due, BUDGET).unwrap().transmitted != 0);
+        paced += 1;
+    }
+    // Until cwnd is full.
+    assert!(paced != 0 && turns(&h) == (0, 1));
+    let now = h.tick(10);
+    h.client.drive_step(now, BUDGET);
+    let got = h.read_client_str();
+    h.server.drive_step(now, BUDGET);
+    assert_eq!(turns(&h), (1, 0), "the ACKs leave only the pace to wait for");
+    finish(&mut h, &pairs, &data, vec![got]);
+}
+
+/// After an RTO without a transmission the next one needs a new cwnd (RFC 5681, section 4.1), and
+/// for that a connection leaves the fast path. That comes with time, when nobody looks at one that
+/// waits, so it has to do so only once it can send.
+#[test]
+fn time_alone_does_not_move_a_waiting_sender() {
+    const RTT_US: u64 = 90_000;
+    let (mut h, pairs) = pairs(
+        1,
+        7_613,
+        |cfg| {
+            // Less than cwnd.
+            cfg.tcp.connection.receive_capacity = 8_192;
+            cfg.tcp.connection.receive_capacity_max = 0;
+        },
+        |_| {},
+    );
+    let (s, slot, data) = (h.s, core_slot(&h, h.s), make_pattern(60_000, 7, 3));
+    // Until the RTT is known.
+    for _ in 0..40 {
+        send(&mut h, s, b"round");
+        let now = h.tick(RTT_US);
+        deliver(&mut h);
+        h.read_client_str();
+        h.server.drive_step(now, BUDGET);
+    }
+    let exits0 = exits(&h);
+    send(&mut h, s, &data);
+    assert_eq!((turns(&h), fast_ok(&h, s)), ((0, 1), true));
+
+    // Half of the flight arrives and stays unread, so the window shrinks by what is acknowledged.
+    let now = h.tick(RTT_US);
+    let half = h.to_client.borrow().len() / 2;
+    let later = h.to_client.borrow_mut().split_off(half);
+    let acknowledged0 = acknowledged(&h, s);
+    deliver(&mut h);
+    assert_eq!(h.server.drive(now, BUDGET).unwrap().transmitted, 0);
+    assert!(half != 0 && acknowledged(&h, s) > acknowledged0);
+    assert_eq!(turns(&h), (0, 1));
+
+    let rto = h.server.transport_info(s).unwrap().rto_us;
+    let now = h.tick(rto - RTT_US + 1_000);
+    assert!(h.server.endpoint.fast_path_tx_limits(slot, now).unwrap().idle_restart_due);
+    assert_eq!(h.server.drive(now, BUDGET).unwrap().transmitted, 0);
+    assert!(h.server.next_deadline() > Some(now));
+    assert_eq!((turns(&h), fast_ok(&h, s), exits(&h)), ((0, 1), true, exits0));
+
+    h.to_client.borrow_mut().extend(later);
+    finish(&mut h, &pairs, &data, vec![]);
+    assert_eq!(exits(&h), exits0 + 1);
+}
+
+/// Turns go round. One that comes back goes behind the others, and nobody is passed over.
+#[test]
+fn a_sender_that_comes_back_goes_to_the_end() {
+    let data = make_pattern(100_000, 7, 3);
+    let (mut h, pairs) = pairs(3, 7_611, |_| {}, |_| {});
+    let ports: Vec<_> = pairs.iter().map(|&(c, _)| client_port(&h, c)).collect();
+    // The first has used up its cwnd when the others begin.
+    send(&mut h, pairs[0].1, &data);
+    let on_the_way = std::mem::take(&mut *h.to_client.borrow_mut());
+    for &(_, s) in &pairs[1..] {
+        h.server.write_whole(s, &data, WriteOptions::default());
+    }
+    assert_eq!(turns(&h), (2, 1));
+    let mut order = Vec::new();
+    let mut turn = |h: &mut FastPathHarness| {
+        let now = h.tick(10);
+        assert_eq!(h.server.drive(now, WorkBudget::new(64, 1, 64, 64)).unwrap().transmitted, 1);
+        order.push(ports.iter().position(|&p| [p] == *receivers(h)).unwrap());
+        h.to_client.borrow_mut().drain(..).collect::<Vec<_>>()
+    };
+    let mut later = turn(&mut h);
+    *h.to_client.borrow_mut() = on_the_way;
+    deliver(&mut h);
+    for _ in 0..7 {
+        later.extend(turn(&mut h));
+    }
+    assert_eq!(order, [1, 2, 1, 0, 2, 1, 0, 2]);
+    h.to_client.borrow_mut().extend(later);
+    finish(&mut h, &pairs, &data, vec![]);
+}
+
+/// However many wait, an ACK is for one of them, and what else happens is for none.
+#[test]
+fn an_ack_brings_back_nobody_else() {
+    const N: usize = 40;
+    let data = make_pattern(20_000, 7, 3);
+    let (mut h, mut pairs) = waiting_senders(N, &data, 7_612);
+    let frames = std::mem::take(&mut *h.to_client.borrow_mut());
+    for &(c, _) in [&pairs[7], &pairs[N - 1], &pairs[0]] {
+        let port = client_port(&h, c);
+        let own = frames.iter().filter(|f| u16::from_be_bytes([f[36], f[37]]) == port).cloned();
+        *h.to_client.borrow_mut() = own.collect();
+        let now = h.tick(10);
+        h.client.drive_step(now, BUDGET);
+        assert!(h.server.drive(now, BUDGET).unwrap().transmitted != 0);
+        assert!(receivers(&h).iter().all(|&p| p == port));
+        // What was left of its data fits, so it is through.
+        assert_eq!(unsent(&h, pairs.iter().find(|p| p.0 == c).unwrap().1), 0);
+        let now = h.now;
+        h.client.drive_step(now, BUDGET);
+        h.server.drive_step(now, BUDGET);
+    }
+    assert_eq!(turns(&h), (0, N - 3));
+    // One that ends is not in the way of the others either.
+    let (c, s) = pairs.remove(20);
+    let port = client_port(&h, c);
+    h.server.abort(s).unwrap();
+    assert_eq!(turns(&h), (0, N - 4));
+    let done = [7, N - 2, 0].map(|i| client_port(&h, pairs[i].0));
+    *h.to_client.borrow_mut() = frames
+        .into_iter()
+        .filter(|f| {
+            let to = u16::from_be_bytes([f[36], f[37]]);
+            to != port && !done.contains(&to)
+        })
+        .collect();
+    finish(&mut h, &pairs, &data, vec![]);
+}
+
+/// Whatever ends a connection takes it out, and the next one in its slot starts from nothing.
+#[test]
+fn a_waiting_sender_that_ends_leaves_nothing_behind() {
+    let data = make_pattern(100_000, 7, 3);
+    for (i, end) in ["abort", "close", "reset", "abort while parked", "close without memory"].into_iter().enumerate() {
+        const MEMORY: usize = 1 << 20;
+        // One place, so that the next connection gets the same.
+        let (mut h, pairs) = pairs(1, 7_620 + i as u16, |cfg| cfg.tcp.max_connections = 2, |cfg| cfg.tcp.max_buffer_bytes = MEMORY);
+        let (c, s, slot) = (h.c, h.s, core_slot(&h, h.s));
+        send(&mut h, s, &data);
+        assert_eq!(turns(&h), (0, 1), "{end}");
+        let now = h.now;
+        match end {
+            "abort" => h.server.abort(s).unwrap(),
+            "close" => h.server.close(s).unwrap(),
+            "reset" => {
+                h.client.abort(c).unwrap();
+                h.client.drive_step(now, BUDGET);
+                h.server.drive_step(now, BUDGET);
+                assert_eq!(turns(&h), (0, 0));
+                h.server.close(s).unwrap();
+            }
+            "abort while parked" => {
+                h.server.endpoint.fast_path_invalidate_all();
+                h.server.abort(s).unwrap();
+            }
+            _ => {
+                h.server.endpoint.set_embedding_charge(MEMORY);
+                h.server.close(s).unwrap();
+                h.server.drive_step(now, BUDGET);
+                assert_eq!((turns(&h), unsent(&h, s) != 0), ((0, 1), true));
+                h.server.endpoint.set_embedding_charge(0);
+                h.server.drive_step(now, BUDGET);
+            }
+        }
+        assert_eq!(turns(&h), (0, 0), "{end}");
+        if end.starts_with("close") {
+            finish(&mut h, &pairs, &data, vec![]);
+            h.client.close(c).unwrap();
+        }
+        for _ in 0..200 {
+            drain_all_events(&mut h.server);
+            drain_all_events(&mut h.client);
+            h.step(1_000);
+            if h.server.connections[s.slot()].value.is_none() {
+                break;
+            }
+        }
+        assert!(h.server.connections[s.slot()].value.is_none(), "{end}: not reclaimed");
+        h.to_client.borrow_mut().clear();
+        h.to_server.borrow_mut().clear();
+
+        (h.c, h.s) = h.connect_extra();
+        assert_eq!((core_slot(&h, h.s), turns(&h)), (slot, (0, 0)), "{end}");
+        h.graduate_adaptive_ack();
+        let (pair, s) = ([(h.c, h.s)], h.s);
+        send(&mut h, s, &data);
+        assert_eq!(turns(&h), (0, 1), "{end}");
+        finish(&mut h, &pair, &data, vec![]);
+    }
+}
+
+/// Random steps of three connections that send: after each, nobody waits who could send. In the end
+/// everything has arrived.
+#[test]
+fn nobody_waits_who_could_send() {
+    const MEMORY: usize = 1 << 20;
+    let stream = make_pattern(1 << 20, 7, 3);
+    let (mut waited, mut came_back, mut handoffs) = (0, 0, 0);
+    for seed in 0..90usize {
+        let (mut h, pairs) = pairs(
+            3,
+            7_700 + seed as u16,
+            |cfg| {
+                cfg.tcp.connection.receive_capacity = [4_096, 16_384, 65_535][seed % 3];
+                cfg.tcp.connection.receive_capacity_max = 0;
+            },
+            |cfg| {
+                cfg.tcp.max_buffer_bytes = MEMORY;
+                if seed % 4 == 3 {
+                    cfg.tcp.connection.pacing = Some(ntcp::PacingConfig {
+                        rate_gain_percent: 100,
+                        max_bytes_per_second: Some(10_000_000),
+                        max_burst_segments: 4,
+                        initial_window_burst: false,
+                    });
+                }
+            },
+        );
+        let (mut sent, mut got) = ([0; 3], [0; 3]);
+        let mut random = seed as u64 + 1;
+        let read = |h: &mut FastPathHarness, got: &mut [usize; 3], i: usize| {
+            let bytes = read_all_len(&mut h.client, pairs[i].0);
+            assert!(stream[got[i]..].starts_with(&bytes), "seed {seed}, connection {i}");
+            got[i] += bytes.len();
+        };
+        for step in 0..300 {
+            random ^= random << 13;
+            random ^= random >> 7;
+            random ^= random << 17;
+            let (action, i, n) = (random % 20, (random >> 8) as usize % 3, (random >> 16) as usize);
+            let (c, s) = pairs[i];
+            let before = turns(&h);
+            let now = h.tick([0, 10, 100, 3_000][n % 4]);
+            match action {
+                0..=4 => {
+                    let len = [1, 60, 1_000, 1_448, 5_000, 20_000][n % 6].min(stream.len() - sent[i]);
+                    if let Ok(receipt) = h.server.try_write(s, &stream[sent[i]..][..len], WriteOptions::default()) {
+                        sent[i] += receipt.accepted;
+                    }
+                    if n % 7 < 4 {
+                        let _ = h.server.push(s, now);
+                    }
+                }
+                5 => drop(h.server.push(s, now)),
+                6..=9 => {
+                    // Some of what is on its way arrives.
+                    let len = h.to_client.borrow().len();
+                    let later = h.to_client.borrow_mut().split_off(len.min(n % 12));
+                    h.client.drive_step(now, BUDGET);
+                    h.to_client.borrow_mut().extend(later);
+                }
+                10 | 11 => read(&mut h, &mut got, i),
+                12..=15 => h.server.drive_step(now, WorkBudget::new(64, [0, 1, 2, 64][n % 4], 64, 64)),
+                16 => {
+                    // An ACK that comes with data.
+                    let _ = h.client.write_turn(c, b"from the client", true, || now);
+                    h.server.drive_step(now, BUDGET);
+                    read_all_len(&mut h.server, s);
+                }
+                17 => {
+                    let _ = if n % 5 == 0 { h.server.set_send_buffer(s, 4_096 << (n % 6)) } else { h.server.set_nodelay(s, n % 2 == 0) };
+                }
+                18 => match n % 5 {
+                    0 => h.server.endpoint.fast_path_invalidate_all(),
+                    1 => h.server.endpoint.set_embedding_charge(MEMORY),
+                    2 | 3 => h.server.endpoint.set_embedding_charge(0),
+                    _ => drop(h.server.endpoint.fast_path_invalidate_slot(core_slot(&h, s))),
+                },
+                _ => {
+                    h.server_stats.fast_path_tx_block_remaining.set(n % 3);
+                    h.server_stats.tx_block_remaining.set(n / 3 % 3);
+                }
+            }
+            let after = turns(&h);
+            waited += usize::from(after.1 != 0);
+            came_back += usize::from(after.1 < before.1);
+            handoffs += usize::from(h.server.fast_path_has_handoff_pending());
+            // Whoever can send makes the network say so.
+            let fast_path = h.server.fast_path.as_ref().unwrap();
+            assert!(fast_path.unsent_tx_conns.is_empty() || h.server.next_deadline().is_some(), "seed {seed}, step {step}");
+        }
+        h.server.endpoint.set_embedding_charge(0);
+        h.server_stats.fast_path_tx_block_remaining.set(0);
+        h.server_stats.tx_block_remaining.set(0);
+        for _ in 0..4_000 {
+            if got == sent {
+                break;
+            }
+            let now = h.tick(1_000);
+            h.server.drive_step(now, BUDGET);
+            turns(&h);
+            h.client.drive_step(now, BUDGET);
+            for i in 0..3 {
+                read(&mut h, &mut got, i);
+            }
+        }
+        assert_eq!(got, sent, "seed {seed}");
+    }
+    assert!(waited > 1_000 && came_back > 100 && handoffs > 100, "{waited} {came_back} {handoffs}");
+}

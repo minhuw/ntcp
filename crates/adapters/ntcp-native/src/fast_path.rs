@@ -835,9 +835,77 @@ pub(crate) type FastPathUnsentQueue = ChunkUnsentQueue;
 enum UnsentTxStatus {
     Empty,
     Runnable,
+    /// Can't send before an ACK, more data or a larger send buffer, and time alone changes nothing:
+    /// nobody looks again until whoever makes such a change calls `FastPathState::wake_unsent`. It
+    /// has data in flight, so an ACK comes, or a handoff pending, which takes along what is unsent.
     Blocked,
     PacedUntil(Instant),
     FallbackToCold,
+}
+
+/// The connections that take turns to send what they have unsent, the next one first.
+pub(crate) struct UnsentTurns {
+    queue: ntcp::ReadyQueue,
+    len: usize,
+}
+
+impl UnsentTurns {
+    fn try_new(max_connections: usize) -> Result<Self> {
+        let queue = ntcp::ReadyQueue::new(max_connections).map_err(|()| Error::Capacity)?;
+        Ok(Self { queue, len: 0 })
+    }
+
+    #[inline(always)]
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    fn first(&self) -> Option<u32> {
+        self.queue.first().map(|index| index as u32)
+    }
+
+    fn iter(&self) -> impl Iterator<Item = u32> + '_ {
+        self.queue.iter().map(|index| index as u32)
+    }
+
+    #[inline]
+    fn contains(&self, core_slot: u32) -> bool {
+        self.queue.contains(core_slot as usize)
+    }
+
+    /// Behind everybody else, unless it is in already.
+    #[inline]
+    fn push(&mut self, core_slot: u32) {
+        if !self.contains(core_slot) {
+            self.queue.push(core_slot as usize);
+            self.len += 1;
+        }
+    }
+
+    /// Whether it was in.
+    #[inline]
+    fn remove(&mut self, core_slot: u32) -> bool {
+        let was_in = self.contains(core_slot);
+        if was_in {
+            self.queue.remove(core_slot as usize);
+            self.len -= 1;
+        }
+        was_in
+    }
+
+    /// `core_slot` had its turn: if it is still in, everybody else comes first.
+    #[inline]
+    fn rotate(&mut self, core_slot: u32) {
+        if self.contains(core_slot) {
+            self.queue.move_to_back(core_slot as usize);
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -1157,10 +1225,15 @@ pub(crate) struct FastPathState {
     /// Lazily allocated per-`core_slot` chunk-backed unsent TX FIFO (`Vec::new()`
     /// until the first connection queues unsent multi-seg/jumbo/window/pacing-held bytes).
     pub(crate) conn_unsent_tx: Vec<FastPathUnsentQueue>,
-    /// Compact deduplicated list of `core_slot`s with non-empty `conn_unsent_tx`.
-    pub(crate) unsent_tx_conns: Vec<u32>,
-    /// Round-robin cursor into `unsent_tx_conns` for fair multi-flow TX draining.
-    pub(crate) unsent_tx_cursor: usize,
+    /// Those with a non-empty `conn_unsent_tx` that may be able to send. Whether a connection has
+    /// unsent data at all is `FAST_PATH_CONN_HAS_UNSENT`.
+    pub(crate) unsent_tx_conns: UnsentTurns,
+    /// How many have a non-empty `conn_unsent_tx`, but are `UnsentTxStatus::Blocked` and so not in
+    /// `unsent_tx_conns`: writes and drives don't look at them.
+    pub(crate) unsent_tx_waiting: usize,
+    /// `Network::fast_path_departures` up to which it is known that the stack has parked none of
+    /// those.
+    pub(crate) unsent_departures_seen: u64,
     /// Total queued bytes across all `conn_unsent_tx` queues (for O(1) `BufferMemory` rule).
     pub(crate) unsent_tx_total_bytes: usize,
     /// Reusable lazily-allocated scratch buffer for materializing multi-span chunk
@@ -1287,8 +1360,9 @@ impl FastPathState {
             chunk_pool: FastPathChunkPool::new(),
             chunk_retx: ChunkRetxTable::new(),
             conn_unsent_tx: Vec::new(),
-            unsent_tx_conns: Vec::new(),
-            unsent_tx_cursor: 0,
+            unsent_tx_conns: UnsentTurns::try_new(0)?,
+            unsent_tx_waiting: 0,
+            unsent_departures_seen: 0,
             unsent_tx_total_bytes: 0,
             handoff_payload_scratch: Vec::new(),
             handoff,
@@ -1723,8 +1797,10 @@ impl FastPathState {
             q.clear(&mut self.chunk_pool);
         }
         self.conn_unsent_tx.clear();
-        self.unsent_tx_conns.clear();
-        self.unsent_tx_cursor = 0;
+        while let Some(core_slot) = self.unsent_tx_conns.first() {
+            self.unsent_tx_conns.remove(core_slot);
+        }
+        self.unsent_tx_waiting = 0;
         self.unsent_tx_total_bytes = 0;
         self.chunk_retx.clear_all(&mut self.chunk_pool);
         for f in &mut self.conn_fast_path_flags {
@@ -1753,7 +1829,7 @@ impl FastPathState {
 
     #[inline(always)]
     pub(crate) fn conn_has_unsent_tx(&self, core_slot: u32) -> bool {
-        !self.unsent_tx_conns.is_empty()
+        self.unsent_tx_total_bytes != 0
             && self
                 .conn_fast_path_flags
                 .get(core_slot as usize)
@@ -1802,16 +1878,15 @@ impl FastPathState {
     ) -> core::result::Result<(), ChunkAllocError> {
         let idx = core_slot as usize;
         if self.conn_unsent_tx.len() < self.max_connections {
+            let turns = UnsentTurns::try_new(self.max_connections)
+                .map_err(|_| ChunkAllocError::OutOfMemory)?;
             self.conn_unsent_tx
                 .try_reserve_exact(self.max_connections - self.conn_unsent_tx.len())
                 .map_err(|_| ChunkAllocError::OutOfMemory)?;
             self.conn_unsent_tx
                 .resize_with(self.max_connections, || FastPathUnsentQueue::new(0, 0, 0));
-        }
-        if (self.conn_fast_path_flags[idx] & FAST_PATH_CONN_HAS_UNSENT) == 0 {
-            self.unsent_tx_conns
-                .try_reserve(1)
-                .map_err(|_| ChunkAllocError::OutOfMemory)?;
+            // Without a queue of unsent bytes nobody was in the old one.
+            self.unsent_tx_conns = turns;
         }
         let q = &mut self.conn_unsent_tx[idx];
         if q.is_empty() {
@@ -1831,6 +1906,41 @@ impl FastPathState {
         if (self.conn_fast_path_flags[idx] & FAST_PATH_CONN_HAS_UNSENT) == 0 {
             self.conn_fast_path_flags[idx] |= FAST_PATH_CONN_HAS_UNSENT;
             self.unsent_tx_conns.push(core_slot);
+        } else {
+            // With more of it, Nagle may have a full segment.
+            self.wake_unsent(core_slot);
+        }
+    }
+
+    /// Something changed that may let `core_slot` send, so it takes turns again if it waited. To be
+    /// called wherever anything changes that `Network::fast_path_unsent_conn_status` reads, unless
+    /// nothing can be unsent there.
+    #[inline(always)]
+    pub(crate) fn wake_unsent(&mut self, core_slot: u32) {
+        if self.unsent_tx_waiting != 0 && self.conn_has_unsent_tx(core_slot) {
+            core::hint::cold_path();
+            self.wake_unsent_slow(core_slot);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn wake_unsent_slow(&mut self, core_slot: u32) {
+        if !self.unsent_tx_conns.contains(core_slot) {
+            self.unsent_tx_conns.push(core_slot);
+            self.unsent_tx_waiting -= 1;
+        }
+    }
+
+    /// `core_slot` has nothing unsent any more.
+    #[inline]
+    fn clear_unsent(&mut self, core_slot: u32) {
+        self.conn_fast_path_flags[core_slot as usize] &= !FAST_PATH_CONN_HAS_UNSENT;
+        if !self.unsent_tx_conns.remove(core_slot) {
+            self.unsent_tx_waiting -= 1;
+        }
+        if self.unsent_tx_total_bytes == 0 && self.chunk_retx.live_count() == 0 {
+            self.chunk_pool.release_idle_tail();
         }
     }
 
@@ -1863,13 +1973,7 @@ impl FastPathState {
             .get(idx)
             .is_none_or(|q| q.is_empty());
         if is_empty && (self.conn_fast_path_flags[idx] & FAST_PATH_CONN_HAS_UNSENT) != 0 {
-            self.conn_fast_path_flags[idx] &= !FAST_PATH_CONN_HAS_UNSENT;
-            if let Some(pos) = self.unsent_tx_conns.iter().position(|&cs| cs == core_slot) {
-                self.unsent_tx_conns.swap_remove(pos);
-            }
-            if self.unsent_tx_total_bytes == 0 && self.chunk_retx.live_count() == 0 {
-                self.chunk_pool.release_idle_tail();
-            }
+            self.clear_unsent(core_slot);
         }
     }
 
@@ -1878,18 +1982,11 @@ impl FastPathState {
         if !self.conn_has_unsent_tx(core_slot) {
             return;
         }
-        let idx = core_slot as usize;
-        self.conn_fast_path_flags[idx] &= !FAST_PATH_CONN_HAS_UNSENT;
-        if let Some(pos) = self.unsent_tx_conns.iter().position(|&cs| cs == core_slot) {
-            self.unsent_tx_conns.swap_remove(pos);
-        }
-        if let Some(q) = self.conn_unsent_tx.get_mut(idx) {
+        if let Some(q) = self.conn_unsent_tx.get_mut(core_slot as usize) {
             self.unsent_tx_total_bytes = self.unsent_tx_total_bytes.saturating_sub(q.len());
             q.clear(&mut self.chunk_pool);
         }
-        if self.unsent_tx_total_bytes == 0 && self.chunk_retx.live_count() == 0 {
-            self.chunk_pool.release_idle_tail();
-        }
+        self.clear_unsent(core_slot);
     }
 
     #[inline]
@@ -1922,6 +2019,7 @@ impl FastPathState {
 
     #[inline(always)]
     pub(crate) fn clear_handoff_pending(&mut self, core_slot: u32) -> (bool, bool) {
+        debug_assert!(!self.conn_has_unsent_tx(core_slot), "handed over or discarded before");
         self.handoff.clear(core_slot)
     }
 
@@ -2481,7 +2579,7 @@ impl<P: PacketIo> Network<P> {
                 || fp.retx_ring.live_count() != 0
                 || fp.chunk_retx.live_count() != 0
                 || fp.delack_ring.live_count() != 0
-                || !fp.unsent_tx_conns.is_empty()
+                || fp.unsent_tx_total_bytes != 0
                 || !fp.pending_imm_acks.is_empty()
                 || !fp.handoff.is_empty()
         });
@@ -2681,7 +2779,7 @@ impl<P: PacketIo> Network<P> {
         {
             return true;
         }
-        if !r.handoff.is_empty() || !r.unsent_tx_conns.is_empty() {
+        if !r.handoff.is_empty() || r.unsent_tx_total_bytes != 0 {
             core::hint::cold_path();
             return self.has_staged_fast_path_tx_slow(r);
         }
@@ -2692,6 +2790,7 @@ impl<P: PacketIo> Network<P> {
     #[inline(never)]
     fn has_staged_fast_path_tx_slow(&self, r: &FastPathState) -> bool {
         (!r.handoff.is_empty() && self.handoff_retry_ready(r))
+            || self.stack_may_have_parked_unsent(r)
             || (!r.unsent_tx_conns.is_empty() && self.has_runnable_fast_path_unsent_tx(r))
     }
 
@@ -2763,9 +2862,119 @@ impl<P: PacketIo> Network<P> {
         }
     }
 
+    /// How many connections have left the fast path so far, whoever took them off it.
+    #[inline(always)]
+    fn fast_path_departures(&self) -> u64 {
+        self.endpoint.fast_path_graduations() - self.endpoint.fast_path_active_count() as u64
+    }
+
+    /// Whether the stack may have taken a connection off the fast path that waits outside
+    /// `unsent_tx_conns`: for want of memory, or because of a new route or path MTU. The stack
+    /// tells nobody, but such a connection has data in flight, so it stays parked until we hand
+    /// that over, which takes a turn. One we take off ourselves is handed over at once or has a
+    /// handoff pending.
+    #[inline(always)]
+    pub(crate) fn stack_may_have_parked_unsent(&self, fast_path: &FastPathState) -> bool {
+        fast_path.unsent_tx_waiting != 0
+            && self.endpoint.fast_path_sync_pending_count() != 0
+            && self.fast_path_departures() != fast_path.unsent_departures_seen
+    }
+
+    /// `core_slot` turned out to be `UnsentTxStatus::Blocked`: out of `unsent_tx_conns` until
+    /// `FastPathState::wake_unsent`.
+    #[inline]
+    fn suspend_unsent(&mut self, core_slot: u32) {
+        let departures = self.fast_path_departures();
+        let fast_path = self.fast_path.as_deref_mut().unwrap();
+        if fast_path.unsent_tx_conns.remove(core_slot) {
+            if fast_path.unsent_tx_waiting == 0 {
+                // Whoever left before this was not waiting.
+                fast_path.unsent_departures_seen = departures;
+            }
+            fast_path.unsent_tx_waiting += 1;
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn wake_unsent_parked_by_stack(&mut self) {
+        let departures = self.fast_path_departures();
+        let fast_path = self.fast_path.as_deref_mut().unwrap();
+        fast_path.unsent_departures_seen = departures;
+        for core_slot in 0..fast_path.max_connections as u32 {
+            if fast_path.conn_has_unsent_tx(core_slot)
+                && self.endpoint.fast_path_slot_hot_if_ok(core_slot).is_none()
+            {
+                fast_path.wake_unsent(core_slot);
+            }
+        }
+    }
+
+    /// Whether `drain_fast_path_unsent_tx` has anybody to give a turn.
+    #[inline(always)]
+    pub(crate) fn has_unsent_turns(&mut self) -> bool {
+        if !self.fast_path_active_flag {
+            return false;
+        }
+        let Some(fast_path) = self.fast_path.as_deref() else {
+            return false;
+        };
+        if self.stack_may_have_parked_unsent(fast_path) {
+            core::hint::cold_path();
+            self.wake_unsent_parked_by_stack();
+        }
+        self.fast_path.as_deref().is_some_and(|r| !r.unsent_tx_conns.is_empty())
+    }
+
+    /// The full-scan form of who has unsent data, for tests: each such connection either takes
+    /// turns or is counted as waiting, and nobody waits who could send, or has to leave the fast
+    /// path to send.
+    #[cfg(test)]
+    pub(crate) fn check_unsent_turns(&self) {
+        let Some(fast_path) = self.fast_path.as_deref() else {
+            return;
+        };
+        if self.stopped {
+            return;
+        }
+        let has_unsent = |flags: u16| (flags & FAST_PATH_CONN_HAS_UNSENT) != 0;
+        let (mut taking_turns, mut waiting, mut bytes) = (0usize, 0usize, 0usize);
+        if fast_path.conn_fast_path_flags.iter().any(|&f| has_unsent(f)) {
+            let parked_unseen = self.stack_may_have_parked_unsent(fast_path);
+            for (idx, (&flags, queue)) in
+                fast_path.conn_fast_path_flags.iter().zip(&fast_path.conn_unsent_tx).enumerate()
+            {
+                let core_slot = idx as u32;
+                assert_eq!(has_unsent(flags), !queue.is_empty(), "core slot {core_slot}");
+                bytes += queue.len();
+                if fast_path.unsent_tx_conns.contains(core_slot) {
+                    taking_turns += 1;
+                } else if has_unsent(flags) {
+                    waiting += 1;
+                    let status = self.fast_path_unsent_conn_status(fast_path, core_slot, self.now);
+                    let noticed_next = parked_unseen
+                        && self.endpoint.fast_path_slot_hot_if_ok(core_slot).is_none();
+                    assert!(
+                        status == UnsentTxStatus::Blocked || noticed_next,
+                        "core slot {core_slot} is {status:?} and nobody will look at it"
+                    );
+                }
+            }
+        }
+        assert_eq!(
+            (taking_turns, waiting, bytes),
+            (
+                fast_path.unsent_tx_conns.len(),
+                fast_path.unsent_tx_waiting,
+                fast_path.unsent_tx_total_bytes
+            )
+        );
+        assert!(fast_path.unsent_tx_conns.iter().all(|s| fast_path.conn_has_unsent_tx(s)));
+    }
+
     #[inline(never)]
     fn has_runnable_fast_path_unsent_tx(&self, fast_path: &FastPathState) -> bool {
-        for &core_slot in &fast_path.unsent_tx_conns {
+        for core_slot in fast_path.unsent_tx_conns.iter() {
             match self.fast_path_unsent_conn_status(fast_path, core_slot, self.now) {
                 UnsentTxStatus::Runnable | UnsentTxStatus::FallbackToCold => return true,
                 UnsentTxStatus::Empty
@@ -2919,6 +3128,7 @@ impl<P: PacketIo> Network<P> {
         if let Some(fast_path) = self.fast_path.as_deref_mut()
             && let Some(flags) = fast_path.conn_fast_path_flags.get_mut(core.index())
         {
+            debug_assert!((*flags & FAST_PATH_CONN_HAS_UNSENT) == 0, "handed over before");
             if enabled {
                 *flags |= FAST_PATH_CONN_NODELAY | FAST_PATH_CONN_NODELAY_PUSH;
             } else {
@@ -4534,7 +4744,7 @@ impl<P: PacketIo> Network<P> {
             best = Some(best.map_or(pto, |b| b.min(pto)));
         }
         if !fast_path.unsent_tx_conns.is_empty() && self.endpoint.fast_path_has_pacing() {
-            for &core_slot in &fast_path.unsent_tx_conns {
+            for core_slot in fast_path.unsent_tx_conns.iter() {
                 if let UnsentTxStatus::PacedUntil(dl) =
                     self.fast_path_unsent_conn_status(fast_path, core_slot, self.now)
                 {
@@ -5358,6 +5568,8 @@ impl<P: PacketIo> Network<P> {
                                 if let Some((acked_to, acked_bytes, in_flight_segs, data_fields)) =
                                     fast_accepted
                                 {
+                                    // It may open the window without acknowledging anything.
+                                    self.fast_path.as_deref_mut().unwrap().wake_unsent(core_slot);
                                     let wake_writer = if acked_bytes != 0 {
                                         let fp = self.fast_path.as_deref_mut().unwrap();
                                         let fifo = &mut fp.conn_tx_fifo[core_slot as usize];
@@ -9032,14 +9244,16 @@ impl<P: PacketIo> Network<P> {
     /// may be taken whole and leave nobody else to do it. The drain asks for the room again.
     #[cold]
     #[inline(never)]
-    fn grow_fast_send_cap(
+    pub(crate) fn grow_fast_send_cap(
         &mut self,
         conn_slot: usize,
         core_slot: u32,
         unsent_len: usize,
     ) -> Option<u32> {
         let new_cap = self.endpoint.fast_path_maybe_expand_send(core_slot, unsent_len)?;
-        self.fast_path.as_deref_mut().unwrap().conn_send_cap[core_slot as usize] = new_cap;
+        let fast_path = self.fast_path.as_deref_mut().unwrap();
+        fast_path.conn_send_cap[core_slot as usize] = new_cap;
+        fast_path.wake_unsent(core_slot);
         if self.slot_write_waiting_ready(conn_slot) {
             self.ready.push(conn_slot);
         }
@@ -9106,7 +9320,7 @@ impl<P: PacketIo> Network<P> {
         let Some(limits) = self.endpoint.fast_path_tx_limits(core_slot, now) else {
             return UnsentTxStatus::FallbackToCold;
         };
-        if limits.idle_restart_due || limits.snd_wnd == 0 {
+        if limits.snd_wnd == 0 {
             return UnsentTxStatus::FallbackToCold;
         }
         let eff_mss = usize::from(limits.mss).max(1);
@@ -9133,6 +9347,10 @@ impl<P: PacketIo> Network<P> {
                     UnsentTxStatus::Blocked
                 };
             }
+        }
+        // Only now, as it comes with time: whoever can't send anyway needs no restart window yet.
+        if limits.idle_restart_due {
+            return UnsentTxStatus::FallbackToCold;
         }
         if let Some(dl) = limits.pacing_deadline {
             return UnsentTxStatus::PacedUntil(dl);
@@ -9343,7 +9561,8 @@ impl<P: PacketIo> Network<P> {
     /// (called AFTER `drive_receive` so incoming ACKs open windows and free retx slots
     /// before building GSO aggregates, and BEFORE `drive_egress`), rotating across
     /// connections with a 1-submission quantum when multiple flows are queued so
-    /// one bulk GSO sender cannot starve sibling fast-path flows.
+    /// one bulk GSO sender cannot starve sibling fast-path flows. Whoever turns out to
+    /// be `UnsentTxStatus::Blocked` leaves.
     ///
     /// Returns `(total_wire_segs, total_backend_submissions)`.
     #[inline(never)]
@@ -9368,42 +9587,28 @@ impl<P: PacketIo> Network<P> {
         let mut rem_budget = max_submissions;
         while rem_budget != 0 {
             let pass_len = self.fast_path.as_ref().unwrap().unsent_tx_conns.len();
-            if pass_len == 0 {
-                self.fast_path.as_deref_mut().unwrap().unsent_tx_cursor = 0;
-                break;
-            }
             let mut progressed = false;
             let mut visited = 0usize;
             while rem_budget != 0 && visited < pass_len {
-                let (cur_len, idx, core_slot) = {
-                    let fp = self.fast_path.as_deref_mut().unwrap();
-                    let cur_len = fp.unsent_tx_conns.len();
-                    if cur_len == 0 {
-                        fp.unsent_tx_cursor = 0;
-                        break;
-                    }
-                    if fp.unsent_tx_cursor >= cur_len {
-                        fp.unsent_tx_cursor = 0;
-                    }
-                    let idx = fp.unsent_tx_cursor;
-                    (cur_len, idx, fp.unsent_tx_conns[idx])
+                let fast_path = self.fast_path.as_ref().unwrap();
+                let Some(core_slot) = fast_path.unsent_tx_conns.first() else {
+                    break;
                 };
+                let alone = fast_path.unsent_tx_conns.len() == 1;
                 visited += 1;
-                let status = {
-                    let fast_path = self.fast_path.as_ref().unwrap();
-                    self.fast_path_unsent_conn_status(fast_path, core_slot, now)
-                };
+                let status = self.fast_path_unsent_conn_status(fast_path, core_slot, now);
+                let fast_path = self.fast_path.as_deref_mut().unwrap();
                 match status {
                     UnsentTxStatus::Empty => {
-                        self.fast_path
-                            .as_deref_mut()
-                            .unwrap()
-                            .mark_unsent_empty_if_needed(core_slot);
+                        fast_path.mark_unsent_empty_if_needed(core_slot);
                         continue;
                     }
-                    UnsentTxStatus::Blocked | UnsentTxStatus::PacedUntil(_) => {
-                        let fp = self.fast_path.as_deref_mut().unwrap();
-                        fp.unsent_tx_cursor = if idx + 1 >= cur_len { 0 } else { idx + 1 };
+                    UnsentTxStatus::Blocked => {
+                        self.suspend_unsent(core_slot);
+                        continue;
+                    }
+                    UnsentTxStatus::PacedUntil(_) => {
+                        fast_path.unsent_tx_conns.rotate(core_slot);
                         continue;
                     }
                     UnsentTxStatus::FallbackToCold => {
@@ -9413,21 +9618,14 @@ impl<P: PacketIo> Network<P> {
                             now,
                             FastPathExitReason::TxFallback,
                         )?;
-                        let fp = self.fast_path.as_deref_mut().unwrap();
-                        if fp.unsent_tx_conns.get(idx) == Some(&core_slot) {
-                            fp.unsent_tx_cursor =
-                                if idx + 1 >= fp.unsent_tx_conns.len() { 0 } else { idx + 1 };
-                        }
+                        self.fast_path.as_deref_mut().unwrap().unsent_tx_conns.rotate(core_slot);
                         continue;
                     }
                     UnsentTxStatus::Runnable => {}
                 }
-                let cmeta = self.fast_path.as_ref().unwrap().core_to_native[core_slot as usize];
+                let cmeta = fast_path.core_to_native[core_slot as usize];
                 if !cmeta.active {
-                    self.fast_path
-                        .as_deref_mut()
-                        .unwrap()
-                        .discard_unsent_tx_for_core(core_slot);
+                    fast_path.discard_unsent_tx_for_core(core_slot);
                     continue;
                 }
                 let id = ConnId {
@@ -9435,12 +9633,13 @@ impl<P: PacketIo> Network<P> {
                     slot: cmeta.conn_slot as usize,
                     generation: cmeta.generation,
                 };
-                let conn_budget = if cur_len == 1 {
+                let conn_budget = if alone {
                     rem_budget
                 } else {
                     rem_budget.min(FAST_PATH_UNSENT_QUANTUM)
                 };
                 let res = self.drain_fast_path_tx_conn(id, core_slot, now, conn_budget)?;
+                self.fast_path.as_deref_mut().unwrap().unsent_tx_conns.rotate(core_slot);
                 total_segs += res.transmitted_segs;
                 total_subs += res.submissions;
                 rem_budget = rem_budget.saturating_sub(res.submissions);
@@ -9448,11 +9647,6 @@ impl<P: PacketIo> Network<P> {
                     progressed = true;
                 }
                 if res.tx_blocked {
-                    let fp = self.fast_path.as_deref_mut().unwrap();
-                    if fp.unsent_tx_conns.get(idx) == Some(&core_slot) {
-                        fp.unsent_tx_cursor =
-                            if idx + 1 >= fp.unsent_tx_conns.len() { 0 } else { idx + 1 };
-                    }
                     report.tx_blocked = true;
                     report.more_work = true;
                     return Ok((total_segs, total_subs));
@@ -9464,11 +9658,6 @@ impl<P: PacketIo> Network<P> {
                         now,
                         FastPathExitReason::TxFallback,
                     )?;
-                }
-                let fp = self.fast_path.as_deref_mut().unwrap();
-                if fp.unsent_tx_conns.get(idx) == Some(&core_slot) {
-                    fp.unsent_tx_cursor =
-                        if idx + 1 >= fp.unsent_tx_conns.len() { 0 } else { idx + 1 };
                 }
             }
             if !progressed {
@@ -10167,6 +10356,9 @@ impl<P: PacketIo> Network<P> {
                 status,
                 UnsentTxStatus::Runnable | UnsentTxStatus::FallbackToCold
             );
+            if status == UnsentTxStatus::Blocked {
+                self.suspend_unsent(core_slot);
+            }
         }
         Ok(out)
     }

@@ -12,6 +12,8 @@ mod fast_path_tests;
 #[cfg(test)]
 mod fast_path_unread_tests;
 #[cfg(test)]
+mod fast_path_unsent_tests;
+#[cfg(test)]
 mod handle_tests;
 #[cfg(test)]
 mod stateright_flows;
@@ -1431,6 +1433,8 @@ impl<P: PacketIo> Network<P> {
             self.fast_path_active_flag,
             self.fast_path.as_ref().is_some_and(|r| r.burst_active)
         );
+        #[cfg(test)]
+        self.check_unsent_turns();
         #[cfg(debug_assertions)]
         debug_assert_eq!(
             self.fast_path_write_grad_candidates,
@@ -1460,7 +1464,10 @@ impl<P: PacketIo> Network<P> {
             debug_assert_eq!(fp.retx_ring.live_count(), 0);
             debug_assert_eq!(fp.chunk_retx.live_count(), 0);
             debug_assert_eq!(fp.delack_ring.live_count(), 0);
-            debug_assert!(fp.unsent_tx_conns.is_empty());
+            debug_assert_eq!(
+                (fp.unsent_tx_total_bytes, fp.unsent_tx_conns.len(), fp.unsent_tx_waiting),
+                (0, 0, 0)
+            );
             debug_assert!(fp.pending_imm_acks.is_empty());
             debug_assert!(fp.handoff.is_empty());
             debug_assert!(!fp.egress_valid);
