@@ -3457,6 +3457,7 @@ impl<P: PacketIo> Network<P> {
         //      order, whichever store holds them, clears delack, syncs `HotFastPathConn` to cold,
         //      and fires any latched PTO/delack promotion. On `Blocked`, BOTH
         //      `conn_chunk_retx` and chunk-backed `conn_unsent_tx` stay 100% intact.
+        let was_parked = self.endpoint.fast_path_slot_sync_pending(core_slot);
         let outcome = {
             let fast_path = self.fast_path.as_deref_mut().unwrap();
             let retx_ring = fast_path.retx_ring.as_mut();
@@ -3527,6 +3528,10 @@ impl<P: PacketIo> Network<P> {
                 if let Some(conn_slot) = conn_slot_opt {
                     fast_path.clear_long_read(conn_slot);
                 }
+                if was_parked {
+                    self.endpoint.fast_path_update_window_after_exit(core_slot);
+                }
+                let fast_path = self.fast_path.as_deref_mut().unwrap();
                 if pto_promoted {
                     fast_path.stats.pto_promotions += 1;
                 }
@@ -7306,6 +7311,7 @@ impl<P: PacketIo> Network<P> {
             }
             let Some(hot) = self.endpoint.fast_path_slot_hot_if_ok(core_slot) else {
                 let _ = self.sync_conn_fast_state_to_cold_at(core_slot, self.now)?;
+                self.endpoint.fast_path_update_window_after_exit(core_slot);
                 continue;
             };
             if (hot.hot_flags & FAST_PATH_FLAG_ACK_PENDING) == 0

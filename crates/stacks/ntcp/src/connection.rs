@@ -9870,7 +9870,7 @@ impl Connection {
         (frames, count, update, storage)
     }
 
-    fn read_window_update(&mut self) -> bool {
+    pub(crate) fn read_window_update(&mut self) -> bool {
         if self.ack_nomem {
             return false;
         }

@@ -2723,6 +2723,19 @@ impl Endpoint {
         (frames, count)
     }
 
+    /// Reads on the fast path, or of a parked connection, may have opened the window without anyone
+    /// saying so yet. To call once the general path has all of the connection's unread data.
+    #[cold]
+    #[inline(never)]
+    pub fn fast_path_update_window_after_exit(&mut self, slot: u32) {
+        let idx = slot as usize;
+        if self.fast_path_slot_is_closed(slot) || self.hot_fast_path[idx].fast_ok() || self.fast_path_slot_sync_pending(slot) { return; }
+        let (now, reserved) = (self.now, self.slot_output_reserved(idx));
+        let connection = &mut self.slots[idx].as_mut().unwrap().connection;
+        if !reserved && connection.update_time(now).is_err() { return; }
+        if connection.read_window_update() { self.refresh(idx); }
+    }
+
     /// See `Connection::fast_path_unread_apart`.
     fn fast_path_unread_apart(&self, idx: usize) -> bool {
         self.slots.get(idx).and_then(Option::as_ref)

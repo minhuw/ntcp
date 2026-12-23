@@ -370,3 +370,38 @@ fn unread_data_stays_readable_while_memory_blocks_the_handoff() {
         assert_eq!(h.server.stack_counters().drops[ntcp::DropReason::FastPathRxRewind], 0);
     }
 }
+
+#[test]
+fn a_window_update_is_not_lost_when_the_connection_leaves() {
+    // Between the read and the drive that would send the update: by the adapter, by the stack, and
+    // with the read itself on a parked connection.
+    for (i, exit) in ["adapter", "stack", "parked"].into_iter().enumerate() {
+        let (mut h, data) = pair_with_closed_window(7340 + i as u16);
+        let (slot, core) = (h.server_core_slot(), h.server_core());
+        if exit == "parked" {
+            let now = h.now;
+            h.server.write_turn(h.s, b"in flight", true, || now).unwrap();
+            h.to_client.borrow_mut().clear();
+            let limit = h.server.config.tcp.max_buffer_bytes;
+            h.server.endpoint.set_embedding_charge(limit);
+            assert!(!h.server.sync_fast_path_conn_to_cold(core));
+        }
+        let mut got = h.read_server_str();
+        assert!(got.len() > 8_000, "{exit}: {}", got.len());
+        match exit {
+            "adapter" => assert!(h.server.sync_fast_path_conn_to_cold(core)),
+            "stack" => assert!(h.server.endpoint.fast_path_invalidate_slot(slot).is_some()),
+            _ => h.server.endpoint.set_embedding_charge(0),
+        }
+        let now = h.now;
+        for _ in 0..2 {
+            h.server.drive_step(now, BUDGET);
+        }
+        assert_eq!(windows_sent_by_server(&h).last(), Some(&16_384), "{exit}: the window update is lost");
+        for _ in 0..40 {
+            h.step(100);
+            got.extend(h.read_server_str());
+        }
+        assert!(got == data, "{exit}: {} of {}", got.len(), data.len());
+    }
+}
