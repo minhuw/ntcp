@@ -66,6 +66,7 @@ pub(crate) fn departure_snapshot(a: &Connection) -> alloc::string::String {
 }
 
 pub(crate) fn snd_sml(a: &Connection) -> Seq { a.snd_sml }
+pub(crate) fn entry_ring(a: &Connection) -> (usize, usize) { a.send.entry_ring() }
 pub(crate) fn recovering(a: &Connection) -> bool { a.prr.is_some() || a.sack_recovery.is_some() || a.congestion.in_recovery() }
 pub(crate) fn timer_recovering(a: &Connection) -> bool { a.consecutive_timeouts != 0 || a.sack_post_rto.is_some() || a.sack_fallback.is_some() }
 pub(crate) fn probe_size(a: &Connection) -> Option<u32> { a.pmtud.as_ref()?.probe.map(|p| p.size) }

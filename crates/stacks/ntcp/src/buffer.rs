@@ -926,6 +926,10 @@ impl SendBuffer {
     #[cfg(test)]
     pub(crate) fn shared_spans(&self) -> usize { self.shared_spans }
 
+    /// Entries in use and entries the ring holds.
+    #[cfg(test)]
+    pub(crate) fn entry_ring(&self) -> (usize, usize) { (self.entry_count(), self.entries.capacity()) }
+
     fn continues_shared(&self, payload: &Payload) -> bool {
         matches!(self.entries.back(), Some(TxSeg { data: TxSegData::Shared(e), .. }) if e.join(payload).is_some())
     }

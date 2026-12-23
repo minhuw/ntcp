@@ -1,7 +1,8 @@
 extern crate std;
 use super::*;
-use crate::connection::test_support::{departure_snapshot, probe_size, recovering, snd_sml, timer_recovering};
+use crate::connection::test_support::{departure_snapshot, entry_ring, probe_size, recovering, snd_sml, timer_recovering};
 use crate::test_support::{addr4, addr6, drain_endpoint, exchange_endpoints};
+use std::collections::{BTreeSet, VecDeque};
 use std::vec::Vec;
 
 fn connected_with(ipv6: bool, timestamps: bool, peer_receive: usize, adjust: impl Fn(&mut ConnectionConfig)) -> (Endpoint, Endpoint, ConnectionId, ConnectionId) {
@@ -31,8 +32,8 @@ fn sml(e: &Endpoint, id: ConnectionId) -> crate::seq::Seq { snd_sml(&e.retained_
 fn group_payload(e: &Endpoint, grp: crate::TransmitGroup) -> Vec<u8> {
     e.with_transmit_group_parts(grp, |parts| parts.iter().flat_map(|p| p.bytes().iter().copied()).collect()).unwrap()
 }
-fn cut(e: &Endpoint, grp: crate::TransmitGroup) -> Vec<Vec<u8>> {
-    let (view, pay) = (e.transmit_group(grp).unwrap(), group_payload(e, grp));
+fn cut(e: &Endpoint, grp: crate::TransmitGroup) -> Vec<Vec<u8>> { cut_view(e.transmit_group(grp).unwrap(), &group_payload(e, grp)) }
+fn cut_view(view: crate::TransmitGroupView<'_>, pay: &[u8]) -> Vec<Vec<u8>> {
     assert_eq!(pay.len(), view.payload_len);
     let sz = view.segment_payload_len;
     (0..view.segment_count).map(|n| {
@@ -44,6 +45,18 @@ fn cut(e: &Endpoint, grp: crate::TransmitGroup) -> Vec<Vec<u8>> {
         out[..len].to_vec()
     }).collect()
 }
+/// Offers a fresh group of at most `max_segments` and returns its segments, if one went out.
+fn offer(e: &mut Endpoint, id: ConnectionId, now: Instant, max_segments: usize) -> Option<Vec<Vec<u8>>> {
+    let (mut frame, mut wire) = ([0; 64], None);
+    e.offer_fresh_transmit_group(now, id, crate::TransmitGroupLimits { max_segments, ..limits() }, &mut frame, 0, false, |g| {
+        let pay: Vec<u8> = g.with_tx_parts(|parts| parts.iter().flat_map(|p| p.bytes().iter().copied()).collect());
+        wire = Some(cut_view(g.view(), &pay));
+        Some(crate::PhysicalReceipt { ip_packet_len: (20 + g.header_len() + g.segment_payload_len()) as u32, dont_fragment: true })
+    }).unwrap();
+    wire
+}
+fn ring(e: &Endpoint, id: ConnectionId) -> (usize, usize) { entry_ring(&e.retained_slot(id).unwrap().connection) }
+fn has_psh(seg: &[u8]) -> bool { wire::parse(ip4(), seg).unwrap().header.flags & wire::PSH != 0 }
 fn sent(e: &mut Endpoint, now: Instant) -> Vec<(crate::IpMetadata, Vec<u8>)> { drain_endpoint(e, now).into_iter().map(|(t, b)| (t.ip, b)).collect() }
 fn deliver(peer: &mut Endpoint, ip: crate::IpMetadata, wire: &[Vec<u8>], now: Instant) -> Vec<(crate::IpMetadata, Vec<u8>)> {
     let mut acks = Vec::new();
@@ -340,4 +353,105 @@ fn group_loss_recovery_rto_plpmtud_and_tx_timestamps() {
             match ev.stage { TxTimestampStage::Scheduled => assert_eq!(value, 2), TxTimestampStage::Transmit => assert_eq!(value, 1_002), TxTimestampStage::Acknowledged => assert!(value >= 4) }
         }
     }
+}
+
+/// A group without PSH ends at no push boundary, so it leaves the send queue as it was written.
+#[test]
+fn group_without_psh_leaves_the_send_queue_entries_alone() {
+    let (mut a, _, id, _) = connected_with(false, true, 65_535, |c| (c.pmtud, c.send_capacity) = (None, 65_536));
+    a.write(id, &[1; 30_000]).unwrap();
+    assert_eq!(ring(&a, id).0, 1);
+    let mut groups = 0;
+    while let Some(wire) = offer(&mut a, id, 2, 2).filter(|w| !has_psh(w.last().unwrap())) {
+        groups += 1;
+        assert_eq!((wire.len(), ring(&a, id).0), (2, 1), "group {groups} split the entry it was sent from");
+    }
+    assert_eq!(groups, 4);
+}
+
+/// Each group that fills the window carries PSH and splits a queue entry to mark its end. When the
+/// ring of entries is full and buffer memory has nothing left, the group goes out all the same, the
+/// ring stays as it is, and the peer gets every byte.
+#[test]
+fn group_with_psh_and_a_full_entry_ring_stays_within_buffer_memory() {
+    let (mut a, mut peer, id, server) = connected_with(false, true, 65_535, |c| (c.pmtud, c.send_capacity) = (None, 65_536));
+    let data: Vec<u8> = (0..60_500).map(|i| (i * 7 + i / 256) as u8).collect();
+    let (bulk, rest) = data.split_at(60_000);
+    a.write(id, bulk).unwrap();
+    for part in rest.chunks(100) { a.write(id, part).unwrap(); }
+    let high = a.buffer_bytes();
+    let memory = crate::BufferMemory { low: 0, pressure: high - 1, high };
+    a.share_buffer_memory(&crate::SharedBufferMemory::new(1, Some(memory), 1).unwrap(), 0).unwrap();
+    let (mut now, mut flight, mut got, mut full, mut buf) = (2, VecDeque::new(), Vec::new(), 0, std::vec![0; data.len()]);
+    loop {
+        loop {
+            let (used, room) = ring(&a, id);
+            let Some(wire) = offer(&mut a, id, now, 2) else { break };
+            full += usize::from(used == room && has_psh(wire.last().unwrap()));
+            assert!(a.buffer_bytes() <= high, "{} bytes charged of {high}, entry ring {room} -> {}", a.buffer_bytes(), ring(&a, id).1);
+            flight.push_back(wire);
+        }
+        let Some(wire) = flight.pop_front() else { break };
+        now += 100;
+        for (ip, ack) in deliver(&mut peer, ip4(), &wire, now) { a.input(now, ip, &ack).unwrap(); }
+        if let Ok(n) = peer.read(server, &mut buf) { got.extend_from_slice(&buf[..n]); }
+    }
+    assert!(full != 0, "no group with PSH met a full entry ring");
+    // What is left is too short for a group.
+    for _ in 0..4 {
+        now += 50_000;
+        exchange_endpoints(&mut a, &mut peer, now);
+        if let Ok(n) = peer.read(server, &mut buf) { got.extend_from_slice(&buf[..n]); }
+    }
+    assert!(got == data, "{} of {} bytes arrived", got.len(), data.len());
+}
+
+/// Three groups fill the window, each opened by a window update, and the third finds the entry ring
+/// full. A last group ends the queue. All of it is lost. The retransmissions carry PSH where the
+/// first transmission did, except where the ring had no room for the mark, and always at the end of
+/// the queue, which takes no split.
+#[test]
+fn retransmission_keeps_psh_at_the_end_of_the_queue_with_a_full_entry_ring() {
+    let (mut a, mut peer, id, server) = connected_with(false, false, 65_535, |c| (c.pmtud, c.send_capacity) = (None, 65_536));
+    let mut head = Vec::new();
+    for _ in 0..3 { a.write(id, &[1; 10]).unwrap(); head.extend(sent(&mut a, 2)); }
+    a.write(id, &[2; 9_800]).unwrap();
+    for n in [3, 4] { assert_eq!(a.write_shared(id, crate::Payload::from_vec(std::vec![n; 50]), false, false, None), Ok(50)); }
+    let first = wire::parse(ip4(), &head[0].1).unwrap().header;
+    let base = first.sequence.wrapping_add(30);
+    let ends = |wire: &[Vec<u8>]| -> Vec<u32> {
+        wire.iter().filter(|s| has_psh(s)).map(|s| { let p = wire::parse(ip4(), s).unwrap(); p.header.sequence.wrapping_sub(base) + p.payload.len() as u32 }).collect()
+    };
+    let (mut original, mut met_full) = (Vec::new(), Vec::new());
+    for edge in [2_000, 4_000, 6_000, 60_000] {
+        let update = wire::Header {
+            source_port: first.destination_port, destination_port: first.source_port, sequence: first.acknowledgment, acknowledgment: first.sequence,
+            flags: wire::ACK, ae: false, window: 30 + edge, urgent_pointer: 0,
+        };
+        let (ip, mut out) = (crate::IpMetadata { source: ip4().destination, destination: ip4().source }, [0; 64]);
+        let len = wire::encode(ip, update, &[], &[], &mut out).unwrap();
+        a.input(2, ip, &out[..len]).unwrap();
+        loop {
+            let (used, room) = ring(&a, id);
+            let Some(wire) = offer(&mut a, id, 2, 2) else { break };
+            if used == room { met_full.extend(ends(&wire)); }
+            original.extend(ends(&wire));
+        }
+    }
+    assert_eq!((original.as_slice(), met_full.as_slice()), (&[2_000, 4_000, 6_000, 9_900][..], &[6_000, 9_900][..]));
+
+    let (mut now, mut again) = (3, BTreeSet::new());
+    let head: Vec<_> = head.into_iter().map(|(_, seg)| seg).collect();
+    for (ip, ack) in deliver(&mut peer, ip4(), &head, now) { a.input(now, ip, &ack).unwrap(); }
+    while a.send_progress(id).unwrap().acknowledged != 9_930 {
+        for (ip, seg) in sent(&mut a, now) {
+            again.extend(ends(core::slice::from_ref(&seg)));
+            for (ip, ack) in deliver(&mut peer, ip, &[seg], now) { a.input(now, ip, &ack).unwrap(); }
+        }
+        now = [&a, &peer].into_iter().filter_map(|e| e.next_deadline()).min().unwrap_or(now).max(now + 1);
+        a.on_timeout(now, 16).unwrap(); peer.on_timeout(now, 16).unwrap();
+        for (ip, ack) in sent(&mut peer, now) { a.input(now, ip, &ack).unwrap(); }
+    }
+    assert_eq!(again.into_iter().collect::<Vec<_>>(), [2_000, 4_000, 9_900], "ends of the retransmitted segments with PSH");
+    assert_eq!(peer.read(server, &mut [0; 10_000]), Ok(9_930));
 }
