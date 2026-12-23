@@ -1456,7 +1456,8 @@ impl<P: PacketIo> Network<P> {
         begin_member(&mut self.host, &mut self.member_probe);
         self.maintain_connections()?;
         debug_assert!(self.inlet.is_none() || !self.endpoint.has_listener_cookie_updates());
-        if FAST_PATH {
+        if FAST_PATH && self.has_due_fast_path_delacks(now) {
+            core::hint::cold_path();
             let rem_tx = budget.transmit.saturating_sub(*fast_tx_subs);
             let (segs, subs) = self.drive_due_fast_path_delacks(now, rem_tx)?;
             report.transmitted += segs;

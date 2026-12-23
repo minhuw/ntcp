@@ -2000,14 +2000,16 @@ impl FastPathState {
         conn_slot: usize,
         generation: u64,
     ) -> (u32, u16) {
-        let (mut truesize, mut segs) = if self.pending_fast_rx[conn_slot].long_read {
-            endpoint.fast_path_unread_frames(self.native_to_core[conn_slot].core_slot)
-        } else {
-            (0, 0)
-        };
-        if self.pending_fast_rx_count != 0 && self.conn_has_pending_rx(conn_slot) {
-            truesize = truesize.saturating_add(self.conn_pending_rx_truesize(conn_slot));
-            segs = segs.saturating_add(self.conn_pending_rx_segs(conn_slot).min(usize::from(u16::MAX)) as u16);
+        let mut truesize = 0u32;
+        let mut segs = 0u16;
+        if self.pending_fast_rx_count != 0 {
+            if self.pending_fast_rx[conn_slot].long_read {
+                (truesize, segs) = endpoint.fast_path_unread_frames(self.native_to_core[conn_slot].core_slot);
+            }
+            if self.conn_has_pending_rx(conn_slot) {
+                truesize = truesize.saturating_add(self.conn_pending_rx_truesize(conn_slot));
+                segs = segs.saturating_add(self.conn_pending_rx_segs(conn_slot).min(usize::from(u16::MAX)) as u16);
+            }
         }
         if self.active_fast_rx_live != 0 {
             let slot = self.fast_rx_slots[conn_slot];
@@ -2557,10 +2559,10 @@ impl<P: PacketIo> Network<P> {
         if r.active_fast_rx_live == 0 && r.pending_fast_rx_count == 0 {
             return false;
         }
-        r.conn_has_pending_rx(conn_slot)
-            || (r.fast_rx_slots[conn_slot].is_active()
-                && r.fast_rx_slots[conn_slot].generation == self.connections[conn_slot].generation)
-            || self.stack_unread(conn_slot) != 0
+        (r.fast_rx_slots[conn_slot].is_active()
+            && r.fast_rx_slots[conn_slot].generation == self.connections[conn_slot].generation)
+            || (r.pending_fast_rx_count != 0
+                && (r.conn_has_pending_rx(conn_slot) || self.stack_unread(conn_slot) != 0))
     }
 
     /// Octets the stack holds unread of `conn_slot` while it is on the fast path or parked.
@@ -4753,40 +4755,25 @@ impl<P: PacketIo> Network<P> {
         Ok((0, false))
     }
 
-    /// Inline 1-byte guard for `Network::drive_inner`: retries memory-blocked
-    /// handoffs and sends due delayed ACKs within `max_tx`. Returns `(segments, submissions)`.
+    /// Inline 1-byte guard for `Network::drive_inner`: whether `drive_due_fast_path_delacks` has
+    /// anything to do.
     #[inline(always)]
-    pub(crate) fn drive_due_fast_path_delacks(
-        &mut self,
-        now: Instant,
-        max_tx: usize,
-    ) -> Result<(usize, usize)> {
-        if !self.fast_path_active_flag {
-            return Ok((0, 0));
-        }
-        self.drive_due_fast_path_delacks_active(now, max_tx)
+    pub(crate) fn has_due_fast_path_delacks(&self, now: Instant) -> bool {
+        self.fast_path_active_flag && self.has_due_fast_path_delacks_active(now)
     }
 
     #[inline(never)]
-    fn drive_due_fast_path_delacks_active(
-        &mut self,
-        now: Instant,
-        max_tx: usize,
-    ) -> Result<(usize, usize)> {
-        let needs_work = self
-            .fast_path
+    fn has_due_fast_path_delacks_active(&self, now: Instant) -> bool {
+        self.fast_path
             .as_ref()
-            .is_some_and(|r| !r.handoff.is_empty() || r.delack_ring.has_due(now));
-        if !needs_work {
-            return Ok((0, 0));
-        }
-        core::hint::cold_path();
-        self.drive_due_fast_path_delacks_cold(now, max_tx)
+            .is_some_and(|r| !r.handoff.is_empty() || r.delack_ring.has_due(now))
     }
 
+    /// Retries memory-blocked handoffs and sends due delayed ACKs within `max_tx`. Returns
+    /// `(segments, submissions)`.
     #[cold]
     #[inline(never)]
-    fn drive_due_fast_path_delacks_cold(
+    pub(crate) fn drive_due_fast_path_delacks(
         &mut self,
         now: Instant,
         max_tx: usize,
