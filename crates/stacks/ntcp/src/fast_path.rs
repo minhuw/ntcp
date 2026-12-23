@@ -2491,6 +2491,18 @@ impl Endpoint {
         us.min(u64::from(u32::MAX)) as u32
     }
 
+    /// Whether a read of `slot` may have to do more than take the adapter's data: the stack holds
+    /// unread data, the connection is off the fast path, or its peer has so little window left that
+    /// [`Self::fast_path_window_update_due`] may say yes.
+    #[inline]
+    pub fn fast_path_long_read_needed(&self, slot: u32) -> bool {
+        let idx = slot as usize;
+        let Some(hot) = self.hot_fast_path.get(idx).filter(|h| h.fast_ok()) else { return true };
+        let old = self.fast_path_remaining_window(idx, hot);
+        self.slots[idx].as_ref().is_none_or(|s| s.connection.fast_path_read_window_low(old))
+            || self.fast_path_unread(slot) != 0
+    }
+
     /// Whether reads have opened the window of a fast connection enough for an ACK that only says so,
     /// with `unread_rx_*` still unread. No timer does it later: the peer would wait to probe.
     #[cold]

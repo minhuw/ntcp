@@ -5031,9 +5031,31 @@ impl<P: PacketIo> Network<P> {
         Ok(frame)
     }
 
+    /// The read of a connection marked for the long way. Nothing there would do anything if the
+    /// stack says so; then it is the ordinary read, and what is still unread keeps the mark.
     #[cold]
     #[inline(never)]
-    fn try_read_fast_rx_long(
+    fn try_read_fast_rx_marked(
+        &mut self,
+        conn_slot: usize,
+        generation: u64,
+        out: &mut [u8],
+    ) -> Option<usize> {
+        let fast_path = self.fast_path.as_deref_mut().unwrap();
+        if self.endpoint.fast_path_long_read_needed(fast_path.native_to_core[conn_slot].core_slot) {
+            return self.try_read_fast_rx_long(conn_slot, generation, out);
+        }
+        fast_path.clear_long_read(conn_slot);
+        let read = self.try_read_fast_rx_slot(conn_slot, generation, out);
+        if self.has_pending_fast_rx_slot(conn_slot) {
+            self.fast_path.as_deref_mut().unwrap().mark_long_read(conn_slot);
+        }
+        read
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn try_read_fast_rx_long(
         &mut self,
         conn_slot: usize,
         generation: u64,
@@ -5785,7 +5807,7 @@ impl<P: PacketIo> Network<P> {
         if fast_path.pending_fast_rx_count != 0 {
             if fast_path.pending_fast_rx[conn_slot].long_read {
                 core::hint::cold_path();
-                return self.try_read_fast_rx_long(conn_slot, generation, out);
+                return self.try_read_fast_rx_marked(conn_slot, generation, out);
             }
             let small = fast_path.small_rx[conn_slot];
             if small.is_active() {

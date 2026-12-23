@@ -9909,10 +9909,16 @@ impl Connection {
         false
     }
 
+    /// Whether a read can call for a window update at all while `old` octets are still offered.
+    #[inline]
+    pub(crate) fn fast_path_read_window_low(&self, old: u32) -> bool {
+        old <= self.read_window_cutoff
+    }
+
     /// [`Self::read_window_update`] for a fast connection, whose next ACK would add `credit` to the
     /// `old` octets it still offers.
     pub(crate) fn fast_path_window_credit_due(&self, old: u32, credit: u32) -> bool {
-        old <= self.read_window_cutoff && credit >= self.read_window_threshold(old)
+        self.fast_path_read_window_low(old) && credit >= self.read_window_threshold(old)
     }
 
     #[cfg(test)]

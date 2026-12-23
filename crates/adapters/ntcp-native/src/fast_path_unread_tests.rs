@@ -1195,3 +1195,88 @@ fn calls_on_a_connection_parked_with_unread_data() {
         }
     }
 }
+
+/// A marked read that goes the ordinary way leaves out nothing the long one does. Two equal pairs
+/// take the same random steps, one of them reading the long way whenever a connection is marked.
+/// After each step they agree on the octets, the mark, the ACKs and window updates queued and sent,
+/// and the next deadline.
+#[test]
+fn a_marked_read_does_the_same_the_ordinary_way_and_the_long_way() {
+    let (mut ordinary, mut empty, mut updates) = (0, 0, 0);
+    for seed in 0..48_usize {
+        let build = || {
+            let mut h = FastPathHarness::graduated(
+                |_| {},
+                |cfg| {
+                    cfg.tcp.connection.receive_capacity = [16_384, 65_535, 262_144][seed % 3];
+                    cfg.tcp.connection.receive_capacity_max = 0;
+                },
+                seed % 2 == 1,
+                7_500 + seed as u16,
+            );
+            for _ in 0..20 {
+                h.exchange_transparent_rpc(b"ping", b"pong");
+            }
+            h
+        };
+        let mut pairs = [build(), build()];
+        let (slot, core_slot) = (pairs[0].s.slot(), pairs[0].server_core_slot());
+        let data = make_pattern(8_000, 7, seed);
+        let mut random = seed as u64 + 1;
+        for step in 0..160 {
+            random ^= random << 13;
+            random ^= random >> 7;
+            random ^= random << 17;
+            let (action, n) = (random % 16, (random >> 8) as usize);
+            let seen = [0, 1].map(|long| {
+                let h = &mut pairs[long];
+                let marked = |h: &FastPathHarness| h.server.fast_path.as_ref().unwrap().pending_fast_rx[slot].long_read;
+                let queued = |h: &FastPathHarness| h.server.fast_path.as_ref().unwrap().pending_imm_acks.clone();
+                let mut got = Vec::new();
+                match action {
+                    0..=4 => {
+                        let now = h.tick(50);
+                        let _ = h.client.write_turn(h.c, &data[..1 + n % 1_400], true, || now);
+                        h.server.drive_step(now, BUDGET);
+                    }
+                    5..=10 => {
+                        // Marked without anything unread, as if the mark had outlived the data.
+                        if action == 10 && h.server_fast_ok() && !marked(h) {
+                            let fast_path = h.server.fast_path.as_deref_mut().unwrap();
+                            fast_path.pending_fast_rx[slot].long_read = true;
+                            fast_path.pending_fast_rx_count += 1;
+                        }
+                        got.resize([2, 100, 700, 1_400, 6_000][n % 5], 0);
+                        let (short, before) = (marked(h) && !h.server.endpoint.fast_path_long_read_needed(core_slot), queued(h).len());
+                        let read = if !marked(h) {
+                            h.server.try_read_len(h.s, &mut got).unwrap_or(0)
+                        } else if long == 1 {
+                            h.server.try_read_fast_rx_long(slot, h.s.generation, &mut got).unwrap_or(0)
+                        } else {
+                            h.server.try_read_fast_rx(h.s, &mut got).unwrap_or(0)
+                        };
+                        got.truncate(read);
+                        if long == 0 {
+                            ordinary += usize::from(short && read != 0);
+                            empty += usize::from(short && read == 0);
+                            updates += queued(h).len() - before;
+                        }
+                    }
+                    11..=13 => {
+                        let now = h.tick(10);
+                        let _ = h.server.write_turn(h.s, b"reply", true, || now);
+                    }
+                    14 => h.step([100, 3_000, 45_000][n % 3]),
+                    _ if n % 2 == 0 => drop(h.server.endpoint.fast_path_invalidate_slot(core_slot)),
+                    _ => assert!(h.server.sync_fast_path_conn_to_cold(h.server_core())),
+                }
+                let sent: Vec<_> = h.to_client.borrow().iter().cloned().collect();
+                let cursor = h.server.fast_path.as_ref().unwrap().native_to_core[slot].read_cursor_delta;
+                let count = h.server.fast_path.as_ref().unwrap().pending_fast_rx_count;
+                ((got, marked(h), count, cursor), queued(h), sent, h.server.next_deadline(), (h.server_fast_ok(), unread_in(h)))
+            });
+            assert!(seen[0] == seen[1], "seed {seed}, step {step}, action {action}:\n{:?}\n{:?}", seen[0], seen[1]);
+        }
+    }
+    assert!(ordinary > 500 && empty > 20 && updates > 20, "{ordinary} {empty} {updates}");
+}
