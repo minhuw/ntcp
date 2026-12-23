@@ -12,7 +12,8 @@
 //! logs a change before it rings for it, so a look misses no news without a later ring.
 //!
 //! The bell is edge-triggered, so that a ring wakes one of several threads, as an event of a
-//! socket does. A thread that leaves events for others makes a new edge.
+//! socket does. A thread that leaves events for others makes a new edge. If the epoll is itself
+//! in another one, which may hold it edge-triggered, every ring makes one, as news on Linux does.
 use crate::*;
 use std::sync::atomic::AtomicBool;
 
@@ -24,6 +25,8 @@ pub(crate) struct Bell {
 struct State {
     /// The eventfd is readable.
     up: bool,
+    /// Another epoll contains ours.
+    nested: bool,
     rings: u64,
 }
 
@@ -48,8 +51,9 @@ impl Bell {
     pub(crate) fn ring(&self) {
         let mut state = self.state();
         state.rings += 1;
-        if !std::mem::replace(&mut state.up, true) { runtime::signal(self.fd); }
+        if !std::mem::replace(&mut state.up, true) || state.nested { runtime::signal(self.fd); }
     }
+    pub(crate) fn nest(&self) { self.state().nested = true; }
     /// Ends a look that began at `rings`. `waiting`: it leaves events. `heard`: the kernel has
     /// given the bell's event to this thread, so the others need a new one.
     pub(crate) fn leave(&self, waiting: bool, heard: bool, rings: u64) {

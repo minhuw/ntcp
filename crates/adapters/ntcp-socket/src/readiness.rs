@@ -147,6 +147,7 @@ impl Registry {
             }
         }
         let outer: Vec<_> = self.nested.range((key, 0)..=(key, u64::MAX)).map(|&(_, outer)| outer).collect();
+        if !outer.is_empty() { self.bell(key)?.nest(); }
         for outer in outer {
             let fd = *self.epolls[&outer].names.first().expect("a known epoll has a name");
             self.track(outer, fd)?;
@@ -274,7 +275,10 @@ fn nest(outer_fd: i32, op: i32, inner_fd: i32) -> Result<()> {
     match op {
         EPOLL_CTL_ADD => {
             map.nested.insert((inner, outer));
-            if map.epolls[&inner].tracked.is_some() { map.track(outer, outer_fd)?; }
+            if let Some(tracked) = &map.epolls[&inner].tracked {
+                tracked.bell.nest();
+                map.track(outer, outer_fd)?;
+            }
         }
         EPOLL_CTL_DEL => { map.nested.remove(&(inner, outer)); }
         _ => (),
