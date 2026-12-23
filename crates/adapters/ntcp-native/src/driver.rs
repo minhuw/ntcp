@@ -1841,10 +1841,13 @@ impl<P: PacketIo> Network<P> {
                     }
                 }
             }
+            // A connection that has left the fast path may still have unread
+            // data here, which must reach the stack before any newer input.
+            // `try_deliver_plain_eth_tcp` sees to that, this branch doesn't.
             if ETHERNET
+                && !FAST_PATH
                 && let Some(local_mac) = borrowed_mac
                 && !self.endpoint.has_output_reservations()
-                && !(FAST_PATH && self.has_active_fast_path_flows())
             {
                 let borrowed = self
                     .io
@@ -3874,13 +3877,6 @@ impl<P: PacketIo> Network<P> {
         let Some(envelope) = handoff.reassembled else {
             return self.input(bytes, packet, handoff.fragment, held);
         };
-        if self.fast_path_burst_active() {
-            core::hint::cold_path();
-            if self.fast_path_sync_or_drop_cold_ip(bytes) {
-                let _ = held.take();
-                return Ok(());
-            }
-        }
         let metadata = self.receive_metadata(packet);
         let datagram = envelope
             .datagram(bytes)
@@ -4576,6 +4572,15 @@ impl<P: PacketIo> Network<P> {
         metadata: ntcp::RxPacketMetadata,
         held: &mut Option<RxFrame>,
     ) -> core::result::Result<ntcp::InputDisposition, ntcp_host::Error> {
+        // `input` can't do this for a reassembled datagram: the fragment that
+        // completed it need not carry the ports.
+        if self.fast_path_burst_active() {
+            core::hint::cold_path();
+            if self.fast_path_sync_or_drop_cold_ip(processed.bytes()) {
+                let _ = held.take();
+                return Ok(ntcp::InputDisposition::Dropped);
+            }
+        }
         self.host.input_datagram_frame(
             &mut self.endpoint,
             self.now,
