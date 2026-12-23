@@ -2445,6 +2445,20 @@ impl Endpoint {
         us.min(u64::from(u32::MAX)) as u32
     }
 
+    /// Whether reads have opened the window of a fast connection enough for an ACK that only says so,
+    /// with `unread_rx_*` still unread. No timer does it later: the peer would wait to probe.
+    #[cold]
+    #[inline(never)]
+    pub fn fast_path_window_update_due(&self, slot: u32, unread_rx_truesize: u32, unread_rx_segs: u16) -> bool {
+        let idx = slot as usize;
+        let Some(hot) = self.hot_fast_path.get(idx).filter(|h| h.fast_ok()) else { return false };
+        let local_shift = (hot.hot_flags >> FAST_PATH_LOCAL_SCALE_SHIFT) & 0xF;
+        let old = (u32::from(hot.rcv_wnd_wire) << local_shift).saturating_sub(self.fast_path_deficit(idx, hot));
+        let (field, _) = self.fast_path_adv_window(idx, hot, unread_rx_truesize, unread_rx_segs);
+        let credit = (u32::from(field) << local_shift).saturating_sub(old);
+        self.slots.get(idx).and_then(Option::as_ref).is_some_and(|s| s.connection.fast_path_window_credit_due(old, credit))
+    }
+
     #[inline]
     pub fn fast_path_promote_timeout(&mut self, slot: u32, now: Instant) -> bool {
         let idx = slot as usize;

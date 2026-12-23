@@ -57,6 +57,15 @@ pub const FAST_PATH_TX_AUTO_FLUSH_THRESHOLD: usize = 8;
 /// Maximum lingering in-flight RPC connections promoted per burst timeout check.
 const MAX_TIMEOUT_PROMOTIONS_PER_BURST: usize = 32;
 
+/// Queues a pure ACK for `core_slot`, once. It is sent with the next transmit budget.
+#[cold]
+#[inline(never)]
+fn queue_fast_ack(acks: &mut VecDeque<u32>, core_slot: u32) {
+    if !acks.contains(&core_slot) {
+        acks.push_back(core_slot);
+    }
+}
+
 /// Copybreak threshold for held fast-RX payloads promoted out of a borrowed RX
 /// burst (matches Linux's 256 B `RX_COPYBREAK`): copying small payloads into
 /// an L2-resident LIFO pool lets `PacketIo::release_rx_burst` bulk-free all
@@ -1959,9 +1968,29 @@ impl FastPathState {
             .saturating_add(self.pending_fast_rx[conn_slot].truesize)
     }
 
+    /// Sends the next read of `conn_slot` the long way: its window was offered with data unread, so
+    /// reading may call for an update. The connection counts in `pending_fast_rx_count`, whose test
+    /// the ordinary read does anyway.
+    fn mark_long_read(&mut self, conn_slot: usize) {
+        let queue = &mut self.pending_fast_rx[conn_slot];
+        if !queue.long_read {
+            queue.long_read = true;
+            self.pending_fast_rx_count += 1;
+        }
+    }
+
+    fn clear_long_read(&mut self, conn_slot: usize) {
+        let queue = &mut self.pending_fast_rx[conn_slot];
+        if queue.long_read {
+            queue.long_read = false;
+            self.pending_fast_rx_count -= 1;
+        }
+    }
+
+    /// What `conn_slot` holds unread, for the window of the segment about to leave.
     #[cold]
     #[inline(never)]
-    pub(crate) fn unread_rx_accounting_slow(&self, conn_slot: usize, generation: u64) -> (u32, u16) {
+    pub(crate) fn unread_rx_accounting_slow(&mut self, conn_slot: usize, generation: u64) -> (u32, u16) {
         let mut truesize = 0u32;
         let mut segs = 0u16;
         if self.pending_fast_rx_count != 0 && self.conn_has_pending_rx(conn_slot) {
@@ -1980,6 +2009,9 @@ impl FastPathState {
                 segs = segs.saturating_add(1);
             }
         }
+        if segs != 0 {
+            self.mark_long_read(conn_slot);
+        }
         (truesize, segs)
     }
 
@@ -1996,6 +2028,7 @@ impl FastPathState {
             self.small_rx_pool.push(pslot);
         }
         let _ = self.pending_fast_rx[conn_slot].clear();
+        self.clear_long_read(conn_slot);
         if was_active {
             self.pending_fast_rx_count -= 1;
         }
@@ -2545,8 +2578,8 @@ impl<P: PacketIo> Network<P> {
     /// on multi-connection bursts like `closed-c128`, where other connections in
     /// the same burst still keep `active_fast_rx_live != 0`).
     #[inline(always)]
-    fn fast_path_unread_rx_accounting(&self, conn_slot: usize, generation: u64) -> (u32, u16) {
-        let fast_path = self.fast_path.as_ref().unwrap();
+    fn fast_path_unread_rx_accounting(&mut self, conn_slot: usize, generation: u64) -> (u32, u16) {
+        let fast_path = self.fast_path.as_deref_mut().unwrap();
         if fast_path.pending_fast_rx_count == 0
             && (fast_path.active_fast_rx_live == 0 || !fast_path.fast_rx_slots[conn_slot].is_active())
         {
@@ -3479,6 +3512,9 @@ impl<P: PacketIo> Network<P> {
                     && !fast_path.conn_has_pending_rx(conn_slot)
                 {
                     fast_path.pending_fast_rx_count -= 1;
+                }
+                if let Some(conn_slot) = conn_slot_opt {
+                    fast_path.clear_long_read(conn_slot);
                 }
                 if pto_promoted {
                     fast_path.stats.pto_promotions += 1;
@@ -4894,6 +4930,10 @@ impl<P: PacketIo> Network<P> {
             return Ok(None);
         }
         if fast_path.pending_fast_rx_count != 0 {
+            if fast_path.pending_fast_rx[conn_slot].long_read {
+                core::hint::cold_path();
+                return self.take_fast_path_rx_frame_long(conn_slot, generation);
+            }
             let small = fast_path.small_rx[conn_slot];
             if small.is_active() {
                 let frame = RxFrame::copy_from_slice(
@@ -4932,6 +4972,46 @@ impl<P: PacketIo> Network<P> {
         }
         self.clear_empty_reader_slot(conn_slot);
         Ok(Some(frame))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn take_fast_path_rx_frame_long(
+        &mut self,
+        conn_slot: usize,
+        generation: u64,
+    ) -> Result<Option<RxFrame>> {
+        self.fast_path.as_deref_mut().unwrap().clear_long_read(conn_slot);
+        let frame = self.take_fast_path_rx_frame(conn_slot, generation)?;
+        self.finish_long_read(conn_slot, generation);
+        Ok(frame)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn try_read_fast_rx_long(
+        &mut self,
+        conn_slot: usize,
+        generation: u64,
+        out: &mut [u8],
+    ) -> Option<usize> {
+        self.fast_path.as_deref_mut().unwrap().clear_long_read(conn_slot);
+        let copied = self.try_read_fast_rx_slot(conn_slot, generation, out);
+        self.finish_long_read(conn_slot, generation);
+        copied
+    }
+
+    /// Queues the window update this read calls for. What is still unread marks the connection again.
+    fn finish_long_read(&mut self, conn_slot: usize, generation: u64) {
+        let core_slot = self.fast_path.as_ref().unwrap().native_to_core[conn_slot].core_slot;
+        if self.fast_path_window_update_due(conn_slot, core_slot, generation) {
+            queue_fast_ack(&mut self.fast_path.as_deref_mut().unwrap().pending_imm_acks, core_slot);
+        }
+    }
+
+    fn fast_path_window_update_due(&mut self, conn_slot: usize, core_slot: u32, generation: u64) -> bool {
+        let (truesize, segs) = self.fast_path_unread_rx_accounting(conn_slot, generation);
+        self.endpoint.fast_path_window_update_due(core_slot, truesize, segs)
     }
 
     #[cold]
@@ -5600,6 +5680,10 @@ impl<P: PacketIo> Network<P> {
         }
 
         if fast_path.pending_fast_rx_count != 0 {
+            if fast_path.pending_fast_rx[conn_slot].long_read {
+                core::hint::cold_path();
+                return self.try_read_fast_rx_long(conn_slot, generation, out);
+            }
             let small = fast_path.small_rx[conn_slot];
             if small.is_active() {
                 let avail = small.len();
@@ -7126,10 +7210,7 @@ impl<P: PacketIo> Network<P> {
                 continue;
             }
             if emitted >= max_tx {
-                let fast_path = self.fast_path.as_deref_mut().unwrap();
-                if !fast_path.pending_imm_acks.contains(&core_slot) {
-                    fast_path.pending_imm_acks.push_back(core_slot);
-                }
+                queue_fast_ack(&mut self.fast_path.as_deref_mut().unwrap().pending_imm_acks, core_slot);
                 continue;
             }
             if self.emit_one_fast_pure_ack(
@@ -7147,8 +7228,8 @@ impl<P: PacketIo> Network<P> {
     }
 
     /// Drain up to `max_tx` deferred fast-path immediate pure ACKs from
-    /// `pending_imm_acks`. Entries already piggybacked by a reply or no longer
-    /// `FAST_PATH_OK` are dropped without consuming budget.
+    /// `pending_imm_acks`. Entries whose ACK and window a reply has carried since, or no longer
+    /// `FAST_PATH_OK`, are dropped without consuming budget.
     #[cold]
     #[inline(never)]
     fn drain_pending_imm_acks_budgeted(&mut self, max_tx: usize) -> Result<usize> {
@@ -7172,10 +7253,12 @@ impl<P: PacketIo> Network<P> {
             if !cmeta.active {
                 continue;
             }
-            let Some(hot) = self.endpoint.fast_path_slot_hot(core_slot) else {
+            let Some(hot) = self.endpoint.fast_path_slot_hot_if_ok(core_slot) else {
                 continue;
             };
-            if !hot.fast_ok() || (hot.hot_flags & FAST_PATH_FLAG_ACK_PENDING) == 0 {
+            if (hot.hot_flags & FAST_PATH_FLAG_ACK_PENDING) == 0
+                && !self.fast_path_window_update_due(cmeta.conn_slot as usize, core_slot, cmeta.generation)
+            {
                 continue;
             }
             if self.emit_one_fast_pure_ack(
@@ -11974,7 +12057,7 @@ mod tests {
                 |cfg| cfg.tcp.connection.adaptive_ack = true,
                 |cfg| {
                     cfg.tcp.connection.adaptive_ack = true;
-                    cfg.tcp.connection.receive_capacity = 16_384;
+                    cfg.tcp.connection.receive_capacity = 65_536;
                     cfg.tcp.connection.receive_capacity_max = 262_144;
                 },
             );
@@ -12004,7 +12087,8 @@ mod tests {
             assert!(st.fast_immediate_acks > imm0 && h.server_fast_ok());
 
             let cap0 = h.server.transport_info(h.s).unwrap().receive_capacity;
-            let burst = vec![0x55u8; 16_384];
+            let exits0 = st.total_exits();
+            let burst = vec![0x55u8; 65_536];
             let mut got = 0usize;
             for _ in 0..16 {
                 let mut off = 0;
@@ -12027,7 +12111,9 @@ mod tests {
                 h.step(2_000);
                 got += h.read_server_str().len();
             }
+            // The window grows while the connection stays fast.
             assert!(got == 16 * burst.len() && h.server.transport_info(h.s).unwrap().receive_capacity > cap0);
+            assert!(h.server_fast_ok() && h.server.fast_path_stats().total_exits() == exits0);
         }
     }
 

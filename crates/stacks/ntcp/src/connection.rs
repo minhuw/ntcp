@@ -9909,6 +9909,12 @@ impl Connection {
         false
     }
 
+    /// [`Self::read_window_update`] for a fast connection, whose next ACK would add `credit` to the
+    /// `old` octets it still offers.
+    pub(crate) fn fast_path_window_credit_due(&self, old: u32, credit: u32) -> bool {
+        old <= self.read_window_cutoff && credit >= self.read_window_threshold(old)
+    }
+
     #[cfg(test)]
     pub(crate) fn receive_rtt_us(&self) -> u32 {
         self.rcv_rtt_us8 >> 3

@@ -328,6 +328,9 @@ pub(crate) struct PendingFastRx {
     pub(crate) frames: VecDeque<RxFrame>,
     pub(crate) bytes: usize,
     pub(crate) truesize: u32,
+    /// The connection's next read goes the long way, for what only a few reads have to look at (see
+    /// `FastPathState::mark_long_read`).
+    pub(crate) long_read: bool,
 }
 
 impl PendingFastRx {
