@@ -3,6 +3,9 @@ use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
 const EVENTS: usize = 4096;
+/// The size of the kernel's signal set. A plain `8` would be a 32-bit argument of `syscall`,
+/// and the kernel reads all 64 bits.
+const SIGSET: usize = 8;
 const CHUNK: usize = 512;
 
 #[derive(Clone, Copy)]
@@ -194,12 +197,64 @@ fn release_exclusive(map: &mut Registry, id: u64) {
     }
 }
 
-fn deadline(timeout: i32) -> Option<Instant> {
-    (timeout >= 0).then(|| Instant::now() + Duration::from_millis(timeout as u64))
+/// The bits of a socket's readiness that a registration waits for. EPOLLRDNORM and
+/// EPOLLWRNORM are other names of EPOLLIN and EPOLLOUT; bits that TCP never has are kept
+/// and never come, as on Linux.
+const ALIASES: [(u32, u32); 2] = [(EPOLLIN as u32, EPOLLRDNORM as u32), (EPOLLOUT as u32, EPOLLWRNORM as u32)];
+fn awaited_bits(events: u32) -> u32 {
+    let always = events | (EPOLLERR | EPOLLHUP) as u32;
+    ALIASES.iter().fold(always, |bits, &(bit, alias)| if events & alias != 0 { bits | bit } else { bits })
+}
+fn reported_bits(events: u32, ready: u32) -> u32 {
+    let named = ALIASES.iter().fold(ready, |bits, &(bit, alias)| if ready & bit != 0 { bits | alias } else { bits });
+    named & (events | (EPOLLERR | EPOLLHUP) as u32)
 }
 
-fn wait_slice_ms(deadline: Option<Instant>, immediate: bool, timeout: i32, max_ms: i32) -> i32 {
-    if immediate || timeout == 0 {
+/// All signals blocked, but for those of faults: blocking them would turn a handled fault
+/// into the end of the process.
+struct HeldSignals(u64);
+impl HeldSignals {
+    fn hold() -> Result<Self> {
+        const FAULTS: [i32; 6] = [SIGSEGV, SIGBUS, SIGFPE, SIGILL, SIGTRAP, SIGSYS];
+        let all = !FAULTS.iter().fold(0u64, |set, sig| set | 1 << (sig - 1));
+        let mut old = 0u64;
+        raw(unsafe { syscall(SYS_rt_sigprocmask, SIG_BLOCK, &all, &mut old, SIGSET) })?;
+        Ok(Self(old))
+    }
+}
+impl Drop for HeldSignals {
+    fn drop(&mut self) {
+        unsafe { syscall(SYS_rt_sigprocmask, SIG_SETMASK, &self.0, ptr::null_mut::<u64>(), SIGSET) };
+    }
+}
+
+/// The signals of one call that waits for readiness. Such a call is several system calls. A
+/// handler that ran between two of them would not end the wait, and it could be one that
+/// the caller's mask keeps out. So signals are held from the first sleep to the end of the
+/// call, and only the kernel's wait, which swaps the mask atomically, lets them in. A
+/// signal before the first sleep counts as one before the call.
+struct WaitSignals {
+    mask: Option<u64>,
+    held: Option<HeldSignals>,
+}
+impl WaitSignals {
+    fn new(mask: *const sigset_t) -> Result<Self> {
+        let mask = if mask.is_null() { None } else { Some(load(mask.cast::<u64>())?) };
+        Ok(Self { mask, held: None })
+    }
+    /// The mask for a system call that does not sleep.
+    fn passing(&self) -> *const u64 {
+        self.mask.as_ref().map_or(ptr::null(), |mask| mask as *const u64)
+    }
+    /// The mask for a system call that sleeps.
+    fn sleeping(&mut self) -> Result<*const u64> {
+        if self.held.is_none() { self.held = Some(HeldSignals::hold()?); }
+        Ok(self.mask.as_ref().or(self.held.as_ref().map(|held| &held.0)).unwrap())
+    }
+}
+
+fn wait_slice_ms(deadline: Option<Instant>, immediate: bool, max_ms: i32) -> i32 {
+    if immediate {
         0
     } else if let Some(d) = deadline {
         d.saturating_duration_since(Instant::now())
@@ -237,6 +292,19 @@ fn load_timespec(t: *const timespec) -> Result<Option<timespec>> {
     if t.is_null() { Ok(None) } else { Ok(Some(load(t)?)) }
 }
 
+fn load_duration(t: *const timespec) -> Result<Option<Duration>> {
+    load_timespec(t)?
+        .map(|t| match (u64::try_from(t.tv_sec), t.tv_nsec) {
+            (Ok(seconds), nanos @ 0..1_000_000_000) => Ok(Duration::new(seconds, nanos as u32)),
+            _ => Err(EINVAL),
+        })
+        .transpose()
+}
+
+fn milliseconds(timeout: i32) -> Option<Duration> {
+    u64::try_from(timeout).ok().map(Duration::from_millis)
+}
+
 fn check_poll_size(n: nfds_t, size: usize) {
     if n > (size / std::mem::size_of::<pollfd>()) as nfds_t {
         unsafe { __chk_fail(); }
@@ -255,7 +323,9 @@ pub unsafe extern "C" fn ntcp_managed_epoll_create1(flags: i32) -> i32 {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ntcp_managed_epoll_ctl(epfd: i32, op: i32, fd: i32, p: *mut epoll_event) -> i32 {
-    const ALLOWED: u32 = (EPOLLIN | EPOLLOUT | EPOLLERR | EPOLLHUP | EPOLLRDHUP | EPOLLONESHOT | EPOLLET | EPOLLEXCLUSIVE) as u32;
+    // Linux allows these with EPOLLEXCLUSIVE; all other bits it takes in any combination.
+    const EXCLUSIVE_BITS: u32 =
+        (EPOLLIN | EPOLLOUT | EPOLLERR | EPOLLHUP | EPOLLWAKEUP | EPOLLET | EPOLLEXCLUSIVE) as u32;
     ffi(|| {
         let Some(id) = owned(fd)? else {
             return if is_epoll(fd)? { Err(EOPNOTSUPP) } else { raw(unsafe { syscall(SYS_epoll_ctl, epfd, op, fd, p) }) };
@@ -269,11 +339,8 @@ pub unsafe extern "C" fn ntcp_managed_epoll_ctl(epfd: i32, op: i32, fd: i32, p: 
         } else {
             epoll_event { events: 0, u64: 0 }
         };
-        if event.events & !ALLOWED != 0 {
-            return Err(EOPNOTSUPP);
-        }
         if event.events & EPOLLEXCLUSIVE as u32 != 0
-            && (op != EPOLL_CTL_ADD || event.events & (EPOLLONESHOT | EPOLLRDHUP) as u32 != 0)
+            && (op != EPOLL_CTL_ADD || event.events & !EXCLUSIVE_BITS != 0)
         {
             return Err(EINVAL);
         }
@@ -379,20 +446,19 @@ fn ready_changes_call(since: u64, probe: Vec<u64>) -> Result<Reply> {
     runtime().and_then(|rt| rt.call(0, Op::ReadyChanges(since, probe)))
 }
 
-unsafe fn epwait(epfd: i32, p: *mut epoll_event, max: i32, timeout: i32, mask: *const sigset_t) -> Result<i64> {
-    if !is_epoll(epfd)? {
-        return raw(unsafe { syscall(SYS_epoll_pwait, epfd, p, max, timeout, mask, 8) });
-    }
+/// Waits on an epoll that holds sockets of ours.
+unsafe fn epwait(epfd: i32, p: *mut epoll_event, max: i32, timeout: Option<Duration>, mask: *const sigset_t) -> Result<i64> {
+    let mut signals = WaitSignals::new(mask)?;
     if max <= 0 { return Err(EINVAL); }
     if p.is_null() { return Err(EFAULT); }
-    if !mask.is_null() { return Err(EOPNOTSUPP); }
     let native_first = {
         let mut map = EPOLLS.lock().map_err(|_| EIO)?;
         let ep = map.epolls.get_mut(&epfd).ok_or(EBADF)?;
         ep.native_first = !ep.native_first;
         ep.native_first
     };
-    let deadline = deadline(timeout);
+    let immediate = timeout == Some(Duration::ZERO);
+    let deadline = timeout.and_then(|d| Instant::now().checked_add(d));
     let cap = (max as usize).min(EVENTS);
     let mut reprobes = 0u8;
     loop {
@@ -406,7 +472,7 @@ unsafe fn epwait(epfd: i32, p: *mut epoll_event, max: i32, timeout: i32, mask: *
             (ep.changes, ids)
         };
         let native_count = if native_first {
-            raw(unsafe { syscall(SYS_epoll_pwait, epfd, p, cap as i32, 0, mask, 8) })? as usize
+            raw(unsafe { syscall(SYS_epoll_pwait, epfd, p, cap as i32, 0, ptr::null::<u64>(), SIGSET) })? as usize
         } else {
             0
         };
@@ -446,14 +512,14 @@ unsafe fn epwait(epfd: i32, p: *mut epoll_event, max: i32, timeout: i32, mask: *
             let Some(&(bits, observed)) = states.get(&r.id) else { unprobed = true; plan.push(Action::Keep); continue; };
             if bits < 0 { plan.push(Action::Drop); continue; }
             let value = bits as u32 | if tokens.buffered(r.id) != 0 { EPOLLIN as u32 } else { 0 };
-            let ready = value & (r.events | EPOLLERR as u32 | EPOLLHUP as u32);
+            let ready = value & awaited_bits(r.events);
             let claim = eligible_bits(r, ready, observed);
             if claim == 0 {
                 plan.push(Action::Drop);
             } else if output.len() == available {
                 plan.push(Action::Keep);
             } else {
-                output.push(epoll_event { events: ready, u64: r.data });
+                output.push(epoll_event { events: reported_bits(r.events, ready), u64: r.data });
                 plan.push(Action::Deliver(observed, claim));
             }
         }
@@ -485,19 +551,23 @@ unsafe fn epwait(epfd: i32, p: *mut epoll_event, max: i32, timeout: i32, mask: *
         drop(map);
         drop(tokens);
         let delivered = native_count + output.len();
-        let wait = wait_slice_ms(deadline, delivered != 0 || unprobed, timeout, 10);
+        let wait = wait_slice_ms(deadline, delivered != 0 || unprobed || immediate, 10);
+        // Events go before signals, so a signal gets in only when there are none.
+        let mask = if delivered != 0 || unprobed { ptr::null() }
+            else if immediate { signals.passing() }
+            else { signals.sleeping()? };
         let native_cap = cap - delivered;
         let n = if native_cap == 0 || native_count != 0 {
             0
         } else {
-            match raw(unsafe { syscall(SYS_epoll_pwait, epfd, p.wrapping_add(delivered), native_cap as i32, wait, mask, 8) }) {
+            match raw(unsafe { syscall(SYS_epoll_pwait, epfd, p.wrapping_add(delivered), native_cap as i32, wait, mask, SIGSET) }) {
                 Ok(n) => n as usize,
                 Err(_) if delivered != 0 => return Ok(delivered as i64),
                 Err(e) => return Err(e),
             }
         };
         if delivered + n != 0 { return Ok((delivered + n) as i64); }
-        if timeout == 0 || deadline.is_some_and(|d| Instant::now() >= d) {
+        if immediate || deadline.is_some_and(|d| Instant::now() >= d) {
             if !unprobed || reprobes >= 2 { return Ok(0); }
             reprobes += 1;
         }
@@ -506,35 +576,29 @@ unsafe fn epwait(epfd: i32, p: *mut epoll_event, max: i32, timeout: i32, mask: *
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ntcp_managed_epoll_wait(epfd: i32, p: *mut epoll_event, max: i32, timeout: i32) -> i32 {
-    ffi(|| unsafe { epwait(epfd, p, max, timeout, ptr::null()) }) as i32
+    unsafe { ntcp_managed_epoll_pwait(epfd, p, max, timeout, ptr::null()) }
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ntcp_managed_epoll_pwait(epfd: i32, p: *mut epoll_event, max: i32, timeout: i32, mask: *const sigset_t) -> i32 {
-    ffi(|| unsafe { epwait(epfd, p, max, timeout, mask) }) as i32
+    ffi(|| if is_epoll(epfd)? {
+        unsafe { epwait(epfd, p, max, milliseconds(timeout), mask) }
+    } else {
+        raw(unsafe { syscall(SYS_epoll_pwait, epfd, p, max, timeout, mask, SIGSET) })
+    }) as i32
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ntcp_managed_poll(p: *mut pollfd, n: nfds_t, timeout: i32) -> i32 {
-    ffi(|| unsafe { poll_impl(p, n, timeout, ptr::null()) }) as i32
+    ffi(|| {
+        if !SOCKET_FDS.any() || !unsafe { large_poll_virtual(p, n)? } {
+            return raw(unsafe { syscall(SYS_poll, p, n, timeout) });
+        }
+        unsafe { poll_virtual(p, n, milliseconds(timeout), WaitSignals { mask: None, held: None }) }
+    }) as i32
 }
 
-unsafe fn poll_impl(p: *mut pollfd, n: nfds_t, timeout: i32, mask: *const sigset_t) -> Result<i64> {
-    if !SOCKET_FDS.any() || !unsafe { large_poll_virtual(p, n)? } {
-        return raw(unsafe { syscall(SYS_poll, p, n, timeout) });
-    }
-    let dur = (timeout >= 0).then(|| Duration::from_millis(timeout as u64));
-    unsafe { poll_virtual(p, n, dur, mask, Some(timeout)) }
-}
-
-unsafe fn poll_virtual(
-    p: *mut pollfd,
-    n: nfds_t,
-    timeout: Option<Duration>,
-    mask: *const sigset_t,
-    raw_timeout_ms: Option<i32>,
-) -> Result<i64> {
-    const ALLOWED_POLL: i16 = POLLIN | POLLOUT | POLLPRI | POLLRDNORM | POLLWRNORM | POLLRDHUP | POLLERR | POLLHUP | POLLNVAL;
+unsafe fn poll_virtual(p: *mut pollfd, n: nfds_t, timeout: Option<Duration>, mut signals: WaitSignals) -> Result<i64> {
     let count = poll_count(n)?;
     let mut original = load_array(p, count, count)?;
     let mut owned_fds = Vec::new();
@@ -542,15 +606,12 @@ unsafe fn poll_virtual(
         if let Some(id) = owned(fd.fd)? { owned_fds.push((i, id)); }
     }
     if owned_fds.is_empty() {
-        if let Some(ms) = raw_timeout_ms {
-            return raw(unsafe { syscall(SYS_poll, p, n, ms) });
-        }
         let ts = timeout.map(|d| timespec {
             tv_sec: d.as_secs().min(time_t::MAX as u64) as time_t,
             tv_nsec: d.subsec_nanos() as i64,
         });
         let tp = ts.as_ref().map_or(ptr::null(), |t| t as *const _);
-        return raw(unsafe { syscall(SYS_ppoll, p, n, tp, mask, 8) });
+        return raw(unsafe { syscall(SYS_ppoll, p, n, tp, signals.passing(), SIGSET) });
     }
     let mut native = original.clone();
     for &(i, _) in &owned_fds { native[i].fd = -1; }
@@ -561,15 +622,17 @@ unsafe fn poll_virtual(
         let mut virtual_ready = false;
         for &(i, id) in &owned_fds {
             let req = original[i].events;
-            if req & !ALLOWED_POLL != 0 {
-                return Err(EOPNOTSUPP);
-            }
             let rev = if owned(original[i].fd)? != Some(id) { POLLNVAL } else { poll_events(call(id, Op::Ready)?.value, req) };
             original[i].revents = rev;
             virtual_ready |= rev != 0;
         }
         let ts = wait_slice_timespec(deadline, virtual_ready || immediate_zero, Duration::from_millis(1));
-        raw(unsafe { syscall(SYS_ppoll, native.as_mut_ptr(), n, &ts, mask, 8) })?;
+        // Events go before signals, so a signal gets in only when there are none.
+        let mask = if virtual_ready { ptr::null() }
+            else if immediate_zero { signals.passing() }
+            else { signals.sleeping()? };
+        let waited = raw(unsafe { syscall(SYS_ppoll, native.as_mut_ptr(), n, &ts, mask, SIGSET) });
+        if !virtual_ready { waited?; }
         for (o, nv) in original.iter_mut().zip(&native) { o.revents |= nv.revents; }
         let ready = original.iter().filter(|p| p.revents != 0).count();
         if ready != 0 || immediate_zero || deadline.is_some_and(|d| Instant::now() >= d) {
@@ -608,28 +671,42 @@ fn copy_set(p: *mut fd_set, set: &mut fd_set, n: i32, to_user: bool) -> Result<(
     Ok(())
 }
 
+unsafe fn select_virtual(n: i32, ptrs: [*mut fd_set; 3], timeout: Option<Duration>, signals: WaitSignals) -> Result<i64> {
+    if n > FD_SETSIZE as i32 { return Err(EINVAL); }
+    let mut sets: [fd_set; 3] = unsafe { std::mem::zeroed() };
+    for i in 0..3 { copy_set(ptrs[i], &mut sets[i], n, false)?; }
+    let masks = [POLLIN, POLLOUT, POLLPRI];
+    let mut polls = Vec::new();
+    for fd in 0..n {
+        let mut events = 0;
+        for i in 0..3 {
+            if !ptrs[i].is_null() && unsafe { FD_ISSET(fd, &sets[i]) } { events |= masks[i]; }
+        }
+        if events != 0 { polls.push(pollfd { fd, events, revents: 0 }); }
+    }
+    unsafe { poll_virtual(polls.as_mut_ptr(), polls.len() as nfds_t, timeout, signals)? };
+    if polls.iter().any(|p| p.revents & POLLNVAL != 0) { return Err(EBADF); }
+    for i in 0..3 { if !ptrs[i].is_null() { unsafe { FD_ZERO(&mut sets[i]) }; } }
+    let rev_masks = [POLLIN | POLLHUP | POLLERR, POLLOUT | POLLERR, POLLPRI];
+    let mut count = 0;
+    for p in polls {
+        for i in 0..3 {
+            if !ptrs[i].is_null() && p.events & masks[i] != 0 && p.revents & rev_masks[i] != 0 {
+                unsafe { FD_SET(p.fd, &mut sets[i]) };
+                count += 1;
+            }
+        }
+    }
+    for i in 0..3 { copy_set(ptrs[i], &mut sets[i], n, true)?; }
+    Ok(count)
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ntcp_managed_select(n: i32, r: *mut fd_set, w: *mut fd_set, e: *mut fd_set, t: *mut timeval) -> i32 {
     ffi(|| {
         if !select_maybe_virtual(n) || !large_select_virtual(n, [r, w, e])? {
             return raw(unsafe { syscall(SYS_select, n, r, w, e, t) });
         }
-        if n > FD_SETSIZE as i32 { return Err(EINVAL); }
-        let ptrs = [r, w, e];
-        let mut sets: [fd_set; 3] = unsafe { std::mem::zeroed() };
-        for i in 0..3 { copy_set(ptrs[i], &mut sets[i], n, false)?; }
-        let masks = [POLLIN, POLLOUT, POLLPRI];
-        let mut polls = Vec::new();
-        for fd in 0..n {
-            let mut events = 0;
-            for i in 0..3 {
-                if !ptrs[i].is_null() && unsafe { FD_ISSET(fd, &sets[i]) } { events |= masks[i]; }
-            }
-            if events != 0 { polls.push(pollfd { fd, events, revents: 0 }); }
-        }
-        let mut has_virtual = false;
-        for p in &polls { has_virtual |= owned(p.fd)?.is_some(); }
-        if !has_virtual { return raw(unsafe { syscall(SYS_select, n, r, w, e, t) }); }
         let timeout = if t.is_null() {
             None
         } else {
@@ -638,38 +715,15 @@ pub unsafe extern "C" fn ntcp_managed_select(n: i32, r: *mut fd_set, w: *mut fd_
             Some(Duration::new(tv.tv_sec as u64, tv.tv_usec as u32 * 1000))
         };
         let started = Instant::now();
-        let result = unsafe { poll_virtual(polls.as_mut_ptr(), polls.len() as nfds_t, timeout, ptr::null(), None) };
-        let write_timeout = |budget: Duration| -> Result<()> {
+        let result = unsafe { select_virtual(n, [r, w, e], timeout, WaitSignals { mask: None, held: None }) };
+        if let (Some(budget), Ok(_) | Err(EINTR)) = (timeout, &result) {
             let left = budget.saturating_sub(started.elapsed());
             store(t, &timeval {
                 tv_sec: left.as_secs().min(time_t::MAX as u64) as time_t,
                 tv_usec: left.subsec_micros() as suseconds_t,
-            })
-        };
-        match result {
-            Ok(_) => {
-                if polls.iter().any(|p| p.revents & POLLNVAL != 0) { return Err(EBADF); }
-                if let Some(budget) = timeout { write_timeout(budget)?; }
-            }
-            Err(EINTR) => {
-                if let Some(budget) = timeout { write_timeout(budget)?; }
-                return Err(EINTR);
-            }
-            Err(e) => return Err(e),
+            })?;
         }
-        for i in 0..3 { if !ptrs[i].is_null() { unsafe { FD_ZERO(&mut sets[i]) }; } }
-        let rev_masks = [POLLIN | POLLHUP | POLLERR, POLLOUT | POLLERR, POLLPRI];
-        let mut count = 0;
-        for p in polls {
-            for i in 0..3 {
-                if !ptrs[i].is_null() && p.events & masks[i] != 0 && p.revents & rev_masks[i] != 0 {
-                    unsafe { FD_SET(p.fd, &mut sets[i]) };
-                    count += 1;
-                }
-            }
-        }
-        for i in 0..3 { copy_set(ptrs[i], &mut sets[i], n, true)?; }
-        Ok(count)
+        result
     }) as i32
 }
 
@@ -708,20 +762,24 @@ unsafe fn large_poll_virtual(p: *const pollfd, n: nfds_t) -> Result<bool> {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ntcp_managed_ppoll(p: *mut pollfd, n: nfds_t, t: *const timespec, mask: *const sigset_t) -> i32 {
     ffi(|| {
-        if SOCKET_FDS.any() && unsafe { large_poll_virtual(p, n)? } { return Err(EOPNOTSUPP); }
+        if SOCKET_FDS.any() && unsafe { large_poll_virtual(p, n)? } {
+            return unsafe { poll_virtual(p, n, load_duration(t)?, WaitSignals::new(mask)?) };
+        }
         let mut timeout = load_timespec(t)?;
         let tp = timeout.as_mut().map_or(ptr::null_mut(), |ts| ts as *mut _);
-        raw(unsafe { syscall(SYS_ppoll, p, n, tp, mask, 8) })
+        raw(unsafe { syscall(SYS_ppoll, p, n, tp, mask, SIGSET) })
     }) as i32
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ntcp_managed_pselect(n: i32, r: *mut fd_set, w: *mut fd_set, e: *mut fd_set, t: *const timespec, mask: *const sigset_t) -> i32 {
     ffi(|| {
-        if select_maybe_virtual(n) && large_select_virtual(n, [r, w, e])? { return Err(EOPNOTSUPP); }
+        if select_maybe_virtual(n) && large_select_virtual(n, [r, w, e])? {
+            return unsafe { select_virtual(n, [r, w, e], load_duration(t)?, WaitSignals::new(mask)?) };
+        }
         #[repr(C)]
         struct Mask { ptr: *const sigset_t, len: usize }
-        let mask = Mask { ptr: mask, len: 8 };
+        let mask = Mask { ptr: mask, len: SIGSET };
         let mut timeout = load_timespec(t)?;
         let tp = timeout.as_mut().map_or(ptr::null_mut(), |ts| ts as *mut _);
         raw(unsafe { syscall(SYS_pselect6, n, r, w, e, tp, &mask) })
@@ -730,7 +788,11 @@ pub unsafe extern "C" fn ntcp_managed_pselect(n: i32, r: *mut fd_set, w: *mut fd
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ntcp_managed_epoll_pwait2(epfd: i32, p: *mut epoll_event, max: i32, t: *const timespec, mask: *const sigset_t) -> i32 {
-    ffi(|| if is_epoll(epfd)? { Err(EOPNOTSUPP) } else { raw(unsafe { syscall(SYS_epoll_pwait2, epfd, p, max, t, mask, 8) }) }) as i32
+    ffi(|| if is_epoll(epfd)? {
+        unsafe { epwait(epfd, p, max, load_duration(t)?, mask) }
+    } else {
+        raw(unsafe { syscall(SYS_epoll_pwait2, epfd, p, max, t, mask, SIGSET) })
+    }) as i32
 }
 
 #[unsafe(no_mangle)]
@@ -833,7 +895,7 @@ mod tests {
         unsafe { syscall(SYS_close, fd); syscall(SYS_close, epfd); }
 
         let sub_ms = Instant::now() + Duration::from_micros(400);
-        assert_eq!(wait_slice_ms(Some(sub_ms), false, 10, 10), 1);
+        assert_eq!(wait_slice_ms(Some(sub_ms), false, 10), 1);
         let ts = wait_slice_timespec(Some(sub_ms), false, Duration::from_millis(1));
         assert_eq!(ts.tv_sec, 0);
         assert!(ts.tv_nsec > 0 && ts.tv_nsec <= 400_000);

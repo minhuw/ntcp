@@ -171,7 +171,7 @@ static void virtual_socket(void) {
     FAULT(writev(fd, &bad_wv, 1)); FAULT(sendmsg(fd, &bad_wmsg, MSG_NOSIGNAL));
     epoll_ctl_u64(ep, EPOLL_CTL_ADD, fd, EPOLLIN, 123); FAULT(epoll_wait(ep, bad, 1, 0));
     volatile size_t valid = 0; CHECK(!checked_recv(fd, valid) && !checked_recvfrom(fd, valid) && !checked_read(fd, valid));
-    valid = 1; CHECK(checked_poll(fd, valid) == 1); CHECK_ERRNO(checked_ppoll(fd, valid), EOPNOTSUPP);
+    valid = 1; CHECK(checked_poll(fd, valid) == 1 && checked_ppoll(fd, valid) == 1);
     FAULT(recv(fd, bad, 6, 0)); CHECK(!ioctl(fd, FIONREAD, &avail) && avail >= 6);
     FAULT(read(fd, mem + page - 2, 6)); CHECK(!mprotect(mem, page, PROT_READ)); FAULT(recv(fd, mem, 6, 0));
     struct iovec v[2] = {{&avail, 2}, {bad, 4}}; struct msghdr msg = {.msg_iov = v, .msg_iovlen = 2};
