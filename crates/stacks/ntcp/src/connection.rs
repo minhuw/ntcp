@@ -10252,6 +10252,7 @@ impl Connection {
         self.cold.receive_events.ofo_pruned += 1;
         self.cold.receive_events.pruned_frames += u64::from(pruned.frames);
         self.cold.receive_events.pruned_bytes += pruned.bytes as u64;
+        self.receive_used -= pruned.bytes;
         self.refresh_work = true;
         true
     }
@@ -10308,6 +10309,7 @@ impl Connection {
             self.cold.receive_events.ofo_pruned += 1;
             self.cold.receive_events.pruned_frames += u64::from(pruned.frames);
             self.cold.receive_events.pruned_bytes += pruned.bytes as u64;
+            self.receive_used -= pruned.bytes;
             self.has_receive_events = true;
             self.refresh_work = true;
         }

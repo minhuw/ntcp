@@ -79,6 +79,8 @@ fn prune_drops_out_of_order_frames_from_the_top_and_resets_sack() {
     assert_eq!((counters(&b), b.drop_counts()[DropReason::ProtoMem], rmem(&b, server)), (MemoryCounters { prune_called: dropped, rcv_pruned: dropped, ofo_drops: dropped, ..Default::default() }, dropped, 22 * (1 + RX_ENTRY_TRUESIZE)));
     b.input(0, sent[0].0, &sent[0].1).unwrap();
     assert_eq!((counters(&b), b.drop_counts()[DropReason::TcpOfoQueuePrune], b.readable_bytes(server)), (MemoryCounters { prune_called: dropped + 1, rcv_pruned: dropped, ofo_drops: dropped, ofo_pruned: 1, ..Default::default() }, 3, Ok(2)));
+    // Each frame holds one octet, and what was dropped is no longer counted as used.
+    assert_eq!(b.transport_info(server).unwrap().receive_used, rmem(&b, server) / (1 + RX_ENTRY_TRUESIZE));
     let ack = drain_endpoint(&mut b, 0);
     let seg = wire::parse(ack[0].0.ip, &ack[0].1).unwrap();
     assert!(seg.options.sack_blocks.iter().flatten().all(|b| Seq(b.1).distance_from(Seq(seg.header.acknowledgment)) <= 36));

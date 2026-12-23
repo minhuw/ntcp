@@ -196,6 +196,7 @@ fn device_frames_collapse_cannot_copy_are_pruned_from_the_top_and_resent() {
     assert_eq!((b.prune_device_frames(1), LIVE.get(), pruned(&b)), (1, device - 1, 1));
     assert_eq!((b.prune_device_frames(usize::MAX), LIVE.get(), pruned(&b)), (device as usize - 1, 0, device as u64));
     assert_eq!((b.prune_device_frames(usize::MAX), pruned(&b), b.slot(s).unwrap().connection.receive_queue().reset_start_predicates().1), (0, device as u64, 64));
+    assert_eq!(b.transport_info(s).unwrap().receive_used, b.readable_bytes(s).unwrap() + 64);
     input(&mut b, mode, 0, first.0, &first.1).unwrap();
     let mut now = 0;
     while a.acknowledged(c).unwrap() < data.len() as u64 {
