@@ -1652,7 +1652,13 @@ impl<P: PacketIo> Network<P> {
                 self.retained.push_back_owner(owner);
                 continue;
             }
-            if self.has_fast_path_drive_work() && !self.sync_fast_path_conn_to_cold(owner) {
+            // A handoff that waits only for send buffer room may wait for the
+            // very ACKs retained here; the stack has the rest of the state.
+            if self.has_fast_path_drive_work()
+                && !self.sync_fast_path_conn_to_cold(owner)
+                && (self.fast_path_state_unsynced(owner.index() as u32)
+                    || self.endpoint.fast_path_slot_sync_pending(owner.index() as u32))
+            {
                 self.retained.push_back_owner(owner);
                 continue;
             }
