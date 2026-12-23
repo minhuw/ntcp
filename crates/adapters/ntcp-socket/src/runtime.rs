@@ -7,6 +7,8 @@ mod egress;
 mod fast_open;
 #[path = "runtime_output.rs"]
 mod output;
+#[path = "runtime_pending.rs"]
+mod pending;
 #[path = "runtime_ports.rs"]
 mod ports;
 #[path = "runtime_send.rs"]
@@ -31,6 +33,9 @@ use std::{
 };
 use timestamps::{ClockPair, Completion, TimestampState};
 
+/// The requests that may be on their way to the runtime, and those of one kind that may
+/// wait in it because their socket's output is reserved. See `Owner::wait_limit` for calls
+/// that wait for their socket.
 pub const REQUESTS: usize = 512;
 pub const BYTES: usize = 65536;
 pub(crate) const BUDGET: usize = 32;
@@ -328,7 +333,7 @@ impl Runtime {
         if matches!(op, Op::Close) {
             loop {
                 match self.call_once(id, Op::Close) {
-                    Err(EAGAIN) => std::thread::sleep(std::time::Duration::from_millis(1)),
+                    Err(EAGAIN | ENOBUFS) => std::thread::sleep(std::time::Duration::from_millis(1)),
                     result => return result,
                 }
             }
@@ -338,17 +343,11 @@ impl Runtime {
     fn call_once(&self, id: u64, op: Op) -> Result<Reply> {
         if self.stop.load(Ordering::Acquire) { return Err(ECANCELED); }
         let (reply, rx) = mpsc::sync_channel(1);
-        let closing = matches!(op, Op::Close);
         let deadline = if let Op::Wait(_, Some(d)) = &op { self.monotonic_now().checked_add(*d) } else { None };
         let request = Request { id, op, reply, deadline, send: None, closing: None };
-        if closing {
-            self.tx.send(request).map_err(|_| EIO)?;
-        } else {
-            self.tx.try_send(request).map_err(|e| match e {
-                mpsc::TrySendError::Full(_) => EAGAIN,
-                mpsc::TrySendError::Disconnected(_) => EIO,
-            })?;
-        }
+        // Waits for room, which each pass of the loop makes. EAGAIN would say something about
+        // the socket that nobody has looked at.
+        self.tx.send(request).map_err(|_| EIO)?;
         rx.recv().unwrap_or(Err(EIO))
     }
 }
@@ -639,7 +638,7 @@ struct Owner {
     timestamp_total: usize,
     child_timestamps: HashMap<ConnectionId, crate::timestamping::Options>,
     rx_software_children: usize,
-    pending: VecDeque<Request>,
+    pending: pending::Pending,
     child_timeouts: HashMap<ConnectionId, ChildOptionsSnapshot>,
     children_reclaimed: u64,
     connection_options: HashMap<ConnectionId, ConnectionOptions>,
@@ -902,7 +901,7 @@ impl Owner {
             port_connections: HashMap::new(), ephemeral, ephemeral_ports: ports::RANGE,
             next_id: 1, detached: Vec::new(), detached_waiting: HashSet::new(), egress: None,
             reservation_timeout_us: 1_000_000, timestamp_cookie: 1, timestamp_total: 0,
-            child_timestamps: HashMap::new(), rx_software_children: 0, pending: VecDeque::new(),
+            child_timestamps: HashMap::new(), rx_software_children: 0, pending: Default::default(),
             child_timeouts: HashMap::new(), children_reclaimed: 0,
             connection_options: HashMap::new(), pending_dscp_rebinds: HashMap::new(), options_reclaimed: 0, backend_mark_nonzero: false,
         })
@@ -952,6 +951,11 @@ impl Owner {
     }
     fn options_limit(&self) -> usize { self.defaults.max_connections }
     fn request_limit(&self) -> usize { REQUESTS }
+    /// A reader and a writer for each connection and an acceptor for each listener that the
+    /// configuration allows, and never fewer than the other requests get.
+    fn wait_limit(&self) -> usize {
+        self.defaults.max_connections.saturating_mul(2).saturating_add(self.defaults.max_listeners).max(REQUESTS)
+    }
     fn fresh_socket(&self, flags: i32) -> Socket {
         let mut s = Socket::new(flags);
         (s.domain, s.v6only) = (crate::ip::family(self.local), self.local.is_ipv6());
@@ -979,12 +983,27 @@ impl Owner {
     //# resources".
     fn admission_full(&self, request: &Request) -> bool {
         if self.admission_command(&request.op) { return false; }
-        let closing = matches!(request.op, Op::Close);
-        self.pending.iter().filter(|r| matches!(r.op, Op::Close) == closing).count() >= self.request_limit()
+        match request.op {
+            Op::Wait(..) => self.pending.waits() >= self.wait_limit(),
+            Op::Close => self.pending.closes >= self.request_limit(),
+            _ => self.pending.others() >= self.request_limit(),
+        }
     }
+    // "Insufficient resources" is ENOBUFS, as on Linux. EAGAIN would tell a caller that its
+    // timeout has passed, or make it try again at once.
     fn admit_request(&mut self, mut r: Request) {
-        if self.admission_full(&r) { let _ = r.reply.send(Err(EAGAIN)); }
-        else if !self.service(&mut r) { self.pending.push_back(r); }
+        // A close takes effect in its first turn, so it is refused before that or not at all.
+        let refused = matches!(r.op, Op::Close) && self.admission_full(&r);
+        if !refused && self.service(&mut r) { return; }
+        if refused || self.admission_full(&r) { self.conclude(r, ENOBUFS); } else { self.pending.push_back(r); }
+    }
+    /// Ends a request before its time: with what it has already transferred, or the error.
+    fn conclude(&mut self, mut request: Request, error: i32) {
+        let result = match request.send.take() {
+            Some(mut send) => self.finish_send(request.id, &mut send, Err(error)),
+            None => Err(error),
+        };
+        let _ = request.reply.send(result);
     }
     #[inline(always)]
     pub(super) fn monotonic_now(&self) -> MonotonicTime {
@@ -1099,14 +1118,26 @@ impl Owner {
                 .min(usize::from(self.defaults.connection.mss) + 60)
                 .min(65515)
     }
-    fn service_before_output(&mut self, after_output: &mut Vec<(Request, bool)>) {
-        for _ in 0..self.pending.len().min(BUDGET) {
-            let mut request = self.pending.pop_front().unwrap();
+    fn service_before_output(&mut self, after_output: &mut Vec<(u64, Box<Request>, bool)>) {
+        let now = self.pending.has_deadlines().then(|| self.monotonic_now());
+        for turn in 0..self.pending.begin_pass() {
+            let Some((arrival, mut request)) = self.pending.take(now, turn) else { break };
             let early = request.send.as_ref().is_some_and(LogicalSend::waiting_fast_open)
                 || (matches!(&request.op, Op::Wait(op, _) if matches!(**op, Op::Read(_) | Op::Peek(_) | Op::ReadTo(..)))
                     && self.sockets.get(&request.id).is_some_and(|s| s.error == 0));
-            if !early || !self.service(&mut request) {
-                after_output.push((request, early));
+            if early && self.service(&mut request) {
+                self.pending.finish(arrival, &request);
+            } else {
+                after_output.push((arrival, request, early));
+            }
+        }
+    }
+    fn service_after_output(&mut self, after_output: &mut Vec<(u64, Box<Request>, bool)>) {
+        for (arrival, mut request, retried) in after_output.drain(..) {
+            if !retried && self.service(&mut request) {
+                self.pending.finish(arrival, &request);
+            } else {
+                self.pending.put_back(arrival, request);
             }
         }
     }
@@ -1135,9 +1166,7 @@ impl Owner {
         self.service_egress()?;
         self.events();
         self.collect_zero_copy();
-        for (mut req, retried) in after_output.drain(..) {
-            if retried || !self.service(&mut req) { self.pending.push_back(req); }
-        }
+        self.service_after_output(&mut after_output);
         self.collect_connection_options();
         self.release_detached();
         self.collect_paths()?;
@@ -1173,9 +1202,7 @@ impl Owner {
             if self.service_egress().is_err() { break 'run; }
             self.events();
             self.collect_zero_copy();
-            for (mut req, retried) in after_output.drain(..) {
-                if retried || !self.service(&mut req) { self.pending.push_back(req); }
-            }
+            self.service_after_output(&mut after_output);
             self.collect_connection_options();
             self.release_detached();
             if self.collect_paths().is_err() { break 'run; }
@@ -1183,8 +1210,9 @@ impl Owner {
             if self.ports.iter_mut().any(|p| p.ethernet.as_mut().is_some_and(|b| b.io.flush_transmit().is_err())) {
                 break 'run;
             }
-            let wait = self.output_wait();
-            if self.pending.len() >= 2 * self.request_limit() && self.egress.as_ref().is_some_and(|e| e.has_held()) {
+            let wait = if self.pending.has_woken() { std::time::Duration::ZERO } else { self.output_wait() };
+            let full = self.pending.closes.min(self.pending.others()) >= self.request_limit();
+            if full && self.egress.as_ref().is_some_and(|e| e.has_held()) {
                 std::thread::sleep(wait);
                 continue;
             }
@@ -1201,12 +1229,9 @@ impl Owner {
             }
             signal(wake);
         }
-        self.pending.extend(after_output.into_iter().map(|(r, _)| r));
+        for (arrival, request, _) in after_output { self.pending.put_back(arrival, request); }
         let error = if stop.load(Ordering::Acquire) { ECANCELED } else { EIO };
-        while let Some(mut req) = self.pending.pop_front() {
-            let res = if let Some(mut send) = req.send.take() { self.finish_send(req.id, &mut send, Err(error)) } else { Err(error) };
-            let _ = req.reply.send(res);
-        }
+        for request in self.pending.drain() { self.conclude(*request, error); }
     }
     fn start_control(&mut self, config: Option<&ntcp_path_control::ControlConfig>) -> Result<()> {
         let Some(config) = config else { return Ok(()) };
@@ -1838,6 +1863,7 @@ impl Owner {
         let at = (self.changes % CHANGE_LOG as u64) as usize;
         if at == self.change_log.len() { self.change_log.push(id); } else { self.change_log[at] = id; }
         self.changes += 1;
+        self.pending.wake(id);
     }
     fn ready_changes(&self, since: u64, probe: Vec<u64>) -> Option<Vec<(u64, i32, [u64; 5])>> {
         if self.changes.checked_sub(since)? > CHANGE_LOG as u64 { return None; }
@@ -2279,13 +2305,11 @@ impl Owner {
                     }
                 }
                 self.child_timeouts.retain(|_, (listener, _, _, _)| *listener != id);
-                self.pending.retain(|r| {
-                    if r.id != id { return true; }
+                for r in self.pending.remove_socket(id) {
                     let res = r.send.as_ref().filter(|s| s.accepted != 0)
                         .map_or(Err(EBADF), |s| Ok(Reply { value: s.accepted as i32, ..Reply::default() }));
                     let _ = r.reply.send(res);
-                    false
-                });
+                }
                 let s = self.remove_socket(id).unwrap();
                 if let Some(local) = s.local {
                     self.port_index.socket(local.port(), s.binding, false);

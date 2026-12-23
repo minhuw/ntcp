@@ -556,7 +556,7 @@ fn admit_blocking_read(owner: &mut Owner, id: u64, cap: usize) -> mpsc::Receiver
 }
 
 fn fill_and_assert_read_overflow(owner: &mut Owner, id: u64, cap: usize) -> Vec<mpsc::Receiver<Result<Reply>>> {
-    let limit = owner.request_limit();
+    let limit = owner.wait_limit();
     let mut waiters = Vec::with_capacity(limit);
     for _ in 0..limit {
         let (req, rx) = blocking_read_req(id, cap);
@@ -569,7 +569,7 @@ fn fill_and_assert_read_overflow(owner: &mut Owner, id: u64, cap: usize) -> Vec<
     let (overflow, overflow_rx) = blocking_read_req(id, cap);
     assert!(owner.admission_full(&overflow));
     owner.admit_request(overflow);
-    assert_eq!(overflow_rx.try_recv().expect("overflow rejected immediately").unwrap_err(), EAGAIN);
+    assert_eq!(overflow_rx.try_recv().expect("overflow rejected immediately").unwrap_err(), ENOBUFS);
     assert_eq!(owner.pending.len(), limit);
     waiters
 }
@@ -588,7 +588,7 @@ fn assert_exactly_one_woken_and_reopen_admission(
         .collect();
     assert_eq!(woken.len(), 1);
     assert_eq!((woken[0].value as usize, woken[0].bytes.as_slice()), (expected.len(), expected));
-    let limit = owner.request_limit();
+    let limit = owner.wait_limit();
     assert_eq!(owner.pending.len(), limit - 1);
     let (probe, probe_rx) = blocking_read_req(id, cap);
     assert!(!owner.admission_full(&probe));

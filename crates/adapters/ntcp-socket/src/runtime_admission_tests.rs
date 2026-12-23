@@ -9,11 +9,13 @@ fn close_full_listener(start: impl FnOnce() -> Owner + Send + 'static + std::pan
         let mut o = start();
         let l = o.execute(0, Op::New(0)).unwrap().value as u64;
         (o.execute(l, Op::Bind(SocketAddr::new(o.local, 8080))).unwrap(), o.execute(l, Op::Listen(1)).unwrap());
-        let ws: Vec<_> = (0..o.request_limit()).map(|_| { let (mut r, rx) = req(l, Op::Wait(Box::new(Op::Accept(0)), None)); assert!(!o.admission_full(&r) && !o.service(&mut r)); o.pending.push_back(r); rx }).collect();
+        let ws: Vec<_> = (0..o.wait_limit()).map(|_| { let (mut r, rx) = req(l, Op::Wait(Box::new(Op::Accept(0)), None)); assert!(!o.admission_full(&r) && !o.service(&mut r)); o.pending.push_back(r); rx }).collect();
         tx.send((l, ws)).unwrap(); Ok(o)
     }).unwrap());
     let ((l, ws), (dtx, drx)) = (rx.recv().unwrap(), mpsc::sync_channel(1));
-    assert_eq!(rt.call(0, Op::New(0)).unwrap_err(), EAGAIN);
+    // One more wait is one too many; the waits keep nothing else out.
+    assert_eq!(rt.call(l, Op::Wait(Box::new(Op::Accept(0)), None)).unwrap_err(), ENOBUFS);
+    assert!(rt.call(0, Op::New(0)).is_ok());
     let join = std::thread::spawn({ let w = rt.clone(); move || dtx.send(w.call(l, Op::Close)).unwrap() });
     let res = drx.recv_timeout(std::time::Duration::from_secs(2));
     (rt.stop(), join.join().unwrap(), res.expect("close stranded").unwrap());
@@ -27,6 +29,11 @@ fn admission_bounds_full_queue_close_and_backlog_clamp() {
     let mut o = native_owner(cfg.clone());
     for op in [Op::Accept(0), Op::Close] { for _ in 0..o.request_limit() { let (r, _) = req(1, op.clone()); assert!(!o.admission_full(&r)); o.pending.push_back(r); } assert!(o.admission_full(&req(1, op).0)); }
     assert_eq!(o.pending.len(), 2 * o.request_limit());
+    for (connections, listeners, waits) in [(1, 1, REQUESTS), (512, 512, 1536), (100_000, 64, 200_064)] {
+        let mut cfg = cfg.clone();
+        (cfg.max_connections, cfg.max_listeners) = (connections, listeners);
+        assert_eq!(native_owner(cfg).wait_limit(), waits);
+    }
     for (backlog, exp) in [(0, 0), (5, 5), (-1, cfg.max_connections), (i32::MAX, cfg.max_connections)] {
         let mut o = native_owner(cfg.clone());
         let l = o.execute(0, Op::New(0)).unwrap().value as u64;
@@ -70,6 +77,90 @@ mod packet_admission {
             assert!(b.execute(s, Op::Read(1)).unwrap().bytes.is_empty() && b.execute(s, Op::Write(vec![8; 10])).unwrap_err() == EPIPE && b.execute(s, Op::Get(SOL_SOCKET, SO_ERROR)).unwrap().value == 0 && ready & EPOLLERR == 0 && ready & EPOLLIN != 0 && b.execute(l, Op::Accept(SOCK_NONBLOCK)).unwrap_err() == EAGAIN);
             (b.execute(s, Op::Close).unwrap(), assert!(!b.sockets.contains_key(&s)));
         }
+    }
+
+    fn wait(o: &mut Owner, id: u64, op: Op, deadline: Option<MonotonicTime>) -> Receiver<Result<Reply>> {
+        let (mut r, rx) = req(id, Op::Wait(Box::new(op), None));
+        r.deadline = deadline;
+        o.admit_request(r);
+        rx
+    }
+
+    #[test]
+    fn a_waiter_among_hundreds_has_its_turn_in_the_next_pass() {
+        let (mut a, mut b) = (owner(1, NetProfile::Pipeline, 64), owner(2, NetProfile::Pipeline, 64));
+        let l = listen_at(&mut b, 8080, 8);
+        b.execute(l, Op::Flags(F_SETFL, 0)).unwrap();
+        let connect = |a: &mut Owner, b: &mut Owner| {
+            let c = new(a, SOCK_NONBLOCK);
+            a.execute(c, Op::Set(IPPROTO_TCP, TCP_NODELAY, 1)).unwrap();
+            assert_eq!(a.execute(c, Op::Connect("192.0.2.2:8080".parse().unwrap())).unwrap_err(), EINPROGRESS);
+            exchange(a, b);
+            c
+        };
+        let pairs: Vec<_> = (0..100).map(|_| { let c = connect(&mut a, &mut b); (c, b.execute(l, Op::Accept(0)).unwrap().value as u64) }).collect();
+        let mut readers: Vec<VecDeque<_>> = pairs.iter().map(|p| VecDeque::from([wait(&mut b, p.1, Op::Read(64), None)])).collect();
+        for (reader, p) in readers.iter_mut().zip(&pairs) { for _ in 0..2 { reader.push_back(wait(&mut b, p.1, Op::Read(64), None)); } }
+        let mut acceptors: VecDeque<_> = (0..40).map(|_| wait(&mut b, l, Op::Accept(0), None)).collect();
+        assert_eq!((b.pending.len(), b.pending.waits()), (340, 340));
+        for (pass, i) in [99, 0, 57, 57, 98, 57].into_iter().enumerate() {
+            a.execute(pairs[i].0, Op::Write(vec![pass as u8; 8])).unwrap();
+            exchange(&mut a, &mut b);
+            b.step_once().unwrap();
+            // The oldest reader of this socket, and no one else.
+            assert_eq!(readers[i].pop_front().unwrap().try_recv().unwrap().unwrap().bytes, vec![pass as u8; 8]);
+            assert!(readers.iter().flatten().chain(&acceptors).all(|rx| rx.try_recv().is_err()));
+        }
+        for _ in 0..3 {
+            connect(&mut a, &mut b);
+            b.step_once().unwrap();
+            assert!(acceptors.pop_front().unwrap().try_recv().unwrap().unwrap().value > 0);
+            assert!(acceptors.iter().all(|rx| rx.try_recv().is_err()));
+        }
+        // One news for several waiters: they go one after the other, and never sleep in between.
+        for _ in 0..3 { connect(&mut a, &mut b); }
+        b.step_once().unwrap();
+        while b.pending.has_woken() { b.step_once().unwrap(); }
+        assert_eq!(acceptors.iter().map(|rx| rx.try_recv().is_ok()).collect::<Vec<_>>(), (0..37).map(|i| i < 3).collect::<Vec<_>>());
+        // A timeout is as punctual as news, wherever the waiter stands.
+        let late = wait(&mut b, pairs[50].1, Op::Read(1), Some(MonotonicTime::Real(Instant::now() + std::time::Duration::from_millis(5))));
+        b.step_once().unwrap();
+        assert!(late.try_recv().is_err());
+        std::thread::sleep(std::time::Duration::from_millis(6));
+        b.step_once().unwrap();
+        assert_eq!(late.try_recv().unwrap().unwrap_err(), EAGAIN);
+        // Nor does a close wait for the round, though no news tells that its output has gone.
+        let closed = pairs[42].1;
+        b.execute(closed, Op::Write(vec![9; 100])).unwrap();
+        let (r, closing) = req(closed, Op::Close);
+        b.admit_request(r);
+        assert!(closing.try_recv().is_err() && b.pending.closes == 1);
+        b.step_once().unwrap();
+        b.step_once().unwrap();
+        assert!(closing.try_recv().unwrap().is_ok() && b.pending.closes == 0);
+        // The round reaches every waiter, also without news.
+        let id = pairs[99].1;
+        b.sockets.get_mut(&id).unwrap().flags = SOCK_NONBLOCK;
+        for _ in 0..b.pending.len().div_ceil(BUDGET / 4) + 1 { b.step_once().unwrap(); }
+        assert!(readers[99].iter().all(|rx| rx.try_recv().unwrap().unwrap_err() == EAGAIN));
+        let waiting = b.pending.len();
+        b.execute(pairs[7].1, Op::Close).unwrap();
+        assert!(readers[7].iter().all(|rx| rx.try_recv().unwrap().unwrap_err() == EBADF) && b.pending.len() == waiting - 3);
+    }
+
+    #[test]
+    fn a_send_refused_for_lack_of_room_reports_what_it_has_sent() {
+        let (_, mut b, _, servers) = pair(NetProfile::Pipeline, 8);
+        let l = listen_at(&mut b, 8081, 1);
+        for id in [l, servers[0]] { b.execute(id, Op::Flags(F_SETFL, 0)).unwrap(); }
+        let waits: Vec<_> = (0..b.wait_limit()).map(|_| wait(&mut b, l, Op::Accept(0), None)).collect();
+        let data = vec![7u8; 1 << 20];
+        let send = || Op::Send(vec![(data.as_ptr() as usize, data.len())], 0);
+        let sent = wait(&mut b, servers[0], send(), None).try_recv().unwrap().unwrap().value as usize;
+        assert!(sent != 0 && sent < data.len());
+        assert_eq!(wait(&mut b, servers[0], send(), None).try_recv().unwrap().unwrap_err(), ENOBUFS);
+        assert_eq!(wait(&mut b, servers[0], Op::Read(1), None).try_recv().unwrap().unwrap_err(), ENOBUFS);
+        assert!(waits.iter().all(|rx| rx.try_recv().is_err()));
     }
 
     #[test]
