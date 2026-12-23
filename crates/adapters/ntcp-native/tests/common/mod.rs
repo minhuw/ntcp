@@ -94,7 +94,8 @@ impl Queue {
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum TxMode { #[default] Submit, Block, BlockTsoOnly, TsoUnsupported, TsoInvalidInput, Fail, FailAfterSubmit }
+// `Down`: refused as by a link that is down (`PacketIo::tx_retry_later`), not by a full ring (`Block`).
+pub enum TxMode { #[default] Submit, Block, Down, BlockTsoOnly, TsoUnsupported, TsoInvalidInput, Fail, FailAfterSubmit }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SentKind { Scalar(usize, bool), Aggregate(usize, usize, bool) }
 #[derive(Clone, Debug)]
@@ -214,7 +215,7 @@ impl PacketIo for Wire {
         let mut s = self.ctrl.lock(); s.tx_calls += 1;
         let attempt = s.tx_attempts; s.tx_attempts += 1;
         if let Some(p) = s.block_every && (p == 0 || attempt.is_multiple_of(p)) { return Ok(TxOutcome::WouldBlock); }
-        match s.tx_mode { TxMode::Block => return Ok(TxOutcome::WouldBlock), TxMode::Fail => return Err(io::Error::other("transmit failed")), _ => {} }
+        match s.tx_mode { TxMode::Block | TxMode::Down => return Ok(TxOutcome::WouldBlock), TxMode::Fail => return Err(io::Error::other("transmit failed")), _ => {} }
         if let Some(left) = s.fail_after { if left == 0 { return Err(io::Error::other("transmit failed")); } s.fail_after = Some(left - 1); }
         if s.record_aggregates { assert!(packet.len() <= 1500 + l2_len(self.layer)); }
         let mut frame = packet.to_vec();
@@ -239,7 +240,7 @@ impl PacketIo for Wire {
         if s.record_aggregates { s.aggregates.push(AggregateRecord { frame: packet.to_vec(), segment_payload_len: req.segment_payload_len, submitted: mode == TxMode::Submit }); }
         match mode {
             TxMode::Submit | TxMode::FailAfterSubmit => {}
-            TxMode::Block | TxMode::BlockTsoOnly => return Ok(TxOutcome::WouldBlock),
+            TxMode::Block | TxMode::Down | TxMode::BlockTsoOnly => return Ok(TxOutcome::WouldBlock),
             TxMode::TsoUnsupported | TxMode::Fail => return Err(TcpSegmentationError::Unsupported),
             TxMode::TsoInvalidInput => return Err(TcpSegmentationError::InvalidInput),
         }
@@ -255,15 +256,18 @@ impl PacketIo for Wire {
     }
     fn tx_completion(&self) -> TxCompletion { self.ctrl.lock().tx_completion }
     fn tx_submissions_completed(&self) -> u64 { self.ctrl.lock().tx_completed }
+    fn tx_retry_later(&self) -> bool { self.ctrl.lock().tx_mode == TxMode::Down }
 }
 
 // Ethernet fast-path burst backend. With a frame pool, as DPDK with its mbufs, a burst slot takes a pool
 // element (a packet finding none is dropped, as a NIC with an empty ring), promotion hands the element
 // over by reference, and only promoted or received frames count as outstanding, not the live raw burst.
 enum BurstSlot { Heap(Box<[u8]>), Pool(PoolElement, usize) }
-pub struct BurstWire { incoming: Queue, outgoing: Queue, active_burst: Vec<Option<BurstSlot>>, fast_tx_stage: Vec<Vec<u8>>, mtu: usize, pool: Option<Pool> }
+pub struct BurstWire { incoming: Queue, outgoing: Queue, active_burst: Vec<Option<BurstSlot>>, fast_tx_stage: Vec<Vec<u8>>, mtu: usize, pool: Option<Pool>, ctrl: WireControl }
 impl BurstWire {
-    pub fn new(incoming: Queue, outgoing: Queue, mtu: usize) -> Self { Self { incoming, outgoing, mtu, active_burst: Vec::with_capacity(RX_BURST_MAX), fast_tx_stage: Vec::with_capacity(256), pool: None } }
+    pub fn new(incoming: Queue, outgoing: Queue, mtu: usize) -> Self { Self { incoming, outgoing, mtu, active_burst: Vec::with_capacity(RX_BURST_MAX), fast_tx_stage: Vec::with_capacity(256), pool: None, ctrl: WireControl::default() } }
+    pub fn ctrl(&self) -> WireControl { self.ctrl.clone() }
+    fn down(&self) -> bool { self.ctrl.lock().tx_mode == TxMode::Down }
     pub fn with_frame_pool(mut self, elements: usize, budget: usize) -> Self { assert!(self.mtu + 14 <= POOL_ELEMENT - POOL_HEADROOM); self.pool = Some(Pool::new(elements, budget)); self }
     fn give_back_burst(&mut self) {
         for slot in self.active_burst.drain(..).flatten() {
@@ -300,7 +304,8 @@ impl PacketIo for BurstWire {
         let pool = self.pool.as_ref().ok_or_else(|| io::Error::from(io::ErrorKind::Unsupported))?;
         Ok(DeviceCounters { rx_missed: Measurement::Measured(pool.missed), ..Default::default() })
     }
-    fn transmit(&mut self, packet: &[u8]) -> io::Result<TxOutcome> { let mut f = packet.to_vec(); Self::finish(&mut f, false); self.outgoing.push(f); Ok(TxOutcome::Submitted) }
+    fn tx_retry_later(&self) -> bool { self.down() }
+    fn transmit(&mut self, packet: &[u8]) -> io::Result<TxOutcome> { if self.down() { return Ok(TxOutcome::WouldBlock); } let mut f = packet.to_vec(); Self::finish(&mut f, false); self.outgoing.push(f); Ok(TxOutcome::Submitted) }
     fn fast_path_burst_supported(&self) -> bool { true }
     fn rx_next_batch_hint(&mut self, max: usize) -> Option<usize> {
         let n = self.incoming.len().min(max).min(RX_BURST_MAX);
@@ -343,7 +348,7 @@ impl PacketIo for BurstWire {
         let mut f = [hdr, body].concat(); Self::finish(&mut f, flags.ipv4_checksum_offload);
         self.fast_tx_stage.push(f); Ok(TxOutcome::Submitted)
     }
-    fn flush_fast_path_staged(&mut self) -> io::Result<usize> { self.outgoing.extend(self.fast_tx_stage.drain(..)); Ok(0) }
+    fn flush_fast_path_staged(&mut self) -> io::Result<usize> { if self.down() { return Ok(self.fast_tx_stage.len()); } self.outgoing.extend(self.fast_tx_stage.drain(..)); Ok(0) }
 }
 
 // TSO presets, checksums, packet builders, and packet inspectors.

@@ -3,6 +3,7 @@
 mod common;
 
 use common::*;
+use ntcp_io::{PacketIo, PacketLayer};
 use ntcp_native::*;
 
 // A pair without a timer armed: its deadlines are only those of work.
@@ -31,4 +32,113 @@ fn a_teardown_request_is_due_until_a_drive_has_looked_at_it() {
     assert_eq!(pair.server.next_deadline(), Some(pair.now));
     assert!(!pair.server.drive(pair.now, BUDGET).unwrap().more_work && pair.server.next_deadline().is_none());
     pair.server.listen(PORT, 4).unwrap();
+}
+
+const OUTAGE: u64 = 10 * SECOND;
+
+// Drives for `OUTAGE` as a caller that sleeps does: again at once on `more_work`, else at
+// `next_deadline`. Says how often.
+fn sleep_through<P: PacketIo>(net: &mut Network<P>, now: &mut u64) -> usize {
+    let (until, mut drives) = (*now + OUTAGE, 0);
+    while *now < until && drives < 20_000 {
+        drives += 1;
+        if !net.drive(*now, BUDGET).unwrap().more_work {
+            *now = net.next_deadline().map_or(until, |at| at.max(*now)).min(until);
+        }
+    }
+    drives
+}
+// A retry each millisecond, and a few drives for what else falls due.
+fn assert_slept(drives: usize, what: &str) { assert!(drives <= (OUTAGE / MS) as usize + 100, "{what}: {drives} drives"); }
+
+#[test]
+fn a_sleeping_caller_sleeps_while_the_link_is_down_and_goes_on_after_it() {
+    for what in ["queued data", "a retransmission", "a FIN", "retained input"] {
+        let (mut pair, client, server) = quiet_pair();
+        if what == "a retransmission" {
+            pair.client_ctrl.lock().lose_all = true;
+            write_ok(&mut pair.client, client, b"lost");
+            pair.client.push(client, pair.now).unwrap();
+            pair.client_ctrl.lock().lose_all = false;
+        }
+        pair.client_ctrl.set_tx_mode(TxMode::Down);
+        match what {
+            "a FIN" => pair.client.close(client).unwrap(),
+            "a retransmission" => {}
+            _ => { write_ok(&mut pair.client, client, b"later"); }
+        }
+        if what == "retained input" {
+            pair.client.drive(pair.now, BUDGET).unwrap();
+            write_ok(&mut pair.server, server, b"input");
+            pair.server.drive(pair.now, BUDGET).unwrap();
+        }
+        assert_slept(sleep_through(&mut pair.client, &mut pair.now), what);
+        pair.client_ctrl.set_tx_mode(TxMode::Submit);
+        let got = (0..2_000).find_map(|_| { pair.step(); pair.server.try_read(server, &mut [0; 16]).ok() });
+        let wanted = match what { "a retransmission" => 4, "a FIN" => 0, _ => 5 };
+        assert!(matches!(got, Some(ReadOutcome::Data { len, .. }) if len == wanted) || wanted == 0 && got == Some(ReadOutcome::Eof), "{what}: {got:?}");
+    }
+
+    let local = [10, 0, 0, 1].into();
+    let mut a = Station::build(PacketLayer::Ethernet, |wire| Network::new(eth_arp_config(local, MAC_A, None), wire, [1; 32], 0)).unwrap();
+    a.ctrl.set_tx_mode(TxMode::Down);
+    a.network.connect(([10, 0, 0, 2], 80).into()).unwrap();
+    assert_slept(sleep_through(&mut a.network, &mut a.now), "an ARP request");
+    a.ctrl.set_tx_mode(TxMode::Submit);
+    a.drive(a.now + MS);
+    assert_eq!(arps(&a.sent()).len(), 1);
+}
+
+#[test]
+fn a_sleeping_caller_sleeps_while_the_driver_keeps_staged_frames() {
+    let (to_client, to_server) = (Queue::default(), Queue::default());
+    let config = |ip: [u8; 4], local_mac, peer| {
+        let mut c = base_config(ip.into());
+        c.link = Link::Ethernet { local_mac, next_hop: EthernetNextHop::Fixed(peer) };
+        c
+    };
+    let wire = BurstWire::new(to_client.clone(), to_server.clone(), 1500);
+    let ctrl = wire.ctrl();
+    let mut client = Network::new(config([10, 93, 0, 1], MAC_A, MAC_B), wire, [1; 32], 0).unwrap();
+    let mut server = Network::new(config([10, 93, 0, 2], MAC_B, MAC_A), BurstWire::new(to_server, to_client, 1500), [2; 32], 0).unwrap();
+    let listener = server.listen(PORT, 4).unwrap();
+    let c = client.connect(([10, 93, 0, 2], PORT).into()).unwrap();
+    let mut now = 0;
+    let mut step = |client: &mut Network<BurstWire>, server: &mut Network<BurstWire>, now: &mut u64| {
+        *now += MS;
+        client.drive(*now, BUDGET).unwrap();
+        server.drive(*now, BUDGET).unwrap();
+    };
+    for _ in 0..5 { step(&mut client, &mut server, &mut now); }
+    let s = server.accept(listener).unwrap();
+    for i in 0..20u8 {
+        write_ok(&mut client, c, &[i; 64]);
+        client.push(c, now).unwrap();
+        step(&mut client, &mut server, &mut now);
+        assert_eq!(read_all(&mut server, s), [i; 64]);
+        write_ok(&mut server, s, &[i; 64]);
+        server.push(s, now).unwrap();
+        step(&mut client, &mut server, &mut now);
+        assert_eq!(read_all(&mut client, c), [i; 64]);
+    }
+    assert!(client.fast_path_active_flows() == 1);
+    ctrl.set_tx_mode(TxMode::Down);
+    write_ok(&mut client, c, b"staged");
+    client.push(c, now).unwrap();
+    assert_slept(sleep_through(&mut client, &mut now), "staged");
+    ctrl.set_tx_mode(TxMode::Submit);
+    let mut got = Vec::new();
+    for _ in 0..2_000 { step(&mut client, &mut server, &mut now); got.extend(read_all(&mut server, s)); }
+    assert_eq!(got, b"staged");
+}
+
+#[test]
+fn a_full_device_is_work_now() {
+    let (mut pair, client, _) = quiet_pair();
+    pair.client_ctrl.set_blocked(true);
+    write_ok(&mut pair.client, client, b"x");
+    for _ in 0..3 {
+        let report = pair.client.drive(pair.now, BUDGET).unwrap();
+        assert_eq!((report.more_work, report.tx_blocked, pair.client.next_deadline()), (true, true, Some(pair.now)));
+    }
 }
