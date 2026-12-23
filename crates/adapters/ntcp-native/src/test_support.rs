@@ -27,6 +27,25 @@ use std::{
     },
 };
 
+/// For a test that steps its networks itself and asserts on them after the step: it has no sleep
+/// to decide on, so it drops the report of what is left to do.
+pub(crate) trait Stepped {
+    fn drive_step(&mut self, now: u64, budget: WorkBudget);
+    fn push_step(&mut self, id: ConnId, now: u64);
+    /// A write that has to be taken whole.
+    fn write_whole(&mut self, id: ConnId, data: &[u8], options: WriteOptions);
+}
+impl<P: PacketIo> Stepped for Network<P> {
+    #[track_caller]
+    fn drive_step(&mut self, now: u64, budget: WorkBudget) { let _report = self.drive(now, budget).unwrap(); }
+    #[track_caller]
+    fn push_step(&mut self, id: ConnId, now: u64) { let _report = self.push(id, now).unwrap(); }
+    #[track_caller]
+    fn write_whole(&mut self, id: ConnId, data: &[u8], options: WriteOptions) {
+        assert_eq!(self.try_write(id, data, options).unwrap().accepted, data.len());
+    }
+}
+
 pub(crate) const CLIENT_MAC: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x00, 0x11];
 pub(crate) const SERVER_MAC: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x00, 0x22];
 pub(crate) const BUDGET: WorkBudget = WorkBudget::new(64, 64, 64, 64);
@@ -1237,8 +1256,8 @@ impl FastPathHarness {
     }
     pub(crate) fn step(&mut self, us: u64) {
         let now = self.tick(us);
-        self.client.drive(now, BUDGET).unwrap();
-        self.server.drive(now, BUDGET).unwrap();
+        self.client.drive_step(now, BUDGET);
+        self.server.drive_step(now, BUDGET);
     }
     pub(crate) fn server_core(&self) -> ntcp::ConnectionId {
         self.server.connections[self.s.slot()].value.as_ref().unwrap().core
@@ -1271,11 +1290,11 @@ impl FastPathHarness {
         let now = self.now;
         self.client.write_turn(self.c, req, true, || now).unwrap();
         let now = self.tick(500);
-        self.server.drive(now, BUDGET).unwrap();
+        self.server.drive_step(now, BUDGET);
         assert_eq!(self.read_server_str(), req);
         self.server.write_turn(self.s, rep, true, || now).unwrap();
         let now = self.tick(500);
-        self.client.drive(now, BUDGET).unwrap();
+        self.client.drive_step(now, BUDGET);
         assert_eq!(self.read_client_str(), rep);
         self.step(20_000);
     }
@@ -1287,12 +1306,12 @@ impl FastPathHarness {
             }
             let now = self.tick(1_000);
             self.client.write_turn(self.c, b"w", true, || now).unwrap();
-            self.server.drive(now, BUDGET).unwrap();
+            self.server.drive_step(now, BUDGET);
             assert_eq!(self.read_server_str(), b"w");
             let now = self.tick(1_000);
             self.server.write_turn(self.s, b"k", true, || now).unwrap();
             let now = self.tick(1_000);
-            self.client.drive(now, BUDGET).unwrap();
+            self.client.drive_step(now, BUDGET);
             assert_eq!(self.read_client_str(), b"k");
             self.step(250_000);
         }
@@ -1306,11 +1325,11 @@ impl FastPathHarness {
         for &(c_id, s_id) in pairs {
             let now = self.tick(1_000);
             self.client.write_turn(c_id, b"w", true, || now).unwrap();
-            self.server.drive(now, BUDGET).unwrap();
+            self.server.drive_step(now, BUDGET);
             assert_eq!(read_all_len(&mut self.server, s_id), b"w");
             self.server.write_turn(s_id, b"ok", true, || now).unwrap();
             let now = self.tick(1_000);
-            self.client.drive(now, BUDGET).unwrap();
+            self.client.drive_step(now, BUDGET);
             assert_eq!(read_all_len(&mut self.client, c_id), b"ok");
             self.step(250_000);
             self.to_client.borrow_mut().clear();
@@ -1328,8 +1347,8 @@ impl FastPathHarness {
                 }
             }
             let _ = self.server.push(self.s, self.now);
-            self.server.drive(self.now, BUDGET).unwrap();
-            self.client.drive(self.now, BUDGET).unwrap();
+            self.server.drive_step(self.now, BUDGET);
+            self.client.drive_step(self.now, BUDGET);
             got.extend_from_slice(&self.read_client_str());
             if sent == payload.len() && got.len() == payload.len() && self.server.transport_info(self.s).unwrap().unacked == 0 {
                 break;
@@ -1344,9 +1363,9 @@ impl FastPathHarness {
         let mut got = Vec::with_capacity(expected.len());
         for _ in 0..max_steps {
             let now = self.tick(step_us);
-            self.client.drive(now, BUDGET).unwrap();
+            self.client.drive_step(now, BUDGET);
             got.extend_from_slice(&self.read_client_str());
-            self.server.drive(now, BUDGET).unwrap();
+            self.server.drive_step(now, BUDGET);
             if got.len() == expected.len() && self.server.transport_info(self.s).unwrap().unacked == 0 {
                 break;
             }
@@ -1361,8 +1380,8 @@ impl FastPathHarness {
         let mut accepted = Vec::with_capacity(n);
         while accepted.len() < n {
             let now = self.tick(1_000);
-            self.client.drive(now, budget).unwrap();
-            self.server.drive(now, budget).unwrap();
+            self.client.drive_step(now, budget);
+            self.server.drive_step(now, budget);
             while let Ok(s) = self.server.accept(self.listener) {
                 accepted.push(s);
             }
@@ -1370,8 +1389,8 @@ impl FastPathHarness {
         }
         for _ in 0..4 {
             let now = self.tick(1_000);
-            self.client.drive(now, budget).unwrap();
-            self.server.drive(now, budget).unwrap();
+            self.client.drive_step(now, budget);
+            self.server.drive_step(now, budget);
         }
         let pairs: Vec<_> = c_handles
             .into_iter()
@@ -1400,21 +1419,21 @@ impl FastPathHarness {
                     break;
                 }
                 for &(c, _) in &pairs {
-                    self.client.try_write(c, b"hi", WriteOptions::default()).unwrap();
+                    self.client.write_whole(c, b"hi", WriteOptions::default());
                 }
                 for _ in 0..8 {
                     let now = self.tick(50);
-                    self.client.drive(now, budget).unwrap();
-                    self.server.drive(now, budget).unwrap();
+                    self.client.drive_step(now, budget);
+                    self.server.drive_step(now, budget);
                 }
                 for &(_, s) in &pairs {
                     assert_eq!(read_all_len(&mut self.server, s), b"hi");
-                    self.server.try_write(s, b"ok", WriteOptions::default()).unwrap();
+                    self.server.write_whole(s, b"ok", WriteOptions::default());
                 }
                 for _ in 0..8 {
                     let now = self.tick(50);
-                    self.server.drive(now, budget).unwrap();
-                    self.client.drive(now, budget).unwrap();
+                    self.server.drive_step(now, budget);
+                    self.client.drive_step(now, budget);
                 }
                 for &(c, _) in &pairs {
                     assert_eq!(read_all_len(&mut self.client, c), b"ok");
@@ -1427,8 +1446,8 @@ impl FastPathHarness {
                         break;
                     }
                     let now = self.tick(10_000);
-                    self.client.drive(now, budget).unwrap();
-                    self.server.drive(now, budget).unwrap();
+                    self.client.drive_step(now, budget);
+                    self.server.drive_step(now, budget);
                 }
             }
             self.to_client.borrow_mut().clear();
@@ -1481,11 +1500,11 @@ impl FastPathHarness {
             let now = self.now;
             self.client.write_turn(self.c, b"ping", true, || now).unwrap();
             let now = self.tick(500);
-            self.server.drive(now, BUDGET).unwrap();
+            self.server.drive_step(now, BUDGET);
             assert_eq!(self.read_server_str(), b"ping");
             self.server.write_turn(self.s, b"pong", true, || now).unwrap();
             let now = self.tick(500);
-            self.client.drive(now, BUDGET).unwrap();
+            self.client.drive_step(now, BUDGET);
             assert_eq!(self.read_client_str(), b"pong");
             self.step(ack_wait);
             self.step(500);

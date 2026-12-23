@@ -8,14 +8,14 @@ struct Seg { flags: u8, window: usize, payload: usize }
 fn seg(p: &[u8]) -> Seg { Seg { flags: tcp_flags(p), window: window_field(p), payload: tcp_payload_len(p) } }
 fn client_output(pair: &mut Pair) -> Vec<Seg> {
     pair.now += MS;
-    pair.client.drive(pair.now, BUDGET).unwrap();
+    pair.client.drive_step(pair.now, BUDGET);
     pair.to_server.packets().iter().map(|p| seg(p)).collect()
 }
 fn reserve(pair: &mut Pair, client: ConnId, len: usize) {
     pair.client_ctrl.set_blocked(true);
     assert_eq!(write_ok(&mut pair.client, client, &vec![3; len]), len);
     pair.now += MS;
-    pair.client.drive(pair.now, BUDGET).unwrap();
+    pair.client.drive_step(pair.now, BUDGET);
     assert!(pair.to_server.is_empty());
 }
 fn server_reads(pair: &mut Pair, server: ConnId, len: usize) -> (usize, Option<ReadOutcome>) {
@@ -39,9 +39,9 @@ fn server_reads(pair: &mut Pair, server: ConnId, len: usize) -> (usize, Option<R
 fn connected_and_readable_arrive_while_acks_are_reserved() {
     let mut pair = Pair::new();
     let client = pair.client.connect(pair.server_addr).unwrap();
-    pair.now += MS; pair.client.drive(pair.now, BUDGET).unwrap();
+    pair.now += MS; pair.client.drive_step(pair.now, BUDGET);
     assert!(drain_events(&mut pair.client).is_empty());
-    pair.server.drive(pair.now, BUDGET).unwrap();
+    pair.server.drive_step(pair.now, BUDGET);
     assert!(!pair.to_client.is_empty());
     pair.client_ctrl.set_blocked(true); pair.step();
     assert_eq!(drain_events(&mut pair.client), [Event::Connected(client)]);
@@ -58,7 +58,7 @@ fn connected_and_readable_arrive_while_acks_are_reserved() {
     let (client, server) = pair.connect_drained(true);
     pair.client_ctrl.set_blocked(true);
     write_ok(&mut pair.server, server, &[7; 600]);
-    pair.server.drive(pair.now, BUDGET).unwrap();
+    pair.server.drive_step(pair.now, BUDGET);
     assert!(!pair.to_client.is_empty());
     pair.step();
     assert!(pair.client.readiness(client).unwrap().readable && drain_events(&mut pair.client) == [Event::Readable(client)]);
@@ -140,7 +140,7 @@ fn shutdown_close_abort_listener_close_and_child_accept_respect_reservation() {
     let mut pair = Pair::new();
     pair.client_ctrl.set_blocked(true);
     let client = pair.client.connect(pair.server_addr).unwrap();
-    pair.now += MS; pair.client.drive(pair.now, BUDGET).unwrap();
+    pair.now += MS; pair.client.drive_step(pair.now, BUDGET);
     pair.client.shutdown_write(client).unwrap();
     assert!(drain_events(&mut pair.client).is_empty());
     pair.client_ctrl.set_blocked(false); pair.steps(3);
@@ -175,11 +175,11 @@ fn shutdown_close_abort_listener_close_and_child_accept_respect_reservation() {
     let mut pair = Pair::new();
     let client = pair.client.connect(pair.server_addr).unwrap();
     pair.client.set_nodelay(client, true).unwrap();
-    pair.now += MS; pair.client.drive(pair.now, BUDGET).unwrap(); pair.server.drive(pair.now, BUDGET).unwrap();
-    pair.now += MS; pair.client.drive(pair.now, BUDGET).unwrap();
+    pair.now += MS; pair.client.drive_step(pair.now, BUDGET); pair.server.drive_step(pair.now, BUDGET);
+    pair.now += MS; pair.client.drive_step(pair.now, BUDGET);
     assert_eq!(drain_events(&mut pair.client), [Event::Connected(client)]);
-    write_ok(&mut pair.client, client, &[2; 100]); pair.client.drive(pair.now, BUDGET).unwrap();
-    pair.server_ctrl.set_blocked(true); pair.server.drive(pair.now, BUDGET).unwrap();
+    write_ok(&mut pair.client, client, &[2; 100]); pair.client.drive_step(pair.now, BUDGET);
+    pair.server_ctrl.set_blocked(true); pair.server.drive_step(pair.now, BUDGET);
     assert!(pair.to_client.is_empty() && drain_events(&mut pair.server) == [Event::Acceptable(pair.listener)]);
     let server = pair.server.accept(pair.listener).unwrap();
     assert!(matches!(pair.server.try_read(server, &mut [0; 1024]), Ok(ReadOutcome::Data { len: 100, .. })));

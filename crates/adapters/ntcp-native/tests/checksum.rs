@@ -23,8 +23,8 @@ impl Lan {
         let (listener, client) = (a.network.listen(LISTEN, 4).unwrap(), b.network.connect(SocketAddr::new(A_IP.into(), LISTEN)).unwrap());
         for _ in 0..32 {
             now += TICK;
-            a.network.drive(now, BUDGET).unwrap(); b.incoming.extend(a.sent());
-            b.network.drive(now, BUDGET).unwrap(); a.incoming.extend(b.sent());
+            a.network.drive_step(now, BUDGET); b.incoming.extend(a.sent());
+            b.network.drive_step(now, BUDGET); a.incoming.extend(b.sent());
         }
         let server = a.network.accept(listener).unwrap();
         b.network.set_nodelay(client, true).unwrap();
@@ -32,12 +32,12 @@ impl Lan {
     }
     fn peer_data(&mut self, data: &[u8]) -> Vec<u8> {
         write_ok(&mut self.b.network, self.client, data);
-        self.now += TICK; self.b.network.drive(self.now, BUDGET).unwrap();
+        self.now += TICK; self.b.network.drive_step(self.now, BUDGET);
         let mut sent = self.b.sent(); assert_eq!(sent.len(), 1); sent.pop().unwrap()
     }
     fn deliver_all(&mut self, pkts: &[Vec<u8>], l4: RxChecksum) -> Vec<u8> {
         self.a.incoming.extend_with_csum(pkts.iter().cloned(), l4);
-        self.now += TICK; self.a.network.drive(self.now, BUDGET).unwrap(); self.a.outgoing.clear();
+        self.now += TICK; self.a.network.drive_step(self.now, BUDGET); self.a.outgoing.clear();
         read_all(&mut self.a.network, self.server)
     }
     fn deliver(&mut self, pkt: &[u8], l4: RxChecksum) -> Vec<u8> { self.deliver_all(&[pkt.to_vec()], l4) }
@@ -83,15 +83,15 @@ fn rx_checksum_verdicts_reassembly_and_handoff_verification() {
     let (client, mut now) = (peer.network.connect_from(SocketAddr::new(A_IP.into(), LISTEN), Some(port)).unwrap(), 0);
     for _ in 0..32 {
         now += TICK;
-        for m in &mut members { m.network.drive(now, BUDGET).unwrap(); peer.incoming.extend(m.sent()); }
-        peer.network.drive(now, BUDGET).unwrap();
+        for m in &mut members { m.network.drive_step(now, BUDGET); peer.incoming.extend(m.sent()); }
+        peer.network.drive_step(now, BUDGET);
         members[0].incoming.extend_with_csum(peer.sent(), RxChecksum::Good);
     }
     members[1].network.accept(listener).unwrap();
     write_ok(&mut peer.network, client, b"handed");
-    now += TICK; peer.network.drive(now, BUDGET).unwrap();
+    now += TICK; peer.network.drive_step(now, BUDGET);
     members[0].incoming.push_with_csum(corrupt_tcp(&peer.sent().pop().unwrap()), RxChecksum::Good);
-    for m in &mut members { now += TICK; m.network.drive(now, BUDGET).unwrap(); m.sent(); }
+    for m in &mut members { now += TICK; m.network.drive_step(now, BUDGET); m.sent(); }
     let (sender, owner) = (members[0].network.stack_counters(), members[1].network.stack_counters());
     assert_eq!((sender.handed_off, sender.tcp_checksum_errors, owner.tcp_checksum_errors), (owner.handoffs_received, 0, 1));
 }
@@ -107,9 +107,9 @@ fn offloaded_tcp_checksums_leave_as_software_computes_them() {
             now += TICK;
             if written < data.len() { written += write_all(&mut a.network, client, &data[written..]); }
             if round == 300 { a.network.close(client).unwrap(); }
-            a.network.drive(now, BUDGET).unwrap();
+            a.network.drive_step(now, BUDGET);
             let frames = a.sent(); sent.extend(frames.iter().cloned()); b.incoming.extend(frames);
-            b.network.drive(now, BUDGET).unwrap(); a.incoming.extend(b.sent());
+            b.network.drive_step(now, BUDGET); a.incoming.extend(b.sent());
             server = server.or_else(|| b.network.accept(listener).ok());
             if let Some(s) = server { read_all(&mut b.network, s); }
         }

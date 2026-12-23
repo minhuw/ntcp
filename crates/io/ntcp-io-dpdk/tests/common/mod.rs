@@ -5,13 +5,32 @@ use ntcp_io::{
     TransmitRequest, TxChunk, TxChunkSource, TxOutcome, TxPacket,
 };
 use ntcp_io_dpdk::{Eal, HostedQueue, Port};
-use ntcp_native::{EthernetNextHop, Link, Network, NetworkConfig, WorkBudget};
+use ntcp_native::{ConnId, EthernetNextHop, Link, Network, NetworkConfig, WorkBudget, WriteOptions};
 use std::{
     cell::RefCell,
     ffi::{CString, c_char, c_void},
     rc::Rc,
     sync::{Arc, atomic::{AtomicUsize, Ordering}},
 };
+
+/// For a test that steps its networks itself and asserts on them after the step: it has no sleep
+/// to decide on, so it drops the report of what is left to do.
+pub trait Stepped {
+    fn drive_step(&mut self, now: u64, budget: WorkBudget);
+    fn push_step(&mut self, id: ConnId, now: u64);
+    /// A write that has to be taken whole.
+    fn write_whole(&mut self, id: ConnId, data: &[u8], options: WriteOptions);
+}
+impl<P: PacketIo> Stepped for Network<P> {
+    #[track_caller]
+    fn drive_step(&mut self, now: u64, budget: WorkBudget) { let _report = self.drive(now, budget).unwrap(); }
+    #[track_caller]
+    fn push_step(&mut self, id: ConnId, now: u64) { let _report = self.push(id, now).unwrap(); }
+    #[track_caller]
+    fn write_whole(&mut self, id: ConnId, data: &[u8], options: WriteOptions) {
+        assert_eq!(self.try_write(id, data, options).unwrap().accepted, data.len());
+    }
+}
 
 pub struct Received {
     pub frame: RxFrame,
@@ -258,8 +277,8 @@ pub fn teardown_cross(
 ) {
     for step in 1..64u64 {
         let t = now + step * 1_000;
-        a.drive(t, budget).unwrap();
-        b.drive(t, budget).unwrap();
+        a.drive_step(t, budget);
+        b.drive_step(t, budget);
     }
     drop((a, b));
     let mut drain_buf = vec![0u8; drain_len];

@@ -74,8 +74,8 @@ fn time_wait_syn_options_and_rto_floor_match_linux_defaults() {
     pair.server.close(accepted).unwrap();
     let began = loop { pair.step(); if pair.client.stack_counters().time_wait_connections == 1 { break pair.now; } assert!(pair.now < 4 * SECOND); };
     let end = began + 60 * SECOND;
-    pair.client.drive(end - 1, BUDGET).unwrap(); assert_eq!(pair.client.stack_counters().time_wait_connections, 1);
-    pair.client.drive(end, BUDGET).unwrap(); assert_eq!(pair.client.stack_counters().time_wait_connections, 0);
+    pair.client.drive_step(end - 1, BUDGET); assert_eq!(pair.client.stack_counters().time_wait_connections, 1);
+    pair.client.drive_step(end, BUDGET); assert_eq!(pair.client.stack_counters().time_wait_connections, 0);
 
     let mut pair = make_pair(|_| {});
     let (id, accepted) = (pair.client.connect_from(pair.server_addr, Some(40_000)).unwrap(), pair.accept());
@@ -87,7 +87,7 @@ fn time_wait_syn_options_and_rto_floor_match_linux_defaults() {
     assert_eq!((pair.server.stack_counters().time_wait_connections, pair.client.stack_counters().time_wait_connections), (1, 0));
     let sent_before = pair.server_ctrl.lock().sent.len();
     pair.to_server.push(old_syn);
-    for _ in 0..20 { pair.now += MS; pair.server.drive(pair.now, BUDGET).unwrap(); }
+    for _ in 0..20 { pair.now += MS; pair.server.drive_step(pair.now, BUDGET); }
     pair.to_client.clear();
     let ans = pair.server_ctrl.sent_snapshot()[sent_before..].to_vec();
     assert!((ans.len(), tcp_flags(&ans[0]), tcp_payload_len(&ans[0])) == (1, ACK, 0) && !pair.server.acceptable(pair.listener).unwrap());
@@ -101,7 +101,7 @@ fn time_wait_syn_options_and_rto_floor_match_linux_defaults() {
 fn exchange_reclaims_send_storage_and_jumbo_mtu_clamps_to_peer_mss() {
     const N: usize = 64;
     let mut pair = make_pair(|c| c.tcp.max_connections = N);
-    pair.server.close_listener(pair.listener).unwrap(); pair.server.drive(1, BUDGET).unwrap();
+    pair.server.close_listener(pair.listener).unwrap(); pair.server.drive_step(1, BUDGET);
     let listener = pair.server.listen(PORT, N).unwrap();
     let clients: Vec<_> = (0..N).map(|_| pair.client.connect(pair.server_addr).unwrap()).collect();
     let mut accepted = Vec::new();

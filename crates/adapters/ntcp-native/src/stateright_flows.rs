@@ -25,6 +25,7 @@
 
 use crate::driver::RetainedQueueInternalSnap;
 use crate::flows::SharedFlowsInternalSnap;
+use crate::test_support::Stepped;
 use crate::{
     ConnId, DEFAULT_FLOW_KEY, DriveReport, Error, EthernetNextHop, Event, FlowOwnership, Link,
     ListenerId, Network, NetworkConfig, NetworkInternalSnap, ReadOutcome, Result,
@@ -187,6 +188,11 @@ impl MockStation {
     fn drive(&mut self, now: u64) -> DriveReport {
         self.now = now;
         self.network.drive(now, BUDGET).unwrap()
+    }
+    #[track_caller]
+    fn step(&mut self, now: u64) {
+        self.now = now;
+        self.network.drive_step(now, BUDGET);
     }
     fn sent(&self) -> Vec<Vec<u8>> {
         self.outgoing.drain()
@@ -776,7 +782,7 @@ impl RealSharedFlowsRebindBfsModel {
                 }
                 RealSharedFlowsAction::DriveW0 => {
                     now += MS;
-                    w0.network.drive(now, BUDGET).unwrap();
+                    w0.network.drive_step(now, BUDGET);
                     forward_server_tx(w0.sent(), &cli.incoming, &mut server_emitted_rst);
                     if let Some((lid, _)) = active_listener {
                         while w0.network.accept(lid).is_ok() {
@@ -792,7 +798,7 @@ impl RealSharedFlowsRebindBfsModel {
                 }
                 RealSharedFlowsAction::DriveW1 => {
                     now += MS;
-                    w1.network.drive(now, BUDGET).unwrap();
+                    w1.network.drive_step(now, BUDGET);
                     forward_server_tx(w1.sent(), &cli.incoming, &mut server_emitted_rst);
                 }
                 RealSharedFlowsAction::ClientSynToW0 => {
@@ -804,7 +810,7 @@ impl RealSharedFlowsRebindBfsModel {
                         )
                         .unwrap();
                     now += MS;
-                    cli.network.drive(now, BUDGET).unwrap();
+                    cli.network.drive_step(now, BUDGET);
                     for f in cli.sent() {
                         w0.incoming.push(f);
                     }
@@ -819,7 +825,7 @@ impl RealSharedFlowsRebindBfsModel {
                         )
                         .unwrap();
                     now += MS;
-                    cli.network.drive(now, BUDGET).unwrap();
+                    cli.network.drive_step(now, BUDGET);
                     for f in cli.sent() {
                         w1.incoming.push(f);
                     }
@@ -830,13 +836,13 @@ impl RealSharedFlowsRebindBfsModel {
                 }
                 RealSharedFlowsAction::RelayWireAndDrive => {
                     now += MS;
-                    cli.network.drive(now, BUDGET).unwrap();
+                    cli.network.drive_step(now, BUDGET);
                     route_cli_tx(cli.sent(), &w0.incoming, &w1.incoming);
                     now += MS;
-                    w1.network.drive(now, BUDGET).unwrap();
+                    w1.network.drive_step(now, BUDGET);
                     forward_server_tx(w1.sent(), &cli.incoming, &mut server_emitted_rst);
                     now += MS;
-                    w0.network.drive(now, BUDGET).unwrap();
+                    w0.network.drive_step(now, BUDGET);
                     forward_server_tx(w0.sent(), &cli.incoming, &mut server_emitted_rst);
                     if let Some((lid, _)) = active_listener {
                         while w0.network.accept(lid).is_ok() {
@@ -1495,7 +1501,7 @@ impl RealFlowOwnershipBfsModel {
                 );
                 w1.incoming.push(syn);
                 now += MS;
-                w1.drive(now);
+                w1.step(now);
                 let sa = w1.sent().into_iter().next().expect("filler SYN-ACK");
                 if i == 0 {
                     f0_iss = parse_ipv4_tcp_header(&sa).sequence;
@@ -1513,9 +1519,9 @@ impl RealFlowOwnershipBfsModel {
                 &[],
             ));
             now += MS;
-            w0.drive(now);
+            w0.step(now);
             now += MS;
-            w1.drive(now);
+            w1.step(now);
             let sa = w1.sent().into_iter().next().expect("overflow cookie SYN-ACK");
             cookie_acks[0] = parse_ipv4_tcp_header(&sa).sequence.wrapping_add(1);
             // RST filler 0 so W1's SYN queue drops to 1/2 (clears LISTENER_STATELESS_SYN).
@@ -1529,7 +1535,7 @@ impl RealFlowOwnershipBfsModel {
                 &[],
             ));
             now += MS;
-            w1.drive(now);
+            w1.step(now);
             let _ = w1.sent();
             let _ = w0.sent();
         } else {
@@ -1545,9 +1551,9 @@ impl RealFlowOwnershipBfsModel {
                     &[],
                 ));
                 now += MS;
-                w0.drive(now);
+                w0.step(now);
                 now += MS;
-                w1.drive(now);
+                w1.step(now);
                 let sa = w1.sent().into_iter().next().expect("always cookie SYN-ACK");
                 cookie_acks[f] = parse_ipv4_tcp_header(&sa).sequence.wrapping_add(1);
             }
@@ -1745,8 +1751,7 @@ impl RealFlowOwnershipBfsModel {
                     now += MS;
                     w0_needs_close_reclaim = false;
                     w0.network
-                        .drive(now, WorkBudget::new(rx_budget, 32, 32, 32))
-                        .unwrap();
+                        .drive_step(now, WorkBudget::new(rx_budget, 32, 32, 32));
                     count_rsts(w0.sent(), &mut server_rst_count);
                     harvest_worker(
                         0,
@@ -1812,8 +1817,7 @@ impl RealFlowOwnershipBfsModel {
                     now += MS;
                     w1_needs_close_reclaim = false;
                     w1.network
-                        .drive(now, WorkBudget::new(rx_budget, 32, 32, 32))
-                        .unwrap();
+                        .drive_step(now, WorkBudget::new(rx_budget, 32, 32, 32));
                     count_rsts(w1.sent(), &mut server_rst_count);
                     harvest_worker(
                         1,
@@ -2362,7 +2366,7 @@ impl RealRetainedQueueBfsModel {
                 &[],
             ));
             now += MS;
-            w0.drive(now);
+            w0.step(now);
             let sa = w0.sent().into_iter().next().expect("handshake SYN-ACK");
             let sa_hdr = parse_ipv4_tcp_header(&sa);
             ack_num[i] = sa_hdr.sequence.wrapping_add(1);
@@ -2377,7 +2381,7 @@ impl RealRetainedQueueBfsModel {
                 &[],
             ));
             now += MS;
-            w0.drive(now);
+            w0.step(now);
             let _ = w0.sent();
             let cid = w0.network.accept(l0).expect("accept established connection");
             assert_eq!(
@@ -2398,8 +2402,7 @@ impl RealRetainedQueueBfsModel {
         w0.ctrl.set_blocked_ports(blocked_mask, self.client_ports);
         for &cid in &conns {
             w0.network
-                .try_write(cid, b"hold", WriteOptions::default())
-                .unwrap();
+                .write_whole(cid, b"hold", WriteOptions::default());
         }
         now += MS;
         let rep = w0.drive(now);
@@ -2446,15 +2449,14 @@ impl RealRetainedQueueBfsModel {
                         // Route owner 2's packet via sibling W1 -> SharedFlows inbox -> W0.retained!
                         w1.incoming.push(pkt);
                         now += MS;
-                        w1.drive(now);
+                        w1.step(now);
                         let _ = w1.sent();
                     } else {
                         w0.incoming.push(pkt);
                     }
                     now += MS;
                     w0.network
-                        .drive(now, WorkBudget::new(16, 16, 16, 16))
-                        .unwrap();
+                        .drive_step(now, WorkBudget::new(16, 16, 16, 16));
                     let _ = w0.sent();
                     let added = drain_reads(&mut w0, &mut delivered);
                     if added != 0 {
@@ -2477,8 +2479,7 @@ impl RealRetainedQueueBfsModel {
                     w0.ctrl.set_blocked_ports(blocked_mask, self.client_ports);
                     now += MS;
                     w0.network
-                        .drive(now, WorkBudget::new(0, 16, 16, 16))
-                        .unwrap();
+                        .drive_step(now, WorkBudget::new(0, 16, 16, 16));
                     let _ = w0.sent();
                     assert!(!w0.network.is_conn_output_reserved(conns[owner]));
                     consecutive_unblocked_budget1_stalls = 0;
@@ -2496,8 +2497,7 @@ impl RealRetainedQueueBfsModel {
                     let pre_owner2_len = delivered[2].len();
                     now += MS;
                     w0.network
-                        .drive(now, WorkBudget::new(budget, 16, 16, 16))
-                        .unwrap();
+                        .drive_step(now, WorkBudget::new(budget, 16, 16, 16));
                     let _ = w0.sent();
                     let added = drain_reads(&mut w0, &mut delivered);
                     if budget == 1 && had_unblocked_retained {
@@ -3371,7 +3371,7 @@ impl RealNetworkListenerCloseSharedFlowsBfsModel {
                 }
                 NetCloseAction::DriveW0 => {
                     now += MS;
-                    w0.drive(now);
+                    w0.step(now);
                     inspect_tx(
                         w0.sent(),
                         l1_closed,
@@ -3388,7 +3388,7 @@ impl RealNetworkListenerCloseSharedFlowsBfsModel {
                 }
                 NetCloseAction::DriveW1 => {
                     now += MS;
-                    w1.drive(now);
+                    w1.step(now);
                     inspect_tx(
                         w1.sent(),
                         l1_closed,
@@ -3979,7 +3979,7 @@ fn model7_real_network_close_listener_no_stale_synack_conformance() {
                             let p0 = 45_000u16;
                             pre_ports.push(p0);
                             st.deliver(&[make_syn_frame(p0, 10_000)]);
-                            st.drive(now);
+                            st.step(now);
                             now += MS;
                             for i in 1..num_syns {
                                 let p = 45_000 + i;
@@ -3987,7 +3987,7 @@ fn model7_real_network_close_listener_no_stale_synack_conformance() {
                                 st.deliver(&[make_syn_frame(p, 10_000 + u32::from(i) * 1_000)]);
                             }
                             if num_syns > 1 {
-                                st.drive(now);
+                                st.step(now);
                                 now += MS;
                             }
                         } else {
@@ -3997,7 +3997,7 @@ fn model7_real_network_close_listener_no_stale_synack_conformance() {
                                 st.deliver(&[make_syn_frame(p, 10_000 + u32::from(i) * 1_000)]);
                             }
                             let rx_only = WorkBudget::new(32, 0, 0, 0);
-                            st.network.drive(now, rx_only).unwrap();
+                            st.network.drive_step(now, rx_only);
                             now += MS;
                         }
                         let _ = st.sent();
@@ -4014,7 +4014,7 @@ fn model7_real_network_close_listener_no_stale_synack_conformance() {
                         st.ctrl.set_blocked(false);
                         for step in 0..8u64 {
                             now += MS;
-                            st.drive(now);
+                            st.step(now);
                             for frame in st.sent() {
                                 if ethertype(&frame) != 0x0800 {
                                     continue;
@@ -4089,7 +4089,7 @@ fn shared_arp_neighbor_hold_lifecycle_conformance() {
             &tcp_packet(IpAddr::V4(silent_peer), IpAddr::V4(local_ip), 50_001, 8080, 100, 0, SYN, &[]),
         );
         st.deliver(&[syn_silent]);
-        st.drive(10 * MS);
+        st.step(10 * MS);
         let sent1 = st.sent();
         assert!(
             arps(&sent1).iter().any(|(_, a)| a.target_ip == silent_peer),
@@ -4097,7 +4097,7 @@ fn shared_arp_neighbor_hold_lifecycle_conformance() {
         );
 
         st.network.close_listener(l1).unwrap();
-        st.drive(11 * MS);
+        st.step(11 * MS);
         let _ = st.sent();
 
         let _l2 = st.network.listen(8080, 4).unwrap();
@@ -4108,7 +4108,7 @@ fn shared_arp_neighbor_hold_lifecycle_conformance() {
             &tcp_packet(IpAddr::V4(good_peer), IpAddr::V4(local_ip), 50_002, 8080, 200, 0, SYN, &[]),
         );
         st.deliver(&[syn_good]);
-        st.drive(12 * MS);
+        st.step(12 * MS);
         let sent2 = st.sent();
         let nqf = st.network.stack_counters().drops.get(DropReason::NeighQueueFull);
         let asked_good = arps(&sent2).iter().any(|(_, a)| a.target_ip == good_peer);
@@ -4119,7 +4119,7 @@ fn shared_arp_neighbor_hold_lifecycle_conformance() {
             ));
         } else {
             st.deliver(&[arp_frame(MAC_A, &arp_reply(good_mac, good_peer, MAC_A, local_ip))]);
-            st.drive(13 * MS);
+            st.step(13 * MS);
             let sent3 = st.sent();
             if eth_ipv4(&sent3).is_empty() {
                 violations.push(
@@ -4147,19 +4147,19 @@ fn shared_arp_neighbor_hold_lifecycle_conformance() {
             .network
             .connect(SocketAddr::new(IpAddr::V4(silent_peer), 80))
             .unwrap();
-        st.drive(10 * MS);
+        st.step(10 * MS);
         let sent1 = st.sent();
         assert!(arps(&sent1).iter().any(|(_, a)| a.target_ip == silent_peer));
 
         st.network.abort(c1).unwrap();
-        st.drive(11 * MS);
+        st.step(11 * MS);
         let _ = st.sent();
 
         let _c2 = st
             .network
             .connect(SocketAddr::new(IpAddr::V4(good_peer), 80))
             .unwrap();
-        st.drive(12 * MS);
+        st.step(12 * MS);
         let sent2 = st.sent();
         let nqf = st.network.stack_counters().drops.get(DropReason::NeighQueueFull);
         let asked_good = arps(&sent2).iter().any(|(_, a)| a.target_ip == good_peer);
@@ -4170,7 +4170,7 @@ fn shared_arp_neighbor_hold_lifecycle_conformance() {
             ));
         } else {
             st.deliver(&[arp_frame(MAC_A, &arp_reply(good_mac, good_peer, MAC_A, local_ip))]);
-            st.drive(13 * MS);
+            st.step(13 * MS);
             if eth_ipv4(&st.sent()).is_empty() {
                 violations.push(
                     "[Shared-ARP Case 2: active abort] good_peer SYN was not sent after ARP reply".into(),
@@ -4201,11 +4201,11 @@ fn shared_arp_neighbor_hold_lifecycle_conformance() {
             .network
             .connect(SocketAddr::new(IpAddr::V4(silent_peer), 80))
             .unwrap();
-        st.drive(10 * MS);
+        st.step(10 * MS);
         let _ = st.sent();
 
         st.deliver(&[arp_frame(MAC_A, &arp_reply(good_mac, good_peer, MAC_A, local_ip))]);
-        st.drive(11 * MS);
+        st.step(11 * MS);
         let sent_good = st.sent();
         assert!(
             !eth_ipv4(&sent_good).is_empty(),
@@ -4213,14 +4213,14 @@ fn shared_arp_neighbor_hold_lifecycle_conformance() {
         );
 
         st.network.abort(c_silent).unwrap();
-        st.drive(12 * MS);
+        st.step(12 * MS);
         let _ = st.sent();
 
         let _c_third = st
             .network
             .connect(SocketAddr::new(IpAddr::V4(third_peer), 80))
             .unwrap();
-        st.drive(13 * MS);
+        st.step(13 * MS);
         let sent3 = st.sent();
         let nqf = st.network.stack_counters().drops.get(DropReason::NeighQueueFull);
         let asked_third = arps(&sent3).iter().any(|(_, a)| a.target_ip == third_peer);
@@ -4231,7 +4231,7 @@ fn shared_arp_neighbor_hold_lifecycle_conformance() {
             ));
         } else {
             st.deliver(&[arp_frame(MAC_A, &arp_reply(third_mac, third_peer, MAC_A, local_ip))]);
-            st.drive(14 * MS);
+            st.step(14 * MS);
             if eth_ipv4(&st.sent()).is_empty() {
                 violations.push(
                     "[Shared-ARP Case 3: concurrent-wake + abort] third_peer SYN was not sent after ARP reply".into(),

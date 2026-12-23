@@ -1,6 +1,6 @@
 // Tests for handle slot/generation reuse and record-event draining.
 use super::*;
-use crate::test_support::{BUDGET, Queue, TestIo, drain_all_events};
+use crate::test_support::{BUDGET, Queue, Stepped, TestIo, drain_all_events};
 use std::net::{IpAddr, SocketAddr};
 
 fn peer() -> SocketAddr { SocketAddr::from(([10, 76, 0, 2], 9000)) }
@@ -16,7 +16,7 @@ fn pair() -> (Network<TestIo>, Network<TestIo>) {
 }
 fn drive_both(a: &mut Network<TestIo>, b: &mut Network<TestIo>, now: u64, drain: bool) {
     for net in [a, b] {
-        net.drive(now, BUDGET).unwrap();
+        net.drive_step(now, BUDGET);
         if drain { drain_all_events(net); }
     }
 }
@@ -90,7 +90,7 @@ fn record_events_share_the_legacy_stream_and_preserve_unbound_handles() {
     assert_eq!(r.written, 2);
     for id in [first, second] {
         assert!(legacy[..r.written].contains(&Event::Connected(id)));
-        client.try_write(id, b"data", WriteOptions::default()).unwrap();
+        client.write_whole(id, b"data", WriteOptions::default());
     }
     drive_both(&mut client, &mut server, 4000, false);
     let readable = drain_rec(&mut server).0;
@@ -117,12 +117,12 @@ fn reused_slot_starts_unbound_and_short_drains_preserve_order() {
     net.bind_record(old, key).unwrap();
     net.abort(old).unwrap();
     assert!(matches!(net.bind_record(old, key), Err(Error::InvalidHandle)));
-    net.drive(1000, BUDGET).unwrap();
+    net.drive_step(1000, BUDGET);
     assert!(matches!(
         drain_rec(&mut net).0.as_slice(),
         [Event::Closed { connection: RecordTarget::Bound(k), .. }] if *k == key
     ));
-    net.drive(2000, BUDGET).unwrap();
+    net.drive_step(2000, BUDGET);
     let new = net.connect(peer()).unwrap();
     assert!(new.slot() == old.slot() && new.generation() != old.generation());
     assert!(matches!(net.bind_record(old, key), Err(Error::InvalidHandle)));

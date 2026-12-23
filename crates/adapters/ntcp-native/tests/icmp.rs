@@ -22,7 +22,7 @@ fn make_station(layer: PacketLayer, local: IpAddr, set: impl FnOnce(&mut Network
 fn exchange(s: &mut Station, frames: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
     s.incoming.extend(frames);
     s.now += 100;
-    s.network.drive(s.now, ICMP_BUDGET).unwrap();
+    s.network.drive_step(s.now, ICMP_BUDGET);
     s.sent()
 }
 fn icmp4_payload(pkt: &[u8]) -> Vec<u8> {

@@ -547,6 +547,24 @@ pub fn read_all<P: PacketIo>(net: &mut Network<P>, id: ConnId) -> Vec<u8> {
 pub fn write_all<P: PacketIo>(net: &mut Network<P>, id: ConnId, data: &[u8]) -> usize {
     match net.try_write(id, data, WriteOptions::default()) { Ok(r) => r.accepted, Err(e) if e.is_would_block() => 0, Err(e) => panic!("write_all: {e:?}") }
 }
+/// For a test that steps its networks itself and asserts on them after the step: it has no sleep
+/// to decide on, so it drops the report of what is left to do.
+pub trait Stepped {
+    fn drive_step(&mut self, now: u64, budget: WorkBudget);
+    fn push_step(&mut self, id: ConnId, now: u64);
+    /// A write that has to be taken whole.
+    fn write_whole(&mut self, id: ConnId, data: &[u8], options: WriteOptions);
+}
+impl<P: PacketIo> Stepped for Network<P> {
+    #[track_caller]
+    fn drive_step(&mut self, now: u64, budget: WorkBudget) { let _report = self.drive(now, budget).unwrap(); }
+    #[track_caller]
+    fn push_step(&mut self, id: ConnId, now: u64) { let _report = self.push(id, now).unwrap(); }
+    #[track_caller]
+    fn write_whole(&mut self, id: ConnId, data: &[u8], options: WriteOptions) {
+        assert_eq!(self.try_write(id, data, options).unwrap().accepted, data.len());
+    }
+}
 pub fn write_ok<P: PacketIo>(net: &mut Network<P>, id: ConnId, data: &[u8]) -> usize { net.try_write(id, data, WriteOptions::default()).unwrap().accepted }
 pub fn base_config(addr: IpAddr) -> NetworkConfig { let mut c = NetworkConfig::new(addr, 1500); (c.tcp.max_connections, c.tcp.max_listeners) = (8, 2); c }
 pub fn eth_arp_config(local: Ipv4Addr, mac: [u8; 6], gateway: Option<Ipv4Addr>) -> NetworkConfig {
@@ -567,6 +585,8 @@ impl Station {
         Self { network: Network::new(config, wire, secret, 0).unwrap(), incoming, outgoing, ctrl, now: 0 }
     }
     pub fn drive(&mut self, now: u64) -> DriveReport { self.now = now; self.network.drive(now, BUDGET).unwrap() }
+    #[track_caller]
+    pub fn step(&mut self, now: u64) { self.now = now; self.network.drive_step(now, BUDGET); }
     pub fn sent(&self) -> Vec<Vec<u8>> { self.outgoing.drain() }
     pub fn deliver(&self, frames: &[Vec<u8>]) { self.incoming.extend(frames.iter().cloned()); }
 }
@@ -601,7 +621,7 @@ impl Pair {
         let (a, b): (IpAddr, IpAddr) = if ipv6 { ("2001:db8::1".parse().unwrap(), "2001:db8::2".parse().unwrap()) } else { ([10, 75, 0, 1].into(), [10, 75, 0, 2].into()) };
         Self::build_addrs(a, b, ethernet, adj_c, adj_s, adj_wc, adj_ws)
     }
-    pub fn step(&mut self) { self.now += self.step_us; self.client.drive(self.now, self.budget).unwrap(); self.server.drive(self.now, self.budget).unwrap(); }
+    pub fn step(&mut self) { self.now += self.step_us; self.client.drive_step(self.now, self.budget); self.server.drive_step(self.now, self.budget); }
     pub fn steps(&mut self, n: usize) { for _ in 0..n { self.step(); } }
     pub fn step_draining(&mut self) { self.step(); drain_events(&mut self.client); drain_events(&mut self.server); }
     pub fn accept(&mut self) -> ConnId { self.accept_from(self.listener) }

@@ -58,7 +58,7 @@ fn a_sleeping_caller_sleeps_while_the_link_is_down_and_goes_on_after_it() {
         if what == "a retransmission" {
             pair.client_ctrl.lock().lose_all = true;
             write_ok(&mut pair.client, client, b"lost");
-            pair.client.push(client, pair.now).unwrap();
+            pair.client.push_step(client, pair.now);
             pair.client_ctrl.lock().lose_all = false;
         }
         pair.client_ctrl.set_tx_mode(TxMode::Down);
@@ -68,9 +68,9 @@ fn a_sleeping_caller_sleeps_while_the_link_is_down_and_goes_on_after_it() {
             _ => { write_ok(&mut pair.client, client, b"later"); }
         }
         if what == "retained input" {
-            pair.client.drive(pair.now, BUDGET).unwrap();
+            pair.client.drive_step(pair.now, BUDGET);
             write_ok(&mut pair.server, server, b"input");
-            pair.server.drive(pair.now, BUDGET).unwrap();
+            pair.server.drive_step(pair.now, BUDGET);
         }
         assert_slept(sleep_through(&mut pair.client, &mut pair.now), what);
         pair.client_ctrl.set_tx_mode(TxMode::Submit);
@@ -85,7 +85,7 @@ fn a_sleeping_caller_sleeps_while_the_link_is_down_and_goes_on_after_it() {
     a.network.connect(([10, 0, 0, 2], 80).into()).unwrap();
     assert_slept(sleep_through(&mut a.network, &mut a.now), "an ARP request");
     a.ctrl.set_tx_mode(TxMode::Submit);
-    a.drive(a.now + MS);
+    a.step(a.now + MS);
     assert_eq!(arps(&a.sent()).len(), 1);
 }
 
@@ -106,25 +106,25 @@ fn a_sleeping_caller_sleeps_while_the_driver_keeps_staged_frames() {
     let mut now = 0;
     let mut step = |client: &mut Network<BurstWire>, server: &mut Network<BurstWire>, now: &mut u64| {
         *now += MS;
-        client.drive(*now, BUDGET).unwrap();
-        server.drive(*now, BUDGET).unwrap();
+        client.drive_step(*now, BUDGET);
+        server.drive_step(*now, BUDGET);
     };
     for _ in 0..5 { step(&mut client, &mut server, &mut now); }
     let s = server.accept(listener).unwrap();
     for i in 0..20u8 {
         write_ok(&mut client, c, &[i; 64]);
-        client.push(c, now).unwrap();
+        client.push_step(c, now);
         step(&mut client, &mut server, &mut now);
         assert_eq!(read_all(&mut server, s), [i; 64]);
         write_ok(&mut server, s, &[i; 64]);
-        server.push(s, now).unwrap();
+        server.push_step(s, now);
         step(&mut client, &mut server, &mut now);
         assert_eq!(read_all(&mut client, c), [i; 64]);
     }
     assert!(client.fast_path_active_flows() == 1);
     ctrl.set_tx_mode(TxMode::Down);
     write_ok(&mut client, c, b"staged");
-    client.push(c, now).unwrap();
+    client.push_step(c, now);
     assert_slept(sleep_through(&mut client, &mut now), "staged");
     ctrl.set_tx_mode(TxMode::Submit);
     let mut got = Vec::new();

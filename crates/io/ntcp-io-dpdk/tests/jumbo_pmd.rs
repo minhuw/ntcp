@@ -1,6 +1,6 @@
 mod common;
 
-use common::{CrossQueue, init_ring_eal, make_cross_net_cfg, pools, teardown_cross};
+use common::{CrossQueue, Stepped, init_ring_eal, make_cross_net_cfg, pools, teardown_cross};
 use ntcp_io::PacketIo;
 use ntcp_io_dpdk::{Eal, Port, PortConfig};
 use ntcp_native::{
@@ -50,37 +50,37 @@ fn dpdk_mtu_9000_bidirectional_fast_path(eal: &'static Eal) {
 
     let sid = loop {
         now += 1_000;
-        client.drive(now, budget).unwrap();
-        server.drive(now, budget).unwrap();
+        client.drive_step(now, budget);
+        server.drive_step(now, budget);
         if let Ok(s) = server.accept(listener) { break s; }
         assert!(now < 2_000_000, "handshake did not complete");
     };
     now += 1_000;
-    client.drive(now, budget).unwrap();
-    server.drive(now, budget).unwrap();
+    client.drive_step(now, budget);
+    server.drive_step(now, budget);
     assert_eq!((client.transport_info(cid).unwrap().mss, server.transport_info(sid).unwrap().mss), (8948, 8948));
 
     // Warm up through quick-ACK phase so both sides graduate onto FAST_PATH_OK.
     let mut warmup_buf = [0u8; 64];
     for _ in 0..32 {
         if client.fast_path_stats().active_flows == 1 && server.fast_path_stats().active_flows == 1 { break; }
-        client.try_write(cid, b"w", WriteOptions::default()).unwrap();
+        client.write_whole(cid, b"w", WriteOptions::default());
         now += 1_000;
-        client.push(cid, now).unwrap();
-        client.drive(now, budget).unwrap();
-        server.drive(now, budget).unwrap();
+        client.push_step(cid, now);
+        client.drive_step(now, budget);
+        server.drive_step(now, budget);
         let _ = server.try_read_len(sid, &mut warmup_buf);
 
-        server.try_write(sid, b"k", WriteOptions::default()).unwrap();
+        server.write_whole(sid, b"k", WriteOptions::default());
         now += 1_000;
-        server.push(sid, now).unwrap();
-        client.drive(now, budget).unwrap();
-        server.drive(now, budget).unwrap();
+        server.push_step(sid, now);
+        client.drive_step(now, budget);
+        server.drive_step(now, budget);
         let _ = client.try_read_len(cid, &mut warmup_buf);
 
         now += 50_000;
-        client.drive(now, budget).unwrap();
-        server.drive(now, budget).unwrap();
+        client.drive_step(now, budget);
+        server.drive_step(now, budget);
     }
     assert_eq!((client.fast_path_stats().active_flows, server.fast_path_stats().active_flows), (1, 1));
 
@@ -104,7 +104,7 @@ fn dpdk_mtu_9000_bidirectional_fast_path(eal: &'static Eal) {
             sent_s += r.accepted;
             s_writes += 1;
         }
-        client.drive(now, budget).unwrap();
+        client.drive_step(now, budget);
         loop {
             match client.try_read_len(cid, &mut out) {
                 Ok(n) if n > 0 => { c_rx_hits += 1; c_rx_max = c_rx_max.max(n); got_c.extend_from_slice(&out[..n]); }
@@ -112,7 +112,7 @@ fn dpdk_mtu_9000_bidirectional_fast_path(eal: &'static Eal) {
                 Err(e) => panic!("client read failed: {e:?}"),
             }
         }
-        server.drive(now, budget).unwrap();
+        server.drive_step(now, budget);
         loop {
             match server.try_read_len(sid, &mut out) {
                 Ok(n) if n > 0 => { s_rx_hits += 1; s_rx_max = s_rx_max.max(n); got_s.extend_from_slice(&out[..n]); }
@@ -172,8 +172,8 @@ fn dpdk_mtu_9000_clamps_to_1500_peer_syn_mss(eal: &'static Eal) {
         if sent_l < to_peer.len() && let Ok(r) = local.try_write(cid, &to_peer[sent_l..], WriteOptions::default()) {
             sent_l += r.accepted;
         }
-        local.drive(now, budget).unwrap();
-        peer.drive(now, budget).unwrap();
+        local.drive_step(now, budget);
+        peer.drive_step(now, budget);
         sid = sid.or_else(|| peer.accept(listener).ok());
         if let Some(s) = sid {
             if sent_p < to_local.len() && let Ok(r) = peer.try_write(s, &to_local[sent_p..], WriteOptions::default()) {

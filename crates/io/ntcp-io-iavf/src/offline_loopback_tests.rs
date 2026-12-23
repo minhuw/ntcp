@@ -52,6 +52,10 @@ const SERVER_MAC: [u8; 6] = [0x02, 0x00, 0x00, 0xE8, 0x10, 0x02];
 const POLICY: HugepagePolicy = HugepagePolicy::RegularOnly;
 const BUDGET: WorkBudget = WorkBudget::new(64, 64, 64, 64);
 
+// The tests step their networks themselves: what a report leaves to do is for the next step.
+#[track_caller]
+fn step<P: PacketIo>(net: &mut Network<P>, now: u64) { let _report = net.drive(now, BUDGET).unwrap(); }
+
 fn be16(b: &[u8], off: usize) -> u16 { u16::from_be_bytes([b[off], b[off + 1]]) }
 
 fn ones_sum(data: &[u8], mut sum: u32) -> u32 {
@@ -418,8 +422,8 @@ fn establish<P: PacketIo + AsIavf, Q: PacketIo + AsIavf>(
     let (mut evs, mut sconn, mut connected) = ([Event::NetworkStopped; 32], None, false);
     for _ in 0..40 {
         *now += 1_000_000;
-        client.drive(*now, BUDGET).unwrap();
-        server.drive(*now, BUDGET).unwrap();
+        step(client, *now);
+        step(server, *now);
         pump(client, cs, server, ss);
         let nc = client.drain_events(&mut evs).written;
         connected |= evs[..nc].contains(&Event::Connected(cconn));
@@ -456,9 +460,9 @@ fn stream_counted<P: PacketIo + AsIavf, Q: PacketIo + AsIavf>(
                 }
             }
         }
-        client.drive(*now, BUDGET).unwrap();
+        step(client, *now);
         pump(client, cs, server, ss);
-        server.drive(*now, BUDGET).unwrap();
+        step(server, *now);
         while let Ok(ReadOutcome::Data { len, .. }) = server.try_read(sconn, &mut buf) {
             if len == 0 { break; }
             if server.fast_path_stats().active_flows > 0 { fast_rx += len; }
@@ -471,8 +475,8 @@ fn stream_counted<P: PacketIo + AsIavf, Q: PacketIo + AsIavf>(
     }
     for _ in 0..8 {
         *now += 1_000_000;
-        client.drive(*now, BUDGET).unwrap();
-        server.drive(*now, BUDGET).unwrap();
+        step(client, *now);
+        step(server, *now);
         pump(client, cs, server, ss);
     }
     (received, fast_rx)
@@ -493,16 +497,16 @@ fn echo_rounds<P: PacketIo + AsIavf, Q: PacketIo + AsIavf>(
         let mut received = Vec::with_capacity(len);
         for _ in 0..30 {
             *now += 500_000;
-            client.drive(*now, BUDGET).unwrap();
+            step(client, *now);
             pump(client, cs, server, ss);
-            server.drive(*now, BUDGET).unwrap();
+            step(server, *now);
             while let Ok(ReadOutcome::Data { len, .. }) = server.try_read(sconn, &mut buf) {
                 if len == 0 { break; }
                 assert_eq!(server.write_turn(sconn, &buf[..len], true, || *now).unwrap().0, len);
             }
             let _ = server.drain_events(&mut evs);
             pump(client, cs, server, ss);
-            client.drive(*now, BUDGET).unwrap();
+            step(client, *now);
             let _ = client.drain_events(&mut evs);
             while let Ok(ReadOutcome::Data { len, .. }) = client.try_read(cconn, &mut buf) {
                 if len == 0 { break; }

@@ -16,10 +16,10 @@ fn run(a: &mut Station, b: &mut Station, now: &mut u64, steps: usize, step: u64)
     let (mut fa, mut fb) = (Vec::new(), Vec::new());
     for _ in 0..steps {
         *now += step;
-        a.drive(*now);
+        a.step(*now);
         let sa = a.sent();
         b.deliver(&sa); fa.extend(sa);
-        b.drive(*now);
+        b.step(*now);
         let sb = b.sent();
         a.deliver(&sb); fb.extend(sb);
     }
@@ -65,7 +65,7 @@ fn stations_resolve_each_other_and_exchange_data_both_ways() {
         assert_eq!((rep.transmitted, rep.more_work, rep.tx_blocked, a.network.next_deadline()), (0, false, false, Some(10 + SECOND)));
         assert!(a.sent().is_empty());
     }
-    b.deliver(&sent); b.drive(500_000);
+    b.deliver(&sent); b.step(500_000);
     let reply = b.sent();
     assert_eq!(arps(&reply), [(MAC_A, arp_reply(MAC_B, IP_B, MAC_A, IP_A))]);
     a.deliver(&reply);
@@ -102,7 +102,7 @@ fn push_triggers_arp_resolution_and_delay_deadline() {
     assert_eq!((arps(&sent), sent.len(), r.transmitted, r.more_work, r.tx_blocked, a.network.next_deadline()), (vec![(ntcp_ethernet::BROADCAST, arp_request(MAC_A, IP_A, IP_B))], 1, 1, false, false, Some(10 + SECOND)));
     let r2 = a.network.push(client, 20).unwrap();
     assert!((r2.transmitted, r2.tx_blocked, r2.more_work) == (0, true, false) && a.sent().is_empty());
-    b.deliver(&sent); b.drive(30); a.deliver(&b.sent()); a.drive(40);
+    b.deliver(&sent); b.step(30); a.deliver(&b.sent()); a.step(40);
     let syn = a.sent();
     assert_eq!((eth_ipv4(&syn).len(), &syn[0][..6]), (1, &MAC_B[..]));
     b.deliver(&syn);
@@ -113,11 +113,11 @@ fn push_triggers_arp_resolution_and_delay_deadline() {
     let (mut a, mut b, client, _, mut now) = connected_pair(slow);
     run(&mut a, &mut b, &mut now, 10, 100_000);
     run(&mut a, &mut b, &mut now, 50, SECOND);
-    now += 10; a.drive(now);
+    now += 10; a.step(now);
     assert!(a.network.next_deadline().is_none_or(|at| at > now + 6 * SECOND));
     write_ok(&mut a.network, client, b"stale");
     assert_eq!((a.network.push(client, now).unwrap().transmitted, a.network.next_deadline()), (1, Some(now + 5 * SECOND)));
-    a.network.drive(now, WorkBudget::new(0, 0, 0, 0)).unwrap();
+    a.network.drive_step(now, WorkBudget::new(0, 0, 0, 0));
     assert_eq!(a.network.next_deadline(), Some(now + 5 * SECOND));
 }
 
@@ -141,24 +141,24 @@ fn silent_peer_fails_resolution_and_aborted_held_records_drain() {
     assert!(now == 3 * SECOND && drives <= 4 && a.sent().is_empty() && a.network.stack_counters().resolution_failures == 1 && !rep.more_work && !rep.tx_blocked);
     let retry = a.network.next_deadline().unwrap();
     assert!(retry >= now + SECOND && a.network.connection_info(client).unwrap().state == State::SynSent);
-    a.drive(retry);
+    a.step(retry);
     assert_eq!(arps(&a.sent()), [(ntcp_ethernet::BROADCAST, arp_request(MAC_A, IP_A, silent))]);
     a.network.abort(client).unwrap();
-    a.drive(retry + 1); a.drive(retry + 4 * SECOND);
+    a.step(retry + 1); a.step(retry + 4 * SECOND);
     assert!(eth_ipv4(&a.sent()).is_empty());
 
     let (mut a, mut b) = (station(eth_arp_config(IP_A, MAC_A, None)), station(eth_arp_config(IP_B, MAC_B, None)));
     let listener = b.network.listen(80, 4).unwrap();
     let held: Vec<_> = (0..4).map(|_| a.network.connect(silent_sa).unwrap()).collect();
-    a.drive(0);
+    a.step(0);
     for id in held { a.network.abort(id).unwrap(); }
     let mut now = 1;
     let late = loop {
-        a.drive(now); drain_events(&mut a.network); now += 1;
+        a.step(now); drain_events(&mut a.network); now += 1;
         match a.network.connect(silent_sa) { Ok(id) => break id, Err(Error::Capacity) if now < 100 => {} Err(e) => panic!("{e:?}") }
     };
-    a.drive(now); a.network.abort(late).unwrap();
-    while now < 5 * SECOND { now += SECOND / 4; a.drive(now); }
+    a.step(now); a.network.abort(late).unwrap();
+    while now < 5 * SECOND { now += SECOND / 4; a.step(now); }
     // Aborting all holders immediately cancels the orphaned Incomplete neighbor hold.
     assert_eq!(a.network.stack_counters().resolution_failures, 0);
     a.sent();
@@ -174,10 +174,10 @@ fn gateway_static_neighbors_and_config_validation() {
     let (gw, gw_mac) = (Ipv4Addr::new(10, 0, 0, 254), [2, 0, 0, 0, 0, 0xfe]);
     let mut a = station(eth_arp_config(IP_A, MAC_A, Some(gw)));
     a.network.connect(SocketAddr::new(Ipv4Addr::new(192, 0, 2, 7).into(), 80)).unwrap();
-    a.drive(0);
+    a.step(0);
     assert_eq!(arps(&a.sent()), [(ntcp_ethernet::BROADCAST, arp_request(MAC_A, IP_A, gw))]);
     a.deliver(&[arp_frame(MAC_A, &arp_reply(gw_mac, gw, MAC_A, IP_A))]);
-    a.drive(100);
+    a.step(100);
     let sent = a.sent();
     assert_eq!((sent.len(), &sent[0][..6], ethertype(&sent[0]), &sent[0][30..34]), (1, &gw_mac[..], 0x0800, &[192, 0, 2, 7][..]));
 
@@ -221,16 +221,16 @@ fn only_requests_for_the_local_address_are_answered() {
     let mut a = station(eth_arp_config(IP_A, MAC_A, None));
     let from_ip = Ipv4Addr::new(10, 0, 0, 77);
     a.deliver(&[arp_frame(ntcp_ethernet::BROADCAST, &arp_request(STATION_MAC, from_ip, Ipv4Addr::new(10, 0, 0, 5)))]);
-    a.drive(0); assert!(a.sent().is_empty());
+    a.step(0); assert!(a.sent().is_empty());
     a.deliver(&[arp_frame(ntcp_ethernet::BROADCAST, &arp_request(STATION_MAC, from_ip, IP_A))]);
-    a.drive(1);
+    a.step(1);
     assert_eq!((arps(&a.sent()), a.network.stack_counters().arp_received), (vec![(STATION_MAC, arp_reply(MAC_A, IP_A, STATION_MAC, from_ip))], 2));
     let disc = a.network.stack_counters().discarded;
     a.deliver(&[arp_frame([2, 0, 0, 0, 0, 0x55], &arp_request(STATION_MAC, from_ip, IP_A))]);
-    a.drive(2);
+    a.step(2);
     assert!(a.sent().is_empty() && a.network.stack_counters().arp_received == 2 && a.network.stack_counters().discarded == disc + 1);
     a.deliver(&[eth_frame(ntcp_ethernet::BROADCAST, STATION_MAC, 0x0800, &[0x45; 20])]);
-    a.drive(3);
+    a.step(3);
     assert!(a.sent().is_empty() && a.network.stack_counters().discarded == disc + 2);
 }
 
@@ -265,10 +265,10 @@ fn idle_entries_are_validated_by_probe_unless_tcp_confirms_them() {
     write_ok(&mut a.network, client, b"lost");
     let mut probes = Vec::new();
     for _ in 0..100 {
-        now += 100_000; a.drive(now);
+        now += 100_000; a.step(now);
         let sent = a.sent();
         probes.extend(arps(&sent).into_iter().map(|p| (now, p)));
-        b.deliver(&sent); b.drive(now); b.sent();
+        b.deliver(&sent); b.step(now); b.sent();
     }
     let at = probes[0].0;
     assert!((start + 5 * SECOND..=start + 5 * SECOND + 200_000).contains(&at) && probes.len() == 3 && a.network.stack_counters().resolution_failures == 1);
@@ -311,8 +311,8 @@ fn tx_cursor_rotates_pending_and_held_slots_without_starvation_and_keeps_free_or
         a.ctrl.lock().block_every = Some(2);
         let mut received = vec![Vec::new(); live];
         for _ in 0..400 {
-            a.network.drive(now, WorkBudget::new(32, 1, 32, 32)).unwrap();
-            b.deliver(&a.sent()); b.drive(now); a.deliver(&b.sent());
+            a.network.drive_step(now, WorkBudget::new(32, 1, 32, 32));
+            b.deliver(&a.sent()); b.step(now); a.deliver(&b.sent());
             for (srv, buf) in servers.iter().zip(&mut received) { buf.extend(read_all(&mut b.network, *srv)); }
             now += MS;
             if received.iter().zip(&expected).all(|(g, w)| g.len() == w.len()) { break; }
@@ -324,7 +324,7 @@ fn tx_cursor_rotates_pending_and_held_slots_without_starvation_and_keeps_free_or
         assert_eq!(write_ok(&mut a.network, clients[0], &burst), burst.len());
         let (mut wire_seqs, mut got) = (Vec::new(), Vec::new());
         for _ in 0..64 {
-            a.drive(now);
+            a.step(now);
             let sent = a.sent();
             for f in &sent {
                 if f.len() >= 54 && ethertype(f) == 0x0800 && f[23] == 6 {
@@ -332,7 +332,7 @@ fn tx_cursor_rotates_pending_and_held_slots_without_starvation_and_keeps_free_or
                     if tcp_payload_len(ip) > 0 { wire_seqs.push(u32::from_be_bytes(tcp_slice(ip)[4..8].try_into().unwrap())); }
                 }
             }
-            b.deliver(&sent); b.drive(now); a.deliver(&b.sent());
+            b.deliver(&sent); b.step(now); a.deliver(&b.sent());
             got.extend(read_all(&mut b.network, servers[0]));
             now += MS;
             if got.len() == burst.len() { break; }

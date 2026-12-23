@@ -10166,19 +10166,19 @@ mod tests {
             let busy = usize::from(reply);
             for (flow, w) in writers.into_iter().enumerate() {
                 assert_eq!(tx.readiness(w).unwrap().writable, flow != busy);
-                tx.push(w, h.now).unwrap();
+                tx.push_step(w, h.now);
             }
             let (mut writable, mut consumed, mut offset) = ([0; 2], [0; 2], [0; 2]);
             let tick = us_to_ticks(tx, 5_000);
             for _ in 0..128 {
                 h.now += tick;
-                tx.drive(h.now, BUDGET).unwrap();
+                tx.drive_step(h.now, BUDGET);
                 for ev in drain_all_events(tx) {
                     if let Event::Writable(w) = ev {
                         writable[writers.iter().position(|&id| id == w).unwrap()] += 1;
                     }
                 }
-                rx.drive(h.now, BUDGET).unwrap();
+                rx.drive_step(h.now, BUDGET);
                 for ev in drain_all_events(rx) {
                     let Event::Readable(r) = ev else { continue };
                     let flow = readers.iter().position(|&id| id == r).unwrap();
@@ -10219,7 +10219,7 @@ mod tests {
             h.graduate_adaptive_ack();
             h.server.set_nodelay(h.s, true).unwrap();
             let now = h.tick(1_000);
-            h.server.push(h.s, now).unwrap();
+            h.server.push_step(h.s, now);
             assert!(h.server_fast_ok());
             assert_eq!(h.server_stats.flow_mark_installs.get(), 1);
             assert_eq!(h.server.fast_path.as_ref().unwrap().flow_marks_live, 1);
@@ -10233,7 +10233,7 @@ mod tests {
             );
             let now = h.tick(1_000);
             h.client.write_turn(h.c, b"GET key001", true, || now).unwrap();
-            h.server.drive(now, BUDGET).unwrap();
+            h.server.drive_step(now, BUDGET);
             assert_eq!((h.server_stats.rx_promote_calls.get(), h.server_stats.marked_rx_hits.get()), (prom0, mark0 + 1));
             assert_eq!(h.read_server_str(), b"GET key001");
             assert!(h.server_fast_ok());
@@ -10244,7 +10244,7 @@ mod tests {
             h.server.write_turn(h.s, b"VAL 001", true, || now).unwrap();
             assert_eq!(h.server_stats.tx_staged_calls.get(), stg0 + 1);
             let now = h.tick(1_000);
-            h.client.drive(now, BUDGET).unwrap();
+            h.client.drive_step(now, BUDGET);
             assert_eq!(h.read_client_str(), b"VAL 001");
 
             // Delayed pure ACK retires retx ring on fast path.
@@ -10255,9 +10255,9 @@ mod tests {
             // FIN promotes via `promote_rx_slot`; graceful close defers flow mark removal until Closed.
             h.client.close(h.c).unwrap();
             let now = h.tick(1_000);
-            h.client.drive(now, BUDGET).unwrap();
+            h.client.drive_step(now, BUDGET);
             let prom_fin = h.server_stats.rx_promote_calls.get();
-            h.server.drive(now, BUDGET).unwrap();
+            h.server.drive_step(now, BUDGET);
             assert_eq!(h.server_stats.rx_promote_calls.get(), prom_fin + 1);
             let mut buf = [0u8; 8];
             assert_eq!(h.server.try_read_len(h.s, &mut buf).unwrap(), 0);
@@ -10313,16 +10313,16 @@ mod tests {
             let mut now = 0u64;
             let s = loop {
                 now += 10_000;
-                client.drive(now, BUDGET).unwrap();
-                server.drive(now, BUDGET).unwrap();
+                client.drive_step(now, BUDGET);
+                server.drive_step(now, BUDGET);
                 if let Ok(s) = server.accept(listener) {
                     break s;
                 }
                 assert!(now < 10_000_000, "ARP + TCP handshake stalled");
             };
             now += 10_000;
-            client.drive(now, BUDGET).unwrap();
-            server.drive(now, BUDGET).unwrap();
+            client.drive_step(now, BUDGET);
+            server.drive_step(now, BUDGET);
             server.set_nodelay(s, true).unwrap();
             let cs = server.connections[s.slot()].value.as_ref().unwrap().core.index() as u32;
             for _ in 0..8 {
@@ -10331,26 +10331,26 @@ mod tests {
                 }
                 client.write_turn(c, b"w", true, || now).unwrap();
                 now += us_to_ticks(&server, 1_000);
-                server.drive(now, BUDGET).unwrap();
+                server.drive_step(now, BUDGET);
                 assert_eq!(read_all_len(&mut server, s), b"w");
                 server.write_turn(s, b"k", true, || now).unwrap();
                 now += us_to_ticks(&server, 1_000);
-                client.drive(now, BUDGET).unwrap();
+                client.drive_step(now, BUDGET);
                 assert_eq!(read_all_len(&mut client, c), b"k");
                 now += us_to_ticks(&server, 250_000);
-                client.drive(now, BUDGET).unwrap();
-                server.drive(now, BUDGET).unwrap();
+                client.drive_step(now, BUDGET);
+                server.drive_step(now, BUDGET);
             }
             let prom0 = s_stats.rx_promote_calls.get();
             client.write_turn(c, b"GET arp-fast", true, || now).unwrap();
             now += us_to_ticks(&server, 1_000);
-            server.drive(now, BUDGET).unwrap();
+            server.drive_step(now, BUDGET);
             assert_eq!(s_stats.rx_promote_calls.get(), prom0);
             assert_eq!(read_all_len(&mut server, s), b"GET arp-fast");
             now += us_to_ticks(&server, 500);
             server.write_turn(s, b"VAL arp-fast", true, || now).unwrap();
             now += us_to_ticks(&server, 1_000);
-            client.drive(now, BUDGET).unwrap();
+            client.drive_step(now, BUDGET);
             assert_eq!(read_all_len(&mut client, c), b"VAL arp-fast");
         }
 
@@ -10362,11 +10362,11 @@ mod tests {
                 let (req, rep) = ([b'a' + i; 16], [b'A' + i; 16]);
                 let now = h.tick(1_000);
                 h.client.write_turn(h.c, &req, true, || now).unwrap();
-                h.server.drive(now, BUDGET).unwrap();
+                h.server.drive_step(now, BUDGET);
                 assert_eq!(h.read_server_str(), req);
                 h.server.write_turn(h.s, &rep, true, || now).unwrap();
                 let now = h.tick(1_000);
-                h.client.drive(now, BUDGET).unwrap();
+                h.client.drive_step(now, BUDGET);
                 assert_eq!(h.read_client_str(), rep);
                 h.step(250_000);
             }
@@ -10384,7 +10384,7 @@ mod tests {
             let now = h.now;
             h.client.write_turn(h.c, b"GET key123", true, || now).unwrap();
             let now = h.tick(500);
-            h.server.drive(now, BUDGET).unwrap();
+            h.server.drive_step(now, BUDGET);
             assert!(h.server.readiness(h.s).unwrap().readable);
             assert_eq!(h.server.try_read_fast_rx(h.s, &mut buf), Some(10));
             assert_eq!(&buf[..10], b"GET key123");
@@ -10394,7 +10394,7 @@ mod tests {
             let now = h.tick(500);
             h.client.write_turn(h.c, b"GET key456", true, || now).unwrap();
             let now = h.tick(500);
-            h.server.drive(now, BUDGET).unwrap();
+            h.server.drive_step(now, BUDGET);
             let mut small = [0u8; 4];
             assert_eq!(h.server.try_read_fast_rx(h.s, &mut small), Some(4));
             assert_eq!(&small, b"GET ");
@@ -10407,7 +10407,7 @@ mod tests {
             let now = h.tick(500);
             h.client.write_turn(h.c, b"GET key789", true, || now).unwrap();
             let now = h.tick(500);
-            h.server.drive(now, BUDGET).unwrap();
+            h.server.drive_step(now, BUDGET);
             drain_all_events(&mut h.server);
             let now = h.tick(100);
             let drep = h.server.drive(now, WorkBudget::new(0, 64, 64, 64)).unwrap();
@@ -10426,7 +10426,7 @@ mod tests {
             let now = h.tick(500);
             h.client.write_turn(h.c, b"frame-fast-rx", true, || now).unwrap();
             let now = h.tick(500);
-            h.server.drive(now, BUDGET).unwrap();
+            h.server.drive_step(now, BUDGET);
             let mut out: [Option<RxFrame>; 4] = [None, None, None, None];
             match h.server.try_read_frames(h.s, &mut out).unwrap() {
                 crate::ReadFramesOutcome::Data { frames, bytes, range } => {
@@ -10440,7 +10440,7 @@ mod tests {
             h.server.endpoint.fast_path_invalidate_slot(h.server_core_slot());
             let now = h.tick(1_000);
             h.client.write_turn(h.c, b"cold-frame-data", true, || now).unwrap();
-            h.server.drive(now, BUDGET).unwrap();
+            h.server.drive_step(now, BUDGET);
             assert_eq!(read_all_frames(&mut h.server, h.s), b"cold-frame-data");
             h.client.shutdown_write(h.c).unwrap();
             h.step(1_000);
@@ -10463,7 +10463,7 @@ mod tests {
                 h.client.write_turn(h.c, &chunk, true, || now).unwrap();
             }
             let imm0 = h.server.fast_path_stats().fast_immediate_acks;
-            h.server.drive(h.now, BUDGET).unwrap();
+            h.server.drive_step(h.now, BUDGET);
             assert_eq!(h.server.fast_path.as_ref().unwrap().conn_pending_rx_segs(h.s.slot()), 2);
             assert_eq!(h.server.fast_path.as_ref().unwrap().conn_pending_rx_bytes(h.s.slot()), 200);
             assert_eq!(h.server.fast_path_stats().fast_immediate_acks, imm0 + 1);
@@ -10475,7 +10475,7 @@ mod tests {
             assert_eq!([&b150[..], &b120[..], &b64[..30]].concat(), expected);
             assert!(h.server_fast_ok());
             let now = h.tick(500);
-            h.client.drive(now, BUDGET).unwrap();
+            h.client.drive_step(now, BUDGET);
             assert_eq!(h.client.transport_info(h.c).unwrap().unacked, 0);
 
             // Boundary 3.2a: partial fast-RX (30/100B) -> cold handoff -> remaining 70B intact.
@@ -10483,7 +10483,7 @@ mod tests {
             let now = h.tick(500);
             h.client.write_turn(h.c, &req, true, || now).unwrap();
             let now = h.tick(500);
-            h.server.drive(now, BUDGET).unwrap();
+            h.server.drive_step(now, BUDGET);
             let cur0 = h.server.connections[h.s.slot()].value.as_ref().unwrap().read_cursor;
             let mut p1 = [0u8; 30];
             assert_eq!(h.server.try_read_len(h.s, &mut p1).unwrap(), 30);
@@ -10561,10 +10561,10 @@ mod tests {
             assert_eq!(h.server_stats.flow_mark_installs.get(), 0);
 
             let p3 = make_pattern(1448 * 3, 31, 7);
-            h.client.try_write(h.c, &p3, WriteOptions::default()).unwrap();
+            h.client.write_whole(h.c, &p3, WriteOptions::default());
             let now = h.tick(1_000);
-            h.client.push(h.c, now).unwrap();
-            h.client.drive(now, BUDGET).unwrap();
+            h.client.push_step(h.c, now);
+            h.client.drive_step(now, BUDGET);
             assert_eq!(h.to_server.borrow().len(), 3);
             let (p0, d0) = (h.server_stats.rx_promote_calls.get(), h.server.stack_counters().discarded);
             h.server_stats.fail_promote_slot.set(Some(1));
@@ -10638,7 +10638,7 @@ mod tests {
                 h.client.write_turn(c2, &[b'a' + r; 32], true, || now).unwrap();
             }
             assert_eq!(h.to_server.borrow().len(), 8);
-            h.server.drive(h.now, BUDGET).unwrap();
+            h.server.drive_step(h.now, BUDGET);
             assert_eq!((h.server_stats.rx_burst_calls.get(), h.server_stats.rx_promote_calls.get()), (b0, p0));
             assert_eq!(read_all_len(&mut h.server, s1).len() + read_all_len(&mut h.server, s2).len(), 256);
 
@@ -10647,7 +10647,7 @@ mod tests {
             let now = h.tick(1_000);
             h.client.write_turn(c1, &bulk, true, || now).unwrap();
             assert!(h.to_server.borrow().len() >= 2);
-            h.server.drive(now, BUDGET).unwrap();
+            h.server.drive_step(now, BUDGET);
             assert!(h.server_stats.rx_burst_calls.get() > b1);
             assert_eq!(read_all_len(&mut h.server, s1), bulk);
         }
@@ -10676,7 +10676,7 @@ mod tests {
             let req = make_pattern(req_len, 31, 7);
             let now = h.tick(1_000);
             h.client.write_turn(h.c, &req, true, || now).unwrap();
-            h.server.drive(now, BUDGET).unwrap();
+            h.server.drive_step(now, BUDGET);
             if pre_read != 0 {
                 let mut part = vec![0u8; pre_read];
                 assert_eq!(h.server.try_read_len(h.s, &mut part).unwrap(), pre_read);
@@ -10684,7 +10684,7 @@ mod tests {
             }
             let (w, push) = h.server.write_turn(h.s, b"reply", true, || now).unwrap();
             assert_eq!(w, 5);
-            push.unwrap().1.unwrap();
+            assert_eq!(push.unwrap().1.unwrap().transmitted, 1);
             assert!(h.server_fast_ok());
 
             assert_eq!((h.to_client.borrow().len(), tcp_window(&h.to_client.borrow()[0])), (1, expected_wnd));
@@ -10692,7 +10692,7 @@ mod tests {
             assert_eq!(h.read_server_str(), req[pre_read..]);
             assert_eq!(h.server.transport_info(h.s).unwrap().receive_used, 0);
             let now = h.tick(1_000);
-            h.client.drive(now, BUDGET).unwrap();
+            h.client.drive_step(now, BUDGET);
             assert_eq!(h.read_client_str(), b"reply");
         }
     }
@@ -10724,11 +10724,11 @@ mod tests {
                     sent += r.accepted;
                 }
                 let now = h.tick(1_000);
-                h.client.drive(now, BUDGET).unwrap();
+                h.client.drive_step(now, BUDGET);
                 if h.to_server.borrow().iter().any(|f| parse_eth_ipv4_tcp(f).is_some_and(|(_, _, p)| p.len() == expected_rx_seg)) {
                     saw_jumbo = true;
                 }
-                h.server.drive(now, BUDGET).unwrap();
+                h.server.drive_step(now, BUDGET);
                 got.extend_from_slice(&h.read_server_str());
                 if got.len() == payload.len() {
                     break;
@@ -10771,7 +10771,7 @@ mod tests {
             f[50..52].copy_from_slice(&tcp_csum.to_be_bytes());
             h.to_server.borrow_mut().push_back(f);
             let now = h.tick(1_000);
-            h.server.drive(now, BUDGET).unwrap();
+            h.server.drive_step(now, BUDGET);
             assert_eq!(h.server.fast_path_stats().rx_fallback_count(FastPathRxFallbackReason::PayloadTooLarge), 1);
         }
     }
@@ -10814,7 +10814,7 @@ mod tests {
         assert!(fp_st.graduate_reject_count(FastPathGraduateRejectReason::SendOrFlightIneligible) >= 1);
 
         // Drain cold data + ACK -> re-graduates -> RX `SeqOutOfOrder == 1`.
-        h.server.push(h.s, h.now).unwrap();
+        h.server.push_step(h.s, h.now);
         h.pump_server_to_client(&big_cold, 20, 15_000);
         assert!(h.server_fast_ok());
 
@@ -10823,10 +10823,10 @@ mod tests {
         let now = h.tick(1_000);
         h.client.write_turn(h.c, b"bbbb", true, || now).unwrap();
         let seg0 = h.to_server.borrow_mut().pop_front().unwrap();
-        h.server.drive(now, BUDGET).unwrap();
+        h.server.drive_step(now, BUDGET);
         assert_eq!(h.server.fast_path_stats().rx_fallback_count(FastPathRxFallbackReason::SeqOutOfOrder), 1);
         h.to_server.borrow_mut().push_back(seg0);
-        h.server.drive(now, BUDGET).unwrap();
+        h.server.drive_step(now, BUDGET);
         assert_eq!(h.read_server_str(), b"aaaabbbb");
     }
 
@@ -10848,36 +10848,36 @@ mod tests {
             h.server.set_send_buffer(h.s, 1).unwrap();
             assert_eq!(h.server.try_write(h.s, b"x", WriteOptions::default()).unwrap().accepted, 1);
             assert!(matches!(h.server.try_write(h.s, b"y", WriteOptions::default()), Err(Error::WouldBlock(BlockReason::SendBuffer))));
-            h.server.drive(now, BUDGET).unwrap();
-            h.client.drive(now, BUDGET).unwrap();
+            h.server.drive_step(now, BUDGET);
+            h.client.drive_step(now, BUDGET);
             expect_event(&mut h.client, Event::Readable(h.c), false);
             let mut byte = [0u8; 1];
             assert_eq!(h.client.try_read_len(h.c, &mut byte).unwrap(), 1);
             assert_eq!(&byte, b"x");
 
             h.client.shutdown_write(h.c).unwrap();
-            h.client.drive(now, BUDGET).unwrap();
+            h.client.drive_step(now, BUDGET);
             assert_eq!(h.client.connection_info(h.c).unwrap().state, State::FinWait1);
-            h.server.drive(now, BUDGET).unwrap();
-            h.client.drive(now, BUDGET).unwrap();
+            h.server.drive_step(now, BUDGET);
+            h.client.drive_step(now, BUDGET);
             assert_eq!((h.client.connection_info(h.c).unwrap().state, h.server.connection_info(h.s).unwrap().state), (State::FinWait2, State::CloseWait));
             expect_event(&mut h.server, Event::Readable(h.s), true);
             expect_event(&mut h.server, Event::Writable(h.s), false);
             assert_eq!(h.server.try_read(h.s, &mut byte).unwrap(), ReadOutcome::Eof);
 
             h.server.close(h.s).unwrap();
-            h.server.drive(now, BUDGET).unwrap();
+            h.server.drive_step(now, BUDGET);
             assert_eq!(h.server.connection_info(h.s).unwrap().state, State::LastAck);
-            h.client.drive(now, BUDGET).unwrap();
+            h.client.drive_step(now, BUDGET);
             assert_eq!(h.client.connection_info(h.c).unwrap().state, State::TimeWait);
-            h.server.drive(now, BUDGET).unwrap();
+            h.server.drive_step(now, BUDGET);
             assert_eq!(h.server.connection_info(h.s).unwrap().state, State::Closed);
             expect_event(&mut h.server, closed(h.s), false);
             expect_event(&mut h.client, closed(h.c), true);
             expect_event(&mut h.client, Event::Readable(h.c), false);
             assert_eq!(h.client.try_read(h.c, &mut byte).unwrap(), ReadOutcome::Eof);
             expect_event(&mut h.client, Event::Readable(h.c), false);
-            h.server.drive(now, BUDGET).unwrap();
+            h.server.drive_step(now, BUDGET);
             assert!(matches!(h.server.connection_info(h.s), Err(Error::InvalidHandle)));
         }
 
@@ -10893,7 +10893,7 @@ mod tests {
             assert_eq!(h.server.fast_path_pending_tx_bytes(h.s, cs), pending2.len());
             h.server.close(h.s).unwrap();
             let now = h.tick(500);
-            h.server.drive(now, BUDGET).unwrap();
+            h.server.drive_step(now, BUDGET);
 
             let (mut base_seq, mut max_off, mut fin_off) = (None, 0u32, None);
             for f in h.to_client.borrow().iter() {
@@ -10910,7 +10910,7 @@ mod tests {
             let expected = [flight1.as_slice(), pending2.as_slice()].concat();
             let (mut got, mut saw_eof, mut buf) = (Vec::new(), false, [0u8; 256]);
             for _ in 0..16 {
-                h.client.drive(h.now, BUDGET).unwrap();
+                h.client.drive_step(h.now, BUDGET);
                 loop {
                     match h.client.try_read(h.c, &mut buf) {
                         Ok(ReadOutcome::Data { len, .. }) => got.extend_from_slice(&buf[..len]),
@@ -10921,7 +10921,7 @@ mod tests {
                 }
                 if saw_eof { break; }
                 let now = h.tick(5_000);
-                h.server.drive(now, BUDGET).unwrap();
+                h.server.drive_step(now, BUDGET);
             }
             assert!(got == expected && saw_eof);
         }
@@ -10940,7 +10940,7 @@ mod tests {
         assert_eq!(h.server.endpoint.write(core1, b"blocked-slow-s1").unwrap(), 15);
         h.server_stats.tx_block_remaining.set(1);
         let now = h.tick(500);
-        h.server.drive(now, WorkBudget::new(0, 1, 0, 1)).unwrap();
+        h.server.drive_step(now, WorkBudget::new(0, 1, 0, 1));
         assert!(h.server.endpoint.has_output_reservations() && (h.server.tx_pending, h.server.tx_held) == (1, 0));
 
         // Deliver a packet to reserved `s1` AND a fast RPC to `s2` in one burst.
@@ -10950,7 +10950,7 @@ mod tests {
         h.client.write_turn(c2, b"isolated-fast-req", true, || now).unwrap();
         // `tx_block_remaining = 1` keeps `s1`'s reservation active while `drive` ingests the burst.
         h.server_stats.tx_block_remaining.set(1);
-        h.server.drive(now, BUDGET).unwrap();
+        h.server.drive_step(now, BUDGET);
         assert_eq!(h.server.fast_path_stats().rx_native_non_fast, nf0);
         assert!(!h.server.retained.is_empty());
         assert_eq!(read_all_len(&mut h.server, s2), b"isolated-fast-req");
@@ -10960,18 +10960,18 @@ mod tests {
 
         // Egress-only `drive(receive=0)` flushes `s1`'s reservation without demoting `s2`.
         let now = h.tick(100);
-        h.server.drive(now, WorkBudget::new(0, 16, 16, 16)).unwrap();
+        h.server.drive_step(now, WorkBudget::new(0, 16, 16, 16));
         assert!(!h.server.endpoint.has_output_reservations());
         assert!(h.server.endpoint.fast_path_slot_hot(core2).is_some_and(|hot| hot.fast_ok()));
         assert_eq!(h.server.fast_path.as_ref().unwrap().retx_ring.live_count(), 1);
 
         // Next `drive` replays `s1`'s retained frame cleanly.
         let now = h.tick(100);
-        h.server.drive(now, BUDGET).unwrap();
+        h.server.drive_step(now, BUDGET);
         assert!(h.server.retained.is_empty());
         assert_eq!(read_all_len(&mut h.server, s1), b"for-reserved-s1");
         let now = h.tick(5_000);
-        h.client.drive(now, BUDGET).unwrap();
+        h.client.drive_step(now, BUDGET);
         assert_eq!((read_all_len(&mut h.client, c2), read_all_len(&mut h.client, c1)), (b"isolated-fast-rep".to_vec(), b"blocked-slow-s1".to_vec()));
     }
 
@@ -10999,11 +10999,11 @@ mod tests {
             for reply in &replies {
                 let now = h.tick(200);
                 h.client.write_turn(h.c, b"req!", true, || now).unwrap();
-                h.server.drive(now, BUDGET).unwrap();
+                h.server.drive_step(now, BUDGET);
                 assert_eq!(h.read_server_str(), b"req!");
                 assert_eq!(h.server.write_turn(h.s, reply, true, || now).unwrap().0, reply.len());
                 let now = h.tick(200);
-                h.client.drive(now, BUDGET).unwrap();
+                h.client.drive_step(now, BUDGET);
                 received.extend_from_slice(&h.read_client_str());
                 h.step(50_000);
             }
@@ -11011,7 +11011,7 @@ mod tests {
                 let now = h.tick(200);
                 h.client.write_turn(h.c, seg, true, || now).unwrap();
             }
-            h.server.drive(h.now, BUDGET).unwrap();
+            h.server.drive_step(h.now, BUDGET);
             assert!(h.server.fast_path_stats().fast_immediate_acks >= 1);
             assert_eq!(received, replies.concat());
 
@@ -11032,16 +11032,16 @@ mod tests {
         h.graduate_adaptive_ack();
         let now = h.tick(200);
         h.client.write_turn(h.c, b"ping", true, || now).unwrap();
-        h.server.drive(now, BUDGET).unwrap();
+        h.server.drive_step(now, BUDGET);
         assert_eq!(h.read_server_str(), b"ping");
         let (w0, r0) = (h.server_stats.write_invocations.get(), h.server_stats.in_place_records.borrow().len());
         h.server_stats.fast_path_tx_block_remaining.set(1);
-        h.server.try_write(h.s, b"pong", WriteOptions::default()).unwrap();
-        h.server.push(h.s, now).unwrap();
+        h.server.write_whole(h.s, b"pong", WriteOptions::default());
+        h.server.push_step(h.s, now);
         assert_eq!((h.server_stats.write_invocations.get(), h.server_stats.in_place_records.borrow().len()), (w0, r0));
         assert!(h.server_stats.copy_records.borrow().is_empty() && h.server.fast_path_stats().tx_ring_would_block == 1);
         let now = h.tick(200);
-        h.client.drive(now, BUDGET).unwrap();
+        h.client.drive_step(now, BUDGET);
         assert_eq!(h.read_client_str(), b"pong");
     }
 
@@ -11054,31 +11054,31 @@ mod tests {
         assert!(hot0.fast_ok() && hot0.tx_slot == 0);
 
         let now = h.tick(300_000);
-        h.client.try_write(h.c, b"rq00", WriteOptions::default()).unwrap();
-        h.client.push(h.c, now).unwrap();
+        h.client.write_whole(h.c, b"rq00", WriteOptions::default());
+        h.client.push_step(h.c, now);
         assert_eq!(h.client.fast_path_stats().tx_fallback_count(FastPathTxFallbackReason::IdleRestart), 1);
         let hot_re = h.client.endpoint.fast_path_slot_hot(cs).unwrap();
         assert!(hot_re.fast_ok() && hot_re.tx_slot == (PIPE_SLOT_CC_ACTIVE | 1));
         let now = h.tick(100);
-        h.server.drive(now, BUDGET).unwrap();
+        h.server.drive_step(now, BUDGET);
         assert_eq!(h.read_server_str(), b"rq00");
         h.server.write_turn(h.s, b"rp00", true, || now).unwrap();
         let now = h.tick(100);
-        h.client.drive(now, BUDGET).unwrap();
+        h.client.drive_step(now, BUDGET);
         assert_eq!((h.read_client_str(), h.client.endpoint.fast_path_slot_hot(cs).unwrap().tx_slot), (b"rp00".to_vec(), 0));
 
         let exits0 = h.client.fast_path_stats().total_exits();
         for round in 1..=20u32 {
             let now = h.tick(100);
-            h.client.try_write(h.c, b"req1", WriteOptions::default()).unwrap();
-            h.client.push(h.c, now).unwrap();
+            h.client.write_whole(h.c, b"req1", WriteOptions::default());
+            h.client.push_step(h.c, now);
             assert_eq!(h.client.endpoint.fast_path_slot_hot(cs).unwrap().tx_slot, 1);
             let now = h.tick(100);
-            h.server.drive(now, BUDGET).unwrap();
+            h.server.drive_step(now, BUDGET);
             assert_eq!(h.read_server_str(), b"req1");
             h.server.write_turn(h.s, b"rep1", true, || now).unwrap();
             let now = h.tick(100);
-            h.client.drive(now, BUDGET).unwrap();
+            h.client.drive_step(now, BUDGET);
             assert_eq!(h.read_client_str(), b"rep1");
             let hot_rx = h.client.endpoint.fast_path_slot_hot(cs).unwrap();
             assert_eq!(hot_rx.tx_slot, PIPE_SLOT_SINGLE_RX_LEN | 4);
@@ -11089,18 +11089,18 @@ mod tests {
         assert_eq!(h.client.fast_path_stats().total_exits(), exits0);
 
         let now = h.tick(100);
-        h.client.try_write(h.c, b"pip1", WriteOptions::default()).unwrap();
-        h.client.push(h.c, now).unwrap();
+        h.client.write_whole(h.c, b"pip1", WriteOptions::default());
+        h.client.push_step(h.c, now);
         let now = h.tick(20);
-        h.client.try_write(h.c, b"pip2", WriteOptions::default()).unwrap();
-        h.client.push(h.c, now).unwrap();
+        h.client.write_whole(h.c, b"pip2", WriteOptions::default());
+        h.client.push_step(h.c, now);
         assert_eq!(h.client.endpoint.fast_path_slot_hot(cs).unwrap().tx_slot, PIPE_SLOT_CC_ACTIVE | 2);
         let now = h.tick(100);
-        h.server.drive(now, BUDGET).unwrap();
+        h.server.drive_step(now, BUDGET);
         assert_eq!(h.read_server_str(), b"pip1pip2");
         h.server.write_turn(h.s, b"done", true, || now).unwrap();
         let now = h.tick(100);
-        h.client.drive(now, BUDGET).unwrap();
+        h.client.drive_step(now, BUDGET);
         assert_eq!(h.read_client_str(), b"done");
         let hot_end = h.client.endpoint.fast_path_slot_hot(cs).unwrap();
         assert!(hot_end.fast_ok() && hot_end.tx_slot == (PIPE_SLOT_SINGLE_RX_LEN | 4));
@@ -11123,11 +11123,11 @@ mod tests {
             for _ in 0..8 {
                 let now = h.tick(1_000);
                 h.client.write_turn(h.c, b"ping", true, || now).unwrap();
-                h.server.drive(now, BUDGET).unwrap();
+                h.server.drive_step(now, BUDGET);
                 assert_eq!(h.read_server_str(), b"ping");
                 h.server.write_turn(h.s, b"pong", true, || now).unwrap();
                 let now = h.tick(1_000);
-                h.client.drive(now, BUDGET).unwrap();
+                h.client.drive_step(now, BUDGET);
                 assert_eq!(h.read_client_str(), b"pong");
             }
             h.step(5_000);
@@ -11135,18 +11135,18 @@ mod tests {
 
             let rx_at = h.tick(1_000);
             h.client.write_turn(h.c, b"no-reply-40ms", true, || rx_at).unwrap();
-            h.server.drive(rx_at, BUDGET).unwrap();
+            h.server.drive_step(rx_at, BUDGET);
             assert_eq!(h.read_server_str(), b"no-reply-40ms");
             let due = rx_at + us_to_ticks(&h.server, 40_000);
             assert_eq!(h.server.next_deadline(), Some(due));
 
-            h.server.drive(rx_at + us_to_ticks(&h.server, 39_000), BUDGET).unwrap();
+            h.server.drive_step(rx_at + us_to_ticks(&h.server, 39_000), BUDGET);
             assert_eq!(h.server.fast_path_stats().delack_promotions, 0);
             assert!(h.client.transport_info(h.c).unwrap().unacked > 0);
 
-            h.server.drive(due, BUDGET).unwrap();
+            h.server.drive_step(due, BUDGET);
             assert_eq!(h.server.fast_path_stats().delack_promotions, 1);
-            h.client.drive(due, BUDGET).unwrap();
+            h.client.drive_step(due, BUDGET);
             assert_eq!(h.client.transport_info(h.c).unwrap().unacked, 0);
         }
 
@@ -11160,16 +11160,16 @@ mod tests {
             assert_eq!(h.server.endpoint.fast_path_delayed_ack_us(h.server_core_slot()), fixed_us as u32);
             let rx_at = h.tick(1_000);
             h.client.write_turn(h.c, b"fixed-delack", true, || rx_at).unwrap();
-            h.server.drive(rx_at, BUDGET).unwrap();
+            h.server.drive_step(rx_at, BUDGET);
             assert_eq!(h.read_server_str(), b"fixed-delack");
             let due = rx_at + us_to_ticks(&h.server, fixed_us);
             assert_eq!(h.server.next_deadline(), Some(due));
 
-            h.server.drive(rx_at + us_to_ticks(&h.server, mid_us), BUDGET).unwrap();
+            h.server.drive_step(rx_at + us_to_ticks(&h.server, mid_us), BUDGET);
             assert!(h.server_fast_ok() && h.server.fast_path_stats().delack_promotions == 0);
-            h.server.drive(due, BUDGET).unwrap();
+            h.server.drive_step(due, BUDGET);
             assert_eq!(h.server.fast_path_stats().delack_promotions, 1);
-            h.client.drive(due, BUDGET).unwrap();
+            h.client.drive_step(due, BUDGET);
             assert_eq!(h.client.transport_info(h.c).unwrap().unacked, 0);
         }
         {
@@ -11181,11 +11181,11 @@ mod tests {
             let imm0 = h.server.fast_path_stats().fast_immediate_acks;
             let now = h.tick(1_000);
             h.client.write_turn(h.c, b"imm-delack", true, || now).unwrap();
-            h.server.drive(now, BUDGET).unwrap();
+            h.server.drive_step(now, BUDGET);
             assert_eq!(h.read_server_str(), b"imm-delack");
             assert_eq!((h.server.fast_path_stats().fast_immediate_acks - imm0, h.server.fast_path_stats().delack_promotions), (1, 0));
             assert!(h.server_fast_ok());
-            h.client.drive(now, BUDGET).unwrap();
+            h.client.drive_step(now, BUDGET);
             assert_eq!(h.client.transport_info(h.c).unwrap().unacked, 0);
         }
 
@@ -11205,20 +11205,20 @@ mod tests {
             for gap_us in [1_000u64, 35_000, 50_000, 70_000, 100_000] {
                 let now = h.tick(gap_us);
                 h.client.write_turn(c_slow, b"slow", true, || now).unwrap();
-                h.server.drive(now, BUDGET).unwrap();
+                h.server.drive_step(now, BUDGET);
                 assert_eq!(read_all_len(&mut h.server, s_slow), b"slow");
                 h.server.write_turn(s_slow, b"ok!!", true, || now).unwrap();
-                h.client.drive(now, BUDGET).unwrap();
+                h.client.drive_step(now, BUDGET);
                 assert_eq!(read_all_len(&mut h.client, c_slow), b"ok!!");
-                h.server.drive(now, BUDGET).unwrap();
+                h.server.drive_step(now, BUDGET);
             }
             for _ in 0..16 {
                 let now = h.tick(1_000);
                 h.client.write_turn(c_fast, b"fast", true, || now).unwrap();
-                h.server.drive(now, BUDGET).unwrap();
+                h.server.drive_step(now, BUDGET);
                 assert_eq!(read_all_len(&mut h.server, s_fast), b"fast");
                 h.server.write_turn(s_fast, b"ok!!", true, || now).unwrap();
-                h.client.drive(now, BUDGET).unwrap();
+                h.client.drive_step(now, BUDGET);
                 assert_eq!(read_all_len(&mut h.client, c_fast), b"ok!!");
             }
             h.step(1_000);
@@ -11227,7 +11227,7 @@ mod tests {
 
             let t_slow = h.tick(1_000);
             h.client.write_turn(c_slow, b"slow-req", true, || t_slow).unwrap();
-            h.server.drive(t_slow, BUDGET).unwrap();
+            h.server.drive_step(t_slow, BUDGET);
             assert_eq!(read_all_len(&mut h.server, s_slow), b"slow-req");
             let ato_slow = h.server.endpoint.fast_path_delayed_ack_us(slot_slow) as u64;
             let due_slow = t_slow + us_to_ticks(&h.server, ato_slow);
@@ -11235,25 +11235,25 @@ mod tests {
 
             let t_fast = h.tick(1_000);
             h.client.write_turn(c_fast, b"fast-req", true, || t_fast).unwrap();
-            h.server.drive(t_fast, BUDGET).unwrap();
+            h.server.drive_step(t_fast, BUDGET);
             assert_eq!(read_all_len(&mut h.server, s_fast), b"fast-req");
             let ato_fast = h.server.endpoint.fast_path_delayed_ack_us(slot_fast) as u64;
             let due_fast = t_fast + us_to_ticks(&h.server, ato_fast);
             assert!(ato_fast == 40_000 && ato_slow > ato_fast + 20_000 && due_fast < due_slow);
             assert_eq!(h.server.next_deadline(), Some(due_fast));
 
-            h.server.drive(due_fast - us_to_ticks(&h.server, 1_000), BUDGET).unwrap();
+            h.server.drive_step(due_fast - us_to_ticks(&h.server, 1_000), BUDGET);
             assert_eq!(h.server.fast_path_stats().delack_promotions, 0);
-            h.server.drive(due_fast, BUDGET).unwrap();
+            h.server.drive_step(due_fast, BUDGET);
             assert_eq!((h.server.fast_path_stats().delack_promotions, h.server.fast_path.as_ref().unwrap().delack_ring.live_count()), (1, 1));
             assert!(h.server.endpoint.fast_path_slot_hot(slot_slow).is_some_and(|hot| hot.fast_ok()));
-            h.client.drive(due_fast, BUDGET).unwrap();
+            h.client.drive_step(due_fast, BUDGET);
             assert_eq!(h.client.transport_info(c_fast).unwrap().unacked, 0);
             assert!(h.client.transport_info(c_slow).unwrap().unacked > 0 && h.server.next_deadline() == Some(due_slow));
 
-            h.server.drive(due_slow, WorkBudget::new(0, 16, 16, 16)).unwrap();
+            h.server.drive_step(due_slow, WorkBudget::new(0, 16, 16, 16));
             assert_eq!(h.server.fast_path.as_ref().unwrap().delack_ring.live_count(), 0);
-            h.client.drive(due_slow, BUDGET).unwrap();
+            h.client.drive_step(due_slow, BUDGET);
             assert_eq!(h.client.transport_info(c_slow).unwrap().unacked, 0);
         }
     }
@@ -11284,14 +11284,14 @@ mod tests {
             let pto2 = h.server.endpoint.fast_path_flight_pto_deadline(cs2).unwrap();
             assert!(pto1 < pto2 && h.server.next_deadline() == Some(pto1));
 
-            h.server.drive(pto1, BUDGET).unwrap();
+            h.server.drive_step(pto1, BUDGET);
             assert_eq!((h.server.fast_path_stats().pto_promotions, h.server.fast_path.as_ref().unwrap().retx_ring.live_count()), (1, 1));
             assert!(h.server.fast_path.as_ref().unwrap().conn_tx_fifo[cs1 as usize].is_empty());
             assert_eq!(h.server.transport_info(s1).unwrap().unacked, 1);
 
-            h.server.drive(pto1 + 1_000, BUDGET).unwrap();
+            h.server.drive_step(pto1 + 1_000, BUDGET);
             assert_eq!(h.server.fast_path.as_ref().unwrap().retx_ring.live_count(), 1);
-            h.server.drive(pto2, WorkBudget::new(0, 16, 16, 16)).unwrap();
+            h.server.drive_step(pto2, WorkBudget::new(0, 16, 16, 16));
             assert_eq!((h.server.fast_path.as_ref().unwrap().retx_ring.live_count(), h.server.transport_info(s2).unwrap().unacked), (0, 1));
             assert!(h.server.next_deadline().is_some());
         }
@@ -11315,10 +11315,10 @@ mod tests {
             for step in 0..7u8 {
                 t += us_to_ticks(&h.server, 8_000);
                 h.to_client.borrow_mut().push_back(held.pop_front().unwrap());
-                h.client.drive(t, BUDGET).unwrap();
+                h.client.drive_step(t, BUDGET);
                 let _ = h.read_client_str();
                 h.client.write_turn(h.c, &[0xA0 + step; 8], true, || t).unwrap();
-                h.server.drive(t, BUDGET).unwrap();
+                h.server.drive_step(t, BUDGET);
                 assert_eq!(h.read_server_str().len(), 8);
                 h.server.write_turn(h.s, &[0xB0 + step; 64], true, || t).unwrap();
                 held.extend(h.to_client.borrow_mut().drain(..));
@@ -11327,7 +11327,7 @@ mod tests {
             assert_eq!(h.server.fast_path_stats().pto_promotions, 0);
             let due = h.server.endpoint.fast_path_flight_pto_deadline(cs).unwrap();
             assert!(due > t);
-            h.server.drive(due, BUDGET).unwrap();
+            h.server.drive_step(due, BUDGET);
             assert_eq!((h.server.fast_path_stats().pto_promotions, h.server.fast_path.as_ref().unwrap().retx_ring.live_count()), (1, 0));
         }
 
@@ -11341,16 +11341,16 @@ mod tests {
             assert_eq!(h.to_client.borrow_mut().drain(..).count(), 1);
             let pto = h.server.endpoint.fast_path_flight_pto_deadline(cs).unwrap();
             h.now = pto + us_to_ticks(&h.server, 5_000);
-            h.server.drive(h.now, BUDGET).unwrap();
+            h.server.drive_step(h.now, BUDGET);
             assert!(h.server.fast_path_stats().retx_ring_live == 0 && h.server.fast_path_stats().pto_promotions >= 1);
             h.to_client.borrow_mut().clear();
 
             let rto_us = h.server.transport_info(h.s).unwrap().rto_us;
             let now = h.tick(rto_us + 50_000);
-            h.server.drive(now, BUDGET).unwrap();
+            h.server.drive_step(now, BUDGET);
             assert!(h.server.transport_info(h.s).unwrap().rto_backoff >= 1 && !h.to_client.borrow().is_empty());
             let now = h.tick(500);
-            h.client.drive(now, BUDGET).unwrap();
+            h.client.drive_step(now, BUDGET);
             assert_eq!(h.read_client_str(), payload);
             h.step(20_000);
             assert_eq!(h.server.transport_info(h.s).unwrap().unacked, 0);
@@ -11383,14 +11383,14 @@ mod tests {
             for _ in 0..2 {
                 h.client.write_turn(h.c, b"ping", true, || h.now).unwrap();
                 let now = h.tick(500);
-                h.server.drive(now, BUDGET).unwrap();
+                h.server.drive_step(now, BUDGET);
                 let _ = h.read_server_str();
                 h.server.write_turn(h.s, &[0x11u8; 1448], true, || now).unwrap();
                 let now = h.tick(500);
-                h.client.drive(now, BUDGET).unwrap();
+                h.client.drive_step(now, BUDGET);
                 let _ = h.read_client_str();
                 let now = h.tick(500);
-                h.server.drive(now, BUDGET).unwrap();
+                h.server.drive_step(now, BUDGET);
             }
             let srtt_us = h.server.transport_info(h.s).unwrap().rtt_us.unwrap();
             let now = h.tick(500);
@@ -11401,19 +11401,19 @@ mod tests {
                 h.to_client.borrow_mut().pop_back();
             }
             let now = h.tick(500);
-            h.client.drive(now, BUDGET).unwrap();
+            h.client.drive_step(now, BUDGET);
             let _ = h.read_client_str();
             let t_ack = h.tick(500);
             if force_handoff {
                 let cs = h.server_core_slot();
                 assert!(h.server.sync_conn_fast_state_to_cold_with_reason(cs, t_ack, FastPathExitReason::ApiControl).unwrap());
             }
-            h.server.drive(t_ack, BUDGET).unwrap();
+            h.server.drive_step(t_ack, BUDGET);
             assert_eq!((h.server.stack_counters().loss_probes, h.server.stack_counters().timeouts), (0, 0));
 
             let pto_wait = srtt_us * 2 + margin_us + 200;
             assert!(pto_wait < 20_000);
-            h.server.drive(t_ack + us_to_ticks(&h.server, pto_wait), BUDGET).unwrap();
+            h.server.drive_step(t_ack + us_to_ticks(&h.server, pto_wait), BUDGET);
             if !force_handoff {
                 assert!(h.server.fast_path_stats().pto_promotions >= 1);
             }
@@ -11428,7 +11428,7 @@ mod tests {
             let mut h = FastPathHarness::graduated(|_| {}, |cfg| cfg.tcp.connection.delayed_ack_us = 40_000, false, 7101);
             let now = h.tick(1_000);
             h.client.write_turn(h.c, b"req-loss", true, || now).unwrap();
-            h.server.drive(now, BUDGET).unwrap();
+            h.server.drive_step(now, BUDGET);
             assert_eq!(h.read_server_str(), b"req-loss");
             h.to_client.borrow_mut().clear();
             let (_, tp) = h.server.write_turn(h.s, b"rep-lost-1", true, || now).unwrap();
@@ -11441,7 +11441,7 @@ mod tests {
             assert!(drep.transmitted >= 1 && !h.to_client.borrow().is_empty() && h.server.fast_path_stats().pto_promotions == 1);
 
             let now = h.tick(1_000);
-            h.client.drive(now, BUDGET).unwrap();
+            h.client.drive_step(now, BUDGET);
             assert_eq!(h.read_client_str(), b"rep-lost-1");
             h.step(45_000);
             h.regraduate_rpc(1);
@@ -11450,7 +11450,7 @@ mod tests {
             let prom0 = h.server_stats.rx_promote_calls.get();
             let now = h.tick(1_000);
             h.client.write_turn(h.c, b"after-recov", true, || now).unwrap();
-            h.server.drive(now, BUDGET).unwrap();
+            h.server.drive_step(now, BUDGET);
             assert_eq!((h.read_server_str(), h.server_stats.rx_promote_calls.get()), (b"after-recov".to_vec(), prom0));
         }
 
@@ -11478,9 +11478,9 @@ mod tests {
             let (mut got, mut saw_sacked, mut retx_frames) = (Vec::new(), false, 0usize);
             for _ in 0..24 {
                 let now = h.tick(5_000);
-                h.client.drive(now, BUDGET).unwrap();
+                h.client.drive_step(now, BUDGET);
                 got.extend_from_slice(&h.read_client_str());
-                h.server.drive(now, BUDGET).unwrap();
+                h.server.drive_step(now, BUDGET);
                 saw_sacked |= h.server.transport_info(h.s).unwrap().sacked > 0;
                 retx_frames += h.to_client.borrow().iter().filter(|f| parse_eth_ipv4_tcp(f).is_some_and(|(_, _, p)| !p.is_empty())).count();
                 if got.len() == expected.len() && h.server.transport_info(h.s).unwrap().unacked == 0 {
@@ -11509,7 +11509,7 @@ mod tests {
             }
             let fb0 = h.server.fast_path_stats().rx_fallbacks;
             let now = h.tick(500);
-            h.server.drive(now, BUDGET).unwrap();
+            h.server.drive_step(now, BUDGET);
             assert!(h.server.fast_path_stats().rx_fallbacks > fb0 && h.read_server_str() == expected);
             h.step(20_000);
             let tx0 = h.server.fast_path_stats().tx_fast_writes;
@@ -11529,20 +11529,20 @@ mod tests {
             h.server.endpoint.fast_path_invalidate_all();
             assert!(!h.server.has_active_fast_path_flows());
             let snf0 = h.server.fast_path_stats().rx_fallback_count(FastPathRxFallbackReason::SlotNotFast);
-            h.server.try_write(h.s, &[0x77u8; 4096], WriteOptions::default()).unwrap();
-            h.server.push(h.s, h.now).unwrap();
+            h.server.write_whole(h.s, &[0x77u8; 4096], WriteOptions::default());
+            h.server.push_step(h.s, h.now);
             let now = h.tick(200);
-            h.client.drive(now, BUDGET).unwrap();
+            h.client.drive_step(now, BUDGET);
             let _ = h.read_client_str();
             let now = h.tick(200);
-            h.server.drive(now, BUDGET).unwrap();
+            h.server.drive_step(now, BUDGET);
             assert_eq!(h.server.fast_path_stats().rx_fallback_count(FastPathRxFallbackReason::SlotNotFast), snf0);
             h.server.write_turn(h.s, b"regrad", true, || now).unwrap();
             let now = h.tick(200);
-            h.client.drive(now, BUDGET).unwrap();
+            h.client.drive_step(now, BUDGET);
             let _ = h.read_client_str();
             let now = h.tick(200);
-            h.server.drive(now, BUDGET).unwrap();
+            h.server.drive_step(now, BUDGET);
             assert_eq!(h.server.fast_path_active_flows(), 1);
 
             let c_core = h.client.open_core(h.c).unwrap().index() as u32;
@@ -11554,7 +11554,7 @@ mod tests {
             let now = h.tick(100);
             assert!(h.client.push(h.c, now).unwrap().transmitted >= 1);
             let now = h.tick(100);
-            h.server.drive(now, BUDGET).unwrap();
+            h.server.drive_step(now, BUDGET);
             assert_eq!(h.read_server_str(), b"regrad-via-try-write");
         }
     }
@@ -11580,17 +11580,17 @@ mod tests {
                 SERVER_MAC, CLIENT_MAC, [10, 99, 0, 254], [10, 99, 0, 2], 1280, &dropped,
             ));
             let now = h.tick(1_000);
-            h.server.drive(now, BUDGET).unwrap();
+            h.server.drive_step(now, BUDGET);
             assert_eq!((h.server.endpoint.path_mtu_info(core_id).unwrap().unwrap().current_mtu, h.server.fast_path.as_ref().unwrap().retx_ring.live_count()), (1280, 0));
 
             let mut got1 = Vec::new();
             for _ in 0..20 {
                 assert!(h.to_client.borrow().iter().all(|f| f.len() <= 1280 + 14));
-                h.client.drive(h.now, BUDGET).unwrap();
+                h.client.drive_step(h.now, BUDGET);
                 got1.extend_from_slice(&h.read_client_str());
                 if got1.len() == p1.len() && h.server.transport_info(h.s).unwrap().unacked == 0 { break; }
                 let now = h.tick(15_000);
-                h.server.drive(now, BUDGET).unwrap();
+                h.server.drive_step(now, BUDGET);
             }
             assert_eq!(got1, p1);
             h.regraduate_rpc(2);
@@ -11602,11 +11602,11 @@ mod tests {
             let mut got2 = Vec::new();
             for _ in 0..10 {
                 assert!(h.to_client.borrow().iter().all(|f| f.len() <= 1280 + 14));
-                h.client.drive(h.now, BUDGET).unwrap();
+                h.client.drive_step(h.now, BUDGET);
                 got2.extend_from_slice(&h.read_client_str());
                 if got2.len() == p2.len() { break; }
                 let now = h.tick(10_000);
-                h.server.drive(now, BUDGET).unwrap();
+                h.server.drive_step(now, BUDGET);
             }
             assert_eq!(got2, p2);
         }
@@ -11638,7 +11638,7 @@ mod tests {
             h.to_server.borrow_mut().push_back(spoofed_ptb_68.clone());
             h.to_server.borrow_mut().push_back(sq);
             let now = h.tick(1_000);
-            h.server.drive(now, BUDGET).unwrap();
+            h.server.drive_step(now, BUDGET);
             assert!(h.server.endpoint.fast_path_slot_hot(cs).is_some_and(|hot| hot.fast_ok() && hot.has_flight()));
             assert_eq!(h.server.endpoint.path_mtu_info(core_id).unwrap().unwrap().current_mtu, 1500);
 
@@ -11650,23 +11650,23 @@ mod tests {
             }
             h.to_server.borrow_mut().push_back(spoofed_ptb_68);
             let now = h.tick(1_000);
-            h.server.drive(now, BUDGET).unwrap();
+            h.server.drive_step(now, BUDGET);
             assert!(h.server.is_fast_path_handoff_pending(cs));
             assert_eq!(h.server.endpoint.path_mtu_info(core_id).unwrap().unwrap().current_mtu, 1500);
 
             h.server.endpoint.leave_buffer_memory();
             let now = h.tick(1_000);
-            h.server.drive(now, BUDGET).unwrap();
+            h.server.drive_step(now, BUDGET);
             assert!(!h.server.is_fast_path_handoff_pending(cs));
             assert_eq!(h.server.endpoint.path_mtu_info(core_id).unwrap().unwrap().current_mtu, 1280);
             let mut got = Vec::new();
             for _ in 0..20 {
                 assert!(h.to_client.borrow().iter().all(|f| f.len() <= 1280 + 14));
-                h.client.drive(h.now, BUDGET).unwrap();
+                h.client.drive_step(h.now, BUDGET);
                 got.extend_from_slice(&h.read_client_str());
                 if got.len() == payload.len() { break; }
                 let now = h.tick(20_000);
-                h.server.drive(now, BUDGET).unwrap();
+                h.server.drive_step(now, BUDGET);
             }
             assert_eq!(got, payload);
         }
@@ -11684,7 +11684,7 @@ mod tests {
             let cs = h.server_core_slot();
             let now = h.tick(1_000);
             h.client.write_turn(h.c, b"req1", true, || now).unwrap();
-            h.server.drive(now, BUDGET).unwrap();
+            h.server.drive_step(now, BUDGET);
             assert_eq!(h.read_server_str(), b"req1");
             assert_eq!(h.server.write_turn(h.s, b"rep1", true, || now).unwrap().0, 4);
 
@@ -11703,12 +11703,12 @@ mod tests {
             }
             let (w, push) = h.server.write_turn(h.s, b"rep2", true, || now).unwrap();
             assert_eq!(w, 4);
-            push.unwrap().1.unwrap();
+            assert_eq!(push.unwrap().1.unwrap().transmitted, 1);
             h.server.fast_path.as_deref_mut().unwrap().retx_ring.as_mut().unwrap().commit_detach_conn_fifo(&mut dummy);
             let st = h.server.fast_path_stats();
             assert_eq!((st.retx_ring_evictions, st.tx_retx_ring_full, st.tx_fallback_count(FastPathTxFallbackReason::RetxRingFull)), (1, 1, 1));
             let now = h.tick(1_000);
-            h.client.drive(now, BUDGET).unwrap();
+            h.client.drive_step(now, BUDGET);
             assert_eq!(h.read_client_str(), b"rep1rep2");
         }
 
@@ -11760,20 +11760,20 @@ mod tests {
                     written += h.client.try_write(h.c, &req_blob[written..], WriteOptions::default()).unwrap().accepted;
                     let now = h.tick(50);
                     let _ = h.client.push(h.c, now);
-                    h.client.drive(now, BUDGET).unwrap();
+                    h.client.drive_step(now, BUDGET);
                 }
                 while h.client.work_pending() {
                     let now = h.tick(50);
-                    h.client.drive(now, BUDGET).unwrap();
+                    h.client.drive_step(now, BUDGET);
                 }
                 let (mut srv_rx, mut reps) = (Vec::with_capacity(req_blob.len()), 0usize);
                 for _ in 0..2000 {
                     if reps >= count { break; }
                     let now = h.tick(50);
                     if h.to_server.borrow().is_empty() && srv_rx.len() < req_blob.len() {
-                        h.client.drive(now, BUDGET).unwrap();
+                        h.client.drive_step(now, BUDGET);
                     }
-                    h.server.drive(now, BUDGET).unwrap();
+                    h.server.drive_step(now, BUDGET);
                     srv_rx.extend_from_slice(&h.read_server_str());
                     while reps < srv_rx.len() / REQ_BYTES {
                         let rep = make_msg(b'A', next_id + reps);
@@ -11794,8 +11794,8 @@ mod tests {
                         break;
                     }
                     let now = h.tick(500);
-                    h.server.drive(now, BUDGET).unwrap();
-                    h.client.drive(now, BUDGET).unwrap();
+                    h.server.drive_step(now, BUDGET);
+                    h.client.drive_step(now, BUDGET);
                     cli_rx.extend_from_slice(&h.read_client_str());
                     max_live = max_live.max(h.server.fast_path.as_ref().unwrap().retx_ring.live_count());
                 }
@@ -11820,8 +11820,8 @@ mod tests {
             }
             let now = h.tick(1_000);
             h.client.write_turn(h.c, &req_32, true, || now).unwrap();
-            h.client.drive(now, BUDGET).unwrap();
-            h.server.drive(now, BUDGET).unwrap();
+            h.client.drive_step(now, BUDGET);
+            h.server.drive_step(now, BUDGET);
             let mut part = vec![0u8; 24 * REQ_BYTES];
             assert_eq!(h.server.try_read_len(h.s, &mut part).unwrap(), 24 * REQ_BYTES);
             assert_eq!(part, req_32[..24 * REQ_BYTES]);
@@ -11829,7 +11829,7 @@ mod tests {
                 assert_eq!(h.server.write_turn(h.s, &make_msg(b'A', next_id + k), true, || now).unwrap().0, REQ_BYTES);
             }
             let now = h.tick(100);
-            h.server.drive(now, BUDGET).unwrap();
+            h.server.drive_step(now, BUDGET);
             assert!(h.to_client.borrow().len() >= 2 && h.to_client.borrow_mut().remove(1).is_some());
 
             let (mut cli_loss, mut srv_rem) = (Vec::new(), Vec::new());
@@ -11900,26 +11900,26 @@ mod tests {
                 req_id += 1;
                 let now = h.tick(100);
                 h.client.write_turn(h.c, &req, true, || now).unwrap();
-                h.server.drive(now, BUDGET).unwrap();
+                h.server.drive_step(now, BUDGET);
                 assert_eq!(h.read_server_str().len(), 64);
                 assert_eq!(h.server.write_turn(h.s, &rep, true, || now).unwrap().0, 64);
                 exp_cli.extend_from_slice(&rep);
             }
             assert!(h.to_client.borrow_mut().pop_front().is_some());
             let now = h.tick(500);
-            h.client.drive(now, BUDGET).unwrap();
-            h.server.drive(now, BUDGET).unwrap();
+            h.client.drive_step(now, BUDGET);
+            h.server.drive_step(now, BUDGET);
             assert!(!h.server_fast_ok());
             let now = h.tick(500);
-            h.server.drive(now, WorkBudget::new(0, 16, 16, 16)).unwrap();
-            h.client.drive(now, BUDGET).unwrap();
+            h.server.drive_step(now, WorkBudget::new(0, 16, 16, 16));
+            h.client.drive_step(now, BUDGET);
             cli_rx.extend_from_slice(&h.read_client_str());
             assert_eq!(cli_rx.len(), 8 * 64);
             h.to_server.borrow_mut().clear();
 
             let now = h.tick(200);
             h.client.write_turn(h.c, &make_64(b'Q', req_id), true, || now).unwrap();
-            h.server.drive(now, BUDGET).unwrap();
+            h.server.drive_step(now, BUDGET);
             assert!(!h.server_fast_ok());
 
             let mut held = Vec::new();
@@ -11977,11 +11977,11 @@ mod tests {
             for i in 0u8..32 {
                 let now = h.tick(500);
                 h.client.write_turn(h.c, &[0x10 + i; 64], true, || now).unwrap();
-                h.server.drive(now, BUDGET).unwrap();
+                h.server.drive_step(now, BUDGET);
                 assert_eq!(h.read_server_str().len(), 64);
                 h.server.write_turn(h.s, &[0x80 + i; 64], true, || now).unwrap();
                 let now = h.tick(200);
-                h.client.drive(now, BUDGET).unwrap();
+                h.client.drive_step(now, BUDGET);
                 assert_eq!(h.read_client_str().len(), 64);
             }
             h.step(250_000);
@@ -11989,7 +11989,7 @@ mod tests {
             let imm0 = h.server.fast_path_stats().fast_immediate_acks;
             let now = h.tick(600_000);
             h.client.write_turn(h.c, b"after-idle-gap-req", true, || now).unwrap();
-            h.server.drive(now, BUDGET).unwrap();
+            h.server.drive_step(now, BUDGET);
             assert_eq!(h.read_server_str().len(), 18);
             let st = h.server.fast_path_stats();
             assert_eq!((st.rx_fallback_count(FastPathRxFallbackReason::DrsGrowNeeded), st.rx_fallback_count(FastPathRxFallbackReason::AdaptiveAckImmediate)), (0, 0));
@@ -12008,10 +12008,10 @@ mod tests {
                         Err(e) => panic!("write err: {e:?}"),
                     }
                     let now = h.tick(2_000);
-                    h.server.drive(now, BUDGET).unwrap();
+                    h.server.drive_step(now, BUDGET);
                     got += h.read_server_str().len();
                     let now = h.tick(2_000);
-                    h.client.drive(now, BUDGET).unwrap();
+                    h.client.drive_step(now, BUDGET);
                 }
             }
             for _ in 0..64 {
@@ -12052,7 +12052,7 @@ mod tests {
 
             let pto1 = h.server.endpoint.fast_path_flight_pto_deadline(cs1).unwrap();
             h.now = pto1.max(t_tx + us_to_ticks(&h.server, 25_000));
-            h.server.drive(h.now, BUDGET).unwrap();
+            h.server.drive_step(h.now, BUDGET);
             assert!(h.server.is_fast_path_handoff_pending(cs1) && h.server.fast_path.as_ref().unwrap().retx_ring.live_count() == 1);
 
             let now = h.now;
@@ -12085,22 +12085,22 @@ mod tests {
             assert_eq!(h.server.fast_path.as_ref().unwrap().retx_ring.as_ref().unwrap().flight_slice(orig_slot).tx_instant, t_tx);
 
             let now = h.tick(5_000);
-            h.server.drive(now, BUDGET).unwrap();
+            h.server.drive_step(now, BUDGET);
             assert!(h.server.is_fast_path_handoff_pending(cs1) && h.server.endpoint.transport_info(core1).unwrap().unacked == 0);
             assert_eq!((h.server.transport_info(s1).unwrap().unacked, h.server.transport_info(s1).unwrap().send_used), (1, 64));
 
             // Release memory -> atomic retry fires TLP immediately (anchored to `t_tx`) + post-TLP RTO.
             h.server.endpoint.leave_buffer_memory();
             let retry_now = h.tick(5_000);
-            h.server.drive(retry_now, BUDGET).unwrap();
+            h.server.drive_step(retry_now, BUDGET);
             assert!(!h.server.is_fast_path_handoff_pending(cs1) && h.server.fast_path_stats().pto_promotions == 1 && h.to_client.borrow().len() == 1);
             h.to_client.borrow_mut().clear();
 
             let rto_at = retry_now + us_to_ticks(&h.server, h.server.transport_info(s1).unwrap().rto_us);
             assert_eq!(h.server.next_deadline(), Some(rto_at));
-            h.server.drive(rto_at - 1, BUDGET).unwrap();
+            h.server.drive_step(rto_at - 1, BUDGET);
             assert!(h.to_client.borrow().is_empty());
-            h.server.drive(rto_at, BUDGET).unwrap();
+            h.server.drive_step(rto_at, BUDGET);
             assert_eq!(h.to_client.borrow().len(), 1);
 
             h.now = rto_at;
@@ -12157,13 +12157,13 @@ mod tests {
             assert_eq!(h.server.fast_path.as_ref().unwrap().retx_ring.live_count(), PIPE_DEPTH as u16);
             let _ = h.to_client.borrow_mut().pop_front().unwrap();
             h.now = base_tx + (PIPE_DEPTH as u64) * step_10us + us_to_ticks(&h.server, 1_000);
-            h.client.drive(h.now, BUDGET).unwrap();
+            h.client.drive_step(h.now, BUDGET);
             assert!(!h.to_server.borrow().is_empty());
 
             let base = h.server.endpoint.buffer_bytes();
             let shared = tight_buffer_memory(base, base + 512, base + 1_024, base + 2_048);
             h.server.endpoint.share_buffer_memory(&shared, 0).unwrap();
-            h.server.drive(h.now, BUDGET).unwrap();
+            h.server.drive_step(h.now, BUDGET);
             assert!(h.server.is_fast_path_handoff_pending(cs) && h.server.fast_path.as_ref().unwrap().retx_ring.live_count() == PIPE_DEPTH as u16);
             {
                 let fp = h.server.fast_path.as_ref().unwrap();
@@ -12179,7 +12179,7 @@ mod tests {
             h.server.endpoint.leave_buffer_memory();
             h.to_server.borrow_mut().clear();
             let now = h.tick(2_000);
-            h.server.drive(now, BUDGET).unwrap();
+            h.server.drive_step(now, BUDGET);
             assert!(!h.server.is_fast_path_handoff_pending(cs));
             let info = h.server.transport_info(h.s).unwrap();
             assert_eq!(info.unacked, PIPE_DEPTH as u32);
@@ -12195,8 +12195,8 @@ mod tests {
             h.now = expected_rto;
             let mut got = Vec::with_capacity(expected.len());
             for _ in 0..600 {
-                h.server.drive(h.now, BUDGET).unwrap();
-                h.client.drive(h.now, BUDGET).unwrap();
+                h.server.drive_step(h.now, BUDGET);
+                h.client.drive_step(h.now, BUDGET);
                 got.extend_from_slice(&h.read_client_str());
                 if got.len() == expected.len() && h.server.transport_info(h.s).unwrap().unacked == 0 && h.server_fast_ok() {
                     break;
@@ -12220,24 +12220,24 @@ mod tests {
                 if h.client.endpoint.fast_path_slot_hot(core_c).is_some_and(|hot| hot.fast_ok()) { break; }
                 let now = h.tick(100);
                 let _ = h.client.write_turn(h.c, &[b'a', i], true, || now);
-                h.client.drive(now, BUDGET).unwrap();
-                h.server.drive(now, BUDGET).unwrap();
+                h.client.drive_step(now, BUDGET);
+                h.server.drive_step(now, BUDGET);
                 let _ = h.read_server_str();
                 let _ = h.server.write_turn(h.s, b"ok-reply", true, || now);
-                h.server.drive(now, BUDGET).unwrap();
-                h.client.drive(now, BUDGET).unwrap();
+                h.server.drive_step(now, BUDGET);
+                h.client.drive_step(now, BUDGET);
                 let _ = h.read_client_str();
             }
             let now = h.tick(100);
             let _ = h.client.write_turn(h.c, b"in-flight-client-req", true, || now);
-            h.client.drive(now, BUDGET).unwrap();
+            h.client.drive_step(now, BUDGET);
             h.to_server.borrow_mut().clear();
 
             let prefix = b"fast-rx-prefix-before-park";
             let _ = h.server.write_turn(h.s, prefix, true, || now);
-            h.server.drive(now, BUDGET).unwrap();
+            h.server.drive_step(now, BUDGET);
             let now = h.tick(100);
-            h.client.drive(now, BUDGET).unwrap();
+            h.client.drive_step(now, BUDGET);
             assert!(h.client.has_fast_path_rx_slot(h.c.slot));
 
             h.client.endpoint.set_embedding_charge(256 * 1024);
@@ -12259,12 +12259,12 @@ mod tests {
 
             h.client.endpoint.set_embedding_charge(0);
             let now = h.tick(100);
-            h.client.drive(now, BUDGET).unwrap();
+            h.client.drive_step(now, BUDGET);
             assert!(!h.client.endpoint.fast_path_slot_sync_pending(core_c));
             let _ = h.server.write_turn(h.s, b"post-handoff-tail-data", true, || now);
-            h.server.drive(now, BUDGET).unwrap();
+            h.server.drive_step(now, BUDGET);
             let now = h.tick(100);
-            h.client.drive(now, BUDGET).unwrap();
+            h.client.drive_step(now, BUDGET);
             assert_eq!(h.read_client_str(), b"post-handoff-tail-data");
         }
     }
@@ -12288,9 +12288,9 @@ mod tests {
             (h.c, h.s) = (c, s);
             let (core, cs) = (h.server_core(), h.server_core_slot());
             assert_eq!(h.server.endpoint.write(core, b"p").unwrap(), 1);
-            h.server.push(h.s, h.now).unwrap();
+            h.server.push_step(h.s, h.now);
             let now = h.tick(1_000);
-            h.client.drive(now, BUDGET).unwrap();
+            h.client.drive_step(now, BUDGET);
             assert_eq!(h.read_client_str(), b"p");
             h.step(250_000);
             h.graduate_adaptive_ack();
@@ -12317,19 +12317,19 @@ mod tests {
             let shared = tight_buffer_memory(base, base / 2, base, base);
             h.server.endpoint.share_buffer_memory(&shared, 0).unwrap();
             let now = h.tick(5_000_000);
-            h.server.drive(now, BUDGET).unwrap();
+            h.server.drive_step(now, BUDGET);
             assert!(!h.server.fast_path_state_unsynced(cs) && h.server.is_fast_path_handoff_pending(cs));
             assert_eq!(h.server.fast_path_pending_tx_bytes(h.s, cs), 85);
             assert!(matches!(h.server.try_write(h.s, b"after-spill", WriteOptions::default()), Err(Error::WouldBlock(BlockReason::SendBuffer))));
 
             let now = h.tick(1_000);
             while !h.to_client.borrow().is_empty() {
-                h.client.drive(now, BUDGET).unwrap();
+                h.client.drive_step(now, BUDGET);
             }
             let mut got = h.read_client_str();
             assert_eq!(got.len(), FLIGHT_BYTES);
             let now = h.tick(1_000);
-            h.server.drive(now, BUDGET).unwrap();
+            h.server.drive_step(now, BUDGET);
             assert!(!h.server.is_fast_path_handoff_pending(cs));
             expected.extend_from_slice(b"after-spill");
             assert_eq!(h.server.try_write(h.s, b"after-spill", WriteOptions::default()).unwrap().accepted, 11);
@@ -12370,7 +12370,7 @@ mod tests {
                 assert!(h.server.sync_fast_path_conn_to_cold(core1));
                 assert_eq!(h.server.endpoint.write(core2, &[0xEEu8; 4_096]).unwrap(), 4_096);
                 assert_eq!(h.server.endpoint.write(core1, b"p").unwrap(), 1);
-                h.server.push(h.s, h.now).unwrap();
+                h.server.push_step(h.s, h.now);
                 h.pump_server_to_client(b"p", 10, 1_000);
                 h.step(250_000);
             } else {
@@ -12415,7 +12415,7 @@ mod tests {
                 assert_eq!(prog.queued_end - prog.acknowledged, 1_023);
                 h.server.abort(pairs[1].1).unwrap();
                 let now = h.tick(1_000);
-                h.server.drive(now, BUDGET).unwrap();
+                h.server.drive_step(now, BUDGET);
                 assert!(!h.server.endpoint.fast_path_conn_state(core1).unwrap().sync_pending);
             } else {
                 assert_eq!((h.server.endpoint.fast_path_active_count(), h.server.endpoint.fast_path_sync_pending_count()), (0, 0));
@@ -12423,14 +12423,14 @@ mod tests {
                 assert!(matches!(h.server.try_write(h.s, b"NEW", WriteOptions::default()), Err(Error::WouldBlock(BlockReason::SendBuffer))));
                 for _ in 0..8 {
                     let now = h.tick(1_000);
-                    h.client.drive(now, BUDGET).unwrap();
+                    h.client.drive_step(now, BUDGET);
                     got.extend_from_slice(&h.read_client_str());
                     if got.len() == 1_023 { break; }
                 }
                 assert_eq!(got.len(), 1_023);
                 for _ in 0..4 {
                     let now = h.tick(1_000);
-                    h.server.drive(now, BUDGET).unwrap();
+                    h.server.drive_step(now, BUDGET);
                     if !h.server.is_fast_path_handoff_pending(cs1) { break; }
                 }
                 assert!(!h.server.is_fast_path_handoff_pending(cs1));
@@ -12470,10 +12470,10 @@ mod tests {
             let mut expected = [seg1.as_slice(), seg2.as_slice()].concat();
             assert_eq!(h.server.write_turn(h.s, &seg1, true, || h.now).unwrap().0, 400);
             let now = h.tick(500);
-            h.server.drive(now, BUDGET).unwrap();
+            h.server.drive_step(now, BUDGET);
             assert_eq!(h.server.write_turn(h.s, &seg2, true, || now).unwrap().0, 400);
             let now = h.tick(500);
-            h.server.drive(now, BUDGET).unwrap();
+            h.server.drive_step(now, BUDGET);
             assert_eq!(h.to_client.borrow().len(), 2);
 
             let _ = h.to_client.borrow_mut().pop_front().unwrap();
@@ -12483,15 +12483,15 @@ mod tests {
             let mut got = Vec::new();
             for _ in 0..40 {
                 let now = h.tick(20_000);
-                h.server.drive(now, BUDGET).unwrap();
-                h.client.drive(now, BUDGET).unwrap();
+                h.server.drive_step(now, BUDGET);
+                h.client.drive_step(now, BUDGET);
                 got.extend_from_slice(&h.read_client_str());
                 if got.len() == 800 && !h.to_server.borrow().is_empty() { break; }
             }
             assert!(got == expected && h.server.fast_path_drive_mode == crate::FAST_PATH_DRIVE_QUIESCED);
 
             let now = h.tick(1_000);
-            h.server.drive(now, BUDGET).unwrap();
+            h.server.drive_step(now, BUDGET);
             assert!(h.server_fast_ok() && h.server.fast_path_drive_mode == crate::FAST_PATH_DRIVE_ACTIVE);
 
             let (w1, w2) = (b"post-rearm-msg-one-payload-bytes", b"post-rearm-msg-two-autocorked-bytes");
@@ -12528,7 +12528,7 @@ mod tests {
             assert!(h.server.sync_fast_path_conn_to_cold(core));
             h.client.write_turn(h.c, b"q", true, || h.now).unwrap();
             let now = h.tick(1_000);
-            h.server.drive(now, BUDGET).unwrap();
+            h.server.drive_step(now, BUDGET);
             assert_eq!(h.server.fast_path_drive_mode, crate::FAST_PATH_DRIVE_QUIESCED);
             assert_eq!(h.read_server_str(), b"q");
             assert!(h.server_fast_ok() && h.server.fast_path_drive_mode == crate::FAST_PATH_DRIVE_ACTIVE);
@@ -12539,7 +12539,7 @@ mod tests {
             assert_eq!(h.server.try_write(h.s, msg_a, WriteOptions::default()).unwrap().accepted, msg_a.len());
             assert_eq!(h.server.fast_path_drive_mode, crate::FAST_PATH_DRIVE_ACTIVE);
             let now = h.tick(1_000);
-            h.server.drive(now, BUDGET).unwrap();
+            h.server.drive_step(now, BUDGET);
             assert_eq!(h.server.fast_path.as_ref().unwrap().pending_tx_live, 0);
             h.pump_server_to_client(msg_a, 20, 1_000);
 
@@ -12548,7 +12548,7 @@ mod tests {
             assert!(h.server.fast_path.as_ref().unwrap().conn_has_unsent_tx(cs));
             h.server.endpoint.fast_path_invalidate_all();
             let now = h.tick(1_000);
-            h.server.drive(now, BUDGET).unwrap();
+            h.server.drive_step(now, BUDGET);
             assert!(!h.server.fast_path.as_ref().unwrap().conn_has_unsent_tx(cs));
             h.pump_server_to_client(&msg_b, 40, 1_000);
 
@@ -12669,19 +12669,19 @@ mod tests {
                 if client_hot(&h).is_some() && i > 2 { break; }
                 let now = h.tick(50);
                 let _ = h.client.write_turn(h.c, &[b'R', i as u8], true, || now);
-                h.client.drive(now, BUDGET).unwrap();
-                h.server.drive(now, BUDGET).unwrap();
+                h.client.drive_step(now, BUDGET);
+                h.server.drive_step(now, BUDGET);
                 let _ = h.read_server_str();
                 write_srv(&mut h, &mut s_sent, &make_pattern(1448, 7, (i * 131) as usize));
-                h.server.drive(now, BUDGET).unwrap();
+                h.server.drive_step(now, BUDGET);
                 scan(&h.to_client, &mut base, &mut tpl, &s_sent);
-                h.client.drive(now, BUDGET).unwrap();
+                h.client.drive_step(now, BUDGET);
                 c_recv.extend_from_slice(&h.read_client_str());
-                h.server.drive(now, BUDGET).unwrap();
+                h.server.drive_step(now, BUDGET);
             }
             let base = base.unwrap();
             write_srv(&mut h, &mut s_sent, &make_pattern(1400, 3, 1));
-            h.server.drive(h.now, BUDGET).unwrap();
+            h.server.drive_step(h.now, BUDGET);
             for f in h.to_client.borrow_mut().iter_mut() {
                 if let Some(v) = parse(f) && v.dst_port == port && v.len != 0 && v.doff == 32 {
                     let p = f[v.payload..v.payload + v.len].to_vec();
@@ -12690,22 +12690,22 @@ mod tests {
             }
             scan(&h.to_client, &mut Some(base), &mut tpl, &s_sent);
             let now = h.tick(50);
-            h.client.drive(now, BUDGET).unwrap();
+            h.client.drive_step(now, BUDGET);
             c_recv.extend_from_slice(&h.read_client_str());
-            h.server.drive(now, BUDGET).unwrap();
-            h.client.drive(now, BUDGET).unwrap();
+            h.server.drive_step(now, BUDGET);
+            h.client.drive_step(now, BUDGET);
             assert!(client_hot(&h).is_some());
             let g_off = c_recv.len();
 
             for i in 0..extra {
                 let now = h.tick(50);
                 let _ = h.client.write_turn(h.c, &[b'S', i as u8], true, || now);
-                h.client.drive(now, BUDGET).unwrap();
+                h.client.drive_step(now, BUDGET);
                 h.to_server.borrow_mut().clear();
                 write_srv(&mut h, &mut s_sent, &make_pattern(1448, 5, (i * 77 + 9) as usize));
-                h.server.drive(now, BUDGET).unwrap();
+                h.server.drive_step(now, BUDGET);
                 scan(&h.to_client, &mut Some(base), &mut tpl, &s_sent);
-                h.client.drive(now, BUDGET).unwrap();
+                h.client.drive_step(now, BUDGET);
                 c_recv.extend_from_slice(&h.read_client_str());
                 h.to_server.borrow_mut().clear();
             }
@@ -12713,11 +12713,11 @@ mod tests {
             assert_eq!(hot0.rcv_nxt, base.wrapping_add(c_recv.len() as u32));
             let now = h.tick(50);
             let _ = h.client.write_turn(h.c, b"Q-lost-request!!", true, || now);
-            h.client.drive(now, BUDGET).unwrap();
+            h.client.drive_step(now, BUDGET);
             h.to_server.borrow_mut().clear();
             assert!(h.client.endpoint.fast_path_slot_hot(core).is_some_and(|hot| hot.fast_ok() && hot.has_flight()));
             write_srv(&mut h, &mut s_sent, &make_pattern(3 * 1448, 13, 5));
-            h.server.drive(now, BUDGET).unwrap();
+            h.server.drive_step(now, BUDGET);
             scan(&h.to_client, &mut Some(base), &mut tpl, &s_sent);
             let run_frames = h.to_client.borrow().len();
             assert!(run_frames >= 3);
@@ -12736,7 +12736,7 @@ mod tests {
                 let l = l.min(fx.s_sent.len() - o);
                 fx.h.to_client.borrow_mut().push_back(build(&fx.tpl, fx.base.wrapping_add(o as u32), &fx.s_sent[o..o + l], &[]));
                 let now = fx.h.tick(50);
-                fx.h.client.drive(now, BUDGET).unwrap();
+                fx.h.client.drive_step(now, BUDGET);
                 fx.c_recv.extend_from_slice(&fx.h.read_client_str());
                 assert_eq!(fx.c_recv.as_slice(), &fx.s_sent[..fx.c_recv.len()]);
             }
@@ -12748,7 +12748,7 @@ mod tests {
                 let mut fx = setup(extra);
                 let now = fx.h.tick(50);
                 fx.h.client.fast_path_drive_mode = mode;
-                fx.h.client.drive(now, BUDGET).unwrap();
+                fx.h.client.drive_step(now, BUDGET);
                 assert_eq!(fx.h.client.fast_path_drive_mode, crate::FAST_PATH_DRIVE_ACTIVE);
                 fx.c_recv.extend_from_slice(&fx.h.read_client_str());
                 verify_retx(&mut fx);
@@ -12801,12 +12801,12 @@ mod tests {
             assert_eq!(h.server.fast_path.as_ref().unwrap().pending_tx_live, 1);
             if idle_fallback {
                 let now = h.tick(5_000_000);
-                h.server.drive(now, BUDGET).unwrap();
+                h.server.drive_step(now, BUDGET);
                 assert_eq!(h.server.fast_path_stats().tx_fallback_count(FastPathTxFallbackReason::IdleRestart), 1);
             } else {
                 h.server_stats.fast_path_tx_block_remaining.set(1);
                 let now = h.tick(500);
-                h.server.drive(now, BUDGET).unwrap();
+                h.server.drive_step(now, BUDGET);
                 assert_eq!(h.server.fast_path_stats().tx_ring_would_block, 1);
             }
             assert_eq!(h.server.fast_path.as_ref().unwrap().pending_tx_live, 0);
@@ -12826,9 +12826,9 @@ mod tests {
             let req = make_pattern(2_501, 31, 7);
             let now = h.tick(500);
             h.client.write_turn(h.c, &req, true, || now).unwrap();
-            h.client.drive(now, BUDGET).unwrap();
+            h.client.drive_step(now, BUDGET);
             assert!(h.server.sync_fast_path_conn_to_cold(core));
-            h.server.drive(now, BUDGET).unwrap();
+            h.server.drive_step(now, BUDGET);
             assert_eq!(h.server.transport_info(h.s).unwrap().receive_used, 2_501);
 
             h.server.set_fast_path_active(true);
@@ -12845,7 +12845,7 @@ mod tests {
             let got = if use_frames { read_all_frames(&mut h.server, h.s) } else { h.read_server_str() };
             assert!(got == req && h.server.fast_path.as_ref().unwrap().pending_tx_live == 1);
             let now = h.tick(100);
-            h.server.drive(now, BUDGET).unwrap();
+            h.server.drive_step(now, BUDGET);
             assert_eq!(h.server.fast_path.as_ref().unwrap().pending_tx_live, 0);
         }
 
@@ -12913,7 +12913,7 @@ mod tests {
             assert_eq!(h.read_server_str(), b"GET warmup");
             exp_tx += h.server.write_turn(h.s, b"VAL warmup", true, || now).unwrap().1.unwrap().1.unwrap().transmitted as u64;
             let now = h.tick(1_000);
-            h.client.drive(now, BUDGET).unwrap();
+            h.client.drive_step(now, BUDGET);
             assert_eq!(h.read_client_str(), b"VAL warmup");
             assert!(h.server.fast_path_active() && h.server_fast_ok());
 
@@ -12938,7 +12938,7 @@ mod tests {
                 assert_eq!((pr.transmitted, pr.tx_blocked, pr.more, pr.more_work), (1, false, false, false));
                 exp_tx += pr.transmitted as u64;
                 let now = h.tick(1_000);
-                h.client.drive(now, BUDGET).unwrap();
+                h.client.drive_step(now, BUDGET);
                 assert_eq!(h.read_client_str(), rep.as_bytes());
             }
             assert_eq!((h.server_stats.rx_promote_calls.get(), h.server_stats.tx_staged_calls.get()), (prom0, stg0 + 10));
@@ -12959,17 +12959,17 @@ mod tests {
             let p1 = h.server.push(h.s, h.now).unwrap();
             assert_eq!((p1.transmitted, p1.more_work, h.to_client.borrow().len()), (1, false, 1));
             for b in [0x22u8, 0x33] {
-                h.server.try_write(h.s, &[b; 32], WriteOptions::default()).unwrap();
+                h.server.write_whole(h.s, &[b; 32], WriteOptions::default());
                 let p = h.server.push(h.s, h.now).unwrap();
                 assert_eq!((p.transmitted, p.more_work, h.server.stack_counters().autocorked, h.server.next_deadline()), (0, true, 1, Some(h.now)));
             }
             let now = h.tick(100);
             assert_eq!((h.server.drive(now, BUDGET).unwrap().transmitted, h.to_client.borrow().len()), (1, 2));
             let now = h.tick(100);
-            h.client.drive(now, BUDGET).unwrap();
+            h.client.drive_step(now, BUDGET);
             assert_eq!(h.read_client_str(), [&[0x11u8; 32][..], &[0x22; 32], &[0x33; 32]].concat());
 
-            h.server.try_write(h.s, b"goodbye-fast", WriteOptions::default()).unwrap();
+            h.server.write_whole(h.s, b"goodbye-fast", WriteOptions::default());
             let w0 = h.to_client.borrow().len();
             h.server.close(h.s).unwrap();
             assert_eq!(h.to_client.borrow().len(), w0);
@@ -12999,7 +12999,7 @@ mod tests {
             h.to_client.borrow_mut().clear();
 
             assert_eq!(h.server.write_turn(h.s, &[0xA1u8; 32], true, || h.now).unwrap().1.unwrap().1.unwrap().transmitted, 1);
-            h.server.try_write(h.s, &[0xB2u8; 32], WriteOptions::default()).unwrap();
+            h.server.write_whole(h.s, &[0xB2u8; 32], WriteOptions::default());
             let now = h.tick(200);
             assert_eq!((h.server.push(h.s, now).unwrap().transmitted, h.server.drive(now, BUDGET).unwrap().transmitted), (0, 0));
             let now = h.tick(200);
@@ -13007,12 +13007,12 @@ mod tests {
             assert_eq!(h.to_client.borrow().len(), 1);
 
             let now = h.tick(45_000);
-            h.client.drive(now, BUDGET).unwrap();
+            h.client.drive_step(now, BUDGET);
             assert_eq!(h.read_client_str(), [0xA1u8; 32]);
             let now = h.tick(45_000);
-            h.client.drive(now, BUDGET).unwrap();
+            h.client.drive_step(now, BUDGET);
             assert_eq!(h.server.drive(now, BUDGET).unwrap().transmitted, 1);
-            h.client.drive(now, BUDGET).unwrap();
+            h.client.drive_step(now, BUDGET);
             assert_eq!(h.read_client_str(), [&[0xB2u8; 32][..], &[0xC3; 32]].concat());
         }
 
@@ -13032,21 +13032,21 @@ mod tests {
             let prom0 = h.server_stats.rx_promote_calls.get();
             let now = h.tick(1_000);
             h.client.write_turn(h.c, b"sw-fast-req", true, || now).unwrap();
-            h.server.drive(now, BUDGET).unwrap();
+            h.server.drive_step(now, BUDGET);
             assert_eq!((h.server_stats.rx_promote_calls.get(), h.read_server_str()), (prom0, b"sw-fast-req".to_vec()));
             h.server.write_turn(h.s, b"sw-fast-rep", true, || now).unwrap();
             let now = h.tick(1_000);
-            h.client.drive(now, BUDGET).unwrap();
+            h.client.drive_step(now, BUDGET);
             assert_eq!(h.read_client_str(), b"sw-fast-rep");
             let now = h.tick(45_000);
-            h.client.drive(now, BUDGET).unwrap();
+            h.client.drive_step(now, BUDGET);
             {
                 let mut q = h.to_server.borrow_mut();
                 assert_eq!(q.len(), 1);
                 let ack = q.front_mut().unwrap();
                 if ack.len() < 60 { ack.resize(60, 0); }
             }
-            h.server.drive(now, BUDGET).unwrap();
+            h.server.drive_step(now, BUDGET);
             assert_eq!((h.server_stats.rx_promote_calls.get(), h.server.fast_path.as_ref().unwrap().retx_ring.live_count()), (prom0, 0));
 
             let now = h.tick(1_000);
@@ -13109,7 +13109,7 @@ mod tests {
 
             let now = h.tick(500);
             h.client.write_turn(pairs[0].0, b"b1rq", true, || now).unwrap();
-            h.server.drive(now, BUDGET).unwrap();
+            h.server.drive_step(now, BUDGET);
             h.to_client.borrow_mut().clear();
             let f0 = h.server_stats.tx_flush_calls.get();
             assert_eq!(h.server.try_read_len(pairs[0].1, &mut buf).unwrap(), 4);
@@ -13123,7 +13123,7 @@ mod tests {
             for &(cid, _) in &pairs {
                 h.client.write_turn(cid, b"b4rq", true, || h.now).unwrap();
             }
-            h.server.drive(h.now, BUDGET).unwrap();
+            h.server.drive_step(h.now, BUDGET);
             h.to_client.borrow_mut().clear();
             let f4 = h.server_stats.tx_flush_calls.get();
             for idx in 0..2 {
@@ -13132,7 +13132,7 @@ mod tests {
                 assert!(r.more_work && h.server_stats.tx_flush_calls.get() == f4 && h.to_client.borrow().is_empty());
             }
             assert_eq!(h.server.try_read_len(pairs[2].1, &mut buf).unwrap(), 4);
-            h.server.try_write(pairs[2].1, b"b4rp", WriteOptions::default()).unwrap();
+            h.server.write_whole(pairs[2].1, b"b4rp", WriteOptions::default());
             assert!(h.server.push(pairs[2].1, h.now).unwrap().more_work && h.server_stats.tx_flush_calls.get() == f4);
             assert_eq!(h.server.try_read_len(pairs[3].1, &mut buf).unwrap(), 4);
             let r3 = h.server.write_turn(pairs[3].1, b"b4rp", true, || h.now).unwrap().1.unwrap().1.unwrap();
@@ -13140,7 +13140,7 @@ mod tests {
 
             // Client xylem order: read all 4 first, then 4 `try_write+push` share 1 flush.
             let now = h.tick(500);
-            h.client.drive(now, BUDGET).unwrap();
+            h.client.drive_step(now, BUDGET);
             h.to_server.borrow_mut().clear();
             assert_eq!(h.client.fast_path.as_ref().unwrap().active_fast_rx_live, CONNS);
             for &(cid, _) in &pairs {
@@ -13148,33 +13148,33 @@ mod tests {
             }
             let cf0 = h.client_stats.tx_flush_calls.get();
             for &(cid, _) in &pairs[..CONNS - 1] {
-                h.client.try_write(cid, b"rq04", WriteOptions::default()).unwrap();
+                h.client.write_whole(cid, b"rq04", WriteOptions::default());
                 assert!(h.client.push(cid, now).unwrap().more_work && h.client_stats.tx_flush_calls.get() == cf0 && h.to_server.borrow().is_empty());
             }
-            h.client.try_write(pairs[CONNS - 1].0, b"rq04", WriteOptions::default()).unwrap();
+            h.client.write_whole(pairs[CONNS - 1].0, b"rq04", WriteOptions::default());
             let clast = h.client.push(pairs[CONNS - 1].0, now).unwrap();
             assert!(!clast.more_work && h.client_stats.tx_flush_calls.get() == cf0 + 1 && h.to_server.borrow().len() == CONNS);
 
             // Early-stop mid-burst -> `next_deadline() == Some(now)` -> next `drive()` flushes.
             let now = h.tick(200);
-            h.server.drive(now, BUDGET).unwrap();
+            h.server.drive_step(now, BUDGET);
             for &(_, sid) in &pairs {
                 assert_eq!(read_all_len(&mut h.server, sid), b"rq04");
                 h.server.write_turn(sid, b"es04", true, || now).unwrap();
             }
             let now = h.tick(200);
-            h.client.drive(now, BUDGET).unwrap();
+            h.client.drive_step(now, BUDGET);
             h.to_server.borrow_mut().clear();
             for &(cid, _) in &pairs {
                 assert_eq!(read_all_len(&mut h.client, cid), b"es04");
             }
             let fes = h.client_stats.tx_flush_calls.get();
             for &(cid, _) in &pairs[..2] {
-                h.client.try_write(cid, b"er02", WriteOptions::default()).unwrap();
+                h.client.write_whole(cid, b"er02", WriteOptions::default());
                 assert!(h.client.push(cid, now).unwrap().more_work && h.client_stats.tx_flush_calls.get() == fes);
             }
             assert!(h.to_server.borrow().is_empty() && h.client.next_deadline() == Some(h.client.now()));
-            h.client.drive(now, BUDGET).unwrap();
+            h.client.drive_step(now, BUDGET);
             assert_eq!((h.to_server.borrow().len(), h.client_stats.tx_flush_calls.get()), (2, fes + 1));
         }
 
@@ -13212,16 +13212,16 @@ mod tests {
                 for i in 60u8..66 {
                     let msg = make_pattern(68, 1, usize::from(i.wrapping_mul(17)));
                     expected.extend_from_slice(&msg);
-                    h.server.try_write(h.s, &msg, WriteOptions::default()).unwrap();
+                    h.server.write_whole(h.s, &msg, WriteOptions::default());
                 }
                 assert_eq!(h.server.fast_path_pending_tx_bytes(h.s, cs), 1_524);
                 h.server_stats.fast_path_tx_reject_remaining.set(1);
-                h.server.push(h.s, h.now).unwrap();
+                h.server.push_step(h.s, h.now);
                 h.pump_server_to_client(&expected, 16, 500);
             } else {
                 assert_eq!(h.server.fast_path_pending_tx_bytes(h.s, cs), 17 * 68);
                 let now = h.tick(200);
-                h.server.drive(now, BUDGET).unwrap();
+                h.server.drive_step(now, BUDGET);
                 let mid = h.server.fast_path_stats();
                 assert_eq!((mid.tx_fast_writes - st0.tx_fast_writes, mid.tx_fast_wire_packets - st0.tx_fast_wire_packets, mid.retx_ring_live), (60, 4, 4));
                 let peak = mid.retx_ring_peak_slots;
@@ -13245,7 +13245,7 @@ mod tests {
             assert_eq!(h.server.write_turn(h.s, b"piggy-ok", true, || now).unwrap().1.unwrap().1.unwrap().transmitted, 1);
             assert_eq!((h.server.drive(now, BUDGET).unwrap().transmitted, h.server.fast_path_stats().fast_immediate_acks), (0, imm0));
             let now = h.tick(500);
-            h.client.drive(now, BUDGET).unwrap();
+            h.client.drive_step(now, BUDGET);
             assert!(h.read_client_str() == b"piggy-ok" && h.client.transport_info(h.c).unwrap().unacked == 0);
             h.step(20_000);
             h.to_client.borrow_mut().clear();
@@ -13259,7 +13259,7 @@ mod tests {
             let r2 = h.server.drive(now, BUDGET).unwrap();
             assert_eq!((r2.transmitted, h.server.fast_path_stats().fast_immediate_acks), (1, imm0 + 1));
             let now = h.tick(500);
-            h.client.drive(now, BUDGET).unwrap();
+            h.client.drive_step(now, BUDGET);
             assert_eq!(h.client.transport_info(h.c).unwrap().unacked, 0);
         }
     }
@@ -13282,7 +13282,7 @@ mod tests {
             assert_eq!(h.server.write_turn(h.s, b"reject-turn", true, || h.now).unwrap().0, 11);
             assert_eq!(h.server.fast_path_stats().tx_ring_would_block, wb0 + 1);
             let now = h.tick(500);
-            h.client.drive(now, BUDGET).unwrap();
+            h.client.drive_step(now, BUDGET);
             assert_eq!(h.read_client_str(), b"reject-turn");
             h.step(250_000);
             h.regraduate_rpc(1);
@@ -13307,10 +13307,10 @@ mod tests {
                 } else {
                     h2.server_stats.fast_path_tx_block_remaining.set(1);
                 }
-                h2.server.drive(h2.now, BUDGET).unwrap();
+                h2.server.drive_step(h2.now, BUDGET);
                 assert!(h2.server.counters.transmitted > 0 && !h2.to_client.borrow().is_empty());
                 let now = h2.tick(100);
-                h2.client.drive(now, BUDGET).unwrap();
+                h2.client.drive_step(now, BUDGET);
                 assert_eq!(h2.client.transport_info(h2.c).unwrap().unacked, 0);
             }
         }
@@ -13328,19 +13328,19 @@ mod tests {
             h.server.write_turn(s2, &[0x11u8; 68], true, || now).unwrap();
             let p1 = h.server.send_progress(s2).unwrap();
             assert_eq!((p1.queued_end, p1.next_write_sequence), (p0.queued_end + 68, p0.next_write_sequence.wrapping_add(68)));
-            h.server.try_write(s2, b"hold-s2", WriteOptions::default()).unwrap();
+            h.server.write_whole(s2, b"hold-s2", WriteOptions::default());
             let (i2, p2) = (h.server.transport_info(s2).unwrap(), h.server.send_progress(s2).unwrap());
             assert_eq!((i2.notsent_bytes, i2.send_used, i2.unacked, p2.queued_end), (7, 75, 1, p1.queued_end + 7));
 
-            h.server.try_write(s1, &[0x77u8; 3_000], WriteOptions::default()).unwrap();
-            h.server.push(s1, now).unwrap();
+            h.server.write_whole(s1, &[0x77u8; 3_000], WriteOptions::default());
+            h.server.push_step(s1, now);
             assert_eq!(h.server.fast_path_pending_tx_bytes(s2, cs2), 7);
             let rep0 = h.server.drive(now, WorkBudget::new(16, 0, 16, 16)).unwrap();
             assert!(rep0.transmitted == 0 && rep0.more_work && h.server.fast_path_pending_tx_bytes(s2, cs2) == 7);
             assert_eq!(h.server.drive(now, WorkBudget::new(16, 16, 16, 16)).unwrap().transmitted, 1);
             assert_eq!(h.server.fast_path_pending_tx_bytes(s2, cs2), 0);
             let now = h.tick(200);
-            h.client.drive(now, BUDGET).unwrap();
+            h.client.drive_step(now, BUDGET);
             assert_eq!((read_all_len(&mut h.client, c1).len(), read_all_len(&mut h.client, c2).len()), (3_000, 75));
             h.step(200);
             h.to_client.borrow_mut().clear();
@@ -13376,7 +13376,7 @@ mod tests {
                     Err(e) => panic!("write err: {e:?}"),
                 }
             }
-            h.server.push(h.s, h.now).unwrap();
+            h.server.push_step(h.s, h.now);
             h.server.maybe_graduate_fast_path(core);
             assert!(!h.server_fast_ok());
             let (mut got, mut saw_w) = (0usize, false);
@@ -13445,7 +13445,7 @@ mod tests {
             }
             let p0 = h.server_stats.rx_promote_calls.get();
             let now = h.tick(500);
-            h.server.drive(now, BUDGET).unwrap();
+            h.server.drive_step(now, BUDGET);
             {
                 let fp = h.server.fast_path.as_ref().unwrap();
                 assert_eq!((fp.small_rx[h.s.slot()].len(), fp.small_rx[h.s.slot()].segs, fp.pending_fast_rx[h.s.slot()].bytes, fp.active_fast_rx_live), (200, 2, 100, 1));
@@ -13470,7 +13470,7 @@ mod tests {
                 h.client.write_turn(h.c, s, true, || h.now).unwrap();
             }
             let now = h.tick(500);
-            h.server.drive(now, BUDGET).unwrap();
+            h.server.drive_step(now, BUDGET);
             let mut frames: [Option<RxFrame>; 4] = [None, None, None, None];
             let crate::ReadFramesOutcome::Data { frames: cnt, bytes, .. } = h.server.try_read_frames(h.s, &mut frames).unwrap() else {
                 panic!("expected Data");
@@ -13485,10 +13485,10 @@ mod tests {
             let large = make_pattern(300, 7, 3);
             h.client.write_turn(h.c, &large, true, || h.now).unwrap();
             let now = h.tick(500);
-            h.server.drive(now, BUDGET).unwrap();
+            h.server.drive_step(now, BUDGET);
             let pl0 = h.server_stats.rx_promote_calls.get();
             let now = h.tick(500);
-            h.server.drive(now, WorkBudget::new(0, 64, 64, 64)).unwrap();
+            h.server.drive_step(now, WorkBudget::new(0, 64, 64, 64));
             assert!(h.server_stats.rx_promote_calls.get() == pl0 + 1 && !h.server.fast_path.as_ref().unwrap().small_rx[h.s.slot()].is_active());
             assert_eq!(h.read_server_str(), large);
             h.server.write_turn(h.s, b"ok", true, || h.now).unwrap();
@@ -13503,7 +13503,7 @@ mod tests {
                 h.client.write_turn(h.c, s, true, || h.now).unwrap();
             }
             let now = h.tick(500);
-            h.server.drive(now, BUDGET).unwrap();
+            h.server.drive_step(now, BUDGET);
             for _ in 0..5 {
                 assert_eq!(h.server.write_turn(h.s, &[0x99u8; 1_000], true, || now).unwrap().0, 1_000);
             }
@@ -13516,7 +13516,7 @@ mod tests {
             assert_eq!((h.server.try_read_len(h.s, &mut h70).unwrap(), &h70[..]), (70, &exp_c[..70]));
             h.server.endpoint.leave_buffer_memory();
             let now = h.tick(500);
-            h.server.drive(now, BUDGET).unwrap();
+            h.server.drive_step(now, BUDGET);
             assert!(!h.server.is_fast_path_handoff_pending(cs) && h.read_server_str() == exp_c[70..]);
         }
     }
@@ -13573,14 +13573,14 @@ mod tests {
                     h.client.write_turn(c_rpc, format!("rpc-mix-{rpc_done}").as_bytes(), true, || h.now).unwrap();
                 }
                 let now = h.tick(1_000);
-                h.server.drive(now, BUDGET).unwrap();
+                h.server.drive_step(now, BUDGET);
                 let req = read_all_len(&mut h.server, s_rpc);
                 if !req.is_empty() {
                     assert_eq!(req, format!("rpc-mix-{rpc_done}").as_bytes());
                     h.server.write_turn(s_rpc, format!("rep-mix-{rpc_done}").as_bytes(), true, || now).unwrap();
                 }
                 let now = h.tick(1_000);
-                h.client.drive(now, BUDGET).unwrap();
+                h.client.drive_step(now, BUDGET);
                 got_bulk.extend_from_slice(&read_all_frames(&mut h.client, c_bulk));
                 let rep = read_all_len(&mut h.client, c_rpc);
                 if !rep.is_empty() {
@@ -13611,11 +13611,11 @@ mod tests {
             assert_eq!(h.server.try_write(h.s, &payload, WriteOptions::default()).unwrap().accepted, payload.len());
             for _ in 0..200 {
                 let _ = h.server.push(h.s, h.now);
-                h.server.drive(h.now, BUDGET).unwrap();
+                h.server.drive_step(h.now, BUDGET);
                 if let Some(dl) = h.server.next_deadline() && dl > h.now && dl <= h.now + us_to_ticks(&h.server, 5_000) {
                     saw_dl = true;
                 }
-                h.client.drive(h.now, BUDGET).unwrap();
+                h.client.drive_step(h.now, BUDGET);
                 got.extend_from_slice(&h.read_client_str());
                 if got.len() == payload.len() && h.server.transport_info(h.s).unwrap().unacked == 0 { break; }
                 h.tick(200);
@@ -13667,7 +13667,7 @@ mod tests {
             let mut h = FastPathHarness::bulk(|cfg| cfg.tcp.connection.sack = true, |cfg| cfg.tcp.connection.sack = true, Some(default_bulk_tso_caps(true)), 7403);
             let p_sack = make_pattern(32_768, 19, 5);
             let mut sent = h.server.try_write(h.s, &p_sack, WriteOptions::default()).unwrap().accepted;
-            h.server.push(h.s, h.now).unwrap();
+            h.server.push_step(h.s, h.now);
             assert!(h.server.fast_path_stats().chunk_retx_live >= 1 && h.to_client.borrow().len() >= 8);
             let frames: Vec<_> = h.to_client.borrow_mut().drain(..).collect();
             for (i, f) in frames.into_iter().enumerate() {
@@ -13676,11 +13676,11 @@ mod tests {
             let (mut got, mut saw_sacked) = (Vec::new(), false);
             for _ in 0..200 {
                 let now = h.tick(2_000);
-                h.client.drive(now, BUDGET).unwrap();
+                h.client.drive_step(now, BUDGET);
                 got.extend_from_slice(&h.read_client_str());
                 if sent < p_sack.len() && let Ok(w) = h.server.try_write(h.s, &p_sack[sent..], WriteOptions::default()) { sent += w.accepted; }
                 let _ = h.server.push(h.s, now);
-                h.server.drive(now, BUDGET).unwrap();
+                h.server.drive_step(now, BUDGET);
                 saw_sacked |= h.server.transport_info(h.s).unwrap().sacked > 0;
                 if sent == p_sack.len() && got.len() == p_sack.len() && h.server.transport_info(h.s).unwrap().unacked == 0 { break; }
             }
@@ -13691,8 +13691,8 @@ mod tests {
 
             let p_ooo = make_pattern(16_384, 41, 9);
             let mut c_sent = h.client.try_write(h.c, &p_ooo, WriteOptions::default()).unwrap().accepted;
-            h.client.push(h.c, h.now).unwrap();
-            h.client.drive(h.now, BUDGET).unwrap();
+            h.client.push_step(h.c, h.now);
+            h.client.drive_step(h.now, BUDGET);
             let fs: Vec<_> = h.to_server.borrow_mut().drain(..).collect();
             assert!(fs.len() >= 5);
             for &idx in &[2usize, 3, 4, 0, 1] { h.to_server.borrow_mut().push_back(fs[idx].clone()); }
@@ -13700,11 +13700,11 @@ mod tests {
             let (rxfb0, mut got_rx) = (h.server.fast_path_stats().total_rx_core_fallbacks(), Vec::new());
             for _ in 0..100 {
                 let now = h.tick(2_000);
-                h.server.drive(now, BUDGET).unwrap();
+                h.server.drive_step(now, BUDGET);
                 got_rx.extend_from_slice(&h.read_server_str());
                 if c_sent < p_ooo.len() && let Ok(w) = h.client.try_write(h.c, &p_ooo[c_sent..], WriteOptions::default()) { c_sent += w.accepted; }
                 let _ = h.client.push(h.c, now);
-                h.client.drive(now, BUDGET).unwrap();
+                h.client.drive_step(now, BUDGET);
                 if c_sent == p_ooo.len() && got_rx.len() == p_ooo.len() && h.client.transport_info(h.c).unwrap().unacked == 0 { break; }
             }
             assert!(got_rx == p_ooo && h.server.fast_path_stats().total_rx_core_fallbacks() > rxfb0);
@@ -13714,12 +13714,12 @@ mod tests {
 
             let p_rto = make_pattern(16_384, 29, 3);
             let mut s_rto = h.server.try_write(h.s, &p_rto, WriteOptions::default()).unwrap().accepted;
-            h.server.push(h.s, h.now).unwrap();
+            h.server.push_step(h.s, h.now);
             h.to_client.borrow_mut().clear();
             let to0 = h.server.endpoint.loss_counters().timeouts;
             for _ in 0..16 {
                 let now = h.tick(50_000);
-                h.server.drive(now, BUDGET).unwrap();
+                h.server.drive_step(now, BUDGET);
                 if h.server.endpoint.loss_counters().timeouts > to0 { break; }
                 h.to_client.borrow_mut().clear();
             }
@@ -13727,8 +13727,8 @@ mod tests {
             let mut got_rto = Vec::new();
             for _ in 0..200 {
                 let now = h.tick(20_000);
-                h.server.drive(now, BUDGET).unwrap();
-                h.client.drive(now, BUDGET).unwrap();
+                h.server.drive_step(now, BUDGET);
+                h.client.drive_step(now, BUDGET);
                 got_rto.extend_from_slice(&h.read_client_str());
                 if s_rto < p_rto.len() && let Ok(w) = h.server.try_write(h.s, &p_rto[s_rto..], WriteOptions::default()) { s_rto += w.accepted; }
                 let _ = h.server.push(h.s, now);
@@ -13752,16 +13752,16 @@ mod tests {
             assert_eq!(h.server.try_write(h.s, &payload, WriteOptions::default()).unwrap().accepted, payload.len());
             for _ in 0..8 {
                 let _ = h.server.push(h.s, h.now);
-                h.server.drive(h.now, BUDGET).unwrap();
+                h.server.drive_step(h.now, BUDGET);
                 let now = h.tick(1_000);
-                h.client.drive(now, BUDGET).unwrap();
+                h.client.drive_step(now, BUDGET);
             }
             assert!(h.server.transport_info(h.s).unwrap().notsent_bytes > 0);
             h.to_client.borrow_mut().clear();
             for _ in 0..8 {
                 let now = h.tick(250_000);
-                h.server.drive(now, BUDGET).unwrap();
-                h.client.drive(now, BUDGET).unwrap();
+                h.server.drive_step(now, BUDGET);
+                h.client.drive_step(now, BUDGET);
             }
             assert!(h.server.transport_info(h.s).unwrap().rwnd_limited_us > 0);
             let mut tiny = [0u8; 64];
@@ -13789,16 +13789,16 @@ mod tests {
             let (mut total_sent, mut total_recv) = (0usize, 0usize);
             for _ in 0..200 {
                 if let Ok((a, _)) = h.server.write_turn(h.s, &chunk, true, || h.now) { total_sent += a; }
-                h.server.drive(h.now, big).unwrap();
-                h.client.drive(h.now, big).unwrap();
+                h.server.drive_step(h.now, big);
+                h.client.drive_step(h.now, big);
                 total_recv += h.read_client_str().len();
                 h.tick(50);
                 if !h.server_fast_ok() && h.server.transport_info(h.s).unwrap().cwnd > 1024 * 1460 { break; }
             }
             for _ in 0..500 {
-                h.server.drive(h.now, big).unwrap();
+                h.server.drive_step(h.now, big);
                 drain_all_events(&mut h.server);
-                h.client.drive(h.now, big).unwrap();
+                h.client.drive_step(h.now, big);
                 total_recv += h.read_client_str().len();
                 if total_recv == total_sent && h.server.transport_info(h.s).unwrap().unacked == 0 { break; }
                 h.tick(200);
@@ -13809,9 +13809,9 @@ mod tests {
             for _ in 0..8 {
                 total_sent += h.server.write_turn(h.s, &chunk, true, || h.now).unwrap().0;
                 for _ in 0..64 {
-                    h.server.drive(h.now, big).unwrap();
+                    h.server.drive_step(h.now, big);
                     drain_all_events(&mut h.server);
-                    h.client.drive(h.now, big).unwrap();
+                    h.client.drive_step(h.now, big);
                     total_recv += h.read_client_str().len();
                     if total_recv == total_sent && h.server.transport_info(h.s).unwrap().unacked == 0 { break; }
                     h.tick(1_000);
@@ -13835,7 +13835,7 @@ mod tests {
             let mut h = FastPathHarness::stage2(1500, 65_536, 256, Some(dpdk_tso_caps()), true, |_| {}, |_| {}, 7501);
             let (pool, cs, payload) = (h.server_pool.clone().unwrap(), h.server_core_slot(), make_pattern(262_144, 41, 7));
             let mut sent = h.server.try_write(h.s, &payload[..65_536], WriteOptions::default()).unwrap().accepted;
-            h.server.push(h.s, h.now).unwrap();
+            h.server.push_step(h.s, h.now);
             let st_mid = h.server.fast_path_stats();
             assert!(h.server_stats.tx_packet_tso_calls.get() >= 1 && h.server_stats.tx_packet_chunk_calls.get() >= 1 && st_mid.retx_ring_live == 0 && st_mid.chunk_retx_live >= 1);
             let hot = *h.server.endpoint.fast_path_slot_hot(cs).unwrap();
@@ -13852,8 +13852,8 @@ mod tests {
                     }
                 }
                 let _ = h.server.push(h.s, h.now);
-                h.server.drive(h.now, BUDGET).unwrap();
-                h.client.drive(h.now, BUDGET).unwrap();
+                h.server.drive_step(h.now, BUDGET);
+                h.client.drive_step(h.now, BUDGET);
                 got.extend_from_slice(&h.read_client_str());
                 if sent == payload.len() && got.len() == payload.len() && h.server.transport_info(h.s).unwrap().unacked == 0 { break; }
                 h.tick(500);
@@ -13892,7 +13892,7 @@ mod tests {
 
             let p_loss = make_pattern(53_688, 19, 2);
             let mut sent = h.server.try_write(h.s, &p_loss, WriteOptions::default()).unwrap().accepted;
-            h.server.push(h.s, h.now).unwrap();
+            h.server.push_step(h.s, h.now);
             let frames: Vec<_> = h.to_client.borrow_mut().drain(..).collect();
             for (i, f) in frames.into_iter().enumerate() {
                 if i != 2 { h.to_client.borrow_mut().push_back(f); }
@@ -13900,11 +13900,11 @@ mod tests {
             let (mut got, mut saw_sacked) = (Vec::new(), false);
             for _ in 0..300 {
                 let now = h.tick(2_000);
-                h.client.drive(now, BUDGET).unwrap();
+                h.client.drive_step(now, BUDGET);
                 got.extend_from_slice(&h.read_client_str());
                 if sent < p_loss.len() && let Ok(w) = h.server.try_write(h.s, &p_loss[sent..], WriteOptions::default()) { sent += w.accepted; }
                 let _ = h.server.push(h.s, now);
-                h.server.drive(now, BUDGET).unwrap();
+                h.server.drive_step(now, BUDGET);
                 saw_sacked |= h.server.transport_info(h.s).unwrap().sacked > 0;
                 if sent == p_loss.len() && got.len() == p_loss.len() && h.server.transport_info(h.s).unwrap().unacked == 0 { break; }
             }
@@ -13912,12 +13912,12 @@ mod tests {
 
             let p_rto = make_pattern(26_844, 7, 9);
             assert_eq!(h.server.try_write(h.s, &p_rto, WriteOptions::default()).unwrap().accepted, p_rto.len());
-            h.server.push(h.s, h.now).unwrap();
+            h.server.push_step(h.s, h.now);
             let to0 = h.server.endpoint.loss_counters().timeouts;
             h.to_client.borrow_mut().clear();
             for _ in 0..16 {
                 let now = h.tick(50_000);
-                h.server.drive(now, BUDGET).unwrap();
+                h.server.drive_step(now, BUDGET);
                 if h.server.endpoint.loss_counters().timeouts > to0 { break; }
                 h.to_client.borrow_mut().clear();
             }
@@ -13931,8 +13931,8 @@ mod tests {
             for _ in 0..60 {
                 if sz < p_z.len() && let Ok(w) = h.server.try_write(h.s, &p_z[sz..], WriteOptions::default()) { sz += w.accepted; }
                 let _ = h.server.push(h.s, h.now);
-                h.server.drive(h.now, BUDGET).unwrap();
-                h.client.drive(h.now, BUDGET).unwrap();
+                h.server.drive_step(h.now, BUDGET);
+                h.client.drive_step(h.now, BUDGET);
                 if h.server.transport_info(h.s).unwrap().notsent_bytes > 0 && !h.server_fast_ok() { saw_z = true; break; }
                 h.tick(5_000);
             }
@@ -13942,8 +13942,8 @@ mod tests {
                 got_z.extend_from_slice(&h.read_client_str());
                 if sz < p_z.len() && let Ok(w) = h.server.try_write(h.s, &p_z[sz..], WriteOptions::default()) { sz += w.accepted; }
                 let _ = h.server.push(h.s, h.now);
-                h.server.drive(h.now, BUDGET).unwrap();
-                h.client.drive(h.now, BUDGET).unwrap();
+                h.server.drive_step(h.now, BUDGET);
+                h.client.drive_step(h.now, BUDGET);
                 if sz == p_z.len() && got_z.len() == p_z.len() && h.server.transport_info(h.s).unwrap().unacked == 0 { break; }
                 h.tick(10_000);
             }
@@ -13971,8 +13971,8 @@ mod tests {
                 }
             }
             let _ = h.server.push(h.s, h.now);
-            h.server.drive(h.now, big).unwrap();
-            h.client.drive(h.now, big).unwrap();
+            h.server.drive_step(h.now, big);
+            h.client.drive_step(h.now, big);
             total_recv += h.read_client_str().len();
             h.tick(50);
             if h.server.transport_info(h.s).unwrap().cwnd >= 8 * 1024 * 1024 { break; }
@@ -13983,7 +13983,7 @@ mod tests {
         for _ in 0..160 {
             if let Ok(w) = h.server.try_write(h.s, &chunk, WriteOptions::default()) { total_sent += w.accepted; }
             let _ = h.server.push(h.s, h.now);
-            h.server.drive(h.now, big).unwrap();
+            h.server.drive_step(h.now, big);
             in_transit.extend(h.to_client.borrow_mut().drain(..));
             let hot = *h.server.endpoint.fast_path_slot_hot(cs).unwrap();
             assert!(hot.fast_ok());
@@ -13996,9 +13996,9 @@ mod tests {
         assert!(peak_bytes >= 6 * 1024 * 1024 && peak_flights < 512);
         h.to_client.borrow_mut().extend(in_transit);
         for _ in 0..400 {
-            h.client.drive(h.now, big).unwrap();
+            h.client.drive_step(h.now, big);
             total_recv += h.read_client_str().len();
-            h.server.drive(h.now, big).unwrap();
+            h.server.drive_step(h.now, big);
             if total_recv == total_sent && h.server.transport_info(h.s).unwrap().unacked == 0 { break; }
             h.tick(50);
         }
@@ -14023,12 +14023,12 @@ mod tests {
         for _ in 0..80 {
             if ws < warm.len() && let Ok(w) = h.server.try_write(h.s, &warm[ws..], WriteOptions::default()) { ws += w.accepted; }
             let _ = h.server.push(h.s, h.now);
-            h.server.drive(h.now, BUDGET).unwrap();
+            h.server.drive_step(h.now, BUDGET);
             let now = h.tick(2_000);
-            h.client.drive(now, BUDGET).unwrap();
+            h.client.drive_step(now, BUDGET);
             wg += h.read_client_str().len();
             let now = h.tick(2_000);
-            h.server.drive(now, BUDGET).unwrap();
+            h.server.drive_step(now, BUDGET);
             if wg == warm.len() && h.server.transport_info(h.s).unwrap().unacked == 0 { break; }
         }
         assert_eq!(wg, warm.len());
@@ -14036,7 +14036,7 @@ mod tests {
         let (p_ring, p_gso, p_tail) = (vec![0xAAu8; 512], make_pattern(14_480, 13, 7), vec![0xCCu8; 200]);
         for p in [&p_ring, &p_gso, &p_tail] {
             assert_eq!(h.server.try_write(h.s, p, WriteOptions::default()).unwrap().accepted, p.len());
-            h.server.push(h.s, h.now).unwrap();
+            h.server.push_step(h.s, h.now);
         }
         assert!(h.server.fast_path_stats().retx_ring_live == 1 && h.server.fast_path_stats().chunk_retx_live >= 2);
         let live_before = pool.live();
@@ -14044,10 +14044,10 @@ mod tests {
         let mut all: VecDeque<Vec<u8>> = h.to_client.borrow_mut().drain(..).collect();
         for _ in 0..6 { h.to_client.borrow_mut().push_back(all.pop_front().unwrap()); }
         let now = h.tick(2_000);
-        h.client.drive(now, BUDGET).unwrap();
+        h.client.drive_step(now, BUDGET);
         let mut got = h.read_client_str();
         let now = h.tick(2_000);
-        h.server.drive(now, BUDGET).unwrap();
+        h.server.drive_step(now, BUDGET);
         assert!(h.server_fast_ok() && h.server.fast_path_stats().retx_ring_live == 0 && pool.live() < live_before);
 
         h.to_client.borrow_mut().extend(all);
@@ -14061,15 +14061,15 @@ mod tests {
         // Chunk-only tail loss -> PTO/TLP fires within ~2*SRTT (<< 200 ms RTO).
         let p_tlp = make_pattern(14_480, 29, 1);
         assert_eq!(h.server.try_write(h.s, &p_tlp, WriteOptions::default()).unwrap().accepted, p_tlp.len());
-        h.server.push(h.s, h.now).unwrap();
+        h.server.push_step(h.s, h.now);
         let mut tlp_f: Vec<_> = h.to_client.borrow_mut().drain(..).collect();
         for _ in 0..3 { let _ = tlp_f.pop(); }
         h.to_client.borrow_mut().extend(tlp_f);
         let now = h.tick(2_000);
-        h.client.drive(now, BUDGET).unwrap();
+        h.client.drive_step(now, BUDGET);
         let mut got_tlp = h.read_client_str();
         let now = h.tick(2_000);
-        h.server.drive(now, BUDGET).unwrap();
+        h.server.drive_step(now, BUDGET);
         assert!(h.server.fast_path_stats().retx_ring_live == 0 && h.server.fast_path_stats().chunk_retx_live >= 1);
 
         let max_wait = now + us_to_ticks(&h.server, 50_000);
@@ -14077,9 +14077,9 @@ mod tests {
         let (pto0, to0, pr0) = (h.server.fast_path_stats().pto_promotions, h.server.endpoint.loss_counters().timeouts, h.server.stack_counters().loss_probes);
         while h.now < max_wait {
             let now = h.tick(1_000);
-            h.server.drive(now, BUDGET).unwrap();
+            h.server.drive_step(now, BUDGET);
             let now = h.tick(1_000);
-            h.client.drive(now, BUDGET).unwrap();
+            h.client.drive_step(now, BUDGET);
             got_tlp.extend_from_slice(&h.read_client_str());
             if got_tlp.len() == p_tlp.len() && h.server.transport_info(h.s).unwrap().unacked == 0 { break; }
         }
@@ -14108,7 +14108,7 @@ mod tests {
             let (rec0, p_rec) = (h.server_stats.reclaim_calls.get(), make_pattern(8_688, 11, 3));
             assert_eq!(h.server.try_write(h.s, &p_rec, WriteOptions::default()).unwrap().accepted, p_rec.len());
             assert!(h.server_stats.reclaim_calls.get() > rec0 && h.server_stats.reclaimed_chunks.get() == 4);
-            h.server.push(h.s, h.now).unwrap();
+            h.server.push_step(h.s, h.now);
             h.pump_server_to_client(&p_rec, 40, 1_000);
 
             h.server.fast_path.as_deref_mut().unwrap().chunk_pool.release_tail();
@@ -14118,13 +14118,13 @@ mod tests {
             assert_eq!(h.server.fast_path.as_ref().unwrap().conn_unsent_tx_len(cs), 0);
             drop(pinned);
             assert_eq!(h.server.try_write(h.s, &p_fb, WriteOptions::default()).unwrap().accepted, p_fb.len());
-            h.server.push(h.s, h.now).unwrap();
+            h.server.push_step(h.s, h.now);
             h.pump_server_to_client(&p_fb, 60, 1_000);
 
             pool.limit.store(32, std::sync::atomic::Ordering::Release);
             let (p_fl, p_un) = (vec![0x33u8; 5_792], vec![0x44u8; 4_096]);
             assert_eq!(h.server.try_write(h.s, &p_fl, WriteOptions::default()).unwrap().accepted, p_fl.len());
-            h.server.push(h.s, h.now).unwrap();
+            h.server.push_step(h.s, h.now);
             assert_eq!(h.server.try_write(h.s, &p_un, WriteOptions::default()).unwrap().accepted, p_un.len());
             h.to_client.borrow_mut().clear();
 
@@ -14138,7 +14138,7 @@ mod tests {
 
             assert!(h.server_fast_ok());
             let _ = h.server.try_write(h.s, &p_fl, WriteOptions::default()).unwrap();
-            h.server.push(h.s, h.now).unwrap();
+            h.server.push_step(h.s, h.now);
             let _ = h.server.try_write(h.s, &p_un, WriteOptions::default()).unwrap();
             assert!(pool.live() > 0);
             drop(h);
@@ -14165,7 +14165,7 @@ mod tests {
             assert!(h.server.drive(h.now, BUDGET).unwrap().more_work && h.server_stats.tx_packet_tso_calls.get() == 0);
 
             h.server_stats.fast_flush_cap.set(usize::MAX);
-            h.server.drive(h.now, BUDGET).unwrap();
+            h.server.drive_step(h.now, BUDGET);
             assert_eq!((h.server.fast_path.as_ref().unwrap().tx_staged_since_flush, h.server.tx_staged), (0, 0));
             assert!(h.server_stats.tx_packet_tso_calls.get() >= 1 && parse_eth_ipv4_tcp(&h.to_client.borrow()[0]).unwrap().2.len() == p1.len());
             h.pump_server_to_client(&[p1.as_slice(), p2.as_slice()].concat(), 40, 1_000);
@@ -14269,7 +14269,7 @@ mod tests {
             let (mut r1, mut r2) = (Vec::new(), Vec::new());
             while !h.to_client.borrow().is_empty() {
                 let now = h.tick(100);
-                h.client.drive(now, BUDGET).unwrap();
+                h.client.drive_step(now, BUDGET);
                 r1.extend_from_slice(&read_all_len(&mut h.client, c1));
                 r2.extend_from_slice(&read_all_len(&mut h.client, c2));
             }
@@ -14328,7 +14328,7 @@ mod tests {
             let cs = h.server_core_slot();
             let (p_fl, p_un) = (make_pattern(5_792, 7, 1), make_pattern(4_096, 11, 2));
             assert_eq!(h.server.try_write(h.s, &p_fl, WriteOptions::default()).unwrap().accepted, p_fl.len());
-            h.server.push(h.s, h.now).unwrap();
+            h.server.push_step(h.s, h.now);
             assert_eq!(h.server.try_write(h.s, &p_un, WriteOptions::default()).unwrap().accepted, p_un.len());
             h.to_client.borrow_mut().clear();
 
@@ -14374,11 +14374,11 @@ mod tests {
             // Client receives the flight and sends an ACK back while OOM still holds;
             // server must still have active mapping, retire/unblock, and complete close cleanly.
             let now = h.tick(1_000);
-            h.client.drive(now, BUDGET).unwrap();
+            h.client.drive_step(now, BUDGET);
             assert_eq!(h.read_client_str(), payload);
             h.server.endpoint.set_embedding_charge(0);
             let now = h.tick(1_000);
-            h.server.drive(now, BUDGET).unwrap();
+            h.server.drive_step(now, BUDGET);
             assert!(!h.server.is_fast_path_handoff_pending(cs));
             assert!(!h.server.fast_path.as_ref().unwrap().native_to_core[h.s.slot()].active);
             assert!(!h.server.fast_path.as_ref().unwrap().core_to_native[cs as usize].active);
@@ -14430,16 +14430,16 @@ mod tests {
             let now = h.tick(500);
             h.client.write_turn(c1, b"warm-req-1", true, || now).unwrap();
             h.client.write_turn(c2, b"warm-req-2", true, || now).unwrap();
-            h.server.drive(now, BUDGET).unwrap();
+            h.server.drive_step(now, BUDGET);
             assert_eq!(read_all_len(&mut h.server, s1), b"warm-req-1");
             assert_eq!(read_all_len(&mut h.server, s2), b"warm-req-2");
             h.server.write_turn(s1, b"warm-rep-1", true, || now).unwrap();
             h.server.write_turn(s2, b"warm-rep-2", true, || now).unwrap();
             let now = h.tick(500);
-            h.client.drive(now, BUDGET).unwrap();
+            h.client.drive_step(now, BUDGET);
             assert_eq!(read_all_len(&mut h.client, c1), b"warm-rep-1");
             assert_eq!(read_all_len(&mut h.client, c2), b"warm-rep-2");
-            h.server.drive(now, BUDGET).unwrap();
+            h.server.drive_step(now, BUDGET);
         }
         assert!(h.server.endpoint.fast_path_slot_hot(s1_slot).is_some_and(|hot| hot.fast_ok()));
         assert!(h.server.endpoint.fast_path_slot_hot(s2_slot).is_some_and(|hot| hot.fast_ok()));
@@ -14465,7 +14465,7 @@ mod tests {
 
         // Advance past PTO (far below 200ms RTO): triggers `PtoPromotion` -> cold TLP probe (`mark_retransmitted`).
         let now = h.tick(u64::from(pto_us) + 500);
-        h.server.drive(now, BUDGET).unwrap();
+        h.server.drive_step(now, BUDGET);
         let st1 = h.server.fast_path_stats();
         assert!(!h.server.endpoint.fast_path_slot_hot(s1_slot).is_some_and(|hot| hot.fast_ok()));
         assert!(h.server.endpoint.fast_path_slot_hot(s2_slot).is_some_and(|hot| hot.fast_ok()));
@@ -14495,14 +14495,14 @@ mod tests {
         h.to_client.borrow_mut().extend(held_d4);
         h.to_client.borrow_mut().extend(tlp_frames);
         let now = h.tick(500);
-        h.client.drive(now, BUDGET).unwrap();
+        h.client.drive_step(now, BUDGET);
         let mut got_c1 = read_all_len(&mut h.client, c1);
         assert_eq!(got_c1.len(), 256);
 
         // Send a request from `c1` -> `s1` so `s1` processes cold RX + read while `s2` stays fast.
         h.client.write_turn(c1, b"pipe-req-after-tlp", true, || now).unwrap();
         let now = h.tick(500);
-        h.server.drive(now, BUDGET).unwrap();
+        h.server.drive_step(now, BUDGET);
         assert_eq!(read_all_len(&mut h.server, s1), b"pipe-req-after-tlp");
         // Verify `SendBuffer` NEVER emptied (`held_next` is still unacked in flight!).
         assert_eq!(h.server.transport_info(s1).unwrap().unacked, 1);
@@ -14522,12 +14522,12 @@ mod tests {
             // Deliver ONLY the previous `held_next`, keeping `new_held` unacked on the wire.
             h.to_client.borrow_mut().extend(core::mem::replace(&mut held_next, new_held));
             let now = h.tick(500);
-            h.client.drive(now, BUDGET).unwrap();
+            h.client.drive_step(now, BUDGET);
             got_c1.extend_from_slice(&read_all_len(&mut h.client, c1));
             assert!(h.server.transport_info(s1).unwrap().unacked >= 1, "send buffer must remain non-empty");
             h.client.write_turn(c1, b"pipe-req", true, || now).unwrap();
             let now = h.tick(500);
-            h.server.drive(now, BUDGET).unwrap();
+            h.server.drive_step(now, BUDGET);
             assert_eq!(read_all_len(&mut h.server, s1), b"pipe-req");
             assert!(
                 h.server.transport_info(s1).unwrap().unacked >= 1
@@ -14599,7 +14599,7 @@ mod tests {
 
             let rx_at = h.tick(1_000);
             h.client.write_turn(h.c, b"fixed-ns", true, || rx_at).unwrap();
-            h.server.drive(rx_at, BUDGET).unwrap();
+            h.server.drive_step(rx_at, BUDGET);
             assert_eq!(h.read_server_str(), b"fixed-ns");
             let fp = h.server.fast_path.as_ref().unwrap();
             assert_eq!((fp.active_fast_rx_count, fp.delack_ring.live_count()), (1, 0));
@@ -14608,7 +14608,7 @@ mod tests {
 
             // Next drive finishes the unreplied burst and arms `delack_ring` via `arm_unreplied_burst_delacks`.
             let arm_at = h.tick(100);
-            h.server.drive(arm_at, BUDGET).unwrap();
+            h.server.drive_step(arm_at, BUDGET);
             let fp = h.server.fast_path.as_ref().unwrap();
             assert_eq!((fp.active_fast_rx_count, fp.delack_ring.live_count()), (0, 1));
             assert_eq!(fp.delack_ring.earliest_deadline(), active_due);
@@ -14636,12 +14636,12 @@ mod tests {
             for _ in 0..16 {
                 let now = h.tick(1_000);
                 h.client.write_turn(h.c, b"ping", true, || now).unwrap();
-                h.server.drive(now, BUDGET).unwrap();
+                h.server.drive_step(now, BUDGET);
                 assert_eq!(h.read_server_str(), b"ping");
                 h.server.write_turn(h.s, b"pong", true, || now).unwrap();
-                h.client.drive(now, BUDGET).unwrap();
+                h.client.drive_step(now, BUDGET);
                 assert_eq!(h.read_client_str(), b"pong");
-                h.server.drive(now, BUDGET).unwrap();
+                h.server.drive_step(now, BUDGET);
             }
             let hot = *h.server.endpoint.fast_path_slot_hot(cs).unwrap();
             assert_eq!(h.server.endpoint.fast_path_delayed_ack_ticks_for_hot(cs, hot.hot_flags), 40_000_000);
@@ -14649,7 +14649,7 @@ mod tests {
             // Fast `ATO_AT_FLOOR` unreplied burst: `fast_path_active_burst_delack_deadline` == `arm_unreplied_burst_delacks`.
             let rx_floor = h.tick(1_000);
             h.client.write_turn(h.c, b"at-floor", true, || rx_floor).unwrap();
-            h.server.drive(rx_floor, BUDGET).unwrap();
+            h.server.drive_step(rx_floor, BUDGET);
             assert_eq!(h.read_server_str(), b"at-floor");
             let fp = h.server.fast_path.as_ref().unwrap();
             assert_eq!((fp.active_fast_rx_count, fp.delack_ring.live_count()), (1, 0));
@@ -14657,7 +14657,7 @@ mod tests {
             assert_eq!(floor_due, Some(rx_floor + 40_000_000));
 
             let arm_floor = h.tick(100);
-            h.server.drive(arm_floor, BUDGET).unwrap();
+            h.server.drive_step(arm_floor, BUDGET);
             let fp = h.server.fast_path.as_ref().unwrap();
             assert_eq!((fp.active_fast_rx_count, fp.delack_ring.live_count()), (0, 1));
             assert_eq!(fp.delack_ring.earliest_deadline(), floor_due);
@@ -14665,9 +14665,9 @@ mod tests {
 
             // Reply clears delack ring and keeps server on fast path at floor before sub-us tail sequence.
             h.server.write_turn(h.s, b"ok!!", true, || arm_floor).unwrap();
-            h.client.drive(arm_floor, BUDGET).unwrap();
+            h.client.drive_step(arm_floor, BUDGET);
             assert_eq!(h.read_client_str(), b"ok!!");
-            h.server.drive(arm_floor, BUDGET).unwrap();
+            h.server.drive_step(arm_floor, BUDGET);
             assert_eq!(h.server.fast_path.as_ref().unwrap().delack_ring.live_count(), 0);
             assert!(h.server_fast_ok());
 
@@ -14675,18 +14675,18 @@ mod tests {
             let t_gap30 = h.tick(30_001);
             assert_eq!(t_gap30 - arm_floor, 30_001_000);
             h.client.write_turn(h.c, b"gap30", true, || t_gap30).unwrap();
-            h.server.drive(t_gap30, BUDGET).unwrap();
+            h.server.drive_step(t_gap30, BUDGET);
             assert_eq!(h.read_server_str(), b"gap30");
             assert_eq!(h.server.endpoint.fast_path_delayed_ack_us(cs), 50_001);
             h.server.write_turn(h.s, b"ack30", true, || t_gap30).unwrap();
-            h.client.drive(t_gap30, BUDGET).unwrap();
+            h.client.drive_step(t_gap30, BUDGET);
             assert_eq!(h.read_client_str(), b"ack30");
-            h.server.drive(t_gap30, BUDGET).unwrap();
+            h.server.drive_step(t_gap30, BUDGET);
 
             let rx_subus = h.tick(1_000);
             assert_eq!(rx_subus - t_gap30, 1_000_000);
             h.client.write_turn(h.c, b"subus", true, || rx_subus).unwrap();
-            h.server.drive(rx_subus, BUDGET).unwrap();
+            h.server.drive_step(rx_subus, BUDGET);
             assert_eq!(h.read_server_str(), b"subus");
             let hot = *h.server.endpoint.fast_path_slot_hot(cs).unwrap();
             assert!(hot.fast_ok());
@@ -14699,7 +14699,7 @@ mod tests {
             assert_eq!(active_subus_due, Some(rx_subus + 45_000_000));
 
             let arm_subus = h.tick(100);
-            h.server.drive(arm_subus, BUDGET).unwrap();
+            h.server.drive_step(arm_subus, BUDGET);
             let fp = h.server.fast_path.as_ref().unwrap();
             assert_eq!((fp.active_fast_rx_count, fp.delack_ring.live_count()), (0, 1));
             assert_eq!(fp.delack_ring.earliest_deadline(), active_subus_due);
@@ -14708,13 +14708,13 @@ mod tests {
             // Confirm `delack_ring` promotes strictly at truncated `rx_subus + 45,000,000 ns`, and
             // cold `Endpoint` then fires the exact sub-µs `45,000,500 ns` ATO deadline cleanly.
             let prom0 = h.server.fast_path_stats().delack_promotions;
-            h.server.drive(rx_subus + 45_000_000 - 1, BUDGET).unwrap();
+            h.server.drive_step(rx_subus + 45_000_000 - 1, BUDGET);
             assert_eq!(h.server.fast_path_stats().delack_promotions, prom0);
-            h.server.drive(rx_subus + 45_000_000, BUDGET).unwrap();
+            h.server.drive_step(rx_subus + 45_000_000, BUDGET);
             assert_eq!(h.server.fast_path_stats().delack_promotions, prom0 + 1);
             assert_eq!(h.server.next_deadline(), Some(rx_subus + 45_000_500));
-            h.server.drive(rx_subus + 45_000_500, BUDGET).unwrap();
-            h.client.drive(rx_subus + 45_000_500, BUDGET).unwrap();
+            h.server.drive_step(rx_subus + 45_000_500, BUDGET);
+            h.client.drive_step(rx_subus + 45_000_500, BUDGET);
             assert_eq!(h.client.transport_info(h.c).unwrap().unacked, 0);
         }
     }
@@ -14762,7 +14762,7 @@ mod tests {
             let now = h.tick(500);
             h.server.write_turn(s3, b"s3-reply", true, || now).unwrap();
             assert!(h.server.endpoint.fast_path_slot_hot(s3_core).unwrap().has_flight());
-            h.client.drive(now, BUDGET).unwrap();
+            h.client.drive_step(now, BUDGET);
             assert_eq!(read_all_len(&mut h.client, c3), b"s3-reply");
             let s3_pure_ack: Vec<u8> = h.to_server.borrow_mut().pop_front().unwrap();
             assert!(h.to_server.borrow().is_empty());
@@ -14772,7 +14772,7 @@ mod tests {
             h.client.write_turn(c1, b"stale-after-rst", true, || now).unwrap();
             let c1_post_rst_pkt = h.to_server.borrow_mut().pop_front().unwrap();
             h.client.abort(c1).unwrap();
-            h.client.drive(now, BUDGET).unwrap();
+            h.client.drive_step(now, BUDGET);
             let c1_rst_pkt = h.to_server.borrow_mut().pop_front().unwrap();
             assert!(h.to_server.borrow().is_empty());
 
@@ -14886,7 +14886,7 @@ mod tests {
                     .unwrap()
             );
             assert!(!h.server.endpoint.fast_path_slot_hot(s1_core).unwrap().fast_ok());
-            h.client.drive(now, BUDGET).unwrap();
+            h.client.drive_step(now, BUDGET);
             assert_eq!(read_all_len(&mut h.client, c1), b"cold-rep");
             let c1_pure_ack = h.to_server.borrow_mut().pop_front().unwrap();
             // Client sends a follow-up data frame for `s1` and two fast frames for `s0`.
@@ -15329,8 +15329,8 @@ mod tests {
         let mut s_opt = None;
         for _ in 0..8 {
             now += 100;
-            client.drive(now, BUDGET).unwrap();
-            server.drive(now, BUDGET).unwrap();
+            client.drive_step(now, BUDGET);
+            server.drive_step(now, BUDGET);
             if s_opt.is_none() && server.acceptable(listener).unwrap() {
                 s_opt = Some(server.accept(listener).unwrap());
             }
@@ -15342,14 +15342,14 @@ mod tests {
         // Warmup RPC to graduate `s`.
         now += 200;
         client.write_turn(c, b"init", true, || now).unwrap();
-        server.drive(now, BUDGET).unwrap();
+        server.drive_step(now, BUDGET);
         assert_eq!(read_all_len(&mut server, s), b"init");
         server.write_turn(s, b"ok", true, || now).unwrap();
         now += 200;
-        client.drive(now, BUDGET).unwrap();
+        client.drive_step(now, BUDGET);
         assert_eq!(read_all_len(&mut client, c), b"ok");
         now += 200;
-        server.drive(now, BUDGET).unwrap();
+        server.drive_step(now, BUDGET);
 
         let cs = server.connections[s.slot()].value.as_ref().unwrap().core.index() as u32;
         assert!(server.endpoint.fast_path_slot_hot_if_ok(cs).is_some());
@@ -15424,7 +15424,7 @@ mod tests {
         for &(ci, _) in &pairs {
             h.client.write_turn(ci, b"req8", true, || now).unwrap();
         }
-        h.server.drive(now, BUDGET).unwrap();
+        h.server.drive_step(now, BUDGET);
         let flushes0 = h.server_stats.tx_flush_calls.get();
         let writes0 = h.server.fast_path_stats().tx_fast_writes;
         for (idx, &(_, si)) in pairs.iter().enumerate() {
@@ -15451,7 +15451,7 @@ mod tests {
         }
         assert_eq!(h.server.fast_path_stats().tx_fast_writes, writes0 + 10);
         let now = h.tick(200);
-        h.client.drive(now, BUDGET).unwrap();
+        h.client.drive_step(now, BUDGET);
         for &(ci, _) in &pairs {
             assert_eq!(read_all_len(&mut h.client, ci), b"rep8");
         }
@@ -15539,9 +15539,9 @@ mod tests {
             }
             for _ in 0..8 {
                 let now = h.tick(1_000);
-                h.server.drive(now, BUDGET).unwrap();
+                h.server.drive_step(now, BUDGET);
                 seen.push((format!("{:?} {:?}", h.server.transport_info(h.s), h.server.send_progress(h.s)), h.to_client.borrow().clone()));
-                h.client.drive(now, BUDGET).unwrap();
+                h.client.drive_step(now, BUDGET);
                 read.extend(read_all_len(&mut h.client, h.c));
             }
             let sent: Vec<u8> = accepted.iter().flat_map(|&n| &bytes[..n]).copied().collect();

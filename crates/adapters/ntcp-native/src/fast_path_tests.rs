@@ -3,7 +3,7 @@
 // offer_fresh/TSO egress, and lazy scratch restoration on receive error.
 use super::*;
 use crate::test_support::{
-    BUDGET, CLIENT_MAC, FastPathHarness, SERVER_MAC, TestIo, dpdk_tso_caps, drain_all_events,
+    BUDGET, CLIENT_MAC, FastPathHarness, SERVER_MAC, Stepped, TestIo, dpdk_tso_caps, drain_all_events,
     make_pattern, ones_complement_checksum, read_all_len, tight_buffer_memory, tso_caps,
 };
 use ntcp_io::PacketLayer;
@@ -225,7 +225,7 @@ fn empty_reader_invalidated_by_shutdown_write_same_clock() {
 
     prime_empty_reader(&mut pair.server, s);
     let same_now = pair.now;
-    pair.server.push(s, same_now).unwrap();
+    pair.server.push_step(s, same_now);
     assert_eq!((pair.server.now(), pair.server.empty_reader), (same_now, None));
 
     assert!(matches!(
@@ -278,9 +278,9 @@ fn empty_reader_invalidated_by_close_abort_stop_and_slot_reuse_same_clock() {
         assert_eq!((c2.slot(), c2.generation()), (old_slot, c.generation() + 1));
         assert!(matches!(pair.client.try_read(c, &mut buf), Err(Error::InvalidHandle)));
 
-        pair.server.try_write(s2, b"reused", WriteOptions::default()).unwrap();
-        pair.server.push(s2, pair.now).unwrap();
-        pair.client.drive(pair.now, BUDGET).unwrap();
+        pair.server.write_whole(s2, b"reused", WriteOptions::default());
+        pair.server.push_step(s2, pair.now);
+        pair.client.drive_step(pair.now, BUDGET);
         match pair.client.try_read(c2, &mut buf).unwrap() {
             ReadOutcome::Data { len, .. } => assert_eq!(&buf[..len], b"reused"),
             other => panic!("expected Data on reused slot, got {other:?}"),
@@ -306,8 +306,8 @@ fn empty_reader_invalidated_by_close_abort_stop_and_slot_reuse_same_clock() {
         assert_eq!(pair.server.empty_reader, None);
 
         prime_empty_reader(&mut pair.server, s);
-        pair.server.try_write(s, b"x", WriteOptions::default()).unwrap();
-        pair.server.push(s, pair.now).unwrap();
+        pair.server.write_whole(s, b"x", WriteOptions::default());
+        pair.server.push_step(s, pair.now);
         assert_eq!(pair.server.empty_reader, None);
     }
 }
@@ -320,9 +320,9 @@ fn empty_reader_invalidated_by_same_clock_peer_data_fin_and_rst() {
     {
         let mut pair = ip_pair(false);
         let (c, s) = pair.connect_extra();
-        pair.client.try_write(c, b"first", WriteOptions::default()).unwrap();
-        pair.client.push(c, pair.now).unwrap();
-        pair.server.drive(pair.now, BUDGET).unwrap();
+        pair.client.write_whole(c, b"first", WriteOptions::default());
+        pair.client.push_step(c, pair.now);
+        pair.server.drive_step(pair.now, BUDGET);
         match pair.server.try_read(s, &mut buf).unwrap() {
             ReadOutcome::Data { len, .. } => assert_eq!(&buf[..len], b"first"),
             other => panic!("expected first chunk, got {other:?}"),
@@ -330,9 +330,9 @@ fn empty_reader_invalidated_by_same_clock_peer_data_fin_and_rst() {
         assert_eq!(pair.server.empty_reader, Some(s));
 
         let same_now = pair.now;
-        pair.client.try_write(c, b"second", WriteOptions::default()).unwrap();
-        pair.client.push(c, same_now).unwrap();
-        pair.server.drive(same_now, BUDGET).unwrap();
+        pair.client.write_whole(c, b"second", WriteOptions::default());
+        pair.client.push_step(c, same_now);
+        pair.server.drive_step(same_now, BUDGET);
         assert_eq!((pair.server.now(), pair.server.empty_reader), (same_now, None));
         match pair.server.try_read(s, &mut buf).unwrap() {
             ReadOutcome::Data { len, .. } => assert_eq!(&buf[..len], b"second"),
@@ -347,8 +347,8 @@ fn empty_reader_invalidated_by_same_clock_peer_data_fin_and_rst() {
         prime_empty_reader(&mut pair.server, s);
         let same_now = pair.now;
         pair.client.shutdown_write(c).unwrap();
-        pair.client.push(c, same_now).unwrap();
-        pair.server.drive(same_now, BUDGET).unwrap();
+        pair.client.push_step(c, same_now);
+        pair.server.drive_step(same_now, BUDGET);
         assert_eq!((pair.server.now(), pair.server.empty_reader), (same_now, None));
         assert_eq!(pair.server.try_read(s, &mut buf).unwrap(), ReadOutcome::Eof);
     }
@@ -360,8 +360,8 @@ fn empty_reader_invalidated_by_same_clock_peer_data_fin_and_rst() {
         prime_empty_reader(&mut pair.server, s);
         let same_now = pair.now;
         pair.client.abort(c).unwrap();
-        pair.client.drive(same_now, BUDGET).unwrap();
-        pair.server.drive(same_now, BUDGET).unwrap();
+        pair.client.drive_step(same_now, BUDGET);
+        pair.server.drive_step(same_now, BUDGET);
         assert_eq!((pair.server.now(), pair.server.empty_reader), (same_now, None));
         assert!(matches!(
             pair.server.try_read(s, &mut buf),
@@ -434,7 +434,7 @@ fn events_idle_reader_skip_armed_writer_and_close_reasons() {
         pair.client.try_read(c, &mut buf),
         Err(Error::WouldBlock(BlockReason::Receive))
     ));
-    pair.client.try_write(c, b"hello", WriteOptions::default()).unwrap();
+    pair.client.write_whole(c, b"hello", WriteOptions::default());
     pair.step(1_000);
     assert!(drain_all_events(&mut pair.server).contains(&Event::Readable(s)));
     assert_eq!(read_all_len(&mut pair.server, s), b"hello");
@@ -530,12 +530,12 @@ fn run_burst_workload(pair: &mut FastPathHarness) -> (Vec<u8>, Vec<u8>, Counters
         let wr_c = pair.client.try_write(c, &msg_c, WriteOptions::default()).unwrap();
         c_sent.extend_from_slice(&msg_c[..wr_c.accepted]);
         if i % 2 == 0 {
-            pair.client.push(c, pair.now).unwrap();
+            pair.client.push_step(c, pair.now);
         }
         let wr_s = pair.server.try_write(s, &msg_s, WriteOptions::default()).unwrap();
         s_sent.extend_from_slice(&msg_s[..wr_s.accepted]);
         if i % 2 == 1 {
-            pair.server.push(s, pair.now).unwrap();
+            pair.server.push_step(s, pair.now);
         }
         pair.step(1_000);
         pair.step(1_000);
@@ -614,7 +614,7 @@ fn egress_offer_fresh_blocked_retry_and_arp_resolution() {
     let mut pair = eth_pair(false, false, false);
     let (c, s) = pair.connect_extra();
     let payload = b"blocked-offer-fresh-retry-payload-0123456789";
-    pair.client.try_write(c, payload, WriteOptions::default()).unwrap();
+    pair.client.write_whole(c, payload, WriteOptions::default());
 
     pair.client_stats.tx_blocked.set(true);
     let push_rep = pair.client.push(c, pair.now).unwrap();
@@ -633,8 +633,8 @@ fn egress_offer_fresh_blocked_retry_and_arp_resolution() {
     let mut arp_pair = eth_pair(false, true, false);
     let (ac, asrv) = arp_pair.connect_extra();
     let msg = b"arp-resolved-offer-fresh";
-    arp_pair.client.try_write(ac, msg, WriteOptions::default()).unwrap();
-    arp_pair.client.push(ac, arp_pair.now).unwrap();
+    arp_pair.client.write_whole(ac, msg, WriteOptions::default());
+    arp_pair.client.push_step(ac, arp_pair.now);
     arp_pair.step(1_000);
     assert_eq!(read_all_len(&mut arp_pair.server, asrv), msg);
 }
@@ -685,7 +685,7 @@ fn tso_enabled_network_uses_offer_fresh_for_single_segment_and_tso_for_multi_seg
         for data in [&[0x41u8; 64][..], &[0x42u8; 1448][..]] {
             let before_s = pair.client_stats.scalar_transmits.get();
             let before_a = pair.client_stats.tso_calls.get();
-            pair.client.try_write(c, data, WriteOptions::default()).unwrap();
+            pair.client.write_whole(c, data, WriteOptions::default());
             assert_eq!(pair.client.push(c, pair.now).unwrap().transmitted, 1);
             assert_eq!(pair.client_stats.scalar_transmits.get(), before_s + 1);
             assert_eq!(pair.client_stats.tso_calls.get(), before_a);
@@ -694,7 +694,7 @@ fn tso_enabled_network_uses_offer_fresh_for_single_segment_and_tso_for_multi_seg
         }
 
         let bulk: Vec<u8> = (0..6144).map(|i| (i % 251) as u8).collect();
-        pair.client.try_write(c, &bulk, WriteOptions::default()).unwrap();
+        pair.client.write_whole(c, &bulk, WriteOptions::default());
         assert!(pair.client.push(c, pair.now).unwrap().transmitted >= 2);
         assert!(pair.client_stats.tso_calls.get() >= 1 && pair.client.stack_counters().segmented >= 1);
         assert_eq!(read_expected(&mut pair, s, bulk.len()), bulk);
@@ -702,7 +702,7 @@ fn tso_enabled_network_uses_offer_fresh_for_single_segment_and_tso_for_multi_seg
         let (seg_after, agg_after) =
             (pair.client.stack_counters().segmented, pair.client_stats.tso_calls.get());
         let rpc2 = [0x43u8; 128];
-        pair.client.try_write(c, &rpc2, WriteOptions::default()).unwrap();
+        pair.client.write_whole(c, &rpc2, WriteOptions::default());
         assert_eq!(pair.client.push(c, pair.now).unwrap().transmitted, 1);
         assert_eq!(
             (pair.client_stats.tso_calls.get(), pair.client.stack_counters().segmented),
@@ -718,7 +718,7 @@ fn tso_enabled_network_uses_offer_fresh_for_single_segment_and_tso_for_multi_seg
         pair.client.set_nodelay(c, true).unwrap();
 
         let small = b"blocked-small-under-tso";
-        pair.client.try_write(c, small, WriteOptions::default()).unwrap();
+        pair.client.write_whole(c, small, WriteOptions::default());
         pair.client_stats.tx_blocked.set(true);
         let rep = pair.client.push(c, pair.now).unwrap();
         assert_eq!((rep.transmitted, rep.tx_blocked), (0, true));
@@ -729,7 +729,7 @@ fn tso_enabled_network_uses_offer_fresh_for_single_segment_and_tso_for_multi_seg
         assert_eq!(pair.client_stats.tso_calls.get(), 0);
 
         let large: Vec<u8> = (0..4096).map(|i| (i % 199) as u8).collect();
-        pair.client.try_write(c, &large, WriteOptions::default()).unwrap();
+        pair.client.write_whole(c, &large, WriteOptions::default());
         pair.client_stats.tx_blocked.set(true);
         let rep = pair.client.push(c, pair.now).unwrap();
         assert_eq!((rep.transmitted, rep.tx_blocked), (0, true));
@@ -765,13 +765,13 @@ fn writer_waiting_across_the_cold_path_is_woken_by_fast_acks() {
     // The full buffer cuts the write short, and its first segment is lost.
     assert!(h.server.try_write(h.s, &block, WriteOptions::default()).unwrap().accepted < block.len());
     let now = h.tick(10);
-    h.server.drive(now, BUDGET).unwrap();
+    h.server.drive_step(now, BUDGET);
     h.to_client.borrow_mut().pop_front().unwrap();
     h.step(500);
     assert!(!h.server_fast_ok());
 
     // The repair is acknowledged together with a request, which is drained first.
-    h.client.try_write(h.c, b"request", WriteOptions::default()).unwrap();
+    h.client.write_whole(h.c, b"request", WriteOptions::default());
     h.step(500);
     let report = h.server.drain_events(&mut out);
     assert_eq!((&out[..report.written], report.more), (&[Event::Readable(h.s)][..], true));
@@ -857,18 +857,18 @@ fn small_reply_that_regraduates_a_burst_leaves_it_repairable() {
         drain_all_events(&mut h.server);
         let (burst, reply) = (make_pattern(40_000, 7, 1), make_pattern(200, 3, 5));
         assert_eq!(h.server.try_write(h.s, &burst, WriteOptions::default()).unwrap().accepted, burst.len());
-        h.server.push(h.s, h.now).unwrap();
+        h.server.push_step(h.s, h.now);
         assert_eq!(h.server.stack_counters().segmented != 0, tso.is_some());
         h.to_client.borrow_mut().clear();
 
         let now = h.tick(20);
         h.client.write_turn(h.c, b"request", true, || now).unwrap();
-        h.server.drive(now, BUDGET).unwrap();
+        h.server.drive_step(now, BUDGET);
         assert_eq!(h.read_server_str(), b"request");
         for _ in 0..1_000 {
             if !h.server_fast_ok() { break; }
             let now = h.tick(100);
-            h.server.drive(now, BUDGET).unwrap();
+            h.server.drive_step(now, BUDGET);
         }
         assert!(!h.server_fast_ok() && h.server.transport_info(h.s).unwrap().total_retrans == 0);
 
@@ -877,7 +877,7 @@ fn small_reply_that_regraduates_a_burst_leaves_it_repairable() {
             assert_eq!(h.server.write_turn(h.s, &reply, true, || now).unwrap().0, reply.len());
         } else {
             assert_eq!(h.server.try_write(h.s, &reply, WriteOptions::default()).unwrap().accepted, reply.len());
-            h.server.push(h.s, now).unwrap();
+            h.server.push_step(h.s, now);
         }
         assert!(h.server_fast_ok());
         let mut got = Vec::new();
@@ -914,7 +914,7 @@ fn writer_waiting_on_a_blocked_handoff_is_woken_when_it_is_through() {
         let offered = if waits_before { &block[..] } else { &block[..1_000] };
         let sent = h.server.try_write(s, offered, WriteOptions::default()).unwrap().accepted;
         assert_eq!(sent < offered.len(), waits_before);
-        h.server.push(s, h.now).unwrap();
+        h.server.push_step(s, h.now);
         h.to_client.borrow_mut().clear();
         let base = h.server.endpoint.buffer_bytes();
         let shared = tight_buffer_memory(base, base + 512, base + 1_024, base + 2_048);
@@ -922,7 +922,7 @@ fn writer_waiting_on_a_blocked_handoff_is_woken_when_it_is_through() {
         for _ in 0..400 {
             if h.server.is_fast_path_handoff_pending(core_slot) { break; }
             let now = h.tick(1_000);
-            h.server.drive(now, BUDGET).unwrap();
+            h.server.drive_step(now, BUDGET);
         }
         assert!(h.server.is_fast_path_handoff_pending(core_slot));
 
@@ -1020,7 +1020,7 @@ fn shutdown_write_waits_for_a_blocked_handoff() {
         h.server.endpoint.leave_buffer_memory();
         if then == "push" {
             // Completes the handoff before a drive carries the shutdown out.
-            h.server.push(s, h.now).unwrap();
+            h.server.push_step(s, h.now);
             assert!(!h.server.is_fast_path_handoff_pending(core_slot));
             assert!(!waits || !h.server.readiness(s).unwrap().writable);
         }
@@ -1043,7 +1043,7 @@ fn shutdown_write_waits_for_a_blocked_handoff() {
         assert!(!events.contains(&Event::Writable(s)), "{then}: {events:?}");
         if !matches!(then, "close" | "abort") {
             h.server.shutdown_write(s).unwrap();
-            h.client.try_write(c, b"half open", WriteOptions::default()).unwrap();
+            h.client.write_whole(c, b"half open", WriteOptions::default());
             h.step(5_000);
             assert_eq!(read_all_len(&mut h.server, s), b"half open");
         }
@@ -1068,7 +1068,7 @@ fn tso_group_settles_the_report_of_a_closed_gap() {
     let mut got = Vec::new();
     h.step(100);
     got.extend_from_slice(&h.read_client_str());
-    h.client.drive(h.now, BUDGET).unwrap();
+    h.client.drive_step(h.now, BUDGET);
     for request in [b"first ", b"second"] {
         h.client.write_turn(h.c, request, true, || h.now).unwrap();
     }
@@ -1076,10 +1076,10 @@ fn tso_group_settles_the_report_of_a_closed_gap() {
     h.to_server.borrow_mut().swap(frames - 2, frames - 1);
     let groups = h.server.stack_counters().segmented;
     let now = h.tick(100);
-    h.server.drive(now, BUDGET).unwrap();
+    h.server.drive_step(now, BUDGET);
     assert!(h.server.stack_counters().segmented > groups);
     // The group's cumulative ACK is all the report the client still needs.
-    h.client.drive(now, BUDGET).unwrap();
+    h.client.drive_step(now, BUDGET);
     assert_eq!(h.client.transport_info(h.c).unwrap().unacked, 0);
     assert_eq!(h.read_server_str(), b"first second");
     for _ in 0..200 {

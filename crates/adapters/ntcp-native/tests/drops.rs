@@ -139,7 +139,7 @@ fn drop_feed_and_device_vs_stack_counters_behave_independently() {
     assert_eq!((init.rx_nombuf, init.rx_missed, init.tx_nombuf), (0, Measurement::default(), 0));
     let dev = DeviceCounters { rx_nombuf: 13, rx_missed: Measurement::Measured(29), tx_nombuf: 5 };
     ctrl.lock().device_counters = dev.clone();
-    net.drive(100, BUDGET).unwrap();
+    net.drive_step(100, BUDGET);
     let calls = ctrl.lock().device_counters_calls;
     let stack = net.stack_counters();
     assert_eq!((ctrl.lock().device_counters_calls, stack.rx_nombuf, stack.rx_missed.unmeasured_reason(), stack.tx_nombuf, stack.rx_frames_held), (calls, 0, Some("stack_counters does not read the device"), 0, 4));
@@ -164,7 +164,7 @@ fn device_counters_error_and_default_unsupported_propagate_while_stack_counters_
     let calls = Rc::new(Cell::new(0));
     let cfg = NetworkConfig::new(IpAddr::V4(LOCAL), 1500);
     let mut net = Network::new(cfg.clone(), FailingDevice { calls: calls.clone(), rx_frames_held: 3 }, [7; 32], 0).unwrap();
-    net.drive(100, BUDGET).unwrap();
+    net.drive_step(100, BUDGET);
     let stack = net.stack_counters();
     assert_eq!((calls.get(), stack.rx_frames_held, stack.rx_nombuf, stack.rx_missed.unmeasured_reason(), stack.tx_nombuf), (0, 3, 0, Some("stack_counters does not read the device"), 0));
     let err = net.device_counters().unwrap_err();
@@ -179,7 +179,7 @@ fn device_counters_error_and_default_unsupported_propagate_while_stack_counters_
         fn transmit(&mut self, _: &[u8]) -> io::Result<TxOutcome> { Ok(TxOutcome::Submitted) }
     }
     let mut plain = Network::new(cfg, PlainDevice, [8; 32], 0).unwrap();
-    plain.drive(100, BUDGET).unwrap();
+    plain.drive_step(100, BUDGET);
     let stack = plain.stack_counters();
     assert_eq!((stack.rx_nombuf, stack.rx_missed.unmeasured_reason(), stack.tx_nombuf), (0, Some("stack_counters does not read the device"), 0));
     assert_eq!(plain.device_counters().unwrap_err().kind(), io::ErrorKind::Unsupported);

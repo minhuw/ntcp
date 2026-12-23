@@ -28,12 +28,12 @@ fn transfer_fragmented(ipv6: bool, datagrams: usize, len: usize, limit: u64, mut
     let (listener, client, data) = (a.network.listen(LISTEN, 4).unwrap(), b.network.connect(SocketAddr::new(ip_a, LISTEN)).unwrap(), pattern(len));
     let (mut now, mut sent, mut server, mut recv, mut frags, mut pieces, mut offered, mut first_frag) = (0u64, 0, None, Vec::new(), 0, 0, None, None);
     while now < limit && recv.len() < len {
-        now += TICK; a.network.drive(now, BUDGET).unwrap();
+        now += TICK; a.network.drive_step(now, BUDGET);
         for ip in a.sent() {
             if offered.is_none() && tcp_flags(&ip) & SYN != 0 { offered = tcp_option(&ip, 2).map(|o| u16::from_be_bytes([o[0], o[1]])); }
             b.incoming.push(ip);
         }
-        b.network.drive(now, BUDGET).unwrap();
+        b.network.drive_step(now, BUDGET);
         for ip in b.sent() {
             if ip.len() <= LIMIT { a.incoming.push(ip); } else {
                 let idx = frags; frags += 1; first_frag = first_frag.or(Some(now));
@@ -50,7 +50,7 @@ fn transfer_fragmented(ipv6: bool, datagrams: usize, len: usize, limit: u64, mut
 
 fn offer(s: &mut Station, now: &mut u64, next_id: &mut u32, dgs: &[Vec<u8>], limit: usize) -> Vec<Vec<u8>> {
     for ip in dgs { s.incoming.extend(fragment_ip(ip, limit, *next_id)); *next_id += 1; }
-    for _ in 0..10 { *now += TICK; s.network.drive(*now, BUDGET).unwrap(); }
+    for _ in 0..10 { *now += TICK; s.network.drive_step(*now, BUDGET); }
     s.sent()
 }
 fn syn_ack_seq(sent: &[Vec<u8>], port: u16) -> Option<u32> {
@@ -91,8 +91,8 @@ fn reassembly_defaults_both_families_conflict_and_30s_expiry() {
     });
     let rc = s.network.reassembly_counters();
     assert!(got == pattern(32768) && (rc.discarded.conflict, rc.completed as usize, rc.expired) == (1, frags - 1, 0));
-    s.network.drive(first.unwrap() + 30 * SECOND, BUDGET).unwrap(); assert_eq!(s.network.reassembly_counters().expired, 0);
-    s.network.drive(end + 30 * SECOND, BUDGET).unwrap(); assert_eq!(s.network.reassembly_counters().expired, 1);
+    s.network.drive_step(first.unwrap() + 30 * SECOND, BUDGET); assert_eq!(s.network.reassembly_counters().expired, 0);
+    s.network.drive_step(end + 30 * SECOND, BUDGET); assert_eq!(s.network.reassembly_counters().expired, 1);
 }
 
 #[test]

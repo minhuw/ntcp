@@ -297,8 +297,8 @@ fn rss_hashed_single_packet_and_borrowed_rx_complete_syn_cookie_handshake() {
     let c1 = cli.connect(srv_addr).unwrap();
     for _ in 0..10 {
         now += MS;
-        cli.drive(now, BUDGET).unwrap();
-        srv.drive(now, BUDGET).unwrap();
+        cli.drive_step(now, BUDGET);
+        srv.drive_step(now, BUDGET);
     }
     let s1 = srv.accept(listener).expect("pure 3rd-leg cookie ACK must complete on borrowed RSS path");
     assert!(borrowed_hits.load(Ordering::Relaxed) >= 1, "must exercise consume_unannotated_frame_with_rss");
@@ -306,15 +306,15 @@ fn rss_hashed_single_packet_and_borrowed_rx_complete_syn_cookie_handshake() {
     write_ok(&mut cli, c1, b"single-rss-ping");
     for _ in 0..8 {
         now += MS;
-        cli.drive(now, BUDGET).unwrap();
-        srv.drive(now, BUDGET).unwrap();
+        cli.drive_step(now, BUDGET);
+        srv.drive_step(now, BUDGET);
     }
     assert_eq!(read_all(&mut srv, s1), b"single-rss-ping");
     write_ok(&mut srv, s1, b"single-rss-pong");
     for _ in 0..8 {
         now += MS;
-        srv.drive(now, BUDGET).unwrap();
-        cli.drive(now, BUDGET).unwrap();
+        srv.drive_step(now, BUDGET);
+        cli.drive_step(now, BUDGET);
     }
     assert_eq!(read_all(&mut cli, c1), b"single-rss-pong");
 
@@ -322,35 +322,35 @@ fn rss_hashed_single_packet_and_borrowed_rx_complete_syn_cookie_handshake() {
     let fb_before = fallback_hits.load(Ordering::Relaxed);
     let c2 = cli.connect(srv_addr).unwrap();
     now += MS;
-    cli.drive(now, BUDGET).unwrap(); // client emits SYN
+    cli.drive_step(now, BUDGET); // client emits SYN
     now += MS;
-    srv.drive(now, BUDGET).unwrap(); // server emits stateless cookie SYN-ACK
+    srv.drive_step(now, BUDGET); // server emits stateless cookie SYN-ACK
     now += MS;
-    cli.drive(now, BUDGET).unwrap(); // client receives SYN-ACK, enters Established, queues pure ACK
+    cli.drive_step(now, BUDGET); // client receives SYN-ACK, enters Established, queues pure ACK
     // Drop client's pure ACK? No: even better, construct piggybacked 3rd-leg ACK via raw frame
     // OR write before cli sends ACK: drive client to process SYN-ACK with tx budget 0, then write!
     // Let's do that cleanly on a 3rd connection c3 where we queue data before client transmits 3rd-leg ACK.
     for _ in 0..6 {
         now += MS;
-        cli.drive(now, BUDGET).unwrap();
-        srv.drive(now, BUDGET).unwrap();
+        cli.drive_step(now, BUDGET);
+        srv.drive_step(now, BUDGET);
     }
     let _s2 = srv.accept(listener).unwrap();
 
     let c3 = cli.connect(srv_addr).unwrap();
     now += MS;
-    cli.drive(now, BUDGET).unwrap(); // emit SYN
+    cli.drive_step(now, BUDGET); // emit SYN
     now += MS;
-    srv.drive(now, BUDGET).unwrap(); // emit stateless cookie SYN-ACK
+    srv.drive_step(now, BUDGET); // emit stateless cookie SYN-ACK
     now += MS;
     // Receive SYN-ACK on client without transmitting yet (transmit budget = 0).
-    cli.drive(now, WorkBudget::new(8, 0, 8, 8)).unwrap();
+    cli.drive_step(now, WorkBudget::new(8, 0, 8, 8));
     assert_eq!(cli.connection_info(c3).unwrap().state, State::Established);
     write_ok(&mut cli, c3, b"piggybacked-rss-cookie");
     now += MS;
-    cli.drive(now, BUDGET).unwrap(); // transmits 3rd-leg ACK carrying piggybacked payload!
+    cli.drive_step(now, BUDGET); // transmits 3rd-leg ACK carrying piggybacked payload!
     now += MS;
-    srv.drive(now, BUDGET).unwrap(); // non-borrowed path (has payload -> parse_header_only returns false -> last_rx_rss_hash!)
+    srv.drive_step(now, BUDGET); // non-borrowed path (has payload -> parse_header_only returns false -> last_rx_rss_hash!)
     let s3 = srv.accept(listener).expect("piggybacked 3rd-leg cookie ACK must complete on RSS path");
     assert!(fallback_hits.load(Ordering::Relaxed) > fb_before, "must exercise non-borrowed last_rx_rss_hash path");
     assert_eq!(read_all(&mut srv, s3), b"piggybacked-rss-cookie");
@@ -380,7 +380,7 @@ fn rss_hashed_batch_rx_completes_syn_cookie_handshake_pure_ack_and_gro() {
         &[],
     );
     to_server.push(syn_a);
-    srv.drive(MS, BUDGET).unwrap();
+    srv.drive_step(MS, BUDGET);
     let synack_a = to_client.pop().expect("stateless SYN-ACK A");
     let synack_a_ip = &synack_a[14..14 + ip_total_len(&synack_a[14..])];
     let sa_a = ntcp::wire::parse(
@@ -401,7 +401,7 @@ fn rss_hashed_batch_rx_completes_syn_cookie_handshake_pure_ack_and_gro() {
     );
     to_server.push(ack_a1);
     to_server.push(ack_a2);
-    srv.drive(2 * MS, BUDGET).unwrap();
+    srv.drive_step(2 * MS, BUDGET);
     assert!(burst_calls.load(Ordering::Relaxed) >= 1 && max_burst.load(Ordering::Relaxed) >= 2);
     let sid_a = srv.accept(listener).expect("pure-ACK batch burst must materialize SYN cookie connection");
     assert_eq!(srv.connection_info(sid_a).unwrap().state, State::Established);
@@ -415,7 +415,7 @@ fn rss_hashed_batch_rx_completes_syn_cookie_handshake_pure_ack_and_gro() {
         &[],
     );
     to_server.push(syn_b);
-    srv.drive(3 * MS, BUDGET).unwrap();
+    srv.drive_step(3 * MS, BUDGET);
     let synack_b = to_client.pop().expect("stateless SYN-ACK B");
     let synack_b_ip = &synack_b[14..14 + ip_total_len(&synack_b[14..])];
     let sa_b = ntcp::wire::parse(
@@ -439,7 +439,7 @@ fn rss_hashed_batch_rx_completes_syn_cookie_handshake_pure_ack_and_gro() {
     );
     to_server.push(seg_b1);
     to_server.push(seg_b2);
-    srv.drive(4 * MS, BUDGET).unwrap();
+    srv.drive_step(4 * MS, BUDGET);
     let sid_b = srv.accept(listener).expect("GRO data batch burst must materialize SYN cookie connection");
     assert_eq!(srv.connection_info(sid_b).unwrap().state, State::Established);
     let mut expected = p1;
@@ -524,12 +524,12 @@ fn shared_flows_redirected_workers_complete_stateless_syn_cookie_handshake() {
 
     let step = |now: &mut u64, flows: &SharedFlows, w0: &mut Station, w1: &mut Station, peer: &mut Station, resets: &mut usize| {
         *now += MS;
-        peer.drive(*now);
+        peer.step(*now);
         for f in peer.sent() {
             route_to_workers(flows, w0, w1, f);
         }
-        w0.drive(*now);
-        w1.drive(*now);
+        w0.step(*now);
+        w1.step(*now);
         for f in w0.sent().into_iter().chain(w1.sent()) {
             if f.len() >= 34 && ethertype(&f) == 0x0800 && f[14 + 9] == 6 && tcp_flags(&f[14..]) & RST != 0 {
                 *resets += 1;
@@ -580,8 +580,8 @@ fn shared_flows_redirected_workers_complete_stateless_syn_cookie_handshake() {
         }
         for _ in 0..6 {
             now += MS;
-            w1.drive(now);
-            w0.drive(now);
+            w1.step(now);
+            w0.step(now);
         }
         let flood_synacks: Vec<_> = w0.sent().into_iter().filter(|f| {
             f.len() >= 34 && ethertype(f) == 0x0800 && f[14 + 9] == 6 && tcp_flags(&f[14..]) & (SYN | ACK) == (SYN | ACK)
@@ -682,8 +682,8 @@ fn shared_flows_redirected_workers_complete_stateless_syn_cookie_handshake() {
             w1.incoming.push(syn);
             for _ in 0..4 {
                 now += MS;
-                w1.drive(now);
-                w0.drive(now);
+                w1.step(now);
+                w0.step(now);
                 let _ = w0.sent();
             }
         }
@@ -701,8 +701,8 @@ fn shared_flows_redirected_workers_complete_stateless_syn_cookie_handshake() {
         }
         for _ in 0..6 {
             now += MS;
-            w1.drive(now);
-            w0.drive(now);
+            w1.step(now);
+            w0.step(now);
             let _ = w0.sent();
         }
         assert_eq!(flows.redirected(1), 2, "overflow cookie SYNs must not consume redirect entries");
@@ -779,7 +779,7 @@ fn shared_flows_always_flags_active_immediately_before_first_drive() {
     }
 
     // Drive ONLY w1 (w0 has NEVER been driven yet!).
-    w1.drive(MS);
+    w1.step(MS);
     assert_eq!(
         flows.redirected(1),
         0,
@@ -788,7 +788,7 @@ fn shared_flows_always_flags_active_immediately_before_first_drive() {
     assert_eq!(w1.network.stack_counters().redirects_dropped, 0);
 
     // Now drive w0 once: syncs shared cookie_epoch before RX and emits all 10 stateless cookie SYN-ACKs!
-    w0.drive(2 * MS);
+    w0.step(2 * MS);
     let synacks: Vec<_> = w0
         .sent()
         .into_iter()
@@ -859,13 +859,13 @@ fn shared_flows_syn_cookies_survive_dynamic_listener_changes_and_reject_replaced
             cids.push(peer.network.connect_from(SocketAddr::V4(local_ep), Some(sport)).unwrap());
         }
         now += MS;
-        peer.drive(now);
+        peer.step(now);
         for f in peer.sent() {
             route_to_3(&flows, &mut w, f);
         }
         now += MS;
-        w[1].drive(now);
-        w[0].drive(now);
+        w[1].step(now);
+        w[0].step(now);
         let synacks = w[0].sent();
         assert_eq!(synacks.len(), 8);
         assert_eq!(flows.redirected(1), 0);
@@ -877,12 +877,12 @@ fn shared_flows_syn_cookies_survive_dynamic_listener_changes_and_reject_replaced
             peer.incoming.push(f);
         }
         now += MS;
-        peer.drive(now);
+        peer.step(now);
         for (i, &cid) in cids.iter().enumerate() {
             write_ok(&mut peer.network, cid, format!("sib-{i}").as_bytes());
         }
         now += MS;
-        peer.drive(now);
+        peer.step(now);
         for f in peer.sent() {
             route_to_3(&flows, &mut w, f);
         }
@@ -890,7 +890,7 @@ fn shared_flows_syn_cookies_survive_dynamic_listener_changes_and_reject_replaced
         for _ in 0..10 {
             now += MS;
             for worker in &mut w {
-                worker.drive(now);
+                worker.step(now);
                 for f in worker.sent() {
                     if f.len() >= 34 && ethertype(&f) == 0x0800 && f[14 + 9] == 6 {
                         assert_eq!(tcp_flags(&f[14..]) & RST, 0, "unexpected RST on live sibling add");
@@ -898,7 +898,7 @@ fn shared_flows_syn_cookies_survive_dynamic_listener_changes_and_reject_replaced
                     peer.incoming.push(f);
                 }
             }
-            peer.drive(now);
+            peer.step(now);
             for f in peer.sent() {
                 route_to_3(&flows, &mut w, f);
             }
@@ -931,14 +931,14 @@ fn shared_flows_syn_cookies_survive_dynamic_listener_changes_and_reject_replaced
 
         let cid = peer.network.connect_from(SocketAddr::V4(local_ep), Some(sport)).unwrap();
         now += MS;
-        peer.drive(now);
+        peer.step(now);
         for f in peer.sent() {
             route_to_3(&flows, &mut w, f);
         }
         // w1 redirects SYN statelessly to w0 -> w0 emits stateless cookie SYN-ACK.
         now += MS;
-        w[1].drive(now);
-        w[0].drive(now);
+        w[1].step(now);
+        w[0].step(now);
         let synacks = w[0].sent();
         assert_eq!(synacks.len(), 1);
         assert_eq!(flows.redirected(1), 0);
@@ -948,17 +948,17 @@ fn shared_flows_syn_cookies_survive_dynamic_listener_changes_and_reject_replaced
         let l2 = w[2].network.listen(LISTEN_PORT, 16).unwrap();
         w[0].network.close_listener(l0).unwrap();
         now += MS;
-        w[0].drive(now); // executes close_listener + unlisten(LISTEN_PORT)
+        w[0].step(now); // executes close_listener + unlisten(LISTEN_PORT)
 
         // Deliver w0's cookie SYN-ACK to peer -> peer emits 3rd-leg ACK + data!
         for f in synacks {
             peer.incoming.push(f);
         }
         now += MS;
-        peer.drive(now);
+        peer.step(now);
         write_ok(&mut peer.network, cid, b"sibling-mid-handshake");
         now += MS;
-        peer.drive(now);
+        peer.step(now);
         for f in peer.sent() {
             route_to_3(&flows, &mut w, f);
         }
@@ -967,7 +967,7 @@ fn shared_flows_syn_cookies_survive_dynamic_listener_changes_and_reject_replaced
         for _ in 0..8 {
             now += MS;
             for worker in &mut w {
-                worker.drive(now);
+                worker.step(now);
                 for f in worker.sent() {
                     if f.len() >= 34 && ethertype(&f) == 0x0800 && f[14 + 9] == 6 {
                         assert_eq!(tcp_flags(&f[14..]) & RST, 0, "unexpected RST on sibling handoff");
@@ -975,7 +975,7 @@ fn shared_flows_syn_cookies_survive_dynamic_listener_changes_and_reject_replaced
                     peer.incoming.push(f);
                 }
             }
-            peer.drive(now);
+            peer.step(now);
             for f in peer.sent() {
                 route_to_3(&flows, &mut w, f);
             }
@@ -989,12 +989,12 @@ fn shared_flows_syn_cookies_survive_dynamic_listener_changes_and_reject_replaced
         for _ in 0..8 {
             now += MS;
             for worker in &mut w {
-                worker.drive(now);
+                worker.step(now);
                 for f in worker.sent() {
                     peer.incoming.push(f);
                 }
             }
-            peer.drive(now);
+            peer.step(now);
             for f in peer.sent() {
                 route_to_3(&flows, &mut w, f);
             }
@@ -1014,13 +1014,13 @@ fn shared_flows_syn_cookies_survive_dynamic_listener_changes_and_reject_replaced
 
         let cid = peer.network.connect_from(SocketAddr::V4(local_ep), Some(sport)).unwrap();
         now += MS;
-        peer.drive(now);
+        peer.step(now);
         for f in peer.sent() {
             route_to_3(&flows, &mut w, f);
         }
         now += MS;
-        w[1].drive(now);
-        w[0].drive(now);
+        w[1].step(now);
+        w[0].step(now);
         let synacks = w[0].sent();
         assert_eq!(synacks.len(), 1);
 
@@ -1031,10 +1031,10 @@ fn shared_flows_syn_cookies_survive_dynamic_listener_changes_and_reject_replaced
             peer.incoming.push(f);
         }
         now += MS;
-        peer.drive(now);
+        peer.step(now);
         write_ok(&mut peer.network, cid, b"rss-owner-mid-handshake");
         now += MS;
-        peer.drive(now);
+        peer.step(now);
         for f in peer.sent() {
             route_to_3(&flows, &mut w, f);
         }
@@ -1043,7 +1043,7 @@ fn shared_flows_syn_cookies_survive_dynamic_listener_changes_and_reject_replaced
         for _ in 0..8 {
             now += MS;
             for worker in &mut w {
-                worker.drive(now);
+                worker.step(now);
                 for f in worker.sent() {
                     if f.len() >= 34 && ethertype(&f) == 0x0800 && f[14 + 9] == 6 {
                         assert_eq!(tcp_flags(&f[14..]) & RST, 0, "unexpected RST when RSS owner starts listening");
@@ -1051,7 +1051,7 @@ fn shared_flows_syn_cookies_survive_dynamic_listener_changes_and_reject_replaced
                     peer.incoming.push(f);
                 }
             }
-            peer.drive(now);
+            peer.step(now);
             for f in peer.sent() {
                 route_to_3(&flows, &mut w, f);
             }
@@ -1066,12 +1066,12 @@ fn shared_flows_syn_cookies_survive_dynamic_listener_changes_and_reject_replaced
         for _ in 0..8 {
             now += MS;
             for worker in &mut w {
-                worker.drive(now);
+                worker.step(now);
                 for f in worker.sent() {
                     peer.incoming.push(f);
                 }
             }
-            peer.drive(now);
+            peer.step(now);
             for f in peer.sent() {
                 route_to_3(&flows, &mut w, f);
             }
@@ -1091,27 +1091,27 @@ fn shared_flows_syn_cookies_survive_dynamic_listener_changes_and_reject_replaced
 
         let _cid = peer.network.connect_from(SocketAddr::V4(local_ep), Some(sport)).unwrap();
         now += MS;
-        peer.drive(now);
+        peer.step(now);
         for f in peer.sent() {
             route_to_3(&flows, &mut w, f);
         }
         now += MS;
-        w[1].drive(now);
-        w[0].drive(now);
+        w[1].step(now);
+        w[0].step(now);
         let synacks = w[0].sent();
         assert_eq!(synacks.len(), 1);
 
         // Close ALL listeners on LISTEN_PORT and drive until unlistened, then start a new bind group!
         w[0].network.close_listener(l0).unwrap();
         now += MS;
-        w[0].drive(now);
+        w[0].step(now);
         let l0_new = w[0].network.listen(LISTEN_PORT, 16).unwrap();
 
         for f in synacks {
             peer.incoming.push(f);
         }
         now += MS;
-        peer.drive(now);
+        peer.step(now);
         for f in peer.sent() {
             route_to_3(&flows, &mut w, f);
         }
@@ -1119,8 +1119,8 @@ fn shared_flows_syn_cookies_survive_dynamic_listener_changes_and_reject_replaced
         let mut rst_seen = 0usize;
         for _ in 0..6 {
             now += MS;
-            w[1].drive(now);
-            w[0].drive(now);
+            w[1].step(now);
+            w[0].step(now);
             for f in w[0].sent().into_iter().chain(w[1].sent()) {
                 if f.len() >= 34 && ethertype(&f) == 0x0800 && f[14 + 9] == 6 && tcp_flags(&f[14..]) & RST != 0 {
                     rst_seen += 1;
@@ -1184,8 +1184,8 @@ fn shared_flows_cookie_ack_followed_immediately_by_rst_resets_before_accept() {
         );
         w1.incoming.push(syn);
         now += MS;
-        w1.drive(now);
-        w0.drive(now);
+        w1.step(now);
+        w0.step(now);
         let synack_frame = w0.sent().pop().expect("cookie SYN-ACK");
         let sa_ip = &synack_frame[14..14 + ip_total_len(&synack_frame[14..])];
         let sa = ntcp::wire::parse(
@@ -1223,11 +1223,11 @@ fn shared_flows_cookie_ack_followed_immediately_by_rst_resets_before_accept() {
         w1.incoming.push(ack3);
         w1.incoming.push(rst);
         now += MS;
-        w1.drive(now); // w1 forwards BOTH ACK and RST in FIFO order BEFORE w0 runs!
+        w1.step(now); // w1 forwards BOTH ACK and RST in FIFO order BEFORE w0 runs!
 
         // Now w0 drains its inbox: cookie ACK creates connection and immediate RST resets it!
         now += MS;
-        w0.drive(now);
+        w0.step(now);
         let s = w0.network.accept(listener).expect("reset child returned with State::Closed");
         let info = w0.network.connection_info(s).unwrap();
         assert_eq!(
@@ -1238,10 +1238,10 @@ fn shared_flows_cookie_ack_followed_immediately_by_rst_resets_before_accept() {
         assert_eq!(info.reason, Some(CloseReason::Reset));
         w0.network.close(s).unwrap();
         now += MS;
-        w0.drive(now);
+        w0.step(now);
         drain_events(&mut w0.network);
         now += MS;
-        w0.drive(now);
+        w0.step(now);
         assert_eq!(flows.redirected(1), 0, "closing reset child must release redirect entry");
     }
 
@@ -1261,9 +1261,9 @@ fn shared_flows_cookie_ack_followed_immediately_by_rst_resets_before_accept() {
     );
     w1.incoming.push(stray_rst);
     now += MS;
-    w1.drive(now);
+    w1.step(now);
     now += MS;
-    w0.drive(now);
+    w0.step(now);
     assert!(w0.sent().is_empty(), "stray forwarded RST must be dropped silently");
     assert!(w1.sent().is_empty());
     assert_eq!(flows.redirected(1), 0);
@@ -1321,8 +1321,8 @@ fn failed_claim_redirect_does_not_leak_rx_recorded_onto_subsequent_error() {
         );
         w1.incoming.push(syn);
         *now += MS;
-        w1.drive(*now);
-        w0.drive(*now);
+        w1.step(*now);
+        w0.step(*now);
         let sa_frame = w0.sent().pop().expect("cookie SYN-ACK");
         let sa_ip = &sa_frame[14..14 + ip_total_len(&sa_frame[14..])];
         let sa = ntcp::wire::parse(
@@ -1344,8 +1344,8 @@ fn failed_claim_redirect_does_not_leak_rx_recorded_onto_subsequent_error() {
         );
         w1.incoming.push(ack);
         *now += MS;
-        w1.drive(*now);
-        w0.drive(*now);
+        w1.step(*now);
+        w0.step(*now);
     };
 
     // 1st redirected cookie connection consumes the sole redirected_flows=1 slot.
@@ -1435,22 +1435,22 @@ fn shared_flows_cross_worker_overflow_cookie_supersedes_after_sibling_joins() {
         &[],
     );
     w1.incoming.push(filler_syn);
-    w1.drive(now);
-    w0.drive(now);
+    w1.step(now);
+    w0.step(now);
     let _ = w0.sent();
     assert_eq!(flows.redirected(1), 1, "filler SYN-RCVD holds 1 redirect");
 
     // Step 2: Real client sends SYN1 -> w1 redirects statelessly to w0 -> w0 issues cookie SYN-ACK1!
     let cid = peer.network.connect_from(SocketAddr::V4(local_ep), Some(client_port)).unwrap();
     now += MS;
-    peer.drive(now);
+    peer.step(now);
     let syn1_frames = peer.sent();
     assert_eq!(syn1_frames.len(), 1);
     let syn1_copy = syn1_frames[0].clone();
     w1.incoming.push(syn1_frames[0].clone());
     now += MS;
-    w1.drive(now);
-    w0.drive(now);
+    w1.step(now);
+    w0.step(now);
     let synack1 = w0.sent();
     assert_eq!(synack1.len(), 1, "w0 must emit stateless overflow cookie SYN-ACK1");
     assert_eq!(flows.redirected(1), 1, "overflow cookie SYN must not consume redirect slot");
@@ -1461,7 +1461,7 @@ fn shared_flows_cross_worker_overflow_cookie_supersedes_after_sibling_joins() {
     // Step 4: Client's retried SYN (exact same ISN) arrives at w1 -> w1 creates stateful SYN_RCVD!
     now += MS;
     w1.incoming.push(syn1_copy);
-    w1.drive(now);
+    w1.step(now);
     let synack_w1 = w1.sent();
     assert_eq!(synack_w1.len(), 1, "w1 creates stateful SYN_RCVD on retried SYN");
 
@@ -1470,10 +1470,10 @@ fn shared_flows_cross_worker_overflow_cookie_supersedes_after_sibling_joins() {
         peer.incoming.push(f);
     }
     now += MS;
-    peer.drive(now);
+    peer.step(now);
     write_ok(&mut peer.network, cid, b"cross-worker-native-supersede");
     now += MS;
-    peer.drive(now);
+    peer.step(now);
     for f in peer.sent() {
         w1.incoming.push(f);
     }
@@ -1481,14 +1481,14 @@ fn shared_flows_cross_worker_overflow_cookie_supersedes_after_sibling_joins() {
     // Drive w1: MUST validly supersede w1's SYN_RCVD using the shared cookie timestamp from w0!
     for _ in 0..8 {
         now += MS;
-        w1.drive(now);
+        w1.step(now);
         for f in w1.sent() {
             if f.len() >= 34 && ethertype(&f) == 0x0800 && f[14 + 9] == 6 {
                 assert_eq!(tcp_flags(&f[14..]) & RST, 0, "unexpected RST during cross-worker supersede");
             }
             peer.incoming.push(f);
         }
-        peer.drive(now);
+        peer.step(now);
         for f in peer.sent() {
             w1.incoming.push(f);
         }
@@ -1502,11 +1502,11 @@ fn shared_flows_cross_worker_overflow_cookie_supersedes_after_sibling_joins() {
     write_ok(&mut w1.network, s1, b"w1-supersede-reply");
     for _ in 0..8 {
         now += MS;
-        w1.drive(now);
+        w1.step(now);
         for f in w1.sent() {
             peer.incoming.push(f);
         }
-        peer.drive(now);
+        peer.step(now);
         for f in peer.sent() {
             w1.incoming.push(f);
         }
@@ -1578,22 +1578,22 @@ fn shared_flows_direct_rx_cookie_ack_transfers_redirect_ownership_across_reclaim
         &[],
     );
     w1.incoming.push(filler_syn);
-    w1.drive(now);
-    w0.drive(now);
+    w1.step(now);
+    w0.step(now);
     let _ = w0.sent();
     assert_eq!(flows.redirected(1), 1);
 
     // Step 2: Client sends SYN1 -> w1 forwards statelessly to w0 -> w0 issues cookie SYN-ACK1.
     let cid = peer.network.connect_from(SocketAddr::V4(local_ep), Some(client_port)).unwrap();
     now += MS;
-    peer.drive(now);
+    peer.step(now);
     let syn1 = peer.sent();
     assert_eq!(syn1.len(), 1);
     let syn1_copy = syn1[0].clone();
     w1.incoming.push(syn1[0].clone());
     now += MS;
-    w1.drive(now);
-    w0.drive(now);
+    w1.step(now);
+    w0.step(now);
     let synack1 = w0.sent();
     assert_eq!(synack1.len(), 1);
     assert_eq!(flows.redirected(1), 1);
@@ -1614,8 +1614,8 @@ fn shared_flows_direct_rx_cookie_ack_transfers_redirect_ownership_across_reclaim
     w1.incoming.push(filler_rst);
     for _ in 0..3 {
         now += MS;
-        w1.drive(now);
-        w0.drive(now);
+        w1.step(now);
+        w0.step(now);
         let _ = w0.sent();
     }
     assert_eq!(flows.redirected(1), 0, "filler redirect released");
@@ -1624,8 +1624,8 @@ fn shared_flows_direct_rx_cookie_ack_transfers_redirect_ownership_across_reclaim
     //         w0 creates stateful SYN_RCVD (`old` generation) holding that redirect!
     w1.incoming.push(syn1_copy);
     now += MS;
-    w1.drive(now);
-    w0.drive(now);
+    w1.step(now);
+    w0.step(now);
     let synack2 = w0.sent();
     assert_eq!(synack2.len(), 1, "w0 emits stateful SYN-ACK2");
     assert_eq!(flows.redirected(1), 1, "w0 holds redirect for client's SYN_RCVD");
@@ -1638,15 +1638,15 @@ fn shared_flows_direct_rx_cookie_ack_transfers_redirect_ownership_across_reclaim
         peer.incoming.push(f);
     }
     now += MS;
-    peer.drive(now);
+    peer.step(now);
     write_ok(&mut peer.network, cid, b"direct-rx-supersede");
     now += MS;
-    peer.drive(now);
+    peer.step(now);
     for f in peer.sent() {
         w0.incoming.push(f);
     }
     now += MS;
-    w0.drive(now); // Supersedes `old` SYN_RCVD AND runs `maintain_connections()` reclaiming `old`!
+    w0.step(now); // Supersedes `old` SYN_RCVD AND runs `maintain_connections()` reclaiming `old`!
     for f in w0.sent() {
         assert_eq!(tcp_flags(&f[14..]) & RST, 0, "no RST on direct RX cookie supersede");
         peer.incoming.push(f);
@@ -1674,13 +1674,13 @@ fn shared_flows_direct_rx_cookie_ack_transfers_redirect_ownership_across_reclaim
     let mut resets = 0usize;
     let route_via_w1 = |w1: &mut Station, w0: &mut Station, peer: &mut Station, now: &mut u64, resets: &mut usize| {
         *now += MS;
-        peer.drive(*now);
+        peer.step(*now);
         for f in peer.sent() {
             // Send every client packet into RSS owner w1 (which must honor the redirect to w0!).
             w1.incoming.push(f);
         }
-        w1.drive(*now);
-        w0.drive(*now);
+        w1.step(*now);
+        w0.step(*now);
         for f in w0.sent().into_iter().chain(w1.sent()) {
             if f.len() >= 34 && ethertype(&f) == 0x0800 && f[14 + 9] == 6 && tcp_flags(&f[14..]) & RST != 0 {
                 *resets += 1;
@@ -1795,13 +1795,13 @@ fn shared_flows_mismatched_timestamps_and_wscale_sibling_workers_preserve_option
         let mut now = 0u64;
         let cid = peer.network.connect_from(SocketAddr::V4(local_ep), Some(sport)).unwrap();
         now += MS;
-        peer.drive(now);
+        peer.step(now);
         for f in peer.sent() {
             route_to_3(&flows, &mut w, f);
         }
         now += MS;
-        w[1].drive(now);
-        w[0].drive(now);
+        w[1].step(now);
+        w[0].step(now);
         let synacks = w[0].sent();
         assert_eq!(synacks.len(), 1);
         let sa_ip = &synacks[0][14..14 + ip_total_len(&synacks[0][14..])];
@@ -1819,16 +1819,16 @@ fn shared_flows_mismatched_timestamps_and_wscale_sibling_workers_preserve_option
         let _l1 = w[1].network.listen(LISTEN_PORT, 16).unwrap();
         w[0].network.close_listener(l0).unwrap();
         now += MS;
-        w[0].drive(now);
+        w[0].step(now);
 
         for f in synacks {
             peer.incoming.push(f);
         }
         now += MS;
-        peer.drive(now);
+        peer.step(now);
         write_ok(&mut peer.network, cid, b"mismatch-shared-flows-req");
         now += MS;
-        peer.drive(now);
+        peer.step(now);
         for f in peer.sent() {
             route_to_3(&flows, &mut w, f);
         }
@@ -1837,7 +1837,7 @@ fn shared_flows_mismatched_timestamps_and_wscale_sibling_workers_preserve_option
         for _ in 0..10 {
             now += MS;
             for worker in &mut w {
-                worker.drive(now);
+                worker.step(now);
                 for f in worker.sent() {
                     if f.len() >= 34 && ethertype(&f) == 0x0800 && f[14 + 9] == 6 {
                         assert_eq!(tcp_flags(&f[14..]) & RST, 0, "unexpected RST on mismatched sibling handoff");
@@ -1845,7 +1845,7 @@ fn shared_flows_mismatched_timestamps_and_wscale_sibling_workers_preserve_option
                     peer.incoming.push(f);
                 }
             }
-            peer.drive(now);
+            peer.step(now);
             for f in peer.sent() {
                 route_to_3(&flows, &mut w, f);
             }
@@ -1861,7 +1861,7 @@ fn shared_flows_mismatched_timestamps_and_wscale_sibling_workers_preserve_option
         for _ in 0..10 {
             now += MS;
             for worker in &mut w {
-                worker.drive(now);
+                worker.step(now);
                 for f in worker.sent() {
                     if f.len() >= 34 && ethertype(&f) == 0x0800 && f[14 + 9] == 6 {
                         assert_eq!(tcp_flags(&f[14..]) & RST, 0);
@@ -1878,7 +1878,7 @@ fn shared_flows_mismatched_timestamps_and_wscale_sibling_workers_preserve_option
                     peer.incoming.push(f);
                 }
             }
-            peer.drive(now);
+            peer.step(now);
             for f in peer.sent() {
                 route_to_3(&flows, &mut w, f);
             }
@@ -1946,13 +1946,13 @@ fn shared_flows_mismatched_timestamps_and_wscale_sibling_workers_preserve_option
         let mut now = 0u64;
         let cid = peer.network.connect_from(SocketAddr::V4(local_ep), Some(sport)).unwrap();
         now += MS;
-        peer.drive(now);
+        peer.step(now);
         for f in peer.sent() {
             route_to_3(&flows, &mut w, f);
         }
         now += MS;
-        w[1].drive(now);
-        w[0].drive(now);
+        w[1].step(now);
+        w[0].step(now);
         let synacks = w[0].sent();
         assert_eq!(synacks.len(), 1);
         let sa_ip = &synacks[0][14..14 + ip_total_len(&synacks[0][14..])];
@@ -1968,16 +1968,16 @@ fn shared_flows_mismatched_timestamps_and_wscale_sibling_workers_preserve_option
         let _l1 = w[1].network.listen(LISTEN_PORT, 16).unwrap();
         w[0].network.close_listener(l0).unwrap();
         now += MS;
-        w[0].drive(now);
+        w[0].step(now);
 
         for f in synacks {
             peer.incoming.push(f);
         }
         now += MS;
-        peer.drive(now);
+        peer.step(now);
         write_ok(&mut peer.network, cid, b"reverse-mismatch-req");
         now += MS;
-        peer.drive(now);
+        peer.step(now);
         for f in peer.sent() {
             route_to_3(&flows, &mut w, f);
         }
@@ -1985,7 +1985,7 @@ fn shared_flows_mismatched_timestamps_and_wscale_sibling_workers_preserve_option
         for _ in 0..10 {
             now += MS;
             for worker in &mut w {
-                worker.drive(now);
+                worker.step(now);
                 for f in worker.sent() {
                     if f.len() >= 34 && ethertype(&f) == 0x0800 && f[14 + 9] == 6 {
                         assert_eq!(tcp_flags(&f[14..]) & RST, 0);
@@ -1993,7 +1993,7 @@ fn shared_flows_mismatched_timestamps_and_wscale_sibling_workers_preserve_option
                     peer.incoming.push(f);
                 }
             }
-            peer.drive(now);
+            peer.step(now);
             for f in peer.sent() {
                 route_to_3(&flows, &mut w, f);
             }
@@ -2009,7 +2009,7 @@ fn shared_flows_mismatched_timestamps_and_wscale_sibling_workers_preserve_option
         for _ in 0..10 {
             now += MS;
             for worker in &mut w {
-                worker.drive(now);
+                worker.step(now);
                 for f in worker.sent() {
                     if f.len() >= 34 && ethertype(&f) == 0x0800 && f[14 + 9] == 6 {
                         assert_eq!(tcp_flags(&f[14..]) & RST, 0);
@@ -2030,7 +2030,7 @@ fn shared_flows_mismatched_timestamps_and_wscale_sibling_workers_preserve_option
                     peer.incoming.push(f);
                 }
             }
-            peer.drive(now);
+            peer.step(now);
             for f in peer.sent() {
                 route_to_3(&flows, &mut w, f);
             }
@@ -2099,13 +2099,13 @@ fn shared_flows_pending_cookie_handoff_prevents_duplicate_accept_on_listener_sta
         let mut now = 0u64;
         let cid = peer.network.connect_from(SocketAddr::V4(local_ep), Some(sport)).unwrap();
         now += MS;
-        peer.drive(now);
+        peer.step(now);
         for f in peer.sent() {
             w1.incoming.push(f);
         }
         now += MS;
-        w1.drive(now);
-        w0.drive(now);
+        w1.step(now);
+        w0.step(now);
         let synacks = w0.sent();
         assert_eq!(synacks.len(), 1);
         assert_eq!(flows.redirected(1), 0);
@@ -2115,7 +2115,7 @@ fn shared_flows_pending_cookie_handoff_prevents_duplicate_accept_on_listener_sta
             peer.incoming.push(f);
         }
         now += MS;
-        peer.drive(now);
+        peer.step(now);
         let pure_ack = peer.sent();
         assert_eq!(pure_ack.len(), 1);
         assert_eq!(peer.network.connection_info(cid).unwrap().state, State::Established);
@@ -2125,7 +2125,7 @@ fn shared_flows_pending_cookie_handoff_prevents_duplicate_accept_on_listener_sta
             w1.incoming.push(f);
         }
         now += MS;
-        w1.drive(now);
+        w1.step(now);
         assert!(w1.sent().is_empty());
 
         // Step 2: Before w0 drains its inbox, RSS owner w1 starts listening on LISTEN_PORT!
@@ -2134,14 +2134,14 @@ fn shared_flows_pending_cookie_handoff_prevents_duplicate_accept_on_listener_sta
         // Step 3: Client sends first data segment (same seq = ISN+1, ack = cookie+1!) to w1!
         write_ok(&mut peer.network, cid, b"first-data-no-dup");
         now += MS;
-        peer.drive(now);
+        peer.step(now);
         let data_seg = peer.sent();
         assert_eq!(data_seg.len(), 1);
         for f in data_seg {
             w1.incoming.push(f);
         }
         now += MS;
-        w1.drive(now);
+        w1.step(now);
         assert!(w1.sent().is_empty(), "w1 must forward data segment to pending target w0 without RST");
         assert!(
             matches!(w1.network.accept(l1), Err(Error::WouldBlock(BlockReason::Accept))),
@@ -2150,7 +2150,7 @@ fn shared_flows_pending_cookie_handoff_prevents_duplicate_accept_on_listener_sta
 
         // Step 4: w0 drains its inbox (pure cookie ACK + forwarded first data segment).
         now += MS;
-        w0.drive(now);
+        w0.step(now);
         for f in w0.sent() {
             assert_eq!(tcp_flags(&f[14..]) & RST, 0, "unexpected RST on w0");
             peer.incoming.push(f);
@@ -2174,12 +2174,12 @@ fn shared_flows_pending_cookie_handoff_prevents_duplicate_accept_on_listener_sta
         write_ok(&mut w0.network, s0, b"reply-from-sole-owner-w0");
         for _ in 0..8 {
             now += MS;
-            peer.drive(now);
+            peer.step(now);
             for f in peer.sent() {
                 w1.incoming.push(f);
             }
-            w1.drive(now);
-            w0.drive(now);
+            w1.step(now);
+            w0.step(now);
             for f in w0.sent().into_iter().chain(w1.sent()) {
                 assert_eq!(tcp_flags(&f[14..]) & RST, 0, "unexpected RST during data exchange");
                 peer.incoming.push(f);
@@ -2193,12 +2193,12 @@ fn shared_flows_pending_cookie_handoff_prevents_duplicate_accept_on_listener_sta
         w0.network.close(s0).unwrap();
         for _ in 0..250 {
             now += MS;
-            peer.drive(now);
+            peer.step(now);
             for f in peer.sent() {
                 w1.incoming.push(f);
             }
-            w1.drive(now);
-            w0.drive(now);
+            w1.step(now);
+            w0.step(now);
             for f in w0.sent().into_iter().chain(w1.sent()) {
                 assert_eq!(tcp_flags(&f[14..]) & RST, 0);
                 peer.incoming.push(f);
@@ -2235,12 +2235,12 @@ fn shared_flows_pending_cookie_handoff_prevents_duplicate_accept_on_listener_sta
             &[],
         );
         w1.incoming.push(bogus_ack);
-        w1.drive(now); // forwards bogus ACK to w0, claiming pending entry
+        w1.step(now); // forwards bogus ACK to w0, claiming pending entry
 
         // w1 starts listening, then w0 rejects the bogus ACK and MUST release the pending claim!
         let l1 = w1.network.listen(LISTEN_PORT, 16).unwrap();
         now += MS;
-        w0.drive(now);
+        w0.step(now);
         let rsts = w0.sent();
         assert_eq!(rsts.len(), 1);
         assert_ne!(tcp_flags(&rsts[0][14..]) & RST, 0);
@@ -2251,12 +2251,12 @@ fn shared_flows_pending_cookie_handoff_prevents_duplicate_accept_on_listener_sta
         let cid = peer.network.connect_from(SocketAddr::V4(local_ep), Some(sport)).unwrap();
         for _ in 0..10 {
             now += MS;
-            peer.drive(now);
+            peer.step(now);
             for f in peer.sent() {
                 w1.incoming.push(f);
             }
-            w1.drive(now);
-            w0.drive(now);
+            w1.step(now);
+            w0.step(now);
             for f in w1.sent().into_iter().chain(w0.sent()) {
                 assert_eq!(tcp_flags(&f[14..]) & RST, 0);
                 peer.incoming.push(f);
@@ -2268,11 +2268,11 @@ fn shared_flows_pending_cookie_handoff_prevents_duplicate_accept_on_listener_sta
         write_ok(&mut peer.network, cid, b"local-after-cleanup");
         for _ in 0..6 {
             now += MS;
-            peer.drive(now);
+            peer.step(now);
             for f in peer.sent() {
                 w1.incoming.push(f);
             }
-            w1.drive(now);
+            w1.step(now);
             for f in w1.sent() {
                 peer.incoming.push(f);
             }
@@ -2342,9 +2342,9 @@ fn shared_flows_forwarded_cookie_ack_retargets_on_listener_close_without_rst() {
             );
             *now += MS;
             w[1].incoming.push(probe_syn);
-            w[1].drive(*now);
-            w[0].drive(*now);
-            w[2].drive(*now);
+            w[1].step(*now);
+            w[0].step(*now);
+            w[2].step(*now);
             let s0 = w[0].sent();
             let _ = w[2].sent();
             if !s0.is_empty() {
@@ -2365,13 +2365,13 @@ fn shared_flows_forwarded_cookie_ack_retargets_on_listener_close_without_rst() {
 
         let cid = peer.network.connect_from(SocketAddr::V4(local_ep), Some(sport)).unwrap();
         now += MS;
-        peer.drive(now);
+        peer.step(now);
         for f in peer.sent() {
             w[1].incoming.push(f);
         }
         now += MS;
-        w[1].drive(now);
-        w[0].drive(now);
+        w[1].step(now);
+        w[0].step(now);
         let synacks = w[0].sent();
         assert_eq!(synacks.len(), 1, "w0 emits stateless cookie SYN-ACK");
 
@@ -2380,12 +2380,12 @@ fn shared_flows_forwarded_cookie_ack_retargets_on_listener_close_without_rst() {
             peer.incoming.push(f);
         }
         now += MS;
-        peer.drive(now);
+        peer.step(now);
         let ack3 = peer.sent();
         assert_eq!(ack3.len(), 1);
         write_ok(&mut peer.network, cid, b"survive-listener-close");
         now += MS;
-        peer.drive(now);
+        peer.step(now);
         let data1 = peer.sent();
         assert_eq!(data1.len(), 1);
 
@@ -2394,13 +2394,13 @@ fn shared_flows_forwarded_cookie_ack_retargets_on_listener_close_without_rst() {
             w[1].incoming.push(f);
         }
         now += MS;
-        w[1].drive(now);
+        w[1].step(now);
         assert!(w[1].sent().is_empty());
 
         // NOW close w0's listener BEFORE w0 drains its inbox (sibling w2 remains active)!
         w[0].network.close_listener(l0).unwrap();
         now += MS;
-        w[0].drive(now); // unregisters l0 before inbox drain -> MUST retarget both packets to w2!
+        w[0].step(now); // unregisters l0 before inbox drain -> MUST retarget both packets to w2!
         assert!(
             w[0].sent().is_empty(),
             "closing worker w0 must retarget forwarded cookie ACK to live sibling w2 with ZERO RSTs"
@@ -2408,7 +2408,7 @@ fn shared_flows_forwarded_cookie_ack_retargets_on_listener_close_without_rst() {
 
         // Drive w2: drains retargeted cookie ACK + follow-up data -> validates cookie and accepts!
         now += MS;
-        w[2].drive(now);
+        w[2].step(now);
         for f in w[2].sent() {
             assert_eq!(tcp_flags(&f[14..]) & RST, 0, "unexpected RST from sibling w2");
             peer.incoming.push(f);
@@ -2426,12 +2426,12 @@ fn shared_flows_forwarded_cookie_ack_retargets_on_listener_close_without_rst() {
         write_ok(&mut peer.network, cid, b"-after-retarget");
         for _ in 0..8 {
             now += MS;
-            peer.drive(now);
+            peer.step(now);
             for f in peer.sent() {
                 w[1].incoming.push(f);
             }
             for worker in &mut w {
-                worker.drive(now);
+                worker.step(now);
                 for f in worker.sent() {
                     assert_eq!(tcp_flags(&f[14..]) & RST, 0);
                     peer.incoming.push(f);
@@ -2445,12 +2445,12 @@ fn shared_flows_forwarded_cookie_ack_retargets_on_listener_close_without_rst() {
         w[2].network.close(s2).unwrap();
         for _ in 0..250 {
             now += MS;
-            peer.drive(now);
+            peer.step(now);
             for f in peer.sent() {
                 w[1].incoming.push(f);
             }
             for worker in &mut w {
-                worker.drive(now);
+                worker.step(now);
                 for f in worker.sent() {
                     assert_eq!(tcp_flags(&f[14..]) & RST, 0);
                     peer.incoming.push(f);
@@ -2475,41 +2475,41 @@ fn shared_flows_forwarded_cookie_ack_retargets_on_listener_close_without_rst() {
 
         let cid = peer.network.connect_from(SocketAddr::V4(local_ep), Some(sport)).unwrap();
         now += MS;
-        peer.drive(now);
+        peer.step(now);
         for f in peer.sent() {
             w[1].incoming.push(f);
         }
         now += MS;
-        w[1].drive(now);
-        w[0].drive(now);
+        w[1].step(now);
+        w[0].step(now);
         for f in w[0].sent() {
             peer.incoming.push(f);
         }
         now += MS;
-        peer.drive(now);
+        peer.step(now);
         write_ok(&mut peer.network, cid, b"chained-retarget-ok");
         now += MS;
-        peer.drive(now);
+        peer.step(now);
         for f in peer.sent() {
             w[1].incoming.push(f);
         }
         now += MS;
-        w[1].drive(now); // forwards to w0
+        w[1].step(now); // forwards to w0
 
         // Now w1 starts listening, w0 closes -> retargets to w2, then w2 closes -> retargets to w1!
         let l1 = w[1].network.listen(LISTEN_PORT, 16).unwrap();
         w[0].network.close_listener(l0).unwrap();
         now += MS;
-        w[0].drive(now);
+        w[0].step(now);
         assert!(w[0].sent().is_empty());
 
         w[2].network.close_listener(l2).unwrap();
         now += MS;
-        w[2].drive(now);
+        w[2].step(now);
         assert!(w[2].sent().is_empty());
 
         now += MS;
-        w[1].drive(now);
+        w[1].step(now);
         for f in w[1].sent() {
             assert_eq!(tcp_flags(&f[14..]) & RST, 0);
             peer.incoming.push(f);
@@ -2534,28 +2534,28 @@ fn shared_flows_forwarded_cookie_ack_retargets_on_listener_close_without_rst() {
         let mut now = 0u64;
         let _cid = peer.network.connect_from(SocketAddr::V4(local_ep), Some(sport)).unwrap();
         now += MS;
-        peer.drive(now);
+        peer.step(now);
         for f in peer.sent() {
             w[1].incoming.push(f);
         }
         now += MS;
-        w[1].drive(now);
-        w[0].drive(now);
+        w[1].step(now);
+        w[0].step(now);
         for f in w[0].sent() {
             peer.incoming.push(f);
         }
         now += MS;
-        peer.drive(now);
+        peer.step(now);
         for f in peer.sent() {
             w[1].incoming.push(f);
         }
         now += MS;
-        w[1].drive(now); // forwarded to w0
+        w[1].step(now); // forwarded to w0
 
         // Close sole listener on port -> no active listener remains -> w0 emits RST and clears pending!
         w[0].network.close_listener(l0).unwrap();
         now += MS;
-        w[0].drive(now);
+        w[0].step(now);
         let rsts = w[0].sent();
         assert_eq!(rsts.len(), 1, "when no listener remains on port, unlistening worker must emit RST");
         assert_ne!(tcp_flags(&rsts[0][14..]) & RST, 0);
@@ -2601,7 +2601,7 @@ fn retained_cookie_supersede_remaps_queued_rst_and_data_to_replacement_generatio
         );
         to_server.push(filler_syn);
         now += MS;
-        srv.drive(now, BUDGET).unwrap();
+        srv.drive_step(now, BUDGET);
         assert_eq!(to_client.drain().len(), 1, "filler stateful SYN-ACK");
 
         // Step 2: Client sends SYN1 -> overflows SYN queue -> stateless cookie SYN-ACK1!
@@ -2619,7 +2619,7 @@ fn retained_cookie_supersede_remaps_queued_rst_and_data_to_replacement_generatio
         );
         to_server.push(syn1.clone());
         now += MS;
-        srv.drive(now, BUDGET).unwrap();
+        srv.drive_step(now, BUDGET);
         let synack1_frame = to_client.pop().expect("overflow stateless cookie SYN-ACK1");
         let sa1_ip = &synack1_frame[14..14 + ip_total_len(&synack1_frame[14..])];
         let sa1 = ntcp::wire::parse(
@@ -2644,7 +2644,7 @@ fn retained_cookie_supersede_remaps_queued_rst_and_data_to_replacement_generatio
         );
         to_server.push(filler_rst);
         now += MS;
-        srv.drive(now, BUDGET).unwrap();
+        srv.drive_step(now, BUDGET);
         let _ = to_client.drain();
 
         // Step 4: Block server TX and deliver retried SYN1 -> stateful SYN_RCVD (`old` generation)
@@ -2708,7 +2708,7 @@ fn retained_cookie_supersede_remaps_queued_rst_and_data_to_replacement_generatio
         let replay_budget = WorkBudget::new(replay_rx_budget, 32, 32, 32);
         for _ in 0..4 {
             now += MS;
-            srv.drive(now, replay_budget).unwrap();
+            srv.drive_step(now, replay_budget);
         }
         assert_eq!(
             srv.stack_counters().drops[DropReason::NoSocket],
@@ -2793,12 +2793,12 @@ fn shared_flows_redirected_established_and_handoff_supersede_preserve_ownership(
     let c_est = peer.network.connect_from(SocketAddr::V4(local_ep), Some(established_port)).unwrap();
     for _ in 0..10 {
         now += MS;
-        peer.drive(now);
+        peer.step(now);
         for f in peer.sent() {
             w1.incoming.push(f);
         }
-        w1.drive(now);
-        w0.drive(now);
+        w1.step(now);
+        w0.step(now);
         for f in w0.sent().into_iter().chain(w1.sent()) {
             assert_eq!(tcp_flags(&f[14..]) & RST, 0);
             peer.incoming.push(f);
@@ -2822,8 +2822,8 @@ fn shared_flows_redirected_established_and_handoff_supersede_preserve_ownership(
     );
     now += MS;
     w1.incoming.push(filler_syn);
-    w1.drive(now);
-    w0.drive(now);
+    w1.step(now);
+    w0.step(now);
     let _ = w0.sent();
     assert_eq!(flows.redirected(1), 2);
 
@@ -2833,7 +2833,7 @@ fn shared_flows_redirected_established_and_handoff_supersede_preserve_ownership(
         let req = format!("est-round-{round}");
         write_ok(&mut peer.network, c_est, req.as_bytes());
         now += MS;
-        peer.drive(now);
+        peer.step(now);
         for f in peer.sent() {
             if round % 2 == 0 {
                 w1.incoming.push(f); // handoff path
@@ -2843,13 +2843,13 @@ fn shared_flows_redirected_established_and_handoff_supersede_preserve_ownership(
         }
         for _ in 0..4 {
             now += MS;
-            w1.drive(now);
-            w0.drive(now);
+            w1.step(now);
+            w0.step(now);
             for f in w0.sent().into_iter().chain(w1.sent()) {
                 assert_eq!(tcp_flags(&f[14..]) & RST, 0);
                 peer.incoming.push(f);
             }
-            peer.drive(now);
+            peer.step(now);
             for f in peer.sent() {
                 w1.incoming.push(f);
             }
@@ -2861,28 +2861,28 @@ fn shared_flows_redirected_established_and_handoff_supersede_preserve_ownership(
     //    then deliver cookie ACK via `w1 -> w0` HANDOFF (`held == true`!) -> verify supersede transfers redirect!
     let c_sup = peer.network.connect_from(SocketAddr::V4(local_ep), Some(supersede_port)).unwrap();
     now += MS;
-    peer.drive(now);
+    peer.step(now);
     let syn1 = peer.sent();
     assert_eq!(syn1.len(), 1);
     let syn1_copy = syn1[0].clone();
     w1.incoming.push(syn1[0].clone());
     now += MS;
-    w1.drive(now);
-    w0.drive(now);
+    w1.step(now);
+    w0.step(now);
     let synack1 = w0.sent();
     assert_eq!(synack1.len(), 1);
 
     // Also mint an overflow cookie for `stale_held_port` while SYN queue is still full!
     let c_stale = peer.network.connect_from(SocketAddr::V4(local_ep), Some(stale_held_port)).unwrap();
     now += MS;
-    peer.drive(now);
+    peer.step(now);
     let stale_syn = peer.sent();
     assert_eq!(stale_syn.len(), 1);
     let stale_syn_copy = stale_syn[0].clone();
     w1.incoming.push(stale_syn[0].clone());
     now += MS;
-    w1.drive(now);
-    w0.drive(now);
+    w1.step(now);
+    w0.step(now);
     let stale_synack = w0.sent();
     assert_eq!(stale_synack.len(), 1);
 
@@ -2902,8 +2902,8 @@ fn shared_flows_redirected_established_and_handoff_supersede_preserve_ownership(
     w1.incoming.push(filler_rst);
     for _ in 0..3 {
         now += MS;
-        w1.drive(now);
-        w0.drive(now);
+        w1.step(now);
+        w0.step(now);
         let _ = w0.sent();
     }
     assert_eq!(flows.redirected(1), 1, "only c_est holds a redirect now");
@@ -2911,8 +2911,8 @@ fn shared_flows_redirected_established_and_handoff_supersede_preserve_ownership(
     // Retried SYN1 for `supersede_port` creates stateful SYN_RCVD on w0 (holding redirect!).
     w1.incoming.push(syn1_copy);
     now += MS;
-    w1.drive(now);
-    w0.drive(now);
+    w1.step(now);
+    w0.step(now);
     let _ = w0.sent();
     assert_eq!(flows.redirected(1), 2);
 
@@ -2921,22 +2921,22 @@ fn shared_flows_redirected_established_and_handoff_supersede_preserve_ownership(
         peer.incoming.push(f);
     }
     now += MS;
-    peer.drive(now);
+    peer.step(now);
     write_ok(&mut peer.network, c_sup, b"handoff-supersede-data");
     now += MS;
-    peer.drive(now);
+    peer.step(now);
     for f in peer.sent() {
         w1.incoming.push(f);
     }
     for _ in 0..6 {
         now += MS;
-        w1.drive(now);
-        w0.drive(now);
+        w1.step(now);
+        w0.step(now);
         for f in w0.sent().into_iter().chain(w1.sent()) {
             assert_eq!(tcp_flags(&f[14..]) & RST, 0, "unexpected RST during handoff supersede");
             peer.incoming.push(f);
         }
-        peer.drive(now);
+        peer.step(now);
         for f in peer.sent() {
             w1.incoming.push(f);
         }
@@ -2956,10 +2956,10 @@ fn shared_flows_redirected_established_and_handoff_supersede_preserve_ownership(
         peer.incoming.push(f);
     }
     now += MS;
-    peer.drive(now);
+    peer.step(now);
     write_ok(&mut peer.network, c_stale, b"stale-held-reclaim-ok");
     now += MS;
-    peer.drive(now);
+    peer.step(now);
     let stale_ack_frames = peer.sent();
     assert!(!stale_ack_frames.is_empty());
 
@@ -2984,19 +2984,19 @@ fn shared_flows_redirected_established_and_handoff_supersede_preserve_ownership(
         w1.incoming.push(f);
     }
     now += MS;
-    w1.drive(now); // queues [filler2_syn(held), stale_syn(held), stale_ack(held)] into w0's inbox!
+    w1.step(now); // queues [filler2_syn(held), stale_syn(held), stale_ack(held)] into w0's inbox!
     // filler2_syn fills SYN queue -> stale_syn overflows & releases held -> stale_ack(held=true)
     // bounces to RSS owner w1 to verify w1 did not open the 4-tuple locally, then returns to w0
     // as a pending-cookie handoff and claims redirect ownership cleanly.
     for _ in 0..2 {
         now += MS;
-        w0.drive(now);
+        w0.step(now);
         for f in w0.sent() {
             assert_eq!(tcp_flags(&f[14..]) & RST, 0, "stale held cookie ACK must re-claim cleanly without RST");
             peer.incoming.push(f);
         }
         now += MS;
-        w1.drive(now);
+        w1.step(now);
         for f in w1.sent() {
             assert_eq!(tcp_flags(&f[14..]) & RST, 0, "stale held cookie ACK arbitration must not emit RST");
             peer.incoming.push(f);
@@ -3013,12 +3013,12 @@ fn shared_flows_redirected_established_and_handoff_supersede_preserve_ownership(
     write_ok(&mut peer.network, c_stale, b"-post-reclaim");
     for _ in 0..6 {
         now += MS;
-        peer.drive(now);
+        peer.step(now);
         for f in peer.sent() {
             w1.incoming.push(f);
         }
-        w1.drive(now);
-        w0.drive(now);
+        w1.step(now);
+        w0.step(now);
         for f in w0.sent().into_iter().chain(w1.sent()) {
             assert_eq!(tcp_flags(&f[14..]) & RST, 0);
             peer.incoming.push(f);
@@ -3112,8 +3112,8 @@ fn retained_queue_partial_budget_does_not_starve_ready_sibling_connection() {
     let cb = cli.connect(srv_addr).unwrap();
     for _ in 0..12 {
         now += MS;
-        cli.drive(now, BUDGET).unwrap();
-        srv.drive(now, BUDGET).unwrap();
+        cli.drive_step(now, BUDGET);
+        srv.drive_step(now, BUDGET);
     }
     let sa = srv.accept(listener).unwrap();
     let sb = srv.accept(listener).unwrap();
@@ -3135,24 +3135,24 @@ fn retained_queue_partial_budget_does_not_starve_ready_sibling_connection() {
     // While both A and B are output-reserved, queue incoming data [A, B] into `self.retained`.
     write_ok(&mut cli, ca, b"data-for-a");
     now += MS;
-    cli.drive(now, BUDGET).unwrap();
+    cli.drive_step(now, BUDGET);
     write_ok(&mut cli, cb, b"data-for-b");
     now += MS;
-    cli.drive(now, BUDGET).unwrap();
+    cli.drive_step(now, BUDGET);
     now += MS;
-    srv.drive(now, BUDGET).unwrap();
+    srv.drive_step(now, BUDGET);
     assert!(read_all(&mut srv, sa).is_empty() && read_all(&mut srv, sb).is_empty());
 
     // Keep ONLY A TX-blocked; let B's output reservation drain (`receive = 0` so retained stays `[A, B]`).
     blocked_dst_port.store(port_a, Ordering::Relaxed);
     block_all.store(false, Ordering::Relaxed);
     now += MS;
-    srv.drive(now, WorkBudget::new(0, 8, 8, 8)).unwrap();
+    srv.drive_step(now, WorkBudget::new(0, 8, 8, 8));
 
     // Drive repeatedly with WorkBudget.receive = 1: B MUST advance past blocked A without starvation!
     for _ in 0..4 {
         now += MS;
-        srv.drive(now, WorkBudget::new(1, 1, 1, 1)).unwrap();
+        srv.drive_step(now, WorkBudget::new(1, 1, 1, 1));
     }
     assert_eq!(
         read_all(&mut srv, sb),
@@ -3165,7 +3165,7 @@ fn retained_queue_partial_budget_does_not_starve_ready_sibling_connection() {
     blocked_dst_port.store(0, Ordering::Relaxed);
     for _ in 0..4 {
         now += MS;
-        srv.drive(now, WorkBudget::new(1, 8, 8, 8)).unwrap();
+        srv.drive_step(now, WorkBudget::new(1, 8, 8, 8));
     }
     assert_eq!(read_all(&mut srv, sa), b"data-for-a");
 }
@@ -3202,8 +3202,8 @@ fn retained_queue_preserves_per_connection_fifo_under_partial_budget_and_cookie_
         let cb = cli.connect(srv_addr).unwrap();
         for _ in 0..12 {
             now += MS;
-            cli.drive(now, BUDGET).unwrap();
-            srv.drive(now, BUDGET).unwrap();
+            cli.drive_step(now, BUDGET);
+            srv.drive_step(now, BUDGET);
         }
         let sa = srv.accept(listener).unwrap();
         let sb = srv.accept(listener).unwrap();
@@ -3219,12 +3219,12 @@ fn retained_queue_preserves_per_connection_fifo_under_partial_budget_and_cookie_
         write_ok(&mut srv, sa, b"hold-a");
         write_ok(&mut srv, sb, b"hold-b");
         now += MS;
-        srv.drive(now, BUDGET).unwrap();
+        srv.drive_step(now, BUDGET);
 
         // Build [A1 (data), B (data), A2 (RST)] in exact arrival order.
         write_ok(&mut cli, ca, b"a1-before-rst");
         now += MS;
-        cli.drive(now, BUDGET).unwrap();
+        cli.drive_step(now, BUDGET);
         let a1_pkt = to_server.pop().expect("A1 data packet");
         let a1_ip = &a1_pkt[14..14 + ip_total_len(&a1_pkt[14..])];
         let a1_seg = ntcp::wire::parse(
@@ -3235,7 +3235,7 @@ fn retained_queue_preserves_per_connection_fifo_under_partial_budget_and_cookie_
 
         write_ok(&mut cli, cb, b"b-ready-data");
         now += MS;
-        cli.drive(now, BUDGET).unwrap();
+        cli.drive_step(now, BUDGET);
         let b_pkt = to_server.pop().expect("B data packet");
 
         let a2_rst = build_eth_ipv4_tcp(
@@ -3256,39 +3256,39 @@ fn retained_queue_preserves_per_connection_fifo_under_partial_budget_and_cookie_
         to_server.push(b_pkt);
         to_server.push(a2_rst);
         now += MS;
-        srv.drive(now, BUDGET).unwrap();
+        srv.drive_step(now, BUDGET);
 
         // Unblock B only and drain B's TX without replaying retained packets (`receive = 0`).
         blocked_dst_port.store(port_a, Ordering::Relaxed);
         block_all.store(false, Ordering::Relaxed);
         now += MS;
-        srv.drive(now, WorkBudget::new(0, 8, 8, 8)).unwrap();
+        srv.drive_step(now, WorkBudget::new(0, 8, 8, 8));
 
         // Drive 1 (`receive = 1, transmit = 0`): A1 is blocked -> defers [A1, A2] together behind B -> [B, A1, A2].
         now += MS;
-        srv.drive(now, WorkBudget::new(1, 0, 8, 8)).unwrap();
+        srv.drive_step(now, WorkBudget::new(1, 0, 8, 8));
         assert!(read_all(&mut srv, sb).is_empty());
 
         // Unblock A and flush A's TX (`receive = 0`). Now retained MUST be [B, A1, A2].
         blocked_dst_port.store(0, Ordering::Relaxed);
         now += MS;
-        srv.drive(now, WorkBudget::new(0, 8, 8, 8)).unwrap();
+        srv.drive_step(now, WorkBudget::new(0, 8, 8, 8));
 
         // Drive 2 (`receive = 1`): delivers B!
         now += MS;
-        srv.drive(now, WorkBudget::new(1, 8, 8, 8)).unwrap();
+        srv.drive_step(now, WorkBudget::new(1, 8, 8, 8));
         assert_eq!(read_all(&mut srv, sb), b"b-ready-data");
         assert!(read_all(&mut srv, sa).is_empty());
 
         // Drive 3 (`receive = 1`): MUST deliver A1 BEFORE A2 (RST)!
         now += MS;
-        srv.drive(now, WorkBudget::new(1, 8, 8, 8)).unwrap();
+        srv.drive_step(now, WorkBudget::new(1, 8, 8, 8));
         assert_eq!(srv.connection_info(sa).unwrap().state, State::Established);
         assert_eq!(read_all(&mut srv, sa), b"a1-before-rst");
 
         // Drive 4 (`receive = 1`): delivers A2 (RST), closing A cleanly.
         now += MS;
-        srv.drive(now, WorkBudget::new(1, 8, 8, 8)).unwrap();
+        srv.drive_step(now, WorkBudget::new(1, 8, 8, 8));
         assert_eq!(srv.connection_info(sa).unwrap().state, State::Closed);
         assert_eq!(srv.connection_info(sa).unwrap().reason, Some(CloseReason::Reset));
     }
@@ -3323,8 +3323,8 @@ fn retained_queue_preserves_per_connection_fifo_under_partial_budget_and_cookie_
         let cb = cli.connect(srv_addr).unwrap();
         for _ in 0..10 {
             now += MS;
-            cli.drive(now, BUDGET).unwrap();
-            srv.drive(now, BUDGET).unwrap();
+            cli.drive_step(now, BUDGET);
+            srv.drive_step(now, BUDGET);
         }
         let sb = srv.accept(listener).unwrap();
         let _ = to_client.drain();
@@ -3337,7 +3337,7 @@ fn retained_queue_preserves_per_connection_fifo_under_partial_budget_and_cookie_
             ntcp::wire::Options { mss: Some(1460), ..Default::default() }, &[],
         ));
         now += MS;
-        srv.drive(now, BUDGET).unwrap();
+        srv.drive_step(now, BUDGET);
         let _ = to_client.drain();
 
         let syn_a = build_eth_ipv4_tcp(
@@ -3346,7 +3346,7 @@ fn retained_queue_preserves_per_connection_fifo_under_partial_budget_and_cookie_
         );
         to_server.push(syn_a.clone());
         now += MS;
-        srv.drive(now, BUDGET).unwrap();
+        srv.drive_step(now, BUDGET);
         let sa1_frame = to_client.pop().expect("overflow cookie SYN-ACK1");
         let sa1_ip = &sa1_frame[14..14 + ip_total_len(&sa1_frame[14..])];
         let sa1 = ntcp::wire::parse(
@@ -3360,7 +3360,7 @@ fn retained_queue_preserves_per_connection_fifo_under_partial_budget_and_cookie_
             MAC_A, MAC_B, filler_src, dst, 10_001, 0, RST, 0, ntcp::wire::Options::default(), &[],
         ));
         now += MS;
-        srv.drive(now, BUDGET).unwrap();
+        srv.drive_step(now, BUDGET);
         let _ = to_client.drain();
 
         // Block TX globally: create stateful SYN_RCVD for A AND queue TX on B so both are output-reserved.
@@ -3368,7 +3368,7 @@ fn retained_queue_preserves_per_connection_fifo_under_partial_budget_and_cookie_
         write_ok(&mut srv, sb, b"hold-b-cookie");
         to_server.push(syn_a);
         now += MS;
-        srv.drive(now, BUDGET).unwrap();
+        srv.drive_step(now, BUDGET);
 
         // Retain [A1 (cookie ACK), B (data), A2 (RST)] in exact arrival order.
         let a1_cookie_ack = build_eth_ipv4_tcp(
@@ -3377,7 +3377,7 @@ fn retained_queue_preserves_per_connection_fifo_under_partial_budget_and_cookie_
         );
         write_ok(&mut cli, cb, b"b-during-supersede");
         now += MS;
-        cli.drive(now, BUDGET).unwrap();
+        cli.drive_step(now, BUDGET);
         let b_data = to_server.pop().expect("B data");
         let a2_rst = build_eth_ipv4_tcp(
             MAC_A, MAC_B, a_src, dst, 500_001, cookie_ack_num, RST | ACK, 0,
@@ -3387,32 +3387,32 @@ fn retained_queue_preserves_per_connection_fifo_under_partial_budget_and_cookie_
         to_server.push(b_data);
         to_server.push(a2_rst);
         now += MS;
-        srv.drive(now, BUDGET).unwrap();
+        srv.drive_step(now, BUDGET);
 
         // Keep ONLY A TX-blocked; flush B's TX (`receive = 0`).
         blocked_dst_port.store(a_src.port(), Ordering::Relaxed);
         block_all.store(false, Ordering::Relaxed);
         now += MS;
-        srv.drive(now, WorkBudget::new(0, 8, 8, 8)).unwrap();
+        srv.drive_step(now, WorkBudget::new(0, 8, 8, 8));
 
         // Drive 1 (`receive = 1, transmit = 0`): A1 blocked -> defers [A1, A2] behind B -> [B, A1, A2].
         now += MS;
-        srv.drive(now, WorkBudget::new(1, 0, 8, 8)).unwrap();
+        srv.drive_step(now, WorkBudget::new(1, 0, 8, 8));
 
         // Unblock A and flush A's TX (`receive = 0`).
         blocked_dst_port.store(0, Ordering::Relaxed);
         now += MS;
-        srv.drive(now, WorkBudget::new(0, 8, 8, 8)).unwrap();
+        srv.drive_step(now, WorkBudget::new(0, 8, 8, 8));
 
         // Drive 2 (`receive = 1`): B advances and receives its data!
         now += MS;
-        srv.drive(now, WorkBudget::new(1, 8, 8, 8)).unwrap();
+        srv.drive_step(now, WorkBudget::new(1, 8, 8, 8));
         assert_eq!(read_all(&mut srv, sb), b"b-during-supersede");
 
         // Drives 3 & 4 (`receive = 1`): A1 supersedes old -> new and remaps A2; A2 resets new cleanly!
         for _ in 0..3 {
             now += MS;
-            srv.drive(now, WorkBudget::new(1, 8, 8, 8)).unwrap();
+            srv.drive_step(now, WorkBudget::new(1, 8, 8, 8));
         }
         assert_eq!(srv.stack_counters().drops[DropReason::NoSocket], 0);
         let sa = srv.accept(listener).expect("superseded child A accepted");
@@ -3455,8 +3455,8 @@ fn stateless_reply_with_no_return_route_drops_cleanly_without_stopping_network()
         let c1 = cli.connect(srv_addr).unwrap();
         for _ in 0..16 {
             now += MS;
-            cli.drive(now, BUDGET).unwrap();
-            srv.drive(now, BUDGET).unwrap();
+            cli.drive_step(now, BUDGET);
+            srv.drive_step(now, BUDGET);
         }
         let s1 = srv.accept(listener).expect("on-link connection must establish");
 
@@ -3467,7 +3467,7 @@ fn stateless_reply_with_no_return_route_drops_cleanly_without_stopping_network()
                 ntcp::wire::Options { mss: Some(1460), ..Default::default() }, &[],
             ));
             now += MS;
-            srv.drive(now, BUDGET).unwrap();
+            srv.drive_step(now, BUDGET);
             let _ = to_client.drain();
         }
 
@@ -3501,30 +3501,30 @@ fn stateless_reply_with_no_return_route_drops_cleanly_without_stopping_network()
         write_ok(&mut cli, c1, b"still-healthy");
         for _ in 0..8 {
             now += MS;
-            cli.drive(now, BUDGET).unwrap();
-            srv.drive(now, BUDGET).unwrap();
+            cli.drive_step(now, BUDGET);
+            srv.drive_step(now, BUDGET);
         }
         assert_eq!(read_all(&mut srv, s1), b"still-healthy");
         write_ok(&mut srv, s1, b"still-alive");
         for _ in 0..8 {
             now += MS;
-            srv.drive(now, BUDGET).unwrap();
-            cli.drive(now, BUDGET).unwrap();
+            srv.drive_step(now, BUDGET);
+            cli.drive_step(now, BUDGET);
         }
         assert_eq!(read_all(&mut cli, c1), b"still-alive");
 
         let c2 = cli.connect(srv_addr).unwrap();
         for _ in 0..12 {
             now += MS;
-            cli.drive(now, BUDGET).unwrap();
-            srv.drive(now, BUDGET).unwrap();
+            cli.drive_step(now, BUDGET);
+            srv.drive_step(now, BUDGET);
         }
         let s2 = srv.accept(listener).expect("subsequent on-link connection must still establish");
         write_ok(&mut cli, c2, b"second-ok");
         for _ in 0..8 {
             now += MS;
-            cli.drive(now, BUDGET).unwrap();
-            srv.drive(now, BUDGET).unwrap();
+            cli.drive_step(now, BUDGET);
+            srv.drive_step(now, BUDGET);
         }
         assert_eq!(read_all(&mut srv, s2), b"second-ok");
     }
@@ -3557,7 +3557,7 @@ fn retained_duplicate_cookie_ack_after_close_in_accept_queue_creates_no_duplicat
             ntcp::wire::Options { mss: Some(1460), ..Default::default() }, &[],
         ));
         now += MS;
-        srv.drive(now, BUDGET).unwrap();
+        srv.drive_step(now, BUDGET);
         let _ = to_client.drain();
 
         let syn1 = build_eth_ipv4_tcp(
@@ -3566,7 +3566,7 @@ fn retained_duplicate_cookie_ack_after_close_in_accept_queue_creates_no_duplicat
         );
         to_server.push(syn1.clone());
         now += MS;
-        srv.drive(now, BUDGET).unwrap();
+        srv.drive_step(now, BUDGET);
         let sa1_frame = to_client.pop().expect("cookie SYN-ACK1");
         let sa1_ip = &sa1_frame[14..14 + ip_total_len(&sa1_frame[14..])];
         let sa1 = ntcp::wire::parse(
@@ -3580,14 +3580,14 @@ fn retained_duplicate_cookie_ack_after_close_in_accept_queue_creates_no_duplicat
             MAC_A, MAC_B, filler_src, dst, 10_001, 0, RST, 0, ntcp::wire::Options::default(), &[],
         ));
         now += MS;
-        srv.drive(now, BUDGET).unwrap();
+        srv.drive_step(now, BUDGET);
         let _ = to_client.drain();
 
         // Block TX -> retried SYN1 creates stateful SYN_RCVD (`old`) with active output reservation.
         srv_ctrl.set_blocked(true);
         to_server.push(syn1);
         now += MS;
-        srv.drive(now, BUDGET).unwrap();
+        srv.drive_step(now, BUDGET);
 
         // Retain [cookie_ACK_1, RST, duplicate cookie_ACK_2].
         let cookie_ack = build_eth_ipv4_tcp(
@@ -3602,14 +3602,14 @@ fn retained_duplicate_cookie_ack_after_close_in_accept_queue_creates_no_duplicat
         to_server.push(rst);
         to_server.push(cookie_ack);
         now += MS;
-        srv.drive(now, BUDGET).unwrap();
+        srv.drive_step(now, BUDGET);
 
         // Unblock TX and replay.
         srv_ctrl.set_blocked(false);
         let replay_budget = WorkBudget::new(replay_rx_budget, 32, 32, 32);
         for _ in 0..6 {
             now += MS;
-            srv.drive(now, replay_budget).unwrap();
+            srv.drive_step(now, replay_budget);
         }
 
         // Only ONE child must be accepted (Closed/Reset), and duplicate cookie ACK dropped as NoSocket!
@@ -3647,7 +3647,7 @@ fn retained_duplicate_cookie_ack_after_close_in_accept_queue_creates_no_duplicat
             ntcp::wire::Options { mss: Some(1460), ..Default::default() }, &[],
         ));
         now += MS;
-        srv.drive(now, BUDGET).unwrap();
+        srv.drive_step(now, BUDGET);
         let sa_frame = to_client.pop().expect("stateless cookie SYN-ACK");
         let sa_ip = &sa_frame[14..14 + ip_total_len(&sa_frame[14..])];
         let sa = ntcp::wire::parse(
@@ -3681,13 +3681,13 @@ fn retained_duplicate_cookie_ack_after_close_in_accept_queue_creates_no_duplicat
         to_server.push(rst);
         to_server.push(dup_cookie_ack);
         now += MS;
-        srv.drive(now, BUDGET).unwrap();
+        srv.drive_step(now, BUDGET);
 
         // Unblock TX and drain replay.
         srv_ctrl.set_blocked(false);
         for _ in 0..4 {
             now += MS;
-            srv.drive(now, BUDGET).unwrap();
+            srv.drive_step(now, BUDGET);
         }
 
         let first = srv.accept(listener).expect("original unaccepted child must remain");
@@ -3763,11 +3763,11 @@ fn pending_cookie_handoff_keeps_unrelated_established_flows_on_lock_free_fast_pa
     let c_est = peer.network.connect_from(SocketAddr::V4(local_ep), Some(est_port)).unwrap();
     for _ in 0..10 {
         now += MS;
-        peer.drive(now);
+        peer.step(now);
         for f in peer.sent() {
             w1_in.push(f);
         }
-        w1.drive(now, BUDGET).unwrap();
+        w1.drive_step(now, BUDGET);
         for f in w1_out.drain() {
             peer.incoming.push(f);
         }
@@ -3783,8 +3783,8 @@ fn pending_cookie_handoff_keeps_unrelated_established_flows_on_lock_free_fast_pa
     );
     w1_in.push(syn_cookie);
     now += MS;
-    w1.drive(now, BUDGET).unwrap();
-    w0.drive(now);
+    w1.drive_step(now, BUDGET);
+    w0.step(now);
     let sa_frame = w0.sent().into_iter().next().expect("w0 stateless cookie SYN-ACK");
     let sa_ip = &sa_frame[14..14 + ip_total_len(&sa_frame[14..])];
     let sa = ntcp::wire::parse(
@@ -3802,7 +3802,7 @@ fn pending_cookie_handoff_keeps_unrelated_established_flows_on_lock_free_fast_pa
     );
     w1_in.push(cookie_ack.clone());
     now += MS;
-    w1.drive(now, BUDGET).unwrap();
+    w1.drive_step(now, BUDGET);
     assert_eq!(flows.redirected(1), 0, "still pending (not yet claimed by w0)");
     assert_eq!(flows.owner(cookie_ep, cookie_src), Some(0));
 
@@ -3810,12 +3810,12 @@ fn pending_cookie_handoff_keeps_unrelated_established_flows_on_lock_free_fast_pa
     //    Because `held == 0`, w1 MUST handle `s_est` on the lock-free borrowed plain-TCP fast path!
     write_ok(&mut w1, s_est, b"ping-est");
     now += MS;
-    w1.drive(now, BUDGET).unwrap();
+    w1.drive_step(now, BUDGET);
     for f in w1_out.drain() {
         peer.incoming.push(f);
     }
     now += MS;
-    peer.drive(now);
+    peer.step(now);
     let est_acks = peer.sent();
     assert!(!est_acks.is_empty());
 
@@ -3825,7 +3825,7 @@ fn pending_cookie_handoff_keeps_unrelated_established_flows_on_lock_free_fast_pa
         w1_in.push(f);
     }
     now += MS;
-    w1.drive(now, BUDGET).unwrap();
+    w1.drive_step(now, BUDGET);
     assert!(
         borrowed_hits.load(Ordering::Relaxed) > borrowed_before,
         "unrelated established flow on RSS owner must stay on lock-free borrowed fast path while cookie handoff is pending"
@@ -3842,7 +3842,7 @@ fn pending_cookie_handoff_keeps_unrelated_established_flows_on_lock_free_fast_pa
     let l1_cookie = w1.listen(LISTEN_PORT, 8).unwrap();
     w1_in.push(cookie_ack);
     now += MS;
-    w1.drive(now, BUDGET).unwrap();
+    w1.drive_step(now, BUDGET);
     assert!(
         matches!(w1.accept(l1_cookie), Err(Error::WouldBlock(BlockReason::Accept))),
         "w1 must not materialize a duplicate connection while pending cookie handoff belongs to w0"
@@ -3850,7 +3850,7 @@ fn pending_cookie_handoff_keeps_unrelated_established_flows_on_lock_free_fast_pa
 
     // Drive w0 -> w0 processes BOTH ACK #1 and duplicate ACK #2, accepts ONCE, and claims redirect ownership!
     now += MS;
-    w0.drive(now);
+    w0.step(now);
     let s_cookie = w0.network.accept(l0).expect("w0 accepts pending cookie connection once");
     assert_eq!(w0.network.connection_info(s_cookie).unwrap().state, State::Established);
     assert!(matches!(w0.network.accept(l0), Err(Error::WouldBlock(BlockReason::Accept))));
@@ -3910,8 +3910,8 @@ fn shared_listener_retarget_reopen_prevents_duplicate_established_accept() {
         ntcp::wire::Options { mss: Some(1460), ..Default::default() }, &[],
     ));
     now += MS;
-    a.drive(now);
-    b.drive(now);
+    a.step(now);
+    b.step(now);
     let sa_frame = b.sent().into_iter().next().expect("B stateless cookie SYN-ACK");
     let sa_ip = &sa_frame[14..14 + ip_total_len(&sa_frame[14..])];
     let sa = ntcp::wire::parse(
@@ -3935,32 +3935,32 @@ fn shared_listener_retarget_reopen_prevents_duplicate_established_accept() {
     a.incoming.push(ack_pkt);
     a.incoming.push(data_pkt);
     now += MS;
-    a.drive(now);
+    a.step(now);
     assert_eq!(flows.owner(dst, client_src), Some(1));
 
     // 3) A starts listening, B closes its listener (without draining its inbox yet!).
     let la = a.network.listen(LISTEN_PORT, 8).unwrap();
     b.network.close_listener(lb).unwrap();
     now += MS;
-    b.network.drive(now, WorkBudget::new(0, 32, 32, 32)).unwrap();
+    b.network.drive_step(now, WorkBudget::new(0, 32, 32, 32));
 
     // 4) B drains budget 1 -> retargets cookie ACK to A (22B data stays queued in B's inbox!).
     now += MS;
-    b.network.drive(now, WorkBudget::new(1, 32, 32, 32)).unwrap();
+    b.network.drive_step(now, WorkBudget::new(1, 32, 32, 32));
     assert_eq!(flows.owner(dst, client_src), Some(0));
 
     // 5) A drains and accepts locally!
     now += MS;
-    a.drive(now);
+    a.step(now);
     let sa_conn = a.network.accept(la).expect("A accepts retargeted cookie connection");
     assert_eq!(a.network.connection_info(sa_conn).unwrap().state, State::Established);
 
     // 6) B RE-OPENS its listener on port 8080, then drains the queued 22B data!
     let lb2 = b.network.listen(LISTEN_PORT, 8).unwrap();
     now += MS;
-    b.drive(now);
+    b.step(now);
     now += MS;
-    a.drive(now);
+    a.step(now);
 
     // B MUST NOT construct a second Established connection; A MUST receive all 22B with 0 RSTs!
     assert!(
@@ -4038,8 +4038,8 @@ fn shared_regular_handoff_respects_redirect_established_while_queued() {
         ntcp::wire::Options { mss: Some(1460), ..Default::default() }, &[],
     ));
     now += MS;
-    a.drive(now);
-    b.drive(now);
+    a.step(now);
+    b.step(now);
     let sa_frame = b.sent().into_iter().next().expect("B stateless cookie SYN-ACK");
     let sa_ip = &sa_frame[14..14 + ip_total_len(&sa_frame[14..])];
     let sa = ntcp::wire::parse(
@@ -4061,16 +4061,16 @@ fn shared_regular_handoff_respects_redirect_established_while_queued() {
     b.incoming.push(pure_ack);
     b.incoming.push(data_pkt);
     now += MS;
-    b.drive(now);
+    b.step(now);
 
     // A (with no listener yet!) drains budget 1 (`pure_ack` only) -> forwards `pure_ack` to B!
     // `data_pkt` remains queued in A's inbox as a REGULAR handoff!
     now += MS;
-    a.network.drive(now, WorkBudget::new(1, 32, 32, 32)).unwrap();
+    a.network.drive_step(now, WorkBudget::new(1, 32, 32, 32));
 
     // B drains `pure_ack` -> accepts Established child AND installs active redirect `Slot[A].map[key] = B`!
     now += MS;
-    b.drive(now);
+    b.step(now);
     let sb = b.network.accept(lb).expect("B accepts cookie connection");
     assert_eq!(b.network.connection_info(sb).unwrap().state, State::Established);
     assert_eq!(flows.redirected(0), 1);
@@ -4078,9 +4078,9 @@ fn shared_regular_handoff_respects_redirect_established_while_queued() {
     // Now A OPENS a cookie listener on port 8080, THEN drains the queued regular handoff `data_pkt`!
     let la = a.network.listen(LISTEN_PORT, 8).unwrap();
     now += MS;
-    a.drive(now);
+    a.step(now);
     now += MS;
-    b.drive(now);
+    b.step(now);
 
     // A MUST NOT create a duplicate Established connection; B MUST receive all 22 bytes cleanly!
     assert!(
@@ -4153,8 +4153,8 @@ fn shared_listener_close_after_rss_owner_local_accept_delivers_trailing_data_wit
         ntcp::wire::Options { mss: Some(1460), ..Default::default() }, &[],
     ));
     now += MS;
-    a.drive(now);
-    b.drive(now);
+    a.step(now);
+    b.step(now);
     let sa_frame = b.sent().into_iter().next().expect("B stateless cookie SYN-ACK");
     let sa_ip = &sa_frame[14..14 + ip_total_len(&sa_frame[14..])];
     let sa = ntcp::wire::parse(
@@ -4176,30 +4176,30 @@ fn shared_listener_close_after_rss_owner_local_accept_delivers_trailing_data_wit
         ntcp::wire::Options::default(), payload,
     ));
     now += MS;
-    a.drive(now);
+    a.step(now);
 
     // 3) A starts listening, B closes listener, B (budget 1) retargets ACK to A.
     let la = a.network.listen(LISTEN_PORT, 8).unwrap();
     b.network.close_listener(lb).unwrap();
     now += MS;
-    b.network.drive(now, WorkBudget::new(0, 32, 32, 32)).unwrap();
+    b.network.drive_step(now, WorkBudget::new(0, 32, 32, 32));
     now += MS;
-    b.network.drive(now, WorkBudget::new(1, 32, 32, 32)).unwrap();
+    b.network.drive_step(now, WorkBudget::new(1, 32, 32, 32));
 
     // 4) A accepts locally, THEN A CLOSES ITS LISTENER while keeping `sa_conn` LIVE!
     now += MS;
-    a.drive(now);
+    a.step(now);
     let sa_conn = a.network.accept(la).expect("A accepts retargeted cookie connection");
     assert_eq!(a.network.connection_info(sa_conn).unwrap().state, State::Established);
     a.network.close_listener(la).unwrap();
     now += MS;
-    a.drive(now);
+    a.step(now);
 
     // 5) B now drains the queued 22B data -> MUST route cleanly to A (0 RSTs!), A reads all 22B!
     now += MS;
-    b.drive(now);
+    b.step(now);
     now += MS;
-    a.drive(now);
+    a.step(now);
 
     let mut rsts = 0usize;
     for frame in b.sent().into_iter().chain(a.sent()) {
@@ -4240,7 +4240,7 @@ fn duplicate_cookie_ack_outside_retained_queue_never_creates_second_accept() {
             ntcp::wire::Options { mss: Some(1460), ..Default::default() }, &[],
         ));
         now += MS;
-        srv.drive(now, BUDGET).unwrap();
+        srv.drive_step(now, BUDGET);
         let sa_frame = to_client.pop().expect("cookie SYN-ACK");
         let sa_ip = &sa_frame[14..14 + ip_total_len(&sa_frame[14..])];
         let sa = ntcp::wire::parse(
@@ -4269,14 +4269,14 @@ fn duplicate_cookie_ack_outside_retained_queue_never_creates_second_accept() {
             ntcp::wire::Options::default(), &[],
         ));
         now += MS;
-        srv.drive(now, BUDGET).unwrap();
+        srv.drive_step(now, BUDGET);
         assert_eq!(srv.stack_counters().retained_input, 1);
 
         // Unblock TX: RST replays and unmaps child, then duplicate cookie ACK arrives from NIC!
         srv_ctrl.set_blocked(false);
         for _ in 0..4 {
             now += MS;
-            srv.drive(now, BUDGET).unwrap();
+            srv.drive_step(now, BUDGET);
         }
 
         let first = srv.accept(listener).expect("original Closed/Reset child must be accepted");
@@ -4310,7 +4310,7 @@ fn duplicate_cookie_ack_outside_retained_queue_never_creates_second_accept() {
             ntcp::wire::Options { mss: Some(1460), ..Default::default() }, &[],
         ));
         now += MS;
-        srv.drive(now, BUDGET).unwrap();
+        srv.drive_step(now, BUDGET);
         let sa_frame = to_client.pop().expect("cookie SYN-ACK");
         let sa_ip = &sa_frame[14..14 + ip_total_len(&sa_frame[14..])];
         let sa = ntcp::wire::parse(
@@ -4327,7 +4327,7 @@ fn duplicate_cookie_ack_outside_retained_queue_never_creates_second_accept() {
         );
         to_server.push(cookie_ack.clone());
         now += MS;
-        srv.drive(now, BUDGET).unwrap();
+        srv.drive_step(now, BUDGET);
 
         // Now deliver [RST, duplicate cookie ACK] directly via normal RX!
         to_server.push(build_eth_ipv4_tcp(
@@ -4336,7 +4336,7 @@ fn duplicate_cookie_ack_outside_retained_queue_never_creates_second_accept() {
         ));
         to_server.push(cookie_ack);
         now += MS;
-        srv.drive(now, BUDGET).unwrap();
+        srv.drive_step(now, BUDGET);
 
         let first = srv.accept(listener).expect("original Closed/Reset child must be accepted");
         assert_eq!(srv.connection_info(first).unwrap().state, State::Closed);
@@ -4377,8 +4377,8 @@ fn retained_reconnect_syn_after_rst_produces_syn_ack_without_nosocket_drop() {
     let cid = cli.connect(srv_addr).unwrap();
     for _ in 0..10 {
         now += MS;
-        cli.drive(now, BUDGET).unwrap();
-        srv.drive(now, BUDGET).unwrap();
+        cli.drive_step(now, BUDGET);
+        srv.drive_step(now, BUDGET);
     }
     let sid = srv.accept(listener).unwrap();
     let client_src = match cli.connection_info(cid).unwrap().local {
@@ -4395,7 +4395,7 @@ fn retained_reconnect_syn_after_rst_produces_syn_ack_without_nosocket_drop() {
     // Get client's exact RST sequence number by aborting `cid`.
     cli.abort(cid).unwrap();
     now += MS;
-    cli.drive(now, BUDGET).unwrap();
+    cli.drive_step(now, BUDGET);
     let rst_pkt = to_server.pop().expect("client RST");
     let rst_ip = &rst_pkt[14..14 + ip_total_len(&rst_pkt[14..])];
     let rst_seg = ntcp::wire::parse(
@@ -4421,7 +4421,7 @@ fn retained_reconnect_syn_after_rst_produces_syn_ack_without_nosocket_drop() {
     to_server.push(rst_pkt);
     to_server.push(reconnect_syn);
     now += MS;
-    srv.drive(now, BUDGET).unwrap();
+    srv.drive_step(now, BUDGET);
     assert_eq!(srv.stack_counters().retained_input, 2);
 
     // Unblock TX and replay: RST closes `sid` AND reconnect SYN immediately produces SYN-ACK!
@@ -4429,7 +4429,7 @@ fn retained_reconnect_syn_after_rst_produces_syn_ack_without_nosocket_drop() {
     srv_ctrl.set_blocked(false);
     for _ in 0..4 {
         now += MS;
-        srv.drive(now, BUDGET).unwrap();
+        srv.drive_step(now, BUDGET);
     }
     assert_eq!(srv.connection_info(sid).unwrap().state, State::Closed);
     assert_eq!(srv.connection_info(sid).unwrap().reason, Some(CloseReason::Reset));
@@ -4484,8 +4484,8 @@ fn retained_queue_single_pass_scales_linearly_with_many_blocked_connections() {
     }
     for _ in 0..20 {
         now += MS;
-        cli.drive(now, big_budget).unwrap();
-        srv.drive(now, big_budget).unwrap();
+        cli.drive_step(now, big_budget);
+        srv.drive_step(now, big_budget);
     }
     let mut srv_by_port = std::collections::HashMap::new();
     while let Ok(sid) = srv.accept(listener) {
@@ -4505,7 +4505,7 @@ fn retained_queue_single_pass_scales_linearly_with_many_blocked_connections() {
     }
     write_ok(&mut srv, ready_sid, b"hold-ready");
     now += MS;
-    srv.drive(now, big_budget).unwrap();
+    srv.drive_step(now, big_budget);
 
     // Retain 2 packets for the first blocked conn (to check FIFO) + 1 packet for each of the
     // other 63 blocked conns + 1 packet for `ready_sid` at the very tail.
@@ -4513,13 +4513,13 @@ fn retained_queue_single_pass_scales_linearly_with_many_blocked_connections() {
         write_ok(&mut cli, c, format!("blk-{idx:02}-1").as_bytes());
     }
     now += MS;
-    cli.drive(now, big_budget).unwrap();
+    cli.drive_step(now, big_budget);
     write_ok(&mut cli, cli_conns[0], b"blk-00-2");
     write_ok(&mut cli, ready_cid, b"ready-tail");
     now += MS;
-    cli.drive(now, big_budget).unwrap();
+    cli.drive_step(now, big_budget);
     now += MS;
-    srv.drive(now, big_budget).unwrap();
+    srv.drive_step(now, big_budget);
     assert_eq!(srv.stack_counters().retained_input, BLOCKED + 2);
 
     // Let ONLY `ready_sid` clear its TX reservation? Instead, notice all 64 blocked connections
@@ -4530,7 +4530,7 @@ fn retained_queue_single_pass_scales_linearly_with_many_blocked_connections() {
     // wait: `PortBlockingEthWire` blocks 1 specific port or all). So verify:
     // 1) All 65 blocked -> single pass with `receive = 256` runs cleanly in O(N) leaving all 66 retained!
     now += MS;
-    srv.drive(now, WorkBudget::new(256, 0, 0, 0)).unwrap();
+    srv.drive_step(now, WorkBudget::new(256, 0, 0, 0));
     assert_eq!(srv.stack_counters().retained_input, BLOCKED + 2);
 
     // 2) Now block ONLY `cli_conns[0]`'s port and unblock all others -> drain TX with `receive = 0`,
@@ -4541,10 +4541,10 @@ fn retained_queue_single_pass_scales_linearly_with_many_blocked_connections() {
     blocked_dst_port.store(port0, Ordering::Relaxed);
     block_all.store(false, Ordering::Relaxed);
     now += MS;
-    srv.drive(now, WorkBudget::new(0, 256, 256, 256)).unwrap();
+    srv.drive_step(now, WorkBudget::new(0, 256, 256, 256));
     for _ in 0..(BLOCKED + 4) {
         now += MS;
-        srv.drive(now, WorkBudget::new(1, 256, 256, 256)).unwrap();
+        srv.drive_step(now, WorkBudget::new(1, 256, 256, 256));
     }
     assert_eq!(read_all(&mut srv, ready_sid), b"ready-tail");
     assert!(read_all(&mut srv, sid0).is_empty(), "blocked conn 0 stays retained");
@@ -4554,7 +4554,7 @@ fn retained_queue_single_pass_scales_linearly_with_many_blocked_connections() {
     blocked_dst_port.store(0, Ordering::Relaxed);
     for _ in 0..4 {
         now += MS;
-        srv.drive(now, big_budget).unwrap();
+        srv.drive_step(now, big_budget);
     }
     assert_eq!(read_all(&mut srv, sid0), b"blk-00-1blk-00-2");
     assert_eq!(srv.stack_counters().retained_input, 0);
@@ -4617,13 +4617,13 @@ fn normal_syn_following_pending_cookie_handoff_claims_redirect() {
         ntcp::wire::Options { mss: Some(1460), ..Default::default() }, &[],
     ));
     now += MS;
-    a.drive(now);
+    a.step(now);
     assert_eq!(flows.owner(dst, client_src), Some(1));
 
     // 3) B drains the bogus ACK (drops/RSTs) and then drains the normal SYN -> opens stateful SYN_RCVD!
     //    B MUST claim the redirect in `flows` instead of leaving an unowned half-open slot!
     now += MS;
-    b.drive(now);
+    b.step(now);
     assert_eq!(
         flows.redirected(0),
         1,
@@ -4664,9 +4664,9 @@ fn normal_syn_following_pending_cookie_handoff_claims_redirect() {
         b"syn-after-pending-ok",
     ));
     now += MS;
-    a.drive(now);
+    a.step(now);
     now += MS;
-    b.drive(now);
+    b.step(now);
     let sb = b.network.accept(lb).expect("B completes handshake via claimed redirect");
     assert_eq!(b.network.connection_info(sb).unwrap().state, State::Established);
     assert_eq!(read_all(&mut b.network, sb), b"syn-after-pending-ok");
@@ -4700,8 +4700,8 @@ fn retained_queue_small_budget_rotates_single_packet_owners_and_preserves_multi_
     }
     for _ in 0..20 {
         now += MS;
-        cli.drive(now, big_budget).unwrap();
-        srv.drive(now, big_budget).unwrap();
+        cli.drive_step(now, big_budget);
+        srv.drive_step(now, big_budget);
     }
     let mut srv_by_port = std::collections::HashMap::new();
     while let Ok(sid) = srv.accept(listener) {
@@ -4721,7 +4721,7 @@ fn retained_queue_small_budget_rotates_single_packet_owners_and_preserves_multi_
     }
     write_ok(&mut srv, ready_sid, b"hold-ready");
     now += MS;
-    srv.drive(now, big_budget).unwrap();
+    srv.drive_step(now, big_budget);
 
     // Enqueue 1 packet each for all 64 blocked conns, then a 2nd packet for conn 0 (multi-packet owner)
     // and 1 packet for `ready_sid` at the tail.
@@ -4729,13 +4729,13 @@ fn retained_queue_small_budget_rotates_single_packet_owners_and_preserves_multi_
         write_ok(&mut cli, c, format!("s1-{idx:02}").as_bytes());
     }
     now += MS;
-    cli.drive(now, big_budget).unwrap();
+    cli.drive_step(now, big_budget);
     write_ok(&mut cli, cli_conns[0], b"-s2-00");
     write_ok(&mut cli, ready_cid, b"tail-ready");
     now += MS;
-    cli.drive(now, big_budget).unwrap();
+    cli.drive_step(now, big_budget);
     now += MS;
-    srv.drive(now, big_budget).unwrap();
+    srv.drive_step(now, big_budget);
     assert_eq!(srv.stack_counters().retained_input, BLOCKED + 2);
 
     // 1) Full rotation with `WorkBudget.receive = 1` while all 65 connections remain blocked:
@@ -4743,7 +4743,7 @@ fn retained_queue_small_budget_rotates_single_packet_owners_and_preserves_multi_
     //    preserves its internal FIFO order.
     for _ in 0..(BLOCKED + 2) {
         now += MS;
-        srv.drive(now, WorkBudget::new(1, 0, 0, 0)).unwrap();
+        srv.drive_step(now, WorkBudget::new(1, 0, 0, 0));
         assert_eq!(srv.stack_counters().retained_input, BLOCKED + 2);
     }
 
@@ -4754,10 +4754,10 @@ fn retained_queue_small_budget_rotates_single_packet_owners_and_preserves_multi_
     blocked_dst_port.store(port0, Ordering::Relaxed);
     block_all.store(false, Ordering::Relaxed);
     now += MS;
-    srv.drive(now, WorkBudget::new(0, 256, 256, 256)).unwrap();
+    srv.drive_step(now, WorkBudget::new(0, 256, 256, 256));
     for _ in 0..(BLOCKED + 4) {
         now += MS;
-        srv.drive(now, WorkBudget::new(1, 256, 256, 256)).unwrap();
+        srv.drive_step(now, WorkBudget::new(1, 256, 256, 256));
     }
     assert_eq!(read_all(&mut srv, ready_sid), b"tail-ready");
     for (idx, &c) in cli_conns.iter().enumerate().skip(1) {
@@ -4771,7 +4771,7 @@ fn retained_queue_small_budget_rotates_single_packet_owners_and_preserves_multi_
     blocked_dst_port.store(0, Ordering::Relaxed);
     for _ in 0..6 {
         now += MS;
-        srv.drive(now, WorkBudget::new(1, 256, 256, 256)).unwrap();
+        srv.drive_step(now, WorkBudget::new(1, 256, 256, 256));
     }
     assert_eq!(read_all(&mut srv, sid0), b"s1-00-s2-00");
     assert_eq!(srv.stack_counters().retained_input, 0);
@@ -4833,7 +4833,7 @@ fn overflow_syn_free_redirect_while_held_ack_queued_exact_single_accept() {
             ntcp::wire::Options { mss: Some(1460), ..Default::default() }, &[],
         ));
         now += MS;
-        b.drive(now);
+        b.step(now);
         let sa = b.sent().into_iter().next().expect("filler SYN-ACK");
         if i == 0 {
             let ip = &sa[14..14 + ip_total_len(&sa[14..])];
@@ -4854,9 +4854,9 @@ fn overflow_syn_free_redirect_while_held_ack_queued_exact_single_accept() {
         ntcp::wire::Options { mss: Some(1460), ..Default::default() }, &[],
     ));
     now += MS;
-    a.drive(now);
+    a.step(now);
     now += MS;
-    b.drive(now);
+    b.step(now);
     let cookie_sa_frame = b.sent().into_iter().next().expect("stateless cookie SYN-ACK");
     let cookie_sa_ip = &cookie_sa_frame[14..14 + ip_total_len(&cookie_sa_frame[14..])];
     let cookie_sa = ntcp::wire::parse(
@@ -4873,7 +4873,7 @@ fn overflow_syn_free_redirect_while_held_ack_queued_exact_single_accept() {
         ntcp::wire::Options::default(), &[],
     ));
     now += MS;
-    b.drive(now);
+    b.step(now);
     let _ = b.sent();
 
     // 4) In ONE batch on A (while B's `LISTENER_STATELESS_SYN` is still false):
@@ -4894,7 +4894,7 @@ fn overflow_syn_free_redirect_while_held_ack_queued_exact_single_accept() {
         ntcp::wire::Options::default(), &[],
     ));
     now += MS;
-    a.drive(now);
+    a.step(now);
     assert_eq!(flows.redirected(0), 1);
     assert_eq!(flows.owner(dst, client_src), Some(1));
 
@@ -4904,7 +4904,7 @@ fn overflow_syn_free_redirect_while_held_ack_queued_exact_single_accept() {
     //      SYN-ACK AND releases `map[client] = B`!
     //    - slot 2 (client original cookie ACK, `held: true`) REMAINS queued in B's inbox!
     now += MS;
-    b.network.drive(now, WorkBudget::new(4, 32, 32, 32)).unwrap();
+    b.network.drive_step(now, WorkBudget::new(4, 32, 32, 32));
     let _ = b.sent();
     assert_eq!(flows.redirected(0), 0, "Overflow stateless SYN on B released redirect");
     assert_eq!(flows.owner(dst, client_src), Some(0));
@@ -4918,7 +4918,7 @@ fn overflow_syn_free_redirect_while_held_ack_queued_exact_single_accept() {
         ntcp::wire::Options::default(), b"start",
     ));
     now += MS;
-    a.drive(now);
+    a.step(now);
     let sa_conn = a.network.accept(la).expect("A accepts Established connection on `start`");
     assert_eq!(a.network.connection_info(sa_conn).unwrap().state, State::Established);
     assert_eq!(read_all(&mut a.network, sa_conn), b"start");
@@ -4927,9 +4927,9 @@ fn overflow_syn_free_redirect_while_held_ack_queued_exact_single_accept() {
     //    B MUST re-verify authoritative ownership (forwarding back to A) and MUST NOT
     //    materialize a second Established connection or steal `map[client] = B`!
     now += MS;
-    b.drive(now);
+    b.step(now);
     now += MS;
-    a.drive(now);
+    a.step(now);
     assert!(
         matches!(b.network.accept(lb), Err(Error::WouldBlock(BlockReason::Accept))),
         "B must NOT accept a duplicate Established connection from stale held ACK"
@@ -4947,7 +4947,7 @@ fn overflow_syn_free_redirect_while_held_ack_queued_exact_single_accept() {
         ntcp::wire::Options::default(), b"-more",
     ));
     now += MS;
-    a.drive(now);
+    a.step(now);
     assert_eq!(read_all(&mut a.network, sa_conn), b"-more");
     for frame in a.sent().into_iter().chain(b.sent()) {
         let ip = &frame[14..14 + ip_total_len(&frame[14..])];
@@ -5018,9 +5018,9 @@ fn listener_migration_direct_rx_at_budget_two_delivers_both_clients_without_rst(
             ntcp::wire::Options { mss: Some(1460), ..Default::default() }, &[],
         ));
         now += MS;
-        a.drive(now);
+        a.step(now);
         now += MS;
-        b.drive(now);
+        b.step(now);
         let sa = b.sent().into_iter().next().expect("stateless cookie SYN-ACK");
         let ip = &sa[14..14 + ip_total_len(&sa[14..])];
         let seg = ntcp::wire::parse(
@@ -5043,13 +5043,13 @@ fn listener_migration_direct_rx_at_budget_two_delivers_both_clients_without_rst(
         ntcp::wire::Options::default(), b"c2-init|",
     ));
     now += MS;
-    a.drive(now);
+    a.step(now);
 
     // 3) Listener migration: A starts listening, B closes its listener.
     let la = a.network.listen(LISTEN_PORT, 8).unwrap();
     b.network.close_listener(lb).unwrap();
     now += MS;
-    b.network.drive(now, WorkBudget::new(0, 32, 32, 32)).unwrap();
+    b.network.drive_step(now, WorkBudget::new(0, 32, 32, 32));
 
     // 4) Client 2's follow-up data (`seq = c2_isn + 1 + 8`) hits B's DIRECT RX while B drives
     //    with `WorkBudget.receive = 2` (drains only C1 from inbox via `div_ceil(2) == 1`, then
@@ -5067,13 +5067,13 @@ fn listener_migration_direct_rx_at_budget_two_delivers_both_clients_without_rst(
         b"c2-direct-rx-data",
     ));
     now += MS;
-    b.network.drive(now, WorkBudget::new(2, 32, 32, 32)).unwrap();
+    b.network.drive_step(now, WorkBudget::new(2, 32, 32, 32));
 
     // 5) Finish draining B and A -> BOTH connections must accept and deliver cleanly on A!
     for _ in 0..4 {
         now += MS;
-        b.drive(now);
-        a.drive(now);
+        b.step(now);
+        a.step(now);
     }
 
     let mut rsts = 0usize;
@@ -5134,8 +5134,8 @@ fn retained_queue_64_multi_packet_blocked_owners_budget_one_o1_fifo() {
     }
     for _ in 0..20 {
         now += MS;
-        cli.drive(now, big_budget).unwrap();
-        srv.drive(now, big_budget).unwrap();
+        cli.drive_step(now, big_budget);
+        srv.drive_step(now, big_budget);
     }
     let mut srv_by_port = std::collections::HashMap::new();
     while let Ok(sid) = srv.accept(listener) {
@@ -5155,28 +5155,28 @@ fn retained_queue_64_multi_packet_blocked_owners_budget_one_o1_fifo() {
     }
     write_ok(&mut srv, ready_sid, b"hold-ready");
     now += MS;
-    srv.drive(now, big_budget).unwrap();
+    srv.drive_step(now, big_budget);
 
     // Enqueue 2 distinct packets for EVERY ONE of the 64 blocked connections, plus 1 for ready_sid.
     for (idx, &c) in cli_conns.iter().enumerate() {
         write_ok(&mut cli, c, format!("a{idx:02}|").as_bytes());
     }
     now += MS;
-    cli.drive(now, big_budget).unwrap();
+    cli.drive_step(now, big_budget);
     for (idx, &c) in cli_conns.iter().enumerate() {
         write_ok(&mut cli, c, format!("b{idx:02}").as_bytes());
     }
     write_ok(&mut cli, ready_cid, b"ready-ok");
     now += MS;
-    cli.drive(now, big_budget).unwrap();
+    cli.drive_step(now, big_budget);
     now += MS;
-    srv.drive(now, big_budget).unwrap();
+    srv.drive_step(now, big_budget);
     assert_eq!(srv.stack_counters().retained_input, BLOCKED * 2 + 1);
 
     // Rotate ALL 65 owners twice at budget = 1 (each rotation is O(1), zero packet rescanning).
     for _ in 0..((BLOCKED + 1) * 2) {
         now += MS;
-        srv.drive(now, WorkBudget::new(1, 0, 0, 0)).unwrap();
+        srv.drive_step(now, WorkBudget::new(1, 0, 0, 0));
         assert_eq!(srv.stack_counters().retained_input, BLOCKED * 2 + 1);
     }
 
@@ -5186,10 +5186,10 @@ fn retained_queue_64_multi_packet_blocked_owners_budget_one_o1_fifo() {
     blocked_dst_port.store(port0, Ordering::Relaxed);
     block_all.store(false, Ordering::Relaxed);
     now += MS;
-    srv.drive(now, WorkBudget::new(0, 256, 256, 256)).unwrap();
+    srv.drive_step(now, WorkBudget::new(0, 256, 256, 256));
     for _ in 0..(BLOCKED * 2 + 16) {
         now += MS;
-        srv.drive(now, WorkBudget::new(1, 256, 256, 256)).unwrap();
+        srv.drive_step(now, WorkBudget::new(1, 256, 256, 256));
     }
     assert_eq!(read_all(&mut srv, ready_sid), b"ready-ok");
     for (idx, &c) in cli_conns.iter().enumerate().skip(1) {
@@ -5207,7 +5207,7 @@ fn retained_queue_64_multi_packet_blocked_owners_budget_one_o1_fifo() {
     blocked_dst_port.store(0, Ordering::Relaxed);
     for _ in 0..4 {
         now += MS;
-        srv.drive(now, WorkBudget::new(1, 256, 256, 256)).unwrap();
+        srv.drive_step(now, WorkBudget::new(1, 256, 256, 256));
     }
     assert_eq!(read_all(&mut srv, sid0), b"a00|b00");
     assert_eq!(srv.stack_counters().retained_input, 0);
@@ -5241,20 +5241,20 @@ fn native_listener_close_drops_blocked_stateless_cookie_synack_and_allows_rebind
         ntcp::wire::Options { mss: Some(1460), ..Default::default() }, &[],
     ));
     let mut now = MS;
-    srv.drive(now, BUDGET).unwrap();
+    srv.drive_step(now, BUDGET);
     assert!(to_client.pop().is_none(), "backend is blocked");
 
     // Close listener l1 while stateless SYN-ACK is blocked -> drive -> immediately rebind l2!
     srv.close_listener(l1).unwrap();
     now += MS;
-    srv.drive(now, BUDGET).unwrap();
+    srv.drive_step(now, BUDGET);
     let l2 = srv.listen(LISTEN_PORT, 8).expect("re-listening on same port must succeed immediately");
 
     // Unblock TX and drive: stale pre-close SYN-ACK for port 45_101 MUST NOT hit the wire!
     block_all.store(false, Ordering::Relaxed);
     for _ in 0..4 {
         now += MS;
-        srv.drive(now, BUDGET).unwrap();
+        srv.drive_step(now, BUDGET);
     }
     assert!(
         to_client.pop().is_none(),
@@ -5268,7 +5268,7 @@ fn native_listener_close_drops_blocked_stateless_cookie_synack_and_allows_rebind
         ntcp::wire::Options { mss: Some(1460), ..Default::default() }, &[],
     ));
     now += MS;
-    srv.drive(now, BUDGET).unwrap();
+    srv.drive_step(now, BUDGET);
     let frame = to_client.pop().expect("fresh SYN-ACK from replacement listener l2");
     let ip = &frame[14..14 + ip_total_len(&frame[14..])];
     let seg = ntcp::wire::parse(
@@ -5342,9 +5342,9 @@ fn full_inbox_cap2_requeue_self_delivers_without_cpu_backlog_drop() {
         peer_mac, port_mac, csrc, dst, isn, 0, SYN, 65535,
         ntcp::wire::Options { mss: Some(1460), ..Default::default() }, &[],
     ));
-    a.drive(now);
+    a.step(now);
     now += MS;
-    b.drive(now);
+    b.step(now);
     let sa_frame = b.sent().into_iter().next().expect("cookie SYN-ACK from B");
     let sa_ip = &sa_frame[14..14 + ip_total_len(&sa_frame[14..])];
     let sa = ntcp::wire::parse(
@@ -5364,26 +5364,26 @@ fn full_inbox_cap2_requeue_self_delivers_without_cpu_backlog_drop() {
         ntcp::wire::Options::default(), b"requeued-data",
     ));
     now += MS;
-    a.drive(now);
+    a.step(now);
 
     // B -> A migration: A opens, B closes; B drains ONLY 1 item (CookieAck -> retargets to A).
     let la = a.network.listen(LISTEN_PORT, 8).unwrap();
     b.network.close_listener(lb1).unwrap();
     now += MS;
-    b.network.drive(now, WorkBudget::new(1, 32, 32, 32)).unwrap();
+    b.network.drive_step(now, WorkBudget::new(1, 32, 32, 32));
 
     // A -> B migration: B reopens, A closes; A drains CookieAck -> retargets BACK to B!
     // B's CAP=2 inbox is now FULL: `[Data(hops=0), CookieAck(hops=2)]`!
     let lb2 = b.network.listen(LISTEN_PORT, 8).unwrap();
     a.network.close_listener(la).unwrap();
     now += MS;
-    a.drive(now);
+    a.step(now);
 
     // Drain B -> Data(hops=0) triggers RequeueSelf on full CAP=2 inbox -> MUST NOT drop!
     for _ in 0..4 {
         now += MS;
-        b.drive(now);
-        a.drive(now);
+        b.step(now);
+        a.step(now);
     }
 
     assert_eq!(
@@ -5452,9 +5452,9 @@ fn tx_blocked_closing_listener_does_not_ping_pong_syn() {
         peer_mac, port_mac, c1_src, dst, 10_000, 0, SYN, 65535,
         ntcp::wire::Options { mss: Some(1460), ..Default::default() }, &[],
     ));
-    a.drive(now, BUDGET).unwrap();
+    a.drive_step(now, BUDGET);
     now += MS;
-    b.drive(now, BUDGET).unwrap();
+    b.drive_step(now, BUDGET);
     let sa1_frame = to_peer_b.pop().expect("cookie SYN-ACK 1");
     let sa1_ip = &sa1_frame[14..14 + ip_total_len(&sa1_frame[14..])];
     let sa1 = ntcp::wire::parse(
@@ -5470,15 +5470,15 @@ fn tx_blocked_closing_listener_does_not_ping_pong_syn() {
         ntcp::wire::Options::default(), b"trigger-tx-ack",
     ));
     now += MS;
-    a.drive(now, BUDGET).unwrap();
+    a.drive_step(now, BUDGET);
     now += MS;
-    b.drive(now, BUDGET).unwrap();
+    b.drive_step(now, BUDGET);
     assert!(to_peer_b.pop().is_none(), "child c1's ACK must be blocked in B's TX reservation");
 
     // Now B starts closing `lb` while child c1 holds a TX reservation!
     b.close_listener(lb).unwrap();
     now += MS;
-    b.drive(now, BUDGET).unwrap();
+    b.drive_step(now, BUDGET);
 
     // Fresh SYN c2 arrives at RSS-owner A while B's listener is TX-blocked closing!
     let handed_a_before = a.stack_counters().handed_off;
@@ -5489,8 +5489,8 @@ fn tx_blocked_closing_listener_does_not_ping_pong_syn() {
     ));
     for _ in 0..32 {
         now += MS;
-        a.drive(now, BUDGET).unwrap();
-        b.drive(now, BUDGET).unwrap();
+        a.drive_step(now, BUDGET);
+        b.drive_step(now, BUDGET);
     }
     let total_handoffs = (a.stack_counters().handed_off - handed_a_before)
         + (b.stack_counters().handed_off - handed_b_before);

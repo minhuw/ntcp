@@ -16,6 +16,10 @@ use std::{
     },
 };
 
+// The tests step their networks themselves: what a report leaves to do is for the next step.
+#[track_caller]
+fn drive_step<P: PacketIo>(net: &mut Network<P>, now: u64, budget: WorkBudget) { let _report = net.drive(now, budget).unwrap(); }
+
 unsafe extern "C" {
     fn ntcp_test_tso_gate();
     fn ntcp_test_check_tso(l3: u32, l4: u32, mss: u32, length: u32);
@@ -1278,7 +1282,7 @@ impl NetPair {
     fn drain_residual(&mut self, base_now: u64, budget: WorkBudget, use_tx_dequeue: bool) {
         let mut frame = vec![0; MAX_PACKET_LEN];
         for step in 0..4 {
-            self.a.drive(base_now + step, budget).unwrap();
+            drive_step(&mut self.a, base_now + step, budget);
             if use_tx_dequeue {
                 while unsafe { TestTx::dequeue() }.is_some() {}
             } else {
@@ -1320,7 +1324,7 @@ unsafe fn segmented_network(mut io: Dpdk) {
             writes += 1;
         }
         let pressure = net.a.stack_counters().backend_backpressure;
-        net.a.drive(now, budget).unwrap();
+        drive_step(&mut net.a, now, budget);
         blocked += usize::from(net.a.stack_counters().backend_backpressure > pressure);
         if holding && blocked != 0 {
             unsafe { ntcp_test_release() };
@@ -1336,7 +1340,7 @@ unsafe fn segmented_network(mut io: Dpdk) {
             unsafe { ntcp_test_hold(16) };
             holding = true;
         }
-        net.b.drive(now, budget).unwrap();
+        drive_step(&mut net.b, now, budget);
         net.pump_b_to_a(false);
         server = server.or_else(|| net.b.accept(net.listener).ok());
         if let Some(s) = server {
@@ -1379,9 +1383,9 @@ unsafe fn checksummed_network(mut io: Dpdk, offload: bool) {
         if sent < data.len() && let Ok(r) = net.a.try_write(net.client, &data[sent..], WriteOptions::default()) {
             sent += r.accepted;
         }
-        net.a.drive(now, budget).unwrap();
+        drive_step(&mut net.a, now, budget);
         net.take_ring_to_b(&mut frame, |_, mss| { assert_eq!(mss, 0); frames += 1; });
-        net.b.drive(now, budget).unwrap();
+        drive_step(&mut net.b, now, budget);
         net.pump_b_to_a(true);
         server = server.or_else(|| net.b.accept(net.listener).ok());
         if let Some(s) = server {
@@ -1416,9 +1420,9 @@ unsafe fn burst_network(io: Dpdk) {
     let (mut now, mut server) = (0u64, None);
     for _ in 0..20 {
         now += 50_000_000;
-        net.a.drive(now, budget).unwrap();
+        drive_step(&mut net.a, now, budget);
         take_seqs(true);
-        net.b.drive(now, budget).unwrap();
+        drive_step(&mut net.b, now, budget);
         net.pump_b_to_a(true);
         server = server.or_else(|| net.b.accept(net.listener).ok());
     }
@@ -1436,9 +1440,9 @@ unsafe fn burst_network(io: Dpdk) {
     for _ in 0..4 {
         now += 50_000_000;
         take_seqs(true);
-        net.b.drive(now, budget).unwrap();
+        drive_step(&mut net.b, now, budget);
         net.pump_b_to_a(true);
-        net.a.drive(now, budget).unwrap();
+        drive_step(&mut net.a, now, budget);
     }
     take_seqs(true);
 
@@ -1472,9 +1476,9 @@ unsafe fn pool_exhausted_network(io: Dpdk) {
     let budget = WorkBudget::new(64, 64, 64, 64);
     let mut frame = vec![0; MAX_PACKET_LEN];
     let exchange = |net: &mut NetPair, frame: &mut [u8], now: u64| {
-        net.a.drive(now, budget).unwrap();
+        drive_step(&mut net.a, now, budget);
         net.take_ring_to_b(frame, |_, _| {});
-        net.b.drive(now, budget).unwrap();
+        drive_step(&mut net.b, now, budget);
         net.pump_b_to_a(true);
     };
     let mut server = None;
@@ -1490,7 +1494,7 @@ unsafe fn pool_exhausted_network(io: Dpdk) {
     let data: Vec<u8> = (0..3000).map(|i| (i * 11 % 251) as u8).collect();
     assert_eq!(net.a.try_write(net.client, &data, WriteOptions::default()).unwrap().accepted, data.len());
     unsafe { ntcp_test_hold(0) };
-    for _ in 0..3 { net.a.drive(300_000, budget).unwrap(); }
+    for _ in 0..3 { drive_step(&mut net.a, 300_000, budget); }
     assert_eq!(unsafe { ntcp_test_tx_count() }, 0);
     let held = net.a.counters().unwrap();
     assert!(held.tx_nombuf >= 3);
@@ -1888,7 +1892,7 @@ unsafe fn dpdk_chunk_source_network(mut io: Dpdk) {
                 phase += 1;
             }
         }
-        net.a.drive(now, budget).unwrap();
+        drive_step(&mut net.a, now, budget);
         while let Some(tx) = unsafe { TestTx::dequeue() } {
             let wire = tx.read();
             let has_ext = tx.has_ext();
@@ -1913,7 +1917,7 @@ unsafe fn dpdk_chunk_source_network(mut io: Dpdk) {
                 net.incoming.borrow_mut().push_back(wire);
             }
         }
-        net.b.drive(now, budget).unwrap();
+        drive_step(&mut net.b, now, budget);
         net.pump_b_to_a(false);
         server = server.or_else(|| net.b.accept(net.listener).ok());
         if let Some(s) = server {
@@ -1988,7 +1992,7 @@ unsafe fn later_burst_network(mut io: Dpdk, hold: bool) -> usize {
     let budget = WorkBudget::new(64, 64, 64, 0);
     let mut held: Vec<(*mut c_void, bool)> = Vec::new();
     let exchange = |net: &mut NetPair, now: u64, mut keep: Option<&mut Vec<(*mut c_void, bool)>>| {
-        net.a.drive(now, budget).unwrap();
+        drive_step(&mut net.a, now, budget);
         while let Some(tx) = unsafe { TestTx::dequeue() } {
             net.incoming.borrow_mut().push_back(tx.read());
             if let Some(h) = keep.as_mut() {
@@ -1996,7 +2000,7 @@ unsafe fn later_burst_network(mut io: Dpdk, hold: bool) -> usize {
                 h.push((tx.into_raw(), ext));
             }
         }
-        net.b.drive(now, budget).unwrap();
+        drive_step(&mut net.b, now, budget);
         net.pump_b_to_a(false);
     };
     let mut server = None;

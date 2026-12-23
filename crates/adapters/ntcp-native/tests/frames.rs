@@ -141,13 +141,13 @@ fn drained_polls_release_frames_held_behind_a_hole() {
     for _ in 0..2 {
         let c = client.connect(SocketAddr::from(([10, 93, 0, 2], PORT))).unwrap();
         let s = loop {
-            now += MS; client.drive(now, BUDGET64).unwrap(); server.drive(now, BUDGET64).unwrap();
+            now += MS; client.drive_step(now, BUDGET64); server.drive_step(now, BUDGET64);
             if let Ok(s) = server.accept(listener) { break s; }
             assert!(now < SECOND, "handshake did not complete");
         };
         ids.push((c, s));
     }
-    now += MS; client.drive(now, BUDGET64).unwrap(); server.drive(now, BUDGET64).unwrap();
+    now += MS; client.drive_step(now, BUDGET64); server.drive_step(now, BUDGET64);
     let [(ca, sa), (cb, sb)] = ids[..] else { unreachable!() };
     for c in [ca, cb] { client.set_nodelay(c, true).unwrap(); }
     assert_eq!(server.fast_path_stats().active_flows, 2);
@@ -157,25 +157,25 @@ fn drained_polls_release_frames_held_behind_a_hole() {
     // A's first segment is lost; the rest of its flight comes in out of order.
     let (req_a, req_b) = (pattern(OOO * 1448 + 1448), pattern(256 << 10));
     assert_eq!(write_all(&mut client, ca, &req_a), req_a.len());
-    now += MS; client.drive(now, BUDGET64).unwrap();
+    now += MS; client.drive_step(now, BUDGET64);
     let flight = to_server.drain();
     let hole = flight.iter().filter(|f| data(f)).map(|f| seq(f)).min().unwrap();
     to_server.extend(flight.into_iter().filter(|f| seq(f) != hole));
-    server.drive(now, BUDGET64).unwrap();
+    server.drive_step(now, BUDGET64);
     let held_a = server.stack_counters().rx_frames_held;
     assert!(held_a == OOO && held_a <= threshold, "{held_a}");
 
     // B's initial window arrives in order and its reader waits for the rest: taken a packet a poll,
     // so that no poll finds the device empty, every frame is kept past its burst and the pool runs dry.
     let mut written_b = write_all(&mut client, cb, &req_b);
-    client.drive(now, BUDGET64).unwrap();
+    client.drive_step(now, BUDGET64);
     to_server.drain().into_iter().filter(|f| seq(f) != hole).for_each(|f| to_server.push(f));
-    while !to_server.is_empty() { now += MS; server.drive(now, WorkBudget::new(1, 64, 64, 64)).unwrap(); }
+    while !to_server.is_empty() { now += MS; server.drive_step(now, WorkBudget::new(1, 64, 64, 64)); }
     let over = server.stack_counters().rx_frames_held;
     assert!(over > threshold, "B's window took {over} frames, not past {threshold}");
 
     // Nothing arrives for many polls.
-    for _ in 0..64 { now += MS; server.drive(now, BUDGET64).unwrap(); }
+    for _ in 0..64 { now += MS; server.drive_step(now, BUDGET64); }
     let idle = server.stack_counters().rx_frames_held;
     assert!(idle <= threshold, "{idle} frames still held after the device stayed empty");
 
@@ -184,7 +184,7 @@ fn drained_polls_release_frames_held_behind_a_hole() {
     for _ in 0..20_000 {
         if written_b == req_b.len() && [ca, cb].iter().all(|&c| client.transport_info(c).unwrap().unacked == 0) { break; }
         if written_b < req_b.len() { written_b += write_all(&mut client, cb, &req_b[written_b..]); }
-        now += 10 * MS; client.drive(now, BUDGET64).unwrap(); server.drive(now, BUDGET64).unwrap();
+        now += 10 * MS; client.drive_step(now, BUDGET64); server.drive_step(now, BUDGET64);
     }
     assert_eq!(client.transport_info(ca).unwrap().unacked, 0, "no progress past A's hole");
     assert_eq!((written_b, client.transport_info(cb).unwrap().unacked), (req_b.len(), 0));
@@ -198,7 +198,7 @@ fn drained_polls_release_frames_held_behind_a_hole() {
 fn dropping_a_network_gives_back_the_frames_it_holds() {
     let mut pair = pool_pair(Some((64, 48)));
     let (client, _) = pair.connect();
-    write_ok(&mut pair.client, client, &pattern(6000)); pair.client.drive(pair.now, pair.budget).unwrap();
+    write_ok(&mut pair.client, client, &pattern(6000)); pair.client.drive_step(pair.now, pair.budget);
     let _lost = pair.to_server.remove(1).unwrap();
     pair.step();
     assert!(pair.server.stack_counters().rx_frames_held >= 2);
@@ -214,10 +214,10 @@ fn dropping_a_network_gives_back_the_frames_it_holds() {
     let server_wire = BurstWire::new(to_server, to_client, 1500).with_frame_pool(64, 48);
     let mut server = Network::new(cfg([10, 93, 1, 2], MAC_B, MAC_A), server_wire, [96; 32], 0).unwrap();
     let (listener, c, mut now) = (server.listen(PORT, 1).unwrap(), client.connect(SocketAddr::from(([10, 93, 1, 2], PORT))).unwrap(), 0);
-    while server.accept(listener).is_err() { now += MS; client.drive(now, BUDGET64).unwrap(); server.drive(now, BUDGET64).unwrap(); }
-    now += MS; client.drive(now, BUDGET64).unwrap(); server.drive(now, BUDGET64).unwrap();
+    while server.accept(listener).is_err() { now += MS; client.drive_step(now, BUDGET64); server.drive_step(now, BUDGET64); }
+    now += MS; client.drive_step(now, BUDGET64); server.drive_step(now, BUDGET64);
     write_ok(&mut client, c, &pattern(6000));
-    for _ in 0..4 { now += MS; client.drive(now, BUDGET64).unwrap(); server.drive(now, BUDGET64).unwrap(); }
+    for _ in 0..4 { now += MS; client.drive_step(now, BUDGET64); server.drive_step(now, BUDGET64); }
     assert!(server.fast_path_stats().active_flows == 1 && server.stack_counters().rx_frames_held >= 2);
     drop(server);
 }
@@ -230,19 +230,19 @@ impl TsoPair {
         let mut pair = Pair::build(false, false, |_| {}, |_| {}, |w| w.with_max_packet_len(65535), |w| w.with_tso(Some(tso_mlx5())).with_record_tso());
         pair.budget = BUDGET64;
         let (peer, id) = (pair.client.connect(pair.server_addr).unwrap(), pair.accept());
-        pair.client.drive(pair.now, BUDGET64).unwrap();
+        pair.client.drive_step(pair.now, BUDGET64);
         pair.server.set_nodelay(id, true).unwrap();
         { let mut s = pair.server_ctrl.lock(); s.tso_sent.clear(); s.data_segments.clear(); }
         Self { pair, id, peer }
     }
-    fn flush(&mut self) -> Vec<SentKind> { self.pair.now += 10; self.pair.server.drive(self.pair.now, FLUSH).unwrap(); std::mem::take(&mut self.pair.server_ctrl.lock().tso_sent) }
+    fn flush(&mut self) -> Vec<SentKind> { self.pair.now += 10; self.pair.server.drive_step(self.pair.now, FLUSH); std::mem::take(&mut self.pair.server_ctrl.lock().tso_sent) }
     fn push(&mut self) -> Vec<SentKind> {
         self.pair.now += 10;
         let r = self.pair.server.push(self.id, self.pair.now).unwrap();
         assert!(!r.more && !r.tx_blocked);
         std::mem::take(&mut self.pair.server_ctrl.lock().tso_sent)
     }
-    fn read(&mut self) -> Vec<u8> { self.pair.now += 10; self.pair.client.drive(self.pair.now, BUDGET64).unwrap(); read_all(&mut self.pair.client, self.peer) }
+    fn read(&mut self) -> Vec<u8> { self.pair.now += 10; self.pair.client.drive_step(self.pair.now, BUDGET64); read_all(&mut self.pair.client, self.peer) }
 }
 
 #[test]
@@ -275,7 +275,7 @@ fn vectored_writes_coalesce_push_boundaries_prefixes_empty_slices_and_writable()
     assert_eq!(p.read(), slices.concat()[..taken]);
     assert!(matches!(p.pair.server.try_write_vectored(p.id, &bufs), Err(Error::WouldBlock(BlockReason::SendBuffer))));
     let mut writable = false;
-    for _ in 0..100 { p.pair.now += MS; p.pair.server.drive(p.pair.now, BUDGET64).unwrap(); writable |= drain_events(&mut p.pair.server).contains(&Event::Writable(p.id)); if writable { break; } p.read(); }
+    for _ in 0..100 { p.pair.now += MS; p.pair.server.drive_step(p.pair.now, BUDGET64); writable |= drain_events(&mut p.pair.server).contains(&Event::Writable(p.id)); if writable { break; } p.read(); }
     assert!(writable && p.pair.server.try_write_vectored(p.id, &bufs).unwrap().accepted > 0);
 
     let mut p = TsoPair::new();
@@ -301,10 +301,10 @@ fn transport_info_follows_flight_and_rejects_foreign_handle() {
     assert_eq!(write_ok(&mut pair.client, id, &[5; 3000]), 3000);
     let queued = pair.client.transport_info(id).unwrap();
     assert!((queued.unacked, queued.notsent_bytes) == (0, 3000) && pair.client.transport_info(id).unwrap() == queued && pair.to_server.is_empty());
-    pair.now += MS; pair.client.drive(pair.now, BUDGET).unwrap(); drain_events(&mut pair.client);
+    pair.now += MS; pair.client.drive_step(pair.now, BUDGET); drain_events(&mut pair.client);
     assert_eq!((pair.client.transport_info(id).unwrap().unacked, pair.client.transport_info(id).unwrap().notsent_bytes), (3, 0));
-    pair.now += MS; pair.server.drive(pair.now, BUDGET).unwrap(); drain_events(&mut pair.server);
-    pair.now += MS; pair.client.drive(pair.now, BUDGET).unwrap(); drain_events(&mut pair.client);
+    pair.now += MS; pair.server.drive_step(pair.now, BUDGET); drain_events(&mut pair.server);
+    pair.now += MS; pair.client.drive_step(pair.now, BUDGET); drain_events(&mut pair.client);
     let acked = pair.client.transport_info(id).unwrap();
     assert!((acked.unacked, acked.notsent_bytes) == (0, 0) && acked.rtt_us.is_some());
 }

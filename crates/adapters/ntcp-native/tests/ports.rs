@@ -139,7 +139,7 @@ fn a_full_table_takes_again_only_the_slots_freed_and_isolates_handles() {
         write_ok(&mut pair.server, server, b"slot");
         let mut events = Vec::new();
         for _ in 0..8 {
-            pair.now += MS; pair.server.drive(pair.now, BUDGET).unwrap(); pair.client.drive(pair.now, BUDGET).unwrap();
+            pair.now += MS; pair.server.drive_step(pair.now, BUDGET); pair.client.drive_step(pair.now, BUDGET);
             events.extend(drain_events(&mut pair.client)); drain_events(&mut pair.server);
         }
         assert!(events.contains(&Event::Readable(client)) && events.iter().all(|e| !matches!(e, Event::Readable(id) | Event::Connected(id) | Event::Writable(id) if *id == earlier)));

@@ -27,6 +27,7 @@ impl Net {
     fn push(&mut self, id: ConnId) -> PushReport { self.push_result(id).unwrap() }
     fn push_result(&mut self, id: ConnId) -> Result<PushReport> { self.pair.now += 10; self.pair.server.push(id, self.pair.now) }
     fn flush(&mut self) -> DriveReport { self.pair.now += 10; self.pair.server.drive(self.pair.now, FLUSH).unwrap() }
+    fn flush_all(&mut self) { assert!(!self.flush().tx_blocked); }
     fn sent(&self) -> Vec<Vec<u8>> { self.pair.server_ctrl.take_sent() }
     fn client_port(&self, id: ConnId) -> u16 {
         let (_, peer) = *self.conns.iter().find(|(s, _)| *s == id).unwrap();
@@ -128,7 +129,7 @@ fn push_deadlines_nagle_tso_and_frame_limit() {
     let len = net.pair.server.transport_info(id).unwrap().mss as usize * (PUSH_FRAMES + 10);
     for _ in 0..30 {
         if net.pair.server.transport_info(id).unwrap().cwnd as usize >= len { break; }
-        net.write(id, 8 * len); net.push(id); net.read(id);
+        net.write(id, 8 * len); assert!(net.push(id).transmitted != 0); net.read(id);
     }
     net.sent(); net.write(id, len);
     let (r1, r2) = (net.push(id), net.push(id));
@@ -146,7 +147,7 @@ fn push_tx_room_reservation_isolation_and_errors() {
         let r = net.push(id);
         assert!(r.tx_blocked && r.transmitted == 0 && r.more_work);
         if nodelay { net.pair.server.set_nodelay(id, true).unwrap(); assert!(net.push(id).tx_blocked); }
-        net.pair.server_ctrl.set_blocked(false); net.sent(); net.flush();
+        net.pair.server_ctrl.set_blocked(false); net.sent(); net.flush_all();
         assert_eq!(lengths(&net.sent()), if nodelay { &[1448, 50][..] } else { &[1448][..] });
     }
 
@@ -158,20 +159,20 @@ fn push_tx_room_reservation_isolation_and_errors() {
     net.write(a, 500);
     let r = net.push(a);
     assert!(r.transmitted == 0 && r.tx_blocked && r.more_work && net.sent().is_empty());
-    net.flush();
+    net.flush_all();
     let (mut ports, mut exp) = (net.sent().iter().map(|f| tcp_ports(f).1).collect::<Vec<_>>(), [net.client_port(a), net.client_port(b)]);
     ports.sort_unstable(); exp.sort_unstable();
     assert_eq!(ports, exp);
 
     let stray = net.pair.client.connect(SocketAddr::new(net.pair.server_addr.ip(), PORT + 1)).unwrap();
     net.pair.now += MS;
-    net.pair.client.drive(net.pair.now, BUDGET64).unwrap();
-    net.pair.server.drive(net.pair.now, WorkBudget::new(64, 0, 64, 64)).unwrap();
+    net.pair.client.drive_step(net.pair.now, BUDGET64);
+    net.pair.server.drive_step(net.pair.now, WorkBudget::new(64, 0, 64, 64));
     net.sent();
-    net.write(b, 700); net.write(a, 600); net.push(a);
+    net.write(b, 700); net.write(a, 600); assert_eq!(net.push(a).transmitted, 1);
     let sent = net.sent();
     assert_eq!((lengths(&sent), tcp_ports(&sent[0]).1), (vec![600], net.client_port(a)));
-    net.flush();
+    net.flush_all();
     let (rest, stray_port) = (net.sent(), net.pair.client.connection_info(stray).unwrap().local.port());
     assert!(rest.iter().any(|f| tcp_ports(f).1 == net.client_port(b) && tcp_payload_len(f) == 700) && rest.iter().any(|f| tcp_ports(f).1 == stray_port && tcp_flags(f) & RST != 0));
 
@@ -187,13 +188,13 @@ fn a_push_after_a_packet_too_big_cuts_for_the_new_mtu() {
     let run = |use_push| {
         let mut net = Net::build(false, TxCompletion::Synchronous, |c| c.tcp.connection.pmtud = Some(ntcp::PmtudConfig::new(1500)));
         let (a, b) = (net.connect(true), net.connect(true));
-        net.write(b, 1448); net.push(b);
+        net.write(b, 1448); assert_eq!(net.push(b).transmitted, 1);
         let sent = net.sent(); net.pair.to_client.clear();
         let std::net::IpAddr::V4(server_ip) = net.pair.server_addr.ip() else { unreachable!() };
         net.pair.to_server.push(ipv4(Ipv4Addr::new(10, 75, 0, 9), server_ip, 1, &icmp4_msg(3, 4, [0, 0, 0x04, 0xb0], &sent[0][..28])));
-        net.pair.now += 10; net.pair.server.drive(net.pair.now, WorkBudget::new(64, 0, 0, 0)).unwrap();
+        net.pair.now += 10; net.pair.server.drive_step(net.pair.now, WorkBudget::new(64, 0, 0, 0));
         net.write(a, 3000);
-        if use_push { net.push(a); } else { net.flush(); }
+        if use_push { assert!(net.push(a).transmitted != 0); } else { net.flush_all(); }
         let frames: Vec<_> = net.sent().into_iter().filter(|f| tcp_ports(f).1 == net.client_port(a)).collect();
         assert!(lengths(&frames) == [1148, 1148, 704] && net.read(a).len() == 3000);
         frames
@@ -243,7 +244,7 @@ fn autocorking_policies_and_counter_completions() {
     net.write(id, 100);
     let r = net.push(id);
     assert!(r.transmitted == 0 && r.more_work);
-    net.flush();
+    net.flush_all();
     assert_eq!((lengths(&net.sent()), net.pair.server.stack_counters().autocorked, net.read(id).len()), (vec![100, 100, 100], 1, 300));
 }
 
@@ -259,7 +260,7 @@ fn autocorked_and_lossy_pushes_deliver_every_byte() {
                 let len = [1, 24, 100, 1448, 4120][(xorshift(&mut rng) % 5) as usize];
                 let bytes: Vec<u8> = (0..len).map(|n| (n + round) as u8).collect();
                 if let Ok(r) = net.pair.server.try_write(id, &bytes, WriteOptions::default()) { written.extend_from_slice(&bytes[..r.accepted]); }
-                if net.push(id).more_work { net.flush(); }
+                if net.push(id).more_work { net.flush_all(); }
             } else {
                 net.pair.step();
                 read.extend(read_all(&mut net.pair.client, peer));

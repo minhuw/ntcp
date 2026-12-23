@@ -20,6 +20,9 @@
 //    off zero to exact expected counts, with clean fast-path fallback to 8,948 B
 //    chunk-backed jumbo scalar segments and byte-exact delivery.
 
+mod common;
+
+use common::Stepped;
 use ntcp::{DropReason, IpMetadata};
 use ntcp_io::{
     DeviceCounters, FastPathTxFlags, PacketIo, PacketLayer, RX_BURST_MAX, RxBurstSlot, RxFrame,
@@ -828,16 +831,16 @@ impl JumboPair {
         let mut now = 0u64;
         let s = loop {
             now += 1_000;
-            client.drive(now, BUDGET).unwrap();
-            server.drive(now, BUDGET).unwrap();
+            client.drive_step(now, BUDGET);
+            server.drive_step(now, BUDGET);
             if let Ok(s) = server.accept(listener) {
                 break s;
             }
             assert!(now < 1_000_000, "MTU 9000 handshake did not complete");
         };
         now += 1_000;
-        client.drive(now, BUDGET).unwrap();
-        server.drive(now, BUDGET).unwrap();
+        client.drive_step(now, BUDGET);
+        server.drive_step(now, BUDGET);
 
         assert_eq!(
             server.transport_info(s).unwrap().mss as usize,
@@ -890,8 +893,8 @@ impl JumboPair {
         // Drain any remaining delayed ACK / read buffers cleanly.
         for _ in 0..4 {
             self.now += 500;
-            self.client.drive(self.now, BUDGET).unwrap();
-            self.server.drive(self.now, BUDGET).unwrap();
+            self.client.drive_step(self.now, BUDGET);
+            self.server.drive_step(self.now, BUDGET);
             while matches!(self.client.try_read_len(self.c, &mut scratch), Ok(n) if n > 0) {}
         }
         assert_eq!(self.server.transport_info(self.s).unwrap().unacked, 0);
@@ -920,8 +923,8 @@ impl JumboPair {
                 }
             }
             let _ = self.server.push(self.s, self.now);
-            self.server.drive(self.now, BUDGET).unwrap();
-            self.client.drive(self.now, BUDGET).unwrap();
+            self.server.drive_step(self.now, BUDGET);
+            self.client.drive_step(self.now, BUDGET);
             while let Ok(n) = self.client.try_read_len(self.c, &mut buf) {
                 if n == 0 {
                     break;
@@ -951,14 +954,14 @@ impl JumboPair {
         let mut buf = vec![0u8; 65_536];
         for _ in 0..400 {
             self.now += 500;
-            self.client.drive(self.now, BUDGET).unwrap();
+            self.client.drive_step(self.now, BUDGET);
             while let Ok(n) = self.client.try_read_len(self.c, &mut buf) {
                 if n == 0 {
                     break;
                 }
                 got.extend_from_slice(&buf[..n]);
             }
-            self.server.drive(self.now, BUDGET).unwrap();
+            self.server.drive_step(self.now, BUDGET);
             if got.len() == expected_len
                 && self.server.transport_info(self.s).unwrap().unacked == 0
             {
@@ -1033,7 +1036,7 @@ fn mtu_9000_tso_exact_segmented_derivation_and_pipe_slots() {
             .try_write(pair.s, &pdu_nvme, WriteOptions::default())
             .unwrap();
         assert_eq!(receipt.accepted, NVME_TCP_PDU_LEN, "{label}");
-        pair.server.push(pair.s, pair.now).unwrap();
+        pair.server.push_step(pair.s, pair.now);
 
         // Inspect live in-flight fast-path pipe state BEFORE client ACKs:
         // 15 wire segments occupy ONLY 3 logical pipe flights (2 GSO + 1 scalar)
@@ -1186,7 +1189,7 @@ fn mtu_9000_tso_exact_segmented_derivation_and_pipe_slots() {
                 .accepted,
             NVME_TCP_PDU_LEN
         );
-        pair.server.push(pair.s, pair.now).unwrap();
+        pair.server.push_step(pair.s, pair.now);
 
         let mid_conn = pair.server.connection_fast_path_state(pair.s).unwrap();
         let mid_fp = pair.server.fast_path_stats();
@@ -1260,7 +1263,7 @@ fn mtu_9000_tso_chunk_retx_loss_cold_handoff_sack_recovery_and_regraduation() {
             .accepted,
         NVME_TCP_PDU_LEN
     );
-    pair.server.push(pair.s, pair.now).unwrap();
+    pair.server.push_step(pair.s, pair.now);
 
     // Confirm chunk-backed 9K GSO flight is live in `ChunkRetxTable` (1 slot per GSO).
     let pre_loss_conn = pair.server.connection_fast_path_state(pair.s).unwrap();
@@ -1297,14 +1300,14 @@ fn mtu_9000_tso_chunk_retx_loss_cold_handoff_sack_recovery_and_regraduation() {
     let mut saw_demoted_cold = false;
     for _ in 0..400 {
         pair.now += 1_000;
-        pair.client.drive(pair.now, BUDGET).unwrap();
+        pair.client.drive_step(pair.now, BUDGET);
         while let Ok(n) = pair.client.try_read_len(pair.c, &mut buf) {
             if n == 0 {
                 break;
             }
             got.extend_from_slice(&buf[..n]);
         }
-        pair.server.drive(pair.now, BUDGET).unwrap();
+        pair.server.drive_step(pair.now, BUDGET);
         if pair.server.transport_info(pair.s).unwrap().sacked > 0 {
             saw_sacked = true;
         }
@@ -1389,7 +1392,7 @@ fn mtu_9000_tso_allow_chunks_live_cold_to_fast_regraduation() {
             .accepted,
         pdu_demote.len()
     );
-    pair.server.push(pair.s, pair.now).unwrap();
+    pair.server.push_step(pair.s, pair.now);
     let frames: Vec<Vec<u8>> = pair.to_client.borrow_mut().drain(..).collect();
     assert_eq!(frames.len(), 30);
     for (i, frame) in frames.into_iter().enumerate() {
@@ -1404,7 +1407,7 @@ fn mtu_9000_tso_allow_chunks_live_cold_to_fast_regraduation() {
     let mut got_demote = Vec::with_capacity(pdu_demote.len());
     for _ in 0..200 {
         pair.now += 1_000;
-        pair.client.drive(pair.now, BUDGET).unwrap();
+        pair.client.drive_step(pair.now, BUDGET);
         while let Ok(n) = pair.client.try_read_len(pair.c, &mut buf) {
             if n == 0 {
                 break;
@@ -1414,7 +1417,7 @@ fn mtu_9000_tso_allow_chunks_live_cold_to_fast_regraduation() {
         if got_demote.len() == pdu_demote.len() {
             break;
         }
-        pair.server.drive(pair.now, BUDGET).unwrap();
+        pair.server.drive_step(pair.now, BUDGET);
     }
     assert_eq!(got_demote, pdu_demote);
     assert!(
@@ -1427,11 +1430,10 @@ fn mtu_9000_tso_allow_chunks_live_cold_to_fast_regraduation() {
     pair.to_server.borrow_mut().clear();
     let req = make_pattern(64, 450);
     pair.client
-        .try_write(pair.c, &req, WriteOptions::default())
-        .unwrap();
+        .write_whole(pair.c, &req, WriteOptions::default());
     pair.now += 500;
-    pair.client.push(pair.c, pair.now).unwrap();
-    pair.server.drive(pair.now, BUDGET).unwrap();
+    pair.client.push_step(pair.c, pair.now);
+    pair.server.drive_step(pair.now, BUDGET);
     assert_eq!(pair.server.transport_info(pair.s).unwrap().unacked, 0);
     assert!(
         pair.server.transport_info(pair.s).unwrap().cwnd as usize >= NVME_TCP_PDU_LEN,
@@ -1457,8 +1459,8 @@ fn mtu_9000_tso_allow_chunks_live_cold_to_fast_regraduation() {
         NVME_TCP_PDU_LEN
     );
     pair.now += 500;
-    pair.server.push(pair.s, pair.now).unwrap();
-    pair.server.drive(pair.now, BUDGET).unwrap();
+    pair.server.push_step(pair.s, pair.now);
+    pair.server.drive_step(pair.now, BUDGET);
     assert_eq!(
         pair.server.stack_counters().segmented - seg_before_cold,
         plan_nvme.gso_submissions,
@@ -1592,7 +1594,7 @@ fn mtu_9000_tso_segmentation_refused_falls_back_to_jumbo_scalar_and_recovers() {
                 .accepted,
             NVME_TCP_PDU_LEN
         );
-        pair.server.push(pair.s, pair.now).unwrap();
+        pair.server.push_step(pair.s, pair.now);
 
         // Inspect in-flight state BEFORE ACKs: 15 jumbo scalar flights in `ChunkRetxTable`,
         // 0 in `FastPathRetxRing`, still `FAST_PATH_OK`!

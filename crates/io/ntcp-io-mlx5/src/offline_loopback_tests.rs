@@ -353,6 +353,10 @@ fn make_net(local_ip: Ipv4Addr, local_mac: [u8; 6], peer_mac: [u8; 6], io: Mlx5,
     Network::new(cfg, io, [seed; 32], 0).unwrap()
 }
 
+// The tests step their networks themselves: what a report leaves to do is for the next step.
+#[track_caller]
+fn step(net: &mut Network<Mlx5>, now: u64, budget: WorkBudget) { let _report = net.drive(now, budget).unwrap(); }
+
 fn pump_wire(c: &mut Network<Mlx5>, cm: &mut SimEndpointMem, s: &mut Network<Mlx5>, sm: &mut SimEndpointMem, server_lro: bool) {
     let (c2s, s2c) = (cm.drain_tx_wqes(c.backend()), sm.drain_tx_wqes(s.backend()));
     if !c2s.is_empty() { sm.deliver_rx_frames(s.backend(), c2s, server_lro); }
@@ -366,8 +370,8 @@ fn connect_pair(c: &mut Network<Mlx5>, cm: &mut SimEndpointMem, s: &mut Network<
     let (budget, mut now, mut sc, mut ok, mut evs) = (WorkBudget::new(64, 64, 64, 64), 1_000_000u64, None, false, [Event::NetworkStopped; 32]);
     for _ in 0..20 {
         now += 1_000_000;
-        c.drive(now, budget).unwrap();
-        s.drive(now, budget).unwrap();
+        step(c, now, budget);
+        step(s, now, budget);
         pump_wire(c, cm, s, sm, lro);
         let nc = c.drain_events(&mut evs).written;
         for &e in &evs[..nc] { if e == Event::Connected(cc) { ok = true; } }
@@ -402,16 +406,16 @@ fn end_to_end_tcp_handshake_fast_path_burst_rx_and_in_place_tx() {
         let mut got = Vec::with_capacity(len);
         for _ in 0..20 {
             now += 500_000;
-            c.drive(now, budget).unwrap();
+            step(&mut c, now, budget);
             pump_wire(&mut c, &mut cm, &mut s, &mut sm, false);
-            s.drive(now, budget).unwrap();
+            step(&mut s, now, budget);
             while let Ok(ReadOutcome::Data { len: n, .. }) = s.try_read(sc, &mut buf) {
                 if n == 0 { break; }
                 assert_eq!(s.write_turn(sc, &buf[..n], true, || now).unwrap().0, n);
             }
             let _ = s.drain_events(&mut evs);
             pump_wire(&mut c, &mut cm, &mut s, &mut sm, false);
-            c.drive(now, budget).unwrap();
+            step(&mut c, now, budget);
             let _ = c.drain_events(&mut evs);
             while let Ok(ReadOutcome::Data { len: n, .. }) = c.try_read(cc, &mut buf) {
                 if n == 0 { break; }
@@ -448,9 +452,9 @@ fn end_to_end_tso_zero_copy_chunks_and_mprq_hardware_lro() {
                 Err(e) => panic!("client write failed: {e}"),
             }
         }
-        c.drive(now, budget).unwrap();
+        step(&mut c, now, budget);
         pump_wire(&mut c, &mut cm, &mut s, &mut sm, true);
-        s.drive(now, budget).unwrap();
+        step(&mut s, now, budget);
         while let Ok(ReadOutcome::Data { len: n, .. }) = s.try_read(sc, &mut rbuf) {
             if n == 0 { break; }
             got.extend_from_slice(&rbuf[..n]);
@@ -462,7 +466,7 @@ fn end_to_end_tso_zero_copy_chunks_and_mprq_hardware_lro() {
     assert_eq!(got, payload);
     for _ in 0..4 {
         now += 500_000;
-        c.drive(now, budget).unwrap();
+        step(&mut c, now, budget);
         pump_wire(&mut c, &mut cm, &mut s, &mut sm, true);
     }
     assert!(c.backend().tx_queue_stats().lso_wqes > 0 && c.backend().tx_queue_stats().sge_packets > 0);

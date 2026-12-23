@@ -52,8 +52,8 @@ fn send_and_verify_64k(
             }
         }
         let _ = server.push(s, *now);
-        server.drive(*now, BUDGET64).unwrap();
-        client.drive(*now, BUDGET64).unwrap();
+        server.drive_step(*now, BUDGET64);
+        client.drive_step(*now, BUDGET64);
         loop {
             match client.try_read_len(c, read_buf) {
                 Ok(0) | Err(Error::WouldBlock(BlockReason::Receive)) => break,
@@ -93,11 +93,11 @@ fn fast_path_bulk_writes_recycle_heap_chunks_with_zero_steady_state_large_allocs
     let mut server = Network::new(make_cfg([10, 88, 0, 2], MAC_B, MAC_A), BurstWire::new(to_server, to_client, MTU), [22; 32], 0).unwrap();
     let (listener, c, mut now) = (server.listen(7601, 8).unwrap(), client.connect(SocketAddr::from(([10, 88, 0, 2], 7601))).unwrap(), 0u64);
     let s = loop {
-        now += MS; client.drive(now, BUDGET64).unwrap(); server.drive(now, BUDGET64).unwrap();
+        now += MS; client.drive_step(now, BUDGET64); server.drive_step(now, BUDGET64);
         if let Ok(s) = server.accept(listener) { break s; }
         assert!(now < SECOND, "handshake did not complete");
     };
-    now += MS; client.drive(now, BUDGET64).unwrap(); server.drive(now, BUDGET64).unwrap();
+    now += MS; client.drive_step(now, BUDGET64); server.drive_step(now, BUDGET64);
     let st = server.fast_path_stats();
     assert!(st.active_flows == 1 && st.tx_fallbacks.iter().sum::<u64>() == 0);
 

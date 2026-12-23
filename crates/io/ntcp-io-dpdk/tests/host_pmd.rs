@@ -1,7 +1,7 @@
 mod common;
 
 use common::{
-    CrossQueue, ReceiveWhole, eal_args, lcore, make_cross_net_cfg, pools, port_named,
+    CrossQueue, ReceiveWhole, Stepped, eal_args, lcore, make_cross_net_cfg, pools, port_named,
     teardown_cross,
 };
 use ntcp_io::{DeviceCounters, Measurement, PacketIo, PacketLayer, TxOutcome};
@@ -448,8 +448,8 @@ fn hosted_network_e2e(eal: &'static Eal) {
             let n = if sent_c < 128 { (128 - sent_c).min(64) } else { (c_to_s.len() - sent_c).min(8192) };
             if let Ok(r) = a.try_write(client, &c_to_s[sent_c..sent_c + n], WriteOptions::default()) { sent_c += r.accepted; }
         }
-        a.drive(now, budget).unwrap();
-        b.drive(now, budget).unwrap();
+        a.drive_step(now, budget);
+        b.drive_step(now, budget);
         server = server.or_else(|| b.accept(listener).ok());
         if let Some(srv) = server {
             if sent_s < s_to_c.len() {

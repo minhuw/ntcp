@@ -35,8 +35,8 @@ fn steer(frames: Vec<Vec<u8>>, queues: &[Queue], arp: usize) {
 }
 fn queues(members: &[Station]) -> Vec<Queue> { members.iter().map(|m| m.incoming.clone()).collect() }
 fn exchange_steered(members: &mut [Station], peer: &mut Station, now: u64, qs: &[Queue], arp: usize) {
-    for m in members.iter_mut() { m.drive(now); peer.deliver(&m.sent()); }
-    peer.drive(now);
+    for m in members.iter_mut() { m.step(now); peer.deliver(&m.sent()); }
+    peer.step(now);
     steer(peer.sent(), qs, arp);
 }
 fn exchange(members: &mut [Station], peer: &mut Station, now: u64, arp: usize) { exchange_steered(members, peer, now, &queues(members), arp); }
@@ -59,7 +59,7 @@ fn members_resolving_one_slow_next_hop_send_one_request_per_retrans_timer() {
     let (mut reqs, mut now) = (Vec::new(), 0);
     while now < 2 * SECOND + SECOND / 2 {
         for m in &mut members {
-            m.drive(now);
+            m.step(now);
             let sent = m.sent();
             assert!(eth_ipv4(&sent).is_empty());
             reqs.extend(arps(&sent).into_iter().map(|r| (now, r)));
@@ -69,7 +69,7 @@ fn members_resolving_one_slow_next_hop_send_one_request_per_retrans_timer() {
     assert_eq!((reqs, shared.counters().requests_sent), ([0, SECOND, 2 * SECOND].map(|at| (at, (ntcp_ethernet::BROADCAST, arp_request(PORT_MAC, member_ip(0), PEER)))).to_vec(), 3));
     members[0].deliver(&[arp_frame(PORT_MAC, &arp_reply(PEER_MAC, PEER, PORT_MAC, member_ip(0)))]);
     for (k, m) in members.iter_mut().enumerate() {
-        m.drive(now);
+        m.step(now);
         let sent = m.sent();
         let syns = eth_ipv4(&sent);
         assert!(arps(&sent).is_empty() && (syns.len(), &syns[0][..6], source_ip(syns[0])) == (1, &PEER_MAC[..], member_ip(k)));
@@ -89,7 +89,7 @@ fn a_push_after_another_member_remapped_the_next_hop_sends_to_the_new_mac() {
     for _ in 0..5 { now += MS; exchange(&mut members, &mut peer, now, 0); }
     let push_mac = |m: &mut Station, now: u64, data: &[u8]| {
         write_ok(&mut m.network, client, data);
-        m.network.push(client, now).unwrap();
+        m.network.push_step(client, now);
         let sent = m.sent();
         let frames = eth_ipv4(&sent);
         assert_eq!(frames.len(), 1);
@@ -97,7 +97,7 @@ fn a_push_after_another_member_remapped_the_next_hop_sends_to_the_new_mac() {
     };
     now += 10; assert_eq!(push_mac(&mut members[0], now, b"one"), PEER_MAC);
     members[1].deliver(&[arp_frame(ntcp_ethernet::BROADCAST, &arp_request(MOVED, PEER, PEER))]);
-    now += 10; members[1].drive(now); members[1].sent();
+    now += 10; members[1].step(now); members[1].sent();
     now += 10; assert_eq!(push_mac(&mut members[0], now, b"two"), MOVED);
 }
 
@@ -108,14 +108,14 @@ fn a_reply_delivered_to_one_member_releases_held_syns_on_every_member() {
     let listener = peer.network.listen(80, 4).unwrap();
     let clients: Vec<_> = members.iter_mut().map(|m| m.network.connect(SocketAddr::new(PEER.into(), 80)).unwrap()).collect();
     let mut sent = Vec::new();
-    for m in &mut members { m.drive(10); sent.extend(m.sent()); }
+    for m in &mut members { m.step(10); sent.extend(m.sent()); }
     assert!(eth_ipv4(&sent).is_empty() && arps(&sent) == [(ntcp_ethernet::BROADCAST, arp_request(PORT_MAC, member_ip(0), PEER))]);
-    peer.deliver(&sent); peer.drive(20);
+    peer.deliver(&sent); peer.step(20);
     let answer = peer.sent();
     assert_eq!(arps(&answer), [(PORT_MAC, arp_reply(PEER_MAC, PEER, PORT_MAC, member_ip(0)))]);
     members[2].deliver(&answer);
     for k in [2, 0, 1] {
-        members[k].drive(30);
+        members[k].step(30);
         let s = members[k].sent();
         let syns = eth_ipv4(&s);
         assert_eq!((syns.len(), &syns[0][..6], &syns[0][6..12], source_ip(syns[0])), (1, &PEER_MAC[..], &PORT_MAC[..], member_ip(k)));
@@ -153,7 +153,7 @@ fn any_member_answers_for_every_members_address_and_for_no_other() {
     let mut members: Vec<_> = (0..3).map(|k| member(&shared, k)).collect();
     for (receiver, owner) in [(0, 2), (1, 0), (2, 2)] {
         members[receiver].deliver(&[arp_frame(ntcp_ethernet::BROADCAST, &arp_request(STATION_MAC, STATION_IP, member_ip(owner)))]);
-        for m in &mut members { m.drive(10 + receiver as u64); }
+        for m in &mut members { m.step(10 + receiver as u64); }
         for (k, m) in members.iter().enumerate() {
             let sent = m.sent();
             if k == receiver { assert_eq!(arps(&sent), [(STATION_MAC, arp_reply(PORT_MAC, member_ip(owner), STATION_MAC, STATION_IP))]); }
@@ -161,7 +161,7 @@ fn any_member_answers_for_every_members_address_and_for_no_other() {
         }
     }
     members[1].deliver(&[arp_frame(ntcp_ethernet::BROADCAST, &arp_request(STATION_MAC, STATION_IP, Ipv4Addr::new(10, 0, 0, 50)))]);
-    for m in &mut members { m.drive(20); assert!(m.sent().is_empty() && m.network.stack_counters().out_segments == 0); }
+    for m in &mut members { m.step(20); assert!(m.sent().is_empty() && m.network.stack_counters().out_segments == 0); }
     assert_eq!(shared.counters().replies_sent, 3);
 }
 
@@ -179,7 +179,7 @@ fn members_on_separate_threads_exchange_data_with_a_peer() {
             let (data, client) = (payload(k), net.connect(SocketAddr::new(PEER.into(), 80)).unwrap());
             let (mut sent, mut echoed, mut done) = (0, Vec::new(), false);
             while rem.load(Ordering::Acquire) > 0 && start.elapsed() < Duration::from_secs(30) {
-                net.drive(clock(), BUDGET).unwrap();
+                net.drive_step(clock(), BUDGET);
                 if sent < data.len() { sent += write_all(&mut net, client, &data[sent..]); }
                 echoed.extend(read_all(&mut net, client));
                 if !done && echoed.len() >= data.len() { done = true; rem.fetch_sub(1, Ordering::Release); }
@@ -190,7 +190,7 @@ fn members_on_separate_threads_exchange_data_with_a_peer() {
     }).collect();
     let mut echoes: Vec<(ConnId, VecDeque<u8>)> = Vec::new();
     while !workers.iter().all(|w| w.is_finished()) && start.elapsed() < Duration::from_secs(40) {
-        peer.drive(clock()); steer(peer.sent(), &incoming, 1);
+        peer.step(clock()); steer(peer.sent(), &incoming, 1);
         while let Ok(s) = peer.network.accept(listener) { echoes.push((s, VecDeque::new())); }
         for (s, q) in &mut echoes {
             q.extend(read_all(&mut peer.network, *s));
@@ -230,20 +230,20 @@ fn silent_next_hop_fails_all_members_and_leaving_member_frees_held_records() {
     let shared = table_with(3, 2 * OWNERS);
     let (mut a, mut b) = (member(&shared, 0), member(&shared, 1));
     for _ in 0..OWNERS - 1 { a.network.connect(SocketAddr::new(SILENT.into(), 80)).unwrap(); }
-    a.drive(0); b.drive(0);
+    a.step(0); b.step(0);
     assert_eq!(arps(&a.sent()).len(), 1);
     assert!(matches!(Network::with_shared_neighbors(eth_arp_config(member_ip(2), PORT_MAC, None), Wire::ethernet(Queue::default(), Queue::default()), [7; 32], 0, &shared), Err(Error::Capacity)));
     drop(a);
     b.deliver(&[arp_frame(ntcp_ethernet::BROADCAST, &arp_request(STATION_MAC, STATION_IP, member_ip(0))), arp_frame(ntcp_ethernet::BROADCAST, &arp_request(STATION_MAC, STATION_IP, member_ip(1)))]);
-    b.drive(10);
+    b.step(10);
     assert_eq!(arps(&b.sent()), [(STATION_MAC, arp_reply(PORT_MAC, member_ip(1), STATION_MAC, STATION_IP))]);
     let (mut c, mut p) = (member(&shared, 2), peer());
     p.network.listen(80, 8).unwrap();
     for _ in 0..OWNERS - 1 { for m in [&mut b, &mut c] { m.network.connect(SocketAddr::new(PEER.into(), 80)).unwrap(); } }
-    b.drive(20); c.drive(20);
+    b.step(20); c.step(20);
     let sent: Vec<_> = b.sent().into_iter().chain(c.sent()).collect();
     assert!(eth_ipv4(&sent).is_empty() && arps(&sent).len() == 1 && arps(&sent)[0].1.target_ip == PEER);
-    p.deliver(&sent); p.drive(30); b.deliver(&p.sent()); b.drive(40); c.drive(40);
+    p.deliver(&sent); p.step(30); b.deliver(&p.sent()); b.step(40); c.step(40);
     assert_eq!((eth_ipv4(&b.sent()).len(), eth_ipv4(&c.sent()).len()), (OWNERS - 1, OWNERS - 1));
 }
 
@@ -257,7 +257,7 @@ fn a_member_skips_housekeeping_while_another_holds_the_table() {
         thread::spawn(move || {
             let mut a = Network::with_shared_neighbors(eth_arp_config(member_ip(0), PORT_MAC, None), Wire::ethernet(inc, out).with_arp_gate(ArpGate { entered, release: release_rx }), [7; 32], 0, &shared).unwrap();
             driven.send(()).unwrap();
-            while let Ok(now) = drive_rx.recv() { a.drive(now, BUDGET).unwrap(); driven.send(()).unwrap(); }
+            while let Ok(now) = drive_rx.recv() { a.drive_step(now, BUDGET); driven.send(()).unwrap(); }
         })
     };
     driven_rx.recv_timeout(Duration::from_secs(10)).unwrap();
@@ -275,13 +275,13 @@ fn a_member_skips_housekeeping_while_another_holds_the_table() {
     entered_rx.recv_timeout(Duration::from_secs(10)).expect("A sends reply");
     write_ok(&mut b[0].network, client, b"while held");
     let started = std::time::Instant::now();
-    b[0].drive(now);
+    b[0].step(now);
     let sent = b[0].sent();
     assert!(started.elapsed() < Duration::from_secs(5) && arps(&sent).is_empty() && eth_ipv4(&sent).len() == 1 && eth_ipv4(&sent)[0][..6] == PEER_MAC && b[0].network.next_deadline().is_some_and(|at| at <= now));
     release.send(()).unwrap();
     driven_rx.recv_timeout(Duration::from_secs(10)).unwrap();
     assert_eq!(arps(&a_out.drain()), [(STATION_MAC, arp_reply(PORT_MAC, member_ip(1), STATION_MAC, STATION_IP))]);
-    b[0].drive(now + 1); assert!(arps(&b[0].sent()).is_empty());
+    b[0].step(now + 1); assert!(arps(&b[0].sent()).is_empty());
     p.deliver(&sent);
     for _ in 0..20 { now += MS; exchange_steered(&mut b, &mut p, now, &qs, 1); }
     assert_eq!((read_all(&mut p.network, server), shared.counters().replies_sent), (b"while held".to_vec(), replies + 1));
@@ -297,10 +297,10 @@ fn a_member_woken_by_another_member_has_its_wake_descriptor_written() {
     let (mut reader, writer) = io::pipe().unwrap();
     members[0].network.set_neighbor_wake_fd(std::os::fd::OwnedFd::from(writer)).unwrap();
     members[0].network.connect(SocketAddr::new(PEER.into(), 80)).unwrap();
-    members[0].drive(0); members[1].drive(0);
+    members[0].step(0); members[1].step(0);
     assert_eq!(arps(&members[0].sent()).len(), 1);
     members[1].deliver(&[arp_frame(PORT_MAC, &arp_reply(PEER_MAC, PEER, PORT_MAC, member_ip(0)))]);
-    members[1].drive(10);
+    members[1].step(10);
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || { let mut count = [0; 8]; tx.send(reader.read_exact(&mut count).map(|_| u64::from_ne_bytes(count))).unwrap(); });
     assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap(), 1);
@@ -322,12 +322,12 @@ fn a_members_forward_progress_confirms_the_shared_entry_at_its_next_transmission
         for _ in 0..steps {
             *now += step;
             for m in members.iter_mut() {
-                m.drive(*now);
+                m.step(*now);
                 let sent = m.sent();
                 reqs.extend(arps(&sent).into_iter().filter(|(_, a)| a.operation == ntcp_arp::Operation::Request).map(|r| (*now, r)));
                 p.deliver(&sent);
             }
-            p.drive(*now); steer(p.sent(), &queues(members), 0);
+            p.step(*now); steer(p.sent(), &queues(members), 0);
         }
         reqs
     };

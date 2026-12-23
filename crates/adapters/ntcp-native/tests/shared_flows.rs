@@ -318,7 +318,7 @@ fn active_opens_and_connect_from_respect_flow_ownership() {
         let mut clients: Vec<_> = (0..n).map(|k| {
             let (foreign, own) = ((40_000..).find(|&p| owner(p) != Some(k)).unwrap(), (40_000..).find(|&p| owner(p) == Some(k)).unwrap());
             assert!(lan.network(k).connect_from(remote.into(), Some(foreign)).is_err());
-            let now = lan.now; lan.network(k).drive(now, BUDGET).unwrap();
+            let now = lan.now; lan.network(k).drive_step(now, BUDGET);
             assert!(lan.members[k].as_ref().unwrap().sent().is_empty());
             let c = lan.network(k).connect_from(remote.into(), Some(own)).unwrap();
             assert_eq!(lan.network(k).connection_info(c).unwrap().local, SocketAddr::new(ADDRESS.into(), own));
@@ -433,7 +433,7 @@ fn run_threaded(n: usize, use_wake: bool) {
     for _ in 0..n { ready_rx.recv_timeout(Duration::from_secs(10)).unwrap(); }
     let begun = Instant::now();
     while finished.load(Ordering::Acquire) < n && begun.elapsed() < if use_wake { Duration::from_millis(800) } else { Duration::from_secs(40) } {
-        peer.network.drive(clock(), BUDGET).unwrap();
+        peer.network.drive_step(clock(), BUDGET);
         let sent = peer.sent();
         if !sent.is_empty() { incoming[0].extend(sent); #[cfg(target_os = "linux")] if let Some(w) = &wakes[0] { w.signal(); } }
         echo.serve(&mut peer.network); thread::sleep(Duration::from_micros(100));
@@ -799,7 +799,7 @@ fn ports_neighbors_budget_split_and_frame_pool_handoffs() {
     let (mut opening, l) = (build(0, start..=owned[1]), listening.network.listen(owned[0], 1).unwrap());
     let first = opening.network.connect(remote.into()).unwrap();
     assert_eq!(opening.network.connection_info(first).unwrap().local.port(), owned[1]);
-    listening.network.close_listener(l).unwrap(); listening.drive(MS);
+    listening.network.close_listener(l).unwrap(); listening.step(MS);
     let second = opening.network.connect(remote.into()).unwrap();
     assert!(opening.network.connection_info(second).unwrap().local.port() == owned[0] && matches!(opening.network.connect(remote.into()), Err(Error::AddressNotAvailable)));
     assert!(matches!(Network::with_shared_flows(flow_cfg(ADDRESS, PORT_MAC, 24), Wire::ethernet(Queue::default(), Queue::default()), SECRET, 0, Some(&table), &flows, 1), Err(Error::InvalidConfig(_))));
@@ -1033,12 +1033,12 @@ fn burst_wire_shared_flows_handoff_take_syn_and_redirect() {
     let mut done = false;
     while now < 5 * SECOND {
         for (net, _, out) in &mut members {
-            net.drive(now, BUDGET).unwrap();
+            net.drive_step(now, BUDGET);
             for frame in out.drain() {
                 peer_in.push(frame);
             }
         }
-        peer.drive(now, BUDGET).unwrap();
+        peer.drive_step(now, BUDGET);
         // Deliver ALL frames from peer to member 0's BurstWire queue so member 0 receives
         // multi-frame bursts containing own flows, foreign flows (member 1), and redirected SYNs.
         for frame in peer_out.drain() {
@@ -1154,10 +1154,10 @@ fn burst_wire_shared_flows_oom_handoff_wakes_and_delivers() {
     let mut t = 0u64;
     while t < 2 * SECOND {
         for (net, _, tx) in &mut m0 {
-            net.drive(t, BUDGET).unwrap();
+            net.drive_step(t, BUDGET);
             for f in tx.drain() { p0.1.push(f); }
         }
-        p0.0.drive(t, BUDGET).unwrap();
+        p0.0.drive_step(t, BUDGET);
         for f in p0.2.drain() { m0[0].1.push(f); }
         while p0.0.accept(lp0).is_ok() {}
         if m0[0].0.connection_info(c0_probe).unwrap().state == State::Established
@@ -1189,10 +1189,10 @@ fn burst_wire_shared_flows_oom_handoff_wakes_and_delivers() {
                     peer_conns: &mut Vec<ConnId>,
                     now: u64| {
         for (net, _, tx) in members.iter_mut() {
-            net.drive(now, BUDGET).unwrap();
+            net.drive_step(now, BUDGET);
             for f in tx.drain() { peer.1.push(f); }
         }
-        peer.0.drive(now, BUDGET).unwrap();
+        peer.0.drive_step(now, BUDGET);
         for f in peer.2.drain() { members[0].1.push(f); }
         while let Ok(c) = peer.0.accept(lp) { peer_conns.push(c); }
     };
@@ -1260,7 +1260,7 @@ fn burst_wire_shared_flows_oom_handoff_wakes_and_delivers() {
     let mut woken = false;
     for _ in 0..10 {
         now += TICK;
-        members[1].0.drive(now, BUDGET).unwrap();
+        members[1].0.drive_step(now, BUDGET);
         members[1].2.clear();
         if wake0.poll_and_reset(0) {
             woken = true;

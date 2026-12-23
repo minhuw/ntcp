@@ -57,7 +57,7 @@ fn backend_backpressure_retains_input_and_abort_withdraws_unsent_frame() {
     let (mut pair, client, server) = make_pair(false, false);
     pair.client_ctrl.set_blocked(true);
     assert_eq!(write_ok(&mut pair.client, client, b"client payload"), 14);
-    pair.client.drive(pair.now, BUDGET).unwrap();
+    pair.client.drive_step(pair.now, BUDGET);
     assert_eq!(write_ok(&mut pair.client, client, b" suffix"), 7);
     write_ok(&mut pair.server, server, b"server payload");
     for _ in 0..100 { pair.step(); if pair.client.stack_counters().retained_input > 0 { break; } }
@@ -99,8 +99,8 @@ fn tx_timestamp_capacity_staged_drain_close_retention_and_hw_rejection() {
     assert!(matches!(pair.client.try_write(client, b"hw", hw), Err(Error::Unsupported(_))) && pair.client.send_progress(client).unwrap() == before && !pair.client.timestamp_capabilities().hardware_transmit);
 
     let opts = WriteOptions { timestamps: TxTimestampRequest { cookie: 41, scheduled: true, acknowledged: true, ..Default::default() } };
-    pair.client.try_write(client, b"one", opts).unwrap();
-    pair.client.try_write(client, b"two", opts).unwrap();
+    pair.client.write_whole(client, b"one", opts);
+    pair.client.write_whole(client, b"two", opts);
     let before = pair.client.send_progress(client).unwrap();
     assert!(matches!(pair.client.try_write(client, b"three", opts), Err(Error::WouldBlock(BlockReason::TimestampCapacity))) && pair.client.send_progress(client).unwrap() == before);
     pair.steps(100);
@@ -110,7 +110,7 @@ fn tx_timestamp_capacity_staged_drain_close_retention_and_hw_rejection() {
     assert!(events.iter().all(|e| e.observation.cookie == 41 && matches!(e.observation.outcome, TxTimestampOutcome::Recorded { .. })) && pair.client.try_write(client, b"three", opts).is_ok());
 
     let (mut pair, client, _) = make_pair(false, false);
-    pair.client.try_write(client, b"tracked", opts).unwrap();
+    pair.client.write_whole(client, b"tracked", opts);
     pair.steps(100);
     assert!(pair.client.drain_timestamps(&mut []).more);
     pair.client.abort(client).unwrap();
@@ -137,7 +137,7 @@ fn drive_error_contracts_uncertain_submit_and_ambiguous_jump() {
     assert!(matches!(pair.client.drive(pair.now - 1, BUDGET), Err(Error::TimeWentBackwards)) && pair.client_ctrl.lock().tx_calls == calls);
 
     let opts = WriteOptions { timestamps: TxTimestampRequest { cookie: 99, scheduled: true, acknowledged: true, ..Default::default() } };
-    pair.client.try_write(client, b"uncertain", opts).unwrap();
+    pair.client.write_whole(client, b"uncertain", opts);
     pair.client_ctrl.set_tx_mode(TxMode::FailAfterSubmit);
     assert!(matches!(pair.client.drive(pair.now, BUDGET), Err(Error::Backend(_))));
     let calls = pair.client_ctrl.lock().tx_calls;
@@ -258,7 +258,7 @@ fn lifecycle_handles_scheduling_link_local_and_listener_events() {
     drain_events(&mut pair.client); drain_events(&mut pair.server);
     pair.client.close(client).unwrap();
     pair.now += 10_000;
-    pair.client.drive(pair.now, BUDGET).unwrap();
+    pair.client.drive_step(pair.now, BUDGET);
     assert_eq!(pair.client.connection_info(client).unwrap().state, State::FinWait1);
     for _ in 0..30 { pair.step(); if pair.client.connection_info(client).unwrap().state != State::FinWait1 { break; } }
     assert!(pair.client.connection_info(client).unwrap().state == State::FinWait2 && matches!(pair.server.try_read(server, &mut [0; 8]), Ok(ReadOutcome::Eof)));
@@ -273,7 +273,7 @@ fn lifecycle_handles_scheduling_link_local_and_listener_events() {
         assert!(matches!(pair.client.connect(SocketAddrV6::new("fe80::2".parse().unwrap(), PORT, 0, 7).into()), Err(Error::Unsupported(_))));
         pair.client_ctrl.set_blocked(true);
         write_ok(&mut pair.client, client, b"outbound");
-        pair.client.drive(pair.now, BUDGET).unwrap();
+        pair.client.drive_step(pair.now, BUDGET);
         write_ok(&mut pair.server, server, b"inbound");
         for _ in 0..100 { pair.step(); if pair.client.stack_counters().retained_input != 0 { break; } }
         assert!(pair.client.stack_counters().retained_input != 0);
@@ -401,7 +401,7 @@ fn listen_overflows_drops_and_retransmission_counters() {
     let mut received = 0;
     let mut drop_and_deliver = |pair: &mut Pair, len| {
         assert_eq!(write_ok(&mut pair.client, client, &vec![7; len]), len);
-        pair.now += MS; pair.client.drive(pair.now, BUDGET).unwrap();
+        pair.now += MS; pair.client.drive_step(pair.now, BUDGET);
         assert!(pair.to_server.remove(0).is_some());
         let target = received + len;
         for _ in 0..10_000 { pair.step(); received += read_all(&mut pair.server, server).len(); if received == target { return; } }

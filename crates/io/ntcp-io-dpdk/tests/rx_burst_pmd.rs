@@ -1,6 +1,6 @@
 mod common;
 
-use common::{CrossQueue, CrossTelemetry, init_ring_eal, make_cross_net_cfg, teardown_cross};
+use common::{CrossQueue, CrossTelemetry, Stepped, init_ring_eal, make_cross_net_cfg, teardown_cross};
 use ntcp_io_dpdk::{HostedQueue, Port, PortConfig};
 use ntcp_native::{BlockReason, ConnId, Error, ListenerId, Network, WorkBudget, WriteOptions};
 use std::{cell::RefCell, io::IoSlice, rc::Rc, sync::atomic::Ordering};
@@ -45,8 +45,8 @@ impl Rig {
 
     fn step(&mut self) {
         self.now += 1_000;
-        self.client.drive(self.now, BUDGET).unwrap();
-        self.server.drive(self.now, BUDGET).unwrap();
+        self.client.drive_step(self.now, BUDGET);
+        self.server.drive_step(self.now, BUDGET);
     }
 
     fn connect(&mut self) -> (ConnId, ConnId) {
@@ -65,12 +65,12 @@ impl Rig {
         let mut buf = [0u8; 64];
         for _ in 0..32 {
             if self.client.fast_path_stats().active_flows == 1 && self.server.fast_path_stats().active_flows == 1 { break; }
-            self.client.try_write(c, b"w", WriteOptions::default()).unwrap();
-            self.client.push(c, self.now + 1_000).unwrap();
+            self.client.write_whole(c, b"w", WriteOptions::default());
+            self.client.push_step(c, self.now + 1_000);
             self.step();
             let _ = self.server.try_read_len(s, &mut buf);
-            self.server.try_write(s, b"k", WriteOptions::default()).unwrap();
-            self.server.push(s, self.now + 1_000).unwrap();
+            self.server.write_whole(s, b"k", WriteOptions::default());
+            self.server.push_step(s, self.now + 1_000);
             self.step();
             let _ = self.client.try_read_len(c, &mut buf);
             self.now += 50_000;
@@ -87,8 +87,8 @@ impl Rig {
         for i in first..first + count {
             assert_eq!(self.client.try_write(c, &[i as u8; MSG], WriteOptions::default()).unwrap().accepted, MSG);
             self.now += 10;
-            self.client.push(c, self.now).unwrap();
-            self.client.drive(self.now, BUDGET).unwrap();
+            self.client.push_step(c, self.now);
+            self.client.drive_step(self.now, BUDGET);
         }
         assert_eq!(self.client_tx.borrow().tx_tcp_payload_lens, vec![MSG; count]);
     }
@@ -160,7 +160,7 @@ fn held_frames_are_released_only_once_the_ring_is_empty() {
     r.send(ca, 0, FRAMES / 2);
     for _ in 0..FRAMES / 2 {
         r.now += 10;
-        r.server.drive(r.now, WorkBudget::new(1, 64, 64, 64)).unwrap();
+        r.server.drive_step(r.now, WorkBudget::new(1, 64, 64, 64));
     }
     let held = r.server.stack_counters().rx_frames_held;
     assert!(held > 12, "{held} frames held, not past the threshold");

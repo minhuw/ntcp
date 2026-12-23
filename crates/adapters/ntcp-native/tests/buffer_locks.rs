@@ -125,7 +125,7 @@ fn buffer_getters_validation_and_receive_limit_vs_budget() {
     let (mut client, mut server) = (make([10, 76, 0, 1], wc, 1), make([10, 76, 0, 2], ws, 2));
     let (listener, peer) = (server.listen(PORT, 4).unwrap(), SocketAddr::from(([10, 76, 0, 2], PORT)));
     let (id, mut now) = (client.connect(peer).unwrap(), 0);
-    while server.accept(listener).is_err() { now += MS; client.drive(now, BUDGET).unwrap(); server.drive(now, BUDGET).unwrap(); }
+    while server.accept(listener).is_err() { now += MS; client.drive_step(now, BUDGET); server.drive_step(now, BUDGET); }
     let (charged, refused) = (client.stack_counters().buffer_bytes, client.stack_counters().memory_refused_opens);
     client.set_receive_buffer(id, 32 << 20).unwrap();
     assert_eq!((client.buffer_capacities(id).unwrap(), client.stack_counters().buffer_bytes), ((INITIAL, 32 << 20), charged));
@@ -163,8 +163,8 @@ impl MemSetup {
         }
         s
     }
-    fn drive_server(&mut self, b: WorkBudget, step: u64) -> Vec<Event> { self.now += step; self.server.drive(self.now, b).unwrap(); drain_events(&mut self.server) }
-    fn drive_client(&mut self, b: WorkBudget, step: u64) -> Vec<Event> { self.now += step; self.client.drive(self.now, b).unwrap(); drain_events(&mut self.client) }
+    fn drive_server(&mut self, b: WorkBudget, step: u64) -> Vec<Event> { self.now += step; self.server.drive_step(self.now, b); drain_events(&mut self.server) }
+    fn drive_client(&mut self, b: WorkBudget, step: u64) -> Vec<Event> { self.now += step; self.client.drive_step(self.now, b); drain_events(&mut self.client) }
 }
 
 #[test]
@@ -252,9 +252,9 @@ fn aborts_free_send_storage_while_tx_is_blocked_and_reset_later() {
         (c.tcp.max_connections, c.tcp.connection.timebase.units_per_second, c.tcp.max_buffer_bytes) = (CONNS, 1_000_000_000, CONNS * 8 * WRITE);
     });
     pair.server.close_listener(pair.listener).unwrap();
-    pair.server.drive(1, BUDGET64).unwrap();
+    pair.server.drive_step(1, BUDGET64);
     let listener = pair.server.listen(PORT, CONNS).unwrap();
-    let drive = |net: &mut Network<Wire>, now: &mut u64| { *now += 20_000; net.drive(*now, BUDGET64).unwrap(); drain_events(net); };
+    let drive = |net: &mut Network<Wire>, now: &mut u64| { *now += 20_000; net.drive_step(*now, BUDGET64); drain_events(net); };
     drive(&mut pair.server, &mut pair.now);
     let idle = pair.server.stack_counters().buffer_bytes;
     for _ in 0..CONNS { pair.client.connect(pair.server_addr).unwrap(); }
