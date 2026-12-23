@@ -1451,7 +1451,7 @@ mod tests {
 
     #[test]
     fn mixed_ring_chunk_oom_rollback_and_closed_slot_terminal_handoff() {
-        use crate::test_support::{BUDGET, FastPathHarness, make_pattern};
+        use crate::test_support::{BUDGET, FastPathHarness, Stepped, make_pattern};
         use crate::WriteOptions;
 
         // 1. Mixed `[retx_ring prefix, chunk_retx suffix]` OOM-blocked handoff rollback & retry.
@@ -1470,7 +1470,7 @@ mod tests {
             let p_chunk = make_pattern(5_792, 13, 2);
             assert_eq!(h.server.write_turn(h.s, &p_ring, true, || h.now).unwrap().0, p_ring.len());
             assert_eq!(h.server.try_write(h.s, &p_chunk, WriteOptions::default()).unwrap().accepted, p_chunk.len());
-            h.server.push(h.s, h.now).unwrap();
+            h.server.push_step(h.s, h.now);
             let ring_before = h.server.fast_path.as_ref().unwrap().retx_ring.live_count();
             let chunk_before = h.server.fast_path.as_ref().unwrap().chunk_retx.live_count();
             assert!(ring_before >= 1 && chunk_before >= 1);
@@ -1504,7 +1504,7 @@ mod tests {
             let p_chunk = make_pattern(4_344, 5, 6);
             assert_eq!(h.server.write_turn(h.s, &p_ring, true, || h.now).unwrap().0, p_ring.len());
             assert_eq!(h.server.try_write(h.s, &p_chunk, WriteOptions::default()).unwrap().accepted, p_chunk.len());
-            h.server.push(h.s, h.now).unwrap();
+            h.server.push_step(h.s, h.now);
             assert!(h.server.fast_path.as_ref().unwrap().retx_ring.live_count() >= 1);
             assert!(h.server.fast_path.as_ref().unwrap().chunk_retx.live_count() >= 1);
 
