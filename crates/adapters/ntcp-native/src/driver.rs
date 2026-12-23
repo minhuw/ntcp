@@ -1068,6 +1068,7 @@ impl<P: PacketIo> Network<P> {
     }
     pub(crate) fn work_pending(&self) -> bool {
         !self.retained.is_empty()
+            || self.teardown_requested
             || self.tx_staged != 0
             || self.has_staged_fast_path_tx()
             || if self.tx_held == 0 {
@@ -5253,6 +5254,7 @@ impl<P: PacketIo> Network<P> {
     }
     #[inline(never)]
     fn maintain_pass(&mut self) -> Result<()> {
+        self.teardown_requested = false;
         let connections = self.connections.len();
         // A close blocked by a reservation is queued again, for the next
         // pass: reservations end within a few drives.

@@ -454,6 +454,10 @@ pub struct Network<P: PacketIo> {
     empty_reader: Option<ConnId>,
     ready: SlotQueue,
     maintain: SlotQueue,
+    // The caller asked for a teardown no drive has looked at yet: work for
+    // one now. `maintain` itself doesn't tell, as what waits for a
+    // reservation or for memory stays on it.
+    teardown_requested: bool,
     stamped: SlotQueue,
     reclaimed: u64,
     staged_timestamp: Option<TimestampEvent>,
@@ -1089,6 +1093,7 @@ impl<P: PacketIo> Network<P> {
             empty_reader: None,
             ready,
             maintain,
+            teardown_requested: false,
             stamped,
             reclaimed: 0,
             staged_timestamp: None,
@@ -1810,8 +1815,13 @@ impl<P: PacketIo> Network<P> {
                 Err(e) => return Err(e.into()),
             }
         }
-        self.maintain.push(self.connections.len() + listener.slot);
+        self.request_maintenance(self.connections.len() + listener.slot);
         Ok(())
+    }
+    // Queues `index` for the next drive, for a teardown the caller asks for.
+    fn request_maintenance(&mut self, index: usize) {
+        self.maintain.push(index);
+        self.teardown_requested = true;
     }
     /// Bind caller `RecordKey` for `drain_record_events` (idempotent; changing key is `InvalidConfig`).
     pub fn bind_record(&mut self, id: ConnId, key: RecordKey) -> Result<()> {
@@ -2806,7 +2816,7 @@ impl<P: PacketIo> Network<P> {
             Ok(()) => {}
             Err(EndpointError::OutputReserved) => {
                 self.conn_mut(id)?.shutdown_requested = true;
-                self.maintain.push(id.slot);
+                self.request_maintenance(id.slot);
             }
             Err(e) => return Err(e.into()),
         }
@@ -2832,9 +2842,13 @@ impl<P: PacketIo> Network<P> {
         c.pending_events &= !READABLE;
         c.read_waiting = false;
         c.write_waiting = None;
+        let released = c.released;
         self.clear_empty_reader(id);
         let _ = self.clear_fast_path_conn_state(id.slot, core, abort);
         self.touch(id.slot);
+        if !released {
+            self.request_maintenance(id.slot);
+        }
         Ok(())
     }
 
