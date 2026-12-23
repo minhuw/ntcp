@@ -1534,4 +1534,45 @@ mod tests {
             assert_eq!(pool.live(), 0);
         }
     }
+
+    /// Which store holds a flight is the writer's choice and says nothing about its age. No writer
+    /// puts a small flight into the ring behind chunk flights any more, so the test moves it there.
+    #[test]
+    fn handoff_takes_flights_by_sequence_whichever_store_holds_them() {
+        use crate::test_support::{FastPathHarness, dpdk_tso_caps, make_pattern};
+        use crate::WriteOptions;
+
+        let mut h = FastPathHarness::stage2(1500, 4096, 32, Some(dpdk_tso_caps()), true, |_| {}, |_| {}, 7592);
+        let (pool, core, cs) = (h.server_pool.clone().unwrap(), h.server_core(), h.server_core_slot());
+        let (burst, reply) = (make_pattern(5_792, 13, 2), make_pattern(300, 7, 1));
+        for data in [&burst, &reply] {
+            assert_eq!(h.server.try_write(h.s, data, WriteOptions::default()).unwrap().accepted, data.len());
+            h.server.push(h.s, h.now).unwrap();
+        }
+        h.to_client.borrow_mut().clear();
+        {
+            let fp = h.server.fast_path.as_deref_mut().unwrap();
+            let mut nodes = Vec::new();
+            fp.chunk_retx.collect_conn_nodes(cs, &mut nodes);
+            assert!(nodes.len() >= 2 && fp.retx_ring.live_count() == 0);
+            let last = *nodes.last().unwrap();
+            let ranges = fp.chunk_retx.prepare_handoff_scratch(&nodes, &fp.chunk_pool, &mut fp.handoff_payload_scratch).unwrap();
+            let f = fp.chunk_retx.flight_slice(last, &fp.chunk_pool, &fp.handoff_payload_scratch, *ranges.last().unwrap());
+            assert_eq!(f.payload, reply);
+            let ring = fp.retx_ring.get_or_init().unwrap();
+            ring.alloc_slot_for_conn(&mut fp.conn_tx_fifo[cs as usize], cs, f.tx_instant, f.seq_start, f.seq_end, f.payload);
+            let before = nodes[nodes.len() - 2];
+            fp.chunk_retx.nodes[before as usize].next_in_conn = CHUNK_NODE_NONE;
+            fp.chunk_retx.conn_fifos[cs as usize].tail = before;
+            fp.chunk_retx.conn_fifos[cs as usize].bytes -= reply.len();
+            fp.chunk_retx.retire_node(last, &mut fp.chunk_pool);
+        }
+
+        assert!(h.server.sync_fast_path_conn_to_cold(core), "handoff refused");
+        let fp = h.server.fast_path.as_ref().unwrap();
+        assert_eq!((fp.retx_ring.live_count(), fp.chunk_retx.live_count()), (0, 0));
+        h.pump_server_to_client(&[burst, reply].concat(), 80, 20_000);
+        drop(h);
+        assert_eq!(pool.live(), 0);
+    }
 }
