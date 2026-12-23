@@ -1140,6 +1140,12 @@ pub(crate) enum HandoffOutcome {
     Blocked,
 }
 
+/// Oldest first, from `snd_una` on and across the wrap. The two stores each keep their flights in
+/// order, but which of them holds the older ones is open.
+fn sort_flights(flights: &mut [FastPathFlightSlice<'_>], snd_una: u32) {
+    flights.sort_unstable_by_key(|f| f.seq_start.wrapping_sub(snd_una));
+}
+
 /// Hands the flights of `core_slot` to the general path. Unless it had no memory for them, or this
 /// function had none, the adapter's records are gone afterwards.
 #[cold]
@@ -1202,6 +1208,9 @@ fn inject_conn_tx_to_cold(
     }
     for (&node_idx, &range) in chunk_nodes.iter().zip(scratch_ranges.iter()) {
         flights.push(chunk_retx.flight_slice(node_idx, chunk_pool, handoff_scratch, range));
+    }
+    if has_ring && let Some(hot) = endpoint.fast_path_slot_hot(core_slot) {
+        sort_flights(&mut flights, hot.snd_una);
     }
     let outcome = endpoint.fast_path_inject_flights(core_slot, &flights);
     drop(flights);
@@ -1533,6 +1542,30 @@ mod tests {
             drop(h);
             assert_eq!(pool.live(), 0);
         }
+    }
+
+    #[test]
+    fn flights_sort_by_sequence_across_the_wrap() {
+        let snd_una = u32::MAX - 99;
+        let payload = [0u8; 100];
+        let starts = |offsets: &[u32]| -> Vec<u32> {
+            let mut flights: Vec<_> = offsets
+                .iter()
+                .map(|&o| FastPathFlightSlice {
+                    seq_start: snd_una.wrapping_add(o),
+                    seq_end: snd_una.wrapping_add(o + 100),
+                    payload: &payload,
+                    tx_instant: 0,
+                    seg_mss: 0,
+                })
+                .collect();
+            sort_flights(&mut flights, snd_una);
+            flights.iter().map(|f| f.seq_start.wrapping_sub(snd_una)).collect()
+        };
+        // Ring first, as they come: the older flights in the ring, in the chunks, and in both.
+        assert_eq!(starts(&[0, 100, 200, 300]), [0, 100, 200, 300]);
+        assert_eq!(starts(&[200, 300, 0, 100]), [0, 100, 200, 300]);
+        assert_eq!(starts(&[0, 200, 100, 300]), [0, 100, 200, 300]);
     }
 
     /// Which store holds a flight is the writer's choice and says nothing about its age. No writer

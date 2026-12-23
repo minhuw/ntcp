@@ -3411,7 +3411,7 @@ impl<P: PacketIo> Network<P> {
         };
 
         // 2-5. Shared audited atomic handoff (`sync_core_slot_to_cold_with_chunks`):
-        //      injects live TX flights in strict `[ring prefix, chunk suffix]` order,
+        //      injects live TX flights in sequence order, whichever store holds them,
         //      unread fast-RX frames, clears delack, syncs `HotFastPathConn` to cold,
         //      and fires any latched PTO/delack promotion. On `Blocked`, BOTH
         //      `conn_chunk_retx` and chunk-backed `conn_unsent_tx` stay 100% intact.
@@ -8521,8 +8521,8 @@ impl<P: PacketIo> Network<P> {
                 && self.fast_path_active_flag
         );
         debug_assert!((hot_flags & ntcp::FAST_PATH_OK) != 0);
-        // Asked only now: a graduation above may have brought chunk flights along, and a ring
-        // flight must not be newer than those (`[ring prefix, chunk suffix]`).
+        // Asked only now: a graduation above may have brought chunk flights along, and while there
+        // are any, small ones join them, as `emit_fast_path_tx_compact` asserts.
         if self.fast_path.as_ref().unwrap().conn_has_chunk_retx(core_slot) {
             core::hint::cold_path();
             return self.write_turn_fast_path_general(
