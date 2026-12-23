@@ -14,6 +14,7 @@
 #include <sys/resource.h>
 #include <sys/select.h>
 #include <sys/uio.h>
+#include <sys/wait.h>
 
 enum { PEER_PORT = 16410, LISTEN_PORT = 16411 };
 static const char *peer_ip, *local_ip;
@@ -302,6 +303,22 @@ static void epoll_as_descriptor(void) {
     }
 }
 
+// New data is a new edge for an outer epoll that holds the inner one edge-triggered, also while older data waits.
+static void epoll_edges_in_epoll(void) {
+    for (int order = 0; order < 2; ++order) {  // The inner epoll joins the outer one before and after its first socket.
+        int fd = connect4(peer_ip, PEER_PORT, 0), inner = epoll_create1(0), outer = epoll_create1(0); struct epoll_event e;
+        CHECK(inner >= 0 && outer >= 0);
+        if (order) epoll_ctl_u64(inner, EPOLL_CTL_ADD, fd, EPOLLIN, 1);
+        epoll_ctl_u64(outer, EPOLL_CTL_ADD, inner, EPOLLIN | EPOLLET, 9);
+        if (!order) epoll_ctl_u64(inner, EPOLL_CTL_ADD, fd, EPOLLIN, 1);
+        for (int round = 0; round < 5; ++round) {
+            tell("send %d 1 20", order); CHECK(epoll_wait(outer, &e, 1, 2000) == 1 && e.data.u64 == 9 && !epoll_wait(outer, &e, 1, 20));
+        }
+        for (int round = 0; round < 5; ++round) { CHECK(epoll_wait(inner, &e, 1, 0) == 1 && e.data.u64 == 1); read_one(fd); }
+        CHECK(!epoll_wait(inner, &e, 1, 0) && !close(fd) && !close(inner) && !close(outer));
+    }
+}
+
 // Every descriptor of an epoll names the same one: event loops register through a dup.
 static void epoll_dup(void) {
     for (int order = 0; order < 2; ++order) {
@@ -319,6 +336,15 @@ static void epoll_dup(void) {
         CHECK(epoll_wait(name, &e, 1, 1000) == 1 && e.data.u64 == 5); read_one(fd); CHECK(!epoll_wait(name, &e, 1, 0));
         tell("send %d 1 20", order); CHECK(epoll_wait(third, &e, 1, 2000) == 1 && !close(name) && !close(third) && !close(fd));
     }
+}
+
+// A vfork child has descriptors of its own but shares our memory. An epoll that it closes stays open here.
+static void epoll_closed_by_vfork_child(void) {
+    int fd = connect4(peer_ip, PEER_PORT, 0), ep = epoll_create1(0), status; struct epoll_event e; CHECK(ep >= 0);
+    pid_t child = vfork(); if (!child) _exit(close(ep));
+    CHECK(child > 0 && waitpid(child, &status, 0) == child && status == 0);
+    int name = dup(ep); CHECK(name >= 0); epoll_ctl_u64(name, EPOLL_CTL_ADD, fd, EPOLLIN, 1);
+    tell("send 0 1 20"); CHECK(epoll_wait(ep, &e, 1, 2000) == 1 && e.data.u64 == 1 && !close(name) && !close(ep) && !close(fd));
 }
 
 static long thread_sleeps(void) { struct rusage u; CHECK(!getrusage(RUSAGE_THREAD, &u)); return u.ru_nvcsw; }
@@ -564,7 +590,9 @@ static const struct { const char *name; void (*run)(void); } CASES[] = {
     {"many_waiters", many_waiters},
     {"epoll_joined_while_waiting", epoll_joined_while_waiting},
     {"epoll_as_descriptor", epoll_as_descriptor},
+    {"epoll_edges_in_epoll", epoll_edges_in_epoll},
     {"epoll_dup", epoll_dup},
+    {"epoll_closed_by_vfork_child", epoll_closed_by_vfork_child},
     {"epoll_sleeps_until_the_event", epoll_sleeps_until_the_event},
     {"epoll_shared_by_threads", epoll_shared_by_threads},
     {"epoll_join_race", epoll_join_race},
