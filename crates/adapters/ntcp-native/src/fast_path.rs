@@ -4566,7 +4566,7 @@ impl<P: PacketIo> Network<P> {
             let Some(hot) = self.endpoint.fast_path_slot_hot(core_slot) else {
                 continue;
             };
-            if !hot.fast_ok() {
+            if !hot.fast_ok() && !self.endpoint.fast_path_slot_sync_pending(core_slot) {
                 continue;
             }
             let delay_ticks = self
@@ -5046,7 +5046,10 @@ impl<P: PacketIo> Network<P> {
         if self.endpoint.fast_path_unread(core_slot) != 0 {
             fast_path.mark_long_read(conn_slot);
         }
-        if self.fast_path_window_update_due(conn_slot, core_slot, generation) {
+        // Off the fast path the stack decides, once the drain has handed over what is still unread.
+        if self.endpoint.fast_path_slot_hot_if_ok(core_slot).is_none()
+            || self.fast_path_window_update_due(conn_slot, core_slot, generation)
+        {
             queue_fast_ack(&mut self.fast_path.as_deref_mut().unwrap().pending_imm_acks, core_slot);
         }
     }
@@ -7281,10 +7284,12 @@ impl<P: PacketIo> Network<P> {
             let Some(hot) = self.endpoint.fast_path_slot_hot(core_slot) else {
                 continue;
             };
-            if !hot.fast_ok() || (hot.hot_flags & FAST_PATH_FLAG_ACK_PENDING) == 0 {
+            // One that the stack has parked meanwhile is handed over by the drain, which sends its ACK.
+            let parked = self.endpoint.fast_path_slot_sync_pending(core_slot);
+            if !(hot.fast_ok() || parked) || (hot.hot_flags & FAST_PATH_FLAG_ACK_PENDING) == 0 {
                 continue;
             }
-            if emitted >= max_tx {
+            if parked || emitted >= max_tx {
                 queue_fast_ack(&mut self.fast_path.as_deref_mut().unwrap().pending_imm_acks, core_slot);
                 continue;
             }
@@ -7348,6 +7353,9 @@ impl<P: PacketIo> Network<P> {
                 tcp_csum_offload,
             )? {
                 emitted += 1;
+            } else {
+                // It has left: the exit takes an owed ACK along, but not a window update.
+                self.endpoint.fast_path_update_window_after_exit(core_slot);
             }
         }
         Ok(emitted)

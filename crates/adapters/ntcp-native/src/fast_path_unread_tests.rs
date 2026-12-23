@@ -307,6 +307,45 @@ fn a_due_delayed_ack_of_a_parked_connection_is_sent() {
     assert!(sent_by_server(&h).iter().any(|&(ack, _)| ack == rcv_nxt), "the due ACK of a parked connection is lost");
 }
 
+/// The stack parks a connection with data in both places and nothing in flight, after its segments
+/// arrived and before the drive that would see to their ACK. No timer but the adapter's is left for it.
+#[test]
+fn an_ack_owed_when_the_stack_parks_a_connection_is_sent_in_time() {
+    for (i, (next_poll, segments)) in [(false, 1), (true, 1), (true, 2)].into_iter().enumerate() {
+        let mut h = FastPathHarness::graduated(|_| {}, |_| {}, next_poll, 7395 + i as u16);
+        for _ in 0..20 {
+            h.exchange_transparent_rpc(b"ping", b"pong");
+        }
+        let (slot, data) = (h.server_core_slot(), make_pattern(3_800, 7, 1));
+        leave(&mut h);
+        unread_request(&mut h, &data[..1_000]);
+        reply(&mut h, b"back");
+        for _ in 0..4 {
+            h.step(20_000);
+        }
+        assert!(h.server_fast_ok() && unread_in(&h) == (1_000, 0) && h.to_client.borrow().is_empty());
+
+        let arrival = h.tick(1_000);
+        for part in data[1_000..].chunks(1_400).take(segments) {
+            h.client.write_turn(h.c, part, true, || arrival).unwrap();
+        }
+        h.server.drive_step(arrival, BUDGET);
+        assert_eq!(sent_by_server(&h), []);
+        let rcv_nxt = h.server.endpoint.fast_path_slot_hot(slot).unwrap().rcv_nxt;
+        assert!(h.server.endpoint.fast_path_invalidate_slot(slot).is_none());
+        assert!(h.server.endpoint.fast_path_slot_sync_pending(slot));
+
+        // At once for every second full segment (RFC 5681, section 4.2), otherwise when the delay is over.
+        let due = arrival + if segments == 2 { 0 } else { us_to_ticks(&h.server, DELACK_US) };
+        assert!(h.server.next_deadline().is_some_and(|at| at <= due), "next poll {next_poll}, {segments} segments: nobody wakes for the ACK");
+        for _ in 0..3 {
+            h.server.drive_step(due, BUDGET);
+        }
+        assert!(sent_by_server(&h).iter().any(|&(ack, _)| ack == rcv_nxt), "next poll {next_poll}, {segments} segments: the ACK is lost");
+        assert!(h.read_server_str() == data[..1_000 + segments * 1_400]);
+    }
+}
+
 #[test]
 fn closing_with_unread_data_resets() {
     // RFC 9293, SHLD-3, as on the general path.
@@ -374,8 +413,8 @@ fn unread_data_stays_readable_while_memory_blocks_the_handoff() {
 #[test]
 fn a_window_update_is_not_lost_when_the_connection_leaves() {
     // Between the read and the drive that would send the update: by the adapter, by the stack, and
-    // with the read itself on a parked connection.
-    for (i, exit) in ["adapter", "stack", "parked"].into_iter().enumerate() {
+    // with the read itself on a parked connection. Or in that drive, as the device refuses it.
+    for (i, exit) in ["adapter", "stack", "parked", "device"].into_iter().enumerate() {
         let (mut h, data) = pair_with_closed_window(7340 + i as u16);
         let (slot, core) = (h.server_core_slot(), h.server_core());
         if exit == "parked" {
@@ -391,6 +430,7 @@ fn a_window_update_is_not_lost_when_the_connection_leaves() {
         match exit {
             "adapter" => assert!(h.server.sync_fast_path_conn_to_cold(core)),
             "stack" => assert!(h.server.endpoint.fast_path_invalidate_slot(slot).is_some()),
+            "device" => h.server_stats.fast_path_tx_block_remaining.set(1),
             _ => h.server.endpoint.set_embedding_charge(0),
         }
         let now = h.now;
@@ -403,6 +443,39 @@ fn a_window_update_is_not_lost_when_the_connection_leaves() {
             got.extend(h.read_server_str());
         }
         assert!(got == data, "{exit}: {} of {}", got.len(), data.len());
+    }
+}
+
+/// The stack ends the fast path by itself, and only then the application reads what the adapter
+/// holds. The stack does not see that read.
+#[test]
+fn a_read_after_the_stack_ended_the_fast_path_sends_the_window_update() {
+    for (i, (frames, part)) in [(false, false), (true, false), (false, true)].into_iter().enumerate() {
+        let (mut h, data) = pair_with_closed_window(7344 + i as u16);
+        let slot = h.server_core_slot();
+        assert!(h.server.endpoint.fast_path_invalidate_slot(slot).is_some());
+        let mut got = if part {
+            let mut out = vec![0; 12_000];
+            assert_eq!(h.server.try_read_len(h.s, &mut out).unwrap(), out.len());
+            out
+        } else if frames {
+            read_all_frames(&mut h.server, h.s)
+        } else {
+            h.read_server_str()
+        };
+        assert!(got.len() > 8_000);
+        let now = h.now;
+        assert_eq!(h.server.next_deadline(), Some(now), "frames {frames}, part {part}: the read opened the window and nobody says so");
+        for _ in 0..2 {
+            h.server.drive_step(now, BUDGET);
+        }
+        let window = *windows_sent_by_server(&h).last().unwrap() as usize;
+        assert!(window > 8_000 && window <= 16_384 - unread_in(&h).0, "frames {frames}, part {part}: {window}");
+        for _ in 0..40 {
+            h.step(100);
+            got.extend(h.read_server_str());
+        }
+        assert!(got == data, "frames {frames}, part {part}: {} of {}", got.len(), data.len());
     }
 }
 
