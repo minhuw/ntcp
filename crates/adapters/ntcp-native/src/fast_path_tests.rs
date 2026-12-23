@@ -982,3 +982,36 @@ fn tso_group_settles_the_report_of_a_closed_gap() {
     }
     assert!(got == reply);
 }
+
+/// The application cuts its send buffer below what it has in flight, and the flight goes back to
+/// the fast path with the smaller limit. The limit is for new bytes: when the flight is lost, the
+/// cold path must still take it back for repair.
+#[test]
+fn send_buffer_cut_below_the_flight_leaves_it_repairable() {
+    let mut h = FastPathHarness::builder().build_with(
+        |cfg| cfg.tcp.connection.receive_capacity = 262_144,
+        |cfg| {
+            cfg.tcp.connection.send_capacity = 262_144;
+            cfg.tcp.connection.send_capacity_max = 0;
+        },
+    );
+    h.client.set_nodelay(h.c, true).unwrap();
+    h.server.set_nodelay(h.s, true).unwrap();
+    h.graduate_adaptive_ack();
+    h.warm_cwnd(60_000, false);
+    drain_all_events(&mut h.server);
+    let burst = make_pattern(40_000, 7, 1);
+    assert_eq!(h.server.try_write(h.s, &burst, WriteOptions::default()).unwrap().accepted, burst.len());
+    h.server.push(h.s, h.now).unwrap();
+    h.to_client.borrow_mut().clear();
+
+    h.server.set_send_buffer(h.s, 8_192).unwrap();
+    assert!(h.server_fast_ok());
+    let mut got = Vec::new();
+    for _ in 0..400 {
+        h.step(5_000);
+        got.extend_from_slice(&h.read_client_str());
+    }
+    assert_eq!(got.len(), burst.len(), "the lost burst was not repaired");
+    assert!(got == burst);
+}
